@@ -25,7 +25,7 @@ created: 2026-11-27
 | Task | Dev | Review |
 | --- | --- | --- |
 | 1. `claude-quota-schema` | [x] | [x] |
-| 2. `claude-local-identity` | [ ] | [ ] |
+| 2. `claude-local-identity` | [x] | [x] |
 | 3. `claude-local-windows` | [ ] | [ ] |
 | 4. `claude-refresh-policy` | [ ] | [ ] |
 | 5. `claude-quota-cli` | [ ] | [ ] |

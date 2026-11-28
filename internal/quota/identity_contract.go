@@ -57,7 +57,8 @@ type planField struct {
 }
 
 type PlanSources struct {
-	planType, planTier, subscriptionType planField
+	planType, planTier, subscriptionType        planField
+	organizationType, organizationRateLimitTier planField
 }
 
 type PlanSource string
@@ -96,6 +97,8 @@ type IdentityObservation struct {
 	Failure     IdentityFailure
 	Display     IdentityDisplay
 	claude      *claudeComparison
+	source      PlanSource
+	observedAt  time.Time
 }
 
 type IdentityRecord struct {
@@ -104,6 +107,7 @@ type IdentityRecord struct {
 	BackoffBaseAt, BackoffUntil        time.Time
 	Failure                            IdentityFailure
 	SuccessState                       IdentityState
+	Source                             PlanSource
 	Display                            IdentityDisplay
 	AssociationSeq                     CycleSeq
 }

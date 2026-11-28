@@ -43,6 +43,9 @@ type Scheduler struct {
 	MaxBackoff time.Duration
 	// Now defaults to time.Now when nil; tests inject a controlled clock.
 	Now func() time.Time
+	// ClaudeHome is the caller's home for local identity. An empty value
+	// disables the file source without consulting the process's home.
+	ClaudeHome string
 	// ProbeCodex and ProbeClaudeProse default to this package's own
 	// ProbeCodex and ProbeClaudeProse. They exist as fields — rather than
 	// requiring a caller to override this package's unexported

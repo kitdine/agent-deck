@@ -214,35 +214,45 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 			gatePublished = true
 		}
 	}
+	var obs IdentityObservation
+	if config, err := readClaudeLocalConfig(s.ClaudeHome); err == nil {
+		obs = config.identity(g.root, s.now())
+	}
+	local := obs.State == IdentityIdentified
 	idAllowed := !now.Before(i.BackoffUntil)
-	idDue := idAllowed && (trigger == TriggerManual || i.AttemptedAt.IsZero() || !now.Before(i.AttemptedAt.Add(s.Interval)))
+	// A local attempt did not spend the auth-status interval. Once it needs
+	// fallback, the subprocess resumes its usual cadence and failure backoff.
+	lastAttemptLocal := i.Source == PlanSourceClaudeLocalConfig && i.AttemptSeq == i.SuccessSeq
+	fallbackDue := !local && idAllowed && (lastAttemptLocal || trigger == TriggerManual ||
+		i.AttemptedAt.IsZero() || !now.Before(i.AttemptedAt.Add(s.Interval)))
 	usageDue := s.due(trigger, u.Envelope, state.hasUsage, now)
-	if !usageDue && !idDue {
+	if !usageDue && !fallbackDue && !local {
 		return true, nil
 	}
 	blocked := u.Claude.Gate == CaptureBlocked && u.Claude.Generation != u.Claude.ConfirmedGeneration
-	if blocked && idAllowed {
-		idDue = true
-	}
+	fallbackDue = fallbackDue || (!local && blocked && idAllowed)
 	// One executable resolution supplies both subprocesses, cwd and env.
 	// Injected probes are also paired; never fall through to a real binary
 	// when a caller has installed an isolated usage fixture.
 	var probe *ClaudeProbe
-	if s.ProbeClaudeProse == nil && s.ProbeClaudeIdentity == nil {
-		probe, _ = NewClaudeProbe()
-	}
-	var identity ClaudeIdentityResult
-	if idDue {
+	useRealProbe := s.ProbeClaudeProse == nil && s.ProbeClaudeIdentity == nil
+	if fallbackDue {
 		if !hasRefreshBudget(ctx, DefaultClaudeAuthTimeout+refreshProcessExit+refreshGuardWait+refreshWriteAndCleanup) {
 			return false, nil
 		}
-		obs := IdentityObservation{Failure: IdentityProbeFailed}
+		obs = IdentityObservation{Failure: IdentityProbeFailed}
 		switch {
 		case s.ProbeClaudeIdentity != nil:
 			obs = s.ProbeClaudeIdentity(ctx, g.root)
-		case probe != nil:
-			obs = probe.ProbeIdentity(ctx, g.root)
+		case useRealProbe:
+			probe, _ = NewClaudeProbe()
+			if probe != nil {
+				obs = probe.ProbeIdentity(ctx, g.root)
+			}
 		}
+	}
+	var identity ClaudeIdentityResult
+	if local || fallbackDue {
 		if !hasRefreshBudget(ctx, refreshGuardWait+refreshWriteAndCleanup) {
 			return false, nil
 		}
@@ -266,7 +276,7 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 	}
 	if identity.Invalidation != "" {
 		usageDue = true
-	} else if blocked && identity.proof != nil && (trigger == TriggerManual || !now.Before(u.Envelope.BackoffUntil)) {
+	} else if !local && blocked && identity.proof != nil && (trigger == TriggerManual || !now.Before(u.Envelope.BackoffUntil)) {
 		usageDue = true
 	}
 	if !usageDue {
@@ -286,6 +296,9 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 	}
 	if !hasRefreshBudget(ctx, usageBudget) {
 		return false, nil
+	}
+	if useRealProbe && !fallbackDue {
+		probe, _ = NewClaudeProbe()
 	}
 	var usage ClaudeProseResult
 	switch {

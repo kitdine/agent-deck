@@ -1,0 +1,7 @@
+{
+  "source_topic": "claude-local-quota",
+  "version": "2.1.332",
+  "sampled_date": "2026-11-26",
+  "source": "Claude local config",
+  "fixture": "Reconstructed from the field shapes recorded in the topic requirements. Only oauthAccount and cachedUsageUtilization are represented. Identity values, percentages and timestamps are synthetic; no source file or private identifiers were copied."
+}

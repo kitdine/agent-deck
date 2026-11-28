@@ -67,9 +67,7 @@ func subscriptionPlan(src quota.PlanSource, sources quota.PlanSources) *Subscrip
 }
 
 func projectSubscriptionFacts(ctx context.Context, out *SubscriptionClient, r *quota.SnapshotReader, tx *sql.Tx, c quota.Client, u quota.UsageRecord, now time.Time, interval time.Duration) error {
-	src := quota.PlanSourceClaudeAuthStatus
 	if c == quota.ClientCodex {
-		src = quota.PlanSourceCodexAccountRead
 		out.PlanDisplay = subscriptionPlan(quota.PlanSourceCodexRateLimits, u.Plan)
 	} else if at := timeText(u.Claude.InvalidatedAt); at != nil {
 		out.QuotaContext = &SubscriptionContext{*at, string(u.Claude.Invalidation)}
@@ -81,6 +79,13 @@ func projectSubscriptionFacts(ctx context.Context, out *SubscriptionClient, r *q
 	row, _, err := r.Identity(ctx, c)
 	if err != nil {
 		return err
+	}
+	src := row.Source
+	if src == "" {
+		src = quota.PlanSourceClaudeAuthStatus
+		if c == quota.ClientCodex {
+			src = quota.PlanSourceCodexAccountRead
+		}
 	}
 	i := &SubscriptionIdentity{State: string(row.SuccessState), Source: src, Freshness: "last_read", ObservedAt: timeText(row.ObservedAt), AttemptedAt: timeText(row.AttemptedAt)}
 	out.Identity = i

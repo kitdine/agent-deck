@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 type quotaSQL interface {
@@ -60,12 +63,16 @@ func (r *SnapshotReader) Identity(ctx context.Context, client Client) (rec Ident
 		return rec, false, nil
 	}
 	var attempted, observed, base, until, plans string
+	sourceColumn := "''"
+	if r.version.Schema >= store.ClaudeLocalQuotaSchemaVersion {
+		sourceColumn = "identity_source"
+	}
 	err = r.tx.QueryRowContext(ctx, `SELECT attempt_cycle_seq,attempted_at,attempt_failure,failure_cycle_seq,
 		backoff_base_at,backoff_until,success_cycle_seq,success_state,success_observed_at,email_masked,
-		org_kind,org_name,plan_sources_json,association_cycle_seq FROM quota_identities WHERE client=?`,
+		org_kind,org_name,plan_sources_json,association_cycle_seq,`+sourceColumn+` FROM quota_identities WHERE client=?`,
 		client).Scan(&rec.AttemptSeq, &attempted, &rec.Failure, &rec.FailureSeq, &base, &until, &rec.SuccessSeq,
 		&rec.SuccessState, &observed, &rec.Display.EmailMasked, &rec.Display.OrganizationKind,
-		&rec.Display.OrganizationName, &plans, &rec.AssociationSeq)
+		&rec.Display.OrganizationName, &plans, &rec.AssociationSeq, &rec.Source)
 	if errors.Is(err, sql.ErrNoRows) {
 		return IdentityRecord{}, false, nil
 	}
@@ -82,12 +89,8 @@ func (r *SnapshotReader) Identity(ctx context.Context, client Client) (rec Ident
 			}
 		}
 	}
-	if plans != "" {
-		var fields [3]persistedPlanField
-		if err := json.Unmarshal([]byte(plans), &fields); err != nil {
-			return IdentityRecord{}, false, errors.New("invalid identity plan fields")
-		}
-		rec.Display.Plan = PlanSources{fields[0].planField(), fields[1].planField(), fields[2].planField()}
+	if rec.Display.Plan, err = decodePlanSources(plans); err != nil {
+		return IdentityRecord{}, false, err
 	}
 	return rec, true, nil
 }
@@ -106,11 +109,68 @@ func (f persistedPlanField) planField() planField {
 	return planField{value: f.Value}
 }
 
-func encodePlanSources(sources PlanSources) (string, error) {
+type namedPersistedPlanField struct {
+	Field    string `json:"field"`
+	Value    string `json:"value"`
+	Rejected bool   `json:"rejected,omitempty"`
+}
+
+type persistedPlanSources struct {
+	Version int                       `json:"v"`
+	Source  PlanSource                `json:"source"`
+	Fields  []namedPersistedPlanField `json:"fields"`
+}
+
+func decodePlanSources(text string) (PlanSources, error) {
+	var sources PlanSources
+	if text == "" {
+		return sources, nil
+	}
+	errInvalid := errors.New("invalid identity plan fields")
+	if strings.HasPrefix(strings.TrimSpace(text), "{") {
+		var persisted persistedPlanSources
+		if err := json.Unmarshal([]byte(text), &persisted); err != nil ||
+			persisted.Version != 2 || persisted.Source != PlanSourceClaudeLocalConfig {
+			return sources, errInvalid
+		}
+		for _, f := range persisted.Fields {
+			field := (persistedPlanField{Value: f.Value, Rejected: f.Rejected}).planField()
+			switch f.Field {
+			case claudeOrganizationTypeField:
+				sources.organizationType = field
+			case claudeOrganizationRateLimitTierField:
+				sources.organizationRateLimitTier = field
+			}
+		}
+		return sources, nil
+	}
+	var fields [3]persistedPlanField
+	if err := json.Unmarshal([]byte(text), &fields); err != nil {
+		return sources, errInvalid
+	}
+	return PlanSources{
+		planType: fields[0].planField(), planTier: fields[1].planField(), subscriptionType: fields[2].planField(),
+	}, nil
+}
+
+func persistedPlan(f planField) persistedPlanField {
+	clean := (persistedPlanField{Value: f.value, Rejected: f.rejected}).planField()
+	return persistedPlanField{Value: clean.value, Rejected: clean.rejected}
+}
+
+func encodePlanSources(source PlanSource, sources PlanSources) (string, error) {
+	if source == PlanSourceClaudeLocalConfig {
+		persisted := persistedPlanSources{Version: 2, Source: source}
+		for _, f := range sources.localClaudeFields() {
+			clean := persistedPlan(f.planField)
+			persisted.Fields = append(persisted.Fields, namedPersistedPlanField{Field: f.name, Value: clean.Value, Rejected: clean.Rejected})
+		}
+		data, err := json.Marshal(persisted)
+		return string(data), err
+	}
 	var fields [3]persistedPlanField
 	for i, f := range [...]planField{sources.planType, sources.planTier, sources.subscriptionType} {
-		clean := (persistedPlanField{Value: f.value, Rejected: f.rejected}).planField()
-		fields[i] = persistedPlanField{Value: clean.value, Rejected: clean.rejected}
+		fields[i] = persistedPlan(f)
 	}
 	data, err := json.Marshal(fields)
 	return string(data), err

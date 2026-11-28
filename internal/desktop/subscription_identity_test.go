@@ -40,6 +40,71 @@ func seedClaudeProjectionIdentity(t *testing.T, core *store.Store, at time.Time)
 	VALUES('claude',4,?,4,'identified',?,'a***e@example.test','organization','Fixture organization','[{},{"value":"pro"},{}]')`, at.Format(time.RFC3339Nano), at.Format(time.RFC3339Nano))
 }
 
+func TestSubscriptionIdentityProjectsStoredSource(t *testing.T) {
+	core := openSubscriptionStore(t)
+	at := time.Now().UTC()
+	projectionSeed(t, core, at)
+	seedClaudeProjectionIdentity(t, core, at)
+	read := func() *SubscriptionIdentity {
+		t.Helper()
+		projection, err := (Service{}).BuildSubscription(t.Context(), core, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := subscriptionFor(t, projection, "claude").Identity
+		if i == nil || i.PlanDisplay == nil {
+			t.Fatal("missing identity or plan")
+		}
+		return i
+	}
+	assertPlan := func(i *SubscriptionIdentity, source quota.PlanSource, name, shortName string) {
+		t.Helper()
+		p := i.PlanDisplay
+		if i.Source != source || p.Source != source || p.State != quota.PlanKnown ||
+			p.Name == nil || *p.Name != name || p.ShortName == nil || *p.ShortName != shortName {
+			t.Fatalf("identity source=%q, plan=%+v, wanted %q and %s", i.Source, p, source, name)
+		}
+	}
+	assertPlan(read(), quota.PlanSourceClaudeAuthStatus, "Claude Pro", "Pro")
+	projectionSQL(t, core, `UPDATE quota_identities SET identity_source='claude_auth_status' WHERE client='claude'`)
+	assertPlan(read(), quota.PlanSourceClaudeAuthStatus, "Claude Pro", "Pro")
+
+	// Object fields are deliberately out of display order.
+	projectionSQL(t, core, `UPDATE quota_identities SET identity_source='claude_local_config',plan_sources_json=?
+		WHERE client='claude'`, `{"v":2,"source":"claude_local_config","fields":[
+			{"field":"organizationRateLimitTier","value":"default_claude_max_5x"},
+			{"field":"organizationType","value":"claude_max"}]}`)
+	local := read()
+	assertPlan(local, quota.PlanSourceClaudeLocalConfig, "Claude Max 5x", "Max 5x")
+	want := []SubscriptionPlanRaw{{"organizationType", "claude_max"}, {"organizationRateLimitTier", "default_claude_max_5x"}}
+	if !reflect.DeepEqual(local.PlanDisplay.Raw, want) {
+		t.Fatalf("wrong raw field order: %v", local.PlanDisplay.Raw)
+	}
+}
+
+func TestSubscriptionIdentityReadsPre39Schema(t *testing.T) {
+	core := openSubscriptionStore(t)
+	at := time.Now().UTC()
+	projectionSeed(t, core, at)
+	seedClaudeProjectionIdentity(t, core, at)
+	projectionSQL(t, core, `ALTER TABLE quota_identities DROP COLUMN identity_source`)
+	projectionSQL(t, core, `UPDATE schema_metadata SET version=?`, store.QuotaSessionSamplesSchemaVersion)
+
+	projection, err := (Service{}).BuildSubscription(t.Context(), core, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct {
+		client string
+		source quota.PlanSource
+	}{{"claude", quota.PlanSourceClaudeAuthStatus}, {"codex", quota.PlanSourceCodexAccountRead}} {
+		i := subscriptionFor(t, projection, want.client).Identity
+		if i == nil || i.Source != want.source || i.PlanDisplay == nil || i.PlanDisplay.Source != want.source {
+			t.Fatalf("wrong legacy identity for %s: %+v", want.client, i)
+		}
+	}
+}
+
 func TestSubscriptionProjectionPinnedBeforeClock(t *testing.T) {
 	core := openSubscriptionStore(t)
 	ctx := context.Background()

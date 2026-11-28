@@ -60,12 +60,44 @@ func (p *ClaudeProbe) probeIdentity(ctx context.Context, stateRoot string, timeo
 		return IdentityObservation{Failure: IdentityParseFailed}
 	}
 	return classifyClaudeIdentity(stdout.data.Bytes(), func(email, org string) (*claudeComparison, error) {
-		key, err := loadClaudeIdentityKey(stateRoot)
-		if err != nil {
-			return nil, err
-		}
-		return deriveClaudeComparison(key, claudeSubscriptionKind, email, org), nil
+		return compareClaudeIdentity(stateRoot, email, org)
 	})
+}
+
+func compareClaudeIdentity(stateRoot, email, org string) (*claudeComparison, error) {
+	key, err := loadClaudeIdentityKey(stateRoot)
+	if err != nil {
+		return nil, err
+	}
+	return deriveClaudeComparison(key, claudeSubscriptionKind, email, org), nil
+}
+
+func (c *claudeLocalConfig) identity(stateRoot string, readAt time.Time) IdentityObservation {
+	if c == nil || c.account == nil {
+		return IdentityObservation{}
+	}
+	account := c.account
+	email, local, masked, ok := maskedIdentityEmail(account.email)
+	if !ok || account.organizationUUID == "" {
+		return IdentityObservation{}
+	}
+	comparison, err := compareClaudeIdentity(stateRoot, email, "org:"+account.organizationUUID)
+	if err != nil {
+		return IdentityObservation{}
+	}
+	forbidden := newIdentityForbiddenSet(local, account.email, account.organizationUUID, account.accountUUID, account.displayName)
+	return IdentityObservation{
+		State: IdentityIdentified, accountKind: claudeSubscriptionKind, claude: comparison,
+		source: PlanSourceClaudeLocalConfig, observedAt: readAt,
+		Display: IdentityDisplay{
+			EmailMasked: masked, OrganizationKind: OrgOrganization,
+			OrganizationName: sanitizeIdentityName(account.organizationName, forbidden),
+			Plan: PlanSources{
+				organizationType:          sanitizeIdentityPlan(account.organizationType, forbidden),
+				organizationRateLimitTier: sanitizeIdentityPlan(account.organizationRateLimitTier, forbidden),
+			},
+		},
+	}
 }
 
 func (p *ClaudeProbe) ProbeUsage(ctx context.Context, observedAt time.Time) (ClaudeProseResult, error) {
