@@ -71,11 +71,38 @@ URL 参数：`lang=zh|en`、`theme=dark|light`、
 `state=normal|empty|aged|partial|pending|unavailable|schema|schemaStacked`、
 `width=420|280`、`tab=usage|breakdown|attribution|sessions|quota`、
 `sessions=readable|unavailable`、`signal=activity|workflow|tooling`、
-`quota=normal|bothOfficial|codexPlus|prose|parseFailed|parseFailedMissingLine|parseFailedTimezone|stale|neverProbed|readingOff|identityUnconfirmed|identityConfirmed|identityUnknown|expiredMailbox|contextChanged|claudeApiKey|contextKeyReset|contextRecovered|signedOut|planConflict|longPlan`、
+`quota=normal|bothOfficial|codexPlus|prose|parseFailed|parseFailedMissingLine|parseFailedTimezone|stale|neverProbed|readingOff|identityUnconfirmed|identityConfirmed|identityUnknown|expiredMailbox|contextChanged|claudeApiKey|contextKeyReset|contextRecovered|signedOut|planConflict|longPlan|claudeLocalConfirmed|claudeLocalUnconfirmed|claudeLocalContextChanged|claudeLocalRawPlan|claudeLocalManyModels|claudeLocalUsageFailedRetained`、
 `refresh=idle|refreshing|failed|storageFailed|wake|recovered|firstFailure`、
 `health=baseline|stateLive|scanLive|legacy|ownerUnknown|extensionStale|discoveryFailed|syncIncomplete|combined`、
 `widgetRefresh=fresh|aging|old|hostAbsent|unchanged|changed|missing|containerUnavailable|readFailed|unsupported|recovered`、
 `widgetClient=codex|claude`、`anchor=left|center|right`、`settings=1`。
+
+claude-local-quota 的六支额度标本：
+
+- `claudeLocalConfirmed`：Claude 卡带 5 小时、7 天与按模型（Fable）三个窗口，每个显示窗口都有同账号证据。
+- `claudeLocalUnconfirmed`：窗口与百分比相同，5 小时窗来自没有账号比较值的 StatusLine 捕获。菜单栏与小组件
+  只在归属句、身份区域行 d 与 large 登录行后缀上与确认态不同，不标出是哪个窗口。
+- `claudeLocalContextChanged`：Claude 卡按 `contextChanged` 的样子失效，身份区域是新识别的登录且与额度未关联；
+  小组件三个尺寸与 `contextChanged` 的渲染相同，large 不生成 Claude 块。`contextChanged` 本身不变。
+- `claudeLocalRawPlan`：确认态加未收录的套餐组合；登录套餐行写出两个原值（窄宽度可换行），悬停说明与朗读同样列出。
+- `claudeLocalManyModels`：未确认态再加一个长名字的按模型周窗口，用来检验容量。固定尺寸放不下时先留通用
+  窗口，再按已用比例从高到低补按模型窗口，不加“还有几项”。上限只约束 Claude：medium 4 行（带归属短句
+  时 3 行），large 双块时 Claude 块 4 行、只有 Claude 单个端块时 11 行；Codex 的窗口取舍不变（`src/quotaRows.js`）。
+  小组件页脚取该尺寸实际显示的窗口里最旧的观测时间。
+- `claudeLocalUsageFailedRetained`：`/usage` 普通探测失败而此前的缓存窗口保留；归属仍按保留窗口计算，
+  菜单栏在窗口行之前多一行失败原因。小组件沿用原型既有规则，不为带失败的端生成块。
+
+CLI 页只有在 `quota=` 取前两个值时才出现 `quota` 页签，页内同时给出两态的 `agentdeck quota` 字符标本。
+`quota=` 取 `claudeLocalConfirmed`、`claudeLocalUnconfirmed`、`claudeLocalContextChanged` 时另有 `quota json`
+页签（`&cliTab=json` 直接打开，且压过其他查询参数），给出 `agentdeck --format json quota` 的 Claude 对象。
+`cliCase=fileIdentityChanged` 是只有 CLI 内存投影才有的情形：库里是账号 A，文件已换成账号 B 而内嵌缓存仍属
+A；该页同时给出文本与 JSON。
+`claudeLocalContextChanged` 的 JSON 页同样给出文本。本地缓存的来源行是 `claude 本地缓存` /
+`claude local cache`（CLI 值 `claude_local_cache`）。名称与无窗口取值按
+[架构](../docs/topics/claude-local-quota/architecture.md) 定稿：按模型窗口键 `seven_day_model:<slug>`，身份与
+套餐来源 `claude_local_config`，已失效与换号缓存滞后时 `failure` 为 null、重置次数原因为 `not_reported`。
+菜单栏的 `claudeLocalContextChanged` 按原生门控呈现无窗口卡片：不出现额度级套餐行与官方重置次数行；
+`contextChanged` 沿用原有呈现。
 
 subscription-quota 新增两个**可见**的舞台开关，不要求评审者手写参数：
 

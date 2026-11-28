@@ -668,18 +668,25 @@ function planDisplayInfo(planDisplay, fallbackPlan, dict, lang) {
       isCompact: false,
     };
   }
-  const text = planDisplay.short_name;
-  const fullName = planDisplay.name ?? text;
+  // 未映射且来源给出两个原值时，两个都要看得见（requirements.md 第 7 条）；
+  // 悬停说明与朗读同样列出全部。
+  const rawValues = planDisplay.state === "raw_only" ? (planDisplay.raw ?? []).map((item) => item.value) : [];
+  const text = rawValues.length > 1 ? rawValues.join(" · ") : planDisplay.short_name;
+  const fullName = planDisplay.name ?? planDisplay.short_name;
   const rawValue = planDisplay.raw?.[0]?.value;
-  const help = rawValue
-    ? lang === "zh"
-      ? `${fullName}（${dict.quota.planDisplay.raw(rawValue)}）`
-      : `${fullName} (${dict.quota.planDisplay.raw(rawValue)})`
-    : fullName;
+  const rawNote =
+    rawValues.length > 1
+      ? dict.quota.planDisplay.rawList(rawValues.join(" · "))
+      : rawValue
+        ? dict.quota.planDisplay.raw(rawValue)
+        : null;
+  const help = rawNote ? (lang === "zh" ? `${fullName}（${rawNote}）` : `${fullName} (${rawNote})`) : fullName;
   return {
     text,
     fullName,
     help,
+    speech: rawValues.length > 1 ? help : fullName,
+    rawPair: rawValues.length > 1,
     conflict: false,
     missing: false,
     isCompact: text.length <= 16,
@@ -747,7 +754,8 @@ function QuotaIdentity({ entry, lang, now }) {
     : null;
   const timeSummary = [timeText, reasonText].filter(Boolean).join(" · ") || null;
 
-  const showAssoc = entry.client === "codex" && hasEmail;
+  // Claude 只在载荷带 quota_association 时呈现行 d；既有 Claude 标本都是 null。
+  const showAssoc = hasEmail && (entry.client === "codex" || identity.quota_association != null);
   const assocText = showAssoc
     ? !isExpiredOrLastRead && identity.quota_association === "confirmed"
       ? dict.quota.identity.associationConfirmed
@@ -761,7 +769,7 @@ function QuotaIdentity({ entry, lang, now }) {
     ? `${rowALabel}${colon}${spokenMaskedEmail(identity.email_masked, dict)}`
     : statusLabel;
   const head = `${dict.clients[entry.client]} ${name}`;
-  const planSpeech = showIdPlan ? `${dict.quota.identity.planPrefix}${colon}${idPlan.fullName}` : null;
+  const planSpeech = showIdPlan ? `${dict.quota.identity.planPrefix}${colon}${idPlan.speech ?? idPlan.fullName}` : null;
   const details = isExpiredOrLastRead
     ? [timeSummary, orgDisplay, planSpeech].filter(Boolean)
     : [orgDisplay, planSpeech, timeSummary].filter(Boolean);
@@ -812,7 +820,7 @@ function QuotaIdentity({ entry, lang, now }) {
           {orgDisplay && showIdPlan && <span className="quota-identity-sep">·</span>}
           {showIdPlan && (
             <span
-              className={`quota-identity-plan${idPlan.conflict ? " is-conflict" : ""}`}
+              className={`quota-identity-plan${idPlan.conflict ? " is-conflict" : ""}${idPlan.rawPair ? " is-raw-pair" : ""}`}
               title={idPlan.help}
             >
               {`${dict.quota.identity.planPrefix}: ${idPlan.text}`}
@@ -858,6 +866,10 @@ function QuotaClient({ entry, lang, now, narrow, openCredits, closeCredits, cred
       : planReason === "not_reported"
         ? "plan_not_reported"
         : planReason;
+  // 原生 quotaCard（MenuBarPanelViews.swift）：额度级套餐行只在显示窗口的分支里，
+  // 官方重置次数的缺失行要求 primaryReason(client) == nil，而无窗口时它一定非空。
+  // 所以无窗口的卡片两行都不出现。只对带标记的定稿状态启用，既有状态的呈现不变。
+  const nativeEmptyCard = entry.native_empty_card === true && entry.windows.length === 0;
   const ago = entry.observed_at == null ? null : plainAgo(now - entry.observed_at, lang);
   const age = entry.observed_at == null ? null : ago == null ? dict.quota.justRead : dict.quota.observedAt(ago);
 
@@ -909,6 +921,13 @@ function QuotaClient({ entry, lang, now, narrow, openCredits, closeCredits, cred
         <p className="quota-attribution">{dict.quota.attributionUnconfirmed}</p>
       )}
 
+      {/* 最近一次探测失败而此前的窗口仍保留：照原生菜单栏（MenuBarPanelViews 的
+          quotaCard），在归属句之后、窗口行之前用一行说明原因。没有窗口的失败仍走
+          下面的缺失行。 */}
+      {!invalidatedReason && entry.failure && entry.windows.length > 0 && (
+        <p className="quota-failure">{dict.quota.reasons[entry.failure] ?? entry.failure}</p>
+      )}
+
       {invalidatedReason ? (
         <QuotaMissing
           label={dict.quota.title}
@@ -958,7 +977,7 @@ function QuotaClient({ entry, lang, now, narrow, openCredits, closeCredits, cred
             </b>
           </div>
         </>
-      ) : (
+      ) : nativeEmptyCard ? null : (
         <QuotaMissing
           label={dict.quota.allowance}
           reason={entry.reset_allowance_reason ?? "not_reported"}
@@ -974,7 +993,7 @@ function QuotaClient({ entry, lang, now, narrow, openCredits, closeCredits, cred
         </div>
       )}
 
-      {!hasQuotaPlan && (
+      {!hasQuotaPlan && !nativeEmptyCard && (
         <QuotaMissing
           label={dict.quota.plan}
           reason={missingPlanReason}

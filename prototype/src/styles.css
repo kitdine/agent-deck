@@ -3103,7 +3103,8 @@ button.notice:hover {
 /* 账号归属声明。它是这一端所有数字的性质，不是某一行的缺失，所以不用
    .quota-missing 的三段式，也不带上下分隔线——一条横线会把它读成又一个
    缺失字段。位置紧贴 card-head，因为它限定的正是上面那行来源与年龄。 */
-.quota-attribution {
+.quota-attribution,
+.quota-failure {
   margin: 3px 0 0;
   color: var(--dim);
   font-size: 10px;
@@ -3190,6 +3191,13 @@ button.notice:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--muted);
+}
+
+/* 两个未映射原值必须都看得见：只有这种情形让套餐行自身换行，不省略。 */
+.quota-identity-plan.is-raw-pair {
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .quota-identity-plan.is-conflict {

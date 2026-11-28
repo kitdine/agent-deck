@@ -743,6 +743,102 @@ const CODEX_NOT_OFFICIAL = codexClient({
   observed_reset_at: null,
 });
 
+// claude-local-quota：Claude 额度本地优先。确认态与未确认态的窗口和百分比完全相同，
+// 只差归属证据——确认态每个显示窗口都有同账号证据；未确认态缺证据的是 5 小时窗：
+// 它来自一次没有取到账号比较值的 StatusLine 捕获。界面不标出是哪一个窗口。
+// 按模型的窗口沿用 Codex 多额度行的形状：额度名进 label，跨度进 window_minutes。
+//
+// 名称按架构定稿：额度来源 claude_local_cache，按模型窗口键 seven_day_model:<slug>
+// （architecture.md A4），本地文件的身份来源与套餐来源 claude_local_config（A2、A3）。
+const [CLAUDE_FIVE_HOUR, CLAUDE_SEVEN_DAY] = claudeClient().windows;
+const CLAUDE_LOCAL_WINDOWS = [
+  CLAUDE_FIVE_HOUR,
+  { ...CLAUDE_SEVEN_DAY, used_percent: 18 },
+  // 刻意让按模型窗口成为最紧的那个：small 尺寸才会显示带额度名的标签。
+  { key: "seven_day_model:fable", label: "Fable", window_minutes: 10080, used_percent: 41, resets_at: CLAUDE_SEVEN_DAY.resets_at },
+];
+
+// StatusLine 的值要在窗口合并里胜出又不改变卡片来源行（来源行取最新窗口的来源），
+// 只有一种情形：这次缓存读取没有 5 小时项，且捕获早于缓存的读取时刻。
+const CLAUDE_UNPROVEN_WINDOWS = [
+  { ...CLAUDE_FIVE_HOUR, source: "claude_statusline", observed_at: QUOTA_NOW - 150 },
+  ...CLAUDE_LOCAL_WINDOWS.slice(1),
+];
+
+const CLAUDE_MAX_5X_PLAN = {
+  state: "known",
+  name: "Claude Max 5x",
+  short_name: "Max 5x",
+  basis: "mapping",
+  source: "claude_local_config",
+  raw: [
+    { field: "organizationType", value: "claude_max" },
+    { field: "organizationRateLimitTier", value: "default_claude_max_5x" },
+  ],
+  reason: null,
+};
+
+// 合成的未收录组合：不映射、不判冲突。可见短文按既有 raw_only 规则取第一个原值。
+const CLAUDE_UNMAPPED_PLAN = {
+  state: "raw_only",
+  name: "claude_team",
+  short_name: "claude_team",
+  basis: "raw",
+  source: "claude_local_config",
+  raw: [
+    { field: "organizationType", value: "claude_team" },
+    { field: "organizationRateLimitTier", value: "default_claude_team" },
+  ],
+  reason: null,
+};
+
+// 容量标本：未确认态再加一个长名字的按模型周窗口，共四个窗口。
+const CLAUDE_MANY_MODEL_WINDOWS = [
+  ...CLAUDE_UNPROVEN_WINDOWS,
+  { key: "seven_day_model:opus-5-5-1m-context", label: "Opus 5.5 (1M context)", window_minutes: 10080, used_percent: 9, resets_at: CLAUDE_SEVEN_DAY.resets_at },
+];
+
+function claudeLocalClient({ confirmed, plan = CLAUDE_MAX_5X_PLAN, windows = confirmed ? CLAUDE_LOCAL_WINDOWS : CLAUDE_UNPROVEN_WINDOWS }) {
+  const base = claudeClient();
+  return claudeClient({
+    source: "claude_local_cache",
+    attribution_confirmed: confirmed,
+    windows,
+    identity: {
+      ...base.identity,
+      source: "claude_local_config",
+      quota_association: confirmed ? "confirmed" : "unconfirmed",
+      plan_display: plan,
+    },
+  });
+}
+
+// 身份变化：卡片按既有 contextChanged 的样子失效，身份区域是新识别的登录。新身份
+// 已识别而卡上没有任何带证据的窗口，所以关联取 unconfirmed。
+function claudeLocalContextChangedClient() {
+  return claudeClient({
+    // 原型的既有状态沿用原有呈现；这个定稿状态按原生门控画无窗口卡片（A9），见
+    // Popover.jsx 的 nativeEmptyCard。标记只给原型用，不是 wire 字段。
+    native_empty_card: true,
+    source: null,
+    observed_at: null,
+    windows: [],
+    reset_allowance: null,
+    reset_allowance_reason: "not_reported",
+    observed_reset_at: null,
+    quota_context: { invalidated_at: QUOTA_NOW - 60, reason: "context_changed" },
+    identity: {
+      ...claudeClient().identity,
+      observed_at: QUOTA_NOW - 60,
+      attempted_at: QUOTA_NOW - 60,
+      source: "claude_local_config",
+      email_masked: "n***w@example.test",
+      quota_association: "unconfirmed",
+      plan_display: CLAUDE_MAX_5X_PLAN,
+    },
+  });
+}
+
 // Codex Plus：主限额同时有 5 小时与 7 天两个窗口。采样账号是 prolite，主限额
 // 只回了 7 天窗，照着它写死会得到一个「主限额没有 5 小时窗」的错误契约。
 const CODEX_PLUS = codexClient({
@@ -797,6 +893,17 @@ export const QUOTA_VARIANTS = {
 
   // Codex Plus：主限额的 5 小时窗与 7 天窗都在，共四个窗口
   codexPlus: { routes: OFFICIAL_ROUTES, clients: [CODEX_PLUS, claudeClient()] },
+
+  // claude-local-quota：每个显示窗口都有同账号证据 / 其中一个没有 / 身份变化后失效 / 未收录的套餐组合 / 多个按模型窗口
+  claudeLocalConfirmed: { routes: OFFICIAL_ROUTES, clients: [codexClient(), claudeLocalClient({ confirmed: true })] },
+  claudeLocalUnconfirmed: { routes: OFFICIAL_ROUTES, clients: [codexClient(), claudeLocalClient({ confirmed: false })] },
+  claudeLocalContextChanged: { routes: OFFICIAL_ROUTES, clients: [codexClient(), claudeLocalContextChangedClient()] },
+  claudeLocalRawPlan: { routes: OFFICIAL_ROUTES, clients: [codexClient(), claudeLocalClient({ confirmed: true, plan: CLAUDE_UNMAPPED_PLAN })] },
+  claudeLocalManyModels: { routes: OFFICIAL_ROUTES, clients: [codexClient(), claudeLocalClient({ confirmed: false, windows: CLAUDE_MANY_MODEL_WINDOWS })] },
+  // /usage 普通探测失败（不是解析失败），发生在这次有效的本地读取之后，此前的缓存窗口
+  // 保留。归属按保留窗口与当前身份计算：窗口都有证据、身份是当前的，所以仍是已确认。
+  // 之后若读到观测时间更新的有效缓存，失败行就被取代。
+  claudeLocalUsageFailedRetained: { routes: OFFICIAL_ROUTES, clients: [codexClient(), { ...claudeLocalClient({ confirmed: true }), failure: "probe_failed" }] },
 
   // Claude 未同意状态栏通路，回落到 /usage 散文
   prose: {

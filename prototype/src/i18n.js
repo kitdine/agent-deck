@@ -43,6 +43,7 @@ const zh = {
       codex_app_server: "Codex app-server",
       claude_statusline: "Claude 状态栏",
       claude_usage_prose: "claude /usage",
+      claude_local_cache: "claude 本地缓存",
     },
     observedAt: (rel) => `${rel}读取`,
     justRead: "刚刚读取",
@@ -93,6 +94,7 @@ const zh = {
     planDisplay: {
       conflict: "套餐来源不一致",
       raw: (raw) => `原值 ${raw}`,
+      rawList: (values) => `原值 ${values}`,
     },
     context: {
       changed: "登录上下文已变化，旧额度已失效",
@@ -458,6 +460,12 @@ const zh = {
       signedOut: "已退出登录",
       planConflict: "套餐冲突",
       longPlan: "长套餐名",
+      claudeLocalConfirmed: "Claude 本地·归属已确认",
+      claudeLocalUnconfirmed: "Claude 本地·归属未确认",
+      claudeLocalContextChanged: "Claude 本地·登录已变化",
+      claudeLocalRawPlan: "Claude 本地·套餐原值",
+      claudeLocalManyModels: "Claude 本地·多模型窗口",
+      claudeLocalUsageFailedRetained: "Claude 本地·探测失败保留窗口",
     },
   },
 };
@@ -502,6 +510,7 @@ const en = {
       codex_app_server: "Codex app-server",
       claude_statusline: "Claude status line",
       claude_usage_prose: "claude /usage",
+      claude_local_cache: "claude local cache",
     },
     observedAt: (rel) => `read ${rel}`,
     justRead: "just read",
@@ -551,6 +560,7 @@ const en = {
     planDisplay: {
       conflict: "Plan sources disagree",
       raw: (raw) => `raw value ${raw}`,
+      rawList: (values) => `raw values ${values}`,
     },
     context: {
       changed: "Sign-in context changed; earlier quota discarded",
@@ -920,6 +930,12 @@ const en = {
       signedOut: "Signed out",
       planConflict: "Plan conflict",
       longPlan: "Long plan name",
+      claudeLocalConfirmed: "Claude local confirmed",
+      claudeLocalUnconfirmed: "Claude local unconfirmed",
+      claudeLocalContextChanged: "Claude local context changed",
+      claudeLocalRawPlan: "Claude local raw plan",
+      claudeLocalManyModels: "Claude local many models",
+      claudeLocalUsageFailedRetained: "Claude local probe failed, retained",
     },
   },
 };

@@ -28,6 +28,12 @@ const QUOTAS = [
   "signedOut",
   "planConflict",
   "longPlan",
+  "claudeLocalConfirmed",
+  "claudeLocalUnconfirmed",
+  "claudeLocalContextChanged",
+  "claudeLocalRawPlan",
+  "claudeLocalManyModels",
+  "claudeLocalUsageFailedRetained",
 ];
 const REFRESHES = ["idle", "refreshing", "failed", "storageFailed", "wake", "recovered", "firstFailure"];
 const WIDGET_REFRESHES = ["fresh", "aging", "old", "hostAbsent", "unchanged", "changed", "missing", "containerUnavailable", "readFailed", "unsupported", "recovered"];

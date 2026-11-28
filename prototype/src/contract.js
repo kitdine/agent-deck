@@ -8,6 +8,8 @@
 // 也查 ellipsis。溢出量具只看容器有没有被裁，看不见一行文字被 text-overflow 吃掉——
 // peak 的日期第一版就是这样悄悄少了 8px，DOM 里有、屏幕上没有。
 import { catalogs } from "./i18n.js";
+import { largeRows, mediumRows } from "./quotaRows.js";
+import { quota } from "./data.js";
 
 // 这三个数是从 ux/widget.md:133-135 抄下来的，故意不从 Widgets.jsx import：
 // 共用一个常量的话，把常量改错会同时挪动渲染和期望，断言就永远为真。断言要能失败，
@@ -34,6 +36,68 @@ export function runContract() {
       document.body.appendChild(box);
     };
 
+    if (params.get("surface") === "cli") {
+      const active = document.querySelector(".cli-tabs button.active")?.textContent;
+      const json = document.querySelector("[data-cli-quota-json] pre")?.textContent;
+      // 落点按需求从 URL 推出：显式且有效的 cliTab=json 压过其他参数；否则沿用既有次序。
+      const jsonStates = ["claudeLocalConfirmed", "claudeLocalUnconfirmed", "claudeLocalContextChanged"];
+      const textStates = ["claudeLocalConfirmed", "claudeLocalUnconfirmed"];
+      const isCase = params.get("cliCase") === "fileIdentityChanged";
+      const available = isCase || jsonStates.includes(params.get("quota"));
+      const earlier = ["auxiliary", "ownership", "engine", "launchservices", "scan"].find((key) => params.has(key));
+      const expectedTab = params.get("cliTab") === "json" && available
+        ? "quota json"
+        : earlier ?? (params.has("health") ? "recovery" : available && !textStates.includes(params.get("quota")) ? "quota json" : textStates.includes(params.get("quota")) ? "quota" : "stats");
+      check(`CLI 落在 ${expectedTab} 页签`, active === expectedTab);
+      if (available && expectedTab === "quota json") {
+        // 名称与无窗口取值照架构 A2、A3、A4、A9 抄写，不从标本数据派生。
+        const value = JSON.parse((json ?? "$\n{}").slice((json ?? "$\n{}").indexOf("\n") + 1));
+        check("JSON 里没有任何待定名称占位", !/name pending|<!--/.test(json ?? ""));
+        check(
+          "身份来源与套餐来源都是 claude_local_config",
+          value.identity?.source === "claude_local_config" && value.identity?.plan_display?.source === "claude_local_config",
+        );
+        const state = isCase ? "fileIdentityChanged" : params.get("quota");
+        if (state === "claudeLocalConfirmed" || state === "claudeLocalUnconfirmed") {
+          check("窗口键为 five_hour、seven_day、seven_day_model:fable", value.windows.map((item) => item.key).join(",") === "five_hour,seven_day,seven_day_model:fable");
+          check("最紧窗口键指向 seven_day_model:fable", value.tightest_window_key === "seven_day_model:fable");
+        } else {
+          check("无窗口时 failure 为 null", value.failure === null);
+          check("无窗口时重置次数与套餐原因都是 not_reported", value.reset_allowance === null && value.reset_allowance_reason === "not_reported" && value.plan_reason === "not_reported");
+          check("无窗口时没有来源、观测时间与最紧窗口键", value.windows.length === 0 && [value.source, value.observed_at, value.tightest_window_key].every((item) => item === null));
+          check(
+            state === "claudeLocalContextChanged" ? "已失效时 quota_context 是失效对象" : "换号缓存滞后时 quota_context 为 null",
+            state === "claudeLocalContextChanged"
+              ? value.quota_context?.reason === "context_changed" && typeof value.quota_context?.invalidated_at === "string"
+              : value.quota_context === null,
+          );
+          const text = document.querySelector("[data-cli-quota-case-text] pre")?.textContent ?? "";
+          check(
+            "无窗口时文本不折叠成一行：头行、归属句与重置次数",
+            text.slice(text.indexOf("Claude, ")) === "Claude, plan not reported\n  account attribution cannot be confirmed\n  reset allowance: not reported",
+          );
+        }
+      }
+      if (isCase && expectedTab === "quota json") {
+        const value = JSON.parse((json ?? "$\n{}").slice((json ?? "$\n{}").indexOf("\n") + 1));
+        check("文件账号已切换：不带任何窗口，也没有最紧窗口键", Array.isArray(value.windows) && value.windows.length === 0 && value.tightest_window_key === null);
+        check("文件账号已切换：归属未确认", value.attribution_confirmed === false);
+        check(
+          "文件账号已切换：身份是已识别的账号 B 且关联未确认",
+          value.identity?.state === "identified" && value.identity?.email_masked === "n***w@example.test" && value.identity?.quota_association === "unconfirmed",
+        );
+        check("文件账号已切换：没有来源、观测时间、失败与失效上下文", [value.source, value.observed_at, value.failure, value.quota_context].every((item) => item === null));
+        check("文件账号已切换：账号 A 的窗口与邮箱都不出现", !/five_hour|Fable|claude_local_cache|c\*\*\*e@/.test(json ?? ""));
+        const text = document.querySelector("[data-cli-quota-case-text] pre")?.textContent ?? "";
+        check(
+          "文件账号已切换：文本只有 Claude 头行、归属句与重置次数",
+          text.slice(text.indexOf("Claude, ")) === "Claude, plan not reported\n  account attribution cannot be confirmed\n  reset allowance: not reported",
+        );
+      }
+      report();
+      return;
+    }
+
     if (params.get("surface") !== "widgets") {
       await document.fonts.ready;
       const chips = [...document.querySelectorAll('[data-testid="rhythm-summary"] [data-stat-chip]')];
@@ -45,6 +109,49 @@ export function runContract() {
       check("Popover peak 与原生本地化一小时窗口同形", peak?.textContent === expected);
       const lines = [...document.querySelectorAll('[data-testid="menubar-popover"] [data-stat-line]')];
       check("Popover stat chip 的文字在正常布局中完整可见", lines.length >= 8 && lines.every((line) => line.scrollWidth <= line.clientWidth + 1));
+      if (params.get("quota") === "claudeLocalContextChanged") {
+        // 原生门控：无窗口的失效卡不出现额度级套餐行与官方重置次数行，其余照旧。
+        const claude = document.querySelector('.quota-client[data-client="claude"]');
+        const words = lang === "en"
+          ? { discarded: "Discarded", resets: "Official resets", planReason: "not reported by quota source", plan: "Sign-in plan: Max 5x", assoc: "Not confirmed as the account behind this quota" }
+          : { discarded: "已失效", resets: "官方重置次数", planReason: "额度来源不提供套餐", plan: "登录套餐: Max 5x", assoc: "与此卡额度的账号关联未确认" };
+        const missing = [...(claude?.querySelectorAll(".quota-missing") ?? [])];
+        check("L3 的缺失行只有已失效这一行", missing.length === 1 && missing[0].querySelector("b")?.textContent === words.discarded);
+        check("L3 不出现官方重置次数行", !!claude && !claude.textContent.includes(words.resets) && !claude.querySelector(".quota-allowance"));
+        check("L3 不出现额度级套餐行", !!claude && !claude.textContent.includes(words.planReason) && !claude.querySelector(".quota-plan"));
+        check("L3 保留归属句且没有本地观察到重置与窗口行", !!claude?.querySelector(".quota-attribution") && !claude.querySelector(".quota-observed, .data-row"));
+        check(
+          "L3 身份区域仍显示新登录、登录套餐与未确认的行 d",
+          claude?.querySelector(".quota-identity-email")?.textContent === "n***w@example.test" &&
+            claude?.querySelector(".quota-identity-plan")?.textContent === words.plan &&
+            claude?.querySelector(".quota-identity-assoc")?.textContent === words.assoc,
+        );
+        check("L3 的 Codex 卡仍有官方重置次数", !!document.querySelector('.quota-client[data-client="codex"] .quota-allowance'));
+      }
+      if (params.get("quota") === "claudeLocalUsageFailedRetained") {
+        const claude = document.querySelector('.quota-client[data-client="claude"]');
+        const failure = claude?.querySelector(".quota-failure");
+        const box = failure?.getBoundingClientRect();
+        check("探测失败行可见且用既有原因文案", failure?.textContent === (lang === "en" ? "probe failed" : "探测失败") && box.width > 0 && box.height > 0);
+        check("保留的三个窗口仍在，且失败行排在窗口之前", claude?.querySelectorAll(".data-row").length === 3 && !!(failure?.compareDocumentPosition(claude.querySelector(".data-row")) & Node.DOCUMENT_POSITION_FOLLOWING));
+        check("保留窗口有证据且身份当前：不显示归属句", !!claude && !claude.querySelector(".quota-attribution"));
+        check(
+          "行 d 仍是同一账号",
+          claude?.querySelector(".quota-identity-assoc")?.textContent === (lang === "en" ? "Same account as this quota" : "与此卡额度为同一账号"),
+        );
+        check("来源行仍指向本地缓存", (claude?.querySelector(".card-head small")?.textContent ?? "").startsWith(lang === "en" ? "claude local cache · " : "claude 本地缓存 · "));
+        check("Codex 卡没有失败行", !document.querySelector('.quota-client[data-client="codex"] .quota-failure'));
+      }
+      if (params.get("quota") === "claudeLocalRawPlan") {
+        const plan = document.querySelector('.quota-client[data-client="claude"] .quota-identity-plan');
+        const expectedPlan = lang === "en" ? "Sign-in plan: claude_team · default_claude_team" : "登录套餐: claude_team · default_claude_team";
+        check("未收录套餐的两个原值都写在登录套餐行上", plan?.textContent === expectedPlan);
+        check("套餐行完整可见，没有被省略", !!plan && plan.scrollWidth <= plan.clientWidth + 1);
+        check(
+          "套餐的悬停说明与朗读同样列出两个原值",
+          [plan?.title, plan?.closest(".quota-identity")?.getAttribute("aria-label")].every((text) => (text ?? "").includes("claude_team · default_claude_team")),
+        );
+      }
       // 收窄真实行宽，证明文字会缩小而非直接 ellipsis；再越过原生最小比例，
       // 证明它会停止缩小。这只改本轮探针的 DOM，结束后恢复实际布局。
       for (const kind of ["label", "value", "note"]) {
@@ -216,6 +323,88 @@ export function runContract() {
         "large 的上下两半填满卡片，不是挤在顶部",
         !!splitBox && !!bodyBox && bodyBox.height - splitBox.height <= 1,
       );
+    } else if (["claudeLocalConfirmed", "claudeLocalUnconfirmed", "claudeLocalRawPlan"].includes(quotaVariant)) {
+      // claude-local-quota：Codex 三个窗口（已用 79/12/4），Claude 三个（22/18/41），
+      // 第三个是按模型窗口。期望值照抄需求里的各尺寸取舍，不从标本数据派生。
+      const claudeRows = [...(qLarge.querySelector('.w-quota-client[data-client="claude"]')?.querySelectorAll(".w-quota-row") ?? [])];
+      check("large Claude 显示 3 个窗口", claudeRows.length === 3);
+      check("large Claude 第三行是 Fable 按模型窗口", (claudeRows[2]?.querySelector("span")?.textContent ?? "").startsWith("Fable · "));
+      if (configuredClient === "claude") {
+        check("small 显示 Claude 最紧窗口 41%", qSmall.querySelector(".w-headline")?.textContent.trim() === "41%");
+        check("small 最紧窗口标签带额度名 Fable", (qSmall.querySelector(".w-eyebrow")?.textContent ?? "").startsWith("Fable · "));
+        check("medium 显示 Claude 全部 3 个窗口", qMedium.querySelectorAll(".w-quota-row").length === 3);
+      }
+      // 页脚取本尺寸实际显示的窗口里最旧的观测。确认态三个窗口同一时刻；未确认态的
+      // 5 小时窗早一分钟，只有 small（只显示 Fable）仍是 2m。
+      const footer = (card) => card.querySelector(":scope > footer")?.textContent.trim();
+      const read = (age) => (lang === "en" ? `read ${age}` : `${age}读取`);
+      const stalest = quotaVariant === "claudeLocalUnconfirmed" ? "3m" : "2m";
+      if (configuredClient === "claude") {
+        check("small 页脚是它显示的那个窗口的时间 2m", footer(qSmall) === read("2m"));
+        check(`medium 页脚是显示窗口里最旧的时间 ${stalest}`, footer(qMedium) === read(stalest));
+      }
+      check(`large 页脚是显示窗口里最旧的时间 ${stalest}`, footer(qLarge) === read(stalest));
+      const suffix = lang === "en" ? "quota unconfirmed" : "与额度关联未确认";
+      const claudeLogin = qLarge.querySelector('.w-quota-client[data-client="claude"] .w-quota-signed-in');
+      check("large Claude 有当前登录行", !!claudeLogin);
+      check(
+        "large Claude 登录行的关联后缀只在未确认时出现",
+        (claudeLogin?.textContent ?? "").includes(suffix) === (quotaVariant === "claudeLocalUnconfirmed"),
+      );
+    } else if (quotaVariant === "claudeLocalManyModels") {
+      check(
+        "按模型窗口键是 seven_day_model:<slug>",
+        quota("claudeLocalManyModels").clients[1].windows.map((item) => item.key).join(",") ===
+          "five_hour,seven_day,seven_day_model:fable,seven_day_model:opus-5-5-1m-context",
+      );
+      // 取舍规则本身用合成窗口检查：Codex 原样返回，只有 Claude 受上限约束。
+      const synthetic = (client, count, confirmed = false) => ({
+        client,
+        attribution_confirmed: confirmed,
+        windows: Array.from({ length: count }, (_, i) => ({ key: `s${i}`, label: i < 2 ? null : `M${i}`, used_percent: i })),
+      });
+      const codexNine = synthetic("codex", 9);
+      check(
+        "Codex 任意多个窗口在 medium 与 large 都原样保留",
+        mediumRows(codexNine) === codexNine.windows && largeRows(codexNine, 2) === codexNine.windows && largeRows(codexNine, 1) === codexNine.windows,
+      );
+      const keys = (rows) => rows.map((row) => row.key).join(",");
+      check("Claude medium 带归属句 3 行，否则 4 行", mediumRows(synthetic("claude", 9)).length === 3 && mediumRows(synthetic("claude", 9, true)).length === 4);
+      check("large 双块时 Claude 块 4 行", largeRows(synthetic("claude", 5), 2).length === 4);
+      check("Claude large 单个端块 11 行", largeRows(synthetic("claude", 12), 1).length === 11);
+      check("超出时先留两个通用窗口，再按已用比例从高到低", keys(largeRows(synthetic("claude", 5), 2)) === "s0,s1,s4,s3");
+      check("放得下时保持来源顺序", keys(largeRows(synthetic("claude", 4), 2)) === "s0,s1,s2,s3");
+      // 容量：medium 带归属短句时 3 行——两个通用窗口加已用最高的按模型窗口；large 的
+      // Claude 块放得下全部 4 行。超出的行直接不显示，没有“还有几项”。
+      const names = (rows) => rows.map((row) => row.querySelector("span").textContent.split(" · ")[0]);
+      const span5h = lang === "en" ? "5h window" : "5 小时窗";
+      const span7d = lang === "en" ? "7d window" : "7 天窗";
+      const claudeBlockRows = [...(qLarge.querySelector('.w-quota-client[data-client="claude"]')?.querySelectorAll(".w-quota-row") ?? [])];
+      check("large Claude 按来源顺序显示全部 4 个窗口", names(claudeBlockRows).join("|") === [span5h, span7d, "Fable", "Opus 5.5 (1M context)"].join("|"));
+      const lowest = Math.max(...claudeBlockRows.map((row) => row.getBoundingClientRect().bottom));
+      const largeLogin = qLarge.querySelector('.w-quota-client[data-client="claude"] .w-quota-signed-in');
+      check("large Claude 末行不压到登录行", !!largeLogin && lowest <= largeLogin.getBoundingClientRect().top + 0.5);
+      check("large 页脚是最旧的时间 3m", qLarge.querySelector(":scope > footer")?.textContent.trim() === (lang === "en" ? "read 3m" : "3m读取"));
+      if (configuredClient === "claude") {
+        const mediumRows = [...qMedium.querySelectorAll(".w-quota-row")];
+        check("medium 只保留两个通用窗口与已用最高的 Fable", names(mediumRows).join("|") === [span5h, span7d, "Fable"].join("|"));
+        const line = qMedium.querySelector(".w-attribution");
+        check("medium 末行不被归属短句盖住", !!line && Math.max(...mediumRows.map((row) => row.getBoundingClientRect().bottom)) <= line.getBoundingClientRect().top + 0.5);
+        check("medium 页脚是最旧的时间 3m", qMedium.querySelector(":scope > footer")?.textContent.trim() === (lang === "en" ? "read 3m" : "3m读取"));
+        check("small 仍显示最紧的 Fable 41% 且页脚 2m", qSmall.querySelector(".w-headline")?.textContent.trim() === "41%" && qSmall.querySelector(":scope > footer")?.textContent.trim() === (lang === "en" ? "read 2m" : "2m读取"));
+      }
+      check("小组件没有“还有几项”之类的追加行", [qMedium, qLarge].every((card) => !/\+\s?\d/.test(card.textContent)));
+    } else if (quotaVariant === "claudeLocalContextChanged") {
+      // 身份变化后沿用既有失效规则：失效端在 large 上不生成块，因此新登录与归属短句都不出现。
+      check("large 只剩 Codex 块", largeClients.map((node) => node.dataset.client).join(",") === "codex");
+      check(
+        "large 上没有 Claude 的名称、新登录邮箱与归属短句",
+        !!qLarge && !qLarge.textContent.includes("Claude") && !qLarge.textContent.includes("n***w@example.test") && !qLarge.querySelector(".w-attribution"),
+      );
+      if (configuredClient === "claude") {
+        check("small 与 medium 选 Claude 时无任何百分比", [qSmall, qMedium].every((card) => !/\d+%/.test(card.textContent)));
+        check("small 与 medium 页脚说明登录已变化", [qSmall, qMedium].every((card) => card.textContent.includes(dict.widgets.quotaContextChanged)));
+      }
     } else if (quotaVariant === "normal") {
       // 门禁：Codex 非 official，只有 Claude 有数据。缺失端不留占位。
       check("gate 下 large 只显示有数据的 Claude", largeClients.map((node) => node.dataset.client).join(",") === "claude");
@@ -245,11 +434,17 @@ export function runContract() {
     const claudeBlock = largeClients.find((node) => node.dataset.client === "claude");
     const codexBlock = largeClients.find((node) => node.dataset.client === "codex");
 
-    check("large 的 Claude 端块带可见的归属说明", !claudeBlock || visibleAttribution(claudeBlock));
+    // Claude 归属已确认的标本：此时的合同反过来，三个尺寸都不许出现这句。
+    const claudeConfirmed = quotaVariant === "claudeLocalConfirmed" || quotaVariant === "claudeLocalRawPlan";
+    const claudeAttributionOk = (node) => (claudeConfirmed ? !node?.querySelector(".w-attribution") : visibleAttribution(node));
+    check(
+      claudeConfirmed ? "large 的 Claude 端块归属已确认时不带归属说明" : "large 的 Claude 端块带可见的归属说明",
+      !claudeBlock || claudeAttributionOk(claudeBlock),
+    );
     check("large 的 Codex 端块不带归属说明（它有 accountId）", !codexBlock || !codexBlock.querySelector(".w-attribution"));
     if (configuredClient === "claude" && qSmall?.querySelector(".w-headline")) {
-      check("small 配置为 Claude 时带可见的归属说明", visibleAttribution(qSmall));
-      check("medium 配置为 Claude 时带可见的归属说明", visibleAttribution(qMedium));
+      check(claudeConfirmed ? "small 配置为 Claude 且已确认时不带归属说明" : "small 配置为 Claude 时带可见的归属说明", claudeAttributionOk(qSmall));
+      check(claudeConfirmed ? "medium 配置为 Claude 且已确认时不带归属说明" : "medium 配置为 Claude 时带可见的归属说明", claudeAttributionOk(qMedium));
     }
     if (configuredClient === "codex" && qSmall?.querySelector(".w-headline")) {
       check("small 配置为 Codex 时不带归属说明", !qSmall.querySelector(".w-attribution"));

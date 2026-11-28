@@ -3,6 +3,7 @@ import { AUX_WIDGET_STATES, auxiliaryWidgetProjection } from "./auxiliaryWidget.
 import { ChartBar, ChartPieSlice, ClockCounterClockwise, Gauge, ShieldCheck, WarningCircle } from "@phosphor-icons/react";
 import { meta, quota, quotaMeta, rhythm, scope } from "./data.js";
 import { catalogs, formatCost, formatDate, formatHourRangeShort, formatShare, formatTokens, spokenMaskedEmail } from "./i18n.js";
+import { largeRows, mediumRows } from "./quotaRows.js";
 import { StageControls, useStagePrefs } from "./Stage.jsx";
 import { ModelLabel, modelKey } from "./ModelLabel.jsx";
 
@@ -547,6 +548,15 @@ function quotaAgo(observedAt, now) {
   return `${Math.floor(hours / 24)}d`;
 }
 
+// 页脚时间取本尺寸实际显示的窗口里最旧的那次观测：一张卡只有它最陈旧的数字
+// 那么新。窗口不带自己的时刻时沿用端级时刻。
+function oldestDisplayedAt(shown) {
+  const times = shown
+    .flatMap(({ entry, windows }) => windows.map((window) => window.observed_at ?? entry.observed_at))
+    .filter((value) => value != null);
+  return times.length ? Math.min(...times) : null;
+}
+
 function quotaEta(resetsAt, now) {
   const minutes = Math.max(0, Math.floor((resetsAt - now) / 60));
   if (minutes < 60) return `${minutes}m`;
@@ -589,11 +599,15 @@ function QuotaClientBlock({ entry, size, lang, now, windows }) {
     entry.identity?.email_masked
       ? entry.identity.email_masked
       : null;
-  const showCodexUnconfirmed =
-    !!signedInEmail && entry.client === "codex" && entry.identity?.quota_association !== "confirmed";
+  // Codex 缺值按未确认处理；Claude 只在载荷明确给出 unconfirmed 时加后缀。
+  const showAssocUnconfirmed =
+    !!signedInEmail &&
+    (entry.client === "codex"
+      ? entry.identity?.quota_association !== "confirmed"
+      : entry.identity?.quota_association === "unconfirmed");
   const signedInAriaLabel = signedInEmail
     ? `${dict.widgets.quotaSignedIn(spokenMaskedEmail(signedInEmail, dict))}${
-        showCodexUnconfirmed
+        showAssocUnconfirmed
           ? `${lang === "zh" ? "，" : ", "}${dict.widgets.quotaAssociationUnconfirmed}`
           : ""
       }`
@@ -632,7 +646,7 @@ function QuotaClientBlock({ entry, size, lang, now, windows }) {
           <span className="w-quota-signed-in-text" aria-hidden="true">
             {dict.widgets.quotaSignedIn(signedInEmail)}
           </span>
-          {showCodexUnconfirmed && (
+          {showAssocUnconfirmed && (
             <span className="w-quota-signed-in-assoc" aria-hidden="true">
               {`· ${dict.widgets.quotaAssociationUnconfirmed}`}
             </span>
@@ -702,12 +716,14 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
   if (size === "small" || size === "medium") {
     const entry = available.find((item) => item.client === widgetClient);
     if (!entry) return <QuotaNoData size={size} lang={lang} scopeText="" reason={smallMediumReason} />;
-    const age = dict.quota.observedAt(quotaAgo(entry.observed_at, now));
+    const ageOf = (windows) =>
+      dict.quota.observedAt(quotaAgo(oldestDisplayedAt([{ entry, windows }]) ?? entry.observed_at, now));
 
     if (size === "small") {
       // small 只有一个数字的位置，所以给已用最高的那个窗口——会先挡住工作的
       // 是它，而不是返回顺序里的第一个。
       const window = worstWindow(entry);
+      const age = ageOf([window]);
       return (
         <Frame
           kind="quota"
@@ -738,6 +754,7 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
     // medium：同一端的全部窗口。官方重置次数不进小组件——小组件回答
     // 「还剩多少额度」，而重置次数是一项需要读状态与到期日才有意义的账户资产，
     // 一个没有展开位置的表面放一个孤零零的计数，只会引出它答不了的问题。
+    const shownRows = mediumRows(entry);
     return (
       <Frame
         kind="quota"
@@ -745,10 +762,10 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
         lang={lang}
         scopeText={dict.clients[entry.client]}
         Icon={Gauge}
-        footText={age}
+        footText={ageOf(shownRows)}
       >
         <div className="w-quota-rows">
-          {entry.windows.map((window) => (
+          {shownRows.map((window) => (
             <div className="w-quota-row" key={window.key}>
               <div>
                 <span title={widgetWindowLabel(window, dict)}>{widgetWindowLabel(window, dict)}</span>
@@ -775,9 +792,10 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
     return (
       <QuotaNoData size={size} lang={lang} scopeText={dict.widgets.allClients} reason={largeNoDataReason} />
     );
-  const observedAt = available.map((entry) => entry.observed_at).filter((value) => value != null);
-  const age = observedAt.length
-    ? dict.quota.observedAt(quotaAgo(Math.min(...observedAt), now))
+  const blocks = available.map((entry) => ({ entry, windows: largeRows(entry, available.length) }));
+  const observedAt = oldestDisplayedAt(blocks);
+  const age = observedAt != null
+    ? dict.quota.observedAt(quotaAgo(observedAt, now))
     : dict.quota.reasons.never_probed;
   return (
     <Frame
@@ -789,14 +807,14 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
       footText={age}
     >
       <div className="w-quota-split">
-        {available.map((entry) => (
+        {blocks.map(({ entry, windows }) => (
           <QuotaClientBlock
             key={entry.client}
             entry={entry}
             size={size}
             lang={lang}
             now={now}
-            windows={entry.windows}
+            windows={windows}
           />
         ))}
       </div>
