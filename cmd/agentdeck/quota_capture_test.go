@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/desktop"
 	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/usagehook"
@@ -249,7 +252,11 @@ func TestRunQuotaCaptureChainsButDoesNotPersistWhenSwitchesAreOff(t *testing.T) 
 	} else if err := warmup.Close(); err != nil {
 		t.Fatalf("close warmup store: %v", err)
 	}
-	if err := runQuotaCapture(context.Background(), opts); err != nil {
+	readLocal := func(string, string) quota.StatusLineAccountEvidence {
+		t.Fatal("capture read local account with switches off")
+		return quota.StatusLineAccountEvidence{}
+	}
+	if err := runQuotaCaptureWithReader(context.Background(), opts, readLocal); err != nil {
 		t.Fatalf("runQuotaCapture: %v", err)
 	}
 	if stdout.String() != "prior-output" {
@@ -267,6 +274,90 @@ func TestRunQuotaCaptureChainsButDoesNotPersistWhenSwitchesAreOff(t *testing.T) 
 	}
 	if len(windows) != 0 {
 		t.Fatalf("windows = %+v, want none: neither switch authorized capture", windows)
+	}
+	settings := quota.DefaultSettings()
+	settings.ProbeEnabled = true
+	if err := quota.SaveSettings(context.Background(), database, settings); err != nil {
+		t.Fatal(err)
+	}
+	opts.stdin = strings.NewReader(payload)
+	if err := runQuotaCaptureWithReader(context.Background(), opts, readLocal); err != nil {
+		t.Fatal(err)
+	}
+	if windows, err := quota.NewStore(database.DB).Windows(context.Background(), quota.ClientClaude); err != nil || len(windows) != 0 {
+		t.Fatalf("capture with reading on and consent off: %+v, %v", windows, err)
+	}
+}
+
+func TestQuotaCaptureLocalAccountEvidence(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	if err := os.Unsetenv("CLAUDE_CONFIG_DIR"); err != nil {
+		t.Fatal(err)
+	}
+	home, state := t.TempDir(), filepath.Join(t.TempDir(), "state")
+	withTestHome(t, home)
+	seedQuotaState(t, state, func(settings *quota.Settings) {
+		settings.ProbeEnabled, settings.StatusLineConsent = true, true
+		settings.ProbeClients = []quota.Client{quota.ClientClaude}
+	}, "claude")
+	writeAccount := func(org string) {
+		t.Helper()
+		input := fmt.Appendf(nil, `{"oauthAccount":{"emailAddress":"capture@example.test","organizationUuid":%q},
+			"cachedUsageUtilization":{"utilization":{"five_hour":"not parsed by capture"}}}`, org)
+		if err := os.WriteFile(filepath.Join(home, ".claude.json"), input, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	capture := func(used int) quota.Window {
+		t.Helper()
+		raw := fmt.Sprintf(`{"rate_limits":{"five_hour":{"used_percentage":%d}}}`, used)
+		opts := &commandOptions{stateDir: state, format: "text", stdin: strings.NewReader(raw), stdout: io.Discard}
+		if err := runQuotaCapture(t.Context(), opts); err != nil {
+			t.Fatal(err)
+		}
+		core, err := store.OpenReadOnly(t.Context(), state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer core.Close()
+		windows, err := quota.NewStore(core.DB).Windows(t.Context(), quota.ClientClaude)
+		if err != nil || len(windows) != 1 {
+			t.Fatalf("captured windows: %+v, %v", windows, err)
+		}
+		return windows[0]
+	}
+
+	writeAccount("capture-fixture-org")
+	if w := capture(20); w.AccountEvidence != 0 || w.UsedPercent != 20 {
+		t.Fatalf("missing key should keep an unproved reading: %+v", w)
+	}
+	key := filepath.Join(state, "quota-identity.key")
+	if _, err := os.Stat(key); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("capture created the identity key", err)
+	}
+	previous := quotaRefreshService
+	t.Cleanup(func() { quotaRefreshService = previous })
+	quotaRefreshService = func(_, _ string) desktop.Service {
+		return desktop.Service{
+			QuotaProbeClaudeIdentity: func(context.Context, string) quota.IdentityObservation {
+				t.Fatal("valid local identity unexpectedly fell back")
+				return quota.IdentityObservation{}
+			},
+			QuotaProbeClaudeProse: func(context.Context, time.Time, time.Duration) (quota.ClaudeProseResult, error) {
+				return quota.ClaudeProseResult{}, &quota.ClaudeFailureError{Kind: quota.ClaudeFailureParse}
+			},
+		}
+	}
+	if _, stderr, exit := runRouteCommand(t, "--state-dir", state, "--format", "json", "desktop", "quota-refresh", "--manual"); exit != 0 {
+		t.Fatalf("fixture refresh exit=%d: %s", exit, stderr)
+	}
+	proved := capture(40)
+	if proved.AccountEvidence != 1 || proved.UsedPercent != 40 {
+		t.Fatalf("matching local account did not prove the captured window: %+v", proved)
+	}
+	writeAccount("different-capture-fixture-org")
+	if w := capture(60); w != proved {
+		t.Fatalf("capture from another account changed the stored window: %+v", w)
 	}
 }
 

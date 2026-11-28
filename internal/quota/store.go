@@ -312,8 +312,12 @@ func (r *SnapshotReader) Windows(ctx context.Context, client Client) ([]Window, 
 	if r.version.Schema >= identitySchemaVersion {
 		table = "quota_windows_v2"
 	}
+	evidence := "0"
+	if r.version.Schema >= store.ClaudeLocalQuotaSchemaVersion {
+		evidence = "account_evidence"
+	}
 	rows, err := r.tx.QueryContext(ctx, `SELECT window_key, source, observed_at, vendor_order, window_minutes,
-			window_minutes_reason, label, used_percent, resets_at, observed_reset_at
+			window_minutes_reason, label, used_percent, resets_at, observed_reset_at, `+evidence+`
 		FROM `+table+` WHERE client = ? ORDER BY vendor_order`, string(client))
 	if err != nil {
 		return nil, err
@@ -325,7 +329,7 @@ func (r *SnapshotReader) Windows(ctx context.Context, client Client) ([]Window, 
 		var w Window
 		var source, observedAtText, minutesReason, resetsAtText, observedResetAtText string
 		if err := rows.Scan(&w.WindowKey, &source, &observedAtText, &w.VendorOrder, &w.WindowMinutes, &minutesReason,
-			&w.Label, &w.UsedPercent, &resetsAtText, &observedResetAtText); err != nil {
+			&w.Label, &w.UsedPercent, &resetsAtText, &observedResetAtText, &w.AccountEvidence); err != nil {
 			return nil, err
 		}
 		w.Source = Source(source)
@@ -388,6 +392,48 @@ func pruneWindows(ctx context.Context, tx quotaSQL, client Client, accountID str
 		strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",") + `)`
 	_, err := tx.ExecContext(ctx, query, args...)
 	return err
+}
+
+// Only a successful model listing can remove omitted Claude model windows.
+// Compare parsed times: RFC3339Nano text can have both offsets and varying precision.
+func pruneClaudeModelWindows(ctx context.Context, q *sql.Conn, observedAt time.Time, keys []string) error {
+	keep := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		keep[key] = true
+	}
+	rows, err := q.QueryContext(ctx, `SELECT window_key, observed_at FROM quota_windows_v2
+		WHERE client='claude' AND account_id='' AND window_key GLOB ?`, claudeModelPrefix+"?*")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var remove []string
+	for rows.Next() {
+		var key, at string
+		if err := rows.Scan(&key, &at); err != nil {
+			return err
+		}
+		if keep[key] {
+			continue
+		}
+		storedAt, err := time.Parse(timeLayout, at)
+		if err != nil {
+			return err
+		}
+		if !storedAt.After(observedAt) {
+			remove = append(remove, key)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, key := range remove {
+		if _, err := q.ExecContext(ctx, `DELETE FROM quota_windows_v2
+			WHERE client='claude' AND account_id='' AND window_key=?`, key); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PutEnvelope persists the client-level half of Envelope that Window rows do

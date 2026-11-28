@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/platform"
 	"golang.org/x/sys/unix"
 )
 
@@ -70,42 +71,106 @@ func rereadClaudeLocalConfig(home string) (*claudeLocalConfig, error) {
 	return claudeConfigProcessCache.read(home, true)
 }
 
-func (c *claudeConfigCache) read(home string, force bool) (*claudeLocalConfig, error) {
+func openClaudeConfig(home string) (*os.File, os.FileInfo, error) {
 	// G2 has not established the location for a custom Claude config directory.
 	if _, custom := os.LookupEnv("CLAUDE_CONFIG_DIR"); custom || home == "" {
-		return nil, errClaudeLocalConfigUnavailable
+		return nil, nil, errClaudeLocalConfigUnavailable
 	}
 	path := filepath.Join(home, ".claude.json")
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	// Nonblocking open lets us reject non-regular files without waiting for a
 	// writer if the configuration path has been replaced by a FIFO.
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		c.path, c.config = "", nil
-		return nil, errClaudeLocalConfigUnavailable
+		return nil, nil, errClaudeLocalConfigUnavailable
 	}
 	file := os.NewFile(uintptr(fd), path)
-	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxClaudeConfigSize {
-		c.path, c.config = "", nil
-		return nil, errClaudeLocalConfigUnavailable
+		file.Close()
+		return nil, nil, errClaudeLocalConfigUnavailable
 	}
+	return file, info, nil
+}
+
+func (c *claudeConfigCache) read(home string, force bool) (*claudeLocalConfig, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	file, info, err := openClaudeConfig(home)
+	if err != nil {
+		c.path, c.config = "", nil
+		return nil, err
+	}
+	defer file.Close()
+	path := file.Name()
 	if !force && c.path == path && c.size == info.Size() && c.mtime.Equal(info.ModTime()) {
 		return c.config, c.err
 	}
 	reader := &io.LimitedReader{R: file, N: maxClaudeConfigSize + 1}
 	config, decodeErr := decodeClaudeLocalConfig(reader)
-	after, err := file.Stat()
-	if err != nil || reader.N == 0 || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
+	if !claudeConfigUnchanged(file, info, reader) {
 		c.path, c.config = "", nil
 		return nil, errClaudeLocalConfigUnavailable
 	}
 	c.path, c.size, c.mtime = path, info.Size(), info.ModTime()
 	c.config, c.err = config, decodeErr
 	return c.config, c.err
+}
+
+func claudeConfigUnchanged(file *os.File, info os.FileInfo, reader *io.LimitedReader) bool {
+	after, err := file.Stat()
+	return err == nil && reader.N != 0 && info.Size() == after.Size() && info.ModTime().Equal(after.ModTime())
+}
+
+// StatusLineAccountEvidence carries an optional, opaque comparison from the
+// capture process. Only the capture transaction decides if it is evidence.
+type StatusLineAccountEvidence struct {
+	comparison *claudeComparison
+}
+
+// ReadStatusLineAccountEvidence reads only the session's account and the
+// existing identity key. It never creates a missing key or state directory.
+func ReadStatusLineAccountEvidence(home, stateRoot string) StatusLineAccountEvidence {
+	file, info, err := openClaudeConfig(home)
+	if err != nil {
+		return StatusLineAccountEvidence{}
+	}
+	defer file.Close()
+	reader := &io.LimitedReader{R: file, N: maxClaudeConfigSize + 1}
+	d := json.NewDecoder(reader)
+	d.UseNumber()
+	var email, org string
+	_, err = decodeClaudeConfigObject(d, map[string]any{
+		"oauthAccount": func() error {
+			_, err := decodeClaudeConfigObject(d, map[string]any{
+				"emailAddress": &email, "organizationUuid": &org,
+			})
+			return err
+		},
+	})
+	if err != nil {
+		return StatusLineAccountEvidence{}
+	}
+	if _, err := d.Token(); err != io.EOF || !claudeConfigUnchanged(file, info, reader) {
+		return StatusLineAccountEvidence{}
+	}
+	email, _, _, ok := maskedIdentityEmail(email)
+	if !ok || org == "" {
+		return StatusLineAccountEvidence{}
+	}
+	root, err := platform.GuardStateRoot(stateRoot)
+	if err != nil {
+		return StatusLineAccountEvidence{}
+	}
+	dir, err := openClaudeIdentityDir(root)
+	if err != nil {
+		return StatusLineAccountEvidence{}
+	}
+	defer dir.Close()
+	key, err := readClaudeIdentityKey(int(dir.Fd()))
+	if err != nil {
+		return StatusLineAccountEvidence{}
+	}
+	return StatusLineAccountEvidence{comparison: deriveClaudeComparison(key, claudeSubscriptionKind, email, "org:"+org)}
 }
 
 func decodeClaudeLocalConfig(r io.Reader) (*claudeLocalConfig, error) {

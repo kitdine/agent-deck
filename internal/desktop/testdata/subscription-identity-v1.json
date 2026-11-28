@@ -99,7 +99,7 @@
           ],
           "reason": null
         },
-        "quota_association": null
+        "quota_association": "unconfirmed"
       },
       "failure_detail": null,
       "quota_context": null,

@@ -215,7 +215,8 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 		}
 	}
 	var obs IdentityObservation
-	if config, err := readClaudeLocalConfig(s.ClaudeHome); err == nil {
+	config, configErr := readClaudeLocalConfig(s.ClaudeHome)
+	if configErr == nil {
 		obs = config.identity(g.root, s.now())
 	}
 	local := obs.State == IdentityIdentified
@@ -273,6 +274,36 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 	current, err := s.Store.CommittedClaudeContext(ctx, c)
 	if err != nil {
 		return false, nil
+	}
+	if local {
+		windows := config.localWindows(obs.claude)
+		if len(windows.windows) > 0 {
+			if !hasRefreshBudget(ctx, refreshWriteAndCleanup) {
+				return false, nil
+			}
+			out, err := s.Store.CommitClaudeLocal(ctx, c, current.Generation, windows, ClaudeLocalPassive, identity, ClaudeUsageSchedule{})
+			if err != nil || out != WriteCommitted {
+				return false, nil
+			}
+			if !gatePublished && current.Gate == CaptureBlocked {
+				current, err = s.Store.CommittedClaudeContext(ctx, c)
+				if err != nil {
+					return false, nil
+				}
+				if stamp, ok := refreshBootStamp(); ok && current.Generation == current.ConfirmedGeneration {
+					if !hasRefreshBudget(ctx, refreshWriteAndCleanup) {
+						return false, nil
+					}
+					out, err := s.Store.PublishClaudeCaptureGate(ctx, c, current.Generation, stamp)
+					if err != nil || out != WriteCommitted {
+						return false, nil
+					}
+					gatePublished = true
+					current.Gate = CaptureOpen
+					current.OpenedAt = stamp
+				}
+			}
+		}
 	}
 	if identity.Invalidation != "" {
 		usageDue = true

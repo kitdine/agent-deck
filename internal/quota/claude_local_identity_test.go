@@ -30,7 +30,7 @@ func TestClaudeLocalIdentityKeepsLegacyBaseline(t *testing.T) {
 	legacy := classifyClaudeIdentity(status, func(email, org string) (*claudeComparison, error) {
 		return compareClaudeIdentity(root.root, email, org)
 	})
-	now := time.Now().UTC()
+	now := time.UnixMilli(config.usage.FetchedAtMS).UTC().Add(3 * time.Second)
 	local := config.identity(root.root, now)
 	if legacy.claude == nil || local.claude == nil || *local.claude != *legacy.claude {
 		t.Fatal("the same identity derives a different comparison value")
@@ -97,8 +97,8 @@ func TestClaudeLocalIdentityKeepsLegacyBaseline(t *testing.T) {
 		FROM quota_identities WHERE client='claude'`).Scan(&source, &storedCorrelation, &windows); err != nil {
 		t.Fatal(err)
 	}
-	if legacyCorrelation == "" || storedCorrelation != legacyCorrelation || source != "claude_local_config" || windows != 1 || idCalls != 2 || usageCalls != 2 {
-		t.Fatal("local identity refresh spent a subprocess interval or changed the legacy baseline or windows")
+	if legacyCorrelation == "" || storedCorrelation != legacyCorrelation || source != "claude_local_config" || windows != 3 || idCalls != 2 || usageCalls != 2 {
+		t.Fatal("local refresh spent a subprocess interval, changed the legacy baseline, or failed to merge cache windows")
 	}
 }
 

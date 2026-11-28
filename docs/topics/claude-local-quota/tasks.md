@@ -26,7 +26,7 @@ created: 2026-11-27
 | --- | --- | --- |
 | 1. `claude-quota-schema` | [x] | [x] |
 | 2. `claude-local-identity` | [x] | [x] |
-| 3. `claude-local-windows` | [ ] | [ ] |
+| 3. `claude-local-windows` | [x] | [x] |
 | 4. `claude-refresh-policy` | [ ] | [ ] |
 | 5. `claude-quota-cli` | [ ] | [ ] |
 | 6. `claude-quota-sampling` | [ ] | [ ] |

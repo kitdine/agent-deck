@@ -122,15 +122,15 @@ func TestClaudeUsageCommitAndCapturePublishAreSeparate(t *testing.T) {
 	if err != nil || state.Gate != CaptureBlocked || state.ConfirmedGeneration != 1 || !state.InvalidatedAt.IsZero() {
 		t.Fatalf("after usage=%+v: %v", state, err)
 	}
-	out, err = s.RecordStatusLineCapture(ctx, at.Add(2*time.Minute), nil, windows)
+	out, err = s.RecordStatusLineCapture(ctx, at.Add(2*time.Minute), nil, windows, nil)
 	requireQuotaOutcome(t, out, err, WriteDropped)
 	third := startIdentityCycle(t, ctx, s, lock, at.Add(2*time.Minute))
 	out, err = s.PublishClaudeCaptureGate(ctx, third, 1, stamp)
 	requireQuotaOutcome(t, out, err, WriteCommitted)
-	out, err = s.RecordStatusLineCapture(ctx, at.Add(2*time.Minute), &stamp, windows)
+	out, err = s.RecordStatusLineCapture(ctx, at.Add(2*time.Minute), &stamp, windows, nil)
 	requireQuotaOutcome(t, out, err, WriteDropped)
 	newer := BootStamp{Boot: "boot-a", Mono: 21}
-	out, err = s.RecordStatusLineCapture(ctx, at.Add(2*time.Minute), &newer, windows)
+	out, err = s.RecordStatusLineCapture(ctx, at.Add(2*time.Minute), &newer, windows, nil)
 	requireQuotaOutcome(t, out, err, WriteCommitted)
 }
 

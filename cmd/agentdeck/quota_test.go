@@ -69,6 +69,40 @@ func quotaClientFromJSON(t *testing.T, data map[string]any, name string) map[str
 	return nil
 }
 
+func TestQuotaCommandProjectsInvalidatedClaudeWithoutFailure(t *testing.T) {
+	withTestHome(t, t.TempDir())
+	state := filepath.Join(t.TempDir(), "state")
+	seedQuotaState(t, state, func(s *quota.Settings) {
+		s.ProbeEnabled, s.ProbeClients = true, []quota.Client{quota.ClientClaude}
+	}, "claude")
+	db, err := store.Open(t.Context(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.DB.Exec(`INSERT INTO quota_envelopes_v2(client,capture_gate,context_generation,invalidated_at,invalidated_reason,
+		failure,failure_observed_at) VALUES('claude','blocked',1,'2026-11-20T00:00:00Z','context_changed',
+		'probe_failed','2026-11-20T00:01:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	client := quotaClientFromJSON(t, runJSON(t, "--state-dir", state, "--format", "json", "quota"), "claude")
+	if client["failure"] != nil || client["source"] != nil || client["observed_at"] != nil || client["tightest_window_key"] != nil ||
+		client["reset_allowance_reason"] != "not_reported" || client["plan_reason"] != "not_reported" || client["quota_context"] == nil {
+		t.Fatalf("invalidated quota JSON: %+v", client)
+	}
+	if windows, ok := client["windows"].([]any); !ok || len(windows) != 0 {
+		t.Fatalf("invalidated quota windows = %#v", client["windows"])
+	}
+	var out bytes.Buffer
+	if err := run([]string{"--state-dir", state, "quota"}, bytes.NewReader(nil), &out); err != nil {
+		t.Fatal(err)
+	}
+	const want = "Claude, plan not reported\n  account attribution cannot be confirmed\n  reset allowance: not reported\n"
+	if out.String() != want {
+		t.Fatalf("invalidated quota text = %q, want %q", out.String(), want)
+	}
+}
+
 func TestQuotaCommandOnAFreshInstallReportsReadingOff(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "state")
 	withTestHome(t, t.TempDir())

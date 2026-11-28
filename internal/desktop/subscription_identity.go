@@ -108,9 +108,9 @@ func projectSubscriptionFacts(ctx context.Context, out *SubscriptionClient, r *q
 		i.OrganizationName = optional(row.Display.OrganizationName)
 		i.PlanDisplay = subscriptionPlan(src, row.Display.Plan)
 	}
-	if c == quota.ClientCodex && i.State == "identified" {
+	if i.State == "identified" {
 		i.QuotaAssociation = optional("unconfirmed")
-		if i.Freshness == "current" && row.SuccessSeq > 0 && row.AssociationSeq == row.SuccessSeq && u.Seq == row.SuccessSeq {
+		if c == quota.ClientCodex && i.Freshness == "current" && row.SuccessSeq > 0 && row.AssociationSeq == row.SuccessSeq && u.Seq == row.SuccessSeq {
 			// The frozen IdentityRecord exposes the sequence, not the verdict.
 			var confirmed bool
 			if err := tx.QueryRowContext(ctx, `SELECT association='confirmed' FROM quota_identities WHERE client='codex'`).Scan(&confirmed); err != nil {
@@ -122,6 +122,20 @@ func projectSubscriptionFacts(ctx context.Context, out *SubscriptionClient, r *q
 		}
 	}
 	return nil
+}
+
+func projectClaudeAttribution(out *SubscriptionClient, windows []quota.Window) {
+	i := out.Identity
+	if i == nil || i.State != "identified" || i.Freshness != "current" || len(windows) == 0 {
+		return
+	}
+	for _, w := range windows {
+		if w.AccountEvidence != 1 {
+			return
+		}
+	}
+	out.AttributionConfirmed = true
+	i.QuotaAssociation = optional("confirmed")
 }
 
 // Read the same gate inputs as provider.Current and LatestObservedProvider,

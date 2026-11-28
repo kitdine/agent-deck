@@ -219,30 +219,17 @@ func subscriptionClient(ctx context.Context, qs *quota.SnapshotReader, tx *sql.T
 	if err := projectSubscriptionFacts(ctx, &out, qs, tx, client, usage, now, interval); err != nil {
 		return SubscriptionClient{}, err
 	}
-	windowSource, windowObservedAt := newestWindowSource(windows)
-	source, observedAt := windowSource, windowObservedAt
-	if hasRecord && rec.ObservedAt.After(observedAt) {
+	if out.QuotaContext != nil && len(windows) == 0 {
+		return out, nil
+	}
+	source, observedAt := newestWindowSource(windows)
+	if (client == quota.ClientCodex || len(windows) == 0) && hasRecord && rec.ObservedAt.After(observedAt) {
 		source, observedAt = rec.Source, rec.ObservedAt
 	}
-	// PutEnvelope clears Failure only on a genuine success, so Failure != ""
-	// alone proves the envelope's own route (Codex app-server, or Claude
-	// prose) failed more recently than its own ObservedAt — including for a
-	// manual failure, which deliberately leaves FailureAt untouched
-	// (GS-R3-F1) and so cannot be compared against observedAt the way a
-	// background failure's FailureAt can (WC-R1-F1). The one route that
-	// bypasses the envelope entirely is Claude's status-line: a status-line
-	// window newer than the envelope's own ObservedAt is a success the
-	// envelope never recorded, and it supersedes a stale prose failure.
-	//
-	// Codex PR #5 seventh review, P2: this must compare against
-	// FailureObservedAt, the failed attempt's own instant, not ObservedAt
-	// (the envelope's last *success*, which PutEnvelopeFailure leaves
-	// untouched). A status-line reading newer than the old success but
-	// older than a later prose failure was wrongly read as superseding that
-	// failure, hiding it even though the failure is the freshest thing that
-	// happened.
-	supersededByStatusLine := windowSource == quota.SourceClaudeStatusLine && usage.FailureOrderKnown && windowObservedAt.After(rec.FailureObservedAt)
-	failed := hasRecord && rec.Failure != "" && !supersededByStatusLine
+	// A passive cache read and StatusLine can coexist with a /usage failure.
+	// Compare with the actual failed attempt, including manual attempts.
+	failed := hasRecord && rec.Failure != "" &&
+		!(client == quota.ClientClaude && usage.ClaudeFailureSuperseded(windows))
 	if failed && client == quota.ClientClaude && rec.Failure == quota.ReasonParseFailed {
 		switch usage.Detail {
 		case quota.DetailMissingLine, quota.DetailShapeInvalid, quota.DetailTimezoneUnresolved:
@@ -302,6 +289,9 @@ func subscriptionClient(ctx context.Context, qs *quota.SnapshotReader, tx *sql.T
 	}
 	out.ObservedResetAt = timeText(observedResetAt)
 
+	if client == quota.ClientClaude {
+		projectClaudeAttribution(&out, windows)
+	}
 	if client == quota.ClientCodex {
 		if !hasRecord || rec.ObservedAt.IsZero() {
 			absent(quota.ReasonNotReported)
@@ -390,6 +380,8 @@ func sourceText(source quota.Source) *string {
 		name = "claude_statusline"
 	case quota.SourceClaudeProse:
 		name = "claude_usage_prose"
+	case quota.SourceClaudeLocalCache:
+		name = "claude_local_cache"
 	default:
 		return nil
 	}

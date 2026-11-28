@@ -94,3 +94,35 @@ G2 未执行，`CLAUDE_CONFIG_DIR` 分支保持关闭；G4 未执行，保留 `a
 完成门禁：NOT_VERIFIED
 
 提交后在提交状态上补记证据并查询门禁。
+
+## Round 3 — 2026-11-28
+
+### 📋 P3 修复的跨 harness 复核
+
+📊 总分 9/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：Antigravity Gemini 4 Neon，`thought_level` high，冷上下文只读会话，请求号 `v080-claude-local-quota-t3-rereview-e11-a2`（与任务 3 的修复同批，各自给出结论）。
+- **Reviewed state**：已提交的 `50903c67` 中的 `decodeClaudeLocalConfig` 与 `TestClaudeLocalConfigStructureAndCacheAccount`；评审方确认工作区中两者与该提交一致。
+- **Method**：第 2 轮复评与修复作者同为 Claude，不满足复评须由不同 harness 进行的要求，因此由不同 harness 补做复核：核对修复与 A1 其余规则、缓冲的边界与生命周期，定向运行相关测试。
+
+#### 🔴 必须修复
+
+无开放发现。CLQ-T2-R1-F1 已关闭，没有新发现。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+缓存段内的形状、类型与重复键错误只作废缓存；语法错误、末尾多余内容、两段都缺、顶层重复键与 `accountUuid` 有效性的规则不变；缓冲受 8 MiB 上限约束，只在闭包内存在。
+
+#### 📝 总结
+
+任务 2 的 P3 修复经不同 harness 复核通过。
+
+完成门禁：VERIFIED
+
+`claude-local-quota:claude-local-identity` 已在 `50903c67` 的状态上查询为 VERIFIED。

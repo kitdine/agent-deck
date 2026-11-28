@@ -88,6 +88,7 @@ func TestSubscriptionIdentityReadsPre39Schema(t *testing.T) {
 	projectionSeed(t, core, at)
 	seedClaudeProjectionIdentity(t, core, at)
 	projectionSQL(t, core, `ALTER TABLE quota_identities DROP COLUMN identity_source`)
+	projectionSQL(t, core, `ALTER TABLE quota_windows_v2 DROP COLUMN account_evidence`)
 	projectionSQL(t, core, `UPDATE schema_metadata SET version=?`, store.QuotaSessionSamplesSchemaVersion)
 
 	projection, err := (Service{}).BuildSubscription(t.Context(), core, at)
@@ -102,6 +103,10 @@ func TestSubscriptionIdentityReadsPre39Schema(t *testing.T) {
 		if i == nil || i.Source != want.source || i.PlanDisplay == nil || i.PlanDisplay.Source != want.source {
 			t.Fatalf("wrong legacy identity for %s: %+v", want.client, i)
 		}
+	}
+	claude := subscriptionFor(t, projection, "claude")
+	if claude.AttributionConfirmed || !reasonIs(claude.Identity.QuotaAssociation, "unconfirmed") || len(claude.Windows) != 1 {
+		t.Fatalf("legacy window was lost or treated as proved: %+v", claude)
 	}
 }
 
@@ -265,7 +270,9 @@ func TestSubscriptionServingOverlay(t *testing.T) {
 			t.Fatal(err)
 		}
 		c := subscriptionFor(t, recovered.Payload.Data.Subscription, "claude")
-		if recovered.Header.PublicationID != pub.Header.PublicationID || recovered.Header.Freshness != "stale" || c.QuotaContext == nil || c.QuotaContext.Reason != "context_changed" || c.FailureDetail == nil || *c.FailureDetail != "shape_invalid" || len(c.Windows) != 0 {
+		if recovered.Header.PublicationID != pub.Header.PublicationID || recovered.Header.Freshness != "stale" ||
+			c.QuotaContext == nil || c.QuotaContext.Reason != "context_changed" || c.Failure != nil || c.FailureDetail != nil ||
+			!reasonIs(c.ResetAllowanceReason, quota.ReasonNotReported) || len(c.Windows) != 0 {
 			t.Fatal("returned cached subscription", c)
 		}
 	}

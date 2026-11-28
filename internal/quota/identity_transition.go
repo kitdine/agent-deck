@@ -198,7 +198,8 @@ func invalidateClaude(ctx context.Context, q quotaSQL, gen Generation, at time.T
 		VALUES('claude',?,?,?,'blocked') ON CONFLICT(client) DO UPDATE SET
 		context_generation=excluded.context_generation,invalidated_at=excluded.invalidated_at,invalidated_reason=excluded.invalidated_reason,
 		capture_gate='blocked',confirmed_generation=-1,capture_open_boot='',capture_open_mono=0,
-		source='',observed_at='',cycle_seq=0,failure='',failure_at='',backoff_until='',failure_observed_at='',failure_detail=''`,
+		source='',observed_at='',cycle_seq=0,failure='',failure_at='',backoff_until='',failure_observed_at='',failure_detail='',
+		usage_attempted_at='',usage_unchanged_runs=0,usage_interval_seconds=0`,
 		gen, timeValue(at), reason)
 	return err
 }

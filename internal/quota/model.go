@@ -4,7 +4,11 @@
 // scheduling, alerts, wire, and CLI live in later packages/tasks.
 package quota
 
-import "time"
+import (
+	"regexp"
+	"strings"
+	"time"
+)
 
 // Client identifies which vendor client an observation or envelope is about.
 type Client string
@@ -14,14 +18,14 @@ const (
 	ClientClaude Client = "claude"
 )
 
-// Source identifies which adapter route produced an Observation. Codex has
-// one route; Claude has two, and C5's tiebreak distinguishes them.
+// Source identifies which adapter route produced an Observation.
 type Source string
 
 const (
 	SourceCodex            Source = "codex"
 	SourceClaudeStatusLine Source = "claude_status_line"
 	SourceClaudeProse      Source = "claude_prose"
+	SourceClaudeLocalCache Source = "claude_local_cache"
 )
 
 // Reason is architecture.md C6's closed set of causes for an absent or
@@ -61,10 +65,26 @@ func (r Reason) Valid() bool {
 	return false
 }
 
-// AttributionConfirmed is C8: false for Claude, true for Codex, always by
-// construction rather than a value a caller could set incorrectly.
+// AttributionConfirmed gives the default without a projected identity.
+// Claude attribution is computed over the displayed windows and identity.
 func AttributionConfirmed(c Client) bool {
 	return c == ClientCodex
+}
+
+// ClaudeFailureSuperseded reports whether a cache or StatusLine observation
+// followed the failed /usage attempt. Older schemas without its timestamp
+// cannot establish that ordering.
+func (u UsageRecord) ClaudeFailureSuperseded(windows []Window) bool {
+	if !u.FailureOrderKnown {
+		return false
+	}
+	for _, w := range windows {
+		if (w.Source == SourceClaudeStatusLine || w.Source == SourceClaudeLocalCache) &&
+			w.ObservedAt.After(u.Envelope.FailureObservedAt) {
+			return true
+		}
+	}
+	return false
 }
 
 // Codex window-key construction (C6): the vendor's limitId, with "_secondary"
@@ -78,18 +98,29 @@ func CodexWindowKey(limitID string, secondary bool) string {
 	return limitID
 }
 
-// Claude's two window keys are fixed vendor names (C6); both routes parse
-// into these same two values so one client cannot produce two vocabularies
-// for the same window depending on which route answered.
 const (
 	ClaudeWindowFiveHour = "five_hour"
 	ClaudeWindowSevenDay = "seven_day"
+	claudeModelPrefix    = "seven_day_model:"
 )
 
+var claudeModelSeparators = regexp.MustCompile(`[^a-z0-9]+`)
+
+func claudeModelWindowKey(label string) string {
+	slug := strings.Trim(claudeModelSeparators.ReplaceAllString(strings.ToLower(label), "-"), "-")
+	if slug == "" {
+		return ""
+	}
+	return claudeModelPrefix + slug
+}
+
+func isClaudeModelWindow(key string) bool {
+	slug, ok := strings.CutPrefix(key, claudeModelPrefix)
+	return ok && slug != ""
+}
+
 // ClaudeWindowMinutes maps a Claude window key to its fixed local length
-// (C3). The length is a local constant, not vendor data, because neither
-// Claude route reports one. A window key outside the two known names yields
-// ReasonNotReported for the length; the surface then labels it by name alone.
+// (C3). The length is a local constant, not vendor data.
 func ClaudeWindowMinutes(windowKey string) (minutes int, reason Reason) {
 	switch windowKey {
 	case ClaudeWindowFiveHour:
@@ -97,6 +128,9 @@ func ClaudeWindowMinutes(windowKey string) (minutes int, reason Reason) {
 	case ClaudeWindowSevenDay:
 		return 10080, ""
 	default:
+		if isClaudeModelWindow(windowKey) {
+			return 10080, ""
+		}
 		return 0, ReasonNotReported
 	}
 }
@@ -163,6 +197,8 @@ type Window struct {
 	// payload, so a surface can name where a figure came from.
 	Source     Source
 	ObservedAt time.Time
+
+	AccountEvidence int // 1 when the observation matched the Claude subscription baseline.
 
 	// VendorOrder is this window's position in the vendor's own response
 	// order (C11 — windows[] keeps vendor order, never sorted). It is
@@ -245,9 +281,7 @@ type Envelope struct {
 	Failure Reason // set when the last probe failed rather than produced a reading
 }
 
-// AttributionConfirmed is C8, derived from Client rather than stored as an
-// independently settable field: false for Claude, true for Codex, always by
-// construction. A caller cannot forget to set it or set it incorrectly.
+// AttributionConfirmed gives the default for envelopes without a projected identity.
 func (e Envelope) AttributionConfirmed() bool {
 	return AttributionConfirmed(e.Client)
 }

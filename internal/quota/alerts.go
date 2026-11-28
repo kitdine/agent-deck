@@ -194,18 +194,14 @@ func (r *SnapshotReader) dueAlerts(ctx context.Context, officialClients map[Clie
 		// parse failure -- those retained windows are not read as this
 		// account's current quota there either, and must not still generate
 		// threshold or reset alerts just because they have not yet been
-		// probed away. Only Claude's own status-line route (a success the
-		// envelope never records) can supersede a fresher prose failure.
+		// probed away. A newer cache or StatusLine window can supersede it.
 		rec, ok, err := r.Usage(ctx, client)
 		if err != nil {
 			errs = append(errs, err)
 			continue
-		} else if ok && rec.Envelope.Failure == ReasonParseFailed {
-			windowSource, windowObservedAt := newestWindowSource(windows)
-			supersededByStatusLine := windowSource == SourceClaudeStatusLine && rec.FailureOrderKnown && windowObservedAt.After(rec.Envelope.FailureObservedAt)
-			if !supersededByStatusLine {
-				continue
-			}
+		}
+		if ok && rec.Envelope.Failure == ReasonParseFailed && !rec.ClaudeFailureSuperseded(windows) {
+			continue
 		}
 		var generation Generation
 		if client == ClientClaude {
@@ -237,23 +233,6 @@ func (r *SnapshotReader) dueAlerts(ctx context.Context, officialClients map[Clie
 		}
 	}
 	return due, errors.Join(errs...)
-}
-
-// newestWindowSource is C5 at the client level: the newest window's source,
-// preferring the status-line route at equal age. Mirrors
-// desktop.newestWindowSource; kept as a separate, unexported copy here since
-// desktop's is private to that package and DueAlerts needs the same
-// supersession check subscription.go performs.
-func newestWindowSource(windows []Window) (Source, time.Time) {
-	var source Source
-	var observedAt time.Time
-	for _, w := range windows {
-		if w.ObservedAt.After(observedAt) ||
-			(w.ObservedAt.Equal(observedAt) && w.Source == SourceClaudeStatusLine && source != SourceClaudeStatusLine) {
-			source, observedAt = w.Source, w.ObservedAt
-		}
-	}
-	return source, observedAt
 }
 
 // AcknowledgeAlert records that the app delivered the notice id names. It is
