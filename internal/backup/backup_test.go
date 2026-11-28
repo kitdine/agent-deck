@@ -1145,10 +1145,17 @@ func TestPortableQuotaIdentityScrubsCoreBytes(t *testing.T) {
 	defer core.Close()
 	const old = "former-displayed-mailbox-identity-sentinel"
 	const current = "current-display-and-comparison-sentinel"
+	const source = "portable-identity-source-sentinel"
+	const attempted = "portable-usage-attempted-at-sentinel"
 	if _, err := core.DB.Exec(`PRAGMA secure_delete=OFF;
-		INSERT INTO quota_identities(client,email_masked,org_name,baseline_correlation) VALUES('claude',?,?,?);
-		UPDATE quota_identities SET email_masked=?,org_name=?,baseline_correlation=?;
-		INSERT INTO quota_envelopes_v2(client,plan_unsafe) VALUES('codex',1)`, old, old, old, current, current, current); err != nil {
+		INSERT INTO quota_identities(client,email_masked,org_name,baseline_correlation,identity_source)
+			VALUES('claude',:old,:old,:old,:source);
+		UPDATE quota_identities SET email_masked=:current,org_name=:current,baseline_correlation=:current;
+		INSERT INTO quota_envelopes_v2(client,plan_unsafe,usage_attempted_at,usage_unchanged_runs,usage_interval_seconds)
+			VALUES('claude',1,:attempted,3,300);
+		INSERT INTO quota_windows_v2(client,window_key,source,observed_at,used_percent,resets_at,account_evidence)
+			VALUES('claude','five_hour','claude_status_line','2026-11-27T00:00:00Z',25,'2026-11-27T05:00:00Z',1)`,
+		sql.Named("old", old), sql.Named("current", current), sql.Named("source", source), sql.Named("attempted", attempted)); err != nil {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "portable.adb")
@@ -1159,21 +1166,65 @@ func TestPortableQuotaIdentityScrubsCoreBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, sentinel := range []string{old, current} {
+	for _, sentinel := range []string{old, current, source, attempted} {
 		if bytes.Contains(entries[coreName], []byte(sentinel)) {
 			t.Fatal("portable core contains quota identity sentinel bytes")
 		}
+	}
+	exportRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(exportRoot, coreName), entries[coreName], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exported, err := store.OpenReadOnly(ctx, exportRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exported.Close()
+	for _, check := range []struct {
+		query string
+		want  int
+	}{
+		{`SELECT count(*) FROM quota_identities`, 0},
+		{`SELECT count(*) FROM quota_windows_v2 WHERE client='claude' AND used_percent=25 AND account_evidence=0`, 1},
+		{`SELECT count(*) FROM quota_envelopes_v2 WHERE client='claude' AND usage_attempted_at='' AND usage_unchanged_runs=0 AND usage_interval_seconds=0`, 1},
+	} {
+		var count int
+		if err := exported.DB.QueryRowContext(ctx, check.query).Scan(&count); err != nil || count != check.want {
+			t.Fatalf("exported %s = %d, want %d: %v", check.query, count, check.want, err)
+		}
+	}
+	var unchanged bool
+	if err := core.DB.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM quota_identities WHERE identity_source=?) AND
+		EXISTS(SELECT 1 FROM quota_windows_v2 WHERE account_evidence=1) AND
+		EXISTS(SELECT 1 FROM quota_envelopes_v2 WHERE usage_attempted_at=? AND usage_unchanged_runs=3 AND usage_interval_seconds=300)`,
+		source, attempted).Scan(&unchanged); err != nil || !unchanged {
+		t.Fatalf("backup changed the source quota state: %v", err)
 	}
 	target := filepath.Join(t.TempDir(), "restored")
 	if _, err := Restore(ctx, archive, target, "passphrase", syntheticMachineIdentity("target")); err != nil {
 		t.Fatal(err)
 	}
+	restored, err := store.OpenReadOnly(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	var hasQuotaRows bool
+	if err := restored.DB.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT account_evidence FROM quota_windows_v2) OR
+		EXISTS(SELECT usage_attempted_at, usage_unchanged_runs, usage_interval_seconds FROM quota_envelopes_v2) OR
+		EXISTS(SELECT identity_source FROM quota_identities)`).Scan(&hasQuotaRows); err != nil || hasQuotaRows {
+		t.Fatalf("restored quota columns should exist on empty tables, found rows=%t: %v", hasQuotaRows, err)
+	}
 	data, err := os.ReadFile(filepath.Join(target, coreName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(data, []byte(old)) || bytes.Contains(data, []byte(current)) {
-		t.Fatal("restored core contains quota identity sentinel bytes")
+	for _, sentinel := range []string{old, current, source, attempted} {
+		if bytes.Contains(data, []byte(sentinel)) {
+			t.Fatal("restored core contains quota identity sentinel bytes")
+		}
 	}
 }
 
@@ -1184,14 +1235,19 @@ func TestRestoreQuotaIdentityCompactsExternalEmptyTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Model an archive from the published identity schema, before either
-	// topic migration. Restore must migrate it as well as compact it.
+	// Model an archive from the published identity schema.
+	// Restore must migrate it as well as compact it.
 	if _, err := core.DB.Exec(`DROP TRIGGER quota_samples_on_session_delete;
 		DROP TRIGGER quota_samples_on_provider_selection;
 		DROP TRIGGER quota_samples_on_observed_provider;
 		DROP TABLE quota_session_samples;
 		DROP TABLE usage_request_facts;
 		DROP TABLE price_rule_sets;
+		ALTER TABLE quota_windows_v2 DROP COLUMN account_evidence;
+		ALTER TABLE quota_envelopes_v2 DROP COLUMN usage_attempted_at;
+		ALTER TABLE quota_envelopes_v2 DROP COLUMN usage_unchanged_runs;
+		ALTER TABLE quota_envelopes_v2 DROP COLUMN usage_interval_seconds;
+		ALTER TABLE quota_identities DROP COLUMN identity_source;
 		UPDATE schema_metadata SET version=?`, store.QuotaIdentitySchemaVersion); err != nil {
 		t.Fatal(err)
 	}

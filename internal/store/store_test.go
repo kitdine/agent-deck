@@ -551,17 +551,18 @@ func TestOpenSessionsRebuildsDocumentsWithoutEventAt(t *testing.T) {
 }
 
 func TestMigrationsRejectUnknownNewerSchema(t *testing.T) {
+	const nextSchema = 40
 	ctx := context.Background()
 	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "state.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.ExecContext(ctx, "CREATE TABLE schema_metadata (version INTEGER NOT NULL); INSERT INTO schema_metadata VALUES (?)", CurrentSchemaVersion+1); err != nil {
+	if _, err := db.ExecContext(ctx, "CREATE TABLE schema_metadata (version INTEGER NOT NULL); INSERT INTO schema_metadata VALUES (?)", nextSchema); err != nil {
 		t.Fatal(err)
 	}
 	err = migrate(ctx, db, migrations)
-	assertSchemaAhead(t, err, CurrentSchemaVersion+1)
+	assertSchemaAhead(t, err, nextSchema)
 }
 
 func seedPreassemblyQuotaState(t *testing.T, tableSQL string) string {

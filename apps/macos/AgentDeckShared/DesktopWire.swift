@@ -1736,7 +1736,7 @@ public struct DesktopSourceCoverageV2: Codable, Equatable, Sendable {
 }
 
 public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
-	public static let maximumSupportedCoreSchema = 38
+	public static let maximumSupportedCoreSchema = 39
 
 	// Schema 32 adds derived caches; 33 adds telemetry observations; 34 adds
 	// session-origin storage; 35 adds a source thread identity column and
@@ -1745,6 +1745,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 	// Schema 36 replaces quota storage; Go reprojects subscriptions on read.
 	// Schema 37 adds pricing rules and request facts and requires a rebuild.
 	// Schema 38 adds local quota samples and can retain a schema-37 publication.
+	// Schema 39 adds local quota attribution and scheduling and can retain schemas 37 and 38.
 	// Keep these exceptions aligned with Go.
 	public static func compatibleCoreSchema(stored: Int, current: Int) -> Bool {
 		guard stored > 0, current <= maximumSupportedCoreSchema else { return false }
@@ -1754,6 +1755,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 			|| ((31...34).contains(stored) && current == 35)
 			|| ((31...35).contains(stored) && current == 36)
 			|| (stored == 37 && current == 38)
+			|| ((37...38).contains(stored) && current == 39)
 	}
 	public let stateIdentity: String
 	public let coreEpoch: Int64

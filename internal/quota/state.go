@@ -12,6 +12,8 @@ type Observation struct {
 	AccountID string
 	WindowKey string
 
+	AccountEvidence int // Zero denotes an observation without account evidence.
+
 	// Pool and Slot retain vendor window identity for explicit samples.
 	// The ordinary rolling cache only needs WindowKey.
 	Pool   string

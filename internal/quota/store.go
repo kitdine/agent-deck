@@ -151,18 +151,19 @@ func writeQuotaWindow(ctx context.Context, tx quotaSQL, obs Observation, generat
 	if _, err := tx.ExecContext(ctx, `INSERT INTO quota_windows_v2(
 			client, account_id, window_key, source, observed_at, vendor_order,
 			window_minutes, window_minutes_reason, label, used_percent, resets_at,
-			observed_reset_at, prior_used_percent, prior_observed_at, context_generation, cycle_seq
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			observed_reset_at, prior_used_percent, prior_observed_at, context_generation, cycle_seq, account_evidence
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(client, account_id, window_key) DO UPDATE SET
 			source=excluded.source, observed_at=excluded.observed_at, vendor_order=excluded.vendor_order,
 			window_minutes=excluded.window_minutes, window_minutes_reason=excluded.window_minutes_reason,
 			label=excluded.label, used_percent=excluded.used_percent, resets_at=excluded.resets_at,
 			observed_reset_at=excluded.observed_reset_at,
 			prior_used_percent=excluded.prior_used_percent, prior_observed_at=excluded.prior_observed_at,
-            context_generation=excluded.context_generation, cycle_seq=excluded.cycle_seq`,
+			context_generation=excluded.context_generation, cycle_seq=excluded.cycle_seq,
+			account_evidence=excluded.account_evidence`,
 		string(obs.Client), digest, obs.WindowKey, string(obs.Source), obs.ObservedAt.Format(timeLayout), obs.VendorOrder,
 		obs.WindowMinutes, string(obs.WindowMinutesReason), obs.Label, obs.UsedPercent, obs.ResetsAt.Format(timeLayout),
-		stickyText, priorUsedPercent, priorObservedAt, generation, seq,
+		stickyText, priorUsedPercent, priorObservedAt, generation, seq, obs.AccountEvidence,
 	); err != nil {
 		return false, false, time.Time{}, err
 	}
