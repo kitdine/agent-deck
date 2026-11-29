@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -370,6 +371,11 @@ func (s *Store) PruneWindows(ctx context.Context, client Client, accountID strin
 	if allowed, err := legacyQuotaWriteAllowed(ctx, tx, client); !allowed || err != nil {
 		return err
 	}
+	if client == ClientClaude {
+		if err := retainPrunedResets(ctx, tx, func(key string) bool { return !slices.Contains(keep, key) }); err != nil {
+			return err
+		}
+	}
 	if err := pruneWindows(ctx, tx, client, accountID, keep); err != nil {
 		return err
 	}
@@ -396,7 +402,7 @@ func pruneWindows(ctx context.Context, tx quotaSQL, client Client, accountID str
 
 // Only a successful model listing can remove omitted Claude model windows.
 // Compare parsed times: RFC3339Nano text can have both offsets and varying precision.
-func pruneClaudeModelWindows(ctx context.Context, q *sql.Conn, observedAt time.Time, keys []string) error {
+func pruneClaudeModelWindows(ctx context.Context, q quotaSQL, observedAt time.Time, keys []string) error {
 	keep := make(map[string]bool, len(keys))
 	for _, key := range keys {
 		keep[key] = true
@@ -426,6 +432,11 @@ func pruneClaudeModelWindows(ctx context.Context, q *sql.Conn, observedAt time.T
 	}
 	if err := rows.Err(); err != nil {
 		return err
+	}
+	if len(remove) != 0 {
+		if err := retainPrunedResets(ctx, q, func(key string) bool { return slices.Contains(remove, key) }); err != nil {
+			return err
+		}
 	}
 	for _, key := range remove {
 		if _, err := q.ExecContext(ctx, `DELETE FROM quota_windows_v2

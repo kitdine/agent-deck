@@ -13,6 +13,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// refreshContext gives one refresh its whole budget, so a test that runs
+// several does not spend it on setup and earlier runs.
+func refreshContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), RefreshTimeout)
+	t.Cleanup(cancel)
+	return ctx
+}
+
 func refreshFixture(t *testing.T) (context.Context, *RefreshCore, *store.Lock) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), RefreshTimeout)

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type valuationUsage struct {
@@ -35,11 +36,10 @@ func windowUsage(input ValuationInput, period ObservationPeriod, pool string, am
 		accountMismatch := input.Client == ClientCodex && sampledAccount != "" &&
 			call.AccountDigest != "" && call.AccountDigest != sampledAccount
 
-		if !period.contains(call.OccurredAt) {
+		if !input.ordersCall(period, call.OccurredAt) {
 			// Unknown times and calls during probe acquisition may affect the observed change.
-			at := call.OccurredAt.UTC()
-			if at.IsZero() || (!at.Before(input.Before.ProbeStartedAt.UTC()) &&
-				!at.After(input.After.ProbeCompletedAt.UTC())) {
+			at := call.OccurredAt
+			if at.IsZero() || input.Before.readingUncertain(at) || input.After.readingUncertain(at) {
 				if selected {
 					usage.unsettled = true
 				} else if !accountMismatch {
@@ -72,6 +72,14 @@ func windowUsage(input ValuationInput, period ObservationPeriod, pool string, am
 		usage.add(call)
 	}
 	return usage
+}
+
+// ordersCall reports whether a call lies after the start reading and before
+// the finish reading.
+func (input ValuationInput) ordersCall(period ObservationPeriod, at time.Time) bool {
+	return period.contains(at) &&
+		!(input.Before.fetched() && input.Before.readingUncertain(at)) &&
+		!(input.After.fetched() && input.After.readingUncertain(at))
 }
 
 func (usage *valuationUsage) add(call ValuationCall) {

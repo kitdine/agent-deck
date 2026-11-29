@@ -127,6 +127,12 @@ func (s *Store) ApplyClaudeIdentity(ctx context.Context, cycle RefreshCycle, obs
 				return false, err
 			}
 		}
+		if prior.kind == "" && next.keyID != "" {
+			// The first baseline has no earlier key to report a reset against.
+			if err := invalidateClaudeSamplesForKey(ctx, conn, next.keyID); err != nil {
+				return false, err
+			}
+		}
 		if obs.claude != nil {
 			result.proof = &claudeReconfirmProof{owner: s, seq: cycle.seq, correlation: obs.claude.correlation}
 		}

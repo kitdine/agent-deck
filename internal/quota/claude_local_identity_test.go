@@ -10,7 +10,8 @@ import (
 
 func TestClaudeLocalIdentityKeepsLegacyBaseline(t *testing.T) {
 	useDefaultClaudeConfigDir(t)
-	ctx, root, lock := refreshFixture(t)
+	_, root, lock := refreshFixture(t)
+	ctx := t.Context()
 	home := t.TempDir()
 	sample, err := os.ReadFile(sampleClaudeConfig)
 	if err != nil {
@@ -46,7 +47,7 @@ func TestClaudeLocalIdentityKeepsLegacyBaseline(t *testing.T) {
 	}
 	run := func(trigger Trigger) ClaudeContext {
 		t.Helper()
-		cycle, guard, err := s.RunRefresh(ctx, root, lock, trigger, map[Client]Reason{ClientClaude: ""})
+		cycle, guard, err := s.RunRefresh(refreshContext(t), root, lock, trigger, map[Client]Reason{ClientClaude: ""})
 		if err != nil || guard == nil {
 			t.Fatal("refresh failed", err)
 		}
@@ -121,7 +122,8 @@ func TestClaudeLocalIdentityFallbackClassification(t *testing.T) {
 			status: `{"loggedIn":false}`, state: IdentitySignedOut, invalidated: InvalidatedSignedOut, custom: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, root, lock := refreshFixture(t)
+			_, root, lock := refreshFixture(t)
+			ctx := t.Context()
 			home := t.TempDir()
 			writeClaudeConfig(t, home, []byte(tc.config))
 			if tc.custom {
@@ -142,7 +144,7 @@ func TestClaudeLocalIdentityFallbackClassification(t *testing.T) {
 			}
 			run := func(trigger Trigger) ClaudeContext {
 				t.Helper()
-				cycle, guard, err := s.RunRefresh(ctx, root, lock, trigger, map[Client]Reason{ClientClaude: ""})
+				cycle, guard, err := s.RunRefresh(refreshContext(t), root, lock, trigger, map[Client]Reason{ClientClaude: ""})
 				if err != nil || guard == nil {
 					t.Fatal("refresh failed", err)
 				}

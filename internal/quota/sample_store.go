@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -16,13 +17,18 @@ const (
 )
 
 // sampleEndpoint is the on-disk whitelist. Probe result metadata and account
-// IDs are kept out of it even when supplied by the adapter.
+// IDs are kept out of it even when supplied by the adapter. A Claude file
+// endpoint keeps its fetch time, its derived account comparison and the ID of
+// the local key behind it; a text endpoint, including every older Claude
+// sample, has none of them.
 type sampleEndpoint struct {
 	Version          int            `json:"version"`
 	ProbeStartedAt   time.Time      `json:"probe_started_at"`
 	ProbeCompletedAt time.Time      `json:"probe_completed_at"`
+	ObservedAt       *time.Time     `json:"observed_at,omitempty"`
 	Source           Source         `json:"source"`
 	AccountDigest    string         `json:"account_digest,omitempty"`
+	AccountKeyID     string         `json:"account_key_id,omitempty"`
 	Windows          []sampleWindow `json:"windows"`
 }
 
@@ -101,6 +107,50 @@ func saveSample(ctx context.Context, tx *sql.Tx, client Client, sessionID, gener
 	return requireSampleChange(result, err)
 }
 
+// retainPrunedResets keeps the reset recorded for a Claude window about to be
+// pruned, so that a window returning before finish cannot hide it. Only the
+// earliest one after the start reading matters: if the finish reading precedes
+// it, the finish reading also precedes every later one.
+func retainPrunedResets(ctx context.Context, q quotaSQL, pruned func(key string) bool) error {
+	installed, err := sampleTableExists(ctx, q)
+	if err != nil || !installed {
+		return err
+	}
+	var raw string
+	err = q.QueryRowContext(ctx, `SELECT start_json FROM quota_session_samples WHERE client='claude' AND slot='active'`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	start, err := decodeValuationEndpoint(raw)
+	if err != nil {
+		// An unreadable sample fails its own finish, not the ordinary cache.
+		return nil
+	}
+	from, _ := start.readingBounds()
+	for i, window := range start.Windows {
+		if !pruned(window.WindowKey) {
+			continue
+		}
+		_, reset, err := queryStored(ctx, q, ClientClaude, "", window.WindowKey)
+		if err != nil {
+			return err
+		}
+		known := window.HasObservedResetAt && !window.ObservedResetAt.Before(from)
+		if reset.Before(from) || (known && !reset.Before(window.ObservedResetAt)) {
+			continue
+		}
+		if _, err := q.ExecContext(ctx, `UPDATE quota_session_samples SET start_json=json_set(start_json, ?, ?)
+			WHERE client='claude' AND slot='active'`,
+			fmt.Sprintf("$.windows[%d].observed_reset_at", i), reset.UTC().Format(timeLayout)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func requireSampleChange(result sql.Result, err error) error {
 	if err != nil {
 		return err
@@ -147,6 +197,20 @@ func invalidateSamplesIfInstalled(ctx context.Context, tx quotaSQL, client Clien
 		return err
 	}
 	return deleteClientSamples(ctx, tx, client)
+}
+
+// A digest made under another key can no longer be compared. Text samples
+// have no key and stay.
+func invalidateClaudeSamplesForKey(ctx context.Context, tx quotaSQL, keyID string) error {
+	installed, err := sampleTableExists(ctx, tx)
+	if err != nil || !installed {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM quota_session_samples WHERE client='claude'
+		AND (CASE WHEN json_valid(start_json) THEN json_extract(start_json, '$.account_key_id') END NOT IN ('', ?)
+			OR CASE WHEN json_valid(finish_json) THEN json_extract(finish_json, '$.account_key_id') END NOT IN ('', ?))`,
+		keyID, keyID)
+	return err
 }
 
 // Compared with checking only the most recent cache account, comparing the

@@ -253,7 +253,8 @@ func TestCommitClaudeLocalModesAndCycleOrdering(t *testing.T) {
 
 func TestClaudeLocalRefreshConfirmsCurrentAccountBeforeUsage(t *testing.T) {
 	useDefaultClaudeConfigDir(t)
-	ctx, root, lock := refreshFixture(t)
+	_, root, lock := refreshFixture(t)
+	ctx := t.Context()
 	home := t.TempDir()
 	at := time.Now().UTC().Truncate(time.Millisecond)
 	writeAccount := func(account string) {
@@ -278,7 +279,7 @@ func TestClaudeLocalRefreshConfirmsCurrentAccountBeforeUsage(t *testing.T) {
 	}
 	run := func() ClaudeContext {
 		t.Helper()
-		cycle, guard, err := s.RunRefresh(ctx, root, lock, TriggerBackground, map[Client]Reason{ClientClaude: ""})
+		cycle, guard, err := s.RunRefresh(refreshContext(t), root, lock, TriggerBackground, map[Client]Reason{ClientClaude: ""})
 		if err != nil || guard == nil {
 			t.Fatalf("refresh: guard=%v, %v", guard, err)
 		}
@@ -419,7 +420,8 @@ func TestStatusLineCaptureContendsWithClaudeIdentityRefresh(t *testing.T) {
 // or re-run /usage before its interval, even when the cache never advances.
 func TestClaudeLocalPassiveCommitDoesNotRewindUsageSchedule(t *testing.T) {
 	useDefaultClaudeConfigDir(t)
-	ctx, root, lock := refreshFixture(t)
+	_, root, lock := refreshFixture(t)
+	ctx := t.Context()
 	home := t.TempDir()
 	at := time.Now().UTC().Truncate(time.Millisecond)
 	started := at
@@ -442,7 +444,7 @@ func TestClaudeLocalPassiveCommitDoesNotRewindUsageSchedule(t *testing.T) {
 	}
 	run := func(trigger Trigger) {
 		t.Helper()
-		if _, guard, err := s.RunRefresh(ctx, root, lock, trigger, map[Client]Reason{ClientClaude: ""}); err != nil || guard == nil {
+		if _, guard, err := s.RunRefresh(refreshContext(t), root, lock, trigger, map[Client]Reason{ClientClaude: ""}); err != nil || guard == nil {
 			t.Fatalf("refresh: guard=%v, %v", guard, err)
 		}
 	}

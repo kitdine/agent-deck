@@ -72,6 +72,9 @@ func decodeValuationEndpoint(raw string) (*ValuationEndpoint, error) {
 		Source: saved.Source, AccountDigest: saved.AccountDigest,
 		Windows: make([]SampleWindow, 0, len(saved.Windows)),
 	}
+	if saved.ObservedAt != nil {
+		endpoint.ObservedAt = *saved.ObservedAt
+	}
 	for _, value := range saved.Windows {
 		window := SampleWindow{
 			Window: Window{

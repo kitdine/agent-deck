@@ -338,7 +338,8 @@ func TestClaudeSchedulePostUsageBranches(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useDefaultClaudeConfigDir(t)
-			ctx, root, lock := refreshFixture(t)
+			_, root, lock := refreshFixture(t)
+			ctx := t.Context()
 			home := t.TempDir()
 			now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
 			fixture := claudeScheduleFixture{now: now, fetched: now.Add(-time.Hour), reset: now.Add(time.Hour), percent: 11}
@@ -373,7 +374,7 @@ func TestClaudeSchedulePostUsageBranches(t *testing.T) {
 					return claudeProseSample, nil
 				}}
 			gates := map[Client]Reason{ClientClaude: ""}
-			if _, _, err := s.RunRefresh(ctx, root, lock, TriggerBackground, gates); err != nil {
+			if _, _, err := s.RunRefresh(refreshContext(t), root, lock, TriggerBackground, gates); err != nil {
 				t.Fatal(err)
 			}
 			rec := readLocalEnvelopeState(t, root.store)
@@ -391,7 +392,7 @@ func TestClaudeSchedulePostUsageBranches(t *testing.T) {
 				// The failed attempt does not adopt its file observation; passive
 				// refresh and StatusLine can still publish through the backoff.
 				now = now.Add(time.Second)
-				if _, _, err := s.RunRefresh(ctx, root, lock, TriggerLocalOnly, gates); err != nil {
+				if _, _, err := s.RunRefresh(refreshContext(t), root, lock, TriggerLocalOnly, gates); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := root.store.RecordStatusLineCapture(ctx, now, nil,
@@ -420,7 +421,8 @@ func TestClaudeSchedulePostUsageWithoutUsableBaseline(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useDefaultClaudeConfigDir(t)
-			ctx, root, lock := refreshFixture(t)
+			_, root, lock := refreshFixture(t)
+			ctx := t.Context()
 			home := t.TempDir()
 			start := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
 			if tc.emptyCache {
@@ -438,7 +440,7 @@ func TestClaudeSchedulePostUsageWithoutUsableBaseline(t *testing.T) {
 					cache.write(t, home)
 					return claudeProseSample, nil
 				}}
-			if _, _, err := s.RunRefresh(ctx, root, lock, TriggerBackground, map[Client]Reason{ClientClaude: ""}); err != nil {
+			if _, _, err := s.RunRefresh(refreshContext(t), root, lock, TriggerBackground, map[Client]Reason{ClientClaude: ""}); err != nil {
 				t.Fatal(err)
 			}
 			windows, err := root.store.Windows(ctx, ClientClaude)
@@ -452,7 +454,8 @@ func TestClaudeSchedulePostUsageWithoutUsableBaseline(t *testing.T) {
 
 func TestClaudeScheduleDoublesAfterTwoUnchangedUsageRuns(t *testing.T) {
 	useDefaultClaudeConfigDir(t)
-	ctx, root, lock := refreshFixture(t)
+	_, root, lock := refreshFixture(t)
+	ctx := t.Context()
 	home := t.TempDir()
 	anchor := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
 	fixture := claudeScheduleFixture{now: anchor, fetched: anchor, reset: anchor.Add(24 * time.Hour), percent: 42, model: true}
@@ -467,7 +470,7 @@ func TestClaudeScheduleDoublesAfterTwoUnchangedUsageRuns(t *testing.T) {
 		}}
 	run := func(trigger Trigger) {
 		t.Helper()
-		if _, _, err := s.RunRefresh(ctx, root, lock, trigger, map[Client]Reason{ClientClaude: ""}); err != nil {
+		if _, _, err := s.RunRefresh(refreshContext(t), root, lock, trigger, map[Client]Reason{ClientClaude: ""}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -550,7 +553,7 @@ func TestClaudeScheduleDoublesAfterTwoUnchangedUsageRuns(t *testing.T) {
 }
 
 func TestClaudeScheduleDegradedKeepsOriginalAuthAndUsageCadence(t *testing.T) {
-	ctx, root, lock := refreshFixture(t)
+	_, root, lock := refreshFixture(t)
 	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
 	idCalls, usageCalls := 0, 0
 	s := Scheduler{Store: root.store, ClaudeHome: t.TempDir(), Interval: 15 * time.Minute,
@@ -567,7 +570,7 @@ func TestClaudeScheduleDegradedKeepsOriginalAuthAndUsageCadence(t *testing.T) {
 		}}
 	run := func() {
 		t.Helper()
-		if _, _, err := s.RunRefresh(ctx, root, lock, TriggerBackground, map[Client]Reason{ClientClaude: ""}); err != nil {
+		if _, _, err := s.RunRefresh(refreshContext(t), root, lock, TriggerBackground, map[Client]Reason{ClientClaude: ""}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -589,7 +592,7 @@ func TestClaudeScheduleDegradedKeepsOriginalAuthAndUsageCadence(t *testing.T) {
 
 func TestClaudeScheduleManualDoesNotBypassSingleFlight(t *testing.T) {
 	useDefaultClaudeConfigDir(t)
-	ctx, root, lock := refreshFixture(t)
+	_, root, lock := refreshFixture(t)
 	home := t.TempDir()
 	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
 	claudeScheduleFixture{fetched: now, reset: now.Add(time.Hour), percent: 10}.write(t, home)
@@ -603,11 +606,11 @@ func TestClaudeScheduleManualDoesNotBypassSingleFlight(t *testing.T) {
 	gates := map[Client]Reason{ClientClaude: ""}
 	quotaProbeInFlight.Store(ClientClaude, struct{}{})
 	t.Cleanup(func() { quotaProbeInFlight.Delete(ClientClaude) })
-	if _, _, err := s.RunRefresh(ctx, root, lock, TriggerManual, gates); err != nil || calls != 0 {
+	if _, _, err := s.RunRefresh(refreshContext(t), root, lock, TriggerManual, gates); err != nil || calls != 0 {
 		t.Fatalf("concurrent manual probe: calls=%d err=%v", calls, err)
 	}
 	quotaProbeInFlight.Delete(ClientClaude)
-	if _, _, err := s.RunRefresh(ctx, root, lock, TriggerManual, gates); err != nil || calls != 1 {
+	if _, _, err := s.RunRefresh(refreshContext(t), root, lock, TriggerManual, gates); err != nil || calls != 1 {
 		t.Fatalf("manual without contention: calls=%d err=%v", calls, err)
 	}
 }
