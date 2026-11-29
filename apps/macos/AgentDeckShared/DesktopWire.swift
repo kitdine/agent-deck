@@ -1963,7 +1963,7 @@ public struct DesktopPlanDisplayV1: Codable, Equatable, Sendable {
 	public enum State: String, QuotaWireToken { case known, rawOnly = "raw_only", conflict, missing, unrecognized }
 	public enum Basis: String, QuotaWireToken { case mapping, raw, vendorDisplayName = "vendor_display_name", unrecognized }
 	public enum Reason: String, QuotaWireToken { case notReported = "not_reported", unsafeValue = "unsafe_value", unrecognized }
-	public enum Source: String, QuotaWireToken { case codexRateLimits = "codex_rate_limits", codexAccountRead = "codex_account_read", claudeAuthStatus = "claude_auth_status", unrecognized }
+	public enum Source: String, QuotaWireToken { case codexRateLimits = "codex_rate_limits", codexAccountRead = "codex_account_read", claudeAuthStatus = "claude_auth_status", claudeLocalConfig = "claude_local_config", unrecognized }
 	public struct Raw: Codable, Equatable, Sendable { public let field, value: String }
 	public let state: State
 	public let name, shortName: WireField<String>
@@ -2060,10 +2060,25 @@ public enum DesktopQuotaReasonV1: String, Codable, Equatable, Sendable {
 	case probeDisabled = "probe_disabled"
 }
 
-public enum DesktopQuotaSourceV1: String, Codable, Equatable, Sendable {
+// claude-local-quota A13: tolerant like DesktopPlanDisplayV1.Source. A strict
+// enum let one future source value fail the whole snapshot (every Widget then
+// read `.unreadable(category: .decode)`); an unknown value now decodes to
+// `.unrecognized` and is presented as if no source were reported.
+public enum DesktopQuotaSourceV1: String, QuotaWireToken {
 	case codexAppServer = "codex_app_server"
 	case claudeStatusLine = "claude_statusline"
 	case claudeUsageProse = "claude_usage_prose"
+	case claudeLocalCache = "claude_local_cache"
+	case unrecognized
+}
+
+/// Thresholds shared by the menu bar and every quota Widget size.
+public enum QuotaTone: Equatable, Sendable {
+	case neutral, elevated, warning
+
+	public init(usedPercent: Double) {
+		self = usedPercent >= 90 ? .warning : usedPercent >= 75 ? .elevated : .neutral
+	}
 }
 
 public struct DesktopSubscriptionClientV1: Codable, Equatable, Sendable {
@@ -2191,6 +2206,50 @@ public struct DesktopSubscriptionWindowV1: Codable, Equatable, Sendable {
 		resetsAtReason = try container.decodeIfPresent(DesktopQuotaReasonV1.self, forKey: .resetsAtReason)
 		observedAt = try decodeQuotaTimestamp(container, .observedAt)
 		source = try container.decodeIfPresent(DesktopQuotaSourceV1.self, forKey: .source)
+	}
+}
+
+/// The one rule every surface names a window's span by: whole days, otherwise
+/// the nearest hour. No length, or one that is not positive, is a missing span. Each surface formats `count` through its own catalog.
+public struct QuotaWindowSpan: Equatable, Sendable {
+	public static let daysKey = "%lldd window"
+	public static let hoursKey = "%lldh window"
+
+	public let key: String
+	public let count: Int64
+
+	public init?(minutes: Int?) {
+		guard let minutes, minutes > 0 else { return nil }
+		let days = minutes % 1440 == 0
+		key = days ? Self.daysKey : Self.hoursKey
+		count = days ? Int64(minutes / 1440) : Int64((Double(minutes) / 60).rounded())
+	}
+}
+
+public enum QuotaWindowName {
+	/// A limit's two windows share its vendor label, so the span is always
+	/// appended, never replaced by the label.
+	public static func make(label: String?, span: String) -> String {
+		guard let label, !label.isEmpty else { return span }
+		return "\(label) · \(span)"
+	}
+
+	/// A window's place among the named windows showing its span; an unnamed
+	/// one counts only unnamed windows, whose names are all the same span.
+	public static func ordinal(_ windows: [DesktopSubscriptionWindowV1], at index: Int, span: (DesktopSubscriptionWindowV1) -> String) -> String {
+		func named(_ window: DesktopSubscriptionWindowV1) -> Bool { window.label?.isEmpty == false }
+		let peers = windows.indices.filter {
+			named(windows[$0]) == named(windows[index]) && span(windows[$0]) == span(windows[index])
+		}
+		return peers.count > 1 ? " · #\((peers.firstIndex(of: index) ?? 0) + 1)" : ""
+	}
+
+	/// The name shown, with the ordinal only when another window has the same one.
+	public static func distinct(_ windows: [DesktopSubscriptionWindowV1], at index: Int, span: (DesktopSubscriptionWindowV1) -> String) -> String {
+		func name(_ window: DesktopSubscriptionWindowV1) -> String { make(label: window.label, span: span(window)) }
+		let own = name(windows[index])
+		let duplicated = windows.indices.contains { $0 != index && name(windows[$0]) == own }
+		return duplicated ? own + ordinal(windows, at: index, span: span) : own
 	}
 }
 

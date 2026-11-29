@@ -39,16 +39,22 @@ public actor WidgetSnapshotPublisher {
 	private let store: AppGroupSnapshotStore
 	private let reloader: WidgetTimelineReloader
 	private let beforeCommit: @Sendable () async throws -> Void
+	private let now: @Sendable () -> Date
 	private var baseline: AppGroupSnapshotExisting?
+	/// What the last quota reload handed the Widget timeline: until when each
+	/// client's sign-in shows, and when that was. Nothing is known at launch.
+	private var deliveredSignIns: (deadlines: [String: Date], at: Date)?
 
 	public init(
 		store: AppGroupSnapshotStore,
 		reloader: WidgetTimelineReloader = .live,
+		now: @escaping @Sendable () -> Date = Date.init,
 		beforeCommit: @escaping @Sendable () async throws -> Void = {}
 	) {
 		self.store = store
 		self.reloader = reloader
 		self.beforeCommit = beforeCommit
+		self.now = now
 	}
 
 	public func publish(
@@ -60,25 +66,11 @@ public actor WidgetSnapshotPublisher {
 
 		let existing = baseline ?? store.readExisting()
 		baseline = existing
-		let affectedKinds: Set<AppGroupWidgetKind>
+		let preparationTime = now()
+		let staged = snapshot.forPublication(at: preparationTime)
+		var prepared: AppGroupSnapshotPreparedWrite
 		do {
-			let next = try WidgetSemanticProjection(snapshot: snapshot)
-			switch existing {
-			case let .known(previous):
-				affectedKinds = next.affectedKinds(comparedTo: try WidgetSemanticProjection(snapshot: previous))
-			case .unknown:
-				affectedKinds = Set(AppGroupWidgetKind.allCases)
-			}
-		} catch {
-			return .failedBeforeCommit(
-				retainedVerifiedGeneration: lastVerifiedGeneration,
-				issue: .storageUnavailable
-			)
-		}
-
-		let prepared: AppGroupSnapshotPreparedWrite
-		do {
-			prepared = try store.prepareWrite(snapshot)
+			prepared = try store.prepareWrite(staged, publicationTime: preparationTime)
 		} catch {
 			return .failedBeforeCommit(
 				retainedVerifiedGeneration: lastVerifiedGeneration,
@@ -101,6 +93,31 @@ public actor WidgetSnapshotPublisher {
 			return .superseded
 		}
 
+		// Recheck after the suspension, using the same projection for the bytes,
+		// the semantic diff and the last verified snapshot.
+		let publicationTime = now()
+		let published = staged.forPublication(at: publicationTime)
+		var affectedKinds: Set<AppGroupWidgetKind>
+		let shownSignIns: [String: Date]
+		do {
+			if published != staged {
+				store.discard(prepared)
+				prepared = try store.prepareWrite(published, publicationTime: publicationTime)
+			}
+			let next = try WidgetSemanticProjection(snapshot: published)
+			switch existing {
+			case let .known(previous):
+				affectedKinds = next.affectedKinds(comparedTo: try WidgetSemanticProjection(snapshot: previous), at: publicationTime)
+			case .unknown:
+				affectedKinds = Set(AppGroupWidgetKind.allCases)
+			}
+			shownSignIns = next.shownSignInDeadlines
+			if needsSignInDelivery(shownSignIns, at: publicationTime) { affectedKinds.insert(.quota) }
+		} catch {
+			store.discard(prepared)
+			return .failedBeforeCommit(retainedVerifiedGeneration: lastVerifiedGeneration, issue: issue(for: error))
+		}
+
 		do {
 			try store.commit(prepared)
 		} catch AppGroupSnapshotCommitError.failedBeforeCommit {
@@ -121,11 +138,25 @@ public actor WidgetSnapshotPublisher {
 		}
 
 		lastVerifiedGeneration = generation
-		baseline = .known(snapshot)
+		baseline = .known(published)
+		if affectedKinds.contains(.quota) { deliveredSignIns = (shownSignIns, publicationTime) }
 		if !affectedKinds.isEmpty {
 			reloader.reload(kinds: affectedKinds)
 		}
 		return .published(affectedKinds: affectedKinds)
+	}
+
+	/// A delivered timeline hides the sign-in at the deadline it was built with,
+	/// so a renewal has to reach it shortly before: 90 s, three beats of the local
+	/// read. A deadline too short for that waits for its last third, so that one
+	/// delivery never causes the next beat's.
+	private func needsSignInDelivery(_ shown: [String: Date], at time: Date) -> Bool {
+		shown.contains { client, deadline in
+			guard deadline > time else { return false }
+			guard let delivered = deliveredSignIns, let old = delivered.deadlines[client] else { return true }
+			let margin = min(90, old.timeIntervalSince(delivered.at) / 3)
+			return deadline > old && old.timeIntervalSince(time) <= max(0, margin)
+		}
 	}
 
 	/// The last accepted, complete session-scope batch in the snapshot this
