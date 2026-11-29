@@ -27,27 +27,30 @@ func TestClaudeLocalWindowMapping(t *testing.T) {
 	config := localWindowsFixture(t, at, `{
 		"five_hour":{"utilization":0,"resets_at":"2026-11-26T17:00:00Z"},
 		"limits":[
-			{"kind":"session","utilization":99},
-			{"kind":"weekly_scoped","utilization":18,"scope":{"model":{"display_name":"Opus 5.5 (1M context)"}}},
-			{"kind":"weekly_scoped","utilization":99,"scope":{"model":{"display_name":" OPUS_5.5---1m CONTEXT "}}},
-			{"kind":"weekly_scoped","utilization":8,"scope":{"model":{"display_name":" [模型] "}}},
-			{"kind":"weekly_scoped","utilization":31,"scope":{"model":{"display_name":"Fable"}}}
+			{"kind":"session","percent":99},
+			{"kind":"weekly_scoped","percent":18.5,"scope":{"model":{"display_name":"Opus 5.5 (1M context)"}}},
+			{"kind":"weekly_scoped","percent":99,"scope":{"model":{"display_name":" OPUS_5.5---1m CONTEXT "}}},
+			{"kind":"weekly_scoped","percent":8,"scope":{"model":{"display_name":" [模型] "}}},
+			{"kind":"weekly_scoped","percent":31,"scope":{"model":{"display_name":"Fable"}}},
+			{"kind":"weekly_scoped","percent":1e309,"scope":{"model":{"display_name":"Overflow"}}},
+			{"kind":"weekly_scoped","utilization":55,"scope":{"model":{"display_name":"Top-level field"}}}
 		]}`)
 	local := config.localWindows(nil)
-	if len(local.limitKeys) != 2 || len(local.windows) != 3 {
+	if len(local.limitKeys) != 4 || len(local.windows) != 3 {
 		t.Fatalf("model mapping = %+v", local)
 	}
 	for idx, want := range []struct {
-		key, label           string
-		order, minutes, used int
+		key, label     string
+		order, minutes int
+		used           float64
 	}{
 		{ClaudeWindowFiveHour, "", 0, 300, 0},
-		{"seven_day_model:opus-5-5-1m-context", "Opus 5.5 (1M context)", 2, 10080, 18},
+		{"seven_day_model:opus-5-5-1m-context", "Opus 5.5 (1M context)", 2, 10080, 18.5},
 		{"seven_day_model:fable", "Fable", 3, 10080, 31},
 	} {
 		got := local.windows[idx]
 		if got.WindowKey != want.key || got.Label != want.label || got.VendorOrder != want.order ||
-			got.WindowMinutes != want.minutes || got.WindowMinutesReason != "" || got.UsedPercent != float64(want.used) ||
+			got.WindowMinutes != want.minutes || got.WindowMinutesReason != "" || got.UsedPercent != want.used ||
 			got.Source != SourceClaudeLocalCache || !got.ObservedAt.Equal(at) {
 			t.Errorf("window %d = %+v, expected %+v at %v", idx, got, want, at)
 		}

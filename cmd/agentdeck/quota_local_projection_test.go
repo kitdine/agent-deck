@@ -68,7 +68,7 @@ func writeQuotaLocalCLIConfig(t *testing.T, home, login, cachedLogin string, fiv
 			"organizationName":"Kitdine Labs","organizationType":"claude_max","organizationRateLimitTier":"default_claude_max_5x"},
 		"cachedUsageUtilization":{"accountUuid":%[2]q,"fetchedAtMs":%[3]d,"utilization":{
 			%[4]s"seven_day":{"utilization":18,"resets_at":"2026-08-24T19:30:00Z"},
-			"limits":[{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable"}},"utilization":41,
+			"limits":[{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable"}},"percent":41,
 				"resets_at":"2026-08-24T19:30:00Z"}]
 		}}
 	}`, login, cachedLogin, quotaFixtureTime(t, "14:28:30").UnixMilli(), session)
@@ -407,8 +407,8 @@ func TestQuotaCommandLocalProjectionTiedWindowsMatchRefresh(t *testing.T) {
 		"cachedUsageUtilization":{"accountUuid":%[1]q,"fetchedAtMs":%[2]d,"utilization":{
 			"seven_day":{"utilization":18},
 			"limits":[
-				{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable"}},"utilization":41},
-				{"kind":"weekly_scoped","scope":{"model":{"display_name":"Opus"}},"utilization":77}
+				{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable"}},"percent":41},
+				{"kind":"weekly_scoped","scope":{"model":{"display_name":"Opus"}},"percent":77}
 			]
 		}}}`, login, quotaFixtureTime(t, "14:28:30").UnixMilli()))
 	got := readQuotaClaudeClient(t, state)

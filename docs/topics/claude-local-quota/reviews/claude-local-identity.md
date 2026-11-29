@@ -126,3 +126,66 @@ G2 未执行，`CLAUDE_CONFIG_DIR` 分支保持关闭；G4 未执行，保留 `a
 完成门禁：VERIFIED
 
 `claude-local-quota:claude-local-identity` 已在 `50903c67` 的状态上查询为 VERIFIED。
+
+## Round 4 — 2026-11-29
+
+### 📋 代码复评
+
+📊 总分 8/10
+
+✅ Verdict: FAIL
+
+- **Reviewer**：Codex `gpt-6.2-sol`，`reasoningEffort` medium，冷上下文只读，请求号 `v080-claude-local-quota-percent-rereview-e11-a2`。作者为 Claude Code 主控。此前 OpenCode 的同一复评因额度用尽没有给出结论，其两条线索已在本轮候选中修复。
+- **Reviewed state**：`dd66413e` 之上的增量，补丁 sha256 `f5574b5ae9f2a10ad305b4a40676878c0efba466497bf11cc2e15fd050dc0e5b`。
+- **触发原因**：主控读取真实文件发现 `limits[]` 各项的百分比字段是 `percent`，已提交代码按 `utilization` 读取，按模型窗口从未从文件读出；用户同日决定读不到重置次数时不显示该行。
+- **Method**：核对 10 个文件与补丁逐字节一致；隔离副本中 35 项定向测试；合成探针覆盖按模型窗口、告警、缺失与越界值、`null` scope、重复 slug 与重置时间；四处变异各得行为断言失败。
+
+#### 🔴 必须修复
+
+- **CLQ-PCT-R2-F1（P3）**：`limits[]` 或共享窗口出现超出 float64 范围的合法 JSON 数字（如 `1e309`）时，整份缓存作废，正常的 5 小时窗口一并消失；其他越界值只跳过该窗口。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+解码与窗口映射需处理数值溢出。
+
+完成门禁：NOT_VERIFIED
+
+#### 处置
+
+- CLQ-PCT-R2-F1 -> repaired in candidate: 新增 `claudePercent`，范围错误保留为无穷大并由窗口范围检查跳过，回归测试在去掉该处理后失败。
+
+## Round 5 — 2026-11-29
+
+### 📋 代码复评
+
+📊 总分 9/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：Codex `gpt-6.2-sol`，`reasoningEffort` medium，新的冷上下文会话，只读，请求号 `v080-claude-local-quota-percent-rereview-e11-a3`。
+- **Reviewed state**：`dd66413e` 之上的增量，补丁 sha256 `1ce7fb0eb280524457423f243d51249937ec69e4074d5cf704060741a3bc66a5`；`internal/quota/claude_local_config.go` blob `89ddc64ba73405e9b44dbfd1aa3475deabb6f2d6`、`internal/quota/claude_local_commit.go` blob `ccadb0d5e870e9296f7e98353138efb76ece37d8`、`cmd/agentdeck/quota.go` blob `82497068a11a3f10583dda7526e1084b7cd0459c`。
+- **Method**：补丁与工作树逐字节核对；51 个用例覆盖三个字段位置；三个 SQLite 用例核对修剪与存储；隔离副本执行 `scripts/run-go-test.sh ./...`，29 个包通过，CLI 包首轮三项失败源于副本缺少未提交的 CLI 文档与两个文本标本、以及副本额外设置的 `XDG_CONFIG_HOME`，补齐后定向复跑通过。
+
+#### 🔴 必须修复
+
+无开放发现。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+数值溢出只跳过对应窗口；字符串、布尔、对象与数组仍使缓存作废而身份可用；存储与 CLI JSON 没有非有限值；两端都读不到次数时文本不输出重置次数行，JSON 不变。
+
+#### 📝 总结
+
+增量通过。真实文件（2026-11-29，主控只读核对）三个窗口都能读出。
+
+完成门禁：NOT_VERIFIED
+
+提交后在提交状态上补记证据并查询门禁。

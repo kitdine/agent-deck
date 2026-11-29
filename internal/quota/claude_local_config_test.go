@@ -92,19 +92,19 @@ func TestClaudeLocalConfigSample(t *testing.T) {
 	}
 	u := config.usage
 	if u.FetchedAtMS != 1795708800000 || u.FiveHour == nil || u.FiveHour.Utilization == nil ||
-		*u.FiveHour.Utilization != 13 || u.FiveHour.ResetsAt != "2026-11-26T17:00:00Z" ||
+		*u.FiveHour.Utilization != 13 || u.FiveHour.ResetsAt != "2026-11-26T17:00:00.439222+00:00" ||
 		u.SevenDay == nil || u.SevenDay.Utilization == nil || *u.SevenDay.Utilization != 24 {
 		t.Fatal("shared windows or fetchedAtMs were not decoded")
 	}
 	if len(u.Limits) != 3 || u.Limits[2].Kind != "weekly_scoped" || u.Limits[2].Scope.Model.DisplayName != "Fable" ||
-		u.Limits[2].Utilization == nil || *u.Limits[2].Utilization != 0 {
+		u.Limits[2].Percent == nil || *u.Limits[2].Percent != 7 || u.Limits[2].ResetsAt != "2026-11-30T17:00:00+00:00" {
 		t.Fatal("scoped Fable window was not decoded")
 	}
 
 	single, err := decodeClaudeLocalConfig(strings.NewReader(`{"oauthAccount":{"accountUuid":"account"},
-		"cachedUsageUtilization":{"accountUuid":"account","utilization":{"five_hour":{"utilization":13},"seven_day":null}}}`))
+		"cachedUsageUtilization":{"accountUuid":"account","utilization":{"five_hour":{"utilization":13.5},"seven_day":null}}}`))
 	if err != nil || single.usage == nil || single.usage.FiveHour == nil ||
-		single.usage.FiveHour.Utilization == nil || *single.usage.FiveHour.Utilization != 13 ||
+		single.usage.FiveHour.Utilization == nil || *single.usage.FiveHour.Utilization != 13.5 ||
 		single.usage.SevenDay != nil || single.usage.Limits != nil {
 		t.Fatal("null or missing windows discarded a valid window", err)
 	}
@@ -128,7 +128,8 @@ func TestClaudeLocalConfigStructureAndCacheAccount(t *testing.T) {
 		{name: "trailing", body: `{` + account + `} true`, unavailable: true},
 		{name: "malformed-cache-value", body: `{` + account + `,"cachedUsageUtilization":{"fetchedAtMs":}}`, unavailable: true},
 		{name: "known-wrong-type", body: `{` + account + `,` + matchingCache(`{"five_hour":0}`) + `}`, account: true},
-		{name: "fractional-utilization", body: `{` + account + `,` + matchingCache(`{"five_hour":{"utilization":13.5}}`) + `}`, account: true},
+		{name: "text-utilization", body: `{` + account + `,` + matchingCache(`{"five_hour":{"utilization":"13"}}`) + `}`, account: true},
+		{name: "text-percent", body: `{` + account + `,` + matchingCache(`{"limits":[{"kind":"weekly_scoped","percent":"7"}]}`) + `}`, account: true},
 		{name: "fractional-fetched-at", body: `{` + account + `,"cachedUsageUtilization":{"fetchedAtMs":1.5,"accountUuid":"account","utilization":{}}}`, account: true},
 		{name: "utilization-not-object", body: `{` + account + `,` + matchingCache(`[1,2]`) + `}`, account: true},
 		{name: "cache-not-object", body: `{` + account + `,"cachedUsageUtilization":[{"accountUuid":"account"}]}`, account: true},

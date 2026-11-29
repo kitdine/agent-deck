@@ -97,7 +97,7 @@ func TestQuotaCommandProjectsInvalidatedClaudeWithoutFailure(t *testing.T) {
 	if err := run([]string{"--state-dir", state, "quota"}, bytes.NewReader(nil), &out); err != nil {
 		t.Fatal(err)
 	}
-	const want = "Claude, plan not reported\n  account attribution cannot be confirmed\n  reset allowance: not reported\n"
+	const want = "Claude, plan not reported\n  account attribution cannot be confirmed\n"
 	if out.String() != want {
 		t.Fatalf("invalidated quota text = %q, want %q", out.String(), want)
 	}
@@ -169,11 +169,14 @@ func TestQuotaCommandRendersFiguresAsText(t *testing.T) {
 	for _, want := range []string{
 		"Claude, plan not reported, via claude_statusline", "account attribution cannot be confirmed",
 		"5-hour window", "64%", "tightest", "(observed ", "(via claude_statusline)",
-		"reset allowance: " + quotaReasonPhrase(strPtr(string(quota.ReasonNotReported))),
 	} {
 		if !strings.Contains(text.String(), want) {
 			t.Fatalf("text output %q does not contain %q", text.String(), want)
 		}
+	}
+	// No allowance object means no line: an unavailable count reads as a figure.
+	if strings.Contains(text.String(), "reset allowance") {
+		t.Fatalf("text output %q names a reset allowance nobody reported", text.String())
 	}
 }
 
@@ -275,6 +278,22 @@ func TestQuotaCommandRendersUnavailableResetAllowanceTotal(t *testing.T) {
 	}
 	if want := "reset allowance: 3 remaining, total not reported"; !strings.Contains(text.String(), want) {
 		t.Fatalf("text output %q does not contain %q", text.String(), want)
+	}
+
+	database, err = store.Open(context.Background(), state)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if _, err := database.DB.Exec(`UPDATE quota_envelopes_v2 SET reset_remaining=0,reset_has_remaining=0 WHERE client='codex'`); err != nil {
+		t.Fatal(err)
+	}
+	database.Close()
+	text.Reset()
+	if err := run([]string{"--state-dir", state, "quota"}, bytes.NewReader(nil), &text); err != nil {
+		t.Fatalf("text quota: %v", err)
+	}
+	if !strings.Contains(text.String(), "Codex, ") || strings.Contains(text.String(), "reset allowance") {
+		t.Fatalf("text output %q names an allowance without any count", text.String())
 	}
 }
 

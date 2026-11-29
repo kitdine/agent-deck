@@ -62,7 +62,7 @@ func (c *claudeLocalConfig) localWindows(comparison *claudeComparison) claudeLoc
 		}
 		seen[key] = true
 		local.limitKeys = append(local.limitKeys, key)
-		if appendWindow(&limit.claudeLocalWindow, key, label, order) {
+		if appendWindow(&claudeLocalWindow{Utilization: limit.Percent, ResetsAt: limit.ResetsAt}, key, label, order) {
 			order++
 		}
 	}

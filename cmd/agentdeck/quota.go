@@ -172,7 +172,8 @@ func renderQuotaText(w io.Writer, subscription desktop.SubscriptionSnapshot) err
 			}
 			b.WriteString("\n")
 		}
-		if allowance := client.ResetAllowance; allowance != nil {
+		// No readable count means no line: a reason alone reads as a figure.
+		if allowance := client.ResetAllowance; allowance != nil && (allowance.Remaining != nil || allowance.Total != nil) {
 			var details []string
 			if allowance.Remaining != nil {
 				details = append(details, fmt.Sprintf("%d remaining", *allowance.Remaining))
@@ -184,16 +185,7 @@ func renderQuotaText(w io.Writer, subscription desktop.SubscriptionSnapshot) err
 			} else if allowance.TotalReason != nil {
 				details = append(details, "total "+quotaReasonPhrase(allowance.TotalReason))
 			}
-			if len(details) > 0 {
-				fmt.Fprintf(&b, "  reset allowance: %s\n", strings.Join(details, ", "))
-			}
-		} else if client.ResetAllowanceReason != nil {
-			// Codex PR #5 ninth review, P2: Claude's normal success path
-			// carries ResetAllowanceReason=not_reported with no allowance
-			// struct at all; this branch previously emitted nothing,
-			// silently dropping the field instead of reporting it
-			// unavailable with its reason like every other field here.
-			fmt.Fprintf(&b, "  reset allowance: %s\n", quotaReasonPhrase(client.ResetAllowanceReason))
+			fmt.Fprintf(&b, "  reset allowance: %s\n", strings.Join(details, ", "))
 		}
 		if client.ObservedResetAt != nil {
 			fmt.Fprintf(&b, "  last observed reset: %s\n", renderDisplayTimeWithZone(*client.ObservedResetAt))

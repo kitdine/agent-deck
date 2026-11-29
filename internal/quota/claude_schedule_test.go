@@ -162,7 +162,7 @@ func (f claudeScheduleFixture) write(t *testing.T, home string) {
 	t.Helper()
 	models := "[]"
 	if f.model {
-		models = `[{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable"}},"utilization":8}]`
+		models = `[{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable"}},"percent":8}]`
 	}
 	writeClaudeConfig(t, home, []byte(fmt.Sprintf(`{"oauthAccount":{"accountUuid":"test-account",`+
 		`"emailAddress":"quota@example.test","organizationUuid":"test-org"},`+
@@ -205,7 +205,7 @@ func TestClaudeScheduleExpiredRetainedWindowsStopFastRetries(t *testing.T) {
 			session := `{"utilization":22,"resets_at":"2026-09-09T08:00:00Z"}`
 			week := `{"utilization":3,"resets_at":"2026-09-15T20:00:00Z"}`
 			models := fmt.Sprintf(`[{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable"}},`+
-				`"utilization":8,"resets_at":%q}]`, reset.Format(time.RFC3339Nano))
+				`"percent":8,"resets_at":%q}]`, reset.Format(time.RFC3339Nano))
 			if tc.advanceFile {
 				session = fmt.Sprintf(`{"utilization":22,"resets_at":%q}`, reset.Format(time.RFC3339Nano))
 				models = "[]"

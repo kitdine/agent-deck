@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -23,15 +24,30 @@ type claudeLocalAccount struct {
 	organizationType, organizationRateLimitTier string
 }
 
-type claudeLocalWindow struct {
-	Utilization *int   `json:"utilization"`
-	ResetsAt    string `json:"resets_at"`
+// claudePercent keeps a number too large for float64 as an infinity, so it is
+// rejected with its own window instead of voiding the whole cache.
+type claudePercent float64
+
+func (p *claudePercent) UnmarshalJSON(data []byte) error {
+	value, err := strconv.ParseFloat(string(data), 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return err
+	}
+	*p = claudePercent(value)
+	return nil
 }
 
+type claudeLocalWindow struct {
+	Utilization *claudePercent `json:"utilization"`
+	ResetsAt    string         `json:"resets_at"`
+}
+
+// limits[] items name their value "percent", unlike the top-level windows.
 type claudeLocalLimit struct {
-	claudeLocalWindow
-	Kind  string `json:"kind"`
-	Scope struct {
+	Percent  *claudePercent `json:"percent"`
+	ResetsAt string         `json:"resets_at"`
+	Kind     string         `json:"kind"`
+	Scope    struct {
 		Model struct {
 			DisplayName string `json:"display_name"`
 		} `json:"model"`
