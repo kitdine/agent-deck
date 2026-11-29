@@ -5,7 +5,7 @@ created: 2026-11-27
 
 # Claude 额度本地优先采集
 
-本主题承接 Beads `ad-claude-local-quota`，是 v0.8.0 的第二个新增功能。用户于 2026-11-26 与主控讨论后统一了方案，2026-11-27 指示开始实施。现有 Claude 额度读取来自已交付的 [订阅额度探测](../subscription-quota/requirements.md) 和 [订阅账号与套餐辨识](../subscription-account-identity/requirements.md)。本主题只改变 Claude 侧的数据来源、调用顺序以及由此可证明的展示，Codex 侧不变。
+本主题承接 Beads `ad-claude-local-quota`，是 v0.8.0 的第二个新增功能。用户于 2026-11-26 与主控讨论后统一了方案，2026-11-27 指示开始实施。现有 Claude 额度读取来自已交付的 [订阅额度探测](../subscription-quota/requirements.md) 和 [订阅账号与套餐辨识](../subscription-account-identity/requirements.md)。本主题改变 Claude 侧的数据来源、调用顺序以及由此可证明的展示；Codex 的采集与身份行为不变，展示只按「界面范围」中用户 2026-11-28、29 的统一决定改变。
 
 ## 现状与问题
 
@@ -24,7 +24,7 @@ Claude 卡片因此始终显示 `无法确认账号归属`。生产代码没有�
 | 事实 | 观测 |
 | --- | --- |
 | 缓存结构 | `~/.claude.json` 的 `cachedUsageUtilization` 含 `accountUuid`、`fetchedAtMs`、`utilization`。`five_hour`、`seven_day` 为整数百分比，带 ISO 8601 格式的 `resets_at` |
-| 按模型的额度 | 位于 `utilization.limits[]`，`kind` 取值为 `session`、`weekly_all`、`weekly_scoped`；`weekly_scoped` 的 `scope.model.display_name` 为 `Fable`。`seven_day_opus`、`seven_day_sonnet` 为 null。另有约 30 个混淆命名的键 |
+| 按模型的额度 | 位于 `utilization.limits[]`，`kind` 取值为 `session`、`weekly_all`、`weekly_scoped`；`weekly_scoped` 的 `scope.model.display_name` 为 `Fable`。每一项的整数百分比字段名是 `percent`，与顶层窗口的 `utilization` 不同；`session` 与 `weekly_all` 的 `scope` 为 null（2026-11-28 读取真实文件补记，客户端自身也按 `percent` 读取）。`resets_at` 可能带微秒，也可能不带。`seven_day_opus`、`seven_day_sonnet` 为 null。另有约 30 个混淆命名的键 |
 | 刷新节奏 | 一个活跃会话期间，10 分钟内每 5 秒采样一次：文件 mtime 变化 30 次，`fetchedAtMs` 只前进 2 次，间隔约 176 秒和 302 秒。两次自动刷新都写入了 Fable 项，其值始终为 0 |
 | `/usage` 的副作用 | 运行后 `fetchedAtMs` 从 122 秒前变为 3 秒前，5 小时额度从 12% 变为 13%，说明该命令会回写缓存 |
 | 身份字段 | `oauthAccount` 含 `accountUuid`、`emailAddress`、`organizationUuid`、`organizationName`、`organizationType`、`organizationRateLimitTier` 等。`auth status` 的 `email`、`orgId`、`orgName` 与之相同；缓存的 `accountUuid` 等于 `oauthAccount.accountUuid` |
@@ -62,17 +62,17 @@ Claude 卡片因此始终显示 `无法确认账号归属`。生产代码没有�
    - 运行后重读缓存：`fetchedAtMs` 前进则使用结构化数据；未前进则解析文字，接受任意 `Current week (<model>)` 行，缺少前两行之一仍判为解析失败。
 4. **本地来源不可用时降级。** 文件不存在、不可读或结构无法解析时，本地来源视为不可用，Claude 回到 v0.7.5 的行为：按间隔运行 `/usage` 加 StatusLine，由 `auth status` 提供身份。`/usage` 的解析失败沿用现有 `parse_failed` 语义。本地来源失败不另造卡片状态，已存数据按现有过期规则显示。
 5. **界面与 Codex 对齐，不随意增删。** 两个既有字段分别对齐 Codex，不混用：
-   - **`attribution_confirmed`**（额度级）：控制菜单栏卡片顶部的 `无法确认账号归属`、Widget 的 `账号未确认` 和 CLI 文本的 `account attribution cannot be confirmed`。为 true 时，三处都不显示这句，与 Codex 一致；为 false 时，照旧显示。
+   - **`attribution_confirmed`**（额度级）：控制菜单栏登录信息中的 `无法确认账号归属`（只在没有可显示的关联项时出现，见 [ux/menubar.md](ux/menubar.md)「统一卡片」）、Widget 的 `账号未确认` 和 CLI 文本的 `account attribution cannot be confirmed`。为 true 时，三处都不显示这句，与 Codex 一致；为 false 时，照旧显示。
    - **`identity.quota_association`**（身份级，取值 `confirmed`、`unconfirmed` 或 null）：Claude 补上这个字段，界面沿用 Codex 现有的表现。
-     - 菜单栏身份区域行 d：`confirmed` 显示 `与此卡额度为同一账号`，`unconfirmed` 显示 `与此卡额度的账号关联未确认`。
+     - 菜单栏登录信息第二行的关联项，Codex 与 Claude 相同：`confirmed` 显示 `与额度同一账号`，`unconfirmed` 显示 `与额度的账号关联未确认`。
      - Widget large 登录行：`confirmed` 时不加后缀，`unconfirmed` 时加 `与额度关联未确认` / `quota unconfirmed`。
    - 邮箱沿用现有脱敏显示。不新增新鲜度标签，沿用现有过期判定，只把数据年龄改按 `fetchedAtMs` 计算。空闲间隔翻倍后，数据年龄可能超过现有的允许值，这时卡片按现有规则显示过期。
    - 按模型的额度作为额外窗口行，复用 Codex 多额度行的组件，并沿用 Codex 在各界面、各 Widget 尺寸下的窗口取舍规则。`quota.interval` 设置项不变。
 6. **账号归属的证明边界。** `attribution_confirmed = true` 与 `identity.quota_association = confirmed` 须同时满足四个条件：
    - `identity.state` 为 `identified`；
    - `freshness` 为 `current`；
-   - 卡片至少显示一个窗口；
-   - 每个显示的窗口都有同账号证据。
+   - 客户端投影中至少有一个窗口；
+   - 该客户端投影中的每个窗口都有同账号证据。这里的窗口是客户端投影的全部窗口，包括因尺寸或容量没有画出的窗口；归属判定一次，不随界面或尺寸改变。
 
    各来源的证据规则如下：
    - **文件读取**：缓存的 `accountUuid` 与当前身份一致，即有证据。
@@ -87,14 +87,14 @@ Claude 卡片因此始终显示 `无法确认账号归属`。生产代码没有�
    - 上述条件不满足时，`attribution_confirmed` 为 false。`identity.quota_association` 在 `identity.state` 为 `identified` 时取 `unconfirmed`；在 `identity.state` 不是 `identified`（`signed_out`、`non_subscription`、`unknown`）或 `identity` 为 null 时取 null，与 Codex 的现有取值一致。身份变化时沿用现有的失效状态。
 7. **套餐正确。**
    - 套餐来自 `organizationType` 与 `organizationRateLimitTier`，按下表映射。这两个字段描述不同维度，不套用现有的「两字段不等即冲突」规则。
-   - 未列入下表的组合显示两个安全原值（`raw_only`），不判为冲突。
-   - 显示位置不变，仍在身份区域的登录套餐处。降级到 `auth status` 时沿用其现有的套餐投影。
+   - 未列入下表的组合不判为冲突：两个值都安全时显示两个原值，只有一个非空安全值时显示该值（`raw_only`）；都为空或任一不安全时不显示（`missing`），见架构 A3。
+   - 显示位置与 Codex 相同（用户 2026-11-29 决定）：有窗口、关联已确认且为单个可显示值时在卡片标题的套餐标签；关联未确认、身份过期、来源冲突或两个原值时仍在身份区域的登录套餐处，完整规则见 [ux/menubar.md](ux/menubar.md)「套餐的位置」。没有套餐时不显示「不可用」一行。降级到 `auth status` 时沿用其现有的套餐投影。
 
    | `organizationType` | `organizationRateLimitTier` | 完整名 / 短名 |
    | --- | --- | --- |
    | `claude_max` | `default_claude_max_5x` | `Claude Max 5x` / `Max 5x` |
 
-   映射表只收录实测见过的组合。其他套餐的取值在取得样本前一律显示原值，不按推测补映射。
+   映射表只收录实测见过的组合。其他套餐在取得样本前按上面的规则显示安全原值或不显示，不按推测补映射。
 
 8. **`claude auth status` 移出常规路径。**
    - 不再定时运行，也不再作为常规的套餐来源。
@@ -121,16 +121,16 @@ Claude 卡片因此始终显示 `无法确认账号归属`。生产代码没有�
 
 | 界面 | 变化 | 文档 |
 | --- | --- | --- |
-| 菜单栏「额度」页 | `attribution_confirmed` 为 true 时去掉顶部归属句；身份区域行 d 改用 Codex 文案；按模型窗口行；套餐值来源 | [ux/menubar.md](ux/menubar.md) |
-| Widget | `账号未确认` 按 `attribution_confirmed` 显示或隐藏；large 登录行在 `unconfirmed` 时加 `与额度关联未确认`，`confirmed` 时不加；按模型窗口沿用 Codex 的各尺寸规则 | [ux/widget.md](ux/widget.md) |
+| 菜单栏「额度」页 | 两端统一为同一张卡片（用户 2026-11-29 决定）；归属由登录信息的关联项表达，没有可显示的关联项且未确认时显示 `无法确认账号归属`；按模型窗口行；套餐位置与来源 | [ux/menubar.md](ux/menubar.md) |
+| Widget | `账号未确认` 按 `attribution_confirmed` 显示或隐藏；large 登录行在 `unconfirmed` 时加 `与额度关联未确认`，`confirmed` 时不加；按模型窗口沿用 Codex 的各尺寸规则；两端按同一规则放满、居中、配色，large 的套餐位置相同（用户 2026-11-28、29 决定） | [ux/widget.md](ux/widget.md) |
 | CLI `agentdeck quota` 文本与 JSON | 显示前读取本地缓存并在内存合并；`attribution_confirmed` 为 true 时不输出归属句；按模型窗口行；JSON 中 Claude 的 `attribution_confirmed` 可为 true | [ux/cli.md](ux/cli.md) |
 
-三个界面都只复用现有组件和文案，不新增元素种类。设置页不变。
+三个界面不新增元素种类。菜单栏卡片与 Widget 的版式、配色与文案按用户 2026-11-28 与 11-29 的决定在两端统一，Codex 的展示随之改变；额度百分比在三个界面写法一致（整数（与最近整数相差不到 0.05）不带小数，否则一位，按二进制值舍入、恰好一半时取偶（与 Go 的 `%.1f`、C 的 `printf` 相同，例如 0.25 为 0.2%），用户 2026-11-29 决定，取代各界面此前的写法）。设置页不变。
 
 ## 非目标
 
 - 不读取 `~/.claude/.credentials.json` 或钥匙串，不调用 OAuth usage API，不使用 SDK `get_usage`。
-- 不改变 Codex 的采集、展示和身份行为。
+- 不改变 Codex 的采集和身份行为；Codex 的展示只按上文统一决定改变。
 - 不新增设置项，不新增新鲜度状态标签。
 - 不在后台按固定间隔无条件运行 `claude -p /usage`，也不定时运行 `claude auth status`。
 - 不为旧样本补造来源、观测时间或账号证据。
@@ -196,13 +196,14 @@ Claude 卡片因此始终显示 `无法确认账号归属`。生产代码没有�
 - 账号归属：
   - 两个字段按第 6 条取值，覆盖来源混合、零窗口、StatusLine 比较值一致、不一致或缺失等情况；
   - 三个界面在 `attribution_confirmed` 为 true 时都不显示归属句；
-  - 菜单栏行 d 按 `identity.quota_association` 显示 Codex 文案；Widget large 在 `confirmed` 时不加后缀，在 `unconfirmed` 时加 `与额度关联未确认`；
+  - 菜单栏关联项按 `identity.quota_association` 显示，两端文案相同；Widget large 在 `confirmed` 时不加后缀，在 `unconfirmed` 时加 `与额度关联未确认`；
   - `agentdeck quota` 读取本地文件后在内存合并，不写库，不运行 `claude`；门禁关闭时不读文件；没有已存身份或身份不一致时不混合文件与已存窗口；
   - 窗口按观测时间合并，按模型窗口只来自文件或 `/usage`；
   - `identity.quota_association` 在非 `identified` 状态下为 null；
   - `/usage` 失败时文件读取与 StatusLine 照常进行，之后更新的有效文件数据会取代失败显示；
   - 身份变化时沿用现有的失效状态。
-- 套餐按映射表显示，未列入的组合显示原值。升级后不触发身份重新确认。
+- 没有官方重置次数时（菜单栏为没有剩余次数，CLI 文本为剩余与总数都没有，包括对象为 null），不显示这一行，也不写「不可用」之类的说明（用户 2026-11-28 决定，Codex 与 Claude 相同）。Claude 的次数只在官方用量接口实时返回，本机文件没有，本专题不读取凭证、不调用该接口。
+- 套餐按映射表显示，未列入的组合按第 7 条显示安全原值或不显示。升级后不触发身份重新确认。
 - 同一 `fetchedAtMs` 不改写窗口状态。显式采样按第 9 条的四种端点组合处理；额度换算的估值在新来源下保持成立。
 - 隐私：原始标识不落盘、不写日志；新增状态不进入可移植备份。
 - 上文的开放门禁逐项记录结果，或记录未执行的原因。

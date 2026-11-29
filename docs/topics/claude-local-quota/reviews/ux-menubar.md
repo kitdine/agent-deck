@@ -254,3 +254,271 @@ L3 标本不显示额度侧套餐行与官方重置次数行，显示新登录�
 完成门禁：NOT_VERIFIED
 
 格式检查与独立评审证据随设计文档一起补记。
+
+## Round 8 — 2026-11-29
+
+### 📋 统一额度卡契约批量复评（批次 R6）
+
+📊 总分 5/10
+
+✅ Verdict: FAIL
+
+- **Reviewer**：OpenCode `openai/gpt-6.2-sol`，variant high，冷上下文只读，请求号 `v080-claude-local-quota-docs-review-e11-a6`；本轮作者为 Claude Code 主控，评审方为不同 harness。
+- **Reviewed state**：`dd66413e` 之上的未提交工作树版本；原型 manifest `4a9181c2b05cc753ca08ea5986b24001249381b73cdf876f5cae5e2ffbddc3fb`。
+- **Method**：同批评审六份文档与原型，每份单独给结论；六份文档评审前后内容一致；文档检查、原型单测 25/25、四态 CLI 标本逐字符比对。
+
+#### 🔴 必须修复
+
+- **CLQ-DOC-R6-F1（P2）**：继承旧身份 a–d 行，且称 Widget 标题、窗口与页脚不变。
+- **CLQ-DOC-R6-F3（P2）**：未知身份带旧邮箱时仍显示关联项。
+- **CLQ-DOC-R6-F8（P3）**：窄卡标签可能裁成同名。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+其余内容与已审定状态一致。
+
+#### 📝 总结
+
+修复后再评。
+
+完成门禁：NOT_VERIFIED
+
+#### 处置
+
+- CLQ-DOC-R6-F1 -> repaired in candidate: 旧描述改为统一规则 1 至 7。
+- CLQ-DOC-R6-F3 -> repaired in candidate: 关联项限 `identified`，其余按统一规则第 6 条。
+- CLQ-DOC-R6-F8 -> repaired in candidate: 增加裁切后重名的序号规则与检查。
+
+## Round 9 — 2026-11-29
+
+### 📋 统一额度卡契约批量复评（批次 R7）
+
+📊 总分 6/10
+
+✅ Verdict: FAIL
+
+- **Reviewer**：OpenCode `openai/gpt-6.2-sol`，variant high，冷上下文只读，请求号 `v080-claude-local-quota-docs-rereview-e11-a7`；本轮作者为 Claude Code 主控，评审方为不同 harness。
+- **Reviewed state**：`dd66413e` 之上的未提交工作树版本；原型 manifest `4f7859f65d586248896062d6a79b46cb3dbd47dc7ced3d565a50e8bf12a9eca8`。
+- **Method**：核对 R6 闭环；原型单测 33/33，浏览器契约页 190/190，另做身份关联、宽度切换、提示删除三项定向验证。
+
+#### 🔴 必须修复
+
+- **CLQ-DOC-R7-F2（P2）**：宽度切换后长标签序号不更新。
+- **CLQ-DOC-R7-F3（P2）**：三个界面的百分比写法不一致。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+上一批次涉及本文档的发现已按处置逐项核对。
+
+#### 📝 总结
+
+修复后再评。
+
+完成门禁：NOT_VERIFIED
+
+#### 处置
+
+- CLQ-DOC-R7-F2 -> repaired in candidate: 原型重新计算，契约检查加入 280 pt 序号。
+- CLQ-DOC-R7-F3 -> repaired in candidate: 三处共用同一格式化函数。
+
+## Round 10 — 2026-11-29
+
+### 📋 统一额度卡契约批量复评（批次 R8）
+
+📊 总分 7/10
+
+✅ Verdict: FAIL
+
+- **Reviewer**：Codex `gpt-6.2-sol`，reasoning effort medium，冷上下文只读，请求号 `v080-claude-local-quota-docs-rereview-e11-a8`；本轮作者为 Claude Code 主控，评审方为不同 harness。
+- **Reviewed state**：`dd66413e` 之上的未提交工作树版本；原型 manifest `4f6919e7537ea719c19532c99d10b850e87b2359451cc65ca0f08c59837f1b3e`。
+- **Method**：核对 R7 闭环；105 个原型文件 Git blob 匹配；文档检查与原型单测 33/33；直接调用百分比函数复现精确半位差异。
+
+#### 🔴 必须修复
+
+- **CLQ-DOC-R8-F3（P2）**：确认条件按「显示的窗口」表述。
+- **CLQ-DOC-R8-F5（P2）**：重置次数行在无计数或仅有总数时未定义。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+上一批次涉及本文档的发现已按处置逐项核对。
+
+#### 📝 总结
+
+修复后再评。
+
+完成门禁：NOT_VERIFIED
+
+#### 处置
+
+- CLQ-DOC-R8-F3 -> repaired in candidate: 改按客户端投影。
+- CLQ-DOC-R8-F5 -> repaired in candidate: 有 `remaining` 才显示。
+
+## Round 11 — 2026-11-29
+
+### 📋 统一额度卡契约批量复评（批次 R9）
+
+📊 总分 8/10
+
+✅ Verdict: FAIL
+
+- **Reviewer**：Codex `gpt-6.2-sol`，reasoning effort medium，冷上下文只读，请求号 `v080-claude-local-quota-docs-rereview-e11-a9`；本轮作者为 Claude Code 主控，评审方为不同 harness。
+- **Reviewed state**：`dd66413e` 之上的未提交工作树版本；原型 manifest `1523ccaf4f8ee8ddc706e7730bd7362f1c42de576bae72c8e2865a83167b3d2b`。
+- **Method**：核对 R8 闭环；六份文档 SHA-256 与 105 个原型文件 Git blob 匹配；文档检查与原型单测 33/33。
+
+#### 🔴 必须修复
+
+- **CLQ-DOC-R9-F1（P2）**：降级表仍按「实际显示的窗口」计算。
+- **CLQ-DOC-R9-F2（P3）**：对照表漏写无关联项时的 `无法确认账号归属`。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+上一批次涉及本文档的发现已按处置逐项核对。
+
+#### 📝 总结
+
+修复后再评。
+
+完成门禁：NOT_VERIFIED
+
+#### 处置
+
+- CLQ-DOC-R9-F1 -> repaired in candidate: 改按客户端投影的全部窗口。
+- CLQ-DOC-R9-F2 -> repaired in candidate: 补上。
+
+## Round 12 — 2026-11-29
+
+### 📋 统一额度卡契约批量复评（批次 R10）
+
+📊 总分 9/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：Codex `gpt-6.2-sol`，reasoning effort medium，冷上下文只读，请求号 `v080-claude-local-quota-docs-rereview-e11-a10`；本轮作者为 Claude Code 主控，评审方为不同 harness。
+- **Reviewed state**：`ux/menubar.md` blob `d7b89efc468dedaa4551078b59af0532c57c1cc8`；原型 manifest `1523ccaf4f8ee8ddc706e7730bd7362f1c42de576bae72c8e2865a83167b3d2b`。
+- **Method**：核对 R9 三项闭环与 Widget 实测行数表（与原生布局测试输出的中英文阈值逐项吻合）；六份文档 SHA-256 匹配；文档检查通过。
+
+#### 🔴 必须修复
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+上一批次涉及本文档的发现已按处置逐项核对。
+
+#### 📝 总结
+
+审定通过。
+
+完成门禁：NOT_VERIFIED
+
+## Round 13 — 2026-11-29
+
+### 📋 套餐胶囊与关联共用窗口条件的复评（批次 R11）
+
+📊 总分 9/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：Codex `gpt-6.2-sol`，reasoning effort medium，冷上下文只读，请求号 `v080-claude-local-quota-docs-rereview-e11-a11`；本轮作者为 Claude Code 主控。评审方执行过一次本地 Codex 记忆关键词搜索，没有命中，结论未使用。
+- **Reviewed state**：`ux/menubar.md` blob `802aa3ffeca564b471181e1d8f656b72a3a69f5a`；原型 manifest `55dc07c03e38d449e9646c662a2de36a514b93b97d1f01b61022e6da56ef589a`。
+- **触发原因**：任务 7 第 3 轮评审发现没有窗口时身份侧套餐胶囊与关联文案矛盾；主控裁决两者共用同一条件。本文档：「套餐的位置」规则 2、3 增加窗口条件。
+- **Method**：六份文档与 105 个原型文件哈希匹配；文档检查通过，原型单测 34/34；核对 Codex 与 Claude 对称、与 A6 及降级表一致。浏览器契约页由主控执行（菜单栏 111/111；小组件 56/64，8 项为既有参数失败）。
+
+#### 🔴 必须修复
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+规则在各文档与原型中表述一致。
+
+#### 📝 总结
+
+审定通过。
+
+完成门禁：NOT_VERIFIED
+
+## Round 14 — 2026-11-29
+
+### 📋 未知凭据状态复评（批次 R12）
+
+📊 总分 8/10
+
+✅ Verdict: FAIL
+
+- **Reviewer**：Codex `gpt-6.2-sol`，reasoning effort medium，冷上下文只读，请求号 `v080-claude-local-quota-t7-rereview-e11-a5`；本轮作者为 Claude Code 主控。
+- **Reviewed state**：`ux/menubar.md` blob `9aa18bfc503f05beec277b637d557badcbe29e52`；原型 manifest `cca7bfda7c310d8f2c14ce6a69f9d3779215cf00345b72f1c9bd8e2bc5644477`。
+- **触发原因**：任务 7 第 4 轮评审的 CLQ-T7-R4-F4；统一卡片规则 4 写明未知状态不显示也不朗读。
+- **Method**：哈希匹配，文档检查与原型单测 34/34 通过，另以 React 服务端渲染探针核对原型。
+
+#### 🔴 必须修复
+
+- **CLQ-DOC-R12-F1（P3）**：原型按普通对象取状态文案，继承属性名（如 `__proto__`）使弹层渲染失败。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+规则文字与 Swift 一致。
+
+#### 📝 总结
+
+原型返工后复评。
+
+完成门禁：NOT_VERIFIED
+
+## Round 15 — 2026-11-29
+
+### 📋 未知凭据状态复评（批次 R13、R14）
+
+📊 总分 9/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：Codex `gpt-6.2-sol`，reasoning effort medium，冷上下文只读，请求号 `v080-claude-local-quota-t7-rereview-e11-a6`；本轮作者为 Claude Code 主控。原型结论由 `v080-claude-local-quota-docs-rereview-e11-a14`（low）在同一 manifest 上确认。
+- **Reviewed state**：`ux/menubar.md` blob `9aa18bfc503f05beec277b637d557badcbe29e52`；原型 manifest `ea22c8b849580f5c7c556b54ae74e72f0618849285971d8725cb6f4cf91b4d61`。
+- **Method**：哈希匹配，文档检查与原型单测 35/35 通过；浏览器契约页由主控执行（菜单栏 108/108；小组件 56/64，8 项为既有参数失败）。
+
+#### 🔴 必须修复
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+CLQ-DOC-R12-F1 closed：只取字典自有的状态，单测覆盖继承属性名。
+
+#### 📝 总结
+
+审定通过。
+
+完成门禁：NOT_VERIFIED

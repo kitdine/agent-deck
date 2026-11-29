@@ -194,3 +194,236 @@ CEv1 WorkUnit `claude-local-quota:requirements.md`，ContentState `claude-local-
 完成门禁：NOT_VERIFIED
 
 证据随文档提交后补记。
+
+## Round 6 — 2026-11-29
+
+### 📋 统一额度卡契约批量复评（批次 R6）
+
+📊 总分 5/10
+
+✅ Verdict: FAIL
+
+- **Reviewer**：OpenCode `openai/gpt-6.2-sol`，variant high，冷上下文只读，请求号 `v080-claude-local-quota-docs-review-e11-a6`；本轮作者为 Claude Code 主控，评审方为不同 harness。
+- **Reviewed state**：`dd66413e` 之上的未提交工作树版本；原型 manifest `4a9181c2b05cc753ca08ea5986b24001249381b73cdf876f5cae5e2ffbddc3fb`。
+- **Method**：同批评审六份文档与原型，每份单独给结论；六份文档评审前后内容一致；文档检查、原型单测 25/25、四态 CLI 标本逐字符比对。
+
+#### 🔴 必须修复
+
+- **CLQ-DOC-R6-F1（P2）**：界面范围仍写「只复用旧文案、不改变 Codex 展示」，与统一卡片冲突；胶囊条件漏掉双原值等例外。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+其余内容与已审定状态一致。
+
+#### 📝 总结
+
+修复后再评。
+
+完成门禁：NOT_VERIFIED
+
+#### 处置
+
+- CLQ-DOC-R6-F1 -> repaired in candidate: 界面范围与胶囊条件改为统一规则，注明日期与取代范围。
+
+## Round 7 — 2026-11-29
+
+### 📋 统一额度卡契约批量复评（批次 R7）
+
+📊 总分 6/10
+
+✅ Verdict: FAIL
+
+- **Reviewer**：OpenCode `openai/gpt-6.2-sol`，variant high，冷上下文只读，请求号 `v080-claude-local-quota-docs-rereview-e11-a7`；本轮作者为 Claude Code 主控，评审方为不同 harness。
+- **Reviewed state**：`dd66413e` 之上的未提交工作树版本；原型 manifest `4f7859f65d586248896062d6a79b46cb3dbd47dc7ced3d565a50e8bf12a9eca8`。
+- **Method**：核对 R6 闭环；原型单测 33/33，浏览器契约页 190/190，另做身份关联、宽度切换、提示删除三项定向验证。
+
+#### 🔴 必须修复
+
+- **CLQ-DOC-R7-F1（P2）**：仍称 Codex 不变。
+- **CLQ-DOC-R7-F5（P3）**：未映射组合承诺显示两个安全值，与 A3 冲突。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+上一批次涉及本文档的发现已按处置逐项核对。
+
+#### 📝 总结
+
+修复后再评。
+
+完成门禁：NOT_VERIFIED
+
+#### 处置
+
+- CLQ-DOC-R7-F1 -> repaired in candidate: 限定变更范围。
+- CLQ-DOC-R7-F5 -> repaired in candidate: 按 A3 改写。
+
+## Round 8 — 2026-11-29
+
+### 📋 统一额度卡契约批量复评（批次 R8）
+
+📊 总分 7/10
+
+✅ Verdict: FAIL
+
+- **Reviewer**：Codex `gpt-6.2-sol`，reasoning effort medium，冷上下文只读，请求号 `v080-claude-local-quota-docs-rereview-e11-a8`；本轮作者为 Claude Code 主控，评审方为不同 harness。
+- **Reviewed state**：`dd66413e` 之上的未提交工作树版本；原型 manifest `4f6919e7537ea719c19532c99d10b850e87b2359451cc65ca0f08c59837f1b3e`。
+- **Method**：核对 R7 闭环；105 个原型文件 Git blob 匹配；文档检查与原型单测 33/33；直接调用百分比函数复现精确半位差异。
+
+#### 🔴 必须修复
+
+- **CLQ-DOC-R8-F2（P2）**：小数百分比没有写舍入规则。
+- **CLQ-DOC-R8-F3（P2）**：确认条件按「显示的窗口」表述，与 A6 不同。
+- **CLQ-DOC-R8-F4（P3）**：未映射原值的规则与验收无条件显示。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+上一批次涉及本文档的发现已按处置逐项核对。
+
+#### 📝 总结
+
+修复后再评。
+
+完成门禁：NOT_VERIFIED
+
+#### 处置
+
+- CLQ-DOC-R8-F2 -> repaired in candidate: 写明与 CLI 相同的中点取偶。
+- CLQ-DOC-R8-F3 -> repaired in candidate: 改按客户端投影。
+- CLQ-DOC-R8-F4 -> repaired in candidate: 按 A3 改写。
+
+## Round 9 — 2026-11-29
+
+### 📋 统一额度卡契约批量复评（批次 R9）
+
+📊 总分 8/10
+
+✅ Verdict: FAIL
+
+- **Reviewer**：Codex `gpt-6.2-sol`，reasoning effort medium，冷上下文只读，请求号 `v080-claude-local-quota-docs-rereview-e11-a9`；本轮作者为 Claude Code 主控，评审方为不同 harness。
+- **Reviewed state**：`dd66413e` 之上的未提交工作树版本；原型 manifest `1523ccaf4f8ee8ddc706e7730bd7362f1c42de576bae72c8e2865a83167b3d2b`。
+- **Method**：核对 R8 闭环；六份文档 SHA-256 与 105 个原型文件 Git blob 匹配；文档检查与原型单测 33/33。
+
+#### 🔴 必须修复
+
+- **CLQ-DOC-R9-F1（P2）**：第 6 条第三个条件仍写「卡片至少显示一个窗口」。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+上一批次涉及本文档的发现已按处置逐项核对。
+
+#### 📝 总结
+
+修复后再评。
+
+完成门禁：NOT_VERIFIED
+
+#### 处置
+
+- CLQ-DOC-R9-F1 -> repaired in candidate: 改为「客户端投影中至少有一个窗口」。
+
+## Round 10 — 2026-11-29
+
+### 📋 统一额度卡契约批量复评（批次 R10）
+
+📊 总分 9/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：Codex `gpt-6.2-sol`，reasoning effort medium，冷上下文只读，请求号 `v080-claude-local-quota-docs-rereview-e11-a10`；本轮作者为 Claude Code 主控，评审方为不同 harness。
+- **Reviewed state**：`requirements.md` blob `1cfb69fa13670c30023ba466426910ffade9d425`；原型 manifest `1523ccaf4f8ee8ddc706e7730bd7362f1c42de576bae72c8e2865a83167b3d2b`。
+- **Method**：核对 R9 三项闭环与 Widget 实测行数表（与原生布局测试输出的中英文阈值逐项吻合）；六份文档 SHA-256 匹配；文档检查通过。
+
+#### 🔴 必须修复
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+上一批次涉及本文档的发现已按处置逐项核对。
+
+#### 📝 总结
+
+审定通过。
+
+完成门禁：NOT_VERIFIED
+
+## Round 11 — 2026-11-29
+
+### 📋 套餐胶囊与关联共用窗口条件的复评（批次 R11）
+
+📊 总分 9/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：Codex `gpt-6.2-sol`，reasoning effort medium，冷上下文只读，请求号 `v080-claude-local-quota-docs-rereview-e11-a11`；本轮作者为 Claude Code 主控。评审方执行过一次本地 Codex 记忆关键词搜索，没有命中，结论未使用。
+- **Reviewed state**：`requirements.md` blob `3d9b25fcdd5c15ebf3eabd93b923113890e3cb52`；原型 manifest `55dc07c03e38d449e9646c662a2de36a514b93b97d1f01b61022e6da56ef589a`。
+- **触发原因**：任务 7 第 3 轮评审发现没有窗口时身份侧套餐胶囊与关联文案矛盾；主控裁决两者共用同一条件。本文档：第 7 条套餐位置增加「有窗口」。
+- **Method**：六份文档与 105 个原型文件哈希匹配；文档检查通过，原型单测 34/34；核对 Codex 与 Claude 对称、与 A6 及降级表一致。浏览器契约页由主控执行（菜单栏 111/111；小组件 56/64，8 项为既有参数失败）。
+
+#### 🔴 必须修复
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+规则在各文档与原型中表述一致。
+
+#### 📝 总结
+
+审定通过。
+
+完成门禁：NOT_VERIFIED
+
+## Round 12 — 2026-11-29
+
+### 📋 批次 R15 复评
+
+📊 总分 9/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：Codex `gpt-6.2-sol`，reasoning effort low，冷上下文只读，请求号 `v080-claude-local-quota-docs-rereview-e11-a15`；本轮作者为 Claude Code 主控。
+- **Reviewed state**：`requirements.md` blob `3d9b25fcdd5c15ebf3eabd93b923113890e3cb52`；原型 manifest `ea22c8b849580f5c7c556b54ae74e72f0618849285971d8725cb6f4cf91b4d61`。
+- **Method**：哈希匹配，文档检查通过。
+
+#### 🔴 必须修复
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+内容与 R11 审定状态相同；同批原型与架构的改动不与本文档冲突。
+
+#### 📝 总结
+
+审定通过。
+
+完成门禁：NOT_VERIFIED

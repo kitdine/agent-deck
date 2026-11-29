@@ -13,7 +13,7 @@ created: 2026-11-28
 
 - **位置**：环境中设置了 `CLAUDE_CONFIG_DIR` 时为 `$CLAUDE_CONFIG_DIR/.claude.json`，否则为 `~/.claude.json`。`CLAUDE_CONFIG_DIR` 分支在开放门禁 G2 证实之前不启用：设置了该变量时，本地来源视为不可用，按 A10 降级。读取以当前进程实际的环境为准，不另设配置项。
 - **上限**：文件大于 8 MiB 时不读取，视为本地来源不可用（实测文件约 186 KB）。
-- **解码**：用流式 JSON 解码器只取顶层的 `oauthAccount` 与 `cachedUsageUtilization` 两个对象，其余键直接跳过，不进入业务对象，也不写日志。`utilization` 下只读 `five_hour`、`seven_day`、`limits[]`，其余键（包括混淆命名的键）忽略。
+- **解码**：用流式 JSON 解码器只取顶层的 `oauthAccount` 与 `cachedUsageUtilization` 两个对象，其余键直接跳过，不进入业务对象，也不写日志。`utilization` 下只读 `five_hour`、`seven_day`、`limits[]`，其余键（包括混淆命名的键）忽略。`five_hour` 与 `seven_day` 的百分比取 `utilization`，`limits[]` 各项取 `percent`；两者实测为整数，带小数的数字同样接受，不因此作废缓存。
 - **单个窗口可缺**：`five_hour`、`seven_day` 或 `limits[]` 任一缺失或为 null，只表示这次缓存没有该窗口，不是结构失败。
 - **结构失败**：文件不存在、不可读、超出上限、JSON 无法解析，或 `oauthAccount` 与 `cachedUsageUtilization` 两段都不存在。结构失败记为本地来源不可用（A10）。
 - **跳过重复解码**：每个进程保存上次的 `(size, mtime)` 与解析结果，两者都未变时复用结果。`claude -p /usage` 运行之后总是重新解码。`size` 与 `mtime` 只用于跳过解码，从不作为观测时间。
@@ -49,6 +49,8 @@ created: 2026-11-28
 这两个字段描述不同的维度，所以不套用 `claude_auth_status` 来源的「两字段不等即冲突」规则。走 `auth status` 兜底时，沿用其现有投影。
 
 **原生呈现**（`MenuBarPanelViews.swift` 的套餐呈现）：来源为 `claude_local_config` 且为 `raw_only`、`raw[]` 有两个值时，可见行显示两个原值，以 ` · ` 连接；悬停提示与无障碍名称为 `<name>（原值 <a> · <b>）` / `<name> (raw values <a> · <b>)`。其他情形沿用现有呈现。这与菜单栏 L4 一致。
+
+**套餐的位置**：线格式不变，额度侧 `plan_display` 对 Claude 仍为 null。菜单栏与 Widget 在额度侧没有套餐、且 `identity.quota_association` 为 `confirmed`、客户端投影至少有一个窗口、身份为当前、身份侧套餐为单个可显示值时，把身份侧套餐放到与 Codex 相同的位置；规则以 [菜单栏 UX](ux/menubar.md) 为准。额度侧为 `conflict` 时视为额度侧有套餐，不回落；`missing` 且原因为 `unsafe_value` 时同样不回落，其提示保留；其余 `missing` 视为没有套餐。App Group 的存储身份增加可选的 `plan_display`（只含状态与短名，只在上述条件成立、客户端适用且读取未关闭时写入；存储不带原因与原值，额度侧 `unsafe_value` 与身份侧两个原值只在写入时排除；读取存储文件时复核存储字段能判断的其余资格条件，不判断到期，到期由发布时刻的复核与 Widget 的条目时间处理），旧 Widget 忽略；生产者线格式不变。写入 App Group 时按发布时刻复核 `current_until`：已到期的身份套餐不写入，延迟发布与保留快照的重发同样复核；Widget 时间线为每个已知到期时刻保留条目，不论早于、等于还是晚于下次刷新请求。`current_until` 随每次本地读取前移；只前移不触发 Widget 重载（桌面刷新架构 A6），但发布器按客户端记录最近一次额度重载请求所带的、Widget 会显示的登录或套餐的到期时刻（提交成功后发出请求时记录）：新值未到期且更晚，而记录的时刻已经到期，或距到期不超过 90 秒与请求时剩余时长三分之一中的较小者时，重载一次；某客户端没有记录（如重启后）而新值未到期时同样重载一次。这样已交付的时间线不提前隐藏登录与套餐。
 
 ## A4 窗口与来源
 
@@ -144,6 +146,8 @@ created: 2026-11-28
 
 `agentdeck quota` 打开现有核心库（只读），在门禁允许时按 A1 读取本地文件，在内存中与已存状态合并后，用同一份投影渲染文本与 JSON。它不运行 `claude`，不写库，也不创建身份密钥。判定顺序与窗口结果按 [CLI UX 第 4 节](ux/cli.md) 的六条规则。
 
+**合并**：规则 6 按 A4 的修剪条件在内存中修剪，使结果与同一文件、同一库运行一次刷新后的结果一致；同账号且文件提供了窗口与证据时，按 A5 第 4 步的条件清除 `quota_context`。规则 5 丢弃已存的失败信封与失效对象，`quota_context` 为 null；规则 4 保留已存的失败信封与原因，不改写为 `never_probed`，但照 A5 的失败取代规则，观测时间晚于该失败的有效窗口取代其显示。已存状态为失效而文件已识别账号、且无法确认为同一账号时，不论有无密钥都按规则 5。窗口按 `(vendor_order, window_key)` 排序，`tightest` 的并列与一次刷新后相同。`oauthAccount` 的邮箱或组织为空时按规则 3。
+
 **身份**：规则 4、5、6 用刚读到的文件在内存中构造 `identity`：`state` 为 `identified`，`freshness` 为 `current`，`observed_at` 为读取时刻，`current_until` 为读取时刻加两倍 `quota.interval`，`source` 为 `claude_local_config`；脱敏邮箱、组织与套餐按 A2、A3 生成。规则 2、3 沿用已存身份。归属按 A6 计算。
 
 **无窗口时的取值**：
@@ -156,7 +160,9 @@ created: 2026-11-28
 | 已失效（`context_changed`、`signed_out`、`non_subscription`、`identity_key_reset`） | null | 失效对象 | `not_reported` | `not_reported` |
 | 换号且缓存滞后（CLI 规则 5、缓存作废） | null | null | `not_reported` | `not_reported` |
 
-已失效与换号两种情形中，`source`、`observed_at`、`tightest_window_key` 都为 null，`windows` 为 `[]`。CLI 文本的现行折叠条件（`cmd/agentdeck/quota.go:110`：有 `failure` 且没有窗口时只输出一行）在这两种情形下不触发，所以输出头行、归属句与 `reset allowance: not reported`。原生菜单栏对无窗口卡片隐藏重置次数一行的现行门控（`MenuBarPanelViews.swift:1653`）保持不变。
+已失效与换号两种情形中，`source`、`observed_at`、`tightest_window_key` 都为 null，`windows` 为 `[]`。CLI 文本的现行折叠条件（`cmd/agentdeck/quota.go:110`：有 `failure` 且没有窗口时只输出一行）在这两种情形下不触发，所以输出头行与归属句。
+
+**重置次数的显示**（用户 2026-11-28 决定）：没有次数时 CLI 文本与菜单栏都不显示这一行，也不显示原因：菜单栏需要 `remaining`，CLI 文本需要 `remaining` 或 `total` 至少一个，`reset_allowance` 为 null 属于没有；两端同一规则。线格式的 `reset_allowance_reason` 照旧输出。Claude 的重置次数只在官方用量接口实时返回，`~/.claude.json` 不含次数与到期时间，按约束不读取凭证、不调用该接口，因此 Claude 恒为 null。
 
 ## A10 降级
 
@@ -183,6 +189,21 @@ created: 2026-11-28
   - 一端结构化、一端文字：`window_unverified`；
   - 任一 `claude_local_cache` 端点摘要为空：按 `account_unverified` 处理，不当作已验证。
 - **精度**：`claude_local_cache` 端点与 `claude_prose` 相同，`PrecisionPP` 为空（`sample.go:493`），给出点估计并带 `reported_precision_unknown`（`valuation_amount.go:148`、`valuation.go:409`）。
+- **端点观测时间**：`claude_local_cache` 端点的观测时间是 `fetchedAtMs`，随端点一并持久化；计价区间以两端的观测时间为界，端点读取之后发生的调用不计入。观测时间不能界定区间时按 `window_unverified`，缺少观测时间的 `claude_local_cache` 端点同样如此。端点是否在窗口内、窗口的起止按 `resets_at` 的原始精度判断，不截断到整秒；15 分钟容差只用于判断两端是否为同一次重置。重置检查以端点的观测时间为界，结束读取之后观测到的重置不影响估值。已知边界：每个窗口只保存最近一次观测到的重置，若两端读取之间先发生一次重置、结束读取之后又观测到一次，后者覆盖前者，检查看不到前一次；真实重置会改变 `resets_at`，仍由计划重置比较发现，只有 `resets_at` 变化不超过 15 分钟的重置可能漏掉。
+- **重置检查的毫秒边界**：`fetchedAtMs` 只有毫秒精度。重置时刻与结束端点的观测时间落在同一毫秒、先后无法确定时，按区间内的重置处理，阻止估值与差值；重置时刻晚于该毫秒末尾才忽略。开始端点同理按其毫秒的起点计入。
+- **修剪前的重置证据**：进行中的样本里有某个按模型窗口时，修剪该窗口不得丢掉样本区间内已观测到的重置。结束时同键重现、`resets_at` 未变，也按发生过重置处理，不给出差值。不改 schema；没有进行中样本时修剪不变。保留的是任何来源已记录的重置；修剪后以更低读数重现、却没有被记录为重置的下降不在此列，因为修剪前的读数已不存在，差值照现有条件显示。
+- **采样不混合账号**：采样写普通缓存（滚动窗口、信封、修剪、间隔、失败与失效状态、提醒）之前，用 `/usage` 之后重读文件得到的登录账号判断；文件与文字端点用同一规则，账号只在内存比较，文字端点仍不保存摘要、证据仍为 0：
+  - 文件端点：认得出账号，且存在订阅基线并与之一致：照常写入（文件缓存自带账号，A1 已要求与 `oauthAccount` 一致）；
+  - 文字端点：文字不带账号，因此 `/usage` 之前与之后两次读文件都认得出账号、两次相同、且与订阅基线一致，才照常写入；两次不同，或两次的认定情形不同，只保存端点；
+  - 本地来源可用但比较值无法派生（邮箱或组织为空或无效、身份密钥缺失或不可读）：无法与基线比对，两种端点都只保存端点，普通缓存不写；
+  - 认得出账号，但没有基线或与基线不一致：普通缓存一项都不写，留给下次刷新建立或转换身份；端点照常保存，不带普通缓存中旧账号的重置；
+  - 本地来源不可用（按 A10 降级：文件缺失、不可读、超限、无法解析、设置了 `CLAUDE_CONFIG_DIR`，或没有 `oauthAccount`；此时没有文件端点，文字端点要求前后两次都如此）：沿用 v0.7.5 的行为照常写入，可能的混合是既有边界。
+  采样从不为了区分账号而删除普通缓存的行或提醒，也不用已存样本的摘要推断普通缓存属于谁。普通刷新不受影响。已知边界：同一次 `/usage` 期间切走又切回同一账号（前后两次读文件相同）无法识别；「修剪前的重置证据」按窗口键保留，不区分账号；另一账号的样本进行中时，普通刷新修剪同名窗口可能把重置带进该样本，只会使估值与差值不给出，不会给出错误数值。
+- **覆盖标签**：覆盖率与计价用同一排序判断；与开始或结束读取无法排序的 Claude 缓存调用算作区间之外，标签为 `portion`，不报 `full`。文字端点与 Codex 不变。
+- **缺少观测时间的端点**：除拒绝估值外，所有输出（文本与 JSON）也不得把探测完成时间当作读数时间展示；读数时间缺失就留空或写缺失。探测时刻作为采样操作时间时照旧。
+- **密钥重置**：已有身份基线时，密钥轮换沿用现有的 `identity_key_reset` 失效流程，清空全部 Claude 样本，不区分来源与密钥。首次写入身份基线之前没有这条流程，因此在写入首个基线时按已存样本的密钥标识作废两个槽位里旧密钥的结构化样本，没有密钥标识的旧文字样本保留；此后的普通同基线刷新不执行这一清理。
+- **修剪的独立性**：按模型窗口的修剪在同一事务内按每个键的观测时间独立判断，不因信封更新被拒绝而跳过；共享窗口与较新的行保留。
+- **重置时刻**：两端都是 `claude_local_cache` 时，`resets_at` 相差不超过 15 分钟（`alertInstanceTolerance`）视为同一次重置，不产生 `reset_detected`；供应方的秒级漂移与精度差因此不丢失估值。其他来源组合不变。
 - **来源校验**：`validMeasurementSource`（`valuation.go:418`）对 Claude 接受 `claude_local_cache`。
 - **按模型窗口**：共享窗口（`five_hour`、`seven_day`）沿用 Pool `claude`，估值不变。`session_quota.go:96` 把所有 Claude 调用归入 Pool `claude`，现有的 `windowUsage`（`valuation_amount.go:28`）对其他 Pool 会跳过全部调用而得到 `no_reliable_delta`，不能表达「池未解析」。因此：
   - 按模型窗口的 `SampleWindow.Pool` 与 `WindowValuation.Pool` 为非空的 `claude:<slug>`，与共享窗口的 `claude` 不同。这样 `valuation.go:357` 的配对检查（两端 Pool 非空且相同）可以通过，`windowUsage` 也不会把归入 `claude` 的调用算进这个窗口。
@@ -241,8 +262,9 @@ created: 2026-11-28
 | 两个归属字段（菜单栏、Widget、CLI） | A6；App Group 与原生的开放见 A13 |
 | 每窗来源、观测时间与证据 | A4、A7 |
 | 按模型窗口的键、显示名与跨度 | A4 |
-| 本地缓存来源值与本地化名称 | A4、A13；名称 `claude 本地缓存` / `claude local cache` 加入现有本地化表 |
+| 本地缓存来源值与本地化名称 | A4、A13；名称 `Claude 本地缓存` / `Claude local cache` 加入现有本地化表，其余来源名按菜单栏 UX「统一卡片」规则 1 |
 | 本地文件的套餐投影与两个原值 | A3 |
+| Widget 的身份侧套餐与到期时刻 | A3「套餐的位置」：App Group 存储身份的可选 `plan_display` 与既有 `current_until` |
 | 失效原因与新登录身份 | A2、A5（沿用 `context_changed`） |
 | 卡头来源与时间、过期、失败被取代 | A5、A6 |
 | 失效后重置次数的原因取值 | A9 的表 |

@@ -13,10 +13,10 @@ created: 2026-11-27
 | --- | --- | --- |
 | requirements.md | [x] | [x] |
 | ux/menubar.md | [x] | [x] |
-| ux/widget.md | [x] | [ ] |
-| ux/cli.md | [x] | [ ] |
-| architecture.md | [x] | [ ] |
-| tasks.md | [x] | [ ] |
+| ux/widget.md | [x] | [x] |
+| ux/cli.md | [x] | [x] |
+| architecture.md | [x] | [x] |
+| tasks.md | [x] | [x] |
 
 本主题有菜单栏、Widget 与 CLI 三个界面，各有一份 UX 文档；契约只有一个领域，用一份架构文档。
 
@@ -29,8 +29,8 @@ created: 2026-11-27
 | 3. `claude-local-windows` | [x] | [x] |
 | 4. `claude-refresh-policy` | [x] | [x] |
 | 5. `claude-quota-cli` | [x] | [x] |
-| 6. `claude-quota-sampling` | [ ] | [ ] |
-| 7. `claude-quota-native` | [ ] | [ ] |
+| 6. `claude-quota-sampling` | [x] | [x] |
+| 7. `claude-quota-native` | [x] | [x] |
 
 ## 开始条件
 
@@ -77,14 +77,14 @@ created: 2026-11-27
 
 - 依赖 `claude-refresh-policy`（使用其 `/usage` 与重读）。负责架构 A11，覆盖需求第 9 条中的显式采样与额度换算。
 - 文件：`cmd/agentdeck/quota_sample.go` 与 `internal/desktop/quota_sample.go` 为采样传入本地配置的位置（现为空 `home`）；`internal/quota/sample_store.go` 与 `sample_read.go` 的 `sampleEndpoint` 增加密钥标识并读写 `AccountDigest`，旧样本照旧读取；`internal/quota/sample.go`（端点来源选择、`AccountDigest` 与密钥标识、滚动窗口使用 `fetchedAtMs`、修剪按任务 3 的规则、`Sampler.publish` 对 Claude 只在两端摘要都存在且不同时判为换号）；`internal/quota/valuation.go` 与 `valuation_amount.go`（来源校验接受 `claude_local_cache`、四种端点组合、`session_uses_sampled_account` 与 `account_changed` 的 Claude 扩展、`PrecisionPP` 为空与 `reported_precision_unknown`、按模型窗口的 Pool `claude:<slug>` 与 `pool_unresolved` 显式分支）。
-- 验收 L3：四种端点组合与摘要为空的情形逐项断言；仅来源不同时保留样本并得到 `window_unverified`；共享窗口估值与现有额度换算回归一致；按模型窗口为 `pool_unresolved` 且 `ObservedDeltaPP` 照现有条件填写；旧样本按文字端点处理；`scripts/run-go-test.sh -race` 运行 `internal/quota`、`internal/desktop` 与 `cmd/agentdeck`，包括现有采样与刷新同锁的竞争测试；隐私断言：持久化的样本中没有原始邮箱、`accountUuid` 与 `organizationUuid`，只有派生摘要与密钥标识。
+- 验收 L3：A11「采样不混合账号」按端点种类、基线有无与是否一致、比较值无法派生、本地来源不可用，以及 `/usage` 前后账号不同的组合逐项断言，不写入时窗口、信封、修剪、间隔、失败与失效状态和提醒都不变，下次刷新能建立或转换身份；同一毫秒的重置与窗口边界、修剪前的重置证据、缺失观测时间的文本与 JSON、`full` 与 `portion` 标签各有断言；四种端点组合与摘要为空的情形逐项断言；仅来源不同时保留样本并得到 `window_unverified`；共享窗口估值与现有额度换算回归一致；按模型窗口为 `pool_unresolved` 且 `ObservedDeltaPP` 照现有条件填写；旧样本按文字端点处理；`scripts/run-go-test.sh -race` 运行 `internal/quota`、`internal/desktop` 与 `cmd/agentdeck`，包括现有采样与刷新同锁的竞争测试；隐私断言：持久化的样本中没有原始邮箱、`accountUuid` 与 `organizationUuid`，只有派生摘要与密钥标识。
 
 ### 7. `claude-quota-native`
 
 - 依赖 `claude-local-windows`（线上取值）与 `claude-local-identity`（套餐投影）；Swift 文件与任务 4 不重叠，可与任务 4、5 并行。负责架构 A13 与 A3 的原生呈现，以及 [菜单栏 UX](ux/menubar.md) 与 [Widget UX](ux/widget.md)。
-- 文件：`apps/macos/AgentDeckShared/DesktopWire.swift`（`DesktopQuotaSourceV1` 改为容忍解码并增加 `claudeLocalCache` 与 `.unrecognized`，`DesktopPlanDisplayV1.Source` 增加 `claudeLocalConfig`）；`AppGroupSnapshotBytes.swift`、`WidgetDomain.swift`、`MenuBarPanelViews.swift` 中只对 Codex 开放的 `quota_association` 限制；`WidgetDomain.swift` 的 `quotaWindows(for:family:)` 对两个客户端都返回全部窗口，`WidgetViews.swift` 按 Widget UX 的规则放下全部内容、居中并填满，两个客户端用同一规则；`WidgetViews.swift` 的 `needsQuotaAttribution` 检查 `attributionConfirmed`；`MenuBarPanelViews.swift` 中 `claude_local_config` 的 `raw_only` 双原值呈现；来源名称 `claude 本地缓存` / `claude local cache` 加入 `apps/macos/AgentDeckApp/DesktopCopy.swift` 与 `Localizable.xcstrings`；`DesktopWireTests.swift` 与相关 Widget、菜单栏测试。
+- 文件：`apps/macos/AgentDeckShared/DesktopWire.swift`（`DesktopQuotaSourceV1` 改为容忍解码并增加 `claudeLocalCache` 与 `.unrecognized`，`DesktopPlanDisplayV1.Source` 增加 `claudeLocalConfig`）；`AppGroupSnapshotBytes.swift`、`WidgetDomain.swift`、`MenuBarPanelViews.swift` 中只对 Codex 开放的 `quota_association` 限制；`WidgetDomain.swift` 的 `quotaWindows(for:family:)` 对两个客户端都返回全部窗口，`WidgetViews.swift` 按 Widget UX 的规则放下全部内容、居中并填满，两个客户端用同一规则；`WidgetViews.swift` 的 `needsQuotaAttribution` 检查 `attributionConfirmed`；`MenuBarPanelViews.swift` 中 `claude_local_config` 的 `raw_only` 双原值呈现；来源名称 `Claude 本地缓存` / `Claude local cache` 加入 `apps/macos/AgentDeckApp/DesktopCopy.swift` 与 `Localizable.xcstrings`；`DesktopWireTests.swift` 与相关 Widget、菜单栏测试。
 - 不改变 Widget 对失败客户端的现行规则（Beads `ad-c6cp`）。
-- 验收 L3：未知来源值不会让整份快照解码失败；新取值的解码与旧快照读取；两个架构的构建；按原生 WidgetKit 验收方法以隔离宿主核对菜单栏 L1–L6 与 Widget W1–W4 的中英文渲染，与原型标本对照，包括 medium 与 large 放下全部内容、垂直居中、占比达标。原型未运行的 `widgetContrast` 对比度检查在此补做或记为未执行。
+- 验收 L3：菜单栏 UX「统一卡片」七条与「套餐的位置」四条在两端逐条断言（中英文、420 与 280 pt），两端平行数据得到相同的行序与样式；身份套餐写入 App Group 时按发布时刻复核，覆盖延迟发布、保留快照重发，以及到期早于、等于、晚于下次刷新请求的时间线条目；未知来源值不会让整份快照解码失败；新取值的解码与旧快照读取；两个架构的构建；按原生 WidgetKit 验收方法以隔离宿主核对菜单栏 L1–L6 与 Widget W1–W4 的中英文渲染，与原型标本对照，包括 medium 与 large 放下全部内容、垂直居中、占比达标，五、六个窗口完整不裁切，超出画布容量时按共享窗口在前、用量从高到低取舍且不遮挡归属句、登录行与页脚（有测试；实测的最大行数与临界行数写入评审记录并写回 Widget UX 第 3 节「实测要求」）。原型未运行的 `widgetContrast` 对比度检查在此补做或记为未执行。
 
 ## 专题收尾
 
