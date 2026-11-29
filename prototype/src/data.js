@@ -551,6 +551,8 @@ export const meta = { today: TODAY, days: DAYS, firstDate: daily[0].date, lastDa
 // 把任意两个画进同一行，就是 requirements.md「三类 reset 保持分离」那条的反例。
 //
 // 每个字段的缺失都必须带原因：`null` 加一个 *_reason，而不是 0 或者不渲染这一行。
+// 例外是 reset_allowance：为 null 时菜单栏与 CLI 文本都不画这一行，两端同一规则；
+// reset_allowance_reason 仍留在数据与 CLI JSON 里。
 // Claude 不报 plan 与重置次数，这是产品事实，不是数据没准备好。
 
 const QUOTA_NOW = Date.UTC(2026, 7, 18, 14, 30) / 1000; // 与 TODAY 同一天，便于对齐倒计时
@@ -566,6 +568,11 @@ export const QUOTA_REASONS = [
   "not_consented", // statusline 通路未获用户同意
   "probe_disabled", // 用户把「读取额度」关掉了，什么都没问
 ];
+
+// 厂商给出的额度名原样显示，这个机制不变。示例数据里的专属额度名是中性占位，
+// 原型有中英两种语言，所以各写一份；CLI 输出只有英文，取 label。
+export const SAMPLE_LIMIT_LABEL = { label: "Sample model limit", label_zh: "专属额度示例" };
+export const vendorLabel = (window, dict) => (dict.locale.startsWith("zh") && window.label_zh) || window.label;
 
 function codexClient(overrides = {}) {
   return {
@@ -621,14 +628,14 @@ function codexClient(overrides = {}) {
       },
       {
         key: "codex_bengalfox",
-        label: "GPT-5.3-Codex-Spark",
+        ...SAMPLE_LIMIT_LABEL,
         window_minutes: 300,
         used_percent: 12,
         resets_at: QUOTA_NOW + 2 * 3600 + 40 * 60,
       },
       {
         key: "codex_bengalfox_secondary",
-        label: "GPT-5.3-Codex-Spark",
+        ...SAMPLE_LIMIT_LABEL,
         window_minutes: 10080,
         used_percent: 4,
         resets_at: QUOTA_NOW + 6 * 86400,
@@ -879,14 +886,93 @@ const CODEX_PLUS = codexClient({
   windows: [
     { key: "codex_primary", label: null, window_minutes: 300, used_percent: 45, resets_at: QUOTA_NOW + 3 * 3600 + 10 * 60 },
     { key: "codex_secondary", label: null, window_minutes: 10080, used_percent: 62, resets_at: QUOTA_NOW + 4 * 86400 },
-    { key: "codex_bengalfox_primary", label: "GPT-5.3-Codex-Spark", window_minutes: 300, used_percent: 12, resets_at: QUOTA_NOW + 2 * 3600 + 40 * 60 },
-    { key: "codex_bengalfox_secondary", label: "GPT-5.3-Codex-Spark", window_minutes: 10080, used_percent: 4, resets_at: QUOTA_NOW + 6 * 86400 },
+    { key: "codex_bengalfox_primary", ...SAMPLE_LIMIT_LABEL, window_minutes: 300, used_percent: 12, resets_at: QUOTA_NOW + 2 * 3600 + 40 * 60 },
+    { key: "codex_bengalfox_secondary", ...SAMPLE_LIMIT_LABEL, window_minutes: 10080, used_percent: 4, resets_at: QUOTA_NOW + 6 * 86400 },
   ],
 });
+
+// 小组件版式标本的舞台参数（只在小组件页读取，不带参数时载荷原样返回）：
+//   claudeRows=N / codexRows=N 让该端恰好有 N 个窗口，先用状态自带的窗口，再从下面补；
+//                                codexRows=1 是现实中最常见的只有 7 天窗，codexRows=2 是
+//                                Plus 的 5 小时窗与 7 天窗，两者都没有按额度命名的行；
+//   solo=claude / solo=codex     另一端走非 official，large 只剩这一个端块。
+const SPECIMEN_EXTRA_WINDOWS = {
+  claude: [
+    ["seven_day_model:opus-5-5-1m-context", { label: "Opus 5.5 (1M context)" }, 9],
+    ["seven_day_model:sonnet-5-5", { label: "Sonnet 5.5" }, 27],
+    ["seven_day_model:haiku-5-5", { label: "Haiku 5.5" }, 6],
+  ],
+  codex: ["B", "C", "D"].map((tag, index) => [
+    `codex_sample_${tag.toLowerCase()}`,
+    { label: `${SAMPLE_LIMIT_LABEL.label} ${tag}`, label_zh: `${SAMPLE_LIMIT_LABEL.label_zh} ${tag}` },
+    31 + index * 7,
+  ]),
+};
+
+export function specimenQuota(payload, params) {
+  const solo = ["claude", "codex"].includes(params.get("solo")) ? params.get("solo") : null;
+  const wanted = { claude: Number(params.get("claudeRows")) || 0, codex: Number(params.get("codexRows")) || 0 };
+  if (!solo && !wanted.claude && !wanted.codex) return payload;
+  return {
+    ...payload,
+    clients: payload.clients.map((client) => {
+      if (solo && client.client !== solo) return { ...client, applicable: false, windows: [], identity: null };
+      const count = wanted[client.client];
+      if (!count || client.windows.length === 0) return client;
+      if (client.client === "codex" && count <= 2) {
+        const main = CODEX_PLUS.windows.filter((window) => !window.label);
+        return count === 2
+          ? { ...CODEX_PLUS, windows: main }
+          : { ...client, windows: client.windows.filter((window) => !window.label && window.window_minutes === 10080).slice(0, 1) };
+      }
+      const present = new Set(client.windows.map((window) => window.key));
+      const resetsAt = client.windows[client.windows.length - 1].resets_at;
+      const extra = SPECIMEN_EXTRA_WINDOWS[client.client]
+        .filter(([key]) => !present.has(key))
+        .map(([key, label, used]) => ({ key, ...label, window_minutes: 10080, used_percent: used, resets_at: resetsAt }));
+      return { ...client, windows: [...client.windows, ...extra].slice(0, count) };
+    }),
+  };
+}
+
+// 本主题状态里的 Codex 用现实中最常见的形态：只有一个 7 天窗，没有按额度命名的行
+// （ux/widget.md「主要场景优先」）。codexClient() 为其他主题的状态共用，保持原样。
+const CODEX_WEEKLY_ONLY = codexClient({ windows: codexClient().windows.filter((window) => !window.label) });
+
+// 统一卡片真实场景样例：两端均为 official、已确认同账号，只有数据不同。
+const UNIFIED_REAL_CODEX = codexClient({
+  observed_at: QUOTA_NOW,
+  windows: [
+    { key: "codex", label: null, window_minutes: 10080, used_percent: 91, resets_at: QUOTA_NOW + 22 * 3600 },
+  ],
+  observed_reset_at: QUOTA_NOW - 4 * 86400,
+  attribution_confirmed: true,
+  identity: {
+    ...codexClient().identity,
+    email_masked: "k***e@example.test",
+    organization_name: "Acme Studio",
+    organization_kind: "workspace",
+    quota_association: "confirmed",
+  },
+});
+
+const UNIFIED_REAL_CLAUDE = claudeLocalClient({
+  confirmed: true,
+  plan: CLAUDE_MAX_5X_PLAN,
+  windows: [
+    { key: "five_hour", label: null, window_minutes: 300, used_percent: 10, resets_at: QUOTA_NOW + 2 * 3600 },
+    { key: "seven_day", label: null, window_minutes: 10080, used_percent: 5, resets_at: QUOTA_NOW + 6 * 86400 + 18 * 3600 },
+    { key: "seven_day_model:fable", label: "Fable", window_minutes: 10080, used_percent: 0, resets_at: QUOTA_NOW + 6 * 86400 + 18 * 3600 },
+  ],
+});
+UNIFIED_REAL_CLAUDE.observed_reset_at = QUOTA_NOW - 2 * 3600;
 
 export const QUOTA_VARIANTS = {
   // 默认：Codex 走第三方 provider，不探测；Claude 是 official，走状态栏
   normal: { routes: AIGOCODE_ROUTES, clients: [CODEX_NOT_OFFICIAL, claudeClient()] },
+
+  // 统一卡片真实场景：Codex Pro 100 单周窗 + 剩 3 次，Claude Max 5x 三窗 + 本地重置，均已确认
+  unifiedReal: { routes: OFFICIAL_ROUTES, clients: [UNIFIED_REAL_CODEX, UNIFIED_REAL_CLAUDE] },
 
   // 两侧都是 official，Codex 满额报告——这一支才是字段最全的标本
   bothOfficial: { routes: OFFICIAL_ROUTES, clients: [codexClient(), claudeClient()] },
@@ -895,15 +981,34 @@ export const QUOTA_VARIANTS = {
   codexPlus: { routes: OFFICIAL_ROUTES, clients: [CODEX_PLUS, claudeClient()] },
 
   // claude-local-quota：每个显示窗口都有同账号证据 / 其中一个没有 / 身份变化后失效 / 未收录的套餐组合 / 多个按模型窗口
-  claudeLocalConfirmed: { routes: OFFICIAL_ROUTES, clients: [codexClient(), claudeLocalClient({ confirmed: true })] },
-  claudeLocalUnconfirmed: { routes: OFFICIAL_ROUTES, clients: [codexClient(), claudeLocalClient({ confirmed: false })] },
-  claudeLocalContextChanged: { routes: OFFICIAL_ROUTES, clients: [codexClient(), claudeLocalContextChangedClient()] },
-  claudeLocalRawPlan: { routes: OFFICIAL_ROUTES, clients: [codexClient(), claudeLocalClient({ confirmed: true, plan: CLAUDE_UNMAPPED_PLAN })] },
-  claudeLocalManyModels: { routes: OFFICIAL_ROUTES, clients: [codexClient(), claudeLocalClient({ confirmed: false, windows: CLAUDE_MANY_MODEL_WINDOWS })] },
+  claudeLocalConfirmed: { routes: OFFICIAL_ROUTES, clients: [CODEX_WEEKLY_ONLY, claudeLocalClient({ confirmed: true })] },
+  claudeLocalUnconfirmed: { routes: OFFICIAL_ROUTES, clients: [CODEX_WEEKLY_ONLY, claudeLocalClient({ confirmed: false })] },
+  claudeLocalContextChanged: { routes: OFFICIAL_ROUTES, clients: [CODEX_WEEKLY_ONLY, claudeLocalContextChangedClient()] },
+  claudeLocalRawPlan: { routes: OFFICIAL_ROUTES, clients: [CODEX_WEEKLY_ONLY, claudeLocalClient({ confirmed: true, plan: CLAUDE_UNMAPPED_PLAN })] },
+  claudeLocalManyModels: { routes: OFFICIAL_ROUTES, clients: [CODEX_WEEKLY_ONLY, claudeLocalClient({ confirmed: false, windows: CLAUDE_MANY_MODEL_WINDOWS })] },
   // /usage 普通探测失败（不是解析失败），发生在这次有效的本地读取之后，此前的缓存窗口
   // 保留。归属按保留窗口与当前身份计算：窗口都有证据、身份是当前的，所以仍是已确认。
   // 之后若读到观测时间更新的有效缓存，失败行就被取代。
-  claudeLocalUsageFailedRetained: { routes: OFFICIAL_ROUTES, clients: [codexClient(), { ...claudeLocalClient({ confirmed: true }), failure: "probe_failed" }] },
+  claudeLocalUsageFailedRetained: { routes: OFFICIAL_ROUTES, clients: [CODEX_WEEKLY_ONLY, { ...claudeLocalClient({ confirmed: true }), failure: "probe_failed" }] },
+
+  // 边界：额度侧来源冲突与原值不可安全显示的提示，以及两个同跨度、前缀相同的长名称。
+  quotaEdgeCases: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      { ...CODEX_WEEKLY_ONLY, plan_display: { state: "conflict", name: null, short_name: null, raw: [{ field: "planType", value: "pro" }, { field: "accountPlan", value: "plus" }] } },
+      {
+        ...claudeLocalClient({
+          confirmed: true,
+          windows: [
+            ...CLAUDE_LOCAL_WINDOWS,
+            { key: "seven_day_model:long-a", label: "Extraordinarily Long Model Family Preview Alpha", window_minutes: 10080, used_percent: 12, resets_at: CLAUDE_SEVEN_DAY.resets_at },
+            { key: "seven_day_model:long-b", label: "Extraordinarily Long Model Family Preview Beta", window_minutes: 10080, used_percent: 7, resets_at: CLAUDE_SEVEN_DAY.resets_at },
+          ],
+        }),
+        plan_display: { state: "missing", name: null, short_name: null, raw: [], reason: "unsafe_value" },
+      },
+    ],
+  },
 
   // Claude 未同意状态栏通路，回落到 /usage 散文
   prose: {

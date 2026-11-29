@@ -42,8 +42,8 @@ const zh = {
     sources: {
       codex_app_server: "Codex app-server",
       claude_statusline: "Claude 状态栏",
-      claude_usage_prose: "claude /usage",
-      claude_local_cache: "claude 本地缓存",
+      claude_usage_prose: "Claude /usage",
+      claude_local_cache: "Claude 本地缓存",
     },
     observedAt: (rel) => `${rel}读取`,
     justRead: "刚刚读取",
@@ -81,8 +81,8 @@ const zh = {
       workspace: "工作区",
       organization: "组织",
       planPrefix: "登录套餐",
-      associationUnconfirmed: "与此卡额度的账号关联未确认",
-      associationConfirmed: "与此卡额度为同一账号",
+      associationUnconfirmed: "与额度的账号关联未确认",
+      associationConfirmed: "与额度同一账号",
       maskedSpoken: "部分隐藏",
       reasons: {
         never_probed: "尚未读取身份",
@@ -440,6 +440,7 @@ const zh = {
     },
     quotaVariants: {
       normal: "门禁",
+      unifiedReal: "统一卡片·真实场景",
       bothOfficial: "两侧 official",
       codexPlus: "Codex Plus",
       prose: "Claude /usage",
@@ -466,6 +467,7 @@ const zh = {
       claudeLocalRawPlan: "Claude 本地·套餐原值",
       claudeLocalManyModels: "Claude 本地·多模型窗口",
       claudeLocalUsageFailedRetained: "Claude 本地·探测失败保留窗口",
+      quotaEdgeCases: "额度·套餐提示与长名称",
     },
   },
 };
@@ -509,8 +511,8 @@ const en = {
     sources: {
       codex_app_server: "Codex app-server",
       claude_statusline: "Claude status line",
-      claude_usage_prose: "claude /usage",
-      claude_local_cache: "claude local cache",
+      claude_usage_prose: "Claude /usage",
+      claude_local_cache: "Claude local cache",
     },
     observedAt: (rel) => `read ${rel}`,
     justRead: "just read",
@@ -547,8 +549,8 @@ const en = {
       workspace: "Workspace",
       organization: "Organization",
       planPrefix: "Sign-in plan",
-      associationUnconfirmed: "Not confirmed as the account behind this quota",
-      associationConfirmed: "Same account as this quota",
+      associationUnconfirmed: "Not confirmed as the quota account",
+      associationConfirmed: "Same account as quota",
       maskedSpoken: "partly hidden",
       reasons: {
         never_probed: "Identity not read yet",
@@ -910,6 +912,7 @@ const en = {
     },
     quotaVariants: {
       normal: "Gate",
+      unifiedReal: "Unified real scenario",
       bothOfficial: "Both official",
       codexPlus: "Codex Plus",
       prose: "Claude /usage",
@@ -936,6 +939,7 @@ const en = {
       claudeLocalRawPlan: "Claude local raw plan",
       claudeLocalManyModels: "Claude local many models",
       claudeLocalUsageFailedRetained: "Claude local probe failed, retained",
+      quotaEdgeCases: "Quota plan notices, long names",
     },
   },
 };

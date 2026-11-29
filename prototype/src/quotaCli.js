@@ -1,9 +1,10 @@
 // claude-local-quota 的 `agentdeck quota` 字符标本。
 //
 // 行格式逐项照抄 cmd/agentdeck/quota.go 的 renderQuotaText：头行、归属句、
-// `%-32s %s  %s%s` 的窗口行（每行带自己的 observed 与 via）、重置次数、本地观察到的
-// 重置。数字取自与 popover、小组件同一份 QUOTA_VARIANTS，三个界面无法各说各话。
+// `%-32s %s  %s%s` 的窗口行（每行带自己的 observed 与 via）、重置次数（只在有值时）、
+// 本地观察到的重置。数字取自与 popover、小组件同一份 QUOTA_VARIANTS，三个界面无法各说各话。
 // 时区固定写 UTC，让标本与运行它的机器无关。输出是单一英文的，不随语言切换。
+import { quotaPercent } from "./quotaPercent.js";
 import { quota, quotaMeta } from "./data.js";
 
 export const CLI_QUOTA_STATES = ["claudeLocalConfirmed", "claudeLocalUnconfirmed"];
@@ -47,38 +48,43 @@ function windowName(window) {
   return window.label ? `${window.label} (${length})` : `${length} window`;
 }
 
+export function quotaCliClientText(client) {
+  // 与实现一致：没有来源或观测时间时，头行直接省略那一段。
+  const header = [
+    CLIENT_NAMES[client.client],
+    client.plan ? `plan ${client.plan}` : `plan ${REASONS[client.plan_reason]}`,
+    ...(client.source ? [`via ${client.source}`] : []),
+    ...(client.observed_at != null ? [`observed ${instant(client.observed_at)}`] : []),
+  ];
+  const lines = [header.join(", ")];
+  if (!client.attribution_confirmed) lines.push("  account attribution cannot be confirmed");
+  // 与实现一致：并列时保留先出现的那个窗口。
+  const tightest = client.windows.reduce((worst, item) => (worst == null || item.used_percent > worst.used_percent ? item : worst), null);
+  for (const window of client.windows) {
+    const percent = quotaPercent(window.used_percent).padStart(5);
+    // 只有与卡片最新读取不同源的窗口才在数据里单独带时刻与来源。
+    lines.push(
+      `  ${windowName(window).padEnd(32)} ${percent}  resets ${instant(window.resets_at)}${window === tightest ? "  tightest" : ""}` +
+        `  (observed ${instant(window.observed_at ?? client.observed_at)})  (via ${window.source ?? client.source})`,
+    );
+  }
+  // 与实现一致：没有重置次数就不打印这一行。有则逐项写剩余与总数，缺的一项写原因；
+  // 两项都说不出时同样不打印。
+  const allowance = client.reset_allowance;
+  if (allowance && (allowance.remaining != null || allowance.total != null)) {
+    const details = [];
+    for (const [field, word] of [["remaining", "remaining"], ["total", "total"]]) {
+      if (allowance[field] != null) details.push(`${allowance[field]} ${word}`);
+      else if (allowance[`${field}_reason`] != null) details.push(`${word} ${REASONS[allowance[`${field}_reason`]]}`);
+    }
+    lines.push(`  reset allowance: ${details.join(", ")}`);
+  }
+  if (client.observed_reset_at != null) lines.push(`  last observed reset: ${instant(client.observed_reset_at)}`);
+  return lines.join("\n");
+}
+
 export function quotaCliText(variant) {
-  return cliClients(variant)
-    .map((client) => {
-      // 与实现一致：没有来源或观测时间时，头行直接省略那一段。
-      const header = [
-        CLIENT_NAMES[client.client],
-        client.plan ? `plan ${client.plan}` : `plan ${REASONS[client.plan_reason]}`,
-        ...(client.source ? [`via ${client.source}`] : []),
-        ...(client.observed_at != null ? [`observed ${instant(client.observed_at)}`] : []),
-      ];
-      const lines = [header.join(", ")];
-      if (!client.attribution_confirmed) lines.push("  account attribution cannot be confirmed");
-      // 与实现一致：并列时保留先出现的那个窗口。
-      const tightest = client.windows.reduce((worst, item) => (worst == null || item.used_percent > worst.used_percent ? item : worst), null);
-      for (const window of client.windows) {
-        const percent = `${String(window.used_percent).padStart(4)}%`;
-        // 只有与卡片最新读取不同源的窗口才在数据里单独带时刻与来源。
-        lines.push(
-          `  ${windowName(window).padEnd(32)} ${percent}  resets ${instant(window.resets_at)}${window === tightest ? "  tightest" : ""}` +
-            `  (observed ${instant(window.observed_at ?? client.observed_at)})  (via ${window.source ?? client.source})`,
-        );
-      }
-      const allowance = client.reset_allowance;
-      lines.push(
-        allowance
-          ? `  reset allowance: ${allowance.remaining} remaining, total ${REASONS[allowance.total_reason]}`
-          : `  reset allowance: ${REASONS[client.reset_allowance_reason]}`,
-      );
-      if (client.observed_reset_at != null) lines.push(`  last observed reset: ${instant(client.observed_reset_at)}`);
-      return lines.join("\n");
-    })
-    .join("\n\n");
+  return cliClients(variant).map(quotaCliClientText).join("\n\n");
 }
 
 /* ------------------------------------------------------------ JSON 标本 */

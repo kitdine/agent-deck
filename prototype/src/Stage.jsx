@@ -8,6 +8,7 @@ const STATES = ["normal", "empty", "aged", "partial", "pending", "unavailable", 
 // 可以同时发生，合成一个控件就无法检验“用量过期 + 额度也过期”。
 const QUOTAS = [
   "normal",
+  "unifiedReal",
   "bothOfficial",
   "codexPlus",
   "prose",
@@ -34,6 +35,7 @@ const QUOTAS = [
   "claudeLocalRawPlan",
   "claudeLocalManyModels",
   "claudeLocalUsageFailedRetained",
+  "quotaEdgeCases",
 ];
 const REFRESHES = ["idle", "refreshing", "failed", "storageFailed", "wake", "recovered", "firstFailure"];
 const WIDGET_REFRESHES = ["fresh", "aging", "old", "hostAbsent", "unchanged", "changed", "missing", "containerUnavailable", "readFailed", "unsupported", "recovered"];

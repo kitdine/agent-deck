@@ -1,10 +1,7 @@
 Codex, plan prolite, via codex_app_server, observed 2026-08-18 14:30:00 UTC
   7-day window                       79%  resets 2026-08-23 17:30:00 UTC  tightest  (observed 2026-08-18 14:30:00 UTC)  (via codex_app_server)
-  GPT-5.3-Codex-Spark (5-hour)       12%  resets 2026-08-18 17:10:00 UTC  (observed 2026-08-18 14:30:00 UTC)  (via codex_app_server)
-  GPT-5.3-Codex-Spark (7-day)         4%  resets 2026-08-24 14:30:00 UTC  (observed 2026-08-18 14:30:00 UTC)  (via codex_app_server)
   reset allowance: 3 remaining, total not reported
   last observed reset: 2026-08-14 14:30:00 UTC
 
 Claude, plan not reported
   account attribution cannot be confirmed
-  reset allowance: not reported
