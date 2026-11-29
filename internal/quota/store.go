@@ -318,7 +318,7 @@ func (r *SnapshotReader) Windows(ctx context.Context, client Client) ([]Window, 
 	}
 	rows, err := r.tx.QueryContext(ctx, `SELECT window_key, source, observed_at, vendor_order, window_minutes,
 			window_minutes_reason, label, used_percent, resets_at, observed_reset_at, `+evidence+`
-		FROM `+table+` WHERE client = ? ORDER BY vendor_order`, string(client))
+		FROM `+table+` WHERE client = ? ORDER BY vendor_order, window_key`, string(client))
 	if err != nil {
 		return nil, err
 	}

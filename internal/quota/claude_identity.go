@@ -85,17 +85,21 @@ func (c *claudeLocalConfig) identity(stateRoot string, readAt time.Time) Identit
 	if err != nil {
 		return IdentityObservation{}
 	}
-	forbidden := newIdentityForbiddenSet(local, account.email, account.organizationUUID, account.accountUUID, account.displayName)
 	return IdentityObservation{
 		State: IdentityIdentified, accountKind: claudeSubscriptionKind, claude: comparison,
 		source: PlanSourceClaudeLocalConfig, observedAt: readAt,
-		Display: IdentityDisplay{
-			EmailMasked: masked, OrganizationKind: OrgOrganization,
-			OrganizationName: sanitizeIdentityName(account.organizationName, forbidden),
-			Plan: PlanSources{
-				organizationType:          sanitizeIdentityPlan(account.organizationType, forbidden),
-				organizationRateLimitTier: sanitizeIdentityPlan(account.organizationRateLimitTier, forbidden),
-			},
+		Display: account.identityDisplay(local, masked),
+	}
+}
+
+func (account *claudeLocalAccount) identityDisplay(local, masked string) IdentityDisplay {
+	forbidden := newIdentityForbiddenSet(local, account.email, account.organizationUUID, account.accountUUID, account.displayName)
+	return IdentityDisplay{
+		EmailMasked: masked, OrganizationKind: OrgOrganization,
+		OrganizationName: sanitizeIdentityName(account.organizationName, forbidden),
+		Plan: PlanSources{
+			organizationType:          sanitizeIdentityPlan(account.organizationType, forbidden),
+			organizationRateLimitTier: sanitizeIdentityPlan(account.organizationRateLimitTier, forbidden),
 		},
 	}
 }

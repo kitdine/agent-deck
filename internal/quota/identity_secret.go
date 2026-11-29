@@ -79,6 +79,23 @@ func openClaudeIdentityDir(root string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), root), nil
 }
 
+func existingClaudeComparison(stateRoot, email, org string) *claudeComparison {
+	root, err := platform.GuardStateRoot(stateRoot)
+	if err != nil {
+		return nil
+	}
+	dir, err := openClaudeIdentityDir(root)
+	if err != nil {
+		return nil
+	}
+	defer dir.Close()
+	key, err := readClaudeIdentityKey(int(dir.Fd()))
+	if err != nil {
+		return nil
+	}
+	return deriveClaudeComparison(key, claudeSubscriptionKind, email, "org:"+org)
+}
+
 func readClaudeIdentityKey(dirFD int) (key [claudeIdentityKeySize]byte, err error) {
 	fd, err := unix.Openat(dirFD, claudeIdentityKeyName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {

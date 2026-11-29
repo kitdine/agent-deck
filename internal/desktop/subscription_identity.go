@@ -66,6 +66,17 @@ func subscriptionPlan(src quota.PlanSource, sources quota.PlanSources) *Subscrip
 	return &SubscriptionPlan{p.State, optional(p.Name), optional(p.ShortName), optional(string(p.Basis)), p.Source, raw, optional(string(p.Reason))}
 }
 
+func localSubscriptionIdentity(display quota.IdentityDisplay, now time.Time, interval time.Duration) *SubscriptionIdentity {
+	const source = quota.PlanSourceClaudeLocalConfig
+	return &SubscriptionIdentity{
+		State: string(quota.IdentityIdentified), Freshness: "current", Source: source,
+		ObservedAt: timeText(now), AttemptedAt: timeText(now), CurrentUntil: timeText(now.Add(2 * interval)),
+		EmailMasked: optional(display.EmailMasked), OrganizationKind: optional(string(display.OrganizationKind)),
+		OrganizationName: optional(display.OrganizationName), PlanDisplay: subscriptionPlan(source, display.Plan),
+		QuotaAssociation: optional("unconfirmed"),
+	}
+}
+
 func projectSubscriptionFacts(ctx context.Context, out *SubscriptionClient, r *quota.SnapshotReader, tx *sql.Tx, c quota.Client, u quota.UsageRecord, now time.Time, interval time.Duration) error {
 	if c == quota.ClientCodex {
 		out.PlanDisplay = subscriptionPlan(quota.PlanSourceCodexRateLimits, u.Plan)

@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kitdine/agent-deck/internal/platform"
 	"golang.org/x/sys/unix"
 )
 
@@ -157,20 +156,7 @@ func ReadStatusLineAccountEvidence(home, stateRoot string) StatusLineAccountEvid
 	if !ok || org == "" {
 		return StatusLineAccountEvidence{}
 	}
-	root, err := platform.GuardStateRoot(stateRoot)
-	if err != nil {
-		return StatusLineAccountEvidence{}
-	}
-	dir, err := openClaudeIdentityDir(root)
-	if err != nil {
-		return StatusLineAccountEvidence{}
-	}
-	defer dir.Close()
-	key, err := readClaudeIdentityKey(int(dir.Fd()))
-	if err != nil {
-		return StatusLineAccountEvidence{}
-	}
-	return StatusLineAccountEvidence{comparison: deriveClaudeComparison(key, claudeSubscriptionKind, email, "org:"+org)}
+	return StatusLineAccountEvidence{comparison: existingClaudeComparison(stateRoot, email, org)}
 }
 
 func decodeClaudeLocalConfig(r io.Reader) (*claudeLocalConfig, error) {

@@ -39,12 +39,15 @@ var saveQuotaStatusLineSettings = quota.SaveSettings
 // calls this, without corrupting a real SQLite database.
 var saveQuotaSettings = quota.SaveSettings
 
+var readQuotaClaudeLocal = (*quota.SnapshotReader).ReadClaudeLocalProjection
+var quotaCommandNow = time.Now
+
 func newQuotaCommand(opts *commandOptions) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "quota",
 		Short: "Show subscription quota",
-		Long: "Show each client's subscription quota as last recorded: the gate, source, freshness, windows, and reset allowance. " +
-			"It reads stored state only, probes no client, and writes nothing.",
+		Long: "Show each client's subscription quota: the gate, source, freshness, windows, and reset allowance. " +
+			"It reads stored state and, when allowed, the Claude local cache file. It probes no client and writes nothing.",
 		Example: "  agentdeck quota\n  agentdeck --format json quota",
 		Args:    exactArgs(0),
 		RunE: func(command *cobra.Command, _ []string) error {
@@ -90,7 +93,10 @@ func loadQuotaSubscription(ctx context.Context, opts *commandOptions) (desktop.S
 		return desktop.SubscriptionSnapshot{}, err
 	}
 	defer core.Close()
-	return desktop.Service{StateRoot: stateRoot, Home: home}.BuildSubscription(ctx, core, time.Time{})
+	service := desktop.Service{}
+	return service.BuildQuotaCommandSubscription(ctx, core, func(ctx context.Context, reader *quota.SnapshotReader, windows []quota.Window) (*quota.ClaudeLocalProjection, error) {
+		return readQuotaClaudeLocal(reader, ctx, home, stateRoot, windows, quotaCommandNow)
+	})
 }
 
 func renderQuotaText(w io.Writer, subscription desktop.SubscriptionSnapshot) error {
@@ -107,7 +113,7 @@ func renderQuotaText(w io.Writer, subscription desktop.SubscriptionSnapshot) err
 			fmt.Fprintf(&b, "%s: not applicable, %s\n", name, quotaReasonPhrase(client.ApplicableReason))
 			continue
 		}
-		if client.Failure != nil && len(client.Windows) == 0 {
+		if client.Failure != nil && client.QuotaContext == nil && len(client.Windows) == 0 {
 			fmt.Fprintf(&b, "%s: no figures, %s", name, quotaReasonPhrase(client.Failure))
 			if client.ObservedAt != nil {
 				fmt.Fprintf(&b, " (attempted %s)", renderDisplayTimeWithZone(*client.ObservedAt))

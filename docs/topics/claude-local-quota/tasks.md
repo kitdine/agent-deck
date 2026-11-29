@@ -14,8 +14,8 @@ created: 2026-11-27
 | requirements.md | [x] | [x] |
 | ux/menubar.md | [x] | [x] |
 | ux/widget.md | [x] | [ ] |
-| ux/cli.md | [x] | [x] |
-| architecture.md | [x] | [x] |
+| ux/cli.md | [x] | [ ] |
+| architecture.md | [x] | [ ] |
 | tasks.md | [x] | [ ] |
 
 本主题有菜单栏、Widget 与 CLI 三个界面，各有一份 UX 文档；契约只有一个领域，用一份架构文档。
@@ -28,7 +28,7 @@ created: 2026-11-27
 | 2. `claude-local-identity` | [x] | [x] |
 | 3. `claude-local-windows` | [x] | [x] |
 | 4. `claude-refresh-policy` | [x] | [x] |
-| 5. `claude-quota-cli` | [ ] | [ ] |
+| 5. `claude-quota-cli` | [x] | [x] |
 | 6. `claude-quota-sampling` | [ ] | [ ] |
 | 7. `claude-quota-native` | [ ] | [ ] |
 
