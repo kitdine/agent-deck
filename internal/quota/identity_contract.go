@@ -126,6 +126,7 @@ type UsageFailure struct {
 	Detail                                     FailureDetail
 	FailureObservedAt, FailureAt, BackoffUntil time.Time
 	authenticationFailed                       bool
+	claudeSchedule                             *claudeScheduleUpdate
 }
 
 type ContextInvalidation string
@@ -166,6 +167,7 @@ type UsageRecord struct {
 	FailureOrderKnown bool
 	Detail            FailureDetail
 	Claude            ClaudeContext
+	claudeSchedule    ClaudeUsageSchedule
 }
 
 type ReadVersion struct {

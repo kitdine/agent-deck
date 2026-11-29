@@ -618,6 +618,7 @@ func (r *SnapshotReader) Usage(ctx context.Context, client Client) (usage UsageR
 	table := "quota_envelopes"
 	backoff, failureOrder := "''", "''"
 	extras := "0,0,0,'','','open_initial',-1,'',0,''"
+	schedule := "'',0,0"
 	if r.version.Schema >= 28 {
 		backoff = "backoff_until"
 	}
@@ -628,14 +629,18 @@ func (r *SnapshotReader) Usage(ctx context.Context, client Client) (usage UsageR
 		table = "quota_envelopes_v2"
 		extras = "plan_unsafe,cycle_seq,context_generation,invalidated_at,invalidated_reason,capture_gate,confirmed_generation,capture_open_boot,capture_open_mono,failure_detail"
 	}
+	if r.version.Schema >= store.ClaudeLocalQuotaSchemaVersion {
+		schedule = "usage_attempted_at,usage_unchanged_runs,usage_interval_seconds"
+	}
 	row := r.tx.QueryRowContext(ctx, `SELECT account_id, applicable, applicable_reason, source, observed_at,
             plan, plan_reason, reset_allowance_reason,
             reset_total, reset_total_reason, reset_remaining, reset_has_remaining, reset_credits_json,
-            billing_balance, billing_has_balance, failure, failure_at,`+backoff+`,`+failureOrder+`,`+extras+
+            billing_balance, billing_has_balance, failure, failure_at,`+backoff+`,`+failureOrder+`,`+extras+`,`+schedule+
 		` FROM `+table+` WHERE client = ?`, string(client))
 	var rec EnvelopeRecord
 	var planUnsafe bool
 	var invalidatedAt string
+	var usageAttemptedAt string
 
 	rec.Client = client
 	var applicableInt, hasRemainingInt, hasBalanceInt int
@@ -645,11 +650,17 @@ func (r *SnapshotReader) Usage(ctx context.Context, client Client) (usage UsageR
 		&rec.ResetAllowance.Total, &totalReason, &rec.ResetAllowance.Remaining, &hasRemainingInt, &creditsJSON,
 		&rec.Billing.Balance, &hasBalanceInt, &failure, &failureAtText, &backoffUntilText, &failureObservedAtText, &planUnsafe, &usage.Seq, &usage.Claude.Generation,
 		&invalidatedAt, &usage.Claude.Invalidation, &usage.Claude.Gate, &usage.Claude.ConfirmedGeneration,
-		&usage.Claude.OpenedAt.Boot, &usage.Claude.OpenedAt.Mono, &usage.Detail); {
+		&usage.Claude.OpenedAt.Boot, &usage.Claude.OpenedAt.Mono, &usage.Detail,
+		&usageAttemptedAt, &usage.claudeSchedule.UnchangedRuns, &usage.claudeSchedule.IntervalSeconds); {
 	case scanErr == sql.ErrNoRows:
 		return UsageRecord{}, false, nil
 	case scanErr != nil:
 		return UsageRecord{}, false, scanErr
+	}
+	if usageAttemptedAt != "" {
+		if usage.claudeSchedule.AttemptedAt, err = time.Parse(timeLayout, usageAttemptedAt); err != nil {
+			return UsageRecord{}, false, err
+		}
 	}
 
 	rec.Applicable = applicableInt != 0

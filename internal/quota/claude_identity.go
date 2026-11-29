@@ -105,22 +105,34 @@ func (p *ClaudeProbe) ProbeUsage(ctx context.Context, observedAt time.Time) (Cla
 }
 
 func (p *ClaudeProbe) probeUsage(ctx context.Context, observedAt time.Time, timeout time.Duration) (ClaudeProseResult, error) {
+	output, err := p.runUsage(ctx, timeout)
+	if err != nil {
+		return ClaudeProseResult{}, err
+	}
+	return parseClaudeUsage(output, observedAt)
+}
+
+func parseClaudeUsage(output string, observedAt time.Time) (ClaudeProseResult, error) {
+	result, err := ParseClaudeProse(output, observedAt)
+	if err != nil {
+		return ClaudeProseResult{}, &ClaudeFailureError{Kind: ClaudeFailureParse, Err: err}
+	}
+	return result, nil
+}
+
+func (p *ClaudeProbe) runUsage(ctx context.Context, timeout time.Duration) (string, error) {
 	var stdout bytes.Buffer
 	var stderr claudeLoginOutput
 	runErr := p.run(ctx, timeout, &stdout, &stderr, p.usageArgs...)
 	var failure *ClaudeFailureError
 	if (runErr == nil || (errors.As(runErr, &failure) && failure.Kind == ClaudeFailureExit)) &&
 		(claudeLoginRequired(stdout.String()) || stderr.loginRequired()) {
-		return ClaudeProseResult{}, &ClaudeFailureError{Kind: ClaudeFailureExit, Err: errProbeAuthentication}
+		return "", &ClaudeFailureError{Kind: ClaudeFailureExit, Err: errProbeAuthentication}
 	}
 	if runErr != nil {
-		return ClaudeProseResult{}, runErr
+		return "", runErr
 	}
-	result, err := ParseClaudeProse(stdout.String(), observedAt)
-	if err != nil {
-		return ClaudeProseResult{}, &ClaudeFailureError{Kind: ClaudeFailureParse, Err: err}
-	}
-	return result, nil
+	return stdout.String(), nil
 }
 
 func (p *ClaudeProbe) run(ctx context.Context, timeout time.Duration, stdout, stderr io.Writer, args ...string) error {

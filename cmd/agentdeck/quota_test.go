@@ -1277,22 +1277,43 @@ func TestDesktopQuotaStatusLineResolvesRelativeStateDirToAbsolute(t *testing.T) 
 }
 
 func TestDesktopQuotaRefreshUsesCrossProcessLock(t *testing.T) {
+	const peer = "quota-refresh-lock-peer"
+	if len(os.Args) >= 4 && os.Args[len(os.Args)-3] == peer {
+		state, wantBusy := os.Args[len(os.Args)-2], os.Args[len(os.Args)-1] == "busy"
+		var out bytes.Buffer
+		err := run([]string{"--state-dir", state, "--format", "json", "desktop", "quota-refresh", "--local-only"}, bytes.NewReader(nil), &out)
+		if wantBusy && !errors.Is(err, store.ErrStateBusy) || !wantBusy && err != nil {
+			t.Fatalf("peer wants contention=%t, got %v, output %s", wantBusy, err, &out)
+		}
+		return
+	}
 	home := t.TempDir()
-	withTestHome(t, home)
-	state := filepath.Join(t.TempDir(), "state")
-	seedQuotaState(t, state, func(s *quota.Settings) { s.ProbeEnabled = true })
+	state := filepath.Join(home, "state")
+	seedQuotaState(t, state, func(s *quota.Settings) {})
 	lock, err := store.AcquireQuotaRefreshLock(context.Background(), state, 0)
 	if err != nil {
 		t.Fatalf("AcquireQuotaRefreshLock: %v", err)
 	}
-	defer lock.Release()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
-	defer cancel()
-	opts := &commandOptions{stateDir: state, format: "json", stdin: bytes.NewReader(nil), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}}
-	if err := runDesktopQuotaRefresh(ctx, opts, false); err == nil {
-		t.Fatal("a second refresh crossed the held quota-refresh lock")
+	t.Cleanup(func() {
+		if lock != nil {
+			_ = lock.Release()
+		}
+	})
+	runPeer := func(expect string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDesktopQuotaRefreshUsesCrossProcessLock$",
+			"-test.timeout=20s", "--", peer, state, expect)
+		cmd.Env = append(os.Environ(), "HOME="+home, "CFFIXED_USER_HOME="+home)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("peer %s: %v\n%s", expect, err, output)
+		}
 	}
+	runPeer("busy")
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
+	lock = nil
+	runPeer("admitted")
 }
 
 func TestDesktopQuotaStatusLineMigrationSaveFailureKeepsOriginalRoute(t *testing.T) {

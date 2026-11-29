@@ -14,6 +14,7 @@ import (
 type quotaSQL interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
 // SnapshotReader borrows the caller's read transaction. ReadVersion and quota

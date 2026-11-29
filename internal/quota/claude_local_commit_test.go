@@ -191,8 +191,9 @@ func TestCommitClaudeLocalModesAndCycleOrdering(t *testing.T) {
 	requireQuotaOutcome(t, out, err, WriteCommitted)
 	want := before
 	want.applicable, want.source, want.observedAt = true, string(SourceClaudeLocalCache), timeValue(at)
+	want.runs, want.interval = 0, 0
 	if got := readLocalEnvelopeState(t, s); got != want {
-		t.Fatalf("passive altered failure or scheduling state: got %+v, want %+v", got, want)
+		t.Fatalf("passive did not preserve failure and reset cadence: got %+v, want %+v", got, want)
 	}
 
 	windows, err := s.Windows(ctx, ClientClaude)
@@ -296,8 +297,8 @@ func TestClaudeLocalRefreshConfirmsCurrentAccountBeforeUsage(t *testing.T) {
 		t.Fatalf("same-cycle account change was not confirmed by the local cache: %+v", state)
 	}
 	rec := readLocalEnvelopeState(t, root.store)
-	if rec.usageAt != "" || rec.runs != 0 || rec.interval != 0 || rec.failure != string(ReasonProbeFailed) || probeCalls != 2 {
-		t.Fatalf("account change inherited scheduling or skipped usage failure: %+v; calls=%d", rec, probeCalls)
+	if rec.usageAt != "" || rec.runs != 0 || rec.interval != 0 || rec.failure != "" || probeCalls != 0 {
+		t.Fatalf("account change inherited scheduling or probed despite a fresh cache: %+v; calls=%d", rec, probeCalls)
 	}
 }
 
@@ -411,13 +412,14 @@ func TestStatusLineCaptureContendsWithClaudeIdentityRefresh(t *testing.T) {
 	}
 }
 
-// CLQ-T3-R1-F1: a passive read of a cache older than the interval must not
-// rewind the envelope's observed_at, or /usage would run on every other tick.
+// CLQ-T3-R1-F1: repeatedly reading an old cache must not rewind the envelope
+// or re-run /usage before its interval, even when the cache never advances.
 func TestClaudeLocalPassiveCommitDoesNotRewindUsageSchedule(t *testing.T) {
 	useDefaultClaudeConfigDir(t)
 	ctx, root, lock := refreshFixture(t)
 	home := t.TempDir()
 	at := time.Now().UTC().Truncate(time.Millisecond)
+	started := at
 	fetched := at.Add(-2 * time.Hour)
 	writeClaudeConfig(t, home, []byte(fmt.Sprintf(`{"oauthAccount":{"accountUuid":"stale-cache-account","emailAddress":"fixture@example.test","organizationUuid":"stale-cache-org"},
 		"cachedUsageUtilization":{"accountUuid":"stale-cache-account","fetchedAtMs":%d,"utilization":{"five_hour":{"utilization":42}}}}`, fetched.UnixMilli())))
@@ -427,21 +429,21 @@ func TestClaudeLocalPassiveCommitDoesNotRewindUsageSchedule(t *testing.T) {
 			t.Fatal("local identity unexpectedly fell back")
 			return IdentityObservation{}
 		},
-		ProbeClaudeProse: func(_ context.Context, started time.Time, _ time.Duration) (ClaudeProseResult, error) {
+		ProbeClaudeProse: func(context.Context, time.Time, time.Duration) (ClaudeProseResult, error) {
 			probeCalls++
 			return ClaudeProseResult{Windows: []Observation{
-				{WindowKey: "five_hour", WindowMinutes: 300, UsedPercent: 43, ResetsAt: started.Add(time.Hour)},
+				{WindowKey: "five_hour", WindowMinutes: 300, UsedPercent: 43, ResetsAt: started.Add(3 * time.Hour)},
 				{WindowKey: "seven_day", WindowMinutes: 10080, UsedPercent: 20, ResetsAt: started.Add(48 * time.Hour)},
 			}}, nil
 		},
 	}
-	run := func() {
+	run := func(trigger Trigger) {
 		t.Helper()
-		if _, guard, err := s.RunRefresh(ctx, root, lock, TriggerBackground, map[Client]Reason{ClientClaude: ""}); err != nil || guard == nil {
+		if _, guard, err := s.RunRefresh(ctx, root, lock, trigger, map[Client]Reason{ClientClaude: ""}); err != nil || guard == nil {
 			t.Fatalf("refresh: guard=%v, %v", guard, err)
 		}
 	}
-	run()
+	run(TriggerBackground)
 	if probeCalls != 1 {
 		t.Fatalf("first background cycle did not run /usage: calls=%d", probeCalls)
 	}
@@ -450,12 +452,13 @@ func TestClaudeLocalPassiveCommitDoesNotRewindUsageSchedule(t *testing.T) {
 		t.Fatal("no envelope after /usage", err)
 	}
 	afterUsage := rec.ObservedAt
-	for range 2 {
-		at = at.Add(30 * time.Second)
-		run()
+	at = at.Add(30 * time.Second)
+	run(TriggerLocalOnly)
+	for ; at.Before(started.Add(15 * time.Minute)); at = at.Add(30 * time.Second) {
+		run(TriggerBackground)
 	}
 	if probeCalls != 1 {
-		t.Fatalf("passive commits rewound the /usage schedule: calls=%d", probeCalls)
+		t.Fatalf("30-second ticks within the interval ran /usage %d times, want 1", probeCalls)
 	}
 	rec, ok, err = root.store.Envelope(ctx, ClientClaude)
 	if err != nil || !ok {
@@ -463,5 +466,24 @@ func TestClaudeLocalPassiveCommitDoesNotRewindUsageSchedule(t *testing.T) {
 	}
 	if !rec.ObservedAt.Equal(afterUsage) || rec.ObservedAt.Before(fetched.Add(time.Hour)) {
 		t.Fatalf("envelope observed_at moved backward: after usage %v, now %v", afterUsage, rec.ObservedAt)
+	}
+	run(TriggerBackground)
+	if probeCalls != 2 {
+		t.Fatalf("expected a second attempt at the interval boundary, calls=%d", probeCalls)
+	}
+	at = at.Add(15 * time.Minute)
+	run(TriggerBackground)
+	if got := readLocalEnvelopeState(t, root.store); probeCalls != 3 || got.interval != 1800 {
+		t.Fatalf("two unchanged attempts should double the interval: calls=%d state=%+v", probeCalls, got)
+	}
+	at = at.Add(15 * time.Minute)
+	run(TriggerBackground)
+	if probeCalls != 3 {
+		t.Fatalf("the base interval elapsed but the effective interval did not: calls=%d", probeCalls)
+	}
+	at = at.Add(15 * time.Minute)
+	run(TriggerBackground)
+	if probeCalls != 4 {
+		t.Fatalf("expected another attempt when the effective interval elapsed, calls=%d", probeCalls)
 	}
 }

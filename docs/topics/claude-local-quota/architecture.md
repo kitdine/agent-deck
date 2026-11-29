@@ -126,17 +126,17 @@ created: 2026-11-28
 ## A8 刷新调度
 
 - **节拍**：桌面端现有的 30 秒定时检查（`DesktopRefreshPeriodicDriver.evaluatorInterval`）每次都调用 `agentdeck desktop quota-refresh`，该命令先读本地文件（A1、A5），再按下面的规则决定是否运行 `/usage`。
-- **文件事件**：桌面端用 FSEvents 监听 `.claude.json` 所在目录，只处理路径恰为该文件的事件，防抖 1 秒后调用 `agentdeck desktop quota-refresh --local-only`。`--local-only` 只读本地文件并按 A5 写入，不运行 `/usage`、`auth status` 或任何 Codex 探测，与需求第 2 条「只触发本地读取」一致；与 `--manual` 同时给出时为输入错误。
+- **文件事件**：额度读取开关打开时，桌面端用 FSEvents 监听 `.claude.json` 所在目录，随开关启停。FSEvents 是递归的，该目录通常是用户主目录，因此每个事件只做字符串比较，不逐个做文件系统查询；只处理路径恰为该文件的事件，防抖 1 秒后调用 `agentdeck desktop quota-refresh --local-only`。`--local-only` 只读本地文件并按 A5 写入，不运行 `/usage`、`auth status` 或任何 Codex 探测，与需求第 2 条「只触发本地读取」一致；与 `--manual` 同时给出时为输入错误。
 - **单飞**：跨进程由 `AcquireQuotaRefreshLock`（`cmd/agentdeck/quota.go:441`）互斥，应用内由 `DesktopRefreshCoordinator` 的 `activeQuotaOperation`（`EmbeddedHelperRunner.swift:2873`）协调；进程内的 `quotaProbeInFlight` 只防止同一进程重复探测。`DesktopRefreshCoordinator` 现在会让新请求直接等待并复用正在进行的操作（`EmbeddedHelperRunner.swift:3119`）。本主题改为：正在进行的是 `--local-only` 时，定时的完整刷新或手动刷新不复用它的结果，而是在它结束后再运行一次；正在进行的是完整刷新时，新的 `--local-only` 请求复用其结果即可。
 - **后台 `/usage` 到期**：同时满足四项：
   - 读取开关、客户端选择、官方服务商门禁都允许；
   - 身份已确认；
   - 不在失败退避期；
-  - 下列情况之一成立：缓存缺失或作废；缓存年龄（`now - fetchedAtMs`）超过有效间隔；某个窗口已过 `resets_at`，且距上次 `/usage` 尝试不少于 2 分钟。
-- **有效间隔**：起始为 `quota.interval`。每次 `/usage` 之后比较窗口集合、各窗口用量与 `resets_at`，忽略观测时间本身的前进；连续两次都没有变化时，有效间隔翻倍，上限 60 分钟。文件或 StatusLine 带来实质变化，或跨过重置时间时，恢复为 `quota.interval`。
+  - 下列情况之一成立：缓存缺失或作废，且距上次 `/usage` 尝试（无论成败）不少于有效间隔；缓存年龄（`now - fetchedAtMs`）超过有效间隔，且距上次尝试同样不少于有效间隔；某个窗口已过 `resets_at`，且距上次尝试不少于 2 分钟，并满足下列之一：该 `resets_at` 晚于上次尝试，或当前时刻距该 `resets_at` 不超过 15 分钟（`alertInstanceTolerance`）。因此每次重置后的补探有上限，长期得不到更新的过期窗口回到有效间隔，不会每 2 分钟运行一次。从未尝试过（`usage_attempted_at` 为空，包括换号后被清空），或上次尝试的时刻晚于当前时刻（时钟回拨）时，距上次尝试的条件视为满足。这样缓存不前进时（例如 `/usage` 只给出文字结果），`/usage` 仍按有效间隔运行，而不是每个节拍运行一次。
+- **有效间隔**：起始为 `quota.interval`。每次 `/usage` 之后比较窗口集合、各窗口用量与 `resets_at`，忽略观测时间本身的前进；两个 `resets_at` 相差不超过 15 分钟（`alertInstanceTolerance`）时视为同一次重置，来源之间的精度差与供应方的秒级漂移不算变化；连续两次都没有变化时，有效间隔翻倍，上限 60 分钟。文件或 StatusLine 带来实质变化，或跨过重置时间时，恢复为 `quota.interval`。
 - **状态**：`quota_envelopes_v2` 新增 `usage_attempted_at TEXT NOT NULL DEFAULT ''`、`usage_unchanged_runs INTEGER NOT NULL DEFAULT 0`、`usage_interval_seconds INTEGER NOT NULL DEFAULT 0`（0 表示等于 `quota.interval`）。
 - **手动刷新**：绕过间隔与退避，仍受门禁与单飞约束。
-- **执行**：`claude -p /usage` 超时从 10 秒提高到 25 秒（`DefaultClaudeProseTimeout`）。返回后立即重读文件：`/usage` 成功且 `fetchedAtMs` 前进，按 A5 以 `usage_success` 提交文件窗口；否则解析文字，按 A5 的三路分支提交。文字解析器在现有两行之外，接受任意 `Current week (<model>): …` 行，生成 A4 规则的按模型窗口；前两行之一缺失仍为 `parse_failed`。
+- **执行**：`claude -p /usage` 超时从 10 秒提高到 25 秒（`DefaultClaudeProseTimeout`）。返回后立即重读文件：`/usage` 成功且 `fetchedAtMs` 前进（与运行前的读取相比；运行前没有可用的读取时，要求不早于本次尝试开始的时刻），按 A5 以 `usage_success` 提交文件窗口；否则解析文字，按 A5 的三路分支提交。文字解析器在现有两行之外，接受任意 `Current week (<model>): …` 行，生成 A4 规则的按模型窗口；前两行之一缺失仍为 `parse_failed`。无法匹配的按模型行跳过，不影响前两行的结果；该行能得出窗口键时，不据此修剪对应的已存窗口；取模型名不依赖行内的冒号。
 - **失败**：`/usage` 失败进入现有退避，文件读取与 StatusLine 照常进行；取代规则见 A5。
 - **预算**：Claude 串行最坏路径为：本地读取 0.5 秒 + `auth status` 兜底 4 秒 + `/usage` 25 秒 + 两次进程退出 1 秒 + 守卫 1 秒 + 重读 0.5 秒 + 三次写入 6 秒，共 38 秒。两条最坏路径互斥：走 `auth status` 兜底时（`oauthAccount` 缺失，缓存不可用，没有被动的本地提交）为三次写入，合计 38 秒；走本地身份时不运行 `auth status`、省去 4.5 秒，但多一次被动的本地提交（2 秒），为四次写入，合计 35.5 秒。预算按较长的 38 秒推导。加上准备 3.1 秒与报告 2.5 秒为 43.6 秒，再留出锁等待：Go 的 `RefreshTimeout` 由 37 秒改为 50 秒，Swift 的 `quotaRefreshTimeout` 由 40 秒改为 55 秒。`refreshProbes`、`RefreshLockDeadline` 与 `usageBudget`（`refresh_schedule.go:283`，须计入 0.5 秒重读）按同一组保留量重新推导。
 

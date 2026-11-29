@@ -9,6 +9,10 @@ import (
 )
 
 func (s *Store) CommitClaudeUsage(ctx context.Context, cycle RefreshCycle, expected Generation, usage ClaudeProseResult, identity ClaudeIdentityResult) (WriteOutcome, error) {
+	return s.commitClaudeUsage(ctx, cycle, expected, usage, identity, nil)
+}
+
+func (s *Store) commitClaudeUsage(ctx context.Context, cycle RefreshCycle, expected Generation, usage ClaudeProseResult, identity ClaudeIdentityResult, schedule *claudeScheduleUpdate) (WriteOutcome, error) {
 	if len(usage.Windows) == 0 {
 		return WriteUnresolved, errors.New("missing Claude usage windows")
 	}
@@ -17,6 +21,13 @@ func (s *Store) CommitClaudeUsage(ctx context.Context, cycle RefreshCycle, expec
 		if err != nil || expected != state.Generation || cycle.seq < seq {
 			return false, err
 		}
+		var before claudeWindowFacts
+		if schedule != nil {
+			before, err = readClaudeWindowFacts(ctx, conn)
+			if err != nil {
+				return false, err
+			}
+		}
 		for _, window := range usage.Windows {
 			window.Client, window.Source, window.ObservedAt = ClientClaude, SourceClaudeProse, cycle.at
 			window.AccountEvidence = 0
@@ -24,13 +35,18 @@ func (s *Store) CommitClaudeUsage(ctx context.Context, cycle RefreshCycle, expec
 				return false, err
 			}
 		}
-		if err := pruneClaudeModelWindows(ctx, conn, cycle.at, observedWindowKeys(usage.Windows)); err != nil {
+		if err := pruneClaudeModelWindows(ctx, conn, cycle.at, usage.reportedWindowKeys()); err != nil {
 			return false, err
 		}
 		if err := putEnvelope(ctx, conn, EnvelopeRecord{
 			Client: ClientClaude, Applicable: true, Source: SourceClaudeProse, ObservedAt: cycle.at,
 		}, false, expected, cycle.seq); err != nil {
 			return false, err
+		}
+		if schedule != nil {
+			if err := schedule.write(ctx, conn, before); err != nil {
+				return false, err
+			}
 		}
 		confirmed, err := s.claudeUsageConfirmedGeneration(ctx, conn, cycle, state, identity)
 		if err != nil {
@@ -96,6 +112,13 @@ func (s *Store) CommitClaudeUsageFailure(ctx context.Context, cycle RefreshCycle
 			return false, err
 		}
 		err = writeUsageFailure(ctx, conn, ClientClaude, cycle.seq, expected, failure)
+		if err == nil && failure.claudeSchedule != nil {
+			var current claudeWindowFacts
+			current, err = readClaudeWindowFacts(ctx, conn)
+			if err == nil {
+				err = failure.claudeSchedule.persist(ctx, conn, current, false)
+			}
+		}
 		return err == nil, err
 	})
 }
@@ -177,6 +200,10 @@ func (s *Store) RecordStatusLineCapture(ctx context.Context, entryAt time.Time, 
 		if err != nil || mismatch {
 			return false, err
 		}
+		before, err := readClaudeWindowFacts(ctx, conn)
+		if err != nil {
+			return false, err
+		}
 		changed := false
 		for _, window := range windows {
 			window.Client, window.Source, window.ObservedAt = ClientClaude, SourceClaudeStatusLine, entryAt
@@ -187,7 +214,10 @@ func (s *Store) RecordStatusLineCapture(ctx context.Context, entryAt time.Time, 
 			}
 			changed = changed || accepted
 		}
-		return changed, nil
+		if changed {
+			err = resetClaudeIdleSchedule(ctx, conn, before, false)
+		}
+		return changed, err
 	})
 }
 

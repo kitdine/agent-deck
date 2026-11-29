@@ -186,3 +186,35 @@ CLQ-ARCH-R2-F1 至 F5 全部关闭。
 完成门禁：NOT_VERIFIED
 
 格式检查证据与其他文档一起补记。
+
+## Round 5 — 2026-11-28
+
+### 📋 契约修订复评
+
+📊 总分 9/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：Antigravity Gemini 4 Neon，`thought_level` high，新的冷上下文只读会话，请求号 `v080-claude-local-quota-t4-rereview-e11-a3`；与文档作者（Claude Code 主控）为不同 harness。
+- **Reviewed state**：`architecture.md` blob `59d98ea0f60d34d9c0c5b1d983c4cfd03fbc1057`。
+- **Method**：任务 4 评审发现 A8 的文字漏写后台 `/usage` 的限速与补探上限，主控修订后只复评修订部分：限速、补探上限、`resets_at` 的 15 分钟容差、缓存前进的基线、时间差为负、无法匹配的模型行与监听启停；核对与 A4、A5、A10、验收及任务 4 代码的一致性。
+
+#### 🔴 必须修复
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+修订内部一致、可以实现，代码已按此实现；结构检查通过。
+
+#### 📝 总结
+
+修订部分审定通过，其余内容沿用先前结论。
+
+完成门禁：NOT_VERIFIED
+
+证据随文档提交后补记。

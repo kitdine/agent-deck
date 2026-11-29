@@ -51,11 +51,14 @@ struct DesktopRefreshTiming {
 public final class DesktopSourceChangeMonitor {
 	private let roots: [String]
 	private let configuration: Bool
+	private let exactFile: Bool
 	private let request: @MainActor @Sendable () -> Void
 	private var stream: FSEventStreamRef?
+	private var exactPath: String?
 
 	public init(home: URL, request: @escaping @MainActor @Sendable () -> Void) {
 		configuration = false
+		exactFile = false
 		roots = [".codex/sessions", ".codex/archived_sessions", ".claude/projects"].map {
 			home.appendingPathComponent($0).standardizedFileURL.path
 		}
@@ -64,31 +67,44 @@ public final class DesktopSourceChangeMonitor {
 
 	/// Observe one configuration file, including atomic replacement and creation.
 	/// This stream is independent of source watching and the listener lifetime.
-	public init(configurationURL: URL, request: @escaping @MainActor @Sendable () -> Void) {
+	public init(configurationURL: URL, exactFile: Bool = false, request: @escaping @MainActor @Sendable () -> Void) {
 		roots = [configurationURL.standardizedFileURL.path]
 		configuration = true
+		self.exactFile = exactFile
 		self.request = request
 	}
 
 	@discardableResult
 	public func start() -> Bool {
 		guard stream == nil else { return true }
-		// Watch existing ancestors so a source directory created after launch
-		// is also observed. Filter every callback back to the three source roots.
-		let ancestors = Set(roots.map { path in
-			var url = URL(fileURLWithPath: path)
-			url.deleteLastPathComponent()
-			while !FileManager.default.fileExists(atPath: url.path) && url.path != "/" {
+		let ancestors: Set<String>
+		if exactFile {
+			// FSEvents reports canonical paths (e.g. /private/tmp). Resolve
+			// only the parent once; the file may not exist or may be replaced.
+			let file = URL(fileURLWithPath: roots[0])
+			guard let parent = realpath(file.deletingLastPathComponent().path, nil) else { return false }
+			defer { free(parent) }
+			let directory = String(cString: parent)
+			exactPath = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(file.lastPathComponent).path
+			ancestors = [directory]
+		} else {
+			// Watch existing ancestors so a source directory created after launch
+			// is also observed. Filter every callback back to the source roots.
+			ancestors = Set(roots.map { path in
+				var url = URL(fileURLWithPath: path)
 				url.deleteLastPathComponent()
-			}
-			return url.path
-		})
+				while !FileManager.default.fileExists(atPath: url.path) && url.path != "/" {
+					url.deleteLastPathComponent()
+				}
+				return url.path
+			})
+		}
 		var context = FSEventStreamContext(version: 0,
 			info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
 		let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
 			guard let info else { return }
 			let monitor = Unmanaged<DesktopSourceChangeMonitor>.fromOpaque(info).takeUnretainedValue()
-			let changed = unsafeBitCast(paths, to: NSArray.self) as! [String]
+			let changed = unsafeBitCast(paths, to: NSArray.self)
 			MainActor.assumeIsolated {
 				monitor.receive(paths: changed, flags: flags, count: count)
 			}
@@ -106,11 +122,18 @@ public final class DesktopSourceChangeMonitor {
 		return true
 	}
 
-	private func receive(paths: [String], flags: UnsafePointer<FSEventStreamEventFlags>, count: Int) {
+	private func receive(paths: NSArray, flags: UnsafePointer<FSEventStreamEventFlags>, count: Int) {
 		guard stream != nil else { return }
+		if let exactPath {
+			guard paths.contains(exactPath) else { return }
+			PerfTrace.mark(.sourceFSEvent)
+			request()
+			return
+		}
+		let changed = paths as! [String]
 		let recovery = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged)
 		let relevant = (0..<count).contains { index in
-			let path = URL(fileURLWithPath: paths[index]).standardizedFileURL.path
+			let path = URL(fileURLWithPath: changed[index]).standardizedFileURL.path
 			return flags[index] & recovery != 0 || roots.contains { root in
 				(path == root || path.hasPrefix(root + "/")) &&
 					(configuration || path.hasSuffix(".jsonl") || flags[index] & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir) != 0)
@@ -127,6 +150,60 @@ public final class DesktopSourceChangeMonitor {
 		FSEventStreamStop(stream)
 		FSEventStreamInvalidate(stream)
 		FSEventStreamRelease(stream)
+	}
+}
+
+/// Debounces writes and atomic replacements of Claude's config file. The
+/// periodic refresh remains the fallback if FSEvents cannot start or drops events.
+@MainActor
+public final class ClaudeQuotaFileWatcher {
+	private let fileURL: URL
+	private let request: @MainActor @Sendable () async -> Void
+	private let clock: DesktopRefreshClock
+	private var monitor: DesktopSourceChangeMonitor?
+	private var cancelDebounce: DesktopRefreshClock.Cancel?
+
+	var isWatching: Bool { monitor != nil }
+
+	public convenience init(fileURL: URL, request: @escaping @MainActor @Sendable () async -> Void) {
+		self.init(fileURL: fileURL, clock: .continuous, request: request)
+	}
+
+	init(fileURL: URL, clock: DesktopRefreshClock, request: @escaping @MainActor @Sendable () async -> Void) {
+		self.fileURL = fileURL
+		self.clock = clock
+		self.request = request
+	}
+
+	@discardableResult
+	public func setEnabled(_ enabled: Bool) -> Bool {
+		guard enabled else {
+			stop()
+			return false
+		}
+		if monitor != nil { return true }
+		let monitor = DesktopSourceChangeMonitor(configurationURL: fileURL, exactFile: true) { [weak self] in
+			self?.fileChanged()
+		}
+		guard monitor.start() else { return false }
+		self.monitor = monitor
+		return true
+	}
+
+	func fileChanged() {
+		cancelDebounce?()
+		cancelDebounce = clock.schedule(clock.now() + .seconds(1)) { [weak self] in
+			guard let self else { return nil }
+			self.cancelDebounce = nil
+			return Task { await self.request() }
+		}
+	}
+
+	private func stop() {
+		monitor?.stop()
+		monitor = nil
+		cancelDebounce?()
+		cancelDebounce = nil
 	}
 }
 

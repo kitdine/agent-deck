@@ -13,10 +13,10 @@ created: 2026-11-27
 | --- | --- | --- |
 | requirements.md | [x] | [x] |
 | ux/menubar.md | [x] | [x] |
-| ux/widget.md | [x] | [x] |
+| ux/widget.md | [x] | [ ] |
 | ux/cli.md | [x] | [x] |
 | architecture.md | [x] | [x] |
-| tasks.md | [x] | [x] |
+| tasks.md | [x] | [ ] |
 
 本主题有菜单栏、Widget 与 CLI 三个界面，各有一份 UX 文档；契约只有一个领域，用一份架构文档。
 
@@ -27,7 +27,7 @@ created: 2026-11-27
 | 1. `claude-quota-schema` | [x] | [x] |
 | 2. `claude-local-identity` | [x] | [x] |
 | 3. `claude-local-windows` | [x] | [x] |
-| 4. `claude-refresh-policy` | [ ] | [ ] |
+| 4. `claude-refresh-policy` | [x] | [x] |
 | 5. `claude-quota-cli` | [ ] | [ ] |
 | 6. `claude-quota-sampling` | [ ] | [ ] |
 | 7. `claude-quota-native` | [ ] | [ ] |
@@ -65,7 +65,7 @@ created: 2026-11-27
 - 依赖 `claude-local-windows`。负责架构 A8 与 A10 的调度降级，覆盖需求第 2、3、4、8 条中的节拍与命令行。
 - Go 文件：`cmd/agentdeck/quota.go` 中 `desktop quota-refresh` 先读本地文件再决定是否运行 `/usage`，新增 `--local-only`（与 `--manual` 同时给出为输入错误）；`internal/quota/scheduler.go` 的到期规则、2 分钟补探节流、空闲加倍与恢复、三个调度列的读写、本地来源不可用时回到按间隔运行；`internal/quota/claude.go` 的 `DefaultClaudeProseTimeout` 改为 25 秒，文字解析器接受任意 `Current week (<model>)` 行并按 A4 生成按模型窗口，前两行之一缺失仍为 `parse_failed`；`/usage` 之后重读文件的三路分支；`internal/quota/refresh_schedule.go` 的 `RefreshTimeout` 50 秒，`refreshProbes`、`RefreshLockDeadline` 与 `usageBudget` 按 A8 的保留量重新推导。
 - Swift 文件：`apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift` 与 `AgentDeckApp.swift` 的 30 秒节拍调用；只处理 `.claude.json` 本身、防抖 1 秒的 FSEvents 监听；`EmbeddedHelperRunner.swift` 的 `--local-only` 调用、`DesktopRefreshCoordinator` 的复用规则（进行中的是 `--local-only` 时完整或手动刷新在其后再运行一次，反之复用），`quotaRefreshTimeout` 55 秒。
-- 验收 L3：虚拟时钟证明后台 `/usage` 四项到期条件、2 分钟限速、连续两次无变化才加倍且上限 60 分钟、实质变化或跨重置时恢复、手动刷新绕过间隔与退避但仍受门禁与单飞约束；`--local-only` 不运行任何探测；`fetchedAtMs` 前进与未前进两条路径、解析失败与探测失败；跨进程锁竞争与协调器复用规则的测试；Go 与 Swift 预算断言；两个架构的 Swift 构建。评审记录引用门禁 G1、G5、G7 的结果；G7 未执行时记为 Intel 平台的验收缺口。
+- 验收 L3：虚拟时钟证明后台 `/usage` 四项到期条件、2 分钟限速、连续两次无变化才加倍且上限 60 分钟、实质变化或跨重置时恢复、手动刷新绕过间隔与退避但仍受门禁与单飞约束；`--local-only` 不运行任何探测；`fetchedAtMs` 前进与未前进两条路径、解析失败与探测失败；跨进程锁竞争与协调器复用规则的测试；缓存缺失与缓存不前进两种情形下，连续多个 30 秒节拍内 `/usage` 的次数受有效间隔约束；无法匹配的按模型行不影响前两行；Go 与 Swift 预算断言；两个架构的 Swift 构建。评审记录引用门禁 G1、G5、G7 的结果；G7 未执行时记为 Intel 平台的验收缺口。
 
 ### 5. `claude-quota-cli`
 
@@ -82,9 +82,9 @@ created: 2026-11-27
 ### 7. `claude-quota-native`
 
 - 依赖 `claude-local-windows`（线上取值）与 `claude-local-identity`（套餐投影）；Swift 文件与任务 4 不重叠，可与任务 4、5 并行。负责架构 A13 与 A3 的原生呈现，以及 [菜单栏 UX](ux/menubar.md) 与 [Widget UX](ux/widget.md)。
-- 文件：`apps/macos/AgentDeckShared/DesktopWire.swift`（`DesktopQuotaSourceV1` 改为容忍解码并增加 `claudeLocalCache` 与 `.unrecognized`，`DesktopPlanDisplayV1.Source` 增加 `claudeLocalConfig`）；`AppGroupSnapshotBytes.swift`、`WidgetDomain.swift`、`MenuBarPanelViews.swift` 中只对 Codex 开放的 `quota_association` 限制；`WidgetDomain.swift` 的 `quotaWindows(for:family:)` 增加只作用于 Claude 的 medium、large 容量上限与选取顺序（先共享窗口，再按用量从高到低取按模型窗口），Codex 照旧返回全部窗口；`WidgetViews.swift` 的 `needsQuotaAttribution` 检查 `attributionConfirmed`；`MenuBarPanelViews.swift` 中 `claude_local_config` 的 `raw_only` 双原值呈现；来源名称 `claude 本地缓存` / `claude local cache` 加入 `apps/macos/AgentDeckApp/DesktopCopy.swift` 与 `Localizable.xcstrings`；`DesktopWireTests.swift` 与相关 Widget、菜单栏测试。
+- 文件：`apps/macos/AgentDeckShared/DesktopWire.swift`（`DesktopQuotaSourceV1` 改为容忍解码并增加 `claudeLocalCache` 与 `.unrecognized`，`DesktopPlanDisplayV1.Source` 增加 `claudeLocalConfig`）；`AppGroupSnapshotBytes.swift`、`WidgetDomain.swift`、`MenuBarPanelViews.swift` 中只对 Codex 开放的 `quota_association` 限制；`WidgetDomain.swift` 的 `quotaWindows(for:family:)` 对两个客户端都返回全部窗口，`WidgetViews.swift` 按 Widget UX 的规则放下全部内容、居中并填满，两个客户端用同一规则；`WidgetViews.swift` 的 `needsQuotaAttribution` 检查 `attributionConfirmed`；`MenuBarPanelViews.swift` 中 `claude_local_config` 的 `raw_only` 双原值呈现；来源名称 `claude 本地缓存` / `claude local cache` 加入 `apps/macos/AgentDeckApp/DesktopCopy.swift` 与 `Localizable.xcstrings`；`DesktopWireTests.swift` 与相关 Widget、菜单栏测试。
 - 不改变 Widget 对失败客户端的现行规则（Beads `ad-c6cp`）。
-- 验收 L3：未知来源值不会让整份快照解码失败；新取值的解码与旧快照读取；两个架构的构建；按原生 WidgetKit 验收方法以隔离宿主核对菜单栏 L1–L6 与 Widget W1–W4 的中英文渲染，与原型标本对照，包括容量上限只作用于 Claude 块。原型未运行的 `widgetContrast` 对比度检查在此补做或记为未执行。
+- 验收 L3：未知来源值不会让整份快照解码失败；新取值的解码与旧快照读取；两个架构的构建；按原生 WidgetKit 验收方法以隔离宿主核对菜单栏 L1–L6 与 Widget W1–W4 的中英文渲染，与原型标本对照，包括 medium 与 large 放下全部内容、垂直居中、占比达标。原型未运行的 `widgetContrast` 对比度检查在此补做或记为未执行。
 
 ## 专题收尾
 

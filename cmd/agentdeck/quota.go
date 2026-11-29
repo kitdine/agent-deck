@@ -395,7 +395,7 @@ func desktopQuotaAlertEnvelope(ctx context.Context, ledger *quota.Store, cycle q
 }
 
 func newDesktopQuotaRefreshCommand(opts *commandOptions) *cobra.Command {
-	manual := false
+	var manual, localOnly bool
 	command := &cobra.Command{
 		Use:   "quota-refresh",
 		Short: "Probe subscription quota per the stored settings, then evaluate quota alerts",
@@ -404,10 +404,21 @@ func newDesktopQuotaRefreshCommand(opts *commandOptions) *cobra.Command {
 			if opts.format != "json" {
 				return &inputError{err: errors.New("desktop quota-refresh requires --format json")}
 			}
-			return runDesktopQuotaRefresh(cmd.Context(), opts, manual)
+			if manual && localOnly {
+				return &inputError{err: errors.New("desktop quota-refresh: --local-only and --manual cannot be combined")}
+			}
+			trigger := quota.TriggerBackground
+			switch {
+			case manual:
+				trigger = quota.TriggerManual
+			case localOnly:
+				trigger = quota.TriggerLocalOnly
+			}
+			return runDesktopQuotaRefresh(cmd.Context(), opts, trigger)
 		},
 	}
 	command.Flags().BoolVar(&manual, "manual", false, "A user-initiated refresh: bypass the quota interval and backoff")
+	command.Flags().BoolVar(&localOnly, "local-only", false, "Refresh Claude quota from local configuration without running probes")
 	return command
 }
 
@@ -415,7 +426,7 @@ func newDesktopQuotaRefreshCommand(opts *commandOptions) *cobra.Command {
 // evaluator, both under the stored settings, and returns the due alerts for
 // the app to deliver; nothing is recorded as sent here. With reading off
 // neither probes nor evaluates anything.
-func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, manual bool) (err error) {
+func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger quota.Trigger) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, quota.RefreshTimeout)
 	defer cancel()
 	if quota.RefreshLockWait(ctx) <= 0 {
@@ -455,11 +466,10 @@ func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, manual bo
 	if err != nil {
 		return err
 	}
-	trigger := quota.TriggerBackground
-	if manual {
-		trigger = quota.TriggerManual
-	}
 	outcome, cycle, guard, err := quotaRefreshService(root.Root(), home).RefreshQuotaCycle(ctx, root, refreshLock, home, trigger, settings, quotaMaxBackoff)
+	if trigger == quota.TriggerLocalOnly {
+		outcome[quota.ClientCodex] = quota.ReasonProbeDisabled
+	}
 	guardFailed := errors.Is(err, quota.ErrQuotaDeliveryUnavailable) || errors.Is(err, quota.ErrQuotaDeliveryBusy)
 	if err != nil && !guardFailed {
 		return err

@@ -81,6 +81,8 @@ type ClaudeUsageSchedule struct {
 	AttemptedAt     time.Time
 	UnchangedRuns   int
 	IntervalSeconds int
+	update          *claudeScheduleUpdate
+	crossedReset    bool
 }
 
 func (s *Store) CommitClaudeLocal(ctx context.Context, cycle RefreshCycle, expected Generation, local claudeLocalWindows, mode ClaudeLocalCommitMode, identity ClaudeIdentityResult, schedule ClaudeUsageSchedule) (WriteOutcome, error) {
@@ -93,6 +95,10 @@ func (s *Store) CommitClaudeLocal(ctx context.Context, cycle RefreshCycle, expec
 	return s.cycleWrite(ctx, cycle, func(ctx context.Context, conn *sql.Conn) (bool, error) {
 		state, seq, err := readClaudeContext(ctx, conn)
 		if err != nil || expected != state.Generation || cycle.seq < seq {
+			return false, err
+		}
+		before, err := readClaudeWindowFacts(ctx, conn)
+		if err != nil {
 			return false, err
 		}
 		evidence, _, err := claudeBaselineEvidence(ctx, conn, local.comparison)
@@ -118,6 +124,14 @@ func (s *Store) CommitClaudeLocal(ctx context.Context, cycle RefreshCycle, expec
 		if err := putClaudeLocalEnvelope(ctx, conn, at, expected, cycle.seq, mode, schedule); err != nil {
 			return false, err
 		}
+		if mode == ClaudeLocalPassive {
+			err = resetClaudeIdleSchedule(ctx, conn, before, schedule.crossedReset)
+		} else if schedule.update != nil {
+			err = schedule.update.write(ctx, conn, before)
+		}
+		if err != nil {
+			return false, err
+		}
 		if evidence == 1 && state.Gate == CaptureBlocked {
 			confirmed, err := s.claudeUsageConfirmedGeneration(ctx, conn, cycle, state, identity)
 			if err != nil {
@@ -133,10 +147,8 @@ func (s *Store) CommitClaudeLocal(ctx context.Context, cycle RefreshCycle, expec
 }
 
 func putClaudeLocalEnvelope(ctx context.Context, q quotaSQL, at time.Time, gen Generation, seq CycleSeq, mode ClaudeLocalCommitMode, schedule ClaudeUsageSchedule) error {
-	// The envelope's source and observed_at never move backward. A passive read
-	// of an older cache (fetchedAtMs before the last /usage) must not rewind
-	// the envelope, or the interval-based /usage schedule would fire again on
-	// the next tick. Compare parsed instants, not RFC3339Nano text.
+	// The envelope's source and observed_at never move backward when a
+	// passive read finds an older cache. Compare instants, not timestamp text.
 	source, observed := SourceClaudeLocalCache, at
 	var storedText string
 	switch err := q.QueryRowContext(ctx, `SELECT observed_at FROM quota_envelopes_v2 WHERE client='claude'`).Scan(&storedText); {
@@ -167,7 +179,9 @@ func putClaudeLocalEnvelope(ctx context.Context, q quotaSQL, at time.Time, gen G
 		return err
 	}
 	_, err = q.ExecContext(ctx, `UPDATE quota_envelopes_v2 SET failure='',failure_detail='',failure_at='',
-		failure_observed_at='',backoff_until='',usage_attempted_at=?,usage_unchanged_runs=?,usage_interval_seconds=?
-		WHERE client='claude'`, timeValue(schedule.AttemptedAt), schedule.UnchangedRuns, schedule.IntervalSeconds)
-	return err
+		failure_observed_at='',backoff_until='' WHERE client='claude'`)
+	if err != nil || schedule.update != nil {
+		return err
+	}
+	return writeClaudeUsageSchedule(ctx, q, schedule)
 }

@@ -162,3 +162,35 @@ CLQ-REQ-R1-F2、CLQ-REQ-R2-F1 至 F6 全部关闭。三项用户决定都已如�
 完成门禁：NOT_VERIFIED
 
 CEv1 WorkUnit `claude-local-quota:requirements.md`，ContentState `claude-local-quota:requirements.md:state:6eff9b96c05e1752623a258c42b701872650d814aed8fbc68a4df6ed356953be`。scope-contract 与 independent-review 已有通过的证据；format-checks 缺证据，因为本文引用的三份界面文档尚未写出，`check-docs.py` 会报告缺失的本地链接。这三份文档写出、链接检查通过后，补记 format-checks 并重新查询门禁。审定的需求内容不受影响。
+
+## Round 5 — 2026-11-28
+
+### 📋 契约修订复评
+
+📊 总分 9/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：Antigravity Gemini 4 Neon，`thought_level` high，新的冷上下文只读会话，请求号 `v080-claude-local-quota-t4-rereview-e11-a3`；与文档作者（Claude Code 主控）为不同 harness。
+- **Reviewed state**：`requirements.md` blob `364289886f009c98a43419f1dc617e699543652f`。
+- **Method**：任务 4 评审发现 需求第 3 条 的文字漏写后台 `/usage` 的限速与补探上限，主控修订后只复评修订部分：限速、补探上限、`resets_at` 的 15 分钟容差、缓存前进的基线、时间差为负、无法匹配的模型行与监听启停；核对与 A4、A5、A10、验收及任务 4 代码的一致性。
+
+#### 🔴 必须修复
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+修订内部一致、可以实现，代码已按此实现；结构检查通过。
+
+#### 📝 总结
+
+修订部分审定通过，其余内容沿用先前结论。
+
+完成门禁：NOT_VERIFIED
+
+证据随文档提交后补记。
