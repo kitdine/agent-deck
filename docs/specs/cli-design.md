@@ -1380,7 +1380,7 @@ Scanning is incremental per source: a stable per-file cursor plus append
 verification means unchanged content is never re-read. A full re-read happens
 only when a source is mutated, when a rebuild is forced, or when the stored
 parser version differs from the current one — the last of which makes the first
-scan after a parser-version release cost as much as a first-ever scan.
+scan after a parser-version release read as much as a first-ever scan.
 Schema 25 stores the platform change-time component beside identity, size, and
 mtime. On supported filesystems an unchanged tuple avoids reopening every source
 for an anchor hash; migrated zero values and platforms without stable change time
@@ -1634,10 +1634,22 @@ upgraded database backfills classifications instead of showing empty signals.
 The core database schema at that historical boundary was v21.
 
 Usage parser version 8 restores current Codex work-signal envelopes and replays
-older Codex source projections on the next normal scan. Claude sources already
-at parser version 7 remain current; this Codex-only upgrade does not force their
-replay. Derived Activity/Workflow/Tooling values may change as missing history
-is recovered; usage event identity and token facts remain authoritative.
+older Codex source projections on the next normal scan. That Codex-only upgrade
+did not change the Claude parser. Derived Activity/Workflow/Tooling values may
+change as missing history is recovered; usage event identity and token facts
+remain authoritative.
+
+Usage parser version 9 records per-request pricing facts. The first normal scan
+after the upgrade reads every present source at an older version once, plain or
+compressed, of both clients; no older version stays current. A Codex source at
+version 8 or a Claude source at version 7 or 8 only gains facts for the requests
+it owns and whose stored values it still proves. Its events, tool metadata, work
+signals, sessions, run bindings and OTel ownership are not rewritten, and
+records past the stored cursor are imported as an append. Other older sources
+and replaced content follow the source-atomic rebuild above. Facts and the new
+version commit together per source, so an interrupted or failed scan resumes
+with the remaining sources. Requests whose source is gone keep no facts. The
+session index parser version is unchanged.
 
 When an event-owning source disappears, the usage store retains events, tool
 metadata, work signals, run bindings, and session aggregates. Existing

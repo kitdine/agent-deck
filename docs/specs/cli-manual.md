@@ -699,9 +699,13 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
   message/intent reduction 和最终 category shape 重建 signals 表，并加入 bounded
   command reductions，parser version 6 再次重读 version-5 sources 完成分类回填。
   Work Signals 当时交付的 core database schema 为 v21；v0.7.0 的 core schema 为 35。
-  Usage parser 8 在下一次正常扫描重放旧 Codex source，恢复缺失的工作信号；已为
-  parser 7 的 Claude source 不因这次 Codex 专属升级重读。派生工作分析可能补齐历史，
-  原有事件身份和 token 事实仍保留。
+  Usage parser 8 在下一次正常扫描重放旧 Codex source，恢复缺失的工作信号；该次升级
+  没有改变 Claude parser。派生工作分析可能补齐历史，原有事件身份和 token 事实仍保留。
+- Usage parser 9 保存逐请求计价事实。升级后的第一次正常扫描把两个客户端仍存在的旧版本
+  source（普通与压缩）各读取一次，不需要 `usage rebuild`。parser 8 的 source 与 parser 7 的
+  Claude source 只为自己拥有、且来源仍能证明的请求补事实，原有事件、token、工具记录、
+  工作信号、会话和归属不改写；来源已消失的请求没有新事实。补证计入 `updated`。中断或
+  失败后再次扫描只处理其余 source。
 - Stats 对范围事件只做一次索引扫描，并分别批量加载价格层与 metadata-only provider
   timeline；run multiplier、session attribution、历史 provider snapshot 和有效价格
   在内存中一次聚合，不按 event 追加 SQL，也不读取 credential value。

@@ -266,69 +266,99 @@ func TestSourcePathChangesAgreeAcrossScans(t *testing.T) {
 	}
 }
 
-// A Claude checkpoint the previous parser wrote is current, so every kind of
-// round commits its coverage beside the Codex source that is read again.
-func TestRoundsAcceptReusableClaudeParserVersion(t *testing.T) {
-	for _, mode := range []string{"scan", "round", "serving"} {
-		t.Run(mode, func(t *testing.T) {
-			ctx := context.Background()
-			home := t.TempDir()
-			root, _, err := prepareStateRoot(filepath.Join(t.TempDir(), "state"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			now := time.Now()
-			codex := writeServingSource(t, home, "codex", now, 19)
-			claude := filepath.Join(home, ".claude", "projects", "p", "claude.jsonl")
-			if err := os.MkdirAll(filepath.Dir(claude), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(claude, []byte(`{"type":"assistant","timestamp":"2026-10-01T00:00:01Z","sessionId":"own","requestId":"r","message":{"id":"m","role":"assistant","model":"claude-sonnet-4-5","usage":{"input_tokens":17,"output_tokens":1}}}`+"\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			core, err := store.Open(ctx, root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer core.Close()
-			batched := false
-			observe := func(serving bool) {
-				t.Helper()
-				if mode == "scan" {
-					if _, err := usage.New(core, home).Scan(ctx); err != nil {
+// Every kind of round reads a source an older parser wrote once, fills the
+// pricing facts of its request and commits its coverage beside the current
+// source, without indexing the session again.
+func TestRoundsBackfillRequestFactsOnce(t *testing.T) {
+	for name, versions := range map[string][2]int{"both": {7, 8}, "codex": {usage.ParserVersion, 8}, "claude": {8, usage.ParserVersion}} {
+		for _, mode := range []string{"scan", "round", "serving"} {
+			t.Run(name+" "+mode, func(t *testing.T) {
+				ctx := context.Background()
+				home := t.TempDir()
+				root, _, err := prepareStateRoot(filepath.Join(t.TempDir(), "state"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := time.Now()
+				codex := writeServingSource(t, home, "codex", now, 19)
+				claude := filepath.Join(home, ".claude", "projects", "p", "claude.jsonl")
+				if err := os.MkdirAll(filepath.Dir(claude), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(claude, []byte(`{"type":"assistant","timestamp":"2026-10-01T00:00:01Z","sessionId":"own","requestId":"r","message":{"id":"m","role":"assistant","model":"claude-sonnet-4-5","usage":{"input_tokens":17,"output_tokens":1}}}`+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				core, err := store.Open(ctx, root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer core.Close()
+				batched := false
+				observe := func(serving bool) (changes map[string]int, documents int) {
+					t.Helper()
+					if mode == "scan" {
+						if changes, err = usage.New(core, home).Scan(ctx); err != nil {
+							t.Fatal(err)
+						}
+						return changes, 0
+					}
+					now = now.AddDate(0, 0, 1)
+					r := newRound(home)
+					r.serving = serving
+					r.cacheNow = func() time.Time { return now }
+					r.beforeServingBatch = func(int) { batched = true }
+					r.execute(ctx, root, false)
+					if result, err := r.wait(ctx, ScopeBoth); err != nil || result.Usage.State != "completed" || result.Session.State != "completed" {
+						t.Fatalf("round=%+v err=%v", result, err)
+					} else {
+						return result.Usage.Changes, result.Session.Scan.Documents
+					}
+					return nil, 0
+				}
+				observe(mode == "serving")
+				for path, version := range map[string]int{claude: versions[0], codex: versions[1]} {
+					if _, err := core.Exec(ctx, `DELETE FROM usage_request_facts WHERE ?<>? AND event_key IN (SELECT event_key FROM usage_events WHERE source_path=?)`, version, usage.ParserVersion, path); err != nil {
 						t.Fatal(err)
 					}
-					return
+					if _, err := core.Exec(ctx, `UPDATE usage_source_files SET parser_version=? WHERE path=?`, version, path); err != nil {
+						t.Fatal(err)
+					}
 				}
-				now = now.AddDate(0, 0, 1)
-				r := newRound(home)
-				r.serving = serving
-				r.cacheNow = func() time.Time { return now }
-				r.beforeServingBatch = func(int) { batched = true }
-				r.execute(ctx, root, false)
-				if result, err := r.wait(ctx, ScopeBoth); err != nil || result.Usage.State != "completed" || result.Session.State != "completed" {
-					t.Fatalf("round=%+v err=%v", result, err)
+				// The grown source gains the facts of its stored request and the
+				// new request in the same read.
+				file, err := os.OpenFile(codex, os.O_APPEND|os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
-			observe(mode == "serving")
-			if _, err := core.Exec(ctx, `UPDATE usage_source_files SET parser_version=7`); err != nil {
-				t.Fatal(err)
-			}
-			for range 2 {
-				observe(mode == "serving")
-				var reused, read, events int
-				if err := core.DB.QueryRow(`SELECT (SELECT parser_version FROM usage_source_files WHERE path=?),(SELECT parser_version FROM usage_source_files WHERE path=?),(SELECT count(*) FROM usage_events)`, claude, codex).Scan(&reused, &read, &events); err != nil || reused != 7 || read != usage.ParserVersion || events != 2 {
-					t.Fatalf("claude=%d codex=%d events=%d err=%v", reused, read, events, err)
+				_, err = fmt.Fprintf(file, `{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":23,"output_tokens":1,"total_tokens":24}}}}`+"\n", now.UTC().Format(time.RFC3339Nano))
+				if err = errors.Join(err, file.Close()); err != nil {
+					t.Fatal(err)
 				}
-				var pending int
-				if err := core.DB.QueryRow(`SELECT count(*) FROM source_domain_checkpoints c JOIN domain_coverage_heads h USING(inventory_id) WHERE c.state<>'complete'`).Scan(&pending); err != nil || pending != 0 {
-					t.Fatalf("pending coverage=%d err=%v", pending, err)
+				for pass := range 2 {
+					changes, documents := observe(mode == "serving")
+					outdated := 0
+					for _, version := range versions {
+						if version != usage.ParserVersion && pass == 0 {
+							outdated++
+						}
+					}
+					if changes["replaced"] != outdated || changes["imported"] != 1-pass || changes["source_resets"] != 0 || documents != 0 {
+						t.Fatalf("pass=%d changes=%v documents=%d, want %d sources read", pass, changes, documents, outdated)
+					}
+					var current, facts, events int
+					if err := core.DB.QueryRow(`SELECT (SELECT count(*) FROM usage_source_files WHERE parser_version=?),(SELECT count(*) FROM usage_request_facts),(SELECT count(*) FROM usage_events)`, usage.ParserVersion).Scan(&current, &facts, &events); err != nil || current != 2 || facts != 3 || events != 3 {
+						t.Fatalf("current=%d facts=%d events=%d err=%v", current, facts, events, err)
+					}
+					var pending int
+					if err := core.DB.QueryRow(`SELECT count(*) FROM source_domain_checkpoints c JOIN domain_coverage_heads h USING(inventory_id) WHERE c.state<>'complete'`).Scan(&pending); err != nil || pending != 0 {
+						t.Fatalf("pending coverage=%d err=%v", pending, err)
+					}
 				}
-			}
-			if batched != (mode == "serving") {
-				t.Fatalf("batched=%t", batched)
-			}
-		})
+				if batched != (mode == "serving") {
+					t.Fatalf("batched=%t", batched)
+				}
+			})
+		}
 	}
 }
 

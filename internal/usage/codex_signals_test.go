@@ -43,7 +43,7 @@ func TestCodexInjectedContextDoesNotReplaceUserIntent(t *testing.T) {
 	}
 }
 
-func TestCodexSignalUpgradeReplaysOnlyCodex(t *testing.T) {
+func TestCodexSignalUpgradeReplaysOnlyOutdatedSources(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	service, database, home := newSignalService(t, root)
@@ -72,7 +72,7 @@ func TestCodexSignalUpgradeReplaysOnlyCodex(t *testing.T) {
 		return value
 	}
 	eventsBefore := eventSnapshot()
-	if _, err := database.DB.ExecContext(ctx, `DELETE FROM usage_work_signals WHERE client='codex'; UPDATE usage_source_files SET parser_version=7; UPDATE usage_source_files SET turn_id='t1' WHERE path=?`, source); err != nil {
+	if _, err := database.DB.ExecContext(ctx, `DELETE FROM usage_work_signals WHERE client='codex'; UPDATE usage_source_files SET parser_version=7,turn_id='t1' WHERE path=?`, source); err != nil {
 		t.Fatal(err)
 	}
 	inventory, err := service.Inventory(ctx)
@@ -80,7 +80,7 @@ func TestCodexSignalUpgradeReplaysOnlyCodex(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(inventory.Mutated, []string{source}) || !inventory.ParserVersionReread {
-		t.Fatalf("mutated=%v parser reread=%v, want only the old Codex source", inventory.Mutated, inventory.ParserVersionReread)
+		t.Fatalf("mutated=%v parser reread=%v, want only the outdated Codex source", inventory.Mutated, inventory.ParserVersionReread)
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
@@ -98,8 +98,8 @@ func TestCodexSignalUpgradeReplaysOnlyCodex(t *testing.T) {
 	if state != signalStateClassified || kind != "debugging" {
 		t.Fatalf("history state=%q kind=%q", state, kind)
 	}
-	if err := database.DB.QueryRowContext(ctx, `SELECT parser_version FROM usage_source_files WHERE path=?`, claude).Scan(&version); err != nil || version != 7 {
-		t.Fatalf("unrelated Claude source version=%d err=%v, want unchanged 7", version, err)
+	if err := database.DB.QueryRowContext(ctx, `SELECT parser_version FROM usage_source_files WHERE path=?`, claude).Scan(&version); err != nil || version != ParserVersion {
+		t.Fatalf("unrelated Claude source version=%d err=%v, want the current version", version, err)
 	}
 	result, err := service.Scan(ctx)
 	if err != nil {
