@@ -110,3 +110,8 @@ subject: assemble
 **评审后的增量**：PR #92 的 desktop 任务在 `d4054b12` 上因测试中的 OCR 几何检查误判而失败。修复只改 `apps/macos/AgentDeckAppTests/MenuBarChromeTests.swift` 与 `claude-quota-native` 评审记录，经独立复评通过（请求号 `v080-claude-local-quota-t7-rereview-e11-ci1`，见该记录第 7 轮）。source 变为 `21aefa2e8a710957605793a482428025a1479d3d`，tree `ab0fbf77ce7a7a23b86271753b6465051c55ecbd`，仍以 `47973047` 为祖先；产品代码与上述评审对象一致，装配结论不变。
 
 **合入**：PR #92 的 9 项 CI 检查在 `21aefa2e` 上全部通过（Go race 第 1 分片首次因 `internal/backup` 整包超过 20 分钟上限失败，没有用例失败或数据竞争，同一任务的 `store`、`usage` 也比 `main` 慢约 1.4 倍，重跑通过）。合并提交 `faeb8ab80d4cfbd8ba171eb430844953b51d01b6`，父提交 `47973047` 与 `21aefa2e`，tree `ab0fbf77ce7a7a23b86271753b6465051c55ecbd`，等于评审增量后的 source。两批都已进入 `main`：第一批 `47973047c6d031f7b8803ebd76f6e3228e368333`（PR #91）。
+
+**随版本交付的缺陷修复**：两项 Lane A 修复在第二批之后进入 `main`，各有独立评审与门禁，不改变成员。
+
+- 压缩的 Codex 会话：PR #93，合并提交 `2bdc8303e49278f5227c8184256b41b987290b97`，tree `decec36a81e6a2ea85e41b61c910ee9c1fed952f`。
+- 历史请求的计价事实：PR #94，合并提交 `8313192d7e6c8c8bc528fa31ee3077c920c9a056`，tree `85f14ddac7eb4d9c5f6bd45c44e80cecca9e1296`。来自对 PR #91 的事后 GitHub Codex 评审；PR #92 的同类事后评审没有发现。

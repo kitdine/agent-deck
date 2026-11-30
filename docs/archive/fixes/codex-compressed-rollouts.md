@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-11-29
+retired: 2026-11-30
 ---
 
 # 缺陷：Codex 压缩旧会话后，AgentDeck 删除其用量与会话记录
@@ -456,3 +457,29 @@ schema 39 与失败缓存设置、备份恢复、额度采样与会话估值对�
 主控复现成立：用量与会话索引各 4 个子用例（普通与压缩来源、独立扫描与共享轮次）在原实现全部失败。处理见修复边界第 41 条：用量重建记录待重放，会话重建在保留的检查点上标记待完整读取。撤销任一侧改动，对应用例失败；把会话侧的标记扩大到内容失败，既有用例失败。对修复后提交的评审由 PR 上的 GitHub Codex 给出。
 
 完成门禁：NOT_VERIFIED
+
+## Review — Round 13 — 2026-11-30
+
+### 📋 PR #93 的终轮复评
+
+📊 总分 9.5/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：GitHub Codex（`chatgpt-codex-connector`），在 PR #93 上评审。Round 11 与 12 之后的增量作者为 Claude Code 主控。
+- **Reviewed state**：`07c298185bbc649277e921ff80b50bbf15610d8a` 与其后的 `5b76aeda34bd84e6d44cf7e095b045d99b297de4`，两次都没有发现主要问题。
+- **Method**：对 PR 全部差异的静态评审，不执行测试。
+
+#### 🔴 必须修复
+
+无。ZST-PR93-F1 在 `07c29818` 中关闭；Round 11 的 ZST-CI1-F1 在 `8f2aaab2` 中关闭。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+主控核对：`07c29818` 上 `ingest`、`usage`、`session`、`store`、`scanruntime`、`watch`、`doctor`、`cmd/agentdeck` 整包与 vet 通过。PR 的 CI 在 `07c29818` 上只有 Go race 分片 0 失败，原因是 `cmd/agentdeck` 整包超过 20 分钟上限而仍在前进（`main` 上该包为 1103 秒），没有用例失败或数据竞争。`5b76aeda` 只把 race 的单包上限改为 30 分钟，9 项检查全部通过。合并提交 `2bdc8303e49278f5227c8184256b41b987290b97`，tree `decec36a81e6a2ea85e41b61c910ee9c1fed952f`，等于 `5b76aeda` 的 tree。
+
+完成门禁：VERIFIED（`fix:codex-compressed-rollouts`，4/4）

@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-11-29
+retired: 2026-11-30
 ---
 
 # 缺陷：升级到 v0.8.0 后，历史请求缺少计价事实，直到手动重建
@@ -70,3 +71,29 @@ Beads：`ad-bug-request-facts-not-backfilled`。来源为 GitHub Codex 对 PR #9
 主控核实：v0.7.5 写的检查点没有完整前缀摘要，这一路径只影响 v0.8.0 开发期的版本 8 库。处理见修复边界第 7 条与 `TestUpgradeBackfillRejectsRewrittenPrefix`，由 PR 上的 GitHub Codex 评审确认。
 
 完成门禁：NOT_VERIFIED
+
+## Review — Round 2 — 2026-11-30
+
+### 📋 PR #94 的终轮复评
+
+📊 总分 9.5/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：GitHub Codex（`chatgpt-codex-connector`），在 PR #94 上评审。Round 1 之后的增量作者为 Claude Code 主控。
+- **Reviewed state**：`03f67dd7dbaa7b68359ffd342def3d083f4ac39a`（修复 `750999b20275c23ce7fba702b9e60724deb81676` 与 `5b76aeda` 的合并），没有发现主要问题。
+- **Method**：对 PR 差异的静态评审，不执行测试。
+
+#### 🔴 必须修复
+
+无。FACTS-R1-F1 在 `750999b2` 中关闭。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+主控核对：`750999b2` 的内容上全量 Go 通过；撤销前缀摘要核对，`TestUpgradeBackfillRejectsRewrittenPrefix` 失败。PR 的 9 项 CI 检查在 `03f67dd7` 上全部通过。合并提交 `8313192d7e6c8c8bc528fa31ee3077c920c9a056`，tree `85f14ddac7eb4d9c5f6bd45c44e80cecca9e1296`，等于 `03f67dd7` 的 tree。
+
+完成门禁：VERIFIED（`fix:request-facts-not-backfilled`，3/3）
