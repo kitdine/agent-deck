@@ -2,6 +2,18 @@
   "schema_version": 2,
   "rules": [
     {
+      "id": "claude-fable-5-2.api.standard",
+      "selector": {"provider":"anthropic","channel":"public_api","models":["claude-fable-5-2"],"endpoints":["v1/messages"],"service_tier":"standard","regions":["global"]},
+      "validity": {"basis":"effective","initial_rate":true,"from":{"value":"2026-11-09","precision":"date"}},
+      "sources": [
+        {"url":"https://platform.claude.com/docs/en/release-notes/overview#november-9-2026","revision":"2026-11-09-fable-5.2","verified_on":"2026-11-30","kind":"vendor_dated"},
+        {"url":"https://platform.claude.com/docs/en/about-claude/pricing","revision":"pricing-observed-2026-11-30","verified_on":"2026-11-30","kind":"vendor_current"}
+      ],
+      "currency": "USD",
+      "unit": "usd_per_million_tokens",
+      "rates": {"input":"8","cache_read":"0.2","output":"40","cache_write_5m":"10","cache_write_1h":"16"}
+    },
+    {
       "id": "claude-haiku-5-5.api.standard.long",
       "selector": {"provider":"anthropic","channel":"public_api","models":["claude-haiku-5-5"],"endpoints":["v1/messages"],"service_tier":"standard","regions":["global"],"context":{"axis":"anthropic_input_with_cache","comparison":"gt","tokens":100000,"mode":"whole_request"}},
       "validity": {"basis":"effective","initial_rate":true,"from":{"value":"2026-10-07","precision":"date"}},
@@ -68,6 +80,18 @@
       "currency": "USD",
       "unit": "usd_per_million_tokens",
       "rates": {"input":"5","cache_read":"0.5","output":"25","cache_write_5m":"6.25","cache_write_1h":"10"}
+    },
+    {
+      "id": "claude-opus-5-5.api.standard",
+      "selector": {"provider":"anthropic","channel":"public_api","models":["claude-opus-5-5"],"endpoints":["v1/messages"],"service_tier":"standard","regions":["global"]},
+      "validity": {"basis":"effective","initial_rate":true,"from":{"value":"2026-09-22","precision":"date"}},
+      "sources": [
+        {"url":"https://www.anthropic.com/news/claude-opus-5-5","revision":"2026-09-22","verified_on":"2026-11-30","kind":"vendor_dated"},
+        {"url":"https://platform.claude.com/docs/en/about-claude/pricing","revision":"pricing-observed-2026-11-30","verified_on":"2026-11-30","kind":"vendor_current"}
+      ],
+      "currency": "USD",
+      "unit": "usd_per_million_tokens",
+      "rates": {"input":"4","cache_read":"0.2","output":"20","cache_write_5m":"5","cache_write_1h":"8"}
     },
     {
       "id": "claude-sonnet-4-6.api.standard.long.beta",

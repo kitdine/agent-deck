@@ -342,6 +342,18 @@ func TestBundledPriceRulesPreserveHistoricalCoverage(t *testing.T) {
 			t.Errorf("%s also makes unknown or untyped activity free", r.ID)
 		}
 	}
+	for id, want := range map[string]struct {
+		from  string
+		rates map[string]string
+	}{
+		"claude-opus-5-5.api.standard":  {"2026-09-22", map[string]string{"input": "4", "cache_read": "0.2", "cache_write_5m": "5", "cache_write_1h": "8", "output": "20"}},
+		"claude-fable-5-2.api.standard": {"2026-11-09", map[string]string{"input": "8", "cache_read": "0.2", "cache_write_5m": "10", "cache_write_1h": "16", "output": "40"}},
+	} {
+		rule := byID[id]
+		if rule.Validity.From.Value != want.from || rule.Validity.To != nil || rule.Selector.Context != nil || !reflect.DeepEqual(rule.Rates, want.rates) {
+			t.Errorf("%s = %+v", id, rule)
+		}
+	}
 	enterprise := byID["gpt-6.2-astra.enterprise-usd.codex.standard"]
 	if enterprise.Selector.Context != nil || !reflect.DeepEqual(enterprise.Selector.Endpoints, []string{"codex"}) ||
 		enterprise.Validity.Covers(at("2026-10-08T00:00:00Z")) ||
