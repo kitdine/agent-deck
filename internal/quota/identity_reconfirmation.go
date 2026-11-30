@@ -9,21 +9,33 @@ import (
 )
 
 func (s *Store) CommitClaudeUsage(ctx context.Context, cycle RefreshCycle, expected Generation, usage ClaudeProseResult, identity ClaudeIdentityResult) (WriteOutcome, error) {
+	return s.commitClaudeUsage(ctx, cycle, expected, usage, identity, nil)
+}
+
+func (s *Store) commitClaudeUsage(ctx context.Context, cycle RefreshCycle, expected Generation, usage ClaudeProseResult, identity ClaudeIdentityResult, schedule *claudeScheduleUpdate) (WriteOutcome, error) {
 	if len(usage.Windows) == 0 {
 		return WriteUnresolved, errors.New("missing Claude usage windows")
 	}
 	return s.cycleWrite(ctx, cycle, func(ctx context.Context, conn *sql.Conn) (bool, error) {
 		state, seq, err := readClaudeContext(ctx, conn)
-		if err != nil || expected != state.Generation || cycle.seq <= seq {
+		if err != nil || expected != state.Generation || cycle.seq < seq {
 			return false, err
+		}
+		var before claudeWindowFacts
+		if schedule != nil {
+			before, err = readClaudeWindowFacts(ctx, conn)
+			if err != nil {
+				return false, err
+			}
 		}
 		for _, window := range usage.Windows {
 			window.Client, window.Source, window.ObservedAt = ClientClaude, SourceClaudeProse, cycle.at
+			window.AccountEvidence = 0
 			if _, _, _, err := writeQuotaWindow(ctx, conn, window, expected, cycle.seq); err != nil {
 				return false, err
 			}
 		}
-		if err := pruneWindows(ctx, conn, ClientClaude, "", observedWindowKeys(usage.Windows)); err != nil {
+		if err := pruneClaudeModelWindows(ctx, conn, cycle.at, usage.reportedWindowKeys()); err != nil {
 			return false, err
 		}
 		if err := putEnvelope(ctx, conn, EnvelopeRecord{
@@ -31,23 +43,56 @@ func (s *Store) CommitClaudeUsage(ctx context.Context, cycle RefreshCycle, expec
 		}, false, expected, cycle.seq); err != nil {
 			return false, err
 		}
-		confirmed := state.ConfirmedGeneration
-		if proof := identity.proof; identity.Outcome == WriteCommitted && identity.Generation == expected &&
-			proof != nil && proof.owner == s && proof.seq == cycle.seq && state.Gate == CaptureBlocked {
-			var matches bool
-			err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM quota_identities WHERE client='claude'
-				AND baseline_kind='subscription' AND baseline_correlation=? AND success_cycle_seq=?)`,
-				hex.EncodeToString(proof.correlation[:]), proof.seq).Scan(&matches)
-			if err != nil {
+		if schedule != nil {
+			if err := schedule.write(ctx, conn, before); err != nil {
 				return false, err
 			}
-			if matches {
-				confirmed = expected
-			}
+		}
+		confirmed, err := s.claudeUsageConfirmedGeneration(ctx, conn, cycle, state, identity)
+		if err != nil {
+			return false, err
 		}
 		err = finishClaudeUsage(ctx, conn, confirmed)
 		return err == nil, err
 	})
+}
+
+func (s *Store) claudeUsageConfirmedGeneration(ctx context.Context, q quotaSQL, cycle RefreshCycle, state ClaudeContext, identity ClaudeIdentityResult) (Generation, error) {
+	proof := identity.proof
+	if state.Gate != CaptureBlocked || identity.Outcome != WriteCommitted || identity.Generation != state.Generation ||
+		proof == nil || proof.owner != s || proof.seq != cycle.seq {
+		return state.ConfirmedGeneration, nil
+	}
+	var matches bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM quota_identities WHERE client='claude'
+		AND baseline_kind='subscription' AND baseline_correlation=? AND success_cycle_seq=?)`,
+		hex.EncodeToString(proof.correlation[:]), proof.seq).Scan(&matches)
+	if matches {
+		return state.Generation, err
+	}
+	return state.ConfirmedGeneration, err
+}
+
+// A comparable account with a different subscription baseline is a mismatch.
+// Missing comparison or a missing subscription baseline yields no evidence.
+func claudeBaselineEvidence(ctx context.Context, q quotaSQL, comparison *claudeComparison) (evidence int, mismatch bool, err error) {
+	if comparison == nil {
+		return 0, false, nil
+	}
+	var matches bool
+	err = q.QueryRowContext(ctx, `SELECT baseline_correlation=? AND baseline_key_id=? FROM quota_identities
+		WHERE client='claude' AND baseline_kind='subscription'`, hex.EncodeToString(comparison.correlation[:]),
+		hex.EncodeToString(comparison.keyID[:])).Scan(&matches)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if matches {
+		return 1, false, nil
+	}
+	return 0, true, nil
 }
 
 // Usage alone clears the invalidation notice but never confirms a generation.
@@ -63,10 +108,17 @@ func (s *Store) CommitClaudeUsageFailure(ctx context.Context, cycle RefreshCycle
 	}
 	return s.cycleWrite(ctx, cycle, func(ctx context.Context, conn *sql.Conn) (bool, error) {
 		state, seq, err := readClaudeContext(ctx, conn)
-		if err != nil || expected != state.Generation || cycle.seq <= seq {
+		if err != nil || expected != state.Generation || cycle.seq < seq {
 			return false, err
 		}
 		err = writeUsageFailure(ctx, conn, ClientClaude, cycle.seq, expected, failure)
+		if err == nil && failure.claudeSchedule != nil {
+			var current claudeWindowFacts
+			current, err = readClaudeWindowFacts(ctx, conn)
+			if err == nil {
+				err = failure.claudeSchedule.persist(ctx, conn, current, false)
+			}
+		}
 		return err == nil, err
 	})
 }
@@ -125,7 +177,7 @@ func (s *Store) PublishClaudeCaptureGate(ctx context.Context, cycle RefreshCycle
 	})
 }
 
-func (s *Store) RecordStatusLineCapture(ctx context.Context, entryAt time.Time, stamp *BootStamp, windows []Observation) (WriteOutcome, error) {
+func (s *Store) RecordStatusLineCapture(ctx context.Context, entryAt time.Time, stamp *BootStamp, windows []Observation, comparison *claudeComparison) (WriteOutcome, error) {
 	if entryAt.IsZero() {
 		return WriteUnresolved, errors.New("missing capture observation time")
 	}
@@ -144,16 +196,28 @@ func (s *Store) RecordStatusLineCapture(ctx context.Context, entryAt time.Time, 
 		default:
 			return false, nil
 		}
+		evidence, mismatch, err := claudeBaselineEvidence(ctx, conn, comparison)
+		if err != nil || mismatch {
+			return false, err
+		}
+		before, err := readClaudeWindowFacts(ctx, conn)
+		if err != nil {
+			return false, err
+		}
 		changed := false
 		for _, window := range windows {
 			window.Client, window.Source, window.ObservedAt = ClientClaude, SourceClaudeStatusLine, entryAt
+			window.AccountEvidence = evidence
 			accepted, _, _, err := writeQuotaWindow(ctx, conn, window, state.Generation, 0)
 			if err != nil {
 				return false, err
 			}
 			changed = changed || accepted
 		}
-		return changed, nil
+		if changed {
+			err = resetClaudeIdleSchedule(ctx, conn, before, false)
+		}
+		return changed, err
 	})
 }
 

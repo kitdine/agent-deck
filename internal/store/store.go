@@ -28,7 +28,8 @@ const (
 	QuotaIdentitySchemaVersion       = 36
 	PricingFactsSchemaVersion        = QuotaIdentitySchemaVersion + 1
 	QuotaSessionSamplesSchemaVersion = PricingFactsSchemaVersion + 1
-	CurrentSchemaVersion             = QuotaSessionSamplesSchemaVersion
+	ClaudeLocalQuotaSchemaVersion    = QuotaSessionSamplesSchemaVersion + 1
+	CurrentSchemaVersion             = ClaudeLocalQuotaSchemaVersion
 	CodeProviderNotFound             = "provider_not_found"
 	CodeCredentialNotFound           = "credential_not_found"
 )

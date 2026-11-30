@@ -13,13 +13,17 @@ public struct AppGroupDesktopSnapshotV1: Codable, Equatable, Sendable {
 	public let usage: AppGroupUsageSnapshotV1
 	public let sessions: AppGroupSessionsSnapshotV1
 	public let health: AppGroupHealthSnapshotV1
-	public let subscription: AppGroupSubscriptionV1
+	public private(set) var subscription: AppGroupSubscriptionV1
 	/// The Widget's session-scope summaries (architecture §7). Nil only for a
 	/// file written before Task 7; a current host always writes a set, even an
 	/// unavailable one, so a reader can tell legacy from unavailable.
 	public let sessionScopeSummary: AppGroupSessionScopeSummarySetV1?
 
-	public init(envelope: DesktopWireEnvelopeV1, sessionScopeSummary: AppGroupSessionScopeSummarySetV1? = nil) {
+	public init(
+		envelope: DesktopWireEnvelopeV1,
+		sessionScopeSummary: AppGroupSessionScopeSummarySetV1? = nil,
+		publicationTime: Date = Date()
+	) {
 		self.sessionScopeSummary = sessionScopeSummary
 		schemaVersion = Self.schemaVersion
 		generatedAt = envelope.data.generatedAt
@@ -30,7 +34,13 @@ public struct AppGroupDesktopSnapshotV1: Codable, Equatable, Sendable {
 		usage = AppGroupUsageSnapshotV1(envelope.data.usage)
 		sessions = AppGroupSessionsSnapshotV1(envelope.data.sessions)
 		health = AppGroupHealthSnapshotV1(envelope.data.health)
-		subscription = AppGroupSubscriptionV1(envelope.data.subscription)
+		subscription = AppGroupSubscriptionV1(envelope.data.subscription, publicationTime: publicationTime)
+	}
+
+	func forPublication(at publicationTime: Date) -> Self {
+		var copy = self
+		copy.subscription.removeExpiredIdentityPlans(at: publicationTime)
+		return copy
 	}
 
 	enum CodingKeys: String, CodingKey {
@@ -516,8 +526,8 @@ public struct AppGroupSnapshotStore: Sendable {
 		directoryURL.appendingPathComponent(Self.fileName, isDirectory: false)
 	}
 
-	public func write(_ snapshot: AppGroupDesktopSnapshotV1) throws {
-		let prepared = try prepareWrite(snapshot)
+	public func write(_ snapshot: AppGroupDesktopSnapshotV1, publicationTime: Date = Date()) throws {
+		let prepared = try prepareWrite(snapshot, publicationTime: publicationTime)
 		do {
 			try commit(prepared)
 		} catch {
@@ -565,14 +575,14 @@ public struct AppGroupSnapshotStore: Sendable {
 		}
 	}
 
-	public func prepareWrite(_ snapshot: AppGroupDesktopSnapshotV1) throws -> AppGroupSnapshotPreparedWrite {
+	public func prepareWrite(_ snapshot: AppGroupDesktopSnapshotV1, publicationTime: Date = Date()) throws -> AppGroupSnapshotPreparedWrite {
 		let fileManager = FileManager.default
 		try Self.ensurePrivateDirectory(directoryURL, fileManager: fileManager)
 		Self.cleanupAbandonedTemporaryFiles(in: directoryURL, fileManager: fileManager)
 
 		let encoder = JSONEncoder()
 		encoder.outputFormatting = [.sortedKeys]
-		let data = try encoder.encode(snapshot)
+		let data = try encoder.encode(snapshot.forPublication(at: publicationTime))
 		guard data.count <= AppGroupSnapshotBytes.maximumBytes else {
 			throw AppGroupSnapshotStoreError.oversizedSnapshot
 		}

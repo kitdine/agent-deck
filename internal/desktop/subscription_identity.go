@@ -66,10 +66,19 @@ func subscriptionPlan(src quota.PlanSource, sources quota.PlanSources) *Subscrip
 	return &SubscriptionPlan{p.State, optional(p.Name), optional(p.ShortName), optional(string(p.Basis)), p.Source, raw, optional(string(p.Reason))}
 }
 
+func localSubscriptionIdentity(display quota.IdentityDisplay, now time.Time, interval time.Duration) *SubscriptionIdentity {
+	const source = quota.PlanSourceClaudeLocalConfig
+	return &SubscriptionIdentity{
+		State: string(quota.IdentityIdentified), Freshness: "current", Source: source,
+		ObservedAt: timeText(now), AttemptedAt: timeText(now), CurrentUntil: timeText(now.Add(2 * interval)),
+		EmailMasked: optional(display.EmailMasked), OrganizationKind: optional(string(display.OrganizationKind)),
+		OrganizationName: optional(display.OrganizationName), PlanDisplay: subscriptionPlan(source, display.Plan),
+		QuotaAssociation: optional("unconfirmed"),
+	}
+}
+
 func projectSubscriptionFacts(ctx context.Context, out *SubscriptionClient, r *quota.SnapshotReader, tx *sql.Tx, c quota.Client, u quota.UsageRecord, now time.Time, interval time.Duration) error {
-	src := quota.PlanSourceClaudeAuthStatus
 	if c == quota.ClientCodex {
-		src = quota.PlanSourceCodexAccountRead
 		out.PlanDisplay = subscriptionPlan(quota.PlanSourceCodexRateLimits, u.Plan)
 	} else if at := timeText(u.Claude.InvalidatedAt); at != nil {
 		out.QuotaContext = &SubscriptionContext{*at, string(u.Claude.Invalidation)}
@@ -81,6 +90,13 @@ func projectSubscriptionFacts(ctx context.Context, out *SubscriptionClient, r *q
 	row, _, err := r.Identity(ctx, c)
 	if err != nil {
 		return err
+	}
+	src := row.Source
+	if src == "" {
+		src = quota.PlanSourceClaudeAuthStatus
+		if c == quota.ClientCodex {
+			src = quota.PlanSourceCodexAccountRead
+		}
 	}
 	i := &SubscriptionIdentity{State: string(row.SuccessState), Source: src, Freshness: "last_read", ObservedAt: timeText(row.ObservedAt), AttemptedAt: timeText(row.AttemptedAt)}
 	out.Identity = i
@@ -103,9 +119,9 @@ func projectSubscriptionFacts(ctx context.Context, out *SubscriptionClient, r *q
 		i.OrganizationName = optional(row.Display.OrganizationName)
 		i.PlanDisplay = subscriptionPlan(src, row.Display.Plan)
 	}
-	if c == quota.ClientCodex && i.State == "identified" {
+	if i.State == "identified" {
 		i.QuotaAssociation = optional("unconfirmed")
-		if i.Freshness == "current" && row.SuccessSeq > 0 && row.AssociationSeq == row.SuccessSeq && u.Seq == row.SuccessSeq {
+		if c == quota.ClientCodex && i.Freshness == "current" && row.SuccessSeq > 0 && row.AssociationSeq == row.SuccessSeq && u.Seq == row.SuccessSeq {
 			// The frozen IdentityRecord exposes the sequence, not the verdict.
 			var confirmed bool
 			if err := tx.QueryRowContext(ctx, `SELECT association='confirmed' FROM quota_identities WHERE client='codex'`).Scan(&confirmed); err != nil {
@@ -117,6 +133,20 @@ func projectSubscriptionFacts(ctx context.Context, out *SubscriptionClient, r *q
 		}
 	}
 	return nil
+}
+
+func projectClaudeAttribution(out *SubscriptionClient, windows []quota.Window) {
+	i := out.Identity
+	if i == nil || i.State != "identified" || i.Freshness != "current" || len(windows) == 0 {
+		return
+	}
+	for _, w := range windows {
+		if w.AccountEvidence != 1 {
+			return
+		}
+	}
+	out.AttributionConfirmed = true
+	i.QuotaAssociation = optional("confirmed")
 }
 
 // Read the same gate inputs as provider.Current and LatestObservedProvider,

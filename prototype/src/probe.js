@@ -114,7 +114,7 @@ export function runProbe() {
         ),
       );
       check(
-        "Widget large Codex 块显示紧凑套餐名 Pro 100，Claude 块不显示套餐",
+        "Widget large Codex 块显示紧凑套餐名 Pro 100，关联未确认的 Claude 块不显示套餐",
         qLarge?.querySelector('.w-quota-client[data-client="codex"] header .w-quota-plan')?.textContent === "Pro 100" &&
           !qLarge?.querySelector('.w-quota-client[data-client="claude"] header .w-quota-plan'),
       );
@@ -508,8 +508,12 @@ export function runProbe() {
     await wait(80);
     check("额度 tab 可选中", tabButton("quota").classList.contains("active"));
 
-    check("Claude 卡声明账号归属不可确认", !!card("claude")?.querySelector(".quota-attribution"));
-    check("Codex 卡不带这句声明（它有 accountId）", !card("codex")?.querySelector(".quota-attribution"));
+    check(
+      "Claude 卡通过登录信息第二行的关联项表达未确认，顶部不再单独显示归属句",
+      !card("claude")?.querySelector(":scope > .quota-attribution") &&
+        card("claude")?.querySelector(".quota-identity-assoc")?.textContent === dict().quota.identity.associationUnconfirmed,
+    );
+    check("Codex 卡不带顶部归属句", !card("codex")?.querySelector(".quota-attribution"));
     check("门禁下 Codex 无身份区域，Claude 有身份区域", !card("codex")?.querySelector(".quota-identity") && !!card("claude")?.querySelector(".quota-identity"));
 
     runSyntheticLeakNegativeCheck();
@@ -521,13 +525,14 @@ export function runProbe() {
       card("codex")?.querySelector(".quota-plan")?.textContent === "Pro 100" &&
         (card("codex")?.querySelector(".quota-plan")?.getAttribute("title") ?? "").includes("prolite"),
     );
-    check("Codex 套餐相同时省略身份侧套餐且仍显示工作区（F10）",
-      (card("codex")?.querySelector(".quota-identity-org")?.textContent ?? "").includes("Acme Studio") &&
+    check("Codex 套餐相同时省略身份侧套餐且统一写组织（F10）",
+      (card("codex")?.querySelector(".quota-identity-org")?.textContent ?? "") === `${dict().quota.identity.organization}: Acme Studio` &&
         !card("codex")?.querySelector(".quota-identity-plan"),
     );
     check(
-      "Claude 额度侧套餐提示写明来源且身份侧标清登录套餐（F5）",
-      (card("claude")?.textContent ?? "").includes(dict().quota.reasons.plan_not_reported) &&
+      "Claude 关联未确认时没有胶囊与套餐缺失行，身份侧标清登录套餐（F5）",
+      !card("claude")?.querySelector(".quota-plan") &&
+        !(card("claude")?.textContent ?? "").includes(dict().quota.reasons.plan_not_reported) &&
         (card("claude")?.querySelector(".quota-identity-plan")?.textContent ?? "").startsWith(`${dict().quota.identity.planPrefix}: `),
     );
     check("Popover 可见文本仅含脱敏邮箱（F9）", hasOnlyMaskedVisualEmails($(".popover")));
@@ -536,9 +541,9 @@ export function runProbe() {
       hasOnlyAllowedSpokenEmails($(".popover"), dict()),
     );
     check(
-      "Codex 关联说明存在且 Claude 不重复",
+      "两端均在登录信息第二行按同一规则显示未确认关联说明",
       card("codex")?.querySelector(".quota-identity-assoc")?.textContent === dict().quota.identity.associationUnconfirmed &&
-        !card("claude")?.querySelector(".quota-identity-assoc"),
+        card("claude")?.querySelector(".quota-identity-assoc")?.textContent === dict().quota.identity.associationUnconfirmed,
     );
 
     click($('.stage-group button[data-value="280"]'));
@@ -584,32 +589,32 @@ export function runProbe() {
     quotaVariant("identityConfirmed");
     await wait(80);
     check(
-      "Codex 已确认变体展示同一账号关联文案",
+      "Codex 已确认变体展示同一账号关联文案，Claude 按同一规则显示未确认",
       card("codex")?.querySelector(".quota-identity-assoc")?.textContent === dict().quota.identity.associationConfirmed &&
-        !card("claude")?.querySelector(".quota-identity-assoc"),
+        card("claude")?.querySelector(".quota-identity-assoc")?.textContent === dict().quota.identity.associationUnconfirmed,
     );
 
     quotaVariant("identityUnknown");
     await wait(80);
     const codexIdChildren = [...(card("codex")?.querySelector(".quota-identity")?.children ?? [])];
-    const codexMetaIdx = codexIdChildren.findIndex((n) => n.classList.contains("quota-identity-meta"));
-    const codexCtxIdx = codexIdChildren.findIndex((n) => n.classList.contains("quota-identity-context"));
     const codexAria = card("codex")?.querySelector(".quota-identity")?.getAttribute("aria-label") ?? "";
     check(
-      "身份未知保留旧邮箱时明确标为上次识别并相邻显示原时间（F2）",
+      "身份未知保留旧邮箱时固定两行并标为上次识别，第二行含读取时间与原因（F2）",
       card("codex")?.querySelector(".quota-identity-label")?.textContent === dict().quota.identity.lastKnown &&
         !!card("codex")?.querySelector(".quota-identity-email.is-dim") &&
-        codexMetaIdx === 1 &&
-        (codexCtxIdx === -1 || codexMetaIdx < codexCtxIdx) &&
-        (card("codex")?.querySelector(".quota-identity-meta")?.textContent ?? "").includes(dict().quota.identity.reasons.probe_failed) &&
+        codexIdChildren.length === 2 &&
+        codexIdChildren[1]?.classList.contains("quota-identity-details") &&
+        !!card("codex")?.querySelector(".quota-identity-time") &&
+        (card("codex")?.querySelector(".quota-identity-reason")?.textContent ?? "") === dict().quota.identity.reasons.probe_failed &&
         codexAria.includes(dict().quota.identity.lastKnown) &&
         !codexAria.includes(`${dict().clients.codex} ${dict().quota.identity.title}`),
     );
     check(
-      "身份未知无旧值显示未知状态词与原因且无邮箱",
+      "身份未知无旧值显示未知状态词、兜底归属句与原因且无邮箱",
       card("claude")?.querySelector(".quota-identity-status")?.textContent === dict().quota.identity.unknown &&
         !(card("claude")?.querySelector(".quota-identity")?.textContent ?? "").includes("@") &&
-        (card("claude")?.querySelector(".quota-identity-meta")?.textContent ?? "").includes(dict().quota.identity.reasons.incomparable),
+        card("claude")?.querySelector(".quota-identity-details .quota-attribution")?.textContent === dict().quota.attributionUnconfirmed &&
+        (card("claude")?.querySelector(".quota-identity-reason")?.textContent ?? "") === dict().quota.identity.reasons.incomparable,
     );
 
     quotaVariant("expiredMailbox");
@@ -658,9 +663,10 @@ export function runProbe() {
     quotaVariant("contextRecovered");
     await wait(80);
     check(
-      "contextRecovered 下 Claude 首次新鲜 usage 后恢复窗口并保持未确认归属（A5.6）",
+      "contextRecovered 下 Claude 首次新鲜 usage 后恢复窗口并在第二行保持未确认关联（A5.6）",
       /\d+%/.test(card("claude")?.textContent ?? "") &&
-        !!card("claude")?.querySelector(".quota-attribution") &&
+        !card("claude")?.querySelector(".quota-attribution") &&
+        card("claude")?.querySelector(".quota-identity-assoc")?.textContent === dict().quota.identity.associationUnconfirmed &&
         card("claude")?.querySelector(".quota-missing b")?.textContent !== dict().quota.discarded,
     );
 

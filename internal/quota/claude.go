@@ -10,7 +10,7 @@ import (
 )
 
 // DefaultClaudeProseTimeout bounds the `claude -p "/usage"` probe.
-const DefaultClaudeProseTimeout = 10 * time.Second
+const DefaultClaudeProseTimeout = 25 * time.Second
 
 // claudeProseCommandArgs names the executable and arguments ProbeClaudeProse
 // runs. Package-level so tests can substitute a fake process (CLA-R1-F4) —
@@ -20,6 +20,12 @@ var claudeProseCommandArgs = []string{"claude", "-p", "/usage"}
 // ClaudeProseResult is `claude -p "/usage"` mapped onto the domain (C4).
 type ClaudeProseResult struct {
 	Windows []Observation
+	// A reported model with an unreadable value must not be pruned as absent.
+	unparsedModelKeys []string
+}
+
+func (r ClaudeProseResult) reportedWindowKeys() []string {
+	return append(observedWindowKeys(r.Windows), r.unparsedModelKeys...)
 }
 
 // ClaudeFailureKind distinguishes why a Claude prose probe did not produce a
@@ -130,7 +136,7 @@ func claudeLoginRequired(output string) bool {
 	}
 }
 
-// claudeProseLinePattern matches one of the two known lines, e.g.:
+// claudeProseLinePattern matches shared and per-model usage lines, e.g.:
 //
 //	Current session: 22% used · resets Sep 9 at 1:50am (America/Los_Angeles)
 //	Current week (all models): 3% used · resets Sep 15 at 8pm (America/Los_Angeles)
@@ -139,29 +145,46 @@ func claudeLoginRequired(output string) bool {
 // never degraded to a looser pattern that would match future copy by
 // accident with no signal that the source changed.
 var claudeProseLinePattern = regexp.MustCompile(
-	`^(Current session|Current week \(all models\)): (\d+(?:\.\d+)?)% used · resets ([A-Za-z]+ \d{1,2}) at (\d{1,2}(?::\d{2})?(?:am|pm)) \(([^)]+)\)$`,
+	`^(Current session|Current week \((.*)\)): (\d+(?:\.\d+)?)% used · resets ([A-Za-z]+ \d{1,2}) at (\d{1,2}(?::\d{2})?(?:am|pm)) \(([^)]+)\)$`,
 )
 
-// ParseClaudeProse extracts the two known lines from `claude -p "/usage"`
-// output (C4). All-or-nothing: if either line is absent or fails to match,
-// the whole result is an error — a surface showing one window while
-// silently dropping the other is worse than reporting that parsing failed.
-// Every other line — including the "what's contributing" section, which
-// states on its face that it is a local derivation AgentDeck already
-// computes itself — is discarded.
+const claudeProseModelPrefix = "Current week ("
+
+// Recognize a reported model even when its usage text cannot be parsed.
+func claudeProseReportedModelKey(line string) string {
+	label := strings.TrimPrefix(line, claudeProseModelPrefix)
+	depth := 1
+	for i, c := range label {
+		switch c {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return claudeModelWindowKey(label[:i])
+			}
+		}
+	}
+	return ""
+}
+
+// ParseClaudeProse requires both shared windows and accepts additional weekly
+// model windows in the order Claude reports them.
 func ParseClaudeProse(output string, observedAt time.Time) (ClaudeProseResult, error) {
 	var sessionLine, weekLine string
-	var haveSession, haveWeek bool
+	var modelLines []string
 	for _, raw := range strings.Split(output, "\n") {
 		line := strings.TrimSpace(raw)
 		switch {
 		case strings.HasPrefix(line, "Current session:"):
-			sessionLine, haveSession = line, true
+			sessionLine = line
 		case strings.HasPrefix(line, "Current week (all models):"):
-			weekLine, haveWeek = line, true
+			weekLine = line
+		case strings.HasPrefix(line, claudeProseModelPrefix):
+			modelLines = append(modelLines, line)
 		}
 	}
-	if !haveSession || !haveWeek {
+	if sessionLine == "" || weekLine == "" {
 		return ClaudeProseResult{}, &ProseParseError{Detail: DetailMissingLine}
 	}
 
@@ -174,14 +197,32 @@ func ParseClaudeProse(output string, observedAt time.Time) (ClaudeProseResult, e
 		return ClaudeProseResult{}, err
 	}
 
-	return ClaudeProseResult{Windows: []Observation{
+	windows := []Observation{
 		mapClaudeProseWindow(session, observedAt, 0),
 		mapClaudeProseWindow(week, observedAt, 1),
-	}}, nil
+	}
+	seen := make(map[string]bool)
+	var unparsedModelKeys []string
+	for _, line := range modelLines {
+		model, err := parseClaudeProseLine(line, observedAt)
+		if err != nil {
+			if key := claudeProseReportedModelKey(line); key != "" {
+				unparsedModelKeys = append(unparsedModelKeys, key)
+			}
+			continue
+		}
+		if model.windowKey == "" || seen[model.windowKey] {
+			continue
+		}
+		seen[model.windowKey] = true
+		windows = append(windows, mapClaudeProseWindow(model, observedAt, len(windows)))
+	}
+	return ClaudeProseResult{Windows: windows, unparsedModelKeys: unparsedModelKeys}, nil
 }
 
 type claudeProseLine struct {
 	windowKey   string
+	model       string
 	usedPercent float64
 	resetsAt    time.Time
 }
@@ -191,7 +232,8 @@ func parseClaudeProseLine(line string, now time.Time) (claudeProseLine, error) {
 	if matches == nil {
 		return claudeProseLine{}, &ProseParseError{Detail: DetailShapeInvalid}
 	}
-	label, percentText, dateText, timeText, zoneName := matches[1], matches[2], matches[3], matches[4], matches[5]
+	label, model := matches[1], strings.TrimSpace(matches[2])
+	percentText, dateText, timeText, zoneName := matches[3], matches[4], matches[5], matches[6]
 
 	var windowKey string
 	switch label {
@@ -199,8 +241,9 @@ func parseClaudeProseLine(line string, now time.Time) (claudeProseLine, error) {
 		windowKey = ClaudeWindowFiveHour
 	case "Current week (all models)":
 		windowKey = ClaudeWindowSevenDay
+		model = ""
 	default:
-		return claudeProseLine{}, &ProseParseError{Detail: DetailShapeInvalid}
+		windowKey = claudeModelWindowKey(model)
 	}
 
 	percent, err := strconv.ParseFloat(percentText, 64)
@@ -217,7 +260,7 @@ func parseClaudeProseLine(line string, now time.Time) (claudeProseLine, error) {
 		return claudeProseLine{}, err
 	}
 
-	return claudeProseLine{windowKey: windowKey, usedPercent: percent, resetsAt: resetsAt}, nil
+	return claudeProseLine{windowKey: windowKey, model: model, usedPercent: percent, resetsAt: resetsAt}, nil
 }
 
 // resolveClaudeProseInstant resolves a year-less "Sep 9 at 1:50am" against
@@ -262,6 +305,6 @@ func mapClaudeProseWindow(line claudeProseLine, observedAt time.Time, vendorOrde
 	return Observation{
 		Client: ClientClaude, WindowKey: line.windowKey, Pool: "claude", Slot: line.windowKey, Source: SourceClaudeProse,
 		ObservedAt: observedAt, WindowMinutes: minutes, WindowMinutesReason: reason,
-		VendorOrder: vendorOrder, UsedPercent: line.usedPercent, ResetsAt: line.resetsAt,
+		VendorOrder: vendorOrder, UsedPercent: line.usedPercent, ResetsAt: line.resetsAt, Label: line.model,
 	}
 }

@@ -39,12 +39,15 @@ var saveQuotaStatusLineSettings = quota.SaveSettings
 // calls this, without corrupting a real SQLite database.
 var saveQuotaSettings = quota.SaveSettings
 
+var readQuotaClaudeLocal = (*quota.SnapshotReader).ReadClaudeLocalProjection
+var quotaCommandNow = time.Now
+
 func newQuotaCommand(opts *commandOptions) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "quota",
 		Short: "Show subscription quota",
-		Long: "Show each client's subscription quota as last recorded: the gate, source, freshness, windows, and reset allowance. " +
-			"It reads stored state only, probes no client, and writes nothing.",
+		Long: "Show each client's subscription quota: the gate, source, freshness, windows, and reset allowance. " +
+			"It reads stored state and, when allowed, the Claude local cache file. It probes no client and writes nothing.",
 		Example: "  agentdeck quota\n  agentdeck --format json quota",
 		Args:    exactArgs(0),
 		RunE: func(command *cobra.Command, _ []string) error {
@@ -90,7 +93,10 @@ func loadQuotaSubscription(ctx context.Context, opts *commandOptions) (desktop.S
 		return desktop.SubscriptionSnapshot{}, err
 	}
 	defer core.Close()
-	return desktop.Service{StateRoot: stateRoot, Home: home}.BuildSubscription(ctx, core, time.Time{})
+	service := desktop.Service{}
+	return service.BuildQuotaCommandSubscription(ctx, core, func(ctx context.Context, reader *quota.SnapshotReader, windows []quota.Window) (*quota.ClaudeLocalProjection, error) {
+		return readQuotaClaudeLocal(reader, ctx, home, stateRoot, windows, quotaCommandNow)
+	})
 }
 
 func renderQuotaText(w io.Writer, subscription desktop.SubscriptionSnapshot) error {
@@ -107,7 +113,7 @@ func renderQuotaText(w io.Writer, subscription desktop.SubscriptionSnapshot) err
 			fmt.Fprintf(&b, "%s: not applicable, %s\n", name, quotaReasonPhrase(client.ApplicableReason))
 			continue
 		}
-		if client.Failure != nil && len(client.Windows) == 0 {
+		if client.Failure != nil && client.QuotaContext == nil && len(client.Windows) == 0 {
 			fmt.Fprintf(&b, "%s: no figures, %s", name, quotaReasonPhrase(client.Failure))
 			if client.ObservedAt != nil {
 				fmt.Fprintf(&b, " (attempted %s)", renderDisplayTimeWithZone(*client.ObservedAt))
@@ -166,7 +172,8 @@ func renderQuotaText(w io.Writer, subscription desktop.SubscriptionSnapshot) err
 			}
 			b.WriteString("\n")
 		}
-		if allowance := client.ResetAllowance; allowance != nil {
+		// No readable count means no line: a reason alone reads as a figure.
+		if allowance := client.ResetAllowance; allowance != nil && (allowance.Remaining != nil || allowance.Total != nil) {
 			var details []string
 			if allowance.Remaining != nil {
 				details = append(details, fmt.Sprintf("%d remaining", *allowance.Remaining))
@@ -178,16 +185,7 @@ func renderQuotaText(w io.Writer, subscription desktop.SubscriptionSnapshot) err
 			} else if allowance.TotalReason != nil {
 				details = append(details, "total "+quotaReasonPhrase(allowance.TotalReason))
 			}
-			if len(details) > 0 {
-				fmt.Fprintf(&b, "  reset allowance: %s\n", strings.Join(details, ", "))
-			}
-		} else if client.ResetAllowanceReason != nil {
-			// Codex PR #5 ninth review, P2: Claude's normal success path
-			// carries ResetAllowanceReason=not_reported with no allowance
-			// struct at all; this branch previously emitted nothing,
-			// silently dropping the field instead of reporting it
-			// unavailable with its reason like every other field here.
-			fmt.Fprintf(&b, "  reset allowance: %s\n", quotaReasonPhrase(client.ResetAllowanceReason))
+			fmt.Fprintf(&b, "  reset allowance: %s\n", strings.Join(details, ", "))
 		}
 		if client.ObservedResetAt != nil {
 			fmt.Fprintf(&b, "  last observed reset: %s\n", renderDisplayTimeWithZone(*client.ObservedResetAt))
@@ -395,7 +393,7 @@ func desktopQuotaAlertEnvelope(ctx context.Context, ledger *quota.Store, cycle q
 }
 
 func newDesktopQuotaRefreshCommand(opts *commandOptions) *cobra.Command {
-	manual := false
+	var manual, localOnly bool
 	command := &cobra.Command{
 		Use:   "quota-refresh",
 		Short: "Probe subscription quota per the stored settings, then evaluate quota alerts",
@@ -404,10 +402,21 @@ func newDesktopQuotaRefreshCommand(opts *commandOptions) *cobra.Command {
 			if opts.format != "json" {
 				return &inputError{err: errors.New("desktop quota-refresh requires --format json")}
 			}
-			return runDesktopQuotaRefresh(cmd.Context(), opts, manual)
+			if manual && localOnly {
+				return &inputError{err: errors.New("desktop quota-refresh: --local-only and --manual cannot be combined")}
+			}
+			trigger := quota.TriggerBackground
+			switch {
+			case manual:
+				trigger = quota.TriggerManual
+			case localOnly:
+				trigger = quota.TriggerLocalOnly
+			}
+			return runDesktopQuotaRefresh(cmd.Context(), opts, trigger)
 		},
 	}
 	command.Flags().BoolVar(&manual, "manual", false, "A user-initiated refresh: bypass the quota interval and backoff")
+	command.Flags().BoolVar(&localOnly, "local-only", false, "Refresh Claude quota from local configuration without running probes")
 	return command
 }
 
@@ -415,7 +424,7 @@ func newDesktopQuotaRefreshCommand(opts *commandOptions) *cobra.Command {
 // evaluator, both under the stored settings, and returns the due alerts for
 // the app to deliver; nothing is recorded as sent here. With reading off
 // neither probes nor evaluates anything.
-func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, manual bool) (err error) {
+func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger quota.Trigger) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, quota.RefreshTimeout)
 	defer cancel()
 	if quota.RefreshLockWait(ctx) <= 0 {
@@ -455,11 +464,10 @@ func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, manual bo
 	if err != nil {
 		return err
 	}
-	trigger := quota.TriggerBackground
-	if manual {
-		trigger = quota.TriggerManual
-	}
 	outcome, cycle, guard, err := quotaRefreshService(root.Root(), home).RefreshQuotaCycle(ctx, root, refreshLock, home, trigger, settings, quotaMaxBackoff)
+	if trigger == quota.TriggerLocalOnly {
+		outcome[quota.ClientCodex] = quota.ReasonProbeDisabled
+	}
 	guardFailed := errors.Is(err, quota.ErrQuotaDeliveryUnavailable) || errors.Is(err, quota.ErrQuotaDeliveryBusy)
 	if err != nil && !guardFailed {
 		return err

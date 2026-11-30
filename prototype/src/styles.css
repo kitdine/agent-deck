@@ -12,6 +12,8 @@
  */
 
 :root {
+  --quota-digit-high: var(--model-b);
+  --quota-digit-warn: var(--warn);
   --accent: #f2650f;
   --accent-soft: rgba(242, 101, 15, 0.16);
   --info: #3b82f6;
@@ -32,6 +34,8 @@
 }
 
 [data-theme="dark"] {
+  --quota-digit-high: var(--model-b);
+  --quota-digit-warn: var(--warn);
   --bg: #0b0e13;
   --stage-bg: #070a0e;
   --surface: #141922;
@@ -53,6 +57,9 @@
 }
 
 [data-theme="light"] {
+  /* 额度百分比数字在浅色下用加深的紫（进度条仍是 --model-b）；告警色本身已够深。 */
+  --quota-digit-high: #8248b8;
+  --quota-digit-warn: var(--warn);
   --accent: #b24a0b;
   --accent-strong: #b24a0b;
   --info: #2f67c4;
@@ -3100,17 +3107,39 @@ button.notice:hover {
   color: var(--muted);
 }
 
-/* 账号归属声明。它是这一端所有数字的性质，不是某一行的缺失，所以不用
-   .quota-missing 的三段式，也不带上下分隔线——一条横线会把它读成又一个
-   缺失字段。位置紧贴 card-head，因为它限定的正是上面那行来源与年龄。 */
-.quota-attribution {
-  margin: 3px 0 0;
+/* 窗口行自己的读取时间：只在与卡片标题的读取时间文字不同时出现。 */
+.quota-window-meta {
+  display: block;
+  margin-top: 3px;
+  color: var(--dim);
+  font-size: 10px;
+  line-height: 1.3;
+}
+
+/* 探测失败但保留窗口时的说明行，位于窗口之前。 */
+.quota-failure {
+  margin: 0 0 6px;
   color: var(--dim);
   font-size: 10px;
   line-height: 1.4;
 }
 
-/* 当前登录区域：放在卡片底部，上方一条分隔线，与额度读取时间隔离。
+/* 归属未确认兜底句：只在卡片没有可显示的关联项时出现在登录信息第二行，
+   没有身份区域时单独位于卡片底部同一位置。 */
+.quota-attribution {
+  color: var(--dim);
+}
+
+.quota-attribution-foot {
+  margin-top: 9px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--dim);
+}
+
+/* 当前登录区域：放在卡片底部，上方一条分隔线，固定两行，两端统一。
    不点击、不弹层、不复制完整邮箱。 */
 .quota-identity {
   display: flex;
@@ -3158,13 +3187,19 @@ button.notice:hover {
   font-weight: 500;
 }
 
-.quota-identity-context {
+/* 第二行：各项以「 · 」连接，没有的项省略，窄宽度下按项折行。 */
+/* 分隔点在每一项的左侧留白里；整块左移并裁掉这段留白，
+   所以折行后行首的分隔点不可见，行尾也不会剩一个。 */
+.quota-identity-details {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 2px 5px;
+  gap: 2px 0;
   min-width: 0;
+  margin-left: -12px;
+  clip-path: inset(0 0 0 12px);
   font-size: 10px;
+  line-height: 1.35;
   color: var(--muted);
 }
 
@@ -3177,9 +3212,62 @@ button.notice:hover {
   white-space: nowrap;
 }
 
+.quota-identity-item {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  padding-left: 12px;
+}
+
 .quota-identity-sep {
-  flex: 0 0 auto;
+  position: absolute;
+  left: 0;
+  width: 12px;
+  text-align: center;
   color: var(--dim);
+}
+
+/* 标签与数值放不下一行时，标签独占一行，倒计时与百分比在下一行靠右；
+   整行仍放不下才截断型号。 */
+.data-row > div.quota-window-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+
+.data-row span.quota-window-label {
+  display: flex;
+  flex: 1 0 auto;
+  gap: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.data-row span.quota-window-values {
+  display: grid;
+  grid-template-columns: auto 52px;
+  flex: 0 0 auto;
+  gap: 8px;
+  align-items: baseline;
+  margin-left: auto;
+  overflow: visible;
+}
+
+.data-row span.quota-window-model {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.data-row span.quota-window-span {
+  display: block;
+  flex: 0 0 auto;
+  overflow: visible;
+  white-space: pre;
 }
 
 .quota-identity-plan {
@@ -3192,37 +3280,32 @@ button.notice:hover {
   color: var(--muted);
 }
 
+/* 两个未映射原值必须都看得见：只有这种情形让套餐行自身换行，不省略。 */
+.quota-identity-plan.is-raw-pair {
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .quota-identity-plan.is-conflict {
   color: var(--warn);
 }
 
-.quota-identity-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 5px;
-  font-size: 10px;
-  line-height: 1.35;
-  color: var(--dim);
-}
-
-.quota-identity-meta.is-adjacent {
+.quota-identity-assoc {
+  min-width: 0;
+  flex: 0 1 auto;
   color: var(--muted);
 }
 
 .quota-identity-time {
   flex: 0 0 auto;
   white-space: nowrap;
+  color: var(--dim);
 }
 
 .quota-identity-reason {
   min-width: 0;
-}
-
-.quota-identity-assoc {
-  margin: 0;
-  font-size: 10px;
-  line-height: 1.35;
+  flex: 0 1 auto;
   color: var(--dim);
 }
 
@@ -3260,18 +3343,6 @@ button.notice:hover {
 /* large：上下等分，每一半里的内容各自垂直居中。等分而不是按窗口数分配，
    是因为两端的相对重要性不随各自窗口的多少变化——按内容分会让窗口多的那端
    看起来更重要。 */
-/* medium 的窗口容器：吸收 frame 的余量并把各行均匀铺开，
-   这样四窗口的 Codex Plus 与两窗口的 Claude 用同一条规则都排得住。 */
-.w-quota-rows {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  justify-content: space-evenly;
-  gap: 4px;
-  margin-top: 5px;
-  min-height: 0;
-}
-
 .w-quota-split {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -3382,6 +3453,20 @@ button.notice:hover {
   font-variant-numeric: tabular-nums;
 }
 
+/* 额度百分比数字（窗口行与大号百分比，含 small）：平时是正文色，75% 起紫、90% 起告警色。
+   只有数字上色，名称与倒计时不变；进度条的蓝、紫、告警色见 .tone-*。 */
+.quota-digits {
+  color: var(--text);
+}
+
+.quota-digits.model-b {
+  color: var(--quota-digit-high);
+}
+
+.quota-digits.warn {
+  color: var(--quota-digit-warn);
+}
+
 .w-quota-row .w-track {
   margin-top: 1px;
 }
@@ -3417,12 +3502,187 @@ button.notice:hover {
   line-height: 1.2;
 }
 
-.w-quota-client:has(.w-quota-signed-in) .w-quota-client-windows {
-  gap: 3px;
+/* medium 与 large 端块的版式。尺寸全部来自 quotaLayout.js 写入的 --q-* 变量，这里
+   只负责排：窗口行等距，整组在内容区垂直居中。小号不用这些规则。 */
+.w-fit-medium {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 0;
 }
 
-.w-quota-client:has(.w-quota-signed-in) .w-quota-row > div:first-child {
-  line-height: 1.3;
+.w-fit-medium > .w-fit-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.w-fit-group .w-quota-rows,
+.w-fit-group.w-fit-group .w-quota-client-windows {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: var(--q-gap);
+}
+
+.w-fit-group.w-fit-group .w-quota-row > div:first-child {
+  height: var(--q-line);
+  font-size: var(--q-font);
+  line-height: var(--q-line);
+  align-items: baseline;
+}
+
+.w-fit-group.w-fit-group .w-quota-row b {
+  font-size: var(--q-countdown);
+  line-height: var(--q-line);
+}
+
+.w-fit-group.w-fit-group .w-quota-row span {
+  font-size: var(--q-font);
+  line-height: var(--q-line);
+}
+
+.w-fit-group.w-fit-group .w-quota-row strong {
+  font-size: var(--q-percent);
+  line-height: var(--q-line);
+}
+
+.w-fit-group.w-fit-group .w-quota-row .w-track {
+  height: var(--q-bar);
+  margin-top: var(--q-inner);
+}
+
+.w-fit-group .w-quota-row .w-track i {
+  height: 100%;
+}
+
+/* 单行：名称、进度条、倒计时、百分比一行。四列用 subgrid 对齐，名称列取本块最长
+   名称，进度条占满剩余宽度，各行左右两端对齐。 */
+.w-fit-group.is-one-line .w-quota-rows,
+.w-fit-group.w-fit-group.is-one-line .w-quota-client-windows {
+  display: grid;
+  grid-template-columns: fit-content(65%) minmax(24px, 1fr) max-content max-content;
+  column-gap: 6px;
+  row-gap: var(--q-gap);
+}
+
+.w-fit-group.is-one-line .w-quota-row {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+  height: var(--q-row);
+}
+
+.w-fit-group.w-fit-group.is-one-line .w-quota-row > div:first-child {
+  display: contents;
+}
+
+.w-fit-group.is-one-line .w-quota-row span {
+  grid-area: 1 / 1;
+}
+
+.w-fit-group.w-fit-group.is-one-line .w-quota-row .w-track {
+  grid-area: 1 / 2;
+  margin-top: 0;
+}
+
+.w-fit-group.is-one-line .w-quota-row b {
+  grid-area: 1 / 3;
+  text-align: right;
+}
+
+.w-fit-group.is-one-line .w-quota-row strong {
+  grid-area: 1 / 4;
+  text-align: right;
+}
+
+/* medium 单窗口的大号百分比：名称与重置倒计时在左、百分比在右、整宽进度条在下。 */
+.w-fit-group.is-headline .w-quota-row .w-track,
+.w-fit-group.is-headline .w-quota-row .w-track i {
+  border-radius: 8px;
+}
+
+.w-fit-group.is-headline .w-quota-row > div:first-child {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  grid-template-rows: var(--q-line) var(--q-countdown-line);
+  align-content: end;
+  align-items: baseline;
+  column-gap: 10px;
+}
+
+.w-fit-group.w-fit-group.is-headline .w-quota-row > div:first-child {
+  height: calc(var(--q-row) - var(--q-inner) - var(--q-bar));
+}
+
+.w-fit-group.is-headline .w-quota-row span {
+  grid-area: 1 / 1;
+}
+
+.w-fit-group.is-headline .w-quota-row b {
+  grid-area: 2 / 1;
+}
+
+.w-fit-group.w-fit-group.is-headline .w-quota-row b {
+  line-height: var(--q-countdown-line);
+}
+
+.w-fit-group.is-headline .w-quota-row strong {
+  grid-area: 1 / 2 / 3 / 3;
+  align-self: end;
+}
+
+.w-fit-group.w-fit-group.is-headline .w-quota-row strong {
+  font-weight: 620;
+  line-height: var(--q-headline-line);
+  letter-spacing: -0.02em;
+}
+
+.w-fit-medium .w-attribution {
+  display: block;
+  margin-top: var(--q-edge);
+  font-size: var(--q-note);
+  line-height: var(--q-note-line);
+}
+
+.w-quota-client.w-fit-group {
+  padding-top: var(--q-pad);
+  padding-bottom: var(--q-pad);
+}
+
+/* 单个端块保持内容高度并整体居中，底色贴着内容。 */
+.w-quota-split:has(> :only-child) > .w-quota-client.w-fit-group {
+  justify-content: flex-start;
+}
+
+.w-quota-client.w-fit-group > header {
+  height: var(--q-title-line);
+  margin-bottom: var(--q-edge);
+  line-height: var(--q-title-line);
+}
+
+.w-quota-client.w-fit-group > header strong {
+  font-size: var(--q-title);
+  line-height: var(--q-title-line);
+}
+
+.w-quota-client.w-fit-group > header .w-quota-plan,
+.w-quota-client.w-fit-group > header .w-attribution {
+  font-size: var(--q-note);
+  line-height: var(--q-title-line);
+}
+
+.w-quota-client.w-fit-group .w-quota-signed-in {
+  height: calc(var(--q-note-line) + 4px);
+  margin-top: var(--q-edge);
+  box-sizing: border-box;
+}
+
+.w-quota-client.w-fit-group .w-quota-signed-in-text,
+.w-quota-client.w-fit-group .w-quota-signed-in-assoc {
+  font-size: var(--q-note);
+  line-height: var(--q-note-line);
 }
 
 .w-quota-none {

@@ -92,7 +92,7 @@ func TestClaudeIdentityDoesNotPublishForbiddenStrings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stored, err := encodePlanSources(result.Display.Plan)
+	stored, err := encodePlanSources(PlanSourceClaudeAuthStatus, result.Display.Plan)
 	if err != nil {
 		t.Fatal(err)
 	}

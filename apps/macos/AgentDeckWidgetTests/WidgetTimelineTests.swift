@@ -18,7 +18,7 @@ final class WidgetTimelineTests: XCTestCase {
 			let model = WidgetSurfaceModel(entry: entry, now: now)
 			for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
 				for client in snapshot.subscription.clients {
-					XCTAssertEqual(model.quotaPlan(client, family: family), family == .systemLarge && client.client == "codex" ? expected : nil)
+					XCTAssertEqual(model.quotaPlan(client, family: family)?.name, family == .systemLarge && (client.client == "codex" || plan is [String: Any]) ? expected : nil)
 				}
 			}
 		}
@@ -36,7 +36,11 @@ final class WidgetTimelineTests: XCTestCase {
 			let model = WidgetSurfaceModel(entry: entry, now: now)
 			for client in snapshot.subscription.clients {
 				let login = try XCTUnwrap(model.quotaLogin(client, family: .systemLarge))
-				let unconfirmed = client.client == "codex" && value as? String != "confirmed"
+				// claude-local-quota A13: Claude follows its own tri-state value;
+				// an absent, null or unknown (stored as null) value adds no suffix.
+				let unconfirmed = client.client == "codex"
+					? value as? String != "confirmed"
+					: value as? String == "unconfirmed"
 				XCTAssertEqual(login.associationUnconfirmed, unconfirmed)
 			}
 		}
@@ -75,7 +79,7 @@ final class WidgetTimelineTests: XCTestCase {
 				var expected: Set<Int> = [0]
 				if family == .systemLarge {
 					expected.insert(30)
-					if seconds > 0 && seconds < 180 { expected.insert(seconds) }
+					if seconds > 0 { expected.insert(seconds) }
 				}
 				XCTAssertEqual(entries.map { Int($0.date.timeIntervalSince(now)) }, expected.sorted())
 				for entry in entries {
@@ -347,10 +351,39 @@ final class WidgetTimelineTests: XCTestCase {
 			)
 		}
 		XCTAssertEqual(
-			quotaWindowName(try window(label: "GPT-5.3-Codex-Spark", minutes: 300)),
-			"GPT-5.3-Codex-Spark · " + WidgetCopy.text("5h window")
+			quotaWindowName(try window(label: "GPT-5.3-Codex-Spark", minutes: 300), among: []),
+			"GPT-5.3-Codex-Spark · " + String(format: WidgetCopy.text(QuotaWindowSpan.hoursKey), Int64(5))
 		)
-		XCTAssertEqual(quotaWindowName(try window(label: nil, minutes: 300)), WidgetCopy.text("5h window"))
+		for (language, spans) in [
+			("en", [(300, "5h window"), (10080, "7d window"), (1440, "1d window"), (43200, "30d window"), (720, "12h window"), (90, "2h window")]),
+			("zh-Hans", [(300, "5 小时窗"), (10080, "7 天窗"), (1440, "1 天窗"), (43200, "30 天窗"), (720, "12 小时窗"), (90, "2 小时窗")]),
+		] {
+			let bundle = try XCTUnwrap(Bundle(path: XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: language, ofType: "lproj"))))
+			for (minutes, span) in spans {
+				XCTAssertEqual(quotaWindowName(try window(label: nil, minutes: minutes), among: [], bundle: bundle), span)
+			}
+		}
+	}
+
+	func testNonPositiveWindowMinutesReadAsAMissingSpan() throws {
+		let bundle = try XCTUnwrap(Bundle(path: XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: "en", ofType: "lproj"))))
+		for minutes in [0, -1, -60, -1440, nil] as [Int?] {
+			for (label, name) in [(nil, "Quota window"), ("Fable", "Fable · Quota window")] as [(String?, String)] {
+				let window = try JSONDecoder().decode(DesktopSubscriptionWindowV1.self, from: JSONSerialization.data(withJSONObject: [
+					"key": "w", "label": label as Any, "window_minutes": minutes as Any, "used_percent": 5] as [String: Any]))
+				XCTAssertEqual(quotaWindowName(window, among: [window], bundle: bundle), name, "\(String(describing: minutes))")
+			}
+		}
+	}
+
+	func testQuotaWindowNamesThatRoundAlikeStayApart() throws {
+		let bundle = try XCTUnwrap(Bundle(path: XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: "en", ofType: "lproj"))))
+		let windows = try [(nil, 90), (nil, 60), (nil, 120), ("Opus", 90), ("Fable", 120)].enumerated().map { index, sample in
+			try JSONDecoder().decode(DesktopSubscriptionWindowV1.self, from: JSONSerialization.data(withJSONObject: [
+				"key": "w\(index)", "label": sample.0 as String? as Any, "window_minutes": sample.1, "used_percent": 5] as [String: Any]))
+		}
+		XCTAssertEqual(windows.map { quotaWindowName($0, among: windows, bundle: bundle) },
+			["2h window · #1", "1h window", "2h window · #2", "Opus · 2h window", "Fable · 2h window"])
 	}
 
 	// Codex PR #5 fifth review, P2: the large widget's per-client rows

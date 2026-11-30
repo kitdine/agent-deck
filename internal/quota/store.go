@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -151,18 +152,19 @@ func writeQuotaWindow(ctx context.Context, tx quotaSQL, obs Observation, generat
 	if _, err := tx.ExecContext(ctx, `INSERT INTO quota_windows_v2(
 			client, account_id, window_key, source, observed_at, vendor_order,
 			window_minutes, window_minutes_reason, label, used_percent, resets_at,
-			observed_reset_at, prior_used_percent, prior_observed_at, context_generation, cycle_seq
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			observed_reset_at, prior_used_percent, prior_observed_at, context_generation, cycle_seq, account_evidence
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(client, account_id, window_key) DO UPDATE SET
 			source=excluded.source, observed_at=excluded.observed_at, vendor_order=excluded.vendor_order,
 			window_minutes=excluded.window_minutes, window_minutes_reason=excluded.window_minutes_reason,
 			label=excluded.label, used_percent=excluded.used_percent, resets_at=excluded.resets_at,
 			observed_reset_at=excluded.observed_reset_at,
 			prior_used_percent=excluded.prior_used_percent, prior_observed_at=excluded.prior_observed_at,
-            context_generation=excluded.context_generation, cycle_seq=excluded.cycle_seq`,
+			context_generation=excluded.context_generation, cycle_seq=excluded.cycle_seq,
+			account_evidence=excluded.account_evidence`,
 		string(obs.Client), digest, obs.WindowKey, string(obs.Source), obs.ObservedAt.Format(timeLayout), obs.VendorOrder,
 		obs.WindowMinutes, string(obs.WindowMinutesReason), obs.Label, obs.UsedPercent, obs.ResetsAt.Format(timeLayout),
-		stickyText, priorUsedPercent, priorObservedAt, generation, seq,
+		stickyText, priorUsedPercent, priorObservedAt, generation, seq, obs.AccountEvidence,
 	); err != nil {
 		return false, false, time.Time{}, err
 	}
@@ -311,9 +313,13 @@ func (r *SnapshotReader) Windows(ctx context.Context, client Client) ([]Window, 
 	if r.version.Schema >= identitySchemaVersion {
 		table = "quota_windows_v2"
 	}
+	evidence := "0"
+	if r.version.Schema >= store.ClaudeLocalQuotaSchemaVersion {
+		evidence = "account_evidence"
+	}
 	rows, err := r.tx.QueryContext(ctx, `SELECT window_key, source, observed_at, vendor_order, window_minutes,
-			window_minutes_reason, label, used_percent, resets_at, observed_reset_at
-		FROM `+table+` WHERE client = ? ORDER BY vendor_order`, string(client))
+			window_minutes_reason, label, used_percent, resets_at, observed_reset_at, `+evidence+`
+		FROM `+table+` WHERE client = ? ORDER BY vendor_order, window_key`, string(client))
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +330,7 @@ func (r *SnapshotReader) Windows(ctx context.Context, client Client) ([]Window, 
 		var w Window
 		var source, observedAtText, minutesReason, resetsAtText, observedResetAtText string
 		if err := rows.Scan(&w.WindowKey, &source, &observedAtText, &w.VendorOrder, &w.WindowMinutes, &minutesReason,
-			&w.Label, &w.UsedPercent, &resetsAtText, &observedResetAtText); err != nil {
+			&w.Label, &w.UsedPercent, &resetsAtText, &observedResetAtText, &w.AccountEvidence); err != nil {
 			return nil, err
 		}
 		w.Source = Source(source)
@@ -365,6 +371,11 @@ func (s *Store) PruneWindows(ctx context.Context, client Client, accountID strin
 	if allowed, err := legacyQuotaWriteAllowed(ctx, tx, client); !allowed || err != nil {
 		return err
 	}
+	if client == ClientClaude {
+		if err := retainPrunedResets(ctx, tx, func(key string) bool { return !slices.Contains(keep, key) }); err != nil {
+			return err
+		}
+	}
 	if err := pruneWindows(ctx, tx, client, accountID, keep); err != nil {
 		return err
 	}
@@ -387,6 +398,53 @@ func pruneWindows(ctx context.Context, tx quotaSQL, client Client, accountID str
 		strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",") + `)`
 	_, err := tx.ExecContext(ctx, query, args...)
 	return err
+}
+
+// Only a successful model listing can remove omitted Claude model windows.
+// Compare parsed times: RFC3339Nano text can have both offsets and varying precision.
+func pruneClaudeModelWindows(ctx context.Context, q quotaSQL, observedAt time.Time, keys []string) error {
+	keep := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		keep[key] = true
+	}
+	rows, err := q.QueryContext(ctx, `SELECT window_key, observed_at FROM quota_windows_v2
+		WHERE client='claude' AND account_id='' AND window_key GLOB ?`, claudeModelPrefix+"?*")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var remove []string
+	for rows.Next() {
+		var key, at string
+		if err := rows.Scan(&key, &at); err != nil {
+			return err
+		}
+		if keep[key] {
+			continue
+		}
+		storedAt, err := time.Parse(timeLayout, at)
+		if err != nil {
+			return err
+		}
+		if !storedAt.After(observedAt) {
+			remove = append(remove, key)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(remove) != 0 {
+		if err := retainPrunedResets(ctx, q, func(key string) bool { return slices.Contains(remove, key) }); err != nil {
+			return err
+		}
+	}
+	for _, key := range remove {
+		if _, err := q.ExecContext(ctx, `DELETE FROM quota_windows_v2
+			WHERE client='claude' AND account_id='' AND window_key=?`, key); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PutEnvelope persists the client-level half of Envelope that Window rows do
@@ -571,6 +629,7 @@ func (r *SnapshotReader) Usage(ctx context.Context, client Client) (usage UsageR
 	table := "quota_envelopes"
 	backoff, failureOrder := "''", "''"
 	extras := "0,0,0,'','','open_initial',-1,'',0,''"
+	schedule := "'',0,0"
 	if r.version.Schema >= 28 {
 		backoff = "backoff_until"
 	}
@@ -581,14 +640,18 @@ func (r *SnapshotReader) Usage(ctx context.Context, client Client) (usage UsageR
 		table = "quota_envelopes_v2"
 		extras = "plan_unsafe,cycle_seq,context_generation,invalidated_at,invalidated_reason,capture_gate,confirmed_generation,capture_open_boot,capture_open_mono,failure_detail"
 	}
+	if r.version.Schema >= store.ClaudeLocalQuotaSchemaVersion {
+		schedule = "usage_attempted_at,usage_unchanged_runs,usage_interval_seconds"
+	}
 	row := r.tx.QueryRowContext(ctx, `SELECT account_id, applicable, applicable_reason, source, observed_at,
             plan, plan_reason, reset_allowance_reason,
             reset_total, reset_total_reason, reset_remaining, reset_has_remaining, reset_credits_json,
-            billing_balance, billing_has_balance, failure, failure_at,`+backoff+`,`+failureOrder+`,`+extras+
+            billing_balance, billing_has_balance, failure, failure_at,`+backoff+`,`+failureOrder+`,`+extras+`,`+schedule+
 		` FROM `+table+` WHERE client = ?`, string(client))
 	var rec EnvelopeRecord
 	var planUnsafe bool
 	var invalidatedAt string
+	var usageAttemptedAt string
 
 	rec.Client = client
 	var applicableInt, hasRemainingInt, hasBalanceInt int
@@ -598,11 +661,17 @@ func (r *SnapshotReader) Usage(ctx context.Context, client Client) (usage UsageR
 		&rec.ResetAllowance.Total, &totalReason, &rec.ResetAllowance.Remaining, &hasRemainingInt, &creditsJSON,
 		&rec.Billing.Balance, &hasBalanceInt, &failure, &failureAtText, &backoffUntilText, &failureObservedAtText, &planUnsafe, &usage.Seq, &usage.Claude.Generation,
 		&invalidatedAt, &usage.Claude.Invalidation, &usage.Claude.Gate, &usage.Claude.ConfirmedGeneration,
-		&usage.Claude.OpenedAt.Boot, &usage.Claude.OpenedAt.Mono, &usage.Detail); {
+		&usage.Claude.OpenedAt.Boot, &usage.Claude.OpenedAt.Mono, &usage.Detail,
+		&usageAttemptedAt, &usage.claudeSchedule.UnchangedRuns, &usage.claudeSchedule.IntervalSeconds); {
 	case scanErr == sql.ErrNoRows:
 		return UsageRecord{}, false, nil
 	case scanErr != nil:
 		return UsageRecord{}, false, scanErr
+	}
+	if usageAttemptedAt != "" {
+		if usage.claudeSchedule.AttemptedAt, err = time.Parse(timeLayout, usageAttemptedAt); err != nil {
+			return UsageRecord{}, false, err
+		}
 	}
 
 	rec.Applicable = applicableInt != 0

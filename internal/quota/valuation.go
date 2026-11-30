@@ -67,9 +67,12 @@ type SampleWindow struct {
 
 // ValuationEndpoint is one successful explicit probe. AccountDigest contains
 // only the comparable local digest. An empty digest means it is unavailable.
+// ObservedAt is when a Claude cache endpoint was fetched, to the millisecond.
+// Other sources have none: their reading lies somewhere within the probe.
 type ValuationEndpoint struct {
 	ProbeStartedAt   time.Time
 	ProbeCompletedAt time.Time
+	ObservedAt       time.Time
 	Source           Source
 	AccountDigest    string
 	Windows          []SampleWindow
@@ -118,7 +121,8 @@ type ValuationInput struct {
 }
 
 // ObservationPeriod is the usable request interval. Its start is inclusive
-// and its end precedes every reading obtained by the finish probe.
+// and its end precedes every reading obtained by the finish probe. A fetched
+// endpoint bounds it by its observation time instead of the probe.
 type ObservationPeriod struct {
 	Start time.Time
 	End   time.Time
@@ -155,9 +159,10 @@ type WindowValuation struct {
 	KnownBasis []ValuationAmount `json:"-"`
 }
 
+// ValuationReading has no ObservedAt when the time of the reading is unknown.
 type ValuationReading struct {
 	UsedPercent float64   `json:"used_percent"`
-	ObservedAt  time.Time `json:"observed_at"`
+	ObservedAt  time.Time `json:"observed_at,omitzero"`
 	Source      Source    `json:"source"`
 }
 
@@ -193,10 +198,9 @@ func EvaluateValuation(input ValuationInput) ValuationResult {
 			result.Status = MeasurementComplete
 			result.FinishedAt = observedTime(input.After.ProbeCompletedAt)
 			if orderedProbes(input) {
-				result.Period = &ObservationPeriod{
-					Start: input.Before.ProbeCompletedAt.UTC(),
-					End:   input.After.ProbeStartedAt.UTC(),
-				}
+				_, start := input.Before.readingBounds()
+				end, _ := input.After.readingBounds()
+				result.Period = &ObservationPeriod{Start: start, End: end}
 				result.Coverage = measurementCoverage(input, *result.Period)
 			}
 		}
@@ -210,7 +214,11 @@ func EvaluateValuation(input ValuationInput) ValuationResult {
 			continue
 		}
 		for _, window := range endpoint.Windows {
-			pools[window.Pool] = struct{}{}
+			// Model windows overlap Claude's shared pool without competing
+			// with it for calls.
+			if !unvaluedModelWindow(input.Client, window.WindowKey) {
+				pools[window.Pool] = struct{}{}
+			}
 		}
 	}
 	for _, key := range keys {
@@ -277,9 +285,13 @@ func reading(endpoint *ValuationEndpoint, window *SampleWindow) *ValuationReadin
 	if source == "" {
 		source = endpoint.Source
 	}
+	var observedAt time.Time
+	if endpoint.fetched() || endpoint.Source != SourceClaudeLocalCache {
+		_, observedAt = endpoint.readingBounds()
+	}
 	return &ValuationReading{
 		UsedPercent: window.UsedPercent,
-		ObservedAt:  endpoint.ProbeCompletedAt.UTC(),
+		ObservedAt:  observedAt,
 		Source:      source,
 	}
 }
@@ -295,7 +307,53 @@ func orderedProbes(input ValuationInput) bool {
 		!after.ProbeStartedAt.IsZero() && !after.ProbeCompletedAt.IsZero() &&
 		!before.ProbeCompletedAt.UTC().Before(before.ProbeStartedAt.UTC()) &&
 		after.ProbeStartedAt.UTC().After(before.ProbeCompletedAt.UTC()) &&
-		!after.ProbeCompletedAt.UTC().Before(after.ProbeStartedAt.UTC())
+		!after.ProbeCompletedAt.UTC().Before(after.ProbeStartedAt.UTC()) &&
+		orderedReadings(before, after)
+}
+
+// fetched reports whether the endpoint knows the instant of its reading.
+func (e *ValuationEndpoint) fetched() bool {
+	return e.Source == SourceClaudeLocalCache && !e.ObservedAt.IsZero()
+}
+
+// readingBounds is the span that contains the endpoint's reading.
+func (e *ValuationEndpoint) readingBounds() (from, to time.Time) {
+	if e.fetched() {
+		return e.ObservedAt.UTC(), e.ObservedAt.UTC()
+	}
+	return e.ProbeStartedAt.UTC(), e.ProbeCompletedAt.UTC()
+}
+
+// fetchPrecision is the resolution of the cache's fetch time.
+const fetchPrecision = time.Millisecond
+
+// A cache endpoint needs its fetch time. A start fetched before its probe
+// predates the evidence collected about other usage, and no probe can return
+// a reading fetched after it ended.
+func orderedReadings(before, after *ValuationEndpoint) bool {
+	if before.fetched() && before.ObservedAt.Before(before.ProbeStartedAt) {
+		return false
+	}
+	for _, e := range []*ValuationEndpoint{before, after} {
+		if e.Source == SourceClaudeLocalCache && (!e.fetched() || e.ObservedAt.After(e.ProbeCompletedAt)) {
+			return false
+		}
+	}
+	_, start := before.readingBounds()
+	end, _ := after.readingBounds()
+	return start.Before(end)
+}
+
+// readingUncertain reports whether a call may lie on either side of the
+// reading: during the probe up to the reading, or at its recorded instant.
+func (e *ValuationEndpoint) readingUncertain(at time.Time) bool {
+	if !e.fetched() {
+		return !at.Before(e.ProbeStartedAt) && !at.After(e.ProbeCompletedAt)
+	}
+	if at.Before(e.ObservedAt) {
+		return !at.Before(e.ProbeStartedAt)
+	}
+	return at.Before(e.ObservedAt.Add(fetchPrecision))
 }
 
 func validSample(window *SampleWindow, endpoint *ValuationEndpoint) bool {
@@ -308,13 +366,21 @@ func validSample(window *SampleWindow, endpoint *ValuationEndpoint) bool {
 		return false
 	}
 	reset := resetAnchor(endpoint.Source, window.ResetsAt)
+	if endpoint.Source == SourceClaudeLocalCache {
+		reset = window.ResetsAt.UTC()
+	}
 	// Prose already reports the reset at minute precision. A finer-grained
 	// input does not establish the same parsed anchor.
 	if endpoint.Source == SourceClaudeProse && !window.ResetsAt.Equal(reset) {
 		return false
 	}
 	start := reset.Add(-time.Duration(window.WindowMinutes) * time.Minute)
-	return !endpoint.ProbeStartedAt.UTC().Before(start) && endpoint.ProbeCompletedAt.UTC().Before(reset)
+	from, to := endpoint.readingBounds()
+	if endpoint.fetched() {
+		// The reading may fall anywhere in its millisecond.
+		return !from.Before(start) && !to.Add(fetchPrecision).After(reset)
+	}
+	return !from.Before(start) && to.Before(reset)
 }
 
 func resetAnchor(source Source, instant time.Time) time.Time {
@@ -325,18 +391,36 @@ func resetAnchor(source Source, instant time.Time) time.Time {
 	return instant.UTC().Truncate(precision)
 }
 
+// Claude's cache reports one reset with varying precision and drift.
+func sameScheduledReset(input ValuationInput, pair valuationPair) bool {
+	before, after := pair.before.ResetsAt, pair.after.ResetsAt
+	if input.Before.Source == SourceClaudeLocalCache && input.After.Source == SourceClaudeLocalCache {
+		return after.Sub(before).Abs() <= alertInstanceTolerance
+	}
+	return resetAnchor(input.Before.Source, before).Equal(resetAnchor(input.After.Source, after))
+}
+
 func recordedReset(input ValuationInput, pair valuationPair) bool {
-	if !resetAnchor(input.Before.Source, pair.before.ResetsAt).Equal(resetAnchor(input.After.Source, pair.after.ResetsAt)) {
+	if !sameScheduledReset(input, pair) {
 		return true
 	}
+	from, _ := input.Before.readingBounds()
 	for _, window := range []*SampleWindow{pair.before, pair.after} {
 		at := window.ObservedResetAt.UTC()
-		if window.ResetObserved || (window.HasObservedResetAt &&
-			!at.Before(input.Before.ProbeStartedAt.UTC()) && !at.After(input.After.ProbeCompletedAt.UTC())) {
+		if window.ResetObserved || (window.HasObservedResetAt && !at.Before(from) && !input.After.precedes(at)) {
 			return true
 		}
 	}
 	return false
+}
+
+// precedes reports whether the endpoint's reading is certainly before at. A
+// fetch time is only a millisecond, so an equal one has no order.
+func (e *ValuationEndpoint) precedes(at time.Time) bool {
+	if e.fetched() {
+		return !at.Before(e.ObservedAt.Add(fetchPrecision))
+	}
+	return at.After(e.ProbeCompletedAt)
 }
 
 func evaluateWindow(input ValuationInput, status MeasurementStatus, period *ObservationPeriod, pair valuationPair, ambiguousPool bool, row *WindowValuation) ValuationReason {
@@ -359,25 +443,30 @@ func evaluateWindow(input ValuationInput, status MeasurementStatus, period *Obse
 	}
 
 	usage := windowUsage(input, *period, before.Pool, ambiguousPool)
+	// Both endpoints have the same source by now. Claude text never compares.
+	digestsCompare := input.Client == ClientCodex || input.Before.Source == SourceClaudeLocalCache
+	digestMissing := input.Before.AccountDigest == "" || input.After.AccountDigest == ""
 	endpointAccountChanged := input.Evidence.AccountChanged ||
-		(input.Client == ClientCodex && input.Before.AccountDigest != "" &&
-			input.After.AccountDigest != "" && input.Before.AccountDigest != input.After.AccountDigest)
-	accountMissing := input.Client == ClientCodex &&
-		(input.Before.AccountDigest == "" || input.After.AccountDigest == "")
+		(digestsCompare && !digestMissing && input.Before.AccountDigest != input.After.AccountDigest)
+	accountMissing := input.Client == ClientCodex && digestMissing
+	accountVerified := digestsCompare && !digestMissing && !endpointAccountChanged
+	modelWindow := unvaluedModelWindow(input.Client, before.WindowKey)
 	reset := recordedReset(input, pair)
 	delta := percentRat(after.UsedPercent)
 	delta.Sub(delta, percentRat(before.UsedPercent))
 	if !endpointAccountChanged && !accountMissing && !reset {
 		observed, _ := delta.Float64()
 		row.ObservedDeltaPP = &observed
-		if input.Client == ClientClaude {
+		if !accountVerified {
 			row.Assumptions = append(row.Assumptions, AssumeAccountUnverified)
 		}
 	}
 
-	row.KnownBasis = usage.knownAmounts()
+	if !modelWindow {
+		row.KnownBasis = usage.knownAmounts()
+	}
 	switch {
-	case usage.poolUnresolved:
+	case usage.poolUnresolved || modelWindow:
 		return ValuationPoolUnresolved
 	case endpointAccountChanged || usage.accountChanged:
 		return ValuationAccountChanged
@@ -402,7 +491,7 @@ func evaluateWindow(input ValuationInput, status MeasurementStatus, period *Obse
 		return reason
 	}
 	row.Estimate = estimate
-	if input.Client == ClientCodex {
+	if accountVerified {
 		row.Assumptions = append(row.Assumptions, AssumeSessionUsesSampledAccount)
 	}
 	row.Assumptions = append(row.Assumptions, AssumeAllChangeFromSelectedUsage, AssumeReportedUsageSettled)
@@ -417,7 +506,13 @@ func evaluateWindow(input ValuationInput, status MeasurementStatus, period *Obse
 
 func validMeasurementSource(client Client, source Source) bool {
 	return client == ClientCodex && source == SourceCodex ||
-		client == ClientClaude && source == SourceClaudeProse
+		client == ClientClaude && (source == SourceClaudeProse || source == SourceClaudeLocalCache)
+}
+
+// Local calls carry no per-model quota membership, so Claude's model windows
+// show their observed change without an amount.
+func unvaluedModelWindow(client Client, windowKey string) bool {
+	return client == ClientClaude && isClaudeModelWindow(windowKey)
 }
 
 func (period ObservationPeriod) contains(at time.Time) bool {
@@ -437,7 +532,7 @@ func measurementCoverage(input ValuationInput, period ObservationPeriod) Valuati
 			return CoverageUnknown
 		}
 		found = true
-		outside = outside || !period.contains(call.OccurredAt)
+		outside = outside || !input.ordersCall(period, call.OccurredAt)
 	}
 	if !found {
 		return CoverageUnknown

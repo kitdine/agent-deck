@@ -360,6 +360,7 @@ func (s Service) RefreshQuotaCycle(ctx context.Context, root *quota.RefreshCore,
 	outcome := s.refreshGates(ctx, root.Core(), home, settings.ProbeEnabled, settings.ProbeClients)
 	scheduler := quota.Scheduler{
 		Store: root.Store(), Interval: settings.ProbeInterval, MaxBackoff: maxBackoff, Now: s.now,
+		ClaudeHome: home,
 		ProbeCodex: s.QuotaProbeCodex, ProbeCodexCycle: s.QuotaProbeCodexCycle,
 		ProbeClaudeProse: s.QuotaProbeClaudeProse, ProbeClaudeIdentity: s.QuotaProbeClaudeIdentity,
 	}

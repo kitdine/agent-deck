@@ -522,10 +522,11 @@ func TestOriginMigrationFailureRollsBackAndSchemaAheadRefuses(t *testing.T) {
 	if version, err = migrated.SchemaVersion(ctx); err != nil || version != CurrentSchemaVersion {
 		t.Fatalf("migrated schema version=%d, want %d: %v", version, CurrentSchemaVersion, err)
 	}
-	var quotaSamples bool
-	if err := migrated.DB.QueryRowContext(ctx, `SELECT EXISTS(
-		SELECT 1 FROM sqlite_schema WHERE type='table' AND name='quota_session_samples')`).Scan(&quotaSamples); err != nil || !quotaSamples {
-		t.Fatalf("migrated quota samples table=%t: %v", quotaSamples, err)
+	var quotaSamples, accountEvidence bool
+	if err := migrated.DB.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='quota_session_samples'),
+		EXISTS(SELECT 1 FROM pragma_table_info('quota_windows_v2') WHERE name='account_evidence')`).Scan(&quotaSamples, &accountEvidence); err != nil || !quotaSamples || !accountEvidence {
+		t.Fatalf("migrated quota samples table=%t, account evidence column=%t: %v", quotaSamples, accountEvidence, err)
 	}
 	if _, err = migrated.DB.Exec(`UPDATE schema_metadata SET version=?`, CurrentSchemaVersion+1); err != nil {
 		t.Fatal(err)

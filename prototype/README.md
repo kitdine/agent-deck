@@ -73,11 +73,107 @@ URL 参数：`lang=zh|en`、`theme=dark|light`、
 `state=normal|empty|aged|partial|pending|unavailable|schema|schemaStacked`、
 `width=420|280`、`tab=usage|breakdown|attribution|sessions|quota`、
 `sessions=readable|unavailable`、`signal=activity|workflow|tooling`、
-`quota=normal|bothOfficial|codexPlus|prose|parseFailed|parseFailedMissingLine|parseFailedTimezone|stale|neverProbed|readingOff|identityUnconfirmed|identityConfirmed|identityUnknown|expiredMailbox|contextChanged|claudeApiKey|contextKeyReset|contextRecovered|signedOut|planConflict|longPlan`、
+`quota=normal|unifiedReal|bothOfficial|codexPlus|prose|parseFailed|parseFailedMissingLine|parseFailedTimezone|stale|neverProbed|readingOff|identityUnconfirmed|identityConfirmed|identityUnknown|expiredMailbox|contextChanged|claudeApiKey|contextKeyReset|contextRecovered|signedOut|planConflict|longPlan|claudeLocalConfirmed|claudeLocalUnconfirmed|claudeLocalContextChanged|claudeLocalRawPlan|claudeLocalManyModels|claudeLocalUsageFailedRetained`、
 `refresh=idle|refreshing|failed|storageFailed|wake|recovered|firstFailure`、
 `health=baseline|stateLive|scanLive|legacy|ownerUnknown|extensionStale|discoveryFailed|syncIncomplete|combined`、
 `widgetRefresh=fresh|aging|old|hostAbsent|unchanged|changed|missing|containerUnavailable|readFailed|unsupported|recovered`、
 `widgetClient=codex|claude`、`anchor=left|center|right`、`settings=1`。
+
+claude-local-quota 的六支额度标本：
+
+- `claudeLocalConfirmed`：Claude 卡带 5 小时、7 天与按模型（Fable）三个窗口，每个显示窗口都有同账号证据。
+- `claudeLocalUnconfirmed`：窗口与百分比相同，5 小时窗来自没有账号比较值的 StatusLine 捕获。菜单栏与小组件
+  与确认态的差别：没有标题胶囊，套餐在登录行；关联项为未确认；5 小时窗读取时间不同，其下显示自己的时间；
+  小组件的 `账号未确认`、large 的套餐与登录行后缀。
+- `claudeLocalContextChanged`：Claude 卡按 `contextChanged` 的样子失效，身份区域是新识别的登录且与额度未关联；
+  小组件三个尺寸与 `contextChanged` 的渲染相同，large 不生成 Claude 块。`contextChanged` 的窗口、失效文案与小组件状态不变（卡片按统一规则呈现）。
+- `claudeLocalRawPlan`：确认态加未收录的套餐组合；登录套餐行写出两个原值（窄宽度可换行），悬停说明与朗读同样列出。
+- `claudeLocalManyModels`：未确认态再加一个长名字的按模型周窗口，用来检验多行时的版式。
+- `claudeLocalUsageFailedRetained`：`/usage` 普通探测失败而此前的缓存窗口保留；归属仍按保留窗口计算，
+  菜单栏在窗口行之前多一行失败原因。小组件沿用原型既有规则，不为带失败的端生成块。
+
+### 额度小组件版式（medium 与 large）
+
+固定尺寸放下全部内容并居中，Codex 与 Claude 同一规则。算式在 `src/quotaLayout.js`（纯函数，
+`node --test src/quotaLayout.test.js`），原生照它实现。画法按 `ux/widget.md`「用户选定的画法」。设计重点是
+现实中的主要场景：Codex 只有 7 天窗、Codex Plus 的 5 小时窗与 7 天窗、Claude 的 2 个与 3 个窗口。更多窗口
+只保证完整不裁切。
+
+一个组自上而下是端块标题（large）、窗口行、归属短句（medium）、登录行（large）；整组垂直居中，同一端块的
+窗口行等距。组高目标是 medium 内容区的 93%、large 双块时端块内可用高的 96%（端块上下内边距 5，两块等分、
+间距 8）、单个端块 84%（内边距 12，底色贴着内容）。标题、短句、登录行与行的间距取行距的 0.7 倍，上限 26。
+
+**medium**（`solveQuotaLayout`）
+
+- 只有 1 个窗口：左侧窗口名与整句重置倒计时（如 `3h后重置`），右侧百分比 30–52，下方整宽进度条 5–8。
+  某段文字放不下时回到窗口行。
+- 其余是窗口行：名称与百分比 8.5–12。2 个窗口时条加到 7、行内间距到 8、行距到 22；3 个及以上进度条
+  2.5–4.5。两行布局（名称与进度条分行）在最小尺寸也放不下时改单行（名称、进度条、倒计时、百分比一行，
+  四列对齐，进度条至少 24）。
+
+**large**（`solveQuotaBlocks`）
+
+- 单独一个端块且只有 1 个窗口（例如 Claude 不可用、只剩 Codex 的 7 天窗）：与 medium 单窗口相同的大号
+  百分比画法，上限同为 52；端块底色贴着内容、整体居中。放不下时回到窗口行。
+- 其余单块与双块都是窗口行。名称 8.5–12，百分比比名称最多大 2（到 14），倒计时到 11。
+- 双块的两个端块字号与条粗相同：先各自求能用的最大字号，取较小者，再各自解行距（上限 28）。
+- 进度条 2.5–5；只有每个端块都不超过 2 行且有余量时加粗到 7.5。行内间距有余量时放大到 6，与条是否
+  加粗无关。
+- 登录行取全部端块都放得下的最大字号（8.5–10），不因此压小窗口行；超长套餐名、邮箱或额度名按原规则省略。
+
+单行最小尺寸也放不下时才省略：通用窗口在前，再按已用比例从高到低（`src/quotaRows.js`）。原型画布上的
+临界行数：medium 带归属短句 6、不带 7；large 双块每块 7；单个端块 18。
+
+**颜色**（三个尺寸相同）：
+
+- 进度条：低于 75% 用 `--model-a`（蓝），75% 起 `--model-b`（紫），90% 起 `--warn`。
+- 百分比数字：正文色 `--text`，75% 起 `--quota-digit-high`，90% 起 `--quota-digit-warn`。只有数字上色，窗口名
+  与倒计时不变。深色外观下两个数字颜色就是 `--model-b` 与 `--warn`；浅色外观下紫色数字加深为 `#8248b8`
+  （进度条仍是 `--model-b`），告警色本身够深。原型实测对比度：浅色紫 4.92–5.89、告警 6.06–7.25；深色紫
+  5.67–5.78、告警 7.04–7.17；正文色两种外观都在 15 以上。
+
+版式标本用小组件页的附加参数生成，不带它们时载荷原样：`claudeRows=N`、`codexRows=N`（1 为 7 天窗，
+2 为 Plus 的 5 小时窗与 7 天窗，都没有专属额度名）、`solo=claude` 或 `solo=codex`。标本索引见
+[`specimens/claude-local-quota-widget-layout.md`](specimens/claude-local-quota-widget-layout.md)。
+
+`claudeLocal*` 各状态里的 Codex 只有一个 7 天窗。其他主题状态里仍有按额度命名的行，名称是中性占位
+`专属额度示例` / `Sample model limit`。
+
+CLI 页只有在 `quota=` 取前两个值时才出现 `quota` 页签，页内同时给出两态的 `agentdeck quota` 字符标本。
+`quota=` 取 `claudeLocalConfirmed`、`claudeLocalUnconfirmed`、`claudeLocalContextChanged` 时另有 `quota json`
+页签（`&cliTab=json` 直接打开，且压过其他查询参数），给出 `agentdeck --format json quota` 的 Claude 对象。
+`cliCase=fileIdentityChanged` 是只有 CLI 内存投影才有的情形：库里是账号 A，文件已换成账号 B 而内嵌缓存仍属
+A；该页同时给出文本与 JSON。
+`claudeLocalContextChanged` 的 JSON 页同样给出文本。菜单栏统一卡片（`ux/menubar.md` 第 2 节）：Codex 与
+Claude 卡片顺序、文案与样式完全一致，只允许数据不同。标题右侧只显示读取时间（过期时加 `· 已过期`，失效时
+为 `—`），来源名统一为 `Codex app-server`、`Claude 本地缓存`、`Claude /usage`、`Claude 状态栏`（en：`Codex
+app-server`、`Claude local cache`、`Claude /usage`、`Claude status line`）并置于悬停与无障碍名称中；窗口进度条
+下只在读取时间文字与标题不同时显示该窗口自己的读取时间（来源同样在悬停）。登录信息固定两行，第二行各项以
+` · ` 连接并按项折行，两端统一写 `组织` / `Organization`，关联文案统一为 `与额度同一账号` /
+`与额度的账号关联未确认`（en：`Same account as quota` / `Not confirmed as the quota account`），读取时间只在
+身份不是「已识别且当前」时出现；顶部不再单独显示 `无法确认账号归属`，只在没有可显示的关联项且
+`attribution_confirmed` 为 false 时位于第二行或卡片底部同一位置。`unifiedReal` 为两端均已确认的真实场景样例
+（Codex Pro 100 单 7 天窗 + 剩 3 次，Claude Max 5x 三窗 + 本地观察到重置）。CLI 值仍为 `claude_local_cache`，
+按模型窗口键 `seven_day_model:<slug>`，身份与套餐来源 `claude_local_config`，已失效与换号缓存滞后时 `failure`
+为 null、重置次数原因为 `not_reported`。
+菜单栏的 `claudeLocalContextChanged` 按原生门控呈现无窗口卡片；`contextChanged` 的窗口与失效文案不变，卡片按统一规则呈现。
+`quotaEdgeCases` 为额度侧来源冲突、原值不可安全显示的提示，以及两个同跨度长名称截断时的序号。
+
+`unifiedReal` 标本覆盖菜单栏 420 pt 的[浅色中文](specimens/claude-local-quota-real-popover-zh-light-420.png)、
+[深色中文](specimens/claude-local-quota-real-popover-zh-dark-420.png)、
+[浅色英文](specimens/claude-local-quota-real-popover-en-light-420.png)，280 pt 的
+[浅色中文](specimens/claude-local-quota-real-popover-zh-light-280.png)，以及
+[浅色中文大型小组件](specimens/claude-local-quota-real-widget-large-zh-light-286.png)。
+
+套餐的位置（`src/quotaPlan.js`，`node --test src/quotaPlan.test.js`；菜单栏与 large 小组件共用，两端同一
+规则）：额度侧有套餐时放标题胶囊；额度侧没有、卡片有窗口、身份为当前且关联已确认、身份侧是单个可显示的值时，同一位置
+显示身份侧套餐，身份区域不再重复它（菜单栏的悬停与朗读用身份侧的完整名与原值；小组件只有短名，截断时完整短名在朗读中，原型另有悬停）；其余情形没有胶囊，身份侧套餐留在
+身份区域。没有套餐时不画「套餐 · 不可用」行，只保留额度侧的来源冲突与原值不可安全显示两种提示。小组件只在
+large 端块标题显示套餐，放不下时截断套餐（尾部省略号），不改变版式。CLI 与 JSON 不变。
+
+官方重置次数：没有次数时（菜单栏没有 `remaining`，CLI 文本 `remaining` 与 `total` 都没有，对象为 null 也算），菜单栏卡片与 `agentdeck quota` 文本都没有这一行（不留标签、原因、
+占位或分隔线），Codex 与 Claude、任何状态都一样；有值时照常显示。CLI JSON 仍带 `reset_allowance` 与
+`reset_allowance_reason`。本地观察到的重置不受影响。
 
 subscription-quota 新增两个**可见**的舞台开关，不要求评审者手写参数：
 

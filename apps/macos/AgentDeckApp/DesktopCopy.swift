@@ -613,21 +613,21 @@ enum DesktopCopy {
 	static let quotaNotRead = "Not read"
 	static let quotaNotApplicable = "Not applicable"
 	static let quotaUnavailable = "Unavailable"
-	static let quotaAttributionUnconfirmed = "Account attribution unconfirmed"
+	static let quotaAttributionUnconfirmed = "account attribution unconfirmed"
 	static let quotaNoWindows = "No quota window to show"
 	static let quotaPlan = "Plan"
 	static let quotaOfficialResets = "Official resets"
 	static let quotaShowCreditDetails = "Show reset credit details"
 	static let quotaLocallyObservedReset = "Locally observed reset"
 	static let quotaLeft = "%lld left"
-	static let quotaWindow5h = "5h window"
-	static let quotaWindow7d = "7d window"
-	// Codex PR #5 sixth review, P2: DesktopFormat.relative already returns a
-	// full localized phrase for a future instant ("in 2 hours", or the
-	// Chinese equivalent ending in 后) -- these templates must not add a
-	// second preposition ("Resets in in 2 hours").
-	static let quotaResetsIn = "Resets %@"
-	static let quotaObservedAt = "Read %@"
+	static let quotaWindowDays = QuotaWindowSpan.daysKey
+	static let quotaWindowHours = QuotaWindowSpan.hoursKey
+	// Takes DesktopFormat.quotaCountdown's bare span, never a relative phrase
+	// that carries its own preposition.
+	static let quotaResetsIn = "resets in %@"
+	static let quotaResetsNow = "resetting now"
+	static let quotaObservedAt = "read %@"
+	static let quotaJustRead = "just read"
 	static let quotaStale = "Stale"
 	static let quotaReasonNotReported = "This client does not report it"
 	static let quotaReasonNotOfficial = "Provider is not official; not probed"
@@ -636,15 +636,20 @@ enum DesktopCopy {
 	static let quotaReasonParseFailed = "Output shape not recognized"
 	static let quotaReasonNotConsented = "Status-line route not enabled"
 	static let quotaReasonProbeDisabled = "Quota reading is off"
-	static let quotaCreditGranted = "Granted %@"
-	static let quotaCreditExpires = "Expires %@"
+	static let quotaCreditGranted = "granted %@"
+	static let quotaCreditExpires = "expires in %@"
+	static let quotaCreditAvailable = switchReady
+	static let quotaCreditUsed = "Used"
+	static let quotaCreditExpired = "Expired"
 	// Codex PR #5 eighth review, P2: sourceLabel returned hard-coded English
 	// strings that Text renders verbatim (runtime values, not literals the
 	// catalog can resolve), leaving source captions unlocalized in the
 	// Chinese UI while every surrounding string was.
 	static let quotaSourceCodexAppServer = "Codex app-server"
 	static let quotaSourceClaudeStatusLine = "Claude status line"
-	static let quotaSourceClaudeUsageProse = "claude /usage"
+	static let quotaSourceClaudeUsageProse = "Claude /usage"
+	// claude-local-quota A15: the local cache source name (ux/menubar.md §4).
+	static let quotaSourceClaudeLocalCache = "Claude local cache"
 	// subscription-account-identity ux/menubar.md §5. Each key doubles as its
 	// en-US value; the catalog carries the reviewed zh-Hans wording.
 	static let quotaIdentityTitle = "Signed in"
@@ -654,11 +659,10 @@ enum DesktopCopy {
 	static let quotaIdentitySignedOut = "Not signed in to a subscription"
 	static let quotaIdentityNonSubscription = "Not a subscription sign-in"
 	static let quotaIdentityLastRead = "last read %@"
-	static let quotaIdentityWorkspace = "Workspace"
-	static let quotaIdentityOrganization = "Organization"
-	static let quotaIdentityPlanPrefix = "Sign-in plan"
-	static let quotaIdentityAssociationUnconfirmed = "Not confirmed as the account behind this quota"
-	static let quotaIdentityAssociationConfirmed = "Same account as this quota"
+	static let quotaIdentityOrganization = "Organization: %@"
+	static let quotaIdentityPlanPrefix = "Sign-in plan: %@"
+	static let quotaIdentityAssociationUnconfirmed = "Not confirmed as the quota account"
+	static let quotaIdentityAssociationConfirmed = "Same account as quota"
 	static let quotaIdentityReasonNeverProbed = "Identity not read yet"
 	static let quotaIdentityReasonProbeFailed = "Identity read failed"
 	static let quotaIdentityReasonParseFailed = "Identity output not recognized"
@@ -666,7 +670,8 @@ enum DesktopCopy {
 	static let quotaIdentityMaskedSpoken = "partly hidden"
 	static let quotaPlanDisplayConflict = "Plan sources disagree"
 	static let quotaPlanDisplayRaw = "raw value %@"
-	static let quotaReasonPlanNotReported = "not reported by quota source"
+	// claude-local-quota A3: an unmapped claude_local_config plan names both raw values.
+	static let quotaPlanDisplayRawList = "raw values %@"
 	static let quotaReasonPlanUnsafe = "plan value cannot be safely displayed"
 	static let quotaDiscarded = "Discarded"
 	static let quotaContextChanged = "Sign-in context changed; earlier quota discarded"
@@ -702,18 +707,18 @@ enum DesktopCopy {
 		quotaNotRead, quotaNotApplicable, quotaUnavailable,
 		quotaAttributionUnconfirmed, quotaNoWindows, quotaPlan, quotaOfficialResets,
 		quotaShowCreditDetails,
-		quotaLocallyObservedReset, quotaLeft, quotaWindow5h, quotaWindow7d,
-		quotaResetsIn, quotaObservedAt, quotaStale, quotaReasonNotReported, quotaReasonNotOfficial,
+		quotaLocallyObservedReset, quotaLeft, quotaWindowDays, quotaWindowHours,
+		quotaResetsIn, quotaResetsNow, quotaObservedAt, quotaJustRead, quotaStale, quotaReasonNotReported, quotaReasonNotOfficial,
 		quotaReasonNeverProbed, quotaReasonProbeFailed, quotaReasonParseFailed,
-		quotaReasonNotConsented, quotaReasonProbeDisabled, quotaCreditGranted, quotaCreditExpires,
-		quotaSourceCodexAppServer, quotaSourceClaudeStatusLine, quotaSourceClaudeUsageProse,
+		quotaReasonNotConsented, quotaReasonProbeDisabled, quotaCreditGranted, quotaCreditExpires, quotaCreditUsed, quotaCreditExpired,
+		quotaSourceCodexAppServer, quotaSourceClaudeStatusLine, quotaSourceClaudeUsageProse, quotaSourceClaudeLocalCache,
 		quotaIdentityTitle, quotaIdentityLastKnown, quotaIdentityPastStatus, quotaIdentityUnknown,
 		quotaIdentitySignedOut, quotaIdentityNonSubscription, quotaIdentityLastRead,
-		quotaIdentityWorkspace, quotaIdentityOrganization, quotaIdentityPlanPrefix,
+		quotaIdentityOrganization, quotaIdentityPlanPrefix,
 		quotaIdentityAssociationUnconfirmed, quotaIdentityAssociationConfirmed,
 		quotaIdentityReasonNeverProbed, quotaIdentityReasonProbeFailed, quotaIdentityReasonParseFailed,
 		quotaIdentityReasonIncomparable, quotaIdentityMaskedSpoken,
-		quotaPlanDisplayConflict, quotaPlanDisplayRaw, quotaReasonPlanNotReported, quotaReasonPlanUnsafe,
+		quotaPlanDisplayConflict, quotaPlanDisplayRaw, quotaPlanDisplayRawList, quotaReasonPlanUnsafe,
 		quotaDiscarded, quotaContextChanged, quotaContextSignedOut, quotaContextNonSubscription, quotaContextKeyReset,
 		quotaParseDetailMissingLine, quotaParseDetailShapeInvalid, quotaParseDetailTimezoneUnresolved,
 		panelUnavailableMark, sectionUnavailable,
@@ -1001,6 +1006,38 @@ enum DesktopFormat {
 	static func compactDay(_ value: String) -> String {
 		guard let date = timestamp(value) else { return value }
 		return date.formatted(.dateTime.month(.abbreviated).day().locale(DesktopLocale.current))
+	}
+
+	/// The bare span until a quota window resets, in the vendor's own compact
+	/// units (`6d18h`, `2h40m`, `22h`); `spoken` names the units instead.
+	/// Whole minutes, and whole hours past a day, always rounded down.
+	static func quotaCountdown(seconds: TimeInterval, spoken: Bool = false) -> String {
+		let minutes = max(0, Int(seconds / 60))
+		let hours = minutes / 60
+		if spoken {
+			return Duration.seconds(60 * (hours < 24 ? minutes : hours * 60)).formatted(
+				.units(allowed: [.days, .hours, .minutes], width: .wide).locale(DesktopLocale.current)
+			)
+		}
+		if minutes < 60 { return "\(minutes)m" }
+		if hours < 24 { return minutes % 60 == 0 ? "\(hours)h" : "\(hours)h\(minutes % 60)m" }
+		return hours % 24 == 0 ? "\(hours / 24)d" : "\(hours / 24)d\(hours % 24)h"
+	}
+
+	/// Time passed in minutes, hours or days, never weeks or months.
+	static func ago(_ value: String, now: Date) -> String {
+		guard let date = timestamp(value) else { return value }
+		let minutes = max(0, Int((now.timeIntervalSince(date) / 60).rounded()))
+		let formatter = RelativeDateTimeFormatter()
+		formatter.locale = DesktopLocale.current
+		formatter.dateTimeStyle = .named
+		let passed = switch minutes {
+		case 0: DateComponents(second: 0)
+		case ..<60: DateComponents(minute: -minutes)
+		case ..<1440: DateComponents(hour: -Int((Double(minutes) / 60).rounded()))
+		default: DateComponents(day: -Int((Double(minutes) / 1440).rounded()))
+		}
+		return formatter.localizedString(from: passed)
 	}
 
 	static func relative(_ value: String, now: Date = Date()) -> String {

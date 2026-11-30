@@ -1,0 +1,87 @@
+{
+  "plan_display": null,
+  "identity": {
+    "state": "identified",
+    "unknown_reason": null,
+    "freshness": "current",
+    "current_until": "2026-08-18T14:38:00Z",
+    "observed_at": "2026-08-18T14:28:00Z",
+    "attempted_at": "2026-08-18T14:28:00Z",
+    "failure": null,
+    "failure_at": null,
+    "source": "claude_local_config",
+    "email_masked": "c***e@example.test",
+    "organization_kind": "organization",
+    "organization_name": "Kitdine Labs",
+    "plan_display": {
+      "state": "known",
+      "name": "Claude Max 5x",
+      "short_name": "Max 5x",
+      "basis": "mapping",
+      "source": "claude_local_config",
+      "raw": [
+        {
+          "field": "organizationType",
+          "value": "claude_max"
+        },
+        {
+          "field": "organizationRateLimitTier",
+          "value": "default_claude_max_5x"
+        }
+      ],
+      "reason": null
+    },
+    "quota_association": "confirmed"
+  },
+  "failure_detail": null,
+  "quota_context": null,
+  "client": "claude",
+  "applicable": true,
+  "applicable_reason": null,
+  "source": "claude_local_cache",
+  "observed_at": "2026-08-18T14:28:30Z",
+  "stale": false,
+  "attribution_confirmed": true,
+  "plan": null,
+  "plan_reason": "not_reported",
+  "windows": [
+    {
+      "key": "five_hour",
+      "label": null,
+      "window_minutes": 300,
+      "window_minutes_reason": null,
+      "used_percent": 22,
+      "resets_at": "2026-08-18T17:50:00Z",
+      "resets_at_reason": null,
+      "observed_at": "2026-08-18T14:28:30Z",
+      "source": "claude_local_cache"
+    },
+    {
+      "key": "seven_day",
+      "label": null,
+      "window_minutes": 10080,
+      "window_minutes_reason": null,
+      "used_percent": 18,
+      "resets_at": "2026-08-24T19:30:00Z",
+      "resets_at_reason": null,
+      "observed_at": "2026-08-18T14:28:30Z",
+      "source": "claude_local_cache"
+    },
+    {
+      "key": "seven_day_model:fable",
+      "label": "Fable",
+      "window_minutes": 10080,
+      "window_minutes_reason": null,
+      "used_percent": 41,
+      "resets_at": "2026-08-24T19:30:00Z",
+      "resets_at_reason": null,
+      "observed_at": "2026-08-18T14:28:30Z",
+      "source": "claude_local_cache"
+    }
+  ],
+  "tightest_window_key": "seven_day_model:fable",
+  "reset_allowance": null,
+  "reset_allowance_reason": "not_reported",
+  "observed_reset_at": null,
+  "failure": null
+}

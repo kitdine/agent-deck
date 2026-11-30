@@ -10,7 +10,7 @@ import (
 
 const (
 	// RefreshTimeout is the total time budget for a quota refresh.
-	RefreshTimeout = 37 * time.Second
+	RefreshTimeout = 50 * time.Second
 
 	// Each scheduled write reserves one second for the transaction and one
 	// for rollback and restoring the connection before it can be reused.
@@ -18,10 +18,12 @@ const (
 	refreshGuardWait       = time.Second
 	refreshReconcileBudget = refreshGuardWait + 100*time.Millisecond
 	refreshProcessExit     = 500 * time.Millisecond
+	claudeLocalReadBudget  = 500 * time.Millisecond
 	refreshPreparation     = refreshWriteAndCleanup + refreshReconcileBudget
+	claudeUsageBudget      = DefaultClaudeProseTimeout + refreshProcessExit + claudeLocalReadBudget + refreshWriteAndCleanup
 	refreshProbes          = max(
 		DefaultCodexTimeout+codexIdentityTimeout+refreshProcessExit+refreshWriteAndCleanup,
-		DefaultClaudeAuthTimeout+DefaultClaudeProseTimeout+2*refreshProcessExit+refreshGuardWait+3*refreshWriteAndCleanup,
+		claudeLocalReadBudget+DefaultClaudeAuthTimeout+refreshProcessExit+refreshGuardWait+2*refreshWriteAndCleanup+claudeUsageBudget,
 	)
 
 	// RefreshReportBudget reserves alert pruning, its connection cleanup, and output.
@@ -60,7 +62,10 @@ func hasRefreshBudget(ctx context.Context, work time.Duration) bool {
 // RunRefresh owns both branches until they have settled. The caller retains
 // the same refresh lock and open core through subsequent alert evaluation.
 func (s Scheduler) RunRefresh(ctx context.Context, root *RefreshCore, lock *store.Lock, trigger Trigger, gates map[Client]Reason) (RefreshCycle, *QuotaDeliveryGuard, error) {
-	allowed := func(c Client) bool { r, ok := gates[c]; return ok && r == "" }
+	allowed := func(c Client) bool {
+		r, ok := gates[c]
+		return ok && r == "" && (trigger != TriggerLocalOnly || c == ClientClaude)
+	}
 	if !allowed(ClientClaude) && !allowed(ClientCodex) {
 		return RefreshCycle{}, nil, nil
 	}
@@ -180,6 +185,7 @@ type clientScheduleState struct {
 	identity IdentityRecord
 	usage    UsageRecord
 	hasUsage bool
+	windows  claudeWindowFacts
 }
 
 func (s Scheduler) scheduleState(ctx context.Context, client Client) (clientScheduleState, error) {
@@ -187,6 +193,9 @@ func (s Scheduler) scheduleState(ctx context.Context, client Client) (clientSche
 		v.identity, _, err = r.Identity(ctx, client)
 		if err == nil {
 			v.usage, v.hasUsage, err = r.Usage(ctx, client)
+		}
+		if err == nil && client == ClientClaude {
+			v.windows, err = readClaudeWindowFacts(ctx, r.tx)
 		}
 		return
 	})
@@ -214,35 +223,47 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 			gatePublished = true
 		}
 	}
+	var obs IdentityObservation
+	config, configErr := readClaudeLocalConfig(s.ClaudeHome)
+	if configErr == nil {
+		obs = config.identity(g.root, s.now())
+	}
+	local := obs.State == IdentityIdentified
 	idAllowed := !now.Before(i.BackoffUntil)
-	idDue := idAllowed && (trigger == TriggerManual || i.AttemptedAt.IsZero() || !now.Before(i.AttemptedAt.Add(s.Interval)))
-	usageDue := s.due(trigger, u.Envelope, state.hasUsage, now)
-	if !usageDue && !idDue {
+	// A local attempt did not spend the auth-status interval. Once it needs
+	// fallback, the subprocess resumes its usual cadence and failure backoff.
+	lastAttemptLocal := i.Source == PlanSourceClaudeLocalConfig && i.AttemptSeq == i.SuccessSeq
+	fallbackDue := trigger != TriggerLocalOnly && !local && idAllowed && (lastAttemptLocal || trigger == TriggerManual ||
+		i.AttemptedAt.IsZero() || !now.Before(i.AttemptedAt.Add(s.Interval)))
+	// A10 preserves the envelope-based schedule only for degraded reads.
+	usageDue := trigger != TriggerLocalOnly && !local && s.due(trigger, u.Envelope, state.hasUsage, now)
+	if !usageDue && !fallbackDue && !local {
 		return true, nil
 	}
 	blocked := u.Claude.Gate == CaptureBlocked && u.Claude.Generation != u.Claude.ConfirmedGeneration
-	if blocked && idAllowed {
-		idDue = true
-	}
+	fallbackDue = fallbackDue || (trigger != TriggerLocalOnly && !local && blocked && idAllowed)
 	// One executable resolution supplies both subprocesses, cwd and env.
 	// Injected probes are also paired; never fall through to a real binary
 	// when a caller has installed an isolated usage fixture.
 	var probe *ClaudeProbe
-	if s.ProbeClaudeProse == nil && s.ProbeClaudeIdentity == nil {
-		probe, _ = NewClaudeProbe()
-	}
-	var identity ClaudeIdentityResult
-	if idDue {
+	useRealProbe := s.ProbeClaudeProse == nil && s.ProbeClaudeIdentity == nil && s.runClaudeUsage == nil
+	if fallbackDue {
 		if !hasRefreshBudget(ctx, DefaultClaudeAuthTimeout+refreshProcessExit+refreshGuardWait+refreshWriteAndCleanup) {
 			return false, nil
 		}
-		obs := IdentityObservation{Failure: IdentityProbeFailed}
+		obs = IdentityObservation{Failure: IdentityProbeFailed}
 		switch {
 		case s.ProbeClaudeIdentity != nil:
 			obs = s.ProbeClaudeIdentity(ctx, g.root)
-		case probe != nil:
-			obs = probe.ProbeIdentity(ctx, g.root)
+		case useRealProbe:
+			probe, _ = NewClaudeProbe()
+			if probe != nil {
+				obs = probe.ProbeIdentity(ctx, g.root)
+			}
 		}
+	}
+	var identity ClaudeIdentityResult
+	if local || fallbackDue {
 		if !hasRefreshBudget(ctx, refreshGuardWait+refreshWriteAndCleanup) {
 			return false, nil
 		}
@@ -264,7 +285,60 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 	if err != nil {
 		return false, nil
 	}
-	if identity.Invalidation != "" {
+	var windows claudeLocalWindows
+	if local {
+		windows = config.localWindows(obs.claude)
+		cadence := u.claudeSchedule
+		crossedReset := state.windows.crossedReset(cadence.AttemptedAt, now)
+		if len(windows.windows) > 0 {
+			if !hasRefreshBudget(ctx, refreshWriteAndCleanup) {
+				return false, nil
+			}
+			out, err := s.Store.CommitClaudeLocal(ctx, c, current.Generation, windows, ClaudeLocalPassive, identity, ClaudeUsageSchedule{crossedReset: crossedReset})
+			if err != nil || out != WriteCommitted {
+				return false, nil
+			}
+			if !gatePublished && current.Gate == CaptureBlocked {
+				current, err = s.Store.CommittedClaudeContext(ctx, c)
+				if err != nil {
+					return false, nil
+				}
+				if stamp, ok := refreshBootStamp(); ok && current.Generation == current.ConfirmedGeneration {
+					if !hasRefreshBudget(ctx, refreshWriteAndCleanup) {
+						return false, nil
+					}
+					out, err := s.Store.PublishClaudeCaptureGate(ctx, c, current.Generation, stamp)
+					if err != nil || out != WriteCommitted {
+						return false, nil
+					}
+					gatePublished = true
+					current.Gate = CaptureOpen
+					current.OpenedAt = stamp
+				}
+			}
+		} else if crossedReset && identity.Invalidation == "" && (cadence.UnchangedRuns != 0 || cadence.IntervalSeconds != 0) {
+			// Retained windows (e.g. StatusLine) can reset even if the cache
+			// has no usable windows to carry the cadence update.
+			if !hasRefreshBudget(ctx, refreshWriteAndCleanup) {
+				return false, nil
+			}
+			if out, err := s.Store.resetClaudeScheduleForCycle(ctx, c, current.Generation); err != nil || out != WriteCommitted {
+				return false, nil
+			}
+		}
+	}
+	if trigger == TriggerLocalOnly {
+		return true, nil
+	}
+	latest, err := s.scheduleState(ctx, ClientClaude)
+	if err != nil {
+		return false, nil
+	}
+	if local {
+		// Confirmation here means this cycle wrote comparable subscription
+		// identity. Usage may still be needed to reopen a blocked capture gate.
+		usageDue = s.claudeUsageDue(trigger, identity.proof != nil, latest.usage, windows, latest.windows, now)
+	} else if identity.Invalidation != "" {
 		usageDue = true
 	} else if blocked && identity.proof != nil && (trigger == TriggerManual || !now.Before(u.Envelope.BackoffUntil)) {
 		usageDue = true
@@ -280,47 +354,83 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 	}
 	canPublishGate := !gatePublished && current.Gate != CaptureOpenInitial &&
 		(identity.proof != nil || current.ConfirmedGeneration == current.Generation)
-	usageBudget := DefaultClaudeProseTimeout + refreshProcessExit + refreshWriteAndCleanup
+	usageBudget := claudeUsageBudget
 	if canPublishGate {
 		usageBudget += refreshWriteAndCleanup
 	}
 	if !hasRefreshBudget(ctx, usageBudget) {
 		return false, nil
 	}
+	if useRealProbe && !fallbackDue {
+		probe, _ = NewClaudeProbe()
+	}
 	var usage ClaudeProseResult
+	var output string
+	attemptedAt := s.now()
 	switch {
+	case s.runClaudeUsage != nil:
+		output, err = s.runClaudeUsage(ctx, DefaultClaudeProseTimeout)
 	case s.ProbeClaudeProse != nil:
 		usage, err = s.probeClaudeProse(ctx, now)
 	case probe != nil:
-		usage, err = probe.ProbeUsage(ctx, now)
+		output, err = probe.runUsage(ctx, DefaultClaudeProseTimeout)
 	default:
 		err = &ClaudeFailureError{Kind: ClaudeFailureSpawn}
+	}
+	after, readErr := rereadClaudeLocalConfig(s.ClaudeHome)
+	var updated claudeLocalWindows
+	var parseFailure *ClaudeFailureError
+	ranUsage := err == nil || (errors.As(err, &parseFailure) && parseFailure.Kind == ClaudeFailureParse)
+	if ranUsage && readErr == nil && after.usage != nil {
+		fetchedAt := time.UnixMilli(after.usage.FetchedAtMS)
+		advanced := !fetchedAt.Before(attemptedAt)
+		if len(windows.windows) > 0 {
+			advanced = fetchedAt.After(windows.windows[0].ObservedAt)
+		}
+		if advanced {
+			updated = after.localWindows(after.identity(g.root, s.now()).claude)
+		}
+	}
+	if ranUsage && len(updated.windows) == 0 && s.ProbeClaudeProse == nil {
+		usage, err = parseClaudeUsage(output, now)
 	}
 	if !hasRefreshBudget(ctx, refreshWriteAndCleanup) {
 		return false, nil
 	}
-	if err != nil || len(usage.Windows) == 0 {
+	prior := latest.usage.claudeSchedule
+	crossedReset := latest.windows.crossedReset(prior.AttemptedAt, s.now())
+	success := len(updated.windows) != 0 || (err == nil && len(usage.Windows) != 0)
+	schedule := &claudeScheduleUpdate{
+		atAttempt: latest.windows,
+		prior:     prior,
+		next: func(changed bool) ClaudeUsageSchedule {
+			return prior.next(s.Interval, attemptedAt, crossedReset || changed, success)
+		},
+	}
+	if !success {
 		at := s.now()
 		f := UsageFailure{
 			Trigger: trigger, Reason: claudeFailureReason(err), FailureObservedAt: at,
 			authenticationFailed: probeAuthenticationFailed(err),
+			claudeSchedule:       schedule,
 		}
 		var parse *ProseParseError
 		if errors.As(err, &parse) {
 			f.Detail = parse.Detail
 		}
 		if trigger == TriggerBackground {
-			prior := u.Envelope
-			if identity.Invalidation != "" {
-				prior = EnvelopeRecord{}
-			}
 			f.FailureAt = at
-			f.BackoffUntil = at.Add(s.nextBackoff(prior, state.hasUsage))
+			f.BackoffUntil = at.Add(s.nextBackoff(latest.usage.Envelope, latest.hasUsage))
 		}
 		out, err := s.Store.CommitClaudeUsageFailure(ctx, c, current.Generation, f)
 		return err == nil && out == WriteCommitted, nil
 	}
-	out, err := s.Store.CommitClaudeUsage(ctx, c, current.Generation, usage, identity)
+	var out WriteOutcome
+	if len(updated.windows) != 0 {
+		out, err = s.Store.CommitClaudeLocal(ctx, c, current.Generation, updated, ClaudeLocalUsageSuccess, identity, ClaudeUsageSchedule{update: schedule})
+	} else {
+		out, err = s.Store.commitClaudeUsage(ctx, c, current.Generation, usage, identity, schedule)
+	}
 	if err != nil || out != WriteCommitted {
 		return false, nil
 	}

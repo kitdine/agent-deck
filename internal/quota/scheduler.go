@@ -20,6 +20,8 @@ const (
 	// but not the reading switch, the provider gate, or an active backoff —
 	// C9 names only the interval as something a manual refresh overrides.
 	TriggerManual
+	// TriggerLocalOnly consumes Claude's local config without running probes.
+	TriggerLocalOnly
 )
 
 // Scheduler runs the two poll-based probes — Codex's JSON-RPC route and
@@ -43,6 +45,9 @@ type Scheduler struct {
 	MaxBackoff time.Duration
 	// Now defaults to time.Now when nil; tests inject a controlled clock.
 	Now func() time.Time
+	// ClaudeHome is the caller's home for local identity. An empty value
+	// disables the file source without consulting the process's home.
+	ClaudeHome string
 	// ProbeCodex and ProbeClaudeProse default to this package's own
 	// ProbeCodex and ProbeClaudeProse. They exist as fields — rather than
 	// requiring a caller to override this package's unexported
@@ -54,6 +59,7 @@ type Scheduler struct {
 	ProbeCodexCycle     func(ctx context.Context, observedAt time.Time, identityDue, usageDue bool) CodexCycleResult
 	ProbeClaudeIdentity func(context.Context, string) IdentityObservation
 	ProbeClaudeProse    func(ctx context.Context, observedAt time.Time, timeout time.Duration) (ClaudeProseResult, error)
+	runClaudeUsage      func(context.Context, time.Duration) (string, error)
 }
 
 func (s Scheduler) probeCodex(ctx context.Context, observedAt time.Time) (CodexResult, error) {
@@ -112,7 +118,7 @@ func probeAuthenticationFailed(err error) bool {
 // or from persisting a probe's result, is swallowed rather than returned,
 // because a snapshot refresh must never fail on quota's account.
 func (s Scheduler) Run(ctx context.Context, client Client, trigger Trigger, allowed bool) {
-	if !allowed {
+	if !allowed || trigger == TriggerLocalOnly {
 		return
 	}
 	rec, hasRecord, err := s.Store.Envelope(ctx, client)
@@ -259,7 +265,7 @@ func (s Scheduler) runClaudeProse(ctx context.Context, observedAt time.Time, rec
 	}
 	// See runCodex's matching comment: PruneWindows is a separate
 	// persistence step Record's own check does not cover.
-	if err := s.Store.PruneWindows(ctx, ClientClaude, "", observedWindowKeys(result.Windows)); err != nil {
+	if err := s.Store.PruneWindows(ctx, ClientClaude, "", result.reportedWindowKeys()); err != nil {
 		s.recordFailure(ctx, ClientClaude, ReasonProbeFailed, observedAt, rec, hasRecord, trigger, false)
 		return
 	}

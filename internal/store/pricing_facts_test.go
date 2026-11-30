@@ -57,8 +57,9 @@ CREATE TABLE usage_request_facts(failure_fixture INTEGER);`)
 		`SELECT count(*) FROM model_prices WHERE catalog_version='legacy' AND prices_json='{"input":"1"}'`,
 		`SELECT count(*) FROM usage_events WHERE event_key='legacy' AND input_tokens=10 AND output_tokens=3`,
 		`SELECT count(*) FROM usage_derived_partitions WHERE day='2026-11-18' AND dirty=1 AND revision=active_revision+1 AND payload='legacy'`,
-		`SELECT count(*) FROM quota_identities WHERE client='codex' AND attempt_cycle_seq=4`,
-		`SELECT count(*) FROM quota_envelopes_v2 WHERE client='codex' AND cycle_seq=4 AND plan='prolite'`,
+		`SELECT count(*) FROM quota_identities WHERE client='codex' AND attempt_cycle_seq=4 AND identity_source=''`,
+		`SELECT count(*) FROM quota_envelopes_v2 WHERE client='codex' AND cycle_seq=4 AND plan='prolite'
+			AND usage_attempted_at='' AND usage_unchanged_runs=0 AND usage_interval_seconds=0`,
 		`SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='quota_session_samples'`,
 	} {
 		if n := ownershipCount(t, upgraded.DB, query); n != 1 {

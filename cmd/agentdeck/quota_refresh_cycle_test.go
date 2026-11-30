@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,6 +17,95 @@ import (
 	"github.com/kitdine/agent-deck/internal/store"
 	"golang.org/x/sys/unix"
 )
+
+func TestDesktopQuotaRefreshLocalOnlyNeverProbes(t *testing.T) {
+	home := t.TempDir()
+	withTestHome(t, home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	if err := os.Unsetenv("CLAUDE_CONFIG_DIR"); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(home, "state")
+	seedQuotaState(t, state, func(s *quota.Settings) {
+		s.ProbeEnabled = true
+		s.ProbeClients = []quota.Client{quota.ClientClaude, quota.ClientCodex}
+	}, "claude", "codex")
+	probes := 0
+	prior := quotaRefreshService
+	t.Cleanup(func() { quotaRefreshService = prior })
+	quotaRefreshService = func(root, home string) desktop.Service {
+		return desktop.Service{
+			QuotaProbeClaudeIdentity: func(context.Context, string) quota.IdentityObservation {
+				probes++
+				return quota.IdentityObservation{State: quota.IdentitySignedOut}
+			},
+			QuotaProbeClaudeProse: func(context.Context, time.Time, time.Duration) (quota.ClaudeProseResult, error) {
+				probes++
+				return quota.ClaudeProseResult{}, nil
+			},
+			QuotaProbeCodexCycle: func(context.Context, time.Time, bool, bool) quota.CodexCycleResult {
+				probes++
+				return quota.CodexCycleResult{}
+			},
+		}
+	}
+	args := []string{"--state-dir", state, "--format", "json", "desktop", "quota-refresh", "--local-only"}
+	var input *inputError
+	if err := run(append(args, "--manual"), bytes.NewReader(nil), &bytes.Buffer{}); !errors.As(err, &input) {
+		t.Fatalf("incompatible modes: %v", err)
+	}
+	// First exercise an absent file, where lifting the local-only restriction
+	// would invoke fallback auth, usage, and Codex.
+	runJSON(t, args...)
+	now := time.Now().Add(-time.Hour).UnixMilli() // an active refresh would probe
+	data := fmt.Sprintf(`{"oauthAccount":{"accountUuid":"fixture","emailAddress":"local@example.test","organizationUuid":"org"},`+
+		`"cachedUsageUtilization":{"accountUuid":"fixture","fetchedAtMs":%d,"utilization":{"five_hour":{"utilization":43}}}}`, now)
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runJSON(t, args...)
+	core, err := store.Open(context.Background(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	windows, err := quota.NewStore(core.DB).Windows(context.Background(), quota.ClientClaude)
+	if probes != 0 || err != nil || len(windows) != 1 || windows[0].UsedPercent != 43 {
+		t.Fatalf("local-only: probes=%d windows=%+v err=%v", probes, windows, err)
+	}
+}
+
+func TestDesktopQuotaRefreshManualStillRequiresClaudeGates(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		enabled, selected bool
+		official          []string
+		want              quota.Reason
+	}{
+		{name: "reading off", selected: true, official: []string{"claude"}, want: quota.ReasonProbeDisabled},
+		{name: "client excluded", enabled: true, official: []string{"claude"}, want: quota.ReasonProbeDisabled},
+		{name: "provider not established as official", enabled: true, selected: true, want: quota.ReasonNotOfficial},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			withTestHome(t, home)
+			state := filepath.Join(home, "state")
+			seedQuotaState(t, state, func(s *quota.Settings) {
+				s.ProbeEnabled = tc.enabled
+				s.ProbeClients = []quota.Client{quota.ClientCodex}
+				if tc.selected {
+					s.ProbeClients = []quota.Client{quota.ClientClaude}
+				}
+			}, tc.official...)
+			fake := withFakeQuotaRefresh(t, 50)
+			result := runJSON(t, "--state-dir", state, "--format", "json", "desktop", "quota-refresh", "--manual")
+			gates, _ := result["gate_reasons"].(map[string]any)
+			if gates["claude"] != string(tc.want) || fake.claudeCalls != 0 {
+				t.Fatalf("manual bypassed gate: reason=%v calls=%d", gates["claude"], fake.claudeCalls)
+			}
+		})
+	}
+}
 
 func TestDesktopQuotaRefreshGuardedClaudeCycle(t *testing.T) {
 	ctx := context.Background()
@@ -42,7 +133,7 @@ func TestDesktopQuotaRefreshGuardedClaudeCycle(t *testing.T) {
 					t.Fatal("identity root mismatch")
 				}
 				d, ok := ctx.Deadline()
-				if !ok || time.Until(d) > 37*time.Second {
+				if !ok || time.Until(d) > quota.RefreshTimeout {
 					t.Fatal("no helper deadline")
 				}
 				l, err := store.AcquireQuotaRefreshLock(ctx, path, 0)

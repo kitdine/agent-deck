@@ -623,7 +623,7 @@ public struct EmbeddedHelperRunner: Sendable {
 	public static let minimumRecentLimit = 1
 	public static let maximumRecentLimit = 20
 	public static let defaultTimeout: Duration = .seconds(30)
-	public static let quotaRefreshTimeout: Duration = .seconds(40)
+	public static let quotaRefreshTimeout: Duration = .seconds(55)
 	public static let indexRefreshTimeout: Duration = .seconds(120)
 	public static let maximumStreamLineBytes = 96 * 1024
 	public static let maximumStreamLines = 2_048
@@ -1940,12 +1940,18 @@ public protocol DesktopQuotaRefreshing: Sendable {
 	/// records none of them as sent (architecture.md C10): the app posts them
 	/// and acknowledges only the ones the notification service accepted.
 	func refreshQuota(manual: Bool) async -> [DesktopQuotaAlertV1]
+	func refreshLocalQuota() async -> [DesktopQuotaAlertV1]
 	func acknowledgeQuotaAlerts(ids: [String]) async
 	/// Reads the current subscription section without probing anything --
 	/// the same read-only, no-network `agentdeck quota` (C12) a quota-only
 	/// refresh reuses to publish fresh figures without paying for the full
 	/// desktop snapshot's session/usage scan.
 	func fetchSubscription() async -> DesktopSubscriptionSnapshotV1?
+}
+
+public extension DesktopQuotaRefreshing {
+	// A transport without local-only support must never substitute a probe.
+	func refreshLocalQuota() async -> [DesktopQuotaAlertV1] { [] }
 }
 
 /// Posts due quota alerts under the app's own identity and returns the ids the
@@ -1957,9 +1963,17 @@ public protocol QuotaAlertDelivering: Sendable {
 
 extension EmbeddedHelperRunner: DesktopQuotaRefreshing {
 	public func refreshQuota(manual: Bool) async -> [DesktopQuotaAlertV1] {
-		var arguments = ["desktop", "quota-refresh"]
-		if manual { arguments.append("--manual") }
-		let outcome: DesktopQuotaTransportOutcome<DesktopQuotaRefreshResultV1> = await runQuotaCommand(arguments, requestTimeout: Self.quotaRefreshTimeout)
+		await refreshQuota(flags: manual ? ["--manual"] : [])
+	}
+
+	public func refreshLocalQuota() async -> [DesktopQuotaAlertV1] {
+		await refreshQuota(flags: ["--local-only"])
+	}
+
+	private func refreshQuota(flags: [String]) async -> [DesktopQuotaAlertV1] {
+		let outcome: DesktopQuotaTransportOutcome<DesktopQuotaRefreshResultV1> = await runQuotaCommand(
+			["desktop", "quota-refresh"] + flags, requestTimeout: Self.quotaRefreshTimeout
+		)
 		guard case let .decoded(result) = outcome else { return [] }
 		// Bind candidates to this response only. The proof is never a path.
 		return result.alerts.map {
@@ -2543,6 +2557,7 @@ public struct QuotaOperationID: Hashable, Sendable {
 }
 
 private enum QuotaRequestPriority: Int, Sendable {
+	case localOnly
 	case periodic
 	case manual
 
@@ -2560,6 +2575,13 @@ private enum QuotaPublicationMode: Sendable {
 private struct QuotaOperationResult: Sendable {
 	let id: QuotaOperationID
 	let subscription: DesktopSubscriptionSnapshotV1?
+}
+
+private struct ActiveQuotaOperation {
+	let id: QuotaOperationID
+	var priority: QuotaRequestPriority
+	let task: Task<QuotaOperationResult, Never>
+	var precedingLocal: Task<QuotaOperationResult, Never>?
 }
 
 private struct DesktopFullRefreshRequest {
@@ -2639,8 +2661,7 @@ public final class DesktopRefreshCoordinator {
 	/// would lay the whole surface out again before anything is shown.
 	@ObservationIgnored private var publicationHolds = 0
 	@ObservationIgnored private var heldPublication: DesktopServingSnapshotV2?
-	@ObservationIgnored private var activeQuotaOperation: Task<QuotaOperationResult, Never>?
-	@ObservationIgnored private var activeQuotaID: QuotaOperationID?
+	@ObservationIgnored private var activeQuotaOperation: ActiveQuotaOperation?
 	@ObservationIgnored var refreshClock = DesktopRefreshClock.continuous
 	@ObservationIgnored private var refreshTiming = DesktopRefreshTiming()
 	@ObservationIgnored private var pendingFullRefresh = PendingDesktopFullRefresh()
@@ -2750,7 +2771,8 @@ public final class DesktopRefreshCoordinator {
 		appWorkStopped = true
 		activeRestore?.cancel()
 		activeRefresh?.cancel()
-		activeQuotaOperation?.cancel()
+		activeQuotaOperation?.precedingLocal?.cancel()
+		activeQuotaOperation?.task.cancel()
 		cancelDeferredRefresh()
 		pendingFullRefresh = PendingDesktopFullRefresh()
 		activeFullWaiterIDs.removeAll()
@@ -2869,7 +2891,14 @@ public final class DesktopRefreshCoordinator {
 	}
 
 	public func requestQuotaRefresh(manual: Bool) async {
-		let priority: QuotaRequestPriority = manual ? .manual : .periodic
+		await requestQuotaRefresh(priority: manual ? .manual : .periodic)
+	}
+
+	public func requestLocalQuotaRefresh() async {
+		await requestQuotaRefresh(priority: .localOnly)
+	}
+
+	private func requestQuotaRefresh(priority: QuotaRequestPriority) async {
 		if activeQuotaOperation != nil {
 			_ = await runQuotaOperation(priority: priority, mode: .standalone)
 			return
@@ -3116,24 +3145,37 @@ public final class DesktopRefreshCoordinator {
 		priority: QuotaRequestPriority,
 		mode: QuotaPublicationMode
 	) async -> QuotaOperationResult {
-		if let activeQuotaOperation {
-			return await activeQuotaOperation.value
+		var precedingLocal: Task<QuotaOperationResult, Never>?
+		if let active = activeQuotaOperation {
+			if active.priority == .localOnly && priority != .localOnly {
+				precedingLocal = active.task
+			} else {
+				if active.precedingLocal != nil {
+					activeQuotaOperation?.priority = QuotaRequestPriority.merged(active.priority, priority)
+				}
+				return await active.task.value
+			}
 		}
 
 		quotaOperationSequence &+= 1
 		let id = QuotaOperationID(rawValue: quotaOperationSequence)
+		let previous = precedingLocal
 		let task = Task { @MainActor [weak self] in
 			guard let self else { return QuotaOperationResult(id: id, subscription: nil) }
-			return await self.performQuotaOperation(id: id, priority: priority, mode: mode)
+			defer {
+				if self.activeQuotaOperation?.id == id { self.activeQuotaOperation = nil }
+			}
+			if let previous { _ = await previous.value }
+			guard !Task.isCancelled, !self.appWorkStopped else { return QuotaOperationResult(id: id, subscription: nil) }
+			var requested = priority
+			if self.activeQuotaOperation?.id == id {
+				requested = self.activeQuotaOperation?.priority ?? priority
+				self.activeQuotaOperation?.precedingLocal = nil
+			}
+			return await self.performQuotaOperation(id: id, priority: requested, mode: mode)
 		}
-		activeQuotaID = id
-		activeQuotaOperation = task
-		let result = await task.value
-		if activeQuotaID == id {
-			activeQuotaOperation = nil
-			activeQuotaID = nil
-		}
-		return result
+		activeQuotaOperation = ActiveQuotaOperation(id: id, priority: priority, task: task, precedingLocal: previous)
+		return await task.value
 	}
 
 	private func performQuotaOperation(
@@ -3144,7 +3186,12 @@ public final class DesktopRefreshCoordinator {
 		guard let quotaRefresher else {
 			return QuotaOperationResult(id: id, subscription: nil)
 		}
-		let alerts = await quotaRefresher.refreshQuota(manual: priority == .manual)
+		let alerts: [DesktopQuotaAlertV1]
+		if priority == .localOnly {
+			alerts = await quotaRefresher.refreshLocalQuota()
+		} else {
+			alerts = await quotaRefresher.refreshQuota(manual: priority == .manual)
+		}
 		if !alerts.isEmpty, let alertDeliverer {
 			let delivered = await alertDeliverer.deliver(alerts)
 			await quotaRefresher.acknowledgeQuotaAlerts(ids: delivered)

@@ -1,7 +1,7 @@
 ---
 status: active
-version: 37
-updated: 2026-11-16
+version: 38
+updated: 2026-11-29
 created: 2026-07-14
 ---
 
@@ -52,14 +52,17 @@ The first release will not:
   gains an interactive graphical mode, and the CLI remains complete and
   supported on its own. See Desktop Application;
 - issue an authenticated request of its own to a vendor billing, subscription,
-  or usage API. Subscription quota (menu bar, widget, and `agentdeck quota`;
-  see Local State) does not cross this line: it invokes the user's own
+  or usage API. Subscription quota (see Subscription Quota) does not cross this
+  line: a desktop refresh or an explicit sample may invoke the user's own
   already-authenticated Codex or Claude client command and reads what that
-  command reports on stdout, touching no credential and making no request of
-  its own to any vendor endpoint. The reported figures are the client's own
+  command reports on stdout, and Claude quota also reads non-credential account
+  and quota cache fields of the client's local configuration file. The Widget
+  reads only the App Group projection, and `agentdeck quota` reads only stored
+  state and that local file. None of them touches a credential or makes a request
+  of its own to any vendor endpoint. The reported figures are the client's own
   report, not an AgentDeck measurement — no vendor field surfaced here is a
-  published API contract, and a field the client does not report renders as an
-  explicit reason rather than an AgentDeck estimate;
+  published API contract, and a field the client does not report is shown with an
+  explicit reason or omitted as that field's rule says, never estimated;
 - select, store, or refresh a client account, plan, or OAuth token; probe a
   configured endpoint to verify that a relay or wrapper reaches the upstream its
   provider names or forwards whatever a client's own authentication requires; or
@@ -2339,6 +2342,8 @@ write action; it holds no state of its own that matters.
   domain are distinct from Release/Perf. Real simultaneous Debug/installed-App
   operation was explicitly user-waived for this topic; native/helper and stand-in
   evidence is not a claim of a real dual-App run.
+- **Quota presentation.** Codex and Claude use the same menu-bar card and Widget
+  layout; plan, sign-in, source and percentage rules are in Subscription Quota.
 - **Menu-bar surface.** Five panels — quota, usage, breakdown, attribution, and
   sessions — plus an unfiltered rhythm block, a notice strip carrying refresh,
   Widget-publication, schema and health detail, and a provider footer. Client
@@ -2382,34 +2387,117 @@ write action; it holds no state of its own that matters.
   provider-switch, and Settings-commit requests remain available either way and
   are never delayed by these limits. Quota refresh keeps its own single-flight
   lane and schedule and never requests a data update.
-- **Settings.** Exactly four preferences: automatic local-data updates (stored
+- **Settings.** General Settings has exactly four preferences: automatic local-data updates (stored
   under the former periodic-refresh preference: a stored value, including an
   explicit off, is kept; an absent value is on, matching the file watching
   earlier builds always ran), the menu-bar value
   (cost, tokens, or icon), the menu-bar scope (all clients, or follow the
   panel filter), and start at login. The login-item control renders what
   `SMAppService` reports, never what the toggle intended, so a refusal is
-  visible rather than silently assumed.
+  visible rather than silently assumed. Quota Settings separately exposes
+  reading, the base background probe interval, StatusLine consent, alerts, the
+  alert thresholds, and reset notifications.
 - **Widget.** A sandboxed WidgetKit extension offering five kinds — magnitude,
   composition, trust, rhythm, and quota — at all three system sizes, fifteen
   configurations in total. It reads only a redacted App Group projection through
-  the shared bounded 8 MiB reader; missing, container, unreadable and unsupported
-  version outcomes stay typed and local. Each provider emits one entry at its
-  actual invocation time and clamps the next request to 3–5 minutes, using four
-  minutes for absent, malformed or failed-load hints. The host publisher writes
-  every accepted projection, reloads only semantically affected kinds, reloads
-  none for an empty diff, and uses one all-kind recovery after an unknown
-  baseline. The Widget never runs the helper, reaches the databases, probes host
-  presence, or sees a source path. The signed application and Widget declare
-  `N2FZ2FNRTU.group.com.kitdine.agentdeck`; automated build, sandbox, localization
-  and render tests cover all five kinds and three sizes. Installed WidgetKit
-  registration/container access, real callback timing, representative intent
-  configuration, and real-data rendering across all fifteen configurations remain
-  native acceptance gaps until performed under explicit installation/GUI authority
-  or covered by an explicit user waiver.
+  the shared bounded 8 MiB reader; missing, container, unreadable and
+  unsupported version outcomes stay typed and local. Each provider emits an
+  entry at its actual invocation time, the quota Widget also one at each known
+  expiry of a shown sign-in or plan, whether before or after the next request,
+  and clamps the next request to 3–5 minutes, using four minutes for absent,
+  malformed or failed-load hints. The host publisher writes every accepted
+  projection, reloads only semantically affected kinds, reloads none for an
+  empty diff (with the sign-in exception below), and uses one all-kind recovery
+  after an unknown baseline. A sign-in expiry that only moves later is normally
+  an empty diff; the publisher still reloads the quota Widget when the new
+  expiry of a shown sign-in or plan has not passed and either that client has no
+  recorded delivery, or the new expiry is later than the delivered one, which
+  has passed or is about to. The Widget never runs the helper, reaches the
+  databases, probes host presence, or sees a source path. The signed application
+  and Widget declare `N2FZ2FNRTU.group.com.kitdine.agentdeck`; automated build,
+  sandbox, localization and render tests cover all five kinds and three sizes.
+  Installed WidgetKit registration/container access, real callback timing,
+  representative intent configuration, and real-data rendering across all
+  fifteen configurations remain native acceptance gaps until performed under
+  explicit installation/GUI authority or covered by an explicit user waiver.
 - **Localization.** English and Simplified Chinese ship together.
 - **State.** The app creates no state root, applies no migration, and changes
   no committed SQLite contents. Uninstalling it leaves `~/.agentdeck` intact.
+
+## Subscription Quota
+
+Quota reading is opt-in and gated by the client selection and the official
+provider. Claude takes three sources: the local `.claude.json` cache
+(`claude_local_cache`), `claude -p /usage` text (`claude_prose`), and opted-in
+StatusLine captures. Reading the local file takes only its account and quota
+cache objects, never credentials; a cache whose account differs from the signed-in
+account is void. Files larger than 8 MiB, unreadable or malformed files, files with
+neither object, and an environment that sets `CLAUDE_CONFIG_DIR` make the local
+source unavailable.
+
+- **Schedule.** The desktop checks the local file every 30 seconds; a change event
+  for that file, debounced by one second, refreshes from the file only. Background
+  `/usage` also requires a confirmed identity and no failure backoff, and runs when
+  the cache is missing or void, or older than the effective interval, and at least
+  that interval has passed since the last attempt; or when a window's reset has
+  passed and at least two minutes have passed since the last attempt, for a reset
+  later than that attempt or within 15 minutes of the reset. The effective interval
+  starts at the configured interval, doubles after two consecutive runs without a
+  material change up to 60 minutes, and returns to the configured interval after a
+  material change or a reset. A manual refresh bypasses interval and backoff but not
+  the gates or single flight. `/usage` times out after 25 seconds. After a
+  successful run the file is read again: windows come from the cache when it is
+  valid, has advanced and contains usable windows, otherwise from the text, which
+  requires both shared window lines and accepts any `Current week (<model>)` line.
+  A failed run follows the existing probe failure handling. While the local source is unavailable, `/usage`
+  keeps its former cadence and identity comes from `auth status`.
+- **Windows.** Keys are `five_hour`, `seven_day`, and `seven_day_model:<slug>` with
+  the model's display name as label. Each window keeps its own source and
+  observation time; the newer observation wins and only StatusLine may replace
+  another source observed at the same time. The file and the text prune model
+  windows they no longer list by their own rules, StatusLine never prunes, and the
+  two shared windows are never pruned.
+- **Identity and attribution.** Claude's sign-in is observed from the local file
+  (`claude_local_config`), with `auth status` as the fallback when it names no
+  comparable account. `attribution_confirmed` is true for Claude only when the
+  identity is identified and current, at least one window is projected, and every
+  projected window carries evidence of the same account; `identity.quota_association`
+  is then `confirmed`, otherwise `unconfirmed` for an identified sign-in and null for
+  any other. StatusLine captures keep the capture gate and also compare the account
+  and key id read at capture: with a subscription baseline a differing capture is
+  discarded, and one that cannot be compared is kept without evidence. Raw e-mail,
+  names and account identifiers are never stored or logged.
+- **Plan.** `claude_max` with `default_claude_max_5x` maps to `Max 5x`; other safe
+  values are shown as they are and unsafe ones are not shown. A card or large Widget
+  block names the quota side's plan. When that side has none, without a conflict or
+  an unsafe value, an applicable client whose reading is on and which has at least
+  one window borrows the plan of its sign-in, only while the identity is current,
+  `identity.quota_association` is `confirmed`, and that plan is one displayable
+  value. An expired sign-in's plan is not written to the App Group.
+- **Presentation.** A known source name appears in the hover and accessibility text
+  of the menu bar's read time. Window percentages in the menu bar, the Widget and
+  `agentdeck quota` text are whole when strictly within 0.05 of an integer and
+  otherwise carry one decimal. Readers of this version ignore an unknown source and
+  fall back per field for unknown reasons and states, so they never fail the whole
+  snapshot; JSON consumers must tolerate unknown source, window-key and reason values.
+- **`agentdeck quota`.** Reads the stored state and, when the reading and provider
+  gates allow, the local file once; it merges stored windows only for a confirmed
+  same account, runs no client command, and writes nothing. No reset-allowance line is
+  printed when neither the remaining nor the total count is known.
+- **Samples and valuation.** A Claude sample runs `/usage` and reads the file again.
+  A valid cache that has advanced and has usable windows gives a structured endpoint
+  at its own observation time, otherwise the text gives the endpoint. The ordinary cache is updated only for a
+  structured endpoint of the baseline account, or for a text endpoint with that
+  account confirmed before and after the run; when the account cannot be compared,
+  or differs from the baseline, only the endpoint is stored. A text endpoint follows
+  the earlier ordinary-cache write rules when neither the pre-probe nor the
+  post-probe file read supplies a local account object. Two
+  different non-empty account digests mean an account change, mixed endpoint sources
+  are `window_unverified`, and a missing digest is account-unverified. Structured
+  endpoints bound the valued interval by their observation times; calls that cannot
+  be ordered against an endpoint are excluded and the coverage is labelled partial.
+  A model window may show its observed change but has no valuation
+  (`pool_unresolved`).
 
 ## Extension Management
 
@@ -3312,6 +3400,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 38 | 2026-11-29 | Reconciles claude-local-quota (core schema 39): Claude quota reads the non-credential account and quota cache fields of the local `.claude.json` first and schedules background `claude -p /usage` by cache age and recent resets; per-window sources and observation times, `claude_local_cache` and `claude_local_config` source values, `seven_day_model:<slug>` window keys; Claude `attribution_confirmed` and three-valued `identity.quota_association`; `agentdeck quota` merges the local cache in memory without probing or writing and prints no reset-allowance line when neither count is readable; explicit Claude samples may take local endpoints and write the ordinary cache only for the baseline account, with the earlier rules when no local account object is read; unified Codex and Claude quota card and Widget layout, and one window percentage format in the menu bar, the Widget and `agentdeck quota` text. Credentials, the OAuth usage API and account endpoints stay out of scope. |
 | 37 | 2026-11-16 | Reconciles the v0.7.0 five-member contract, including scan/serving snapshots and version-tolerant OTel behavior whose earlier document revisions had no changelog rows. Clarifies core schema 35 versus the separate session index, automatic writable-open migration, Codex-only parser-8 replay, bounded OTel re-admission and pre-receipt installation registration. Pricing redesign and OpenCode support remain excluded; historical rows and accepted limits are preserved. Publication is a separate release boundary. |
 | 36 | 2026-11-16 | Reconciles installed-state-ownership: single path/channel receipt, isolated non-owner state and client-write guard, lock-bound access/handoff, formula claim/renewal, local installer conditional cleanup, Homebrew-owned Cask lifecycle and bounded same-path busy registration. Adds the two ownership error codes and doctor checks while preserving installed normal access, version/wire and schema-ahead contracts. Installation metadata is not portable state; Cask/PlugInKit limitations and the explicit A5 real dual-App waiver remain stated. This is a MINOR behavior change, with no release version assigned here. |
 | 34 | 2026-11-13 | Reconciles auxiliary-session-classification (core schema 34): work/auxiliary/unknown session classification from two maintenance rules with a closed `reason_code` enum; `--session-scope` on session list/search/interactive, `usage signals`, and the `usage stats` analysis blocks (text default `work`, JSON default `all`); `session classify`, `session scope get|set`, and `session origin-source set|disable|status`; CAS/idempotent override writes with `origin_*` error codes; additive `session_selection`, element `origin`, desktop wire-v1 `session_scope_view`, `desktop session-scope`, and the App Group `session_scope_summary`; portable backup keeps only defaults and overrides and restores overrides unmatched. Usage, tokens, costs, and consumption totals are unchanged. |

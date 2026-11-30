@@ -13,6 +13,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// refreshContext gives one refresh its whole budget, so a test that runs
+// several does not spend it on setup and earlier runs.
+func refreshContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), RefreshTimeout)
+	t.Cleanup(cancel)
+	return ctx
+}
+
 func refreshFixture(t *testing.T) (context.Context, *RefreshCore, *store.Lock) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), RefreshTimeout)
@@ -372,9 +381,9 @@ func TestRecoveryReservesOnlyOneGateWrite(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					// A usage probe, its write and cleanup, and reporting fit within 16s.
-					// Reserving another gate write after recovery would require 17s.
-					limited, cancel := context.WithTimeout(ctx, 16*time.Second)
+					// Usage including reread, identity write and reporting fit
+					// after recovery; reserving a second gate write would not.
+					limited, cancel := context.WithTimeout(ctx, 34*time.Second)
 					defer cancel()
 					s.runGuardedClaude(limited, cycle, guard, TriggerManual)
 					got, err = r.store.CommittedClaudeContext(ctx, cycle)

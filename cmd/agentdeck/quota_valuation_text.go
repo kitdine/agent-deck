@@ -102,9 +102,13 @@ func quotaWindowDetails(label string, window quota.WindowValuation) []priceTextF
 		reading *quota.ValuationReading
 	}{{"before", window.Before}, {"after", window.After}} {
 		if item.reading != nil {
+			observedAt := "Time unavailable"
+			if !item.reading.ObservedAt.IsZero() {
+				observedAt = renderDisplayTimeWithZone(item.reading.ObservedAt)
+			}
 			fields = append(fields, priceTextField{label + " " + item.name,
 				fmt.Sprintf("%s%% used · %s · %s", quotaPercent(item.reading.UsedPercent),
-					renderDisplayTimeWithZone(item.reading.ObservedAt), quotaReadingSource(item.reading.Source))})
+					observedAt, quotaReadingSource(item.reading.Source))})
 		}
 	}
 	if window.Estimate != nil {
@@ -128,6 +132,8 @@ func quotaReadingSource(source quota.Source) string {
 	switch source {
 	case quota.SourceClaudeProse:
 		return "Claude /usage"
+	case quota.SourceClaudeLocalCache:
+		return "Claude local cache"
 	case quota.SourceCodex:
 		return "Codex rate limits"
 	default:
