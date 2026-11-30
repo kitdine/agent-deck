@@ -1305,8 +1305,9 @@ The scanner remembers a compressed source whose content is invalid, truncated,
 empty or over a decoder limit, and skips that physical generation until the
 file, the decoder or its limits change. Open, read and permission failures are
 not remembered, and each scan retries them. `usage rebuild` and
-`session rebuild` read every source again. Damaged failure records are
-discarded and rebuilt.
+`session rebuild` read every source again. A source it could not read keeps its
+indexed data, and the next scan reads it in full even when its metadata still
+matches the checkpoint. Damaged failure records are discarded and rebuilt.
 
 A Codex source counts as removed only when neither its `.jsonl` nor its
 `.jsonl.zst` file exists at the time of removal. A Claude source has only its

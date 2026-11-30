@@ -2021,6 +2021,7 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 	}
 	var sourceErrors error
 	rebuilt, unread := map[string]bool{}, map[string]bool{}
+	var retry []string
 	result, err := scan(ctx, tx, paths, options.Progress,
 		func(src source) (bool, int, error) {
 			changed, documents, err := scanSourceExecWithCoordinator(ctx, tx, src, options.Coordinator)
@@ -2028,6 +2029,9 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 				options.Failures.Remember(src.observed(), err, home, false)
 				sourceErrors = errors.Join(sourceErrors, err)
 				unread[filepath.Clean(src.path)] = true
+				if ingest.NeedsRetry(err) {
+					retry = append(retry, filepath.Clean(src.path))
+				}
 				return false, 0, nil
 			}
 			if err == nil {
@@ -2049,6 +2053,9 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 		return result, err
 	}
 	if err = restoreSources(ctx, db, tx, kept); err != nil {
+		return result, err
+	}
+	if err = replaySources(ctx, tx, retry); err != nil {
 		return result, err
 	}
 	if _, err = store.MintSessionIndexEpoch(ctx, tx); err != nil {
@@ -2079,6 +2086,20 @@ func restoreSources(ctx context.Context, db *sql.DB, tx *sql.Tx, paths []string)
 		}
 	}
 	return nil
+}
+
+// replaySources keeps the checkpoints of paths, which may still match their
+// sources, from standing in for reading them in full.
+func replaySources(ctx context.Context, tx *sql.Tx, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	pathSet, err := sourcePathSet(paths)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE session_sources SET parser_version=-1 WHERE source_path IN "+sourcePathSetSQL, pathSet)
+	return err
 }
 
 func copyRows(ctx context.Context, db *sql.DB, tx *sql.Tx, table, columns, pathSet string) error {

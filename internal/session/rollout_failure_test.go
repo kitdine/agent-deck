@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -127,6 +128,80 @@ func TestRebuildReadsRememberedGenerationAgain(t *testing.T) {
 	}
 	if len(failures.Snapshot(sources)) != 0 || len(indexedPrompts(t, index.DB, "recovered")) != 1 {
 		t.Fatal("rebuild did not replace the remembered verdict")
+	}
+}
+
+// A rebuild that could not open an unchanged source leaves it to the next scan,
+// which reads it in full instead of reusing the checkpoint.
+func TestScanReadsUnchangedSourceRebuildCouldNotOpen(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root opens everything")
+	}
+	ctx := context.Background()
+	for _, name := range []string{"s.jsonl", "s.jsonl.zst"} {
+		for _, shared := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/shared=%t", name, shared), func(t *testing.T) {
+				home := t.TempDir()
+				index := openRolloutIndex(t)
+				dir := filepath.Join(home, ".codex", "sessions")
+				path := filepath.Join(dir, name)
+				writeSessionRollout(t, path, promptRollout("s", "recovered"))
+				if name == "s.jsonl" {
+					if err := os.WriteFile(path, []byte(promptRollout("s", "recovered")), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := Scan(ctx, index.DB, home); err != nil {
+					t.Fatal(err)
+				}
+				sources, err := ingest.Discover(home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The directory's permission leaves the file's own generation alone.
+				if err := os.Chmod(dir, 0); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Chmod(dir, 0700)
+				failures := ingest.NewFailureCache(nil)
+				for range 2 {
+					if _, err := RebuildWithOptions(ctx, index.DB, home, ScanOptions{PreparedSources: sources, Failures: failures}); !ingest.NeedsRetry(err) {
+						t.Fatalf("rebuild err=%v", err)
+					}
+				}
+				if err := os.Chmod(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if len(indexedPrompts(t, index.DB, "recovered")) != 1 || len(failures.Snapshot(sources)) != 1 {
+					t.Fatal("rebuild lost the unreadable source")
+				}
+				for _, sourcesRead := range []int{1, 0} {
+					options := ScanOptions{PreparedSources: sources, Failures: failures}
+					if shared {
+						coordinator := ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true})
+						defer coordinator.Close()
+						if err := PlanForCoordinator(ctx, index.DB, home, sources, coordinator); err != nil {
+							t.Fatal(err)
+						}
+						for _, src := range sources {
+							coordinator.Skip(src.Path, ingest.ConsumerUsage)
+						}
+						if err := coordinator.Seal(ingest.ConsumerUsage); err != nil {
+							t.Fatal(err)
+						}
+						coordinator.Start(ctx)
+						options.Coordinator = coordinator
+					}
+					result, err := ScanWithOptions(ctx, index.DB, home, options)
+					if err != nil || result.Sources != sourcesRead || len(failures.Snapshot(sources)) != 0 {
+						t.Fatalf("scan=%+v want sources %d err=%v failures=%v", result, sourcesRead, err, failures.Snapshot(sources))
+					}
+				}
+				if len(indexedPrompts(t, index.DB, "recovered")) != 1 {
+					t.Fatal("recovered source left the index")
+				}
+			})
+		}
 	}
 }
 

@@ -840,7 +840,9 @@ func (s *Service) Rebuild(ctx context.Context) (map[string]int, []string, error)
 		entry := inventory.Entries[index]
 		stats, rebuildErr := s.scanFileMode(ctx, entry, true)
 		if rebuildErr != nil {
-			failures.Remember(entry.source(), rebuildErr, s.Home, false)
+			// The checkpoint may still match the source, so only a pending replay
+			// makes the next scan read it.
+			failures.Remember(entry.source(), rebuildErr, s.Home, true)
 			warning := "usage_source_rebuild_failed"
 			if errors.Is(rebuildErr, errUsageSourceChanged) || errors.Is(rebuildErr, ingest.ErrSourceChanged) {
 				warning = "usage_source_unstable"

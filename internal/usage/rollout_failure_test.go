@@ -446,6 +446,90 @@ func TestFailedRebuildKeepsOwnerTransferPending(t *testing.T) {
 	}
 }
 
+// A rebuild that could not open an unchanged source leaves it to the next scan,
+// which reads it in full instead of reusing the checkpoint.
+func TestScanReadsUnchangedSourceRebuildCouldNotOpen(t *testing.T) {
+	ctx := context.Background()
+	for _, name := range []string{"a.jsonl", "a.jsonl.zst"} {
+		for _, shared := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/shared=%t", name, shared), func(t *testing.T) {
+				s := identityService(t)
+				path := filepath.Join(s.Home, ".codex", "sessions", name)
+				body := []byte(rolloutMeta(childThread) + rolloutUsage(childThread, 1, 10, "x"))
+				if strings.HasSuffix(name, ".zst") {
+					body = rolloutEncoder(t).EncodeAll(body, nil)
+				}
+				writeRolloutBytes(t, path, body)
+				if _, err := s.Scan(ctx); err != nil {
+					t.Fatal(err)
+				}
+				s.Open = func(path string) (SourceFile, error) {
+					return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
+				}
+				for range 2 {
+					if _, warnings, err := s.Rebuild(ctx); err != nil || len(warnings) != 1 {
+						t.Fatalf("rebuild warnings=%v err=%v", warnings, err)
+					}
+				}
+				if _, err := s.Scan(ctx); !ingest.NeedsRetry(err) {
+					t.Fatalf("scan did not open the source: %v", err)
+				}
+				opens := 0
+				s.Open = func(path string) (SourceFile, error) { opens++; return os.Open(path) }
+				scan := func() {
+					t.Helper()
+					if !shared {
+						if _, err := s.Scan(ctx); err != nil {
+							t.Fatal(err)
+						}
+						return
+					}
+					sources, err := ingest.Discover(s.Home)
+					if err != nil {
+						t.Fatal(err)
+					}
+					coordinator := ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true})
+					defer coordinator.Close()
+					round := New(s.Store, s.Home)
+					round.PreparedSources, round.Coordinator = sources, coordinator
+					if round.Failures, err = s.Store.LoadSourceFailures(ctx, ingest.ConsumerUsage); err != nil {
+						t.Fatal(err)
+					}
+					inventory, err := round.PlanForCoordinator(ctx, coordinator)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, src := range sources {
+						coordinator.Skip(src.Path, ingest.ConsumerSession)
+					}
+					if err := coordinator.Seal(ingest.ConsumerSession); err != nil {
+						t.Fatal(err)
+					}
+					coordinator.Start(ctx)
+					if _, err := round.ScanInventory(ctx, inventory); err != nil {
+						t.Fatal(err)
+					}
+					if err := s.Store.SaveSourceFailures(ctx, ingest.ConsumerUsage, round.Failures, sources); err != nil {
+						t.Fatal(err)
+					}
+				}
+				scan()
+				if issues, err := s.Store.SourceIssues(ctx); err != nil || len(issues) != 0 {
+					t.Fatalf("recovered issues=%+v err=%v", issues, err)
+				}
+				if n := identityCount(t, s, `SELECT count(*) FROM usage_events`); n != 1 {
+					t.Fatalf("events=%d", n)
+				}
+				before := opens
+				scan()
+				if opens != before || !shared && opens == 0 {
+					t.Fatalf("opens after recovery=%d then %d", before, opens)
+				}
+			})
+		}
+	}
+}
+
 // Every unpublished state of a canonical rollout in the accepted inventory
 // blocks new OTel ownership of its thread, and only of its thread.
 func TestUnpublishedRolloutOfAcceptedInventoryBlocksItsThread(t *testing.T) {
