@@ -54,6 +54,38 @@ enum DesktopCopy {
 	static let periodToday = "Today"
 	static let period7d = "7D"
 	static let period30d = "30D"
+	static let pricingAPI = "API equivalent"
+	static let pricingKnown = "Known API cost"
+	static let pricingReference = "API reference"
+	static let pricingUnavailable = "Cost unavailable"
+	static let pricingProviderEstimate = "Provider estimate"
+	static let pricingKnownEstimate = "Known provider estimate"
+	static let pricingSeeDiagnostics = "See pricing diagnostics"
+	static let pricingGuardianCoverage = "Codex approval review usage may be missing"
+	static let pricingExecutionTiers = "Execution tiers"
+	static let pricingUnknownTier = "Unknown tier"
+	static let pricingContextAssumed = "Request-level context assumed"
+	static let pricingTTLAssumed = "%@ cache writes assumed"
+	static let pricingTierAssumed = "%@ tier assumed"
+	static let pricingRequestedTier = "%@ requested tier assumed"
+	static let pricingAsOf = "Prices as of %@"
+	static let pricingLegacyCatalog = "Legacy catalog"
+	static let pricingReferenceSubset = "Reference subset"
+	static let pricingEffectiveFrom = "From %@"
+	static let pricingEffectiveUntil = "Until %@ (exclusive)"
+	static let pricingReasonModel = "Model unresolved"
+	static let pricingReasonHistorical = "Historical tariff unavailable"
+	static let pricingReasonBoundary = "Effective boundary unverified"
+	static let pricingReasonTier = "Executed tier unverified"
+	static let pricingReasonContext = "Context pricing scope unverified"
+	static let pricingReasonInvocation = "Invocation boundary unverified"
+	static let pricingReasonTTL = "Cache write TTL unverified"
+	static let pricingReasonUnmetered = "Component not metered"
+	static let pricingReasonCounts = "Conflicting token counts"
+	static let pricingReasonRoute = "Billing path unverified"
+	static let pricingReasonActivity = "Activity unverified"
+	static let pricingReasonConflict = "Conflicting price rules"
+	static let pricingReasonSelector = "Pricing conditions unverified"
 	static let costIncomplete = "Cost incomplete · %lld unpriced"
 	static let costIncompleteAttribution = "Cost incomplete · attribution unavailable"
 	static let heroCounts = "%1$lld events · %2$lld sessions · %3$lld projects"
@@ -261,6 +293,7 @@ enum DesktopCopy {
 		"provider_credentials": "Provider credentials",
 		"project_attribution_gate": "Project attribution gate",
 		"sessions": "Session index",
+		"source": "Unreadable session files",
 		"session_sources": "Session sources",
 		"extensions": healthExtensions,
 		"usage": "Usage index",
@@ -285,6 +318,21 @@ enum DesktopCopy {
 	static let healthCodeCauseKeys: [String: String] = [
 		"not_installed": "This copy is not installed; isolated state is in use.",
 		"managed_command_owner_mismatch": "The Hook command belongs to another AgentDeck installation.",
+	]
+	// Location and reason of session files the last scan could not read.
+	static let healthSourceLocation = "Other session folder"
+	static let healthSourceLocationKeys: [String: String] = [
+		"codex_active": "Codex sessions folder", "codex_archive": "Codex archived sessions folder",
+		"claude_project": "Claude projects folder",
+	]
+	static let healthSourceReason = "The file could not be read."
+	static let healthSourceReasonKeys: [String: String] = [
+		"rollout_invalid": "The file is damaged.",
+		"rollout_truncated_or_empty": "The file is incomplete or empty.",
+		"rollout_limit_exceeded": "The file exceeds the size limit.",
+		"source_permission_denied": "AgentDeck has no permission to read it.",
+		"source_changed": "The file changed during the scan.",
+		"source_disappeared": "The file disappeared during the scan.",
 	]
 	static let healthReasonKeys: [String: String] = [
 		"lock_live": "Active lock", "lock_legacy": "Legacy lock", "lock_owner_unknown": "Lock owner unknown",
@@ -581,21 +629,21 @@ enum DesktopCopy {
 	static let quotaNotRead = "Not read"
 	static let quotaNotApplicable = "Not applicable"
 	static let quotaUnavailable = "Unavailable"
-	static let quotaAttributionUnconfirmed = "Account attribution unconfirmed"
+	static let quotaAttributionUnconfirmed = "account attribution unconfirmed"
 	static let quotaNoWindows = "No quota window to show"
 	static let quotaPlan = "Plan"
 	static let quotaOfficialResets = "Official resets"
 	static let quotaShowCreditDetails = "Show reset credit details"
 	static let quotaLocallyObservedReset = "Locally observed reset"
 	static let quotaLeft = "%lld left"
-	static let quotaWindow5h = "5h window"
-	static let quotaWindow7d = "7d window"
-	// Codex PR #5 sixth review, P2: DesktopFormat.relative already returns a
-	// full localized phrase for a future instant ("in 2 hours", or the
-	// Chinese equivalent ending in 后) -- these templates must not add a
-	// second preposition ("Resets in in 2 hours").
-	static let quotaResetsIn = "Resets %@"
-	static let quotaObservedAt = "Read %@"
+	static let quotaWindowDays = QuotaWindowSpan.daysKey
+	static let quotaWindowHours = QuotaWindowSpan.hoursKey
+	// Takes DesktopFormat.quotaCountdown's bare span, never a relative phrase
+	// that carries its own preposition.
+	static let quotaResetsIn = "resets in %@"
+	static let quotaResetsNow = "resetting now"
+	static let quotaObservedAt = "read %@"
+	static let quotaJustRead = "just read"
 	static let quotaStale = "Stale"
 	static let quotaReasonNotReported = "This client does not report it"
 	static let quotaReasonNotOfficial = "Provider is not official; not probed"
@@ -604,15 +652,51 @@ enum DesktopCopy {
 	static let quotaReasonParseFailed = "Output shape not recognized"
 	static let quotaReasonNotConsented = "Status-line route not enabled"
 	static let quotaReasonProbeDisabled = "Quota reading is off"
-	static let quotaCreditGranted = "Granted %@"
-	static let quotaCreditExpires = "Expires %@"
+	static let quotaCreditGranted = "granted %@"
+	static let quotaCreditExpires = "expires in %@"
+	static let quotaCreditAvailable = switchReady
+	static let quotaCreditUsed = "Used"
+	static let quotaCreditExpired = "Expired"
 	// Codex PR #5 eighth review, P2: sourceLabel returned hard-coded English
 	// strings that Text renders verbatim (runtime values, not literals the
 	// catalog can resolve), leaving source captions unlocalized in the
 	// Chinese UI while every surrounding string was.
 	static let quotaSourceCodexAppServer = "Codex app-server"
 	static let quotaSourceClaudeStatusLine = "Claude status line"
-	static let quotaSourceClaudeUsageProse = "claude /usage"
+	static let quotaSourceClaudeUsageProse = "Claude /usage"
+	// claude-local-quota A15: the local cache source name (ux/menubar.md §4).
+	static let quotaSourceClaudeLocalCache = "Claude local cache"
+	// subscription-account-identity ux/menubar.md §5. Each key doubles as its
+	// en-US value; the catalog carries the reviewed zh-Hans wording.
+	static let quotaIdentityTitle = "Signed in"
+	static let quotaIdentityLastKnown = "Last known sign-in"
+	static let quotaIdentityPastStatus = "Last read · %@"
+	static let quotaIdentityUnknown = "Current identity unknown"
+	static let quotaIdentitySignedOut = "Not signed in to a subscription"
+	static let quotaIdentityNonSubscription = "Not a subscription sign-in"
+	static let quotaIdentityLastRead = "last read %@"
+	static let quotaIdentityOrganization = "Organization: %@"
+	static let quotaIdentityPlanPrefix = "Sign-in plan: %@"
+	static let quotaIdentityAssociationUnconfirmed = "Not confirmed as the quota account"
+	static let quotaIdentityAssociationConfirmed = "Same account as quota"
+	static let quotaIdentityReasonNeverProbed = "Identity not read yet"
+	static let quotaIdentityReasonProbeFailed = "Identity read failed"
+	static let quotaIdentityReasonParseFailed = "Identity output not recognized"
+	static let quotaIdentityReasonIncomparable = "Identity fields incomplete"
+	static let quotaIdentityMaskedSpoken = "partly hidden"
+	static let quotaPlanDisplayConflict = "Plan sources disagree"
+	static let quotaPlanDisplayRaw = "raw value %@"
+	// claude-local-quota A3: an unmapped claude_local_config plan names both raw values.
+	static let quotaPlanDisplayRawList = "raw values %@"
+	static let quotaReasonPlanUnsafe = "plan value cannot be safely displayed"
+	static let quotaDiscarded = "Discarded"
+	static let quotaContextChanged = "Sign-in context changed; earlier quota discarded"
+	static let quotaContextSignedOut = "Signed out of the subscription; earlier quota discarded"
+	static let quotaContextNonSubscription = "Switched to a non-subscription sign-in; earlier quota discarded"
+	static let quotaContextKeyReset = "Cannot compare with the earlier sign-in; earlier quota discarded"
+	static let quotaParseDetailMissingLine = "expected usage line missing"
+	static let quotaParseDetailShapeInvalid = "usage line shape or value invalid"
+	static let quotaParseDetailTimezoneUnresolved = "reset time or time zone unresolved"
 
 	/// The inventory the localization test walks. Every key above appears here.
 	static let allKeys: [String] = [
@@ -625,17 +709,34 @@ enum DesktopCopy {
 		refreshFailedShowingPrevious, firstRefreshFailed, firstRefreshEmpty, widgetPublicationFailed, appName,
 		badgedOffline, badgedFailing, qualifierList,
 		clientFilter, periodFilter, clientAll, periodToday, period7d, period30d,
+		pricingAPI, pricingKnown, pricingReference, pricingUnavailable,
+		pricingProviderEstimate, pricingKnownEstimate, pricingSeeDiagnostics, pricingGuardianCoverage, pricingExecutionTiers,
+		pricingUnknownTier, pricingContextAssumed, pricingTTLAssumed, pricingTierAssumed,
+		pricingRequestedTier, pricingAsOf, pricingLegacyCatalog, pricingReferenceSubset,
+		pricingEffectiveFrom, pricingEffectiveUntil, pricingReasonModel, pricingReasonHistorical,
+		pricingReasonBoundary, pricingReasonTier, pricingReasonContext, pricingReasonInvocation,
+		pricingReasonTTL, pricingReasonUnmetered, pricingReasonCounts, pricingReasonRoute,
+		pricingReasonActivity, pricingReasonConflict, pricingReasonSelector,
 		costIncomplete, costIncompleteAttribution, heroCounts, heroCountsUnknownProjects,
 		sourceCoveragePartial, sourceCoverageUnknown, sourceUpdatePending,
 		panelQuota, panelUsage, panelBreakdown, panelAttribution, panelSessions,
 		quotaNotRead, quotaNotApplicable, quotaUnavailable,
 		quotaAttributionUnconfirmed, quotaNoWindows, quotaPlan, quotaOfficialResets,
 		quotaShowCreditDetails,
-		quotaLocallyObservedReset, quotaLeft, quotaWindow5h, quotaWindow7d,
-		quotaResetsIn, quotaObservedAt, quotaStale, quotaReasonNotReported, quotaReasonNotOfficial,
+		quotaLocallyObservedReset, quotaLeft, quotaWindowDays, quotaWindowHours,
+		quotaResetsIn, quotaResetsNow, quotaObservedAt, quotaJustRead, quotaStale, quotaReasonNotReported, quotaReasonNotOfficial,
 		quotaReasonNeverProbed, quotaReasonProbeFailed, quotaReasonParseFailed,
-		quotaReasonNotConsented, quotaReasonProbeDisabled, quotaCreditGranted, quotaCreditExpires,
-		quotaSourceCodexAppServer, quotaSourceClaudeStatusLine, quotaSourceClaudeUsageProse,
+		quotaReasonNotConsented, quotaReasonProbeDisabled, quotaCreditGranted, quotaCreditExpires, quotaCreditUsed, quotaCreditExpired,
+		quotaSourceCodexAppServer, quotaSourceClaudeStatusLine, quotaSourceClaudeUsageProse, quotaSourceClaudeLocalCache,
+		quotaIdentityTitle, quotaIdentityLastKnown, quotaIdentityPastStatus, quotaIdentityUnknown,
+		quotaIdentitySignedOut, quotaIdentityNonSubscription, quotaIdentityLastRead,
+		quotaIdentityOrganization, quotaIdentityPlanPrefix,
+		quotaIdentityAssociationUnconfirmed, quotaIdentityAssociationConfirmed,
+		quotaIdentityReasonNeverProbed, quotaIdentityReasonProbeFailed, quotaIdentityReasonParseFailed,
+		quotaIdentityReasonIncomparable, quotaIdentityMaskedSpoken,
+		quotaPlanDisplayConflict, quotaPlanDisplayRaw, quotaPlanDisplayRawList, quotaReasonPlanUnsafe,
+		quotaDiscarded, quotaContextChanged, quotaContextSignedOut, quotaContextNonSubscription, quotaContextKeyReset,
+		quotaParseDetailMissingLine, quotaParseDetailShapeInvalid, quotaParseDetailTimezoneUnresolved,
 		panelUnavailableMark, sectionUnavailable,
 		trendTitle, trendWindow, trendHours, trendEvents, trendNow,
 		chipAveragePerDay, chipPeak, chipCacheHit,
@@ -687,7 +788,9 @@ enum DesktopCopy {
 		healthNoticeStateLive, healthNoticeScanLive, healthNoticeLegacy, healthNoticeOwnerUnknown,
 		healthNoticeStale, healthNoticeIncomplete, healthCauseStateLive, healthCauseScanLive,
 		healthEffectStale, healthEffectIncomplete,
-	] + Array(healthCheckNameKeys.values) + Array(healthCodeCauseKeys.values) + Array(healthReasonKeys.values) + Array(healthCauseKeys.values) + Array(healthNextKeys.values) + Array(healthPrerequisiteKeys.values) + [
+		healthSourceLocation, healthSourceReason,
+	] + Array(healthSourceLocationKeys.values) + Array(healthSourceReasonKeys.values)
+		+ Array(healthCheckNameKeys.values) + Array(healthCodeCauseKeys.values) + Array(healthReasonKeys.values) + Array(healthCauseKeys.values) + Array(healthNextKeys.values) + Array(healthPrerequisiteKeys.values) + [
 		noticeMore,
 		warningProviderUnavailable, warningProviderCandidatesUnavailable,
 		warningUsageUnavailable, warningSessionsUnavailable,
@@ -921,6 +1024,38 @@ enum DesktopFormat {
 	static func compactDay(_ value: String) -> String {
 		guard let date = timestamp(value) else { return value }
 		return date.formatted(.dateTime.month(.abbreviated).day().locale(DesktopLocale.current))
+	}
+
+	/// The bare span until a quota window resets, in the vendor's own compact
+	/// units (`6d18h`, `2h40m`, `22h`); `spoken` names the units instead.
+	/// Whole minutes, and whole hours past a day, always rounded down.
+	static func quotaCountdown(seconds: TimeInterval, spoken: Bool = false) -> String {
+		let minutes = max(0, Int(seconds / 60))
+		let hours = minutes / 60
+		if spoken {
+			return Duration.seconds(60 * (hours < 24 ? minutes : hours * 60)).formatted(
+				.units(allowed: [.days, .hours, .minutes], width: .wide).locale(DesktopLocale.current)
+			)
+		}
+		if minutes < 60 { return "\(minutes)m" }
+		if hours < 24 { return minutes % 60 == 0 ? "\(hours)h" : "\(hours)h\(minutes % 60)m" }
+		return hours % 24 == 0 ? "\(hours / 24)d" : "\(hours / 24)d\(hours % 24)h"
+	}
+
+	/// Time passed in minutes, hours or days, never weeks or months.
+	static func ago(_ value: String, now: Date) -> String {
+		guard let date = timestamp(value) else { return value }
+		let minutes = max(0, Int((now.timeIntervalSince(date) / 60).rounded()))
+		let formatter = RelativeDateTimeFormatter()
+		formatter.locale = DesktopLocale.current
+		formatter.dateTimeStyle = .named
+		let passed = switch minutes {
+		case 0: DateComponents(second: 0)
+		case ..<60: DateComponents(minute: -minutes)
+		case ..<1440: DateComponents(hour: -Int((Double(minutes) / 60).rounded()))
+		default: DateComponents(day: -Int((Double(minutes) / 1440).rounded()))
+		}
+		return formatter.localizedString(from: passed)
 	}
 
 	static func relative(_ value: String, now: Date = Date()) -> String {

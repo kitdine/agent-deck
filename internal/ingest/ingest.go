@@ -42,6 +42,10 @@ type Source struct {
 	ModifiedAt int64
 	ChangedAt  int64
 	Stable     bool
+	ReadError  error `json:"-"`
+	// Link is the generation of the symbolic links that keep an unreadable
+	// source from being resolved.
+	Link string `json:"-"`
 }
 
 type EventKind string
@@ -156,82 +160,136 @@ type discoveryRoot struct {
 	priority int
 }
 
-func Discover(home string) ([]Source, error) {
-	roots := []discoveryRoot{
+func discoveryRoots(home string) []discoveryRoot {
+	return []discoveryRoot{
 		{client: "codex", path: filepath.Join(home, ".codex", "archived_sessions"), priority: 0},
 		{client: "claude", path: filepath.Join(home, ".claude", "projects"), priority: 0},
 		{client: "codex", path: filepath.Join(home, ".codex", "sessions"), priority: 1},
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+}
+
+func sourceRoot(home, path string) discoveryRoot {
+	for _, root := range discoveryRoots(home) {
+		if strings.HasPrefix(filepath.Clean(path), root.path+string(filepath.Separator)) {
+			return root
+		}
+	}
+	return discoveryRoot{}
+}
+
+// SourceClient names the client whose discovery root holds path, or "".
+func SourceClient(home, path string) string { return sourceRoot(home, path).client }
+
+// WithHidden adds the known sources that Discover cannot see because a
+// directory link above them, below a root, loops or leads nowhere.
+func WithHidden(home string, sources []Source, known []string) []Source {
+	observed := make(map[string]bool, len(sources))
+	for _, source := range sources {
+		observed[source.Path] = source.ReadError != nil
+	}
+	for _, path := range known {
+		root := sourceRoot(home, path)
+		if _, seen := observed[path]; seen || root.client == "" || unlisted(root.client, path, observed) {
+			continue
+		}
+		if link := linkGeneration(root.client, path); link != "" {
+			sources = append(sources, Source{Client: root.client, Path: path, Priority: root.priority, Identity: "unreadable", ReadError: errLeadsNowhere, Link: link})
+			observed[path] = true
+		}
+	}
+	sortSources(sources)
+	return sources
+}
+
+// Discover lists the sources below the three client roots. A root may itself be
+// a symbolic link; its sources keep the root's own spelling. Links below a root
+// to directories are not followed.
+func Discover(home string) ([]Source, error) {
+	roots := discoveryRoots(home)
 	jobs, results := make(chan discoveryRoot), make(chan Source)
-	errorsFound := make(chan error, 1)
 	var wait sync.WaitGroup
 	for worker := 0; worker < DynamicWorkers(len(roots)); worker++ {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
 			for root := range jobs {
-				err := filepath.WalkDir(root.path, func(path string, entry fs.DirEntry, walkErr error) error {
+				// The trailing separator resolves a root that is a link.
+				_ = filepath.WalkDir(root.path+string(filepath.Separator), func(path string, entry fs.DirEntry, walkErr error) error {
+					path = filepath.Clean(path)
+					if path == root.path && walkErr == nil && !entry.IsDir() {
+						// A looping root may be observed as the link itself.
+						_, walkErr = os.Stat(path)
+					}
+					if Absent(walkErr) {
+						if !leadsNowhere(path) {
+							return nil
+						}
+						walkErr = errLeadsNowhere
+					}
 					if walkErr != nil {
-						return walkErr
-					}
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-					if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
+						// The directory stands for its sources: it is reported as
+						// unreadable, and SourceGone keeps everything below it.
+						results <- Source{Client: root.client, Path: unlistedPath(root.client, path), Priority: root.priority, Identity: "unreadable", ReadError: walkErr}
 						return nil
 					}
-					info, err := os.Stat(path)
-					if err != nil {
-						return err
-					}
-					identity, changedAt, stable := fileGeneration(info)
-					source := Source{Client: root.client, Path: filepath.Clean(path), Priority: root.priority, Identity: identity, Size: info.Size(), ModifiedAt: info.ModTime().UnixNano(), ChangedAt: changedAt, Stable: stable}
-					select {
-					case results <- source:
+					if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".jsonl") &&
+						(root.client != "codex" || !strings.HasSuffix(entry.Name(), ".jsonl.zst"))) {
 						return nil
-					case <-ctx.Done():
-						return ctx.Err()
 					}
-				})
-				if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, context.Canceled) {
-					select {
-					case errorsFound <- err:
-						cancel()
+					path, info, err := statSource(sourceNames(root.client, path), os.Stat)
+					var source Source
+					switch {
+					case err == nil:
+						source = ObserveSource(root.client, path, root.priority, info)
+						if !info.Mode().IsRegular() {
+							source.ReadError = errors.New("source is not a regular file")
+						}
+					case Absent(err):
+						return nil
 					default:
+						source = Source{Client: root.client, Path: filepath.Clean(path), Priority: root.priority, Identity: "unreadable"}
+						if root.client == "codex" {
+							source = codexSource(path, root.priority, "unreadable")
+						}
+						source.ReadError = err
 					}
-				}
+					results <- source
+					return nil
+				})
 			}
 		}()
 	}
 	go func() {
 		defer close(jobs)
 		for _, root := range roots {
-			select {
-			case jobs <- root:
-			case <-ctx.Done():
-				return
-			}
+			jobs <- root
 		}
 	}()
 	go func() { wait.Wait(); close(results) }()
-	sources := make([]Source, 0)
+	byPath := make(map[string]Source)
 	for source := range results {
+		if previous, exists := byPath[source.Path]; !exists || previous.Compressed() {
+			byPath[source.Path] = source
+		}
+	}
+	sources := make([]Source, 0, len(byPath))
+	for _, source := range byPath {
+		if source.ReadError == errLeadsNowhere || errors.Is(source.ReadError, syscall.ELOOP) {
+			source.Link = linkGeneration(source.Client, source.Path)
+		}
 		sources = append(sources, source)
 	}
-	select {
-	case err := <-errorsFound:
-		return nil, err
-	default:
-	}
+	sortSources(sources)
+	return sources, nil
+}
+
+func sortSources(sources []Source) {
 	sort.Slice(sources, func(i, j int) bool {
 		if sources[i].Priority != sources[j].Priority {
 			return sources[i].Priority < sources[j].Priority
 		}
 		return sources[i].Path < sources[j].Path
 	})
-	return sources, nil
 }
 
 // FingerprintSources binds a checkpoint to the finite metadata inventory used
@@ -635,13 +693,21 @@ func (c *Coordinator) Stream(ctx context.Context, path, consumer string) (Stream
 }
 
 func (c *Coordinator) Skip(path, consumer string) {
+	c.skip(path, consumer, false)
+}
+
+func (c *Coordinator) Discard(path, consumer string) {
+	c.skip(path, consumer, true)
+}
+
+func (c *Coordinator) skip(path, consumer string, failed bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry := c.entries[filepath.Clean(path)]
 	if entry == nil || entry.skipped[consumer] {
 		return
 	}
-	if c.planning && entry.planningComplete[consumer] && !entry.skipped[consumer] {
+	if !failed && c.planning && entry.planningComplete[consumer] && !entry.skipped[consumer] {
 		entry.planErr = ErrPlanMismatch
 		return
 	}
@@ -945,16 +1011,25 @@ func classify(value map[string]any) EventKind {
 
 func SameGeneration(source Source, info os.FileInfo) bool {
 	identity, changedAt, stable := fileGeneration(info)
+	if source.Compressed() {
+		identity = compressedIdentity + identity
+	}
 	return source.Stable && stable && identity == source.Identity && info.Size() == source.Size && info.ModTime().UnixNano() == source.ModifiedAt && changedAt == source.ChangedAt
 }
 
 func Validate(source Source) error {
-	info, err := os.Stat(source.Path)
+	info, err := os.Stat(source.PhysicalPath())
 	if err != nil {
 		return err
 	}
 	if !SameGeneration(source, info) {
 		return ErrSourceChanged
+	}
+	if source.Compressed() {
+		// The uncompressed file wins while both representations exist.
+		if name, _, err := statSource(sourceNames(source.Client, source.Path), os.Stat); err != nil || name != source.PhysicalPath() {
+			return ErrSourceChanged
+		}
 	}
 	return nil
 }

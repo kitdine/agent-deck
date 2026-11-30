@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -202,6 +204,7 @@ type ScanOptions struct {
 	Batch bool
 	// ReduceWorkers overrides ingest.ReduceWorkers when positive.
 	ReduceWorkers int
+	Failures      *ingest.FailureCache
 }
 
 // ApprovedDocument is the privacy boundary: only text already classified by a
@@ -237,7 +240,7 @@ func ScanWithOptions(ctx context.Context, db *sql.DB, home string, options ScanO
 		return ScanResult{}, err
 	}
 	unchanged, err := unchangedSourceSet(ctx, db, paths, !options.Batch)
-	if err != nil {
+	if err != nil && !ingest.IsSourceReadError(err) {
 		return ScanResult{}, err
 	}
 	if unchanged {
@@ -256,13 +259,13 @@ func ScanWithOptions(ctx context.Context, db *sql.DB, home string, options ScanO
 	}
 	return scanMode(ctx, db, paths, options.Progress,
 		func(paths []source, each func(bool, int)) error {
-			return scanSources(ctx, db, paths, options.Coordinator, options.CoverageInventoryID, options.ReduceWorkers, each)
+			return scanSources(ctx, db, paths, options.Coordinator, options.CoverageInventoryID, options.ReduceWorkers, each, options.Failures, home)
 		},
 		func(seen map[string]bool) error {
 			if options.Batch {
 				return nil
 			}
-			return removeMissingSources(ctx, db, seen)
+			return removeMissingSources(ctx, db, home, seen)
 		},
 		true, !options.Batch,
 	)
@@ -414,7 +417,8 @@ func scanMode(ctx context.Context, executor sessionExecutor, paths []source, pro
 			progress.Update(ScanProgress{Processed: processed, Total: len(paths), Documents: progressDocuments, Skipped: result.Skipped})
 		}
 	})
-	if err != nil {
+	scanErr := err
+	if err != nil && !ingest.IsSourceReadError(err) {
 		return result, err
 	}
 	if err = removeMissing(seen); err != nil {
@@ -435,7 +439,7 @@ func scanMode(ctx context.Context, executor sessionExecutor, paths []source, pro
 	if progress != nil {
 		progress.Update(ScanProgress{Processed: len(paths), Total: len(paths), Documents: progressDocuments, Skipped: result.Skipped})
 	}
-	return result, nil
+	return result, scanErr
 }
 
 func sessionSources(home string, prepared []ingest.Source) ([]source, error) {
@@ -448,7 +452,7 @@ func sessionSources(home string, prepared []ingest.Source) ([]source, error) {
 	}
 	paths := make([]source, 0, len(prepared))
 	for _, item := range prepared {
-		paths = append(paths, source{client: item.Client, path: item.Path, priority: item.Priority, identity: item.Identity, size: item.Size, modifiedAt: item.ModifiedAt, changedAt: item.ChangedAt, stable: item.Stable})
+		paths = append(paths, source{client: item.Client, path: item.Path, priority: item.Priority, identity: item.Identity, size: item.Size, modifiedAt: item.ModifiedAt, changedAt: item.ChangedAt, stable: item.Stable, readError: item.ReadError})
 	}
 	sort.Slice(paths, func(i, j int) bool {
 		if paths[i].priority != paths[j].priority {
@@ -472,7 +476,7 @@ func PlanForCoordinator(ctx context.Context, db *sql.DB, home string, prepared [
 		return err
 	}
 	unchanged, err := unchangedSources(ctx, db, paths)
-	if err != nil {
+	if err != nil && !ingest.IsSourceReadError(err) {
 		return err
 	}
 	if unchanged {
@@ -499,17 +503,24 @@ func PlanForCoordinator(ctx context.Context, db *sql.DB, home string, prepared [
 
 func plannedReadRange(ctx context.Context, executor sessionExecutor, src source) (ingest.ReadRange, bool, error) {
 	path := filepath.Clean(src.path)
+	if src.readError != nil || ingest.CompressedIdentity(src.identity) {
+		return ingest.ReadRange{}, false, nil
+	}
 	state, found, err := loadSource(ctx, executor, path)
 	if err != nil {
 		return ingest.ReadRange{}, false, err
 	}
 	if !found {
-		state, found, err = loadSourceByIdentity(ctx, executor, src.identity)
+		state, found, err = loadMovedSource(ctx, executor, src.client, path, src.identity)
 		if err != nil {
 			return ingest.ReadRange{}, false, err
 		}
 	}
-	unchangedMetadata := found && src.stable && state.identity == src.identity && state.parserVersion == ParserVersion && src.size == state.size && state.modifiedAt == src.modifiedAt && state.changedAt == src.changedAt && state.priority == int64(src.priority)
+	if found && ingest.CompressedIdentity(state.identity) {
+		return ingest.ReadRange{}, false, nil
+	}
+	anchor, _, _ := ingest.UnpackPrefix(state.prefixHash)
+	unchangedMetadata := found && state.path == path && src.stable && state.identity == src.identity && state.parserVersion == ParserVersion && src.size == state.size && state.modifiedAt == src.modifiedAt && state.changedAt == src.changedAt && state.priority == int64(src.priority)
 	if unchangedMetadata {
 		return ingest.ReadRange{}, false, nil
 	}
@@ -517,10 +528,12 @@ func plannedReadRange(ctx context.Context, executor sessionExecutor, src source)
 	if found {
 		oldPrefix, err = prefixHash(path, state.cursor)
 		if err != nil {
-			return ingest.ReadRange{}, false, err
+			// The file may switch representations before this plan opens it.
+			// Keep a finite full-range plan and report the source locally at read time.
+			return ingest.ReadRange{End: src.size}, true, nil
 		}
 	}
-	appendOnly := found && state.identity == src.identity && state.parserVersion == ParserVersion && src.size > state.cursor && oldPrefix == state.prefixHash
+	appendOnly := found && state.identity == src.identity && state.parserVersion == ParserVersion && src.size > state.cursor && oldPrefix == anchor
 	if appendOnly {
 		appendOnly, err = canAppendSession(ctx, executor, state, src.client)
 		if err != nil {
@@ -545,6 +558,12 @@ type source struct {
 	size, modifiedAt  int64
 	changedAt         int64
 	stable            bool
+	readError         error
+}
+
+func (src source) observed() ingest.Source {
+	return ingest.Source{Client: src.client, Path: src.path, Priority: src.priority,
+		Identity: src.identity, Size: src.size, ModifiedAt: src.modifiedAt, ChangedAt: src.changedAt, Stable: src.stable}
 }
 
 type sourceState struct {
@@ -560,15 +579,16 @@ type sessionExecutor interface {
 }
 
 type sourceUpdate struct {
-	newSource    bool
-	movedFrom    string
-	path         string
-	appendOnly   bool
-	writeState   bool
-	sharedStream *ingest.Stream
-	state        sourceState
-	results      []Result
-	precondition sourcePrecondition
+	newSource       bool
+	movedFrom       string
+	path            string
+	appendOnly      bool
+	writeState      bool
+	sharedStream    *ingest.Stream
+	validateRollout func() error
+	state           sourceState
+	results         []Result
+	precondition    sourcePrecondition
 }
 
 type sourcePrecondition struct {
@@ -624,7 +644,7 @@ func commitUnchangedSessionCoverageTx(ctx context.Context, tx *sql.Tx, sources [
 		} else if err != nil {
 			return err
 		}
-		if err = coverage.Commit(ctx, inventoryID, src.path, src.identity, src.size, cursor); err != nil {
+		if err = coverage.Commit(ctx, inventoryID, src.path, src.identity, src.size, ingest.CoverageOffset(src.identity, src.size, cursor)); err != nil {
 			return err
 		}
 	}
@@ -650,8 +670,32 @@ func scanSourceExecWithCoordinator(ctx context.Context, executor sessionExecutor
 	return changed, docs, nil
 }
 
-func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src source, coordinator *ingest.Coordinator) (sourceUpdate, bool, error) {
+func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src source, coordinator *ingest.Coordinator) (update sourceUpdate, changed bool, err error) {
+	defer func() {
+		if ingest.IsFileReadFailure(err) {
+			err = ingest.SourceFailure(src.observed(), err)
+		}
+		if coordinator != nil && ingest.IsSourceReadError(err) {
+			coordinator.Discard(src.path, ingest.ConsumerSession)
+		}
+	}()
 	path := filepath.Clean(src.path)
+	if src.readError != nil {
+		return sourceUpdate{}, false, ingest.SourceFailure(src.observed(), src.readError)
+	}
+	state, found, err := loadSource(ctx, executor, path)
+	if err != nil {
+		return sourceUpdate{}, false, err
+	}
+	if ingest.CompressedIdentity(src.identity) || (found && ingest.CompressedIdentity(state.identity)) {
+		if !found {
+			state, found, err = loadMovedSource(ctx, executor, src.client, path, src.identity)
+			if err != nil {
+				return sourceUpdate{}, false, err
+			}
+		}
+		return prepareRolloutUpdate(ctx, executor, src, state, found)
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return sourceUpdate{}, false, err
@@ -660,15 +704,18 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
-	_, changedAt, stable := ingest.FileGeneration(info)
-	state, found, err := loadSource(ctx, executor, path)
-	if err != nil {
-		return sourceUpdate{}, false, err
+	// A scan can have legitimately skipped this source at planning time.
+	// If the captured generation was then replaced, report a local retry
+	// before attempting to obtain that skipped shared stream.
+	if src.stable && !ingest.SameGeneration(src.observed(), info) &&
+		(identity != src.identity || info.Size() <= src.size) {
+		return sourceUpdate{}, false, ingest.ErrSourceChanged
 	}
-	update := sourceUpdate{path: path, precondition: sourcePrecondition{identity: identity, size: info.Size(), modifiedAt: info.ModTime().UnixNano(), changedAt: changedAt}}
+	_, changedAt, stable := ingest.FileGeneration(info)
+	update = sourceUpdate{path: path, precondition: sourcePrecondition{identity: identity, size: info.Size(), modifiedAt: info.ModTime().UnixNano(), changedAt: changedAt}}
 	if !found {
 		// A rename preserves source ownership and avoids a full index rebuild.
-		state, found, err = loadSourceByIdentity(ctx, executor, identity)
+		state, found, err = loadMovedSource(ctx, executor, src.client, path, identity)
 		if err != nil {
 			return sourceUpdate{}, false, err
 		}
@@ -706,7 +753,9 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 			}
 		}
 	}
-	update.appendOnly = found && state.identity == identity && state.parserVersion == ParserVersion && info.Size() > state.cursor && oldPrefix == state.prefixHash
+	oldAnchor, _, _ := ingest.UnpackPrefix(state.prefixHash)
+	update.appendOnly = found && state.identity == identity && state.parserVersion == ParserVersion &&
+		(info.Size() > state.cursor || (update.movedFrom != "" && info.Size() == state.cursor)) && oldPrefix == oldAnchor
 	// An append may omit both session ID and cwd. Recover the established
 	// session from this source, never from another source or a filename.
 	var previousMeta Metadata
@@ -805,6 +854,23 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	} else {
 		update.state = sourceState{path: path, identity: identity, cursor: info.Size(), size: info.Size(), modifiedAt: info.ModTime().UnixNano(), changedAt: changedAt, prefixHash: prefix, priority: int64(src.priority), parserVersion: ParserVersion, partial: partial}
 	}
+	if src.client == "codex" {
+		f, err := os.Open(path)
+		if err != nil {
+			return sourceUpdate{}, false, err
+		}
+		start, previous := int64(0), ""
+		if update.appendOnly {
+			start, previous = state.cursor-int64(len(state.partial)), state.prefixHash
+		}
+		digest, err := ingest.ExtendPrefix(ctx, f, start, update.state.cursor-int64(len(partial)), previous)
+		_ = f.Close()
+		if err != nil {
+			return sourceUpdate{}, false, err
+		}
+		current := ingest.PackPrefix(prefix, digest, len(partial) > 0)
+		update.state.prefixHash = ingest.PackSessionPrefix(current, update.state.identity, state.prefixHash, state.identity, update.appendOnly)
+	}
 	encoded, err := json.Marshal(parserContext{Metadata: previousMeta, ProjectPriority: previousMeta.projectPriority, Multi: multi})
 	if err != nil {
 		return sourceUpdate{}, false, err
@@ -813,7 +879,23 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	return update, true, nil
 }
 
-func validateSourceUpdate(ctx context.Context, executor sessionExecutor, update sourceUpdate) error {
+func validateSourceUpdate(ctx context.Context, executor sessionExecutor, update sourceUpdate) (err error) {
+	defer func() {
+		if ingest.IsFileReadFailure(err) {
+			err = ingest.SourceFailure(ingest.Source{Path: update.path, Identity: update.state.identity}, err)
+		}
+	}()
+	if update.validateRollout != nil {
+		if err := update.validateRollout(); err != nil {
+			return ingest.SourceFailure(ingest.Source{Path: update.path, Identity: update.state.identity}, err)
+		}
+		if current, err := checkpointCurrent(ctx, executor, update); err != nil {
+			return err
+		} else if !current {
+			return ingest.ErrSourceChanged
+		}
+		return nil
+	}
 	if update.sharedStream != nil {
 		if err := update.sharedStream.ValidateCapturedRange(); err != nil {
 			return err
@@ -845,25 +927,11 @@ func validateSourceUpdate(ctx context.Context, executor sessionExecutor, update 
 	if identity != precondition.identity || ((!precondition.bounded && exactMismatch) || (precondition.bounded && boundedMismatch)) || prefix != precondition.prefixHash {
 		return ingest.ErrSourceChanged
 	}
-	state, found, err := loadSource(ctx, executor, update.path)
+	current, err := checkpointCurrent(ctx, executor, update)
 	if err != nil {
 		return err
 	}
-	if update.movedFrom != "" {
-		if found {
-			return ingest.ErrSourceChanged
-		}
-		state, found, err = loadSourceByIdentity(ctx, executor, precondition.identity)
-		if err != nil {
-			return err
-		}
-	} else if !found && !precondition.found {
-		state, found, err = loadSourceByIdentity(ctx, executor, precondition.identity)
-		if err != nil {
-			return err
-		}
-	}
-	if found != precondition.found || (found && !sameSourceState(state, precondition.state)) {
+	if !current {
 		return ingest.ErrSourceChanged
 	}
 	return nil
@@ -927,22 +995,45 @@ func loadSource(ctx context.Context, executor sessionExecutor, path string) (sou
 	}
 	return s, err == nil, err
 }
-func loadSourceByIdentity(ctx context.Context, executor sessionExecutor, identity string) (sourceState, bool, error) {
-	var s sourceState
-	err := executor.QueryRowContext(ctx, "SELECT source_path,identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,priority,parser_version,parser_context FROM session_sources WHERE identity=?", identity).Scan(&s.path, &s.identity, &s.cursor, &s.partial, &s.size, &s.modifiedAt, &s.changedAt, &s.prefixHash, &s.priority, &s.parserVersion, &s.parserContext)
-	if errors.Is(err, sql.ErrNoRows) {
-		return s, false, nil
+func loadMovedSource(ctx context.Context, executor sessionExecutor, client, path, identity string) (sourceState, bool, error) {
+	rows, err := executor.QueryContext(ctx, `SELECT source_path FROM session_sources WHERE identity=? AND source_path<>? ORDER BY source_path`, identity, path)
+	if err != nil {
+		return sourceState{}, false, err
 	}
-	return s, err == nil, err
+	defer rows.Close()
+	var moved string
+	for rows.Next() {
+		var old string
+		if err := rows.Scan(&old); err != nil {
+			return sourceState{}, false, err
+		}
+		// Either representation at the old path still owns its text.
+		if ingest.SourceGone(client, old, nil, os.Stat) {
+			moved = old
+			break
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return sourceState{}, false, err
+	}
+	if moved == "" {
+		return sourceState{}, false, nil
+	}
+	return loadSource(ctx, executor, moved)
 }
+
 func moveSource(ctx context.Context, executor sessionExecutor, old, new string) error {
 	if _, err := executor.ExecContext(ctx, "INSERT INTO session_sources(source_path,identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,priority,parser_version,scanned_at,parser_context) SELECT ?,identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,priority,parser_version,scanned_at,parser_context FROM session_sources WHERE source_path=?", new, old); err != nil {
 		return err
 	}
-	if _, err := executor.ExecContext(ctx, searchTextChanged+"UPDATE session_documents SET source_path=? WHERE source_path=?; UPDATE session_metadata SET source_path=? WHERE source_path=?; DELETE FROM session_sources WHERE source_path=?", new, old, new, old, old); err != nil {
+	if _, err := executor.ExecContext(ctx, searchTextChanged+"UPDATE session_documents SET source_path=? WHERE source_path=?", new, old); err != nil {
 		return err
 	}
-	return nil
+	if _, err := executor.ExecContext(ctx, "UPDATE session_metadata SET source_path=? WHERE source_path=?", new, old); err != nil {
+		return err
+	}
+	_, err := executor.ExecContext(ctx, "DELETE FROM session_sources WHERE source_path=?", old)
+	return err
 }
 func deleteSource(ctx context.Context, executor sessionExecutor, path string) error {
 	if _, err := executor.ExecContext(ctx, searchTextChanged+"DELETE FROM session_documents WHERE source_path=?", path); err != nil {
@@ -957,33 +1048,87 @@ func saveSource(ctx context.Context, executor sessionExecutor, s sourceState) er
 	_, err := executor.ExecContext(ctx, "INSERT INTO session_sources(source_path,identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,priority,parser_version,scanned_at,parser_context) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_path) DO UPDATE SET identity=excluded.identity,cursor=excluded.cursor,partial_line=excluded.partial_line,size=excluded.size,modified_at=excluded.modified_at,changed_at=excluded.changed_at,prefix_hash=excluded.prefix_hash,priority=excluded.priority,parser_version=excluded.parser_version,scanned_at=excluded.scanned_at,parser_context=excluded.parser_context", s.path, s.identity, s.cursor, s.partial, s.size, s.modifiedAt, s.changedAt, s.prefixHash, s.priority, s.parserVersion, time.Now().UTC().Format(time.RFC3339Nano), s.parserContext)
 	return err
 }
-func removeMissingSources(ctx context.Context, db *sql.DB, seen map[string]bool) error {
+func removeMissingSources(ctx context.Context, db *sql.DB, home string, seen map[string]bool) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err = removeMissingSourcesExec(ctx, tx, seen); err != nil {
+	if err = removeMissingSourcesExec(ctx, tx, home, seen); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func removeMissingSourcesExec(ctx context.Context, executor sessionExecutor, seen map[string]bool) error {
+// FinalizeInventory removes missing text projections after all accepted
+// batches have run, including paths that were present but unreadable.
+func FinalizeInventory(ctx context.Context, db *sql.DB, home string, sources []ingest.Source) error {
+	seen := make(map[string]bool, len(sources))
+	for _, source := range sources {
+		seen[source.Path] = true
+	}
+	return removeMissingSources(ctx, db, home, seen)
+}
+
+// removeMissingSourcesExec removes the text of sources the inventory did not
+// see. Discovery can miss a source that switches names while its directory is
+// read, so each path is checked again before its text goes.
+func removeMissingSourcesExec(ctx context.Context, executor sessionExecutor, home string, seen map[string]bool) error {
+	missing, err := fileSourcePaths(ctx, executor, func(path string) bool {
+		return !seen[path] && ingest.SourceGone(ingest.SourceClient(home, path), path, seen, os.Stat)
+	})
+	if err != nil {
+		return err
+	}
+	return deleteSources(ctx, executor, missing)
+}
+
+// fileSourcePaths lists the selected registered sources that are files.
+func fileSourcePaths(ctx context.Context, executor sessionExecutor, selected func(string) bool) ([]string, error) {
 	rows, err := executor.QueryContext(ctx, "SELECT source_path FROM session_sources WHERE identity != ? AND substr(source_path,1,5) != 'otel:'", replaceDocumentsSourceIdentity)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var path string
+		if err = rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		paths = append(paths, path)
+	}
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(paths, func(path string) bool { return !selected(path) }), nil
+}
+
+// deleteSources removes every document, metadata row and registry entry of
+// paths through the caller's executor, so a transaction covers all of them.
+// source_path is an UNINDEXED FTS5 column: filtering on it scans the whole
+// virtual table, so the documents of all paths are collected in one scan and
+// then deleted by rowid, which FTS5 looks up directly.
+func deleteSources(ctx context.Context, executor sessionExecutor, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	pathSet, err := sourcePathSet(paths)
+	if err != nil {
+		return err
+	}
+	rows, err := executor.QueryContext(ctx, "SELECT rowid FROM session_documents WHERE source_path IN "+sourcePathSetSQL, pathSet)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	var missing []string
+	var rowids []int64
 	for rows.Next() {
-		var p string
-		if err = rows.Scan(&p); err != nil {
+		var rowid int64
+		if err = rows.Scan(&rowid); err != nil {
 			return err
 		}
-		if !seen[p] {
-			missing = append(missing, p)
-		}
+		rowids = append(rowids, rowid)
 	}
 	if err = rows.Err(); err != nil {
 		return err
@@ -991,15 +1136,36 @@ func removeMissingSourcesExec(ctx context.Context, executor sessionExecutor, see
 	if err = rows.Close(); err != nil {
 		return err
 	}
-	for _, p := range missing {
-		if err = deleteSource(ctx, executor, p); err != nil {
+	if len(rowids) > 0 {
+		rowidSet, err := json.Marshal(rowids)
+		if err != nil {
 			return err
 		}
-		if _, err = executor.ExecContext(ctx, "DELETE FROM session_sources WHERE source_path=?", p); err != nil {
+		if _, err = executor.ExecContext(ctx, searchTextChanged+"DELETE FROM session_documents WHERE rowid IN (SELECT value FROM json_each(?))", string(rowidSet)); err != nil {
 			return err
 		}
 	}
-	return nil
+	if _, err = executor.ExecContext(ctx, "DELETE FROM session_metadata WHERE source_path IN "+sourcePathSetSQL, pathSet); err != nil {
+		return err
+	}
+	_, err = executor.ExecContext(ctx, "DELETE FROM session_sources WHERE source_path IN "+sourcePathSetSQL, pathSet)
+	return err
+}
+
+// sourcePathSetSQL expands the parameter built by sourcePathSet back into the
+// exact stored paths. A stored path is whatever bytes its source path had,
+// which need not be valid UTF-8, and JSON text cannot carry such bytes: each
+// path travels hex-encoded and is cast back to TEXT byte for byte, so the
+// comparison stays exact and the primary key indexes still apply.
+const sourcePathSetSQL = "(SELECT CAST(unhex(value) AS TEXT) FROM json_each(?))"
+
+func sourcePathSet(paths []string) (string, error) {
+	encoded := make([]string, len(paths))
+	for index, path := range paths {
+		encoded[index] = hex.EncodeToString([]byte(path))
+	}
+	set, err := json.Marshal(encoded)
+	return string(set), err
 }
 
 type visibleDocument struct {
@@ -1178,43 +1344,11 @@ func parsePreparedStream(ctx context.Context, client, path string, stream ingest
 	if start < 0 || offset > stream.Source.Size {
 		return nil, nil, ingest.ErrSourceChanged
 	}
-	byID := map[string]*Result{}
-	seed := *contextMeta
-	currentID := seed.SessionID
+	reducer := newSourceReducer(client, path, *contextMeta)
 	for batch := range stream.Batches {
 		for _, record := range batch.Records {
-			if record.Offset < start || record.Malformed {
-				continue
-			}
-			v := record.Value
-			id, doc, meta := extract(client, v, currentID)
-			if id != "" {
-				currentID = id
-			}
-			if id == "" {
-				id = currentID
-			}
-			if id == "" {
-				continue
-			}
-			if doc.Kind == "" {
-				doc = fixtureDocument(client, id, v)
-			}
-			if doc.SessionID == "" && doc.Kind != "" {
-				doc.SessionID = id
-			}
-			meta.SessionID = id
-			result := byID[id]
-			if result == nil {
-				result = &Result{Metadata: Metadata{Client: client, SessionID: id, SourcePath: filepath.Clean(path)}}
-				if id == seed.SessionID {
-					mergeMeta(&result.Metadata, seed)
-				}
-				byID[id] = result
-			}
-			mergeMeta(&result.Metadata, meta)
-			if doc.Kind != "" {
-				result.Documents = append(result.Documents, doc)
+			if record.Offset >= start {
+				reducer.consume(record)
 			}
 		}
 	}
@@ -1222,17 +1356,66 @@ func parsePreparedStream(ctx context.Context, client, path string, stream ingest
 	if err != nil {
 		return nil, nil, err
 	}
-	if last := byID[currentID]; last != nil {
+	return reducer.results(contextMeta), tail, nil
+}
+
+type sourceReducer struct {
+	client, path string
+	byID         map[string]*Result
+	seed         Metadata
+	currentID    string
+}
+
+func newSourceReducer(client, path string, seed Metadata) *sourceReducer {
+	return &sourceReducer{client: client, path: path, seed: seed, currentID: seed.SessionID, byID: map[string]*Result{}}
+}
+
+func (r *sourceReducer) consume(record ingest.Record) {
+	if record.Malformed {
+		return
+	}
+	id, doc, meta := extract(r.client, record.Value, r.currentID)
+	if id != "" {
+		r.currentID = id
+	} else {
+		id = r.currentID
+	}
+	if id == "" {
+		return
+	}
+	if doc.Kind == "" {
+		doc = fixtureDocument(r.client, id, record.Value)
+	}
+	if doc.SessionID == "" && doc.Kind != "" {
+		doc.SessionID = id
+	}
+	meta.SessionID = id
+	result := r.byID[id]
+	if result == nil {
+		result = &Result{Metadata: Metadata{Client: r.client, SessionID: id, SourcePath: r.path}}
+		if id == r.seed.SessionID {
+			mergeMeta(&result.Metadata, r.seed)
+		}
+		r.byID[id] = result
+	}
+	mergeMeta(&result.Metadata, meta)
+	if doc.Kind != "" {
+		result.Documents = append(result.Documents, doc)
+	}
+}
+
+func (r *sourceReducer) results(contextMeta *Metadata) []Result {
+	if last := r.byID[r.currentID]; last != nil {
 		*contextMeta = last.Metadata
 	}
-	out := make([]Result, 0, len(byID))
-	for _, result := range byID {
+	out := make([]Result, 0, len(r.byID))
+	for _, result := range r.byID {
 		if result.Project == "" {
-			result.Project = NormalizeProject(filepath.Dir(path))
+			result.Project = NormalizeProject(filepath.Dir(r.path))
 		}
 		out = append(out, *result)
 	}
-	return out, tail, nil
+	return out
 }
 
 // parseRange consumes only complete JSONL records. The unterminated suffix is
@@ -1815,7 +1998,10 @@ func Rebuild(ctx context.Context, db *sql.DB, home string) (ScanResult, error) {
 	return RebuildWithOptions(ctx, db, home, ScanOptions{})
 }
 
-// RebuildWithOptions replaces the rebuildable session index with optional aggregate progress reporting.
+// RebuildWithOptions replaces the rebuildable session index with optional
+// aggregate progress reporting. Every source is read again. A source that
+// cannot be read keeps its indexed documents, the others are replaced, and the
+// result carries the source failures as its error.
 func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options ScanOptions) (ScanResult, error) {
 	if options.Progress != nil {
 		options.Progress.Start()
@@ -1833,15 +2019,43 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 	if err != nil {
 		return ScanResult{}, err
 	}
+	var sourceErrors error
+	rebuilt, unread := map[string]bool{}, map[string]bool{}
+	var retry []string
 	result, err := scan(ctx, tx, paths, options.Progress,
 		func(src source) (bool, int, error) {
-			return scanSourceExecWithCoordinator(ctx, tx, src, options.Coordinator)
+			changed, documents, err := scanSourceExecWithCoordinator(ctx, tx, src, options.Coordinator)
+			if ctx.Err() == nil && ingest.IsSourceReadError(err) {
+				options.Failures.Remember(src.observed(), err, home, false)
+				sourceErrors = errors.Join(sourceErrors, err)
+				unread[filepath.Clean(src.path)] = true
+				if ingest.NeedsRetry(err) {
+					retry = append(retry, filepath.Clean(src.path))
+				}
+				return false, 0, nil
+			}
+			if err == nil {
+				options.Failures.Clear(src.path)
+				rebuilt[filepath.Clean(src.path)] = true
+			}
+			return changed, documents, err
 		},
-		func(seen map[string]bool) error {
-			return removeMissingSourcesExec(ctx, tx, seen)
-		},
+		func(map[string]bool) error { return nil },
 	)
 	if err != nil {
+		return result, err
+	}
+	// The index before this transaction still holds the sources to keep.
+	kept, err := fileSourcePaths(ctx, db, func(path string) bool {
+		return unread[path] || !rebuilt[path] && !ingest.SourceGone(ingest.SourceClient(home, path), path, unread, os.Stat)
+	})
+	if err != nil {
+		return result, err
+	}
+	if err = restoreSources(ctx, db, tx, kept); err != nil {
+		return result, err
+	}
+	if err = replaySources(ctx, tx, retry); err != nil {
 		return result, err
 	}
 	if _, err = store.MintSessionIndexEpoch(ctx, tx); err != nil {
@@ -1850,7 +2064,70 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 	if err = tx.Commit(); err != nil {
 		return ScanResult{}, err
 	}
-	return result, nil
+	return result, sourceErrors
+}
+
+// restoreSources copies the committed rows of paths into tx, which deleted them.
+func restoreSources(ctx context.Context, db *sql.DB, tx *sql.Tx, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	pathSet, err := sourcePathSet(paths)
+	if err != nil {
+		return err
+	}
+	for _, table := range []struct{ name, columns string }{
+		{"session_sources", "source_path,identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,priority,parser_version,scanned_at,parser_context"},
+		{"session_metadata", "source_path,client,session_id,project,model,parser_version,first_at,last_at"},
+		{"session_documents", "source_path,client,session_id,event_at,kind,text"},
+	} {
+		if err := copyRows(ctx, db, tx, table.name, table.columns, pathSet); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// replaySources keeps the checkpoints of paths, which may still match their
+// sources, from standing in for reading them in full.
+func replaySources(ctx context.Context, tx *sql.Tx, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	pathSet, err := sourcePathSet(paths)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE session_sources SET parser_version=-1 WHERE source_path IN "+sourcePathSetSQL, pathSet)
+	return err
+}
+
+func copyRows(ctx context.Context, db *sql.DB, tx *sql.Tx, table, columns, pathSet string) error {
+	rows, err := db.QueryContext(ctx, "SELECT "+columns+" FROM "+table+" WHERE source_path IN "+sourcePathSetSQL+" ORDER BY rowid", pathSet)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	values := make([]any, strings.Count(columns, ",")+1)
+	targets := make([]any, len(values))
+	for index := range values {
+		targets[index] = &values[index]
+	}
+	insert := "INSERT INTO " + table + "(" + columns + ") VALUES(?" + strings.Repeat(",?", len(values)-1) + ")"
+	for rows.Next() {
+		if err := rows.Scan(targets...); err != nil {
+			return err
+		}
+		for index, value := range values {
+			if blob, ok := value.([]byte); ok && len(blob) == 0 {
+				values[index] = []byte{} // An empty blob scans as nil bytes, which bind as NULL.
+			}
+		}
+		if _, err := tx.ExecContext(ctx, insert, values...); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 // ScanCodexFixture remains a small test adapter for the explicit fixture

@@ -69,6 +69,40 @@ func quotaClientFromJSON(t *testing.T, data map[string]any, name string) map[str
 	return nil
 }
 
+func TestQuotaCommandProjectsInvalidatedClaudeWithoutFailure(t *testing.T) {
+	withTestHome(t, t.TempDir())
+	state := filepath.Join(t.TempDir(), "state")
+	seedQuotaState(t, state, func(s *quota.Settings) {
+		s.ProbeEnabled, s.ProbeClients = true, []quota.Client{quota.ClientClaude}
+	}, "claude")
+	db, err := store.Open(t.Context(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.DB.Exec(`INSERT INTO quota_envelopes_v2(client,capture_gate,context_generation,invalidated_at,invalidated_reason,
+		failure,failure_observed_at) VALUES('claude','blocked',1,'2026-11-20T00:00:00Z','context_changed',
+		'probe_failed','2026-11-20T00:01:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	client := quotaClientFromJSON(t, runJSON(t, "--state-dir", state, "--format", "json", "quota"), "claude")
+	if client["failure"] != nil || client["source"] != nil || client["observed_at"] != nil || client["tightest_window_key"] != nil ||
+		client["reset_allowance_reason"] != "not_reported" || client["plan_reason"] != "not_reported" || client["quota_context"] == nil {
+		t.Fatalf("invalidated quota JSON: %+v", client)
+	}
+	if windows, ok := client["windows"].([]any); !ok || len(windows) != 0 {
+		t.Fatalf("invalidated quota windows = %#v", client["windows"])
+	}
+	var out bytes.Buffer
+	if err := run([]string{"--state-dir", state, "quota"}, bytes.NewReader(nil), &out); err != nil {
+		t.Fatal(err)
+	}
+	const want = "Claude, plan not reported\n  account attribution cannot be confirmed\n"
+	if out.String() != want {
+		t.Fatalf("invalidated quota text = %q, want %q", out.String(), want)
+	}
+}
+
 func TestQuotaCommandOnAFreshInstallReportsReadingOff(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "state")
 	withTestHome(t, t.TempDir())
@@ -135,11 +169,14 @@ func TestQuotaCommandRendersFiguresAsText(t *testing.T) {
 	for _, want := range []string{
 		"Claude, plan not reported, via claude_statusline", "account attribution cannot be confirmed",
 		"5-hour window", "64%", "tightest", "(observed ", "(via claude_statusline)",
-		"reset allowance: " + quotaReasonPhrase(strPtr(string(quota.ReasonNotReported))),
 	} {
 		if !strings.Contains(text.String(), want) {
 			t.Fatalf("text output %q does not contain %q", text.String(), want)
 		}
+	}
+	// No allowance object means no line: an unavailable count reads as a figure.
+	if strings.Contains(text.String(), "reset allowance") {
+		t.Fatalf("text output %q names a reset allowance nobody reported", text.String())
 	}
 }
 
@@ -241,6 +278,22 @@ func TestQuotaCommandRendersUnavailableResetAllowanceTotal(t *testing.T) {
 	}
 	if want := "reset allowance: 3 remaining, total not reported"; !strings.Contains(text.String(), want) {
 		t.Fatalf("text output %q does not contain %q", text.String(), want)
+	}
+
+	database, err = store.Open(context.Background(), state)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if _, err := database.DB.Exec(`UPDATE quota_envelopes_v2 SET reset_remaining=0,reset_has_remaining=0 WHERE client='codex'`); err != nil {
+		t.Fatal(err)
+	}
+	database.Close()
+	text.Reset()
+	if err := run([]string{"--state-dir", state, "quota"}, bytes.NewReader(nil), &text); err != nil {
+		t.Fatalf("text quota: %v", err)
+	}
+	if !strings.Contains(text.String(), "Codex, ") || strings.Contains(text.String(), "reset allowance") {
+		t.Fatalf("text output %q names an allowance without any count", text.String())
 	}
 }
 
@@ -380,6 +433,12 @@ func TestDesktopQuotaRefreshReturnsDueAlertsForTheAppToDeliver(t *testing.T) {
 		t.Fatalf("probes = codex %d, claude %d, want one each", fake.codexCalls, fake.claudeCalls)
 	}
 	alerts := quotaRefreshAlerts(t, data)
+	if _, ok := data["state_root_id"]; ok {
+		t.Fatal("unguarded refresh emitted root proof")
+	}
+	if len(alerts) != 1 || alerts[0]["generation"] != 0.0 || !strings.HasPrefix(fmt.Sprint(alerts[0]["id"]), "qa2.") {
+		t.Fatal("incorrect Codex generation or ID", alerts)
+	}
 	if len(alerts) != 1 || alerts[0]["client"] != "codex" || alerts[0]["kind"] != "threshold" || alerts[0]["threshold"] != 75.0 ||
 		alerts[0]["used_percent"] != 80.0 || alerts[0]["window_minutes"] != 300.0 || alerts[0]["id"] == "" {
 		t.Fatalf("alerts = %+v, want one Codex threshold notice at 75 naming the window length and figure", alerts)
@@ -405,6 +464,88 @@ func TestDesktopQuotaRefreshReturnsDueAlertsForTheAppToDeliver(t *testing.T) {
 	if after := quotaRefreshAlerts(t, runJSON(t, "--state-dir", state, "--format", "json", "desktop", "quota-refresh", "--manual")); len(after) != 0 {
 		t.Fatalf("alerts after acknowledgement = %+v, want none", after)
 	}
+}
+
+func TestDesktopQuotaAlertEnvelopeCycleBinding(t *testing.T) {
+	ctx := context.Background()
+	state := t.TempDir()
+	core, err := store.Open(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	lock, err := store.AcquireQuotaRefreshLock(ctx, state, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	s := quota.NewWritableStore(core)
+	now := time.Now().UTC()
+	cycle, err := s.BeginRefreshCycle(ctx, lock, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := s.ReconcileQuotaDelivery(ctx, cycle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := g.ApplyClaudeIdentity(ctx, quota.IdentityObservation{State: quota.IdentitySignedOut}, time.Time{}, time.Time{})
+	if err != nil || identity.Generation != 1 {
+		t.Fatal(identity, err)
+	}
+	out, err := s.CommitClaudeUsage(ctx, cycle, 1, quota.ClaudeProseResult{Windows: []quota.Observation{{WindowKey: "five_hour", UsedPercent: 90, ResetsAt: now.Add(time.Hour)}}}, identity)
+	if err != nil || out != quota.WriteCommitted {
+		t.Fatal(out, err)
+	}
+	due, err := quota.DueAlerts(ctx, s, true, map[quota.Client]bool{quota.ClientClaude: true}, quota.AlertConfig{Enabled: true, Thresholds: []float64{75}}, now)
+	if err != nil || len(due) != 1 {
+		t.Fatal(due, err)
+	}
+	settings := quota.Settings{ProbeEnabled: true, AlertsEnabled: true, AlertThresholds: []float64{75}}
+	check := func(c quota.RefreshCycle, guard *quota.QuotaDeliveryGuard, wantProof bool) {
+		t.Helper()
+		var buf bytes.Buffer
+		result, err := desktopQuotaAlertEnvelope(ctx, s, c, guard, settings, map[quota.Client]quota.Reason{quota.ClientClaude: ""}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeEnvelope(&buf, "json", "desktop.quota-refresh", result, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		var wire struct {
+			Data struct {
+				Root   *string `json:"state_root_id"`
+				Alerts []struct {
+					ID         string
+					Generation *int64
+				}
+			}
+		}
+		if err := json.Unmarshal(buf.Bytes(), &wire); err != nil {
+			t.Fatal(err)
+		}
+		if !wantProof {
+			if wire.Data.Root != nil || len(wire.Data.Alerts) != 0 {
+				t.Fatal("unbound Claude proof", buf.String())
+			}
+			return
+		}
+		if wire.Data.Root == nil || *wire.Data.Root != g.StateRootID() || len(wire.Data.Alerts) != 1 || wire.Data.Alerts[0].Generation == nil || *wire.Data.Alerts[0].Generation != 1 || wire.Data.Alerts[0].ID != due[0].ID {
+			t.Fatal(buf.String())
+		}
+	}
+	check(cycle, g, true)
+	missing, err := desktopQuotaAlertEnvelope(ctx, s, cycle, g, settings, nil, now)
+	if err != nil || len(missing.Alerts) != 0 {
+		t.Fatalf("missing provider outcome emitted alerts: %+v: %v", missing.Alerts, err)
+	}
+	check(cycle, nil, false)
+	next, err := s.BeginRefreshCycle(ctx, lock, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(next, g, false)
+	check(cycle, g, false)
 }
 
 func TestDesktopQuotaRefreshWithReadingOffProbesAndEvaluatesNothing(t *testing.T) {
@@ -1155,22 +1296,43 @@ func TestDesktopQuotaStatusLineResolvesRelativeStateDirToAbsolute(t *testing.T) 
 }
 
 func TestDesktopQuotaRefreshUsesCrossProcessLock(t *testing.T) {
+	const peer = "quota-refresh-lock-peer"
+	if len(os.Args) >= 4 && os.Args[len(os.Args)-3] == peer {
+		state, wantBusy := os.Args[len(os.Args)-2], os.Args[len(os.Args)-1] == "busy"
+		var out bytes.Buffer
+		err := run([]string{"--state-dir", state, "--format", "json", "desktop", "quota-refresh", "--local-only"}, bytes.NewReader(nil), &out)
+		if wantBusy && !errors.Is(err, store.ErrStateBusy) || !wantBusy && err != nil {
+			t.Fatalf("peer wants contention=%t, got %v, output %s", wantBusy, err, &out)
+		}
+		return
+	}
 	home := t.TempDir()
-	withTestHome(t, home)
-	state := filepath.Join(t.TempDir(), "state")
-	seedQuotaState(t, state, func(s *quota.Settings) { s.ProbeEnabled = true })
+	state := filepath.Join(home, "state")
+	seedQuotaState(t, state, func(s *quota.Settings) {})
 	lock, err := store.AcquireQuotaRefreshLock(context.Background(), state, 0)
 	if err != nil {
 		t.Fatalf("AcquireQuotaRefreshLock: %v", err)
 	}
-	defer lock.Release()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
-	defer cancel()
-	opts := &commandOptions{stateDir: state, format: "json", stdin: bytes.NewReader(nil), stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}}
-	if err := runDesktopQuotaRefresh(ctx, opts, false); err == nil {
-		t.Fatal("a second refresh crossed the held quota-refresh lock")
+	t.Cleanup(func() {
+		if lock != nil {
+			_ = lock.Release()
+		}
+	})
+	runPeer := func(expect string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDesktopQuotaRefreshUsesCrossProcessLock$",
+			"-test.timeout=20s", "--", peer, state, expect)
+		cmd.Env = append(os.Environ(), "HOME="+home, "CFFIXED_USER_HOME="+home)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("peer %s: %v\n%s", expect, err, output)
+		}
 	}
+	runPeer("busy")
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
+	lock = nil
+	runPeer("admitted")
 }
 
 func TestDesktopQuotaStatusLineMigrationSaveFailureKeepsOriginalRoute(t *testing.T) {

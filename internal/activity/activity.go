@@ -8,12 +8,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/kitdine/agent-deck/internal/ingest"
 )
 
 const maxMetadataLength = 256
@@ -316,11 +317,11 @@ func Merge(records []Record) []Detail {
 // ReadDetails parses a source on demand and returns only safe metadata for one
 // logical session. Raw tool input and output are never retained.
 func ReadDetails(path, client, sessionID string) ([]Detail, error) {
-	file, err := os.Open(path)
+	file, closeFile, err := ingest.OpenRolloutContent(client, path)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer closeFile()
 	parser := NewParser(client, path)
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 4096), 8<<20)
@@ -360,11 +361,11 @@ func ReadDetailsPage(path, client, sessionID string, page, limit int, all bool) 
 		}
 		keep = page * limit
 	}
-	file, err := os.Open(path)
+	file, closeFile, err := ingest.OpenRolloutContent(client, path)
 	if err != nil {
 		return Page{}, err
 	}
-	defer file.Close()
+	defer closeFile()
 	parser := NewParser(client, path)
 	started := map[string]Detail{}
 	selected := make([]Detail, 0, keep)

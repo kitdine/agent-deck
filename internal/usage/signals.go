@@ -32,7 +32,7 @@ func upsertWorkSignalTx(ctx context.Context, tx *sql.Tx, signal turnSignal, path
 	}
 	var existingPath, existingState string
 	var existingIndexed int
-	lookupErr := tx.QueryRowContext(ctx, `SELECT w.source_path,w.state,CASE WHEN f.path IS NULL THEN 0 ELSE 1 END FROM usage_work_signals w LEFT JOIN usage_source_files f ON f.path=w.source_path WHERE w.client=? AND w.session_id=? AND w.turn_index=?`,
+	lookupErr := tx.QueryRowContext(ctx, `SELECT w.source_path,w.state,CASE WHEN f.path IS NULL OR f.changed_at<0 THEN 0 ELSE 1 END FROM usage_work_signals w LEFT JOIN usage_source_files f ON f.path=w.source_path WHERE w.client=? AND w.session_id=? AND w.turn_index=?`,
 		signal.client, signal.session, signal.turnIndex).Scan(&existingPath, &existingState, &existingIndexed)
 	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
 		return lookupErr

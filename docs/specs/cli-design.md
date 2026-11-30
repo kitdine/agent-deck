@@ -1,7 +1,7 @@
 ---
 status: active
-version: 37
-updated: 2026-11-16
+version: 39
+updated: 2026-11-29
 created: 2026-07-14
 ---
 
@@ -52,14 +52,17 @@ The first release will not:
   gains an interactive graphical mode, and the CLI remains complete and
   supported on its own. See Desktop Application;
 - issue an authenticated request of its own to a vendor billing, subscription,
-  or usage API. Subscription quota (menu bar, widget, and `agentdeck quota`;
-  see Local State) does not cross this line: it invokes the user's own
+  or usage API. Subscription quota (see Subscription Quota) does not cross this
+  line: a desktop refresh or an explicit sample may invoke the user's own
   already-authenticated Codex or Claude client command and reads what that
-  command reports on stdout, touching no credential and making no request of
-  its own to any vendor endpoint. The reported figures are the client's own
+  command reports on stdout, and Claude quota also reads non-credential account
+  and quota cache fields of the client's local configuration file. The Widget
+  reads only the App Group projection, and `agentdeck quota` reads only stored
+  state and that local file. None of them touches a credential or makes a request
+  of its own to any vendor endpoint. The reported figures are the client's own
   report, not an AgentDeck measurement — no vendor field surfaced here is a
-  published API contract, and a field the client does not report renders as an
-  explicit reason rather than an AgentDeck estimate;
+  published API contract, and a field the client does not report is shown with an
+  explicit reason or omitted as that field's rule says, never estimated;
 - select, store, or refresh a client account, plan, or OAuth token; probe a
   configured endpoint to verify that a relay or wrapper reaches the upstream its
   provider names or forwards whatever a client's own authentication requires; or
@@ -291,6 +294,16 @@ backup configuration.
 
 No `providers.json` is used by AgentDeck. Legacy files are not imported or
 modified automatically.
+
+`scan-worker-diagnostics.log` is the scan worker's private failure log beside
+the scan receipts. Each failed serving round, including refreshes after the day
+snapshot settles, appends one line keyed by its round: the stage, affected
+domain, public classification code, error type chain, SQLite result-code names,
+and file-operation and errno names. It never contains error text, paths, or
+session content, and an identifier the worker could not have generated is
+written as `invalid`. The file is mode `0600`, refuses a symbolic link, rotates
+once at 256 KiB, and is never included in a portable backup. Public result codes
+and receipts are unchanged by it.
 
 `project-attribution.enabled` is an empty `0600` machine-local derived-state
 marker. Its absence lets managed client functions bypass AgentDeck without
@@ -1255,10 +1268,57 @@ check.
 Usage scanning reads existing JSONL files read-only:
 
 ```text
-~/.codex/sessions/**/*.jsonl
-~/.codex/archived_sessions/*.jsonl
+~/.codex/sessions/**/*.{jsonl,jsonl.zst}
+~/.codex/archived_sessions/**/*.{jsonl,jsonl.zst}
 ~/.claude/projects/**/*.jsonl
 ```
+
+Each of these roots may itself be a symbolic link. Every reader follows it and
+stores source paths in the root's own spelling. Linked directories below a root
+are not followed. A root link that loops or leads nowhere is a directory that
+cannot be listed, and so is a root below such a link. A source that is itself
+such a link is unreadable, and so is a known source below a directory link of
+that kind. Such a directory link above no known source is not reported. The
+usage and session indexes name the known sources; when one of them cannot be
+opened, the other one still does.
+
+The stored source path omits the Codex `.zst` suffix. When both files exist
+at that logical path, the plain JSONL wins. A directory, a link that leads
+nowhere or another name that is no regular file does not hide the other
+representation. The scanner and session index use
+decoded byte offsets. A change between plain JSONL and Zstandard preserves
+the committed records when the decoded prefix matches, and parses only the
+added complete records. Legacy checkpoints use their original anchors until
+a new scan can store a full-prefix digest. Compressed sources are streamed
+with a 64 MiB window and a 4 GiB decoded output limit. Individual records
+use the same reading rules as plain JSONL.
+The decoder writes no temporary transcript. A decode error or a changed
+physical generation leaves that source's prior facts and checkpoint intact.
+The scan publishes readable sources, completes removals, ownership and
+classification. `scan`, `session scan` and `usage scan` then report partial
+coverage in text and JSON, with a warning per source that gives its category,
+its logical path relative to the user home and the reason. Doctor and desktop
+health group these sources by category and reason, with a count and without
+transcript text.
+
+The scanner remembers a compressed source whose content is invalid, truncated,
+empty or over a decoder limit, and skips that physical generation until the
+file, the decoder or its limits change. Open, read and permission failures are
+not remembered, and each scan retries them. `usage rebuild` and
+`session rebuild` read every source again. A source it could not read keeps its
+indexed data, and the next scan reads it in full even when its metadata still
+matches the checkpoint. Damaged failure records are discarded and rebuilt.
+
+A Codex source counts as removed only when neither its `.jsonl` nor its
+`.jsonl.zst` file exists at the time of removal. A Claude source has only its
+`.jsonl` file. A path whose parent is not a directory does not exist, and a
+directory in place of the file is no source. A source is not removed while its
+name or the nearest existing directory above it is a link that loops or leads
+nowhere. A directory that cannot be listed is reported as an unreadable source,
+and no source below it counts as removed. This holds beside a readable Codex
+source of the directory's logical name; that issue's path ends in a slash.
+An incomplete final record in an immutable compressed rollout is not stored,
+does not contribute a record and does not leave its coverage pending.
 
 The importer may read user-message text, allowlisted tool arguments, and shell
 command strings transiently while it classifies a turn and derives file and
@@ -1320,7 +1380,7 @@ Scanning is incremental per source: a stable per-file cursor plus append
 verification means unchanged content is never re-read. A full re-read happens
 only when a source is mutated, when a rebuild is forced, or when the stored
 parser version differs from the current one — the last of which makes the first
-scan after a parser-version release cost as much as a first-ever scan.
+scan after a parser-version release read as much as a first-ever scan.
 Schema 25 stores the platform change-time component beside identity, size, and
 mtime. On supported filesystems an unchanged tuple avoids reopening every source
 for an anchor hash; migrated zero values and platforms without stable change time
@@ -1456,7 +1516,17 @@ from launching.
 The wrapper waits for every started child and propagates a failed client exit
 as a runtime failure in text and JSON modes. If wrapper bookkeeping or scanning
 cannot prove the source range, it closes the run as `estimated` rather than
-leaving an incomplete or falsely exact run.
+leaving an incomplete or falsely exact run. When the final scan cannot read a
+source of the run's client, the run stays exact only if the source has the same
+file generation as before the client started. Otherwise the run closes as
+`estimated` with `wrapper_cleanup_failed` and the command exits `1`. A
+directory that cannot be listed has no generation to compare. A link that could
+not be resolved at either end and has the same generation and target does not
+affect the run. If such a link
+appeared on the path of a source, changed or was removed in between, the run
+closes the same way even when the final scan reports no unreadable source. A source first
+observed or restored during a managed run can bind only events at or after its
+start.
 
 Client lifecycle Hooks are the supported source of those boundaries.
 `agentdeck usage hook setup|status|remove [--client codex|claude|all]` follows
@@ -1546,8 +1616,8 @@ Schema v13 adds source-owned safe tool-call metadata. Parser version 3 rebuilds
 each source atomically to populate it. Tool-call identity uses the logical
 client/session call ID, never the source path; duplicate archives therefore do
 not duplicate activity, and candidate-only orphan recovery re-homes tool
-ownership when an original or archive disappears. The last real source removal
-deletes its tool metadata. Source mutation, parser-version rebuild, and failed
+ownership when an original or archive disappears. If the last source
+disappears, the tool records remain available to usage queries. Source mutation, parser-version rebuild, and failed
 candidate retry retain the same atomicity and unchanged-source isolation
 guarantees as usage events.
 
@@ -1564,20 +1634,34 @@ upgraded database backfills classifications instead of showing empty signals.
 The core database schema at that historical boundary was v21.
 
 Usage parser version 8 restores current Codex work-signal envelopes and replays
-older Codex source projections on the next normal scan. Claude sources already
-at parser version 7 remain current; this Codex-only upgrade does not force their
-replay. Derived Activity/Workflow/Tooling values may change as missing history
-is recovered; usage event identity and token facts remain authoritative.
+older Codex source projections on the next normal scan. That Codex-only upgrade
+did not change the Claude parser. Derived Activity/Workflow/Tooling values may
+change as missing history is recovered; usage event identity and token facts
+remain authoritative.
 
-When an event-owning source disappears, its events remain temporarily orphaned
-until the same scan can re-home matching stable keys. Recovery combines each
-inventory entry's client with its persisted source-session cursor and force
-rebuilds only unchanged sources for affected client/session pairs. Added,
-appended, and mutated paths continue through their normal incremental
-classification, unrelated unchanged sources are never opened, and a source
-with no candidate copy is removed without scanning unrelated history. A failed
-candidate read preserves the orphan events, run bindings, session aggregation,
-and cumulative cursor state for retry and prevents checkpoint advancement.
+Usage parser version 9 records per-request pricing facts. The first normal scan
+after the upgrade reads every present source at an older version once, plain or
+compressed, of both clients; no older version stays current. A Codex source at
+version 8 or a Claude source at version 7 or 8 only gains facts for the requests
+it owns and whose stored values it still proves. Its events, tool metadata, work
+signals, sessions, run bindings and OTel ownership are not rewritten, and
+records past the stored cursor are imported as an append. Other older sources
+and replaced content follow the source-atomic rebuild above. Facts and the new
+version commit together per source, so an interrupted or failed scan resumes
+with the remaining sources. Requests whose source is gone keep no facts. The
+session index parser version is unchanged.
+
+When an event-owning source disappears, the usage store retains events, tool
+metadata, work signals, run bindings, and session aggregates. Existing
+duplicate sources for the affected client and session are eligible to re-home
+matching stable keys, and copies discovered later use the same stable keys. A
+`usage rebuild` that could not read a source leaves pending transfers to the
+next scan. A scan ends them, and a stored source of an affected session that it
+could not see, such as one below a directory it could not list, is read in full
+when it is next seen.
+Retention does not cause unchanged files to be opened in later routine scans.
+The session search index continues to remove text and metadata when the last
+physical representation of its source disappears.
 
 Each inventory classifies paths as added, appended, mutated, or removed. Normal
 scan and watch pass only classified paths to the content scanner; an unchanged
@@ -1590,9 +1674,9 @@ hard mutations rather than being accepted as append-only growth. Byte
 revalidation applies even when the final size and modification time match the
 inventory entry, while remaining bounded to the cursor anchor and the snapshot
 suffix instead of rereading the complete historical prefix.
-Reset/replacement and removed-source cleanup are source-level transactions that
-atomically update source state, events, exact-run source metadata, and session
-aggregation. `watch --domains usage` does not create or open the session store.
+A content reset replaces the affected source's events, exact-run source
+metadata and session aggregation in one transaction. A missing source keeps
+its committed usage facts through routine scan and explicit rebuild. `watch --domains usage` does not create or open the session store.
 
 `usage rebuild` also operates one source transaction at a time instead of
 deleting all rebuildable usage tables before scanning. A failed source keeps
@@ -2031,6 +2115,9 @@ process display zone and renders absent or invalid values as `—`.
 processed and total source-file counts, approved-document count, and skipped
 source count. Progress never names a source or includes source content, stays
 off stdout so JSON remains machine-readable, and `--quiet` suppresses it.
+`session rebuild` keeps the indexed documents and metadata of a source it
+cannot read, rebuilds the others, and reports partial coverage with source
+warnings. Text `--quiet` still emits these warnings.
 
 Non-interactive `session show` is a bounded, sectioned read view. It always
 renders metadata and approved `DOCUMENTS`; `--activity` adds only the existing
@@ -2093,13 +2180,24 @@ The ordered rules are:
 - `claude-mem-sdk-map-v1` uses an enabled optional adapter's exact session
   mapping to classify auxiliary activity.
 - `codex-otel-tui-background-v1` infers Auxiliary for admitted OTel-owned
-  `codex-app-server/codex-tui` conversations. A rollout-less TUI main session
+  `codex-app-server/codex-tui` and `codex-app-server/T3_Code` conversations. A rollout-less TUI main session
   can also match this inference.
 - `codex-otel-exec-work-v1` keeps admitted OTel-owned
   `codex_exec/codex_exec` conversations in Work, including ephemeral user
   sessions. Exec Memories activity can also appear in Work.
 - `default-work-v1` supplies Work when earlier evidence and diagnostics yield
   no other result. Defaults do not participate as explicit purpose evidence.
+
+Completed SSE usage from `codex-app-server/T3_Code` is admitted for
+rollout-less threads under the same OTel ownership rules. A canonical
+`rollout-….jsonl.zst` provides JSONL evidence, and restoring JSONL facts
+retracts any OTel usage contribution for that thread in the publication
+transaction. A canonically named rollout in the current accepted inventory
+blocks new OTel usage for its thread until its facts are published. This covers
+a running or cancelled round and a read failure, and keeps usage that is
+already counted. Retained usage without a checkpoint whose source no longer
+exists does not delay ownership readiness. Retained usage of an existing source
+that cannot be read and whose thread was never assessed does.
 
 These Codex rules apply across admitted producer versions, including 0.165.0.
 The old `codex-otel-background-v1` automatic evidence is retired on normal
@@ -2329,6 +2427,8 @@ write action; it holds no state of its own that matters.
   domain are distinct from Release/Perf. Real simultaneous Debug/installed-App
   operation was explicitly user-waived for this topic; native/helper and stand-in
   evidence is not a claim of a real dual-App run.
+- **Quota presentation.** Codex and Claude use the same menu-bar card and Widget
+  layout; plan, sign-in, source and percentage rules are in Subscription Quota.
 - **Menu-bar surface.** Five panels — quota, usage, breakdown, attribution, and
   sessions — plus an unfiltered rhythm block, a notice strip carrying refresh,
   Widget-publication, schema and health detail, and a provider footer. Client
@@ -2363,38 +2463,126 @@ write action; it holds no state of its own that matters.
   updates are event driven and have no refresh period: while on, a source-file
   change requests one finite update, and wake or re-enabling requests one finite
   reconciliation for changes no event reported; a burst of these during a
-  running update merges into exactly one follow-up. While off, the App neither
-  watches log files nor polls them. Manual and provider-switch requests remain
-  available either way. Quota refresh keeps its own single-flight lane and
-  schedule and never requests a data update.
-- **Settings.** Exactly four preferences: automatic local-data updates (stored
+  running update merges into exactly one follow-up. Automatic updates are
+  rate-limited: after a round ends in failure the next automatic round waits
+  30 seconds, doubling after each further failure up to 15 minutes, and a fully
+  successful round resets the wait; source-change updates also start at least
+  30 seconds after the previous round began, still delivering the last change.
+  While off, the App neither watches log files nor polls them. Manual,
+  provider-switch, and Settings-commit requests remain available either way and
+  are never delayed by these limits. Quota refresh keeps its own single-flight
+  lane and schedule and never requests a data update.
+- **Settings.** General Settings has exactly four preferences: automatic local-data updates (stored
   under the former periodic-refresh preference: a stored value, including an
   explicit off, is kept; an absent value is on, matching the file watching
   earlier builds always ran), the menu-bar value
   (cost, tokens, or icon), the menu-bar scope (all clients, or follow the
   panel filter), and start at login. The login-item control renders what
   `SMAppService` reports, never what the toggle intended, so a refusal is
-  visible rather than silently assumed.
+  visible rather than silently assumed. Quota Settings separately exposes
+  reading, the base background probe interval, StatusLine consent, alerts, the
+  alert thresholds, and reset notifications.
 - **Widget.** A sandboxed WidgetKit extension offering five kinds — magnitude,
   composition, trust, rhythm, and quota — at all three system sizes, fifteen
   configurations in total. It reads only a redacted App Group projection through
-  the shared bounded 8 MiB reader; missing, container, unreadable and unsupported
-  version outcomes stay typed and local. Each provider emits one entry at its
-  actual invocation time and clamps the next request to 3–5 minutes, using four
-  minutes for absent, malformed or failed-load hints. The host publisher writes
-  every accepted projection, reloads only semantically affected kinds, reloads
-  none for an empty diff, and uses one all-kind recovery after an unknown
-  baseline. The Widget never runs the helper, reaches the databases, probes host
-  presence, or sees a source path. The signed application and Widget declare
-  `N2FZ2FNRTU.group.com.kitdine.agentdeck`; automated build, sandbox, localization
-  and render tests cover all five kinds and three sizes. Installed WidgetKit
-  registration/container access, real callback timing, representative intent
-  configuration, and real-data rendering across all fifteen configurations remain
-  native acceptance gaps until performed under explicit installation/GUI authority
-  or covered by an explicit user waiver.
+  the shared bounded 8 MiB reader; missing, container, unreadable and
+  unsupported version outcomes stay typed and local. Each provider emits an
+  entry at its actual invocation time, the quota Widget also one at each known
+  expiry of a shown sign-in or plan, whether before or after the next request,
+  and clamps the next request to 3–5 minutes, using four minutes for absent,
+  malformed or failed-load hints. The host publisher writes every accepted
+  projection, reloads only semantically affected kinds, reloads none for an
+  empty diff (with the sign-in exception below), and uses one all-kind recovery
+  after an unknown baseline. A sign-in expiry that only moves later is normally
+  an empty diff; the publisher still reloads the quota Widget when the new
+  expiry of a shown sign-in or plan has not passed and either that client has no
+  recorded delivery, or the new expiry is later than the delivered one, which
+  has passed or is about to. The Widget never runs the helper, reaches the
+  databases, probes host presence, or sees a source path. The signed application
+  and Widget declare `N2FZ2FNRTU.group.com.kitdine.agentdeck`; automated build,
+  sandbox, localization and render tests cover all five kinds and three sizes.
+  Installed WidgetKit registration/container access, real callback timing,
+  representative intent configuration, and real-data rendering across all
+  fifteen configurations remain native acceptance gaps until performed under
+  explicit installation/GUI authority or covered by an explicit user waiver.
 - **Localization.** English and Simplified Chinese ship together.
 - **State.** The app creates no state root, applies no migration, and changes
   no committed SQLite contents. Uninstalling it leaves `~/.agentdeck` intact.
+
+## Subscription Quota
+
+Quota reading is opt-in and gated by the client selection and the official
+provider. Claude takes three sources: the local `.claude.json` cache
+(`claude_local_cache`), `claude -p /usage` text (`claude_prose`), and opted-in
+StatusLine captures. Reading the local file takes only its account and quota
+cache objects, never credentials; a cache whose account differs from the signed-in
+account is void. Files larger than 8 MiB, unreadable or malformed files, files with
+neither object, and an environment that sets `CLAUDE_CONFIG_DIR` make the local
+source unavailable.
+
+- **Schedule.** The desktop checks the local file every 30 seconds; a change event
+  for that file, debounced by one second, refreshes from the file only. Background
+  `/usage` also requires a confirmed identity and no failure backoff, and runs when
+  the cache is missing or void, or older than the effective interval, and at least
+  that interval has passed since the last attempt; or when a window's reset has
+  passed and at least two minutes have passed since the last attempt, for a reset
+  later than that attempt or within 15 minutes of the reset. The effective interval
+  starts at the configured interval, doubles after two consecutive runs without a
+  material change up to 60 minutes, and returns to the configured interval after a
+  material change or a reset. A manual refresh bypasses interval and backoff but not
+  the gates or single flight. `/usage` times out after 25 seconds. After a
+  successful run the file is read again: windows come from the cache when it is
+  valid, has advanced and contains usable windows, otherwise from the text, which
+  requires both shared window lines and accepts any `Current week (<model>)` line.
+  A failed run follows the existing probe failure handling. While the local source is unavailable, `/usage`
+  keeps its former cadence and identity comes from `auth status`.
+- **Windows.** Keys are `five_hour`, `seven_day`, and `seven_day_model:<slug>` with
+  the model's display name as label. Each window keeps its own source and
+  observation time; the newer observation wins and only StatusLine may replace
+  another source observed at the same time. The file and the text prune model
+  windows they no longer list by their own rules, StatusLine never prunes, and the
+  two shared windows are never pruned.
+- **Identity and attribution.** Claude's sign-in is observed from the local file
+  (`claude_local_config`), with `auth status` as the fallback when it names no
+  comparable account. `attribution_confirmed` is true for Claude only when the
+  identity is identified and current, at least one window is projected, and every
+  projected window carries evidence of the same account; `identity.quota_association`
+  is then `confirmed`, otherwise `unconfirmed` for an identified sign-in and null for
+  any other. StatusLine captures keep the capture gate and also compare the account
+  and key id read at capture: with a subscription baseline a differing capture is
+  discarded, and one that cannot be compared is kept without evidence. Raw e-mail,
+  names and account identifiers are never stored or logged.
+- **Plan.** `claude_max` with `default_claude_max_5x` maps to `Max 5x`; other safe
+  values are shown as they are and unsafe ones are not shown. A card or large Widget
+  block names the quota side's plan. When that side has none, without a conflict or
+  an unsafe value, an applicable client whose reading is on and which has at least
+  one window borrows the plan of its sign-in, only while the identity is current,
+  `identity.quota_association` is `confirmed`, and that plan is one displayable
+  value. An expired sign-in's plan is not written to the App Group.
+- **Presentation.** A known source name appears in the hover and accessibility text
+  of the menu bar's read time. Window percentages in the menu bar, the Widget and
+  `agentdeck quota` text are whole when strictly within 0.05 of an integer and
+  otherwise carry one decimal. Readers of this version ignore an unknown source and
+  fall back per field for unknown reasons and states, so they never fail the whole
+  snapshot; JSON consumers must tolerate unknown source, window-key and reason values.
+- **`agentdeck quota`.** Reads the stored state and, when the reading and provider
+  gates allow, the local file once; it merges stored windows only for a confirmed
+  same account, runs no client command, and writes nothing. No reset-allowance line is
+  printed when neither the remaining nor the total count is known.
+- **Samples and valuation.** A Claude sample runs `/usage` and reads the file again.
+  A valid cache that has advanced and has usable windows gives a structured endpoint
+  at its own observation time, otherwise the text gives the endpoint. The ordinary cache is updated only for a
+  structured endpoint of the baseline account, or for a text endpoint with that
+  account confirmed before and after the run; when the account cannot be compared,
+  or differs from the baseline, only the endpoint is stored. A text endpoint follows
+  the earlier ordinary-cache write rules when neither the pre-probe nor the
+  post-probe file read supplies a local account object. Two
+  different non-empty account digests mean an account change, mixed endpoint sources
+  are `window_unverified`, and a missing digest is account-unverified. Structured
+  endpoints bound the valued interval by their observation times; calls that cannot
+  be ordered against an endpoint are excluded and the coverage is labelled partial.
+  A model window may show its observed change but has no valuation
+  (`pool_unresolved`).
 
 ## Extension Management
 
@@ -2618,6 +2806,13 @@ changes already committed. Readable sessions are classified before this event.
 The incomplete domain keeps its previous checkpoint and retries on the next
 poll while other domains continue. Recovery emits `scan_completed` and advances
 the checkpoint. Text output names the pending state and automatic retry.
+A source that cannot be read gives `scan_pending` with
+`reason=source_unreadable` while a retry is needed. When the scan skipped only
+remembered unreadable sources, the event is `scan_completed` with the same
+reason, and the next poll waits for a source change. A known source that a
+directory link hides or shows again is such a change. A poll after
+`scan_pending`, or at the start of a watch while a retry is recorded, always
+scans.
 Session checkpoints include the active classification rules, so an upgrade can
 refresh classifications even when source files are unchanged.
 
@@ -2720,7 +2915,8 @@ messages retain only the caller-supplied identifier allowed by that command;
 backup messages identify the archive by kind and omit the supplied path.
 
 Malformed individual JSONL records are skipped and counted. An explicit scan
-fails on an unreadable source but retains prior committed data. A summary whose
+with an unreadable source reads the other sources, retains that source's prior
+committed data, and exits `0` with `partial: true` and source warnings. A summary whose
 automatic scan fails may return the last committed data with `partial: true`
 and `scan_incomplete`. Database corruption, unknown schema, or failed migration
 returns no potentially misleading summary.
@@ -3221,7 +3417,7 @@ import the legacy `providers.json`, usage database, or real client settings.
     analytics.
 48. Schema v13/parser v3 stores only allowlisted source-owned tool metadata,
     deduplicates archives by stable logical call identity, and follows the same
-    candidate-only orphan recovery and final-source cleanup as usage events.
+    stable-key ownership transfer and missing-source retention as usage events.
 49. Text lists all models and at most ten cache sessions while JSON returns all;
     model and session activity detail exposes no arguments, results, command
     text, environment, or reasoning.
@@ -3297,6 +3493,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 38 | 2026-11-29 | Reconciles claude-local-quota (core schema 39): Claude quota reads the non-credential account and quota cache fields of the local `.claude.json` first and schedules background `claude -p /usage` by cache age and recent resets; per-window sources and observation times, `claude_local_cache` and `claude_local_config` source values, `seven_day_model:<slug>` window keys; Claude `attribution_confirmed` and three-valued `identity.quota_association`; `agentdeck quota` merges the local cache in memory without probing or writing and prints no reset-allowance line when neither count is readable; explicit Claude samples may take local endpoints and write the ordinary cache only for the baseline account, with the earlier rules when no local account object is read; unified Codex and Claude quota card and Widget layout, and one window percentage format in the menu bar, the Widget and `agentdeck quota` text. Credentials, the OAuth usage API and account endpoints stay out of scope. |
 | 37 | 2026-11-16 | Reconciles the v0.7.0 five-member contract, including scan/serving snapshots and version-tolerant OTel behavior whose earlier document revisions had no changelog rows. Clarifies core schema 35 versus the separate session index, automatic writable-open migration, Codex-only parser-8 replay, bounded OTel re-admission and pre-receipt installation registration. Pricing redesign and OpenCode support remain excluded; historical rows and accepted limits are preserved. Publication is a separate release boundary. |
 | 36 | 2026-11-16 | Reconciles installed-state-ownership: single path/channel receipt, isolated non-owner state and client-write guard, lock-bound access/handoff, formula claim/renewal, local installer conditional cleanup, Homebrew-owned Cask lifecycle and bounded same-path busy registration. Adds the two ownership error codes and doctor checks while preserving installed normal access, version/wire and schema-ahead contracts. Installation metadata is not portable state; Cask/PlugInKit limitations and the explicit A5 real dual-App waiver remain stated. This is a MINOR behavior change, with no release version assigned here. |
 | 34 | 2026-11-13 | Reconciles auxiliary-session-classification (core schema 34): work/auxiliary/unknown session classification from two maintenance rules with a closed `reason_code` enum; `--session-scope` on session list/search/interactive, `usage signals`, and the `usage stats` analysis blocks (text default `work`, JSON default `all`); `session classify`, `session scope get|set`, and `session origin-source set|disable|status`; CAS/idempotent override writes with `origin_*` error codes; additive `session_selection`, element `origin`, desktop wire-v1 `session_scope_view`, `desktop session-scope`, and the App Group `session_scope_summary`; portable backup keeps only defaults and overrides and restores overrides unmatched. Usage, tokens, costs, and consumption totals are unchanged. |

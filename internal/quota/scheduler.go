@@ -20,6 +20,8 @@ const (
 	// but not the reading switch, the provider gate, or an active backoff —
 	// C9 names only the interval as something a manual refresh overrides.
 	TriggerManual
+	// TriggerLocalOnly consumes Claude's local config without running probes.
+	TriggerLocalOnly
 )
 
 // Scheduler runs the two poll-based probes — Codex's JSON-RPC route and
@@ -43,6 +45,9 @@ type Scheduler struct {
 	MaxBackoff time.Duration
 	// Now defaults to time.Now when nil; tests inject a controlled clock.
 	Now func() time.Time
+	// ClaudeHome is the caller's home for local identity. An empty value
+	// disables the file source without consulting the process's home.
+	ClaudeHome string
 	// ProbeCodex and ProbeClaudeProse default to this package's own
 	// ProbeCodex and ProbeClaudeProse. They exist as fields — rather than
 	// requiring a caller to override this package's unexported
@@ -50,8 +55,11 @@ type Scheduler struct {
 	// package (internal/desktop's own tests, which drive Scheduler through
 	// desktop.Service.RefreshQuota) can inject a fake without needing access
 	// to those internal seams.
-	ProbeCodex       func(ctx context.Context, observedAt time.Time, timeout time.Duration) (CodexResult, error)
-	ProbeClaudeProse func(ctx context.Context, observedAt time.Time, timeout time.Duration) (ClaudeProseResult, error)
+	ProbeCodex          func(ctx context.Context, observedAt time.Time, timeout time.Duration) (CodexResult, error)
+	ProbeCodexCycle     func(ctx context.Context, observedAt time.Time, identityDue, usageDue bool) CodexCycleResult
+	ProbeClaudeIdentity func(context.Context, string) IdentityObservation
+	ProbeClaudeProse    func(ctx context.Context, observedAt time.Time, timeout time.Duration) (ClaudeProseResult, error)
+	runClaudeUsage      func(context.Context, time.Duration) (string, error)
 }
 
 func (s Scheduler) probeCodex(ctx context.Context, observedAt time.Time) (CodexResult, error) {
@@ -94,6 +102,12 @@ func (s Scheduler) now() time.Time {
 // must still agree on what is in flight.
 var quotaProbeInFlight sync.Map
 
+var errProbeAuthentication = errors.New("quota probe requires login")
+
+func probeAuthenticationFailed(err error) bool {
+	return errors.Is(err, errProbeAuthentication)
+}
+
 // Run executes C9's schedule for one client. allowed is C1's already-computed
 // gate result (see Allowed) — Run does not compute it itself, so its own
 // tests never need to fake provider or usage services. With allowed false,
@@ -104,7 +118,7 @@ var quotaProbeInFlight sync.Map
 // or from persisting a probe's result, is swallowed rather than returned,
 // because a snapshot refresh must never fail on quota's account.
 func (s Scheduler) Run(ctx context.Context, client Client, trigger Trigger, allowed bool) {
-	if !allowed {
+	if !allowed || trigger == TriggerLocalOnly {
 		return
 	}
 	rec, hasRecord, err := s.Store.Envelope(ctx, client)
@@ -153,7 +167,7 @@ func (s Scheduler) due(trigger Trigger, rec EnvelopeRecord, hasRecord bool, now 
 func (s Scheduler) runCodex(ctx context.Context, observedAt time.Time, rec EnvelopeRecord, hasRecord bool, trigger Trigger) {
 	result, err := s.probeCodex(ctx, observedAt)
 	if err != nil {
-		s.recordFailure(ctx, ClientCodex, codexFailureReason(err), observedAt, rec, hasRecord, trigger)
+		s.recordFailure(ctx, ClientCodex, codexFailureReason(err), observedAt, rec, hasRecord, trigger, probeAuthenticationFailed(err))
 		return
 	}
 	if s.staleAgainstCurrent(ctx, ClientCodex, observedAt) {
@@ -169,7 +183,7 @@ func (s Scheduler) runCodex(ctx context.Context, observedAt time.Time, rec Envel
 	// instead.
 	for _, obs := range result.Windows {
 		if _, _, _, err := s.Store.Record(ctx, obs); err != nil {
-			s.recordFailure(ctx, ClientCodex, ReasonProbeFailed, observedAt, rec, hasRecord, trigger)
+			s.recordFailure(ctx, ClientCodex, ReasonProbeFailed, observedAt, rec, hasRecord, trigger, false)
 			return
 		}
 	}
@@ -180,7 +194,7 @@ func (s Scheduler) runCodex(ctx context.Context, observedAt time.Time, rec Envel
 	// stays visible under its stale values while PutEnvelope still records
 	// the cycle as a clean success.
 	if err := s.Store.PruneWindows(ctx, ClientCodex, result.AccountID, observedWindowKeys(result.Windows)); err != nil {
-		s.recordFailure(ctx, ClientCodex, ReasonProbeFailed, observedAt, rec, hasRecord, trigger)
+		s.recordFailure(ctx, ClientCodex, ReasonProbeFailed, observedAt, rec, hasRecord, trigger, false)
 		return
 	}
 	// Codex PR #5 ninth review, P2: unlike Record/PruneWindows above, the
@@ -197,7 +211,7 @@ func (s Scheduler) runCodex(ctx context.Context, observedAt time.Time, rec Envel
 		ResetAllowance: result.ResetAllowance,
 		Billing:        result.Billing,
 	}); err != nil {
-		s.recordFailure(ctx, ClientCodex, ReasonProbeFailed, observedAt, rec, hasRecord, trigger)
+		s.recordFailure(ctx, ClientCodex, ReasonProbeFailed, observedAt, rec, hasRecord, trigger, false)
 	}
 }
 
@@ -235,7 +249,7 @@ func observedWindowKeys(windows []Observation) []string {
 func (s Scheduler) runClaudeProse(ctx context.Context, observedAt time.Time, rec EnvelopeRecord, hasRecord bool, trigger Trigger) {
 	result, err := s.probeClaudeProse(ctx, observedAt)
 	if err != nil {
-		s.recordFailure(ctx, ClientClaude, claudeFailureReason(err), observedAt, rec, hasRecord, trigger)
+		s.recordFailure(ctx, ClientClaude, claudeFailureReason(err), observedAt, rec, hasRecord, trigger, probeAuthenticationFailed(err))
 		return
 	}
 	if s.staleAgainstCurrent(ctx, ClientClaude, observedAt) {
@@ -245,14 +259,14 @@ func (s Scheduler) runClaudeProse(ctx context.Context, observedAt time.Time, rec
 	// same false-success effect.
 	for _, obs := range result.Windows {
 		if _, _, _, err := s.Store.Record(ctx, obs); err != nil {
-			s.recordFailure(ctx, ClientClaude, ReasonProbeFailed, observedAt, rec, hasRecord, trigger)
+			s.recordFailure(ctx, ClientClaude, ReasonProbeFailed, observedAt, rec, hasRecord, trigger, false)
 			return
 		}
 	}
 	// See runCodex's matching comment: PruneWindows is a separate
 	// persistence step Record's own check does not cover.
-	if err := s.Store.PruneWindows(ctx, ClientClaude, "", observedWindowKeys(result.Windows)); err != nil {
-		s.recordFailure(ctx, ClientClaude, ReasonProbeFailed, observedAt, rec, hasRecord, trigger)
+	if err := s.Store.PruneWindows(ctx, ClientClaude, "", result.reportedWindowKeys()); err != nil {
+		s.recordFailure(ctx, ClientClaude, ReasonProbeFailed, observedAt, rec, hasRecord, trigger, false)
 		return
 	}
 	// Claude has neither Plan nor Billing nor ResetAllowance (C6: the reset
@@ -263,7 +277,7 @@ func (s Scheduler) runClaudeProse(ctx context.Context, observedAt time.Time, rec
 		Client: ClientClaude, Applicable: true,
 		Source: SourceClaudeProse, ObservedAt: observedAt,
 	}); err != nil {
-		s.recordFailure(ctx, ClientClaude, ReasonProbeFailed, observedAt, rec, hasRecord, trigger)
+		s.recordFailure(ctx, ClientClaude, ReasonProbeFailed, observedAt, rec, hasRecord, trigger, false)
 	}
 }
 
@@ -281,7 +295,7 @@ func (s Scheduler) runClaudeProse(ctx context.Context, observedAt time.Time, rec
 // FailureAt alone, as an earlier version of this fix did, shrinks or
 // inverts that derived step and corrupts every later background failure's
 // doubling. Only a background failure advances the chain.
-func (s Scheduler) recordFailure(ctx context.Context, client Client, reason Reason, attemptedAt time.Time, rec EnvelopeRecord, hasRecord bool, trigger Trigger) {
+func (s Scheduler) recordFailure(ctx context.Context, client Client, reason Reason, attemptedAt time.Time, rec EnvelopeRecord, hasRecord bool, trigger Trigger, authenticationFailed bool) {
 	failureAt := attemptedAt
 	backoffUntil := rec.BackoffUntil
 	if trigger != TriggerManual {
@@ -299,7 +313,7 @@ func (s Scheduler) recordFailure(ctx context.Context, client Client, reason Reas
 		// failure's to move.
 		failureAt = rec.FailureAt
 	}
-	_ = s.Store.PutEnvelopeFailure(ctx, client, reason, failureAt, backoffUntil, attemptedAt)
+	_ = s.Store.putEnvelopeFailure(ctx, client, reason, failureAt, backoffUntil, attemptedAt, authenticationFailed)
 }
 
 // nextBackoff computes C9's next backoff step: the interval on the first

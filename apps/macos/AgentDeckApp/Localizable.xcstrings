@@ -1,6 +1,518 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "API equivalent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API equivalent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API 等价"
+          }
+        }
+      }
+    },
+    "Known API cost": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Known API cost"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已知 API 金额"
+          }
+        }
+      }
+    },
+    "API reference": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API reference"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API 参考"
+          }
+        }
+      }
+    },
+    "Cost unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cost unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "金额不可用"
+          }
+        }
+      }
+    },
+    "Known provider estimate": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Known provider estimate"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已知渠道估算"
+          }
+        }
+      }
+    },
+    "Provider estimate": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Provider estimate"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "渠道估算"
+          }
+        }
+      }
+    },
+    "See pricing diagnostics": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "See pricing diagnostics"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看计价诊断"
+          }
+        }
+      }
+    },
+    "Codex approval review usage may be missing": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex approval review usage may be missing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 审批审查用量可能缺失"
+          }
+        }
+      }
+    },
+    "Execution tiers": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Execution tiers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "执行档"
+          }
+        }
+      }
+    },
+    "Unknown tier": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unknown tier"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未知档位"
+          }
+        }
+      }
+    },
+    "Request-level context assumed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Request-level context assumed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "假设按单请求计算上下文"
+          }
+        }
+      }
+    },
+    "%@ cache writes assumed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ cache writes assumed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "假设缓存写入 TTL 为 %@"
+          }
+        }
+      }
+    },
+    "%@ tier assumed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ tier assumed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "假设为 %@ 档"
+          }
+        }
+      }
+    },
+    "%@ requested tier assumed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ requested tier assumed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "假设使用请求档 %@"
+          }
+        }
+      }
+    },
+    "Prices as of %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prices as of %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "参考 %@ 价卡"
+          }
+        }
+      }
+    },
+    "Legacy catalog": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Legacy catalog"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "旧目录"
+          }
+        }
+      }
+    },
+    "Reference subset": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reference subset"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分范围参考"
+          }
+        }
+      }
+    },
+    "From %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "From %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自 %@ 起"
+          }
+        }
+      }
+    },
+    "Until %@ (exclusive)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Until %@ (exclusive)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "截至 %@（不含）"
+          }
+        }
+      }
+    },
+    "Model unresolved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model unresolved"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型未确认"
+          }
+        }
+      }
+    },
+    "Historical tariff unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Historical tariff unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "历史价卡不可用"
+          }
+        }
+      }
+    },
+    "Effective boundary unverified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Effective boundary unverified"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "费率切换时间未确认"
+          }
+        }
+      }
+    },
+    "Executed tier unverified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Executed tier unverified"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "执行档未确认"
+          }
+        }
+      }
+    },
+    "Context pricing scope unverified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Context pricing scope unverified"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上下文计价范围未确认"
+          }
+        }
+      }
+    },
+    "Invocation boundary unverified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invocation boundary unverified"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "调用边界未确认"
+          }
+        }
+      }
+    },
+    "Cache write TTL unverified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cache write TTL unverified"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缓存写入 TTL 未确认"
+          }
+        }
+      }
+    },
+    "Component not metered": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Component not metered"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "计量分项缺失"
+          }
+        }
+      }
+    },
+    "Conflicting token counts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conflicting token counts"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Token 计数冲突"
+          }
+        }
+      }
+    },
+    "Billing path unverified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Billing path unverified"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "付费渠道未确认"
+          }
+        }
+      }
+    },
+    "Activity unverified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activity unverified"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活动类型未确认"
+          }
+        }
+      }
+    },
+    "Conflicting price rules": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conflicting price rules"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "价卡规则冲突"
+          }
+        }
+      }
+    },
+    "Pricing conditions unverified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pricing conditions unverified"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "计价条件未确认"
+          }
+        }
+      }
+    },
     "Installation": {
       "localizations": {
         "en": {
@@ -63,6 +575,78 @@
             "value": "Hook 命令属于另一个 AgentDeck 安装。"
           }
         }
+      }
+    },
+    "Unreadable session files": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Unreadable session files" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法读取的会话文件" } }
+      }
+    },
+    "Codex sessions folder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Codex sessions folder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Codex 会话目录" } }
+      }
+    },
+    "Codex archived sessions folder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Codex archived sessions folder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Codex 归档会话目录" } }
+      }
+    },
+    "Claude projects folder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Claude projects folder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Claude 项目目录" } }
+      }
+    },
+    "Other session folder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Other session folder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "其他会话目录" } }
+      }
+    },
+    "The file is damaged.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The file is damaged." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "文件已损坏。" } }
+      }
+    },
+    "The file is incomplete or empty.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The file is incomplete or empty." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "文件不完整或为空。" } }
+      }
+    },
+    "The file exceeds the size limit.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The file exceeds the size limit." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "文件超出大小上限。" } }
+      }
+    },
+    "AgentDeck has no permission to read it.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "AgentDeck has no permission to read it." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "AgentDeck 没有读取权限。" } }
+      }
+    },
+    "The file changed during the scan.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The file changed during the scan." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "扫描期间文件发生变化。" } }
+      }
+    },
+    "The file disappeared during the scan.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The file disappeared during the scan." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "扫描期间文件消失。" } }
+      }
+    },
+    "The file could not be read.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The file could not be read." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "文件无法读取。" } }
       }
     },
     "Some usage is not recorded": {
@@ -4250,11 +4834,13 @@
       }
     },
     "%lld left": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld left"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"剩 %lld 次"}}}},
-    "5h window": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"5h window"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"5 小时窗"}}}},
-    "7d window": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"7d window"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"7 天窗"}}}},
-    "Account attribution unconfirmed": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Account attribution unconfirmed"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"无法确认账号归属"}}}},
-    "Expires %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Expires %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%@到期"}}}},
-    "Granted %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Granted %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%@获得"}}}},
+    "Used": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Used"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"已使用"}}}},
+    "Expired": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Expired"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"已过期"}}}},
+    "%lldd window": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lldd window"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 天窗"}}}},
+    "%lldh window": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lldh window"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 小时窗"}}}},
+    "account attribution unconfirmed": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"account attribution unconfirmed"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"无法确认账号归属"}}}},
+    "expires in %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"expires in %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%@后到期"}}}},
+    "granted %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"granted %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%@获得"}}}},
     "Locally observed reset": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Locally observed reset"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"本地观察到重置"}}}},
     "Never probed successfully": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Never probed successfully"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"尚未成功探测"}}}},
     "No quota window to show": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"No quota window to show"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"无可显示的额度窗口"}}}},
@@ -4267,11 +4853,42 @@
     "Provider is not official; not probed": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Provider is not official; not probed"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"当前 provider 不是 official，不探测"}}}},
     "Quota": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Quota"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"额度"}}}},
     "Quota reading is off": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Quota reading is off"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"读取额度已关闭"}}}},
-    "Read %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Read %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%@读取"}}}},
-    "Resets %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Resets %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%@重置"}}}},
-    "Codex app-server": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Codex app-server"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"Codex 应用服务器"}}}},
+    "just read": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"just read"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"刚刚读取"}}}},
+    "read %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"read %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%@读取"}}}},
+    "resets in %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"resets in %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%@后重置"}}}},
+    "resetting now": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"resetting now"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"即将重置"}}}},
+    "Codex app-server": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Codex app-server"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"Codex app-server"}}}},
     "Claude status line": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Claude status line"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"Claude 状态栏"}}}},
-    "claude /usage": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"claude /usage"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"claude /usage"}}}},
+    "Claude /usage": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Claude /usage"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"Claude /usage"}}}},
+    "Claude local cache": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Claude local cache"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"Claude 本地缓存"}}}},
+    "Signed in": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Signed in"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"当前登录"}}}},
+    "Last known sign-in": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Last known sign-in"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"上次识别的登录"}}}},
+    "Last read · %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Last read · %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"上次读取 · %@"}}}},
+    "Current identity unknown": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Current identity unknown"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"当前身份未知"}}}},
+    "Not signed in to a subscription": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Not signed in to a subscription"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"未登录订阅账号"}}}},
+    "Not a subscription sign-in": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Not a subscription sign-in"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"当前不是订阅登录"}}}},
+    "last read %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"last read %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"上次读取 · %@"}}}},
+    "Organization: %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Organization: %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"组织: %@"}}}},
+    "Sign-in plan: %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Sign-in plan: %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"登录套餐: %@"}}}},
+    "Not confirmed as the quota account": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Not confirmed as the quota account"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"与额度的账号关联未确认"}}}},
+    "Same account as quota": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Same account as quota"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"与额度同一账号"}}}},
+    "Identity not read yet": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Identity not read yet"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"尚未读取身份"}}}},
+    "Identity read failed": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Identity read failed"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"身份读取失败"}}}},
+    "Identity output not recognized": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Identity output not recognized"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"身份信息无法识别"}}}},
+    "Identity fields incomplete": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Identity fields incomplete"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"身份字段不完整，无法比较"}}}},
+    "partly hidden": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"partly hidden"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"部分隐藏"}}}},
+    "Plan sources disagree": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Plan sources disagree"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"套餐来源不一致"}}}},
+    "raw value %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"raw value %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"原值 %@"}}}},
+    "raw values %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"raw values %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"原值 %@"}}}},
+    "plan value cannot be safely displayed": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"plan value cannot be safely displayed"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"套餐原值不可安全显示"}}}},
+    "Discarded": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Discarded"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"已失效"}}}},
+    "Sign-in context changed; earlier quota discarded": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Sign-in context changed; earlier quota discarded"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"登录上下文已变化，旧额度已失效"}}}},
+    "Signed out of the subscription; earlier quota discarded": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Signed out of the subscription; earlier quota discarded"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"已退出订阅登录，旧额度已失效"}}}},
+    "Switched to a non-subscription sign-in; earlier quota discarded": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Switched to a non-subscription sign-in; earlier quota discarded"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"已切换为非订阅登录，旧额度已失效"}}}},
+    "Cannot compare with the earlier sign-in; earlier quota discarded": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Cannot compare with the earlier sign-in; earlier quota discarded"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"无法与之前的登录比较，旧额度已失效"}}}},
+    "expected usage line missing": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"expected usage line missing"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"缺少约定的额度行"}}}},
+    "usage line shape or value invalid": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"usage line shape or value invalid"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"额度行的格式或数值异常"}}}},
+    "reset time or time zone unresolved": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"reset time or time zone unresolved"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"重置时间或时区无法解析"}}}},
     "Stale": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Stale"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"已过期"}}}},
     "Status-line route not enabled": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Status-line route not enabled"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"状态栏通路未启用"}}}},
     "Show reset credit details": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Show reset credit details"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"显示重置额度详情"}}}},

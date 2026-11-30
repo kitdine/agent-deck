@@ -34,7 +34,10 @@ import {
   quotaMeta,
   rhythm,
   scope,
+  vendorLabel,
 } from "./data.js";
+import { creditStatusLabel, identityIsCurrent, identityPillPlan, quotaAssociationConfirmed, quotaSidePlan } from "./quotaPlan.js";
+import { quotaPercent } from "./quotaPercent.js";
 import {
   catalogs,
   formatCost,
@@ -47,6 +50,7 @@ import {
   formatTokens,
   formatWeekdayDate,
   relativeTime,
+  spokenMaskedEmail,
 } from "./i18n.js";
 import { HEALTH_RECOVERY } from "./healthRecovery.js";
 import { ModelLabel, modelKey } from "./ModelLabel.jsx";
@@ -565,44 +569,332 @@ function plainAgo(seconds, lang) {
   return formatter.format(-Math.round(minutes / 1440), "day");
 }
 
-// 窄边界下模型名会把这一行截掉 101px（量具原话），所以 280pt 只留窗口跨度。
-// 模型名不是消失，是退到 title/aria 里：窗口是主要事实，型号是限定语，
-// 截断后的「GPT-5.3-Codex-Spar…」比没有型号更糟——它看着像另一个型号。
-function windowLabel(window, dict, narrow) {
+// 窗口跨度总是完整可见；放不下时只截断型号，全称在 title 里。窄边界也保留型号：
+// 去掉型号会让同一张卡出现两行一样的「7 天窗」，分不清谁是谁。
+// 同跨度的多个窗口在截断时尾部加序号，避免看起来是同一行。
+function WindowLabel({ window, windows, dict }) {
   const span = dict.quota.windowMins(window.window_minutes);
-  if (!window.label) return span;
-  return narrow ? span : `${window.label} · ${span}`;
+  const model = useRef(null);
+  const [cut, setCut] = useState(false);
+  useLayoutEffect(() => {
+    const node = model.current;
+    if (!node) return undefined;
+    const measure = () => setCut(node.scrollWidth > node.clientWidth + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    observer.observe(node.closest(".quota-client"));
+    return () => observer.disconnect();
+  }, [window, span]);
+  const peers = windows.filter((item) => item.label && item.window_minutes === window.window_minutes);
+  const ordinal = cut && peers.length > 1 ? ` · #${peers.indexOf(window) + 1}` : "";
+  return (
+    <span className="quota-window-label" title={windowTitle(window, dict)}>
+      {window.label && (
+        <span className="quota-window-model" ref={model}>
+          {vendorLabel(window, dict)}
+        </span>
+      )}
+      <span className="quota-window-span">{(window.label ? ` · ${span}` : span) + ordinal}</span>
+    </span>
+  );
 }
 
 function windowTitle(window, dict) {
   const span = dict.quota.windowMins(window.window_minutes);
-  return window.label ? `${window.label} · ${span}` : span;
+  return window.label ? `${vendorLabel(window, dict)} · ${span}` : span;
 }
 
+const CONTEXT_REASON_KEY = {
+  context_changed: "changed",
+  signed_out: "signedOut",
+  non_subscription: "nonSubscription",
+  identity_key_reset: "keyReset",
+};
+
 // 缺失字段的唯一渲染方式。带原因，不带原因就不该调用它。
-// 三个词对应三件事，选词由原因决定，不由调用点各自判断：
+// 四个词对应四件事，选词由原因或上下文失效决定，不由调用点各自判断：
 //   not_official   不适用——产品故意没问，provider 不是 official
 //   probe_disabled 未读取——用户把读取关了，谁也没问
+//   invalidated    已失效——曾读到过，因已知登录变化被主动丢弃
 //   其余           不可用——问了，客户端没答上来
 // 把选词收在这里，是因为散在各个调用点的布尔标志迟早会有一处写反，
 // 而写反的代价是告诉用户「坏了」，其实什么都没坏。
-export function missingWord(reason, dict) {
+export function missingWord(reason, dict, invalidatedReason = null) {
+  if (invalidatedReason || CONTEXT_REASON_KEY[reason]) return dict.quota.discarded;
   if (reason === "not_official") return dict.quota.notApplicable;
   if (reason === "probe_disabled") return dict.quota.readingOff;
   return dict.quota.unavailable;
 }
 
-function QuotaMissing({ label, reason, dict }) {
+function contextInvalidatedText(invalidatedReason, dict) {
+  const key = CONTEXT_REASON_KEY[invalidatedReason];
+  return (key && dict.quota.context?.[key]) ?? dict.quota.context?.changed ?? invalidatedReason;
+}
+
+function QuotaMissing({ label, reason, detail = null, invalidatedReason = null, dict }) {
+  const detailText =
+    !invalidatedReason && reason === "parse_failed" && detail
+      ? dict.quota.parseDetail?.[detail] ?? null
+      : null;
   return (
     <div className="quota-missing">
       <span>{label}</span>
-      <b>{missingWord(reason, dict)}</b>
-      <small>{dict.quota.reasons[reason] ?? reason}</small>
+      <b>{missingWord(reason, dict, invalidatedReason)}</b>
+      <small>
+        {invalidatedReason
+          ? contextInvalidatedText(invalidatedReason, dict)
+          : dict.quota.reasons[reason] ?? reason}
+      </small>
+      {detailText && <small className="quota-missing-detail">{detailText}</small>}
     </div>
   );
 }
 
-function QuotaClient({ entry, lang, now, narrow, openCredits, closeCredits, creditsOpenFor }) {
+function planDisplayInfo(planDisplay, fallbackPlan, dict, lang) {
+  if (planDisplay === undefined) {
+    if (!fallbackPlan) return null;
+    return {
+      text: fallbackPlan,
+      fullName: fallbackPlan,
+      help: fallbackPlan,
+      conflict: false,
+      missing: false,
+      isCompact: fallbackPlan.length <= 16,
+    };
+  }
+  if (planDisplay === null) return null;
+  if (planDisplay.state === "conflict") {
+    const rawList = (planDisplay.raw ?? [])
+      .map((item) => `${item.field}: ${dict.quota.planDisplay.raw(item.value)}`)
+      .join(" · ");
+    const help = rawList
+      ? lang === "zh"
+        ? `${dict.quota.planDisplay.conflict}（${rawList}）`
+        : `${dict.quota.planDisplay.conflict} (${rawList})`
+      : dict.quota.planDisplay.conflict;
+    return {
+      text: dict.quota.planDisplay.conflict,
+      fullName: dict.quota.planDisplay.conflict,
+      help,
+      conflict: true,
+      missing: false,
+      isCompact: false,
+    };
+  }
+  if (planDisplay.state === "missing" || !planDisplay.short_name) {
+    return {
+      text: null,
+      fullName: null,
+      help: null,
+      conflict: false,
+      missing: true,
+      missingReason: planDisplay.reason ?? null,
+      isCompact: false,
+    };
+  }
+  // 未映射且来源给出两个原值时，两个都要看得见（requirements.md 第 7 条）；
+  // 悬停说明与朗读同样列出全部。
+  const rawValues = planDisplay.state === "raw_only" ? (planDisplay.raw ?? []).map((item) => item.value) : [];
+  const text = rawValues.length > 1 ? rawValues.join(" · ") : planDisplay.short_name;
+  const fullName = planDisplay.name ?? planDisplay.short_name;
+  const rawValue = planDisplay.raw?.[0]?.value;
+  const rawNote =
+    rawValues.length > 1
+      ? dict.quota.planDisplay.rawList(rawValues.join(" · "))
+      : rawValue
+        ? dict.quota.planDisplay.raw(rawValue)
+        : null;
+  const help = rawNote ? (lang === "zh" ? `${fullName}（${rawNote}）` : `${fullName} (${rawNote})`) : fullName;
+  return {
+    text,
+    fullName,
+    help,
+    speech: rawValues.length > 1 ? help : fullName,
+    rawPair: rawValues.length > 1,
+    conflict: false,
+    missing: false,
+    isCompact: text.length <= 16,
+  };
+}
+
+function plansMatch(a, b) {
+  if (!a || !b || a.missing || b.missing || a.conflict || b.conflict) return false;
+  return (a.text ?? a.fullName) === (b.text ?? b.fullName);
+}
+
+function QuotaIdentity({ entry, lang, now }) {
+  const dict = useDict(lang);
+  const identity = entry.identity;
+  if (!identity) {
+    // 规则 6：没有身份区域且归属未确认时，在卡片底部同一位置单独显示归属句。
+    if (entry.attribution_confirmed !== false) return null;
+    return (
+      <div className="quota-attribution-foot">
+        <span className="quota-attribution">{dict.quota.attributionUnconfirmed}</span>
+      </div>
+    );
+  }
+
+  const hasEmail =
+    !!identity.email_masked && (identity.state === "identified" || identity.state === "unknown");
+  const isIdentifiedCurrent = identityIsCurrent(identity, now);
+  const hasPastStatus =
+    identity.freshness === "last_read" &&
+    (identity.state === "signed_out" || identity.state === "non_subscription");
+  const isExpiredOrLastRead =
+    hasPastStatus ||
+    (hasEmail &&
+      (identity.state === "unknown" ||
+        identity.freshness === "last_read" ||
+        (typeof identity.current_until === "number" && now >= identity.current_until)));
+  const rowALabel = isExpiredOrLastRead ? dict.quota.identity.lastKnown : dict.quota.identity.title;
+  const statusWord =
+    identity.state === "signed_out"
+      ? dict.quota.identity.signedOut
+      : identity.state === "non_subscription"
+        ? dict.quota.identity.nonSubscription
+        : dict.quota.identity.unknown;
+  const statusLabel = hasPastStatus ? dict.quota.identity.pastStatus(statusWord) : statusWord;
+
+  // 规则 5：组织与工作区一律写「组织」（en: Organization），两端相同。
+  const orgName = hasEmail && identity.organization_name ? identity.organization_name : null;
+  const orgDisplay = orgName ? `${dict.quota.identity.organization}: ${orgName}` : null;
+
+  const quotaPlan = planDisplayInfo(entry.plan_display, entry.plan, dict, lang);
+  const idPlan = hasEmail ? planDisplayInfo(identity.plan_display, null, dict, lang) : null;
+  // 身份侧套餐已经在标题胶囊里时，这里不再重复，只留组织。
+  const idPlanInPill = identityPillPlan(entry, now) != null;
+  const showIdPlan =
+    !idPlanInPill &&
+    !!idPlan &&
+    !idPlan.missing &&
+    (idPlan.conflict || !quotaPlan || quotaPlan.missing || !plansMatch(idPlan, quotaPlan));
+
+  // 规则 5、6、7：两端同一关联规则。有邮箱时在第二行显示关联项；没有邮箱且归属未确认时
+  // 在第二行显示「无法确认账号归属」。
+  // A6：非 identified（包括仍带旧邮箱的 unknown）没有关联项。
+  const showAssoc = hasEmail && identity.state === "identified";
+  const assocText = showAssoc
+    ? quotaAssociationConfirmed(entry, now)
+      ? dict.quota.identity.associationConfirmed
+      : dict.quota.identity.associationUnconfirmed
+    : null;
+  const fallbackAttribution =
+    !showAssoc && entry.attribution_confirmed === false ? dict.quota.attributionUnconfirmed : null;
+
+  // 规则 5：读取时间只在身份不是「已识别且当前」时出现（上次读取 · …，以及 unknown 的原因）。
+  const idAgo =
+    !isIdentifiedCurrent && identity.observed_at != null ? plainAgo(now - identity.observed_at, lang) : null;
+  const timeText =
+    isIdentifiedCurrent || identity.observed_at == null
+      ? null
+      : isExpiredOrLastRead
+        ? dict.quota.identity.lastRead(idAgo ?? dict.quota.justRead)
+        : idAgo == null
+          ? dict.quota.justRead
+          : dict.quota.observedAt(idAgo);
+  const reasonText =
+    !isIdentifiedCurrent && identity.unknown_reason
+      ? dict.quota.identity.reasons[identity.unknown_reason] ?? identity.unknown_reason
+      : null;
+
+  const colon = lang === "zh" ? "：" : ": ";
+  const detailItems = [];
+  if (orgDisplay) {
+    detailItems.push({
+      key: "org",
+      node: (
+        <span className="quota-identity-org" title={orgDisplay}>
+          {orgDisplay}
+        </span>
+      ),
+      speech: orgDisplay,
+    });
+  }
+  if (showIdPlan) {
+    detailItems.push({
+      key: "plan",
+      node: (
+        <span
+          className={`quota-identity-plan${idPlan.conflict ? " is-conflict" : ""}${idPlan.rawPair ? " is-raw-pair" : ""}`}
+          title={idPlan.help}
+        >
+          {`${dict.quota.identity.planPrefix}: ${idPlan.text}`}
+        </span>
+      ),
+      speech: `${dict.quota.identity.planPrefix}${colon}${idPlan.speech ?? idPlan.fullName}`,
+    });
+  }
+  if (assocText) {
+    detailItems.push({
+      key: "assoc",
+      node: <span className="quota-identity-assoc">{assocText}</span>,
+      speech: assocText,
+    });
+  } else if (fallbackAttribution) {
+    detailItems.push({
+      key: "attribution",
+      node: <span className="quota-attribution">{fallbackAttribution}</span>,
+      speech: fallbackAttribution,
+    });
+  }
+  if (timeText) {
+    detailItems.push({
+      key: "time",
+      node: <span className="quota-identity-time">{timeText}</span>,
+      speech: timeText,
+    });
+  }
+  if (reasonText) {
+    detailItems.push({
+      key: "reason",
+      node: <span className="quota-identity-reason">{reasonText}</span>,
+      speech: reasonText,
+    });
+  }
+
+  const comma = lang === "zh" ? "，" : ", ";
+  const name = hasEmail
+    ? `${rowALabel}${colon}${spokenMaskedEmail(identity.email_masked, dict)}`
+    : statusLabel;
+  const head = `${dict.clients[entry.client]} ${name}`;
+  const speechDetails = detailItems.map((item) => item.speech);
+  const ariaLabel = speechDetails.length ? `${head}${comma}${speechDetails.join(comma)}` : head;
+
+  return (
+    <div className="quota-identity" role="group" aria-label={ariaLabel}>
+      <div className="quota-identity-row" aria-hidden="true">
+        {hasEmail ? (
+          <>
+            <span className="quota-identity-label">{rowALabel}</span>
+            <b
+              className={`quota-identity-email${isExpiredOrLastRead ? " is-dim" : ""}`}
+              title={identity.email_masked}
+            >
+              {identity.email_masked}
+            </b>
+          </>
+        ) : (
+          <b className="quota-identity-status">{statusLabel}</b>
+        )}
+      </div>
+
+      {detailItems.length > 0 && (
+        <div className="quota-identity-details" aria-hidden="true">
+          {detailItems.map((item, index) => (
+            <span className="quota-identity-item" key={item.key}>
+              {index > 0 && <span className="quota-identity-sep">{" · "}</span>}
+              {item.node}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenFor }) {
   const dict = useDict(lang);
   // 明细向右弹出，不在卡片里就地展开：就地展开会把下面的窗口和
   // 「本地观察到重置」整段推走，而这几行恰恰是读者要拿来对照的。
@@ -618,11 +910,37 @@ function QuotaClient({ entry, lang, now, narrow, openCredits, closeCredits, cred
   // 那一拍，进入明细会把它取消掉。
   const hideCredits = () => credits.length > 0 && closeCredits();
   const notApplicable = !entry.applicable;
+  const invalidatedReason = entry.quota_context?.reason ?? null;
+  // 标题胶囊：额度侧有套餐就显示它；没有时，满足 quotaPlan.js 规则 2 的身份侧套餐放在
+  // 同一位置，悬停与朗读用身份侧的完整名与原值。其余情形没有胶囊。
+  const sidePlan = quotaSidePlan(entry);
+  const identityPlan = identityPillPlan(entry, now);
+  const pill =
+    sidePlan === "plan"
+      ? planDisplayInfo(entry.plan_display, entry.plan, dict, lang)
+      : identityPlan
+        ? planDisplayInfo(identityPlan, null, dict, lang)
+        : null;
+  // 没有套餐不画缺失行。只保留额度侧自己报的两种提示：来源冲突与原值不可安全显示。
+  // 冲突没有原因键，直接传冲突文案（QuotaMissing 对未知键原样显示）。
+  const planNotice =
+    sidePlan === "conflict" ? dict.quota.planDisplay.conflict : sidePlan === "unsafe" ? "plan_unsafe" : null;
+  // 原生 quotaCard（MenuBarPanelViews.swift）：额度级套餐行只在显示窗口的分支里，
+  // 所以无窗口的卡片不出现它。只对带标记的定稿状态启用，既有状态的呈现不变。
+  const nativeEmptyCard = entry.native_empty_card === true && entry.windows.length === 0;
   const ago = entry.observed_at == null ? null : plainAgo(now - entry.observed_at, lang);
   const age = entry.observed_at == null ? null : ago == null ? dict.quota.justRead : dict.quota.observedAt(ago);
+  // 规则 1：标题右侧只写读取时间（过期时加 · 已过期，失效或无读取时间时为 —），
+  // 来源名置于悬停提示与无障碍名称；未识别的来源只有时间。
+  const headSource = entry.source ? dict.quota.sources[entry.source] ?? null : null;
+  const headText = invalidatedReason || age == null ? "—" : entry.stale ? `${age} · ${dict.quota.stale}` : age;
+  const headHelp =
+    invalidatedReason || age == null
+      ? undefined
+      : [headSource, age, entry.stale ? dict.quota.stale : null].filter(Boolean).join(" · ");
 
-  // 读取关闭是全局状态，不是这一端的字段缺失：套餐、重置次数、窗口会一起
-  // 变成三行同样的「未读取」，读者要读三遍才知道是同一件事。卡片因此收成
+  // 读取关闭是全局状态，不是这一端的字段缺失：套餐与窗口会一起变成几行同样
+  // 的「未读取」，读者要读几遍才知道是同一件事。卡片因此收成
   // 一行——保留端名，说清是什么状态，其余留给面板末尾那句提示。
   if (entry.failure === "probe_disabled") {
     return (
@@ -640,70 +958,90 @@ function QuotaClient({ entry, lang, now, narrow, openCredits, closeCredits, cred
     <div className="card quota-client" data-client={entry.client}>
       <div className="card-head">
         <strong>{dict.clients[entry.client]}</strong>
-        {entry.plan ? (
-          <span className="quota-plan">{entry.plan}</span>
+        {pill?.text ? (
+          <span
+            className={`quota-plan${pill.isCompact ? " is-compact" : ""}`}
+            title={pill.help}
+            aria-label={pill.help}
+          >
+            {pill.text}
+          </span>
         ) : null}
-        <small>
-          {entry.source ? dict.quota.sources[entry.source] : "—"}
-          {age == null ? "" : ` · ${age}`}
-          {entry.stale ? ` · ${dict.quota.stale}` : ""}
+        <small title={headHelp} aria-label={headHelp}>
+          {headText}
         </small>
       </div>
 
-      {/* 账号归属不可确认是这一端每个数字的性质，不是某个字段缺失，所以
-          自成一行而不是挤进上面的来源行：来源行在 280pt 下已经要放下
-          来源、年龄和「已过期」，再追加一句会把最该读到的年龄挤掉。 */}
-      {entry.attribution_confirmed === false && (
-        <p className="quota-attribution">{dict.quota.attributionUnconfirmed}</p>
+      {/* 最近一次探测失败而此前的窗口仍保留：位于窗口之前。没有窗口的失败仍走下面的缺失行。 */}
+      {!invalidatedReason && entry.failure && entry.windows.length > 0 && (
+        <p className="quota-failure">{dict.quota.reasons[entry.failure] ?? entry.failure}</p>
       )}
 
-      {entry.windows.length === 0 ? (
+      {invalidatedReason ? (
+        <QuotaMissing
+          label={dict.quota.title}
+          reason={entry.failure}
+          invalidatedReason={invalidatedReason}
+          dict={dict}
+        />
+      ) : entry.windows.length === 0 ? (
         <QuotaMissing
           label={dict.quota.noWindows}
           reason={entry.failure ?? (notApplicable ? "not_official" : "not_reported")}
+          detail={entry.failure_detail}
           dict={dict}
         />
       ) : (
-        entry.windows.map((window) => (
-          <div className="data-row" key={window.key}>
-            <div>
-              <span title={windowTitle(window, dict)}>{windowLabel(window, dict, narrow)}</span>
-              <b>{resetEta(window.resets_at, now, dict)}</b>
-              <strong>{formatShare(window.used_percent, lang)}</strong>
+        entry.windows.map((window) => {
+          const winAgo = window.observed_at == null ? null : plainAgo(now - window.observed_at, lang);
+          const winAge =
+            window.observed_at == null ? null : winAgo == null ? dict.quota.justRead : dict.quota.observedAt(winAgo);
+          // 规则 3：进度条下只在窗口读取时间文字与标题不同时显示自己的读取时间，来源名在悬停。
+          const showWinAge = !!winAge && winAge !== age;
+          const winSourceKey = window.source ?? entry.source;
+          const winSource = winSourceKey ? dict.quota.sources[winSourceKey] ?? null : null;
+          const winHelp = showWinAge ? [winSource, winAge].filter(Boolean).join(" · ") : undefined;
+          return (
+            <div className="data-row" key={window.key}>
+              <div className="quota-window-line">
+                <WindowLabel window={window} windows={entry.windows} dict={dict} />
+                <span className="quota-window-values">
+                  <b>{resetEta(window.resets_at, now, dict)}</b>
+                  <strong>{quotaPercent(window.used_percent)}</strong>
+                </span>
+              </div>
+              <Bar share={window.used_percent} tone={quotaTone(window.used_percent)} />
+              {showWinAge && (
+                <small className="quota-window-meta" title={winHelp} aria-label={winHelp}>
+                  {winAge}
+                </small>
+              )}
             </div>
-            <Bar share={window.used_percent} tone={quotaTone(window.used_percent)} />
-          </div>
-        ))
+          );
+        })
       )}
 
-      {/* 官方重置次数：与上面的窗口重置是两件事，所以自成一行且另有标题 */}
-      {entry.reset_allowance ? (
-        <>
-          <div
-            className={`quota-allowance${credits.length ? " expandable" : ""}`}
-            ref={anchor}
-            tabIndex={credits.length ? 0 : undefined}
-            role={credits.length ? "button" : undefined}
-            aria-expanded={credits.length ? creditsOpen : undefined}
-            aria-haspopup={credits.length ? "dialog" : undefined}
-            onMouseEnter={showCredits}
-            onMouseLeave={hideCredits}
-            onFocus={showCredits}
-            onBlur={hideCredits}
-          >
-            <span>{dict.quota.allowance}</span>
-            <b>
-              {dict.quota.allowanceRemaining(entry.reset_allowance.remaining)}
-              {credits.length > 0 && <CaretRight size={11} weight="bold" />}
-            </b>
-          </div>
-        </>
-      ) : (
-        <QuotaMissing
-          label={dict.quota.allowance}
-          reason={entry.reset_allowance_reason ?? "not_reported"}
-          dict={dict}
-        />
+      {/* 官方重置次数：与上面的窗口重置是两件事，所以自成一行且另有标题。没有这个值时
+          整行不画，不留标签、原因或占位；原因仍在数据与 JSON 里。两端同一规则。 */}
+      {entry.reset_allowance?.remaining != null && (
+        <div
+          className={`quota-allowance${credits.length ? " expandable" : ""}`}
+          ref={anchor}
+          tabIndex={credits.length ? 0 : undefined}
+          role={credits.length ? "button" : undefined}
+          aria-expanded={credits.length ? creditsOpen : undefined}
+          aria-haspopup={credits.length ? "dialog" : undefined}
+          onMouseEnter={showCredits}
+          onMouseLeave={hideCredits}
+          onFocus={showCredits}
+          onBlur={hideCredits}
+        >
+          <span>{dict.quota.allowance}</span>
+          <b>
+            {dict.quota.allowanceRemaining(entry.reset_allowance.remaining)}
+            {credits.length > 0 && <CaretRight size={11} weight="bold" />}
+          </b>
+        </div>
       )}
 
       {/* 本地观察到的重置：第三类语义，永远不与上面两类共用标签 */}
@@ -714,13 +1052,9 @@ function QuotaClient({ entry, lang, now, narrow, openCredits, closeCredits, cred
         </div>
       )}
 
-      {entry.plan == null && (
-        <QuotaMissing
-          label={dict.quota.plan}
-          reason={entry.plan_reason ?? "not_reported"}
-          dict={dict}
-        />
-      )}
+      {planNotice && !nativeEmptyCard && <QuotaMissing label={dict.quota.plan} reason={planNotice} dict={dict} />}
+
+      <QuotaIdentity entry={entry} lang={lang} now={now} />
     </div>
   );
 }
@@ -763,7 +1097,8 @@ function CreditsFlyout({ entry, lang, now, top, side, onClose, nodeRef }) {
         {credits.map((credit) => (
           <li key={credit.key}>
             <span>{credit.title}</span>
-            <b>{dict.quota.creditStatus[credit.status] ?? credit.status}</b>
+            {/* 未知状态不显示，也不把来源的原始值放到界面上。 */}
+            {creditStatusLabel(dict.quota.creditStatus, credit.status) && <b>{creditStatusLabel(dict.quota.creditStatus, credit.status)}</b>}
             <small>
               {dict.quota.creditGranted(plainAgo(now - credit.granted_at, lang) ?? dict.quota.justRead)}
               {" · "}
@@ -776,7 +1111,7 @@ function CreditsFlyout({ entry, lang, now, top, side, onClose, nodeRef }) {
   );
 }
 
-function QuotaPanel({ lang, variant, narrow, openCredits, closeCredits, creditsOpenFor }) {
+function QuotaPanel({ lang, variant, openCredits, closeCredits, creditsOpenFor }) {
   const dict = useDict(lang);
   const payload = quota(variant);
   const now = quotaMeta.now;
@@ -790,7 +1125,6 @@ function QuotaPanel({ lang, variant, narrow, openCredits, closeCredits, creditsO
           entry={entry}
           lang={lang}
           now={now}
-          narrow={narrow}
           openCredits={openCredits}
           closeCredits={closeCredits}
           creditsOpenFor={creditsOpenFor}
@@ -1826,7 +2160,6 @@ export function Popover({ lang, state = "normal", quotaState = "normal", refresh
               <QuotaPanel
                 lang={lang}
                 variant={quotaVariant}
-                narrow={String(width) === "280"}
                 openCredits={openCredits}
                 closeCredits={closeCreditsSoon}
                 creditsOpenFor={creditsFlyout?.client ?? null}

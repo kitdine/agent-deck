@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+
+	"github.com/kitdine/agent-deck/internal/ingest"
 )
 
 // SourceCopy is one indexed copy of a canonical session as the origin
@@ -96,6 +98,7 @@ func ReadIndexSnapshot(ctx context.Context, db *sql.DB, query string) (IndexSnap
 			rows.Close()
 			return snapshot, err
 		}
+		copy.Identity, copy.PrefixHash = ingest.SessionOriginGeneration(copy.Identity, copy.PrefixHash)
 		if position, ok := index[[2]string{client, id}]; ok {
 			snapshot.Sessions[position].Copies = append(snapshot.Sessions[position].Copies, copy)
 		}

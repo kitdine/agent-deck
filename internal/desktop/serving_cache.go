@@ -110,6 +110,7 @@ func (s Service) BuildToday(ctx context.Context) (Result, error) {
 	from, to := localDay(now, s.location())
 	result.Snapshot.Usage = usageSnapshot(presentation.Summary, from, to)
 	result.Snapshot.Usage.Presentation = presentation
+	result.Snapshot.Pricing = presentation.RequestPricing
 	observed, observedErr := time.Parse(time.RFC3339Nano, coverage.ObservedAt)
 	if coverage.State == "complete" && (observedErr != nil || observed.Before(from)) {
 		coverage.State = "unknown"
@@ -140,6 +141,7 @@ func withholdUnprovenZero(result *Result) {
 	}
 	result.Snapshot.Usage.Available = false
 	result.Snapshot.Usage.Presentation = usage.EmptyPresentationReport()
+	result.Snapshot.Pricing = nil
 }
 
 func coverageWarning(state string) string {
@@ -169,6 +171,13 @@ func (s Service) ReadOrBootstrapServingSnapshot(ctx context.Context, request Req
 		return ServingSnapshot{}, err
 	}
 	if snapshot, err := s.ReadServingSnapshot(ctx); err == nil {
+		s.refreshLockHealth(&snapshot.Payload.Data.Health)
+		// A persisted publication may carry null or absent checks; native
+		// readers decode them as a required array. Serve [] without
+		// touching the summary or the persisted bytes.
+		if snapshot.Payload.Data.Health.Checks == nil {
+			snapshot.Payload.Data.Health.Checks = []HealthCheck{}
+		}
 		sessions := &snapshot.Payload.Data.Sessions
 		if view := snapshot.Payload.Data.SessionScopeView; view != nil && request.RecentLimit < len(view.Recent) {
 			view.Recent = view.Recent[:request.RecentLimit]
@@ -217,6 +226,9 @@ func (s Service) prepareServingSnapshot(ctx context.Context, request Request, to
 	if err != nil {
 		return ServingSnapshot{}, err
 	}
+	if result.usageErr != nil {
+		return ServingSnapshot{}, fmt.Errorf("prepare desktop usage and pricing: %w", result.usageErr)
+	}
 	core, err := store.OpenReadOnly(ctx, s.StateRoot)
 	if err != nil {
 		return ServingSnapshot{}, err
@@ -255,6 +267,9 @@ func (s Service) prepareServingSnapshot(ctx context.Context, request Request, to
 		return ServingSnapshot{}, err
 	}
 	now := s.now()
+	if valid, err := result.Snapshot.Pricing.ValidAt(now); err != nil || !valid {
+		return ServingSnapshot{}, ErrServingChanged
+	}
 	start, end := localDay(now, s.location())
 	if result.Snapshot.GeneratedAt != now.UTC().Format(time.RFC3339Nano) {
 		generated, parseErr := time.Parse(time.RFC3339Nano, result.Snapshot.GeneratedAt)
@@ -375,7 +390,8 @@ func (s Service) ReadServingSnapshot(ctx context.Context) (ServingSnapshot, erro
 		snapshot.Payload.SchemaVersion != 1 || snapshot.Payload.Command != "desktop.snapshot" || snapshot.Payload.Data.WireVersion != WireVersion || snapshot.Payload.Data.GeneratedAt != header.GeneratedAt {
 		return ServingSnapshot{}, ErrServingInvalid
 	}
-	start, end := localDay(s.now(), s.location())
+	now := s.now()
+	start, end := localDay(now, s.location())
 	if header.Timezone != s.location().String() || header.WindowStart != start.UTC().Format(time.RFC3339Nano) || header.WindowEnd != end.UTC().Format(time.RFC3339Nano) {
 		return ServingSnapshot{}, ErrServingInvalid
 	}
@@ -392,6 +408,18 @@ func (s Service) ReadServingSnapshot(ctx context.Context) (ServingSnapshot, erro
 	}
 	if old.UsageRevision != final.UsageRevision || old.SessionRevision != final.SessionRevision || old.CoreSchema != final.CoreSchema {
 		snapshot.Header.Freshness = "stale"
+	}
+	if valid, err := snapshot.Payload.Data.Pricing.ValidAt(now); err != nil || !valid {
+		snapshot.Header.Freshness = "stale"
+	}
+	// The cached subscription can predate an identity invalidation even at
+	// the same schema. Only this section is disposable on reprojection failure.
+	snapshot.Payload.Data.Subscription = unavailableSubscription()
+	if core, err := store.OpenReadOnly(ctx, s.StateRoot); err == nil {
+		defer core.Close()
+		if sub, err := s.BuildSubscription(ctx, core, time.Time{}); err == nil && (sub.Projection == nil || sub.Projection.CoreEpoch == final.CoreEpoch) {
+			snapshot.Payload.Data.Subscription = sub
+		}
 	}
 	// Revision differences retain readable, honestly dated data. Native consumers
 	// use the committed generation and coverage rather than treating it as fresh.

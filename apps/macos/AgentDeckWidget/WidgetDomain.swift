@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 import WidgetKit
@@ -242,7 +243,7 @@ struct WidgetSurfaceModel {
 				result.append(.aging)
 			}
 		}
-		if isEmpty(family: family) {
+		if isEmpty(family: family), entry.kind != .quota || quotaContextFooter(family: family) == nil {
 			result.append(.empty)
 		}
 		return result
@@ -274,22 +275,76 @@ struct WidgetSurfaceModel {
 		}
 	}
 
-	var quotaClients: [DesktopSubscriptionClientV1] {
+	var quotaClients: [AppGroupQuotaClient] {
 		guard let subscription = entry.snapshot?.subscription else { return [] }
 		if entry.client == .all { return subscription.clients }
 		return subscription.clients.filter { $0.client == entry.client.rawValue }
 	}
 
-	func presentedQuotaClients(family: WidgetFamily) -> [DesktopSubscriptionClientV1] {
+	func presentedQuotaClients(family: WidgetFamily) -> [AppGroupQuotaClient] {
 		guard let all = entry.snapshot?.subscription.clients else { return [] }
 		if family == .systemLarge {
 			// The wire reports one explicit state per client. A client with no
 			// windows is still meaningful (not official, never probed, parse
 			// failed, reading off, and so on), so preserve it for the large
 			// widget's per-client reason instead of silently dropping the card.
+			if all.contains(where: { $0.quotaContext.value != nil }) {
+				return all.filter { $0.quotaContext.value == nil && !$0.windows.isEmpty }
+			}
 			return Array(all.prefix(2))
 		}
-		return Array(quotaClients.prefix(1))
+		return quotaClients.prefix(1).filter { $0.quotaContext.value == nil }
+	}
+
+	func quotaContextFooter(family: WidgetFamily) -> String? {
+		guard presentedQuotaClients(family: family).isEmpty else { return nil }
+		let candidates = family == .systemLarge ? entry.snapshot?.subscription.clients ?? [] : Array(quotaClients.prefix(1))
+		let reasons = candidates.compactMap { $0.quotaContext.value?.reason }
+		switch reasons.first(where: { $0 != .unrecognized }) ?? reasons.first {
+		case .contextChanged, .signedOut, .nonSubscription: return "Sign-in changed"
+		case .identityKeyReset: return "Prior quota unlinked"
+		case .unrecognized: return "Data unavailable"
+		case nil: return nil
+		}
+	}
+
+	/// The plan a large block names beside its client, by the menu bar's rule:
+	/// the quota side's plan, else the confirmed, current sign-in's one value
+	/// while there is quota for it to be confirmed against.
+	/// The sign-in's stops being true at `expires`.
+	func quotaPlan(_ client: AppGroupQuotaClient, family: WidgetFamily) -> (name: String, expires: Date?)? {
+		guard family == .systemLarge, entry.snapshot?.subscription.reading == true, client.applicable,
+			client.failure != .probeDisabled, client.quotaContext.value == nil else { return nil }
+		switch client.planDisplay {
+		case .absent:
+			if let plan = client.plan { return (plan, nil) }
+		case .null:
+			break
+		case let .value(plan):
+			if plan.state == .known || plan.state == .rawOnly, let name = plan.shortName.value { return (name, nil) }
+		}
+		guard let name = client.eligibleIdentityPlan?.shortName.value,
+			let until = client.identity.value?.currentUntil.value.flatMap(AppGroupQuotaClient.timestamp), entry.date < until
+		else { return nil }
+		return (name, until)
+	}
+
+	struct Login {
+		let email: String
+		let expires: Date
+		let associationUnconfirmed: Bool
+	}
+
+	func quotaLogin(_ client: AppGroupQuotaClient, family: WidgetFamily) -> Login? {
+		guard family == .systemLarge, surface == .data, entry.snapshot?.subscription.reading == true,
+			client.applicable, client.failure != .probeDisabled, client.quotaContext.value == nil, !client.windows.isEmpty,
+			let id = client.identity.value, id.state == .identified, id.freshness == .current,
+			let email = id.emailMasked.value, let raw = id.currentUntil.value,
+			let expires = AppGroupQuotaClient.timestamp(raw), entry.date < expires
+		else { return nil }
+		return Login(email: email, expires: expires,
+			associationUnconfirmed: (client.client == "codex" || id.quotaAssociation.value != nil)
+				&& id.quotaAssociation.value != .confirmed)
 	}
 
 	/// The header's scope label for a quota widget. Small and medium narrow
@@ -319,11 +374,16 @@ struct WidgetSurfaceModel {
 	/// the client-level observed_at, which BuildSubscription derives from
 	/// the newest window or envelope and can therefore be fresher than a
 	/// displayed window after a partial update leaves the client's windows
-	/// at different ages.
-	func quotaFooterObservedAt(family: WidgetFamily) -> String? {
+	/// at different ages. `shown` names, per client, the windows the view drew;
+	/// without it every window the family may show counts. A window from a
+	/// snapshot without per-window times has its client's time.
+	func quotaFooterObservedAt(family: WidgetFamily, shown: [String: [String]]? = nil) -> String? {
 		presentedQuotaClients(family: family)
-			.flatMap { quotaWindows(for: $0, family: family) }
-			.compactMap(\.observedAt)
+			.flatMap { client in
+				quotaWindows(for: client, family: family)
+					.filter { shown == nil || shown?[client.client]?.contains($0.key) == true }
+					.compactMap { $0.observedAt ?? client.observedAt }
+			}
 			.compactMap { value in WidgetTimelinePolicy.date(value).map { (value, $0) } }
 			.min { $0.1 < $1.1 }?.0
 	}
@@ -334,7 +394,7 @@ struct WidgetSurfaceModel {
 		return shown.compactMap { !$0.applicable ? ($0.applicableReason ?? .notOfficial) : $0.failure }.first ?? .neverProbed
 	}
 
-	func quotaWindows(for client: DesktopSubscriptionClientV1, family: WidgetFamily) -> [DesktopSubscriptionWindowV1] {
+	func quotaWindows(for client: AppGroupQuotaClient, family: WidgetFamily) -> [DesktopSubscriptionWindowV1] {
 		if family == .systemSmall {
 			// The wire resolves the tightest window once, from vendor order
 			// (C11); recomputing a tie-break here by key could disagree with
@@ -359,6 +419,13 @@ struct WidgetSurfaceModel {
 		return client.windows
 	}
 
+	/// The title-line `Account attribution unconfirmed` notice: Claude only,
+	/// and only while the client-level attribution is unconfirmed (A13; the
+	/// menu bar applies the same condition).
+	func quotaNeedsAttribution(_ client: AppGroupQuotaClient) -> Bool {
+		client.client == "claude" && !client.attributionConfirmed && client.failure != .probeDisabled
+	}
+
 	var chartValues: [Double] {
 		guard let scope else { return [] }
 		if entry.kind == .rhythm {
@@ -367,6 +434,271 @@ struct WidgetSurfaceModel {
 		return scope.daily.items.map { WidgetFormat.chartValue($0.value) }
 	}
 
+}
+
+/// One client block of a medium or large quota widget, as the layout sees it.
+struct QuotaBlockContent: Equatable {
+	let names: [String]
+	let resets: [String?]
+	let percents: [String]
+	/// Large names its client in the block; medium names it in the frame header.
+	var title = false
+	/// One line in place of the rows when the client has no window.
+	var reason = false
+	/// The attribution line below the rows (medium; large has it in the title).
+	var notice = false
+	var login = false
+	/// The only window of a medium widget, or of large's only block: a large
+	/// percentage beside the window's name and its whole reset sentence.
+	var headline = false
+
+	var rows: Int { names.count }
+}
+
+/// The sizes one block is drawn with. claude-local-quota ux/widget.md §3: they
+/// vary continuously with the height the block gets, so its content fills the
+/// body, is centered, and every gap inside it is equal.
+struct QuotaBlockMetrics: Equatable {
+	let singleLine: Bool
+	/// How many windows the canvas can hold; all of them unless even the
+	/// tightest single-line rows do not fit.
+	let rows: Int
+	let font: CGFloat
+	let percentFont: CGFloat
+	let noteFont: CGFloat
+	let titleFont: CGFloat
+	let bar: CGFloat
+	let inner: CGFloat
+	var gap: CGFloat
+	/// The size of a headline percentage; nil for window rows.
+	var headline: CGFloat?
+	/// Blank between the content and the edge of its tinted block.
+	var padding: CGFloat
+	let nameWidth: CGFloat
+	let resetWidth: CGFloat
+	let percentWidth: CGFloat
+
+	var resetFont: CGFloat { Self.resetFont(font) }
+	var rowHeight: CGFloat {
+		if let headline { return max(Self.lineBox(headline), Self.line(font) + Self.line(resetFont)) + inner + bar }
+		return singleLine ? textLine : textLine + inner + bar
+	}
+	/// The line a row's name, countdown and percentage share.
+	var textLine: CGFloat { Self.line(percentFont) }
+	var titleHeight: CGFloat { Self.line(titleFont) }
+	var noteHeight: CGFloat { Self.line(noteFont) }
+
+	static let minimumFont: CGFloat = 8.5
+	static let maximumFont: CGFloat = 12
+	static let columnSpacing: CGFloat = 6
+	static let minimumBarWidth: CGFloat = 40
+	static let loginRule: CGFloat = 5
+
+	static func line(_ font: CGFloat) -> CGFloat { half(font * 1.25) }
+	/// The whole line a headline percentage occupies, ascent to descent.
+	static func lineBox(_ size: CGFloat) -> CGFloat {
+		let font = NSFont.systemFont(ofSize: size, weight: .semibold)
+		return ceil(font.ascender - font.descender + font.leading)
+	}
+	/// Half points land on whole Retina pixels, so equal bars are drawn equal.
+	static func half(_ value: CGFloat) -> CGFloat { (value * 2).rounded(.down) / 2 }
+	static let headlineSizes: ClosedRange<CGFloat> = 30 ... 52
+	static let headlineSplit: CGFloat = 10
+	static func resetFont(_ font: CGFloat) -> CGFloat { max(minimumFont, font - 1) }
+}
+
+enum QuotaWidgetFit {
+	struct Plan: Equatable {
+		let slots: [CGFloat]
+		let blocks: [QuotaBlockMetrics]
+	}
+
+	/// Large's block frame: a 3 pt rule, then the tint's own insets.
+	static let ruleWidth: CGFloat = 3
+	static let blockInsets = EdgeInsets(top: 5, leading: 8, bottom: 5, trailing: 6)
+	static let blockSpacing: CGFloat = 8
+
+	static func contentWidth(_ width: CGFloat, family: WidgetFamily) -> CGFloat {
+		family == .systemLarge ? width - ruleWidth - blockInsets.leading - blockInsets.trailing : width
+	}
+
+	/// Lays `blocks` out in `size`, the body the view was really given between
+	/// the header and the footer.
+	static func plan(_ blocks: [QuotaBlockContent], size: CGSize, family: WidgetFamily) -> Plan {
+		let large = family == .systemLarge
+		let width = contentWidth(size.width, family: family)
+		let height = max(0, size.height - blockSpacing * CGFloat(max(0, blocks.count - 1)))
+		func shape(_ content: QuotaBlockContent, singleLine: Bool) -> Shape {
+			Shape(content: content, rows: content.rows, singleLine: singleLine, padding: large ? blockInsets.top : 0,
+				marginShare: large ? 0.11 : 0.06, percentExtra: large ? 2 : 0, width: width, maximumFont: maximumFont(content, width: width, singleLine: singleLine, percentExtra: large ? 2 : 0))
+		}
+		// Large splits into equal halves whatever the window counts; only a block
+		// that cannot hold its tightest rows in its half borrows from the other.
+		let tightest = blocks.map { shape($0, singleLine: true).total(0) }
+		var slots = blocks.map { _ in height / CGFloat(max(1, blocks.count)) }
+		if blocks.count == 2, let index = [0, 1].first(where: { tightest[$0] > slots[$0] }) {
+			slots[index] = max(slots[index], min(tightest[index], height - tightest[1 - index]))
+			slots[1 - index] = height - slots[index]
+		}
+		if blocks.count == 1, let headline = headlineMetrics(blocks[0], size: CGSize(width: width, height: slots[0]), padding: large ? blockInsets.top : 0) {
+			return Plan(slots: slots, blocks: [headline])
+		}
+		// Two lines a row while they fit, then one; then fewer rows.
+		var shapes = zip(blocks, slots).map { content, slot in
+			let twoLine = shape(content, singleLine: false)
+			if twoLine.total(0) <= slot { return twoLine }
+			var dense = shape(content, singleLine: true)
+			while dense.total(0) > slot, dense.rows > 1 { dense.rows -= 1 }
+			return dense
+		}
+		// Both blocks of a large widget are drawn with one set of sizes; each
+		// only solves its own gaps. Bars thicken when no block exceeds two rows.
+		let font = shapes.map(\.maximumFont).min() ?? QuotaBlockMetrics.maximumFont
+		let few = shapes.allSatisfy { $0.rows <= 2 }
+		for index in shapes.indices { shapes[index].maximumFont = font; shapes[index].few = few }
+		let scale = zip(shapes, slots).map { $0.scale(height: $1) }.min() ?? 1
+		return Plan(slots: slots, blocks: zip(shapes, slots).map { $0.metrics(height: $1, scale: scale) })
+	}
+
+	/// The largest headline that fits; nil falls back to the window row.
+	private static func headlineMetrics(_ content: QuotaBlockContent, size: CGSize, padding: CGFloat) -> QuotaBlockMetrics? {
+		guard content.headline else { return nil }
+		let sizes = QuotaBlockMetrics.headlineSizes
+		let font = QuotaBlockMetrics.maximumFont
+		let gaps = CGFloat([content.title, content.notice, content.login].filter { $0 }.count)
+		return stride(from: sizes.upperBound, through: sizes.lowerBound, by: -0.5).lazy.map { headline in
+			var metrics = QuotaBlockMetrics(
+				singleLine: false, rows: 1, font: font, percentFont: headline, noteFont: 10, titleFont: 11.5,
+				bar: QuotaBlockMetrics.half(min(max(headline * 0.17, 5), 8)), inner: QuotaBlockMetrics.half(min(max(headline * 0.13, 3), 7)),
+				gap: 0, headline: headline, padding: padding,
+				nameWidth: width(content.names, font: font),
+				resetWidth: width(content.resets.compactMap { $0 }, font: QuotaBlockMetrics.resetFont(font)),
+				percentWidth: width(content.percents, font: headline, bold: true)
+			)
+			let elements = (content.title ? metrics.titleHeight : 0) + metrics.rowHeight
+				+ (content.notice ? metrics.noteHeight : 0) + (content.login ? metrics.noteHeight + QuotaBlockMetrics.loginRule : 0)
+			let free = size.height - elements
+			metrics.gap = gaps > 0 ? QuotaBlockMetrics.half(min(free / (gaps + 2), 28)) : 0
+			metrics.padding = min(max(padding, metrics.gap), 16, max(padding, (free - gaps * metrics.gap) / 2))
+			return (metrics, free - gaps * max(metrics.gap, 6) >= 2 * padding)
+		}.first { metrics, fits in
+			fits && max(metrics.nameWidth, metrics.resetWidth) + QuotaBlockMetrics.headlineSplit + metrics.percentWidth <= size.width
+		}?.0
+	}
+
+	private struct Shape {
+		let content: QuotaBlockContent
+		var rows: Int
+		let singleLine: Bool
+		/// The least blank above and below the content.
+		let padding: CGFloat
+		/// The most blank above and below it, as a share of the height.
+		let marginShare: CGFloat
+		/// How much larger than the name large draws its percentage.
+		let percentExtra: CGFloat
+		let width: CGFloat
+		var maximumFont: CGFloat
+		/// No block exceeds two rows: bars and spacing open up.
+		var few = false
+
+		private func lerp(_ low: CGFloat, _ high: CGFloat, _ scale: CGFloat) -> CGFloat { low + (high - low) * scale }
+		private func font(_ scale: CGFloat) -> CGFloat { lerp(QuotaBlockMetrics.minimumFont, maximumFont, scale) }
+		private func percentFont(_ scale: CGFloat) -> CGFloat { font(scale) + percentExtra * scale }
+		private func titleFont(_ scale: CGFloat) -> CGFloat { lerp(10, 11.5, scale) }
+		private func noteFont(_ scale: CGFloat) -> CGFloat { lerp(QuotaBlockMetrics.minimumFont, 10, scale) }
+		private func bar(_ scale: CGFloat) -> CGFloat { QuotaBlockMetrics.half(lerp(2.5, few ? (percentExtra > 0 ? 7.5 : 7) : 5, scale)) }
+		private func inner(_ scale: CGFloat) -> CGFloat { singleLine ? 0 : QuotaBlockMetrics.half(lerp(1, few ? 7 : 5, scale)) }
+		private func gap(_ scale: CGFloat) -> CGFloat { singleLine ? lerp(1.5, 14, scale) : lerp(3, 22, scale) }
+
+		private var gaps: CGFloat {
+			CGFloat(max(0, rows + [content.title, content.reason, content.notice, content.login].filter { $0 }.count - 1))
+		}
+
+		private func elements(_ scale: CGFloat) -> CGFloat {
+			let row = QuotaBlockMetrics.line(percentFont(scale)) + (singleLine ? 0 : inner(scale) + bar(scale))
+			let note = QuotaBlockMetrics.line(noteFont(scale))
+			return (content.title ? QuotaBlockMetrics.line(titleFont(scale)) : 0) + CGFloat(rows) * row
+				+ (content.reason ? note : 0) + (content.notice ? note : 0) + (content.login ? note + QuotaBlockMetrics.loginRule : 0)
+		}
+
+		private func group(_ scale: CGFloat) -> CGFloat { elements(scale) + gaps * gap(scale) }
+
+		/// The block with the least blank it needs above and below.
+		func total(_ scale: CGFloat) -> CGFloat { group(scale) + 2 * max(padding, gap(scale)) }
+
+		private func limit(_ height: CGFloat) -> CGFloat { max(padding, height * marginShare) }
+
+		/// The largest scale in 0...1 whose content and blank fit `height`.
+		func scale(height: CGFloat) -> CGFloat {
+			func needed(_ scale: CGFloat) -> CGFloat { group(scale) + 2 * min(max(padding, gap(scale)), limit(height)) }
+			if needed(1) <= height { return 1 }
+			var low: CGFloat = 0, high: CGFloat = 1
+			for _ in 0 ..< 40 {
+				let middle = (low + high) / 2
+				if needed(middle) <= height { low = middle } else { high = middle }
+			}
+			return low
+		}
+
+		func metrics(height: CGFloat, scale: CGFloat) -> QuotaBlockMetrics {
+			// What the sizes leave is blank, shared evenly by the gaps and the two
+			// margins. One or two rows stay together rather than drift apart.
+			let free = max(0, height - elements(scale))
+			var spacing = gaps > 0 ? (free - 2 * min(max(padding, free / (gaps + 2)), limit(height))) / gaps : 0
+			spacing = QuotaBlockMetrics.half(max(0, rows <= 2 ? min(spacing, singleLine ? 14 : 28) : spacing))
+			let margin = (free - gaps * spacing) / 2
+			let size = font(scale), percent = percentFont(scale)
+			let resetWidth = QuotaWidgetFit.width(content.resets.compactMap { $0 }, font: QuotaBlockMetrics.resetFont(size))
+			let percentWidth = QuotaWidgetFit.width(content.percents, font: percent, bold: true)
+			// A name may be too long at any size: it gives way, never the
+			// countdown, the percentage or the bar.
+			let nameLimit = max(0, width - resetWidth - percentWidth - 3 * QuotaBlockMetrics.columnSpacing - QuotaBlockMetrics.minimumBarWidth)
+			return QuotaBlockMetrics(
+				singleLine: singleLine, rows: rows, font: size, percentFont: percent, noteFont: noteFont(scale), titleFont: titleFont(scale),
+				bar: bar(scale), inner: inner(scale), gap: spacing,
+				padding: min(max(padding, spacing), 16, max(padding, margin)),
+				nameWidth: min(QuotaWidgetFit.width(content.names, font: size), nameLimit),
+				resetWidth: resetWidth, percentWidth: percentWidth
+			)
+		}
+	}
+
+	/// The largest name font at which the widest row keeps its whole name,
+	/// countdown and percentage (and a bar, on a single line). A row too wide
+	/// even at the smallest font truncates its name and does not shrink the rest.
+	private static func maximumFont(_ content: QuotaBlockContent, width: CGFloat, singleLine: Bool, percentExtra: CGFloat) -> CGFloat {
+		func fits(_ row: Int, _ font: CGFloat) -> Bool {
+			let percent = self.width(content.percents, font: font + percentExtra, bold: true)
+			let resets = content.resets.map { self.width([$0].compactMap { $0 }, font: QuotaBlockMetrics.resetFont(font)) }
+			return self.width([content.names[row]], font: font) + (singleLine ? resets.max() ?? 0 : resets[row]) + percent
+				+ (singleLine ? 3 : 2) * QuotaBlockMetrics.columnSpacing + (singleLine ? QuotaBlockMetrics.minimumBarWidth : 0) <= width
+		}
+		let sized = content.names.indices.filter { fits($0, QuotaBlockMetrics.minimumFont) }
+		return stride(from: QuotaBlockMetrics.maximumFont, to: QuotaBlockMetrics.minimumFont, by: -0.25)
+			.first { font in sized.allSatisfy { fits($0, font) } } ?? QuotaBlockMetrics.minimumFont
+	}
+
+	static func width(_ texts: [String], font: CGFloat, bold: Bool = false) -> CGFloat {
+		let face = bold ? NSFont.monospacedDigitSystemFont(ofSize: font, weight: .semibold) : NSFont.systemFont(ofSize: font)
+		return texts.map { ceil(($0 as NSString).size(withAttributes: [.font: face]).width) + 1 }.max() ?? 0
+	}
+
+	/// The account-wide windows, by their stable wire keys. The display name
+	/// decides nothing: the vendor may name the main limit or leave another
+	/// one unnamed.
+	static func isShared(_ key: String, client: String) -> Bool {
+		(client == "claude" ? ["five_hour", "seven_day"] : ["codex", "codex_secondary"]).contains(key)
+	}
+
+	/// Vendor order while everything is shown; otherwise the shared windows
+	/// first, then the others by used percent.
+	static func visible(_ windows: [DesktopSubscriptionWindowV1], client: String, rows: Int) -> [DesktopSubscriptionWindowV1] {
+		guard windows.count > rows else { return windows }
+		let others = windows.filter { !isShared($0.key, client: client) }.enumerated()
+			.sorted { $0.element.usedPercent == $1.element.usedPercent ? $0.offset < $1.offset : $0.element.usedPercent > $1.element.usedPercent }
+			.map(\.element)
+		return Array((windows.filter { isShared($0.key, client: client) } + others).prefix(rows))
+	}
 }
 
 enum WidgetLayoutContract {
@@ -423,20 +755,6 @@ enum WidgetLayoutContract {
 		case .systemLarge: 90
 		default: 7
 		}
-	}
-}
-
-enum QuotaWidgetAxis: Equatable { case single, vertical }
-
-struct QuotaWidgetLayoutContract: Equatable {
-	let axis: QuotaWidgetAxis
-	let equalHeightSlots: Int
-
-	static func presentation(family: WidgetFamily, clientCount: Int) -> Self {
-		guard family == .systemLarge, clientCount > 1 else {
-			return Self(axis: .single, equalHeightSlots: 1)
-		}
-		return Self(axis: .vertical, equalHeightSlots: clientCount)
 	}
 }
 

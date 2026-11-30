@@ -551,9 +551,12 @@ export const meta = { today: TODAY, days: DAYS, firstDate: daily[0].date, lastDa
 // 把任意两个画进同一行，就是 requirements.md「三类 reset 保持分离」那条的反例。
 //
 // 每个字段的缺失都必须带原因：`null` 加一个 *_reason，而不是 0 或者不渲染这一行。
+// 例外是 reset_allowance：为 null 时菜单栏与 CLI 文本都不画这一行，两端同一规则；
+// reset_allowance_reason 仍留在数据与 CLI JSON 里。
 // Claude 不报 plan 与重置次数，这是产品事实，不是数据没准备好。
 
 const QUOTA_NOW = Date.UTC(2026, 7, 18, 14, 30) / 1000; // 与 TODAY 同一天，便于对齐倒计时
+const LONG_PLAN_NAME = "A".repeat(64);
 
 // 未报告的原因取值。闭集，界面据此选文案，不接受自由文本。
 export const QUOTA_REASONS = [
@@ -566,6 +569,11 @@ export const QUOTA_REASONS = [
   "probe_disabled", // 用户把「读取额度」关掉了，什么都没问
 ];
 
+// 厂商给出的额度名原样显示，这个机制不变。示例数据里的专属额度名是中性占位，
+// 原型有中英两种语言，所以各写一份；CLI 输出只有英文，取 label。
+export const SAMPLE_LIMIT_LABEL = { label: "Sample model limit", label_zh: "专属额度示例" };
+export const vendorLabel = (window, dict) => (dict.locale.startsWith("zh") && window.label_zh) || window.label;
+
 function codexClient(overrides = {}) {
   return {
     client: "codex",
@@ -575,6 +583,41 @@ function codexClient(overrides = {}) {
     stale: false,
     plan: "prolite",
     plan_reason: null,
+    plan_display: {
+      state: "known",
+      name: "ChatGPT Pro 100",
+      short_name: "Pro 100",
+      basis: "mapping",
+      source: "codex_rate_limits",
+      raw: [{ field: "planType", value: "prolite" }],
+      reason: null,
+    },
+    failure_detail: null,
+    quota_context: null,
+    identity: {
+      state: "identified",
+      unknown_reason: null,
+      freshness: "current",
+      current_until: QUOTA_NOW + 600,
+      observed_at: QUOTA_NOW - 120,
+      attempted_at: QUOTA_NOW - 120,
+      failure: null,
+      failure_at: null,
+      source: "codex_account_read",
+      email_masked: "a***e@example.test",
+      organization_name: "Acme Studio",
+      organization_kind: "workspace",
+      quota_association: "unconfirmed",
+      plan_display: {
+        state: "known",
+        name: "ChatGPT Pro 100",
+        short_name: "Pro 100",
+        basis: "mapping",
+        source: "codex_account_read",
+        raw: [{ field: "planType", value: "prolite" }],
+        reason: null,
+      },
+    },
     windows: [
       {
         key: "codex",
@@ -585,14 +628,14 @@ function codexClient(overrides = {}) {
       },
       {
         key: "codex_bengalfox",
-        label: "GPT-5.3-Codex-Spark",
+        ...SAMPLE_LIMIT_LABEL,
         window_minutes: 300,
         used_percent: 12,
         resets_at: QUOTA_NOW + 2 * 3600 + 40 * 60,
       },
       {
         key: "codex_bengalfox_secondary",
-        label: "GPT-5.3-Codex-Spark",
+        ...SAMPLE_LIMIT_LABEL,
         window_minutes: 10080,
         used_percent: 4,
         resets_at: QUOTA_NOW + 6 * 86400,
@@ -631,6 +674,33 @@ function claudeClient(overrides = {}) {
     stale: false,
     plan: null,
     plan_reason: "not_reported",
+    plan_display: null,
+    failure_detail: null,
+    quota_context: null,
+    identity: {
+      state: "identified",
+      unknown_reason: null,
+      freshness: "current",
+      current_until: QUOTA_NOW + 600,
+      observed_at: QUOTA_NOW - 120,
+      attempted_at: QUOTA_NOW - 120,
+      failure: null,
+      failure_at: null,
+      source: "claude_auth_status",
+      email_masked: "c***e@example.test",
+      organization_name: "Kitdine Labs",
+      organization_kind: "organization",
+      quota_association: null,
+      plan_display: {
+        state: "known",
+        name: "Claude Pro",
+        short_name: "Pro",
+        basis: "mapping",
+        source: "claude_auth_status",
+        raw: [{ field: "subscriptionType", value: "pro" }],
+        reason: null,
+      },
+    },
     windows: [
       { key: "five_hour", label: null, window_minutes: 300, used_percent: 22, resets_at: QUOTA_NOW + 3 * 3600 + 20 * 60 },
       { key: "seven_day", label: null, window_minutes: 10080, used_percent: 3, resets_at: QUOTA_NOW + 6 * 86400 + 5 * 3600 },
@@ -668,6 +738,9 @@ const CODEX_NOT_OFFICIAL = codexClient({
   source: null,
   plan: null,
   plan_reason: "not_official",
+  plan_display: null,
+  identity: null,
+  quota_context: null,
   windows: [],
   reset_allowance: null,
   reset_allowance_reason: "not_official",
@@ -677,27 +750,265 @@ const CODEX_NOT_OFFICIAL = codexClient({
   observed_reset_at: null,
 });
 
+// claude-local-quota：Claude 额度本地优先。确认态与未确认态的窗口和百分比完全相同，
+// 只差归属证据——确认态每个显示窗口都有同账号证据；未确认态缺证据的是 5 小时窗：
+// 它来自一次没有取到账号比较值的 StatusLine 捕获。界面不标出是哪一个窗口。
+// 按模型的窗口沿用 Codex 多额度行的形状：额度名进 label，跨度进 window_minutes。
+//
+// 名称按架构定稿：额度来源 claude_local_cache，按模型窗口键 seven_day_model:<slug>
+// （architecture.md A4），本地文件的身份来源与套餐来源 claude_local_config（A2、A3）。
+const [CLAUDE_FIVE_HOUR, CLAUDE_SEVEN_DAY] = claudeClient().windows;
+const CLAUDE_LOCAL_WINDOWS = [
+  CLAUDE_FIVE_HOUR,
+  { ...CLAUDE_SEVEN_DAY, used_percent: 18 },
+  // 刻意让按模型窗口成为最紧的那个：small 尺寸才会显示带额度名的标签。
+  { key: "seven_day_model:fable", label: "Fable", window_minutes: 10080, used_percent: 41, resets_at: CLAUDE_SEVEN_DAY.resets_at },
+];
+
+// StatusLine 的值要在窗口合并里胜出又不改变卡片来源行（来源行取最新窗口的来源），
+// 只有一种情形：这次缓存读取没有 5 小时项，且捕获早于缓存的读取时刻。
+const CLAUDE_UNPROVEN_WINDOWS = [
+  { ...CLAUDE_FIVE_HOUR, source: "claude_statusline", observed_at: QUOTA_NOW - 150 },
+  ...CLAUDE_LOCAL_WINDOWS.slice(1),
+];
+
+const CLAUDE_MAX_5X_PLAN = {
+  state: "known",
+  name: "Claude Max 5x",
+  short_name: "Max 5x",
+  basis: "mapping",
+  source: "claude_local_config",
+  raw: [
+    { field: "organizationType", value: "claude_max" },
+    { field: "organizationRateLimitTier", value: "default_claude_max_5x" },
+  ],
+  reason: null,
+};
+
+// 合成的未收录组合：不映射、不判冲突。可见短文按既有 raw_only 规则取第一个原值。
+const CLAUDE_UNMAPPED_PLAN = {
+  state: "raw_only",
+  name: "claude_team",
+  short_name: "claude_team",
+  basis: "raw",
+  source: "claude_local_config",
+  raw: [
+    { field: "organizationType", value: "claude_team" },
+    { field: "organizationRateLimitTier", value: "default_claude_team" },
+  ],
+  reason: null,
+};
+
+// 容量标本：未确认态再加一个长名字的按模型周窗口，共四个窗口。
+const CLAUDE_MANY_MODEL_WINDOWS = [
+  ...CLAUDE_UNPROVEN_WINDOWS,
+  { key: "seven_day_model:opus-5-5-1m-context", label: "Opus 5.5 (1M context)", window_minutes: 10080, used_percent: 9, resets_at: CLAUDE_SEVEN_DAY.resets_at },
+];
+
+function claudeLocalClient({ confirmed, plan = CLAUDE_MAX_5X_PLAN, windows = confirmed ? CLAUDE_LOCAL_WINDOWS : CLAUDE_UNPROVEN_WINDOWS }) {
+  const base = claudeClient();
+  return claudeClient({
+    source: "claude_local_cache",
+    attribution_confirmed: confirmed,
+    windows,
+    identity: {
+      ...base.identity,
+      source: "claude_local_config",
+      quota_association: confirmed ? "confirmed" : "unconfirmed",
+      plan_display: plan,
+    },
+  });
+}
+
+// 身份变化：卡片按既有 contextChanged 的样子失效，身份区域是新识别的登录。新身份
+// 已识别而卡上没有任何带证据的窗口，所以关联取 unconfirmed。
+function claudeLocalContextChangedClient() {
+  return claudeClient({
+    // 原型的既有状态沿用原有呈现；这个定稿状态按原生门控画无窗口卡片（A9），见
+    // Popover.jsx 的 nativeEmptyCard。标记只给原型用，不是 wire 字段。
+    native_empty_card: true,
+    source: null,
+    observed_at: null,
+    windows: [],
+    reset_allowance: null,
+    reset_allowance_reason: "not_reported",
+    observed_reset_at: null,
+    quota_context: { invalidated_at: QUOTA_NOW - 60, reason: "context_changed" },
+    identity: {
+      ...claudeClient().identity,
+      observed_at: QUOTA_NOW - 60,
+      attempted_at: QUOTA_NOW - 60,
+      source: "claude_local_config",
+      email_masked: "n***w@example.test",
+      quota_association: "unconfirmed",
+      plan_display: CLAUDE_MAX_5X_PLAN,
+    },
+  });
+}
+
 // Codex Plus：主限额同时有 5 小时与 7 天两个窗口。采样账号是 prolite，主限额
 // 只回了 7 天窗，照着它写死会得到一个「主限额没有 5 小时窗」的错误契约。
 const CODEX_PLUS = codexClient({
   plan: "plus",
+  plan_display: {
+    state: "raw_only",
+    name: "plus",
+    short_name: "plus",
+    basis: "raw",
+    source: "codex_rate_limits",
+    raw: [{ field: "planType", value: "plus" }],
+    reason: null,
+  },
+  identity: {
+    state: "identified",
+    unknown_reason: null,
+    freshness: "current",
+    current_until: QUOTA_NOW + 600,
+    observed_at: QUOTA_NOW - 120,
+    attempted_at: QUOTA_NOW - 120,
+    failure: null,
+    failure_at: null,
+    source: "codex_account_read",
+    email_masked: "a***e@example.test",
+    organization_name: "Acme Studio",
+    organization_kind: "workspace",
+    quota_association: "unconfirmed",
+    plan_display: {
+      state: "raw_only",
+      name: "plus",
+      short_name: "plus",
+      basis: "raw",
+      source: "codex_account_read",
+      raw: [{ field: "planType", value: "plus" }],
+      reason: null,
+    },
+  },
   windows: [
     { key: "codex_primary", label: null, window_minutes: 300, used_percent: 45, resets_at: QUOTA_NOW + 3 * 3600 + 10 * 60 },
     { key: "codex_secondary", label: null, window_minutes: 10080, used_percent: 62, resets_at: QUOTA_NOW + 4 * 86400 },
-    { key: "codex_bengalfox_primary", label: "GPT-5.3-Codex-Spark", window_minutes: 300, used_percent: 12, resets_at: QUOTA_NOW + 2 * 3600 + 40 * 60 },
-    { key: "codex_bengalfox_secondary", label: "GPT-5.3-Codex-Spark", window_minutes: 10080, used_percent: 4, resets_at: QUOTA_NOW + 6 * 86400 },
+    { key: "codex_bengalfox_primary", ...SAMPLE_LIMIT_LABEL, window_minutes: 300, used_percent: 12, resets_at: QUOTA_NOW + 2 * 3600 + 40 * 60 },
+    { key: "codex_bengalfox_secondary", ...SAMPLE_LIMIT_LABEL, window_minutes: 10080, used_percent: 4, resets_at: QUOTA_NOW + 6 * 86400 },
   ],
 });
+
+// 小组件版式标本的舞台参数（只在小组件页读取，不带参数时载荷原样返回）：
+//   claudeRows=N / codexRows=N 让该端恰好有 N 个窗口，先用状态自带的窗口，再从下面补；
+//                                codexRows=1 是现实中最常见的只有 7 天窗，codexRows=2 是
+//                                Plus 的 5 小时窗与 7 天窗，两者都没有按额度命名的行；
+//   solo=claude / solo=codex     另一端走非 official，large 只剩这一个端块。
+const SPECIMEN_EXTRA_WINDOWS = {
+  claude: [
+    ["seven_day_model:opus-5-5-1m-context", { label: "Opus 5.5 (1M context)" }, 9],
+    ["seven_day_model:sonnet-5-5", { label: "Sonnet 5.5" }, 27],
+    ["seven_day_model:haiku-5-5", { label: "Haiku 5.5" }, 6],
+  ],
+  codex: ["B", "C", "D"].map((tag, index) => [
+    `codex_sample_${tag.toLowerCase()}`,
+    { label: `${SAMPLE_LIMIT_LABEL.label} ${tag}`, label_zh: `${SAMPLE_LIMIT_LABEL.label_zh} ${tag}` },
+    31 + index * 7,
+  ]),
+};
+
+export function specimenQuota(payload, params) {
+  const solo = ["claude", "codex"].includes(params.get("solo")) ? params.get("solo") : null;
+  const wanted = { claude: Number(params.get("claudeRows")) || 0, codex: Number(params.get("codexRows")) || 0 };
+  if (!solo && !wanted.claude && !wanted.codex) return payload;
+  return {
+    ...payload,
+    clients: payload.clients.map((client) => {
+      if (solo && client.client !== solo) return { ...client, applicable: false, windows: [], identity: null };
+      const count = wanted[client.client];
+      if (!count || client.windows.length === 0) return client;
+      if (client.client === "codex" && count <= 2) {
+        const main = CODEX_PLUS.windows.filter((window) => !window.label);
+        return count === 2
+          ? { ...CODEX_PLUS, windows: main }
+          : { ...client, windows: client.windows.filter((window) => !window.label && window.window_minutes === 10080).slice(0, 1) };
+      }
+      const present = new Set(client.windows.map((window) => window.key));
+      const resetsAt = client.windows[client.windows.length - 1].resets_at;
+      const extra = SPECIMEN_EXTRA_WINDOWS[client.client]
+        .filter(([key]) => !present.has(key))
+        .map(([key, label, used]) => ({ key, ...label, window_minutes: 10080, used_percent: used, resets_at: resetsAt }));
+      return { ...client, windows: [...client.windows, ...extra].slice(0, count) };
+    }),
+  };
+}
+
+// 本主题状态里的 Codex 用现实中最常见的形态：只有一个 7 天窗，没有按额度命名的行
+// （ux/widget.md「主要场景优先」）。codexClient() 为其他主题的状态共用，保持原样。
+const CODEX_WEEKLY_ONLY = codexClient({ windows: codexClient().windows.filter((window) => !window.label) });
+
+// 统一卡片真实场景样例：两端均为 official、已确认同账号，只有数据不同。
+const UNIFIED_REAL_CODEX = codexClient({
+  observed_at: QUOTA_NOW,
+  windows: [
+    { key: "codex", label: null, window_minutes: 10080, used_percent: 91, resets_at: QUOTA_NOW + 22 * 3600 },
+  ],
+  observed_reset_at: QUOTA_NOW - 4 * 86400,
+  attribution_confirmed: true,
+  identity: {
+    ...codexClient().identity,
+    email_masked: "k***e@example.test",
+    organization_name: "Acme Studio",
+    organization_kind: "workspace",
+    quota_association: "confirmed",
+  },
+});
+
+const UNIFIED_REAL_CLAUDE = claudeLocalClient({
+  confirmed: true,
+  plan: CLAUDE_MAX_5X_PLAN,
+  windows: [
+    { key: "five_hour", label: null, window_minutes: 300, used_percent: 10, resets_at: QUOTA_NOW + 2 * 3600 },
+    { key: "seven_day", label: null, window_minutes: 10080, used_percent: 5, resets_at: QUOTA_NOW + 6 * 86400 + 18 * 3600 },
+    { key: "seven_day_model:fable", label: "Fable", window_minutes: 10080, used_percent: 0, resets_at: QUOTA_NOW + 6 * 86400 + 18 * 3600 },
+  ],
+});
+UNIFIED_REAL_CLAUDE.observed_reset_at = QUOTA_NOW - 2 * 3600;
 
 export const QUOTA_VARIANTS = {
   // 默认：Codex 走第三方 provider，不探测；Claude 是 official，走状态栏
   normal: { routes: AIGOCODE_ROUTES, clients: [CODEX_NOT_OFFICIAL, claudeClient()] },
+
+  // 统一卡片真实场景：Codex Pro 100 单周窗 + 剩 3 次，Claude Max 5x 三窗 + 本地重置，均已确认
+  unifiedReal: { routes: OFFICIAL_ROUTES, clients: [UNIFIED_REAL_CODEX, UNIFIED_REAL_CLAUDE] },
 
   // 两侧都是 official，Codex 满额报告——这一支才是字段最全的标本
   bothOfficial: { routes: OFFICIAL_ROUTES, clients: [codexClient(), claudeClient()] },
 
   // Codex Plus：主限额的 5 小时窗与 7 天窗都在，共四个窗口
   codexPlus: { routes: OFFICIAL_ROUTES, clients: [CODEX_PLUS, claudeClient()] },
+
+  // claude-local-quota：每个显示窗口都有同账号证据 / 其中一个没有 / 身份变化后失效 / 未收录的套餐组合 / 多个按模型窗口
+  claudeLocalConfirmed: { routes: OFFICIAL_ROUTES, clients: [CODEX_WEEKLY_ONLY, claudeLocalClient({ confirmed: true })] },
+  claudeLocalUnconfirmed: { routes: OFFICIAL_ROUTES, clients: [CODEX_WEEKLY_ONLY, claudeLocalClient({ confirmed: false })] },
+  claudeLocalContextChanged: { routes: OFFICIAL_ROUTES, clients: [CODEX_WEEKLY_ONLY, claudeLocalContextChangedClient()] },
+  claudeLocalRawPlan: { routes: OFFICIAL_ROUTES, clients: [CODEX_WEEKLY_ONLY, claudeLocalClient({ confirmed: true, plan: CLAUDE_UNMAPPED_PLAN })] },
+  claudeLocalManyModels: { routes: OFFICIAL_ROUTES, clients: [CODEX_WEEKLY_ONLY, claudeLocalClient({ confirmed: false, windows: CLAUDE_MANY_MODEL_WINDOWS })] },
+  // /usage 普通探测失败（不是解析失败），发生在这次有效的本地读取之后，此前的缓存窗口
+  // 保留。归属按保留窗口与当前身份计算：窗口都有证据、身份是当前的，所以仍是已确认。
+  // 之后若读到观测时间更新的有效缓存，失败行就被取代。
+  claudeLocalUsageFailedRetained: { routes: OFFICIAL_ROUTES, clients: [CODEX_WEEKLY_ONLY, { ...claudeLocalClient({ confirmed: true }), failure: "probe_failed" }] },
+
+  // 边界：额度侧来源冲突与原值不可安全显示的提示，以及两个同跨度、前缀相同的长名称。
+  quotaEdgeCases: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      { ...CODEX_WEEKLY_ONLY, plan_display: { state: "conflict", name: null, short_name: null, raw: [{ field: "planType", value: "pro" }, { field: "accountPlan", value: "plus" }] } },
+      {
+        ...claudeLocalClient({
+          confirmed: true,
+          windows: [
+            ...CLAUDE_LOCAL_WINDOWS,
+            { key: "seven_day_model:long-a", label: "Extraordinarily Long Model Family Preview Alpha", window_minutes: 10080, used_percent: 12, resets_at: CLAUDE_SEVEN_DAY.resets_at },
+            { key: "seven_day_model:long-b", label: "Extraordinarily Long Model Family Preview Beta", window_minutes: 10080, used_percent: 7, resets_at: CLAUDE_SEVEN_DAY.resets_at },
+          ],
+        }),
+        plan_display: { state: "missing", name: null, short_name: null, raw: [], reason: "unsafe_value" },
+      },
+    ],
+  },
 
   // Claude 未同意状态栏通路，回落到 /usage 散文
   prose: {
@@ -717,6 +1028,37 @@ export const QUOTA_VARIANTS = {
         source: "claude_usage_prose",
         windows: [],
         failure: "parse_failed",
+        failure_detail: "shape_invalid",
+        observed_at: QUOTA_NOW - 30,
+      }),
+    ],
+  },
+
+  // M7b：缺少约定的额度行
+  parseFailedMissingLine: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      codexClient(),
+      claudeClient({
+        source: "claude_usage_prose",
+        windows: [],
+        failure: "parse_failed",
+        failure_detail: "missing_line",
+        observed_at: QUOTA_NOW - 30,
+      }),
+    ],
+  },
+
+  // M7c：重置时间或时区无法解析
+  parseFailedTimezone: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      codexClient(),
+      claudeClient({
+        source: "claude_usage_prose",
+        windows: [],
+        failure: "parse_failed",
+        failure_detail: "timezone_unresolved",
         observed_at: QUOTA_NOW - 30,
       }),
     ],
@@ -742,6 +1084,9 @@ export const QUOTA_VARIANTS = {
         windows: [],
         plan: null,
         plan_reason: "probe_disabled",
+        plan_display: null,
+        identity: null,
+        quota_context: null,
         reset_allowance: null,
         reset_allowance_reason: "probe_disabled",
         billing: null,
@@ -752,6 +1097,9 @@ export const QUOTA_VARIANTS = {
         source: null,
         observed_at: null,
         windows: [],
+        plan_display: null,
+        identity: null,
+        quota_context: null,
         reset_allowance_reason: "probe_disabled",
         failure: "probe_disabled",
       }),
@@ -768,6 +1116,9 @@ export const QUOTA_VARIANTS = {
         windows: [],
         plan: null,
         plan_reason: "never_probed",
+        plan_display: null,
+        identity: null,
+        quota_context: null,
         reset_allowance: null,
         reset_allowance_reason: "never_probed",
         billing: null,
@@ -778,8 +1129,382 @@ export const QUOTA_VARIANTS = {
         source: null,
         observed_at: null,
         windows: [],
+        plan_display: null,
+        identity: null,
+        quota_context: null,
         reset_allowance_reason: "never_probed",
         failure: "never_probed",
+      }),
+    ],
+  },
+
+  // M1：两端身份已识别；Codex 与额度的账号关联未确认
+  identityUnconfirmed: {
+    routes: OFFICIAL_ROUTES,
+    clients: [codexClient(), claudeClient()],
+  },
+
+  // M2：共同键当前未证实，仅用于状态覆盖
+  identityConfirmed: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      codexClient({
+        identity: {
+          ...codexClient().identity,
+          quota_association: "confirmed",
+        },
+      }),
+      claudeClient(),
+    ],
+  },
+
+  // M3：身份未知 / 上次读取（Codex 有旧值但本轮探测失败，Claude 无旧值且字段不完整）
+  identityUnknown: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      codexClient({
+        identity: {
+          ...codexClient().identity,
+          state: "unknown",
+          unknown_reason: "probe_failed",
+          freshness: "last_read",
+          current_until: null,
+          observed_at: QUOTA_NOW - 3 * 3600,
+          attempted_at: QUOTA_NOW - 60,
+          failure: "probe_failed",
+          failure_at: QUOTA_NOW - 60,
+          quota_association: null,
+        },
+      }),
+      claudeClient({
+        identity: {
+          state: "unknown",
+          unknown_reason: "incomparable",
+          freshness: "last_read",
+          current_until: null,
+          observed_at: null,
+          attempted_at: QUOTA_NOW - 60,
+          failure: "incomparable",
+          failure_at: QUOTA_NOW - 60,
+          source: "claude_auth_status",
+          email_masked: null,
+          organization_name: null,
+          organization_kind: null,
+          quota_association: null,
+          plan_display: null,
+        },
+      }),
+    ],
+  },
+
+  // 邮箱过期（无探测失败，但 current_until 已过）：Widget large 隐藏邮箱，Popover 标为上次识别的登录
+  expiredMailbox: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      codexClient({
+        identity: {
+          ...codexClient().identity,
+          freshness: "current",
+          current_until: QUOTA_NOW - 60,
+          observed_at: QUOTA_NOW - 3 * 3600,
+          attempted_at: QUOTA_NOW - 3 * 3600,
+        },
+      }),
+      claudeClient({
+        identity: {
+          ...claudeClient().identity,
+          freshness: "current",
+          current_until: QUOTA_NOW - 60,
+          observed_at: QUOTA_NOW - 3 * 3600,
+          attempted_at: QUOTA_NOW - 3 * 3600,
+        },
+      }),
+    ],
+  },
+
+  // M4：Claude 登录上下文变化，旧额度已失效并被主动丢弃
+  contextChanged: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      codexClient(),
+      claudeClient({
+        source: null,
+        observed_at: null,
+        windows: [],
+        reset_allowance: null,
+        reset_allowance_reason: "not_reported",
+        observed_reset_at: null,
+        quota_context: {
+          invalidated_at: QUOTA_NOW - 60,
+          reason: "context_changed",
+        },
+        identity: {
+          state: "identified",
+          unknown_reason: null,
+          freshness: "current",
+          current_until: QUOTA_NOW + 600,
+          observed_at: QUOTA_NOW - 60,
+          attempted_at: QUOTA_NOW - 60,
+          failure: null,
+          failure_at: null,
+          source: "claude_auth_status",
+          email_masked: "n***w@example.test",
+          organization_name: "Kitdine Labs",
+          organization_kind: "organization",
+          quota_association: null,
+          plan_display: {
+            state: "known",
+            name: "Claude Pro",
+            short_name: "Pro",
+            basis: "mapping",
+            source: "claude_auth_status",
+            raw: [{ field: "subscriptionType", value: "pro" }],
+            reason: null,
+          },
+        },
+      }),
+    ],
+  },
+
+  // M5b：Claude 切换为 API key / 非订阅登录（旧额度失效）；Codex 仍有效（D3）
+  claudeApiKey: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      codexClient(),
+      claudeClient({
+        source: null,
+        observed_at: null,
+        windows: [],
+        reset_allowance: null,
+        reset_allowance_reason: "not_reported",
+        observed_reset_at: null,
+        quota_context: {
+          invalidated_at: QUOTA_NOW - 60,
+          reason: "non_subscription",
+        },
+        identity: {
+          state: "non_subscription",
+          unknown_reason: null,
+          freshness: "current",
+          current_until: QUOTA_NOW + 600,
+          observed_at: QUOTA_NOW - 60,
+          attempted_at: QUOTA_NOW - 60,
+          failure: null,
+          failure_at: null,
+          source: "claude_auth_status",
+          email_masked: null,
+          organization_name: null,
+          organization_kind: null,
+          quota_association: null,
+          plan_display: null,
+        },
+      }),
+    ],
+  },
+
+  // 关联秘密重置导致无法与此前登录比较（identity_key_reset）
+  contextKeyReset: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      codexClient(),
+      claudeClient({
+        source: null,
+        observed_at: null,
+        windows: [],
+        reset_allowance: null,
+        reset_allowance_reason: "not_reported",
+        observed_reset_at: null,
+        quota_context: {
+          invalidated_at: QUOTA_NOW - 60,
+          reason: "identity_key_reset",
+        },
+        identity: {
+          state: "identified",
+          unknown_reason: null,
+          freshness: "current",
+          current_until: QUOTA_NOW + 600,
+          observed_at: QUOTA_NOW - 60,
+          attempted_at: QUOTA_NOW - 60,
+          failure: null,
+          failure_at: null,
+          source: "claude_auth_status",
+          email_masked: "n***w@example.test",
+          organization_name: "Kitdine Labs",
+          organization_kind: "organization",
+          quota_association: null,
+          plan_display: {
+            state: "known",
+            name: "Claude Pro",
+            short_name: "Pro",
+            basis: "mapping",
+            source: "claude_auth_status",
+            raw: [{ field: "subscriptionType", value: "pro" }],
+            reason: null,
+          },
+        },
+      }),
+    ],
+  },
+
+  // A5.6：失效后首次成功获取新鲜 usage（清空 quota_context，恢复新窗口且归属仍未确认）
+  contextRecovered: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      codexClient(),
+      claudeClient({
+        source: "claude_usage_prose",
+        observed_at: QUOTA_NOW - 15,
+        quota_context: null,
+        windows: [
+          { key: "five_hour", label: null, window_minutes: 300, used_percent: 8, resets_at: QUOTA_NOW + 4 * 3600 + 45 * 60 },
+          { key: "seven_day", label: null, window_minutes: 10080, used_percent: 2, resets_at: QUOTA_NOW + 6 * 86400 + 22 * 3600 },
+        ],
+        identity: {
+          state: "identified",
+          unknown_reason: null,
+          freshness: "current",
+          current_until: QUOTA_NOW + 600,
+          observed_at: QUOTA_NOW - 15,
+          attempted_at: QUOTA_NOW - 15,
+          failure: null,
+          failure_at: null,
+          source: "claude_auth_status",
+          email_masked: "n***w@example.test",
+          organization_name: "Kitdine Labs",
+          organization_kind: "organization",
+          quota_association: null,
+          plan_display: {
+            state: "known",
+            name: "Claude Pro",
+            short_name: "Pro",
+            basis: "mapping",
+            source: "claude_auth_status",
+            raw: [{ field: "subscriptionType", value: "pro" }],
+            reason: null,
+          },
+        },
+      }),
+    ],
+  },
+
+  // M5：Claude 退出订阅登录（旧额度失效）；Codex 切为非订阅（D3：额度不失效）
+  signedOut: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      codexClient({
+        identity: {
+          state: "non_subscription",
+          unknown_reason: null,
+          freshness: "current",
+          current_until: QUOTA_NOW + 600,
+          observed_at: QUOTA_NOW - 60,
+          attempted_at: QUOTA_NOW - 60,
+          failure: null,
+          failure_at: null,
+          source: "codex_account_read",
+          email_masked: null,
+          organization_name: null,
+          organization_kind: null,
+          quota_association: null,
+          plan_display: null,
+        },
+      }),
+      claudeClient({
+        source: null,
+        observed_at: null,
+        windows: [],
+        reset_allowance: null,
+        reset_allowance_reason: "not_reported",
+        observed_reset_at: null,
+        quota_context: {
+          invalidated_at: QUOTA_NOW - 60,
+          reason: "signed_out",
+        },
+        identity: {
+          state: "signed_out",
+          unknown_reason: null,
+          freshness: "current",
+          current_until: QUOTA_NOW + 600,
+          observed_at: QUOTA_NOW - 60,
+          attempted_at: QUOTA_NOW - 60,
+          failure: null,
+          failure_at: null,
+          source: "claude_auth_status",
+          email_masked: null,
+          organization_name: null,
+          organization_kind: null,
+          quota_association: null,
+          plan_display: null,
+        },
+      }),
+    ],
+  },
+
+  // M6：Claude 套餐来源冲突
+  planConflict: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      codexClient(),
+      claudeClient({
+        identity: {
+          ...claudeClient().identity,
+          plan_display: {
+            state: "conflict",
+            name: null,
+            short_name: null,
+            basis: null,
+            source: "claude_auth_status",
+            raw: [
+              { field: "subscriptionType", value: "pro" },
+              { field: "planTier", value: "max_5x" },
+            ],
+            reason: null,
+          },
+        },
+      }),
+    ],
+  },
+
+  // F1：合成的 64 字符官方展示名，用于验证窄宽度省略。
+  longPlan: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      codexClient({
+        plan_display: {
+          state: "known",
+          name: LONG_PLAN_NAME,
+          short_name: LONG_PLAN_NAME,
+          basis: "vendor_display_name",
+          source: "codex_rate_limits",
+          raw: [{ field: "planType", value: "prolite" }],
+          reason: null,
+        },
+        identity: {
+          ...codexClient().identity,
+          plan_display: {
+            state: "known",
+            name: LONG_PLAN_NAME,
+            short_name: LONG_PLAN_NAME,
+            basis: "vendor_display_name",
+            source: "codex_account_read",
+            raw: [{ field: "planType", value: "prolite" }],
+            reason: null,
+          },
+        },
+      }),
+      claudeClient({
+        identity: {
+          ...claudeClient().identity,
+          plan_display: {
+            state: "known",
+            name: LONG_PLAN_NAME,
+            short_name: LONG_PLAN_NAME,
+            basis: "vendor_display_name",
+            source: "claude_auth_status",
+            raw: [{ field: "subscriptionType", value: "pro" }],
+            reason: null,
+          },
+        },
       }),
     ],
   },

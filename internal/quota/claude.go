@@ -3,8 +3,6 @@ package quota
 import (
 	"bytes"
 	"context"
-	"fmt"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -12,7 +10,7 @@ import (
 )
 
 // DefaultClaudeProseTimeout bounds the `claude -p "/usage"` probe.
-const DefaultClaudeProseTimeout = 10 * time.Second
+const DefaultClaudeProseTimeout = 25 * time.Second
 
 // claudeProseCommandArgs names the executable and arguments ProbeClaudeProse
 // runs. Package-level so tests can substitute a fake process (CLA-R1-F4) —
@@ -22,6 +20,12 @@ var claudeProseCommandArgs = []string{"claude", "-p", "/usage"}
 // ClaudeProseResult is `claude -p "/usage"` mapped onto the domain (C4).
 type ClaudeProseResult struct {
 	Windows []Observation
+	// A reported model with an unreadable value must not be pruned as absent.
+	unparsedModelKeys []string
+}
+
+func (r ClaudeProseResult) reportedWindowKeys() []string {
+	return append(observedWindowKeys(r.Windows), r.unparsedModelKeys...)
 }
 
 // ClaudeFailureKind distinguishes why a Claude prose probe did not produce a
@@ -73,52 +77,66 @@ type ClaudeFailureError struct {
 }
 
 func (e *ClaudeFailureError) Error() string {
-	return fmt.Sprintf("claude prose probe failed (%s): %v", e.Kind, e.Err)
+	return "claude prose probe failed (" + e.Kind.String() + ")"
 }
 
 func (e *ClaudeFailureError) Unwrap() error { return e.Err }
 
-// ProbeClaudeProse drives `claude -p "/usage"` as a child process and parses
-// its stdout (C4). --output-format json adds no structured keys — the same
-// prose arrives in "result" — so this reads plain stdout rather than adding
-// unnecessary JSON handling.
-//
-// Start and Wait are classified separately, matching codex.go's ProbeCodex:
-// a Start failure is unambiguously a spawn failure (the process never ran at
-// all), while a Wait failure is an ordinary exit unless the context deadline
-// had already expired. This avoids sniffing cmd.Output()'s combined error by
-// type, which does not reliably distinguish "executable not found via
-// LookPath" (*exec.Error) from "executable not found at an absolute path"
-// (a plain fs.ErrNotExist-wrapping error) — both are spawn failures, but
-// only the former satisfies errors.As(err, *exec.Error).
-func ProbeClaudeProse(ctx context.Context, observedAt time.Time, timeout time.Duration) (ClaudeProseResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	executable, resolveErr := claudeCommandPath(claudeProseCommandArgs)
-	if resolveErr != nil {
-		return ClaudeProseResult{}, &ClaudeFailureError{Kind: ClaudeFailureSpawn, Err: resolveErr}
-	}
-	cmd := exec.CommandContext(ctx, executable, claudeProseCommandArgs[1:]...)
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	if err := cmd.Start(); err != nil {
-		return ClaudeProseResult{}, &ClaudeFailureError{Kind: ClaudeFailureSpawn, Err: err}
-	}
-	if err := cmd.Wait(); err != nil {
-		kind := ClaudeFailureExit
-		if ctx.Err() != nil {
-			kind = ClaudeFailureDeadline
-		}
-		return ClaudeProseResult{}, &ClaudeFailureError{Kind: kind, Err: err}
-	}
-	result, parseErr := ParseClaudeProse(stdout.String(), observedAt)
-	if parseErr != nil {
-		return ClaudeProseResult{}, &ClaudeFailureError{Kind: ClaudeFailureParse, Err: parseErr}
-	}
-	return result, nil
+// ProseParseError is the redacted detail for an unsupported usage response.
+type ProseParseError struct {
+	Detail FailureDetail
 }
 
-// claudeProseLinePattern matches one of the two known lines, e.g.:
+func (e *ProseParseError) Error() string {
+	switch e.Detail {
+	case DetailMissingLine, DetailShapeInvalid, DetailTimezoneUnresolved:
+		return string(e.Detail)
+	default:
+		return "claude prose parse failed"
+	}
+}
+
+// ProbeClaudeProse is the compatibility entry point for the existing scheduler.
+func ProbeClaudeProse(ctx context.Context, observedAt time.Time, timeout time.Duration) (ClaudeProseResult, error) {
+	probe, err := NewClaudeProbe()
+	if err != nil {
+		return ClaudeProseResult{}, err
+	}
+	return probe.probeUsage(ctx, observedAt, timeout)
+}
+
+// Only the explicit login prompt establishes authentication failure. The
+// stderr capture is bounded and longer output cannot match the prompt.
+type claudeLoginOutput struct {
+	buffer    bytes.Buffer
+	truncated bool
+}
+
+func (o *claudeLoginOutput) Write(p []byte) (int, error) {
+	const maxBytes = 256
+	if !o.truncated {
+		remaining := maxBytes - o.buffer.Len()
+		o.truncated = len(p) > remaining
+		_, _ = o.buffer.Write(p[:min(len(p), remaining)])
+	}
+	return len(p), nil
+}
+
+func (o *claudeLoginOutput) loginRequired() bool {
+	return !o.truncated && claudeLoginRequired(o.buffer.String())
+}
+
+func claudeLoginRequired(output string) bool {
+	text := strings.ToLower(strings.TrimSpace(output))
+	switch strings.TrimPrefix(text, "error: ") {
+	case "not logged in", "not logged in. please run /login", "not logged in · please run /login":
+		return true
+	default:
+		return false
+	}
+}
+
+// claudeProseLinePattern matches shared and per-model usage lines, e.g.:
 //
 //	Current session: 22% used · resets Sep 9 at 1:50am (America/Los_Angeles)
 //	Current week (all models): 3% used · resets Sep 15 at 8pm (America/Los_Angeles)
@@ -127,49 +145,84 @@ func ProbeClaudeProse(ctx context.Context, observedAt time.Time, timeout time.Du
 // never degraded to a looser pattern that would match future copy by
 // accident with no signal that the source changed.
 var claudeProseLinePattern = regexp.MustCompile(
-	`^(Current session|Current week \(all models\)): (\d+(?:\.\d+)?)% used · resets ([A-Za-z]+ \d{1,2}) at (\d{1,2}(?::\d{2})?(?:am|pm)) \(([^)]+)\)$`,
+	`^(Current session|Current week \((.*)\)): (\d+(?:\.\d+)?)% used · resets ([A-Za-z]+ \d{1,2}) at (\d{1,2}(?::\d{2})?(?:am|pm)) \(([^)]+)\)$`,
 )
 
-// ParseClaudeProse extracts the two known lines from `claude -p "/usage"`
-// output (C4). All-or-nothing: if either line is absent or fails to match,
-// the whole result is an error — a surface showing one window while
-// silently dropping the other is worse than reporting that parsing failed.
-// Every other line — including the "what's contributing" section, which
-// states on its face that it is a local derivation AgentDeck already
-// computes itself — is discarded.
+const claudeProseModelPrefix = "Current week ("
+
+// Recognize a reported model even when its usage text cannot be parsed.
+func claudeProseReportedModelKey(line string) string {
+	label := strings.TrimPrefix(line, claudeProseModelPrefix)
+	depth := 1
+	for i, c := range label {
+		switch c {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return claudeModelWindowKey(label[:i])
+			}
+		}
+	}
+	return ""
+}
+
+// ParseClaudeProse requires both shared windows and accepts additional weekly
+// model windows in the order Claude reports them.
 func ParseClaudeProse(output string, observedAt time.Time) (ClaudeProseResult, error) {
 	var sessionLine, weekLine string
-	var haveSession, haveWeek bool
+	var modelLines []string
 	for _, raw := range strings.Split(output, "\n") {
 		line := strings.TrimSpace(raw)
 		switch {
 		case strings.HasPrefix(line, "Current session:"):
-			sessionLine, haveSession = line, true
+			sessionLine = line
 		case strings.HasPrefix(line, "Current week (all models):"):
-			weekLine, haveWeek = line, true
+			weekLine = line
+		case strings.HasPrefix(line, claudeProseModelPrefix):
+			modelLines = append(modelLines, line)
 		}
 	}
-	if !haveSession || !haveWeek {
-		return ClaudeProseResult{}, fmt.Errorf("expected both usage lines in claude -p /usage output, got session=%v week=%v", haveSession, haveWeek)
+	if sessionLine == "" || weekLine == "" {
+		return ClaudeProseResult{}, &ProseParseError{Detail: DetailMissingLine}
 	}
 
 	session, err := parseClaudeProseLine(sessionLine, observedAt)
 	if err != nil {
-		return ClaudeProseResult{}, fmt.Errorf("session line: %w", err)
+		return ClaudeProseResult{}, err
 	}
 	week, err := parseClaudeProseLine(weekLine, observedAt)
 	if err != nil {
-		return ClaudeProseResult{}, fmt.Errorf("week line: %w", err)
+		return ClaudeProseResult{}, err
 	}
 
-	return ClaudeProseResult{Windows: []Observation{
+	windows := []Observation{
 		mapClaudeProseWindow(session, observedAt, 0),
 		mapClaudeProseWindow(week, observedAt, 1),
-	}}, nil
+	}
+	seen := make(map[string]bool)
+	var unparsedModelKeys []string
+	for _, line := range modelLines {
+		model, err := parseClaudeProseLine(line, observedAt)
+		if err != nil {
+			if key := claudeProseReportedModelKey(line); key != "" {
+				unparsedModelKeys = append(unparsedModelKeys, key)
+			}
+			continue
+		}
+		if model.windowKey == "" || seen[model.windowKey] {
+			continue
+		}
+		seen[model.windowKey] = true
+		windows = append(windows, mapClaudeProseWindow(model, observedAt, len(windows)))
+	}
+	return ClaudeProseResult{Windows: windows, unparsedModelKeys: unparsedModelKeys}, nil
 }
 
 type claudeProseLine struct {
 	windowKey   string
+	model       string
 	usedPercent float64
 	resetsAt    time.Time
 }
@@ -177,9 +230,10 @@ type claudeProseLine struct {
 func parseClaudeProseLine(line string, now time.Time) (claudeProseLine, error) {
 	matches := claudeProseLinePattern.FindStringSubmatch(line)
 	if matches == nil {
-		return claudeProseLine{}, fmt.Errorf("line does not match the expected shape: %q", line)
+		return claudeProseLine{}, &ProseParseError{Detail: DetailShapeInvalid}
 	}
-	label, percentText, dateText, timeText, zoneName := matches[1], matches[2], matches[3], matches[4], matches[5]
+	label, model := matches[1], strings.TrimSpace(matches[2])
+	percentText, dateText, timeText, zoneName := matches[3], matches[4], matches[5], matches[6]
 
 	var windowKey string
 	switch label {
@@ -187,25 +241,26 @@ func parseClaudeProseLine(line string, now time.Time) (claudeProseLine, error) {
 		windowKey = ClaudeWindowFiveHour
 	case "Current week (all models)":
 		windowKey = ClaudeWindowSevenDay
+		model = ""
 	default:
-		return claudeProseLine{}, fmt.Errorf("unrecognized line label %q", label)
+		windowKey = claudeModelWindowKey(model)
 	}
 
 	percent, err := strconv.ParseFloat(percentText, 64)
 	if err != nil {
-		return claudeProseLine{}, fmt.Errorf("invalid used percent %q: %w", percentText, err)
+		return claudeProseLine{}, &ProseParseError{Detail: DetailShapeInvalid}
 	}
 
 	location, err := time.LoadLocation(zoneName)
 	if err != nil {
-		return claudeProseLine{}, fmt.Errorf("unknown time zone %q: %w", zoneName, err)
+		return claudeProseLine{}, &ProseParseError{Detail: DetailTimezoneUnresolved}
 	}
 	resetsAt, err := resolveClaudeProseInstant(dateText, timeText, location, now)
 	if err != nil {
 		return claudeProseLine{}, err
 	}
 
-	return claudeProseLine{windowKey: windowKey, usedPercent: percent, resetsAt: resetsAt}, nil
+	return claudeProseLine{windowKey: windowKey, model: model, usedPercent: percent, resetsAt: resetsAt}, nil
 }
 
 // resolveClaudeProseInstant resolves a year-less "Sep 9 at 1:50am" against
@@ -231,7 +286,7 @@ func resolveClaudeProseInstant(dateText, timeText string, location *time.Locatio
 		}
 	}
 	if err != nil {
-		return time.Time{}, fmt.Errorf("unparseable reset instant %q %q: %w", dateText, timeText, err)
+		return time.Time{}, &ProseParseError{Detail: DetailTimezoneUnresolved}
 	}
 	if parsed.Before(nowInZone.Add(-24 * time.Hour)) {
 		parsed = parsed.AddDate(1, 0, 0)
@@ -248,8 +303,8 @@ func resolveClaudeProseInstant(dateText, timeText string, location *time.Locatio
 func mapClaudeProseWindow(line claudeProseLine, observedAt time.Time, vendorOrder int) Observation {
 	minutes, reason := ClaudeWindowMinutes(line.windowKey)
 	return Observation{
-		Client: ClientClaude, WindowKey: line.windowKey, Source: SourceClaudeProse,
+		Client: ClientClaude, WindowKey: line.windowKey, Pool: "claude", Slot: line.windowKey, Source: SourceClaudeProse,
 		ObservedAt: observedAt, WindowMinutes: minutes, WindowMinutesReason: reason,
-		VendorOrder: vendorOrder, UsedPercent: line.usedPercent, ResetsAt: line.resetsAt,
+		VendorOrder: vendorOrder, UsedPercent: line.usedPercent, ResetsAt: line.resetsAt, Label: line.model,
 	}
 }

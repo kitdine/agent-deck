@@ -8,13 +8,18 @@ import (
 
 const codexSignalCursorPrefix = "codex-signal-cursor:"
 
-func usageParserOutdated(client string, version int) bool {
-	// This compatibility exception belongs only to the Codex-only version 8
-	// change; a later parser update must not silently reuse Claude version 7.
-	if ParserVersion == 8 && client == "claude" && version == 7 {
-		return false
-	}
+// replayParserVersion marks a checkpoint whose source is read in full when it
+// is next seen.
+const replayParserVersion = -1
+
+func usageParserOutdated(version int) bool {
 	return version != ParserVersion
+}
+
+// factsOnlyUpgrade reports whether ParserVersion 9 differs from the parser of
+// a checkpoint only by request facts. A later parser must not reuse it.
+func factsOnlyUpgrade(client string, version int) bool {
+	return ParserVersion == 9 && (version == 8 || client == "claude" && version == 7)
 }
 
 // Like the Claude pending marker, this is private source-cursor metadata, not
@@ -25,6 +30,7 @@ type codexSignalCursor struct {
 	Index           int    `json:"index"`
 	Output          bool   `json:"output"`
 	AwaitingContext bool   `json:"awaiting_context"`
+	ProducerVersion string `json:"producer_version,omitempty"`
 }
 
 func restoreCodexSignalCursor(state *parseState) (bool, error) {
@@ -39,6 +45,7 @@ func restoreCodexSignalCursor(state *parseState) (bool, error) {
 		return false, fmt.Errorf("invalid Codex signal cursor index")
 	}
 	state.turn, state.turnIndex = cursor.Turn, cursor.Index
+	state.codexProducerVersion = requestProducerVersion(cursor.ProducerVersion)
 	state.codexOutput, state.codexAwaitingContext, state.codexHasSignal = cursor.Output, cursor.AwaitingContext, true
 	return true, nil
 }
@@ -46,12 +53,15 @@ func restoreCodexSignalCursor(state *parseState) (bool, error) {
 func storedCodexTurn(state parseState) string {
 	// A context may be captured in a scan before its first user message. Its
 	// index must survive even when no pending/classified signal exists yet.
-	if !state.codexHasSignal && state.turn == "" {
+	if !state.codexHasSignal && state.turn == "" && state.codexProducerVersion == "" {
 		return state.turn
 	}
 	// All fields are supported JSON primitives; the message reduction remains
 	// solely in usage_work_signals and no prompt text enters this cursor.
-	data, _ := json.Marshal(codexSignalCursor{state.turn, state.turnIndex, state.codexOutput, state.codexAwaitingContext})
+	data, _ := json.Marshal(codexSignalCursor{
+		Turn: state.turn, Index: state.turnIndex, Output: state.codexOutput,
+		AwaitingContext: state.codexAwaitingContext, ProducerVersion: state.codexProducerVersion,
+	})
 	return codexSignalCursorPrefix + string(data)
 }
 

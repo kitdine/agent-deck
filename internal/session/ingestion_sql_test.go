@@ -56,7 +56,7 @@ func TestNewSourceAvoidsFTSDeleteButRewriteAndOrphanAreCleaned(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = scan(ctx, e, paths, nil, func(src source) (bool, int, error) { return scanSourceExec(ctx, e, src) }, func(seen map[string]bool) error { return removeMissingSourcesExec(ctx, e, seen) })
+		_, err = scan(ctx, e, paths, nil, func(src source) (bool, int, error) { return scanSourceExec(ctx, e, src) }, func(seen map[string]bool) error { return removeMissingSourcesExec(ctx, e, "", seen) })
 		if err != nil {
 			t.Fatal(err)
 		}

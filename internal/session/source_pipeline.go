@@ -104,12 +104,14 @@ func (w *sessionWriter) write(p *preparedUpdate, nextReady bool) (bool, error) {
 	err := w.publish(p)
 	if err != nil && w.tx != nil {
 		if rollbackErr := w.exec("ROLLBACK TO session_source"); rollbackErr != nil {
-			return false, errors.Join(err, rollbackErr)
+			w.abort()
+			return false, rollbackErr
 		}
 	}
 	if w.tx != nil {
-		if releaseErr := w.exec("RELEASE session_source"); err == nil {
-			err = releaseErr
+		if releaseErr := w.exec("RELEASE session_source"); releaseErr != nil {
+			w.abort()
+			return false, releaseErr
 		}
 	}
 	if err != nil {
@@ -167,7 +169,9 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 		return err
 	}
 	p.documents = prefix + docs
-	return store.CommitSourceCoverage(w.ctx, w.tx, w.inventoryID, p.src.path, p.src.identity, p.src.size, p.update.state.cursor-int64(len(p.update.state.partial)))
+	partial := int64(len(p.update.state.partial))
+	cursor := ingest.CoverageOffset(p.src.identity, p.src.size, p.update.state.cursor-partial)
+	return store.CommitSourceCoverage(w.ctx, w.tx, w.inventoryID, p.src.path, p.src.identity, p.src.size, cursor)
 }
 
 // publishPrefix commits the documents of a large new source in transactions
@@ -178,7 +182,7 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 // the source again. Rewritten, moved and appended sources are never split.
 func (w *sessionWriter) publishPrefix(p *preparedUpdate) (int, error) {
 	update := p.update
-	if !update.newSource || update.movedFrom != "" || p.rows() <= writeTxRows {
+	if !update.newSource || update.movedFrom != "" || update.validateRollout != nil || p.rows() <= writeTxRows {
 		return 0, nil
 	}
 	results := make([]Result, len(update.results))
@@ -247,7 +251,7 @@ func (w *sessionWriter) abort() {
 
 // checkpointCurrent reports whether the committed source state update was
 // reduced from is still what tx sees.
-func checkpointCurrent(ctx context.Context, tx *sql.Tx, update sourceUpdate) (bool, error) {
+func checkpointCurrent(ctx context.Context, tx sessionExecutor, update sourceUpdate) (bool, error) {
 	precondition := update.precondition
 	state, found, err := loadSource(ctx, tx, update.path)
 	if err != nil {
@@ -257,9 +261,7 @@ func checkpointCurrent(ctx context.Context, tx *sql.Tx, update sourceUpdate) (bo
 		if found {
 			return false, nil
 		}
-		state, found, err = loadSourceByIdentity(ctx, tx, precondition.identity)
-	} else if !found && !precondition.found {
-		state, found, err = loadSourceByIdentity(ctx, tx, precondition.identity)
+		state, found, err = loadSource(ctx, tx, update.movedFrom)
 	}
 	if err != nil {
 		return false, err
@@ -269,7 +271,7 @@ func checkpointCurrent(ctx context.Context, tx *sql.Tx, update sourceUpdate) (bo
 
 // scanSources reduces paths in parallel and publishes them in order; each
 // receives every source's outcome after its publication.
-func scanSources(ctx context.Context, db *sql.DB, paths []source, coordinator *ingest.Coordinator, inventoryID string, workers int, each func(bool, int)) error {
+func scanSources(ctx context.Context, db *sql.DB, paths []source, coordinator *ingest.Coordinator, inventoryID string, workers int, each func(bool, int), failures *ingest.FailureCache, home string) error {
 	if len(paths) == 0 {
 		return nil
 	}
@@ -285,12 +287,29 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, coordinator *i
 		options.Abort = func() { coordinator.ConsumerDone(ingest.ConsumerSession) }
 	}
 	writer := &sessionWriter{ctx: ctx, db: db, inventoryID: inventoryID}
-	return ingest.Ordered(ctx, len(paths), options,
+	var sourceErrors error
+	options.Recover = func(err error) bool {
+		if ctx.Err() != nil || !ingest.IsSourceReadError(err) {
+			return false
+		}
+		sourceErrors = errors.Join(sourceErrors, err)
+		each(false, 0)
+		return true
+	}
+	err := ingest.Ordered(ctx, len(paths), options,
 		func(index int) ingest.Reduced[*preparedUpdate] {
+			src := paths[index]
+			if err := failures.Known(src.observed()); err != nil {
+				if coordinator != nil {
+					coordinator.Discard(src.path, ingest.ConsumerSession)
+				}
+				return ingest.Reduced[*preparedUpdate]{Err: err}
+			}
 			finish := perftrace.Span(perftrace.IngestReduce)
-			update, changed, err := prepareSourceUpdate(ctx, db, paths[index], coordinator)
+			update, changed, err := prepareSourceUpdate(ctx, db, src, coordinator)
 			finish()
 			if err != nil {
+				failures.Remember(src.observed(), err, home, false)
 				return ingest.Reduced[*preparedUpdate]{Err: err}
 			}
 			p := &preparedUpdate{src: paths[index], update: update, changed: changed}
@@ -299,10 +318,17 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, coordinator *i
 		func(_ int, p *preparedUpdate, nextReady bool) (bool, error) {
 			committed, err := writer.write(p, nextReady)
 			if err == nil {
+				failures.Clear(p.src.path)
 				each(p.changed, p.documents)
+			} else {
+				failures.Remember(p.src.observed(), err, home, false)
 			}
 			return committed, err
 		},
 		writer.commit,
 	)
+	if err != nil {
+		return err
+	}
+	return sourceErrors
 }

@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"database/sql"
+
+	"github.com/kitdine/agent-deck/internal/ingest"
 )
 
 // SessionOriginSource is one indexed copy of a canonical session as the
@@ -34,6 +36,7 @@ ORDER BY m.client, m.session_id, s.identity, s.prefix_hash, m.parser_version, m.
 		if err := rows.Scan(&item.Client, &item.SessionID, &item.Identity, &item.PrefixHash, &item.ParserVersion, &item.FirstAt); err != nil {
 			return nil, err
 		}
+		item.Identity, item.PrefixHash = ingest.SessionOriginGeneration(item.Identity, item.PrefixHash)
 		out = append(out, item)
 	}
 	return out, rows.Err()
@@ -55,6 +58,7 @@ ORDER BY s.identity, s.prefix_hash, m.parser_version, m.first_at`, client, sessi
 		if err := rows.Scan(&item.Client, &item.SessionID, &item.Identity, &item.PrefixHash, &item.ParserVersion, &item.FirstAt); err != nil {
 			return nil, err
 		}
+		item.Identity, item.PrefixHash = ingest.SessionOriginGeneration(item.Identity, item.PrefixHash)
 		out = append(out, item)
 	}
 	return out, rows.Err()

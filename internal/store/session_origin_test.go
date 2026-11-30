@@ -97,11 +97,8 @@ func TestOriginReadOnlyPathsNeverCreateOrMigrate(t *testing.T) {
 		t.Fatalf("read-only open created the state root: %v", err)
 	}
 	// A core that predates migration 34 is read as having no origin facts.
-	core, err := Open(ctx, root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	downgradeToSchema33(t, core)
+	core := openCoreAtVersion(t, root, 33)
+	var err error
 	if err = core.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -123,18 +120,6 @@ func TestOriginReadOnlyPathsNeverCreateOrMigrate(t *testing.T) {
 	}
 	if _, err = readOnly.ApplyOriginMutation(ctx, clearMutation("ro", 0)); !errors.Is(err, ErrDerivedSnapshotGenerationReadOnly) {
 		t.Fatalf("read-only mutation err = %v", err)
-	}
-}
-
-func downgradeToSchema33(t *testing.T, core *Store) {
-	t.Helper()
-	for _, op := range []string{"insert", "update", "delete"} {
-		if _, err := core.DB.Exec("DROP TRIGGER derived_snapshot_generation_telemetry_sessions_" + op); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := core.DB.Exec(`ALTER TABLE usage_source_files DROP COLUMN thread_id; DROP TABLE origin_preferences; DROP TABLE origin_overrides; DROP TABLE origin_mutations; DROP TABLE session_origins; DROP TABLE origin_evidence; DROP TABLE origin_adapter_runs; UPDATE schema_metadata SET version=33`); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -497,8 +482,8 @@ func TestOriginWritesKeepPrivatePermissions(t *testing.T) {
 
 func TestOriginMigrationFailureRollsBackAndSchemaAheadRefuses(t *testing.T) {
 	ctx := context.Background()
-	root, core := originTestStore(t)
-	downgradeToSchema33(t, core)
+	root := t.TempDir()
+	core := openCoreAtVersion(t, root, 33)
 	if _, err := core.DB.Exec(`CREATE TABLE origin_preferences (unexpected TEXT)`); err != nil {
 		t.Fatal(err)
 	}
@@ -534,8 +519,14 @@ func TestOriginMigrationFailureRollsBackAndSchemaAheadRefuses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version, _ = migrated.SchemaVersion(ctx); version != CurrentSchemaVersion {
-		t.Fatalf("migrated version = %d", version)
+	if version, err = migrated.SchemaVersion(ctx); err != nil || version != CurrentSchemaVersion {
+		t.Fatalf("migrated schema version=%d, want %d: %v", version, CurrentSchemaVersion, err)
+	}
+	var quotaSamples, accountEvidence bool
+	if err := migrated.DB.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='quota_session_samples'),
+		EXISTS(SELECT 1 FROM pragma_table_info('quota_windows_v2') WHERE name='account_evidence')`).Scan(&quotaSamples, &accountEvidence); err != nil || !quotaSamples || !accountEvidence {
+		t.Fatalf("migrated quota samples table=%t, account evidence column=%t: %v", quotaSamples, accountEvidence, err)
 	}
 	if _, err = migrated.DB.Exec(`UPDATE schema_metadata SET version=?`, CurrentSchemaVersion+1); err != nil {
 		t.Fatal(err)

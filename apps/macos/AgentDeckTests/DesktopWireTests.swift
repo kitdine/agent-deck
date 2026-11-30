@@ -3,6 +3,99 @@ import XCTest
 @testable import AgentDeckShared
 
 final class DesktopWireTests: XCTestCase {
+	func testOptionalRequestPricingReplaysIdenticalWidgetProjection() throws {
+		let base = try desktopFixtureData("snapshot-complete.json")
+		let legacy = try decodeDesktopWireEnvelopeV1(base)
+		var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: base) as? [String: Any])
+		var data = try XCTUnwrap(envelope["data"] as? [String: Any])
+		data["pricing"] = try JSONSerialization.jsonObject(with: desktopFixtureData("pricing-display.json"))
+		envelope["data"] = data
+		let updated = try decodeDesktopWireEnvelopeV1(JSONSerialization.data(withJSONObject: envelope))
+		XCTAssertNil(legacy.data.pricing)
+		XCTAssertEqual(updated.data.wireVersion, 1)
+		let all = try XCTUnwrap(updated.data.pricing?.scope("all"))
+		XCTAssertEqual(all.period("today")?.pricing.apiEquivalent.amount, "3.512016")
+		XCTAssertEqual(all.period("7d")?.pricing.apiEquivalent.knownAmount, "1.656")
+		XCTAssertEqual(all.period("7d")?.pricing.reference?.lower, "1.856")
+		XCTAssertEqual(all.period("7d")?.pricing.reasons.filter { $0 == "activity_coverage_unavailable" }.count, 1)
+		let claude = try XCTUnwrap(updated.data.pricing?.scope("claude"))
+		XCTAssertEqual(claude.period("today")?.pricing.apiEquivalent.amount, "0")
+		XCTAssertNil(claude.period("today")?.pricing.providerEstimate)
+		XCTAssertEqual(claude.period("7d")?.pricing.reference?.amount, "0.84")
+		XCTAssertEqual(claude.period("30d")?.pricing.apiEquivalent.status, "unavailable")
+
+		let widgetBefore = AppGroupDesktopSnapshotV1(envelope: legacy)
+		let widgetAfter = AppGroupDesktopSnapshotV1(envelope: updated)
+		// This equality includes every period, subtotal, attribution row,
+		// daily/weekly trend, average, and peak handed to WidgetKit.
+		XCTAssertEqual(widgetAfter, widgetBefore)
+		XCTAssertEqual(try JSONDecoder().decode(AppGroupDesktopSnapshotV1.self, from: JSONEncoder().encode(widgetAfter)), widgetBefore)
+		XCTAssertEqual(try decodeDesktopWireEnvelopeV1(JSONEncoder().encode(updated)).data.pricing, updated.data.pricing)
+	}
+
+	func testSubscriptionGoFixtureAndNullableWireContract() throws {
+		let url = desktopFixtureURL("../../../internal/desktop/testdata/subscription-identity-v1.json").standardizedFileURL
+		let bytes = try Data(contentsOf: url)
+		let decoder = JSONDecoder()
+		let original = try decoder.decode(DesktopSubscriptionSnapshotV1.self, from: bytes)
+		XCTAssertEqual(original.projection.value?.coreEpoch, 11)
+		let codex = original.clients[0]
+		XCTAssertEqual(codex.plan, "prolite")
+		XCTAssertEqual(codex.displayPlanShortName, "Pro 100")
+		XCTAssertEqual(codex.identity.value?.quotaAssociation, .value(.confirmed))
+		XCTAssertEqual(codex.identity.value?.currentUntil, .value("2026-11-18T12:10:00Z"))
+		XCTAssertEqual(original.clients[1].planDisplay, .null)
+		XCTAssertEqual(original.clients[1].identity.value?.state, .identified)
+		XCTAssertEqual(try decoder.decode(DesktopSubscriptionSnapshotV1.self, from: JSONEncoder().encode(original)), original)
+
+		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+		var clients = try XCTUnwrap(object["clients"] as? [[String: Any]])
+		var identity = try XCTUnwrap(clients[1]["identity"] as? [String: Any])
+		identity["freshness"] = "last_read"
+		identity["quota_association"] = "future_association"
+		identity["state"] = "future_identity"
+		identity["current_until"] = NSNull()
+		identity.removeValue(forKey: "organization_name")
+		clients[0]["identity"] = identity
+		clients[0]["plan_display"] = NSNull()
+		clients[1]["failure_detail"] = "future_detail"
+		clients[1]["quota_context"] = ["invalidated_at": "2026-11-18T12:01:00Z", "reason": "context_changed"]
+		func read() throws -> DesktopSubscriptionSnapshotV1 {
+			object["clients"] = clients
+			return try decoder.decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: object))
+		}
+		let changed = try read()
+		XCTAssertNil(changed.clients[0].displayPlanShortName)
+		let decoded = try XCTUnwrap(changed.clients[0].identity.value)
+		XCTAssertEqual(decoded.state, .unrecognized)
+		XCTAssertEqual(decoded.freshness, .lastRead)
+		XCTAssertEqual(decoded.currentUntil, .null)
+		XCTAssertEqual(decoded.emailMasked.value, "a***e@example.test")
+		XCTAssertEqual(decoded.organizationName, .absent)
+		XCTAssertEqual(decoded.quotaAssociation, .value(.unrecognized))
+		XCTAssertEqual(changed.clients[1].failureDetail, .value(.unrecognized))
+		XCTAssertEqual(changed.clients[1].quotaContext.value?.reason, .contextChanged)
+		clients[0].removeValue(forKey: "plan_display")
+		object.removeValue(forKey: "projection")
+		let legacy = try read()
+		XCTAssertEqual(legacy.clients[0].displayPlanShortName, "prolite")
+		XCTAssertEqual(legacy.projection, .absent)
+		XCTAssertEqual(try decoder.decode(DesktopSubscriptionSnapshotV1.self, from: JSONEncoder().encode(legacy)), legacy)
+	}
+
+	func testCodexIdentityUnknownAssociation() throws {
+		let url = desktopFixtureURL("../../../internal/desktop/testdata/subscription-identity-v1.json").standardizedFileURL
+		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+		var clients = try XCTUnwrap(object["clients"] as? [[String: Any]])
+		var identity = try XCTUnwrap(clients[0]["identity"] as? [String: Any])
+		identity["quota_association"] = "future_association"
+		clients[0]["identity"] = identity
+		object["clients"] = clients
+		let data = try JSONSerialization.data(withJSONObject: object)
+		let changed = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: data)
+		XCTAssertEqual(changed.clients[0].identity.value?.quotaAssociation, .value(.unrecognized))
+	}
+
 	// MARK: session_scope_view
 
 	/// The producer's canonical fixtures carry the view: a confirmed Work
@@ -199,7 +292,7 @@ final class DesktopWireTests: XCTestCase {
         XCTAssertTrue(envelope.warnings.contains("sessions_unavailable"))
         let schema = try XCTUnwrap(envelope.data.health.checks.first { $0.code == "schema_ahead" })
         XCTAssertEqual(schema.count, 99)
-		XCTAssertEqual(schema.supportedCount, 35)
+		XCTAssertEqual(schema.supportedCount, 39)
         XCTAssertNil(schema.recoveryCommand)
         let hook = try XCTUnwrap(envelope.data.health.checks.first { $0.code == "hook_deliveries_dropped" })
         XCTAssertEqual(hook.count, 2)
@@ -1031,4 +1124,228 @@ final class DesktopWireTests: XCTestCase {
         let claude = try mix(variants[0].1, "claude")
         XCTAssertEqual([claude.input, claude.output, claude.cacheRead, claude.cacheWrite], [3, 2, 5, 7])
     }
+}
+
+// claude-local-quota task 7 (`claude-quota-native`), architecture A13: the
+// quota source is tolerant on both publication paths, the new values decode,
+// and a snapshot written before them still reads.
+final class ClaudeLocalQuotaWireTests: XCTestCase {
+	private typealias Object = [String: Any]
+
+	private func completeEnvelope(reading: Bool = true, _ edit: (inout [Object]) throws -> Void) throws -> DesktopWireEnvelopeV1 {
+		var root = try XCTUnwrap(JSONSerialization.jsonObject(with: desktopFixtureData("snapshot-complete.json")) as? Object)
+		var data = try XCTUnwrap(root["data"] as? Object)
+		var subscription = try XCTUnwrap(data["subscription"] as? Object)
+		var clients = try XCTUnwrap(subscription["clients"] as? [Object])
+		try edit(&clients)
+		subscription["clients"] = clients
+		subscription["reading"] = reading
+		data["subscription"] = subscription
+		root["data"] = data
+		return try decodeDesktopWireEnvelopeV1(JSONSerialization.data(withJSONObject: root))
+	}
+
+	private func setSource(_ value: String, client index: Int, in clients: inout [Object]) throws {
+		clients[index]["source"] = value
+		var windows = try XCTUnwrap(clients[index]["windows"] as? [Object])
+		windows[0]["source"] = value
+		clients[index]["windows"] = windows
+	}
+
+	func testUnknownQuotaSourceDecodesAsUnrecognizedOnTheServingPath() throws {
+		let envelope = try completeEnvelope { try setSource("future_quota_source", client: 1, in: &$0) }
+		let claude = try XCTUnwrap(envelope.data.subscription.clients.first { $0.client == "claude" })
+		XCTAssertEqual(claude.source, .unrecognized)
+		XCTAssertEqual(claude.windows[0].source, .unrecognized)
+		XCTAssertEqual(claude.windows[1].source, .claudeStatusLine, "only the unknown value degrades")
+		XCTAssertEqual(claude.windows.map(\.key), ["five_hour", "seven_day"], "the rest of the client still decodes")
+		let codex = try XCTUnwrap(envelope.data.subscription.clients.first { $0.client == "codex" })
+		XCTAssertEqual(codex.source, .codexAppServer)
+		// A non-string value is still a contract violation, not an unknown token.
+		XCTAssertThrowsError(try completeEnvelope { $0[1]["source"] = 7 })
+	}
+
+	func testClaudeLocalCacheAndLocalConfigDecodeAndRoundTrip() throws {
+		let envelope = try completeEnvelope { clients in
+			try setSource("claude_local_cache", client: 1, in: &clients)
+			var identity = try XCTUnwrap(clients[1]["identity"] as? Object)
+			identity["source"] = "claude_local_config"
+			identity["state"] = "identified"
+			identity["freshness"] = "current"
+			identity["quota_association"] = "confirmed"
+			identity["plan_display"] = [
+				"state": "raw_only", "name": "claude_team", "short_name": "claude_team", "basis": "raw",
+				"source": "claude_local_config", "reason": NSNull(),
+				"raw": [["field": "organizationType", "value": "claude_team"],
+					["field": "organizationRateLimitTier", "value": "default_claude_team"]],
+			]
+			clients[1]["identity"] = identity
+		}
+		let claude = try XCTUnwrap(envelope.data.subscription.clients.first { $0.client == "claude" })
+		XCTAssertEqual(claude.source, .claudeLocalCache)
+		XCTAssertEqual(claude.windows[0].source, .claudeLocalCache)
+		let identity = try XCTUnwrap(claude.identity.value)
+		XCTAssertEqual(identity.source, .claudeLocalConfig)
+		XCTAssertEqual(identity.planDisplay.value?.source, .claudeLocalConfig)
+		XCTAssertEqual(identity.quotaAssociation, .value(.confirmed))
+		let encoded = try JSONEncoder().encode(envelope.data.subscription)
+		let text = String(decoding: encoded, as: UTF8.self)
+		XCTAssertTrue(text.contains("\"claude_local_cache\""), text)
+		XCTAssertTrue(text.contains("\"claude_local_config\""), text)
+		XCTAssertEqual(try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: encoded), envelope.data.subscription)
+	}
+
+	func testAppGroupReadToleratesAnUnknownSourceAndCarriesClaudeAssociation() throws {
+		let envelope = try completeEnvelope { clients in
+			try setSource("claude_local_cache", client: 1, in: &clients)
+			var identity = try XCTUnwrap(clients[1]["identity"] as? Object)
+			identity["state"] = "identified"
+			identity["freshness"] = "current"
+			identity["current_until"] = "2026-08-13T10:02:00Z"
+			identity["email_masked"] = "c***e@example.test"
+			identity["quota_association"] = "unconfirmed"
+			clients[1]["identity"] = identity
+		}
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		try store.write(AppGroupDesktopSnapshotV1(envelope: envelope))
+		let stored = try store.read().subscription.clients
+		let claude = try XCTUnwrap(stored.first { $0.client == "claude" })
+		XCTAssertEqual(claude.source, .claudeLocalCache)
+		XCTAssertEqual(claude.identity.value?.quotaAssociation, .value(.unconfirmed), "Claude's association reaches the App Group")
+
+		// A later producer's unknown source must not make the whole file unreadable.
+		var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: store.snapshotURL)) as? Object)
+		var subscription = try XCTUnwrap(root["subscription"] as? Object)
+		var clients = try XCTUnwrap(subscription["clients"] as? [Object])
+		try setSource("future_quota_source", client: 1, in: &clients)
+		subscription["clients"] = clients
+		root["subscription"] = subscription
+		try JSONSerialization.data(withJSONObject: root).write(to: store.snapshotURL)
+		let future = try store.read().subscription.clients
+		XCTAssertEqual(future.first { $0.client == "claude" }?.source, .unrecognized)
+		XCTAssertEqual(future.first { $0.client == "claude" }?.windows.first?.source, .unrecognized)
+		XCTAssertEqual(future.first { $0.client == "codex" }?.source, .codexAppServer)
+	}
+
+	/// The sign-in's plan reaches the App Group only where a Widget may show it.
+	func testAppGroupStoresTheIdentityPlanOnlyForAConfirmedCurrentSingleValue() throws {
+		func stored(quotaState: String? = nil, quotaReason: String? = nil, at stamp: String = "2026-08-13T10:01:00Z", windows: Bool = true, context: Bool = false, reading: Bool = true, client change: (inout Object) -> Void = { _ in }, _ edit: (inout Object) -> Void) throws -> [String: Any]? {
+			let envelope = try completeEnvelope(reading: reading) { clients in
+				var identity = try XCTUnwrap(clients[1]["identity"] as? Object)
+				identity["state"] = "identified"; identity["freshness"] = "current"; identity["current_until"] = "2026-08-13T10:02:00Z"
+				identity["email_masked"] = "c***e@example.test"; identity["quota_association"] = "confirmed"
+				identity["plan_display"] = ["state": "known", "name": "Claude Max 5x", "short_name": "Max 5x", "basis": "mapping", "source": "claude_local_config",
+					"reason": NSNull(), "raw": [["field": "organizationType", "value": "claude_max"], ["field": "organizationRateLimitTier", "value": "default_claude_max_5x"]]]
+				edit(&identity)
+				clients[1]["identity"] = identity
+				if !windows { clients[1]["windows"] = [Object](); clients[1]["tightest_window_key"] = NSNull() }
+				if context { clients[1]["quota_context"] = ["invalidated_at": "2026-08-13T10:00:00Z", "reason": "context_changed"] }
+				if let quotaState {
+					clients[1]["plan_display"] = ["state": quotaState, "name": "Quota plan", "short_name": "Quota plan",
+						"basis": "mapping", "source": "codex_rate_limits", "raw": [], "reason": quotaReason as Any]
+				}
+				change(&clients[1])
+			}
+			let root = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(AppGroupSubscriptionV1(envelope.data.subscription, publicationTime: try XCTUnwrap(DesktopTimestamp.date(from: stamp))))) as? Object)
+			let clients = try XCTUnwrap(root["clients"] as? [Object])
+			return (clients.first { $0["client"] as? String == "claude" }?["identity"] as? Object)?["plan_display"] as? [String: Any]
+		}
+		XCTAssertEqual(try stored { _ in }?["short_name"] as? String, "Max 5x")
+		XCTAssertEqual(try stored(quotaState: "missing") { _ in }?["short_name"] as? String, "Max 5x")
+		XCTAssertNil(try stored(windows: false) { _ in }, "no quota to be confirmed against")
+		XCTAssertNil(try stored(quotaState: "missing", windows: false) { _ in })
+		XCTAssertNil(try stored(quotaState: "future") { _ in })
+		XCTAssertNil(try stored(at: "2026-08-13T10:02:00Z") { _ in })
+		XCTAssertNil(try stored(at: "2026-08-13T10:03:00Z") { _ in })
+		XCTAssertNil(try stored { $0["current_until"] = NSNull() })
+		XCTAssertNil(try stored(quotaState: "missing", quotaReason: "unsafe_value") { _ in })
+		XCTAssertNil(try stored(quotaState: "known") { _ in })
+		XCTAssertNil(try stored(quotaState: "conflict") { _ in })
+		XCTAssertNil(try stored(context: true) { _ in }, "discarded quota has nothing to be confirmed against")
+		XCTAssertNil(try stored(client: { $0["applicable"] = false; $0["applicable_reason"] = "not_official" }) { _ in })
+		XCTAssertNil(try stored(client: { $0["failure"] = "probe_disabled" }) { _ in })
+		XCTAssertEqual(try stored(client: { $0["failure"] = "probe_failed" }) { _ in }?["short_name"] as? String, "Max 5x")
+		XCTAssertNil(try stored(reading: false) { _ in })
+		XCTAssertNil(try stored { $0["quota_association"] = "unconfirmed" })
+		XCTAssertNil(try stored { $0["freshness"] = "last_read" })
+		XCTAssertNil(try stored { $0["plan_display"] = NSNull() })
+		XCTAssertNil(try stored { $0["plan_display"] = ["state": "conflict", "name": NSNull(), "short_name": NSNull(), "basis": NSNull(), "source": "claude_auth_status", "reason": NSNull(), "raw": [["field": "a", "value": "b"]]] })
+		XCTAssertNil(try stored { $0["plan_display"] = ["state": "raw_only", "name": "claude_team", "short_name": "claude_team", "basis": "raw", "source": "claude_local_config", "reason": NSNull(),
+			"raw": [["field": "organizationType", "value": "claude_team"], ["field": "organizationRateLimitTier", "value": "default_claude_team"]]] })
+	}
+
+	/// The stored file is checked by the same rule as the one that wrote it.
+	func testStoredIdentityPlanIsIneligibleOutsideTheSharedRule() throws {
+		func read(reading: Bool = true, _ edit: (inout Object, inout Object) -> Void) throws -> String? {
+			let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+			defer { try? FileManager.default.removeItem(at: directory) }
+			let store = AppGroupSnapshotStore(directoryURL: directory)
+			try store.write(AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))))
+			var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: store.snapshotURL)) as? Object)
+			var subscription = try XCTUnwrap(root["subscription"] as? Object)
+			var clients = try XCTUnwrap(subscription["clients"] as? [Object])
+			let index = try XCTUnwrap(clients.firstIndex { $0["client"] as? String == "claude" })
+			var client = clients[index]
+			client["plan"] = NSNull(); client["plan_display"] = NSNull(); client["quota_context"] = NSNull()
+			var identity: Object = ["state": "identified", "freshness": "current", "current_until": "2099-01-01T00:00:00Z", "email_masked": "c***e@example.test",
+				"quota_association": "confirmed", "plan_display": ["state": "known", "short_name": "Max 5x"]]
+			edit(&client, &identity)
+			client["identity"] = identity
+			clients[index] = client
+			subscription["clients"] = clients
+			subscription["reading"] = reading
+			root["subscription"] = subscription
+			try JSONSerialization.data(withJSONObject: root).write(to: store.snapshotURL)
+			return try store.read().subscription.clients[index].identity.value?.plan.value?.shortName.value
+		}
+		XCTAssertEqual(try read { _, _ in }, "Max 5x")
+		XCTAssertEqual(try read { $1["plan_display"] = ["state": "raw_only", "short_name": "max"] }, "max")
+		XCTAssertEqual(try read { client, _ in client["plan_display"] = ["state": "missing"] }, "Max 5x")
+		for state in ["conflict", "missing", "future"] {
+			XCTAssertNil(try read { $1["plan_display"] = ["state": state, "short_name": "Max 5x"] }, state)
+		}
+		for name in ["" as Any, NSNull()] { XCTAssertNil(try read { $1["plan_display"] = ["state": "known", "short_name": name] }) }
+		XCTAssertNil(try read { $1["quota_association"] = "unconfirmed" })
+		XCTAssertNil(try read { $1["freshness"] = "last_read" })
+		XCTAssertNil(try read { $1["state"] = "signed_out" })
+		XCTAssertNil(try read { client, _ in client["applicable"] = false; client["applicable_reason"] = "not_official" })
+		XCTAssertNil(try read { client, _ in client["failure"] = "probe_disabled" })
+		XCTAssertEqual(try read { client, _ in client["failure"] = "probe_failed" }, "Max 5x")
+		XCTAssertNil(try read(reading: false) { _, _ in })
+		XCTAssertNil(try read { client, _ in client["windows"] = [Object](); client["tightest_window_key"] = NSNull() })
+		XCTAssertNil(try read { client, _ in client["quota_context"] = ["reason": "context_changed"] })
+		for state in ["known", "raw_only", "conflict", "future"] {
+			XCTAssertNil(try read { client, _ in client["plan_display"] = ["state": state, "short_name": "Quota plan"] }, state)
+		}
+		XCTAssertNil(try read { client, _ in client.removeValue(forKey: "plan_display"); client["plan"] = "max" })
+	}
+
+	func testAppGroupSnapshotWrittenBeforeTheNewValuesStillReads() throws {
+		// The pre-topic file: no claude_local_cache, and no Claude quota_association key.
+		let envelope = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		try store.write(AppGroupDesktopSnapshotV1(envelope: envelope))
+		var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: store.snapshotURL)) as? Object)
+		var subscription = try XCTUnwrap(root["subscription"] as? Object)
+		var clients = try XCTUnwrap(subscription["clients"] as? [Object])
+		for index in clients.indices {
+			if var identity = clients[index]["identity"] as? Object {
+				identity.removeValue(forKey: "quota_association")
+				clients[index]["identity"] = identity
+			}
+		}
+		subscription["clients"] = clients
+		root["subscription"] = subscription
+		try JSONSerialization.data(withJSONObject: root).write(to: store.snapshotURL)
+		let stored = try store.read().subscription.clients
+		XCTAssertEqual(stored.map(\.client), ["codex", "claude"])
+		let claude = try XCTUnwrap(stored.first { $0.client == "claude" })
+		XCTAssertEqual(claude.source, .claudeStatusLine)
+		XCTAssertEqual(claude.identity.value?.quotaAssociation, .absent)
+		XCTAssertFalse(claude.attributionConfirmed)
+	}
 }

@@ -27,6 +27,7 @@ func TelemetryAdmittedFamilies() []TelemetryProducerFamily {
 	return []TelemetryProducerFamily{
 		{Producer: "codex_exec", Originator: "codex_exec"},
 		{Producer: "codex-app-server", Originator: "codex-tui"},
+		{Producer: "codex-app-server", Originator: "T3_Code"},
 	}
 }
 

@@ -1,0 +1,53 @@
+{
+  "plan_display": null,
+  "identity": {
+    "state": "identified",
+    "unknown_reason": null,
+    "freshness": "current",
+    "current_until": "2026-08-18T14:40:00Z",
+    "observed_at": "2026-08-18T14:30:00Z",
+    "attempted_at": "2026-08-18T14:30:00Z",
+    "failure": null,
+    "failure_at": null,
+    "source": "claude_local_config",
+    "email_masked": "n***w@example.test",
+    "organization_kind": "organization",
+    "organization_name": "Kitdine Labs",
+    "plan_display": {
+      "state": "known",
+      "name": "Claude Max 5x",
+      "short_name": "Max 5x",
+      "basis": "mapping",
+      "source": "claude_local_config",
+      "raw": [
+        {
+          "field": "organizationType",
+          "value": "claude_max"
+        },
+        {
+          "field": "organizationRateLimitTier",
+          "value": "default_claude_max_5x"
+        }
+      ],
+      "reason": null
+    },
+    "quota_association": "unconfirmed"
+  },
+  "failure_detail": null,
+  "quota_context": null,
+  "client": "claude",
+  "applicable": true,
+  "applicable_reason": null,
+  "source": null,
+  "observed_at": null,
+  "stale": false,
+  "attribution_confirmed": false,
+  "plan": null,
+  "plan_reason": "not_reported",
+  "windows": [],
+  "tightest_window_key": null,
+  "reset_allowance": null,
+  "reset_allowance_reason": "not_reported",
+  "observed_reset_at": null,
+  "failure": null
+}

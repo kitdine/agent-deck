@@ -39,7 +39,186 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 			XCTAssertEqual(widget.usage.catalogBaseCost, envelope.data.usage.catalogBaseCost, name)
 			XCTAssertEqual(widget.usage.pricingComplete, envelope.data.usage.pricingComplete, name)
 			XCTAssertEqual(widget.usage.presentation, envelope.data.usage.presentation, name)
-			XCTAssertEqual(widget.subscription, envelope.data.subscription, name)
+			// Compare all pre-A11 fields, including per-window source, failure and reset credits.
+			let expected = envelope.data.subscription.legacyWidgetSubscription
+			let legacy = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from:
+				JSONSerialization.data(withJSONObject: legacySubscription(widget.subscription)))
+			XCTAssertEqual(legacy, expected, name)
+		}
+	}
+
+	private func legacySubscription(_ stored: AppGroupSubscriptionV1) throws -> [String: Any] {
+		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(stored)) as? [String: Any])
+		let clients = try XCTUnwrap(object["clients"] as? [[String: Any]])
+		object["clients"] = clients.map { $0.filter { !["identity", "plan_display", "quota_context"].contains($0.key) } }
+		return object
+	}
+
+	func testLegacyPlanAndReasonSurviveAnAppGroupFileRoundTrip() throws {
+		typealias Object = [String: Any]
+		var root = try XCTUnwrap(JSONSerialization.jsonObject(with: desktopFixtureData("snapshot-complete.json")) as? Object)
+		var data = try XCTUnwrap(root["data"] as? Object)
+		var subscription = try XCTUnwrap(data["subscription"] as? Object)
+		var clients = try XCTUnwrap(subscription["clients"] as? [Object])
+		let codexIndex = try XCTUnwrap(clients.firstIndex { $0["client"] as? String == "codex" })
+		let claudeIndex = try XCTUnwrap(clients.firstIndex { $0["client"] as? String == "claude" })
+		clients[codexIndex]["plan"] = "prolite"
+		clients[codexIndex]["plan_reason"] = NSNull()
+		clients[claudeIndex]["plan"] = NSNull()
+		clients[claudeIndex]["plan_reason"] = "not_reported"
+		subscription["clients"] = clients
+		data["subscription"] = subscription
+		root["data"] = data
+		let envelope = try decodeDesktopWireEnvelopeV1(JSONSerialization.data(withJSONObject: root))
+		// Use the pre-plan_display subscription so a new short name cannot satisfy this check.
+		let legacy = envelope.replacingSubscription(envelope.data.subscription.legacyWidgetSubscription)
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		try store.write(AppGroupDesktopSnapshotV1(envelope: legacy))
+		let stored = try store.read().subscription.clients
+		let codex = try XCTUnwrap(stored.first { $0.client == "codex" })
+		let claude = try XCTUnwrap(stored.first { $0.client == "claude" })
+		XCTAssertEqual(codex.plan, "prolite")
+		XCTAssertNil(codex.planReason)
+		XCTAssertNil(claude.plan)
+		XCTAssertEqual(claude.planReason, .notReported)
+		XCTAssertEqual(codex.planDisplay, .absent)
+	}
+
+	func testSubscriptionStorageWhitelistsNewMembersWithoutLosingLegacyQuota() throws {
+		typealias Object = [String: Any]
+		var root = try XCTUnwrap(JSONSerialization.jsonObject(with: desktopFixtureData("snapshot-complete.json")) as? Object)
+		var payload = try XCTUnwrap(root["data"] as? Object)
+		var sub = try XCTUnwrap(payload["subscription"] as? Object)
+		var records = try XCTUnwrap(sub["clients"] as? [Object])
+		let i = try XCTUnwrap(records.firstIndex { $0["client"] as? String == "claude" })
+		var identity = try XCTUnwrap(records[i]["identity"] as? Object)
+		identity["state"] = "identified"
+		identity["freshness"] = "current"
+		identity["current_until"] = "2026-08-13T10:02:00Z"
+		identity["email_masked"] = "a***e@example.test"
+		identity["organization_name"] = "forbidden-workspace-sentinel"
+		identity["quota_association"] = "confirmed"
+		identity["plan_display"] = records[0]["plan_display"]
+		records[i]["identity"] = identity
+		records[i]["quota_context"] = ["reason": "signed_out", "invalidated_at": "forbidden-context-time"]
+		records[i]["failure_detail"] = "missing_line"
+		records[i].removeValue(forKey: "plan_display")
+		sub["clients"] = records
+		payload["subscription"] = sub
+		root["data"] = payload
+		let source = try decodeDesktopWireEnvelopeV1(JSONSerialization.data(withJSONObject: root))
+		let input = source.data.subscription
+		XCTAssertNotNil(input.projection.value?.revision)
+		XCTAssertEqual(input.clients[i].identity.value?.organizationName.value, "forbidden-workspace-sentinel")
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		let publication = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:01:00Z"))
+		try store.write(AppGroupDesktopSnapshotV1(envelope: source, publicationTime: publication), publicationTime: publication)
+		let data = try Data(contentsOf: store.snapshotURL)
+		let file = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? Object)
+		let output = try XCTUnwrap(file["subscription"] as? Object)
+		XCTAssertEqual(Set(output.keys), ["available", "reading", "clients"])
+		let clients = try XCTUnwrap(output["clients"] as? [Object])
+		let id = try XCTUnwrap(clients[i]["identity"] as? Object)
+		// claude-local-quota A13: Claude's quota_association is stored like Codex's.
+		let allowed: Set<String> = ["state", "freshness", "current_until", "email_masked", "quota_association", "plan_display"]
+		// Negative control: the same allowlist must reject the richer upstream object.
+		XCTAssertTrue(Set(identity.keys).subtracting(allowed).contains("organization_name"))
+		XCTAssertEqual(Set(id.keys), allowed.subtracting(["plan_display"]), "discarded quota keeps no sign-in plan")
+		XCTAssertEqual(id["quota_association"] as? String, "confirmed")
+		// The same sign-in beside live quota keeps the plan, as its state and short name only.
+		records[i]["quota_context"] = NSNull()
+		sub["clients"] = records
+		payload["subscription"] = sub
+		root["data"] = payload
+		let live = AppGroupDesktopSnapshotV1(envelope: try decodeDesktopWireEnvelopeV1(JSONSerialization.data(withJSONObject: root)), publicationTime: publication)
+		let liveSubscription = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(live.subscription)) as? Object)
+		let liveID = try XCTUnwrap((liveSubscription["clients"] as? [Object])?[i]["identity"] as? Object)
+		XCTAssertEqual(Set(liveID.keys), allowed)
+		XCTAssertEqual(Set(try XCTUnwrap(liveID["plan_display"] as? Object).keys), ["state", "short_name"])
+		var contaminated = id
+		contaminated["source"] = "synthetic-leak"
+		XCTAssertEqual(Set(contaminated.keys).subtracting(allowed), ["source"])
+		XCTAssertEqual(id["email_masked"] as? String, "a***e@example.test")
+		let ctx = try XCTUnwrap(clients[i]["quota_context"] as? Object)
+		XCTAssertEqual(Set(ctx.keys), ["reason"])
+		XCTAssertNil(clients[i]["failure_detail"])
+		XCTAssertNil(clients[i]["plan_display"])
+		XCTAssertTrue(clients[0]["quota_context"] is NSNull)
+		XCTAssertEqual(Set(try XCTUnwrap(clients[0]["plan_display"] as? Object).keys), ["state", "short_name"])
+		let raw = String(decoding: data, as: UTF8.self)
+		for forbidden in ["fixture-boot", "forbidden-workspace-sentinel", "forbidden-context-time",
+			"\"projection\"", "\"revision\"", "organization_kind", "attempted_at", "failure_at"] {
+			XCTAssertFalse(raw.contains(forbidden), forbidden)
+		}
+		let restored = try store.read().subscription
+		XCTAssertEqual(restored.clients.map(\.windows), input.clients.map(\.windows))
+		XCTAssertEqual(restored.clients.map(\.plan), input.clients.map(\.plan))
+		XCTAssertEqual(restored.clients.map(\.resetAllowance), input.clients.map(\.resetAllowance))
+		XCTAssertEqual(restored.clients[i].planDisplay, .absent)
+		XCTAssertEqual(restored.clients[0].quotaContext, .null)
+		XCTAssertEqual(restored.clients[i].quotaContext.value?.reason, .signedOut)
+	}
+
+	func testWriterDropsHistoricalAndUnmaskedMailboxesBeforeSerialization() throws {
+		typealias Object = [String: Any]
+		let file = desktopFixtureURL("../../../internal/desktop/testdata/subscription-identity-v1.json").standardizedFileURL
+		var source = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? Object)
+		var records = try XCTUnwrap(source["clients"] as? [Object])
+		let index = try XCTUnwrap(records.firstIndex { $0["identity"] is Object })
+		let client = try XCTUnwrap(records[index]["client"] as? String)
+		var identity = try XCTUnwrap(records[index]["identity"] as? Object)
+		for (state, freshness, email) in [("identified", "current", "private@example.test"),
+			("identified", "last_read", "p***e@example.test"), ("signed_out", "current", "p***e@example.test")] {
+			identity["state"] = state
+			identity["freshness"] = freshness
+			identity["email_masked"] = email
+			records[index]["identity"] = identity
+			source["clients"] = records
+			let upstream = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: source))
+			XCTAssertEqual(upstream.clients.first { $0.client == client }?.identity.value?.emailMasked.value, email)
+			let bytes = try JSONEncoder().encode(AppGroupSubscriptionV1(upstream))
+			XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains(email))
+			let stored = try JSONDecoder().decode(AppGroupSubscriptionV1.self, from: bytes)
+			XCTAssertEqual(stored.clients.first { $0.client == client }?.identity.value?.emailMasked, .null)
+		}
+	}
+
+	func testSubscriptionAdditionsRoundTripMissingNullAndValue() throws {
+		typealias Object = [String: Any]
+		let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: desktopFixtureData("snapshot-complete.json")) as? Object)
+		let payload = try XCTUnwrap(fixture["data"] as? Object)
+		let source = try XCTUnwrap(payload["subscription"] as? Object)
+		let clients = try XCTUnwrap(source["clients"] as? [Object])
+		let first = try XCTUnwrap(clients.first)
+		let identity = try XCTUnwrap(clients.compactMap { $0["identity"] as? Object }.first)
+		let objectValues: Object = ["plan_display": try XCTUnwrap(first["plan_display"] as? Object),
+			"identity": identity, "quota_context": ["invalidated_at": "private-time", "reason": "identity_key_reset"]]
+		for mode in ["absent", "null", "value"] {
+			var client = first
+			for (key, object) in objectValues {
+				switch mode {
+				case "absent": client.removeValue(forKey: key)
+				case "null": client[key] = NSNull()
+				default: client[key] = object
+				}
+			}
+			let data = try JSONSerialization.data(withJSONObject: ["available": true, "clients": [client]])
+			let projected = AppGroupSubscriptionV1(try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: data))
+			let bytes = try JSONEncoder().encode(projected)
+			let root = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? Object)
+			let stored = try XCTUnwrap((root["clients"] as? [Object])?.first)
+			for key in objectValues.keys {
+				switch mode {
+				case "absent": XCTAssertNil(stored[key], key)
+				case "null": XCTAssertTrue(stored[key] is NSNull, key)
+				default: XCTAssertNotNil(stored[key] as? Object, key)
+				}
+			}
+			XCTAssertEqual(try JSONDecoder().decode(AppGroupSubscriptionV1.self, from: bytes), projected)
 		}
 	}
 
@@ -86,6 +265,58 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 		XCTAssertEqual(recorder.calls, [Set(AppGroupWidgetKind.allCases)])
 	}
 
+	func testCodexAssociationStorageAndQuotaOnlyReloads() async throws {
+		typealias Object = [String: Any]
+		let file = desktopFixtureURL("../../../internal/desktop/testdata/subscription-identity-v1.json").standardizedFileURL
+		var upstream = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? Object)
+		var clients = try XCTUnwrap(upstream["clients"] as? [Object])
+		let codex = try XCTUnwrap(clients.firstIndex { $0["client"] as? String == "codex" })
+		var identity = try XCTUnwrap(clients[codex]["identity"] as? Object)
+		let envelope = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		let recorder = TimelineReloadRecorder()
+		let publisher = WidgetSnapshotPublisher(store: store, reloader: WidgetTimelineReloader { recorder.record($0) })
+
+		let inputs: [Any?] = [nil, NSNull(), "unconfirmed", "confirmed", "future", NSNull()]
+		for (i, association) in inputs.enumerated() {
+			identity["quota_association"] = association
+			clients[codex]["identity"] = identity
+			upstream["clients"] = clients
+			let source = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: upstream))
+			let result = await publisher.publish(AppGroupDesktopSnapshotV1(envelope: envelope.replacingSubscription(source)), generation: UInt64(i + 1))
+			let expectedKinds: Set<AppGroupWidgetKind>
+			switch i {
+			case 0: expectedKinds = Set(AppGroupWidgetKind.allCases)
+			case inputs.count - 1: expectedKinds = [] // Unknown already wrote null.
+			default: expectedKinds = [.quota]
+			}
+			XCTAssertEqual(result, .published(affectedKinds: expectedKinds))
+			let bytes = try Data(contentsOf: store.snapshotURL)
+			let root = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? Object)
+			let sub = try XCTUnwrap(root["subscription"] as? Object)
+			let storedClients = try XCTUnwrap(sub["clients"] as? [Object])
+			let storedID = try XCTUnwrap(storedClients[codex]["identity"] as? Object)
+			switch association as? String {
+			case "confirmed", "unconfirmed": XCTAssertEqual(storedID["quota_association"] as? String, association as? String)
+			default:
+				if association == nil { XCTAssertNil(storedID["quota_association"]) }
+				else { XCTAssertTrue(storedID["quota_association"] is NSNull) }
+			}
+		}
+
+		var plan = try XCTUnwrap(clients[codex]["plan_display"] as? Object)
+		plan["short_name"] = "Another short name"
+		clients[codex]["plan_display"] = plan
+		upstream["clients"] = clients
+		let updated = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: upstream))
+		let result = await publisher.publish(AppGroupDesktopSnapshotV1(envelope: envelope.replacingSubscription(updated)), generation: UInt64(inputs.count + 1))
+		XCTAssertEqual(result, .published(affectedKinds: [.quota]))
+		XCTAssertEqual(recorder.calls.last, [.quota])
+		XCTAssertEqual(try store.read().subscription.clients[codex].planDisplay.value?.shortName.value, "Another short name")
+	}
+
 	func testSubscriptionChangeReloadsOnlyQuota() async throws {
 		let original = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")))
 		let changed = try snapshot(from: original) { object in
@@ -108,6 +339,235 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 
 		XCTAssertEqual(result, .published(affectedKinds: [.quota]))
 		XCTAssertEqual(recorder.calls.last, [.quota])
+	}
+
+	func testIdentityWriteReloadsOnlyQuotaAndPrivateChangesReloadNothing() async throws {
+		let data = try desktopFixtureData("snapshot-complete.json")
+		var root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+		var payload = try XCTUnwrap(root["data"] as? [String: Any])
+		var sub = try XCTUnwrap(payload["subscription"] as? [String: Any])
+		var records = try XCTUnwrap(sub["clients"] as? [[String: Any]])
+		let index = try XCTUnwrap(records.firstIndex { $0["client"] as? String == "claude" })
+		var identity = try XCTUnwrap(records[index]["identity"] as? [String: Any])
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		let recorder = TimelineReloadRecorder()
+		let publisher = WidgetSnapshotPublisher(store: store, reloader: WidgetTimelineReloader { recorder.record($0) })
+		let initial = AppGroupDesktopSnapshotV1(envelope: try decodeDesktopWireEnvelopeV1(data))
+		_ = await publisher.publish(initial, generation: 1)
+		identity["state"] = "identified"
+		identity["freshness"] = "current"
+		identity["current_until"] = "2026-08-13T10:02:00Z"
+		identity["email_masked"] = "s***e@example.test"
+		func candidate() throws -> AppGroupDesktopSnapshotV1 {
+			records[index]["identity"] = identity
+			sub["clients"] = records
+			payload["subscription"] = sub
+			root["data"] = payload
+			return AppGroupDesktopSnapshotV1(envelope: try decodeDesktopWireEnvelopeV1(JSONSerialization.data(withJSONObject: root)))
+		}
+		let visible = try candidate()
+		let changed = await publisher.publish(visible, generation: 2)
+		XCTAssertEqual(changed, .published(affectedKinds: [.quota]))
+		XCTAssertEqual(try store.read().subscription.clients[index].identity.value?.emailMasked.value, "s***e@example.test")
+		identity["organization_name"] = "Private workspace"
+		sub["projection"] = ["core_epoch": 2, "boot": "next-boot", "revision": 15, "mono": 100]
+		let privateOnly = try candidate()
+		XCTAssertEqual(visible, privateOnly)
+		let unchanged = await publisher.publish(privateOnly, generation: 3)
+		XCTAssertEqual(unchanged, .published(affectedKinds: []))
+		XCTAssertEqual(recorder.calls, [Set(AppGroupWidgetKind.allCases), [.quota]])
+	}
+
+	/// The local read renews the sign-in deadline on every 30 s beat. Only a
+	/// move that changes what a Widget shows reloads it; the stored bytes always
+	/// carry the newest deadline.
+	func testRenewedSignInDeadlineReloadsQuotaOnlyWhenItChangesWhatIsShown() async throws {
+		let original = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")))
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:00:00Z"))
+		for client in ["codex", "claude"] {
+			func published(_ until: Any?, email: String = "c***e@example.test") throws -> AppGroupDesktopSnapshotV1 {
+				try snapshot(from: original) { root in
+					var subscription = try XCTUnwrap(root["subscription"] as? [String: Any])
+					var clients = try XCTUnwrap(subscription["clients"] as? [[String: Any]])
+					let index = try XCTUnwrap(clients.firstIndex { $0["client"] as? String == client })
+					var identity: [String: Any] = ["state": "identified", "freshness": "current",
+						"quota_association": "confirmed", "email_masked": email]
+					if let until { identity["current_until"] = until }
+					clients[index]["identity"] = identity
+					subscription["clients"] = clients
+					root["subscription"] = subscription
+				}
+			}
+			let steps: [(name: String, from: Any?, to: Any?, reloads: Bool)] = [
+				("renewed", "2026-08-13T10:10:00Z", "2026-08-13T10:10:30Z", false),
+				("unchanged", "2026-08-13T10:10:00Z", "2026-08-13T10:10:00Z", false),
+				("backward", "2026-08-13T10:10:30Z", "2026-08-13T10:10:00Z", true),
+				("expired comes back", "2026-08-13T10:00:00Z", "2026-08-13T10:10:30Z", true),
+				("expired stays expired", "2026-08-13T09:50:00Z", "2026-08-13T09:59:00Z", false),
+				("expires", "2026-08-13T10:10:00Z", "2026-08-13T09:59:00Z", true),
+				("appears", NSNull(), "2026-08-13T10:10:30Z", true),
+				("key appears", nil, "2026-08-13T10:10:30Z", true),
+				("disappears", "2026-08-13T10:10:00Z", NSNull(), true),
+				("unreadable", "2026-08-13T10:10:00Z", "not-a-date", true),
+			]
+			for step in steps {
+				let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+				defer { try? FileManager.default.removeItem(at: directory) }
+				let store = AppGroupSnapshotStore(directoryURL: directory)
+				let recorder = TimelineReloadRecorder()
+				let publisher = WidgetSnapshotPublisher(store: store, reloader: WidgetTimelineReloader { recorder.record($0) }, now: { now })
+				_ = await publisher.publish(try published(step.from), generation: 1)
+				let result = await publisher.publish(try published(step.to), generation: 2)
+				XCTAssertEqual(result, .published(affectedKinds: step.reloads ? [.quota] : []), "\(client) \(step.name)")
+				XCTAssertEqual(recorder.calls.count, step.reloads ? 2 : 1, "\(client) \(step.name)")
+				let stored = try store.read().subscription.clients.first { $0.client == client }?.identity.value?.currentUntil.value
+				XCTAssertEqual(stored, step.to as? String, "\(client) \(step.name)")
+			}
+			// A renewal does not hide any other change.
+			let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+			defer { try? FileManager.default.removeItem(at: directory) }
+			let publisher = WidgetSnapshotPublisher(store: AppGroupSnapshotStore(directoryURL: directory), reloader: WidgetTimelineReloader { _ in }, now: { now })
+			_ = await publisher.publish(try published("2026-08-13T10:10:00Z"), generation: 1)
+			let changed = await publisher.publish(try published("2026-08-13T10:10:30Z", email: "n***w@example.test"), generation: 2)
+			XCTAssertEqual(changed, .published(affectedKinds: [.quota]), client)
+		}
+	}
+
+	/// A Widget timeline hides the sign-in at the deadline it was delivered with,
+	/// so a renewal that only moves the file forward must reach it before then,
+	/// once per delivered deadline rather than on every 30 s beat.
+	func testRenewedSignInReachesTheDeliveredTimelineBeforeItExpires() async throws {
+		let original = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")))
+		let start = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:00:00Z"))
+		let stamp = ISO8601DateFormatter()
+		func snapshot(_ client: String, until: Date, email: Bool = true, plan: Bool = false) throws -> AppGroupDesktopSnapshotV1 {
+			try self.snapshot(from: original) { root in
+				var subscription = try XCTUnwrap(root["subscription"] as? [String: Any])
+				var clients = try XCTUnwrap(subscription["clients"] as? [[String: Any]])
+				let index = try XCTUnwrap(clients.firstIndex { $0["client"] as? String == client })
+				for other in clients.indices { clients[other]["identity"] = NSNull() }
+				if clients[index]["windows"] as? [Any] == nil || (clients[index]["windows"] as! [Any]).isEmpty { XCTFail("fixture has windows") }
+				clients[index]["plan"] = NSNull()
+				clients[index]["plan_display"] = NSNull()
+				clients[index]["quota_context"] = NSNull()
+				var identity: [String: Any] = ["state": "identified", "freshness": "current", "quota_association": "confirmed",
+					"current_until": stamp.string(from: until), "email_masked": email ? "c***e@example.test" : NSNull()]
+				if plan { identity["plan_display"] = ["state": "known", "short_name": "Max 5x"] }
+				clients[index]["identity"] = identity
+				subscription["clients"] = clients
+				root["subscription"] = subscription
+			}
+		}
+		for client in ["codex", "claude"] {
+			// The real intervals are 5, 15 and 30 min, so 10, 30 and 60 min; one minute is the reviewer's case.
+			for (lifetime, email, plan, beats, most) in client == "codex" ? [(600.0, true, false, 120, 7)]
+				: [(600, true, false, 120, 7), (600, false, true, 120, 7), (600, true, true, 120, 7), (1800, true, true, 240, 4), (3600, true, false, 240, 2), (60, true, true, 120, 60)] {
+				let name = "\(client) \(lifetime) email \(email) plan \(plan)"
+				let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+				defer { try? FileManager.default.removeItem(at: directory) }
+				let store = AppGroupSnapshotStore(directoryURL: directory)
+				let recorder = TimelineReloadRecorder()
+				let clock = PublicationTestClock(start)
+				let publisher = WidgetSnapshotPublisher(store: store, reloader: WidgetTimelineReloader { recorder.record($0) }, now: { clock.date })
+				var delivered = Date.distantPast, reloads = 0, hidden = [TimeInterval](), longestRun = 0, run = 0
+				for beat in 0 ... beats {
+					let now = start.addingTimeInterval(Double(beat) * 30)
+					clock.date = now
+					// What the delivered timeline shows just before this beat.
+					if beat > 0, delivered < now { hidden.append(Double(beat) * 30) }
+					let before = recorder.calls.count
+					_ = await publisher.publish(try snapshot(client, until: now.addingTimeInterval(lifetime), email: email, plan: plan), generation: UInt64(beat + 1))
+					if recorder.calls.count > before, recorder.calls.last?.contains(.quota) == true {
+						if beat > 0 { reloads += 1; run += 1; longestRun = max(longestRun, run) }
+						let stored = try XCTUnwrap(store.read().subscription.clients.first { $0.client == client }?.identity.value)
+						delivered = try XCTUnwrap(stored.currentUntil.value.flatMap(DesktopTimestamp.date))
+						if plan { XCTAssertEqual(stored.plan.value?.shortName.value, "Max 5x", name) }
+					} else { run = 0 }
+					XCTAssertGreaterThan(delivered, now, "\(name): hidden after beat \(beat)")
+				}
+				XCTAssertEqual(hidden, [], name)
+				XCTAssertGreaterThan(reloads, 0, name)
+				XCTAssertLessThanOrEqual(reloads, most, name)
+				XCTAssertLessThanOrEqual(longestRun, 1, "\(name): never on two beats in a row")
+				print("F1 reloads over \(beats / 2) min:", name, reloads)
+			}
+
+			func pair(_ first: AppGroupDesktopSnapshotV1?, at: Date = start) async throws -> (WidgetSnapshotPublisher, TimelineReloadRecorder, PublicationTestClock, URL) {
+				let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+				addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+				let store = AppGroupSnapshotStore(directoryURL: directory)
+				if let first { try store.write(first, publicationTime: at) }
+				let recorder = TimelineReloadRecorder(), clock = PublicationTestClock(at)
+				return (WidgetSnapshotPublisher(store: store, reloader: WidgetTimelineReloader { recorder.record($0) }, now: { clock.date }), recorder, clock, directory)
+			}
+			// After a restart nothing says what was delivered: the first valid sign-in reloads once.
+			let stored = try snapshot(client, until: start.addingTimeInterval(500))
+			let (publisher, recorder, clock, _) = try await pair(stored)
+			_ = await publisher.publish(try snapshot(client, until: start.addingTimeInterval(600)), generation: 1)
+			XCTAssertEqual(recorder.calls, [[.quota]], "\(client) restart")
+			clock.date = start.addingTimeInterval(30)
+			_ = await publisher.publish(try snapshot(client, until: start.addingTimeInterval(630)), generation: 2)
+			XCTAssertEqual(recorder.calls.count, 1, "\(client) restart: once")
+			// A retained republish carries no new deadline.
+			clock.date = start.addingTimeInterval(595)
+			_ = await publisher.publish(try snapshot(client, until: start.addingTimeInterval(630)), generation: 3)
+			XCTAssertEqual(recorder.calls.count, 2, "\(client): the file was renewed past the delivered deadline")
+			for (generation, second) in [(4, 600.0), (5, 620), (6, 640), (7, 700)] {
+				clock.date = start.addingTimeInterval(second)
+				_ = await publisher.publish(try snapshot(client, until: start.addingTimeInterval(630)), generation: UInt64(generation))
+			}
+			XCTAssertEqual(recorder.calls.count, 2, "\(client): a retained deadline does not reload")
+			// An expired sign-in left over from before the restart stays quiet.
+			let (late, lateCalls, _, _) = try await pair(stored, at: start.addingTimeInterval(900))
+			_ = await late.publish(stored, generation: 1)
+			XCTAssertEqual(lateCalls.calls, [], client)
+		}
+	}
+
+	/// Both clients' sign-ins share one quota timeline: whichever is about to be
+	/// withdrawn reloads it, and that one reload delivers the other as well.
+	func testEitherClientsDeliveredDeadlineReloadsTheSharedQuotaTimeline() async throws {
+		let original = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")))
+		let start = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:00:00Z"))
+		let stamp = ISO8601DateFormatter()
+		let lifetimes: [[String: TimeInterval]] = [["codex": 600, "claude": 180], ["codex": 180, "claude": 600]]
+		for lifetime in lifetimes {
+			func published(_ deadlines: [String: Date]) throws -> AppGroupDesktopSnapshotV1 {
+				try snapshot(from: original) { root in
+					var subscription = try XCTUnwrap(root["subscription"] as? [String: Any])
+					var clients = try XCTUnwrap(subscription["clients"] as? [[String: Any]])
+					for index in clients.indices {
+						let name = try XCTUnwrap(clients[index]["client"] as? String)
+						clients[index]["quota_context"] = NSNull()
+						clients[index]["identity"] = ["state": "identified", "freshness": "current", "quota_association": "confirmed",
+							"email_masked": "\(name.prefix(1))***\(name.suffix(1))@example.test", "current_until": stamp.string(from: try XCTUnwrap(deadlines[name]))]
+					}
+					subscription["clients"] = clients
+					root["subscription"] = subscription
+				}
+			}
+			let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+			defer { try? FileManager.default.removeItem(at: directory) }
+			let store = AppGroupSnapshotStore(directoryURL: directory)
+			let recorder = TimelineReloadRecorder(), clock = PublicationTestClock(start)
+			let publisher = WidgetSnapshotPublisher(store: store, reloader: WidgetTimelineReloader { recorder.record($0) }, now: { clock.date })
+			func deadlines(at now: Date) -> [String: Date] { lifetime.mapValues { now.addingTimeInterval($0) } }
+			_ = await publisher.publish(try published(deadlines(at: start)), generation: 1)
+			XCTAssertEqual(recorder.calls.count, 1, "\(lifetime)")
+			// The short one runs out first: once, shortly before its delivered deadline.
+			for (generation, second) in [(2, 30.0), (3, 90), (4, 150), (5, 180)] {
+				clock.date = start.addingTimeInterval(second)
+				_ = await publisher.publish(try published(deadlines(at: clock.date)), generation: UInt64(generation))
+				XCTAssertEqual(recorder.calls.count, second < 150 ? 1 : 2, "\(lifetime) at \(second)")
+				let stored = try store.read().subscription.clients
+				for (name, seconds) in lifetime {
+					XCTAssertEqual(stored.first { $0.client == name }?.identity.value?.currentUntil.value, stamp.string(from: clock.date.addingTimeInterval(seconds)), "\(lifetime) \(name)")
+				}
+			}
+			XCTAssertEqual(recorder.calls.last, [.quota], "\(lifetime)")
+		}
 	}
 
 	func testKindSemanticFieldsRouteToAffectedWidgets() async throws {
@@ -174,6 +634,54 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 		try await assertAffectedKinds(original: original, changed: composition, expected: [.composition])
 		try await assertAffectedKinds(original: original, changed: trust, expected: [.trust])
 		try await assertAffectedKinds(original: original, changed: rhythm, expected: [.rhythm])
+	}
+
+	func testRetainedIdentityPlanExpiresDuringRepublicationBeforeCommit() async throws {
+		let deadline = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:02:00Z"))
+		let before = deadline.addingTimeInterval(-1)
+		let envelope = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
+		let retained = try snapshot(from: AppGroupDesktopSnapshotV1(envelope: envelope)) { root in
+			var subscription = try XCTUnwrap(root["subscription"] as? [String: Any])
+			var clients = try XCTUnwrap(subscription["clients"] as? [[String: Any]])
+			let claude = try XCTUnwrap(clients.firstIndex { $0["client"] as? String == "claude" })
+			clients[claude]["plan_display"] = NSNull()
+			clients[claude]["identity"] = [
+				"state": "identified", "freshness": "current", "quota_association": "confirmed",
+				"current_until": "2026-08-13T10:02:00Z",
+				"email_masked": "c***e@example.test",
+				"plan_display": ["state": "known", "short_name": "Max 5x"],
+			]
+			subscription["clients"] = clients
+			root["subscription"] = subscription
+		}
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		try store.write(retained, publicationTime: before)
+		let cached = try store.read()
+		XCTAssertEqual(cached.subscription.clients.first { $0.client == "claude" }?.identity.value?.plan.value?.shortName.value, "Max 5x")
+
+		let clock = PublicationTestClock(before)
+		let barrier = PublicationBarrier()
+		let recorder = TimelineReloadRecorder()
+		let publisher = WidgetSnapshotPublisher(store: store, reloader: WidgetTimelineReloader { recorder.record($0) },
+			now: { clock.date }, beforeCommit: { await barrier.waitOnce() })
+		let publication = Task { await publisher.publish(cached, generation: 1) }
+		await barrier.waitUntilBlocked()
+		clock.date = deadline
+		await barrier.resume()
+
+		let result = await publication.value
+		XCTAssertEqual(result, .published(affectedKinds: [.quota]))
+		XCTAssertEqual(recorder.calls, [[.quota]])
+		let after = try XCTUnwrap(store.read().subscription.clients.first { $0.client == "claude" }?.identity.value)
+		XCTAssertEqual(after.plan, .absent)
+		XCTAssertEqual(after.emailMasked.value, "c***e@example.test")
+		let repeatResult = await publisher.publish(cached, generation: 2)
+		XCTAssertEqual(repeatResult, .published(affectedKinds: []))
+
+		try store.write(cached, publicationTime: deadline.addingTimeInterval(1))
+		XCTAssertEqual(try store.read().subscription.clients.first { $0.client == "claude" }?.identity.value?.plan, .absent)
 	}
 
 	func testNewerPublicationSupersedesOlderSuspendedBeforeCommit() async throws {
@@ -551,6 +1059,16 @@ private final class TimelineReloadRecorder: @unchecked Sendable {
 		lock.lock()
 		recordedCalls.append(kinds)
 		lock.unlock()
+	}
+}
+
+private final class PublicationTestClock: @unchecked Sendable {
+	private let lock = NSLock()
+	private var value: Date
+	init(_ date: Date) { value = date }
+	var date: Date {
+		get { lock.withLock { value } }
+		set { lock.withLock { value = newValue } }
 	}
 }
 

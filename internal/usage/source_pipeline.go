@@ -94,12 +94,14 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 	err := w.publish(p)
 	if err != nil && w.tx != nil {
 		if rollbackErr := w.savepoint("ROLLBACK TO usage_source"); rollbackErr != nil {
-			return false, errors.Join(err, rollbackErr)
+			w.abort()
+			return false, rollbackErr
 		}
 	}
 	if w.tx != nil {
-		if releaseErr := w.savepoint("RELEASE usage_source"); err == nil {
-			err = releaseErr
+		if releaseErr := w.savepoint("RELEASE usage_source"); releaseErr != nil {
+			w.abort()
+			return false, releaseErr
 		}
 	}
 	if err != nil {
@@ -165,7 +167,7 @@ func (w *usageWriter) publish(p *preparedSource) error {
 // imports the source again over the committed prefix. A rewritten or reset
 // source is never split: its replacement must not become visible in parts.
 func (w *usageWriter) publishPrefix(p *preparedSource) error {
-	if p.found || p.reset || len(p.events)+len(p.tools) <= writeTxRows {
+	if p.found || p.reset || ingest.CompressedIdentity(p.entry.Identity) || len(p.events)+len(p.tools) <= writeTxRows {
 		return nil
 	}
 	if err := w.commit(); err != nil {
@@ -232,7 +234,7 @@ func (w *usageWriter) validatePrefix(p *preparedSource) error {
 
 // scanSources reduces entries in parallel and publishes them in order. stats
 // receives each source's counts after its publication.
-func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, forceRebuild func(InventoryEntry) bool, stats func(map[string]int)) error {
+func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, failures *ingest.FailureCache, forceRebuild func(InventoryEntry) bool, stats func(map[string]int)) error {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -248,13 +250,28 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, for
 		options.Abort = func() { s.Coordinator.ConsumerDone(ingest.ConsumerUsage) }
 	}
 	writer := &usageWriter{s: s, ctx: ctx}
-	return ingest.Ordered(ctx, len(entries), options,
+	var sourceErrors error
+	options.Recover = func(err error) bool {
+		if ctx.Err() != nil || !ingest.IsSourceReadError(err) {
+			return false
+		}
+		sourceErrors = errors.Join(sourceErrors, err)
+		return true
+	}
+	err := ingest.Ordered(ctx, len(entries), options,
 		func(index int) ingest.Reduced[*preparedSource] {
 			entry := entries[index]
+			if err := failures.Known(entry.source()); err != nil {
+				if s.Coordinator != nil {
+					s.Coordinator.Discard(entry.Path, ingest.ConsumerUsage)
+				}
+				return ingest.Reduced[*preparedSource]{Err: err}
+			}
 			finish := perftrace.Span(perftrace.IngestReduce)
 			p, err := s.prepareSource(ctx, entry, forceRebuild(entry), s.Coordinator)
 			finish()
 			if err != nil {
+				failures.Remember(entry.source(), err, s.Home, forceRebuild(entry))
 				return ingest.Reduced[*preparedSource]{Err: err}
 			}
 			p.forceRebuild = forceRebuild(entry)
@@ -263,25 +280,36 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, for
 		func(_ int, p *preparedSource, nextReady bool) (bool, error) {
 			committed, err := writer.write(p, nextReady)
 			if err == nil {
+				failures.Clear(p.entry.Path)
 				stats(p.r)
+			} else {
+				failures.Remember(p.entry.source(), err, s.Home, p.forceRebuild)
 			}
 			return committed, err
 		},
 		writer.commit,
 	)
+	if err != nil {
+		return err
+	}
+	return sourceErrors
 }
 
 // commitUnchangedCoverageTx is commitUnchangedSourcesCoverage for one entry
-// inside the writer's transaction.
+// inside the caller's transaction. It accepts the checkpoints the inventory
+// reuses.
 func (s *Service) commitUnchangedCoverageTx(ctx context.Context, tx *sql.Tx, entry InventoryEntry) error {
 	if s.CoverageInventoryID == "" {
 		return nil
 	}
 	var cursor int64
-	if err := tx.QueryRowContext(ctx, `SELECT cursor FROM usage_source_files WHERE path=? AND identity=? AND size=? AND parser_version=? AND modified_at=? AND changed_at=?`, entry.Path, entry.Identity, entry.Size, ParserVersion, entry.ModifiedAt, entry.ChangedAt).Scan(&cursor); errors.Is(err, sql.ErrNoRows) {
+	var parserVersion int
+	err := tx.QueryRowContext(ctx, `SELECT cursor,parser_version FROM usage_source_files WHERE path=? AND identity=? AND size=? AND modified_at=? AND changed_at=?`, entry.Path, entry.Identity, entry.Size, entry.ModifiedAt, entry.ChangedAt).Scan(&cursor, &parserVersion)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && usageParserOutdated(parserVersion) {
 		return errUsageSourceChanged
-	} else if err != nil {
+	}
+	if err != nil {
 		return err
 	}
-	return store.CommitSourceCoverage(ctx, tx, s.CoverageInventoryID, entry.Path, entry.Identity, entry.Size, cursor)
+	return store.CommitSourceCoverage(ctx, tx, s.CoverageInventoryID, entry.Path, entry.Identity, entry.Size, ingest.CoverageOffset(entry.Identity, entry.Size, cursor))
 }
