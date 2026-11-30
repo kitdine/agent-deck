@@ -2,6 +2,7 @@ package usage
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -276,5 +277,61 @@ func assertPricingFact(t *testing.T, got *int64, want int64) {
 	}
 	if *got != want {
 		t.Fatalf("fact = %d, want %d", *got, want)
+	}
+}
+
+func TestRequestFactsPriceClaudeFromTheReportedRegion(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	cases := []struct{ id, model, geo, at, amount, region string }{
+		{"opus", "claude-opus-5-5", `,"inference_geo":"global"`, "2026-11-18T00:00:00Z", "0.050000000", "global"},
+		{"fable", "claude-fable-5-2", `,"inference_geo":"global"`, "2026-11-18T00:00:00Z", "0.080000000", "global"},
+		{"sonnet", "claude-sonnet-5-5", `,"inference_geo":"global"`, "2026-11-18T00:00:00Z", "0.025000000", "global"},
+		{"haiku", "claude-haiku-5-5", `,"inference_geo":"global"`, "2026-11-18T00:00:00Z", "0.008750000", "global"},
+		{"before-fable", "claude-fable-5-2", `,"inference_geo":"global"`, "2026-11-06T00:00:00Z", "", "global"},
+		{"us", "claude-opus-5-5", `,"inference_geo":"us"`, "2026-11-18T00:00:00Z", "", "us"},
+		{"empty", "claude-opus-5-5", `,"inference_geo":""`, "2026-11-18T00:00:00Z", "", ""},
+		{"unavailable", "claude-opus-5-5", `,"inference_geo":"not_available"`, "2026-11-18T00:00:00Z", "", ""},
+		{"absent", "claude-opus-5-5", "", "2026-11-18T00:00:00Z", "", ""},
+	}
+	var transcript strings.Builder
+	for _, tc := range cases {
+		fmt.Fprintf(&transcript, `{"type":"assistant","version":"2.1.332","sessionId":"s","timestamp":%q,"message":{"id":%q,"model":%q,"usage":{"input_tokens":1000,"cache_read_input_tokens":100000,"cache_creation_input_tokens":2000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":2000},"output_tokens":500,"service_tier":"standard","speed":"standard"%s}}}`+"\n", tc.at, tc.id, tc.model, tc.geo)
+	}
+	writeFactsFixture(t, filepath.Join(home, ".claude", "projects", "fixture", "calls.jsonl"), transcript.String())
+	s := New(openPricingTestStore(t, filepath.Join(root, "state")), home)
+	if _, err := s.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	read, err := s.PriceInvocations(ctx, InvocationPricingFilter{Client: "claude"})
+	if err != nil || len(read.Invocations) != len(cases) {
+		t.Fatalf("invocations = %d, %v", len(read.Invocations), err)
+	}
+	events, err := s.events(ctx, "claude", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	regions := make(map[string]string)
+	for _, event := range events {
+		if event.Facts.Pricing != nil {
+			regions[event.EventID] = event.Facts.Pricing.Region
+		}
+	}
+	priced := make(map[string]InvocationPricing)
+	for _, invocation := range read.Invocations {
+		priced[strings.TrimPrefix(invocation.EventKey, "claude:s:")] = invocation
+	}
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			if regions[tc.id] != tc.region {
+				t.Errorf("region = %q, want %q", regions[tc.id], tc.region)
+			}
+			if tc.amount == "" {
+				checkPriceAmount(t, priced[tc.id].APIEquivalent, pricingUnavailable, "", "")
+				return
+			}
+			checkPriceAmount(t, priced[tc.id].APIEquivalent, pricingComplete, tc.amount, tc.amount)
+		})
 	}
 }

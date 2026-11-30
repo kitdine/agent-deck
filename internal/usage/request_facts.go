@@ -92,6 +92,12 @@ func claudeRequestFacts(usage, creation map[string]any, at, version string) *Req
 		CacheWriteTokens: requestCount(usage, "cache_creation_input_tokens"), OutputTokens: requestCount(usage, "output_tokens"),
 		CacheWrite5m: requestCount(creation, "ephemeral_5m_input_tokens"), CacheWrite1h: requestCount(creation, "ephemeral_1h_input_tokens"),
 	}
+	// The response states where inference ran. Other values, such as the empty
+	// one gateways report, prove no region.
+	switch region := stringValue(usage, "inference_geo"); region {
+	case "global", "us":
+		facts.Pricing = &RequestPricingEvidence{Region: region}
+	}
 	// Anthropic's response usage reports processing speed independently of
 	// priority capacity. Only the speed field proves Fast or Standard.
 	switch stringValue(usage, "speed") {
