@@ -1156,6 +1156,48 @@ final class MenuBarViewModelTests: XCTestCase {
 		}
 	}
 
+	func testUnreadableSessionFilesShowLocationAndReasonInBothLanguages() async throws {
+		let checks: [[String: Any]] = [
+			["name": "source", "status": "warning", "code": "source_unreadable", "resource": "codex_archive", "reason": "rollout_truncated_or_empty", "count": 3],
+			["name": "source", "status": "warning", "code": "source_unreadable", "resource": "claude_project", "reason": "source_permission_denied", "count": 1],
+			["name": "source", "status": "warning", "code": "source_unreadable", "resource": "future_location", "reason": "future_reason", "count": 1],
+		]
+		let health: [String: Any] = [
+			"available": true, "status": "warning", "healthy": false,
+			"problems": checks.count, "warnings": checks.count, "errors": 0, "checks": checks,
+		]
+		let previousLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let previousLocale { setenv("AGENTDECK_TEST_LOCALE", previousLocale, 1) }
+			else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		for (language, name, expected) in [
+			("en", "Unreadable session files", [
+				("Codex archived sessions folder", "The file is incomplete or empty."),
+				("Claude projects folder", "AgentDeck has no permission to read it."),
+				("Other session folder", "The file could not be read."),
+			]),
+			("zh-Hans", "无法读取的会话文件", [
+				("Codex 归档会话目录", "文件不完整或为空。"),
+				("Claude 项目目录", "AgentDeck 没有读取权限。"),
+				("其他会话目录", "文件无法读取。"),
+			]),
+		] {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			let rows = await readyModel(envelope: WireFixture.envelope(health: health)).healthDetail.rows
+			XCTAssertEqual(rows.count, expected.count)
+			for (row, (location, cause)) in zip(rows, expected) {
+				XCTAssertEqual(row.name, name)
+				XCTAssertEqual(row.reasonLabel, location)
+				XCTAssertEqual(row.cause, cause)
+				XCTAssertTrue(row.hasDisclosure)
+				XCTAssertTrue(row.accessibilityText(expanded: false).contains(t(DesktopCopy.healthAffectedCount, Int64(row.count ?? 0))))
+				XCTAssertTrue(row.accessibilityText(expanded: true).contains("\(location), \(cause)"))
+				XCTAssertNil(row.actionContent)
+			}
+		}
+	}
+
 	func testUnknownAndMismatchedHealthActionsFailClosed() async {
 		let checks: [[String: Any]] = [
 			["name": "extensions", "status": "warning", "resource": "extension_inventory", "reason": "extension_stale_inventory", "action_kind": "synchronize_inventory", "recovery_command": "dangerous command"],

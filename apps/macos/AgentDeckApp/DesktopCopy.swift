@@ -293,6 +293,7 @@ enum DesktopCopy {
 		"provider_credentials": "Provider credentials",
 		"project_attribution_gate": "Project attribution gate",
 		"sessions": "Session index",
+		"source": "Unreadable session files",
 		"session_sources": "Session sources",
 		"extensions": healthExtensions,
 		"usage": "Usage index",
@@ -317,6 +318,21 @@ enum DesktopCopy {
 	static let healthCodeCauseKeys: [String: String] = [
 		"not_installed": "This copy is not installed; isolated state is in use.",
 		"managed_command_owner_mismatch": "The Hook command belongs to another AgentDeck installation.",
+	]
+	// Location and reason of session files the last scan could not read.
+	static let healthSourceLocation = "Other session folder"
+	static let healthSourceLocationKeys: [String: String] = [
+		"codex_active": "Codex sessions folder", "codex_archive": "Codex archived sessions folder",
+		"claude_project": "Claude projects folder",
+	]
+	static let healthSourceReason = "The file could not be read."
+	static let healthSourceReasonKeys: [String: String] = [
+		"rollout_invalid": "The file is damaged.",
+		"rollout_truncated_or_empty": "The file is incomplete or empty.",
+		"rollout_limit_exceeded": "The file exceeds the size limit.",
+		"source_permission_denied": "AgentDeck has no permission to read it.",
+		"source_changed": "The file changed during the scan.",
+		"source_disappeared": "The file disappeared during the scan.",
 	]
 	static let healthReasonKeys: [String: String] = [
 		"lock_live": "Active lock", "lock_legacy": "Legacy lock", "lock_owner_unknown": "Lock owner unknown",
@@ -767,7 +783,9 @@ enum DesktopCopy {
 		healthNoticeStateLive, healthNoticeScanLive, healthNoticeLegacy, healthNoticeOwnerUnknown,
 		healthNoticeStale, healthNoticeIncomplete, healthCauseStateLive, healthCauseScanLive,
 		healthEffectStale, healthEffectIncomplete,
-	] + Array(healthCheckNameKeys.values) + Array(healthCodeCauseKeys.values) + Array(healthReasonKeys.values) + Array(healthCauseKeys.values) + Array(healthNextKeys.values) + Array(healthPrerequisiteKeys.values) + [
+		healthSourceLocation, healthSourceReason,
+	] + Array(healthSourceLocationKeys.values) + Array(healthSourceReasonKeys.values)
+		+ Array(healthCheckNameKeys.values) + Array(healthCodeCauseKeys.values) + Array(healthReasonKeys.values) + Array(healthCauseKeys.values) + Array(healthNextKeys.values) + Array(healthPrerequisiteKeys.values) + [
 		noticeMore,
 		warningProviderUnavailable, warningProviderCandidatesUnavailable,
 		warningUsageUnavailable, warningSessionsUnavailable,

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/activity"
+	"github.com/kitdine/agent-deck/internal/ingest"
 	terminaloutput "github.com/kitdine/agent-deck/internal/output"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
@@ -30,7 +31,7 @@ func newSessionViewerLoad(ctx context.Context, database *store.Store, metadata s
 			// A projected OTel source is not a file and is never stale.
 			var sourceErr error
 			if !session.IsTelemetrySource(metadata.SourcePath) {
-				_, sourceErr = os.Stat(metadata.SourcePath)
+				_, sourceErr = os.Stat(ingest.RolloutPath(metadata.Client, metadata.SourcePath))
 			}
 			return sessionViewerPage{
 				Rows:  sessionViewerDocumentRows(metadata, documents, pagination.Page, pagination.Limit),

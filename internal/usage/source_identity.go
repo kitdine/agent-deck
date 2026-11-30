@@ -4,11 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
-	"io/fs"
-	"path/filepath"
-	"strings"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/store"
@@ -79,16 +75,7 @@ func (s *Service) sourceClient(source store.UnassessedSource) string {
 	if source.CodexFacts {
 		return "codex"
 	}
-	for _, root := range []struct{ client, path string }{
-		{"codex", filepath.Join(s.Home, ".codex", "sessions")},
-		{"codex", filepath.Join(s.Home, ".codex", "archived_sessions")},
-		{"claude", filepath.Join(s.Home, ".claude", "projects")},
-	} {
-		if strings.HasPrefix(filepath.Clean(source.Path), root.path+string(filepath.Separator)) {
-			return root.client
-		}
-	}
-	return ""
+	return ingest.SourceClient(s.Home, source.Path)
 }
 
 // assessSourceIdentity returns the thread identity to store for a source, or
@@ -102,15 +89,30 @@ func (s *Service) assessSourceIdentity(source store.UnassessedSource) (string, b
 	if s.sourceClient(source) == "claude" {
 		return "", true
 	}
-	info, err := s.stat(source.Path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return store.CodexRolloutThreadID(source.Path)
-	}
+	physical := ingest.RolloutPhysicalPath(source.Path, source.Identity)
+	info, err := s.stat(physical)
 	if err != nil || info.IsDir() {
+		if !ingest.SourceGone("codex", source.Path, nil, s.stat) {
+			return "", false
+		}
+		thread, _ := store.CodexRolloutThreadID(source.Path)
+		return thread, true
+	}
+	observed := ingest.ObserveSource("codex", physical, 0, info)
+	if observed.Identity != source.Identity {
 		return "", false
 	}
-	if identity, _, _ := ingest.FileGeneration(info); identity != source.Identity {
-		return "", false
+	if observed.Compressed() {
+		handle, closeHandle, err := ingest.OpenRolloutContent("codex", source.Path)
+		if err != nil {
+			return "", false
+		}
+		defer closeHandle()
+		head, err := io.ReadAll(io.LimitReader(handle, sourceIdentityHeadBytes+1))
+		if err != nil || ingest.Validate(observed) != nil {
+			return "", false
+		}
+		return firstSessionThread(head[:min(len(head), sourceIdentityHeadBytes)], len(head) <= sourceIdentityHeadBytes)
 	}
 	file, err := s.open(source.Path)
 	if err != nil {

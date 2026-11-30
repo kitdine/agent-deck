@@ -152,7 +152,7 @@ func TestRemoveMissingSourcesClearsEveryMissingSourceAndKeepsTheRest(t *testing.
 	db := database.DB
 	beforeRevision := servingRevision(t, db)
 	keptDocuments := snapshotSessionRows(t, db, `SELECT rowid,source_path,client,session_id,event_at,kind,text FROM session_documents WHERE source_path IN (SELECT source_path FROM session_sources WHERE source_path NOT LIKE '/fixture/%' OR CAST(substr(source_path,-11,5) AS INTEGER) % 3 = 0) ORDER BY rowid`)
-	if err := removeMissingSources(ctx, db, fixture.seen()); err != nil {
+	if err := removeMissingSources(ctx, db, "", fixture.seen()); err != nil {
 		t.Fatal(err)
 	}
 	for index := range fixture.files {
@@ -187,7 +187,7 @@ func TestRemoveMissingSourcesClearsEveryMissingSourceAndKeepsTheRest(t *testing.
 	}
 	// A second reconciliation with the same inventory finds nothing to do.
 	settled := servingRevision(t, db)
-	if err := removeMissingSources(ctx, db, fixture.seen()); err != nil {
+	if err := removeMissingSources(ctx, db, "", fixture.seen()); err != nil {
 		t.Fatal(err)
 	}
 	if after := servingRevision(t, db); after != settled {
@@ -207,7 +207,7 @@ func TestRemoveMissingSourcesMatchesThePerPathCleanup(t *testing.T) {
 		if !reflect.DeepEqual(captureSessionIndex(t, batched.DB), captureSessionIndex(t, legacy.DB)) {
 			t.Fatal("fixtures differ before cleanup")
 		}
-		if err := removeMissingSources(ctx, batched.DB, fixture.seen()); err != nil {
+		if err := removeMissingSources(ctx, batched.DB, "", fixture.seen()); err != nil {
 			t.Fatal(err)
 		}
 		if err := legacyRemoveMissingSources(ctx, legacy.DB, fixture.seen()); err != nil {
@@ -246,7 +246,7 @@ func TestRemoveMissingSourcesRollsBackEverythingWhenALaterDeleteFails(t *testing
 	}
 	before := captureSessionIndex(t, db)
 	beforeRevision := servingRevision(t, db)
-	err := removeMissingSources(ctx, db, fixture.seen())
+	err := removeMissingSources(ctx, db, "", fixture.seen())
 	if err == nil || !strings.Contains(err.Error(), "synthetic registry delete failure") {
 		t.Fatalf("cleanup error=%v, want the synthetic registry failure", err)
 	}
@@ -326,7 +326,7 @@ func TestRemoveMissingSourcesScansTheFTSIndexOnceForAllMissingSources(t *testing
 	}
 	defer tx.Rollback()
 	recorder := &planRecordingExecutor{t: t, tx: tx}
-	if err := removeMissingSourcesExec(ctx, recorder, fixture.seen()); err != nil {
+	if err := removeMissingSourcesExec(ctx, recorder, "", fixture.seen()); err != nil {
 		t.Fatal(err)
 	}
 	fullScans, rowidDeletes := 0, 0
@@ -363,7 +363,9 @@ func BenchmarkRemoveMissingSources(b *testing.B) {
 		name    string
 		cleanup func(context.Context, *sql.DB, map[string]bool) error
 	}{
-		{"batched", removeMissingSources},
+		{"batched", func(ctx context.Context, db *sql.DB, seen map[string]bool) error {
+			return removeMissingSources(ctx, db, "", seen)
+		}},
 		{"per-path", legacyRemoveMissingSources},
 	} {
 		b.Run(variant.name, func(b *testing.B) {
@@ -424,7 +426,7 @@ func TestRemoveMissingSourcesMatchesInvalidUTF8PathsByteForByte(t *testing.T) {
 	seen := map[string]bool{repaired: true, plain: true}
 	batched := openByteIndex(t, paths)
 	legacy := openByteIndex(t, paths)
-	if err := removeMissingSources(ctx, batched.DB, seen); err != nil {
+	if err := removeMissingSources(ctx, batched.DB, "", seen); err != nil {
 		t.Fatal(err)
 	}
 	if err := legacyRemoveMissingSources(ctx, legacy.DB, seen); err != nil {

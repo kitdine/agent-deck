@@ -1576,7 +1576,7 @@ final class MenuBarViewModel {
 				code: check.code, count: check.count, supportedCount: check.supportedCount,
 				cause: healthCause(check),
 				recoveryProse: check.code == "schema_ahead" ? t(DesktopCopy.schemaSignalRecovery) : healthNextCopy(check.reason),
-				reasonLabel: healthReasonCopy(check.reason),
+				reasonLabel: healthSourceLocation(check) ?? healthReasonCopy(check.reason),
 				effect: healthEffectCopy(check.reason),
 				actionLabel: action?.label,
 				actionContent: action?.content
@@ -1585,7 +1585,15 @@ final class MenuBarViewModel {
 		return HealthDetailModel(rows: rows, source: t(DesktopCopy.healthSource))
 	}
 
+	private func healthSourceLocation(_ check: DesktopHealthCheckV1) -> String? {
+		guard check.code == "source_unreadable" else { return nil }
+		return t(check.resource.flatMap { DesktopCopy.healthSourceLocationKeys[$0] } ?? DesktopCopy.healthSourceLocation)
+	}
+
 	private func healthCause(_ check: DesktopHealthCheckV1) -> String? {
+		if check.code == "source_unreadable" {
+			return t(check.reason.flatMap { DesktopCopy.healthSourceReasonKeys[$0] } ?? DesktopCopy.healthSourceReason)
+		}
 		if let reason = check.reason, let copy = healthCauseCopy(reason, resource: check.resource) { return copy }
 		if let code = check.code, let key = DesktopCopy.healthCodeCauseKeys[code] { return t(key) }
 		if check.code == "schema_ahead", let stored = check.count, let supported = check.supportedCount {

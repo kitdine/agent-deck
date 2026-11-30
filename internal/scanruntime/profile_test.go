@@ -150,8 +150,8 @@ func TestIngestionCountersMeasureActualRereads(t *testing.T) {
 			t.Fatalf("%s markers = %d, want one per domain", stage, got)
 		}
 	}
-	if got := len(stageRecords(records, string(perftrace.UsageOrphanScan))); got != 2 {
-		t.Fatalf("planning and import orphan checks were not both measured: %d", got)
+	if got := len(stageRecords(records, string(perftrace.UsageOrphanScan))); got != 0 {
+		t.Fatalf("ordinary append unexpectedly searched for missing-source copies: %d", got)
 	}
 	served := stageRecords(records, string(perftrace.PublicationCommit))[0]
 	if served.N["coverage_complete"] != 1 || served.N["committed"] != served.N["sources"] || served.N["sources"] < 1 {
@@ -250,8 +250,8 @@ func TestServingRoundRecordsEveryBatch(t *testing.T) {
 	if got := len(stageRecords(records, string(perftrace.UsageCommit))); got != 2 {
 		t.Fatalf("usage.commit markers = %d, want one per batch", got)
 	}
-	if got := len(stageRecords(records, string(perftrace.UsageOrphanCleanup))); got != 1 {
-		t.Fatalf("usage.orphan_cleanup markers = %d, want 1 final reconciliation", got)
+	if got := len(stageRecords(records, string(perftrace.UsageOrphanCleanup))); got != 0 {
+		t.Fatalf("usage.orphan_cleanup markers = %d without a removal", got)
 	}
 	// Two batches, each with its own usage, session and publication, then the
 	// final reconciliation, session pass and full publication.

@@ -106,6 +106,12 @@ public final class DesktopSourceChangeMonitor {
 		return true
 	}
 
+	static func watchesTranscript(_ path: String, under root: String) -> Bool {
+		if path.hasSuffix(".jsonl") { return true }
+		let codexRoot = root.hasSuffix("/.codex/sessions") || root.hasSuffix("/.codex/archived_sessions")
+		return codexRoot && path.hasSuffix(".jsonl.zst")
+	}
+
 	private func receive(paths: [String], flags: UnsafePointer<FSEventStreamEventFlags>, count: Int) {
 		guard stream != nil else { return }
 		let recovery = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged)
@@ -113,7 +119,7 @@ public final class DesktopSourceChangeMonitor {
 			let path = URL(fileURLWithPath: paths[index]).standardizedFileURL.path
 			return flags[index] & recovery != 0 || roots.contains { root in
 				(path == root || path.hasPrefix(root + "/")) &&
-					(configuration || path.hasSuffix(".jsonl") || flags[index] & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir) != 0)
+					(configuration || Self.watchesTranscript(path, under: root) || flags[index] & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir) != 0)
 			}
 		}
 		guard relevant else { return }

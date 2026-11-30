@@ -193,7 +193,7 @@ func appendServingRecord(t *testing.T, path string, at time.Time, tokens int) {
 
 // A settled state (today's full publication readable) updates through one
 // plan and one full publication, and every change kind equals a fresh oracle.
-func TestServingSettledUpdatePlansOncePublishesFullAndMatchesFreshOracle(t *testing.T) {
+func TestServingSettledUpdatePlansOnceAndMatchesOrdinaryOracle(t *testing.T) {
 	for _, change := range []struct {
 		name  string
 		apply func(t *testing.T, home string, now time.Time, today, history string)
@@ -244,6 +244,18 @@ func TestServingSettledUpdatePlansOncePublishesFullAndMatchesFreshOracle(t *test
 			if err != nil {
 				t.Fatal(err)
 			}
+			oracleRoot, _, err := prepareStateRoot(filepath.Join(t.TempDir(), ".agentdeck"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			oracle := Client{StateRoot: oracleRoot, Home: home, ForceLocal: true, Now: clock}
+			if change.name == "remove" {
+				// A removal can be verified only by an oracle that previously
+				// observed the same durable usage facts.
+				if result, err := oracle.Request(ctx, ScopeBoth); err != nil || result.Usage.State != "completed" {
+					t.Fatalf("oracle seed: %+v %v", result, err)
+				}
+			}
 			change.apply(t, home, now, today, history)
 
 			updateCtx, stopUpdate := context.WithTimeout(context.Background(), 15*time.Second)
@@ -272,12 +284,6 @@ func TestServingSettledUpdatePlansOncePublishesFullAndMatchesFreshOracle(t *test
 				t.Fatalf("settled update did not publish a complete full snapshot: %+v", prepared.Header)
 			}
 
-			// A fresh state built from the same sources is the full oracle.
-			oracleRoot, _, err := prepareStateRoot(filepath.Join(t.TempDir(), ".agentdeck"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			oracle := Client{StateRoot: oracleRoot, Home: home, ForceLocal: true, Now: clock}
 			oracleCtx, stopOracle := context.WithTimeout(context.Background(), 15*time.Second)
 			defer stopOracle()
 			if result, err := oracle.Request(oracleCtx, ScopeBoth); err != nil || result.Usage.State != "completed" || result.Session.State != "completed" {
@@ -295,7 +301,7 @@ func TestServingSettledUpdatePlansOncePublishesFullAndMatchesFreshOracle(t *test
 				got, _ := json.Marshal(pair[0])
 				want, _ := json.Marshal(pair[1])
 				if !bytes.Equal(got, want) {
-					t.Fatalf("%s differs from fresh oracle:\n got %s\nwant %s", name, got, want)
+					t.Fatalf("%s differs from ordinary oracle:\n got %s\nwant %s", name, got, want)
 				}
 			}
 			if tokens := prepared.Payload.Data.Usage.Presentation.Scopes[0].Periods.Items[0].Totals.Tokens; tokens != change.hero {
@@ -602,7 +608,7 @@ func TestServingEmptyInventoryReconcilesLikeOrdinaryScan(t *testing.T) {
 					return r
 				}
 				if seeded {
-					path := writeServingSource(t, home, now.UTC().Format("2006/01/02"), now.Add(-time.Minute), 27)
+					path := writeServingSource(t, home, now.UTC().Format("2006/01/02"), now, 27)
 					first := run(true)
 					if first.publication == nil || first.publication.Payload.Data.Usage.Presentation.Scopes[0].Periods.Items[0].Totals.Tokens != 28 {
 						t.Fatal("seed not published")
@@ -617,13 +623,17 @@ func TestServingEmptyInventoryReconcilesLikeOrdinaryScan(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer db.Close()
+				wantEvents, wantTokens := int64(0), int64(0)
+				if seeded {
+					wantEvents, wantTokens = 1, 28
+				}
 				for _, table := range []string{"usage_events", "usage_source_files"} {
-					var count int
+					var count int64
 					if err := db.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count); err != nil {
 						t.Fatal(err)
 					}
-					if count != 0 {
-						t.Fatalf("%s=%d after empty scan", table, count)
+					if count != wantEvents {
+						t.Fatalf("%s=%d after empty scan, want %d", table, count, wantEvents)
 					}
 				}
 				coverage, err := db.ReadSourceCoverage(ctx)
@@ -659,9 +669,13 @@ func TestServingEmptyInventoryReconcilesLikeOrdinaryScan(t *testing.T) {
 					t.Fatalf("publication coverage=%+v", publication.Header)
 				}
 				for _, scope := range publication.Payload.Data.Usage.Presentation.Scopes {
+					tokens, events := wantTokens, wantEvents
+					if scope.Client == "claude" {
+						tokens, events = 0, 0
+					}
 					for _, period := range scope.Periods.Items {
-						if period.Totals.Tokens != 0 || period.Totals.Events != 0 {
-							t.Fatalf("stale totals=%+v", period.Totals)
+						if period.Totals.Tokens != tokens || period.Totals.Events != events {
+							t.Fatalf("scope %s totals=%+v, want %d tokens from %d events", scope.Client, period.Totals, tokens, events)
 						}
 					}
 				}

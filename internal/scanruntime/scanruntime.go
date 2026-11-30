@@ -70,6 +70,7 @@ func (s Scope) valid() bool {
 type UsageResult struct {
 	OwnershipRefusal *platform.ErrStateOwnershipRefused `json:"ownership_refusal,omitempty"`
 	State            string                             `json:"state"`
+	Issues           []ingest.SourceIssue               `json:"source_issues,omitempty"`
 	Changes          map[string]int                     `json:"changes,omitempty"`
 	ErrorCode        string                             `json:"error_code,omitempty"`
 	Error            string                             `json:"-"`
@@ -79,6 +80,7 @@ type UsageResult struct {
 type SessionResult struct {
 	OwnershipRefusal *platform.ErrStateOwnershipRefused `json:"ownership_refusal,omitempty"`
 	State            string                             `json:"state"`
+	Issues           []ingest.SourceIssue               `json:"source_issues,omitempty"`
 	Scan             session.ScanResult                 `json:"scan,omitempty"`
 	ErrorCode        string                             `json:"error_code,omitempty"`
 	Error            string                             `json:"-"`
@@ -970,6 +972,7 @@ type round struct {
 	openSessions       func(context.Context, string) (*store.Store, error)
 	beforeDiscovery    func()
 	afterDiscovery     func([]ingest.Source)
+	beforeImport       func()
 	beforeServingBatch func(int)
 	publishFullServing func(context.Context, string) (desktop.ServingSnapshot, error)
 	inventoryObserved  chan struct{}
@@ -1093,10 +1096,7 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 	if r.afterDiscovery != nil {
 		r.afterDiscovery(sources)
 	}
-	if serving && !servingSettled(ctx, stateRoot, r.home, r.cacheNow) {
-		r.executeServingDiscovered(ctx, stateRoot, started, sources)
-		return
-	}
+	serving = serving && !servingSettled(ctx, stateRoot, r.home, r.cacheNow)
 
 	openCore := r.openCore
 	if openCore == nil {
@@ -1116,6 +1116,12 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 		defer sessions.Close()
 	}
 	sessionsErr = withStage("open_sessions", sessionsErr)
+	// Either index that opens names the sources a link hides.
+	sources = ingest.WithHidden(r.home, sources, store.KnownSources(ctx, stateRoot))
+	if serving && coreErr == nil && sessionsErr == nil {
+		r.executeServingDiscovered(ctx, stateRoot, started, sources, core, sessions)
+		return
+	}
 	var coreAccepted, sessionsAccepted bool
 	if coreErr == nil {
 		coreAccepted, coreErr = core.AbandonRoundInventories(ctx, r.id)
@@ -1137,13 +1143,21 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 	defer coordinator.Close()
 	var usageService *usage.Service
 	var usageInventory usage.Inventory
+	var sessionFailures *ingest.FailureCache
+	if coreErr == nil {
+		sessionFailures, coreErr = core.LoadSourceFailures(ctx, ingest.ConsumerSession)
+		coreErr = withStage("load_session_failures", coreErr)
+	}
 	usagePlanErr := coreErr
 	if coreErr == nil {
 		usageService = usage.New(core, r.home)
 		usageService.CoverageInventoryID = r.inventoryID
 		usageService.PreparedSources = sources
 		usageService.Coordinator = coordinator
-		usageInventory, usagePlanErr = usageService.PlanForCoordinator(ctx, coordinator)
+		usageService.Failures, usagePlanErr = core.LoadSourceFailures(ctx, ingest.ConsumerUsage)
+		if usagePlanErr == nil {
+			usageInventory, usagePlanErr = usageService.PlanForCoordinator(ctx, coordinator)
+		}
 		usagePlanErr = withStage("plan_usage", usagePlanErr)
 	} else {
 		usagePlanErr = withStage("seal_skipped_usage", sealSkippedSources(coordinator, sources, ingest.ConsumerUsage))
@@ -1185,6 +1199,9 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 	}
 	r.setProgressStage("importing")
 	finishIngest := perftrace.Span(perftrace.IngestRead)
+	if r.beforeImport != nil {
+		r.beforeImport()
+	}
 	coordinator.Start(ctx)
 	var wait sync.WaitGroup
 	wait.Add(1)
@@ -1196,14 +1213,22 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 			defer coordinator.ConsumerDone(ingest.ConsumerUsage)
 			defer perftrace.Span(perftrace.ScanUsage)()
 			started := time.Now()
-			changes, err := usageService.ScanInventory(ctx, usageInventory)
+			changes, scanErr := usageService.ScanInventory(ctx, usageInventory)
 			duration := time.Since(started).Milliseconds()
-			if err != nil {
-				finishDomainInventory(core, r.inventoryID, err)
-				r.failUsage(withStage("scan_usage", err), duration)
+			if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
+				finishDomainInventory(core, r.inventoryID, scanErr)
+				r.failUsage(withStage("scan_usage", scanErr), duration)
 				return
 			}
-			if err = finishUsageInventory(ctx, core, usageService, r.inventoryID); err != nil {
+			if err := core.SaveSourceFailures(ctx, ingest.ConsumerUsage, usageService.Failures, sources); err != nil {
+				r.failUsage(withStage("save_usage_failures", err), duration)
+				return
+			}
+			if err := core.MarkInventorySourceFailures(ctx, r.inventoryID, scanErr); err != nil {
+				r.failUsage(withStage("mark_usage_failures", err), duration)
+				return
+			}
+			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID); err != nil {
 				r.failUsage(withStage("finish_usage_inventory", err), duration)
 				return
 			}
@@ -1212,7 +1237,7 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 				r.failUsage(withStage("settle_telemetry", err), duration)
 				return
 			}
-			r.setUsage(UsageResult{State: "completed", Changes: changes, DurationMS: duration})
+			r.setUsage(UsageResult{State: "completed", Changes: changes, Issues: ingest.SourceIssues(scanErr, r.home), DurationMS: duration})
 		}()
 	}
 	go func() {
@@ -1246,14 +1271,18 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 			// Ends when the scan returns, before the wait for usage below.
 			finishSession := perftrace.Span(perftrace.ScanSession)
 			started := time.Now()
-			scan, err := session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{PreparedSources: sources, Coordinator: coordinator, Progress: sessionRoundProgress{round: r}, CoverageInventoryID: r.inventoryID})
+			scan, scanErr := session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{PreparedSources: sources, Coordinator: coordinator, Progress: sessionRoundProgress{round: r}, CoverageInventoryID: r.inventoryID, Failures: sessionFailures})
 			finishSession()
-			if err != nil {
-				finishDomainInventory(sessions, r.inventoryID, err)
-				r.failSession(withStage("scan_session", err), time.Since(started).Milliseconds())
+			if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
+				finishDomainInventory(sessions, r.inventoryID, scanErr)
+				r.failSession(withStage("scan_session", scanErr), time.Since(started).Milliseconds())
 				return
 			}
-			if err = finishAcceptedInventory(ctx, sessions, r.inventoryID); err != nil {
+			if err := sessions.MarkInventorySourceFailures(ctx, r.inventoryID, scanErr); err != nil {
+				r.failSession(withStage("mark_session_failures", err), time.Since(started).Milliseconds())
+				return
+			}
+			if err := finishAcceptedInventory(ctx, sessions, r.inventoryID); err != nil {
 				r.failSession(withStage("finish_session_inventory", err), time.Since(started).Milliseconds())
 				return
 			}
@@ -1270,18 +1299,24 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 				// releasing the consumer first cannot block the usage readers.
 				coordinator.ConsumerDone(ingest.ConsumerSession)
 				<-r.usageDone
+				if err := core.SaveSourceFailures(ctx, ingest.ConsumerSession, sessionFailures, sources); err != nil {
+					r.failSession(withStage("save_session_failures", err), time.Since(started).Milliseconds())
+					return
+				}
 				if err := r.settleAndClassify(ctx, stateRoot, core, sessions, usageService); err != nil {
 					r.failSession(withStage("settle_and_classify", err), time.Since(started).Milliseconds())
 					return
 				}
 				checkpoint := sessionorigin.WatchFingerprint(epoch, ingest.FingerprintSources(sources))
-				if err := core.SetSetting(ctx, "watch.fingerprint.session", checkpoint); err != nil {
-					r.failSession(withStage("watch_fingerprint", err), time.Since(started).Milliseconds())
-					return
+				if !ingest.NeedsRetry(scanErr) {
+					if err := core.SetSetting(ctx, "watch.fingerprint.session", checkpoint); err != nil {
+						r.failSession(withStage("watch_fingerprint", err), time.Since(started).Milliseconds())
+						return
+					}
 				}
 			}
 			duration := time.Since(started).Milliseconds()
-			r.setSession(SessionResult{State: "completed", Scan: scan, DurationMS: duration})
+			r.setSession(SessionResult{State: "completed", Scan: scan, Issues: ingest.SourceIssues(scanErr, r.home), DurationMS: duration})
 		}()
 	}
 	wait.Wait()

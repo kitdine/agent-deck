@@ -137,7 +137,7 @@ func freezeCorpus(home, store, tz string, now time.Time) (corpusManifest, error)
 			if errors.Is(walkErr, fs.ErrNotExist) && path == source {
 				return fs.SkipDir
 			}
-			if walkErr != nil || entry.IsDir() || !entry.Type().IsRegular() || !strings.HasSuffix(path, ".jsonl") {
+			if walkErr != nil || entry.IsDir() || !entry.Type().IsRegular() || !corpusTranscript(home, path) {
 				return walkErr
 			}
 			rel, err := filepath.Rel(home, path)
@@ -182,7 +182,7 @@ func copyBeforeCutoff(source, target string, cutoff time.Time) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	raw, err := os.ReadFile(source)
+	raw, err := readCorpusSource(source)
 	if err != nil {
 		return 0, err
 	}
@@ -220,7 +220,7 @@ func copyBeforeCutoff(source, target string, cutoff time.Time) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return 0, err
 	}
-	if err := os.WriteFile(target, kept, 0o600); err != nil {
+	if err := writeCorpusSource(target, kept); err != nil {
 		return 0, err
 	}
 	mtime := info.ModTime()
@@ -245,7 +245,7 @@ func describeCorpus(root string, location *time.Location) (corpusManifest, error
 	var files []fileDates
 	var first, last time.Time
 	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil || entry.IsDir() || !strings.HasSuffix(path, ".jsonl") {
+		if walkErr != nil || entry.IsDir() || !corpusTranscript(root, path) {
 			return walkErr
 		}
 		rel, _ := filepath.Rel(root, path)
@@ -253,11 +253,15 @@ func describeCorpus(root string, location *time.Location) (corpusManifest, error
 		if strings.HasPrefix(rel, ".codex") {
 			client = "codex"
 		}
-		raw, err := os.ReadFile(path)
+		raw, err := readCorpusSource(path)
 		if err != nil {
 			return err
 		}
-		size := int64(len(raw))
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		size := info.Size()
 		manifest.Files++
 		manifest.Bytes += size
 		counts := manifest.ByClient[client]

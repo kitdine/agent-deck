@@ -1549,6 +1549,27 @@ class ReviewValidationTest(unittest.TestCase):
         self.assertNotIn('beads-consistency', (ROOT / 'scripts/check-review-records.py').read_text())
 
 
+class ChangedDocumentationScopeTest(GitFixture):
+    def test_dependency_markdown_is_excluded_from_both_changed_scans(self):
+        files = {
+            'vendor/pkg/README.md': '[vendor](missing.md)  \n',
+            'node_modules/pkg/README.md': '[node](missing.md)  \n',
+            'app/node_modules/pkg/README.md': '[nested node](missing.md)\n',
+            'docs/new.md': '# New document\n',
+        }
+        head = self.state(files, self.base)
+        for path, text in files.items():
+            local = Path(path)
+            local.parent.mkdir(parents=True, exist_ok=True)
+            local.write_text(text)
+        expected = ['docs/new.md', 'docs/specs/cli-design.md']
+        self.assertEqual(DOCS.changed_paths(self.base, head), expected)
+        self.assertEqual(DOCS.inventory_paths(), ['docs/new.md'])
+        DOCS.check_changed_whitespace(self.base, head)
+        self.assertEqual(DOCS.scoped_errors(
+            DOCS.changes_for(self.base, head), self.root, self.base), [])
+
+
 class DocumentationChecksTest(unittest.TestCase):
     def test_links_missing_targets_and_anchors(self):
         with tempfile.TemporaryDirectory() as temp:

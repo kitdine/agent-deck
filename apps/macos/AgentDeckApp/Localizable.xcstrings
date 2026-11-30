@@ -577,6 +577,78 @@
         }
       }
     },
+    "Unreadable session files": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Unreadable session files" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法读取的会话文件" } }
+      }
+    },
+    "Codex sessions folder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Codex sessions folder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Codex 会话目录" } }
+      }
+    },
+    "Codex archived sessions folder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Codex archived sessions folder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Codex 归档会话目录" } }
+      }
+    },
+    "Claude projects folder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Claude projects folder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Claude 项目目录" } }
+      }
+    },
+    "Other session folder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Other session folder" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "其他会话目录" } }
+      }
+    },
+    "The file is damaged.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The file is damaged." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "文件已损坏。" } }
+      }
+    },
+    "The file is incomplete or empty.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The file is incomplete or empty." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "文件不完整或为空。" } }
+      }
+    },
+    "The file exceeds the size limit.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The file exceeds the size limit." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "文件超出大小上限。" } }
+      }
+    },
+    "AgentDeck has no permission to read it.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "AgentDeck has no permission to read it." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "AgentDeck 没有读取权限。" } }
+      }
+    },
+    "The file changed during the scan.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The file changed during the scan." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "扫描期间文件发生变化。" } }
+      }
+    },
+    "The file disappeared during the scan.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The file disappeared during the scan." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "扫描期间文件消失。" } }
+      }
+    },
+    "The file could not be read.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The file could not be read." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "文件无法读取。" } }
+      }
+    },
     "Some usage is not recorded": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Some usage is not recorded" } },

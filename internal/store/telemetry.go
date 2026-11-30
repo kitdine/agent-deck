@@ -236,9 +236,16 @@ func (s *Store) ApplyTelemetryObservations(ctx context.Context, batch []Telemetr
 
 // TelemetryNeedsInventory reports pending observations that no completed finite
 // inventory has checked yet. It does not grant ownership or bypass settlement.
+// A finite inventory with individually failed sources still settles unrelated
+// threads. Pending plain tails and interrupted/reclaimed inventories do not
+// establish this boundary, and an unpublished source's name blocks its own thread.
+const telemetryInventoryBoundary = `(i.state IN ('complete','update_pending') OR
+(i.state='partial' AND EXISTS(SELECT 1 FROM source_domain_checkpoints c WHERE c.inventory_id=i.inventory_id AND c.state='failed') AND
+ (SELECT count(*) FROM source_domain_checkpoints c WHERE c.inventory_id=i.inventory_id AND c.state IN ('complete','failed'))=i.source_count))`
+
 func (s *Store) TelemetryNeedsInventory(ctx context.Context) (bool, error) {
 	var needed bool
-	err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telemetry_observations o WHERE o.state='pending' AND NOT EXISTS(SELECT 1 FROM inventory_runs i WHERE i.state='complete' AND i.captured_at > o.received_at))`).Scan(&needed)
+	err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telemetry_observations o WHERE o.state='pending' AND NOT EXISTS(SELECT 1 FROM inventory_runs i WHERE `+telemetryInventoryBoundary+` AND i.captured_at > o.received_at))`).Scan(&needed)
 	return needed, err
 }
 
@@ -317,7 +324,9 @@ type TelemetrySettleResult struct {
 // TelemetryReadmissionLimit capture_only observations the current admission
 // definition admits return to pending. While source thread identity is
 // incomplete the pass retracts but neither readmits, promotes nor restores,
-// and returns ErrTelemetrySourceIdentityPending after committing.
+// and returns ErrTelemetrySourceIdentityPending after committing. A rollout of
+// the accepted inventory that is not published yet blocks promotion of the
+// conversation it names.
 func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter time.Duration) (TelemetrySettleResult, error) {
 	var result TelemetrySettleResult
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -335,7 +344,7 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 	}
 	result.Changed = result.Retracted > 0
 	var inventoryAt sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT max(captured_at) FROM inventory_runs WHERE state IN ('complete','update_pending')`).Scan(&inventoryAt); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT max(i.captured_at) FROM inventory_runs i WHERE `+telemetryInventoryBoundary).Scan(&inventoryAt); err != nil {
 		return result, err
 	}
 	// Readmission, promotion and contribution restore all rest on complete
@@ -383,7 +392,7 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 		if !ready {
 			continue
 		}
-		if inventoryAt.Valid {
+		if inventoryAt.Valid && !sources.unpublished[strings.ToLower(thread)] {
 			settled, err := tx.ExecContext(ctx, `UPDATE telemetry_observations SET state = 'otel_owned', reason = 'no_jsonl_evidence'
  WHERE thread_id = ? AND state = 'pending' AND received_at <= ? AND received_at < ?`, thread, cutoff, inventoryAt.String)
 			if err != nil {
@@ -780,7 +789,7 @@ func (s *Store) TelemetrySummary(ctx context.Context) (TelemetrySummary, error) 
 	return summary, intervals.Err()
 }
 
-func queryStrings(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]string, error) {
+func queryStrings(ctx context.Context, tx telemetryQueryer, query string, args ...any) ([]string, error) {
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err

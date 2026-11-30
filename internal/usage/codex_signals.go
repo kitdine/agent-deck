@@ -8,6 +8,10 @@ import (
 
 const codexSignalCursorPrefix = "codex-signal-cursor:"
 
+// replayParserVersion marks a checkpoint whose source is read in full when it
+// is next seen.
+const replayParserVersion = -1
+
 func usageParserOutdated(client string, version int) bool {
 	// This compatibility exception belongs only to the Codex-only version 8
 	// change; a later parser update must not silently reuse Claude version 7.

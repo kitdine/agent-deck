@@ -8,7 +8,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
-func TestOrphanCleanupKeepsTelemetryOwnedFacts(t *testing.T) {
+func TestFinalizingMissingSourcesKeepsUnregisteredJSONLAndTelemetryFacts(t *testing.T) {
 	ctx := context.Background()
 	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "state"))
 	if err != nil {
@@ -20,19 +20,18 @@ func TestOrphanCleanupKeepsTelemetryOwnedFacts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	removed, err := New(database, t.TempDir()).cleanupOrphanedEvents(ctx)
-	if err != nil {
+	if err := New(database, t.TempDir()).finishMissingSources(ctx, Inventory{}); err != nil {
 		t.Fatal(err)
 	}
 	var kept []string
-	rows, _ := database.DB.Query(`SELECT source_path FROM usage_events`)
+	rows, _ := database.DB.Query(`SELECT source_path FROM usage_events ORDER BY source_path`)
 	for rows.Next() {
 		var path string
 		_ = rows.Scan(&path)
 		kept = append(kept, path)
 	}
 	rows.Close()
-	if removed != 1 || len(kept) != 1 || kept[0] != "otel:abc" {
-		t.Fatalf("removed %d, kept %v", removed, kept)
+	if len(kept) != 2 || kept[0] != "/gone/rollout.jsonl" || kept[1] != "otel:abc" {
+		t.Fatalf("kept %v", kept)
 	}
 }

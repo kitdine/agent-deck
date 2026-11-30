@@ -599,10 +599,10 @@ func TestDuplicateSourceOwnershipSurvivesEitherCopyRemoval(t *testing.T) {
 	}
 	if result, scanErr := service.Scan(ctx); scanErr != nil {
 		t.Fatal(scanErr)
-	} else if result["imported"] != 0 || result["updated"] != 0 || result["removed"] != 2 {
+	} else if result["imported"] != 0 || result["updated"] != 0 || result["removed"] != 0 {
 		t.Fatalf("final source removal logical changes = %#v", result)
 	}
-	assertUsage("after final source removal", "", 0, 0)
+	assertUsage("after final source removal", archive, 2, 1)
 	if unrelatedOpens != 0 || unrelatedReadBytes != 0 {
 		t.Fatalf("final removal opened unrelated source %d times and read %d bytes", unrelatedOpens, unrelatedReadBytes)
 	}
@@ -3205,7 +3205,7 @@ func TestScanCostScalesLinearlyNotQuadraticallyWithLineCount(t *testing.T) {
 	}
 }
 
-func TestRemovedSourceCleansStateEventsRunsAndSessionAggregation(t *testing.T) {
+func TestRemovedSourceRetainsCheckpointsEventsRunsAndSessionAggregation(t *testing.T) {
 	ctx := context.Background()
 	root, home := t.TempDir(), filepath.Join(t.TempDir(), "home")
 	database, err := store.Open(ctx, filepath.Join(root, "state"))
@@ -3239,13 +3239,13 @@ func TestRemovedSourceCleansStateEventsRunsAndSessionAggregation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for table, query := range map[string]string{
-		"source":     "SELECT count(*) FROM usage_source_files",
+		"source":     "SELECT count(*) FROM usage_source_files WHERE changed_at=-2",
 		"event":      "SELECT count(*) FROM usage_events",
 		"session":    "SELECT count(*) FROM usage_sessions",
 		"run source": "SELECT count(*) FROM usage_run_sources",
 	} {
 		var count int
-		if err = database.DB.QueryRowContext(ctx, query).Scan(&count); err != nil || count != 0 {
+		if err = database.DB.QueryRowContext(ctx, query).Scan(&count); err != nil || count != 1 {
 			t.Fatalf("%s count = %d, %v", table, count, err)
 		}
 	}
@@ -4198,7 +4198,7 @@ func TestUsageToolActivityFollowsDuplicateSourceOwnership(t *testing.T) {
 	if err = os.Remove(archive); err != nil {
 		t.Fatal(err)
 	}
-	assertToolActivity("", 0)
+	assertToolActivity(archive, 1)
 }
 
 func TestRangeQueriesUseAbsoluteTimeForOffsetEvents(t *testing.T) {

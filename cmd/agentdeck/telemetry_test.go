@@ -403,6 +403,7 @@ func TestTelemetryImportReportsIncompleteSourceIdentityAndRecovers(t *testing.T)
 		t.Fatal(err)
 	}
 	path := filepath.Join(home, ".codex", "sessions", "unreadable-copy.jsonl")
+	writeCohortFile(t, path, "{}\n")
 	for _, q := range []string{
 		`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash) VALUES('` + path + `','missing',0,0,'')`,
 		`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset) VALUES('e','codex','parent','e','2026-10-01T00:00:00Z','gpt-5',10,1,'` + path + `',0)`,

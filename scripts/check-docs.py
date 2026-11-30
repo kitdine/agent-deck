@@ -23,6 +23,9 @@ RECORDS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RECORDS)
 
 
+DEPENDENCY_EXCLUDES = (':!vendor/**', ':!node_modules/**', ':!**/node_modules/**')
+
+
 def git(*args: str) -> bytes:
     return subprocess.check_output(['git', *args])
 
@@ -60,16 +63,21 @@ def changes_for(base: str | None, head: str | None) -> list[tuple[str, str | Non
     return changes
 
 
+def managed_document(name: str | None) -> bool:
+    return bool(name and name.endswith('.md') and not name.startswith('vendor/')
+                and 'node_modules' not in Path(name).parts[:-1])
+
+
 def changed_paths(base: str | None, head: str | None) -> list[str]:
     return sorted({name for _, old, new in changes_for(base, head)
-                   for name in (old, new) if name and name.endswith('.md')})
+                   for name in (old, new) if managed_document(name)})
 
 
 def inventory_paths() -> list[str]:
-    raw = git('ls-files', '-z', '--', '*.md', ':!vendor/**', ':!**/node_modules/**')
+    raw = git('ls-files', '-z', '--', '*.md', *DEPENDENCY_EXCLUDES)
     raw += git('ls-files', '--others', '--exclude-standard', '-z', '--',
-               '*.md', ':!vendor/**', ':!**/node_modules/**')
-    return sorted({p for p in raw.decode('utf-8').split('\0') if p.endswith('.md') and Path(p).is_file()})
+               '*.md', *DEPENDENCY_EXCLUDES)
+    return sorted({p for p in raw.decode('utf-8').split('\0') if managed_document(p) and Path(p).is_file()})
 
 
 def anchors(text: str) -> set[str]:
@@ -210,14 +218,14 @@ def topic_errors(changes: list[tuple[str, str | None, str | None]], root: Path) 
 
 def scoped_errors(changes: list[tuple[str, str | None, str | None]], root: Path, base: str) -> list[str]:
     root = root.resolve()
-    candidates = sorted({new for _, _, new in changes if new and new.endswith('.md')})
+    candidates = sorted({new for _, _, new in changes if managed_document(new)})
     paths = [p for p in candidates if Path(p).is_file() and Path(p).resolve().is_relative_to(root)]
     unavailable = [f'{p}: changed document is missing, non-regular, or outside the repository'
                    for p in candidates if p not in paths]
     previous = {new: old for status, old, new in changes if status in {'R', 'C'} and old and new}
     errors, _ = inspect_paths(paths, root, base, previous_paths=previous)
     errors.extend(unavailable)
-    targets = {root / name for _, old, new in changes for name in (old, new) if name}
+    targets = {root / name for _, old, new in changes for name in (old, new) if name and not name.startswith('vendor/') and 'node_modules' not in Path(name).parts[:-1]}
     for name in inventory_paths():
         if name in paths:
             continue
@@ -227,6 +235,11 @@ def scoped_errors(changes: list[tuple[str, str | None, str | None]], root: Path,
             errors.append(f'{name}: cannot inspect incoming links: {error}')
     errors.extend(topic_errors(changes, root))
     return sorted(set(errors))
+
+
+def check_changed_whitespace(base: str | None, head: str | None) -> None:
+    subprocess.run(['git', 'diff', '--check', *([base, head] if base else ['HEAD']),
+                    '--', *DEPENDENCY_EXCLUDES], check=True)
 
 
 def main() -> int:
@@ -241,7 +254,7 @@ def main() -> int:
     if args.all and (args.base or args.head):
         parser.error('--all cannot be combined with a commit range')
     subprocess.run(['make', 'check-whitespace'], check=True)
-    subprocess.run(['git', 'diff', '--check', *([args.base, args.head] if args.base else ['HEAD']), '--'], check=True)
+    check_changed_whitespace(args.base, args.head)
     if args.all:
         errors, historical = inspect_paths(inventory_paths(), root, None, True)
         for finding in historical:

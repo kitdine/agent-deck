@@ -516,7 +516,7 @@ Detail，并立即把高度归还给列表；
 | `usage signals` | 默认同步扫描后读取持久化 Work Signals 派生，按同一 scope 展示 Activity、Workflow、Tooling；扫描失败时返回上次已提交数据并标记 `partial: true` / `scan_incomplete` | 复用 `--period`、`--client`、`--format`、`--no-color`；新增可重复 `--kind`，以及 `--sub`、`--activity`；没有 `--top` 或 `--no-scan` | 每次报告前都尝试扫描，没有 stored-only 模式；`--kind` 选择模块；`--activity` 接受 category 或 subcategory、隐含 `--sub`、让三组模块使用同一批 turns，并在过滤 scope 内重算 share 而不改变绝对 cost/event | `agentdeck usage signals --period 7d --client codex --kind activity --sub` |
 | `usage sessions` | 按 session 分列展示各类 token、成本和计价状态；使用共享响应式列原语，窄终端将次要 token 放到 continuation 行；`FIRST`/`LAST` 在 text 中使用本机时区并在列名标出 | 无 | 无 | `agentdeck usage sessions` |
 | `usage diagnose` | 展示 source、event、session、run、价格覆盖和 attribution 诊断 | 无 | 无 | `agentdeck usage diagnose` |
-| `usage rebuild` | 逐 source 原子重建 usage metadata；失败 source 保留旧数据并返回 partial warning | 无 | 无 | `agentdeck usage rebuild` |
+| `usage rebuild` | 逐 source 原子重建 usage metadata；缺失源保留已入库用量，失败源保留旧数据并返回 partial warning，缺失源的归位留给下一次扫描 | 无 | 无 | `agentdeck usage rebuild` |
 
 #### API 等价金额
 
@@ -546,7 +546,7 @@ JSON 新增可选 `pricing`，汇总位于 `data.pricing`，统计位于
 | `ignored_non_usage` | 合法且正常、但本来就不是 usage 的消息、工具和元数据事件 |
 | `unsupported_usage` | 看似 usage 记录但缺少必要 ID、model、session 或 token 字段 |
 | `malformed` | 无法解析的完整 JSON 行 |
-| `source_resets` | truncate、replacement、identity change 或 validated anchor mismatch 引发的 source 重扫次数；内容未变化的显式 rebuild 不计入 |
+| `source_resets` | 截断或内容替换引发的源重扫次数。同内容压缩、解压以及内容未变化的显式 rebuild 不计入 |
 
 #### Usage Hook 生命周期
 
@@ -568,6 +568,10 @@ Hook 缺失、未信任、禁用或失败时，usage attribution 回退到既有
 session-start 行为。`agentdeck run` 仍是兼容的低层 exact-attribution launcher，不再是
 resume 的主要归属机制；并发 managed runs 不阻止 client，而将受影响的 open runs 降级为
 `estimated`。
+收尾扫描读不到该 client 的某个源，且它的文件代际与启动前不同时，运行记为 `estimated`
+（`wrapper_cleanup_failed`），命令退出码为 `1`。无法列出的目录没有可比的代际。开始与结束时
+都解析不了、代际与目标都没变的链接不影响运行；启动时已有源的路径上，这种链接
+期间出现、改动或消失时按同样方式降级，收尾扫描没有读取错误时也一样。
 
 ### Usage 默认输出
 
@@ -706,11 +710,30 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
 
 - 每次成功的 standalone `usage scan` 都保存与扫描结果同一时点的 usage source
   inventory/checkpoint，供后续 scan 和 watch 共用。
+- Codex 活动和归档目录都读取 `.jsonl` 和 `.jsonl.zst`。同名时优先读取 `.jsonl`；
+  同名目录、悬空链接等非普通文件不遮挡另一种格式。
+  两种文件格式共用逻辑路径，游标按解码字节计算。历史压缩文件由普通扫描自动导入，
+  中断后从已提交的文件继续。解码窗口上限为 64 MiB，单文件解码总量上限为 4 GiB。
+  有损坏或读取失败的源时，其他源继续提交，原有事实和检查点会保留，watch 继续运行。
+  `scan`、`session scan` 和 `usage scan` 在 text 与 JSON 中报告 partial，并逐个列出源的
+  类别、相对用户目录的逻辑路径和原因。`doctor` 与桌面健康页按类别和原因合并计数。
+- 压缩文件内容无效、截断、为空或超出解码上限时，扫描会记住这一文件代际，等文件、解码器或
+  上限变化后再解码。打开、读取和权限错误不记住，每次扫描都重试。`usage rebuild` 与
+  `session rebuild` 会重新读取全部源。失败记录损坏时忽略并重建。
+- Codex 源的 `.jsonl` 与 `.jsonl.zst` 都不存在时才判定源已移除，Claude 源只看 `.jsonl`。
+  父级不是目录的路径视为不存在，文件名处是目录时也没有源。根目录本身可以是符号链接，路径沿用原拼写；
+  根或其上级链接悬空或成环时按无法列出的目录处理。源文件自身是这种链接，或已入库的源位于根以下的
+  这种目录链接之下时，按不可读源报告；已入库的源取自用量与会话两个索引，其中一个打不开时使用另一个。名称或其上最近的现存目录是这种链接时，源不判定为移除。
+  目录无法列出时，其下同会话的源在恢复后重新读取以完成归位，其他会话不受影响。无法列出的目录按
+  不可读源报告，其下的源不判定为移除。压缩文件的末尾残行不入库，也不影响该文件的完整覆盖状态。
+- `watch` 在需要重试时输出 `scan_pending`（`reason=source_unreadable`）。只剩已记住的不可读源时，
+  输出带相同 reason 的 `scan_completed`，并等待源文件变化后再扫描。已入库的源被这种目录链接遮住或恢复
+  也算变化。`scan_pending` 之后的下一次轮询，以及启动时仍有待重试记录的 `watch`，都会扫描。
 - Inventory 明确输出 `added`、`appended`、`mutated` 和 `removed` paths；scanner 只读取
   这些 changed paths。Standalone scan 处理与 checkpoint 必须使用同一次稳定 inventory。
 - Unchanged file 只比较 metadata/checkpoint，不能打开或读取文件内容，也不能写数据库。
-- Append-only file 从持久化 cursor 附近的校验 anchor 开始，只读取必要 overlap 与新增
-  suffix；不能重新读取、hash 或逐行跳过完整历史前缀。
+- 普通 JSONL 的 append-only file 从持久化 cursor 附近的校验 anchor 开始，只读取必要 overlap 与新增
+  suffix。Codex 切换文件格式时会流式校验解码后的旧前缀，仅解析新增完整记录。
 - 如果活跃日志在 inventory 之后继续纯追加，scanner 会验证已读取快照范围和 cursor
   anchor 未变化，提交该稳定前缀，并让后续 scan 从旧 checkpoint 补齐新增 suffix；
   不把正常追加报告为 source mutation。
@@ -720,8 +743,9 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
 - Truncate、replacement、identity change 或 anchor mismatch 只重建受影响 source，不能
   让一个文件的变化触发全部 usage sources 全量重扫。
 - Source reset/replacement 在单个 source transaction 内删除旧 events/run bindings、写入
-  新 events 并重建 session aggregation。Removed source 同样清理 source state、events、
-  run-source metadata 和 session aggregation；失败时不得留下 partial rebuild。
+  新 events 并重建 session aggregation。源文件消失时，用量事件、工具记录、工作信号、
+  运行绑定和会话聚合继续保留。以后发现的副本按稳定键归位，不重复计费。会话搜索仍会移除
+  已无文件支持的正文。
 - Scanner 保留 partial-line、stable event key、source mutation 和 exact run byte-range
   契约。性能优化不能通过跳过必要 mutation detection 获得。
 - `usage rebuild` 是显式全量验证/重建入口；它不再全局先删后扫，而是逐 source 在单个
@@ -808,7 +832,7 @@ Session interactive 内容在最多 120 个 visible cells 的左对齐画布内�
 | `session search <query>` | 搜索 approved visible session text | `query`：搜索文本；`--client`：可选过滤；`--session-scope`；`--page`、`--limit`、`--all` | `query` 必填 | `agentdeck session search "provider timeout" --client codex --page 2` |
 | `session show <session-id>` | 分区显示一个 session；可按需读取安全 activity/tool 元数据或 normalized invocation usage | `--client codex\|claude`、`--activity`、`--tokens`、`--interactive`、`--page`、`--limit`、`--all` | `session-id` 必填；跨 client 冲突时 `--client` 条件必填 | `agentdeck session show 019abc --client codex --tokens --page 2` |
 | `session exclude` | 持久化索引排除规则 | `--kind project\|path\|session\|client`；`--value <value>` | 两个 flags 均必填 | `agentdeck session exclude --kind client --value claude` |
-| `session rebuild` | 重建 purgeable index，不删除源日志 | 无 | 无 | `agentdeck session rebuild` |
+| `session rebuild` | 重建 purgeable index，不删除源日志；不可读源保留已有文档，其余源照常重建并返回 partial warning | 无 | 无 | `agentdeck session rebuild` |
 | `session purge-index` | 删除 sessions.sqlite3，不删除源日志或 core DB | 无 | 无 | `agentdeck session purge-index` |
 
 `session purge-index` 仅清除 session watch checkpoint，不影响 usage/extension checkpoint；
