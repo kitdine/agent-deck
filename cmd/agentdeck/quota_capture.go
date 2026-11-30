@@ -49,11 +49,16 @@ const quotaCaptureStoreTimeout = 200 * time.Millisecond
 // one cycle's capture is the acceptable cost C3 already assumes; the chain
 // having already fully run by that point is unaffected either way.
 func runQuotaCapture(ctx context.Context, opts *commandOptions) error {
+	return runQuotaCaptureWithReader(ctx, opts, quota.ReadStatusLineAccountEvidence)
+}
+
+func runQuotaCaptureWithReader(ctx context.Context, opts *commandOptions, readAccount func(string, string) quota.StatusLineAccountEvidence) error {
 	entry := quota.BeginStatusLineCapture()
 	payload, readErr := io.ReadAll(opts.stdin)
 
 	var priorCommand string
-	if home, homeErr := userHomeDir(); homeErr == nil {
+	home, homeErr := userHomeDir()
+	if homeErr == nil {
 		stateDir, stateErr := opts.stateRoot()
 		if stateErr != nil {
 			stateDir = ""
@@ -71,7 +76,7 @@ func runQuotaCapture(ctx context.Context, opts *commandOptions) error {
 	stamp := entry.BootStamp()
 	captureCtx, cancel := context.WithTimeout(ctx, quotaCaptureStoreTimeout)
 	defer cancel()
-	database, _, err := opts.openStore(captureCtx)
+	database, root, err := opts.openStore(captureCtx)
 	if err != nil {
 		return nil
 	}
@@ -92,6 +97,12 @@ func runQuotaCapture(ctx context.Context, opts *commandOptions) error {
 	// write lock without holding the state lock, so opening the store can
 	// return quickly while the guarded capture transaction contends for the
 	// same busy database (CLA-R1-F3's bound covers persistence, not just open).
-	quota.RecordStatusLinePayload(captureCtx, quota.NewStore(database.DB), payload, entry.ObservedAt, stamp)
+	quota.RecordStatusLinePayload(captureCtx, quota.NewStore(database.DB), payload, entry.ObservedAt, stamp,
+		func() quota.StatusLineAccountEvidence {
+			if homeErr != nil || captureCtx.Err() != nil {
+				return quota.StatusLineAccountEvidence{}
+			}
+			return readAccount(home, root)
+		})
 	return nil
 }

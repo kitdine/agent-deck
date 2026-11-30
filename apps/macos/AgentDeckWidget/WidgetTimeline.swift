@@ -181,8 +181,7 @@ struct QuotaTimelineProvider: AppIntentTimelineProvider {
 		let refresh = WidgetTimelinePolicy.refreshDate(suggestedAt: entry.snapshot?.nextRefreshAt, now: entry.date)
 		let model = WidgetSurfaceModel(entry: entry, now: entry.date)
 		let expiries = Set(model.presentedQuotaClients(family: family)
-			.compactMap { model.quotaLogin($0, family: family)?.expires }
-			.filter { $0 < refresh })
+			.flatMap { [model.quotaLogin($0, family: family)?.expires, model.quotaPlan($0, family: family)?.expires].compactMap { $0 } })
 		let entries = expiries.sorted().map {
 			AgentDeckWidgetEntry(date: $0, outcome: entry.outcome, kind: entry.kind, client: client, period: entry.period)
 		}

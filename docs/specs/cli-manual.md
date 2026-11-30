@@ -1000,9 +1000,38 @@ Text/JSON 的 progress 使用英文 stderr，最多每秒五次：等待当前�
 
 ## Quota
 
-`agentdeck quota` 查看已存的订阅额度。要测量某个用量会话对应的额度变化，
+`agentdeck quota` 查看已存的订阅额度。额度读取与官方渠道门禁允许时，它还读取一次 Claude
+本地配置文件 `.claude.json` 中的非凭据账号与额度缓存字段，在内存中投影，只有确认同账号时
+才与已存窗口合并。它不运行客户端命令，不写数据库，也不读取凭据。文本中每个窗口带自己的观测时间与来源；剩余与总次数都读不到时不输出
+`reset allowance` 行。JSON 的 Claude 部分：
+
+- `source` 与 `windows[].source` 可为 `claude_local_cache`；`identity.source` 与
+  `identity.plan_display.source` 可为 `claude_local_config`。
+- `windows[].key` 可为 `seven_day_model:<slug>`，`label` 为模型显示名。
+- `attribution_confirmed` 可为 true：身份已识别且为当前、至少有一个窗口、每个窗口都有
+  同账号证据。此时 `identity.quota_association` 为 `confirmed`；已识别但条件不足为
+  `unconfirmed`；其余为 null。
+- `claude_max` 与 `default_claude_max_5x` 组合的 `identity.plan_display.name` 为
+  `Claude Max 5x`，`short_name` 为 `Max 5x`；其他安全值按原值显示，不安全的值不显示。
+
+桌面刷新在本地取不到可比对的账号时可用 `claude auth status`；`agentdeck quota` 此时沿用
+已存身份。StatusLine 捕获会核对
+捕获时的账号：与订阅基线明确不符的丢弃，无法比对的保留但不作为同账号证据。
+
+后台 `claude -p /usage` 按缓存年龄调度，配额设置中的读取间隔是它的基础间隔：连续两次没有
+实质变化后加倍，最多 60 分钟。窗口已过重置时间、距上次尝试至少两分钟，且重置晚于该次尝试
+或距今不超过 15 分钟时，可触发补探。手动刷新不受间隔与退避限制，仍受
+门禁与单飞约束。设置了 `CLAUDE_CONFIG_DIR` 或本地文件不可用时，按原来的节拍运行。
+
+JSON 消费者须容忍未知的来源值、窗口键与原因值。
+
+要测量某个用量会话对应的额度变化，
 使用 `quota sample start|finish|cancel --client <codex|claude> --session <id>`。
-每个客户端同时保留一个进行中的测量。开始与结束可发起实时探测，还需启用
+Claude 的 start 与 finish 执行 `/usage`，成功后重读本地文件：有效缓存前进且有可用窗口时取
+结构化端点及其观测时间，否则取文字。普通缓存写入要求与订阅基线同号，文字端点还要求探测前后
+均确认同号；前后两次都读不到本地账号对象时，文字端点沿用旧写入规则。不满足时只保存端点。两端摘要不同判为换号，
+来源混合为 `window_unverified`，缺少摘要按账号未验证处理；按模型窗口只显示观测差值，不给
+金额（`pool_unresolved`）。每个客户端同时保留一个进行中的测量。开始与结束可发起实时探测，还需启用
 额度读取并满足官方渠道门禁。重复开始或结束会返回已有测量。取消只清除匹配的
 进行中测量。
 
@@ -1133,14 +1162,16 @@ provider 切换和配额/提醒设置。
   明确的关闭，继续保留；没有存值时为开启，与此前版本一直进行的文件监听一致）、菜单栏显示值（cost / tokens / icon）、菜单栏范围（全部 client 或
   跟随面板筛选）与开机启动。开机启动控件渲染的是 `SMAppService` 报告的状态，
   而非开关的意图，因此系统拒绝是可见的而不是被默认成功。配额设置另有
-  读取开关、读取间隔、状态行授权、提醒开关、阈值和重置通知六项控件；依赖
+  读取开关、读取间隔（后台探测的基础间隔）、状态行授权、提醒开关、阈值和重置通知六项控件；依赖
   读取或系统通知权限的控件会显示不可用状态，不将关闭或失败解释为零配额。
 - **Widget**：沙箱化的 WidgetKit 扩展，提供 magnitude、composition、trust、
   rhythm、quota 五种 kind，每种三种系统尺寸，共十五种配置。它只通过共享的
   8 MiB bounded reader 读取应用写出的脱敏 App Group 投影；missing、container、
-  unreadable 与 unsupported version 保持 typed local outcome。每次 provider 调用只
-  产生一个实际时间 entry，把下次请求限制在 3–5 分钟；hint 缺失、损坏或读取失败时
-  使用 4 分钟。宿主只 reload 语义变化的 kinds，空 diff 不 reload，未知 baseline
+  unreadable 与 unsupported version 保持 typed local outcome。每次 provider 调用
+  产生一个实际时间 entry，额度 Widget 另为可见登录或套餐的每个已知到期时刻产生 entry，把下次请求限制在 3–5 分钟；hint 缺失、损坏或读取失败时
+  使用 4 分钟。宿主只 reload 语义变化的 kinds，空 diff 通常不 reload；可见登录或套餐的新期限
+  尚未到期，且该客户端没有交付记录，或新期限晚于已交付期限且后者已到期或即将到期时，仍 reload
+  额度 Widget。未知 baseline
   的下一次成功恢复会 all-kind reload 一次。Widget 从不运行 helper、访问数据库、
   探测 host presence 或看到 source path。签名应用与 Widget 声明同一个
   `N2FZ2FNRTU.group.com.kitdine.agentdeck`；自动 build、sandbox、本地化与 render

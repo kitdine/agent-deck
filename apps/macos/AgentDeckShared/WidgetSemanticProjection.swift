@@ -14,6 +14,12 @@ public enum AppGroupWidgetKind: String, CaseIterable, Codable, Hashable, Sendabl
 
 public struct WidgetSemanticProjection: Equatable, Sendable {
 	private let values: [AppGroupWidgetKind: Data]
+	/// Each quota client's sign-in deadline, in snapshot order. It is not shown:
+	/// it only decides when a shown sign-in is withdrawn, and the timeline reads
+	/// it from the file itself. `values` holds a placeholder in its place.
+	private let signInDeadlines: [Date?]
+	/// The deadlines a Widget timeline withdraws something at, by client.
+	let shownSignInDeadlines: [String: Date]
 
 	public init(snapshot: AppGroupDesktopSnapshotV1) throws {
 		let encoder = JSONEncoder()
@@ -26,11 +32,17 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 			throw WidgetSemanticProjectionError.invalidSnapshot
 		}
 
+		let quota = Self.withoutSignInDeadlines(root["subscription"])
+		signInDeadlines = quota.deadlines
+		shownSignInDeadlines = Dictionary(snapshot.subscription.clients.compactMap { client in
+			client.shownSignInDeadline.map { (client.client, $0) }
+		}, uniquingKeysWith: { first, _ in first })
 		var projections = [AppGroupWidgetKind: Data]()
 		for kind in AppGroupWidgetKind.allCases {
 			let object = try Self.semanticObject(
 				kind: kind,
 				root: root,
+				subscription: quota.subscription,
 				usage: usage,
 				presentation: presentation
 			)
@@ -39,13 +51,38 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 		values = projections
 	}
 
-	public func affectedKinds(comparedTo previous: WidgetSemanticProjection) -> Set<AppGroupWidgetKind> {
-		Set(AppGroupWidgetKind.allCases.filter { values[$0] != previous.values[$0] })
+	public func affectedKinds(comparedTo previous: WidgetSemanticProjection, at publicationTime: Date) -> Set<AppGroupWidgetKind> {
+		var kinds = Set(AppGroupWidgetKind.allCases.filter { values[$0] != previous.values[$0] })
+		// A local read renews the deadline on every beat. A later deadline alone
+		// changes nothing on screen unless it brings an expired sign-in back.
+		let sameSignIns = zip(previous.signInDeadlines, signInDeadlines).allSatisfy { old, new in
+			guard let old, let new else { return old == new }
+			return new >= old && (old > publicationTime) == (new > publicationTime)
+		}
+		if !sameSignIns { kinds.insert(.quota) }
+		return kinds
+	}
+
+	private static func withoutSignInDeadlines(_ raw: Any?) -> (subscription: Any, deadlines: [Date?]) {
+		guard var subscription = raw as? [String: Any], var clients = subscription["clients"] as? [[String: Any]] else {
+			return (raw ?? NSNull(), [])
+		}
+		// Anything that is not a timestamp stays in the projection as it is.
+		let deadlines = clients.indices.map { index -> Date? in
+			guard var identity = clients[index]["identity"] as? [String: Any],
+				let deadline = (identity["current_until"] as? String).flatMap(AppGroupQuotaClient.timestamp) else { return nil }
+			identity["current_until"] = "deadline"
+			clients[index]["identity"] = identity
+			return deadline
+		}
+		subscription["clients"] = clients
+		return (subscription, deadlines)
 	}
 
 	private static func semanticObject(
 		kind: AppGroupWidgetKind,
 		root: [String: Any],
+		subscription: Any,
 		usage: [String: Any],
 		presentation: [String: Any]
 	) throws -> [String: Any] {
@@ -54,7 +91,7 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 			"partial": root["partial"] ?? NSNull(),
 		]
 		if kind == .quota {
-			return base.merging(["subscription": root["subscription"] ?? NSNull()]) { _, new in new }
+			return base.merging(["subscription": subscription]) { _, new in new }
 		}
 
 		if kind == .magnitude {

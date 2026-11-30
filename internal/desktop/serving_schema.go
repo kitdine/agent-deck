@@ -11,7 +11,9 @@ import "github.com/kitdine/agent-deck/internal/store"
 // Migration 36 replaces quota storage; the reader reprojects subscription
 // data from the live core. Migration 37 adds rule and request evidence,
 // requiring an older publication to be rebuilt. Migration 38 adds local
-// sampling state and can retain a schema-37 publication.
+// sampling state and can retain a schema-37 publication. Migration 39 adds
+// local quota attribution and scheduling fields; schemas 37 and 38 can still
+// be retained with live subscription reprojection.
 func compatibleServingCoreSchema(stored, current int) bool {
 	if stored <= 0 || current > store.CurrentSchemaVersion {
 		return false
@@ -32,6 +34,8 @@ func compatibleServingCoreSchema(stored, current int) bool {
 		return stored >= 31 && stored <= 35
 	case store.QuotaSessionSamplesSchemaVersion:
 		return stored == store.PricingFactsSchemaVersion
+	case store.ClaudeLocalQuotaSchemaVersion:
+		return stored == store.PricingFactsSchemaVersion || stored == store.QuotaSessionSamplesSchemaVersion
 	}
 	return false
 }

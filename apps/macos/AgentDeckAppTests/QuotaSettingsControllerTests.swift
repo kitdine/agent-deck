@@ -1350,7 +1350,7 @@ final class QuotaAlertNotifierTests: XCTestCase {
 		XCTAssertEqual(thresholdContent.title, t(DesktopCopy.notificationQuotaTitle, "Codex"))
 		XCTAssertEqual(
 			thresholdContent.body,
-			t(DesktopCopy.notificationQuotaThresholdBody, t(DesktopCopy.quotaWindow5h), Int64(80), Int64(75))
+			t(DesktopCopy.notificationQuotaThresholdBody, t(DesktopCopy.quotaWindowHours, Int64(5)), Int64(80), Int64(75))
 		)
 		XCTAssertTrue(thresholdContent.body.contains("80") && thresholdContent.body.contains("75"))
 
@@ -1359,8 +1359,14 @@ final class QuotaAlertNotifierTests: XCTestCase {
 		// Codex PR #5 second review, P2: a vendor label alone cannot
 		// distinguish this limit's 5-hour and 7-day windows, so the span is
 		// always appended.
-		let resetWindowName = "Opus · " + t(DesktopCopy.quotaWindow7d)
+		let resetWindowName = "Opus · " + t(DesktopCopy.quotaWindowDays, Int64(7))
 		XCTAssertEqual(resetContent.body, t(DesktopCopy.notificationQuotaResetBody, resetWindowName, Int64(3)))
+
+		for (minutes, span) in [(1440, t(DesktopCopy.quotaWindowDays, Int64(1))), (43200, t(DesktopCopy.quotaWindowDays, Int64(30))),
+			(720, t(DesktopCopy.quotaWindowHours, Int64(12))), (90, t(DesktopCopy.quotaWindowHours, Int64(2)))] {
+			let notice = QuotaAlertContent(DesktopQuotaAlertV1(id: "qa1.s", kind: .reset, client: "codex", label: "Opus", windowMinutes: minutes, usedPercent: 1))
+			XCTAssertEqual(notice.body, t(DesktopCopy.notificationQuotaResetBody, "Opus · " + span, Int64(1)))
+		}
 
 		let unnamed = QuotaAlertContent(DesktopQuotaAlertV1(id: "qa1.x", kind: .reset, client: "codex", usedPercent: 1))
 		XCTAssertTrue(unnamed.body.contains(t(DesktopCopy.notificationQuotaWindowFallback)))

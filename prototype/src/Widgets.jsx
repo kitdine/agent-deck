@@ -1,8 +1,11 @@
-import { createContext, useContext, useState } from "react";
+import { createContext, useContext, useLayoutEffect, useRef, useState } from "react";
 import { AUX_WIDGET_STATES, auxiliaryWidgetProjection } from "./auxiliaryWidget.js";
 import { ChartBar, ChartPieSlice, ClockCounterClockwise, Gauge, ShieldCheck, WarningCircle } from "@phosphor-icons/react";
-import { meta, quota, quotaMeta, rhythm, scope } from "./data.js";
+import { meta, quota, quotaMeta, rhythm, scope, specimenQuota, vendorLabel } from "./data.js";
 import { catalogs, formatCost, formatDate, formatHourRangeShort, formatShare, formatTokens, spokenMaskedEmail } from "./i18n.js";
+import { layoutStyle, solveQuotaBlocks, solveQuotaLayout } from "./quotaLayout.js";
+import { identityIsCurrent, identityPillPlan, quotaAssociationConfirmed, quotaSidePlan } from "./quotaPlan.js";
+import { quotaPercent } from "./quotaPercent.js";
 import { StageControls, useStagePrefs } from "./Stage.jsx";
 import { ModelLabel, modelKey } from "./ModelLabel.jsx";
 
@@ -547,6 +550,15 @@ function quotaAgo(observedAt, now) {
   return `${Math.floor(hours / 24)}d`;
 }
 
+// 页脚时间取本尺寸实际显示的窗口里最旧的那次观测：一张卡只有它最陈旧的数字
+// 那么新。窗口不带自己的时刻时沿用端级时刻。
+function oldestDisplayedAt(shown) {
+  const times = shown
+    .flatMap(({ entry, windows }) => windows.map((window) => window.observed_at ?? entry.observed_at))
+    .filter((value) => value != null);
+  return times.length ? Math.min(...times) : null;
+}
+
 function quotaEta(resetsAt, now) {
   const minutes = Math.max(0, Math.floor((resetsAt - now) / 60));
   if (minutes < 60) return `${minutes}m`;
@@ -561,7 +573,7 @@ function quotaEta(resetsAt, now) {
 // 读者无法分辨 62% 是账号主限额还是某个模型的限额。
 function widgetWindowLabel(window, dict) {
   const span = dict.quota.windowMins(window.window_minutes);
-  return window.label ? `${window.label} · ${span}` : span;
+  return window.label ? `${vendorLabel(window, dict)} · ${span}` : span;
 }
 
 // 归属说明必须是看得见的一行，不能只塞进 title 或辅助名称：需求 11 要的是
@@ -572,35 +584,140 @@ function QuotaAttribution({ entry, lang }) {
   return <small className="w-attribution">{catalogs[lang].quota.attributionShort}</small>;
 }
 
-function widgetQuotaPlanLabel(entry) {
-  if (entry.client === "claude") return null;
-  return entry.plan_display === undefined ? entry.plan ?? null : entry.plan_display?.short_name ?? null;
+// large 端块标题上的套餐，两端同一规则（quotaPlan.js）：额度侧有套餐显示它的短名；没有时，
+// 只有身份当前且关联已确认、身份侧是单个值时显示身份侧短名。small 与 medium 不显示套餐。
+// 套餐按可用宽度省略，不参与版式求解，所以从不挤压窗口、读数与页脚。
+function widgetQuotaPlanLabel(entry, now) {
+  if (quotaSidePlan(entry) === "plan") return entry.plan_display === undefined ? entry.plan : entry.plan_display.short_name;
+  return identityPillPlan(entry, now)?.short_name ?? null;
 }
 
-function QuotaClientBlock({ entry, size, lang, now, windows }) {
+// large 端块底部的当前登录行：显示条件与关联后缀只在这里判定，版式与渲染共用。
+function quotaLogin(entry, now) {
+  const email = identityIsCurrent(entry.identity, now) && entry.identity.email_masked ? entry.identity.email_masked : null;
+  // Codex 缺值按未确认处理；Claude 只在载荷明确给出 unconfirmed 时加后缀。
+  const unconfirmed =
+    !!email &&
+    (entry.client === "codex"
+      ? !quotaAssociationConfirmed(entry, now)
+      : entry.identity?.quota_association === "unconfirmed" || entry.windows.length === 0);
+  return { email, unconfirmed };
+}
+
+// 版式要知道内容区实际有多大（中英文页眉页脚高度不同）。渲染后量一次，绘制前改好。
+const FALLBACK_BOX = { width: 262, height: { medium: 85, large: 267 }, family: "system-ui" };
+
+function useMeasuredBox() {
+  const ref = useRef(null);
+  const [box, setBox] = useState(null);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    const next = { width: node.clientWidth, height: node.clientHeight, family: getComputedStyle(node).fontFamily };
+    setBox((current) =>
+      current && current.width === next.width && current.height === next.height && current.family === next.family ? current : next,
+    );
+  });
+  return [ref, box];
+}
+
+let measureContext = null;
+const textMeasure = (family) => (text, size, weight) => {
+  measureContext ??= document.createElement("canvas").getContext("2d");
+  measureContext.font = `${weight} ${size}px ${family}`;
+  return measureContext.measureText(text).width;
+};
+
+// 倒计时与百分比用等宽数字，量宽时一律按 0 的宽度算。
+const tabular = (text) => text.replace(/\d/g, "0");
+
+function layoutRows(windows, dict, lang, now) {
+  return windows.map((window) => ({
+    window,
+    name: widgetWindowLabel(window, dict),
+    countdown: tabular(quotaEta(window.resets_at, now)),
+    resets: tabular(dict.quota.resetsIn(quotaEta(window.resets_at, now))),
+    percent: tabular(quotaPercent(window.used_percent)),
+  }));
+}
+
+// large：端块上下等分（间距 8），端块内左侧色条 3、左内边距 8、右内边距 6。
+const SPLIT_GAP = 8;
+const BLOCK_SIDES = 3 + 8 + 6;
+const BLOCK_PAD = { dual: 5, solo: 12 };
+const FILL_AIM = { medium: 0.93, dual: 0.96, solo: 0.84 };
+
+// 每个端块的求解输入；字号与条粗由 solveQuotaBlocks 对全部端块一起决定。
+function blockInput(entry, count, area, dict, lang, now) {
+  const solo = count === 1;
+  const pad = solo ? BLOCK_PAD.solo : BLOCK_PAD.dual;
+  const height = solo ? area.height : (area.height - SPLIT_GAP * (count - 1)) / count;
+  const login = quotaLogin(entry, now);
+  return {
+    pad,
+    height: height - 2 * pad,
+    aim: solo ? FILL_AIM.solo : FILL_AIM.dual,
+    width: area.width - BLOCK_SIDES,
+    rows: layoutRows(entry.windows, dict, lang, now),
+    // 套餐名按设计可省略，不参与字号约束；端名与归属短句不可省略。
+    headerParts: [
+      dict.clients[entry.client],
+      ...(entry.attribution_confirmed === false ? [dict.quota.attributionShort] : []),
+    ],
+    loginParts: login.email
+      ? [dict.widgets.quotaSignedIn(login.email), ...(login.unconfirmed ? [`· ${dict.widgets.quotaAssociationUnconfirmed}`] : [])]
+      : null,
+    measure: textMeasure(area.family),
+  };
+}
+
+// 大号百分比只出现在 medium 的单个窗口上，倒计时写成整句（与 small 相同）。
+const isHeadline = (layout) => layout.headline != null;
+const layoutClass = (layout) => (isHeadline(layout) ? "is-headline" : `is-${layout.mode}-line`);
+
+function QuotaRow({ window, layout, dict, lang, now }) {
+  const eta = quotaEta(window.resets_at, now);
+  const label = widgetWindowLabel(window, dict);
+  return (
+    <div className="w-quota-row">
+      <div>
+        <span title={label}>{label}</span>
+        <b>{isHeadline(layout) ? dict.quota.resetsIn(eta) : eta}</b>
+        {/* 数字：正文色，75% 起紫、90% 起告警色 */}
+        <strong className={`quota-digits ${quotaWidgetTone(window.used_percent)}`}>
+          {quotaPercent(window.used_percent)}
+        </strong>
+      </div>
+      <div className="w-track">
+        <i
+          className={`tone-${quotaWidgetTone(window.used_percent)}`}
+          style={{ width: `${window.used_percent}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function QuotaClientBlock({ entry, size, lang, now, windows, layout }) {
   const dict = catalogs[lang];
-  const planLabel = widgetQuotaPlanLabel(entry);
-  const signedInEmail =
-    size === "large" &&
-    entry.identity?.state === "identified" &&
-    entry.identity?.freshness === "current" &&
-    typeof entry.identity?.current_until === "number" &&
-    now < entry.identity.current_until &&
-    entry.identity?.email_masked
-      ? entry.identity.email_masked
-      : null;
-  const showCodexUnconfirmed =
-    !!signedInEmail && entry.client === "codex" && entry.identity?.quota_association !== "confirmed";
+  const planLabel = widgetQuotaPlanLabel(entry, now);
+  const login = size === "large" ? quotaLogin(entry, now) : { email: null, unconfirmed: false };
+  const signedInEmail = login.email;
+  const showAssocUnconfirmed = login.unconfirmed;
   const signedInAriaLabel = signedInEmail
     ? `${dict.widgets.quotaSignedIn(spokenMaskedEmail(signedInEmail, dict))}${
-        showCodexUnconfirmed
+        showAssocUnconfirmed
           ? `${lang === "zh" ? "，" : ", "}${dict.widgets.quotaAssociationUnconfirmed}`
           : ""
       }`
     : null;
 
   return (
-    <section className="w-quota-client" data-client={entry.client}>
+    <section
+      className={`w-quota-client w-fit-group ${layoutClass(layout)}`}
+      style={layoutStyle(layout, layout.pad)}
+      data-client={entry.client}
+    >
       <header>
         <strong>{dict.clients[entry.client]}</strong>
         {planLabel && (
@@ -612,19 +729,7 @@ function QuotaClientBlock({ entry, size, lang, now, windows }) {
       </header>
       <div className="w-quota-client-windows">
         {windows.map((window) => (
-          <div className="w-quota-row" key={`${entry.client}-${window.key}`}>
-            <div>
-              <span title={widgetWindowLabel(window, dict)}>{widgetWindowLabel(window, dict)}</span>
-              <b>{quotaEta(window.resets_at, now)}</b>
-              <strong>{formatShare(window.used_percent, lang)}</strong>
-            </div>
-            <div className="w-track">
-              <i
-                className={`tone-${quotaWidgetTone(window.used_percent)}`}
-                style={{ width: `${window.used_percent}%` }}
-              />
-            </div>
-          </div>
+          <QuotaRow key={`${entry.client}-${window.key}`} window={window} layout={layout} dict={dict} lang={lang} now={now} />
         ))}
       </div>
       {signedInEmail && (
@@ -632,7 +737,7 @@ function QuotaClientBlock({ entry, size, lang, now, windows }) {
           <span className="w-quota-signed-in-text" aria-hidden="true">
             {dict.widgets.quotaSignedIn(signedInEmail)}
           </span>
-          {showCodexUnconfirmed && (
+          {showAssocUnconfirmed && (
             <span className="w-quota-signed-in-assoc" aria-hidden="true">
               {`· ${dict.widgets.quotaAssociationUnconfirmed}`}
             </span>
@@ -674,8 +779,10 @@ function QuotaNoData({ size, lang, scopeText, reason = "never_probed" }) {
 
 function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "codex" }) {
   const dict = catalogs[lang];
-  const payload = quota(quotaVariant);
+  const payload = specimenQuota(quota(quotaVariant), new URLSearchParams(window.location.search));
   const now = quotaMeta.now;
+  const [areaRef, area] = useMeasuredBox();
+  const measured = area ?? { width: FALLBACK_BOX.width, height: FALLBACK_BOX.height[size] ?? FALLBACK_BOX.height.large, family: FALLBACK_BOX.family };
   // “没有时不展示”在结构层执行：没有窗口、门禁不适用、上下文已失效或探测失败的端，
   // 根本不生成 block，不用一张“不可用”卡去占另一个端的空间。
   const entryContextInvalidated = (entry) => entry.quota_context != null;
@@ -702,12 +809,14 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
   if (size === "small" || size === "medium") {
     const entry = available.find((item) => item.client === widgetClient);
     if (!entry) return <QuotaNoData size={size} lang={lang} scopeText="" reason={smallMediumReason} />;
-    const age = dict.quota.observedAt(quotaAgo(entry.observed_at, now));
+    const ageOf = (windows) =>
+      dict.quota.observedAt(quotaAgo(oldestDisplayedAt([{ entry, windows }]) ?? entry.observed_at, now));
 
     if (size === "small") {
       // small 只有一个数字的位置，所以给已用最高的那个窗口——会先挡住工作的
       // 是它，而不是返回顺序里的第一个。
       const window = worstWindow(entry);
+      const age = ageOf([window]);
       return (
         <Frame
           kind="quota"
@@ -720,8 +829,8 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
           <span className="w-eyebrow" title={widgetWindowLabel(window, dict)}>
             {widgetWindowLabel(window, dict)}
           </span>
-          <strong className={`w-headline ${quotaWidgetTone(window.used_percent)}`}>
-            {formatShare(window.used_percent, lang)}
+          <strong className={`w-headline quota-digits ${quotaWidgetTone(window.used_percent)}`}>
+            {quotaPercent(window.used_percent)}
           </strong>
           <div className="w-track">
             <i
@@ -738,6 +847,14 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
     // medium：同一端的全部窗口。官方重置次数不进小组件——小组件回答
     // 「还剩多少额度」，而重置次数是一项需要读状态与到期日才有意义的账户资产，
     // 一个没有展开位置的表面放一个孤零零的计数，只会引出它答不了的问题。
+    const layout = solveQuotaLayout({
+      height: measured.height,
+      aim: FILL_AIM.medium,
+      width: measured.width,
+      rows: layoutRows(entry.windows, dict, lang, now),
+      notice: entry.attribution_confirmed === false,
+      measure: textMeasure(measured.family),
+    });
     return (
       <Frame
         kind="quota"
@@ -745,26 +862,18 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
         lang={lang}
         scopeText={dict.clients[entry.client]}
         Icon={Gauge}
-        footText={age}
+        footText={ageOf(layout.windows)}
       >
-        <div className="w-quota-rows">
-          {entry.windows.map((window) => (
-            <div className="w-quota-row" key={window.key}>
-              <div>
-                <span title={widgetWindowLabel(window, dict)}>{widgetWindowLabel(window, dict)}</span>
-                <b>{quotaEta(window.resets_at, now)}</b>
-                <strong>{formatShare(window.used_percent, lang)}</strong>
-              </div>
-              <div className="w-track">
-                <i
-                  className={`tone-${quotaWidgetTone(window.used_percent)}`}
-                  style={{ width: `${window.used_percent}%` }}
-                />
-              </div>
+        <div className="w-fit-medium" ref={areaRef}>
+          <div className={`w-fit-group ${layoutClass(layout)}`} style={layoutStyle(layout)}>
+            <div className="w-quota-rows">
+              {layout.windows.map((window) => (
+                <QuotaRow key={window.key} window={window} layout={layout} dict={dict} lang={lang} now={now} />
+              ))}
             </div>
-          ))}
+            <QuotaAttribution entry={entry} lang={lang} />
+          </div>
         </div>
-        <QuotaAttribution entry={entry} lang={lang} />
       </Frame>
     );
   }
@@ -775,9 +884,15 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
     return (
       <QuotaNoData size={size} lang={lang} scopeText={dict.widgets.allClients} reason={largeNoDataReason} />
     );
-  const observedAt = available.map((entry) => entry.observed_at).filter((value) => value != null);
-  const age = observedAt.length
-    ? dict.quota.observedAt(quotaAgo(Math.min(...observedAt), now))
+  const inputs = available.map((entry) => blockInput(entry, available.length, measured, dict, lang, now));
+  const blocks = solveQuotaBlocks(inputs).map((layout, index) => ({
+    entry: available[index],
+    layout: { ...layout, pad: inputs[index].pad },
+    windows: layout.windows,
+  }));
+  const observedAt = oldestDisplayedAt(blocks);
+  const age = observedAt != null
+    ? dict.quota.observedAt(quotaAgo(observedAt, now))
     : dict.quota.reasons.never_probed;
   return (
     <Frame
@@ -788,15 +903,16 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
       Icon={Gauge}
       footText={age}
     >
-      <div className="w-quota-split">
-        {available.map((entry) => (
+      <div className="w-quota-split" ref={areaRef}>
+        {blocks.map(({ entry, windows, layout }) => (
           <QuotaClientBlock
             key={entry.client}
             entry={entry}
             size={size}
             lang={lang}
             now={now}
-            windows={entry.windows}
+            windows={windows}
+            layout={layout}
           />
         ))}
       </div>

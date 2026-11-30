@@ -1772,19 +1772,20 @@ func TestStateMigrateTextAndJSONUpgradeSchema12(t *testing.T) {
 		database.Close()
 		t.Fatal(err)
 	}
-	var toolCalls, quotaSamples bool
+	var toolCalls, quotaSamples, accountEvidence bool
 	if err = database.DB.QueryRowContext(ctx, `SELECT
 		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='usage_tool_calls'),
-		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='quota_session_samples')`).Scan(&toolCalls, &quotaSamples); err != nil {
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='quota_session_samples'),
+		EXISTS(SELECT 1 FROM pragma_table_info('quota_windows_v2') WHERE name='account_evidence')`).Scan(&toolCalls, &quotaSamples, &accountEvidence); err != nil {
 		database.Close()
 		t.Fatal(err)
 	}
 	if err = database.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if version != store.CurrentSchemaVersion || !toolCalls || !quotaSamples {
-		t.Fatalf("migrated schema version=%d, want %d, tool calls table=%t, quota samples table=%t",
-			version, store.CurrentSchemaVersion, toolCalls, quotaSamples)
+	if version != store.CurrentSchemaVersion || !toolCalls || !quotaSamples || !accountEvidence {
+		t.Fatalf("migrated schema version=%d, want %d, tool calls table=%t, quota samples table=%t, account evidence column=%t",
+			version, store.CurrentSchemaVersion, toolCalls, quotaSamples, accountEvidence)
 	}
 	var jsonOutput bytes.Buffer
 	if err = run([]string{"--state-dir", state, "--format", "json", "state", "migrate"}, bytes.NewReader(nil), &jsonOutput); err != nil {

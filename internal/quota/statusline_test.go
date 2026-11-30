@@ -167,7 +167,7 @@ func TestChainStatusLinePriorFailureDoesNotAffectSubsequentCapture(t *testing.T)
 	var stdout bytes.Buffer
 
 	ChainStatusLine(ctx, "exit 1", []byte(statusLineSample), &stdout)
-	RecordStatusLinePayload(ctx, store, []byte(statusLineSample), observedAt, nil)
+	RecordStatusLinePayload(ctx, store, []byte(statusLineSample), observedAt, nil, nil)
 
 	windows, err := store.Windows(ctx, ClientClaude)
 	if err != nil {
@@ -184,7 +184,7 @@ func TestRecordStatusLinePayloadFailureDoesNotAffectAlreadyCompletedChain(t *tes
 	var stdout bytes.Buffer
 
 	ChainStatusLine(ctx, "cat", []byte("not valid json"), &stdout)
-	RecordStatusLinePayload(ctx, store, []byte("not valid json"), time.Now(), nil)
+	RecordStatusLinePayload(ctx, store, []byte("not valid json"), time.Now(), nil, nil)
 
 	if stdout.String() != "not valid json" {
 		t.Fatalf("stdout = %q, want the prior command's output despite the capture payload being malformed", stdout.String())
@@ -202,7 +202,7 @@ func TestRecordStatusLinePayloadNilStoreIsANoop(t *testing.T) {
 	// Must not panic; persistence being unavailable is swallowed (C3
 	// property 3 applies here too, since this only ever runs after the
 	// chain has already completed).
-	RecordStatusLinePayload(context.Background(), nil, []byte(statusLineSample), time.Now(), nil)
+	RecordStatusLinePayload(context.Background(), nil, []byte(statusLineSample), time.Now(), nil, nil)
 }
 
 func TestChainThenRecordPersistsThroughStore(t *testing.T) {
@@ -212,7 +212,7 @@ func TestChainThenRecordPersistsThroughStore(t *testing.T) {
 	var stdout bytes.Buffer
 
 	ChainStatusLine(ctx, "", []byte(statusLineSample), &stdout)
-	RecordStatusLinePayload(ctx, store, []byte(statusLineSample), observedAt, nil)
+	RecordStatusLinePayload(ctx, store, []byte(statusLineSample), observedAt, nil, nil)
 
 	windows, err := store.Windows(ctx, ClientClaude)
 	if err != nil {
@@ -254,7 +254,7 @@ func TestRecordStatusLinePayloadGuardMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			RecordStatusLinePayload(context.Background(), s, []byte(statusLineSample), time.Now(), tc.stamp)
+			RecordStatusLinePayload(context.Background(), s, []byte(statusLineSample), time.Now(), tc.stamp, nil)
 			var rows, bound int
 			if err := db.QueryRow(`SELECT count(*),count(CASE WHEN context_generation=? THEN 1 END) FROM quota_windows_v2`, gen).Scan(&rows, &bound); err != nil || rows != tc.want || bound != rows {
 				t.Fatal(rows, bound, err)
@@ -276,7 +276,7 @@ func TestRecordStatusLinePayloadContendedWriter(t *testing.T) {
 	}
 	defer conn.ExecContext(ctx, "ROLLBACK")
 	start := time.Now()
-	RecordStatusLinePayload(ctx, s, []byte(statusLineSample), start, nil)
+	RecordStatusLinePayload(ctx, s, []byte(statusLineSample), start, nil, nil)
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("capture used ordinary SQLite busy timeout: %s", elapsed)
 	}

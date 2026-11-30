@@ -5,14 +5,29 @@ import Foundation
 // have no storage for installation stamps, organization, or identity diagnostics.
 public struct AppGroupSubscriptionV1: Codable, Equatable, Sendable {
 	let available, reading: Bool
-	let clients: [AppGroupQuotaClient]
+	private(set) var clients: [AppGroupQuotaClient]
 
 	static let unavailable = Self(DesktopSubscriptionSnapshotV1.unavailable)
 
-	init(_ source: DesktopSubscriptionSnapshotV1) {
+	init(_ source: DesktopSubscriptionSnapshotV1, publicationTime: Date = Date()) {
 		available = source.available
 		reading = source.reading
-		clients = source.clients.map(AppGroupQuotaClient.init)
+		clients = source.clients.map { AppGroupQuotaClient($0, publicationTime: publicationTime) }
+		removeUnreadIdentityPlans()
+	}
+
+	/// With quota reading off no Widget names a plan.
+	private mutating func removeUnreadIdentityPlans() {
+		guard !reading else { return }
+		for index in clients.indices {
+			clients[index].removeIdentityPlan()
+		}
+	}
+
+	mutating func removeExpiredIdentityPlans(at publicationTime: Date) {
+		for index in clients.indices {
+			clients[index].removeExpiredIdentityPlan(at: publicationTime)
+		}
 	}
 	enum CodingKeys: CodingKey { case available, reading, clients }
 	public init(from decoder: Decoder) throws {
@@ -20,6 +35,7 @@ public struct AppGroupSubscriptionV1: Codable, Equatable, Sendable {
 		available = try c.decode(Bool.self, forKey: .available)
 		reading = try c.decodeIfPresent(Bool.self, forKey: .reading) ?? true
 		clients = try c.decode([AppGroupQuotaClient].self, forKey: .clients)
+		removeUnreadIdentityPlans()
 	}
 }
 
@@ -40,7 +56,7 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 	let failure: DesktopQuotaReasonV1?
 	let planDisplay: WireField<Plan>
 	let quotaContext: WireField<Context>
-	let identity: WireField<Identity>
+	private(set) var identity: WireField<Identity>
 
 	struct Plan: Codable, Equatable, Sendable {
 		let state: DesktopPlanDisplayV1.State
@@ -55,12 +71,16 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 		let freshness: DesktopQuotaIdentityV1.Freshness
 		let currentUntil, emailMasked: WireField<String>
 		let quotaAssociation: WireField<DesktopQuotaIdentityV1.Association>
+		/// The signed-in plan, kept only where a Widget may show it: a single
+		/// displayable value of a confirmed, current sign-in whose quota has a window.
+		/// Older Widgets ignore it.
+		var plan: WireField<Plan> = .absent
 		enum CodingKeys: String, CodingKey {
 			case state, freshness, currentUntil = "current_until", emailMasked = "email_masked"
-			case quotaAssociation = "quota_association"
+			case quotaAssociation = "quota_association", plan = "plan_display"
 		}
 
-		func safeForStorage(client: String) -> Self {
+		func safeForStorage() -> Self {
 			var email = emailMasked
 			if let value = email.value {
 				// Reject a full address mistakenly supplied in email_masked. Never
@@ -72,16 +92,16 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 					(local == "***" || local.dropFirst() == "***" || local.dropFirst().dropLast() == "***")
 				if state != .identified || freshness != .current || !valid { email = .null }
 			}
-			let association: WireField<DesktopQuotaIdentityV1.Association>
-			if client != "codex" { association = .absent }
-			else if quotaAssociation.value == .unrecognized { association = .null }
-			else { association = quotaAssociation }
+			// claude-local-quota A13: Claude's quota_association is tri-state
+			// like Codex's, so it is stored and read for both clients.
+			let association: WireField<DesktopQuotaIdentityV1.Association> =
+				quotaAssociation.value == .unrecognized ? .null : quotaAssociation
 			return Self(state: state, freshness: freshness, currentUntil: currentUntil,
-				emailMasked: email, quotaAssociation: association)
+				emailMasked: email, quotaAssociation: association, plan: plan)
 		}
 	}
 
-	init(_ source: DesktopSubscriptionClientV1) {
+	init(_ source: DesktopSubscriptionClientV1, publicationTime: Date) {
 		client = source.client
 		applicable = source.applicable
 		applicableReason = source.applicableReason
@@ -99,10 +119,54 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 		failure = source.failure
 		planDisplay = source.planDisplay.project { Plan(state: $0.state, shortName: $0.shortName) }
 		quotaContext = source.quotaContext.project { Context(reason: $0.reason) }
+		// Neither an unsafe quota plan nor two raw values survive into the stored form.
+		let unsafe = source.planDisplay.value?.reason.value == .unsafeValue
 		identity = source.identity.project {
 			Identity(state: $0.state, freshness: $0.freshness, currentUntil: $0.currentUntil,
-				emailMasked: $0.emailMasked, quotaAssociation: $0.quotaAssociation).safeForStorage(client: source.client)
+				emailMasked: $0.emailMasked, quotaAssociation: $0.quotaAssociation, plan: unsafe ? .absent : Self.singlePlan($0.planDisplay))
+				.safeForStorage()
 		}
+		removeIneligibleIdentityPlan()
+		removeExpiredIdentityPlan(at: publicationTime)
+	}
+
+	/// The sign-in's plan where it may stand in for the quota side's, for the
+	/// writer, the reader and the Widget alike: one displayable value of a
+	/// confirmed, current sign-in, beside undiscarded quota windows that are read
+	/// and have no plan of their own. Its deadline is checked apart, against each clock.
+	var eligibleIdentityPlan: Plan? {
+		guard applicable, failure != .probeDisabled, quotaContext.value == nil, !windows.isEmpty, Self.allowsIdentityPlan(planDisplay, legacy: plan),
+			let identity = identity.value, identity.state == .identified, identity.freshness == .current,
+			identity.quotaAssociation.value == .confirmed, let plan = identity.plan.value,
+			plan.state == .known || plan.state == .rawOnly, plan.shortName.value?.isEmpty == false
+		else { return nil }
+		return plan
+	}
+
+	/// The deadline a Widget withdraws the shown sign-in or its plan at.
+	var shownSignInDeadline: Date? {
+		guard applicable, failure != .probeDisabled, quotaContext.value == nil, !windows.isEmpty,
+			let identity = identity.value, identity.state == .identified, identity.freshness == .current,
+			identity.emailMasked.value != nil || eligibleIdentityPlan != nil
+		else { return nil }
+		return identity.currentUntil.value.flatMap(Self.timestamp)
+	}
+
+	private mutating func removeIneligibleIdentityPlan() {
+		if eligibleIdentityPlan == nil { removeIdentityPlan() }
+	}
+
+	mutating func removeIdentityPlan() {
+		guard var value = identity.value, value.plan != .absent else { return }
+		value.plan = .absent
+		identity = .value(value)
+	}
+
+	mutating func removeExpiredIdentityPlan(at publicationTime: Date) {
+		guard var value = identity.value, value.plan.value != nil else { return }
+		if let until = value.currentUntil.value.flatMap(Self.timestamp), publicationTime < until { return }
+		value.plan = .absent
+		identity = .value(value)
 	}
 
 	enum CodingKeys: String, CodingKey {
@@ -111,6 +175,25 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 		case planReason = "plan_reason", tightestWindowKey = "tightest_window_key", resetAllowance = "reset_allowance"
 		case resetAllowanceReason = "reset_allowance_reason", observedResetAt = "observed_reset_at"
 		case planDisplay = "plan_display", quotaContext = "quota_context"
+	}
+
+	// A conflict still belongs to the quota side and prevents fallback.
+	private static func allowsIdentityPlan(_ quotaPlan: WireField<Plan>, legacy: String?) -> Bool {
+		switch quotaPlan {
+		case .absent: legacy == nil
+		case .null: true
+		case let .value(plan): plan.state == .missing
+		}
+	}
+
+	/// A plan shown as one value: not missing, not a disagreement, not two raw
+	/// values that must be read together.
+	private static func singlePlan(_ field: WireField<DesktopPlanDisplayV1>) -> WireField<Plan> {
+		guard let plan = field.value, plan.state == .known || plan.state == .rawOnly,
+			let short = plan.shortName.value, !short.isEmpty,
+			!(plan.source == .claudeLocalConfig && plan.state == .rawOnly && plan.raw.count > 1)
+		else { return .absent }
+		return .value(Plan(state: plan.state, shortName: plan.shortName))
 	}
 
 	static func timestamp(_ raw: String) -> Date? {
@@ -152,7 +235,8 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 		failure = try c.decodeIfPresent(DesktopQuotaReasonV1.self, forKey: .failure)
 		planDisplay = try c.decode(WireField<Plan>.self, forKey: .planDisplay)
 		quotaContext = try c.decode(WireField<Context>.self, forKey: .quotaContext)
-		identity = try c.decode(WireField<Identity>.self, forKey: .identity).project { $0.safeForStorage(client: name) }
+		identity = try c.decode(WireField<Identity>.self, forKey: .identity).project { $0.safeForStorage() }
+		removeIneligibleIdentityPlan()
 	}
 }
 

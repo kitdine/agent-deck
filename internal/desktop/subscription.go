@@ -106,7 +106,7 @@ func unavailableSubscription() SubscriptionSnapshot {
 func ReadingOffSubscription() SubscriptionSnapshot {
 	clients := make([]SubscriptionClient, 0, 2)
 	for _, client := range []quota.Client{quota.ClientCodex, quota.ClientClaude} {
-		entry, _ := subscriptionClient(context.Background(), nil, nil, client, false, quota.ReasonProbeDisabled, 0, time.Time{})
+		entry, _ := subscriptionClient(context.Background(), nil, nil, client, false, quota.ReasonProbeDisabled, 0, time.Time{}, nil)
 		clients = append(clients, entry)
 	}
 	return SubscriptionSnapshot{Available: true, Reading: false, Clients: clients}
@@ -126,6 +126,18 @@ func (s Service) loadSubscription(ctx context.Context, core *store.Store, _ time
 // read-only: it reads the quota settings, the provider gate's inputs, and the
 // stored quota state, and writes nothing.
 func (s Service) BuildSubscription(ctx context.Context, core *store.Store, now time.Time) (SubscriptionSnapshot, error) {
+	return s.buildSubscription(ctx, core, now, nil)
+}
+
+// BuildQuotaCommandSubscription uses the stored projection with a gated,
+// read-only Claude local overlay for the quota command.
+func (s Service) BuildQuotaCommandSubscription(ctx context.Context, core *store.Store, readLocal func(context.Context, *quota.SnapshotReader, []quota.Window) (*quota.ClaudeLocalProjection, error)) (SubscriptionSnapshot, error) {
+	return s.buildSubscription(ctx, core, time.Time{}, readLocal)
+}
+
+type claudeLocalReader func(context.Context, *quota.SnapshotReader, []quota.Window) (*quota.ClaudeLocalProjection, error)
+
+func (s Service) buildSubscription(ctx context.Context, core *store.Store, now time.Time, readLocal claudeLocalReader) (SubscriptionSnapshot, error) {
 	tx, err := core.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return unavailableSubscription(), err
@@ -162,7 +174,11 @@ func (s Service) BuildSubscription(ctx context.Context, core *store.Store, now t
 		if err != nil {
 			return unavailableSubscription(), err
 		}
-		entry, err := subscriptionClient(ctx, reader, tx, client, allowed, reason, settings.ProbeInterval, now)
+		var local claudeLocalReader
+		if client == quota.ClientClaude {
+			local = readLocal
+		}
+		entry, err := subscriptionClient(ctx, reader, tx, client, allowed, reason, settings.ProbeInterval, now, local)
 		if err != nil {
 			return unavailableSubscription(), err
 		}
@@ -177,7 +193,7 @@ func (s Service) BuildSubscription(ctx context.Context, core *store.Store, now t
 // applicable. A parse failure after the last success presents no figure
 // (requirements.md clause 6); a probe failure keeps the last figure with its
 // real age (C9).
-func subscriptionClient(ctx context.Context, qs *quota.SnapshotReader, tx *sql.Tx, client quota.Client, allowed bool, gateReason quota.Reason, interval time.Duration, now time.Time) (SubscriptionClient, error) {
+func subscriptionClient(ctx context.Context, qs *quota.SnapshotReader, tx *sql.Tx, client quota.Client, allowed bool, gateReason quota.Reason, interval time.Duration, now time.Time, readLocal claudeLocalReader) (SubscriptionClient, error) {
 	out := SubscriptionClient{
 		Client:               string(client),
 		Applicable:           true,
@@ -212,37 +228,51 @@ func subscriptionClient(ctx context.Context, qs *quota.SnapshotReader, tx *sql.T
 		return SubscriptionClient{}, err
 	}
 	usage, hasRecord, err := qs.Usage(ctx, client)
-	rec := usage.Envelope
 	if err != nil {
 		return SubscriptionClient{}, err
 	}
 	if err := projectSubscriptionFacts(ctx, &out, qs, tx, client, usage, now, interval); err != nil {
 		return SubscriptionClient{}, err
 	}
-	windowSource, windowObservedAt := newestWindowSource(windows)
-	source, observedAt := windowSource, windowObservedAt
-	if hasRecord && rec.ObservedAt.After(observedAt) {
+	if readLocal != nil {
+		local, err := readLocal(ctx, qs, windows)
+		if err != nil {
+			return SubscriptionClient{}, err
+		}
+		if local != nil {
+			windows = local.Windows
+			out.Identity = localSubscriptionIdentity(local.Display, local.ReadAt, interval)
+			now = local.ReadAt
+			switch {
+			case local.ChangedAccount || (!local.SameAccount && out.QuotaContext != nil):
+				usage, hasRecord = quota.UsageRecord{}, false
+				out.QuotaContext = nil
+				if len(windows) == 0 {
+					return out, nil
+				}
+			case local.SameAccount:
+				if local.HasFileWindows && usage.Claude.Gate == quota.CaptureBlocked {
+					out.QuotaContext = nil
+				}
+			default:
+				// No comparable baseline: retain failure information, but
+				// never fall back to the stored success as an observation.
+				usage.Envelope.ObservedAt = time.Time{}
+			}
+		}
+	}
+	if out.QuotaContext != nil && len(windows) == 0 {
+		return out, nil
+	}
+	rec := usage.Envelope
+	source, observedAt := newestWindowSource(windows)
+	if (client == quota.ClientCodex || len(windows) == 0) && hasRecord && rec.ObservedAt.After(observedAt) {
 		source, observedAt = rec.Source, rec.ObservedAt
 	}
-	// PutEnvelope clears Failure only on a genuine success, so Failure != ""
-	// alone proves the envelope's own route (Codex app-server, or Claude
-	// prose) failed more recently than its own ObservedAt — including for a
-	// manual failure, which deliberately leaves FailureAt untouched
-	// (GS-R3-F1) and so cannot be compared against observedAt the way a
-	// background failure's FailureAt can (WC-R1-F1). The one route that
-	// bypasses the envelope entirely is Claude's status-line: a status-line
-	// window newer than the envelope's own ObservedAt is a success the
-	// envelope never recorded, and it supersedes a stale prose failure.
-	//
-	// Codex PR #5 seventh review, P2: this must compare against
-	// FailureObservedAt, the failed attempt's own instant, not ObservedAt
-	// (the envelope's last *success*, which PutEnvelopeFailure leaves
-	// untouched). A status-line reading newer than the old success but
-	// older than a later prose failure was wrongly read as superseding that
-	// failure, hiding it even though the failure is the freshest thing that
-	// happened.
-	supersededByStatusLine := windowSource == quota.SourceClaudeStatusLine && usage.FailureOrderKnown && windowObservedAt.After(rec.FailureObservedAt)
-	failed := hasRecord && rec.Failure != "" && !supersededByStatusLine
+	// A passive cache read and StatusLine can coexist with a /usage failure.
+	// Compare with the actual failed attempt, including manual attempts.
+	failed := hasRecord && rec.Failure != "" &&
+		!(client == quota.ClientClaude && usage.ClaudeFailureSuperseded(windows))
 	if failed && client == quota.ClientClaude && rec.Failure == quota.ReasonParseFailed {
 		switch usage.Detail {
 		case quota.DetailMissingLine, quota.DetailShapeInvalid, quota.DetailTimezoneUnresolved:
@@ -302,6 +332,9 @@ func subscriptionClient(ctx context.Context, qs *quota.SnapshotReader, tx *sql.T
 	}
 	out.ObservedResetAt = timeText(observedResetAt)
 
+	if client == quota.ClientClaude {
+		projectClaudeAttribution(&out, windows)
+	}
 	if client == quota.ClientCodex {
 		if !hasRecord || rec.ObservedAt.IsZero() {
 			absent(quota.ReasonNotReported)
@@ -390,6 +423,8 @@ func sourceText(source quota.Source) *string {
 		name = "claude_statusline"
 	case quota.SourceClaudeProse:
 		name = "claude_usage_prose"
+	case quota.SourceClaudeLocalCache:
+		name = "claude_local_cache"
 	default:
 		return nil
 	}

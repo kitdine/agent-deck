@@ -24,7 +24,15 @@ func newLocalQuotaSampleCommand(opts *commandOptions) *cobra.Command {
 			return quota.SampleResult{}, err
 		}
 		defer core.Close()
-		service := quotaRefreshService(stateRoot, "")
+		// Only a Claude endpoint reads the home, and only for an optional
+		// cache: without one, sampling keeps to the /usage text.
+		var home string
+		if client == quota.ClientClaude && action != quota.SampleCancel {
+			if dir, err := userHomeDir(); err == nil {
+				home = dir
+			}
+		}
+		service := quotaRefreshService(stateRoot, home)
 		result, err := service.SampleQuota(ctx, core, quotaSampleLockTimeout, action, client, sessionID)
 		if err != nil || action != quota.SampleFinish {
 			return result, err

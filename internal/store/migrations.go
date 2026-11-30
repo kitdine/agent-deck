@@ -344,6 +344,13 @@ var migrations = []migration{
 		)`,
 	}, apply: initializePricingFacts},
 	{version: QuotaSessionSamplesSchemaVersion, apply: applyQuotaSessionSamples},
+	{version: ClaudeLocalQuotaSchemaVersion, statements: []string{
+		`ALTER TABLE quota_windows_v2 ADD COLUMN account_evidence INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE quota_envelopes_v2 ADD COLUMN usage_attempted_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE quota_envelopes_v2 ADD COLUMN usage_unchanged_runs INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE quota_envelopes_v2 ADD COLUMN usage_interval_seconds INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE quota_identities ADD COLUMN identity_source TEXT NOT NULL DEFAULT ''`,
+	}},
 }
 
 const createQuotaAlertNotices = `CREATE TABLE quota_alert_notices (

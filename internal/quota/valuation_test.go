@@ -555,3 +555,553 @@ func TestEvaluateValuationWireDistinguishesZeroFromAbsent(t *testing.T) {
 		t.Fatalf("unexpected unknown-observation wire %s", encoded)
 	}
 }
+
+// claudeValuationFixture is the $6, 40→44 measurement on both shared windows.
+func claudeValuationFixture(before, after Source, beforeDigest, afterDigest string) ValuationInput {
+	input := valuationFixture()
+	input.Client, input.Calls[0].Client, input.Calls[0].Pool = ClientClaude, ClientClaude, "claude"
+	input.Before.Source, input.After.Source = before, after
+	input.Before.AccountDigest, input.After.AccountDigest = beforeDigest, afterDigest
+	for _, endpoint := range []*ValuationEndpoint{input.Before, input.After} {
+		if endpoint.Source == SourceClaudeLocalCache {
+			endpoint.ObservedAt = endpoint.ProbeStartedAt.Add(30 * time.Second)
+		}
+		window := &endpoint.Windows[0]
+		window.WindowKey, window.Slot, window.Pool, window.Source = ClaudeWindowFiveHour, ClaudeWindowFiveHour, "claude", endpoint.Source
+		weekly := *window
+		weekly.WindowKey, weekly.Slot, weekly.WindowMinutes = ClaudeWindowSevenDay, ClaudeWindowSevenDay, 10080
+		weekly.ResetsAt = weekly.ResetsAt.Add(72 * time.Hour)
+		endpoint.Windows = append(endpoint.Windows, weekly)
+	}
+	return input
+}
+
+func addClaudeModelWindow(input *ValuationInput, before, after float64) {
+	for i, endpoint := range []*ValuationEndpoint{input.Before, input.After} {
+		window := endpoint.Windows[1]
+		window.WindowKey, window.Slot, window.Pool = "seven_day_model:fable", "seven_day_model:fable", "claude:fable"
+		window.UsedPercent = []float64{before, after}[i]
+		endpoint.Windows = append(endpoint.Windows, window)
+	}
+}
+
+func TestEvaluateValuationClaudeEndpointCombinations(t *testing.T) {
+	const local, prose = SourceClaudeLocalCache, SourceClaudeProse
+	common := []ValuationAssumption{AssumeAllChangeFromSelectedUsage, AssumeReportedUsageSettled, AssumeReportedPrecisionUnknown}
+	for _, tc := range []struct {
+		name                      string
+		before, after             Source
+		beforeDigest, afterDigest string
+		reason                    ValuationReason
+		account                   ValuationAssumption
+	}{
+		{name: "structured same account", before: local, after: local, beforeDigest: "a", afterDigest: "a", account: AssumeSessionUsesSampledAccount},
+		{name: "structured different account", before: local, after: local, beforeDigest: "a", afterDigest: "b", reason: ValuationAccountChanged},
+		{name: "text", before: prose, after: prose, account: AssumeAccountUnverified},
+		{name: "structured then text", before: local, after: prose, beforeDigest: "a", reason: ValuationWindowUnverified},
+		{name: "text then structured", before: prose, after: local, afterDigest: "a", reason: ValuationWindowUnverified},
+		{name: "structured without start digest", before: local, after: local, afterDigest: "a", account: AssumeAccountUnverified},
+		{name: "structured without finish digest", before: local, after: local, beforeDigest: "a", account: AssumeAccountUnverified},
+		{name: "structured without digests", before: local, after: local, account: AssumeAccountUnverified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := EvaluateValuation(claudeValuationFixture(tc.before, tc.after, tc.beforeDigest, tc.afterDigest)).Windows
+			if len(rows) != 2 {
+				t.Fatalf("windows = %+v", rows)
+			}
+			for _, row := range rows {
+				if row.Reason != tc.reason {
+					t.Fatalf("row = %+v, want reason %q", row, tc.reason)
+				}
+				if tc.reason != "" {
+					if row.Estimate != nil || row.ObservedDeltaPP != nil || len(row.Assumptions) != 0 {
+						t.Fatalf("blocked row = %+v", row)
+					}
+					continue
+				}
+				assertObservedDelta(t, row, 4)
+				if row.Estimate == nil || *row.Estimate != (WindowEstimate{Currency: "USD", Amount: "150.000000000", BasisAmount: "6.000000000"}) ||
+					!reflect.DeepEqual(row.Assumptions, append([]ValuationAssumption{tc.account}, common...)) {
+					t.Fatalf("valued row = %+v, %+v", row, row.Estimate)
+				}
+			}
+		})
+	}
+}
+
+func TestEvaluateValuationRejectsUnsupportedStructuredSource(t *testing.T) {
+	input := valuationFixture()
+	for _, endpoint := range []*ValuationEndpoint{input.Before, input.After} {
+		endpoint.Source, endpoint.Windows[0].Source = SourceClaudeLocalCache, SourceClaudeLocalCache
+		endpoint.ObservedAt = endpoint.ProbeStartedAt.Add(30 * time.Second)
+	}
+	if result := EvaluateValuation(input); result.Period == nil {
+		t.Fatal("fixture has no ordered interval")
+	}
+	if row := valuationRow(t, input); row.Reason != ValuationWindowUnverified || row.Estimate != nil {
+		t.Fatalf("Codex accepted a Claude cache endpoint: %+v", row)
+	}
+}
+
+func TestEvaluateValuationModelWindowKeepsSharedRows(t *testing.T) {
+	for _, source := range []Source{SourceClaudeLocalCache, SourceClaudeProse} {
+		for _, callPool := range []string{"claude", ""} {
+			input := claudeValuationFixture(source, source, "a", "a")
+			input.Calls[0].Pool = callPool
+			want := EvaluateValuation(input).Windows
+			if want[0].Estimate == nil {
+				t.Fatalf("shared fixture = %+v", want)
+			}
+			addClaudeModelWindow(&input, 10, 13)
+			got := EvaluateValuation(input).Windows
+			if len(got) != 3 || !reflect.DeepEqual(got[:2], want) {
+				t.Fatalf("%s call pool %q: model window changed shared rows: %+v, want %+v", source, callPool, got, want)
+			}
+			model := got[2]
+			assertObservedDelta(t, model, 3)
+			if model.Reason != ValuationPoolUnresolved || model.Pool != "claude:fable" || model.Estimate != nil || model.KnownBasis != nil {
+				t.Fatalf("model row = %+v", model)
+			}
+		}
+	}
+}
+
+func TestEvaluateValuationModelWindowReasonOrder(t *testing.T) {
+	const local = SourceClaudeLocalCache
+	for _, tc := range []struct {
+		name   string
+		change func(*ValuationInput)
+		reason ValuationReason
+		delta  bool
+	}{
+		{"missing measurement endpoint", func(in *ValuationInput) { in.After = nil }, ValuationMeasurementInProgress, false},
+		{"missing window", func(in *ValuationInput) { in.After.Windows = in.After.Windows[:2] }, ValuationWindowMissing, false},
+		{"missing reset", func(in *ValuationInput) { in.After.Windows[2].ResetsAt = time.Time{} }, ValuationWindowUnverified, false},
+		{"mixed sources", func(in *ValuationInput) { in.After.Source = SourceClaudeProse }, ValuationWindowUnverified, false},
+		{"account changed", func(in *ValuationInput) { in.After.AccountDigest = "b" }, ValuationPoolUnresolved, false},
+		{"reset", func(in *ValuationInput) { in.After.Windows[2].ResetObserved = true }, ValuationPoolUnresolved, false},
+		{"account unverified", func(in *ValuationInput) { in.After.AccountDigest = "" }, ValuationPoolUnresolved, true},
+		{"no change", func(in *ValuationInput) { in.After.Windows[2].UsedPercent = 10 }, ValuationPoolUnresolved, true},
+		{"other local usage", func(in *ValuationInput) {
+			other := in.Calls[0]
+			other.SessionID = "other"
+			in.Calls = append(in.Calls, other)
+		}, ValuationPoolUnresolved, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := claudeValuationFixture(local, local, "a", "a")
+			addClaudeModelWindow(&input, 10, 13)
+			tc.change(&input)
+			rows := EvaluateValuation(input).Windows
+			row := rows[len(rows)-1]
+			if row.WindowKey != "seven_day_model:fable" || row.Reason != tc.reason || (row.ObservedDeltaPP != nil) != tc.delta || row.Estimate != nil {
+				t.Fatalf("row = %+v, want %s with delta %t", row, tc.reason, tc.delta)
+			}
+		})
+	}
+}
+
+func TestEvaluateValuationClaudeLocalResetTolerance(t *testing.T) {
+	const local, prose = SourceClaudeLocalCache, SourceClaudeProse
+	for _, tc := range []struct {
+		name   string
+		source Source
+		drift  time.Duration
+		reset  bool
+	}{
+		{"sub-second across the hour", local, -time.Microsecond, false},
+		{"sub-second", local, 400 * time.Millisecond, false},
+		{"seconds earlier", local, -2 * time.Second, false},
+		{"below the tolerance", local, 14*time.Minute + 59*time.Second, false},
+		{"below the tolerance earlier", local, -14*time.Minute - 59*time.Second, false},
+		{"at the tolerance", local, alertInstanceTolerance, false},
+		{"above the tolerance", local, 15*time.Minute + time.Second, true},
+		{"above the tolerance earlier", local, -15*time.Minute - time.Second, true},
+		{"text stays exact", prose, time.Minute, true},
+		{"Codex stays exact", SourceCodex, time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := claudeValuationFixture(tc.source, tc.source, "a", "a")
+			if tc.source == SourceCodex {
+				input.Client, input.Calls[0].Client = ClientCodex, ClientCodex
+			}
+			for i := range input.After.Windows {
+				input.After.Windows[i].ResetsAt = input.After.Windows[i].ResetsAt.Add(tc.drift)
+			}
+			for _, row := range EvaluateValuation(input).Windows {
+				if tc.reset {
+					if row.Reason != ValuationResetDetected || row.Estimate != nil || row.ObservedDeltaPP != nil {
+						t.Fatalf("drift %v = %+v, want a reset", tc.drift, row)
+					}
+					continue
+				}
+				assertObservedDelta(t, row, 4)
+				if row.Reason != "" || row.Estimate == nil || row.Estimate.Amount != "150.000000000" {
+					t.Fatalf("drift %v = %+v, want the same window", tc.drift, row)
+				}
+			}
+		})
+	}
+
+	// A real reset moves a window by its whole length.
+	for i, minutes := range []int{300, 10080} {
+		input := claudeValuationFixture(local, local, "a", "a")
+		before, after := &input.Before.Windows[i], &input.After.Windows[i]
+		before.ResetsAt = input.Before.ProbeStartedAt.Add(12 * time.Minute)
+		after.ResetsAt = before.ResetsAt.Add(time.Duration(minutes) * time.Minute)
+		rows := EvaluateValuation(input).Windows
+		if rows[i].Reason != ValuationResetDetected || rows[i].Estimate != nil || rows[1-i].Estimate == nil {
+			t.Fatalf("%d minute reset = %+v", minutes, rows)
+		}
+	}
+
+	// The tolerance covers only the scheduled time, not an observed reset.
+	input := claudeValuationFixture(local, local, "a", "a")
+	input.After.Windows[0].ResetObserved = true
+	if rows := EvaluateValuation(input).Windows; rows[0].Reason != ValuationResetDetected {
+		t.Fatalf("observed reset = %+v", rows[0])
+	}
+}
+
+func TestEvaluateValuationClaudeObservationBounds(t *testing.T) {
+	const local = SourceClaudeLocalCache
+	base := claudeValuationFixture(local, local, "a", "a")
+	startProbe, startDone := base.Before.ProbeStartedAt, base.Before.ProbeCompletedAt
+	finishProbe, finishDone := base.After.ProbeStartedAt, base.After.ProbeCompletedAt
+	start, finish := startProbe.Add(20*time.Second), finishProbe.Add(20*time.Second)
+	older := finishProbe.Add(-2 * time.Minute)
+	for _, tc := range []struct {
+		name          string
+		start, finish time.Time
+		call          time.Time
+		reason        ValuationReason
+	}{
+		{"between readings", start, finish, startDone.Add(time.Minute), ""},
+		{"after the start reading, inside its probe", start, finish, start.Add(time.Second), ""},
+		{"at the start reading", start, finish, start, ValuationUnsettled},
+		{"within the start reading's millisecond", start, finish, start.Add(time.Millisecond - 1), ValuationUnsettled},
+		{"one millisecond after the start reading", start, finish, start.Add(time.Millisecond), ""},
+		{"before the start reading, inside its probe", start, finish, start.Add(-time.Second), ValuationUnsettled},
+		{"at the start probe", start, finish, startProbe, ValuationUnsettled},
+		{"before the start probe", start, finish, startProbe.Add(-1), ValuationNoReliableDelta},
+		{"last moment before the finish probe", start, finish, finishProbe.Add(-1), ""},
+		{"before the finish reading, inside its probe", start, finish, finish.Add(-time.Second), ValuationUnsettled},
+		{"at the finish reading", start, finish, finish, ValuationUnsettled},
+		{"after the finish reading, inside its probe", start, finish, finish.Add(time.Millisecond), ValuationNoReliableDelta},
+		{"after the finish probe", start, finish, finishDone.Add(time.Second), ValuationNoReliableDelta},
+		{"before an older finish reading", start, older, older.Add(-1), ""},
+		{"at an older finish reading", start, older, older, ValuationUnsettled},
+		{"after an older finish reading", start, older, older.Add(time.Minute), ValuationNoReliableDelta},
+		{"at the finish probe after an older reading", start, older, finishProbe, ValuationNoReliableDelta},
+		{"start reading older than its probe", startProbe.Add(-time.Millisecond), finish, startDone.Add(time.Minute), ValuationWindowUnverified},
+		{"start reading at its probe", startProbe, finish, startDone.Add(time.Minute), ""},
+		{"start reading fetched after its probe ended", startDone.Add(time.Millisecond), finish, startDone.Add(time.Minute), ValuationWindowUnverified},
+		{"start reading at its probe end", startDone, finish, startDone.Add(time.Minute), ""},
+		{"finish reading fetched after its probe ended", start, finishDone.Add(time.Millisecond), startDone.Add(time.Minute), ValuationWindowUnverified},
+		{"finish reading at its probe end", start, finishDone, startDone.Add(time.Minute), ""},
+		{"equal readings", start, start, startDone.Add(time.Minute), ValuationWindowUnverified},
+		{"finish reading before the start reading", start, start.Add(-time.Second), startDone.Add(time.Minute), ValuationWindowUnverified},
+	} {
+		for _, selected := range []bool{true, false} {
+			t.Run(tc.name+map[bool]string{true: "", false: " from another session"}[selected], func(t *testing.T) {
+				input := claudeValuationFixture(local, local, "a", "a")
+				input.Before.ObservedAt, input.After.ObservedAt = tc.start, tc.finish
+				// A nearby baseline call makes another session's effect visible.
+				input.Calls[0].OccurredAt = tc.call
+				reason := tc.reason
+				if !selected {
+					other := input.Calls[0]
+					other.SessionID = "other"
+					input.Calls[0].OccurredAt = startDone.Add(5 * time.Minute)
+					input.Calls = append(input.Calls, other)
+					switch tc.reason {
+					case "", ValuationUnsettled:
+						reason = ValuationOtherLocalUsage
+					case ValuationNoReliableDelta:
+						reason = ""
+					}
+				}
+				result := EvaluateValuation(input)
+				if (result.Period == nil) != (tc.reason == ValuationWindowUnverified) {
+					t.Fatalf("period = %+v", result.Period)
+				}
+				if result.Period != nil && (!result.Period.Start.Equal(tc.start) || !result.Period.End.Equal(tc.finish)) {
+					t.Fatalf("period = %+v, want %v to %v", result.Period, tc.start, tc.finish)
+				}
+				for _, row := range result.Windows {
+					if row.Reason != reason || (row.Estimate != nil) != (reason == "") {
+						t.Fatalf("row = %+v, want %q", row, reason)
+					}
+					if row.Estimate != nil && row.Estimate.Amount != "150.000000000" {
+						t.Fatalf("estimate = %+v", row.Estimate)
+					}
+					if !row.Before.ObservedAt.Equal(tc.start) || !row.After.ObservedAt.Equal(tc.finish) {
+						t.Fatalf("reading times = %v, %v", row.Before.ObservedAt, row.After.ObservedAt)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestEvaluateValuationObservationTimeOnlyBoundsFetchedEndpoints(t *testing.T) {
+	for _, source := range []Source{SourceClaudeProse, SourceCodex} {
+		input := claudeValuationFixture(source, source, "a", "a")
+		if source == SourceCodex {
+			input.Client, input.Calls[0].Client = ClientCodex, ClientCodex
+		}
+		want := EvaluateValuation(input)
+		if want.Period == nil || !want.Period.Start.Equal(input.Before.ProbeCompletedAt) || !want.Period.End.Equal(input.After.ProbeStartedAt) ||
+			!want.Windows[0].Before.ObservedAt.Equal(input.Before.ProbeCompletedAt) || want.Windows[0].Estimate == nil {
+			t.Fatalf("%s without an observation time = %+v", source, want)
+		}
+		input.Before.ObservedAt, input.After.ObservedAt = input.Before.ProbeStartedAt.Add(-time.Hour), input.After.ProbeCompletedAt.Add(time.Hour)
+		if got := EvaluateValuation(input); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s used an observation time: %+v, want %+v", source, got, want)
+		}
+	}
+}
+
+func TestEvaluateValuationObservationInsideWindow(t *testing.T) {
+	const local = SourceClaudeLocalCache
+	for _, tc := range []struct {
+		name   string
+		reset  func(ValuationInput) time.Time
+		reason ValuationReason
+	}{
+		{"finish reading before the reset, probe after", func(in ValuationInput) time.Time { return in.After.ObservedAt.Add(time.Second) }, ""},
+		{"finish reading at the reset", func(in ValuationInput) time.Time { return in.After.ObservedAt }, ValuationWindowUnverified},
+		{"start reading before the window", func(in ValuationInput) time.Time { return in.Before.ObservedAt.Add(5*time.Hour + time.Second) }, ValuationWindowUnverified},
+		{"start reading as the window opens", func(in ValuationInput) time.Time { return in.Before.ObservedAt.Add(5 * time.Hour) }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := claudeValuationFixture(local, local, "a", "a")
+			input.Before.ObservedAt = input.Before.ProbeStartedAt.Add(20 * time.Second)
+			input.After.ObservedAt = input.After.ProbeStartedAt.Add(20 * time.Second)
+			reset := tc.reset(input)
+			input.Before.Windows[0].ResetsAt, input.After.Windows[0].ResetsAt = reset, reset
+			if row := EvaluateValuation(input).Windows[0]; row.Reason != tc.reason {
+				t.Fatalf("row = %+v, want %q", row, tc.reason)
+			}
+		})
+	}
+}
+
+func TestEvaluateValuationCacheEndpointNeedsObservationTime(t *testing.T) {
+	for _, missing := range []string{"start", "finish", "both"} {
+		t.Run(missing, func(t *testing.T) {
+			input := claudeValuationFixture(SourceClaudeLocalCache, SourceClaudeLocalCache, "a", "a")
+			if EvaluateValuation(input).Windows[0].Estimate == nil {
+				t.Fatal("fixture has no estimate")
+			}
+			if missing != "finish" {
+				input.Before.ObservedAt = time.Time{}
+			}
+			if missing != "start" {
+				input.After.ObservedAt = time.Time{}
+			}
+			result := EvaluateValuation(input)
+			if result.Period != nil || result.Coverage != CoverageUnknown {
+				t.Fatalf("interval = %+v, coverage %s", result.Period, result.Coverage)
+			}
+			for _, row := range result.Windows {
+				if row.Reason != ValuationWindowUnverified || row.Estimate != nil || row.ObservedDeltaPP != nil {
+					t.Fatalf("row = %+v", row)
+				}
+			}
+		})
+	}
+}
+
+func TestEvaluateValuationCacheWindowUsesExactReset(t *testing.T) {
+	second := valuationFixture().Before.ProbeStartedAt.Add(time.Second)
+	for _, tc := range []struct {
+		name          string
+		start, finish time.Duration // Readings relative to their reference below.
+		opens         time.Duration // Window opening; zero uses closes instead.
+		closes        time.Duration // Window reset after the finish probe's first second.
+		reason        ValuationReason
+	}{
+		{name: "start before a fractional opening", start: 100 * time.Millisecond, opens: 800 * time.Millisecond, reason: ValuationWindowUnverified},
+		{name: "start just before the opening", start: 800 * time.Millisecond, opens: 800*time.Millisecond + 1, reason: ValuationWindowUnverified},
+		{name: "start at a fractional opening", start: 800 * time.Millisecond, opens: 800 * time.Millisecond},
+		{name: "finish before a fractional reset", finish: 100 * time.Millisecond, closes: 800 * time.Millisecond},
+		{name: "finish at a fractional reset", finish: 800 * time.Millisecond, closes: 800 * time.Millisecond, reason: ValuationWindowUnverified},
+		{name: "finish after a fractional reset", finish: 900 * time.Millisecond, closes: 800 * time.Millisecond, reason: ValuationWindowUnverified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := claudeValuationFixture(SourceClaudeLocalCache, SourceClaudeLocalCache, "a", "a")
+			finishSecond := input.After.ProbeStartedAt.Add(time.Second)
+			input.Before.ObservedAt, input.After.ObservedAt = second.Add(tc.start), finishSecond.Add(tc.finish)
+			reset := second.Add(tc.opens).Add(5 * time.Hour)
+			if tc.closes != 0 {
+				reset = finishSecond.Add(tc.closes)
+			}
+			input.Before.Windows[0].ResetsAt, input.After.Windows[0].ResetsAt = reset, reset
+			if row := EvaluateValuation(input).Windows[0]; row.Reason != tc.reason || (row.Estimate != nil) != (tc.reason == "") {
+				t.Fatalf("row = %+v, want %q", row, tc.reason)
+			}
+		})
+	}
+
+	// Codex keeps its whole-second anchor.
+	input := valuationFixture()
+	input.Before.ProbeStartedAt = second.Add(100 * time.Millisecond)
+	reset := second.Add(800 * time.Millisecond).Add(5 * time.Hour)
+	input.Before.Windows[0].ResetsAt, input.After.Windows[0].ResetsAt = reset, reset
+	if row := valuationRow(t, input); row.Reason != "" {
+		t.Fatalf("Codex row = %+v", row)
+	}
+}
+
+func TestEvaluateValuationResetCheckFollowsReadings(t *testing.T) {
+	const local = SourceClaudeLocalCache
+	probe := valuationFixture()
+	startProbe, finishProbe, finishDone := probe.Before.ProbeStartedAt, probe.After.ProbeStartedAt, probe.After.ProbeCompletedAt
+	start, older := startProbe.Add(20*time.Second), finishProbe.Add(-2*time.Minute)
+	for _, tc := range []struct {
+		name   string
+		source Source
+		at     time.Time
+		reset  bool
+	}{
+		{"after the finish reading, before its probe", local, older.Add(90 * time.Second), false},
+		{"just after the finish reading", local, older.Add(time.Millisecond), false},
+		{"during the finish probe", local, finishDone, false},
+		{"at the finish reading", local, older, true},
+		{"between readings", local, start.Add(time.Minute), true},
+		{"at the start reading", local, start, true},
+		{"before the start reading, inside its probe", local, start.Add(-time.Millisecond), false},
+		{"text at the start probe", SourceClaudeProse, startProbe, true},
+		{"text at the finish probe end", SourceClaudeProse, finishDone, true},
+		{"text after the finish probe", SourceClaudeProse, finishDone.Add(1), false},
+		{"Codex at the start probe", SourceCodex, startProbe, true},
+		{"Codex at the finish probe end", SourceCodex, finishDone, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := claudeValuationFixture(tc.source, tc.source, "a", "a")
+			if tc.source == SourceCodex {
+				input.Client, input.Calls[0].Client = ClientCodex, ClientCodex
+			}
+			input.Before.ObservedAt, input.After.ObservedAt = start, older
+			input.After.Windows[0].ObservedResetAt, input.After.Windows[0].HasObservedResetAt = tc.at, true
+			rows := EvaluateValuation(input).Windows
+			want := ValuationReason("")
+			if tc.reset {
+				want = ValuationResetDetected
+			}
+			if rows[0].Reason != want || (rows[0].Estimate != nil) == tc.reset || rows[1].Estimate == nil {
+				t.Fatalf("rows = %+v, want %q", rows, want)
+			}
+		})
+	}
+}
+
+// A fetch time names a millisecond, not an instant.
+func TestEvaluateValuationFetchTimeIsAMillisecond(t *testing.T) {
+	probe := valuationFixture()
+	start, finish := probe.Before.ProbeStartedAt.Add(20*time.Second), probe.After.ProbeStartedAt.Add(20*time.Second)
+	for _, tc := range []struct {
+		name   string
+		change func(*ValuationInput)
+		reason ValuationReason
+	}{
+		{"reset within the finish millisecond", func(in *ValuationInput) { observeReset(in, finish.Add(400*time.Microsecond)) }, ValuationResetDetected},
+		{"reset at the end of the finish millisecond", func(in *ValuationInput) { observeReset(in, finish.Add(time.Millisecond-1)) }, ValuationResetDetected},
+		{"reset after the finish millisecond", func(in *ValuationInput) { observeReset(in, finish.Add(time.Millisecond)) }, ""},
+		{"reset within the start millisecond", func(in *ValuationInput) { observeReset(in, start.Add(400*time.Microsecond)) }, ValuationResetDetected},
+		{"reset before the start millisecond", func(in *ValuationInput) { observeReset(in, start.Add(-1)) }, ""},
+		{"window closes within the finish millisecond", func(in *ValuationInput) { closeWindow(in, finish.Add(400*time.Microsecond)) }, ValuationWindowUnverified},
+		{"window closes after the finish millisecond", func(in *ValuationInput) { closeWindow(in, finish.Add(time.Millisecond)) }, ""},
+		{"window opens within the start millisecond", func(in *ValuationInput) { closeWindow(in, start.Add(5*time.Hour+400*time.Microsecond)) }, ValuationWindowUnverified},
+		{"window opens at the start millisecond", func(in *ValuationInput) { closeWindow(in, start.Add(5*time.Hour)) }, ""},
+		{"probe starts within the start millisecond", func(in *ValuationInput) { in.Before.ProbeStartedAt = start.Add(400 * time.Microsecond) }, ValuationWindowUnverified},
+		{"probe starts at the start millisecond", func(in *ValuationInput) { in.Before.ProbeStartedAt = start }, ""},
+		{"call within the finish millisecond", func(in *ValuationInput) { in.Calls[0].OccurredAt = finish.Add(400 * time.Microsecond) }, ValuationUnsettled},
+		{"call within the start millisecond", func(in *ValuationInput) { in.Calls[0].OccurredAt = start.Add(400 * time.Microsecond) }, ValuationUnsettled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := claudeValuationFixture(SourceClaudeLocalCache, SourceClaudeLocalCache, "a", "a")
+			input.Before.ObservedAt, input.After.ObservedAt = start, finish
+			tc.change(&input)
+			row := EvaluateValuation(input).Windows[0]
+			if row.Reason != tc.reason || (row.Estimate != nil) != (tc.reason == "") ||
+				(tc.reason == ValuationResetDetected && row.ObservedDeltaPP != nil) {
+				t.Fatalf("row = %+v, want %q", row, tc.reason)
+			}
+		})
+	}
+}
+
+func observeReset(in *ValuationInput, at time.Time) {
+	in.After.Windows[0].ObservedResetAt, in.After.Windows[0].HasObservedResetAt = at, true
+}
+
+func closeWindow(in *ValuationInput, at time.Time) {
+	in.Before.Windows[0].ResetsAt, in.After.Windows[0].ResetsAt = at, at
+}
+
+func TestEvaluateValuationUnknownReadingTimeIsAbsent(t *testing.T) {
+	input := claudeValuationFixture(SourceClaudeLocalCache, SourceClaudeLocalCache, "a", "a")
+	input.Before.ObservedAt = time.Time{}
+	for _, active := range []bool{false, true} {
+		if active {
+			input.After = nil
+		}
+		result := EvaluateValuation(input)
+		if !result.StartedAt.Equal(input.Before.ProbeStartedAt) {
+			t.Fatalf("operation start = %v", result.StartedAt)
+		}
+		for _, row := range result.Windows {
+			encoded, err := json.Marshal(row.Before)
+			if err != nil || string(encoded) != `{"used_percent":40,"source":"claude_local_cache"}` {
+				t.Fatalf("reading = %s, %v", encoded, err)
+			}
+			if !active && !row.After.ObservedAt.Equal(input.After.ObservedAt) {
+				t.Fatalf("known reading time = %v", row.After.ObservedAt)
+			}
+		}
+	}
+
+	text := claudeValuationFixture(SourceClaudeProse, SourceClaudeProse, "", "")
+	if at := EvaluateValuation(text).Windows[0].Before.ObservedAt; !at.Equal(text.Before.ProbeCompletedAt) {
+		t.Fatalf("text reading time = %v", at)
+	}
+}
+
+// A call with no order against a reading is left out of the amount, so the
+// measurement cannot claim to cover the whole session.
+func TestEvaluateValuationUnorderedCallIsNotFullCoverage(t *testing.T) {
+	base := claudeValuationFixture(SourceClaudeLocalCache, SourceClaudeLocalCache, "a", "a")
+	start, finish := base.Before.ObservedAt, base.After.ObservedAt
+	for _, tc := range []struct {
+		name string
+		call time.Time
+		want ValuationCoverage
+	}{
+		{"at the start reading", start, CoveragePortion},
+		{"within the start millisecond", start.Add(400 * time.Microsecond), CoveragePortion},
+		{"after the start millisecond", start.Add(time.Millisecond), CoverageFull},
+		{"last moment before the finish probe", base.After.ProbeStartedAt.Add(-1), CoverageFull},
+		{"during the finish probe, before its reading", finish.Add(-time.Second), CoveragePortion},
+		{"at the finish reading", finish, CoveragePortion},
+		{"within the finish millisecond", finish.Add(400 * time.Microsecond), CoveragePortion},
+		{"after the finish reading", finish.Add(time.Second), CoveragePortion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := claudeValuationFixture(SourceClaudeLocalCache, SourceClaudeLocalCache, "a", "a")
+			input.Calls[0].OccurredAt = tc.call
+			result := EvaluateValuation(input)
+			if result.Coverage != tc.want || (result.Windows[0].Estimate != nil) != (tc.want == CoverageFull) {
+				t.Fatalf("coverage = %s, window %+v, want %s", result.Coverage, result.Windows[0], tc.want)
+			}
+			// One ordered call does not make the excluded one covered.
+			extra := input.Calls[0]
+			extra.OccurredAt = start.Add(5 * time.Minute)
+			input.Calls = append(input.Calls, extra)
+			if got := EvaluateValuation(input).Coverage; got != tc.want {
+				t.Fatalf("coverage with another call = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}

@@ -127,5 +127,5 @@ func TestQuotaSampleNumberedUpgrade(t *testing.T) {
 	if err := migrate(ctx, db, migrations); err != nil {
 		t.Fatal(err)
 	}
-	assertState(CurrentSchemaVersion, true)
+	assertState(39, true)
 }

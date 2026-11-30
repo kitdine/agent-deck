@@ -73,18 +73,100 @@ func TestParseClaudeProseFullMapping(t *testing.T) {
 
 const claudeSonnetWeekLine = "Current week (Sonnet): 99% used · resets Sep 18 at 6pm (UTC)\n"
 
-func TestParseClaudeProseDiscardsContributingSection(t *testing.T) {
+func TestParseClaudeProseModelWindowsAndContributingSection(t *testing.T) {
 	observedAt := time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC)
 	want, err := ParseClaudeProse(claudeProseSample, observedAt)
 	if err != nil {
 		t.Fatalf("ParseClaudeProse baseline: %v", err)
 	}
-	got, err := ParseClaudeProse(claudeProseSample+claudeSonnetWeekLine, observedAt)
+	extra := claudeSonnetWeekLine +
+		"Current week (Opus 5.5 (1M context)): 45% used · resets Sep 18 at 6pm (UTC)\n" +
+		"Current week (Sonnet!): 8% used · resets Sep 18 at 6pm (UTC)\n" +
+		"Current week (!!!): 9% used · resets Sep 18 at 6pm (UTC)\n"
+	got, err := ParseClaudeProse(claudeProseSample+extra, observedAt)
 	if err != nil {
 		t.Fatalf("ParseClaudeProse with model-only week: %v", err)
 	}
-	if len(got.Windows) != 2 || !reflect.DeepEqual(got.Windows, want.Windows) {
-		t.Fatalf("windows changed with a model-only week: got %+v, want %+v", got.Windows, want.Windows)
+	if len(got.Windows) != 4 || !reflect.DeepEqual(got.Windows[:2], want.Windows) {
+		t.Fatalf("shared or model windows mismatch: %+v", got.Windows)
+	}
+	for i, model := range []struct {
+		key, label string
+		used       float64
+	}{{"seven_day_model:sonnet", "Sonnet", 99}, {"seven_day_model:opus-5-5-1m-context", "Opus 5.5 (1M context)", 45}} {
+		w := got.Windows[2+i]
+		if w.WindowKey != model.key || w.Label != model.label || w.UsedPercent != model.used ||
+			w.WindowMinutes != 10080 || w.VendorOrder != 2+i {
+			t.Fatalf("model %d mismatch: %+v", i, w)
+		}
+	}
+}
+
+func TestClaudeProseUnmatchedModelLinesDoNotDiscardSharedWindowsOrPrune(t *testing.T) {
+	ctx, s, lock, _ := newIdentityStore(t)
+	at := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	first := startIdentityCycle(t, ctx, s, lock, at)
+	seed := ClaudeProseResult{Windows: []Observation{
+		{WindowKey: "seven_day_model:fable", UsedPercent: 14},
+		{WindowKey: "seven_day_model:sonnet-only", UsedPercent: 33},
+		{WindowKey: "seven_day_model:opus-5-5-1m-context", UsedPercent: 25},
+		{WindowKey: "seven_day_model:unreported", UsedPercent: 90},
+	}}
+	out, err := s.CommitClaudeUsage(ctx, first, 0, seed, ClaudeIdentityResult{})
+	requireQuotaOutcome(t, out, err, WriteCommitted)
+
+	next := at.Add(time.Minute)
+	cycle := startIdentityCycle(t, ctx, s, lock, next)
+	prose := claudeProseSample + "Current week (Fable): 0% used\nCurrent week (Sonnet only): see /usage\nCurrent week (Opus 5.5 (1M context))\n"
+	usage, err := ParseClaudeProse(prose, next)
+	if err != nil || len(usage.Windows) != 2 || usage.Windows[0].WindowKey != ClaudeWindowFiveHour ||
+		usage.Windows[1].WindowKey != ClaudeWindowSevenDay {
+		t.Fatalf("optional model lines discarded shared windows: %+v, %v", usage.Windows, err)
+	}
+	out, err = s.CommitClaudeUsage(ctx, cycle, 0, usage, ClaudeIdentityResult{})
+	requireQuotaOutcome(t, out, err, WriteCommitted)
+	windows, err := s.Windows(ctx, ClientClaude)
+	if err != nil || len(windows) != 5 {
+		t.Fatalf("want two shared and three retained model windows: %+v, %v", windows, err)
+	}
+	want := map[string]float64{
+		"seven_day_model:fable": 14, "seven_day_model:sonnet-only": 33, "seven_day_model:opus-5-5-1m-context": 25,
+	}
+	for _, window := range windows {
+		if window.WindowKey == ClaudeWindowFiveHour || window.WindowKey == ClaudeWindowSevenDay {
+			continue
+		}
+		used, kept := want[window.WindowKey]
+		if !kept || window.UsedPercent != used || !window.ObservedAt.Equal(at) {
+			t.Fatalf("wrong retained window: %+v", window)
+		}
+		delete(want, window.WindowKey)
+	}
+	if len(want) != 0 {
+		t.Fatalf("pruned reported model windows: %+v", want)
+	}
+}
+
+func TestClaudeProseReportedModelKeyDoesNotRequireColon(t *testing.T) {
+	for _, tc := range []struct {
+		line, key string
+	}{
+		{"Current week (Fable) 0% used", "seven_day_model:fable"},
+		{"Current week (Fable) — 3% used", "seven_day_model:fable"},
+		{"Current week (Fable) • limit reached", "seven_day_model:fable"},
+		{"Current week (Opus 5.5 (1M context)) 0% used (estimate)", "seven_day_model:opus-5-5-1m-context"},
+		{"Current week (missing closing parenthesis (1M context)", ""},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			got, err := ParseClaudeProse(claudeProseSample+tc.line+"\n", time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC))
+			var want []string
+			if tc.key != "" {
+				want = []string{tc.key}
+			}
+			if err != nil || len(got.Windows) != 2 || !reflect.DeepEqual(got.unparsedModelKeys, want) {
+				t.Fatalf("windows=%v retained keys=%v err=%v; want two shared windows and keys %v", got.Windows, got.unparsedModelKeys, err, want)
+			}
+		})
 	}
 }
 

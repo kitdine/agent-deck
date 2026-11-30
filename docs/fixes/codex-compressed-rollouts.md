@@ -84,7 +84,9 @@ Beads：`ad-bug-codex-zst-rollout-usage-lost`。用户 2026-11-29 要求在 v0.8
 
 ## 评审记录
 
-### 📋 第 1 轮评审 — 2026-11-29
+## Review — Round 1 — 2026-11-29
+
+### 📋 第 1 轮评审
 
 📊 总分 5/10
 
@@ -118,7 +120,9 @@ Beads：`ad-bug-codex-zst-rollout-usage-lost`。用户 2026-11-29 要求在 v0.8
 
 完成门禁：NOT_VERIFIED
 
-### 📋 第 2 轮复评 — 2026-11-29
+## Review — Round 2 — 2026-11-29
+
+### 📋 第 2 轮复评
 
 📊 总分 6/10
 
@@ -152,7 +156,9 @@ Beads：`ad-bug-codex-zst-rollout-usage-lost`。用户 2026-11-29 要求在 v0.8
 
 完成门禁：NOT_VERIFIED
 
-### 📋 第 3 轮复评 — 2026-11-29
+## Review — Round 3 — 2026-11-29
+
+### 📋 第 3 轮复评
 
 📊 总分 7/10
 
@@ -180,7 +186,9 @@ Beads：`ad-bug-codex-zst-rollout-usage-lost`。用户 2026-11-29 要求在 v0.8
 
 完成门禁：NOT_VERIFIED
 
-### 📋 第 4 轮复评 — 2026-11-29
+## Review — Round 4 — 2026-11-29
+
+### 📋 第 4 轮复评
 
 📊 总分 8/10
 
@@ -209,7 +217,9 @@ Beads：`ad-bug-codex-zst-rollout-usage-lost`。用户 2026-11-29 要求在 v0.8
 
 完成门禁：NOT_VERIFIED
 
-### 📋 第 5 轮复评 — 2026-11-29
+## Review — Round 5 — 2026-11-29
+
+### 📋 第 5 轮复评
 
 📊 总分 8/10
 
@@ -239,7 +249,9 @@ Beads：`ad-bug-codex-zst-rollout-usage-lost`。用户 2026-11-29 要求在 v0.8
 
 完成门禁：NOT_VERIFIED
 
-### 📋 第 6 轮复评 — 2026-11-29
+## Review — Round 6 — 2026-11-29
+
+### 📋 第 6 轮复评
 
 📊 总分 7/10
 
@@ -268,7 +280,9 @@ Beads：`ad-bug-codex-zst-rollout-usage-lost`。用户 2026-11-29 要求在 v0.8
 
 完成门禁：NOT_VERIFIED
 
-### 📋 第 7 轮复评 — 2026-11-29
+## Review — Round 7 — 2026-11-29
+
+### 📋 第 7 轮复评
 
 📊 总分 8/10
 
@@ -297,7 +311,9 @@ Beads：`ad-bug-codex-zst-rollout-usage-lost`。用户 2026-11-29 要求在 v0.8
 
 完成门禁：NOT_VERIFIED
 
-### 📋 第 8 轮复评 — 2026-11-29
+## Review — Round 8 — 2026-11-29
+
+### 📋 第 8 轮复评
 
 📊 总分 8/10
 
@@ -325,7 +341,9 @@ Beads：`ad-bug-codex-zst-rollout-usage-lost`。用户 2026-11-29 要求在 v0.8
 
 完成门禁：NOT_VERIFIED
 
-### 📋 第 9 轮复评 — 2026-11-29
+## Review — Round 9 — 2026-11-29
+
+### 📋 第 9 轮复评
 
 📊 总分 9/10
 
@@ -351,5 +369,36 @@ Beads：`ad-bug-codex-zst-rollout-usage-lost`。用户 2026-11-29 要求在 v0.8
 #### 📝 总结
 
 修复审定通过。
+
+完成门禁：NOT_VERIFIED
+
+## Review — Round 10 — 2026-11-29
+
+### 📋 合入 main 的集成评审
+
+📊 总分 9.5/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：Claude Opus 5.5，effort low，冷上下文只读新会话，请求号 `v080-fix-codex-zst-integration-review-e11-a1`。冲突由 Claude Code 主控解决。
+- **Reviewed state**：未提交的合并，source `58cee8a73f2dccd6afd02c0b2f0cabb31e25e67e`，target `main` `faeb8ab80d4cfbd8ba171eb430844953b51d01b6`，共同基线 `47973047`，候选 tree `a045d59a3ecb8819863be901099ec3018a1ef065`。
+- **Operation**：三方合并，一处冲突（`apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift`），两侧行为都保留。
+- **Method**：重做自动合并并与候选逐行比较；隔离副本运行 vet、`backup`、`doctor`、`store`、`watch`、`ingest` 整包与 `desktop`、`scanruntime`、`cmd/agentdeck` 筛选用例（直接调用 `go test`，未经 `scripts/run-go-test.sh`）；Swift 只读。
+
+#### 🔴 必须修复
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+schema 39 与失败缓存设置、备份恢复、额度采样与会话估值对保留事件的读取、桌面健康与订阅字段、扫描发布与本地额度触发互不冲突；7 个重叠文件没有丢失任一侧内容。
+
+#### 📝 总结
+
+合入后的内容审定通过；本节是候选 tree 之外唯一的后续改动。
 
 完成门禁：NOT_VERIFIED

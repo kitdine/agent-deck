@@ -8,6 +8,7 @@ import { CLI_HEALTH_RECOVERY } from "./healthRecovery.js";
 import { LAUNCHSERVICES } from "./launchservices.js";
 import { OWNERSHIP, OWNERSHIP_STATES } from "./ownership.js";
 import { AuxiliaryCli } from "./AuxiliaryCli.jsx";
+import { CLI_FILE_IDENTITY_CASE, CLI_JSON_STATES, CLI_QUOTA_STATES, CLI_TEXT_ON_JSON_PAGE, quotaCliJson, quotaCliText } from "./quotaCli.js";
 
 // CLI 原型。终端里没有布局可调，能被设计的只有三件事：分节、对齐列、以及
 // 一个数字读不出来时写什么。所以这里渲染的是逐字符的真实输出，不是示意图。
@@ -207,9 +208,20 @@ export function CliSurface() {
   const stage = useStagePrefs();
   const { lang, theme } = stage;
   const dict = catalogs[lang];
-  const initialActive = new URLSearchParams(window.location.search).has("auxiliary") ? "auxiliary" : new URLSearchParams(window.location.search).has("ownership") ? "ownership" : new URLSearchParams(window.location.search).has("engine") ? "engine" : new URLSearchParams(window.location.search).has("launchservices") ? "launchservices" : new URLSearchParams(window.location.search).has("scan")
+  // 订阅额度页签只在 quota= 指向本主题的状态时出现，既有 CLI 页面连导航都不变。
+  const quotaTab = CLI_QUOTA_STATES.includes(stage.quota);
+  // JSON 标本按 quota= 选中的状态给出一段；cliCase=fileIdentityChanged 是只有 CLI 才有的情形。
+  const cliParams = new URLSearchParams(window.location.search);
+  const jsonKey = cliParams.get("cliCase") === CLI_FILE_IDENTITY_CASE
+    ? CLI_FILE_IDENTITY_CASE
+    : CLI_JSON_STATES.includes(stage.quota) ? stage.quota : null;
+  const jsonTab = jsonKey != null;
+  // 显式且有效的 cliTab=json 压过其他查询参数；没有它时，既有链接的落点不变。
+  const jsonRequested = jsonTab && cliParams.get("cliTab") === "json";
+  const openJson = jsonTab && !quotaTab;
+  const initialActive = jsonRequested ? "quota-json" : new URLSearchParams(window.location.search).has("auxiliary") ? "auxiliary" : new URLSearchParams(window.location.search).has("ownership") ? "ownership" : new URLSearchParams(window.location.search).has("engine") ? "engine" : new URLSearchParams(window.location.search).has("launchservices") ? "launchservices" : new URLSearchParams(window.location.search).has("scan")
     ? "scan"
-    : new URLSearchParams(window.location.search).has("health") ? "recovery" : SAMPLES[0].id;
+    : new URLSearchParams(window.location.search).has("health") ? "recovery" : openJson ? "quota-json" : quotaTab ? "quota" : SAMPLES[0].id;
   const [active, setActive] = useState(initialActive);
   const sample = SAMPLES.find((item) => item.id === active);
   const recoveryKey = stage.health === "baseline" ? "stateLive" : stage.health;
@@ -225,6 +237,8 @@ export function CliSurface() {
       <StageControls prefs={stage} showState={false} showQuota={false} showHealth />
       <div className="stage-body cli-body">
         <nav className="cli-tabs">
+          {quotaTab && <button type="button" data-cli-quota-tab className={active === "quota" ? "active" : ""} onClick={() => setActive("quota")}>quota</button>}
+          {jsonTab && <button type="button" data-cli-quota-json-tab className={active === "quota-json" ? "active" : ""} onClick={() => setActive("quota-json")}>quota json</button>}
           <button type="button" className={active === "auxiliary" ? "active" : ""} onClick={() => setActive("auxiliary")}>auxiliary</button>
           <button type="button" className={active === "engine" ? "active" : ""} onClick={() => setActive("engine")}>engine</button>
           <button type="button" className={active === "launchservices" ? "active" : ""} onClick={() => setActive("launchservices")}>launchservices</button>
@@ -237,7 +251,27 @@ export function CliSurface() {
             </button>
           ))}
         </nav>
-        {active === "auxiliary" ? <AuxiliaryCli /> : active === "ownership" ? <>
+        {active === "quota-json" && jsonTab ? <>
+          <p className="cli-note">{lang === "zh" ? "claude-local-quota JSON 标本：只列 data.clients[] 里的 Claude 对象并缩进显示；真实命令把整个信封输出为一行。合成数据，不证明任何运行时行为。" : "claude-local-quota JSON specimen: only the Claude object from data.clients[], indented here; the command prints the whole envelope on one line. Synthetic data; no runtime behavior is proven."}</p>
+          {CLI_TEXT_ON_JSON_PAGE.includes(jsonKey) && (
+            <div className="terminal" data-cli-quota-case-text={jsonKey}>
+              <div className="terminal-bar"><i /><i /><i /><span>{jsonKey === CLI_FILE_IDENTITY_CASE ? (lang === "zh" ? "文件账号已切换 · 文本" : "File identity changed · text") : `${catalogs[lang].states.quotaVariants[jsonKey]} · ${lang === "zh" ? "文本" : "text"}`}</span></div>
+              <pre tabIndex={0}><code><b>$ agentdeck quota</b>{"\n"}{quotaCliText(jsonKey)}</code></pre>
+            </div>
+          )}
+          <div className="terminal" data-cli-quota-json={jsonKey}>
+            <div className="terminal-bar"><i /><i /><i /><span>{jsonKey === CLI_FILE_IDENTITY_CASE ? (lang === "zh" ? "文件账号已切换 · JSON" : "File identity changed · JSON") : catalogs[lang].states.quotaVariants[jsonKey]}</span></div>
+            <pre tabIndex={0}><code><b>$ agentdeck --format json quota</b>{"\n"}{quotaCliJson(jsonKey)}</code></pre>
+          </div>
+        </> : active === "quota" ? <>
+          <p className="cli-note">{lang === "zh" ? "claude-local-quota 字符标本：上为归属已确认，下为归属未确认；下段多一行归属句，且 5 小时窗来自没有账号比较值的 StatusLine 捕获。合成数据，时区固定 UTC，不证明任何运行时行为。" : "claude-local-quota character specimens: attribution confirmed first, unconfirmed second; the second adds the attribution line, and its 5-hour window comes from a StatusLine capture with no account comparison value. Synthetic data, fixed to UTC; no runtime behavior is proven."}</p>
+          {CLI_QUOTA_STATES.map((variant) => (
+            <div className="terminal" key={variant} data-cli-quota={variant}>
+              <div className="terminal-bar"><i /><i /><i /><span>{catalogs[lang].states.quotaVariants[variant]}</span></div>
+              <pre tabIndex={0}><code><b>$ agentdeck quota</b>{"\n"}{quotaCliText(variant)}</code></pre>
+            </div>
+          ))}
+        </> : active === "auxiliary" ? <AuxiliaryCli /> : active === "ownership" ? <>
           <label>Ownership state <select value={ownershipState} onChange={(event) => setOwnershipState(event.target.value)}>{OWNERSHIP_STATES.map((state) => <option key={state}>{state}</option>)}</select></label>
           <p className="cli-note">installed-state-ownership candidate character specimens. {ownership.proves} Exit {ownership.exit}. No runtime behavior is proven.</p>
           <div className="terminal" data-cli-ownership={ownershipState} data-cli-ownership-exit={ownership.exit}><div className="terminal-bar"><i /><i /><i /><span>text · stderr then stdout</span></div><pre tabIndex={0}><code><b>$ {ownership.command}</b>{"\n"}{ownership.stderr ? <em>{ownership.stderr}</em> : null}{ownership.stdout}</code></pre></div>

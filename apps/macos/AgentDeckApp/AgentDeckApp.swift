@@ -1,5 +1,6 @@
 @_spi(DesktopApp) import AgentDeckShared
 import AppKit
+import Observation
 import SwiftUI
 import WidgetKit
 
@@ -107,6 +108,7 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 	private let sourceHome: URL
 	private let helperRunner: EmbeddedHelperRunner
 	private var sourceMonitor: DesktopSourceChangeMonitor?
+	private var claudeQuotaWatcher: ClaudeQuotaFileWatcher?
 	private var automaticUpdates: DesktopAutomaticUpdates?
 	#if AGENTDECK_PERF
 	private var perfDriver: PerfDriver?
@@ -333,6 +335,8 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			PerfTrace.flush()
 		quotaSchedule?.cancel()
 		periodicDriver.cancel()
+		claudeQuotaWatcher?.setEnabled(false)
+		claudeQuotaWatcher = nil
 		if let wakeObserver {
 			NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
 		}
@@ -377,10 +381,17 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		) { [weak self] _ in
 			Task { @MainActor in self?.automaticUpdates?.didWake() }
 		}
+		let watcher = ClaudeQuotaFileWatcher(fileURL: sourceHome.appendingPathComponent(".claude.json")) { [weak self] in
+			guard let self, self.preferences.quotaProbeEnabled else { return }
+			await self.refreshCoordinator.requestLocalQuotaRefresh()
+		}
+		claudeQuotaWatcher = watcher
+		updateClaudeQuotaWatcher()
 		quotaSchedule = Task { [weak self] in
 			while !Task.isCancelled {
-				try? await Task.sleep(for: DesktopRefreshPeriodicDriver.evaluatorInterval)
-				guard let self else { continue }
+				do { try await Task.sleep(for: DesktopRefreshPeriodicDriver.evaluatorInterval) }
+				catch { return }
+				guard let self else { return }
 				// Codex PR #5 twelfth review, P1: this tick is this app's only
 				// recurring caller into the quota probe itself, not merely alert
 				// evaluation -- gating it on alerts too meant a user with reading
@@ -391,6 +402,17 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 				await self.periodicDriver.tick(quotaEnabled: self.preferences.quotaProbeEnabled)
 			}
 		}
+	}
+
+	private func updateClaudeQuotaWatcher() {
+		guard let claudeQuotaWatcher else { return }
+		let enabled = withObservationTracking {
+			preferences.quotaProbeEnabled
+		} onChange: { [weak self] in
+			// Observe again after the change has been committed to preferences.
+			Task { @MainActor in self?.updateClaudeQuotaWatcher() }
+		}
+		claudeQuotaWatcher.setEnabled(enabled)
 	}
 
 	#if DEBUG

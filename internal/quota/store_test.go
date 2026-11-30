@@ -57,6 +57,27 @@ func TestStoreRecordAndWindows(t *testing.T) {
 	}
 }
 
+func TestStoreRecordPersistsAndReplacesAccountEvidence(t *testing.T) {
+	store, db := openTestStore(t)
+	ctx := context.Background()
+	obs := Observation{
+		Client: ClientClaude, WindowKey: "five_hour", Source: SourceClaudeStatusLine,
+		ObservedAt: time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC), UsedPercent: 25,
+	}
+	for _, evidence := range []int{1, 0} {
+		obs.AccountEvidence = evidence
+		accepted, _, _, err := store.Record(ctx, obs)
+		if err != nil || !accepted {
+			t.Fatalf("Record with account evidence %d: accepted=%t, err=%v", evidence, accepted, err)
+		}
+		var stored int
+		if err := db.QueryRowContext(ctx, `SELECT account_evidence FROM quota_windows_v2 WHERE client='claude' AND window_key='five_hour'`).Scan(&stored); err != nil || stored != evidence {
+			t.Fatalf("stored account evidence=%d, want %d: %v", stored, evidence, err)
+		}
+		obs.ObservedAt = obs.ObservedAt.Add(time.Minute)
+	}
+}
+
 func TestStoreRecordDetectsResetAndPersistsStickyValue(t *testing.T) {
 	store, _ := openTestStore(t)
 	ctx := context.Background()

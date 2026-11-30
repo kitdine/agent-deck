@@ -1,0 +1,34 @@
+{
+  "oauthAccount": {
+    "accountUuid": "9c5b25b4-4444-4000-8000-000000000011",
+    "emailAddress": "local-fixture@example.test",
+    "displayName": "Synthetic User",
+    "organizationUuid": "9c5b25b4-4444-4000-8000-000000000022",
+    "organizationName": "Example Organization",
+    "organizationType": "claude_max",
+    "organizationRateLimitTier": "default_claude_max_5x"
+  },
+  "cachedUsageUtilization": {
+    "accountUuid": "9c5b25b4-4444-4000-8000-000000000011",
+    "fetchedAtMs": 1795708800000,
+    "utilization": {
+      "five_hour": {"utilization": 13, "resets_at": "2026-11-26T17:00:00.439222+00:00", "limit_dollars": null, "used_dollars": null, "remaining_dollars": null, "locked_reason": null},
+      "seven_day": {"utilization": 24, "resets_at": "2026-11-30T17:00:00.439240+00:00", "limit_dollars": null, "used_dollars": null, "remaining_dollars": null, "locked_reason": null},
+      "seven_day_opus": null,
+      "seven_day_sonnet": null,
+      "limits": [
+        {"kind": "session", "group": "session", "percent": 13, "severity": "normal", "resets_at": "2026-11-26T17:00:00.439222+00:00", "scope": null, "is_active": true},
+        {"kind": "weekly_all", "group": "weekly", "percent": 24, "severity": "normal", "resets_at": "2026-11-30T17:00:00.439240+00:00", "scope": null, "is_active": false},
+        {
+          "kind": "weekly_scoped",
+          "group": "weekly",
+          "percent": 7,
+          "severity": "normal",
+          "resets_at": "2026-11-30T17:00:00+00:00",
+          "scope": {"model": {"id": null, "display_name": "Fable"}, "surface": null},
+          "is_active": false
+        }
+      ]
+    }
+  }
+}

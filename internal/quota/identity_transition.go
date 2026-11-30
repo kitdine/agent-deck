@@ -114,7 +114,7 @@ func (s *Store) ApplyClaudeIdentity(ctx context.Context, cycle RefreshCycle, obs
 		}
 		next, reason := nextClaudeBaseline(prior, obs)
 		if _, err := conn.ExecContext(ctx, `UPDATE quota_identities SET baseline_kind=?,baseline_correlation=?,
-			baseline_key_id=?,baseline_observed_at=? WHERE client='claude'`, next.kind, next.correlation, next.keyID, timeValue(cycle.at)); err != nil {
+			baseline_key_id=?,baseline_observed_at=? WHERE client='claude'`, next.kind, next.correlation, next.keyID, timeValue(identityObservedAt(cycle, obs))); err != nil {
 			return false, err
 		}
 		if reason != "" {
@@ -124,6 +124,12 @@ func (s *Store) ApplyClaudeIdentity(ctx context.Context, cycle RefreshCycle, obs
 				return false, err
 			}
 			if err := beforeCommit(ctx, result.Generation); err != nil {
+				return false, err
+			}
+		}
+		if prior.kind == "" && next.keyID != "" {
+			// The first baseline has no earlier key to report a reset against.
+			if err := invalidateClaudeSamplesForKey(ctx, conn, next.keyID); err != nil {
 				return false, err
 			}
 		}
@@ -139,31 +145,46 @@ func (s *Store) ApplyClaudeIdentity(ctx context.Context, cycle RefreshCycle, obs
 	return result, err
 }
 
+func identityObservedAt(cycle RefreshCycle, obs IdentityObservation) time.Time {
+	if !obs.observedAt.IsZero() {
+		return obs.observedAt
+	}
+	return cycle.at
+}
+
 func writeIdentity(ctx context.Context, q quotaSQL, client Client, cycle RefreshCycle, obs IdentityObservation, base, until time.Time) error {
-	at := timeValue(cycle.at)
+	at := timeValue(identityObservedAt(cycle, obs))
+	source := obs.source
+	if source == "" {
+		source = PlanSourceClaudeAuthStatus
+		if client == ClientCodex {
+			source = PlanSourceCodexAccountRead
+		}
+	}
 	if obs.Failure != "" {
 		_, err := q.ExecContext(ctx, `INSERT INTO quota_identities(client,attempt_cycle_seq,attempted_at,attempt_failure,
-			failure_cycle_seq,backoff_base_at,backoff_until) VALUES(?,?,?,?,?,?,?)
+			failure_cycle_seq,backoff_base_at,backoff_until,identity_source) VALUES(?,?,?,?,?,?,?,?)
 			ON CONFLICT(client) DO UPDATE SET attempt_cycle_seq=excluded.attempt_cycle_seq,attempted_at=excluded.attempted_at,
 			attempt_failure=excluded.attempt_failure,failure_cycle_seq=excluded.failure_cycle_seq,
-			backoff_base_at=excluded.backoff_base_at,backoff_until=excluded.backoff_until`,
-			client, cycle.seq, at, obs.Failure, cycle.seq, timeValue(base), timeValue(until))
+			backoff_base_at=excluded.backoff_base_at,backoff_until=excluded.backoff_until,
+			identity_source=CASE WHEN success_cycle_seq=0 THEN excluded.identity_source ELSE identity_source END`,
+			client, cycle.seq, at, obs.Failure, cycle.seq, timeValue(base), timeValue(until), source)
 		return err
 	}
-	plans, err := encodePlanSources(obs.Display.Plan)
+	plans, err := encodePlanSources(source, obs.Display.Plan)
 	if err != nil {
 		return err
 	}
 	_, err = q.ExecContext(ctx, `INSERT INTO quota_identities(client,attempt_cycle_seq,attempted_at,
-		success_cycle_seq,success_state,success_observed_at,account_kind,email_masked,org_kind,org_name,plan_sources_json)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?)
+		success_cycle_seq,success_state,success_observed_at,account_kind,email_masked,org_kind,org_name,plan_sources_json,identity_source)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(client) DO UPDATE SET attempt_cycle_seq=excluded.attempt_cycle_seq,attempted_at=excluded.attempted_at,
 		attempt_failure='',failure_cycle_seq=0,backoff_base_at='',backoff_until='',success_cycle_seq=excluded.success_cycle_seq,
 		success_state=excluded.success_state,success_observed_at=excluded.success_observed_at,account_kind=excluded.account_kind,
 		email_masked=excluded.email_masked,org_kind=excluded.org_kind,org_name=excluded.org_name,plan_sources_json=excluded.plan_sources_json,
-		association='',association_cycle_seq=0`,
+		identity_source=excluded.identity_source,association='',association_cycle_seq=0`,
 		client, cycle.seq, at, cycle.seq, obs.State, at, obs.accountKind, obs.Display.EmailMasked,
-		obs.Display.OrganizationKind, obs.Display.OrganizationName, plans)
+		obs.Display.OrganizationKind, obs.Display.OrganizationName, plans, source)
 	return err
 }
 
@@ -183,7 +204,8 @@ func invalidateClaude(ctx context.Context, q quotaSQL, gen Generation, at time.T
 		VALUES('claude',?,?,?,'blocked') ON CONFLICT(client) DO UPDATE SET
 		context_generation=excluded.context_generation,invalidated_at=excluded.invalidated_at,invalidated_reason=excluded.invalidated_reason,
 		capture_gate='blocked',confirmed_generation=-1,capture_open_boot='',capture_open_mono=0,
-		source='',observed_at='',cycle_seq=0,failure='',failure_at='',backoff_until='',failure_observed_at='',failure_detail=''`,
+		source='',observed_at='',cycle_seq=0,failure='',failure_at='',backoff_until='',failure_observed_at='',failure_detail='',
+		usage_attempted_at='',usage_unchanged_runs=0,usage_interval_seconds=0`,
 		gen, timeValue(at), reason)
 	return err
 }

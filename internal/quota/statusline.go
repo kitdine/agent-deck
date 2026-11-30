@@ -130,7 +130,7 @@ func ChainStatusLine(ctx context.Context, priorCommand string, stdin []byte, std
 // time this runs the chain — ChainStatusLine — has already completed and
 // nothing here can still affect it. Callers must call this only after
 // ChainStatusLine, never before or concurrently with it.
-func RecordStatusLinePayload(ctx context.Context, store *Store, stdin []byte, observedAt time.Time, stamp *BootStamp) {
+func RecordStatusLinePayload(ctx context.Context, store *Store, stdin []byte, observedAt time.Time, stamp *BootStamp, readAccount func() StatusLineAccountEvidence) {
 	if store == nil {
 		return
 	}
@@ -139,6 +139,10 @@ func RecordStatusLinePayload(ctx context.Context, store *Store, stdin []byte, ob
 		return
 	}
 	if windows := MapStatusLineObservations(payload, observedAt); len(windows) > 0 {
-		_, _ = store.RecordStatusLineCapture(ctx, observedAt, stamp, windows)
+		var account StatusLineAccountEvidence
+		if readAccount != nil {
+			account = readAccount()
+		}
+		_, _ = store.RecordStatusLineCapture(ctx, observedAt, stamp, windows, account.comparison)
 	}
 }

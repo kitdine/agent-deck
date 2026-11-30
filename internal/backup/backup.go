@@ -241,13 +241,24 @@ func preparePortableCore(ctx context.Context, snapshotPath, compactPath string) 
 			return err
 		}
 	}
+	var version int
+	if err = conn.QueryRowContext(ctx, "SELECT version FROM schema_metadata").Scan(&version); err != nil {
+		return err
+	}
+	scrubEnvelope := `UPDATE quota_envelopes_v2 SET cycle_seq=0,context_generation=0,invalidated_at='',invalidated_reason='',
+            capture_gate='open_initial',confirmed_generation=-1,capture_open_boot='',capture_open_mono=0,
+            failure_detail='',plan_unsafe=0`
+	scrubWindow := "UPDATE quota_windows_v2 SET cycle_seq=0,context_generation=0"
+	if version >= store.ClaudeLocalQuotaSchemaVersion {
+		scrubEnvelope += ",usage_attempted_at='',usage_unchanged_runs=0,usage_interval_seconds=0"
+		scrubWindow += ",account_evidence=0"
+	}
 	for _, statement := range []string{
+		// Deleting identities also removes all identity_source values.
 		"DELETE FROM quota_identities",
 		"UPDATE quota_cycle SET seq=0,revalidate_seq=0",
-		`UPDATE quota_envelopes_v2 SET cycle_seq=0,context_generation=0,invalidated_at='',invalidated_reason='',
-            capture_gate='open_initial',confirmed_generation=-1,capture_open_boot='',capture_open_mono=0,
-            failure_detail='',plan_unsafe=0`,
-		"UPDATE quota_windows_v2 SET cycle_seq=0,context_generation=0",
+		scrubEnvelope,
+		scrubWindow,
 		// A generation reset can collapse multiple notice keys.
 		"DELETE FROM quota_alert_notices_v2 WHERE context_generation<>0",
 	} {
@@ -303,6 +314,18 @@ func validatePortableQuotaCore(ctx context.Context, path string) error {
 	}
 	if integrity != "ok" || free != 0 || identities != 0 || samples != 0 {
 		return errors.New("portable core did not pass quota cleanup checks")
+	}
+	if version >= store.ClaudeLocalQuotaSchemaVersion {
+		var hasLocalQuotaState bool
+		if err := db.QueryRowContext(ctx, `SELECT
+			EXISTS(SELECT 1 FROM quota_windows_v2 WHERE account_evidence<>0) OR
+			EXISTS(SELECT 1 FROM quota_envelopes_v2 WHERE usage_attempted_at<>'' OR usage_unchanged_runs<>0 OR usage_interval_seconds<>0)`,
+		).Scan(&hasLocalQuotaState); err != nil {
+			return err
+		}
+		if hasLocalQuotaState {
+			return errors.New("portable core retains local quota attribution or scheduling state")
+		}
 	}
 	return nil
 }
