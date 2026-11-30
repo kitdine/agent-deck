@@ -529,7 +529,7 @@ func TestRunWithUnreadableSourceIsExactOnlyWhenProvenUnchanged(t *testing.T) {
 			var exact, stale, bound int
 			var reason string
 			if err := core.DB.QueryRow(`SELECT exact,ambiguity_reason FROM usage_runs WHERE id<>7 AND ended_at IS NOT NULL`).Scan(&exact, &reason); err != nil {
-				t.Fatal(err)
+				t.Fatalf("exit=%d output=%s err=%v", exit, output, err)
 			}
 			if row.exact != (exit == 0) || row.exact != (exact == 1) || row.exact != (reason == "") || !row.exact && (exit != 1 || reason != "wrapper_cleanup_failed" || !strings.Contains(output, `"code":"runtime_error"`)) {
 				t.Fatalf("exit=%d exact=%d reason=%q output=%s", exit, exact, reason, output)

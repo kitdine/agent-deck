@@ -2788,6 +2788,62 @@ func TestExactRunBindsOnlyItsTimeRangeAndStaleRecovery(t *testing.T) {
 	}
 }
 
+// A background scan may commit while a run starts.
+func TestStartRunWaitsForAConcurrentCommit(t *testing.T) {
+	ctx := context.Background()
+	root := filepath.Join(t.TempDir(), "state")
+	s, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err = s.Exec(ctx, `INSERT INTO providers(id,name,endpoint,credential_ref,multiplier,created_at,updated_at) VALUES(1,'p','https://fixture.invalid','ref','2','2026-07-13T00:00:00Z','2026-07-13T00:00:00Z'); INSERT INTO provider_selections(provider_id,client,provider_name_snapshot,endpoint_snapshot,multiplier_snapshot,selected_at) VALUES(1,'codex','p','https://fixture.invalid','2','2026-07-13T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	tx, err := other.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `UPDATE providers SET updated_at='2026-07-14T00:00:00Z'`); err != nil {
+		t.Fatal(err)
+	}
+	service := New(s, "")
+	service.ClientProcesses = func(string) ([]int, error) { return nil, nil }
+	// The lock holder never commits: the first statement must meet the lock. A
+	// statement that reads before it would leave the insert to fail instead.
+	s.DB.SetMaxOpenConns(1)
+	if _, err = s.DB.Exec("PRAGMA busy_timeout=20"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = service.StartRun(ctx, "codex", 123); err == nil || !strings.Contains(err.Error(), "SQLITE_BUSY") || strings.Contains(err.Error(), "exact run overlap") {
+		t.Fatalf("err=%v", err)
+	}
+	if _, err = s.DB.Exec("PRAGMA busy_timeout=60000"); err != nil {
+		t.Fatal(err)
+	}
+	committed := make(chan error, 1)
+	service.ClientProcesses = func(string) ([]int, error) {
+		time.AfterFunc(100*time.Millisecond, func() { committed <- tx.Commit() })
+		return nil, nil
+	}
+	run, _, err := service.StartRun(ctx, "codex", 123)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = <-committed; err != nil {
+		t.Fatal(err)
+	}
+	if exact, reason, err := service.RunStatus(ctx, run); err != nil || !exact || reason != "" {
+		t.Fatalf("exact=%t reason=%q err=%v", exact, reason, err)
+	}
+}
+
 func TestStartRunUsesCompletedOfficialSwitch(t *testing.T) {
 	for _, withPriorBearer := range []bool{false, true} {
 		name := "clean"

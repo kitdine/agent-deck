@@ -2804,15 +2804,17 @@ func (s *Service) StartRun(ctx context.Context, client string, pid int) (int64, 
 		return 0, time.Time{}, err
 	}
 	defer tx.Rollback()
+	// The write comes first: a transaction that reads before it writes fails at
+	// once, without waiting, when a background scan commits in between.
+	if _, err := tx.ExecContext(ctx, "UPDATE usage_runs SET exact=0,ambiguity_reason='managed_client_overlap' WHERE client=? AND ended_at IS NULL AND exact=1", client); err != nil {
+		return 0, time.Time{}, err
+	}
 	var active int
 	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM usage_runs WHERE client=? AND ended_at IS NULL", client).Scan(&active); err != nil {
 		return 0, time.Time{}, err
 	}
 	if active > 0 {
 		exact, reason = 0, "managed_client_overlap"
-		if _, err := tx.ExecContext(ctx, "UPDATE usage_runs SET exact=0,ambiguity_reason='managed_client_overlap' WHERE client=? AND ended_at IS NULL AND exact=1", client); err != nil {
-			return 0, time.Time{}, err
-		}
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO usage_runs(client,provider,multiplier,started_at,process_pid,exact,ambiguity_reason) VALUES(?,?,?,?,?,?,?)`, client, name, mult, start.Format(time.RFC3339Nano), pid, exact, reason)
 	if err != nil {
