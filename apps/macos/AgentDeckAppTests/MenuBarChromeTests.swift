@@ -1823,15 +1823,22 @@ extension MenuBarChromeTests {
 	private func renderedQuotaText(_ hosting: NSView, language: String, checkGeometry: Bool = false) throws -> [String] {
 		let results = try renderedQuotaObservations(hosting, language: language)
 		if checkGeometry {
-			let frames = results.map(\.boundingBox)
+			// Vision can read a short progress-bar fill as "-"; only text counts.
+			let texts = results.compactMap { result -> (frame: CGRect, text: String)? in
+				guard let text = result.topCandidates(1).first?.string,
+					text.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
+				return (result.boundingBox, text)
+			}
+			XCTAssertFalse(texts.isEmpty)
 			let inset = 10 / hosting.bounds.width
-			for (index, frame) in frames.enumerated() {
-				XCTAssertGreaterThanOrEqual(frame.minX, inset)
-				XCTAssertLessThanOrEqual(frame.maxX, 1 - inset)
-				for other in frames.dropFirst(index + 1) {
-					let overlap = frame.intersection(other)
+			for (index, (frame, text)) in texts.enumerated() {
+				XCTAssertGreaterThanOrEqual(frame.minX, inset, text)
+				XCTAssertLessThanOrEqual(frame.maxX, 1 - inset, text)
+				for other in texts.dropFirst(index + 1) {
+					let overlap = frame.intersection(other.frame)
 					let area = overlap.isNull ? 0 : overlap.width * overlap.height
-					XCTAssertLessThanOrEqual(area, 0.05 * min(frame.width * frame.height, other.width * other.height))
+					let smaller = min(frame.width * frame.height, other.frame.width * other.frame.height)
+					XCTAssertLessThanOrEqual(area, 0.05 * smaller, "\(text) | \(other.text)")
 				}
 			}
 		}

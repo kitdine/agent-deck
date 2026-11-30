@@ -204,3 +204,34 @@ CLQ-T7-R5-F1 closed：两端互换期限长短，各在短的一端到期前只�
 - **未执行**：真实 WidgetKit 桌面验收（需用户同意后进行，列为专题收尾项）；VoiceOver 按常设授权跳过；原型的 `widgetContrast` 因 `axe-core` 未安装未执行，色调对比度由原生测试断言覆盖的部分以测试为准。
 
 完成门禁：NOT_VERIFIED
+
+## Round 7 — 2026-11-29
+
+### 📋 CI 修复复评
+
+📊 总分 9/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：Codex `gpt-6.2-sol`，reasoningEffort low，冷上下文只读，请求号 `v080-claude-local-quota-t7-rereview-e11-ci1`。增量作者为 Claude Code 主控。
+- **Reviewed state**：`d4054b12` 之上的未提交单文件测试增量 `apps/macos/AgentDeckAppTests/MenuBarChromeTests.swift`，`git diff` 输出 SHA-256 `cdec1f79e0c276f7c07e0e4e20264c1dbc033326d6ff88326574d164ddef6944`。
+- **Method**：只读核对 OCR 辅助函数、唯一调用点、夹具与渲染分支。运行与变异由主控执行：修复后用例通过；重叠上限收紧到 4% 仍通过（原检查的本机比例为 4.87%）；产品代码把身份信息上移 9 pt 时重叠断言失败。
+- **触发**：PR #92 的 desktop 任务中 `testUnifiedQuotaCardsRenderConfirmedCodexAndClaude` 失败。Vision 把 5% 的短进度条识别成「-」，与其上方「7d window」的识别框重叠 6.9%，超过 5% 上限；八张渲染中只有这一对重叠，文字本身没有相互遮挡。
+
+#### 🔴 必须修复
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+几何检查只统计含字母或数字的识别结果，边距与两两重叠的断言保留，并要求至少有一个文字框；内容断言仍使用全部识别结果。
+
+#### 📝 总结
+
+只改测试，产品代码与第 6 轮一致。
+
+完成门禁：NOT_VERIFIED
