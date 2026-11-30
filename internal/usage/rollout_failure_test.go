@@ -815,7 +815,7 @@ func TestRemovedSourceIsNotHiddenByLaterLink(t *testing.T) {
 }
 
 // Coverage accepts exactly the checkpoints the inventory reuses.
-func TestUnchangedCoverageAcceptsReusableParserVersions(t *testing.T) {
+func TestUnchangedCoverageAcceptsOnlyTheCurrentParserVersion(t *testing.T) {
 	ctx := context.Background()
 	for name, row := range map[string]struct {
 		client  string
@@ -823,7 +823,7 @@ func TestUnchangedCoverageAcceptsReusableParserVersions(t *testing.T) {
 		current bool
 	}{
 		"current codex": {"codex", ParserVersion, true}, "current claude": {"claude", ParserVersion, true},
-		"reusable claude": {"claude", 7, true}, "old codex": {"codex", 7, false}, "old claude": {"claude", 6, false},
+		"codex without facts": {"codex", 8, false}, "claude without facts": {"claude", 8, false}, "old codex": {"codex", 7, false}, "old claude": {"claude", 7, false},
 		"replayed codex": {"codex", replayParserVersion, false}, "replayed claude": {"claude", replayParserVersion, false},
 	} {
 		s := identityService(t)

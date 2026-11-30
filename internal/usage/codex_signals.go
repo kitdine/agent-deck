@@ -12,13 +12,14 @@ const codexSignalCursorPrefix = "codex-signal-cursor:"
 // is next seen.
 const replayParserVersion = -1
 
-func usageParserOutdated(client string, version int) bool {
-	// This compatibility exception belongs only to the Codex-only version 8
-	// change; a later parser update must not silently reuse Claude version 7.
-	if ParserVersion == 8 && client == "claude" && version == 7 {
-		return false
-	}
+func usageParserOutdated(version int) bool {
 	return version != ParserVersion
+}
+
+// factsOnlyUpgrade reports whether ParserVersion 9 differs from the parser of
+// a checkpoint only by request facts. A later parser must not reuse it.
+func factsOnlyUpgrade(client string, version int) bool {
+	return ParserVersion == 9 && (version == 8 || client == "claude" && version == 7)
 }
 
 // Like the Claude pending marker, this is private source-cursor metadata, not

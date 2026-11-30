@@ -724,7 +724,7 @@ func TestUsageParserVersionBackfillsWorkSignalExtractionWithoutSensitiveContent(
 	if _, err = database.Exec(ctx, `DELETE FROM usage_tool_calls WHERE source_path=?`, source); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = database.Exec(ctx, `UPDATE usage_source_files SET parser_version=? WHERE path=?`, usageParserVersion-1, source); err != nil {
+	if _, err = database.Exec(ctx, `UPDATE usage_source_files SET parser_version=4 WHERE path=?`, source); err != nil {
 		t.Fatal(err)
 	}
 	progress := &scanProgressRecorder{}

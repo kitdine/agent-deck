@@ -37,9 +37,14 @@ var bundledCatalog []byte
 const (
 	bundledCatalogSourceURL       = "bundled://agentdeck/model-prices.json"
 	legacyBundledCatalogSourceURL = "bundled://config/model-prices.json"
+	// ParserVersion 9 records the pricing facts of each request. Sources of both
+	// clients are read once so that requests stored by an earlier version gain
+	// the facts their transcript still proves. Nothing else differs from version
+	// 8, or from version 7 for Claude, so their stored rows are kept as they are.
+	//
 	// ParserVersion 8 restores current Codex user envelopes and pending cursor
-	// context. Only Codex version 7 sources require this replay; the Claude
-	// parser is unchanged, so its version 7 sources remain compatible.
+	// context.
+	//
 	// ParserVersion 7 captures each transcript's opening record as the
 	// session's process start. It is only readable from offset zero, so version 6
 	// sources must be re-read: an incremental scan skips a file whose size and
@@ -50,7 +55,7 @@ const (
 	// read-shaped shell flag used by workflow rework metrics. Version 5 sources
 	// must be re-read after schema v21 replaces the reserved signal table, or an
 	// upgraded store would expose empty signals until every source changed.
-	ParserVersion      = 8
+	ParserVersion      = 9
 	usageParserVersion = ParserVersion
 	// sessionStartLayout is RFC3339 with the fraction always written to nine
 	// digits. time.RFC3339Nano drops trailing zeros, which makes its lexical
@@ -936,7 +941,7 @@ func (s *Service) Inventory(ctx context.Context) (Inventory, error) {
 		case entry.readError != nil:
 			inventory.Mutated = append(inventory.Mutated, entry.Path)
 			inventory.hidden = append(inventory.hidden, entry.Path)
-		case usageParserOutdated(entry.Client, previous.parserVersion):
+		case usageParserOutdated(previous.parserVersion):
 			inventory.Mutated = append(inventory.Mutated, entry.Path)
 			if previous.parserVersion != replayParserVersion && entry.Stable && previous.identity == entry.Identity && previous.size == entry.Size && previous.modified == entry.ModifiedAt && previous.changedAt == entry.ChangedAt {
 				parserVersionRereads++
@@ -1035,7 +1040,7 @@ func (s *Service) plannedAppendStart(ctx context.Context, entry InventoryEntry) 
 	if err != nil {
 		return 0, err
 	}
-	if identity != entry.Identity || usageParserOutdated(entry.Client, parserVersion) || cursor <= 0 || cursor >= entry.Size {
+	if identity != entry.Identity || usageParserOutdated(parserVersion) || cursor <= 0 || cursor >= entry.Size {
 		return 0, nil
 	}
 	file, err := s.open(entry.Path)
@@ -1170,11 +1175,13 @@ type preparedSource struct {
 	priorStarted                string
 	events                      []Event
 	tools                       []activity.Record
-	cursor                      int64
-	anchorHash                  string
-	file                        SourceFile
-	validateCaptured            func() error
-	readBytes                   int64
+	// facts are the committed requests a backfill read again.
+	facts            []Event
+	cursor           int64
+	anchorHash       string
+	file             SourceFile
+	validateCaptured func() error
+	readBytes        int64
 	// thread is the source thread identity this publication stores: carried
 	// from the checkpoint on an append, read from the source when the parse
 	// started at its beginning, and invalid while it is not yet assessed.
@@ -1217,12 +1224,12 @@ func (p *preparedSource) close() {
 
 // rows is the writer's work estimate for transaction sizing.
 func (p *preparedSource) rows() int {
-	return len(p.events) + len(p.tools) + len(p.state.signals) + 1
+	return len(p.facts) + len(p.events) + len(p.tools) + len(p.state.signals) + 1
 }
 
 // weight estimates the result's resident bytes for the admission budget.
 func (p *preparedSource) weight() int64 {
-	return int64(len(p.events)+len(p.tools)+len(p.state.signals))*512 + p.readBytes
+	return int64(len(p.facts)+len(p.events)+len(p.tools)+len(p.state.signals))*512 + p.readBytes
 }
 
 // usageCheckpoint is the committed per-source state a reduce starts from. The
@@ -1354,7 +1361,7 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 	p.checkpoint = checkpoint
 	oldIdentity, oldSize, oldModified, oldChanged, oldHash := checkpoint.identity, checkpoint.size, checkpoint.modified, checkpoint.changed, checkpoint.hash
 	activityParser.SetMachineIdentity(s.activityMachineIdentity(ctx))
-	parserOutdated := found && usageParserOutdated(client, checkpoint.parserVersion)
+	parserOutdated := found && usageParserOutdated(checkpoint.parserVersion)
 	stableMetadata := found && !parserOutdated && entry.Stable && oldChanged != 0 && oldChanged == entry.ChangedAt && oldIdentity == entry.Identity && oldSize == entry.Size && oldModified == entry.ModifiedAt
 	if !forceRebuild && stableMetadata {
 		if coordinator != nil {
@@ -1365,7 +1372,22 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 	}
 	events := make([]Event, 0)
 	toolActivities := make([]activity.Record, 0)
+	// A backfill reads the committed records before factsEnd again, only for
+	// their request facts. Later records are reduced from the checkpoint.
+	reparse := parserOutdated && !factsOnlyUpgrade(client, checkpoint.parserVersion)
+	backfill := parserOutdated && !reparse && !forceRebuild
+	factsEnd, facts := int64(0), []Event(nil)
+	factsState := parseState{codexCumulative: map[string]map[string]int64{}}
 	consume := func(value map[string]any, malformed bool, recordOffset int64) {
+		if recordOffset < factsEnd {
+			if !malformed {
+				if ev, ok := parse(client, value, &factsState, path, recordOffset); ok && ev.Key != "" {
+					facts = append(facts, ev)
+				}
+				state.codexProducerVersion = factsState.codexProducerVersion
+			}
+			return
+		}
 		if malformed {
 			r["malformed"]++
 			return
@@ -1409,20 +1431,25 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 		}
 		var capture ingest.RolloutCapture
 		reappeared := found && checkpoint.changed < 0
-		fullReplay := forceRebuild || reappeared || parserOutdated
+		fullReplay := forceRebuild || reappeared || reparse
+		backfill = backfill && !reappeared
 		generationChanged := oldIdentity != entry.Identity || oldSize != entry.Size || oldChanged != entry.ChangedAt || oldModified != entry.ModifiedAt
-		tryPrefix := found && !parserOutdated && (!forceRebuild || generationChanged)
+		tryPrefix := found && !reparse && (generationChanged || !forceRebuild && !backfill)
 		if tryPrefix {
 			capture, err = read(cursor, func(proof ingest.PrefixProof) bool {
 				return ingest.MatchPrefix(oldHash, proof, false)
-			}, !fullReplay)
+			}, !fullReplay && !backfill)
 		}
 		sourceMutated := found && (errors.Is(err, ingest.ErrRolloutPrefix) || (!tryPrefix && generationChanged))
 		if err != nil && !errors.Is(err, ingest.ErrRolloutPrefix) {
 			return p, ingest.SourceFailure(entry.source(), err)
 		}
-		reset := found && (forceRebuild || parserOutdated || sourceMutated)
-		if !tryPrefix || fullReplay || sourceMutated {
+		reset := found && (forceRebuild || reparse || sourceMutated)
+		switch {
+		case backfill && !sourceMutated:
+			factsEnd = cursor
+			capture, err = read(0, nil, true)
+		case !tryPrefix || fullReplay || sourceMutated:
 			state = parseState{codexCumulative: map[string]map[string]int64{}}
 			activityParser = activity.NewParser(client, path)
 			activityParser.SetMachineIdentity(s.activityMachineIdentity(ctx))
@@ -1439,9 +1466,9 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 		}
 		p.found, p.reset, p.sourceMutated = found, reset, sourceMutated
 		p.state, p.priorStarted, p.events, p.tools = state, priorStarted, events, toolActivities
-		p.cursor = capture.Cursor
+		p.facts, p.cursor = facts, capture.Cursor
 		p.anchorHash = ingest.PackPrefix(capture.Complete.Anchor, capture.Complete.Digest, capture.Incomplete)
-		p.checkpointOnly = found && !fullReplay && !reset && cursor == capture.Cursor
+		p.checkpointOnly = found && !fullReplay && !reset && !backfill && cursor == capture.Cursor
 		p.validateCaptured = func() error {
 			if err := capture.Validate(); err != nil {
 				return ingest.SourceFailure(entry.source(), err)
@@ -1480,8 +1507,17 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 		oldAnchor, _, _ := ingest.UnpackPrefix(oldHash)
 		appendOnly = hash(previousAnchor) == oldAnchor
 	}
+	// A backfill derives facts from the whole prefix, so a recorded digest of
+	// it must still match.
+	if _, digest, _ := ingest.UnpackPrefix(oldHash); appendOnly && backfill && digest != "" {
+		observed, digestErr := ingest.ExtendPrefix(ctx, file, 0, cursor, "")
+		if digestErr != nil {
+			return p, digestErr
+		}
+		appendOnly = ingest.MatchPrefix(oldHash, ingest.PrefixProof{Digest: observed}, false)
+	}
 	sourceMutated := !appendOnly && found
-	reset := sourceMutated || parserOutdated || (forceRebuild && found)
+	reset := sourceMutated || reparse || (forceRebuild && found)
 	if reset {
 		cursor = 0
 		state = parseState{codexCumulative: map[string]map[string]int64{}}
@@ -1491,6 +1527,8 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 			r["source_resets"]++
 		}
 		r["replaced"]++
+	} else if backfill {
+		factsEnd, cursor = cursor, 0
 	}
 	var data []byte
 	var sharedStream *ingest.Stream
@@ -1569,7 +1607,7 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 	}
 	p.found, p.reset, p.sourceMutated = found, reset, sourceMutated
 	p.state, p.priorStarted, p.events, p.tools = state, priorStarted, events, toolActivities
-	p.cursor, p.anchorHash = cursor, hash(anchor)
+	p.facts, p.cursor, p.anchorHash = facts, cursor, hash(anchor)
 	if client == "codex" {
 		var digest string
 		if sharedStream == nil {
@@ -1673,6 +1711,45 @@ func publishFacts(ctx context.Context, tx *sql.Tx, path string, threads []string
 	return nil
 }
 
+// publishRequestFacts adds the facts of requests that path already stored and
+// changes nothing else of them. A request owned by another source, or stored
+// with other values than its transcript proves, keeps what it has.
+func publishRequestFacts(ctx context.Context, tx *sql.Tx, path string, events []Event, r map[string]int) error {
+	if len(events) == 0 {
+		return nil
+	}
+	statement, err := tx.PrepareContext(ctx, backfillRequestFactsSQL)
+	if err != nil {
+		return err
+	}
+	defer statement.Close()
+	for _, e := range events {
+		at, err := time.Parse(time.RFC3339Nano, e.EventAt)
+		if err != nil {
+			return fmt.Errorf("invalid usage event timestamp %q: %w", e.EventAt, err)
+		}
+		e.EventAt = at.UTC().Format(time.RFC3339Nano)
+		facts, err := encodeRequestFacts(e)
+		if err != nil {
+			return err
+		}
+		if !facts.Valid {
+			continue
+		}
+		result, err := statement.ExecContext(ctx, facts.String, e.Key, path, e.EventAt, e.Model, e.Tokens["input_tokens"], e.Tokens["cached_input_tokens"], e.Tokens["output_tokens"], e.Tokens["cache_read_tokens"], e.Tokens["cache_creation_tokens"], e.Tokens["cache_write_5m_tokens"], e.Tokens["cache_write_1h_tokens"], e.Tokens["cache_write_tokens"])
+		if err != nil {
+			return err
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		r["updated"] += int(changed)
+		r["replaced"] += int(changed)
+	}
+	return nil
+}
+
 // publishPrepared writes one reduced source and its checkpoint in tx. The
 // caller has validated the captured range and owns the commit.
 func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSource) error {
@@ -1718,6 +1795,9 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 				return err
 			}
 		}
+	}
+	if err = publishRequestFacts(ctx, tx, path, p.facts, r); err != nil {
+		return err
 	}
 	for _, event := range p.events {
 		affected[event.Client+"\x00"+event.SessionID] = [2]string{event.Client, event.SessionID}
