@@ -106,3 +106,5 @@ subject: assemble
 **排除范围**：成员任务内部未受影响的行为见 `docs/topics/claude-local-quota/reviews/`；第一批自身内容见第 1 轮；操作者门禁 G1–G7 与桌面 WidgetKit 验收尚未执行；压缩会话修复另行合入。完整 XCTest 与两个架构的 Swift 构建未在本轮重跑。
 
 **门禁**：两批都合入后统一记录任务边界证据。本轮 PASS 只认证上述候选的装配兼容性。
+
+**评审后的增量**：PR #92 的 desktop 任务在 `d4054b12` 上因测试中的 OCR 几何检查误判而失败。修复只改 `apps/macos/AgentDeckAppTests/MenuBarChromeTests.swift` 与 `claude-quota-native` 评审记录，经独立复评通过（请求号 `v080-claude-local-quota-t7-rereview-e11-ci1`，见该记录第 7 轮）。source 变为 `21aefa2e8a710957605793a482428025a1479d3d`，tree `ab0fbf77ce7a7a23b86271753b6465051c55ecbd`，仍以 `47973047` 为祖先；产品代码与上述评审对象一致，装配结论不变。
