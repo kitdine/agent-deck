@@ -364,13 +364,15 @@ type streamEntry struct {
 }
 
 type Coordinator struct {
-	metrics   *Metrics
-	mu        sync.RWMutex
-	sources   []Source
-	entries   map[string]*streamEntry
-	active    map[string]bool
-	doneCh    map[string]chan struct{}
-	used      int64
+	metrics *Metrics
+	mu      sync.RWMutex
+	sources []Source
+	entries map[string]*streamEntry
+	active  map[string]bool
+	doneCh  map[string]chan struct{}
+	used    int64
+	// reading counts the admitted source reads not finished yet.
+	reading   int
 	budget    int64
 	workers   int
 	open      func(string) (sourceFile, error)
@@ -638,13 +640,13 @@ func (c *Coordinator) acquire(ctx context.Context, path string, weight int64) er
 	for {
 		c.mu.Lock()
 		entry := c.entries[filepath.Clean(path)]
-		allowed, reserved := c.used+weight <= c.budget, weight
-		if weight > c.budget {
-			allowed, reserved = c.used == 0, c.budget
-		}
-		if allowed {
+		// Reduced results may hold the whole budget until the writer reaches a
+		// source not read yet, so one read is always admitted.
+		reserved := min(weight, c.budget)
+		if c.used+weight <= c.budget || c.reading == 0 {
 			entry.weight = reserved
 			c.used += reserved
+			c.reading++
 			c.mu.Unlock()
 			return nil
 		}
@@ -955,8 +957,11 @@ func (c *Coordinator) finish(path string, tail []byte, err error) {
 				close(channel)
 			}
 			close(entry.finished)
-			c.used -= entry.weight
-			entry.weight = 0
+			if entry.weight > 0 {
+				c.used -= entry.weight
+				entry.weight = 0
+				c.reading--
+			}
 			c.broadcastLocked()
 		}
 	}
