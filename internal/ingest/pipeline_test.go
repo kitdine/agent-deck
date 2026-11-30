@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -95,6 +97,91 @@ func TestOrderedBudgetAdmitsHeadAndReleasesOnCommit(t *testing.T) {
 	// At most the uncommitted head group may exceed the budget.
 	if maxUsed > 3*25 {
 		t.Fatalf("results reserved past the head group: %d", maxUsed)
+	}
+}
+
+// Results of later sources hold the budget until the writer reaches the source
+// before them, whose shared read must still be admitted.
+func TestOrderedReadsHeadSourceWhileLaterResultsHoldBudget(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "head.jsonl")
+	if err := os.WriteFile(path, []byte("{}\n{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, budget := range []int64{10, 3 * 64 * 6} {
+		source := testSource(t, path)
+		coordinator := NewCoordinator([]Source{source}, Options{Budget: budget})
+		coordinator.ConsumerDone(ConsumerSession)
+		err := Ordered(ctx, 4, OrderedOptions{Workers: 2, Window: 4, Budget: coordinator},
+			func(index int) Reduced[int] {
+				if index > 0 {
+					return Reduced[int]{Value: index, Weight: budget}
+				}
+				for held := int64(0); held == 0; {
+					coordinator.mu.Lock()
+					held = coordinator.used
+					coordinator.mu.Unlock()
+					if ctx.Err() != nil {
+						return Reduced[int]{Err: ctx.Err()}
+					}
+					time.Sleep(time.Millisecond)
+				}
+				coordinator.Start(ctx)
+				snapshot, _, err := coordinator.Snapshot(ctx, path, ConsumerUsage)
+				if err == nil && len(snapshot.Records) != 2 {
+					err = errors.New("head source not read")
+				}
+				return Reduced[int]{Value: index, Weight: 1, Err: err}
+			},
+			func(int, int, bool) (bool, error) { return true, nil },
+			func() error { return nil })
+		if err != nil {
+			t.Fatalf("budget %d: %v", budget, err)
+		}
+		coordinator.mu.Lock()
+		used, reading := coordinator.used, coordinator.reading
+		coordinator.mu.Unlock()
+		if used != 0 || reading != 0 {
+			t.Fatalf("budget %d leaked: used=%d reading=%d", budget, used, reading)
+		}
+	}
+}
+
+// Beyond the one read that is always admitted, reads stay within the budget.
+func TestCoordinatorAdmitsOneReadBeyondTheBudget(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	var sources []Source
+	for _, name := range []string{"a.jsonl", "b.jsonl"} {
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sources = append(sources, testSource(t, path))
+	}
+	coordinator := NewCoordinator(sources, Options{Budget: 10})
+	coordinator.ConsumerDone(ConsumerSession)
+	if err := coordinator.Reserve(ctx, 10, func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.acquire(ctx, sources[0].Path, 100); err != nil {
+		t.Fatal(err)
+	}
+	blocked, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer stop()
+	if err := coordinator.acquire(blocked, sources[1].Path, 1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second read admitted beyond the budget: %v", err)
+	}
+	coordinator.finish(sources[0].Path, nil, nil)
+	if err := coordinator.acquire(ctx, sources[1].Path, 1); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.finish(sources[1].Path, nil, nil)
+	coordinator.Release(10)
+	if coordinator.used != 0 || coordinator.reading != 0 {
+		t.Fatalf("leaked: used=%d reading=%d", coordinator.used, coordinator.reading)
 	}
 }
 

@@ -350,6 +350,9 @@ var migrations = []migration{
 		`ALTER TABLE quota_envelopes_v2 ADD COLUMN usage_unchanged_runs INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE quota_envelopes_v2 ADD COLUMN usage_interval_seconds INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE quota_identities ADD COLUMN identity_source TEXT NOT NULL DEFAULT ''`,
+		// A database migrated by some development builds lacks the index of
+		// version 26, and classification then scans every tool call per turn.
+		`CREATE INDEX IF NOT EXISTS usage_tool_calls_turn ON usage_tool_calls(client,session_id,turn_index)`,
 	}},
 }
 

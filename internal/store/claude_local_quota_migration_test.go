@@ -53,3 +53,28 @@ func TestClaudeLocalQuotaMigrationPreservesQuotaRows(t *testing.T) {
 		})
 	}
 }
+
+// Some development builds left databases without the index of version 26.
+func TestClaudeLocalQuotaMigrationRestoresToolCallTurnIndex(t *testing.T) {
+	for _, statement := range []string{`SELECT 1`, `DROP INDEX usage_tool_calls_turn`} {
+		ctx := context.Background()
+		root := t.TempDir()
+		legacy := openCoreAtVersion(t, root, 36)
+		ownershipExec(t, legacy.DB, statement)
+		if err := legacy.Close(); err != nil {
+			t.Fatal(err)
+		}
+		core, err := Open(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer core.Close()
+		var definition string
+		if err := core.DB.QueryRow(`SELECT coalesce(max(sql),'') FROM sqlite_master WHERE type='index' AND name='usage_tool_calls_turn'`).Scan(&definition); err != nil {
+			t.Fatal(err)
+		}
+		if want := `CREATE INDEX usage_tool_calls_turn ON usage_tool_calls(client,session_id,turn_index)`; definition != want {
+			t.Errorf("%s: index=%q, want %q", statement, definition, want)
+		}
+	}
+}
