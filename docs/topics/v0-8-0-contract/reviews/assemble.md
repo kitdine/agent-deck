@@ -115,3 +115,5 @@ subject: assemble
 
 - 压缩的 Codex 会话：PR #93，合并提交 `2bdc8303e49278f5227c8184256b41b987290b97`，tree `decec36a81e6a2ea85e41b61c910ee9c1fed952f`。
 - 历史请求的计价事实：PR #94，合并提交 `8313192d7e6c8c8bc528fa31ee3077c920c9a056`，tree `85f14ddac7eb4d9c5f6bd45c44e80cecca9e1296`。来自对 PR #91 的事后 GitHub Codex 评审；PR #92 的同类事后评审没有发现。
+- 共享扫描卡死与分类过慢：PR #95，合并提交 `878a62b2c0a2755e4d1103d97afd38a5955c3997`，tree `3c23000f744ec9adff8ca0a2e2290e07667a6583`。卡死由 PR #93 引入，在 RC 前的隔离真实状态复验中发现。
+- Claude 请求地区与两条价卡：PR #96，合并提交 `fce1f5205551ff64ba13e67cc4f7985496720ca3`，tree `1e05055a264493bd9149878d4ab55d1f544efa75`。同一复验发现真实数据上的 API 等价金额全部不可用。
