@@ -32,6 +32,9 @@ type Reserver interface {
 
 // OrderedOptions configures Ordered.
 type OrderedOptions struct {
+	// Recover recognizes a source-local failure after its savepoint rolled
+	// back. Other ordered sources can still publish.
+	Recover func(err error) bool
 	Workers int
 	// Window bounds the sources reduced ahead of the writer; at least Workers.
 	Window int
@@ -147,19 +150,25 @@ func Ordered[T any](ctx context.Context, n int, options OrderedOptions, reduce f
 	var failure error
 	for index := 0; index < n; index++ {
 		result := <-slots[index]
-		if result.Err != nil {
-			failure = result.Err
-			break
-		}
-		held += result.Weight
-		nextReady := index+1 < n && len(slots[index+1]) > 0
-		committed, err := write(index, result.Value, nextReady)
-		if committed {
-			release()
+		err := result.Err
+		if err == nil {
+			held += result.Weight
+			nextReady := index+1 < n && len(slots[index+1]) > 0
+			var committed bool
+			committed, err = write(index, result.Value, nextReady)
+			if committed {
+				release()
+			}
 		}
 		if err != nil {
-			failure = err
-			break
+			if options.Recover == nil || !options.Recover(err) {
+				failure = err
+				break
+			}
+			if failure = flush(); failure != nil {
+				break
+			}
+			release()
 		}
 		mu.Lock()
 		written = index + 1

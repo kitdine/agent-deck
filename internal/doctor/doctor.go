@@ -15,6 +15,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/credentialvault"
 	"github.com/kitdine/agent-deck/internal/extension"
 	"github.com/kitdine/agent-deck/internal/hookrefusal"
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/provider"
 	"github.com/kitdine/agent-deck/internal/session"
@@ -599,6 +600,21 @@ func (s Service) checkUsage(ctx context.Context, database *store.Store, report *
 		} else {
 			report.add(Check{Name: "usage_sources", Status: "ok"})
 		}
+	}
+	issues, err := database.SourceIssues(ctx)
+	if err != nil {
+		return err
+	}
+	counts := map[ingest.SourceIssue]int{}
+	var groups []ingest.SourceIssue
+	for _, issue := range issues {
+		issue.Path = ""
+		if counts[issue]++; counts[issue] == 1 {
+			groups = append(groups, issue)
+		}
+	}
+	for _, group := range groups {
+		report.add(Check{Name: "source", Status: "warning", Code: "source_unreadable", Resource: group.Category, Reason: group.Reason, Count: counts[group]})
 	}
 	prices, err := service.PriceStatus(ctx)
 	if err != nil {

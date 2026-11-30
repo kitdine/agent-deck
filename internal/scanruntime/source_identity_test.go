@@ -3,6 +3,7 @@ package scanruntime
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -54,6 +55,7 @@ func TestIdentityPendingStillClassifiesReadableSessions(t *testing.T) {
 	}
 	defer index.Close()
 	missing := filepath.Join(home, ".codex", "sessions", "unreadable-copy.jsonl")
+	writeUnassessedSource(t, missing)
 	if _, err := core.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash) VALUES(?,'old',0,0,'')`, missing); err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +90,7 @@ func TestIdentityIncompleteInventoryCannotReportCompleted(t *testing.T) {
 	}
 	defer db.Close()
 	path := filepath.Join(home, ".codex", "sessions", "unreadable-copy.jsonl")
+	writeUnassessedSource(t, path)
 	for _, q := range []string{
 		`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash) VALUES('` + path + `','missing',0,0,'')`,
 		`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset) VALUES('e','codex','parent','e','2026-10-01T00:00:00Z','gpt-5',10,1,'` + path + `',0)`,
@@ -123,5 +126,17 @@ func TestIdentityIncompleteInventoryCannotReportCompleted(t *testing.T) {
 	}
 	if err = db.DB.QueryRow(`SELECT state FROM inventory_runs WHERE inventory_id='recovery'`).Scan(&state); err != nil || state != "complete" {
 		t.Fatalf("recovery %q %v", state, err)
+	}
+}
+
+// These tests exercise a still-present legacy source with an unproved
+// generation. A truly missing source releases the ownership gate.
+func writeUnassessedSource(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
 	}
 }

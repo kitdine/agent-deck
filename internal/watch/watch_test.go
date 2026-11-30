@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -50,6 +51,50 @@ func TestPendingScanRetriesWithoutAdvancingItsFingerprint(t *testing.T) {
 	}
 	if events, err := service.Poll(context.Background()); err != nil || len(events) != 0 || attempts != 2 {
 		t.Fatalf("unchanged after recovery: %#v %v attempts=%d", events, err, attempts)
+	}
+}
+
+func TestRolloutPartialWatchKeepsOtherDomainsAndRetries(t *testing.T) {
+	attempts := 0
+	s := Service{Sources: SourceSet{
+		{Domain: "usage", Snapshot: func(context.Context) (string, error) { return "next", nil },
+			Scan: func(context.Context) (int, error) {
+				attempts++
+				if attempts == 1 {
+					return 1, &ingest.SourceReadError{Path: "/fixture/bad.jsonl", Reason: "rollout_invalid"}
+				}
+				return 1, nil
+			}},
+		{Domain: "extension", Snapshot: func(context.Context) (string, error) { return "next", nil },
+			Scan: func(context.Context) (int, error) { return 2, nil }},
+	}, Lock: func(context.Context) (func() error, error) { return func() error { return nil }, nil }}
+	events, err := s.Poll(context.Background())
+	if err != nil || len(events) != 2 || events[0].Reason != "source_unreadable" ||
+		events[0].Type != "scan_pending" || events[1].Type != "scan_completed" {
+		t.Fatalf("partial poll did not finish peers: %+v %v", events, err)
+	}
+	events, err = s.Poll(context.Background())
+	if err != nil || len(events) != 1 || events[0].Domain != "usage" || events[0].Type != "scan_completed" {
+		t.Fatalf("partial poll did not retry usage: %+v %v", events, err)
+	}
+}
+
+func TestRememberedUnreadableSourceDoesNotRescanEveryPoll(t *testing.T) {
+	attempts, persisted := 0, ""
+	s := Service{Sources: SourceSet{{Domain: "usage", Snapshot: func(context.Context) (string, error) { return "same", nil },
+		Scan: func(context.Context) (int, error) {
+			attempts++
+			return 1, &ingest.SourceReadError{Path: "/fixture/bad.jsonl", Reason: "rollout_invalid", Remembered: true}
+		}}},
+		Lock:               func(context.Context) (func() error, error) { return func() error { return nil }, nil },
+		PersistFingerprint: func(_ context.Context, _, value string) error { persisted = value; return nil },
+	}
+	events, err := s.Poll(context.Background())
+	if err != nil || len(events) != 1 || events[0].Type != "scan_completed" || events[0].Reason != "source_unreadable" || events[0].Changes != 1 || persisted != "same" {
+		t.Fatalf("remembered failure: %+v persisted=%q err=%v", events, persisted, err)
+	}
+	if events, err = s.Poll(context.Background()); err != nil || len(events) != 0 || attempts != 1 {
+		t.Fatalf("unchanged generation: %+v attempts=%d err=%v", events, attempts, err)
 	}
 }
 

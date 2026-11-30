@@ -106,6 +106,8 @@ final class DesktopCopyTests: XCTestCase {
 				DesktopCopy.healthCopied, DesktopCopy.healthEffectStale, DesktopCopy.healthEffectIncomplete,
 				DesktopCopy.healthUnknownCheck, DesktopCopy.healthAffectedCount,
 			] + Array(DesktopCopy.healthCheckNameKeys.values) + Array(DesktopCopy.healthReasonKeys.values) + Array(DesktopCopy.healthPrerequisiteKeys.values)
+				+ [DesktopCopy.healthSourceLocation, DesktopCopy.healthSourceReason]
+				+ Array(DesktopCopy.healthSourceLocationKeys.values) + Array(DesktopCopy.healthSourceReasonKeys.values)
 			for key in keys {
 				let value = localized.localizedString(forKey: key, value: "missing", table: nil)
 				XCTAssertNotEqual(value, "missing", "\(language): \(key)")

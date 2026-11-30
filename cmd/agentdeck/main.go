@@ -1815,7 +1815,7 @@ func scanRuntimeLocalTestMode() bool {
 	return strings.HasSuffix(name, ".test") || strings.HasSuffix(name, ".test.exe")
 }
 
-func runUsageScanRound(ctx context.Context, opts *commandOptions, progress usage.ScanProgressReporter) (map[string]int, error) {
+func runUsageScanRound(ctx context.Context, opts *commandOptions, progress usage.ScanProgressReporter, issues ...*[]ingest.SourceIssue) (map[string]int, error) {
 	if progress != nil {
 		progress.Start()
 		progress.Update(usage.ScanProgress{})
@@ -1836,10 +1836,26 @@ func runUsageScanRound(ctx context.Context, opts *commandOptions, progress usage
 	if err = result.ErrorFor(scanruntime.ScopeUsage); err != nil {
 		return nil, err
 	}
+	if len(issues) != 0 {
+		*issues[0] = result.Usage.Issues
+	} else if len(result.Usage.Issues) != 0 {
+		return result.Usage.Changes, errors.New("usage scan incomplete")
+	}
 	return result.Usage.Changes, nil
 }
 
-func runSessionScanRound(ctx context.Context, opts *commandOptions, progress session.ScanProgressReporter) (session.ScanResult, error) {
+// sourceIssueWarnings lists the sources a partial scan could not read.
+func sourceIssueWarnings(groups ...[]ingest.SourceIssue) []string {
+	var warnings []string
+	for _, issue := range slices.Concat(groups...) {
+		if warning := issue.Category + " " + issue.String(); !slices.Contains(warnings, warning) {
+			warnings = append(warnings, warning)
+		}
+	}
+	return warnings
+}
+
+func runSessionScanRound(ctx context.Context, opts *commandOptions, progress session.ScanProgressReporter) (session.ScanResult, []ingest.SourceIssue, error) {
 	if progress != nil {
 		progress.Start()
 		progress.Update(session.ScanProgress{})
@@ -1855,12 +1871,12 @@ func runSessionScanRound(ctx context.Context, opts *commandOptions, progress ses
 		}
 	})
 	if err != nil {
-		return session.ScanResult{}, err
+		return session.ScanResult{}, nil, err
 	}
 	if err = result.ErrorFor(scanruntime.ScopeSession); err != nil {
-		return session.ScanResult{}, err
+		return session.ScanResult{}, nil, err
 	}
-	return result.Session.Scan, nil
+	return result.Session.Scan, result.Session.Issues, nil
 }
 
 func sessionCheckpointFingerprint(ctx context.Context, sessions *store.Store, home string) (string, error) {
@@ -1979,7 +1995,14 @@ func newScanCommand(opts *commandOptions) *cobra.Command {
 				return streamErr
 			}
 			resultErr := result.ErrorFor(scope)
-			if err = writeScanResult(opts.stdout, opts.format, scope, result, resultErr != nil); err != nil {
+			var usageIssues, sessionIssues []ingest.SourceIssue
+			if scope != scanruntime.ScopeSession {
+				usageIssues = result.Usage.Issues
+			}
+			if scope != scanruntime.ScopeUsage {
+				sessionIssues = result.Session.Issues
+			}
+			if err = writeScanResult(opts.stdout, opts.format, scope, result, resultErr != nil, sourceIssueWarnings(usageIssues, sessionIssues)); err != nil {
 				return err
 			}
 			return resultErr
@@ -2009,12 +2032,14 @@ func writeScanEvent(w io.Writer, eventType string, scope scanruntime.Scope, data
 	return json.NewEncoder(w).Encode(scanEventEnvelope{SchemaVersion: 1, Command: "scan", GeneratedAt: time.Now().UTC(), Type: eventType, Scope: scope, Data: data, Partial: partial})
 }
 
-func writeScanResult(w io.Writer, format string, scope scanruntime.Scope, result scanruntime.Result, partial bool) error {
+func writeScanResult(w io.Writer, format string, scope scanruntime.Scope, result scanruntime.Result, failed bool, warnings []string) error {
 	data := scanCommandData{Scope: scope, Usage: result.Usage, Session: result.Session}
+	partial := failed || len(warnings) != 0
 	switch format {
 	case "json":
 		envelope := output.New("scan", data, time.Now())
 		envelope.Partial = partial
+		envelope.Warnings = append(envelope.Warnings, warnings...)
 		return json.NewEncoder(w).Encode(envelope)
 	case "ndjson":
 		return writeScanEvent(w, "result", scope, data, partial)
@@ -2025,7 +2050,7 @@ func writeScanResult(w io.Writer, format string, scope scanruntime.Scope, result
 		} else if scope == scanruntime.ScopeSession {
 			label = "session"
 		}
-		if partial {
+		if failed {
 			failed := make([]string, 0, 2)
 			if scope != scanruntime.ScopeSession && result.Usage.State != "completed" {
 				failed = append(failed, "usage")
@@ -2036,14 +2061,30 @@ func writeScanResult(w io.Writer, format string, scope scanruntime.Scope, result
 			if len(failed) > 0 {
 				label = strings.Join(failed, " and ")
 			}
-			_, err := fmt.Fprintf(w, "Scan incomplete: %s failed.\n", label)
-			return err
+			if _, err := fmt.Fprintf(w, "Scan incomplete: %s failed.\n", label); err != nil {
+				return err
+			}
+			return renderSourceWarnings(w, warnings)
+		}
+		if partial {
+			if _, err := fmt.Fprintf(w, "Scan partial: %s. Some sources could not be read.\n", label); err != nil {
+				return err
+			}
+			return renderSourceWarnings(w, warnings)
 		}
 		_, err := fmt.Fprintf(w, "Scan complete: %s.\n", label)
 		return err
 	default:
 		return &inputError{err: fmt.Errorf("invalid format %q", format)}
 	}
+}
+
+func renderSourceWarnings(w io.Writer, warnings []string) error {
+	if len(warnings) == 0 {
+		return nil
+	}
+	_, err := fmt.Fprintf(w, "warnings: %s\n", textList(warnings))
+	return err
 }
 
 func newScanWorkerCommand(opts *commandOptions) *cobra.Command {
@@ -2983,7 +3024,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 		// A projected OTel source is not a file: never stale, no activity.
 		var sourceErr error
 		if !session.IsTelemetrySource(metadata.SourcePath) {
-			_, sourceErr = os.Stat(metadata.SourcePath)
+			_, sourceErr = os.Stat(ingest.RolloutPath(metadata.Client, metadata.SourcePath))
 		}
 		sourceStale := errors.Is(sourceErr, os.ErrNotExist)
 		activityWarning := ""
@@ -3081,11 +3122,11 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 	_ = exclude.MarkFlagRequired("value")
 	cmd.AddCommand(
 		&cobra.Command{Use: "scan", Args: cobra.NoArgs, RunE: func(command *cobra.Command, _ []string) error {
-			data, err := runSessionScanRound(command.Context(), opts, newSessionProgress(opts.stderr, opts.quiet))
+			data, issues, err := runSessionScanRound(command.Context(), opts, newSessionProgress(opts.stderr, opts.quiet))
 			if err != nil {
 				return err
 			}
-			return writeResult(opts.stdout, opts.format, commandOutputName(command), data, opts.quiet)
+			return writeEnvelope(opts.stdout, opts.format, commandOutputName(command), data, len(issues) != 0, sourceIssueWarnings(issues), opts.quiet)
 		}},
 		list, search, show, exclude,
 		newSessionClassifyCommand(opts), newSessionScopeCommand(opts), newSessionOriginSourceCommand(opts),
@@ -3099,6 +3140,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				return err
 			}
 			var data session.ScanResult
+			var issues []ingest.SourceIssue
 			err = scanruntime.WithMaintenance(command.Context(), stateRoot, 5*time.Second, func(ctx context.Context) error {
 				lock, err := store.AcquireLock(ctx, stateRoot, 5*time.Second)
 				if err != nil {
@@ -3110,11 +3152,19 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 					return err
 				}
 				defer sessions.Close()
-				data, err = session.RebuildWithOptions(ctx, sessions.DB, home, session.ScanOptions{Progress: newSessionProgress(opts.stderr, opts.quiet)})
+				sources, err := discoverSessionInventory(home)
 				if err != nil {
 					return err
 				}
-				fingerprint, err := sessionCheckpointFingerprint(ctx, sessions, home)
+				sources = ingest.WithHidden(home, sources, store.KnownSources(ctx, stateRoot))
+				failures := ingest.NewFailureCache(nil)
+				var scanErr error
+				data, scanErr = session.RebuildWithOptions(ctx, sessions.DB, home, session.ScanOptions{PreparedSources: sources, Failures: failures, Progress: newSessionProgress(opts.stderr, opts.quiet)})
+				if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
+					return scanErr
+				}
+				issues = ingest.SourceIssues(scanErr, home)
+				fingerprint, err := sessionCheckpointFingerprintFromRaw(ctx, sessions, ingest.FingerprintSources(sources))
 				if err != nil {
 					return err
 				}
@@ -3130,12 +3180,18 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				if _, err := sessionorigin.Reconcile(ctx, core, sessions, sessionorigin.ReconcileOptions{StateRoot: stateRoot, Home: home}); err != nil {
 					return err
 				}
+				if err := core.SaveSourceFailures(ctx, ingest.ConsumerSession, failures, sources); err != nil {
+					return err
+				}
+				if ingest.NeedsRetry(scanErr) {
+					return nil
+				}
 				return core.SetSetting(ctx, "watch.fingerprint.session", fingerprint)
 			})
 			if err != nil {
 				return err
 			}
-			return writeResult(opts.stdout, opts.format, commandOutputName(command), data, opts.quiet)
+			return writeEnvelope(opts.stdout, opts.format, commandOutputName(command), data, len(issues) != 0, sourceIssueWarnings(issues), opts.quiet)
 		}},
 		newSessionPurgeCommand(opts),
 	)
@@ -3438,6 +3494,7 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				if err != nil {
 					return "", err
 				}
+				sessionInventory = ingest.WithHidden(home, sessionInventory, store.KnownSources(ctx, stateDir))
 				return sessionWatchFingerprintFromRaw(ctx, stateDir, ingest.FingerprintSources(sessionInventory))
 			}, Scan: func(ctx context.Context) (int, error) {
 				if err := openSessions(ctx); err != nil {
@@ -3446,9 +3503,16 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				if err := openCore(ctx); err != nil {
 					return 0, err
 				}
-				result, scanErr := session.ScanWithOptions(ctx, sessions.DB, home, session.ScanOptions{PreparedSources: sessionInventory})
-				if scanErr != nil {
+				failures, err := database.LoadSourceFailures(ctx, ingest.ConsumerSession)
+				if err != nil {
+					return 0, err
+				}
+				result, scanErr := session.ScanWithOptions(ctx, sessions.DB, home, session.ScanOptions{PreparedSources: sessionInventory, Failures: failures})
+				if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
 					return 0, scanErr
+				}
+				if err := database.SaveSourceFailures(ctx, ingest.ConsumerSession, failures, sessionInventory); err != nil {
+					return 0, err
 				}
 				// Numerical ownership may remain pending while readable sessions
 				// are classified. The watcher retries without acknowledging it.
@@ -3462,11 +3526,17 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				if settleErr != nil {
 					return result.Documents + result.Removed, settleErr
 				}
+				if ingest.NeedsRetry(scanErr) {
+					return result.Documents + result.Removed, scanErr
+				}
 				checkpoint, checkpointErr := sessionCheckpointFingerprintFromRaw(ctx, sessions, ingest.FingerprintSources(sessionInventory))
 				if checkpointErr == nil {
 					checkpointErr = database.SetSetting(ctx, "watch.fingerprint.session", checkpoint)
 				}
-				return result.Documents + result.Removed, checkpointErr
+				if checkpointErr != nil {
+					return 0, checkpointErr
+				}
+				return result.Documents + result.Removed, scanErr
 			}, PostScanFingerprint: func(ctx context.Context, _ string) (string, error) {
 				return persistedSessionWatchFingerprint(ctx, stateDir)
 			}})
@@ -3535,7 +3605,11 @@ func renderWatchText(w io.Writer, event watch.Event) error {
 	if label == "" {
 		label = event.Domain
 	}
-	_, err := fmt.Fprintf(w, "%s %s scan completed: %d %s changed.\n", at, strings.Title(event.Domain), event.Changes, label)
+	unread := ""
+	if event.Reason == "source_unreadable" {
+		unread = " Some sources could not be read."
+	}
+	_, err := fmt.Fprintf(w, "%s %s scan completed: %d %s changed.%s\n", at, strings.Title(event.Domain), event.Changes, label, unread)
 	return err
 }
 
@@ -3557,6 +3631,12 @@ func loadWatchFingerprints(ctx context.Context, stateDir string) (map[string]str
 	defer database.Close()
 	fingerprints := make(map[string]string)
 	for _, domain := range []string{"usage", "session", "extension"} {
+		// A read failure recorded since then is cleared by scanning again.
+		if failures, err := database.LoadSourceFailures(ctx, domain); err != nil {
+			return nil, err
+		} else if failures.NeedsRetry() {
+			continue
+		}
 		if value, found, settingErr := database.Setting(ctx, "watch.fingerprint."+domain); settingErr != nil {
 			return nil, settingErr
 		} else if found {
@@ -4238,11 +4318,12 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 	cmd.AddCommand(
 		newUsageHookCommand(opts),
 		&cobra.Command{Use: "scan", Args: cobra.NoArgs, RunE: func(command *cobra.Command, _ []string) error {
-			data, err := runUsageScanRound(command.Context(), opts, newUsageProgress(opts.stderr, opts.quiet))
+			var issues []ingest.SourceIssue
+			data, err := runUsageScanRound(command.Context(), opts, newUsageProgress(opts.stderr, opts.quiet), &issues)
 			if err != nil {
 				return err
 			}
-			return writeUsageEnvelope(opts.stdout, opts.format, commandOutputName(command), data, false, nil, opts.quiet, newUsageTextRenderOptions(opts.stdout, opts.noColor))
+			return writeUsageEnvelope(opts.stdout, opts.format, commandOutputName(command), data, len(issues) != 0, sourceIssueWarnings(issues), opts.quiet, newUsageTextRenderOptions(opts.stdout, opts.noColor))
 		}},
 		summary,
 		stats,
@@ -4567,6 +4648,7 @@ func newPriceCommand(opts *commandOptions) *cobra.Command {
 }
 
 var runClientProcesses func(string) ([]int, error)
+var runClientNow = time.Now
 
 func newRunCommand(opts *commandOptions) *cobra.Command {
 	return &cobra.Command{Use: "run <codex|claude> -- <client arguments>", Args: func(cmd *cobra.Command, args []string) error {
@@ -4583,8 +4665,16 @@ func newRunCommand(opts *commandOptions) *cobra.Command {
 			return err
 		}
 		defer database.Close()
-		service := usage.New(database, "")
+		var before []ingest.Source
+		homeAtStart, homeErr := userHomeDir()
+		service := usage.New(database, homeAtStart)
+		if homeErr == nil {
+			// The generations that prove a source unchanged when it cannot be
+			// read after the run. Without them nothing is proven.
+			before, _ = service.Sources(cmd.Context())
+		}
 		service.ClientProcesses = runClientProcesses
+		service.Now = runClientNow
 		runID, start, err := service.StartRun(cmd.Context(), args[0], 0)
 		if err != nil {
 			return err
@@ -4614,7 +4704,10 @@ func newRunCommand(opts *commandOptions) *cobra.Command {
 			return errors.Join(homeErr, waitErr, finishErr)
 		}
 		service.Home = home
-		if _, err = service.Scan(cleanupCtx); err != nil {
+		if _, err = service.Scan(cleanupCtx); err == nil || ingest.IsSourceReadError(err) {
+			err = ingest.UnprovenFailures(err, args[0], before)
+		}
+		if err != nil {
 			finishErr := service.FailRun(cleanupCtx, runID, "wrapper_cleanup_failed")
 			return errors.Join(err, waitErr, finishErr)
 		}
@@ -4735,20 +4828,22 @@ func writeUsageEnvelope(w io.Writer, format, command string, data any, partial b
 			return err
 		}
 	}
-	if isMutationCommand(command) {
-		if quiet && !partial && len(warnings) == 0 {
-			return nil
-		}
-		if command != "usage.scan" && command != "usage.rebuild" {
-			return renderMutationText(w, command, mutationResource(data, resource))
-		}
+	if isMutationCommand(command) && quiet && !partial && len(warnings) == 0 {
+		return nil
 	}
-	if err := renderUsageTextWithOptions(w, command, data, renderOptions); err != nil {
+	if isMutationCommand(command) && command != "usage.scan" && command != "usage.rebuild" {
+		if partial {
+			if _, err := fmt.Fprintf(w, "Partial %s. Some sources could not be read.\n", command); err != nil {
+				return err
+			}
+		} else if err := renderMutationText(w, command, mutationResource(data, resource)); err != nil {
+			return err
+		}
+	} else if err := renderUsageTextWithOptions(w, command, data, renderOptions); err != nil {
 		return err
 	}
-	if command == "usage.rebuild" && partial && len(warnings) > 0 {
-		_, err := fmt.Fprintf(w, "warnings: %s\n", textList(warnings))
-		return err
+	if partial && isMutationCommand(command) {
+		return renderSourceWarnings(w, warnings)
 	}
 	return nil
 }
@@ -5520,6 +5615,9 @@ func renderDoctorText(w io.Writer, report doctor.Report) error {
 		}
 		if check.SupportedCount != 0 {
 			details = append(details, "supported_count="+strconv.Itoa(check.SupportedCount))
+		}
+		if check.Code == "source_unreadable" {
+			details = append(details, check.Resource, check.Reason)
 		}
 		if len(details) > 0 {
 			if _, err := fmt.Fprintf(w, " (%s)", strings.Join(details, "; ")); err != nil {

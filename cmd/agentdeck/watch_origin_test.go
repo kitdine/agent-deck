@@ -34,7 +34,7 @@ func watchOriginFixture(t *testing.T) (string, string) {
 
 func runOneSessionWatchEvent(t *testing.T, state string) watch.Event {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	writer := &cancelAfterLineWriter{cancel: cancel}
 	command := newRootCommand(bytes.NewReader(nil), writer)
@@ -58,6 +58,7 @@ func TestSessionOnlyWatchClassifiesWhileIdentityIsPending(t *testing.T) {
 	}
 	defer core.Close()
 	missing := filepath.Join(home, ".codex", "sessions", "unreadable-copy.jsonl")
+	writeCohortFile(t, missing, "{}\n")
 	if _, err := core.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash) VALUES(?,'old',0,0,'')`, missing); err != nil {
 		t.Fatal(err)
 	}

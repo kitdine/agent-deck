@@ -1,0 +1,110 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+
+	"github.com/kitdine/agent-deck/internal/ingest"
+)
+
+func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src source, state sourceState, found bool) (sourceUpdate, bool, error) {
+	observation := src.observed()
+	update := sourceUpdate{path: src.path,
+		precondition: sourcePrecondition{found: found, state: state, identity: src.identity}}
+	if found && state.path != src.path {
+		update.movedFrom = state.path
+	}
+	if found && update.movedFrom == "" && state.identity == src.identity && src.stable && state.size == src.size &&
+		state.modifiedAt == src.modifiedAt && state.changedAt == src.changedAt &&
+		state.priority == int64(src.priority) && state.parserVersion == ParserVersion {
+		if err := ingest.Validate(observation); err != nil {
+			return sourceUpdate{}, false, ingest.SourceFailure(observation, err)
+		}
+		return update, false, nil
+	}
+	var err error
+	var capture ingest.RolloutCapture
+	var meta Metadata
+	read := func(prior int64, partial []byte, verify func(ingest.PrefixProof) bool, reduce bool) error {
+		reducer := newSourceReducer(src.client, src.path, meta)
+		var consume func(ingest.Record)
+		if reduce {
+			consume = reducer.consume
+		}
+		var err error
+		capture, err = ingest.ReadRollout(ctx, observation, func(path string) (io.ReadCloser, error) {
+			return os.Open(path)
+		}, prior, partial, verify, consume)
+		if err == nil {
+			update.results = reducer.results(&meta)
+		}
+		return err
+	}
+	if found && state.parserVersion == ParserVersion {
+		update.appendOnly, err = canAppendSession(ctx, executor, state, src.client)
+		if err != nil {
+			return sourceUpdate{}, false, err
+		}
+		meta = decodeParserContext(state.parserContext)
+		prior, partial := state.cursor, state.partial
+		if _, digest, _ := ingest.UnpackPrefix(state.prefixHash); digest != "" {
+			prior -= int64(len(partial))
+			partial = nil
+		}
+		err = read(prior, partial, func(proof ingest.PrefixProof) bool {
+			return ingest.MatchPrefix(state.prefixHash, proof, true)
+		}, update.appendOnly)
+		if errors.Is(err, ingest.ErrRolloutPrefix) {
+			update.appendOnly, err = false, nil
+		} else if err == nil && capture.Cursor == state.cursor-int64(len(state.partial)) {
+			// A matching complete prefix needs only a cursor update even
+			// when the old source had no indexable parser context.
+			update.appendOnly = true
+		}
+		if err == nil && update.appendOnly && parserContextMulti(state.parserContext) {
+			priorID := decodeParserContext(state.parserContext).SessionID
+			for _, result := range update.results {
+				if result.SessionID != priorID {
+					update.appendOnly = false
+					break
+				}
+			}
+		}
+	}
+	if err == nil && !update.appendOnly {
+		meta = Metadata{}
+		err = read(0, nil, nil, true)
+	}
+	if err != nil {
+		return sourceUpdate{}, false, ingest.SourceFailure(observation, err)
+	}
+	multi := len(update.results) > 1
+	if update.appendOnly {
+		multi = parserContextMulti(state.parserContext)
+		priorID := decodeParserContext(state.parserContext).SessionID
+		for _, result := range update.results {
+			multi = multi || result.SessionID != priorID
+		}
+	}
+	encoded, err := json.Marshal(parserContext{Metadata: meta, ProjectPriority: meta.projectPriority, Multi: multi})
+	if err != nil {
+		return sourceUpdate{}, false, err
+	}
+	// A compressed rollout cannot grow, so its trailing record is not kept.
+	head, partial := capture.Complete.Head, []byte{}
+	if !src.observed().Compressed() {
+		head, partial = capture.Whole.Head, append(partial, capture.Partial...)
+	}
+	update.newSource = !found && src.noOrphanDocuments
+	update.writeState = true
+	update.validateRollout = capture.Validate
+	update.state = sourceState{path: src.path, identity: src.identity, cursor: capture.Cursor + int64(len(partial)), size: src.size,
+		modifiedAt: src.modifiedAt, changedAt: src.changedAt, priority: int64(src.priority), parserVersion: ParserVersion,
+		prefixHash: ingest.PackSessionPrefix(ingest.PackPrefix(head, capture.Complete.Digest, capture.Incomplete),
+			src.identity, state.prefixHash, state.identity, update.appendOnly),
+		partial: partial, parserContext: string(encoded)}
+	return update, true, nil
+}

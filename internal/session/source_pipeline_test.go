@@ -66,8 +66,10 @@ func sessionPipelineCorpus(t *testing.T, home string, round int) {
 
 func sessionPipelineRows(t *testing.T, database *store.Store) sessionIndexSnapshot {
 	t.Helper()
+	// The appended and cold-built indexes can have different first-observed
+	// origin generations. Compare the current parser checkpoint and rows.
 	return sessionIndexSnapshot{
-		sources:  snapshotSessionRows(t, database.DB, `SELECT source_path,identity,cursor,partial_line,size,modified_at,prefix_hash,priority,parser_version,parser_context FROM session_sources ORDER BY source_path`),
+		sources:  snapshotSessionRows(t, database.DB, `SELECT source_path,identity,cursor,partial_line,size,modified_at,CASE WHEN instr(prefix_hash,'|')=0 THEN prefix_hash ELSE substr(prefix_hash,1,instr(prefix_hash,'|')-1) END,priority,parser_version,parser_context FROM session_sources ORDER BY source_path`),
 		metadata: snapshotSessionRows(t, database.DB, `SELECT source_path,client,session_id,project,model,parser_version,first_at,last_at FROM session_metadata ORDER BY source_path,client,session_id`),
 		// Results of a multi-session source are emitted from a map, so their
 		// relative insertion order varies even between serial runs; order

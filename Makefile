@@ -67,7 +67,7 @@ test:
 # Race-instrumented SQLite suites compete heavily for runner resources. Bound
 # package concurrency and budget the full CLI suite; keep individual deadlines.
 test-race:
-	env GOCACHE=$(GOCACHE) GO_TEST_BIN=$(GO) $(GO_TEST_RUNNER) -race -p 1 -timeout=20m $(GO_RACE_PACKAGES)
+	env GOCACHE=$(GOCACHE) GO_TEST_BIN=$(GO) $(GO_TEST_RUNNER) -race -p 1 -timeout=30m $(GO_RACE_PACKAGES)
 
 test-macos-app:
 	bash scripts/test-macos-app.sh

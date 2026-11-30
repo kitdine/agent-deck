@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/store"
 )
@@ -110,13 +111,24 @@ func (s *Service) Poll(ctx context.Context) ([]Event, error) {
 			return nil, releaseWithError(release, ctxErr)
 		}
 		changes, err := item.source.Scan(ctx)
-		if errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
+		reason := ""
+		if ingest.IsSourceReadError(err) && !ingest.NeedsRetry(err) && !errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
+			// Scanning the same generations again cannot read them.
+			reason, err = "source_unreadable", nil
+		}
+		if errors.Is(err, store.ErrTelemetrySourceIdentityPending) || ingest.IsSourceReadError(err) {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, releaseWithError(release, ctxErr)
 			}
-			// Some domain work committed, but completion is deferred. Leave
-			// its fingerprint unacknowledged so the next poll retries it.
-			events = append(events, s.event("scan_pending", item.source.Domain, changes, false, "source_identity_pending"))
+			// Some domain work committed, but completion is deferred. Nothing
+			// stays acknowledged, so the next poll retries it even when the
+			// sources return to the state seen before.
+			delete(s.fingerprints, item.source.Domain)
+			code := "source_identity_pending"
+			if ingest.IsSourceReadError(err) {
+				code = "source_unreadable"
+			}
+			events = append(events, s.event("scan_pending", item.source.Domain, changes, false, code))
 			continue
 		}
 		if err != nil {
@@ -141,7 +153,7 @@ func (s *Service) Poll(ctx context.Context) ([]Event, error) {
 			}
 		}
 		s.fingerprints[item.source.Domain] = fingerprint
-		events = append(events, s.event("scan_completed", item.source.Domain, changes, false, ""))
+		events = append(events, s.event("scan_completed", item.source.Domain, changes, false, reason))
 	}
 	if err = release(); err != nil {
 		return nil, fmt.Errorf("release scan lock: %w", err)

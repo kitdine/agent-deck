@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/platform"
 )
 
@@ -54,17 +55,17 @@ func CheckHealth(ctx context.Context, stateRoot string, full bool) (Health, erro
 		if err = database.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&health.Integrity); err != nil {
 			return Health{}, err
 		}
-		rows, queryErr := database.QueryContext(ctx, "SELECT source_path FROM session_sources ORDER BY source_path")
+		rows, queryErr := database.QueryContext(ctx, "SELECT source_path, identity FROM session_sources ORDER BY source_path")
 		if queryErr != nil {
 			return Health{}, queryErr
 		}
 		for rows.Next() {
-			var sourcePath string
-			if err = rows.Scan(&sourcePath); err != nil {
+			var sourcePath, identity string
+			if err = rows.Scan(&sourcePath, &identity); err != nil {
 				rows.Close()
 				return Health{}, err
 			}
-			file, openErr := os.Open(sourcePath)
+			file, openErr := os.Open(ingest.RolloutPhysicalPath(sourcePath, identity))
 			if openErr != nil {
 				health.UnreadableSources++
 				continue

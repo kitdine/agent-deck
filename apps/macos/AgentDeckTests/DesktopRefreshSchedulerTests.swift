@@ -177,6 +177,17 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 		XCTAssertEqual(result, .completed)
 	}
 
+	func testTranscriptEventsRecognizeCompressedCodexOnly() {
+		for codex in ["/synthetic/.codex/sessions", "/synthetic/.codex/archived_sessions"] {
+			XCTAssertTrue(DesktopSourceChangeMonitor.watchesTranscript(codex + "/rollout.jsonl", under: codex))
+			XCTAssertTrue(DesktopSourceChangeMonitor.watchesTranscript(codex + "/rollout.jsonl.zst", under: codex))
+			XCTAssertFalse(DesktopSourceChangeMonitor.watchesTranscript(codex + "/rollout.jsonl.zst.tmp", under: codex))
+		}
+		let claude = "/synthetic/.claude/projects"
+		XCTAssertTrue(DesktopSourceChangeMonitor.watchesTranscript(claude + "/session.jsonl", under: claude))
+		XCTAssertFalse(DesktopSourceChangeMonitor.watchesTranscript(claude + "/session.jsonl.zst", under: claude))
+	}
+
 	func testSourceMonitorObservesRealWritesAndStopsWithOwner() async throws {
 		let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 		let root = home.appendingPathComponent(".codex/sessions")
@@ -186,7 +197,7 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 		let monitor = DesktopSourceChangeMonitor(home: home) { recorder.triggers.append(.sourceChange) }
 		XCTAssertTrue(monitor.start())
 		defer { monitor.stop() }
-		let source = root.appendingPathComponent("synthetic.jsonl")
+		let source = root.appendingPathComponent("synthetic.jsonl.zst")
 		try Data("{}\n".utf8).write(to: source)
 		let deadline = ContinuousClock.now + .seconds(3)
 		while recorder.triggers.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }

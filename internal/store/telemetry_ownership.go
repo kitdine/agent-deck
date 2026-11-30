@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"strings"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/ingest"
 )
 
 // ErrTelemetrySourceIdentityPending reports a settle pass that could retract
@@ -54,6 +57,7 @@ func CodexRolloutThreadID(path string) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	core = strings.TrimSuffix(core, ".zst")
 	if core, ok = strings.CutSuffix(core, ".jsonl"); !ok {
 		return "", false
 	}
@@ -130,8 +134,7 @@ func retractTelemetryThread(ctx context.Context, tx *sql.Tx, thread string, now 
 }
 
 // orphanCodexFactPathsSQL lists Codex JSONL fact paths that have no source
-// checkpoint: a first import committed in prefix blocks and not finished, or a
-// detached source awaiting cleanup. The recursive walk steps from one distinct
+// checkpoint, such as a first import committed in prefix blocks and not finished. The recursive walk steps from one distinct
 // source_path to the next through the source_path index, so its cost follows
 // the number of sources, not the number of events.
 const orphanCodexFactPathsSQL = `WITH RECURSIVE source(path) AS (
@@ -153,16 +156,20 @@ type telemetrySourceThreads struct {
 	// thread_id, its canonical rollout name, and the canonical name of a fact
 	// path without a checkpoint.
 	evidence map[string]bool
+	// unpublished holds the threads that sources of the accepted inventory name
+	// and have not published, whether their round is running, stopped or could
+	// not read them. They only block new OTel ownership and retract nothing.
+	unpublished map[string]bool
 	// ready is false while promotion could double count: a source with Codex
 	// JSONL facts was never assessed and its name is not a canonical rollout
-	// name, or a Codex fact path has no checkpoint. The client comes from the
-	// facts themselves, so a Claude transcript or a source without usage yet
-	// cannot double count and never blocks.
+	// name, or an existing Codex fact path without a checkpoint has no such
+	// name. The client comes from the facts themselves, so a Claude transcript
+	// or a source without usage yet cannot double count and never blocks.
 	ready bool
 }
 
 func readTelemetrySourceThreads(ctx context.Context, q telemetryQueryer) (telemetrySourceThreads, error) {
-	state := telemetrySourceThreads{evidence: map[string]bool{}, ready: true}
+	state := telemetrySourceThreads{evidence: map[string]bool{}, unpublished: map[string]bool{}, ready: true}
 	rows, err := q.QueryContext(ctx, `SELECT f.path, f.thread_id,
  CASE WHEN f.thread_id IS NULL THEN EXISTS (SELECT 1 FROM usage_events e WHERE e.source_path=f.path AND e.client='codex') ELSE 0 END
  FROM usage_source_files f WHERE substr(f.path,1,5)<>'otel:'`)
@@ -193,6 +200,15 @@ func readTelemetrySourceThreads(ctx context.Context, q telemetryQueryer) (teleme
 	if err := rows.Close(); err != nil {
 		return state, err
 	}
+	unpublished, err := queryStrings(ctx, q, `SELECT c.source_path FROM source_domain_checkpoints c JOIN domain_coverage_heads h USING(inventory_id) WHERE c.state<>'complete'`)
+	if err != nil {
+		return state, err
+	}
+	for _, path := range unpublished {
+		if id, ok := CodexRolloutThreadID(path); ok {
+			state.unpublished[id] = true
+		}
+	}
 	orphans, err := q.QueryContext(ctx, orphanCodexFactPathsSQL)
 	if err != nil {
 		return state, err
@@ -203,9 +219,11 @@ func readTelemetrySourceThreads(ctx context.Context, q telemetryQueryer) (teleme
 		if err := orphans.Scan(&path); err != nil {
 			return state, err
 		}
-		state.ready = false
 		if id, ok := CodexRolloutThreadID(path); ok {
 			state.evidence[id] = true
+		} else if !ingest.SourceGone("codex", path, nil, os.Stat) {
+			// A retained fact whose source is gone is never assessed again.
+			state.ready = false
 		}
 	}
 	return state, orphans.Err()

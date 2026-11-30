@@ -599,10 +599,10 @@ func TestDuplicateSourceOwnershipSurvivesEitherCopyRemoval(t *testing.T) {
 	}
 	if result, scanErr := service.Scan(ctx); scanErr != nil {
 		t.Fatal(scanErr)
-	} else if result["imported"] != 0 || result["updated"] != 0 || result["removed"] != 2 {
+	} else if result["imported"] != 0 || result["updated"] != 0 || result["removed"] != 0 {
 		t.Fatalf("final source removal logical changes = %#v", result)
 	}
-	assertUsage("after final source removal", "", 0, 0)
+	assertUsage("after final source removal", archive, 2, 1)
 	if unrelatedOpens != 0 || unrelatedReadBytes != 0 {
 		t.Fatalf("final removal opened unrelated source %d times and read %d bytes", unrelatedOpens, unrelatedReadBytes)
 	}
@@ -2788,6 +2788,62 @@ func TestExactRunBindsOnlyItsTimeRangeAndStaleRecovery(t *testing.T) {
 	}
 }
 
+// A background scan may commit while a run starts.
+func TestStartRunWaitsForAConcurrentCommit(t *testing.T) {
+	ctx := context.Background()
+	root := filepath.Join(t.TempDir(), "state")
+	s, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err = s.Exec(ctx, `INSERT INTO providers(id,name,endpoint,credential_ref,multiplier,created_at,updated_at) VALUES(1,'p','https://fixture.invalid','ref','2','2026-07-13T00:00:00Z','2026-07-13T00:00:00Z'); INSERT INTO provider_selections(provider_id,client,provider_name_snapshot,endpoint_snapshot,multiplier_snapshot,selected_at) VALUES(1,'codex','p','https://fixture.invalid','2','2026-07-13T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	tx, err := other.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `UPDATE providers SET updated_at='2026-07-14T00:00:00Z'`); err != nil {
+		t.Fatal(err)
+	}
+	service := New(s, "")
+	service.ClientProcesses = func(string) ([]int, error) { return nil, nil }
+	// The lock holder never commits: the first statement must meet the lock. A
+	// statement that reads before it would leave the insert to fail instead.
+	s.DB.SetMaxOpenConns(1)
+	if _, err = s.DB.Exec("PRAGMA busy_timeout=20"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = service.StartRun(ctx, "codex", 123); err == nil || !strings.Contains(err.Error(), "SQLITE_BUSY") || strings.Contains(err.Error(), "exact run overlap") {
+		t.Fatalf("err=%v", err)
+	}
+	if _, err = s.DB.Exec("PRAGMA busy_timeout=60000"); err != nil {
+		t.Fatal(err)
+	}
+	committed := make(chan error, 1)
+	service.ClientProcesses = func(string) ([]int, error) {
+		time.AfterFunc(100*time.Millisecond, func() { committed <- tx.Commit() })
+		return nil, nil
+	}
+	run, _, err := service.StartRun(ctx, "codex", 123)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = <-committed; err != nil {
+		t.Fatal(err)
+	}
+	if exact, reason, err := service.RunStatus(ctx, run); err != nil || !exact || reason != "" {
+		t.Fatalf("exact=%t reason=%q err=%v", exact, reason, err)
+	}
+}
+
 func TestStartRunUsesCompletedOfficialSwitch(t *testing.T) {
 	for _, withPriorBearer := range []bool{false, true} {
 		name := "clean"
@@ -3205,7 +3261,7 @@ func TestScanCostScalesLinearlyNotQuadraticallyWithLineCount(t *testing.T) {
 	}
 }
 
-func TestRemovedSourceCleansStateEventsRunsAndSessionAggregation(t *testing.T) {
+func TestRemovedSourceRetainsCheckpointsEventsRunsAndSessionAggregation(t *testing.T) {
 	ctx := context.Background()
 	root, home := t.TempDir(), filepath.Join(t.TempDir(), "home")
 	database, err := store.Open(ctx, filepath.Join(root, "state"))
@@ -3239,13 +3295,13 @@ func TestRemovedSourceCleansStateEventsRunsAndSessionAggregation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for table, query := range map[string]string{
-		"source":     "SELECT count(*) FROM usage_source_files",
+		"source":     "SELECT count(*) FROM usage_source_files WHERE changed_at=-2",
 		"event":      "SELECT count(*) FROM usage_events",
 		"session":    "SELECT count(*) FROM usage_sessions",
 		"run source": "SELECT count(*) FROM usage_run_sources",
 	} {
 		var count int
-		if err = database.DB.QueryRowContext(ctx, query).Scan(&count); err != nil || count != 0 {
+		if err = database.DB.QueryRowContext(ctx, query).Scan(&count); err != nil || count != 1 {
 			t.Fatalf("%s count = %d, %v", table, count, err)
 		}
 	}
@@ -4198,7 +4254,7 @@ func TestUsageToolActivityFollowsDuplicateSourceOwnership(t *testing.T) {
 	if err = os.Remove(archive); err != nil {
 		t.Fatal(err)
 	}
-	assertToolActivity("", 0)
+	assertToolActivity(archive, 1)
 }
 
 func TestRangeQueriesUseAbsoluteTimeForOffsetEvents(t *testing.T) {

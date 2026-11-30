@@ -1,0 +1,244 @@
+package ingest
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+var ErrDecodedRolloutLimit = errors.New("decoded rollout exceeds size limit")
+
+type SourceIssue struct {
+	Path     string `json:"path"`
+	Category string `json:"category"`
+	Reason   string `json:"reason"`
+}
+
+func (i SourceIssue) String() string { return strconv.Quote(i.Path) + ": " + i.Reason }
+
+func (e *SourceReadError) Issue(home string) SourceIssue {
+	category := "transcript"
+	for _, root := range []struct{ root, category string }{
+		{".codex/sessions", "codex_active"}, {".codex/archived_sessions", "codex_archive"}, {".claude/projects", "claude_project"},
+	} {
+		if rel, err := filepath.Rel(filepath.Join(home, root.root), e.Path); err == nil && filepath.IsLocal(rel) {
+			category = root.category
+			break
+		}
+	}
+	path := filepath.Base(e.Path)
+	if relative, err := filepath.Rel(home, e.Path); err == nil && category != "transcript" {
+		path = relative
+	}
+	if strings.HasSuffix(displayPath(e.Client, e.Path), string(filepath.Separator)) {
+		path = filepath.Dir(path) + string(filepath.Separator)
+	}
+	reason := e.Reason
+	if reason == "" {
+		reason = readFailureReason(e.Err)
+	}
+	return SourceIssue{Path: path, Category: category, Reason: reason}
+}
+
+func SourceFailures(err error) []*SourceReadError {
+	if err == nil {
+		return nil
+	}
+	if failure, ok := err.(*SourceReadError); ok {
+		return []*SourceReadError{failure}
+	}
+	if group, ok := err.(interface{ Unwrap() []error }); ok {
+		var failures []*SourceReadError
+		for _, item := range group.Unwrap() {
+			failures = append(failures, SourceFailures(item)...)
+		}
+		return failures
+	}
+	return SourceFailures(errors.Unwrap(err))
+}
+
+func SourceIssues(err error, home string) []SourceIssue {
+	var issues []SourceIssue
+	seen := map[SourceIssue]bool{}
+	for _, failure := range SourceFailures(err) {
+		issue := failure.Issue(home)
+		if !seen[issue] {
+			issues = append(issues, issue)
+			seen[issue] = true
+		}
+	}
+	sort.Slice(issues, func(i, j int) bool { return issues[i].String() < issues[j].String() })
+	return issues
+}
+
+func SourceFailure(src Source, err error) error {
+	if err == nil || IsSourceReadError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return &SourceReadError{Client: src.Client, Path: src.Path, Err: err}
+}
+
+func IsFileReadFailure(err error) bool {
+	var pathErr *os.PathError
+	return errors.As(err, &pathErr) || errors.Is(err, ErrSourceChanged) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
+func readFailureReason(err error) string {
+	var content *rolloutContentError
+	switch {
+	case errors.As(err, &content):
+		switch {
+		case errors.Is(err, ErrDecodedRolloutLimit), errors.Is(err, zstd.ErrWindowSizeExceeded), errors.Is(err, zstd.ErrDecoderSizeExceeded):
+			return "rollout_limit_exceeded"
+		case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
+			return "rollout_truncated_or_empty"
+		}
+		return "rollout_invalid"
+	case errors.Is(err, os.ErrNotExist):
+		return "source_disappeared"
+	case errors.Is(err, ErrSourceChanged), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
+		return "source_changed"
+	case errors.Is(err, os.ErrPermission):
+		return "source_permission_denied"
+	default:
+		return "source_unreadable"
+	}
+}
+
+// NeedsRetry reports whether a partial scan should run again although no
+// source changes: some failure is not a remembered content failure.
+func NeedsRetry(err error) bool {
+	for _, failure := range SourceFailures(err) {
+		if !failure.Remembered {
+			return true
+		}
+	}
+	return false
+}
+
+// UnprovenFailures returns the failures of client's sources whose generation
+// differs from before, an earlier inventory, or cannot be compared with it. An
+// unlisted directory has no generation. The link that leads nowhere on a source's
+// path, if any, is compared by itself, whether or not the source fails now.
+func UnprovenFailures(err error, client string, before []Source) error {
+	earlier := make(map[string]Source, len(before))
+	for _, src := range before {
+		earlier[src.Path] = src
+	}
+	var unproven error
+	for _, failure := range SourceFailures(err) {
+		src, known := earlier[failure.Path]
+		if failure.Client == client && src.Link == "" && (!known || Validate(src) != nil) {
+			unproven = errors.Join(unproven, failure)
+		}
+	}
+	for _, src := range before {
+		if src.Client == client && src.Link != linkGeneration(src.Client, src.Path) {
+			unproven = errors.Join(unproven, SourceFailure(src, ErrSourceChanged))
+		}
+	}
+	return unproven
+}
+
+// FailedGeneration is advisory state. It never stands in for parser coverage
+// or replaces a committed source checkpoint. Retry marks a failure to read the
+// generation, which is reported but never stands in for reading it.
+type FailedGeneration struct {
+	Generation string      `json:"generation"`
+	Issue      SourceIssue `json:"issue"`
+	Replay     bool        `json:"replay,omitempty"`
+	Retry      bool        `json:"retry,omitempty"`
+}
+
+type FailureCache struct {
+	mu     sync.Mutex
+	byPath map[string]FailedGeneration
+}
+
+func NewFailureCache(entries map[string]FailedGeneration) *FailureCache {
+	if entries == nil {
+		entries = make(map[string]FailedGeneration)
+	}
+	return &FailureCache{byPath: entries}
+}
+
+func failureGeneration(src Source) string {
+	// Usage sorts by logical path; session sources also carry a scan priority.
+	src.Priority = 0
+	return rolloutDecoder + "\x00" + FingerprintSources([]Source{src})
+}
+
+func (c *FailureCache) Known(src Source) error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	failure, ok := c.byPath[src.Path]
+	c.mu.Unlock()
+	if !ok || failure.Retry || failure.Generation != failureGeneration(src) {
+		return nil
+	}
+	return &SourceReadError{Client: src.Client, Path: src.Path, Reason: failure.Issue.Reason, Remembered: true}
+}
+
+func (c *FailureCache) Remember(src Source, err error, home string, replay bool) {
+	if c == nil || !IsSourceReadError(err) {
+		return
+	}
+	failure := SourceFailures(err)[0]
+	var content *rolloutContentError
+	failure.Remembered = failure.Remembered || errors.As(failure.Err, &content)
+	c.mu.Lock()
+	c.byPath[src.Path] = FailedGeneration{Generation: failureGeneration(src), Issue: failure.Issue(home), Replay: replay || c.byPath[src.Path].Replay, Retry: !failure.Remembered}
+	c.mu.Unlock()
+}
+
+func (c *FailureCache) NeedsReplay(path string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.byPath[path].Replay
+}
+
+// NeedsRetry reports whether some failure was not one of content.
+func (c *FailureCache) NeedsRetry() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, failure := range c.byPath {
+		if failure.Retry {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *FailureCache) Clear(path string) {
+	if c != nil {
+		c.mu.Lock()
+		delete(c.byPath, path)
+		c.mu.Unlock()
+	}
+}
+
+func (c *FailureCache) Snapshot(sources []Source) map[string]FailedGeneration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]FailedGeneration)
+	for _, src := range sources {
+		if entry, ok := c.byPath[src.Path]; ok && entry.Generation == failureGeneration(src) {
+			out[src.Path] = entry
+		}
+	}
+	return out
+}

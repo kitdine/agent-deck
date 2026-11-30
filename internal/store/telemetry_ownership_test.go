@@ -29,12 +29,12 @@ func ownershipCount(t *testing.T, db *sql.DB, q string, args ...any) int {
 func TestRolloutThreadIdentity(t *testing.T) {
 	id := "019a1234-abcd-7000-8000-000000000001"
 	other := "019a1234-abcd-7000-8000-000000000002"
-	for _, name := range []string{"rollout-2026-10-01T12-13-14-" + id + ".jsonl", "/archive/rollout-2026-10-01T12-13-14-" + strings.ToUpper(id) + "_" + other + ".jsonl"} {
+	for _, name := range []string{"rollout-2026-10-01T12-13-14-" + id + ".jsonl", "/archive/rollout-2026-10-01T12-13-14-" + strings.ToUpper(id) + "_" + other + ".jsonl", "rollout-2026-10-01T12-13-14-" + id + ".jsonl.zst"} {
 		if got, ok := CodexRolloutThreadID(name); !ok || got != id {
 			t.Fatalf("%s => %q %v", name, got, ok)
 		}
 	}
-	for _, name := range []string{id + ".jsonl", "rollout-" + id + ".jsonl", "other-2026-10-01T12-13-14-" + id + ".jsonl", "rollout-2026-10-01T12-13-14-" + id + "_bad.jsonl", "rollout-2026-10-01T12-13-14-" + id + ".jsonl.zst", "rollout-2026-10-01T12-13-1x-" + id + ".jsonl"} {
+	for _, name := range []string{id + ".jsonl", "rollout-" + id + ".jsonl", "other-2026-10-01T12-13-14-" + id + ".jsonl", "rollout-2026-10-01T12-13-14-" + id + "_bad.jsonl", "rollout-2026-10-01T12-13-1x-" + id + ".jsonl"} {
 		if got, ok := CodexRolloutThreadID(name); ok {
 			t.Fatalf("accepted %s => %q", name, got)
 		}
@@ -45,7 +45,7 @@ func TestTelemetryAdmissionSQLEquivalence(t *testing.T) {
 	_, s := originTestStore(t)
 	predicate, args := telemetryAdmissionSQL()
 	versions := []string{"", "0.169.0", "2-rc.1", "/", "v/x", strings.Repeat("v", 256), strings.Repeat("v", 257), strings.Repeat("é", 128), strings.Repeat("é", 129), "\x00", "a\x00/b"}
-	for _, family := range [][2]string{{"codex_exec", "codex_exec"}, {"codex-app-server", "codex-tui"}, {"codex_exec", "codex-tui"}, {"other", "other"}} {
+	for _, family := range [][2]string{{"codex_exec", "codex_exec"}, {"codex-app-server", "codex-tui"}, {"codex-app-server", "T3_Code"}, {"codex_exec", "codex-tui"}, {"other", "other"}} {
 		for _, v := range versions {
 			for _, transport := range []string{"sse", "websocket"} {
 				var got bool

@@ -2920,10 +2920,14 @@ func TestDeleteOnlyWatchTextAndNDJSONUseLogicalUnitsFromRealScans(t *testing.T) 
 		if err != nil || len(events) != 1 {
 			t.Fatalf("usage watch Poll = %#v, %v", events, err)
 		}
-		if scanResult["imported"] != 0 || scanResult["updated"] != 0 || scanResult["removed"] != 1 {
+		if scanResult["imported"] != 0 || scanResult["updated"] != 0 || scanResult["removed"] != 0 {
 			t.Fatalf("usage deletion scan result = %#v", scanResult)
 		}
-		assertOutput(t, events[0], "usage records", 1)
+		assertOutput(t, events[0], "usage records", 0)
+		var input int
+		if err := database.DB.QueryRow(`SELECT COALESCE(sum(input_tokens),0) FROM usage_events`).Scan(&input); err != nil || input != 10 {
+			t.Fatalf("watch lost retained usage: tokens=%d err=%v", input, err)
+		}
 	})
 }
 

@@ -51,7 +51,7 @@ func unchangedSourceSet(ctx context.Context, db *sql.DB, paths []source, fullSet
 		if !found && (!fullSet || IsTelemetrySource(path)) {
 			continue
 		}
-		if !found || identity != src.identity || size != src.size || cursor != size ||
+		if !found || identity != src.identity || size != src.size || (!ingest.CompressedIdentity(identity) && cursor != size) ||
 			modified != src.modifiedAt || changed != src.changedAt || priority != int64(src.priority) || parser != ParserVersion {
 			return false, nil
 		}
@@ -71,7 +71,7 @@ func unchangedSourceSet(ctx context.Context, db *sql.DB, paths []source, fullSet
 			return false, err
 		}
 		if err := validateUnchangedObservation(src, anchors[filepath.Clean(src.path)]); err != nil {
-			return false, err
+			return false, ingest.SourceFailure(src.observed(), err)
 		}
 	}
 	return true, nil
@@ -88,6 +88,12 @@ func PreparedSourcesUnchanged(ctx context.Context, db *sql.DB, home string, sour
 }
 
 func validateUnchangedObservation(src source, storedAnchor string) error {
+	if ingest.CompressedIdentity(src.identity) {
+		if err := ingest.Validate(src.observed()); err != nil {
+			return ingest.SourceFailure(src.observed(), err)
+		}
+		return nil
+	}
 	info, err := os.Stat(src.path)
 	if err != nil {
 		return err
@@ -104,7 +110,7 @@ func validateUnchangedObservation(src source, storedAnchor string) error {
 	if err != nil {
 		return err
 	}
-	if anchor != storedAnchor {
+	if expected, _, _ := ingest.UnpackPrefix(storedAnchor); anchor != expected {
 		return ingest.ErrSourceChanged
 	}
 	return nil

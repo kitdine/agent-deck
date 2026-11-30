@@ -295,7 +295,7 @@ func TestIdentityMetadataAppendRewriteAndAtomicPublications(t *testing.T) {
 	}
 }
 
-func TestIdentityMissingCanonicalClaudeAndOrphanCleanup(t *testing.T) {
+func TestIdentityMissingCanonicalClaudeAndRetainedFacts(t *testing.T) {
 	s := identityService(t)
 	ctx := context.Background()
 	identityInventory(t, s)
@@ -316,18 +316,12 @@ func TestIdentityMissingCanonicalClaudeAndOrphanCleanup(t *testing.T) {
 	if n := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE state='jsonl_owned'`); n != 1 {
 		t.Fatal("missing canonical not protected")
 	}
-	// An orphan prefix has no checkpoint and blocks unrelated promotion until
-	// normal cleanup. Sticky ownership remains after its source is gone.
+	// The canonical path of an unregistered retained fact is still sufficient
+	// to protect that thread without preventing unrelated OTel ownership.
 	identityExec(t, s, `DELETE FROM usage_source_files WHERE path=?`, canonical)
 	identityObservation(t, s, "unrelated", otherThread)
-	if _, err := identitySettle(s); !errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
-		t.Fatalf("orphan %v", err)
-	}
-	if _, err := s.cleanupOrphanedEvents(ctx); err != nil {
-		t.Fatal(err)
-	}
 	if r, err := identitySettle(s); err != nil || r.Owned != 1 {
-		t.Fatalf("cleanup %+v %v", r, err)
+		t.Fatalf("retained facts %+v %v", r, err)
 	}
 	identityObservation(t, s, "sticky", childThread)
 	if _, err := identitySettle(s); err != nil {

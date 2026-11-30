@@ -236,7 +236,7 @@ func shiftCorpus(corpus, out string, days int, location *time.Location) (shiftRe
 	result := shiftResult{Timezone: location.String(), Days: days}
 	var lastRecord time.Time
 	err := filepath.WalkDir(corpus, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil || entry.IsDir() || !strings.HasSuffix(path, ".jsonl") {
+		if walkErr != nil || entry.IsDir() || !corpusTranscript(corpus, path) {
 			return walkErr
 		}
 		rel, err := filepath.Rel(corpus, path)
@@ -247,7 +247,7 @@ func shiftCorpus(corpus, out string, days int, location *time.Location) (shiftRe
 		if err != nil {
 			return err
 		}
-		raw, err := os.ReadFile(path)
+		raw, err := readCorpusSource(path)
 		if err != nil {
 			return err
 		}
@@ -263,7 +263,7 @@ func shiftCorpus(corpus, out string, days int, location *time.Location) (shiftRe
 		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 			return err
 		}
-		if err := os.WriteFile(target, shifted, 0o600); err != nil {
+		if err := writeCorpusSource(target, shifted); err != nil {
 			return err
 		}
 		mtime := shiftLocal(info.ModTime(), days, location)

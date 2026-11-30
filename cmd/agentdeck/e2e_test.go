@@ -25,13 +25,14 @@ import (
 )
 
 func TestIsolatedEndToEndFlow(t *testing.T) {
-	// The synthetic client log is written at 2026-07-14T00:00:0xZ and the
-	// stats assertions ask for the 2026-07-14..2026-07-20 range, which is a
-	// pair of local dates.
+	// Keep the command contract's historical fixture while putting the
+	// synthetic selection, managed run and event on one UTC timeline.
 	useUTCDisplayClock(t)
-	previousProcesses := runClientProcesses
+	previousProcesses, previousClock := runClientProcesses, runClientNow
 	runClientProcesses = func(string) ([]int, error) { return nil, nil }
-	t.Cleanup(func() { runClientProcesses = previousProcesses })
+	fixtureClock := time.Date(2026, 7, 14, 0, 0, 0, 0, time.UTC)
+	runClientNow = func() time.Time { return fixtureClock }
+	t.Cleanup(func() { runClientProcesses, runClientNow = previousProcesses, previousClock })
 	fixture := loadGUIContract(t)
 	observed := make(map[string]guiCommandContract, len(fixture.Contracts))
 	root := t.TempDir()
@@ -56,6 +57,7 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 		"'{\"timestamp\":\"2026-07-14T00:00:00.500Z\",\"type\":\"response_item\",\"payload\":{\"item\":{\"type\":\"mcp_tool_call\",\"call_id\":\"phase7-mcp\",\"name\":\"explore\",\"server\":\"codegraph\"}}}' " +
 		"'{\"timestamp\":\"2026-07-14T00:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":10,\"cached_input_tokens\":0,\"output_tokens\":2}}}}' " +
 		"'{\"type\":\"visible_user_prompt\",\"session_id\":\"phase7-run\",\"payload\":{\"text\":\"phase7 visible prompt\"}}' > \"$AGENTDECK_PHASE7_LOG\"\n"
+
 	for _, client := range []string{"codex", "claude"} {
 		clientScript := script
 		if client == "claude" {
@@ -139,6 +141,16 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	// Re-read status after both switches so the captured schema covers an
 	// active selection, including the route fields a selection carries.
 	assertProviderDefinitionsExcludeCredentialMetadata(t, runJSON("provider.status", "", "provider", "status"))
+	fixtureStore, err := store.Open(context.Background(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The preceding commands exercise the real selection wire contract.
+	// Align their synthetic history before asserting historical attribution.
+	_, err = fixtureStore.DB.Exec(`UPDATE provider_selections SET selected_at=? WHERE client='codex'`, fixtureClock.Add(-time.Second).Format(time.RFC3339Nano))
+	if closeErr := fixtureStore.Close(); err != nil || closeErr != nil {
+		t.Fatalf("fixture selection timeline: %v %v", err, closeErr)
+	}
 	runResult := runJSON("run.codex", "", "run", "codex", "--", "phase7")
 	var runEnvelope struct {
 		Data struct {

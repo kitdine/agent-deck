@@ -112,7 +112,7 @@ func TestFileInventoryNeverRemovesProjectedSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A full-set reconciliation whose inventory has no files at all.
-	if err := removeMissingSources(ctx, index.DB, map[string]bool{}); err != nil {
+	if err := removeMissingSources(ctx, index.DB, "", map[string]bool{}); err != nil {
 		t.Fatal(err)
 	}
 	// A full discovery scan of a HOME without any session files.
