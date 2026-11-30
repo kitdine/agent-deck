@@ -20,7 +20,7 @@ created: 2026-11-18
 
 | Task | Dev | Review |
 | --- | --- | --- |
-| 1. `assemble` | [ ] | [ ] |
+| 1. `assemble` | [x] | [x] |
 | 2. `v0-8-0-contract` | [ ] | [ ] |
 
 ## 产品成员
