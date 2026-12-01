@@ -1,5 +1,6 @@
 ---
-status: active
+status: historical
+retired: 2026-12-01
 topic: v0-8-0-contract
 subject: assemble
 ---

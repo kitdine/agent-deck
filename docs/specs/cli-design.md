@@ -1,7 +1,7 @@
 ---
 status: active
-version: 41
-updated: 2026-11-30
+version: 42
+updated: 2026-12-01
 created: 2026-07-14
 ---
 
@@ -2654,7 +2654,35 @@ source unavailable.
   gates allow, the local file once; it merges stored windows only for a confirmed
   same account, runs no client command, and writes nothing. No reset-allowance line is
   printed when neither the remaining nor the total count is known.
-- **Samples and valuation.** A Claude sample runs `/usage` and reads the file again.
+- **Session measurement.** `quota sample start|finish|cancel --client <codex|claude>
+  --session <id>` measures one known usage session against that client's windows.
+  Start and finish probe explicitly under the quota refresh lock and require enabled
+  reading and the official provider; cancel only clears the matching active
+  measurement. Each client keeps one active and one latest completed measurement in
+  `quota_session_samples` (core schema 38). Repeating an action for the same session
+  is idempotent; another session's active measurement is `measurement_conflict`.
+  Other refusals are `measurement_missing`, `unsettled`, `probe_disabled`,
+  `not_official` and `probe_failed`, at exit 1; invalid input is exit 2. `unsettled`
+  and probe failures keep the active measurement. A confirmed account change ends it
+  and is reported as `measurement_missing`. Deleting the session, or a confirmed
+  switch away from the official provider after the measurement began, removes it.
+  Portable backups carry no measurement rows.
+- **Valuation.** `session show --tokens` and the interactive Tokens page read stored
+  measurements without probing or writing; JSON carries them in
+  `data.usage.quota_valuation` (`version` 1; `status` `missing`, `active` or
+  `complete`; `coverage` `full`, `portion` or `unknown`; `windows`). Each window is
+  paired on its own and reports its readings and `observed_delta_pp` when they are
+  comparable. `estimate` is the cost of the eligible calls of the selected session
+  between the two endpoints divided by the observed share, as one `amount`, or as
+  `lower` and `upper` when the reading precision is known, with `basis_amount`. It is
+  always conditional on the listed `assumptions`. Windows without a defensible
+  estimate give one `reason` instead: `measurement_missing`,
+  `measurement_in_progress`, `window_missing`, `window_unverified`,
+  `pool_unresolved`, `account_changed`, `reset_detected`, `other_local_usage`,
+  `unsettled`, `mixed_billing`, `pricing_incomplete`, `currency_mismatch`,
+  `no_reliable_delta` or `saturated`. Amounts and estimates are derived on read and
+  never stored; account digests are never output.
+- **Claude samples.** A Claude sample runs `/usage` and reads the file again.
   A valid cache that has advanced and has usable windows gives a structured endpoint
   at its own observation time, otherwise the text gives the endpoint. The ordinary cache is updated only for a
   structured endpoint of the baseline account, or for a text endpoint with that
@@ -3580,6 +3608,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 42 | 2026-12-01 | Adds the session measurement and valuation contract delivered by subscription-quota-conversion (core schema 38), which the CLI manual already described and this document had omitted. No behavior change. |
 | 41 | 2026-11-30 | Menu-bar panel for v0.8.0: three amount forms, one hover explanation, the content of the five pages, reset credits beside the panel, a session detail that replaces only the recent list, a notice strip limited to what needs the user, and the presentation of older helpers. |
 | 40 | 2026-11-30 | Sets models.dev as the current catalog, with LiteLLM fallback, dated rules, and explicit component overrides. Price imports atomically activate the selected immutable snapshot. Price estimates use per-request context and confirmed route multipliers. Missing cache-write TTL uses five-minute pricing. `pricing.cost` and the affected model names carry the completeness contract to CLI and desktop wire v1. Parser 10 enriches Codex facts as sources change. Core schema is 39. |
 | 39 | 2026-11-30 | Classifies claude-mem observer, local-command-only Claude and Codex guardian-review sessions as Auxiliary through built-in rules without configuration; claude-mem mapping becomes a neutral optional source. Adds content-free session record facts with bounded completion of earlier index rows, keeps session starts from untimed records, bounds telemetry status and stored records without usage, and keeps running scans and other registered builds out of the notice strip. `launchservices_unknown` becomes an `ok` check, and the health notice counts the rows Health shows as not passed. Sessions are grouped into projects by one function that joins worktrees and repository subdirectories to their repository, and no session is left without a project; `session list`, `session show`, and the desktop scope view add local titles, `project_label`, `projects[]`, and `projects_more`. Portable backups drop titles. Period aggregates use only the portion of each selected session inside the calendar window, and individual spans remain complete. |

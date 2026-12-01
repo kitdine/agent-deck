@@ -1,5 +1,6 @@
 ---
-status: active
+status: historical
+retired: 2026-12-01
 topic: v0-8-0-contract
 subject: tasks.md
 ---
@@ -29,7 +30,7 @@ subject: tasks.md
 
 #### 📝 总结
 
-评审状态为 HEAD `a224b0b824d2cad451d3bd83153832d65506f0fe`，文档 blob `f94fbb503ad868caf581b19d2ed3cde799a1ef32`。方法为 Claude Code Opus 5.5 独立冷上下文只读评审，主控按实际候选和源代码复核。T3 请求 `v080-quota-version-design-review-e2-a1`，选择的推理档为 `high`，实际运行档未独立观测。当时签入的目标基线为 `a224b0b`，当前项目使用既有 [版本组装规则](../../../../.agent-instructions/branching.md)。
+评审状态为 HEAD `a224b0b824d2cad451d3bd83153832d65506f0fe`，文档 blob `f94fbb503ad868caf581b19d2ed3cde799a1ef32`。方法为 Claude Code Opus 5.5 独立冷上下文只读评审，主控按实际候选和源代码复核。T3 请求 `v080-quota-version-design-review-e2-a1`，选择的推理档为 `high`，实际运行档未独立观测。当时签入的目标基线为 `a224b0b`，当前项目使用既有 [版本组装规则](../../../../../.agent-instructions/branching.md)。
 
 证据为绑定文档的 `bash scripts/check-topic-docs.sh v0-8-0-contract` 和 `python3 scripts/check-docs.py` 通过，语义缺口见本轮发现。
 

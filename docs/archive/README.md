@@ -5,7 +5,11 @@ created: 2026-07-22
 
 # Archived Documents
 
-Last updated: 2026-11-16
+Last updated: 2026-12-01
+
+## 2026-12-01 retirement: v0.8.0 version contract
+
+- [v0-8-0-contract](topics/v0-8-0-contract/tasks.md): both assembly batches reached `main`; the operator ended the version at `v0.8.0-rc.2` without a stable release, so version acceptance was not performed. Member topics stay under `docs/topics/`.
 
 ## 2026-11-16 retirement: v0.7.0 integrated members
 

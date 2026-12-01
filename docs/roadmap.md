@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-08-25
-updated: 2026-11-30
+updated: 2026-12-01
 ---
 
 <a id="agentdeck-roadmap-and-backlog"></a>
@@ -76,7 +76,7 @@ priority because claude-mem already covers the operator's retrieval needs.
 | `v0.6.5` | Concentrated defect repair | Nineteen unique Bugs, prioritised P1/P2/P3; one issue/PR per repair, local independent and GitHub Codex review, then one aggregate release. Feature candidates remain separate. |
 | `v0.7.0` | Reliable local scanning, work analysis and state ownership | Shipped with five members. Pricing and OpenCode product support were removed from this release on 2026-11-15. |
 | `v0.7.5` | Concentrated defect repair | Published on 2026-11-28 under its own version contract. |
-| `v0.8.0` | API pricing, subscription quota conversion and local Claude quota | Planning carrier `ad-v080`. Rework existing API pricing and use it to estimate how much a subscription quota window represents from one session's observed use. On 2026-11-26 the operator added local-first Claude quota sampling (`ad-claude-local-quota`). |
+| `v0.8.0` | API pricing, subscription quota conversion and local Claude quota | Planning carrier `ad-v080`. Rework existing API pricing and use it to estimate how much a subscription quota window represents from one session's observed use. On 2026-11-26 the operator added local-first Claude quota sampling (`ad-claude-local-quota`). Ended on 2026-12-01 at `v0.8.0-rc.2` without a stable release; its content is on `main` for a later version. |
 
 ### v0.8.0 pricing direction
 
