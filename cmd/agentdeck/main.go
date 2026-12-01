@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -1039,7 +1040,7 @@ func applyHelpCatalog(root *cobra.Command) {
 		"price history":     {short: "List price catalog provenance history"},
 		"price list":        {short: "List current effective model prices", long: argumentHelp("List component-wise merged prices in USD per one million tokens.", "  model  Optional exact model filter."), example: "  agentdeck price list gpt-5.6-sol"},
 		"price status":      {short: "Show active price catalog provenance"},
-		"price update":      {short: "Download the latest LiteLLM price catalog"},
+		"price update":      {short: "Update prices from models.dev or a local snapshot"},
 		"price override":    {short: "Apply a local structured price override"},
 		"run": {
 			short:   "Run Codex or Claude with usage attribution",
@@ -4585,9 +4586,10 @@ func newPriceCommand(opts *commandOptions) *cobra.Command {
 	price := &cobra.Command{Use: "price", Short: "Manage price catalogs"}
 	var listProvider, listAt string
 	list := &cobra.Command{Use: "list [model]", Args: cobra.MaximumNArgs(1), RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, args []string) (any, bool, []string, error) {
-		if listProvider != "" && listProvider != "openai" && listProvider != "anthropic" {
-			return nil, false, nil, &inputError{err: fmt.Errorf("price provider must be openai or anthropic")}
+		if listProvider != "" && !usage.ValidModelProvider(listProvider) {
+			return nil, false, nil, &inputError{err: fmt.Errorf("unknown first-party price provider %q", listProvider)}
 		}
+
 		model := ""
 		if len(args) == 1 {
 			model = args[0]
@@ -4608,7 +4610,7 @@ func newPriceCommand(opts *commandOptions) *cobra.Command {
 		}
 		return data, false, nil, err
 	})}
-	list.Flags().StringVar(&listProvider, "provider", "", "Filter by openai or anthropic")
+	list.Flags().StringVar(&listProvider, "provider", "", "Filter by first-party model provider")
 	list.Flags().StringVar(&listAt, "at", "", "Tariff query date (UTC) or RFC 3339 timestamp")
 	price.AddCommand(
 		&cobra.Command{Use: "history", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
@@ -4621,20 +4623,12 @@ func newPriceCommand(opts *commandOptions) *cobra.Command {
 		})},
 		list,
 	)
-	var update *cobra.Command
-	update = &cobra.Command{Use: "update", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
-		commit, _ := update.Flags().GetString("commit")
-		data, err := s.UpdateLiteLLM(ctx, commit, usage.PriceHTTPClient())
+	var snapshotPath string
+	update := &cobra.Command{Use: "update", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
+		data, err := s.UpdateModelsDev(ctx, snapshotPath, usage.PriceHTTPClient())
 		return data, false, nil, err
 	})}
-	update.PreRunE = func(command *cobra.Command, _ []string) error {
-		commit, _ := command.Flags().GetString("commit")
-		if err := usage.ValidateLiteLLMCommit(commit); err != nil {
-			return &inputError{err: err}
-		}
-		return nil
-	}
-	update.Flags().String("commit", "", "Optional pinned LiteLLM commit SHA")
+	update.Flags().StringVar(&snapshotPath, "file", "", "Import a local models.dev JSON or gzip snapshot")
 	price.AddCommand(update)
 	var override *cobra.Command
 	override = &cobra.Command{Use: "override", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
@@ -4925,7 +4919,7 @@ func renderPriceText(w io.Writer, command string, data any, verbose bool) error 
 		if !ok {
 			return fmt.Errorf("unexpected %s result %T", command, data)
 		}
-		keys := []string{"version", "models", "overrides", "commit_sha", "content_sha256"}
+		keys := []string{"version", "models", "overrides", "skipped", "source_url", "retrieved_at", "content_sha256"}
 		rows := make([][]string, 0, len(keys))
 		for _, key := range keys {
 			raw, exists := value[key]
@@ -5502,59 +5496,38 @@ func renderPriceList(w io.Writer, values []usage.EffectivePrice, verbose bool) e
 		_, err := fmt.Fprintln(w, "No effective prices.")
 		return err
 	}
-	components := []string{"input", "cached_input", "output", "cache_read", "cache_write_5m", "cache_write_1h"}
-	rows := make([][]string, 0, len(values))
-	var estimated []usage.EffectivePrice
-	for _, value := range values {
-		if value.PriceKind == usage.GapfillKindEquivalentEstimate {
-			estimated = append(estimated, value)
-		}
-		row := []string{value.Provider, value.Model}
-		for _, component := range components {
-			price := value.Prices[component]
-			if price == "" {
-				price = "-"
-			}
-			row = append(row, price)
-		}
-		rows = append(rows, row)
-	}
-	headers := []string{"PROVIDER", "MODEL", "INPUT", "CACHED INPUT", "OUTPUT", "CACHE READ", "WRITE 5M", "WRITE 1H"}
-	// The estimate marker gets its own column rather than being appended to
-	// the model name: MODEL is the value the user passes back to
-	// `price list <model>`, so decorating it hands them a name that does not
-	// resolve. The column appears only when something is actually estimated,
-	// so an ordinary listing keeps exactly the shape it always had.
-	if len(estimated) > 0 {
-		headers = append(headers, estimatedPriceMarkerColumn)
-		for index, value := range values {
-			marker := ""
-			if value.PriceKind == usage.GapfillKindEquivalentEstimate {
-				marker = estimatedPriceMarker
-			}
-			rows[index] = append(rows[index], marker)
-		}
-	}
-	unit := "USD / 1M tokens"
-	for _, value := range values {
-		if len(value.Tariffs) > 0 {
-			unit += " · Legacy catalog reference"
-			break
-		}
-	}
-	if _, err := fmt.Fprintln(w, unit); err != nil {
+	if _, err := fmt.Fprintln(w, "USD / 1M tokens"); err != nil {
 		return err
 	}
+	var rows [][]string
+	for _, value := range values {
+		for _, row := range priceListRateRows(value) {
+			rows = append(rows, row)
+		}
+	}
+	headers := []string{"PROVIDER", "MODEL", "MODE", "CONTEXT", "INPUT", "OUTPUT", "CACHE READ", "CACHE WRITE", "WRITE 1H"}
 	if err := output.WriteASCIITable(w, headers, rows); err != nil {
 		return err
 	}
-	if err := renderEstimatedPriceNotes(w, estimated); err != nil {
-		return err
-	}
 	for _, value := range values {
+		aliases := make([]string, 0, len(value.UserAliases))
+		for alias := range value.UserAliases {
+			aliases = append(aliases, alias)
+		}
+		sort.Strings(aliases)
+		for _, alias := range aliases {
+			if _, err := fmt.Fprintf(w, "%s → %s · User-specified gateway mapping, not vendor-published\n", alias, value.UserAliases[alias]); err != nil {
+				return err
+			}
+		}
+		if value.Provenance["input"].SourceURL == "bundled://agentdeck/legacy-spark-gapfill" {
+			if _, err := fmt.Fprintln(w, value.Model+" · Bundled rate from gpt-5.3-codex"); err != nil {
+				return err
+			}
+		}
 		for _, tariff := range value.Tariffs {
 			text := value.Provider + " / " + value.Model + " · " + priceTariffText(tariff)
-			if _, err := fmt.Fprintln(w, strings.Join(statsWrap(text, min(estimatedPriceNoteWidth, sessionShowTextWidth(w))), "\n")); err != nil {
+			if _, err := fmt.Fprintln(w, strings.Join(statsWrap(text, min(96, sessionShowTextWidth(w))), "\n")); err != nil {
 				return err
 			}
 		}
@@ -5580,49 +5553,70 @@ func renderPriceList(w io.Writer, values []usage.EffectivePrice, verbose bool) e
 	return output.WriteASCIITable(w, []string{"PROVIDER", "MODEL", "COMPONENT", "SOURCE", "VERSION", fmt.Sprintf("EFFECTIVE (%s)", displayZoneName()), "COMMIT", "SHA256", "URL"}, provenanceRows)
 }
 
-// estimatedPriceNoteWidth wraps the disclosure paragraph narrower than the
-// price table it follows, which already runs past 110 columns with its eight
-// fixed columns. A fixed width keeps the note reflowing identically whether or
-// not the output is a TTY, so captured price-list output stays comparable.
-//
-// statsWrap breaks on spaces and never splits a word, so a pricing_note must
-// not contain a single token longer than this width or that line will overflow.
-// Hard-folding instead would mean changing statsWrap, which the usage stats
-// renderer shares, so the constraint is enforced on the data rather than in the
-// shared helper: TestEstimatePricingNotesFitTheDisclosureWidth checks every
-// shipped note. Keep URLs and other long tokens out of a pricing_note.
-const estimatedPriceNoteWidth = 96
-
-// estimatedPriceMarkerColumn is a marker-only column added to the price table
-// when a listing contains an estimate; estimatedPriceMarker is what it carries,
-// and the note block below the table repeats it.
-const (
-	estimatedPriceMarkerColumn = "EST"
-	estimatedPriceMarker       = "*"
-)
-
-// renderEstimatedPriceNotes names, below the table, what each ESTIMATED row is
-// estimated from and why. The marker alone would tell a reader the number is
-// not a published rate without telling them what it is, which is the part that
-// keeps the disclosure honest.
-func renderEstimatedPriceNotes(w io.Writer, estimated []usage.EffectivePrice) error {
-	if len(estimated) == 0 {
-		return nil
-	}
-	if _, err := fmt.Fprintln(w, "\nESTIMATED PRICES"); err != nil {
-		return err
-	}
-	for _, value := range estimated {
-		note := fmt.Sprintf("%s %s (%s): equivalent estimate based on %s. %s", estimatedPriceMarker, value.Model, value.Provider, value.BasisModel, value.PricingNote)
-		// statsWrap is a plain word wrapper; the disclosure is a paragraph, and
-		// an unwrapped one would be a single several-hundred-column line.
-		for _, line := range statsWrap(note, estimatedPriceNoteWidth) {
-			if _, err := fmt.Fprintln(w, line); err != nil {
-				return err
-			}
+func priceListRateRows(value usage.EffectivePrice) [][]string {
+	type band struct{ mode, context string }
+	base := band{"standard", "-"}
+	rates := map[band]map[string]string{base: {}}
+	for key, rate := range value.Prices {
+		parts := strings.Split(key, ".")
+		b := base
+		switch {
+		case len(parts) == 3 && parts[0] == "mode":
+			b, key = band{parts[1], "-"}, parts[2]
+		case len(parts) == 4 && parts[0] == "tier":
+			b, key = band{parts[1], ">" + parts[2]}, parts[3]
 		}
+		if key == "cached_input" {
+			key = "cache_read"
+		} else if key == "cache_write_5m" {
+			key = "cache_write"
+		}
+		if rates[b] == nil {
+			rates[b] = map[string]string{}
+		}
+		rates[b][key] = rate
 	}
-	return nil
+	bands := make([]band, 0, len(rates))
+	for b := range rates {
+		bands = append(bands, b)
+	}
+	sort.Slice(bands, func(i, j int) bool {
+		a, b := bands[i], bands[j]
+		if a.mode != b.mode {
+			return a.mode == "standard" || b.mode != "standard" && a.mode < b.mode
+		}
+		if len(a.context) != len(b.context) {
+			return len(a.context) < len(b.context)
+		}
+		return a.context < b.context
+	})
+	rows := make([][]string, 0, len(bands))
+	for _, b := range bands {
+		prices := rates[b]
+		if len(prices) == 0 {
+			continue
+		}
+		row := []string{value.Provider, value.Model, b.mode, b.context}
+		for _, component := range []string{"input", "output", "cache_read", "cache_write", "cache_write_1h"} {
+			price := prices[component]
+			if value.Provenance[component].SourceKind == "official" {
+				price = rates[base][component]
+			}
+			if component == "cache_write_1h" && price == "" && value.Provider == "anthropic" {
+				if input, ok := new(big.Rat).SetString(prices["input"]); ok {
+					input.Mul(input, big.NewRat(2, 1))
+					precision, _ := input.FloatPrec()
+					price = input.FloatString(precision)
+				}
+			}
+			if price == "" {
+				price = "-"
+			}
+			row = append(row, price)
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 func renderDoctorText(w io.Writer, report doctor.Report) error {

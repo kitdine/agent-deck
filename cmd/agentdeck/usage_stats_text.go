@@ -47,7 +47,7 @@ const (
 // without truncating either, using the report's actual labels and values —
 // not a static per-format guess. A prior fix used a fixed 7/9-column
 // assumption and was reopened because compact formats can be wider than that
-// (a known-but-partial cost value like "$13.4M KNOWN" is 12 columns, and so
+// (a partial cost value can be wider than its unprefixed value, and so
 // is a DST-disambiguated hour label like "15:04 +08:00"); computing the real
 // widths from this report's own data, the same way trendLines itself will,
 // closes that class of mismatch instead of chasing one more format.
@@ -189,9 +189,9 @@ func (r statsTextRenderer) metaLine() string {
 func (r statsTextRenderer) trendLines(width int) []string {
 	metricLabel := strings.ToUpper(r.report.Metric)
 	if r.report.Metric == "cost" && r.report.Totals.Pricing != nil {
-		metricLabel = "API EQUIVALENT"
+		metricLabel = "COST"
 		if !statsAPIComparable(r.report) {
-			metricLabel = "TOKEN BARS · API EQUIVALENT"
+			metricLabel = "TOKEN BARS · COST"
 		}
 	}
 	total := len(r.report.Buckets)
@@ -220,7 +220,7 @@ func (r statsTextRenderer) trendLines(width int) []string {
 	if r.report.Metric == "cost" && r.report.Totals.Pricing != nil {
 		peakLabel = "unavailable"
 		if peak := r.report.APIPeak; peak != nil {
-			peakLabel = compactCost(peak.Value, peak.KnownValue, true)
+			peakLabel = statsReportedPeak(peak)
 		}
 	}
 	trendColor := usageMetricColor(r.report.Metric)
@@ -259,8 +259,6 @@ func (r statsTextRenderer) rankingLines(width int) []string {
 	rankingLabel := "🤖 MODELS"
 	if r.report.Metric == "cost" {
 		switch {
-		case r.hasPartialCost():
-			rankingLabel += " · KNOWN COST"
 		case !r.hasKnownProviderCost():
 			rankingLabel += " · COST UNAVAILABLE"
 		}
@@ -321,8 +319,6 @@ func (r statsTextRenderer) rankingLines(width int) []string {
 	clientLabel := "CLIENTS"
 	if r.report.Metric == "cost" {
 		switch {
-		case r.hasPartialCost():
-			clientLabel += " · KNOWN COST"
 		case !r.hasKnownProviderCost():
 			clientLabel += " · COST UNAVAILABLE"
 		}
@@ -366,8 +362,6 @@ func (r statsTextRenderer) rankingLines(width int) []string {
 	providerLabel := "PROVIDERS"
 	if r.report.Metric == "cost" {
 		switch {
-		case r.hasPartialCost():
-			providerLabel += " · KNOWN COST"
 		case !r.hasKnownProviderCost():
 			providerLabel += " · COST UNAVAILABLE"
 		}
@@ -428,6 +422,16 @@ func (r statsTextRenderer) rankingLines(width int) []string {
 }
 
 func modelPricingStatus(model usage.StatsDimension) string {
+	if model.Pricing != nil && model.Pricing.Cost != nil {
+		switch model.Pricing.Cost.Status {
+		case "complete":
+			return "PRICED"
+		case "partial":
+			return "PARTIAL"
+		default:
+			return "UNPRICED"
+		}
+	}
 	if model.ProviderCost != nil {
 		return "PRICED"
 	}
@@ -584,11 +588,11 @@ func (r statsTextRenderer) activityLines() []string {
 	if r.report.Metric == "cost" {
 		costUnavailable = !r.hasKnownProviderCost()
 		if r.hasPartialCost() {
-			metricLabel = "KNOWN COST"
+			metricLabel = "COST"
 		}
 	}
 	if r.report.Metric == "cost" && r.report.Totals.Pricing != nil {
-		metricLabel, costUnavailable = "API EQUIVALENT", false
+		metricLabel, costUnavailable = "COST", false
 		if !statsAPIComparable(r.report) {
 			metricLabel = "TOKENS"
 		}
@@ -823,7 +827,7 @@ func compactCost(complete *string, known string, knownAvailable bool) string {
 	}
 	formatted := "$" + compactDecimal(parsed)
 	if partial {
-		formatted += " KNOWN"
+		formatted = "≈" + formatted
 	}
 	return formatted
 }

@@ -205,7 +205,7 @@ INSERT INTO usage_run_sources(run_id,path,start_offset,end_offset,start_hash,end
 	}
 }
 
-func TestUpgradeBackfillClearsMissingBoundaryReason(t *testing.T) {
+func TestUpgradeBackfillDoesNotChangeStandardCost(t *testing.T) {
 	s := identityService(t)
 	writeRolloutBytes(t, filepath.Join(s.Home, ".codex", "sessions", "a.jsonl"), []byte(strings.NewReplacer("gpt-5", "gpt-5.4", "03Z", "03.100Z").Replace(factsMeta("a", "a")+rolloutUsage("a", 1, 10, "x"))))
 	writeRolloutBytes(t, filepath.Join(s.Home, ".claude", "projects", "a.jsonl"), []byte(claudeUsageLine))
@@ -218,7 +218,7 @@ func TestUpgradeBackfillClearsMissingBoundaryReason(t *testing.T) {
 	if _, _, err := s.Rebuild(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if rebuilt := summaryJSON(t, s); !strings.Contains(before, reasonInvocation) || strings.Contains(backfilled, reasonInvocation) || backfilled != want || rebuilt != want {
+	if rebuilt := summaryJSON(t, s); before != want || backfilled != want || rebuilt != want {
 		t.Fatalf("summary\nbefore %s\nbackfill %s\nrebuild %s", before, backfilled, rebuilt)
 	}
 }

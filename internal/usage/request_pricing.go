@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"slices"
 	"strings"
 	"time"
@@ -22,20 +23,12 @@ const (
 )
 
 const (
-	reasonModel      = "model_unresolved"
-	reasonHistorical = "historical_rule_missing"
-	reasonBoundary   = "effective_boundary_unverified"
-	reasonTier       = "service_tier_unverified"
-	reasonContext    = "context_policy_unverified"
-	reasonInvocation = "invocation_boundary_unverified"
-	reasonTTL        = "cache_write_ttl_unverified"
-	reasonUnmetered  = "component_unmetered"
-	reasonCounts     = "conflicting_counts"
-	reasonRoute      = "provider_route_unverified"
-	reasonActivity   = "activity_unverified"
-	reasonCoverage   = "activity_coverage_unavailable"
-	reasonConflict   = "pricing_rule_conflict"
-	reasonSelector   = "pricing_selector_unverified"
+	reasonModel = "model_unresolved"
+
+	reasonUnmetered = "component_unmetered"
+	reasonCounts    = "conflicting_counts"
+
+	reasonCoverage = "activity_coverage_unavailable"
 )
 
 // RequestPricingEvidence contains only pricing selectors independently tied
@@ -50,10 +43,12 @@ type RequestPricingEvidence struct {
 	Channel         string   `json:"channel,omitempty"`
 	ChannelEndpoint string   `json:"channel_endpoint,omitempty"`
 	Activity        string   `json:"activity,omitempty"`
+	ChatGPT         bool     `json:"chatgpt,omitempty"`
 	Eligibility     []string `json:"eligibility,omitempty"`
 }
 
 type PricingAmount struct {
+	value       *big.Rat
 	Currency    string  `json:"currency"`
 	Status      string  `json:"status"`
 	Amount      *string `json:"amount"`
@@ -70,7 +65,6 @@ type PricingReference struct {
 	Tier          string   `json:"tier,omitempty"`
 	ContextUnit   string   `json:"context_unit,omitempty"`
 	TTLCandidates []string `json:"ttl_candidates,omitempty"`
-	sources       []PricingRuleSource
 }
 
 type PricingComponent struct {
@@ -109,27 +103,23 @@ type PricingSubscription struct {
 // InvocationPricing is the shared calculation result, including the identity
 // and evidence needed by quota consumers. Reporting owns its wire projection.
 type InvocationPricing struct {
-	Client             string
-	EventKey           string
-	SessionID          string
-	EventAt            string
-	Version            int
-	RuleSet            string
-	ObservedModel      string
-	PricedModel        string
-	RequestedTier      string
-	ExecutedTier       string
-	ContextTier        string
-	APIEquivalent      PricingAmount
-	ProviderEstimate   *PricingAmount
-	Reference          *PricingReference
-	Standard           *PricingReference
-	Components         []PricingComponent
-	ProviderComponents []PricingComponent
-	Subscription       PricingSubscription
-	Reasons            []string
-	Legacy             Result
-	LegacyError        string
+	Client        string
+	EventKey      string
+	SessionID     string
+	EventAt       string
+	Version       int
+	RuleSet       string
+	ObservedModel string
+	PricedModel   string
+	RequestedTier string
+	ExecutedTier  string
+	ContextTier   string
+	APIEquivalent PricingAmount
+	Components    []PricingComponent
+	Subscription  PricingSubscription
+	Reasons       []string
+	Legacy        Result
+	LegacyError   string
 }
 
 type InvocationPricingFilter struct {
@@ -157,15 +147,11 @@ func (s *Service) PriceInvocations(ctx context.Context, filter InvocationPricing
 	defer read.tx.Rollback()
 	out := InvocationPricingRead{KnowledgeCutoff: read.rules.cutoff, RuleSet: read.rules.digest, Invocations: []InvocationPricing{}}
 	err = read.visit(ctx, filter, func(event storedEvent, at time.Time) error {
-		_, priced, err := read.price(event, at)
+		_, priced, err := read.priceDetailed(event, at)
 		if err != nil {
 			return err
 		}
 		out.Invocations = append(out.Invocations, priced)
-		if event.Client == "codex" && len(out.Reasons) == 0 {
-			// Current admitted producers cannot attest Guardian coverage.
-			out.Reasons = []string{reasonCoverage}
-		}
 		return nil
 	})
 	if err != nil {
@@ -213,11 +199,11 @@ func (s *Service) openPricingRead(ctx context.Context, cutoff time.Time) (*prici
 		return nil, err
 	}
 	supported := schema >= store.PricingFactsSchemaVersion
-	resolver, err := loadReadPriceRows(ctx, tx, cutoff, timeline)
+	resolver, err := loadReadPriceRows(ctx, tx, timeline)
 	if err != nil {
 		return nil, err
 	}
-	rules, err := loadInvocationRules(ctx, tx, cutoff, supported)
+	rules, err := loadInvocationRules(ctx, tx, cutoff, supported, resolver.billing.layers)
 	if err != nil {
 		return nil, err
 	}
@@ -230,16 +216,19 @@ func (r *pricingRead) price(event storedEvent, at time.Time) (eventAttribution, 
 	if err != nil {
 		return attribution, InvocationPricing{}, err
 	}
+	return attribution, r.rules.evaluateCatalog(r.resolver.billing, event, at, attribution, catalogAggregate), nil
+}
+
+func (r *pricingRead) priceDetailed(event storedEvent, at time.Time) (eventAttribution, InvocationPricing, error) {
+	attribution, err := r.resolver.priceForEvent(event)
+	if err != nil {
+		return attribution, InvocationPricing{}, err
+	}
 	return attribution, r.evaluate(event, at, attribution), nil
 }
 
 func (r *pricingRead) evaluate(event storedEvent, at time.Time, attribution eventAttribution) InvocationPricing {
-	legacy, err := calculateAttributedEvent(event, attribution)
-	priced := r.rules.evaluate(event, at, attribution, legacy)
-	if err != nil {
-		priced.LegacyError = err.Error()
-	}
-	return priced
+	return r.rules.catalogPrice(r.resolver.billing, event, at, attribution)
 }
 
 func (r *pricingRead) visit(ctx context.Context, filter InvocationPricingFilter, visit func(storedEvent, time.Time) error) error {
@@ -299,12 +288,14 @@ func pricingRulesSupported(ctx context.Context, tx *sql.Tx) (bool, error) {
 	return schema >= store.PricingFactsSchemaVersion, err
 }
 
-func loadInvocationRules(ctx context.Context, tx *sql.Tx, cutoff time.Time, supported bool) (invocationRules, error) {
+func loadInvocationRules(ctx context.Context, tx *sql.Tx, cutoff time.Time, supported bool, layers modelsDevLayers) (invocationRules, error) {
 	out := invocationRules{cutoff: cutoff, models: map[ruleModel][]*invocationRule{}}
-	query := `SELECT c.version,c.content_sha256,NULL FROM price_catalogs c ORDER BY c.version`
+	query := `SELECT c.version,c.content_sha256,NULL,c.source_kind FROM price_catalogs c
+WHERE c.source_kind NOT IN ('bundled_models_dev','models_dev') ORDER BY c.version`
 	if supported {
-		query = `SELECT c.version,c.content_sha256,p.rules_json FROM price_catalogs c
-LEFT JOIN price_rule_sets p ON p.catalog_version=c.version ORDER BY c.version`
+		query = `SELECT c.version,c.content_sha256,p.rules_json,c.source_kind FROM price_catalogs c
+LEFT JOIN price_rule_sets p ON c.source_kind='official' AND p.catalog_version=c.version
+WHERE c.source_kind NOT IN ('bundled_models_dev','models_dev') ORDER BY c.version`
 	}
 	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
@@ -312,22 +303,36 @@ LEFT JOIN price_rule_sets p ON p.catalog_version=c.version ORDER BY c.version`
 	}
 	defer rows.Close()
 	digest := sha256.New()
+	loadedRules := map[string]bool{}
 	for rows.Next() {
-		var version, content string
+		var version, content, kind string
 		var raw sql.NullString
-		if err = rows.Scan(&version, &content, &raw); err != nil {
+		if err = rows.Scan(&version, &content, &raw, &kind); err != nil {
 			return out, err
 		}
 		var set PriceRuleSet
-		if raw.Valid {
+		if raw.Valid && kind == "official" {
 			set, err = decodePriceRules([]byte(raw.String), true)
 			if err != nil {
 				return out, err
 			}
-			out.add(set)
+			if !loadedRules[set.Digest] {
+				out.add(set)
+				loadedRules[set.Digest] = true
+			}
 		}
 		// Quoted keys keep the encoding unambiguous for imported version IDs.
 		fmt.Fprintf(digest, "%q\t%s\t%s\n", version, content, set.Digest)
+	}
+	compiled, err := bundledModelsDev()
+	if err != nil {
+		return out, err
+	}
+	fmt.Fprintln(digest, compiled.Version)
+	fmt.Fprintf(digest, "%q\t%t\n", layers.userVersion, layers.userFirst)
+	if set := compiled.PricingRules; set != nil && !loadedRules[set.Digest] {
+		out.add(*set)
+		fmt.Fprintln(digest, set.Digest)
 	}
 	out.digest = hex.EncodeToString(digest.Sum(nil))
 	return out, rows.Err()
@@ -341,257 +346,20 @@ func (r *pricingReasons) add(reason string) {
 	}
 }
 
-func (r invocationRules) evaluate(event storedEvent, at time.Time, attribution eventAttribution, legacy Result) InvocationPricing {
-	out := InvocationPricing{
-		Client: event.Client, EventKey: event.Key, SessionID: event.SessionID, EventAt: event.EventAt,
-		Version: RequestPricingVersion, RuleSet: r.digest, ObservedModel: event.Model,
-		ExecutedTier: "unknown", ContextTier: "unknown", Legacy: legacy,
-		APIEquivalent: PricingAmount{Currency: pricingCurrency, Status: pricingUnavailable},
-	}
-	var evidence RequestPricingEvidence
-	var tier string
-	if event.Facts != nil {
-		tier = pricingTier(event.Facts.ExecutedTier)
-		if event.Facts.Pricing != nil {
-			evidence = *event.Facts.Pricing
-		}
-	}
-	if tier != "" {
-		out.ExecutedTier = tier
-	}
-	out.RequestedTier = pricingTier(evidence.RequestedTier)
-	model := event.Model
-	if evidence.ActualModel != "" {
-		model = evidence.ActualModel
-	}
-	model = readPriceModelKey(event.Client, model)
-	provider := map[string]string{"codex": "openai", "claude": "anthropic"}[event.Client]
-	counts := pricingCounts(event)
-	s := tariffSelection{
-		provider: provider, channel: "public_api", model: model, endpoint: evidence.APIEndpoint,
-		tier: tier, region: evidence.Region, activity: selectorActivity(evidence.Activity),
-		eligibility: evidencedQualifications(evidence.Eligibility, tier, false),
-		context:     counts.context(provider), singleInvocation: event.Facts != nil,
-		allowAlias: evidence.Channel == "api_key",
-	}
-	if s.endpoint == "" && event.Facts != nil {
-		switch event.Facts.Source {
-		case "claude_jsonl":
-			s.endpoint = "v1/messages"
-			if tier == "batch" {
-				s.endpoint = "v1/messages/batches"
-			}
-		case "codex_otel":
-			s.endpoint = "v1/responses"
-		}
-	}
-	var reasons pricingReasons
-	if !s.singleInvocation {
-		reasons.add(reasonInvocation)
-	}
-	if counts.conflict {
-		reasons.add(reasonCounts)
-	}
-	var modelReason string
-	s.model, modelReason = r.resolveModel(s, at, model)
-	out.PricedModel = s.model
-	reasons.add(modelReason)
-	if tier == "" {
-		reasons.add(reasonTier)
-	}
-	if s.model == "" && event.Client == "codex" && ambiguousCodexContext(model, s.context) {
-		reasons.add(reasonContext)
-	}
-	api := r.amount(s, at, counts)
-	out.APIEquivalent, out.Components, out.ContextTier, out.Reference = api.amount, api.components, api.context, api.reference
-	for _, reason := range api.reasons {
-		reasons.add(reason)
-	}
-
-	if !counts.conflict && s.singleInvocation {
-		if tier != "standard" {
-			standard := s
-			standard.tier = "standard"
-			out.Standard = wholeReference("standard", "standard", "", r.amount(standard, at, counts))
-		}
-		if out.APIEquivalent.Status != pricingComplete && out.Reference == nil {
-			out.Reference = r.invocationReference(s, at, counts, out.RequestedTier, out.Standard, model, reasons)
-		}
-	}
-	if out.APIEquivalent.Status != pricingComplete && out.Reference == nil && !counts.conflict && legacy.CatalogBaseCost != nil {
-		out.Reference = &PricingReference{Basis: "legacy_catalog", Currency: pricingCurrency, Amount: legacy.CatalogBaseCost}
-	}
-
-	out.Subscription = r.subscription(s, at, evidence, model, attribution, &reasons)
-	switch out.Subscription.Channel {
-	case "api_key":
-		amount := out.APIEquivalent
-		out.ProviderEstimate, out.ProviderComponents = &amount, out.Components
-	case "third_party":
-		if validThirdPartyRoute(attribution) {
-			amount, components := scaleEstimate(out.APIEquivalent, out.Components, attribution.multiplier)
-			out.ProviderEstimate, out.ProviderComponents = &amount, components
-		} else {
-			reasons.add(reasonRoute)
-		}
-	case "enterprise_usd":
-		if out.Subscription.Status == "metered" {
-			enterprise := subscriptionSelection(s, evidence, model, "enterprise_usd")
-			enterprise.model, _ = r.resolveModel(enterprise, at, model)
-			result := r.amount(enterprise, at, counts)
-			out.ProviderEstimate, out.ProviderComponents = &result.amount, result.components
-			for _, reason := range result.reasons {
-				reasons.add(reason)
-			}
-		}
-	default:
-		if out.Subscription.Channel == "unknown" {
-			reasons.add(reasonRoute)
-		}
-	}
-	out.Reasons = []string(reasons)
-	return out
-}
-
-func ambiguousCodexContext(model string, count *int64) bool {
-	return (model == "gpt-5.4" || model == "gpt-5.5") && (count == nil || *count > 272_000)
-}
-
-func wholeReference(basis, tier, asOf string, priced tariffAmount) *PricingReference {
-	if priced.amount.Status != pricingComplete {
-		return nil
-	}
-	return &PricingReference{Basis: basis, Currency: priced.amount.Currency, Amount: priced.amount.Amount, Tier: tier, AsOf: asOf,
-		sources: pricingSources(priced.components)}
-}
-
-func (r invocationRules) invocationReference(s tariffSelection, at time.Time, counts invocationCounts, requested string, standard *PricingReference, model string, reasons pricingReasons) *PricingReference {
-	if s.tier == "" {
-		if requested != "" {
-			assumed := s
-			assumed.tier = requested
-			if ref := wholeReference("requested_tier", requested, "", r.amount(assumed, at, counts)); ref != nil {
-				return ref
-			}
-		}
-		return standard
-	}
-	if r.cutoff.Equal(at) || !slices.Contains(reasons, reasonHistorical) && !slices.Contains(reasons, reasonBoundary) {
-		return nil
-	}
-	s.asOf = true
-	s.model, _ = r.resolveModel(s, r.cutoff, model)
-	return wholeReference("as_of_date", "", r.cutoff.Format(priceRuleDay), r.amount(s, r.cutoff, counts))
-}
-
 func validThirdPartyRoute(a eventAttribution) bool {
 	return a.spendEligible && a.quality == "exact" && a.provider != "" && a.provider != "unknown" && a.provider != "official"
 }
 
-func evidencedQualifications(raw []string, tier string, subscription bool) []string {
+func evidencedQualifications(raw []string, tier string) []string {
 	var result []string
 	for _, value := range raw {
 		switch value {
-		case "claude_context_1m_beta", "background_2h_eligible", "background_8h_eligible":
-			if !subscription {
-				result = append(result, value)
-			}
-		case "chatgpt_sign_in", "enterprise_usd_codex_chatgpt_sign_in":
-			if subscription {
-				result = append(result, value)
-			}
-		case "chatgpt_sign_in_included_usage_ultrafast_eligible":
-			if subscription {
-				result = append(result, value, "chatgpt_sign_in_included_usage", "chatgpt_sign_in")
-			}
-		case "chatgpt_sign_in_included_usage":
-			if subscription {
-				result = append(result, value, "chatgpt_sign_in")
-			}
+		case "background_2h_eligible", "background_8h_eligible":
+			result = append(result, value)
 		}
 	}
-	if tier == "ultrafast" && !subscription {
+	if tier == "ultrafast" {
 		result = append(result, "actual_ultrafast")
 	}
 	return result
-}
-
-func subscriptionSelection(api tariffSelection, evidence RequestPricingEvidence, model, channel string) tariffSelection {
-	return tariffSelection{
-		provider: api.provider, channel: channel, model: model, endpoint: evidence.ChannelEndpoint,
-		tier: api.tier, region: api.region, activity: api.activity,
-		eligibility: evidencedQualifications(evidence.Eligibility, api.tier, true),
-		context:     api.context, singleInvocation: api.singleInvocation,
-	}
-}
-
-func (r invocationRules) subscription(api tariffSelection, at time.Time, evidence RequestPricingEvidence, model string, attribution eventAttribution, reasons *pricingReasons) PricingSubscription {
-	out := PricingSubscription{
-		Channel: "unknown", Status: "unknown", Activity: "unknown", QuotaEligibility: "unknown",
-		QuotaReason: "policy_unverified", SubscriptionLongContext: "unknown",
-	}
-	if api.activity != "" {
-		out.Activity = evidence.Activity
-	} else if autoReviewModel(model) {
-		out.QuotaReason = "activity_unverified"
-		reasons.add(reasonActivity)
-	}
-
-	switch evidence.Channel {
-	case "api_key", "third_party", "personal_subscription", "enterprise_usd":
-		out.Channel = evidence.Channel
-	case "":
-		if validThirdPartyRoute(attribution) {
-			out.Channel = "third_party"
-		}
-	}
-	if out.Channel == "api_key" || out.Channel == "third_party" {
-		out.Status, out.QuotaEligibility, out.QuotaReason = "metered", "excluded", "paid_channel"
-		out.SubscriptionLongContext = "not_applicable"
-		return out
-	}
-	if out.Channel == "unknown" {
-		return out
-	}
-
-	channel := "chatgpt_subscription"
-	if out.Channel == "enterprise_usd" {
-		channel = "enterprise_usd"
-	}
-	s := subscriptionSelection(api, evidence, model, channel)
-	if !s.singleInvocation {
-		return out
-	}
-	if out.Activity == "guardian_approval" {
-		free := r.selectTerm(s, at, tariffField{policy: "free_activity"})
-		if free.rule != nil {
-			out.Status, out.QuotaEligibility, out.QuotaReason = "free_activity", "excluded", "guardian_free"
-			out.SubscriptionLongContext, out.PolicyID = "not_applicable", free.rule.Policy.ID
-		} else {
-			reasons.add(free.reason)
-		}
-		return out
-	}
-
-	context := r.selectTerm(s, at, tariffField{policy: "no_context_surcharge"})
-	if context.rule != nil {
-		out.SubscriptionLongContext, out.PolicyID = "exempt", context.rule.Policy.ID
-	} else {
-		reasons.add(context.reason)
-	}
-
-	if out.Channel == "enterprise_usd" {
-		if slices.Contains(s.eligibility, "enterprise_usd_codex_chatgpt_sign_in") && s.endpoint == "codex" && out.Activity != "unknown" {
-			out.Status, out.QuotaEligibility, out.QuotaReason = "metered", "excluded", "paid_channel"
-		}
-		return out
-	}
-	if s.endpoint != "codex" && s.endpoint != "chatgpt_work" {
-		return out
-	}
-	if slices.Contains(s.eligibility, "chatgpt_sign_in_included_usage") && out.Activity != "unknown" {
-		out.Status, out.QuotaEligibility, out.QuotaReason = "included", "eligible", "included_observed"
-		out.SpeedPolicy = tariffPolicy(r.selectTerm(s, at, tariffField{policy: "speed_multiplier"}))
-	}
-	return out
 }

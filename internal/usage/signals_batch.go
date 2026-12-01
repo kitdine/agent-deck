@@ -93,17 +93,21 @@ func (s *Service) signalsBatch(ctx context.Context, options []SignalOptions, pro
 		// Preserve the existing empty-event path: no price access is required.
 		if len(events) > 0 {
 			if pricing == nil {
-				resolver, err := s.loadReadPriceResolver(ctx, s.now())
+				read, err := s.openPricingRead(ctx, s.now())
 				if err != nil {
 					return nil, err
 				}
+				defer read.tx.Rollback()
 				pricing = func(event storedEvent) (eventAttribution, Result, *PricingReport, error) {
-					a, err := resolver.priceForEvent(event)
+					at, err := time.Parse(time.RFC3339Nano, event.EventAt)
+					if err != nil {
+						return eventAttribution{}, Result{}, nil, err
+					}
+					a, priced, err := read.price(event, at)
 					if err != nil {
 						return a, Result{}, nil, err
 					}
-					r, err := calculateAttributedEvent(event, a)
-					return a, r, nil, err
+					return a, priced.Legacy, pricingContribution(priced), legacyPricingError(priced)
 				}
 			}
 			for _, event := range events {
@@ -134,16 +138,12 @@ func (s *Service) signalsBatch(ctx context.Context, options []SignalOptions, pro
 				if len(selected) == 0 {
 					continue
 				}
-				_, result, _, err := pricing(event)
-				if err != nil {
-					return nil, err
-				}
-				known, err := decimal(result.KnownCatalogBaseCost)
+				_, _, priced, err := pricing(event)
 				if err != nil {
 					return nil, err
 				}
 				for _, i := range selected {
-					folds[i].add(key, category, known, result.CatalogBaseCost != nil)
+					folds[i].add(key, category, knownPricingAmount(priced.Cost), priced.Cost.Status == pricingComplete)
 				}
 			}
 		}

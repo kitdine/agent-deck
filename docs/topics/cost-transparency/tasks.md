@@ -28,6 +28,7 @@ created: 2026-11-18
 | 2. `pricing-facts-storage` | [x] | [x] |
 | 3. `request-pricing` | [x] | [x] |
 | 4. `pricing-reporting` | [x] | [x] |
+| 5. `models-dev-pricing` | [x] | [x] |
 
 ## 实现边界
 
@@ -52,6 +53,11 @@ created: 2026-11-18
 - 依赖 `request-pricing`。负责 `internal/usage/session_usage.go` 的会话和逐笔价格投影、`cmd/agentdeck/main.go` 和 `session_viewer_data.go` 的会话金额及 Tokens 页，及既有 usage、price 报告。负责 `internal/usage/presentation.go`、`internal/desktop/` 的应用端可选 `pricing` 投影、`desktop/fixtures/v1/`、菜单栏展示和现有 Swift 应用端解码。`activity_coverage_unavailable` 在选中过的期间的 `pricing.reasons[]` 去重一次。核对旧 JSON、诊断价格条件和历史刷新。任务 2 的 core schema 与 native 验证器在其候选验收后进入本任务基线。此任务先完成并验收会话金额与共享入口，再向额度主题 `quota-session-reporting` 交接准确接口和候选。
 - Widget 接收原有 App Group v1 金额语义，展示和探索原型都在本任务交付范围外。兼容回放使用旧字段和升级样本，检查期间总额、客户端和质量行、趋势、日均和峰值等现有读取。如果新 UI 的公开 API 等价与旧读者倍率估算不同，验收核对各自原定来源。只有复现具体兼容回归才改其生产者责任路径。
 - 验收 L2，原生 wire、发布失败及不同时点快照一致性按相关 L3 检查。覆盖正常 CLI、日期与模型筛选、旧数据重算、菜单栏诊断和已有 wire，原生 fixture 绑定隔离构建及快照。后续版本契约据此选择集成候选。
+
+### 5. `models-dev-pricing`
+
+- v0.8.0-rc.1 本机验收后的修订，依赖 `pricing-reporting`。默认费率改用 models.dev 的原厂目录，叠加有明确证据的官方订阅规则与历史区间；地区与端点退出计价。负责 `internal/usage` 的目录装载、选价、逐调用金额与事实回填，`tools/genprices` 的快照生成与刷新检查，`price update` 的来源，以及 CLI、桌面 wire、菜单栏读取的单一金额。界面仅展示一个金额，说明放入悬停。
+- 验收 L3。覆盖单价与分档手算样本、缺价隔离、共享 coordinator 路径的惰性回填、从 rc.1 升级与回退到 rc.1 的真实二进制回放、读写并发和刷新检查，并在真实状态的只读拷贝上核对最终数字。
 
 ## 交接顺序
 

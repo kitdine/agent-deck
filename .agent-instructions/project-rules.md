@@ -81,9 +81,16 @@ Do not rerun merely to recover output that is already in that log.
 - Treat paths as routing hints, not proof of impact. A shared Hook/Skill contract
   needs its own cross-runtime checks; an unchanged Go product does not gain a
   full-suite obligation solely because the modified helper is also a parser.
-- Run fast targeted checks during implementation. Run the selected broader set
-  once after the final relevant change; do not run aggregate gates and all their
-  components again without a new failure or unresolved question.
+- Run fast targeted checks during implementation, repair, and review rounds:
+  affected cases, mutations, vet, and format checks. Do not start a full Go,
+  race, or macOS suite while a review of the candidate is open, and do not put
+  one in an author's or reviewer's done-when. A FAIL changes the candidate and
+  voids the result.
+- Run the selected broader set once, after the final relevant change and the
+  review PASS. When the pull request CI runs the same suite on the exact commit,
+  CI is that run and the local one is skipped; the L4 aggregate belongs to the
+  release preflight. Do not run aggregate gates and all their components again
+  without a new failure or unresolved question.
 - Reuse evidence when its command/result and exact content identity are available
   and the relevant tests, dependencies, configuration, toolchain, generated files,
   and environment remain valid. Refresh only the uncertain or changed premise;

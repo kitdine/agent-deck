@@ -8,8 +8,7 @@ import (
 	"time"
 )
 
-// PricingPresentation serves the application. The Widget continues to receive
-// PresentationReport's legacy payment estimates and coverage.
+// PricingPresentation serves the application. The Widget also reads the compatible fields in PresentationReport.
 type PricingPresentation struct {
 	Version    int            `json:"version"`
 	ValidUntil string         `json:"valid_until"`
@@ -25,21 +24,26 @@ type PricingScope struct {
 }
 
 type PricingPeriod struct {
-	Period  string             `json:"period"`
-	Pricing *PricingReport     `json:"pricing"`
-	Models  []PricingRow       `json:"models"`
-	Tiers   []PricingRow       `json:"tiers"`
-	Quality []PricingRow       `json:"quality"`
-	Peak    *PricingTimeBucket `json:"peak"`
+	Period    string             `json:"period"`
+	Pricing   *PricingReport     `json:"pricing"`
+	Models    []PricingRow       `json:"models"`
+	Providers []PricingRow       `json:"providers"`
+	Tiers     []PricingRow       `json:"tiers"`
+	Quality   []PricingRow       `json:"quality"`
+	Peak      *PricingTimeBucket `json:"peak"`
 }
 
 type PricingRow struct {
-	Key      string         `json:"key"`
-	Client   string         `json:"client,omitempty"`
-	Provider string         `json:"provider,omitempty"`
-	Tokens   int64          `json:"tokens"`
-	Share    *string        `json:"share"`
-	Pricing  *PricingReport `json:"pricing"`
+	Model           string         `json:"model,omitempty"`
+	Cost            *PricingAmount `json:"cost"`
+	Calls           int            `json:"calls"`
+	UnpricedReasons []string       `json:"unpriced_reasons,omitempty"`
+	Key             string         `json:"key"`
+	Client          string         `json:"client,omitempty"`
+	Provider        string         `json:"provider,omitempty"`
+	Tokens          int64          `json:"tokens"`
+	Share           *string        `json:"share"`
+	Pricing         *PricingReport `json:"pricing"`
 }
 
 type PricingTimeBucket struct {
@@ -83,13 +87,18 @@ func buildPricingPresentation(scopes map[string]*presentationScopeAccumulator, p
 func buildPricingPeriod(value *presentationScopeAccumulator, scope PricingScope, period presentationPeriodDefinition, ruleSet string) PricingPeriod {
 	p := value.periods[period.name]
 	total := &p.total.stats.pricing
-	out := PricingPeriod{Period: period.name, Pricing: total.result(ruleSet, true), Models: []PricingRow{}, Tiers: []PricingRow{}, Quality: []PricingRow{}}
+	out := PricingPeriod{Period: period.name, Pricing: total.result(ruleSet), Models: []PricingRow{}, Tiers: []PricingRow{}, Providers: []PricingRow{}, Quality: []PricingRow{}}
 	for key, model := range p.models {
 		client, name, _ := strings.Cut(key, "\x00")
-		out.Models = append(out.Models, pricingRow(name, client, "", model.stats, total, ruleSet))
+		row := pricingRow(name, client, "", model.stats, total, ruleSet)
+		row.Model = name
+		out.Models = append(out.Models, row)
 	}
 	for key, tier := range p.tiers {
 		out.Tiers = append(out.Tiers, pricingRow(key, "", "", tier, total, ruleSet))
+	}
+	for key, provider := range p.providers {
+		out.Providers = append(out.Providers, pricingRow(key, scope.Client, key, provider, total, ruleSet))
 	}
 	byProvider := value.quality[period.name]
 	providers := make([]string, 0, len(byProvider)+1)
@@ -103,20 +112,17 @@ func buildPricingPeriod(value *presentationScopeAccumulator, scope PricingScope,
 		for _, key := range []string{"determinable", "inferred", "unattributed"} {
 			tier := byProvider[provider][key]
 			if tier == nil {
-				out.Quality = append(out.Quality, PricingRow{Key: key, Provider: provider, Pricing: (&pricingReportFold{}).result(ruleSet, false)})
+				pricing := (&pricingReportFold{}).result(ruleSet)
+				out.Quality = append(out.Quality, PricingRow{Key: key, Provider: provider, Pricing: pricing, Cost: pricing.Cost})
 				continue
 			}
-			row := pricingRow(key, "", provider, tier.stats, total, ruleSet)
-			if key == "unattributed" {
-				row.Pricing.ProviderEstimate = nil
-			}
-			out.Quality = append(out.Quality, row)
+			out.Quality = append(out.Quality, pricingRow(key, "", provider, tier.stats, total, ruleSet))
 		}
 	}
 	order := func(a, b PricingRow) int {
-		if completeComparable(total.api, total.events, total.api, total.events) {
-			_, aa, _ := a.Pricing.CompleteAPI()
-			_, bb, _ := b.Pricing.CompleteAPI()
+		if costComparable(total.api, total.api) {
+			_, _, aa := a.Pricing.DisplayAPI()
+			_, _, bb := b.Pricing.DisplayAPI()
 			if cmp := statsKnownMetricRat(bb).Cmp(statsKnownMetricRat(aa)); cmp != 0 {
 				return cmp
 			}
@@ -131,14 +137,14 @@ func buildPricingPeriod(value *presentationScopeAccumulator, scope PricingScope,
 	}
 	slices.SortFunc(out.Models, order)
 	slices.SortFunc(out.Tiers, order)
+	slices.SortFunc(out.Providers, order)
 	slices.SortFunc(out.Quality, func(a, b PricingRow) int {
 		if a.Provider != b.Provider {
 			return strings.Compare(a.Provider, b.Provider)
 		}
 		return order(a, b)
 	})
-	out.Models = out.Models[:min(len(out.Models), presentationModelLimit)]
-	if _, amount, ok := out.Pricing.CompleteAPI(); !ok || statsKnownMetricRat(amount).Sign() == 0 {
+	if status, _, _ := out.Pricing.DisplayAPI(); status == pricingUnavailable {
 		return out
 	}
 	buckets := scope.Daily
@@ -150,12 +156,12 @@ func buildPricingPeriod(value *presentationScopeAccumulator, scope PricingScope,
 		if candidate.Key < start {
 			continue
 		}
-		currency, amount, ok := candidate.Pricing.CompleteAPI()
-		if !ok || currency != out.Pricing.APIEquivalent.Currency {
+		status, currency, amount := candidate.Pricing.DisplayAPI()
+		if status == pricingUnavailable || currency != out.Pricing.APIEquivalent.Currency {
 			continue
 		}
 		if out.Peak != nil {
-			_, previous, _ := out.Peak.Pricing.CompleteAPI()
+			_, _, previous := out.Peak.Pricing.DisplayAPI()
 			if statsKnownMetricRat(amount).Cmp(statsKnownMetricRat(previous)) <= 0 {
 				continue
 			}
@@ -166,15 +172,17 @@ func buildPricingPeriod(value *presentationScopeAccumulator, scope PricingScope,
 }
 
 func pricingRow(key, client, provider string, part *statsAccumulator, total *pricingReportFold, ruleSet string) PricingRow {
-	row := PricingRow{Key: key, Client: client, Provider: provider, Tokens: part.tokens, Pricing: compactPricing(&part.pricing, ruleSet)}
-	if completeComparable(total.api, total.events, part.pricing.api, part.pricing.events) {
+	pricing := compactPricing(&part.pricing, ruleSet)
+	row := PricingRow{Key: key, Client: client, Provider: provider, Tokens: part.tokens, Pricing: pricing,
+		Cost: pricing.Cost, Calls: part.pricing.events, UnpricedReasons: append([]string(nil), pricing.Reasons...)}
+	if costComparable(total.api, part.pricing.api) {
 		row.Share = percentRat(&part.pricing.api.sum, &total.api.sum)
 	}
 	return row
 }
 
 func compactPricing(fold *pricingReportFold, ruleSet string) *PricingReport {
-	pricing := fold.result(ruleSet, false)
+	pricing := fold.result(ruleSet)
 	pricing.Sources = nil
 	return pricing
 }

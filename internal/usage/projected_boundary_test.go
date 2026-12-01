@@ -42,10 +42,10 @@ func TestProjectedPartitionDoesNotPriceErrorsOutsideLocalWindow(t *testing.T) {
 	}
 	defer db.Close()
 	s := New(db, "")
-	if err := s.ImportBundledCatalog(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.DB.ExecContext(ctx, `INSERT INTO usage_runs(id,client,provider,multiplier,started_at,exact) VALUES(1,'codex','relay','invalid','2026-11-01T00:00:00Z',1);
+	if _, err := db.DB.ExecContext(ctx, `INSERT INTO price_catalogs(version,source_kind,source_url,content_sha256,imported_at,effective_from,currency,schema_version)
+VALUES('legacy','bundled','bundled://agentdeck/model-prices.json','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','2026-07-01T00:00:00Z','2026-07-01T00:00:00Z','USD',1);
+INSERT INTO model_prices(catalog_version,model,provider,effective_from,prices_json,aliases_json) VALUES('legacy','gpt-5','openai','2026-07-01T00:00:00Z','{"input":"1.25"}','[]');
+INSERT INTO usage_runs(id,client,provider,multiplier,started_at,exact) VALUES(1,'codex','relay','invalid','2026-11-01T00:00:00Z',1);
 INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,source_path,source_offset,run_id) VALUES('good','codex','s','a','2026-11-01T12:00:00Z','gpt-5',17,'f',0,NULL),('outside','codex','s','b','2026-11-02T12:00:00Z','gpt-5',23,'f',1,1)`); err != nil {
 		t.Fatal(err)
 	}

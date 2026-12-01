@@ -518,23 +518,18 @@ Detail，并立即把高度归还给列表；
 | `usage diagnose` | 展示 source、event、session、run、价格覆盖和 attribution 诊断 | 无 | 无 | `agentdeck usage diagnose` |
 | `usage rebuild` | 逐 source 原子重建 usage metadata；缺失源保留已入库用量，失败源保留旧数据并返回 partial warning，缺失源的归位留给下一次扫描 | 无 | 无 | `agentdeck usage rebuild` |
 
-#### API 等价金额
+#### 用量成本
 
 `usage summary`、`usage stats`、`usage sessions` 和 `session show --tokens`
-按所选调用范围展示 API 等价金额。依次优先显示完整金额、已知小计、同口径全量参考和
-`Unavailable`。确认无调用的范围及有证据的零费率显示为零金额。参考区间和缺项原因在计价详情中展示。
-渠道估算单独显示，个人套餐内含请求的渠道估算可为 `null`。
-金额排序、峰值及占比使用同币种、完整且至少有一项非零的金额集合。其余情形使用
-token 顺序，金额峰值与占比为空。选中范围有 Codex 调用且审批审查覆盖未证实时，
-`Coverage` 提示出现一次。
+显示一个金额。可计价调用全部相加。有缺项时显示 `≈` 和已计算金额。没有可计价
+调用时显示 `Unavailable`。金额显示两位小数，正额不足一分时显示 `<$0.01`。
+空范围和已计价的免费调用显示零。峰值和占比使用可计价金额。
 
-JSON 新增可选 `pricing`，汇总位于 `data.pricing`，统计位于
-`data.totals.pricing` 和各明细行，会话列表位于 `data[].pricing`。
-`session show --tokens` 的会话汇总位于 `data.usage.pricing`，逐笔计价位于
-`data.invocations[].pricing`。该对象含 `rule_set`、`api_equivalent`、
-可空的 `provider_estimate` 和 `reference`，以及 `reasons[]`。
-金额的 `status` 为 `complete`、`partial` 或 `unavailable`，有值时用十进制字符串。
-旧 `catalog_base_cost` 和 `provider_cost` 继续提供既有目录与倍率估算。
+JSON 的 `pricing.cost` 以十进制字符串返回金额，`status` 为 `complete`、`partial`
+或 `unavailable`。完整时有 `amount`，部分时读 `known_amount`。
+`pricing.unpriced_models` 列出整笔或部分组件缺价的模型。旧名 `api_equivalent` 与
+`pricing.cost` 同值。显示成本为基准金额乘以已确认路由的倍率，路由不确定时采用
+1。 `provider_cost`、`known_provider_cost` 保留既有归因条件。
 
 `usage scan` 目标计数：
 
@@ -615,10 +610,9 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
 - `usage sessions` 将 input、cached input、output、cache read、cache creation、5m
   write 和 1h write token 分成独立列。无法形成完整成本时，已知小计显示为
   `(partial)`，status 列列出 warning 和 unpriced component。
-- Claude `cache_creation_tokens > 0` 且两项 TTL bucket 都为零时，保留原始 token
-  字段并按公开的默认 5 分钟 cache-write rate 计价；text/JSON warning 明示
-  `defaulted 5m cache creation TTL`。只有非零 bucket 未覆盖总额的矛盾形状仍将余数列为
-  `missing_components`，不会按模型名或拼写猜测 TTL。
+- Claude 保留原始 cache creation token 字段。未明确 TTL 的 token 按默认 5 分钟
+  cache-write rate 计价，包括总额扣除已报告的 5m 和 1h bucket 后的正余数。
+  采用默认值时无需额外 warning。
 - Claude model 只在两侧都为 `claude-` 名称时把点号与连字符视为等价版本标点；
   Codex 名称和其他不相等的 model 不做模糊匹配。
 - `usage stats --period` 支持 `today|7d|30d|week|month|6m|all`；`week` 仍表示本机
@@ -772,8 +766,8 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
 | --- | --- | --- | --- | --- |
 | `price status` | 查看 active price catalogs、覆盖和 provenance；不联网 | 无 | 无 | `agentdeck price status` |
 | `price history` | 查看 immutable catalog 历史 | 无 | 无 | `agentdeck price history` |
-| `price list [model]` | 查看组件级合并费率及带条件的价卡规则，单位 USD / 1M tokens | `model` 可选精确过滤，`--provider openai\|anthropic`，`--at <date-or-timestamp>` | 无 | `agentdeck price list gpt-6.2-astra --at 2026-11-18` |
-| `price update` | 自动解析并下载最新 LiteLLM canonical raw catalog | `--commit <40-char-sha>` | 无；`--commit` 为可选复现入口 | `agentdeck price update` |
+| `price list [model]` | 查看组件级合并费率及带条件的价卡规则，单位 USD / 1M tokens | `model` 可选精确过滤，`--provider <vendor>`，`--at <date-or-timestamp>` | 无 | `agentdeck price list gpt-6.2-astra --at 2026-11-18` |
+| `price update` | 下载当前 models.dev 目录或导入本地固定快照 | `--file <json-or-gzip>` | 无 | `agentdeck price update` |
 | `price override` | 导入本地官方组件覆盖或价卡 | `--file <json>` | `--file` 必填 | `agentdeck price override --file prices.json` |
 
 `price override --file` 接受既有的组件覆盖数组，或包含 `schema_version: 1`、
@@ -785,33 +779,27 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
 
 `price list --at` 接受 `YYYY-MM-DD` 或 RFC 3339 时刻，日期按 UTC 零点查询。
 默认使用当前时刻。JSON 的 `tariffs[]` 提供对应日期的规则 ID、来源和适用期，以及
-渠道、端点、执行档和上下文等条件。单次请求的适用费率见调用计价详情。
+订阅、执行档和上下文等条件。完整列表包含查询时点已生效的日期 ID 和别名覆盖。
+单次请求的适用费率见调用计价详情。
 
 `price history` 的 `EFFECTIVE`、`price status` 中嵌入的 catalog 历史，以及
 `price list --verbose` provenance 的 `EFFECTIVE` 在 text 中使用本机时区并在列名标出；
 对应 JSON 始终保留 UTC RFC 3339。
 
-默认执行 `price update` 时，AgentDeck 先通过 GitHub API 解析 LiteLLM `main`
-的最新 commit，再从该 commit 对应的 canonical raw URL 下载并记录 provenance。
-指定 `--commit` 会跳过最新版本解析，用于复现或回滚。命令不接受 `--url`；实际下载
-URL 始终由已验证的 commit 唯一推导，避免 URL、commit 与内容不一致。显式非法
-commit 会在访问状态目录或初始化 HTTP client 前以 `invalid_argument` 拒绝。生产
-HTTP client 的总超时为 60 秒；失败不会写入 catalog。`content_sha256` 始终表示下载
-原文的 SHA-256，并在 update、status 和 history 中保持一致。Commit discovery 和
-pinned raw catalog 下载对 transient transport/read error、HTTP 408/429/5xx 以及可识别的
-truncated JSON 最多尝试三次；非 retryable 错误立即返回，只有完整 catalog 通过解析与
-校验后才会导入状态。
+默认从 models.dev 下载目录，使用 `--file` 可离线重放本地 JSON 或 gzip 快照。
+2026-11-30 的价源变更移除了 LiteLLM 的 `--commit`。目录以来源 URL、获取时间和
+原文 SHA-256 记录身份。至少需要 100 个有价原厂模型，OpenAI 与 Anthropic 各至少
+10 个。单个坏条目计入 `skipped`。验证后原子激活所选版本，包括重放旧快照。失败时
+原目录继续可用。
 
-`price status` 以当前绝对时间同时确定 top-level provenance、active catalogs、
-`available`、model 和 component 数量；future-only catalog 返回 unavailable，当前与
-future 并存时所有这些字段只描述当前有效集合。合法 RFC3339 offset 会先解析为绝对
-时间，不参与字符串范围排序。
+用户快照激活时间与内置快照获取时间择新。同一内容再次导入会刷新激活时间，保留首次
+获取的来源记录。先在当前与备用 models.dev 快照中依次查找整条模型，再依次查旧内置
+目录行、库内 LiteLLM 行和编译兜底。带日期的 ID 先查 models.dev 精确条目，再查 models.dev 无日期基名，
+最后才使用旧目录。
 
-API 等价使用事件时间及请求证据支持的费率。历史条件缺证时，报告区分已知金额、参考
-和缺项。旧目录估算仍以历史有效组件为先，缺项按既有逻辑从当前目录补齐。
-`price status`、`price history`、`price list`、`price update` 和 `price override`
-默认提供可读表格。旧目录的长 URL 和完整提交摘要按既有表格规则简写，
-JSON 和 `--verbose` 保留完整出处。
+历史请求在确证的官方变价区间使用该费率，其余使用当前目录。导入的官方覆盖
+优先用于其生效日期内提供的组件。地区和接口不参与选价。
+`price status` 显示当前目录及模型、组件数。状态与历史的 JSON 保留完整来源和摘要。
 
 ## Session
 
@@ -1070,7 +1058,7 @@ Claude 的 start 与 finish 执行 `/usage`，成功后重读本地文件：有�
 返回。
 
 `agentdeck session show <id> --client <codex|claude> --tokens` 读取已存测量，
-在全会话 API 等价金额下显示额度窗口的观测变化和条件估值。交互 Tokens 页使用同一
+在全会话成本下显示额度窗口的观测变化和条件估值。交互 Tokens 页使用同一
 结果，`--page` 只改变逐笔调用列表。测量片段会标记其范围，窗口缺少可比端点、
 适用价格或独占使用证据时显示可用读数及原因。JSON 位于
 `data.usage.quota_valuation`，其中 `observed_delta_pp` 以百分点计。
@@ -1094,7 +1082,9 @@ envelope 写入 stderr 并退出 `2`。省略 `--format json` 或选择 text/NDJ
 `data.wire_version: 1`。`data` 始终包含 `provider`、`usage`、`sessions`、
 `health`、`subscription` 五个 section 及各自的 `available`。旧 wire-v1 payload
 缺少 `subscription` 时解码为 unavailable，不提高 `wire_version`。
-应用端可选的 `data.pricing` 按客户端和期间提供 API 等价、渠道估算、参考与计价原因。
+应用端可选的 `data.pricing.scopes[].periods[]` 按客户端和期间提供
+`pricing.cost`，以及 `models`、`tiers`、`providers`。模型行包含
+`client`、`model`、`cost`、`share`、`calls` 与可选 `unpriced_reasons`。
 旧 payload 继续使用原金额展示。App Group v1 仍从 `data.usage` 构造，
 旧金额与覆盖字段保留既有口径。
 `sessions.work_signals` additively

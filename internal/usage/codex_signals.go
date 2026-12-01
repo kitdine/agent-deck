@@ -13,24 +13,28 @@ const codexSignalCursorPrefix = "codex-signal-cursor:"
 const replayParserVersion = -1
 
 func usageParserOutdated(version int) bool {
-	return version != ParserVersion
+	return version != ParserVersion && version != 9
 }
 
-// factsOnlyUpgrade reports whether ParserVersion 9 differs from the parser of
-// a checkpoint only by request facts. A later parser must not reuse it.
+// The v9-to-v10 change affects only Codex pricing facts.
+func sourceNeedsPricingReplay(client string, version int, changed bool) bool {
+	return usageParserOutdated(version) || client == "codex" && version == 9 && changed
+}
+
 func factsOnlyUpgrade(client string, version int) bool {
-	return ParserVersion == 9 && (version == 8 || client == "claude" && version == 7)
+	return version == 8 || client == "claude" && version == 7 || client == "codex" && version == 9
 }
 
 // Like the Claude pending marker, this is private source-cursor metadata, not
 // an event turn ID. It preserves an already observed context's index even when
 // its message is still pending and therefore absent from the committed turns.
 type codexSignalCursor struct {
-	Turn            string `json:"turn"`
-	Index           int    `json:"index"`
-	Output          bool   `json:"output"`
-	AwaitingContext bool   `json:"awaiting_context"`
-	ProducerVersion string `json:"producer_version,omitempty"`
+	Turn            string              `json:"turn"`
+	Index           int                 `json:"index"`
+	Output          bool                `json:"output"`
+	AwaitingContext bool                `json:"awaiting_context"`
+	ProducerVersion string              `json:"producer_version,omitempty"`
+	Pricing         *codexPricingCursor `json:"pricing,omitempty"`
 }
 
 func restoreCodexSignalCursor(state *parseState) (bool, error) {
@@ -46,6 +50,9 @@ func restoreCodexSignalCursor(state *parseState) (bool, error) {
 	}
 	state.turn, state.turnIndex = cursor.Turn, cursor.Index
 	state.codexProducerVersion = requestProducerVersion(cursor.ProducerVersion)
+	if cursor.Pricing != nil {
+		state.codexPricing = *cursor.Pricing
+	}
 	state.codexOutput, state.codexAwaitingContext, state.codexHasSignal = cursor.Output, cursor.AwaitingContext, true
 	return true, nil
 }
@@ -53,15 +60,19 @@ func restoreCodexSignalCursor(state *parseState) (bool, error) {
 func storedCodexTurn(state parseState) string {
 	// A context may be captured in a scan before its first user message. Its
 	// index must survive even when no pending/classified signal exists yet.
-	if !state.codexHasSignal && state.turn == "" && state.codexProducerVersion == "" {
+	if !state.codexHasSignal && state.turn == "" && state.codexProducerVersion == "" && state.codexPricing == (codexPricingCursor{}) {
 		return state.turn
 	}
 	// All fields are supported JSON primitives; the message reduction remains
 	// solely in usage_work_signals and no prompt text enters this cursor.
-	data, _ := json.Marshal(codexSignalCursor{
+	cursor := codexSignalCursor{
 		Turn: state.turn, Index: state.turnIndex, Output: state.codexOutput,
 		AwaitingContext: state.codexAwaitingContext, ProducerVersion: state.codexProducerVersion,
-	})
+	}
+	if state.codexPricing != (codexPricingCursor{}) {
+		cursor.Pricing = &state.codexPricing
+	}
+	data, _ := json.Marshal(cursor)
 	return codexSignalCursorPrefix + string(data)
 }
 

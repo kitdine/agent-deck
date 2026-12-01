@@ -3050,7 +3050,7 @@ INSERT INTO model_prices(catalog_version,model,provider,effective_from,prices_js
 			Models    int                  `json:"models"`
 		} `json:"data"`
 	}
-	if err = json.Unmarshal(currentJSON.Bytes(), &currentEnvelope); err != nil || !currentEnvelope.Data.Available || currentEnvelope.Data.Version != "fixture" || currentEnvelope.Data.Models != 1 || len(currentEnvelope.Data.Catalogs) != 1 {
+	if err = json.Unmarshal(currentJSON.Bytes(), &currentEnvelope); err != nil || !currentEnvelope.Data.Available || !strings.HasPrefix(currentEnvelope.Data.Version, "bundled-models-dev-") || currentEnvelope.Data.Models <= 1 || len(currentEnvelope.Data.Catalogs) != 2 || currentEnvelope.Data.Catalogs[0].Version != "fixture" || currentEnvelope.Data.Catalogs[1].Version != currentEnvelope.Data.Version {
 		t.Fatalf("current plus future price status = %#v, %v", currentEnvelope, err)
 	}
 
@@ -3075,10 +3075,12 @@ INSERT INTO model_prices(catalog_version,model,provider,effective_from,prices_js
 	}
 	var futureEnvelope struct {
 		Data struct {
-			Available bool `json:"available"`
+			Available bool   `json:"available"`
+			Version   string `json:"version"`
+			Models    int    `json:"models"`
 		} `json:"data"`
 	}
-	if err = json.Unmarshal(futureJSON.Bytes(), &futureEnvelope); err != nil || futureEnvelope.Data.Available || !strings.Contains(futureText.String(), "No price catalog is available.") {
+	if err = json.Unmarshal(futureJSON.Bytes(), &futureEnvelope); err != nil || !futureEnvelope.Data.Available || futureEnvelope.Data.Version != currentEnvelope.Data.Version || futureEnvelope.Data.Models+1 != currentEnvelope.Data.Models || !strings.Contains(futureText.String(), futureEnvelope.Data.Version) || strings.Contains(futureText.String(), "| future") {
 		t.Fatalf("future-only price status text=%q json=%#v err=%v", futureText.String(), futureEnvelope, err)
 	}
 }
@@ -3174,7 +3176,7 @@ func waitForDetachedScanCleanup(t *testing.T, state string) {
 	})
 }
 
-func TestUsageStatsDisclosesDefaultedCacheCreationTTL(t *testing.T) {
+func TestUsageStatsUsesFiveMinutePriceForMissingCacheTTL(t *testing.T) {
 	useUTCDisplayClock(t)
 	ctx := context.Background()
 	state := filepath.Join(t.TempDir(), "state")
@@ -3200,19 +3202,26 @@ INSERT INTO usage_sessions(client,session_id,first_at,last_at) VALUES ('claude',
 		t.Fatal(err)
 	}
 	var envelope struct {
-		Warnings []string       `json:"warnings"`
-		Data     map[string]any `json:"data"`
+		Warnings []string          `json:"warnings"`
+		Data     usage.StatsReport `json:"data"`
 	}
-	if err = json.Unmarshal(encoded.Bytes(), &envelope); err != nil || !reflect.DeepEqual(envelope.Warnings, []string{"defaulted 5m cache creation TTL", "source_coverage_unknown"}) || !reflect.DeepEqual(envelope.Data["warnings"], []any{"defaulted 5m cache creation TTL"}) {
-		t.Fatalf("stats warning JSON = %s, %v", encoded.String(), err)
+	if err = json.Unmarshal(encoded.Bytes(), &envelope); err != nil ||
+		!reflect.DeepEqual(envelope.Warnings, []string{"source_coverage_unknown"}) ||
+		envelope.Data.Totals.Pricing == nil {
+		t.Fatalf("stats JSON = %s, %v", encoded.String(), err)
+	}
+	status, currency, cost := envelope.Data.Totals.Pricing.DisplayAPI()
+	if status != "complete" || currency != "USD" || cost != "0.250000000" {
+		t.Fatalf("5m write cost = %s %s %s", status, currency, cost)
 	}
 	var text bytes.Buffer
 	if err = run([]string{"--state-dir", state, "usage", "stats", "--no-scan", "--from", "2026-07-20", "--to", "2026-07-20"}, bytes.NewReader(nil), &text); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(text.String(), "WARNINGS") || strings.Count(text.String(), "defaulted 5m cache creation TTL") != 1 {
-		t.Fatalf("stats warning text =\n%s", text.String())
+	if !strings.Contains(text.String(), "$0.25") || strings.Contains(text.String(), "≈$0.25") {
+		t.Fatalf("5m write cost text =\n%s", text.String())
 	}
+
 }
 
 // TestUsageStatsTopFlagOverridesTextCapsButNotJSON exercises `--top` through
@@ -3368,17 +3377,12 @@ func TestUsageStatsTextMarksPartialAverageAndPeakCost(t *testing.T) {
 	if err := renderUsageStats(&output, report); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Count(output.String(), "$1.25 KNOWN") < 2 || strings.Contains(output.String(), "Known priced subtotal") || strings.Contains(output.String(), "(partial)") {
+	if strings.Count(output.String(), "≈$1.25") < 2 || strings.Contains(output.String(), "Known priced subtotal") || strings.Contains(output.String(), "(partial)") {
 		t.Fatalf("partial stats text = %s", output.String())
 	}
 }
 
-// TestPriceListMarksEstimatedPricesAndNamesTheirBasis is the user-facing half
-// of the estimate disclosure: someone reading `price list` must be able to see
-// that a number is not a published rate, and what it is derived from, without
-// passing --verbose or reading JSON. Usage cost output deliberately carries
-// none of this, which the second half asserts.
-func TestPriceListMarksEstimatedPricesAndNamesTheirBasis(t *testing.T) {
+func TestPriceListUsesPublishedModelsDevRates(t *testing.T) {
 	ctx := context.Background()
 	state := filepath.Join(t.TempDir(), "state")
 	database, err := store.Open(ctx, state)
@@ -3386,7 +3390,6 @@ func TestPriceListMarksEstimatedPricesAndNamesTheirBasis(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := usage.New(database, "")
-	service.Now = func() time.Time { return time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC) }
 	if err = service.ImportBundledCatalog(ctx); err != nil {
 		database.Close()
 		t.Fatal(err)
@@ -3394,66 +3397,49 @@ func TestPriceListMarksEstimatedPricesAndNamesTheirBasis(t *testing.T) {
 	if err = database.Close(); err != nil {
 		t.Fatal(err)
 	}
-	home := t.TempDir()
-	oldHome := userHomeDir
-	userHomeDir = func() (string, error) { return home, nil }
-	t.Cleanup(func() { userHomeDir = oldHome })
-
-	var estimated bytes.Buffer
-	if err = run([]string{"--state-dir", state, "price", "list", "gpt-5.3-codex-spark"}, bytes.NewReader(nil), &estimated); err != nil {
+	var prices bytes.Buffer
+	if err = run([]string{"--state-dir", state, "price", "list", "gemini-4-hydrogen", "--provider", "google"}, bytes.NewReader(nil), &prices); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"ESTIMATED PRICES", "based on gpt-5.3-codex", "subscription"} {
-		if !strings.Contains(estimated.String(), want) {
-			t.Fatalf("price list text is missing %q:\n%s", want, estimated.String())
+	for _, want := range []string{"google", "gemini-4-hydrogen", "USD / 1M tokens", "1.5", "7.5"} {
+		if !strings.Contains(prices.String(), want) {
+			t.Fatalf("price list text is missing %q:\n%s", want, prices.String())
 		}
 	}
-	// The marker is visible in the table itself, in its own column, so a
-	// reader scanning rows sees it without reading the note block.
-	markerRow := priceTableRow(t, estimated.String(), "gpt-5.3-codex-spark")
-	if markerRow[len(markerRow)-1] != estimatedPriceMarker {
-		t.Fatalf("estimated row carries no %q marker in the %s column: %v", estimatedPriceMarker, estimatedPriceMarkerColumn, markerRow)
-	}
-	// ...and the MODEL cell stays exactly the name the user passes back to
-	// `price list <model>`. Decorating it would hand them a name that does not
-	// resolve.
-	if got := markerRow[1]; got != "gpt-5.3-codex-spark" {
-		t.Fatalf("MODEL cell is %q, want the bare model name; it must stay copy-pasteable", got)
-	}
-
-	// A published vendor rate is not decorated, so the marker keeps meaning
-	// something when it does appear.
-	var published bytes.Buffer
-	if err = run([]string{"--state-dir", state, "price", "list", "gpt-5.3-codex"}, bytes.NewReader(nil), &published); err != nil {
+	prices.Reset()
+	if err = run([]string{"--state-dir", state, "price", "list", "gpt-5.3-codex-spark"}, bytes.NewReader(nil), &prices); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(published.String(), "ESTIMATED") {
-		t.Fatalf("a published vendor rate was marked ESTIMATED:\n%s", published.String())
+	if !strings.Contains(prices.String(), "1.750000000") {
+		t.Fatalf("Spark fallback is missing: %s", prices.String())
 	}
-	// A listing with nothing estimated keeps the table it always had, so the
-	// marker column is not permanent noise.
-	if strings.Contains(published.String(), estimatedPriceMarkerColumn) {
-		t.Fatalf("the %s column appears in a listing with no estimate:\n%s", estimatedPriceMarkerColumn, published.String())
-	}
-
-	var encoded bytes.Buffer
-	if err = run([]string{"--state-dir", state, "--format", "json", "price", "list", "gpt-5.3-codex-spark"}, bytes.NewReader(nil), &encoded); err != nil {
+	prices.Reset()
+	if err = run([]string{"--state-dir", state, "price", "list", "gemini-3.8-flash-n"}, bytes.NewReader(nil), &prices); err != nil {
 		t.Fatal(err)
 	}
-	var envelope struct {
-		Data []usage.EffectivePrice `json:"data"`
-	}
-	if err = json.Unmarshal(encoded.Bytes(), &envelope); err != nil || len(envelope.Data) != 1 {
-		t.Fatalf("price list JSON = %s, %v", encoded.String(), err)
-	}
-	if envelope.Data[0].PriceKind != usage.GapfillKindEquivalentEstimate || envelope.Data[0].BasisModel != "gpt-5.3-codex" || envelope.Data[0].PricingNote == "" {
-		t.Fatalf("price list JSON does not disclose the estimate: %#v", envelope.Data[0])
+	if !strings.Contains(prices.String(), "gemini-3.8-flash-n → gemini-3.8-flash") ||
+		!strings.Contains(prices.String(), "User-specified gateway mapping, not vendor-published") {
+		t.Fatalf("alias provenance missing: %s", prices.String())
 	}
 }
 
-// priceTableRow pulls one ASCII-table data row out of price-list text and
-// returns its trimmed cells, so assertions can talk about a specific cell
-// rather than about whether a substring appears somewhere in the output.
+func TestModelPricingStatusUsesPublishedCost(t *testing.T) {
+	legacy := "4.000000000"
+	for _, tc := range []struct {
+		status, want string
+		provider     *string
+	}{
+		{"complete", "PRICED", nil}, {"partial", "PARTIAL", &legacy}, {"unavailable", "UNPRICED", &legacy},
+	} {
+		row := usage.StatsDimension{ProviderCost: tc.provider, Pricing: &usage.PricingReport{
+			Cost: &usage.PricingAmount{Status: tc.status},
+		}}
+		if got := modelPricingStatus(row); got != tc.want {
+			t.Errorf("status for %s = %s, want %s", tc.status, got, tc.want)
+		}
+	}
+}
+
 func priceTableRow(t *testing.T, out, model string) []string {
 	t.Helper()
 	for _, line := range strings.Split(out, "\n") {
@@ -3470,39 +3456,6 @@ func priceTableRow(t *testing.T, out, model string) []string {
 	}
 	t.Fatalf("no table row for model %q in:\n%s", model, out)
 	return nil
-}
-
-// TestEstimatePricingNotesFitTheDisclosureWidth enforces the constraint
-// documented on estimatedPriceNoteWidth. statsWrap breaks on spaces and never
-// splits a word, and it is shared with the usage stats renderer, so rather than
-// hard-folding there the constraint is kept on the data: a pricing_note must
-// not contain a token that cannot fit on one wrapped line. A URL dropped into
-// a note is the realistic way this breaks.
-func TestEstimatePricingNotesFitTheDisclosureWidth(t *testing.T) {
-	gapfill, err := usage.BundledGapfill()
-	if err != nil {
-		t.Fatal(err)
-	}
-	checked := 0
-	for _, entry := range gapfill.Entries {
-		if entry.PriceKind() != usage.GapfillKindEquivalentEstimate {
-			continue
-		}
-		checked++
-		// The rendered line is "* <model> (<provider>): equivalent estimate
-		// based on <basis>. <note>", so every one of those tokens has to fit.
-		rendered := fmt.Sprintf("%s %s (%s): equivalent estimate based on %s. %s",
-			estimatedPriceMarker, entry.Model, entry.Provider, entry.BasisModel, entry.PricingNote)
-		for _, token := range strings.Fields(rendered) {
-			if len(token) > estimatedPriceNoteWidth {
-				t.Errorf("%s disclosure contains a %d-character token %q, which statsWrap cannot break; it would overflow the %d-column note",
-					entry.Model, len(token), token, estimatedPriceNoteWidth)
-			}
-		}
-	}
-	if checked == 0 {
-		t.Skip("no equivalent estimates are shipped")
-	}
 }
 
 func TestHookRefusalLifecycleBothClients(t *testing.T) {

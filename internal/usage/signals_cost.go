@@ -236,20 +236,18 @@ func newActivityCostFold() activityCostFold {
 	return fold
 }
 
-// foldActivityCost prices every event once and files it under the category of
-// the turn it belongs to. The cost figure is the catalog base cost, which is the
-// one Decision 4's `none` is defined against — this package calls an event
-// `priced` exactly when that figure exists, and a provider-adjusted figure would
-// report an unpriced scope as a confident zero.
+// Activity uses the same amount as the usage panel. An unattributed route
+// keeps the catalog amount; a confirmed route carries its recorded multiplier.
 func (s *Service) foldActivityCost(ctx context.Context, events []storedEvent, turns map[turnKey]turnCategory) (activityCostFold, error) {
 	fold := newActivityCostFold()
 	if len(events) == 0 {
 		return fold, nil
 	}
-	resolver, err := s.loadReadPriceResolver(ctx, s.now())
+	read, err := s.openPricingRead(ctx, s.now())
 	if err != nil {
 		return fold, err
 	}
+	defer read.tx.Rollback()
 	for _, event := range events {
 		key := turnKey{client: event.Client, session: event.SessionID, index: event.TurnIndex}
 		category, covered := turns[key]
@@ -257,19 +255,18 @@ func (s *Service) foldActivityCost(ctx context.Context, events []storedEvent, tu
 			fold.uncovered++
 			continue
 		}
-		attribution, priceErr := resolver.priceForEvent(event)
-		if priceErr != nil {
-			return fold, priceErr
+		at, err := time.Parse(time.RFC3339Nano, event.EventAt)
+		if err != nil {
+			return fold, err
 		}
-		result, calculateErr := calculateAttributedEvent(event, attribution)
-		if calculateErr != nil {
-			return fold, calculateErr
+		_, priced, err := read.price(event, at)
+		if err != nil {
+			return fold, err
 		}
-		known, decodeErr := decimal(result.KnownCatalogBaseCost)
-		if decodeErr != nil {
-			return fold, decodeErr
+		if err := legacyPricingError(priced); err != nil {
+			return fold, err
 		}
-		fold.add(key, category, known, result.CatalogBaseCost != nil)
+		fold.add(key, category, knownPricingAmount(&priced.APIEquivalent), priced.APIEquivalent.Status == pricingComplete)
 	}
 	return fold, nil
 }

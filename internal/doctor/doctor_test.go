@@ -65,34 +65,34 @@ func TestCheckReportsLockClassificationAndLifecycle(t *testing.T) {
 		{
 			name:      "absent",
 			wantCheck: Check{Name: "state_lock", Status: "ok"},
-			problems:  2,
+			problems:  1,
 		},
 		{
 			name:         "live",
 			writeToken:   modernToken,
 			processCheck: func(int) (bool, bool) { return true, true },
 			wantCheck:    Check{Name: "state_lock", Status: "warning", Code: "lock_live", Resource: "state", Reason: "lock_live", ActionKind: "retry"},
-			problems:     3,
+			problems:     2,
 		},
 		{
 			name:       "legacy",
 			writeToken: "synthetic-non-v1-token",
 			wantCheck:  Check{Name: "state_lock", Status: "warning", Code: "lock_legacy", Resource: "state", Reason: "lock_legacy", ActionKind: "manual_prerequisite", ManualPrerequisite: "prereq_legacy_lock_removal"},
-			problems:   3,
+			problems:   2,
 		},
 		{
 			name:         "owner_unknown",
 			writeToken:   modernToken,
 			processCheck: func(int) (bool, bool) { return false, false },
 			wantCheck:    Check{Name: "state_lock", Status: "warning", Code: "lock_owner_unknown", Resource: "state", Reason: "lock_owner_unknown", ActionKind: "null"},
-			problems:     3,
+			problems:     2,
 		},
 		{
 			name:         "reclaimable_informational_ok",
 			writeToken:   modernToken,
 			processCheck: func(int) (bool, bool) { return false, true },
 			wantCheck:    Check{Name: "state_lock", Status: "ok", Code: "lock_reclaimable", Resource: "state", Reason: "lock_reclaimable"},
-			problems:     2,
+			problems:     1,
 		},
 		{
 			name:         "scan_lock_live",
@@ -100,7 +100,7 @@ func TestCheckReportsLockClassificationAndLifecycle(t *testing.T) {
 			targetScan:   true,
 			processCheck: func(int) (bool, bool) { return true, true },
 			wantCheck:    Check{Name: "scan_lock", Status: "warning", Code: "lock_live", Resource: "scan", Reason: "lock_live", ActionKind: "retry"},
-			problems:     3,
+			problems:     2,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -170,7 +170,7 @@ func TestCheckReportsInsecureStatePermissionsWithoutRepairingThem(t *testing.T) 
 	}
 	assertDiagnosticReport(t, report,
 		Check{Name: "state_permissions", Status: "error", Code: "insecure_permissions"},
-		reportContract{Mode: "quick", Status: "unhealthy", Healthy: false, Problems: 3, Warnings: 2, Errors: 1},
+		reportContract{Mode: "quick", Status: "unhealthy", Healthy: false, Problems: 2, Warnings: 1, Errors: 1},
 	)
 	if after := fileDigest(t, core); before != after {
 		t.Fatal("doctor changed core database while reporting insecure state permissions")
@@ -329,7 +329,7 @@ func TestCheckQuickAndFullPreserveExistingDatabasesAndEntries(t *testing.T) {
 			}
 			assertDiagnosticReport(t, report,
 				Check{Name: "sessions", Status: "ok"},
-				reportContract{Mode: map[bool]string{false: "quick", true: "full"}[full], Status: "degraded", Healthy: false, Problems: 1, Warnings: 1},
+				reportContract{Mode: map[bool]string{false: "quick", true: "full"}[full], Status: "healthy", Healthy: true},
 			)
 		})
 	}

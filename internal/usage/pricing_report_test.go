@@ -36,7 +36,7 @@ func seedReportEvent(t *testing.T, db *store.Store, session string, event stored
 	}
 }
 
-func TestPricingReportsUseSameAdmittedScopeAndLegacyAmounts(t *testing.T) {
+func TestPricingReportsUseSameAdmittedScopeAndSharedAmounts(t *testing.T) {
 	ctx := context.Background()
 	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "state"))
 	if err != nil {
@@ -49,16 +49,15 @@ func TestPricingReportsUseSameAdmittedScopeAndLegacyAmounts(t *testing.T) {
 	if err := service.ImportBundledCatalog(ctx); err != nil {
 		t.Fatal(err)
 	}
-	installLegacyAstraFixture(t, service)
 	complete := codexPricingEvent("gpt-6.2-astra", "2026-11-23T14:00:00Z", 272_001, 100_000, 20_000, 10_000)
 	complete.Facts.CacheWrite30m = complete.Facts.CacheWriteTokens
 	complete.Facts.Pricing.Channel, complete.Facts.Pricing.ChannelEndpoint = "personal_subscription", "codex"
 	complete.Facts.Pricing.Eligibility = []string{"chatgpt_sign_in_included_usage"}
-	partial := codexPricingEvent(complete.Model, "2026-11-22T14:00:00Z", 272_000, 100_000, 20_000, 10_000)
+	short := codexPricingEvent(complete.Model, "2026-11-22T14:00:00Z", 272_000, 100_000, 20_000, 10_000)
 	other := codexPricingEvent("gpt-6.1-sol", "2026-11-23T15:00:00Z", 300_000, 0, 0, 10_000)
 	claude := claudePricingEvent("claude-haiku-5-5", "2026-11-23T16:00:00Z", 49_000, 40_000, 11_000, 10_000, 1_000, 5_000)
 	seedReportEvent(t, db, "combined", complete)
-	seedReportEvent(t, db, "combined", partial)
+	seedReportEvent(t, db, "combined", short)
 	seedReportEvent(t, db, "other-model", other)
 	seedReportEvent(t, db, "combined", claude)
 	execPricingSQL(t, db, `INSERT INTO usage_session_routes(client,session_id,observed_at,provider,multiplier,via_wrapper,hook_event,source,quality,semantic_key)
@@ -69,19 +68,18 @@ VALUES('codex','combined','2026-11-22T13:00:00Z','official','1',0,'SessionStart'
 		t.Fatalf("session page = %v %v, %v", rows, page, err)
 	}
 	if summary.ProviderCost == nil || rows[0].ProviderCost == nil || rows[0].Pricing.ProviderEstimate != nil {
-		t.Fatalf("legacy estimate and new channel estimate lost their independent semantics: %+v %+v", summary, rows[0])
+		t.Fatalf("compatible costs or removed channel estimate changed: %+v %+v", summary, rows[0])
 	}
 	checkPriceAmount(t, rows[0].Pricing.APIEquivalent, pricingComplete, "3.512016000", "3.512016000")
-	if rows[0].Pricing.Subscription.Status != "included" || len(rows[0].Pricing.Components) != 5 {
+	if rows[0].Pricing.Subscription.Status != "included" || len(rows[0].Pricing.Components) != 4 {
 		t.Fatalf("request detail = %+v", rows[0].Pricing)
 	}
 	exported, err := json.Marshal(rows[0])
-	if err != nil || strings.Contains(string(exported), "private-source") || !strings.Contains(string(exported), "effective_from") {
+	if err != nil || strings.Contains(string(exported), "private-source") || !strings.Contains(string(exported), ModelsDevURL) {
 		t.Fatalf("invalid detail projection: %s (%v)", exported, err)
 	}
-	checkPriceAmount(t, summary.Pricing.APIEquivalent, pricingPartial, "", "5.168016000")
-	if summary.Pricing.Reference != nil || len(summary.Pricing.ReferenceDetails) != 1 ||
-		valueString(summary.Pricing.ReferenceDetails[0].Upper) != "2.056000000" || slices.Contains(summary.Pricing.Reasons, reasonCoverage) {
+	checkPriceAmount(t, summary.Pricing.APIEquivalent, pricingComplete, "5.368016000", "5.368016000")
+	if summary.Pricing.Reference != nil || len(summary.Pricing.ReferenceDetails) != 0 || slices.Contains(summary.Pricing.Reasons, reasonCoverage) {
 		t.Fatalf("reference or coverage escaped its scope: %+v", summary.Pricing)
 	}
 
@@ -91,11 +89,11 @@ VALUES('codex','combined','2026-11-22T13:00:00Z','official','1',0,'SessionStart'
 	if err != nil || stats.Totals.Events != 2 || stats.Totals.Pricing.RuleSet != summary.Pricing.RuleSet {
 		t.Fatalf("filtered stats = %+v (%v)", stats, err)
 	}
-	checkPriceAmount(t, stats.Totals.Pricing.APIEquivalent, pricingPartial, "", "5.168016000")
-	if stats.APIPeak != nil || stats.Models[0].APIShare != nil ||
-		strings.Count(strings.Join(stats.Totals.Pricing.Reasons, ","), reasonCoverage) != 1 ||
+	checkPriceAmount(t, stats.Totals.Pricing.APIEquivalent, pricingComplete, "5.368016000", "5.368016000")
+	if stats.APIPeak == nil || valueString(stats.Models[0].APIShare) != "100.00" ||
+		slices.Contains(stats.Totals.Pricing.Reasons, reasonCoverage) ||
 		slices.Contains(stats.Buckets[0].Pricing.Reasons, reasonCoverage) {
-		t.Fatalf("incomparable filtered report got a peak, share, or stray coverage: %+v", stats)
+		t.Fatalf("filtered report lost peak/share or added stray coverage: %+v", stats)
 	}
 	options.From = pricingTime("2026-11-23T00:00:00Z")
 	stats, err = service.Stats(ctx, options)
@@ -116,17 +114,17 @@ VALUES('codex','combined','2026-11-22T13:00:00Z','official','1',0,'SessionStart'
 		t.Fatalf("projection differs from transaction oracle: %v", err)
 	}
 	rhythm := projected.RequestPricing.Scopes[0].Rhythm
-	// Sunday at 14:00 belongs to the 30-day all-client rhythm with its own TTL interval.
+	// Sunday at 14:00 belongs to the 30-day all-client rhythm.
 	sunday := slices.IndexFunc(rhythm, func(bucket PricingTimeBucket) bool { return bucket.Key == "158" })
-	if sunday < 0 || valueString(rhythm[sunday].Pricing.APIEquivalent.KnownAmount) != "1.656000000" {
+	if sunday < 0 || valueString(rhythm[sunday].Pricing.APIEquivalent.KnownAmount) != "1.856000000" {
 		t.Fatalf("hour-of-week pricing is missing or incorrectly grouped: %+v", rhythm)
 	}
 	codex := projected.RequestPricing.Scopes[1].Periods
 	checkPriceAmount(t, codex[0].Pricing.APIEquivalent, pricingComplete, "4.862016000", "4.862016000")
-	if codex[0].Peak == nil || codex[0].Models[0].Key != complete.Model || codex[1].Peak != nil || codex[1].Models[0].Share != nil {
+	if codex[0].Peak == nil || codex[0].Models[0].Key != complete.Model || codex[1].Peak == nil || codex[1].Models[0].Share == nil {
 		t.Fatalf("period filter/ranking mismatch: %+v", codex)
 	}
-	if !slices.Contains(codex[0].Pricing.Reasons, reasonCoverage) || len(codex[0].Pricing.Sources) == 0 {
+	if slices.Contains(codex[0].Pricing.Reasons, reasonCoverage) || len(codex[0].Pricing.Sources) == 0 {
 		t.Fatalf("period omitted coverage or provenance: %+v", codex[0].Pricing)
 	}
 }
@@ -234,8 +232,8 @@ func TestPricingDisplayDistinguishesZeroScopesAndDiagnosticReferences(t *testing
 		price PricingReport
 	}{
 		{"complete", PricingReport{APIEquivalent: full}},
-		{"known", PricingReport{APIEquivalent: part, Reference: &PricingReference{Basis: "as_of_date", Amount: &fallback}}},
-		{"reference", PricingReport{Reference: &PricingReference{Basis: "as_of_date", Amount: &fallback}}},
+		{"partial", PricingReport{APIEquivalent: part, Reference: &PricingReference{Basis: "as_of_date", Amount: &fallback}}},
+		{"unavailable", PricingReport{Reference: &PricingReference{Basis: "as_of_date", Amount: &fallback}}},
 		{"unavailable", PricingReport{Reference: &PricingReference{Basis: "cache_write_ttl_range", Lower: &fallback, Upper: &upper}}},
 		{"unavailable", PricingReport{Reference: &PricingReference{Basis: "per_request_context", Amount: &fallback}}},
 		{"unavailable", PricingReport{Reference: &PricingReference{Basis: "requested_tier", Amount: &fallback}}},

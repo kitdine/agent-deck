@@ -1,7 +1,7 @@
 ---
 status: active
-version: 39
-updated: 2026-11-29
+version: 40
+updated: 2026-11-30
 created: 2026-07-14
 ---
 
@@ -155,9 +155,8 @@ contract: layout may change without changing JSON fields or values. Session
 token components remain separate fields; at narrow widths secondary fields move
 to continuation lines and long identity values are wrapped losslessly. If one
 or more events cannot be priced, the complete `catalog_base_cost` and
-`provider_cost` remain unavailable; text labels known subtotals, priced/unpriced
-event counts, and per-model coverage without presenting a partial amount as a
-complete total.
+`provider_cost` remain unavailable; the cost display uses `≈` for the computable sum and `UNPRICED` for
+the affected model names.
 
 ## Architecture
 
@@ -754,7 +753,9 @@ The multiplier applies only after base price calculation:
 provider_cost = catalog_base_cost * multiplier_snapshot
 ```
 
-Raw tokens and catalog base cost never change when a multiplier changes. Each
+The displayed `pricing.cost` uses the multiplier for confirmed routes and
+uses one when attribution is uncertain. Tokens and catalog base costs keep
+their original quantities and rates. Each
 successful provider selection and exact run stores its own multiplier snapshot,
 so later credential edits do not rewrite historical cost.
 
@@ -1361,12 +1362,10 @@ cache_creation.ephemeral_1h_input_tokens
 cache_read_input_tokens
 ```
 
-Aggregate cache creation without a TTL breakdown remains visible. When
-`cache_creation_tokens > 0` and both reported TTL buckets are zero, pricing
-uses the documented five-minute cache-write default and marks the resulting
-cost as `defaulted 5m cache creation TTL`; the stored token fields remain
-unchanged. A non-zero reported breakdown that does not cover the total remains
-partially unpriced, and the scanner never redistributes that remainder.
+Aggregate cache creation remains visible with the original token fields.
+Pricing applies the documented five-minute cache-write rate to tokens with
+unknown TTL, including the positive remainder after subtracting any reported
+five-minute and one-hour buckets from the total. This default adds no warning.
 
 Claude Code's own internal auxiliary model calls — for example automatic
 session-title generation, recorded in the project JSONL only as a bare
@@ -1742,7 +1741,8 @@ leaves absolute cost and event counts unchanged. Text distinguishes measured zer
 unavailable em dash and exits `0` for data-present, empty, and partially
 attributed scopes. JSON uses the normal `usage.signals` envelope and lifts
 `period` and `client` beside additive `activity`, `workflow`, and `tooling`
-objects. Activity carries `cost_basis` and ordered kind/subcategory rows;
+objects. Activity carries `cost_basis` and ordered kind/subcategory rows. Its cost
+uses the same amounts as the usage panel, including confirmed route multipliers;
 Workflow carries nullable `first_edit_seconds`, `files_touched`, `retries`,
 `edits_per_session`, `top_file`, and `top_file_edits`; Tooling carries calls,
 groups, kind rows, and the top MCP server/count. Only bounded base names reach
@@ -1843,213 +1843,90 @@ read the allowlisted inputs described above, but raw arguments, results,
 commands, messages, and paths are neither persisted nor returned by the
 report.
 
-For `metric=cost`, complete average, metric, share, and peak values are nullable.
-They are present only when every event in the applicable range or dimension is
-fully priced and spend-eligible. Catalog pricing coverage remains independently
-observable when a provider real-spend value is unavailable because attribution
-is missing.
-They are present only when the applicable events are fully priced; the parallel
-`known_average_cost_per_session`, `known_metric_value`, `known_share`, and
-`known_value` fields always describe the known priced subtotal. Stats text marks
-known partial values with `KNOWN` only beside the affected cost and lists
-deterministic model/component gaps in `UNPRICED MODELS`; it uses unavailable
-when no amount is known and has no generic partial-cost footnote.
+For `metric=cost`, cost ranking, shares, and peaks use the amount that can
+be priced. Related totals and buckets show `≈` when only part of their
+usage is priced. Cost is unavailable when no usage can be priced. Known
+zero-cost calls are included in coverage. The structured report exposes
+`pricing.cost` and `pricing.unpriced_models`.
 
 ## Price Catalog
 
-The default operational source is the LiteLLM catalog displayed by
-`https://models.litellm.ai/` and published at:
+The 2026-11-30 decision makes [models.dev](https://models.dev/api.json) the
+current price source. The importer uses first-party model IDs across vendors
+and explicit aliases. Client and runtime provider remain useful dimensions
+for usage reporting. They do not restrict model price lookup. Rate selection
+uses model, per-request context band, execution mode, cache TTL, and
+applicable subscription policies. Codex cumulative deltas cannot establish
+a request boundary. Use the last request input when present and the lower
+band otherwise. Absent execution mode means Standard. Anthropic cache
+writes default to five minutes and the one-hour rate is twice the applicable
+input rate. OpenAI cache writes use the catalog rate. Context switches are
+whole-call and apply above the stated threshold.
 
-```text
-https://raw.githubusercontent.com/BerriAI/litellm/main/
-model_prices_and_context_window.json
-```
+Supported dated vendor rules take precedence only within their documented
+historical intervals. Other recorded calls use the current catalog and its
+fallbacks. A dated model ID first uses the exact models.dev entry, then the
+undated models.dev entry, before consulting legacy catalogs. Explicit official component overrides
+apply ahead of subscription policies on eligible dates. Missing mode prices
+fall back to Standard and mark the result partial. Historical date-only
+cutovers use UTC midnight, while Guardian and subscription context changes
+use the published announcement times.
 
-LiteLLM is an aggregated reference source, not an official invoice source.
-User-facing output therefore calls the pre-multiplier amount
-`catalog_base_cost`, not `official_base_cost`.
+`agentdeck price update` explicitly downloads the models.dev document.
+`--file` imports exact JSON bytes from a local snapshot or its gzip archive.
+This replaces the commit pin because models.dev publishes a mutable API URL.
+An imported version records that URL, the retrieval time and a SHA-256 of the
+source JSON. The importer accepts at least 100 priced first-party models, including at
+least ten OpenAI and ten Anthropic models. Invalid model rows are counted
+and skipped. Valid imports activate the selected immutable version in one
+transaction, including replay of a previously stored version. It retries transient network failures at most three times.
+Normal scans and reports use local catalog data.
 
-Time-limited introductory pricing (a lower rate that reverts to a higher
-standard rate on a published future date) is imported as whatever component
-LiteLLM currently reports and used as-is; the catalog does not track or warn
-about a scheduled future rate change. A first-party surface such as Claude
-Code's own `/status` panel computes its own estimate from its own local price
-table and can disagree with `agentdeck usage`/`agentdeck price list` even
-when both are nominally using "current" Anthropic pricing — for example,
-`/status` was observed applying Claude Sonnet 5's post-introductory standard
-rate before that rate took effect, overstating session cost by roughly 30%
-relative to the LiteLLM-sourced introductory rate this catalog held for the
-same period. Treat catalog-derived costs as the LiteLLM-sourced reference,
-not as a guaranteed match for any other tool's on-screen estimate.
+### Bundled catalog
 
-An explicit `agentdeck price update` is the only normal command in this
-domain that accesses the network. Runtime scans and reports use the latest
-validated local catalog.
+`make prices-regen` generates the bundled artifact offline from the fixed
+snapshot and versioned official rules. The artifact carries snapshot
+provenance and a separate content-derived catalog version.
+`make check-prices-reproducible` verifies its exact bytes.
 
-Without `--commit`, the updater resolves the current LiteLLM `main` commit
-through the GitHub API, validates the returned 40-character SHA, and downloads
-the catalog from the canonical raw URL pinned to that SHA. An optional
-`--commit` skips discovery for reproducible imports and rollback. The importer
-never records a mutable `main` URL as catalog provenance. Explicit invalid
-commit overrides fail before AgentDeck opens state or initializes the HTTP
-client. The production HTTP client applies a 60-second total timeout while
-still honoring request-context cancellation. Commit discovery and pinned raw
-catalog retrieval make at most three attempts for transient transport/read
-failures, HTTP 408/429/5xx responses, and truncated JSON. Invalid non-transient
-responses fail without importing state, and a catalog is persisted only after a
-complete response passes parsing and direct-provider validation.
+When refreshing the pinned snapshot, keep a copy of the previous
+`internal/usage/model-prices.json` and run `go run -mod=vendor ./tools/genprices`
+with `--previous-bundle <path>` alongside the new `--snapshot` and
+`--retrieved-at` values. The check covers both the previous primary catalog
+and its compiled fallback. Pin newly removed models in the fallback input
+with every base rate they had, their aliases and `source_url`, and retain
+existing fallback rows while they are still needed. A model of the new snapshot
+may change its rates. The check rejects a model or alias left to the compiled
+fallback if any rate it was billed changes or disappears, in any speed mode or
+context; a standard context tier cannot be kept there. A kind without a price
+may gain one. It compares amounts through the catalog that bills calls. To correct a fallback rate, regenerate
+without `--previous-bundle`. Generation rejects two models of one table that
+share a price key or an alias.
 
-The importer:
+A removed dated ID uses the modern undated model when that base remains in
+the new snapshot. That base satisfies the refresh check for the dated ID,
+whose rate may change. When the base also leaves the snapshot, an exact
+fallback row or the undated fallback row can keep the dated ID priced.
+With both fallback rows present, the exact one applies. Update the default
+snapshot and retrieval time, then run `make check-prices-reproducible`.
 
-- accepts only direct `openai` and `anthropic` records for the default catalog;
-- does not mix Bedrock, Vertex, Azure, OpenRouter, or other channel pricing;
-- maps OpenAI input, cached input, and output prices;
-- maps Anthropic input, output, cache read, five-minute cache creation, and
-  one-hour cache creation independently;
-- maps `cache_creation_input_token_cost` to five-minute cache writes;
-- maps `cache_creation_input_token_cost_above_1hr` to one-hour cache writes;
-- uses explicit model aliases and never guesses by model-name prefix;
-- rejects missing required fields rather than inferring a price.
+The newer of the user activation timestamp and the compiled snapshot’s
+retrieval time determines the current catalog. A later manual activation
+selects that user snapshot again. Reimporting the same content refreshes its
+activation timestamp while keeping its original retrieval provenance. Both
+models.dev snapshots supply whole model entries, with the current snapshot
+first, then the alternate. The remaining order is older bundled rows,
+LiteLLM rows in the database, and the compiled fallback. The price list,
+status and reports use these layers before the first scan. Desktop caches
+also check the compiled catalog version before reuse.
 
-Official vendor data may supplement or override a LiteLLM component when its
-source and effective date are explicitly recorded. Every imported catalog
-version stores source kind, source URL, LiteLLM Git commit SHA when applicable,
-retrieval timestamp, content SHA-256, currency, schema version, and effective
-time. For LiteLLM, `content_sha256` hashes the exact downloaded raw catalog and
-the same value is returned by update, status, and history. Versions are
-immutable and older prices remain available.
-
-When a source provides no verified price effective date, a newly imported
-version becomes effective at retrieval time and is never backdated. Events use
-the latest catalog whose `effective_from` is not later than the event. If that
-historical result lacks a compatible model or one price component, the current
-effective merged catalog fills only the missing values. Components already
-calculable at event time are never overwritten or repriced, and this fallback
-adds no estimate/fallback marker. A model absent from both historical and
-current local catalogs remains unpriced. Missing components preserve
-their token counts and produce `unpriced` output instead of a partial-looking
-complete total. Summary and session JSON preserve those nullable complete
-totals and additionally expose `known_catalog_base_cost` and
-`known_provider_cost`; summary JSON also exposes priced/unpriced event counts
-and deterministic per-client/model coverage. Claude catalog matching accepts
-dot-versus-hyphen version punctuation only when both names begin with
-`claude-`; other model names still require exact or explicit alias matching.
-
-### Bundled Catalog
-
-A `bundled` catalog compiled into the binary prices usage on a fresh install
-before any network call. It is the lowest-precedence layer: any `litellm` or
-`official` catalog with a later `catalog_effective` outranks it, so shipping a
-bundled price can never suppress fresher upstream data.
-
-The bundled catalog is a **generated, reviewed build artifact and is never
-hand-edited**. `tools/genprices` (invoked as `make prices-regen`, optionally
-`LITELLM_COMMIT=<sha>`) rebuilds it by downloading a LiteLLM snapshot pinned to
-an explicit commit SHA, applying the same direct-provider filter and component
-mapping the network importer uses, merging the curated gap-fill described
-below, and writing the result. Generation is a pure function of its inputs: the
-artifact records the pinned commit rather than a wall-clock retrieval time, so
-`make check-prices-reproducible` can prove the committed file is exactly what
-its recorded inputs produce and a hand-edit cannot pass unnoticed. Regeneration
-is a release-time step owned by the release preparer; ordinary builds, tests,
-and commands never run it and never reach the network for it.
-
-Every generated bundled model carries a stable effective date rather than the
-generation time. The bundled layer is the period-agnostic fallback of last
-resort, and dating it at build time would leave all pre-build usage unpriced on
-a fresh install, which is the gap the layer exists to close.
-
-**The bundled catalog's own effective date is that same stable date and is
-never derived from the models it carries.** Catalogs in one layer are ranked by
-effective date, and installed catalogs are outranked rather than deleted, so a
-catalog date that moved with its contents would let one early-dated model hand
-every shared model back to a previously installed bundled catalog on upgrade.
-Model rows keep their own effective dates, which gate history; the catalog date
-is a precedence key. The current clock still caps it, so a catalog is never
-recorded as effective in the future.
-
-**The bundled `catalog_version` carries a digest of the catalog's own
-contents.** Catalog import is keyed on the version string, so reusing a version
-after changing prices would silently retain stale prices and a stale
-`content_sha256` on every already-installed copy. The digest covers the
-semantic catalog (models, providers, prices, aliases, effective dates) and
-ignores both formatting and the version field itself; a content change without
-a regenerated version fails a shipped guard rather than reaching users.
-
-### Curated Gap-Fill
-
-Some models are never priced upstream — LiteLLM's `chatgpt/` namespace, for
-example, lists subscription-surface entries carrying no cost fields at all, so
-widening the direct-provider filter to admit them would import models with no
-prices and change nothing. A separate curated gap-fill input therefore carries
-vendor prices for such models and is merged over the generated catalog, so
-regenerating from upstream cannot drop an entry upstream has no priced row for.
-
-Curated entries join the **`bundled`** layer, never `official`. A fresher
-`litellm` catalog outranks `bundled`, so if upstream later starts pricing the
-model, upstream wins automatically and the curated row stops mattering; an
-`official` entry would outrank upstream indefinitely and freeze a stale price.
-
-The curation bar is enforced, not advisory. A normal `vendor_rate` entry
-requires a real `https` vendor rate-card `source_url`, a confirmed rate, a
-named human verifier with the date checked, a parseable effective date, and at
-least one valid decimal component. A model that is absent, unreleased, or
-cannot be identified confidently stays pending and unpriced; agreement among
-aggregators that all derive from one another is not confirmation.
-
-A narrower `equivalent_estimate` entry is allowed for a real, released
-subscription-only model that has no separately published API rate. It must name
-the vendor-priced predecessor or basis model in `basis_model`, carry an
-explicit `pricing_note`, and use that basis model's vendor rate rather than
-inventing an unrelated figure. The estimate is an equivalent token-cost value,
-not the user's subscription invoice. For an estimate, `verified_by` and
-`verified_on` record who approved the estimate and its basis and when; unlike
-a `vendor_rate` entry, which attests to a rate a named person read off a vendor
-rate card, this may be a project role, because what is being attested is a
-disclosed derivation rather than an observed vendor figure.
-
-Estimated metadata does not change `usage stats`, summaries, sessions, or their
-JSON contracts. It is exposed only by `price list` (including an exact-model
-filter): text marks the effective price `ESTIMATED` and names its basis, while
-price-list JSON returns the machine-readable price kind, basis model, and note.
-The marker applies only while at least one effective component comes from the
-estimated bundled entry. If a fresher `litellm` or `official` catalog supplies
-all components, normal provenance wins and the estimate marker disappears.
-This metadata is derived from the compiled gap-fill plus effective component
-provenance and does not require a database migration.
-
-**The disclosure therefore travels with the binary, not with the database.**
-Price rows live in the core database and move with a portable backup; the
-estimate marker, basis, and note exist only in the running binary's compiled
-gap-fill. Reading such a database with a binary whose gap-fill does not carry
-that entry — an older release, or a later one that retired the entry because
-upstream began publishing a rate — renders the price as an ordinary price with
-no marker and no note. This is the accepted cost of deriving the metadata
-instead of storing it, not a defect; storing it would require the migration
-this contract deliberately avoids.
-
-`agentdeck price override --file <official-components.json>` imports a
-local JSON array of official overrides. Each item requires `model`, direct
-`provider`, `source_url`, UTC `effective_from`, and a non-empty decimal
-`prices` component map. It never accesses the network; provenance is retained
-as an immutable `official` catalog layer and only supplied components override
-the compatible catalog components.
-
-All prices use decimal USD per one million tokens. Calculations avoid binary
-floating point; SQLite stores monetary totals as integer USD nanounits and JSON
-renders decimal strings.
-
-`price list [model] [--provider openai|anthropic]` renders the current
-component-wise merged effective catalog with the explicit unit `USD / 1M
-tokens`. Default status, history, list, update, and override text use readable
-tables and omit long URLs and complete digests. JSON and `--verbose` text retain
-full component provenance, including source URL, catalog version, commit, hash,
-and effective time. Status determines top-level provenance, active catalogs,
-availability, model count, and component count from the same current absolute
-time. A future-only catalog is unavailable; when current and future catalogs
-coexist, every status field describes only the current effective set. Catalog
-and model RFC3339 timestamps are parsed before filtering and precedence sorting,
-so valid offsets cannot change effective-time semantics.
+`price list [model] [--provider <vendor>]` displays local rates in USD per
+million tokens. `--at` selects the date for official tariffs and component
+overrides. Active exact overrides appear in the complete list, including
+overrides for dated IDs and aliases. `price status` and `price history`
+report catalog provenance. An existing official import can supply dated rules
+using `price override --file`. Imported rule sets use rule validity bases
+supported by both rc.1 and rc.2. The built-in policies are evaluated in memory.
 
 ## Session Search
 
@@ -2202,10 +2079,7 @@ renders metadata and approved `DOCUMENTS`; `--activity` adds only the existing
 safe activity aggregate and detail collection, and `--tokens` adds complete
 normalized `usage` plus chronologically ordered invocation rows with their
 token components, pricing completeness, warnings, and invocation pagination.
-An invocation with unavailable attribution exposes no provider cost value while
-retaining its calculable catalog base. A spend-eligible but partially priced
-invocation retains its genuine known provider subtotal and marks it partial;
-neither case is rendered as a fabricated zero.
+Each invocation exposes its pricing status and the amount calculated from its token components and rate. Partial totals are marked with `≈`. The JSON amount is `null` when the invocation has no calculable amount.
 Explicit `--page`/`--limit` pagination is represented by the named collection
 in JSON (`documents`, `activity`, or `invocations`); without explicit paging,
 JSON retains the complete collection for compatibility.
@@ -3170,7 +3044,7 @@ produced before.
 
 `agentdeck doctor` is read-only. It checks state permissions, database schema,
 pending operations, stale locks, credential references, provider/client
-configuration drift, complete price provenance (including LiteLLM pinned commit,
+configuration drift, complete price provenance (including the original snapshot hash,
 canonical URL, and SHA-256), distinct unpriced models, source readability,
 usage cursors, incomplete exact runs, session FTS availability, extension
 fingerprints, duplicate IDs, and missing paths.
@@ -3485,8 +3359,8 @@ import the legacy `providers.json`, usage database, or real client settings.
 7. Claude five-minute and one-hour cache writes are independently priced.
 8. Wrapper resume creates a new exact run; unwrapped fallback remains visibly
    estimated; unattributable history uses multiplier `1`.
-9. LiteLLM catalog versions are filtered, validated, pinned, hashed, retained,
-   and labeled aggregated rather than official.
+9. Price catalog versions are filtered, validated, hashed, retained,
+   and shown with their source provenance.
 10. Unknown models and missing components retain tokens and remain unpriced.
 11. Session search indexes only approved visible conversation fields and can be
     excluded, rebuilt, or purged without touching source logs.
@@ -3658,6 +3532,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 40 | 2026-11-30 | Sets models.dev as the current catalog, with LiteLLM fallback, dated rules, and explicit component overrides. Price imports atomically activate the selected immutable snapshot. Price estimates use per-request context and confirmed route multipliers. Missing cache-write TTL uses five-minute pricing. `pricing.cost` and the affected model names carry the completeness contract to CLI and desktop wire v1. Parser 10 enriches Codex facts as sources change. Core schema is 39. |
 | 39 | 2026-11-30 | Classifies claude-mem observer, local-command-only Claude and Codex guardian-review sessions as Auxiliary through built-in rules without configuration; claude-mem mapping becomes a neutral optional source. Adds content-free session record facts with bounded completion of earlier index rows, keeps session starts from untimed records, bounds telemetry status and stored records without usage, and keeps running scans and other registered builds out of the notice strip. `launchservices_unknown` becomes an `ok` check, and the health notice counts the rows Health shows as not passed. Sessions are grouped into projects by one function that joins worktrees and repository subdirectories to their repository, and no session is left without a project; `session list`, `session show`, and the desktop scope view add local titles, `project_label`, `projects[]`, and `projects_more`. Portable backups drop titles. Period aggregates use only the portion of each selected session inside the calendar window, and individual spans remain complete. |
 | 38 | 2026-11-29 | Reconciles claude-local-quota (core schema 39): Claude quota reads the non-credential account and quota cache fields of the local `.claude.json` first and schedules background `claude -p /usage` by cache age and recent resets; per-window sources and observation times, `claude_local_cache` and `claude_local_config` source values, `seven_day_model:<slug>` window keys; Claude `attribution_confirmed` and three-valued `identity.quota_association`; `agentdeck quota` merges the local cache in memory without probing or writing and prints no reset-allowance line when neither count is readable; explicit Claude samples may take local endpoints and write the ordinary cache only for the baseline account, with the earlier rules when no local account object is read; unified Codex and Claude quota card and Widget layout, and one window percentage format in the menu bar, the Widget and `agentdeck quota` text. Credentials, the OAuth usage API and account endpoints stay out of scope. |
 | 37 | 2026-11-16 | Reconciles the v0.7.0 five-member contract, including scan/serving snapshots and version-tolerant OTel behavior whose earlier document revisions had no changelog rows. Clarifies core schema 35 versus the separate session index, automatic writable-open migration, Codex-only parser-8 replay, bounded OTel re-admission and pre-receipt installation registration. Pricing redesign and OpenCode support remain excluded; historical rows and accepted limits are preserved. Publication is a separate release boundary. |

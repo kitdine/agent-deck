@@ -106,6 +106,15 @@ func (f *quotaCLIFixture) installPrices() {
 	if err := pricing.ImportBundledCatalog(f.ctx); err != nil {
 		f.t.Fatal(err)
 	}
+	snapshot := filepath.Join(f.t.TempDir(), "models.dev.json")
+	raw := fmt.Sprintf(`{%q:{"models":{%q:{"cost":{"input":2,"output":6}}}}}`, provider, f.model)
+	if err := os.WriteFile(snapshot, []byte(validModelsDevFixture(f.t, raw)), 0600); err != nil {
+		f.t.Fatal(err)
+	}
+	pricing.Now = func() time.Time { return time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC) }
+	if _, err := pricing.UpdateModelsDev(f.ctx, snapshot, nil); err != nil {
+		f.t.Fatal(err)
+	}
 	const start = "2026-01-01T00:00:00Z"
 	boundary := usage.PriceRuleBoundary{Value: f.baseline.Add(time.Minute).Format(time.RFC3339Nano), Precision: "instant"}
 	current := usage.PriceRule{
@@ -135,7 +144,7 @@ func (f *quotaCLIFixture) installPrices() {
 	catalog, err := json.Marshal(map[string]any{
 		"schema_version": 1, "catalog_version": "quota-pricing-fixture", "currency": "USD",
 		"models": map[string]any{f.model: map[string]any{
-			"provider": provider, "effective_from": start, "prices_per_million": map[string]string{"input": "2", "output": "6"},
+			"provider": provider, "effective_from": start, "prices_per_million": map[string]string{"input": "2"},
 		}},
 		"pricing_rules": rules,
 	})
@@ -495,7 +504,7 @@ func TestQuotaSessionReportExcludesPaidAndFreeActivities(t *testing.T) {
 	f.event("other-free", "other-session", at, 0, 1_000_000, free, true)
 
 	got := f.show().Data
-	if total := got.Usage.Pricing.APIEquivalent.Amount; total == nil || *total != "24.000000000" {
+	if total := got.Usage.Pricing.APIEquivalent.Amount; total == nil || *total != "18.000000000" {
 		t.Fatalf("full session amount=%+v", got.Usage.Pricing.APIEquivalent)
 	}
 	for _, window := range got.Usage.QuotaValuation.Windows {
@@ -573,9 +582,10 @@ func TestQuotaSessionReportPreservesObservedWindowsWithLimits(t *testing.T) {
 			reasons: []quota.ValuationReason{quota.ValuationUnsettled, quota.ValuationUnsettled},
 		},
 		{
-			name: "partial eligible API price",
+			name: "partial eligible cost",
 			addEvidence: func(f *quotaCLIFixture) {
-				f.event("partial", quotaFixtureSession, f.now.Add(-time.Minute), 1_000_000, 1_000_000, f.eligible(), false)
+				f.event("partial", quotaFixtureSession, f.now.Add(-time.Minute), 2_000_000, 0, f.eligible(), false)
+				f.exec(`UPDATE usage_events SET cached_input_tokens=1000000 WHERE event_key='partial'`)
 			},
 			reasons: []quota.ValuationReason{quota.ValuationPricingIncomplete, quota.ValuationPricingIncomplete},
 		},
@@ -611,7 +621,7 @@ func TestQuotaSessionReportPreservesObservedWindowsWithLimits(t *testing.T) {
 			}
 			if tc.reasons[0] == quota.ValuationPricingIncomplete {
 				text := f.cli("text", "session", "show", quotaFixtureSession, "--tokens")
-				if !bytes.Contains(text, []byte("USD 8 known")) {
+				if !bytes.Contains(text, []byte("≈USD 8")) {
 					t.Fatalf("partial quota basis missing from text: %s", text)
 				}
 			}

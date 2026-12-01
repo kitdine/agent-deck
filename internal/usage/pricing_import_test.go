@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 func TestPricingImportKeepsLegacyModelsAndCommitsRulesAtomically(t *testing.T) {
@@ -36,7 +38,7 @@ func TestPricingImportKeepsLegacyModelsAndCommitsRulesAtomically(t *testing.T) {
 	}
 
 	before, err := s.PriceStatus(ctx)
-	if err != nil || before["version"] != "historical" {
+	if err != nil || before["source_kind"] != bundledModelsDevKind {
 		t.Fatalf("initial active catalog: %v, %v", before, err)
 	}
 	prices, err := s.PriceList(ctx, "openai", "gpt-example")
@@ -211,4 +213,154 @@ func packagedPricingFixture(t *testing.T, version, rate string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func TestPricingImportStoresOnlyRollbackCompatibleRules(t *testing.T) {
+	ctx := context.Background()
+	db := openPricingTestStore(t, t.TempDir())
+	s := New(db, "")
+	if err := s.ImportBundledCatalog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertPricingCount(t, db, "price_rule_sets", 0)
+	const source = "https://openai.example/catalog"
+	if err := s.ImportOfficialCatalog(ctx, packagedPricingFixture(t, "rollback-compatible", "2"), source); err != nil {
+		t.Fatal(err)
+	}
+	// Even a valid current binary's rule set cannot use the expanded
+	// vocabulary in an official import that would persist it.
+	compiled, err := bundledModelsDev()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(packagedPricingFixture(t, "rollback-incompatible", "2"), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	envelope["pricing_rules"] = mustMarshal(t, compiled.PricingRules)
+	if err := s.ImportOfficialCatalog(ctx, mustMarshal(t, envelope), source); err == nil || !strings.Contains(err.Error(), `"current_policy" cannot be persisted`) {
+		t.Fatalf("official import accepted rc.2-only validity: %v", err)
+	}
+	assertPricingCount(t, db, "price_catalogs", 2)
+	assertPricingCount(t, db, "price_rule_sets", 1)
+	rows, err := db.DB.QueryContext(ctx, "SELECT rules_json FROM price_rule_sets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		rules, err := decodePriceRules(raw, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rules.Rules {
+			// Validity basis vocabulary in fce1f520.
+			switch r.Validity.Basis {
+			case "effective", "observed", "announcement":
+			default:
+				t.Fatalf("stored rule %s uses rc.1-incompatible basis %q", r.ID, r.Validity.Basis)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPricingReadsIgnoreStoredCompiledRulesAndWritableImportCleansThem(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	db := openPricingTestStore(t, root)
+	s := New(db, "")
+	at := pricingTime("2026-11-30T20:00:00Z")
+	s.Now = func() time.Time { return at }
+	if err := s.ImportBundledCatalog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	compiled, err := bundledModelsDev()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old PriceRule
+	for _, rule := range compiled.PricingRules.Rules {
+		if rule.ID == "gpt-6-astra.subscription.fast.included" {
+			old = rule
+			break
+		}
+	}
+	if old.ID == "" {
+		t.Fatal("compiled policy fixture missing")
+	}
+	old.ID += ".historical"
+	old.Validity.Basis = PriceRuleEffective
+	old.Sources = []PriceRuleSource{{
+		URL: "https://learn.chatgpt.com/docs/pricing", Kind: "vendor_dated", Revision: "retired-fixture", VerifiedOn: "2026-11-30",
+	}}
+	old.Policy = &PriceRuleEffect{ID: "retired-speed", Kind: "speed_multiplier", Multiplier: "99"}
+	retired, err := DecodePriceRules(marshalPriceRules(t, old))
+	if err != nil {
+		t.Fatal(err)
+	}
+	putRules := func(version, raw string) {
+		t.Helper()
+		if _, err := db.DB.ExecContext(ctx, "INSERT INTO price_rule_sets VALUES(?,?)", version, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putRules(compiled.Version, string(mustMarshal(t, retired)))
+	execPricingSQL(t, db, `INSERT INTO price_catalogs SELECT 'older-compiled',source_kind,source_url,commit_sha,content_sha256,imported_at,effective_from,currency,schema_version
+FROM price_catalogs WHERE source_kind='bundled_models_dev'`)
+	event := codexPricingEvent("gpt-6-astra", at.Format(time.RFC3339), 1000, 0, 0, 100)
+	event.Facts.ExecutedTier = "fast"
+	event.Facts.Pricing.Channel = "personal_subscription"
+	seedReportEvent(t, db, "subscription", event)
+
+	ro, err := store.OpenReadOnly(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	reader := New(ro, "")
+	reader.Now = s.Now
+	assertCompiled := func() {
+		t.Helper()
+		calls, err := reader.PriceInvocations(ctx, InvocationPricingFilter{})
+		if err != nil || len(calls.Invocations) != 1 {
+			t.Fatalf("compiled rule read: %+v, %v", calls, err)
+		}
+		policy := calls.Invocations[0].Subscription.SpeedPolicy
+		if policy == nil || policy.RuleID != "gpt-6-astra.subscription.fast.included" || policy.Multiplier != "2.5" {
+			t.Fatalf("stored rules displaced compiled policy: %+v", policy)
+		}
+	}
+	assertCompiled()
+	unknown := strings.Replace(string(mustMarshal(t, retired)), `"basis":"effective"`, `"basis":"future_policy"`, 1)
+	putRules("older-compiled", unknown)
+	assertCompiled()
+	if _, err = reader.PriceStatus(ctx); err != nil {
+		t.Fatalf("price status decoded a retired bundled rule set: %v", err)
+	}
+	if _, err = reader.PriceList(ctx, "openai", "gpt-6-astra"); err != nil {
+		t.Fatalf("price list decoded a retired bundled rule set: %v", err)
+	}
+	if cached, err := reader.CatalogPriceRules(ctx, "older-compiled"); err != nil || cached != nil {
+		t.Fatalf("read exposed a retired compiled rule set: %v, %v", cached, err)
+	}
+	if err := s.ImportOfficialCatalog(ctx, packagedPricingFixture(t, "preserved-official", "2"), "https://openai.example/catalog"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err = s.ImportBundledCatalog(ctx); err != nil {
+			t.Fatal(err)
+		}
+		assertPricingCount(t, db, "price_rule_sets", 1)
+	}
+	if stored, err := s.CatalogPriceRules(ctx, "preserved-official"); err != nil || stored == nil {
+		t.Fatalf("cleanup removed official rules: %v, %v", stored, err)
+	}
+	assertCompiled()
 }

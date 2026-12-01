@@ -112,10 +112,10 @@ func quotaWindowDetails(label string, window quota.WindowValuation) []priceTextF
 		}
 	}
 	if window.Estimate != nil {
-		fields = append(fields, priceTextField{label + " API basis", quotaMoney(window.Estimate.Currency, window.Estimate.BasisAmount)})
+		fields = append(fields, priceTextField{label + " cost", quotaMoney(window.Estimate.Currency, window.Estimate.BasisAmount)})
 	} else {
 		for _, amount := range window.KnownBasis {
-			fields = append(fields, priceTextField{label + " API basis", quotaMoney(amount.Currency, amount.Amount) + " known"})
+			fields = append(fields, priceTextField{label + " cost", "≈" + quotaMoney(amount.Currency, amount.Amount)})
 		}
 	}
 	if len(window.Assumptions) > 0 {

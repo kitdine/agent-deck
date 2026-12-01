@@ -55,7 +55,7 @@ func TestPriceRuleNormalizationAndBundledVersion(t *testing.T) {
 	second := marshalPriceRules(t, a, b)
 	generate := func(data []byte) ([]byte, catalog) {
 		t.Helper()
-		raw, err := GenerateBundledCatalogWithRules(syntheticLiteLLM(), genTestCommit, Gapfill{}, data)
+		raw, err := GenerateModelsDevBundle([]byte(validModelsDevFixture(t, "{}")), data, legacyFallbackFixture(t), pricingTime("2026-11-30T00:00:00Z"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,10 +80,9 @@ func TestPriceRuleNormalizationAndBundledVersion(t *testing.T) {
 		t.Fatal("a changed rule left the rule digest or catalog version unchanged")
 	}
 
-	v1Data, err := GenerateBundledCatalog(syntheticLiteLLM(), genTestCommit, Gapfill{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	v1 := firstCatalog
+	v1.PricingRules = nil
+	v1Data := mustMarshal(t, v1)
 	v1Catalog, err := parseCatalog(v1Data)
 	if err != nil {
 		t.Fatal(err)
@@ -421,6 +420,52 @@ func TestBundledPriceRulesCoverInitialRateDay(t *testing.T) {
 			if !validity.InitialRate || !validity.Covers(at) || validity.Covers(at.AddDate(0, 0, -2)) {
 				t.Fatalf("unexpected coverage of initial rate: %+v", validity)
 			}
+		})
+	}
+}
+
+func TestCurrentPolicyRequiresOpenLaunchDateAndSubscriptionMultiplier(t *testing.T) {
+	compiled, err := bundledModelsDev()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		want string
+		edit func(*PriceRule)
+	}{
+		{"instant start", "open-ended model launch date", func(r *PriceRule) {
+			r.Validity.From = PriceRuleBoundary{Value: "2026-09-04T00:00:00Z", Precision: "instant"}
+		}},
+		{"closing date", "open-ended model launch date", func(r *PriceRule) {
+			r.Validity.To = &PriceRuleBoundary{Value: "2026-12-31", Precision: "date"}
+		}},
+		{"public API multiplier", "requires a ChatGPT subscription speed multiplier", func(r *PriceRule) {
+			r.Selector.Channel = "public_api"
+			r.Selector.Eligibility = ""
+			r.Selector.Endpoints = []string{"v1/responses"}
+		}},
+		{"subscription context policy", "requires a ChatGPT subscription speed multiplier", func(r *PriceRule) {
+			r.Unit = PriceRulePolicy
+			r.Policy = &PriceRuleEffect{ID: "fixture-context-relief", Kind: "no_context_surcharge"}
+		}},
+		{"subscription rate", "requires a ChatGPT subscription speed multiplier", func(r *PriceRule) {
+			r.Policy = nil
+			r.Unit = PriceRuleUSDPerMillion
+			r.Rates = map[string]string{"input": "1"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, rule := range compiled.PricingRules.Rules {
+				if rule.ID == "gpt-6-astra.subscription.fast.included" {
+					tc.edit(&rule)
+					if _, err := DecodePriceRules(marshalPriceRules(t, rule)); err == nil || !strings.Contains(err.Error(), tc.want) {
+						t.Fatalf("invalid current policy: %v; want %q", err, tc.want)
+					}
+					return
+				}
+			}
+			t.Fatal("compiled current policy fixture missing")
 		})
 	}
 }

@@ -40,6 +40,7 @@ type derivedSnapshotCacheHeader struct {
 	DatabaseIdentity     string `json:"database_identity"`
 	SchemaVersion        int    `json:"schema_version"`
 	UsageParserVersion   int    `json:"usage_parser_version"`
+	CompiledPricing      string `json:"compiled_pricing"`
 	SessionParserVersion int    `json:"session_parser_version"`
 	Epoch                int64  `json:"epoch"`
 	Revision             int64  `json:"revision"`
@@ -127,7 +128,12 @@ func (s Service) derivedSnapshotCacheHeader(ctx context.Context, core *store.Sto
 	if err != nil {
 		return derivedSnapshotCacheHeader{}, err
 	}
+	compiledPricing, err := usage.CompiledPricingVersion()
+	if err != nil {
+		return derivedSnapshotCacheHeader{}, err
+	}
 	return derivedSnapshotCacheHeader{
+		CompiledPricing:      compiledPricing,
 		Version:              derivedSnapshotCacheVersion,
 		AlgorithmVersion:     derivedSnapshotCacheAlgorithmVersion,
 		WireVersion:          wireVersion,
@@ -220,7 +226,7 @@ func (s Service) loadDerivedSnapshotCache(ctx context.Context, core *store.Store
 }
 
 func derivedSnapshotCacheHeaderMatches(actual, expected derivedSnapshotCacheHeader, now time.Time) bool {
-	if actual.Version != expected.Version || actual.AlgorithmVersion != expected.AlgorithmVersion || actual.WireVersion != expected.WireVersion || actual.DatabaseIdentity != expected.DatabaseIdentity || actual.SchemaVersion != expected.SchemaVersion || actual.UsageParserVersion != expected.UsageParserVersion || actual.SessionParserVersion != expected.SessionParserVersion || actual.Epoch != expected.Epoch || actual.Revision != expected.Revision || actual.Timezone != expected.Timezone || actual.WindowStart != expected.WindowStart || actual.WindowEnd != expected.WindowEnd {
+	if actual.Version != expected.Version || actual.AlgorithmVersion != expected.AlgorithmVersion || actual.WireVersion != expected.WireVersion || actual.DatabaseIdentity != expected.DatabaseIdentity || actual.SchemaVersion != expected.SchemaVersion || actual.UsageParserVersion != expected.UsageParserVersion || actual.CompiledPricing != expected.CompiledPricing || actual.SessionParserVersion != expected.SessionParserVersion || actual.Epoch != expected.Epoch || actual.Revision != expected.Revision || actual.Timezone != expected.Timezone || actual.WindowStart != expected.WindowStart || actual.WindowEnd != expected.WindowEnd {
 		return false
 	}
 	created, err := time.Parse(time.RFC3339Nano, actual.CreatedAt)
