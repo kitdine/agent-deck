@@ -502,9 +502,9 @@ extension MenuBarViewModel {
 					value: SessionOriginCopy.duration(milliseconds: counts.knownDurationMS, missing: counts.missingDurationCount),
 					hint: SessionOriginCopy.missingDuration(counts.missingDurationCount).map { [$0] } ?? []),
 			],
-			projects: view.projects.map { project in
+			projects: zip(sessionProjectIDs(view.projects.map(\.label)), view.projects).map { id, project in
 				SessionProjectRow(
-					id: project.label,
+					id: id,
 					label: DesktopCopy.projectLabel(project.label),
 					sessions: t(project.sessions == 1 ? DesktopCopy.sessionsProjectCountOne : DesktopCopy.sessionsProjectCount, Int64(project.sessions)),
 					duration: SessionOriginCopy.duration(milliseconds: project.knownDurationMS, missing: project.missingDurationCount),
@@ -517,6 +517,16 @@ extension MenuBarViewModel {
 			workSignals: workSignalPanel(view.workSignals, period: selection.period, client: selection.client),
 			announcement: announcement
 		)
+	}
+
+	/// Two repositories can share a label; repeats are numbered so every row
+	/// keeps its own identity.
+	private func sessionProjectIDs(_ labels: [String]) -> [String] {
+		var seen: [String: Int] = [:]
+		return labels.map { label in
+			seen[label, default: 0] += 1
+			return "\(seen[label] ?? 1)|\(label)"
+		}
 	}
 
 	private func scopeChoices(selected: DesktopSessionScopeV1) -> [SessionScopeChoice] {

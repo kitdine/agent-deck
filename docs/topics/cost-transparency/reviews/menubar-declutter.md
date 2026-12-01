@@ -150,3 +150,32 @@
 候选并入计价与会话修复的最终内容时没有冲突；整套 Go、race 与桌面测试由 PR CI 对最终提交执行。CEv1 WorkUnit `cost-transparency:menubar-declutter`，`regression-verification` 等 CI 结果，通过后记录在提交状态上。
 
 完成门禁：NOT_VERIFIED
+
+## Round 6 — 2026-12-01
+
+- Reviewed state：HEAD `559b5947f1ff7480e4c05143ffaf02b91e913bfd` 加未提交的候选 `9faa34385aba357a58512fb6732f792eff914426`，树 `d9b9af48707b5d284470bf3a8001afc75c501828`。
+- Reviewer：Codex gpt-6.2-sol，冷会话只读，只核对源码；作者为 Claude 主控。
+
+### 📋 合并前评审意见复评
+
+📊 总分 9.5/10
+
+✅ Verdict: PASS
+
+#### 🔴 必须修复
+
+无开放发现。PR #100 合并前评审指出的 C-R6-F1（P2，同名仓库的项目行标识重复）已关闭：同名行按出现次序编号，重复标签、空标签与重排后均唯一。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+同一项目列表内没有其它行标识或悬停标识冲突；新用例能捕获旧实现的重复。
+
+#### 📝 总结
+
+`SessionScopeControllerTests` 整类 20 项通过。整套 Go、race 与桌面测试由 PR CI 对最终提交执行；CEv1 `cost-transparency:menubar-declutter` 的 `regression-verification` 等该结果。
+
+完成门禁：NOT_VERIFIED

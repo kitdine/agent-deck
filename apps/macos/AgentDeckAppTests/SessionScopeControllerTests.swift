@@ -56,6 +56,23 @@ final class SessionScopeControllerTests: XCTestCase {
 	private let maintenanceRow = WireFixture.scopeRecent(id: "maint-1", effective: "auxiliary", automatic: "auxiliary",
 		reason: "maintenance_origin", rule: "codex-otel-background-v1")
 
+	// MARK: Projects
+
+	func testProjectsThatShareALabelKeepSeparateRows() async {
+		var view = WireFixture.sessionScopeView(sessions: 6, projects: 3)
+		view["projects"] = [
+			["label": "agent-deck", "sessions": 3, "known_duration_ms": 3_600_000, "missing_duration_count": 0],
+			["label": "notes", "sessions": 2, "known_duration_ms": 1_800_000, "missing_duration_count": 0],
+			["label": "agent-deck", "sessions": 1, "known_duration_ms": 60_000, "missing_duration_count": 0],
+		] as [[String: Any]]
+		let (model, _) = await openModel(WireFixture.envelope(sessionScope: .custom(view)))
+
+		let rows = model.sessionsPanel.scope.projects
+		XCTAssertEqual(rows.map(\.label), ["agent-deck", "notes", "agent-deck"])
+		XCTAssertEqual(Set(rows.map(\.id)).count, 3)
+		XCTAssertNotEqual(rows.first?.duration, rows.last?.duration)
+	}
+
 	// MARK: Default and temporary scope
 
 	func testEachOpenStartsFromTheConfirmedDefaultAndTemporaryChoicesPersistNothing() async {
