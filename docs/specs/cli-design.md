@@ -2660,9 +2660,11 @@ source unavailable.
   start or finish that takes a reading probes under the quota refresh lock and
   requires enabled reading and the official provider. Each client keeps one active
   and one latest completed measurement in `quota_session_samples` (core schema 38).
-  Repeating `start` returns the same session's active measurement, and repeating
-  `finish` returns that session's completed measurement while it is kept, even when
-  another session is being measured; neither probes again. `cancel` removes only the
+  If the selected session has an active measurement, `start` can return it without
+  probing. If it has no active measurement of its own, `finish` can return its
+  retained completed measurement without probing, even while another session is
+  active. Both paths reject replay and clear the client's measurements if the gate
+  detects an authentication failure or a route change. `cancel` removes only the
   same session's active measurement and otherwise succeeds without a change. An
   action that needs a reading while another session is being measured is
   `measurement_conflict`. Other refusals are `measurement_missing`, `unsettled`,
@@ -2701,9 +2703,10 @@ source unavailable.
   post-probe file read supplies a local account object. Two
   different non-empty account digests mean an account change, mixed endpoint sources
   are `window_unverified`, and a missing digest is account-unverified. Structured
-  endpoints bound the valued interval by their observation times; calls that cannot
-  be ordered against an endpoint are excluded and the coverage is `portion`, or
-  `unknown` when a call has no known time.
+  endpoints bound the valued interval by their observation times. Coverage is
+  `unknown` if the endpoints cannot be ordered, the selected session has no calls or
+  any of its calls lacks a timestamp. Otherwise, coverage is `portion` if any of its
+  calls falls outside the ordered interval and `full` if all fall inside.
   A model window may show its observed change but has no valuation
   (`pool_unresolved`).
 
