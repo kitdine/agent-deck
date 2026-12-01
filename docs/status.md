@@ -22,7 +22,7 @@ release and no further repair in that version. Its members are integrated into
 | --- | --- | --- |
 | `cost-transparency` | PRs #91, #97 and #100 | None in the topic matrix |
 | `subscription-quota-conversion` | PR #91 | None in the topic matrix |
-| `claude-local-quota` | PR #92 | Operator gates G1–G7 and native WidgetKit acceptance not performed: Beads `ad-v080-native-widget-acceptance` |
+| `claude-local-quota` | PR #92 | Operator gates G1–G7 and native WidgetKit acceptance not performed: Beads `ad-claude-quota-real-acceptance` |
 
 Defect repairs delivered with it: PRs #93, #94, #95, #96 and #98. Defects found in
 `v0.8.0-rc.2` are deferred in Beads as `ad-bug-reset-flyout-zero-height` and
