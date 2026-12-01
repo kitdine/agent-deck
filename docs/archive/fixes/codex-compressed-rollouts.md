@@ -352,7 +352,7 @@ Beads：`ad-bug-codex-zst-rollout-usage-lost`。用户 2026-11-29 要求在 v0.8
 
 ✅ Verdict: PASS
 
-- **Reviewer**：Claude Opus 5.5，effort medium，冷上下文只读新会话，请求号 `v080-fix-codex-zst-rereview-e11-a9`。本轮增量（a10）作者为另一个 Claude 会话；Codex 周额度只剩 3%，其他 harness 按用户要求不再派发，因此使用同 harness 的冷会话。第 5 至 8 轮由 Codex 评审。
+- **Reviewer**：Claude Opus 5.5，effort medium，冷上下文只读新会话，请求号 `v080-fix-codex-zst-rereview-e11-a9`。本轮增量（a10）作者为另一个 Claude 会话；Codex 额度不足，其他 harness 按用户要求不再派发，因此使用同 harness 的冷会话。第 5 至 8 轮由 Codex 评审。
 - **Reviewed state**：`47973047` 之上的未提交候选，165 个文件 SHA-256 匹配，清单摘要 `9e86df2bac3b799a8864044e3f2a6a94505c389f79d3ce8d22c957e3882dcdd1`。
 - **Method**：隔离副本执行 `internal/ingest`、`internal/store` 整包，`internal/scanruntime` 与 `cmd/agentdeck` 定向用例，20 组自编探针与 5 处自编变异（2 处击杀、2 处等价、1 处无效不计）；全量 Go、race、静态检查与作者变异为作者材料。
 - **第 8 轮关闭**：F1、F2 关闭。

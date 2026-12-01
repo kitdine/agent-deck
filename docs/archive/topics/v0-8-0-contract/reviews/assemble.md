@@ -46,7 +46,7 @@ subject: assemble
 
 ### 📝 总结
 
-**评审方执行的验证**，日志均在 `/Users/jobshen/.local/state/agentdeck-controller/v080/`，退出码全部为 0：
+**评审方执行的验证**，退出码全部为 0：
 
 - 候选复算与 `git diff --cached --check`；
 - `go build ./...` 与 `go vet ./...`；
@@ -71,7 +71,7 @@ subject: assemble
 
 ✅ 结论: PASS
 
-- **Reviewer**：Claude Opus 5.5，effort medium，冷上下文只读新会话，请求号 `v080-assemble-integration-review-e11-b2`。成员任务的作者包括 Claude 与 Codex，各任务已由不同 harness 交替评审；本轮 Codex 周额度只剩 4%，其他 harness 按用户要求不再派发，因此使用同 harness 的冷会话。
+- **Reviewer**：Claude Opus 5.5，effort medium，冷上下文只读新会话，请求号 `v080-assemble-integration-review-e11-b2`。成员任务的作者包括 Claude 与 Codex，各任务已由不同 harness 交替评审；本轮 Codex 额度不足，其他 harness 按用户要求不再派发，因此使用同 harness 的冷会话。
 - **Method**：只读核对 Git 对象与两侧交互；评审方在隔离副本与临时状态中自行运行升级矩阵探针、只读覆盖探针与定向测试。
 - **Scope**：`claude-local-quota` 与第一批合入后的 `main` 之间的集成交互。不是版本验收。
 - **Reviewed state**：

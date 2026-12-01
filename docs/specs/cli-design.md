@@ -2656,35 +2656,44 @@ source unavailable.
   printed when neither the remaining nor the total count is known.
 - **Session measurement.** `quota sample start|finish|cancel --client <codex|claude>
   --session <id>` measures one known usage session against that client's windows.
-  Start and finish probe explicitly under the quota refresh lock and require enabled
-  reading and the official provider; cancel only clears the matching active
-  measurement. Each client keeps one active and one latest completed measurement in
-  `quota_session_samples` (core schema 38). Repeating an action for the same session
-  is idempotent; another session's active measurement is `measurement_conflict`.
-  Other refusals are `measurement_missing`, `unsettled`, `probe_disabled`,
-  `not_official` and `probe_failed`, at exit 1; invalid input is exit 2. `unsettled`
-  and probe failures keep the active measurement. A confirmed account change ends it
-  and is reported as `measurement_missing`. Deleting the session, or a confirmed
-  switch away from the official provider after the measurement began, removes it.
-  Portable backups carry no measurement rows.
+  An unknown session is `session_not_found` at exit 1; invalid input is exit 2. A
+  start or finish that takes a reading probes under the quota refresh lock and
+  requires enabled reading and the official provider. Each client keeps one active
+  and one latest completed measurement in `quota_session_samples` (core schema 38).
+  Repeating `start` returns the same session's active measurement, and repeating
+  `finish` returns that session's completed measurement while it is kept, even when
+  another session is being measured; neither probes again. `cancel` removes only the
+  same session's active measurement and otherwise succeeds without a change. An
+  action that needs a reading while another session is being measured is
+  `measurement_conflict`. Other refusals are `measurement_missing`, `unsettled`,
+  `probe_disabled`, `not_official` and `probe_failed`, at exit 1. `unsettled` and
+  ordinary probe failures keep a still valid active measurement. An authentication
+  failure, a confirmed account change or a confirmed non-official route removes the
+  client's measurements, completed ones included; an account change seen by a finish
+  is reported as `measurement_missing`. Deleting the session removes its
+  measurements. Portable backups carry no measurement rows.
 - **Valuation.** `session show --tokens` and the interactive Tokens page read stored
-  measurements without probing or writing; JSON carries them in
-  `data.usage.quota_valuation` (`version` 1; `status` `missing`, `active` or
-  `complete`; `coverage` `full`, `portion` or `unknown`; `windows`). Each window is
-  paired on its own and reports its readings and `observed_delta_pp` when they are
-  comparable. `estimate` is the cost of the eligible calls of the selected session
-  between the two endpoints divided by the observed share, as one `amount`, or as
-  `lower` and `upper` when the reading precision is known, with `basis_amount`. It is
-  always conditional on the listed `assumptions`. Windows without a defensible
-  estimate give one `reason` instead: `measurement_missing`,
-  `measurement_in_progress`, `window_missing`, `window_unverified`,
-  `pool_unresolved`, `account_changed`, `reset_detected`, `other_local_usage`,
-  `unsettled`, `mixed_billing`, `pricing_incomplete`, `currency_mismatch`,
-  `no_reliable_delta` or `saturated`. Amounts and estimates are derived on read and
-  never stored; account digests are never output.
-- **Claude samples.** A Claude sample runs `/usage` and reads the file again.
-  A valid cache that has advanced and has usable windows gives a structured endpoint
-  at its own observation time, otherwise the text gives the endpoint. The ordinary cache is updated only for a
+  measurements without probing or writing. JSON carries them in
+  `data.usage.quota_valuation`: `version` 1, `status` (`missing`, `active` or
+  `complete`), optional `started_at` and `finished_at`, `coverage` (`full`, `portion`
+  or `unknown`) and `windows`. Windows are evaluated independently. `before` and
+  `after` each appear when that endpoint has a usable reading; `observed_delta_pp`
+  appears only when the two readings are comparable. `estimate` carries `currency`
+  and `basis_amount`, the complete API-equivalent cost of the selected session's
+  attributable calls in that window's pool between the endpoints, and divides it by
+  the observed share: `lower` and `upper` when both readings have a known precision
+  and the smallest possible share is above zero, otherwise one `amount` when a
+  precision is unknown. An estimate is always conditional on the listed
+  `assumptions`. A window without an estimate gives one `reason`:
+  `measurement_missing`, `measurement_in_progress`, `window_missing`,
+  `window_unverified`, `pool_unresolved`, `account_changed`, `reset_detected`,
+  `other_local_usage`, `unsettled`, `mixed_billing`, `pricing_incomplete`,
+  `currency_mismatch`, `no_reliable_delta` or `saturated`. A measurement stores
+  neither its estimate nor its basis amount, and account digests are never output.
+- **Claude samples.** A Claude probe runs `/usage` and reads the file again unless the
+  run failed for a reason other than unreadable text. A valid cache that has advanced
+  and has usable windows gives a structured endpoint at its own observation time,
+  otherwise readable text gives the endpoint, and without either the probe fails. The ordinary cache is updated only for a
   structured endpoint of the baseline account, or for a text endpoint with that
   account confirmed before and after the run; when the account cannot be compared,
   or differs from the baseline, only the endpoint is stored. A text endpoint follows
@@ -2693,7 +2702,8 @@ source unavailable.
   different non-empty account digests mean an account change, mixed endpoint sources
   are `window_unverified`, and a missing digest is account-unverified. Structured
   endpoints bound the valued interval by their observation times; calls that cannot
-  be ordered against an endpoint are excluded and the coverage is labelled partial.
+  be ordered against an endpoint are excluded and the coverage is `portion`, or
+  `unknown` when a call has no known time.
   A model window may show its observed change but has no valuation
   (`pool_unresolved`).
 
