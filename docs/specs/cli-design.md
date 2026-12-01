@@ -2703,7 +2703,8 @@ source unavailable.
   post-probe file read supplies a local account object. Two
   different non-empty account digests mean an account change, mixed endpoint sources
   are `window_unverified`, and a missing digest is account-unverified. Structured
-  endpoints bound the valued interval by their observation times. Coverage is
+  endpoints bound the valued interval by their observation times, and calls that
+  cannot be ordered against an endpoint are excluded. Coverage is
   `unknown` if the endpoints cannot be ordered, the selected session has no calls or
   any of its calls lacks a timestamp. Otherwise, coverage is `portion` if any of its
   calls falls outside the ordered interval and `full` if all fall inside.
