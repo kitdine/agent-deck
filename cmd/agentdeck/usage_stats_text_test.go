@@ -26,7 +26,7 @@ func TestUsageStatsBalancedTextLayout(t *testing.T) {
 			for _, want := range []string{
 				"📊 USAGE STATS · LAST 7 DAYS",
 				"TOKENS", "366.9M",
-				"COST", "$316.83", "KNOWN",
+				"COST", "≈$316.83",
 				"SESSIONS", "34",
 				"🗓 TREND · TOKENS",
 				"🤖 MODELS", "claude-opus-4-8", "codex-auto-review",
@@ -91,12 +91,12 @@ func TestUsageStatsWideLayoutAndColorAreDeterministic(t *testing.T) {
 
 func TestUsageStatsDisclosesWarningsInTextAndJSON(t *testing.T) {
 	report := usageStatsTextFixture()
-	report.Warnings = []string{"defaulted 5m cache creation TTL"}
+	report.Warnings = []string{usageWarningScanIncomplete}
 	var text bytes.Buffer
 	if err := renderUsageStatsWithOptions(&text, report, usageTextRenderOptions{width: 48}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(text.String(), "WARNINGS") || !strings.Contains(text.String(), "defaulted 5m cache creation TTL") {
+	if !strings.Contains(text.String(), "WARNINGS") || !strings.Contains(text.String(), usageWarningScanIncomplete) {
 		t.Fatalf("stats warning text =\n%s", text.String())
 	}
 	var encoded bytes.Buffer
@@ -776,7 +776,7 @@ func TestUsageStatsModelProviderDetailStaysReadableInResponsivePanels(t *testing
 			if !strings.Contains(text, "Jul 14") {
 				t.Fatalf("width %d trend bucket label was truncated or dropped:\n%s", tc.width, text)
 			}
-			if !strings.Contains(text, "$13.4M KNOWN") {
+			if !strings.Contains(text, "≈$13.4M") {
 				t.Fatalf("width %d trend bucket value was truncated or dropped:\n%s", tc.width, text)
 			}
 
@@ -817,9 +817,8 @@ func TestUsageStatsResponsiveThresholdPreservesWidestTrendFormats(t *testing.T) 
 	report.GroupBy = "hour"
 	// Two different calendar dates under hour grouping forces
 	// compactBucketLabels' "Jan 02 15:04" (12-column) format for every label.
-	// KnownMetricValue with no MetricValue/Coverage renders as a 12-column
-	// "$13.4M KNOWN" partial-cost value, matching the fixture value used
-	// elsewhere in this file for the same reason.
+	// KnownMetricValue with no complete amount renders as the partial
+	// cost value "≈$13.4M".
 	report.Buckets = []usage.StatsBucket{
 		{Start: "2026-07-14T09:00:00Z", Tokens: 13402755, Sessions: 3, KnownMetricValue: "13402755"},
 		{Start: "2026-07-15T09:00:00Z", Tokens: 13402755, Sessions: 3, KnownMetricValue: "13402755"},
@@ -835,7 +834,7 @@ func TestUsageStatsResponsiveThresholdPreservesWidestTrendFormats(t *testing.T) 
 	}}
 	const modelHighValue = "TOKENS 84.9M COST unavailable STATUS UNPRICED SESSIONS 69"
 	const trendLabel = "Jul 14 09:00"
-	const trendValue = "$13.4M KNOWN"
+	const trendValue = "≈$13.4M"
 	// Widths below 120 remain in the one-column band; 120 permits two.
 	for _, tc := range []struct {
 		width         int
@@ -1068,16 +1067,16 @@ func TestUsageStatsBalancedBaselinesAtFixtureWidths(t *testing.T) {
 	// These hashes lock the approved responsive layout at every documented
 	// fixture width, including balanced panel placement and full-width details.
 	baselines := map[int]string{
-		48:  "4436ae7c1baf7f8b9054cb9123fd68e999cf0a9e8599973b4eb0fc308d9eea14",
-		60:  "838f087ad54743de029f6e28e019e92fe88b01399343ead7b27e609941de5731",
-		100: "d9a3d537d57c45316275f6057314d1cbb6f5f58f7bc455d3b029c98ebcd6547c",
-		120: "5120b0612f9a2ca6264b10c9a1e73a568b46868dcad78555e0ed4ffaa8c1df91",
-		140: "e1460d96888ccb3893b5becb419f04092b000f06a229ef05fcb09adc2396b319",
-		160: "1ca4893570d2370cda9641c47c5e9bd909425afaf24429a2ba16e4fe43efc328",
-		180: "ca333dab46a0b033bb48be6cf01930a78209b8416d5dfaffb686c096353cf4ed",
-		239: "f375e2d2992c3df58d284a3294adbae4d3afdb41236c12f3d6f6cf2dbeee2443",
-		240: "1ba609d06df1bebbc9e140d49c658b3b4a2fff688e2ecf0c4ab8184e8a707ac4",
-		260: "6560109885173f508397e990f04de161bcc05cddfd36f18df99023a2f170d769",
+		48:  "62eda4581e51223401f889838c282016955cde62ebae73948a026e8fea7e008d",
+		60:  "18a97d0295e041c938f4003b449b6db10e4a37e3daa7a03adb808182c190e043",
+		100: "14153c2bcb4398fc0e5470fb159f26b986fc7ab997ec622106acc23844356798",
+		120: "4705c32a1ed867438af4e67ebeba29a21648fbb98878cde98ea1a27d03150ecb",
+		140: "3eb9ebcc8f21dde9283128b8f772efdc102fa0f18b6dc1a95e5c8bfde21bf585",
+		160: "655823c8a8d3d20ea70e1df7e7e965e4f6574cdd9299a03c9cd16ecaa82f40e2",
+		180: "b18e6fb6752b48c7a7c2b3fe5b94cc500d3252414da6c6c68eeb55361be22e02",
+		239: "e44f62260ac21f8b392c4b3b8db27b614dee4c10c659032cfd84d07e1d236335",
+		240: "12a94cdbd7609dca7fae9bc833489c10f4d75e09708e89d77358eeb705f7b7dd",
+		260: "e65de19c75ba9e0b82d5a5d7849835199c431df250835ff1194ce3b881342ae7",
 	}
 	for _, width := range []int{48, 60, 100, 120, 140, 160, 180, 239, 240, 260} {
 		t.Run(fmt.Sprintf("%d columns", width), func(t *testing.T) {
@@ -1323,7 +1322,7 @@ func TestUsageStatsCostTextDistinguishesCompletePartialAndUnavailable(t *testing
 			t.Fatal(err)
 		}
 		text := output.String()
-		for _, want := range []string{"$1.00", "$2.00 KNOWN", "unavailable", "33.3%", "66.7%", "100.0%", "ACTIVITY BY WEEKDAY / HOUR · KNOWN COST", "UNPRICED MODELS", "output", "unknown_model"} {
+		for _, want := range []string{"$1.00", "≈$2.00", "unavailable", "33.3%", "66.7%", "100.0%", "ACTIVITY BY WEEKDAY / HOUR · COST", "UNPRICED MODELS", "output", "unknown_model"} {
 			if !strings.Contains(text, want) {
 				t.Fatalf("%d-column cost report missing %q:\n%s", width, want, text)
 			}
@@ -1339,13 +1338,13 @@ func TestUsageStatsCostTextDistinguishesCompletePartialAndUnavailable(t *testing
 				t.Fatalf("%d-column line containing %q = %q, want %q", width, marker, line, want)
 			}
 		}
-		for marker, want := range map[string]string{"Jul 01": "$1.00", "Jul 02": "$2.00 KNOWN", "Jul 03": "unavailable"} {
+		for marker, want := range map[string]string{"Jul 01": "$1.00", "Jul 02": "≈$2.00", "Jul 03": "unavailable"} {
 			line := usageStatsTrendLine(text, marker)
 			if !strings.Contains(line, want) {
 				t.Fatalf("%d-column line starting with %q = %q, want %q", width, marker, line, want)
 			}
 		}
-		if strings.Contains(usageStatsTrendLine(text, "Jul 01"), "KNOWN") {
+		if strings.Contains(usageStatsTrendLine(text, "Jul 01"), "≈") {
 			t.Fatalf("%d-column complete bucket marked partial:\n%s", width, text)
 		}
 		if strings.Contains(text, "Known priced subtotal") || strings.Contains(text, "\x1b[") {

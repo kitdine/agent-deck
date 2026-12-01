@@ -13,23 +13,24 @@ const ActivityCoverageUnavailable = reasonCoverage
 // PricingReport is the additive reporting projection. Its amounts are
 // independent of every legacy cost and coverage field.
 type PricingReport struct {
-	Version            int                  `json:"version"`
-	RuleSet            string               `json:"rule_set"`
-	APIEquivalent      PricingAmount        `json:"api_equivalent"`
-	ProviderEstimate   *PricingAmount       `json:"provider_estimate"`
-	Reference          *PricingReference    `json:"reference"`
-	Reasons            []string             `json:"reasons"`
-	ReferenceDetails   []PricingReference   `json:"reference_details,omitempty"`
-	Sources            []PricingRuleSource  `json:"sources,omitempty"`
-	ObservedModel      string               `json:"observed_model,omitempty"`
-	PricedModel        string               `json:"priced_model,omitempty"`
-	RequestedTier      string               `json:"requested_tier,omitempty"`
-	ExecutedTier       string               `json:"executed_tier,omitempty"`
-	ContextTier        string               `json:"context_tier,omitempty"`
-	Components         []PricingComponent   `json:"components,omitempty"`
-	ProviderComponents []PricingComponent   `json:"provider_components,omitempty"`
-	Subscription       *PricingSubscription `json:"subscription,omitempty"`
-	Attribution        string               `json:"attribution,omitempty"`
+	Version          int                  `json:"version"`
+	RuleSet          string               `json:"rule_set"`
+	Cost             *PricingAmount       `json:"cost,omitempty"`
+	UnpricedModels   []string             `json:"unpriced_models,omitempty"`
+	APIEquivalent    PricingAmount        `json:"api_equivalent"`
+	ProviderEstimate *PricingAmount       `json:"provider_estimate"`
+	Reference        *PricingReference    `json:"reference"`
+	Reasons          []string             `json:"reasons"`
+	ReferenceDetails []PricingReference   `json:"reference_details,omitempty"`
+	Sources          []PricingRuleSource  `json:"sources,omitempty"`
+	ObservedModel    string               `json:"observed_model,omitempty"`
+	PricedModel      string               `json:"priced_model,omitempty"`
+	RequestedTier    string               `json:"requested_tier,omitempty"`
+	ExecutedTier     string               `json:"executed_tier,omitempty"`
+	ContextTier      string               `json:"context_tier,omitempty"`
+	Components       []PricingComponent   `json:"components,omitempty"`
+	Subscription     *PricingSubscription `json:"subscription,omitempty"`
+	Attribution      string               `json:"attribution,omitempty"`
 }
 
 type PricingRuleSource struct {
@@ -40,17 +41,16 @@ type PricingRuleSource struct {
 }
 
 func invocationReport(p InvocationPricing, attribution eventAttribution) *PricingReport {
-	var sources []PricingRuleSource
-	if p.Reference != nil {
-		sources = p.Reference.sources
-	}
-	return &PricingReport{
+	r := &PricingReport{
 		Version: p.Version, RuleSet: p.RuleSet, APIEquivalent: p.APIEquivalent,
-		ProviderEstimate: p.ProviderEstimate, Reference: p.Reference, Reasons: append([]string{}, p.Reasons...),
+		Reasons:       append([]string{}, p.Reasons...),
 		ObservedModel: p.ObservedModel, PricedModel: p.PricedModel, RequestedTier: p.RequestedTier,
 		ExecutedTier: p.ExecutedTier, ContextTier: p.ContextTier, Components: p.Components,
-		ProviderComponents: p.ProviderComponents, Subscription: &p.Subscription, Attribution: attribution.quality, Sources: sources,
+		Subscription: &p.Subscription, Attribution: attribution.quality,
 	}
+	r.APIEquivalent.value = nil
+	r.setCost(p)
+	return r
 }
 
 // In a group, compare only complete amounts sharing the same currency.
@@ -61,23 +61,22 @@ func (p *PricingReport) CompleteAPI() (currency, amount string, ok bool) {
 	return p.APIEquivalent.Currency, *p.APIEquivalent.Amount, true
 }
 
-func (p *PricingReport) DisplayAPI() (basis, currency, amount string) {
+// DisplayAPI returns the single reported cost and its display status.
+func (p *PricingReport) DisplayAPI() (status, currency, amount string) {
 	if currency, amount, ok := p.CompleteAPI(); ok {
-		return "complete", currency, amount
+		return pricingComplete, currency, amount
 	}
-	if p == nil {
-		return "unavailable", "", ""
+	if p != nil && p.APIEquivalent.KnownAmount != nil {
+		return pricingPartial, p.APIEquivalent.Currency, *p.APIEquivalent.KnownAmount
 	}
-	if p.APIEquivalent.KnownAmount != nil {
-		return "known", p.APIEquivalent.Currency, *p.APIEquivalent.KnownAmount
+	return pricingUnavailable, "", ""
+}
+
+func (r *PricingReport) setCost(p InvocationPricing) {
+	r.Cost = &r.APIEquivalent
+	if p.APIEquivalent.Status != pricingComplete && p.ObservedModel != "" {
+		r.UnpricedModels = []string{p.ObservedModel}
 	}
-	if p.Reference != nil && p.Reference.Amount != nil {
-		switch p.Reference.Basis {
-		case "standard", "as_of_date", "legacy_catalog", "assumed_5m":
-			return "reference", p.Reference.Currency, *p.Reference.Amount
-		}
-	}
-	return "unavailable", "", ""
 }
 
 type pricingAmountFold struct {
@@ -85,6 +84,22 @@ type pricingAmountFold struct {
 	conflict        bool
 	known, complete int
 	sum             big.Rat
+}
+
+var zeroPricingAmount big.Rat
+
+func knownPricingAmount(amount *PricingAmount) *big.Rat {
+	if amount != nil {
+		if amount.value != nil {
+			return amount.value
+		}
+		if amount.KnownAmount != nil {
+			if value, err := decimal(*amount.KnownAmount); err == nil {
+				return value
+			}
+		}
+	}
+	return &zeroPricingAmount
 }
 
 func (f *pricingAmountFold) add(value *PricingAmount) {
@@ -106,7 +121,10 @@ func (f *pricingAmountFold) add(value *PricingAmount) {
 		f.conflict = true
 		return
 	}
-	if amount, err := decimal(*raw); err == nil {
+	if value.value != nil {
+		f.known++
+		f.sum.Add(&f.sum, value.value)
+	} else if amount, err := decimal(*raw); err == nil {
 		f.known++
 		f.sum.Add(&f.sum, amount)
 	}
@@ -132,86 +150,28 @@ func (f *pricingAmountFold) result(events int) PricingAmount {
 	return value
 }
 
-type pricingReferenceFold struct {
-	template       PricingReference
-	count          int
-	sum, low, high big.Rat
-}
-
-func referenceKey(r PricingReference) string {
-	return strings.Join([]string{r.Basis, r.Currency, r.AsOf, r.Tier, r.ContextUnit,
-		strings.Join(r.TTLCandidates, ","), boolString(r.Amount != nil)}, "\x00")
-}
-
-func boolString(value bool) string {
-	if value {
-		return "amount"
-	}
-	return "interval"
-}
-
-func (f *pricingReferenceFold) add(r *PricingReference) {
-	if r.Amount != nil {
-		n, err := decimal(*r.Amount)
-		if err != nil {
-			return
-		}
-		f.sum.Add(&f.sum, n)
-	} else if r.Lower != nil && r.Upper != nil {
-		low, lowErr := decimal(*r.Lower)
-		high, highErr := decimal(*r.Upper)
-		if lowErr != nil || highErr != nil {
-			return
-		}
-		f.low.Add(&f.low, low)
-		f.high.Add(&f.high, high)
-	} else {
-		return
-	}
-	f.count++
-}
-
-func (f *pricingReferenceFold) result() PricingReference {
-	value := f.template
-	if value.Amount != nil {
-		amount := exactPrice(&f.sum, 9)
-		value.Amount = &amount
-	} else {
-		lower, upper := exactPrice(&f.low, 9), exactPrice(&f.high, 9)
-		value.Lower, value.Upper = &lower, &upper
-	}
-	return value
-}
-
 type pricingReportFold struct {
-	events        int
-	codex         bool
-	api, provider pricingAmountFold
-	reasons       map[string]struct{}
-	references    map[string]*pricingReferenceFold
-	sources       map[string]PricingRuleSource
+	events         int
+	api            pricingAmountFold
+	reasons        map[string]struct{}
+	sources        map[string]PricingRuleSource
+	unpricedModels map[string]struct{}
 }
 
-func (f *pricingReportFold) add(client string, priced *PricingReport) {
+func (f *pricingReportFold) add(priced *PricingReport) {
 	f.events++
-	f.codex = f.codex || client == "codex"
 	f.api.add(&priced.APIEquivalent)
-	f.provider.add(priced.ProviderEstimate)
+	if len(priced.UnpricedModels) > 0 && f.unpricedModels == nil {
+		f.unpricedModels = make(map[string]struct{}, len(priced.UnpricedModels))
+	}
+	for _, model := range priced.UnpricedModels {
+		f.unpricedModels[model] = struct{}{}
+	}
 	if len(priced.Reasons) > 0 && f.reasons == nil {
 		f.reasons = make(map[string]struct{}, len(priced.Reasons))
 	}
 	for _, reason := range priced.Reasons {
 		f.reasons[reason] = struct{}{}
-	}
-	if r := priced.Reference; r != nil {
-		if f.references == nil {
-			f.references = map[string]*pricingReferenceFold{}
-		}
-		key := referenceKey(*r)
-		if f.references[key] == nil {
-			f.references[key] = &pricingReferenceFold{template: *r}
-		}
-		f.references[key].add(r)
 	}
 	for _, source := range priced.Sources {
 		if f.sources == nil {
@@ -221,36 +181,21 @@ func (f *pricingReportFold) add(client string, priced *PricingReport) {
 	}
 }
 
-func (f *pricingReportFold) result(ruleSet string, period bool) *PricingReport {
+func (f *pricingReportFold) result(ruleSet string) *PricingReport {
 	out := &PricingReport{Version: RequestPricingVersion, RuleSet: ruleSet, APIEquivalent: f.api.result(f.events), Reasons: []string{}}
+	out.Cost = &out.APIEquivalent
 	if f.events == 0 {
 		return out
 	}
-	if provider := f.provider.result(f.events); provider.Status != pricingUnavailable {
-		out.ProviderEstimate = &provider
+	for model := range f.unpricedModels {
+		out.UnpricedModels = append(out.UnpricedModels, model)
 	}
+	slices.Sort(out.UnpricedModels)
 	for reason := range f.reasons {
 		out.Reasons = append(out.Reasons, reason)
 	}
-	if period && f.codex {
-		out.Reasons = append(out.Reasons, reasonCoverage)
-	}
 	slices.Sort(out.Reasons)
 	out.Reasons = slices.Compact(out.Reasons)
-	for _, reference := range f.references {
-		if reference.count == 0 {
-			continue
-		}
-		value := reference.result()
-		if reference.count == f.events {
-			out.Reference = &value
-		} else {
-			out.ReferenceDetails = append(out.ReferenceDetails, value)
-		}
-	}
-	slices.SortFunc(out.ReferenceDetails, func(a, b PricingReference) int {
-		return strings.Compare(referenceKey(a), referenceKey(b))
-	})
 	for _, source := range f.sources {
 		out.Sources = append(out.Sources, source)
 	}
@@ -263,15 +208,10 @@ func (f *pricingReportFold) result(ruleSet string, period bool) *PricingReport {
 func pricingContribution(p InvocationPricing) *PricingReport {
 	out := &PricingReport{
 		Version: p.Version, RuleSet: p.RuleSet, APIEquivalent: p.APIEquivalent,
-		ProviderEstimate: p.ProviderEstimate, Reference: p.Reference, Reasons: append([]string{}, p.Reasons...), ExecutedTier: p.ExecutedTier,
+		Reasons: append([]string{}, p.Reasons...), ExecutedTier: p.ExecutedTier,
 	}
-	out.Sources = append(pricingSources(p.Components), pricingSources(p.ProviderComponents)...)
-	if p.Reference != nil {
-		out.Sources = append(out.Sources, p.Reference.sources...)
-		ref := *p.Reference
-		ref.sources = nil // provenance travels in Sources through the partition cache
-		out.Reference = &ref
-	}
+	out.setCost(p)
+	out.Sources = pricingSources(p.Components)
 	return out
 }
 
@@ -304,16 +244,16 @@ func legacyPricingError(p InvocationPricing) error {
 	return nil
 }
 
-func completeComparable(total pricingAmountFold, events int, part pricingAmountFold, partEvents int) bool {
-	return events > 0 && total.complete == events && total.known == events && !total.conflict && total.sum.Sign() > 0 &&
-		partEvents > 0 && part.complete == partEvents && part.known == partEvents && !part.conflict && total.currency == part.currency
+func costComparable(total, part pricingAmountFold) bool {
+	return total.known > 0 && !total.conflict && total.sum.Sign() > 0 &&
+		part.known > 0 && !part.conflict && total.currency == part.currency
 }
 
 func statsReportOrder(left, right StatsDimension, metric string, total *PricingReport) (*big.Rat, *big.Rat) {
 	if metric == "cost" {
-		if _, cost, ok := total.CompleteAPI(); ok && statsKnownMetricRat(cost).Sign() > 0 {
-			_, leftCost, _ := left.Pricing.CompleteAPI()
-			_, rightCost, _ := right.Pricing.CompleteAPI()
+		if status, _, _ := total.DisplayAPI(); status != pricingUnavailable {
+			_, _, leftCost := left.Pricing.DisplayAPI()
+			_, _, rightCost := right.Pricing.DisplayAPI()
 			return statsKnownMetricRat(leftCost), statsKnownMetricRat(rightCost)
 		}
 		return big.NewRat(left.Tokens, 1), big.NewRat(right.Tokens, 1)

@@ -232,10 +232,6 @@ func sessionViewerTokensPage(summary usage.SessionSummary, invocations []usage.S
 		if len(invocation.Warnings) > 0 {
 			detail.notes = append(detail.notes, terminalDetailNote{text: strings.Join(invocation.Warnings, " · "), status: "WARNING", role: terminalDetailRoleWarning, priority: terminalDetailPriorityPrimary})
 		}
-		costLabel := "COST"
-		if invocation.Pricing != nil {
-			costLabel = "API EQUIVALENT"
-		}
 		rows = append(rows, sessionViewerRow{
 			Identity: fmt.Sprintf("invocation-%d", invocation.Sequence),
 			Label: fmt.Sprintf("#%d · %s · %s",
@@ -243,10 +239,10 @@ func sessionViewerTokensPage(summary usage.SessionSummary, invocations []usage.S
 				sessionViewerKnown(renderDisplayTime(invocation.EventAt)),
 				model,
 			),
-			Value: fmt.Sprintf("IN %s · OUT %s · %s %s",
+			Value: fmt.Sprintf("IN %s · OUT %s · COST %s",
 				groupedInt(invocation.Tokens["input_tokens"]),
 				groupedInt(invocation.Tokens["output_tokens"]),
-				costLabel, cost,
+				cost,
 			),
 			Detail:     detail,
 			LabelColor: sessionClientColor(summary.Client),
@@ -290,7 +286,7 @@ func sessionViewerTokenSummaryLines(summary usage.SessionSummary, empty bool) []
 	}
 	label := "PROVIDER COST"
 	if summary.Pricing != nil {
-		label = "API EQUIVALENT"
+		label = "COST"
 	}
 	return []string{
 		fmt.Sprintf("INPUT %s · CACHED INPUT %s · OUTPUT %s", groupedInt(summary.Tokens["input_tokens"]), groupedInt(summary.Tokens["cached_input_tokens"]), groupedInt(summary.Tokens["output_tokens"])),

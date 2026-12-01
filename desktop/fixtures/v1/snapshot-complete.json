@@ -88,9 +88,9 @@
         "estimated": 0,
         "events": 2,
         "exact": 0,
-        "priced": 0,
+        "priced": 2,
         "unattributed": 2,
-        "unpriced": 2
+        "unpriced": 0
       },
       "attribution_reasons": {
         "ambiguous_route": 0,
@@ -100,13 +100,13 @@
         "exact_run": 0,
         "timeline_snapshot": 0
       },
-      "catalog_base_cost": null,
+      "catalog_base_cost": "0.005100000",
       "provider_cost": null,
-      "known_catalog_base_cost": "0.000000000",
+      "known_catalog_base_cost": "0.005100000",
       "known_provider_cost": "0.000000000",
-      "unattributed_catalog_base_cost": null,
-      "pricing_complete": false,
-      "unpriced_components": 1,
+      "unattributed_catalog_base_cost": "0.005100000",
+      "pricing_complete": true,
+      "unpriced_components": 0,
       "warnings": [
         "unattributed attribution"
       ],
@@ -128,12 +128,12 @@
                     "cache_write_tokens": 0,
                     "events": 2,
                     "sessions": 2,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.005100000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.005100000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "1800.00",
@@ -150,12 +150,12 @@
                       "cache_write_tokens": 0,
                       "events": 2,
                       "sessions": 2,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.005100000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.005100000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -194,12 +194,12 @@
                     "cache_write_tokens": 0,
                     "events": 4,
                     "sessions": 4,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.009200000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.009200000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "420.00",
@@ -216,12 +216,12 @@
                       "cache_write_tokens": 0,
                       "events": 2,
                       "sessions": 2,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.005100000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.005100000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -271,12 +271,12 @@
                     "cache_write_tokens": 0,
                     "events": 6,
                     "sessions": 6,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.010360000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.010360000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "117.60",
@@ -293,12 +293,12 @@
                       "cache_write_tokens": 0,
                       "events": 2,
                       "sessions": 2,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.005100000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.005100000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -1497,36 +1497,24 @@
               "items": [
                 {
                   "period": "today",
-                  "priced_events": 0,
-                  "unpriced_events": 2,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "claude/claude-sonnet-5",
-                    "codex/gpt-5"
-                  ]
+                  "priced_events": 2,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 },
                 {
                   "period": "7d",
-                  "priced_events": 0,
-                  "unpriced_events": 4,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "claude/claude-opus-5",
-                    "claude/claude-sonnet-5",
-                    "codex/gpt-5"
-                  ]
+                  "priced_events": 4,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 },
                 {
                   "period": "30d",
-                  "priced_events": 0,
-                  "unpriced_events": 6,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "claude/claude-opus-5",
-                    "claude/claude-sonnet-5",
-                    "codex/gpt-5",
-                    "codex/gpt-5-mini"
-                  ]
+                  "priced_events": 6,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 }
               ]
             },
@@ -2232,12 +2220,12 @@
                     "cache_write_tokens": 0,
                     "events": 1,
                     "sessions": 1,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.003900000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.003900000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "1440.00",
@@ -2254,12 +2242,12 @@
                       "cache_write_tokens": 0,
                       "events": 1,
                       "sessions": 1,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.003900000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.003900000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -2286,12 +2274,12 @@
                     "cache_write_tokens": 0,
                     "events": 2,
                     "sessions": 2,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.006500000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.006500000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "342.86",
@@ -2308,12 +2296,12 @@
                       "cache_write_tokens": 0,
                       "events": 1,
                       "sessions": 1,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.003900000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.003900000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -2340,12 +2328,12 @@
                     "cache_write_tokens": 0,
                     "events": 3,
                     "sessions": 3,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.006760000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.006760000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "96.00",
@@ -2362,12 +2350,12 @@
                       "cache_write_tokens": 0,
                       "events": 1,
                       "sessions": 1,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.003900000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.003900000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -3542,31 +3530,24 @@
               "items": [
                 {
                   "period": "today",
-                  "priced_events": 0,
-                  "unpriced_events": 1,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "gpt-5"
-                  ]
+                  "priced_events": 1,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 },
                 {
                   "period": "7d",
-                  "priced_events": 0,
-                  "unpriced_events": 2,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "gpt-5"
-                  ]
+                  "priced_events": 2,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 },
                 {
                   "period": "30d",
-                  "priced_events": 0,
-                  "unpriced_events": 3,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "gpt-5",
-                    "gpt-5-mini"
-                  ]
+                  "priced_events": 3,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 }
               ]
             },
@@ -4272,12 +4253,12 @@
                     "cache_write_tokens": 0,
                     "events": 1,
                     "sessions": 1,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.001200000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.001200000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "360.00",
@@ -4294,12 +4275,12 @@
                       "cache_write_tokens": 0,
                       "events": 1,
                       "sessions": 1,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.001200000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.001200000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -4326,12 +4307,12 @@
                     "cache_write_tokens": 0,
                     "events": 2,
                     "sessions": 2,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.002700000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.002700000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "77.14",
@@ -4348,12 +4329,12 @@
                       "cache_write_tokens": 0,
                       "events": 1,
                       "sessions": 1,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.001200000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.001200000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -4390,12 +4371,12 @@
                     "cache_write_tokens": 0,
                     "events": 3,
                     "sessions": 3,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.003600000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.003600000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "21.60",
@@ -4412,12 +4393,12 @@
                       "cache_write_tokens": 0,
                       "events": 1,
                       "sessions": 1,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.001200000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.001200000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -5592,32 +5573,24 @@
               "items": [
                 {
                   "period": "today",
-                  "priced_events": 0,
-                  "unpriced_events": 1,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "claude-sonnet-5"
-                  ]
+                  "priced_events": 1,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 },
                 {
                   "period": "7d",
-                  "priced_events": 0,
-                  "unpriced_events": 2,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "claude-opus-5",
-                    "claude-sonnet-5"
-                  ]
+                  "priced_events": 2,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 },
                 {
                   "period": "30d",
-                  "priced_events": 0,
-                  "unpriced_events": 3,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "claude-opus-5",
-                    "claude-sonnet-5"
-                  ]
+                  "priced_events": 3,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 }
               ]
             },
@@ -6571,7 +6544,7 @@
             {
               "period": "today",
               "client": "all",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -6615,14 +6588,14 @@
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 100,
+                  "cost": 0.0051,
                   "events": 2,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 76.5,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {
@@ -6633,8 +6606,8 @@
                     },
                     {
                       "kind": "testing",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 23.5,
+                      "cost": 0.0012,
                       "events": 1
                     },
                     {
@@ -6676,7 +6649,7 @@
             {
               "period": "today",
               "client": "codex",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -6714,14 +6687,14 @@
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 100,
+                  "cost": 0.0039,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 100,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {
@@ -6775,7 +6748,7 @@
             {
               "period": "today",
               "client": "claude",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -6819,8 +6792,8 @@
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 100,
+                  "cost": 0.0012,
                   "events": 1,
                   "sub": [
                     {
@@ -6837,8 +6810,8 @@
                     },
                     {
                       "kind": "testing",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 100,
+                      "cost": 0.0012,
                       "events": 1
                     },
                     {
@@ -6880,7 +6853,7 @@
             {
               "period": "7d",
               "client": "all",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -6904,8 +6877,8 @@
                 },
                 {
                   "kind": "debugging",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 28.3,
+                  "cost": 0.0026,
                   "events": 1,
                   "sub": [
                     {
@@ -6916,22 +6889,22 @@
                     },
                     {
                       "kind": "repair",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 28.3,
+                      "cost": 0.0026,
                       "events": 1
                     }
                   ]
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 55.4,
+                  "cost": 0.0051,
                   "events": 2,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 42.4,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {
@@ -6942,8 +6915,8 @@
                     },
                     {
                       "kind": "testing",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 13,
+                      "cost": 0.0012,
                       "events": 1
                     },
                     {
@@ -6956,14 +6929,14 @@
                 },
                 {
                   "kind": "conversation",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 16.3,
+                  "cost": 0.0015,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "exploration",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 16.3,
+                      "cost": 0.0015,
                       "events": 1
                     },
                     {
@@ -6985,7 +6958,7 @@
             {
               "period": "7d",
               "client": "codex",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -7003,8 +6976,8 @@
                 },
                 {
                   "kind": "debugging",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 40,
+                  "cost": 0.0026,
                   "events": 1,
                   "sub": [
                     {
@@ -7015,22 +6988,22 @@
                     },
                     {
                       "kind": "repair",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 40,
+                      "cost": 0.0026,
                       "events": 1
                     }
                   ]
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 60,
+                  "cost": 0.0039,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 60,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {
@@ -7084,7 +7057,7 @@
             {
               "period": "7d",
               "client": "claude",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -7128,8 +7101,8 @@
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 44.4,
+                  "cost": 0.0012,
                   "events": 1,
                   "sub": [
                     {
@@ -7146,8 +7119,8 @@
                     },
                     {
                       "kind": "testing",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 44.4,
+                      "cost": 0.0012,
                       "events": 1
                     },
                     {
@@ -7160,14 +7133,14 @@
                 },
                 {
                   "kind": "conversation",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 55.6,
+                  "cost": 0.0015,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "exploration",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 55.6,
+                      "cost": 0.0015,
                       "events": 1
                     },
                     {
@@ -7189,32 +7162,32 @@
             {
               "period": "30d",
               "client": "all",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 11.2,
+                  "cost": 0.00116,
                   "events": 2,
                   "sub": [
                     {
                       "kind": "subagent",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 2.5,
+                      "cost": 0.00026,
                       "events": 1
                     },
                     {
                       "kind": "workflow",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 8.7,
+                      "cost": 0.0009,
                       "events": 1
                     }
                   ]
                 },
                 {
                   "kind": "debugging",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 25.1,
+                  "cost": 0.0026,
                   "events": 1,
                   "sub": [
                     {
@@ -7225,22 +7198,22 @@
                     },
                     {
                       "kind": "repair",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 25.1,
+                      "cost": 0.0026,
                       "events": 1
                     }
                   ]
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 49.2,
+                  "cost": 0.0051,
                   "events": 2,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 37.6,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {
@@ -7251,8 +7224,8 @@
                     },
                     {
                       "kind": "testing",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 11.6,
+                      "cost": 0.0012,
                       "events": 1
                     },
                     {
@@ -7265,14 +7238,14 @@
                 },
                 {
                   "kind": "conversation",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 14.5,
+                  "cost": 0.0015,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "exploration",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 14.5,
+                      "cost": 0.0015,
                       "events": 1
                     },
                     {
@@ -7294,26 +7267,26 @@
             {
               "period": "30d",
               "client": "codex",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 3.8,
+                  "cost": 0.00026,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "subagent",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 3.8,
+                      "cost": 0.00026,
                       "events": 1
                     }
                   ]
                 },
                 {
                   "kind": "debugging",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 38.5,
+                  "cost": 0.0026,
                   "events": 1,
                   "sub": [
                     {
@@ -7324,22 +7297,22 @@
                     },
                     {
                       "kind": "repair",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 38.5,
+                      "cost": 0.0026,
                       "events": 1
                     }
                   ]
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 57.7,
+                  "cost": 0.0039,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 57.7,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {
@@ -7393,12 +7366,12 @@
             {
               "period": "30d",
               "client": "claude",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 25,
+                  "cost": 0.0009,
                   "events": 1,
                   "sub": [
                     {
@@ -7409,8 +7382,8 @@
                     },
                     {
                       "kind": "workflow",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 25,
+                      "cost": 0.0009,
                       "events": 1
                     }
                   ]
@@ -7437,8 +7410,8 @@
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 33.3,
+                  "cost": 0.0012,
                   "events": 1,
                   "sub": [
                     {
@@ -7455,8 +7428,8 @@
                     },
                     {
                       "kind": "testing",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 33.3,
+                      "cost": 0.0012,
                       "events": 1
                     },
                     {
@@ -7469,14 +7442,14 @@
                 },
                 {
                   "kind": "conversation",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 41.7,
+                  "cost": 0.0015,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "exploration",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 41.7,
+                      "cost": 0.0015,
                       "events": 1
                     },
                     {
@@ -7844,8 +7817,8 @@
       "available": true,
       "status": "degraded",
       "healthy": false,
-      "problems": 4,
-      "warnings": 4,
+      "problems": 3,
+      "warnings": 3,
       "errors": 0,
       "checks": [
         {
@@ -7905,9 +7878,7 @@
         },
         {
           "name": "prices",
-          "status": "warning",
-          "code": "price_catalog_missing",
-          "recovery_command": "agentdeck price status"
+          "status": "ok"
         },
         {
           "name": "sessions",
@@ -8168,7 +8139,7 @@
             {
               "period": "today",
               "client": "all",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -8212,14 +8183,14 @@
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 100,
+                  "cost": 0.0051,
                   "events": 2,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 76.5,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {
@@ -8230,8 +8201,8 @@
                     },
                     {
                       "kind": "testing",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 23.5,
+                      "cost": 0.0012,
                       "events": 1
                     },
                     {

@@ -74,9 +74,10 @@ type ServingSnapshot struct {
 // Body is the exact UTF-8 header+payload byte sequence. A native reader verifies
 // its checksum before decoding, without reserializing floating point or keys.
 type servingDocument struct {
-	FormatVersion int    `json:"format_version"`
-	Body          []byte `json:"body"`
-	Checksum      string `json:"checksum"`
+	CompiledPricing string `json:"compiled_pricing"`
+	FormatVersion   int    `json:"format_version"`
+	Body            []byte `json:"body"`
+	Checksum        string `json:"checksum"`
 }
 
 func (s Service) BuildToday(ctx context.Context) (Result, error) {
@@ -325,8 +326,7 @@ func encodeServingSnapshot(snapshot ServingSnapshot) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(body)
-	contents, err := json.Marshal(servingDocument{FormatVersion: servingFormatVersion, Body: body, Checksum: hex.EncodeToString(sum[:])})
+	contents, err := encodeServingDocument(body)
 	if err != nil {
 		return nil, err
 	}
@@ -335,6 +335,15 @@ func encodeServingSnapshot(snapshot ServingSnapshot) ([]byte, error) {
 		return nil, ErrServingTooLarge
 	}
 	return contents, nil
+}
+
+func encodeServingDocument(body []byte) ([]byte, error) {
+	compiledPricing, err := usage.CompiledPricingVersion()
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(body)
+	return json.Marshal(servingDocument{CompiledPricing: compiledPricing, FormatVersion: servingFormatVersion, Body: body, Checksum: hex.EncodeToString(sum[:])})
 }
 
 func (s Service) ReadServingSnapshot(ctx context.Context) (ServingSnapshot, error) {
@@ -373,6 +382,13 @@ func (s Service) ReadServingSnapshot(ctx context.Context) (ServingSnapshot, erro
 	}
 	var document servingDocument
 	if err = json.Unmarshal(contents, &document); err != nil || document.FormatVersion != servingFormatVersion {
+		return ServingSnapshot{}, ErrServingInvalid
+	}
+	compiledPricing, err := usage.CompiledPricingVersion()
+	if err != nil {
+		return ServingSnapshot{}, err
+	}
+	if document.CompiledPricing != compiledPricing {
 		return ServingSnapshot{}, ErrServingInvalid
 	}
 	sum := sha256.Sum256(document.Body)

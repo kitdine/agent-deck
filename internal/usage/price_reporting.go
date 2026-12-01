@@ -27,7 +27,7 @@ func (s *Service) reportPriceList(ctx context.Context, provider, model string, a
 		return nil, err
 	}
 	defer tx.Rollback()
-	out, err := priceListAt(ctx, tx, provider, model, at)
+	out, _, layers, err := priceListAt(ctx, tx, provider, model, at)
 	if err != nil {
 		return nil, err
 	}
@@ -35,7 +35,7 @@ func (s *Service) reportPriceList(ctx context.Context, provider, model string, a
 	if err != nil {
 		return nil, err
 	}
-	rules, err := loadInvocationRules(ctx, tx, cutoff, supported)
+	rules, err := loadInvocationRules(ctx, tx, cutoff, supported, layers)
 	if err != nil {
 		return nil, err
 	}
@@ -49,19 +49,19 @@ func (s *Service) reportPriceList(ctx context.Context, provider, model string, a
 		}
 		var tariffs []PriceTariff
 		for _, rule := range entries {
+			if !globalTariff(rule.Selector) || !rule.isHistoricalRate() && rule.Selector.Channel != "chatgpt_subscription" && (rule.Policy == nil || rule.Policy.Kind != "speed_multiplier") {
+				continue
+			}
 			field := tariffField{}
 			if rule.Policy != nil {
 				field.policy = rule.Policy.Kind
 			}
-			matches, reason := rule.temporalMatch(at, field, tariffSelection{channel: rule.Selector.Channel, asOf: true})
-			if !matches {
+			if !rule.temporalMatch(at, field, tariffSelection{channel: rule.Selector.Channel, asOf: true}) {
 				continue
 			}
-			status := rule.Validity.Basis
-			if reason != "" {
-				status = reason
-			}
-			tariffs = append(tariffs, PriceTariff{PriceRule: rule.PriceRule, RuleSet: rule.setDigest, Source: rule.source, Applicability: status})
+			projected := rule.PriceRule
+			projected.Selector.Endpoints, projected.Selector.Regions = []string{}, nil
+			tariffs = append(tariffs, PriceTariff{PriceRule: projected, RuleSet: rule.setDigest, Source: rule.source, Applicability: rule.Validity.Basis})
 		}
 		if len(tariffs) == 0 {
 			continue

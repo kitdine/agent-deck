@@ -132,42 +132,58 @@ func snapshotWithQuotaReadingOff(_ snapshot: WidgetDesktopSnapshotV1) throws -> 
 }
 
 func snapshotWithPricedToday(_ snapshot: WidgetDesktopSnapshotV1, client: String) throws -> WidgetDesktopSnapshotV1 {
+	try editingScope(of: snapshot, client: client) { scope in
+		var quality = try XCTUnwrap(scope["quality"] as? [String: Any])
+		var qualityItems = try XCTUnwrap(quality["items"] as? [[String: Any]])
+		let aggregate = try XCTUnwrap(qualityItems.firstIndex {
+			($0["period"] as? String) == "today" && ($0["provider"] == nil || $0["provider"] is NSNull)
+		})
+		var tiers = try XCTUnwrap(qualityItems[aggregate]["tiers"] as? [[String: Any]])
+		let shares = ["determinable": "62.50", "inferred": "25.00", "unattributed": "12.50"]
+		let costs = ["determinable": "1.250000000", "inferred": "0.500000000", "unattributed": "0.250000000"]
+		for position in tiers.indices {
+			let name = try XCTUnwrap(tiers[position]["quality"] as? String)
+			tiers[position]["share"] = try XCTUnwrap(shares[name])
+			var value = try XCTUnwrap(tiers[position]["value"] as? [String: Any])
+			value["provider_cost"] = try XCTUnwrap(costs[name])
+			value["cost_incomplete"] = false
+			tiers[position]["value"] = value
+		}
+		qualityItems[aggregate]["tiers"] = tiers
+		quality["items"] = qualityItems
+		scope["quality"] = quality
+		try setTodayPricing(in: &scope, coverage: "100.00", unpriced: [])
+	}
+}
+
+func snapshotWithUnpricedToday(_ snapshot: WidgetDesktopSnapshotV1, client: String) throws -> WidgetDesktopSnapshotV1 {
+	try editingScope(of: snapshot, client: client) { scope in
+		try setTodayPricing(in: &scope, coverage: "0.00", unpriced: ["claude/claude-sonnet-5", "codex/gpt-5"])
+	}
+}
+
+private func setTodayPricing(in scope: inout [String: Any], coverage: String, unpriced: [String]) throws {
+	var pricing = try XCTUnwrap(scope["pricing"] as? [String: Any])
+	var items = try XCTUnwrap(pricing["items"] as? [[String: Any]])
+	let today = try XCTUnwrap(items.firstIndex { ($0["period"] as? String) == "today" })
+	let events = try XCTUnwrap(items[today]["priced_events"] as? Int) + XCTUnwrap(items[today]["unpriced_events"] as? Int)
+	items[today]["priced_events"] = unpriced.isEmpty ? events : 0
+	items[today]["unpriced_events"] = unpriced.isEmpty ? 0 : events
+	items[today]["coverage"] = coverage
+	items[today]["unpriced_identifiers"] = unpriced
+	pricing["items"] = items
+	scope["pricing"] = pricing
+}
+
+private func editingScope(
+	of snapshot: WidgetDesktopSnapshotV1, client: String, _ edit: (inout [String: Any]) throws -> Void
+) throws -> WidgetDesktopSnapshotV1 {
 	var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any])
 	var usage = try XCTUnwrap(object["usage"] as? [String: Any])
 	var presentation = try XCTUnwrap(usage["presentation"] as? [String: Any])
 	var scopes = try XCTUnwrap(presentation["scopes"] as? [[String: Any]])
 	let index = try XCTUnwrap(scopes.firstIndex { ($0["client"] as? String) == client })
-
-	var quality = try XCTUnwrap(scopes[index]["quality"] as? [String: Any])
-	var qualityItems = try XCTUnwrap(quality["items"] as? [[String: Any]])
-	let aggregate = try XCTUnwrap(qualityItems.firstIndex {
-		($0["period"] as? String) == "today" && ($0["provider"] == nil || $0["provider"] is NSNull)
-	})
-	var tiers = try XCTUnwrap(qualityItems[aggregate]["tiers"] as? [[String: Any]])
-	let shares = ["determinable": "62.50", "inferred": "25.00", "unattributed": "12.50"]
-	let costs = ["determinable": "1.250000000", "inferred": "0.500000000", "unattributed": "0.250000000"]
-	for position in tiers.indices {
-		let name = try XCTUnwrap(tiers[position]["quality"] as? String)
-		tiers[position]["share"] = try XCTUnwrap(shares[name])
-		var value = try XCTUnwrap(tiers[position]["value"] as? [String: Any])
-		value["provider_cost"] = try XCTUnwrap(costs[name])
-		value["cost_incomplete"] = false
-		tiers[position]["value"] = value
-	}
-	qualityItems[aggregate]["tiers"] = tiers
-	quality["items"] = qualityItems
-	scopes[index]["quality"] = quality
-
-	var pricing = try XCTUnwrap(scopes[index]["pricing"] as? [String: Any])
-	var pricingItems = try XCTUnwrap(pricing["items"] as? [[String: Any]])
-	let today = try XCTUnwrap(pricingItems.firstIndex { ($0["period"] as? String) == "today" })
-	pricingItems[today]["priced_events"] = pricingItems[today]["unpriced_events"]
-	pricingItems[today]["unpriced_events"] = 0
-	pricingItems[today]["coverage"] = "100.00"
-	pricingItems[today]["unpriced_identifiers"] = [String]()
-	pricing["items"] = pricingItems
-	scopes[index]["pricing"] = pricing
-
+	try edit(&scopes[index])
 	presentation["scopes"] = scopes
 	usage["presentation"] = presentation
 	object["usage"] = usage

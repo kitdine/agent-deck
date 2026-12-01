@@ -199,13 +199,14 @@ func (a *presentationAccumulator) add(event storedEvent, result Result, costs ..
 }
 
 type presentationPeriodAccumulator struct {
-	total  *presentationAccumulator
-	models map[string]*presentationAccumulator
-	tiers  map[string]*statsAccumulator
+	total     *presentationAccumulator
+	models    map[string]*presentationAccumulator
+	tiers     map[string]*statsAccumulator
+	providers map[string]*statsAccumulator
 }
 
 func newPresentationPeriodAccumulator() *presentationPeriodAccumulator {
-	return &presentationPeriodAccumulator{total: newPresentationAccumulator(), models: map[string]*presentationAccumulator{}, tiers: map[string]*statsAccumulator{}}
+	return &presentationPeriodAccumulator{total: newPresentationAccumulator(), models: map[string]*presentationAccumulator{}, tiers: map[string]*statsAccumulator{}, providers: map[string]*statsAccumulator{}}
 }
 
 type presentationScopeAccumulator struct {
@@ -327,7 +328,7 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 			if err = scope.daily[date].add(event, aggregated, baseCost, providerCost); err != nil {
 				return PresentationReport{}, err
 			}
-			scope.daily[date].stats.pricing.add(event.Client, requestedPrice)
+			scope.daily[date].stats.pricing.add(requestedPrice)
 			if !at.Before(today) {
 				if scope.hourly[at.Hour()] == nil {
 					scope.hourly[at.Hour()] = newPresentationAccumulator()
@@ -335,7 +336,7 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 				if err = scope.hourly[at.Hour()].add(event, aggregated, baseCost, providerCost); err != nil {
 					return PresentationReport{}, err
 				}
-				scope.hourly[at.Hour()].stats.pricing.add(event.Client, requestedPrice)
+				scope.hourly[at.Hour()].stats.pricing.add(requestedPrice)
 			}
 
 			if !todayOnly && !at.Before(periods[2].start) {
@@ -347,7 +348,7 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 					return PresentationReport{}, err
 				}
 				if scopeName == "all" {
-					scope.rhythm[key].stats.pricing.add(event.Client, requestedPrice)
+					scope.rhythm[key].stats.pricing.add(requestedPrice)
 				}
 			}
 
@@ -369,14 +370,21 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 					scope.unpriced[period.name][identifier] = struct{}{}
 				}
 				periodValue := scope.periods[period.name]
-				periodValue.total.stats.pricing.add(event.Client, requestedPrice)
+				periodValue.total.stats.pricing.add(requestedPrice)
 				tier := periodValue.tiers[requestedPrice.ExecutedTier]
 				if tier == nil {
 					tier = &statsAccumulator{}
 					periodValue.tiers[requestedPrice.ExecutedTier] = tier
 				}
 				tier.tokens += eventTokenTotal(event.Client, event.Tokens)
-				tier.pricing.add(event.Client, requestedPrice)
+				tier.pricing.add(requestedPrice)
+				provider := periodValue.providers[attribution.provider]
+				if provider == nil {
+					provider = &statsAccumulator{}
+					periodValue.providers[attribution.provider] = provider
+				}
+				provider.tokens += eventTokenTotal(event.Client, event.Tokens)
+				provider.pricing.add(requestedPrice)
 				if err = periodValue.total.add(event, aggregated, baseCost, providerCost); err != nil {
 					return PresentationReport{}, err
 				}
@@ -387,7 +395,7 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 				if err = periodValue.models[modelKey].add(event, aggregated, baseCost, providerCost); err != nil {
 					return PresentationReport{}, err
 				}
-				periodValue.models[modelKey].stats.pricing.add(event.Client, requestedPrice)
+				periodValue.models[modelKey].stats.pricing.add(requestedPrice)
 			}
 		}
 	}
@@ -434,7 +442,7 @@ func addPresentationQuality(scope *presentationScopeAccumulator, period string, 
 		if !attribution.spendEligible {
 			tier.stats.providerComplete = false
 		}
-		tier.stats.pricing.add(event.Client, requestedPrice)
+		tier.stats.pricing.add(requestedPrice)
 	}
 	return nil
 }
