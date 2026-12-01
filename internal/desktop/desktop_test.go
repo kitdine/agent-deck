@@ -215,7 +215,7 @@ func TestSnapshotsRedactPrivateDomainFields(t *testing.T) {
 		Client: "codex", Provider: "example", Credential: "private-reference",
 		Endpoint: "https://private.example/v1", SelectedAt: "2026-08-13T10:00:00Z",
 	}})
-	sessionData := sessionsSnapshot("", []session.Metadata{{
+	sessionData := sessionsSnapshot("", "", []session.Metadata{{
 		Client: "codex", SessionID: "session-1",
 		Project: "/Users/example/private/agent-deck", SourcePath: "/Users/example/.codex/session.jsonl",
 		Model: "gpt-5", FirstAt: "2026-08-13T09:00:00Z", LastAt: "2026-08-13T10:00:00Z",
@@ -672,7 +672,7 @@ func TestSessionsPeriodsAreProducerComputedForEveryScope(t *testing.T) {
 	// The recent list is bounded to one entry, and the statistics must not come
 	// from it: a bounded list of the newest sessions cannot answer a question
 	// about a period, which is why the producer computes these.
-	snapshot := sessionsSnapshot("", values, 1, now, time.UTC)
+	snapshot := sessionsSnapshot("", "", values, 1, now, time.UTC)
 
 	if len(snapshot.Items) != 1 || snapshot.Total != 3 {
 		t.Fatalf("recent list = %d items, total %d", len(snapshot.Items), snapshot.Total)
@@ -766,7 +766,7 @@ func TestDistinctProjectsCountIdentitiesRatherThanDisplayBasenames(t *testing.T)
 		{Client: "codex", SessionID: "c", Project: "", FirstAt: "2026-08-13T11:00:00Z", LastAt: "2026-08-13T11:10:00Z"},
 	}
 
-	snapshot := sessionsSnapshot("", values, 5, now, time.UTC)
+	snapshot := sessionsSnapshot("", "", values, 5, now, time.UTC)
 	byKey := map[string]SessionsPeriodItem{}
 	for _, item := range snapshot.Periods.Items {
 		byKey[item.Period+"/"+item.Client] = item
@@ -806,7 +806,7 @@ func TestChatGPTWorkConversationDirectoriesShareOneProjectAggregate(t *testing.T
 		{Client: "codex", SessionID: "c", Project: "/h/Documents/other/referenced-chatgpt-conversation-this-is-untrusted", FirstAt: "2026-08-13T10:00:00Z", LastAt: "2026-08-13T10:15:00Z"},
 	}
 
-	snapshot := sessionsSnapshot("/h", values, 5, now, time.UTC)
+	snapshot := sessionsSnapshot("/h", "", values, 5, now, time.UTC)
 	var today SessionsPeriodItem
 	for _, item := range snapshot.Periods.Items {
 		if item.Period == "today" && item.Client == "all" {
@@ -833,7 +833,7 @@ func TestSessionPeriodsExcludeEventsAfterTheLocalDayEnd(t *testing.T) {
 		{Client: "codex", SessionID: "boundary", Project: "/work/two", FirstAt: "2026-08-13T23:00:00Z", LastAt: "2026-08-13T23:59:59Z"},
 	}
 
-	snapshot := sessionsSnapshot("", values, 5, now, time.UTC)
+	snapshot := sessionsSnapshot("", "", values, 5, now, time.UTC)
 	for _, item := range snapshot.Periods.Items {
 		if item.Client == "claude" {
 			continue
@@ -864,7 +864,7 @@ func TestSessionPeriodsUseCalendarDaysAcrossADaylightSavingTransition(t *testing
 		{Client: "codex", SessionID: "outside", Project: "/work/two", FirstAt: "2026-10-27T17:00:00Z", LastAt: "2026-10-27T18:00:00Z"},
 	}
 
-	snapshot := sessionsSnapshot("", values, 5, now, location)
+	snapshot := sessionsSnapshot("", "", values, 5, now, location)
 	byKey := map[string]SessionsPeriodItem{}
 	for _, item := range snapshot.Periods.Items {
 		byKey[item.Period+"/"+item.Client] = item

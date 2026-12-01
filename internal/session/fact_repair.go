@@ -175,7 +175,7 @@ WHERE (m.record_facts&1=0 OR m.record_facts&?<>0 OR `+legacyTailSQL+`) AND subst
 		}
 		item.storedFacts &^= FactTitlesDropped
 		if tailAt(source.cursor, source.tailHash) == "" {
-			item.storedFacts &= FactBackground
+			item.storedFacts &= FactBackground | FactProjectWorktree
 		}
 		// Only a session without any response can be local commands alone.
 		if item.Client == "claude" && model != "" && model != "<synthetic>" {
@@ -578,9 +578,14 @@ ON CONFLICT(source_path) DO UPDATE SET identity=excluded.identity,offset=exclude
 			continue
 		}
 		for _, item := range source.rows {
-			if _, err := tx.ExecContext(ctx, `UPDATE session_metadata SET previous_first_at=?,first_at=?,record_facts=?,project=CASE WHEN ?='' THEN project ELSE ? END,parent_id=CASE WHEN ?='' THEN parent_id ELSE ? END,custom_title=CASE WHEN ?='' THEN custom_title ELSE ? END,ai_title=CASE WHEN ?='' THEN ai_title ELSE ? END
+			if _, err := tx.ExecContext(ctx, `UPDATE session_metadata SET previous_first_at=?,first_at=?,
+record_facts=? & CASE WHEN ? IN ('',project) THEN -1 ELSE ~? END,
+project_root=CASE WHEN ? IN ('',project) THEN project_root ELSE '' END,
+project=CASE WHEN ?='' THEN project ELSE ? END,parent_id=CASE WHEN ?='' THEN parent_id ELSE ? END,
+custom_title=CASE WHEN ?='' THEN custom_title ELSE ? END,ai_title=CASE WHEN ?='' THEN ai_title ELSE ? END
 WHERE source_path=? AND client=? AND session_id=? AND (? OR record_facts&1=0 OR record_facts&?<>0) AND EXISTS(SELECT 1 FROM session_sources s WHERE s.source_path=session_metadata.source_path AND s.identity=? AND s.cursor=? AND s.prefix_hash=? AND s.tail_hash=?)`,
-				correctedAliases(item.aliases, item.FirstAt, item.partialFacts.FirstAt), item.partialFacts.FirstAt, int64(item.Facts), item.Project, item.Project, item.ParentID, item.ParentID, item.CustomTitle, item.CustomTitle, item.AITitle, item.AITitle,
+				correctedAliases(item.aliases, item.FirstAt, item.partialFacts.FirstAt), item.partialFacts.FirstAt, int64(item.Facts), item.Project, int64(FactProjectWorktree),
+				item.Project, item.Project, item.Project, item.ParentID, item.ParentID, item.CustomTitle, item.CustomTitle, item.AITitle, item.AITitle,
 				item.SourcePath, item.Client, item.SessionID, legacy, int64(FactTitlesDropped), source.identity, source.cursor, source.prefixHash, source.tailHash); err != nil {
 				return err
 			}

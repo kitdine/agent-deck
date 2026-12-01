@@ -242,13 +242,13 @@ func Reconcile(ctx context.Context, core, sessions *store.Store, options Reconci
 	if sessions.ReadOnly() || !slices.ContainsFunc(sources, func(source store.SessionOriginSource) bool { return session.IsTelemetrySource(source.Identity) }) {
 		return summary, nil
 	}
-	return summary, markBackgroundSessions(ctx, core, sessions, options.Home)
+	return summary, markBackgroundSessions(ctx, core, sessions, options.Home, config.ClaudeMem.DataDir)
 }
 
 // markBackgroundSessions records on telemetry-only rows whether they are
 // Auxiliary, so that every reader of the index names their project alike.
-func markBackgroundSessions(ctx context.Context, core, sessions *store.Store, home string) error {
-	snapshot, err := Reader{Core: core, Sessions: sessions, Home: home}.read(ctx, Selection{Scope: ScopeAll})
+func markBackgroundSessions(ctx context.Context, core, sessions *store.Store, home, observerDir string) error {
+	snapshot, err := Reader{Core: core, Sessions: sessions, Home: home}.read(ctx, Selection{Scope: ScopeAll}, observerDir)
 	if err != nil {
 		return err
 	}

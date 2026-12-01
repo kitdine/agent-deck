@@ -203,8 +203,9 @@ func (r Reader) Select(ctx context.Context, selection Selection, attach func(con
 			return store.VerifyServingGeneration(ctx, r.StateRoot)
 		}
 	}
+	observerDir := ObserverDataDir(r.StateRoot)
 	for attempt := 0; attempt <= MaxSelectionRetries; attempt++ {
-		snapshot, err := r.read(ctx, selection)
+		snapshot, err := r.read(ctx, selection, observerDir)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -241,10 +242,10 @@ func (r Reader) SelectAbsentCore(ctx context.Context, selection Selection) (Snap
 		return Snapshot{}, fmt.Errorf("%w: %v", ErrSessionsUnavailable, err)
 	}
 	snapshot := Snapshot{Selection: selection, Vector: Vector{SessionEpoch: index.Epoch, SessionRevision: index.Revision}}
-	return assemble(snapshot, index, store.OriginSelectionState{}, r.Home), nil
+	return assemble(snapshot, index, store.OriginSelectionState{}, r.Home, ObserverDataDir(r.StateRoot)), nil
 }
 
-func (r Reader) read(ctx context.Context, selection Selection) (Snapshot, error) {
+func (r Reader) read(ctx context.Context, selection Selection, observerDir string) (Snapshot, error) {
 	index, err := session.ReadIndexSnapshot(ctx, r.Sessions.DB, selection.Query)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("%w: %v", ErrSessionsUnavailable, err)
@@ -254,14 +255,14 @@ func (r Reader) read(ctx context.Context, selection Selection) (Snapshot, error)
 		return Snapshot{}, fmt.Errorf("%w: %v", ErrClassificationUnavailable, err)
 	}
 	snapshot := Snapshot{Selection: selection, Vector: Vector{CoreEpoch: state.Epoch, UsageRevision: state.Revision, SessionEpoch: index.Epoch, SessionRevision: index.Revision}}
-	return assemble(snapshot, index, state, r.Home), nil
+	return assemble(snapshot, index, state, r.Home, observerDir), nil
 }
 
 type sessionKey struct{ client, sessionID string }
 
 // assemble applies canonical identity (already resolved by the index read),
 // then classification, then client, time and scope, and only then counts.
-func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.OriginSelectionState, home string) Snapshot {
+func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.OriginSelectionState, home, observerDir string) Snapshot {
 	selection := snapshot.Selection
 	origins := make(map[sessionKey]store.SessionOrigin, len(state.Origins))
 	for _, item := range state.Origins {
@@ -285,7 +286,7 @@ func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.Origin
 		classes[i] = classify(indexed, origin, override, state.SchemaVersion == 34)
 		index.Sessions[i].SetBackground(classes[i].Effective == ClassAuxiliary)
 	}
-	index.ResolveProjects(home)
+	index.ResolveProjects(home, observerDir)
 	selected := map[sessionKey]bool{}
 	snapshot.Sessions = []SelectedSession{}
 	snapshot.CoverageGaps = map[string]int{}

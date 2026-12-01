@@ -984,7 +984,7 @@ func applySourceUpdate(ctx context.Context, executor sessionExecutor, update sou
 		// A legacy writer may have left complete bits on metadata it changed.
 		// Keep those facts eligible for bounded repair when this append upgrades the anchor.
 		if _, err := executor.ExecContext(ctx, `UPDATE session_metadata SET record_facts=record_facts&? WHERE source_path=?`,
-			int64(FactTitlesDropped), update.path); err != nil {
+			int64(FactTitlesDropped|FactProjectWorktree), update.path); err != nil {
 			return 0, err
 		}
 	}
@@ -1813,7 +1813,21 @@ func insertResult(ctx context.Context, executor sessionExecutor, r Result) error
 	if err := insertDocuments(ctx, executor, r.SourcePath, r.Documents); err != nil {
 		return err
 	}
-	_, err := executor.ExecContext(ctx, "INSERT INTO session_metadata(source_path,client,session_id,project,model,parser_version,first_at,last_at,record_facts,parent_id,custom_title,ai_title) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_path,client,session_id) DO UPDATE SET project_root=CASE WHEN excluded.project IN ('',session_metadata.project) THEN session_metadata.project_root ELSE '' END,project=CASE WHEN excluded.project='' THEN session_metadata.project ELSE excluded.project END,model=CASE WHEN excluded.model='' THEN session_metadata.model ELSE excluded.model END,parser_version=excluded.parser_version,first_at=CASE WHEN session_metadata.first_at='' OR (excluded.first_at<>'' AND excluded.first_at<session_metadata.first_at) THEN excluded.first_at ELSE session_metadata.first_at END,last_at=CASE WHEN excluded.last_at>session_metadata.last_at THEN excluded.last_at ELSE session_metadata.last_at END,record_facts=session_metadata.record_facts|(excluded.record_facts&~1),parent_id=CASE WHEN session_metadata.parent_id='' THEN excluded.parent_id ELSE session_metadata.parent_id END,custom_title=CASE WHEN excluded.custom_title='' THEN session_metadata.custom_title ELSE excluded.custom_title END,ai_title=CASE WHEN excluded.ai_title='' THEN session_metadata.ai_title ELSE excluded.ai_title END", r.SourcePath, r.Client, r.SessionID, r.Project, r.Model, ParserVersion, r.FirstAt, r.LastAt, int64(r.facts|FactsComplete), r.parentID, r.customTitle, r.aiTitle)
+	_, err := executor.ExecContext(ctx, `INSERT INTO session_metadata(source_path,client,session_id,project,model,parser_version,first_at,last_at,record_facts,parent_id,custom_title,ai_title)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_path,client,session_id) DO UPDATE SET
+project_root=CASE WHEN excluded.project IN ('',session_metadata.project) THEN session_metadata.project_root ELSE '' END,
+project=CASE WHEN excluded.project='' THEN session_metadata.project ELSE excluded.project END,
+model=CASE WHEN excluded.model='' THEN session_metadata.model ELSE excluded.model END,
+parser_version=excluded.parser_version,
+first_at=CASE WHEN session_metadata.first_at='' OR (excluded.first_at<>'' AND excluded.first_at<session_metadata.first_at) THEN excluded.first_at ELSE session_metadata.first_at END,
+last_at=CASE WHEN excluded.last_at>session_metadata.last_at THEN excluded.last_at ELSE session_metadata.last_at END,
+record_facts=(session_metadata.record_facts|(excluded.record_facts&~1)) &
+	CASE WHEN excluded.project IN ('',session_metadata.project) THEN -1 ELSE ~? END,
+parent_id=CASE WHEN session_metadata.parent_id='' THEN excluded.parent_id ELSE session_metadata.parent_id END,
+custom_title=CASE WHEN excluded.custom_title='' THEN session_metadata.custom_title ELSE excluded.custom_title END,
+ai_title=CASE WHEN excluded.ai_title='' THEN session_metadata.ai_title ELSE excluded.ai_title END`,
+		r.SourcePath, r.Client, r.SessionID, r.Project, r.Model, ParserVersion, r.FirstAt, r.LastAt,
+		int64(r.facts|FactsComplete), r.parentID, r.customTitle, r.aiTitle, int64(FactProjectWorktree))
 	return err
 }
 

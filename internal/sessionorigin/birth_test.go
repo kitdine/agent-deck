@@ -210,7 +210,7 @@ func TestTelemetryOnlySessionsAreNamedAfterTheirClass(t *testing.T) {
 	for i := range listed {
 		whole = append(whole, &listed[i])
 	}
-	session.ResolveProjects("", whole)
+	session.ResolveProjects("", "", whole)
 	selected := label()
 	for _, item := range listed {
 		if got := selected[item.Client+"/"+item.SessionID]; got != item.ProjectLabel {

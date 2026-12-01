@@ -387,7 +387,7 @@ func sessionClientColor(client string) string {
 // sessionProjectLabel is the label ResolveProjects set.
 func sessionProjectLabel(value session.Metadata) string {
 	if value.ProjectLabel == "" {
-		session.ResolveProjects("", []*session.Metadata{&value})
+		session.ResolveProjects("", "", []*session.Metadata{&value})
 	}
 	return sessionViewerKnown(value.ProjectLabel)
 }

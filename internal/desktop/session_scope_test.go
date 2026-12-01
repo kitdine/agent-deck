@@ -687,3 +687,67 @@ func TestScopeDurationUsesCalendarStartsAcrossBothDSTTransitions(t *testing.T) {
 		})
 	}
 }
+
+func TestConfiguredObserverProjectsReachBothDesktopSessionViews(t *testing.T) {
+	ctx, root := context.Background(), t.TempDir()
+	s := scopeService(t, root)
+	repo := filepath.Join(s.Home, "repository")
+	dataDir := filepath.Join(repo, "instrumentation")
+	custom := filepath.Join(dataDir, "observer-sessions")
+	seedSessions(t, root, []sessionSeed{
+		{client: "claude", id: "custom", project: custom, first: "2026-08-13T07:01:00Z", last: "2026-08-13T07:02:00Z"},
+		{client: "claude", id: "standard", project: filepath.Join(s.Home, ".claude-mem", "observer-sessions"), first: "2026-08-13T07:01:00Z", last: "2026-08-13T07:03:00Z"},
+	})
+	seedOrigins(t, root, nil)
+	index, err := store.OpenSessions(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	if _, err := index.DB.Exec("UPDATE session_metadata SET project_root=? WHERE session_id='custom'", repo); err != nil {
+		t.Fatal(err)
+	}
+	if err := sessionorigin.SaveSourceConfig(root, sessionorigin.SourceConfig{
+		ClaudeMem: sessionorigin.AdapterConfig{DataDir: dataDir, Disabled: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revision := func() int64 {
+		t.Helper()
+		var value int64
+		if err := index.DB.QueryRow("SELECT revision FROM serving_generation").Scan(&value); err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	before := revision()
+	assertGroups := func(customLabel string, projects int) {
+		t.Helper()
+		var legacy Result
+		s.loadSessions(ctx, 5, fixtureNow, &legacy)
+		scope := readScope(t, s, "all", "all", "today", 5)
+		if scope.Counts == nil || scope.Counts.Projects != projects || len(scope.Projects) != projects ||
+			len(scope.Recent) != 2 || len(legacy.Snapshot.Sessions.Items) != 2 {
+			t.Fatalf("legacy=%+v scope=%+v", legacy.Snapshot.Sessions, scope)
+		}
+		want := map[string]string{"custom": customLabel, "standard": session.LabelClaudeMem}
+		for _, row := range legacy.Snapshot.Sessions.Items {
+			if row.Project != want[row.SessionID] {
+				t.Fatalf("legacy row %s: %q want %q", row.SessionID, row.Project, want[row.SessionID])
+			}
+		}
+		for _, row := range scope.Recent {
+			if row.Project != want[row.SessionID] {
+				t.Fatalf("scope row %s: %q want %q", row.SessionID, row.Project, want[row.SessionID])
+			}
+		}
+	}
+	assertGroups(session.LabelClaudeMem, 1)
+	if err := os.WriteFile(filepath.Join(sessionorigin.SourceConfigDir(root), "sources.json"), []byte("invalid"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertGroups("repository", 2)
+	if after := revision(); after != before {
+		t.Fatalf("the desktop read advanced the index: %d -> %d", before, after)
+	}
+}

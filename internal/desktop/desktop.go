@@ -16,6 +16,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/provider"
 	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/session"
+	"github.com/kitdine/agent-deck/internal/sessionorigin"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/usage"
 )
@@ -668,17 +669,17 @@ func (s Service) loadSessions(ctx context.Context, limit int, now time.Time, res
 		result.warn("sessions_unavailable")
 		return
 	}
-	snapshot := sessionsSnapshot(s.Home, values, limit, now, s.location())
+	snapshot := sessionsSnapshot(s.Home, sessionorigin.ObserverDataDir(s.StateRoot), values, limit, now, s.location())
 	snapshot.WorkSignals = result.Snapshot.Sessions.WorkSignals
 	result.Snapshot.Sessions = snapshot
 }
 
-func sessionsSnapshot(home string, values []session.Metadata, limit int, now time.Time, location *time.Location) SessionsSnapshot {
+func sessionsSnapshot(home, observerDir string, values []session.Metadata, limit int, now time.Time, location *time.Location) SessionsSnapshot {
 	whole := make([]*session.Metadata, 0, len(values))
 	for i := range values {
 		whole = append(whole, &values[i])
 	}
-	session.ResolveProjects(home, whole)
+	session.ResolveProjects(home, observerDir, whole)
 	items := make([]RecentSession, 0, min(limit, len(values)))
 	for _, value := range values[:min(limit, len(values))] {
 		items = append(items, RecentSession{

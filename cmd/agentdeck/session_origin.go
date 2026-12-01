@@ -271,12 +271,12 @@ func newSessionListItem(value session.Metadata, origin *sessionorigin.Origin) se
 }
 
 // resolveSessionProjects groups an index read outside a selection.
-func resolveSessionProjects(values []session.Metadata) {
+func resolveSessionProjects(stateRoot string, values []session.Metadata) {
 	whole := make([]*session.Metadata, 0, len(values))
 	for i := range values {
 		whole = append(whole, &values[i])
 	}
-	session.ResolveProjects(projectHome(), whole)
+	session.ResolveProjects(projectHome(), sessionorigin.ObserverDataDir(stateRoot), whole)
 }
 
 // projectHome locates the directories grouping knows by name; without a home
@@ -1588,7 +1588,7 @@ func scopedSessionList(ctx context.Context, opts *commandOptions, sessions *stor
 	if listErr != nil {
 		return nil, false, listErr
 	}
-	resolveSessionProjects(all)
+	resolveSessionProjects(stateRoot, all)
 	items := make([]sessionListItem, 0, len(all))
 	for _, item := range all {
 		if client == "" || item.Client == client {

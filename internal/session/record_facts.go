@@ -25,6 +25,8 @@ const (
 	FactBackground
 	// FactTitlesDropped asks for a row's titles to be read again.
 	FactTitlesDropped
+	// FactProjectWorktree marks a resolved project root from a gitdir pointer.
+	FactProjectWorktree
 )
 
 // LocalCommandsOnly reports a fully read copy that holds local commands and

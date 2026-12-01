@@ -150,7 +150,7 @@ func DropLocalFacts(ctx context.Context, db *sql.DB) error {
 	}
 	statements := []string{
 		`UPDATE session_metadata SET record_facts=record_facts|` + strconv.Itoa(int(FactTitlesDropped)) + ` WHERE client='claude' AND (custom_title<>'' OR ai_title<>'')`,
-		`UPDATE session_metadata SET custom_title='',ai_title='',project_root='' WHERE custom_title<>'' OR ai_title<>'' OR project_root<>''`,
+		`UPDATE session_metadata SET custom_title='',ai_title='',project_root='',record_facts=record_facts&~` + strconv.Itoa(int(FactProjectWorktree)) + ` WHERE custom_title<>'' OR ai_title<>'' OR project_root<>'' OR record_facts&` + strconv.Itoa(int(FactProjectWorktree)) + `<>0`,
 	}
 	if tables != 0 {
 		statements = append(statements, `DELETE FROM session_fact_progress`)

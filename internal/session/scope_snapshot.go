@@ -138,10 +138,10 @@ func searchDocuments(ctx context.Context, q documentQueryer, query string) ([]Do
 }
 
 // ResolveProjects sets the project of every session in the snapshot.
-func (s IndexSnapshot) ResolveProjects(home string) {
+func (s IndexSnapshot) ResolveProjects(home, observerDir string) {
 	values := make([]*Metadata, 0, len(s.Sessions))
 	for i := range s.Sessions {
 		values = append(values, &s.Sessions[i].Metadata)
 	}
-	ResolveProjects(home, values)
+	ResolveProjects(home, observerDir, values)
 }

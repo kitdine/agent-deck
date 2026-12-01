@@ -2074,24 +2074,41 @@ Project grouping is one function (`session.ProjectGroup`) used by the counts,
 the CLI list and show, the desktop rows, and the Widget summary. The first
 matching rule wins:
 
-1. Every `<home>/Documents/Codex/<YYYY-MM-DD>/<name>` directory, and any
+1. A claude-mem observer directory is `claude-mem`, including the configured
+   data directory's observer sessions and their Claude log-directory forms.
+   Reads use the same local source configuration as classification. If that
+   configuration is unreadable, the standard observer directories still match.
+2. Every `<home>/Documents/Codex/<YYYY-MM-DD>/<name>` directory, and any
    directory below one, is `ChatGPT Work`. So is a directory below
    `<home>/Documents` whose own last component starts with
    `referenced-chatgpt-conversation-`. The same names anywhere else are
    ordinary directories.
-2. A worktree belongs to its main repository, and a repository subdirectory to
-   the repository root. Known layouts are `.worktrees`, `.claude/worktrees`,
-   `.t3/worktrees/<repository>/<name>`, and `.codex/worktrees/<name>/<repository>`.
-   A `.git` file found during indexing also names the main repository, and the
-   result is stored in `session_metadata.project_root`, which outlives the
-   directory. A session is grouped by its path alone, and nothing is read, when
-   its directory lies in a privacy-protected home folder (Desktop, Documents,
-   Downloads, Library, Movies, Music, Pictures, compared without case), on
-   another volume or a system path (`/Volumes`, `/Network`, `/System`, `/.vol`
-   and every other mount point), or behind a symbolic link. macOS's own `/tmp`,
-   `/var` and `/etc` links are resolved by name first. An arbitrary symbolic
-   link and its physical target can appear as separate projects.
-3. A claude-mem observer directory is `claude-mem`.
+3. A worktree belongs to its main repository, and a repository subdirectory to
+   the nearest repository root. Known layouts are `.worktrees`,
+   `.claude/worktrees`, `.t3/worktrees/<repository>/<name>`, and
+   `.codex/worktrees/<name>/<repository>`. While indexing, directory probes
+   stop at the home directory, protected paths, named worktree containers,
+   and the applicable temporary or volume boundary. The home directory's own
+   `.git` is never opened. The walk continues past absent, dangling or malformed
+   markers. Permission and transient I/O errors stop that lookup and preserve
+   any stored root. A valid worktree gitdir file names the main repository
+   without opening the target. A submodule gitdir file keeps the submodule
+   root. The discovered root is stored in `session_metadata.project_root` and
+   outlives the directory. A working-directory change clears its local root
+   and fixed-worktree evidence. Later scans retain an inherited root unless
+   they find a closer repository root or confirm a worktree pointer whose
+   marker is at or inside the stored root. Direct roots and confirmed
+   worktree pointers stay fixed.
+   Indexed fallback to an observed ancestor respects any closer discovered
+   repository boundary. A path without an observed ancestor fallback keeps
+   its existing path label.
+   Working directories that are missing, reached through symbolic links, in
+   privacy-protected folders (Desktop, Documents, Downloads, Library, Movies,
+   Music, Pictures, compared without case), or on a guarded system path or
+   other volume are grouped without probing their repository markers.
+   macOS's own `/tmp`, `/var` and `/etc` links are resolved by name first.
+   An arbitrary symbolic link and its physical target can appear as separate
+   projects.
 4. A Codex session known only from telemetry, without a directory, is
    `Codex background` while it is classified Auxiliary, and `Codex chats`
    otherwise.

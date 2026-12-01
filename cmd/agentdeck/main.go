@@ -3018,7 +3018,11 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 			}
 			return nil, err
 		}
-		resolveSessionProjects(items)
+		stateRoot, err := opts.stateRoot()
+		if err != nil {
+			return nil, err
+		}
+		resolveSessionProjects(stateRoot, items)
 		for _, item := range items {
 			if item.Client == metadata.Client && item.SessionID == metadata.SessionID {
 				metadata = item

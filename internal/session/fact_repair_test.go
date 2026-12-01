@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -326,12 +327,17 @@ func TestProjectsBehindAliasesAreNotProbed(t *testing.T) {
 	}
 	mounts := []string{filepath.Join(home, "Mount")}
 	plant(filepath.Join(home, "mount", "repo"))
+	directories := projectDirectoryCheck(func() bool { return true }, os.Lstat)
 	probe := func(project string) string {
-		local, ok := readableProject(home, project, mounts)
+		local, ok := readableProject(home, project, mounts, directories)
 		if !ok {
 			return ""
 		}
-		return repositoryRoot(project, local)
+		root, err := repositoryRoot(project, local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return root
 	}
 	for _, project := range []string{
 		guarded, link(guarded, "alias"), filepath.Join(link(filepath.Join(home, "Downloads"), "dl"), "repo"),
@@ -342,7 +348,7 @@ func TestProjectsBehindAliasesAreNotProbed(t *testing.T) {
 		if root := probe(project); root != "" {
 			t.Errorf("%s was read as %q", project, root)
 		}
-		if _, ok := readableProject(home, project, mounts); ok && project != file {
+		if _, ok := readableProject(home, project, mounts, directories); ok && project != file {
 			t.Errorf("%s may be read", project)
 		}
 	}
@@ -946,5 +952,84 @@ func TestReadFailureRestartsFactRepairFromTheSameGeneration(t *testing.T) {
 	}
 	if first, facts, _ := rowFacts(t, db, "s"); first != "2026-11-20T08:00:00Z" || facts&FactsComplete == 0 {
 		t.Fatalf("retry lost the first observed time: first=%q facts=%b", first, facts)
+	}
+}
+
+func TestFactRepairClearsAnOldProjectRootAfterADeferredCWD(t *testing.T) {
+	for _, fixed := range []bool{false, true} {
+		name := "inherited"
+		if fixed {
+			name = "explicit worktree"
+		}
+		t.Run(name, func(t *testing.T) {
+			repairLimits(t, 64<<10, 8<<20, -time.Second)
+			ctx, home := context.Background(), t.TempDir()
+			codex := filepath.Join(home, ".codex")
+			rollouts := filepath.Join(codex, "sessions", "2026", "11", "20")
+			app := filepath.Join(home, "src", "app")
+			oldRoot := codex
+			if fixed {
+				oldRoot = filepath.Join(home, "old")
+				writeProjectGitdir(t, codex, oldRoot)
+			} else {
+				makeProjectDirectories(t, filepath.Join(codex, ".git"))
+			}
+			makeProjectDirectories(t, filepath.Join(app, ".git"))
+			writeProjectSource(t, filepath.Join(rollouts, "rollout-s.jsonl"),
+				`{"type":"session_meta","timestamp":"2026-11-20T08:00:00Z","payload":{"id":"s"}}`,
+				`{"type":"event_msg","payload":{"data":"`+strings.Repeat("x", 192<<10)+`"}}`,
+				fmt.Sprintf(`{"type":"turn_context","payload":{"cwd":%q}}`, app))
+			db := openProjectIndex(t)
+			if _, err := Scan(ctx, db.DB, home); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.DB.Exec("UPDATE session_metadata SET project=?,record_facts=0", rollouts); err != nil {
+				t.Fatal(err)
+			}
+			if !repairPass(t, db).Pending {
+				t.Fatal("fixture needs an unfinished first repair pass")
+			}
+			if err := CompleteIndex(ctx, db.DB, home); err != nil {
+				t.Fatal(err)
+			}
+			if root, facts := indexedProjectRoot(t, db, "s"); root != oldRoot || (facts&FactProjectWorktree != 0) != fixed {
+				t.Fatalf("pending pass did not index the legacy directory root: %q %b", root, facts)
+			}
+			for pass := 0; repairPass(t, db).Pending; pass++ {
+				if pass >= 10 {
+					t.Fatal("working directory repair did not converge")
+				}
+			}
+			if root, facts := indexedProjectRoot(t, db, "s"); root != "" || facts&FactProjectWorktree != 0 {
+				t.Fatalf("new cwd retained the old root or fixed bit: %q %b", root, facts)
+			}
+			if err := CompleteIndex(ctx, db.DB, home); err != nil {
+				t.Fatal(err)
+			}
+			if m, err := ShowMetadata(ctx, db.DB, "codex", "s"); err != nil || m.Project != app || m.projectRoot != app ||
+				labels(t, db, home)["s"] != "app" {
+				t.Fatalf("real project was not indexed after repair: %+v %v", m, err)
+			}
+		})
+	}
+}
+
+func TestLegacyFactRepairRetainsFixedBitForAnUnchangedCWD(t *testing.T) {
+	home, db := t.TempDir(), openProjectIndex(t)
+	main := filepath.Join(home, "main")
+	worktree := filepath.Join(home, "tree")
+	writeProjectGitdir(t, worktree, main)
+	indexProjectSessions(t, db, home, map[string]string{"s": worktree})
+	if root, facts := indexedProjectRoot(t, db, "s"); root != main || facts&FactProjectWorktree == 0 {
+		t.Fatalf("fixture did not record the pointer: %q %b", root, facts)
+	}
+	if _, err := db.DB.Exec("UPDATE session_sources SET tail_hash=''"); err != nil {
+		t.Fatal(err)
+	}
+	if result := repairPass(t, db); result.Pending || result.Empty() {
+		t.Fatalf("legacy facts did not finish: %+v", result)
+	}
+	if root, facts := indexedProjectRoot(t, db, "s"); root != main || facts&FactProjectWorktree == 0 || facts&FactsComplete == 0 {
+		t.Fatalf("unchanged project lost its fixed pointer during fact repair: %q %b", root, facts)
 	}
 }

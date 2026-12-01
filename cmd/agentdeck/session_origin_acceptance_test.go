@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/sessionorigin"
 	"github.com/kitdine/agent-deck/internal/sessionorigin/adapters/claudemem"
 	"github.com/kitdine/agent-deck/internal/sessionorigin/adapters/claudemem/claudememtest"
@@ -758,5 +759,89 @@ func TestIntegratedAcceptanceClassificationWritesAreBounded(t *testing.T) {
 	}
 	if enabled, disabled := second.usage-first.usage, fourth.usage-third.usage; enabled-disabled != 1 {
 		t.Fatalf("an unchanged pass advanced the serving revision by %v with the source enabled and %v with it disabled; the source may cost exactly one", enabled, disabled)
+	}
+}
+
+func TestConfiguredObserverProjectsReachSessionListAndShow(t *testing.T) {
+	ctx, home, state := context.Background(), t.TempDir(), t.TempDir()
+	getHome := userHomeDir
+	userHomeDir = func() (string, error) { return home, nil }
+	t.Cleanup(func() { userHomeDir = getHome })
+	repo := filepath.Join(home, "workspace")
+	dataDir := filepath.Join(repo, "instrumentation")
+	observer := filepath.Join(dataDir, "observer-sessions")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(observer, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []struct{ id, logDir, project string }{
+		{"custom-cwd", "-fixture", observer},
+		{"custom-log", session.EncodedProject(observer) + "--1442", ""},
+		{"default-cwd", "-fixture", filepath.Join(home, ".claude-mem", "observer-sessions")},
+	} {
+		writeCohortFile(t, filepath.Join(home, ".claude", "projects", entry.logDir, entry.id+".jsonl"),
+			fmt.Sprintf(`{"type":"user","sessionId":%q,"timestamp":"2026-11-20T08:00:00Z","cwd":%q,"message":{"content":"fixture"}}`+"\n", entry.id, entry.project))
+	}
+	index, err := store.OpenSessions(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Scan(ctx, index.DB, home); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.CompleteIndex(ctx, index.DB, home); err != nil {
+		t.Fatal(err)
+	}
+	if err := sessionorigin.SaveSourceConfig(state, sessionorigin.SourceConfig{
+		ClaudeMem: sessionorigin.AdapterConfig{DataDir: dataDir, Disabled: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revision := func() int64 {
+		t.Helper()
+		var got int64
+		if err := index.DB.QueryRow("SELECT revision FROM serving_generation").Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	before := revision()
+	t.Cleanup(func() { _ = index.Close() })
+	list := func() map[string]string {
+		t.Helper()
+		out := runOriginCLI(t, state, "--format", "json", "session", "list", "--session-scope", "all")
+		if out.exit != 0 {
+			t.Fatalf("session list: %s %s", out.stderr, out.stdout)
+		}
+		items := decodeOriginJSON(t, out.stdout)["data"].([]any)
+		found := map[string]string{}
+		for _, row := range items {
+			record := row.(map[string]any)
+			found[record["session_id"].(string)] = record["project_label"].(string)
+		}
+		return found
+	}
+	for _, id := range []string{"custom-cwd", "custom-log", "default-cwd"} {
+		out := runOriginCLI(t, state, "--format", "json", "session", "show", id, "--client", "claude")
+		if out.exit != 0 {
+			t.Fatalf("session show: %s %s", out.stderr, out.stdout)
+		}
+		if label := decodeOriginJSON(t, out.stdout)["data"].(map[string]any)["project_label"]; label != session.LabelClaudeMem {
+			t.Fatalf("show %s project=%v", id, label)
+		}
+	}
+	if got := list(); !reflect.DeepEqual(got, map[string]string{
+		"custom-cwd": session.LabelClaudeMem, "custom-log": session.LabelClaudeMem, "default-cwd": session.LabelClaudeMem,
+	}) {
+		t.Fatalf("list configured groups=%v", got)
+	}
+	writeCohortFile(t, filepath.Join(sessionorigin.SourceConfigDir(state), "sources.json"), "invalid")
+	if got := list(); got["default-cwd"] != session.LabelClaudeMem || got["custom-cwd"] != "workspace" || got["custom-log"] == session.LabelClaudeMem {
+		t.Fatalf("list did not fall back to the standard observer path: %v", got)
+	}
+	if after := revision(); after != before {
+		t.Fatalf("read-only session commands advanced the index: %d -> %d", before, after)
 	}
 }

@@ -43,12 +43,12 @@ v0.8.0-rc.1 本机使用中发现。用户 2026-11-30 决定：分类开箱自�
 5. 读取快照时重新判断 `installation` 行。`launchservices` 有名称与说明，冲突、残留与读不全只在健康详情显示为正常行；正在扫描同样处理。`launchservices_unknown` 在 doctor 中改为 `ok`，冲突与残留仍是 `warning`。状态锁占用与锁归属不明照旧提示。
 6. 解码时 status 以 Go 为准，未知取值只使动作不可用。已知集合补齐 Go 的全部取值，由 `TestHealthVocabularyMatchesTheDesktopFixture` 从 Go 源码导出金标 `desktop/fixtures/v1/health-vocabulary.json`，Swift 测试逐个核对。补上凭据密钥与凭据解密的名称。没有分类动作的恢复命令（遥测、Hook 命令归属）在详情中显示。横幅数字等于详情里可见的非正常行数，不再用 `health.problems` 推算；单独列出的锁与扩展提示也在这个数内。详情先列未通过的检查，其余折叠为一行。
 7. `test-macos-app.sh` 与 `build-macos-app.sh` 结束时注销各自产物目录里的 App 与扩展的登记，失败不影响结果；只注销本轮构建成功产出的 App 与扩展，以及测试脚本独占的临时根；构建失败时不动旧产物，不碰其它轮次与配置，不跟随符号链接。build 与 test 共用工作树锁与产物根锁，脚本通过文件描述符持锁直到 EXIT 清理结束。INT、TERM 和 HUP 同样覆盖清理，后到的轮次立即退出。这不改变 [lsregister-bundle-id-collision](../../fixes/lsregister-bundle-id-collision.md) 中分发测试用隔离标识的决定。
-8. 项目归拢只有 `session.ProjectGroup` 一个函数，规则与顺序见 `cli-design.md` 的 Session Search；计数、列表、CLI、桌面与小组件同源；桌面、小组件、App Group 与遥测只含 label，本机 CLI JSON 的历史字段 `project`、`source_path` 不变，备份剥离本轮新增的解析路径。索引增加 `project_root`、`parent_id`、`custom_title`、`ai_title` 四列，由首次分类的补全写入，不触发全量重扫，不访问网络，不探测已删除的目录。
+8. 项目归拢只有 `session.ProjectGroup` 一个函数，规则与顺序见 `cli-design.md` 的 Session Search；计数、列表、CLI、桌面与小组件同源；桌面、小组件、App Group 与遥测只含 label，本机 CLI JSON 的历史字段 `project`、`source_path` 不变，备份剥离本轮新增的解析路径。索引增加 `project_root`、`parent_id`、`custom_title`、`ai_title` 四列，由首次分类的补全写入，不触发全量重扫，不访问网络，不探测已删除的目录。 扫描自工作目录向上找最近仓库根，路径保护和命名 worktree 容器限制上探范围。多个同目录会话共享最近已记录根。工作目录变化时清除旧根和固定位。后续扫描仅用更近祖先或位于已存根处及其内侧的 worktree 标记刷新继承根；目录自身的根和已确认的 worktree 指向固定。祖先回退遵守更近的已知仓库边界。标记缺失、悬空或格式无效时继续上探，权限或临时读取错误在当级停止，保留已有记录。自定义 claude-mem 数据目录下的观察者会话和对应日志目录归入 claude-mem。
 9. 标题取 Codex `session_index.jsonl` 与 Claude 标题记录，只用于本机面板与 CLI，不进 App Group、备份与遥测。
 10. 桌面 session scope 增加可选 `projects[]` 与 `projects_more`，合计等于 `counts.sessions`；旧 wire 仍可解码。
 11. 有窗口的会话汇总只计算窗口内的跨度，归属仍由最后活动时间判断。范围和项目时长按毫秒计算，旧桌面字段在输出时转成整秒。缺失值只计会话数。时间戳、单会话跨度和无窗口汇总仍使用完整时间。
 
-残留：Documents、Desktop、Downloads 等受系统隐私保护的目录、其它卷以及符号链接后的目录不读 `.git`，其中的 worktree 按路径规则判断。自定义数据目录的 claude-mem 不参与归拢。恢复备份后，标题与仓库根由下一轮从找到的来源重新解析。
+残留：Documents、Desktop、Downloads 等受系统隐私保护的目录、其它卷以及符号链接后的目录不读 `.git`，其中的 worktree 按路径规则判断。没有有效标记或只找到更远祖先时保留已有根。恢复备份后，标题与仓库根由下一轮从找到的来源重新解析。
 
 ## 验证
 
@@ -60,6 +60,12 @@ v0.8.0-rc.1 本机使用中发现。用户 2026-11-30 决定：分类开箱自�
 - `testTheHealthNoticeCountsTheRowsShownAsNotPassed`、`testHealthDetailFoldsThePassedChecks`、`TestRegistrationAccountingAndSkippedPaths`、`scripts/test-unregister-macos-bundles.sh`（用记录器代替 `lsregister`）。
 - `testEveryHealthValueGoEmitsDecodesUnchanged`、`testAnInstalledCopyIsNotAProblem`、`testEveryHealthCheckGoEmitsHasANameInBothLanguages`、`testARecoveryCommandWithoutAClassifiedActionIsShown`。
 - `TestProjectGroupRules` 逐条覆盖归拢规则与反例；`TestCompleteIndexRecordsRepositories` 覆盖 `.git` 文件、子模块与受保护目录；`internal/session/projects_test.go` 其余用例覆盖目录继承、旧行修复与标题；`TestSessionScopeViewProjectsAddUpToTheCounts` 覆盖合计、顺序与上限。
+- `TestIndexedNestedRootsStayDistinctFromOuterRepositorySessions`、`TestAncestorSessionKeepsTwoDiscoveredChildRepositoriesSeparate` 和 `TestProjectGroupingPrefersCloserPersistedRootAcrossRows` 保护最近根和分组。
+- `TestCompleteIndexRefreshesInheritedRootsAfterRepositoryAppears`、`TestCompleteIndexDoesNotOverwriteFixedRowsDuringAnInheritedRefresh`、`TestProjectRootProbeStopsOnTransientMarkerErrors`、`TestProjectRootWalkStopsAtEveryKnownWorktreeLayout` 覆盖刷新、固定指向、读取错误与容器边界；`TestProjectRootProbesMemoizeAncestorsAndRespectBudget` 覆盖共用探测与预算。
+- `TestObserverProjectsRespectClientAndRepositoryBoundaries`、`TestConfiguredObserverProjectsReachSessionListAndShow` 和 `TestConfiguredObserverProjectsReachBothDesktopSessionViews` 覆盖观察者目录、自定义配置和不含 cwd 的日志目录。
+- `TestFactRepairClearsAnOldProjectRootAfterADeferredCWD`、`TestLegacyAppendKeepsFixedBitUntilTheCWDChanges`、`TestLegacyFactRepairRetainsFixedBitForAnUnchangedCWD` 和 `TestFoldedProjectCarriesOnlyItsDonorsWorktreeProvenance` 覆盖索引补全、追加与副本折叠中的仓库根和固定位。
+- `TestMissingProjectFallbackRespectsTheClosestKnownRepositoryBoundary` 守住删除目录回退；`TestSameInheritedRootCanBecomeAFixedWorktreePointer`、`TestLegacyExternalWorktreeRootIsNotReprobed`、`TestRepositoryMarkerUnderAFileIsAnAbsentCandidate` 覆盖同根补位、既有显式根和 ENOTDIR。 `TestCompleteIndexConvergesAfterRepositoryLayoutChanges` 和 `TestProjectRootProbeScaleSharesAncestorIO` 验证收敛及探测规模。
+- `TestFartherWorktreeMarkerKeepsTheCloserStoredRoot` 覆盖外层指向、内层标记恢复和同根位置的显式指向；`TestAppendWithoutCWDOrSeedKeepsFixedBit` 守住没有 cwd 的追加；`TestMissingProjectFallbackChoosesTheClosestOfTwoBoundaries` 验证多层已知仓库的回退。
 - `testSessionTitlesAndProjectsAreOptionalAndStayOutOfWidgetStorage`、`testProjectLabelsWithoutADirectoryAreLocalized`，以及备份内容断言。
 - `TestOverrideFollowsACorrectedStartTime`、`TestOverrideDoesNotMoveToReplacedContent` 覆盖各种更正与替换；`internal/session/fact_repair_test.go` 覆盖续读、超长记录、代际变化、解码失败与备份后的重新解析；`TestProjectsBehindAliasesAreNotProbed` 覆盖别名。
 - `TestConcurrentOpenersAddTheSessionColumnsOnce` 用 12 个连接并发打开旧索引；`TestTelemetrySummaryKeepsTheLatestTimeAfterTheClockIsSetBack`、`TestLocalCommandsByHandStayWork`、`TestTelemetryOnlySessionsAreNamedAfterTheirClass`、`TestSessionWatchRefreshesCodexTitles`、`TestSessionWatchContinuesAPendingPass`。
@@ -285,3 +291,144 @@ Round 4 两项已关闭。周期时长逐毫秒一致，单会话保持完整跨
 CEv1 WorkUnit `fix:session-auto-origin`，ContentState `fix:session-auto-origin:state:575b9bf4ddaed419e0f6bb37231c1f5daa3b628c45520d6da1eef77f23dc91cf`。四项必要证据适用，缺项、失效与未决影响均为空。
 
 完成门禁：VERIFIED
+
+## Review — Round 8
+
+- Reviewed state: HEAD `9d96fe3003465211fa2ea520e25f0b1e2c23c81c`，候选 `5bcfccd2fbe8fe2452843fd9ae76da057ec490e6`，树 `1b1888fc73205363d37270240a9ced37f2ba983c`。
+- Reviewer: Claude Opus 5.5，冷会话只读。
+- Method: 对基线与候选运行同一组探针，17 项变异。
+- Scope: PR #98 合并前评审意见引出的增量（HEAD 到候选）与直接影响路径。真实状态、凭证、已安装 App 未接触。
+
+### 📋 评审报告：fix / session-auto-origin
+
+📊 总体评分：7.5/10
+
+✅ 结论：FAIL
+
+### 🔴 严重问题——必须修复
+
+- B-R8-F1（P2）：嵌套仓库已写入最近根，归组时仍被上级仓库的会话吸走。归组改为把每个已记录根当作边界。
+- B-R8-F2（P3）：向上找到的祖先根永久固定，后来 `git init` 的目录归不回自己；标记读取失败被当作无效标记继续上探。
+- B-R8-F3（P3）：`.codex/worktrees`、`.t3/worktrees` 的残留目录让位给任意祖先仓库。
+- B-R8-F4（P3）：上移的观察者匹配没有用例。
+- B-R8-F5（P3）：本记录与本轮改动不同步。
+
+### 🟡 建议改进
+
+无。
+
+### 🟢 已满足的部分
+
+逐级路径保护、探测缓存、5 秒预算、旧索引补齐与幂等、自定义观察者目录在各入口同源，均用随机化探针或变异核对。
+
+### 📝 总结
+
+五项在 Round 9 的候选中修复。
+
+完成门禁：FAILED
+
+
+## Review — Round 9
+
+- Reviewed state: HEAD `9d96fe3003465211fa2ea520e25f0b1e2c23c81c`，候选 `9563b9aab55af04ce1443957c472f71b45941acb`，树 `07f757cc4f15aaf2fde3f810cd9f764bcc5436c0`。
+- Reviewer: Claude Opus 5.5，冷会话只读。
+- Method: 原探针复跑、与基线逐目录比较分组、定向变异。
+- Scope: PR #98 合并前评审意见引出的增量（Round 8 候选到本候选）与直接影响路径。真实状态、凭证、已安装 App 未接触。
+
+### 📋 评审报告：fix / session-auto-origin
+
+📊 总体评分：8.5/10
+
+✅ 结论：FAIL
+
+### 🔴 严重问题——必须修复
+
+- B-R9-F1（P3）：事实补全改写工作目录时不清旧仓库根，会话被永久固定到旧根。
+- B-R9-F2（P3）：重探会改写到更远的仓库。
+- B-R9-F3（P3）：已删除目录的祖先回退跳过更近的已知边界。
+- B-R9-F4（P3）：七处新增保护没有断言。
+
+### 🟡 建议改进
+
+无。
+
+### 🟢 已满足的部分
+
+Round 8 各项的原探针转绿；F2、F3 的残余由本轮发现跟踪。60 个随机种子、每个五轮文件系统变动均收敛。
+
+### 📝 总结
+
+四项在 Round 10 的候选中修复。
+
+完成门禁：FAILED
+
+
+## Review — Round 10
+
+- Reviewed state: HEAD `9d96fe3003465211fa2ea520e25f0b1e2c23c81c`，候选 `46457e648e3f049aeffda71d7158890d7c19bd99`，树 `bd30b5ec711cc893527f5d6f76e987c57c481bf9`。
+- Reviewer: Claude Opus 5.5，冷会话只读。
+- Method: 原探针复跑，22 项变异。
+- Scope: PR #98 合并前评审意见引出的增量（Round 9 候选到本候选）与直接影响路径。真实状态、凭证、已安装 App 未接触。
+
+### 📋 评审报告：fix / session-auto-origin
+
+📊 总体评分：9/10
+
+✅ 结论：FAIL
+
+### 🔴 严重问题——必须修复
+
+- B-R10-F1（P3）：外层标记是 worktree 指向时，重探仍改写到更远的仓库，内层标记恢复后也不复原。
+- B-R10-F2（P3）：追加不带 cwd 时保留固定位、两层边界取最近一层，两处保护没有断言。
+
+### 🟡 建议改进
+
+无。
+
+### 🟢 已满足的部分
+
+Round 9 的 F1、F3、F4 关闭，F2 主体关闭，残余由 B-R10-F1 跟踪；七项存活变异全部被击杀。
+
+### 📝 总结
+
+两项在 Round 11 的候选中修复。
+
+完成门禁：FAILED
+
+
+## Review — Round 11
+
+- Reviewed state: HEAD `9d96fe3003465211fa2ea520e25f0b1e2c23c81c`，候选 `f021f9321e38fe06e4cdac257660e7b054efc155`，树 `f4fa492caffb057880d37be20b3a56b8e1671798`。
+- Reviewer: Claude Opus 5.5，冷会话只读。
+- Method: 原探针复跑、三类新反例、12 项变异。
+- Scope: PR #98 合并前评审意见引出的增量（Round 10 候选到本候选）与直接影响路径。真实状态、凭证、已安装 App 未接触。
+
+### 📋 评审报告：fix / session-auto-origin
+
+📊 总体评分：9.5/10
+
+✅ 结论：PASS
+
+### 🔴 严重问题——必须修复
+
+无开放发现。B-R10-F1、B-R10-F2 已关闭：原探针在 Round 10 候选上失败、在本候选上通过；重探拒绝比已写根更远的指向，新增断言击杀对应变异。
+
+### 🟡 建议改进
+
+无。
+
+### 🟢 已满足的部分
+
+12 项变异全部被正式用例击杀。首次发现、已写根处及内侧的指向、更近的普通标记、布局变化后的收敛与 3000 目录规模均正常。
+
+### 📝 总结
+
+`internal/session`、`internal/sessionorigin` 包测试，`internal/desktop` 与 `cmd/agentdeck` 定向用例（112 个顶层用例），受影响包 vet，`git diff --check`、`make check-whitespace`、`scripts/check-docs.py` 均退出 0。Go 全量、race 与桌面检查由 PR CI 对最终提交执行。
+
+可接受且不带后续动作：四个并发补全之间的 SQLITE_BUSY 与基线相同；首次补写 3000 个目录约 10 至 15 秒（单样本，有并行负载），稳态约 0.7 秒且不写盘。
+
+指纹 `e4e228ed71ea3fb34b8302774a6c9bca11ad878d3c1af50fbc5e07212156d7e2` 覆盖 94 个相对 `fce1f5205551ff64ba13e67cc4f7985496720ca3` 的变更路径，算法同 Round 7，本记录不在指纹内。
+
+CEv1 WorkUnit `fix:session-auto-origin`，ContentState `fix:session-auto-origin:state:e4e228ed71ea3fb34b8302774a6c9bca11ad878d3c1af50fbc5e07212156d7e2`。缺 `regression-verification`：等 PR CI 对最终提交的结果，通过后记录在提交状态上。
+
+完成门禁：NOT_VERIFIED
