@@ -50,14 +50,24 @@ type Document struct {
 	Text      string `json:"text"`
 }
 type Metadata struct {
-	Client          string `json:"client"`
-	SessionID       string `json:"session_id"`
-	Project         string `json:"project"`
-	SourcePath      string `json:"source_path"`
-	Model           string `json:"model"`
-	FirstAt         string `json:"first_at"`
-	LastAt          string `json:"last_at"`
+	Client     string `json:"client"`
+	SessionID  string `json:"session_id"`
+	Project    string `json:"project"`
+	SourcePath string `json:"source_path"`
+	Model      string `json:"model"`
+	FirstAt    string `json:"first_at"`
+	LastAt     string `json:"last_at"`
+	// Title is shown on this machine only: it is never encoded with the rest.
+	Title string `json:"-"`
+	// ProjectID and ProjectLabel are set by ResolveProjects.
+	ProjectID       string `json:"-"`
+	ProjectLabel    string `json:"-"`
 	projectPriority int
+	facts           RecordFacts
+	projectRoot     string
+	parentID        string
+	customTitle     string
+	aiTitle         string
 }
 type Result struct {
 	Metadata
@@ -533,7 +543,7 @@ func plannedReadRange(ctx context.Context, executor sessionExecutor, src source)
 			return ingest.ReadRange{End: src.size}, true, nil
 		}
 	}
-	appendOnly := found && state.identity == src.identity && state.parserVersion == ParserVersion && src.size > state.cursor && oldPrefix == anchor
+	appendOnly := found && state.identity == src.identity && state.parserVersion == ParserVersion && src.size > state.cursor && oldPrefix == anchor && tailMatches(path, state)
 	if appendOnly {
 		appendOnly, err = canAppendSession(ctx, executor, state, src.client)
 		if err != nil {
@@ -567,7 +577,7 @@ func (src source) observed() ingest.Source {
 }
 
 type sourceState struct {
-	path, identity, prefixHash, parserContext                    string
+	path, identity, prefixHash, tailHash, parserContext          string
 	cursor, size, modifiedAt, changedAt, priority, parserVersion int64
 	partial                                                      []byte
 }
@@ -579,10 +589,12 @@ type sessionExecutor interface {
 }
 
 type sourceUpdate struct {
-	newSource       bool
-	movedFrom       string
-	path            string
-	appendOnly      bool
+	newSource  bool
+	movedFrom  string
+	path       string
+	appendOnly bool
+	// sameGeneration is a source that still begins with what was read of it.
+	sameGeneration  bool
 	writeState      bool
 	sharedStream    *ingest.Stream
 	validateRollout func() error
@@ -754,8 +766,9 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		}
 	}
 	oldAnchor, _, _ := ingest.UnpackPrefix(state.prefixHash)
-	update.appendOnly = found && state.identity == identity && state.parserVersion == ParserVersion &&
-		(info.Size() > state.cursor || (update.movedFrom != "" && info.Size() == state.cursor)) && oldPrefix == oldAnchor
+	update.sameGeneration = found && state.identity == identity && info.Size() >= state.cursor && oldPrefix == oldAnchor && tailMatches(path, state)
+	update.appendOnly = update.sameGeneration && state.parserVersion == ParserVersion &&
+		(info.Size() > state.cursor || (update.movedFrom != "" && info.Size() == state.cursor))
 	// An append may omit both session ID and cwd. Recover the established
 	// session from this source, never from another source or a filename.
 	var previousMeta Metadata
@@ -854,6 +867,11 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	} else {
 		update.state = sourceState{path: path, identity: identity, cursor: info.Size(), size: info.Size(), modifiedAt: info.ModTime().UnixNano(), changedAt: changedAt, prefixHash: prefix, priority: int64(src.priority), parserVersion: ParserVersion, partial: partial}
 	}
+	tail, err := fileTailHash(path, update.state.cursor)
+	if err != nil {
+		return sourceUpdate{}, false, err
+	}
+	update.state.tailHash = packTail(update.state.cursor, tail)
 	if src.client == "codex" {
 		f, err := os.Open(path)
 		if err != nil {
@@ -938,7 +956,7 @@ func validateSourceUpdate(ctx context.Context, executor sessionExecutor, update 
 }
 
 func sameSourceState(left, right sourceState) bool {
-	return left.path == right.path && left.identity == right.identity && left.prefixHash == right.prefixHash && left.cursor == right.cursor && left.size == right.size && left.modifiedAt == right.modifiedAt && left.changedAt == right.changedAt && left.priority == right.priority && left.parserVersion == right.parserVersion && left.parserContext == right.parserContext && bytes.Equal(left.partial, right.partial)
+	return left.path == right.path && left.identity == right.identity && left.prefixHash == right.prefixHash && left.tailHash == right.tailHash && left.cursor == right.cursor && left.size == right.size && left.modifiedAt == right.modifiedAt && left.changedAt == right.changedAt && left.priority == right.priority && left.parserVersion == right.parserVersion && left.parserContext == right.parserContext && bytes.Equal(left.partial, right.partial)
 }
 
 func applySourceUpdate(ctx context.Context, executor sessionExecutor, update sourceUpdate) (int, error) {
@@ -950,8 +968,23 @@ func applySourceUpdate(ctx context.Context, executor sessionExecutor, update sou
 	if !update.writeState {
 		return 0, nil
 	}
+	var replaced []replacedBirth
+	if update.sameGeneration {
+		var err error
+		if replaced, err = replacedBirths(ctx, executor, update.path); err != nil {
+			return 0, err
+		}
+	}
 	if !update.appendOnly && !update.newSource {
 		if err := deleteSource(ctx, executor, update.path); err != nil {
+			return 0, err
+		}
+	}
+	if previous := update.precondition.state; update.appendOnly && tailAt(previous.cursor, previous.tailHash) == "" {
+		// A legacy writer may have left complete bits on metadata it changed.
+		// Keep those facts eligible for bounded repair when this append upgrades the anchor.
+		if _, err := executor.ExecContext(ctx, `UPDATE session_metadata SET record_facts=record_facts&? WHERE source_path=?`,
+			int64(FactTitlesDropped|FactProjectWorktree), update.path); err != nil {
 			return 0, err
 		}
 	}
@@ -983,13 +1016,17 @@ func applySourceUpdate(ctx context.Context, executor sessionExecutor, update sou
 		}
 		docs += len(r.Documents)
 	}
-	return docs, nil
+	if update.appendOnly && !update.sameGeneration {
+		_, err := executor.ExecContext(ctx, "UPDATE session_metadata SET previous_first_at='' WHERE source_path=? AND previous_first_at<>''", update.path)
+		return docs, err
+	}
+	return docs, markCorrectedBirths(ctx, executor, replaced)
 }
 
 func loadSource(ctx context.Context, executor sessionExecutor, path string) (sourceState, bool, error) {
 	var s sourceState
 	s.path = path
-	err := executor.QueryRowContext(ctx, "SELECT identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,priority,parser_version,parser_context FROM session_sources WHERE source_path=?", path).Scan(&s.identity, &s.cursor, &s.partial, &s.size, &s.modifiedAt, &s.changedAt, &s.prefixHash, &s.priority, &s.parserVersion, &s.parserContext)
+	err := executor.QueryRowContext(ctx, "SELECT identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,tail_hash,priority,parser_version,parser_context FROM session_sources WHERE source_path=?", path).Scan(&s.identity, &s.cursor, &s.partial, &s.size, &s.modifiedAt, &s.changedAt, &s.prefixHash, &s.tailHash, &s.priority, &s.parserVersion, &s.parserContext)
 	if errors.Is(err, sql.ErrNoRows) {
 		return s, false, nil
 	}
@@ -1023,7 +1060,7 @@ func loadMovedSource(ctx context.Context, executor sessionExecutor, client, path
 }
 
 func moveSource(ctx context.Context, executor sessionExecutor, old, new string) error {
-	if _, err := executor.ExecContext(ctx, "INSERT INTO session_sources(source_path,identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,priority,parser_version,scanned_at,parser_context) SELECT ?,identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,priority,parser_version,scanned_at,parser_context FROM session_sources WHERE source_path=?", new, old); err != nil {
+	if _, err := executor.ExecContext(ctx, "INSERT INTO session_sources(source_path,identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,tail_hash,priority,parser_version,scanned_at,parser_context) SELECT ?,identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,tail_hash,priority,parser_version,scanned_at,parser_context FROM session_sources WHERE source_path=?", new, old); err != nil {
 		return err
 	}
 	if _, err := executor.ExecContext(ctx, searchTextChanged+"UPDATE session_documents SET source_path=? WHERE source_path=?", new, old); err != nil {
@@ -1045,7 +1082,7 @@ func deleteSource(ctx context.Context, executor sessionExecutor, path string) er
 	return nil
 }
 func saveSource(ctx context.Context, executor sessionExecutor, s sourceState) error {
-	_, err := executor.ExecContext(ctx, "INSERT INTO session_sources(source_path,identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,priority,parser_version,scanned_at,parser_context) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_path) DO UPDATE SET identity=excluded.identity,cursor=excluded.cursor,partial_line=excluded.partial_line,size=excluded.size,modified_at=excluded.modified_at,changed_at=excluded.changed_at,prefix_hash=excluded.prefix_hash,priority=excluded.priority,parser_version=excluded.parser_version,scanned_at=excluded.scanned_at,parser_context=excluded.parser_context", s.path, s.identity, s.cursor, s.partial, s.size, s.modifiedAt, s.changedAt, s.prefixHash, s.priority, s.parserVersion, time.Now().UTC().Format(time.RFC3339Nano), s.parserContext)
+	_, err := executor.ExecContext(ctx, "INSERT INTO session_sources(source_path,identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,tail_hash,priority,parser_version,scanned_at,parser_context) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_path) DO UPDATE SET identity=excluded.identity,cursor=excluded.cursor,partial_line=excluded.partial_line,size=excluded.size,modified_at=excluded.modified_at,changed_at=excluded.changed_at,prefix_hash=excluded.prefix_hash,tail_hash=excluded.tail_hash,priority=excluded.priority,parser_version=excluded.parser_version,scanned_at=excluded.scanned_at,parser_context=excluded.parser_context", s.path, s.identity, s.cursor, s.partial, s.size, s.modifiedAt, s.changedAt, s.prefixHash, s.tailHash, s.priority, s.parserVersion, time.Now().UTC().Format(time.RFC3339Nano), s.parserContext)
 	return err
 }
 func removeMissingSources(ctx context.Context, db *sql.DB, home string, seen map[string]bool) error {
@@ -1331,7 +1368,7 @@ func canAppendSession(ctx context.Context, executor sessionExecutor, state sourc
 	// Eligibility describes the previous projection, before a possible rename.
 	seed.SourcePath = state.path
 	if seed.Project == "" {
-		seed.Project = NormalizeProject(filepath.Dir(state.path))
+		seed.Project = fallbackProject(client, state.path)
 	}
 	// Excluded sources did not publish their earlier documents. A stronger late
 	// cwd can make them eligible, so retain a full replay range for those sources.
@@ -1408,11 +1445,9 @@ func (r *sourceReducer) results(contextMeta *Metadata) []Result {
 	if last := r.byID[r.currentID]; last != nil {
 		*contextMeta = last.Metadata
 	}
+	fillProjects(r.client, r.path, r.byID)
 	out := make([]Result, 0, len(r.byID))
 	for _, result := range r.byID {
-		if result.Project == "" {
-			result.Project = NormalizeProject(filepath.Dir(r.path))
-		}
 		out = append(out, *result)
 	}
 	return out
@@ -1483,11 +1518,9 @@ func parseRange(client, path string, offset int64, previous []byte, initial ...*
 	if last := byID[currentID]; last != nil && len(initial) > 0 {
 		*initial[0] = last.Metadata
 	}
+	fillProjects(client, path, byID)
 	out := make([]Result, 0, len(byID))
 	for _, r := range byID {
-		if r.Project == "" {
-			r.Project = NormalizeProject(filepath.Dir(path))
-		}
 		out = append(out, *r)
 	}
 	return out, partial, nil
@@ -1538,11 +1571,9 @@ func parseFile(client, path string) ([]Result, error) {
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
+	fillProjects(client, path, byID)
 	out := make([]Result, 0, len(byID))
 	for _, r := range byID {
-		if r.Metadata.Project == "" {
-			r.Metadata.Project = NormalizeProject(filepath.Dir(path))
-		}
 		out = append(out, *r)
 	}
 	return out, nil
@@ -1590,6 +1621,10 @@ func extractCodex(v map[string]any, fallback ...string) (string, Document, Metad
 		id = fallback[0]
 	}
 	m := meta("codex", id, p, v)
+	m.facts = codexFacts(typ, p)
+	if typ == "session_meta" {
+		m.parentID = codexParent(id, p)
+	}
 	// Explicit fixture protocol is intentionally accepted as an adapter contract.
 	if typ == "visible_user_prompt" {
 		d, _ := ApprovedDocument("codex", id, "user_prompt", str(p["text"]))
@@ -1620,6 +1655,9 @@ func extractCodex(v map[string]any, fallback ...string) (string, Document, Metad
 	if !ok {
 		return id, Document{}, m
 	}
+	if role == "user" && m.Project == "" {
+		m.Project = environmentProject(text)
+	}
 	kind := "user_prompt"
 	if role == "assistant" {
 		kind = "assistant_final"
@@ -1638,6 +1676,8 @@ func extractClaude(v map[string]any, fallback ...string) (string, Document, Meta
 		id = fallback[0]
 	}
 	m := meta("claude", id, v, v)
+	m.facts = claudeFacts(typ, v)
+	m.customTitle, m.aiTitle = claudeTitles(v)
 	if typ != "user" && typ != "assistant" {
 		return id, Document{}, m
 	}
@@ -1734,12 +1774,22 @@ func mergeMeta(dst *Metadata, src Metadata) {
 	if dst.Model == "" {
 		dst.Model = src.Model
 	}
-	if dst.FirstAt == "" || src.FirstAt < dst.FirstAt {
-		dst.FirstAt = src.FirstAt
-	}
+	dst.FirstAt = earliestTime(dst.FirstAt, src.FirstAt)
+	dst.facts |= src.facts
+	dst.parentID = first(dst.parentID, src.parentID)
+	dst.customTitle, dst.aiTitle = first(src.customTitle, dst.customTitle), first(src.aiTitle, dst.aiTitle)
 	if src.LastAt > dst.LastAt {
 		dst.LastAt = src.LastAt
 	}
+}
+
+// earliestTime ignores records without a timestamp: an unknown time is never
+// earlier than a known one.
+func earliestTime(a, b string) string {
+	if a == "" || (b != "" && b < a) {
+		return b
+	}
+	return a
 }
 
 func replace(ctx context.Context, db *sql.DB, r Result) error {
@@ -1763,7 +1813,21 @@ func insertResult(ctx context.Context, executor sessionExecutor, r Result) error
 	if err := insertDocuments(ctx, executor, r.SourcePath, r.Documents); err != nil {
 		return err
 	}
-	_, err := executor.ExecContext(ctx, "INSERT INTO session_metadata(source_path,client,session_id,project,model,parser_version,first_at,last_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source_path,client,session_id) DO UPDATE SET project=CASE WHEN excluded.project='' THEN session_metadata.project ELSE excluded.project END,model=CASE WHEN excluded.model='' THEN session_metadata.model ELSE excluded.model END,parser_version=excluded.parser_version,first_at=CASE WHEN session_metadata.first_at='' OR excluded.first_at<session_metadata.first_at THEN excluded.first_at ELSE session_metadata.first_at END,last_at=CASE WHEN excluded.last_at>session_metadata.last_at THEN excluded.last_at ELSE session_metadata.last_at END", r.SourcePath, r.Client, r.SessionID, r.Project, r.Model, ParserVersion, r.FirstAt, r.LastAt)
+	_, err := executor.ExecContext(ctx, `INSERT INTO session_metadata(source_path,client,session_id,project,model,parser_version,first_at,last_at,record_facts,parent_id,custom_title,ai_title)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_path,client,session_id) DO UPDATE SET
+project_root=CASE WHEN excluded.project IN ('',session_metadata.project) THEN session_metadata.project_root ELSE '' END,
+project=CASE WHEN excluded.project='' THEN session_metadata.project ELSE excluded.project END,
+model=CASE WHEN excluded.model='' THEN session_metadata.model ELSE excluded.model END,
+parser_version=excluded.parser_version,
+first_at=CASE WHEN session_metadata.first_at='' OR (excluded.first_at<>'' AND excluded.first_at<session_metadata.first_at) THEN excluded.first_at ELSE session_metadata.first_at END,
+last_at=CASE WHEN excluded.last_at>session_metadata.last_at THEN excluded.last_at ELSE session_metadata.last_at END,
+record_facts=(session_metadata.record_facts|(excluded.record_facts&~1)) &
+	CASE WHEN excluded.project IN ('',session_metadata.project) THEN -1 ELSE ~? END,
+parent_id=CASE WHEN session_metadata.parent_id='' THEN excluded.parent_id ELSE session_metadata.parent_id END,
+custom_title=CASE WHEN excluded.custom_title='' THEN session_metadata.custom_title ELSE excluded.custom_title END,
+ai_title=CASE WHEN excluded.ai_title='' THEN session_metadata.ai_title ELSE excluded.ai_title END`,
+		r.SourcePath, r.Client, r.SessionID, r.Project, r.Model, ParserVersion, r.FirstAt, r.LastAt,
+		int64(r.facts|FactsComplete), r.parentID, r.customTitle, r.aiTitle, int64(FactProjectWorktree))
 	return err
 }
 
@@ -1828,21 +1892,10 @@ func Search(ctx context.Context, db *sql.DB, query string) ([]Document, error) {
 
 const searchSQL = `WITH visible AS (SELECT m.source_path,m.client,m.session_id,row_number() OVER (PARTITION BY m.client,m.session_id ORDER BY s.priority DESC,m.source_path) AS n FROM session_metadata m JOIN session_sources s ON s.source_path=m.source_path) SELECT d.client,d.session_id,d.event_at,d.kind,d.text FROM session_documents d JOIN visible v ON v.source_path=d.source_path AND v.client=d.client AND v.session_id=d.session_id WHERE v.n=1 AND session_documents MATCH ? ORDER BY CASE WHEN d.event_at='' THEN 1 ELSE 0 END,d.event_at DESC,d.client,d.session_id,d.rowid`
 
+// List returns every visible session, newest first. Project labels are set by
+// ResolveProjects.
 func List(ctx context.Context, db *sql.DB) ([]Metadata, error) {
-	rows, err := db.QueryContext(ctx, `WITH visible AS (SELECT m.*,row_number() OVER (PARTITION BY m.client,m.session_id ORDER BY s.priority DESC,m.source_path) AS n FROM session_metadata m JOIN session_sources s ON s.source_path=m.source_path) SELECT client,session_id,project,source_path,model,first_at,last_at FROM visible WHERE n=1 ORDER BY last_at DESC,client,session_id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]Metadata, 0)
-	for rows.Next() {
-		var m Metadata
-		if err = rows.Scan(&m.Client, &m.SessionID, &m.Project, &m.SourcePath, &m.Model, &m.FirstAt, &m.LastAt); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
+	return metadataRows(ctx, db, "")
 }
 func Show(ctx context.Context, db *sql.DB, client, id string) (Result, error) {
 	return ShowWithActivity(ctx, db, client, id, false)
@@ -1850,9 +1903,14 @@ func Show(ctx context.Context, db *sql.DB, client, id string) (Result, error) {
 
 // ShowMetadata returns the selected authoritative source metadata for one session.
 func ShowMetadata(ctx context.Context, db *sql.DB, client, id string) (Metadata, error) {
-	var metadata Metadata
-	err := db.QueryRowContext(ctx, `SELECT m.client,m.session_id,m.project,m.source_path,m.model,m.first_at,m.last_at FROM session_metadata m JOIN session_sources s ON s.source_path=m.source_path WHERE m.client=? AND m.session_id=? ORDER BY s.priority DESC,m.source_path LIMIT 1`, client, id).Scan(&metadata.Client, &metadata.SessionID, &metadata.Project, &metadata.SourcePath, &metadata.Model, &metadata.FirstAt, &metadata.LastAt)
-	return metadata, err
+	values, err := metadataRows(ctx, db, "WHERE m.client=? AND m.session_id=?", client, id)
+	if err != nil {
+		return Metadata{}, err
+	}
+	if len(values) == 0 {
+		return Metadata{}, sql.ErrNoRows
+	}
+	return values[0], nil
 }
 
 // DocumentsPage returns a deterministic selected-source page without retaining
@@ -1905,9 +1963,11 @@ func DocumentsPage(ctx context.Context, db *sql.DB, metadata Metadata, page, lim
 
 func ShowWithActivity(ctx context.Context, db *sql.DB, client, id string, includeActivity bool) (Result, error) {
 	var r Result
-	if err := db.QueryRowContext(ctx, `SELECT m.client,m.session_id,m.project,m.source_path,m.model,m.first_at,m.last_at FROM session_metadata m JOIN session_sources s ON s.source_path=m.source_path WHERE m.client=? AND m.session_id=? ORDER BY s.priority DESC,m.source_path LIMIT 1`, client, id).Scan(&r.Client, &r.SessionID, &r.Project, &r.SourcePath, &r.Model, &r.FirstAt, &r.LastAt); err != nil {
+	metadata, err := ShowMetadata(ctx, db, client, id)
+	if err != nil {
 		return r, err
 	}
+	r.Metadata = metadata
 	docs, err := db.QueryContext(ctx, "SELECT client,session_id,kind,text FROM session_documents WHERE source_path=? AND client=? AND session_id=? ORDER BY rowid", r.SourcePath, client, id)
 	if err != nil {
 		return r, err
@@ -2012,7 +2072,7 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 		return ScanResult{}, err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, searchTextChanged+"DELETE FROM session_documents; DELETE FROM session_metadata; DELETE FROM session_sources"); err != nil {
+	if _, err = tx.ExecContext(ctx, searchTextChanged+"DELETE FROM session_documents; DELETE FROM session_metadata; DELETE FROM session_sources; DELETE FROM session_fact_progress"); err != nil {
 		return ScanResult{}, err
 	}
 	paths, err := sessionSources(home, options.PreparedSources)
@@ -2052,6 +2112,9 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 	if err != nil {
 		return result, err
 	}
+	if err = keepRebuiltBirths(ctx, db, tx, rebuilt); err != nil {
+		return result, err
+	}
 	if err = restoreSources(ctx, db, tx, kept); err != nil {
 		return result, err
 	}
@@ -2077,8 +2140,8 @@ func restoreSources(ctx context.Context, db *sql.DB, tx *sql.Tx, paths []string)
 		return err
 	}
 	for _, table := range []struct{ name, columns string }{
-		{"session_sources", "source_path,identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,priority,parser_version,scanned_at,parser_context"},
-		{"session_metadata", "source_path,client,session_id,project,model,parser_version,first_at,last_at"},
+		{"session_sources", "source_path,identity,cursor,partial_line,size,modified_at,changed_at,prefix_hash,tail_hash,priority,parser_version,scanned_at,parser_context"},
+		{"session_metadata", "source_path,client,session_id,project,model,parser_version,first_at,last_at,record_facts,project_root,parent_id,custom_title,ai_title,previous_first_at"},
 		{"session_documents", "source_path,client,session_id,event_at,kind,text"},
 	} {
 		if err := copyRows(ctx, db, tx, table.name, table.columns, pathSet); err != nil {

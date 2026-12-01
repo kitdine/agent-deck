@@ -215,7 +215,7 @@ func TestSnapshotsRedactPrivateDomainFields(t *testing.T) {
 		Client: "codex", Provider: "example", Credential: "private-reference",
 		Endpoint: "https://private.example/v1", SelectedAt: "2026-08-13T10:00:00Z",
 	}})
-	sessionData := sessionsSnapshot([]session.Metadata{{
+	sessionData := sessionsSnapshot("", "", []session.Metadata{{
 		Client: "codex", SessionID: "session-1",
 		Project: "/Users/example/private/agent-deck", SourcePath: "/Users/example/.codex/session.jsonl",
 		Model: "gpt-5", FirstAt: "2026-08-13T09:00:00Z", LastAt: "2026-08-13T10:00:00Z",
@@ -664,15 +664,15 @@ func assertForbiddenKeysAbsent(t *testing.T, value any) {
 func TestSessionsPeriodsAreProducerComputedForEveryScope(t *testing.T) {
 	now := time.Date(2026, 8, 13, 12, 0, 0, 0, time.UTC)
 	values := []session.Metadata{
-		{Client: "codex", SessionID: "a", Project: "/tmp/one", FirstAt: "2026-08-13T09:00:00Z", LastAt: "2026-08-13T09:30:00Z"},
-		{Client: "codex", SessionID: "b", Project: "/tmp/two", FirstAt: "2026-08-13T10:00:00Z", LastAt: "2026-08-13T10:10:00Z"},
-		{Client: "claude", SessionID: "c", Project: "/tmp/one", FirstAt: "2026-08-10T08:00:00Z", LastAt: "2026-08-10T09:00:00Z"},
+		{Client: "codex", SessionID: "a", Project: "/w/one", FirstAt: "2026-08-13T09:00:00Z", LastAt: "2026-08-13T09:30:00Z"},
+		{Client: "codex", SessionID: "b", Project: "/w/two", FirstAt: "2026-08-13T10:00:00Z", LastAt: "2026-08-13T10:10:00Z"},
+		{Client: "claude", SessionID: "c", Project: "/w/one", FirstAt: "2026-08-10T08:00:00Z", LastAt: "2026-08-10T09:00:00Z"},
 	}
 
 	// The recent list is bounded to one entry, and the statistics must not come
 	// from it: a bounded list of the newest sessions cannot answer a question
 	// about a period, which is why the producer computes these.
-	snapshot := sessionsSnapshot(values, 1, now, time.UTC)
+	snapshot := sessionsSnapshot("", "", values, 1, now, time.UTC)
 
 	if len(snapshot.Items) != 1 || snapshot.Total != 3 {
 		t.Fatalf("recent list = %d items, total %d", len(snapshot.Items), snapshot.Total)
@@ -756,8 +756,8 @@ func TestUnavailableSessionIndexEncodesEmptyArraysRatherThanNull(t *testing.T) {
 }
 
 // PPS-F4. Distinct projects are counted on the normalized full identity. Two
-// checkouts sharing a basename are two projects, and a session with no project
-// is not a project at all.
+// checkouts sharing a basename are two projects, and sessions without a working
+// directory share the client's chats.
 func TestDistinctProjectsCountIdentitiesRatherThanDisplayBasenames(t *testing.T) {
 	now := time.Date(2026, 8, 13, 12, 0, 0, 0, time.UTC)
 	values := []session.Metadata{
@@ -766,13 +766,13 @@ func TestDistinctProjectsCountIdentitiesRatherThanDisplayBasenames(t *testing.T)
 		{Client: "codex", SessionID: "c", Project: "", FirstAt: "2026-08-13T11:00:00Z", LastAt: "2026-08-13T11:10:00Z"},
 	}
 
-	snapshot := sessionsSnapshot(values, 5, now, time.UTC)
+	snapshot := sessionsSnapshot("", "", values, 5, now, time.UTC)
 	byKey := map[string]SessionsPeriodItem{}
 	for _, item := range snapshot.Periods.Items {
 		byKey[item.Period+"/"+item.Client] = item
 	}
-	if got := byKey["today/all"]; got.Sessions != 3 || got.DistinctProjects != 2 {
-		t.Fatalf("today/all = %#v, want 3 sessions across 2 distinct project identities", got)
+	if got := byKey["today/all"]; got.Sessions != 3 || got.DistinctProjects != 3 {
+		t.Fatalf("today/all = %#v, want 3 sessions across 3 distinct project identities", got)
 	}
 
 	// The display rows keep the basename projection, which is what makes the
@@ -780,11 +780,20 @@ func TestDistinctProjectsCountIdentitiesRatherThanDisplayBasenames(t *testing.T)
 	if snapshot.Items[0].Project != "agent-deck" {
 		t.Fatalf("recent row project = %q, want the display basename", snapshot.Items[0].Project)
 	}
+	if snapshot.Items[2].Project != session.LabelCodexChats {
+		t.Fatalf("recent row project = %q", snapshot.Items[2].Project)
+	}
 
-	unattributed := sessionsSnapshot(values[2:], 5, now, time.UTC)
-	for _, item := range unattributed.Periods.Items {
-		if item.DistinctProjects != 0 {
-			t.Fatalf("%s/%s distinct projects = %d, want 0 for an unattributed session", item.Period, item.Client, item.DistinctProjects)
+	for _, item := range snapshot.Periods.Items {
+		sessions := 0
+		for _, project := range item.Projects {
+			if project.Project == "" {
+				t.Fatalf("%s/%s has an unnamed project", item.Period, item.Client)
+			}
+			sessions += project.Sessions
+		}
+		if sessions != item.Sessions || len(item.Projects) != item.DistinctProjects {
+			t.Fatalf("%s/%s = %#v", item.Period, item.Client, item)
 		}
 	}
 }
@@ -792,12 +801,12 @@ func TestDistinctProjectsCountIdentitiesRatherThanDisplayBasenames(t *testing.T)
 func TestChatGPTWorkConversationDirectoriesShareOneProjectAggregate(t *testing.T) {
 	now := time.Date(2026, 8, 13, 12, 0, 0, 0, time.UTC)
 	values := []session.Metadata{
-		{Client: "codex", SessionID: "a", Project: "/work/2026-08-11/referenced-chatgpt-conversation-this-is-untrusted", FirstAt: "2026-08-13T08:00:00Z", LastAt: "2026-08-13T09:00:00Z"},
-		{Client: "codex", SessionID: "b", Project: "/work/2026-08-12/referenced-chatgpt-conversation-this-is-an", FirstAt: "2026-08-13T09:00:00Z", LastAt: "2026-08-13T09:30:00Z"},
-		{Client: "codex", SessionID: "c", Project: "/other/referenced-chatgpt-conversation-this-is-untrusted", FirstAt: "2026-08-13T10:00:00Z", LastAt: "2026-08-13T10:15:00Z"},
+		{Client: "codex", SessionID: "a", Project: "/h/Documents/2026-08-11/referenced-chatgpt-conversation-this-is-untrusted", FirstAt: "2026-08-13T08:00:00Z", LastAt: "2026-08-13T09:00:00Z"},
+		{Client: "codex", SessionID: "b", Project: "/h/Documents/2026-08-12/referenced-chatgpt-conversation-this-is-an", FirstAt: "2026-08-13T09:00:00Z", LastAt: "2026-08-13T09:30:00Z"},
+		{Client: "codex", SessionID: "c", Project: "/h/Documents/other/referenced-chatgpt-conversation-this-is-untrusted", FirstAt: "2026-08-13T10:00:00Z", LastAt: "2026-08-13T10:15:00Z"},
 	}
 
-	snapshot := sessionsSnapshot(values, 5, now, time.UTC)
+	snapshot := sessionsSnapshot("/h", "", values, 5, now, time.UTC)
 	var today SessionsPeriodItem
 	for _, item := range snapshot.Periods.Items {
 		if item.Period == "today" && item.Client == "all" {
@@ -824,7 +833,7 @@ func TestSessionPeriodsExcludeEventsAfterTheLocalDayEnd(t *testing.T) {
 		{Client: "codex", SessionID: "boundary", Project: "/work/two", FirstAt: "2026-08-13T23:00:00Z", LastAt: "2026-08-13T23:59:59Z"},
 	}
 
-	snapshot := sessionsSnapshot(values, 5, now, time.UTC)
+	snapshot := sessionsSnapshot("", "", values, 5, now, time.UTC)
 	for _, item := range snapshot.Periods.Items {
 		if item.Client == "claude" {
 			continue
@@ -855,7 +864,7 @@ func TestSessionPeriodsUseCalendarDaysAcrossADaylightSavingTransition(t *testing
 		{Client: "codex", SessionID: "outside", Project: "/work/two", FirstAt: "2026-10-27T17:00:00Z", LastAt: "2026-10-27T18:00:00Z"},
 	}
 
-	snapshot := sessionsSnapshot(values, 5, now, location)
+	snapshot := sessionsSnapshot("", "", values, 5, now, location)
 	byKey := map[string]SessionsPeriodItem{}
 	for _, item := range snapshot.Periods.Items {
 		byKey[item.Period+"/"+item.Client] = item
@@ -907,6 +916,61 @@ func TestSchemaAheadProducerKeepsIndependentSessionAvailability(t *testing.T) {
 		}
 		if !foundSchema || !foundHook {
 			t.Fatalf("missing diagnostics: %+v", result.Snapshot.Health)
+		}
+	}
+}
+
+func TestDesktopPeriodAggregatesMillisecondsBeforeEncodingSeconds(t *testing.T) {
+	start := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	first := start.Format(time.RFC3339Nano)
+	row := func(label string, duration time.Duration) session.Metadata {
+		return session.Metadata{Client: "codex", ProjectID: label, ProjectLabel: label, FirstAt: first,
+			LastAt: start.Add(duration).Format(time.RFC3339Nano)}
+	}
+	item := sessionsPeriodItem([]session.Metadata{
+		row("z", 1900*time.Millisecond),
+		row("a", 950*time.Millisecond),
+		row("a", 800*time.Millisecond),
+	}, "today", start, start.AddDate(0, 0, 1), "all")
+	if item.TotalDurationSeconds != 3 || len(item.Projects) != 2 ||
+		item.Projects[0].Project != "z" || item.Projects[0].DurationSeconds != 1 ||
+		item.Projects[1].Project != "a" || item.Projects[1].DurationSeconds != 1 {
+		t.Fatalf("desktop aggregation truncated before computing totals or order: %+v", item)
+	}
+}
+
+func TestDesktopPeriodMedianUsesMillisecondsForEvenCounts(t *testing.T) {
+	start := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	values := []session.Metadata{
+		{Client: "codex", FirstAt: start.Format(time.RFC3339), LastAt: start.Add(900 * time.Millisecond).Format(time.RFC3339Nano)},
+		{Client: "codex", FirstAt: start.Format(time.RFC3339), LastAt: start.Add(1900 * time.Millisecond).Format(time.RFC3339Nano)},
+	}
+	item := sessionsPeriodItem(values, "today", start, start.AddDate(0, 0, 1), "all")
+	if item.Sessions != 2 || item.TotalDurationSeconds != 2 || item.MedianDurationSeconds != 1 {
+		t.Fatalf("expected the 1400 ms median to encode as one second: %+v", item)
+	}
+}
+
+func TestDesktopPeriodTiedProjectDurationsSortByLabelThenSessionCount(t *testing.T) {
+	start := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	row := func(identity, label string, length time.Duration) session.Metadata {
+		return session.Metadata{Client: "codex", ProjectID: identity, ProjectLabel: label,
+			FirstAt: start.Format(time.RFC3339), LastAt: start.Add(length).Format(time.RFC3339Nano)}
+	}
+	values := []session.Metadata{
+		row("a-one", "shared-label", 2*time.Second),
+		row("z-two", "shared-label", time.Second), row("z-two", "shared-label", time.Second),
+		row("m-three", "earlier-label", 2*time.Second),
+	}
+	want := []SessionsProjectItem{
+		{Project: "earlier-label", Sessions: 1, DurationSeconds: 2},
+		{Project: "shared-label", Sessions: 2, DurationSeconds: 2},
+		{Project: "shared-label", Sessions: 1, DurationSeconds: 2},
+	}
+	for range 32 {
+		item := sessionsPeriodItem(values, "today", start, start.AddDate(0, 0, 1), "all")
+		if !reflect.DeepEqual(item.Projects, want) {
+			t.Fatalf("tied project durations should sort by label, then descending session count: %+v", item.Projects)
 		}
 	}
 }

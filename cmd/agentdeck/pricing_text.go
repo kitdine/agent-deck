@@ -2,58 +2,39 @@ package main
 
 import (
 	"fmt"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/kitdine/agent-deck/internal/output"
 	"github.com/kitdine/agent-deck/internal/usage"
 )
 
-const guardianCoverageCopy = "Codex approval review usage may be missing"
+func costText(currency, amount string, symbol bool) string {
+	money, ok := new(big.Rat).SetString(amount)
+	if !ok {
+		return "Unavailable"
+	}
+	if currency == "USD" && money.Sign() > 0 && money.Cmp(big.NewRat(1, 100)) < 0 {
+		return "<$0.01"
+	}
+	if currency == "USD" && symbol {
+		return "$" + money.FloatString(2)
+	}
+	return currency + " " + money.FloatString(2)
+}
 
 func apiReportText(p *usage.PricingReport) (string, string) {
-	basis, currency, amount := p.DisplayAPI()
-	switch basis {
-	case "complete":
-		return currency + " " + amount, basis
-	case "known":
-		return currency + " " + amount + " known", "partial"
-	case "reference":
-		return "Reference " + currency + " " + amount + " · " + pricingReferenceBasis(*p.Reference), basis
-	default:
-		return "Unavailable", basis
+	status, currency, amount := p.DisplayAPI()
+	if status == "unavailable" {
+		return "Unavailable", status
 	}
-}
-
-func pricingReferenceBasis(r usage.PricingReference) string {
-	switch r.Basis {
-	case "as_of_date":
-		return "prices as of " + r.AsOf
-	case "legacy_catalog":
-		return "legacy catalog"
-	case "standard":
-		return "Standard tier assumed"
-	case "requested_tier":
-		return titlePricing(r.Tier) + " requested tier assumed"
-	case "per_request_context":
-		return "request-level context assumed"
-	case "assumed_5m":
-		return "5m cache writes assumed"
-	case "cache_write_ttl_range":
-		return strings.Join(r.TTLCandidates, "/") + " cache writes · " + titlePricing(r.Tier)
-	default:
-		return titlePricing(r.Basis)
+	value := costText(currency, amount, false)
+	if status == "partial" {
+		value = "≈" + value
 	}
-}
-
-func pricingReferenceText(r usage.PricingReference) string {
-	if r.Amount != nil {
-		return r.Currency + " " + *r.Amount + " · " + pricingReferenceBasis(r)
-	}
-	if r.Lower != nil && r.Upper != nil {
-		return r.Currency + " " + *r.Lower + "–" + *r.Upper + " · " + pricingReferenceBasis(r)
-	}
-	return ""
+	return value, status
 }
 
 func titlePricing(raw string) string {
@@ -63,65 +44,24 @@ func titlePricing(raw string) string {
 	return statsTitle(strings.ReplaceAll(raw, "_", " "))
 }
 
-func pricingReasonText(reason string) string {
-	switch reason {
-	case "cache_write_ttl_unverified":
-		return "Cache write TTL unverified"
-	case "model_unresolved":
-		return "Model unresolved"
-	case "historical_rule_missing":
-		return "Historical tariff unavailable"
-	case "service_tier_unverified":
-		return "Executed tier unverified"
-	case "context_policy_unverified":
-		return "Context pricing scope unverified"
-	case "provider_route_unverified":
-		return "Billing path unverified"
-	default:
-		return titlePricing(reason)
-	}
-}
-
-func providerEstimateText(amount *usage.PricingAmount) string {
-	if amount == nil {
-		return "Unavailable"
-	}
-	if amount.Amount != nil {
-		return amount.Currency + " " + *amount.Amount
-	}
-	if amount.KnownAmount != nil {
-		return amount.Currency + " " + *amount.KnownAmount + " known"
-	}
-	return "Unavailable"
-}
-
 type priceTextField struct{ label, value string }
 
+func unpricedModelText(models []string) string {
+	names := make([]string, len(models))
+	for i, model := range models {
+		names[i] = strings.TrimSpace(output.SanitizeTerminalCell(model))
+	}
+	return strings.Join(names, ", ")
+}
+
 func requestPricingFields(p *usage.PricingReport, details bool) []priceTextField {
-	api, basis := apiReportText(p)
-	fields := []priceTextField{{"API EQUIVALENT", api}}
-	if details || p.ProviderEstimate != nil {
-		fields = append(fields, priceTextField{"PROVIDER ESTIMATE", providerEstimateText(p.ProviderEstimate)})
-	}
-	var reasons []string
-	for _, reason := range p.Reasons {
-		if reason == usage.ActivityCoverageUnavailable {
-			fields = append(fields, priceTextField{"COVERAGE", guardianCoverageCopy})
-		} else if details {
-			reasons = append(reasons, pricingReasonText(reason))
-		}
-	}
-	if len(reasons) > 0 {
-		fields = append(fields, priceTextField{"PRICING EVIDENCE", strings.Join(reasons, " · ")})
+	cost, _ := apiReportText(p)
+	fields := []priceTextField{{"COST", cost}}
+	if len(p.UnpricedModels) > 0 {
+		fields = append(fields, priceTextField{"UNPRICED", unpricedModelText(p.UnpricedModels)})
 	}
 	if !details {
 		return fields
-	}
-	if p.Reference != nil && basis != "reference" {
-		fields = append(fields, priceTextField{"REFERENCE", pricingReferenceText(*p.Reference)})
-	}
-	for _, reference := range p.ReferenceDetails {
-		fields = append(fields, priceTextField{"REFERENCE SUBSET", pricingReferenceText(reference)})
 	}
 	if p.ObservedModel != "" {
 		fields = append(fields, priceTextField{"OBSERVED MODEL", p.ObservedModel})
@@ -158,9 +98,6 @@ func requestPricingFields(p *usage.PricingReport, details bool) []priceTextField
 	for _, component := range p.Components {
 		fields = append(fields, priceTextField{strings.ToUpper(titlePricing(component.Kind)), pricingComponentText(component)})
 	}
-	for _, component := range p.ProviderComponents {
-		fields = append(fields, priceTextField{"CHANNEL " + strings.ToUpper(titlePricing(component.Kind)), pricingComponentText(component)})
-	}
 	for _, source := range p.Sources {
 		fields = append(fields, priceTextField{"PRICE RULE", pricingSourceText(source.RuleID, source.SourceURL, source.EffectiveFrom, source.EffectiveUntil)})
 	}
@@ -178,7 +115,7 @@ func pricingComponentText(c usage.PricingComponent) string {
 		}
 	}
 	if c.Amount != nil {
-		text += " = " + c.Currency + " " + *c.Amount
+		text += " = " + costText(c.Currency, *c.Amount, false)
 	}
 	if c.Modifier != nil {
 		text += " · multiplier " + c.Modifier.Multiplier + " · " + c.Modifier.RuleID + " · " + c.Modifier.SourceURL
@@ -213,11 +150,11 @@ func pricingBoundaryText(b usage.PriceRuleBoundary) string {
 
 func priceTariffText(t usage.PriceTariff) string {
 	s := t.Selector
-	conditions := []string{s.Channel, strings.Join(s.Endpoints, "/"), s.ServiceTier}
+	conditions := []string{s.Channel, s.ServiceTier}
 	if s.Context != nil {
 		conditions = append(conditions, fmt.Sprintf("%s %s %d · %s", s.Context.Axis, s.Context.Comparison, s.Context.Tokens, s.Context.Mode))
 	}
-	conditions = append(conditions, strings.Join(s.Regions, "/"), s.Activity, s.Eligibility)
+	conditions = append(conditions, s.Activity, s.Eligibility)
 	var values []string
 	for kind, rate := range t.Rates {
 		values = append(values, kind+" "+rate)
@@ -243,24 +180,22 @@ func priceTariffText(t usage.PriceTariff) string {
 }
 
 func compactAPICost(p *usage.PricingReport) string {
-	basis, _, amount := p.DisplayAPI()
-	switch basis {
-	case "complete":
-		return compactCost(&amount, "", true)
-	case "known":
-		return compactCost(nil, amount, true)
-	case "reference":
-		return compactCost(&amount, "", true) + " REF"
-	default:
+	status, currency, amount := p.DisplayAPI()
+	if status == "unavailable" {
 		return "unavailable"
 	}
+	value := costText(currency, amount, true)
+	if status == "partial" {
+		value = "≈" + value
+	}
+	return value
 }
 
-func statsPricingLabel(p *usage.PricingReport) string {
-	if p != nil {
-		return "API EQUIV."
+func statsReportedPeak(peak *usage.StatsPeak) string {
+	if peak.Value != nil {
+		return costText("USD", *peak.Value, true)
 	}
-	return "COST"
+	return "≈" + costText("USD", peak.KnownValue, true)
 }
 
 func statsAPIComparable(report usage.StatsReport) bool {
@@ -298,7 +233,7 @@ func statsBucketMagnitude(item usage.StatsBucket, report usage.StatsReport) floa
 		if !statsAPIComparable(report) {
 			return float64(item.Tokens)
 		}
-		_, amount, _ := item.Pricing.CompleteAPI()
+		_, _, amount := item.Pricing.DisplayAPI()
 		value, _ := strconv.ParseFloat(amount, 64)
 		return value
 	}
@@ -311,7 +246,7 @@ func statsActivityMagnitude(item usage.StatsActivity, report usage.StatsReport) 
 		if !statsAPIComparable(report) {
 			return float64(item.Tokens)
 		}
-		_, raw, _ = item.Pricing.CompleteAPI()
+		_, _, raw = item.Pricing.DisplayAPI()
 	}
 	value, _ := strconv.ParseFloat(raw, 64)
 	return value

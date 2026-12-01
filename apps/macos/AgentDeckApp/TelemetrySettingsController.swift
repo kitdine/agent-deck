@@ -234,6 +234,9 @@ final class TelemetrySettingsController {
 	private(set) var receiverURL: URL?
 	private var stopped = false
 	private var refreshGeneration: UInt64 = 0
+	private let retryDelay: Duration
+	private var retries = 0
+	@ObservationIgnored private var retryTask: Task<Void, Never>?
 	@ObservationIgnored private var configurationMonitors: [DesktopSourceChangeMonitor] = []
 
 	private(set) var status: DesktopTelemetryStatusV1?
@@ -243,10 +246,11 @@ final class TelemetrySettingsController {
 	private(set) var isApplying = false
 	var showsPreview = false
 
-	init(transport: any TelemetryTransport, supervisor: any TelemetryListenerSupervising, settleDelay: Duration = .milliseconds(800), configurationURLs: [URL] = [], stateRoot: (@Sendable () async throws -> URL)? = nil, receiverMonitorFactory: @escaping (URL, @escaping @MainActor @Sendable () -> Void) -> any TelemetryReceiverMonitoring = { url, request in DesktopSourceChangeMonitor(configurationURL: url, request: request) }) {
+	init(transport: any TelemetryTransport, supervisor: any TelemetryListenerSupervising, settleDelay: Duration = .milliseconds(800), retryDelay: Duration = .seconds(15), configurationURLs: [URL] = [], stateRoot: (@Sendable () async throws -> URL)? = nil, receiverMonitorFactory: @escaping (URL, @escaping @MainActor @Sendable () -> Void) -> any TelemetryReceiverMonitoring = { url, request in DesktopSourceChangeMonitor(configurationURL: url, request: request) }) {
 		self.transport = transport
 		self.supervisor = supervisor
 		self.settleDelay = settleDelay
+		self.retryDelay = retryDelay
 		self.stateRoot = stateRoot
 		self.makeReceiverMonitor = receiverMonitorFactory
 		configurationMonitors = configurationURLs.map { configurationURL in
@@ -355,6 +359,7 @@ final class TelemetrySettingsController {
 	func stop() {
 		stopped = true
 		refreshGeneration &+= 1
+		retryTask?.cancel()
 		receiverMonitor?.stop()
 		receiverMonitor = nil
 		receiverURL = nil
@@ -415,6 +420,19 @@ final class TelemetrySettingsController {
 		supervisor.start()
 	}
 
+	/// A status read that failed or timed out is read again until one succeeds,
+	/// so one failure at launch does not keep the listener off for the session.
+	private func scheduleRetry() {
+		retryTask?.cancel()
+		let delay = retryDelay * (1 << min(retries, 4))
+		retries += 1
+		retryTask = Task { @MainActor [weak self] in
+			try? await Task.sleep(for: delay)
+			guard !Task.isCancelled, let self else { return }
+			if self.isApplying { self.scheduleRetry() } else { await self.load() }
+		}
+	}
+
 	@discardableResult
 	private func refresh() async -> Bool {
         guard !stopped else { return false }
@@ -433,6 +451,7 @@ final class TelemetrySettingsController {
             guard let root = resolved else {
                 status = nil
                 supervisor.stop()
+                scheduleRetry()
                 return false
             }
             let url = root.appendingPathComponent("telemetry/receiver.json")
@@ -448,6 +467,10 @@ final class TelemetrySettingsController {
 		guard !stopped, generation == refreshGeneration else { return false }
 		if case let .decoded(current) = loaded {
 			status = current
+			retries = 0
+			retryTask?.cancel()
+		} else {
+			scheduleRetry()
 		}
 		return true
 	}

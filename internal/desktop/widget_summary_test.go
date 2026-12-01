@@ -85,9 +85,15 @@ func widgetBatchState(t *testing.T) string {
 	for index, seed := range widgetBatchSeeds() {
 		id := fmt.Sprintf("%s-%02d", seed.client, index)
 		last := fixtureNow.AddDate(0, 0, -seed.daysAgo).Add(-30 * time.Minute)
+		first := last.Add(-20 * time.Minute)
+		if index == 0 {
+			// A midnight-crossing session keeps its complete recent row.
+			// The producer supplies different totals for today and longer periods.
+			first = last.Add(-11 * time.Hour)
+		}
 		sessions = append(sessions, sessionSeed{
 			client: seed.client, id: id, project: "/Users/example/private/project", model: "synthetic",
-			first: last.Add(-20 * time.Minute).Format(time.RFC3339), last: last.Format(time.RFC3339),
+			first: first.Format(time.RFC3339), last: last.Format(time.RFC3339),
 		})
 		if seed.auxiliary {
 			origins = append(origins, originSeed{client: seed.client, id: id, automatic: "auxiliary", reason: sessionorigin.ReasonMaintenanceOrigin, rule: "codex-otel-background-v1"})

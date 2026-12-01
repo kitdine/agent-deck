@@ -184,20 +184,13 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	}
 	runJSON("usage.sessions", "", "usage", "sessions")
 	runJSON("usage.diagnose", "", "usage", "diagnose")
-	commit := "abcdefabcdefabcdefabcdefabcdefabcdefabcd"
-	latestURL := "https://api.github.com/repos/BerriAI/litellm/commits/main"
-	priceURL := "https://raw.githubusercontent.com/BerriAI/litellm/" + commit + "/model_prices_and_context_window.json"
 	usage.PriceHTTPClient = func() *http.Client {
 		return &http.Client{Transport: contractRoundTrip(func(request *http.Request) (*http.Response, error) {
-			switch request.URL.String() {
-			case latestURL:
-				return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(`{"sha":"` + commit + `"}`)), Header: make(http.Header)}, nil
-			case priceURL:
-				body := `{"gpt":{"litellm_provider":"openai","input_cost_per_token":0.000002,"output_cost_per_token":0.00001,"cache_read_input_token_cost":0.0000002}}`
-				return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
-			default:
+			if request.URL.String() != usage.ModelsDevURL {
 				return nil, fmt.Errorf("unexpected URL %s", request.URL)
 			}
+			body := validModelsDevFixture(t, `{"openai":{"models":{"gpt-5.4":{"cost":{"input":2.5,"output":15,"cache_read":0.25}}}},"anthropic":{"models":{"claude-haiku-4-5":{"cost":{"input":1,"output":5,"cache_read":0.1,"cache_write":1.25}}}}}`)
+			return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 		})}
 	}
 	runJSON("price.update", "", "price", "update")

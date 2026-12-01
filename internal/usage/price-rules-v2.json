@@ -980,6 +980,69 @@
       "currency": "USD",
       "unit": "multiplier",
       "policy": {"policy_id":"openai.codex-work.gpt-6.2.included-ultrafast","kind":"speed_multiplier","multiplier":"6"}
+    },
+    {
+      "id": "gpt-6.2.subscription.fast.included",
+      "selector": {"provider":"openai","channel":"chatgpt_subscription","models":["gpt-6.2-astra","gpt-6.2-sol"],"endpoints":["codex","chatgpt_work"],"service_tier":"fast","eligibility":"chatgpt_sign_in_included_usage"},
+      "validity": {"basis":"current_policy","from":{"value":"2026-11-17","precision":"date"}},
+      "sources": [{"url":"https://learn.chatgpt.com/docs/pricing","revision":"speed-policy-observed-2026-11-30","verified_on":"2026-11-30","kind":"vendor_current"}],
+      "currency": "USD",
+      "unit": "multiplier",
+      "policy": {"policy_id":"openai.gpt-6.2.subscription.fast.included","kind":"speed_multiplier","multiplier":"2"}
+    },
+    {
+      "id": "gpt-6.1-sol.subscription.fast.included",
+      "selector": {"provider":"openai","channel":"chatgpt_subscription","models":["gpt-6.1-sol"],"endpoints":["codex","chatgpt_work"],"service_tier":"fast","eligibility":"chatgpt_sign_in_included_usage"},
+      "validity": {"basis":"current_policy","from":{"value":"2026-09-29","precision":"date"}},
+      "sources": [{"url":"https://learn.chatgpt.com/docs/pricing","revision":"speed-policy-observed-2026-11-30","verified_on":"2026-11-30","kind":"vendor_current"}],
+      "currency": "USD",
+      "unit": "multiplier",
+      "policy": {"policy_id":"openai.gpt-6.1-sol.subscription.fast.included","kind":"speed_multiplier","multiplier":"2.5"}
+    },
+    {
+      "id": "gpt-6.1-terra.subscription.fast.included",
+      "selector": {"provider":"openai","channel":"chatgpt_subscription","models":["gpt-6.1-terra"],"endpoints":["codex","chatgpt_work"],"service_tier":"fast","eligibility":"chatgpt_sign_in_included_usage"},
+      "validity": {"basis":"current_policy","from":{"value":"2026-10-26","precision":"date"}},
+      "sources": [{"url":"https://learn.chatgpt.com/docs/pricing","revision":"speed-policy-observed-2026-11-30","verified_on":"2026-11-30","kind":"vendor_current"}],
+      "currency": "USD",
+      "unit": "multiplier",
+      "policy": {"policy_id":"openai.gpt-6.1-terra.subscription.fast.included","kind":"speed_multiplier","multiplier":"2.5"}
+    },
+    {
+      "id": "gpt-6-astra.subscription.fast.included",
+      "selector": {"provider":"openai","channel":"chatgpt_subscription","models":["gpt-6-astra"],"endpoints":["codex","chatgpt_work"],"service_tier":"fast","eligibility":"chatgpt_sign_in_included_usage"},
+      "validity": {"basis":"current_policy","from":{"value":"2026-09-04","precision":"date"}},
+      "sources": [{"url":"https://learn.chatgpt.com/docs/pricing","revision":"speed-policy-observed-2026-11-30","verified_on":"2026-11-30","kind":"vendor_current"}],
+      "currency": "USD",
+      "unit": "multiplier",
+      "policy": {"policy_id":"openai.gpt-6-astra.subscription.fast.included","kind":"speed_multiplier","multiplier":"2.5"}
+    },
+    {
+      "id": "gpt-6.subscription.fast.included",
+      "selector": {"provider":"openai","channel":"chatgpt_subscription","models":["gpt-6-sol","gpt-6-luna"],"endpoints":["codex","chatgpt_work"],"service_tier":"fast","eligibility":"chatgpt_sign_in_included_usage"},
+      "validity": {"basis":"current_policy","from":{"value":"2026-09-22","precision":"date"}},
+      "sources": [{"url":"https://learn.chatgpt.com/docs/pricing","revision":"speed-policy-observed-2026-11-30","verified_on":"2026-11-30","kind":"vendor_current"}],
+      "currency": "USD",
+      "unit": "multiplier",
+      "policy": {"policy_id":"openai.gpt-6.subscription.fast.included","kind":"speed_multiplier","multiplier":"2.5"}
+    },
+    {
+      "id": "gpt-6-astra.subscription.ultrafast.included",
+      "selector": {"provider":"openai","channel":"chatgpt_subscription","models":["gpt-6-astra"],"endpoints":["codex","chatgpt_work"],"service_tier":"ultrafast","eligibility":"chatgpt_sign_in_included_usage"},
+      "validity": {"basis":"current_policy","from":{"value":"2026-09-04","precision":"date"}},
+      "sources": [{"url":"https://learn.chatgpt.com/docs/pricing","revision":"speed-policy-observed-2026-11-30","verified_on":"2026-11-30","kind":"vendor_current"}],
+      "currency": "USD",
+      "unit": "multiplier",
+      "policy": {"policy_id":"openai.gpt-6-astra.subscription.ultrafast.included","kind":"speed_multiplier","multiplier":"8"}
+    },
+    {
+      "id": "gpt-6.1-sol.subscription.ultrafast.included",
+      "selector": {"provider":"openai","channel":"chatgpt_subscription","models":["gpt-6.1-sol"],"endpoints":["codex","chatgpt_work"],"service_tier":"ultrafast","eligibility":"chatgpt_sign_in_included_usage"},
+      "validity": {"basis":"current_policy","from":{"value":"2026-09-29","precision":"date"}},
+      "sources": [{"url":"https://learn.chatgpt.com/docs/pricing","revision":"speed-policy-observed-2026-11-30","verified_on":"2026-11-30","kind":"vendor_current"}],
+      "currency": "USD",
+      "unit": "multiplier",
+      "policy": {"policy_id":"openai.gpt-6.1-sol.subscription.ultrafast.included","kind":"speed_multiplier","multiplier":"8"}
     }
   ]
 }

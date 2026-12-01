@@ -522,8 +522,9 @@ final class WidgetPresentationTests: XCTestCase {
 
 	@MainActor
 	func testLargeBottomAnchorsAreAttached() throws {
-		let incomplete = try widgetFixture("snapshot-complete")
-		let priced = try snapshotWithPricedToday(incomplete, client: "all")
+		let snapshot = try widgetFixture("snapshot-complete")
+		let incomplete = try snapshotWithUnpricedToday(snapshot, client: "all")
+		let priced = try snapshotWithPricedToday(snapshot, client: "all")
 		let size = WidgetLayoutContract.canvas(.systemLarge)
 
 		for (kind, snapshot) in [(AgentDeckWidgetKind.composition, priced), (.trust, incomplete)] {
@@ -770,7 +771,7 @@ final class WidgetPresentationTests: XCTestCase {
 	}
 
 	func testTrustKeepsTheUnattributedAmountWhenPricingIsIncomplete() throws {
-		let snapshot = try widgetFixture("snapshot-complete")
+		let snapshot = try snapshotWithUnpricedToday(widgetFixture("snapshot-complete"), client: "all")
 		let now = try XCTUnwrap(WidgetTimelinePolicy.date(snapshot.generatedAt))
 		let entry = AgentDeckWidgetEntry(
 			date: now, snapshot: snapshot, kind: .trust,
@@ -813,6 +814,13 @@ final class WidgetPresentationTests: XCTestCase {
 		XCTAssertEqual(model.trustTiers.first { $0.quality == "unattributed" }?.amount, .cost("$0.25"))
 		XCTAssertFalse(model.trustCostIncomplete)
 		XCTAssertEqual(model.trustPricing?.coverage, "100.00")
+
+		let unpriced = WidgetSurfaceModel(entry: AgentDeckWidgetEntry(
+			date: now, snapshot: try snapshotWithUnpricedToday(snapshot, client: "all"), kind: .trust,
+			client: .all, period: .today, isPlaceholder: false
+		), now: now)
+		XCTAssertFalse(unpriced.trustTiers.contains { $0.costIncomplete })
+		XCTAssertTrue(unpriced.trustCostIncomplete, "missing prices alone leave the cost incomplete")
 	}
 
 	private func expectedSections(_ kind: AgentDeckWidgetKind, family: WidgetFamily) -> [String] {

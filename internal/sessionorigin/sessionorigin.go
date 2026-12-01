@@ -39,6 +39,9 @@ const (
 	RuleCodexOTelTUIBackgroundV1 = "codex-otel-tui-background-v1"
 	RuleCodexOTelExecWorkV1      = "codex-otel-exec-work-v1"
 	RuleDefaultWorkV1            = "default-work-v1"
+	RuleClaudeMemObserverPathV1  = "claude-mem-observer-path-v1"
+	RuleClaudeLocalCommandV2     = "claude-local-command-v2"
+	RuleCodexGuardianReviewV1    = "codex-guardian-review-v1"
 )
 
 // Classification reason codes are a closed, externally stable enum

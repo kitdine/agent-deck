@@ -38,7 +38,7 @@ place for that answer, and it is the one number it does not have.
 | The product reads local session records for both clients and derives cost | `docs/specs/cli-design.md:28` |
 | It already walks `~/.codex/sessions` | `internal/session/session.go:247` |
 | It already surgically edits `~/.claude/settings.json`, managing the top-level `hooks` key while preserving everything else | `internal/usagehook/config.go`, `topLevelValueSpan` / `insertTopLevelValue` |
-| It already makes one kind of network request: `price update` fetching a public LiteLLM price table | `internal/usage/price_update.go` |
+| It already makes one kind of network request: `price update` fetching a public models.dev price snapshot | `internal/usage/price_update.go` |
 | It already resolves the current provider per client without decrypting credentials | `provider.Service.Current`, `internal/provider/service.go:692`; `OfficialProviderName` at `:118` |
 
 The price-update path matters because it establishes that AgentDeck performs

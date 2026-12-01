@@ -583,24 +583,38 @@ func TestProviderRecoverGoldenUsesEmptyArrayAndStableOperationDTO(t *testing.T) 
 	assertNoExportedJSONFields(t, mustJSON(t, operation))
 }
 
+func validModelsDevFixture(t *testing.T, body string) string {
+	t.Helper()
+	var providers map[string]struct {
+		Models map[string]json.RawMessage `json:"models"`
+	}
+	if err := json.Unmarshal([]byte(body), &providers); err != nil {
+		t.Fatal(err)
+	}
+	for vendor, minimum := range map[string]int{"openai": 90, "anthropic": 12} {
+		provider := providers[vendor]
+		if provider.Models == nil {
+			provider.Models = map[string]json.RawMessage{}
+		}
+		for i := 0; len(provider.Models) < minimum; i++ {
+			provider.Models[fmt.Sprintf("%s-fixture-%02d", vendor, i)] = json.RawMessage(`{"cost":{"input":1,"output":2}}`)
+		}
+		providers[vendor] = provider
+	}
+	return string(mustJSON(t, providers))
+}
+
 func TestPriceUpdateGoldenUsesInjectedTransport(t *testing.T) {
-	commit := "abcdefabcdefabcdefabcdefabcdefabcdefabcd"
-	body := `{"gpt":{"litellm_provider":"openai","input_cost_per_token":0.000002,"output_cost_per_token":0.00001,"cache_read_input_token_cost":0.0000002}}`
-	latestURL := "https://api.github.com/repos/BerriAI/litellm/commits/main"
-	priceURL := "https://raw.githubusercontent.com/BerriAI/litellm/" + commit + "/model_prices_and_context_window.json"
+	body := validModelsDevFixture(t, `{"openai":{"models":{"gpt":{"cost":{"input":2,"output":10,"cache_read":0.2}}}}}`)
 	var requests []string
 	previous := usage.PriceHTTPClient
 	usage.PriceHTTPClient = func() *http.Client {
 		return &http.Client{Transport: contractRoundTrip(func(request *http.Request) (*http.Response, error) {
 			requests = append(requests, request.URL.String())
-			switch request.URL.String() {
-			case latestURL:
-				return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(`{"sha":"` + commit + `"}`)), Header: make(http.Header)}, nil
-			case priceURL:
-				return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
-			default:
+			if request.URL.String() != usage.ModelsDevURL {
 				return nil, fmt.Errorf("unexpected URL %s", request.URL)
 			}
+			return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 		})}
 	}
 	t.Cleanup(func() { usage.PriceHTTPClient = previous })
@@ -614,8 +628,12 @@ func TestPriceUpdateGoldenUsesInjectedTransport(t *testing.T) {
 		Data map[string]any `json:"data"`
 	}
 	wantHash := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
-	if err := json.Unmarshal(stdout.Bytes(), &envelope); err != nil || envelope.Data["models"] != float64(1) || envelope.Data["commit_sha"] != commit || envelope.Data["content_sha256"] != wantHash {
+	if err := json.Unmarshal(stdout.Bytes(), &envelope); err != nil || envelope.Data["models"] != float64(102) ||
+		envelope.Data["source_url"] != usage.ModelsDevURL || envelope.Data["content_sha256"] != wantHash {
 		t.Fatalf("price update golden = %#v, %v", envelope, err)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, fmt.Sprint(envelope.Data["retrieved_at"])); err != nil {
+		t.Fatalf("missing retrieval time: %+v", envelope.Data)
 	}
 	var statusOutput bytes.Buffer
 	if err := run([]string{"--state-dir", state, "--format", "json", "price", "status"}, bytes.NewReader(nil), &statusOutput); err != nil {
@@ -624,20 +642,76 @@ func TestPriceUpdateGoldenUsesInjectedTransport(t *testing.T) {
 	var statusEnvelope struct {
 		Data map[string]any `json:"data"`
 	}
-	if err := json.Unmarshal(statusOutput.Bytes(), &statusEnvelope); err != nil || statusEnvelope.Data["content_sha256"] != envelope.Data["content_sha256"] {
+	if err := json.Unmarshal(statusOutput.Bytes(), &statusEnvelope); err != nil ||
+		statusEnvelope.Data["content_sha256"] != envelope.Data["content_sha256"] {
 		t.Fatalf("price status golden = %#v, %v", statusEnvelope, err)
 	}
-	requests = nil
-	stdout.Reset()
-	if err := run([]string{"--state-dir", filepath.Join(t.TempDir(), "pinned-state"), "--format", "json", "price", "update", "--commit", commit}, bytes.NewReader(nil), &stdout); err != nil {
+	root := t.TempDir()
+	snapshot := filepath.Join(root, "models.dev.json")
+	if err := os.WriteFile(snapshot, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if len(requests) != 1 || requests[0] != priceURL {
-		t.Fatalf("pinned price update requests = %v", requests)
+	stdout.Reset()
+	if err := run([]string{"--state-dir", filepath.Join(root, "local-state"), "--format", "json", "price", "update", "--file", snapshot}, bytes.NewReader(nil), &stdout); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 1 || requests[0] != usage.ModelsDevURL {
+		t.Fatalf("local import made a remote request: %v", requests)
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &envelope); err != nil || envelope.Data["content_sha256"] != wantHash {
+		t.Fatalf("local import = %+v, %v", envelope, err)
 	}
 }
 
-func TestPriceUpdateRejectsInvalidCommitBeforeStateOrNetwork(t *testing.T) {
+func TestModelsDevCLIUsesSingleFormattedCost(t *testing.T) {
+	for _, tc := range []struct{ status, amount, want string }{
+		{"complete", "7158.695571795", "USD 7158.70"},
+		{"complete", "0.000010000", "<$0.01"},
+		{"complete", "0", "USD 0.00"},
+		{"partial", "12.134", "≈USD 12.13"},
+		{"unavailable", "", "Unavailable"},
+	} {
+		price := usage.PricingAmount{Status: tc.status, Currency: "USD"}
+		report := &usage.PricingReport{Reasons: []string{usage.ActivityCoverageUnavailable}}
+		if tc.status == "complete" {
+			price.Amount = &tc.amount
+		}
+		if tc.status == "partial" {
+			price.KnownAmount = &tc.amount
+			report.UnpricedModels = []string{"fixture-alpha", "fixture-beta"}
+		}
+		report.APIEquivalent = price
+		fields := requestPricingFields(report, false)
+		want := []priceTextField{{"COST", tc.want}}
+		if tc.status == "partial" {
+			want = append(want, priceTextField{"UNPRICED", "fixture-alpha, fixture-beta"})
+		}
+		if !reflect.DeepEqual(fields, want) {
+			t.Errorf("%s output %+v, want %+v", tc.status, fields, want)
+		}
+	}
+	stats := usageStatsTextFixture()
+	amount := "12.134"
+	stats.Totals.Pricing = &usage.PricingReport{
+		APIEquivalent:  usage.PricingAmount{Currency: "USD", Status: "partial", KnownAmount: &amount},
+		UnpricedModels: []string{"fixture-alpha\x1b[31m", "fixture-beta"},
+	}
+	var rendered bytes.Buffer
+	if err := renderUsageStatsWithOptions(&rendered, stats, usageTextRenderOptions{width: 100}); err != nil {
+		t.Fatal(err)
+	}
+	text := rendered.String()
+	if strings.Count(text, "UNPRICED fixture-alpha, fixture-beta") != 1 || strings.Contains(text, "\x1b") || strings.Contains(text, "COVERAGE ─") {
+		t.Fatalf("modern coverage text = %q", text)
+	}
+	var out, stderr bytes.Buffer
+	exit := execute([]string{"--state-dir", filepath.Join(t.TempDir(), "state"), "price", "list", "--provider", "openrouter"}, bytes.NewReader(nil), &out, &stderr)
+	if exit != 2 || !strings.Contains(stderr.String(), "unknown first-party price provider") {
+		t.Fatalf("invalid provider exit=%d output=%q error=%q", exit, out.String(), stderr.String())
+	}
+}
+
+func TestPriceUpdateRejectsRemovedCommitFlagBeforeStateOrNetwork(t *testing.T) {
 	previous := usage.PriceHTTPClient
 	networkCalled := false
 	usage.PriceHTTPClient = func() *http.Client {
@@ -649,7 +723,7 @@ func TestPriceUpdateRejectsInvalidCommitBeforeStateOrNetwork(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	exit := execute([]string{"--state-dir", state, "--format", "json", "price", "update", "--commit", "bad"}, bytes.NewReader(nil), &stdout, &stderr)
 	if exit != 2 || stdout.Len() != 0 {
-		t.Fatalf("invalid commit exit=%d stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
+		t.Fatalf("removed flag exit=%d stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
 	}
 	var envelope struct {
 		Error struct {
@@ -657,13 +731,13 @@ func TestPriceUpdateRejectsInvalidCommitBeforeStateOrNetwork(t *testing.T) {
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(stderr.Bytes(), &envelope); err != nil || envelope.Error.Code != "invalid_argument" {
-		t.Fatalf("invalid commit envelope = %#v, %v", envelope, err)
+		t.Fatalf("removed flag envelope = %#v, %v", envelope, err)
 	}
 	if networkCalled {
-		t.Fatal("invalid commit initialized the HTTP client")
+		t.Fatal("removed flag initialized the HTTP client")
 	}
 	if _, err := os.Stat(state); !os.IsNotExist(err) {
-		t.Fatalf("invalid commit created state: %v", err)
+		t.Fatalf("removed flag created state: %v", err)
 	}
 }
 

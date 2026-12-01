@@ -18,16 +18,17 @@ type RequestFacts struct {
 	ObservedAt      string `json:"observed_at"`
 	Association     string `json:"association"`
 
-	InputTokens      *int64                  `json:"input_tokens,omitempty"`
-	CachedReadTokens *int64                  `json:"cached_read_tokens,omitempty"`
-	CacheWriteTokens *int64                  `json:"cache_write_tokens,omitempty"`
-	OutputTokens     *int64                  `json:"output_tokens,omitempty"`
-	CacheWrite5m     *int64                  `json:"cache_write_5m_tokens,omitempty"`
-	CacheWrite1h     *int64                  `json:"cache_write_1h_tokens,omitempty"`
-	CacheWrite30m    *int64                  `json:"cache_write_30m_tokens,omitempty"`
-	CacheWrite12h    *int64                  `json:"cache_write_12h_tokens,omitempty"`
-	ExecutedTier     string                  `json:"executed_tier,omitempty"`
-	Pricing          *RequestPricingEvidence `json:"pricing_evidence,omitempty"`
+	ContextInputTokens *int64                  `json:"context_input_tokens,omitempty"`
+	InputTokens        *int64                  `json:"input_tokens,omitempty"`
+	CachedReadTokens   *int64                  `json:"cached_read_tokens,omitempty"`
+	CacheWriteTokens   *int64                  `json:"cache_write_tokens,omitempty"`
+	OutputTokens       *int64                  `json:"output_tokens,omitempty"`
+	CacheWrite5m       *int64                  `json:"cache_write_5m_tokens,omitempty"`
+	CacheWrite1h       *int64                  `json:"cache_write_1h_tokens,omitempty"`
+	CacheWrite30m      *int64                  `json:"cache_write_30m_tokens,omitempty"`
+	CacheWrite12h      *int64                  `json:"cache_write_12h_tokens,omitempty"`
+	ExecutedTier       string                  `json:"executed_tier,omitempty"`
+	Pricing            *RequestPricingEvidence `json:"pricing_evidence,omitempty"`
 }
 
 var producerVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[-+](?:alpha|beta|rc|dev)(?:[.-]?[0-9]+)?)?$`)
@@ -68,6 +69,9 @@ func codexRequestFacts(last map[string]any, admitted map[string]int64, at, versi
 			continue
 		}
 		if counts[field[1]] != admitted[field[1]] {
+			if input := requestCount(last, "input_tokens"); input != nil {
+				return &RequestFacts{Source: "codex_jsonl", ProducerVersion: version, ObservedAt: at, Association: "last_usage_context_only", ContextInputTokens: input}
+			}
 			return nil
 		}
 		matched = matched || counts[field[1]] > 0
@@ -85,18 +89,47 @@ func codexRequestFacts(last map[string]any, admitted map[string]int64, at, versi
 	}
 }
 
+type codexPricingCursor struct {
+	Tier     string `json:"tier,omitempty"`
+	Guardian bool   `json:"guardian,omitempty"`
+	ChatGPT  bool   `json:"chatgpt,omitempty"`
+}
+
+func (c *codexPricingCursor) observeSettings(payload map[string]any) {
+	settings, ok := payload["thread_settings"].(map[string]any)
+	if !ok {
+		return
+	}
+	c.Tier = pricingTier(stringValue(settings, "service_tier"))
+	requiresAuth, _ := settings["requires_openai_auth"].(bool)
+	provider := stringValue(settings, "model_provider_id")
+	c.ChatGPT = stringValue(settings, "auth_mode") == "chatgpt" ||
+		requiresAuth && (provider == "" || provider == "openai" || provider == "official")
+}
+
+func (c codexPricingCursor) facts(facts *RequestFacts, at, version string) *RequestFacts {
+	if c == (codexPricingCursor{}) {
+		return facts
+	}
+	if facts == nil {
+		facts = &RequestFacts{Source: "codex_jsonl", ProducerVersion: version, ObservedAt: at, Association: "rollout_settings"}
+	}
+	facts.ExecutedTier = c.Tier
+	if c.Guardian || c.ChatGPT {
+		facts.Pricing = &RequestPricingEvidence{ChatGPT: c.ChatGPT}
+		if c.Guardian {
+			facts.Pricing.Activity = "guardian_approval"
+		}
+	}
+	return facts
+}
+
 func claudeRequestFacts(usage, creation map[string]any, at, version string) *RequestFacts {
 	facts := &RequestFacts{
 		Source: "claude_jsonl", ProducerVersion: requestProducerVersion(version), ObservedAt: at, Association: "assistant_message_usage",
 		InputTokens: requestCount(usage, "input_tokens"), CachedReadTokens: requestCount(usage, "cache_read_input_tokens"),
 		CacheWriteTokens: requestCount(usage, "cache_creation_input_tokens"), OutputTokens: requestCount(usage, "output_tokens"),
 		CacheWrite5m: requestCount(creation, "ephemeral_5m_input_tokens"), CacheWrite1h: requestCount(creation, "ephemeral_1h_input_tokens"),
-	}
-	// The response states where inference ran. Other values, such as the empty
-	// one gateways report, prove no region.
-	switch region := stringValue(usage, "inference_geo"); region {
-	case "global", "us":
-		facts.Pricing = &RequestPricingEvidence{Region: region}
 	}
 	// Anthropic's response usage reports processing speed independently of
 	// priority capacity. Only the speed field proves Fast or Standard.
@@ -117,6 +150,11 @@ func encodeRequestFacts(event Event) (sql.NullString, error) {
 	}
 	facts := *event.Facts
 	facts.ObservedAt = event.EventAt
+	if facts.Pricing != nil {
+		pricing := *facts.Pricing
+		pricing.Region, pricing.APIEndpoint, pricing.ChannelEndpoint = "", "", ""
+		facts.Pricing = &pricing
+	}
 	raw, err := json.Marshal(facts)
 	return sql.NullString{String: string(raw), Valid: err == nil}, err
 }

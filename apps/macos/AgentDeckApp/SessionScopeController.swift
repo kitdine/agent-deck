@@ -30,6 +30,7 @@ final class SessionScopeController {
 	/// Which publication the accepted view was checked against. A later
 	/// publication makes it a candidate for replacement, not invalid.
 	private(set) var acceptedPublication: String?
+	private(set) var acceptedTimezone: String?
 
 	@ObservationIgnored private var scopeInitialized = false
 	/// Every request and every new open takes a new generation; an answer for
@@ -57,12 +58,13 @@ final class SessionScopeController {
 		adoptDefault(defaults)
 	}
 
-	/// Scope buttons are inert while a request is pending and after one failed
-	/// with a previous view still shown; retry is the way forward then.
+	/// Scope buttons are inert while another selection is pending and after a
+	/// request failed with a previous view still shown; retry is the way
+	/// forward then. Reading the shown selection again blocks nothing.
 	var acceptsChoices: Bool {
 		switch request {
 		case .idle: true
-		case .loading: false
+		case let .loading(selection): selection == accepted?.selection
 		case .failed: accepted == nil
 		}
 	}
@@ -93,25 +95,26 @@ final class SessionScopeController {
 	/// the default scope starts no read.
 	func synchronize(
 		client: String, period: String, embedded: DesktopSessionScopeFieldV1, publication: String?,
+		timezone: String? = nil,
 		preloaded: (DesktopSessionScopeSelectionV1) -> DesktopSessionScopeViewV1? = { _ in nil }
 	) async {
 		adoptDefault(embedded.view?.default)
 		guard let scope = requestedScope else { return }
 		let desired = DesktopSessionScopeSelectionV1(scope: scope, client: client, period: period)
 		if case let .failed(failed) = request, failed == desired { return }
-		if let accepted, accepted.selection == desired, acceptedPublication == publication {
+		if let accepted, accepted.selection == desired, acceptedPublication == publication, hasRecentRows(accepted) {
 			// Returning to the shown view ends the read that left it, so its
 			// late answer cannot replace this selection.
 			generation &+= 1
 			request = .idle
 			return
 		}
-		if let view = embedded.view, view.available, view.selection == desired {
-			accept(view, publication: publication)
+		if let view = embedded.view, view.available, view.selection == desired, hasRecentRows(view) {
+			accept(view, publication: publication, timezone: timezone)
 			return
 		}
-		if let view = preloaded(desired), view.available, view.selection == desired {
-			accept(view, publication: publication)
+		if let view = preloaded(desired), view.available, view.selection == desired, hasRecentRows(view) {
+			accept(view, publication: publication, timezone: timezone)
 			return
 		}
 		// The publication's own view is the previous data a first request
@@ -119,8 +122,9 @@ final class SessionScopeController {
 		if accepted == nil, let view = embedded.view, view.available {
 			accepted = view
 			acceptedPublication = publication
+			acceptedTimezone = timezone
 		}
-		await load(desired, publication: publication)
+		await load(desired, publication: publication, timezone: timezone)
 	}
 
 	/// The scope this open shows before `synchronize` has run: an explicit
@@ -145,9 +149,14 @@ final class SessionScopeController {
 	}
 
 	/// Retries exactly the failed selection.
-	func retry(publication: String?) async {
+	func retry(publication: String?, timezone: String? = nil) async {
 		guard case let .failed(selection) = request else { return }
-		await load(selection, publication: publication)
+		await load(selection, publication: publication, timezone: timezone)
+	}
+
+	private func hasRecentRows(_ view: DesktopSessionScopeViewV1) -> Bool {
+		// Previously published snapshots can still carry the old five-row cap.
+		view.recent.count != 5 || min(recentLimit, view.counts?.sessions ?? 0) <= 5
 	}
 
 	private func adoptDefault(_ defaults: DesktopSessionScopeDefaultV1?) {
@@ -156,15 +165,16 @@ final class SessionScopeController {
 		scopeInitialized = true
 	}
 
-	private func accept(_ view: DesktopSessionScopeViewV1, publication: String?) {
+	private func accept(_ view: DesktopSessionScopeViewV1, publication: String?, timezone: String?) {
 		generation &+= 1
 		accepted = view
 		acceptedPublication = publication
+		acceptedTimezone = timezone
 		request = .idle
 		failureReason = nil
 	}
 
-	private func load(_ selection: DesktopSessionScopeSelectionV1, publication: String?) async {
+	private func load(_ selection: DesktopSessionScopeSelectionV1, publication: String?, timezone: String?) async {
 		generation &+= 1
 		let id = generation
 		request = .loading(selection)
@@ -181,9 +191,7 @@ final class SessionScopeController {
 				failureReason = view.reason
 				return
 			}
-			accepted = view
-			acceptedPublication = publication
-			request = .idle
+			accept(view, publication: publication, timezone: timezone)
 		} catch {
 			guard isCurrent(id, selection) else { return }
 			// A cancelled wait (the window closed or the panel left) is not a
@@ -221,49 +229,69 @@ struct SessionScopeChoice: Identifiable, Equatable, Sendable {
 	let pressed: Bool
 }
 
-/// A session's read-only origin detail. It carries only the architecture's
+/// What the detail of one session shows. It carries only the architecture's
 /// safe fields: no path, text, prompt, or credential.
-struct SessionOriginDetailModel: Equatable, Sendable {
-	let sessionID: String
+struct SessionDetailModel: Equatable, Sendable {
+	let title: String
 	let subtitle: String
-	let effective: String
-	let automatic: String
-	let reason: String
-	let ruleVersion: String
-	let override: String
-	let overrideRevision: String
+	let category: String
+	let corrected: Bool
+	/// How the category came about, shown on the category row only.
+	let origin: [String]
+	let duration: String
+	let lastActivity: String
+	let sessionID: String
 	let command: String
 }
 
 struct SessionScopeRow: Identifiable, Equatable, Sendable {
 	let id: String
+	let client: String
+	let clientLabel: String
 	let title: String
+	/// Only where auxiliary sessions are listed among others.
+	let tag: String?
 	let detail: String
-	let classLabel: String
-	let when: String
-	let origin: SessionOriginDetailModel
+	let duration: String
+	let age: String
+	let session: SessionDetailModel
+}
+
+struct SessionProjectRow: Identifiable, Equatable, Sendable {
+	let id: String
+	let label: String
+	let sessions: String
+	let duration: String
+	let note: String?
+}
+
+/// One line saying that what is shown is not the current data of the chosen
+/// scope. Everything else about the scope is behind its icon.
+struct SessionScopeNotice: Equatable, Sendable {
+	let text: String
+	var isLoading = false
+	var canRetry = false
 }
 
 struct SessionScopePanelModel: Equatable, Sendable {
 	let state: SessionScopeSurfaceState
-	let choices: [SessionScopeChoice]
-	let choicesEnabled: Bool
+	var choices: [SessionScopeChoice] = []
+	var choicesEnabled = false
 	/// Identity of the selection the shown figures answer; a change closes an
 	/// open detail, whose identity would no longer match.
-	let selectionKey: String
-	let selectionLine: String?
-	let notice: String?
-	let unknownLine: String?
-	let snapshotTime: String?
-	let retryLabel: String?
-	let hint: String?
-	let stats: [StatChip]
-	let missingDurationNote: String?
-	let rows: [SessionScopeRow]
-	let emptyCopy: String?
-	let workSignals: WorkSignalPanelModel
+	var selectionKey = ""
+	var scopeHint: [String] = []
+	var notice: SessionScopeNotice?
+	/// Why there is no list at all.
+	var message: String?
+	var stats: [StatChip] = []
+	var projects: [SessionProjectRow] = []
+	var moreProjects = 0
+	var rows: [SessionScopeRow] = []
+	var emptyCopy: String?
+	var workSignals: WorkSignalPanelModel
 	/// The one result or failure summary the live region speaks.
-	let announcement: String?
+	var announcement: String?
 }
 
 /// Classification copy. The reason enum is closed, but a code this App does
@@ -285,6 +313,9 @@ enum SessionOriginCopy {
         switch rule {
         case "codex-otel-tui-background-v1": return " · " + t(DesktopCopy.originTUIInference)
         case "codex-otel-exec-work-v1": return " · " + t(DesktopCopy.originExecDefault)
+        case "claude-mem-observer-path-v1": return " · " + t(DesktopCopy.originObserverPath)
+        case "claude-local-command-v2": return " · " + t(DesktopCopy.originLocalCommand)
+        case "codex-guardian-review-v1": return " · " + t(DesktopCopy.originGuardianReview)
         default: return ""
         }
     }
@@ -322,26 +353,25 @@ enum SessionOriginCopy {
 		"'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
 	}
 
-	/// The time a view was published, always stated in UTC so a reader in
-	/// another zone sees the same instant the producer recorded.
-	static func snapshotTime(_ value: String) -> String? {
-		guard let date = DesktopFormat.timestamp(value) else { return nil }
-		var style = Date.FormatStyle(date: .numeric, time: .shortened).locale(DesktopLocale.current)
-		style.timeZone = TimeZone(identifier: "UTC") ?? .gmt
-		return "\(date.formatted(style)) UTC"
+	/// `8月18日 14:30`, in the reader's own zone and always in 24 hours.
+	static func time(_ value: String?) -> String? {
+		guard let value, let date = DesktopFormat.timestamp(value) else { return nil }
+		let formatter = DateFormatter()
+		formatter.locale = DesktopLocale.current
+		formatter.timeZone = .current
+		formatter.setLocalizedDateFormatFromTemplate("MMMdHHmm")
+		return formatter.string(from: date)
 	}
 
-	/// A known-duration subtotal: nil is unmeasured and shows a dash; 0 is a
-	/// trusted empty selection and shows zero, never a dash.
-	static func knownDuration(milliseconds: Int64?) -> String {
+	/// nil is unmeasured and shows a dash; 0 is a trusted empty selection.
+	/// `missing` sessions make the sum a part.
+	static func duration(milliseconds: Int64?, missing: Int = 0) -> String {
 		guard let milliseconds else { return "—" }
-		let seconds = max(0, milliseconds / 1000)
-		guard seconds >= 60 else {
-			return Duration.seconds(0).formatted(
-				.units(allowed: [.minutes], width: .narrow, zeroValueUnits: .show(length: 1)).locale(DesktopLocale.current)
-			)
-		}
-		return DesktopFormat.duration(seconds)
+		return (missing > 0 ? "≈" : "") + DesktopFormat.span(seconds: max(0, milliseconds / 1000))
+	}
+
+	static func missingDuration(_ count: Int) -> String? {
+		count > 0 ? t(DesktopCopy.sessionScopeMissingDuration, Int64(count)) : nil
 	}
 }
 
@@ -373,192 +403,219 @@ extension MenuBarViewModel {
 		await sessionScope.synchronize(
 			client: selectedClient, period: selectedPeriod,
 			embedded: sessionScopeField, publication: sessionScopePublicationKey,
+			timezone: coordinator.servingHeader?.timezone ?? "Local",
 			preloaded: { [coordinator, key = sessionScopePublicationKey] in coordinator.sessionScopeBatchView($0, publication: key) }
 		)
 	}
 
 	func retrySessionScope() async {
-		await sessionScope.retry(publication: sessionScopePublicationKey)
+		await sessionScope.retry(publication: sessionScopePublicationKey, timezone: coordinator.servingHeader?.timezone ?? "Local")
+	}
+
+	var sessionScopeRequestedSelectionKey: String {
+		[sessionScope.effectiveScope(defaults: sessionScopeField.view?.default)?.rawValue ?? "-", selectedClient, selectedPeriod]
+			.joined(separator: "|")
 	}
 
 	/// The key that changes whenever the session area may need another view.
 	var sessionScopeSynchronizationKey: String {
-		[
-			sessionScope.effectiveScope(defaults: sessionScopeField.view?.default)?.rawValue ?? "-", selectedClient, selectedPeriod,
-			sessionScopePublicationKey ?? "-", sessionScopeField.view == nil ? "no-view" : "view",
-		].joined(separator: "|")
+		[sessionScopeRequestedSelectionKey, sessionScopePublicationKey ?? "-", sessionScopeField.view == nil ? "no-view" : "view"]
+			.joined(separator: "|")
 	}
 
 	/// Whether `sessionScopePanel` is ready, decided without building it. The
 	/// tab strip asks this for every tab on every layout; building the whole
 	/// panel model there cost each open and each tab switch several frames.
 	var sessionScopePanelIsReady: Bool {
-		guard case .present = sessionScopeField,
-			let view = sessionScope.displayedView(embedded: sessionScopeField, client: selectedClient, period: selectedPeriod)
-		else { return false }
+		guard let view = displayedSessionScope else { return false }
 		return view.selection != nil && view.counts != nil
+	}
+
+	private var sessionScopeSelectionAvailable: Bool {
+		isPeriodAvailable(selectedPeriod) &&
+			(snapshot?.usage.presentation.available != true || activeScope != nil)
+	}
+
+	private var displayedSessionScope: DesktopSessionScopeViewV1? {
+		guard sessionScopeSelectionAvailable, case .present = sessionScopeField,
+			let view = sessionScope.displayedView(embedded: sessionScopeField, client: selectedClient, period: selectedPeriod),
+			let selection = view.selection
+		else { return nil }
+		guard selection.period == "today" else { return view }
+		let zone = sessionScope.acceptedTimezone ?? coordinator.servingHeader?.timezone ?? "Local"
+		guard let timestamp = view.generatedAt.flatMap(DesktopTimestamp.date(from:)),
+			let timeZone = zone == "Local" ? TimeZone.current : TimeZone(identifier: zone)
+		else { return nil }
+		var calendar = Calendar(identifier: .gregorian)
+		calendar.timeZone = timeZone
+		return calendar.isDate(timestamp, inSameDayAs: currentDate) ? view : nil
 	}
 
 	var sessionScopePanel: SessionScopePanelModel {
 		let controller = sessionScope
+		let noSignals = workSignalPanel(nil, period: selectedPeriod, client: selectedClient)
+		guard sessionScopeSelectionAvailable else {
+			return SessionScopePanelModel(state: .unavailable, workSignals: noSignals)
+		}
 		switch sessionScopeField {
 		case .absent:
-			return SessionScopePanelModel.message(.legacy, notice: t(DesktopCopy.sessionScopeLegacy), hint: t(DesktopCopy.sessionScopeLegacyHint), signals: workSignalPanel(nil, period: selectedPeriod, client: selectedClient))
+			return SessionScopePanelModel(state: .legacy, message: t(DesktopCopy.sessionScopeLegacy), workSignals: noSignals)
 		case .invalid:
-			return SessionScopePanelModel.message(.unavailable, notice: t(DesktopCopy.sessionScopeUnavailable), hint: t(DesktopCopy.sessionScopeUnavailableHint), signals: workSignalPanel(nil, period: selectedPeriod, client: selectedClient))
+			return SessionScopePanelModel(state: .unavailable, notice: .init(text: t(DesktopCopy.sessionScopeUnavailable)), workSignals: noSignals)
 		case .present:
 			break
 		}
-		let displayed = controller.displayedView(embedded: sessionScopeField, client: selectedClient, period: selectedPeriod)
-		guard let view = displayed, let selection = view.selection, let counts = view.counts else {
-			if controller.effectiveScope(defaults: sessionScopeField.view?.default) == nil {
-				return SessionScopePanelModel.message(.defaultUnknown, notice: t(DesktopCopy.sessionScopeDefaultUnknown), hint: t(DesktopCopy.sessionScopeDefaultUnknownHint), signals: workSignalPanel(nil, period: selectedPeriod, client: selectedClient))
+		let requested = controller.effectiveScope(defaults: sessionScopeField.view?.default)
+		guard let view = displayedSessionScope, let selection = view.selection, let counts = view.counts else {
+			guard let requested else {
+				return SessionScopePanelModel(state: .defaultUnknown, message: t(DesktopCopy.sessionScopeDefaultUnknown), workSignals: noSignals)
 			}
-			return unavailableScopePanel(controller)
+			return unavailableScopePanel(controller, requested: requested, signals: noSignals)
 		}
-		let choices = DesktopSessionScopeV1.allCases.map {
-			SessionScopeChoice(id: $0, label: SessionOriginCopy.scope($0), pressed: $0 == selection.scope)
-		}
-		let unknown = view.originCoverage?.unknownCount
-		let unknownLine = selection.scope == .auxiliary ? nil
-			: unknown.map { t(DesktopCopy.sessionScopeUnknownIncluded, Int64($0)) } ?? t(DesktopCopy.sessionScopeUnknownUnavailable)
-		let hasOverride = view.recent.contains { $0.origin.override?.applied == true }
-		let reasons = Set(view.originCoverage?.reasons ?? [])
-		var notice: String?
-		var snapshotTime: String?
-		var retryLabel: String?
-		var announcement: String?
-		switch controller.request {
+		let scope = SessionOriginCopy.scope(selection.scope)
+		let time = SessionOriginCopy.time(view.generatedAt)
+		let stale = SessionScopeNotice(text: [t(DesktopCopy.sessionScopeStale), time].compactMap { $0 }.joined(separator: " · "))
+		let notice: SessionScopeNotice? = switch controller.request {
 		case let .loading(pending):
-			notice = pending == selection
-				? t(DesktopCopy.sessionScopeStale)
-				: t(DesktopCopy.sessionScopeLoading, SessionOriginCopy.scope(pending.scope), SessionOriginCopy.scope(selection.scope))
-			snapshotTime = view.generatedAt.flatMap(SessionOriginCopy.snapshotTime).map { t(DesktopCopy.sessionScopeSnapshotTime, $0) }
+			pending == selection ? stale : .init(text: t(DesktopCopy.sessionScopeLoading, SessionOriginCopy.scope(pending.scope)), isLoading: true)
 		case let .failed(failed):
-			notice = t(DesktopCopy.sessionScopeFailed, SessionOriginCopy.scope(failed.scope), SessionOriginCopy.scope(selection.scope))
-			snapshotTime = view.generatedAt.flatMap(SessionOriginCopy.snapshotTime).map { t(DesktopCopy.sessionScopeSnapshotTime, $0) }
-			retryLabel = t(DesktopCopy.sessionScopeRetry, SessionOriginCopy.scope(failed.scope))
-			announcement = notice
+			.init(text: t(DesktopCopy.sessionScopeFailed, SessionOriginCopy.scope(failed.scope), scope), canRetry: true)
 		case .idle:
-			if qualifiers.contains(.stale) {
-				notice = t(DesktopCopy.sessionScopeStale)
-				snapshotTime = view.generatedAt.flatMap(SessionOriginCopy.snapshotTime).map { t(DesktopCopy.sessionScopeSnapshotTime, $0) }
-			} else if reasons.contains("origin_source_unavailable") {
-				notice = t(DesktopCopy.sessionScopeSourceUnavailable)
-			} else if reasons.contains("origin_input_mismatch") {
-				notice = t(DesktopCopy.sessionScopeInputMismatch)
-			} else if view.originCoverage?.complete == false || unknown == nil {
-				notice = t(DesktopCopy.sessionScopePartial)
-			} else if counts.sessions == 0 {
-				notice = t(DesktopCopy.sessionScopeEmpty)
-			} else if hasOverride {
-				notice = t(DesktopCopy.sessionScopeOverride)
-			}
+			qualifiers.contains(.stale) ? stale : nil
 		}
-		if announcement == nil, case .idle = controller.request {
-			announcement = t(DesktopCopy.sessionScopeAnnouncement, SessionOriginCopy.scope(selection.scope), Int64(counts.sessions))
+		let announcement: String? = switch controller.request {
+		case .loading: nil
+		case .failed: notice?.text
+		case .idle: t(DesktopCopy.sessionScopeAnnouncement, scope, Int64(counts.sessions))
 		}
-		let rows = view.recent.map(sessionScopeRow)
-		let stats = [
-			StatChip(id: "sessions", label: t(DesktopCopy.sessionScopeSessions), value: DesktopFormat.count(Int64(counts.sessions)), note: nil),
-			StatChip(id: "projects", label: t(DesktopCopy.sessionsProjects), value: DesktopFormat.count(Int64(counts.projects)), note: nil),
-			StatChip(id: "known-duration", label: t(DesktopCopy.sessionScopeKnownDuration), value: SessionOriginCopy.knownDuration(milliseconds: counts.knownDurationMS), note: nil),
-		]
 		return SessionScopePanelModel(
 			state: .ready,
-			choices: choices,
+			choices: scopeChoices(selected: selection.scope),
 			choicesEnabled: controller.acceptsChoices,
 			selectionKey: "\(selection.scope.rawValue)|\(selection.client)|\(selection.period)",
-			selectionLine: [SessionOriginCopy.scope(selection.scope), sessionScopeClientLabel(selection.client), periodLabel(selection.period)].joined(separator: " · "),
+			scopeHint: scopeHint(view, scope: selection.scope),
 			notice: notice,
-			unknownLine: unknownLine,
-			snapshotTime: snapshotTime,
-			retryLabel: retryLabel,
-			hint: nil,
-			stats: stats,
-			missingDurationNote: counts.missingDurationCount > 0 ? t(DesktopCopy.sessionScopeMissingDuration, Int64(counts.missingDurationCount)) : nil,
-			rows: rows,
-			emptyCopy: rows.isEmpty ? t(DesktopCopy.sessionScopeNoMatches) : nil,
+			stats: counts.sessions == 0 ? [] : [
+				StatChip(id: "sessions-count", label: t(DesktopCopy.sessionsCount), value: DesktopFormat.count(Int64(counts.sessions))),
+				StatChip(id: "projects", label: t(DesktopCopy.sessionsProjects), value: DesktopFormat.count(Int64(counts.projects))),
+				StatChip(id: "duration", label: t(DesktopCopy.sessionsDuration),
+					value: SessionOriginCopy.duration(milliseconds: counts.knownDurationMS, missing: counts.missingDurationCount),
+					hint: SessionOriginCopy.missingDuration(counts.missingDurationCount).map { [$0] } ?? []),
+			],
+			projects: zip(sessionProjectIDs(view.projects.map(\.label)), view.projects).map { id, project in
+				SessionProjectRow(
+					id: id,
+					label: DesktopCopy.projectLabel(project.label),
+					sessions: t(project.sessions == 1 ? DesktopCopy.sessionsProjectCountOne : DesktopCopy.sessionsProjectCount, Int64(project.sessions)),
+					duration: SessionOriginCopy.duration(milliseconds: project.knownDurationMS, missing: project.missingDurationCount),
+					note: SessionOriginCopy.missingDuration(project.missingDurationCount)
+				)
+			},
+			moreProjects: view.projectsMore?.projects ?? 0,
+			rows: view.recent.map { sessionScopeRow($0, scope: selection.scope) },
+			emptyCopy: counts.sessions == 0 ? emptyScopeCopy(selection.scope) : nil,
 			workSignals: workSignalPanel(view.workSignals, period: selection.period, client: selection.client),
 			announcement: announcement
 		)
 	}
 
-	private func unavailableScopePanel(_ controller: SessionScopeController) -> SessionScopePanelModel {
-		let requested = controller.effectiveScope(defaults: sessionScopeField.view?.default)
-		let choices = DesktopSessionScopeV1.allCases.map {
-			SessionScopeChoice(id: $0, label: SessionOriginCopy.scope($0), pressed: $0 == requested)
+	/// Two repositories can share a label; repeats are numbered so every row
+	/// keeps its own identity.
+	private func sessionProjectIDs(_ labels: [String]) -> [String] {
+		var seen: [String: Int] = [:]
+		return labels.map { label in
+			seen[label, default: 0] += 1
+			return "\(seen[label] ?? 1)|\(label)"
 		}
-		var notice = t(DesktopCopy.sessionScopeUnavailable)
-		var hint: String? = t(DesktopCopy.sessionScopeUnavailableHint)
-		var retryLabel: String?
-		switch controller.request {
-		case let .loading(pending):
-			notice = t(DesktopCopy.sessionScopeLoadingFirst, SessionOriginCopy.scope(pending.scope))
-			hint = nil
-		case let .failed(failed):
-			retryLabel = t(DesktopCopy.sessionScopeRetry, SessionOriginCopy.scope(failed.scope))
-		case .idle:
-			break
+	}
+
+	private func scopeChoices(selected: DesktopSessionScopeV1) -> [SessionScopeChoice] {
+		DesktopSessionScopeV1.allCases.map { SessionScopeChoice(id: $0, label: SessionOriginCopy.scope($0), pressed: $0 == selected) }
+	}
+
+	private func emptyScopeCopy(_ scope: DesktopSessionScopeV1) -> String {
+		switch scope {
+		case .work: t(DesktopCopy.sessionScopeEmptyWork)
+		case .auxiliary: t(DesktopCopy.sessionScopeEmptyAuxiliary)
+		case .all: t(DesktopCopy.sessionScopeEmptyAll)
+		}
+	}
+
+	/// What the scope filters, and where its sessions stay when their origin
+	/// is not certain.
+	private func scopeHint(_ view: DesktopSessionScopeViewV1, scope: DesktopSessionScopeV1) -> [String] {
+		let reasons = Set(view.originCoverage?.reasons ?? [])
+		let unknown = view.originCoverage?.unknownCount
+		let origin: String? = if reasons.contains("origin_source_unavailable") {
+			t(DesktopCopy.sessionScopeSourceUnavailable)
+		} else if reasons.contains("origin_input_mismatch") {
+			t(DesktopCopy.sessionScopeInputMismatch)
+		} else if view.originCoverage?.complete == false || unknown == nil {
+			t(DesktopCopy.sessionScopePartial)
+		} else if view.recent.contains(where: { $0.origin.override?.applied == true }) {
+			t(DesktopCopy.sessionScopeOverride)
+		} else if let unknown, unknown > 0, scope != .auxiliary {
+			t(DesktopCopy.sessionScopeUnknownIncluded, Int64(unknown))
+		} else {
+			nil
+		}
+		return [t(DesktopCopy.sessionScopeNote), t(DesktopCopy.sessionScopeProjectsNote), origin].compactMap { $0 }
+	}
+
+	private func unavailableScopePanel(_ controller: SessionScopeController, requested: DesktopSessionScopeV1, signals: WorkSignalPanelModel) -> SessionScopePanelModel {
+		let unavailable = t(DesktopCopy.sessionScopeUnavailable)
+		let notice: SessionScopeNotice = switch controller.request {
+		case let .loading(pending): .init(text: t(DesktopCopy.sessionScopeLoading, SessionOriginCopy.scope(pending.scope)), isLoading: true)
+		case .failed: .init(text: unavailable, canRetry: true)
+		case .idle: .init(text: unavailable)
 		}
 		return SessionScopePanelModel(
-			state: .unavailable, choices: choices, choicesEnabled: controller.acceptsChoices,
-			selectionKey: "unavailable", selectionLine: nil, notice: notice, unknownLine: nil, snapshotTime: nil,
-			retryLabel: retryLabel, hint: hint, stats: [], missingDurationNote: nil, rows: [], emptyCopy: nil,
-			workSignals: workSignalPanel(nil, period: selectedPeriod, client: selectedClient),
-			announcement: controller.request == .idle || retryLabel != nil ? notice : nil
+			state: .unavailable, choices: scopeChoices(selected: requested), choicesEnabled: controller.acceptsChoices,
+			selectionKey: "unavailable", scopeHint: [t(DesktopCopy.sessionScopeNote), t(DesktopCopy.sessionScopeProjectsNote)],
+			notice: notice, workSignals: signals, announcement: notice.isLoading ? nil : notice.text
 		)
 	}
 
-	private func sessionScopeClientLabel(_ client: String) -> String {
-		client == "all" ? t(DesktopCopy.sessionScopeAllClients) : clientLabel(client)
-	}
-
-	private func sessionScopeRow(_ item: DesktopSessionScopeRecentV1) -> SessionScopeRow {
+	private func sessionScopeRow(_ item: DesktopSessionScopeRecentV1, scope: DesktopSessionScopeV1) -> SessionScopeRow {
 		let origin = item.origin
-		let applied = origin.override?.applied == true
-		let effective = SessionOriginCopy.classLabel(origin.effective) + (applied ? t(DesktopCopy.sessionOriginUserOverrideSuffix) : "")
-		let overrideText: String
-		if let override = origin.override {
-			overrideText = override.applied
-				? t(DesktopCopy.sessionOriginOverrideApplied, SessionOriginCopy.classLabel(override.value))
-				: t(DesktopCopy.sessionOriginOverrideUnmatched, SessionOriginCopy.classLabel(override.value))
-		} else {
-			overrideText = t(DesktopCopy.sessionOriginOverrideNone)
-		}
-		let project = item.project ?? t(DesktopCopy.sessionsProjectUnnamed)
+		let project = DesktopCopy.projectLabel(item.project)
+		let title = item.title.flatMap { $0.isEmpty ? nil : $0 }
+		let client = clientLabel(item.client)
 		var duration = "—"
 		if let firstAt = item.firstAt, let lastAt = item.lastAt,
 			let first = DesktopFormat.timestamp(firstAt), let last = DesktopFormat.timestamp(lastAt), last >= first {
-			duration = SessionOriginCopy.knownDuration(milliseconds: Int64(last.timeIntervalSince(first) * 1000))
+			duration = DesktopFormat.span(seconds: Int64(last.timeIntervalSince(first)))
 		}
+		var lines = [
+			(DesktopCopy.sessionOriginAutomatic, SessionOriginCopy.classLabel(origin.automatic)),
+			(DesktopCopy.sessionOriginReason, SessionOriginCopy.reason(origin.reasonCode) + SessionOriginCopy.ruleRationale(origin.ruleVersion)),
+			(DesktopCopy.sessionOriginRuleVersion, origin.ruleVersion ?? t(DesktopCopy.sessionOriginUnavailable)),
+			(DesktopCopy.sessionOriginOverrideRevision, DesktopFormat.count(origin.revision)),
+		]
+		if let override = origin.override, !override.applied {
+			lines.append((DesktopCopy.sessionOriginOverride, t(DesktopCopy.sessionOriginOverrideUnmatched, SessionOriginCopy.classLabel(override.value))))
+		}
+		let second = [title == nil || item.project.map(DesktopCopy.chatProjects.contains) != false ? nil : project, item.model].compactMap { $0 }.joined(separator: " · ")
 		return SessionScopeRow(
 			id: "\(item.client)/\(item.sessionID)",
-			title: project,
-			detail: "\(clientLabel(item.client)) · \(item.sessionID)",
-			classLabel: SessionOriginCopy.classLabel(origin.effective) + (applied ? t(DesktopCopy.sessionOriginOverrideSuffix) : ""),
-			when: duration,
-			origin: SessionOriginDetailModel(
+			client: item.client,
+			clientLabel: client,
+			title: title ?? project,
+			tag: scope == .all && origin.effective == "auxiliary" ? t(DesktopCopy.sessionScopeAuxiliary) : nil,
+			detail: second.isEmpty ? "—" : second,
+			duration: duration,
+			age: item.lastAt.map { DesktopFormat.ago($0, now: currentDate) } ?? "—",
+			session: SessionDetailModel(
+				title: title ?? project,
+				subtitle: [client, title == nil ? nil : project, item.model].compactMap { $0 }.joined(separator: " · "),
+				category: SessionOriginCopy.classLabel(origin.effective),
+				corrected: origin.override?.applied == true,
+				origin: lines.map { t(DesktopCopy.sessionOriginLine, t($0.0), $0.1) },
+				duration: duration,
+				lastActivity: SessionOriginCopy.time(item.lastAt) ?? "—",
 				sessionID: item.sessionID,
-				subtitle: "\(clientLabel(item.client)) · \(project)",
-				effective: effective,
-				automatic: SessionOriginCopy.classLabel(origin.automatic),
-				reason: SessionOriginCopy.reason(origin.reasonCode) + SessionOriginCopy.ruleRationale(origin.ruleVersion),
-				ruleVersion: origin.ruleVersion ?? t(DesktopCopy.sessionOriginUnavailable),
-				override: overrideText,
-				overrideRevision: DesktopFormat.count(origin.revision),
 				command: SessionOriginCopy.inspectCommand(client: item.client, sessionID: item.sessionID)
 			)
-		)
-	}
-}
-
-extension SessionScopePanelModel {
-	static func message(_ state: SessionScopeSurfaceState, notice: String, hint: String, signals: WorkSignalPanelModel) -> SessionScopePanelModel {
-		SessionScopePanelModel(
-			state: state, choices: [], choicesEnabled: false, selectionKey: "\(state)", selectionLine: nil,
-			notice: notice, unknownLine: nil, snapshotTime: nil, retryLabel: nil, hint: hint, stats: [],
-			missingDurationNote: nil, rows: [], emptyCopy: nil, workSignals: signals, announcement: nil
 		)
 	}
 }

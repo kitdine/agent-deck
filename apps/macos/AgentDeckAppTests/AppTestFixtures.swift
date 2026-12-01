@@ -657,6 +657,12 @@ final class StubDesktopHost: DesktopSnapshotRefreshing {
 	}
 
 	var behavior: Behavior
+	var importingProgress = DesktopScanProgress(
+		sequence: 1,
+		stage: .importing,
+		usage: DesktopScanDomainProgress(state: "processing", committed: 3, total: 8, skipped: 0),
+		session: DesktopScanDomainProgress(state: "processing", committed: 2, total: 8, skipped: 1)
+	)
 	private(set) var refreshCount = 0
 	private var continuation: CheckedContinuation<Void, Never>?
 
@@ -683,19 +689,9 @@ final class StubDesktopHost: DesktopSnapshotRefreshing {
 	func refresh(recentLimit: Int, progress: @escaping @Sendable (DesktopScanProgress) -> Void) async throws -> DesktopWireEnvelopeV1 {
 		progress(.waiting)
 		if case .suspendedEnvelope = behavior {
-			progress(DesktopScanProgress(
-				sequence: 1,
-				stage: .importing,
-				usage: DesktopScanDomainProgress(state: "processing", committed: 3, total: 8, skipped: 0),
-				session: DesktopScanDomainProgress(state: "processing", committed: 2, total: 8, skipped: 1)
-			))
+			progress(importingProgress)
 		} else if case .suspendedFailure = behavior {
-			progress(DesktopScanProgress(
-				sequence: 1,
-				stage: .importing,
-				usage: DesktopScanDomainProgress(state: "processing", committed: 3, total: 8, skipped: 0),
-				session: DesktopScanDomainProgress(state: "processing", committed: 2, total: 8, skipped: 1)
-			))
+			progress(importingProgress)
 		}
 		if case .failure = behavior {
 			progress(DesktopScanProgress(
@@ -869,6 +865,7 @@ actor StubSessionScopeReader: DesktopSessionScopeReading {
 	}
 
 	private(set) var requests: [DesktopSessionScopeSelectionV1] = []
+	private(set) var requestedLimits: [Int] = []
 	private var holding = false
 	private var held: [Int: CheckedContinuation<Void, Never>] = [:]
 	private var overrides: [Int: Answer] = [:]
@@ -892,6 +889,7 @@ actor StubSessionScopeReader: DesktopSessionScopeReading {
 
 	func sessionScopeView(_ selection: DesktopSessionScopeSelectionV1, recentLimit: Int) async throws -> DesktopSessionScopeViewV1 {
 		requests.append(selection)
+		requestedLimits.append(recentLimit)
 		let index = requests.count - 1
 		if holding {
 			await withCheckedContinuation { held[index] = $0 }

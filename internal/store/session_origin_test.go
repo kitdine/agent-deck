@@ -650,3 +650,28 @@ func TestTelemetrySessionOriginMarkersBatchesAndScope(t *testing.T) {
 		t.Fatalf("empty candidates queried: %v %v", markers, err)
 	}
 }
+
+func TestOriginRebindingDoesNotOverwriteANewerUserRevision(t *testing.T) {
+	ctx := context.Background()
+	_, core := originTestStore(t)
+	if _, err := core.ApplyOriginMutation(ctx, setMutation("old", "auxiliary", "old-birth", 0)); err != nil {
+		t.Fatal(err)
+	}
+	plan := []OriginRebinding{{Client: "codex", SessionID: "archived-1", From: "old-birth", To: OriginBinding{Digest: "new-birth"}, Revision: 1}}
+	if _, err := core.ApplyOriginMutation(ctx, setMutation("new", "work", "old-birth", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.RebindOriginOverrides(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := overrideRow(t, core); !ok || got.Revision != 2 || got.BindingDigest != "old-birth" || got.Value == nil || *got.Value != "work" {
+		t.Fatalf("stale normalization changed the explicit override: %+v", got)
+	}
+	plan[0].Revision = 2
+	if err := core.RebindOriginOverrides(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := overrideRow(t, core); !ok || got.Revision != 2 || got.BindingDigest != "new-birth" || got.Value == nil || *got.Value != "work" {
+		t.Fatalf("current normalization did not keep the explicit override: %+v", got)
+	}
+}

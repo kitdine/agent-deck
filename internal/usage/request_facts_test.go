@@ -59,7 +59,7 @@ func TestRequestFactsFollowSameCallAndSurviveScanRetry(t *testing.T) {
 	assertPricingFact(t, first.CacheWrite30m, 5)
 	assertPricingFact(t, first.CacheWrite12h, 0)
 	for i, want := range []int64{272000, 20, 1} {
-		if before[i].EventID != "turn" || before[i].Tokens["input_tokens"] != want || i > 0 && before[i].Facts != nil {
+		if before[i].EventID != "turn" || before[i].Tokens["input_tokens"] != want || i > 0 && (before[i].Facts == nil || before[i].Facts.InputTokens != nil || before[i].Facts.Association != "last_usage_context_only") {
 			t.Fatalf("call %d = %+v", i, before[i].Event)
 		}
 	}
@@ -114,7 +114,7 @@ func TestRequestFactsFollowSameCallAndSurviveScanRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertPricingCount(t, db, "usage_events", 4)
-	assertPricingCount(t, db, "usage_request_facts", 2)
+	assertPricingCount(t, db, "usage_request_facts", 4)
 }
 
 func TestRequestFactsClaudeDedupAndPortableRestore(t *testing.T) {
@@ -151,13 +151,14 @@ func TestRequestFactsClaudeDedupAndPortableRestore(t *testing.T) {
 		t.Fatalf("non-allowlisted values in facts, query error %v", err)
 	}
 
-	catalog, err := parseCatalog(bundledCatalog)
-	if err != nil {
+	const catalogVersion = "backup-official-rules"
+	document := packagedPricingFixture(t, catalogVersion, "2")
+	if err := s.ImportOfficialCatalog(ctx, document, "https://openai.example/catalog"); err != nil {
 		t.Fatal(err)
 	}
-	rules, err := s.CatalogPriceRules(ctx, catalog.Version)
+	rules, err := s.CatalogPriceRules(ctx, catalogVersion)
 	if err != nil || rules == nil {
-		t.Fatalf("bundled rules missing: %v", err)
+		t.Fatalf("official rules missing: %v", err)
 	}
 
 	machine := func(context.Context) (string, error) { return "pricing-facts-fixture", nil }
@@ -177,7 +178,7 @@ func TestRequestFactsClaudeDedupAndPortableRestore(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(got, before) {
 		t.Fatalf("restored facts: %d, %v", len(got), err)
 	}
-	restoredRules, err := rs.CatalogPriceRules(ctx, catalog.Version)
+	restoredRules, err := rs.CatalogPriceRules(ctx, catalogVersion)
 	if err != nil || !reflect.DeepEqual(rules, restoredRules) {
 		t.Fatalf("restored rules differ: %v", err)
 	}
@@ -280,20 +281,20 @@ func assertPricingFact(t *testing.T, got *int64, want int64) {
 	}
 }
 
-func TestRequestFactsPriceClaudeFromTheReportedRegion(t *testing.T) {
+func TestRequestFactsPriceClaudeWithoutRegion(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
-	cases := []struct{ id, model, geo, at, amount, region string }{
-		{"opus", "claude-opus-5-5", `,"inference_geo":"global"`, "2026-11-18T00:00:00Z", "0.050000000", "global"},
-		{"fable", "claude-fable-5-2", `,"inference_geo":"global"`, "2026-11-18T00:00:00Z", "0.080000000", "global"},
-		{"sonnet", "claude-sonnet-5-5", `,"inference_geo":"global"`, "2026-11-18T00:00:00Z", "0.025000000", "global"},
-		{"haiku", "claude-haiku-5-5", `,"inference_geo":"global"`, "2026-11-18T00:00:00Z", "0.008750000", "global"},
-		{"before-fable", "claude-fable-5-2", `,"inference_geo":"global"`, "2026-11-06T00:00:00Z", "", "global"},
-		{"us", "claude-opus-5-5", `,"inference_geo":"us"`, "2026-11-18T00:00:00Z", "", "us"},
-		{"empty", "claude-opus-5-5", `,"inference_geo":""`, "2026-11-18T00:00:00Z", "", ""},
-		{"unavailable", "claude-opus-5-5", `,"inference_geo":"not_available"`, "2026-11-18T00:00:00Z", "", ""},
-		{"absent", "claude-opus-5-5", "", "2026-11-18T00:00:00Z", "", ""},
+	cases := []struct{ id, model, geo, at, amount string }{
+		{"opus", "claude-opus-5-5", `,"inference_geo":"global"`, "2026-11-18T00:00:00Z", "0.050000000"},
+		{"fable", "claude-fable-5-2", `,"inference_geo":"global"`, "2026-11-18T00:00:00Z", "0.080000000"},
+		{"sonnet", "claude-sonnet-5-5", `,"inference_geo":"global"`, "2026-11-18T00:00:00Z", "0.025000000"},
+		{"haiku", "claude-haiku-5-5", `,"inference_geo":"global"`, "2026-11-18T00:00:00Z", "0.008750000"},
+		{"before-fable", "claude-fable-5-2", `,"inference_geo":"global"`, "2026-11-06T00:00:00Z", "0.080000000"},
+		{"us", "claude-opus-5-5", `,"inference_geo":"us"`, "2026-11-18T00:00:00Z", "0.050000000"},
+		{"empty", "claude-opus-5-5", `,"inference_geo":""`, "2026-11-18T00:00:00Z", "0.050000000"},
+		{"unavailable", "claude-opus-5-5", `,"inference_geo":"not_available"`, "2026-11-18T00:00:00Z", "0.050000000"},
+		{"absent", "claude-opus-5-5", "", "2026-11-18T00:00:00Z", "0.050000000"},
 	}
 	var transcript strings.Builder
 	for _, tc := range cases {
@@ -324,12 +325,8 @@ func TestRequestFactsPriceClaudeFromTheReportedRegion(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.id, func(t *testing.T) {
-			if regions[tc.id] != tc.region {
-				t.Errorf("region = %q, want %q", regions[tc.id], tc.region)
-			}
-			if tc.amount == "" {
-				checkPriceAmount(t, priced[tc.id].APIEquivalent, pricingUnavailable, "", "")
-				return
+			if regions[tc.id] != "" {
+				t.Errorf("region persisted: %q", regions[tc.id])
 			}
 			checkPriceAmount(t, priced[tc.id].APIEquivalent, pricingComplete, tc.amount, tc.amount)
 		})

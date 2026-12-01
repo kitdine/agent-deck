@@ -63,6 +63,16 @@ func LoadSourceConfig(stateRoot string) (SourceConfig, error) {
 	return config, nil
 }
 
+// ObserverDataDir returns the same local directory used for origin detection.
+// Grouping falls back to standard observer paths when this config cannot be read.
+func ObserverDataDir(stateRoot string) string {
+	if stateRoot == "" {
+		return ""
+	}
+	config, _ := LoadSourceConfig(stateRoot)
+	return config.ClaudeMem.DataDir
+}
+
 func (c SourceConfig) validate() error {
 	if dir := c.ClaudeMem.DataDir; dir != "" && (!filepath.IsAbs(dir) || filepath.Clean(dir) != dir) {
 		return errors.New("origin source data directory must be a clean absolute path")

@@ -298,6 +298,25 @@ func TestServingSnapshotHonorsTheRequestedRecentLimit(t *testing.T) {
 	if !full.Header.SessionPrepared || len(full.Payload.Data.Sessions.Items) != DefaultRecentLimit {
 		t.Fatalf("fixture did not publish the default limit: %+v", full.Payload.Data.Sessions)
 	}
+	checkPanelRows := func(label string, view *SessionScopeView) {
+		t.Helper()
+		if view == nil || !view.Available || len(view.Recent) != 6 || view.Recent[0].SessionID != "bg-6" || view.Recent[5].SessionID != "bg-1" {
+			t.Fatalf("%s did not return the six most recent sessions: %+v", label, view)
+		}
+	}
+	checkPanelRows("initial publication", full.Payload.Data.SessionScopeView)
+	selected := readScope(t, s, "work", "codex", "7d", DefaultRecentLimit)
+	checkPanelRows("explicit selection", &selected)
+	batch := s.SessionScopeDefaultBatch(ctx, DefaultRecentLimit)
+	var preloaded *SessionScopeView
+	for i := range batch.Views {
+		if selection := batch.Views[i].Selection; selection != nil && selection.Client == "codex" && selection.Period == "7d" {
+			preloaded = &batch.Views[i]
+			break
+		}
+	}
+	checkPanelRows("preloaded selection", preloaded)
+
 	for _, test := range []struct {
 		limit, want int
 		cached      bool
@@ -380,5 +399,40 @@ func TestServingRequestPricingCutoffBecomesStaleWithoutChangingLocalDay(t *testi
 	if err != nil || next.Payload.Data.Pricing == nil || next.Header.Freshness != "current" ||
 		next.Payload.Data.Pricing.ValidUntil == initial.Payload.Data.Pricing.ValidUntil {
 		t.Fatalf("rebuild did not refresh pricing cutoff: %+v (%v)", next.Header, err)
+	}
+}
+
+func TestServingSnapshotBootstrapsAfterCompiledCatalogChangeWithoutScan(t *testing.T) {
+	s, core, _ := newServingFixture(t)
+	seedServingUsage(t, s, core)
+	ctx := context.Background()
+	request := Request{WireVersion: 1, RecentLimit: DefaultRecentLimit}
+	before, err := s.PublishServingSnapshot(ctx, request, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.StateRoot, servingFilename)
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document servingDocument
+	if err := json.Unmarshal(contents, &document); err != nil {
+		t.Fatal(err)
+	}
+	document.CompiledPricing = "older-compiled-fixture"
+	contents, err = json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeServingSnapshot(s.StateRoot, contents); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
+		t.Fatalf("accepted publication with older compiled pricing: %v", err)
+	}
+	after, err := s.ReadOrBootstrapServingSnapshot(ctx, request)
+	if err != nil || before.Header.PublicationID == after.Header.PublicationID || !after.Payload.Data.Usage.Available {
+		t.Fatalf("compiled price change did not bootstrap current usage: %v", err)
 	}
 }

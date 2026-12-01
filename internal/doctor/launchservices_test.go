@@ -104,8 +104,20 @@ func TestRegistrationAccountingAndSkippedPaths(t *testing.T) {
 	sourceFailure(&d.Host, "control_failed")
 	var r Report
 	r.add(registrationCheck(d))
-	if r.Warnings != 1 || r.Problems != 1 || r.Errors != 0 {
+	if r.Warnings != 0 || r.Problems != 0 || r.Errors != 0 || r.Checks[0].Code != "launchservices_unknown" {
 		t.Fatalf("%#v", r)
+	}
+	d = registrationFixture()
+	for _, entry := range []RegistrationEntry{
+		{Path: "/stale.app", State: "missing"},
+		{Path: "/other.app", State: "different_build", Version: "2", Build: "2"},
+	} {
+		d.Host.Entries = append(d.Host.Entries, entry)
+		r = Report{}
+		r.add(registrationCheck(d))
+		if r.Warnings != 1 || r.Problems != 1 || r.Errors != 0 {
+			t.Fatalf("%#v", r)
+		}
 	}
 	called := false
 	probe := func(context.Context, bool) RegistrationDetails { called = true; return registrationFixture() }

@@ -120,6 +120,8 @@
       "generated_at": null,
       "origin_coverage": null,
       "counts": null,
+      "projects": [],
+      "projects_more": null,
       "recent": [],
       "work_signals": {
         "activity": {

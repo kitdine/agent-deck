@@ -107,16 +107,11 @@ check-go-test-runner:
 vet:
 	env GOCACHE=$(GOCACHE) $(GO) vet -mod=vendor ./...
 
-# Regenerate the bundled price catalog from a pinned LiteLLM commit, merging
-# the curated gap-fill over it. Network-using and release-time only; normal
-# builds and tests never run it. Pass LITELLM_COMMIT=<sha> to pin explicitly;
-# omitting it resolves current LiteLLM main and reports the sha it pinned.
+# Regenerate and verify the bundled catalog from the checked-in models.dev
+# snapshot. Both commands work offline.
 prices-regen:
-	env GOCACHE=$(GOCACHE) GOMODCACHE=$(GOMODCACHE) $(GO) run -mod=vendor ./tools/genprices -commit "$(LITELLM_COMMIT)"
+	env GOCACHE=$(GOCACHE) GOMODCACHE=$(GOMODCACHE) $(GO) run -mod=vendor ./tools/genprices
 
-# Verify the committed catalog is exactly what regeneration from its recorded
-# pinned commit produces, so a hand-edit cannot slip in. Requires network, so
-# it stays out of `verify`/`release-verify` and is run deliberately.
 check-prices-reproducible:
 	env GOCACHE=$(GOCACHE) GOMODCACHE=$(GOMODCACHE) $(GO) run -mod=vendor ./tools/genprices -check
 
@@ -141,6 +136,7 @@ check-install:
 	bash scripts/check-installation-resolver.sh
 	bash scripts/test-install.sh
 	bash scripts/test-install-local-app.sh
+	bash scripts/test-unregister-macos-bundles.sh
 	bash scripts/test-completion-install.sh
 	bash scripts/test-shell-integration-acceptance.sh
 

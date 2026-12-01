@@ -1,7 +1,7 @@
 ---
 status: active
-version: 39
-updated: 2026-11-29
+version: 41
+updated: 2026-11-30
 created: 2026-07-14
 ---
 
@@ -155,9 +155,8 @@ contract: layout may change without changing JSON fields or values. Session
 token components remain separate fields; at narrow widths secondary fields move
 to continuation lines and long identity values are wrapped losslessly. If one
 or more events cannot be priced, the complete `catalog_base_cost` and
-`provider_cost` remain unavailable; text labels known subtotals, priced/unpriced
-event counts, and per-model coverage without presenting a partial amount as a
-complete total.
+`provider_cost` remain unavailable; the cost display uses `≈` for the computable sum and `UNPRICED` for
+the affected model names.
 
 ## Architecture
 
@@ -754,7 +753,9 @@ The multiplier applies only after base price calculation:
 provider_cost = catalog_base_cost * multiplier_snapshot
 ```
 
-Raw tokens and catalog base cost never change when a multiplier changes. Each
+The displayed `pricing.cost` uses the multiplier for confirmed routes and
+uses one when attribution is uncertain. Tokens and catalog base costs keep
+their original quantities and rates. Each
 successful provider selection and exact run stores its own multiplier snapshot,
 so later credential edits do not rewrite historical cost.
 
@@ -1361,12 +1362,10 @@ cache_creation.ephemeral_1h_input_tokens
 cache_read_input_tokens
 ```
 
-Aggregate cache creation without a TTL breakdown remains visible. When
-`cache_creation_tokens > 0` and both reported TTL buckets are zero, pricing
-uses the documented five-minute cache-write default and marks the resulting
-cost as `defaulted 5m cache creation TTL`; the stored token fields remain
-unchanged. A non-zero reported breakdown that does not cover the total remains
-partially unpriced, and the scanner never redistributes that remainder.
+Aggregate cache creation remains visible with the original token fields.
+Pricing applies the documented five-minute cache-write rate to tokens with
+unknown TTL, including the positive remainder after subtracting any reported
+five-minute and one-hour buckets from the total. This default adds no warning.
 
 Claude Code's own internal auxiliary model calls — for example automatic
 session-title generation, recorded in the project JSONL only as a bare
@@ -1466,6 +1465,15 @@ with the App; enabling it does not install a service or an independent engine.
 Status separates configured preference, actual listener, producer configuration,
 received observations, and reconciled usage. HTTP silence does not prove a
 disconnect. Pending or unsupported observations do not increase totals.
+Status uses the state index. For reception without usage, it takes the maximum
+receiver time among the newest 4096 rows in the unmetered state by insertion
+order, including imports in the window. If none is from the receiver, it
+queries the exact receiver maximum in that state. An import-only tail can
+require traversing that state index. A receiver record without
+usage only proves reception: at most one per minute is stored, so a replay of the others
+is counted as unmetered instead of duplicate. Records with token counts and all
+imported records are stored as before. When the App cannot read status at
+launch it retries with increasing delays, so collection still starts.
 
 Codex Memories and exporter configuration are read-only observations of the
 user-level config. Explicit Memories off stops collection without changing the
@@ -1733,7 +1741,8 @@ leaves absolute cost and event counts unchanged. Text distinguishes measured zer
 unavailable em dash and exits `0` for data-present, empty, and partially
 attributed scopes. JSON uses the normal `usage.signals` envelope and lifts
 `period` and `client` beside additive `activity`, `workflow`, and `tooling`
-objects. Activity carries `cost_basis` and ordered kind/subcategory rows;
+objects. Activity carries `cost_basis` and ordered kind/subcategory rows. Its cost
+uses the same amounts as the usage panel, including confirmed route multipliers;
 Workflow carries nullable `first_edit_seconds`, `files_touched`, `retries`,
 `edits_per_session`, `top_file`, and `top_file_edits`; Tooling carries calls,
 groups, kind rows, and the top MCP server/count. Only bounded base names reach
@@ -1834,219 +1843,96 @@ read the allowlisted inputs described above, but raw arguments, results,
 commands, messages, and paths are neither persisted nor returned by the
 report.
 
-For `metric=cost`, complete average, metric, share, and peak values are nullable.
-They are present only when every event in the applicable range or dimension is
-fully priced and spend-eligible. Catalog pricing coverage remains independently
-observable when a provider real-spend value is unavailable because attribution
-is missing.
-They are present only when the applicable events are fully priced; the parallel
-`known_average_cost_per_session`, `known_metric_value`, `known_share`, and
-`known_value` fields always describe the known priced subtotal. Stats text marks
-known partial values with `KNOWN` only beside the affected cost and lists
-deterministic model/component gaps in `UNPRICED MODELS`; it uses unavailable
-when no amount is known and has no generic partial-cost footnote.
+For `metric=cost`, cost ranking, shares, and peaks use the amount that can
+be priced. Related totals and buckets show `≈` when only part of their
+usage is priced. Cost is unavailable when no usage can be priced. Known
+zero-cost calls are included in coverage. The structured report exposes
+`pricing.cost` and `pricing.unpriced_models`.
 
 ## Price Catalog
 
-The default operational source is the LiteLLM catalog displayed by
-`https://models.litellm.ai/` and published at:
+The 2026-11-30 decision makes [models.dev](https://models.dev/api.json) the
+current price source. The importer uses first-party model IDs across vendors
+and explicit aliases. Client and runtime provider remain useful dimensions
+for usage reporting. They do not restrict model price lookup. Rate selection
+uses model, per-request context band, execution mode, cache TTL, and
+applicable subscription policies. Codex cumulative deltas cannot establish
+a request boundary. Use the last request input when present and the lower
+band otherwise. Absent execution mode means Standard. Anthropic cache
+writes default to five minutes and the one-hour rate is twice the applicable
+input rate. OpenAI cache writes use the catalog rate. Context switches are
+whole-call and apply above the stated threshold.
 
-```text
-https://raw.githubusercontent.com/BerriAI/litellm/main/
-model_prices_and_context_window.json
-```
+Supported dated vendor rules take precedence only within their documented
+historical intervals. Other recorded calls use the current catalog and its
+fallbacks. A dated model ID first uses the exact models.dev entry, then the
+undated models.dev entry, before consulting legacy catalogs. Explicit official component overrides
+apply ahead of subscription policies on eligible dates. Missing mode prices
+fall back to Standard and mark the result partial. Historical date-only
+cutovers use UTC midnight, while Guardian and subscription context changes
+use the published announcement times.
 
-LiteLLM is an aggregated reference source, not an official invoice source.
-User-facing output therefore calls the pre-multiplier amount
-`catalog_base_cost`, not `official_base_cost`.
+`agentdeck price update` explicitly downloads the models.dev document.
+`--file` imports exact JSON bytes from a local snapshot or its gzip archive.
+This replaces the commit pin because models.dev publishes a mutable API URL.
+An imported version records that URL, the retrieval time and a SHA-256 of the
+source JSON. The importer accepts at least 100 priced first-party models, including at
+least ten OpenAI and ten Anthropic models. Invalid model rows are counted
+and skipped. Valid imports activate the selected immutable version in one
+transaction, including replay of a previously stored version. It retries transient network failures at most three times.
+Normal scans and reports use local catalog data.
 
-Time-limited introductory pricing (a lower rate that reverts to a higher
-standard rate on a published future date) is imported as whatever component
-LiteLLM currently reports and used as-is; the catalog does not track or warn
-about a scheduled future rate change. A first-party surface such as Claude
-Code's own `/status` panel computes its own estimate from its own local price
-table and can disagree with `agentdeck usage`/`agentdeck price list` even
-when both are nominally using "current" Anthropic pricing — for example,
-`/status` was observed applying Claude Sonnet 5's post-introductory standard
-rate before that rate took effect, overstating session cost by roughly 30%
-relative to the LiteLLM-sourced introductory rate this catalog held for the
-same period. Treat catalog-derived costs as the LiteLLM-sourced reference,
-not as a guaranteed match for any other tool's on-screen estimate.
+### Bundled catalog
 
-An explicit `agentdeck price update` is the only normal command in this
-domain that accesses the network. Runtime scans and reports use the latest
-validated local catalog.
+`make prices-regen` generates the bundled artifact offline from the fixed
+snapshot and versioned official rules. The artifact carries snapshot
+provenance and a separate content-derived catalog version.
+`make check-prices-reproducible` verifies its exact bytes.
 
-Without `--commit`, the updater resolves the current LiteLLM `main` commit
-through the GitHub API, validates the returned 40-character SHA, and downloads
-the catalog from the canonical raw URL pinned to that SHA. An optional
-`--commit` skips discovery for reproducible imports and rollback. The importer
-never records a mutable `main` URL as catalog provenance. Explicit invalid
-commit overrides fail before AgentDeck opens state or initializes the HTTP
-client. The production HTTP client applies a 60-second total timeout while
-still honoring request-context cancellation. Commit discovery and pinned raw
-catalog retrieval make at most three attempts for transient transport/read
-failures, HTTP 408/429/5xx responses, and truncated JSON. Invalid non-transient
-responses fail without importing state, and a catalog is persisted only after a
-complete response passes parsing and direct-provider validation.
+When refreshing the pinned snapshot, keep a copy of the previous
+`internal/usage/model-prices.json` and run `go run -mod=vendor ./tools/genprices`
+with `--previous-bundle <path>` alongside the new `--snapshot` and
+`--retrieved-at` values. The check covers both the previous primary catalog
+and its compiled fallback. Pin newly removed models in the fallback input
+with every base rate they had, their aliases and `source_url`, and retain
+existing fallback rows while they are still needed. A model of the new snapshot
+may change its rates. The check rejects a model or alias left to the compiled
+fallback if any rate it was billed changes or disappears, in any speed mode or
+context; a standard context tier cannot be kept there. A kind without a price
+may gain one. It compares amounts through the catalog that bills calls. To correct a fallback rate, regenerate
+without `--previous-bundle`. Generation rejects two models of one table that
+share a price key or an alias.
 
-The importer:
+A removed dated ID uses the modern undated model when that base remains in
+the new snapshot. That base satisfies the refresh check for the dated ID,
+whose rate may change. When the base also leaves the snapshot, an exact
+fallback row or the undated fallback row can keep the dated ID priced.
+With both fallback rows present, the exact one applies. Update the default
+snapshot and retrieval time, then run `make check-prices-reproducible`.
 
-- accepts only direct `openai` and `anthropic` records for the default catalog;
-- does not mix Bedrock, Vertex, Azure, OpenRouter, or other channel pricing;
-- maps OpenAI input, cached input, and output prices;
-- maps Anthropic input, output, cache read, five-minute cache creation, and
-  one-hour cache creation independently;
-- maps `cache_creation_input_token_cost` to five-minute cache writes;
-- maps `cache_creation_input_token_cost_above_1hr` to one-hour cache writes;
-- uses explicit model aliases and never guesses by model-name prefix;
-- rejects missing required fields rather than inferring a price.
+The newer of the user activation timestamp and the compiled snapshot’s
+retrieval time determines the current catalog. A later manual activation
+selects that user snapshot again. Reimporting the same content refreshes its
+activation timestamp while keeping its original retrieval provenance. Both
+models.dev snapshots supply whole model entries, with the current snapshot
+first, then the alternate. The remaining order is older bundled rows,
+LiteLLM rows in the database, and the compiled fallback. The price list,
+status and reports use these layers before the first scan. Desktop caches
+also check the compiled catalog version before reuse.
 
-Official vendor data may supplement or override a LiteLLM component when its
-source and effective date are explicitly recorded. Every imported catalog
-version stores source kind, source URL, LiteLLM Git commit SHA when applicable,
-retrieval timestamp, content SHA-256, currency, schema version, and effective
-time. For LiteLLM, `content_sha256` hashes the exact downloaded raw catalog and
-the same value is returned by update, status, and history. Versions are
-immutable and older prices remain available.
-
-When a source provides no verified price effective date, a newly imported
-version becomes effective at retrieval time and is never backdated. Events use
-the latest catalog whose `effective_from` is not later than the event. If that
-historical result lacks a compatible model or one price component, the current
-effective merged catalog fills only the missing values. Components already
-calculable at event time are never overwritten or repriced, and this fallback
-adds no estimate/fallback marker. A model absent from both historical and
-current local catalogs remains unpriced. Missing components preserve
-their token counts and produce `unpriced` output instead of a partial-looking
-complete total. Summary and session JSON preserve those nullable complete
-totals and additionally expose `known_catalog_base_cost` and
-`known_provider_cost`; summary JSON also exposes priced/unpriced event counts
-and deterministic per-client/model coverage. Claude catalog matching accepts
-dot-versus-hyphen version punctuation only when both names begin with
-`claude-`; other model names still require exact or explicit alias matching.
-
-### Bundled Catalog
-
-A `bundled` catalog compiled into the binary prices usage on a fresh install
-before any network call. It is the lowest-precedence layer: any `litellm` or
-`official` catalog with a later `catalog_effective` outranks it, so shipping a
-bundled price can never suppress fresher upstream data.
-
-The bundled catalog is a **generated, reviewed build artifact and is never
-hand-edited**. `tools/genprices` (invoked as `make prices-regen`, optionally
-`LITELLM_COMMIT=<sha>`) rebuilds it by downloading a LiteLLM snapshot pinned to
-an explicit commit SHA, applying the same direct-provider filter and component
-mapping the network importer uses, merging the curated gap-fill described
-below, and writing the result. Generation is a pure function of its inputs: the
-artifact records the pinned commit rather than a wall-clock retrieval time, so
-`make check-prices-reproducible` can prove the committed file is exactly what
-its recorded inputs produce and a hand-edit cannot pass unnoticed. Regeneration
-is a release-time step owned by the release preparer; ordinary builds, tests,
-and commands never run it and never reach the network for it.
-
-Every generated bundled model carries a stable effective date rather than the
-generation time. The bundled layer is the period-agnostic fallback of last
-resort, and dating it at build time would leave all pre-build usage unpriced on
-a fresh install, which is the gap the layer exists to close.
-
-**The bundled catalog's own effective date is that same stable date and is
-never derived from the models it carries.** Catalogs in one layer are ranked by
-effective date, and installed catalogs are outranked rather than deleted, so a
-catalog date that moved with its contents would let one early-dated model hand
-every shared model back to a previously installed bundled catalog on upgrade.
-Model rows keep their own effective dates, which gate history; the catalog date
-is a precedence key. The current clock still caps it, so a catalog is never
-recorded as effective in the future.
-
-**The bundled `catalog_version` carries a digest of the catalog's own
-contents.** Catalog import is keyed on the version string, so reusing a version
-after changing prices would silently retain stale prices and a stale
-`content_sha256` on every already-installed copy. The digest covers the
-semantic catalog (models, providers, prices, aliases, effective dates) and
-ignores both formatting and the version field itself; a content change without
-a regenerated version fails a shipped guard rather than reaching users.
-
-### Curated Gap-Fill
-
-Some models are never priced upstream — LiteLLM's `chatgpt/` namespace, for
-example, lists subscription-surface entries carrying no cost fields at all, so
-widening the direct-provider filter to admit them would import models with no
-prices and change nothing. A separate curated gap-fill input therefore carries
-vendor prices for such models and is merged over the generated catalog, so
-regenerating from upstream cannot drop an entry upstream has no priced row for.
-
-Curated entries join the **`bundled`** layer, never `official`. A fresher
-`litellm` catalog outranks `bundled`, so if upstream later starts pricing the
-model, upstream wins automatically and the curated row stops mattering; an
-`official` entry would outrank upstream indefinitely and freeze a stale price.
-
-The curation bar is enforced, not advisory. A normal `vendor_rate` entry
-requires a real `https` vendor rate-card `source_url`, a confirmed rate, a
-named human verifier with the date checked, a parseable effective date, and at
-least one valid decimal component. A model that is absent, unreleased, or
-cannot be identified confidently stays pending and unpriced; agreement among
-aggregators that all derive from one another is not confirmation.
-
-A narrower `equivalent_estimate` entry is allowed for a real, released
-subscription-only model that has no separately published API rate. It must name
-the vendor-priced predecessor or basis model in `basis_model`, carry an
-explicit `pricing_note`, and use that basis model's vendor rate rather than
-inventing an unrelated figure. The estimate is an equivalent token-cost value,
-not the user's subscription invoice. For an estimate, `verified_by` and
-`verified_on` record who approved the estimate and its basis and when; unlike
-a `vendor_rate` entry, which attests to a rate a named person read off a vendor
-rate card, this may be a project role, because what is being attested is a
-disclosed derivation rather than an observed vendor figure.
-
-Estimated metadata does not change `usage stats`, summaries, sessions, or their
-JSON contracts. It is exposed only by `price list` (including an exact-model
-filter): text marks the effective price `ESTIMATED` and names its basis, while
-price-list JSON returns the machine-readable price kind, basis model, and note.
-The marker applies only while at least one effective component comes from the
-estimated bundled entry. If a fresher `litellm` or `official` catalog supplies
-all components, normal provenance wins and the estimate marker disappears.
-This metadata is derived from the compiled gap-fill plus effective component
-provenance and does not require a database migration.
-
-**The disclosure therefore travels with the binary, not with the database.**
-Price rows live in the core database and move with a portable backup; the
-estimate marker, basis, and note exist only in the running binary's compiled
-gap-fill. Reading such a database with a binary whose gap-fill does not carry
-that entry — an older release, or a later one that retired the entry because
-upstream began publishing a rate — renders the price as an ordinary price with
-no marker and no note. This is the accepted cost of deriving the metadata
-instead of storing it, not a defect; storing it would require the migration
-this contract deliberately avoids.
-
-`agentdeck price override --file <official-components.json>` imports a
-local JSON array of official overrides. Each item requires `model`, direct
-`provider`, `source_url`, UTC `effective_from`, and a non-empty decimal
-`prices` component map. It never accesses the network; provenance is retained
-as an immutable `official` catalog layer and only supplied components override
-the compatible catalog components.
-
-All prices use decimal USD per one million tokens. Calculations avoid binary
-floating point; SQLite stores monetary totals as integer USD nanounits and JSON
-renders decimal strings.
-
-`price list [model] [--provider openai|anthropic]` renders the current
-component-wise merged effective catalog with the explicit unit `USD / 1M
-tokens`. Default status, history, list, update, and override text use readable
-tables and omit long URLs and complete digests. JSON and `--verbose` text retain
-full component provenance, including source URL, catalog version, commit, hash,
-and effective time. Status determines top-level provenance, active catalogs,
-availability, model count, and component count from the same current absolute
-time. A future-only catalog is unavailable; when current and future catalogs
-coexist, every status field describes only the current effective set. Catalog
-and model RFC3339 timestamps are parsed before filtering and precedence sorting,
-so valid offsets cannot change effective-time semantics.
+`price list [model] [--provider <vendor>]` displays local rates in USD per
+million tokens. `--at` selects the date for official tariffs and component
+overrides. Active exact overrides appear in the complete list, including
+overrides for dated IDs and aliases. `price status` and `price history`
+report catalog provenance. An existing official import can supply dated rules
+using `price override --file`. Imported rule sets use rule validity bases
+supported by both rc.1 and rc.2. The built-in policies are evaluated in memory.
 
 ## Session Search
 
 Session scanning reads Codex and Claude source logs read-only and stores only:
 
-- session metadata, client, project or worktree, model, and timestamps;
+- session metadata, client, project, model, and timestamps;
 - user-visible prompts;
 - final user-visible assistant replies;
 - normalized searchable text and FTS5 snippets.
@@ -2054,11 +1940,80 @@ Session scanning reads Codex and Claude source logs read-only and stores only:
 Codex session identity accepts canonical `session_meta.payload.id` before legacy
 `payload.session_id`, top-level `session_id`, and `sessionId`. Other payload IDs
 are not session IDs. Established session identity applies before extracting
-ID-less messages. A real `cwd` takes precedence over a `project` fallback; the
-source directory is used only when neither exists. Source cursors retain the
+ID-less messages. A real `cwd` takes precedence over a `project` fallback. A
+Claude source directory is used when neither exists; a Codex rollout directory
+is a date and is never a project. Source cursors retain the
 parser's identity and metadata provenance so append and full scans agree. The
 parser-version upgrade reparses old source projections transactionally on the
 next scan without modifying logs, usage data, or user exclusions.
+
+Project grouping is one function (`session.ProjectGroup`) used by the counts,
+the CLI list and show, the desktop rows, and the Widget summary. The first
+matching rule wins:
+
+1. A claude-mem observer directory is `claude-mem`, including the configured
+   data directory's observer sessions and their Claude log-directory forms.
+   Reads use the same local source configuration as classification. If that
+   configuration is unreadable, the standard observer directories still match.
+2. Every `<home>/Documents/Codex/<YYYY-MM-DD>/<name>` directory, and any
+   directory below one, is `ChatGPT Work`. So is a directory below
+   `<home>/Documents` whose own last component starts with
+   `referenced-chatgpt-conversation-`. The same names anywhere else are
+   ordinary directories.
+3. A worktree belongs to its main repository, and a repository subdirectory to
+   the nearest repository root. Known layouts are `.worktrees`,
+   `.claude/worktrees`, `.t3/worktrees/<repository>/<name>`, and
+   `.codex/worktrees/<name>/<repository>`. While indexing, directory probes
+   stop at the home directory, protected paths, named worktree containers,
+   and the applicable temporary or volume boundary. The home directory's own
+   `.git` is never opened. The walk continues past absent, dangling or malformed
+   markers. Permission and transient I/O errors stop that lookup and preserve
+   any stored root. A valid worktree gitdir file names the main repository
+   without opening the target. A submodule gitdir file keeps the submodule
+   root. The discovered root is stored in `session_metadata.project_root` and
+   outlives the directory. A working-directory change clears its local root
+   and fixed-worktree evidence. Later scans retain an inherited root unless
+   they find a closer repository root or confirm a worktree pointer whose
+   marker is at or inside the stored root. Direct roots and confirmed
+   worktree pointers stay fixed.
+   Indexed fallback to an observed ancestor respects any closer discovered
+   repository boundary. A path without an observed ancestor fallback keeps
+   its existing path label.
+   Working directories that are missing, reached through symbolic links, in
+   privacy-protected folders (Desktop, Documents, Downloads, Library, Movies,
+   Music, Pictures, compared without case), or on a guarded system path or
+   other volume are grouped without probing their repository markers.
+   macOS's own `/tmp`, `/var` and `/etc` links are resolved by name first.
+   An arbitrary symbolic link and its physical target can appear as separate
+   projects.
+4. A Codex session known only from telemetry, without a directory, is
+   `Codex background` while it is classified Auxiliary, and `Codex chats`
+   otherwise.
+5. A Claude session at `/` that only the SDK wrote and that holds only local
+   commands is `Claude background`.
+6. A system temporary directory is `Temporary folders`.
+7. `/` and the home directory itself are `Home folder`.
+8. Any other directory is its full path, shown by its last component. Two
+   directories with the same name stay separate projects.
+9. A session without a directory first inherits one from another copy of the
+   session, its turn context, or its parent thread; otherwise it is
+   `Codex chats` or `Claude chats`. No row is left without a project.
+
+Only the label reaches the desktop wire, the Widget, the App Group, and
+telemetry; the app translates the six generic labels. The local CLI's
+`session list` and `session show` JSON keeps its published `project` and
+`source_path` fields beside `project_label`. A portable backup that includes
+sessions keeps the index's recorded `project` and `source_path` and drops every
+resolved path. Grouping never uses the network.
+
+A session title is read from Codex `session_index.jsonl` (`thread_name`, last
+entry) or Claude `custom-title`, then `ai-title`, records. It is one line, has
+control characters removed, and holds at most 80 characters. Titles appear only
+in the local panel and `session list` and `session show`. They are not in the
+App Group payload, portable backups, or telemetry, and an unreadable title
+source leaves the title empty. A changed `session_index.jsonl` schedules a
+session pass by itself, and only changed titles are written. A restored index
+reads titles and repository roots again from the sources it finds.
 
 It must not index system prompts, developer-only instructions, hidden
 reasoning, tool arguments, tool results, credentials, authentication fields,
@@ -2124,10 +2079,7 @@ renders metadata and approved `DOCUMENTS`; `--activity` adds only the existing
 safe activity aggregate and detail collection, and `--tokens` adds complete
 normalized `usage` plus chronologically ordered invocation rows with their
 token components, pricing completeness, warnings, and invocation pagination.
-An invocation with unavailable attribution exposes no provider cost value while
-retaining its calculable catalog base. A spend-eligible but partially priced
-invocation retains its genuine known provider subtotal and marks it partial;
-neither case is rendered as a fabricated zero.
+Each invocation exposes its pricing status and the amount calculated from its token components and rate. Partial totals are marked with `≈`. The JSON amount is `null` when the invocation has no calculable amount.
 Explicit `--page`/`--limit` pagination is represented by the named collection
 in JSON (`documents`, `activity`, or `invocations`); without explicit paging,
 JSON retains the complete collection for compatibility.
@@ -2175,10 +2127,27 @@ telemetry settlement and rule-version changes refresh derived classifications.
 `unknown/origin_metadata_missing` indicates that no derived result is available
 yet. Task children without confirmed purpose remain visible as Work.
 
-The ordered rules are:
+The ordered rules need no configuration and do not depend on a plugin version
+or database:
 
-- `claude-mem-sdk-map-v1` uses an enabled optional adapter's exact session
-  mapping to classify auxiliary activity.
+- `claude-mem-observer-path-v1` classifies Auxiliary when every indexed copy's
+  normalized project lies in `<home>/.claude-mem/observer-sessions`, or in
+  `observer-sessions` of a configured data directory. Without a recorded
+  working directory, the Claude log directory name of that path is equivalent.
+  Other directories of `~/.claude-mem` and same-named directories elsewhere
+  stay Work.
+- `claude-local-command-v2` classifies Auxiliary when every copy is a fully read
+  Claude session at `/`, all of whose entry points are `sdk-cli`, that holds
+  local-command records and neither a prompt nor a model call (`<synthetic>` is
+  not a model call). A command a person types in an interactive session stays
+  Work. A later prompt, model call or other entry point returns the session to
+  Work on the next pass.
+- `codex-guardian-review-v1` classifies Auxiliary when session metadata has
+  `thread_source` `guardian_review` and `source.subagent.other` `guardian`.
+  Other Codex subagents stay Work.
+- `claude-mem-sdk-map-v1` uses the exact session mapping of an explicitly
+  configured claude-mem adapter. It is optional: an unconfigured, unreadable or
+  unsupported source adds no diagnostic to any session.
 - `codex-otel-tui-background-v1` infers Auxiliary for admitted OTel-owned
   `codex-app-server/codex-tui` and `codex-app-server/T3_Code` conversations. A rollout-less TUI main session
   can also match this inference.
@@ -2226,9 +2195,51 @@ the new defaults.
 Source status exposes `builtin_rules` in priority order. Its Codex row reports
 `background_sessions` for inferred TUI auxiliary sessions and
 `otel_owned_sessions` for all numerically OTel-owned sessions. The rule version
-names the TUI rule. Unconfigured or disabled claude-mem is a neutral optional
-enhancement state. Core/config/receiver read failures and enabled adapter
-unavailable, unsupported or partial runs retain partial diagnostics.
+names the TUI rule. claude-mem is a neutral optional source in every state,
+including unavailable, unsupported and partial runs. Core, configuration and
+receiver read failures retain partial diagnostics.
+
+The session index stores content-free record facts per copy in
+`session_metadata.record_facts`. A row written by an earlier release has none;
+the first writable classification pass completes it and its start time from
+its source. Ordinary sources are visited in chunks of about 4 MiB. Each
+pass has a 30-second deadline. A compressed visit uses one open decoder
+until its facts are decided or the pass deadline arrives. Without a valid
+tail anchor, the decoder must reach the indexed cursor even when the facts
+are already decided. The unread rest is kept in
+`session_fact_progress` and the next pass continues there without any change to
+the source. An unfinished pass leaves no watch checkpoint, so `watch` runs
+again. Records over 8 MiB are streamed for short metadata fields with a
+4 KiB per-value limit measured in source bytes, including escapes. Skipped
+string contents are not checked for invalid escapes. Time, classification,
+and missing working directories are evaluated independently. A Codex copy
+keeps reading to find its own working directory. At EOF it can inherit the
+same source fallback as normal indexing. Repairs leave the
+scan cursor untouched and validate the open file generation and indexed
+identity, cursor, and anchors before writing. A stale plan stays pending.
+A source that fails to read remains pending for at most three attempts per
+file generation. Compressed visits continue on one open decoder until the
+internal deadline. Reaching that deadline with forward progress keeps the
+checkpoint and consumes no read attempt. Three consecutive replay deadlines
+at the same offset suspend repair for that generation.
+
+A scan, rebuild, or fact repair keeps up to eight distinct previous start
+times per source copy when it corrects the start of the same generation.
+Continuity requires the same file identity, no shrink, and matching first
+and last 4 KiB of the indexed range, measured in decoded bytes for compressed
+sources. The tail digest includes its cursor. A missing or unmatched cursor
+means an older writer last committed the source. Bounded fact repair revisits
+those rows once and writes the current tail. A stale tail at the same cursor
+can be replaced when the file's change time and other identity facts match
+the indexed generation. Changing from a plain source to
+a compressed representation with another inode starts a separate alias history.
+An override matches any copy's current start or a retained alias. An unknown
+start permits a limited session-ID binding and is retained as an alias
+when corrected. Reconciliation can normalize a match to the earliest current
+start while its digest and user revision still match. Normalization leaves
+the aliases and user revision in place. Portable restore can reactivate a
+non-limited binding using the same current starts and aliases. An untimed
+record preserves an already known start.
 
 A user override (`work` or `auxiliary`, never `unknown`) is stored in core,
 takes precedence for `effective`, and preserves the automatic value and its
@@ -2302,7 +2313,11 @@ pagination reports `selected_session_count` beside the document total.
 Write errors are `origin_conflict`, `origin_identity_unavailable`,
 `origin_write_failed`, and `origin_write_unknown` (exit 1; the last keeps the
 request ID so the receipt can be read back). Desktop wire v1 gains an additive
-`session_scope_view`; JSON-only `desktop session-scope` reads one explicit
+`session_scope_view`, whose `recent[]` may carry `title` and whose optional
+`projects[]` (`label`, `sessions`, `known_duration_ms`,
+`missing_duration_count`) holds at most 12 projects, longest first, with
+`projects_more` (`projects`, `sessions`) for the rest; their sessions add up to
+`counts.sessions`. JSON-only `desktop session-scope` reads one explicit
 scope, or every client and period with `--batch`, from committed state. The
 App Group gains a bounded `session_scope_summary` without IDs, projects,
 models, overrides, or paths; a snapshot without it leaves only the Widget's
@@ -2310,6 +2325,22 @@ session row unavailable. Classification/control DTOs and the App Group summary
 never contain the configured data root, source paths, session content, or
 credentials; existing session list/search/show content remains governed by
 its own output contract.
+
+A bounded selection counts a session when its last activity is in
+`[start, end)` on the existing local calendar. Counts use the known
+milliseconds between `max(first, start)` and `min(last, end)`, and both
+the average and project durations use the same clipped spans. Projects
+sort by clipped duration. In the desktop legacy `sessions.periods` family,
+total, median and project duration use the same clipped spans before
+conversion to the existing whole-second fields. Unreadable timestamps or
+a last timestamp before the first are missing durations. Selected sessions
+with missing duration are counted and do not enter duration averages or
+medians. Calendar boundaries retain DST transitions. An unbounded selection
+uses complete spans. Individual timestamps and the displayed individual
+session span remain complete. On the upgrade day, cached `sessions.periods`
+may use the previous duration rules until the first scan republishes the
+snapshot. The current desktop interface takes period durations from the live
+scope view.
 
 The desktop bootstrap response carries the bounded Widget batch for the
 supported client/period combinations. The host reuses that batch when the
@@ -2328,7 +2359,7 @@ removes only derived session state; core defaults and overrides survive.
 ### Desktop Snapshot Contract
 
 `agentdeck --format json desktop snapshot --wire-version 1 --recent-limit N`
-is the v0.5.0 desktop refresh boundary. `N` defaults to `5` and must be from
+is the v0.5.0 desktop refresh boundary. `N` defaults to `6` and must be from
 `1` through `20`. The command accepts no positional arguments and rejects text
 or NDJSON output. Unsupported wire versions return typed code
 `unsupported_wire_version`; an out-of-range recent limit returns
@@ -2346,9 +2377,11 @@ coherent refresh result with:
   provider name, selected time, and whether the selected route used a wrapper;
 - `usage.available`, the current local-day half-open range, bounded token/count
   totals, nullable complete and known costs, explicit `pricing_complete`, an
-  unpriced-component count, and usage-level warnings;
+  unpriced-component count, and usage-level warnings; period totals may add
+  `cache_write_1h_tokens`, the one-hour part of `cache_write_tokens`, omitted when
+  zero or not reported;
 - `sessions.available`, total indexed sessions, and at most `recent-limit`
-  stable recent rows containing client, session ID, project basename, model,
+  stable recent rows containing client, session ID, project label, model,
   and first/last times;
 - `sessions.work_signals.activity`, `.workflow`, and `.tooling`, each an
   additive family with its own `available` flag and bounded `items[]` keyed by
@@ -2430,22 +2463,74 @@ write action; it holds no state of its own that matters.
 - **Quota presentation.** Codex and Claude use the same menu-bar card and Widget
   layout; plan, sign-in, source and percentage rules are in Subscription Quota.
 - **Menu-bar surface.** Five panels — quota, usage, breakdown, attribution, and
-  sessions — plus an unfiltered rhythm block, a notice strip carrying refresh,
-  Widget-publication, schema and health detail, and a provider footer. Client
-  and period filters govern the applicable data panels. Successful-data age,
-  full-refresh attempt, and Widget publication state remain independent: prior
-  data stays visible while running or failed, and a Widget publication failure
-  never marks current menu-bar data stale or badged. The three work-signal modules read the selected
-  Client-by-Period wire items and render captured summary cards plus Activity,
-  Workflow, and Tooling detail views. Each family independently retains the
-  `Not captured yet` form only when that family is unavailable; an otherwise
-  captured scope with no item renders an honest empty or em-dash state without
-  hiding captured sibling families.
+  sessions — under one header, plus a notice strip and a provider footer. Widths
+  are 280 and 420 points. Client and period filters govern the applicable
+  panels. Successful-data age, full-refresh attempt, and Widget publication state
+  remain independent: prior data stays visible while running or failed, and a
+  Widget publication failure never marks current menu-bar data stale or badged.
+  The header carries the age of the snapshot alone; past six hours it says it is
+  the last one. A refresh over data already shown is a thin line under the title
+  bar, drawn only once the helper has reported progress.
+- **Menu-bar amounts.** An amount has three forms: `$19.58` when complete,
+  `≈$19.58` when a part is unknown, `—` when nothing is known. No label names the
+  kind of amount, and an unknown cost of zero is never `$0.00`. Client segments drop
+  the cents from $100 up. The reason of an amount that is not complete is the
+  header amount's explanation. Tokens are `K`/`M`/`B`; a share has at most one
+  decimal and reads `<0.1%` instead of `0%`; coverage reads 100% only when no call
+  is unpriced.
+- **Menu-bar explanations.** One hover implementation serves the whole panel: it
+  appears after one second of pointer or keyboard rest, disappears on leaving,
+  scrolling, clicking or Escape, is drawn over the panel without moving anything
+  or taking focus, stays inside the panel, and is exposed as the element's
+  accessibility hint.
+- **Menu-bar pages.** *Quota* has one card per client: name and plan, read time,
+  windows with their bars, reset allowance, sign-in. A client's reset credits open
+  beside the panel, or over it when neither side has room, in a window that never
+  becomes key. *Usage* shows the period's bars (24 hours or the days), three
+  figures, and the unfiltered rhythm: active days, weekly hours, 90 days coloured
+  by tokens, longest run, late-night and weekend shares. *Breakdown* ranks models
+  by tokens, splits tokens into input, output, cache read and cache write (its
+  one-hour portion in the explanation when the helper reports it), and adds
+  client subtotals. *Attribution* shows amounts: quality, providers, models,
+  execution tiers when more than one tier occurs, and coverage with the unpriced
+  models.
+  Lists show four rows and open in place; a bar is never shorter than 1.5 % of its
+  track. A stacked part keeps at least 5 points. A provider bar also reserves
+  at least 2 points per positive part plus any gaps between parts.
+  *Sessions* shows the scope control, three figures, the work signals, projects
+  (six, then up to the helper's list) and the six most recent sessions. Session
+  and project duration summaries count only time within the selected period.
+  Each recent row and detail shows that session's full duration. A session's
+  detail replaces only that list, scrolls only as far as its card needs, and
+  returns to the row and position it was opened from; Escape closes the detail
+  before the panel. A retained result is displayed only while its own window
+  is valid. Re-reading the shown selection leaves the scope control usable;
+  another selection's pending read or a failed read does not.
+- **Work signals.** The three modules read the selected Client-by-Period wire
+  items and render captured summary cards plus Activity, Workflow, and Tooling
+  detail views. Each family independently retains the `Not captured yet` form only
+  when that family is unavailable; an otherwise captured scope with no item renders
+  an honest empty or em-dash state without hiding captured sibling families.
+- **Older helpers.** Without the price projection the panel falls back to the
+  period totals; without provider rows providers are summed from the quality rows;
+  the one-hour explanation is shown when the helper supplies that count.
+  Unknown session and project durations read `—`. App Group Widget snapshots
+  keep the existing token dictionary and period totals. The optional one-hour
+  count in the helper's period totals is read by the host for its explanation.
+- **Health notices.** The strip carries only what needs the user: a failed
+  refresh, a failed Widget publication, a schema-ahead state, unreadable data, a
+  condition with a classified recovery, a failed check, and a domain that could not
+  be read. Warnings without a recovery and data notes appear in Health and can
+  mark its button. A normal scan (`lock_live`) and exempt LaunchServices
+  warnings (`launchservices_conflict`, `launchservices_stale`, or
+  `launchservices_unknown`) count as passed checks. Health lists issues first
+  and folds passed checks behind one "N checks passed" row. Serving a persisted publication re-evaluates its lock
+  and `installation` rows.
 - **Schema-ahead presentation.** A health check with code `schema_ahead` adds
   one error notice opening Health, after offline/failing notices. It suppresses
-  only the partial notice and `provider_unavailable` / `usage_unavailable`;
-  independent warnings, including `sessions_unavailable`, remain. A health-count
-  notice is retained when `health.problems > 1`. Unavailable panel bodies,
+  only `provider_unavailable` / `usage_unavailable`;
+  independent warnings, including `sessions_unavailable`, remain. The
+  health-count notice remains when another check did not pass. Unavailable panel bodies,
   provider footer and switching popover name the cause. Health discloses localized
   upgrade prose and, when both numbers are present, the version pair, without a
   copy button;
@@ -3007,7 +3092,7 @@ produced before.
 
 `agentdeck doctor` is read-only. It checks state permissions, database schema,
 pending operations, stale locks, credential references, provider/client
-configuration drift, complete price provenance (including LiteLLM pinned commit,
+configuration drift, complete price provenance (including the original snapshot hash,
 canonical URL, and SHA-256), distinct unpriced models, source readability,
 usage cursors, incomplete exact runs, session FTS availability, extension
 fingerprints, duplicate IDs, and missing paths.
@@ -3111,7 +3196,7 @@ LaunchServices database scan or proof of which bundle the OS selected.
 | `launchservices_consistent` | `ok` | Both sources are complete, nonempty, include readable canonical bundles and contain only matching live copies. Consistency is limited to the returned-source scope. |
 | `launchservices_conflict` | `warning` | Complete evidence includes a live copy whose version or build differs from its source's canonical bundle. This is a possible registration conflict, not Widget failure causality. |
 | `launchservices_stale` | `warning` | Complete evidence includes a returned path that is missing, without a differing live build. This is observed stale evidence, not an exhaustive inventory. |
-| `launchservices_unknown` | `warning` | A required source, control or metadata read is incomplete or inconclusive. Positive observations remain visible. |
+| `launchservices_unknown` | `ok` | A required source, control or metadata read is incomplete or inconclusive, including a timeout. This is not a problem and proves nothing. Positive observations remain visible. |
 | `launchservices_not_applicable` | `ok` | Unsupported platform or genuinely absent canonical host; this makes no OS-health claim. |
 
 Unknown takes precedence over conflict, then stale, then consistent. Empty
@@ -3167,8 +3252,8 @@ The desktop wire-v1 health DTO retains its existing safe fields and counts and
 recognizes the new resource and five reasons. It excludes registration paths,
 versions/builds, source details and raw output. This check sets no recovery,
 count or action metadata and enables no copyable action. Consistent and
-not-applicable preserve `ok` with no warning notice; conflict, stale and unknown
-preserve warnings. Future unknown tokens retain existing fail-closed handling.
+not-applicable and unknown preserve `ok`; conflict and stale preserve warnings,
+shown as described in Health notices. Future unknown tokens only disable actions.
 No GUI layout or automatic recovery is introduced. Diagnosis does not certify
 WidgetTimeline operation, collision causality or actual system recovery.
 
@@ -3234,7 +3319,9 @@ later successful scan clears the incomplete-sync marker.
 Desktop wire version 1 adds `resource`, `reason`, `action_kind`,
 `diagnostic_command`, and `manual_prerequisite` to health checks while
 retaining recovery and count fields. Missing additive fields decode safely;
-unknown values fail closed without a copyable recovery action. The menu bar
+an unknown resource, reason or action only makes the action unavailable, and the
+producer's status and counts stand. `desktop/fixtures/v1/health-vocabulary.json`,
+exported from Go, holds every value the checks emit. The menu bar
 only copies classified commands or localized safety prose. A notice clears
 only after a later accepted snapshot proves the condition cleared.
 
@@ -3320,8 +3407,8 @@ import the legacy `providers.json`, usage database, or real client settings.
 7. Claude five-minute and one-hour cache writes are independently priced.
 8. Wrapper resume creates a new exact run; unwrapped fallback remains visibly
    estimated; unattributable history uses multiplier `1`.
-9. LiteLLM catalog versions are filtered, validated, pinned, hashed, retained,
-   and labeled aggregated rather than official.
+9. Price catalog versions are filtered, validated, hashed, retained,
+   and shown with their source provenance.
 10. Unknown models and missing components retain tokens and remain unpriced.
 11. Session search indexes only approved visible conversation fields and can be
     excluded, rebuilt, or purged without touching source logs.
@@ -3493,6 +3580,9 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 41 | 2026-11-30 | Menu-bar panel for v0.8.0: three amount forms, one hover explanation, the content of the five pages, reset credits beside the panel, a session detail that replaces only the recent list, a notice strip limited to what needs the user, and the presentation of older helpers. |
+| 40 | 2026-11-30 | Sets models.dev as the current catalog, with LiteLLM fallback, dated rules, and explicit component overrides. Price imports atomically activate the selected immutable snapshot. Price estimates use per-request context and confirmed route multipliers. Missing cache-write TTL uses five-minute pricing. `pricing.cost` and the affected model names carry the completeness contract to CLI and desktop wire v1. Parser 10 enriches Codex facts as sources change. Core schema is 39. |
+| 39 | 2026-11-30 | Classifies claude-mem observer, local-command-only Claude and Codex guardian-review sessions as Auxiliary through built-in rules without configuration; claude-mem mapping becomes a neutral optional source. Adds content-free session record facts with bounded completion of earlier index rows, keeps session starts from untimed records, bounds telemetry status and stored records without usage, and keeps running scans and other registered builds out of the notice strip. `launchservices_unknown` becomes an `ok` check, and the health notice counts the rows Health shows as not passed. Sessions are grouped into projects by one function that joins worktrees and repository subdirectories to their repository, and no session is left without a project; `session list`, `session show`, and the desktop scope view add local titles, `project_label`, `projects[]`, and `projects_more`. Portable backups drop titles. Period aggregates use only the portion of each selected session inside the calendar window, and individual spans remain complete. |
 | 38 | 2026-11-29 | Reconciles claude-local-quota (core schema 39): Claude quota reads the non-credential account and quota cache fields of the local `.claude.json` first and schedules background `claude -p /usage` by cache age and recent resets; per-window sources and observation times, `claude_local_cache` and `claude_local_config` source values, `seven_day_model:<slug>` window keys; Claude `attribution_confirmed` and three-valued `identity.quota_association`; `agentdeck quota` merges the local cache in memory without probing or writing and prints no reset-allowance line when neither count is readable; explicit Claude samples may take local endpoints and write the ordinary cache only for the baseline account, with the earlier rules when no local account object is read; unified Codex and Claude quota card and Widget layout, and one window percentage format in the menu bar, the Widget and `agentdeck quota` text. Credentials, the OAuth usage API and account endpoints stay out of scope. |
 | 37 | 2026-11-16 | Reconciles the v0.7.0 five-member contract, including scan/serving snapshots and version-tolerant OTel behavior whose earlier document revisions had no changelog rows. Clarifies core schema 35 versus the separate session index, automatic writable-open migration, Codex-only parser-8 replay, bounded OTel re-admission and pre-receipt installation registration. Pricing redesign and OpenCode support remain excluded; historical rows and accepted limits are preserved. Publication is a separate release boundary. |
 | 36 | 2026-11-16 | Reconciles installed-state-ownership: single path/channel receipt, isolated non-owner state and client-write guard, lock-bound access/handoff, formula claim/renewal, local installer conditional cleanup, Homebrew-owned Cask lifecycle and bounded same-path busy registration. Adds the two ownership error codes and doctor checks while preserving installed normal access, version/wire and schema-ahead contracts. Installation metadata is not portable state; Cask/PlugInKit limitations and the explicit A5 real dual-App waiver remain stated. This is a MINOR behavior change, with no release version assigned here. |

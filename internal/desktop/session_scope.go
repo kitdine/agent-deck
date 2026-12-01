@@ -88,10 +88,23 @@ type SessionScopeCounts struct {
 	MissingDurationCount int    `json:"missing_duration_count"`
 }
 
+// SessionScopeProjectLimit bounds a view's project list.
+const SessionScopeProjectLimit = 12
+
+// SessionScopeProjectsMore counts what the bounded project list leaves out:
+// with it the list adds up to the view's session count.
+type SessionScopeProjectsMore struct {
+	Projects int `json:"projects"`
+	Sessions int `json:"sessions"`
+}
+
 // SessionScopeRecent is a recent row's historical safe fields plus its
-// classification. The project is a basename label, never a full path.
+// classification. The project is a label, never a full path.
 type SessionScopeRecent struct {
 	RecentSession
+	// Title is for this machine's panel only; the App never stores it for the
+	// Widget.
+	Title  string               `json:"title,omitempty"`
 	Origin sessionorigin.Origin `json:"origin"`
 }
 
@@ -112,14 +125,17 @@ type SessionScopeView struct {
 	GeneratedAt    *string                `json:"generated_at"`
 	OriginCoverage *SessionOriginCoverage `json:"origin_coverage"`
 	Counts         *SessionScopeCounts    `json:"counts"`
-	Recent         []SessionScopeRecent   `json:"recent"`
-	WorkSignals    WorkSignalsSnapshot    `json:"work_signals"`
+	// Projects is sorted by known duration, longest first.
+	Projects     []sessionorigin.ProjectCount `json:"projects"`
+	ProjectsMore *SessionScopeProjectsMore    `json:"projects_more"`
+	Recent       []SessionScopeRecent         `json:"recent"`
+	WorkSignals  WorkSignalsSnapshot          `json:"work_signals"`
 }
 
 func unavailableSessionScopeView(defaults sessionorigin.DefaultScope, selection *SessionScopeSelection, reason string) SessionScopeView {
 	return SessionScopeView{
 		Reason: &reason, Default: defaults, Selection: selection,
-		Recent: []SessionScopeRecent{}, WorkSignals: emptyWorkSignalsSnapshot(),
+		Projects: []sessionorigin.ProjectCount{}, Recent: []SessionScopeRecent{}, WorkSignals: emptyWorkSignalsSnapshot(),
 	}
 }
 
@@ -416,7 +432,7 @@ func (s Service) sessionScopeView(ctx context.Context, core *store.Store, coreEr
 		return unavailableSessionScopeView(defaults, selection, sessionorigin.PublicationReasonSessionsUnavailable)
 	}
 	defer sessions.Close()
-	reader := sessionorigin.Reader{Core: core, Sessions: sessions, StateRoot: s.StateRoot, Verify: verify}
+	reader := sessionorigin.Reader{Core: core, Sessions: sessions, StateRoot: s.StateRoot, Home: s.Home, Verify: verify}
 	signals := emptyWorkSignalsSnapshot()
 	var snapshot sessionorigin.Snapshot
 	switch {
@@ -459,9 +475,10 @@ func (s Service) sessionScopeView(ctx context.Context, core *store.Store, coreEr
 		recent = append(recent, SessionScopeRecent{
 			RecentSession: RecentSession{
 				Client: value.Client, SessionID: value.SessionID,
-				Project: projectLabel(value.Project), Model: value.Model,
+				Project: value.ProjectLabel, Model: value.Model,
 				FirstAt: value.FirstAt, LastAt: value.LastAt,
 			},
+			Title:  value.Title,
 			Origin: value.Origin,
 		})
 	}
@@ -472,6 +489,12 @@ func (s Service) sessionScopeView(ctx context.Context, core *store.Store, coreEr
 	if snapshot.Counts.Sessions == 0 || snapshot.Counts.MissingDurationCount < snapshot.Counts.Sessions {
 		known := snapshot.Counts.KnownDurationMS
 		counts.KnownDurationMS = &known
+	}
+	projects := snapshot.Projects[:min(SessionScopeProjectLimit, len(snapshot.Projects))]
+	var more SessionScopeProjectsMore
+	for _, project := range snapshot.Projects[len(projects):] {
+		more.Projects++
+		more.Sessions += project.Sessions
 	}
 	reasons := make([]string, 0, len(snapshot.CoverageGaps))
 	for reason := range snapshot.CoverageGaps {
@@ -484,7 +507,7 @@ func (s Service) sessionScopeView(ctx context.Context, core *store.Store, coreEr
 		Available: true, Default: defaults, Selection: selection,
 		PublicationID: &id, GenerationID: &generation, GeneratedAt: &generatedAt,
 		OriginCoverage: &SessionOriginCoverage{Complete: len(reasons) == 0, UnknownCount: &unknown, Reasons: reasons},
-		Counts:         &counts, Recent: recent, WorkSignals: signals,
+		Counts:         &counts, Projects: projects, ProjectsMore: &more, Recent: recent, WorkSignals: signals,
 	}
 }
 

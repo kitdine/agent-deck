@@ -1,0 +1,799 @@
+{
+  "catalog_version": "bundled-litellm-merged-g5a8d3a2debc8",
+  "currency": "USD",
+  "generated_from": [
+    {
+      "commit_sha": "f2479cc704f6e63d5510929d30ce8e11ffe43467",
+      "kind": "litellm",
+      "note": "Direct openai/anthropic records only; the chatgpt/ namespace carries no cost fields and is correctly excluded by the provider filter.",
+      "url": "https://raw.githubusercontent.com/BerriAI/litellm/f2479cc704f6e63d5510929d30ce8e11ffe43467/model_prices_and_context_window.json"
+    },
+    {
+      "kind": "curated",
+      "note": "1 curated price(s) for models upstream does not price; each carries its own verified source_url. 1 of them are explicitly marked equivalent estimates that borrow a named vendor-priced basis model's rate; they are not published rates for the model itself and not a subscription invoice.",
+      "url": "bundled://agentdeck/price-gapfill.json"
+    }
+  ],
+  "models": {
+    "claude-3-7-sonnet-20250219": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cache_read": "0.300000000",
+        "cache_write_1h": "6.000000000",
+        "cache_write_5m": "3.750000000",
+        "input": "3.000000000",
+        "output": "15.000000000"
+      },
+      "provider": "anthropic"
+    },
+    "claude-3-haiku-20240307": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cache_read": "0.030000000",
+        "cache_write_1h": "6.000000000",
+        "cache_write_5m": "0.300000000",
+        "input": "0.250000000",
+        "output": "1.250000000"
+      },
+      "provider": "anthropic"
+    },
+    "claude-3-opus-20240229": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cache_read": "1.500000000",
+        "cache_write_1h": "6.000000000",
+        "cache_write_5m": "18.750000000",
+        "input": "15.000000000",
+        "output": "75.000000000"
+      },
+      "provider": "anthropic"
+    },
+    "claude-opus-4-1": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cache_read": "1.500000000",
+        "cache_write_1h": "30.000000000",
+        "cache_write_5m": "18.750000000",
+        "input": "15.000000000",
+        "output": "75.000000000"
+      },
+      "provider": "anthropic"
+    },
+    "claude-opus-4-1-20250805": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cache_read": "1.500000000",
+        "cache_write_1h": "30.000000000",
+        "cache_write_5m": "18.750000000",
+        "input": "15.000000000",
+        "output": "75.000000000"
+      },
+      "provider": "anthropic"
+    },
+    "claude-opus-4-20250514": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cache_read": "1.500000000",
+        "cache_write_1h": "30.000000000",
+        "cache_write_5m": "18.750000000",
+        "input": "15.000000000",
+        "output": "75.000000000"
+      },
+      "provider": "anthropic"
+    },
+    "claude-opus-4-6-20260205": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cache_read": "0.500000000",
+        "cache_write_1h": "10.000000000",
+        "cache_write_5m": "6.250000000",
+        "input": "5.000000000",
+        "output": "25.000000000"
+      },
+      "provider": "anthropic"
+    },
+    "claude-opus-4-7-20260416": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cache_read": "0.500000000",
+        "cache_write_1h": "10.000000000",
+        "cache_write_5m": "6.250000000",
+        "input": "5.000000000",
+        "output": "25.000000000"
+      },
+      "provider": "anthropic"
+    },
+    "claude-sonnet-4-20250514": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cache_read": "0.300000000",
+        "cache_write_1h": "6.000000000",
+        "cache_write_5m": "3.750000000",
+        "input": "3.000000000",
+        "output": "15.000000000"
+      },
+      "provider": "anthropic"
+    },
+    "codex-mini-latest": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.375000000",
+        "input": "1.500000000",
+        "output": "6.000000000"
+      },
+      "provider": "openai"
+    },
+    "ft:gpt-4.1-2025-04-14": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.750000000",
+        "input": "3.000000000",
+        "output": "12.000000000"
+      },
+      "provider": "openai"
+    },
+    "ft:gpt-4.1-mini-2025-04-14": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.200000000",
+        "input": "0.800000000",
+        "output": "3.200000000"
+      },
+      "provider": "openai"
+    },
+    "ft:gpt-4.1-nano-2025-04-14": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.050000000",
+        "input": "0.200000000",
+        "output": "0.800000000"
+      },
+      "provider": "openai"
+    },
+    "ft:gpt-4o-2024-08-06": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "1.875000000",
+        "input": "3.750000000",
+        "output": "15.000000000"
+      },
+      "provider": "openai"
+    },
+    "ft:gpt-4o-mini-2024-07-18": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.150000000",
+        "input": "0.300000000",
+        "output": "1.200000000"
+      },
+      "provider": "openai"
+    },
+    "ft:o4-mini-2025-04-16": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "1.000000000",
+        "input": "4.000000000",
+        "output": "16.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4.1-2025-04-14": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.500000000",
+        "input": "2.000000000",
+        "output": "8.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4.1-mini-2025-04-14": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.100000000",
+        "input": "0.400000000",
+        "output": "1.600000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4.1-nano": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.025000000",
+        "input": "0.100000000",
+        "output": "0.400000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4.1-nano-2025-04-14": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.025000000",
+        "input": "0.100000000",
+        "output": "0.400000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4o-mini-2024-07-18": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.075000000",
+        "input": "0.150000000",
+        "output": "0.600000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4o-mini-realtime-preview": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.300000000",
+        "input": "0.600000000",
+        "output": "2.400000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4o-mini-realtime-preview-2024-12-17": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.300000000",
+        "input": "0.600000000",
+        "output": "2.400000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4o-mini-search-preview": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.075000000",
+        "input": "0.150000000",
+        "output": "0.600000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4o-mini-search-preview-2025-03-11": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.075000000",
+        "input": "0.150000000",
+        "output": "0.600000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4o-realtime-preview": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "2.500000000",
+        "input": "5.000000000",
+        "output": "20.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4o-realtime-preview-2024-12-17": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "2.500000000",
+        "input": "5.000000000",
+        "output": "20.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4o-realtime-preview-2025-06-03": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "2.500000000",
+        "input": "5.000000000",
+        "output": "20.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4o-search-preview": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "1.250000000",
+        "input": "2.500000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-4o-search-preview-2025-03-11": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "1.250000000",
+        "input": "2.500000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5-2025-08-07": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.125000000",
+        "input": "1.250000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5-chat": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.125000000",
+        "input": "1.250000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5-chat-latest": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.125000000",
+        "input": "1.250000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5-codex": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.125000000",
+        "input": "1.250000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5-mini-2025-08-07": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.025000000",
+        "input": "0.250000000",
+        "output": "2.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5-nano-2025-08-07": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.005000000",
+        "input": "0.050000000",
+        "output": "0.400000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5-search-api": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.125000000",
+        "input": "1.250000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5-search-api-2025-10-14": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.125000000",
+        "input": "1.250000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.1-2025-11-13": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.125000000",
+        "input": "1.250000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.1-chat-latest": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.125000000",
+        "input": "1.250000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.1-codex": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.125000000",
+        "input": "1.250000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.1-codex-max": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.125000000",
+        "input": "1.250000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.1-codex-mini": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.025000000",
+        "input": "0.250000000",
+        "output": "2.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.2-2025-12-11": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.175000000",
+        "input": "1.750000000",
+        "output": "14.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.2-chat-latest": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.175000000",
+        "input": "1.750000000",
+        "output": "14.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.2-codex": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.175000000",
+        "input": "1.750000000",
+        "output": "14.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.3-chat-latest": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.175000000",
+        "input": "1.750000000",
+        "output": "14.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.3-codex-spark": {
+      "aliases": null,
+      "effective_from": "2026-02-12T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.175000000",
+        "input": "1.750000000",
+        "output": "14.000000000"
+      },
+      "provider": "openai",
+      "source_url": "bundled://agentdeck/legacy-spark-gapfill"
+    },
+    "gpt-5.4-2026-03-05": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.250000000",
+        "input": "2.500000000",
+        "output": "15.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.4-mini-2026-03-17": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.075000000",
+        "input": "0.750000000",
+        "output": "4.500000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.4-nano-2026-03-17": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.020000000",
+        "input": "0.200000000",
+        "output": "1.250000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.4-pro-2026-03-05": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "3.000000000",
+        "input": "30.000000000",
+        "output": "180.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.5-2026-04-23": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.500000000",
+        "input": "5.000000000",
+        "output": "30.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-5.5-pro-2026-04-23": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "3.000000000",
+        "input": "30.000000000",
+        "output": "180.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-image-1.5-2025-12-16": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "1.250000000",
+        "input": "5.000000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-image-2": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "1.250000000",
+        "input": "5.000000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-image-2-2026-04-21": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "1.250000000",
+        "input": "5.000000000",
+        "output": "10.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-realtime": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.400000000",
+        "input": "4.000000000",
+        "output": "16.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-realtime-1.5": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.400000000",
+        "input": "4.000000000",
+        "output": "16.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-realtime-2": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.400000000",
+        "input": "4.000000000",
+        "output": "16.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-realtime-2.1": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.400000000",
+        "input": "4.000000000",
+        "output": "24.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-realtime-2.1-mini": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.060000000",
+        "input": "0.600000000",
+        "output": "2.400000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-realtime-2025-08-28": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.400000000",
+        "input": "4.000000000",
+        "output": "16.000000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-realtime-mini-2025-10-06": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.060000000",
+        "input": "0.600000000",
+        "output": "2.400000000"
+      },
+      "provider": "openai"
+    },
+    "gpt-realtime-mini-2025-12-15": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.060000000",
+        "input": "0.600000000",
+        "output": "2.400000000"
+      },
+      "provider": "openai"
+    },
+    "o1": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "7.500000000",
+        "input": "15.000000000",
+        "output": "60.000000000"
+      },
+      "provider": "openai"
+    },
+    "o1-2024-12-17": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "7.500000000",
+        "input": "15.000000000",
+        "output": "60.000000000"
+      },
+      "provider": "openai"
+    },
+    "o3-2025-04-16": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.500000000",
+        "input": "2.000000000",
+        "output": "8.000000000"
+      },
+      "provider": "openai"
+    },
+    "o3-deep-research": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "2.500000000",
+        "input": "10.000000000",
+        "output": "40.000000000"
+      },
+      "provider": "openai"
+    },
+    "o3-deep-research-2025-06-26": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "2.500000000",
+        "input": "10.000000000",
+        "output": "40.000000000"
+      },
+      "provider": "openai"
+    },
+    "o3-mini": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.550000000",
+        "input": "1.100000000",
+        "output": "4.400000000"
+      },
+      "provider": "openai"
+    },
+    "o3-mini-2025-01-31": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.550000000",
+        "input": "1.100000000",
+        "output": "4.400000000"
+      },
+      "provider": "openai"
+    },
+    "o4-mini": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.275000000",
+        "input": "1.100000000",
+        "output": "4.400000000"
+      },
+      "provider": "openai"
+    },
+    "o4-mini-2025-04-16": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.275000000",
+        "input": "1.100000000",
+        "output": "4.400000000"
+      },
+      "provider": "openai"
+    },
+    "o4-mini-deep-research": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.500000000",
+        "input": "2.000000000",
+        "output": "8.000000000"
+      },
+      "provider": "openai"
+    },
+    "o4-mini-deep-research-2025-06-26": {
+      "aliases": null,
+      "effective_from": "2026-07-13T00:00:00Z",
+      "prices_per_million": {
+        "cached_input": "0.500000000",
+        "input": "2.000000000",
+        "output": "8.000000000"
+      },
+      "provider": "openai"
+    }
+  },
+  "schema_version": 1
+}

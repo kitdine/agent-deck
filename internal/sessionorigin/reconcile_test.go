@@ -393,15 +393,15 @@ func TestClaudeMemObserverSessionsEndToEnd(t *testing.T) {
 	s.wantOrigin(t, "claude", observerID, ClassAuxiliary, ReasonMaintenanceOrigin, RuleClaudeMemSDKMapV1)
 }
 
-func TestClaudeMemFailuresKeepCandidatesUnknown(t *testing.T) {
+func TestClaudeMemFailuresAreNeverSessionDiagnostics(t *testing.T) {
 	s := openStores(t)
 	s.indexSession(t, "claude", observerID, "/c/observer.jsonl", "observer", "o", "2026-10-29T10:00:00Z")
 	s.indexSession(t, "claude", userID, "/c/user.jsonl", "user", "u", "2026-10-29T09:00:00Z")
 	if err := SaveSourceConfig(s.root, SourceConfig{ClaudeMem: AdapterConfig{DataDir: "/configured"}}); err != nil {
 		t.Fatal(err)
 	}
-	// A previously mapped observer becomes unknown when the source turns
-	// unavailable, unsupported or partial; it is never kept hidden.
+	// A previously mapped observer returns to Work when the optional source
+	// turns unavailable, unsupported or partial; it is never kept hidden.
 	results := map[string]claudemem.Result{
 		"ok":          {Outcome: claudemem.OutcomeOK, ValidatedVersion: claudemem.ValidatedVersion, Mapped: map[string]int64{observerID: 7}, Checked: map[string]bool{observerID: true, userID: true}},
 		"unavailable": {Outcome: claudemem.OutcomeUnavailable, Reason: claudemem.ReasonPermissionDenied},
@@ -421,7 +421,7 @@ func TestClaudeMemFailuresKeepCandidatesUnknown(t *testing.T) {
 	for _, name := range []string{"unavailable", "unsupported"} {
 		s.reconcile(t, ReconcileOptions{ReadClaudeMem: read(name)})
 		for _, id := range []string{observerID, userID} {
-			s.wantOrigin(t, "claude", id, ClassWork, ReasonOriginSourceUnavailable, RuleClaudeMemSDKMapV1)
+			s.wantOrigin(t, "claude", id, ClassWork, ReasonDefaultWork, RuleDefaultWorkV1)
 		}
 		run, _, _ := s.core.OriginAdapterRunFor(context.Background(), SourceClaudeMem)
 		if run.Outcome != results[name].Outcome || run.Reason == nil || *run.Reason != results[name].Reason {
@@ -429,11 +429,11 @@ func TestClaudeMemFailuresKeepCandidatesUnknown(t *testing.T) {
 		}
 	}
 	s.reconcile(t, ReconcileOptions{ReadClaudeMem: read("partial")})
-	s.wantOrigin(t, "claude", observerID, ClassWork, ReasonOriginSourceUnavailable, RuleClaudeMemSDKMapV1)
+	s.wantOrigin(t, "claude", observerID, ClassWork, ReasonDefaultWork, RuleDefaultWorkV1)
 	s.wantOrigin(t, "claude", userID, ClassWork, ReasonDefaultWork, RuleDefaultWorkV1)
 
-	// An unreadable configuration cannot confirm the adapter's state: no run
-	// is recorded and candidates are unknown.
+	// An unreadable configuration only withholds the optional mapping: no run
+	// is recorded and candidates keep their default.
 	if err := os.WriteFile(filepath.Join(SourceConfigDir(s.root), "sources.json"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +448,7 @@ func TestClaudeMemFailuresKeepCandidatesUnknown(t *testing.T) {
 	if after, _, _ := s.core.OriginAdapterRunFor(context.Background(), SourceClaudeMem); runText(after) != runText(before) {
 		t.Fatal("run summary written without configuration")
 	}
-	s.wantOrigin(t, "claude", userID, ClassWork, ReasonOriginSourceUnavailable, RuleClaudeMemSDKMapV1)
+	s.wantOrigin(t, "claude", userID, ClassWork, ReasonDefaultWork, RuleDefaultWorkV1)
 }
 
 func TestNotConfiguredClaudeMemNeverRuns(t *testing.T) {
@@ -569,7 +569,7 @@ func TestPluginUpgradeInvalidatesClaudeMemEvidence(t *testing.T) {
 		t.Fatalf("summary %+v", summary.ClaudeMem)
 	}
 	for _, id := range []string{observerID, userID} {
-		s.wantOrigin(t, "claude", id, ClassWork, ReasonOriginSourceUnavailable, RuleClaudeMemSDKMapV1)
+		s.wantOrigin(t, "claude", id, ClassWork, ReasonDefaultWork, RuleDefaultWorkV1)
 	}
 	if evidence, _ := s.core.OriginEvidenceFor(context.Background(), "claude", []string{observerID}); len(evidence[observerID]) != 0 {
 		t.Fatalf("evidence kept after plugin upgrade: %+v", evidence)
@@ -600,7 +600,7 @@ func TestMixedPluginInstallInvalidatesClaudeMemEvidence(t *testing.T) {
 	if summary.ClaudeMem == nil || summary.ClaudeMem.Outcome != claudemem.OutcomeUnsupported || *summary.ClaudeMem.Reason != claudemem.ReasonPluginVersion {
 		t.Fatalf("summary %+v", summary.ClaudeMem)
 	}
-	s.wantOrigin(t, "claude", observerID, ClassWork, ReasonOriginSourceUnavailable, RuleClaudeMemSDKMapV1)
+	s.wantOrigin(t, "claude", observerID, ClassWork, ReasonDefaultWork, RuleDefaultWorkV1)
 	if evidence, _ := s.core.OriginEvidenceFor(context.Background(), "claude", []string{observerID}); len(evidence[observerID]) != 0 {
 		t.Fatalf("evidence kept beside a mixed install: %+v", evidence)
 	}

@@ -54,9 +54,12 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 			prior -= int64(len(partial))
 			partial = nil
 		}
+		expected := tailAt(prior, state.tailHash)
 		err = read(prior, partial, func(proof ingest.PrefixProof) bool {
-			return ingest.MatchPrefix(state.prefixHash, proof, true)
+			tailMatches := state.identity != src.identity || expected == "" || expected == proof.Anchor
+			return ingest.MatchPrefix(state.prefixHash, proof, true) && tailMatches
 		}, update.appendOnly)
+		update.sameGeneration = err == nil && state.identity == src.identity && src.size >= state.size
 		if errors.Is(err, ingest.ErrRolloutPrefix) {
 			update.appendOnly, err = false, nil
 		} else if err == nil && capture.Cursor == state.cursor-int64(len(state.partial)) {
@@ -94,17 +97,23 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 		return sourceUpdate{}, false, err
 	}
 	// A compressed rollout cannot grow, so its trailing record is not kept.
-	head, partial := capture.Complete.Head, []byte{}
+	head, tail, partial := capture.Complete.Head, capture.Complete.Anchor, []byte{}
 	if !src.observed().Compressed() {
-		head, partial = capture.Whole.Head, append(partial, capture.Partial...)
+		head, tail, partial = capture.Whole.Head, capture.Whole.Anchor, append(partial, capture.Partial...)
+	}
+	cursor := capture.Cursor + int64(len(partial))
+	tail = packTail(cursor, tail)
+	if !update.sameGeneration && found && state.parserVersion != ParserVersion {
+		current := sourceState{identity: src.identity, cursor: cursor, size: src.size, prefixHash: head, tailHash: tail}
+		update.sameGeneration = src.size >= state.size && continues(ctx, src.path, state, current)
 	}
 	update.newSource = !found && src.noOrphanDocuments
 	update.writeState = true
 	update.validateRollout = capture.Validate
-	update.state = sourceState{path: src.path, identity: src.identity, cursor: capture.Cursor + int64(len(partial)), size: src.size,
+	update.state = sourceState{path: src.path, identity: src.identity, cursor: cursor, size: src.size,
 		modifiedAt: src.modifiedAt, changedAt: src.changedAt, priority: int64(src.priority), parserVersion: ParserVersion,
 		prefixHash: ingest.PackSessionPrefix(ingest.PackPrefix(head, capture.Complete.Digest, capture.Incomplete),
 			src.identity, state.prefixHash, state.identity, update.appendOnly),
-		partial: partial, parserContext: string(encoded)}
+		tailHash: tail, partial: partial, parserContext: string(encoded)}
 	return update, true, nil
 }

@@ -42,8 +42,11 @@
 		A1000000000000000000001D /* AgentDeckShared.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* AgentDeckShared.framework */; };
 		A1000000000000000000001E /* MenuBarChromeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000023 /* MenuBarChromeTests.swift */; };
 		A1000000000000000000004A /* PerfClockTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000043 /* PerfClockTests.swift */; };
+		A10000000000000000000075 /* MenuBarCaseRendering.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000075 /* MenuBarCaseRendering.swift */; };
+		A10000000000000000000076 /* MenuBarPanelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000076 /* MenuBarPanelTests.swift */; };
 		A1000000000000000000001F /* AgentDeckMenuBarIcon.png in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000024 /* AgentDeckMenuBarIcon.png */; };
 		A10000000000000000000020 /* AgentDeckAppIcon.png in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000025 /* AgentDeckAppIcon.png */; };
+		A10000000000000000000074 /* AgentDeckMark.png in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000074 /* AgentDeckMark.png */; };
 		A10000000000000000000021 /* WidgetDomain.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000028 /* WidgetDomain.swift */; };
 		A10000000000000000000022 /* WidgetIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000029 /* WidgetIntents.swift */; };
 		A10000000000000000000023 /* WidgetTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000002A /* WidgetTimeline.swift */; };
@@ -77,6 +80,10 @@
 		A1000000000000000000003C /* QuotaSettingsControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000038 /* QuotaSettingsControllerTests.swift */; };
 		A10000000000000000000051 /* TelemetrySettingsControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000051 /* TelemetrySettingsControllerTests.swift */; };
 		A10000000000000000000052 /* SessionScopeController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000052 /* SessionScopeController.swift */; };
+		A10000000000000000000072 /* MenuBarMoney.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000072 /* MenuBarMoney.swift */; };
+		A10000000000000000000071 /* MenuBarRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000071 /* MenuBarRows.swift */; };
+		A10000000000000000000073 /* QuotaCredits.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000073 /* QuotaCredits.swift */; };
+		A10000000000000000000070 /* MenuBarHint.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000070 /* MenuBarHint.swift */; };
 		A10000000000000000000053 /* SessionScopeControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000053 /* SessionScopeControllerTests.swift */; };
 		A10000000000000000000054 /* SessionOriginTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000054 /* SessionOriginTransport.swift */; };
 		A10000000000000000000055 /* SessionOriginSettingsController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000055 /* SessionOriginSettingsController.swift */; };
@@ -140,6 +147,10 @@
 		A20000000000000000000038 /* QuotaSettingsControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuotaSettingsControllerTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000051 /* TelemetrySettingsControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelemetrySettingsControllerTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000052 /* SessionScopeController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionScopeController.swift; sourceTree = "<group>"; };
+		A20000000000000000000072 /* MenuBarMoney.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarMoney.swift; sourceTree = "<group>"; };
+		A20000000000000000000071 /* MenuBarRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarRows.swift; sourceTree = "<group>"; };
+		A20000000000000000000073 /* QuotaCredits.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuotaCredits.swift; sourceTree = "<group>"; };
+		A20000000000000000000070 /* MenuBarHint.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarHint.swift; sourceTree = "<group>"; };
 		A20000000000000000000053 /* SessionScopeControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionScopeControllerTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000054 /* SessionOriginTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionOriginTransport.swift; sourceTree = "<group>"; };
 		A20000000000000000000055 /* SessionOriginSettingsController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionOriginSettingsController.swift; sourceTree = "<group>"; };
@@ -154,8 +165,11 @@
 		A20000000000000000000022 /* AgentDeckAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AgentDeckAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000000000000000000023 /* MenuBarChromeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarChromeTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000043 /* PerfClockTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerfClockTests.swift; sourceTree = "<group>"; };
+		A20000000000000000000075 /* MenuBarCaseRendering.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarCaseRendering.swift; sourceTree = "<group>"; };
+		A20000000000000000000076 /* MenuBarPanelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarPanelTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000024 /* AgentDeckMenuBarIcon.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; name = AgentDeckMenuBarIcon.png; path = Resources/AgentDeckMenuBarIcon.png; sourceTree = "<group>"; };
 		A20000000000000000000025 /* AgentDeckAppIcon.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; name = AgentDeckAppIcon.png; path = Resources/AgentDeckAppIcon.png; sourceTree = "<group>"; };
+		A20000000000000000000074 /* AgentDeckMark.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; name = AgentDeckMark.png; path = Resources/AgentDeckMark.png; sourceTree = "<group>"; };
 		A20000000000000000000026 /* AgentDeckWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AgentDeckWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000000000000000000027 /* AgentDeckWidgetTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AgentDeckWidgetTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000000000000000000028 /* WidgetDomain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetDomain.swift; sourceTree = "<group>"; };
@@ -273,11 +287,16 @@
 				A20000000000000000000037 /* QuotaSettingsController.swift */,
 				A20000000000000000000050 /* TelemetrySettingsController.swift */,
 				A20000000000000000000052 /* SessionScopeController.swift */,
+				A20000000000000000000072 /* MenuBarMoney.swift */,
+				A20000000000000000000071 /* MenuBarRows.swift */,
+				A20000000000000000000073 /* QuotaCredits.swift */,
+				A20000000000000000000070 /* MenuBarHint.swift */,
 				A20000000000000000000055 /* SessionOriginSettingsController.swift */,
 				A20000000000000000000039 /* QuotaAlertNotifier.swift */,
 				A20000000000000000000015 /* Assets.xcassets */,
 				A20000000000000000000024 /* AgentDeckMenuBarIcon.png */,
 				A20000000000000000000025 /* AgentDeckAppIcon.png */,
+				A20000000000000000000074 /* AgentDeckMark.png */,
 				A20000000000000000000014 /* Localizable.xcstrings */,
 				A20000000000000000000002 /* Info.plist */,
 				A20000000000000000000007 /* AgentDeck.entitlements */,
@@ -352,6 +371,8 @@
 				A20000000000000000000021 /* DesktopCopyTests.swift */,
 				A20000000000000000000023 /* MenuBarChromeTests.swift */,
 				A20000000000000000000043 /* PerfClockTests.swift */,
+				A20000000000000000000075 /* MenuBarCaseRendering.swift */,
+				A20000000000000000000076 /* MenuBarPanelTests.swift */,
 				A20000000000000000000038 /* QuotaSettingsControllerTests.swift */,
 				A20000000000000000000051 /* TelemetrySettingsControllerTests.swift */,
 				A20000000000000000000053 /* SessionScopeControllerTests.swift */,
@@ -573,6 +594,7 @@
 				A10000000000000000000010 /* Assets.xcassets in Resources */,
 				A1000000000000000000001F /* AgentDeckMenuBarIcon.png in Resources */,
 				A10000000000000000000020 /* AgentDeckAppIcon.png in Resources */,
+				A10000000000000000000074 /* AgentDeckMark.png in Resources */,
 				A1000000000000000000000F /* Localizable.xcstrings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -616,6 +638,10 @@
 				A1000000000000000000003B /* QuotaSettingsController.swift in Sources */,
 				A10000000000000000000050 /* TelemetrySettingsController.swift in Sources */,
 				A10000000000000000000052 /* SessionScopeController.swift in Sources */,
+				A10000000000000000000072 /* MenuBarMoney.swift in Sources */,
+				A10000000000000000000071 /* MenuBarRows.swift in Sources */,
+				A10000000000000000000073 /* QuotaCredits.swift in Sources */,
+				A10000000000000000000070 /* MenuBarHint.swift in Sources */,
 				A10000000000000000000055 /* SessionOriginSettingsController.swift in Sources */,
 				A1000000000000000000003D /* QuotaAlertNotifier.swift in Sources */,
 				A10000000000000000000045 /* WidgetIntents.swift in Sources */,
@@ -667,6 +693,8 @@
 				A1000000000000000000001C /* DesktopCopyTests.swift in Sources */,
 				A1000000000000000000001E /* MenuBarChromeTests.swift in Sources */,
 				A1000000000000000000004A /* PerfClockTests.swift in Sources */,
+				A10000000000000000000075 /* MenuBarCaseRendering.swift in Sources */,
+				A10000000000000000000076 /* MenuBarPanelTests.swift in Sources */,
 				A1000000000000000000003C /* QuotaSettingsControllerTests.swift in Sources */,
 				A10000000000000000000051 /* TelemetrySettingsControllerTests.swift in Sources */,
 				A10000000000000000000053 /* SessionScopeControllerTests.swift in Sources */,

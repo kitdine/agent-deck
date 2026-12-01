@@ -126,6 +126,33 @@ final class DesktopWireTests: XCTestCase {
 		}
 		let legacy = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-legacy.json"))
 		XCTAssertEqual(legacy.data.sessionScopeView, .absent)
+		XCTAssertEqual(view.projects.reduce(view.projectsMore?.sessions ?? -1) { $0 + $1.sessions }, counts.sessions)
+		XCTAssertEqual(view.projects.count, counts.projects)
+	}
+
+	/// Titles and the project list are optional: a producer without them still
+	/// decodes, and Widget storage keeps neither title nor project.
+	func testSessionTitlesAndProjectsAreOptionalAndStayOutOfWidgetStorage() async throws {
+		let base = try XCTUnwrap(decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")).data.sessionScopeView.view)
+		let older = try editedView(base) {
+			$0["projects"] = nil
+			$0["projects_more"] = nil
+		}
+		XCTAssertEqual(older.projects, [])
+		XCTAssertNil(older.projectsMore)
+		XCTAssertTrue(older.recent.allSatisfy { $0.title == nil })
+
+		let views = try XCTUnwrap(WidgetBatchFixture.load().batches["all"]).map { view in
+			try editedView(view) { object in
+				object["recent"] = (object["recent"] as? [[String: Any]])?.map { $0.merging(["title": "private title"]) { $1 } }
+				object["projects"] = (object["projects"] as? [[String: Any]])?.map { $0.merging(["label": "private project"]) { $1 } }
+			}
+		}
+		XCTAssertEqual(views.first?.recent.first?.title, "private title")
+		let collected = await WidgetSessionScopeBatchCollector(reader: ScriptedWidgetBatchReader([.success(views)]), now: widgetBatchNow).collectWithViews(default: views[0].default)
+		guard case let .accepted(set) = collected.outcome else { return XCTFail("\(collected.outcome)") }
+		let stored = String(decoding: try JSONEncoder().encode(set), as: UTF8.self)
+		XCTAssertFalse(stored.contains("private"), stored)
 	}
 
 	/// A view this consumer cannot trust degrades only the session area: the
@@ -884,8 +911,8 @@ final class DesktopWireTests: XCTestCase {
         }
     }
 
-    func testUnknownTokenDecodingFailsClosed() throws {
-        // Unknown resource token -> status falls back to warning, actionKind = nil, recoveryCommand = nil
+    func testUnknownTokensDisableTheActionAndKeepTheStatus() throws {
+        // Unknown resource token -> status is kept, actionKind = nil, recoveryCommand = nil
         let unknownResourceJSON = Data(#"""
         {
             "name": "state_lock",
@@ -898,11 +925,11 @@ final class DesktopWireTests: XCTestCase {
         }
         """#.utf8)
         let check1 = try JSONDecoder().decode(DesktopHealthCheckV1.self, from: unknownResourceJSON)
-        XCTAssertEqual(check1.status, "warning")
+        XCTAssertEqual(check1.status, "ok")
         XCTAssertNil(check1.actionKind)
         XCTAssertNil(check1.recoveryCommand)
 
-        // Unknown reason token -> status falls back to warning, actionKind = nil, recoveryCommand = nil
+        // Unknown reason token -> status is kept, actionKind = nil, recoveryCommand = nil
         let unknownReasonJSON = Data(#"""
         {
             "name": "state_lock",
@@ -915,11 +942,11 @@ final class DesktopWireTests: XCTestCase {
         }
         """#.utf8)
         let check2 = try JSONDecoder().decode(DesktopHealthCheckV1.self, from: unknownReasonJSON)
-        XCTAssertEqual(check2.status, "warning")
+        XCTAssertEqual(check2.status, "ok")
         XCTAssertNil(check2.actionKind)
         XCTAssertNil(check2.recoveryCommand)
 
-        // Unknown action_kind token -> status falls back to warning, actionKind = nil, recoveryCommand = nil
+        // Unknown action_kind token -> status is kept, actionKind = nil, recoveryCommand = nil
         let unknownActionJSON = Data(#"""
         {
             "name": "state_lock",
@@ -932,7 +959,7 @@ final class DesktopWireTests: XCTestCase {
         }
         """#.utf8)
         let check3 = try JSONDecoder().decode(DesktopHealthCheckV1.self, from: unknownActionJSON)
-        XCTAssertEqual(check3.status, "warning")
+        XCTAssertEqual(check3.status, "ok")
         XCTAssertNil(check3.actionKind)
         XCTAssertNil(check3.recoveryCommand)
 
@@ -951,6 +978,27 @@ final class DesktopWireTests: XCTestCase {
         let check4 = try JSONDecoder().decode(DesktopHealthCheckV1.self, from: unknownPrereqJSON)
         XCTAssertNil(check4.manualPrerequisite)
         XCTAssertEqual(check4.actionKind, .manualPrerequisite)
+    }
+
+    func testEveryHealthValueGoEmitsDecodesUnchanged() throws {
+        let vocabulary = try XCTUnwrap(JSONSerialization.jsonObject(with: desktopFixtureData("health-vocabulary.json")) as? [String: [String]])
+        func decode(_ field: String, _ value: String, status: String) throws -> DesktopHealthCheckV1 {
+            let check = ["name": "installation", "status": status, field: value, "recovery_command": "agentdeck install claim"]
+            return try JSONDecoder().decode(DesktopHealthCheckV1.self, from: JSONSerialization.data(withJSONObject: check))
+        }
+        for (key, field) in [("reasons", "reason"), ("resources", "resource"), ("action_kinds", "action_kind"), ("manual_prerequisites", "manual_prerequisite")] {
+            let values = try XCTUnwrap(vocabulary[key])
+            XCTAssertFalse(values.isEmpty, key)
+            for value in values {
+                for status in ["ok", "warning", "error"] {
+                    let check = try decode(field, value, status: status)
+                    XCTAssertEqual(check.status, status, value)
+                    XCTAssertEqual(check.recoveryCommand, "agentdeck install claim", value)
+                    let kept = ["reason": check.reason, "resource": check.resource, "action_kind": check.actionKind?.rawValue, "manual_prerequisite": check.manualPrerequisite][field] ?? nil
+                    XCTAssertEqual(kept, value)
+                }
+            }
+        }
     }
 
     func testHealthCheckPrivacyAssertions() throws {

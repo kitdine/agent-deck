@@ -75,9 +75,9 @@
         "estimated": 0,
         "events": 1,
         "exact": 0,
-        "priced": 0,
+        "priced": 1,
         "unattributed": 1,
-        "unpriced": 1
+        "unpriced": 0
       },
       "attribution_reasons": {
         "ambiguous_route": 0,
@@ -87,13 +87,13 @@
         "exact_run": 0,
         "timeline_snapshot": 0
       },
-      "catalog_base_cost": null,
+      "catalog_base_cost": "0.003900000",
       "provider_cost": null,
-      "known_catalog_base_cost": "0.000000000",
+      "known_catalog_base_cost": "0.003900000",
       "known_provider_cost": "0.000000000",
-      "unattributed_catalog_base_cost": null,
-      "pricing_complete": false,
-      "unpriced_components": 1,
+      "unattributed_catalog_base_cost": "0.003900000",
+      "pricing_complete": true,
+      "unpriced_components": 0,
       "warnings": [
         "unattributed attribution"
       ],
@@ -115,12 +115,12 @@
                     "cache_write_tokens": 0,
                     "events": 1,
                     "sessions": 1,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.003900000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.003900000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "1440.00",
@@ -137,12 +137,12 @@
                       "cache_write_tokens": 0,
                       "events": 1,
                       "sessions": 1,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.003900000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.003900000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -170,12 +170,12 @@
                     "cache_write_tokens": 0,
                     "events": 1,
                     "sessions": 1,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.003900000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.003900000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "205.71",
@@ -192,12 +192,12 @@
                       "cache_write_tokens": 0,
                       "events": 1,
                       "sessions": 1,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.003900000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.003900000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -225,12 +225,12 @@
                     "cache_write_tokens": 0,
                     "events": 1,
                     "sessions": 1,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.003900000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.003900000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "48.00",
@@ -247,12 +247,12 @@
                       "cache_write_tokens": 0,
                       "events": 1,
                       "sessions": 1,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.003900000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.003900000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -1418,30 +1418,24 @@
               "items": [
                 {
                   "period": "today",
-                  "priced_events": 0,
-                  "unpriced_events": 1,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "codex/gpt-5"
-                  ]
+                  "priced_events": 1,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 },
                 {
                   "period": "7d",
-                  "priced_events": 0,
-                  "unpriced_events": 1,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "codex/gpt-5"
-                  ]
+                  "priced_events": 1,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 },
                 {
                   "period": "30d",
-                  "priced_events": 0,
-                  "unpriced_events": 1,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "codex/gpt-5"
-                  ]
+                  "priced_events": 1,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 }
               ]
             },
@@ -2147,12 +2141,12 @@
                     "cache_write_tokens": 0,
                     "events": 1,
                     "sessions": 1,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.003900000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.003900000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "1440.00",
@@ -2169,12 +2163,12 @@
                       "cache_write_tokens": 0,
                       "events": 1,
                       "sessions": 1,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.003900000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.003900000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -2201,12 +2195,12 @@
                     "cache_write_tokens": 0,
                     "events": 1,
                     "sessions": 1,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.003900000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.003900000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "205.71",
@@ -2223,12 +2217,12 @@
                       "cache_write_tokens": 0,
                       "events": 1,
                       "sessions": 1,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.003900000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.003900000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -2255,12 +2249,12 @@
                     "cache_write_tokens": 0,
                     "events": 1,
                     "sessions": 1,
-                    "catalog_base_cost": null,
+                    "catalog_base_cost": "0.003900000",
                     "provider_cost": null,
-                    "known_catalog_base_cost": "0.000000000",
+                    "known_catalog_base_cost": "0.003900000",
                     "known_provider_cost": "0.000000000",
                     "pricing_complete": false,
-                    "unpriced_components": 1
+                    "unpriced_components": 0
                   },
                   "average_per_day": {
                     "tokens": "48.00",
@@ -2277,12 +2271,12 @@
                       "cache_write_tokens": 0,
                       "events": 1,
                       "sessions": 1,
-                      "catalog_base_cost": null,
+                      "catalog_base_cost": "0.003900000",
                       "provider_cost": null,
-                      "known_catalog_base_cost": "0.000000000",
+                      "known_catalog_base_cost": "0.003900000",
                       "known_provider_cost": "0.000000000",
                       "pricing_complete": false,
-                      "unpriced_components": 1
+                      "unpriced_components": 0
                     }
                   },
                   "cache_hit_share": "0.00",
@@ -3447,30 +3441,24 @@
               "items": [
                 {
                   "period": "today",
-                  "priced_events": 0,
-                  "unpriced_events": 1,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "gpt-5"
-                  ]
+                  "priced_events": 1,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 },
                 {
                   "period": "7d",
-                  "priced_events": 0,
-                  "unpriced_events": 1,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "gpt-5"
-                  ]
+                  "priced_events": 1,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 },
                 {
                   "period": "30d",
-                  "priced_events": 0,
-                  "unpriced_events": 1,
-                  "coverage": "0.00",
-                  "unpriced_identifiers": [
-                    "gpt-5"
-                  ]
+                  "priced_events": 1,
+                  "unpriced_events": 0,
+                  "coverage": "100.00",
+                  "unpriced_identifiers": []
                 }
               ]
             },
@@ -4395,7 +4383,7 @@
             {
               "period": "today",
               "client": "all",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -4439,14 +4427,14 @@
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 100,
+                  "cost": 0.0039,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 100,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {
@@ -4500,7 +4488,7 @@
             {
               "period": "today",
               "client": "codex",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -4538,14 +4526,14 @@
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 100,
+                  "cost": 0.0039,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 100,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {
@@ -4599,7 +4587,7 @@
             {
               "period": "7d",
               "client": "all",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -4643,14 +4631,14 @@
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 100,
+                  "cost": 0.0039,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 100,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {
@@ -4704,7 +4692,7 @@
             {
               "period": "7d",
               "client": "codex",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -4742,14 +4730,14 @@
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 100,
+                  "cost": 0.0039,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 100,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {
@@ -4803,7 +4791,7 @@
             {
               "period": "30d",
               "client": "all",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -4847,14 +4835,14 @@
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 100,
+                  "cost": 0.0039,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 100,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {
@@ -4908,7 +4896,7 @@
             {
               "period": "30d",
               "client": "codex",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -4946,14 +4934,14 @@
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 100,
+                  "cost": 0.0039,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 100,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {
@@ -5170,8 +5158,8 @@
       "available": true,
       "status": "degraded",
       "healthy": false,
-      "problems": 2,
-      "warnings": 2,
+      "problems": 1,
+      "warnings": 1,
       "errors": 0,
       "checks": [
         {
@@ -5223,9 +5211,7 @@
         },
         {
           "name": "prices",
-          "status": "warning",
-          "code": "price_catalog_missing",
-          "recovery_command": "agentdeck price status"
+          "status": "ok"
         },
         {
           "name": "sessions",
@@ -5326,6 +5312,18 @@
         "known_duration_ms": 3600000,
         "missing_duration_count": 0
       },
+      "projects": [
+        {
+          "label": "agent-deck",
+          "sessions": 1,
+          "known_duration_ms": 3600000,
+          "missing_duration_count": 0
+        }
+      ],
+      "projects_more": {
+        "projects": 0,
+        "sessions": 0
+      },
       "recent": [
         {
           "client": "codex",
@@ -5351,7 +5349,7 @@
             {
               "period": "today",
               "client": "all",
-              "cost_basis": "none",
+              "cost_basis": "turn",
               "kinds": [
                 {
                   "kind": "delegation",
@@ -5395,14 +5393,14 @@
                 },
                 {
                   "kind": "coding",
-                  "share": 0,
-                  "cost": 0,
+                  "share": 100,
+                  "cost": 0.0039,
                   "events": 1,
                   "sub": [
                     {
                       "kind": "feature",
-                      "share": 0,
-                      "cost": 0,
+                      "share": 100,
+                      "cost": 0.0039,
                       "events": 1
                     },
                     {

@@ -17,6 +17,7 @@ type SourceCopy struct {
 	PrefixHash    string
 	ParserVersion int64
 	FirstAt       string
+	BirthAliases  string
 }
 
 // IndexedSession is one visible canonical session with every indexed copy.
@@ -70,31 +71,27 @@ func ReadIndexSnapshot(ctx context.Context, db *sql.DB, query string) (IndexSnap
 	if err != nil {
 		return snapshot, err
 	}
-	rows, err := tx.QueryContext(ctx, `WITH visible AS (SELECT m.*,row_number() OVER (PARTITION BY m.client,m.session_id ORDER BY s.priority DESC,m.source_path) AS n FROM session_metadata m JOIN session_sources s ON s.source_path=m.source_path) SELECT client,session_id,project,source_path,model,first_at,last_at FROM visible WHERE n=1 ORDER BY last_at DESC,client,session_id`)
+	values, err := metadataRows(ctx, tx, "")
 	if err != nil {
 		return snapshot, err
 	}
-	index := map[[2]string]int{}
-	for rows.Next() {
-		var m Metadata
-		if err = rows.Scan(&m.Client, &m.SessionID, &m.Project, &m.SourcePath, &m.Model, &m.FirstAt, &m.LastAt); err != nil {
-			rows.Close()
-			return snapshot, err
-		}
+	index := make(map[[2]string]int, len(values))
+	for _, m := range values {
 		index[[2]string{m.Client, m.SessionID}] = len(snapshot.Sessions)
 		snapshot.Sessions = append(snapshot.Sessions, IndexedSession{Metadata: m})
 	}
-	if err = rows.Close(); err != nil {
+	previous, err := optionalColumns(ctx, tx, "previous_first_at")
+	if err != nil {
 		return snapshot, err
 	}
-	rows, err = tx.QueryContext(ctx, `SELECT m.client,m.session_id,s.identity,s.prefix_hash,m.parser_version,m.first_at FROM session_metadata m JOIN session_sources s ON s.source_path=m.source_path ORDER BY m.client,m.session_id,s.identity,s.prefix_hash,m.parser_version,m.first_at`)
+	rows, err := tx.QueryContext(ctx, `SELECT m.client,m.session_id,s.identity,s.prefix_hash,m.parser_version,m.first_at,`+previous+` FROM session_metadata m JOIN session_sources s ON s.source_path=m.source_path ORDER BY m.client,m.session_id,s.identity,s.prefix_hash,m.parser_version,m.first_at`)
 	if err != nil {
 		return snapshot, err
 	}
 	for rows.Next() {
 		var client, id string
 		var copy SourceCopy
-		if err = rows.Scan(&client, &id, &copy.Identity, &copy.PrefixHash, &copy.ParserVersion, &copy.FirstAt); err != nil {
+		if err = rows.Scan(&client, &id, &copy.Identity, &copy.PrefixHash, &copy.ParserVersion, &copy.FirstAt, &copy.BirthAliases); err != nil {
 			rows.Close()
 			return snapshot, err
 		}
@@ -140,21 +137,11 @@ func searchDocuments(ctx context.Context, q documentQueryer, query string) ([]Do
 	return out, rows.Err()
 }
 
-// ProjectGroup is the project identity sessions are counted under, and its
-// display label. Ordinary checkouts keep their normalized full path as the
-// identity; ChatGPT Work conversation directories are ephemeral
-// one-conversation workspaces that share one product identity. An empty
-// identity is no project.
-func ProjectGroup(value string) (identity, label string) {
-	identity = strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(value), "\\", "/"), "/")
-	if identity != "" {
-		label = identity[strings.LastIndex(identity, "/")+1:]
+// ResolveProjects sets the project of every session in the snapshot.
+func (s IndexSnapshot) ResolveProjects(home, observerDir string) {
+	values := make([]*Metadata, 0, len(s.Sessions))
+	for i := range s.Sessions {
+		values = append(values, &s.Sessions[i].Metadata)
 	}
-	if label == "." {
-		label = ""
-	}
-	if strings.HasPrefix(strings.ToLower(label), "referenced-chatgpt-conversation-") {
-		return "chatgpt-work://referenced-conversation", "ChatGPT Work"
-	}
-	return identity, label
+	ResolveProjects(home, observerDir, values)
 }

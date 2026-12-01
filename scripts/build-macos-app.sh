@@ -42,7 +42,21 @@ if ! xcodebuild -version >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "$build_root" "$(dirname "$helper")"
+source "$repo_root/scripts/macos-build-lock.sh"
+lock_macos_build "$repo_root" "$build_root"
+
+app="$derived_data/Build/Products/$configuration/AgentDeck.app"
+debug_staging=
+# Bundles this run produced.
+produced=()
+cleanup() {
+  [[ -z $debug_staging ]] || rm -rf "$debug_staging"
+  [[ ${#produced[@]} -eq 0 ]] || macos_child bash "$repo_root/scripts/unregister-macos-bundles.sh" "${produced[@]}" || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 xcodebuild_arguments=(
   -project "$project"
@@ -84,18 +98,16 @@ else
   # debug executable. Build at a fresh same-directory path, then atomically
   # replace the generated helper so Release -> Debug verification is repeatable.
   debug_staging=$(mktemp -d "$(dirname "$helper")/.agentdeck-debug.XXXXXX")
-  trap 'rm -rf "$debug_staging"' EXIT
-  env GOCACHE="${GOCACHE:-/private/tmp/agent-deck-go-build}" \
+  macos_child env GOCACHE="${GOCACHE:-/private/tmp/agent-deck-go-build}" \
     GOMODCACHE="${GOMODCACHE:-/private/tmp/agent-deck-go-mod}" \
     go build -mod=vendor -trimpath -o "$debug_staging/agentdeck" "$repo_root/cmd/agentdeck"
   mv -f "$debug_staging/agentdeck" "$helper"
   rmdir "$debug_staging"
-  trap - EXIT
 fi
 
-xcodebuild "${xcodebuild_arguments[@]}" build
+macos_child xcodebuild "${xcodebuild_arguments[@]}" build
+produced=("$app" "${app%/*}/AgentDeckWidget.appex")
 
-app="$derived_data/Build/Products/$configuration/AgentDeck.app"
 embedded_helper="$app/Contents/Helpers/agentdeck"
 if [[ ! -x "$embedded_helper" ]]; then
   echo "$configuration app build did not embed agentdeck helper: $embedded_helper" >&2
@@ -145,5 +157,5 @@ if [[ $configuration == Release ]]; then
   done
 fi
 
-bash "$repo_root/scripts/check-macos-widget-intents.sh" "$app"
+macos_child bash "$repo_root/scripts/check-macos-widget-intents.sh" "$app"
 printf '%s\n' "Unsigned $configuration AgentDeck.app built at $app"

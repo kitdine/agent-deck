@@ -28,8 +28,15 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 	}
 
 	func testWidgetProjectionPreservesCLIWireValuesAcrossCoverageStates() throws {
-		for name in ["snapshot-complete.json", "snapshot-empty-client.json", "snapshot-schema-ahead.json"] {
-			let envelope = try decodeDesktopWireEnvelopeV1(desktopFixtureData(name))
+		let complete = try desktopFixtureData("snapshot-complete.json")
+		let wires = try [
+			("complete", complete),
+			("unpriced", unpricedUsage(complete)),
+			("empty client", desktopFixtureData("snapshot-empty-client.json")),
+			("schema ahead", desktopFixtureData("snapshot-schema-ahead.json"))
+		]
+		for (name, wire) in wires {
+			let envelope = try decodeDesktopWireEnvelopeV1(wire)
 			let widget = AppGroupDesktopSnapshotV1(envelope: envelope)
 			XCTAssertEqual(widget.partial, envelope.partial, name)
 			XCTAssertEqual(widget.usage.available, envelope.data.usage.available, name)
@@ -45,6 +52,41 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 				JSONSerialization.data(withJSONObject: legacySubscription(widget.subscription)))
 			XCTAssertEqual(legacy, expected, name)
 		}
+	}
+
+	private func unpricedUsage(_ wire: Data) throws -> Data {
+		typealias Object = [String: Any]
+		var root = try XCTUnwrap(JSONSerialization.jsonObject(with: wire) as? Object)
+		var data = try XCTUnwrap(root["data"] as? Object)
+		var usage = try XCTUnwrap(data["usage"] as? Object)
+		var presentation = try XCTUnwrap(usage["presentation"] as? Object)
+		var scopes = try XCTUnwrap(presentation["scopes"] as? [Object])
+		for scope in scopes.indices {
+			var pricing = try XCTUnwrap(scopes[scope]["pricing"] as? Object)
+			var items = try XCTUnwrap(pricing["items"] as? [Object])
+			for item in items.indices {
+				items[item]["unpriced_events"] = items[item]["priced_events"]
+				items[item]["priced_events"] = 0
+				items[item]["coverage"] = "0.00"
+				items[item]["unpriced_identifiers"] = ["codex/gpt-5"]
+			}
+			pricing["items"] = items
+			scopes[scope]["pricing"] = pricing
+		}
+		presentation["scopes"] = scopes
+		usage["presentation"] = presentation
+		usage["pricing_complete"] = false
+		data["usage"] = usage
+		root["data"] = data
+
+		let unpriced = try JSONSerialization.data(withJSONObject: root)
+		let decoded = try decodeDesktopWireEnvelopeV1(unpriced).data.usage
+		XCTAssertTrue(decoded.available)
+		XCTAssertFalse(decoded.pricingComplete)
+		let today = try XCTUnwrap(decoded.presentation.scopes.first?.pricing.items.first)
+		XCTAssertGreaterThan(today.unpricedEvents, 0)
+		XCTAssertFalse(today.unpricedIdentifiers.isEmpty)
+		return unpriced
 	}
 
 	private func legacySubscription(_ stored: AppGroupSubscriptionV1) throws -> [String: Any] {

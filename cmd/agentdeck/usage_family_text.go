@@ -58,7 +58,7 @@ func renderUsageFamilySummary(w io.Writer, value usage.Summary, options usageTex
 	}
 	modelCoverageLabel := "MODEL COVERAGE"
 	if value.Pricing != nil {
-		modelCoverageLabel = "LEGACY CATALOG COVERAGE"
+		modelCoverageLabel = "MODELS"
 		pricingRows := make([][]usageAlignedColumn, 0, 3)
 		for _, field := range requestPricingFields(value.Pricing, false) {
 			pricingRows = append(pricingRows, []usageAlignedColumn{{label: field.label, value: field.value}})
@@ -182,7 +182,7 @@ func usageSessionPrimaryColumns(value usage.SessionSummary) []usageAlignedColumn
 	}
 	if value.Pricing != nil {
 		api, _ := apiReportText(value.Pricing)
-		columns = append(columns, usageAlignedColumn{label: "API EQUIVALENT", value: api})
+		columns = append(columns, usageAlignedColumn{label: "COST", value: api})
 	} else {
 		columns = append(columns,
 			usageAlignedColumn{label: "BASE COST", value: sessionCostText(value.CatalogBaseCost, value.KnownCatalogBaseCost)},

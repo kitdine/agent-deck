@@ -619,7 +619,7 @@ actor NativeOwnershipSession {
 }
 
 public struct EmbeddedHelperRunner: Sendable {
-    public static let defaultRecentLimit = 5
+    public static let defaultRecentLimit = 6
 	public static let minimumRecentLimit = 1
 	public static let maximumRecentLimit = 20
 	public static let defaultTimeout: Duration = .seconds(30)

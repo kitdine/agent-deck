@@ -6,6 +6,8 @@ updated: 2026-09-19
 
 # Menu-Bar Refresh — Surface Framework
 
+> v0.8.0 起，本文涉及的菜单栏版式、文案、金额写法、悬停与提示条以 [`docs/specs/cli-design.md`](../../../specs/cli-design.md) 的 Menu-bar 各条和 [产品原型](../../../../prototype/README.md) 的「菜单栏条件总览」为准；本文其余契约与当时的标本记录不变。
+
 ## Purpose and stage
 
 This framework defines how the existing AgentDeck menu-bar popover presents a

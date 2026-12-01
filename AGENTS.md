@@ -193,7 +193,9 @@ do not infer usable tools from backend health or repeat unchanged probes.
 **Required wrappers.** Use `scripts/run-go-test.sh` for Go tests and the
 actor-qualified Beads wrapper from its authority. Select verification through
 Project Rules' L0–L4 matrix and affected-subsystem scope, not the phase name or
-an unconditional full-suite checklist.
+an unconditional full-suite checklist. Repair and review rounds, including
+delegated ones, run targeted checks only; a full suite runs once after the review
+PASS, and CI on the exact commit counts as that run.
 
 `CLAUDE.md` is a symlink to this file. Editing either edits both.
 

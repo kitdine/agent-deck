@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/session"
+	"github.com/kitdine/agent-deck/internal/sessionorigin"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/watch"
 )
@@ -120,5 +121,63 @@ func TestWatchPendingTextReportsAutomaticRetry(t *testing.T) {
 	err := renderWatchText(&output, watch.Event{Type: "scan_pending", Domain: "session", Reason: "source_identity_pending", GeneratedAt: time.Unix(1, 0)})
 	if err != nil || !bytes.Contains(output.Bytes(), []byte("scan pending")) || !bytes.Contains(output.Bytes(), []byte("Retrying automatically")) || bytes.Contains(output.Bytes(), []byte("scan completed")) {
 		t.Fatalf("pending text: %q %v", output.String(), err)
+	}
+}
+
+// A renamed Codex thread changes no session source.
+func TestSessionWatchRefreshesCodexTitles(t *testing.T) {
+	home, state := watchOriginFixture(t)
+	writeCohortFile(t, filepath.Join(home, ".codex", "sessions", "2026", "11", "15", "rollout-c.jsonl"),
+		`{"timestamp":"2026-11-15T12:00:00Z","type":"session_meta","payload":{"id":"c","cwd":"/w/a"}}`+"\n")
+	index := filepath.Join(home, ".codex", "session_index.jsonl")
+	title := func() (value string) {
+		t.Helper()
+		sessions, err := store.OpenSessionsReadOnly(context.Background(), state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sessions.Close()
+		if err := sessions.DB.QueryRow(`SELECT custom_title FROM session_metadata WHERE session_id='c'`).Scan(&value); err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	for _, name := range []string{"first", "renamed"} {
+		writeCohortFile(t, index, `{"id":"c","thread_name":"`+name+`"}`+"\n")
+		if event := runOneSessionWatchEvent(t, state); event.Type != "scan_completed" {
+			t.Fatalf("%+v", event)
+		}
+		if got := title(); got != name {
+			t.Fatalf("title = %q, want %q", got, name)
+		}
+	}
+	// Nothing changed since: the watch stays quiet.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	command := newRootCommand(bytes.NewReader(nil), eventWriter(func(line []byte) { t.Errorf("event %s", line) }))
+	command.SetContext(ctx)
+	command.SetArgs([]string{"--state-dir", state, "--format", "ndjson", "watch", "--domains", "session", "--interval", "10ms"})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A checkpoint of an unfinished pass starts the next one by itself.
+func TestSessionWatchContinuesAPendingPass(t *testing.T) {
+	_, state := watchOriginFixture(t)
+	runOneSessionWatchEvent(t, state)
+	core, err := store.Open(context.Background(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, _, err := core.Setting(context.Background(), "watch.fingerprint.session")
+	if err == nil {
+		err = core.SetSetting(context.Background(), "watch.fingerprint.session", (sessionorigin.ReconcileSummary{Pending: true}).Checkpoint(fingerprint))
+	}
+	if closeErr := core.Close(); err != nil || closeErr != nil {
+		t.Fatal(err, closeErr)
+	}
+	if event := runOneSessionWatchEvent(t, state); event.Type != "scan_completed" {
+		t.Fatalf("%+v", event)
 	}
 }

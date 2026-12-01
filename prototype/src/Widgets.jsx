@@ -1,7 +1,7 @@
 import { createContext, useContext, useLayoutEffect, useRef, useState } from "react";
 import { AUX_WIDGET_STATES, auxiliaryWidgetProjection } from "./auxiliaryWidget.js";
 import { ChartBar, ChartPieSlice, ClockCounterClockwise, Gauge, ShieldCheck, WarningCircle } from "@phosphor-icons/react";
-import { meta, quota, quotaMeta, rhythm, scope, specimenQuota, vendorLabel } from "./data.js";
+import { meta, quota, quotaMeta, rhythm, specimenQuota, vendorLabel, widgetScope } from "./data.js";
 import { catalogs, formatCost, formatDate, formatHourRangeShort, formatShare, formatTokens, spokenMaskedEmail } from "./i18n.js";
 import { layoutStyle, solveQuotaBlocks, solveQuotaLayout } from "./quotaLayout.js";
 import { identityIsCurrent, identityPillPlan, quotaAssociationConfirmed, quotaSidePlan } from "./quotaPlan.js";
@@ -185,9 +185,9 @@ function WLegend({ lang }) {
 function Magnitude({ size, lang }) {
   const auxiliary=useContext(AuxiliaryWidgetContext);
   const dict = catalogs[lang];
-  const today = scope("all", "today");
-  const week = scope("all", "7d");
-  const month = scope("all", "30d");
+  const today = widgetScope("all", "today");
+  const week = widgetScope("all", "7d");
+  const month = widgetScope("all", "30d");
   const incomplete = !today.pricingComplete;
   const scopeText = size === "small" ? dict.periods.today : `${dict.widgets.allClients} · ${size === "large" ? dict.periods["30d"] : dict.periods.today}`;
 
@@ -282,7 +282,7 @@ function Magnitude({ size, lang }) {
 
 function Composition({ size, lang }) {
   const dict = catalogs[lang];
-  const view = scope("all", size === "large" ? "30d" : "today");
+  const view = widgetScope("all", size === "large" ? "30d" : "today");
   const top = view.models[0];
   const scopeText = size === "small" ? dict.periods.today : `${dict.widgets.allClients} · ${size === "large" ? dict.periods["30d"] : dict.periods.today}`;
 
@@ -357,7 +357,7 @@ function Composition({ size, lang }) {
 
 function Trust({ size, lang }) {
   const dict = catalogs[lang];
-  const view = scope("all", "today");
+  const view = widgetScope("all", "today");
   const [determinable, inferred, unattributed] = view.quality;
   const tones = { determinable: "good", inferred: "model-b", unattributed: "warn" };
 
@@ -450,7 +450,7 @@ function Trust({ size, lang }) {
 function Rhythm({ size, lang }) {
   const dict = catalogs[lang];
   const data = rhythm.all;
-  const calendar = scope("all", "30d").daily;
+  const calendar = widgetScope("all", "30d").daily;
   const max = Math.max(...calendar.map((item) => item.value), 0.0001);
   const level = (value) => (value <= 0 ? 0 : Math.min(5, Math.max(1, Math.ceil((value / max) * 5))));
   const scopeText = `${dict.periods["30d"]}`;

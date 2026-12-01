@@ -143,7 +143,9 @@ var ErrTelemetryCursorMoved = errors.New("telemetry journal cursor moved")
 
 // ApplyTelemetryObservations stores a batch of observations idempotently and,
 // when from is set, advances the journal cursor in the same transaction. A
-// replayed observation key is a no-op. A metered observation that disagrees
+// replayed observation key is a no-op. A receiver record without usage only
+// proves reception, so at most one per telemetryReceptionInterval is stored;
+// the others are counted as unmetered and add no row. A metered observation that disagrees
 // with another metered observation of the same conversation and record time
 // marks both as conflict; neither value is preferred or counted.
 func (s *Store) ApplyTelemetryObservations(ctx context.Context, batch []TelemetryObservation, from, to *TelemetryCursor) (TelemetryApplyResult, error) {
@@ -178,6 +180,16 @@ func (s *Store) ApplyTelemetryObservations(ctx context.Context, batch []Telemetr
 		if exists != 0 {
 			result.Duplicate++
 			continue
+		}
+		if observation.State == "unmetered" && observation.Source == "receiver" {
+			recent, err := telemetryReceptionRecent(ctx, tx, observation.ReceivedAt)
+			if err != nil {
+				return result, err
+			}
+			if recent {
+				result.Unmetered++
+				continue
+			}
 		}
 		if observation.Metered && observation.ThreadID != "" && observation.RecordAt != "" {
 			conflict, err := telemetryConflicts(ctx, tx, observation)
@@ -232,6 +244,23 @@ func (s *Store) ApplyTelemetryObservations(ctx context.Context, batch []Telemetr
 		return result, err
 	}
 	return result, tx.Commit()
+}
+
+// telemetryReceptionInterval spaces the stored receiver records that carry no
+// usage. They never reach ownership, conflict or contribution decisions.
+const telemetryReceptionInterval = time.Minute
+
+func telemetryReceptionRecent(ctx context.Context, tx *sql.Tx, receivedAt string) (bool, error) {
+	var last sql.NullString
+	err := tx.QueryRowContext(ctx, telemetryLastReceivedSQL, "unmetered", "unmetered", "unmetered").Scan(&last)
+	if err != nil {
+		return false, err
+	}
+	stored, storedErr := time.Parse(time.RFC3339Nano, last.String)
+	received, receivedErr := time.Parse(time.RFC3339Nano, receivedAt)
+	elapsed := received.Sub(stored)
+	// A clock set back is not a burst: the record is stored.
+	return storedErr == nil && receivedErr == nil && elapsed >= 0 && elapsed < telemetryReceptionInterval, nil
 }
 
 // TelemetryNeedsInventory reports pending observations that no completed finite
@@ -728,10 +757,37 @@ type TelemetrySummary struct {
 	Coverage         []TelemetryCoverageInterval
 }
 
+// The summary must stay fast while records without usage number in millions,
+// so every query searches the state index. Owned, pending, conflicting and
+// invalid rows are counted in the index alone; only capture_only mixes metered
+// and other rows. Received times are compared, because a clock set back makes
+// the last row older: exactly among rows with usage, and among the newest
+// 4096 rows of the state that grows with every record.
+const (
+	telemetryCountsSQL      = `SELECT state, count(*) FROM telemetry_observations WHERE state IN ('pending','jsonl_owned','otel_owned','conflict','invalid') GROUP BY state`
+	telemetryCaptureOnlySQL = `SELECT count(*) FROM telemetry_observations WHERE state = 'capture_only' AND metered = 1`
+	// Bound the state-index walk before filtering source. A history with no
+	// receiver row in the window needs an exact fallback.
+	telemetryReceiverWindowSQL = `WITH recent AS MATERIALIZED (
+		SELECT received_at, source, rowid FROM telemetry_observations WHERE state = ? ORDER BY rowid DESC LIMIT 4096
+	)`
+	telemetryLastReceivedSQL = telemetryReceiverWindowSQL + `
+	SELECT coalesce(
+		(SELECT CASE WHEN source = 'receiver' THEN received_at END FROM telemetry_observations WHERE state = ? ORDER BY rowid DESC LIMIT 1),
+		(SELECT received_at FROM recent WHERE rowid = (SELECT max(rowid) FROM recent WHERE source = 'receiver')),
+		(SELECT received_at FROM telemetry_observations WHERE state = ? AND source = 'receiver' ORDER BY rowid DESC LIMIT 1))`
+	telemetryUnmeteredSQL = telemetryReceiverWindowSQL + `
+	SELECT coalesce((SELECT max(received_at) FROM recent WHERE source = 'receiver'),
+		(SELECT max(received_at) FROM telemetry_observations WHERE state = ? AND source = 'receiver'))`
+	telemetryReceivedSQL = `SELECT max(received_at) FROM telemetry_observations WHERE state IN ('capture_only','pending','jsonl_owned','otel_owned','conflict') AND source = 'receiver'`
+	// The bare column is the one of the row that holds the maximum.
+	telemetrySupportSQL = `SELECT max(received_at), support_entry FROM telemetry_observations WHERE state IN ('capture_only','pending','jsonl_owned','otel_owned','conflict') AND source = 'receiver' AND metered = 1`
+)
+
 // TelemetrySummary reads observation counts and the recorded coverage.
 func (s *Store) TelemetrySummary(ctx context.Context) (TelemetrySummary, error) {
 	var summary TelemetrySummary
-	rows, err := s.DB.QueryContext(ctx, `SELECT state, count(*) FROM telemetry_observations WHERE metered = 1 OR state IN ('invalid','conflict') GROUP BY state`)
+	rows, err := s.DB.QueryContext(ctx, telemetryCountsSQL)
 	if err != nil {
 		return summary, err
 	}
@@ -743,8 +799,6 @@ func (s *Store) TelemetrySummary(ctx context.Context) (TelemetrySummary, error) 
 			return summary, err
 		}
 		switch state {
-		case "capture_only":
-			summary.CaptureOnly = count
 		case "pending":
 			summary.Pending = count
 		case "jsonl_owned":
@@ -760,20 +814,26 @@ func (s *Store) TelemetrySummary(ctx context.Context) (TelemetrySummary, error) 
 	if err := rows.Close(); err != nil {
 		return summary, err
 	}
+	if err := s.DB.QueryRowContext(ctx, telemetryCaptureOnlySQL).Scan(&summary.CaptureOnly); err != nil {
+		return summary, err
+	}
 	if err := s.DB.QueryRowContext(ctx, `SELECT count(*) FROM telemetry_sessions`).Scan(&summary.OwnedSessions); err != nil {
 		return summary, err
 	}
 	// The last valid event proves reception; the metering verdict comes from
 	// the last metered event, not from startup or stream events that carry no
 	// usage and therefore no support entry.
-	var last, support sql.NullString
-	if err := s.DB.QueryRowContext(ctx, `SELECT max(received_at) FROM telemetry_observations WHERE source = 'receiver' AND state <> 'invalid'`).Scan(&last); err != nil {
+	var unmetered, received, metered, support sql.NullString
+	if err := s.DB.QueryRowContext(ctx, telemetryUnmeteredSQL, "unmetered", "unmetered").Scan(&unmetered); err != nil {
 		return summary, err
 	}
-	if err := s.DB.QueryRowContext(ctx, `SELECT support_entry FROM telemetry_observations WHERE source = 'receiver' AND metered = 1 ORDER BY received_at DESC LIMIT 1`).Scan(&support); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := s.DB.QueryRowContext(ctx, telemetryReceivedSQL).Scan(&received); err != nil {
 		return summary, err
 	}
-	summary.LastReceivedAt, summary.LastSupportEntry = last.String, support.String
+	if err := s.DB.QueryRowContext(ctx, telemetrySupportSQL).Scan(&metered, &support); err != nil {
+		return summary, err
+	}
+	summary.LastReceivedAt, summary.LastSupportEntry = max(unmetered.String, received.String), support.String
 	intervals, err := s.DB.QueryContext(ctx, `SELECT id, kind, started_at, ended_at, reason FROM telemetry_coverage ORDER BY id`)
 	if err != nil {
 		return summary, err

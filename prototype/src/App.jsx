@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { CaretRight, Check, WarningCircle } from "@phosphor-icons/react";
-import { Popover } from "./Popover.jsx";
+import { Popover, caseView } from "./Popover.jsx";
 import { DEFAULT_PREFS, SettingsWindow } from "./Settings.jsx";
-import { scope } from "./data.js";
-import { catalogs, formatCost, formatTokens } from "./i18n.js";
+import { catalogs, formatTokens } from "./i18n.js";
+import { moneyStatus, moneyText } from "./money.js";
 import { StageControls, useStagePrefs } from "./Stage.jsx";
 import { ScanStageControls, useScanScenario } from "./ScanProgress.jsx";
 import { AUX_MENUBAR_STATES } from "./AuxiliarySessions.jsx";
@@ -87,7 +87,7 @@ export function App() {
   const stage = useStagePrefs();
   const scan = useScanScenario();
   const serving = useServingScenario();
-  const { lang, theme, state, width, quota, refresh, health, anchor } = stage;
+  const { lang, theme, state, width, quota, money, refresh, health, anchor } = stage;
   const dict = catalogs[lang];
   const params = new URLSearchParams(window.location.search);
   const [open, setOpen] = useState(true);
@@ -124,8 +124,7 @@ export function App() {
   }, []);
 
   const menubarClient = prefs.menubarScope === "follow" ? client : "all";
-  const view = scope(menubarClient, "today");
-  const incomplete = !view.pricingComplete;
+  const view = caseView(money, menubarClient, "today");
   const schema = state === "schema";
   // schema 态下没有可显示的数值，因此标题为空——与「仅图标」偏好逐字节相同。
   // 一个永久条件不能和一个偏好长得一样，所以角标是这一态唯一还看得见的信号。
@@ -136,11 +135,13 @@ export function App() {
         ? ""
         : prefs.menubarValue === "tokens"
           ? formatTokens(state === "empty" ? 0 : view.totals.tokens)
-          : `${incomplete ? "≈" : ""}${formatCost(state === "empty" ? 0 : view.totals.cost, lang)}`;
+          : state === "empty"
+            ? moneyText(0, "exact", lang)
+            : moneyText(view.totals.cost, view.status, lang);
 
   return (
     <main className="stage" data-theme={theme}>
-      <StageControls prefs={stage} showAnchor showRefresh showHealth />
+      <StageControls prefs={stage} showAnchor showMoney showRefresh showHealth />
       {!settings&&auxStage}
       {auxEnabled && <label style={{padding:'8px 20px'}}> {lang === 'zh' ? '辅助会话标本状态（舞台）' : 'Auxiliary session scenario (stage)'} <select value={auxScenario} onChange={e=>setAuxScenario(e.target.value)}>{AUX_MENUBAR_STATES.map(value=><option key={value}>{value}</option>)}</select></label>}
       {scan.enabled && !serving.enabled && <ScanStageControls scan={scan} lang={lang} attached={open} />}
@@ -180,7 +181,7 @@ export function App() {
           </div>
           <p className="hint">{dict.menu.hint}</p>
         </div>
-        {open && <Popover lang={lang} state={serving.enabled && ["partial", "mixed"].includes(serving.phase) ? "partial" : state} quotaState={quota} refreshScenario={refresh} healthRecovery={health} width={width} scan={scan.enabled && !serving.enabled ? scan : null} serving={serving.enabled ? serving : null} onClientChange={setClient} auxScenario={auxEnabled ? auxScenario : null} auxDefaultPreference={auxSettingsEnabled ? {value:auxSettingsModel.defaultScope,confirmed:auxSettingsModel.defaultConfirmed} : null} />}
+        {open && <Popover lang={lang} state={serving.enabled && ["partial", "mixed"].includes(serving.phase) ? "partial" : state} quotaState={quota} money={money} refreshScenario={refresh} healthRecovery={health} width={width} scan={scan.enabled && !serving.enabled ? scan : null} serving={serving.enabled ? serving : null} onClientChange={setClient} auxScenario={auxEnabled ? auxScenario : null} auxDefaultPreference={auxSettingsEnabled ? {value:auxSettingsModel.defaultScope,confirmed:auxSettingsModel.defaultConfirmed} : null} />}
       </div>
       {settings && (
         <div className="window-backdrop" onMouseDown={() => setSettings(false)}>

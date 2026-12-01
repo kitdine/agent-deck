@@ -410,7 +410,8 @@ func (r *round) settleAndClassify(ctx context.Context, stateRoot string, core, s
 	if settleErr != nil && !errors.Is(settleErr, store.ErrTelemetrySourceIdentityPending) {
 		return settleErr
 	}
-	_, classifyErr := sessionorigin.Reconcile(ctx, core, sessions, sessionorigin.ReconcileOptions{StateRoot: stateRoot, Home: r.home})
+	summary, classifyErr := sessionorigin.Reconcile(ctx, core, sessions, sessionorigin.ReconcileOptions{StateRoot: stateRoot, Home: r.home})
+	r.classified = summary
 	return errors.Join(settleErr, classifyErr)
 }
 

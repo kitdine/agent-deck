@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/doctor"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -403,4 +404,39 @@ func containsWarning(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestDerivedSnapshotCacheRepricesAfterCompiledCatalogChangeWithoutScan(t *testing.T) {
+	ctx := context.Background()
+	service, _ := derivedCacheFixtureService(t)
+	service.RegistrationProbe = func(context.Context, bool) doctor.RegistrationDetails { return doctor.RegistrationDetails{} }
+	if err := service.PublishDerivedSnapshotCache(ctx, WireVersion); err != nil {
+		t.Fatal(err)
+	}
+	request := Request{WireVersion: WireVersion, RecentLimit: 5}
+	before, err := service.Build(ctx, request)
+	if err != nil || !before.DerivedCacheHit || before.Snapshot.Pricing == nil {
+		t.Fatalf("expected a priced cache hit: %v", err)
+	}
+	path := service.derivedSnapshotCachePath()
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document derivedSnapshotCacheDocument
+	if err := json.Unmarshal(contents, &document); err != nil {
+		t.Fatal(err)
+	}
+	document.Header.CompiledPricing = "older-compiled-fixture"
+	contents, err = encodeDerivedSnapshotCache(document.Header, document.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, contents, 0600); err != nil {
+		t.Fatal(err)
+	}
+	after, err := service.Build(ctx, request)
+	if err != nil || after.DerivedCacheHit || after.Snapshot.Pricing == nil {
+		t.Fatalf("compiled price change did not fall back to fresh priced data: hit=%t err=%v", after.DerivedCacheHit, err)
+	}
 }

@@ -17,7 +17,7 @@ import (
 // A partition retains pricing contributions, not transcript material. Reducers
 // still own their distinct sets, medians, peaks and top rankings; cached daily
 // averages or medians are never added together.
-const projectedEventAlgorithmVersion = 3
+const projectedEventAlgorithmVersion = 6
 
 type projectedEvent struct {
 	Pricing       *PricingReport `json:"request_pricing"`
@@ -101,6 +101,9 @@ func (s *Service) presentationInputs(ctx context.Context, from, to, now time.Tim
 			if _, exists := byKey[value.Event.Key]; exists {
 				return fmt.Errorf("duplicate projected event identity")
 			}
+			if value.Pricing != nil && value.Pricing.APIEquivalent.value == nil && value.Pricing.APIEquivalent.KnownAmount != nil {
+				value.Pricing.APIEquivalent.value = knownPricingAmount(&value.Pricing.APIEquivalent)
+			}
 			byKey[value.Event.Key] = value
 			events = append(events, storedEvent{Event: value.Event})
 		}
@@ -115,15 +118,12 @@ func (s *Service) presentationInputs(ctx context.Context, from, to, now time.Tim
 		if err := ctx.Err(); err != nil {
 			return nil, nil, window, err
 		}
-		current, found := read.resolver.priceAt(p.Client, p.Model, now.UTC())
 		identity, _ := json.Marshal(struct {
 			Algorithm, Parser int
 			Epoch             int64
-			Current           modelPrice
-			Found             bool
 			RuleSet           string
 			WindowStart       time.Time
-		}{projectedEventAlgorithmVersion, ParserVersion, generation.Epoch, current, found, window.RuleSet, window.Start})
+		}{projectedEventAlgorithmVersion, ParserVersion, generation.Epoch, window.RuleSet, window.Start})
 		digest := sha256.Sum256(identity)
 		version := hex.EncodeToString(digest[:])
 		var values []projectedEvent

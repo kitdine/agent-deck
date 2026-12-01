@@ -1,3 +1,5 @@
+import { projectKey } from "./sessionProjects.js";
+
 // 一份数据，popover 与 widget 共用。
 // 所有派生值（各期总额、峰值、活跃天、最忙星期）都从 90 天日序列与 7x24 网格算出，
 // 不写死，因此两个界面之间以及同一屏的各个图表之间不会互相矛盾。
@@ -59,9 +61,12 @@ function splitByClient(weight, index) {
   return { codex: weight * (1 - claude), claude: weight * claude };
 }
 
-function dayTotals(weight, seed) {
+// 每美元对应的会话数。Claude 一侧含大量后台会话，所以单位金额的会话数更多。
+const SESSIONS_PER_DOLLAR = { codex: 1.2, claude: 6 };
+
+function dayTotals(weight, seed, client) {
   if (weight <= 0) {
-    return { cost: 0, tokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, events: 0, sessions: 0 };
+    return { cost: 0, tokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, events: 0, sessions: 0, widgetSessions: 0 };
   }
   const random = rng(seed);
   const cost = weight * COST_SCALE;
@@ -72,6 +77,8 @@ function dayTotals(weight, seed) {
   const cacheWrite = Math.round(tokens * (0.03 + random() * 0.05));
   const output = Math.round(tokens * (0.05 + random() * 0.03));
   const input = Math.max(0, tokens - cacheRead - cacheWrite - output);
+  const events = Math.max(1, Math.round(cost * 7.4 + random() * 6));
+  const extra = random() * 1.4;
   return {
     cost,
     tokens,
@@ -79,15 +86,16 @@ function dayTotals(weight, seed) {
     output,
     cacheRead,
     cacheWrite,
-    events: Math.max(1, Math.round(cost * 7.4 + random() * 6)),
-    sessions: Math.max(1, Math.round(cost * 0.31 + random() * 1.4)),
+    events,
+    sessions: Math.max(1, Math.round(cost * SESSIONS_PER_DOLLAR[client] + extra)),
+    widgetSessions: Math.max(1, Math.round(cost * 0.31 + extra)),
   };
 }
 
 const daily = rawDaily.map((row, index) => {
   const split = splitByClient(row.weight, index);
-  const codex = dayTotals(split.codex, index * 31 + 1);
-  const claude = dayTotals(split.claude, index * 31 + 2);
+  const codex = dayTotals(split.codex, index * 31 + 1, "codex");
+  const claude = dayTotals(split.claude, index * 31 + 2, "claude");
   return {
     date: row.date,
     iso: row.date.toISOString().slice(0, 10),
@@ -109,8 +117,9 @@ function mergeTotals(list) {
       cacheWrite: acc.cacheWrite + item.cacheWrite,
       events: acc.events + item.events,
       sessions: acc.sessions + item.sessions,
+      widgetSessions: acc.widgetSessions + item.widgetSessions,
     }),
-    { cost: 0, tokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, events: 0, sessions: 0 },
+    { cost: 0, tokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, events: 0, sessions: 0, widgetSessions: 0 },
   );
 }
 
@@ -144,6 +153,18 @@ const MODEL_DEFS = [
 ];
 
 function modelsOf(client, period) {
+  // 全部视图是两端之和，同一屏的模型金额与客户端金额因此加得起来。
+  if (client === "all") {
+    const total = periodTotals("all", period).tokens;
+    return ["codex", "claude"]
+      .flatMap((name) => modelsOf(name, period))
+      .map((model) => ({ ...model, share: total === 0 ? 0 : (model.tokens / total) * 100 }))
+      .sort((left, right) => right.share - left.share);
+  }
+  return driftedModels(client, period);
+}
+
+function driftedModels(client, period) {
   const pool = MODEL_DEFS.filter((item) => client === "all" || item.client === client);
   const random = rng(PERIODS.indexOf(period) * 977 + CLIENTS.indexOf(client) * 31 + 5);
   const drifted = pool.map((item) => ({ ...item, raw: item.base * (0.82 + random() * 0.36) }));
@@ -187,11 +208,25 @@ function providerQualityOf(period) {
   }));
 }
 
+const PRICING_REASONS = ["model_unresolved"];
 const PRICING = {
-  all: { coverage: 98.6, unpricedEvents: 14, identifiers: ["customer-ranker-v1", "gpt-5.6-sol-preview"] },
-  codex: { coverage: 98.1, unpricedEvents: 14, identifiers: ["customer-ranker-v1", "gpt-5.6-sol-preview"] },
-  claude: { coverage: 100, unpricedEvents: 0, identifiers: [] },
+  all: { coverage: 98.6, unpricedEvents: 14, identifiers: ["customer-ranker-v1", "gpt-5.6-sol-preview"], reasons: PRICING_REASONS },
+  codex: { coverage: 98.1, unpricedEvents: 14, identifiers: ["customer-ranker-v1", "gpt-5.6-sol-preview"], reasons: PRICING_REASONS },
+  claude: { coverage: 100, unpricedEvents: 0, identifiers: [], reasons: [] },
 };
+
+// 执行档。Claude 只有标准档；未知档位是没有读到档位证据的那一部分。
+const TIERS = {
+  all: [["standard", 0.81], ["fast", 0.16], ["unknown", 0.03]],
+  codex: [["standard", 0.77], ["fast", 0.19], ["unknown", 0.04]],
+  claude: [["standard", 1]],
+};
+
+function tiersOf(client, period) {
+  const totals = periodTotals(client, period);
+  const tones = { standard: "model-a", fast: "model-b", unknown: "warn" };
+  return TIERS[client].map(([tier, share]) => ({ tier, share: share * 100, cost: totals.cost * share, tone: tones[tier] }));
+}
 
 // 7x24 活动网格，近 30 天。最忙/最闲的星期由网格自己算出来，不另外写死。
 function buildRhythm(client) {
@@ -262,6 +297,20 @@ function shareOfDays(perDay, days) {
 // 会话按每天每客户端的会话数逐条生成，因此"今日 4 会话"与按项目分组之和永远相等——
 // 两套口径各算各的，正是同一屏自相矛盾的来源。
 const PROJECTS = ["agent-deck", "teslector", "ai-tools", "headroom", "codegraph"];
+const TITLES = ["计价改用 models.dev", "菜单栏逐页确认", "新增规则组", "整理发布说明", "修复会话起止时间", "额度弹框对齐"];
+
+// 会话分类在采集侧自动完成；这里按来源给出同样的结果：claude-mem 的观察会话、Codex 自动
+// 评审、只跑本地命令的会话归辅助，其余归工作。
+function sessionOrigin(client, random) {
+  const draw = random();
+  if (client === "codex") {
+    if (draw < 0.1) return { kind: "auxiliary", model: null, project: "@codex-background", minutes: null };
+    return draw < 0.3 ? { kind: "auxiliary", model: "codex-auto-review" } : { kind: "work", model: draw < 0.85 ? "gpt-5.6-sol" : "gpt-5.5" };
+  }
+  if (draw < 0.4) return { kind: "auxiliary", model: "claude-opus-5", project: "claude-mem" };
+  if (draw < 0.52) return { kind: "auxiliary", model: null, project: "@claude-background", minutes: null };
+  return { kind: "work", model: "claude-opus-5" };
+}
 
 function buildSessions() {
   const items = [];
@@ -269,21 +318,26 @@ function buildSessions() {
     ["codex", "claude"].forEach((client, clientIndex) => {
       const count = row[client].sessions;
       if (row[client].cost <= 0) return;
-      const random = rng(dayIndex * 131 + clientIndex * 17 + 3);
+      const random = rng(dayIndex * 131 + clientIndex * 17 + 18);
+      const naming = rng(dayIndex * 59 + clientIndex * 23 + 7);
       for (let index = 0; index < count; index += 1) {
-        const model =
-          client === "codex" ? (random() < 0.76 ? "gpt-5.6-sol" : "codex-auto-review") : "claude-opus-5";
-        const startHour = 9 + Math.floor(random() * 9);
-        const duration = Math.max(4, Math.round(8 + random() * 66));
-        const firstAt = new Date(row.date.getTime() + (startHour * 60 + Math.floor(random() * 50)) * 60e3);
+        const origin = sessionOrigin(client, random);
+        const duration = Math.round(origin.kind === "auxiliary" ? 2 + random() * 9 : 8 + random() * 126);
+        // 今天的数据时刻是 14:30，会话都在它之前结束。
+        const lastAt = new Date(row.date.getTime() + (14 * 60 + 27 - Math.floor(random() ** 2 * 420)) * 60e3);
+        const bare = origin.kind === "work" && random() < 0.2;
+        const named = naming();
+        const title = origin.kind === "work" && named < 0.6 ? TITLES[Math.floor(named * 10)] : "";
         items.push({
           sessionId: `s-${row.iso}-${client}-${index}`,
           client,
-          model,
-          project: PROJECTS[Math.floor(random() * PROJECTS.length)],
-          firstAt,
-          lastAt: new Date(firstAt.getTime() + duration * 60e3),
-          minutes: duration,
+          kind: origin.kind,
+          model: origin.model,
+          title,
+          project: origin.project !== undefined ? origin.project : bare ? (client === "codex" ? "@chatgpt" : null) : PROJECTS[Math.floor(random() * PROJECTS.length)],
+          firstAt: new Date(lastAt.getTime() - duration * 60e3),
+          lastAt,
+          minutes: origin.minutes === null || bare ? null : duration,
         });
       }
     });
@@ -293,32 +347,19 @@ function buildSessions() {
 
 const sessions = buildSessions();
 
-function sessionsOf(client, period) {
+export function sessionsOf(client, period) {
   const from = new Date(TODAY);
   from.setUTCDate(from.getUTCDate() - (PERIOD_DAYS[period] - 1));
   return sessions.filter(
-    (item) => (client === "all" || item.client === client) && item.firstAt >= from,
+    (item) => (client === "all" || item.client === client) && item.lastAt >= from,
   );
 }
 
 export function sessionStats(client, period) {
   const scoped = sessionsOf(client, period);
-  const minutes = scoped.reduce((sum, item) => sum + item.minutes, 0);
   return {
     count: scoped.length,
-    averageMinutes: scoped.length === 0 ? 0 : Math.round(minutes / scoped.length),
-    projects: new Set(scoped.map((item) => item.project)).size,
-    recent: scoped.slice(0, 4),
-    byProject: Object.entries(
-      scoped.reduce((acc, item) => {
-        acc[item.project] = acc[item.project] ?? { sessions: 0, minutes: 0 };
-        acc[item.project].sessions += 1;
-        acc[item.project].minutes += item.minutes;
-        return acc;
-      }, {}),
-    )
-      .map(([project, value]) => ({ project, ...value }))
-      .sort((left, right) => right.minutes - left.minutes),
+    projects: new Set(scoped.map(projectKey)).size,
   };
 }
 
@@ -411,6 +452,7 @@ export const WORK_SIGNALS = {
   },
 };
 
+// 默认标本带一条不需要处理的警告：它只进健康详情和页脚图标上的小点，不出警示条。
 export const HEALTH = {
   status: "warning",
   problems: 1,
@@ -418,9 +460,10 @@ export const HEALTH = {
   checks: [
     { name: "state_root_permissions", status: "ok" },
     { name: "credential_key", status: "ok" },
-    { name: "usage_index", status: "warning" },
-    { name: "price_catalog", status: "failed" },
+    { name: "usage_index", status: "ok" },
+    { name: "price_catalog", status: "ok" },
     { name: "session_index", status: "ok" },
+    { name: "launchservices", status: "warning" },
   ],
 };
 
@@ -485,6 +528,7 @@ export function scope(client, period) {
     peak,
     cacheHitShare: totals.tokens === 0 ? 0 : (totals.cacheRead / totals.tokens) * 100,
     models: modelsOf(client, period),
+    tiers: tiersOf(client, period),
     quality: qualityOf(client, period),
     providerQuality: providerQualityOf(period),
     pricing: PRICING[client],
@@ -496,9 +540,22 @@ export function scope(client, period) {
       { key: "cacheRead", value: totals.cacheRead, tone: "model-c" },
       { key: "cacheWrite", value: totals.cacheWrite, tone: "warn" },
     ].map((item) => ({ ...item, share: totals.tokens === 0 ? 0 : (item.value / totals.tokens) * 100 })),
-    clientSubtotals: ["codex", "claude"].map((name) => ({ client: name, cost: periodTotals(name, period).cost })),
+    clientSubtotals: ["codex", "claude"].map((name) => {
+      const part = periodTotals(name, period);
+      return { client: name, cost: part.cost, tokens: part.tokens, share: totals.tokens === 0 ? 0 : (part.tokens / periodTotals("all", period).tokens) * 100 };
+    }),
     sessions: sessionStats(client, period),
     pricingComplete: PRICING[client].unpricedEvents === 0,
+  };
+}
+
+// 小组件不在本轮裁决范围：会话数与模型分布沿用改前的样本，画面因此与改前一致。
+export function widgetScope(client, period) {
+  const view = scope(client, period);
+  return {
+    ...view,
+    totals: { ...view.totals, sessions: view.totals.widgetSessions },
+    models: driftedModels(client, period),
   };
 }
 
@@ -1029,7 +1086,7 @@ export const QUOTA_VARIANTS = {
         windows: [],
         failure: "parse_failed",
         failure_detail: "shape_invalid",
-        observed_at: QUOTA_NOW - 30,
+        observed_at: QUOTA_NOW - 20,
       }),
     ],
   },
@@ -1070,6 +1127,27 @@ export const QUOTA_VARIANTS = {
     clients: [
       codexClient({ stale: true, observed_at: QUOTA_NOW - 3 * 3600 }),
       claudeClient({ stale: true, observed_at: QUOTA_NOW - 5 * 3600 }),
+    ],
+  },
+
+  // 重置明细：普通到期、临近到期、来源给出的未知标题、已使用。
+  resetDetails: {
+    routes: OFFICIAL_ROUTES,
+    clients: [
+      codexClient({
+        reset_allowance: {
+          remaining: 3,
+          total: null,
+          total_reason: "not_reported",
+          credits: [
+            { key: "c1", title: "Full reset", status: "available", granted_at: QUOTA_NOW - 18 * 86400, expires_at: QUOTA_NOW + 12 * 86400 + 8 * 3600 },
+            { key: "c2", title: "Full reset", status: "available", granted_at: QUOTA_NOW - 28 * 86400, expires_at: QUOTA_NOW + 2 * 86400 + 6 * 3600 },
+            { key: "c3", title: "Goodwill reset", status: "available", granted_at: QUOTA_NOW - 4 * 86400, expires_at: QUOTA_NOW + 25 * 86400 + 16 * 3600 },
+            { key: "c4", title: "Full reset", status: "used", granted_at: QUOTA_NOW - 30 * 86400, expires_at: QUOTA_NOW + 86400 },
+          ],
+        },
+      }),
+      claudeClient(),
     ],
   },
 

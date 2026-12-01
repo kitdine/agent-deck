@@ -28,7 +28,7 @@ func signalCostWindow() (time.Time, time.Time) {
 func seedSignalCostPrices(t *testing.T, database *store.Store) {
 	t.Helper()
 	if _, err := database.Exec(context.Background(), `
-INSERT INTO price_catalogs(version,source_kind,source_url,content_sha256,imported_at,effective_from,currency,schema_version) VALUES ('fixture','bundled','bundled://agentdeck/model-prices.json','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','USD',1);
+INSERT INTO price_catalogs(version,source_kind,source_url,content_sha256,imported_at,effective_from,currency,schema_version) VALUES ('fixture','models_dev','https://models.dev/api.json','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z','USD',1);
 INSERT INTO model_prices(catalog_version,model,provider,effective_from,prices_json,aliases_json) VALUES ('fixture','`+pricedFixtureModel+`','anthropic','2026-01-01T00:00:00Z','{"input":"3.000000000","output":"15.000000000"}','[]')`); err != nil {
 		t.Fatal(err)
 	}

@@ -141,15 +141,12 @@ final class DesktopCopyTests: XCTestCase {
 		}
 	}
 
-	/// ASC-DM-R3-F1: the scope note states both data domains — session counts
-	/// from the session index, work analysis from usage that may have no indexed
-	/// session — and keeps the all-session usage and cost statement. The scope
-	/// control's visible note and its accessibility hint read this one key.
-	func testSessionScopeNoteNamesBothDataDomainsInBothLanguages() throws {
+	/// The scope control's explanation and its accessibility hint read this one
+	/// key: what the scope filters, and that usage and cost are never filtered.
+	func testSessionScopeNoteSaysWhatIsFilteredInBothLanguages() throws {
 		let expected = [
-			"en": "Affects sessions and work analysis only. Session counts come from the session index; "
-				+ "work analysis may include usage not linked to an indexed session. Usage and costs include all sessions.",
-			"zh-Hans": "仅影响会话与工作分析。会话数来自会话索引；工作分析可能包含未关联到已索引会话的用量记录。总用量和费用保留全部。",
+			"en": "Filters sessions and work signals only. Usage and cost always include every session.",
+			"zh-Hans": "只筛选会话与工作信号，用量和费用始终含全部会话",
 		]
 		for (language, value) in expected {
 			XCTAssertEqual(try bundle(language).localizedString(forKey: DesktopCopy.sessionScopeNote, value: nil, table: nil), value, language)

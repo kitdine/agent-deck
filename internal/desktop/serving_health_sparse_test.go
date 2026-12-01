@@ -3,8 +3,6 @@ package desktop
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"math"
 	"testing"
@@ -16,8 +14,7 @@ import (
 // checksum, exactly as an older or sparse publisher could have left it.
 func persistServingBody(t *testing.T, root string, body []byte) {
 	t.Helper()
-	sum := sha256.Sum256(body)
-	contents, err := json.Marshal(servingDocument{FormatVersion: servingFormatVersion, Body: body, Checksum: hex.EncodeToString(sum[:])})
+	contents, err := encodeServingDocument(body)
 	if err != nil {
 		t.Fatal(err)
 	}

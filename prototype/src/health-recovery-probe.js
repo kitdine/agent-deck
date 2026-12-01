@@ -40,8 +40,9 @@ export function runHealthRecoveryProbe() {
           await wait(60);
           check(`Popover ${state} 选择同一共享状态`, $(".popover")?.dataset.healthScenario === state);
           const notice = $("button.notice");
-          check(`Popover ${state} 有可进入 Health 的原因提示`, !!notice);
-          click(notice);
+          const transient = ["stateLive", "scanLive"].includes(state);
+          check(`Popover ${state} ${transient ? "会自己结束，不出提示条" : "有可进入 Health 的原因提示"}`, !!notice !== transient);
+          click(notice ?? $(".health-entry"));
           await wait(60);
           const expectedCodes = HEALTH_RECOVERY[state].checks.filter((item) => item.code).map((item) => item.code);
           const renderedCodes = $$('[data-health-code]').map((node) => node.dataset.healthCode);
@@ -68,7 +69,7 @@ export function runHealthRecoveryProbe() {
           for (const state of ["stateLive", "scanLive", "extensionStale"]) {
             click(healthButton(state));
             await wait(60);
-            click($("button.notice"));
+            click($("button.notice") ?? $(".health-entry"));
             await wait(60);
             const names = HEALTH_RECOVERY[state].checks.map((item) => item.name);
             const visible = $$('[data-health-code] > b').map((node) => node.textContent.trim());

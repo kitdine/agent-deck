@@ -27,6 +27,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/errdefs"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/quota"
+	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -147,6 +148,9 @@ func (s Service) Create(ctx context.Context, destination, passphrase string, inc
 		if _, statErr := os.Stat(source); statErr == nil {
 			snapshot := filepath.Join(staging, sessionsName)
 			if err = store.BackupSQLiteFile(ctx, source, snapshot); err != nil {
+				return Manifest{}, fmt.Errorf("snapshot session database: %w", err)
+			}
+			if err = dropLocalSessionFacts(ctx, snapshot); err != nil {
 				return Manifest{}, fmt.Errorf("snapshot session database: %w", err)
 			}
 			if entries[sessionsName], err = os.ReadFile(snapshot); err != nil {
@@ -1030,6 +1034,15 @@ func sortedReferenceOwners(values map[string]int64) []string {
 	}
 	sort.Strings(references)
 	return references
+}
+
+// dropLocalSessionFacts keeps titles and resolved paths on this machine.
+func dropLocalSessionFacts(ctx context.Context, path string) error {
+	database, err := sql.Open("sqlite", "file:"+path+"?mode=rw")
+	if err != nil {
+		return err
+	}
+	return errors.Join(session.DropLocalFacts(ctx, database), database.Close())
 }
 
 func validateSessionSnapshot(ctx context.Context, data []byte, expected int) error {

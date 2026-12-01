@@ -147,6 +147,16 @@ func WatchFingerprint(epoch int64, sourceFingerprint string) string {
 		":" + ReducerVersion + ":" + strings.Join(ruleVersions, ",")
 }
 
+// Checkpoint is the watch checkpoint of a finished pass. A pass that left
+// index rows to complete is never taken for finished, so the next poll goes on
+// without any change to the sources.
+func (s ReconcileSummary) Checkpoint(fingerprint string) string {
+	if s.Pending {
+		return "pending:" + fingerprint
+	}
+	return fingerprint
+}
+
 // InputToken is the canonical origin_input_token: SHA-256 over the canonical
 // key, each current source's identity and generation, parser-supplied purpose
 // evidence and the reducer and rule versions, all sorted. The session index

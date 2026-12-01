@@ -950,6 +950,9 @@ type round struct {
 	// have none.
 	diagnostics *diagnosticLog
 
+	// classified is the origin pass of the current execution.
+	classified sessionorigin.ReconcileSummary
+
 	// inventoryID is the source coverage acceptance of the current execution:
 	// the round id, or a new attempt id when a replay finds an earlier
 	// acceptance of the round (see roundInventoryID).
@@ -1118,6 +1121,7 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 	sessionsErr = withStage("open_sessions", sessionsErr)
 	// Either index that opens names the sources a link hides.
 	sources = ingest.WithHidden(r.home, sources, store.KnownSources(ctx, stateRoot))
+	inventoryFingerprint := session.InventoryFingerprint(r.home, sources)
 	if serving && coreErr == nil && sessionsErr == nil {
 		r.executeServingDiscovered(ctx, stateRoot, started, sources, core, sessions)
 		return
@@ -1307,7 +1311,7 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 					r.failSession(withStage("settle_and_classify", err), time.Since(started).Milliseconds())
 					return
 				}
-				checkpoint := sessionorigin.WatchFingerprint(epoch, ingest.FingerprintSources(sources))
+				checkpoint := r.classified.Checkpoint(sessionorigin.WatchFingerprint(epoch, inventoryFingerprint))
 				if !ingest.NeedsRetry(scanErr) {
 					if err := core.SetSetting(ctx, "watch.fingerprint.session", checkpoint); err != nil {
 						r.failSession(withStage("watch_fingerprint", err), time.Since(started).Milliseconds())

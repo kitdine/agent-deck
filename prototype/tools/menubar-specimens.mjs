@@ -1,0 +1,158 @@
+// 菜单栏条件总览的出图与自检。
+//   node tools/menubar-specimens.mjs                 重出 specimens/v080-menubar 下全部图（文件名 = case id）
+//   node tools/menubar-specimens.mjs --only '^reset' 只出匹配的
+//   node tools/menubar-specimens.mjs --out <dir>     出到别处
+//   node tools/menubar-specimens.mjs --check         不写图：README、条件、图片三者一致，且每个条件都能渲染
+// 先 npm run build:single。用系统 Chrome（CHROME 可改路径），没有其他依赖。
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { MENUBAR_CASES, caseQuery } from "../src/menubarCases.js";
+import { paletted } from "./paletted-png.mjs";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const args = process.argv.slice(2);
+const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
+const check = args.includes("--check");
+const only = option("--only") && new RegExp(option("--only"));
+const shelf = join(root, "specimens", "v080-menubar");
+const out = resolve(option("--out") ?? shelf);
+const preview = join(root, "preview.html");
+const problems = [];
+
+if (!existsSync(preview)) {
+  console.error("missing preview.html — run npm run build:single first");
+  process.exit(1);
+}
+
+if (check) {
+  const ids = new Set(MENUBAR_CASES.map((item) => item.id));
+  if (ids.size !== MENUBAR_CASES.length) problems.push("duplicate case id");
+  const readme = readFileSync(join(root, "README.md"), "utf8").match(/<!-- menubar-cases:start -->([\s\S]*?)<!-- menubar-cases:end -->/)?.[1] ?? "";
+  // 一格里可以写 `a-{b,c}`，展开后逐个核对。
+  const listed = new Set([...readme.matchAll(/`([a-z]+-[a-z0-9{},-]+)`/g)].flatMap(([, text]) => expand(text)));
+  const images = new Set(existsSync(shelf) ? readdirSync(shelf).filter((name) => name.endsWith(".png")).map((name) => name.slice(0, -4)) : []);
+  if (listed.size === 0) problems.push("README lists no case");
+  for (const id of listed) if (!ids.has(id)) problems.push(`README lists unknown case ${id}`);
+  for (const id of ids) {
+    if (!listed.has(id)) problems.push(`README misses ${id}`);
+    if (!images.has(id)) problems.push(`no image for ${id}`);
+  }
+  for (const id of images) if (!ids.has(id)) problems.push(`image without case: ${id}.png`);
+}
+
+function expand(text) {
+  const group = text.match(/\{([^}]*)\}/);
+  return group ? group[1].split(",").flatMap((part) => expand(text.replace(group[0], part))) : [text];
+}
+
+const HIDE = "*,*::before,*::after{animation:none!important;transition:none!important;caret-color:transparent!important}.stage-controls,.scan-stage-controls,.stage>label,.hint{display:none!important}";
+const FULL = ".popover{height:auto!important;max-height:none!important}.popover .scroll{overflow:visible!important;flex:none!important;padding-bottom:14px}.rhythm{display:none!important}";
+const FRAME = {
+  panel: { css: `${FULL}.menubar-strip{visibility:hidden}`, select: ".popover,.hint-bubble,.quota-flyout,.asc-copy-menu" },
+  menubar: { css: FULL, select: ".menubar-item,.popover,.hint-bubble" },
+  window: { css: ".menubar-strip{visibility:hidden}", select: ".popover,.hint-bubble,.quota-flyout" },
+  board: { css: "", select: ".pricing-specimens section" },
+};
+
+const profile = mkdtempSync(join(tmpdir(), "menubar-specimens-"));
+const chrome = spawn(process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--hide-scrollbars", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+const endpoint = await new Promise((done, fail) => {
+  let text = "";
+  chrome.on("error", fail);
+  chrome.stderr.on("data", (chunk) => {
+    text += chunk;
+    const found = text.match(/DevTools listening on (ws:\S+)/);
+    if (found) done(found[1]);
+  });
+});
+const socket = new WebSocket(endpoint);
+await new Promise((done) => socket.addEventListener("open", done));
+const pending = new Map();
+let serial = 0;
+socket.addEventListener("message", ({ data }) => {
+  const message = JSON.parse(data);
+  const entry = pending.get(message.id);
+  if (!entry) return;
+  pending.delete(message.id);
+  message.error ? entry.fail(new Error(message.error.message)) : entry.done(message.result);
+});
+const send = (method, params = {}, sessionId) =>
+  new Promise((done, fail) => {
+    const id = ++serial;
+    pending.set(id, { done, fail });
+    socket.send(JSON.stringify({ id, method, params, sessionId }));
+  });
+
+async function shoot(item) {
+  const { targetId } = await send("Target.createTarget", { url: "about:blank", newWindow: true });
+  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  const call = (method, params) => send(method, params, sessionId);
+  const run = async (expression) => {
+    const { result, exceptionDetails } = await call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value;
+  };
+  try {
+    const size = (height) => call("Emulation.setDeviceMetricsOverride", { width: item.viewportWidth ?? (item.frame === "board" ? 1880 : 1200), height, deviceScaleFactor: 2, mobile: false });
+    await size(1700);
+    await call("Page.enable");
+    const frame = FRAME[item.frame];
+    await call("Page.addScriptToEvaluateOnNewDocument", {
+      source: `addEventListener("DOMContentLoaded",()=>{const s=document.createElement("style");s.textContent=${JSON.stringify(HIDE + frame.css)};document.head.append(s)})`,
+    });
+    await call("Page.navigate", { url: pathToFileURL(preview).href + caseQuery(item) });
+    const state = await run(`new Promise((done)=>{const t=Date.now();const poll=()=>{const s=document.documentElement?.dataset.case;if(s||Date.now()-t>20000)done(s??"timeout");else setTimeout(poll,50)};poll()})`);
+    if (state !== "ready") throw new Error(state);
+    await run("new Promise((done)=>setTimeout(done,500))");
+    const clip = await run(`(()=>{const b=[...document.querySelectorAll(${JSON.stringify(frame.select)})].map((n)=>n.getBoundingClientRect()).filter((r)=>r.width);if(!b.length)return null;const x=Math.min(...b.map((r)=>r.left))-14,y=Math.min(...b.map((r)=>r.top))-14;return{x:Math.max(0,x+scrollX),y:Math.max(0,y+scrollY),width:Math.max(...b.map((r)=>r.right))+14-Math.max(0,x),height:Math.max(...b.map((r)=>r.bottom))+14-Math.max(0,y)}})()`);
+    if (!clip) throw new Error("nothing rendered");
+    const wantsHint = item.q.hint ?? item.act?.find(([kind]) => kind === "hover")?.[1];
+    if (wantsHint && !(await run(`!!document.querySelector(".hint-bubble")`))) throw new Error(`hint ${wantsHint} not shown`);
+    const scrollTarget = {
+      "breakdown-scroll-end": '[data-bd-card="clients"]',
+      "attribution-scroll-end": '[data-bd-card="coverage"]',
+    }[item.id];
+    if (scrollTarget && !(await run(`(()=>{const card=document.querySelector(${JSON.stringify(scrollTarget)}).getBoundingClientRect();const view=document.querySelector(".scroll").getBoundingClientRect();return card.bottom>view.top&&card.bottom<=view.bottom})()`))) {
+      throw new Error(`card end ${scrollTarget} outside viewport`);
+    }
+    if (item.id === "attribution-hover-none" && !(await run(`document.querySelector(".hint-bubble").textContent.includes("—")`))) {
+      throw new Error("hovered model has a price");
+    }
+    if (check) return;
+    if (clip.y + clip.height > 1700) await size(Math.ceil(clip.y + clip.height));
+    // 合成器偶尔交出没画完的一帧：连拍到两张相同才算数。
+    let last = null;
+    for (let tries = 0; tries < 20; tries += 1) {
+      const { data } = await call("Page.captureScreenshot", { format: "png", clip: { ...clip, scale: 1 } });
+      if (data === last) {
+        writeFileSync(join(out, `${item.id}.png`), paletted(Buffer.from(data, "base64")));
+        return;
+      }
+      last = data;
+      await new Promise((done) => setTimeout(done, 200));
+    }
+    throw new Error("screenshot never settled");
+  } finally {
+    await send("Target.closeTarget", { targetId });
+  }
+}
+
+if (!check) mkdirSync(out, { recursive: true });
+const queue = MENUBAR_CASES.filter((item) => !only || only.test(item.id));
+const total = queue.length;
+await Promise.all(
+  Array.from({ length: 4 }, async () => {
+    for (let item = queue.shift(); item; item = queue.shift()) await shoot(item).catch((error) => problems.push(`${item.id}: ${error.message}`));
+  }),
+);
+socket.close();
+const closed = new Promise((done) => chrome.once("exit", done));
+chrome.kill();
+await closed;
+rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+for (const problem of problems) console.log(`FAIL ${problem}`);
+console.log(`${total} cases ${check ? "checked" : "rendered"}, ${problems.length} problems`);
+process.exit(problems.length > 0 ? 1 : 0);

@@ -2,7 +2,6 @@ package usage
 
 import (
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -17,6 +16,7 @@ type invocationRules struct {
 type invocationRule struct {
 	PriceRule
 	start, earliest, end, latestEnd time.Time
+	utcStart, utcEnd                time.Time
 	source                          PriceRuleSource
 	sourceRank                      int
 	setDigest                       string
@@ -38,7 +38,7 @@ func priceSourceRank(kind, basis string) int {
 		if kind == "vendor_announcement" {
 			return 4
 		}
-	case PriceRuleObserved:
+	case PriceRuleObserved, PriceRuleCurrentPolicy:
 		if kind == "vendor_current" {
 			return 2
 		}
@@ -55,7 +55,7 @@ func (r *invocationRules) add(set PriceRuleSet) {
 		entry := &invocationRule{PriceRule: rule, setDigest: set.Digest}
 		for _, source := range rule.Sources {
 			rank := priceSourceRank(source.Kind, rule.Validity.Basis)
-			if source.VerifiedOn <= r.cutoff.Format(priceRuleDay) && rank > entry.sourceRank {
+			if rank > entry.sourceRank {
 				entry.source, entry.sourceRank = source, rank
 			}
 		}
@@ -66,6 +66,15 @@ func (r *invocationRules) add(set PriceRuleSet) {
 		entry.earliest, _, _ = rule.Validity.From.bounds()
 		if rule.Validity.To != nil {
 			entry.end, entry.latestEnd, _ = rule.Validity.To.bounds()
+		}
+		entry.utcStart, entry.utcEnd = entry.start, entry.end
+		if rule.Validity.From.Precision == "date" {
+			entry.utcStart, _ = time.Parse(time.DateOnly, rule.Validity.From.Value)
+		} else if rule.Validity.From.Precision == "minute" {
+			entry.utcStart, _ = time.Parse(time.RFC3339, rule.Validity.From.Value)
+		}
+		if rule.Validity.To != nil && rule.Validity.To.Precision == "date" {
+			entry.utcEnd, _ = time.Parse(time.DateOnly, rule.Validity.To.Value)
 		}
 		if len(rule.Supersedes) > 0 {
 			entry.predecessors = make(map[string]bool)
@@ -83,57 +92,25 @@ func (r *invocationRules) add(set PriceRuleSet) {
 }
 
 type tariffSelection struct {
-	provider, channel, model, endpoint, tier, region, activity string
-	eligibility                                                []string
-	context                                                    *int64
-	singleInvocation                                           bool
-	asOf                                                       bool
-	allowAlias                                                 bool
+	provider, channel, model, tier, activity string
+	eligibility                              []string
+	context                                  *int64
+	asOf, historicalOnly                     bool
 }
 
-func (s tariffSelection) matching(selector PriceRuleSelector) (bool, string) {
-	if s.channel != selector.Channel {
-		return false, ""
+func globalTariff(selector PriceRuleSelector) bool {
+	return len(selector.Regions) == 0 || slices.Contains(selector.Regions, "global")
+}
+
+func (s tariffSelection) matching(selector PriceRuleSelector) bool {
+	if s.channel != selector.Channel || !globalTariff(selector) ||
+		selector.ServiceTier != "" && pricingTier(selector.ServiceTier) != s.tier ||
+		selector.Activity != "" && selector.Activity != s.activity ||
+		selector.Eligibility != "" && !s.historicalOnly && !slices.Contains(s.eligibility, selector.Eligibility) {
+		return false
 	}
-	reason := ""
-	if s.endpoint == "" {
-		reason = reasonSelector
-	} else if !slices.Contains(selector.Endpoints, s.endpoint) {
-		return false, ""
-	}
-	if len(selector.Regions) != 0 {
-		if s.region == "" {
-			reason = reasonSelector
-		} else if !slices.Contains(selector.Regions, s.region) {
-			return false, ""
-		}
-	}
-	if selector.ServiceTier != "" && pricingTier(selector.ServiceTier) != s.tier {
-		if s.tier != "" {
-			return false, ""
-		}
-		reason = reasonTier
-	}
-	if selector.Activity != "" && selector.Activity != s.activity {
-		if s.activity != "" {
-			return false, ""
-		}
-		reason = reasonActivity
-	}
-	if selector.Eligibility != "" && !slices.Contains(s.eligibility, selector.Eligibility) {
-		reason = reasonSelector
-	}
-	if c := selector.Context; c != nil {
-		switch {
-		case !s.singleInvocation:
-			reason = reasonInvocation
-		case s.context == nil, c.Mode == "segmented":
-			reason = reasonContext
-		case !contextContains(c, *s.context):
-			return false, ""
-		}
-	}
-	return true, reason
+	c := selector.Context
+	return c == nil || s.context != nil && c.Mode != "segmented" && contextContains(c, *s.context)
 }
 
 func contextContains(c *PriceRuleContext, count int64) bool {
@@ -149,31 +126,25 @@ func contextContains(c *PriceRuleContext, count int64) bool {
 	}
 }
 
+// pricingTiers are the speed modes pricingTier can return.
+var pricingTiers = []string{"standard", "fast", "ultrafast", "batch", "flex", "background_2h", "background_8h"}
+
 func pricingTier(tier string) string {
 	switch tier {
 	case "default":
 		return "standard"
 	case "priority":
 		return "fast"
-	case "standard", "fast", "ultrafast", "batch", "flex", "background_2h", "background_8h":
+	}
+	if slices.Contains(pricingTiers, tier) {
 		return tier
 	}
 	return ""
 }
 
-func (r invocationRules) candidates(s tariffSelection) []*invocationRule {
-	exact := r.models[ruleModel{s.provider, s.model}]
-	wildcard := r.models[ruleModel{s.provider, "*"}]
-	if len(wildcard) == 0 || s.model == "*" {
-		return exact
-	}
-	return slices.Concat(exact, wildcard)
-}
-
 type tariffTerm struct {
-	value  string
-	rule   *invocationRule
-	reason string
+	value string
+	rule  *invocationRule
 }
 
 type tariffField struct {
@@ -196,70 +167,66 @@ func (field tariffField) value(r *invocationRule) string {
 	return ""
 }
 
-func (r *invocationRule) temporalMatch(at time.Time, field tariffField, selection tariffSelection) (bool, string) {
-	// An observed statement supplies a dated comparison. The approved current
-	// Enterprise USD card can also support a verified channel estimate.
+func (r *invocationRule) temporalMatch(at time.Time, field tariffField, selection tariffSelection) bool {
 	if r.Validity.Basis == PriceRuleObserved && selection.channel != "enterprise_usd" && !selection.asOf {
-		return false, ""
+		return false
 	}
 	if r.Validity.Basis == PriceRuleAnnouncement && field.policy == "" {
-		return false, ""
+		return false
 	}
-	if at.Before(r.earliest) || (!r.latestEnd.IsZero() && !at.Before(r.latestEnd)) {
-		return false, ""
-	}
-	if at.Before(r.start) || (!r.end.IsZero() && !at.Before(r.end)) {
-		return true, reasonBoundary
-	}
-	return true, ""
+	return !at.Before(r.utcStart) && (r.utcEnd.IsZero() || at.Before(r.utcEnd))
+}
+
+func (r *invocationRule) isHistoricalRate() bool {
+	return r.Selector.Channel == "public_api" && len(r.Rates) != 0 &&
+		r.Validity.Basis == PriceRuleEffective && r.Validity.To != nil && r.source.Kind == "vendor_dated"
 }
 
 func (r invocationRules) selectTerm(s tariffSelection, at time.Time, field tariffField) tariffTerm {
-	var exact, possible []tariffTerm
-	for _, rule := range r.candidates(s) {
-		value := field.value(rule)
-		if value == "" {
-			continue
-		}
-		matches, reason := s.matching(rule.Selector)
-		if !matches {
-			continue
-		}
-		inTime, dateReason := rule.temporalMatch(at, field, s)
-		if !inTime {
-			continue
-		}
-		if reason == "" {
-			reason = dateReason
-		}
-		term := tariffTerm{value: value, rule: rule, reason: reason}
-		if reason == "" {
-			exact = append(exact, term)
-		} else {
-			possible = append(possible, term)
+	exact := r.models[ruleModel{s.provider, s.model}]
+	wildcard := r.models[ruleModel{s.provider, "*"}]
+	// Historical rates and aliases require an exact model, so they never
+	// need the wildcard bucket used by subscription policies.
+	if field.policy == "" || s.model == "*" {
+		wildcard = nil
+	}
+	var terms []tariffTerm
+	var single tariffTerm
+	for _, candidates := range [2][]*invocationRule{exact, wildcard} {
+		for _, rule := range candidates {
+			if s.historicalOnly && !rule.isHistoricalRate() {
+				continue
+			}
+			value := field.value(rule)
+			if value == "" || !s.matching(rule.Selector) || !rule.temporalMatch(at, field, s) {
+				continue
+			}
+			term := tariffTerm{value: value, rule: rule}
+			if single.rule == nil {
+				single = term
+			} else {
+				if len(terms) == 0 {
+					terms = append(terms, single)
+				}
+				terms = append(terms, term)
+			}
 		}
 	}
+	if len(terms) == 0 {
+		return single
+	}
 	var winner tariffTerm
-	for _, term := range exact {
-		if slices.ContainsFunc(exact, func(other tariffTerm) bool {
+	for _, term := range terms {
+		if slices.ContainsFunc(terms, func(other tariffTerm) bool {
 			return term.rule != other.rule && compareTermPrecedence(other.rule, term.rule) > 0
 		}) {
 			continue
 		}
 		if winner.rule != nil && (winner.value != term.value || !sameContextMode(winner.rule, term.rule)) {
-			return tariffTerm{reason: reasonConflict}
+			return tariffTerm{}
 		}
 		if winner.rule == nil || term.rule.ID < winner.rule.ID || term.rule.ID == winner.rule.ID && term.rule.setDigest < winner.rule.setDigest {
 			winner = term
-		}
-	}
-	if winner.rule == nil && len(exact) > 0 {
-		return tariffTerm{reason: reasonConflict}
-	}
-	for _, term := range possible {
-		if winner.rule == nil || (term.value != winner.value || !sameContextMode(term.rule, winner.rule)) &&
-			compareTermPrecedence(winner.rule, term.rule) <= 0 {
-			return tariffTerm{reason: term.reason}
 		}
 	}
 	return winner
@@ -312,68 +279,9 @@ func validityPrecision(v PriceRuleValidity) int {
 	return result
 }
 
-func (r invocationRules) resolveModel(s tariffSelection, at time.Time, model string) (string, string) {
-	seen := make(map[string]bool)
-	for {
-		if seen[model] {
-			return "", reasonConflict
-		}
-		seen[model] = true
-		s.model = model
-		rows := r.models[ruleModel{s.provider, model}]
-		if slices.ContainsFunc(rows, func(rule *invocationRule) bool { return len(rule.Rates) > 0 && s.channel == rule.Selector.Channel }) {
-			return model, ""
-		}
-		if !s.allowAlias {
-			return "", reasonModel
-		}
-		alias := r.selectTerm(s, at, tariffField{alias: true})
-		if alias.rule == nil {
-			if alias.reason != "" {
-				return "", alias.reason
-			}
-			return "", reasonModel
-		}
-		model = alias.value
-	}
-}
-
-func (r invocationRules) onlyShortOpenAIWrite(s tariffSelection, at time.Time) bool {
-	// An initial 12h rate establishes when that bucket first became possible
-	// in its selector domain. A missing catalog entry alone proves nothing.
-	s.tier = "standard"
-	for _, rule := range r.candidates(s) {
-		matches, reason := s.matching(rule.Selector)
-		if matches && reason == "" && rule.Validity.InitialRate && rule.Rates["cache_write_12h"] != "" && at.Before(rule.earliest) {
-			return true
-		}
-	}
-	return false
-}
-
 func tariffPolicy(term tariffTerm) *PricingPolicy {
 	if term.rule == nil || term.rule.Policy == nil {
 		return nil
 	}
 	return &PricingPolicy{ID: term.rule.Policy.ID, RuleID: term.rule.ID, SourceURL: term.rule.source.URL, Multiplier: term.rule.Policy.Multiplier}
-}
-
-func selectorActivity(activity string) string {
-	switch activity {
-	case "guardian_approval":
-		return "approve_for_me_guardian"
-	case "github_review":
-		return "github_pr_review"
-	case "local_review", "codex_security", "ordinary":
-		return activity
-	}
-	return ""
-}
-
-func autoReviewModel(model string) bool {
-	switch strings.ToLower(model) {
-	case "auto-code-review", "codex-auto-review", "slim":
-		return true
-	}
-	return false
 }

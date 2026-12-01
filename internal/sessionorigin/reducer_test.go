@@ -149,14 +149,14 @@ func TestBuiltinRulesAreOrderedAndDefaultsDoNotConflict(t *testing.T) {
 		seen[r.ID] = true
 		priority = r.Priority
 	}
-	if seen[RuleCodexOTelBackgroundV1] || len(rules) != 4 {
+	if seen[RuleCodexOTelBackgroundV1] || len(rules) != 7 {
 		t.Fatalf("rules %+v", rules)
 	}
 	got := Reduce(Assessment{FallbackRule: RuleCodexOTelExecWorkV1, Evidence: []Evidence{auxiliaryEvidence(RuleClaudeMemSDKMapV1)}})
 	if got.Automatic != ClassAuxiliary || got.RuleVersion != RuleClaudeMemSDKMapV1 {
 		t.Fatalf("fallback conflict %+v", got)
 	}
-	if got := Reduce(Assessment{Evidence: []Evidence{auxiliaryEvidence(RuleCodexOTelTUIBackgroundV1), auxiliaryEvidence(RuleClaudeMemSDKMapV1)}}); got.RuleVersion != rules[0].ID {
+	if got := Reduce(Assessment{Evidence: []Evidence{auxiliaryEvidence(RuleCodexOTelTUIBackgroundV1), auxiliaryEvidence(RuleClaudeMemSDKMapV1)}}); got.RuleVersion != RuleClaudeMemSDKMapV1 {
 		t.Fatalf("priority %+v", got)
 	}
 }

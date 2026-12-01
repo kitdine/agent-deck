@@ -21,15 +21,11 @@ enum DesktopCopy {
 	static let scanImporting = "Importing"
 	static let scanStatistics = "Calculating statistics"
 	static let scanFinished = "Scan finished"
-	static let scanUsageProgress = "Usage %1$lld/%2$lld committed"
-	static let scanSessionProgress = "Sessions %1$lld/%2$lld committed"
-	static let scanSkipped = "%lld skipped"
 	static let offline = "Cannot reach the AgentDeck helper"
 	static let failing = "Data could not be read"
 	static let partial = "Some data unavailable"
 	static let emptyToday = "No local activity today"
 	static let emptySnapshot = "No activity in this snapshot"
-	static let freshnessUpdated = "Updated %@"
 	static let freshnessLastUpdated = "Last updated %@"
 	static let retry = "Retry"
 	static let refreshNow = "Refresh now"
@@ -54,47 +50,116 @@ enum DesktopCopy {
 	static let periodToday = "Today"
 	static let period7d = "7D"
 	static let period30d = "30D"
-	static let pricingAPI = "API equivalent"
-	static let pricingKnown = "Known API cost"
-	static let pricingReference = "API reference"
-	static let pricingUnavailable = "Cost unavailable"
-	static let pricingProviderEstimate = "Provider estimate"
-	static let pricingKnownEstimate = "Known provider estimate"
-	static let pricingSeeDiagnostics = "See pricing diagnostics"
-	static let pricingGuardianCoverage = "Codex approval review usage may be missing"
 	static let pricingExecutionTiers = "Execution tiers"
 	static let pricingUnknownTier = "Unknown tier"
-	static let pricingContextAssumed = "Request-level context assumed"
-	static let pricingTTLAssumed = "%@ cache writes assumed"
-	static let pricingTierAssumed = "%@ tier assumed"
-	static let pricingRequestedTier = "%@ requested tier assumed"
-	static let pricingAsOf = "Prices as of %@"
-	static let pricingLegacyCatalog = "Legacy catalog"
-	static let pricingReferenceSubset = "Reference subset"
-	static let pricingEffectiveFrom = "From %@"
-	static let pricingEffectiveUntil = "Until %@ (exclusive)"
-	static let pricingReasonModel = "Model unresolved"
-	static let pricingReasonHistorical = "Historical tariff unavailable"
-	static let pricingReasonBoundary = "Effective boundary unverified"
-	static let pricingReasonTier = "Executed tier unverified"
-	static let pricingReasonContext = "Context pricing scope unverified"
-	static let pricingReasonInvocation = "Invocation boundary unverified"
-	static let pricingReasonTTL = "Cache write TTL unverified"
-	static let pricingReasonUnmetered = "Component not metered"
-	static let pricingReasonCounts = "Conflicting token counts"
-	static let pricingReasonRoute = "Billing path unverified"
-	static let pricingReasonActivity = "Activity unverified"
-	static let pricingReasonConflict = "Conflicting price rules"
-	static let pricingReasonSelector = "Pricing conditions unverified"
-	static let costIncomplete = "Cost incomplete · %lld unpriced"
-	static let costIncompleteAttribution = "Cost incomplete · attribution unavailable"
-	static let heroCounts = "%1$lld events · %2$lld sessions · %3$lld projects"
-	static let heroCountsUnknownProjects = "%1$lld events · %2$lld sessions · — projects"
 	static let sourceCoveragePartial = "Collected usage · source coverage is partial"
 	static let sourceCoverageUnknown = "Stored usage · source coverage is unknown"
 	static let sourceUpdatePending = "Stored usage · source updates are pending"
 
 	// Panels.
+	static let freshnessJustNow = "Updated just now"
+	static let listLess = "Show less"
+	static let hourRangeShort = "%1$lld–%2$lldh"
+	static let scanFileCounts = "%1$@ / %2$@"
+	static let scanComplete = "Complete"
+	static let scanCommittedFiles = "Committed files"
+	static let scanCommittedFilesSkipped = "Committed files · %lld skipped"
+	static let scanCountUnknown = "File count is not known yet"
+	static let scanInitial = "Your data will appear when the snapshot is ready"
+	static let scanRefreshProgress = "Refresh progress"
+	static let heroPeriod7d = "7 Days"
+	static let heroPeriod30d = "30 Days"
+	static let heroToken = "Token"
+	static let heroCalls = "calls"
+	static let heroSessions = "sessions"
+	static let heroProjects = "projects"
+	static let heroUnavailable = "Open AgentDeck to refresh"
+	static let heroPreparing = "Preparing this date window"
+	static let panelPreparing = "Data for this date window will appear when ready"
+	static let moneyAbout = "About this amount"
+	static let moneyPartial = "%lld calls are not in this amount"
+	static let moneyNone = "No amount is available yet"
+	static let moneyModelWithoutPrice = "Model without a price"
+	static let moneyPartlyUnpriced = "Some calls have no price"
+	static let moneyModelNoPrice = "No price for this model"
+	static let trendTitle = "Trend"
+	static let trendCalls = "%lld calls"
+	static let chipAveragePerDay = "Avg / day"
+	static let chipPeak = "Peak"
+	static let chipCacheHit = "Cache hit"
+	static let listHintTokens = "Tokens %1$@ · %2$@"
+	static let listHintAmount = "Amount %@"
+	static let listHintAmountShare = "Amount %1$@ · %2$@"
+	static let listHintCalls = "%@ calls in this row"
+	static let listHintCacheWrite = "Includes 1 h %@"
+	static let modelUnknown = "Unknown model"
+	static let breakdownUnavailable = "Unavailable for this period"
+	static let attributionEmpty = "Nothing to break down yet"
+	static let qualityByModel = "By model"
+	static let providerUnknown = "Unknown provider"
+	static let tierStandard = "Standard"
+	static let tierFast = "Fast"
+	static let tierUltrafast = "Ultrafast"
+	static let tierBatch = "Batch"
+	static let tierFlex = "Flex"
+	static let rhythmWindow = "Last 30 days"
+	static let rhythmScope = "Always the last 30 days of all clients; the filters above do not apply"
+	static let rhythmActive = "Active"
+	static let rhythmBusiest = "Busiest"
+	static let rhythmQuietest = "Quietest"
+	static let rhythmPeakWindow = "Peak hour"
+	static let rhythmActiveHint = "Usage on %lld of the last 30 days"
+	static let rhythmMostTokens = "Most tokens on %@"
+	static let rhythmLeastTokens = "Fewest tokens on %@"
+	static let rhythmLow = "Low"
+	static let rhythmHigh = "High"
+	static let rhythmStreak = "Longest streak"
+	static let rhythmLateNight = "Late night"
+	static let rhythmWeekend = "Weekend"
+	static let rhythmDays = "%lld days"
+	static let calendarTitle = "Last 90 days"
+	static let healthFailedOne = "%@ needs attention"
+	static let healthFailedMany = "%1$@ and %3$lld more need attention"
+	static let healthAttention = "items to review"
+	static let notCapturedYet = "Not captured yet"
+	static let sessionsCount = "Sessions counted"
+	static let sessionsRecent = "Recent"
+	static let sessionsDuration = "Duration"
+	static let sessionsMoreProjects = "%lld more projects"
+	static let sessionsProjectCountOne = "%lld session"
+	static let sessionScopeAbout = "About session scope"
+	static let sessionScopeNote = "Filters sessions and work signals only. Usage and cost always include every session."
+	static let sessionScopeProjectsNote = "Projects are distinct within this scope"
+	static let sessionScopeUnknownIncluded = "%lld sessions with unconfirmed origin stay in Work"
+	static let sessionScopePartial = "Some origin metadata is missing; those sessions stay in Work"
+	static let sessionScopeOverride = "Includes manually classified sessions"
+	static let sessionScopeSourceUnavailable = "Origin metadata unavailable; unconfirmed sessions stay in Work"
+	static let sessionScopeInputMismatch = "Origin does not match this generation; nothing is hidden by it"
+	static let sessionScopeStale = "Previous session data"
+	static let sessionScopeLoading = "Loading %@…"
+	static let sessionScopeFailed = "%1$@ could not load; still showing %2$@"
+	static let sessionScopeUnavailable = "Session data unavailable"
+	static let sessionScopeLegacy = "Update AgentDeck to show sessions by scope"
+	static let sessionScopeDefaultUnknown = "Open Settings (⌘,) to read the default session scope"
+	static let sessionScopeMissingDuration = "%lld sessions have no recorded duration and are not counted"
+	static let sessionScopeEmptyWork = "No work sessions"
+	static let sessionScopeEmptyAuxiliary = "No auxiliary sessions"
+	static let sessionScopeEmptyAll = "No sessions"
+	static let sessionOriginEffective = "Category"
+	static let sessionOriginAutomatic = "Automatic category"
+	static let sessionOriginLine = "%1$@: %2$@"
+	static let sessionOriginCorrected = "Corrected"
+	static let sessionOriginWrong = "Wrong category?"
+	static let sessionOriginCopyCommand = "Copy correction command"
+	static let sessionCopyFailed = "Copy failed"
+	static let sessionCopyID = "Copy session ID"
+	static let sessionID = "Session ID"
+	static let sessionLastActivity = "Last activity"
+	static let quotaCreditFullReset = "Full reset"
+	static let healthNoticeLegacy = "A legacy state lock needs confirmation"
+	static let healthNoticeLegacyScan = "A legacy scan lock needs confirmation"
+	static let healthNoticeOwnerUnknown = "State-lock ownership is unknown"
+	static let healthNoticeOwnerUnknownScan = "Scan-lock ownership is unknown"
 	static let panelUsage = "Usage"
 	static let panelBreakdown = "Breakdown"
 	static let panelAttribution = "Attribution"
@@ -102,22 +167,9 @@ enum DesktopCopy {
 	static let panelUnavailableMark = "%@ · data unavailable"
 	static let sectionUnavailable = "Section could not be read this refresh"
 
-	static let trendTitle = "Trend"
-	static let trendWindow = "Last %lld days"
-	static let trendHours = "24 hours"
-	static let trendEvents = "%lld events"
-	static let trendNow = "Now"
-	static let chipAveragePerDay = "AVG / DAY"
-	static let chipPeak = "PEAK"
-	static let chipCacheHit = "CACHE HIT"
-	static let chipPriciestHour = "PRICIEST HOUR"
-	static let chipEvents = "EVENTS"
-	static let notCapturedYet = "Not captured yet"
-
 	static let modelsTitle = "Models"
 	static let modelsEmpty = "No models in this period"
 	static let tokenMixTitle = "Token mix"
-	static let tokenMixNote = "cache write is billed"
 	static let tokenInput = "Input"
 	static let tokenOutput = "Output"
 	static let tokenCacheRead = "Cache read"
@@ -128,23 +180,26 @@ enum DesktopCopy {
 	static let qualityDeterminable = "Determinable"
 	static let qualityInferred = "Inferred"
 	static let qualityUnattributed = "Unattributed"
-	static let qualityAllProviders = "All providers"
 	static let qualityByProvider = "By provider"
 	static let pricingTitle = "Pricing coverage"
-	static let pricingPriced = "%1$lld / %2$lld priced"
-	static let pricingUnpriced = "Unpriced: %@"
 
-	static let sessionsCount = "Session count"
 	static let sessionsAverage = "Avg length"
 	static let sessionsTotalTime = "Total time"
 	static let sessionsMedian = "Median length"
 	static let sessionsProjects = "Projects"
 	static let sessionsProjectRows = "By project"
-	static let sessionsRecent = "Recent sessions"
 	static let sessionsEmpty = "No sessions in this period"
 	static let sessionsProjectUnnamed = "No project"
+	/// Labels the helper gives projects that are not a directory.
+	static let sessionProjectLabels = [
+		originCodexName, "Claude background", "Temporary folders", "Home folder", "Codex chats", "Claude chats",
+	]
+	static let chatProjects: Set = ["Codex chats", "Claude chats"]
+	static func projectLabel(_ label: String?) -> String {
+		guard let label else { return t(sessionsProjectUnnamed) }
+		return sessionProjectLabels.contains(label) ? t(label) : label
+	}
 	static let sessionsProjectCount = "%lld sessions"
-	static let sessionsSignals = "Work signals"
 	static let sessionsActivity = "Activity"
 	static let sessionsWorkflow = "Workflow"
 	static let sessionsTooling = "Tooling"
@@ -184,52 +239,15 @@ enum DesktopCopy {
 	static let sessionScopeWork = "Work"
 	static let sessionScopeAuxiliary = "Auxiliary"
 	static let sessionClassUnknown = "Unknown"
-	static let sessionScopeNote = "Affects sessions and work analysis only. Session counts come from the session index; work analysis may include usage not linked to an indexed session. Usage and costs include all sessions."
-	static let sessionScopeUsageOverview = "Usage overview: all sessions · unaffected by session scope"
 	// Aliases of keys already in the inventory: one catalog key, one entry.
-	static let sessionScopeAllClients = settingsMenuBarScopeAll
-	static let sessionScopeSessions = panelSessions
 	static let sessionOriginUnavailable = quotaUnavailable
-	static let sessionOriginCopied = healthCopied
-	static let sessionScopeUnknownIncluded = "Includes %lld sessions with unknown origin."
-	static let sessionScopeUnknownUnavailable = "Unknown-origin count unavailable."
-	static let sessionScopeEmpty = "No sessions in this selection. Try All or another period."
-	static let sessionScopePartial = "Some origin metadata is missing; unknown sessions remain visible."
-	static let sessionScopeStale = "Showing last successful data; classification update pending."
-	static let sessionScopeLoading = "Loading %1$@; still showing previous %2$@ data."
-	static let sessionScopeLoadingFirst = "Loading %@…"
-	static let sessionScopeFailed = "%1$@ could not load; previous %2$@ data retained."
-	static let sessionScopeRetry = "Retry %@"
-	static let sessionScopeUnavailable = "Session data unavailable; counts cannot be reported."
-	static let sessionScopeUnavailableHint = "Retry using Refresh above; existing scan behavior is unchanged."
-	static let sessionScopeOverride = "Includes a user override; automatic classification retained."
-	static let sessionScopeSourceUnavailable = "Origin metadata unavailable. Sessions remain in Work. User overrides remain effective."
-	static let sessionScopeInputMismatch = "Source generation mismatch; stale origin does not hide sessions."
-	static let sessionScopeLegacy = "Scope projection missing; session scope unavailable."
-	static let sessionScopeLegacyHint = "Legacy all-session totals cannot be used as Work counts. Update AgentDeck, then refresh."
-	static let sessionScopeDefaultUnknown = "Default session scope is unconfirmed; session view unavailable."
-	static let sessionScopeDefaultUnknownHint = "Open Settings (⌘,) to read the saved value. No Work default or counts are assumed."
-	static let sessionScopeSnapshotTime = "Session snapshot: %@"
-	static let sessionScopeKnownDuration = "Known duration"
-	static let sessionScopeMissingDuration = "%lld session durations unknown, not zero."
-	static let sessionScopeNoMatches = "No matching sessions"
-	static let sessionScopeProjectsNote = "Projects are distinct within the selection; Work and Auxiliary may overlap."
 	static let sessionScopeAnnouncement = "%1$@ · %2$lld sessions"
 	static let sessionOriginBack = "Back to sessions"
-	static let sessionOriginEffective = "Effective origin"
-	static let sessionOriginAutomatic = "Automatic origin"
 	static let sessionOriginReason = "Reason"
 	static let sessionOriginRuleVersion = "Rule version"
 	static let sessionOriginOverride = "Override"
 	static let sessionOriginOverrideRevision = "Override revision"
-	static let sessionOriginUserOverrideSuffix = " (user override)"
-	static let sessionOriginOverrideSuffix = " (override)"
-	static let sessionOriginOverrideApplied = "Applied · %@"
 	static let sessionOriginOverrideUnmatched = "Not applied · binding unmatched · %@"
-	static let sessionOriginOverrideNone = "None"
-	static let sessionOriginReadOnly = "Use the CLI to inspect or correct origin; this panel is read only."
-	static let sessionOriginCopyCommand = "Copy inspect command"
-	static let sessionOriginCopyFailed = "Copy failed; select the command above to copy manually."
 	static let sessionReasonDefaultWork = "Work by default"
 	static let originTUIInference = "Inferred from TUI telemetry without JSONL; a main conversation may also match."
 	static let originExecDefault = "Exec conversations default to Work, including background Memories activity."
@@ -244,22 +262,13 @@ enum DesktopCopy {
 
 	// Rhythm block.
 	static let rhythmTitle = "Rhythm"
-	static let rhythmScope = "Last 30 days · not affected by the filters above"
-	static let rhythmActive = "ACTIVE DAYS"
-	static let rhythmBusiest = "BUSIEST DAY"
-	static let rhythmQuietest = "QUIETEST DAY"
-	static let rhythmPeakWindow = "PEAK WINDOW"
 	static let rhythmHourOfWeek = "Hour of week"
-	static let rhythmActiveNote = "days with tokens"
-	static let rhythmBusiestNote = "most tokens"
-	static let rhythmQuietestNote = "fewest tokens"
-	static let rhythmPeakNote = "%@ · most tokens"
 	static let rhythmActiveValue = "%1$lld / %2$lld"
 	static let rhythmCell = "%1$@ %2$@"
-	static let calendarTitle = "Last 90 days"
 
 	// Notice strip and health detail.
 	static let healthNotice = "%lld checks not passing"
+	static let healthPassed = "%lld checks passed"
 	static let healthTitle = "Health"
 	static let healthBack = "Back"
 	static let healthSource = "These checks come from agentdeck doctor."
@@ -291,6 +300,8 @@ enum DesktopCopy {
 		"provider_operation_state": "Provider operation state",
 		"provider_configuration": "Provider configuration",
 		"provider_credentials": "Provider credentials",
+		"provider_credential_key": "Provider credential key",
+		"provider_credential_authentication": "Provider credential decryption",
 		"project_attribution_gate": "Project attribution gate",
 		"sessions": "Session index",
 		"source": "Unreadable session files",
@@ -302,11 +313,8 @@ enum DesktopCopy {
 		"price_provenance": "Price provenance",
 		"unpriced_models": "Unpriced models",
 		"telemetry": "Some usage is not recorded",
+		"launchservices": "App registration",
 	]
-	static let healthNoticeStateLive = "AgentDeck state is busy"
-	static let healthNoticeScanLive = "AgentDeck scan is running"
-	static let healthNoticeLegacy = "Legacy lock needs confirmation"
-	static let healthNoticeOwnerUnknown = "Lock ownership is unknown"
 	static let healthNoticeStale = "Extension inventory is out of date"
 	static let healthNoticeIncomplete = "Inventory updated, but its scan fingerprint did not"
 	static let healthCauseStateLive = "Another AgentDeck state operation is still running."
@@ -318,6 +326,9 @@ enum DesktopCopy {
 	static let healthCodeCauseKeys: [String: String] = [
 		"not_installed": "This copy is not installed; isolated state is in use.",
 		"managed_command_owner_mismatch": "The Hook command belongs to another AgentDeck installation.",
+		"launchservices_conflict": "macOS also has another build of AgentDeck registered, usually a development or backup copy.",
+		"launchservices_stale": "macOS still has an AgentDeck copy registered that no longer exists.",
+		"launchservices_unknown": "The app registration could not be fully read.",
 	]
 	// Location and reason of session files the last scan could not read.
 	static let healthSourceLocation = "Other session folder"
@@ -559,9 +570,12 @@ enum DesktopCopy {
 	static let originDone = "Done"
 	static let originDetectionTitle = "Automatic classification enabled"
 	static let originDetectionNote = "Sessions default to Work. Supported TUI background activity and optional exact mappings can classify as Auxiliary."
+	static let originObserverPath = "Started by claude-mem in the background"
+	static let originLocalCommand = "Holds only local commands, no model call"
+	static let originGuardianReview = "Codex automatic review"
 	static let originSourceAvailableVersion = "Available · %@"
 	static let originSourceNotConfigured = "Optional enhancement not enabled"
-	static let originSourceMetadataUnreadable = "Enhancement unavailable; sessions remain in Work"
+	static let originSourceMetadataUnreadable = "Optional source not readable"
 	static let originSourceVersionUnsupported = "Version not supported"
 	static let originSourceDisabled = "Optional enhancement disabled"
 	static let originSourceNotYetRead = "Waiting for automatic classification"
@@ -633,7 +647,6 @@ enum DesktopCopy {
 	static let quotaNoWindows = "No quota window to show"
 	static let quotaPlan = "Plan"
 	static let quotaOfficialResets = "Official resets"
-	static let quotaShowCreditDetails = "Show reset credit details"
 	static let quotaLocallyObservedReset = "Locally observed reset"
 	static let quotaLeft = "%lld left"
 	static let quotaWindowDays = QuotaWindowSpan.daysKey
@@ -654,7 +667,6 @@ enum DesktopCopy {
 	static let quotaReasonProbeDisabled = "Quota reading is off"
 	static let quotaCreditGranted = "granted %@"
 	static let quotaCreditExpires = "expires in %@"
-	static let quotaCreditAvailable = switchReady
 	static let quotaCreditUsed = "Used"
 	static let quotaCreditExpired = "Expired"
 	// Codex PR #5 eighth review, P2: sourceLabel returned hard-coded English
@@ -700,29 +712,123 @@ enum DesktopCopy {
 
 	/// The inventory the localization test walks. Every key above appears here.
 	static let allKeys: [String] = [
+		healthNoticeOwnerUnknownScan,
+		healthNoticeOwnerUnknown,
+		healthNoticeLegacyScan,
+		healthNoticeLegacy,
+		quotaCreditFullReset,
+		sessionLastActivity,
+		sessionID,
+		sessionCopyID,
+		sessionCopyFailed,
+		sessionOriginCopyCommand,
+		sessionOriginWrong,
+		sessionOriginCorrected,
+		sessionOriginLine,
+		sessionOriginAutomatic,
+		sessionOriginEffective,
+		sessionScopeEmptyAll,
+		sessionScopeEmptyAuxiliary,
+		sessionScopeEmptyWork,
+		sessionScopeMissingDuration,
+		sessionScopeDefaultUnknown,
+		sessionScopeLegacy,
+		sessionScopeUnavailable,
+		sessionScopeFailed,
+		sessionScopeLoading,
+		sessionScopeStale,
+		sessionScopeInputMismatch,
+		sessionScopeSourceUnavailable,
+		sessionScopeOverride,
+		sessionScopePartial,
+		sessionScopeUnknownIncluded,
+		sessionScopeProjectsNote,
+		sessionScopeNote,
+		sessionScopeAbout,
+		sessionsProjectCountOne,
+		sessionsMoreProjects,
+		sessionsDuration,
+		sessionsRecent,
+		sessionsCount,
+		notCapturedYet,
+		healthAttention,
+		healthFailedMany,
+		healthFailedOne,
+		calendarTitle,
+		rhythmDays,
+		rhythmWeekend,
+		rhythmLateNight,
+		rhythmStreak,
+		rhythmHigh,
+		rhythmLow,
+		rhythmLeastTokens,
+		rhythmMostTokens,
+		rhythmActiveHint,
+		rhythmPeakWindow,
+		rhythmQuietest,
+		rhythmBusiest,
+		rhythmActive,
+		rhythmScope,
+		rhythmWindow,
+		tierFlex,
+		tierBatch,
+		tierUltrafast,
+		tierFast,
+		tierStandard,
+		providerUnknown,
+		qualityByModel,
+		attributionEmpty,
+		breakdownUnavailable,
+		modelUnknown,
+		listHintCacheWrite,
+		listHintCalls,
+		listHintAmountShare,
+		listHintAmount,
+		listHintTokens,
+		chipCacheHit,
+		chipPeak,
+		chipAveragePerDay,
+		trendCalls,
+		trendTitle,
+		moneyModelNoPrice,
+		moneyPartlyUnpriced,
+		moneyModelWithoutPrice,
+		moneyNone,
+		moneyPartial,
+		moneyAbout,
+		panelPreparing,
+		heroPreparing,
+		heroUnavailable,
+		heroProjects,
+		heroSessions,
+		heroCalls,
+		heroToken,
+		heroPeriod30d,
+		heroPeriod7d,
+		scanRefreshProgress,
+		scanInitial,
+		scanCountUnknown,
+		scanCommittedFilesSkipped,
+		scanCommittedFiles,
+		scanComplete,
+		scanFileCounts,
+		hourRangeShort,
+		listLess,
+		freshnessJustNow,
 		schemaSignalNotice, schemaSignalCause, schemaSignalRecovery, schemaSignalSectionUnavailable, schemaSignalFooter, schemaSignalSwitchUnavailable, badgedSchemaSignal, schemaSignalHookDropped,
 		loading, scanWaiting, scanChecking, scanImporting, scanStatistics, scanFinished,
-		scanUsageProgress, scanSessionProgress, scanSkipped,
 		offline, failing, partial, emptyToday, emptySnapshot,
-		freshnessUpdated, freshnessLastUpdated, retry, refreshNow, refreshTimedOut,
+		freshnessLastUpdated, retry, refreshNow, refreshTimedOut,
 		refreshAction, refreshingAction, updatedAction, refreshFailedAction,
 		refreshFailedShowingPrevious, firstRefreshFailed, firstRefreshEmpty, widgetPublicationFailed, appName,
 		badgedOffline, badgedFailing, qualifierList,
 		clientFilter, periodFilter, clientAll, periodToday, period7d, period30d,
-		pricingAPI, pricingKnown, pricingReference, pricingUnavailable,
-		pricingProviderEstimate, pricingKnownEstimate, pricingSeeDiagnostics, pricingGuardianCoverage, pricingExecutionTiers,
-		pricingUnknownTier, pricingContextAssumed, pricingTTLAssumed, pricingTierAssumed,
-		pricingRequestedTier, pricingAsOf, pricingLegacyCatalog, pricingReferenceSubset,
-		pricingEffectiveFrom, pricingEffectiveUntil, pricingReasonModel, pricingReasonHistorical,
-		pricingReasonBoundary, pricingReasonTier, pricingReasonContext, pricingReasonInvocation,
-		pricingReasonTTL, pricingReasonUnmetered, pricingReasonCounts, pricingReasonRoute,
-		pricingReasonActivity, pricingReasonConflict, pricingReasonSelector,
-		costIncomplete, costIncompleteAttribution, heroCounts, heroCountsUnknownProjects,
+		pricingExecutionTiers,
+		pricingUnknownTier,
 		sourceCoveragePartial, sourceCoverageUnknown, sourceUpdatePending,
 		panelQuota, panelUsage, panelBreakdown, panelAttribution, panelSessions,
 		quotaNotRead, quotaNotApplicable, quotaUnavailable,
 		quotaAttributionUnconfirmed, quotaNoWindows, quotaPlan, quotaOfficialResets,
-		quotaShowCreditDetails,
 		quotaLocallyObservedReset, quotaLeft, quotaWindowDays, quotaWindowHours,
 		quotaResetsIn, quotaResetsNow, quotaObservedAt, quotaJustRead, quotaStale, quotaReasonNotReported, quotaReasonNotOfficial,
 		quotaReasonNeverProbed, quotaReasonProbeFailed, quotaReasonParseFailed,
@@ -738,17 +844,13 @@ enum DesktopCopy {
 		quotaDiscarded, quotaContextChanged, quotaContextSignedOut, quotaContextNonSubscription, quotaContextKeyReset,
 		quotaParseDetailMissingLine, quotaParseDetailShapeInvalid, quotaParseDetailTimezoneUnresolved,
 		panelUnavailableMark, sectionUnavailable,
-		trendTitle, trendWindow, trendHours, trendEvents, trendNow,
-		chipAveragePerDay, chipPeak, chipCacheHit,
-		chipPriciestHour, chipEvents, notCapturedYet,
-		modelsTitle, modelsEmpty, tokenMixTitle, tokenMixNote, tokenInput,
+		modelsTitle, modelsEmpty, tokenMixTitle, tokenInput,
 		tokenOutput, tokenCacheRead, tokenCacheWrite, perClientTitle,
 		qualityTitle, qualityDeterminable, qualityInferred, qualityUnattributed,
-		qualityAllProviders, qualityByProvider, pricingTitle, pricingPriced,
-		pricingUnpriced,
-		sessionsCount, sessionsAverage, sessionsTotalTime, sessionsMedian, sessionsProjects,
-		sessionsProjectRows, sessionsRecent, sessionsEmpty,
-		sessionsProjectUnnamed, sessionsProjectCount, sessionsSignals,
+		qualityByProvider, pricingTitle,
+		sessionsAverage, sessionsTotalTime, sessionsMedian, sessionsProjects,
+		sessionsProjectRows, sessionsEmpty,
+		sessionsProjectUnnamed, sessionsProjectCount,
 		sessionsActivity, sessionsWorkflow, sessionsTooling, sessionsPendingHint,
 		sessionsActivityCoding, sessionsActivityDebugging,
 		sessionsActivityConversation, sessionsActivityDelegation,
@@ -761,36 +863,25 @@ enum DesktopCopy {
 		sessionsSubRepair, sessionsSubExploration, sessionsSubBrainstorming,
 		sessionsSubPlanning, sessionsSubagent, sessionsSubWorkflow,
 		sessionScopeTitle, sessionScopeWork, sessionScopeAuxiliary, sessionClassUnknown,
-		sessionScopeNote, sessionScopeUsageOverview,
-		sessionScopeUnknownIncluded, sessionScopeUnknownUnavailable, sessionScopeEmpty,
-		sessionScopePartial, sessionScopeStale, sessionScopeLoading, sessionScopeLoadingFirst,
-		sessionScopeFailed, sessionScopeRetry, sessionScopeUnavailable, sessionScopeUnavailableHint,
-		sessionScopeOverride, sessionScopeSourceUnavailable, sessionScopeInputMismatch,
-		sessionScopeLegacy, sessionScopeLegacyHint, sessionScopeDefaultUnknown,
-		sessionScopeDefaultUnknownHint, sessionScopeSnapshotTime,
-		sessionScopeKnownDuration, sessionScopeMissingDuration, sessionScopeNoMatches,
-		sessionScopeProjectsNote, sessionScopeAnnouncement, sessionOriginBack,
-		sessionReasonDefaultWork, originTUIInference, originExecDefault, sessionOriginEffective, sessionOriginAutomatic, sessionOriginReason,
+		sessionScopeAnnouncement, sessionOriginBack,
+		sessionReasonDefaultWork, originTUIInference, originExecDefault, sessionOriginReason,
 		sessionOriginRuleVersion, sessionOriginOverride, sessionOriginOverrideRevision,
-		sessionOriginUserOverrideSuffix, sessionOriginOverrideSuffix,
-		sessionOriginOverrideApplied, sessionOriginOverrideUnmatched, sessionOriginOverrideNone,
-		sessionOriginReadOnly, sessionOriginCopyCommand,
-		sessionOriginCopyFailed, sessionReasonMaintenance, sessionReasonMetadataMissing,
+		sessionOriginOverrideUnmatched,
+		sessionReasonMaintenance, sessionReasonMetadataMissing,
 		sessionReasonTaskChild, sessionReasonConflicting, sessionReasonSourceUnavailable,
 		sessionReasonRuleUnsupported, sessionReasonInputMismatch, sessionReasonUnknown,
-		rhythmTitle, rhythmScope, rhythmActive, rhythmBusiest, rhythmQuietest,
-		rhythmPeakWindow, rhythmHourOfWeek, rhythmActiveNote, rhythmBusiestNote,
-		rhythmQuietestNote, rhythmPeakNote, rhythmActiveValue, rhythmCell, calendarTitle,
-		healthNotice, healthTitle, healthBack, healthSource, healthStatusOK,
+		rhythmTitle,
+		rhythmHourOfWeek,
+		rhythmActiveValue, rhythmCell,
+		healthNotice, healthPassed, healthTitle, healthBack, healthSource, healthStatusOK,
 		healthStatusWarning, healthStatusFailed, healthCopyRecovery, healthCopied,
 		healthCopySync, healthCopyDiagnostic, healthCopySafety,
 		healthUnknownCheck, healthAffectedCount,
-		healthNoticeStateLive, healthNoticeScanLive, healthNoticeLegacy, healthNoticeOwnerUnknown,
 		healthNoticeStale, healthNoticeIncomplete, healthCauseStateLive, healthCauseScanLive,
 		healthEffectStale, healthEffectIncomplete,
 		healthSourceLocation, healthSourceReason,
 	] + Array(healthSourceLocationKeys.values) + Array(healthSourceReasonKeys.values)
-		+ Array(healthCheckNameKeys.values) + Array(healthCodeCauseKeys.values) + Array(healthReasonKeys.values) + Array(healthCauseKeys.values) + Array(healthNextKeys.values) + Array(healthPrerequisiteKeys.values) + [
+		+ sessionProjectLabels + Array(healthCheckNameKeys.values) + Array(healthCodeCauseKeys.values) + Array(healthReasonKeys.values) + Array(healthCauseKeys.values) + Array(healthNextKeys.values) + Array(healthPrerequisiteKeys.values) + [
 		noticeMore,
 		warningProviderUnavailable, warningProviderCandidatesUnavailable,
 		warningUsageUnavailable, warningSessionsUnavailable,
@@ -831,7 +922,7 @@ enum DesktopCopy {
 		originShowLabel, originPage, originPreviousPage, originNextPage, originDone, originDetectionTitle,
 		originDetectionNote, originSourceAvailableVersion, originSourceNotConfigured,
 		originSourceVersionUnsupported, originSourceDisabled,  originSourceConfigUnreadable,
-		originSourceCoreUnavailable, originSourceReasonUnknown, originCodexName, originCodexOwnership, originCodexRecords,
+		originSourceCoreUnavailable, originSourceReasonUnknown, originCodexOwnership, originCodexRecords,
 		originCodexReceiverOff, originCodexNoRecords, originCodexReceiverUnknown, originSourcesUnavailable,
 		 originSourceNoteCore,
 		settingsGroupQuota, settingsQuotaProbe, settingsQuotaProbeHint,
@@ -955,19 +1046,6 @@ enum DesktopFormat {
 		}
 	}
 
-	static func cost(_ raw: String?, known: String, approximate: Bool) -> String {
-		let value = raw ?? known
-		guard let decimal = Decimal(string: value, locale: Locale(identifier: "en_US_POSIX")) else {
-			return value
-		}
-		let rendered = decimal.formatted(.currency(code: "USD").locale(DesktopLocale.current))
-		return approximate ? "≈\(rendered)" : rendered
-	}
-
-	static func tokens(_ value: Int64) -> String {
-		value.formatted(.number.notation(.compactName).locale(DesktopLocale.current))
-	}
-
 	static func count(_ value: Int64) -> String {
 		value.formatted(.number.locale(DesktopLocale.current))
 	}
@@ -983,8 +1061,7 @@ enum DesktopFormat {
 	}
 
 	static func workSignalCost(_ value: Double?) -> String {
-		guard let value else { return "—" }
-		return value.formatted(.currency(code: "USD").precision(.fractionLength(2)).locale(DesktopLocale.current))
+		PanelMoney(value.map { Decimal($0) }, .exact).text
 	}
 
 	static func workSignalCount(_ value: Int?) -> String {
@@ -998,27 +1075,13 @@ enum DesktopFormat {
 	}
 
 	static func workSignalDuration(_ seconds: Int?) -> String {
-		guard let seconds else { return "—" }
-		return Duration.seconds(max(0, seconds)).formatted(
-			.units(allowed: [.hours, .minutes], width: .narrow).locale(DesktopLocale.current)
-		)
-	}
-
-	static func decimalCompact(_ raw: String) -> String {
-		guard let value = Double(raw) else { return raw }
-		return value.formatted(.number.notation(.compactName).precision(.fractionLength(0 ... 1)).locale(DesktopLocale.current))
-	}
-
-	static func duration(_ seconds: Int64) -> String {
-		guard seconds > 0 else { return "—" }
-		return Duration.seconds(seconds).formatted(
-			.units(allowed: [.hours, .minutes], width: .narrow).locale(DesktopLocale.current)
-		)
+		seconds.map { span(seconds: Int64($0)) } ?? "—"
 	}
 
 	static func day(_ value: String) -> String {
 		guard let date = timestamp(value) else { return value }
 		return date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day().locale(DesktopLocale.current))
+			.replacingOccurrences(of: "日 周", with: "日周")
 	}
 
 	static func compactDay(_ value: String) -> String {
@@ -1056,11 +1119,6 @@ enum DesktopFormat {
 		default: DateComponents(day: -Int((Double(minutes) / 1440).rounded()))
 		}
 		return formatter.localizedString(from: passed)
-	}
-
-	static func relative(_ value: String, now: Date = Date()) -> String {
-		guard let date = timestamp(value) else { return value }
-		return date.formatted(.relative(presentation: .named).locale(DesktopLocale.current))
 	}
 
 	/// The wire indexes weekdays from Monday, as the rhythm producer does.

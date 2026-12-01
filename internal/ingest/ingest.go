@@ -71,6 +71,7 @@ type Batch struct {
 }
 
 type Stream struct {
+	Start   int64 // start of this consumer’s requested byte range
 	Source  Source
 	Batches <-chan Batch
 	entry   *streamEntry
@@ -675,7 +676,9 @@ func (c *Coordinator) Stream(ctx context.Context, path, consumer string) (Stream
 	planned := entry != nil && entry.planningComplete[consumer]
 	skipped := entry != nil && entry.skipped[consumer]
 	planErr := error(nil)
+	var start int64
 	if entry != nil {
+		start = entry.planned[consumer].Start
 		planErr = entry.planErr
 	}
 	c.mu.RUnlock()
@@ -691,7 +694,7 @@ func (c *Coordinator) Stream(ctx context.Context, path, consumer string) (Stream
 	if entry == nil || !active || !entry.source.Stable {
 		return Stream{}, false, nil
 	}
-	return Stream{Source: entry.source, Batches: entry.channels[consumer], entry: entry}, true, nil
+	return Stream{Start: start, Source: entry.source, Batches: entry.channels[consumer], entry: entry}, true, nil
 }
 
 func (c *Coordinator) Skip(path, consumer string) {
