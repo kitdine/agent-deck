@@ -1,0 +1,108 @@
+/* 构成与归因共用的行。数值与占比列宽固定，各卡之间成列。 */
+.bd-row {
+  display: block;
+  border-radius: 5px;
+}
+
+.bd-row + .bd-row {
+  margin-top: 9px;
+}
+
+.bd-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.bd-name {
+  display: flex;
+  flex: 1 1 0;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bd-name .dot {
+  align-self: center;
+}
+
+.bd-model {
+  min-width: 0;
+  overflow: hidden;
+  white-space: pre;
+}
+
+.bd-client {
+  flex: 0 0 auto;
+  margin-left: -2px;
+  white-space: nowrap;
+}
+
+.bd-primary,
+.bd-share {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.bd-share {
+  width: 44px;
+}
+
+[data-strong="value"] .bd-primary,
+[data-strong="share"] .bd-share {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.popover.narrow .bd-line {
+  gap: 5px;
+}
+
+.popover.narrow .bd-name {
+  gap: 4px;
+}
+
+.bd-bar {
+  display: flex;
+  height: 4px;
+  margin-top: 5px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--surface-3);
+}
+
+.bd-bar > span {
+  display: flex;
+  flex: 0 0 auto;
+  overflow: hidden;
+  border-radius: 0 3px 3px 0;
+}
+
+.bd-bar i {
+  display: block;
+  min-width: 2px;
+  height: 100%;
+}
+
+.bd-more {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  margin: 5px 0 -5px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--dim);
+  font: inherit;
+  font-size: 11px;
+}
+
+.bd-more:hover {
+  color: var(--muted);
+}

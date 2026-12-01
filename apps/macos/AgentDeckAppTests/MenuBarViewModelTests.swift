@@ -63,6 +63,32 @@ final class MenuBarViewModelTests: XCTestCase {
 		return model
 	}
 
+	func testMissingSelectedClientNeverUsesAnotherClientsScope() async throws {
+		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
+		let preferences = DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar())
+		preferences.menuBarScope = .followPanel
+		preferences.menuBarValue = .cost
+		let model = await makeModel(host: host, preferences: preferences, snapshotStore: healthySnapshotStore())
+		await model.coordinator.refresh()
+		model.selectClient("codex")
+		XCTAssertNotEqual(model.hero.amount, .none)
+		host.behavior = .envelope(WireFixture.envelope(scopes: [
+			WireFixture.scope(client: "all"), WireFixture.scope(client: "claude"),
+		]))
+		await model.coordinator.refresh()
+		XCTAssertEqual(model.selectedClient, "codex")
+		XCTAssertEqual(model.hero.amount, .none)
+		XCTAssertEqual(model.hero.tokens, "—")
+		XCTAssertEqual(model.menuBarText, "—")
+		preferences.menuBarValue = .tokens
+		XCTAssertEqual(model.menuBarText, "—")
+		XCTAssertFalse(model.usagePanel.available)
+		XCTAssertEqual(model.breakdownPanel.state, .unavailable)
+		XCTAssertEqual(model.attributionPanel.state, .unavailable)
+		XCTAssertEqual(model.sessionsPanel.scope.state, .unavailable)
+		XCTAssertTrue(model.panelTabs.filter { $0.id != .quota }.allSatisfy(\.marked))
+	}
+
 	func testServingDateExpiryInvalidatesEveryTodaySurfaceWithoutNewPublication() async throws {
 		let envelope = WireFixture.envelope()
 		let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(envelope))
@@ -82,17 +108,21 @@ final class MenuBarViewModelTests: XCTestCase {
 		let clock = DateWindowClock(try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T23:59:59Z")))
 		let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: healthySnapshotStore(), wallNow: { clock.value })
 		let preferences = DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar())
+		let reader = StubSessionScopeReader { _ in .failure(.timedOut) }
 		let model = MenuBarViewModel(coordinator: coordinator,
 			switchController: SwitchController(transport: StubSwitchTransport(), refreshCoordinator: coordinator),
-			preferences: preferences, now: { clock.value })
+			preferences: preferences, sessionScopeReader: reader, now: { clock.value })
 		await coordinator.startInitialRefresh().value
 		XCTAssertEqual(coordinator.servingHeader?.publicationID, "unchanged-full")
 		model.selectedPeriod = "today"
-		XCTAssertNotNil(model.hero)
+		XCTAssertNotEqual(model.hero.amount, PanelMoney.none)
 		XCTAssertTrue(model.clientTabs.contains { $0.value != "—" })
 		XCTAssertGreaterThan(try XCTUnwrap(model.sessionStatistics).sessions, 0)
-		XCTAssertTrue(model.sessionsPanel.available)
+		XCTAssertTrue(model.isPeriodAvailable(model.selectedPeriod))
 		XCTAssertFalse(model.sessionsPanel.scope.rows.isEmpty)
+		model.beginSessionScopePresentation()
+		await model.synchronizeSessionScope()
+		XCTAssertEqual(model.sessionScope.accepted?.selection?.period, "today")
 		preferences.menuBarValue = .cost
 		XCTAssertNotNil(model.menuBarText)
 		preferences.menuBarValue = .tokens
@@ -101,21 +131,20 @@ final class MenuBarViewModelTests: XCTestCase {
 		let historicalHero = model.hero
 		let historicalTabs = model.clientTabs.map(\.value)
 		let historicalStatistics = model.sessionStatistics
-		XCTAssertNotNil(historicalHero)
+		XCTAssertNotEqual(historicalHero.amount, PanelMoney.none)
 
 		// No refresh or publication: only the clock crosses the exclusive end.
 		clock.value = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-14T00:00:00Z"))
 		model.selectedPeriod = "today"
 		for client in model.clientTabs.map(\.id) {
 			model.selectedClient = client
-			XCTAssertNil(model.hero)
+			XCTAssertEqual(model.hero.amount, PanelMoney.none)
 			XCTAssertTrue(model.clientTabs.allSatisfy { $0.value == "—" })
 			XCTAssertFalse(model.usagePanel.available)
-			XCTAssertFalse(model.breakdownPanel.available)
-			XCTAssertFalse(model.attributionPanel.qualityAvailable)
-			XCTAssertFalse(model.attributionPanel.pricingAvailable)
+			XCTAssertEqual(model.breakdownPanel.state, .unavailable)
+			XCTAssertEqual(model.attributionPanel.state, .unavailable)
 			XCTAssertNil(model.sessionStatistics)
-			XCTAssertFalse(model.sessionsPanel.available)
+			XCTAssertFalse(model.isPeriodAvailable(model.selectedPeriod))
 			XCTAssertTrue(model.sessionsPanel.scope.stats.isEmpty)
 			XCTAssertTrue(model.sessionsPanel.scope.rows.isEmpty)
 			XCTAssertTrue(model.sessionsPanel.workSignals.activityRows.isEmpty)
@@ -130,10 +159,32 @@ final class MenuBarViewModelTests: XCTestCase {
 		}
 		model.selectedClient = "all"
 		model.selectedPeriod = "7d"
-		XCTAssertEqual(model.hero?.amount, historicalHero?.amount)
+		XCTAssertEqual(model.hero.amount, historicalHero.amount)
 		XCTAssertEqual(model.clientTabs.map(\.value), historicalTabs)
 		XCTAssertEqual(model.sessionStatistics, historicalStatistics)
-		XCTAssertTrue(model.sessionsPanel.available)
+		XCTAssertTrue(model.isPeriodAvailable(model.selectedPeriod))
+		func assertExpiredViewHidden(file: StaticString = #filePath, line: UInt = #line) {
+			XCTAssertEqual(model.sessionsPanel.scope.state, .unavailable, file: file, line: line)
+			XCTAssertTrue(model.sessionsPanel.scope.rows.isEmpty, file: file, line: line)
+			XCTAssertTrue(model.sessionsPanel.scope.stats.isEmpty, file: file, line: line)
+			XCTAssertFalse(model.sessionScopePanelIsReady, file: file, line: line)
+			XCTAssertEqual(model.panelTabs.first { $0.id == .sessions }?.marked, true, file: file, line: line)
+		}
+		assertExpiredViewHidden()
+		await reader.hold(true)
+		let pending = Task { await model.synchronizeSessionScope() }
+		for _ in 0 ..< 100 where await reader.heldCount() == 0 {
+			try await Task.sleep(for: .milliseconds(5))
+		}
+		XCTAssertEqual(model.sessionScope.request, .loading(.init(scope: .work, client: "all", period: "7d")))
+		assertExpiredViewHidden()
+		await reader.hold(false)
+		await reader.release(0)
+		await pending.value
+		XCTAssertEqual(model.sessionScope.request, .failed(.init(scope: .work, client: "all", period: "7d")))
+		XCTAssertEqual(model.sessionsPanel.scope.notice?.canRetry, true)
+		assertExpiredViewHidden()
+
 		XCTAssertNil(model.menuBarText, "Menu bar remains today even when the panel is historical")
 		XCTAssertEqual(coordinator.servingHeader, publication.header)
 	}
@@ -196,7 +247,7 @@ final class MenuBarViewModelTests: XCTestCase {
 			XCTFail("Date surface requires active host and visible key window: activationRequested=\(activationRequested), policy=\(NSApp.activationPolicy().rawValue), frontmost=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"), active=\(NSApp.isActive), key=\(window.isKeyWindow), visible=\(window.isVisible), unoccluded=\(window.occlusionState.contains(.visible))")
 			return
 		}
-		let amount = try XCTUnwrap(model.hero?.amount)
+		let amount = model.hero.amount.text
 		// Load the on-device recognizer before timing date-change updates.
 		_ = try await dateSurfaceText(hosting)
 		let before = clock.value
@@ -207,7 +258,7 @@ final class MenuBarViewModelTests: XCTestCase {
 			clock.value = before
 			dates.post(name: .NSSystemClockDidChange, object: nil)
 			try await waitForDateSurface(diagnostics: {
-				"rearm event=\(event?.rawValue ?? "timer") activationRequested=\(activationRequested) policy=\(NSApp.activationPolicy().rawValue) frontmost=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown") expected=\(amount.debugDescription) button=\(button.title.debugDescription) hero=\(String(describing: model.hero?.amount)) active=\(NSApp.isActive) key=\(window.isKeyWindow) visible=\(window.isVisible) unoccluded=\(window.occlusionState.contains(.visible)) rendered=\(self.lastDateSurfaceText)"
+				"rearm event=\(event?.rawValue ?? "timer") activationRequested=\(activationRequested) policy=\(NSApp.activationPolicy().rawValue) frontmost=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown") expected=\(amount.debugDescription) button=\(button.title.debugDescription) hero=\(String(describing: model.hero.amount)) active=\(NSApp.isActive) key=\(window.isKeyWindow) visible=\(window.isVisible) unoccluded=\(window.occlusionState.contains(.visible)) rendered=\(self.lastDateSurfaceText)"
 			}) {
 				let rendered = try await self.dateSurfaceText(hosting)
 				return button.title == amount && rendered.contains { $0.contains(amount) }
@@ -233,8 +284,8 @@ final class MenuBarViewModelTests: XCTestCase {
 				let hasSurface = rendered.contains { $0.replacingOccurrences(of: " ", with: "").lowercased().contains("agentdeck") }
 				return button.title.isEmpty && hasSurface && !rendered.contains { $0.contains(amount) }
 			}
-			XCTAssertNil(model.hero)
-			XCTAssertFalse(model.sessionsPanel.available)
+			XCTAssertEqual(model.hero.amount, PanelMoney.none)
+			XCTAssertFalse(model.isPeriodAvailable(model.selectedPeriod))
 			XCTAssertEqual(model.selectedPeriod, "today")
 			XCTAssertEqual(model.selectedClient, "all")
 			XCTAssertEqual(coordinator.servingHeader, publication.header)
@@ -242,8 +293,8 @@ final class MenuBarViewModelTests: XCTestCase {
 			XCTAssertGreaterThan(try XCTUnwrap(controller.dateInvalidationTimer).fireDate.timeIntervalSinceNow, 86000)
 		}
 		model.selectedPeriod = "7d"
-		XCTAssertNotNil(model.hero)
-		XCTAssertTrue(model.sessionsPanel.available)
+		XCTAssertNotEqual(model.hero.amount, PanelMoney.none)
+		XCTAssertTrue(model.isPeriodAvailable(model.selectedPeriod))
 		XCTAssertTrue(button.title.isEmpty)
 	}
 
@@ -324,7 +375,8 @@ final class MenuBarViewModelTests: XCTestCase {
 
 	func testSchemaSignalPreservesIndependentWarningsAndMissingNumbers() async {
 		let model = await readyModel(envelope: WireFixture.schemaSignal(numbers: false, extraWarnings: ["state_close_failed", "sessions_close_failed", "provider_candidates_unavailable", "unknown"]))
-		XCTAssertEqual(model.notices.map(\.id), ["schema", "warning.state_close_failed", "warning.sessions_close_failed", "warning.provider_candidates_unavailable", "warning.more"])
+		XCTAssertEqual(model.notices.map(\.id), ["schema", "warning.provider_candidates_unavailable"])
+		XCTAssertEqual(model.healthAttention, .error)
 		XCTAssertNil(model.healthDetail.rows.first?.count)
 		XCTAssertNil(model.healthDetail.rows.first?.supportedCount)
 		XCTAssertNil(model.healthDetail.rows.first?.cause)
@@ -337,7 +389,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		await model.coordinator.refresh()
 		host.behavior = .failure(HelperExecutionError.timedOut)
 		await model.coordinator.refresh()
-		XCTAssertEqual(Array(model.notices.prefix(2).map(\.id)), ["schema", "refresh.failed"])
+		XCTAssertEqual(Array(model.notices.prefix(2).map(\.id)), ["refresh.failed", "schema"])
 		XCTAssertEqual(model.menuBarAccessibilityLabel, t(DesktopCopy.badgedFailing))
 		host.behavior = .envelope(WireFixture.envelope())
 		await model.coordinator.refresh()
@@ -350,14 +402,14 @@ final class MenuBarViewModelTests: XCTestCase {
 
 	func testSchemaSignalOfflineAndAgedPrecedence() async {
 		let host = StubDesktopHost(behavior: .envelope(WireFixture.schemaSignal()))
-		let model = await makeModel(host: host, now: { Date(timeIntervalSince1970: 1_786_701_600) })
+		let model = await makeModel(host: host, snapshotStore: healthySnapshotStore(), now: { Date(timeIntervalSince1970: 1_786_701_600) })
 		await model.coordinator.refresh()
 		XCTAssertTrue(model.qualifiers.contains(.aged))
 		XCTAssertEqual(model.notices.first?.id, "schema")
 		XCTAssertNotNil(model.freshnessText)
 		host.behavior = .failure(HelperExecutionError.missingEmbeddedHelper)
 		await model.coordinator.refresh()
-		XCTAssertEqual(Array(model.notices.prefix(2).map(\.id)), ["schema", "refresh.failed"])
+		XCTAssertEqual(Array(model.notices.prefix(2).map(\.id)), ["refresh.failed", "schema"])
 		XCTAssertEqual(model.menuBarAccessibilityLabel, t(DesktopCopy.badgedOffline))
 	}
 
@@ -384,13 +436,13 @@ final class MenuBarViewModelTests: XCTestCase {
 		await Task.yield()
 		XCTAssertEqual(model.scanProgressStageText, t(DesktopCopy.scanImporting))
 		XCTAssertEqual(
-			model.scanProgressCountsText,
-			[
-				t(DesktopCopy.scanUsageProgress, Int64(3), Int64(8)),
-				t(DesktopCopy.scanSessionProgress, Int64(2), Int64(8)),
-				t(DesktopCopy.scanSkipped, Int64(1)),
-			].joined(separator: " · ")
+			model.scanProgressCounts?.map { "\($0.label) \($0.value)" },
+			[(DesktopCopy.panelUsage, 3), (DesktopCopy.panelSessions, 2)].map { key, done in
+				"\(t(key)) \(t(DesktopCopy.scanFileCounts, DesktopFormat.count(Int64(done)), DesktopFormat.count(8)))"
+			}
 		)
+		XCTAssertEqual(model.scanProgressNote, t(DesktopCopy.scanCommittedFilesSkipped, Int64(1)))
+		XCTAssertEqual(model.scanProgressFraction, 0.14 + 0.7 * 5 / 16, accuracy: 1e-9)
 		host.resume()
 		await refresh.value
 		XCTAssertFalse(model.isRefreshing)
@@ -418,7 +470,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertEqual(model.surface, .dataSurface)
 		XCTAssertTrue(model.qualifiers.contains(.failing))
 		XCTAssertEqual(model.errorCopy, t(DesktopCopy.refreshFailedShowingPrevious))
-		XCTAssertNotNil(model.hero)
+		XCTAssertNotEqual(model.hero.amount, PanelMoney.none)
 	}
 
 	func testErrorSurfaceWithoutAnyRetainedSnapshot() async {
@@ -429,10 +481,10 @@ final class MenuBarViewModelTests: XCTestCase {
 
 		XCTAssertEqual(model.surface, .errorSurface)
 		XCTAssertEqual(model.errorCopy, t(DesktopCopy.firstRefreshFailed))
-		XCTAssertTrue(model.notices.isEmpty, "an error surface has no snapshot to qualify")
-		XCTAssertTrue(model.showsScanProgressStatus)
+		XCTAssertEqual(model.notices.map(\.id), ["refresh.first"])
+		XCTAssertFalse(model.showsScanProgressStatus)
 		XCTAssertEqual(model.scanProgressStageText, t(DesktopCopy.scanFinished))
-		XCTAssertTrue(model.scanProgressCountsText?.contains(t(DesktopCopy.failing)) == true)
+		XCTAssertTrue(model.scanProgressCounts?.contains { $0.value == t(DesktopCopy.failing) } == true)
 	}
 
 	func testDegradedDataSurfaceShowsRetainedTerminalDomainOutcome() async {
@@ -444,9 +496,9 @@ final class MenuBarViewModelTests: XCTestCase {
 		await Task.yield()
 
 		XCTAssertEqual(model.surface, .dataSurface)
-		XCTAssertTrue(model.showsScanProgressStatus)
+		XCTAssertFalse(model.showsScanProgressStatus)
 		XCTAssertEqual(model.scanProgressStageText, t(DesktopCopy.scanFinished))
-		XCTAssertTrue(model.scanProgressCountsText?.contains(t(DesktopCopy.failing)) == true)
+		XCTAssertTrue(model.scanProgressCounts?.contains { $0.value == t(DesktopCopy.failing) } == true)
 	}
 
 	func testRefreshPresentationMatrixKeepsAgeAttemptAndPublicationIndependent() async throws {
@@ -530,24 +582,24 @@ final class MenuBarViewModelTests: XCTestCase {
 
 		model.selectedClient = "all"
 		model.selectedPeriod = "today"
-		let todayHero = model.hero?.amount
+		let todayHero = model.hero
 		let todayModels = model.breakdownPanel.models.first?.value
 		let todayTiers = model.attributionPanel.tiers.first?.value
-		let todayPricing = model.attributionPanel.pricingHeadline
+		let todayPricing = model.attributionPanel.models.first?.value
 
 		model.selectedPeriod = "30d"
-		XCTAssertNotEqual(model.hero?.amount, nil)
+		XCTAssertNotEqual(model.hero.tokens, todayHero.tokens)
 		XCTAssertNotEqual(model.breakdownPanel.models.first?.value, todayModels)
 		XCTAssertNotEqual(model.attributionPanel.tiers.first?.value, todayTiers)
-		XCTAssertNotEqual(model.attributionPanel.pricingHeadline, todayPricing)
-		XCTAssertNotNil(todayHero)
+		XCTAssertNotEqual(model.attributionPanel.models.first?.value, todayPricing)
+		XCTAssertNotEqual(todayHero.amount, PanelMoney.none)
 
 		model.selectedPeriod = "today"
 		model.selectedClient = "claude"
 		XCTAssertEqual(model.sessionStatistics?.client, "claude")
 		await model.synchronizeSessionScope()
-		XCTAssertEqual(model.sessionsPanel.scope.selectionLine?.contains("Claude"), true)
-		XCTAssertEqual(model.sessionsPanel.scope.stats.first?.value, DesktopFormat.count(0))
+		XCTAssertTrue(model.sessionsPanel.scope.selectionKey.contains("claude"))
+		XCTAssertTrue(model.sessionsPanel.scope.stats.isEmpty, "no session leaves nothing to count")
 	}
 
 	// The rhythm block is reused across selections but follows a new publication.
@@ -573,8 +625,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		model.selectedPeriod = "30d"
 
 		XCTAssertEqual(model.rhythmBlock, baseline)
-		XCTAssertEqual(model.rhythmBlock.scopeLine, t(DesktopCopy.rhythmScope))
-		XCTAssertTrue(model.rhythmBlock.figures.allSatisfy { $0.note?.isEmpty == false }, "all four Rhythm cards explain what their value means")
+		XCTAssertTrue(model.rhythmBlock.figures.allSatisfy { !$0.hint.isEmpty }, "all four Rhythm cards explain what their value means")
 		let rhythmCell = try? XCTUnwrap(model.rhythmBlock.cells.first)
 		XCTAssertFalse(rhythmCell?.accessibilityValue.contains("%") ?? true)
 		XCTAssertTrue(rhythmCell?.accessibilityValue.contains(t(DesktopCopy.settingsMenuBarValueTokens)) ?? false)
@@ -603,20 +654,18 @@ final class MenuBarViewModelTests: XCTestCase {
 
 		XCTAssertEqual(
 			model.notices.map(\.id),
-			["refresh.failed", "health", "warning.sessions_unavailable", "partial"]
+			["refresh.failed", "health", "warning.sessions_unavailable"]
 		)
 		XCTAssertTrue(model.notices.contains { $0.opensHealthDetail })
 	}
 
-	func testNoticeStripBoundsWarningsAtThreeAndOffersTheRest() async {
+	func testNoticeStripShowsUnreadableDomainsAndLeavesTheRestToHealth() async {
 		let codes = ["usage_unavailable", "sessions_unavailable", "health_unavailable", "state_close_failed"]
 		let model = await readyModel(envelope: WireFixture.envelope(warnings: codes, partial: true))
 
 		let warningNotices = model.notices.filter { $0.id.hasPrefix("warning.") }
-		XCTAssertEqual(warningNotices.count, 4)
-		XCTAssertEqual(warningNotices.last?.id, "warning.more")
-		XCTAssertEqual(warningNotices.last?.text, t(DesktopCopy.noticeMore, Int64(1)))
-		XCTAssertTrue(warningNotices.last?.opensHealthDetail ?? false)
+		XCTAssertEqual(warningNotices.map(\.id), ["warning.usage_unavailable", "warning.sessions_unavailable", "warning.health_unavailable"])
+		XCTAssertEqual(model.healthAttention, .warning)
 	}
 
 	func testClassifiedWarningKeepsUnclassifiedErrorVisible() async {
@@ -633,10 +682,10 @@ final class MenuBarViewModelTests: XCTestCase {
 		let model = await readyModel(envelope: WireFixture.envelope(health: health))
 		XCTAssertEqual(model.notices.map(\.id), ["health.recovery.0", "health"])
 		XCTAssertEqual(model.notices.map(\.severity), [.warning, .error])
-		XCTAssertEqual(model.notices.last?.text, t(DesktopCopy.healthNotice, Int64(2)))
+		XCTAssertEqual(model.notices.last?.text, t(DesktopCopy.healthFailedOne, t(DesktopCopy.healthCheckNameKeys["provider_configuration"]!)))
 	}
 
-	func testClassifiedErrorLeavesUnclassifiedWarningAtWarningSeverity() async {
+	func testClassifiedErrorLeavesAnUnclassifiedWarningToHealth() async {
 		let health: [String: Any] = [
 			"available": true, "status": "unhealthy", "healthy": false,
 			"problems": 2, "warnings": 1, "errors": 1,
@@ -648,15 +697,15 @@ final class MenuBarViewModelTests: XCTestCase {
 			],
 		]
 		let model = await readyModel(envelope: WireFixture.envelope(health: health))
-		XCTAssertEqual(model.notices.map(\.id), ["health.recovery.0", "health"])
-		XCTAssertEqual(model.notices.map(\.severity), [.error, .warning])
-		XCTAssertEqual(model.notices.last?.text, t(DesktopCopy.healthNotice, Int64(2)))
+		XCTAssertEqual(model.notices.map(\.id), ["health.recovery.0"])
+		XCTAssertEqual(model.notices.map(\.severity), [.error])
+		XCTAssertEqual(model.healthDetail.rows.filter { $0.severity == .warning }.count, 1)
 	}
 
-	func testSchemaErrorLeavesHookWarningAtWarningSeverity() async {
+	func testSchemaErrorCountsTheOtherRowsNotPassed() async {
 		let model = await readyModel(envelope: WireFixture.schemaSignal(refusals: true))
 		XCTAssertEqual(model.notices.map(\.id), ["schema", "health"])
-		XCTAssertEqual(model.notices.map(\.severity), [.error, .warning])
+		XCTAssertEqual(model.notices.map(\.severity), [.error, .error])
 		XCTAssertEqual(model.notices.last?.text, t(DesktopCopy.healthNotice, Int64(2)))
 	}
 
@@ -682,8 +731,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertTrue(tabs[.sessions]?.marked ?? false)
 		XCTAssertFalse(tabs[.usage]?.marked ?? true)
 		XCTAssertEqual(tabs[.attribution]?.accessibilityLabel, t(DesktopCopy.panelUnavailableMark, MenuBarPanel.attribution.title))
-		XCTAssertFalse(model.attributionPanel.qualityAvailable)
-		XCTAssertFalse(model.attributionPanel.pricingAvailable)
+		XCTAssertEqual(model.attributionPanel.state, .unavailable)
 
 		// The Sessions tab follows its scope view; the legacy all-session
 		// period family no longer feeds it, so its absence alone marks nothing.
@@ -704,12 +752,14 @@ final class MenuBarViewModelTests: XCTestCase {
 		]
 		let model = await readyModel(envelope: WireFixture.envelope(scopes: [scope]))
 
-		XCTAssertEqual(model.hero?.costIncomplete, t(DesktopCopy.costIncomplete, Int64(14)))
-		XCTAssertTrue(model.hero?.amount.hasPrefix("≈") ?? false)
+		XCTAssertEqual(model.hero.amount.status, .partial)
+		XCTAssertTrue(model.hero.amount.text.hasPrefix("≈$"))
+		XCTAssertFalse(model.hero.hint.isEmpty)
 
 		model.selectedPeriod = "7d"
-		XCTAssertNil(model.hero?.costIncomplete)
-		XCTAssertFalse(model.hero?.amount.hasPrefix("≈") ?? true)
+		XCTAssertEqual(model.hero.amount.status, .exact)
+		XCTAssertTrue(model.hero.amount.text.hasPrefix("$"))
+		XCTAssertTrue(model.hero.hint.isEmpty)
 
 		var attributionScope = WireFixture.scope(client: "all")
 		attributionScope["periods"] = [
@@ -717,8 +767,8 @@ final class MenuBarViewModelTests: XCTestCase {
 			"items": [WireFixture.period("today", tokens: 1440, pricingComplete: false, unpricedComponents: 0)],
 		]
 		let attributionModel = await readyModel(envelope: WireFixture.envelope(scopes: [attributionScope]))
-		XCTAssertEqual(attributionModel.hero?.costIncomplete, t(DesktopCopy.costIncompleteAttribution))
-		XCTAssertTrue(attributionModel.hero?.amount.hasPrefix("≈") ?? false)
+		XCTAssertEqual(attributionModel.hero.amount.status, .partial)
+		XCTAssertTrue(attributionModel.hero.amount.text.hasPrefix("≈$"))
 	}
 
 	func testEmptyPeriodStatesTheDayOnlyOnACurrentIssueFreeSurface() async {
@@ -738,9 +788,10 @@ final class MenuBarViewModelTests: XCTestCase {
 
 		model.selectedPeriod = "today"
 		let today = model.usagePanel.chips
-		XCTAssertEqual(today.map(\.id), ["priciest-hour", "events", "cache-hit"])
-		XCTAssertEqual(today.first?.value, DesktopFormat.hourWindow(15))
-		XCTAssertEqual(today.first?.note, "$0.48")
+		XCTAssertEqual(today.map(\.id), ["peak", "events", "cache-hit"])
+		XCTAssertEqual(today.first?.label, "\(t(DesktopCopy.chipPeak)) \(DesktopFormat.shortHourWindow(15))")
+		XCTAssertEqual(today.first?.value, "$0.48")
+		XCTAssertEqual(model.usagePanel.peakID, "hour.15")
 		XCTAssertEqual(model.usagePanel.buckets.count, 24)
 		XCTAssertEqual(model.usagePanel.buckets[15].events, 4)
 
@@ -759,10 +810,7 @@ final class MenuBarViewModelTests: XCTestCase {
 			XCTAssertTrue(model.usagePanel.buckets.dropFirst(throughHour + 1).allSatisfy { bucket in
 				!bucket.inWindow && bucket.tokens == 0 && bucket.events == 0 && bucket.magnitude == 0
 			})
-			XCTAssertEqual(
-				TrendChartInteraction.hourlyAxis(bucketIDs: model.usagePanel.buckets.map(\.id)),
-				TrendChartAxis(ticks: ["00", "06", "12", "18", "24"])
-			)
+			XCTAssertEqual(TrendChartInteraction.axis(buckets: model.usagePanel.buckets), ["00:00", "12:00", "24:00"])
 		}
 	}
 
@@ -778,8 +826,8 @@ final class MenuBarViewModelTests: XCTestCase {
 		let model = await readyModel(envelope: WireFixture.envelope(scopes: [scope]))
 
 		model.selectedPeriod = "today"
-		XCTAssertEqual(model.usagePanel.chips.first?.value, DesktopFormat.hourWindow(1))
-		XCTAssertEqual(model.usagePanel.chips.first?.note, "$5.00")
+		XCTAssertEqual(model.usagePanel.chips.first?.label, "\(t(DesktopCopy.chipPeak)) \(DesktopFormat.shortHourWindow(1))")
+		XCTAssertEqual(model.usagePanel.chips.first?.value, "$5.00")
 	}
 
 	func testLegacySnapshotWithoutHourlyDataKeepsTheDailyFallbackAndDoesNotInventAnHour() async {
@@ -790,7 +838,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		model.selectedPeriod = "today"
 		XCTAssertEqual(model.usagePanel.buckets.count, 1)
 		XCTAssertEqual(model.usagePanel.chips.first?.value, "—")
-		XCTAssertEqual(model.usagePanel.chips.first?.note, t(DesktopCopy.notCapturedYet))
+		XCTAssertEqual(model.usagePanel.chips.first?.label, t(DesktopCopy.chipPeak))
 	}
 
 	func testUnavailableHourlyFamilyUsesTheSameDailyFallbackForChartAndChip() async {
@@ -800,7 +848,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		model.selectedPeriod = "today"
 		XCTAssertEqual(model.usagePanel.buckets.count, 1)
 		XCTAssertEqual(model.usagePanel.chips.first?.value, "—")
-		XCTAssertEqual(model.usagePanel.chips.first?.note, t(DesktopCopy.notCapturedYet))
+		XCTAssertEqual(model.usagePanel.chips.first?.label, t(DesktopCopy.chipPeak))
 	}
 
 	func testSessionStatisticsComeFromTheScopeViewRatherThanItsRecentRows() async {
@@ -812,14 +860,14 @@ final class MenuBarViewModelTests: XCTestCase {
 
 		let scope = model.sessionsPanel.scope
 		XCTAssertEqual(scope.state, .ready)
-		XCTAssertEqual(scope.stats.map(\.id), ["sessions", "projects", "known-duration"])
-		XCTAssertEqual(scope.stats.map(\.value), [DesktopFormat.count(7), DesktopFormat.count(3), DesktopFormat.duration(5_400)])
-		XCTAssertEqual(scope.missingDurationNote, t(DesktopCopy.sessionScopeMissingDuration, Int64(2)))
-		XCTAssertEqual(scope.unknownLine, t(DesktopCopy.sessionScopeUnknownIncluded, Int64(4)))
+		XCTAssertEqual(scope.stats.map(\.id), ["sessions-count", "projects", "duration"])
+		XCTAssertEqual(scope.stats.map(\.value), [DesktopFormat.count(7), DesktopFormat.count(3), "≈" + DesktopFormat.span(seconds: 5_400)])
+		XCTAssertEqual(scope.stats.last?.hint, [t(DesktopCopy.sessionScopeMissingDuration, Int64(2))])
+		XCTAssertTrue(scope.scopeHint.contains(t(DesktopCopy.sessionScopeUnknownIncluded, Int64(4))))
 		XCTAssertEqual(scope.rows.count, 1, "recent rows stay a bounded list, never the count")
-		XCTAssertEqual(scope.rows[0].when, DesktopFormat.duration(18 * 60))
+		XCTAssertEqual(scope.rows[0].duration, DesktopFormat.span(seconds: 18 * 60))
 		// The legacy all-session figures never reach the session area.
-		XCTAssertFalse(scope.stats.contains { $0.value == DesktopFormat.duration(3_600) })
+		XCTAssertFalse(scope.stats.contains { $0.value.hasSuffix(DesktopFormat.span(seconds: 3_600)) })
 	}
 
 	func testKnownDurationIsADashOnlyWhenEveryDurationIsMissing() async {
@@ -828,9 +876,9 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertEqual(missing.sessionsPanel.scope.stats.last?.value, "—")
 		let empty = WireFixture.sessionScopeView(sessions: 0, projects: 0, knownDurationMS: 0, unknownCount: 0, recent: [])
 		let trustedZero = await readyModel(envelope: WireFixture.envelope(sessionScope: .custom(empty)))
-		XCTAssertNotEqual(trustedZero.sessionsPanel.scope.stats.last?.value, "—")
-		XCTAssertEqual(trustedZero.sessionsPanel.scope.notice, t(DesktopCopy.sessionScopeEmpty))
-		XCTAssertEqual(trustedZero.sessionsPanel.scope.emptyCopy, t(DesktopCopy.sessionScopeNoMatches))
+		XCTAssertTrue(trustedZero.sessionsPanel.scope.stats.isEmpty)
+		XCTAssertNil(trustedZero.sessionsPanel.scope.notice)
+		XCTAssertEqual(trustedZero.sessionsPanel.scope.emptyCopy, t(DesktopCopy.sessionScopeEmptyWork))
 	}
 
 	func testCapturedWorkSignalsUseTheSelectedScopeAndFixedOrders() async {
@@ -878,7 +926,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		captured.selectedClient = "claude"
 		captured.selectedPeriod = "today"
 		await captured.synchronizeSessionScope()
-		XCTAssertEqual(captured.sessionsPanel.scope.notice, t(DesktopCopy.sessionScopeEmpty))
+		XCTAssertEqual(captured.sessionsPanel.scope.emptyCopy, t(DesktopCopy.sessionScopeEmptyWork))
 		XCTAssertEqual(captured.sessionsPanel.workSignals.state, .captured)
 		XCTAssertTrue(captured.sessionsPanel.workSignals.uncapturedSections.isEmpty)
 		XCTAssertEqual(captured.sessionsPanel.workSignals.summaries.map(\.value), ["—", "—", "—"])
@@ -964,7 +1012,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertEqual(model.usagePanel.buckets.count, 24)
 		XCTAssertFalse(model.usagePanel.buckets[0].cost.isEmpty)
 		XCTAssertTrue(model.usagePanel.buckets[0].accessibilityValue.contains(model.usagePanel.buckets[0].cost))
-		XCTAssertTrue(model.usagePanel.buckets[15].accessibilityValue.contains(t(DesktopCopy.trendEvents, 4)))
+		XCTAssertTrue(model.usagePanel.buckets[15].accessibilityValue.contains(DesktopFormat.count(4)))
 
 		model.selectedPeriod = "7d"
 		XCTAssertEqual(model.usagePanel.buckets.count, 3, "the fixture supplies only three bounded daily records")
@@ -1026,10 +1074,10 @@ final class MenuBarViewModelTests: XCTestCase {
 		let model = await readyModel(envelope: WireFixture.envelope(sessionScope: .custom(view), sessionItems: [WireFixture.defaultSessionItem]))
 
 		let rows = model.sessionsPanel.scope.rows
-		XCTAssertEqual(rows.map(\.origin.sessionID), ["scoped-1"])
+		XCTAssertEqual(rows.map(\.session.sessionID), ["scoped-1"])
 		let presented = rows.flatMap { row in
-			[row.title, row.detail, row.classLabel, row.when, row.origin.subtitle, row.origin.effective, row.origin.automatic,
-			 row.origin.reason, row.origin.ruleVersion, row.origin.override, row.origin.overrideRevision, row.origin.command]
+			[row.title, row.detail, row.duration, row.age, row.session.title, row.session.subtitle, row.session.category,
+			 row.session.duration, row.session.lastActivity, row.session.command] + row.session.origin
 		}
 		for value in presented {
 			XCTAssertFalse(value.contains("session-secret-1"), value)
@@ -1070,7 +1118,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		let expectedSafety = try XCTUnwrap(DesktopCopy.healthPrerequisiteKeys["prereq_legacy_lock_removal"])
 		XCTAssertEqual(safety, t(expectedSafety))
 		XCTAssertNil(rows[3].recovery)
-		XCTAssertEqual(model.notices.filter(\.opensHealthDetail).count, 4)
+		XCTAssertEqual(model.notices.filter(\.opensHealthDetail).count, 3)
 		let original = model.healthDetail
 		model.copyHealthAction(rows[1])
 		XCTAssertEqual(NSPasteboard.general.string(forType: .string), "agentdeck extension scan")
@@ -1239,18 +1287,19 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertEqual(quiet.healthDetail.rows.count, 2)
 
 		let mixed = await readyModel(envelope: WireFixture.envelope(health: health([scan, conflict, database])))
-		XCTAssertEqual(mixed.notices.filter { $0.id.hasPrefix("health") }.map(\.text), [t(DesktopCopy.healthNotice, Int64(1))])
+		XCTAssertFalse(mixed.notices.contains { $0.id.hasPrefix("health") }, "a warning without a recovery stays in Health")
+		XCTAssertEqual(mixed.healthAttention, .warning)
 
 		XCTAssertEqual(mixed.healthDetail.rows.filter { $0.severity != nil }.map(\.name), [t(DesktopCopy.healthCheckNameKeys["database"] ?? "")])
 
-		// Another owner of the state lock, or an unclear scan lock, still shows.
+		// A running state operation ends by itself; an unclear scan lock shows.
 		let state: [String: Any] = ["name": "state_lock", "status": "warning", "code": "lock_live", "resource": "state", "reason": "lock_live"]
 		let legacy: [String: Any] = ["name": "scan_lock", "status": "warning", "code": "lock_legacy", "resource": "scan", "reason": "lock_legacy"]
 		let shown = await readyModel(envelope: WireFixture.envelope(health: health([state, legacy])))
-		XCTAssertEqual(shown.notices.filter { $0.id.hasPrefix("health.recovery") }.count, 2)
+		XCTAssertEqual(shown.notices.filter { $0.id.hasPrefix("health.recovery") }.map(\.text), [t(DesktopCopy.healthNoticeLegacyScan)])
 	}
 
-	func testTheHealthNoticeCountsTheRowsShownAsNotPassed() async {
+	func testTheHealthNoticeNamesTheFailedChecks() async {
 		let checks: [[String: Any]] = [
 			["name": "installation", "status": "ok"],
 			["name": "database", "status": "warning"],
@@ -1264,7 +1313,12 @@ final class MenuBarViewModelTests: XCTestCase {
 		let rows = model.healthDetail.rows
 		XCTAssertEqual(rows.map { $0.severity != nil }, [true, true, true, false, false])
 		XCTAssertEqual(rows.map(\.name), ["database", "extensions", "prices", "installation", "launchservices"].map { t(DesktopCopy.healthCheckNameKeys[$0] ?? DesktopCopy.healthExtensions) })
-		XCTAssertEqual(model.notices.last { $0.id == "health" }?.text, t(DesktopCopy.healthNotice, Int64(3)))
+		XCTAssertEqual(model.notices.last { $0.id == "health" }?.text, t(DesktopCopy.healthFailedOne, t(DesktopCopy.healthCheckNameKeys["prices"]!)))
+		let more: [String: Any] = ["available": true, "status": "error", "healthy": false, "problems": 2, "warnings": 0, "errors": 2,
+			"checks": [["name": "prices", "status": "error"], ["name": "database", "status": "error"]]]
+		let two = await readyModel(envelope: WireFixture.envelope(health: more))
+		XCTAssertEqual(two.notices.last { $0.id == "health" }?.text,
+			t(DesktopCopy.healthFailedMany, t(DesktopCopy.healthCheckNameKeys["prices"]!), Int64(2), Int64(1)))
 
 		let passed = checks.filter { $0["status"] as? String == "ok" }
 		let mismatched: [String: Any] = ["available": true, "status": "degraded", "healthy": false, "problems": 1, "warnings": 1, "errors": 0, "checks": passed]
@@ -1426,8 +1480,8 @@ final class MenuBarViewModelTests: XCTestCase {
 		model.selectedPeriod = "today"
 		let todayAll = model.breakdownPanel.models
 		XCTAssertEqual(todayAll.map(\.label), ["gpt-6-luna · Codex", "gpt-6-luna · Claude"])
-		XCTAssertEqual(todayAll.map(\.modelName), ["gpt-6-luna", "gpt-6-luna"])
-		XCTAssertEqual(todayAll.map(\.clientLabel), ["Codex", "Claude"])
+		XCTAssertEqual(todayAll.map(\.name), ["gpt-6-luna", "gpt-6-luna"])
+		XCTAssertEqual(todayAll.map(\.client), ["Codex", "Claude"])
 		XCTAssertEqual(todayAll.map(\.value), [DesktopFormat.tokens(600), DesktopFormat.tokens(400)])
 		XCTAssertEqual(todayAll.map(\.shareText), [DesktopFormat.percent("60.00"), DesktopFormat.percent("40.00")])
 		XCTAssertEqual(Set(todayAll.map(\.id)).count, 2)
@@ -1444,7 +1498,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		model.selectedClient = "codex"
 		let todayCodex = model.breakdownPanel.models
 		XCTAssertEqual(todayCodex.map(\.label), ["gpt-6-luna"])
-		XCTAssertEqual(todayCodex.map(\.clientLabel), [nil])
+		XCTAssertEqual(todayCodex.map(\.client), [nil])
 		XCTAssertEqual(todayCodex.map(\.value), [DesktopFormat.tokens(600)])
 		XCTAssertEqual(todayCodex.map(\.shareText), [DesktopFormat.percent("100.00")])
 
@@ -1520,9 +1574,9 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertEqual(mix.map(\.id), ["input", "output", "cache-read", "cache-write"], file: file, line: line)
 		XCTAssertEqual(mix.map(\.value), expected.map { DesktopFormat.tokens($0) }, file: file, line: line)
 		XCTAssertEqual(expected.reduce(0, +), total, file: file, line: line)
-		XCTAssertEqual(mix.map(\.share).reduce(0, +), 1, accuracy: 1e-9, file: file, line: line)
+		XCTAssertEqual(mix.compactMap(\.share).reduce(0, +), 1, accuracy: 1e-9, file: file, line: line)
 		for (row, value) in zip(mix, expected) {
-			XCTAssertEqual(row.share, Double(value) / Double(max(1, total)), accuracy: 1e-9, file: file, line: line)
+			XCTAssertEqual(row.share ?? -1, Double(value) / Double(max(1, total)), accuracy: 1e-9, file: file, line: line)
 		}
 	}
 
@@ -1634,7 +1688,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		// A cache read larger than input is clamped to the input it can overlap.
 		let odd = MixParts(input: 50, output: 10, cacheRead: 80, cacheWrite: 0)
 		let oddModel = await mixModel([mixScope("all", odd, tokens: 60), mixScope("codex", odd, tokens: 60)], client: "all")
-		XCTAssertTrue(oddModel.breakdownPanel.tokenMix.allSatisfy { $0.share >= 0 })
+		XCTAssertTrue(oddModel.breakdownPanel.tokenMix.allSatisfy { ($0.share ?? -1) >= 0 })
 		XCTAssertEqual(oddModel.breakdownPanel.tokenMix.first?.value, DesktopFormat.tokens(0))
 		// Anomalous read + write above input: input floors at zero on both paths
 		// and the slices are shown as published rather than forced onto the total.

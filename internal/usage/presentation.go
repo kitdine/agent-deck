@@ -54,6 +54,7 @@ type PresentationTotals struct {
 	OutputTokens         int64   `json:"output_tokens"`
 	CachedReadTokens     int64   `json:"cached_read_tokens"`
 	CacheWriteTokens     int64   `json:"cache_write_tokens"`
+	CacheWrite1hTokens   int64   `json:"cache_write_1h_tokens,omitempty"`
 	Events               int64   `json:"events"`
 	Sessions             int64   `json:"sessions"`
 	CatalogBaseCost      *string `json:"catalog_base_cost"`
@@ -539,7 +540,7 @@ func presentationTotals(value *statsAccumulator) PresentationTotals {
 	}
 	return PresentationTotals{
 		Tokens: value.tokens, InputTokens: value.input, OutputTokens: value.output,
-		CachedReadTokens: value.cachedRead, CacheWriteTokens: value.cacheWrite,
+		CachedReadTokens: value.cachedRead, CacheWriteTokens: value.cacheWrite, CacheWrite1hTokens: value.cacheWrite1h,
 		Events: value.events, Sessions: int64(len(value.sessions)),
 		CatalogBaseCost: catalogBaseCost, ProviderCost: providerCost,
 		KnownCatalogBaseCost: knownCatalogBaseCost, KnownProviderCost: knownProviderCost,

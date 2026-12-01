@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { CheckCircle, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
+import { Hint } from "./Hint.jsx";
 
 // Design-only synthetic data. No real engine, telemetry, cache or native timings.
 export const SERVING_STATES = ["memory", "disk", "rebuilding", "partial", "mixed", "first", "failed", "midnight", "invalid"];
@@ -55,9 +56,17 @@ export function ServingStageControls({ serving, lang }) {
   </section>;
 }
 
-export function ServingStatus({ serving, lang, period = "today" }) {
+export function ServingStatus({ serving, lang, period = "today", quiet = false }) {
   const t = copy[lang];
   const failed = ["failed", "invalid"].includes(serving.phase);
+  if (quiet && !failed) {
+    const lines = [...t[serving.phase]];
+    if (serving.phase === "midnight" && period !== "today") lines.push(lang === "zh" ? "此时段显示已保存数据，保持原范围" : "This period shows saved data with its original range");
+    return <section className="scan-line" data-serving-status data-phase={serving.phase} data-publication={serving.publication}>
+      <span className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">{lines.join(" · ")}</span>
+      {serving.active && <Hint id="serving" lines={lines} titled className="scan-line-track"><i className="is-indeterminate" /></Hint>}
+    </section>;
+  }
   const Icon = failed ? WarningCircle : serving.active ? SpinnerGap : CheckCircle;
   return <section className={`serving-status${failed ? " serving-error" : ""}`} data-serving-status data-phase={serving.phase} data-publication={serving.publication}>
     <div role="status" aria-live="polite" aria-atomic="true"><Icon size={16} aria-hidden="true" /><strong>{t[serving.phase][0]}</strong></div>

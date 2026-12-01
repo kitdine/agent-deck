@@ -24,11 +24,20 @@ enum MenuBarPanel: String, CaseIterable, Identifiable, Sendable {
 
 	var symbol: String {
 		switch self {
-		case .quota: "gauge.with.dots.needle.67percent"
-		case .usage: "chart.line.uptrend.xyaxis"
+		case .quota: "gauge.open.with.lines.needle.33percent"
+		case .usage: "chart.bar"
 		case .breakdown: "chart.pie"
 		case .attribution: "checkmark.shield"
 		case .sessions: "chevron.left.forwardslash.chevron.right"
+		}
+	}
+
+	var selectedSymbol: String {
+		switch self {
+		case .usage: "chart.bar.fill"
+		case .breakdown: "chart.pie.fill"
+		case .attribution: "checkmark.shield.fill"
+		case .quota, .sessions: symbol
 		}
 	}
 }
@@ -69,24 +78,27 @@ struct PanelTab: Identifiable, Equatable, Sendable {
 	let id: MenuBarPanel
 	let title: String
 	let symbol: String
+	let selectedSymbol: String
 	let marked: Bool
 	let accessibilityLabel: String
 }
 
 struct MenuBarHero: Equatable, Sendable {
 	let scopeLine: String
-	let amount: String
+	let amount: PanelMoney
+	/// What the amount leaves out; empty when it is complete.
+	let hint: [String]
 	let tokens: String
-	let counts: String
-	let costIncomplete: String?
-	var pricingLabel: String? = nil
+	/// Counts in reading order, or the one reason there are none.
+	let counts: [String]
 }
 
 struct StatChip: Identifiable, Equatable, Sendable {
 	let id: String
 	let label: String
 	let value: String
-	let note: String?
+	var hint: [String] = []
+	var accented = false
 }
 
 struct TrendBucket: Identifiable, Equatable, Sendable {
@@ -100,51 +112,67 @@ struct TrendBucket: Identifiable, Equatable, Sendable {
 	let accessibilityValue: String
 }
 
-struct ShareRow: Identifiable, Equatable, Sendable {
+enum PanelTone: Equatable, Sendable {
+	case series(Int)
+	case good
+	case info
+	case warning
+}
+
+/// One row of a card; `share` is nil when there is nothing to compare.
+struct PanelRowModel: Identifiable, Equatable, Sendable {
+	struct Segment: Equatable, Sendable {
+		let tone: PanelTone
+		let share: Double
+	}
+
 	let id: String
-	let label: String
-	var modelName: String? = nil
-	var clientLabel: String? = nil
+	let name: String
+	var client: String? = nil
+	let tone: PanelTone
 	let value: String
-	let share: Double
-	let shareText: String
-	var estimate: String? = nil
+	let share: Double?
+	var segments: [Segment]? = nil
+	var hint: [String] = []
+
+	var label: String { [name, client].compactMap { $0 }.joined(separator: " · ") }
+	var shareText: String { DesktopFormat.share(share) }
 }
 
 struct UsagePanelModel: Equatable, Sendable {
 	let available: Bool
-	let windowLabel: String
 	let buckets: [TrendBucket]
 	let chips: [StatChip]
 	let emptyCopy: String?
-	var usesRequestPricing = false
 	var peakID: String? = nil
 }
 
-struct BreakdownPanelModel: Equatable, Sendable {
-	let available: Bool
-	let models: [ShareRow]
-	let modelsEmptyCopy: String?
-	let tokenMix: [ShareRow]
-	let clientRows: [ShareRow]
-	var tierRows: [ShareRow] = []
+enum PanelContentState: Equatable, Sendable {
+	case ready
+	case empty
+	case unavailable
 }
 
-struct ProviderQualityGroup: Identifiable, Equatable, Sendable {
-	let id: String
-	let title: String
-	let tiers: [ShareRow]
+struct BreakdownPanelModel: Equatable, Sendable {
+	let state: PanelContentState
+	var models: [PanelRowModel] = []
+	var tokenMix: [PanelRowModel] = []
+	var clientRows: [PanelRowModel] = []
 }
 
 struct AttributionPanelModel: Equatable, Sendable {
-	let qualityAvailable: Bool
-	let tiers: [ShareRow]
-	let providerGroups: [ProviderQualityGroup]
-	let pricingAvailable: Bool
-	let pricingHeadline: String
-	let pricingCoverage: Double
-	let unpricedIdentifiers: [String]
-	var diagnostics: [String] = []
+	let state: PanelContentState
+	var tiers: [PanelRowModel] = []
+	var providers: [PanelRowModel] = []
+	var models: [PanelRowModel] = []
+	var executionTiers: [PanelRowModel] = []
+	/// nil when the period has no coverage figure.
+	var coverage: Double? = nil
+	var unpricedModels: [String] = []
+
+	/// Nothing has an amount: there is no share to draw a bar or a column of.
+	var modelsShared: Bool { models.contains { $0.share != nil } }
+	var providersShared: Bool { providers.contains { $0.share != nil } }
 }
 
 enum WorkSignalSection: String, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
@@ -207,13 +235,14 @@ struct WorkSignalPanelModel: Equatable, Sendable {
 	let topFileText: String
 	let toolingRows: [WorkSignalToolRow]
 	let topMCPText: String
+
+	var hasData: Bool { summaries.contains { $0.value != nil && $0.value != "—" } }
 }
 
 /// The Sessions tab. Every figure in it comes from one session-scope view;
 /// the legacy all-session `sessions` section never feeds it, so an absent
 /// view is shown as legacy rather than as Work.
 struct SessionsPanelModel: Equatable, Sendable {
-	let available: Bool
 	let scope: SessionScopePanelModel
 
 	var workSignals: WorkSignalPanelModel { scope.workSignals }
@@ -223,7 +252,8 @@ struct RhythmCell: Identifiable, Equatable, Sendable {
 	let id: String
 	let weekday: Int
 	let hour: Int
-	let intensity: Int
+	/// 0 for nothing, then five steps of the busiest cell.
+	let level: Int
 	let tokens: Int64
 	let cost: String
 	let accessibilityLabel: String
@@ -232,10 +262,10 @@ struct RhythmCell: Identifiable, Equatable, Sendable {
 
 struct RhythmBlockModel: Equatable, Sendable {
 	let available: Bool
-	let scopeLine: String
-	let figures: [StatChip]
-	let cells: [RhythmCell]
-	let calendar: [TrendBucket]
+	var figures: [StatChip] = []
+	var cells: [RhythmCell] = []
+	var calendar: [TrendBucket] = []
+	var totals: [StatChip] = []
 }
 
 struct SwitchTargetChoice: Identifiable, Equatable, Sendable {
@@ -310,6 +340,8 @@ struct HealthCheckRow: Identifiable, Equatable, Sendable {
 struct HealthDetailModel: Equatable, Sendable {
 	/// Checks that did not pass first, then the rest; both in doctor order.
 	let rows: [HealthCheckRow]
+	/// Conditions of the snapshot itself that ask nothing of the user.
+	let notes: [String]
 	let source: String
 }
 
@@ -437,6 +469,8 @@ final class MenuBarViewModel {
 		self.now = now
 	}
 
+	var currentDate: Date { now() }
+
 	/// Date changes invalidate Observation even when no new publication arrives.
 	func invalidateDate() {
 		dateRevision &+= 1
@@ -500,7 +534,7 @@ final class MenuBarViewModel {
 		case .idle: "arrow.clockwise"
 		case .running: "hourglass"
 		case .succeeded: "checkmark"
-		case .failed: "exclamationmark.triangle"
+		case .failed: "exclamationmark.circle.fill"
 		}
 	}
 
@@ -516,15 +550,15 @@ final class MenuBarViewModel {
 		}
 	}
 
+	/// A refresh over data already on screen is only a line under the title bar.
 	var showsScanProgressStatus: Bool {
 		guard coordinator.scanProgress != nil else { return false }
-		switch coordinator.state {
-		case .refreshing, .degraded:
-			return true
-		default:
-			return false
-		}
+		if case .refreshing = coordinator.state { return true }
+		return false
 	}
+
+	/// Nothing is drawn before the helper has reported anything.
+	var showsScanLine: Bool { showsScanProgressStatus && (coordinator.scanProgress?.sequence ?? 0) > 0 }
 
 	var scanProgressStageText: String? {
 		guard let progress = coordinator.scanProgress else { return nil }
@@ -537,39 +571,63 @@ final class MenuBarViewModel {
 		}
 	}
 
-	var scanProgressCountsText: String? {
+	struct ScanCount: Equatable {
+		let label: String
+		let value: String
+	}
+
+	/// Usage and session files, or nil while their number is not known yet.
+	var scanProgressCounts: [ScanCount]? {
 		guard let progress = coordinator.scanProgress else { return nil }
-		var parts = [String]()
-		if (progress.usage.total ?? 0) > 0 || progress.usage.state == "failed" {
-			var value = t(DesktopCopy.scanUsageProgress, Int64(progress.usage.committed), Int64(progress.usage.total ?? 0))
-			if progress.usage.state == "failed" {
-				value += " · " + t(DesktopCopy.failing)
-			}
-			parts.append(value)
+		func value(_ domain: DesktopScanDomainProgress) -> String? {
+			if domain.state == "failed" { return t(DesktopCopy.failing) }
+			if domain.state == "completed" { return t(DesktopCopy.scanComplete) }
+			guard let total = domain.total, total > 0 else { return nil }
+			return t(DesktopCopy.scanFileCounts, DesktopFormat.count(Int64(domain.committed)), DesktopFormat.count(Int64(total)))
 		}
-		if (progress.session.total ?? 0) > 0 || progress.session.state == "failed" {
-			var value = t(DesktopCopy.scanSessionProgress, Int64(progress.session.committed), Int64(progress.session.total ?? 0))
-			if progress.session.state == "failed" {
-				value += " · " + t(DesktopCopy.failing)
-			}
-			parts.append(value)
+		let counts = [(DesktopCopy.panelUsage, progress.usage), (DesktopCopy.panelSessions, progress.session)].compactMap { key, domain in
+			value(domain).map { ScanCount(label: t(key), value: $0) }
 		}
-		if progress.session.skipped > 0 {
-			parts.append(t(DesktopCopy.scanSkipped, Int64(progress.session.skipped)))
+		return counts.isEmpty ? nil : counts
+	}
+
+	var scanProgressNote: String? {
+		guard let progress = coordinator.scanProgress, scanProgressCounts != nil, progress.usage.state != "completed" else { return nil }
+		let skipped = progress.usage.skipped + progress.session.skipped
+		return skipped > 0 ? t(DesktopCopy.scanCommittedFilesSkipped, Int64(skipped)) : t(DesktopCopy.scanCommittedFiles)
+	}
+
+	var scanProgressHint: [String] {
+		let counts = scanProgressCounts.map { $0.map { "\($0.label) \($0.value)" }.joined(separator: " · ") }
+		return [scanProgressStageText, counts].compactMap { $0 }
+	}
+
+	/// The length of the line: the fixed ends of the stages, and the committed
+	/// part of the files between them.
+	var scanProgressFraction: Double {
+		guard let progress = coordinator.scanProgress else { return 0 }
+		switch progress.stage {
+		case .waiting: return 0.06
+		case .checking: return 0.14
+		case .importing:
+			let domains = [progress.usage, progress.session]
+			let total = domains.reduce(0) { $0 + ($1.total ?? 0) }
+			let committed = domains.reduce(0) { $0 + min($1.committed, $1.total ?? 0) }
+			return 0.14 + 0.7 * (total > 0 ? Double(committed) / Double(total) : 0)
+		case .statistics: return 0.92
+		case .completed: return 1
 		}
-		return parts.isEmpty ? nil : parts.joined(separator: " · ")
 	}
 
 	var snapshot: DesktopSnapshotV1? { presentation.snapshot?.data }
 
-	/// `aged` replaces `stale`'s wording rather than adding a second freshness
-	/// statement, and the relative time is the snapshot's own `generated_at`.
+	/// Normally only the age of the snapshot's own `generated_at`; past six
+	/// hours it spells out that this is the last one.
 	var freshnessText: String? {
-		guard let generatedAt = presentation.snapshot?.data.generatedAt else { return nil }
-		let relative = DesktopFormat.relative(generatedAt, now: now())
-		return qualifiers.contains(.aged)
-			? t(DesktopCopy.freshnessLastUpdated, relative)
-			: t(DesktopCopy.freshnessUpdated, relative)
+		guard !usageUnreadable, let generatedAt = presentation.snapshot?.data.generatedAt else { return nil }
+		return DesktopFormat.timestamp(generatedAt).map { now().timeIntervalSince($0) > 6 * 3600 } == true
+			? t(DesktopCopy.freshnessLastUpdated, DesktopFormat.ago(generatedAt, now: now()))
+			: DesktopFormat.age(generatedAt, now: now())
 	}
 
 	/// The same words the user reads, in the fixed qualifier order, so an
@@ -605,75 +663,83 @@ final class MenuBarViewModel {
 	}
 
 	var hasSchemaSignal: Bool { snapshot?.health.checks.contains { $0.code == "schema_ahead" } ?? false }
+	/// No usage at all: nothing on the panels that read it can be shown.
+	var usageUnreadable: Bool { !hasSchemaSignal && snapshot?.usage.presentation.available == false }
 	var sectionUnavailableText: String { t(hasSchemaSignal ? DesktopCopy.schemaSignalSectionUnavailable : DesktopCopy.sectionUnavailable) }
 	var switchingUnavailableText: String { t(hasSchemaSignal ? DesktopCopy.schemaSignalSwitchUnavailable : DesktopCopy.switchingUnavailable) }
 
 	// MARK: Notice strip
 
+	/// Only what needs the user: a condition that failed, or one that has a
+	/// recovery. The rest is behind the health button, which carries a dot.
 	var notices: [MenuBarNotice] {
-		guard let envelope = presentation.snapshot else { return [] }
-		var result = [MenuBarNotice]()
-		if hasSchemaSignal {
-			result.append(MenuBarNotice(id: "schema", text: t(DesktopCopy.schemaSignalNotice), severity: .error, opensHealthDetail: true))
+		guard let envelope = presentation.snapshot else {
+			guard surface == .errorSurface else { return [] }
+			return [MenuBarNotice(id: "refresh.first", text: errorCopy, severity: .error, opensHealthDetail: false)]
 		}
+		var result = [MenuBarNotice]()
 		if case .failed = coordinator.fullAttempt {
-			result.append(MenuBarNotice(
-				id: "refresh.failed",
-				text: t(DesktopCopy.refreshFailedShowingPrevious),
-				severity: .error,
-				opensHealthDetail: false
-			))
+			result.append(MenuBarNotice(id: "refresh.failed", text: t(DesktopCopy.refreshFailedShowingPrevious),
+				severity: .error, opensHealthDetail: false))
 		} else {
 			switch coordinator.widgetPublication {
 			case .failedBeforeCommit, .indeterminateAfterCommit:
-				result.append(MenuBarNotice(
-					id: "widget.publication",
-					text: t(DesktopCopy.widgetPublicationFailed),
-					severity: .warning,
-					opensHealthDetail: false
-				))
+				result.append(MenuBarNotice(id: "widget.publication", text: t(DesktopCopy.widgetPublicationFailed),
+					severity: .warning, opensHealthDetail: false))
 			default:
 				break
 			}
 		}
+		if hasSchemaSignal {
+			result.append(MenuBarNotice(id: "schema", text: t(DesktopCopy.schemaSignalNotice), severity: .error, opensHealthDetail: true))
+		}
+		if usageUnreadable {
+			result.append(MenuBarNotice(id: "usage", text: t(DesktopCopy.failing), severity: .error, opensHealthDetail: false))
+		}
 		let health = envelope.data.health
-		let failingChecks = health.checks.filter { healthSeverity($0) != nil }
-		let recoveryChecks = failingChecks.filter { healthReasonCopy($0.reason) != nil }
-		let remainingChecks = failingChecks.filter { healthReasonCopy($0.reason) == nil && $0.code != "schema_ahead" }
 		if health.available {
-			for (index, check) in recoveryChecks.enumerated() {
-				result.append(MenuBarNotice(id: "health.recovery.\(index)", text: healthNoticeCopy(check), severity: healthSeverity(check) ?? .warning, opensHealthDetail: true))
+			let failing = health.checks.filter { healthSeverity($0) != nil }
+			for (index, check) in failing.filter({ healthReasonCopy($0.reason) != nil && $0.reason != "lock_live" }).enumerated() {
+				result.append(MenuBarNotice(id: "health.recovery.\(index)", text: healthNoticeCopy(check),
+					severity: healthSeverity(check) ?? .warning, opensHealthDetail: true))
+			}
+			if hasSchemaSignal {
+				if failing.count > 1 {
+					// The number of rows Health shows as not passed, so the two agree.
+					result.append(MenuBarNotice(id: "health", text: t(DesktopCopy.healthNotice, Int64(failing.count)),
+						severity: .error, opensHealthDetail: true))
+				}
+			} else {
+				let failed = failing.filter { healthSeverity($0) == .error && healthReasonCopy($0.reason) == nil }
+				if let first = failed.first {
+					let name = healthName(first)
+					let text = failed.count == 1 ? t(DesktopCopy.healthFailedOne, name)
+						: t(DesktopCopy.healthFailedMany, name, Int64(failed.count), Int64(failed.count - 1))
+					result.append(MenuBarNotice(id: "health", text: text, severity: .error, opensHealthDetail: true))
+				}
 			}
 		}
-		if health.available, !remainingChecks.isEmpty {
-			result.append(
-				MenuBarNotice(
-					id: "health",
-					// The number of rows Health shows as not passed, so the two agree.
-					text: t(DesktopCopy.healthNotice, Int64(failingChecks.count)),
-					severity: remainingChecks.contains { healthSeverity($0) == .error } ? .error : .warning,
-					opensHealthDetail: true
-				)
-			)
-		}
-		let warnings = envelope.warnings.filter { !hasSchemaSignal || !["provider_unavailable", "usage_unavailable"].contains($0) }
-		for code in warnings.prefix(3) {
+		for code in envelope.warnings where Self.readFailures.contains(code) {
+			if hasSchemaSignal, ["provider_unavailable", "usage_unavailable"].contains(code) { continue }
+			if usageUnreadable, code == "usage_unavailable" { continue }
 			result.append(MenuBarNotice(id: "warning.\(code)", text: warningCopy(code), severity: .warning, opensHealthDetail: false))
 		}
-		if warnings.count > 3 {
-			result.append(
-				MenuBarNotice(
-					id: "warning.more",
-					text: t(DesktopCopy.noticeMore, Int64(warnings.count - 3)),
-					severity: .warning,
-					opensHealthDetail: true
-				)
-			)
-		}
-		if qualifiers.contains(.partial), !hasSchemaSignal {
-			result.append(MenuBarNotice(id: "partial", text: t(DesktopCopy.partial), severity: .warning, opensHealthDetail: false))
-		}
 		return result
+	}
+
+	private static let readFailures: Set = [
+		"provider_unavailable", "provider_candidates_unavailable", "usage_unavailable", "sessions_unavailable", "health_unavailable",
+	]
+
+	private var healthNotes: [String] {
+		(presentation.snapshot?.warnings ?? []).filter { !Self.readFailures.contains($0) }.map(warningCopy)
+	}
+
+	/// The dot on the health button.
+	var healthAttention: NoticeSeverity? {
+		let severities = (snapshot?.health.checks ?? []).compactMap(healthSeverity)
+		if severities.contains(.error) { return .error }
+		return severities.isEmpty && healthNotes.isEmpty ? nil : .warning
 	}
 
 	/// An unrecognized code is shown verbatim rather than dropped.
@@ -696,34 +762,16 @@ final class MenuBarViewModel {
 	// MARK: Filters
 
 	var clientTabs: [FilterOption] {
-		guard let snapshot else { return [] }
-		let subtotals = snapshot.usage.presentation.clientSubtotals
-		return snapshot.usage.presentation.scopes.map { scope in
-			let subtotal = isPeriodAvailable(selectedPeriod) && subtotals.available
-				? subtotals.items.first(where: { $0.period == selectedPeriod && $0.client == scope.client })?.value
-				: nil
-			let totals = isPeriodAvailable(selectedPeriod)
-				? scope.periods.items.first(where: { $0.period == selectedPeriod })?.totals : nil
-			let value: String
-			if let projection = snapshot.pricing, projection.version == 1, isPeriodAvailable(selectedPeriod) {
-				value = pricingText(projection.scope(scope.client)?.period(selectedPeriod)?.pricing)
-			} else {
-				value = subtotal.map(costText) ?? totals.map(costText) ?? "—"
-			}
-			return FilterOption(
-				id: scope.client,
-				label: clientLabel(scope.client),
-				value: value
-			)
+		let clients = snapshot?.usage.presentation.scopes.map(\.client) ?? []
+		return (clients.isEmpty ? ["all", "codex", "claude"] : clients).map { client in
+			FilterOption(id: client, label: clientLabel(client), value: money(client: client, period: selectedPeriod).text(compact: true))
 		}
 	}
 
 	var periodOptions: [FilterOption] {
-		if coordinator.servingHeader != nil {
-			return ["today", "7d", "30d"].map { FilterOption(id: $0, label: periodLabel($0), value: nil) }
-		}
-		guard let scope = activeScope else { return [] }
-		return scope.periods.items.map { FilterOption(id: $0.period, label: periodLabel($0.period), value: nil) }
+		let periods = activeScope?.periods.items.map(\.period) ?? []
+		return (coordinator.servingHeader != nil || periods.isEmpty ? ["today", "7d", "30d"] : periods)
+			.map { FilterOption(id: $0, label: periodLabel($0), value: nil) }
 	}
 
 	var panelTabs: [PanelTab] {
@@ -735,6 +783,7 @@ final class MenuBarViewModel {
 				id: panel,
 				title: panel.title,
 				symbol: panel.symbol,
+				selectedSymbol: panel.selectedSymbol,
 				marked: marked,
 				accessibilityLabel: marked ? t(DesktopCopy.panelUnavailableMark, panel.title) : panel.title
 			)
@@ -747,8 +796,11 @@ final class MenuBarViewModel {
 
 	private func panelHasUnavailableData(_ panel: MenuBarPanel) -> Bool {
 		guard let snapshot else { return false }
+		if hasSchemaSignal { return true }
 		if panel == .quota { return !snapshot.subscription.available }
-		guard isPeriodAvailable(selectedPeriod), let scope = activeScope else { return true }
+		if panel == .sessions { return !sessionScopePanelIsReady }
+		if usageUnreadable { return false }
+		guard let (scope, _) = selectedUsage else { return true }
 		switch panel {
 		case .quota: return !snapshot.subscription.available
 		case .usage:
@@ -756,7 +808,7 @@ final class MenuBarViewModel {
 		case .breakdown:
 			return !scope.periods.available || !snapshot.usage.presentation.clientSubtotals.available
 		case .attribution:
-			return !scope.quality.available || !scope.pricing.available
+			return !scope.quality.available
 		case .sessions:
 			return !sessionScopePanelIsReady
 		}
@@ -768,10 +820,7 @@ final class MenuBarViewModel {
 
 	var activeScope: DesktopUsageScopeV1? {
 		guard let snapshot else { return nil }
-		let scopes = snapshot.usage.presentation.scopes
-		return scopes.first(where: { $0.client == selectedClient })
-			?? scopes.first(where: { $0.client == "all" })
-			?? scopes.first
+		return snapshot.usage.presentation.scopes.first { $0.client == selectedClient }
 	}
 
 	func isPeriodAvailable(_ period: String) -> Bool {
@@ -782,306 +831,326 @@ final class MenuBarViewModel {
 		return header.matchesCurrentDay(now: now())
 	}
 
-	var activePeriod: DesktopUsagePeriodV1? {
-		guard isPeriodAvailable(selectedPeriod) else { return nil }
-		return activeScope?.periods.items.first(where: { $0.period == selectedPeriod })
+	private func usage(client: String, period: String) -> (DesktopUsageScopeV1, DesktopUsagePeriodV1)? {
+		guard isPeriodAvailable(period), let presentation = snapshot?.usage.presentation, presentation.available,
+			let scope = presentation.scopes.first(where: { $0.client == client }), scope.periods.available,
+			let selected = scope.periods.items.first(where: { $0.period == period })
+		else { return nil }
+		return (scope, selected)
 	}
+
+	private var selectedUsage: (DesktopUsageScopeV1, DesktopUsagePeriodV1)? {
+		usage(client: selectedClient, period: selectedPeriod)
+	}
+
+	var activePeriod: DesktopUsagePeriodV1? { selectedUsage?.1 }
 
 	private var requestPricingScope: DesktopPricingScopeV1? {
-		snapshot?.pricing?.scope(selectedClient)
+		guard selectedUsage != nil, let projection = snapshot?.pricing, projection.version == 1 else { return nil }
+		return projection.scope(selectedClient)
 	}
 
-	private var requestPricingPeriod: DesktopPricingPeriodV1? {
-		guard isPeriodAvailable(selectedPeriod) else { return nil }
-		return requestPricingScope?.period(selectedPeriod)
-	}
+	private var requestPricingPeriod: DesktopPricingPeriodV1? { requestPricingScope?.period(selectedPeriod) }
 
 	// MARK: Hero
 
-	var hero: MenuBarHero? {
-		guard let snapshot, let period = activePeriod else { return nil }
-		let projects = sessionStatistics?.distinctProjects
-		let pricing = requestPricingPeriod?.pricing
-		let display = pricing.map(pricingDisplay)
-		let legacyIncomplete = period.totals.pricingComplete
-			? nil
-			: period.totals.unpricedComponents > 0
-				? t(DesktopCopy.costIncomplete, Int64(period.totals.unpricedComponents))
-				: t(DesktopCopy.costIncompleteAttribution)
+	/// The one amount of a client and period everywhere in the panel.
+	private func money(client: String, period: String) -> PanelMoney {
+		guard let snapshot, !hasSchemaSignal, let (_, window) = usage(client: client, period: period) else { return .none }
+		let totals = window.totals
+		if let projection = snapshot.pricing, projection.version == 1 {
+			return PanelMoney(projection.scope(client)?.period(period)?.pricing.apiEquivalent)
+		}
+		if !totals.pricingComplete { return PanelMoney(totals) }
+		if totals.tokens == 0, totals.events == 0 { return .zero }
+		let subtotals = snapshot.usage.presentation.clientSubtotals
+		if subtotals.available, let value = subtotals.items.first(where: { $0.period == period && $0.client == client })?.value {
+			return PanelMoney(value)
+		}
+		return PanelMoney(totals)
+	}
+
+	private var periodMoney: PanelMoney { money(client: selectedClient, period: selectedPeriod) }
+
+	private func reasonCopies(_ reasons: [String], unresolved: String) -> [String] {
+		[
+			reasons.contains("model_unresolved") ? t(unresolved) : nil,
+			reasons.contains { $0 != "model_unresolved" } ? t(DesktopCopy.moneyPartlyUnpriced) : nil,
+		].compactMap { $0 }
+	}
+
+	var hero: MenuBarHero {
+		guard !hasSchemaSignal, let (scope, period) = selectedUsage else {
+			let reason = hasSchemaSignal ? t(DesktopCopy.schemaSignalSectionUnavailable)
+				: !isPeriodAvailable(selectedPeriod) ? t(DesktopCopy.heroPreparing) : t(DesktopCopy.heroUnavailable)
+			return MenuBarHero(scopeLine: heroScopeLine, amount: .none, hint: [], tokens: "—", counts: [reason])
+		}
+		let amount = periodMoney
+		var hint = [String]()
+		if amount.status != .exact {
+			let unpriced = scope.pricing.available ? scope.pricing.items.first { $0.period == selectedPeriod }?.unpricedEvents ?? 0 : 0
+			let reasons = reasonCopies(requestPricingPeriod?.pricing.reasons ?? [], unresolved: DesktopCopy.moneyModelWithoutPrice)
+			if amount.status == .none {
+				hint = [t(DesktopCopy.moneyNone)] + reasons
+			} else {
+				hint = (unpriced > 0 ? [t(DesktopCopy.moneyPartial, unpriced)] : []) + reasons
+				if hint.isEmpty { hint = [t(DesktopCopy.moneyPartlyUnpriced)] }
+			}
+		}
 		return MenuBarHero(
-			scopeLine: "\(periodLabel(period.period)) · \(DesktopFormat.day(snapshot.generatedAt))",
-			amount: display?.amount ?? (pricing != nil ? t(DesktopCopy.pricingUnavailable) : costText(period.totals)),
+			scopeLine: heroScopeLine,
+			amount: amount,
+			hint: hint,
 			tokens: DesktopFormat.tokens(period.totals.tokens),
-			counts: projects.map { t(DesktopCopy.heroCounts, period.totals.events, period.totals.sessions, Int64($0)) }
-				?? t(DesktopCopy.heroCountsUnknownProjects, period.totals.events, period.totals.sessions),
-			costIncomplete: pricing.map { $0.apiEquivalent.status == "complete" ? nil : t(DesktopCopy.pricingSeeDiagnostics) } ?? legacyIncomplete,
-			pricingLabel: display?.amount == nil ? nil : display?.label
+			counts: [
+				(DesktopCopy.heroCalls, period.totals.events as Int64?),
+				(DesktopCopy.heroSessions, period.totals.sessions),
+				(DesktopCopy.heroProjects, sessionStatistics.map { Int64($0.distinctProjects) }),
+			].map { key, count in "\(count.map(DesktopFormat.count) ?? "—") \(t(key))" }
 		)
+	}
+
+	private var heroScopeLine: String {
+		let label = switch selectedPeriod {
+		case "7d": t(DesktopCopy.heroPeriod7d)
+		case "30d": t(DesktopCopy.heroPeriod30d)
+		default: periodLabel(selectedPeriod)
+		}
+		guard let generatedAt = snapshot?.generatedAt else { return label }
+		guard selectedPeriod != "today", let scope = activeScope, let first = periodWindow(scope: scope).min() else {
+			return "\(label) · \(DesktopFormat.day(generatedAt))"
+		}
+		return "\(label) · \(DesktopFormat.compactDay(first)) – \(DesktopFormat.compactDay(generatedAt))"
 	}
 
 	// MARK: Usage panel
 
 	var usagePanel: UsagePanelModel {
-		guard let scope = activeScope, let period = activePeriod, scope.periods.available else {
-			return UsagePanelModel(available: false, windowLabel: "", buckets: [], chips: [], emptyCopy: nil)
+		guard let (scope, period) = selectedUsage else {
+			return UsagePanelModel(available: false, buckets: [], chips: [], emptyCopy: nil)
 		}
-		let daily = Array(scope.daily.items.suffix(90))
+		let money = periodMoney
 		let window = periodWindow(scope: scope)
-		let usesHourly = selectedPeriod == "today" && scope.hourly?.available == true
-		let hourly = usesHourly ? scope.hourly?.items ?? [] : []
-		let hourlyByHour = Dictionary(uniqueKeysWithValues: hourly.map { ($0.hour, $0) })
-		let pricingPeriod = requestPricingPeriod
-		let costComparable = pricingPeriod?.peak != nil
-		let pricingBuckets = usesHourly ? requestPricingScope?.hourly : requestPricingScope?.daily
-		let byKey = Dictionary(pricingBuckets?.map { ($0.key, $0.pricing) } ?? [], uniquingKeysWith: { first, _ in first })
-		let buckets = usesHourly
-			? (0 ..< 24).map { hour in
-				if let item = hourlyByHour[hour] {
-					trendBucket(
-						id: "hour.\(item.hour)",
-						label: DesktopFormat.hourWindow(item.hour),
-						value: item.value,
-						inWindow: true,
-						pricing: byKey[String(item.hour)],
-						useNewPricing: pricingPeriod != nil,
-						costComparable: costComparable
-					)
-				} else {
-					emptyHourlyTrendBucket(hour: hour, useNewPricing: pricingPeriod != nil)
-				}
+		let hourly = selectedPeriod == "today" && scope.hourly?.available == true ? scope.hourly?.items : nil
+		let projected = requestPricingPeriod != nil
+		let priced = Dictionary((hourly != nil ? requestPricingScope?.hourly : requestPricingScope?.daily)?.map { ($0.key, PanelMoney($0.pricing.apiEquivalent)) } ?? [],
+			uniquingKeysWith: { first, _ in first })
+		func cost(_ key: String, _ value: DesktopPresentationValueV1?) -> PanelMoney {
+			if money.status == .none { return .none }
+			guard let value, value.events > 0 || value.tokens > 0 else { return .zero }
+			return projected ? priced[key] ?? .none : PanelMoney(value)
+		}
+		// Without any amount the bars show tokens instead of a row of zeros.
+		let byTokens = money.status == .none
+		let buckets: [TrendBucket]
+		if let hourly {
+			let byHour = Dictionary(hourly.map { ($0.hour, $0.value) }, uniquingKeysWith: { first, _ in first })
+			buckets = (0 ..< 24).map { hour in
+				trendBucket(id: "hour.\(hour)", label: DesktopFormat.hourRange(hour), value: byHour[hour],
+					cost: cost(String(hour), byHour[hour]), byTokens: byTokens)
 			}
-			: daily.filter { window.contains($0.date) }.map { item in
-				trendBucket(
-					id: item.date,
-					label: DesktopFormat.compactDay(item.date),
-					value: item.value,
-					inWindow: true,
-					pricing: byKey[item.date],
-					useNewPricing: pricingPeriod != nil,
-					costComparable: costComparable
-				)
+		} else {
+			buckets = scope.daily.items.suffix(90).filter { window.contains($0.date) }.map { item in
+				trendBucket(id: item.date, label: DesktopFormat.compactDay(item.date), value: item.value,
+					cost: cost(item.date, item.value), byTokens: byTokens)
 			}
+		}
 		let isEmpty = period.totals.tokens == 0 && period.totals.events == 0
+		let peak = buckets.filter { $0.magnitude > 0 && $0.events > 0 }.reduce(nil as TrendBucket?) { best, next in
+			best.map { $0.magnitude >= next.magnitude } == true ? best : next
+		}
 		return UsagePanelModel(
 			available: scope.daily.available,
-			windowLabel: usesHourly ? t(DesktopCopy.trendHours) : t(DesktopCopy.trendWindow, Int64(buckets.count)),
 			buckets: buckets,
-			chips: usageChips(period, hourly: hourly),
+			chips: usageChips(period, peak: isEmpty ? nil : peak, money: money, hourly: hourly != nil, isEmpty: isEmpty),
 			emptyCopy: isEmpty ? emptyCopy : nil,
-			usesRequestPricing: pricingPeriod != nil,
-			peakID: pricingPeriod?.peak.map { usesHourly ? "hour.\($0.key)" : $0.key }
+			peakID: isEmpty ? nil : peak?.id
 		)
 	}
 
-	/// Two of the three chips are degenerate over a single day, so `today` shows
-	/// a different set. The chart and chip receive the same decoder-validated
-	/// hourly family; an unavailable legacy family cannot feed either one.
-	private func usageChips(_ period: DesktopUsagePeriodV1, hourly: [DesktopUsageHourlyItemV1]) -> [StatChip] {
-		if period.period == "today" {
-			let peak = hourly.reduce(nil as DesktopUsageHourlyItemV1?) { selected, candidate in
-				guard candidate.value.events > 0,
-					let candidateCost = Double(candidate.value.providerCost)
-				else {
-					return selected
-				}
-				guard let selected,
-					let selectedCost = Double(selected.value.providerCost)
-				else {
-					return candidate
-				}
-				if candidateCost != selectedCost {
-					return candidateCost > selectedCost ? candidate : selected
-				}
-				return candidate.hour < selected.hour ? candidate : selected
-			}
-			let pricePeak = requestPricingPeriod?.peak
-			let peakHour = requestPricingPeriod != nil ? pricePeak.flatMap { Int($0.key) } : peak?.hour
-			let peakNote = requestPricingPeriod != nil
-				? pricePeak.map { pricingText($0.pricing) }
-				: peak.map { costText($0.value) }
-			return [
-				StatChip(
-					id: "priciest-hour",
-					label: t(DesktopCopy.chipPriciestHour),
-					value: peakHour.map(DesktopFormat.hourWindow) ?? "—",
-					note: peakNote ?? t(DesktopCopy.notCapturedYet)
-				),
-				StatChip(id: "events", label: t(DesktopCopy.chipEvents), value: DesktopFormat.count(period.totals.events), note: nil),
-				StatChip(
-					id: "cache-hit",
-					label: t(DesktopCopy.chipCacheHit),
-					value: DesktopFormat.percent(period.cacheHitShare),
-					note: nil
-				),
-			]
+	/// A single day has no average and no peak day, so `today` names its most
+	/// expensive hour and its calls instead.
+	private func usageChips(_ period: DesktopUsagePeriodV1, peak: TrendBucket?, money: PanelMoney, hourly: Bool, isEmpty: Bool) -> [StatChip] {
+		let hit = StatChip(id: "cache-hit", label: t(DesktopCopy.chipCacheHit), value: isEmpty ? "—" : DesktopFormat.percent(period.cacheHitShare))
+		var peakLabel = t(DesktopCopy.chipPeak)
+		if let peak {
+			let when = hourly ? Int(peak.id.dropFirst("hour.".count)).map(DesktopFormat.shortHourWindow) ?? peak.label : peak.label
+			peakLabel += " \(when)"
 		}
-		let pricePeriod = requestPricingPeriod
-		let pricePeak = pricePeriod?.peak
-		return [
-			StatChip(
-				id: "average",
-				label: t(DesktopCopy.chipAveragePerDay),
-				value: DesktopFormat.decimalCompact(period.averagePerDay.tokens),
-				note: nil
-			),
-			StatChip(
-				id: "peak",
-				label: t(DesktopCopy.chipPeak),
-				value: pricePeriod != nil ? pricePeak.map { pricingText($0.pricing) } ?? "—" : DesktopFormat.tokens(period.peak.totals.tokens),
-				note: pricePeriod != nil ? pricePeak.map { DesktopFormat.compactDay($0.key) }
-					: (period.peak.date.isEmpty ? nil : DesktopFormat.compactDay(period.peak.date))
-			),
-			StatChip(
-				id: "cache-hit",
-				label: t(DesktopCopy.chipCacheHit),
-				value: DesktopFormat.percent(period.cacheHitShare),
-				note: nil
-			),
-		]
+		let peakChip = StatChip(id: "peak", label: peakLabel, value: peak?.cost ?? "—")
+		if period.period == "today" {
+			let calls = StatChip(id: "events", label: t(DesktopCopy.heroCalls), value: DesktopFormat.count(period.totals.events))
+			return isEmpty || hourly ? [peakChip, calls, hit] : [StatChip(id: "peak", label: t(DesktopCopy.chipPeak), value: "—"), calls, hit]
+		}
+		let days = period.period == "7d" ? 7 : 30
+		return [StatChip(id: "average", label: t(DesktopCopy.chipAveragePerDay), value: isEmpty ? "—" : money.divided(by: days).text), peakChip, hit]
 	}
 
 	// MARK: Breakdown panel
 
-	var breakdownPanel: BreakdownPanelModel {
-		guard let snapshot, let scope = activeScope, let period = activePeriod, scope.periods.available else {
-			return BreakdownPanelModel(available: false, models: [], modelsEmptyCopy: nil, tokenMix: [], clientRows: [])
-		}
-		var seenModelIDs = [String: Int]()
-		let legacyModels = period.models.prefix(12).map { model -> ShareRow in
-			let occurrence = seenModelIDs[model.id, default: 0]
-			seenModelIDs[model.id] = occurrence + 1
-			let rowID = occurrence == 0 ? "model.\(model.id)" : "model.\(model.id)#\(occurrence)"
-			let display = model.display(inScope: scope.client)
-			return ShareRow(
-				id: rowID,
-				label: display.text,
-				modelName: display.model,
-				clientLabel: display.clientLabel,
-				value: DesktopFormat.tokens(model.value.tokens),
-				share: shareFraction(model.share),
-				shareText: DesktopFormat.percent(model.share)
-			)
-		}
-		let pricing = requestPricingPeriod
-		let models = pricing?.models.map { row in
-			let model = row.key
-			let client = scope.client == "all" ? row.client.map(clientLabel) : nil
-			return pricingRow(row, id: "model.\(row.client ?? "")/\(model)",
-				label: [model, client].compactMap { $0 }.joined(separator: " · "), modelName: model, client: client)
-		} ?? legacyModels
-		// Shared projection keeps the four slices exclusive (see DesktopTokenMix).
-		let exclusive = DesktopTokenMix(scope: scope, period: period)
-		let mixTotal = max(1, exclusive.total)
-		let components: [(String, String, Int64)] = [
-			("input", t(DesktopCopy.tokenInput), exclusive.input),
-			("output", t(DesktopCopy.tokenOutput), exclusive.output),
-			("cache-read", t(DesktopCopy.tokenCacheRead), exclusive.cacheRead),
-			("cache-write", t(DesktopCopy.tokenCacheWrite), exclusive.cacheWrite),
-		]
-		let mix = components.map { identifier, label, value in
-			let fraction = Double(value) / Double(mixTotal)
-			return ShareRow(
-				id: identifier,
-				label: label,
-				value: DesktopFormat.tokens(value),
-				share: fraction,
-				shareText: (fraction).formatted(.percent.precision(.fractionLength(0 ... 1)).locale(DesktopLocale.current))
-			)
-		}
-		let subtotals = snapshot.usage.presentation.clientSubtotals
-		let clientItems = subtotals.available
-			? subtotals.items.filter { $0.period == selectedPeriod && $0.client != "all" }
-			: []
-		let clientTotal = max(Int64(1), clientItems.reduce(Int64(0)) { $0 + $1.value.tokens })
-		let clientRows = clientItems.map { item in
-			if pricing != nil {
-				let p = snapshot.pricing?.scope(item.client)?.period(selectedPeriod)?.pricing
-				let total = snapshot.pricing?.scope("all")?.period(selectedPeriod)?.pricing.apiEquivalent
-				let api = p?.apiEquivalent
-				let share: Double?
-				if let total, let api, total.status == "complete", api.status == "complete",
-					total.currency == api.currency, let sum = Double(total.amount ?? ""), sum > 0,
-					let amount = Double(api.amount ?? "")
-				{
-					share = amount / sum
-				} else {
-					share = nil
-				}
-				return ShareRow(id: "client.\(item.client)", label: clientLabel(item.client), value: pricingText(p),
-					share: share ?? 0, shareText: share.map { $0.formatted(.percent.precision(.fractionLength(0 ... 1)).locale(DesktopLocale.current)) } ?? "—")
+	private struct ModelUsage {
+		let id: String
+		let model: String
+		let client: String?
+		let tokens: Int64
+		let calls: Int64?
+		let money: PanelMoney
+		let reasons: [String]
+	}
+
+	private func modelUsage(scope: DesktopUsageScopeV1, period: DesktopUsagePeriodV1) -> [ModelUsage] {
+		if let pricing = requestPricingPeriod {
+			return pricing.models.map { row in
+				ModelUsage(id: "\(row.client ?? "")/\(row.key)", model: row.key, client: row.client ?? scope.client, tokens: row.tokens,
+					calls: row.calls, money: PanelMoney(row.pricing.apiEquivalent), reasons: row.unpricedReasons ?? row.pricing.reasons)
 			}
-			let fraction = Double(item.value.tokens) / Double(clientTotal)
-			return ShareRow(
-				id: "client.\(item.client)",
-				label: clientLabel(item.client),
-				value: costText(item.value),
-				share: fraction,
-				shareText: fraction.formatted(.percent.precision(.fractionLength(0 ... 1)).locale(DesktopLocale.current))
-			)
 		}
+		var seen = [String: Int]()
+		return period.models.map { model in
+			let display = model.display(inScope: scope.client)
+			let occurrence = seen[model.id, default: 0]
+			seen[model.id] = occurrence + 1
+			return ModelUsage(id: occurrence == 0 ? model.id : "\(model.id)#\(occurrence)", model: display.model, client: model.client ?? scope.client,
+				tokens: model.value.tokens, calls: model.value.events, money: PanelMoney(model.value), reasons: [])
+		}
+	}
+
+	private func modelRow(_ item: ModelUsage, index: Int, scope: String, value: String, share: Double?, hint: [String]) -> PanelRowModel {
+		let name = item.model.isEmpty || item.model == "unknown" ? t(DesktopCopy.modelUnknown) : item.model
+		let client = item.client.flatMap { $0 == "all" ? nil : clientLabel($0) }
+		return PanelRowModel(id: item.id, name: name, client: scope == "all" ? client : nil, tone: .series(index), value: value, share: share,
+			hint: [[name, client].compactMap { $0 }.joined(separator: " · ")] + hint)
+	}
+
+	private func tokenHint(_ tokens: Int64, share: Double?) -> String {
+		t(DesktopCopy.listHintTokens, DesktopFormat.tokens(tokens), DesktopFormat.share(share))
+	}
+
+	private static func fraction(_ part: Int64, of whole: Int64) -> Double? {
+		whole > 0 ? min(1, Double(part) / Double(whole)) : nil
+	}
+
+	/// Where the tokens went. Amounts belong to the attribution panel.
+	var breakdownPanel: BreakdownPanelModel {
+		guard let snapshot, let (scope, period) = selectedUsage else {
+			return BreakdownPanelModel(state: .unavailable)
+		}
+		let usage = modelUsage(scope: scope, period: period).sorted { $0.tokens == $1.tokens ? $0.id < $1.id : $0.tokens > $1.tokens }
+		guard !usage.isEmpty else { return BreakdownPanelModel(state: .empty) }
+		let total = period.totals.tokens
+		// Shared projection keeps the four slices exclusive (see DesktopTokenMix).
+		let mix = DesktopTokenMix(scope: scope, period: period)
+		let parts: [(String, String, Int64, PanelTone)] = [
+			("input", DesktopCopy.tokenInput, mix.input, .series(0)),
+			("output", DesktopCopy.tokenOutput, mix.output, .series(1)),
+			("cache-read", DesktopCopy.tokenCacheRead, mix.cacheRead, .series(2)),
+			("cache-write", DesktopCopy.tokenCacheWrite, mix.cacheWrite, .warning),
+		]
+		let long = period.totals.cacheWrite1hTokens ?? 0
+		let subtotals = snapshot.usage.presentation.clientSubtotals
 		return BreakdownPanelModel(
-			available: true,
-			models: Array(models),
-			modelsEmptyCopy: models.isEmpty ? t(DesktopCopy.modelsEmpty) : nil,
-			tokenMix: mix,
-			clientRows: clientRows,
-			tierRows: pricing?.tiers.map { pricingRow($0, id: "tier.\($0.key)", label: executionTierLabel($0.key)) } ?? []
+			state: .ready,
+			models: usage.enumerated().map { index, item in
+				let share = Self.fraction(item.tokens, of: total)
+				return modelRow(item, index: index, scope: scope.client, value: DesktopFormat.tokens(item.tokens), share: share ?? 0,
+					hint: [tokenHint(item.tokens, share: share ?? 0)] + (item.calls.map { [t(DesktopCopy.listHintCalls, DesktopFormat.count($0))] } ?? []))
+			},
+			tokenMix: parts.map { id, label, tokens, tone in
+				PanelRowModel(id: id, name: t(label), tone: tone, value: DesktopFormat.tokens(tokens), share: Self.fraction(tokens, of: mix.total) ?? 0,
+					hint: id == "cache-write" && long > 0
+						? [t(DesktopCopy.listHintCacheWrite, DesktopFormat.tokens(long))] : [])
+			},
+			clientRows: scope.client == "all" && subtotals.available
+				? subtotals.items.filter { $0.period == selectedPeriod && $0.client != "all" }.map { item in
+					let share = Self.fraction(item.value.tokens, of: total) ?? 0
+					let label = clientLabel(item.client)
+					return PanelRowModel(id: "client.\(item.client)", name: label, tone: item.client == "claude" ? .series(3) : .series(0),
+						value: DesktopFormat.tokens(item.value.tokens), share: share, hint: [label, tokenHint(item.value.tokens, share: share)])
+				}
+				: []
 		)
 	}
 
 	// MARK: Attribution panel
 
+	private struct QualityAmount {
+		let provider: String?
+		let key: String
+		let money: PanelMoney
+	}
+
+	private static let qualities: [(key: String, tone: PanelTone)] = [("determinable", .good), ("inferred", .series(1)), ("unattributed", .warning)]
+
+	/// Where the money went, and how much of it can be told.
 	var attributionPanel: AttributionPanelModel {
-		guard isPeriodAvailable(selectedPeriod), let scope = activeScope else {
-			return AttributionPanelModel(
-				qualityAvailable: false, tiers: [], providerGroups: [],
-				pricingAvailable: false, pricingHeadline: "", pricingCoverage: 0, unpricedIdentifiers: []
-			)
+		guard let (scope, period) = selectedUsage, scope.quality.available else {
+			return AttributionPanelModel(state: .unavailable)
 		}
-		let periodItems = scope.quality.items.filter { $0.period == selectedPeriod }
-		let aggregate = periodItems.first(where: { $0.provider == nil })
-		let requestPricing = requestPricingPeriod
-		let tiers = requestPricing?.quality.filter { $0.provider == nil }.map {
-			pricingRow($0, id: "tier.\($0.key)", label: qualityLabel($0.key), showEstimate: true)
-		} ?? (aggregate?.tiers ?? []).map { tier in
-			ShareRow(
-				id: "tier.\(tier.quality)",
-				label: qualityLabel(tier.quality),
-				value: costText(tier.value),
-				share: shareFraction(tier.share),
-				shareText: DesktopFormat.percent(tier.share)
-			)
+		let usage = modelUsage(scope: scope, period: period)
+		guard !usage.isEmpty else { return AttributionPanelModel(state: .empty) }
+		let whole = periodMoney
+		let pricing = requestPricingPeriod
+		// A part nothing fell into is a known zero, unless nothing is known.
+		func part(_ money: PanelMoney, isEmpty: Bool) -> PanelMoney {
+			whole.status == .none ? .none : isEmpty ? .zero : money
 		}
-		let groups = periodItems.compactMap { item -> ProviderQualityGroup? in
-			guard let provider = item.provider else { return nil }
-			return ProviderQualityGroup(
-				id: "provider.\(provider)",
-				title: provider,
-				tiers: requestPricing?.quality.filter { $0.provider == provider }.map {
-					pricingRow($0, id: "provider.\(provider).\($0.key)", label: qualityLabel($0.key), showEstimate: true)
-				} ?? item.tiers.map { tier in
-					ShareRow(
-						id: "provider.\(provider).\(tier.quality)",
-						label: qualityLabel(tier.quality),
-						value: costText(tier.value),
-						share: shareFraction(tier.share),
-						shareText: DesktopFormat.percent(tier.share)
-					)
-				}
-			)
+		func share(_ money: PanelMoney) -> Double? { PanelMoney.share(money, of: whole) }
+		let amounts: [QualityAmount] = pricing?.quality.map { row in
+			QualityAmount(provider: row.provider.flatMap { $0.isEmpty ? nil : $0 }, key: row.key,
+				money: part(PanelMoney(row.pricing.apiEquivalent), isEmpty: row.tokens == 0 && (row.calls ?? 0) == 0))
+		} ?? scope.quality.items.filter { $0.period == selectedPeriod }.flatMap { item in
+			item.tiers.map { QualityAmount(provider: item.provider, key: $0.quality,
+				money: part(PanelMoney($0.value), isEmpty: $0.value.tokens == 0 && $0.value.events == 0)) }
 		}
-		let pricing = scope.pricing.items.first(where: { $0.period == selectedPeriod })
-		let priced = pricing?.pricedEvents ?? 0
-		let total = priced + (pricing?.unpricedEvents ?? 0)
+		func tier(_ key: String, provider: String?) -> PanelMoney {
+			amounts.first { $0.key == key && $0.provider == provider }?.money ?? part(.zero, isEmpty: true)
+		}
+		let tiers = Self.qualities.map { quality in
+			let money = tier(quality.key, provider: nil)
+			return PanelRowModel(id: "tier.\(quality.key)", name: qualityLabel(quality.key), tone: quality.tone, value: money.text, share: share(money))
+		}
+		// Older helpers have no provider rows; their quality rows add up to them.
+		let providers: [(key: String, money: PanelMoney)] = pricing?.providers?.map { ($0.key, PanelMoney($0.pricing.apiEquivalent)) }
+			?? Dictionary(grouping: amounts.filter { $0.provider != nil }, by: { $0.provider! }).map { key, rows in
+				(key, PanelMoney.sum(rows.map(\.money)))
+			}
+		let providerRows = providers.sorted { lhs, rhs in
+			if (lhs.key == "unknown") != (rhs.key == "unknown") { return rhs.key == "unknown" }
+			let (left, right) = (lhs.money.number ?? -1, rhs.money.number ?? -1)
+			return left == right ? lhs.key < rhs.key : left > right
+		}.map { provider in
+			let name = provider.key == "unknown" ? t(DesktopCopy.providerUnknown) : provider.key
+			let split = Self.qualities.map { ($0, tier($0.key, provider: provider.key)) }.filter { ($0.1.number ?? 0) > 0 }
+			return PanelRowModel(id: "provider.\(provider.key)", name: name, tone: .good, value: provider.money.text, share: share(provider.money),
+				segments: split.map { .init(tone: $0.0.tone, share: PanelMoney.share($0.1, of: provider.money) ?? 0) },
+				hint: split.isEmpty ? [] : [name] + split.map { quality, money in
+					"\(qualityLabel(quality.key)) \(money.text) · \(DesktopFormat.share(PanelMoney.share(money, of: provider.money)))"
+				})
+		}
+		let models = usage.sorted { lhs, rhs in
+			let (left, right) = (lhs.money.number ?? -1, rhs.money.number ?? -1)
+			return left != right ? left > right : lhs.tokens != rhs.tokens ? lhs.tokens > rhs.tokens : lhs.id < rhs.id
+		}.enumerated().map { index, item in
+			let amount = item.money
+			let fraction = share(amount)
+			return modelRow(item, index: index, scope: scope.client, value: amount.text, share: fraction, hint: [
+				fraction.map { t(DesktopCopy.listHintAmountShare, amount.text, DesktopFormat.share($0)) } ?? t(DesktopCopy.listHintAmount, amount.text),
+			] + (amount.status == .exact ? [] : reasonCopies(item.reasons, unresolved: DesktopCopy.moneyModelNoPrice)))
+		}
+		let executed = pricing?.tiers ?? []
+		let coverage = scope.pricing.available ? scope.pricing.items.first { $0.period == selectedPeriod } : nil
 		return AttributionPanelModel(
-			qualityAvailable: scope.quality.available && aggregate != nil,
+			state: .ready,
 			tiers: tiers,
-			providerGroups: groups,
-			pricingAvailable: scope.pricing.available && pricing != nil,
-			pricingHeadline: t(DesktopCopy.pricingPriced, priced, total),
-			pricingCoverage: min(1, max(0, (Double(pricing?.coverage ?? "0") ?? 0) / 100)),
-			unpricedIdentifiers: Array((pricing?.unpricedIdentifiers ?? []).prefix(12)),
-			diagnostics: requestPricing.map { pricingDiagnostics($0.pricing) } ?? []
+			providers: providerRows,
+			models: models,
+			executionTiers: Set(executed.map(\.key)).count < 2 ? [] : executed.enumerated().map { index, row in
+				let money = PanelMoney(row.pricing.apiEquivalent)
+				return PanelRowModel(id: "tier.\(row.key)", name: executionTierLabel(row.key),
+					tone: ["", "unknown"].contains(row.key) ? .warning : .series(index), value: money.text, share: share(money))
+			},
+			coverage: coverage.map { min($0.unpricedEvents > 0 ? 99.9 : 100, max(0, Double($0.coverage) ?? 0)) },
+			unpricedModels: pricing?.pricing.unpricedModels ?? coverage?.unpricedIdentifiers ?? []
 		)
 	}
 
@@ -1092,19 +1161,9 @@ final class MenuBarViewModel {
 		return snapshot.sessions.periods.items.first(where: { $0.period == selectedPeriod && $0.client == selectedClient })
 	}
 
-	/// The Sessions tab reads only the session-scope view. A today that no
-	/// longer names the installed publication's day is unavailable, as on
-	/// every other surface.
+	/// The Sessions tab reads only the session-scope view.
 	var sessionsPanel: SessionsPanelModel {
-		guard isPeriodAvailable(selectedPeriod), snapshot != nil else {
-			return SessionsPanelModel(
-				available: false,
-				scope: .message(.unavailable, notice: t(DesktopCopy.sessionScopeUnavailable),
-					hint: t(DesktopCopy.sessionScopeUnavailableHint),
-					signals: workSignalPanel(nil, period: selectedPeriod, client: selectedClient))
-			)
-		}
-		return SessionsPanelModel(available: true, scope: sessionScopePanel)
+		SessionsPanelModel(scope: sessionScopePanel)
 	}
 
 	/// Work signals of one selection. `period` and `client` name the selection
@@ -1361,86 +1420,73 @@ final class MenuBarViewModel {
 	}
 
 	private func buildRhythmBlock() -> RhythmBlockModel {
-		guard let snapshot,
-			let scope = snapshot.usage.presentation.scopes.first(where: { $0.client == "all" })
-		else {
-			return RhythmBlockModel(available: false, scopeLine: t(DesktopCopy.rhythmScope), figures: [], cells: [], calendar: [])
+		guard let snapshot, let scope = snapshot.usage.presentation.scopes.first(where: { $0.client == "all" }), scope.rhythm.available else {
+			return RhythmBlockModel(available: false)
 		}
-		let requestPricing = snapshot.pricing?.scope("all")
-		let hourlyPricing = Dictionary(requestPricing?.rhythm?.map { ($0.key, $0.pricing) } ?? [], uniquingKeysWith: { first, _ in first })
-		let dailyPricing = Dictionary(requestPricing?.daily.map { ($0.key, $0.pricing) } ?? [], uniquingKeysWith: { first, _ in first })
+		let pricing = snapshot.pricing?.scope("all")
+		func bucket(_ rows: [DesktopPricingBucketV1]?) -> [String: PanelMoney] {
+			Dictionary(rows?.map { ($0.key, PanelMoney($0.pricing.apiEquivalent)) } ?? [], uniquingKeysWith: { first, _ in first })
+		}
+		let hourlyPricing = bucket(pricing?.rhythm)
+		let dailyPricing = bucket(pricing?.daily)
 		let rhythm = scope.rhythm
-		let peak = rhythm.cells.max(by: { $0.intensity < $1.intensity })
-		let figures: [StatChip] = [
-			StatChip(
-				id: "active",
-				label: t(DesktopCopy.rhythmActive),
-				value: t(DesktopCopy.rhythmActiveValue, Int64(rhythm.activeDays), Int64(30)),
-				note: t(DesktopCopy.rhythmActiveNote)
-			),
-			StatChip(
-				id: "busiest",
-				label: t(DesktopCopy.rhythmBusiest),
-				value: DesktopFormat.weekdayName(rhythm.busiestDay),
-				note: t(DesktopCopy.rhythmBusiestNote)
-			),
-			StatChip(
-				id: "quietest",
-				label: t(DesktopCopy.rhythmQuietest),
-				value: DesktopFormat.weekdayName(rhythm.quietestDay),
-				note: t(DesktopCopy.rhythmQuietestNote)
-			),
-			StatChip(
-				id: "peak-window",
-				label: t(DesktopCopy.rhythmPeakWindow),
-				value: peak.map { DesktopFormat.hourWindow($0.hour) } ?? "—",
-				note: peak.map {
-					t(DesktopCopy.rhythmPeakNote, DesktopFormat.weekday(mondayBased: $0.weekday))
-				} ?? t(DesktopCopy.rhythmBusiestNote)
-			),
+		let peak = rhythm.cells.max { $0.intensity < $1.intensity }
+		let figures = [
+			StatChip(id: "active", label: t(DesktopCopy.rhythmActive), value: t(DesktopCopy.rhythmActiveValue, Int64(rhythm.activeDays), Int64(30)),
+				hint: [t(DesktopCopy.rhythmActiveHint, Int64(rhythm.activeDays))], accented: true),
+			StatChip(id: "busiest", label: t(DesktopCopy.rhythmBusiest), value: DesktopFormat.weekdayName(rhythm.busiestDay),
+				hint: [t(DesktopCopy.rhythmMostTokens, DesktopFormat.weekdayName(rhythm.busiestDay))]),
+			StatChip(id: "quietest", label: t(DesktopCopy.rhythmQuietest), value: DesktopFormat.weekdayName(rhythm.quietestDay),
+				hint: [t(DesktopCopy.rhythmLeastTokens, DesktopFormat.weekdayName(rhythm.quietestDay))]),
+			StatChip(id: "peak-window", label: t(DesktopCopy.rhythmPeakWindow), value: peak.map { DesktopFormat.hourWindow($0.hour) } ?? "—",
+				hint: peak.map { [t(DesktopCopy.rhythmMostTokens, "\(DesktopFormat.weekday(mondayBased: $0.weekday)) \(DesktopFormat.hourWindow($0.hour))")] } ?? []),
 		]
 		let cells = rhythm.cells.map { cell in
 			let tokens = cell.tokens ?? 0
-			let cost: String
-			if requestPricing != nil {
-				cost = pricingText(hourlyPricing[String(cell.weekday * 24 + cell.hour)], empty: tokens == 0)
+			let cost: PanelMoney = if pricing != nil {
+				tokens == 0 ? .zero : hourlyPricing[String(cell.weekday * 24 + cell.hour)] ?? .none
+			} else if let raw = cell.providerCost {
+				cell.costIncomplete == true ? PanelMoney(incomplete: raw) : PanelMoney(Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX")), .exact)
 			} else {
-				cost = cell.providerCost.map {
-					DesktopFormat.cost($0, known: $0, approximate: cell.costIncomplete == true)
-				} ?? "—"
+				.none
 			}
 			return RhythmCell(
 				id: cell.id,
 				weekday: cell.weekday,
 				hour: cell.hour,
-				intensity: cell.intensity,
+				level: cell.intensity > 0 ? min(5, (cell.intensity + 19) / 20) : tokens > 0 ? 1 : 0,
 				tokens: tokens,
-				cost: cost,
-				accessibilityLabel: t(
-					DesktopCopy.rhythmCell,
-					DesktopFormat.weekday(mondayBased: cell.weekday),
-					DesktopFormat.hour(cell.hour)
-				),
-				accessibilityValue: "\(DesktopFormat.tokens(tokens)) \(t(DesktopCopy.settingsMenuBarValueTokens)), \(cost)"
+				cost: cost.text,
+				accessibilityLabel: t(DesktopCopy.rhythmCell, DesktopFormat.weekday(mondayBased: cell.weekday), DesktopFormat.hour(cell.hour)),
+				accessibilityValue: "\(DesktopFormat.tokens(tokens)) \(t(DesktopCopy.settingsMenuBarValueTokens)), \(cost.text)"
 			)
 		}
-		let calendar = scope.daily.items.suffix(90).map { item in
-			trendBucket(
-				id: "calendar.\(item.date)",
-				label: DesktopFormat.compactDay(item.date),
-				value: item.value,
-				inWindow: true,
-				pricing: dailyPricing[item.date],
-				useNewPricing: requestPricing != nil
-			)
+		let days = scope.daily.items.suffix(90)
+		let calendar = days.map { item in
+			trendBucket(id: "calendar.\(item.date)", label: DesktopFormat.compactDay(item.date), value: item.value,
+				cost: item.value.events == 0 && item.value.tokens == 0 ? .zero : pricing != nil ? dailyPricing[item.date] ?? .none : PanelMoney(item.value),
+				byTokens: true)
 		}
-		return RhythmBlockModel(
-			available: rhythm.available,
-			scopeLine: t(DesktopCopy.rhythmScope),
-			figures: figures,
-			cells: cells,
-			calendar: Array(calendar)
-		)
+		return RhythmBlockModel(available: true, figures: figures, cells: cells, calendar: calendar, totals: rhythmTotals(rhythm, days: days.map(\.value.tokens)))
+	}
+
+	private func rhythmTotals(_ rhythm: DesktopUsageRhythmV1, days: [Int64]) -> [StatChip] {
+		var longest = 0
+		var run = 0
+		for tokens in days {
+			run = tokens > 0 ? run + 1 : 0
+			longest = max(longest, run)
+		}
+		let cells = rhythm.cells
+		let total = cells.reduce(Int64(0)) { $0 + ($1.tokens ?? 0) }
+		func share(_ include: (DesktopUsageRhythmCellV1) -> Bool) -> String {
+			DesktopFormat.share(Self.fraction(cells.filter(include).reduce(0) { $0 + ($1.tokens ?? 0) }, of: total))
+		}
+		return [
+			StatChip(id: "streak", label: t(DesktopCopy.rhythmStreak), value: t(DesktopCopy.rhythmDays, Int64(longest))),
+			StatChip(id: "late-night", label: t(DesktopCopy.rhythmLateNight), value: share { $0.hour >= 22 || $0.hour <= 5 }),
+			StatChip(id: "weekend", label: t(DesktopCopy.rhythmWeekend), value: share { $0.weekday >= 5 }),
+		]
 	}
 
 	// MARK: Footer and switching
@@ -1579,7 +1625,7 @@ final class MenuBarViewModel {
 				actionContent: action?.content
 			)
 		}
-		return HealthDetailModel(rows: rows.filter { $0.severity != nil } + rows.filter { $0.severity == nil }, source: t(DesktopCopy.healthSource))
+		return HealthDetailModel(rows: rows.filter { $0.severity != nil } + rows.filter { $0.severity == nil }, notes: healthNotes, source: t(DesktopCopy.healthSource))
 	}
 
 	private func healthSourceLocation(_ check: DesktopHealthCheckV1) -> String? {
@@ -1618,14 +1664,13 @@ final class MenuBarViewModel {
 
 	private func healthNoticeCopy(_ check: DesktopHealthCheckV1) -> String {
 		switch (check.reason, check.resource) {
-		case ("lock_live", "scan"): return t(DesktopCopy.healthNoticeScanLive)
-		case ("lock_live", _): return t(DesktopCopy.healthNoticeStateLive)
+		case ("lock_legacy", "scan"): return t(DesktopCopy.healthNoticeLegacyScan)
 		case ("lock_legacy", _): return t(DesktopCopy.healthNoticeLegacy)
+		case ("lock_owner_unknown", "scan"): return t(DesktopCopy.healthNoticeOwnerUnknownScan)
 		case ("lock_owner_unknown", _): return t(DesktopCopy.healthNoticeOwnerUnknown)
 		case ("extension_stale_inventory", _): return t(DesktopCopy.healthNoticeStale)
 		case ("extension_fingerprint_update_failed", _): return t(DesktopCopy.healthNoticeIncomplete)
-		default: return check.reason.flatMap { healthCauseCopy($0, resource: check.resource) }
-			?? healthReasonCopy(check.reason) ?? t(DesktopCopy.healthStatusWarning)
+		default: return healthReasonCopy(check.reason) ?? t(DesktopCopy.healthStatusWarning)
 		}
 	}
 
@@ -1723,25 +1768,11 @@ final class MenuBarViewModel {
 	/// The item follows the panel filter only when the preference says so, so a
 	/// filter the user set and then dismissed never silently narrows it.
 	var menuBarText: String? {
-		guard preferences.menuBarValue != .icon, isPeriodAvailable("today") else { return nil }
+		guard preferences.menuBarValue != .icon, isPeriodAvailable("today"), snapshot != nil else { return nil }
 		let client = preferences.menuBarScope == .followPanel ? selectedClient : "all"
-		guard let snapshot else { return nil }
-		if preferences.menuBarValue == .cost, let pricing = snapshot.pricing, pricing.version == 1 {
-			return pricingText(pricing.scope(client)?.period("today")?.pricing)
-		}
-		let subtotals = snapshot.usage.presentation.clientSubtotals
-		if subtotals.available,
-			let value = subtotals.items.first(where: { $0.period == "today" && $0.client == client })?.value
-		{
-			return preferences.menuBarValue == .cost ? costText(value) : DesktopFormat.tokens(value.tokens)
-		}
-		guard let totals = snapshot.usage.presentation.scopes
-			.first(where: { $0.client == client })?.periods.items
-			.first(where: { $0.period == "today" })?.totals
-		else {
-			return nil
-		}
-		return preferences.menuBarValue == .cost ? costText(totals) : DesktopFormat.tokens(totals.tokens)
+		if preferences.menuBarValue == .cost { return money(client: client, period: "today").text }
+		guard !hasSchemaSignal, let (_, period) = usage(client: client, period: "today") else { return "—" }
+		return DesktopFormat.tokens(period.totals.tokens)
 	}
 
 	var menuBarBadged: Bool { presentation.isBadged || hasSchemaSignal }
@@ -1817,173 +1848,30 @@ final class MenuBarViewModel {
 		}
 	}
 
-	private func pricingDisplay(_ p: DesktopPricingReportV1) -> (label: String, amount: String?) {
-		let api = p.apiEquivalent
-		if api.status == "complete", let amount = api.amount {
-			return (t(DesktopCopy.pricingAPI), pricedMoney(amount, currency: api.currency))
-		}
-		if let amount = api.knownAmount {
-			return (t(DesktopCopy.pricingKnown), pricedMoney(amount, currency: api.currency))
-		}
-		if let reference = p.reference, let amount = reference.amount,
-			["standard", "as_of_date", "legacy_catalog", "assumed_5m"].contains(reference.basis)
-		{
-			return (t(DesktopCopy.pricingReference), pricedMoney(amount, currency: reference.currency))
-		}
-		return (t(DesktopCopy.pricingUnavailable), nil)
-	}
-
-	private func pricingText(_ p: DesktopPricingReportV1?, empty: Bool = false) -> String {
-		guard let p else {
-			return empty ? "\(t(DesktopCopy.pricingAPI)) \(pricedMoney("0", currency: "USD"))" : t(DesktopCopy.pricingUnavailable)
-		}
-		let display = pricingDisplay(p)
-		return display.amount.map { "\(display.label) \($0)" } ?? display.label
-	}
-
-	private func pricingRow(_ row: DesktopPricingRowV1, id: String, label: String, modelName: String? = nil,
-		client: String? = nil, showEstimate: Bool = false) -> ShareRow {
-		let estimate = showEstimate && row.key != "unattributed" && row.pricing.providerEstimate != nil
-			? pricingEstimate(row.pricing.providerEstimate)
-			: nil
-		return ShareRow(id: id, label: label, modelName: modelName, clientLabel: client, value: pricingText(row.pricing),
-			share: shareFraction(row.share), shareText: DesktopFormat.percent(row.share), estimate: estimate)
-	}
-
-	private func pricedMoney(_ value: String, currency: String) -> String {
-		Decimal(string: value, locale: Locale(identifier: "en_US_POSIX"))?
-			.formatted(.currency(code: currency).locale(DesktopLocale.current)) ?? value
-	}
-
 	private func executionTierLabel(_ tier: String) -> String {
-		if tier.isEmpty || tier == "unknown" { return t(DesktopCopy.pricingUnknownTier) }
-		return tier.replacingOccurrences(of: "_", with: " ").capitalized
-	}
-
-	private func pricingEstimate(_ estimate: DesktopPricingAmountV1?) -> String {
-		let label = estimate?.status == "partial" ? DesktopCopy.pricingKnownEstimate : DesktopCopy.pricingProviderEstimate
-		let amount = (estimate?.amount ?? estimate?.knownAmount).map {
-			pricedMoney($0, currency: estimate?.currency ?? "USD")
+		switch tier {
+		case "", "unknown": t(DesktopCopy.pricingUnknownTier)
+		case "standard": t(DesktopCopy.tierStandard)
+		case "fast": t(DesktopCopy.tierFast)
+		case "ultrafast": t(DesktopCopy.tierUltrafast)
+		case "batch": t(DesktopCopy.tierBatch)
+		case "flex": t(DesktopCopy.tierFlex)
+		default: tier.replacingOccurrences(of: "_", with: " ").capitalized
 		}
-		return "\(t(label)) · \(amount ?? t(DesktopCopy.pricingUnavailable))"
 	}
 
-	private func pricingDiagnostics(_ pricing: DesktopPricingReportV1) -> [String] {
-		var values = [pricingEstimate(pricing.providerEstimate)]
-		let reasons = [
-			"activity_coverage_unavailable": DesktopCopy.pricingGuardianCoverage,
-			"model_unresolved": DesktopCopy.pricingReasonModel,
-			"historical_rule_missing": DesktopCopy.pricingReasonHistorical,
-			"effective_boundary_unverified": DesktopCopy.pricingReasonBoundary,
-			"service_tier_unverified": DesktopCopy.pricingReasonTier,
-			"context_policy_unverified": DesktopCopy.pricingReasonContext,
-			"invocation_boundary_unverified": DesktopCopy.pricingReasonInvocation,
-			"cache_write_ttl_unverified": DesktopCopy.pricingReasonTTL,
-			"component_unmetered": DesktopCopy.pricingReasonUnmetered,
-			"conflicting_counts": DesktopCopy.pricingReasonCounts,
-			"provider_route_unverified": DesktopCopy.pricingReasonRoute,
-			"activity_unverified": DesktopCopy.pricingReasonActivity,
-			"pricing_rule_conflict": DesktopCopy.pricingReasonConflict,
-			"pricing_selector_unverified": DesktopCopy.pricingReasonSelector,
-		]
-		values += pricing.reasons.map { reasons[$0].map { t($0) } ?? $0 }
-		if let reference = pricing.reference, let text = pricingDiagnosticReference(reference) {
-			values.append(text)
-		}
-		for reference in pricing.referenceDetails ?? [] {
-			if let text = pricingDiagnosticReference(reference) {
-				values.append(t(DesktopCopy.pricingReferenceSubset) + "\n" + text)
-			}
-		}
-		for source in pricing.sources ?? [] {
-			var detail = [source.ruleID]
-			if let from = source.effectiveFrom { detail.append(t(DesktopCopy.pricingEffectiveFrom, pricingBoundary(from))) }
-			if let until = source.effectiveUntil { detail.append(t(DesktopCopy.pricingEffectiveUntil, pricingBoundary(until))) }
-			values.append(detail.joined(separator: " · ") + "\n" + source.sourceURL)
-		}
-		return values
-	}
-
-	private func pricingBoundary(_ boundary: DesktopPricingBoundaryV1) -> String {
-		[boundary.value, boundary.timeZone].compactMap { $0 }.joined(separator: " · ")
-	}
-
-	private func pricingDiagnosticReference(_ ref: DesktopPricingReferenceV1) -> String? {
-		let amount: String
-		if let lower = ref.lower, let upper = ref.upper {
-			amount = pricedMoney(lower, currency: ref.currency) + "\u{2060}–\u{2060}" + pricedMoney(upper, currency: ref.currency)
-		} else if let raw = ref.amount {
-			amount = pricedMoney(raw, currency: ref.currency)
-		} else {
-			return nil
-		}
-		let tier = executionTierLabel(ref.tier ?? "")
-		let basis: String
-		switch ref.basis {
-		case "as_of_date": basis = t(DesktopCopy.pricingAsOf, ref.asOf ?? "—")
-		case "legacy_catalog": basis = t(DesktopCopy.pricingLegacyCatalog)
-		case "requested_tier": basis = t(DesktopCopy.pricingRequestedTier, tier)
-		case "standard": basis = t(DesktopCopy.pricingTierAssumed, tier)
-		case "per_request_context": basis = t(DesktopCopy.pricingContextAssumed)
-		case "assumed_5m": basis = t(DesktopCopy.pricingTTLAssumed, "5m")
-		case "cache_write_ttl_range":
-			basis = t(DesktopCopy.pricingTTLAssumed, (ref.ttlCandidates ?? []).joined(separator: "/")) + " · " + tier
-		default: basis = ref.basis
-		}
-		return "\(t(DesktopCopy.pricingReference)) \(amount)\n\(basis)"
-	}
-
-	func costText(_ totals: DesktopPresentationTotalsV1) -> String {
-		DesktopFormat.cost(totals.providerCost, known: totals.knownProviderCost, approximate: totals.providerCost == nil)
-	}
-
-	func costText(_ value: DesktopPresentationValueV1) -> String {
-		DesktopFormat.cost(value.providerCost, known: value.providerCost, approximate: value.costIncomplete)
-	}
-
-	private func trendBucket(
-		id: String,
-		label: String,
-		value: DesktopPresentationValueV1,
-		inWindow: Bool,
-		pricing: DesktopPricingReportV1? = nil,
-		useNewPricing: Bool = false,
-		costComparable: Bool = false
-	) -> TrendBucket {
-		let cost = useNewPricing ? pricingText(pricing, empty: value.events == 0) : costText(value)
-		let amount = costComparable ? Double(pricing?.apiEquivalent.amount ?? "") ?? 0 : Double(value.tokens)
+	private func trendBucket(id: String, label: String, value: DesktopPresentationValueV1?, cost: PanelMoney, byTokens: Bool) -> TrendBucket {
+		let tokens = value?.tokens ?? 0
+		let events = value?.events ?? 0
 		return TrendBucket(
 			id: id,
 			label: label,
-			tokens: value.tokens,
-			events: value.events,
-			cost: cost,
-			magnitude: useNewPricing ? amount : costMagnitude(value),
-			inWindow: inWindow,
-			accessibilityValue: "\(cost), \(DesktopFormat.tokens(value.tokens)), \(t(DesktopCopy.trendEvents, value.events))"
+			tokens: tokens,
+			events: events,
+			cost: cost.text,
+			magnitude: byTokens ? Double(tokens) : cost.number ?? 0,
+			inWindow: value != nil,
+			accessibilityValue: "\(cost.text), \(DesktopFormat.tokens(tokens)), \(t(DesktopCopy.trendCalls, events))"
 		)
-	}
-
-	private func emptyHourlyTrendBucket(hour: Int, useNewPricing: Bool = false) -> TrendBucket {
-		let cost = useNewPricing ? pricingText(nil, empty: true) : DesktopFormat.cost("0", known: "0", approximate: false)
-		return TrendBucket(
-			id: "hour.\(hour)",
-			label: DesktopFormat.hourWindow(hour),
-			tokens: 0,
-			events: 0,
-			cost: cost,
-			magnitude: 0,
-			inWindow: false,
-			accessibilityValue: "\(cost), \(DesktopFormat.tokens(0)), \(t(DesktopCopy.trendEvents, Int64(0)))"
-		)
-	}
-
-	private func costMagnitude(_ value: DesktopPresentationValueV1) -> Double {
-		let cost = Double(value.providerCost) ?? 0
-		return cost > 0 ? cost : Double(value.tokens)
-	}
-
-	private func shareFraction(_ raw: String?) -> Double {
-		min(1, max(0, (Double(raw ?? "0") ?? 0) / 100))
 	}
 }

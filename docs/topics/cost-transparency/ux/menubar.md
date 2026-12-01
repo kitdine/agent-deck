@@ -5,6 +5,8 @@ created: 2026-11-18
 
 # 菜单栏计价展示
 
+> v0.8.0 起，本文涉及的菜单栏版式、文案、金额写法、悬停与提示条以 [`docs/specs/cli-design.md`](../../../specs/cli-design.md) 的 Menu-bar 各条和 [产品原型](../../../../prototype/README.md) 的「菜单栏条件总览」为准；本文其余契约与当时的标本记录不变。
+
 沿用共享 [产品原型](../../../../prototype/README.md) 的期间金额位置和 280/420 宽度。主金额从 `pricing.api_equivalent` 读取，同一筛选范围的渠道估算仅在详情显示。按日期、客户端或执行档切换时，标签和覆盖跟随相同范围。[计价契约](../architecture.md)
 
 | Amount | 中文标本 | English specimen |

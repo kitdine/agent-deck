@@ -1,6 +1,6 @@
 ---
 status: active
-version: 40
+version: 41
 updated: 2026-11-30
 created: 2026-07-14
 ---
@@ -2359,7 +2359,7 @@ removes only derived session state; core defaults and overrides survive.
 ### Desktop Snapshot Contract
 
 `agentdeck --format json desktop snapshot --wire-version 1 --recent-limit N`
-is the v0.5.0 desktop refresh boundary. `N` defaults to `5` and must be from
+is the v0.5.0 desktop refresh boundary. `N` defaults to `6` and must be from
 `1` through `20`. The command accepts no positional arguments and rejects text
 or NDJSON output. Unsupported wire versions return typed code
 `unsupported_wire_version`; an out-of-range recent limit returns
@@ -2377,7 +2377,9 @@ coherent refresh result with:
   provider name, selected time, and whether the selected route used a wrapper;
 - `usage.available`, the current local-day half-open range, bounded token/count
   totals, nullable complete and known costs, explicit `pricing_complete`, an
-  unpriced-component count, and usage-level warnings;
+  unpriced-component count, and usage-level warnings; period totals may add
+  `cache_write_1h_tokens`, the one-hour part of `cache_write_tokens`, omitted when
+  zero or not reported;
 - `sessions.available`, total indexed sessions, and at most `recent-limit`
   stable recent rows containing client, session ID, project label, model,
   and first/last times;
@@ -2461,26 +2463,72 @@ write action; it holds no state of its own that matters.
 - **Quota presentation.** Codex and Claude use the same menu-bar card and Widget
   layout; plan, sign-in, source and percentage rules are in Subscription Quota.
 - **Menu-bar surface.** Five panels — quota, usage, breakdown, attribution, and
-  sessions — plus an unfiltered rhythm block, a notice strip carrying refresh,
-  Widget-publication, schema and health detail, and a provider footer. Client
-  and period filters govern the applicable data panels. Successful-data age,
-  full-refresh attempt, and Widget publication state remain independent: prior
-  data stays visible while running or failed, and a Widget publication failure
-  never marks current menu-bar data stale or badged. The three work-signal modules read the selected
-  Client-by-Period wire items and render captured summary cards plus Activity,
-  Workflow, and Tooling detail views. Each family independently retains the
-  `Not captured yet` form only when that family is unavailable; an otherwise
-  captured scope with no item renders an honest empty or em-dash state without
-  hiding captured sibling families.
-- **Health notices.** A running scan (`scan_lock` / `lock_live`) and any
-  `launchservices` state are shown in Health as normal rows and are not counted
-  in the notice strip; every other warning and error still is. The count in the
-  health notice is the number of rows Health shows as not passed. Health lists
-  those rows first and folds the rest behind one "N checks passed" row. Serving a persisted publication re-evaluates its lock and `installation`
-  rows.
+  sessions — under one header, plus a notice strip and a provider footer. Widths
+  are 280 and 420 points. Client and period filters govern the applicable
+  panels. Successful-data age, full-refresh attempt, and Widget publication state
+  remain independent: prior data stays visible while running or failed, and a
+  Widget publication failure never marks current menu-bar data stale or badged.
+  The header carries the age of the snapshot alone; past six hours it says it is
+  the last one. A refresh over data already shown is a thin line under the title
+  bar, drawn only once the helper has reported progress.
+- **Menu-bar amounts.** An amount has three forms: `$19.58` when complete,
+  `≈$19.58` when a part is unknown, `—` when nothing is known. No label names the
+  kind of amount, and an unknown cost of zero is never `$0.00`. Client segments drop
+  the cents from $100 up. The reason of an amount that is not complete is the
+  header amount's explanation. Tokens are `K`/`M`/`B`; a share has at most one
+  decimal and reads `<0.1%` instead of `0%`; coverage reads 100% only when no call
+  is unpriced.
+- **Menu-bar explanations.** One hover implementation serves the whole panel: it
+  appears after one second of pointer or keyboard rest, disappears on leaving,
+  scrolling, clicking or Escape, is drawn over the panel without moving anything
+  or taking focus, stays inside the panel, and is exposed as the element's
+  accessibility hint.
+- **Menu-bar pages.** *Quota* has one card per client: name and plan, read time,
+  windows with their bars, reset allowance, sign-in. A client's reset credits open
+  beside the panel, or over it when neither side has room, in a window that never
+  becomes key. *Usage* shows the period's bars (24 hours or the days), three
+  figures, and the unfiltered rhythm: active days, weekly hours, 90 days coloured
+  by tokens, longest run, late-night and weekend shares. *Breakdown* ranks models
+  by tokens, splits tokens into input, output, cache read and cache write (its
+  one-hour portion in the explanation when the helper reports it), and adds
+  client subtotals. *Attribution* shows amounts: quality, providers, models,
+  execution tiers when more than one tier occurs, and coverage with the unpriced
+  models.
+  Lists show four rows and open in place; a bar is never shorter than 1.5 % of its
+  track. A stacked part keeps at least 5 points. A provider bar also reserves
+  at least 2 points per positive part plus any gaps between parts.
+  *Sessions* shows the scope control, three figures, the work signals, projects
+  (six, then up to the helper's list) and the six most recent sessions. Session
+  and project duration summaries count only time within the selected period.
+  Each recent row and detail shows that session's full duration. A session's
+  detail replaces only that list, scrolls only as far as its card needs, and
+  returns to the row and position it was opened from; Escape closes the detail
+  before the panel. A retained result is displayed only while its own window
+  is valid. Re-reading the shown selection leaves the scope control usable;
+  another selection's pending read or a failed read does not.
+- **Work signals.** The three modules read the selected Client-by-Period wire
+  items and render captured summary cards plus Activity, Workflow, and Tooling
+  detail views. Each family independently retains the `Not captured yet` form only
+  when that family is unavailable; an otherwise captured scope with no item renders
+  an honest empty or em-dash state without hiding captured sibling families.
+- **Older helpers.** Without the price projection the panel falls back to the
+  period totals; without provider rows providers are summed from the quality rows;
+  the one-hour explanation is shown when the helper supplies that count.
+  Unknown session and project durations read `—`. App Group Widget snapshots
+  keep the existing token dictionary and period totals. The optional one-hour
+  count in the helper's period totals is read by the host for its explanation.
+- **Health notices.** The strip carries only what needs the user: a failed
+  refresh, a failed Widget publication, a schema-ahead state, unreadable data, a
+  condition with a classified recovery, a failed check, and a domain that could not
+  be read. Warnings without a recovery and data notes appear in Health and can
+  mark its button. A normal scan (`lock_live`) and exempt LaunchServices
+  warnings (`launchservices_conflict`, `launchservices_stale`, or
+  `launchservices_unknown`) count as passed checks. Health lists issues first
+  and folds passed checks behind one "N checks passed" row. Serving a persisted publication re-evaluates its lock
+  and `installation` rows.
 - **Schema-ahead presentation.** A health check with code `schema_ahead` adds
   one error notice opening Health, after offline/failing notices. It suppresses
-  only the partial notice and `provider_unavailable` / `usage_unavailable`;
+  only `provider_unavailable` / `usage_unavailable`;
   independent warnings, including `sessions_unavailable`, remain. The
   health-count notice remains when another check did not pass. Unavailable panel bodies,
   provider footer and switching popover name the cause. Health discloses localized
@@ -3532,6 +3580,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 41 | 2026-11-30 | Menu-bar panel for v0.8.0: three amount forms, one hover explanation, the content of the five pages, reset credits beside the panel, a session detail that replaces only the recent list, a notice strip limited to what needs the user, and the presentation of older helpers. |
 | 40 | 2026-11-30 | Sets models.dev as the current catalog, with LiteLLM fallback, dated rules, and explicit component overrides. Price imports atomically activate the selected immutable snapshot. Price estimates use per-request context and confirmed route multipliers. Missing cache-write TTL uses five-minute pricing. `pricing.cost` and the affected model names carry the completeness contract to CLI and desktop wire v1. Parser 10 enriches Codex facts as sources change. Core schema is 39. |
 | 39 | 2026-11-30 | Classifies claude-mem observer, local-command-only Claude and Codex guardian-review sessions as Auxiliary through built-in rules without configuration; claude-mem mapping becomes a neutral optional source. Adds content-free session record facts with bounded completion of earlier index rows, keeps session starts from untimed records, bounds telemetry status and stored records without usage, and keeps running scans and other registered builds out of the notice strip. `launchservices_unknown` becomes an `ok` check, and the health notice counts the rows Health shows as not passed. Sessions are grouped into projects by one function that joins worktrees and repository subdirectories to their repository, and no session is left without a project; `session list`, `session show`, and the desktop scope view add local titles, `project_label`, `projects[]`, and `projects_more`. Portable backups drop titles. Period aggregates use only the portion of each selected session inside the calendar window, and individual spans remain complete. |
 | 38 | 2026-11-29 | Reconciles claude-local-quota (core schema 39): Claude quota reads the non-credential account and quota cache fields of the local `.claude.json` first and schedules background `claude -p /usage` by cache age and recent resets; per-window sources and observation times, `claude_local_cache` and `claude_local_config` source values, `seven_day_model:<slug>` window keys; Claude `attribution_confirmed` and three-valued `identity.quota_association`; `agentdeck quota` merges the local cache in memory without probing or writing and prints no reset-allowance line when neither count is readable; explicit Claude samples may take local endpoints and write the ordinary cache only for the baseline account, with the earlier rules when no local account object is read; unified Codex and Claude quota card and Widget layout, and one window percentage format in the menu bar, the Widget and `agentdeck quota` text. Credentials, the OAuth usage API and account endpoints stay out of scope. |

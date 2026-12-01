@@ -221,16 +221,16 @@ export function runProbe() {
 
     click(tabButton("attribution"));
     await wait(60);
-    const codexTrust = $(".data-row b")?.textContent;
+    const codexTrust = $("[data-bd-card=quality] .bd-primary")?.textContent;
     click($$(".segmented.clients button")[2]);
     await wait(60);
-    check("归因随客户端联动（这是 v6 不动的地方）", $(".data-row b")?.textContent !== codexTrust);
+    check("归因随客户端联动（这是 v6 不动的地方）", $("[data-bd-card=quality] .bd-primary")?.textContent !== codexTrust);
 
     // 时段联动归因：数据侧还需要补 period 分组，界面先按联动设计
-    const claudeToday = $(".data-row b")?.textContent;
+    const claudeToday = $("[data-bd-card=quality] .bd-primary")?.textContent;
     click($$(".segmented.periods button")[2]);
     await wait(60);
-    check("归因随时段联动", $(".data-row b")?.textContent !== claudeToday);
+    check("归因随时段联动", $("[data-bd-card=quality] .bd-primary")?.textContent !== claudeToday);
 
     click($$(".segmented.clients button")[0]);
     click($$(".segmented.periods button")[0]);
@@ -285,18 +285,84 @@ export function runProbe() {
     check("Esc 关闭确认框", !$(".dialog"));
 
     // 健康提示：在内容区顶部，点进去是二级页面而不是就地展开
-    const notice = $("button.notice");
-    check("异常时出现健康提示条", !!notice);
+    const healthState = (name) => click($(`[data-stage-axis="health"] button[data-value="${name}"]`));
+    check("只有警告时不出提示条，页脚图标带小点", !$(".notice") && !!$(".health-entry.has-warn i"));
     check("footer 只剩服务商一行", $$(".popover > footer > *").length === 1);
     check("更新时间在右上角", !!$(".header-right .freshness"));
+    click($(".health-entry"));
+    await wait(60);
+    check("健康图标进入健康详情", $$(".list-row").length >= 5 && !!$(".detail-head"));
+    click($(".detail-head button"));
+    await wait(60);
+    for (const name of ["scanLive", "stateLive"]) {
+      healthState(name);
+      await wait(60);
+      check(`${name} 不出提示条，图标也不带点`, !$(".notice") && !$(".health-entry i"));
+    }
+    healthState("extensionStale");
+    await wait(60);
+    const notice = $("button.notice");
+    check("需要处理时出现健康提示条", !!notice);
     check("提示条在内容区内，不覆盖内容", !!$(".scroll .notices"));
     click(notice);
     await wait(60);
-    check("健康详情是二级页面", $$(".list-row").length >= 5 && !!$(".detail-head"));
+    check("健康详情是二级页面", !!$(".detail-head"));
     check("健康详情不挤占 footer", !$(".popover > footer .notices"));
     click($(".detail-head button"));
     await wait(60);
     check("能从健康详情返回", !$(".detail-head"));
+    healthState("baseline");
+    await wait(60);
+
+    // 悬停说明：1 秒后出现、离开即消失、不移动布局；键盘聚焦同样可达，Escape 关闭。
+    const hintTarget = $('[data-hint="money"]');
+    const layout = () =>
+      $$(".popover > *:not(.hint-bubble)")
+        .map((node) => {
+          const box = node.getBoundingClientRect();
+          return [box.x, box.y, box.width, box.height].join();
+        })
+        .join("|");
+    const still = layout();
+    hover(hintTarget);
+    await wait(800);
+    check("悬停 0.8 秒时说明还没有出现", !$(".hint-bubble"));
+    await wait(350);
+    check("悬停 1 秒后说明出现且布局不动", !!$(".hint-bubble") && layout() === still);
+    const bubble = $(".hint-bubble")?.getBoundingClientRect();
+    const frame = $(".popover").getBoundingClientRect();
+    check("说明不超出面板", !!bubble && bubble.left >= frame.left && bubble.right <= frame.right);
+    leave(hintTarget);
+    await wait(40);
+    check("离开后说明立即消失且布局不动", !$(".hint-bubble") && layout() === still);
+    hover(hintTarget);
+    await wait(300);
+    leave(hintTarget);
+    await wait(1100);
+    check("提前离开不会再弹出", !$(".hint-bubble"));
+    hintTarget.focus();
+    await wait(1150);
+    check("键盘聚焦同样可达", !!$(".hint-bubble"));
+    key(window, "Escape");
+    await wait(40);
+    check("Escape 关闭说明", !$(".hint-bubble"));
+    hintTarget.blur();
+
+    const clientTabs = () => $$(".segmented.clients button").map((node) => node.getBoundingClientRect().height);
+    const tabHeight = clientTabs()[0];
+    check("客户端三格等高", clientTabs().every((height) => height === tabHeight));
+    click($('[data-stage-axis="money"] button[data-value="split"]'));
+    await wait(60);
+    check(
+      "没有金额的一端只写 —，三格仍等高",
+      $$(".segmented.clients b")[1].textContent === "—" && clientTabs().every((height) => height === tabHeight),
+    );
+    check(
+      "金额处不出现计价名词",
+      !/等价|参考|已知|不可用|equivalent|reference|known/i.test($$(".segmented.clients, .hero, .menubar-item").map((node) => node.textContent).join(" ")),
+    );
+    click($('[data-stage-axis="money"] button[data-value="normal"]'));
+    await wait(60);
 
     // 会话 tab 的三块信号进得去、回得来，且详情态 tab 仍保持选中
     click(tabButton("sessions"));
@@ -321,7 +387,7 @@ export function runProbe() {
       click($(".detail-head button"));
       await wait(60);
     }
-    check("待采集总览保留三种信号入口", $$(".signal-card").length === 3);
+    check("待采集总览保留三种信号入口并标为待采集", $$(".signal-card .pending-flag").length === 3);
     click(stateButton("normal"));
     await wait(60);
 
@@ -732,6 +798,10 @@ export function runProbe() {
     check("悬停官方重置次数直接弹出明细", !!$(".quota-flyout"));
     check("明细弹层里逐条列出重置次数", ($$(".quota-credits li").length ?? 0) > 0);
     check("重置明细不重复显示不可用总数", !$(".quota-flyout-note"));
+    const fill = (node) => getComputedStyle(node).backgroundColor;
+    check("明细底色与主面板一致", fill($(".quota-flyout")) === fill($(".popover")));
+    check("明细每条是与额度卡同底色的卡片", $$(".quota-credits li").every((node) => fill(node) === fill(card("codex"))));
+    check("可用的明细只写到期倒计时，不写状态词", $$(".quota-credits b").every((node) => node.textContent !== dict().quota.creditStatus.available));
 
     // 触发行 → 通路 → 明细 → 继续阅读 → 离开。这一段是 SQ-MB-R1-F1 的回归。
     // 关键是走真实坐标：先前这里紧接着派发 leave(触发行) 与 hover(明细)，
