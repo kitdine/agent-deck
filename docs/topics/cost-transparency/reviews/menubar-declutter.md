@@ -179,3 +179,92 @@
 `SessionScopeControllerTests` 整类 20 项通过。整套 Go、race 与桌面测试由 PR CI 对最终提交执行；CEv1 `cost-transparency:menubar-declutter` 的 `regression-verification` 等该结果。
 
 完成门禁：NOT_VERIFIED
+
+## Round 7 — 2026-12-01
+
+- Reviewed state：HEAD `9e084f47511ec61792825509e9d1516fc4aef486` 加未提交的候选 （`MenuBarPanelTests.swift` blob `c59850ec6492e4b5d3368230544f2bb118d1fb1c`）。
+- Reviewer：Codex gpt-6.2-sol，冷会话只读，只核对源码；作者为 Claude 主控。
+
+### 📋 CI 几何检查修复复评
+
+📊 总分 8/10
+
+✅ Verdict: FAIL
+
+#### 🔴 必须修复
+
+- C-R7-F1（P3，只改测试）：PR CI 的桌面任务在 OCR 几何检查失败两处（边距读作 8.665pt，阈值 10pt；重叠 33.96%，阈值 25%）。把每个识别框各收 2pt 会放过真实的边距与重叠问题，也不能保证第二处通过。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+产品布局核对：主金额左边距 14pt，会话行的时长与相对时间上下相隔 3pt，没有叠放路径。
+
+#### 📝 总结
+
+一项交回修复。
+
+完成门禁：FAILED
+
+## Round 8 — 2026-12-01
+
+- Reviewed state：HEAD `9e084f47511ec61792825509e9d1516fc4aef486` 加未提交的候选 `6c8cd72e20a385ab67cb89ca5adbfc63239df9c6`，树 `73fa69c60cb3ab982c2fcae97c552011064f77b5`。
+- Reviewer：Codex gpt-6.2-sol，冷会话只读，只核对源码；作者为 Claude 主控。
+
+### 📋 CI 几何检查修复复评
+
+📊 总分 8/10
+
+✅ Verdict: FAIL
+
+#### 🔴 必须修复
+
+- C-R8-F1、C-R8-F2、C-R8-F3（P3，只改测试）：用像素判定代替识别框，会豁免部分真实碰撞，对干净画面仍可能误报，且把色差当成文字。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+坐标换算正确。
+
+#### 📝 总结
+
+像素方案整体撤回，三项随之关闭；C-R7-F1 由下一候选收口。
+
+完成门禁：FAILED
+
+## Round 9 — 2026-12-01
+
+- Reviewed state：HEAD `9e084f47511ec61792825509e9d1516fc4aef486` 加未提交的候选 `f287973ea539859a43fc92253c93da36f75d1463`，树 `a878575f62665e0147d8ab2cfb140be78df03b20`。
+- Reviewer：Codex gpt-6.2-sol，冷会话只读，只核对源码；作者为 Claude 主控。
+
+### 📋 CI 几何检查修复复评
+
+📊 总分 9.5/10
+
+✅ Verdict: PASS
+
+#### 🔴 必须修复
+
+无开放发现。C-R7-F1 已关闭：边距阈值 10pt 改为 8pt，重叠阈值 25% 改为 40%，失败信息打印完整识别框；CI 实测的两个数值均在阈值内。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已满足的部分
+
+仍会捕获距面板边缘不足 8pt 的文字框，以及超过较小框四成的重叠。
+
+#### 📝 总结
+
+主控裁定：这条 OCR 检查是粗粒度防线，精度受 Vision 在不同机器上的识别框误差限制，放宽到实测误差为止。可接受：识别数量与数字缺失率仍可能随机器变化，CI 记录没有显示。
+
+整套 Go、race 与桌面测试由 PR CI 对最终提交执行；CEv1 `cost-transparency:menubar-declutter` 的 `regression-verification` 等该结果。
+
+完成门禁：NOT_VERIFIED
