@@ -2941,9 +2941,9 @@ func (s *Service) EarliestEventAt(ctx context.Context) (*time.Time, error) {
 }
 
 type statsAccumulator struct {
-	pricing                                       pricingReportFold
-	tokens, input, output, cachedRead, cacheWrite int64
-	events, priced, unpriced                      int64
+	pricing                                                     pricingReportFold
+	tokens, input, output, cachedRead, cacheWrite, cacheWrite1h int64
+	events, priced, unpriced                                    int64
 	// wrapperEvents is only counted on the provider dimension, where the
 	// route is reported metadata; every other dimension leaves it zero.
 	wrapperEvents                     int64
@@ -3029,6 +3029,7 @@ func (a *statsAccumulator) addWithParsedCosts(event storedEvent, result Result, 
 			cacheWrite = event.Tokens["cache_creation_tokens"]
 		}
 		a.cacheWrite += cacheWrite
+		a.cacheWrite1h += event.Tokens["cache_write_1h_tokens"]
 	}
 	a.events++
 	a.sessions[event.Client+"\x00"+event.SessionID] = struct{}{}

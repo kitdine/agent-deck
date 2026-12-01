@@ -29,6 +29,7 @@ created: 2026-11-18
 | 3. `request-pricing` | [x] | [x] |
 | 4. `pricing-reporting` | [x] | [x] |
 | 5. `models-dev-pricing` | [x] | [x] |
+| 6. `menubar-declutter` | [x] | [x] |
 
 ## 实现边界
 
@@ -58,6 +59,11 @@ created: 2026-11-18
 
 - v0.8.0-rc.1 本机验收后的修订，依赖 `pricing-reporting`。默认费率改用 models.dev 的原厂目录，叠加有明确证据的官方订阅规则与历史区间；地区与端点退出计价。负责 `internal/usage` 的目录装载、选价、逐调用金额与事实回填，`tools/genprices` 的快照生成与刷新检查，`price update` 的来源，以及 CLI、桌面 wire、菜单栏读取的单一金额。界面仅展示一个金额，说明放入悬停。
 - 验收 L3。覆盖单价与分档手算样本、缺价隔离、共享 coordinator 路径的惰性回填、从 rc.1 升级与回退到 rc.1 的真实二进制回放、读写并发和刷新检查，并在真实状态的只读拷贝上核对最终数字。
+
+### 6. `menubar-declutter`
+
+- v0.8.0-rc.1 本机使用后的修订，依赖 `models-dev-pricing` 与会话归类修复。菜单栏五页、头部、提示条与重置弹框按用户逐页确认的原型重做：金额只有 `$`、`≈$`、`—` 三种形式，说明放入停留 1 秒的悬停；构成只讲 Token，归因只讲金额；会话详情在「最近」卡片内打开。负责 `apps/macos/AgentDeckApp` 的面板视图与模型、`prototype/` 的对应条件图、`cache_write_1h_tokens` 与最近六条的桌面 wire。小组件与 App Group 不变。
+- 验收 L3。原生与原型逐图比对，覆盖中英、280/420、深浅与数据缺失条件；鼠标、键盘、滚动、悬停与跨日边界有行为断言；会话标题与标识不进入 App Group。
 
 ## 交接顺序
 

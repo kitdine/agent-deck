@@ -298,6 +298,25 @@ func TestServingSnapshotHonorsTheRequestedRecentLimit(t *testing.T) {
 	if !full.Header.SessionPrepared || len(full.Payload.Data.Sessions.Items) != DefaultRecentLimit {
 		t.Fatalf("fixture did not publish the default limit: %+v", full.Payload.Data.Sessions)
 	}
+	checkPanelRows := func(label string, view *SessionScopeView) {
+		t.Helper()
+		if view == nil || !view.Available || len(view.Recent) != 6 || view.Recent[0].SessionID != "bg-6" || view.Recent[5].SessionID != "bg-1" {
+			t.Fatalf("%s did not return the six most recent sessions: %+v", label, view)
+		}
+	}
+	checkPanelRows("initial publication", full.Payload.Data.SessionScopeView)
+	selected := readScope(t, s, "work", "codex", "7d", DefaultRecentLimit)
+	checkPanelRows("explicit selection", &selected)
+	batch := s.SessionScopeDefaultBatch(ctx, DefaultRecentLimit)
+	var preloaded *SessionScopeView
+	for i := range batch.Views {
+		if selection := batch.Views[i].Selection; selection != nil && selection.Client == "codex" && selection.Period == "7d" {
+			preloaded = &batch.Views[i]
+			break
+		}
+	}
+	checkPanelRows("preloaded selection", preloaded)
+
 	for _, test := range []struct {
 		limit, want int
 		cached      bool

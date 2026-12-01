@@ -5,6 +5,8 @@ created: 2026-11-17
 
 # 订阅账号与套餐辨识 — 菜单栏
 
+> v0.8.0 起，本文涉及的菜单栏版式、文案、金额写法、悬停与提示条以 [`docs/specs/cli-design.md`](../../../specs/cli-design.md) 的 Menu-bar 各条和 [产品原型](../../../../prototype/README.md) 的「菜单栏条件总览」为准；本文其余契约与当时的标本记录不变。
+
 范围：菜单栏「额度」页每张客户端卡片新增的「当前登录」区域、套餐展示名、登录上下文失效与 usage 解析细分文案。页签条、卡片顺序、窗口行、重置三语义、额度时间与 [subscription-quota 的菜单栏额度 UX](../../subscription-quota/ux/menubar-quota.md) 相同，本文不重述，只写差异。
 
 本文是 surface framework；字段由 [`architecture.md`](../architecture.md) 供给或拒绝。本文与原型冲突时以原型为准。

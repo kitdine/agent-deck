@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { CheckCircle, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
+import { Hint } from "./Hint.jsx";
 
 export const SCAN_PHASES = ["waiting", "checking", "importing", "usage-complete", "statistics", "completed", "partial", "failed"];
 const sequence = SCAN_PHASES.slice(0, 6);
@@ -46,12 +47,20 @@ export function ScanStageControls({ scan, lang, attached = true }) {
   </section>;
 }
 
-export function ScanStatus({ scan, lang, empty = false }) {
+export function ScanStatus({ scan, lang, empty = false, quiet = false }) {
   const t = copy[lang];
   const failure = ["failed", "partial"].includes(scan.phase);
   const known = !["waiting", "checking"].includes(scan.phase);
   const usageDone = ["usage-complete", "statistics", "completed", "partial", "failed"].includes(scan.phase);
   const sessionDone = ["statistics", "completed"].includes(scan.phase);
+  // 已有快照时，进行中的扫描只是标题栏下的一条细线；数字在悬停里。失败才展开成卡片。
+  if (quiet && !failure) {
+    const lines = [t[scan.phase], known ? `${t.usage} ${usageDone ? t.complete : "640 / 1,720"} · ${t.session} ${sessionDone ? t.complete : usageDone ? "1,280 / 1,720" : "512 / 1,720"}` : null].filter(Boolean);
+    return <section className="scan-line" data-scan-status data-phase={scan.phase}>
+      <span className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">{t[scan.phase]}</span>
+      {scan.active && <Hint id="scan" lines={lines} className="scan-line-track"><i style={{ width: { waiting: "6%", checking: "14%", importing: "38%", "usage-complete": "72%", statistics: "92%" }[scan.phase] }} /></Hint>}
+    </section>;
+  }
   const Icon = failure ? WarningCircle : scan.phase === "completed" ? CheckCircle : SpinnerGap;
   return <section className={"scan-status" + (failure ? " scan-error" : "") + (empty ? " scan-empty-status" : "")} data-scan-status data-phase={scan.phase}>
     <div className="scan-status-title" role="status" aria-live="polite" aria-atomic="true">

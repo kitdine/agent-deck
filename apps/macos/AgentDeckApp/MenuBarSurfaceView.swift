@@ -15,6 +15,15 @@ enum DesktopVisualTheme {
 		adaptive(light: 0x3FA08A, dark: 0x3FA08A),
 		adaptive(light: 0xCF8B5C, dark: 0xCF8B5C),
 	]
+	/// From nothing to the busiest step of the rhythm charts.
+	static let levels = [
+		adaptive(light: 0xE9EEF5, dark: 0x182029),
+		adaptive(light: 0xCFE0F7, dark: 0x16324F),
+		adaptive(light: 0xA5C8F0, dark: 0x1B4C7D),
+		adaptive(light: 0x6EA6E6, dark: 0x2268AD),
+		adaptive(light: 0x3D84D8, dark: 0x3184D6),
+		adaptive(light: 0x1C63BB, dark: 0x57A3F0),
+	]
 	static let background = adaptive(light: 0xF7F9FC, dark: 0x0B0E13)
 	static let surface = adaptive(light: 0xFFFFFF, dark: 0x141922)
 	static let surfaceRaised = adaptive(light: 0xF2F5F9, dark: 0x1A202A)
@@ -68,7 +77,7 @@ private struct DesktopSelectedSegmentStyle: ViewModifier {
 			if selected {
 				RoundedRectangle(cornerRadius: 6, style: .continuous)
 					.fill(DesktopVisualTheme.surface)
-					.shadow(color: .black.opacity(0.26), radius: 1, y: 1)
+					.shadow(color: .black.opacity(0.28), radius: 1, y: 1)
 			}
 		}
 	}
@@ -84,11 +93,50 @@ extension View {
 	}
 }
 
+/// Equal columns, except that a name wider than its share keeps its width and
+/// the others divide what is left.
+struct PanelTabLayout: Layout {
+	var spacing: CGFloat = 0
+
+	static func widths(minimums: [CGFloat], available: CGFloat) -> [CGFloat] {
+		var fixed = Set<Int>()
+		while fixed.count < minimums.count {
+			let rest = available - fixed.reduce(0) { $0 + minimums[$1] }
+			let share = rest / CGFloat(minimums.count - fixed.count)
+			let over = minimums.indices.filter { !fixed.contains($0) && minimums[$0] > share }
+			if over.isEmpty { return minimums.indices.map { fixed.contains($0) ? minimums[$0] : share } }
+			fixed.formUnion(over)
+		}
+		let total = max(1, minimums.reduce(0, +))
+		return minimums.map { $0 * available / total }
+	}
+
+	private func widths(_ subviews: Subviews, in total: CGFloat) -> [CGFloat] {
+		Self.widths(minimums: subviews.map { $0.dimensions(in: .zero).width },
+			available: total - spacing * CGFloat(max(0, subviews.count - 1)))
+	}
+
+	func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+		let total = proposal.replacingUnspecifiedDimensions().width
+		let heights = zip(subviews, widths(subviews, in: total)).map { $0.sizeThatFits(ProposedViewSize(width: $1, height: nil)).height }
+		return CGSize(width: total, height: heights.max() ?? 0)
+	}
+
+	func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+		var x = bounds.minX
+		for (subview, width) in zip(subviews, widths(subviews, in: bounds.width)) {
+			subview.place(at: CGPoint(x: x, y: bounds.minY), proposal: ProposedViewSize(width: width, height: bounds.height))
+			x += width + spacing
+		}
+	}
+}
+
 enum MenuBarGeometry {
 	static let defaultWidth: CGFloat = 420
 	static let narrowWidth: CGFloat = 280
 	static let maximumHeight: CGFloat = 760
 	static let screenMargin: CGFloat = 72
+	static let footerHeight: CGFloat = 38
 	static let rowMinimumHeight: CGFloat = 28
 	static let padding: CGFloat = 12
 	static let withinRow: CGFloat = 4
@@ -104,10 +152,26 @@ enum MenuBarGeometry {
 		return defaultWidth
 	}
 
+	/// Chinese glyphs stand taller than the Latin line around them.
+	static func line(_ latin: CGFloat) -> CGFloat { QuotaIdentityPunctuation.isChinese ? latin + 2 : latin }
+
+	static var isNarrow: Bool { width <= narrowWidth }
+
 	static func height(visibleFrameHeight: CGFloat) -> CGFloat {
 		max(0, min(maximumHeight, visibleFrameHeight - screenMargin))
 	}
 
+}
+
+extension PanelTone {
+	var color: Color {
+		switch self {
+		case let .series(index): DesktopVisualTheme.series[index % DesktopVisualTheme.series.count]
+		case .good: DesktopVisualTheme.good
+		case .info: DesktopVisualTheme.info
+		case .warning: DesktopVisualTheme.warning
+		}
+	}
 }
 
 extension NoticeSeverity {
@@ -119,31 +183,56 @@ extension NoticeSeverity {
 	}
 }
 
+/// What a rendering opens in advance; the App opens nothing.
+struct PanelPreset {
+	var hint: String?
+	var listsAll = false
+	var listsUnpriced = false
+	/// Draws the hint's anchor as the keyboard would.
+	var focused = false
+	var sessionDetail: String?
+	var sessionCopy: SessionCopyResult?
+	var sessionFocus: String?
+}
+
 struct MenuBarSurfaceView: View {
 	@Bindable var model: MenuBarViewModel
 	var height: CGFloat = MenuBarGeometry.maximumHeight
 	@Environment(\.accessibilityReduceMotion) private var reduceMotion
+	@State private var hints: HintController
+	@State private var scroll = PanelScroll()
+	@State private var showsKeyboardFocus = false
+	private let preset: PanelPreset
+
+	init(model: MenuBarViewModel, height: CGFloat = MenuBarGeometry.maximumHeight, preset: PanelPreset = PanelPreset(),
+		hintController: HintController? = nil) {
+		self.model = model
+		self.height = height
+		self.preset = preset
+		_hints = State(initialValue: hintController ?? HintController(pinnedID: preset.hint, pinnedFocus: preset.focused))
+	}
 
 	var body: some View {
 		VStack(spacing: 0) {
 			header
-				.padding(.horizontal, MenuBarGeometry.padding)
-				.padding(.top, MenuBarGeometry.betweenRows)
-				.padding(.bottom, MenuBarGeometry.betweenRows)
-			Group {
-				switch model.surface {
-				case .loadingSurface:
-					loadingSurface
-				case .errorSurface:
-					errorSurface
-				case .dataSurface:
-					dataSurface
-				}
+			if model.surface == .loadingSurface {
+				loadingSurface
+			} else {
+				dataSurface
 			}
 		}
-		.environment(\.schemaSignal, model.hasSchemaSignal)
 		.frame(width: MenuBarGeometry.width)
 		.frame(height: height, alignment: .top)
+		.environment(\.panelSize, CGSize(width: MenuBarGeometry.width, height: height))
+		.hintSurface(hints) { fromKeyboard in
+			if showsKeyboardFocus != fromKeyboard { showsKeyboardFocus = fromKeyboard }
+		}
+		.onChange(of: model.presentedPanel) { hints.hide() }
+		.onChange(of: model.showsHealthDetail) { hints.hide() }
+		.onReceive(NotificationCenter.default.publisher(for: NSPopover.didCloseNotification)) { _ in
+			hints.hide()
+			showsKeyboardFocus = false
+		}
 		.modifier(AcceptanceAppearance())
 		.tint(DesktopVisualTheme.accent)
 		.foregroundStyle(DesktopVisualTheme.text)
@@ -151,56 +240,65 @@ struct MenuBarSurfaceView: View {
 	}
 
 	private var loadingSurface: some View {
-		VStack(spacing: MenuBarGeometry.betweenRows) {
-			if reduceMotion {
-				Image(systemName: "hourglass").accessibilityHidden(true)
-			} else {
-				ProgressView()
+		VStack(alignment: .leading, spacing: 0) {
+			HStack(alignment: .firstTextBaseline, spacing: 8) {
+				if reduceMotion {
+					Image(systemName: "hourglass").accessibilityHidden(true)
+				} else {
+					ProgressView().controlSize(.small).frame(width: 17, height: 12)
+				}
+				Text(model.scanProgressStageText ?? t(DesktopCopy.loading))
+					.fontWeight(.semibold)
+					.accessibilityAddTraits(.updatesFrequently)
 			}
-			scanProgressStatus
+			.font(.system(size: 12))
+			.frame(minHeight: 18)
+			if let counts = model.scanProgressCounts {
+				VStack(alignment: .leading, spacing: 5) {
+					ForEach(counts, id: \.label) { count in
+						HStack(spacing: 8) {
+							Text(count.label).foregroundStyle(DesktopVisualTheme.muted)
+							Spacer(minLength: 0)
+							Text(verbatim: count.value).fontWeight(.medium).monospacedDigit()
+						}
+						.frame(minHeight: MenuBarGeometry.line(13))
+						.accessibilityElement(children: .combine)
+					}
+					if let note = model.scanProgressNote {
+						Text(note).font(.system(size: 10)).foregroundStyle(DesktopVisualTheme.muted)
+							.frame(minHeight: MenuBarGeometry.line(12))
+					}
+				}
+				.padding(.top, 9)
+			} else {
+				Text(t(DesktopCopy.scanCountUnknown)).foregroundStyle(DesktopVisualTheme.muted).padding(.top, 6)
+			}
+			Text(t(DesktopCopy.scanInitial)).foregroundStyle(DesktopVisualTheme.muted).frame(minHeight: 16).padding(.top, 6)
 		}
+		.font(.system(size: 11))
+		.lineSpacing(3)
+		.fixedSize(horizontal: false, vertical: true)
+		.padding(12)
+		.frame(maxWidth: .infinity, alignment: .leading)
+		.background(DesktopVisualTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+		.overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DesktopVisualTheme.line, lineWidth: 1) }
+		.padding(16)
 		.frame(maxWidth: .infinity, maxHeight: .infinity)
 		.accessibilityElement(children: .contain)
 	}
 
-	private var errorSurface: some View {
-		VStack(alignment: .leading, spacing: MenuBarGeometry.betweenRows) {
-			Label(model.errorCopy, systemImage: NoticeSeverity.error.symbol)
-				.font(.body)
-				.fixedSize(horizontal: false, vertical: true)
-			if let body = model.errorBodyCopy {
-				Text(body)
-					.font(.caption)
-					.foregroundStyle(DesktopVisualTheme.dim)
-					.fixedSize(horizontal: false, vertical: true)
-			}
-			if model.showsScanProgressStatus {
-				scanProgressStatus
-			}
-		}
-		.padding(.horizontal, MenuBarGeometry.padding)
-		.padding(.bottom, MenuBarGeometry.padding)
-		.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-	}
-
 	private var dataSurface: some View {
 		VStack(spacing: 0) {
-			VStack(alignment: .leading, spacing: MenuBarGeometry.betweenRows) {
-				if model.showsScanProgressStatus {
-					scanProgressStatus
-				}
-				Group {
-					clientTabs
-					hero
-					periodSwitcher
-				}
-				.preference(key: SharedUsageContextPresencePreferenceKey.self, value: true)
-				panelSwitcher
+			Group {
+				clientTabs.padding(.top, 8)
+				hero
+				periodSwitcher.padding(.top, 6)
 			}
 			.padding(.horizontal, MenuBarGeometry.padding)
-			.padding(.bottom, MenuBarGeometry.betweenRows)
-
-			Divider()
+			.preference(key: SharedUsageContextPresencePreferenceKey.self, value: true)
+			panelSwitcher
+				.padding(.horizontal, MenuBarGeometry.padding)
+				.padding(.top, 10)
 
 			if model.showsHealthDetail {
 				HealthDetailView(model: model)
@@ -209,52 +307,38 @@ struct MenuBarSurfaceView: View {
 			}
 
 			SwitchFlowView(model: model)
-			Divider()
 			FooterView(model: model)
 		}
 		.background(DesktopVisualTheme.background)
 		.perfDataFrame(model.perfDataFrame)
 	}
 
-	private var scanProgressStatus: some View {
-		VStack(alignment: .leading, spacing: 2) {
-			Text(model.scanProgressStageText ?? t(DesktopCopy.loading))
-				.font(.body)
-				.fixedSize(horizontal: false, vertical: true)
-				.accessibilityAddTraits(.updatesFrequently)
-			if let counts = model.scanProgressCountsText {
-				Text(counts)
-					.font(.caption)
-					.foregroundStyle(DesktopVisualTheme.dim)
-					.fixedSize(horizontal: false, vertical: true)
-			}
-		}
-		.frame(maxWidth: .infinity, alignment: .leading)
-	}
-
 	private var header: some View {
-		HStack(spacing: MenuBarGeometry.betweenRows) {
-			HStack(spacing: MenuBarGeometry.betweenRows) {
+		let narrow = MenuBarGeometry.isNarrow
+		return HStack(spacing: narrow ? 4 : 8) {
+			HStack(spacing: narrow ? 4 : 8) {
 				brandIcon
 				Text(t(DesktopCopy.appName))
-					.font(.headline.weight(.semibold))
+					.font(.system(size: narrow ? 13 : 15, weight: .semibold))
+					.tracking(-0.15)
 			}
-			Spacer()
-			if let freshnessText = model.freshnessText {
-				Text(freshnessText)
-					.font(.caption)
-					.foregroundStyle(DesktopVisualTheme.dim)
-					.fixedSize(horizontal: false, vertical: true)
+			Spacer(minLength: 0)
+			// Kept while the first read runs: Retry returns to the same control.
+			HStack(spacing: narrow ? 4 : 8) {
+				if let freshnessText = model.freshnessText {
+					Text(freshnessText)
+						.font(.system(size: narrow ? 10 : 11))
+						.foregroundStyle(DesktopVisualTheme.dim)
+						.lineLimit(1)
+						.fixedSize()
+				}
+				StableRefreshControl(model: model, reduceMotion: reduceMotion)
 			}
-			StableRefreshControl(
-				model: model,
-				reduceMotion: reduceMotion
-			)
+			.opacity(model.surface == .loadingSurface ? 0 : 1)
+			.accessibilityHidden(model.surface == .loadingSurface)
 		}
-		.frame(
-			minHeight: MenuBarGeometry.rowMinimumHeight,
-			maxHeight: MenuBarGeometry.rowMinimumHeight
-		)
+		.padding(.horizontal, narrow ? 9 : 12)
+		.frame(height: 46)
 		.accessibilityValue(model.qualifierSummary ?? "")
 		.overlay(alignment: .topLeading) {
 			if let announcement = model.refreshAnnouncement {
@@ -264,11 +348,39 @@ struct MenuBarSurfaceView: View {
 					.accessibilityAddTraits(.updatesFrequently)
 			}
 		}
+		.overlay(alignment: .bottom) {
+			if model.surface == .dataSurface, model.showsScanLine {
+				scanLine
+			} else {
+				Rectangle().fill(DesktopVisualTheme.lineSoft).frame(height: 1)
+			}
+		}
+		.zIndex(1)
+	}
+
+	/// The pointer area is taller than the line it explains.
+	private var scanLine: some View {
+		ZStack(alignment: .leading) {
+			Rectangle().fill(DesktopVisualTheme.lineSoft)
+			GeometryReader { geometry in
+				UnevenRoundedRectangle(bottomTrailingRadius: 2, topTrailingRadius: 2)
+					.fill(DesktopVisualTheme.info)
+					.frame(width: geometry.size.width * model.scanProgressFraction)
+			}
+		}
+		.frame(height: 2)
+		.padding(.vertical, 3)
+		.contentShape(Rectangle())
+		.accessibilityElement(children: .ignore)
+		.accessibilityLabel(t(DesktopCopy.scanRefreshProgress))
+		.accessibilityAddTraits(.updatesFrequently)
+		.hint("scan", model.scanProgressHint)
+		.padding(.bottom, -3)
 	}
 
 	/// Loaded once: a new NSImage on every evaluation made each frame read and
 	/// decode the PNG again.
-	private static let brandImage: NSImage? = Bundle.main.url(forResource: "AgentDeckAppIcon", withExtension: "png")
+	private static let brandImage: NSImage? = Bundle.main.url(forResource: "AgentDeckMark", withExtension: "png")
 		.flatMap { NSImage(contentsOf: $0) }
 
 	@ViewBuilder
@@ -291,103 +403,126 @@ struct MenuBarSurfaceView: View {
 		.disabled(model.switchPresentation.blocksSurface)
 	}
 
-	@ViewBuilder
 	private var hero: some View {
-		if let hero = model.hero {
-			VStack(alignment: .leading, spacing: MenuBarGeometry.withinRow) {
-				Text(hero.scopeLine)
-					.font(.caption)
+		let hero = model.hero
+		let narrow = MenuBarGeometry.isNarrow
+		return HStack(alignment: .bottom, spacing: narrow ? 6 : 10) {
+			VStack(alignment: .leading, spacing: 4) {
+				Text(verbatim: hero.scopeLine)
+					.font(.system(size: 11))
 					.foregroundStyle(DesktopVisualTheme.dim)
-				HStack(alignment: .firstTextBaseline) {
-					VStack(alignment: .leading, spacing: MenuBarGeometry.withinRow) {
-						if let label = hero.pricingLabel {
-							Text(label).font(.caption)
-								.foregroundStyle(DesktopVisualTheme.dim)
-								.fixedSize(horizontal: false, vertical: true)
+					.lineLimit(1)
+				HStack(spacing: 4) {
+					Text(verbatim: hero.amount.text)
+						.font(.system(size: narrow ? 25 : 30, weight: .semibold))
+						.tracking(narrow ? -0.5 : -0.6)
+						.monospacedDigit()
+						.foregroundStyle(DesktopVisualTheme.accent)
+						.lineLimit(1)
+						.minimumScaleFactor(0.6)
+						.fixedSize(horizontal: false, vertical: true)
+						.frame(height: narrow ? 25 : 30)
+					if !hero.hint.isEmpty {
+						HintIconButton(id: "money", label: t(DesktopCopy.moneyAbout), lines: hero.hint, titled: true) {
+							model.showsHealthDetail = false
+							model.selectPanel(.attribution)
 						}
-						Text(hero.amount)
-							.font(.largeTitle)
-							.monospacedDigit()
-							.foregroundStyle(DesktopVisualTheme.accent)
-							.lineLimit(hero.pricingLabel == nil ? 2 : 1)
-							.minimumScaleFactor(0.6)
+						// The target reaches into the gap beside the counts.
+						.padding(.trailing, -6)
 					}
-					Spacer()
-					VStack(alignment: .trailing, spacing: MenuBarGeometry.withinRow) {
-						Text(hero.tokens).monospacedDigit()
-						Text(hero.counts)
-					}
-					.font(.caption)
+				}
+				.frame(minHeight: narrow ? 25 : 30)
+			}
+			.layoutPriority(1)
+			Spacer(minLength: 0)
+			VStack(alignment: .trailing, spacing: 4) {
+				HStack(alignment: .firstTextBaseline, spacing: 4) {
+					Text(verbatim: hero.tokens).font(.system(size: 15, weight: .medium)).monospacedDigit()
+					Text(t(DesktopCopy.heroToken)).font(.system(size: 11)).foregroundStyle(DesktopVisualTheme.dim)
+				}
+				.fixedSize()
+				Text(verbatim: Self.unbroken(hero.counts))
+					.font(.system(size: 11))
 					.foregroundStyle(DesktopVisualTheme.dim)
 					.multilineTextAlignment(.trailing)
 					.fixedSize(horizontal: false, vertical: true)
-				}
-				if let costIncomplete = hero.costIncomplete {
-					Text(costIncomplete)
-						.font(.caption)
-						.foregroundStyle(DesktopVisualTheme.warning)
-						.fixedSize(horizontal: false, vertical: true)
-				}
-				// The hero is always full consumption; the session scope below
-				// never filters it.
-				Text(t(DesktopCopy.sessionScopeUsageOverview))
-					.font(.caption)
-					.foregroundStyle(DesktopVisualTheme.dim)
-					.fixedSize(horizontal: false, vertical: true)
 			}
-			.frame(maxWidth: .infinity, alignment: .leading)
 			.accessibilityElement(children: .combine)
 		}
+		.padding(.horizontal, 2)
+		.padding(.top, 11)
+		.padding(.bottom, 9)
+		.frame(maxWidth: .infinity, alignment: .leading)
+	}
+
+	/// Lines break between the counts, never inside one.
+	private static func unbroken(_ counts: [String]) -> String {
+		guard counts.count > 1 else { return counts.first ?? "" }
+		return counts.enumerated().map { index, count in
+			let words = count.replacingOccurrences(of: " ", with: "\u{00A0}").map(String.init).joined(separator: "\u{2060}")
+			return index < counts.count - 1 ? words + "\u{00A0}·" : words
+		}.joined(separator: " ")
 	}
 
 	private var periodSwitcher: some View {
 		HStack(spacing: 2) {
 			ForEach(model.periodOptions) { option in
+				let selected = model.selectedPeriod == option.id
 				Button {
 					model.selectPeriod(option.id)
 				} label: {
 					Text(option.label)
+						.font(.system(size: 12))
 						.frame(maxWidth: .infinity, minHeight: 26)
 						.contentShape(Rectangle())
 				}
 				.buttonStyle(.plain)
-				.foregroundStyle(model.selectedPeriod == option.id ? DesktopVisualTheme.text : DesktopVisualTheme.muted)
-				.desktopSelectedSegment(model.selectedPeriod == option.id)
-				.accessibilityAddTraits(model.selectedPeriod == option.id ? [.isSelected, .isButton] : .isButton)
+				.foregroundStyle(selected ? DesktopVisualTheme.text : DesktopVisualTheme.muted)
+				.desktopSelectedSegment(selected)
+				.accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
 			}
 		}
 		.padding(2)
 		.background(DesktopVisualTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 		.disabled(model.switchPresentation.blocksSurface)
+		.accessibilityElement(children: .contain)
 		.accessibilityLabel(t(DesktopCopy.periodFilter))
 	}
 
-	/// The switcher carries an icon and a name per panel and no value: the
-	/// headline number already sits directly above it.
+	/// An icon and a name per panel, only the icon when narrow, and no value:
+	/// the headline number already sits directly above it.
 	private var panelSwitcher: some View {
-		HStack(spacing: MenuBarGeometry.withinRow) {
+		PanelTabLayout(spacing: 2) {
 			ForEach(model.panelTabs) { tab in
+				let selected = model.presentedPanel == tab.id
 				Button {
 					model.selectPanel(tab.id)
 				} label: {
-					HStack(spacing: MenuBarGeometry.withinRow) {
-						Image(systemName: tab.symbol)
-							.foregroundStyle(model.presentedPanel == tab.id ? DesktopVisualTheme.accent : DesktopVisualTheme.muted)
-						Text(tab.title).lineLimit(1)
-								.foregroundStyle(model.presentedPanel == tab.id ? DesktopVisualTheme.text : DesktopVisualTheme.muted)
+					HStack(spacing: 4) {
+						Image(systemName: selected ? tab.selectedSymbol : tab.symbol)
+							.resizable()
+							.scaledToFit()
+							.frame(width: 14, height: 12)
+							.foregroundStyle(selected ? DesktopVisualTheme.accent : DesktopVisualTheme.muted)
+						if !MenuBarGeometry.isNarrow {
+							Text(tab.title)
+								.font(.system(size: 11))
+								.lineLimit(1)
+								.fixedSize()
+								.foregroundStyle(selected ? DesktopVisualTheme.text : DesktopVisualTheme.muted)
+						}
 						if tab.marked {
-							Image(systemName: NoticeSeverity.warning.symbol)
-								.foregroundStyle(DesktopVisualTheme.warning)
+							Circle().fill(DesktopVisualTheme.warning).frame(width: 5, height: 5)
 						}
 					}
-					.font(.subheadline)
-					.frame(maxWidth: .infinity, minHeight: MenuBarGeometry.rowMinimumHeight)
+					.padding(.horizontal, 6)
+					.frame(maxWidth: .infinity, minHeight: 30)
 					.contentShape(Rectangle())
 				}
-				.buttonStyle(.borderless)
-				.desktopSelectedSegment(model.presentedPanel == tab.id)
+				.buttonStyle(.plain)
+				.desktopSelectedSegment(selected)
 				.accessibilityLabel(tab.accessibilityLabel)
-				.accessibilityAddTraits(model.presentedPanel == tab.id ? [.isSelected, .isButton] : .isButton)
+				.accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
 			}
 		}
 		.padding(2)
@@ -397,38 +532,65 @@ struct MenuBarSurfaceView: View {
 
 	private var content: some View {
 		ScrollView(.vertical) {
-			VStack(alignment: .leading, spacing: MenuBarGeometry.betweenSections) {
+			VStack(alignment: .leading, spacing: 0) {
 				NoticeStripView(model: model)
-				panel
+				if model.surface == .errorSurface {
+					PanelMessage(text: model.errorBodyCopy ?? t(DesktopCopy.heroUnavailable), symbol: "exclamationmark.circle")
+				} else if model.hasSchemaSignal {
+					DomainMissingCard(title: t(DesktopCopy.schemaSignalSectionUnavailable), label: model.presentedPanel.title)
+				} else if model.usageUnreadable, ![.quota, .sessions].contains(model.presentedPanel) {
+					PanelMessage(text: t(DesktopCopy.heroUnavailable), symbol: "exclamationmark.circle")
+				} else if model.presentedPanel != .quota, !model.isPeriodAvailable(model.selectedPeriod) {
+					PanelMessage(text: t(DesktopCopy.panelPreparing))
+				} else {
+					panel
+				}
+				if model.surface == .dataSurface, !model.hasSchemaSignal, model.rhythmBlock.available {
 					RhythmBlockView(block: model.rhythmBlock, expansion: sectionExpansion)
+						.padding(.top, 14)
+				}
 			}
-			.padding(MenuBarGeometry.padding)
+			.padding(.horizontal, MenuBarGeometry.padding)
+			.padding(.top, 10)
+			.padding(.bottom, 14)
 			.frame(maxWidth: .infinity, alignment: .leading)
+			.coordinateSpace(name: PanelScroll.space)
 		}
+		.scrollPosition($scroll.position)
+		.onScrollGeometryChange(for: CGRect.self) { $0.visibleRect } action: { previous, visible in
+			if previous.origin != visible.origin, hints.pinnedID == nil { hints.hide() }
+			scroll.offset = visible.minY
+			scroll.viewport = visible.height
+		}
+		.environment(\.panelScroll, scroll)
 		.frame(maxHeight: .infinity)
 		.scrollIndicators(.hidden)
 	}
 
 	@ViewBuilder
-		private var panel: some View {
-			switch model.presentedPanel {
-			case .quota:
-				QuotaPanelView(clients: model.quotaClients)
-			case .usage:
+	private var panel: some View {
+		switch model.presentedPanel {
+		case .quota:
+			QuotaPanelView(clients: model.quotaClients, clock: { model.currentDate })
+		case .usage:
 			UsagePanelView(panel: model.usagePanel)
-			case .breakdown:
-				BreakdownPanelView(panel: model.breakdownPanel)
-			case .attribution:
-				AttributionPanelView(panel: model.attributionPanel, expansion: sectionExpansion)
-			case .sessions:
-				SessionsPanelView(panel: model.sessionsPanel, expansion: sectionExpansion, actions: SessionScopeActions(
-					synchronizationKey: model.sessionScopeSynchronizationKey,
-					synchronize: { await model.synchronizeSessionScope() },
-					choose: { model.chooseSessionScope($0) },
-					retry: { await model.retrySessionScope() }
-				))
-			}
+		case .breakdown:
+			BreakdownPanelView(panel: model.breakdownPanel, showsAllModels: preset.listsAll)
+		case .attribution:
+			AttributionPanelView(panel: model.attributionPanel, showsAllModels: preset.listsAll, showsAllUnpriced: preset.listsUnpriced)
+		case .sessions:
+			SessionsPanelView(panel: model.sessionsPanel, initialDetailID: preset.sessionDetail, initialCopy: preset.sessionCopy,
+				outlinedID: preset.sessionFocus,
+				showsKeyboardFocus: showsKeyboardFocus,
+				showsAllProjects: preset.listsAll, actions: SessionScopeActions(
+				synchronizationKey: model.sessionScopeSynchronizationKey,
+				requestedSelectionKey: model.sessionScopeRequestedSelectionKey,
+				synchronize: { await model.synchronizeSessionScope() },
+				choose: { model.chooseSessionScope($0) },
+				retry: { await model.retrySessionScope() }
+			))
 		}
+	}
 
 	private func sectionExpansion(_ id: String) -> Binding<Bool> {
 		Binding(
@@ -439,8 +601,7 @@ struct MenuBarSurfaceView: View {
 }
 
 /// Native segmented pickers impose their label width on the entire header.
-/// Keep each client and its subtotal visible, reflowing within equal columns
-/// when a localized amount does not fit beside its label.
+/// Keep each client above its subtotal in equal columns.
 struct MenuBarClientFilters: View {
 	let options: [FilterOption]
 	let selectedID: String
@@ -454,32 +615,25 @@ struct MenuBarClientFilters: View {
 				Button {
 					select(option.id)
 				} label: {
-					ViewThatFits(in: .horizontal) {
-						HStack(spacing: 4) {
-							Text(verbatim: option.label)
-							if let value = option.value { Text(verbatim: value).monospacedDigit() }
-						}
-						.fixedSize()
-						VStack(spacing: 2) {
-							Text(verbatim: option.label)
-							if let value = option.value {
-								Text(verbatim: value)
-									.font(.caption)
-									.monospacedDigit()
-									.fixedSize(horizontal: false, vertical: true)
-							}
+					let selected = option.id == selectedID
+					VStack(spacing: 1) {
+						Text(verbatim: option.label)
+							.font(.system(size: 11))
+							.foregroundStyle(selected ? Color.white : DesktopVisualTheme.dim)
+						if let value = option.value {
+							Text(verbatim: value)
+								.font(.system(size: 12, weight: .semibold))
+								.monospacedDigit()
+								.foregroundStyle(selected ? Color.white : DesktopVisualTheme.text)
 						}
 					}
-					.font(.body)
-					.multilineTextAlignment(.center)
-					.padding(.horizontal, 4)
-					.padding(.vertical, 4)
-					.frame(maxWidth: .infinity, maxHeight: .infinity)
-					.frame(minHeight: MenuBarGeometry.rowMinimumHeight)
+					.lineLimit(1)
+					.minimumScaleFactor(0.7)
+					.padding(.horizontal, 6)
+					.frame(maxWidth: .infinity, minHeight: 38)
 					.contentShape(Rectangle())
 				}
 				.buttonStyle(.plain)
-				.foregroundStyle(option.id == selectedID ? Color.white : DesktopVisualTheme.text)
 				.background(option.id == selectedID ? DesktopVisualTheme.accentStrong : .clear,
 					in: RoundedRectangle(cornerRadius: 6, style: .continuous))
 				.focused($focusedID, equals: option.id)
@@ -497,7 +651,7 @@ struct MenuBarClientFilters: View {
 		}
 		.fixedSize(horizontal: false, vertical: true)
 		.padding(2)
-		.background(DesktopVisualTheme.surfaceEmphasis, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+		.background(DesktopVisualTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 		.coordinateSpace(name: "menubar.clientFilters")
 		.accessibilityElement(children: .contain)
 		.accessibilityLabel(t(DesktopCopy.clientFilter))
@@ -571,6 +725,7 @@ private struct StableRefreshControl: View {
 		)
 		.frame(minWidth: MenuBarGeometry.rowMinimumHeight, minHeight: MenuBarGeometry.rowMinimumHeight)
 		.fixedSize(horizontal: true, vertical: true)
+		.padding(.horizontal, model.refreshActionState == .failed && !MenuBarGeometry.isNarrow ? 6 : 0)
 		.preference(key: RefreshControlIdentityPreferenceKey.self, value: identity)
 	}
 }
@@ -601,8 +756,9 @@ private struct StableRefreshButtonRepresentable: NSViewRepresentable {
 			context.coordinator.restoreFocusWhenEnabled = true
 		}
 		button.update(
-			title: MenuBarGeometry.width > MenuBarGeometry.narrowWidth ? model.refreshActionText : "",
+			title: model.refreshActionState == .failed && !MenuBarGeometry.isNarrow ? t(DesktopCopy.retry) : "",
 			symbol: model.refreshActionSymbol,
+			failed: model.refreshActionState == .failed,
 			running: model.isRefreshing,
 			reduceMotion: reduceMotion,
 			enabled: enabled,
@@ -632,6 +788,9 @@ private struct StableRefreshButtonRepresentable: NSViewRepresentable {
 private final class StableRefreshNSButton: NSButton {
 	private let spinner = NSProgressIndicator()
 
+	/// A symbol-only title otherwise makes the frame taller than its layout.
+	override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
+
 	override init(frame frameRect: NSRect) {
 		super.init(frame: frameRect)
 		configureSpinner()
@@ -651,19 +810,23 @@ private final class StableRefreshNSButton: NSButton {
 
 	override func layout() {
 		super.layout()
-		spinner.frame = NSRect(x: 5, y: (bounds.height - 14) / 2, width: 14, height: 14)
+		spinner.frame = NSRect(x: (bounds.width - 14) / 2, y: (bounds.height - 14) / 2, width: 14, height: 14)
 	}
 
 	func update(
 		title: String,
 		symbol: String,
+		failed: Bool,
 		running: Bool,
 		reduceMotion: Bool,
 		enabled: Bool,
 		accessibilityLabel: String,
 		accessibilityValue: String
 	) {
-		self.title = title
+		let tint = NSColor(failed ? DesktopVisualTheme.error : DesktopVisualTheme.muted)
+		contentTintColor = tint
+		attributedTitle = NSAttributedString(string: title.isEmpty ? "" : " " + title,
+			attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: tint])
 		isEnabled = enabled
 		setAccessibilityLabel(accessibilityLabel)
 		setAccessibilityValue(accessibilityValue)
@@ -672,7 +835,8 @@ private final class StableRefreshNSButton: NSButton {
 			spinner.startAnimation(nil)
 		} else {
 			spinner.stopAnimation(nil)
-			image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+			image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+				.withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
 		}
 		imagePosition = title.isEmpty ? .imageOnly : .imageLeading
 		invalidateIntrinsicContentSize()
@@ -700,50 +864,61 @@ struct NoticeStripView: View {
 	var body: some View {
 		let notices = model.notices
 		if !notices.isEmpty {
-			VStack(alignment: .leading, spacing: MenuBarGeometry.betweenRows) {
+			VStack(alignment: .leading, spacing: 6) {
 				ForEach(notices) { notice in
 					if notice.opensHealthDetail {
 						Button {
 							model.showsHealthDetail = true
 						} label: {
-							noticeRow(notice, disclosure: true)
+							NoticeRow(text: notice.text, severity: notice.severity, opens: true)
 						}
 						.buttonStyle(.plain)
 						.accessibilityHint(t(DesktopCopy.healthTitle))
 					} else {
-						noticeRow(notice, disclosure: false)
+						NoticeRow(text: notice.text, severity: notice.severity)
 					}
 				}
 			}
+			.padding(.bottom, 8)
 			.frame(maxWidth: .infinity, alignment: .leading)
 		}
 	}
+}
 
-	private func noticeRow(_ notice: MenuBarNotice, disclosure: Bool) -> some View {
-		let tint = notice.severity.tint
-		return HStack(spacing: MenuBarGeometry.betweenRows) {
-			Image(systemName: notice.severity.symbol)
-				.foregroundStyle(tint)
-			Text(notice.text)
-				.font(.caption)
-				.foregroundStyle(tint)
+struct NoticeRow<Action: View>: View {
+	let text: String
+	let severity: NoticeSeverity
+	var opens = false
+	@ViewBuilder let action: Action
+
+	var body: some View {
+		HStack(spacing: 7) {
+			Image(systemName: opens ? "exclamationmark.triangle.fill" : "exclamationmark.circle.fill")
+				.font(.system(size: 11))
+				.accessibilityHidden(true)
+			Text(verbatim: text)
 				.fixedSize(horizontal: false, vertical: true)
-			Spacer()
-			if disclosure {
-				Image(systemName: "chevron.right").foregroundStyle(tint)
+				.frame(maxWidth: .infinity, alignment: .leading)
+			action
+			if opens {
+				Image(systemName: "chevron.right").font(.system(size: 9, weight: .medium)).accessibilityHidden(true)
 			}
 		}
-		.padding(.horizontal, MenuBarGeometry.padding)
-		.padding(.vertical, MenuBarGeometry.withinRow)
-		.frame(minHeight: MenuBarGeometry.rowMinimumHeight)
-		.frame(maxWidth: .infinity, alignment: .leading)
-		.background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-		.overlay {
-			RoundedRectangle(cornerRadius: 8, style: .continuous)
-				.stroke(tint.opacity(0.55), lineWidth: 1)
-		}
+		.font(.system(size: 11))
+		.foregroundStyle(severity.tint)
+		.padding(.horizontal, 10)
+		.padding(.vertical, 4)
+		.frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+		.background(severity.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+		.overlay { RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(severity.tint.opacity(0.32), lineWidth: 1) }
 		.contentShape(Rectangle())
-		.accessibilityElement(children: .combine)
+		.accessibilityElement(children: .contain)
+	}
+}
+
+extension NoticeRow where Action == EmptyView {
+	init(text: String, severity: NoticeSeverity, opens: Bool = false) {
+		self.init(text: text, severity: severity, opens: opens) { EmptyView() }
 	}
 }
 
@@ -770,6 +945,12 @@ struct HealthDetailView: View {
 				ScrollView(.vertical) {
 					VStack(alignment: .leading, spacing: MenuBarGeometry.betweenRows) {
 						HealthCheckListView(model: model)
+						ForEach(model.healthDetail.notes, id: \.self) { note in
+							Label(note, systemImage: NoticeSeverity.warning.symbol)
+								.font(.caption)
+								.foregroundStyle(DesktopVisualTheme.warning)
+								.fixedSize(horizontal: false, vertical: true)
+						}
 					Text(model.healthDetail.source)
 						.font(.caption)
 						.foregroundStyle(.secondary)
@@ -1034,34 +1215,68 @@ struct FooterView: View {
 
 	var body: some View {
 		let footer = model.footer
-		Button {
-			showsProviderMenu.toggle()
-		} label: {
-			HStack(spacing: MenuBarGeometry.betweenRows) {
-				Text(t(DesktopCopy.footerProviders))
-					.font(.caption)
-					.foregroundStyle(DesktopVisualTheme.dim)
-				Text(footer.routesText)
-					.font(.caption.weight(.medium))
-					.lineLimit(1)
-					.truncationMode(.middle)
-				Spacer()
-				Image(systemName: showsProviderMenu ? "chevron.down" : "chevron.up")
-					.foregroundStyle(DesktopVisualTheme.dim)
+		HStack(spacing: 0) {
+			Button {
+				showsProviderMenu.toggle()
+			} label: {
+				HStack(spacing: 8) {
+					if !MenuBarGeometry.isNarrow {
+						Text(t(DesktopCopy.footerProviders))
+							.font(.system(size: 11))
+							.foregroundStyle(DesktopVisualTheme.dim)
+					}
+					Text(footer.routesText)
+						.font(.system(size: 11, weight: .medium))
+						.lineLimit(1)
+						.truncationMode(.tail)
+						.frame(maxWidth: .infinity, alignment: .leading)
+					Image(systemName: showsProviderMenu ? "chevron.down" : "chevron.up")
+						.font(.system(size: 10))
+						.foregroundStyle(DesktopVisualTheme.dim)
+						.frame(width: 16)
+				}
+				.padding(.horizontal, 12)
+				.frame(maxWidth: .infinity, minHeight: MenuBarGeometry.footerHeight)
+				.contentShape(Rectangle())
 			}
+			.buttonStyle(.plain)
+			.disabled(model.switchPresentation.blocksSurface)
+			.accessibilityLabel(t(DesktopCopy.switchMenuTitle))
+			.popover(isPresented: $showsProviderMenu, arrowEdge: .bottom) {
+				ProviderMenuView(model: model) {
+					showsProviderMenu = false
+				}
+			}
+			Rectangle().fill(DesktopVisualTheme.lineSoft).frame(width: 1)
+			healthButton
+		}
+		.fixedSize(horizontal: false, vertical: true)
+		.background(DesktopVisualTheme.surface)
+		.overlay(alignment: .top) { Rectangle().fill(DesktopVisualTheme.lineSoft).frame(height: 1) }
+	}
+
+	private var healthButton: some View {
+		let attention = model.healthAttention
+		return Button {
+			model.showsHealthDetail.toggle()
+		} label: {
+			ZStack {
+				Image(systemName: "heart").font(.system(size: 13))
+				Image(systemName: "waveform.path.ecg").font(.system(size: 7, weight: .semibold))
+			}
+				.foregroundStyle(model.showsHealthDetail ? DesktopVisualTheme.text : DesktopVisualTheme.dim)
+				.frame(width: 33)
+				.frame(maxHeight: .infinity)
+				.background(model.showsHealthDetail ? DesktopVisualTheme.surfaceRaised : .clear)
+				.overlay(alignment: .topTrailing) {
+					if let attention {
+						Circle().fill(attention.tint).frame(width: 6, height: 6).padding(8)
+					}
+				}
+				.contentShape(Rectangle())
 		}
 		.buttonStyle(.plain)
-		.padding(.horizontal, MenuBarGeometry.padding)
-		.padding(.vertical, MenuBarGeometry.betweenRows)
-		.frame(minHeight: MenuBarGeometry.rowMinimumHeight)
-		.background(DesktopVisualTheme.surface)
-		.disabled(model.switchPresentation.blocksSurface)
-		.accessibilityLabel(t(DesktopCopy.switchMenuTitle))
-		.popover(isPresented: $showsProviderMenu, arrowEdge: .bottom) {
-			ProviderMenuView(model: model) {
-				showsProviderMenu = false
-			}
-		}
+		.accessibilityLabel(attention == nil ? t(DesktopCopy.healthTitle) : "\(t(DesktopCopy.healthTitle)) · \(t(DesktopCopy.healthAttention))")
 	}
 }
 

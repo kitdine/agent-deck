@@ -56,6 +56,23 @@ final class SessionScopeControllerTests: XCTestCase {
 	private let maintenanceRow = WireFixture.scopeRecent(id: "maint-1", effective: "auxiliary", automatic: "auxiliary",
 		reason: "maintenance_origin", rule: "codex-otel-background-v1")
 
+	// MARK: Projects
+
+	func testProjectsThatShareALabelKeepSeparateRows() async {
+		var view = WireFixture.sessionScopeView(sessions: 6, projects: 3)
+		view["projects"] = [
+			["label": "agent-deck", "sessions": 3, "known_duration_ms": 3_600_000, "missing_duration_count": 0],
+			["label": "notes", "sessions": 2, "known_duration_ms": 1_800_000, "missing_duration_count": 0],
+			["label": "agent-deck", "sessions": 1, "known_duration_ms": 60_000, "missing_duration_count": 0],
+		] as [[String: Any]]
+		let (model, _) = await openModel(WireFixture.envelope(sessionScope: .custom(view)))
+
+		let rows = model.sessionsPanel.scope.projects
+		XCTAssertEqual(rows.map(\.label), ["agent-deck", "notes", "agent-deck"])
+		XCTAssertEqual(Set(rows.map(\.id)).count, 3)
+		XCTAssertNotEqual(rows.first?.duration, rows.last?.duration)
+	}
+
 	// MARK: Default and temporary scope
 
 	func testEachOpenStartsFromTheConfirmedDefaultAndTemporaryChoicesPersistNothing() async {
@@ -95,6 +112,23 @@ final class SessionScopeControllerTests: XCTestCase {
 		XCTAssertEqual(requests, [selection(.all), selection(.all, "all", "7d")], "reopening read the default from the publication, not the helper")
 	}
 
+	func testSixRecentRowsReachThePanelAfterAnOlderPublicationAndAScopeChange() async throws {
+		let rows = (1 ... 6).map { WireFixture.scopeRecent(id: "row-\($0)") }
+		let embedded = WireFixture.sessionScopeView(sessions: 6, recent: Array(rows.prefix(5)))
+		let today = WireFixture.decodedSessionScopeView(WireFixture.sessionScopeView(sessions: 6, recent: rows))
+		let history = WireFixture.decodedSessionScopeView(WireFixture.sessionScopeView(period: "7d", sessions: 6, recent: rows))
+		let reader = StubSessionScopeReader { .view($0.period == "today" ? today : history) }
+		let (model, _) = await openModel(WireFixture.envelope(sessionScope: .custom(embedded)), reader: reader)
+		await model.synchronizeSessionScope()
+		XCTAssertEqual(model.sessionsPanel.scope.rows.last?.session.sessionID, "row-6")
+		model.selectPeriod("7d")
+		await model.synchronizeSessionScope()
+		XCTAssertEqual(model.sessionsPanel.scope.selectionKey, "work|all|7d")
+		XCTAssertEqual(model.sessionsPanel.scope.rows.last?.session.sessionID, "row-6")
+		let limits = await reader.requestedLimits
+		XCTAssertEqual(limits, [6, 6])
+	}
+
 	func testAnUnconfirmedDefaultNeverFallsBackToWork() async {
 		let view = WireFixture.unavailableSessionScopeView(reason: "default_unconfirmed", defaults: WireFixture.unconfirmedDefault, selection: nil)
 		let (model, reader) = await openModel(WireFixture.envelope(sessionScope: .custom(view)))
@@ -106,10 +140,10 @@ final class SessionScopeControllerTests: XCTestCase {
 		XCTAssertTrue(scope.choices.isEmpty)
 		XCTAssertTrue(scope.stats.isEmpty)
 		XCTAssertTrue(scope.rows.isEmpty)
-		XCTAssertEqual(scope.notice, t(DesktopCopy.sessionScopeDefaultUnknown))
+		XCTAssertEqual(scope.message, t(DesktopCopy.sessionScopeDefaultUnknown))
 		let requests = await reader.requests
 		XCTAssertTrue(requests.isEmpty, "no selection is implied, so nothing is read")
-		XCTAssertNotNil(model.hero, "the usage overview stays readable")
+		XCTAssertNotEqual(model.hero.amount, PanelMoney.none, "the usage overview stays readable")
 		XCTAssertEqual(model.panelTabs.first { $0.id == .sessions }?.marked, true)
 	}
 
@@ -124,8 +158,7 @@ final class SessionScopeControllerTests: XCTestCase {
 		let scope = model.sessionsPanel.scope
 		XCTAssertEqual(scope.state, .legacy)
 		XCTAssertEqual(model.sessionScopePanelIsReady, model.sessionScopePanel.state == .ready, "the tab strip's cheap check must agree with the panel")
-		XCTAssertEqual(scope.notice, t(DesktopCopy.sessionScopeLegacy))
-		XCTAssertEqual(scope.hint, t(DesktopCopy.sessionScopeLegacyHint))
+		XCTAssertEqual(scope.message, t(DesktopCopy.sessionScopeLegacy))
 		XCTAssertTrue(scope.stats.isEmpty && scope.rows.isEmpty && scope.choices.isEmpty)
 		let requests = await reader.requests
 		XCTAssertTrue(requests.isEmpty)
@@ -159,7 +192,8 @@ final class SessionScopeControllerTests: XCTestCase {
 		XCTAssertEqual(model.sessionScope.request, .loading(selection(.auxiliary)))
 		XCTAssertEqual(model.sessionsPanel.scope.selectionKey, "work|all|today")
 		XCTAssertFalse(model.sessionsPanel.scope.choicesEnabled)
-		XCTAssertEqual(model.sessionsPanel.scope.notice, t(DesktopCopy.sessionScopeLoading, t(DesktopCopy.sessionScopeAuxiliary), t(DesktopCopy.sessionScopeWork)))
+		XCTAssertEqual(model.sessionsPanel.scope.notice,
+			SessionScopeNotice(text: t(DesktopCopy.sessionScopeLoading, t(DesktopCopy.sessionScopeAuxiliary)), isLoading: true))
 
 		model.selectedClient = "codex"
 		let second = Task { await model.synchronizeSessionScope() }
@@ -232,7 +266,7 @@ final class SessionScopeControllerTests: XCTestCase {
 				XCTAssertEqual(model.sessionsPanel.scope.selectionKey, "work|all|today", label)
 				XCTAssertEqual(model.sessionScope.request, .idle, label)
 				XCTAssertNil(model.sessionScope.failureReason, label)
-				XCTAssertNil(model.sessionsPanel.scope.retryLabel, label)
+				XCTAssertNotEqual(model.sessionsPanel.scope.notice?.canRetry, true, label)
 				XCTAssertTrue(model.sessionsPanel.scope.choicesEnabled, label)
 				let requests = await reader.requests
 				XCTAssertEqual(requests.count, 1, "returning to the shown view reads nothing: \(label)")
@@ -287,7 +321,7 @@ final class SessionScopeControllerTests: XCTestCase {
 			XCTAssertEqual(model.sessionsPanel.scope.selectionKey, "auxiliary|all|today", label)
 			XCTAssertEqual(pressed(model), .auxiliary, label)
 			XCTAssertEqual(model.sessionScope.acceptedPublication, model.sessionScopePublicationKey, label)
-			XCTAssertNil(model.sessionsPanel.scope.retryLabel, label)
+			XCTAssertNotEqual(model.sessionsPanel.scope.notice?.canRetry, true, label)
 			XCTAssertTrue(model.sessionsPanel.scope.choicesEnabled, label)
 			let requests = await reader.requests
 			XCTAssertEqual(requests, [selection(.auxiliary), selection(.auxiliary)], label)
@@ -310,10 +344,9 @@ final class SessionScopeControllerTests: XCTestCase {
 		XCTAssertEqual(scope.selectionKey, "work|all|today")
 		XCTAssertEqual(pressed(model), .work)
 		XCTAssertFalse(scope.choicesEnabled)
-		XCTAssertEqual(scope.retryLabel, t(DesktopCopy.sessionScopeRetry, t(DesktopCopy.sessionScopeAuxiliary)))
-		XCTAssertEqual(scope.notice, t(DesktopCopy.sessionScopeFailed, t(DesktopCopy.sessionScopeAuxiliary), t(DesktopCopy.sessionScopeWork)))
-		XCTAssertEqual(scope.announcement, scope.notice)
-		XCTAssertTrue(scope.snapshotTime?.hasSuffix("UTC") == true)
+		XCTAssertEqual(scope.notice, SessionScopeNotice(
+			text: t(DesktopCopy.sessionScopeFailed, t(DesktopCopy.sessionScopeAuxiliary), t(DesktopCopy.sessionScopeWork)), canRetry: true))
+		XCTAssertEqual(scope.announcement, scope.notice?.text)
 		XCTAssertFalse(scope.rows.isEmpty, "previous data is retained, not replaced by zeros")
 
 		// Leaving the tab and coming back does not change the failed state.
@@ -326,7 +359,7 @@ final class SessionScopeControllerTests: XCTestCase {
 		await model.retrySessionScope()
 		scope = model.sessionsPanel.scope
 		XCTAssertEqual(scope.selectionKey, "auxiliary|all|today")
-		XCTAssertNil(scope.retryLabel)
+		XCTAssertNotEqual(scope.notice?.canRetry, true)
 		XCTAssertTrue(scope.choicesEnabled)
 		// The recovered selection survives tab and filter round trips.
 		model.selectedPanel = .usage
@@ -336,7 +369,7 @@ final class SessionScopeControllerTests: XCTestCase {
 		model.selectedPeriod = "today"
 		await model.synchronizeSessionScope()
 		XCTAssertEqual(model.sessionsPanel.scope.selectionKey, "auxiliary|all|today")
-		XCTAssertNil(model.sessionsPanel.scope.retryLabel)
+		XCTAssertNotEqual(model.sessionsPanel.scope.notice?.canRetry, true)
 	}
 
 	func testAnUnavailableAnswerWithoutPriorDataReportsNoCounts() async {
@@ -350,8 +383,7 @@ final class SessionScopeControllerTests: XCTestCase {
 		XCTAssertEqual(model.sessionScopePanelIsReady, model.sessionScopePanel.state == .ready, "the tab strip's cheap check must agree with the panel")
 		XCTAssertTrue(scope.stats.isEmpty)
 		XCTAssertTrue(scope.rows.isEmpty)
-		XCTAssertEqual(scope.notice, t(DesktopCopy.sessionScopeUnavailable))
-		XCTAssertEqual(scope.retryLabel, t(DesktopCopy.sessionScopeRetry, t(DesktopCopy.sessionScopeWork)))
+		XCTAssertEqual(scope.notice, SessionScopeNotice(text: t(DesktopCopy.sessionScopeUnavailable), canRetry: true))
 		XCTAssertTrue(scope.choicesEnabled, "with nothing shown, another scope may still be chosen")
 		XCTAssertEqual(model.sessionScope.failureReason, "sessions_unavailable")
 	}
@@ -371,9 +403,9 @@ final class SessionScopeControllerTests: XCTestCase {
 		await waitUntil { await reader.heldCount() == 1 }
 		let scope = model.sessionsPanel.scope
 		XCTAssertEqual(scope.selectionKey, "auxiliary|all|today")
-		XCTAssertEqual(scope.notice, t(DesktopCopy.sessionScopeStale))
-		XCTAssertNotNil(scope.snapshotTime)
+		XCTAssertEqual(scope.notice?.text.hasPrefix("\(t(DesktopCopy.sessionScopeStale)) · "), true, "the time of the shown data follows")
 		XCTAssertFalse(scope.rows.isEmpty)
+		XCTAssertTrue(scope.choicesEnabled, "reading the shown selection again blocks nothing")
 		await reader.release(1)
 		await reread.value
 		XCTAssertEqual(model.sessionScope.request, .idle)
@@ -428,8 +460,8 @@ final class SessionScopeControllerTests: XCTestCase {
 			XCTAssertEqual(model.sessionScopePanelIsReady, model.sessionScopePanel.state == .ready, "the tab strip's cheap check must agree with the panel")
 			XCTAssertEqual(scope.selectionKey, "work|all|today", label)
 			XCTAssertTrue(scope.rows.isEmpty, "no session is invented: \(label)")
-			XCTAssertEqual(scope.notice, t(DesktopCopy.sessionScopeEmpty), label)
-			XCTAssertEqual(scope.emptyCopy, t(DesktopCopy.sessionScopeNoMatches), label)
+			XCTAssertNil(scope.notice, label)
+			XCTAssertEqual(scope.emptyCopy, t(DesktopCopy.sessionScopeEmptyWork), label)
 
 			let panel = model.sessionsPanel.workSignals
 			XCTAssertEqual(panel.state, .captured, label)
@@ -478,7 +510,7 @@ final class SessionScopeControllerTests: XCTestCase {
 		let hero = model.hero
 		let tabs = model.clientTabs.map(\.value)
 		let usage = model.usagePanel
-		XCTAssertNotNil(hero)
+		XCTAssertNotEqual(hero.amount, PanelMoney.none)
 		for scope in [DesktopSessionScopeV1.auxiliary, .all, .work] {
 			model.chooseSessionScope(scope)
 			await model.synchronizeSessionScope()
@@ -487,13 +519,13 @@ final class SessionScopeControllerTests: XCTestCase {
 			XCTAssertEqual(model.usagePanel, usage)
 		}
 		let work = model.sessionsPanel.scope.rows
-		let child = work.first { $0.origin.sessionID == "child-1" }
-		XCTAssertEqual(child?.classLabel, t(DesktopCopy.sessionClassUnknown))
-		XCTAssertEqual(child?.origin.reason, t(DesktopCopy.sessionReasonTaskChild))
+		let child = work.first { $0.session.sessionID == "child-1" }
+		XCTAssertEqual(child?.session.category, t(DesktopCopy.sessionClassUnknown))
+		XCTAssertEqual(child?.session.origin.contains(reasonLine(DesktopCopy.sessionReasonTaskChild)), true)
 		model.chooseSessionScope(.auxiliary)
 		await model.synchronizeSessionScope()
-		XCTAssertFalse(model.sessionsPanel.scope.rows.contains { $0.origin.sessionID == "child-1" })
-		XCTAssertNil(model.sessionsPanel.scope.unknownLine, "Auxiliary holds no unknown sessions")
+		XCTAssertFalse(model.sessionsPanel.scope.rows.contains { $0.session.sessionID == "child-1" })
+		XCTAssertEqual(model.sessionsPanel.scope.scopeHint.count, 2, "Auxiliary holds no unknown sessions")
 	}
 
 	func testEveryKnownReasonHasItsOwnCopyAndAnUnknownCodeFallsBackWithoutChangingTheClass() async {
@@ -509,11 +541,11 @@ final class SessionScopeControllerTests: XCTestCase {
 		let (model, _) = await openModel(WireFixture.envelope(sessionScope: .custom(view)))
 		let rows = model.sessionsPanel.scope.rows
 		XCTAssertEqual(rows.count, 2, "an unknown reason never hides its session")
-		XCTAssertEqual(rows[0].origin.reason, t(DesktopCopy.sessionReasonMaintenance))
-		XCTAssertEqual(rows[0].origin.ruleVersion, "codex-otel-background-v1")
-		XCTAssertEqual(rows[1].origin.reason, t(DesktopCopy.sessionReasonUnknown))
-		XCTAssertEqual(rows[1].classLabel, t(DesktopCopy.sessionScopeAuxiliary), "the class shown is the producer's, unchanged")
-		XCTAssertEqual(rows[1].origin.ruleVersion, t(DesktopCopy.sessionOriginUnavailable))
+		XCTAssertTrue(rows[0].session.origin.contains(reasonLine(DesktopCopy.sessionReasonMaintenance)))
+		XCTAssertTrue(rows[0].session.origin.contains(line(DesktopCopy.sessionOriginRuleVersion, "codex-otel-background-v1")))
+		XCTAssertTrue(rows[1].session.origin.contains(reasonLine(DesktopCopy.sessionReasonUnknown)))
+		XCTAssertEqual(rows[1].session.category, t(DesktopCopy.sessionScopeAuxiliary), "the class shown is the producer's, unchanged")
+		XCTAssertTrue(rows[1].session.origin.contains(line(DesktopCopy.sessionOriginRuleVersion, t(DesktopCopy.sessionOriginUnavailable))))
 	}
 
 	func testOverrideAndCoverageStatesNameTheirCause() async {
@@ -521,13 +553,16 @@ final class SessionScopeControllerTests: XCTestCase {
 		let overridden = WireFixture.scopeRecent(id: "task-01", effective: "work", automatic: "unknown", override: override, revision: 2)
 		let (model, _) = await openModel(WireFixture.envelope(sessionScope: .custom(WireFixture.sessionScopeView(recent: [overridden]))))
 		let row = model.sessionsPanel.scope.rows[0]
-		XCTAssertEqual(model.sessionsPanel.scope.notice, t(DesktopCopy.sessionScopeOverride))
-		XCTAssertEqual(row.classLabel, t(DesktopCopy.sessionScopeWork) + t(DesktopCopy.sessionOriginOverrideSuffix))
-		XCTAssertEqual(row.origin.effective, t(DesktopCopy.sessionScopeWork) + t(DesktopCopy.sessionOriginUserOverrideSuffix))
-		XCTAssertEqual(row.origin.automatic, t(DesktopCopy.sessionClassUnknown))
-		XCTAssertEqual(row.origin.reason, t(DesktopCopy.sessionReasonMetadataMissing), "the override does not rewrite the automatic reason")
-		XCTAssertEqual(row.origin.override, t(DesktopCopy.sessionOriginOverrideApplied, t(DesktopCopy.sessionScopeWork)))
-		XCTAssertEqual(row.origin.overrideRevision, DesktopFormat.count(2))
+		XCTAssertNil(model.sessionsPanel.scope.notice)
+		XCTAssertTrue(model.sessionsPanel.scope.scopeHint.contains(t(DesktopCopy.sessionScopeOverride)))
+		XCTAssertEqual(row.session.category, t(DesktopCopy.sessionScopeWork))
+		XCTAssertTrue(row.session.corrected)
+		XCTAssertEqual(row.session.origin, [
+			line(DesktopCopy.sessionOriginAutomatic, t(DesktopCopy.sessionClassUnknown)),
+			reasonLine(DesktopCopy.sessionReasonMetadataMissing),
+			row.session.origin[2],
+			line(DesktopCopy.sessionOriginOverrideRevision, DesktopFormat.count(2)),
+		], "the override does not rewrite the automatic reason")
 
 		for (reasons, complete, unknown, notice) in [
 			(["origin_source_unavailable"], false, 1 as Any, DesktopCopy.sessionScopeSourceUnavailable),
@@ -537,10 +572,8 @@ final class SessionScopeControllerTests: XCTestCase {
 		] {
 			let view = WireFixture.sessionScopeView(unknownCount: unknown, complete: complete, reasons: reasons)
 			let (coverage, _) = await openModel(WireFixture.envelope(sessionScope: .custom(view)))
-			XCTAssertEqual(coverage.sessionsPanel.scope.notice, t(notice), "\(reasons)")
-			if unknown is NSNull {
-				XCTAssertEqual(coverage.sessionsPanel.scope.unknownLine, t(DesktopCopy.sessionScopeUnknownUnavailable))
-			}
+			XCTAssertTrue(coverage.sessionsPanel.scope.scopeHint.contains(t(notice)), "\(reasons)")
+			XCTAssertNil(coverage.sessionsPanel.scope.notice)
 		}
 	}
 
@@ -552,10 +585,14 @@ final class SessionScopeControllerTests: XCTestCase {
 	}
 
 	func testKnownDurationDistinguishesUnmeasuredFromATrustedZero() {
-		XCTAssertEqual(SessionOriginCopy.knownDuration(milliseconds: nil), "—")
-		XCTAssertNotEqual(SessionOriginCopy.knownDuration(milliseconds: 0), "—")
-		XCTAssertEqual(SessionOriginCopy.knownDuration(milliseconds: 5_400_000), DesktopFormat.duration(5_400))
+		XCTAssertEqual(SessionOriginCopy.duration(milliseconds: nil), "—")
+		XCTAssertNotEqual(SessionOriginCopy.duration(milliseconds: 0), "—")
+		XCTAssertEqual(SessionOriginCopy.duration(milliseconds: 5_400_000), DesktopFormat.span(seconds: 5_400))
+		XCTAssertEqual(SessionOriginCopy.duration(milliseconds: 5_400_000, missing: 1), "≈" + DesktopFormat.span(seconds: 5_400))
 	}
+
+	private func line(_ key: String, _ value: String) -> String { t(DesktopCopy.sessionOriginLine, t(key), value) }
+	private func reasonLine(_ reason: String) -> String { line(DesktopCopy.sessionOriginReason, t(reason)) }
 
 	/// A view the host already holds for this publication (the Widget batch)
 	/// answers a client or period change without a read; a selection the batch

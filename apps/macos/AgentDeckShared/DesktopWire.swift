@@ -230,6 +230,8 @@ public struct DesktopPricingPeriodV1: Codable, Equatable, Sendable {
 	public let models: [DesktopPricingRowV1]
 	public let tiers: [DesktopPricingRowV1]
 	public let quality: [DesktopPricingRowV1]
+	/// Absent from helpers older than the provider totals.
+	public let providers: [DesktopPricingRowV1]?
 	public let peak: DesktopPricingBucketV1?
 }
 
@@ -244,7 +246,15 @@ public struct DesktopPricingRowV1: Codable, Equatable, Sendable {
 	public let provider: String?
 	public let tokens: Int64
 	public let share: String?
+	/// Absent from older helpers, as are the reasons.
+	public let calls: Int64?
+	public let unpricedReasons: [String]?
 	public let pricing: DesktopPricingReportV1
+
+	enum CodingKeys: String, CodingKey {
+		case key, client, provider, tokens, share, calls, pricing
+		case unpricedReasons = "unpriced_reasons"
+	}
 }
 
 public struct DesktopPricingReportV1: Codable, Equatable, Sendable {
@@ -254,11 +264,14 @@ public struct DesktopPricingReportV1: Codable, Equatable, Sendable {
 	public let providerEstimate: DesktopPricingAmountV1?
 	public let reference: DesktopPricingReferenceV1?
 	public let reasons: [String]
+	/// The observed names of models without a price; absent from older helpers.
+	public let unpricedModels: [String]?
 	public let referenceDetails: [DesktopPricingReferenceV1]?
 	public let sources: [DesktopPricingRuleSourceV1]?
 
 	enum CodingKeys: String, CodingKey {
 		case version, reference, reasons, sources
+		case unpricedModels = "unpriced_models"
 		case ruleSet = "rule_set"
 		case apiEquivalent = "api_equivalent"
 		case providerEstimate = "provider_estimate"
@@ -578,6 +591,8 @@ public struct DesktopPresentationTotalsV1: Codable, Equatable, Sendable {
 	public let outputTokens: Int64
 	public let cachedReadTokens: Int64
 	public let cacheWriteTokens: Int64
+	/// The one-hour part of the cache writes; absent when there is none.
+	public let cacheWrite1hTokens: Int64?
 	public let events: Int64
 	public let sessions: Int64
 	public let catalogBaseCost: String?
@@ -593,6 +608,7 @@ public struct DesktopPresentationTotalsV1: Codable, Equatable, Sendable {
 		case outputTokens = "output_tokens"
 		case cachedReadTokens = "cached_read_tokens"
 		case cacheWriteTokens = "cache_write_tokens"
+		case cacheWrite1hTokens = "cache_write_1h_tokens"
 		case events
 		case sessions
 		case catalogBaseCost = "catalog_base_cost"
@@ -601,6 +617,25 @@ public struct DesktopPresentationTotalsV1: Codable, Equatable, Sendable {
 		case knownProviderCost = "known_provider_cost"
 		case pricingComplete = "pricing_complete"
 		case unpricedComponents = "unpriced_components"
+	}
+
+	// The host decodes the one-hour explanation from the helper. The shared
+	// presentation still encodes the existing Widget snapshot fields.
+	public func encode(to encoder: any Encoder) throws {
+		var container = encoder.container(keyedBy: CodingKeys.self)
+		try container.encode(tokens, forKey: .tokens)
+		try container.encode(inputTokens, forKey: .inputTokens)
+		try container.encode(outputTokens, forKey: .outputTokens)
+		try container.encode(cachedReadTokens, forKey: .cachedReadTokens)
+		try container.encode(cacheWriteTokens, forKey: .cacheWriteTokens)
+		try container.encode(events, forKey: .events)
+		try container.encode(sessions, forKey: .sessions)
+		try container.encodeIfPresent(catalogBaseCost, forKey: .catalogBaseCost)
+		try container.encodeIfPresent(providerCost, forKey: .providerCost)
+		try container.encode(knownCatalogBaseCost, forKey: .knownCatalogBaseCost)
+		try container.encode(knownProviderCost, forKey: .knownProviderCost)
+		try container.encode(pricingComplete, forKey: .pricingComplete)
+		try container.encode(unpricedComponents, forKey: .unpricedComponents)
 	}
 }
 

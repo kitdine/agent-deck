@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { catalogs } from "./i18n.js";
 import { HEALTH_RECOVERY_STATES } from "./healthRecovery.js";
+import { MONEY_SCENARIOS } from "./money.js";
 
 const STATES = ["normal", "empty", "aged", "partial", "pending", "unavailable", "schema", "schemaStacked"];
 
@@ -11,6 +12,7 @@ const QUOTAS = [
   "unifiedReal",
   "bothOfficial",
   "codexPlus",
+  "resetDetails",
   "prose",
   "parseFailed",
   "parseFailedMissingLine",
@@ -58,6 +60,7 @@ export function useStagePrefs() {
   const [state, setState] = useState(STATES.includes(params.get("state")) ? params.get("state") : "normal");
   const [width, setWidth] = useState(WIDTHS.includes(params.get("width")) ? params.get("width") : "420");
   const [quota, setQuota] = useState(QUOTAS.includes(params.get("quota")) ? params.get("quota") : "normal");
+  const [money, setMoney] = useState(MONEY_SCENARIOS.includes(params.get("money")) ? params.get("money") : "normal");
   const [refresh, setRefresh] = useState(REFRESHES.includes(params.get("refresh")) ? params.get("refresh") : "idle");
   const [health, setHealth] = useState(HEALTH_RECOVERY_STATES.includes(params.get("health")) ? params.get("health") : "baseline");
   const [widgetRefresh, setWidgetRefresh] = useState(WIDGET_REFRESHES.includes(params.get("widgetRefresh")) ? params.get("widgetRefresh") : "fresh");
@@ -71,7 +74,7 @@ export function useStagePrefs() {
     document.documentElement.setAttribute("lang", lang === "zh" ? "zh-Hans" : "en");
   }, [theme, lang]);
 
-  return { lang, setLang, theme, setTheme, state, setState, width, setWidth, quota, setQuota, refresh, setRefresh, health, setHealth, widgetRefresh, setWidgetRefresh, widgetClient, setWidgetClient, anchor, setAnchor };
+  return { lang, setLang, theme, setTheme, state, setState, width, setWidth, quota, setQuota, money, setMoney, refresh, setRefresh, health, setHealth, widgetRefresh, setWidgetRefresh, widgetClient, setWidgetClient, anchor, setAnchor };
 }
 
 function Group({ label, value, options, onChange, axis }) {
@@ -95,8 +98,8 @@ function Group({ label, value, options, onChange, axis }) {
   );
 }
 
-export function StageControls({ prefs, showState = true, showWidth = true, showQuota = true, showRefresh = false, showHealth = false, showWidgetRefresh = false, showWidgetClient = false, showAnchor = false }) {
-  const { lang, setLang, theme, setTheme, state, setState, width, setWidth, quota, setQuota, refresh, setRefresh, health, setHealth, widgetRefresh, setWidgetRefresh, widgetClient, setWidgetClient, anchor, setAnchor } = prefs;
+export function StageControls({ prefs, showState = true, showWidth = true, showQuota = true, showMoney = false, showRefresh = false, showHealth = false, showWidgetRefresh = false, showWidgetClient = false, showAnchor = false }) {
+  const { lang, setLang, theme, setTheme, state, setState, width, setWidth, quota, setQuota, money, setMoney, refresh, setRefresh, health, setHealth, widgetRefresh, setWidgetRefresh, widgetClient, setWidgetClient, anchor, setAnchor } = prefs;
   const dict = catalogs[lang];
   const surface = new URLSearchParams(window.location.search).get("surface");
   const link = (target, text) => {
@@ -115,6 +118,7 @@ export function StageControls({ prefs, showState = true, showWidth = true, showQ
       <nav className="stage-nav">
         {link(null, "Popover")}
         {link("widgets", lang === "zh" ? "小组件" : "Widgets")}
+        {link("cases", lang === "zh" ? "条件" : "Cases")}
         {link("states", lang === "zh" ? "状态" : "States")}
         {link("cli", "CLI")}
         <a href="?scan=waiting">{lang === "zh" ? "扫描进度" : "Scan progress"}</a>
@@ -135,6 +139,15 @@ export function StageControls({ prefs, showState = true, showWidth = true, showQ
             value={quota}
             options={QUOTAS.map((key) => [key, dict.states.quotaVariants[key]])}
             onChange={setQuota}
+          />
+        )}
+        {showMoney && (
+          <Group
+            axis="money"
+            label={dict.states.money}
+            value={money}
+            options={MONEY_SCENARIOS.map((key) => [key, dict.states.moneyVariants[key]])}
+            onChange={setMoney}
           />
         )}
         {showRefresh && (

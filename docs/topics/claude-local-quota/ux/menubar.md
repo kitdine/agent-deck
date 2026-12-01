@@ -5,6 +5,8 @@ created: 2026-11-28
 
 # Claude 本地额度 — 菜单栏
 
+> v0.8.0 起，本文涉及的菜单栏版式、文案、金额写法、悬停与提示条以 [`docs/specs/cli-design.md`](../../../specs/cli-design.md) 的 Menu-bar 各条和 [产品原型](../../../../prototype/README.md) 的「菜单栏条件总览」为准；本文其余契约与当时的标本记录不变。
+
 范围：菜单栏「额度」页的 Codex 与 Claude 两张卡片，包括 Claude 本地优先采集带来的变化与用户 2026-11-29 决定的统一卡片（第 2 节）。页签条、卡片顺序、窗口行、重置三语义、额度时间与 [订阅额度的菜单栏 UX](../../subscription-quota/ux/menubar-quota.md) 相同；身份各状态的含义与邮箱脱敏与 [订阅账号与套餐辨识的菜单栏 UX](../../subscription-account-identity/ux/menubar.md) 相同，布局与文案以第 2 节为准。
 
 本文为 surface final，已与审定的 [`architecture.md`](../architecture.md) 对齐，数据需求的答复见其 A15。本文与原型冲突时以原型为准。需求见 [requirements.md](../requirements.md) 第 5、6、7 条。

@@ -1,0 +1,18 @@
+/* 条件总览只属于原型舞台。 */
+.cases { display: flex; flex-direction: column; height: 100vh; background: var(--bg, #0b0e13); color: var(--text); }
+.cases-body { display: grid; flex: 1; grid-template-columns: 250px minmax(0, 1fr); min-height: 0; }
+.cases nav { overflow: auto; padding: 8px 12px 24px; border-right: 1px solid var(--line); font-size: 12px; }
+.cases summary { padding: 7px 0; font-weight: 600; cursor: pointer; }
+.cases summary small { color: var(--dim); font-weight: 400; }
+.cases nav h3 { margin: 6px 0 2px; color: var(--dim); font-size: 11px; font-weight: 500; }
+.cases nav a { display: block; padding: 4px 8px; border-radius: 6px; color: var(--muted); text-decoration: none; }
+.cases nav a:hover { color: var(--text); }
+.cases nav a[aria-current] { background: var(--surface-2); color: var(--text); }
+.cases-view { display: flex; flex-direction: column; min-width: 0; }
+.cases-view header { display: flex; align-items: baseline; gap: 12px; padding: 10px 16px; font-size: 13px; }
+.cases-view header code { color: var(--dim); font-size: 12px; user-select: all; }
+.cases-view header a { color: var(--info); font-size: 12px; }
+.cases-view iframe { flex: 1; width: 100%; border: 0; border-top: 1px solid var(--line); }
+
+/* 嵌在总览里时只留产品界面，舞台控件在「单独打开」里。 */
+[data-embed] .stage-controls, [data-embed] .scan-stage-controls, [data-embed] .stage > label, [data-embed] .menubar-strip .hint { display: none !important; }

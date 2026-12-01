@@ -127,6 +127,32 @@ func TestPresentationTotalsDistinguishAttributionIncompleteFromUnpriced(t *testi
 	}
 }
 
+func TestPresentationTotalsReportOneHourCacheWrites(t *testing.T) {
+	value := newPresentationAccumulator()
+	cost := "0.000000000"
+	result := Result{KnownCatalogBaseCost: cost, KnownProviderCost: cost}
+	for _, event := range []Event{
+		{Client: "claude", SessionID: "split", Tokens: map[string]int64{"cache_write_5m_tokens": 20, "cache_write_1h_tokens": 30, "cache_creation_tokens": 50}},
+		{Client: "claude", SessionID: "unsplit", Tokens: map[string]int64{"cache_creation_tokens": 7}},
+		{Client: "codex", SessionID: "codex", Tokens: map[string]int64{"cache_write_tokens": 4, "cache_write_1h_tokens": 9}},
+	} {
+		if err := value.add(storedEvent{Event: event}, result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	totals := presentationTotals(value.stats)
+	if totals.CacheWriteTokens != 61 || totals.CacheWrite1hTokens != 30 {
+		t.Fatalf("cache writes = %d, of them one-hour %d; want 61 and 30", totals.CacheWriteTokens, totals.CacheWrite1hTokens)
+	}
+	encoded, err := json.Marshal(totals)
+	if err != nil || !strings.Contains(string(encoded), `"cache_write_1h_tokens":30`) {
+		t.Fatalf("totals = %s, %v", encoded, err)
+	}
+	if encoded, err = json.Marshal(presentationTotals(newPresentationAccumulator().stats)); err != nil || strings.Contains(string(encoded), "cache_write_1h_tokens") {
+		t.Fatalf("totals without one-hour writes = %s, %v", encoded, err)
+	}
+}
+
 func TestAddPresentationQualityUsesQualityAndSpendEligibility(t *testing.T) {
 	periods := []presentationPeriodDefinition{{name: "today", days: 1}}
 	scope := newPresentationScopeAccumulator(periods)

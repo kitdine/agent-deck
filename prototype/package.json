@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "vite build",
     "build:single": "SINGLE_FILE=1 vite build && node tools/build-single-file.mjs",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "specimens:menubar": "npm run build:single && node tools/menubar-specimens.mjs",
+    "check:menubar": "npm run build:single && node tools/menubar-specimens.mjs --check"
   },
   "dependencies": {
     "@phosphor-icons/react": "^2.1.10",

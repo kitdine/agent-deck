@@ -5,6 +5,8 @@ import { WidgetGallery } from "./Widgets.jsx";
 import { StateBoard } from "./States.jsx";
 import { CliSurface } from "./Cli.jsx";
 import { PricingSpecimens } from "./PricingSpecimens.jsx";
+import { Cases } from "./Cases.jsx";
+import { runCase } from "./menubarCases.js";
 import "./styles.css";
 import { runContract } from "./contract.js";
 import { runMeasure } from "./measure.js";
@@ -14,6 +16,7 @@ import { runHealthRecoveryProbe } from "./health-recovery-probe.js";
 
 const surface = new URLSearchParams(window.location.search).get("surface");
 const Surface =
+  surface === "cases" ? Cases :
   surface === "pricing-menubar" ? PricingSpecimens :
     surface === "widgets" ? WidgetGallery : surface === "states" ? StateBoard : surface === "cli" ? CliSurface : App;
 
@@ -26,6 +29,7 @@ runMeasure();
 runProbe();
 runScanProbe();
 runHealthRecoveryProbe();
+runCase();
 
 createRoot(document.getElementById("root")).render(
   <StrictMode>

@@ -1073,7 +1073,7 @@ agentdeck --format json desktop snapshot --wire-version 1 --recent-limit 5
 ```
 
 `--wire-version` 当前只支持 `1`；不支持的版本返回
-`unsupported_wire_version`。`--recent-limit` 默认为 `5`，允许 `1` 至
+`unsupported_wire_version`。`--recent-limit` 默认为 `6`，允许 `1` 至
 `20`；越界返回 `invalid_recent_limit`。两类输入错误都使用 JSON error
 envelope 写入 stderr 并退出 `2`。省略 `--format json` 或选择 text/NDJSON
 同样作为输入错误拒绝，desktop host 不得解析 text output。

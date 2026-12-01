@@ -116,7 +116,7 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 		XCTAssertEqual(
 			invocations[1].arguments,
 			[
-					"--format", "json", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "5", "--stream",
+					"--format", "json", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "6", "--stream",
 			]
 		)
 		XCTAssertEqual(invocations[0].timeout, EmbeddedHelperRunner.indexRefreshTimeout)

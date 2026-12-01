@@ -6,6 +6,8 @@ updated: 2026-09-11
 
 # Menu-bar Scan Interaction Contract
 
+> v0.8.0 起，本文涉及的菜单栏版式、文案、金额写法、悬停与提示条以 [`docs/specs/cli-design.md`](../../../specs/cli-design.md) 的 Menu-bar 各条和 [产品原型](../../../../prototype/README.md) 的「菜单栏条件总览」为准；本文其余契约与当时的标本记录不变。
+
 Interaction draft for the revised snapshot-performance scope. Use the existing
 shared product prototype and menu-bar hierarchy; do not create a second surface.
 `tasks.md` owns readiness. The shared specimen was browser-verified on 2026-09-11;

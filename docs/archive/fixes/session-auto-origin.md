@@ -423,12 +423,12 @@ Round 9 的 F1、F3、F4 关闭，F2 主体关闭，残余由 B-R10-F1 跟踪；
 
 ### 📝 总结
 
-`internal/session`、`internal/sessionorigin` 包测试，`internal/desktop` 与 `cmd/agentdeck` 定向用例（112 个顶层用例），受影响包 vet，`git diff --check`、`make check-whitespace`、`scripts/check-docs.py` 均退出 0。Go 全量、race 与桌面检查由 PR CI 对最终提交执行。
+`internal/session`、`internal/sessionorigin` 包测试，`internal/desktop` 与 `cmd/agentdeck` 定向用例（112 个顶层用例），受影响包 vet，`git diff --check`、`make check-whitespace`、`scripts/check-docs.py` 均退出 0。
 
 可接受且不带后续动作：四个并发补全之间的 SQLITE_BUSY 与基线相同；首次补写 3000 个目录约 10 至 15 秒（单样本，有并行负载），稳态约 0.7 秒且不写盘。
 
 指纹 `e4e228ed71ea3fb34b8302774a6c9bca11ad878d3c1af50fbc5e07212156d7e2` 覆盖 94 个相对 `fce1f5205551ff64ba13e67cc4f7985496720ca3` 的变更路径，算法同 Round 7，本记录不在指纹内。
 
-CEv1 WorkUnit `fix:session-auto-origin`，ContentState `fix:session-auto-origin:state:e4e228ed71ea3fb34b8302774a6c9bca11ad878d3c1af50fbc5e07212156d7e2`。缺 `regression-verification`：等 PR CI 对最终提交的结果，通过后记录在提交状态上。
+CEv1 WorkUnit `fix:session-auto-origin`，ContentState `fix:session-auto-origin:state:e4e228ed71ea3fb34b8302774a6c9bca11ad878d3c1af50fbc5e07212156d7e2`。最终提交 `6b584abbe583cecd6a01dbd5b4f1da57d0e59179`（本候选并入 main，仅 `cli-design.md` 变更表冲突）上，PR CI 的 Go 检查、Go race 两个分片、桌面、portable 与文档检查全部成功，补齐 `regression-verification`；CEv1 提交状态 `fix:session-auto-origin:commit:6b584abbe583cecd6a01dbd5b4f1da57d0e59179` 四项必要证据均为 pass。
 
-完成门禁：NOT_VERIFIED
+完成门禁：VERIFIED

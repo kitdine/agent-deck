@@ -23,7 +23,7 @@ import (
 
 const (
 	WireVersion        = 1
-	DefaultRecentLimit = 5
+	DefaultRecentLimit = 6
 	MaxRecentLimit     = 20
 	RefreshInterval    = time.Minute
 )

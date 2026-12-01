@@ -120,6 +120,10 @@ a:focus-visible {
 .tone-model-d { background: var(--model-d); }
 
 .tone-text-accent { color: var(--accent); }
+.tone-text-model-a { color: var(--model-a); }
+.tone-text-model-b { color: var(--model-b); }
+.tone-text-model-c { color: var(--model-c); }
+.tone-text-model-d { color: var(--model-d); }
 .tone-text-info { color: var(--info); }
 .tone-text-good { color: var(--good); }
 .tone-text-warn { color: var(--warn); }
@@ -379,6 +383,7 @@ a:focus-visible {
 }
 
 .popover > header {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -483,6 +488,27 @@ a:focus-visible {
   margin-top: 6px;
 }
 
+/* 客户端切换恒为两行：标签在上、金额在下。没有金额的一端写 —，三格等高。 */
+.segmented.clients button {
+  flex-direction: column;
+  gap: 1px;
+  min-height: 38px;
+  line-height: 1.25;
+}
+
+.segmented.clients button:not(.active) {
+  color: var(--dim);
+}
+
+.segmented.clients button {
+  font-size: 11px;
+}
+
+.segmented.clients button b {
+  color: var(--text);
+  font-size: 12px;
+}
+
 .segmented button {
   display: flex;
   align-items: center;
@@ -526,54 +552,132 @@ a:focus-visible {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  padding: 12px 14px 10px;
+  gap: 10px;
+  padding: 11px 14px 9px;
 }
 
-.hero > div:first-child {
+.hero > div {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
 }
 
-.hero > div:first-child > span {
+.hero > div > span {
   color: var(--dim);
   font-size: 11px;
-}
-
-.hero-note {
-  font-size: 10px;
   line-height: 1.3;
 }
 
-.hero > div:first-child > strong {
+.hero-amount {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hero-amount > strong {
   color: var(--accent);
-  font-size: 32px;
+  font-size: 30px;
   font-weight: 600;
   line-height: 1;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
 }
 
-.hero > div:last-child {
+.popover.narrow .hero-amount > strong {
+  font-size: 25px;
+}
+
+.hero > div:first-child {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.hero-counts {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.hero-counts > span {
+  white-space: pre;
+}
+
+.hero > div:last-child {
   align-items: flex-end;
-  gap: 3px;
   text-align: right;
 }
 
 .hero > div:last-child > strong {
   font-size: 15px;
   font-weight: 560;
+  line-height: 1.2;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
-.hero > div:last-child > span {
-  max-width: 210px;
+.hero > div:last-child > strong small {
   color: var(--dim);
-  font-size: 10px;
-  line-height: 1.35;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+/* 说明图标：面板里唯一的「还有话要说」的记号，点按区 24pt，图形 14pt。 */
+.hint-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dim);
+  cursor: default;
+}
+
+button.hint-icon {
+  cursor: pointer;
+}
+
+.hint-icon:hover,
+.hint-icon:focus-visible {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+[data-hint]:focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: 1px;
+}
+
+.hint-bubble {
+  position: absolute;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: max-content;
+  max-width: min(250px, calc(100% - 24px));
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-3);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.32);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.45;
+  pointer-events: none;
+}
+
+.hint-bubble strong {
+  font-weight: 600;
+}
+
+.hint-bubble strong ~ span {
+  color: var(--muted);
 }
 
 /* tab 只留图标与名字：数值和 hero 重复，去掉后这一条从 61px 收到 40px */
@@ -637,6 +741,55 @@ a:focus-visible {
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+/* 进行中的扫描：标题栏下沿的一条细线，不占行高。 */
+.scan-line {
+  position: relative;
+  flex: 0 0 auto;
+  height: 0;
+}
+
+.scan-line-track {
+  position: absolute;
+  z-index: 2;
+  inset: -5px 0 auto;
+  display: block;
+  height: 8px;
+}
+
+.scan-line-track::before,
+.scan-line-track i {
+  position: absolute;
+  top: 3px;
+  left: 0;
+  display: block;
+  height: 2px;
+  content: "";
+}
+
+.scan-line-track::before {
+  width: 100%;
+  background: var(--line-soft);
+}
+
+.scan-line-track i {
+  border-radius: 0 2px 2px 0;
+  background: var(--info);
+}
+
+.scan-line-track i.is-indeterminate {
+  width: 34%;
+  animation: scan-line 1.6s ease-in-out infinite;
+}
+
+@keyframes scan-line {
+  from { left: -34%; }
+  to { left: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scan-line-track i.is-indeterminate { width: 100%; animation: none; }
 }
 
 /* 失败态还要容纳真实数据年龄与 Retry。两者都不能被删掉来换空间，
@@ -734,9 +887,9 @@ a:focus-visible {
 
 .data-row > div:first-child {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto 52px;
+  grid-template-columns: minmax(0, 1fr) auto 44px;
   gap: 8px;
-  align-items: baseline;
+  align-items: center;
   font-size: 12px;
 }
 
@@ -846,8 +999,13 @@ a:focus-visible {
 /* ------------------------------------------------------------------ 趋势图 */
 
 .trend {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-rows: auto auto;
+  grid-template-areas: "plot" "foot";
+}
+
+.trend > .empty-note {
+  grid-area: foot;
 }
 
 .bars {
@@ -902,8 +1060,9 @@ a:focus-visible {
 
 .axis {
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  margin-top: 5px;
+  min-height: 24px;
   color: var(--dim);
   font-size: 10px;
 }
@@ -913,8 +1072,8 @@ a:focus-visible {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 26px;
-  margin-top: 6px;
+  min-height: 24px;
+  margin-top: 2px;
   padding: 0 8px;
   border-radius: 7px;
   background: var(--surface-2);
@@ -930,13 +1089,18 @@ a:focus-visible {
   color: var(--muted);
 }
 
-.readout.idle {
-  background: transparent;
-  padding: 0;
+/* 读数与坐标轴共用一行：悬停时盖过轴标签，不另占高度。 */
+.trend > .axis,
+.trend > .readout {
+  grid-area: foot;
 }
 
-.readout-hint {
-  color: var(--dim);
+.trend:has(.readout:not(.idle)) > .axis {
+  visibility: hidden;
+}
+
+.readout.idle {
+  background: transparent;
 }
 
 .pin {
@@ -968,7 +1132,7 @@ a:focus-visible {
 
 .mix-list > div {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto 52px;
+  grid-template-columns: minmax(0, 1fr) auto 44px;
   gap: 8px;
   align-items: center;
   min-height: 30px;
@@ -1017,6 +1181,37 @@ a:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+.client-glyph {
+  flex: 0 0 auto;
+}
+
+.pricing-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pricing-chips li {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.pricing-chips li.is-unpriced {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
+}
+
 .inline-row strong + strong {
   margin-left: 0;
 }
@@ -1058,28 +1253,11 @@ a:focus-visible {
 
 /* ------------------------------------------------------------------ 会话 */
 
-.signal-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 2px;
-  color: var(--muted);
-  font-size: 11px;
-}
-
 /* 这三块目前的投影里没有对应字段，界面上必须自己说清楚，不能装作已经有数据 */
-.pending-flag {
-  padding: 2px 7px;
-  border-radius: 5px;
-  background: color-mix(in srgb, var(--warn) 18%, transparent);
-  color: var(--warn);
-  font-size: 10px;
-  font-weight: 600;
-}
 
 .signal-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -1103,6 +1281,7 @@ a:focus-visible {
   display: flex;
   align-items: center;
   gap: 5px;
+  white-space: nowrap;
   color: var(--muted);
   font-size: 11px;
 }
@@ -1110,6 +1289,33 @@ a:focus-visible {
 .signal-card > span svg:last-child {
   margin-left: auto;
   color: var(--dim);
+}
+
+/* 280 放不下三列：改成三条左右对齐的行，标签与数值都完整。 */
+.popover.narrow .signal-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.popover.narrow .signal-card {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+}
+
+.popover.narrow .signal-card > span svg:last-child {
+  display: none;
+}
+
+.popover.narrow .data-row > div:first-child {
+  grid-template-columns: minmax(0, 1fr) auto 40px;
+  gap: 6px;
+}
+
+.signal-card strong.pending-flag {
+  color: var(--dim);
+  font-weight: 500;
 }
 
 .signal-card strong {
@@ -1322,25 +1528,37 @@ a:focus-visible {
   color: var(--accent);
 }
 
-.rhythm-head small {
+.rhythm-scope {
   color: var(--dim);
-  font-size: 10px;
-  text-align: right;
-}
-
-.section-label {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  margin: 14px 0 6px;
-  color: var(--muted);
   font-size: 11px;
 }
 
-.section-label small {
+.rhythm-card {
+  margin-top: 10px;
+}
+
+.rhythm-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+}
+
+.rhythm-toggle small {
+  flex: 1 1 0;
   color: var(--dim);
   font-size: 10px;
   font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 
 .hour-axis {
@@ -1415,11 +1633,47 @@ a:focus-visible {
   position: relative;
   flex: 0 0 auto;
   border-top: 1px solid var(--line-soft);
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
   background: var(--surface);
+}
+
+.health-entry {
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  border: 0;
+  border-left: 1px solid var(--line-soft);
+  border-radius: 0 0 var(--radius-lg) 0;
+  background: transparent;
+  color: var(--dim);
+}
+
+.health-entry:hover,
+.health-entry[aria-expanded="true"] {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.health-entry i {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+
+.health-entry.has-bad i {
+  background: var(--bad);
 }
 
 .footer-main {
   position: relative;
+  display: flex;
 }
 
 .provider-entry {
@@ -2990,14 +3244,15 @@ button.notice:hover {
   overflow: visible;
 }
 
+/* 与主面板同一套底色与描边：容器是面板底色，每条明细是一张 surface 卡片。 */
 .quota-flyout {
   position: absolute;
   z-index: 40;
-  width: 232px;
-  padding: 10px 12px 8px;
+  width: 256px;
+  padding: 11px 12px 12px;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
+  border-radius: var(--radius-lg);
+  background: var(--bg);
   box-shadow: var(--shadow);
 }
 
@@ -3011,38 +3266,56 @@ button.notice:hover {
   right: calc(100% + 10px);
 }
 
+/* 两侧都放不下：排在触发行下方，左右与额度卡片对齐。 */
+.quota-flyout-overlay {
+  right: 12px;
+  left: 12px;
+  width: auto;
+}
+
+.quota-flyout-arrow {
+  position: absolute;
+  top: var(--arrow-top);
+  width: 11px;
+  height: 11px;
+  margin-top: -6px;
+  background: var(--bg);
+  transform: rotate(45deg);
+}
+
+.quota-flyout-right .quota-flyout-arrow {
+  left: -6px;
+  border-bottom: 1px solid var(--line);
+  border-left: 1px solid var(--line);
+}
+
+.quota-flyout-left .quota-flyout-arrow {
+  right: -6px;
+  border-top: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+}
+
+.quota-flyout-overlay .quota-flyout-arrow {
+  display: none;
+}
+
 /* 通路不在 CSS 里。触发行与明细之间的实际空白由卡片内边距、面板内边距和
    这里的 10px 共同决定，实测约 35px，随宽度与开合方向变化——铺一个写死宽度
    的伪元素只会盖住其中一段，而且还要替面板内容吃掉悬停事件。
    判定改成读指针位置，见 Popover.jsx 的 withinCreditsRegion。 */
 
 .quota-flyout-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--line-soft);
-}
-
-.quota-flyout-head strong {
+  display: block;
+  margin: 0 1px 9px;
+  color: var(--muted);
   font-size: 12px;
-  font-weight: 560;
-}
-
-.quota-flyout-head span {
-  color: var(--dim);
-  font-size: 11px;
-}
-
-.quota-flyout-note {
-  margin: 6px 0 0;
-  color: var(--dim);
-  font-size: 10px;
+  font-weight: 600;
 }
 
 .quota-credits {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -3051,28 +3324,45 @@ button.notice:hover {
 .quota-credits li {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  gap: 1px 8px;
-  padding: 5px 0;
-  font-size: 11px;
-}
-
-.quota-credits li + li {
-  border-top: 1px solid var(--line-soft);
+  align-items: center;
+  gap: 2px 10px;
+  padding: 8px 11px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+  background: var(--surface);
 }
 
 .quota-credits span {
-  color: var(--muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 560;
 }
 
 .quota-credits b {
-  color: var(--text);
-  font-weight: 500;
+  grid-row: 1 / span 2;
+  grid-column: 2;
+  font-size: 12px;
+  font-weight: 560;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.quota-credits b.is-soon {
+  color: var(--warn);
 }
 
 .quota-credits small {
-  grid-column: 1 / -1;
   color: var(--dim);
   font-size: 10px;
+}
+
+.quota-credits li.is-spent span,
+.quota-credits li.is-spent b {
+  color: var(--dim);
+  font-weight: 500;
 }
 
 /* 缺失字段的唯一形态：标签、"不可用/不适用"、以及原因。
@@ -3153,7 +3443,7 @@ button.notice:hover {
 
 .quota-identity-row {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
@@ -3185,6 +3475,35 @@ button.notice:hover {
 .quota-identity-status {
   color: var(--muted);
   font-weight: 500;
+}
+
+/* 账号关联收成邮箱旁的一个记号；文字在悬停与朗读里，第二行不再重复。 */
+.quota-identity-account {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.quota-assoc-mark {
+  display: inline-flex;
+  flex: 0 0 auto;
+  border-radius: 4px;
+  color: var(--dim);
+}
+
+.quota-assoc-mark.is-confirmed {
+  color: var(--good);
+}
+
+.quota-identity-details.is-marked,
+.quota-identity-item[data-item="assoc"],
+.quota-identity-assoc {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 
 /* 第二行：各项以「 · 」连接，没有的项省略，窄宽度下按项折行。 */
