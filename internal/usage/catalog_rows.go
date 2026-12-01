@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"slices"
@@ -187,10 +188,11 @@ func priceListAt(ctx context.Context, db priceRowsQueryer, providerFilter, model
 		}
 		add := func(row readPriceRow) {
 			for key, rate := range row.price.Prices {
-				key = catalogComponentKey(key)
-				if _, exists := price.Prices[key]; exists {
+				name := catalogComponentKey(key)
+				if _, exists := price.Prices[name]; exists || name != key && row.price.Prices[name] != "" {
 					continue
 				}
+				key = name
 				price.Prices[key] = rate
 				kind, version := row.order.sourceKind, row.order.version
 				if version == embeddedFallbackVersion {
@@ -218,17 +220,39 @@ func priceListAt(ctx context.Context, db priceRowsQueryer, providerFilter, model
 		model, overrides := models.model(modelFilter, at)
 		list(modelFilter, model, overrides)
 	} else {
-		displayed := map[string]bool{}
+		displayed, named := map[string]bool{}, map[string]bool{}
 		for _, row := range rows {
 			if displayed[row.model] {
 				continue
 			}
-			displayed[row.model] = true
 			model, overrides := models.model(row.model, at)
 			if model.id == row.model || slices.ContainsFunc(overrides, func(override readPriceRow) bool {
 				return override.model == row.model && !at.Before(override.modelEffective)
 			}) {
 				list(row.model, model, overrides)
+				displayed[row.model], named[normalizePriceModel(row.model)] = true, true
+			}
+		}
+		for _, row := range rows {
+			if row.order.sourceKind != "official" || at.Before(row.modelEffective) {
+				continue
+			}
+			// The shortest spelling stands for the aliases of one lookup key.
+			aliases := slices.SortedFunc(slices.Values(row.price.Aliases), func(a, b string) int {
+				return cmp.Or(cmp.Compare(len(a), len(b)), strings.Compare(a, b))
+			})
+			for _, alias := range aliases {
+				key := normalizePriceModel(alias)
+				if named[key] {
+					continue
+				}
+				model, overrides := models.model(alias, at)
+				if slices.ContainsFunc(overrides, func(override readPriceRow) bool {
+					return override.order == row.order && override.model == row.model
+				}) {
+					list(alias, model, overrides)
+					named[key] = true
+				}
 			}
 		}
 	}

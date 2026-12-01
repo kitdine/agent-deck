@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"cmp"
 	"math/big"
 	"regexp"
 	"slices"
@@ -105,8 +106,16 @@ func selectBillingCatalog(rows []readPriceRow) billingCatalog {
 	for i := range rows {
 		row := &rows[i]
 		key := normalizePriceModel(row.model)
+		if key == "" {
+			continue
+		}
 		if row.order.sourceKind == "official" {
 			out.overrides[key] = append(out.overrides[key], *row)
+			for _, alias := range row.price.Aliases {
+				if alias = normalizePriceModel(alias); alias != key {
+					out.overrides[alias] = append(out.overrides[alias], *row)
+				}
+			}
 			continue
 		}
 		model := out.primary[key]
@@ -145,8 +154,11 @@ func isModernBillingModel(model billingModel) bool {
 
 func (c billingCatalog) model(id string, at time.Time) (billingModel, []readPriceRow) {
 	key := normalizePriceModel(id)
+	if key == "" {
+		return billingModel{}, nil
+	}
 	model := firstBillingModel(c.primary[id], c.primary[key])
-	base := datedPriceModel.ReplaceAllString(key, "")
+	base := cmp.Or(datedPriceModel.ReplaceAllString(key, ""), key)
 	baseModel := c.primary[base]
 	if model.id == "" || base != key && isModernBillingModel(baseModel) && !isModernBillingModel(model) {
 		model = baseModel
@@ -156,15 +168,24 @@ func (c billingCatalog) model(id string, at time.Time) (billingModel, []readPric
 	if base != key {
 		rows = slices.Concat(rows, c.overrides[base])
 	}
-	if canonical := normalizePriceModel(model.id); canonical != key && canonical != base {
+	canonical := normalizePriceModel(model.id)
+	if canonical != "" && canonical != key && canonical != base {
 		rows = slices.Concat(rows, c.overrides[canonical])
 	}
 	if model.id == "" {
 		for _, row := range rows {
 			if !at.Before(row.modelEffective) {
-				return billingModel{id: row.model, provider: row.price.Provider}, rows
+				model = billingModel{id: row.model, provider: row.price.Provider}
+				break
 			}
 		}
+	}
+	// An alias reaches only models of the vendor that declares it.
+	if foreign := func(row readPriceRow) bool {
+		name := normalizePriceModel(row.model)
+		return name != key && name != base && name != canonical && row.price.Provider != model.provider
+	}; slices.ContainsFunc(rows, foreign) {
+		rows = slices.DeleteFunc(slices.Clone(rows), foreign)
 	}
 	return model, rows
 }
@@ -462,6 +483,35 @@ func (m billingModel) standardRate(context int64, key string) string {
 	return componentPrice(m.standard, key)
 }
 
+func overridePrice(overrides []readPriceRow, at time.Time, key string) (string, *readPriceRow) {
+	for i := range overrides {
+		row := &overrides[i]
+		if at.Before(row.modelEffective) {
+			continue
+		}
+		if raw := componentPrice(row.price.Prices, key); raw != "" {
+			return raw, row
+		}
+	}
+	return "", nil
+}
+
+// doubledOverride prices a one-hour write from an overridden input rate.
+func doubledOverride(component PricingComponent, input string, row *readPriceRow, evaluation catalogEvaluation) (PricingComponent, *big.Rat, bool) {
+	component.SourceURL = row.sourceURL
+	component.RuleID = row.order.version
+	if evaluation == catalogCoverage {
+		return component, &availableRate, false
+	}
+	rate, _ := decimal(input)
+	rate.Add(rate, rate)
+	if evaluation == catalogDetails {
+		raw := displayUnitRate(rate)
+		component.Rate = &raw
+	}
+	return component, rate, false
+}
+
 var availableRate big.Rat // identity used only by the coverage check
 
 func catalogRate(r invocationRules, at time.Time, s tariffSelection, model billingModel, token billingToken, speed *PricingPolicy, overrides []readPriceRow, evaluation catalogEvaluation) (PricingComponent, *big.Rat, bool) {
@@ -470,20 +520,15 @@ func catalogRate(r invocationRules, at time.Time, s tariffSelection, model billi
 	if model.provider != "anthropic" && key == "cache_write_1h" {
 		key = "cache_write"
 	}
-	for _, row := range overrides {
-		if at.Before(row.modelEffective) {
-			continue
+	if raw, row := overridePrice(overrides, at, key); raw != "" {
+		component.SourceURL = row.sourceURL
+		component.RuleID = row.order.version
+		component.Rate = &raw
+		if evaluation == catalogCoverage {
+			return component, &availableRate, false
 		}
-		if raw := componentPrice(row.price.Prices, key); raw != "" {
-			component.SourceURL = row.sourceURL
-			component.RuleID = row.order.version
-			component.Rate = &raw
-			if evaluation == catalogCoverage {
-				return component, &availableRate, false
-			}
-			rate, _ := decimal(raw)
-			return component, rate, false
-		}
+		rate, _ := decimal(raw)
+		return component, rate, false
 	}
 	if model.provider == "anthropic" && key == "cache_write_1h" && model.standard[key] == "" {
 		key = "input"
@@ -521,22 +566,34 @@ func catalogRate(r invocationRules, at time.Time, s tariffSelection, model billi
 		}
 	}
 	historical := r.selectTerm(standardSelection, at, tariffField{rate: historicalKey})
+	// A dated one-hour write rate is final; an input rate stands for half of it.
+	doubled := token.kind == "cache_write_1h" && key == "input"
+	var override string
+	var source *readPriceRow
+	if doubled {
+		override, source = overridePrice(overrides, at, key)
+	}
 	if historical.rule != nil {
 		standard = historical.value
+	} else if override != "" {
+		return doubledOverride(component, override, source, evaluation)
 	}
-	raw, downgraded := standard, false
+	raw, downgraded, dated := standard, false, historical.rule != nil
 	var rate *big.Rat
 	if s.tier != "standard" {
-		raw = model.lookup(s.tier, *s.context, key)
+		raw, dated = model.lookup(s.tier, *s.context, key), false
 		if raw == "" {
-			raw, downgraded = standard, true
-		} else if evaluation != catalogCoverage && !slices.ContainsFunc(model.tiers[s.tier], func(t billingTier) bool { return *s.context > t.over && t.rates[key] != "" }) &&
-			standard != model.standardRate(0, key) {
-			base, baseErr := decimal(model.standardRate(0, key))
-			long, longErr := decimal(standard)
-			short, shortErr := decimal(raw)
-			if baseErr == nil && longErr == nil && shortErr == nil && base.Sign() > 0 {
-				rate = short.Mul(short.Quo(short, base), long)
+			raw, downgraded, dated = standard, true, historical.rule != nil
+		} else if evaluation != catalogCoverage && !slices.ContainsFunc(model.tiers[s.tier], func(t billingTier) bool { return *s.context > t.over && t.rates[key] != "" }) {
+			if first := model.standardRate(0, key); standard == first {
+				base := model.values[first]
+				dated = historical.rule != nil && base != nil && base.Sign() > 0
+			} else if base, baseErr := decimal(first); baseErr == nil && base.Sign() > 0 {
+				long, longErr := decimal(standard)
+				short, shortErr := decimal(raw)
+				if longErr == nil && shortErr == nil {
+					rate, dated = short.Mul(short.Quo(short, base), long), historical.rule != nil
+				}
 			}
 		}
 	}
@@ -555,10 +612,12 @@ func catalogRate(r invocationRules, at time.Time, s tariffSelection, model billi
 	if rate == nil {
 		return component, nil, downgraded
 	}
-	if historical.rule != nil && s.tier == "standard" {
+	if dated {
 		component.RuleID, component.SourceURL = historical.rule.ID, historical.rule.source.URL
 		component.EffectiveFrom, component.EffectiveUntil = &historical.rule.Validity.From, historical.rule.Validity.To
-	} else if component.RuleID == "anthropic.cache-write-1h" {
+	} else if override != "" {
+		return doubledOverride(component, override, source, evaluation)
+	} else if doubled {
 		rate = new(big.Rat).Mul(rate, big.NewRat(2, 1))
 	}
 	if speed != nil {

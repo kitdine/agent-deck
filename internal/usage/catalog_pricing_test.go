@@ -189,6 +189,336 @@ func TestModelsDevBillingRates(t *testing.T) {
 	}
 }
 
+func TestAnthropicOneHourWriteDoublesOnlyInputRates(t *testing.T) {
+	ctx := context.Background()
+	service := New(openPricingTestStore(t, filepath.Join(t.TempDir(), "state")), "")
+	at := pricingTime("2026-11-30T20:00:00Z")
+	service.Now = func() time.Time { return at }
+	if err := service.ImportBundledCatalog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Fast Opus 5.5 publishes an input rate of 8 against a standard 4.
+	dated := fixturePriceRule("dated-one-hour-write", "4")
+	dated.Selector.Provider, dated.Selector.Models = "anthropic", []string{"claude-opus-5-5"}
+	dated.Selector.Endpoints = []string{"v1/messages"}
+	dated.Validity.To = &PriceRuleBoundary{Value: "2026-10-31T00:00:00Z", Precision: "instant"}
+	dated.Sources[0].URL = "https://www.anthropic.com/news/fixture"
+	dated.Rates = map[string]string{"cache_write_1h": "10"}
+	level := dated
+	level.ID, level.Rates = "dated-write-at-input-rate", map[string]string{"cache_write_1h": "4"}
+	level.Validity.From = PriceRuleBoundary{Value: "2026-11-01T00:00:00Z", Precision: "instant"}
+	level.Validity.To = &PriceRuleBoundary{Value: "2026-11-10T00:00:00Z", Precision: "instant"}
+	free := level
+	free.ID, free.Rates = "dated-free-write", map[string]string{"cache_write_1h": "0"}
+	free.Validity.From = PriceRuleBoundary{Value: "2026-11-11T00:00:00Z", Precision: "instant"}
+	free.Validity.To = &PriceRuleBoundary{Value: "2026-11-12T00:00:00Z", Precision: "instant"}
+	set, err := DecodePriceRules(marshalPriceRules(t, dated, level, free))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := mustMarshal(t, struct {
+		catalog
+		Rules PriceRuleSet `json:"pricing_rules"`
+	}{catalog{Version: "dated-fixture", SchemaVersion: 1, Currency: "USD", Models: map[string]modelPrice{"unrelated": {
+		Provider: "anthropic", EffectiveFrom: "2026-10-01T00:00:00Z", Prices: map[string]string{"input": "1"},
+	}}}, set})
+	if err := service.ImportOfficialCatalog(ctx, raw, "https://www.anthropic.com/pricing"); err != nil {
+		t.Fatal(err)
+	}
+	read, err := service.openPricingRead(ctx, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.tx.Rollback()
+	for _, test := range []struct {
+		name, model, tier, at, status, known, rule string
+		input                                      int64
+	}{
+		{"dated standard rate", "claude-opus-4-6", "standard", "2026-02-25T12:00:00Z", pricingComplete, "2.030000000", "claude-opus-4-6.api.standard.long.beta", 201_000},
+		{"dated rate without a fast price", "claude-opus-4-6", "fast", "2026-02-25T12:00:00Z", pricingPartial, "2.030000000", "claude-opus-4-6.api.standard.long.beta", 201_000},
+		{"input rate without a fast price", "claude-opus-4-6", "fast", "2026-11-30T12:00:00Z", pricingPartial, "1.015000000", "anthropic.cache-write-1h", 201_000},
+		{"dated rate scaled to fast", "claude-opus-5-5", "fast", "2026-10-15T00:00:00Z", pricingComplete, "0.020000000", "dated-one-hour-write", 0},
+		{"dated rate equal to the input rate", "claude-opus-5-5", "fast", "2026-11-05T00:00:00Z", pricingComplete, "0.008000000", "dated-write-at-input-rate", 0},
+		{"dated rate", "claude-opus-5-5", "standard", "2026-10-15T00:00:00Z", pricingComplete, "0.010000000", "dated-one-hour-write", 0},
+		{"fast input rate", "claude-opus-5-5", "fast", "2026-11-15T00:00:00Z", pricingComplete, "0.016000000", "anthropic.cache-write-1h", 0},
+		{"input rate", "claude-opus-5-5", "standard", "2026-11-15T00:00:00Z", pricingComplete, "0.008000000", "anthropic.cache-write-1h", 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			event := claudePricingEvent(test.model, test.at, test.input, 0, 1000, 0, 1000, 0)
+			event.Facts.ExecutedTier = test.tier
+			got := read.evaluate(event, pricingTime(test.at), eventAttribution{})
+			if got.APIEquivalent.Status != test.status || valueString(got.APIEquivalent.KnownAmount) != test.known {
+				t.Fatalf("amount = %+v, want %s %s", got.APIEquivalent, test.status, test.known)
+			}
+			write := got.Components[len(got.Components)-1]
+			if write.Kind != "cache_write_1h" || write.RuleID != test.rule {
+				t.Fatalf("one-hour write component = %+v", write)
+			}
+			if dated := test.rule != "anthropic.cache-write-1h"; dated != (write.EffectiveFrom != nil) || dated != (write.EffectiveUntil != nil) ||
+				dated == (write.SourceURL == anthropicPricingURL) {
+				t.Fatalf("one-hour write source = %+v", write)
+			}
+		})
+	}
+	// Without a Standard input rate there is no ratio to scale the dated rate by.
+	for _, prices := range []map[string]string{{"mode.fast.input": "8"}, {"input": "0", "mode.fast.input": "8"}} {
+		model := newBillingModel("claude-opus-5-5", "anthropic", "fixture", prices)
+		model.basis = read.resolver.billing.primary["claude-opus-5-5"].basis
+		read.resolver.billing.primary["claude-opus-5-5"] = model
+		for _, at := range []string{"2026-10-15T00:00:00Z", "2026-11-11T12:00:00Z"} {
+			event := claudePricingEvent("claude-opus-5-5", at, 0, 0, 1000, 0, 1000, 0)
+			event.Facts.ExecutedTier = "fast"
+			got := read.evaluate(event, pricingTime(at), eventAttribution{})
+			checkPriceAmount(t, got.APIEquivalent, pricingComplete, "0.016000000", "0.016000000")
+			if got.Components[0].RuleID != "anthropic.cache-write-1h" || valueString(got.Components[0].Rate) != "16" {
+				t.Fatalf("write without a Standard input rate = %+v", got.Components)
+			}
+		}
+	}
+}
+
+func TestOneHourWriteFollowsAnInputOverride(t *testing.T) {
+	ctx := context.Background()
+	service := New(openPricingTestStore(t, filepath.Join(t.TempDir(), "state")), "")
+	at := pricingTime("2026-11-30T20:00:00Z")
+	service.Now = func() time.Time { return at }
+	if err := service.ImportBundledCatalog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const source = "https://www.anthropic.com/pricing"
+	raw := mustMarshal(t, catalog{Version: "input-only", SchemaVersion: 1, Currency: "USD", Models: map[string]modelPrice{
+		"claude-contract": {Provider: "anthropic", EffectiveFrom: "2026-02-01T00:00:00Z", Prices: map[string]string{"input": "7"},
+			Aliases: []string{"claude-opus-5-5", "claude-opus-4-6", "claude-gateway"}},
+		"claude-explicit": {Provider: "anthropic", EffectiveFrom: "2026-02-01T00:00:00Z", Prices: map[string]string{"input": "7", "cache_write_1h": "20"}},
+	}})
+	if err := service.ImportOfficialCatalog(ctx, raw, source); err != nil {
+		t.Fatal(err)
+	}
+	read, err := service.openPricingRead(ctx, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.tx.Rollback()
+	for _, test := range []struct{ model, tier, at, amount, rate, rule string }{
+		{"claude-opus-5-5", "standard", "2026-11-30T12:00:00Z", "0.021000000", "14", "input-only"},
+		{"claude-opus-5-5", "fast", "2026-11-30T12:00:00Z", "0.021000000", "14", "input-only"},
+		{"claude-opus-5-5", "standard", "2026-01-31T23:59:59Z", "0.012000000", "8", "anthropic.cache-write-1h"},
+		{"claude-gateway", "standard", "2026-11-30T12:00:00Z", "0.021000000", "14", "input-only"},
+		{"claude-explicit", "standard", "2026-11-30T12:00:00Z", "0.027000000", "20", "input-only"},
+		{"claude-opus-4-6", "standard", "2026-02-25T12:00:00Z", "1.427000000", "20", "claude-opus-4-6.api.standard.long.beta"},
+	} {
+		input := int64(1000)
+		if test.model == "claude-opus-4-6" {
+			input = 201_000
+		}
+		event := claudePricingEvent(test.model, test.at, input, 0, 1000, 0, 1000, 0)
+		event.Facts.ExecutedTier = test.tier
+		when := pricingTime(test.at)
+		got := read.evaluate(event, when, eventAttribution{})
+		write := got.Components[len(got.Components)-1]
+		if got.APIEquivalent.Status != pricingComplete || valueString(got.APIEquivalent.Amount) != test.amount ||
+			valueString(write.Rate) != test.rate || write.RuleID != test.rule || test.rule == "input-only" && write.SourceURL != source {
+			t.Errorf("%s %s at %s = %+v with %+v (rate %s)", test.model, test.tier, test.at, got.APIEquivalent, write, valueString(write.Rate))
+		}
+		aggregate := read.rules.evaluateCatalog(read.resolver.billing, event, when, eventAttribution{}, catalogAggregate)
+		covered := read.rules.evaluateCatalog(read.resolver.billing, event, when, eventAttribution{}, catalogCoverage)
+		if valueString(aggregate.APIEquivalent.Amount) != test.amount || covered.APIEquivalent.Status != pricingComplete {
+			t.Errorf("%s %s at %s aggregate = %+v, coverage = %+v", test.model, test.tier, test.at, aggregate.APIEquivalent, covered.APIEquivalent)
+		}
+	}
+	// The dated rate cannot be scaled to Fast without a Standard input rate.
+	for _, prices := range []map[string]string{{"mode.fast.input": "8"}, {"input": "0", "mode.fast.input": "8"},
+		{"input": "5", "mode.fast.input": "8", "tier.fast.200000.input": "9"}} {
+		model := newBillingModel("claude-opus-4-6", "anthropic", "fixture", prices)
+		model.basis = read.resolver.billing.primary["claude-opus-4-6"].basis
+		read.resolver.billing.primary["claude-opus-4-6"] = model
+		event := claudePricingEvent("claude-opus-4-6", "2026-02-25T12:00:00Z", 201_000, 0, 1000, 0, 1000, 0)
+		event.Facts.ExecutedTier = "fast"
+		for _, evaluation := range []catalogEvaluation{catalogDetails, catalogAggregate} {
+			got := read.rules.evaluateCatalog(read.resolver.billing, event, pricingTime("2026-02-25T12:00:00Z"), eventAttribution{}, evaluation)
+			checkPriceAmount(t, got.APIEquivalent, pricingComplete, "1.421000000", "1.421000000")
+			if write := got.Components[len(got.Components)-1]; write.RuleID != "input-only" || write.SourceURL != source {
+				t.Fatalf("write from an overridden input rate = %+v", write)
+			}
+		}
+	}
+}
+
+func TestPriceListPrefersCanonicalComponents(t *testing.T) {
+	ctx := context.Background()
+	service := New(openPricingTestStore(t, filepath.Join(t.TempDir(), "state")), "")
+	at := pricingTime("2026-11-30T20:00:00Z")
+	service.Now = func() time.Time { return at }
+	raw := mustMarshal(t, catalog{Version: "synonyms", SchemaVersion: 1, Currency: "USD", Models: map[string]modelPrice{
+		"synonym-model": {Provider: "openai", EffectiveFrom: "2026-11-01T00:00:00Z", Aliases: []string{"synonym-gateway"},
+			Prices: map[string]string{"input": "7", "cache_read": "1", "cached_input": "9", "cache_write": "2", "cache_write_5m": "8"}},
+		"synonym-only": {Provider: "openai", EffectiveFrom: "2026-11-01T00:00:00Z", Prices: map[string]string{"cached_input": "9", "cache_write_5m": "8"}},
+	}})
+	if err := service.ImportOfficialCatalog(ctx, raw, "https://developers.openai.com/api/docs/pricing"); err != nil {
+		t.Fatal(err)
+	}
+	for range 16 {
+		for model, want := range map[string][2]string{"synonym-model": {"1", "2"}, "synonym-gateway": {"1", "2"}, "synonym-only": {"9", "8"}} {
+			prices, err := service.PriceListAt(ctx, "openai", model, at)
+			if err != nil || len(prices) != 1 || prices[0].Prices["cache_read"] != want[0] || prices[0].Prices["cache_write"] != want[1] {
+				t.Fatalf("%s = %+v, %v, want %v", model, prices, err, want)
+			}
+		}
+	}
+}
+
+func TestOfficialOverrideAliasesStayWithTheirVendor(t *testing.T) {
+	ctx := context.Background()
+	service := New(openPricingTestStore(t, filepath.Join(t.TempDir(), "state")), "")
+	at := pricingTime("2026-11-30T20:00:00Z")
+	service.Now = func() time.Time { return at }
+	if err := service.ImportBundledCatalog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	override := func(version, model, vendor, source string, effective time.Time, rate string, aliases ...string) {
+		t.Helper()
+		raw := mustMarshal(t, catalog{Version: version, SchemaVersion: 1, Currency: "USD", Models: map[string]modelPrice{
+			model: {Provider: vendor, EffectiveFrom: effective.Format(time.RFC3339), Prices: map[string]string{"input": rate}, Aliases: aliases},
+		}})
+		if err := service.ImportOfficialCatalog(ctx, raw, source); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const openai, anthropic = "https://developers.openai.com/api/docs/pricing", "https://www.anthropic.com/pricing"
+	override("foreign", "claude-contract", "anthropic", anthropic, at.Add(-time.Hour), "99", "anthropic/gpt-6.2-sol", "shared-alias", "gpt-6.2-sol-2026-11-17", "gpt-6.2-astra-2026-11-17")
+	override("later", "gpt-contract", "openai", openai, at, "7", "shared-alias", "gpt-contract-gateway", "gpt-6.2-astra", "openai/gpt-6.2-sol", "gpt-6.2-sol-2026-11-18",
+		"openai/first-spelling", "first-spelling", "second-spelling", "openai/second-spelling", "openai/openai/nested", "stacked[1m][200k]",
+		"openai/gateway-only[1m]", "claude-contract.1", "claude-contract-1", "", "openai/", "[1m]", "gpt-6.2-sol-2026-11-19", "gpt-6.2-sol-2026-11-20")
+	override("preferred-foreign", "claude-preferred", "anthropic", anthropic, at, "98", "gpt-6.2-sol-2026-11-19")
+	override("future-exact", "gpt-6.2-sol-2026-11-20", "openai", openai, at.Add(time.Hour), "3")
+	override("unnamed", "openai/", "openai", openai, at, "6")
+	raw := mustMarshal(t, catalog{Version: "unnamed-foreign", SchemaVersion: 1, Currency: "USD", Models: map[string]modelPrice{
+		"anthropic/": {Provider: "anthropic", EffectiveFrom: at.Format(time.RFC3339), Prices: map[string]string{"output": "99"}, Aliases: []string{"gpt-contract-gateway", "only-unnamed"}},
+	}})
+	if err := service.ImportOfficialCatalog(ctx, raw, anthropic); err != nil {
+		t.Fatal(err)
+	}
+	override("other-vendor", "gemini-3.8-flash", "openai", openai, at, "5")
+	read, err := service.openPricingRead(ctx, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.tx.Rollback()
+	for _, test := range []struct {
+		model, amount, priced string
+		at                    time.Time
+	}{
+		{"gpt-6.2-sol", "0.002000000", "gpt-6.2-sol", at.Add(-time.Second)},
+		{"gpt-6.2-sol", "0.007000000", "gpt-6.2-sol", at},
+		{"gpt-6.2-sol-2026-11-17", "0.002000000", "gpt-6.2-sol", at.Add(-time.Second)},
+		{"gemini-3.8-flash-n", "0.005000000", "gemini-3.8-flash", at},
+		{"gpt-6.2-sol-2026-11-18", "0.007000000", "gpt-6.2-sol", at},
+		{"gpt-6.2-astra", "0.008000000", "gpt-6.2-astra", at.Add(-time.Second)},
+		{"gpt-6.2-astra", "0.007000000", "gpt-6.2-astra", at},
+		{"", "", "", at},
+		{"openai/", "", "", at},
+		{"[1m]", "", "", at},
+		{"-2026-11-17", "", "", at},
+		{"unrelated-model", "", "", at},
+		{"only-unnamed", "", "", at},
+		{"shared-alias", "0.099000000", "claude-contract", at.Add(-time.Second)},
+	} {
+		event := codexPricingEvent(test.model, test.at.Format(time.RFC3339), 1000, 0, 0, 0)
+		got := read.evaluate(event, test.at, eventAttribution{})
+		if valueString(got.APIEquivalent.Amount) != test.amount || got.PricedModel != test.priced {
+			t.Errorf("%s at %s = %+v (%s), want %s (%s)", test.model, test.at, got.APIEquivalent, got.PricedModel, test.amount, test.priced)
+		}
+		covered := read.rules.evaluateCatalog(read.resolver.billing, event, test.at, eventAttribution{}, catalogCoverage)
+		if (covered.APIEquivalent.Status == pricingComplete) != (test.amount != "") {
+			t.Errorf("%s at %s coverage = %+v", test.model, test.at, covered.APIEquivalent)
+		}
+	}
+	partial := read.evaluate(codexPricingEvent("gpt-contract-gateway", at.Format(time.RFC3339), 1000, 0, 0, 1000), at, eventAttribution{})
+	checkPriceAmount(t, partial.APIEquivalent, pricingPartial, "", "0.007000000")
+	if err := read.tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for _, when := range []time.Time{at.Add(-time.Second), at} {
+		active := !when.Before(at)
+		prices, err := service.PriceListAt(ctx, "openai", "", when)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listed := map[string][]string{}
+		for _, price := range prices {
+			listed[price.Model] = append(listed[price.Model], price.Prices["input"])
+		}
+		want := map[string][]string{"gpt-6.2-sol": {"2"}, "gpt-6.2-sol-2026-11-17": nil, "gpt-6.2-astra-2026-11-17": nil,
+			"openai/gpt-6.2-sol": nil, "gpt-6.2-astra": {"8"},
+			"gpt-contract": nil, "gpt-contract-gateway": nil, "gpt-6.2-sol-2026-11-18": nil,
+			"gpt-6.2-sol-2026-11-19": nil, "gpt-6.2-sol-2026-11-20": nil, "first-spelling": nil, "openai/first-spelling": nil,
+			"openai/openai/nested": nil, "openai/nested": nil, "stacked[1m][200k]": nil, "stacked[1m]": nil, "openai/gateway-only[1m]": nil,
+			"": nil, "openai/": nil, "[1m]": nil, "gateway-only": nil, "claude-contract.1": nil, "claude-contract-1": nil, "second-spelling": nil, "openai/second-spelling": nil}
+		if active {
+			want["gpt-6.2-sol"], want["gpt-6.2-astra"], want["gpt-contract"], want["gpt-contract-gateway"], want["gpt-6.2-sol-2026-11-18"] =
+				[]string{"7"}, []string{"7"}, []string{"7"}, []string{"7"}, []string{"7"}
+			for _, model := range []string{"gpt-6.2-sol-2026-11-19", "gpt-6.2-sol-2026-11-20", "first-spelling", "second-spelling",
+				"openai/openai/nested", "stacked[1m][200k]", "openai/gateway-only[1m]", "claude-contract-1"} {
+				want[model] = []string{"7"}
+			}
+		}
+		for model, rates := range want {
+			if !slices.Equal(listed[model], rates) {
+				t.Errorf("complete list at %s has %s = %v, want %v", when, model, listed[model], rates)
+			}
+			named, err := service.PriceListAt(ctx, "openai", model, when)
+			if err != nil || len(rates) == 1 && (len(named) != 1 || named[0].Prices["input"] != rates[0]) {
+				t.Errorf("named list at %s of %s = %+v, %v", when, model, named, err)
+			}
+		}
+	}
+}
+
+func TestOfficialOverrideAliasesPrice(t *testing.T) {
+	ctx := context.Background()
+	service := New(openPricingTestStore(t, filepath.Join(t.TempDir(), "state")), "")
+	at := pricingTime("2026-11-30T20:00:00Z")
+	service.Now = func() time.Time { return at }
+	if err := service.ImportBundledCatalog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustMarshal(t, catalog{Version: "alias-fixture", SchemaVersion: 1, Currency: "USD", Models: map[string]modelPrice{
+		"contract-model": {Provider: "openai", EffectiveFrom: "2026-11-01T00:00:00Z", Prices: map[string]string{"input": "7", "output": "70"},
+			Aliases: []string{"gateway/contract-alias", "gpt-6.2-sol", "contract-model", "claude-contract-4.6"}},
+	}})
+	if err := service.ImportOfficialCatalog(ctx, raw, "https://developers.openai.com/api/docs/pricing"); err != nil {
+		t.Fatal(err)
+	}
+	read, err := service.openPricingRead(ctx, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.tx.Rollback()
+	for _, test := range []struct{ model, at, status, amount, priced string }{
+		{"contract-model", "2026-11-20T00:00:00Z", pricingComplete, "0.007000000", "contract-model"},
+		{"gateway/contract-alias", "2026-11-20T00:00:00Z", pricingComplete, "0.007000000", "contract-model"},
+		{"claude-contract-4-6", "2026-11-20T00:00:00Z", pricingComplete, "0.007000000", "contract-model"},
+		{"gateway/contract-alias", "2026-10-31T23:59:59Z", pricingUnavailable, "", ""},
+		{"gpt-6.2-sol", "2026-11-20T00:00:00Z", pricingComplete, "0.007000000", "gpt-6.2-sol"},
+		{"gpt-6.2-sol", "2026-10-31T23:59:59Z", pricingComplete, "0.002000000", "gpt-6.2-sol"},
+		{"gpt-6.2-astra", "2026-11-20T00:00:00Z", pricingComplete, "0.008000000", "gpt-6.2-astra"},
+	} {
+		got := read.evaluate(codexPricingEvent(test.model, test.at, 1000, 0, 0, 0), pricingTime(test.at), eventAttribution{})
+		if got.APIEquivalent.Status != test.status || valueString(got.APIEquivalent.Amount) != test.amount || got.PricedModel != test.priced {
+			t.Errorf("%s at %s = %+v (%s), want %s %s (%s)", test.model, test.at, got.APIEquivalent, got.PricedModel, test.status, test.amount, test.priced)
+		}
+	}
+	if err := read.tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for _, model := range []string{"gateway/contract-alias", "gpt-6.2-sol"} {
+		prices, err := service.PriceList(ctx, "", model)
+		if err != nil || len(prices) != 1 || prices[0].Model != model || prices[0].Prices["input"] != "7" || prices[0].Provenance["input"].SourceKind != "official" {
+			t.Errorf("price list of %s = %+v, %v", model, prices, err)
+		}
+	}
+}
+
 type billingTransport func(*http.Request) (*http.Response, error)
 
 func (f billingTransport) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }
