@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	PriceRuleEffective    = "effective"
-	PriceRuleObserved     = "observed"
-	PriceRuleAnnouncement = "announcement"
+	PriceRuleEffective     = "effective"
+	PriceRuleCurrentPolicy = "current_policy"
+	PriceRuleObserved      = "observed"
+	PriceRuleAnnouncement  = "announcement"
 
 	PriceRuleUSDPerMillion = "usd_per_million_tokens"
 	PriceRuleMultiplier    = "multiplier"
@@ -287,6 +288,10 @@ func (r *PriceRule) normalize() error {
 	if r.Validity.Basis == PriceRuleAnnouncement && r.Policy == nil {
 		return errors.New("announcement validity records a policy, not a price or alias")
 	}
+	if r.Validity.Basis == PriceRuleCurrentPolicy && (r.Selector.Channel != "chatgpt_subscription" ||
+		r.Policy == nil || r.Policy.Kind != "speed_multiplier") {
+		return errors.New("current_policy requires a ChatGPT subscription speed multiplier")
+	}
 	if err := normalizePriceRuleSources(r.Sources, r.Selector.Provider, r.Validity); err != nil {
 		return err
 	}
@@ -391,6 +396,10 @@ func (s *PriceRuleSelector) normalize() error {
 func (v PriceRuleValidity) validate() error {
 	switch v.Basis {
 	case PriceRuleEffective, PriceRuleObserved:
+	case PriceRuleCurrentPolicy:
+		if v.From.Precision != "date" || v.To != nil {
+			return errors.New("current policy requires an open-ended model launch date")
+		}
 	case PriceRuleAnnouncement:
 		if v.From.Precision != "instant" && v.From.Precision != "minute" {
 			return errors.New("announcement requires a timestamped confirmation")
@@ -456,7 +465,7 @@ func normalizePriceRuleSources(sources []PriceRuleSource, provider string, valid
 			if !vendor {
 				return fmt.Errorf("source %q is outside the vendor's domains", source.URL)
 			}
-			supported = supported || validity.Basis == PriceRuleObserved && !start.Before(verified)
+			supported = supported || validity.Basis == PriceRuleObserved && !start.Before(verified) || validity.Basis == PriceRuleCurrentPolicy
 		case "announcement_archive":
 		default:
 			return fmt.Errorf("unknown source kind %q", source.Kind)
@@ -747,4 +756,15 @@ func priceRuleStartsBeforeEnd(start time.Time, end *PriceRuleBoundary) bool {
 	}
 	_, latest, _ := end.bounds()
 	return start.Before(latest)
+}
+
+// vendorHostMatches reports whether host is the vendor domain or a subdomain
+// of it, so platform.openai.com passes for openai while an unrelated host
+// that merely ends in the same text (notopenai.com) does not.
+func vendorHostMatches(host, domain string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if idx := strings.LastIndex(host, ":"); idx != -1 && !strings.Contains(host[idx:], "]") {
+		host = host[:idx]
+	}
+	return host == domain || strings.HasSuffix(host, "."+domain)
 }

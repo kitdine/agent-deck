@@ -101,7 +101,7 @@ func (s *Service) readSessionUsage(ctx context.Context, client, sessionID string
 	}
 	visit := func(event storedEvent, at time.Time) error {
 		sequence++
-		attribution, priced, err := read.price(event, at)
+		attribution, priced, err := read.priceDetailed(event, at)
 		if err != nil {
 			return err
 		}
@@ -114,7 +114,7 @@ func (s *Service) readSessionUsage(ctx context.Context, client, sessionID string
 			}
 			summary.LastAt = event.EventAt
 			builder.add(event, attribution, priced.Legacy)
-			prices.add(event.Client, pricingContribution(priced))
+			prices.add(pricingContribution(priced))
 			if measurement.Before != nil && measurement.After != nil {
 				measurement.Calls = append(measurement.Calls, quotaCall(priced, at, attribution))
 			}
@@ -140,7 +140,7 @@ func (s *Service) readSessionUsage(ctx context.Context, client, sessionID string
 		if prices.events > 0 {
 			summary.applyUsage(builder.finish())
 		}
-		summary.Pricing = prices.result(read.rules.digest, false)
+		summary.Pricing = prices.result(read.rules.digest)
 	}
 	if includeQuota {
 		summary.QuotaValuation, err = read.sessionQuotaValuation(ctx, measurement)

@@ -15,81 +15,69 @@ import (
 )
 
 // PriceHTTPClient is an injectable adapter for the explicit price update path.
-// Production applies a bounded total timeout to commit discovery and download.
+// Production applies a bounded total timeout to the catalog download.
 var PriceHTTPClient = newPriceHTTPClient
 
 const (
-	liteLLMLatestCommitURL = "https://api.github.com/repos/BerriAI/litellm/commits/main"
-	liteLLMPriceURLPrefix  = "https://raw.githubusercontent.com/BerriAI/litellm/"
-	liteLLMPriceURLSuffix  = "/model_prices_and_context_window.json"
-	priceHTTPTimeout       = 60 * time.Second
-	priceHTTPAttempts      = 3
-	priceCommitMaxBytes    = 1 << 20
-	priceCatalogMaxBytes   = 32 << 20
+	liteLLMPriceURLPrefix = "https://raw.githubusercontent.com/BerriAI/litellm/"
+	liteLLMPriceURLSuffix = "/model_prices_and_context_window.json"
+	priceHTTPTimeout      = 60 * time.Second
+	priceHTTPAttempts     = 3
+	priceCatalogMaxBytes  = 32 << 20
 )
 
 func newPriceHTTPClient() *http.Client {
 	return &http.Client{Timeout: priceHTTPTimeout}
 }
 
-// ValidateLiteLLMCommit validates an optional pinned commit override.
-func ValidateLiteLLMCommit(commit string) error {
-	if commit != "" && !validLiteLLMCommit(commit) {
-		return errors.New("price update requires a pinned LiteLLM commit SHA")
-	}
-	return nil
-}
-
-// UpdateLiteLLM is the sole AgentDeck network adapter. It imports only direct
-// OpenAI and Anthropic records from a pinned LiteLLM document. An empty commit
-// resolves the current LiteLLM main commit before downloading the snapshot.
-func (s *Service) UpdateLiteLLM(ctx context.Context, commit string, client *http.Client) (map[string]any, error) {
-	if err := ValidateLiteLLMCommit(commit); err != nil {
-		return nil, err
-	}
+// UpdateModelsDev validates the complete snapshot before opening a write
+// transaction. A failed download, validation or import leaves history intact.
+func (s *Service) UpdateModelsDev(ctx context.Context, path string, client *http.Client) (map[string]any, error) {
 	if client == nil {
 		client = newPriceHTTPClient()
 	}
-	if commit == "" {
-		var err error
-		commit, err = latestLiteLLMCommit(ctx, client)
-		if err != nil {
-			return nil, err
-		}
-	}
-	url := liteLLMPriceURLPrefix + commit + liteLLMPriceURLSuffix
 	var data []byte
 	var c catalog
-	var kept int
-	var lastErr error
-	for attempt := 1; attempt <= priceHTTPAttempts; attempt++ {
-		var retryable bool
-		data, retryable, lastErr = fetchPriceBody(ctx, client, url, nil, priceCatalogMaxBytes)
-		if lastErr == nil {
-			c, kept, lastErr = liteLLMCatalog(data, commit, s.now())
-			// A truncated 200 response can be readable at the HTTP layer but invalid
-			// JSON. Retrying the immutable URL is safe and leaves state untouched.
-			retryable = retryableTruncatedJSON(lastErr)
+	var err error
+	var retrieved time.Time
+	for attempt := 1; ; attempt++ {
+		var retry bool
+		if path != "" {
+			data, err = ReadModelsDevSnapshot(path)
+		} else {
+			data, retry, err = fetchPriceBody(ctx, client, ModelsDevURL, nil, priceCatalogMaxBytes)
 		}
-		if lastErr == nil {
+		if err == nil {
+			retrieved = s.now().UTC()
+			c, err = modelsDevCatalog(data, retrieved)
+			retry = path == "" && retryableTruncatedJSON(err)
+		}
+		if err == nil {
 			break
 		}
-		if !retryable || attempt == priceHTTPAttempts {
-			return nil, fmt.Errorf("price update: %w", lastErr)
+		if !retry || attempt == priceHTTPAttempts {
+			return nil, fmt.Errorf("price update: %w", err)
 		}
-		if err := waitPriceRetry(ctx, attempt); err != nil {
+		if err = waitPriceRetry(ctx, attempt); err != nil {
 			return nil, fmt.Errorf("price update: %w", err)
 		}
 	}
-	contentHash := hash(data)
-	encoded, err := json.Marshal(c)
+	digest := hash(data)
+	recorded, err := s.importParsedCatalog(ctx, c, modelsDevKind, ModelsDevURL, "", retrieved, digest)
 	if err != nil {
 		return nil, err
 	}
-	if err = s.importCatalog(ctx, encoded, "litellm", url, commit, s.now(), contentHash); err != nil {
-		return nil, err
+	return map[string]any{"version": c.Version, "models": len(c.Models), "source_url": ModelsDevURL,
+		"retrieved_at": recorded, "content_sha256": digest, "skipped": c.Skipped}, nil
+}
+
+func validOverrideComponent(component string) bool {
+	switch component {
+	case "input", "output", "cached_input", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h":
+		return true
+	default:
+		return false
 	}
-	return map[string]any{"version": c.Version, "models": kept, "commit_sha": commit, "content_sha256": contentHash}, nil
 }
 
 // ImportOfficialCatalog imports a local catalog envelope with its optional
@@ -109,9 +97,7 @@ func (s *Service) ImportOfficialCatalog(ctx context.Context, data []byte, source
 			return fmt.Errorf("official catalog model %q effective_from: %w", model, err)
 		}
 		for component, amount := range price.Prices {
-			switch component {
-			case "input", "output", "cached_input", "cache_read", "cache_write_5m", "cache_write_1h":
-			default:
+			if !validOverrideComponent(component) {
 				return fmt.Errorf("official catalog model %q has unknown price component %q", model, component)
 			}
 			if _, err := decimal(amount); err != nil {
@@ -119,7 +105,8 @@ func (s *Service) ImportOfficialCatalog(ctx context.Context, data []byte, source
 			}
 		}
 	}
-	return s.importParsedCatalog(ctx, c, "official", sourceURL, "", s.now(), hash(data))
+	_, err = s.importParsedCatalog(ctx, c, "official", sourceURL, "", s.now(), hash(data))
+	return err
 }
 
 func (s *Service) importCatalog(ctx context.Context, data []byte, kind, url, commit string, effective time.Time, contentHash string) error {
@@ -127,45 +114,50 @@ func (s *Service) importCatalog(ctx context.Context, data []byte, kind, url, com
 	if err != nil {
 		return err
 	}
-	return s.importParsedCatalog(ctx, c, kind, url, commit, effective, contentHash)
+	_, err = s.importParsedCatalog(ctx, c, kind, url, commit, effective, contentHash)
+	return err
 }
 
-func (s *Service) importParsedCatalog(ctx context.Context, c catalog, kind, url, commit string, effective time.Time, contentHash string) error {
+func (s *Service) importParsedCatalog(ctx context.Context, c catalog, kind, url, commit string, effective time.Time, contentHash string) (string, error) {
 	if !validSHA256(contentHash) {
-		return errors.New("invalid catalog content SHA-256")
+		return "", errors.New("invalid catalog content SHA-256")
 	}
 	tx, err := s.Store.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer tx.Rollback()
 
+	recorded := effective.Format(time.RFC3339Nano)
 	result, err := tx.ExecContext(ctx, `INSERT INTO price_catalogs(version,source_kind,source_url,commit_sha,content_sha256,imported_at,effective_from,currency,schema_version)
-VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(version) DO NOTHING`, c.Version, kind, url, commit, contentHash, s.now().Format(time.RFC3339Nano), effective.Format(time.RFC3339Nano), c.Currency, c.SchemaVersion)
+VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(version) DO NOTHING`, c.Version, kind, url, commit, contentHash, s.now().Format(time.RFC3339Nano), recorded, c.Currency, c.SchemaVersion)
 	if err != nil {
-		return err
+		return "", err
 	}
 	inserted, err := result.RowsAffected()
 	if err != nil {
-		return err
+		return "", err
 	}
 	if inserted == 0 {
 		var existingHash, existingKind string
-		if err = tx.QueryRowContext(ctx, `SELECT content_sha256,source_kind FROM price_catalogs WHERE version=?`, c.Version).Scan(&existingHash, &existingKind); err != nil {
-			return err
+		if err = tx.QueryRowContext(ctx, `SELECT content_sha256,source_kind,effective_from FROM price_catalogs WHERE version=?`, c.Version).Scan(&existingHash, &existingKind, &recorded); err != nil {
+			return "", err
+		}
+		if existingKind != kind {
+			return "", fmt.Errorf("price catalog version %q already has another source kind", c.Version)
 		}
 		if existingHash != contentHash {
 			if kind != "bundled" || existingKind != "bundled" {
-				return fmt.Errorf("price catalog version %q already has different content", c.Version)
+				return "", fmt.Errorf("price catalog version %q already has different content", c.Version)
 			}
 			// Bundled versions identify semantic content. A different encoding
 			// can keep the original provenance only if the stored rates match.
 			matches, err := storedCatalogModelsMatch(ctx, tx, c)
 			if err != nil {
-				return err
+				return "", err
 			}
 			if !matches {
-				return fmt.Errorf("price catalog version %q already has different content", c.Version)
+				return "", fmt.Errorf("price catalog version %q already has different content", c.Version)
 			}
 		}
 	} else {
@@ -173,16 +165,89 @@ VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(version) DO NOTHING`, c.Version, kind, url
 			prices, _ := json.Marshal(p.Prices)
 			aliases, _ := json.Marshal(p.Aliases)
 			if _, err = tx.ExecContext(ctx, `INSERT INTO model_prices(catalog_version,model,provider,effective_from,prices_json,aliases_json) VALUES(?,?,?,?,?,?)`, c.Version, name, p.Provider, p.EffectiveFrom, prices, aliases); err != nil {
-				return err
+				return "", err
 			}
 		}
 	}
-	if c.PricingRules != nil || inserted == 0 {
+	switch {
+	case kind == bundledModelsDevKind:
+		// Compiled policies can use a newer rule vocabulary than another
+		// binary opening the same core schema. Clear early development copies.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM price_rule_sets WHERE catalog_version IN
+(SELECT version FROM price_catalogs WHERE source_kind=?)`, bundledModelsDevKind); err != nil {
+			return "", err
+		}
+	case c.PricingRules != nil || inserted == 0:
 		if err := storeCatalogPriceRules(ctx, tx, c.Version, c.PricingRules); err != nil {
+			return "", err
+		}
+	}
+	if kind == modelsDevKind {
+		if err := activateModelsDevCatalog(ctx, tx, c.Version, s.now()); err != nil {
+			return "", err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return recorded, nil
+}
+
+const activePriceCatalogKey = "active_models_dev_catalog"
+const activePriceCatalogTimeKey = "active_models_dev_activated_at"
+
+func activateModelsDevCatalog(ctx context.Context, tx *sql.Tx, version string, at time.Time) error {
+	compiled, err := bundledModelsDev()
+	if err != nil {
+		return err
+	}
+	var selected, stamp string
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM settings WHERE key=?),''),
+COALESCE((SELECT value FROM settings WHERE key=?),'')`,
+		activePriceCatalogKey, activePriceCatalogTimeKey).Scan(&selected, &stamp)
+	if err != nil {
+		return err
+	}
+	previous, _ := time.Parse(time.RFC3339Nano, stamp)
+	if selected == version && !previous.IsZero() && !at.After(previous) {
+		return nil
+	}
+	if selected == "" || previous.IsZero() {
+		// Older states may lack one or both activation settings. Use the
+		// same imported snapshot fallback as readers before changing them.
+		rows, err := loadCatalogRows(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if user := selectedModelsDevUser(rows); user != nil {
+			selected, previous = user.order.version, modelsDevActivation(*user)
+		}
+		if selected == version && previous.After(at) {
+			at = previous
+		}
+	}
+	sameSelection := selected == version && modelsDevUserFirst(previous, compiled.retrieved) == modelsDevUserFirst(at, compiled.retrieved)
+	var servingRevision int64
+	if sameSelection {
+		if err := tx.QueryRowContext(ctx, "SELECT revision FROM serving_generation WHERE singleton=1").Scan(&servingRevision); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	if _, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES(?,?),(?,?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value!=excluded.value`, activePriceCatalogKey, version, activePriceCatalogTimeKey, at.UTC().Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	if sameSelection {
+		// Schema 39 bumps the serving revision on every settings update.
+		// Only the activation timestamp changed, so keep the previously
+		// published revision. Both writes are private to this transaction.
+		_, err = tx.ExecContext(ctx, "UPDATE serving_generation SET revision=? WHERE singleton=1", servingRevision)
+		return err
+	}
+	// A different snapshot or precedence can change prices even if the
+	// compiled snapshot still supplies most of the models.
+	_, err = tx.ExecContext(ctx, `UPDATE price_catalogs SET imported_at=imported_at WHERE version=?`, version)
+	return err
 }
 
 func storedCatalogModelsMatch(ctx context.Context, tx *sql.Tx, c catalog) (bool, error) {
@@ -227,6 +292,14 @@ func storeCatalogPriceRules(ctx context.Context, tx *sql.Tx, version string, rul
 		}
 		return fmt.Errorf("price catalog version %q already has different pricing rules", version)
 	}
+	// State can be reopened by rc.1, which recognizes only these validity bases.
+	for _, rule := range rules.Rules {
+		switch rule.Validity.Basis {
+		case PriceRuleEffective, PriceRuleObserved, PriceRuleAnnouncement:
+		default:
+			return fmt.Errorf("price rule %q: validity basis %q cannot be persisted", rule.ID, rule.Validity.Basis)
+		}
+	}
 	encoded, err := json.Marshal(rules)
 	if err != nil {
 		return err
@@ -257,7 +330,8 @@ func (s *Service) CatalogPriceRules(ctx context.Context, version string) (*Price
 		return nil, err
 	}
 	var raw string
-	err = s.Store.DB.QueryRowContext(ctx, `SELECT rules_json FROM price_rule_sets WHERE catalog_version=?`, version).Scan(&raw)
+	err = s.Store.DB.QueryRowContext(ctx, `SELECT p.rules_json FROM price_rule_sets p JOIN price_catalogs c ON c.version=p.catalog_version
+WHERE p.catalog_version=? AND c.source_kind!=?`, version, bundledModelsDevKind).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -269,38 +343,6 @@ func (s *Service) CatalogPriceRules(ctx context.Context, version string) (*Price
 		return nil, err
 	}
 	return &rules, nil
-}
-
-func latestLiteLLMCommit(ctx context.Context, client *http.Client) (string, error) {
-	headers := map[string]string{
-		"Accept":               "application/vnd.github+json",
-		"X-GitHub-Api-Version": "2022-11-28",
-		"User-Agent":           "agentdeck-price-update",
-	}
-	var lastErr error
-	for attempt := 1; attempt <= priceHTTPAttempts; attempt++ {
-		data, retryable, err := fetchPriceBody(ctx, client, liteLLMLatestCommitURL, headers, priceCommitMaxBytes)
-		if err == nil {
-			var result struct {
-				SHA string `json:"sha"`
-			}
-			if err = json.Unmarshal(data, &result); err == nil {
-				if !validLiteLLMCommit(result.SHA) {
-					return "", errors.New("resolve latest LiteLLM commit: response contained an invalid SHA")
-				}
-				return result.SHA, nil
-			}
-			retryable = retryableTruncatedJSON(err)
-		}
-		lastErr = err
-		if !retryable || attempt == priceHTTPAttempts {
-			return "", fmt.Errorf("resolve latest LiteLLM commit: %w", lastErr)
-		}
-		if err = waitPriceRetry(ctx, attempt); err != nil {
-			return "", fmt.Errorf("resolve latest LiteLLM commit: %w", err)
-		}
-	}
-	return "", fmt.Errorf("resolve latest LiteLLM commit: %w", lastErr)
 }
 
 func retryableTruncatedJSON(err error) bool {

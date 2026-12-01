@@ -180,7 +180,7 @@ func (s *usageViewerState) reportRows() []usageViewerRow {
 		}
 		return []usageViewerRow{
 			{identity: "tokens", label: "TOKENS", value: compactNumber(float64(s.report.Totals.Tokens)), valueColor: usageColorToken, detail: usageViewerTokenDetail(s.report.Totals)},
-			{identity: "cost", label: statsPricingLabel(s.report.Totals.Pricing), value: cost, valueColor: usageCostColor(s.report.Totals.ProviderCost, costAvailable), detail: costDetail},
+			{identity: "cost", label: "COST", value: cost, valueColor: usageCostColor(s.report.Totals.ProviderCost, costAvailable), detail: costDetail},
 			{identity: "sessions", label: "SESSIONS", value: groupedInt(s.report.Totals.Sessions), valueColor: usageColorSession, detail: usageViewerSessionDetail(s.report.Totals)},
 			{identity: "priced", label: "PRICED", value: s.report.Coverage.Percent + "%", valueColor: usageCoverageColor(s.report.Coverage.Percent), detail: usageViewerCoverageDetail(s.report.Coverage)},
 		}
@@ -739,7 +739,7 @@ func usageViewerKPIline(report usage.StatsReport, width int, p usageTextPrimitiv
 	}
 	parts := []string{
 		p.style("TOKENS "+compactNumber(float64(report.Totals.Tokens)), usageColorToken),
-		p.style(statsPricingLabel(report.Totals.Pricing)+" "+cost, usageCostColor(report.Totals.ProviderCost, costAvailable)),
+		p.style("COST "+cost, usageCostColor(report.Totals.ProviderCost, costAvailable)),
 		p.style("SESSIONS "+groupedInt(report.Totals.Sessions), usageColorSession),
 		p.style("PRICED "+report.Coverage.Percent+"%", usageCoverageColor(report.Coverage.Percent)),
 	}

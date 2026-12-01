@@ -23,13 +23,8 @@ func (r statsTextRenderer) renderResponsive() string {
 	out.WriteByte('\n')
 	out.WriteString(r.metaLine())
 	out.WriteString("\n\n")
-	if pricing := r.report.Totals.Pricing; pricing != nil {
-		for _, field := range requestPricingFields(pricing, false) {
-			writeStatsLines(&out, statsWrap(field.label+" "+field.value, r.width))
-		}
-		if r.report.Metric == "cost" && !statsAPIComparable(r.report) {
-			writeStatsLines(&out, statsWrap("Trend and rank by tokens · comparable API amounts unavailable", r.width))
-		}
+	if r.report.Totals.Pricing != nil && r.report.Metric == "cost" && !statsAPIComparable(r.report) {
+		writeStatsLines(&out, statsWrap("Cost unavailable · trend and ranking use tokens", r.width))
 	}
 	writeStatsLines(&out, r.responsiveKPILines())
 	out.WriteByte('\n')
@@ -86,21 +81,24 @@ func (r statsTextRenderer) responsiveKPILines() []string {
 	if pricing := r.report.Totals.Pricing; pricing != nil {
 		cost = compactAPICost(pricing)
 		average = "unavailable"
-		if _, amount, ok := pricing.CompleteAPI(); ok && r.report.Totals.Sessions > 0 {
+		if status, _, amount := pricing.DisplayAPI(); status != "unavailable" && r.report.Totals.Sessions > 0 {
 			if parsed, err := strconv.ParseFloat(amount, 64); err == nil {
-				average = compactMetric(parsed/float64(r.report.Totals.Sessions), "cost")
+				average = costText("USD", strconv.FormatFloat(parsed/float64(r.report.Totals.Sessions), 'f', -1, 64), true)
+				if status == "partial" {
+					average = "≈" + average
+				}
 			}
 		}
 		if r.report.Metric == "cost" {
 			peak = "unavailable"
 			if r.report.APIPeak != nil {
-				peak = compactCost(r.report.APIPeak.Value, r.report.APIPeak.KnownValue, true)
+				peak = statsReportedPeak(r.report.APIPeak)
 			}
 		}
 	}
 	values := []struct{ label, value, color string }{
 		{label: "TOKENS", value: compactNumber(float64(r.report.Totals.Tokens)), color: usageColorToken},
-		{label: statsPricingLabel(r.report.Totals.Pricing), value: cost, color: usageCostColor(r.report.Totals.ProviderCost, costAvailable)},
+		{label: "COST", value: cost, color: usageCostColor(r.report.Totals.ProviderCost, costAvailable)},
 		{label: "SESSIONS", value: groupedInt(r.report.Totals.Sessions), color: usageColorSession},
 		{label: "AVG COST / SESSION", value: average, color: usageCostColor(r.report.Totals.AverageCost, costAvailable)},
 		{label: "PEAK " + strings.ToUpper(r.report.Metric), value: peak, color: peakColor},
@@ -371,6 +369,17 @@ func trimStatsBlankLines(lines []string) []string {
 }
 
 func (r statsTextRenderer) responsiveCoverageLines(width int) []string {
+	if pricing := r.report.Totals.Pricing; pricing != nil {
+		if len(pricing.UnpricedModels) == 0 {
+			return nil
+		}
+		names := unpricedModelText(pricing.UnpricedModels)
+		lines := statsWrap("UNPRICED "+names, width)
+		for i := range lines {
+			lines[i] = r.style(lines[i], usageColorWarning)
+		}
+		return lines
+	}
 	lines := []string{r.sectionTitle("COVERAGE", width, usageCoverageColor(r.report.Coverage.Percent))}
 	priced := fmt.Sprintf("PRICED %s%% · %s/%s events", r.report.Coverage.Percent, groupedInt(r.report.Coverage.PricedEvents), groupedInt(r.report.Coverage.TotalEvents))
 	lines = append(lines, statsWrap(priced, width)...)

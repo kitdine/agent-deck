@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,7 @@ var bundledCatalog []byte
 const (
 	bundledCatalogSourceURL       = "bundled://agentdeck/model-prices.json"
 	legacyBundledCatalogSourceURL = "bundled://config/model-prices.json"
+	// ParserVersion 10 records Codex service tier and Guardian facts on new or changed sources.
 	// ParserVersion 9 records the pricing facts of each request. Sources of both
 	// clients are read once so that requests stored by an earlier version gain
 	// the facts their transcript still proves. Nothing else differs from version
@@ -55,7 +57,7 @@ const (
 	// read-shaped shell flag used by workflow rework metrics. Version 5 sources
 	// must be re-read after schema v21 replaces the reserved signal table, or an
 	// upgraded store would expose empty signals until every source changed.
-	ParserVersion      = 9
+	ParserVersion      = 10
 	usageParserVersion = ParserVersion
 	// sessionStartLayout is RFC3339 with the fraction always written to nine
 	// digits. time.RFC3339Nano drops trailing zeros, which makes its lexical
@@ -382,8 +384,11 @@ type catalog struct {
 	Currency      string                `json:"currency"`
 	Models        map[string]modelPrice `json:"models"`
 	PricingRules  *PriceRuleSet         `json:"-"`
+	Skipped       int                   `json:"-"`
+	Fallback      map[string]modelPrice `json:"fallback_models,omitempty"`
 }
 type modelPrice struct {
+	SourceURL     string            `json:"source_url,omitempty"`
 	Provider      string            `json:"provider"`
 	Aliases       []string          `json:"aliases"`
 	EffectiveFrom string            `json:"effective_from"`
@@ -426,22 +431,17 @@ type PriceProvenance struct {
 }
 
 type EffectivePrice struct {
-	Tariffs    []PriceTariff              `json:"tariffs,omitempty"`
-	Provider   string                     `json:"provider"`
-	Model      string                     `json:"model"`
-	Unit       string                     `json:"unit"`
-	Prices     map[string]string          `json:"prices"`
-	Provenance map[string]PriceProvenance `json:"provenance"`
-	// PriceKind, BasisModel, and PricingNote are set only when an effective
-	// component still comes from a curated bundled entry marked as an
-	// equivalent estimate. They are omitted otherwise, so a published vendor
-	// rate keeps exactly the shape it always had.
-	PriceKind   string `json:"price_kind,omitempty"`
-	BasisModel  string `json:"basis_model,omitempty"`
-	PricingNote string `json:"pricing_note,omitempty"`
+	UserAliases map[string]string          `json:"user_aliases,omitempty"`
+	Tariffs     []PriceTariff              `json:"tariffs,omitempty"`
+	Provider    string                     `json:"provider"`
+	Model       string                     `json:"model"`
+	Unit        string                     `json:"unit"`
+	Prices      map[string]string          `json:"prices"`
+	Provenance  map[string]PriceProvenance `json:"provenance"`
 }
 
 type priceLayerOrder struct {
+	active           bool
 	sourceKind       string
 	catalogEffective time.Time
 	importedAt       time.Time
@@ -449,9 +449,23 @@ type priceLayerOrder struct {
 }
 
 func priceLayerBefore(left, right priceLayerOrder) bool {
+	if left.active != right.active {
+		return left.active
+	}
+	leftModels, rightModels := isModelsDev(left.sourceKind), isModelsDev(right.sourceKind)
+	if leftModels != rightModels {
+		return leftModels
+	}
+	if leftModels && left.catalogEffective.Equal(right.catalogEffective) && left.sourceKind != right.sourceKind {
+		return left.sourceKind == modelsDevKind
+	}
 	leftOfficial, rightOfficial := left.sourceKind == "official", right.sourceKind == "official"
 	if leftOfficial != rightOfficial {
 		return leftOfficial
+	}
+	leftLiteLLM, rightLiteLLM := left.sourceKind == "litellm", right.sourceKind == "litellm"
+	if leftLiteLLM != rightLiteLLM {
+		return rightLiteLLM
 	}
 	if !left.catalogEffective.Equal(right.catalogEffective) {
 		return left.catalogEffective.After(right.catalogEffective)
@@ -503,93 +517,8 @@ func decimal(v string) (*big.Rat, error) {
 	}
 	return r, nil
 }
-func money(r *big.Rat) string               { return r.FloatString(9) }
+func money(r *big.Rat) string               { return exactPrice(r, 9) }
 func multiplier(v string) (*big.Rat, error) { return decimal(v) }
-
-func Calculate(client, model string, tokens map[string]int64, prices modelPrice, mult string) (Result, error) {
-	for _, n := range tokenNames {
-		if tokens[n] < 0 {
-			return Result{}, fmt.Errorf("invalid token count: %s", n)
-		}
-	}
-	expected := map[string]string{"codex": "openai", "claude": "anthropic"}[client]
-	if expected == "" || prices.Provider != expected {
-		return Result{Tokens: tokens, KnownCatalogBaseCost: "0.000000000", KnownProviderCost: "0.000000000", Unpriced: []string{"unknown_model"}}, nil
-	}
-	m, err := multiplier(mult)
-	if err != nil {
-		return Result{}, err
-	}
-	base := new(big.Rat)
-	unpriced := []string{}
-	warnings := []string{}
-	add := func(count int64, component string) error {
-		if count == 0 {
-			return nil
-		}
-		raw, ok := prices.Prices[component]
-		if !ok {
-			unpriced = append(unpriced, component)
-			return nil
-		}
-		p, e := decimal(raw)
-		if e != nil {
-			return e
-		}
-		base.Add(base, new(big.Rat).Quo(new(big.Rat).Mul(big.NewRat(count, 1), p), big.NewRat(1000000, 1)))
-		return nil
-	}
-	if client == "codex" {
-		if tokens["cached_input_tokens"] > tokens["input_tokens"] {
-			return Result{}, errors.New("cached_input_tokens exceeds input_tokens")
-		}
-		if err = add(tokens["input_tokens"]-tokens["cached_input_tokens"], "input"); err != nil {
-			return Result{}, err
-		}
-		if err = add(tokens["cached_input_tokens"], "cached_input"); err != nil {
-			return Result{}, err
-		}
-		if err = add(tokens["output_tokens"], "output"); err != nil {
-			return Result{}, err
-		}
-	} else {
-		if err = add(tokens["input_tokens"], "input"); err != nil {
-			return Result{}, err
-		}
-		if err = add(tokens["output_tokens"], "output"); err != nil {
-			return Result{}, err
-		}
-		cacheCreation := tokens["cache_creation_tokens"]
-		cacheWrite5m := tokens["cache_write_5m_tokens"]
-		cacheWrite1h := tokens["cache_write_1h_tokens"]
-		if cacheCreation > 0 && cacheWrite5m == 0 && cacheWrite1h == 0 {
-			if err = add(cacheCreation, "cache_write_5m"); err != nil {
-				return Result{}, err
-			}
-			warnings = append(warnings, "defaulted 5m cache creation TTL")
-		} else {
-			for _, p := range []struct{ n, p string }{{"cache_write_5m_tokens", "cache_write_5m"}, {"cache_write_1h_tokens", "cache_write_1h"}} {
-				if err = add(tokens[p.n], p.p); err != nil {
-					return Result{}, err
-				}
-			}
-			if cacheCreation > 0 && cacheWrite5m+cacheWrite1h != cacheCreation {
-				unpriced = append(unpriced, "cache_creation_tokens")
-			}
-		}
-		if err = add(tokens["cache_read_tokens"], "cache_read"); err != nil {
-			return Result{}, err
-		}
-	}
-	b := money(base)
-	f := money(new(big.Rat).Mul(base, m))
-	result := Result{Tokens: tokens, KnownCatalogBaseCost: b, KnownProviderCost: f, Unpriced: unpriced, Warnings: warnings}
-	if len(unpriced) == 0 {
-		result.CatalogBaseCost = &b
-		result.ProviderCost = &f
-	}
-	return result, nil
-}
 
 func parseCatalog(data []byte) (catalog, error) {
 	var document struct {
@@ -604,7 +533,7 @@ func parseCatalog(data []byte) (catalog, error) {
 		return c, errors.New("invalid price catalog")
 	}
 	for name, p := range c.Models {
-		if p.Provider != "openai" && p.Provider != "anthropic" || p.EffectiveFrom == "" {
+		if !ValidModelProvider(p.Provider) || p.EffectiveFrom == "" {
 			return c, fmt.Errorf("invalid model price: %s", name)
 		}
 	}
@@ -612,27 +541,35 @@ func parseCatalog(data []byte) (catalog, error) {
 	return c, nil
 }
 
-// ImportBundledCatalog installs the catalog compiled into this binary.
-//
-// The catalog's own effective time comes from the stable
-// BundledCatalogEffectiveFrom, never from the models it happens to carry.
-// Deriving it from the minimum model date used to look harmless but coupled a
-// precedence key to catalog contents: priceLayerBefore ranks same-layer
-// catalogs by catalog_effective, so one curated model with an early date
-// dragged the whole catalog's date back and let a *previously installed*
-// bundled catalog outrank the newer one on every model they share — exactly
-// the "upgrade silently keeps stale prices" failure the content-derived
-// version guard exists to prevent. Each model still carries its own
-// effective_from, so historical gating is unaffected.
-//
-// The clock still caps it, so a catalog can never be recorded as effective in
-// the future on a machine whose time predates the build.
-func (s *Service) ImportBundledCatalog(ctx context.Context) error {
-	effective := s.now()
-	if at, parseErr := time.Parse(time.RFC3339Nano, BundledCatalogEffectiveFrom); parseErr == nil && at.Before(effective) {
-		effective = at
+type compiledBillingCatalog struct {
+	catalog
+	origin    bundledCatalogOrigin
+	retrieved time.Time
+}
+
+var bundledModelsDev = sync.OnceValues(func() (compiledBillingCatalog, error) {
+	c, err := parseCatalog(bundledCatalog)
+	if err != nil {
+		return compiledBillingCatalog{}, err
 	}
-	return s.importCatalog(ctx, bundledCatalog, "bundled", bundledCatalogSourceURL, "", effective, hash(bundledCatalog))
+	origin, retrieved, err := modelsDevBundleOrigin(bundledCatalog)
+	return compiledBillingCatalog{catalog: c, origin: origin, retrieved: retrieved}, err
+})
+
+// CompiledPricingVersion identifies the embedded catalog and its pricing rules.
+func CompiledPricingVersion() (string, error) {
+	compiled, err := bundledModelsDev()
+	return compiled.Version, err
+}
+
+// ImportBundledCatalog installs the fixed models.dev snapshot compiled into the binary.
+func (s *Service) ImportBundledCatalog(ctx context.Context) error {
+	compiled, err := bundledModelsDev()
+	if err != nil {
+		return err
+	}
+	_, err = s.importParsedCatalog(ctx, compiled.catalog, bundledModelsDevKind, compiled.origin.URL, "", compiled.retrieved, compiled.origin.ContentSHA256)
+	return err
 }
 
 // ImportOfficialOverrides creates an immutable, provenance-bearing catalog
@@ -645,7 +582,7 @@ func (s *Service) ImportOfficialOverrides(ctx context.Context, overrides []Offic
 	c := catalog{SchemaVersion: 1, Currency: "USD", Models: map[string]modelPrice{}}
 	var source string
 	for _, o := range overrides {
-		if o.Model == "" || o.SourceURL == "" || o.EffectiveFrom.IsZero() || (o.Provider != "openai" && o.Provider != "anthropic") || len(o.Prices) == 0 {
+		if o.Model == "" || o.SourceURL == "" || o.EffectiveFrom.IsZero() || !ValidModelProvider(o.Provider) || len(o.Prices) == 0 {
 			return errors.New("official override requires model, direct provider, source URL, effective time, and prices")
 		}
 		if source == "" {
@@ -654,7 +591,10 @@ func (s *Service) ImportOfficialOverrides(ctx context.Context, overrides []Offic
 		if source != o.SourceURL {
 			return errors.New("official overrides must share one provenance URL")
 		}
-		for _, v := range o.Prices {
+		for component, v := range o.Prices {
+			if !validOverrideComponent(component) {
+				return fmt.Errorf("official override for %q has unknown price component %q", o.Model, component)
+			}
 			if _, err := decimal(v); err != nil {
 				return err
 			}
@@ -1040,7 +980,7 @@ func (s *Service) plannedAppendStart(ctx context.Context, entry InventoryEntry) 
 	if err != nil {
 		return 0, err
 	}
-	if identity != entry.Identity || usageParserOutdated(parserVersion) || cursor <= 0 || cursor >= entry.Size {
+	if identity != entry.Identity || sourceNeedsPricingReplay(entry.Client, parserVersion, true) || cursor <= 0 || cursor >= entry.Size {
 		return 0, nil
 	}
 	file, err := s.open(entry.Path)
@@ -1361,7 +1301,10 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 	p.checkpoint = checkpoint
 	oldIdentity, oldSize, oldModified, oldChanged, oldHash := checkpoint.identity, checkpoint.size, checkpoint.modified, checkpoint.changed, checkpoint.hash
 	activityParser.SetMachineIdentity(s.activityMachineIdentity(ctx))
-	parserOutdated := found && usageParserOutdated(checkpoint.parserVersion)
+	// Version 9 is safe for untouched sources. Enrich Codex facts lazily
+	// when a source already needs an append or a replay.
+	metadataChanged := oldIdentity != entry.Identity || oldSize != entry.Size || oldModified != entry.ModifiedAt || oldChanged != entry.ChangedAt || !entry.Stable
+	parserOutdated := found && sourceNeedsPricingReplay(client, checkpoint.parserVersion, metadataChanged)
 	stableMetadata := found && !parserOutdated && entry.Stable && oldChanged != 0 && oldChanged == entry.ChangedAt && oldIdentity == entry.Identity && oldSize == entry.Size && oldModified == entry.ModifiedAt
 	if !forceRebuild && stableMetadata {
 		if coordinator != nil {
@@ -1385,6 +1328,7 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 					facts = append(facts, ev)
 				}
 				state.codexProducerVersion = factsState.codexProducerVersion
+				state.codexPricing = factsState.codexPricing
 			}
 			return
 		}
@@ -1541,7 +1485,7 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 			return p, streamErr
 		}
 		if shared {
-			if cursor < 0 || stream.Source.Size != entry.Size || cursor > entry.Size {
+			if cursor < stream.Start || stream.Source.Size != entry.Size || cursor > entry.Size {
 				return p, errUsageSourceChanged
 			}
 			sharedStream = &stream
@@ -1942,6 +1886,7 @@ type parseState struct {
 	codexOutput          bool
 	codexAwaitingContext bool
 	codexProducerVersion string
+	codexPricing         codexPricingCursor
 	// threadSeen and thread hold the source's own identity: the payload.id of
 	// the first session_meta this parse read. Later session_meta records, such
 	// as history a thread inherited, never replace it.
@@ -2078,9 +2023,19 @@ func parse(client string, v map[string]any, state *parseState, path string, offs
 			if session != "" && session != state.session {
 				state.turn, state.turnIndex = "", 0
 				state.codexHasSignal, state.codexOutput, state.codexAwaitingContext = false, false, false
+				state.codexPricing = codexPricingCursor{}
 			}
 			state.session = session
 			state.codexProducerVersion = requestProducerVersion(stringValue(p, "cli_version"))
+			if stringValue(p, "thread_source") == "guardian_review" {
+				source, _ := p["source"].(map[string]any)
+				subagent, _ := source["subagent"].(map[string]any)
+				state.codexPricing.Guardian = stringValue(subagent, "other") == "guardian"
+			}
+			return Event{}, false
+		}
+		if typ == "event_msg" && p["type"] == "thread_settings_applied" && state.session != "" {
+			state.codexPricing.observeSettings(p)
 			return Event{}, false
 		}
 		if typ == "turn_context" {
@@ -2127,7 +2082,7 @@ func parse(client string, v map[string]any, state *parseState, path string, offs
 		state.codexOutput = true
 		timestamp := stringValue(v, "timestamp")
 		lastUsage, _ := info["last_token_usage"].(map[string]any)
-		return Event{Key: codexEventKey(*state, timestamp, lastUsage, info["total_token_usage"]), Client: client, SessionID: state.session, EventID: state.turn, EventAt: timestamp, Model: state.model, SourcePath: path, SourceOffset: offset, TurnIndex: state.turnIndex, Tokens: u, Facts: codexRequestFacts(lastUsage, u, timestamp, state.codexProducerVersion)}, true
+		return Event{Key: codexEventKey(*state, timestamp, lastUsage, info["total_token_usage"]), Client: client, SessionID: state.session, EventID: state.turn, EventAt: timestamp, Model: state.model, SourcePath: path, SourceOffset: offset, TurnIndex: state.turnIndex, Tokens: u, Facts: state.codexPricing.facts(codexRequestFacts(lastUsage, u, timestamp, state.codexProducerVersion), timestamp, state.codexProducerVersion)}, true
 	}
 	msg, _ := v["message"].(map[string]any)
 	sid, _ := v["sessionId"].(string)
@@ -2509,13 +2464,17 @@ func priceHistory(ctx context.Context, tx *sql.Tx) ([]PriceCatalog, error) {
 	}
 	query := `SELECT c.version,c.source_kind,c.source_url,COALESCE(c.commit_sha,''),c.content_sha256,c.imported_at,c.effective_from,c.currency,c.schema_version,COUNT(mp.model),NULL FROM price_catalogs c LEFT JOIN model_prices mp ON mp.catalog_version=c.version GROUP BY c.version`
 	if supported {
-		query = `SELECT c.version,c.source_kind,c.source_url,COALESCE(c.commit_sha,''),c.content_sha256,c.imported_at,c.effective_from,c.currency,c.schema_version,COUNT(mp.model),p.rules_json FROM price_catalogs c LEFT JOIN model_prices mp ON mp.catalog_version=c.version LEFT JOIN price_rule_sets p ON p.catalog_version=c.version GROUP BY c.version`
+		query = `SELECT c.version,c.source_kind,c.source_url,COALESCE(c.commit_sha,''),c.content_sha256,c.imported_at,c.effective_from,c.currency,c.schema_version,COUNT(mp.model),p.rules_json FROM price_catalogs c LEFT JOIN model_prices mp ON mp.catalog_version=c.version LEFT JOIN price_rule_sets p ON c.source_kind!='bundled_models_dev' AND p.catalog_version=c.version GROUP BY c.version`
 	}
 	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	compiled, err := bundledModelsDev()
+	if err != nil {
+		return nil, err
+	}
 	var out []PriceCatalog
 	for rows.Next() {
 		var item PriceCatalog
@@ -2529,6 +2488,8 @@ func priceHistory(ctx context.Context, tx *sql.Tx) ([]PriceCatalog, error) {
 				return nil, err
 			}
 			item.TariffDigest, item.TariffRules = set.Digest, len(set.Rules)
+		} else if item.SourceKind == bundledModelsDevKind && item.Version == compiled.Version && compiled.PricingRules != nil {
+			item.TariffDigest, item.TariffRules = compiled.PricingRules.Digest, len(compiled.PricingRules.Rules)
 		}
 		out = append(out, item)
 	}
@@ -2588,31 +2549,21 @@ func (s *Service) PriceStatus(ctx context.Context) (map[string]any, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
+	now := s.now()
+	prices, current, _, err := priceListAt(ctx, tx, "", "", now)
+	if err != nil {
+		return nil, err
+	}
 	history, err := priceHistory(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	if len(history) == 0 {
-		return map[string]any{"available": false}, nil
-	}
-	now := s.now()
-	active := make([]PriceCatalog, 0, len(history))
-	for _, item := range history {
-		effective, parseErr := time.Parse(time.RFC3339Nano, item.EffectiveFrom)
-		if parseErr != nil {
-			return nil, fmt.Errorf("invalid catalog effective time %q: %w", item.EffectiveFrom, parseErr)
-		}
-		if !effective.After(now) {
-			active = append(active, item)
-		}
-	}
-	if len(active) == 0 {
-		return map[string]any{"available": false}, nil
-	}
-	latest := active[len(active)-1]
-	prices, err := priceListAt(ctx, tx, "", "", now)
-	if err != nil {
-		return nil, err
+	history = slices.DeleteFunc(history, func(item PriceCatalog) bool {
+		effective, _ := time.Parse(time.RFC3339Nano, item.EffectiveFrom)
+		return !isModelsDev(item.SourceKind) && effective.After(now)
+	})
+	if !slices.ContainsFunc(history, func(item PriceCatalog) bool { return item.Version == current.Version }) {
+		history = append(history, current)
 	}
 	components := 0
 	for _, price := range prices {
@@ -2622,158 +2573,28 @@ func (s *Service) PriceStatus(ctx context.Context) (map[string]any, error) {
 		return nil, err
 	}
 	return map[string]any{
-		"available": true, "version": latest.Version, "source_kind": latest.SourceKind,
-		"source_url": latest.SourceURL, "commit_sha": latest.CommitSHA,
-		"content_sha256": latest.ContentSHA256, "effective_from": latest.EffectiveFrom,
-		"aggregated_reference": latest.SourceKind == "litellm", "catalogs": active,
+		"available": true, "version": current.Version, "source_kind": current.SourceKind,
+		"source_url": current.SourceURL, "commit_sha": current.CommitSHA,
+		"content_sha256": current.ContentSHA256, "effective_from": current.EffectiveFrom,
+		"aggregated_reference": false, "catalogs": history, "retrieved_at": current.EffectiveFrom,
 		"models": len(prices), "components": components,
 	}, nil
 }
 
-// PriceList returns the current component-wise merged effective prices. Every
-// component retains the provenance of the catalog row that supplied it.
 func (s *Service) PriceList(ctx context.Context, providerFilter, modelFilter string) ([]EffectivePrice, error) {
 	at := s.now()
 	return s.reportPriceList(ctx, providerFilter, modelFilter, at, at)
 }
 
-func priceListAt(ctx context.Context, db priceRowsQueryer, providerFilter, modelFilter string, at time.Time) ([]EffectivePrice, error) {
-	rows, err := db.QueryContext(ctx, `SELECT mp.model,mp.provider,mp.prices_json,c.version,c.source_kind,c.source_url,COALESCE(c.commit_sha,''),c.content_sha256,mp.effective_from,c.effective_from,c.imported_at FROM model_prices mp JOIN price_catalogs c ON c.version=mp.catalog_version`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	type row struct {
-		model, providerName, raw string
-		provenance               PriceProvenance
-		modelEffective           time.Time
-		order                    priceLayerOrder
-	}
-	var priceRows []row
-	at = at.UTC()
-	for rows.Next() {
-		var item row
-		var modelText, catalogText, importedText string
-		if err = rows.Scan(&item.model, &item.providerName, &item.raw, &item.provenance.CatalogVersion, &item.provenance.SourceKind, &item.provenance.SourceURL, &item.provenance.CommitSHA, &item.provenance.ContentSHA256, &modelText, &catalogText, &importedText); err != nil {
-			return nil, err
-		}
-		item.provenance.EffectiveFrom = modelText
-		item.modelEffective, err = time.Parse(time.RFC3339Nano, modelText)
-		if err != nil {
-			return nil, fmt.Errorf("invalid model effective time %q: %w", modelText, err)
-		}
-		item.order = priceLayerOrder{sourceKind: item.provenance.SourceKind, version: item.provenance.CatalogVersion}
-		item.order.catalogEffective, err = time.Parse(time.RFC3339Nano, catalogText)
-		if err != nil {
-			return nil, fmt.Errorf("invalid catalog effective time %q: %w", catalogText, err)
-		}
-		item.order.importedAt, err = time.Parse(time.RFC3339Nano, importedText)
-		if err != nil {
-			return nil, fmt.Errorf("invalid catalog import time %q: %w", importedText, err)
-		}
-		if item.order.catalogEffective.After(at) || item.modelEffective.After(at) {
-			continue
-		}
-		priceRows = append(priceRows, item)
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	sort.SliceStable(priceRows, func(i, j int) bool { return priceLayerBefore(priceRows[i].order, priceRows[j].order) })
-	byKey := map[string]*EffectivePrice{}
-	for _, priceRow := range priceRows {
-		if providerFilter != "" && priceRow.providerName != providerFilter || modelFilter != "" && priceRow.model != modelFilter {
-			continue
-		}
-		var components map[string]string
-		if err = json.Unmarshal([]byte(priceRow.raw), &components); err != nil {
-			return nil, err
-		}
-		key := priceRow.providerName + "\x00" + priceRow.model
-		item := byKey[key]
-		if item == nil {
-			item = &EffectivePrice{Provider: priceRow.providerName, Model: priceRow.model, Unit: "USD / 1M tokens", Prices: map[string]string{}, Provenance: map[string]PriceProvenance{}}
-			byKey[key] = item
-		}
-		for component, value := range components {
-			if _, exists := item.Prices[component]; exists {
-				continue
-			}
-			item.Prices[component] = value
-			item.Provenance[component] = priceRow.provenance
-		}
-	}
-	out := make([]EffectivePrice, 0, len(byKey))
-	for _, item := range byKey {
-		out = append(out, *item)
-	}
-	if err = markEstimatedPrices(out); err != nil {
-		return nil, err
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Provider == out[j].Provider {
-			return out[i].Model < out[j].Model
-		}
-		return out[i].Provider < out[j].Provider
-	})
-	return out, nil
-}
-
-// markEstimatedPrices discloses, on price-list rows only, that an effective
-// price is a curated equivalent estimate rather than a published vendor rate.
-//
-// The marker is derived rather than stored: a row qualifies only while at
-// least one component that actually won still comes from the exact compiled
-// catalog that carries the estimate. As soon as a fresher litellm or official
-// catalog supplies every component, normal provenance has taken over and the
-// estimate stops describing what the user is being charged, so the marker
-// disappears without anyone editing the curated file. Matching on the catalog
-// version rather than on the bundled layer matters because a database can hold
-// bundled catalogs from several releases, and a price served by a different
-// one of them is not this estimate.
-//
-// It returns an error if the compiled gap-fill or catalog cannot be parsed.
-// Both are embedded at build time and guarded by tests, so this cannot happen
-// in a shipped binary; failing loudly is deliberate, since silently dropping
-// the disclosure would present an estimate as a published rate.
-func markEstimatedPrices(prices []EffectivePrice) error {
-	estimates, err := bundledEstimateEntries()
-	if err != nil {
-		return err
-	}
-	if len(estimates) == 0 {
-		return nil
-	}
-	version, err := compiledBundledCatalogVersion()
-	if err != nil {
-		return err
-	}
-	for i := range prices {
-		entry, curated := estimates[prices[i].Provider+"\x00"+prices[i].Model]
-		if !curated {
-			continue
-		}
-		fromBundled := false
-		for _, provenance := range prices[i].Provenance {
-			if provenance.SourceKind == "bundled" && provenance.CatalogVersion == version {
-				fromBundled = true
-				break
-			}
-		}
-		if !fromBundled {
-			continue
-		}
-		prices[i].PriceKind = GapfillKindEquivalentEstimate
-		prices[i].BasisModel = entry.BasisModel
-		prices[i].PricingNote = entry.PricingNote
-	}
-	return nil
-}
-
 // PriceDiagnostics returns only aggregate catalog health counts. It never
 // exposes catalog contents or contacts the network.
 func (s *Service) PriceDiagnostics(ctx context.Context) (invalidProvenance, unpricedModels int, err error) {
-	rows, err := s.Store.DB.QueryContext(ctx, `SELECT source_kind,source_url,COALESCE(commit_sha,''),content_sha256,schema_version FROM price_catalogs`)
+	read, err := s.openPricingRead(ctx, s.now())
+	if err != nil {
+		return 0, 0, err
+	}
+	defer read.tx.Rollback()
+	rows, err := read.tx.QueryContext(ctx, `SELECT source_kind,source_url,COALESCE(commit_sha,''),content_sha256,schema_version FROM price_catalogs`)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -2791,30 +2612,36 @@ func (s *Service) PriceDiagnostics(ctx context.Context) (invalidProvenance, unpr
 	if err = rows.Err(); err != nil {
 		return 0, 0, err
 	}
-	events, err := s.events(ctx, "", "")
-	if err != nil {
-		return 0, 0, err
-	}
-	resolver, err := s.loadReadPriceResolver(ctx, s.now())
-	if err != nil {
+	if err = rows.Close(); err != nil {
 		return 0, 0, err
 	}
 	unpriced := make(map[string]bool)
-	for _, event := range events {
-		attribution, priceErr := resolver.priceForEvent(event)
-		if priceErr != nil {
-			return 0, 0, priceErr
+	err = read.visit(ctx, InvocationPricingFilter{}, func(event storedEvent, at time.Time) error {
+		if key := negativeBillingToken(event.Tokens); key != "" {
+			return fmt.Errorf("invalid token count: %s", key)
 		}
-		result, calculateErr := calculateAttributedEvent(event, attribution)
-		if calculateErr != nil {
-			return 0, 0, calculateErr
+		if unpriced[event.Model] {
+			return nil
 		}
-		result = aggregateAttributedResult(result, attribution)
-		if result.CatalogBaseCost == nil {
+		var route eventAttribution
+		if event.Client == "codex" && (event.Model == "codex-auto-review" || event.Facts != nil &&
+			(event.Facts.ExecutedTier != "" && event.Facts.ExecutedTier != "standard" || event.Facts.Pricing != nil && event.Facts.Pricing.Activity == "guardian_approval")) {
+			var err error
+			route, err = read.resolver.priceForEvent(event)
+			if err != nil {
+				return err
+			}
+		}
+		priced := read.rules.evaluateCatalog(read.resolver.billing, event, at, route, catalogCoverage)
+		if priced.APIEquivalent.Status != pricingComplete {
 			unpriced[event.Model] = true
 		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, err
 	}
-	return invalidProvenance, len(unpriced), nil
+	return invalidProvenance, len(unpriced), read.tx.Commit()
 }
 
 func validPriceProvenance(kind, url, commit, content string, schema int) bool {
@@ -2822,6 +2649,8 @@ func validPriceProvenance(kind, url, commit, content string, schema int) bool {
 		return false
 	}
 	switch kind {
+	case modelsDevKind, bundledModelsDevKind:
+		return url == ModelsDevURL && commit == ""
 	case "bundled":
 		return (url == bundledCatalogSourceURL || url == legacyBundledCatalogSourceURL) && commit == ""
 	case "official":
@@ -3046,69 +2875,6 @@ func processAlive(pid int) bool {
 	return exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "pid=").Run() == nil
 }
 
-func liteLLMCatalog(data []byte, commit string, now time.Time) (catalog, int, error) {
-	var rows map[string]map[string]json.RawMessage
-	if err := json.Unmarshal(data, &rows); err != nil {
-		return catalog{}, 0, err
-	}
-	c := catalog{SchemaVersion: 1, Version: "litellm-" + commit, Currency: "USD", Models: map[string]modelPrice{}}
-	for name, r := range rows {
-		var provider string
-		_ = json.Unmarshal(r["litellm_provider"], &provider)
-		if provider != "openai" && provider != "anthropic" {
-			continue
-		}
-		price := func(k string) (string, bool) {
-			raw, ok := r[k]
-			if !ok {
-				return "", false
-			}
-			var n json.Number
-			if err := json.Unmarshal(raw, &n); err != nil {
-				return "", false
-			}
-			perToken, err := decimal(n.String())
-			if err != nil {
-				return "", false
-			}
-			return money(new(big.Rat).Mul(perToken, big.NewRat(1000000, 1))), true
-		}
-		input, ok := price("input_cost_per_token")
-		if !ok {
-			continue
-		}
-		output, ok := price("output_cost_per_token")
-		if !ok {
-			continue
-		}
-		p := modelPrice{Provider: provider, EffectiveFrom: now.UTC().Format(time.RFC3339Nano), Prices: map[string]string{"input": input, "output": output}}
-		if provider == "openai" {
-			if v, ok := price("cache_read_input_token_cost"); ok {
-				p.Prices["cached_input"] = v
-			} else {
-				continue
-			}
-		} else {
-			for _, part := range []struct{ source, target string }{{"cache_read_input_token_cost", "cache_read"}, {"cache_creation_input_token_cost", "cache_write_5m"}, {"cache_creation_input_token_cost_above_1hr", "cache_write_1h"}} {
-				v, ok := price(part.source)
-				if !ok {
-					p = modelPrice{}
-					break
-				}
-				p.Prices[part.target] = v
-			}
-			if p.Provider == "" {
-				continue
-			}
-		}
-		c.Models[name] = p
-	}
-	if len(c.Models) == 0 {
-		return catalog{}, 0, errors.New("LiteLLM catalog contains no validated direct-provider records")
-	}
-	return c, len(c.Models), nil
-}
-
 type storedEvent struct {
 	Event
 	runID         sql.NullInt64
@@ -3148,14 +2914,14 @@ func (s *Service) SummaryRange(ctx context.Context, from, to time.Time) (Summary
 			return err
 		}
 		summary.add(event, a, priced.Legacy)
-		prices.add(event.Client, pricingContribution(priced))
+		prices.add(pricingContribution(priced))
 		return nil
 	})
 	if err != nil {
 		return Summary{}, err
 	}
 	out := summary.finish()
-	out.Pricing = prices.result(read.rules.digest, true)
+	out.Pricing = prices.result(read.rules.digest)
 	return out, read.tx.Commit()
 }
 
@@ -3315,6 +3081,18 @@ func statsCoverage(priced, unpriced int64) string {
 	return new(big.Rat).Mul(big.NewRat(priced, total), big.NewRat(100, 1)).FloatString(2)
 }
 
+func resultAmounts(result Result) (*big.Rat, *big.Rat, error) {
+	base, err := decimal(result.KnownCatalogBaseCost)
+	if err != nil {
+		return nil, nil, err
+	}
+	if result.KnownProviderCost == result.KnownCatalogBaseCost {
+		return base, base, nil
+	}
+	provider, err := decimal(result.KnownProviderCost)
+	return base, provider, err
+}
+
 func statsCost(value *statsAccumulator) (*string, string) {
 	known := money(value.provider)
 	if !value.providerComplete {
@@ -3430,6 +3208,9 @@ func percentPointer(numerator, denominator int64) *string {
 }
 
 type readPriceRow struct {
+	model, sourceURL string
+	commit, digest   string
+	activation       time.Time
 	catalogEffective time.Time
 	modelEffective   time.Time
 	order            priceLayerOrder
@@ -3453,27 +3234,17 @@ type sessionRouteMatch struct {
 }
 
 type readPriceResolver struct {
-	current  time.Time
-	byModel  map[string][]readPriceRow
 	timeline store.ProviderTimeline
 	routes   map[string][]readSessionRoute
-}
-
-func (s *Service) loadReadPriceResolver(ctx context.Context, current time.Time) (readPriceResolver, error) {
-	defer perftrace.Span(perftrace.UsagePriceResolver)()
-	timeline, err := s.Store.LoadProviderTimeline(ctx)
-	if err != nil {
-		return readPriceResolver{}, err
-	}
-	return loadReadPriceRows(ctx, s.Store.DB, current, timeline)
+	billing  billingCatalog
 }
 
 type priceRowsQueryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func loadReadPriceRows(ctx context.Context, db priceRowsQueryer, current time.Time, timeline store.ProviderTimeline) (readPriceResolver, error) {
-	resolver := readPriceResolver{current: current, byModel: map[string][]readPriceRow{}, timeline: timeline, routes: map[string][]readSessionRoute{}}
+func loadReadPriceRows(ctx context.Context, db priceRowsQueryer, timeline store.ProviderTimeline) (readPriceResolver, error) {
+	resolver := readPriceResolver{timeline: timeline, routes: map[string][]readSessionRoute{}}
 	routeRows, err := db.QueryContext(ctx, `SELECT id,client,session_id,observed_at,provider,multiplier,via_wrapper,hook_event FROM usage_session_routes ORDER BY client,session_id,id`)
 	if err != nil {
 		return readPriceResolver{}, err
@@ -3504,70 +3275,25 @@ func loadReadPriceRows(ctx context.Context, db priceRowsQueryer, current time.Ti
 		sortSessionRoutes(routes)
 		resolver.routes[key] = routes
 	}
-	rows, err := db.QueryContext(ctx, `SELECT mp.model,mp.provider,c.effective_from,mp.effective_from,mp.prices_json,mp.aliases_json,c.source_kind,c.imported_at,c.version FROM model_prices mp JOIN price_catalogs c ON c.version=mp.catalog_version`)
+	billingRows, err := loadCatalogRows(ctx, db)
 	if err != nil {
 		return readPriceResolver{}, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var model, providerName, catalogText, modelText, pricesText, aliasesText, sourceKind, importedText, version string
-		if err = rows.Scan(&model, &providerName, &catalogText, &modelText, &pricesText, &aliasesText, &sourceKind, &importedText, &version); err != nil {
-			return readPriceResolver{}, err
-		}
-		catalogEffective, parseErr := time.Parse(time.RFC3339Nano, catalogText)
-		if parseErr != nil {
-			return readPriceResolver{}, parseErr
-		}
-		modelEffective, parseErr := time.Parse(time.RFC3339Nano, modelText)
-		if parseErr != nil {
-			return readPriceResolver{}, parseErr
-		}
-		importedAt, parseErr := time.Parse(time.RFC3339Nano, importedText)
-		if parseErr != nil {
-			return readPriceResolver{}, parseErr
-		}
-		price := modelPrice{Provider: providerName, Prices: map[string]string{}}
-		if err = json.Unmarshal([]byte(pricesText), &price.Prices); err != nil {
-			return readPriceResolver{}, err
-		}
-		var aliases []string
-		if aliasesText != "" && aliasesText != "null" {
-			if err = json.Unmarshal([]byte(aliasesText), &aliases); err != nil {
-				return readPriceResolver{}, err
-			}
-		}
-		client := map[string]string{"openai": "codex", "anthropic": "claude"}[providerName]
-		if client == "" {
-			continue
-		}
-		seen := map[string]bool{}
-		for _, candidate := range append([]string{model}, aliases...) {
-			key := providerName + "\x00" + readPriceModelKey(client, candidate)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			resolver.byModel[key] = append(resolver.byModel[key], readPriceRow{
-				catalogEffective: catalogEffective,
-				modelEffective:   modelEffective,
-				order:            priceLayerOrder{sourceKind: sourceKind, catalogEffective: catalogEffective, importedAt: importedAt, version: version},
-				price:            price,
-			})
-		}
-	}
-	if err = rows.Err(); err != nil {
+	resolver.billing, err = billingWithCompiled(billingRows)
+	if err != nil {
 		return readPriceResolver{}, err
-	}
-	for key := range resolver.byModel {
-		priceRows := resolver.byModel[key]
-		sort.SliceStable(priceRows, func(i, j int) bool { return priceLayerBefore(priceRows[i].order, priceRows[j].order) })
-		resolver.byModel[key] = priceRows
 	}
 	return resolver, nil
 }
 
-func readPriceModelKey(client, model string) string {
-	if client == "claude" && strings.HasPrefix(model, "claude-") {
+func normalizePriceModel(model string) string {
+	if vendor, name, ok := strings.Cut(model, "/"); ok && ValidModelProvider(vendor) {
+		model = name
+	}
+	for _, suffix := range []string{"[1m]", "[200k]", "[500k]"} {
+		model = strings.TrimSuffix(model, suffix)
+	}
+	if strings.HasPrefix(model, "claude-") {
 		return strings.ReplaceAll(model, ".", "-")
 	}
 	return model
@@ -3596,23 +3322,6 @@ func positionedSessionRoute(routes []readSessionRoute, at time.Time) (sessionRou
 
 func (r readPriceResolver) sessionRouteAt(client, sessionID string, at time.Time) (sessionRouteMatch, bool) {
 	return positionedSessionRoute(r.routes[client+"\x00"+sessionID], at)
-}
-
-func (r readPriceResolver) priceAt(client, model string, at time.Time) (modelPrice, bool) {
-	providerName := map[string]string{"codex": "openai", "claude": "anthropic"}[client]
-	merged := modelPrice{Provider: providerName, Prices: map[string]string{}}
-	rows := r.byModel[providerName+"\x00"+readPriceModelKey(client, model)]
-	for _, row := range rows {
-		if row.catalogEffective.After(at) || row.modelEffective.After(at) {
-			continue
-		}
-		for component, value := range row.price.Prices {
-			if _, exists := merged.Prices[component]; !exists {
-				merged.Prices[component] = value
-			}
-		}
-	}
-	return merged, len(merged.Prices) > 0
 }
 
 func runtimeProviderName(value string) string {
@@ -4101,7 +3810,6 @@ func resolveSessionAttribution(event storedEvent, routeAt sessionRouteLookup, sn
 // event: an estimated event reuses the snapshot that chose its provider, and
 // an exact one spends its single lookup at the run start.
 type eventAttribution struct {
-	price         modelPrice
 	multiplier    string
 	quality       string
 	reason        string
@@ -4151,25 +3859,6 @@ func (r readPriceResolver) priceForEvent(event storedEvent) (eventAttribution, e
 		attribution.viaWrapper = resolved.viaWrapper
 		attribution.spendEligible = resolved.spendEligible
 	}
-	eventAt, err := time.Parse(time.RFC3339Nano, event.EventAt)
-	if err != nil {
-		return eventAttribution{}, err
-	}
-	historical, historicalFound := r.priceAt(event.Client, event.Model, eventAt)
-	current, currentFound := r.priceAt(event.Client, event.Model, r.current)
-	switch {
-	case !historicalFound && !currentFound:
-		attribution.price = modelPrice{Provider: "unknown", Prices: map[string]string{}}
-	case !historicalFound:
-		attribution.price = current
-	default:
-		for component, value := range current.Prices {
-			if _, exists := historical.Prices[component]; !exists {
-				historical.Prices[component] = value
-			}
-		}
-		attribution.price = historical
-	}
 	return attribution, nil
 }
 
@@ -4212,7 +3901,7 @@ func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport,
 		if options.Provider != "" && runtimeProvider != options.Provider {
 			return nil
 		}
-		priced := read.evaluate(event, at, attribution)
+		priced := read.rules.evaluateCatalog(read.resolver.billing, event, at, attribution, catalogAggregate)
 		if err := legacyPricingError(priced); err != nil {
 			return err
 		}
@@ -4252,11 +3941,15 @@ func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport,
 		if activity[activityKey] == nil {
 			activity[activityKey] = newStatsAccumulator()
 		}
+		base, provider, err := resultAmounts(result)
+		if err != nil {
+			return err
+		}
 		for _, accumulator := range []*statsAccumulator{total, buckets[key], models[modelKey], clients[event.Client], providers[providerKey], activity[activityKey], sessions[sessionKey].statsAccumulator} {
-			if err = accumulator.add(event, result); err != nil {
+			if err = accumulator.addWithParsedCosts(event, result, base, provider); err != nil {
 				return err
 			}
-			accumulator.pricing.add(event.Client, projection)
+			accumulator.pricing.add(projection)
 		}
 		sessions[sessionKey].models[event.Model] = struct{}{}
 		if sessions[sessionKey].firstAt == "" || event.EventAt < sessions[sessionKey].firstAt {
@@ -4360,7 +4053,7 @@ func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport,
 		completeBase = &value
 	}
 	zeroCost := "0.000000000"
-	report.Totals = StatsTotals{Pricing: total.pricing.result(ruleSet, true), Tokens: total.tokens, InputTokens: total.input, OutputTokens: total.output, CachedReadTokens: total.cachedRead, CacheWriteTokens: total.cacheWrite, Sessions: int64(len(total.sessions)), Events: total.events, CatalogBaseCost: completeBase, ProviderCost: completeProvider, KnownCatalogBaseCost: knownBase, KnownProviderCost: money(total.provider), AverageTokens: "0.00", AverageCost: &zeroCost, KnownAverageCost: zeroCost}
+	report.Totals = StatsTotals{Pricing: total.pricing.result(ruleSet), Tokens: total.tokens, InputTokens: total.input, OutputTokens: total.output, CachedReadTokens: total.cachedRead, CacheWriteTokens: total.cacheWrite, Sessions: int64(len(total.sessions)), Events: total.events, CatalogBaseCost: completeBase, ProviderCost: completeProvider, KnownCatalogBaseCost: knownBase, KnownProviderCost: money(total.provider), AverageTokens: "0.00", AverageCost: &zeroCost, KnownAverageCost: zeroCost}
 	if len(total.sessions) > 0 {
 		report.Totals.AverageTokens = new(big.Rat).Quo(big.NewRat(total.tokens, 1), big.NewRat(int64(len(total.sessions)), 1)).FloatString(2)
 		report.Totals.KnownAverageCost = money(new(big.Rat).Quo(total.provider, big.NewRat(int64(len(total.sessions)), 1)))
@@ -4387,24 +4080,24 @@ func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport,
 		}
 		cost, known := statsCost(value)
 		metricComplete, metricKnown := statsMetricValues(options.Metric, value)
-		bucket := StatsBucket{Pricing: value.pricing.result(ruleSet, false), Start: start.Format(time.RFC3339Nano), End: end.Format(time.RFC3339Nano), Tokens: value.tokens, InputTokens: value.input, OutputTokens: value.output, CachedReadTokens: value.cachedRead, CacheWriteTokens: value.cacheWrite, Sessions: int64(len(value.sessions)), Events: value.events, ProviderCost: cost, KnownProviderCost: known, MetricValue: metricComplete, KnownMetricValue: metricKnown, Coverage: statsCoverage(value.priced, value.unpriced)}
+		bucket := StatsBucket{Pricing: value.pricing.result(ruleSet), Start: start.Format(time.RFC3339Nano), End: end.Format(time.RFC3339Nano), Tokens: value.tokens, InputTokens: value.input, OutputTokens: value.output, CachedReadTokens: value.cachedRead, CacheWriteTokens: value.cacheWrite, Sessions: int64(len(value.sessions)), Events: value.events, ProviderCost: cost, KnownProviderCost: known, MetricValue: metricComplete, KnownMetricValue: metricKnown, Coverage: statsCoverage(value.priced, value.unpriced)}
 		report.Buckets = append(report.Buckets, bucket)
 		candidate := statsMetricRat(options.Metric, value)
 		if len(report.Buckets) == 1 || candidate.Cmp(peakValue) > 0 {
 			peakValue.Set(candidate)
 			report.Peak = StatsPeak{Start: bucket.Start, End: bucket.End, Value: bucket.MetricValue, KnownValue: bucket.KnownMetricValue, Coverage: bucket.Coverage}
 		}
-		if completeComparable(total.pricing.api, total.pricing.events, value.pricing.api, value.pricing.events) &&
+		if value.pricing.api.known > 0 && !value.pricing.api.conflict &&
 			(report.APIPeak == nil || value.pricing.api.sum.Cmp(statsKnownMetricRat(report.APIPeak.KnownValue)) > 0) {
-			amount := exactPrice(&value.pricing.api.sum, 9)
-			report.APIPeak = &StatsPeak{Start: bucket.Start, End: bucket.End, Value: &amount, KnownValue: amount, Coverage: "100.00"}
+			amount := bucket.Pricing.APIEquivalent
+			report.APIPeak = &StatsPeak{Start: bucket.Start, End: bucket.End, Value: amount.Amount, KnownValue: *amount.KnownAmount, Coverage: bucket.Coverage}
 		}
 		start = end
 	}
 	dimensionFor := func(name, client string, value *statsAccumulator) StatsDimension {
 		dimension := statsDimension(name, client, options.Metric, value, statsMetricRat(options.Metric, total), total.providerComplete)
-		dimension.Pricing = value.pricing.result(ruleSet, false)
-		if completeComparable(total.pricing.api, total.pricing.events, value.pricing.api, value.pricing.events) {
+		dimension.Pricing = value.pricing.result(ruleSet)
+		if costComparable(total.pricing.api, value.pricing.api) {
 			dimension.APIShare = percentRat(&value.pricing.api.sum, &total.pricing.api.sum)
 		}
 		return dimension
@@ -4447,7 +4140,7 @@ func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport,
 		if parts[0] == "claude" {
 			logicalInput += value.cachedRead + value.cacheWrite
 		}
-		report.CacheSessions = append(report.CacheSessions, StatsCacheSession{Pricing: value.pricing.result(ruleSet, false), Client: parts[0], SessionID: parts[1], Models: models, InputTokens: value.input, OutputTokens: value.output, CachedReadTokens: value.cachedRead, CacheWriteTokens: value.cacheWrite, LogicalInputTokens: logicalInput, CacheHitRate: percentPointer(value.cachedRead, logicalInput), Events: value.events, FirstAt: value.firstAt, LastAt: value.lastAt, DetailCommand: fmt.Sprintf("agentdeck session show %s --client %s --activity", parts[1], parts[0])})
+		report.CacheSessions = append(report.CacheSessions, StatsCacheSession{Pricing: value.pricing.result(ruleSet), Client: parts[0], SessionID: parts[1], Models: models, InputTokens: value.input, OutputTokens: value.output, CachedReadTokens: value.cachedRead, CacheWriteTokens: value.cacheWrite, LogicalInputTokens: logicalInput, CacheHitRate: percentPointer(value.cachedRead, logicalInput), Events: value.events, FirstAt: value.firstAt, LastAt: value.lastAt, DetailCommand: fmt.Sprintf("agentdeck session show %s --client %s --activity", parts[1], parts[0])})
 	}
 	sort.Slice(report.Models, func(i, j int) bool {
 		left, right := statsReportOrder(report.Models[i], report.Models[j], options.Metric, report.Totals.Pricing)
@@ -4495,7 +4188,7 @@ func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport,
 				value = newStatsAccumulator()
 			}
 			metricComplete, metricKnown := statsMetricValues(options.Metric, value)
-			report.Activity = append(report.Activity, StatsActivity{Pricing: value.pricing.result(ruleSet, false), Weekday: weekday, Hour: hour, Tokens: value.tokens, Sessions: int64(len(value.sessions)), Events: value.events, KnownCost: money(value.provider), MetricValue: metricComplete, KnownMetricValue: metricKnown})
+			report.Activity = append(report.Activity, StatsActivity{Pricing: value.pricing.result(ruleSet), Weekday: weekday, Hour: hour, Tokens: value.tokens, Sessions: int64(len(value.sessions)), Events: value.events, KnownCost: money(value.provider), MetricValue: metricComplete, KnownMetricValue: metricKnown})
 		}
 	}
 	for warning := range warnings {
@@ -4546,7 +4239,7 @@ func (s *Service) Sessions(ctx context.Context) ([]SessionSummary, error) {
 			return err
 		}
 		total.summary.add(event, a, priced.Legacy)
-		total.prices.add(event.Client, pricingContribution(priced))
+		total.prices.add(pricingContribution(priced))
 		return nil
 	})
 	if err != nil {
@@ -4556,7 +4249,7 @@ func (s *Service) Sessions(ctx context.Context) ([]SessionSummary, error) {
 		item := &out[index]
 		total := bySession[[2]string{item.Client, item.SessionID}]
 		item.applyUsage(total.summary.finish())
-		item.Pricing = total.prices.result(read.rules.digest, false)
+		item.Pricing = total.prices.result(read.rules.digest)
 	}
 	return out, read.tx.Commit()
 }
@@ -4663,28 +4356,6 @@ func visitRequestEvents(rows *sql.Rows, visit func(storedEvent) error) error {
 		}
 	}
 	return rows.Err()
-}
-
-type eventPricing func(storedEvent) (eventAttribution, error)
-
-func summarizeEvents(events []storedEvent, priceForEvent eventPricing) (Summary, error) {
-	summary := newUsageSummaryBuilder()
-	for _, event := range events {
-		attribution, err := priceForEvent(event)
-		if err != nil {
-			return Summary{}, err
-		}
-		result, err := calculateAttributedEvent(event, attribution)
-		if err != nil {
-			return Summary{}, err
-		}
-		summary.add(event, attribution, result)
-	}
-	return summary.finish(), nil
-}
-
-func calculateAttributedEvent(event storedEvent, attribution eventAttribution) (Result, error) {
-	return Calculate(event.Client, event.Model, event.Tokens, attribution.price, attribution.multiplier)
 }
 
 func aggregateAttributedResult(result Result, attribution eventAttribution) Result {

@@ -387,7 +387,7 @@ func TestHistoricalReadmissionUsesOriginalDayAndCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary.CatalogBaseCost == nil || *summary.CatalogBaseCost != "2.500000000" {
+	if summary.CatalogBaseCost == nil || *summary.CatalogBaseCost != "5.000000000" {
 		t.Fatalf("historical cost %+v", summary)
 	}
 	if n := identityCount(t, s, `SELECT count(*) FROM usage_events WHERE event_at='2026-10-01T00:00:00Z' AND input_tokens=1000000 AND output_tokens=0`); n != 1 {

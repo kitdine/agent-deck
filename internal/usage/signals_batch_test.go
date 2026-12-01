@@ -84,3 +84,50 @@ func TestSignalsBatchEmptyRangeDoesNotPriceOtherClients(t *testing.T) {
 		t.Fatal("batch changed empty-scope/error behavior")
 	}
 }
+
+func TestSignalsReportsUseTheConfirmedRouteCost(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	s, db, home := newSignalService(t, root)
+	seedSignalCostPrices(t, db)
+	writeSource(t, filepath.Join(home, ".claude", "projects", "priced-route.jsonl"),
+		userLine("s", "2026-08-26T01:00:00Z", "implement feature"),
+		assistantLine("s", "2026-08-26T01:00:01Z", "a", pricedFixtureModel, 200000, "Edit", filepath.Join(root, "a.go")),
+	)
+	if _, err := s.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	execPricingSQL(t, db, `INSERT INTO usage_runs(id,client,provider,multiplier,started_at,exact)
+VALUES(445,'claude','relay','0.4','2026-08-26T00:00:00Z',1);
+UPDATE usage_events SET run_id=445`)
+	from, to := signalCostWindow()
+	options := SignalOptions{From: from, To: to, IncludeSub: true}
+	report, err := s.Signals(ctx, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCost := func(activity *SignalActivity) {
+		t.Helper()
+		if activity != nil {
+			for _, row := range activity.Kinds {
+				if row.Kind == "coding" && row.Cost == 0.24 && row.Events == 1 {
+					return
+				}
+			}
+		}
+		t.Fatalf("unified activity amount = %+v", activity)
+	}
+	assertCost(report.Activity)
+	// An unfiltered option covering the union exercises the batched pricing path.
+	options2 := options
+	options2.Client = "claude"
+	for _, read := range []func(context.Context, []SignalOptions) ([]SignalReport, error){s.SignalsBatch, s.ProjectedSignalsBatch} {
+		reports, err := read(ctx, []SignalOptions{options, options2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range reports {
+			assertCost(r.Activity)
+		}
+	}
+}

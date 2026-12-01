@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -108,119 +109,37 @@ func openQueryCountingStore(t *testing.T, path string) (*store.Store, *atomic.In
 	return &store.Store{DB: database}, queries
 }
 
-func TestCalculateSeparatesCachedAndClaudeTTLComponents(t *testing.T) {
-	openAI := modelPrice{Provider: "openai", Prices: map[string]string{"input": "2", "cached_input": "0.5", "output": "8"}}
-	got, err := Calculate("codex", "gpt", map[string]int64{"input_tokens": 1000000, "cached_input_tokens": 400000, "output_tokens": 100000}, openAI, "2")
-	if err != nil || *got.CatalogBaseCost != "2.200000000" || *got.ProviderCost != "4.400000000" {
-		t.Fatalf("cost = %#v, %v", got, err)
+// Route tests exercise the same resolver materialized by production pricing.
+func (s *Service) loadReadPriceResolver(ctx context.Context, at time.Time) (readPriceResolver, error) {
+	read, err := s.openPricingRead(ctx, at)
+	if err != nil {
+		return readPriceResolver{}, err
 	}
-	claude := modelPrice{Provider: "anthropic", Prices: map[string]string{"input": "3", "output": "15", "cache_write_5m": "3.75", "cache_write_1h": "6", "cache_read": "0.3"}}
-	got, err = Calculate("claude", "claude", map[string]int64{"input_tokens": 100000, "output_tokens": 10000, "cache_write_5m_tokens": 200000, "cache_write_1h_tokens": 300000, "cache_read_tokens": 400000}, claude, "0.5")
-	if err != nil || *got.CatalogBaseCost != "3.120000000" || *got.ProviderCost != "1.560000000" {
-		t.Fatalf("ttl cost = %#v, %v", got, err)
-	}
-	got, err = Calculate("claude", "claude", map[string]int64{"input_tokens": 100000, "output_tokens": 10000, "cache_creation_tokens": 200000}, claude, "0.5")
-	if err != nil || got.CatalogBaseCost == nil || *got.CatalogBaseCost != "1.200000000" || got.ProviderCost == nil || *got.ProviderCost != "0.600000000" || len(got.Unpriced) != 0 || !reflect.DeepEqual(got.Warnings, []string{"defaulted 5m cache creation TTL"}) {
-		t.Fatalf("defaulted cache creation cost = %#v, %v", got, err)
-	}
-	got, err = Calculate("claude", "claude", map[string]int64{"input_tokens": 100000, "output_tokens": 10000, "cache_creation_tokens": 200000, "cache_write_5m_tokens": 100000}, claude, "0.5")
-	if err != nil || got.CatalogBaseCost != nil || got.KnownCatalogBaseCost != "0.825000000" || got.ProviderCost != nil || got.KnownProviderCost != "0.412500000" || !reflect.DeepEqual(got.Unpriced, []string{"cache_creation_tokens"}) || len(got.Warnings) != 0 {
-		t.Fatalf("partial cache creation cost = %#v, %v", got, err)
-	}
+	return read.resolver, read.tx.Commit()
 }
 
-func TestSummarizeEventsDisclosesDefaultedCacheCreationTTL(t *testing.T) {
-	prices := modelPrice{Provider: "anthropic", Prices: map[string]string{"input": "3", "output": "15", "cache_write_5m": "3.75"}}
-	summary, err := summarizeEvents([]storedEvent{{Event: Event{Client: "claude", Model: "claude", Tokens: map[string]int64{"cache_creation_tokens": 200000}}}}, func(storedEvent) (eventAttribution, error) {
-		return eventAttribution{price: prices, multiplier: "1", quality: "exact", reason: "exact_run", spendEligible: true}, nil
-	})
-	if err != nil || summary.CatalogBaseCost == nil || *summary.CatalogBaseCost != "0.750000000" || summary.ProviderCost == nil || *summary.ProviderCost != "0.750000000" || !reflect.DeepEqual(summary.Warnings, []string{"defaulted 5m cache creation TTL"}) || summary.Counts["priced"] != 1 || summary.Counts["unpriced"] != 0 {
-		t.Fatalf("summary = %#v, %v", summary, err)
-	}
-}
-
-func TestSummarizeEventsReportsReasonsAndSeparatesRealSpend(t *testing.T) {
-	prices := modelPrice{Provider: "openai", Prices: map[string]string{"input": "1"}}
-	events := []storedEvent{
-		{Event: Event{Client: "codex", Model: "fixture", Tokens: map[string]int64{"input_tokens": 1000000}}},
-		{Event: Event{Client: "codex", Model: "fixture", Tokens: map[string]int64{"input_tokens": 1000000}}},
-		{Event: Event{Client: "codex", Model: "fixture", Tokens: map[string]int64{"input_tokens": 1000000}}},
-	}
-	attributions := []eventAttribution{
-		{price: prices, multiplier: "1", quality: "exact", reason: "exact_run", spendEligible: true},
-		{price: prices, multiplier: "1", quality: "unattributed", reason: "before_adoption"},
-		{price: prices, multiplier: "1", quality: "estimated", reason: "ambiguous_route"},
-	}
-	index := 0
-	summary, err := summarizeEvents(events, func(storedEvent) (eventAttribution, error) {
-		attribution := attributions[index]
-		index++
-		return attribution, nil
-	})
+func TestAggregationPreservesPerEventPartialCost(t *testing.T) {
+	service := New(openPricingTestStore(t, t.TempDir()), "")
+	read, err := service.openPricingRead(context.Background(), pricingTime("2026-11-30T00:00:00Z"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary.CatalogBaseCost == nil || *summary.CatalogBaseCost != "3.000000000" ||
-		summary.ProviderCost != nil || summary.KnownProviderCost == nil || *summary.KnownProviderCost != "1.000000000" ||
-		summary.UnattributedCatalogBaseCost == nil || *summary.UnattributedCatalogBaseCost != "1.000000000" {
-		t.Fatalf("summary cost boundary = %#v", summary)
+	defer read.tx.Rollback()
+	// Gemini has input/output rates but the gateway supplies an unpriced write.
+	event := claudePricingEvent("gemini-4-hydrogen", "2026-11-30T00:00:00Z", 100000, 0, 10000, 0, 0, 0)
+	attribution := eventAttribution{multiplier: "0.5", quality: "exact", spendEligible: true}
+	priced := read.evaluate(event, pricingTime(event.EventAt), attribution)
+	checkPriceAmount(t, priced.APIEquivalent, pricingPartial, "", "0.075000000")
+	if priced.Legacy.ProviderCost != nil || priced.Legacy.KnownProviderCost != "0.075000000" {
+		t.Fatalf("per-event provider amount: %+v", priced.Legacy)
 	}
-	wantReasons := map[string]int64{"exact_run": 1, "effective_route": 0, "ambiguous_route": 1, "timeline_snapshot": 0, "before_adoption": 1, "coverage_gap": 0}
-	if !reflect.DeepEqual(summary.AttributionReasons, wantReasons) {
-		t.Fatalf("attribution reasons = %#v, want %#v", summary.AttributionReasons, wantReasons)
-	}
-
-	unpriced, err := summarizeEvents([]storedEvent{{Event: Event{Client: "codex", Model: "fixture", Tokens: map[string]int64{"output_tokens": 1}}}}, func(storedEvent) (eventAttribution, error) {
-		return eventAttribution{price: prices, multiplier: "1", quality: "unattributed", reason: "coverage_gap"}, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if unpriced.UnattributedCatalogBaseCost != nil || unpriced.AttributionReasons["coverage_gap"] != 1 {
-		t.Fatalf("unpriced unattributed cost = %#v", unpriced)
-	}
-}
-
-func TestAttributedAggregationPreservesPerEventPartialCost(t *testing.T) {
-	prices := modelPrice{Provider: "anthropic", Prices: map[string]string{"input": "3"}}
-	event := storedEvent{Event: Event{Client: "claude", Model: "fixture", Tokens: map[string]int64{"input_tokens": 100000, "output_tokens": 10000}}}
-	attribution := eventAttribution{price: prices, multiplier: "0.5", spendEligible: true}
-	result, err := calculateAttributedEvent(event, attribution)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.ProviderCost != nil || result.KnownProviderCost != "0.150000000" {
-		t.Fatalf("per-event partial provider cost = %#v", result)
-	}
-	aggregated := aggregateAttributedResult(result, attribution)
+	aggregated := aggregateAttributedResult(priced.Legacy, attribution)
 	if aggregated.ProviderCost != nil || aggregated.KnownProviderCost != "0.000000000" {
-		t.Fatalf("aggregate partial provider summand = %#v", aggregated)
+		t.Fatalf("aggregate provider amount: %+v", aggregated)
 	}
 }
 
-func TestCalculateDefaultsCacheCreationTTLRegardlessOfModelSpelling(t *testing.T) {
-	prices := modelPrice{Provider: "anthropic", Prices: map[string]string{"cache_write_5m": "3.75", "cache_write_1h": "6"}}
-	var reference Result
-	for index, model := range []string{"claude-opus-4.8", "claude-opus-4-8"} {
-		got, err := Calculate("claude", model, map[string]int64{"cache_creation_tokens": 200000}, prices, "1")
-		if err != nil || got.CatalogBaseCost == nil || *got.CatalogBaseCost != "0.750000000" || !reflect.DeepEqual(got.Warnings, []string{"defaulted 5m cache creation TTL"}) {
-			t.Fatalf("defaulted %s = %#v, %v", model, got, err)
-		}
-		if index == 0 {
-			reference = got
-			continue
-		}
-		if *got.CatalogBaseCost != *reference.CatalogBaseCost || *got.ProviderCost != *reference.ProviderCost || !reflect.DeepEqual(got.Unpriced, reference.Unpriced) || !reflect.DeepEqual(got.Warnings, reference.Warnings) {
-			t.Fatalf("spelling changed defaulted result: dotted=%#v hyphenated=%#v", reference, got)
-		}
-	}
-	got, err := Calculate("claude", "claude", map[string]int64{"cache_write_1h_tokens": 200000}, prices, "1")
-	if err != nil || got.CatalogBaseCost == nil || *got.CatalogBaseCost != "1.200000000" || len(got.Unpriced) != 0 || len(got.Warnings) != 0 {
-		t.Fatalf("zero total with reported breakdown = %#v, %v", got, err)
-	}
-}
-
-func TestStatsDisclosesDefaultedCacheCreationTTL(t *testing.T) {
+func TestStatsPricesDefaultedCacheCreationTTL(t *testing.T) {
 	ctx := context.Background()
 	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "state"))
 	if err != nil {
@@ -235,7 +154,7 @@ INSERT INTO usage_sessions(client,session_id,first_at,last_at) VALUES ('claude',
 		t.Fatal(err)
 	}
 	report, err := New(database, "").Stats(ctx, StatsOptions{From: time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC), To: time.Date(2026, 7, 21, 0, 0, 0, 0, time.UTC), GroupBy: "day", Metric: "cost", Location: time.UTC, Timezone: "UTC"})
-	if err != nil || report.Totals.ProviderCost != nil || report.Totals.KnownProviderCost != "0.000000000" || report.Coverage.UnpricedEvents != 0 || !reflect.DeepEqual(report.Warnings, []string{"defaulted 5m cache creation TTL"}) {
+	if err != nil || report.Totals.ProviderCost != nil || report.Totals.KnownProviderCost != "0.000000000" || report.Coverage.UnpricedEvents != 0 || valueString(report.Totals.Pricing.APIEquivalent.Amount) != "0.750000000" || len(report.Warnings) != 0 {
 		t.Fatalf("stats = %#v, %v", report, err)
 	}
 }
@@ -1138,7 +1057,7 @@ func TestSummarySessionsAndEventTimeCatalogSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary.CatalogBaseCost == nil || *summary.CatalogBaseCost != "2.500000000" || summary.ProviderCost != nil || summary.KnownProviderCost == nil || *summary.KnownProviderCost != "0.000000000" || summary.UnattributedCatalogBaseCost == nil || *summary.UnattributedCatalogBaseCost != "2.500000000" || summary.AttributionReasons["before_adoption"] != 1 {
+	if summary.CatalogBaseCost == nil || *summary.CatalogBaseCost != "2.500000000" || summary.ProviderCost != nil || valueString(summary.KnownProviderCost) != "0.000000000" || summary.UnattributedCatalogBaseCost == nil || *summary.UnattributedCatalogBaseCost != "2.500000000" || summary.AttributionReasons["before_adoption"] != 1 {
 		t.Fatalf("summary=%+v", summary)
 	}
 	sessions, err := service.Sessions(ctx)
@@ -1211,8 +1130,8 @@ func TestBundledCatalogUsesStableProvenanceAndAcceptsLegacy(t *testing.T) {
 	if err := json.Unmarshal(bundledCatalog, &metadata); err != nil {
 		t.Fatal(err)
 	}
-	if len(metadata.Sources) != 1 || metadata.Sources[0].URL != stableSource {
-		t.Fatalf("bundled catalog source = %#v, want %q", metadata.Sources, stableSource)
+	if len(metadata.Sources) != 1 || metadata.Sources[0].URL != ModelsDevURL {
+		t.Fatalf("bundled catalog source = %#v, want %q", metadata.Sources, ModelsDevURL)
 	}
 
 	ctx := context.Background()
@@ -1228,8 +1147,8 @@ func TestBundledCatalogUsesStableProvenanceAndAcceptsLegacy(t *testing.T) {
 	if err = s.DB.QueryRowContext(ctx, "SELECT source_url FROM price_catalogs").Scan(&importedSource); err != nil {
 		t.Fatal(err)
 	}
-	if importedSource != stableSource {
-		t.Fatalf("imported bundled source = %q, want %q", importedSource, stableSource)
+	if importedSource != ModelsDevURL {
+		t.Fatalf("imported bundled source = %q, want %q", importedSource, ModelsDevURL)
 	}
 
 	hash := strings.Repeat("a", 64)
@@ -1250,87 +1169,6 @@ func TestBundledCatalogUsesStableProvenanceAndAcceptsLegacy(t *testing.T) {
 	}
 }
 
-func TestUpdateLiteLLMFiltersAndPinsDirectProviders(t *testing.T) {
-	body := `{"gpt":{"litellm_provider":"openai","input_cost_per_token":0.000002,"output_cost_per_token":0.00001,"cache_read_input_token_cost":0.0000002},"bedrock":{"litellm_provider":"bedrock","input_cost_per_token":1,"output_cost_per_token":1},"claude":{"litellm_provider":"anthropic","input_cost_per_token":0.000003,"output_cost_per_token":0.000015,"cache_read_input_token_cost":0.0000003,"cache_creation_input_token_cost":0.00000375,"cache_creation_input_token_cost_above_1hr":0.000006}}`
-	s, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	service := New(s, "")
-	commit := "abcdefabcdefabcdefabcdefabcdefabcdefabcd"
-	url := "https://raw.githubusercontent.com/BerriAI/litellm/" + commit + "/model_prices_and_context_window.json"
-	var requests []string
-	client := &http.Client{Transport: roundTrip(func(request *http.Request) (*http.Response, error) {
-		requests = append(requests, request.URL.String())
-		switch request.URL.String() {
-		case liteLLMLatestCommitURL:
-			return &http.Response{StatusCode: 200, Status: "200 OK", Body: io.NopCloser(strings.NewReader(`{"sha":"` + commit + `"}`)), Header: make(http.Header)}, nil
-		case url:
-			return &http.Response{StatusCode: 200, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
-		default:
-			return nil, fmt.Errorf("unexpected URL %s", request.URL)
-		}
-	})}
-	got, err := service.UpdateLiteLLM(context.Background(), "", client)
-	wantHash := hash([]byte(body))
-	if err != nil || got["models"].(int) != 2 || got["commit_sha"] != commit || got["content_sha256"] != wantHash {
-		t.Fatalf("update=%v err=%v", got, err)
-	}
-	if len(requests) != 2 || requests[0] != liteLLMLatestCommitURL || requests[1] != url {
-		t.Fatalf("automatic update requests = %v", requests)
-	}
-	if _, err = service.UpdateLiteLLM(context.Background(), commit, client); err != nil {
-		t.Fatalf("pinned update: %v", err)
-	}
-	if len(requests) != 3 || requests[2] != url {
-		t.Fatalf("pinned update requests = %v", requests)
-	}
-	if _, err := service.UpdateLiteLLM(context.Background(), "bad", client); err == nil {
-		t.Fatal("expected short commit rejection")
-	}
-	history, err := service.PriceHistory(context.Background())
-	if err != nil || len(history) != 1 || history[0].Version != "litellm-"+commit || history[0].ContentSHA256 != wantHash {
-		t.Fatalf("history=%v err=%v", history, err)
-	}
-	status, err := service.PriceStatus(context.Background())
-	if err != nil || status["content_sha256"] != wantHash {
-		t.Fatalf("status=%v err=%v", status, err)
-	}
-}
-
-func TestUpdateLiteLLMRetriesTruncatedCommitAndCatalogResponses(t *testing.T) {
-	ctx := context.Background()
-	s, err := store.Open(ctx, filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	commit := "abcdefabcdefabcdefabcdefabcdefabcdefabcd"
-	url := liteLLMPriceURLPrefix + commit + liteLLMPriceURLSuffix
-	body := `{"gpt":{"litellm_provider":"openai","input_cost_per_token":0.000002,"output_cost_per_token":0.00001,"cache_read_input_token_cost":0.0000002}}`
-	requests := map[string]int{}
-	client := &http.Client{Transport: roundTrip(func(request *http.Request) (*http.Response, error) {
-		requests[request.URL.String()]++
-		contents := "{"
-		if requests[request.URL.String()] > 1 {
-			switch request.URL.String() {
-			case liteLLMLatestCommitURL:
-				contents = `{"sha":"` + commit + `"}`
-			case url:
-				contents = body
-			default:
-				return nil, fmt.Errorf("unexpected URL %s", request.URL)
-			}
-		}
-		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(contents)), Header: make(http.Header)}, nil
-	})}
-	result, err := New(s, "").UpdateLiteLLM(ctx, "", client)
-	if err != nil || result["commit_sha"] != commit || requests[liteLLMLatestCommitURL] != 2 || requests[url] != 2 {
-		t.Fatalf("retry result=%#v requests=%#v err=%v", result, requests, err)
-	}
-}
-
 func TestPriceHTTPClientUsesBoundedTimeout(t *testing.T) {
 	client := PriceHTTPClient()
 	if client == nil || client.Timeout != 60*time.Second {
@@ -1338,74 +1176,32 @@ func TestPriceHTTPClientUsesBoundedTimeout(t *testing.T) {
 	}
 }
 
-func TestUpdateLiteLLMReportsLatestCommitFailures(t *testing.T) {
-	tests := []struct {
-		name      string
-		transport roundTrip
-		want      string
-	}{
-		{name: "transport", transport: func(*http.Request) (*http.Response, error) { return nil, errors.New("offline") }, want: "offline"},
-		{name: "status", transport: func(*http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusForbidden, Status: "403 Forbidden", Body: io.NopCloser(strings.NewReader("denied")), Header: make(http.Header)}, nil
-		}, want: "resolve latest LiteLLM commit: 403 Forbidden"},
-		{name: "malformed", transport: func(*http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader("{")), Header: make(http.Header)}, nil
-		}, want: "resolve latest LiteLLM commit:"},
-		{name: "invalid SHA", transport: func(*http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(`{"sha":"main"}`)), Header: make(http.Header)}, nil
-		}, want: "invalid SHA"},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			s, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "state"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
-			_, err = New(s, "").UpdateLiteLLM(context.Background(), "", &http.Client{Transport: test.transport})
-			if err == nil || !strings.Contains(err.Error(), test.want) {
-				t.Fatalf("latest commit error = %v, want %q", err, test.want)
-			}
-			history, historyErr := New(s, "").PriceHistory(context.Background())
-			if historyErr != nil || len(history) != 0 {
-				t.Fatalf("history after failed update = %v, %v", history, historyErr)
-			}
-		})
+func TestUpdateModelsDevRetriesTruncatedBodyAndTransientRead(t *testing.T) {
+	ctx := context.Background()
+	service, _ := seedPriceState(t)
+	body := validModelsDevFixture(t, `{"openai":{"models":{"fixed":{"cost":{"input":2,"output":10}}}}}`)
+	attempts := 0
+	client := &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != ModelsDevURL {
+			t.Fatalf("unexpected request %s", req.URL)
+		}
+		attempts++
+		switch attempts {
+		case 1:
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"openai":{"models":`))}, nil
+		case 2:
+			return nil, io.ErrUnexpectedEOF
+		default:
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+	})}
+	result, err := service.UpdateModelsDev(ctx, "", client)
+	if err != nil || attempts != 3 || result["content_sha256"] != hash([]byte(body)) {
+		t.Fatalf("retry attempts=%d result=%+v err=%v", attempts, result, err)
 	}
 }
 
-func TestUpdateLiteLLMReportsPinnedCatalogFailures(t *testing.T) {
-	commit := "abcdefabcdefabcdefabcdefabcdefabcdefabcd"
-	tests := []struct {
-		name      string
-		transport roundTrip
-		want      string
-	}{
-		{name: "transport", transport: func(*http.Request) (*http.Response, error) { return nil, errors.New("offline") }, want: "offline"},
-		{name: "status", transport: func(*http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusBadGateway, Status: "502 Bad Gateway", Body: io.NopCloser(strings.NewReader("unavailable")), Header: make(http.Header)}, nil
-		}, want: "price update: 502 Bad Gateway"},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			s, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "state"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
-			_, err = New(s, "").UpdateLiteLLM(context.Background(), commit, &http.Client{Transport: test.transport})
-			if err == nil || !strings.Contains(err.Error(), test.want) {
-				t.Fatalf("pinned catalog error = %v, want %q", err, test.want)
-			}
-			history, historyErr := New(s, "").PriceHistory(context.Background())
-			if historyErr != nil || len(history) != 0 {
-				t.Fatalf("history after failed update = %v, %v", history, historyErr)
-			}
-		})
-	}
-}
-
-func TestUpdateLiteLLMRetryPolicyAndFailureStateBoundaries(t *testing.T) {
+func TestUpdateModelsDevRetryPolicyAndFailureStateBoundaries(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		status   int
@@ -1422,7 +1218,7 @@ func TestUpdateLiteLLMRetryPolicyAndFailureStateBoundaries(t *testing.T) {
 			service, before := seedPriceState(t)
 
 			requests := 0
-			_, err := service.UpdateLiteLLM(ctx, strings.Repeat("b", 40), &http.Client{Transport: roundTrip(func(request *http.Request) (*http.Response, error) {
+			_, err := service.UpdateModelsDev(ctx, "", &http.Client{Transport: roundTrip(func(request *http.Request) (*http.Response, error) {
 				requests++
 				return &http.Response{StatusCode: test.status, Status: test.response, Body: io.NopCloser(strings.NewReader("unavailable")), Header: make(http.Header)}, nil
 			})})
@@ -1451,11 +1247,11 @@ func TestRetryablePriceStatusCoversAllHTTPFailureStatuses(t *testing.T) {
 	}
 }
 
-func TestUpdateLiteLLMRejectsOversizedCatalogWithoutRetry(t *testing.T) {
+func TestUpdateModelsDevRejectsOversizedCatalogWithoutRetry(t *testing.T) {
 	ctx := context.Background()
 	service, before := seedPriceState(t)
 	requests := 0
-	_, err := service.UpdateLiteLLM(ctx, strings.Repeat("b", 40), &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+	_, err := service.UpdateModelsDev(ctx, "", &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
 		requests++
 		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(&repeatedByteReader{remaining: priceCatalogMaxBytes + 1}), Header: make(http.Header)}, nil
 	})})
@@ -1468,7 +1264,7 @@ func TestUpdateLiteLLMRejectsOversizedCatalogWithoutRetry(t *testing.T) {
 	requirePriceState(t, service, before)
 }
 
-func TestUpdateLiteLLMOversizedNonOKResponseKeepsStatusRetryability(t *testing.T) {
+func TestUpdateModelsDevOversizedNonOKResponseKeepsStatusRetryability(t *testing.T) {
 	tests := []struct {
 		name     string
 		status   int
@@ -1492,7 +1288,7 @@ func TestUpdateLiteLLMOversizedNonOKResponseKeepsStatusRetryability(t *testing.T
 		t.Run(test.name, func(t *testing.T) {
 			service, before := seedPriceState(t)
 			requests := 0
-			_, err := service.UpdateLiteLLM(context.Background(), strings.Repeat("b", 40), &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+			_, err := service.UpdateModelsDev(context.Background(), "", &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
 				requests++
 				return &http.Response{
 					StatusCode: test.status,
@@ -1512,14 +1308,14 @@ func TestUpdateLiteLLMOversizedNonOKResponseKeepsStatusRetryability(t *testing.T
 	}
 }
 
-func TestUpdateLiteLLMCancellationStopsRetry(t *testing.T) {
+func TestUpdateModelsDevCancellationStopsRetry(t *testing.T) {
 	service, before := seedPriceState(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	requests := 0
 	result := make(chan error, 1)
 	go func() {
-		_, err := service.UpdateLiteLLM(ctx, strings.Repeat("b", 40), &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+		_, err := service.UpdateModelsDev(ctx, "", &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
 			requests++
 			cancel()
 			return &http.Response{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable", Body: io.NopCloser(strings.NewReader("unavailable")), Header: make(http.Header)}, nil
@@ -1543,16 +1339,16 @@ func TestUpdateLiteLLMCancellationStopsRetry(t *testing.T) {
 	requirePriceState(t, service, before)
 }
 
-func TestUpdateLiteLLMDoesNotRetryValidCatalogWithoutDirectProviders(t *testing.T) {
+func TestUpdateModelsDevDoesNotRetryValidCatalogWithoutDirectProviders(t *testing.T) {
 	ctx := context.Background()
 	service, before := seedPriceState(t)
 	requests := 0
 	body := `{"bedrock-model":{"litellm_provider":"bedrock","input_cost_per_token":0.000002,"output_cost_per_token":0.00001}}`
-	_, err := service.UpdateLiteLLM(ctx, strings.Repeat("b", 40), &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+	_, err := service.UpdateModelsDev(ctx, "", &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
 		requests++
 		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 	})})
-	if err == nil || !strings.Contains(err.Error(), "no validated direct-provider records") {
+	if err == nil || !strings.Contains(err.Error(), "insufficient first-party coverage") {
 		t.Fatalf("catalog without direct providers error = %v", err)
 	}
 	requirePriceState(t, service, before)
@@ -1561,11 +1357,11 @@ func TestUpdateLiteLLMDoesNotRetryValidCatalogWithoutDirectProviders(t *testing.
 	}
 }
 
-func TestUpdateLiteLLMDoesNotRetryCompleteMalformedCatalog(t *testing.T) {
+func TestUpdateModelsDevDoesNotRetryCompleteMalformedCatalog(t *testing.T) {
 	ctx := context.Background()
 	service, before := seedPriceState(t)
 	requests := 0
-	_, err := service.UpdateLiteLLM(ctx, strings.Repeat("b", 40), &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+	_, err := service.UpdateModelsDev(ctx, "", &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
 		requests++
 		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader("}")), Header: make(http.Header)}, nil
 	})})
@@ -1689,10 +1485,10 @@ func TestPriceReadPathsKeepQueryCountConstantForLargeFixture(t *testing.T) {
 	if err != nil || invalidProvenance != 0 || unpricedModels != 0 {
 		t.Fatalf("PriceDiagnostics = invalid:%d unpriced:%d err:%v", invalidProvenance, unpricedModels, err)
 	}
-	// The sixth query bulk-loads session routes once; the budget stays
-	// independent of event and session counts.
-	if got := queries.Load(); got != 6 {
-		t.Fatalf("PriceDiagnostics SQL queries for 1003 events = %d, want 6", got)
+	// Diagnostics uses the report's bounded snapshot, including its rule
+	// set and revision, plus one catalog provenance query.
+	if got := queries.Load(); got != 9 {
+		t.Fatalf("PriceDiagnostics SQL queries for 1003 events = %d, want 9 snapshot queries", got)
 	}
 
 	queries.Store(0)
@@ -2926,7 +2722,7 @@ func TestExactRunUsesByteRangeAndExternalOverlapDowngrades(t *testing.T) {
 	}
 }
 
-func TestOfficialOverridesRetainCatalogComponentsAndProvenance(t *testing.T) {
+func TestOfficialOverridesRetainOtherSnapshotComponents(t *testing.T) {
 	ctx := context.Background()
 	s, err := store.Open(ctx, filepath.Join(t.TempDir(), "state"))
 	if err != nil {
@@ -2982,9 +2778,9 @@ func seedPriceState(t *testing.T) (*Service, priceStateSnapshot) {
 		}
 	})
 	service := New(database, "")
-	service.Now = func() time.Time { return time.Date(2026, 7, 23, 0, 0, 0, 0, time.UTC) }
-	body := `{"gpt-existing":{"litellm_provider":"openai","input_cost_per_token":0.000002,"output_cost_per_token":0.00001,"cache_read_input_token_cost":0.0000002}}`
-	if _, err = service.UpdateLiteLLM(ctx, strings.Repeat("a", 40), &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+	service.Now = func() time.Time { return time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC) }
+	body := validModelsDevFixture(t, `{"openai":{"models":{"gpt-existing":{"cost":{"input":2,"output":10,"cache_read":0.2}}}}}`)
+	if _, err = service.UpdateModelsDev(ctx, "", &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 	})}); err != nil {
 		t.Fatalf("seed price state: %v", err)
@@ -3903,8 +3699,9 @@ INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,inp
 		t.Fatalf("historical fallback coverage = %#v", summary.Counts)
 	}
 	prices, err := service.PriceList(ctx, "openai", "gpt-hybrid")
-	if err != nil || len(prices) != 1 || prices[0].Prices["input"] != "9" || prices[0].Prices["output"] != "10" {
-		t.Fatalf("current merged prices = %#v, %v", prices, err)
+	if err != nil || len(prices) != 1 || prices[0].Prices["input"] != "2" || prices[0].Provenance["input"].SourceKind != "bundled" ||
+		prices[0].Prices["output"] != "10" || prices[0].Provenance["output"].SourceKind != "litellm" {
+		t.Fatalf("legacy bundled and LiteLLM fallback prices = %#v, %v", prices, err)
 	}
 }
 
@@ -3913,11 +3710,9 @@ func TestPriceStatusUsesOnlyCatalogsEffectiveAtCurrentTime(t *testing.T) {
 	for _, test := range []struct {
 		name          string
 		includeActive bool
-		wantAvailable bool
-		wantVersion   string
 	}{
-		{name: "future only", wantAvailable: false},
-		{name: "active and future", includeActive: true, wantAvailable: true, wantVersion: "active"},
+		{name: "future only"},
+		{name: "active and future", includeActive: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			database, err := store.Open(ctx, filepath.Join(t.TempDir(), "state"))
@@ -3945,17 +3740,20 @@ INSERT INTO model_prices(catalog_version,model,provider,effective_from,prices_js
 			if err != nil {
 				t.Fatal(err)
 			}
-			if available, _ := status["available"].(bool); available != test.wantAvailable {
-				t.Fatalf("available = %t, status=%#v", available, status)
+			compiled, err := bundledModelsDev()
+			if err != nil {
+				t.Fatal(err)
 			}
-			if test.wantAvailable {
-				if status["version"] != test.wantVersion || status["models"] != 1 || status["components"] != 3 {
-					t.Fatalf("current price status = %#v", status)
-				}
-				catalogs, ok := status["catalogs"].([]PriceCatalog)
-				if !ok || len(catalogs) != 1 || catalogs[0].Version != test.wantVersion {
-					t.Fatalf("active catalogs = %#v", status["catalogs"])
-				}
+			wantCount := 1
+			if test.includeActive {
+				wantCount++
+			}
+			catalogs, ok := status["catalogs"].([]PriceCatalog)
+			if !ok || len(catalogs) != wantCount || status["version"] != compiled.Version || status["available"] != true {
+				t.Fatalf("current compiled catalog and filtered history = %#v", status)
+			}
+			if slices.ContainsFunc(catalogs, func(c PriceCatalog) bool { return c.Version == "future" }) {
+				t.Fatalf("future catalog was listed: %#v", status)
 			}
 		})
 	}
@@ -3995,10 +3793,10 @@ INSERT INTO model_prices(catalog_version,model,provider,effective_from,prices_js
 		t.Fatalf("PriceStatus clock calls = %d, want 1", calls)
 	}
 	catalogs, ok := status["catalogs"].([]PriceCatalog)
-	if !ok || len(catalogs) != 1 || catalogs[0].Version != "active" {
+	if !ok || len(catalogs) != 2 || catalogs[0].Version != "active" || catalogs[1].SourceKind != bundledModelsDevKind {
 		t.Fatalf("PriceStatus catalogs = %#v", status["catalogs"])
 	}
-	if status["version"] != "active" || status["models"] != 1 || status["components"] != 3 {
+	if status["version"] != catalogs[1].Version {
 		t.Fatalf("PriceStatus mixed effective instants = %#v", status)
 	}
 }
@@ -4176,7 +3974,7 @@ INSERT INTO usage_tool_calls(activity_key,client,session_id,model,tool_name,star
 	if clients["claude"].LogicalInputTokens != 100 || clients["claude"].CacheHitRate == nil || *clients["claude"].CacheHitRate != "60.00" || clients["claude"].CacheWriteTokens != 20 {
 		t.Fatalf("Claude cache analysis = %#v", clients["claude"])
 	}
-	if len(report.UnpricedModels) != 1 || report.UnpricedModels[0].Client != "codex" || report.UnpricedModels[0].Model != "zzz-unknown" || !reflect.DeepEqual(report.UnpricedModels[0].Components, []string{"unknown_model"}) {
+	if len(report.UnpricedModels) != 1 || report.UnpricedModels[0].Client != "codex" || report.UnpricedModels[0].Model != "zzz-unknown" || !reflect.DeepEqual(report.UnpricedModels[0].Components, []string{reasonModel}) {
 		t.Fatalf("unpriced models = %#v", report.UnpricedModels)
 	}
 	if report.Totals.ProviderCost != nil || report.Totals.KnownProviderCost != "0.000000000" {
