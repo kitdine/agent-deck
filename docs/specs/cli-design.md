@@ -1,7 +1,7 @@
 ---
 status: active
-version: 41
-updated: 2026-11-30
+version: 42
+updated: 2026-12-01
 created: 2026-07-14
 ---
 
@@ -2654,9 +2654,48 @@ source unavailable.
   gates allow, the local file once; it merges stored windows only for a confirmed
   same account, runs no client command, and writes nothing. No reset-allowance line is
   printed when neither the remaining nor the total count is known.
-- **Samples and valuation.** A Claude sample runs `/usage` and reads the file again.
-  A valid cache that has advanced and has usable windows gives a structured endpoint
-  at its own observation time, otherwise the text gives the endpoint. The ordinary cache is updated only for a
+- **Session measurement.** `quota sample start|finish|cancel --client <codex|claude>
+  --session <id>` measures one known usage session against that client's windows.
+  An unknown session is `session_not_found` at exit 1; invalid input is exit 2. A
+  start or finish that takes a reading probes under the quota refresh lock and
+  requires enabled reading and the official provider. Each client keeps one active
+  and one latest completed measurement in `quota_session_samples` (core schema 38).
+  If the selected session has an active measurement, `start` can return it without
+  probing. If it has no active measurement of its own, `finish` can return its
+  retained completed measurement without probing, even while another session is
+  active. Both paths reject replay and clear the client's measurements if the gate
+  detects an authentication failure or a route change. `cancel` removes only the
+  same session's active measurement and otherwise succeeds without a change. An
+  action that needs a reading while another session is being measured is
+  `measurement_conflict`. Other refusals are `measurement_missing`, `unsettled`,
+  `probe_disabled`, `not_official` and `probe_failed`, at exit 1. `unsettled` and
+  ordinary probe failures keep a still valid active measurement. An authentication
+  failure, a confirmed account change or a confirmed non-official route removes the
+  client's measurements, completed ones included; an account change seen by a finish
+  is reported as `measurement_missing`. Deleting the session removes its
+  measurements. Portable backups carry no measurement rows.
+- **Valuation.** `session show --tokens` and the interactive Tokens page read stored
+  measurements without probing or writing. JSON carries them in
+  `data.usage.quota_valuation`: `version` 1, `status` (`missing`, `active` or
+  `complete`), optional `started_at` and `finished_at`, `coverage` (`full`, `portion`
+  or `unknown`) and `windows`. Windows are evaluated independently. `before` and
+  `after` each appear when that endpoint has a usable reading; `observed_delta_pp`
+  appears only when the two readings are comparable. `estimate` carries `currency`
+  and `basis_amount`, the complete API-equivalent cost of the selected session's
+  attributable calls in that window's pool between the endpoints, and divides it by
+  the observed share: `lower` and `upper` when both readings have a known precision
+  and the smallest possible share is above zero, otherwise one `amount` when a
+  precision is unknown. An estimate is always conditional on the listed
+  `assumptions`. A window without an estimate gives one `reason`:
+  `measurement_missing`, `measurement_in_progress`, `window_missing`,
+  `window_unverified`, `pool_unresolved`, `account_changed`, `reset_detected`,
+  `other_local_usage`, `unsettled`, `mixed_billing`, `pricing_incomplete`,
+  `currency_mismatch`, `no_reliable_delta` or `saturated`. A measurement stores
+  neither its estimate nor its basis amount, and account digests are never output.
+- **Claude samples.** A Claude probe runs `/usage` and reads the file again unless the
+  run failed for a reason other than unreadable text. A valid cache that has advanced
+  and has usable windows gives a structured endpoint at its own observation time,
+  otherwise readable text gives the endpoint, and without either the probe fails. The ordinary cache is updated only for a
   structured endpoint of the baseline account, or for a text endpoint with that
   account confirmed before and after the run; when the account cannot be compared,
   or differs from the baseline, only the endpoint is stored. A text endpoint follows
@@ -2664,8 +2703,11 @@ source unavailable.
   post-probe file read supplies a local account object. Two
   different non-empty account digests mean an account change, mixed endpoint sources
   are `window_unverified`, and a missing digest is account-unverified. Structured
-  endpoints bound the valued interval by their observation times; calls that cannot
-  be ordered against an endpoint are excluded and the coverage is labelled partial.
+  endpoints bound the valued interval by their observation times, and calls that
+  cannot be ordered against an endpoint are excluded. Coverage is
+  `unknown` if the endpoints cannot be ordered, the selected session has no calls or
+  any of its calls lacks a timestamp. Otherwise, coverage is `portion` if any of its
+  calls falls outside the ordered interval and `full` if all fall inside.
   A model window may show its observed change but has no valuation
   (`pool_unresolved`).
 
@@ -3580,6 +3622,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 42 | 2026-12-01 | Adds the session measurement and valuation contract delivered by subscription-quota-conversion (core schema 38), which the CLI manual already described and this document had omitted. No behavior change. |
 | 41 | 2026-11-30 | Menu-bar panel for v0.8.0: three amount forms, one hover explanation, the content of the five pages, reset credits beside the panel, a session detail that replaces only the recent list, a notice strip limited to what needs the user, and the presentation of older helpers. |
 | 40 | 2026-11-30 | Sets models.dev as the current catalog, with LiteLLM fallback, dated rules, and explicit component overrides. Price imports atomically activate the selected immutable snapshot. Price estimates use per-request context and confirmed route multipliers. Missing cache-write TTL uses five-minute pricing. `pricing.cost` and the affected model names carry the completeness contract to CLI and desktop wire v1. Parser 10 enriches Codex facts as sources change. Core schema is 39. |
 | 39 | 2026-11-30 | Classifies claude-mem observer, local-command-only Claude and Codex guardian-review sessions as Auxiliary through built-in rules without configuration; claude-mem mapping becomes a neutral optional source. Adds content-free session record facts with bounded completion of earlier index rows, keeps session starts from untimed records, bounds telemetry status and stored records without usage, and keeps running scans and other registered builds out of the notice strip. `launchservices_unknown` becomes an `ok` check, and the health notice counts the rows Health shows as not passed. Sessions are grouped into projects by one function that joins worktrees and repository subdirectories to their repository, and no session is left without a project; `session list`, `session show`, and the desktop scope view add local titles, `project_label`, `projects[]`, and `projects_more`. Portable backups drop titles. Period aggregates use only the portion of each selected session inside the calendar window, and individual spans remain complete. |

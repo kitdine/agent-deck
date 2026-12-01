@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-08-25
-updated: 2026-11-07
+updated: 2026-12-01
 ---
 
 <a id="agentdeck-roadmap-and-backlog"></a>
@@ -63,24 +63,42 @@ directional candidates rather than a required release order.
 
 ## Roadmap
 
-The v0.6.0 selection above records the published scope. The operator requested
-the single v0.6.5 defect-repair iteration on 2026-09-30. Scope remains bounded
-to compatible repairs; any proposed new product contract requires explicit
-disposition against Version Number Semantics. Later rows retain the 2026-08-13
-planning references for traceability; their version numbers and ordering are
-provisional and can be reconsidered. Each feature needs a bounded topic before
-development starts.
+On 2026-11-18 the operator selected pricing for the next feature release and
+retired the earlier bundles for v0.8.0, v0.9.0 and v1.0.0. To shorten the
+release cycle, v0.8.0 had one new user-facing feature built on the existing
+pricing system; local Claude quota sampling joined it on 2026-11-26. Linux, client adapters, observability and multi-device work
+return to the unversioned Beads backlog. Structured session search has low
+priority because claude-mem already covers the operator's retrieval needs.
 
 | Version | Theme | Scope |
 | --- | --- | --- |
 | `v0.6.0` | Trusted usage and subscription visibility | The five feature areas selected above; subscription quota includes Codex reset-count information. |
 | `v0.6.5` | Concentrated defect repair | Nineteen unique Bugs, prioritised P1/P2/P3; one issue/PR per repair, local independent and GitHub Codex review, then one aggregate release. Feature candidates remain separate. |
-| `v0.7.0` | Reliable local scanning, work analysis and state ownership | Current selection belongs to the version contract. The 2026-11-15 decision withdraws pricing redesign and OpenCode product support from this version; both remain future work without a replacement version. |
-| `v0.8.0` | Boundary consolidation and Linux | Versioned client adapter contract, Linux machine identity, de-darwin PTY tests, Linux CI matrix and release artifacts. |
-| `v0.9.0` | Observability completion | Extension enabled state, cross-client duplication and drift, source authenticity, structured session search filters, wrapper health probing, richer desktop session window. |
-| `v1.0.0` | Multi-device and trust | Device dimension, backup merge import, read-only aggregation views, CLI archive signing and notarization. |
+| `v0.7.0` | Reliable local scanning, work analysis and state ownership | Shipped with five members. Pricing and OpenCode product support were removed from this release on 2026-11-15. |
+| `v0.7.5` | Concentrated defect repair | Published on 2026-11-28 under its own version contract. |
+| `v0.8.0` | API pricing, subscription quota conversion and local Claude quota | Planning carrier `ad-v080`. Rework existing API pricing and use it to estimate how much a subscription quota window represents from one session's observed use. On 2026-11-26 the operator added local-first Claude quota sampling (`ad-claude-local-quota`). Ended on 2026-12-01 at `v0.8.0-rc.2` without a stable release; its content is on `main` for a later version. |
 
-Direction decisions that shape this roadmap:
+### v0.8.0 pricing direction
+
+Existing pricing work (`ad-cost-transparency`) values recorded usage at the
+API rates effective when the request ran. It must account for two-tier pricing,
+Codex subscription billing modes, changes to the model behind
+`auto-code-review`, and documented free usage. A zero rate requires evidence.
+The pricing basis must remain identifiable when a request was included in a
+subscription or its underlying model cannot be resolved. The operator retired
+the earlier credit-conversion proposal and reopened the choice of price source.
+
+The feature built on it (`ad-subscription-quota-conversion`) connects a session's
+API-equivalent cost to the percentage points it consumed in a particular
+subscription window. Dividing that cost by the attributable fraction consumed
+estimates the full window's API-equivalent value for the observed usage mix.
+Each account and quota window is evaluated separately. Resets, concurrent
+usage and rounded readings can limit attribution or prevent an estimate.
+
+### Historical planning assumptions
+
+The following assumptions informed the retired release bundles. Current
+product behavior is defined in the [CLI design](specs/cli-design.md).
 
 - Client breadth stays at Codex and Claude. An explicit versioned client adapter
   contract is extracted so a later out-of-process plugin model can add clients
@@ -159,10 +177,10 @@ remain their recorded exceptions, not new unfinished implementation tasks.
 | `ad-antigravity-support` | Planning intake only; no full provider/session/usage/extension/backup integration. `e84ce1f` delivered workflow actor attribution, not Antigravity product support. | Deferred; the old in-tree third-client direction conflicts with current client breadth. Re-scope through the external adapter direction in v0.8.0 before design; do not call it implemented. |
 | `ad-auxiliary-session-classification` | New planning carrier split from the combined session Bug. No approved default filtering, counting, accounting or UX contract exists. | Deferred, unversioned; retain auxiliary usage and source logs. The existing metadata Bug owns only canonical ID/cwd/fallback/index repair. |
 
-Future version plans remain: `ad-v080`/`ad-v080-plan`,
-`ad-v090`/`ad-v090-plan`, and `ad-v100`/`ad-v100-plan`. Keep their existing
-design prerequisites; the operator's immediate v0.6.5 choice does not start
-these features or renumber the future directions.
+At the time of v0.6.5 planning, the future version carriers were
+`ad-v080`/`ad-v080-plan`, `ad-v090`/`ad-v090-plan` and
+`ad-v100`/`ad-v100-plan`. The [2026-11-18 decision](#roadmap) supersedes
+those schedules.
 
 ### Unique Bug inventory and applied priority
 
@@ -305,11 +323,10 @@ the filter must restore the complete underlying collection.
 
 ### Price-system redesign: minimum intake, not a frozen scope
 
-The operator clarified on 2026-10-08 that `ad-cost-transparency` itself may be
-incomplete and the entire topic needs careful redesign later. Its prior title,
-description and acceptance are historical inputs, not a ceiling on this version.
-Credits are now expressly included, superseding the old tracker exclusion.
-The user's minimum requested content is:
+On 2026-10-08 the operator requested a fresh design for `ad-cost-transparency`.
+That proposal included credits and named models.dev as the intended source.
+The [v0.8.0 pricing decision](#v080-pricing-direction) supersedes that scope.
+The October intake is retained below for provenance.
 
 1. **Rebuild pricing around models.dev.** The reported motivation is GPT
    multi-tier billing missing from the current LiteLLM representation. Validate
@@ -416,11 +433,10 @@ topic. That topic corrects the current contract that reserves `exact` for
 `estimated`; a determinable event classified as `inferred` is not publishable.
 There is no later attribution item to reconcile from this checklist.
 
-Pricing catalogs and tiers remain independent investigations within the
-cost-transparency candidate proposed for v0.7.0.
-Credits are part of the new minimum intake; Context Efficiency is undecided.
-Subscription discovery
-is selected into v0.6.0 with quota, reset information and reminders.
+The following checklist records the historical pricing, credits and Context
+Efficiency proposals. The [v0.8.0 pricing decision](#v080-pricing-direction)
+owns the current direction. Subscription discovery, quota, reset information
+and reminders shipped in v0.6.0.
 
 - [ ] Model the two public-API price tiers for the GPT-5.6 family around the
   `272K` context boundary. Determine the tier for each request from the concrete

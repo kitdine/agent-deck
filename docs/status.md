@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-08-25
-updated: 2026-11-16
+updated: 2026-12-01
 ---
 
 # AgentDeck Project Status
@@ -13,6 +13,23 @@ membership is decided by the applicable `vX-Y-Z-contract` topic; the Version
 column below is its current execution-status projection. Later version direction
 is recorded in `roadmap.md`.
 ## Current State
+
+`v0.8.0` ended on 2026-12-01 at `v0.8.0-rc.2` by operator decision: no stable
+release and no further repair in that version. Its members are integrated into
+`main`; a later version ships them.
+
+| Member | Main delivery | Open closure items |
+| --- | --- | --- |
+| `cost-transparency` | PRs #91, #97 and #100 | None in the topic matrix |
+| `subscription-quota-conversion` | PR #91 | None in the topic matrix |
+| `claude-local-quota` | PR #92 | Operator gates G1–G7 and native WidgetKit acceptance not performed: Beads `ad-claude-quota-real-acceptance` |
+
+Defect repairs delivered with it: PRs #93, #94, #95, #96 and #98. Defects found in
+`v0.8.0-rc.2` are deferred in Beads as `ad-bug-reset-flyout-zero-height` and
+`ad-bug-scan-intermittent-busy`. The archived
+[version contract](archive/topics/v0-8-0-contract/tasks.md) records the assembly.
+
+### v0.7.0 integration
 
 The five selected v0.7.0 members are integrated into main. The
 [version contract](topics/v0-7-0-contract/tasks.md) owns the selection and final
@@ -33,9 +50,8 @@ fixture state-root binding (3a1a9d5). Their main delivery will accompany the
 final contract PR. Aggregate acceptance review has passed with its recorded
 coverage limits. The four integrated feature topics are retained in the
 [archive](archive/README.md); the version contract remains active through its
-closure and delivery boundary. The published stable
-release remains v0.6.5 while v0.7.0 proceeds
-through contract closure, exact-SHA preflight and publication.
+closure and delivery boundary. This section was written before the v0.7.0
+publication on 2026-11-17.
 
 Acceptance retains the explicit A5 real dual-App waiver, documented Homebrew
 cask lifecycle limits, inferred TUI purpose and pending unresolved session-only
@@ -49,6 +65,21 @@ the owning review records and the
 [previous status revision](https://github.com/kitdine/agent-deck/blob/b53f26b6f626ea9d587ae11822ee24ade89248ab/docs/status.md).
 
 ### Release
+
+- **Latest stable:** [`v0.7.5`](https://github.com/kitdine/agent-deck/releases/tag/v0.7.5),
+  commit `2408fc96f0fc575f3cb849f6842abbd2badf2ce8`, published 2026-11-28, App/Widget
+  build `25`. [Preflight 46110644053](https://github.com/kitdine/agent-deck/actions/runs/46110644053)
+  and [Release run 46115545421](https://github.com/kitdine/agent-deck/actions/runs/46115545421).
+  `v0.7.0` was published 2026-11-17 from `4ac56db32e13c4e925b648c620ba76fc588a7781`.
+- **Latest prerelease, installed locally:** [`v0.8.0-rc.2`](https://github.com/kitdine/agent-deck/releases/tag/v0.8.0-rc.2),
+  commit `ba4252879b1c00f00cc36d21367e5919cfb10da2`, published 2026-12-01, App/Widget
+  build `27`. [Preflight 46652088804](https://github.com/kitdine/agent-deck/actions/runs/46652088804)
+  and [Release run 46674961789](https://github.com/kitdine/agent-deck/actions/runs/46674961789).
+  Its CEv1 release unit passed 4/4. `v0.8.0-rc.1` came from
+  `fce1f5205551ff64ba13e67cc4f7985496720ca3`.
+
+The entries below are the earlier release records as written at the time; their
+"latest" wording is historical.
 
 - **Latest stable — published and normally installed; Release gate VERIFIED 8/8:**
   [`v0.6.5`](https://github.com/kitdine/agent-deck/releases/tag/v0.6.5),

@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-11-29
+retired: 2026-11-30
 ---
 
 # 缺陷：共享扫描在大的普通会话与压缩会话并存时卡死
@@ -81,3 +82,29 @@ Beads：`ad-bug-scan-budget-deadlock`。v0.8.0-rc.1 预检前的隔离真实状�
 - SCAN-R2-F1（P3）：迁移测试只核对索引的前三列，会接受同名的部分索引。已改为比对完整定义，部分索引变异被击杀。由 PR 上的 GitHub Codex 评审确认。
 
 完成门禁：NOT_VERIFIED
+
+## Review — Round 3 — 2026-11-30
+
+### 📋 PR #95 的终轮复评
+
+📊 总分 9.5/10
+
+✅ Verdict: PASS
+
+- **Reviewer**：GitHub Codex（`chatgpt-codex-connector`），在 PR #95 上评审。
+- **Reviewed state**：`f89bd7da6b9d7db2a65d30d88d6d5984478c3152`，没有发现主要问题。
+- **Method**：对 PR 差异的静态评审，不执行测试。
+
+#### 🔴 必须修复
+
+无。SCAN-R2-F1 在该提交中关闭。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+PR 的 9 项 CI 检查在该提交上全部通过。合并提交 `878a62b2c0a2755e4d1103d97afd38a5955c3997`，tree `3c23000f744ec9adff8ca0a2e2290e07667a6583`，等于 `f89bd7da` 的 tree。
+
+完成门禁：VERIFIED（`fix:scan-budget-deadlock`，3/3）
