@@ -657,11 +657,20 @@ func (s *Store) ReplaceOriginDerivation(ctx context.Context, d OriginDerivation)
 // Binding-limited rows are excluded: without a complete birth there is nothing
 // that could confirm them, so only an explicit set can bind them again.
 func (s *Store) UnmatchedOriginOverrides(ctx context.Context) ([]OriginOverride, error) {
+	return s.originOverridesForBinding(ctx, "unmatched", true)
+}
+
+// MatchedOriginOverrides lists active overrides and their user revisions.
+func (s *Store) MatchedOriginOverrides(ctx context.Context) ([]OriginOverride, error) {
+	return s.originOverridesForBinding(ctx, "matched", false)
+}
+
+func (s *Store) originOverridesForBinding(ctx context.Context, state string, stableOnly bool) ([]OriginOverride, error) {
 	absent, err := s.originStorageAbsent(ctx)
 	if err != nil || absent {
 		return nil, err
 	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT client,session_id,value,binding_digest,binding_limited,binding_state,revision,updated_at FROM origin_overrides WHERE binding_state='unmatched' AND binding_limited=0 AND value IS NOT NULL ORDER BY client,session_id`)
+	rows, err := s.DB.QueryContext(ctx, `SELECT client,session_id,value,binding_digest,binding_limited,binding_state,revision,updated_at FROM origin_overrides WHERE binding_state=? AND value IS NOT NULL AND (?=0 OR binding_limited=0) ORDER BY client,session_id`, state, stableOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -731,7 +740,40 @@ func (s *Store) ActivateOriginOverrides(ctx context.Context, items []OriginActiv
 	return applied, s.secureFiles()
 }
 
-// SessionOrigins reads stored classifications for candidate keys, 200 per batch.
+// OriginRebinding moves one active override to the binding of a corrected
+// stable birth, if it still holds the binding From.
+type OriginRebinding struct {
+	Client    string
+	SessionID string
+	From      string
+	To        OriginBinding
+	Revision  int64
+}
+
+// RebindOriginOverrides keeps active overrides applied when the birth of their
+// session is corrected. Like activation it leaves the revision and update time
+// to the user's last write.
+func (s *Store) RebindOriginOverrides(ctx context.Context, items []OriginRebinding) error {
+	if s.readOnly {
+		return ErrDerivedSnapshotGenerationReadOnly
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, item := range items {
+		if _, err := tx.ExecContext(ctx, `UPDATE origin_overrides SET binding_digest=?,binding_limited=? WHERE client=? AND session_id=? AND binding_state='matched' AND binding_digest=? AND revision=?`,
+			item.To.Digest, boolInt(item.To.Limited), item.Client, item.SessionID, item.From, item.Revision); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Store) SessionOrigins(ctx context.Context, client string, sessionIDs []string) (map[string]SessionOrigin, error) {
 	out := map[string]SessionOrigin{}
 	absent, err := s.originStorageAbsent(ctx)

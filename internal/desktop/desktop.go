@@ -2,11 +2,11 @@
 package desktop
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
-	pathpkg "path"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +16,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/provider"
 	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/session"
+	"github.com/kitdine/agent-deck/internal/sessionorigin"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/usage"
 )
@@ -668,17 +669,22 @@ func (s Service) loadSessions(ctx context.Context, limit int, now time.Time, res
 		result.warn("sessions_unavailable")
 		return
 	}
-	snapshot := sessionsSnapshot(values, limit, now, s.location())
+	snapshot := sessionsSnapshot(s.Home, sessionorigin.ObserverDataDir(s.StateRoot), values, limit, now, s.location())
 	snapshot.WorkSignals = result.Snapshot.Sessions.WorkSignals
 	result.Snapshot.Sessions = snapshot
 }
 
-func sessionsSnapshot(values []session.Metadata, limit int, now time.Time, location *time.Location) SessionsSnapshot {
+func sessionsSnapshot(home, observerDir string, values []session.Metadata, limit int, now time.Time, location *time.Location) SessionsSnapshot {
+	whole := make([]*session.Metadata, 0, len(values))
+	for i := range values {
+		whole = append(whole, &values[i])
+	}
+	session.ResolveProjects(home, observerDir, whole)
 	items := make([]RecentSession, 0, min(limit, len(values)))
 	for _, value := range values[:min(limit, len(values))] {
 		items = append(items, RecentSession{
 			Client: value.Client, SessionID: value.SessionID,
-			Project: projectLabel(value.Project), Model: value.Model,
+			Project: value.ProjectLabel, Model: value.Model,
 			FirstAt: value.FirstAt, LastAt: value.LastAt,
 		})
 	}
@@ -824,7 +830,7 @@ func sessionsPeriods(values []session.Metadata, now time.Time, location *time.Lo
 	items := make([]SessionsPeriodItem, 0, len(periods)*3)
 	for _, period := range periods {
 		for _, client := range []string{"all", "codex", "claude"} {
-			items = append(items, sessionsPeriodItem(values, period.name, period.start, period.end, client, location))
+			items = append(items, sessionsPeriodItem(values, period.name, period.start, period.end, client))
 		}
 	}
 	return SessionsPeriods{Available: true, Items: items}
@@ -835,68 +841,57 @@ func sessionsPeriods(values []session.Metadata, now time.Time, location *time.Lo
 // counts in today, 7d and 30d alike, inflating every figure the panel states.
 // Both bounds come from calendar arithmetic on a local start-of-day, so a period
 // still spans the intended number of days across a DST transition.
-func sessionsPeriodItem(values []session.Metadata, period string, start, end time.Time, client string, location *time.Location) SessionsPeriodItem {
+func sessionsPeriodItem(values []session.Metadata, period string, start, end time.Time, client string) SessionsPeriodItem {
 	durations := make([]int64, 0, len(values))
-	projects := map[string]struct{}{}
 	type projectAccumulator struct {
+		identity string
 		label    string
 		sessions int
 		duration int64
 	}
 	projectTotals := map[string]*projectAccumulator{}
 	var total int64
+	var selected int
 	for _, value := range values {
 		if client != "all" && value.Client != client {
 			continue
 		}
 		last, err := time.Parse(time.RFC3339Nano, value.LastAt)
-		if err != nil {
+		if err != nil || last.Before(start) || !last.Before(end) {
 			continue
 		}
-		local := last.In(location)
-		if local.Before(start) || !local.Before(end) {
-			continue
-		}
-		first, firstErr := time.Parse(time.RFC3339Nano, value.FirstAt)
-		duration := int64(0)
-		if firstErr == nil && last.After(first) {
-			duration = int64(last.Sub(first) / time.Second)
-		}
-		durations = append(durations, duration)
-		total += duration
-		// Ordinary checkouts keep their normalized full identity. ChatGPT Work
-		// conversation directories are ephemeral one-conversation workspaces,
-		// so their stable product identity is the shared ChatGPT Work bucket.
-		identity, label := sessionProjectGroup(value.Project)
-		if identity != "" {
-			projects[identity] = struct{}{}
-		}
-		if identity == "" {
-			identity = "\x00"
-		}
+		selected++
+		identity := value.ProjectID
 		project := projectTotals[identity]
 		if project == nil {
-			project = &projectAccumulator{label: label}
+			project = &projectAccumulator{identity: identity, label: value.ProjectLabel}
 			projectTotals[identity] = project
 		}
 		project.sessions++
-		project.duration += duration
+		if duration, known := value.DurationWithin(start, end); known {
+			durations = append(durations, duration)
+			total += duration
+			project.duration += duration
+		}
 	}
-	projectItems := make([]SessionsProjectItem, 0, len(projectTotals))
+	projects := make([]*projectAccumulator, 0, len(projectTotals))
 	for _, project := range projectTotals {
+		projects = append(projects, project)
+	}
+	sort.Slice(projects, func(i, j int) bool {
+		a, b := projects[i], projects[j]
+		return cmp.Or(cmp.Compare(b.duration, a.duration), cmp.Compare(a.label, b.label),
+			cmp.Compare(b.sessions, a.sessions), cmp.Compare(a.identity, b.identity)) < 0
+	})
+	projectItems := make([]SessionsProjectItem, 0, len(projects))
+	for _, project := range projects {
 		projectItems = append(projectItems, SessionsProjectItem{
-			Project: project.label, Sessions: project.sessions, DurationSeconds: project.duration,
+			Project: project.label, Sessions: project.sessions, DurationSeconds: project.duration / 1000,
 		})
 	}
-	sort.Slice(projectItems, func(i, j int) bool {
-		if projectItems[i].DurationSeconds != projectItems[j].DurationSeconds {
-			return projectItems[i].DurationSeconds > projectItems[j].DurationSeconds
-		}
-		return projectItems[i].Project < projectItems[j].Project
-	})
 	return SessionsPeriodItem{
-		Period: period, Client: client, Sessions: len(durations),
-		TotalDurationSeconds: total, MedianDurationSeconds: medianDuration(durations),
+		Period: period, Client: client, Sessions: selected,
+		TotalDurationSeconds: total / 1000, MedianDurationSeconds: medianDuration(durations) / 1000,
 		DistinctProjects: len(projects), Projects: projectItems,
 	}
 }
@@ -912,29 +907,6 @@ func medianDuration(values []int64) int64 {
 		return sorted[middle]
 	}
 	return (sorted[middle-1] + sorted[middle]) / 2
-}
-
-// projectIdentity normalizes a project path without discarding its parents, so
-// it can identify a project. projectLabel below projects it to a basename for
-// display, which is exactly why the two must not share one call site.
-func projectIdentity(value string) string {
-	return strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(value), "\\", "/"), "/")
-}
-
-func projectLabel(value string) string {
-	value = projectIdentity(value)
-	if value == "" {
-		return ""
-	}
-	label := pathpkg.Base(value)
-	if label == "." || label == "/" {
-		return ""
-	}
-	return label
-}
-
-func sessionProjectGroup(value string) (identity, label string) {
-	return session.ProjectGroup(value)
 }
 
 func (s Service) loadHealth(ctx context.Context, result *Result) {
@@ -960,9 +932,11 @@ func healthSnapshot(report doctor.Report) HealthSnapshot {
 	}
 }
 
-// refreshLockHealth re-evaluates the lock rows of persisted health. Who holds
-// a lock changes without any data change, so a publication's past lock
-// observation would otherwise outlive its owner. Other rows, unrepresented
+// refreshLockHealth re-evaluates the lock and installation rows of persisted
+// health. Who holds a lock and which executable is installed change without
+// any data change, so a publication's past observation, such as one made by a
+// running executable during its own upgrade, would otherwise outlive its
+// cause. The installation row is accounted like a lock. Other rows, unrepresented
 // counts, and empty/sparse snapshots keep their publication-time values; only
 // represented lock rows adjust the summary by their status delta.
 //
@@ -1003,6 +977,9 @@ func (s Service) refreshLockHealth(health *HealthSnapshot) {
 			continue
 		}
 		fresh, ok := checker.LockCheck(oldCheck.Name)
+		if oldCheck.Name == "installation" {
+			fresh, ok = doctor.InstallationCheck(), true
+		}
 		if !ok {
 			checks = append(checks, oldCheck)
 			keptP, keptW, keptE = keptP+oldP, keptW+oldW, keptE+oldE

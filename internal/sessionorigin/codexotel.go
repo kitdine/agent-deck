@@ -22,23 +22,23 @@ type BuiltinRule struct {
 	matches   func(Assessment) bool
 }
 
+func hasAuxiliary(rule string) func(Assessment) bool {
+	return func(a Assessment) bool {
+		for _, e := range a.Evidence {
+			if e.RuleVersion == rule && e.Purpose == PurposeAuxiliary {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 var builtinRules = []BuiltinRule{
-	{RuleClaudeMemSDKMapV1, 10, ClassAuxiliary, "Exact mapping from the enabled optional claude-mem adapter.", func(a Assessment) bool {
-		for _, e := range a.Evidence {
-			if e.RuleVersion == RuleClaudeMemSDKMapV1 && e.Purpose == PurposeAuxiliary {
-				return true
-			}
-		}
-		return false
-	}},
-	{RuleCodexOTelTUIBackgroundV1, 20, ClassAuxiliary, "Inferred from an OTel-owned Codex TUI conversation without JSONL; a rollout-less main conversation can also match.", func(a Assessment) bool {
-		for _, e := range a.Evidence {
-			if e.RuleVersion == RuleCodexOTelTUIBackgroundV1 && e.Purpose == PurposeAuxiliary {
-				return true
-			}
-		}
-		return false
-	}},
+	{RuleClaudeMemObserverPathV1, 5, ClassAuxiliary, "Recorded working directory inside claude-mem's observer-sessions directory.", hasAuxiliary(RuleClaudeMemObserverPathV1)},
+	{RuleClaudeLocalCommandV2, 6, ClassAuxiliary, "Claude SDK session at the root directory that holds only local commands, without a prompt or a model call.", hasAuxiliary(RuleClaudeLocalCommandV2)},
+	{RuleCodexGuardianReviewV1, 7, ClassAuxiliary, "Codex automatic review declared by its session metadata.", hasAuxiliary(RuleCodexGuardianReviewV1)},
+	{RuleClaudeMemSDKMapV1, 10, ClassAuxiliary, "Exact mapping from the enabled optional claude-mem adapter.", hasAuxiliary(RuleClaudeMemSDKMapV1)},
+	{RuleCodexOTelTUIBackgroundV1, 20, ClassAuxiliary, "Inferred from an OTel-owned Codex TUI conversation without JSONL; a rollout-less main conversation can also match.", hasAuxiliary(RuleCodexOTelTUIBackgroundV1)},
 	{RuleCodexOTelExecWorkV1, 30, ClassWork, "Work by default for an OTel-owned Codex exec conversation; background Memories work can also match.", func(a Assessment) bool { return a.FallbackRule == RuleCodexOTelExecWorkV1 }},
 	{RuleDefaultWorkV1, 40, ClassWork, "Work by default when no other purpose rule applies.", func(Assessment) bool { return true }},
 }

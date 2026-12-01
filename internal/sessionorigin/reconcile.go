@@ -2,9 +2,11 @@ package sessionorigin
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/sessionorigin/adapters/claudemem"
 	"github.com/kitdine/agent-deck/internal/store"
 )
@@ -13,8 +15,8 @@ import (
 type ReconcileOptions struct {
 	// StateRoot locates the local origin-source configuration.
 	StateRoot string
-	// Home locates Claude Code's installed plugin catalog, through which the
-	// claude-mem package version is confirmed before its data is adapted.
+	// Home locates claude-mem's default data root and Claude Code's installed
+	// plugin catalog.
 	Home string
 	Now  func() time.Time
 	// ReadClaudeMem replaces the claude-mem adapter in tests.
@@ -30,12 +32,16 @@ type ReconcileSummary struct {
 	// by this pass and which therefore apply again.
 	Reactivated int
 	ClaudeMem   *store.OriginAdapterRun
+	// Pending reports index rows whose sources a later pass goes on reading,
+	// without any change to the sources.
+	Pending bool
 }
 
 type originKey struct{ client, sessionID string }
 
-// adapterFor is the one evidence source each client can have. Adapters never
-// cross clients, so each client's derivation is replaced in one transaction.
+// adapterFor names the evidence set of each client, which holds the index
+// rules' evidence too. It never crosses clients, so each client's derivation
+// is replaced in one transaction.
 func adapterFor(client string) string {
 	switch client {
 	case "codex":
@@ -47,10 +53,12 @@ func adapterFor(client string) string {
 }
 
 // Reconcile classifies every canonical session of the session index in the
-// existing scan/rebuild coordination phase. It reads the index's identity
-// columns, the core OTel markers and, when explicitly configured and
-// enabled, the claude-mem mapping; it writes only rows whose classification
-// or evidence changed, so an unchanged pass publishes nothing. claude-mem's
+// existing scan/rebuild coordination phase. It reads the index's identity,
+// project and record-fact columns, the core OTel markers and, when explicitly
+// configured and enabled, the optional claude-mem mapping, whose absence or
+// failure is never a diagnostic of a session; it writes only rows whose
+// classification or evidence changed, so an unchanged pass publishes nothing.
+// Index rows written before record facts existed are repaired first. claude-mem's
 // run summary is written with its evidence in one transaction. Scope
 // switching never calls it.
 func Reconcile(ctx context.Context, core, sessions *store.Store, options ReconcileOptions) (ReconcileSummary, error) {
@@ -65,6 +73,15 @@ func Reconcile(ctx context.Context, core, sessions *store.Store, options Reconci
 		readClaudeMem = claudemem.Read
 	}
 
+	if !sessions.ReadOnly() {
+		var err error
+		if summary.Pending, err = repairIndexFacts(ctx, sessions); err != nil {
+			return summary, err
+		}
+		if err := session.CompleteIndex(ctx, sessions.DB, options.Home); err != nil {
+			return summary, err
+		}
+	}
 	sources, err := sessions.SessionOriginSources(ctx)
 	if err != nil {
 		return summary, err
@@ -109,15 +126,17 @@ func Reconcile(ctx context.Context, core, sessions *store.Store, options Reconci
 	}
 
 	var run *store.OriginAdapterRun
+	// An unreadable configuration only withholds the optional mapping.
 	config, configErr := LoadSourceConfig(options.StateRoot)
-	switch {
-	case configErr != nil:
-		// The adapter's state cannot be confirmed: its evidence cannot be
-		// trusted or refreshed; candidates remain Work with an unavailable diagnostic.
-		for _, id := range byClient["claude"] {
-			assessments[originKey{"claude", id}] = Assessment{Unavailable: RuleClaudeMemSDKMapV1}
+	observers := session.NewObserverPaths(options.Home, config.ClaudeMem.DataDir)
+	for key, indexed := range copies {
+		if evidence := indexEvidence(indexed, observers); len(evidence) > 0 {
+			assessment := assessments[key]
+			assessment.Evidence = append(assessment.Evidence, evidence...)
+			assessments[key] = assessment
 		}
-	case config.ClaudeMem.Enabled():
+	}
+	if configErr == nil && config.ClaudeMem.Enabled() {
 		result := readClaudeMem(ctx, options.Home, config.ClaudeMem.DataDir, byClient["claude"])
 		run = &store.OriginAdapterRun{Adapter: SourceClaudeMem, Outcome: result.Outcome, FinishedAt: observedAt}
 		if result.Reason != "" {
@@ -132,10 +151,10 @@ func Reconcile(ctx context.Context, core, sessions *store.Store, options Reconci
 		for _, id := range byClient["claude"] {
 			key := originKey{"claude", id}
 			if row, mapped := result.Mapped[id]; usable && mapped {
-				assessments[key] = Assessment{Evidence: []Evidence{{Adapter: SourceClaudeMem, RuleVersion: RuleClaudeMemSDKMapV1,
-					Purpose: PurposeAuxiliary, SourceToken: claudemem.SourceToken(row), ValidatedVersion: result.ValidatedVersion}}}
-			} else if !usable || !result.Checked[id] {
-				assessments[key] = Assessment{Unavailable: RuleClaudeMemSDKMapV1}
+				assessment := assessments[key]
+				assessment.Evidence = append(assessment.Evidence, Evidence{Adapter: SourceClaudeMem, RuleVersion: RuleClaudeMemSDKMapV1,
+					Purpose: PurposeAuxiliary, SourceToken: claudemem.SourceToken(row), ValidatedVersion: result.ValidatedVersion})
+				assessments[key] = assessment
 			}
 		}
 	}
@@ -214,15 +233,36 @@ func Reconcile(ctx context.Context, core, sessions *store.Store, options Reconci
 			return summary, err
 		}
 	}
-	summary.Reactivated, err = reactivateOverrides(ctx, core, copies)
-	return summary, err
+	if err := rebindCorrectedBirths(ctx, core, copies); err != nil {
+		return summary, err
+	}
+	if summary.Reactivated, err = reactivateOverrides(ctx, core, copies); err != nil {
+		return summary, err
+	}
+	if sessions.ReadOnly() || !slices.ContainsFunc(sources, func(source store.SessionOriginSource) bool { return session.IsTelemetrySource(source.Identity) }) {
+		return summary, nil
+	}
+	return summary, markBackgroundSessions(ctx, core, sessions, options.Home, config.ClaudeMem.DataDir)
+}
+
+// markBackgroundSessions records on telemetry-only rows whether they are
+// Auxiliary, so that every reader of the index names their project alike.
+func markBackgroundSessions(ctx context.Context, core, sessions *store.Store, home, observerDir string) error {
+	snapshot, err := Reader{Core: core, Sessions: sessions, Home: home}.read(ctx, Selection{Scope: ScopeAll}, observerDir)
+	if err != nil {
+		return err
+	}
+	background := map[string]bool{}
+	for _, item := range snapshot.Sessions {
+		if item.Client == "codex" && session.IsTelemetrySource(item.SourcePath) {
+			background[item.SessionID] = item.Origin.Effective == ClassAuxiliary
+		}
+	}
+	return session.MarkBackground(ctx, sessions.DB, background)
 }
 
 // reactivateOverrides re-applies the overrides a portable restore left
-// unmatched. An override is confirmed only by the exact binding digest of the
-// session's current stable birth: the same canonical key with a different
-// birth, an incomplete birth or a session this machine has not indexed never
-// matches, so a restored override cannot attach to another device's session.
+// unmatched, using the same stable births and aliases as the read path.
 func reactivateOverrides(ctx context.Context, core *store.Store, copies map[originKey][]store.SessionOriginSource) (int, error) {
 	waiting, err := core.UnmatchedOriginOverrides(ctx)
 	if err != nil || len(waiting) == 0 {
@@ -234,11 +274,10 @@ func reactivateOverrides(ctx context.Context, core *store.Store, copies map[orig
 		if !present {
 			continue
 		}
-		binding := BindingFor(override.Client, override.SessionID, BirthOf(indexed))
-		if binding.Limited || binding.Digest != override.BindingDigest {
+		if !matchesSourceBirth(override, indexed) {
 			continue
 		}
-		confirmed = append(confirmed, store.OriginActivation{Client: override.Client, SessionID: override.SessionID, Digest: binding.Digest})
+		confirmed = append(confirmed, store.OriginActivation{Client: override.Client, SessionID: override.SessionID, Digest: override.BindingDigest})
 	}
 	return core.ActivateOriginOverrides(ctx, confirmed)
 }

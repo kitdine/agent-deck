@@ -5312,6 +5312,18 @@
         "known_duration_ms": 3600000,
         "missing_duration_count": 0
       },
+      "projects": [
+        {
+          "label": "agent-deck",
+          "sessions": 1,
+          "known_duration_ms": 3600000,
+          "missing_duration_count": 0
+        }
+      ],
+      "projects_more": {
+        "projects": 0,
+        "sessions": 0
+      },
       "recent": [
         {
           "client": "codex",

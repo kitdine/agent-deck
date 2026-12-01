@@ -308,6 +308,7 @@ struct HealthCheckRow: Identifiable, Equatable, Sendable {
 }
 
 struct HealthDetailModel: Equatable, Sendable {
+	/// Checks that did not pass first, then the rest; both in doctor order.
 	let rows: [HealthCheckRow]
 	let source: String
 }
@@ -636,26 +637,21 @@ final class MenuBarViewModel {
 			}
 		}
 		let health = envelope.data.health
-		let recoveryChecks = health.checks.filter { $0.status != "ok" && healthReasonCopy($0.reason) != nil }
-		let schemaChecks = hasSchemaSignal ? health.checks.filter { $0.status != "ok" && $0.code == "schema_ahead" } : []
-		let remainingChecks = health.checks.filter { check in
-			check.status != "ok" && healthReasonCopy(check.reason) == nil
-				&& !(hasSchemaSignal && check.code == "schema_ahead")
-		}
+		let failingChecks = health.checks.filter { healthSeverity($0) != nil }
+		let recoveryChecks = failingChecks.filter { healthReasonCopy($0.reason) != nil }
+		let remainingChecks = failingChecks.filter { healthReasonCopy($0.reason) == nil && $0.code != "schema_ahead" }
 		if health.available {
 			for (index, check) in recoveryChecks.enumerated() {
-				result.append(MenuBarNotice(id: "health.recovery.\(index)", text: healthNoticeCopy(check), severity: healthSeverity(check.status) ?? .warning, opensHealthDetail: true))
+				result.append(MenuBarNotice(id: "health.recovery.\(index)", text: healthNoticeCopy(check), severity: healthSeverity(check) ?? .warning, opensHealthDetail: true))
 			}
 		}
-		let remainingCount = max(remainingChecks.count, health.problems - recoveryChecks.count - schemaChecks.count)
-		let representedErrors = (recoveryChecks + schemaChecks).filter { $0.status == "error" }.count
-		if health.available, remainingCount > 0 {
+		if health.available, !remainingChecks.isEmpty {
 			result.append(
 				MenuBarNotice(
 					id: "health",
-					text: t(DesktopCopy.healthNotice, Int64(remainingCount)),
-					severity: remainingChecks.contains { healthSeverity($0.status) == .error }
-						|| health.errors > representedErrors ? .error : .warning,
+					// The number of rows Health shows as not passed, so the two agree.
+					text: t(DesktopCopy.healthNotice, Int64(failingChecks.count)),
+					severity: remainingChecks.contains { healthSeverity($0) == .error } ? .error : .warning,
 					opensHealthDetail: true
 				)
 			)
@@ -1570,9 +1566,10 @@ final class MenuBarViewModel {
 			return HealthCheckRow(
 				id: "check.\(index).\(check.name)",
 				name: healthName(check),
-				status: healthStatusLabel(check.status),
-				severity: healthSeverity(check.status),
-				recovery: check.reason == nil ? check.recoveryCommand : nil,
+				status: healthStatusLabel(isNotAProblem(check) ? "ok" : check.status),
+				severity: healthSeverity(check),
+				// A classified reason offers its own action instead.
+				recovery: healthReasonCopy(check.reason) == nil ? check.recoveryCommand : nil,
 				code: check.code, count: check.count, supportedCount: check.supportedCount,
 				cause: healthCause(check),
 				recoveryProse: check.code == "schema_ahead" ? t(DesktopCopy.schemaSignalRecovery) : healthNextCopy(check.reason),
@@ -1582,7 +1579,7 @@ final class MenuBarViewModel {
 				actionContent: action?.content
 			)
 		}
-		return HealthDetailModel(rows: rows, source: t(DesktopCopy.healthSource))
+		return HealthDetailModel(rows: rows.filter { $0.severity != nil } + rows.filter { $0.severity == nil }, source: t(DesktopCopy.healthSource))
 	}
 
 	private func healthSourceLocation(_ check: DesktopHealthCheckV1) -> String? {
@@ -1607,6 +1604,16 @@ final class MenuBarViewModel {
 
 	private func healthName(_ check: DesktopHealthCheckV1) -> String {
 		t(DesktopCopy.healthCheckNameKeys[check.name] ?? DesktopCopy.healthUnknownCheck)
+	}
+
+	/// A running scan is normal, another registered copy is a development or
+	/// backup build, and an unreadable registration proves nothing.
+	private func isNotAProblem(_ check: DesktopHealthCheckV1) -> Bool {
+		switch check.name {
+		case "scan_lock": check.status == "warning" && check.reason == "lock_live"
+		case "launchservices": check.status == "warning" && ["launchservices_conflict", "launchservices_stale", "launchservices_unknown"].contains(check.code)
+		default: false
+		}
 	}
 
 	private func healthNoticeCopy(_ check: DesktopHealthCheckV1) -> String {
@@ -1702,11 +1709,12 @@ final class MenuBarViewModel {
 		}
 	}
 
-	func healthSeverity(_ status: String) -> NoticeSeverity? {
-		switch status {
-		case "ok": nil
-		case "warning": .warning
-		default: .error
+	func healthSeverity(_ check: DesktopHealthCheckV1) -> NoticeSeverity? {
+		if isNotAProblem(check) { return nil }
+		switch check.status {
+		case "ok": return nil
+		case "warning": return .warning
+		default: return .error
 		}
 	}
 

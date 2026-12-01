@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
@@ -105,6 +106,9 @@ func TestRolloutSessionIgnoresOldPartialBytesOnCompression(t *testing.T) {
 		}
 		return id
 	}
+	if _, err := index.DB.Exec(`UPDATE session_metadata SET previous_first_at='2026-11-18T08:00:00Z' WHERE session_id='fixture'`); err != nil {
+		t.Fatal(err)
+	}
 	before := row()
 	writeSessionRollout(t, path+".zst", sessionRolloutFixture+"{\"type\":\"visible_assistant_final\",\"payload\":{\"text\":\"newprompt\"}}\n")
 	if err := os.Remove(path); err != nil {
@@ -118,6 +122,10 @@ func TestRolloutSessionIgnoresOldPartialBytesOnCompression(t *testing.T) {
 	}
 	if docs, err := Search(ctx, index.DB, "newprompt"); err != nil || len(docs) != 1 {
 		t.Fatalf("new complete record was not indexed: %v %v", docs, err)
+	}
+	var aliases string
+	if err := index.DB.QueryRow(`SELECT previous_first_at FROM session_metadata WHERE session_id='fixture'`).Scan(&aliases); err != nil || aliases != "" {
+		t.Fatalf("aliases followed a different physical generation: %q %v", aliases, err)
 	}
 }
 
@@ -157,5 +165,66 @@ func TestRolloutSessionRejectsChangedPlainGenerationAfterSealedSkip(t *testing.T
 	result, err := ScanWithOptions(ctx, index.DB, home, ScanOptions{PreparedSources: sources, Coordinator: coordinator})
 	if !ingest.IsSourceReadError(err) || result.Documents != 0 {
 		t.Fatalf("replaced input caused a domain failure or published stale state: %+v %v", result, err)
+	}
+}
+
+func TestCompressedRolloutChecksTailWhenOnlyHeadProofIsAvailable(t *testing.T) {
+	ctx, home := context.Background(), t.TempDir()
+	db := openProjectIndex(t)
+	path := filepath.Join(home, ".codex", "sessions", "fixture.jsonl.zst")
+	head := sessionRolloutFixture + `{"type":"event_msg","payload":{"pad":"` + strings.Repeat("x", 5<<10) + `"}}` + "\n"
+	writeSessionRollout(t, path, head+`{"type":"visible_assistant_final","payload":{"text":"oldtail"}}`+"\n")
+	if _, err := Scan(ctx, db.DB, home); err != nil {
+		t.Fatal(err)
+	}
+	old, found, err := loadSource(ctx, db.DB, strings.TrimSuffix(path, ".zst"))
+	if err != nil || !found || tailAt(old.cursor, old.tailHash) == "" {
+		t.Fatalf("missing anchor: %+v %v", old, err)
+	}
+	prefix, _, _ := ingest.UnpackPrefix(old.prefixHash)
+	if _, err := db.DB.Exec("UPDATE session_sources SET prefix_hash=?", prefix); err != nil {
+		t.Fatal(err)
+	}
+	writeSessionRollout(t, path, head+`{"type":"visible_assistant_final","payload":{"text":"newtail with a longer body"}}`+"\n")
+	if _, err := Scan(ctx, db.DB, home); err != nil {
+		t.Fatal(err)
+	}
+	before, err := Search(ctx, db.DB, "oldtail")
+	if err != nil || len(before) != 0 {
+		t.Fatalf("stale documents survived a replaced compressed tail: %v %v", before, err)
+	}
+	after, err := Search(ctx, db.DB, "newtail")
+	if err != nil || len(after) != 1 {
+		t.Fatalf("new compressed tail was not captured: %v %v", after, err)
+	}
+}
+
+func TestRebuildDropsAliasesWhenCompressedTailChangesUnderSameHead(t *testing.T) {
+	ctx, home := context.Background(), t.TempDir()
+	db := openProjectIndex(t)
+	path := filepath.Join(home, ".codex", "sessions", "fixture.jsonl.zst")
+	head := sessionRolloutFixture + `{"type":"event_msg","payload":{"pad":"` + strings.Repeat("x", 5<<10) + `"}}` + "\n"
+	writeSessionRollout(t, path, head+`{"type":"visible_assistant_final","payload":{"text":"oldtail"}}`+"\n")
+	if _, err := Scan(ctx, db.DB, home); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec("UPDATE session_metadata SET previous_first_at='2026-11-18T08:00:00Z'"); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSessionRollout(t, path, head+`{"type":"visible_assistant_final","payload":{"text":"newtail with several different words and a longer encoded body"}}`+"\n")
+	now, err := os.Stat(path)
+	if err != nil || !os.SameFile(original, now) || now.Size() < original.Size() {
+		t.Fatalf("test must preserve inode and not shrink: %v", err)
+	}
+	if _, err := Rebuild(ctx, db.DB, home); err != nil {
+		t.Fatal(err)
+	}
+	var aliases string
+	if err := db.DB.QueryRow("SELECT previous_first_at FROM session_metadata WHERE session_id='fixture'").Scan(&aliases); err != nil || aliases != "" {
+		t.Fatalf("compressed rebuild carried prior aliases: %q %v", aliases, err)
 	}
 }

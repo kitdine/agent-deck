@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,11 +36,14 @@ func renderSessionShowText(
 	metadata := []struct{ label, value string }{
 		{label: "CLIENT", value: sessionShowKnown(value.Client)},
 		{label: "SESSION ID", value: sessionShowKnown(value.SessionID)},
-		{label: "PROJECT", value: sessionShowKnown(value.Project)},
+		{label: "PROJECT", value: sessionShowProject(value.Metadata)},
 		{label: "MODEL", value: sessionShowKnown(value.Model)},
 		{label: "FIRST ACTIVITY", value: sessionShowKnown(renderDisplayTimeWithZone(value.FirstAt))},
 		{label: "LAST ACTIVITY", value: sessionShowKnown(renderDisplayTimeWithZone(value.LastAt))},
 		{label: "SESSION SPAN", value: sessionShowSpan(value.FirstAt, value.LastAt)},
+	}
+	if value.Title != "" {
+		metadata = slices.Insert(metadata, 1, struct{ label, value string }{"TITLE", sessionShowKnown(value.Title)})
 	}
 	for _, field := range metadata {
 		lines = append(lines, sessionShowFieldLines(field.label, field.value, width)...)
@@ -590,6 +594,15 @@ func sessionShowHardWrapWord(word string, width int) []string {
 		return []string{"unknown"}
 	}
 	return parts
+}
+
+// sessionShowProject is the working directory, or the project a session
+// without one belongs to.
+func sessionShowProject(value session.Metadata) string {
+	if value.Project != "" {
+		return sessionShowKnown(value.Project)
+	}
+	return sessionShowKnown(value.ProjectLabel)
 }
 
 func sessionShowKnown(value string) string {

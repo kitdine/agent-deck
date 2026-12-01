@@ -136,6 +136,7 @@ check-install:
 	bash scripts/check-installation-resolver.sh
 	bash scripts/test-install.sh
 	bash scripts/test-install-local-app.sh
+	bash scripts/test-unregister-macos-bundles.sh
 	bash scripts/test-completion-install.sh
 	bash scripts/test-shell-integration-acceptance.sh
 

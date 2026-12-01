@@ -640,20 +640,26 @@ func newRolloutDecoder(file io.Reader) (*zstd.Decoder, error) {
 // OpenRolloutContent allows read-only inspectors to read the physical
 // representation while retaining the logical path in their output.
 func OpenRolloutContent(client, path string) (io.Reader, func(), error) {
-	physical := RolloutPath(client, path)
+	input, _, closeInput, err := OpenRolloutContentFile(client, RolloutPath(client, path))
+	return input, closeInput, err
+}
+
+// OpenRolloutContentFile exposes the descriptor holding the decoded input's
+// physical generation. The caller chooses the representation before opening.
+func OpenRolloutContentFile(client, physical string) (io.Reader, *os.File, func(), error) {
 	file, err := os.Open(physical)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if client != "codex" || !strings.HasSuffix(physical, ".jsonl.zst") {
-		return file, func() { _ = file.Close() }, nil
+		return file, file, func() { _ = file.Close() }, nil
 	}
 	decoder, err := newRolloutDecoder(file)
 	if err != nil {
 		_ = file.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return &rolloutInput{ctx: context.Background(), src: decoder, left: rolloutLimit},
+	return &rolloutInput{ctx: context.Background(), src: decoder, left: rolloutLimit}, file,
 		func() { decoder.Close(); _ = file.Close() }, nil
 }
 

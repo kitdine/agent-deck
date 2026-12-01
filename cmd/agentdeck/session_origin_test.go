@@ -581,9 +581,9 @@ func TestOriginSourceStatusDecisionTable(t *testing.T) {
 	}{
 		{"core unavailable", originStatusInputs{config: configured, coreErr: os.ErrPermission, receiver: "enabled"}, sourceReasonCoreUnavailable, false, sourceReasonCoreUnavailable, true},
 		{"config error before core", originStatusInputs{configErr: os.ErrPermission, coreErr: os.ErrPermission, receiver: "enabled"}, sourceReasonConfigUnreadable, false, sourceReasonCoreUnavailable, true},
-		{"run unavailable", originStatusInputs{config: configured, runFound: true, run: store.OriginAdapterRun{Outcome: "unavailable"}, receiver: "enabled"}, sourceReasonUnavailable, false, sourceReasonNoBackground, true},
+		{"run unavailable", originStatusInputs{config: configured, runFound: true, run: store.OriginAdapterRun{Outcome: "unavailable"}, receiver: "enabled"}, sourceReasonUnavailable, false, sourceReasonNoBackground, false},
 		{"run unsupported", originStatusInputs{config: configured, runFound: true, run: store.OriginAdapterRun{Outcome: "unsupported"}, receiver: "unknown"}, sourceReasonVersionUnsupported, false, sourceReasonReceiverUnknown, true},
-		{"run partial", originStatusInputs{config: configured, runFound: true, run: store.OriginAdapterRun{Outcome: "partial"}, receiver: "disabled", background: 2}, "", true, "", true},
+		{"run partial", originStatusInputs{config: configured, runFound: true, run: store.OriginAdapterRun{Outcome: "partial"}, receiver: "disabled", background: 2}, "", true, "", false},
 	}
 	for _, tc := range cases {
 		sources, partial := originSourceStatuses(tc.in)
@@ -921,7 +921,7 @@ func TestOriginSourceCountsUseTheSameVersionTolerantRule(t *testing.T) {
 	if sources[1]["background_sessions"] != float64(2) || sources[1]["otel_owned_sessions"] != float64(5) || sources[1]["rule_version"] != "codex-otel-tui-background-v1" {
 		t.Fatalf("counts %#v", sources[1])
 	}
-	if !reflect.DeepEqual(data["builtin_rules"], []any{"claude-mem-sdk-map-v1", "codex-otel-tui-background-v1", "codex-otel-exec-work-v1", "default-work-v1"}) {
+	if !reflect.DeepEqual(data["builtin_rules"], []any{"claude-mem-observer-path-v1", "claude-local-command-v2", "codex-guardian-review-v1", "claude-mem-sdk-map-v1", "codex-otel-tui-background-v1", "codex-otel-exec-work-v1", "default-work-v1"}) {
 		t.Fatalf("rule order %#v", data)
 	}
 	text := runOriginCLI(t, state, "session", "origin-source", "status").stdout

@@ -6,14 +6,20 @@ scratch_root=${AGENTDECK_MACOS_SWIFT_SCRATCH:-/private/tmp/agentdeck-macos-swift
 module_cache=${AGENTDECK_MACOS_SWIFT_MODULE_CACHE:-/private/tmp/agentdeck-swift-module-cache}
 
 if xcodebuild -version >/dev/null 2>&1; then
+	build_root=${AGENTDECK_MACOS_BUILD_DIR:-"$repo_root/apps/macos/build"}
+	source "$repo_root/scripts/macos-build-lock.sh"
+	lock_macos_build "$repo_root" "$build_root"
+	derived_data="$build_root/DerivedData"
 	test_root=$(mktemp -d /private/tmp/agentdeck-macos-xctest.XXXXXX)
 	case "$test_root" in
 		/private/tmp/agentdeck-macos-xctest.*) ;;
 		*) echo "refusing unsafe XCTest root: $test_root" >&2; exit 1 ;;
 	esac
 	test_home="$test_root/home"
+	# Bundles this run produced and launches.
+	produced=()
 	mkdir -p "$test_home"
-	test_helper="$repo_root/apps/macos/build/DerivedData/Build/Products/Debug/AgentDeck.app/Contents/Helpers/agentdeck"
+	test_helper="$derived_data/Build/Products/Debug/AgentDeck.app/Contents/Helpers/agentdeck"
 
 	quota_guard_peer="$test_root/quota-guard-peer"
 	quota_command_peer="$test_root/quota-command-peer"
@@ -43,25 +49,32 @@ if xcodebuild -version >/dev/null 2>&1; then
 		for pid in $(new_isolation_pids); do
 			kill -KILL "$pid" 2>/dev/null || true
 		done
+		[[ ${#produced[@]} -eq 0 ]] || macos_child bash "$repo_root/scripts/unregister-macos-bundles.sh" "${produced[@]}" || true
+		macos_child bash "$repo_root/scripts/unregister-macos-bundles.sh" "$test_root" || true
 		rm -rf "$test_root"
 	}
 	trap cleanup EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
+	trap 'exit 129' HUP
 
   export GOCACHE=${GOCACHE:-/private/tmp/agent-deck-go-build}
   # Build a separate acceptance-only helper; never replace the product helper.
   mkdir -p "$test_root/account" "$test_root/AgentDeck.app/Contents/Helpers"
-  (cd "$repo_root" && go build -mod=vendor -tags agentdeck_acceptance -o "$test_root/AgentDeck.app/Contents/Helpers/agentdeck" ./cmd/agentdeck)
-  (cd "$repo_root" && bash scripts/run-go-test.sh ./internal/installation -c -o "$test_root/native-driver")
+  (cd "$repo_root" && macos_child go build -mod=vendor -tags agentdeck_acceptance -o "$test_root/AgentDeck.app/Contents/Helpers/agentdeck" ./cmd/agentdeck)
+  (cd "$repo_root" && macos_child bash scripts/run-go-test.sh ./internal/installation -c -o "$test_root/native-driver")
   # Build fixture-only peers for the Go and Swift quota delivery tests.
-  (cd "$repo_root" && bash scripts/run-go-test.sh ./internal/quota -c -o "$quota_guard_peer")
-  (cd "$repo_root" && bash scripts/run-go-test.sh ./cmd/agentdeck -c -o "$quota_command_peer")
-  env AGENTDECK_NATIVE_FIXTURE_ROOT="$test_root" AGENTDECK_NATIVE_FIXTURE_ACTION=register \
+  (cd "$repo_root" && macos_child bash scripts/run-go-test.sh ./internal/quota -c -o "$quota_guard_peer")
+  (cd "$repo_root" && macos_child bash scripts/run-go-test.sh ./cmd/agentdeck -c -o "$quota_command_peer")
+  macos_child env AGENTDECK_NATIVE_FIXTURE_ROOT="$test_root" AGENTDECK_NATIVE_FIXTURE_ACTION=register \
     bash "$repo_root/scripts/run-go-test.sh" ./internal/installation -run '^TestNativeOwnershipFixture$'
-  bash "$repo_root/scripts/build-macos-app.sh"
+  AGENTDECK_MACOS_LOCKED_HELPER_ROOT="$macos_locked_helper" \
+    AGENTDECK_MACOS_LOCKED_PRODUCT_ROOT="$macos_locked_products" \
+    AGENTDECK_APP_CONFIGURATION=Debug bash "$repo_root/scripts/build-macos-app.sh"
+  products="$derived_data/Build/Products/Debug"
+  produced=("$products/AgentDeck.app" "$products/AgentDeckWidget.appex")
 	set +e
-	env \
+	macos_child env \
 		HOME="$test_home" \
 		CFFIXED_USER_HOME="$test_home" \
 		AGENTDECK_TEST_HOME="$test_home" \
@@ -75,7 +88,7 @@ if xcodebuild -version >/dev/null 2>&1; then
     -project "$repo_root/apps/macos/AgentDeck.xcodeproj" \
     -scheme AgentDeck \
     -configuration Debug \
-    -derivedDataPath "$repo_root/apps/macos/build/DerivedData" \
+    -derivedDataPath "$derived_data" \
     CODE_SIGNING_ALLOWED=NO \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY= \
@@ -89,7 +102,7 @@ if xcodebuild -version >/dev/null 2>&1; then
 	mkdir -p "$restart_home"
 	for phase in 1 2; do
 		[[ $test_status -eq 0 ]] || break
-		env \
+		macos_child env \
 			HOME="$restart_home" \
 			CFFIXED_USER_HOME="$restart_home" \
 			AGENTDECK_TEST_HOME="$restart_home" \
@@ -99,7 +112,7 @@ if xcodebuild -version >/dev/null 2>&1; then
       -project "$repo_root/apps/macos/AgentDeck.xcodeproj" \
       -scheme AgentDeck \
       -configuration Debug \
-      -derivedDataPath "$repo_root/apps/macos/build/DerivedData" \
+      -derivedDataPath "$derived_data" \
       CODE_SIGNING_ALLOWED=NO \
       CODE_SIGNING_REQUIRED=NO \
       CODE_SIGN_IDENTITY= \

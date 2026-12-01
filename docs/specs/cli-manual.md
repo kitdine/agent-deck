@@ -831,6 +831,17 @@ Session interactive 内容在最多 120 个 visible cells 的左对齐画布内�
 下次 session watch 会 bootstrap 重建索引。`session show` 在同一 ID 同时存在于 Codex 和
 Claude 时返回歧义错误并要求 `--client`。Session 与 credential 的 `--client` 都只接受
 `codex|claude`。
+`session list` 与 `session show` 的 text 输出含 PROJECT 与 TITLE，JSON 增加
+`project_label` 与可选 `title`。worktree 与仓库子目录归入主仓库；没有目录的 session
+先继承其它来源、turn context 或父线程的目录，仍没有时归入 `Codex chats` 或
+`Claude chats`。其它无实际项目的标签是 `ChatGPT Work`、`claude-mem`、
+`Codex background`、`Claude background`、`Temporary folders` 与 `Home folder`。标题来自
+Codex 的 session 索引或 Claude 的标题记录，为单行且最多 80 个字符，不进入 portable
+backup、遥测或 App Group；没有标题时为空。`~/Documents/Codex/<日期>/<名称>` 及其
+子目录都归入 `ChatGPT Work`。普通符号链接与其实际目录可能分别显示为独立项目。
+仅来自遥测的 Codex session 只有归为辅助时才是
+`Codex background`。JSON 中历史字段 `project` 与 `source_path` 仍是本机完整路径，
+桌面、小组件、App Group 与遥测只含标签。
 `session show --activity` 只在调用时读取所选 source，显示工具名、时间、状态和可用耗时；
 存在 classified session signal 时先增加一行 `SIGNALS`：cost basis 可用时显示 activity
 category，并继续显示 tool calls、files touched 与 first-edit latency；没有 signal row 时整行
@@ -903,7 +914,7 @@ named pagination、warnings 和 partial state。后续 desktop wire contract 仍
 
 会话分为 `work`、`auxiliary`、`unknown`，用于把后台维护会话从工作视图中隔离；所有用量、
 token 与费用完整保留，`usage summary`、价格、额度及 `usage stats` 的消耗块始终为 all。
-只有明确支持的维护来源元数据能判为 auxiliary，普通来源为 unknown 并留在 Work；
+内置规则自动识别后台会话为 auxiliary，不需要配置；其余默认 Work；
 用户任务子代理不被隐藏。范围：`work` = work + unknown，`auxiliary`，`all` = 两者并集。
 
 | 命令 | 行为 |
@@ -927,10 +938,17 @@ publication_pending；保存成功但视图尚未发布时显示 `Views: pending
 `origin_conflict`、`origin_identity_unavailable`、`origin_write_failed`、`origin_write_unknown` 退出 `1`
 （后者在 `error.details.request_id` 保留请求 ID，用 `--request` 核对后再重试）；输入错误退出 `2`。
 
+旧索引分批补全时间、分类依据和工作目录。单条超长日志仍会读取其中的短元数据字段。
+同一来源更正开始时间时，每份副本保留最近八个不同的历史值。覆盖匹配任一副本的当前值或历史值。
+开始时间未知时可用会话 ID 建立受限覆盖。内容被替换时清空历史值。旧版本写过的游标会触发有界事实补全，完成时补记尾锚。
+
 分类原因码是封闭枚举：`maintenance_origin`（auxiliary），`origin_metadata_missing`、
 `task_child_unconfirmed`、`conflicting_origin`、`origin_source_unavailable`、`origin_rule_unsupported`、
-`origin_input_mismatch`（均为 unknown）。命中哪条维护规则由规则版本表达：`claude-mem-sdk-map-v1`
-或 `codex-otel-background-v1`。内建 Codex 来源只读 AgentDeck 自身的 OTel 会话标记，不可 set/disable
+`origin_input_mismatch`，以及 `default_work`。命中哪条规则由规则版本表达：
+`claude-mem-observer-path-v1`（工作目录在 claude-mem 的 `observer-sessions` 下）、
+`claude-local-command-v2`（SDK 在 `/` 启动的 Claude 会话只有本地命令，没有提问和模型调用；手动执行的命令仍是工作）、
+`codex-guardian-review-v1`（Codex 自动评审）、`claude-mem-sdk-map-v1`（可选映射）与
+`codex-otel-tui-background-v1`。claude-mem 未配置、不可读或版本不符都是中性状态。内建 Codex 来源只读 AgentDeck 自身的 OTel 会话标记，不可 set/disable
 （调用为参数错误）；要把这类会话计入工作，用单会话 `--set work`。
 
 `origin-source status` 的 JSON command 为 `session.origin_source.status`，`data.sources` 固定两项、
@@ -940,6 +958,11 @@ reason_code，claude-mem 另有 last_run_at，Codex 另有 receiver 与 backgrou
 `source_unavailable`、`source_version_unsupported`、`source_config_unreadable`、`otel_receiver_disabled`、
 `no_background_sessions`、`otel_receiver_unknown`、`core_unavailable`。只有 core、来源配置或接收器配置
 不可读时 `partial: true`；命令除参数错误外均退出 `0`。状态是已提交结果，不代表插件当前运行状态。
+
+会话按最后活动时间归入 `[开始, 结束)` 窗口，本地日界沿用原有时区和夏令时。带时间窗口的汇总、
+项目统计和桌面周期视图只计窗口内的毫秒，排序按裁剪后时长。旧版桌面字段仍以整秒输出。
+有窗口时，无法解析最后活动时间的会话不入选。已入选的会话若起止时间不可读或结束早于开始，仍计入会话数，时长记为缺失，不计入平均值或中位数。
+无时间窗口的汇总、单会话详情和 `SESSION SPAN` 使用完整跨度。
 
 JSON 不指定范围时保留原有 data 形状。新增顶层 `session_selection`（requested_scope、effective_scope、
 source_default、availability、unknown_count、read_vector、publication_id），数组元素可加 `origin`，
@@ -1080,7 +1103,7 @@ unavailable；单族缺少一个 position 不会让同 scope 的其它已捕获�
 快照中的 provider 只含 client、provider 名、selected time 和
 `via_wrapper`；usage 只含本地当天范围、聚合 token/count、nullable cost、
 pricing completeness、unpriced count 与 warnings；recent sessions 只含
-client、session ID、project basename、model 和 first/last time；health 只含
+client、session ID、project label、model 和 first/last time；health 只含
 聚合状态与安全的 check metadata。响应不含 credential/reference、endpoint、
 header、config content、source path、完整 project path、raw session content、
 prompt/response、tool argument/result 或 machine identity。
@@ -1100,6 +1123,8 @@ release 检查，v0.5.0 在实现之前将其撤回，且没有任何替代物�
 
 采集默认关闭，接收端仅监听本机 loopback，默认随 App 起停。开启不安装后台服务，
 也不启用独立常驻引擎。状态中的配置、listener、最近事件与实际计量是不同事实。
+无用量事件按入库顺序查看最近 4096 条（含导入记录），取其中接收器记录的最大接收时间。
+窗口内没有接收器记录时，查询无用量接收器记录的精确最大接收时间。
 
 | 命令 | 行为 |
 | --- | --- |
@@ -1349,7 +1374,7 @@ Host 使用 NSWorkspace URLs 与 Finder 正对照，Widget 单独使用 targeted
 
 五个 code 为 `launchservices_consistent`、`launchservices_conflict`、
 `launchservices_stale`、`launchservices_unknown` 和 `launchservices_not_applicable`。
-consistent/not-applicable 是 ok，其余是 warning；unknown 优先于 conflict、stale、
+conflict 与 stale 是 warning，其余是 ok；读不全或超时的 unknown 不算问题，unknown 优先于 conflict、stale、
 consistent。缺失或不完整的 source/control/metadata 不能报告一致。Quick/full 共享
 总获取预算 500ms/1.5s；详细状态、limits 与 optional `registration_details` 见
 [稳定契约](cli-design.md#launchservices-registration-diagnosis)。Desktop health 不传递

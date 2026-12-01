@@ -168,19 +168,3 @@ func TestIndexSnapshotMatchesListAndSearch(t *testing.T) {
 		t.Fatal("blank query accepted")
 	}
 }
-
-func TestProjectGroupKeepsIdentityAndLabelSeparate(t *testing.T) {
-	for value, want := range map[string][2]string{
-		"":                                       {"", ""},
-		"/":                                      {"", ""},
-		" /w/alpha/ ":                            {"/w/alpha", "alpha"},
-		`C:\w\beta`:                              {"C:/w/beta", "beta"},
-		".":                                      {".", ""},
-		"/tmp/Referenced-ChatGPT-Conversation-1": {"chatgpt-work://referenced-conversation", "ChatGPT Work"},
-	} {
-		identity, label := ProjectGroup(value)
-		if identity != want[0] || label != want[1] {
-			t.Fatalf("%q = %q/%q, want %q/%q", value, identity, label, want[0], want[1])
-		}
-	}
-}

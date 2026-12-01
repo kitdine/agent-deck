@@ -285,6 +285,9 @@ enum SessionOriginCopy {
         switch rule {
         case "codex-otel-tui-background-v1": return " · " + t(DesktopCopy.originTUIInference)
         case "codex-otel-exec-work-v1": return " · " + t(DesktopCopy.originExecDefault)
+        case "claude-mem-observer-path-v1": return " · " + t(DesktopCopy.originObserverPath)
+        case "claude-local-command-v2": return " · " + t(DesktopCopy.originLocalCommand)
+        case "codex-guardian-review-v1": return " · " + t(DesktopCopy.originGuardianReview)
         default: return ""
         }
     }
@@ -526,7 +529,7 @@ extension MenuBarViewModel {
 		} else {
 			overrideText = t(DesktopCopy.sessionOriginOverrideNone)
 		}
-		let project = item.project ?? t(DesktopCopy.sessionsProjectUnnamed)
+		let project = DesktopCopy.projectLabel(item.project)
 		var duration = "—"
 		if let firstAt = item.firstAt, let lastAt = item.lastAt,
 			let first = DesktopFormat.timestamp(firstAt), let last = DesktopFormat.timestamp(lastAt), last >= first {

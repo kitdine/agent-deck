@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/session"
@@ -128,6 +130,8 @@ type Snapshot struct {
 	SelectedSessionCount int
 	UnknownCount         int
 	Counts               Counts
+	// Projects adds up to Counts, longest known duration first.
+	Projects []ProjectCount
 	// CoverageGaps counts, by reason, the sessions of the selection's client
 	// and time window — before the scope is applied — whose effective class is
 	// unknown only because classification input could not be read or no longer
@@ -170,11 +174,13 @@ func (s Snapshot) SessionFilter() *usage.SessionFilter {
 // Reader assembles selections from read-only stores. Verify reads the
 // current serving vector over a fresh connection; when nil it verifies
 // StateRoot's serving generation under the same bound as the selection's own
-// reads, not the startup identity budget.
+// reads, not the startup identity budget. Home locates the directories that
+// project grouping knows by name.
 type Reader struct {
 	Core      *store.Store
 	Sessions  *store.Store
 	StateRoot string
+	Home      string
 	Verify    func(context.Context) (store.ServingGeneration, error)
 }
 
@@ -197,8 +203,9 @@ func (r Reader) Select(ctx context.Context, selection Selection, attach func(con
 			return store.VerifyServingGeneration(ctx, r.StateRoot)
 		}
 	}
+	observerDir := ObserverDataDir(r.StateRoot)
 	for attempt := 0; attempt <= MaxSelectionRetries; attempt++ {
-		snapshot, err := r.read(ctx, selection)
+		snapshot, err := r.read(ctx, selection, observerDir)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -235,10 +242,10 @@ func (r Reader) SelectAbsentCore(ctx context.Context, selection Selection) (Snap
 		return Snapshot{}, fmt.Errorf("%w: %v", ErrSessionsUnavailable, err)
 	}
 	snapshot := Snapshot{Selection: selection, Vector: Vector{SessionEpoch: index.Epoch, SessionRevision: index.Revision}}
-	return assemble(snapshot, index, store.OriginSelectionState{}), nil
+	return assemble(snapshot, index, store.OriginSelectionState{}, r.Home, ObserverDataDir(r.StateRoot)), nil
 }
 
-func (r Reader) read(ctx context.Context, selection Selection) (Snapshot, error) {
+func (r Reader) read(ctx context.Context, selection Selection, observerDir string) (Snapshot, error) {
 	index, err := session.ReadIndexSnapshot(ctx, r.Sessions.DB, selection.Query)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("%w: %v", ErrSessionsUnavailable, err)
@@ -248,14 +255,14 @@ func (r Reader) read(ctx context.Context, selection Selection) (Snapshot, error)
 		return Snapshot{}, fmt.Errorf("%w: %v", ErrClassificationUnavailable, err)
 	}
 	snapshot := Snapshot{Selection: selection, Vector: Vector{CoreEpoch: state.Epoch, UsageRevision: state.Revision, SessionEpoch: index.Epoch, SessionRevision: index.Revision}}
-	return assemble(snapshot, index, state), nil
+	return assemble(snapshot, index, state, r.Home, observerDir), nil
 }
 
 type sessionKey struct{ client, sessionID string }
 
 // assemble applies canonical identity (already resolved by the index read),
 // then classification, then client, time and scope, and only then counts.
-func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.OriginSelectionState) Snapshot {
+func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.OriginSelectionState, home, observerDir string) Snapshot {
 	selection := snapshot.Selection
 	origins := make(map[sessionKey]store.SessionOrigin, len(state.Origins))
 	for _, item := range state.Origins {
@@ -265,10 +272,8 @@ func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.Origin
 	for _, item := range state.Overrides {
 		overrides[sessionKey{item.Client, item.SessionID}] = item
 	}
-	selected := map[sessionKey]bool{}
-	snapshot.Sessions = []SelectedSession{}
-	snapshot.CoverageGaps = map[string]int{}
-	for _, indexed := range index.Sessions {
+	classes := make([]Origin, len(index.Sessions))
+	for i, indexed := range index.Sessions {
 		key := sessionKey{indexed.Client, indexed.SessionID}
 		var origin *store.SessionOrigin
 		if item, ok := origins[key]; ok {
@@ -278,7 +283,15 @@ func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.Origin
 		if item, ok := overrides[key]; ok {
 			override = &item
 		}
-		classified := classify(indexed, origin, override, state.SchemaVersion == 34)
+		classes[i] = classify(indexed, origin, override, state.SchemaVersion == 34)
+		index.Sessions[i].SetBackground(classes[i].Effective == ClassAuxiliary)
+	}
+	index.ResolveProjects(home, observerDir)
+	selected := map[sessionKey]bool{}
+	snapshot.Sessions = []SelectedSession{}
+	snapshot.CoverageGaps = map[string]int{}
+	for i, indexed := range index.Sessions {
+		key, classified := sessionKey{indexed.Client, indexed.SessionID}, classes[i]
 		if classified.Effective == ClassAuxiliary {
 			snapshot.auxiliary = append(snapshot.auxiliary, usage.SessionKey{Client: indexed.Client, SessionID: indexed.SessionID})
 		}
@@ -313,7 +326,8 @@ func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.Origin
 		snapshot.Sessions = withMatches
 		snapshot.SelectedSessionCount = len(withMatches)
 	}
-	snapshot.Counts, snapshot.UnknownCount = countSessions(snapshot.Sessions)
+	snapshot.Counts, snapshot.UnknownCount = countSessions(snapshot.Sessions, selection.From, selection.To)
+	snapshot.Projects = countProjects(snapshot.Sessions, selection.From, selection.To)
 	return snapshot
 }
 
@@ -349,17 +363,15 @@ func InScope(scope, effective string) bool {
 // copies indexed now: otherwise it is work/origin_input_mismatch, so an
 // outdated auxiliary class never hides a session. A missing row is
 // unknown/origin_metadata_missing. An override classifies only while its
-// binding is matched and equals the binding of the session's current birth.
+// binding is matched and equals a current or previous birth of a copy.
 func Classify(indexed session.IndexedSession, origin *store.SessionOrigin, override *store.OriginOverride) Origin {
 	return classify(indexed, origin, override, false)
 }
 
 func classify(indexed session.IndexedSession, origin *store.SessionOrigin, override *store.OriginOverride, legacySchema bool) Origin {
 	generations := make([]SourceGeneration, 0, len(indexed.Copies))
-	sources := make([]store.SessionOriginSource, 0, len(indexed.Copies))
 	for _, copy := range indexed.Copies {
 		generations = append(generations, SourceGeneration{Identity: copy.Identity, PrefixHash: copy.PrefixHash, ParserVersion: copy.ParserVersion})
-		sources = append(sources, store.SessionOriginSource{Client: indexed.Client, SessionID: indexed.SessionID, Identity: copy.Identity, PrefixHash: copy.PrefixHash, ParserVersion: copy.ParserVersion, FirstAt: copy.FirstAt})
 	}
 	result := Origin{Automatic: ClassUnknown, ReasonCode: ReasonOriginMetadataMissing, RuleVersion: ReducerVersion}
 	if origin != nil {
@@ -384,7 +396,9 @@ func classify(indexed session.IndexedSession, origin *store.SessionOrigin, overr
 		return result
 	}
 	state := OverrideState{Value: *override.Value, BindingStatus: BindingUnmatched, BindingLimited: override.BindingLimited}
-	if override.BindingState == BindingMatched && override.BindingDigest == BindingFor(indexed.Client, indexed.SessionID, BirthOf(sources)).Digest {
+	if override.BindingState == BindingMatched && slices.ContainsFunc(indexed.Copies, func(copy session.SourceCopy) bool {
+		return matchesCopyBirth(*override, copy.FirstAt, copy.BirthAliases)
+	}) {
 		state.BindingStatus, state.Applied = BindingMatched, true
 		result.Effective = *override.Value
 	}
@@ -395,7 +409,7 @@ func classify(indexed session.IndexedSession, origin *store.SessionOrigin, overr
 // countSessions recomputes the selection's figures from its own sessions.
 // A duration is known when both ends parse and the last is not before the
 // first; any other session counts as missing, never as zero.
-func countSessions(values []SelectedSession) (Counts, int) {
+func countSessions(values []SelectedSession, from, to time.Time) (Counts, int) {
 	counts := Counts{Sessions: len(values)}
 	projects := map[string]struct{}{}
 	unknown, known := 0, 0
@@ -403,16 +417,13 @@ func countSessions(values []SelectedSession) (Counts, int) {
 		if value.Origin.Effective == ClassUnknown {
 			unknown++
 		}
-		if identity, _ := session.ProjectGroup(value.Project); identity != "" {
-			projects[identity] = struct{}{}
-		}
-		first, firstErr := time.Parse(time.RFC3339Nano, value.FirstAt)
-		last, lastErr := time.Parse(time.RFC3339Nano, value.LastAt)
-		if firstErr != nil || lastErr != nil || last.Before(first) {
+		projects[value.ProjectID] = struct{}{}
+		duration, ok := value.DurationWithin(from, to)
+		if !ok {
 			counts.MissingDurationCount++
 			continue
 		}
-		counts.KnownDurationMS += last.Sub(first).Milliseconds()
+		counts.KnownDurationMS += duration
 		known++
 	}
 	counts.Projects = len(projects)
@@ -421,4 +432,59 @@ func countSessions(values []SelectedSession) (Counts, int) {
 		counts.AverageDurationMS = &average
 	}
 	return counts, unknown
+}
+
+// ProjectCount is one project's share of a selection. KnownDurationMS is null
+// when none of its sessions has a measurable duration.
+type ProjectCount struct {
+	Label                string `json:"label"`
+	Sessions             int    `json:"sessions"`
+	KnownDurationMS      *int64 `json:"known_duration_ms"`
+	MissingDurationCount int    `json:"missing_duration_count"`
+}
+
+func countProjects(values []SelectedSession, from, to time.Time) []ProjectCount {
+	totals := map[string]*ProjectCount{}
+	for _, value := range values {
+		total := totals[value.ProjectID]
+		if total == nil {
+			total = &ProjectCount{Label: value.ProjectLabel}
+			totals[value.ProjectID] = total
+		}
+		total.Sessions++
+		duration, ok := value.DurationWithin(from, to)
+		if !ok {
+			total.MissingDurationCount++
+			continue
+		}
+		if total.KnownDurationMS == nil {
+			total.KnownDurationMS = new(int64)
+		}
+		*total.KnownDurationMS += duration
+	}
+	known := func(total *ProjectCount) int64 {
+		if total.KnownDurationMS == nil {
+			return -1
+		}
+		return *total.KnownDurationMS
+	}
+	identities := make([]string, 0, len(totals))
+	for identity := range totals {
+		identities = append(identities, identity)
+	}
+	sort.Slice(identities, func(i, j int) bool {
+		a, b := totals[identities[i]], totals[identities[j]]
+		if known(a) != known(b) {
+			return known(a) > known(b)
+		}
+		if a.Sessions != b.Sessions {
+			return a.Sessions > b.Sessions
+		}
+		return identities[i] < identities[j]
+	})
+	out := make([]ProjectCount, 0, len(identities))
+	for _, identity := range identities {
+		out = append(out, *totals[identity])
+	}
+	return out
 }

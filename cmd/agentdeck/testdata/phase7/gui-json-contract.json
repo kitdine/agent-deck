@@ -785,6 +785,11 @@
               "reasons": [],
               "unknown_count": "number"
             },
+            "projects": [],
+            "projects_more": {
+              "projects": "number",
+              "sessions": "number"
+            },
             "publication_id": "string",
             "reason": null,
             "recent": [],
@@ -813,6 +818,7 @@
             "items": [
               {
                 "client": "string",
+                "first_at": "string",
                 "last_at": "string",
                 "model": "string",
                 "project": "string",
@@ -5613,6 +5619,7 @@
               "rule_version": "string"
             },
             "project": "string",
+            "project_label": "string",
             "session_id": "string",
             "source_path": "string"
           }
@@ -5982,6 +5989,7 @@
           "last_at": "string",
           "model": "string",
           "project": "string",
+          "project_label": "string",
           "session_id": "string",
           "source_path": "string"
         },

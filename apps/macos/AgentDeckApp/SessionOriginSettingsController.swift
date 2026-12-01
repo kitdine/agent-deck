@@ -930,8 +930,8 @@ enum OriginSettingsCopy {
 
 	private static let claudeMemStates: [String: (OriginStatusLine.Tone, String)] = [
 		"source_not_configured": (.neutral, DesktopCopy.originSourceNotConfigured),
-		"source_unavailable": (.warning, DesktopCopy.originSourceMetadataUnreadable),
-		"source_version_unsupported": (.warning, DesktopCopy.originSourceVersionUnsupported),
+		"source_unavailable": (.neutral, DesktopCopy.originSourceMetadataUnreadable),
+		"source_version_unsupported": (.neutral, DesktopCopy.originSourceVersionUnsupported),
 		"source_disabled": (.neutral, DesktopCopy.originSourceDisabled),
 		"source_not_yet_read": (.neutral, DesktopCopy.originSourceNotYetRead),
 		"source_config_unreadable": (.warning, DesktopCopy.originSourceConfigUnreadable),
