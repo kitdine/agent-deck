@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
-	pathpkg "path"
+	"slices"
 	"strings"
 	"time"
 
@@ -80,7 +80,7 @@ func newSessionViewerLoad(ctx context.Context, database *store.Store, metadata s
 func sessionViewerOverviewPage(metadata session.Metadata) sessionViewerPage {
 	client := sessionViewerKnown(metadata.Client)
 	model := sessionViewerKnown(metadata.Model)
-	project := sessionProjectLabel(metadata.Project)
+	project := sessionProjectLabel(metadata)
 	first := sessionViewerKnown(renderDisplayTimeWithZone(metadata.FirstAt))
 	last := sessionViewerKnown(renderDisplayTimeWithZone(metadata.LastAt))
 	duration := sessionViewerSessionDuration(metadata.FirstAt, metadata.LastAt)
@@ -92,6 +92,9 @@ func sessionViewerOverviewPage(metadata session.Metadata) sessionViewerPage {
 		{Identity: "first", Label: "FIRST ACTIVITY", Value: first, LabelColor: usageColorInfo, ValueColor: usageColorInfo},
 		{Identity: "last", Label: "LAST ACTIVITY", Value: last, LabelColor: usageColorInfo, ValueColor: usageColorInfo},
 		{Identity: "duration", Label: "SESSION SPAN", Value: duration, LabelColor: usageColorSession, ValueColor: usageColorSession},
+	}
+	if metadata.Title != "" {
+		rows = slices.Insert(rows, 1, sessionViewerRow{Identity: "title", Label: "TITLE", Value: sessionViewerKnown(metadata.Title), LabelColor: usageColorBrand, ValueColor: usageColorBrand})
 	}
 	return sessionViewerPage{
 		Rows:    rows,
@@ -381,17 +384,12 @@ func sessionClientColor(client string) string {
 	}
 }
 
-func sessionProjectLabel(project string) string {
-	value := strings.TrimSpace(terminaloutput.SanitizeTerminalCell(project))
-	if value == "" {
-		return "unknown"
+// sessionProjectLabel is the label ResolveProjects set.
+func sessionProjectLabel(value session.Metadata) string {
+	if value.ProjectLabel == "" {
+		session.ResolveProjects("", []*session.Metadata{&value})
 	}
-	value = strings.ReplaceAll(value, "\\", "/")
-	value = strings.TrimRight(value, "/")
-	if base := pathpkg.Base(value); base != "" && base != "." && base != "/" {
-		return base
-	}
-	return "unknown"
+	return sessionViewerKnown(value.ProjectLabel)
 }
 
 func sessionViewerKnown(value string) string {

@@ -143,6 +143,14 @@ enum DesktopCopy {
 	static let sessionsRecent = "Recent sessions"
 	static let sessionsEmpty = "No sessions in this period"
 	static let sessionsProjectUnnamed = "No project"
+	/// Labels the helper gives projects that are not a directory.
+	static let sessionProjectLabels = [
+		originCodexName, "Claude background", "Temporary folders", "Home folder", "Codex chats", "Claude chats",
+	]
+	static func projectLabel(_ label: String?) -> String {
+		guard let label else { return t(sessionsProjectUnnamed) }
+		return sessionProjectLabels.contains(label) ? t(label) : label
+	}
 	static let sessionsProjectCount = "%lld sessions"
 	static let sessionsSignals = "Work signals"
 	static let sessionsActivity = "Activity"
@@ -260,6 +268,7 @@ enum DesktopCopy {
 
 	// Notice strip and health detail.
 	static let healthNotice = "%lld checks not passing"
+	static let healthPassed = "%lld checks passed"
 	static let healthTitle = "Health"
 	static let healthBack = "Back"
 	static let healthSource = "These checks come from agentdeck doctor."
@@ -291,6 +300,8 @@ enum DesktopCopy {
 		"provider_operation_state": "Provider operation state",
 		"provider_configuration": "Provider configuration",
 		"provider_credentials": "Provider credentials",
+		"provider_credential_key": "Provider credential key",
+		"provider_credential_authentication": "Provider credential decryption",
 		"project_attribution_gate": "Project attribution gate",
 		"sessions": "Session index",
 		"source": "Unreadable session files",
@@ -302,6 +313,7 @@ enum DesktopCopy {
 		"price_provenance": "Price provenance",
 		"unpriced_models": "Unpriced models",
 		"telemetry": "Some usage is not recorded",
+		"launchservices": "App registration",
 	]
 	static let healthNoticeStateLive = "AgentDeck state is busy"
 	static let healthNoticeScanLive = "AgentDeck scan is running"
@@ -318,6 +330,9 @@ enum DesktopCopy {
 	static let healthCodeCauseKeys: [String: String] = [
 		"not_installed": "This copy is not installed; isolated state is in use.",
 		"managed_command_owner_mismatch": "The Hook command belongs to another AgentDeck installation.",
+		"launchservices_conflict": "macOS also has another build of AgentDeck registered, usually a development or backup copy.",
+		"launchservices_stale": "macOS still has an AgentDeck copy registered that no longer exists.",
+		"launchservices_unknown": "The app registration could not be fully read.",
 	]
 	// Location and reason of session files the last scan could not read.
 	static let healthSourceLocation = "Other session folder"
@@ -559,9 +574,12 @@ enum DesktopCopy {
 	static let originDone = "Done"
 	static let originDetectionTitle = "Automatic classification enabled"
 	static let originDetectionNote = "Sessions default to Work. Supported TUI background activity and optional exact mappings can classify as Auxiliary."
+	static let originObserverPath = "Started by claude-mem in the background"
+	static let originLocalCommand = "Holds only local commands, no model call"
+	static let originGuardianReview = "Codex automatic review"
 	static let originSourceAvailableVersion = "Available · %@"
 	static let originSourceNotConfigured = "Optional enhancement not enabled"
-	static let originSourceMetadataUnreadable = "Enhancement unavailable; sessions remain in Work"
+	static let originSourceMetadataUnreadable = "Optional source not readable"
 	static let originSourceVersionUnsupported = "Version not supported"
 	static let originSourceDisabled = "Optional enhancement disabled"
 	static let originSourceNotYetRead = "Waiting for automatic classification"
@@ -781,7 +799,7 @@ enum DesktopCopy {
 		rhythmTitle, rhythmScope, rhythmActive, rhythmBusiest, rhythmQuietest,
 		rhythmPeakWindow, rhythmHourOfWeek, rhythmActiveNote, rhythmBusiestNote,
 		rhythmQuietestNote, rhythmPeakNote, rhythmActiveValue, rhythmCell, calendarTitle,
-		healthNotice, healthTitle, healthBack, healthSource, healthStatusOK,
+		healthNotice, healthPassed, healthTitle, healthBack, healthSource, healthStatusOK,
 		healthStatusWarning, healthStatusFailed, healthCopyRecovery, healthCopied,
 		healthCopySync, healthCopyDiagnostic, healthCopySafety,
 		healthUnknownCheck, healthAffectedCount,
@@ -790,7 +808,7 @@ enum DesktopCopy {
 		healthEffectStale, healthEffectIncomplete,
 		healthSourceLocation, healthSourceReason,
 	] + Array(healthSourceLocationKeys.values) + Array(healthSourceReasonKeys.values)
-		+ Array(healthCheckNameKeys.values) + Array(healthCodeCauseKeys.values) + Array(healthReasonKeys.values) + Array(healthCauseKeys.values) + Array(healthNextKeys.values) + Array(healthPrerequisiteKeys.values) + [
+		+ sessionProjectLabels + Array(healthCheckNameKeys.values) + Array(healthCodeCauseKeys.values) + Array(healthReasonKeys.values) + Array(healthCauseKeys.values) + Array(healthNextKeys.values) + Array(healthPrerequisiteKeys.values) + [
 		noticeMore,
 		warningProviderUnavailable, warningProviderCandidatesUnavailable,
 		warningUsageUnavailable, warningSessionsUnavailable,
@@ -831,7 +849,7 @@ enum DesktopCopy {
 		originShowLabel, originPage, originPreviousPage, originNextPage, originDone, originDetectionTitle,
 		originDetectionNote, originSourceAvailableVersion, originSourceNotConfigured,
 		originSourceVersionUnsupported, originSourceDisabled,  originSourceConfigUnreadable,
-		originSourceCoreUnavailable, originSourceReasonUnknown, originCodexName, originCodexOwnership, originCodexRecords,
+		originSourceCoreUnavailable, originSourceReasonUnknown, originCodexOwnership, originCodexRecords,
 		originCodexReceiverOff, originCodexNoRecords, originCodexReceiverUnknown, originSourcesUnavailable,
 		 originSourceNoteCore,
 		settingsGroupQuota, settingsQuotaProbe, settingsQuotaProbeHint,

@@ -633,7 +633,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		let model = await readyModel(envelope: WireFixture.envelope(health: health))
 		XCTAssertEqual(model.notices.map(\.id), ["health.recovery.0", "health"])
 		XCTAssertEqual(model.notices.map(\.severity), [.warning, .error])
-		XCTAssertEqual(model.notices.last?.text, t(DesktopCopy.healthNotice, Int64(1)))
+		XCTAssertEqual(model.notices.last?.text, t(DesktopCopy.healthNotice, Int64(2)))
 	}
 
 	func testClassifiedErrorLeavesUnclassifiedWarningAtWarningSeverity() async {
@@ -650,14 +650,14 @@ final class MenuBarViewModelTests: XCTestCase {
 		let model = await readyModel(envelope: WireFixture.envelope(health: health))
 		XCTAssertEqual(model.notices.map(\.id), ["health.recovery.0", "health"])
 		XCTAssertEqual(model.notices.map(\.severity), [.error, .warning])
-		XCTAssertEqual(model.notices.last?.text, t(DesktopCopy.healthNotice, Int64(1)))
+		XCTAssertEqual(model.notices.last?.text, t(DesktopCopy.healthNotice, Int64(2)))
 	}
 
 	func testSchemaErrorLeavesHookWarningAtWarningSeverity() async {
 		let model = await readyModel(envelope: WireFixture.schemaSignal(refusals: true))
 		XCTAssertEqual(model.notices.map(\.id), ["schema", "health"])
 		XCTAssertEqual(model.notices.map(\.severity), [.error, .warning])
-		XCTAssertEqual(model.notices.last?.text, t(DesktopCopy.healthNotice, Int64(1)))
+		XCTAssertEqual(model.notices.last?.text, t(DesktopCopy.healthNotice, Int64(2)))
 	}
 
 	func testUnrecognizedWarningCodeIsShownVerbatimRatherThanDropped() async {
@@ -1041,10 +1041,10 @@ final class MenuBarViewModelTests: XCTestCase {
 		let model = await readyModel(envelope: WireFixture.envelope(health: WireFixture.failingHealth))
 
 		XCTAssertEqual(model.healthDetail.rows.count, 3)
-		XCTAssertEqual(model.healthDetail.rows[0].status, t(DesktopCopy.healthStatusOK))
-		XCTAssertEqual(model.healthDetail.rows[1].status, t(DesktopCopy.healthStatusWarning))
-		XCTAssertEqual(model.healthDetail.rows[2].status, t(DesktopCopy.healthStatusFailed))
-		XCTAssertEqual(model.healthDetail.rows[2].recovery, "agentdeck usage price update")
+		XCTAssertEqual(model.healthDetail.rows[0].status, t(DesktopCopy.healthStatusWarning))
+		XCTAssertEqual(model.healthDetail.rows[1].status, t(DesktopCopy.healthStatusFailed))
+		XCTAssertEqual(model.healthDetail.rows[1].recovery, "agentdeck usage price update")
+		XCTAssertEqual(model.healthDetail.rows[2].status, t(DesktopCopy.healthStatusOK))
 	}
 
 	func testHealthRecoveryActionsAreClassifiedAndCopyDoesNotChangeHealth() async throws {
@@ -1211,17 +1211,129 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertTrue(model.healthDetail.rows.allSatisfy { $0.actionContent == nil && $0.actionLabel == nil })
 	}
 
-	func testLaunchServicesRecognitionPreservesNoticesAndDisablesActions() async {
+	func testLaunchServicesStaysInHealthDetailWithANameAndDisablesActions() async {
 		for state in ["consistent", "not_applicable", "conflict", "stale", "unknown"] {
 			let warning = !["consistent", "not_applicable"].contains(state)
 			let health: [String: Any] = ["available": true, "status": warning ? "degraded" : "healthy", "healthy": !warning, "problems": warning ? 1 : 0, "warnings": warning ? 1 : 0, "errors": 0, "checks": [["name": "launchservices", "status": warning ? "warning" : "ok", "code": "launchservices_\(state)", "resource": "launchservices_registration", "reason": "launchservices_\(state)"]]]
 			let model = await readyModel(envelope: WireFixture.envelope(health: health))
-			XCTAssertEqual(model.notices.filter { $0.id == "health" }.count, warning ? 1 : 0)
+			XCTAssertFalse(model.notices.contains { $0.id.hasPrefix("health") }, state)
 			XCTAssertEqual(model.healthDetail.rows.count, 1)
-			XCTAssertEqual(model.healthDetail.rows.first?.severity, warning ? .warning : nil)
+			XCTAssertEqual(model.healthDetail.rows.first?.name, t("App registration"))
+			XCTAssertEqual(model.healthDetail.rows.first?.cause, warning ? t(DesktopCopy.healthCodeCauseKeys["launchservices_\(state)"] ?? "") : nil)
+			XCTAssertNil(model.healthDetail.rows.first?.severity, state)
+			XCTAssertEqual(model.healthDetail.rows.first?.status, t(DesktopCopy.healthStatusOK), state)
 			XCTAssertNil(model.healthDetail.rows.first?.actionContent)
 			XCTAssertNil(model.healthDetail.rows.first?.actionLabel)
 		}
+	}
+
+	func testARunningScanIsNotANoticeAndDoesNotHideOtherProblems() async {
+		let scan: [String: Any] = ["name": "scan_lock", "status": "warning", "code": "lock_live", "resource": "scan", "reason": "lock_live", "action_kind": "retry"]
+		let conflict: [String: Any] = ["name": "launchservices", "status": "warning", "code": "launchservices_conflict", "reason": "launchservices_conflict"]
+		let database: [String: Any] = ["name": "database", "status": "warning"]
+		func health(_ checks: [[String: Any]]) -> [String: Any] {
+			["available": true, "status": "degraded", "healthy": false, "problems": checks.count, "warnings": checks.count, "errors": 0, "checks": checks]
+		}
+		let quiet = await readyModel(envelope: WireFixture.envelope(health: health([scan, conflict])))
+		XCTAssertFalse(quiet.notices.contains { $0.id.hasPrefix("health") })
+		XCTAssertEqual(quiet.healthDetail.rows.count, 2)
+
+		let mixed = await readyModel(envelope: WireFixture.envelope(health: health([scan, conflict, database])))
+		XCTAssertEqual(mixed.notices.filter { $0.id.hasPrefix("health") }.map(\.text), [t(DesktopCopy.healthNotice, Int64(1))])
+
+		XCTAssertEqual(mixed.healthDetail.rows.filter { $0.severity != nil }.map(\.name), [t(DesktopCopy.healthCheckNameKeys["database"] ?? "")])
+
+		// Another owner of the state lock, or an unclear scan lock, still shows.
+		let state: [String: Any] = ["name": "state_lock", "status": "warning", "code": "lock_live", "resource": "state", "reason": "lock_live"]
+		let legacy: [String: Any] = ["name": "scan_lock", "status": "warning", "code": "lock_legacy", "resource": "scan", "reason": "lock_legacy"]
+		let shown = await readyModel(envelope: WireFixture.envelope(health: health([state, legacy])))
+		XCTAssertEqual(shown.notices.filter { $0.id.hasPrefix("health.recovery") }.count, 2)
+	}
+
+	func testTheHealthNoticeCountsTheRowsShownAsNotPassed() async {
+		let checks: [[String: Any]] = [
+			["name": "installation", "status": "ok"],
+			["name": "database", "status": "warning"],
+			["name": "launchservices", "status": "warning", "code": "launchservices_unknown", "reason": "launchservices_unknown"],
+			["name": "extensions", "status": "warning", "resource": "extension_inventory", "reason": "extension_stale_inventory"],
+			["name": "prices", "status": "error"],
+		]
+		// The doctor totals may include rows the snapshot does not carry.
+		let health: [String: Any] = ["available": true, "status": "error", "healthy": false, "problems": 9, "warnings": 7, "errors": 2, "checks": checks]
+		let model = await readyModel(envelope: WireFixture.envelope(health: health))
+		let rows = model.healthDetail.rows
+		XCTAssertEqual(rows.map { $0.severity != nil }, [true, true, true, false, false])
+		XCTAssertEqual(rows.map(\.name), ["database", "extensions", "prices", "installation", "launchservices"].map { t(DesktopCopy.healthCheckNameKeys[$0] ?? DesktopCopy.healthExtensions) })
+		XCTAssertEqual(model.notices.last { $0.id == "health" }?.text, t(DesktopCopy.healthNotice, Int64(3)))
+
+		let passed = checks.filter { $0["status"] as? String == "ok" }
+		let mismatched: [String: Any] = ["available": true, "status": "degraded", "healthy": false, "problems": 1, "warnings": 1, "errors": 0, "checks": passed]
+		let none = await readyModel(envelope: WireFixture.envelope(health: mismatched))
+		XCTAssertFalse(none.notices.contains { $0.id == "health" })
+	}
+
+	func testAnInstalledCopyIsNotAProblem() async {
+		for channel in ["homebrew_cask", "homebrew_formula", "make", "local_app", "future_channel"] {
+			let health: [String: Any] = ["available": true, "status": "healthy", "healthy": true, "problems": 0, "warnings": 0, "errors": 0, "checks": [["name": "installation", "status": "ok", "reason": channel]]]
+			let model = await readyModel(envelope: WireFixture.envelope(health: health))
+			XCTAssertTrue(model.notices.isEmpty, channel)
+			XCTAssertEqual(model.healthDetail.rows.map(\.status), [t(DesktopCopy.healthStatusOK)], channel)
+		}
+	}
+
+	func testEveryHealthCheckGoEmitsHasANameInBothLanguages() throws {
+		let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+		let data = try Data(contentsOf: repository.appendingPathComponent("desktop/fixtures/v1/health-vocabulary.json"))
+		let names = try XCTUnwrap((JSONSerialization.jsonObject(with: data) as? [String: [String]])?["names"])
+		XCTAssertFalse(names.isEmpty)
+		let previousLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let previousLocale { setenv("AGENTDECK_TEST_LOCALE", previousLocale, 1) }
+			else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
+		for name in names {
+			let key = try XCTUnwrap(DesktopCopy.healthCheckNameKeys[name], name)
+			XCTAssertNotEqual(t(key), key, name)
+		}
+	}
+
+	func testARecoveryCommandWithoutAClassifiedActionIsShown() async {
+		let health: [String: Any] = ["available": true, "status": "degraded", "healthy": false, "problems": 2, "warnings": 2, "errors": 0, "checks": [
+			["name": "telemetry", "status": "warning", "code": "codex_memories_usage_not_counted", "reason": "codex_memories_usage_not_counted", "recovery_command": "agentdeck telemetry enable --write-codex-config"],
+			["name": "extensions", "status": "warning", "resource": "extension_inventory", "reason": "extension_stale_inventory", "action_kind": "synchronize_inventory", "recovery_command": "agentdeck extension scan"],
+		]]
+		let rows = await readyModel(envelope: WireFixture.envelope(health: health)).healthDetail.rows
+		XCTAssertEqual(rows.map(\.recovery), ["agentdeck telemetry enable --write-codex-config", nil])
+	}
+
+	func testProjectLabelsWithoutADirectoryAreLocalized() {
+		let previousLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let previousLocale { setenv("AGENTDECK_TEST_LOCALE", previousLocale, 1) }
+			else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
+		XCTAssertEqual(DesktopCopy.sessionProjectLabels.map { DesktopCopy.projectLabel($0) }, ["Codex 后台", "Claude 后台", "临时目录", "主目录", "Codex 对话", "Claude 对话"])
+		XCTAssertEqual(DesktopCopy.projectLabel("agent-deck"), "agent-deck")
+		XCTAssertEqual(DesktopCopy.projectLabel("ChatGPT Work"), "ChatGPT Work")
+	}
+
+	func testHealthDetailFoldsThePassedChecks() async throws {
+		let failing: [String: Any] = ["name": "database", "status": "warning"]
+		let passed: [[String: Any]] = ["installation", "prices", "usage_sources", "state_permissions"].map { ["name": $0, "status": "ok"] }
+		func height(_ checks: [[String: Any]]) async -> CGFloat {
+			let health: [String: Any] = ["available": true, "status": "degraded", "healthy": false, "problems": 1, "warnings": 1, "errors": 0, "checks": checks]
+			let model = await readyModel(envelope: WireFixture.envelope(health: health))
+			let hosting = NSHostingView(rootView: HealthCheckListView(model: model).frame(width: 420))
+			hosting.layoutSubtreeIfNeeded()
+			return hosting.fittingSize.height
+		}
+		let one = await height([failing, passed[0]])
+		let four = await height([failing] + passed)
+		XCTAssertEqual(one, four)
+		let alone = await height([failing])
+		XCTAssertGreaterThan(one, alone)
 	}
 
 	// MARK: Menu-bar item

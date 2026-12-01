@@ -40,6 +40,33 @@ final class TelemetrySettingsControllerTests: XCTestCase {
 		XCTAssertEqual(transport.enableCalls, [])
 	}
 
+	func testAFailedLaunchStatusIsRetriedUntilTheListenerStarts() async throws {
+		let supervisor = StubTelemetryListenerSupervisor()
+		let transport = FailingTelemetryStatuses(failures: 2, status: status(listener: "stopped", memories: "on"))
+		let controller = TelemetrySettingsController(transport: transport, supervisor: supervisor, retryDelay: .milliseconds(10))
+		await controller.load()
+		XCTAssertEqual(supervisor.starts, 0)
+		for _ in 0..<500 where supervisor.starts == 0 { try await Task.sleep(for: .milliseconds(10)) }
+		XCTAssertEqual(supervisor.starts, 1)
+		let loads = await transport.loads
+		XCTAssertEqual(loads, 3, "a successful read ends the retries")
+		try await Task.sleep(for: .milliseconds(100))
+		let after = await transport.loads
+		XCTAssertEqual(after, 3)
+		controller.stop()
+	}
+
+	func testStoppingEndsStatusRetries() async throws {
+		let transport = FailingTelemetryStatuses(failures: .max, status: status())
+		let controller = TelemetrySettingsController(transport: transport, supervisor: StubTelemetryListenerSupervisor(), retryDelay: .milliseconds(10))
+		await controller.load()
+		controller.stop()
+		let loads = await transport.loads
+		try await Task.sleep(for: .milliseconds(150))
+		let after = await transport.loads
+		XCTAssertEqual(after, loads)
+	}
+
 	func testMemoriesOffDisablesAnOffSwitchAndKeepsTheListenerStopped() async {
 		let supervisor = StubTelemetryListenerSupervisor()
 		let controller = makeTelemetrySettingsController(
@@ -420,7 +447,9 @@ extension TelemetrySettingsControllerTests {
         XCTAssertNil(controller.receiverURL)
         XCTAssertNil(controller.status)
         XCTAssertFalse(supervisor.isRunning)
-        await controller.load()
+        let finished = expectation(description: "a stopped controller does not resolve its root again")
+        Task { await controller.load(); finished.fulfill() }
+        await fulfillment(of: [finished], timeout: 5)
         XCTAssertTrue(monitors.isEmpty)
     }
 }
@@ -462,4 +491,24 @@ private actor ControlledTelemetryStatuses: TelemetryTransport {
     func loadTelemetryPreview() async -> DesktopQuotaTransportOutcome<DesktopTelemetryPreviewV1> {
         .undecodable
     }
+}
+
+private actor FailingTelemetryStatuses: TelemetryTransport {
+	private(set) var loads = 0
+	private let failures: Int
+	private let status: DesktopTelemetryStatusV1
+
+	init(failures: Int, status: DesktopTelemetryStatusV1) {
+		self.failures = failures
+		self.status = status
+	}
+
+	func loadTelemetryStatus() async -> DesktopQuotaTransportOutcome<DesktopTelemetryStatusV1> {
+		loads += 1
+		return loads <= failures ? .undecodable : .decoded(status)
+	}
+
+	func enableTelemetryReceiver(writeCodexConfig: Bool) async -> DesktopQuotaTransportOutcome<DesktopTelemetryReceiverResultV1> { .undecodable }
+	func disableTelemetryReceiver() async -> DesktopQuotaTransportOutcome<DesktopTelemetryReceiverResultV1> { .undecodable }
+	func loadTelemetryPreview() async -> DesktopQuotaTransportOutcome<DesktopTelemetryPreviewV1> { .undecodable }
 }

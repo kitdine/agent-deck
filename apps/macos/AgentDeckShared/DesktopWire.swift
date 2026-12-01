@@ -1364,14 +1364,37 @@ public struct DesktopSessionScopeRecentV1: Codable, Equatable, Sendable {
 	public let model: String?
 	public let firstAt: String?
 	public let lastAt: String?
+	/// The session's title, on this machine's panel only. Widget storage never carries it.
+	public let title: String?
 	public let origin: DesktopSessionOriginV1
 
 	enum CodingKeys: String, CodingKey {
-		case client, project, model, origin
+		case client, project, model, title, origin
 		case sessionID = "session_id"
 		case firstAt = "first_at"
 		case lastAt = "last_at"
 	}
+}
+
+/// One project's share of the selection. `knownDurationMS` is nil when none of
+/// its sessions has a measurable span.
+public struct DesktopSessionScopeProjectV1: Codable, Equatable, Sendable {
+	public let label: String
+	public let sessions: Int
+	public let knownDurationMS: Int64?
+	public let missingDurationCount: Int
+
+	enum CodingKeys: String, CodingKey {
+		case label, sessions
+		case knownDurationMS = "known_duration_ms"
+		case missingDurationCount = "missing_duration_count"
+	}
+}
+
+/// The projects and sessions the bounded project list leaves out.
+public struct DesktopSessionScopeProjectsMoreV1: Codable, Equatable, Sendable {
+	public let projects: Int
+	public let sessions: Int
 }
 
 /// Recomputed from the selected set. `knownDurationMS` is nil when every
@@ -1424,11 +1447,16 @@ public struct DesktopSessionScopeViewV1: Codable, Equatable, Sendable {
 	public let generatedAt: String?
 	public let originCoverage: DesktopSessionOriginCoverageV1?
 	public let counts: DesktopSessionScopeCountsV1?
+	/// Longest known duration first. With `projectsMore` it adds up to
+	/// `counts.sessions`; producers before the list omit both.
+	public let projects: [DesktopSessionScopeProjectV1]
+	public let projectsMore: DesktopSessionScopeProjectsMoreV1?
 	public let recent: [DesktopSessionScopeRecentV1]
 	public let workSignals: DesktopWorkSignalsV1
 
 	enum CodingKeys: String, CodingKey {
-		case available, reason, selection, counts, recent
+		case available, reason, selection, counts, projects, recent
+		case projectsMore = "projects_more"
 		case `default`
 		case publicationID = "publication_id"
 		case generationID = "generation_id"
@@ -1441,9 +1469,11 @@ public struct DesktopSessionScopeViewV1: Codable, Equatable, Sendable {
 		available: Bool, reason: String?, default defaults: DesktopSessionScopeDefaultV1, selection: DesktopSessionScopeSelectionV1?,
 		publicationID: String?, generatedAt: String?, originCoverage: DesktopSessionOriginCoverageV1?,
 		counts: DesktopSessionScopeCountsV1?, recent: [DesktopSessionScopeRecentV1], workSignals: DesktopWorkSignalsV1,
-		generationID: String? = nil
+		generationID: String? = nil, projects: [DesktopSessionScopeProjectV1] = [], projectsMore: DesktopSessionScopeProjectsMoreV1? = nil
 	) {
 		self.generationID = generationID
+		self.projects = projects
+		self.projectsMore = projectsMore
 		self.available = available
 		self.reason = reason
 		self.default = defaults
@@ -1467,6 +1497,8 @@ public struct DesktopSessionScopeViewV1: Codable, Equatable, Sendable {
 		generatedAt = try container.decodeIfPresent(String.self, forKey: .generatedAt)
 		originCoverage = try container.decodeIfPresent(DesktopSessionOriginCoverageV1.self, forKey: .originCoverage)
 		counts = try container.decodeIfPresent(DesktopSessionScopeCountsV1.self, forKey: .counts)
+		projects = try container.decodeIfPresent([DesktopSessionScopeProjectV1].self, forKey: .projects) ?? []
+		projectsMore = try container.decodeIfPresent(DesktopSessionScopeProjectsMoreV1.self, forKey: .projectsMore)
 		recent = try container.decodeIfPresent([DesktopSessionScopeRecentV1].self, forKey: .recent) ?? []
 		workSignals = try container.decodeIfPresent(DesktopWorkSignalsV1.self, forKey: .workSignals) ?? .unavailable
 		try validate()
@@ -1584,17 +1616,25 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
     public let diagnosticCommand: String?
     public let manualPrerequisite: String?
 
+    /// Values doctor and the desktop projection emit; desktop/fixtures/v1/health-vocabulary.json is
+    /// exported from Go and checked against these sets. An unknown value only disables actions.
     public static let validResources: Set<String> = [
-        "state", "scan", "extension_inventory", "unknown", "launchservices_registration"
+        "claude_project", "codex_active", "codex_archive", "extension_inventory",
+        "launchservices_registration", "scan", "state", "transcript", "unknown"
     ]
 
     public static let validReasons: Set<String> = [
-        "lock_live", "lock_legacy", "lock_owner_unknown", "lock_reclaimable",
-        "extension_state_missing", "extension_discovery_failed", "extension_stale_inventory",
-        "extension_duplicate_id", "extension_managed_drift", "extension_management_anomaly",
-        "extension_native_unavailable", "extension_inventory_unreadable", "extension_fingerprint_update_failed",
-        "launchservices_consistent", "launchservices_conflict", "launchservices_stale",
-        "launchservices_unknown", "launchservices_not_applicable"
+        "claude", "claude,codex", "codex", "codex_memories_usage_not_counted", "executable_unresolved",
+        "extension_discovery_failed", "extension_duplicate_id", "extension_fingerprint_update_failed",
+        "extension_inventory_unreadable", "extension_managed_drift", "extension_management_anomaly",
+        "extension_native_unavailable", "extension_stale_inventory", "extension_state_missing",
+        "homebrew_cask", "homebrew_formula", "launchservices_conflict", "launchservices_consistent",
+        "launchservices_not_applicable", "launchservices_stale", "launchservices_unknown", "local_app",
+        "lock_legacy", "lock_live", "lock_owner_unknown", "lock_reclaimable", "make", "ownership_busy",
+        "path_resolved", "real_root_unresolved", "receipt_invalid", "receipt_missing",
+        "receipt_other_executable", "rollout_invalid", "rollout_limit_exceeded", "rollout_truncated_or_empty",
+        "source_changed", "source_disappeared", "source_permission_denied", "source_unreadable",
+        "state_path_unresolved"
     ]
 
     public static let validManualPrerequisites: Set<String> = [
@@ -1687,19 +1727,12 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
             }
         }
 
-        if failClosed {
-            self.status = "warning"
-            self.actionKind = nil
-            self.recoveryCommand = nil
-            self.resource = decodedResource
-            self.reason = decodedReason
-        } else {
-            self.status = decodedStatus
-            self.actionKind = parsedActionKind
-            self.recoveryCommand = decodedRecovery
-            self.resource = decodedResource
-            self.reason = decodedReason
-        }
+        // The producer decides the status. An unknown value only makes the action unavailable.
+        self.status = decodedStatus
+        self.actionKind = failClosed ? nil : parsedActionKind
+        self.recoveryCommand = failClosed ? nil : decodedRecovery
+        self.resource = decodedResource
+        self.reason = decodedReason
     }
 
     public func encode(to encoder: Encoder) throws {

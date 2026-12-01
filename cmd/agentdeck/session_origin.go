@@ -233,7 +233,7 @@ func (r *sessionSelectionReader) selectSessions(ctx context.Context, selection s
 		}
 		return sessionorigin.Snapshot{}, sessionorigin.ErrSessionsUnavailable
 	}
-	reader := sessionorigin.Reader{Core: r.core, Sessions: r.sessions, StateRoot: r.stateRoot}
+	reader := sessionorigin.Reader{Core: r.core, Sessions: r.sessions, StateRoot: r.stateRoot, Home: projectHome()}
 	if r.coreErr != nil {
 		// Only a core file that was never created is a confirmed empty
 		// classification state; any other open failure is unavailable.
@@ -261,7 +261,32 @@ func stateDatabaseAbsent(stateRoot, name string) bool {
 // plus the additive origin object.
 type sessionListItem struct {
 	session.Metadata
-	Origin *sessionorigin.Origin `json:"origin,omitempty"`
+	Title        string                `json:"title,omitempty"`
+	ProjectLabel string                `json:"project_label,omitempty"`
+	Origin       *sessionorigin.Origin `json:"origin,omitempty"`
+}
+
+func newSessionListItem(value session.Metadata, origin *sessionorigin.Origin) sessionListItem {
+	return sessionListItem{Metadata: value, Title: value.Title, ProjectLabel: value.ProjectLabel, Origin: origin}
+}
+
+// resolveSessionProjects groups an index read outside a selection.
+func resolveSessionProjects(values []session.Metadata) {
+	whole := make([]*session.Metadata, 0, len(values))
+	for i := range values {
+		whole = append(whole, &values[i])
+	}
+	session.ResolveProjects(projectHome(), whole)
+}
+
+// projectHome locates the directories grouping knows by name; without a home
+// they are ordinary directories.
+func projectHome() string {
+	home, err := userHomeDir()
+	if err != nil {
+		return ""
+	}
+	return home
 }
 
 type sessionDocumentItem struct {
@@ -294,7 +319,7 @@ func listItemsFromSnapshot(snapshot sessionorigin.Snapshot) []sessionListItem {
 	items := make([]sessionListItem, 0, len(snapshot.Sessions))
 	for _, value := range snapshot.Sessions {
 		origin := value.Origin
-		items = append(items, sessionListItem{Metadata: value.Metadata, Origin: &origin})
+		items = append(items, newSessionListItem(value.Metadata, &origin))
 	}
 	return items
 }
@@ -393,10 +418,10 @@ func renderScopedSessionList(w io.Writer, page sessionScopedListPage) error {
 			if value.Origin != nil {
 				class = sessionClassLabel(value.Origin.Effective)
 			}
-			rows = append(rows, []string{value.Client, value.SessionID, class, value.Project, value.Model, renderDisplayTime(value.FirstAt), renderDisplayTime(value.LastAt)})
+			rows = append(rows, []string{value.Client, value.SessionID, class, sessionProjectLabel(value.Metadata), value.Model, renderDisplayTime(value.FirstAt), renderDisplayTime(value.LastAt), sessionShowSafe(value.Title)})
 		}
 		zone := displayZoneName()
-		if err := output.WriteASCIITable(w, []string{"CLIENT", "SESSION", "CLASS", "PROJECT", "MODEL", fmt.Sprintf("FIRST (%s)", zone), fmt.Sprintf("LAST (%s)", zone)}, rows); err != nil {
+		if err := output.WriteASCIITable(w, []string{"CLIENT", "SESSION", "CLASS", "PROJECT", "MODEL", fmt.Sprintf("FIRST (%s)", zone), fmt.Sprintf("LAST (%s)", zone), "TITLE"}, rows); err != nil {
 			return err
 		}
 		if err := renderUnknownHint(w, page.hint.meta); err != nil {
@@ -1258,7 +1283,7 @@ func runOriginSourceDisable(ctx context.Context, opts *commandOptions) error {
 	}
 	data := originSourceResult{Source: sessionorigin.SourceClaudeMem, Configured: configured, Enabled: false, MappingCoverage: "unavailable", EvidenceInvalidated: &invalidated}
 	return writeOriginEnvelope(opts, "session.origin_source.disable", data, len(warnings) > 0, warnings, func(w io.Writer) error {
-		text := "ORIGIN SOURCE DISABLED\nSource    claude-mem\nEnabled   no\nEvidence  invalidated; affected sessions default to Work"
+		text := "ORIGIN SOURCE DISABLED\nSource    claude-mem\nEnabled   no\nEvidence  invalidated; its mapped sessions are classified by the built-in rules"
 		if !invalidated {
 			text = "ORIGIN SOURCE DISABLED\nSource    claude-mem\nEnabled   no\nEvidence  invalidation pending; the next session scan applies it"
 		}
@@ -1279,7 +1304,11 @@ func reconcileDisabledOriginSource(ctx context.Context, stateRoot string) error 
 		return err
 	}
 	defer core.Close()
-	_, err = sessionorigin.Reconcile(ctx, core, sessions, sessionorigin.ReconcileOptions{StateRoot: stateRoot})
+	home, err := userHomeDir()
+	if err != nil {
+		return err
+	}
+	_, err = sessionorigin.Reconcile(ctx, core, sessions, sessionorigin.ReconcileOptions{StateRoot: stateRoot, Home: home})
 	return err
 }
 
@@ -1439,7 +1468,7 @@ func originSourceStatuses(in originStatusInputs) ([]originSourceStatus, bool) {
 			}
 		}
 	}
-	partial := in.coreErr != nil || in.configErr != nil || in.receiver == "unknown" || (in.config.ClaudeMem.Enabled() && in.runFound && in.run.Outcome != "ok")
+	partial := in.coreErr != nil || in.configErr != nil || in.receiver == "unknown"
 	return []originSourceStatus{claude, codex}, partial
 }
 
@@ -1469,8 +1498,8 @@ var knownSourceReasons = map[string]string{
 	sourceReasonNotConfigured:      "Optional enhancement not enabled",
 	sourceReasonDisabled:           "Optional enhancement disabled",
 	sourceReasonNotYetRead:         "Waiting for automatic classification",
-	sourceReasonUnavailable:        "Enhancement unavailable; sessions remain in Work",
-	sourceReasonVersionUnsupported: "version unsupported",
+	sourceReasonUnavailable:        "Optional enhancement has no readable data",
+	sourceReasonVersionUnsupported: "Optional enhancement does not support the installed version",
 	sourceReasonConfigUnreadable:   "configuration unreadable",
 	sourceReasonCoreUnavailable:    "AgentDeck state unreadable",
 	sourceReasonReceiverDisabled:   "OTel capture is off",
@@ -1559,10 +1588,11 @@ func scopedSessionList(ctx context.Context, opts *commandOptions, sessions *stor
 	if listErr != nil {
 		return nil, false, listErr
 	}
+	resolveSessionProjects(all)
 	items := make([]sessionListItem, 0, len(all))
 	for _, item := range all {
 		if client == "" || item.Client == client {
-			items = append(items, sessionListItem{Metadata: item})
+			items = append(items, newSessionListItem(item, nil))
 		}
 	}
 	return items, len(all) == 0, nil

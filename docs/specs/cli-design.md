@@ -1466,6 +1466,15 @@ with the App; enabling it does not install a service or an independent engine.
 Status separates configured preference, actual listener, producer configuration,
 received observations, and reconciled usage. HTTP silence does not prove a
 disconnect. Pending or unsupported observations do not increase totals.
+Status uses the state index. For reception without usage, it takes the maximum
+receiver time among the newest 4096 rows in the unmetered state by insertion
+order, including imports in the window. If none is from the receiver, it
+queries the exact receiver maximum in that state. An import-only tail can
+require traversing that state index. A receiver record without
+usage only proves reception: at most one per minute is stored, so a replay of the others
+is counted as unmetered instead of duplicate. Records with token counts and all
+imported records are stored as before. When the App cannot read status at
+launch it retries with increasing delays, so collection still starts.
 
 Codex Memories and exporter configuration are read-only observations of the
 user-level config. Explicit Memories off stops collection without changing the
@@ -2046,7 +2055,7 @@ so valid offsets cannot change effective-time semantics.
 
 Session scanning reads Codex and Claude source logs read-only and stores only:
 
-- session metadata, client, project or worktree, model, and timestamps;
+- session metadata, client, project, model, and timestamps;
 - user-visible prompts;
 - final user-visible assistant replies;
 - normalized searchable text and FTS5 snippets.
@@ -2054,11 +2063,63 @@ Session scanning reads Codex and Claude source logs read-only and stores only:
 Codex session identity accepts canonical `session_meta.payload.id` before legacy
 `payload.session_id`, top-level `session_id`, and `sessionId`. Other payload IDs
 are not session IDs. Established session identity applies before extracting
-ID-less messages. A real `cwd` takes precedence over a `project` fallback; the
-source directory is used only when neither exists. Source cursors retain the
+ID-less messages. A real `cwd` takes precedence over a `project` fallback. A
+Claude source directory is used when neither exists; a Codex rollout directory
+is a date and is never a project. Source cursors retain the
 parser's identity and metadata provenance so append and full scans agree. The
 parser-version upgrade reparses old source projections transactionally on the
 next scan without modifying logs, usage data, or user exclusions.
+
+Project grouping is one function (`session.ProjectGroup`) used by the counts,
+the CLI list and show, the desktop rows, and the Widget summary. The first
+matching rule wins:
+
+1. Every `<home>/Documents/Codex/<YYYY-MM-DD>/<name>` directory, and any
+   directory below one, is `ChatGPT Work`. So is a directory below
+   `<home>/Documents` whose own last component starts with
+   `referenced-chatgpt-conversation-`. The same names anywhere else are
+   ordinary directories.
+2. A worktree belongs to its main repository, and a repository subdirectory to
+   the repository root. Known layouts are `.worktrees`, `.claude/worktrees`,
+   `.t3/worktrees/<repository>/<name>`, and `.codex/worktrees/<name>/<repository>`.
+   A `.git` file found during indexing also names the main repository, and the
+   result is stored in `session_metadata.project_root`, which outlives the
+   directory. A session is grouped by its path alone, and nothing is read, when
+   its directory lies in a privacy-protected home folder (Desktop, Documents,
+   Downloads, Library, Movies, Music, Pictures, compared without case), on
+   another volume or a system path (`/Volumes`, `/Network`, `/System`, `/.vol`
+   and every other mount point), or behind a symbolic link. macOS's own `/tmp`,
+   `/var` and `/etc` links are resolved by name first. An arbitrary symbolic
+   link and its physical target can appear as separate projects.
+3. A claude-mem observer directory is `claude-mem`.
+4. A Codex session known only from telemetry, without a directory, is
+   `Codex background` while it is classified Auxiliary, and `Codex chats`
+   otherwise.
+5. A Claude session at `/` that only the SDK wrote and that holds only local
+   commands is `Claude background`.
+6. A system temporary directory is `Temporary folders`.
+7. `/` and the home directory itself are `Home folder`.
+8. Any other directory is its full path, shown by its last component. Two
+   directories with the same name stay separate projects.
+9. A session without a directory first inherits one from another copy of the
+   session, its turn context, or its parent thread; otherwise it is
+   `Codex chats` or `Claude chats`. No row is left without a project.
+
+Only the label reaches the desktop wire, the Widget, the App Group, and
+telemetry; the app translates the six generic labels. The local CLI's
+`session list` and `session show` JSON keeps its published `project` and
+`source_path` fields beside `project_label`. A portable backup that includes
+sessions keeps the index's recorded `project` and `source_path` and drops every
+resolved path. Grouping never uses the network.
+
+A session title is read from Codex `session_index.jsonl` (`thread_name`, last
+entry) or Claude `custom-title`, then `ai-title`, records. It is one line, has
+control characters removed, and holds at most 80 characters. Titles appear only
+in the local panel and `session list` and `session show`. They are not in the
+App Group payload, portable backups, or telemetry, and an unreadable title
+source leaves the title empty. A changed `session_index.jsonl` schedules a
+session pass by itself, and only changed titles are written. A restored index
+reads titles and repository roots again from the sources it finds.
 
 It must not index system prompts, developer-only instructions, hidden
 reasoning, tool arguments, tool results, credentials, authentication fields,
@@ -2175,10 +2236,27 @@ telemetry settlement and rule-version changes refresh derived classifications.
 `unknown/origin_metadata_missing` indicates that no derived result is available
 yet. Task children without confirmed purpose remain visible as Work.
 
-The ordered rules are:
+The ordered rules need no configuration and do not depend on a plugin version
+or database:
 
-- `claude-mem-sdk-map-v1` uses an enabled optional adapter's exact session
-  mapping to classify auxiliary activity.
+- `claude-mem-observer-path-v1` classifies Auxiliary when every indexed copy's
+  normalized project lies in `<home>/.claude-mem/observer-sessions`, or in
+  `observer-sessions` of a configured data directory. Without a recorded
+  working directory, the Claude log directory name of that path is equivalent.
+  Other directories of `~/.claude-mem` and same-named directories elsewhere
+  stay Work.
+- `claude-local-command-v2` classifies Auxiliary when every copy is a fully read
+  Claude session at `/`, all of whose entry points are `sdk-cli`, that holds
+  local-command records and neither a prompt nor a model call (`<synthetic>` is
+  not a model call). A command a person types in an interactive session stays
+  Work. A later prompt, model call or other entry point returns the session to
+  Work on the next pass.
+- `codex-guardian-review-v1` classifies Auxiliary when session metadata has
+  `thread_source` `guardian_review` and `source.subagent.other` `guardian`.
+  Other Codex subagents stay Work.
+- `claude-mem-sdk-map-v1` uses the exact session mapping of an explicitly
+  configured claude-mem adapter. It is optional: an unconfigured, unreadable or
+  unsupported source adds no diagnostic to any session.
 - `codex-otel-tui-background-v1` infers Auxiliary for admitted OTel-owned
   `codex-app-server/codex-tui` and `codex-app-server/T3_Code` conversations. A rollout-less TUI main session
   can also match this inference.
@@ -2226,9 +2304,51 @@ the new defaults.
 Source status exposes `builtin_rules` in priority order. Its Codex row reports
 `background_sessions` for inferred TUI auxiliary sessions and
 `otel_owned_sessions` for all numerically OTel-owned sessions. The rule version
-names the TUI rule. Unconfigured or disabled claude-mem is a neutral optional
-enhancement state. Core/config/receiver read failures and enabled adapter
-unavailable, unsupported or partial runs retain partial diagnostics.
+names the TUI rule. claude-mem is a neutral optional source in every state,
+including unavailable, unsupported and partial runs. Core, configuration and
+receiver read failures retain partial diagnostics.
+
+The session index stores content-free record facts per copy in
+`session_metadata.record_facts`. A row written by an earlier release has none;
+the first writable classification pass completes it and its start time from
+its source. Ordinary sources are visited in chunks of about 4 MiB. Each
+pass has a 30-second deadline. A compressed visit uses one open decoder
+until its facts are decided or the pass deadline arrives. Without a valid
+tail anchor, the decoder must reach the indexed cursor even when the facts
+are already decided. The unread rest is kept in
+`session_fact_progress` and the next pass continues there without any change to
+the source. An unfinished pass leaves no watch checkpoint, so `watch` runs
+again. Records over 8 MiB are streamed for short metadata fields with a
+4 KiB per-value limit measured in source bytes, including escapes. Skipped
+string contents are not checked for invalid escapes. Time, classification,
+and missing working directories are evaluated independently. A Codex copy
+keeps reading to find its own working directory. At EOF it can inherit the
+same source fallback as normal indexing. Repairs leave the
+scan cursor untouched and validate the open file generation and indexed
+identity, cursor, and anchors before writing. A stale plan stays pending.
+A source that fails to read remains pending for at most three attempts per
+file generation. Compressed visits continue on one open decoder until the
+internal deadline. Reaching that deadline with forward progress keeps the
+checkpoint and consumes no read attempt. Three consecutive replay deadlines
+at the same offset suspend repair for that generation.
+
+A scan, rebuild, or fact repair keeps up to eight distinct previous start
+times per source copy when it corrects the start of the same generation.
+Continuity requires the same file identity, no shrink, and matching first
+and last 4 KiB of the indexed range, measured in decoded bytes for compressed
+sources. The tail digest includes its cursor. A missing or unmatched cursor
+means an older writer last committed the source. Bounded fact repair revisits
+those rows once and writes the current tail. A stale tail at the same cursor
+can be replaced when the file's change time and other identity facts match
+the indexed generation. Changing from a plain source to
+a compressed representation with another inode starts a separate alias history.
+An override matches any copy's current start or a retained alias. An unknown
+start permits a limited session-ID binding and is retained as an alias
+when corrected. Reconciliation can normalize a match to the earliest current
+start while its digest and user revision still match. Normalization leaves
+the aliases and user revision in place. Portable restore can reactivate a
+non-limited binding using the same current starts and aliases. An untimed
+record preserves an already known start.
 
 A user override (`work` or `auxiliary`, never `unknown`) is stored in core,
 takes precedence for `effective`, and preserves the automatic value and its
@@ -2302,7 +2422,11 @@ pagination reports `selected_session_count` beside the document total.
 Write errors are `origin_conflict`, `origin_identity_unavailable`,
 `origin_write_failed`, and `origin_write_unknown` (exit 1; the last keeps the
 request ID so the receipt can be read back). Desktop wire v1 gains an additive
-`session_scope_view`; JSON-only `desktop session-scope` reads one explicit
+`session_scope_view`, whose `recent[]` may carry `title` and whose optional
+`projects[]` (`label`, `sessions`, `known_duration_ms`,
+`missing_duration_count`) holds at most 12 projects, longest first, with
+`projects_more` (`projects`, `sessions`) for the rest; their sessions add up to
+`counts.sessions`. JSON-only `desktop session-scope` reads one explicit
 scope, or every client and period with `--batch`, from committed state. The
 App Group gains a bounded `session_scope_summary` without IDs, projects,
 models, overrides, or paths; a snapshot without it leaves only the Widget's
@@ -2310,6 +2434,22 @@ session row unavailable. Classification/control DTOs and the App Group summary
 never contain the configured data root, source paths, session content, or
 credentials; existing session list/search/show content remains governed by
 its own output contract.
+
+A bounded selection counts a session when its last activity is in
+`[start, end)` on the existing local calendar. Counts use the known
+milliseconds between `max(first, start)` and `min(last, end)`, and both
+the average and project durations use the same clipped spans. Projects
+sort by clipped duration. In the desktop legacy `sessions.periods` family,
+total, median and project duration use the same clipped spans before
+conversion to the existing whole-second fields. Unreadable timestamps or
+a last timestamp before the first are missing durations. Selected sessions
+with missing duration are counted and do not enter duration averages or
+medians. Calendar boundaries retain DST transitions. An unbounded selection
+uses complete spans. Individual timestamps and the displayed individual
+session span remain complete. On the upgrade day, cached `sessions.periods`
+may use the previous duration rules until the first scan republishes the
+snapshot. The current desktop interface takes period durations from the live
+scope view.
 
 The desktop bootstrap response carries the bounded Widget batch for the
 supported client/period combinations. The host reuses that batch when the
@@ -2348,7 +2488,7 @@ coherent refresh result with:
   totals, nullable complete and known costs, explicit `pricing_complete`, an
   unpriced-component count, and usage-level warnings;
 - `sessions.available`, total indexed sessions, and at most `recent-limit`
-  stable recent rows containing client, session ID, project basename, model,
+  stable recent rows containing client, session ID, project label, model,
   and first/last times;
 - `sessions.work_signals.activity`, `.workflow`, and `.tooling`, each an
   additive family with its own `available` flag and bounded `items[]` keyed by
@@ -2441,11 +2581,17 @@ write action; it holds no state of its own that matters.
   `Not captured yet` form only when that family is unavailable; an otherwise
   captured scope with no item renders an honest empty or em-dash state without
   hiding captured sibling families.
+- **Health notices.** A running scan (`scan_lock` / `lock_live`) and any
+  `launchservices` state are shown in Health as normal rows and are not counted
+  in the notice strip; every other warning and error still is. The count in the
+  health notice is the number of rows Health shows as not passed. Health lists
+  those rows first and folds the rest behind one "N checks passed" row. Serving a persisted publication re-evaluates its lock and `installation`
+  rows.
 - **Schema-ahead presentation.** A health check with code `schema_ahead` adds
   one error notice opening Health, after offline/failing notices. It suppresses
   only the partial notice and `provider_unavailable` / `usage_unavailable`;
-  independent warnings, including `sessions_unavailable`, remain. A health-count
-  notice is retained when `health.problems > 1`. Unavailable panel bodies,
+  independent warnings, including `sessions_unavailable`, remain. The
+  health-count notice remains when another check did not pass. Unavailable panel bodies,
   provider footer and switching popover name the cause. Health discloses localized
   upgrade prose and, when both numbers are present, the version pair, without a
   copy button;
@@ -3111,7 +3257,7 @@ LaunchServices database scan or proof of which bundle the OS selected.
 | `launchservices_consistent` | `ok` | Both sources are complete, nonempty, include readable canonical bundles and contain only matching live copies. Consistency is limited to the returned-source scope. |
 | `launchservices_conflict` | `warning` | Complete evidence includes a live copy whose version or build differs from its source's canonical bundle. This is a possible registration conflict, not Widget failure causality. |
 | `launchservices_stale` | `warning` | Complete evidence includes a returned path that is missing, without a differing live build. This is observed stale evidence, not an exhaustive inventory. |
-| `launchservices_unknown` | `warning` | A required source, control or metadata read is incomplete or inconclusive. Positive observations remain visible. |
+| `launchservices_unknown` | `ok` | A required source, control or metadata read is incomplete or inconclusive, including a timeout. This is not a problem and proves nothing. Positive observations remain visible. |
 | `launchservices_not_applicable` | `ok` | Unsupported platform or genuinely absent canonical host; this makes no OS-health claim. |
 
 Unknown takes precedence over conflict, then stale, then consistent. Empty
@@ -3167,8 +3313,8 @@ The desktop wire-v1 health DTO retains its existing safe fields and counts and
 recognizes the new resource and five reasons. It excludes registration paths,
 versions/builds, source details and raw output. This check sets no recovery,
 count or action metadata and enables no copyable action. Consistent and
-not-applicable preserve `ok` with no warning notice; conflict, stale and unknown
-preserve warnings. Future unknown tokens retain existing fail-closed handling.
+not-applicable and unknown preserve `ok`; conflict and stale preserve warnings,
+shown as described in Health notices. Future unknown tokens only disable actions.
 No GUI layout or automatic recovery is introduced. Diagnosis does not certify
 WidgetTimeline operation, collision causality or actual system recovery.
 
@@ -3234,7 +3380,9 @@ later successful scan clears the incomplete-sync marker.
 Desktop wire version 1 adds `resource`, `reason`, `action_kind`,
 `diagnostic_command`, and `manual_prerequisite` to health checks while
 retaining recovery and count fields. Missing additive fields decode safely;
-unknown values fail closed without a copyable recovery action. The menu bar
+an unknown resource, reason or action only makes the action unavailable, and the
+producer's status and counts stand. `desktop/fixtures/v1/health-vocabulary.json`,
+exported from Go, holds every value the checks emit. The menu bar
 only copies classified commands or localized safety prose. A notice clears
 only after a later accepted snapshot proves the condition cleared.
 
@@ -3493,6 +3641,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 39 | 2026-11-30 | Classifies claude-mem observer, local-command-only Claude and Codex guardian-review sessions as Auxiliary through built-in rules without configuration; claude-mem mapping becomes a neutral optional source. Adds content-free session record facts with bounded completion of earlier index rows, keeps session starts from untimed records, bounds telemetry status and stored records without usage, and keeps running scans and other registered builds out of the notice strip. `launchservices_unknown` becomes an `ok` check, and the health notice counts the rows Health shows as not passed. Sessions are grouped into projects by one function that joins worktrees and repository subdirectories to their repository, and no session is left without a project; `session list`, `session show`, and the desktop scope view add local titles, `project_label`, `projects[]`, and `projects_more`. Portable backups drop titles. Period aggregates use only the portion of each selected session inside the calendar window, and individual spans remain complete. |
 | 38 | 2026-11-29 | Reconciles claude-local-quota (core schema 39): Claude quota reads the non-credential account and quota cache fields of the local `.claude.json` first and schedules background `claude -p /usage` by cache age and recent resets; per-window sources and observation times, `claude_local_cache` and `claude_local_config` source values, `seven_day_model:<slug>` window keys; Claude `attribution_confirmed` and three-valued `identity.quota_association`; `agentdeck quota` merges the local cache in memory without probing or writing and prints no reset-allowance line when neither count is readable; explicit Claude samples may take local endpoints and write the ordinary cache only for the baseline account, with the earlier rules when no local account object is read; unified Codex and Claude quota card and Widget layout, and one window percentage format in the menu bar, the Widget and `agentdeck quota` text. Credentials, the OAuth usage API and account endpoints stay out of scope. |
 | 37 | 2026-11-16 | Reconciles the v0.7.0 five-member contract, including scan/serving snapshots and version-tolerant OTel behavior whose earlier document revisions had no changelog rows. Clarifies core schema 35 versus the separate session index, automatic writable-open migration, Codex-only parser-8 replay, bounded OTel re-admission and pre-receipt installation registration. Pricing redesign and OpenCode support remain excluded; historical rows and accepted limits are preserved. Publication is a separate release boundary. |
 | 36 | 2026-11-16 | Reconciles installed-state-ownership: single path/channel receipt, isolated non-owner state and client-write guard, lock-bound access/handoff, formula claim/renewal, local installer conditional cleanup, Homebrew-owned Cask lifecycle and bounded same-path busy registration. Adds the two ownership error codes and doctor checks while preserving installed normal access, version/wire and schema-ahead contracts. Installation metadata is not portable state; Cask/PlugInKit limitations and the explicit A5 real dual-App waiver remain stated. This is a MINOR behavior change, with no release version assigned here. |

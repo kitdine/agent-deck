@@ -31,8 +31,20 @@
           "counts": {
             "sessions": 7,
             "projects": 1,
-            "known_duration_ms": 8400000,
+            "known_duration_ms": 41400000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 7,
+              "known_duration_ms": 41400000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -99,8 +111,20 @@
           "counts": {
             "sessions": 18,
             "projects": 1,
-            "known_duration_ms": 21600000,
+            "known_duration_ms": 60000000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 18,
+              "known_duration_ms": 60000000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -167,8 +191,20 @@
           "counts": {
             "sessions": 24,
             "projects": 1,
-            "known_duration_ms": 28800000,
+            "known_duration_ms": 67200000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 24,
+              "known_duration_ms": 67200000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -235,8 +271,20 @@
           "counts": {
             "sessions": 3,
             "projects": 1,
-            "known_duration_ms": 3600000,
+            "known_duration_ms": 36600000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 3,
+              "known_duration_ms": 36600000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -244,7 +292,7 @@
               "session_id": "codex-00",
               "project": "project",
               "model": "synthetic",
-              "first_at": "2026-08-13T09:10:00Z",
+              "first_at": "2026-08-12T22:30:00Z",
               "last_at": "2026-08-13T09:30:00Z",
               "origin": {
                 "automatic": "auxiliary",
@@ -303,8 +351,20 @@
           "counts": {
             "sessions": 6,
             "projects": 1,
-            "known_duration_ms": 7200000,
+            "known_duration_ms": 45600000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 6,
+              "known_duration_ms": 45600000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -312,7 +372,7 @@
               "session_id": "codex-00",
               "project": "project",
               "model": "synthetic",
-              "first_at": "2026-08-13T09:10:00Z",
+              "first_at": "2026-08-12T22:30:00Z",
               "last_at": "2026-08-13T09:30:00Z",
               "origin": {
                 "automatic": "auxiliary",
@@ -371,8 +431,20 @@
           "counts": {
             "sessions": 10,
             "projects": 1,
-            "known_duration_ms": 12000000,
+            "known_duration_ms": 50400000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 10,
+              "known_duration_ms": 50400000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -380,7 +452,7 @@
               "session_id": "codex-00",
               "project": "project",
               "model": "synthetic",
-              "first_at": "2026-08-13T09:10:00Z",
+              "first_at": "2026-08-12T22:30:00Z",
               "last_at": "2026-08-13T09:30:00Z",
               "origin": {
                 "automatic": "auxiliary",
@@ -441,6 +513,18 @@
             "projects": 1,
             "known_duration_ms": 4800000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 4,
+              "known_duration_ms": 4800000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -510,6 +594,18 @@
             "known_duration_ms": 14400000,
             "missing_duration_count": 0
           },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 12,
+              "known_duration_ms": 14400000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
+          },
           "recent": [
             {
               "client": "claude",
@@ -578,6 +674,18 @@
             "known_duration_ms": 16800000,
             "missing_duration_count": 0
           },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 14,
+              "known_duration_ms": 16800000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
+          },
           "recent": [
             {
               "client": "claude",
@@ -645,8 +753,20 @@
           "counts": {
             "sessions": 4,
             "projects": 1,
-            "known_duration_ms": 4800000,
+            "known_duration_ms": 37800000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 4,
+              "known_duration_ms": 37800000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -713,8 +833,20 @@
           "counts": {
             "sessions": 8,
             "projects": 1,
-            "known_duration_ms": 9600000,
+            "known_duration_ms": 48000000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 8,
+              "known_duration_ms": 48000000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -781,8 +913,20 @@
           "counts": {
             "sessions": 12,
             "projects": 1,
-            "known_duration_ms": 14400000,
+            "known_duration_ms": 52800000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 12,
+              "known_duration_ms": 52800000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -849,8 +993,20 @@
           "counts": {
             "sessions": 1,
             "projects": 1,
-            "known_duration_ms": 1200000,
+            "known_duration_ms": 34200000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 1,
+              "known_duration_ms": 34200000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -858,7 +1014,7 @@
               "session_id": "codex-00",
               "project": "project",
               "model": "synthetic",
-              "first_at": "2026-08-13T09:10:00Z",
+              "first_at": "2026-08-12T22:30:00Z",
               "last_at": "2026-08-13T09:30:00Z",
               "origin": {
                 "automatic": "auxiliary",
@@ -917,8 +1073,20 @@
           "counts": {
             "sessions": 2,
             "projects": 1,
-            "known_duration_ms": 2400000,
+            "known_duration_ms": 40800000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 2,
+              "known_duration_ms": 40800000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -926,7 +1094,7 @@
               "session_id": "codex-00",
               "project": "project",
               "model": "synthetic",
-              "first_at": "2026-08-13T09:10:00Z",
+              "first_at": "2026-08-12T22:30:00Z",
               "last_at": "2026-08-13T09:30:00Z",
               "origin": {
                 "automatic": "auxiliary",
@@ -985,8 +1153,20 @@
           "counts": {
             "sessions": 5,
             "projects": 1,
-            "known_duration_ms": 6000000,
+            "known_duration_ms": 44400000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 5,
+              "known_duration_ms": 44400000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -994,7 +1174,7 @@
               "session_id": "codex-00",
               "project": "project",
               "model": "synthetic",
-              "first_at": "2026-08-13T09:10:00Z",
+              "first_at": "2026-08-12T22:30:00Z",
               "last_at": "2026-08-13T09:30:00Z",
               "origin": {
                 "automatic": "auxiliary",
@@ -1055,6 +1235,18 @@
             "projects": 1,
             "known_duration_ms": 3600000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 3,
+              "known_duration_ms": 3600000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -1124,6 +1316,18 @@
             "known_duration_ms": 7200000,
             "missing_duration_count": 0
           },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 6,
+              "known_duration_ms": 7200000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
+          },
           "recent": [
             {
               "client": "claude",
@@ -1191,6 +1395,18 @@
             "projects": 1,
             "known_duration_ms": 8400000,
             "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 7,
+              "known_duration_ms": 8400000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
           },
           "recent": [
             {
@@ -1261,6 +1477,18 @@
         "projects": 1,
         "known_duration_ms": 3600000,
         "missing_duration_count": 0
+      },
+      "projects": [
+        {
+          "label": "project",
+          "sessions": 3,
+          "known_duration_ms": 3600000,
+          "missing_duration_count": 0
+        }
+      ],
+      "projects_more": {
+        "projects": 0,
+        "sessions": 0
       },
       "recent": [
         {

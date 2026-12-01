@@ -118,7 +118,8 @@ func TestScopesPartitionTheCanonicalSet(t *testing.T) {
 	}
 	// Projects are a set union, not a sum: /w/alpha is shared by c-1 and x-1;
 	// the canonical copy of c-1 is the higher-priority /w/alpha one.
-	if work.Counts.Projects != 2 || aux.Counts.Projects != 1 || all.Counts.Projects != 3 {
+	// bg-1 and bg-2 of Codex are known from telemetry alone; bg-2 is Work.
+	if work.Counts.Projects != 3 || aux.Counts.Projects != 2 || all.Counts.Projects != 5 {
 		t.Fatalf("projects work=%d aux=%d all=%d", work.Counts.Projects, aux.Counts.Projects, all.Counts.Projects)
 	}
 	// Durations recomputed per set: work = c-1 60m + x-1 45m + bg-2; claude/bg-1
@@ -869,4 +870,17 @@ func TestSchema34ReadOnlyKeepsLegacyOriginUntilNormalUpgrade(t *testing.T) {
 	s.core = upgraded
 	s.reconcile(t, ReconcileOptions{})
 	s.wantOrigin(t, "codex", "legacy-exec", ClassWork, ReasonDefaultWork, RuleCodexOTelExecWorkV1)
+}
+
+func TestProjectWithKnownZeroSortsBeforeMissingDuration(t *testing.T) {
+	projects := countProjects([]SelectedSession{
+		{Metadata: session.Metadata{ProjectID: "a-missing", ProjectLabel: "Missing", LastAt: "2026-11-30T10:00:00Z"}},
+		{Metadata: session.Metadata{ProjectID: "z-known", ProjectLabel: "Known zero",
+			FirstAt: "2026-11-30T10:00:00Z", LastAt: "2026-11-30T10:00:00Z"}},
+	}, time.Time{}, time.Time{})
+	if len(projects) != 2 || projects[0].Label != "Known zero" || projects[0].KnownDurationMS == nil ||
+		*projects[0].KnownDurationMS != 0 || projects[1].Label != "Missing" ||
+		projects[1].KnownDurationMS != nil || projects[1].MissingDurationCount != 1 {
+		t.Fatalf("project order or zero/missing distinction: %+v", projects)
+	}
 }

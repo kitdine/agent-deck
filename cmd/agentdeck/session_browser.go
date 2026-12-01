@@ -622,7 +622,7 @@ func sessionBrowserStyledRows(item session.Metadata, class string, selected bool
 	client := sessionViewerKnown(item.Client)
 	id := sessionViewerKnown(item.SessionID)
 	model := sessionViewerKnown(item.Model)
-	project := sessionProjectLabel(item.Project)
+	project := sessionProjectLabel(item)
 	last := sessionViewerKnown(renderSessionDocumentTime(item.LastAt))
 	if class != "" {
 		// The category is a word, never only a color, and is never truncated.
@@ -672,7 +672,7 @@ func sessionBrowserColumns(values []string, layout sessionBrowserLayout, colors 
 func sessionBrowserPreview(item session.Metadata, width int, p usageTextPrimitives) string {
 	client := sessionViewerKnown(item.Client)
 	model := sessionViewerKnown(item.Model)
-	project := sessionProjectLabel(item.Project)
+	project := sessionProjectLabel(item)
 	last := sessionViewerKnown(renderSessionDocumentTime(item.LastAt))
 	if sessionBrowserLayoutFor(width).compact {
 		separator := " · "
@@ -697,7 +697,7 @@ func sessionBrowserRow(item session.Metadata, width int) string {
 	client := sessionViewerKnown(terminaloutput.SanitizeTerminalCell(item.Client))
 	id := sessionViewerKnown(terminaloutput.SanitizeTerminalCell(item.SessionID))
 	model := sessionViewerKnown(terminaloutput.SanitizeTerminalCell(item.Model))
-	project := sessionProjectLabel(item.Project)
+	project := sessionProjectLabel(item)
 	last := sessionViewerKnown(renderSessionDocumentTime(item.LastAt))
 	if layout.compact {
 		identity := strings.TrimSpace(client + "/" + id)

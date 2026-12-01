@@ -566,10 +566,10 @@ func TestIntegratedAcceptanceIncrementalEqualsFullRebuild(t *testing.T) {
 	}
 }
 
-// AC7 (joint failure): when the maintenance source cannot be read, its
-// candidates become unknown with a stated reason on every surface, nothing is
-// reported as complete or as auxiliary by stale evidence, the other source
-// and all usage are untouched, and the next readable scan recovers.
+// AC7 (joint failure): when the optional maintenance source cannot be read, no
+// session stays auxiliary by stale evidence, the rest keep their default and
+// complete coverage, origin-source status alone names the failure, the other
+// source and all usage are untouched, and the next readable scan recovers.
 func TestIntegratedAcceptanceUnreadableSourceDegradesAndRecovers(t *testing.T) {
 	c := newCohort(t)
 	c.ready(t)
@@ -585,19 +585,19 @@ func TestIntegratedAcceptanceUnreadableSourceDegradesAndRecovers(t *testing.T) {
 	c.assertSurfaces(t, "source unreadable", degraded)
 	view := c.run(t, "--format", "json", "desktop", "session-scope", "--scope", "work", "--client", "claude", "--period", "today", "--recent-limit", "20", "--as-of", cohortAsOf)["data"].(map[string]any)
 	coverage := view["origin_coverage"].(map[string]any)
-	if coverage["complete"] != false || !reflect.DeepEqual(coverage["reasons"], []any{"origin_source_unavailable"}) {
-		t.Fatalf("unreadable source reported as complete coverage: %#v", coverage)
+	if coverage["complete"] != true || !reflect.DeepEqual(coverage["reasons"], []any{}) {
+		t.Fatalf("an unreadable optional source left a coverage gap: %#v", coverage)
 	}
 	for _, item := range view["recent"].([]any) {
-		if origin := item.(map[string]any)["origin"].(map[string]any); origin["reason_code"] != "origin_source_unavailable" {
-			t.Fatalf("claude candidate lacks the unavailable reason: %#v", item)
+		if origin := item.(map[string]any)["origin"].(map[string]any); origin["reason_code"] != "default_work" {
+			t.Fatalf("claude candidate is not work by default: %#v", item)
 		}
 	}
 	otel := c.run(t, "--format", "json", "desktop", "session-scope", "--scope", "auxiliary", "--client", "codex", "--period", "today", "--as-of", cohortAsOf)["data"].(map[string]any)
 	if otel["origin_coverage"].(map[string]any)["complete"] != true || otel["counts"].(map[string]any)["sessions"] != float64(1) {
 		t.Fatalf("the unaffected source lost its classification: %#v", otel)
 	}
-	c.assertCLICoverage(t, "source unreadable", []any{"origin_source_unavailable"})
+	c.assertCLICoverage(t, "source unreadable", []any{})
 	for _, item := range c.run(t, "--format", "json", "session", "origin-source", "status")["data"].(map[string]any)["sources"].([]any) {
 		if source := item.(map[string]any); source["source"] == "claude-mem" && (source["available"] != false || source["reason_code"] != "source_unavailable") {
 			t.Fatalf("claude-mem status = %#v", source)

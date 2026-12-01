@@ -25,6 +25,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/platform"
 	providerpkg "github.com/kitdine/agent-deck/internal/provider"
 	"github.com/kitdine/agent-deck/internal/quota"
+	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -384,6 +385,15 @@ func TestBackupIncludesSessionsOnlyWhenRequested(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = session.ReplaceDocuments(ctx, sessions.DB, "claude", "titled", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sessions.DB.ExecContext(ctx, `UPDATE session_metadata SET custom_title='private session title',project_root='/private-machine/repository'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sessions.DB.ExecContext(ctx, `INSERT INTO session_fact_progress VALUES('x','i',1,'h',0,'','{"rows":{"s":{"project":"/private-machine/partial"}}}')`); err != nil {
+		t.Fatal(err)
+	}
 	if err = sessions.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -402,6 +412,10 @@ func TestBackupIncludesSessionsOnlyWhenRequested(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "restored")
 	if _, err = Restore(ctx, archive, target, "passphrase", syntheticMachineIdentity("target-machine")); err != nil {
 		t.Fatal(err)
+	}
+	restoredBytes, err := os.ReadFile(filepath.Join(target, sessionsName))
+	if err != nil || strings.Contains(string(restoredBytes), "private session title") || strings.Contains(string(restoredBytes), "/private-machine/") || !strings.Contains(string(restoredBytes), "titled") {
+		t.Fatalf("titles and resolved paths must stay on this machine: %v", err)
 	}
 	restoredCore, err := store.OpenReadOnly(ctx, target)
 	if err != nil {

@@ -1909,7 +1909,7 @@ func sessionInventoryFingerprint(home string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return ingest.FingerprintSources(sources), nil
+	return session.InventoryFingerprint(home, sources), nil
 }
 
 func sessionWatchFingerprint(ctx context.Context, stateRoot, home string) (string, error) {
@@ -2733,8 +2733,20 @@ type sessionSearchPage struct {
 	NextCommand string                        `json:"-"`
 }
 
-type sessionShowPage struct {
+// sessionShowResult adds the fields session.Result leaves out because they
+// stay on this machine.
+type sessionShowResult struct {
 	session.Result
+	Title        string `json:"title,omitempty"`
+	ProjectLabel string `json:"project_label,omitempty"`
+}
+
+func newSessionShowResult(value session.Result) sessionShowResult {
+	return sessionShowResult{Result: value, Title: value.Title, ProjectLabel: value.ProjectLabel}
+}
+
+type sessionShowPage struct {
+	sessionShowResult
 	Usage             *usage.SessionSummary         `json:"usage,omitempty"`
 	Invocations       []usage.SessionInvocation     `json:"invocations,omitempty"`
 	Pagination        map[string]session.Pagination `json:"pagination,omitempty"`
@@ -2982,11 +2994,11 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 			return nil, err
 		}
 		client := showClient
+		items, err := session.List(ctx, s.DB)
+		if err != nil {
+			return nil, err
+		}
 		if client == "" {
-			items, err := session.List(ctx, s.DB)
-			if err != nil {
-				return nil, err
-			}
 			for _, item := range items {
 				if item.SessionID == args[0] {
 					if client != "" && client != item.Client {
@@ -3005,6 +3017,12 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				return nil, sessionShowNotFound(ctx, opts, client, args[0])
 			}
 			return nil, err
+		}
+		resolveSessionProjects(items)
+		for _, item := range items {
+			if item.Client == metadata.Client && item.SessionID == metadata.SessionID {
+				metadata = item
+			}
 		}
 		if showInteractive {
 			input := opts.stdin.(*os.File)
@@ -3078,9 +3096,9 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 		}
 		if opts.format == "json" && !pagingExplicit {
 			if showTokens || (showActivity && activityWarning != "") || sourceStale {
-				return sessionShowPage{Result: result, Usage: sessionUsage, Invocations: invocations, ActivityRequested: showActivity, ActivityWarning: activityWarning, SourceStale: sourceStale}, nil
+				return sessionShowPage{sessionShowResult: newSessionShowResult(result), Usage: sessionUsage, Invocations: invocations, ActivityRequested: showActivity, ActivityWarning: activityWarning, SourceStale: sourceStale}, nil
 			}
-			return result, nil
+			return newSessionShowResult(result), nil
 		}
 		pagination := map[string]session.Pagination{"documents": documentsPagination}
 		nextPagination := documentsPagination
@@ -3096,7 +3114,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				nextPagination = invocationPagination
 			}
 		}
-		return sessionShowPage{Result: result, Usage: sessionUsage, Invocations: invocations, Pagination: pagination, NextCommand: sessionNextCommand(opts.stateDir, "show", client, args[0], showActivity, showTokens, nextPagination), ActivityRequested: showActivity, ActivityWarning: activityWarning, SourceStale: sourceStale}, nil
+		return sessionShowPage{sessionShowResult: newSessionShowResult(result), Usage: sessionUsage, Invocations: invocations, Pagination: pagination, NextCommand: sessionNextCommand(opts.stateDir, "show", client, args[0], showActivity, showTokens, nextPagination), ActivityRequested: showActivity, ActivityWarning: activityWarning, SourceStale: sourceStale}, nil
 	})}
 	show.Flags().StringVar(&showClient, "client", "", "Session client")
 	show.Flags().BoolVar(&showActivity, "activity", false, "Show safe tool activity metadata from the source log")
@@ -3157,6 +3175,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 					return err
 				}
 				sources = ingest.WithHidden(home, sources, store.KnownSources(ctx, stateRoot))
+				inventory := session.InventoryFingerprint(home, sources)
 				failures := ingest.NewFailureCache(nil)
 				var scanErr error
 				data, scanErr = session.RebuildWithOptions(ctx, sessions.DB, home, session.ScanOptions{PreparedSources: sources, Failures: failures, Progress: newSessionProgress(opts.stderr, opts.quiet)})
@@ -3164,7 +3183,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 					return scanErr
 				}
 				issues = ingest.SourceIssues(scanErr, home)
-				fingerprint, err := sessionCheckpointFingerprintFromRaw(ctx, sessions, ingest.FingerprintSources(sources))
+				fingerprint, err := sessionCheckpointFingerprintFromRaw(ctx, sessions, inventory)
 				if err != nil {
 					return err
 				}
@@ -3177,7 +3196,8 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				if err := telemetry.ProjectSessionIndex(ctx, core, sessions); err != nil {
 					return err
 				}
-				if _, err := sessionorigin.Reconcile(ctx, core, sessions, sessionorigin.ReconcileOptions{StateRoot: stateRoot, Home: home}); err != nil {
+				classified, err := sessionorigin.Reconcile(ctx, core, sessions, sessionorigin.ReconcileOptions{StateRoot: stateRoot, Home: home})
+				if err != nil {
 					return err
 				}
 				if err := core.SaveSourceFailures(ctx, ingest.ConsumerSession, failures, sources); err != nil {
@@ -3186,7 +3206,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				if ingest.NeedsRetry(scanErr) {
 					return nil
 				}
-				return core.SetSetting(ctx, "watch.fingerprint.session", fingerprint)
+				return core.SetSetting(ctx, "watch.fingerprint.session", classified.Checkpoint(fingerprint))
 			})
 			if err != nil {
 				return err
@@ -3489,13 +3509,15 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 		}
 		if requested["session"] {
 			var sessionInventory []ingest.Source
+			var inventoryFingerprint string
 			filtered = append(filtered, watch.Source{Domain: "session", Snapshot: func(ctx context.Context) (string, error) {
 				sessionInventory, err = discoverSessionInventory(home)
 				if err != nil {
 					return "", err
 				}
 				sessionInventory = ingest.WithHidden(home, sessionInventory, store.KnownSources(ctx, stateDir))
-				return sessionWatchFingerprintFromRaw(ctx, stateDir, ingest.FingerprintSources(sessionInventory))
+				inventoryFingerprint = session.InventoryFingerprint(home, sessionInventory)
+				return sessionWatchFingerprintFromRaw(ctx, stateDir, inventoryFingerprint)
 			}, Scan: func(ctx context.Context) (int, error) {
 				if err := openSessions(ctx); err != nil {
 					return 0, err
@@ -3520,7 +3542,8 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				if settleErr != nil && !errors.Is(settleErr, store.ErrTelemetrySourceIdentityPending) {
 					return 0, settleErr
 				}
-				if _, err := sessionorigin.Reconcile(ctx, database, sessions, sessionorigin.ReconcileOptions{StateRoot: stateDir, Home: home}); err != nil {
+				classified, err := sessionorigin.Reconcile(ctx, database, sessions, sessionorigin.ReconcileOptions{StateRoot: stateDir, Home: home})
+				if err != nil {
 					return 0, err
 				}
 				if settleErr != nil {
@@ -3529,9 +3552,9 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				if ingest.NeedsRetry(scanErr) {
 					return result.Documents + result.Removed, scanErr
 				}
-				checkpoint, checkpointErr := sessionCheckpointFingerprintFromRaw(ctx, sessions, ingest.FingerprintSources(sessionInventory))
+				checkpoint, checkpointErr := sessionCheckpointFingerprintFromRaw(ctx, sessions, inventoryFingerprint)
 				if checkpointErr == nil {
-					checkpointErr = database.SetSetting(ctx, "watch.fingerprint.session", checkpoint)
+					checkpointErr = database.SetSetting(ctx, "watch.fingerprint.session", classified.Checkpoint(checkpoint))
 				}
 				if checkpointErr != nil {
 					return 0, checkpointErr
@@ -5343,7 +5366,7 @@ func renderSessionMetadata(w io.Writer, values []session.Metadata) error {
 	}
 	rows := make([][]string, 0, len(values))
 	for _, value := range values {
-		rows = append(rows, []string{value.Client, value.SessionID, value.Project, value.Model, renderDisplayTime(value.FirstAt), renderDisplayTime(value.LastAt)})
+		rows = append(rows, []string{value.Client, value.SessionID, sessionProjectLabel(value), value.Model, renderDisplayTime(value.FirstAt), renderDisplayTime(value.LastAt)})
 	}
 	zone := displayZoneName()
 	return output.WriteASCIITable(w, []string{"CLIENT", "SESSION", "PROJECT", "MODEL", fmt.Sprintf("FIRST (%s)", zone), fmt.Sprintf("LAST (%s)", zone)}, rows)

@@ -17,6 +17,9 @@ func installationCheck() Check {
 	return check
 }
 
+// InstallationCheck observes the running executable's installation now.
+func InstallationCheck() Check { return installationCheck() }
+
 func newReport(full bool) Report {
 	report := Report{Mode: map[bool]string{false: "quick", true: "full"}[full], Status: "healthy", Healthy: true, Checks: []Check{}}
 	report.add(installationCheck())

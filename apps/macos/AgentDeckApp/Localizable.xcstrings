@@ -577,6 +577,246 @@
         }
       }
     },
+    "Provider credential key": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Provider credential key"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Provider 凭据密钥"
+          }
+        }
+      }
+    },
+    "Provider credential decryption": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Provider credential decryption"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Provider 凭据解密"
+          }
+        }
+      }
+    },
+    "Claude background": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude background"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude 后台"
+          }
+        }
+      }
+    },
+    "Temporary folders": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Temporary folders"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "临时目录"
+          }
+        }
+      }
+    },
+    "Home folder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Home folder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主目录"
+          }
+        }
+      }
+    },
+    "Codex chats": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex chats"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 对话"
+          }
+        }
+      }
+    },
+    "Claude chats": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude chats"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude 对话"
+          }
+        }
+      }
+    },
+    "App registration": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "App registration"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "App 登记"
+          }
+        }
+      }
+    },
+    "macOS also has another build of AgentDeck registered, usually a development or backup copy.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "macOS also has another build of AgentDeck registered, usually a development or backup copy."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "macOS 还登记了另一个构建的 AgentDeck，通常是开发版或备份。"
+          }
+        }
+      }
+    },
+    "macOS still has an AgentDeck copy registered that no longer exists.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "macOS still has an AgentDeck copy registered that no longer exists."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "macOS 仍登记着一个已不存在的 AgentDeck 副本。"
+          }
+        }
+      }
+    },
+    "The app registration could not be fully read.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The app registration could not be fully read."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "App 登记信息未能完整读取。"
+          }
+        }
+      }
+    },
+    "Started by claude-mem in the background": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Started by claude-mem in the background"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 claude-mem 在后台发起"
+          }
+        }
+      }
+    },
+    "Holds only local commands, no model call": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Holds only local commands, no model call"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只有本地命令，没有模型调用"
+          }
+        }
+      }
+    },
+    "Codex automatic review": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex automatic review"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 自动评审"
+          }
+        }
+      }
+    },
+    "Optional source not readable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Optional source not readable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可选来源不可读"
+          }
+        }
+      }
+    },
     "Unreadable session files": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Unreadable session files" } },
@@ -1445,6 +1685,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld 项检查未通过"
+          }
+        }
+      }
+    },
+    "%lld checks passed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld checks passed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项检查正常"
           }
         }
       }

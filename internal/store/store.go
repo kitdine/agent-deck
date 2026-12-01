@@ -69,11 +69,13 @@ func OpenSessions(ctx context.Context, stateRoot string) (*Store, error) {
 	}
 	for _, statement := range []string{
 		"CREATE TABLE IF NOT EXISTS session_exclusions (kind TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(kind, value))",
-		"CREATE TABLE IF NOT EXISTS session_sources (source_path TEXT PRIMARY KEY, identity TEXT NOT NULL, cursor INTEGER NOT NULL, partial_line BLOB NOT NULL DEFAULT X'', size INTEGER NOT NULL, modified_at INTEGER NOT NULL, changed_at INTEGER NOT NULL DEFAULT 0, prefix_hash TEXT NOT NULL, priority INTEGER NOT NULL, parser_version INTEGER NOT NULL, scanned_at TEXT NOT NULL, parser_context TEXT NOT NULL DEFAULT '')",
+		"CREATE TABLE IF NOT EXISTS session_sources (source_path TEXT PRIMARY KEY, identity TEXT NOT NULL, cursor INTEGER NOT NULL, partial_line BLOB NOT NULL DEFAULT X'', size INTEGER NOT NULL, modified_at INTEGER NOT NULL, changed_at INTEGER NOT NULL DEFAULT 0, prefix_hash TEXT NOT NULL, tail_hash TEXT NOT NULL DEFAULT '', priority INTEGER NOT NULL, parser_version INTEGER NOT NULL, scanned_at TEXT NOT NULL, parser_context TEXT NOT NULL DEFAULT '')",
 		// Source preparation and publication both resolve renames by identity.
 		// Keep this non-unique: distinct discovered paths may share an inode.
 		"CREATE INDEX IF NOT EXISTS session_sources_identity ON session_sources(identity)",
-		"CREATE TABLE IF NOT EXISTS session_metadata (source_path TEXT NOT NULL REFERENCES session_sources(source_path) ON DELETE CASCADE, client TEXT NOT NULL, session_id TEXT NOT NULL, project TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', parser_version INTEGER NOT NULL, first_at TEXT NOT NULL, last_at TEXT NOT NULL, PRIMARY KEY(source_path, client, session_id))",
+		"CREATE TABLE IF NOT EXISTS session_metadata (source_path TEXT NOT NULL REFERENCES session_sources(source_path) ON DELETE CASCADE, client TEXT NOT NULL, session_id TEXT NOT NULL, project TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', parser_version INTEGER NOT NULL, first_at TEXT NOT NULL, last_at TEXT NOT NULL, record_facts INTEGER NOT NULL DEFAULT 0, project_root TEXT NOT NULL DEFAULT '', parent_id TEXT NOT NULL DEFAULT '', custom_title TEXT NOT NULL DEFAULT '', ai_title TEXT NOT NULL DEFAULT '', previous_first_at TEXT NOT NULL DEFAULT '', PRIMARY KEY(source_path, client, session_id))",
+		// One row per source whose records an upgrade has read in part.
+		"CREATE TABLE IF NOT EXISTS session_fact_progress (source_path TEXT PRIMARY KEY, identity TEXT NOT NULL, offset INTEGER NOT NULL, head TEXT NOT NULL, failures INTEGER NOT NULL, failed_generation TEXT NOT NULL, state TEXT NOT NULL)",
 		"CREATE VIRTUAL TABLE IF NOT EXISTS session_documents USING fts5(source_path UNINDEXED, client UNINDEXED, session_id UNINDEXED, event_at UNINDEXED, kind UNINDEXED, text)",
 	} {
 		if _, err = db.ExecContext(ctx, statement); err != nil {
@@ -195,7 +197,75 @@ func migrateSessionSchema(ctx context.Context, db *sql.DB) (bool, error) {
 			}
 		}
 	}
-	return rebuilt, nil
+	if err := addSessionColumns(ctx, db, "session_sources", sessionSourceColumns); err != nil {
+		return false, err
+	}
+	return rebuilt, addSessionColumns(ctx, db, "session_metadata", sessionMetadataColumns)
+}
+
+// sessionMetadataColumns were added to session_metadata after its first
+// release. Rows an earlier version wrote get their values from bounded reads
+// by the origin pass; zero record facts mark them.
+type sessionColumn struct{ name, definition string }
+
+var sessionSourceColumns = []sessionColumn{{"tail_hash", "TEXT NOT NULL DEFAULT ''"}}
+
+var sessionMetadataColumns = []sessionColumn{
+	{"record_facts", "INTEGER NOT NULL DEFAULT 0"}, {"project_root", "TEXT NOT NULL DEFAULT ''"}, {"parent_id", "TEXT NOT NULL DEFAULT ''"},
+	{"custom_title", "TEXT NOT NULL DEFAULT ''"}, {"ai_title", "TEXT NOT NULL DEFAULT ''"}, {"previous_first_at", "TEXT NOT NULL DEFAULT ''"},
+}
+
+// addSessionColumns checks and adds the missing columns in one write
+// transaction, so concurrent openers and an interrupted upgrade are safe.
+func addSessionColumns(ctx context.Context, db *sql.DB, table string, definitions []sessionColumn) error {
+	missing := func(q interface {
+		QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	}) ([]string, error) {
+		rows, err := q.QueryContext(ctx, "SELECT name FROM pragma_table_info(?)", table)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		have := map[string]bool{}
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return nil, err
+			}
+			have[name] = true
+		}
+		var out []string
+		for _, column := range definitions {
+			if len(have) > 0 && !have[column.name] {
+				out = append(out, column.name+" "+column.definition)
+			}
+		}
+		return out, rows.Err()
+	}
+	if columns, err := missing(db); err != nil || len(columns) == 0 {
+		return err
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	columns, err := missing(conn)
+	for _, column := range columns {
+		if err == nil {
+			_, err = conn.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN "+column)
+		}
+	}
+	if err == nil {
+		_, err = conn.ExecContext(ctx, "COMMIT")
+	}
+	if err != nil {
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+	}
+	return err
 }
 
 var (

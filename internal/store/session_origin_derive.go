@@ -8,8 +8,9 @@ import (
 )
 
 // SessionOriginSource is one indexed copy of a canonical session as the
-// origin reducer sees it: the source's stable identity and generation, never
-// its path or content.
+// origin reducer sees it: the source's stable identity and generation, the
+// recorded working directory and content-free record facts, never its path or
+// content.
 type SessionOriginSource struct {
 	Client        string
 	SessionID     string
@@ -17,13 +18,29 @@ type SessionOriginSource struct {
 	PrefixHash    string
 	ParserVersion int64
 	FirstAt       string
+	// Project and RecordFacts are read by SessionOriginSources only.
+	Project      string
+	RecordFacts  int64
+	BirthAliases string
 }
 
 // SessionOriginSources lists every indexed copy of every canonical session,
 // ordered by client, session ID and source identity. It reads the session
-// index only; it opens no source and reads no project or document column.
+// index only; it opens no source and reads no document column. An index that
+// was opened read-only before its upgrade has no record facts yet.
 func (s *Store) SessionOriginSources(ctx context.Context) ([]SessionOriginSource, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT m.client, m.session_id, s.identity, s.prefix_hash, m.parser_version, m.first_at
+	var hasFacts, hasAliases bool
+	if err := s.DB.QueryRowContext(ctx, `SELECT coalesce(max(name='record_facts'),0),coalesce(max(name='previous_first_at'),0) FROM pragma_table_info('session_metadata')`).Scan(&hasFacts, &hasAliases); err != nil {
+		return nil, err
+	}
+	facts, aliases := "0", "''"
+	if hasFacts {
+		facts = "m.record_facts"
+	}
+	if hasAliases {
+		aliases = "m.previous_first_at"
+	}
+	rows, err := s.DB.QueryContext(ctx, `SELECT m.client, m.session_id, s.identity, s.prefix_hash, m.parser_version, m.first_at, m.project, `+facts+`, `+aliases+`
 FROM session_metadata m JOIN session_sources s ON s.source_path = m.source_path
 ORDER BY m.client, m.session_id, s.identity, s.prefix_hash, m.parser_version, m.first_at`)
 	if err != nil {
@@ -33,7 +50,7 @@ ORDER BY m.client, m.session_id, s.identity, s.prefix_hash, m.parser_version, m.
 	var out []SessionOriginSource
 	for rows.Next() {
 		var item SessionOriginSource
-		if err := rows.Scan(&item.Client, &item.SessionID, &item.Identity, &item.PrefixHash, &item.ParserVersion, &item.FirstAt); err != nil {
+		if err := rows.Scan(&item.Client, &item.SessionID, &item.Identity, &item.PrefixHash, &item.ParserVersion, &item.FirstAt, &item.Project, &item.RecordFacts, &item.BirthAliases); err != nil {
 			return nil, err
 		}
 		item.Identity, item.PrefixHash = ingest.SessionOriginGeneration(item.Identity, item.PrefixHash)

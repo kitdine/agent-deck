@@ -769,9 +769,7 @@ struct HealthDetailView: View {
 
 				ScrollView(.vertical) {
 					VStack(alignment: .leading, spacing: MenuBarGeometry.betweenRows) {
-						ForEach(model.healthDetail.rows) { row in
-								HealthCheckRowView(row: row, model: model)
-						}
+						HealthCheckListView(model: model)
 					Text(model.healthDetail.source)
 						.font(.caption)
 						.foregroundStyle(.secondary)
@@ -784,6 +782,49 @@ struct HealthDetailView: View {
 				.scrollIndicators(.hidden)
 			}
 		.frame(maxHeight: .infinity)
+	}
+}
+
+/// Checks that did not pass, then the rest behind one folded row.
+struct HealthCheckListView: View {
+	let model: MenuBarViewModel
+	@State private var showsPassed = false
+
+	var body: some View {
+		let rows = model.healthDetail.rows
+		let passed = rows.filter { $0.severity == nil }
+		VStack(alignment: .leading, spacing: MenuBarGeometry.betweenRows) {
+			ForEach(rows.filter { $0.severity != nil }) { HealthCheckRowView(row: $0, model: model) }
+			if !passed.isEmpty {
+				Button {
+					showsPassed.toggle()
+				} label: {
+					HStack(spacing: MenuBarGeometry.betweenRows) {
+						Image(systemName: "checkmark.circle").foregroundStyle(.secondary)
+						Text(t(DesktopCopy.healthPassed, Int64(passed.count))).font(.body)
+						Spacer()
+						Image(systemName: showsPassed ? "chevron.down" : "chevron.right")
+							.font(.caption.weight(.semibold))
+							.foregroundStyle(DesktopVisualTheme.dim)
+							.accessibilityHidden(true)
+					}
+					.frame(maxWidth: .infinity, minHeight: MenuBarGeometry.rowMinimumHeight)
+					.contentShape(Rectangle())
+				}
+				.buttonStyle(.plain)
+				.accessibilityRepresentation {
+					DisclosureGroup(isExpanded: $showsPassed) {
+						Text("").accessibilityHidden(true)
+					} label: {
+						Text(t(DesktopCopy.healthPassed, Int64(passed.count)))
+					}
+				}
+				if showsPassed {
+					ForEach(passed) { HealthCheckRowView(row: $0, model: model, initiallyExpanded: false) }
+				}
+			}
+		}
+		.transaction { $0.animation = nil }
 	}
 }
 

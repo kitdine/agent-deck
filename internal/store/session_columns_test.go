@@ -1,0 +1,87 @@
+package store
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// oldSessionIndex writes an index without the named columns.
+func oldSessionIndex(t *testing.T, columns ...string) string {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "state")
+	index, err := OpenSessions(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	for _, column := range columns {
+		if _, err := index.DB.Exec(`ALTER TABLE session_metadata DROP COLUMN ` + column); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := index.DB.Exec(`INSERT INTO session_sources(source_path,identity,cursor,size,modified_at,prefix_hash,priority,parser_version,scanned_at) VALUES('/p','i',0,0,0,'',1,1,'');
+INSERT INTO session_metadata(source_path,client,session_id,parser_version,first_at,last_at) VALUES('/p','claude','s',1,'a','b')`); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func sessionColumns(t *testing.T, root string) string {
+	t.Helper()
+	index, err := OpenSessionsReadOnly(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	var out string
+	if err := index.DB.QueryRow(`SELECT group_concat(name) FROM pragma_table_info('session_metadata')`).Scan(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestConcurrentOpenersAddTheSessionColumnsOnce(t *testing.T) {
+	all := make([]string, 0, len(sessionMetadataColumns))
+	for _, column := range sessionMetadataColumns {
+		all = append(all, column.name)
+	}
+	for _, missing := range [][]string{all, all[2:]} { // the second is an interrupted upgrade
+		for range 5 {
+			root := oldSessionIndex(t, missing...)
+			if columns := sessionColumns(t, root); strings.Contains(columns, missing[0]) {
+				t.Fatalf("a read-only open migrated: %s", columns)
+			}
+			start, failures := make(chan struct{}), make(chan error, 12)
+			var wait sync.WaitGroup
+			for range 12 {
+				wait.Add(1)
+				go func() {
+					defer wait.Done()
+					<-start
+					index, err := OpenSessions(context.Background(), root)
+					if err == nil {
+						err = index.Close()
+					}
+					failures <- err
+				}()
+			}
+			close(start)
+			wait.Wait()
+			close(failures)
+			for err := range failures {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			columns := sessionColumns(t, root)
+			for _, name := range all {
+				if strings.Count(","+columns+",", ","+name+",") != 1 {
+					t.Fatalf("%s in %s", name, columns)
+				}
+			}
+		}
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -216,6 +217,68 @@ func TestSessionScopeViewRecentIsBoundedAndCountsAreNot(t *testing.T) {
 	view := readScope(t, s, "all", "all", "30d", 2)
 	if len(view.Recent) != 2 || view.Counts.Sessions != 5 {
 		t.Fatalf("recent %d counts %d", len(view.Recent), view.Counts.Sessions)
+	}
+}
+
+// The project list is the same selection as the counts: it adds up to them,
+// longest first, and the rest of a long list is counted.
+func TestSessionScopeViewProjectsAddUpToTheCounts(t *testing.T) {
+	root := scopeFixture(t)
+	extra := []sessionSeed{}
+	for i := range 14 {
+		extra = append(extra, sessionSeed{client: "codex", id: fmt.Sprintf("many-%02d", i), project: fmt.Sprintf("/Users/example/private/p%02d", i), first: "2026-08-01T08:00:00Z", last: fmt.Sprintf("2026-08-01T08:%02d:00Z", i+1)})
+	}
+	extra = append(extra, sessionSeed{client: "claude", id: "untimed", project: "/Users/example/private/p00", first: "", last: "2026-08-01T09:00:00Z"})
+	index, err := store.OpenSessions(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seed := range extra {
+		if _, err := index.DB.Exec(`INSERT INTO session_metadata(source_path,client,session_id,project,model,parser_version,first_at,last_at,custom_title) VALUES('/private/source.jsonl',?,?,?,'',?,?,?,'title of '||?)`, seed.client, seed.id, seed.project, session.ParserVersion, seed.first, seed.last, seed.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := index.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s := scopeService(t, root)
+	for _, scope := range []string{"work", "auxiliary", "all"} {
+		for _, client := range []string{"all", "codex", "claude"} {
+			for _, period := range []string{"today", "7d", "30d"} {
+				view := readScope(t, s, scope, client, period, 5)
+				sessions, missing, known := view.ProjectsMore.Sessions, 0, int64(0)
+				for i, project := range view.Projects {
+					if project.Label == "" || strings.Contains(project.Label, "/") {
+						t.Fatalf("label %q", project.Label)
+					}
+					sessions += project.Sessions
+					missing += project.MissingDurationCount
+					if project.KnownDurationMS != nil {
+						known += *project.KnownDurationMS
+						if i > 0 && (view.Projects[i-1].KnownDurationMS == nil || *view.Projects[i-1].KnownDurationMS < *project.KnownDurationMS) {
+							t.Fatalf("%s/%s/%s order: %+v", scope, client, period, view.Projects)
+						}
+					}
+				}
+				if sessions != view.Counts.Sessions || len(view.Projects)+view.ProjectsMore.Projects != view.Counts.Projects || len(view.Projects) > SessionScopeProjectLimit {
+					t.Fatalf("%s/%s/%s: %d sessions, %+v, counts %+v", scope, client, period, sessions, view.ProjectsMore, view.Counts)
+				}
+				if view.ProjectsMore.Projects == 0 && (missing != view.Counts.MissingDurationCount || known != *view.Counts.KnownDurationMS) {
+					t.Fatalf("%s/%s/%s: missing %d known %d, counts %+v", scope, client, period, missing, known, view.Counts)
+				}
+			}
+		}
+	}
+	month := readScope(t, s, "all", "all", "30d", 20)
+	if len(month.Projects) != SessionScopeProjectLimit || month.ProjectsMore.Projects != 18-SessionScopeProjectLimit || month.Projects[0].Label != "maintenance" {
+		t.Fatalf("projects %+v more %+v", month.Projects, month.ProjectsMore)
+	}
+	titled := map[string]string{}
+	for _, item := range month.Recent {
+		titled[item.SessionID] = item.Title
+	}
+	if titled["untimed"] != "title of untimed" || titled["codex-today"] != "" {
+		t.Fatalf("titles %v", titled)
 	}
 }
 
@@ -469,5 +532,158 @@ func TestServingPublicationCarriesTheViewAndTrimsItsRecentRows(t *testing.T) {
 	if bootstrap == nil || bootstrap.Available || *bootstrap.Reason != sessionorigin.PublicationReasonSessionsUnavailable ||
 		bootstrap.Selection == nil || bootstrap.Selection.Scope != "work" || bootstrap.Counts != nil {
 		t.Fatalf("today-only view %+v", bootstrap)
+	}
+}
+
+func TestPeriodDurationAgreementKeepsSessionSpans(t *testing.T) {
+	location, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 1, 12, 0, 0, 0, location)
+	windows := desktopPeriodRanges(now, location)
+	if windows[0].end.Sub(windows[0].start) != 25*time.Hour {
+		t.Fatal("fixture day must include the fall-back hour")
+	}
+	for _, window := range windows {
+		t.Run(window.name, func(t *testing.T) {
+			ctx, root := context.Background(), t.TempDir()
+			lo, hi := window.start, window.end
+			hour := time.Hour
+			seeds := []sessionSeed{}
+			values := []session.Metadata{}
+			add := func(id string, first, last time.Time) {
+				var firstAt string
+				if !first.IsZero() {
+					firstAt = first.Format(time.RFC3339Nano)
+				}
+				lastAt := last.Format(time.RFC3339Nano)
+				seeds = append(seeds, sessionSeed{client: "codex", id: id, project: "/work/" + id, first: firstAt, last: lastAt})
+				values = append(values, session.Metadata{Client: "codex", SessionID: id, ProjectID: id, ProjectLabel: id, FirstAt: firstAt, LastAt: lastAt})
+			}
+			add("cross", lo.Add(-48*hour), lo.Add(hour))
+			add("inside", lo.Add(hour), lo.Add(3*hour))
+			add("edge", lo, lo.Add(hour))
+			add("last-at-start", lo.Add(-hour), lo)
+			add("missing", time.Time{}, lo.Add(hour))
+			add("backwards", lo.Add(2*hour), lo.Add(hour))
+			add("last-at-end", lo, hi)
+			add("future", lo, hi.Add(hour))
+			seedSessions(t, root, seeds)
+			seedOrigins(t, root, []originSeed{
+				{client: "codex", id: "inside", automatic: "auxiliary", reason: sessionorigin.ReasonMaintenanceOrigin, rule: sessionorigin.RuleCodexOTelTUIBackgroundV1},
+				{client: "codex", id: "last-at-start", automatic: "auxiliary", reason: sessionorigin.ReasonMaintenanceOrigin, rule: sessionorigin.RuleCodexOTelTUIBackgroundV1},
+				{client: "codex", id: "backwards", automatic: "auxiliary", reason: sessionorigin.ReasonMaintenanceOrigin, rule: sessionorigin.RuleCodexOTelTUIBackgroundV1},
+			})
+			s := scopeService(t, root)
+			s.Now, s.Location = func() time.Time { return now }, location
+			core, err := store.OpenReadOnly(ctx, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer core.Close()
+			index, err := store.OpenSessionsReadOnly(ctx, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer index.Close()
+			reader := sessionorigin.Reader{Core: core, Sessions: index, StateRoot: root, Home: s.Home}
+			for _, scope := range []string{"work", "auxiliary", "all"} {
+				wantSessions, wantMissing := 3, 1
+				wantHours := int64(2)
+				if scope == "all" {
+					wantSessions, wantMissing, wantHours = 6, 2, 4
+				}
+				view := readScope(t, s, scope, "all", window.name, 10)
+				if view.Counts == nil || view.Counts.Sessions != wantSessions || view.Counts.MissingDurationCount != wantMissing ||
+					view.Counts.KnownDurationMS == nil || *view.Counts.KnownDurationMS != wantHours*hour.Milliseconds() {
+					t.Fatalf("%s scope duration/count: %+v", scope, view.Counts)
+				}
+				raw, err := reader.Select(ctx, sessionorigin.Selection{Scope: scope, From: lo, To: hi}, nil)
+				if err != nil || raw.Counts.AverageDurationMS == nil || *raw.Counts.AverageDurationMS != hour.Milliseconds() {
+					t.Fatalf("%s scope average: %+v %v", scope, raw.Counts, err)
+				}
+				var projectMS int64
+				var projectSessions, missing int
+				for _, project := range view.Projects {
+					projectSessions += project.Sessions
+					missing += project.MissingDurationCount
+					if project.KnownDurationMS != nil {
+						projectMS += *project.KnownDurationMS
+					}
+					if project.Label == "last-at-start" && (project.KnownDurationMS == nil || *project.KnownDurationMS != 0) {
+						t.Fatalf("valid zero at period start: %+v", project)
+					}
+				}
+				if projectSessions != wantSessions || missing != wantMissing || projectMS != *view.Counts.KnownDurationMS {
+					t.Fatalf("%s project totals %d/%d/%d, counts %+v", scope, projectSessions, missing, projectMS, view.Counts)
+				}
+				if scope == "all" {
+					if view.Projects[0].Label != "inside" {
+						t.Fatalf("scope projects sorted by full duration: %+v", view.Projects)
+					}
+					for _, row := range view.Recent {
+						if row.SessionID == "cross" && (row.FirstAt != seeds[0].first || row.LastAt != seeds[0].last) {
+							t.Fatalf("recent row changed the full span: %+v", row)
+						}
+					}
+				}
+			}
+			legacy := sessionsPeriodItem(values, window.name, lo, hi, "all")
+			if legacy.Sessions != 6 || legacy.TotalDurationSeconds != 14400 || legacy.MedianDurationSeconds != 3600 ||
+				len(legacy.Projects) != 6 || legacy.Projects[0].Project != "inside" || legacy.Projects[0].DurationSeconds != 7200 {
+				t.Fatalf("desktop period duration/order: %+v", legacy)
+			}
+		})
+	}
+	t.Run("DST repeated hour counts", func(t *testing.T) {
+		day := windows[0]
+		value := session.Metadata{Client: "codex", FirstAt: day.start.Add(-time.Hour).Format(time.RFC3339),
+			LastAt: day.end.Add(-time.Hour).Format(time.RFC3339)}
+		item := sessionsPeriodItem([]session.Metadata{value}, day.name, day.start, day.end, "all")
+		if item.TotalDurationSeconds != 24*3600 {
+			t.Fatalf("clipped 25-hour DST day: %+v", item)
+		}
+	})
+}
+
+func TestScopeDurationUsesCalendarStartsAcrossBothDSTTransitions(t *testing.T) {
+	location, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, period, start string
+		month               time.Month
+		day                 int
+	}{
+		{"spring", "7d", "2026-03-04T00:00:00-08:00", time.March, 10},
+		{"spring", "30d", "2026-02-09T00:00:00-08:00", time.March, 10},
+		{"fall", "7d", "2026-10-28T00:00:00-07:00", time.November, 3},
+		{"fall", "30d", "2026-10-05T00:00:00-07:00", time.November, 3},
+	} {
+		t.Run(tc.name+"/"+tc.period, func(t *testing.T) {
+			start, err := time.Parse(time.RFC3339, tc.start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := start.Add(-30 * time.Minute)
+			last := start.Add(time.Hour + time.Millisecond)
+			root := t.TempDir()
+			seedSessions(t, root, []sessionSeed{{
+				client: "codex", id: "across-start", project: "/work/fixture",
+				first: first.Format(time.RFC3339Nano), last: last.Format(time.RFC3339Nano),
+			}})
+			seedOrigins(t, root, nil)
+			s := scopeService(t, root)
+			s.Location = location
+			s.Now = func() time.Time { return time.Date(2026, tc.month, tc.day, 12, 0, 0, 0, location) }
+			view := readScope(t, s, "all", "all", tc.period, 1)
+			const want = int64(3600001)
+			if view.Counts == nil || view.Counts.Sessions != 1 || view.Counts.MissingDurationCount != 0 ||
+				view.Counts.KnownDurationMS == nil || *view.Counts.KnownDurationMS != want {
+				t.Fatalf("calendar start %s did not clip to %d milliseconds: %+v", tc.start, want, view.Counts)
+			}
+		})
 	}
 }

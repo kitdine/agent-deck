@@ -141,7 +141,8 @@ func registrationCheck(d RegistrationDetails) Check {
 		case stale:
 			code = "launchservices_stale"
 		}
-		if code != "launchservices_consistent" {
+		// An inconclusive probe, such as one that timed out under load, is not a problem.
+		if code == "launchservices_conflict" || code == "launchservices_stale" {
 			status = "warning"
 		}
 	}

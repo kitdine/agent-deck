@@ -43,6 +43,11 @@ func ensureSessionServingStorage(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
+	// Start with a write: a transaction that reads first cannot wait for
+	// another opener's commit.
+	if _, err = tx.ExecContext(ctx, `DELETE FROM session_sources WHERE 0`); err != nil {
+		return err
+	}
 	if err = createServingStorage(ctx, tx); err != nil {
 		return err
 	}
