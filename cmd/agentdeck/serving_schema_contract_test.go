@@ -23,7 +23,8 @@ func TestNativeServingReaderSupportsCurrentCoreSchema(t *testing.T) {
 		t.Fatal("native serving schema limit not found")
 	}
 	supported, err := strconv.Atoi(string(match[1]))
-	if err != nil || supported != store.CurrentSchemaVersion {
-		t.Fatalf("native serving reader supports schema %d; helper emits %d", supported, store.CurrentSchemaVersion)
+	const wantSchema = 40
+	if err != nil || supported != wantSchema || store.CurrentSchemaVersion != wantSchema {
+		t.Fatalf("native serving reader supports schema %d, helper emits %d, want both at 40", supported, store.CurrentSchemaVersion)
 	}
 }

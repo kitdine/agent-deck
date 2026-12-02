@@ -551,7 +551,7 @@ func TestOpenSessionsRebuildsDocumentsWithoutEventAt(t *testing.T) {
 }
 
 func TestMigrationsRejectUnknownNewerSchema(t *testing.T) {
-	const nextSchema = 40
+	const nextSchema = CurrentSchemaVersion + 1
 	ctx := context.Background()
 	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "state.sqlite3"))
 	if err != nil {
@@ -1726,7 +1726,7 @@ func TestSchemaAheadAtRestHonorsCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	done := make(chan *SchemaAhead, 1)
-	go func() { done <- schemaAheadAtRest(ctx, root) }()
+	go func() { done <- schemaAheadAtRest(ctx, root, CurrentSchemaVersion) }()
 	select {
 	case ahead := <-done:
 		if ahead != nil {

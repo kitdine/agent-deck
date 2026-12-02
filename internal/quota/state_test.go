@@ -1,8 +1,13 @@
 package quota
 
 import (
+	"context"
+	"database/sql"
+	"reflect"
 	"testing"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 func TestApplyObservationFirstEverIsNotAReset(t *testing.T) {
@@ -153,5 +158,211 @@ func TestApplyObservationSameSourceAnyDecreaseIsAReset(t *testing.T) {
 	_, _, reset := ApplyObservation(&stored, next)
 	if !reset {
 		t.Fatal("a same-source decrease must be a reset even when smaller than the cross-route threshold")
+	}
+}
+
+func TestAntigravityQuotaWindowRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	core, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	quota := NewStore(core.DB)
+	at := time.Date(2026, 11, 27, 0, 0, 0, 123, time.UTC)
+	zero, pool, precision := int64(0), "registered-pool", 0.25
+	observations := []Observation{
+		{Client: ClientAntigravity, WindowKey: "known-zero", Source: "antigravity_statusline", ObservedAt: at,
+			VendorOrder: 1, Label: "Known", WindowMinutes: 300, UsedPercentKnown: true, RemainingAmount: &zero,
+			PoolKey: &pool, PrecisionPP: &precision, ResetsAt: at.Add(5 * time.Hour), AccountEvidence: 1},
+		{Client: ClientAntigravity, WindowKey: "absent", Source: "antigravity_quota", ObservedAt: at,
+			VendorOrder: 2, WindowMinutesReason: ReasonNotReported},
+		{Client: ClientAntigravity, WindowKey: "disabled", Source: "antigravity_statusline", ObservedAt: at,
+			VendorOrder: 3, Disabled: true},
+	}
+	for _, obs := range observations {
+		accepted, reset, sticky, err := quota.Record(ctx, obs)
+		if err != nil || !accepted || reset || !sticky.IsZero() {
+			t.Fatalf("Record(%s) = %t, %t, %v, %v", obs.WindowKey, accepted, reset, sticky, err)
+		}
+	}
+	var resetText string
+	if err := core.DB.QueryRowContext(ctx, `SELECT resets_at FROM quota_windows_v2 WHERE window_key='absent'`).Scan(&resetText); err != nil || resetText != "" {
+		t.Fatalf("unknown reset stored as %q: %v", resetText, err)
+	}
+	windows, err := quota.Windows(ctx, ClientAntigravity)
+	if err != nil || len(windows) != len(observations) {
+		t.Fatalf("Windows = %+v: %v", windows, err)
+	}
+	tx, err := core.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for i, want := range observations {
+		wantWindow := Window{
+			WindowKey: want.WindowKey, Label: want.Label, Source: want.Source, ObservedAt: want.ObservedAt,
+			AccountEvidence: want.AccountEvidence, VendorOrder: want.VendorOrder, WindowMinutes: want.WindowMinutes,
+			WindowMinutesReason: want.WindowMinutesReason, UsedPercentKnown: want.UsedPercentKnown,
+			RemainingAmount: want.RemainingAmount, PoolKey: want.PoolKey, PrecisionPP: want.PrecisionPP,
+			Disabled: want.Disabled, ResetsAt: want.ResetsAt,
+		}
+		if !reflect.DeepEqual(windows[i], wantWindow) {
+			t.Errorf("window %q = %+v, want %+v", want.WindowKey, windows[i], wantWindow)
+		}
+		got, sticky, err := queryStored(ctx, tx, ClientAntigravity, "", want.WindowKey)
+		if err != nil || got == nil || !reflect.DeepEqual(got.Latest, want) || !sticky.IsZero() {
+			t.Errorf("stored %q = %+v, reset %v, error %v, want %+v", want.WindowKey, got, sticky, err, want)
+		}
+	}
+}
+
+func TestAntigravityQuotaIneligibleWindowsPreserveResetHistory(t *testing.T) {
+	ctx := context.Background()
+	core, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	quota := NewStore(core.DB)
+	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	pool := "fixture-pool"
+	for i, test := range []struct {
+		percent               float64
+		known, disabled       bool
+		reset                 bool
+		stickyHour, priorHour int
+		prior                 float64
+	}{
+		{60, true, false, false, -1, -1, 0},
+		{40, true, false, true, 1, 0, 60},
+		{0, false, false, false, 1, 0, 60},
+		{35, true, false, false, 1, 0, 60},
+		{10, true, true, false, 1, 0, 60},
+		{5, true, false, false, 1, 0, 60},
+		{0, true, false, true, 6, 5, 5},
+	} {
+		obs := Observation{Client: ClientAntigravity, WindowKey: "fixture", Source: "antigravity_statusline",
+			ObservedAt: at.Add(time.Duration(i) * time.Hour), UsedPercent: test.percent,
+			UsedPercentKnown: test.known, Disabled: test.disabled, PoolKey: &pool, ResetsAt: at.Add(12 * time.Hour)}
+		accepted, reset, sticky, err := quota.Record(ctx, obs)
+		var wantSticky time.Time
+		if test.stickyHour >= 0 {
+			wantSticky = at.Add(time.Duration(test.stickyHour) * time.Hour)
+		}
+		if err != nil || !accepted || reset != test.reset || !sticky.Equal(wantSticky) {
+			t.Fatalf("reading %d: accepted=%t reset=%t sticky=%v: %v", i, accepted, reset, sticky, err)
+		}
+		var prior sql.NullFloat64
+		var priorAt sql.NullString
+		if err := core.DB.QueryRowContext(ctx, `SELECT prior_used_percent,prior_observed_at FROM quota_windows_v2`).Scan(&prior, &priorAt); err != nil {
+			t.Fatal(err)
+		}
+		if test.priorHour < 0 {
+			if prior.Valid || priorAt.Valid {
+				t.Fatalf("first reading has prior history: %v, %v", prior, priorAt)
+			}
+		} else if !prior.Valid || prior.Float64 != test.prior || !priorAt.Valid || priorAt.String != at.Add(time.Duration(test.priorHour)*time.Hour).Format(timeLayout) {
+			t.Fatalf("reading %d: prior history changed to %v, %v", i, prior, priorAt)
+		}
+	}
+}
+
+func TestAntigravityQuotaReadsSchema39DefaultsAndChecksResetTime(t *testing.T) {
+	ctx := context.Background()
+	core, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	// Exercise a physical schema-39 quota shape with no new columns to select.
+	if _, err := core.DB.ExecContext(ctx, `
+		DROP TRIGGER quota_antigravity_samples_on_session_delete;
+		DROP TABLE quota_antigravity_samples;
+		ALTER TABLE quota_windows_v2 DROP COLUMN used_percent_known;
+		ALTER TABLE quota_windows_v2 DROP COLUMN remaining_amount;
+		ALTER TABLE quota_windows_v2 DROP COLUMN pool_key;
+		ALTER TABLE quota_windows_v2 DROP COLUMN precision_pp;
+		ALTER TABLE quota_windows_v2 DROP COLUMN disabled;
+		ALTER TABLE quota_envelopes_v2 DROP COLUMN credits_account_evidence;
+		ALTER TABLE quota_envelopes_v2 DROP COLUMN credits_observed_at;
+		UPDATE schema_metadata SET version=39;
+		INSERT INTO quota_windows_v2(client, window_key, source, observed_at, used_percent, resets_at, account_evidence)
+		VALUES('claude','fixture','claude_status_line','2026-11-27T00:00:00Z',0,'',1);
+		INSERT INTO quota_envelopes_v2(client,capture_open_boot,usage_unchanged_runs) VALUES('claude','',3);`); err != nil {
+		t.Fatal(err)
+	}
+	read := func(t *testing.T, corrupt bool) {
+		t.Helper()
+		tx, err := core.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		r, err := NewSnapshotReader(ctx, tx)
+		if err != nil || r.ReadVersion().Schema != 39 {
+			t.Fatalf("schema 39 snapshot: %v, %v", r, err)
+		}
+		windows, windowsErr := r.Windows(ctx, ClientClaude)
+		stored, _, storedErr := queryStored(ctx, tx, ClientClaude, "", "fixture")
+		if corrupt {
+			if windowsErr == nil || storedErr == nil {
+				t.Fatalf("bad nonempty reset timestamp was accepted: Windows %v, queryStored %v", windowsErr, storedErr)
+			}
+			return
+		}
+		if windowsErr != nil || len(windows) != 1 {
+			t.Fatalf("schema 39 windows: %+v, %v", windows, windowsErr)
+		}
+		w := windows[0]
+		if !w.UsedPercentKnown || w.UsedPercent != 0 || w.RemainingAmount != nil || w.PoolKey != nil ||
+			w.PrecisionPP != nil || w.Disabled || !w.ResetsAt.IsZero() || w.AccountEvidence != 1 {
+			t.Fatalf("schema 39 defaults: %+v", w)
+		}
+		if storedErr != nil || stored == nil || !stored.Latest.UsedPercentKnown || stored.Latest.UsedPercent != 0 ||
+			!stored.Latest.ResetsAt.IsZero() || stored.Latest.AccountEvidence != 1 {
+			t.Fatalf("schema 39 stored values: %+v, %v", stored, storedErr)
+		}
+		usage, present, err := r.Usage(ctx, ClientClaude)
+		if err != nil || !present || !usage.Envelope.CreditsObservedAt.IsZero() || usage.Envelope.CreditsAccountEvidence != 0 ||
+			usage.Claude.OpenedAt.Boot != "" || usage.claudeSchedule.UnchangedRuns != 3 {
+			t.Fatalf("schema 39 envelope: %+v, present=%t: %v", usage, present, err)
+		}
+	}
+	read(t, false)
+	if _, err := core.DB.ExecContext(ctx, `UPDATE quota_windows_v2 SET resets_at='invalid'`); err != nil {
+		t.Fatal(err)
+	}
+	read(t, true)
+}
+
+func TestAntigravityQuotaCreditsRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	core, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	quota := NewStore(core.DB)
+	at := time.Date(2026, 11, 27, 0, 0, 0, 123, time.UTC)
+	record := EnvelopeRecord{Client: ClientAntigravity, Source: "antigravity_quota", ObservedAt: at,
+		CreditsObservedAt: at.Add(time.Second), CreditsAccountEvidence: 1}
+	if err := quota.PutEnvelope(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	if err := quota.PutEnvelopeFailure(ctx, ClientAntigravity, ReasonProbeFailed, at.Add(time.Minute), time.Time{}, at.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := quota.Envelope(ctx, ClientAntigravity)
+	if err != nil || !ok || !got.CreditsObservedAt.Equal(record.CreditsObservedAt) || got.CreditsAccountEvidence != 1 || got.Failure != ReasonProbeFailed {
+		t.Fatalf("Credits after ordinary probe failure: %+v, present=%t: %v", got, ok, err)
+	}
+	record.CreditsObservedAt, record.CreditsAccountEvidence = time.Time{}, 0
+	if err := quota.PutEnvelope(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = quota.Envelope(ctx, ClientAntigravity)
+	if err != nil || !ok || !got.CreditsObservedAt.IsZero() || got.CreditsAccountEvidence != 0 {
+		t.Fatalf("cleared Credits: %+v, present=%t: %v", got, ok, err)
 	}
 }

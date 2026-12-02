@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -29,7 +30,8 @@ const (
 	PricingFactsSchemaVersion        = QuotaIdentitySchemaVersion + 1
 	QuotaSessionSamplesSchemaVersion = PricingFactsSchemaVersion + 1
 	ClaudeLocalQuotaSchemaVersion    = QuotaSessionSamplesSchemaVersion + 1
-	CurrentSchemaVersion             = ClaudeLocalQuotaSchemaVersion
+	AntigravitySchemaVersion         = ClaudeLocalQuotaSchemaVersion + 1
+	CurrentSchemaVersion             = AntigravitySchemaVersion
 	CodeProviderNotFound             = "provider_not_found"
 	CodeCredentialNotFound           = "credential_not_found"
 )
@@ -392,7 +394,7 @@ func OpenExisting(ctx context.Context, stateRoot string) (*Store, error) {
 	}
 	return openAtExistingRoot(ctx, stateRoot, func(ctx context.Context, stateRoot string, timeout time.Duration) (stateLock, error) {
 		return AcquireLock(ctx, stateRoot, timeout)
-	}, false)
+	}, false, CurrentSchemaVersion)
 }
 
 type alreadyHeldLock struct{}
@@ -438,28 +440,37 @@ func OpenReadOnly(ctx context.Context, stateRoot string) (*Store, error) {
 	return &Store{DB: db, path: path, readOnly: true, releaseReadPool: release}, nil
 }
 
-// schemaAheadAtRest only probes after lock acquisition fails. It never creates
-// state, migrates the database, or changes its permissions.
-func schemaAheadAtRest(ctx context.Context, stateRoot string) *SchemaAhead {
-	stateRoot, err := platform.GuardStateRoot(stateRoot)
+// schemaAheadAtRest preserves the lock contention error when a stable version
+// cannot be read without the state lock.
+func schemaAheadAtRest(ctx context.Context, stateRoot string, maxVersion int) *SchemaAhead {
+	var ahead *SchemaAhead
+	_ = errors.As(probeCoreSchema(ctx, stateRoot, maxVersion, true), &ahead)
+	return ahead
+}
+
+// probeCoreSchema recovers any committed WAL frames on a private copy. Even a
+// read-only SQLite connection to the original could change its sidecars.
+func probeCoreSchema(ctx context.Context, stateRoot string, maxVersion int, verifyContent bool) error {
+	path, cleanup, err := schemaProbeSnapshot(ctx, stateRoot, verifyContent)
 	if err != nil {
-		return nil
-	}
-	path, cleanup, err := schemaProbeSnapshot(ctx, stateRoot)
-	if err != nil {
-		return nil
+		return err
 	}
 	defer cleanup()
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=rw")
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw"}
+	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
-		return nil
+		return err
 	}
 	defer db.Close()
-	version, err := schemaVersion(ctx, db)
-	if err != nil || version <= CurrentSchemaVersion {
-		return nil
+	fresh, err := schemaMetadataIsFresh(ctx, db)
+	if err != nil || fresh {
+		return err
 	}
-	return &SchemaAhead{Stored: version, Supported: CurrentSchemaVersion}
+	version, err := schemaVersion(ctx, db)
+	if err != nil {
+		return err
+	}
+	return checkSchemaAhead(version, maxVersion)
 }
 
 func open(ctx context.Context, stateRoot string, acquire lockAcquirer) (store *Store, err error) {
@@ -470,14 +481,14 @@ func open(ctx context.Context, stateRoot string, acquire lockAcquirer) (store *S
 	if err := platform.EnsureStateRoot(stateRoot); err != nil {
 		return nil, err
 	}
-	return openAtExistingRoot(ctx, stateRoot, acquire, true)
+	return openAtExistingRoot(ctx, stateRoot, acquire, true, CurrentSchemaVersion)
 }
 
-func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcquirer, create bool) (store *Store, err error) {
+func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcquirer, create bool, maxVersion int) (store *Store, err error) {
 	lock, err := acquire(ctx, stateRoot, lockWait)
 	if err != nil {
 		if errors.Is(err, ErrStateBusy) {
-			if ahead := schemaAheadAtRest(ctx, stateRoot); ahead != nil {
+			if ahead := schemaAheadAtRest(ctx, stateRoot, maxVersion); ahead != nil {
 				return nil, ahead
 			}
 		}
@@ -499,6 +510,13 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 	}()
 
 	path := filepath.Join(stateRoot, "agentdeck.sqlite3")
+	if _, statErr := os.Stat(path); statErr == nil {
+		if err := probeCoreSchema(ctx, stateRoot, maxVersion, false); err != nil {
+			return nil, err
+		}
+	} else if !create || !errors.Is(statErr, fs.ErrNotExist) {
+		return nil, statErr
+	}
 	if create {
 		err = preparePrivateSQLiteFiles(path)
 	} else {
@@ -519,7 +537,7 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 		db.Close()
 		return nil, err
 	}
-	if err := migrate(ctx, db, migrations); err != nil {
+	if err := migrate(ctx, db, migrations[:maxVersion]); err != nil {
 		db.Close()
 		return nil, err
 	}

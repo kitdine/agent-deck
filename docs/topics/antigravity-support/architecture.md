@@ -312,7 +312,7 @@ Antigravity 禁用帧按 §4.2 的 `observed_at` 和来源优先级覆盖同代�
 
 `registered_boot` 和 `quota_envelopes_v2.capture_open_boot` 均允许空串，表示 boot ID 不可用。此时登记单调戳 0 仅作占位，端点绑定按 §5.2 的跨开机可排序规则核验，缺证据时保留等待。样本字段由读写层验证 JSON 版本、UTC 和端点顺序。Credits 时刻为空表示没有可发布结果，来源为固定 `antigravity_credits`。同代才读取已存 Credits，普通失败不推进时刻，有已证另一个账号或资格不再成立时清除。最后在同事务记录 `schema_metadata.version=40`，状态根锁下失败回滚，重启按已提交版本重试。成功重跑迁移由版本栅栏跳过全部 DDL。
 
-读端在同一快照按 schema 选 SQL。对 39 及更早的有效查询把新列替换为相应常量/NULL、缺测量分支，并沿用 39/38/36 的旧能力判断。可写入口从旧版逐级迁移，并保留旧观察、样本、配置以及隐私拒绝字段。老二进制打开 40 或新二进制打开 >40 的 core 时走 `schema_ahead`，在改库/恢复目标前拒绝，引导升级。禁止降级或以空库覆盖现有内容。
+读端在同一快照按 schema 选 SQL。对 39 及更早的有效查询把新列替换为相应常量/NULL、缺测量分支，并沿用 39/38/36 的旧能力判断。可写入口从旧版逐级迁移，并保留旧观察、样本、配置以及隐私拒绝字段。打开或恢复 Core 时遇到超前 schema 须返回 `schema_ahead` 并引导升级，恢复须在改动目标前拒绝。v40+ 二进制在写库、创建侧车和可写打开前通过只读快照探测拒绝超前库，保持主库与侧车字节不变，而已分发的 v39 二进制打开 Schema 40 时会先执行 `PRAGMA journal_mode=WAL`，随后返回 `schema_ahead` 并拒绝迁移、业务写入、降级和空库覆盖，因此 DELETE 模式主库文件头字节不变的保证从 v40 起适用。
 
 Core 40 的新增客户端 scope 要求重建两域同代 Serving publication。因此 current=40 仅接受 stored=40 的持久双域发布，Go `compatibleServingCoreSchema` 与 Swift `DesktopServingGenerationV2.compatibleCoreSchema` 同步，Swift 最大支持值为 40。旧的合法 v1 导出和 App Group 本地快照仍按 §7 局部读取，旧发布不能冒充 schema 40 的活跃清单。选端设置和现有的两端用量/会话继续可见。backup create/restore 增加新表的版本检测和清理，测试 schema 39、40、ahead 及刚恢复的本地状态。[Go serving 判定](../../../internal/desktop/serving_schema.go) · [Swift serving 判定](../../../apps/macos/AgentDeckShared/DesktopWire.swift#L1807)
 

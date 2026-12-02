@@ -14,8 +14,9 @@ import (
 type Client string
 
 const (
-	ClientCodex  Client = "codex"
-	ClientClaude Client = "claude"
+	ClientCodex       Client = "codex"
+	ClientClaude      Client = "claude"
+	ClientAntigravity Client = "antigravity"
 )
 
 // Source identifies which adapter route produced an Observation.
@@ -198,7 +199,7 @@ type Window struct {
 	Source     Source
 	ObservedAt time.Time
 
-	AccountEvidence int // 1 when the observation matched the Claude subscription baseline.
+	AccountEvidence int // 1 when the observation matched the subscription baseline.
 
 	// VendorOrder is this window's position in the vendor's own response
 	// order (C11 — windows[] keeps vendor order, never sorted). It is
@@ -209,7 +210,12 @@ type Window struct {
 	WindowMinutes       int
 	WindowMinutesReason Reason // set only when WindowMinutes is absent
 
-	UsedPercent float64
+	UsedPercent      float64
+	UsedPercentKnown bool // A persisted numeric zero and an unknown reading have distinct known bits.
+	RemainingAmount  *int64
+	PoolKey          *string
+	PrecisionPP      *float64
+	Disabled         bool
 
 	// ResetsAt is when this window reopens, per the vendor. It is one of the
 	// three reset semantics (C6) and is never conflated with the other two.
@@ -316,6 +322,9 @@ type EnvelopeRecord struct {
 	ResetAllowanceReason Reason // set when ResetAllowance is wholly absent (Claude has none)
 
 	Billing Billing
+
+	CreditsObservedAt      time.Time // Zero when no Credits reading has been recorded.
+	CreditsAccountEvidence int       // 1 when the Credits reading matched the subscription baseline.
 
 	// Failure and FailureAt describe the last probe attempt that did not
 	// produce a reading. They are independent of ObservedAt, which stays the

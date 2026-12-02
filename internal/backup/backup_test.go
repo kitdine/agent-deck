@@ -517,6 +517,7 @@ func TestRestoreClearsStatusLineConsentAsMachineLocal(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	execAll(t, database.DB, `INSERT INTO settings(key,value) VALUES('quota.statusline.antigravity','true')`)
 
 	vault := credentialvault.New(stateRoot, syntheticMachineIdentity("source-machine"))
 	service := Service{Core: database, StateRoot: stateRoot, Vault: vault, Version: "test", Now: func() time.Time { return time.Unix(1, 0) }}
@@ -544,6 +545,9 @@ func TestRestoreClearsStatusLineConsentAsMachineLocal(t *testing.T) {
 	}
 	if settings.StatusLineConsent {
 		t.Fatal("StatusLineConsent = true after restore, want it cleared since no route was actually installed on the target")
+	}
+	if count := scalar[int](t, restored.DB, `SELECT count(*) FROM settings WHERE key IN ('quota.statusline','quota.statusline.antigravity')`); count != 0 {
+		t.Fatalf("restored capture consent settings = %d, want 0", count)
 	}
 	if !settings.ProbeEnabled {
 		t.Fatal("ProbeEnabled = false after restore, want the unrelated reading switch preserved")
@@ -680,14 +684,22 @@ func TestRestoreRollsBackQuotaCleanupFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	if _, err = database.DB.ExecContext(ctx, `INSERT INTO quota_envelopes_v2(client) VALUES('codex');
- CREATE TRIGGER reject_quota_cleanup BEFORE DELETE ON quota_envelopes_v2 BEGIN SELECT RAISE(ABORT, 'synthetic cleanup failure'); END;`); err != nil {
+	service := Service{Core: database, StateRoot: state, Vault: testBackupVault(t, "source-machine")}
+	clean := filepath.Join(t.TempDir(), "portable.adb")
+	if _, err = service.Create(ctx, clean, "passphrase", false); err != nil {
 		t.Fatal(err)
 	}
-	archive := filepath.Join(t.TempDir(), "portable.adb")
-	if _, err = (Service{Core: database, StateRoot: state, Vault: testBackupVault(t, "source-machine")}).Create(ctx, archive, "passphrase", false); err != nil {
-		t.Fatal(err)
+	const refuse = `INSERT INTO quota_envelopes_v2(client) VALUES('codex');
+		CREATE TRIGGER reject_quota_cleanup BEFORE DELETE ON quota_envelopes_v2 BEGIN SELECT RAISE(ABORT, 'synthetic cleanup failure'); END;`
+	execAll(t, database.DB, refuse)
+	destination := filepath.Join(t.TempDir(), "blocked.adb")
+	if _, err = service.Create(ctx, destination, "passphrase", false); err == nil || !strings.Contains(err.Error(), "synthetic cleanup failure") {
+		t.Fatalf("Create error = %v, want synthetic cleanup failure", err)
 	}
+	if _, err := os.Stat(destination); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("failed export left an archive: %v", err)
+	}
+	archive := tamperCore(t, clean, func(db *sql.DB) { execAll(t, db, refuse) })
 	for _, existing := range []bool{false, true} {
 		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
 			target := filepath.Join(t.TempDir(), "target")
@@ -1161,17 +1173,59 @@ func TestPortableQuotaIdentityScrubsCoreBytes(t *testing.T) {
 	const current = "current-display-and-comparison-sentinel"
 	const source = "portable-identity-source-sentinel"
 	const attempted = "portable-usage-attempted-at-sentinel"
-	if _, err := core.DB.Exec(`PRAGMA secure_delete=OFF;
-		INSERT INTO quota_identities(client,email_masked,org_name,baseline_correlation,identity_source)
-			VALUES('claude',:old,:old,:old,:source);
-		UPDATE quota_identities SET email_masked=:current,org_name=:current,baseline_correlation=:current;
-		INSERT INTO quota_envelopes_v2(client,plan_unsafe,usage_attempted_at,usage_unchanged_runs,usage_interval_seconds)
-			VALUES('claude',1,:attempted,3,300);
-		INSERT INTO quota_windows_v2(client,window_key,source,observed_at,used_percent,resets_at,account_evidence)
-			VALUES('claude','five_hour','claude_status_line','2026-11-27T00:00:00Z',25,'2026-11-27T05:00:00Z',1)`,
-		sql.Named("old", old), sql.Named("current", current), sql.Named("source", source), sql.Named("attempted", attempted)); err != nil {
-		t.Fatal(err)
+	const window = "portable-quota-window-sentinel"
+	const notice = "portable-quota-notice-sentinel"
+	const sample = "portable-legacy-sample-sentinel"
+	const agySample = "portable-antigravity-sample-sentinel"
+	const claudeConsent = "portable-claude-consent-sentinel"
+	const agyConsent = "portable-antigravity-consent-sentinel"
+	markers := []string{old, current, source, attempted, window, notice, sample, agySample, claudeConsent, agyConsent}
+	tables := []string{"quota_windows_v2", "quota_envelopes_v2", "quota_identities", "quota_alert_notices_v2", "quota_session_samples", "quota_antigravity_samples"}
+	seed := func(db *sql.DB) {
+		t.Helper()
+		execAll(t, db, "PRAGMA secure_delete=OFF")
+		if _, err := db.Exec(`
+			INSERT INTO quota_identities(client,email_masked,org_name,baseline_correlation,identity_source)
+				VALUES('claude',:old,:old,:old,:source);
+			UPDATE quota_identities SET email_masked=:current,org_name=:current,baseline_correlation=:current;
+			INSERT INTO quota_envelopes_v2(client,plan_unsafe,usage_attempted_at,usage_unchanged_runs,usage_interval_seconds)
+				VALUES('claude',1,:attempted,3,300);
+			INSERT INTO quota_windows_v2(client,window_key,source,observed_at,used_percent,resets_at,account_evidence,label)
+				VALUES('claude','five_hour','claude_status_line','2026-11-27T00:00:00Z',25,'2026-11-27T05:00:00Z',1,:window);
+			INSERT INTO quota_alert_notices_v2(client,window_key,kind,instance_unix,notified_at)
+				VALUES('claude',:notice,'threshold',1,'2026-11-27T00:00:00Z');
+			INSERT INTO quota_session_samples(client,slot,generation,session_id,started_at,start_json)
+				VALUES('claude','active',:sample,'session','2026-11-27T00:00:00Z','{}');
+			INSERT INTO quota_antigravity_samples(slot,sample_id,session_id,status,context_generation,endpoint_token,registered_at,registered_mono)
+				VALUES('active',:agy_sample,'session','pending_start',7,'portable-token','2026-11-27T00:00:00Z',0);
+			INSERT INTO settings(key,value) VALUES('quota.statusline',:claude_consent),('quota.statusline.antigravity',:agy_consent);
+			UPDATE quota_cycle SET seq=7,revalidate_seq=4;`,
+			sql.Named("old", old), sql.Named("current", current), sql.Named("source", source), sql.Named("attempted", attempted),
+			sql.Named("window", window), sql.Named("notice", notice), sql.Named("sample", sample), sql.Named("agy_sample", agySample),
+			sql.Named("claude_consent", claudeConsent), sql.Named("agy_consent", agyConsent)); err != nil {
+			t.Fatal(err)
+		}
 	}
+	assertScrubbed := func(db *sql.DB, data []byte) {
+		t.Helper()
+		for _, sentinel := range markers {
+			if bytes.Contains(data, []byte(sentinel)) {
+				t.Errorf("core contains non-portable sentinel %q", sentinel)
+			}
+		}
+		for _, table := range tables {
+			if count := rowCount(t, db, table); count != 0 {
+				t.Errorf("core %s has %d local rows, want none", table, count)
+			}
+		}
+		if count := scalar[int](t, db, `SELECT count(*) FROM settings WHERE key IN ('quota.statusline','quota.statusline.antigravity')`); count != 0 {
+			t.Errorf("core has %d local consent settings, want none", count)
+		}
+		if count := scalar[int](t, db, `SELECT count(*) FROM quota_cycle WHERE singleton=1 AND seq=0 AND revalidate_seq=0`); count != 1 {
+			t.Errorf("quota cycle was not reset: %d", count)
+		}
+	}
+	seed(core.DB)
 	archive := filepath.Join(t.TempDir(), "portable.adb")
 	if _, err := (Service{Core: core, StateRoot: root, Vault: testBackupVault(t, "source")}).Create(ctx, archive, "passphrase", false); err != nil {
 		t.Fatal(err)
@@ -1180,65 +1234,197 @@ func TestPortableQuotaIdentityScrubsCoreBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, sentinel := range []string{old, current, source, attempted} {
-		if bytes.Contains(entries[coreName], []byte(sentinel)) {
-			t.Fatal("portable core contains quota identity sentinel bytes")
-		}
-	}
-	exportRoot := t.TempDir()
-	if err := os.WriteFile(filepath.Join(exportRoot, coreName), entries[coreName], 0o600); err != nil {
-		t.Fatal(err)
-	}
-	exported, err := store.OpenReadOnly(ctx, exportRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer exported.Close()
-	for _, check := range []struct {
-		query string
-		want  int
-	}{
-		{`SELECT count(*) FROM quota_identities`, 0},
-		{`SELECT count(*) FROM quota_windows_v2 WHERE client='claude' AND used_percent=25 AND account_evidence=0`, 1},
-		{`SELECT count(*) FROM quota_envelopes_v2 WHERE client='claude' AND usage_attempted_at='' AND usage_unchanged_runs=0 AND usage_interval_seconds=0`, 1},
-	} {
-		var count int
-		if err := exported.DB.QueryRowContext(ctx, check.query).Scan(&count); err != nil || count != check.want {
-			t.Fatalf("exported %s = %d, want %d: %v", check.query, count, check.want, err)
+	assertScrubbed(openCoreBytes(t, entries[coreName]).DB, entries[coreName])
+	for _, table := range tables {
+		if count := rowCount(t, core.DB, table); count != 1 {
+			t.Errorf("export changed source %s: found %d rows, want 1", table, count)
 		}
 	}
 	var unchanged bool
 	if err := core.DB.QueryRowContext(ctx, `SELECT
 		EXISTS(SELECT 1 FROM quota_identities WHERE identity_source=?) AND
 		EXISTS(SELECT 1 FROM quota_windows_v2 WHERE account_evidence=1) AND
-		EXISTS(SELECT 1 FROM quota_envelopes_v2 WHERE usage_attempted_at=? AND usage_unchanged_runs=3 AND usage_interval_seconds=300)`,
-		source, attempted).Scan(&unchanged); err != nil || !unchanged {
+		EXISTS(SELECT 1 FROM quota_envelopes_v2 WHERE usage_attempted_at=? AND usage_unchanged_runs=3 AND usage_interval_seconds=300) AND
+		(SELECT count(*) FROM settings WHERE (key='quota.statusline' AND value=?) OR (key='quota.statusline.antigravity' AND value=?))=2`,
+		source, attempted, claudeConsent, agyConsent).Scan(&unchanged); err != nil || !unchanged {
 		t.Fatalf("backup changed the source quota state: %v", err)
 	}
-	target := filepath.Join(t.TempDir(), "restored")
-	if _, err := Restore(ctx, archive, target, "passphrase", syntheticMachineIdentity("target")); err != nil {
-		t.Fatal(err)
-	}
+	// Simulate an incoming archive from a writer that included local rows.
+	dirtyArchive := tamperCore(t, archive, seed)
+	target := restoreInto(t, dirtyArchive)
 	restored, err := store.OpenReadOnly(ctx, target)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer restored.Close()
-	var hasQuotaRows bool
-	if err := restored.DB.QueryRowContext(ctx, `SELECT
-		EXISTS(SELECT account_evidence FROM quota_windows_v2) OR
-		EXISTS(SELECT usage_attempted_at, usage_unchanged_runs, usage_interval_seconds FROM quota_envelopes_v2) OR
-		EXISTS(SELECT identity_source FROM quota_identities)`).Scan(&hasQuotaRows); err != nil || hasQuotaRows {
-		t.Fatalf("restored quota columns should exist on empty tables, found rows=%t: %v", hasQuotaRows, err)
-	}
 	data, err := os.ReadFile(filepath.Join(target, coreName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, sentinel := range []string{old, current, source, attempted} {
-		if bytes.Contains(data, []byte(sentinel)) {
-			t.Fatal("restored core contains quota identity sentinel bytes")
+	assertScrubbed(restored.DB, data)
+}
+
+func TestAntigravityBackupRoundTripPreservesPortableOriginsAndHistory(t *testing.T) {
+	ctx := context.Background()
+	source := newOriginSource(t, true)
+	const clients = "codex,claude,antigravity"
+	if err := source.core.SetSetting(ctx, "quota.probe.clients", clients); err != nil {
+		t.Fatal(err)
+	}
+	binding := originBinding("antigravity", "s-ok", birthOK)
+	if _, err := source.core.DB.ExecContext(ctx, `INSERT INTO origin_overrides
+		(client,session_id,binding_digest,binding_limited,binding_state,value,revision,updated_at)
+		VALUES('antigravity','s-ok',?,0,'matched','work',7,?)`, binding.Digest, fixtureNow.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	const pricingFact = `{"version":1,"billing_channel":"subscription"}`
+	if _, err := source.core.DB.ExecContext(ctx, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,source_path,source_offset)
+		VALUES('agy-history','antigravity','s-ok','history','2026-10-29T10:00:00Z','gemini-fixture',42,'synthetic.jsonl',0);
+		INSERT INTO usage_request_facts(event_key,facts_json) VALUES('agy-history',?)`, pricingFact); err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := store.OpenSessions(ctx, source.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexOn(t, sessions, "codex", "s-ok", birthOK)
+	if err := sessions.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before := captureSource(t, source.core.DB)
+	archive := source.archive(t, true)
+	manifest, entries, err := readEncrypted(archive, "passphrase")
+	if err != nil || manifest.DatabaseSchemas[coreName] != 40 || manifest.DatabaseSchemas[sessionsName] != 1 {
+		t.Fatalf("backup schema manifest = %v: %v", manifest.DatabaseSchemas, err)
+	}
+	exported := openCoreBytes(t, entries[coreName])
+	if got := readOverrides(t, exported.DB); !reflect.DeepEqual(got, before.overrides) {
+		t.Fatalf("archive changed portable overrides: got %+v, want %+v", got, before.overrides)
+	}
+	target := restoreInto(t, archive)
+	restored, err := store.OpenReadOnly(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	after := captureSource(t, restored.DB)
+	wantOverrides := append([]overrideRow(nil), before.overrides...)
+	for i := range wantOverrides {
+		wantOverrides[i].state = "unmatched"
+	}
+	if !reflect.DeepEqual(after.overrides, wantOverrides) || after.preference != before.preference {
+		t.Fatalf("restored overrides or scope preference changed: %+v", after)
+	}
+	if after.epoch == before.epoch {
+		t.Fatal("restored core reused the source epoch")
+	}
+	for _, table := range []string{"origin_mutations", "session_origins", "origin_evidence", "origin_adapter_runs"} {
+		if got := rowCount(t, restored.DB, table); got != 0 {
+			t.Errorf("restored %s has %d derived rows", table, got)
 		}
+	}
+	if value, ok, err := restored.Setting(ctx, "quota.probe.clients"); err != nil || !ok || value != clients {
+		t.Fatalf("restored client selection = %q, present=%t: %v", value, ok, err)
+	}
+	if tokens := scalar[int](t, restored.DB, `SELECT input_tokens FROM usage_events WHERE event_key='agy-history' AND client='antigravity'`); tokens != 42 {
+		t.Errorf("restored historical tokens = %d, want 42", tokens)
+	}
+	if fact := scalar[string](t, restored.DB, `SELECT facts_json FROM usage_request_facts WHERE event_key='agy-history'`); fact != pricingFact {
+		t.Errorf("restored pricing fact = %q, want %q", fact, pricingFact)
+	}
+	index, err := store.OpenSessionsReadOnly(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	snapshot, err := session.ReadIndexSnapshot(ctx, index.DB, "")
+	if err != nil || len(snapshot.Sessions) != 1 || snapshot.Sessions[0].Client != "codex" || snapshot.Sessions[0].SessionID != "s-ok" {
+		t.Fatalf("restored explicit index = %+v: %v", snapshot.Sessions, err)
+	}
+
+	for _, test := range []struct {
+		name, update string
+		ahead        bool
+	}{
+		{"unknown_client", `UPDATE origin_overrides SET client='unsupported' WHERE client='antigravity'`, false},
+		{"schema_ahead", `UPDATE schema_metadata SET version=41`, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			invalid := tamperCore(t, archive, func(db *sql.DB) { execAll(t, db, test.update) })
+			target := filepath.Join(t.TempDir(), "target")
+			if _, err := Restore(ctx, invalid, target, "passphrase", syntheticMachineIdentity("target")); !errors.Is(err, ErrInvalidArchive) {
+				t.Fatalf("restore returned %v, want invalid archive", err)
+			} else if test.ahead {
+				var ahead *store.SchemaAhead
+				if !errors.As(err, &ahead) || ahead.Stored != 41 || ahead.Supported != 40 {
+					t.Fatalf("restore returned %v, want schema_ahead (41 > 40)", err)
+				}
+			}
+			if _, err := os.Stat(target); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("rejected archive touched the target: %v", err)
+			}
+		})
+	}
+}
+
+func makeBackupSchema39Fixture(t *testing.T, db *sql.DB) {
+	t.Helper()
+	execAll(t, db, `DROP TRIGGER quota_antigravity_samples_on_session_delete;
+		DROP TABLE quota_antigravity_samples;
+		ALTER TABLE quota_windows_v2 DROP COLUMN used_percent_known;
+		ALTER TABLE quota_windows_v2 DROP COLUMN remaining_amount;
+		ALTER TABLE quota_windows_v2 DROP COLUMN pool_key;
+		ALTER TABLE quota_windows_v2 DROP COLUMN precision_pp;
+		ALTER TABLE quota_windows_v2 DROP COLUMN disabled;
+		ALTER TABLE quota_envelopes_v2 DROP COLUMN credits_account_evidence;
+		ALTER TABLE quota_envelopes_v2 DROP COLUMN credits_observed_at;
+		UPDATE schema_metadata SET version=39`)
+}
+
+func TestAntigravityBackupScrubsAndRestoresSchema39(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	core, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	makeBackupSchema39Fixture(t, core.DB)
+	const sentinel = "archived-local-schema39-window"
+	seed := func(db *sql.DB) {
+		execAll(t, db, `INSERT INTO quota_windows_v2(client,window_key,source,observed_at,label,used_percent,resets_at)
+			VALUES('claude','five_hour','claude_status_line','2026-11-27T00:00:00Z','`+sentinel+`',25,'2026-11-27T05:00:00Z');
+			INSERT INTO settings VALUES('quota.statusline','on')`)
+	}
+	seed(core.DB)
+	archive := filepath.Join(t.TempDir(), "schema39.adb")
+	manifest, err := (Service{Core: core, StateRoot: root, Vault: testBackupVault(t, "source")}).Create(ctx, archive, "passphrase", false)
+	if err != nil || manifest.DatabaseSchemas[coreName] != 39 {
+		t.Fatalf("exported core schema = %v: %v", manifest.DatabaseSchemas, err)
+	}
+	_, entries, err := readEncrypted(archive, "passphrase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exported := openCoreBytes(t, entries[coreName])
+	if rowCount(t, exported.DB, "quota_windows_v2") != 0 || rowCount(t, exported.DB, "settings") != 0 || bytes.Contains(entries[coreName], []byte(sentinel)) {
+		t.Fatal("schema 39 export retained local quota data")
+	}
+	target := restoreInto(t, tamperCore(t, archive, seed))
+	restored, err := store.OpenReadOnly(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if version, err := restored.SchemaVersion(ctx); err != nil || version != 40 {
+		t.Fatalf("restored schema %d, want 40: %v", version, err)
+	}
+	if rowCount(t, restored.DB, "quota_windows_v2") != 0 || rowCount(t, restored.DB, "quota_antigravity_samples") != 0 || rowCount(t, restored.DB, "settings") != 0 {
+		t.Fatal("schema 39 restore retained local quota data")
+	}
+	data, err := os.ReadFile(filepath.Join(target, coreName))
+	if err != nil || bytes.Contains(data, []byte(sentinel)) {
+		t.Fatalf("restored core did not remove old window bytes: %v", err)
 	}
 }
 
@@ -1251,6 +1437,7 @@ func TestRestoreQuotaIdentityCompactsExternalEmptyTable(t *testing.T) {
 	}
 	// Model an archive from the published identity schema.
 	// Restore must migrate it as well as compact it.
+	makeBackupSchema39Fixture(t, core.DB)
 	if _, err := core.DB.Exec(`DROP TRIGGER quota_samples_on_session_delete;
 		DROP TRIGGER quota_samples_on_provider_selection;
 		DROP TRIGGER quota_samples_on_observed_provider;

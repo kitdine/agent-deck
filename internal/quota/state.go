@@ -30,9 +30,18 @@ type Observation struct {
 	WindowMinutes       int
 	WindowMinutesReason Reason
 
-	Label       string
-	UsedPercent float64
-	ResetsAt    time.Time
+	Label            string
+	UsedPercent      float64
+	UsedPercentKnown bool // Antigravity distinguishes an unknown percentage from a numerical zero.
+	RemainingAmount  *int64
+	PoolKey          *string
+	PrecisionPP      *float64
+	Disabled         bool
+	ResetsAt         time.Time
+}
+
+func (o Observation) hasKnownPercent() bool {
+	return o.Client != ClientAntigravity || o.UsedPercentKnown
 }
 
 // Stored is what Store retains per (client, account_id, window_key): the

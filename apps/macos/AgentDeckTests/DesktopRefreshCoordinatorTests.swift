@@ -245,7 +245,7 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 
 	func testServingAcceptsKnownSchemasAndRejectsUnknownFutureSchema() throws {
 		let supportedSchema = DesktopServingGenerationV2.maximumSupportedCoreSchema
-		XCTAssertEqual(supportedSchema, 39)
+		XCTAssertEqual(supportedSchema, 40)
 		for schema in 35 ... supportedSchema {
 			let snapshot = try servingCoordinatorFixture(id: "schema-\(schema)", full: true,
 				generationChanges: ["core_schema": schema])
@@ -280,7 +280,13 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		XCTAssertTrue(DesktopServingGenerationV2.compatibleCoreSchema(stored: 38, current: 39))
 		XCTAssertTrue(DesktopServingGenerationV2.compatibleCoreSchema(stored: 39, current: 39))
 		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 39, current: 38))
-		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 40, current: 40))
+		XCTAssertTrue(DesktopServingGenerationV2.compatibleCoreSchema(stored: 40, current: 40))
+		for oldSchema in 31...39 {
+			XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: oldSchema, current: 40))
+		}
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 40, current: 39))
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 41, current: 40))
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 41, current: 41))
 	}
 
 	func testServingPartialPublicationDoesNotWaitForQuotaOrGlobalTerminal() async throws {

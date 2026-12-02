@@ -200,6 +200,73 @@ var originNonPortableTables = []string{"origin_mutations", "session_origins", "o
 
 const quotaSampleTable = "quota_session_samples"
 
+var localQuotaTables = []string{
+	"quota_windows_v2", "quota_envelopes_v2", "quota_identities", "quota_alert_notices_v2",
+	quotaSampleTable, "quota_antigravity_samples",
+	"quota_windows", "quota_envelopes", "quota_alert_notices",
+}
+
+const localQuotaSetting = "key GLOB 'quota.statusline*'"
+
+func portableTableExists(ctx context.Context, conn *sql.Conn, table string) (bool, error) {
+	var present bool
+	err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)`, table).Scan(&present)
+	return present, err
+}
+
+func deleteExistingTableRows(ctx context.Context, conn *sql.Conn, tables []string) ([]string, error) {
+	var cleared []string
+	for _, table := range tables {
+		present, err := portableTableExists(ctx, conn, table)
+		if err != nil {
+			return nil, err
+		}
+		if present {
+			if _, err := conn.ExecContext(ctx, "DELETE FROM "+table); err != nil {
+				return nil, err
+			}
+			cleared = append(cleared, table)
+		}
+	}
+	return cleared, nil
+}
+
+// clearLocalQuotaState runs inside the cleanup transaction on either side of
+// the archive. The same rules apply to live quota and legacy table names.
+func clearLocalQuotaState(ctx context.Context, conn *sql.Conn) error {
+	tables, err := deleteExistingTableRows(ctx, conn, localQuotaTables)
+	if err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "DELETE FROM settings WHERE "+localQuotaSetting); err != nil {
+		return err
+	}
+	if present, err := portableTableExists(ctx, conn, "quota_cycle"); err != nil {
+		return err
+	} else if present {
+		if _, err := conn.ExecContext(ctx, "UPDATE quota_cycle SET seq=0,revalidate_seq=0"); err != nil {
+			return err
+		}
+	}
+	for _, table := range tables {
+		var remains bool
+		if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+table+")").Scan(&remains); err != nil {
+			return err
+		}
+		if remains {
+			return fmt.Errorf("incomplete local quota cleanup: %s", table)
+		}
+	}
+	var consentRemains bool
+	if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM settings WHERE "+localQuotaSetting+")").Scan(&consentRemains); err != nil {
+		return err
+	}
+	if consentRemains {
+		return errors.New("incomplete local quota cleanup: StatusLine settings")
+	}
+	return nil
+}
+
 // preparePortableCore scrubs a private snapshot and archives a rebuilt copy
 // so rows previously removed from the source cannot survive in unused bytes.
 func preparePortableCore(ctx context.Context, snapshotPath, compactPath string) (err error) {
@@ -233,42 +300,11 @@ func preparePortableCore(ctx context.Context, snapshotPath, compactPath string) 
 			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		}
 	}()
-	for _, table := range append([]string{quotaSampleTable}, originNonPortableTables...) {
-		var present int
-		if err = conn.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&present); err != nil {
-			return err
-		}
-		if present == 0 {
-			continue
-		}
-		if _, err = conn.ExecContext(ctx, "DELETE FROM "+table); err != nil {
-			return err
-		}
-	}
-	var version int
-	if err = conn.QueryRowContext(ctx, "SELECT version FROM schema_metadata").Scan(&version); err != nil {
+	if _, err = deleteExistingTableRows(ctx, conn, originNonPortableTables); err != nil {
 		return err
 	}
-	scrubEnvelope := `UPDATE quota_envelopes_v2 SET cycle_seq=0,context_generation=0,invalidated_at='',invalidated_reason='',
-            capture_gate='open_initial',confirmed_generation=-1,capture_open_boot='',capture_open_mono=0,
-            failure_detail='',plan_unsafe=0`
-	scrubWindow := "UPDATE quota_windows_v2 SET cycle_seq=0,context_generation=0"
-	if version >= store.ClaudeLocalQuotaSchemaVersion {
-		scrubEnvelope += ",usage_attempted_at='',usage_unchanged_runs=0,usage_interval_seconds=0"
-		scrubWindow += ",account_evidence=0"
-	}
-	for _, statement := range []string{
-		// Deleting identities also removes all identity_source values.
-		"DELETE FROM quota_identities",
-		"UPDATE quota_cycle SET seq=0,revalidate_seq=0",
-		scrubEnvelope,
-		scrubWindow,
-		// A generation reset can collapse multiple notice keys.
-		"DELETE FROM quota_alert_notices_v2 WHERE context_generation<>0",
-	} {
-		if _, err = conn.ExecContext(ctx, statement); err != nil {
-			return err
-		}
+	if err = clearLocalQuotaState(ctx, conn); err != nil {
+		return err
 	}
 	if _, err = conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
@@ -285,10 +321,10 @@ func preparePortableCore(ctx context.Context, snapshotPath, compactPath string) 
 	if _, err = conn.ExecContext(ctx, "VACUUM INTO ?", compactPath); err != nil {
 		return err
 	}
-	return validatePortableQuotaCore(ctx, compactPath)
+	return validateCompactedCore(ctx, compactPath)
 }
 
-func validatePortableQuotaCore(ctx context.Context, path string) error {
+func validateCompactedCore(ctx context.Context, path string) error {
 	if _, err := os.Lstat(path + "-wal"); !errors.Is(err, fs.ErrNotExist) {
 		return errors.New("unexpected portable core WAL")
 	}
@@ -298,38 +334,15 @@ func validatePortableQuotaCore(ctx context.Context, path string) error {
 	}
 	defer db.Close()
 	var integrity string
-	var free, identities, samples, version int
+	var free int
 	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil {
 		return err
 	}
 	if err := db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&free); err != nil {
 		return err
 	}
-	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM quota_identities").Scan(&identities); err != nil {
-		return err
-	}
-	if err := db.QueryRowContext(ctx, "SELECT version FROM schema_metadata").Scan(&version); err != nil {
-		return err
-	}
-	if version >= store.QuotaSessionSamplesSchemaVersion {
-		if err := db.QueryRowContext(ctx, "SELECT count(*) FROM "+quotaSampleTable).Scan(&samples); err != nil {
-			return err
-		}
-	}
-	if integrity != "ok" || free != 0 || identities != 0 || samples != 0 {
-		return errors.New("portable core did not pass quota cleanup checks")
-	}
-	if version >= store.ClaudeLocalQuotaSchemaVersion {
-		var hasLocalQuotaState bool
-		if err := db.QueryRowContext(ctx, `SELECT
-			EXISTS(SELECT 1 FROM quota_windows_v2 WHERE account_evidence<>0) OR
-			EXISTS(SELECT 1 FROM quota_envelopes_v2 WHERE usage_attempted_at<>'' OR usage_unchanged_runs<>0 OR usage_interval_seconds<>0)`,
-		).Scan(&hasLocalQuotaState); err != nil {
-			return err
-		}
-		if hasLocalQuotaState {
-			return errors.New("portable core retains local quota attribution or scheduling state")
-		}
+	if integrity != "ok" || free != 0 {
+		return errors.New("portable core did not pass compaction checks")
 	}
 	return nil
 }
@@ -358,7 +371,7 @@ func validateOriginState(ctx context.Context, database *store.Store) error {
  OR typeof(revision)!='integer' OR revision<=0 OR typeof(updated_at)!='text'`).Scan(&invalid); err != nil || invalid != 0 {
 		return fmt.Errorf("%w: origin preference", ErrInvalidArchive)
 	}
-	if err := database.DB.QueryRowContext(ctx, `SELECT count(*) FROM origin_overrides WHERE typeof(client)!='text' OR client NOT IN ('codex','claude')
+	if err := database.DB.QueryRowContext(ctx, `SELECT count(*) FROM origin_overrides WHERE typeof(client)!='text' OR client NOT IN ('codex','claude','antigravity')
  OR typeof(session_id)!='text' OR session_id='' OR length(session_id)>256
  OR instr(session_id,char(10))>0 OR instr(session_id,char(13))>0 OR instr(session_id,'/')>0
  OR typeof(binding_digest)!='text' OR binding_digest='' OR length(binding_digest)>256
@@ -699,37 +712,10 @@ func Restore(ctx context.Context, archivePath, targetRoot, passphrase string, ma
 		_ = database.Close()
 		return Manifest{}, err
 	}
-	// Quota observations and notification history belong to the source
-	// machine's login, not to its portable provider/settings configuration.
-	// The target may use another account, and a failed probe must never leave
-	// the source account's last-known figures visible there. Clear both clients,
-	// including Claude whose observations have no account identifier. Any error
-	// follows Restore's existing rollback of the newly created target files.
+	// The target rediscovers local quota and asks for capture consent itself.
 	if err = clearRestoredQuotaState(ctx, database.DB, portableSchema.compact); err != nil {
 		_ = database.Close()
 		return Manifest{}, err
-	}
-	// Codex PR #5 twelfth review, P2: quota.statusline asserts a capture
-	// route this restore never installs -- ~/.claude/settings.json and the
-	// prior-command sidecar are both machine-local and neither is carried by
-	// a portable backup, the same reason project-attribution.enabled's own
-	// machine-local marker is excluded from one (docs/specs/cli-design.md).
-	// Restoring consent verbatim from the source state would report capture
-	// enabled with no route actually present and no record to reconcile it
-	// against. Treat it as machine-local too: clear it here rather than
-	// leaving the target to discover the mismatch on its own.
-	quotaSettings, loadErr := quota.LoadSettings(ctx, database)
-	if loadErr != nil {
-		_ = database.Close()
-		err = loadErr
-		return Manifest{}, err
-	}
-	if quotaSettings.StatusLineConsent {
-		quotaSettings.StatusLineConsent = false
-		if err = quota.SaveSettings(ctx, database, quotaSettings); err != nil {
-			_ = database.Close()
-			return Manifest{}, err
-		}
 	}
 	if err = database.Close(); err != nil {
 		return Manifest{}, err
@@ -918,15 +904,8 @@ func clearRestoredQuotaState(ctx context.Context, db *sql.DB, compact bool) erro
 			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		}
 	}()
-	for _, statement := range []string{
-		"DELETE FROM quota_windows_v2", "DELETE FROM quota_envelopes_v2",
-		"DELETE FROM quota_alert_notices_v2", "DELETE FROM quota_identities",
-		"DELETE FROM " + quotaSampleTable,
-		"UPDATE quota_cycle SET seq=0,revalidate_seq=0",
-	} {
-		if _, err := conn.ExecContext(ctx, statement); err != nil {
-			return err
-		}
+	if err := clearLocalQuotaState(ctx, conn); err != nil {
+		return err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
@@ -979,6 +958,9 @@ func validateCoreSnapshot(ctx context.Context, data []byte, expected int) (map[s
 	}
 	database, err := store.OpenReadOnly(ctx, root)
 	if err != nil {
+		if errors.Is(err, store.ErrSchemaAhead) {
+			return nil, portableCoreSchema{}, fmt.Errorf("%w: %w", ErrInvalidArchive, err)
+		}
 		return nil, portableCoreSchema{}, fmt.Errorf("%w: core database", ErrInvalidArchive)
 	}
 	version, err := database.SchemaVersion(ctx)
@@ -993,7 +975,7 @@ func validateCoreSnapshot(ctx context.Context, data []byte, expected int) (map[s
 		return nil, portableCoreSchema{}, err
 	}
 	schema := portableCoreSchema{
-		compact:                version >= store.QuotaIdentitySchemaVersion || hasIdentityTable,
+		compact:                version >= quota.MinSchemaVersion || hasIdentityTable,
 		prematureIdentityTable: version < store.QuotaIdentitySchemaVersion && hasIdentityTable,
 	}
 	if err = database.Close(); err != nil {

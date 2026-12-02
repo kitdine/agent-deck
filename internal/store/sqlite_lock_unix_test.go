@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -16,6 +17,9 @@ import (
 // shared POSIX lock on (SQLite's UNIX_SHM_DMS). A process that finds it
 // unlocked treats itself as the first connection and reinitializes the file.
 const sqliteDeadManSwitch = 128
+
+// sqliteSharedLock is the first byte of the shared-lock region in the main file.
+const sqliteSharedLock = 0x40000002
 
 const lockProbeEnv = "AGENTDECK_TEST_LOCK_PROBE"
 
@@ -31,7 +35,11 @@ func TestHelperProbeSQLiteLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	probe := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: 0, Start: sqliteDeadManSwitch, Len: 1}
+	offset, err := strconv.ParseInt(os.Getenv("AGENTDECK_TEST_LOCK_OFFSET"), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: 0, Start: offset, Len: 1}
 	if err := syscall.FcntlFlock(file.Fd(), syscall.F_GETLK, &probe); err != nil {
 		t.Fatal(err)
 	}
@@ -42,10 +50,10 @@ func TestHelperProbeSQLiteLock(t *testing.T) {
 	}
 }
 
-func sharedMemoryLock(t *testing.T, shm string) string {
+func sqliteFileLock(t *testing.T, path string, offset int64) string {
 	t.Helper()
 	command := exec.Command(os.Args[0], "-test.run=^TestHelperProbeSQLiteLock$", "-test.v")
-	command.Env = append(os.Environ(), lockProbeEnv+"="+shm)
+	command.Env = append(os.Environ(), lockProbeEnv+"="+path, "AGENTDECK_TEST_LOCK_OFFSET="+strconv.FormatInt(offset, 10))
 	out, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("probe: %v\n%s", err, out)
@@ -106,8 +114,12 @@ func TestReopeningADatabaseInOneProcessKeepsTheFirstConnectionsLocks(t *testing.
 				database = "sessions.sqlite3"
 			}
 			shm := filepath.Join(state, database+"-shm")
-			if got := sharedMemoryLock(t, shm); got != "held" {
+			if got := sqliteFileLock(t, shm, sqliteDeadManSwitch); got != "held" {
 				t.Fatalf("precondition: the open connection's shared-memory lock is %s", got)
+			}
+			main := filepath.Join(state, database)
+			if got := sqliteFileLock(t, main, sqliteSharedLock); got != "held" {
+				t.Fatalf("precondition: the open connection's main file lock is %s", got)
 			}
 			second, err := reopen()
 			if err != nil {
@@ -116,8 +128,11 @@ func TestReopeningADatabaseInOneProcessKeepsTheFirstConnectionsLocks(t *testing.
 			if err := second.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if got := sharedMemoryLock(t, shm); got != "held" {
+			if got := sqliteFileLock(t, shm, sqliteDeadManSwitch); got != "held" {
 				t.Fatalf("reopening the database released the first connection's shared-memory lock (%s)", got)
+			}
+			if got := sqliteFileLock(t, main, sqliteSharedLock); got != "held" {
+				t.Fatalf("reopening the database released the first connection's main file lock (%s)", got)
 			}
 		})
 	}
