@@ -42,7 +42,8 @@ type Source struct {
 	ModifiedAt int64
 	ChangedAt  int64
 	Stable     bool
-	ReadError  error `json:"-"`
+	ReadError  error              `json:"-"`
+	Native     *AntigravitySource `json:"-"`
 	// Link is the generation of the symbolic links that keep an unreadable
 	// source from being resolved.
 	Link string `json:"-"`
@@ -179,18 +180,53 @@ func sourceRoot(home, path string) discoveryRoot {
 }
 
 // SourceClient names the client whose discovery root holds path, or "".
-func SourceClient(home, path string) string { return sourceRoot(home, path).client }
+func SourceClient(home, path string) string {
+	if AntigravitySourceClient(home, path) {
+		return Antigravity
+	}
+	return sourceRoot(home, path).client
+}
 
-// WithHidden adds the known sources that Discover cannot see because a
-// directory link above them, below a root, loops or leads nowhere.
+// DiscoveredSourceGone rechecks absence using the admission policy of the client.
+func DiscoveredSourceGone(home, path string, observed map[string]bool, stat func(string) (os.FileInfo, error)) bool {
+	client := SourceClient(home, path)
+	if client == Antigravity {
+		return AntigravityGone(home, path, observed)
+	}
+	return SourceGone(client, path, observed, stat)
+}
+
+// WithHidden restores previously indexed paths that discovery could not resolve:
+// a hidden directory link, or a native conversation awaiting a summary or deletion.
 func WithHidden(home string, sources []Source, known []string) []Source {
+	sources, _ = PlanHidden(home, sources, known)
+	return sources
+}
+
+// PlanHidden also returns provisional native removals. Coordinated scans must
+// resolve these before either consumer can retire its committed checkpoint.
+func PlanHidden(home string, sources []Source, known []string) ([]Source, []string) {
+	var removals []string
 	observed := make(map[string]bool, len(sources))
 	for _, source := range sources {
 		observed[source.Path] = source.ReadError != nil
 	}
 	for _, path := range known {
+		if _, seen := observed[path]; seen {
+			continue
+		}
+		if paths, id, ok := antigravityLogicalPath(home, path); ok {
+			gone := antigravitySourceGone(paths, id, observed)
+			if gone {
+				removals = append(removals, path)
+			} else {
+				sources = append(sources, antigravityUnreadable(path, errAntigravitySummary))
+			}
+			observed[path] = !gone
+			continue
+		}
 		root := sourceRoot(home, path)
-		if _, seen := observed[path]; seen || root.client == "" || unlisted(root.client, path, observed) {
+		if root.client == "" || unlisted(root.client, path, observed) {
 			continue
 		}
 		if link := linkGeneration(root.client, path); link != "" {
@@ -199,7 +235,7 @@ func WithHidden(home string, sources []Source, known []string) []Source {
 		}
 	}
 	sortSources(sources)
-	return sources
+	return sources, removals
 }
 
 // Discover lists the sources below the three client roots. A root may itself be
@@ -280,6 +316,7 @@ func Discover(home string) ([]Source, error) {
 		}
 		sources = append(sources, source)
 	}
+	sources = append(sources, discoverAntigravity(home)...)
 	sortSources(sources)
 	return sources, nil
 }
@@ -1026,6 +1063,9 @@ func SameGeneration(source Source, info os.FileInfo) bool {
 }
 
 func Validate(source Source) error {
+	if source.Native != nil {
+		return source.Native.validate()
+	}
 	info, err := os.Stat(source.PhysicalPath())
 	if err != nil {
 		return err

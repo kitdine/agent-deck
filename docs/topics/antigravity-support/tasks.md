@@ -26,7 +26,7 @@ created: 2026-12-01
 | Task | Dev | Review |
 | --- | --- | --- |
 | 1. `agy-schema-backup` | [x] | [x] |
-| 2. `agy-native-sources` | [ ] | [ ] |
+| 2. `agy-native-sources` | [x] | [x] |
 | 3. `agy-observation-views` | [ ] | [ ] |
 | 4. `agy-statusline` | [ ] | [ ] |
 | 5. `agy-manual-refresh` | [ ] | [ ] |

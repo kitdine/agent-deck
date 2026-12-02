@@ -3506,7 +3506,11 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 					return "", err
 				}
 				usageInventory, err = usage.New(database, home).Inventory(ctx)
-				return usageInventory.Fingerprint, err
+				if err != nil {
+					return "", err
+				}
+				native, err := watch.AntigravityFingerprint(ctx, home)
+				return usageInventory.Fingerprint + native, err
 			}, Scan: func(ctx context.Context) (int, error) {
 				result, scanErr := usage.New(database, home).ScanInventory(ctx, usageInventory)
 				return result["imported"] + result["updated"] + result["removed"], scanErr
@@ -3521,7 +3525,11 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 					return "", err
 				}
 				sessionInventory = ingest.WithHidden(home, sessionInventory, store.KnownSources(ctx, stateDir))
-				inventoryFingerprint = session.InventoryFingerprint(home, sessionInventory)
+				native, err := watch.AntigravityFingerprint(ctx, home)
+				if err != nil {
+					return "", err
+				}
+				inventoryFingerprint = session.InventoryFingerprint(home, sessionInventory) + native
 				return sessionWatchFingerprintFromRaw(ctx, stateDir, inventoryFingerprint)
 			}, Scan: func(ctx context.Context) (int, error) {
 				if err := openSessions(ctx); err != nil {

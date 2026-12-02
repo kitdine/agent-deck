@@ -576,7 +576,7 @@ func statSource(names []string, stat func(string) (os.FileInfo, error)) (string,
 // direction cannot hide the source. A Claude source or a directory has just one.
 func sourceNames(client, path string) []string {
 	plain := strings.TrimSuffix(path, ".zst")
-	if client == "claude" || !strings.HasSuffix(plain, ".jsonl") {
+	if client == "claude" || client == Antigravity || !strings.HasSuffix(plain, ".jsonl") {
 		return []string{path}
 	}
 	return []string{plain, plain + ".zst", plain}
@@ -647,6 +647,9 @@ func OpenRolloutContent(client, path string) (io.Reader, func(), error) {
 // OpenRolloutContentFile exposes the descriptor holding the decoded input's
 // physical generation. The caller chooses the representation before opening.
 func OpenRolloutContentFile(client, physical string) (io.Reader, *os.File, func(), error) {
+	if client == Antigravity {
+		return nil, nil, nil, errors.New("Antigravity source requires native path admission")
+	}
 	file, err := os.Open(physical)
 	if err != nil {
 		return nil, nil, nil, err

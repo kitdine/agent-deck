@@ -55,7 +55,10 @@ func finishDomainInventory(db *store.Store, id string, cause error) {
 	_ = db.FinishInventory(ctx, id, state)
 }
 
-func finishAcceptedInventory(ctx context.Context, db *store.Store, id string) error {
+func finishAcceptedInventory(ctx context.Context, db *store.Store, id string, nativePartial bool) error {
+	if nativePartial {
+		return db.FinishInventory(ctx, id, "partial")
+	}
 	err := db.FinishInventory(ctx, id, "complete")
 	if errors.Is(err, store.ErrCoverageIncomplete) {
 		// A captured unfinished physical record keeps coverage partial without
@@ -71,7 +74,7 @@ func finishAcceptedInventory(ctx context.Context, db *store.Store, id string) er
 // inventory finishes partial: coverage is not reported complete, and OTel
 // settlement, which the store defers for the same reason, cannot take this
 // inventory as proof that a conversation has no JSONL. The next round retries.
-func finishUsageInventory(ctx context.Context, core *store.Store, service *usage.Service, id string) error {
+func finishUsageInventory(ctx context.Context, core *store.Store, service *usage.Service, id string, nativePartial bool) error {
 	if _, err := service.PrepareSourceIdentities(ctx); err != nil {
 		_ = core.FinishInventory(ctx, id, "partial")
 		return err
@@ -86,7 +89,37 @@ func finishUsageInventory(ctx context.Context, core *store.Store, service *usage
 		}
 		return store.ErrTelemetrySourceIdentityPending
 	}
-	return finishAcceptedInventory(ctx, core, id)
+	return finishAcceptedInventory(ctx, core, id, nativePartial)
+}
+
+// Native reducers share a discovery generation. Identify their failures by the
+// accepted path, including publish-time errors carrying only a path.
+type nativeInventoryPaths map[string]bool
+
+func acceptedNativePaths(sources []ingest.Source) nativeInventoryPaths {
+	var paths nativeInventoryPaths
+	for _, src := range sources {
+		if src.Client == ingest.Antigravity {
+			if paths == nil {
+				paths = make(nativeInventoryPaths)
+			}
+			paths[src.Path] = true
+		}
+	}
+	return paths
+}
+
+func (paths nativeInventoryPaths) failures(issues error) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	var native error
+	for _, failure := range ingest.SourceFailures(issues) {
+		if paths[failure.Path] {
+			native = errors.Join(native, failure)
+		}
+	}
+	return native
 }
 
 // servingSettled reports whether today's full publication is already readable.
@@ -161,7 +194,7 @@ func (r *round) failSession(err error, duration int64) {
 
 // The caller owns the scan lock and both stores, and has sealed the accepted
 // inventory.
-func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, started time.Time, sources []ingest.Source, core, sessions *store.Store) {
+func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, started time.Time, sources []ingest.Source, core, sessions *store.Store, cleanup *nativeCleanup) {
 	fail := func(err error) {
 		r.recordFailure("usage,session", err)
 		r.setUsage(failedUsage(err, time.Since(started).Milliseconds()))
@@ -227,6 +260,17 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			metadataOnly = true
 		}
 	}
+	nativeBoundary := len(cleanup.paths) > 0
+	if nativeBoundary && len(batches) > 0 && r.beforeServingBatch != nil && ctx.Err() == nil {
+		r.beforeServingBatch(0)
+	}
+	if err := cleanup.resolve(ctx, r.home, stateRoot, sessions, &fullInventory); err != nil {
+		fail(withStage("native_cleanup", err))
+		return
+	}
+	if len(cleanup.retry) != 0 {
+		return
+	}
 	changes := map[string]int{"files": len(sources)}
 	if len(batches) == 0 {
 		// No batch will call ScanInventory, but removed sources still require
@@ -234,7 +278,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		changes, err = service.ScanInventory(ctx, fullInventory)
 		err = withStage("usage_removed_scan", err)
 	}
-	scan := session.ScanResult{}
+	scan := session.ScanResult{Documents: cleanup.documents, Removed: cleanup.removed}
 	var usageIssues, sessionIssues error
 	r.setProgressStage("importing")
 	finishIngest := perftrace.Span(perftrace.IngestRead)
@@ -243,7 +287,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		if err = withStage(batchStage("start"), ctx.Err()); err != nil {
 			break
 		}
-		if r.beforeServingBatch != nil {
+		if r.beforeServingBatch != nil && (index != 0 || !nativeBoundary && !cleanup.superseded) {
 			r.beforeServingBatch(index)
 		}
 		if err = withStage(batchStage("start"), ctx.Err()); err != nil {
@@ -327,8 +371,8 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		scan.Skipped += batchScan.Skipped
 		metadataOnly = metadataOnly && usageIssues == nil && sessionIssues == nil
 		if metadataOnly {
-			if err = withStage(batchStage("finish_usage_inventory"), finishUsageInventory(ctx, core, service, r.inventoryID)); err == nil {
-				err = withStage(batchStage("finish_session_inventory"), finishAcceptedInventory(ctx, sessions, r.inventoryID))
+			if err = withStage(batchStage("finish_usage_inventory"), finishUsageInventory(ctx, core, service, r.inventoryID, false)); err == nil {
+				err = withStage(batchStage("finish_session_inventory"), finishAcceptedInventory(ctx, sessions, r.inventoryID, false))
 			}
 			if err != nil {
 				break
@@ -364,12 +408,17 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		err = withStage("full_session_scan", err)
 		finishSession()
 	}
+	nativePaths := acceptedNativePaths(sources)
+	usageNative, sessionNative := nativePaths.failures(usageIssues), nativePaths.failures(sessionIssues)
 	for _, domain := range []struct {
 		db       *store.Store
 		consumer string
 		cache    *ingest.FailureCache
 		issues   error
-	}{{core, ingest.ConsumerUsage, usageFailures, usageIssues}, {sessions, ingest.ConsumerSession, sessionFailures, sessionIssues}} {
+	}{
+		{core, ingest.ConsumerUsage, usageFailures, errors.Join(usageIssues, sessionNative)},
+		{sessions, ingest.ConsumerSession, sessionFailures, errors.Join(sessionIssues, usageNative)},
+	} {
 		if err == nil {
 			err = withStage("save_source_failures", core.SaveSourceFailures(ctx, domain.consumer, domain.cache, sources))
 		}
@@ -378,10 +427,17 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		}
 	}
 	if err == nil && !metadataOnly {
-		err = withStage("finish_usage_inventory", finishUsageInventory(ctx, core, service, r.inventoryID))
-	}
-	if err == nil && !metadataOnly {
-		err = withStage("finish_session_inventory", finishAcceptedInventory(ctx, sessions, r.inventoryID))
+		if usageNative != nil || sessionNative != nil {
+			err = withStage("finish_native_inventory", errors.Join(
+				core.FinishInventory(ctx, r.inventoryID, "partial"),
+				sessions.FinishInventory(ctx, r.inventoryID, "partial"),
+			))
+		} else {
+			err = withStage("finish_usage_inventory", finishUsageInventory(ctx, core, service, r.inventoryID, false))
+			if err == nil {
+				err = withStage("finish_session_inventory", finishAcceptedInventory(ctx, sessions, r.inventoryID, false))
+			}
+		}
 	}
 	if err == nil || errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
 		// Source identities were prepared when the usage inventory finished;

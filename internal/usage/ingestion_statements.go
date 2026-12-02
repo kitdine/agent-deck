@@ -24,11 +24,18 @@ const deleteToolFilesSQL = `DELETE FROM usage_tool_files WHERE activity_key=?`
 const upsertToolFileSQL = `INSERT INTO usage_tool_files(activity_key,path_digest,base_name,wrote) VALUES(?,?,?,?) ON CONFLICT(activity_key,path_digest) DO UPDATE SET base_name=excluded.base_name,wrote=MAX(usage_tool_files.wrote,excluded.wrote)`
 const completeToolActivitySQL = `UPDATE usage_tool_calls SET completed_at=?,status=?,duration_ms=?,source_path=? WHERE activity_key=?`
 
+// A replay can finish the same call or supply its later-observed timestamp.
+// Terminal status, source ownership, and existing file metadata are retained.
+const completeAntigravityToolReplaySQL = `UPDATE usage_tool_calls
+SET status=?1,completed_at=COALESCE(completed_at,?2)
+WHERE activity_key=?3 AND client='antigravity' AND tool_name=?4 AND started_at=?5
+AND (status IN ('','started') OR (status=?1 AND completed_at IS NULL AND ?2 IS NOT NULL))`
+
 type ingestionStatements struct{ statements map[string]*sql.Stmt }
 
 func prepareIngestion(ctx context.Context, tx *sql.Tx) (*ingestionStatements, error) {
 	p := &ingestionStatements{statements: make(map[string]*sql.Stmt)}
-	for _, q := range []string{lookupUsageEventSQL, upsertUsageEventSQL, upsertRequestFactsSQL, deleteRequestFactsSQL, lookupToolActivitySQL, startToolActivitySQL, deleteToolFilesSQL, upsertToolFileSQL, completeToolActivitySQL} {
+	for _, q := range []string{lookupUsageEventSQL, upsertUsageEventSQL, upsertRequestFactsSQL, deleteRequestFactsSQL, lookupToolActivitySQL, startToolActivitySQL, deleteToolFilesSQL, upsertToolFileSQL, completeToolActivitySQL, completeAntigravityToolReplaySQL} {
 		s, e := tx.PrepareContext(ctx, q)
 		if e != nil {
 			p.Close()

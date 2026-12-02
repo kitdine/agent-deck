@@ -33,16 +33,16 @@ func unchangedSourceSet(ctx context.Context, db *sql.DB, paths []source, fullSet
 		}
 		expected[filepath.Clean(src.path)] = src
 	}
-	rows, err := db.QueryContext(ctx, `SELECT source_path,identity,size,cursor,modified_at,changed_at,prefix_hash,priority,parser_version FROM session_sources`)
+	rows, err := db.QueryContext(ctx, `SELECT source_path,identity,size,cursor,modified_at,changed_at,prefix_hash,priority,parser_version,parser_context FROM session_sources`)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
 	matched := 0
 	for rows.Next() {
-		var path, identity, anchor string
+		var path, identity, anchor, parserContext string
 		var size, cursor, modified, changed, priority, parser int64
-		if err := rows.Scan(&path, &identity, &size, &cursor, &modified, &changed, &anchor, &priority, &parser); err != nil {
+		if err := rows.Scan(&path, &identity, &size, &cursor, &modified, &changed, &anchor, &priority, &parser, &parserContext); err != nil {
 			return false, err
 		}
 		src, found := expected[path]
@@ -54,6 +54,11 @@ func unchangedSourceSet(ctx context.Context, db *sql.DB, paths []source, fullSet
 		if !found || identity != src.identity || size != src.size || (!ingest.CompressedIdentity(identity) && cursor != size) ||
 			modified != src.modifiedAt || changed != src.changedAt || priority != int64(src.priority) || parser != ParserVersion {
 			return false, nil
+		}
+		if src.native != nil {
+			if _, known := antigravityContext(parserContext, src.native.SessionCursorKey()); !known {
+				return false, nil
+			}
 		}
 		anchors[path] = anchor
 		matched++
@@ -88,7 +93,7 @@ func PreparedSourcesUnchanged(ctx context.Context, db *sql.DB, home string, sour
 }
 
 func validateUnchangedObservation(src source, storedAnchor string) error {
-	if ingest.CompressedIdentity(src.identity) {
+	if src.native != nil || ingest.CompressedIdentity(src.identity) {
 		if err := ingest.Validate(src.observed()); err != nil {
 			return ingest.SourceFailure(src.observed(), err)
 		}

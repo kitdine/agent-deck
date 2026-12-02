@@ -288,3 +288,86 @@ func FingerprintRoots(roots ...string) (string, error) {
 	digest := sha256.Sum256([]byte(strings.Join(records, "\n")))
 	return hex.EncodeToString(digest[:]), nil
 }
+
+// AntigravityFingerprint observes only native files and the existence of
+// allowed directory ancestors. It detects a root created after watch starts
+// and excludes unrelated changes inside .gemini and the conversation trees.
+func AntigravityFingerprint(ctx context.Context, home string) (string, error) {
+	paths, err := platform.NewAntigravityPaths(home)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	roots := paths.Roots()
+	pending := []string{filepath.Dir(roots[0])}
+	hash := sha256.New()
+	for _, root := range roots {
+		pending = append(pending, root, filepath.Join(root, "brain"))
+	}
+	pending = append(pending, filepath.Join(roots[0], "cache"))
+	sawPath := false
+	observe := func(path string) *os.File {
+		file, err := paths.Open(path)
+		if !errors.Is(err, os.ErrNotExist) {
+			sawPath = true
+			_, _ = fmt.Fprintf(hash, "%s\x00%t\n", path, err == nil)
+		}
+		return file
+	}
+	fileFingerprint := func(path string) {
+		f := observe(path)
+		if f == nil {
+			return
+		}
+		defer f.Close()
+		if info, err := f.Stat(); err == nil {
+			identity, changed, _ := ingest.FileGeneration(info)
+			_, _ = fmt.Fprintf(hash, "%s\x00%d\x00%d\x00%d\n", identity, changed, info.Size(), info.ModTime().UnixNano())
+		}
+	}
+	for _, dir := range pending {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		f := observe(dir)
+		if f == nil {
+			continue
+		}
+		ids := []string{}
+		if filepath.Base(dir) == "brain" {
+			ids, err = f.Readdirnames(-1)
+		}
+		_ = f.Close()
+		if err != nil {
+			return "", err
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			if !platform.AntigravityConversationID(id) {
+				continue
+			}
+			brain := dir
+			logs := filepath.Join(brain, id, ".system_generated", "logs")
+			for _, path := range []string{filepath.Join(brain, id), filepath.Dir(logs), logs} {
+				if f := observe(path); f != nil {
+					_ = f.Close()
+				}
+			}
+			fileFingerprint(filepath.Join(logs, platform.AntigravityPrimaryLog))
+			fileFingerprint(filepath.Join(logs, platform.AntigravityFullLog))
+		}
+	}
+	for _, root := range roots {
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			fileFingerprint(filepath.Join(root, platform.AntigravitySummaryDB+suffix))
+		}
+	}
+	fileFingerprint(filepath.Join(roots[0], "settings.json"))
+	fileFingerprint(filepath.Join(roots[0], "cache", "onboarding.json"))
+	if !sawPath {
+		return "", nil
+	}
+	return ":antigravity:" + hex.EncodeToString(hash.Sum(nil)), nil
+}

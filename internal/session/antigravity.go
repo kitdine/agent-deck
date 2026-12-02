@@ -1,0 +1,172 @@
+package session
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"strings"
+	"time"
+
+	"github.com/kitdine/agent-deck/internal/ingest"
+)
+
+// -1 records a scanned source with no indexable steps.
+const noAntigravityStep int64 = -1
+
+type antigravityParserContext struct {
+	MaxStep      *int64 `json:"antigravity_max_step"`
+	CursorKey    string `json:"cursor_key"`
+	SummaryAt    string `json:"summary_at"`
+	StepCount    *int64 `json:"step_count"`
+	TitleMatched bool   `json:"title_matched"`
+}
+
+func antigravityContext(encoded, key string) (antigravityParserContext, bool) {
+	var state antigravityParserContext
+	valid := json.Unmarshal([]byte(encoded), &state) == nil && state.MaxStep != nil && *state.MaxStep >= noAntigravityStep && state.CursorKey == key
+	return state, valid
+}
+
+func prepareAntigravity(ctx context.Context, executor sessionExecutor, src source) (sourceUpdate, bool, error) {
+	previous, found, err := loadSource(ctx, executor, src.path)
+	if err != nil {
+		return sourceUpdate{}, false, err
+	}
+	update := sourceUpdate{
+		path: src.path, newSource: !found,
+		precondition: sourcePrecondition{state: previous, found: found},
+	}
+	observation := src.observed()
+	summary := src.native.Summary
+	current := antigravityParserContext{
+		CursorKey: src.native.SessionCursorKey(),
+		SummaryAt: laterAntigravityTime(summary.ModifiedAt, summary.UserInputAt),
+		StepCount: summary.StepCount,
+	}
+	prior, known := antigravityContext(previous.parserContext, current.CursorKey)
+	sameIdentity := found && previous.identity == src.identity && previous.parserVersion == ParserVersion
+	if sameIdentity && known && previous.size == src.size && previous.modifiedAt == src.modifiedAt && previous.changedAt == src.changedAt {
+		return update, false, ingest.SourceFailure(observation, ingest.Validate(observation))
+	}
+	checkpoint := ingest.AntigravityCheckpoint{Identity: previous.identity}
+	if !found {
+		checkpoint.Identity = src.rebuildPriorIdentity
+	}
+	priorMax := noAntigravityStep
+	// The metadata upsert retains the latest time. Replay when summary
+	// progress retreats so a superseded summary time cannot survive.
+	if known && previous.parserVersion == ParserVersion && src.size >= previous.size &&
+		(prior.StepCount == nil || current.StepCount != nil && *current.StepCount >= *prior.StepCount) &&
+		laterAntigravityTime(current.SummaryAt, prior.SummaryAt) == current.SummaryAt {
+		checkpoint.Cursor, checkpoint.Prefix, priorMax = previous.cursor, previous.prefixHash, *prior.MaxStep
+	}
+	result, capture, maxStep, err := readAntigravitySession(ctx, observation, checkpoint, priorMax)
+	if err != nil {
+		return sourceUpdate{}, false, ingest.SourceFailure(observation, err)
+	}
+	if capture.Append && prior.TitleMatched {
+		// A preview matched by the suffix cannot displace the title proved by the prefix.
+		result.aiTitle = cleanTitle(summary.Title)
+	}
+	current.MaxStep = &maxStep
+	current.TitleMatched = result.aiTitle != "" && result.aiTitle == cleanTitle(summary.Title)
+	encoded, err := json.Marshal(current)
+	if err != nil {
+		return sourceUpdate{}, false, err
+	}
+	update.appendOnly = capture.Append
+	update.sameGeneration = capture.Append || sameIdentity && (prior.CursorKey == "" || prior.CursorKey == current.CursorKey)
+	update.validateRollout = func() error { return ingest.SourceFailure(observation, capture.Validate()) }
+	update.writeState = true
+	update.state = sourceState{
+		path: src.path, identity: src.identity, cursor: capture.Cursor, prefixHash: capture.Prefix,
+		size: src.size, modifiedAt: src.modifiedAt, changedAt: src.changedAt, priority: int64(src.priority),
+		parserVersion: ParserVersion, partial: []byte{}, parserContext: string(encoded),
+	}
+	update.results = []Result{result}
+	return update, true, nil
+}
+
+func readAntigravitySession(ctx context.Context, observation ingest.Source, checkpoint ingest.AntigravityCheckpoint, priorMax int64) (Result, ingest.AntigravityCapture, int64, error) {
+	summary := observation.Native.Summary
+	result := Result{Metadata: Metadata{
+		Client: ingest.Antigravity, SessionID: summary.ID, SourcePath: observation.Path, Project: summary.Project,
+		LastAt: laterAntigravityTime(summary.ModifiedAt, summary.UserInputAt), parentID: summary.ParentID,
+	}}
+	seen := make(map[int64]bool)
+	maxStep := noAntigravityStep
+	overlaps := false
+	capture, err := ingest.ReadAntigravity(ctx, observation, checkpoint, func(r ingest.AntigravityRecord) {
+		if r.Kind != "USER_INPUT" && r.Kind != "PLANNER_RESPONSE" || seen[*r.Step] {
+			return
+		}
+		seen[*r.Step] = true
+		maxStep = max(maxStep, *r.Step)
+		overlaps = overlaps || *r.Step <= priorMax
+		result.FirstAt = pickAntigravityTime(result.FirstAt, r.At, time.Time.Before)
+		result.LastAt = laterAntigravityTime(result.LastAt, r.At)
+		if r.Model != "" {
+			result.Model = r.Model
+		}
+		kind := "user_prompt"
+		if r.Kind == "PLANNER_RESPONSE" {
+			kind = "assistant_final"
+		}
+		document, err := ApprovedDocument(ingest.Antigravity, summary.ID, kind, r.Text)
+		if err != nil {
+			return
+		}
+		document.EventAt = r.At
+		result.Documents = append(result.Documents, document)
+		// A summary display string is used only if a visible source proves it.
+		if title := strings.TrimSpace(summary.Title); title != "" && strings.HasPrefix(document.Text, title) {
+			result.aiTitle = cleanTitle(title)
+		} else if preview := strings.TrimSpace(summary.Preview); result.aiTitle == "" && preview != "" && strings.HasPrefix(document.Text, preview) {
+			result.aiTitle = cleanTitle(preview)
+		}
+	})
+	if err == nil && capture.Append {
+		if overlaps {
+			// Only a full read can distinguish an earlier unseen step from a
+			// replay and preserve the first occurrence. Offset zero forces it.
+			checkpoint.Cursor, checkpoint.Prefix = 0, ""
+			return readAntigravitySession(ctx, observation, checkpoint, noAntigravityStep)
+		}
+		maxStep = max(maxStep, priorMax)
+	}
+	return result, capture, maxStep, err
+}
+
+func laterAntigravityTime(a, b string) string {
+	return pickAntigravityTime(a, b, time.Time.After)
+}
+
+func pickAntigravityTime(a, b string, prefer func(time.Time, time.Time) bool) string {
+	aTime, aErr := time.Parse(time.RFC3339Nano, a)
+	bTime, bErr := time.Parse(time.RFC3339Nano, b)
+	if aErr != nil && bErr != nil {
+		return ""
+	}
+	if bErr == nil && (aErr != nil || prefer(bTime, aTime)) {
+		return b
+	}
+	return a
+}
+
+// DeleteAntigravitySource stages a previously indexed logical source's removal
+// in the caller's transaction and preserves the visible-document delta.
+func DeleteAntigravitySource(ctx context.Context, tx *sql.Tx, path string) (int, int, error) {
+	changed := map[string]bool{path: true}
+	keys, err := affectedSessionKeys(ctx, tx, changed)
+	if err != nil {
+		return 0, 0, err
+	}
+	before, err := visibleDocumentsFiltered(ctx, tx, keys, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := deleteSources(ctx, tx, []string{path}); err != nil {
+		return 0, 0, err
+	}
+	return affectedViewChanges(ctx, tx, changed, keys, before)
+}
