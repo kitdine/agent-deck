@@ -5,7 +5,7 @@ created: 2026-12-01
 
 # Antigravity — Widget
 
-Stage: framework
+Stage: final（已与审定的 [architecture.md](../architecture.md) §8 完成对账，无实质变更，复用 Round 2 评审与原型证据）
 
 把 Antigravity 加入 AgentDeck 的用量与额度 Widget。尺寸影响显示深度，选定的客户端决定范围。规则以[主题需求](../requirements.md)为准，现有视图与额度读法见[额度 Widget](../../subscription-quota/ux/widget-quota.md)和[统一额度 Widget](../../claude-local-quota/ux/widget.md)。读取 App Group 的脱敏快照，并沿用现有 WidgetKit 时间线。
 

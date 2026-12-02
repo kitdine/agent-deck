@@ -5,7 +5,7 @@ created: 2026-12-01
 
 # Antigravity — CLI
 
-Stage: framework
+Stage: final（已与审定的 [architecture.md](../architecture.md) §8 完成对账，无实质变更，复用 Round 3 评审与原型证据）
 
 在终端选择 Antigravity 用量、会话与扩展，读取已观察到的额度，显式登记会话采样的起点和终点。主题范围见[已批准需求](../requirements.md)，已有参数、输出和交互保留[CLI 手册](../../../specs/cli-manual.md)及[会话额度估值](../../subscription-quota-conversion/ux/cli.md)的契约。
 

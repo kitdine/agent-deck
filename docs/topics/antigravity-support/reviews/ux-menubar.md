@@ -141,3 +141,8 @@ subject: ux/menubar.md
 - **Evidence**: `git diff --check`、`make check-whitespace` 退出码 `0`；`node --test src/*.test.js` 202/202 通过；`antigravity-specimens.mjs --check` 241 用例 / 69 产物一致；`menubar-specimens.mjs --check` 249/249 通过；目视核验双语 `menubar-unknown_percent-*-280.png`。
 - **裁决说明**：裁决为 `PASS`，CEv1 门禁 `3/3 VERIFIED`，可进入 Stage 5 架构设计阶段。
 - **Completion gate**: `VERIFIED`
+
+## Stage 7a Finalization — 2026-12-01
+
+- **影响评估**：已审定的 [architecture.md](../architecture.md)（Round 2 PASS `96/100`，提交 `51a1acfabf8375830c8dd9aa52364cc0366acfef`）§8 对账矩阵完整供给本文 §6 全部数据与交互需求（含四级刷新优先级、按端投递守卫及 `remaining_amount` 省略），零拒绝项；正文行为、文案、布局与菜单栏标本均无实质变更，仅将阶段标记由 `framework` 升格为 `final`。
+- **证据复用**：依 [documentation-workflow.md](../../../documentation-workflow.md) Stage 7a 规则复用 Round 3 `PASS`（97/100）及 CEv1 门禁证据，无须重跑宽范围评审。

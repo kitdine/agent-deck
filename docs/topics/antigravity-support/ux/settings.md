@@ -5,7 +5,7 @@ created: 2026-12-01
 
 # Antigravity — Settings
 
-Stage: framework
+Stage: final（已与审定的 [architecture.md](../architecture.md) §8 完成对账，无实质变更，复用 Round 2 评审与原型证据）
 
 在现有 Settings 的「额度」页选择 Antigravity、单独授权原生状态栏通路并在停用时恢复原配置。「会话」页扩展现有客户端选择。沿用既有写入结果组件。[订阅额度设置](../../subscription-quota/ux/settings-quota.md) · [主题需求](../requirements.md)
 

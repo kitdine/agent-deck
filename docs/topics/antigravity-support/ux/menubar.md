@@ -5,7 +5,7 @@ created: 2026-12-01
 
 # Antigravity — 菜单栏
 
-Stage: framework
+Stage: final（已与审定的 [architecture.md](../architecture.md) §8 完成对账，无实质变更，复用 Round 3 评审与原型证据）
 
 在菜单栏查看 Antigravity 的用量、会话、原生额度和登录关联。沿用 v0.8.0 面板、[统一额度卡](../../claude-local-quota/ux/menubar.md#2-与-codex-的对齐)和[主题需求](../requirements.md)。Go 发布脱敏视图。面板看到的是当前投影和最近有效观测。
 

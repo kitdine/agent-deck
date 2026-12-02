@@ -92,3 +92,8 @@ subject: ux/settings.md
 - **Evidence**: `git diff --check`、`make check-whitespace` 退出码 `0`；`node --test src/*.test.js` 201 pass / 0 fail；`antigravity-specimens.mjs --check` 241 用例通过；逐图审阅全部 14 张 Settings PNG。
 - **裁决说明**：裁决为 `PASS`；Round 3 最终清单 `caee239a7467263ad13ff95057d32bf1d634e937dbbb1fff99393b9866dc247d` 核验全部 14 张 Settings PNG 与正文零漂移，CEv1 门禁 `3/3 VERIFIED`（`dbf6b5c8a600ba1063502054790cf7b248e8df15ee95c5ef40bc870a7c44790c`）。
 - **Completion gate**: `VERIFIED`
+
+## Stage 7a Finalization — 2026-12-01
+
+- **影响评估**：已审定的 [architecture.md](../architecture.md)（Round 2 PASS `96/100`，提交 `51a1acfabf8375830c8dd9aa52364cc0366acfef`）§8 对账矩阵完整供给本文 §5 全部数据与交互需求（含 `desktop.quota-settings` additive 按端预览与多端恢复契约、禁止 Swift 直读原生配置），零拒绝项；正文行为、文案、布局与 14 张 Settings PNG 均无实质变更，仅将阶段标记由 `framework` 升格为 `final`。
+- **证据复用**：依 [documentation-workflow.md](../../../documentation-workflow.md) Stage 7a 规则复用 Round 2 `PASS`（97/100）及 CEv1 门禁证据，无须重跑宽范围评审。
