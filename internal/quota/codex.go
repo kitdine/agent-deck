@@ -99,7 +99,14 @@ func (e *CodexFailureError) Unwrap() error { return e.Err }
 var codexCommandArgs = []string{"codex", "app-server"}
 
 func newCodexCommand(ctx context.Context) *exec.Cmd {
-	return exec.CommandContext(ctx, codexCommandArgs[0], codexCommandArgs[1:]...)
+	name, args := codexCommandArgs[0], codexCommandArgs[1:]
+	cmd := exec.CommandContext(ctx, name, args...)
+	if errors.Is(cmd.Err, exec.ErrNotFound) {
+		if path, ok := resolveHomeExecutable(name, nativeCLIHomeBin); ok {
+			return exec.CommandContext(ctx, path, args...)
+		}
+	}
+	return cmd
 }
 
 // ProbeCodex drives codex app-server over stdio through the three-step
