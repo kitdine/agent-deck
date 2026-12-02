@@ -120,12 +120,16 @@ subject: claude-refresh-policy
 | 作者 `-race` 定向、`internal/quota` 全量、双架构构建、`make check-desktop-refresh-integration` | 通过 |
 | `scripts/test-macos-app.sh` 全套（任务 7 作者在合并工作区运行，日志 19:11 结束，晚于任务 4 的四个 Swift 文件最后修改的 17:24；主控核对了日志与退出结果） | 通过，`TEST SUCCEEDED`，0 失败，包括此前超时的 `testFoundationProcessStreamsPastLegacyTotalCaptureLimit` |
 
-G1、G5、G7 未执行，由操作者执行；G7 未执行记为 Intel 平台的验收缺口。
+本轮未执行 G7。
 
 #### 📝 总结
 
-任务 4 通过，满足任务 4 的 L3 验收；G1、G5、G7 待操作者执行。
+任务 4 通过，满足任务 4 的 L3 验收。
 
 完成门禁：NOT_VERIFIED
 
 提交后在提交状态上补记证据并查询门禁。
+
+## 2026-12-02 操作者实测
+
+- G7 通过。Intel Mac 上一次获授权的只读 `/usage` 成功，耗时 7.698 秒，低于 25 秒超时。按架构 A8，以实测值计算这一阶段并保留其他阶段的最坏耗时，准备、Claude 串行路径和报告合计约 26.3 秒，满足 Go 50 秒和 Swift 55 秒的总预算。

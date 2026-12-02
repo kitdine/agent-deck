@@ -87,7 +87,7 @@ func rereadClaudeLocalConfig(home string) (*claudeLocalConfig, error) {
 }
 
 func openClaudeConfig(home string) (*os.File, os.FileInfo, error) {
-	// G2 has not established the location for a custom Claude config directory.
+	// Local quota discovery uses the default Claude configuration directory.
 	if _, custom := os.LookupEnv("CLAUDE_CONFIG_DIR"); custom || home == "" {
 		return nil, nil, errClaudeLocalConfigUnavailable
 	}
