@@ -35,6 +35,7 @@ type AntigravitySummary struct {
 	ID, Project, ProjectID, ParentID, AgentName, Title, Preview, Status string
 	ModifiedAt, UserInputAt                                             string
 	StepCount, NestingDepth                                             *int64
+	BrainUpdate                                                         bool `json:",omitempty"`
 }
 
 type AntigravitySource struct {
@@ -148,6 +149,7 @@ func discoverAntigravity(home string) []Source {
 			}
 		}
 		var readErr error
+		var unverifiedReplica bool
 	selection:
 		for _, name := range []string{platform.AntigravityPrimaryLog, platform.AntigravityFullLog} {
 			for _, root := range roots {
@@ -169,6 +171,7 @@ func discoverAntigravity(home string) []Source {
 						recognized, err = checkAntigravityFallback(paths, observed)
 						if err == nil && !recognized {
 							readErr = errAntigravityTranscript
+							unverifiedReplica = true
 							continue
 						}
 					}
@@ -178,6 +181,7 @@ func discoverAntigravity(home string) []Source {
 						readErr = err
 						break selection
 					}
+					unverifiedReplica = true
 					continue
 				}
 				if observed.Path == "" {
@@ -196,6 +200,11 @@ func discoverAntigravity(home string) []Source {
 		}
 		if native.Summary.Project == "" {
 			native.Summary.Project = projects[native.Summary.ProjectID]
+		}
+		// A replica with no verified maintenance purpose keeps this conversation in Work.
+		native.Summary.BrainUpdate = native.Summary.BrainUpdate && summaryErr == nil && !unverifiedReplica && len(native.duplicates) == 0
+		for _, row := range rows {
+			native.Summary.BrainUpdate = native.Summary.BrainUpdate && row.summary.BrainUpdate
 		}
 		switch {
 		case native.log != "":
@@ -336,20 +345,28 @@ func antigravitySummaries(paths platform.AntigravityPaths, root string) (map[str
 	}
 	defer db.Close()
 	var kind string
-	err = db.QueryRow("SELECT type FROM pragma_table_list WHERE schema='main' AND name='conversation_summaries'").Scan(&kind)
+	var hasRawSummary bool
+	err = db.QueryRow(`SELECT type, EXISTS (
+SELECT 1 FROM pragma_table_xinfo('conversation_summaries', 'main')
+WHERE name='raw_summary' AND upper(type)='BLOB' AND hidden=0
+) FROM pragma_table_list WHERE schema='main' AND name='conversation_summaries'`).Scan(&kind, &hasRawSummary)
 	if err != nil || kind != "table" {
 		return nil, nil, errAntigravitySummary
 	}
+	rawSummary := "NULL"
+	if hasRawSummary {
+		rawSummary = `CASE WHEN typeof(raw_summary)='blob' AND length(raw_summary) BETWEEN 1 AND 1048576 THEN raw_summary END`
+	}
 	rows, err := db.Query(`SELECT conversation_id, workspace_uris, project_id, app_data_dir,
 last_modified_time, last_user_input_time, step_count, status, parent_conversation_id,
-nesting_depth, agent_name, title, preview FROM main.conversation_summaries`)
+nesting_depth, agent_name, title, preview, ` + rawSummary + ` FROM main.conversation_summaries`)
 	if err != nil {
 		return nil, nil, errAntigravitySummary
 	}
 	defer rows.Close()
 	summaries := make(map[string]antigravityCandidate)
 	for rows.Next() {
-		var values [13]any
+		var values [14]any
 		dest := make([]any, len(values))
 		for i := range values {
 			dest[i] = &values[i]
@@ -376,15 +393,19 @@ nesting_depth, agent_name, title, preview FROM main.conversation_summaries`)
 			}
 		}
 		parent := summaryText(values[8], 255)
+		depth := summaryCount(values[9])
+		rootSummary := (values[8] == nil || values[8] == "") && (values[9] == nil || depth != nil && *depth == 0)
 		if !platform.AntigravityConversationID(parent) || parent == id {
 			parent = ""
 		}
+		raw, _ := values[13].([]byte)
 		summaries[id] = antigravityCandidate{root: dataRoot, summary: AntigravitySummary{
 			ID: id, Project: antigravityProject(summaryText(values[1], 16384)), ProjectID: summaryText(values[2], 255),
 			ModifiedAt: AntigravityTime(summaryText(values[4], 64)), UserInputAt: AntigravityTime(summaryText(values[5], 64)),
 			StepCount: summaryCount(values[6]), Status: summaryText(values[7], 64), ParentID: parent,
-			NestingDepth: summaryCount(values[9]), AgentName: summaryText(values[10], 255),
+			NestingDepth: depth, AgentName: summaryText(values[10], 255),
 			Title: summaryText(values[11], 4096), Preview: summaryText(values[12], 4096),
+			BrainUpdate: rootSummary && rawAntigravityBrainUpdate(raw, id),
 		}}
 	}
 	if err = rows.Err(); err != nil {

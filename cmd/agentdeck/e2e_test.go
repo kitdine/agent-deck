@@ -28,11 +28,14 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	// Keep the command contract's historical fixture while putting the
 	// synthetic selection, managed run and event on one UTC timeline.
 	useUTCDisplayClock(t)
-	previousProcesses, previousClock := runClientProcesses, runClientNow
+	previousProcesses, previousClock, previousDesktopClock := runClientProcesses, runClientNow, desktopNow
 	runClientProcesses = func(string) ([]int, error) { return nil, nil }
 	fixtureClock := time.Date(2026, 7, 14, 0, 0, 0, 0, time.UTC)
 	runClientNow = func() time.Time { return fixtureClock }
-	t.Cleanup(func() { runClientProcesses, runClientNow = previousProcesses, previousClock })
+	desktopNow = func() time.Time { return time.Date(2026, 12, 2, 13, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() {
+		runClientProcesses, runClientNow, desktopNow = previousProcesses, previousClock, previousDesktopClock
+	})
 	fixture := loadGUIContract(t)
 	observed := make(map[string]guiCommandContract, len(fixture.Contracts))
 	root := t.TempDir()
@@ -162,6 +165,8 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 		t.Fatalf("exact run = %#v, %v", runEnvelope.Data, err)
 	}
 	runJSON("run.claude", "", "run", "claude", "--", "phase7")
+	seedAntigravityObservation(t, home, "phase7-native")
+	noNativeExecution := stubAntigravityExecutable(t)
 	runJSON("scan", "", "scan")
 	runJSON("usage.scan", "", "usage", "scan")
 	runJSON("usage.summary", "", "usage", "summary")
@@ -214,6 +219,7 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	runJSON("session.scope.set", "", "session", "scope", "set", "work")
 	runJSON("session.origin_source.status", "", "session", "origin-source", "status")
 	runJSON("session.origin_source.set", "", "session", "origin-source", "set", "claude-mem", "--data-dir", filepath.Join(t.TempDir(), "claude-mem"))
+	waitForScanCheckpoint(t, state)
 	runJSON("session.origin_source.disable", "", "session", "origin-source", "disable", "claude-mem")
 	releaseScan, err := scanruntime.AcquireMaintenance(context.Background(), state, 5*time.Second)
 	if err != nil {
@@ -222,7 +228,14 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	if err = releaseScan(); err != nil {
 		t.Fatalf("release scan maintenance boundary: %v", err)
 	}
-	runJSON("desktop.snapshot", "", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "5")
+	snapshot := runJSON("desktop.snapshot", "", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "5")
+	if !bytes.Contains(snapshot, []byte(`"client":"antigravity"`)) {
+		t.Fatal("desktop contract omitted the Antigravity scope")
+	}
+	agyScope := runJSON("desktop.session-scope", "", "desktop", "session-scope", "--client", "antigravity", "--scope", "work", "--period", "30d", "--as-of", "2026-11-20T12:00:00Z")
+	if !bytes.Contains(agyScope, []byte(`"selection":{"scope":"work","client":"antigravity","period":"30d"}`)) {
+		t.Fatalf("native single-scope contract = %s", agyScope)
+	}
 	if !bytes.Contains(search, []byte("phase7 visible prompt")) {
 		t.Fatalf("session search did not return approved synthetic content: %s", search)
 	}
@@ -236,7 +249,13 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	if err := json.Unmarshal(extensions, &extensionEnvelope); err != nil || len(extensionEnvelope.Data) == 0 {
 		t.Fatalf("extensions = %#v, %v", extensionEnvelope, err)
 	}
-	extensionID := extensionEnvelope.Data[0].ID
+	const extensionID = "codex:mcp:user:synthetic"
+	const nativeExtensionID = "antigravity:mcp:user:native-fixture"
+	nativeInventory := runJSON("extension.list", "", "extension", "list", "--client", "antigravity", "--kind", "mcp")
+	if !bytes.Contains(nativeInventory, []byte(nativeExtensionID)) {
+		t.Fatal("native extension missing from filtered inventory")
+	}
+	nativeExtension := runJSON("extension.show", "", "extension", "show", nativeExtensionID)
 	runJSON("extension.show", "", "extension", "show", extensionID)
 	runJSON("extension.doctor", "", "extension", "doctor")
 	runJSON("extension.adopt", "", "extension", "adopt", extensionID)
@@ -311,6 +330,14 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	observed["watch"] = watchContract
 	captureCommandErrorContracts(t, state, observed)
 	captureQuotaSampleSuccessContracts(t, filepath.Join(root, "quota-sample-state"), runStateJSON)
+	noNativeExecution()
+	for _, contents := range [][]byte{snapshot, agyScope, nativeInventory, nativeExtension, search, restoredOutput.Bytes()} {
+		for _, private := range []string{"phase7-e2e-secret", "FauxPrivateThought", "FauxPrivateCommand", "FauxPrivateExtensionValue"} {
+			if bytes.Contains(contents, []byte(private)) {
+				t.Fatalf("end-to-end output exposed private fixture content")
+			}
+		}
+	}
 	if os.Getenv("UPDATE_AGENTDECK_GOLDEN") == "1" {
 		fixture.LeafCommands = leafCommandPaths(newRootCommand(bytes.NewReader(nil), &bytes.Buffer{}))
 		fixture.Contracts = observed
@@ -324,11 +351,6 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 		return
 	}
 	assertCommandContracts(t, fixture.Contracts, observed)
-	for _, contents := range [][]byte{search, restoredOutput.Bytes()} {
-		if bytes.Contains(contents, []byte("phase7-e2e-secret")) {
-			t.Fatal("end-to-end output exposed credential")
-		}
-	}
 }
 
 func captureQuotaSampleSuccessContracts(t *testing.T, state string, runStateJSON func(string, string, string, ...string) []byte) {

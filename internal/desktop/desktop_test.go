@@ -410,7 +410,7 @@ func TestBuildReadsCompleteIsolatedSnapshot(t *testing.T) {
 	if len(result.Snapshot.Provider.Candidates) != 1 || result.Snapshot.Provider.Candidates[0].Provider != "official" {
 		t.Fatalf("provider candidates = %#v", result.Snapshot.Provider.Candidates)
 	}
-	if presentation := result.Snapshot.Usage.Presentation; !presentation.Available || len(presentation.Scopes) != 3 || len(presentation.Scopes[0].Daily.Items) != 90 || len(presentation.Scopes[0].Rhythm.Intensities) != 168 || len(presentation.ClientSubtotals.Items) != 6 {
+	if presentation := result.Snapshot.Usage.Presentation; !presentation.Available || len(presentation.Scopes) != 4 || len(presentation.Scopes[0].Daily.Items) != 90 || len(presentation.Scopes[0].Rhythm.Intensities) != 168 || len(presentation.ClientSubtotals.Items) != 9 {
 		t.Fatalf("usage presentation bounds = %#v", presentation)
 	}
 	if len(result.Snapshot.Sessions.Items) != 1 || result.Snapshot.Sessions.Items[0].Project != "agent-deck" {
@@ -520,10 +520,10 @@ func TestCanonicalFixturesDecodeAndExcludeForbiddenKeys(t *testing.T) {
 func assertPresentationBounds(t *testing.T, snapshot Snapshot, distinguishPeriods bool) {
 	t.Helper()
 	presentation := snapshot.Usage.Presentation
-	if !presentation.Available || len(presentation.Scopes) != 3 {
-		t.Fatalf("presentation scopes = %#v, want exactly three records", presentation.Scopes)
+	if !presentation.Available || len(presentation.Scopes) != 4 {
+		t.Fatalf("presentation scopes = %#v, want exactly four records", presentation.Scopes)
 	}
-	for index, want := range []string{"all", "codex", "claude"} {
+	for index, want := range []string{"all", "codex", "claude", "antigravity"} {
 		scope := presentation.Scopes[index]
 		if scope.Client != want {
 			t.Fatalf("scope %d = %q, want %q", index, scope.Client, want)
@@ -550,7 +550,7 @@ func assertPresentationBounds(t *testing.T, snapshot Snapshot, distinguishPeriod
 			t.Fatalf("%s period totals do not distinguish the periods: %#v", scope.Client, periodTotals(scope))
 		}
 	}
-	if len(presentation.ClientSubtotals.Items) != 6 {
+	if len(presentation.ClientSubtotals.Items) != 9 {
 		t.Fatalf("client subtotals = %d, want one per period per concrete client", len(presentation.ClientSubtotals.Items))
 	}
 }
@@ -571,14 +571,14 @@ func periodTotals(scope usage.PresentationScope) []int64 {
 	return totals
 }
 
-// assertSessionPeriodKeys pins the exact nine (period, client) records, so a
+// assertSessionPeriodKeys pins the exact twelve (period, client) records, so a
 // producer that dropped or duplicated one cannot pass.
 func assertSessionPeriodKeys(t *testing.T, snapshot Snapshot) {
 	t.Helper()
 	want := []string{
-		"today/all", "today/codex", "today/claude",
-		"7d/all", "7d/codex", "7d/claude",
-		"30d/all", "30d/codex", "30d/claude",
+		"today/all", "today/codex", "today/claude", "today/antigravity",
+		"7d/all", "7d/codex", "7d/claude", "7d/antigravity",
+		"30d/all", "30d/codex", "30d/claude", "30d/antigravity",
 	}
 	got := make([]string, 0, len(snapshot.Sessions.Periods.Items))
 	for _, item := range snapshot.Sessions.Periods.Items {
@@ -595,21 +595,23 @@ func assertSessionPeriodKeys(t *testing.T, snapshot Snapshot) {
 func assertEmptyClientScope(t *testing.T, snapshot Snapshot) {
 	t.Helper()
 	scopes := snapshot.Usage.Presentation.Scopes
-	if len(scopes) != 3 {
+	if len(scopes) != 4 {
 		t.Fatalf("scopes = %d", len(scopes))
 	}
-	empty := scopes[2]
-	if empty.Client != "claude" {
-		t.Fatalf("third scope = %q", empty.Client)
-	}
-	if empty.Periods.Available || empty.Daily.Available || empty.Quality.Available ||
-		empty.Pricing.Available || empty.Rhythm.Available {
-		t.Fatalf("empty client families = %#v, want every family unavailable", empty)
-	}
-	if empty.Periods.Items == nil || empty.Daily.Items == nil || empty.Quality.Items == nil ||
-		empty.Pricing.Items == nil || empty.Rhythm.Intensities == nil || empty.Rhythm.Tokens == nil ||
-		empty.Rhythm.ProviderCosts == nil || empty.Rhythm.CostIncomplete == nil {
-		t.Fatalf("empty client scope carries a null collection: %#v", empty)
+	for index, client := range []string{"claude", "antigravity"} {
+		empty := scopes[index+2]
+		if empty.Client != client {
+			t.Fatalf("scope %d = %q, want %q", index+2, empty.Client, client)
+		}
+		if empty.Periods.Available || empty.Daily.Available || empty.Quality.Available ||
+			empty.Pricing.Available || empty.Rhythm.Available {
+			t.Fatalf("empty client families = %#v, want every family unavailable", empty)
+		}
+		if empty.Periods.Items == nil || empty.Daily.Items == nil || empty.Quality.Items == nil ||
+			empty.Pricing.Items == nil || empty.Rhythm.Intensities == nil || empty.Rhythm.Tokens == nil ||
+			empty.Rhythm.ProviderCosts == nil || empty.Rhythm.CostIncomplete == nil {
+			t.Fatalf("empty client scope carries a null collection: %#v", empty)
+		}
 	}
 	if !scopes[1].Periods.Available {
 		t.Fatalf("populated client scope = %#v, want its families available", scopes[1])
@@ -667,6 +669,7 @@ func TestSessionsPeriodsAreProducerComputedForEveryScope(t *testing.T) {
 		{Client: "codex", SessionID: "a", Project: "/w/one", FirstAt: "2026-08-13T09:00:00Z", LastAt: "2026-08-13T09:30:00Z"},
 		{Client: "codex", SessionID: "b", Project: "/w/two", FirstAt: "2026-08-13T10:00:00Z", LastAt: "2026-08-13T10:10:00Z"},
 		{Client: "claude", SessionID: "c", Project: "/w/one", FirstAt: "2026-08-10T08:00:00Z", LastAt: "2026-08-10T09:00:00Z"},
+		{Client: "antigravity", SessionID: "d", Project: "/w/three", FirstAt: "2026-07-27T09:00:00Z", LastAt: "2026-07-27T09:20:00Z"},
 	}
 
 	// The recent list is bounded to one entry, and the statistics must not come
@@ -674,10 +677,10 @@ func TestSessionsPeriodsAreProducerComputedForEveryScope(t *testing.T) {
 	// about a period, which is why the producer computes these.
 	snapshot := sessionsSnapshot("", "", values, 1, now, time.UTC)
 
-	if len(snapshot.Items) != 1 || snapshot.Total != 3 {
+	if len(snapshot.Items) != 1 || snapshot.Total != 4 {
 		t.Fatalf("recent list = %d items, total %d", len(snapshot.Items), snapshot.Total)
 	}
-	if !snapshot.Periods.Available || len(snapshot.Periods.Items) != 9 {
+	if !snapshot.Periods.Available || len(snapshot.Periods.Items) != 12 {
 		t.Fatalf("periods = %#v, want one record per period per client scope", snapshot.Periods)
 	}
 	byKey := map[string]SessionsPeriodItem{}
@@ -702,6 +705,12 @@ func TestSessionsPeriodsAreProducerComputedForEveryScope(t *testing.T) {
 	}
 	if got := byKey["today/claude"].Projects; got == nil || len(got) != 0 {
 		t.Fatalf("today/claude projects = %#v, want a non-nil empty array", got)
+	}
+	if got := byKey["today/antigravity"]; got.Sessions != 0 || got.Projects == nil || len(got.Projects) != 0 {
+		t.Fatalf("today/antigravity = %#v, want an explicit empty period", got)
+	}
+	if got := byKey["30d/antigravity"]; got.Sessions != 1 || got.TotalDurationSeconds != 1200 {
+		t.Fatalf("30d/antigravity = %#v", got)
 	}
 	if got := byKey["7d/claude"]; got.Sessions != 1 || got.TotalDurationSeconds != 3600 {
 		t.Fatalf("7d/claude = %#v", got)
@@ -831,18 +840,22 @@ func TestSessionPeriodsExcludeEventsAfterTheLocalDayEnd(t *testing.T) {
 	values := []session.Metadata{
 		{Client: "codex", SessionID: "future", Project: "/work/one", FirstAt: "2026-08-14T09:00:00Z", LastAt: "2026-08-14T09:30:00Z"},
 		{Client: "codex", SessionID: "boundary", Project: "/work/two", FirstAt: "2026-08-13T23:00:00Z", LastAt: "2026-08-13T23:59:59Z"},
+		{Client: "antigravity", SessionID: "native-future", Project: "/work/one", FirstAt: "2026-08-14T09:00:00Z", LastAt: "2026-08-14T09:30:00Z"},
+		{Client: "antigravity", SessionID: "native-boundary", Project: "/work/two", FirstAt: "2026-08-13T23:00:00Z", LastAt: "2026-08-13T23:59:59Z"},
 	}
 
 	snapshot := sessionsSnapshot("", "", values, 5, now, time.UTC)
 	for _, item := range snapshot.Periods.Items {
-		if item.Client == "claude" {
-			continue
+		wantSessions, wantProjects := 1, 1
+		switch item.Client {
+		case "all":
+			wantSessions = 2
+		case "claude":
+			wantSessions, wantProjects = 0, 0
 		}
-		if item.Sessions != 1 {
-			t.Fatalf("%s/%s sessions = %d, want only the session inside the local day", item.Period, item.Client, item.Sessions)
-		}
-		if item.DistinctProjects != 1 {
-			t.Fatalf("%s/%s distinct projects = %d", item.Period, item.Client, item.DistinctProjects)
+		if item.Sessions != wantSessions || item.DistinctProjects != wantProjects {
+			t.Fatalf("%s/%s = %d sessions and %d projects, want %d sessions and %d projects inside the local day",
+				item.Period, item.Client, item.Sessions, item.DistinctProjects, wantSessions, wantProjects)
 		}
 	}
 }

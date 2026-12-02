@@ -491,7 +491,7 @@ func TestRunWithUnreadableSourceIsExactOnlyWhenProvenUnchanged(t *testing.T) {
 			call := func(args ...string) (int, string) {
 				var stdout, stderr bytes.Buffer
 				exit := execute(append([]string{"--state-dir", state, "--format", "json"}, args...), bytes.NewReader(nil), &stdout, &stderr)
-				waitForBackgroundScan(t, state)
+				waitForScanCheckpoint(t, state)
 				return exit, stdout.String() + stderr.String()
 			}
 			if row.before != "" && !row.unscanned {

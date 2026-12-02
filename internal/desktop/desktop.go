@@ -749,7 +749,11 @@ func (s Service) workSignalsSnapshotWithProjection(ctx context.Context, core *st
 	service.Now = func() time.Time { return now }
 	var options []usage.SignalOptions
 	for _, period := range desktopPeriodRanges(now, s.location()) {
-		for _, client := range []string{"", "codex", "claude"} {
+		for _, scope := range SessionScopeBatchClients {
+			client := scope
+			if scope == "all" {
+				client = ""
+			}
 			options = append(options, usage.SignalOptions{Period: period.name, From: period.start, To: period.end, Client: client, IncludeSub: true})
 		}
 	}
@@ -768,7 +772,7 @@ func (s Service) workSignalsSnapshotWithProjection(ctx context.Context, core *st
 		Tooling:  WorkSignalToolingFamily{Available: true, Items: []WorkSignalToolingItem{}},
 	}
 	for _, period := range desktopPeriodRanges(now, s.location()) {
-		for _, client := range []string{"all", "codex", "claude"} {
+		for _, client := range SessionScopeBatchClients {
 			report := reports[reportIndex]
 			reportIndex++
 			if err := appendWorkSignalReport(&snapshot, period.name, client, report); err != nil {
@@ -827,9 +831,9 @@ func appendWorkSignalReport(snapshot *WorkSignalsSnapshot, period, client string
 // A session belongs to a period when its last event falls inside it.
 func sessionsPeriods(values []session.Metadata, now time.Time, location *time.Location) SessionsPeriods {
 	periods := desktopPeriodRanges(now, location)
-	items := make([]SessionsPeriodItem, 0, len(periods)*3)
+	items := make([]SessionsPeriodItem, 0, len(periods)*len(SessionScopeBatchClients))
 	for _, period := range periods {
-		for _, client := range []string{"all", "codex", "claude"} {
+		for _, client := range SessionScopeBatchClients {
 			items = append(items, sessionsPeriodItem(values, period.name, period.start, period.end, client))
 		}
 	}

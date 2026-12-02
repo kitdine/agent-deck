@@ -260,7 +260,7 @@ func TestDesktopSessionScopeCommand(t *testing.T) {
 		exit := execute(append(append(prefix, "desktop", "session-scope"), args...), bytes.NewReader(nil), &stdout, &stderr)
 		return exit, stdout.Bytes(), stderr.Bytes()
 	}
-	exit, stdout, stderr := run("json", "--scope", "auxiliary", "--client", "codex", "--period", "7d", "--recent-limit", "3")
+	exit, stdout, stderr := run("json", "--scope", "auxiliary", "--client", "antigravity", "--period", "7d", "--recent-limit", "3")
 	if exit != 0 || len(stderr) != 0 {
 		t.Fatalf("exit %d stderr %s", exit, stderr)
 	}
@@ -275,7 +275,7 @@ func TestDesktopSessionScopeCommand(t *testing.T) {
 	}
 	view := envelope.Data
 	if envelope.Command != "desktop.session-scope" || !envelope.Partial || view.Available || view.Counts != nil ||
-		!reflect.DeepEqual(*view.Selection, desktop.SessionScopeSelection{Scope: "auxiliary", Client: "codex", Period: "7d"}) ||
+		!reflect.DeepEqual(*view.Selection, desktop.SessionScopeSelection{Scope: "auxiliary", Client: "antigravity", Period: "7d"}) ||
 		!reflect.DeepEqual(envelope.Warnings, []string{"sessions_unavailable"}) || view.Default.Confirmed {
 		t.Fatalf("unavailable envelope %+v", envelope)
 	}
@@ -307,7 +307,7 @@ func TestDesktopSessionScopeCommand(t *testing.T) {
 		t.Fatalf("text output must be rejected, exit %d", exit)
 	}
 	// --batch answers the scope for every client and period in one envelope,
-	// in the fixed all/codex/claude × today/7d/30d order, and reads nothing
+	// in the fixed all/codex/claude/antigravity × today/7d/30d order, and reads nothing
 	// into existence either.
 	exit, stdout, stderr = run("json", "--scope", "auxiliary", "--batch", "--as-of", "2026-08-13T10:00:00Z")
 	if exit != 0 || len(stderr) != 0 {
@@ -322,7 +322,7 @@ func TestDesktopSessionScopeCommand(t *testing.T) {
 	if err := json.Unmarshal(stdout, &batch); err != nil {
 		t.Fatalf("decode batch: %v\n%s", err, stdout)
 	}
-	if batch.Command != "desktop.session-scope-batch" || !batch.Partial || len(batch.Data.Views) != 9 ||
+	if batch.Command != "desktop.session-scope-batch" || !batch.Partial || len(batch.Data.Views) != 12 ||
 		!reflect.DeepEqual(batch.Warnings, []string{"sessions_unavailable"}) {
 		t.Fatalf("batch envelope %+v", batch)
 	}

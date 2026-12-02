@@ -28,8 +28,8 @@ func (s *Service) signalsBatch(ctx context.Context, options []SignalOptions, pro
 		if !o.From.Before(o.To) {
 			return nil, fmt.Errorf("usage signals range must have from before to")
 		}
-		if o.Client != "" && o.Client != "codex" && o.Client != "claude" {
-			return nil, fmt.Errorf("usage signals client must be codex or claude")
+		if !validSignalClient(o.Client) {
+			return nil, fmt.Errorf("usage signals client must be codex, claude or antigravity")
 		}
 		if o.Activity != "" && !ValidActivityFilter(o.Activity) {
 			return nil, fmt.Errorf("usage signals activity must be a documented category or subcategory")

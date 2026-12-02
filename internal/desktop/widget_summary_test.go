@@ -20,7 +20,7 @@ import (
 // generation and one instant. Every state root here is an isolated fixture
 // under t.TempDir().
 
-var widgetBatchClients = []string{"all", "codex", "claude"}
+var widgetBatchClients = []string{"all", "codex", "claude", "antigravity"}
 var widgetBatchPeriods = []string{"today", "7d", "30d"}
 
 // widgetBatchSeed is one synthetic session: its client, class and how many
@@ -35,9 +35,9 @@ type widgetBatchSeed struct {
 // period and scope, so a value read for the wrong client or window cannot
 // match by accident:
 //
-//	auxiliary: codex 1/2/5, claude 3/6/7, all 4/8/12
-//	work:      codex 2/4/5, claude 1/6/7, all 3/10/12
-//	all:       codex 3/6/10, claude 4/12/14, all 7/18/24
+//	auxiliary: codex 1/2/5, claude 3/6/7, antigravity 4/9/10, all 8/17/22
+//	work:      codex 2/4/5, claude 1/6/7, antigravity 9/10/11, all 12/20/23
+//	all:       codex 3/6/10, claude 4/12/14, antigravity 13/19/21, all 20/37/45
 func widgetBatchSeeds() []widgetBatchSeed {
 	seeds := []widgetBatchSeed{}
 	add := func(client string, auxiliary bool, daysAgo, count int) {
@@ -57,6 +57,12 @@ func widgetBatchSeeds() []widgetBatchSeed {
 	add("claude", false, 0, 1)
 	add("claude", false, 3, 5)
 	add("claude", false, 20, 1)
+	add("antigravity", true, 0, 4)
+	add("antigravity", true, 3, 5)
+	add("antigravity", true, 20, 1)
+	add("antigravity", false, 0, 9)
+	add("antigravity", false, 3, 1)
+	add("antigravity", false, 20, 1)
 	return seeds
 }
 
@@ -124,7 +130,7 @@ func widgetBatchOracle(scope, client, period string) (count, unknown int) {
 	return count, unknown
 }
 
-// readWidgetBatch reads the nine selections the way the host does: the first
+// readWidgetBatch reads the twelve selections the way the host does: the first
 // read fixes the generation, every later one pins it, all at one instant.
 func readWidgetBatch(t *testing.T, s Service, scope string, asOf time.Time) []SessionScopeView {
 	t.Helper()
@@ -209,8 +215,8 @@ func TestSessionScopeGenerationIsSharedAcrossSelectionsAndMatchesTheReader(t *te
 	}
 }
 
-// One batch read answers exactly what the nine pinned single reads answer.
-func TestSessionScopeBatchEqualsTheNinePinnedReads(t *testing.T) {
+// One batch read answers exactly what the twelve pinned single reads answer.
+func TestSessionScopeBatchEqualsTheTwelvePinnedReads(t *testing.T) {
 	root := widgetBatchState(t)
 	s := scopeService(t, root)
 	for _, scope := range []string{"work", "auxiliary", "all"} {
@@ -273,7 +279,7 @@ func TestSessionScopeBatchNeverSplicesGenerations(t *testing.T) {
 	}
 	t.Cleanup(func() { sessionScopeBatchObserver = nil })
 	batch, err := s.SessionScopeBatch(context.Background(), SessionScopeRequest{Scope: "auxiliary", RecentLimit: 1, AsOf: fixtureNow})
-	if err != nil || len(batch.Views) != 9 {
+	if err != nil || len(batch.Views) != 12 {
 		t.Fatalf("batch: %d views, %v", len(batch.Views), err)
 	}
 	generation := batch.Views[0].GenerationID
@@ -298,7 +304,7 @@ func TestSessionScopeBatchNeverSplicesGenerations(t *testing.T) {
 		}
 	}
 	movedBeforeFirst, err := s.SessionScopeBatch(context.Background(), SessionScopeRequest{Scope: "work", RecentLimit: 1, AsOf: fixtureNow})
-	if err != nil || len(movedBeforeFirst.Views) != 9 {
+	if err != nil || len(movedBeforeFirst.Views) != 12 {
 		t.Fatalf("moved before first batch: %d views, %v", len(movedBeforeFirst.Views), err)
 	}
 	firstGen := movedBeforeFirst.Views[0].GenerationID
@@ -479,7 +485,7 @@ func TestWidgetBatchFixtureIsReproducibleProducerOutput(t *testing.T) {
 		t.Fatalf("session-scope-batch.json does not match producer output at %s; regenerate with AGENTDECK_UPDATE_FIXTURES=1", firstDifference(string(existing), generated))
 	}
 	var decoded widgetBatchFixture
-	if err := json.Unmarshal(existing, &decoded); err != nil || !reflect.DeepEqual(len(decoded.Batches["all"]), 9) {
+	if err := json.Unmarshal(existing, &decoded); err != nil || len(decoded.Batches["all"]) != 12 {
 		t.Fatalf("fixture shape: %v", err)
 	}
 }

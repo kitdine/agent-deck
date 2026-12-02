@@ -48,8 +48,8 @@ func (r SessionScopeRequest) Validate() error {
 	if r.Scope != sessionorigin.ScopeWork && r.Scope != sessionorigin.ScopeAuxiliary && r.Scope != sessionorigin.ScopeAll {
 		return fmt.Errorf("%w: scope must be work, auxiliary or all", ErrInvalidSessionScope)
 	}
-	if r.Client != "all" && r.Client != "codex" && r.Client != "claude" {
-		return fmt.Errorf("%w: client must be all, codex or claude", ErrInvalidSessionScope)
+	if r.Client != "all" && !sessionorigin.KnownClient(r.Client) {
+		return fmt.Errorf("%w: client must be all, codex, claude or antigravity", ErrInvalidSessionScope)
 	}
 	if r.Period != "today" && r.Period != "7d" && r.Period != "30d" {
 		return fmt.Errorf("%w: period must be today, 7d or 30d", ErrInvalidSessionScope)
@@ -166,7 +166,7 @@ func (s Service) SessionScopeView(ctx context.Context, request SessionScopeReque
 // period a batch answers, in answer order: all × today comes first and fixes
 // the batch's generation.
 var (
-	SessionScopeBatchClients = []string{"all", "codex", "claude"}
+	SessionScopeBatchClients = []string{"all", "codex", "claude", platform.AntigravityClient}
 	SessionScopeBatchPeriods = []string{"today", "7d", "30d"}
 )
 

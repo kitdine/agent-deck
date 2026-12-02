@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -54,10 +55,33 @@ type ExtensionDiscoverer interface {
 type defaultDiscoverer struct{}
 
 func (d defaultDiscoverer) Discover(home, workdir string) ([]store.Extension, []string, error) {
-	return discover(home, workdir)
+	snapshot, err := d.discover(home, workdir)
+	if err == nil {
+		snapshot.includeAntigravity(nil)
+		if snapshot.antigravity.failureReason != "" {
+			err = errors.New(snapshot.antigravity.failureReason)
+		}
+	}
+	return snapshot.values, snapshot.diagnostics, err
 }
 
 var DefaultDiscoverer ExtensionDiscoverer = defaultDiscoverer{}
+
+type discoverySnapshot struct {
+	values      []store.Extension
+	diagnostics []string
+	antigravity antigravityDiscovery
+}
+
+func (s *discoverySnapshot) includeAntigravity(previous []store.Extension) map[string]bool {
+	items, retained := s.antigravity.inventory(previous)
+	for _, item := range items {
+		s.values = append(s.values, item)
+	}
+	s.diagnostics = append(s.diagnostics, s.antigravity.diagnostics...)
+	sort.Slice(s.values, func(i, j int) bool { return s.values[i].ID < s.values[j].ID })
+	return retained
+}
 
 type Result struct {
 	Found       int            `json:"found"`
@@ -133,7 +157,7 @@ func CanonicalID(client, kind, scope, nativeID string) (string, error) {
 			return "", fmt.Errorf("invalid extension identity")
 		}
 	}
-	if client != "codex" && client != "claude" {
+	if client != "codex" && client != "claude" && client != platform.AntigravityClient {
 		return "", fmt.Errorf("invalid extension client")
 	}
 	if kind != "plugin" && kind != "mcp" && kind != "skill" {
@@ -153,7 +177,14 @@ func ScanWithDiscoverer(ctx context.Context, db *store.Store, discoverer Extensi
 	if discoverer == nil {
 		discoverer = DefaultDiscoverer
 	}
-	values, diagnostics, err := discoverer.Discover(home, workdir)
+	var snapshot discoverySnapshot
+	var err error
+	native, isDefault := discoverer.(defaultDiscoverer)
+	if isDefault {
+		snapshot, err = native.discover(home, workdir)
+	} else {
+		snapshot.values, snapshot.diagnostics, err = discoverer.Discover(home, workdir)
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -161,28 +192,37 @@ func ScanWithDiscoverer(ctx context.Context, db *store.Store, discoverer Extensi
 	if err != nil {
 		return Result{}, err
 	}
+	var retained map[string]bool
+	if isDefault {
+		retained = snapshot.includeAntigravity(previous)
+	}
 	old := make(map[string]store.Extension, len(previous))
 	for _, item := range previous {
 		old[item.ID] = item
 	}
-	sanitizedDiags := make([]string, 0, len(diagnostics))
-	for _, d := range diagnostics {
+	sanitizedDiags := make([]string, 0, len(snapshot.diagnostics))
+	for _, d := range snapshot.diagnostics {
 		sanitizedDiags = append(sanitizedDiags, SanitizeDiagnostic(d))
 	}
-	result := Result{Found: len(values), Diagnostics: nonNil(sanitizedDiags), Summary: map[string]int{}}
-	for _, item := range values {
+	result := Result{Diagnostics: nonNil(sanitizedDiags), Summary: map[string]int{}}
+	for _, item := range snapshot.values {
+		before, found := old[item.ID]
+		delete(old, item.ID)
+		if retained[item.ID] {
+			continue
+		}
+		result.Found++
 		result.Summary[item.Client+":"+item.Kind+":"+item.Scope]++
-		if before, found := old[item.ID]; !found {
+		if !found {
 			result.Added++
 		} else if before.Fingerprint != item.Fingerprint || before.SourcePath != item.SourcePath || before.Version != item.Version || before.Enabled != item.Enabled {
 			result.Updated++
 		} else {
 			result.Unchanged++
 		}
-		delete(old, item.ID)
 	}
 	result.Removed = len(old)
-	if err = db.ReplaceExtensions(ctx, values); err != nil {
+	if err = db.ReplaceExtensions(ctx, snapshot.values); err != nil {
 		return Result{}, err
 	}
 	return result, nil
@@ -199,11 +239,17 @@ func Show(ctx context.Context, db *store.Store, id string) (DTO, error) {
 }
 
 func Adopt(ctx context.Context, db *store.Store, id string) (DTO, error) {
+	if strings.HasPrefix(id, platform.AntigravityClient+":") {
+		return DTO{}, ErrReadOnly
+	}
 	value, err := db.AdoptExtension(ctx, id)
 	return dto(value), err
 }
 
 func Release(ctx context.Context, db *store.Store, id string) error {
+	if strings.HasPrefix(id, platform.AntigravityClient+":") {
+		return ErrReadOnly
+	}
 	return db.ReleaseExtension(ctx, id)
 }
 
@@ -282,14 +328,15 @@ func DoctorWithDiscoverer(ctx context.Context, db *store.Store, discoverer Exten
 	duplicateIDs := make(map[string]struct{})
 	nativeUnavailable := make(map[string]struct{})
 	for _, value := range current {
-		if _, exists := currentByID[value.ID]; exists {
+		_, exists := currentByID[value.ID]
+		if exists || slices.Contains(value.Diagnostics, antigravityDuplicateID) {
 			if _, reported := duplicateIDs[value.ID]; !reported {
 				report.DuplicateIDs = append(report.DuplicateIDs, value.ID)
 				duplicateIDs[value.ID] = struct{}{}
 			}
 		}
 		currentByID[value.ID] = value
-		if len(value.Diagnostics) > 0 {
+		if slices.ContainsFunc(value.Diagnostics, func(diagnostic string) bool { return diagnostic != antigravityDuplicateID }) {
 			nativeUnavailable[value.ID] = struct{}{}
 		}
 	}
@@ -487,7 +534,7 @@ func nonNil(values []string) []string {
 	return values
 }
 
-func discover(home, workdir string) ([]store.Extension, []string, error) {
+func (defaultDiscoverer) discover(home, workdir string) (discoverySnapshot, error) {
 	var candidates []nativeExtension
 	var diagnostics []string
 	scanners := []func() ([]nativeExtension, error){
@@ -519,7 +566,7 @@ func discover(home, workdir string) ([]store.Extension, []string, error) {
 	for _, scan := range scanners {
 		found, err := scan()
 		if err != nil {
-			return nil, diagnostics, err
+			return discoverySnapshot{diagnostics: diagnostics}, err
 		}
 		candidates = append(candidates, found...)
 	}
@@ -555,8 +602,10 @@ func discover(home, workdir string) ([]store.Extension, []string, error) {
 			Fingerprint:  fp,
 		})
 	}
-	sort.Slice(values, func(i, j int) bool { return values[i].ID < values[j].ID })
-	return values, diagnostics, nil
+	return discoverySnapshot{
+		values: values, diagnostics: diagnostics,
+		antigravity: scanAntigravityExtensions(home, workdir),
+	}, nil
 }
 
 func scanSkills(client, scope, path string) ([]nativeExtension, error) {

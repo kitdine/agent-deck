@@ -527,7 +527,147 @@
       "error_command": "desktop.refresh-indexes"
     },
     "desktop.session-scope": {
-      "success_schema": null,
+      "success_schema": {
+        "command": "string",
+        "data": {
+          "available": "boolean",
+          "counts": {
+            "known_duration_ms": "number",
+            "missing_duration_count": "number",
+            "projects": "number",
+            "sessions": "number"
+          },
+          "default": {
+            "confirmed": "boolean",
+            "reason": null,
+            "revision": "number",
+            "value": "string"
+          },
+          "generated_at": "string",
+          "generation_id": "string",
+          "origin_coverage": {
+            "complete": "boolean",
+            "reasons": [],
+            "unknown_count": "number"
+          },
+          "projects": [
+            {
+              "known_duration_ms": "number",
+              "label": "string",
+              "missing_duration_count": "number",
+              "sessions": "number"
+            }
+          ],
+          "projects_more": {
+            "projects": "number",
+            "sessions": "number"
+          },
+          "publication_id": "string",
+          "reason": null,
+          "recent": [
+            {
+              "client": "string",
+              "first_at": "string",
+              "last_at": "string",
+              "model": "string",
+              "origin": {
+                "automatic": "string",
+                "effective": "string",
+                "override": null,
+                "reason_code": "string",
+                "revision": "number",
+                "rule_version": "string"
+              },
+              "project": "string",
+              "session_id": "string"
+            },
+            {
+              "client": "string",
+              "last_at": "string",
+              "origin": {
+                "automatic": "string",
+                "effective": "string",
+                "override": null,
+                "reason_code": "string",
+                "revision": "number",
+                "rule_version": "string"
+              },
+              "project": "string",
+              "session_id": "string"
+            }
+          ],
+          "selection": {
+            "client": "string",
+            "period": "string",
+            "scope": "string"
+          },
+          "work_signals": {
+            "activity": {
+              "available": "boolean",
+              "items": [
+                {
+                  "client": "string",
+                  "cost_basis": "string",
+                  "kinds": [
+                    {
+                      "cost": "number",
+                      "events": "number",
+                      "kind": "string",
+                      "share": "number",
+                      "sub": [
+                        {
+                          "cost": "number",
+                          "events": "number",
+                          "kind": "string",
+                          "share": "number"
+                        }
+                      ]
+                    }
+                  ],
+                  "period": "string"
+                }
+              ]
+            },
+            "tooling": {
+              "available": "boolean",
+              "items": [
+                {
+                  "calls": "number",
+                  "client": "string",
+                  "groups": "number",
+                  "period": "string",
+                  "rows": [
+                    {
+                      "calls": "number",
+                      "kind": "string",
+                      "share": "number"
+                    }
+                  ]
+                }
+              ]
+            },
+            "workflow": {
+              "available": "boolean",
+              "items": [
+                {
+                  "client": "string",
+                  "edits_per_session": "number",
+                  "files_touched": null,
+                  "first_edit_seconds": null,
+                  "period": "string",
+                  "retries": null,
+                  "top_file": null,
+                  "top_file_edits": null
+                }
+              ]
+            }
+          }
+        },
+        "generated_at": "string",
+        "partial": "boolean",
+        "schema_version": "number",
+        "warnings": []
+      },
       "error_schema": {
         "command": "string",
         "data": null,
@@ -652,6 +792,770 @@
                       }
                     ],
                     "tiers": []
+                  }
+                ]
+              },
+              {
+                "client": "string",
+                "daily": [
+                  {
+                    "key": "string",
+                    "pricing": {
+                      "api_equivalent": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "cost": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "provider_estimate": null,
+                      "reasons": [],
+                      "reference": null,
+                      "rule_set": "string",
+                      "version": "number"
+                    }
+                  }
+                ],
+                "hourly": [],
+                "periods": [
+                  {
+                    "models": [],
+                    "peak": null,
+                    "period": "string",
+                    "pricing": {
+                      "api_equivalent": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "cost": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "provider_estimate": null,
+                      "reasons": [],
+                      "reference": null,
+                      "rule_set": "string",
+                      "version": "number"
+                    },
+                    "providers": [],
+                    "quality": [
+                      {
+                        "calls": "number",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "share": null,
+                        "tokens": "number"
+                      }
+                    ],
+                    "tiers": []
+                  },
+                  {
+                    "models": [
+                      {
+                        "calls": "number",
+                        "client": "string",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "model": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "share": "string",
+                        "tokens": "number"
+                      }
+                    ],
+                    "peak": {
+                      "key": "string",
+                      "pricing": {
+                        "api_equivalent": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "provider_estimate": null,
+                        "reasons": [],
+                        "reference": null,
+                        "rule_set": "string",
+                        "version": "number"
+                      }
+                    },
+                    "period": "string",
+                    "pricing": {
+                      "api_equivalent": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "cost": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "provider_estimate": null,
+                      "reasons": [],
+                      "reference": null,
+                      "rule_set": "string",
+                      "sources": [
+                        {
+                          "rule_id": "string",
+                          "source_url": "string"
+                        }
+                      ],
+                      "version": "number"
+                    },
+                    "providers": [
+                      {
+                        "calls": "number",
+                        "client": "string",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "provider": "string",
+                        "share": "string",
+                        "tokens": "number"
+                      }
+                    ],
+                    "quality": [
+                      {
+                        "calls": "number",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "provider": "string",
+                        "share": "string",
+                        "tokens": "number"
+                      },
+                      {
+                        "calls": "number",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "provider": "string",
+                        "share": null,
+                        "tokens": "number"
+                      },
+                      {
+                        "calls": "number",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "share": "string",
+                        "tokens": "number"
+                      },
+                      {
+                        "calls": "number",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "share": null,
+                        "tokens": "number"
+                      }
+                    ],
+                    "tiers": [
+                      {
+                        "calls": "number",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "share": "string",
+                        "tokens": "number"
+                      }
+                    ]
+                  }
+                ],
+                "rhythm": [
+                  {
+                    "key": "string",
+                    "pricing": {
+                      "api_equivalent": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "cost": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "provider_estimate": null,
+                      "reasons": [],
+                      "reference": null,
+                      "rule_set": "string",
+                      "version": "number"
+                    }
+                  }
+                ]
+              },
+              {
+                "client": "string",
+                "daily": [
+                  {
+                    "key": "string",
+                    "pricing": {
+                      "api_equivalent": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "cost": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "provider_estimate": null,
+                      "reasons": [],
+                      "reference": null,
+                      "rule_set": "string",
+                      "version": "number"
+                    }
+                  }
+                ],
+                "hourly": [],
+                "periods": [
+                  {
+                    "models": [],
+                    "peak": null,
+                    "period": "string",
+                    "pricing": {
+                      "api_equivalent": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "cost": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "provider_estimate": null,
+                      "reasons": [],
+                      "reference": null,
+                      "rule_set": "string",
+                      "version": "number"
+                    },
+                    "providers": [],
+                    "quality": [
+                      {
+                        "calls": "number",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "share": null,
+                        "tokens": "number"
+                      }
+                    ],
+                    "tiers": []
+                  },
+                  {
+                    "models": [
+                      {
+                        "calls": "number",
+                        "client": "string",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "model": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "share": "string",
+                        "tokens": "number"
+                      }
+                    ],
+                    "peak": {
+                      "key": "string",
+                      "pricing": {
+                        "api_equivalent": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "provider_estimate": null,
+                        "reasons": [],
+                        "reference": null,
+                        "rule_set": "string",
+                        "version": "number"
+                      }
+                    },
+                    "period": "string",
+                    "pricing": {
+                      "api_equivalent": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "cost": {
+                        "amount": "string",
+                        "currency": "string",
+                        "known_amount": "string",
+                        "status": "string"
+                      },
+                      "provider_estimate": null,
+                      "reasons": [],
+                      "reference": null,
+                      "rule_set": "string",
+                      "sources": [
+                        {
+                          "rule_id": "string",
+                          "source_url": "string"
+                        }
+                      ],
+                      "version": "number"
+                    },
+                    "providers": [
+                      {
+                        "calls": "number",
+                        "client": "string",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "provider": "string",
+                        "share": "string",
+                        "tokens": "number"
+                      }
+                    ],
+                    "quality": [
+                      {
+                        "calls": "number",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "provider": "string",
+                        "share": "string",
+                        "tokens": "number"
+                      },
+                      {
+                        "calls": "number",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "provider": "string",
+                        "share": null,
+                        "tokens": "number"
+                      },
+                      {
+                        "calls": "number",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "share": "string",
+                        "tokens": "number"
+                      },
+                      {
+                        "calls": "number",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "share": null,
+                        "tokens": "number"
+                      }
+                    ],
+                    "tiers": [
+                      {
+                        "calls": "number",
+                        "cost": {
+                          "amount": "string",
+                          "currency": "string",
+                          "known_amount": "string",
+                          "status": "string"
+                        },
+                        "key": "string",
+                        "pricing": {
+                          "api_equivalent": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "cost": {
+                            "amount": "string",
+                            "currency": "string",
+                            "known_amount": "string",
+                            "status": "string"
+                          },
+                          "provider_estimate": null,
+                          "reasons": [],
+                          "reference": null,
+                          "rule_set": "string",
+                          "version": "number"
+                        },
+                        "share": "string",
+                        "tokens": "number"
+                      }
+                    ]
                   }
                 ]
               }
@@ -823,6 +1727,12 @@
                 "model": "string",
                 "project": "string",
                 "session_id": "string"
+              },
+              {
+                "client": "string",
+                "last_at": "string",
+                "project": "string",
+                "session_id": "string"
               }
             ],
             "periods": {
@@ -836,6 +1746,21 @@
                   "projects": [],
                   "sessions": "number",
                   "total_duration_seconds": "number"
+                },
+                {
+                  "client": "string",
+                  "distinct_projects": "number",
+                  "median_duration_seconds": "number",
+                  "period": "string",
+                  "projects": [
+                    {
+                      "duration_seconds": "number",
+                      "project": "string",
+                      "sessions": "number"
+                    }
+                  ],
+                  "sessions": "number",
+                  "total_duration_seconds": "number"
                 }
               ]
             },
@@ -843,15 +1768,62 @@
             "work_signals": {
               "activity": {
                 "available": "boolean",
-                "items": []
+                "items": [
+                  {
+                    "client": "string",
+                    "cost_basis": "string",
+                    "kinds": [
+                      {
+                        "cost": "number",
+                        "events": "number",
+                        "kind": "string",
+                        "share": "number",
+                        "sub": [
+                          {
+                            "cost": "number",
+                            "events": "number",
+                            "kind": "string",
+                            "share": "number"
+                          }
+                        ]
+                      }
+                    ],
+                    "period": "string"
+                  }
+                ]
               },
               "tooling": {
                 "available": "boolean",
-                "items": []
+                "items": [
+                  {
+                    "calls": "number",
+                    "client": "string",
+                    "groups": "number",
+                    "period": "string",
+                    "rows": [
+                      {
+                        "calls": "number",
+                        "kind": "string",
+                        "share": "number"
+                      }
+                    ]
+                  }
+                ]
               },
               "workflow": {
                 "available": "boolean",
-                "items": []
+                "items": [
+                  {
+                    "client": "string",
+                    "edits_per_session": "number",
+                    "files_touched": null,
+                    "first_edit_seconds": null,
+                    "period": "string",
+                    "retries": null,
+                    "top_file": null,
+                    "top_file_edits": null
+                  }
+                ]
               }
             }
           },
@@ -1038,6 +2010,61 @@
                           "tokens": "number",
                           "unpriced_components": "number"
                         }
+                      },
+                      {
+                        "average_per_day": {
+                          "known_provider_cost": "string",
+                          "provider_cost": null,
+                          "tokens": "string"
+                        },
+                        "cache_hit_share": "string",
+                        "models": [
+                          {
+                            "client": "string",
+                            "model": "string",
+                            "share": "string",
+                            "value": {
+                              "cost_incomplete": "boolean",
+                              "events": "number",
+                              "provider_cost": "string",
+                              "tokens": "number"
+                            }
+                          }
+                        ],
+                        "peak": {
+                          "date": "string",
+                          "totals": {
+                            "cache_write_tokens": "number",
+                            "cached_read_tokens": "number",
+                            "catalog_base_cost": "string",
+                            "events": "number",
+                            "input_tokens": "number",
+                            "known_catalog_base_cost": "string",
+                            "known_provider_cost": "string",
+                            "output_tokens": "number",
+                            "pricing_complete": "boolean",
+                            "provider_cost": null,
+                            "sessions": "number",
+                            "tokens": "number",
+                            "unpriced_components": "number"
+                          }
+                        },
+                        "period": "string",
+                        "totals": {
+                          "cache_write_tokens": "number",
+                          "cached_read_tokens": "number",
+                          "catalog_base_cost": "string",
+                          "events": "number",
+                          "input_tokens": "number",
+                          "known_catalog_base_cost": "string",
+                          "known_provider_cost": "string",
+                          "output_tokens": "number",
+                          "pricing_complete": "boolean",
+                          "provider_cost": null,
+                          "sessions": "number",
+                          "tokens": "number",
+                          "unpriced_components": "number"
+                        }
                       }
                     ]
                   },
@@ -1056,6 +2083,223 @@
                   "quality": {
                     "available": "boolean",
                     "items": [
+                      {
+                        "period": "string",
+                        "provider": "string",
+                        "tiers": [
+                          {
+                            "quality": "string",
+                            "share": null,
+                            "value": {
+                              "cost_incomplete": "boolean",
+                              "events": "number",
+                              "provider_cost": "string",
+                              "tokens": "number"
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "period": "string",
+                        "provider": null,
+                        "tiers": [
+                          {
+                            "quality": "string",
+                            "share": null,
+                            "value": {
+                              "cost_incomplete": "boolean",
+                              "events": "number",
+                              "provider_cost": "string",
+                              "tokens": "number"
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  "rhythm": {
+                    "active_days": "number",
+                    "available": "boolean",
+                    "busiest_day": "string",
+                    "cost_incomplete": [
+                      "boolean"
+                    ],
+                    "intensities": [
+                      "number"
+                    ],
+                    "provider_costs": [
+                      "string"
+                    ],
+                    "quietest_day": "string",
+                    "tokens": [
+                      "number"
+                    ]
+                  }
+                },
+                {
+                  "client": "string",
+                  "daily": {
+                    "available": "boolean",
+                    "items": [
+                      {
+                        "date": "string",
+                        "value": {
+                          "cost_incomplete": "boolean",
+                          "events": "number",
+                          "provider_cost": "string",
+                          "tokens": "number"
+                        }
+                      }
+                    ]
+                  },
+                  "hourly": {
+                    "available": "boolean",
+                    "items": [
+                      {
+                        "hour": "number",
+                        "value": {
+                          "cost_incomplete": "boolean",
+                          "events": "number",
+                          "provider_cost": "string",
+                          "tokens": "number"
+                        }
+                      }
+                    ],
+                    "through_hour": "number"
+                  },
+                  "periods": {
+                    "available": "boolean",
+                    "items": [
+                      {
+                        "average_per_day": {
+                          "known_provider_cost": "string",
+                          "provider_cost": "string",
+                          "tokens": "string"
+                        },
+                        "cache_hit_share": "string",
+                        "models": [],
+                        "peak": {
+                          "date": "string",
+                          "totals": {
+                            "cache_write_tokens": "number",
+                            "cached_read_tokens": "number",
+                            "catalog_base_cost": "string",
+                            "events": "number",
+                            "input_tokens": "number",
+                            "known_catalog_base_cost": "string",
+                            "known_provider_cost": "string",
+                            "output_tokens": "number",
+                            "pricing_complete": "boolean",
+                            "provider_cost": "string",
+                            "sessions": "number",
+                            "tokens": "number",
+                            "unpriced_components": "number"
+                          }
+                        },
+                        "period": "string",
+                        "totals": {
+                          "cache_write_tokens": "number",
+                          "cached_read_tokens": "number",
+                          "catalog_base_cost": "string",
+                          "events": "number",
+                          "input_tokens": "number",
+                          "known_catalog_base_cost": "string",
+                          "known_provider_cost": "string",
+                          "output_tokens": "number",
+                          "pricing_complete": "boolean",
+                          "provider_cost": "string",
+                          "sessions": "number",
+                          "tokens": "number",
+                          "unpriced_components": "number"
+                        }
+                      },
+                      {
+                        "average_per_day": {
+                          "known_provider_cost": "string",
+                          "provider_cost": null,
+                          "tokens": "string"
+                        },
+                        "cache_hit_share": "string",
+                        "models": [
+                          {
+                            "model": "string",
+                            "share": "string",
+                            "value": {
+                              "cost_incomplete": "boolean",
+                              "events": "number",
+                              "provider_cost": "string",
+                              "tokens": "number"
+                            }
+                          }
+                        ],
+                        "peak": {
+                          "date": "string",
+                          "totals": {
+                            "cache_write_tokens": "number",
+                            "cached_read_tokens": "number",
+                            "catalog_base_cost": "string",
+                            "events": "number",
+                            "input_tokens": "number",
+                            "known_catalog_base_cost": "string",
+                            "known_provider_cost": "string",
+                            "output_tokens": "number",
+                            "pricing_complete": "boolean",
+                            "provider_cost": null,
+                            "sessions": "number",
+                            "tokens": "number",
+                            "unpriced_components": "number"
+                          }
+                        },
+                        "period": "string",
+                        "totals": {
+                          "cache_write_tokens": "number",
+                          "cached_read_tokens": "number",
+                          "catalog_base_cost": "string",
+                          "events": "number",
+                          "input_tokens": "number",
+                          "known_catalog_base_cost": "string",
+                          "known_provider_cost": "string",
+                          "output_tokens": "number",
+                          "pricing_complete": "boolean",
+                          "provider_cost": null,
+                          "sessions": "number",
+                          "tokens": "number",
+                          "unpriced_components": "number"
+                        }
+                      }
+                    ]
+                  },
+                  "pricing": {
+                    "available": "boolean",
+                    "items": [
+                      {
+                        "coverage": "string",
+                        "period": "string",
+                        "priced_events": "number",
+                        "unpriced_events": "number",
+                        "unpriced_identifiers": []
+                      }
+                    ]
+                  },
+                  "quality": {
+                    "available": "boolean",
+                    "items": [
+                      {
+                        "period": "string",
+                        "provider": "string",
+                        "tiers": [
+                          {
+                            "quality": "string",
+                            "share": null,
+                            "value": {
+                              "cost_incomplete": "boolean",
+                              "events": "number",
+                              "provider_cost": "string",
+                              "tokens": "number"
+                            }
+                          }
+                        ]
+                      },
                       {
                         "period": "string",
                         "provider": null,
@@ -1387,6 +2631,7 @@
           "found": "number",
           "removed": "number",
           "summary": {
+            "antigravity:mcp:user": "number",
             "codex:mcp:user": "number"
           },
           "unchanged": "number",
@@ -6342,6 +7587,55 @@
             },
             "unpriced_components": [],
             "warnings": []
+          },
+          {
+            "catalog_base_cost": "string",
+            "client": "string",
+            "first_at": "string",
+            "known_catalog_base_cost": "string",
+            "known_provider_cost": "string",
+            "last_at": "string",
+            "pricing": {
+              "api_equivalent": {
+                "amount": "string",
+                "currency": "string",
+                "known_amount": "string",
+                "status": "string"
+              },
+              "cost": {
+                "amount": "string",
+                "currency": "string",
+                "known_amount": "string",
+                "status": "string"
+              },
+              "provider_estimate": null,
+              "reasons": [],
+              "reference": null,
+              "rule_set": "string",
+              "sources": [
+                {
+                  "rule_id": "string",
+                  "source_url": "string"
+                }
+              ],
+              "version": "number"
+            },
+            "provider_cost": null,
+            "session_id": "string",
+            "tokens": {
+              "cache_creation_tokens": "number",
+              "cache_read_tokens": "number",
+              "cache_write_1h_tokens": "number",
+              "cache_write_5m_tokens": "number",
+              "cache_write_tokens": "number",
+              "cached_input_tokens": "number",
+              "input_tokens": "number",
+              "output_tokens": "number"
+            },
+            "unpriced_components": [],
+            "warnings": [
+              "string"
+            ]
           }
         ],
         "generated_at": "string",
@@ -6863,6 +8157,7 @@
         "command": "string",
         "data": {
           "attribution_reasons": {
+            "": "number",
             "ambiguous_route": "number",
             "before_adoption": "number",
             "coverage_gap": "number",
@@ -6915,7 +8210,7 @@
             ],
             "version": "number"
           },
-          "provider_cost": "string",
+          "provider_cost": null,
           "tokens": {
             "cache_creation_tokens": "number",
             "cache_read_tokens": "number",
@@ -6928,7 +8223,9 @@
           },
           "unattributed_catalog_base_cost": "string",
           "unpriced_components": [],
-          "warnings": []
+          "warnings": [
+            "string"
+          ]
         },
         "generated_at": "string",
         "partial": "boolean",

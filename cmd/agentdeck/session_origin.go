@@ -658,8 +658,8 @@ reads an earlier operation's receipt and never writes.`,
 		if (command.Flags().Changed("expected-revision") || requestID != "") && set == "" && !clear {
 			return originInputError("--expected-revision and --request-id apply only to --set or --clear")
 		}
-		if client != "" && client != "codex" && client != "claude" {
-			return originInputError("client must be codex or claude")
+		if client != "" && !sessionorigin.KnownClient(client) {
+			return originInputError("client must be codex, claude or antigravity")
 		}
 		if set != "" && set != sessionorigin.ClassWork && set != sessionorigin.ClassAuxiliary {
 			return originInputError("--set must be work or auxiliary")
@@ -678,7 +678,7 @@ reads an earlier operation's receipt and never writes.`,
 		}
 		return runClassifyQueryOrSet(command.Context(), opts, client, id, set, requestID, optionalRevision(command, expected))
 	}
-	cmd.Flags().StringVar(&client, "client", "", "Session client: codex or claude")
+	cmd.Flags().StringVar(&client, "client", "", "Session client: codex, claude or antigravity")
 	cmd.Flags().StringVar(&id, "id", "", "Session id, for ids that equal a reserved subcommand such as list")
 	cmd.Flags().StringVar(&set, "set", "", "Set an override: work or auxiliary")
 	cmd.Flags().BoolVar(&clear, "clear", false, "Withdraw this session's override (requires --client)")

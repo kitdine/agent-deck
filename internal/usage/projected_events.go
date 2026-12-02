@@ -17,7 +17,7 @@ import (
 // A partition retains pricing contributions, not transcript material. Reducers
 // still own their distinct sets, medians, peaks and top rankings; cached daily
 // averages or medians are never added together.
-const projectedEventAlgorithmVersion = 6
+const projectedEventAlgorithmVersion = 7
 
 type projectedEvent struct {
 	Pricing       *PricingReport `json:"request_pricing"`

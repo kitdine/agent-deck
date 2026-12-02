@@ -97,6 +97,9 @@ func readAntigravitySession(ctx context.Context, observation ingest.Source, chec
 	maxStep := noAntigravityStep
 	overlaps := false
 	capture, err := ingest.ReadAntigravity(ctx, observation, checkpoint, func(r ingest.AntigravityRecord) {
+		if summary.BrainUpdate && r.Kind == "USER_INPUT" {
+			result.facts |= FactAntigravityUserInput
+		}
 		if r.Kind != "USER_INPUT" && r.Kind != "PLANNER_RESPONSE" || seen[*r.Step] {
 			return
 		}
@@ -133,6 +136,9 @@ func readAntigravitySession(ctx context.Context, observation ingest.Source, chec
 			return readAntigravitySession(ctx, observation, checkpoint, noAntigravityStep)
 		}
 		maxStep = max(maxStep, priorMax)
+	}
+	if err == nil && summary.BrainUpdate && capture.Cursor > 0 {
+		result.facts |= FactAntigravityBrainUpdate
 	}
 	return result, capture, maxStep, err
 }

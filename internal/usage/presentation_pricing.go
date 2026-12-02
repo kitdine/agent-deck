@@ -53,7 +53,7 @@ type PricingTimeBucket struct {
 
 func buildPricingPresentation(scopes map[string]*presentationScopeAccumulator, periods []presentationPeriodDefinition, window presentationPricingWindow) *PricingPresentation {
 	out := &PricingPresentation{Version: RequestPricingVersion, ValidUntil: window.End.Format(time.RFC3339Nano), Scopes: []PricingScope{}}
-	for _, client := range []string{"all", "codex", "claude"} {
+	for _, client := range presentationClients {
 		value := scopes[client]
 		scope := PricingScope{Client: client, Periods: []PricingPeriod{}, Daily: []PricingTimeBucket{}, Hourly: []PricingTimeBucket{}}
 		for date, day := range value.daily {

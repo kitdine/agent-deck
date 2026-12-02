@@ -3,11 +3,13 @@ package sessionorigin
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -137,8 +139,11 @@ type SourceGeneration struct {
 	ParserVersion int64
 }
 
-// ruleVersions are the ordered rules included in every input token.
+// ruleVersions identify every rule the watch checkpoint depends on.
 var ruleVersions = BuiltinRuleIDs()
+var nonAntigravityRuleVersions = slices.DeleteFunc(slices.Clone(ruleVersions), func(rule string) bool {
+	return rule == RuleAntigravityBrainUpdateV1
+})
 
 // WatchFingerprint binds a completed session inventory to its rule policy.
 // A rule upgrade schedules classification even when source files are unchanged.
@@ -163,7 +168,11 @@ func (s ReconcileSummary) Checkpoint(fingerprint string) string {
 // and the classifier use this one encoding; it never reads a path or content,
 // so an append or a move keeps the token and a rewrite changes it.
 func InputToken(client, sessionID string, sources []SourceGeneration, parserEvidence []Evidence) string {
-	return inputTokenWithRules(client, sessionID, sources, parserEvidence, ReducerVersion, ruleVersions)
+	rules := nonAntigravityRuleVersions
+	if client == ingest.Antigravity {
+		rules = ruleVersions
+	}
+	return inputTokenWithRules(client, sessionID, sources, parserEvidence, ReducerVersion, rules)
 }
 
 func inputTokenWithRules(client, sessionID string, sources []SourceGeneration, parserEvidence []Evidence, reducer string, rules []string) string {

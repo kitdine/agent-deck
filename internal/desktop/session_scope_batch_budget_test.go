@@ -108,14 +108,14 @@ func TestSessionScopeBatchSharesOneVerificationBudget(t *testing.T) {
 		t.Fatal("batch did not return") // hang guard only
 	}
 	elapsed := time.Since(start)
-	if got.err != nil || len(got.batch.Views) != 9 {
+	if got.err != nil || len(got.batch.Views) != 12 {
 		t.Fatalf("batch: %d views, %v", len(got.batch.Views), got.err)
 	}
 	if identitySpinHits.Load() == 0 {
 		t.Fatal("no verification was slowed")
 	}
 	// The helper is killed at 30s. The batch's verifications wait at most one
-	// shared 5s budget; the rest is the nine views' own fast reads.
+	// shared 5s budget; the rest is the twelve views' own fast reads.
 	if limit := 10 * time.Second; elapsed > limit {
 		t.Fatalf("batch with slow verifications took %v, want at most %v", elapsed, limit)
 	}

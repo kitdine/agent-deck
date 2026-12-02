@@ -6,6 +6,8 @@ import (
 	"sort"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/sessionorigin/adapters/claudemem"
 	"github.com/kitdine/agent-deck/internal/store"
@@ -48,6 +50,8 @@ func adapterFor(client string) string {
 		return SourceCodexOTelBackground
 	case "claude":
 		return SourceClaudeMem
+	case ingest.Antigravity:
+		return "antigravity_native"
 	}
 	return ""
 }
@@ -129,7 +133,15 @@ func Reconcile(ctx context.Context, core, sessions *store.Store, options Reconci
 	// An unreadable configuration only withholds the optional mapping.
 	config, configErr := LoadSourceConfig(options.StateRoot)
 	observers := session.NewObserverPaths(options.Home, config.ClaudeMem.DataDir)
+	if len(byClient[ingest.Antigravity]) != 0 {
+		if err := assessAntigravityChildren(ctx, sessions, assessments); err != nil {
+			return summary, err
+		}
+	}
 	for key, indexed := range copies {
+		if key.client == ingest.Antigravity {
+			continue
+		}
 		if evidence := indexEvidence(indexed, observers); len(evidence) > 0 {
 			assessment := assessments[key]
 			assessment.Evidence = append(assessment.Evidence, evidence...)
@@ -174,6 +186,10 @@ func Reconcile(ctx context.Context, core, sessions *store.Store, options Reconci
 	}
 	for key, gens := range generations {
 		assessment := assessments[key]
+		inputToken := InputToken(key.client, key.sessionID, gens, nil)
+		if key.client == ingest.Antigravity {
+			assessment = assessAntigravityMaintenance(assessment, copies[key], inputToken)
+		}
 		result := Reduce(assessment)
 		evidence := make([]store.OriginEvidence, 0, len(assessment.Evidence))
 		for _, item := range assessment.Evidence {
@@ -183,7 +199,7 @@ func Reconcile(ctx context.Context, core, sessions *store.Store, options Reconci
 		previous, had := storedOrigins[key]
 		evidenceSame := keepObservedAt(evidence, storedEvidence[key])
 		origin := store.SessionOrigin{Client: key.client, SessionID: key.sessionID, Automatic: result.Automatic, ReasonCode: result.ReasonCode,
-			RuleVersion: result.RuleVersion, InputToken: InputToken(key.client, key.sessionID, gens, nil), EvidenceRevision: previous.EvidenceRevision}
+			RuleVersion: result.RuleVersion, InputToken: inputToken, EvidenceRevision: previous.EvidenceRevision}
 		if !evidenceSame {
 			origin.EvidenceRevision++
 		}
@@ -243,6 +259,53 @@ func Reconcile(ctx context.Context, core, sessions *store.Store, options Reconci
 		return summary, nil
 	}
 	return summary, markBackgroundSessions(ctx, core, sessions, options.Home, config.ClaudeMem.DataDir)
+}
+
+// An indexed parent identifies a task child. Classifying the child's purpose
+// requires native evidence tying it to a specific delegation step.
+func assessAntigravityChildren(ctx context.Context, sessions *store.Store, assessments map[originKey]Assessment) error {
+	rows, err := sessions.DB.QueryContext(ctx, `SELECT session_id, parent_id FROM session_metadata
+WHERE client=? AND parent_id<>''`, ingest.Antigravity)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	parents := map[string]string{}
+	for rows.Next() {
+		var id, parent string
+		if err := rows.Scan(&id, &parent); err != nil {
+			return err
+		}
+		if !platform.AntigravityConversationID(parent) {
+			continue
+		}
+		key := originKey{ingest.Antigravity, id}
+		assessment := assessments[key]
+		assessment.TaskChild = assessment.TaskChild || parent != id
+		previous, had := parents[id]
+		assessment.Conflicting = assessment.Conflicting || parent == id || had && parent != previous
+		parents[id] = parent
+		assessments[key] = assessment
+	}
+	return rows.Err()
+}
+
+func assessAntigravityMaintenance(assessment Assessment, copies []store.SessionOriginSource, inputToken string) Assessment {
+	var hasUserInput bool
+	for _, copy := range copies {
+		facts := session.RecordFacts(copy.RecordFacts)
+		if facts&session.FactAntigravityBrainUpdate == 0 {
+			return assessment
+		}
+		hasUserInput = hasUserInput || facts&session.FactAntigravityUserInput != 0
+	}
+	// Reconcile visits keys with at least one current indexed copy.
+	assessment.Conflicting = assessment.Conflicting || hasUserInput
+	assessment.Evidence = append(assessment.Evidence, Evidence{
+		Adapter: adapterFor(ingest.Antigravity), RuleVersion: RuleAntigravityBrainUpdateV1,
+		Purpose: PurposeAuxiliary, SourceToken: inputToken, ValidatedVersion: "1.5.21",
+	})
+	return assessment
 }
 
 // markBackgroundSessions records on telemetry-only rows whether they are

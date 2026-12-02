@@ -342,7 +342,7 @@ func TestSnapshotPerformanceContractSyntheticCorpus(t *testing.T) {
 			t.Fatalf("fixed corpus did not exercise required logical table %s", name)
 		}
 	}
-	if pricing := reference.Result.Snapshot.Pricing; pricing == nil || len(pricing.Scopes) != 3 {
+	if pricing := reference.Result.Snapshot.Pricing; pricing == nil || len(pricing.Scopes) != 4 {
 		t.Fatalf("snapshot omitted application request pricing: %+v", pricing)
 	}
 	legacy := reference.Result

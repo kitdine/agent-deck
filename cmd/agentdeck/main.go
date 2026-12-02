@@ -2917,7 +2917,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 	var list, search *cobra.Command
 	var listScope, searchScope sessionScopeFlag
 	list = &cobra.Command{Use: "list", Args: cobra.NoArgs, RunE: withSessions(func(ctx context.Context, s *store.Store, _ string, _ []string) (any, error) {
-		if err := validateOptionalClient(listClient); err != nil {
+		if err := validateOptionalSessionClient(listClient); err != nil {
 			return nil, err
 		}
 		scope, source, requested := listScope.resolve(opts.format)
@@ -2947,7 +2947,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 	list.MarkFlagsMutuallyExclusive("all", "page")
 	list.MarkFlagsMutuallyExclusive("all", "limit")
 	search = &cobra.Command{Use: "search <query>", Args: cobra.ExactArgs(1), RunE: withSessions(func(ctx context.Context, s *store.Store, _ string, args []string) (any, error) {
-		if err := validateOptionalClient(searchClient); err != nil {
+		if err := validateOptionalSessionClient(searchClient); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(args[0]) == "" {
@@ -2991,7 +2991,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				return nil, &inputError{err: errors.New("--interactive requires TTY stdin and stdout")}
 			}
 		}
-		if err := validateOptionalClient(showClient); err != nil {
+		if err := validateOptionalSessionClient(showClient); err != nil {
 			return nil, err
 		}
 		client := showClient
@@ -3044,25 +3044,30 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 			return nil, &inputError{err: pageErr}
 		}
 		result := session.Result{Metadata: metadata, Documents: documents}
-		// A projected OTel source is not a file: never stale, no activity.
+		// Antigravity stores a logical source path across native roots. A direct
+		// stat or activity read at that path cannot verify the indexed source.
 		var sourceErr error
-		if !session.IsTelemetrySource(metadata.SourcePath) {
+		if sessionHasDirectSource(metadata) {
 			_, sourceErr = os.Stat(ingest.RolloutPath(metadata.Client, metadata.SourcePath))
 		}
 		sourceStale := errors.Is(sourceErr, os.ErrNotExist)
 		activityWarning := ""
 		var activityPagination session.Pagination
 		if showActivity && !session.IsTelemetrySource(metadata.SourcePath) {
-			activityPage, activityErr := activity.ReadDetailsPage(metadata.SourcePath, client, args[0], showPage, showLimit, showAll || (opts.format == "json" && !pagingExplicit))
-			if activityErr != nil {
+			if !sessionHasDirectSource(metadata) {
 				activityWarning = "Activity source is unavailable."
-				if sourceStale {
-					activityWarning = "Activity source is stale."
-				}
 			} else {
-				result.Activity = activityPage.Details
-				result.ActivitySummary = session.ActivitySummaryFromSourceSummary(activityPage.Summary)
-				activityPagination = session.Pagination{Page: activityPage.Page, Limit: activityPage.Limit, Total: activityPage.Total, Shown: activityPage.Shown, HasMore: activityPage.HasMore, NextPage: activityPage.NextPage}
+				activityPage, activityErr := activity.ReadDetailsPage(metadata.SourcePath, client, args[0], showPage, showLimit, showAll || (opts.format == "json" && !pagingExplicit))
+				if activityErr != nil {
+					activityWarning = "Activity source is unavailable."
+					if sourceStale {
+						activityWarning = "Activity source is stale."
+					}
+				} else {
+					result.Activity = activityPage.Details
+					result.ActivitySummary = session.ActivitySummaryFromSourceSummary(activityPage.Summary)
+					activityPagination = session.Pagination{Page: activityPage.Page, Limit: activityPage.Limit, Total: activityPage.Total, Shown: activityPage.Shown, HasMore: activityPage.HasMore, NextPage: activityPage.NextPage}
+				}
 			}
 			service, ok := sessionUsageFromContext(ctx)
 			if !ok {
@@ -3319,6 +3324,13 @@ func validateOptionalClient(client string) error {
 	return &inputError{err: fmt.Errorf("invalid client %q", client)}
 }
 
+func validateOptionalSessionClient(client string) error {
+	if client == "" || sessionorigin.KnownClient(client) {
+		return nil
+	}
+	return &inputError{err: fmt.Errorf("invalid client %q", client)}
+}
+
 var extensionScanFingerprintPersist = func(ctx context.Context, database *store.Store, fingerprint string) error {
 	return database.SetSettings(ctx, map[string]string{
 		"watch.fingerprint.extension": fingerprint,
@@ -3381,7 +3393,7 @@ func newExtensionCommand(opts *commandOptions) *cobra.Command {
 		return result, err
 	})}
 	list = &cobra.Command{Use: "list", Args: exactArgs(0), RunE: withExtensions(func(ctx context.Context, s *store.Store, _, _ string, _ []string) (any, error) {
-		if listClient != "" && listClient != "codex" && listClient != "claude" {
+		if listClient != "" && !sessionorigin.KnownClient(listClient) {
 			return nil, &inputError{err: fmt.Errorf("invalid extension client %q", listClient)}
 		}
 		if listKind != "" && listKind != "plugin" && listKind != "mcp" && listKind != "skill" {
@@ -4250,8 +4262,8 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 	var statsTop int
 	var statsScope sessionScopeFlag
 	stats := &cobra.Command{Use: "stats", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, database *store.Store, _ []string) (any, bool, []string, error) {
-		if statsClient != "" && statsClient != "codex" && statsClient != "claude" {
-			return nil, false, nil, &inputError{err: fmt.Errorf("usage stats client must be codex or claude")}
+		if statsClient != "" && !sessionorigin.KnownClient(statsClient) {
+			return nil, false, nil, &inputError{err: fmt.Errorf("usage stats client must be codex, claude or antigravity")}
 		}
 		if statsMetric != "tokens" && statsMetric != "cost" && statsMetric != "sessions" {
 			return nil, false, nil, &inputError{err: fmt.Errorf("usage stats metric must be tokens, cost, or sessions")}
@@ -4308,7 +4320,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 	stats.Flags().StringVar(&statsTo, "to", "", "Inclusive local end date in YYYY-MM-DD")
 	stats.Flags().StringVar(&statsGroup, "group-by", "auto", "Buckets: auto, hour, day, week, or month")
 	stats.Flags().StringVar(&statsMetric, "metric", "tokens", "Trend metric: tokens, cost, or sessions")
-	stats.Flags().StringVar(&statsClient, "client", "", "Filter by codex or claude")
+	stats.Flags().StringVar(&statsClient, "client", "", "Filter by codex, claude or antigravity")
 	stats.Flags().StringVar(&statsModel, "model", "", "Filter by exact model name")
 	stats.Flags().StringVar(&statsProvider, "provider", "", "Open-set exact runtime provider; values are not enumerated; unknown selects unattributed events")
 	stats.Flags().BoolVar(&statsActivity, "activity", false, "Show safe activity and tool summaries for the selected model")
@@ -4320,8 +4332,8 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 	var signalsSub bool
 	var signalsScope sessionScopeFlag
 	signals := &cobra.Command{Use: "signals", Short: "Show activity, workflow, and tooling signals", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, database *store.Store, _ []string) (any, bool, []string, error) {
-		if signalsClient != "" && signalsClient != "codex" && signalsClient != "claude" {
-			return nil, false, nil, &inputError{err: fmt.Errorf("usage signals client must be codex or claude")}
+		if signalsClient != "" && !sessionorigin.KnownClient(signalsClient) {
+			return nil, false, nil, &inputError{err: fmt.Errorf("usage signals client must be codex, claude or antigravity")}
 		}
 		if signalsActivity != "" && !usage.ValidActivityFilter(signalsActivity) {
 			return nil, false, nil, &inputError{err: fmt.Errorf("usage signals activity must be a documented category or subcategory")}
@@ -4347,7 +4359,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 	})}
 	addSessionScopeFlag(signals, &signalsScope)
 	signals.Flags().StringVar(&signalsPeriod, "period", "7d", "Range: today, 7d, 30d, week, month, 6m, or all")
-	signals.Flags().StringVar(&signalsClient, "client", "", "Filter by codex or claude")
+	signals.Flags().StringVar(&signalsClient, "client", "", "Filter by codex, claude or antigravity")
 	signals.Flags().StringSliceVar(&signalsKinds, "kind", nil, "Section: activity, workflow, or tooling; repeat to select more than one")
 	signals.Flags().BoolVar(&signalsSub, "sub", false, "Expand activity categories into subcategories")
 	signals.Flags().StringVar(&signalsActivity, "activity", "", "Filter turns by an activity category or subcategory")

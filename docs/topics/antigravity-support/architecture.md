@@ -33,6 +33,7 @@ created: 2026-12-01
 | `app_data_dir` | 绝对路径须指向三个获准根之一并通过物理校验。缺省且摘要来源自身合法时使用该摘要根，错误或越界值使该来源不可用。 |
 | `last_modified_time`、`last_user_input_time`、`step_count`、`status` | 用于摘要代次、清单时间及有证据的会话状态，非法或缺失保留未知。摘要时间和文件时间均不代替调用时间，也不单独证明一笔用量已结算。 |
 | `parent_conversation_id`、`nesting_depth`、`agent_name` | 同代父子关系的结构化提示，按 §2.2 与调用证据联合分类。 |
+| 可选 `raw_summary` | 从 `agy` 1.5.21 的 `CascadeTrajectorySummary` 有界投影字段 22 的 `BRAIN_UPDATE`（16）。字段 17 内的 `root_conversation_id` 必须等于本行会话 ID，且父 ID 为空、深度为零或缺省。只保留类型判定，跳过其余 Protobuf 内容。 |
 | `title`、`preview` | 经用户可见来源验证后用作显示。无法确认可见时使用已获准的日志文本或现有标题回退。原始摘要预览不进入 FTS。 |
 
 日志限定 `<app-data-dir>/brain/<id>/.system_generated/logs/transcript.jsonl`。主日志确认不可用、且备用 `transcript_full.jsonl` 形状可识别时选备用。二进制 `conversations/<uuid>.db` 排除。FSEvents 和 `agentdeck watch` 共享路径谓词，监听三个根的摘要库、侧车与两种日志，另监听 CLI 根的 `settings.json`、`cache/onboarding.json` 触发本地额度重验。可监听最近已存在的合格祖先以检测创建，目录恢复事件只重新枚举白名单。文件监听不启动额度命令。[发现](../../../internal/ingest/ingest.go) · [FSEvents](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift)
@@ -58,6 +59,8 @@ created: 2026-12-01
 | `manage_task` 及其余值 | `other`。未知原值不参与新分类。 |
 
 `sessionorigin.knownClients` 统一登记 `codex`、`claude`、`antigravity`。分类目标校验与 `sessionorigin/selection.go` 的 `Selection.Validate` 共享该白名单，Selection 的空客户端继续表示全端。原生适配层输出同代来源证据，分类器复用既有 override 优先级、revision、request 回执及重放。`work` 为可读根会话/未证实子任务的默认。父子关系且可关联父步骤的 `invoke_subagent` 与自动辅助用途，或明确的同代系统维护/后台证据，才推导 `auxiliary`。仅有父子关系、缺少用户文本、标题和 agent 名不构成辅助证据。缺派生为 `unknown`。索引排除与 `--session-scope work\|auxiliary\|all` 仅改变会话或该范围工作信号，All 消耗仍含辅助会话。[会话来源入口](../../../internal/sessionorigin/sessionorigin.go) · [Selection 校验](../../../internal/sessionorigin/selection.go)
+
+`antigravity-brain-update-v1` 处理明确标记为 `BRAIN_UPDATE` 的独立维护会话。有效摘要需与本轮获准日志一同发布。缺日志、摘要损坏或副本未能确认同一用途时保留工作视图；同一日志出现用户输入时按用途冲突保留工作视图。摘要用途变化后，旧分类随来源代次失效。项目、标题与工具参数均不参与判定。[摘要投影](../../../internal/ingest/antigravity_origin.go) · [归约](../../../internal/sessionorigin/reconcile.go)
 
 ### 2.3 模型目录与账单证据
 

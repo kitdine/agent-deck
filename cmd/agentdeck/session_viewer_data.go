@@ -18,6 +18,10 @@ import (
 
 const sessionViewerDocumentPreviewRunes = 4000
 
+func sessionHasDirectSource(metadata session.Metadata) bool {
+	return metadata.Client != ingest.Antigravity && !session.IsTelemetrySource(metadata.SourcePath)
+}
+
 func newSessionViewerLoad(ctx context.Context, database *store.Store, metadata session.Metadata, service *usage.Service) sessionViewerLoad {
 	return func(_ context.Context, section sessionViewerSection, page, limit int) (sessionViewerPage, error) {
 		switch section {
@@ -28,9 +32,9 @@ func newSessionViewerLoad(ctx context.Context, database *store.Store, metadata s
 			if err != nil {
 				return sessionViewerPage{}, err
 			}
-			// A projected OTel source is not a file and is never stale.
+			// A logical source is verified by its scanner, without opening it here.
 			var sourceErr error
-			if !session.IsTelemetrySource(metadata.SourcePath) {
+			if sessionHasDirectSource(metadata) {
 				_, sourceErr = os.Stat(ingest.RolloutPath(metadata.Client, metadata.SourcePath))
 			}
 			return sessionViewerPage{
@@ -41,7 +45,7 @@ func newSessionViewerLoad(ctx context.Context, database *store.Store, metadata s
 				Stale: os.IsNotExist(sourceErr),
 			}, nil
 		case viewerActivity:
-			if session.IsTelemetrySource(metadata.SourcePath) {
+			if !sessionHasDirectSource(metadata) {
 				return sessionViewerPage{Empty: "No safe activity details are available.", Page: page}, nil
 			}
 			result, err := activity.ReadDetailsPage(metadata.SourcePath, metadata.Client, metadata.SessionID, page, limit, false)
