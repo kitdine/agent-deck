@@ -67,7 +67,7 @@ AgentDeck 基线的客户端选择和额度采集只覆盖 Codex 与 Claude。�
 
 4. **窗口与归属。** 按 `agy` 1.5.21 标准输入根结构 `types.StatusLineData` 的版本化白名单，仅从 `quota.<bucket>` 读取 `remaining_fraction`、`remaining_amount`、`reset_time`、`reset_in_seconds`、`disabled`。禁止把对话上下文的 `context_window.used_percentage` 或 `context_window.remaining_percentage` 用于订阅额度。
 
-   - `disabled: true` 的桶从额度窗口、归属判定和采样中排除。`remaining_fraction` 须显式存在且为 `[0, 1]` 内的有限数，换算为已用百分比 `(1 - remaining_fraction) * 100`。拒绝越界、NaN、无穷及无效类型，缺失或无效时保留未知百分比。合法的非负整数 `remaining_amount` 按已验证的桶单位作为余量保留，无法用于补算百分比。重置优先使用有效的 `reset_time`，仅在其不可用时以实际观测时间加上合法、可表示的非负 `reset_in_seconds`。两者均无效时保留未知重置。
+   - `disabled: true` 的桶从额度窗口、归属判定和采样中排除。`remaining_fraction` 须显式存在且为 `[0, 1]` 内的有限数，换算为已用百分比 `(1 - remaining_fraction) * 100`。拒绝越界、NaN、无穷及无效类型，缺失或无效时百分比位置只显示 `—`。`agy` 1.5.21 的 `types.StatusLineQuotaBucket` 将 `remaining_amount` 定义为 `int64`，没有单位字段。合法非负值仅作为无单位的原始整数保留在投影和 JSON 中，无法用于补算百分比。在版本化实测样本证实单位之前，菜单栏、小组件及 CLI 文本均省略此字段，禁止推断 `requests`、`次请求` 等单位。重置优先使用有效的 `reset_time`，仅在其不可用时以实际观测时间加上合法、可表示的非负 `reset_in_seconds`。两者均无效时保留未知重置。
    - 顶层 `plan_tier` 非空且经版本化脱敏样本验证时按现有套餐显示与安全规则处理。缺失、未验证或不安全时为 `not_reported`。顶层 `banked_resets` 的 `total_remaining`、`claimable_count`、`soonest_expire_time` 仅在版本化样本确认语义后作为重置额度证据。缺失、无效或未验证时重置额度为 `not_reported`，核心窗口照常处理。重置额度不进入普通窗口或作为 Credits 适用性的证据。
    - 从顶层 `email`（`json:"email,omitempty"`）用安装侧密钥派生 HMAC 比较摘要，原始邮箱和账号 ID 不落盘。`conversation_id` 只用于关联已选会话。捕获携带的摘要是对应窗口的账号证据，登录关联还须与当前身份同一代且可比较。官方手动输出缺少可比较账号时允许未确认窗口，禁止借用旧捕获的账号证明。
 
@@ -94,7 +94,7 @@ AgentDeck 基线的客户端选择和额度采集只覆盖 Codex 与 Claude。�
 | CLI | 用量、计价、会话、扩展、诊断和额度的文本与 JSON 支持 `antigravity`。保留只读显示、显式采样和独立手动刷新各自的入口及状态语义。 | `ux/cli.md` |
 | 菜单栏 | 用量与会话视图可选 Antigravity。额度页沿用统一卡片、窗口及来源、新鲜度、套餐与账号关联的现行显示规则，由「手动刷新」发起主动查询。 | `ux/menubar.md` |
 | 设置 | 现有额度读取与客户端选项中可选择 Antigravity。按客户端展示独立的 StatusLine 授权开关、管理所有权和恢复动作。发现安装或升级时仍须由用户主动授权才能启用捕获。 | `ux/settings.md` |
-| Widget | 用量的 `WidgetClient` 与额度的 `QuotaWidgetClient` 都增加 Antigravity 选项，wire 和 App Group 的客户端值均为 `antigravity`。用量仍支持 `All clients` 汇总。Small、Medium 额度各选择并呈现一个客户端。Large 额度按 Codex、Claude、Antigravity 的顺序显示所有已选额度客户端（最多三个）。优先保证每个客户端的标识、首要窗口或明确状态，并按同一容量规则裁减次要窗口，不能因三个客户端同时存在而隐去任一客户端或误标数据。 | `ux/widget.md` |
+| Widget | 用量的 `WidgetClient` 与额度的 `QuotaWidgetClient` 都增加 Antigravity 选项，wire 和 App Group 的客户端值均为 `antigravity`。用量仍支持 `All clients` 汇总。额度 Widget 保留现有 kind 和 `client` 配置，默认 Codex。Small、Medium 仅使用 `client`。Large 可另选 `secondClient`，选项为无、Codex、Claude、Antigravity，默认 Claude。按主槽、第二槽顺序省略「无」并去重，呈现 1–2 个客户端块。读取关闭或客户端未在设置中选中时，原槽显示对应状态。每块保留标识和首要窗口或状态，必要时裁减次窗并标出省略数。此上限只作用于单个 Large 额度 Widget。设置页仍可同时启用三端，菜单栏可显示三端。 | `ux/widget.md` |
 
 Go 持有衍生数据和脱敏语义，Desktop 与 Widget 消费同一 `antigravity` 投影。对新客户端、未知来源和旧版本的兼容须保持局部降级，现有客户端的有效选项和数据继续可读。各界面的文案、版式、尺寸状态及渲染样本由相应 UX 文档定义。[Widget 当前选项](../../../apps/macos/AgentDeckWidget/WidgetIntents.swift)
 
@@ -124,5 +124,5 @@ Go 持有衍生数据和脱敏语义，Desktop 与 Widget 消费同一 `antigrav
 | --- | --- | --- |
 | G1 手动额度刷新 | 操作者在已登录的官方账号用菜单栏「手动刷新」，并在终端亲自触发显式 `--manual` 路径。每次用户动作只触发同一刷新周期的一次 `/quota`，适用时加一次 `/credits`，卡片值与原生结果一致。等待 30 秒定时检查和重开界面均不产生主动查询，命令报告 `Authentication required.` 时快速返回 `signed_out`。 | 阻塞主动额度路径验收，纯本地和被动来源按其证据继续降级。 |
 | G2 原生 StatusLine | 操作者在已有自定义 StatusLine 的 `agy` TUI 中授权、使用、停用。默认栏与自定义输出保留，故障时仍原样转发，启用时能捕获有效账号和窗口，停用后恢复此前配置。 | 阻塞 StatusLine 集成验收，保留用户原有配置。 |
-| G3 WidgetKit 实机呈现 | 操作者在 macOS 添加或编辑 Widget，验证 Small、Medium 的单客户端选择和 Large 的三客户端组合，包括 Antigravity 有读数、无读数及归属未确认。确认内容在原生尺寸、语言和无障碍读序下可辨识。 | 阻塞 Widget 界面验收，不能以 mock 或静态图代替。 |
+| G3 WidgetKit 实机呈现 | 操作者在 macOS 添加或编辑额度 Widget，验证 Small、Medium 仅使用主槽，Large 默认 Codex + Claude，并按槽位顺序呈现 Codex + Antigravity、Claude + Antigravity。验证第二槽为「无」或与主槽重复时只呈现一端，读取关闭或任一端在设置中未选时保留槽位和对应状态。覆盖 Antigravity 有读数、无读数及归属未确认、两端多窗裁减，以及原生尺寸、语言和无障碍读序下的辨识度。 | 阻塞 Widget 界面验收，不能以 mock 或静态图代替。 |
 | G4 登录隔离 | 操作者验证切换账号、退出与 API key 模式，旧窗口和测量失效且迟到抓取不会混入。验收只保留版本、脱敏结构、状态和通过条件，不保留账号原值。 | 阻塞账号隔离和会话估值验收。 |

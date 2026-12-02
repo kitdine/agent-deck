@@ -483,6 +483,19 @@ a:focus-visible {
   flex: 0 0 auto;
 }
 
+.segmented.clients.is-agy {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.narrow .segmented.clients.is-agy > button {
+  padding-inline: 2px;
+  font-size: 10px;
+}
+
+.narrow .segmented.clients.is-agy > button b {
+  font-size: 11px;
+}
+
 .segmented.periods {
   grid-template-columns: repeat(3, 1fr);
   margin-top: 6px;
@@ -2907,6 +2920,13 @@ button.notice:hover {
   gap: 12px;
 }
 
+.settings-checks.is-agy {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px 10px;
+  max-width: 196px;
+}
+
 .settings-checks label {
   display: inline-flex;
   align-items: center;
@@ -3113,6 +3133,78 @@ button.notice:hover {
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
 }
 
+.agy-cli-specimen .terminal .cli-note {
+  padding-inline: 16px;
+}
+
+.agy-cli-specimen .terminal pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.agy-widget-board .board-grid {
+  grid-template-columns: repeat(auto-fit, minmax(540px, 1fr));
+  max-width: 1140px;
+}
+
+.agy-widget-board .widget-grid {
+  grid-template-columns: 155px 338px;
+  grid-template-rows: auto 155px auto 354px;
+}
+
+.agy-widget-board .widget-small { width: 155px; height: 155px; }
+.agy-widget-board .widget-medium { width: 338px; height: 155px; }
+.agy-widget-board .widget-large { width: 338px; height: 354px; }
+
+.agy-widget-board .widget header small {
+  white-space: normal;
+  text-align: end;
+}
+
+.agy-widget-board .widget > .w-header-scoped {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  row-gap: 2px;
+}
+
+.agy-widget-board .widget > .w-header-scoped .w-scope-client {
+  grid-column: 1 / -1;
+  text-align: start;
+}
+
+.agy-widget-board .widget-small .w-attribution {
+  white-space: normal;
+}
+
+.agy-widget-board .widget-small .w-quota-none {
+  text-wrap: balance;
+}
+
+.agy-widget-board .widget-small .w-model .model-name {
+  font-size: 11px;
+}
+
+.agy-widget-board .w-quota-client[data-client="antigravity"] {
+  --client-color: var(--model-c);
+}
+
+.agy-widget-board .w-quota-client :is(.w-quota-plan, .w-attribution, .w-quota-row b, .w-quota-signed-in) {
+  color: var(--muted);
+}
+
+.w-quota-status {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text);
+  font-size: 10px;
+}
+
+.w-quota-status small {
+  color: var(--muted);
+  font-size: 9px;
+}
+
 .terminal b {
   color: var(--good);
   font-weight: 600;
@@ -3182,7 +3274,8 @@ button.notice:hover {
 /* 官方重置次数与本地观察到的重置：两行同构但各带标题，
    刻意不合并成一个 stat-grid——合并就等于暗示它们是同一类事实。 */
 .quota-allowance,
-.quota-observed {
+.quota-observed,
+.quota-credits-summary {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: baseline;
@@ -3194,12 +3287,14 @@ button.notice:hover {
 }
 
 .quota-allowance span,
-.quota-observed span {
+.quota-observed span,
+.quota-credits-summary span {
   color: var(--muted);
 }
 
 .quota-allowance b,
-.quota-observed b {
+.quota-observed b,
+.quota-credits-summary b {
   font-weight: 560;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -3657,11 +3752,7 @@ button.notice:hover {
   white-space: nowrap;
 }
 
-/* 额度小组件：small 只显示配置中选定的一端；medium / large 按端分块、上下排列。
-   没有窗口的端不生成 block，避免用“不可用”占掉另一端真正数据的空间。 */
-/* large：上下等分，每一半里的内容各自垂直居中。等分而不是按窗口数分配，
-   是因为两端的相对重要性不随各自窗口的多少变化——按内容分会让窗口多的那端
-   看起来更重要。 */
+/* Large 的双块默认等分并各自垂直居中。需要让渡时，求解器提供两块的实际高度。 */
 .w-quota-split {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -3987,9 +4078,16 @@ button.notice:hover {
 }
 
 .w-quota-client.w-fit-group > header .w-quota-plan,
-.w-quota-client.w-fit-group > header .w-attribution {
+.w-quota-client.w-fit-group > header .w-attribution,
+.w-quota-client.w-fit-group > header .w-quota-overflow {
   font-size: var(--q-note);
   line-height: var(--q-title-line);
+}
+
+.w-quota-client > header .w-quota-overflow {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--muted);
 }
 
 .w-quota-client.w-fit-group .w-quota-signed-in {

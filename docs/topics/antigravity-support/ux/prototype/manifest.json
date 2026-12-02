@@ -1,0 +1,3422 @@
+{
+  "schema_version": 1,
+  "fixture": "antigravity-support",
+  "sources": {
+    "prototype/README.md": "ab79a0b12e8df8999e98bdd52eaee56a2c485116e5f38046df0d85ed2240aad1",
+    "prototype/index.html": "a6201105351c1e3148a070cde1b2e4dc315a3a5cd71a06eedb66d3d9a4aa12aa",
+    "prototype/package-lock.json": "56f872c28922069fb98f32bb1b077bdf0280e594ee7f77e80489853569ae5881",
+    "prototype/package.json": "88fc64af21af04a8455520f98cdb8a6efedb56336eada4dbfeadaf12e051d7dd",
+    "prototype/public/agentdeck-ad.png": "2ca8d907a414f296bf09dd0f4a27c72f424016243efe04bb142a0120b6b6e6f1",
+    "prototype/public/agentdeck-robot.png": "fe48b51ebe825dca1affe845b7a50f89304f8f9fd0f86f5897dfb5d131618972",
+    "prototype/src/AntigravityCli.jsx": "15582a8e25c2c0fa90dafd773cc2bb374e23bc7519c24932e00171a1fd468520",
+    "prototype/src/App.jsx": "ef285aeaeeddd7d194371350e1bb31c10520c60e40dec51bcc7ee621ce566adb",
+    "prototype/src/Attribution.jsx": "0252d35f9b7c8d43f9e713e28093cff6fbcef02f4821f1d987798a8edbd01c6b",
+    "prototype/src/AuxiliaryCli.jsx": "673f5f7e8a8d38a5923b7885c9b3fb13e92e77ecb9d9961de730c1ac0c150e82",
+    "prototype/src/AuxiliarySessions.jsx": "05df3fedbbe6912f83fd5be3bcea98b575d51e75bb1e6ce85cf9abded3f7c35a",
+    "prototype/src/AuxiliarySettings.jsx": "a3e8e426b45d6531f7ebee9fa424342a464261b32de2e9883a54deee7bfe56f8",
+    "prototype/src/Breakdown.jsx": "6f3c6ab4521240088d05c766e03f02e662aa510855f8a3de26ad6092425c989c",
+    "prototype/src/Cases.jsx": "6624f2a752d8919cbcbe9a9dffc7230cbacb16dc5f5baa7d91e152f27fa9e7e9",
+    "prototype/src/Cli.jsx": "12e9bba1417fbc8469cfcc9eb3a55e57a05fa79bd3562c866a00cad2b8a38260",
+    "prototype/src/ClientGlyph.jsx": "59456d6f0082e9bb5bf9a60f80c14a4c85fb0f1b54dd00b943edb5fb517fe566",
+    "prototype/src/Hint.jsx": "8d546a170bcfb0e244d5380b030752615adb19ad83ed6fa61b6a72dae048e47b",
+    "prototype/src/ModelLabel.jsx": "1fbee440347b308d5609aa6d2d7c0d118a5e927d1b0d8dff58c4370559d667c9",
+    "prototype/src/Popover.jsx": "1c899f0f00532e74291376d23fff3fa05db188f9258ab85e6f2cf578df76dbcc",
+    "prototype/src/PricingSpecimens.jsx": "c0a2096af7646fb7a1cdd81762360c04933ad0aed36f70a27df5cd9cb3c9a3fb",
+    "prototype/src/ScanProgress.jsx": "f401793fbab4d289004e498dacb6d607090e919e15a400a3d1146e6aacbce343",
+    "prototype/src/ServingSnapshot.jsx": "2879230cad0e099082bc55eb3480ca60b80e1a07560df235cbf04f8138391b2d",
+    "prototype/src/Settings.jsx": "a61c1a4e90eabbb4f06ef3f7389ad2ff01839044013a5b2d0b750a7a45e2f434",
+    "prototype/src/Stage.jsx": "e3dac8e6c383c7c3cac28bf0901cd5b1b443d83f208d6f0656d5adff858119e0",
+    "prototype/src/States.jsx": "a7e7e0e087eb0057f001f79b3913a6cc520dadde4710abedba8313e5c78ad91a",
+    "prototype/src/TelemetrySettings.jsx": "e8114535fccef1a58b6bef7bbca7367a804839024582a7707d489aa2d282f051",
+    "prototype/src/Widgets.jsx": "e3cd34239df4e3ecb6e56e4b1ea29729a3f0cc5377c4a86d3ad0476db402ea6f",
+    "prototype/src/antigravity.js": "4f9db05486f52b0b664b2f80f3fc0f86a1f80da37011e20c931c1a6257d02cf5",
+    "prototype/src/antigravity.test.js": "4316b2cd0368d40195abc67ce345cb92423b79486d7dc1432b91cc2133811dab",
+    "prototype/src/antigravityCli.js": "19a5096787d507ca582bb172155717f4333e445d3bc3db0c5b7154fe44935925",
+    "prototype/src/auxiliaryCli.js": "e89c8b51d5f154ece73781faba82a33caeb303db7fdacbd37ce3a87567538cb9",
+    "prototype/src/auxiliaryMenuTime.js": "88a37298f505dc01d1edc1d8e113b0c5c6627cc2bbd47a764e28de84629301de",
+    "prototype/src/auxiliarySessions.css": "3c4a355fadfe9c1ec9d01cd27bbcf86dc34b661c2fb56fc6225f283b3819f98b",
+    "prototype/src/auxiliarySettings.css": "f94ca39513985bd3cdb636ed4cf25b533f5937ca81d0989a064ec76d40591797",
+    "prototype/src/auxiliarySettingsModel.js": "007cee7a669616916577b648f091f945e8d07c0cfae727566e34123f4e397dca",
+    "prototype/src/auxiliaryWidget.js": "8bb4c493180c5e3431e6d3370eff25c6e9bb8c97d632f80d6c6915b5d6d0d30a",
+    "prototype/src/breakdown.css": "a098b4b57fff9ed25875da76eaed359cae55a0b63c95babc213b86d20710a03e",
+    "prototype/src/breakdownCases.js": "74cfaecfa8e56b9d3b84767623049a3dff05ae227d40ce989369b1c3e0c2c834",
+    "prototype/src/breakdownCases.test.js": "a4cc8c480258ada7de3ab7c78853dcc08f879134c3a275ddeea2242739890ec3",
+    "prototype/src/cases.css": "2162c3d29c5282966516a11ca474a392736f229b77faa5da0238717da3ef7e62",
+    "prototype/src/contract.js": "7e439847c9e99c9009db1964c82ea9da6a132a399ffc7cdab14f0180a45f579f",
+    "prototype/src/data.js": "9399db2ee5901f2dd594c1cdeadd06111e9d316debde223565a19b4f19d0f69a",
+    "prototype/src/health-recovery-probe.js": "9ea2420c19eb4b107061438001e49a7fbef5699119c1c98e8cc9e6857a4416fe",
+    "prototype/src/healthRecovery.js": "3600b8b05a6661a1ffc37a65da8641b07e5c217613704e024c8c5c0dbee1c779",
+    "prototype/src/i18n.js": "dc6573d0462f8fd24affb244023b6a99883d5cf9c2d6985487fe126c2322bf83",
+    "prototype/src/i18n.test.js": "df1a9deb334d55bfb98205e61208784c59c869f6530a3df8e6e07a9712322361",
+    "prototype/src/launchservices.js": "b7fb407bbc6aed7a32ea9a68c154adabc16b885d319f4597e35cc4256dc6b4c4",
+    "prototype/src/main.jsx": "2afef36eee70885d4570d97d39e8c5084932183e9427d9fad59b62520680bbac",
+    "prototype/src/measure.js": "b40066cc735592abacf483b35dc2eb6b9831e5407d1d5c860d40bb4bfc8daa27",
+    "prototype/src/menubarCases.js": "234419a1d664ef8ebf891f428ef368276022d3aa0e883380adb10e479968c4f7",
+    "prototype/src/money.js": "12b502fe58e68dad9469dfa7f806efa6d6af20d5794bad98aa2ddef762088182",
+    "prototype/src/money.test.js": "a1b4d34b29dc06d9d28c69eb8cb55eaa8ba5957e801365dee1af79e204d5f0db",
+    "prototype/src/ownership.js": "da7218cf0a4577a98bc01250f17e37f89bd14d6b8ad7064df83e2d2e3dffe8d3",
+    "prototype/src/pricingSpecimens.css": "0299f2c75a7d44d1b0f4f5ecb9d6024dde98312347a8d67f84cf71119bc87aaf",
+    "prototype/src/probe.js": "b317fcb54568a6f5c542e400b082597442188d69de064376fafde2b24527b40b",
+    "prototype/src/quotaCli.js": "aff2f9b0bd5e0666e3124546044d8bbf44c02267424bdaba8ede587b3821ea83",
+    "prototype/src/quotaCli.test.js": "aabe339d4e5758e405a54723a858a96e4b8a2d8878d188e6425553f08530bdbb",
+    "prototype/src/quotaLayout.js": "5637d5a6f53ca9ff9f239c6d0e3a3f7c59515b4cb072bafdfb2ff46b154191e3",
+    "prototype/src/quotaLayout.test.js": "577b1d4fb932dd18d85b587880538540ec12bfe175b1bfaf526b2f13b4657dc1",
+    "prototype/src/quotaPercent.js": "14f2f765fb778b434c66233a650f6042ae82d8992fc5a2eac495955459d05792",
+    "prototype/src/quotaPlan.js": "ed1fd13f17154ebb74c2b990d304bc757a9ce068c69557bea03dbb2352f7411b",
+    "prototype/src/quotaPlan.test.js": "3b4fef5bb9308de81becdf952797cbb49053a4e3eeafd5a030099094350584b7",
+    "prototype/src/quotaRows.js": "fe5b3bc1ae38a965b3a4da1e3f2359f387fcc5535e649d82e932868672f01a84",
+    "prototype/src/scan-probe.js": "ddcdbaecd4d779525a96e3aa740141fd36651c4d2b45f7d90f1eb9c981ba8b01",
+    "prototype/src/sessionCases.js": "9409246fe563ce8e77012c60218ab685a6015f2134f287cf252e30abb4ee711e",
+    "prototype/src/sessionProjects.js": "95f65fffe5e1712f719ed899aee999056bc5a6a2e3631a21bdec952dcbffd83a",
+    "prototype/src/sessionProjects.test.js": "0e9706915deb5baf66b9b626784dd6b8fca6b743e29eafc6ce93366c959bdb96",
+    "prototype/src/settingsTabs.css": "2795f620ff64a55dbedc1f38b648ac8e31b55ec4df915860c15efe650ee35657",
+    "prototype/src/span.js": "75a965a6da8b3730a0265acb028e7e86d4ffab0697881a417364bb7e984fd5f1",
+    "prototype/src/span.test.js": "c258fba9054d6985ee9aa6fc3333c6b559b196c2c23ead4adb145eb872d1d451",
+    "prototype/src/styles.css": "0b414801e6122697d93ae58d40e63b7bc3b1b528c0c42429216f25a75e9b78ea",
+    "prototype/src/widget-contrast-probe.js": "38567df0a79cce8140fb70011e5c6860c137c52c0f5e35cda7eff8a22cb395a7",
+    "prototype/tools/antigravity-specimens.mjs": "17986bd2b5d67826849d4c0c0c374c6fa7691f8e9363e8324f8e163f39539649",
+    "prototype/tools/build-single-file.mjs": "4cc9fd71c5549c16560be9cfa50d8282947b9fbc287d652f35d93f64454c1973",
+    "prototype/tools/check-auxiliary-cli-final.mjs": "fe98c22a9354713763102285823f8a98d1235279978972dfd27371ac46a99b83",
+    "prototype/tools/check-auxiliary-menu-time.mjs": "07456c929be96a8ba68ca077f912a5d94730c57c50c0eb08bbc316a54d1d96f3",
+    "prototype/tools/check-auxiliary-menubar.js": "798c3bee908165c5012a8586966a1409fe35f0a109ae3da0f2f276eb5a208b18",
+    "prototype/tools/check-auxiliary-settings-final.mjs": "2da3fce03619106b640cfa3b71460acb22fceee8f8ab354025473da42879e778",
+    "prototype/tools/check-auxiliary-settings.js": "b162147b43ca85f44030b38c6a248c70a27070e6c49305a54f3396e41e3fa51c",
+    "prototype/tools/check-auxiliary-widget-final.mjs": "4ab35946a7531e590d3472348d48f1373f7a7d7b94bfb4a4faca1fedd0f20b8f",
+    "prototype/tools/check-auxiliary-widget.js": "bdce4777a4ce7b7a6362426dbf2147a42611ce86d32e116936f1f5548f039a62",
+    "prototype/tools/check-settings-pane-lifecycle.js": "835c8258e7b799781fe0beddcaf62f62ce81e1666b52e91fb2ba4f31523b9438",
+    "prototype/tools/installed-state-ownership-check.mjs": "d29fb06b9dd0f00e86067901fea7e30c6fbba415fde3b1e5cda89fc67175866e",
+    "prototype/tools/menubar-specimens.mjs": "7842301f4fb8c1ef9a3bc177f4b9ff0f6b8fb1a964ca36d61cac515eca0e72c5",
+    "prototype/tools/paletted-png.mjs": "69502234aac40aed958855f8bb2979e8d9c7d8dd7c70c6089ed8a4d993c8ed11",
+    "prototype/tools/scan-performance-db-bootstrap.mjs": "4fabc6cce6e044bca4652fd5918c57b4a3a2f7b44f590e00e582b8cd412ba830",
+    "prototype/tools/scan-performance-feasibility.mjs": "229dc3a4d75a0d16b3a099f127404d1e4b2b5082aa9ec15feb74dfaa86e97511",
+    "prototype/tools/scan-performance-firstload-patch.py": "8c80d036fc601f32cc3fea261cf5fb7b4f92d2eaa15f457e97b143422b35b0ae",
+    "prototype/tools/scan-performance-firstload.mjs": "9d044e83b542dedf30fa3e18447e2545f5b2f3a3f59a34e123f8709ac1754884",
+    "prototype/tools/scan-performance-history-today.mjs": "07a5d43c82287e1cf24324b300f54ce778beb779c34a05f2c30a3232ff2e5da8",
+    "prototype/tools/scan-performance-native-ab.py": "47696f48731db062ad1bec91222fb3393b295414de909d6b2c093abf608a9a35",
+    "prototype/tools/scan-performance-native-input.mjs": "c7429daf707adb7d9c1e1d4be86d3a7b99bc10beaf9eda7b6e1e15a1f5b7aeef",
+    "prototype/tools/scan-performance-otel-linkage.mjs": "3ffb8dd3fd08c3fce903d5aebccc10e9c219ef3292fec7c76a2e5a085ce77d49",
+    "prototype/tools/scan-performance-repair-check.mjs": "1c58cfd0b518a518a32ee08a7b1e2ef3ba41f7259f77e428772d06b52bc9acf9"
+  },
+  "cases": [
+    {
+      "id": "menubar-usage-zh-light-420",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "usage",
+        "client": "antigravity",
+        "lang": "zh",
+        "theme": "light",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-sessions-zh-light-420",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "sessions",
+        "client": "antigravity",
+        "lang": "zh",
+        "theme": "light",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-confirmed-zh-light-420",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "quota",
+        "client": "antigravity",
+        "lang": "zh",
+        "theme": "light",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": "menubar-confirmed-zh-light-420.png"
+    },
+    {
+      "id": "menubar-unconfirmed-zh-light-420",
+      "target": "menubar",
+      "query": {
+        "agy": "unconfirmed",
+        "tab": "quota",
+        "lang": "zh",
+        "theme": "light",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-usage-zh-light-280",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "usage",
+        "client": "antigravity",
+        "lang": "zh",
+        "theme": "light",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-sessions-zh-light-280",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "sessions",
+        "client": "antigravity",
+        "lang": "zh",
+        "theme": "light",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-sessions-zh-light-280.png"
+    },
+    {
+      "id": "menubar-confirmed-zh-light-280",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "quota",
+        "client": "antigravity",
+        "lang": "zh",
+        "theme": "light",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-confirmed-zh-light-280.png"
+    },
+    {
+      "id": "menubar-unconfirmed-zh-light-280",
+      "target": "menubar",
+      "query": {
+        "agy": "unconfirmed",
+        "tab": "quota",
+        "lang": "zh",
+        "theme": "light",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-reading_off-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "reading_off",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": "settings-reading_off-zh-light.png"
+    },
+    {
+      "id": "settings-confirmed-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "confirmed",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-no_existing_statusline-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "no_existing_statusline",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-managed-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "managed",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-write_refused-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "write_refused",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-restore_incomplete-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "restore_incomplete",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": "settings-restore_incomplete-zh-light.png"
+    },
+    {
+      "id": "settings-owner_mismatch-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "owner_mismatch",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-config_changed-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "config_changed",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "disableStatusline": true,
+      "file": null
+    },
+    {
+      "id": "settings-disable_write_refused-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "disable_write_refused",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "disableStatusline": true,
+      "file": null
+    },
+    {
+      "id": "settings-safe_disable-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "safe_disable",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-non_subscription-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "non_subscription",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-route_conflict-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "route_conflict",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-route_unknown-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "route_unknown",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-confirmed-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "widgetClient": "codex",
+        "widgetSecondClient": "antigravity",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": "widget-confirmed-zh-light.png"
+    },
+    {
+      "id": "widget-unconfirmed-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "unconfirmed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-never_probed-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "never_probed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-context_changed-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "context_changed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": "widget-context_changed-zh-light.png"
+    },
+    {
+      "id": "widget-non_subscription-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "non_subscription",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-non_subscription_discarded-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "non_subscription_discarded",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-signed_out-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "signed_out",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-identity_key_reset-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "identity_key_reset",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-identity_expired-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "identity_expired",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-route_conflict-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "route_conflict",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-reading_off-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "reading_off",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-unknown_percent-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "unknown_percent",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": "widget-unknown_percent-zh-light.png"
+    },
+    {
+      "id": "widget-overflow_windows-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "overflow_windows",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "claude",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-reset_due-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "reset_due",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "none",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": "widget-reset_due-zh-light.png"
+    },
+    {
+      "id": "widget-usage-zh-light",
+      "target": "magnitude",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-usage-legacy-zh-light",
+      "target": "magnitude",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-composition-zh-light",
+      "target": "composition",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-composition-legacy-zh-light",
+      "target": "composition",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-trust-zh-light",
+      "target": "trust",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-trust-legacy-zh-light",
+      "target": "trust",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-rhythm-zh-light",
+      "target": "rhythm",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-rhythm-legacy-zh-light",
+      "target": "rhythm",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-usage-zh-dark-420",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "usage",
+        "client": "antigravity",
+        "lang": "zh",
+        "theme": "dark",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-sessions-zh-dark-420",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "sessions",
+        "client": "antigravity",
+        "lang": "zh",
+        "theme": "dark",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-confirmed-zh-dark-420",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "quota",
+        "client": "antigravity",
+        "lang": "zh",
+        "theme": "dark",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": "menubar-confirmed-zh-dark-420.png"
+    },
+    {
+      "id": "menubar-unconfirmed-zh-dark-420",
+      "target": "menubar",
+      "query": {
+        "agy": "unconfirmed",
+        "tab": "quota",
+        "lang": "zh",
+        "theme": "dark",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-usage-zh-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "usage",
+        "client": "antigravity",
+        "lang": "zh",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-sessions-zh-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "sessions",
+        "client": "antigravity",
+        "lang": "zh",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-confirmed-zh-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "quota",
+        "client": "antigravity",
+        "lang": "zh",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-confirmed-zh-dark-280.png"
+    },
+    {
+      "id": "menubar-unconfirmed-zh-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "unconfirmed",
+        "tab": "quota",
+        "lang": "zh",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-reading_off-zh-dark",
+      "target": "settings",
+      "query": {
+        "agy": "reading_off",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-confirmed-zh-dark",
+      "target": "settings",
+      "query": {
+        "agy": "confirmed",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-no_existing_statusline-zh-dark",
+      "target": "settings",
+      "query": {
+        "agy": "no_existing_statusline",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-managed-zh-dark",
+      "target": "settings",
+      "query": {
+        "agy": "managed",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-write_refused-zh-dark",
+      "target": "settings",
+      "query": {
+        "agy": "write_refused",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-restore_incomplete-zh-dark",
+      "target": "settings",
+      "query": {
+        "agy": "restore_incomplete",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-owner_mismatch-zh-dark",
+      "target": "settings",
+      "query": {
+        "agy": "owner_mismatch",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-config_changed-zh-dark",
+      "target": "settings",
+      "query": {
+        "agy": "config_changed",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "disableStatusline": true,
+      "file": null
+    },
+    {
+      "id": "settings-disable_write_refused-zh-dark",
+      "target": "settings",
+      "query": {
+        "agy": "disable_write_refused",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "disableStatusline": true,
+      "file": null
+    },
+    {
+      "id": "settings-safe_disable-zh-dark",
+      "target": "settings",
+      "query": {
+        "agy": "safe_disable",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-non_subscription-zh-dark",
+      "target": "settings",
+      "query": {
+        "agy": "non_subscription",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-route_conflict-zh-dark",
+      "target": "settings",
+      "query": {
+        "agy": "route_conflict",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-route_unknown-zh-dark",
+      "target": "settings",
+      "query": {
+        "agy": "route_unknown",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-confirmed-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "widgetClient": "codex",
+        "widgetSecondClient": "antigravity",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-unconfirmed-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "unconfirmed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-never_probed-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "never_probed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-context_changed-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "context_changed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-non_subscription-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "non_subscription",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-non_subscription_discarded-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "non_subscription_discarded",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-signed_out-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "signed_out",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-identity_key_reset-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "identity_key_reset",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-identity_expired-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "identity_expired",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-route_conflict-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "route_conflict",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-reading_off-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "reading_off",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-unknown_percent-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "unknown_percent",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-overflow_windows-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "overflow_windows",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "claude",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-reset_due-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "reset_due",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "none",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-usage-zh-dark",
+      "target": "magnitude",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-usage-legacy-zh-dark",
+      "target": "magnitude",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-composition-zh-dark",
+      "target": "composition",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-composition-legacy-zh-dark",
+      "target": "composition",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-trust-zh-dark",
+      "target": "trust",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-trust-legacy-zh-dark",
+      "target": "trust",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-rhythm-zh-dark",
+      "target": "rhythm",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-rhythm-legacy-zh-dark",
+      "target": "rhythm",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-usage-en-light-420",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "usage",
+        "client": "antigravity",
+        "lang": "en",
+        "theme": "light",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-sessions-en-light-420",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "sessions",
+        "client": "antigravity",
+        "lang": "en",
+        "theme": "light",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-confirmed-en-light-420",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "quota",
+        "client": "antigravity",
+        "lang": "en",
+        "theme": "light",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": "menubar-confirmed-en-light-420.png"
+    },
+    {
+      "id": "menubar-unconfirmed-en-light-420",
+      "target": "menubar",
+      "query": {
+        "agy": "unconfirmed",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "light",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-usage-en-light-280",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "usage",
+        "client": "antigravity",
+        "lang": "en",
+        "theme": "light",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-sessions-en-light-280",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "sessions",
+        "client": "antigravity",
+        "lang": "en",
+        "theme": "light",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-confirmed-en-light-280",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "quota",
+        "client": "antigravity",
+        "lang": "en",
+        "theme": "light",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-confirmed-en-light-280.png"
+    },
+    {
+      "id": "menubar-unconfirmed-en-light-280",
+      "target": "menubar",
+      "query": {
+        "agy": "unconfirmed",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "light",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-reading_off-en-light",
+      "target": "settings",
+      "query": {
+        "agy": "reading_off",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-confirmed-en-light",
+      "target": "settings",
+      "query": {
+        "agy": "confirmed",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-no_existing_statusline-en-light",
+      "target": "settings",
+      "query": {
+        "agy": "no_existing_statusline",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-managed-en-light",
+      "target": "settings",
+      "query": {
+        "agy": "managed",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-write_refused-en-light",
+      "target": "settings",
+      "query": {
+        "agy": "write_refused",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-restore_incomplete-en-light",
+      "target": "settings",
+      "query": {
+        "agy": "restore_incomplete",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-owner_mismatch-en-light",
+      "target": "settings",
+      "query": {
+        "agy": "owner_mismatch",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-config_changed-en-light",
+      "target": "settings",
+      "query": {
+        "agy": "config_changed",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "disableStatusline": true,
+      "file": null
+    },
+    {
+      "id": "settings-disable_write_refused-en-light",
+      "target": "settings",
+      "query": {
+        "agy": "disable_write_refused",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "disableStatusline": true,
+      "file": null
+    },
+    {
+      "id": "settings-safe_disable-en-light",
+      "target": "settings",
+      "query": {
+        "agy": "safe_disable",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-non_subscription-en-light",
+      "target": "settings",
+      "query": {
+        "agy": "non_subscription",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-route_conflict-en-light",
+      "target": "settings",
+      "query": {
+        "agy": "route_conflict",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-route_unknown-en-light",
+      "target": "settings",
+      "query": {
+        "agy": "route_unknown",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-confirmed-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "widgetClient": "codex",
+        "widgetSecondClient": "antigravity",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-unconfirmed-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "unconfirmed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-never_probed-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "never_probed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-context_changed-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "context_changed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-non_subscription-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "non_subscription",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-non_subscription_discarded-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "non_subscription_discarded",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-signed_out-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "signed_out",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-identity_key_reset-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "identity_key_reset",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-identity_expired-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "identity_expired",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-route_conflict-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "route_conflict",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-reading_off-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "reading_off",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-unknown_percent-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "unknown_percent",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-overflow_windows-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "overflow_windows",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "claude",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-reset_due-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "reset_due",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "none",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-usage-en-light",
+      "target": "magnitude",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-usage-legacy-en-light",
+      "target": "magnitude",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-composition-en-light",
+      "target": "composition",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-composition-legacy-en-light",
+      "target": "composition",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-trust-en-light",
+      "target": "trust",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-trust-legacy-en-light",
+      "target": "trust",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-rhythm-en-light",
+      "target": "rhythm",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-rhythm-legacy-en-light",
+      "target": "rhythm",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-usage-en-dark-420",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "usage",
+        "client": "antigravity",
+        "lang": "en",
+        "theme": "dark",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-sessions-en-dark-420",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "sessions",
+        "client": "antigravity",
+        "lang": "en",
+        "theme": "dark",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-confirmed-en-dark-420",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "quota",
+        "client": "antigravity",
+        "lang": "en",
+        "theme": "dark",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": "menubar-confirmed-en-dark-420.png"
+    },
+    {
+      "id": "menubar-unconfirmed-en-dark-420",
+      "target": "menubar",
+      "query": {
+        "agy": "unconfirmed",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "dark",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-usage-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "usage",
+        "client": "antigravity",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-usage-en-dark-280.png"
+    },
+    {
+      "id": "menubar-sessions-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "sessions",
+        "client": "antigravity",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-confirmed-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "confirmed",
+        "tab": "quota",
+        "client": "antigravity",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-confirmed-en-dark-280.png"
+    },
+    {
+      "id": "menubar-unconfirmed-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "unconfirmed",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-unconfirmed-en-dark-280.png"
+    },
+    {
+      "id": "settings-reading_off-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "reading_off",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-confirmed-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "confirmed",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "settings-confirmed-en-dark.png"
+    },
+    {
+      "id": "settings-no_existing_statusline-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "no_existing_statusline",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "settings-no_existing_statusline-en-dark.png"
+    },
+    {
+      "id": "settings-managed-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "managed",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "settings-managed-en-dark.png"
+    },
+    {
+      "id": "settings-write_refused-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "write_refused",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "settings-write_refused-en-dark.png"
+    },
+    {
+      "id": "settings-restore_incomplete-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "restore_incomplete",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-owner_mismatch-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "owner_mismatch",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "settings-owner_mismatch-en-dark.png"
+    },
+    {
+      "id": "settings-config_changed-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "config_changed",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "disableStatusline": true,
+      "file": "settings-config_changed-en-dark.png"
+    },
+    {
+      "id": "settings-disable_write_refused-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "disable_write_refused",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "disableStatusline": true,
+      "file": "settings-disable_write_refused-en-dark.png"
+    },
+    {
+      "id": "settings-safe_disable-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "safe_disable",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "settings-safe_disable-en-dark.png"
+    },
+    {
+      "id": "settings-non_subscription-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "non_subscription",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-route_conflict-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "route_conflict",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-route_unknown-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "route_unknown",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "settings-route_unknown-en-dark.png"
+    },
+    {
+      "id": "widget-confirmed-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "widgetClient": "codex",
+        "widgetSecondClient": "antigravity",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-unconfirmed-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "unconfirmed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-unconfirmed-en-dark.png"
+    },
+    {
+      "id": "widget-never_probed-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "never_probed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-never_probed-en-dark.png"
+    },
+    {
+      "id": "widget-context_changed-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "context_changed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-non_subscription-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "non_subscription",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-non_subscription-en-dark.png"
+    },
+    {
+      "id": "widget-non_subscription_discarded-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "non_subscription_discarded",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-non_subscription_discarded-en-dark.png"
+    },
+    {
+      "id": "widget-signed_out-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "signed_out",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-identity_key_reset-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "identity_key_reset",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-identity_expired-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "identity_expired",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-route_conflict-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "route_conflict",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-reading_off-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "reading_off",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-reading_off-en-dark.png"
+    },
+    {
+      "id": "widget-unknown_percent-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "unknown_percent",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "codex",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-unknown_percent-en-dark.png"
+    },
+    {
+      "id": "widget-overflow_windows-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "overflow_windows",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "claude",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-overflow_windows-en-dark.png"
+    },
+    {
+      "id": "widget-reset_due-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "reset_due",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "none",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-reset_due-en-dark.png"
+    },
+    {
+      "id": "widget-usage-en-dark",
+      "target": "magnitude",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-usage-en-dark.png"
+    },
+    {
+      "id": "widget-usage-legacy-en-dark",
+      "target": "magnitude",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-usage-legacy-en-dark.png"
+    },
+    {
+      "id": "widget-composition-en-dark",
+      "target": "composition",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-composition-en-dark.png"
+    },
+    {
+      "id": "widget-composition-legacy-en-dark",
+      "target": "composition",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-trust-en-dark",
+      "target": "trust",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-trust-en-dark.png"
+    },
+    {
+      "id": "widget-trust-legacy-en-dark",
+      "target": "trust",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-rhythm-en-dark",
+      "target": "rhythm",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-rhythm-en-dark.png"
+    },
+    {
+      "id": "widget-rhythm-legacy-en-dark",
+      "target": "rhythm",
+      "query": {
+        "agy": "legacy_usage",
+        "surface": "widgets",
+        "agyUsage": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-never_probed-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "never_probed",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-never_probed-en-dark-280.png"
+    },
+    {
+      "id": "menubar-signed_out-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "signed_out",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-signed_out-en-dark-280.png"
+    },
+    {
+      "id": "menubar-non_subscription-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "non_subscription",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-non_subscription-en-dark-280.png"
+    },
+    {
+      "id": "menubar-non_subscription_discarded-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "non_subscription_discarded",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-non_subscription_discarded-en-dark-280.png"
+    },
+    {
+      "id": "menubar-route_conflict-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "route_conflict",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-route_conflict-en-dark-280.png"
+    },
+    {
+      "id": "menubar-route_unknown-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "route_unknown",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-route_unknown-en-dark-280.png"
+    },
+    {
+      "id": "menubar-context_changed-zh-light-420",
+      "target": "menubar",
+      "query": {
+        "agy": "context_changed",
+        "tab": "quota",
+        "lang": "zh",
+        "theme": "light",
+        "width": "420"
+      },
+      "contrast": true,
+      "file": "menubar-context_changed-zh-light-420.png"
+    },
+    {
+      "id": "menubar-identity_key_reset-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "identity_key_reset",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-identity_key_reset-en-dark-280.png"
+    },
+    {
+      "id": "menubar-retained-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "retained",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-retained-en-dark-280.png"
+    },
+    {
+      "id": "menubar-credits-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "credits",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-credits-en-dark-280.png"
+    },
+    {
+      "id": "menubar-parse_failed-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "parse_failed",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-parse_failed-en-dark-280.png"
+    },
+    {
+      "id": "menubar-unknown_percent-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "unknown_percent",
+        "tab": "quota",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-unknown_percent-en-dark-280.png"
+    },
+    {
+      "id": "menubar-unknown_percent-zh-light-280",
+      "target": "menubar",
+      "query": {
+        "agy": "unknown_percent",
+        "tab": "quota",
+        "lang": "zh",
+        "theme": "light",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-unknown_percent-zh-light-280.png"
+    },
+    {
+      "id": "menubar-credits-zh-light-280",
+      "target": "menubar",
+      "query": {
+        "agy": "credits",
+        "tab": "quota",
+        "lang": "zh",
+        "theme": "light",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": "menubar-credits-zh-light-280.png"
+    },
+    {
+      "id": "menubar-manual-usage-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "never_probed",
+        "tab": "usage",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-manual-breakdown-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "never_probed",
+        "tab": "breakdown",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-manual-attribution-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "never_probed",
+        "tab": "attribution",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "menubar-manual-sessions-en-dark-280",
+      "target": "menubar",
+      "query": {
+        "agy": "never_probed",
+        "tab": "sessions",
+        "lang": "en",
+        "theme": "dark",
+        "width": "280"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "settings-sessions-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "confirmed",
+        "settings": "1",
+        "settingsPane": "sessions",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "openSheet": true,
+      "file": "settings-sessions-en-dark.png"
+    },
+    {
+      "id": "settings-sessions-zh-light",
+      "target": "settings",
+      "query": {
+        "agy": "confirmed",
+        "settings": "1",
+        "settingsPane": "sessions",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "openSheet": true,
+      "file": "settings-sessions-zh-light.png"
+    },
+    {
+      "id": "settings-safe_disable-after-en-dark",
+      "target": "settings",
+      "query": {
+        "agy": "safe_disable",
+        "settings": "1",
+        "settingsPane": "quota",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "disableStatusline": true,
+      "file": "settings-safe_disable-after-en-dark.png"
+    },
+    {
+      "id": "widget-default-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": "widget-default-en-light.png"
+    },
+    {
+      "id": "widget-solo-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "none",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": "widget-solo-en-light.png"
+    },
+    {
+      "id": "widget-duplicate-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "antigravity",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-duplicate-en-dark.png"
+    },
+    {
+      "id": "widget-dual-zh-dark",
+      "target": "widget",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "widgetClient": "claude",
+        "widgetSecondClient": "antigravity",
+        "lang": "zh",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": "widget-dual-zh-dark.png"
+    },
+    {
+      "id": "widget-none-readable-en-dark",
+      "target": "widget",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "claude",
+        "agySelected": "",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-not-selected-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "widgetClient": "antigravity",
+        "widgetSecondClient": "claude",
+        "agySelected": "claude",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": "widget-not-selected-en-light.png"
+    },
+    {
+      "id": "widget-second-not-selected-zh-light",
+      "target": "widget",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "widgetClient": "claude",
+        "widgetSecondClient": "antigravity",
+        "agySelected": "claude",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "widget-single-codex-en-light",
+      "target": "widget",
+      "query": {
+        "agy": "confirmed",
+        "surface": "widgets",
+        "widgetClient": "codex",
+        "widgetSecondClient": "none",
+        "lang": "en",
+        "theme": "light"
+      },
+      "contrast": true,
+      "file": null
+    },
+    {
+      "id": "cli-quota-confirmed-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "quota-confirmed",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-quota-manual-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "quota-manual",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-quota-never-probed-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "quota-never-probed",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-quota-signed-out-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "quota-signed-out",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-quota-signed-out-discarded-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "quota-signed-out-discarded",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-quota-api-key-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "quota-api-key",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-quota-api-key-discarded-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "quota-api-key-discarded",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-quota-route-conflict-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "quota-route-conflict",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-quota-route-unknown-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "quota-route-unknown",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-quota-unknown-percent-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "quota-unknown-percent",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": "cli-quota-unknown-percent-en-dark.png"
+    },
+    {
+      "id": "cli-quota-credits-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "quota-credits",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": "cli-quota-credits-en-dark.png"
+    },
+    {
+      "id": "cli-manual-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "manual",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-manual-signed-out-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "manual-signed-out",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-manual-conflict-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "manual-conflict",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-statusline-enable-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "statusline-enable",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-statusline-disable-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "statusline-disable",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-capture-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "capture",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-doctor-owner-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "doctor-owner",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-doctor-owner-codex-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "doctor-owner-codex",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-doctor-owner-claude-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "doctor-owner-claude",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-doctor-owner-claude-hook-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "doctor-owner-claude-hook",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-doctor-owner-mixed-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "doctor-owner-mixed",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-pending-start-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "pending-start",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": "cli-pending-start-en-dark.png"
+    },
+    {
+      "id": "cli-active-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "active",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-pending-finish-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "pending-finish",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": "cli-pending-finish-en-dark.png"
+    },
+    {
+      "id": "cli-complete-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "complete",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": "cli-complete-en-dark.png"
+    },
+    {
+      "id": "cli-missing-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "missing",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-cancel-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "cancel",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-unsettled-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "unsettled",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-measurement-conflict-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "measurement-conflict",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": "cli-measurement-conflict-en-dark.png"
+    },
+    {
+      "id": "cli-measurement-missing-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "measurement-missing",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-account-changed-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "account-changed",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-sample-reading-off-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "sample-reading-off",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-sample-not-selected-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "sample-not-selected",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-sample-route-gate-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "sample-route-gate",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-tokens-pending-start-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "tokens-pending-start",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-tokens-pending-finish-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "tokens-pending-finish",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-tokens-complete-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "tokens-complete",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": null
+    },
+    {
+      "id": "cli-tokens-window-unverified-en-dark",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "tokens-window-unverified",
+        "lang": "en",
+        "theme": "dark"
+      },
+      "contrast": false,
+      "file": "cli-tokens-window-unverified-en-dark.png"
+    },
+    {
+      "id": "cli-pending-start-zh-light",
+      "target": "cli",
+      "query": {
+        "surface": "cli",
+        "agyCli": "pending-start",
+        "lang": "zh",
+        "theme": "light"
+      },
+      "contrast": false,
+      "file": null
+    }
+  ],
+  "files": {
+    "cli-complete-en-dark.png": "7751b765070a2dc0b5e9f875c7e75f382284b0d888c672733f4edc64a9c08249",
+    "cli-measurement-conflict-en-dark.png": "91ace34131656ce4c10865e2bf13e6cb60cfcbb3b19ef8c415f07ed814e7607b",
+    "cli-pending-finish-en-dark.png": "d0c7882ba606a13b11af033d5bbf9c319da3d79e48ffd28eb93a16bae785e42d",
+    "cli-pending-start-en-dark.png": "8cb631f5be82f877baa9da3cf4c3e6ffc9cc4bea074b0280f5fc5650b0d5e722",
+    "cli-quota-credits-en-dark.png": "e9cf4ac05bad77e3379ee434be3573648c6bebd4d5a1e0d66a65afdbd00a677a",
+    "cli-quota-unknown-percent-en-dark.png": "5c866bdf58e8a055c26829f706ba2ebca8001fbdd28296183a42f4cf48072f42",
+    "cli-tokens-window-unverified-en-dark.png": "b50d9cd9ac1b68814a75c348f5b8d24dd3b9a687fb994e71e27b5825fe73f750",
+    "cli-transcripts.txt": "5a862a73815070ab30eb25b516dc0decb01c9d2ae61da473efbafc6efc33a60a",
+    "menubar-confirmed-en-dark-280.png": "c0f243a9098977395649da04e62fc582a90584e04db03bfc4fd9639c2444b377",
+    "menubar-confirmed-en-dark-420.png": "8bbfd48a789534bfca0bdb6ff1bd8dae40127d2389cad67be4ddf8cdc0ab6b31",
+    "menubar-confirmed-en-light-280.png": "841a2483bb6698d944289a63091840c553db2da5829f4d90f0b6bae80cefde79",
+    "menubar-confirmed-en-light-420.png": "b5eb83f4bb8bdaef018a92598397048e7088787ebc053ad1fb951ef0ebb2e9f1",
+    "menubar-confirmed-zh-dark-280.png": "3229984db64bc80736f97e0c85fe9948181d980e495675031e05e76b2a627185",
+    "menubar-confirmed-zh-dark-420.png": "7ac0a5cadc3183af5b71f2c65aba5e9b58c191550665619d9cbaf20b9f7f1d6b",
+    "menubar-confirmed-zh-light-280.png": "ca5d87693986e7cf7ad14b99d9daf976c9aaf865d7fd8bfed3844fb256fb1519",
+    "menubar-confirmed-zh-light-420.png": "d5a393c36840257e4cb1873b44f5a105af12c0b39584e7759af4641d907e5460",
+    "menubar-context_changed-zh-light-420.png": "6926a4af0fa97b3449d89c9ce55482ea28f2f5d23e46fd3263db0e9414585b45",
+    "menubar-credits-en-dark-280.png": "c40451c95dfcd98713f42d0f94a5160643be7d3d81df0d0b28772aa777b93a38",
+    "menubar-credits-zh-light-280.png": "3eab3255c1ca32d786b3e039efb764cef6be3022ef1f54f624dccba3d63ec6ba",
+    "menubar-identity_key_reset-en-dark-280.png": "dd74cdf8bcafa6dd7f86a9a97f6534e8b109012e09698a28a9aed289650371ed",
+    "menubar-never_probed-en-dark-280.png": "9d5e6fc50581396c3f0d1cb59b849b4dd2fa0e2582c65ed6734a3ee2f9f3e5ca",
+    "menubar-non_subscription-en-dark-280.png": "f8d423563ae40d68640e94d117646ded2f7acd89107e012e55cdfd91b03aea67",
+    "menubar-non_subscription_discarded-en-dark-280.png": "ca839b166719a2cd2b07ffe6dcb6e2a09e809119876d59b3489b85662d0a5548",
+    "menubar-parse_failed-en-dark-280.png": "99553529930f5b78b5f7b78cefc7d778398c333a955d32dad58a19c1100315e6",
+    "menubar-retained-en-dark-280.png": "d57bd2649413c84cad531780cac2e57b33a5189d6a7a475127c4462c0b182dc2",
+    "menubar-route_conflict-en-dark-280.png": "eb6d6402c87fa3b1a6cd51856b10fbaa745bcaee9422e95ab5f13d9f9fefe343",
+    "menubar-route_unknown-en-dark-280.png": "463aedb424647b7815373aa4ce0056117ff135c141f7c3d697c07ff0ec8207c1",
+    "menubar-sessions-zh-light-280.png": "b8fb1dc4bfcbf816cc3caad9a908590f2bf5df8a3f590f62b3d8fa8ae4a2b730",
+    "menubar-signed_out-en-dark-280.png": "cc8f85c9832b2f4747b4142b98d334ab5c59f7d85b0c5f5cb8b661d47c1be006",
+    "menubar-unconfirmed-en-dark-280.png": "37311b2427a41f5b41bb1e6f0fbb0eb50ec7c900795756b1d78524e7c5ed0be4",
+    "menubar-unknown_percent-en-dark-280.png": "5f0feea2b9438b6a0da4e0afa03276b59acefbfc98ff739c42f6a3b046ba85c4",
+    "menubar-unknown_percent-zh-light-280.png": "ef17f1686921b52b5125f8d1c19552a2d20b7ce88300aa339faad537a3f1e590",
+    "menubar-usage-en-dark-280.png": "36821119b5d6cb11a5e6cfd618084534b6799e70b4a6e1e45462931b5357af75",
+    "settings-config_changed-en-dark.png": "84e182a32af67d25493d1df675b09792e1d62c69e947ed47faf61da29da0e2ab",
+    "settings-confirmed-en-dark.png": "e682f87922cc968322b6fefc431fdf0a5fc050ba0773a036c037ad2c48b5790d",
+    "settings-disable_write_refused-en-dark.png": "512568244a1cc183671de18e54c62e4e0d2050f9bae085a9647f46f5a5e16d67",
+    "settings-managed-en-dark.png": "5171811b69753dc9dc97d17c30e683d9e8118554a0ccda83a16893d7cebb112d",
+    "settings-no_existing_statusline-en-dark.png": "86a3eba13f8f522eec5d465bffccba0a248a2c1773088916d94e14e13bc48595",
+    "settings-owner_mismatch-en-dark.png": "5fe1fc895a3d3038b8c32c61374974a2c24d7628e3711e9207b76839373e431a",
+    "settings-reading_off-zh-light.png": "274672155082cd2c8d651e67de360fc0e55df70272d149a881234b9aa1ccc89b",
+    "settings-restore_incomplete-zh-light.png": "64e78a78928f10dfdf871191a911a7fbd8c7b71cefaeb3520bf2c20ff8abe67e",
+    "settings-route_unknown-en-dark.png": "d24e896ddb9391b96051923481f866f7e01db305b19febc90bfef6584cfb8497",
+    "settings-safe_disable-after-en-dark.png": "d24e896ddb9391b96051923481f866f7e01db305b19febc90bfef6584cfb8497",
+    "settings-safe_disable-en-dark.png": "b397ee4b021db2cff3b8ac6660757f323b23c90858046e3a3b2511b73cb321fe",
+    "settings-sessions-en-dark.png": "91b27d545db5fcf91ddaec4161f1d1ee557aad1926b3331ae326ad5fde922f27",
+    "settings-sessions-zh-light.png": "e6064d3a3693be6032ee7582505e0376d8a281a81d136206beca97981b4b6b6d",
+    "settings-write_refused-en-dark.png": "2e951805d06c6e49278a195d855606c64538f54c26a33da1cf40b5d7a330f223",
+    "widget-composition-en-dark.png": "e216d1687931da9a7d4eff3c19d634454de5fa4eac69a7aa04f96ce35d09546d",
+    "widget-confirmed-zh-light.png": "d1f0d02d368ac939c8d8d5a4e488ddeb389972355f36002facd2c10658d72385",
+    "widget-context_changed-zh-light.png": "45b15ea2c100ffdd5ec30f421c23c938536e41a9b9dea5defcc4e41f8c32d74a",
+    "widget-default-en-light.png": "a4f1cc2759651a1f308eab4d745c6588594d7442c4d749c55738946273b127e3",
+    "widget-dual-zh-dark.png": "2d988f2697a5d54bc3e7891c01f7da897fa9ca704a3f7512936c8a13098140cd",
+    "widget-duplicate-en-dark.png": "c9a9eb61afd1d417f9798cd44eac37b7a9c98e05c3f4c2fd1ca6c2f7a3097fa8",
+    "widget-never_probed-en-dark.png": "fd130829ce1975eb060b3216f19a4b951c3a815cbf8a312d8ace9758c3fc1094",
+    "widget-non_subscription-en-dark.png": "225ac5e702259fe438e6e7fede7fdd3e7d02150eafa37a7fa427a21e54cb42b2",
+    "widget-non_subscription_discarded-en-dark.png": "0abed2b7fd1e1eb0d2fdcdb1b4d99a65bf98ffc108bbeae2ea97982618858ff1",
+    "widget-not-selected-en-light.png": "9a3b5e675c7890b36a9b30e3d8a4084ec7f51d7164b00924b7d5a8062decbb1c",
+    "widget-overflow_windows-en-dark.png": "a997a9fc67436e2c4fcc83a620e6813d805c9c009486160fa91488ac175c3e26",
+    "widget-reading_off-en-dark.png": "9e5268d15df46169fa4b697bcf6069faffc5537f4b9822e1744b1eb139ac884d",
+    "widget-reset_due-en-dark.png": "388bb7fb0b855216b5821ffd01bd3f59ff6092ee5903901c4660a62001401fdb",
+    "widget-reset_due-zh-light.png": "7702a8025c9fda6f06de45dd9dc35ce1a6c11679ce0dad8de47680d0e50ce1b5",
+    "widget-rhythm-en-dark.png": "fb1db3746e402ca55e5c6cb2a5daa3b2dad5e53c6574cc631adbc9c17316cf3b",
+    "widget-solo-en-light.png": "da5dc0da6a71e7cb72a4dbd212d6d5282e028b39cc604160d87853fef9162987",
+    "widget-trust-en-dark.png": "3312ba120086e584c1316586f3b42fabcea0d1c4f1af518b3ec870e56e4d29a9",
+    "widget-unconfirmed-en-dark.png": "cdf377437a5c48cfdc65fb2c5f4fadda110da3a51daccf095d929ac0a3b465fc",
+    "widget-unknown_percent-en-dark.png": "8ca51b827d4d0aec75784e291d06bf132eafc3050e681549d2ef017221092047",
+    "widget-unknown_percent-zh-light.png": "c7a1c33cf0ab1d986f7453bf9f3dd5d7cb2fa02101f9d10f44c4dfbca0bac88d",
+    "widget-usage-en-dark.png": "81c3990812dab8a2c08752b4d42eb92ae3b58e991f51e768eb098cbbd1748980",
+    "widget-usage-legacy-en-dark.png": "dae376066a780b999136355c86c3f729edb59b47474f55ce111cde0c3243f92f"
+  }
+}

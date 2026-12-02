@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { LARGE, MAX_FONT, MIN_FONT, edgeGap, groupHeight, solveQuotaBlocks, solveQuotaLayout } from "./quotaLayout.js";
+import { LARGE, MAX_FONT, MIN_FONT, edgeGap, groupHeight, lendQuotaBlockHeight, solveQuotaBlocks, solveQuotaLayout } from "./quotaLayout.js";
 
 // 量字宽用一个与字号成正比的假量具：这些测试只管版式规则，不管某个字体的实际字宽。
 const measure = (text, size) => [...text].reduce((sum, char) => sum + (char.charCodeAt(0) > 0x2e80 ? 1 : 0.52), 0) * size;
@@ -34,6 +34,22 @@ const solo = (count, client = "claude") => {
   return { inputs, layouts: solveQuotaBlocks(inputs) };
 };
 const keys = (list) => list.map((window) => window.key);
+
+test("large lends unused block height to dense rows while keeping the donor's windows", () => {
+  const inputs = [blockInput(DUAL, 3, "codex"), blockInput(DUAL, 12)];
+  const adjusted = lendQuotaBlockHeight(inputs);
+  assert.ok(adjusted[0].height < inputs[0].height && adjusted[1].height > inputs[1].height);
+  assert.equal(adjusted[0].height + adjusted[1].height, inputs[0].height + inputs[1].height);
+  const [donor, receiver] = solveQuotaBlocks(adjusted);
+  assert.deepEqual(keys(donor.windows), keys(inputs[0].rows.map(({ window }) => window)));
+  assert.ok(receiver.windows.length > solveQuotaBlocks(inputs)[1].windows.length);
+  assert.ok(donor.height <= adjusted[0].height + 0.01 && receiver.height <= adjusted[1].height + 0.01);
+
+  const equal = [blockInput(DUAL, 1, "codex"), blockInput(DUAL, 3)];
+  assert.deepEqual(lendQuotaBlockHeight(equal), equal);
+  const crowded = [blockInput(DUAL, 12, "codex"), blockInput(DUAL, 12)];
+  assert.deepEqual(lendQuotaBlockHeight(crowded), crowded);
+});
 
 for (const [name, extra] of [["with the notice", NOTICE], ["without the notice", {}]]) {
   test(`medium ${name}: 2 to 6 windows are all shown, in vendor order, and fit`, () => {

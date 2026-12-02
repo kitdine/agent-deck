@@ -12,10 +12,10 @@ created: 2026-12-01
 | Document | Draft | Review |
 | --- | --- | --- |
 | requirements.md | [x] | [x] |
-| ux/cli.md | [ ] | [ ] |
-| ux/menubar.md | [ ] | [ ] |
-| ux/settings.md | [ ] | [ ] |
-| ux/widget.md | [ ] | [ ] |
+| ux/cli.md | [x] | [x] |
+| ux/menubar.md | [x] | [x] |
+| ux/settings.md | [x] | [x] |
+| ux/widget.md | [x] | [x] |
 | architecture.md | [ ] | [ ] |
 | tasks.md | [ ] | [ ] |
 

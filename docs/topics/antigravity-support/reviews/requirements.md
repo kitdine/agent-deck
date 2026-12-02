@@ -142,3 +142,30 @@ subject: requirements.md
   - `agy 1.5.21` Mach-O `__TEXT,__go_type` 与基线 Go/Swift 源码交叉核验全部吻合。
 - **裁决说明**：Round 1 全部 10 项问题（`R1-F1`–`R1-F10`）均核实 `closed`，无新缺陷，裁决为 `PASS`。
 - **Completion gate**: `VERIFIED`
+
+## Round 3 — 2026-12-01
+
+### 📋 增量复评报告：antigravity-support / requirements.md（Epoch 7 用户决策同步）
+
+📊 综合评分: 98/100
+
+✅ 结论: PASS
+
+#### Epoch 7 用户决策增量核验
+
+| 决策 | 复核结论 | 落点与独立核验证据 |
+| --- | --- | --- |
+| **决策 1（`remaining_amount`）** | **verified** | [requirements.md:70](../requirements.md#L70)。明确 `agy` 1.5.21 `types.StatusLineQuotaBucket.remaining_amount` 为无单位 `int64`，仅作为无单位原始整数保留于投影与 JSON、不可补算百分比；在版本化实测样本证实单位前，菜单栏、Widget 与 CLI 文本均省略该字段并禁止推断 `requests`/`次请求`；`remaining_fraction` 缺失或无效时仅显示 `—`。 |
+| **决策 2（Large 额度 Widget 1–2 订阅方案 A）** | **verified** | [requirements.md:97](../requirements.md#L97)、[requirements.md:127](../requirements.md#L127)。保留现有 kind 与主槽 `client`（默认 Codex），Small/Medium 仅用主槽，Large 新增 `secondClient`（无/Codex/Claude/Antigravity，默认 Claude）去重呈现 1–2 块；读取关闭或设置未选保留原槽状态；设置页与菜单栏继续支持三端；G3 操作者验收条件同步更新。 |
+
+#### 🟢 复核结论
+
+- 全文与 4 份 UX 契约保持一致，无新增或残留缺陷，无自相矛盾。
+
+#### 📝 总结
+
+- **Reviewed state**: `HEAD=28f6330e493136f52d5cc8a36d1f164f628c6254`, `docs/topics/antigravity-support/requirements.md` blob `4e4abd0ac317424943e5fff84f75493dc9570c5a`, CEv1 content SHA-256 `660f6a43f7139bf97232c316e01fa2bc47c8a8102a92b91135f8050d9bd040f4`。
+- **Reviewer / Method / Scope**: 冷上下文跨 Harness / 跨厂商独立复评（`antigravity` / `gemini-4-neon-xhigh`，Epoch 7 增量复核）；主控线程核验后落盘。Target Class: `Design or Contract`，覆盖 `git diff HEAD -- docs/topics/antigravity-support/requirements.md` 及其与 4 份 UX 文档的一致性。
+- **Evidence**: `git diff --check`、`make check-whitespace` 退出码 `0`；`git hash-object` 与声明 blob 完全一致；与 4 份 UX 契约及原型标本交叉核验无冲突。
+- **裁决说明**：Epoch 7 两项用户产品决策完整、准确落地，裁决为 `PASS`；CEv1 门禁 `3/3 VERIFIED`。
+- **Completion gate**: `VERIFIED`

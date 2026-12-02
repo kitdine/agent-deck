@@ -42,6 +42,7 @@ const QUOTAS = [
 const REFRESHES = ["idle", "refreshing", "failed", "storageFailed", "wake", "recovered", "firstFailure"];
 const WIDGET_REFRESHES = ["fresh", "aging", "old", "hostAbsent", "unchanged", "changed", "missing", "containerUnavailable", "readFailed", "unsupported", "recovered"];
 const WIDGET_CLIENTS = ["codex", "claude"];
+const widgetClientsFor = (params) => params.has("agy") ? [...WIDGET_CLIENTS, "antigravity"] : WIDGET_CLIENTS;
 
 // 菜单栏图标可以贴在屏幕任意水平位置，而弹层朝左还是朝右正是由此决定。
 // 舞台默认居中，居中时左右余量恒等，左侧分支就永远走不到——一条标本演示不了
@@ -65,7 +66,7 @@ export function useStagePrefs() {
   const [health, setHealth] = useState(HEALTH_RECOVERY_STATES.includes(params.get("health")) ? params.get("health") : "baseline");
   const [widgetRefresh, setWidgetRefresh] = useState(WIDGET_REFRESHES.includes(params.get("widgetRefresh")) ? params.get("widgetRefresh") : "fresh");
   const [widgetClient, setWidgetClient] = useState(
-    WIDGET_CLIENTS.includes(params.get("widgetClient")) ? params.get("widgetClient") : "codex",
+    widgetClientsFor(params).includes(params.get("widgetClient")) ? params.get("widgetClient") : "codex",
   );
   const [anchor, setAnchor] = useState(ANCHORS.includes(params.get("anchor")) ? params.get("anchor") : "center");
 
@@ -179,7 +180,7 @@ export function StageControls({ prefs, showState = true, showWidth = true, showQ
           <Group
             label={dict.states.widgetClient}
             value={widgetClient}
-            options={WIDGET_CLIENTS.map((key) => [key, dict.clients[key]])}
+            options={widgetClientsFor(new URLSearchParams(window.location.search)).map((key) => [key, dict.clients[key]])}
             onChange={setWidgetClient}
           />
         )}

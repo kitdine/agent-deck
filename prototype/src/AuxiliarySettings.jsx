@@ -2,6 +2,7 @@ import {useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {CheckCircle,CircleNotch,Info,Warning,WarningCircle} from '@phosphor-icons/react';
 import {SETTING_SESSIONS,settingKey,targetRevision} from './auxiliarySettingsModel.js';
+import {AGY_FIXTURE_SESSION_ID} from './antigravity.js';
 import './auxiliarySettings.css';
 
 // 「会话」设置组，2026-11-07 重新设计（旧版见提交 2c90d4d）。
@@ -53,8 +54,10 @@ function StatusArea({status,warning,attr}){
   </>;
 }
 
-export function AuxiliarySettings({lang,model,dispatch,hidden=false}){
+export function AuxiliarySettings({lang,model,dispatch,hidden=false,agy=null}){
   const zh=lang==='zh',t=(a,b)=>zh?a:b;
+  const clients=agy?{...CLIENTS,antigravity:'Antigravity'}:CLIENTS;
+  const sessions=agy?[...SETTING_SESSIONS,{client:'antigravity',id:AGY_FIXTURE_SESSION_ID,project:'demo',automatic:'work',reason:'root_session'}]:SETTING_SESSIONS;
   const names={work:t('工作','Work'),auxiliary:t('辅助','Auxiliary'),all:t('全部','All'),unknown:t('未知','Unknown'),auto:t('自动','Automatic')};
   const rootRef=useRef(null),manageRef=useRef(null),idRef=useRef(null),sheetRef=useRef(null),clearFocus=useRef(null);
   const [host,setHost]=useState(null),[sheet,setSheet]=useState(false);
@@ -104,7 +107,7 @@ export function AuxiliarySettings({lang,model,dispatch,hidden=false}){
   const targetKey=target?settingKey(target):null;
   const classificationAvailable=!!target&&model.inspected[targetKey]===(model.versions[targetKey]??0);
   const lookup=(c=client,value=id)=>{
-    const found=SETTING_SESSIONS.find(x=>x.client===c&&x.id===value.trim());
+    const found=sessions.find(x=>x.client===c&&x.id===value.trim());
     setTarget(found||false);
     if(found)dispatch({type:'inspect',key:settingKey(found)});
   };
@@ -164,7 +167,7 @@ export function AuxiliarySettings({lang,model,dispatch,hidden=false}){
   const closeSheet=()=>{setSheet(false);requestAnimationFrame(()=>manageRef.current?.focus());};
 
   const entries=Object.entries(model.overrides).sort(([a],[b])=>a.localeCompare(b));
-  const unmatched=entries.filter(([key])=>!SETTING_SESSIONS.some(x=>settingKey(x)===key)).length;
+  const unmatched=entries.filter(([key])=>!sessions.some(x=>settingKey(x)===key)).length;
   const summary=unreadable?t('覆盖列表暂不可读','Override list unavailable')
     :entries.length===0?t('纠正自动识别有误的单个会话','Correct individual sessions that were detected wrongly')
     :t(`已手动分类 ${entries.length} 个会话`,`${entries.length} sessions classified manually`)+(unmatched?t(`，${unmatched} 个未生效`,`, ${unmatched} not applied`):'');
@@ -199,7 +202,7 @@ export function AuxiliarySettings({lang,model,dispatch,hidden=false}){
     return <div className="as-card" data-as-result>
       <div className="as-card-head">
         <div><b>{target.project}</b><code className="as-id">{target.id}</code></div>
-        <span className="as-client-tag">{CLIENTS[target.client]}</span>
+        <span className="as-client-tag">{clients[target.client]}</span>
       </div>
       <div className="as-card-choice">
         <span id="as-choice-label">{t('分类','Classification')}</span>
@@ -230,14 +233,16 @@ export function AuxiliarySettings({lang,model,dispatch,hidden=false}){
           <div className="as-banner"><StatusArea status={coreUnavailable?{tone:'bad',text:t('本机用量库暂不可读，暂时不能查找或修改手动分类。','The local usage database cannot be read right now, so sessions cannot be found or reclassified.')}:describe('override')} warning={warningFor('override')} attr="data-as-banner"/></div>
           <section aria-labelledby="as-lookup-title">
             <h4 className="as-section-title" id="as-lookup-title">{t('查找会话','Find a session')}</h4>
-            <div className="as-lookup-bar">
-              <Choice label={t('客户端','Client')} attr="data-as-client-option" options={Object.entries(CLIENTS)} value={client} disabled={locked}
+            <div className={`as-lookup-bar${agy?' is-agy':''}`}>
+              <Choice label={t('客户端','Client')} attr="data-as-client-option" options={Object.entries(clients)} value={client} disabled={locked}
                 onPick={value=>{setClient(value);setTarget(null);}}/>
-              <input ref={idRef} data-as-id className="as-input" value={id} disabled={locked} spellCheck={false} autoComplete="off"
-                placeholder={t('完整会话 ID','Complete session ID')} aria-label={t('完整会话 ID','Complete session ID')} aria-describedby="as-lookup-help"
-                onChange={e=>{setId(e.target.value);setTarget(null);}}
-                onKeyDown={e=>{if(e.key==='Enter'&&id.trim()&&!locked){e.preventDefault();lookup();}}}/>
-              <button type="button" className="as-button" data-as-find disabled={locked||!id.trim()} onClick={()=>lookup()}>{t('查找','Find')}</button>
+              <div className="as-lookup-input">
+                <input ref={idRef} data-as-id className="as-input" value={id} disabled={locked} spellCheck={false} autoComplete="off"
+                  placeholder={t('完整会话 ID','Complete session ID')} aria-label={t('完整会话 ID','Complete session ID')} aria-describedby="as-lookup-help"
+                  onChange={e=>{setId(e.target.value);setTarget(null);}}
+                  onKeyDown={e=>{if(e.key==='Enter'&&id.trim()&&!locked){e.preventDefault();lookup();}}}/>
+                <button type="button" className="as-button" data-as-find disabled={locked||!id.trim()} onClick={()=>lookup()}>{t('查找','Find')}</button>
+              </div>
             </div>
             <p className="as-help" id="as-lookup-help">{t('完整 ID 可在菜单栏的会话详情或 ','Copy the complete ID from the menu bar session details or ')}<code>agentdeck session list</code>{t(' 中复制。','.')}</p>
             {target===false&&<p className="as-notfound" role="status" data-as-notfound><Info size={13} weight="fill" aria-hidden="true"/>{t('没有找到可见的会话。请确认客户端与完整 ID。','No visible session found. Check the client and the complete ID.')}</p>}
@@ -249,15 +254,15 @@ export function AuxiliarySettings({lang,model,dispatch,hidden=false}){
               :entries.length===0?<p className="as-empty" data-as-empty>{t('还没有手动分类的会话。','No sessions are classified manually yet.')}</p>
               :<ul className="as-list">{entries.map(([key,value])=>{
                 const [c,sid]=splitKey(key);
-                const matched=SETTING_SESSIONS.some(x=>settingKey(x)===key);
+                const matched=sessions.some(x=>settingKey(x)===key);
                 const removing=overridePending?.key===key&&overridePending.value==='auto';
-                const ident=<><span className="as-client-tag">{CLIENTS[c]??c}</span><code className="as-id">{sid}</code></>;
+                const ident=<><span className="as-client-tag">{clients[c]??c}</span><code className="as-id">{sid}</code></>;
                 return <li className="as-row" key={key} data-as-row={key} data-matched={matched}>
                   {matched
-                    ?<button type="button" className="as-row-main" data-as-open-row={key} disabled={locked} aria-label={t(`查看 ${CLIENTS[c]} ${sid}`,`Show ${CLIENTS[c]} ${sid}`)} onClick={()=>{setClient(c);setId(sid);lookup(c,sid);}}>{ident}</button>
+                    ?<button type="button" className="as-row-main" data-as-open-row={key} disabled={locked} aria-label={t(`查看 ${clients[c]} ${sid}`,`Show ${clients[c]} ${sid}`)} onClick={()=>{setClient(c);setId(sid);lookup(c,sid);}}>{ident}</button>
                     :<div className="as-row-main">{ident}<small><Warning size={11} weight="fill" aria-hidden="true"/>{t('未匹配到会话，未生效','No matching session; not applied')}</small></div>}
                   <span className="as-tag" data-kind={value}>{names[value]}</span>
-                  <button type="button" className="as-link as-remove" data-as-clear={key} disabled={locked} aria-label={t(`移除 ${CLIENTS[c]??c} ${sid} 的手动分类`,`Remove the manual classification of ${CLIENTS[c]??c} ${sid}`)} onClick={()=>clearOverride(key)}>
+                  <button type="button" className="as-link as-remove" data-as-clear={key} disabled={locked} aria-label={t(`移除 ${clients[c]??c} ${sid} 的手动分类`,`Remove the manual classification of ${clients[c]??c} ${sid}`)} onClick={()=>clearOverride(key)}>
                     {removing?<CircleNotch size={12} weight="bold" className="as-spin" aria-hidden="true"/>:t('移除','Remove')}
                   </button>
                 </li>;

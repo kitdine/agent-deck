@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { agyCopy, agyQuotaPayload, QUOTA_CLIENT_ORDER } from "./antigravity.js";
 import { ScanStatus, ScanEmptyPopover } from "./ScanProgress.jsx";
 import { AuxiliarySessions, sessionCaseTotals } from "./AuxiliarySessions.jsx";
 import { ServingStatus, ServingEmptyPopover } from "./ServingSnapshot.jsx";
@@ -443,7 +444,8 @@ function etaText(target, now) {
   return spanText((target - now) / 60);
 }
 
-function resetEta(resetsAt, now, dict) {
+function resetEta(resetsAt, now, dict, reason) {
+  if (resetsAt == null) return dict.quota.reasons[reason] ?? "—";
   if (resetsAt - now <= 0) return dict.quota.resetsNow;
   return dict.quota.resetsIn(etaText(resetsAt, now));
 }
@@ -521,9 +523,9 @@ const CONTEXT_REASON_KEY = {
 // 把选词收在这里，是因为散在各个调用点的布尔标志迟早会有一处写反，
 // 而写反的代价是告诉用户「坏了」，其实什么都没坏。
 export function missingWord(reason, dict, invalidatedReason = null) {
-  if (invalidatedReason || CONTEXT_REASON_KEY[reason]) return dict.quota.discarded;
-  if (reason === "not_official") return dict.quota.notApplicable;
-  if (reason === "probe_disabled") return dict.quota.readingOff;
+  if (invalidatedReason || reason === "context_changed" || reason === "identity_key_reset") return dict.quota.discarded;
+  if (["not_official", "non_subscription", "route_conflict", "route_unknown"].includes(reason)) return dict.quota.notApplicable;
+  if (reason === "probe_disabled" || reason === "not_selected") return dict.quota.readingOff;
   return dict.quota.unavailable;
 }
 
@@ -532,7 +534,7 @@ function contextInvalidatedText(invalidatedReason, dict) {
   return (key && dict.quota.context?.[key]) ?? dict.quota.context?.changed ?? invalidatedReason;
 }
 
-function QuotaMissing({ label, reason, detail = null, invalidatedReason = null, dict }) {
+function QuotaMissing({ label, reason, detail = null, invalidatedReason = null, dict, reasonText = null }) {
   const detailText =
     !invalidatedReason && reason === "parse_failed" && detail
       ? dict.quota.parseDetail?.[detail] ?? null
@@ -544,7 +546,7 @@ function QuotaMissing({ label, reason, detail = null, invalidatedReason = null, 
       <small>
         {invalidatedReason
           ? contextInvalidatedText(invalidatedReason, dict)
-          : dict.quota.reasons[reason] ?? reason}
+          : reasonText ?? dict.quota.reasons[reason] ?? reason}
       </small>
       {detailText && <small className="quota-missing-detail">{detailText}</small>}
     </div>
@@ -626,9 +628,10 @@ function plansMatch(a, b) {
 function QuotaIdentity({ entry, lang, now }) {
   const dict = useDict(lang);
   const identity = entry.identity;
+  const attributionFallback = entry.attribution_confirmed === false && (entry.client !== "antigravity" || entry.windows.length > 0);
   if (!identity) {
     // 规则 6：没有身份区域且归属未确认时，在卡片底部同一位置单独显示归属句。
-    if (entry.attribution_confirmed !== false) return null;
+    if (!attributionFallback) return null;
     return (
       <div className="quota-attribution-foot">
         <span className="quota-attribution">{dict.quota.attributionUnconfirmed}</span>
@@ -671,8 +674,7 @@ function QuotaIdentity({ entry, lang, now }) {
     !idPlan.missing &&
     (idPlan.conflict || !quotaPlan || quotaPlan.missing || !plansMatch(idPlan, quotaPlan));
 
-  // 规则 5、6、7：两端同一关联规则。有邮箱时在第二行显示关联项；没有邮箱且归属未确认时
-  // 在第二行显示「无法确认账号归属」。
+  // 关联图标放在邮箱旁，文案进入其提示和卡片的无障碍名称。
   // A6：非 identified（包括仍带旧邮箱的 unknown）没有关联项。
   const showAssoc = hasEmail && identity.state === "identified";
   const assocConfirmed = showAssoc && quotaAssociationConfirmed(entry, now);
@@ -682,7 +684,7 @@ function QuotaIdentity({ entry, lang, now }) {
       : dict.quota.identity.associationUnconfirmed
     : null;
   const fallbackAttribution =
-    !showAssoc && entry.attribution_confirmed === false ? dict.quota.attributionUnconfirmed : null;
+    !showAssoc && attributionFallback ? dict.quota.attributionUnconfirmed : null;
 
   // 规则 5：读取时间只在身份不是「已识别且当前」时出现（上次读取 · …，以及 unknown 的原因）。
   const idAgo =
@@ -824,7 +826,7 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
   // 那一拍，进入明细会把它取消掉。
   const hideCredits = () => credits.length > 0 && closeCredits();
   const notApplicable = !entry.applicable;
-  const invalidatedReason = entry.quota_context?.reason ?? null;
+  const invalidatedReason = notApplicable ? null : entry.quota_context?.reason ?? null;
   // 标题胶囊：额度侧有套餐就显示它；没有时，满足 quotaPlan.js 规则 2 的身份侧套餐放在
   // 同一位置，悬停与朗读用身份侧的完整名与原值。其余情形没有胶囊。
   const sidePlan = quotaSidePlan(entry);
@@ -887,11 +889,13 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
       </div>
 
       {/* 最近一次探测失败而此前的窗口仍保留：位于窗口之前。没有窗口的失败仍走下面的缺失行。 */}
-      {!invalidatedReason && entry.failure && entry.windows.length > 0 && (
+      {!notApplicable && !invalidatedReason && entry.failure && entry.windows.length > 0 && (
         <p className="quota-failure">{dict.quota.reasons[entry.failure] ?? entry.failure}</p>
       )}
 
-      {invalidatedReason ? (
+      {notApplicable ? (
+        <QuotaMissing label={dict.quota.noWindows} reason={entry.applicable_reason ?? "not_official"} dict={dict} />
+      ) : invalidatedReason ? (
         <QuotaMissing
           label={dict.quota.title}
           reason={entry.failure}
@@ -901,9 +905,10 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
       ) : entry.windows.length === 0 ? (
         <QuotaMissing
           label={dict.quota.noWindows}
-          reason={entry.failure ?? (notApplicable ? "not_official" : "not_reported")}
+          reason={entry.failure ?? "not_reported"}
           detail={entry.failure_detail}
           dict={dict}
+          reasonText={entry.client === "antigravity" && entry.failure === "never_probed" ? agyCopy[lang].neverProbed : null}
         />
       ) : (
         entry.windows.map((window) => {
@@ -920,11 +925,13 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
               <div className="quota-window-line">
                 <WindowLabel window={window} windows={entry.windows} dict={dict} />
                 <span className="quota-window-values">
-                  <b>{resetEta(window.resets_at, now, dict)}</b>
-                  <strong>{quotaPercent(window.used_percent)}</strong>
+                  <b>{resetEta(window.resets_at, now, dict, window.resets_at_reason)}</b>
+                  <strong>{window.used_percent == null ? "—" : quotaPercent(window.used_percent)}</strong>
                 </span>
               </div>
-              <Bar share={window.used_percent} tone={quotaTone(window.used_percent)} />
+              {window.used_percent == null
+                ? <div className="bar-track" />
+                : <Bar share={window.used_percent} tone={quotaTone(window.used_percent)} />}
               {showWinAge && (
                 <small className="quota-window-meta" title={winHelp} aria-label={winHelp}>
                   {winAge}
@@ -966,9 +973,17 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
         </div>
       )}
 
+      {!notApplicable && !invalidatedReason && entry.credits_reported && (
+        <div className="quota-credits-summary" title={dict.quota.sources[entry.credits_source]}
+          role="group" aria-label={`Credits · ${agyCopy[lang].creditsReported} · ${dict.quota.sources[entry.credits_source]}`}>
+          <span>Credits</span>
+          <b>{agyCopy[lang].creditsReported}</b>
+        </div>
+      )}
+
       {planNotice && !nativeEmptyCard && <QuotaMissing label={dict.quota.plan} reason={planNotice} dict={dict} />}
 
-      <QuotaIdentity entry={entry} lang={lang} now={now} />
+      {!notApplicable && <QuotaIdentity entry={entry} lang={lang} now={now} />}
     </div>
   );
 }
@@ -1042,10 +1057,10 @@ function CreditsFlyout({ entry, lang, now, top, above, arrow, side, onClose, nod
   );
 }
 
-function QuotaPanel({ lang, variant, openCredits, closeCredits, creditsOpenFor }) {
+function QuotaPanel({ lang, variant, openCredits, closeCredits, creditsOpenFor, agy }) {
   const dict = useDict(lang);
-  const payload = quota(variant);
   const now = quotaMeta.now;
+  const payload = agy ? agyQuotaPayload(quota("unifiedReal"), agy, now) : quota(variant);
   // 提示只出现一次。两张卡各挂一句「去设置里开」，读者会以为是两个开关。
   const readingOff = payload.clients.every((entry) => entry.failure === "probe_disabled");
   return (
@@ -1062,6 +1077,7 @@ function QuotaPanel({ lang, variant, openCredits, closeCredits, creditsOpenFor }
         />
       ))}
       {readingOff && <p className="quota-alerts-note">{dict.quota.readingOffHint}</p>}
+      {agy && !readingOff && <p className="quota-alerts-note" data-agy-manual-policy>{agyCopy[lang].policy}</p>}
     </section>
   );
 }
@@ -1636,9 +1652,11 @@ function initialParam(name, values, fallback) {
   return values.includes(value) ? value : fallback;
 }
 
-export function Popover({ lang, state = "normal", quotaState = "normal", money = "normal", initialTab = null, refreshScenario = "idle", healthRecovery = "baseline", embedded = false, width = "420", scan = null, serving = null, onClientChange, auxScenario = null, auxDefaultPreference = null }) {
+export function Popover({ lang, state = "normal", quotaState = "normal", money = "normal", initialTab = null, refreshScenario = "idle", healthRecovery = "baseline", embedded = false, width = "420", scan = null, serving = null, onClientChange, auxScenario = null, auxDefaultPreference = null, agy = null }) {
   const dict = useDict(lang);
-  const [client, setClientState] = useState(() => initialParam("client", ["all", "codex", "claude"], "all"));
+  const clients = agy ? ["all", ...QUOTA_CLIENT_ORDER] : ["all", "codex", "claude"];
+  const [client, setClientState] = useState(() => initialParam("client", clients, "all"));
+  const [agyQuota, setAgyQuota] = useState(agy);
   const setClient = (value) => {
     setClientState(value);
     onClientChange?.(value);
@@ -1799,7 +1817,7 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
     toastTimer.current = window.setTimeout(() => setToast(""), 2000);
   };
 
-  const refresh = useCallback(() => {
+  const refresh = useCallback((manualAgy = false) => {
     if (scan) {
       if (!scan.active) scan.restart();
       return;
@@ -1810,6 +1828,9 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
     setRefreshStatus("refreshing");
     setRefreshIssue(null);
     timer.current = window.setTimeout(() => {
+      if (manualAgy === true && ["never_probed", "retained", "parse_failed", "confirmed", "context_changed"].includes(agyQuota)) {
+        setAgyQuota("unconfirmed");
+      }
       if (attempts.current === 1) {
         setRefreshStatus("failed");
         setRefreshIssue(unavailable ? "firstFailure" : "retainedFailure");
@@ -1820,7 +1841,7 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
       setAgeMinutes(0);
       timer.current = window.setTimeout(() => setRefreshStatus("idle"), 1600);
     }, 1100);
-  }, [scan, refreshStatus, unavailable]);
+  }, [scan, refreshStatus, unavailable, agyQuota]);
 
   const choose = (item) => {
     setProviderMenu(false);
@@ -1881,6 +1902,7 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
     <section
       ref={rootRef}
       data-testid="menubar-popover"
+      data-agy={agy ?? undefined}
       data-scan-enabled={scan ? "true" : undefined}
       data-scan-snapshot={scan ? (scan.published ? "new" : "previous") : undefined}
       data-serving-snapshot={serving ? (serving.phase === "memory" ? "current" : "retained") : undefined}
@@ -1922,9 +1944,10 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
           <button
             type="button"
             className={`refresh${visibleRefreshStatus === "failed" ? " failed" : ""}`}
-            onClick={serving ? serving.requestRefresh : refresh}
+            onClick={agy ? () => refresh(true) : serving ? serving.requestRefresh : refresh}
             aria-disabled={scan ? scan.active : visibleRefreshStatus === "refreshing"}
-            aria-label={visibleRefreshStatus === "failed" ? dict.refreshRetryLabel : `${dict.refresh} ⌘R`}
+            aria-label={agy ? agyCopy[lang].manual : visibleRefreshStatus === "failed" ? dict.refreshRetryLabel : `${dict.refresh} ⌘R`}
+            title={agy ? agyCopy[lang].manualHelp : undefined}
           >
             {visibleRefreshStatus === "failed" ? (
               <WarningCircle size={14} weight="fill" />
@@ -1947,8 +1970,8 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
 
       {scan && <ScanStatus scan={scan} lang={lang} quiet />}
       {serving && !schema && <ServingStatus serving={serving} lang={lang} period={period} quiet />}
-      <div className="segmented clients" role="tablist" aria-label={dict.clients.all}>
-        {["all", "codex", "claude"].map((key) => (
+      <div className={`segmented clients${agy ? " is-agy" : ""}`} role="tablist" aria-label={dict.clients.all}>
+        {clients.map((key) => (
           <button
             type="button"
             key={key}
@@ -2097,6 +2120,7 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
                 openCredits={openCredits}
                 closeCredits={closeCreditsSoon}
                 creditsOpenFor={creditsFlyout?.client ?? null}
+                agy={agyQuota}
               />
             )}
             {presentedTab === "sessions" && (

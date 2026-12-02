@@ -338,6 +338,34 @@ partial/unavailable）× `tab`（usage/breakdown/attribution/sessions）共 80 �
 之外，scoped 运行覆盖不到它，靠 `probe` 与手算覆盖。
 
 
+## Antigravity 框架标本
+
+在共享界面使用合成 Antigravity 数据。菜单栏通过 `?agy=confirmed&tab=quota`，
+也可选 `tab=usage|sessions&client=antigravity`。Settings 使用
+`?agy=confirmed&settings=1&settingsPane=quota` 或 `settingsPane=sessions`。
+Widget 使用 `?surface=widgets&agy=confirmed&widgetClient=antigravity&agyUsage=antigravity`。
+`agyUsage` 同时配置四个用量家族，`agy=legacy_usage` 模拟旧用量快照缺少 Antigravity。
+额度的两个下拉框分别使用 `widgetClient`（默认 `codex`）与 `widgetSecondClient`（默认 `claude`，可选 `none`）。
+Small、Medium 使用主槽，Large 过滤 `none` 后按槽位顺序去重。`agySelected` 模拟 Settings 的额度读取名单，默认三端均可读。
+已配置槽位保留各自的读取状态。双块先等分，紧凑行放不下时可借用另一块的余量，裁减次窗时以 `+N` 标示省略窗口数。CLI 用
+`?surface=cli&agyCli=pending-start` 进入，可选择各逐字符终端标本。
+两个语言、外观及菜单栏宽度沿用舞台轴。CLI 界面可切换语言，终端内容保持英文。
+
+从 `prototype/` 运行，使用现有依赖和本机 Chrome：
+
+```bash
+npm run build:single
+node --test src/*.test.js
+node tools/antigravity-specimens.mjs --generate
+node tools/antigravity-specimens.mjs --check
+```
+
+命令对共享组件做几何、文字对比度和状态检查，绑定所用源码和生成图的 SHA-256。
+手动动作、捕获、配置和身份均使用合成状态，不调用 `agy`、SQLite 或 App Group。
+入口、用例和导出文件逐项列于
+[标本 manifest](../docs/topics/antigravity-support/ux/prototype/manifest.json)。
+菜单栏图可为展示状态而展开滚动内容，Widget 标本画布采用 155×155、338×155、338×354。
+
 ## 菜单栏条件总览（v0.8.0 菜单栏改版）
 
 入口 `?surface=cases`：左侧按页列出全部条件，右侧是可以直接操作的那一页；`#<id>` 直达某个条件，`?case=<id>` 加上对应参数单独打开。

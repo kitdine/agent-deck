@@ -1,4 +1,5 @@
 import { projectKey } from "./sessionProjects.js";
+import { agyScenario, QUOTA_CLIENT_ORDER } from "./antigravity.js";
 
 // 一份数据，popover 与 widget 共用。
 // 所有派生值（各期总额、峰值、活跃天、最忙星期）都从 90 天日序列与 7x24 网格算出，
@@ -15,6 +16,9 @@ import { projectKey } from "./sessionProjects.js";
 
 const TODAY = new Date(Date.UTC(2026, 7, 18)); // 2026-08-18，周二
 const DAYS = 90;
+const AGY_SCENARIO = agyScenario();
+const INCLUDE_AGY = AGY_SCENARIO !== null && AGY_SCENARIO !== "legacy_usage";
+const USAGE_CLIENTS = INCLUDE_AGY ? QUOTA_CLIENT_ORDER : ["codex", "claude"];
 
 // 确定性伪随机，保证每次刷新看到的是同一份数据
 function rng(seed) {
@@ -62,7 +66,7 @@ function splitByClient(weight, index) {
 }
 
 // 每美元对应的会话数。Claude 一侧含大量后台会话，所以单位金额的会话数更多。
-const SESSIONS_PER_DOLLAR = { codex: 1.2, claude: 6 };
+const SESSIONS_PER_DOLLAR = { codex: 1.2, claude: 6, antigravity: 3 };
 
 function dayTotals(weight, seed, client) {
   if (weight <= 0) {
@@ -74,7 +78,8 @@ function dayTotals(weight, seed, client) {
   const cacheHit = 0.6 + random() * 0.2;
   const tokens = Math.round(cost * (1.55e6 + random() * 4e5));
   const cacheRead = Math.round(tokens * cacheHit);
-  const cacheWrite = Math.round(tokens * (0.03 + random() * 0.05));
+  const writeShare = 0.03 + random() * 0.05;
+  const cacheWrite = client === "antigravity" ? 0 : Math.round(tokens * writeShare);
   const output = Math.round(tokens * (0.05 + random() * 0.03));
   const input = Math.max(0, tokens - cacheRead - cacheWrite - output);
   const events = Math.max(1, Math.round(cost * 7.4 + random() * 6));
@@ -96,13 +101,16 @@ const daily = rawDaily.map((row, index) => {
   const split = splitByClient(row.weight, index);
   const codex = dayTotals(split.codex, index * 31 + 1, "codex");
   const claude = dayTotals(split.claude, index * 31 + 2, "claude");
+  const antigravity = dayTotals(row.weight * 0.17, index * 31 + 3, "antigravity");
+  const byClient = { codex, claude, antigravity };
   return {
     date: row.date,
     iso: row.date.toISOString().slice(0, 10),
     weekday: row.weekday,
     codex,
     claude,
-    all: mergeTotals([codex, claude]),
+    antigravity,
+    all: mergeTotals(USAGE_CLIENTS.map((client) => byClient[client])),
   };
 });
 
@@ -123,7 +131,7 @@ function mergeTotals(list) {
   );
 }
 
-export const CLIENTS = ["all", "codex", "claude"];
+export const CLIENTS = ["all", ...USAGE_CLIENTS];
 export const PERIODS = ["today", "7d", "30d"];
 const PERIOD_DAYS = { today: 1, "7d": 7, "30d": 30 };
 
@@ -150,13 +158,14 @@ const MODEL_DEFS = [
   { model: "claude-opus-5", client: "claude", base: 0.14, tone: "model-b" },
   { model: "codex-auto-review", client: "codex", base: 0.16, tone: "model-c" },
   { model: "gpt-5.5", client: "codex", base: 0.08, tone: "model-d" },
+  ...(INCLUDE_AGY ? [{ model: "gemini-4-neon-xhigh", client: "antigravity", base: 0.16, tone: "model-d" }] : []),
 ];
 
 function modelsOf(client, period) {
   // 全部视图是两端之和，同一屏的模型金额与客户端金额因此加得起来。
   if (client === "all") {
     const total = periodTotals("all", period).tokens;
-    return ["codex", "claude"]
+    return USAGE_CLIENTS
       .flatMap((name) => modelsOf(name, period))
       .map((model) => ({ ...model, share: total === 0 ? 0 : (model.tokens / total) * 100 }))
       .sort((left, right) => right.share - left.share);
@@ -187,6 +196,7 @@ const QUALITY_BASE = {
   all: [0.972, 0.026, 0.002],
   codex: [0.965, 0.032, 0.003],
   claude: [0.994, 0.006, 0],
+  antigravity: [0, 0, 1],
 };
 
 function qualityOf(client, period) {
@@ -200,8 +210,8 @@ function qualityOf(client, period) {
   }));
 }
 
-function providerQualityOf(period) {
-  return ["codex", "claude"].map((client) => ({
+function providerQualityOf(client, period) {
+  return ["codex", "claude"].filter((name) => client === "all" || name === client).map((client) => ({
     provider: client,
     cost: periodTotals(client, period).cost,
     share: QUALITY_BASE[client][0] * 100,
@@ -213,6 +223,7 @@ const PRICING = {
   all: { coverage: 98.6, unpricedEvents: 14, identifiers: ["customer-ranker-v1", "gpt-5.6-sol-preview"], reasons: PRICING_REASONS },
   codex: { coverage: 98.1, unpricedEvents: 14, identifiers: ["customer-ranker-v1", "gpt-5.6-sol-preview"], reasons: PRICING_REASONS },
   claude: { coverage: 100, unpricedEvents: 0, identifiers: [], reasons: [] },
+  antigravity: { coverage: 80, unpricedEvents: 2, identifiers: ["gemini-fixture-unpriced"], reasons: PRICING_REASONS },
 };
 
 // 执行档。Claude 只有标准档；未知档位是没有读到档位证据的那一部分。
@@ -220,6 +231,7 @@ const TIERS = {
   all: [["standard", 0.81], ["fast", 0.16], ["unknown", 0.03]],
   codex: [["standard", 0.77], ["fast", 0.19], ["unknown", 0.04]],
   claude: [["standard", 1]],
+  antigravity: [["unknown", 1]],
 };
 
 function tiersOf(client, period) {
@@ -303,6 +315,7 @@ const TITLES = ["计价改用 models.dev", "菜单栏逐页确认", "新增规�
 // 评审、只跑本地命令的会话归辅助，其余归工作。
 function sessionOrigin(client, random) {
   const draw = random();
+  if (client === "antigravity") return { kind: "work", model: "gemini-4-neon-xhigh" };
   if (client === "codex") {
     if (draw < 0.1) return { kind: "auxiliary", model: null, project: "@codex-background", minutes: null };
     return draw < 0.3 ? { kind: "auxiliary", model: "codex-auto-review" } : { kind: "work", model: draw < 0.85 ? "gpt-5.6-sol" : "gpt-5.5" };
@@ -315,7 +328,7 @@ function sessionOrigin(client, random) {
 function buildSessions() {
   const items = [];
   daily.forEach((row, dayIndex) => {
-    ["codex", "claude"].forEach((client, clientIndex) => {
+    USAGE_CLIENTS.forEach((client, clientIndex) => {
       const count = row[client].sessions;
       if (row[client].cost <= 0) return;
       const random = rng(dayIndex * 131 + clientIndex * 17 + 18);
@@ -530,7 +543,7 @@ export function scope(client, period) {
     models: modelsOf(client, period),
     tiers: tiersOf(client, period),
     quality: qualityOf(client, period),
-    providerQuality: providerQualityOf(period),
+    providerQuality: providerQualityOf(client, period),
     pricing: PRICING[client],
     daily: series,
     window: series.slice(DAYS - days),
@@ -540,7 +553,7 @@ export function scope(client, period) {
       { key: "cacheRead", value: totals.cacheRead, tone: "model-c" },
       { key: "cacheWrite", value: totals.cacheWrite, tone: "warn" },
     ].map((item) => ({ ...item, share: totals.tokens === 0 ? 0 : (item.value / totals.tokens) * 100 })),
-    clientSubtotals: ["codex", "claude"].map((name) => {
+    clientSubtotals: USAGE_CLIENTS.map((name) => {
       const part = periodTotals(name, period);
       return { client: name, cost: part.cost, tokens: part.tokens, share: totals.tokens === 0 ? 0 : (part.tokens / periodTotals("all", period).tokens) * 100 };
     }),
@@ -559,7 +572,7 @@ export function widgetScope(client, period) {
   };
 }
 
-export const rhythm = { all: buildRhythm("all"), codex: buildRhythm("codex"), claude: buildRhythm("claude") };
+export const rhythm = Object.fromEntries(CLIENTS.map((client) => [client, buildRhythm(client)]));
 
 // 趋势图按周期换用不同的桶：今日按小时，7 天与 30 天按日
 export function buckets(client, period) {
