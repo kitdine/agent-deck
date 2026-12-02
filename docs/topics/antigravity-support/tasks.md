@@ -16,7 +16,7 @@ created: 2026-12-01
 | ux/menubar.md | [x] | [x] |
 | ux/settings.md | [x] | [x] |
 | ux/widget.md | [x] | [x] |
-| architecture.md | [ ] | [ ] |
+| architecture.md | [x] | [x] |
 | tasks.md | [ ] | [ ] |
 
 本主题为 CLI、菜单栏、Settings 和 Widget 各声明一份 UX 文档，使用一份架构文档定义共享契约。实现任务在设计输入就绪后进入任务分解。
