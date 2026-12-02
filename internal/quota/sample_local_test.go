@@ -1340,6 +1340,30 @@ func (f *localSampleFixture) seedOrdinaryCache(t *testing.T, at time.Time, weekl
 		{WindowKey: "seven_day_model:old", UsedPercent: 55, WindowMinutes: 10080, ResetsAt: f.reset()},
 	}, nil)
 	requireQuotaOutcome(t, out, err, WriteCommitted)
+	f.seedOrdinaryCacheMetadata(t, at)
+}
+
+func (f *localSampleFixture) seedAccountWriteGateCache(t *testing.T, at time.Time) {
+	t.Helper()
+	// Seed the finished StatusLine rows directly. This test exercises sampling
+	// against an existing cache, so capture's write budget is unrelated to it.
+	fiveHourAt := timeValue(at.Add(-time.Second))
+	reset := timeValue(f.reset())
+	observedAt := timeValue(at)
+	f.exec(t, `INSERT OR REPLACE INTO quota_windows_v2 (
+		client, window_key, source, observed_at, window_minutes, used_percent, resets_at,
+		observed_reset_at, prior_used_percent, prior_observed_at
+	) VALUES
+		('claude', ?, 'claude_status_line', ?, 300, 20, ?, ?, 80, ?),
+		('claude', ?, 'claude_status_line', ?, 10080, 72, ?, '', NULL, NULL),
+		('claude', 'seven_day_model:old', 'claude_status_line', ?, 10080, 55, ?, '', NULL, NULL)`,
+		ClaudeWindowFiveHour, fiveHourAt, reset, fiveHourAt, timeValue(at.Add(-2*time.Second)),
+		ClaudeWindowSevenDay, observedAt, reset, observedAt, reset)
+	f.seedOrdinaryCacheMetadata(t, at)
+}
+
+func (f *localSampleFixture) seedOrdinaryCacheMetadata(t *testing.T, at time.Time) {
+	t.Helper()
 	timeText := timeValue(at)
 	backoff := timeValue(at.Add(time.Hour))
 	f.exec(t, `INSERT INTO quota_envelopes_v2(client) VALUES('claude') ON CONFLICT(client) DO NOTHING`)
@@ -1349,7 +1373,7 @@ func (f *localSampleFixture) seedOrdinaryCache(t *testing.T, at time.Time, weekl
 		usage_interval_seconds=1200,invalidated_at=?,invalidated_reason='context_changed' WHERE client='claude'`,
 		timeText, timeText, timeText, backoff, timeText, timeText)
 	var seeded bool
-	err = f.core.DB.QueryRow(`SELECT applicable=1 AND source='claude_status_line' AND observed_at=?
+	err := f.core.DB.QueryRow(`SELECT applicable=1 AND source='claude_status_line' AND observed_at=?
 		AND failure='probe_failed' AND failure_detail='fixture' AND failure_at=? AND failure_observed_at=?
 		AND backoff_until=? AND usage_attempted_at=? AND usage_unchanged_runs=1 AND usage_interval_seconds=1200
 		AND invalidated_at=? AND invalidated_reason='context_changed' FROM quota_envelopes_v2 WHERE client='claude'`,
@@ -1493,7 +1517,7 @@ func TestSampleClaudeAccountWriteGate(t *testing.T) {
 							slot = sampleLatest
 						}
 						at := f.now.Add(-time.Minute)
-						f.seedOrdinaryCache(t, at, 72)
+						f.seedAccountWriteGateCache(t, at)
 						before := f.cacheState(t)
 						f.writeSampleLogin(t, sampleCache(at, 30, f.reset()).withLogin(tc.before), tc.before)
 						f.sampleAccountReading(t, tc.after, source, time.Time{}, 48)
