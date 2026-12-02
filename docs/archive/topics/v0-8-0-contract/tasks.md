@@ -28,7 +28,7 @@ created: 2026-11-18
 
 用户决定 v0.8.0 不再发布、不再在本版本修复，最后一个版本为 `v0.8.0-rc.2`（`ba4252879b1c00f00cc36d21367e5919cfb10da2`）。版本验收（任务 2）没有执行，也不再需要，Beads `ad-v0-8-0-contract-closure` 与 `ad-v080` 已关闭；这不是正式版交付。三个成员的代码均已在 `main`，由后续版本发布。rc.2 阶段随 PR #97、#98、#100 进入 `main` 的计价目录、会话自动归类与菜单栏重构，其评审记录属于各自专题与修复记录。
 
-没有执行的项：`claude-local-quota` 的操作者门禁 G1–G7 与桌面 WidgetKit 验收（Beads `ad-claude-quota-real-acceptance`）。rc.2 中发现、延后到后续版本的缺陷：`ad-bug-reset-flyout-zero-height`、`ad-bug-scan-intermittent-busy`。待用户决定的产品问题：`ad-long-context-subscription-surcharge`。
+没有执行的项：`claude-local-quota` 的操作者门禁与桌面 WidgetKit 验收（Beads `ad-claude-quota-real-acceptance`）。rc.2 中发现、延后到后续版本的缺陷：`ad-bug-reset-flyout-zero-height`、`ad-bug-scan-intermittent-busy`。待用户决定的产品问题：`ad-long-context-subscription-surcharge`。
 
 ## 产品成员
 

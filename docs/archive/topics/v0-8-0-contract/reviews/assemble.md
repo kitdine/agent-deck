@@ -104,7 +104,7 @@ subject: assemble
 
 **主控材料**：全量 Go 与 vet 在 `32320840` 上通过，`d4054b12` 与它只差两份规格文档。整包 race 中 `cmd/agentdeck` 只有 `TestRunQuotaCaptureChainsAndPersists` 失败，没有数据竞争；该用例有 200 ms 存储预算，main `47973047` 同条件下也失败（20 次中 1 次），本分支 20 次全部通过，载体为 Beads `ad-bug-quota-capture-200ms-test-flake`。
 
-**排除范围**：成员任务内部未受影响的行为见 `docs/topics/claude-local-quota/reviews/`；第一批自身内容见第 1 轮；操作者门禁 G1–G7 与桌面 WidgetKit 验收尚未执行；压缩会话修复另行合入。完整 XCTest 与两个架构的 Swift 构建未在本轮重跑。
+**排除范围**：成员任务内部未受影响的行为见 `docs/topics/claude-local-quota/reviews/`；第一批自身内容见第 1 轮；Claude 额度的操作者门禁与桌面 WidgetKit 验收尚未执行；压缩会话修复另行合入。完整 XCTest 与两个架构的 Swift 构建未在本轮重跑。
 
 **门禁**：两批都合入后统一记录任务边界证据。本轮 PASS 只认证上述候选的装配兼容性。
 

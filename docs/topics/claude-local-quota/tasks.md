@@ -1,6 +1,7 @@
 ---
 status: active
 created: 2026-11-27
+updated: 2026-12-02
 ---
 
 # Claude 额度本地优先采集 — 任务
@@ -36,7 +37,7 @@ created: 2026-11-27
 
 实现开始前，先把 `main` 的 `4797304`（含额度换算与计价的第一批装配）合入 `feature/claude-local-quota`，以它作为架构所述的基线。行号以该提交为准；合入后行号漂移时，以符号为准。
 
-所有测试只用临时目录与合成夹具，不读取真实的 `~/.claude.json`、`~/.claude`、`~/.agentdeck` 或已安装应用的状态，不运行真实的 `claude` 命令，不调用账号接口，不读取凭据。需求「开放门禁」一节的 G1–G7 由操作者执行，开发者不代做；各任务在评审记录中引用门禁结果，或记录未执行。
+所有测试只用临时目录与合成夹具，不读取真实的 `~/.claude.json`、`~/.claude`、`~/.agentdeck` 或已安装应用的状态，不运行真实的 `claude` 命令，不调用账号接口，不读取凭据。需求「实机验收」一节的 G6 和 G7 由操作者执行，结果记入对应任务的评审记录。
 
 ## 实现边界
 
@@ -51,21 +52,21 @@ created: 2026-11-27
 - 依赖 `claude-quota-schema`。负责架构 A1、A2、A3 的 Go 部分与 A10 的身份降级，覆盖需求第 1、4、7、8 条中的身份与套餐。
 - 文件：新增 `internal/quota/` 下的本地配置读取（位置规则与 `CLAUDE_CONFIG_DIR` 关闭分支、8 MiB 上限、只取两段的流式解码、单个窗口可缺、结构失败分类、按 `(size, mtime)` 跳过重复解码、缓存有效性）；`internal/quota/testdata/claude-config-2.1.332.sample.json` 与 provenance 文件；比较值沿用 `identity_secret.go` 的 `deriveClaudeComparison`，调用方改传 `oauthAccount` 的邮箱与组织；`internal/quota/refresh_schedule.go` 的 `runGuardedClaude` 与 `internal/quota/identity_transition.go` 的 `ApplyClaudeIdentity` 改以本地读取的身份观测作输入，取代 `auth status` 定时观测，`identity_source` 写入 `claude_local_config` 或 `claude_auth_status`；`internal/quota/claude_identity.go` 的 `ProbeIdentity` 与 `classifyClaudeIdentity` 只作兜底，沿用失败退避；`plan_display.go` 新来源与 A3 投影表；`identity_snapshot.go` 中 `plan_sources_json` 的 v2 对象读写，旧数组照旧读取；`internal/desktop/subscription_identity.go` 按 `identity_source` 选择 `identity.source` 与套餐投影规则。
 - 不负责窗口写入（任务 3）与刷新调度（任务 4），也不改原生呈现（任务 7）。
-- 验收 L3：隔离夹具证明位置规则、上限、两段缺失与单窗缺失的区别、缓存账号不一致时整份作废、size 与 mtime 未变时不重复解码；比较值与 `auth status` 派生的值相同，升级后已存基线不触发重新确认；A3 投影表五行逐行覆盖，`claude_max` + `default_claude_max_5x` 为 `Claude Max 5x`；`oauthAccount` 缺失时走兜底并沿用 `classifyClaudeIdentity`；本地来源不可用时身份回到 v0.7.5 行为；隐私哨兵：原始邮箱、姓名、`accountUuid`、`organizationUuid` 不出现在库、日志、备份与错误文本中。评审记录引用门禁 G2、G4 的结果。
+- 验收 L3：隔离夹具证明位置规则、上限、两段缺失与单窗缺失的区别、缓存账号不一致时整份作废、size 与 mtime 未变时不重复解码；比较值与 `auth status` 派生的值相同，升级后已存基线不触发重新确认；A3 投影表五行逐行覆盖，`claude_max` + `default_claude_max_5x` 为 `Claude Max 5x`；`oauthAccount` 缺失时走兜底并沿用 `classifyClaudeIdentity`；本地来源不可用时身份回到 v0.7.5 行为；隐私哨兵：原始邮箱、姓名、`accountUuid`、`organizationUuid` 不出现在库、日志、备份与错误文本中。
 
 ### 3. `claude-local-windows`
 
 - 依赖 `claude-local-identity`。负责架构 A4、A5、A6、A7，覆盖需求第 5、6、9 条中的窗口、归属与普通观测去重。
 - 文件：`internal/quota/model.go`（`seven_day_model:*` 的 `ClaudeWindowMinutes`、`AttributionConfirmed` 对 Claude 改由投影计算）；按模型窗口的键与 slug 规则、`vendor_order`；`internal/quota/store.go` 中按来源限定的修剪取代无条件 `pruneWindows`，`account_evidence` 的取值；`CommitClaudeLocal`（`passive` 与 `usage_success`，`usage_success` 中的三个调度列更新由任务 4 调用时传入）；`CommitClaudeLocal`、`CommitClaudeUsage`、`CommitClaudeUsageFailure` 的周期序号检查改为 `<`；`identity_transition.go` 的 `invalidateClaude` 同时重置三个调度列；`identity_reconfirmation.go` 中 `CommitClaudeUsage` 的修剪改用新规则；`internal/desktop/subscription.go` 的 `sourceText`、失败取代、归属投影，以及 A9 表中已失效状态的无窗口取值（`QuotaContext` 非空时 `failure` 为 null、`reset_allowance_reason` 与 `plan_reason` 为 `not_reported`，桌面与 CLI 共用）；`internal/quota/alerts.go` 的失败取代；`internal/desktop/subscription_identity.go` 中 Claude 的 `quota_association`；`cmd/agentdeck/quota_capture.go` 与 `RecordStatusLineCapture` 的捕获门禁、只读密钥与事务内基线比对。
 - 不负责 `/usage` 之后的三路分支与调度（任务 4），也不改采样写入（任务 6）。
-- 验收 L3：同一 `fetchedAtMs` 重复读入不改写窗口、不触发重置提示；`claude_local_cache` 与 `claude_prose` 只修剪 `seven_day_model:*` 且遵守观测时间条件，StatusLine 从不修剪，缓存缺少共享窗口时已存 StatusLine 窗口保留；`CommitClaudeLocal` 在窗口为空、代次不符或周期更早时不改变任何状态；`passive` 保留五个失败列，`usage_success` 清空它们；同一周期内后续写入通过序号检查，更早周期被拒绝；换号时三个调度列重置；`/usage` 失败后更新的文件窗口在桌面投影与提醒中都取代失败；归属两个字段按 A6 覆盖来源混合、零窗口、StatusLine 比较值一致、不一致与缺失、尚无订阅基线，非 `identified` 时 `quota_association` 为 null；四种已失效原因下无窗口客户端的 `failure`、`reset_allowance_reason` 与 `plan_reason` 按 A9 取值，从未观测时仍为 `never_probed`；捕获门禁关闭时不读文件，密钥不存在时不创建。竞争测试覆盖捕获与刷新同时写入，`-race` 运行 `internal/quota` 与 `cmd/agentdeck` 的相关包。评审记录引用门禁 G3、G6 的结果；G3 未通过则账号隔离验收不通过。
+- 验收 L3：同一 `fetchedAtMs` 重复读入不改写窗口、不触发重置提示；`claude_local_cache` 与 `claude_prose` 只修剪 `seven_day_model:*` 且遵守观测时间条件，StatusLine 从不修剪，缓存缺少共享窗口时已存 StatusLine 窗口保留；`CommitClaudeLocal` 在窗口为空、代次不符或周期更早时不改变任何状态；`passive` 保留五个失败列，`usage_success` 清空它们；同一周期内后续写入通过序号检查，更早周期被拒绝；换号时三个调度列重置；`/usage` 失败后更新的文件窗口在桌面投影与提醒中都取代失败；归属两个字段按 A6 覆盖来源混合、零窗口、StatusLine 比较值一致、不一致与缺失、尚无订阅基线，非 `identified` 时 `quota_association` 为 null；四种已失效原因下无窗口客户端的 `failure`、`reset_allowance_reason` 与 `plan_reason` 按 A9 取值，从未观测时仍为 `never_probed`；捕获门禁关闭时不读文件，密钥不存在时不创建。竞争测试覆盖捕获与刷新同时写入，`-race` 运行 `internal/quota` 与 `cmd/agentdeck` 的相关包。评审记录引用门禁 G6 的结果。
 
 ### 4. `claude-refresh-policy`
 
 - 依赖 `claude-local-windows`。负责架构 A8 与 A10 的调度降级，覆盖需求第 2、3、4、8 条中的节拍与命令行。
 - Go 文件：`cmd/agentdeck/quota.go` 中 `desktop quota-refresh` 先读本地文件再决定是否运行 `/usage`，新增 `--local-only`（与 `--manual` 同时给出为输入错误）；`internal/quota/scheduler.go` 的到期规则、2 分钟补探节流、空闲加倍与恢复、三个调度列的读写、本地来源不可用时回到按间隔运行；`internal/quota/claude.go` 的 `DefaultClaudeProseTimeout` 改为 25 秒，文字解析器接受任意 `Current week (<model>)` 行并按 A4 生成按模型窗口，前两行之一缺失仍为 `parse_failed`；`/usage` 之后重读文件的三路分支；`internal/quota/refresh_schedule.go` 的 `RefreshTimeout` 50 秒，`refreshProbes`、`RefreshLockDeadline` 与 `usageBudget` 按 A8 的保留量重新推导。
 - Swift 文件：`apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift` 与 `AgentDeckApp.swift` 的 30 秒节拍调用；只处理 `.claude.json` 本身、防抖 1 秒的 FSEvents 监听；`EmbeddedHelperRunner.swift` 的 `--local-only` 调用、`DesktopRefreshCoordinator` 的复用规则（进行中的是 `--local-only` 时完整或手动刷新在其后再运行一次，反之复用），`quotaRefreshTimeout` 55 秒。
-- 验收 L3：虚拟时钟证明后台 `/usage` 四项到期条件、2 分钟限速、连续两次无变化才加倍且上限 60 分钟、实质变化或跨重置时恢复、手动刷新绕过间隔与退避但仍受门禁与单飞约束；`--local-only` 不运行任何探测；`fetchedAtMs` 前进与未前进两条路径、解析失败与探测失败；跨进程锁竞争与协调器复用规则的测试；缓存缺失与缓存不前进两种情形下，连续多个 30 秒节拍内 `/usage` 的次数受有效间隔约束；无法匹配的按模型行不影响前两行；Go 与 Swift 预算断言；两个架构的 Swift 构建。评审记录引用门禁 G1、G5、G7 的结果；G7 未执行时记为 Intel 平台的验收缺口。
+- 验收 L3：虚拟时钟证明后台 `/usage` 四项到期条件、2 分钟限速、连续两次无变化才加倍且上限 60 分钟、实质变化或跨重置时恢复、手动刷新绕过间隔与退避但仍受门禁与单飞约束；`--local-only` 不运行任何探测；`fetchedAtMs` 前进与未前进两条路径、解析失败与探测失败；跨进程锁竞争与协调器复用规则的测试；缓存缺失与缓存不前进两种情形下，连续多个 30 秒节拍内 `/usage` 的次数受有效间隔约束；无法匹配的按模型行不影响前两行；Go 与 Swift 预算断言；两个架构的 Swift 构建。评审记录引用 G7 的实测结果。
 
 ### 5. `claude-quota-cli`
 
@@ -91,5 +92,5 @@ created: 2026-11-27
 最后一个任务评审通过后、专题关闭前完成：
 
 - 按架构 A14 修订 `docs/specs/cli-design.md` 与 `docs/specs/cli-manual.md`，包括新的来源值、窗口键、Claude 的 `quota_association`、`agentdeck quota` 的本地读取与 JSON 消费者须容忍未知取值的约定；订阅额度探测、订阅账号与套餐辨识、额度换算三项契约修订落到 `docs/specs/`，不改写那些专题已有的文档。
-- 核对 G1–G7 的结果逐项记录在对应任务的评审记录中，或记录未执行的原因。
+- 实机结果见 [G6 窗口对账](reviews/claude-local-windows.md) 和 [G7 Intel 时限](reviews/claude-refresh-policy.md)。安装版大号 Quota 桌面验证记在 Beads `ad-claude-quota-real-acceptance`。
 - 查询专题完成门禁。专题由版本契约 `v0-8-0-contract` 的第二批装配并入 `main`。
