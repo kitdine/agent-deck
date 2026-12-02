@@ -167,6 +167,7 @@ type UsageRecord struct {
 	FailureOrderKnown bool
 	Detail            FailureDetail
 	Claude            ClaudeContext
+	Antigravity       ClaudeContext
 	claudeSchedule    ClaudeUsageSchedule
 }
 

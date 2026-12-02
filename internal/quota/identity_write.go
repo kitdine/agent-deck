@@ -26,47 +26,60 @@ func (s *Store) writeImmediate(ctx context.Context, limit time.Duration, refresh
 	entry := time.Now()
 	ctx, cancel := context.WithDeadline(ctx, entry.Add(limit))
 	defer cancel()
+	deadline, _ := ctx.Deadline()
+	// Anchor a parent deadline supplied as wall time to the monotonic entry.
+	deadline = entry.Add(deadline.Sub(entry))
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return WriteUnresolved, err
 	}
 	defer conn.Close()
+	if !refresh && !time.Now().Before(deadline) {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		return WriteUnresolved, context.DeadlineExceeded
+	}
 	var oldBusy int
 	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&oldBusy); err != nil {
 		return WriteUnresolved, err
 	}
-	deadline, _ := ctx.Deadline()
-	// Anchor a parent deadline supplied as wall time to this operation's
-	// monotonic entry time, even if acquiring the connection took a while.
-	deadline = entry.Add(deadline.Sub(entry))
-	var busy int64
-	if !refresh {
-		busy = max(0, time.Until(deadline).Milliseconds())
-	}
 	open := false
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+		cleanupDeadline := deadline
+		if refresh {
+			// A refresh writer that reaches its cutoff still rolls back and
+			// keeps its connection. Only the limit-bound writers share one
+			// deadline between the write and its cleanup.
+			cleanupDeadline = time.Now().Add(limit)
+		}
+		cleanup, cancel := context.WithDeadline(context.WithoutCancel(ctx), cleanupDeadline)
 		defer cancel()
-		rollbackErr := error(nil)
-		if open {
-			_, rollbackErr = conn.ExecContext(cleanup, "ROLLBACK")
-		}
-		_, restoreErr := conn.ExecContext(cleanup, fmt.Sprintf("PRAGMA busy_timeout=%d", oldBusy))
-		if rollbackErr != nil || restoreErr != nil {
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		}
+		cleanupImmediate(cleanup, conn, oldBusy, open, refresh)
 	}()
+	var busy int64
+	if !refresh {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return WriteUnresolved, context.DeadlineExceeded
+		}
+		busy = remaining.Milliseconds()
+	}
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout=%d", busy)); err != nil {
 		return WriteUnresolved, err
 	}
 	if refresh {
 		open, err = beginRefreshWrite(ctx, conn, deadline)
 	} else {
+		if !time.Now().Before(deadline) {
+			return WriteUnresolved, context.DeadlineExceeded
+		}
 		_, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE")
-		open = err == nil
+		open = err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 	}
 	if err != nil {
 		return WriteUnresolved, err
+	}
+	if !refresh && !time.Now().Before(deadline) {
+		return WriteUnresolved, context.DeadlineExceeded
 	}
 	changed, err := write(ctx, conn)
 	if err != nil {
@@ -75,11 +88,103 @@ func (s *Store) writeImmediate(ctx context.Context, limit time.Duration, refresh
 	if !changed {
 		return WriteDropped, nil
 	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+	if err := ctx.Err(); err != nil {
+		return WriteUnresolved, err
+	}
+	var witness commitWitness
+	if !refresh {
+		// Keep COMMIT cancellable so its automatic checkpoint respects the
+		// cutoff. Only a SQLite witness can recover a result masked by
+		// cancellation.
+		if witness.attach(conn) {
+			defer witness.detach(conn)
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return WriteUnresolved, context.DeadlineExceeded
+		}
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout=%d", remaining.Milliseconds())); err != nil {
+			return WriteUnresolved, err
+		}
+		// The clock can reach the cutoff before context cancellation is visible.
+		if !time.Now().Before(deadline) {
+			return WriteUnresolved, context.DeadlineExceeded
+		}
+		if err := ctx.Err(); err != nil {
+			return WriteUnresolved, err
+		}
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil && !witness.committed(err) {
 		return WriteUnresolved, err
 	}
 	open = false
 	return WriteCommitted, nil
+}
+
+// commitWitness records SQLite's own commit and rollback callbacks for one
+// COMMIT. SQLite calls the commit callback once the transaction holds every
+// lock it needs, and rolls the transaction back, calling the rollback
+// callback, if anything after that point fails.
+type commitWitness struct {
+	attached, began, undone bool
+}
+
+func (w *commitWitness) attach(conn *sql.Conn) bool {
+	_ = conn.Raw(func(driverConn any) error {
+		hooks, ok := driverConn.(sqlite.HookRegisterer)
+		if !ok {
+			return nil
+		}
+		hooks.RegisterCommitHook(func() int32 { w.began = true; return 0 })
+		hooks.RegisterRollbackHook(func() { w.undone = true })
+		w.attached = true
+		return nil
+	})
+	return w.attached
+}
+
+func (w *commitWitness) detach(conn *sql.Conn) {
+	_ = conn.Raw(func(driverConn any) error {
+		if hooks, ok := driverConn.(sqlite.HookRegisterer); ok {
+			hooks.RegisterCommitHook(nil)
+			hooks.RegisterRollbackHook(nil)
+		}
+		return nil
+	})
+}
+
+// committed reports whether a COMMIT whose result the driver replaced with
+// the context error was nevertheless completed by SQLite. Every other error
+// stands as returned.
+func (w *commitWitness) committed(err error) bool {
+	return w.began && !w.undone && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
+}
+
+func cleanupImmediate(ctx context.Context, conn *sql.Conn, oldBusy int, open, refresh bool) {
+	deadline, _ := ctx.Deadline()
+	run := func(statement string) bool {
+		// A driver call can consume the remaining budget while cancellation
+		// is still pending. Stop at the deadline even after the final restore.
+		if refresh || time.Now().Before(deadline) {
+			if _, err := conn.ExecContext(ctx, statement); err == nil && (refresh || time.Now().Before(deadline)) {
+				return true
+			}
+		}
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		return false
+	}
+	if open {
+		if !refresh {
+			remaining := max(0, time.Until(deadline).Milliseconds())
+			if !run(fmt.Sprintf("PRAGMA busy_timeout=%d", remaining)) {
+				return
+			}
+		}
+		if !run("ROLLBACK") {
+			return
+		}
+	}
+	run(fmt.Sprintf("PRAGMA busy_timeout=%d", oldBusy))
 }
 
 // beginRefreshWrite returns whether cleanup must roll back. Only a native
@@ -175,6 +280,12 @@ func currentQuotaCycle(ctx context.Context, q quotaSQL, cycle RefreshCycle) (boo
 // Legacy producers still operate on fresh state during the staged rollout.
 // Once guarded state exists an unguarded Claude writer cannot replace it.
 func legacyQuotaWriteAllowed(ctx context.Context, tx quotaSQL, client Client) (bool, error) {
+	if client == ClientAntigravity {
+		var guarded bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM quota_envelopes_v2
+			WHERE client='antigravity' AND (capture_gate<>'open_initial' OR context_generation<>0))`).Scan(&guarded)
+		return !guarded, err
+	}
 	if client != ClientClaude {
 		return true, nil
 	}

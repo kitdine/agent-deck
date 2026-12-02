@@ -7593,6 +7593,10 @@
       },
       "available": true,
       "reading": false,
+      "selected_clients": [
+        "codex",
+        "claude"
+      ],
       "clients": [
         {
           "plan_display": null,

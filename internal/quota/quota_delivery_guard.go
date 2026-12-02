@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/store"
 	"golang.org/x/sys/unix"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -31,11 +32,15 @@ var (
 // retains its ownership session and refresh lock throughout the cycle. No
 // directory descriptor is retained between reconciliation and the transition.
 type QuotaDeliveryGuard struct {
-	cycle  RefreshCycle
-	root   string
-	id     string
-	inode  deliveryInode
-	syncFD func(int) error
+	cycle       RefreshCycle
+	root        string
+	id          string
+	inode       deliveryInode
+	syncFD      func(int) error
+	client      Client
+	tryOnly     bool
+	refreshCore *store.Store
+	refreshLock *store.Lock
 }
 
 // StateRootID is the decimal dev:ino of the verified physical state directory.
@@ -146,7 +151,9 @@ func (g *QuotaDeliveryGuard) acquire(ctx context.Context, until time.Time, initi
 		return err
 	}
 	if initialize && g.cycle.owner == nil {
-		return ErrQuotaDeliveryUnavailable
+		if g.refreshCore == nil || g.refreshCore.CheckQuotaRefreshLock(g.refreshLock) != nil {
+			return ErrQuotaDeliveryUnavailable
+		}
 	}
 	if g.cycle.owner != nil {
 		if err := g.cycle.owner.checkCycle(g.cycle); err != nil {
@@ -181,17 +188,18 @@ func (g *QuotaDeliveryGuard) acquire(ctx context.Context, until time.Time, initi
 	if err != nil {
 		return err
 	}
-	inode, ok, err := deliveryBinding(dir)
+	names := g.layout()
+	inode, ok, err := names.binding(dir)
 	if err != nil || !ok || (g.inode != (deliveryInode{}) && g.inode != inode) {
 		return ErrQuotaDeliveryUnavailable
 	}
-	if err := checkDeliveryEntry(dir, deliveryName, inode, 1); err != nil {
+	if err := checkDeliveryEntry(dir, names.lock, inode, 1); err != nil {
 		return err
 	}
 	if err = a.budget(); err != nil {
 		return err
 	}
-	file, err := unix.Openat(dir, deliveryName, deliveryOpenFlags, 0)
+	file, err := unix.Openat(dir, names.lock, deliveryOpenFlags, 0)
 	if err != nil {
 		return ErrQuotaDeliveryUnavailable
 	}
@@ -207,6 +215,9 @@ func (g *QuotaDeliveryGuard) acquire(ctx context.Context, until time.Time, initi
 		}
 		if err != unix.EWOULDBLOCK && err != unix.EINTR {
 			return ErrQuotaDeliveryUnavailable
+		}
+		if g.tryOnly {
+			return ErrQuotaDeliveryBusy
 		}
 		select {
 		case <-ctx.Done():
@@ -244,13 +255,14 @@ func (g *QuotaDeliveryGuard) verifyAlertGuard(ctx context.Context) error {
 		return ErrQuotaDeliveryUnavailable
 	}
 	defer unix.Close(dir)
-	if err := checkDeliveryEntry(dir, deliveryName, g.inode, 1); err != nil {
+	name := g.layout().lock
+	if err := checkDeliveryEntry(dir, name, g.inode, 1); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	file, err := unix.Openat(dir, deliveryName, deliveryOpenFlags, 0)
+	file, err := unix.Openat(dir, name, deliveryOpenFlags, 0)
 	if err != nil {
 		return ErrQuotaDeliveryUnavailable
 	}
@@ -277,7 +289,11 @@ func (g *QuotaDeliveryGuard) checkDirectory(fd int) (string, error) {
 }
 
 func readQuotaEpoch(dir int) (Generation, bool) {
-	fd, err := unix.Openat(dir, quotaEpochName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	return (deliveryLayout{epoch: quotaEpochName}).readEpoch(dir)
+}
+
+func (names deliveryLayout) readEpoch(dir int) (Generation, bool) {
+	fd, err := unix.Openat(dir, names.epoch, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return 0, false
 	}
@@ -306,7 +322,8 @@ func (g *QuotaDeliveryGuard) publish(lock heldDeliveryGuard, next Generation) er
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return ErrQuotaDeliveryUnavailable
 	}
-	tmp := "." + quotaEpochName + "-" + hex.EncodeToString(nonce[:])
+	epoch := g.layout().epoch
+	tmp := "." + epoch + "-" + hex.EncodeToString(nonce[:])
 	fd, err := unix.Openat(dir, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
 		return ErrQuotaDeliveryUnavailable
@@ -327,7 +344,7 @@ func (g *QuotaDeliveryGuard) publish(lock heldDeliveryGuard, next Generation) er
 		err = g.syncFD(fd)
 	}
 	closeErr := unix.Close(fd)
-	if err != nil || closeErr != nil || g.verify(lock) != nil || unix.Renameat(dir, tmp, dir, quotaEpochName) != nil || g.syncFD(dir) != nil {
+	if err != nil || closeErr != nil || g.verify(lock) != nil || unix.Renameat(dir, tmp, dir, epoch) != nil || g.syncFD(dir) != nil {
 		return ErrQuotaDeliveryUnavailable
 	}
 	return g.verify(lock)

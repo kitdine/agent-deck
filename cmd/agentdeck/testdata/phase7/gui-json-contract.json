@@ -459,7 +459,48 @@
       "error_command": "desktop.quota-refresh"
     },
     "desktop.quota-settings": {
-      "success_schema": null,
+      "success_schema": {
+        "command": "string",
+        "data": {
+          "settings": {
+            "alerts": "boolean",
+            "clients": [
+              "string"
+            ],
+            "interval": "string",
+            "reading": "boolean",
+            "reset_notice": "boolean",
+            "statusline": "boolean",
+            "thresholds": [
+              "number"
+            ]
+          },
+          "statusline_clients": [
+            {
+              "can_restore": "boolean",
+              "client": "string",
+              "consent": "boolean",
+              "effective_capture": "boolean",
+              "fingerprint_matches": null,
+              "owner": "string",
+              "prior_command_present": "boolean",
+              "route_reason": "string"
+            }
+          ],
+          "statusline_restore": null,
+          "statusline_restores": [
+            {
+              "client": "string",
+              "error": null,
+              "outcome": "string"
+            }
+          ]
+        },
+        "generated_at": "string",
+        "partial": "boolean",
+        "schema_version": "number",
+        "warnings": []
+      },
       "error_schema": {
         "command": "string",
         "data": null,
@@ -476,7 +517,23 @@
       "error_command": "desktop.quota-settings"
     },
     "desktop.quota-statusline.disable": {
-      "success_schema": null,
+      "success_schema": {
+        "command": "string",
+        "data": {
+          "consent": "boolean",
+          "result": {
+            "client": "string",
+            "configuration_state": "string",
+            "outcome": "string",
+            "path": "string",
+            "trust_state": "string"
+          }
+        },
+        "generated_at": "string",
+        "partial": "boolean",
+        "schema_version": "number",
+        "warnings": []
+      },
       "error_schema": {
         "command": "string",
         "data": null,
@@ -493,7 +550,23 @@
       "error_command": "desktop.quota-statusline.disable"
     },
     "desktop.quota-statusline.enable": {
-      "success_schema": null,
+      "success_schema": {
+        "command": "string",
+        "data": {
+          "consent": "boolean",
+          "result": {
+            "client": "string",
+            "configuration_state": "string",
+            "outcome": "string",
+            "path": "string",
+            "trust_state": "string"
+          }
+        },
+        "generated_at": "string",
+        "partial": "boolean",
+        "schema_version": "number",
+        "warnings": []
+      },
       "error_schema": {
         "command": "string",
         "data": null,
@@ -1858,7 +1931,10 @@
               "mono": "number",
               "revision": "number"
             },
-            "reading": "boolean"
+            "reading": "boolean",
+            "selected_clients": [
+              "string"
+            ]
           },
           "usage": {
             "attribution_reasons": {
@@ -6499,7 +6575,101 @@
       "error_command": "provider.use"
     },
     "quota": {
-      "success_schema": null,
+      "success_schema": {
+        "command": "string",
+        "data": {
+          "available": "boolean",
+          "clients": [
+            {
+              "applicable": "boolean",
+              "applicable_reason": null,
+              "attribution_confirmed": "boolean",
+              "client": "string",
+              "failure": null,
+              "failure_detail": null,
+              "identity": {
+                "attempted_at": "string",
+                "current_until": "string",
+                "email_masked": "string",
+                "failure": null,
+                "failure_at": null,
+                "freshness": "string",
+                "observed_at": "string",
+                "organization_kind": null,
+                "organization_name": null,
+                "plan_display": {
+                  "basis": null,
+                  "name": null,
+                  "raw": [],
+                  "reason": "string",
+                  "short_name": null,
+                  "source": "string",
+                  "state": "string"
+                },
+                "quota_association": "string",
+                "source": "string",
+                "state": "string",
+                "unknown_reason": null
+              },
+              "observed_at": "string",
+              "observed_reset_at": null,
+              "plan": null,
+              "plan_display": null,
+              "plan_reason": "string",
+              "quota_context": null,
+              "reset_allowance": null,
+              "reset_allowance_reason": "string",
+              "source": "string",
+              "stale": "boolean",
+              "tightest_window_key": "string",
+              "windows": [
+                {
+                  "key": "string",
+                  "label": "string",
+                  "observed_at": "string",
+                  "pool_key": null,
+                  "precision_pp": null,
+                  "remaining_amount": "number",
+                  "resets_at": "string",
+                  "resets_at_reason": null,
+                  "source": "string",
+                  "used_percent": "number",
+                  "window_minutes": null,
+                  "window_minutes_reason": "string"
+                },
+                {
+                  "key": "string",
+                  "label": "string",
+                  "observed_at": "string",
+                  "pool_key": null,
+                  "precision_pp": null,
+                  "remaining_amount": "number",
+                  "resets_at": null,
+                  "resets_at_reason": "string",
+                  "source": "string",
+                  "used_percent": null,
+                  "window_minutes": null,
+                  "window_minutes_reason": "string"
+                }
+              ]
+            }
+          ],
+          "projection": {
+            "boot": "string",
+            "core_epoch": "number",
+            "mono": "number",
+            "revision": "number"
+          },
+          "reading": "boolean",
+          "selected_clients": [
+            "string"
+          ]
+        },
+        "generated_at": "string",
+        "partial": "boolean",
+        "schema_version": "number",
+        "warnings": []
+      },
       "error_schema": {
         "command": "string",
         "data": null,

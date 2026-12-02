@@ -1,0 +1,14 @@
+{
+  "email": "synthetic.account@example.invalid",
+  "conversation_id": "a1000000-0000-4000-8000-000000000001",
+  "plan_tier": "sentinel_unverified_plan",
+  "banked_resets": {"total_remaining": 5, "claimable_count": 2},
+  "context_window": {"remaining_fraction": 0.01},
+  "quota": {
+    "z-native-bucket": {"remaining_fraction": 0.25, "remaining_amount": 0, "reset_time": "2026-12-03T12:00:00+02:00", "reset_in_seconds": 30},
+    "a-native-bucket": {"remaining_fraction": 1.01, "remaining_amount": 120, "reset_time": "unknown", "reset_in_seconds": 42},
+    "unreported-bucket": {"remaining_fraction": null, "remaining_amount": "128", "reset_in_seconds": -1},
+    "off-bucket": {"disabled": true, "remaining_fraction": 0.5},
+    "invalid-bucket": {"disabled": "false", "remaining_fraction": 0.75}
+  }
+}

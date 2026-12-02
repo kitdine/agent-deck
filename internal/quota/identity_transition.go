@@ -68,12 +68,19 @@ func (s *Store) CommittedClaudeContext(ctx context.Context, cycle RefreshCycle) 
 }
 
 func readClaudeContext(ctx context.Context, q quotaSQL) (state ClaudeContext, seq CycleSeq, err error) {
+	return readClientQuotaContext(ctx, q, ClientClaude)
+}
+
+func readClientQuotaContext(ctx context.Context, q quotaSQL, client Client) (state ClaudeContext, seq CycleSeq, err error) {
 	var at string
 	err = q.QueryRowContext(ctx, `SELECT context_generation,confirmed_generation,capture_gate,capture_open_boot,
-		capture_open_mono,invalidated_at,invalidated_reason,cycle_seq FROM quota_envelopes_v2 WHERE client='claude'`).
+		capture_open_mono,invalidated_at,invalidated_reason,cycle_seq FROM quota_envelopes_v2 WHERE client=?`, client).
 		Scan(&state.Generation, &state.ConfirmedGeneration, &state.Gate, &state.OpenedAt.Boot,
 			&state.OpenedAt.Mono, &at, &state.Invalidation, &seq)
 	if errors.Is(err, sql.ErrNoRows) {
+		if client == ClientAntigravity {
+			return ClaudeContext{Gate: CaptureBlocked, ConfirmedGeneration: -1}, 0, nil
+		}
 		return ClaudeContext{Gate: CaptureOpenInitial, ConfirmedGeneration: -1}, 0, nil
 	}
 	if err == nil && at != "" {

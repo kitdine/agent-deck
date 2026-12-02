@@ -1,10 +1,11 @@
 package quota
 
 const (
-	PlanSourceClaudeAuthStatus  PlanSource = "claude_auth_status"
-	PlanSourceClaudeLocalConfig PlanSource = "claude_local_config"
-	PlanSourceCodexAccountRead  PlanSource = "codex_account_read"
-	PlanSourceCodexRateLimits   PlanSource = "codex_rate_limits"
+	PlanSourceClaudeAuthStatus      PlanSource = "claude_auth_status"
+	PlanSourceClaudeLocalConfig     PlanSource = "claude_local_config"
+	PlanSourceCodexAccountRead      PlanSource = "codex_account_read"
+	PlanSourceCodexRateLimits       PlanSource = "codex_rate_limits"
+	PlanSourceAntigravityStatusLine PlanSource = "antigravity_statusline"
 
 	PlanKnown    PlanState = "known"
 	PlanRawOnly  PlanState = "raw_only"

@@ -417,7 +417,7 @@ func TestQuotaCommandLocalProjectionTiedWindowsMatchRefresh(t *testing.T) {
 		t.Fatalf("tied tightest window: %+v", got)
 	}
 	opus := got.Windows[2]
-	if opus.UsedPercent != 41 || opus.ResetsAt == nil || *opus.ResetsAt != "2026-08-18T19:30:00Z" ||
+	if opus.UsedPercent == nil || *opus.UsedPercent != 41 || opus.ResetsAt == nil || *opus.ResetsAt != "2026-08-18T19:30:00Z" ||
 		got.ObservedResetAt == nil || *got.ObservedResetAt != "2026-08-18T14:27:00Z" {
 		t.Fatalf("the listed Opus window lost its stored value or reset: %+v", got)
 	}

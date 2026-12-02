@@ -54,16 +54,18 @@ type Stored struct {
 
 // Accept reports whether next should replace existing at the persistence
 // boundary, per C5's source precedence: a newer observation always wins; at
-// equal age, only the status-line route may replace a non-status-line one.
-// An older observation, or an equal-age non-status-line observation arriving
-// after a status-line one, is rejected — arrival order at the store must not
-// override C5 (QD-R1-F1).
+// equal age, the preferred source is selected independently for each client.
 func Accept(existing, next Observation) bool {
 	switch {
 	case next.ObservedAt.After(existing.ObservedAt):
 		return true
 	case next.ObservedAt.Equal(existing.ObservedAt):
-		return next.Source == SourceClaudeStatusLine && existing.Source != SourceClaudeStatusLine
+		preferred := SourceClaudeStatusLine
+		if next.Client == ClientAntigravity || next.Source == SourceAntigravityQuota ||
+			next.Source == SourceAntigravityStatusLine {
+			preferred = SourceAntigravityQuota
+		}
+		return next.Source == preferred && existing.Source != preferred
 	default:
 		return false
 	}
@@ -95,6 +97,14 @@ func ApplyObservation(existing *Stored, next Observation) (updated Stored, obser
 		return Stored{Latest: next}, time.Time{}, false
 	}
 	prior := existing.Latest
+	if prior.Disabled || next.Disabled || !prior.hasKnownPercent() || !next.hasKnownPercent() {
+		return Stored{Latest: next, Prior: existing.Prior}, time.Time{}, false
+	}
+	if next.Client == ClientAntigravity &&
+		(prior.PoolKey == nil || next.PoolKey == nil || *prior.PoolKey != *next.PoolKey ||
+			prior.ResetsAt.IsZero() || next.ResetsAt.IsZero() || next.ResetsAt.Before(prior.ResetsAt)) {
+		return Stored{Latest: next, Prior: existing.Prior}, time.Time{}, false
+	}
 	decrease := prior.UsedPercent - next.UsedPercent
 	if prior.Source == next.Source {
 		resetObserved = decrease > 0
@@ -118,10 +128,7 @@ func SelectObservation(candidates []Observation) (Observation, bool) {
 		switch {
 		case !found:
 			best, found = c, true
-		case c.ObservedAt.After(best.ObservedAt):
-			best = c
-		case c.ObservedAt.Equal(best.ObservedAt) &&
-			c.Source == SourceClaudeStatusLine && best.Source != SourceClaudeStatusLine:
+		case Accept(best, c):
 			best = c
 		}
 	}

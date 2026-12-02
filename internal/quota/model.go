@@ -23,10 +23,12 @@ const (
 type Source string
 
 const (
-	SourceCodex            Source = "codex"
-	SourceClaudeStatusLine Source = "claude_status_line"
-	SourceClaudeProse      Source = "claude_prose"
-	SourceClaudeLocalCache Source = "claude_local_cache"
+	SourceCodex                 Source = "codex"
+	SourceClaudeStatusLine      Source = "claude_status_line"
+	SourceClaudeProse           Source = "claude_prose"
+	SourceClaudeLocalCache      Source = "claude_local_cache"
+	SourceAntigravityStatusLine Source = "antigravity_statusline"
+	SourceAntigravityQuota      Source = "antigravity_quota"
 )
 
 // Reason is architecture.md C6's closed set of causes for an absent or
@@ -35,13 +37,17 @@ const (
 type Reason string
 
 const (
-	ReasonNotReported   Reason = "not_reported"
-	ReasonNotOfficial   Reason = "not_official"
-	ReasonNeverProbed   Reason = "never_probed"
-	ReasonProbeFailed   Reason = "probe_failed"
-	ReasonParseFailed   Reason = "parse_failed"
-	ReasonNotConsented  Reason = "not_consented"
-	ReasonProbeDisabled Reason = "probe_disabled"
+	ReasonNotReported     Reason = "not_reported"
+	ReasonNotOfficial     Reason = "not_official"
+	ReasonNeverProbed     Reason = "never_probed"
+	ReasonProbeFailed     Reason = "probe_failed"
+	ReasonParseFailed     Reason = "parse_failed"
+	ReasonNotConsented    Reason = "not_consented"
+	ReasonProbeDisabled   Reason = "probe_disabled"
+	ReasonNonSubscription Reason = "non_subscription"
+	ReasonRouteConflict   Reason = "route_conflict"
+	ReasonRouteUnknown    Reason = "route_unknown"
+	ReasonSignedOut       Reason = "signed_out"
 )
 
 // Reasons enumerates the closed set exhaustively, so a caller can validate
@@ -54,6 +60,10 @@ var Reasons = []Reason{
 	ReasonParseFailed,
 	ReasonNotConsented,
 	ReasonProbeDisabled,
+	ReasonNonSubscription,
+	ReasonRouteConflict,
+	ReasonRouteUnknown,
+	ReasonSignedOut,
 }
 
 // Valid reports whether r is a member of the closed Reason set.
@@ -165,8 +175,16 @@ func AllowedAge(windowMinutes int, probeInterval time.Duration) time.Duration {
 // stale sibling the card still shows.
 func Stale(now time.Time, windows []Window, probeInterval time.Duration) bool {
 	var shortest *Window
+	var oldestAntigravity time.Time
 	for i := range windows {
 		w := &windows[i]
+		if w.Disabled {
+			continue
+		}
+		if (w.Source == SourceAntigravityStatusLine || w.Source == SourceAntigravityQuota) &&
+			(oldestAntigravity.IsZero() || w.ObservedAt.Before(oldestAntigravity)) {
+			oldestAntigravity = w.ObservedAt
+		}
 		if w.WindowMinutesReason != "" {
 			continue
 		}
@@ -178,7 +196,7 @@ func Stale(now time.Time, windows []Window, probeInterval time.Duration) bool {
 		}
 	}
 	if shortest == nil {
-		return false
+		return !oldestAntigravity.IsZero() && now.Sub(oldestAntigravity) > 2*probeInterval
 	}
 	return now.Sub(shortest.ObservedAt) > AllowedAge(shortest.WindowMinutes, probeInterval)
 }

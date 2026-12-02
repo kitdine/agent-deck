@@ -330,6 +330,7 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	observed["watch"] = watchContract
 	captureCommandErrorContracts(t, state, observed)
 	captureQuotaSampleSuccessContracts(t, filepath.Join(root, "quota-sample-state"), runStateJSON)
+	captureAntigravityQuotaContracts(t, filepath.Join(root, "antigravity-quota-state"), home, runStateJSON)
 	noNativeExecution()
 	for _, contents := range [][]byte{snapshot, agyScope, nativeInventory, nativeExtension, search, restoredOutput.Bytes()} {
 		for _, private := range []string{"phase7-e2e-secret", "FauxPrivateThought", "FauxPrivateCommand", "FauxPrivateExtensionValue"} {
@@ -351,6 +352,57 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 		return
 	}
 	assertCommandContracts(t, fixture.Contracts, observed)
+}
+
+func captureAntigravityQuotaContracts(t *testing.T, state, home string, runStateJSON func(string, string, string, ...string) []byte) {
+	t.Helper()
+	cfg := writeAntigravitySettings(t, home, `{"statusLine":{"type":"command","command":"cat","enabled":true},"keep":"faux-private-native-setting"}`)
+	settings := runStateJSON(state, "desktop.quota-settings", "", "desktop", "quota-settings", "--reading", "on", "--clients", "antigravity")
+	enabled := runStateJSON(state, "desktop.quota-statusline.enable", "", "desktop", "quota-statusline", "enable", "--client", "antigravity")
+	const first = `{"email":"faux.private.account@example.invalid","plan_tier":"faux_unverified_plan","quota":{"faux-native-first-bucket":{"remaining_fraction":0.25,"remaining_amount":0,"reset_in_seconds":42}}}`
+	const partial = `{"quota":{"faux-native-second-bucket":{"remaining_amount":120}}}`
+	for _, payload := range []string{first, partial} {
+		var stdout bytes.Buffer
+		if err := run([]string{"--state-dir", state, "quota", "capture", "--client", "antigravity"}, strings.NewReader(payload), &stdout); err != nil || stdout.String() != payload {
+			t.Fatalf("Antigravity capture chain did not preserve stdin: %v", err)
+		}
+	}
+	read := runStateJSON(state, "quota", "", "quota")
+	var observed struct {
+		Data desktop.SubscriptionSnapshot
+	}
+	if err := json.Unmarshal(read, &observed); err != nil {
+		t.Fatal(err)
+	}
+	if len(observed.Data.Clients) != 1 || observed.Data.SelectedClients == nil || len(*observed.Data.SelectedClients) != 1 {
+		t.Fatalf("Antigravity quota selection = %+v", observed.Data)
+	}
+	projected := observed.Data.Clients[0]
+	if len(projected.Windows) != 2 || projected.Identity == nil || projected.Identity.State != "identified" ||
+		projected.AttributionConfirmed || projected.TightestWindowKey == nil ||
+		!bytes.Contains(read, []byte(`"used_percent":null`)) || !bytes.Contains(read, []byte(`"remaining_amount":120`)) {
+		t.Fatalf("Antigravity partial quota wire = %+v", projected)
+	}
+	var text bytes.Buffer
+	if err := run([]string{"--state-dir", state, "quota"}, bytes.NewReader(nil), &text); err != nil ||
+		!strings.Contains(text.String(), "Antigravity, plan not reported, via Antigravity status line") ||
+		!strings.Contains(text.String(), "—  reset time not reported") || strings.Contains(text.String(), "120") {
+		t.Fatalf("Antigravity quota text = %q, %v", text.String(), err)
+	}
+	disabled := runStateJSON(state, "desktop.quota-statusline.disable", "", "desktop", "quota-statusline", "disable", "--client", "antigravity")
+	runStateJSON(state, "desktop.quota-statusline.enable", "", "desktop", "quota-statusline", "enable", "--client", "antigravity")
+	restored := runStateJSON(state, "desktop.quota-settings", "", "desktop", "quota-settings", "--reading", "off")
+	for _, body := range [][]byte{settings, enabled, read, text.Bytes(), disabled, restored} {
+		for _, secret := range []string{home, state, "faux.private.account@example.invalid", "faux-native-", "faux_unverified_plan", "faux-private-native-setting", `"command":"cat"`} {
+			if bytes.Contains(body, []byte(secret)) {
+				t.Fatal("Antigravity quota projection disclosed private fixture content")
+			}
+		}
+	}
+	raw, err := os.ReadFile(cfg)
+	if err != nil || !bytes.Contains(raw, []byte(`"command":"cat"`)) || bytes.Contains(raw, []byte("quota capture")) {
+		t.Fatalf("Antigravity prior config did not restore: %v", err)
+	}
 }
 
 func captureQuotaSampleSuccessContracts(t *testing.T, state string, runStateJSON func(string, string, string, ...string) []byte) {

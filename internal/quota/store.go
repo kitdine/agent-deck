@@ -341,9 +341,13 @@ func (r *SnapshotReader) Windows(ctx context.Context, client Client) ([]Window, 
 		return nil, nil
 	}
 	table, columns := quotaWindowReadShape(r.version.Schema)
+	generationFilter := ""
+	if client == ClientAntigravity && r.version.Schema >= store.AntigravitySchemaVersion {
+		generationFilter = " AND context_generation=COALESCE((SELECT context_generation FROM quota_envelopes_v2 WHERE client='antigravity'),0)"
+	}
 	rows, err := r.tx.QueryContext(ctx, `SELECT window_key, source, observed_at, vendor_order, window_minutes,
 			window_minutes_reason, label, used_percent, resets_at, observed_reset_at, `+columns+`
-		FROM `+table+` WHERE client = ? ORDER BY vendor_order, window_key`, string(client))
+		FROM `+table+` WHERE client = ?`+generationFilter+` ORDER BY vendor_order, window_key`, string(client))
 	if err != nil {
 		return nil, err
 	}
@@ -749,6 +753,9 @@ func (r *SnapshotReader) Usage(ctx context.Context, client Client) (usage UsageR
 		if usage.Claude.InvalidatedAt, err = time.Parse(timeLayout, invalidatedAt); err != nil {
 			return UsageRecord{}, false, err
 		}
+	}
+	if client == ClientAntigravity {
+		usage.Antigravity, usage.Claude = usage.Claude, ClaudeContext{}
 	}
 	if client == ClientCodex && rec.Plan != "" && !safePlanToken(rec.Plan) {
 		rec.Plan, rec.PlanReason, planUnsafe = "", ReasonNotReported, true

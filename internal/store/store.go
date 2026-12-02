@@ -353,6 +353,7 @@ type Store struct {
 	releaseReadPool func() error
 	closeOnce       sync.Once
 	closeErr        error
+	existingFile    fs.FileInfo
 }
 
 type stateLock interface {
@@ -373,6 +374,16 @@ func Open(ctx context.Context, stateRoot string) (*Store, error) {
 // missing root or database. Background derived-cache publication uses it so a
 // detached worker can never resurrect state that its owner has removed.
 func OpenExisting(ctx context.Context, stateRoot string) (*Store, error) {
+	return openExisting(ctx, stateRoot, false)
+}
+
+// OpenExistingCurrent applies OpenExisting's admission rules to short writes
+// that cannot migrate, prepare files, or wait behind an open or restore.
+func OpenExistingCurrent(ctx context.Context, stateRoot string) (*Store, error) {
+	return openExisting(ctx, stateRoot, true)
+}
+
+func openExisting(ctx context.Context, stateRoot string, currentOnly bool) (*Store, error) {
 	stateRoot, err := platform.GuardStateRoot(stateRoot)
 	if err != nil {
 		return nil, err
@@ -392,9 +403,59 @@ func OpenExisting(ctx context.Context, stateRoot string) (*Store, error) {
 	if !file.Mode().IsRegular() || file.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("existing core database is not a regular private file")
 	}
+	if currentOnly {
+		return openCurrentExistingCore(ctx, stateRoot, path, file)
+	}
 	return openAtExistingRoot(ctx, stateRoot, func(ctx context.Context, stateRoot string, timeout time.Duration) (stateLock, error) {
 		return AcquireLock(ctx, stateRoot, timeout)
 	}, false, CurrentSchemaVersion)
+}
+
+func openCurrentExistingCore(ctx context.Context, root, path string, file fs.FileInfo) (*Store, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok || file.Mode().Perm() != platform.FileMode {
+		return nil, errors.New("current-only core open requires a deadline and a private database")
+	}
+	lock, err := acquireNamedLockBefore(ctx, root, "state.lock", 0, lockProcessAlive, tryLockReclaimFile, deadline, time.After)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Release()
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_pragma=busy_timeout(0)&_pragma=foreign_keys(1)&_pragma=temp_store(2)"}
+	db, err := openWritableSQL(dsn.String(), "core")
+	if err != nil {
+		return nil, err
+	}
+	result := &Store{DB: db, path: path, existingFile: file}
+	var version int
+	var journal string
+	if err := db.QueryRowContext(ctx, "SELECT version FROM schema_metadata").Scan(&version); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if version != CurrentSchemaVersion {
+		db.Close()
+		if version > CurrentSchemaVersion {
+			return nil, &SchemaAhead{Stored: version, Supported: CurrentSchemaVersion}
+		}
+		return nil, errors.New("current-only core open requires a migrated database")
+	}
+	err = db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journal)
+	if err != nil || journal != "wal" || result.CheckExistingCore() != nil {
+		db.Close()
+		return nil, errors.New("existing core changed or is unavailable for passive capture")
+	}
+	return result, nil
+}
+
+// CheckExistingCore rejects replacement of the database opened in current-only
+// mode, including replacement at the same path.
+func (s *Store) CheckExistingCore() error {
+	info, err := os.Lstat(s.path)
+	if err != nil || s.existingFile == nil || !os.SameFile(s.existingFile, info) || info.Mode().Perm() != platform.FileMode {
+		return errors.New("existing core database changed")
+	}
+	return nil
 }
 
 type alreadyHeldLock struct{}
@@ -552,6 +613,10 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
+		if s.existingFile != nil {
+			s.closeErr = s.DB.Close()
+			return
+		}
 		if s.releaseReadPool != nil {
 			s.closeErr = s.releaseReadPool()
 			return
@@ -623,6 +688,12 @@ var ErrSettingsSecureFilesFailed = errors.New("settings persisted but securing t
 // SaveSettings, for example) cannot leave the settings table with only some
 // of them written when a later key in the batch fails to persist.
 func (s *Store) SetSettings(ctx context.Context, values map[string]string) error {
+	return s.SetSettingsAnd(ctx, values, nil)
+}
+
+// SetSettingsAnd commits settings and any state derived from their transition
+// in the same transaction.
+func (s *Store) SetSettingsAnd(ctx context.Context, values map[string]string, update func(*sql.Tx) error) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -630,6 +701,11 @@ func (s *Store) SetSettings(ctx context.Context, values map[string]string) error
 	defer tx.Rollback()
 	for key, value := range values {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE settings.value IS NOT excluded.value`, key, value); err != nil {
+			return err
+		}
+	}
+	if update != nil {
+		if err := update(tx); err != nil {
 			return err
 		}
 	}

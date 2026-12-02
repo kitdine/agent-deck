@@ -1,21 +1,34 @@
 package quota
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
 
 func TestReasonSetIsExhaustiveAndClosed(t *testing.T) {
+	// The four Antigravity route and identity reasons follow the existing
+	// members. Wire values and order are part of the contract.
 	want := []Reason{
-		ReasonNotReported, ReasonNotOfficial, ReasonNeverProbed, ReasonProbeFailed,
-		ReasonParseFailed, ReasonNotConsented, ReasonProbeDisabled,
+		"not_reported", "not_official", "never_probed", "probe_failed",
+		"parse_failed", "not_consented", "probe_disabled",
+		"non_subscription", "route_conflict", "route_unknown", "signed_out",
 	}
-	if len(Reasons) != len(want) {
-		t.Fatalf("Reasons has %d members, want %d", len(Reasons), len(want))
+	if !slices.Equal(Reasons, want) {
+		t.Fatalf("Reasons = %q, want %q", Reasons, want)
 	}
 	for _, r := range want {
 		if !r.Valid() {
 			t.Errorf("declared member %q reports invalid", r)
+		}
+	}
+	for i, r := range []Reason{
+		ReasonNotReported, ReasonNotOfficial, ReasonNeverProbed, ReasonProbeFailed,
+		ReasonParseFailed, ReasonNotConsented, ReasonProbeDisabled,
+		ReasonNonSubscription, ReasonRouteConflict, ReasonRouteUnknown, ReasonSignedOut,
+	} {
+		if r != want[i] {
+			t.Errorf("declared constant %d = %q, want %q", i, r, want[i])
 		}
 	}
 	if Reason("probe_disabled") != ReasonProbeDisabled {

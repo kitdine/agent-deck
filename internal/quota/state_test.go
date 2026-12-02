@@ -161,6 +161,62 @@ func TestApplyObservationSameSourceAnyDecreaseIsAReset(t *testing.T) {
 	}
 }
 
+func TestAntigravityObservationPrecedenceInBothOrders(t *testing.T) {
+	at := time.Now().UTC()
+	for _, pair := range []struct {
+		client    Client
+		low, high Source
+	}{
+		{ClientAntigravity, SourceAntigravityStatusLine, SourceAntigravityQuota},
+		{ClientClaude, SourceClaudeProse, SourceClaudeStatusLine},
+	} {
+		low := Observation{Client: pair.client, Source: pair.low, ObservedAt: at}
+		high := Observation{Client: pair.client, Source: pair.high, ObservedAt: at}
+		if !Accept(low, high) || Accept(high, low) {
+			t.Fatalf("%s persistence tie-break did not favor %q", pair.client, pair.high)
+		}
+		for _, candidates := range [][]Observation{{low, high}, {high, low}} {
+			if selected, ok := SelectObservation(candidates); !ok || selected.Source != pair.high {
+				t.Fatalf("%s selection = %+v, %v", pair.client, selected, ok)
+			}
+		}
+		low.ObservedAt = at.Add(time.Nanosecond)
+		if !Accept(high, low) {
+			t.Fatal("source priority displaced a newer observation")
+		}
+	}
+}
+
+func TestApplyObservationAntigravityRejectsUnknownOrDisabledComparison(t *testing.T) {
+	at := time.Now().UTC()
+	pool := "verified-fixture"
+	first := Observation{Client: ClientAntigravity, Source: SourceAntigravityStatusLine, UsedPercentKnown: true,
+		UsedPercent: 80, ObservedAt: at, ResetsAt: at.Add(time.Hour), PoolKey: &pool}
+	next := first
+	next.UsedPercent, next.ObservedAt = 10, at.Add(time.Minute)
+	history := first
+	history.ObservedAt = at.Add(-time.Minute)
+	for _, change := range []func(*Observation){
+		func(w *Observation) { w.UsedPercentKnown = false },
+		func(w *Observation) { w.Disabled = true },
+		func(w *Observation) { w.PoolKey = nil },
+	} {
+		for _, changePrior := range []bool{true, false} {
+			existing := Stored{Latest: first, Prior: &history}
+			candidate := next
+			if changePrior {
+				change(&existing.Latest)
+			} else {
+				change(&candidate)
+			}
+			updated, resetTime, reset := ApplyObservation(&existing, candidate)
+			if reset || !resetTime.IsZero() || updated.Prior != &history || updated.Latest != candidate {
+				t.Fatalf("ineligible comparison replaced history: %+v, %v, %t", updated, resetTime, reset)
+			}
+		}
+	}
+}
+
 func TestAntigravityQuotaWindowRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	core, err := store.Open(ctx, t.TempDir())

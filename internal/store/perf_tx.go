@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/kitdine/agent-deck/internal/perftrace"
+	"modernc.org/sqlite"
 )
 
 // openWritableSQL opens a writable database. With measurement recording on,
@@ -44,10 +45,19 @@ func (c tracedConnector) Connect(context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &tracedConn{Conn: conn, domain: c.domain}, nil
+	traced := &tracedConn{Conn: conn, domain: c.domain}
+	if hooks, ok := conn.(sqlite.HookRegisterer); ok {
+		return &tracedHookConn{tracedConn: traced, HookRegisterer: hooks}, nil
+	}
+	return traced, nil
 }
 
 func (c tracedConnector) Driver() driver.Driver { return c.base }
+
+type tracedHookConn struct {
+	*tracedConn
+	sqlite.HookRegisterer
+}
 
 // tracedConn forwards every optional interface the SQLite driver implements,
 // so database/sql takes the same code paths as without tracing.

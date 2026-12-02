@@ -7,6 +7,10 @@
   },
   "available": true,
   "reading": true,
+  "selected_clients": [
+    "codex",
+    "claude"
+  ],
   "clients": [
     {
       "plan_display": {

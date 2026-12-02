@@ -496,6 +496,7 @@ func TestSessionShowActivityReadsOnlySafeMetadataOnDemand(t *testing.T) {
 	if err := run([]string{"--state-dir", state, "session", "scan"}, bytes.NewReader(nil), &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
+	waitForScanCheckpoint(t, state)
 	for _, format := range []string{"text", "json"} {
 		var output bytes.Buffer
 		args := []string{"--state-dir", state}

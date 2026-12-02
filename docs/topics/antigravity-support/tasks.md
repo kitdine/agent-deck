@@ -28,7 +28,7 @@ created: 2026-12-01
 | 1. `agy-schema-backup` | [x] | [x] |
 | 2. `agy-native-sources` | [x] | [x] |
 | 3. `agy-observation-views` | [x] | [x] |
-| 4. `agy-statusline` | [ ] | [ ] |
+| 4. `agy-statusline` | [x] | [x] |
 | 5. `agy-manual-refresh` | [ ] | [ ] |
 | 6. `agy-quota-measurement` | [ ] | [ ] |
 | 7. `agy-desktop-app` | [ ] | [ ] |

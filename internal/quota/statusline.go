@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -19,6 +20,10 @@ import (
 // calling RecordStatusLinePayload at all once stdin exceeds this, per
 // cmd/agentdeck/quota_capture.go's own size check (CLA-R2-F1).
 const MaxStatusLinePayloadBytes = 64 * 1024
+
+// StatusLineChainEnvironment prevents a shell wrapper around a managed
+// command from recursively re-entering capture.
+const StatusLineChainEnvironment = "AGENTDECK_STATUSLINE_CHAIN_ACTIVE"
 
 // StatusLinePayload is the JSON Claude Code passes on stdin to a configured
 // statusLine command on each refresh of a live interactive session (C3):
@@ -119,6 +124,7 @@ func ChainStatusLine(ctx context.Context, priorCommand string, stdin []byte, std
 		return
 	}
 	cmd := exec.CommandContext(ctx, "sh", "-c", prior)
+	cmd.Env = append(os.Environ(), StatusLineChainEnvironment+"=1")
 	cmd.Stdin = bytes.NewReader(stdin)
 	cmd.Stdout = stdout
 	_ = cmd.Run()
