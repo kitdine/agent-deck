@@ -90,9 +90,10 @@ final class CreditsFlyoutController {
 				width: CreditsPlacement.width(side, panel: panel.width), arrow: arrow)
 		}
 		let hosting = NSHostingView(rootView: content(0))
-		hosting.sizingOptions = []
 		let placement = CreditsPlacement.make(side: side, trigger: anchor.frame, panel: panel, height: hosting.fittingSize.height,
 			screen: (origin.y - screen.maxY) ... (origin.y - screen.minY))
+		// Use the default sizing options for measurement, then size the view with the window.
+		hosting.sizingOptions = []
 		hosting.rootView = content(placement.arrow)
 		var frame = CGRect(x: origin.x + placement.frame.minX, y: origin.y - placement.frame.maxY,
 			width: placement.frame.width, height: placement.frame.height)
@@ -113,7 +114,7 @@ final class CreditsFlyoutController {
 		openClient = client
 		track(anchor, trigger: trigger, details: details)
 		monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
-			MainActor.assumeIsolated { self?.handle(event) == true } ? nil : event
+			MainActor.assumeIsolated { self?.handle(event, anchor: anchor) == true } ? nil : event
 		}
 	}
 
@@ -128,13 +129,18 @@ final class CreditsFlyoutController {
 		openClient = nil
 	}
 
-	private func handle(_ event: NSEvent) -> Bool {
+	private func handle(_ event: NSEvent, anchor: Anchor) -> Bool {
 		if event.type == .keyDown {
 			guard event.keyCode == 53 else { return false }
 			close()
 			return true
 		}
 		guard event.window !== window else { return true }
+		if event.type == .leftMouseDown, let parent = window?.parent, event.window === parent,
+			let view = anchor.view, view.window === parent,
+			view.convert(view.bounds, to: nil).contains(event.locationInWindow) {
+			return false
+		}
 		close()
 		return false
 	}
