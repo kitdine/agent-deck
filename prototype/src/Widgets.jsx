@@ -783,16 +783,16 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
   const now = quotaMeta.now;
   const [areaRef, area] = useMeasuredBox();
   const measured = area ?? { width: FALLBACK_BOX.width, height: FALLBACK_BOX.height[size] ?? FALLBACK_BOX.height.large, family: FALLBACK_BOX.family };
-  // “没有时不展示”在结构层执行：没有窗口、门禁不适用、上下文已失效或探测失败的端，
-  // 根本不生成 block，不用一张“不可用”卡去占另一个端的空间。
+  // 身份上下文有效且读取开启时，探测失败仍可展示上次取得的额度窗口。
   const entryContextInvalidated = (entry) => entry.quota_context != null;
   const available = payload.clients.filter(
     (entry) =>
       entry.applicable &&
-      !entry.failure &&
+      entry.failure !== "probe_disabled" &&
       !entryContextInvalidated(entry) &&
       entry.windows.length > 0,
   );
+  const quotaFooter = (age, hasFailure) => hasFailure ? `${age} · ${dict.status.partial}` : age;
   // 无数据时的原因取自实际载荷，而不是假设成「尚未探测」。
   const allProbeDisabled = payload.clients.every((entry) => entry.failure === "probe_disabled");
   const selectedClient = payload.clients.find((item) => item.client === widgetClient);
@@ -824,7 +824,7 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
           lang={lang}
           scopeText={dict.clients[entry.client]}
           Icon={Gauge}
-          footText={age}
+          footText={quotaFooter(age, entry.failure != null)}
         >
           <span className="w-eyebrow" title={widgetWindowLabel(window, dict)}>
             {widgetWindowLabel(window, dict)}
@@ -862,7 +862,7 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
         lang={lang}
         scopeText={dict.clients[entry.client]}
         Icon={Gauge}
-        footText={ageOf(layout.windows)}
+        footText={quotaFooter(ageOf(layout.windows), entry.failure != null)}
       >
         <div className="w-fit-medium" ref={areaRef}>
           <div className={`w-fit-group ${layoutClass(layout)}`} style={layoutStyle(layout)}>
@@ -901,7 +901,7 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
       lang={lang}
       scopeText={dict.widgets.allClients}
       Icon={Gauge}
-      footText={age}
+      footText={quotaFooter(age, available.some((entry) => entry.failure != null))}
     >
       <div className="w-quota-split" ref={areaRef}>
         {blocks.map(({ entry, windows, layout }) => (
