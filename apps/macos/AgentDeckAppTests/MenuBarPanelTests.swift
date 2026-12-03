@@ -396,7 +396,10 @@ final class MenuBarPanelTests: XCTestCase {
 			NSApp.sendEvent(event)
 		}
 
-		// Seed what hover opens so the test can observe the window before the row gains focus.
+		// Initial keyboard focus may open details before the hosting view reaches its final size.
+		// Seed a fresh child at the settled trigger before clicking the row.
+		controller.close()
+		XCTAssertNil(controller.window, "discard any details window opened during layout")
 		let first = try open()
 		XCTAssertFalse(controller.holds)
 		XCTAssertTrue(NSApp.keyWindow === parent)
