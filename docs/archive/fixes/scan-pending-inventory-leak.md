@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-03
+retired: 2026-12-03
 ---
 
 # 缺陷：中止扫描遗留的盘点长期处于 pending
