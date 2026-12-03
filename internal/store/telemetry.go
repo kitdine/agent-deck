@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -337,6 +339,83 @@ type TelemetrySettleResult struct {
 	Changed   bool
 }
 
+// beginTelemetrySettlement reserves the core writer before the settlement pass
+// reads.
+func beginTelemetrySettlement(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
+	return beginReservedWrite(ctx, db, "UPDATE telemetry_observations SET state=state WHERE 0")
+}
+
+// beginReservedWrite takes the writer lock with reserve, a no-op write that
+// changes no rows and fires no row triggers, before the transaction reads. A
+// deferred transaction that reads first and a concurrent commit fail the later
+// write with SQLITE_BUSY_SNAPSHOT, which the busy timeout cannot wait out.
+// Only lock acquisition retries, within the connection's own busy timeout and
+// honoring cancellation; the timeout is restored before the pinned connection
+// returns to the pool. release rolls back an uncommitted transaction and
+// returns the connection.
+func beginReservedWrite(ctx context.Context, db *sql.DB, reserve string) (*sql.Tx, func(), error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var timeout int
+	if err = conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&timeout); err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	var tx *sql.Tx
+	release := func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+		if _, restoreErr := conn.ExecContext(context.Background(), fmt.Sprintf("PRAGMA busy_timeout=%d", timeout)); restoreErr != nil {
+			// Never leak an altered timeout into another pool user's transaction.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+		_ = conn.Close()
+	}
+	if _, err = conn.ExecContext(ctx, "PRAGMA busy_timeout=0"); err != nil {
+		release()
+		return nil, nil, err
+	}
+	if tx, err = conn.BeginTx(ctx, nil); err != nil {
+		release()
+		return nil, nil, err
+	}
+	deadline := time.Now().Add(time.Duration(timeout) * time.Millisecond)
+	for {
+		if err = ctx.Err(); err != nil {
+			break
+		}
+		_, err = tx.ExecContext(ctx, reserve)
+		if err == nil {
+			break
+		}
+		var coded interface{ Code() int }
+		if !errors.As(err, &coded) || coded.Code() != 5 || time.Until(deadline) <= 0 {
+			break
+		}
+		timer := time.NewTimer(min(10*time.Millisecond, time.Until(deadline)))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
+			err = ctx.Err()
+			break
+		}
+	}
+	if err == nil {
+		_, err = conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout=%d", timeout))
+	}
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return tx, release, nil
+}
+
 // SettleTelemetry re-evaluates conversation ownership. It only accepts JSONL
 // evidence from local logs themselves: a non-otel usage_events row of the
 // conversation, or a committed Codex source file with that session id. Rows
@@ -358,11 +437,11 @@ type TelemetrySettleResult struct {
 // conversation it names.
 func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter time.Duration) (TelemetrySettleResult, error) {
 	var result TelemetrySettleResult
-	tx, err := s.DB.BeginTx(ctx, nil)
+	tx, release, err := beginTelemetrySettlement(ctx, s.DB)
 	if err != nil {
 		return result, err
 	}
-	defer tx.Rollback()
+	defer release()
 	restoreCoverage, err := PreserveSourceCoverage(ctx, tx)
 	if err != nil {
 		return result, err

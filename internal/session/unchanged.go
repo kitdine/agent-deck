@@ -1,10 +1,15 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
 )
@@ -70,11 +75,31 @@ func unchangedSourceSet(ctx context.Context, db *sql.DB, paths []source, fullSet
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if err := validateUnchangedObservation(src, anchors[filepath.Clean(src.path)]); err != nil {
+		current, err := unchangedObservationCurrent(src, anchors[filepath.Clean(src.path)])
+		if err != nil {
 			return false, ingest.SourceFailure(src.observed(), err)
+		}
+		if !current {
+			return false, nil
 		}
 	}
 	return true, nil
+}
+
+// unchangedObservationCurrent reports whether src's captured observation is
+// still the file's current generation, the only state in which metadata and
+// the committed checkpoint vouch for the whole captured range. Growth after
+// discovery that keeps the bounded anchor is not a failure, but the anchor
+// cannot vouch for the captured bytes after it, so the caller leaves the set
+// to per-source planning or the normal scan instead of committing coverage.
+func unchangedObservationCurrent(src source, storedAnchor string) (bool, error) {
+	if !ingest.CompressedIdentity(src.identity) && ingest.Validate(src.observed()) == nil {
+		return true, nil
+	}
+	if err := validateUnchangedObservation(src, storedAnchor); err != nil {
+		return false, err
+	}
+	return ingest.CompressedIdentity(src.identity), nil
 }
 
 // PreparedSourcesUnchanged proves a full captured inventory without touching
@@ -114,4 +139,181 @@ func validateUnchangedObservation(src source, storedAnchor string) error {
 		return ingest.ErrSourceChanged
 	}
 	return nil
+}
+
+// validateAcceptedRange proves that every byte state accepted is still the
+// file's content: the stored whole-prefix digest over the complete records,
+// and the stored partial record after them. A checkpoint without a whole
+// digest, such as a legacy or non-Codex source, cannot prove it, so the
+// caller must not reuse the observation.
+func validateAcceptedRange(ctx context.Context, path string, state sourceState) error {
+	_, encoded, _ := ingest.UnpackPrefix(state.prefixHash)
+	stored, _, _ := strings.Cut(encoded, ".")
+	complete := state.cursor - int64(len(state.partial))
+	if stored == "" {
+		return errAcceptedRangeUnprovable
+	}
+	if complete < 0 {
+		return ingest.ErrSourceChanged
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	digest, err := ingest.ExtendPrefix(ctx, file, 0, complete, "")
+	if err != nil {
+		return err
+	}
+	if observed, _, _ := strings.Cut(digest, "."); observed != stored {
+		return ingest.ErrSourceChanged
+	}
+	if len(state.partial) == 0 {
+		return nil
+	}
+	partial := make([]byte, len(state.partial))
+	if _, err = io.ReadFull(io.NewSectionReader(file, complete, int64(len(partial))), partial); err != nil {
+		return ingest.ErrSourceChanged
+	}
+	if !bytes.Equal(partial, state.partial) {
+		return ingest.ErrSourceChanged
+	}
+	return nil
+}
+
+// errUnchangedSetChanged reports that a source of a proven unchanged set no
+// longer matched its observation once the writer was reserved. The set's
+// coverage is not confirmed; the caller hands every source to the normal scan.
+var errUnchangedSetChanged = fmt.Errorf("%w: unchanged set changed before publication", ingest.ErrSourceChanged)
+
+// errAcceptedRangeUnprovable reports a checkpoint without a whole accepted
+// digest, such as a plain Claude or legacy one. Its accepted bytes are not
+// known to be intact; a bounded caller rebuilds them from the captured range.
+var errAcceptedRangeUnprovable = fmt.Errorf("%w: checkpoint has no whole accepted digest", ingest.ErrSourceChanged)
+
+// errRangeProofStale reports that the generation which held a bounded
+// update's range changed before the writer was reserved.
+var errRangeProofStale = fmt.Errorf("%w: captured range proof is stale", ingest.ErrSourceChanged)
+
+// unchangedSetCurrent re-checks, with one stat per source, that each captured
+// observation is still the file's current generation.
+func unchangedSetCurrent(ctx context.Context, sources []source) error {
+	for _, src := range sources {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if ingest.Validate(src.observed()) != nil {
+			return errUnchangedSetChanged
+		}
+	}
+	return nil
+}
+
+// observedFile is the file observation info records for src.
+func observedFile(src source, path, identity string, info os.FileInfo, changedAt int64, stable bool) ingest.Source {
+	return ingest.Source{Client: src.client, Path: path, Priority: src.priority, Identity: identity,
+		Size: info.Size(), ModifiedAt: info.ModTime().UnixNano(), ChangedAt: changedAt, Stable: stable}
+}
+
+// capturedProjectionMatches replays [0,cursor) of a checkpoint without a
+// whole digest and reports whether the committed projection of its source is
+// exactly what those bytes yield: every session's documents in order, the
+// parsed metadata of every session, and the partial record. Only then can the
+// coverage be confirmed without rewriting it. The proof binds the replayed
+// bytes to generation; any difference leaves the source to a bounded rebuild.
+func capturedProjectionMatches(ctx context.Context, executor sessionExecutor, client string, state sourceState, generation ingest.Source) (bool, ingest.RangeProof, error) {
+	var meta Metadata
+	results, partial, proof, err := parseCapturedRange(ctx, client, generation, 0, state.cursor, nil, &meta)
+	if err != nil {
+		return false, ingest.RangeProof{}, err
+	}
+	if !bytes.Equal(partial, state.partial) {
+		return false, proof, nil
+	}
+	type key struct{ client, session string }
+	type parsed struct {
+		project, model, firstAt, lastAt, parentID, customTitle, aiTitle string
+		facts                                                           RecordFacts
+	}
+	const fileFacts = FactModelCall | FactLocalCommand | FactPrompt | FactGuardian | FactSDKEntry | FactOtherEntry
+	wantDocs := map[key][]Document{}
+	wantMeta := map[key]parsed{}
+	for _, r := range results {
+		r.SourcePath = state.path
+		skip, err := excluded(ctx, executor, r.Metadata)
+		if err != nil {
+			return false, proof, err
+		}
+		if skip {
+			continue
+		}
+		k := key{r.Client, r.SessionID}
+		if len(r.Documents) > 0 {
+			wantDocs[k] = r.Documents
+		}
+		wantMeta[k] = parsed{r.Project, r.Model, r.FirstAt, r.LastAt, r.parentID, r.customTitle, r.aiTitle, r.facts & fileFacts}
+	}
+	gotDocs := map[key][]Document{}
+	rows, err := executor.QueryContext(ctx, `SELECT client,session_id,event_at,kind,text FROM session_documents WHERE source_path=? ORDER BY rowid`, state.path)
+	if err != nil {
+		return false, proof, err
+	}
+	for rows.Next() {
+		var d Document
+		if err = rows.Scan(&d.Client, &d.SessionID, &d.EventAt, &d.Kind, &d.Text); err != nil {
+			rows.Close()
+			return false, proof, err
+		}
+		k := key{d.Client, d.SessionID}
+		gotDocs[k] = append(gotDocs[k], d)
+	}
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return false, proof, err
+	}
+	if len(gotDocs) != len(wantDocs) {
+		return false, proof, nil
+	}
+	for k, want := range wantDocs {
+		got := gotDocs[k]
+		if len(got) != len(want) {
+			return false, proof, nil
+		}
+		for i := range want {
+			if got[i].Client != want[i].Client || got[i].SessionID != want[i].SessionID || got[i].EventAt != want[i].EventAt || got[i].Kind != want[i].Kind || got[i].Text != want[i].Text {
+				return false, proof, nil
+			}
+		}
+	}
+	gotMeta := map[key]parsed{}
+	metaRows, err := executor.QueryContext(ctx, `SELECT client,session_id,project,model,first_at,last_at,parent_id,custom_title,ai_title,record_facts FROM session_metadata WHERE source_path=?`, state.path)
+	if err != nil {
+		return false, proof, err
+	}
+	for metaRows.Next() {
+		var k key
+		var m parsed
+		if err = metaRows.Scan(&k.client, &k.session, &m.project, &m.model, &m.firstAt, &m.lastAt, &m.parentID, &m.customTitle, &m.aiTitle, &m.facts); err != nil {
+			metaRows.Close()
+			return false, proof, err
+		}
+		gotMeta[k] = m
+	}
+	if err = errors.Join(metaRows.Err(), metaRows.Close()); err != nil {
+		return false, proof, err
+	}
+	if len(gotMeta) != len(wantMeta) {
+		return false, proof, nil
+	}
+	for k, want := range wantMeta {
+		got, ok := gotMeta[k]
+		// Rows with incomplete facts remain eligible for fact repair.
+		if got.facts&FactsComplete == 0 {
+			got.facts = want.facts
+		}
+		got.facts &= fileFacts
+		if !ok || got != want {
+			return false, proof, nil
+		}
+	}
+	return true, proof, nil
 }

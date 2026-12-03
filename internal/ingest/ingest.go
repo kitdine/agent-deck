@@ -90,46 +90,91 @@ func (s Stream) Wait(ctx context.Context) ([]byte, error) {
 // the coordinator. Append-only growth beyond that range remains valid, while
 // any rewrite of captured bytes is rejected before domain publication.
 func (s Stream) ValidateCapturedRange() error {
+	_, err := s.CapturedRangeProof(context.Background())
+	return err
+}
+
+// CapturedRangeProof revalidates the captured byte range like
+// ValidateCapturedRange and returns the proof bound to the file generation
+// that held it, so a later check needs only a stat while that generation lasts.
+func (s Stream) CapturedRangeProof(ctx context.Context) (RangeProof, error) {
 	<-s.entry.finished
 	if s.entry.err != nil {
-		return s.entry.err
+		return RangeProof{}, s.entry.err
 	}
 	if !s.entry.capturedReady {
-		return ErrSourceChanged
+		return RangeProof{}, ErrSourceChanged
 	}
+	proof := RangeProof{Generation: s.Source, Start: s.entry.capturedStart, End: s.entry.capturedEnd, Digest: s.entry.capturedDigest}
 	// The same strong metadata tuple already proves the captured bytes. Avoid
 	// opening another descriptor merely to obtain the same stat result.
 	if info, err := os.Stat(s.Source.Path); err != nil {
-		return err
+		return RangeProof{}, err
 	} else if SameGeneration(s.Source, info) {
-		return nil
+		return proof, nil
 	}
-	file, err := os.Open(s.Source.Path)
+	return proof.Reprove(ctx)
+}
+
+// RangeProof binds the digest of the bytes [Start,End) to a file generation
+// known to hold them.
+type RangeProof struct {
+	Generation Source
+	Start, End int64
+	Digest     [sha256.Size]byte
+}
+
+// Current reports, with one stat, whether the file is still Generation. Any
+// write changes the change time, so the range is then still proven.
+func (p RangeProof) Current() bool {
+	return p.Generation.Path != "" && Validate(p.Generation) == nil
+}
+
+// Reprove reads the range again and returns the proof bound to the file's
+// generation observed before that read. Same-identity growth after End
+// remains valid; any other change is ErrSourceChanged.
+func (p RangeProof) Reprove(ctx context.Context) (RangeProof, error) {
+	file, err := os.Open(p.Generation.Path)
 	if err != nil {
-		return err
+		return RangeProof{}, err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return err
+		return RangeProof{}, err
 	}
-	identity, _, stable := fileGeneration(info)
-	if !s.Source.Stable || !stable || identity != s.Source.Identity || info.Size() < s.entry.capturedEnd {
-		return ErrSourceChanged
+	identity, changedAt, stable := fileGeneration(info)
+	if !p.Generation.Stable || !stable || identity != p.Generation.Identity || p.Start < 0 || p.End < p.Start || info.Size() < p.End {
+		return RangeProof{}, ErrSourceChanged
 	}
+	next := p
+	next.Generation.Size, next.Generation.ModifiedAt, next.Generation.ChangedAt = info.Size(), info.ModTime().UnixNano(), changedAt
 	// Any write updates the change time, so an identical generation proves the
-	// captured bytes without reading them again.
-	if SameGeneration(s.Source, info) {
-		return nil
+	// range without reading it again.
+	if SameGeneration(p.Generation, info) {
+		return next, nil
 	}
 	hash := sha256.New()
-	if _, err = io.Copy(hash, io.NewSectionReader(file, s.entry.capturedStart, s.entry.capturedEnd-s.entry.capturedStart)); err != nil {
-		return err
+	if _, err = io.Copy(hash, contextReader{ctx: ctx, reader: io.NewSectionReader(file, p.Start, p.End-p.Start)}); err != nil {
+		return RangeProof{}, err
 	}
-	if !bytes.Equal(hash.Sum(nil), s.entry.capturedDigest[:]) {
-		return ErrSourceChanged
+	if !bytes.Equal(hash.Sum(nil), p.Digest[:]) {
+		return RangeProof{}, ErrSourceChanged
 	}
-	return nil
+	return next, nil
+}
+
+// contextReader stops a long range read once ctx is done.
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(buffer []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(buffer)
 }
 
 type sourceFile interface {
@@ -512,10 +557,19 @@ func (c *Coordinator) Plan(path, consumer string, read ReadRange) error {
 	if entry == nil || entry.skipped[consumer] || read.Start < 0 || read.End < read.Start || read.End > entry.source.Size {
 		return ErrPlanMismatch
 	}
+	if IsSourceReadError(entry.planErr) {
+		entry.planningComplete[consumer] = true
+		return nil
+	}
 	if read.Start > 0 && read.AnchorHash == "" {
 		read.AnchorStart = max(int64(0), read.Start-4096)
 		file, err := c.open(entry.source.Path)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				entry.planErr = SourceFailure(entry.source, err)
+				entry.planningComplete[consumer] = true
+				return nil
+			}
 			return err
 		}
 		readerAt, ok := file.(io.ReaderAt)
@@ -558,7 +612,7 @@ func (c *Coordinator) Seal(consumer string) error {
 		return nil
 	}
 	for _, entry := range c.entries {
-		if entry.planErr != nil || (!entry.skipped[consumer] && !entry.planningComplete[consumer]) {
+		if (entry.planErr != nil && !IsSourceReadError(entry.planErr)) || (!entry.skipped[consumer] && !entry.planningComplete[consumer]) {
 			return ErrPlanIncomplete
 		}
 	}
@@ -697,6 +751,22 @@ func (c *Coordinator) Stream(ctx context.Context, path, consumer string) (Stream
 	return Stream{Start: start, Source: entry.source, Batches: entry.channels[consumer], entry: entry}, true, nil
 }
 
+// SkippedSource reports whether consumer's sealed plan skipped path. A
+// source-local planning failure is returned instead; an absent, unsealed or
+// non-planning coordinator never proves a skip.
+func (c *Coordinator) SkippedSource(path, consumer string) (bool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entry := c.entries[filepath.Clean(path)]
+	if entry == nil || !c.planning || !c.sealed[consumer] {
+		return false, nil
+	}
+	if IsSourceReadError(entry.planErr) {
+		return false, entry.planErr
+	}
+	return entry.planErr == nil && entry.skipped[consumer], nil
+}
+
 func (c *Coordinator) Skip(path, consumer string) {
 	c.skip(path, consumer, false)
 }
@@ -713,7 +783,9 @@ func (c *Coordinator) skip(path, consumer string, failed bool) {
 		return
 	}
 	if !failed && c.planning && entry.planningComplete[consumer] && !entry.skipped[consumer] {
-		entry.planErr = ErrPlanMismatch
+		if entry.planErr == nil {
+			entry.planErr = ErrPlanMismatch
+		}
 		return
 	}
 	entry.skipped[consumer] = true
