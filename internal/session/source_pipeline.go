@@ -3,12 +3,16 @@ package session
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"fmt"
+	"os"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/perftrace"
 	"github.com/kitdine/agent-deck/internal/store"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // writeTxRows and writeTxTime bound the work grouped into one write
@@ -57,20 +61,88 @@ type sessionWriter struct {
 	db          *sql.DB
 	inventoryID string
 	tx          *sql.Tx
+	release     func()
 	rows        int
 	started     time.Time
 	finish      func(...perftrace.Count)
+}
+
+var beginSessionPublication = beginSessionPublicationTx
+
+// Reserve the WAL writer before checkpoint reads can establish a snapshot.
+// Use the connection's busy budget for cancellable admission only. The
+// no-op UPDATE neither changes source rows nor fires row triggers.
+func beginSessionPublicationTx(ctx context.Context, db *sql.DB) (tx *sql.Tx, release func(), err error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var timeoutMS int
+	if err = conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&timeoutMS); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	release = func() { _ = conn.Close() }
+	defer func() {
+		_, restoreErr := conn.ExecContext(context.Background(), fmt.Sprintf("PRAGMA busy_timeout=%d", timeoutMS))
+		if err == nil && restoreErr == nil {
+			return
+		}
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+		if restoreErr != nil {
+			// Keep a changed connection setting out of the shared pool.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			err = errors.Join(err, restoreErr)
+		}
+		release()
+		tx, release = nil, nil
+	}()
+	if _, err = conn.ExecContext(ctx, "PRAGMA busy_timeout=0"); err != nil {
+		return
+	}
+	if tx, err = conn.BeginTx(ctx, nil); err != nil {
+		return
+	}
+
+	deadline := time.Now().Add(time.Duration(timeoutMS) * time.Millisecond)
+	for {
+		if err = ctx.Err(); err != nil {
+			return
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE session_sources SET cursor=cursor WHERE 0")
+		if canceled := ctx.Err(); canceled != nil {
+			err = canceled
+		}
+		if err == nil {
+			return
+		}
+		remaining := time.Until(deadline)
+		var coded interface{ Code() int }
+		if !errors.As(err, &coded) || coded.Code() != sqlite3.SQLITE_BUSY || remaining <= 0 {
+			return
+		}
+		timer := time.NewTimer(min(10*time.Millisecond, remaining))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			err = ctx.Err()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 func (w *sessionWriter) begin() error {
 	if w.tx != nil {
 		return nil
 	}
-	tx, err := beginSessionTx(w.ctx, w.db)
+	tx, release, err := beginSessionPublication(w.ctx, w.db)
 	if err != nil {
 		return err
 	}
-	w.tx, w.rows = tx, 0
+	w.tx, w.release, w.rows = tx, release, 0
 	w.finish = perftrace.Span(perftrace.IngestWrite)
 	w.started = time.Now()
 	return nil
@@ -84,8 +156,9 @@ func (w *sessionWriter) commit() error {
 	if err != nil {
 		_ = w.tx.Rollback()
 	}
+	w.release()
 	w.finish(perftrace.Count{Key: "rows", Value: int64(w.rows)})
-	w.tx, w.finish = nil, nil
+	w.tx, w.release, w.finish = nil, nil, nil
 	return err
 }
 
@@ -155,7 +228,30 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 		}
 	}
 	if !p.changed && p.update.movedFrom == "" {
-		return commitUnchangedSessionCoverageTx(w.ctx, w.tx, []source{p.src}, w.inventoryID)
+		if p.update.precondition.bounded {
+			// A replayed projection is confirmed by its range proof.
+			err = w.confirmRange(p)
+		} else {
+			err = w.confirmUnchanged(p)
+			if errors.Is(err, errAcceptedRangeUnprovable) {
+				if err = w.rebuildCaptured(p); err == nil && !p.changed && p.update.precondition.bounded {
+					err = w.confirmRange(p)
+				}
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if !p.changed && p.update.movedFrom == "" {
+		err = commitUnchangedSessionCoverageTx(w.ctx, w.tx, []source{p.src}, w.inventoryID)
+		if errors.Is(err, errUnchangedSetChanged) {
+			return ingest.SourceFailure(p.src.observed(), ingest.ErrSourceChanged)
+		}
+		return err
+	}
+	if err = w.confirmRange(p); err != nil {
+		return err
 	}
 	if err = validateSourceUpdate(w.ctx, w.tx, p.update); err != nil {
 		return err
@@ -239,14 +335,151 @@ func (w *sessionWriter) publishPrefix(p *preparedUpdate) (int, error) {
 	return published, w.exec("SAVEPOINT session_source")
 }
 
+// confirmUnchanged checks, under the reserved writer, that the file
+// observation which proved an unchanged source at reduce time still holds;
+// one stat suffices while it does. Otherwise the writer is released and the
+// accepted range is proven once more outside it, so an ordinary append still
+// confirms only the captured range. The new observation is checked again
+// under a fresh reservation. A source whose proof fails rolls back alone,
+// keeping its rows, checkpoint and pending coverage.
+func (w *sessionWriter) confirmUnchanged(p *preparedUpdate) error {
+	if w.inventoryID == "" {
+		return nil
+	}
+	proof := p.update.proof
+	if proof.Path == "" {
+		proof = p.src.observed()
+	}
+	if ingest.Validate(proof) == nil {
+		return nil
+	}
+	if ingest.CompressedIdentity(p.src.identity) {
+		return ingest.SourceFailure(p.src.observed(), ingest.ErrSourceChanged)
+	}
+	if err := w.commit(); err != nil {
+		return err
+	}
+	info, err := os.Stat(p.src.path)
+	if err != nil {
+		return ingest.SourceFailure(p.src.observed(), err)
+	}
+	identity, changedAt, stable := ingest.FileGeneration(info)
+	proof = observedFile(p.src, p.src.path, identity, info, changedAt, stable)
+	state := p.update.precondition.state
+	if err = validateUnchangedObservation(p.src, state.prefixHash); err == nil {
+		err = validateAcceptedRange(w.ctx, p.src.path, state)
+	}
+	if p.src.bounded && errors.Is(err, errAcceptedRangeUnprovable) {
+		// The writer is released; the caller rebuilds the captured range.
+		return errAcceptedRangeUnprovable
+	}
+	if err != nil {
+		return ingest.SourceFailure(p.src.observed(), err)
+	}
+	if err = w.begin(); err != nil {
+		return err
+	}
+	if err = w.exec("SAVEPOINT session_source"); err != nil {
+		return err
+	}
+	current, err := checkpointCurrent(w.ctx, w.tx, p.update)
+	if err != nil {
+		return err
+	}
+	if !current || ingest.Validate(proof) != nil {
+		return ingest.SourceFailure(p.src.observed(), ingest.ErrSourceChanged)
+	}
+	return nil
+}
+
+// rebuildCaptured prepares a bounded source again, with the writer released,
+// when its checkpoint cannot prove the accepted bytes: the captured range is
+// read and published as a bounded update, never trusted unread. The
+// checkpoint it rebuilds from must still be current under the new writer.
+func (w *sessionWriter) rebuildCaptured(p *preparedUpdate) error {
+	update, changed, err := prepareSourceUpdate(w.ctx, w.db, p.src, nil)
+	if err != nil {
+		return err
+	}
+	// The capture only covers the checkpoint held before releasing the writer.
+	original := p.update.precondition
+	if update.precondition.found != original.found || update.movedFrom != p.update.movedFrom ||
+		!sameSourceState(update.precondition.state, original.state) {
+		return ingest.SourceFailure(p.src.observed(), ingest.ErrSourceChanged)
+	}
+	p.update, p.changed = update, changed
+	if err = w.begin(); err != nil {
+		return err
+	}
+	if err = w.exec("SAVEPOINT session_source"); err != nil {
+		return err
+	}
+	current, err := checkpointCurrent(w.ctx, w.tx, p.update)
+	if err != nil {
+		return err
+	}
+	if !current {
+		return ingest.SourceFailure(p.src.observed(), ingest.ErrSourceChanged)
+	}
+	return nil
+}
+
+// rangeProofAttempts bounds how often one source's range is read again
+// because its file changed while the writer was awaited.
+const rangeProofAttempts = 3
+
+// beforeRangeReprove runs after the writer is released for a range read.
+var beforeRangeReprove = func() {}
+
+// confirmRange keeps the range read of a bounded update outside the writer.
+// Under the writer only a stat confirms the generation that held the range.
+// When the file changed meanwhile, the writer is released first, the range is
+// read again, and the checkpoint and new generation are confirmed under a
+// fresh reservation. An append after the range keeps proving it; any other
+// change, or one more change than the attempts allow, fails the source alone.
+func (w *sessionWriter) confirmRange(p *preparedUpdate) error {
+	if !p.update.precondition.bounded {
+		return nil
+	}
+	for attempt := 0; !p.update.rangeProof.Current(); attempt++ {
+		if attempt == rangeProofAttempts {
+			return ingest.SourceFailure(p.src.observed(), ingest.ErrSourceChanged)
+		}
+		if err := w.commit(); err != nil {
+			return err
+		}
+		beforeRangeReprove()
+		proof, err := p.update.rangeProof.Reprove(w.ctx)
+		if err != nil {
+			return ingest.SourceFailure(p.src.observed(), err)
+		}
+		p.update.rangeProof = proof
+		if err = w.begin(); err != nil {
+			return err
+		}
+		if err = w.exec("SAVEPOINT session_source"); err != nil {
+			return err
+		}
+		current, err := checkpointCurrent(w.ctx, w.tx, p.update)
+		if err != nil {
+			return err
+		}
+		if !current {
+			return ingest.SourceFailure(p.src.observed(), ingest.ErrSourceChanged)
+		}
+	}
+	return nil
+}
+
 // abort rolls back the open transaction, if any.
 func (w *sessionWriter) abort() {
 	if w.tx == nil {
 		return
 	}
 	_ = w.tx.Rollback()
+	w.release()
 	w.finish(perftrace.Count{Key: "rows", Value: 0})
-	w.tx, w.finish = nil, nil
+	w.tx, w.release, w.finish = nil, nil, nil
 }
 
 // checkpointCurrent reports whether the committed source state update was
