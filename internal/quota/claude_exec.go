@@ -95,12 +95,23 @@ const maxClaudeSymlinkHops = 8
 // delete grant on the entry or a delete_child grant on the sticky directory
 // would authorize removal regardless of the sticky bit.
 func resolveTrustedClaudeCandidate(candidate string) (string, bool) {
+	return resolveTrustedExecutablePath(candidate, false, nil)
+}
+
+func resolveTrustedExecutablePath(candidate string, directory bool, allowed func(string) bool) (string, bool) {
+	path, err := walkTrustedExecutablePath(candidate, directory, allowed)
+	return path, err == nil
+}
+
+var errUntrustedExecutablePath = errors.New("untrusted executable path")
+
+func walkTrustedExecutablePath(candidate string, directory bool, allowed func(string) bool) (string, error) {
 	if !filepath.IsAbs(candidate) {
-		return "", false
+		return "", errUntrustedExecutablePath
 	}
 	sep := string(filepath.Separator)
 	if !claudeACLGrantsNoMutation(sep) {
-		return "", false
+		return "", errUntrustedExecutablePath
 	}
 	current := sep
 	pending := splitPathComponents(candidate)
@@ -116,21 +127,24 @@ func resolveTrustedClaudeCandidate(candidate string) (string, bool) {
 			continue
 		}
 		next := filepath.Join(current, name)
-		if !trustedDirectory(current, next) {
-			return "", false
+		if allowed != nil && !allowed(next) || !trustedDirectory(current, next) {
+			return "", errUntrustedExecutablePath
 		}
 		info, err := os.Lstat(next)
-		if err != nil || !claudeACLGrantsNoMutation(next) {
-			return "", false
+		if err != nil {
+			return "", err
+		}
+		if !claudeACLGrantsNoMutation(next) {
+			return "", errUntrustedExecutablePath
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			hops++
 			if hops > maxClaudeSymlinkHops {
-				return "", false
+				return "", errUntrustedExecutablePath
 			}
 			target, err := os.Readlink(next)
 			if err != nil || target == "" {
-				return "", false
+				return "", errUntrustedExecutablePath
 			}
 			if filepath.IsAbs(target) {
 				current = sep
@@ -140,18 +154,30 @@ func resolveTrustedClaudeCandidate(candidate string) (string, bool) {
 		}
 		if len(pending) > 0 {
 			if !info.IsDir() {
-				return "", false
+				return "", errUntrustedExecutablePath
 			}
 			current = next
 			continue
 		}
-		if !trustedClaudeLeaf(info) {
-			return "", false
+		if directory {
+			if info.IsDir() && info.Mode().Perm()&0o022 == 0 && ownedByRootOrCurrentUser(info) {
+				return next, nil
+			}
+			return "", errUntrustedExecutablePath
 		}
-		return next, true
+		if !trustedClaudeLeaf(info) {
+			return "", errUntrustedExecutablePath
+		}
+		return next, nil
+	}
+	if directory {
+		info, err := os.Lstat(current)
+		if err == nil && info.IsDir() && info.Mode().Perm()&0o022 == 0 && ownedByRootOrCurrentUser(info) {
+			return current, nil
+		}
 	}
 	// The path ended on "." or ".." (a directory), never an executable.
-	return "", false
+	return "", errUntrustedExecutablePath
 }
 
 // splitPathComponents splits path into its non-empty components without

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/store"
@@ -126,8 +127,25 @@ func TestAntigravityStaticGateAndSelectionMigration(t *testing.T) {
 }
 
 func TestAntigravityPassiveCaptureGenerationsAndWatermarks(t *testing.T) {
-	ctx := t.Context()
 	home, root := t.TempDir(), t.TempDir()
+	// Store.Open primes a process-wide reader pool whose lifetime may exceed
+	// this test. Open it outside the virtual clock.
+	core, err := store.Open(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		testAntigravityPassiveCaptureGenerationsAndWatermarks(t, home, root, core)
+	})
+}
+
+func testAntigravityPassiveCaptureGenerationsAndWatermarks(t *testing.T, home, root string, core *store.Store) {
+	ctx := t.Context()
 	config := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
 	if err := os.MkdirAll(filepath.Dir(config), 0700); err != nil {
 		t.Fatal(err)
@@ -139,17 +157,13 @@ func TestAntigravityPassiveCaptureGenerationsAndWatermarks(t *testing.T) {
 		}
 	}
 	setRoute("{}")
-	core, err := store.Open(ctx, root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer core.Close()
-	root, err = filepath.EvalSymlinks(root)
-	if err != nil {
-		t.Fatal(err)
-	}
 	q := NewStore(core.DB)
-	begin := func() AntigravityCaptureEntry { return BeginAntigravityStatusLineCapture(home) }
+	begin := func() AntigravityCaptureEntry {
+		// Order wall timestamps explicitly. Entry still samples the kernel's
+		// monotonic clock and boot ID.
+		time.Sleep(time.Millisecond)
+		return BeginAntigravityStatusLineCapture(home)
+	}
 	paused := begin()
 	lock, err := store.AcquireQuotaRefreshLock(ctx, root, 0)
 	if err != nil {
@@ -299,9 +313,14 @@ func TestAntigravityCaptureRequiresPreparedNonblockingDeliveryGuard(t *testing.T
 	}
 	attempt := func() error {
 		entry := BeginAntigravityStatusLineCapture(home)
-		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-		defer cancel()
-		_, err := CaptureAntigravityStatusLine(ctx, root, entry, []byte(`{"quota":{"bucket":{"remaining_fraction":0.2}}}`), func() bool { return true })
+		var err error
+		// Exercise guard admission with a virtual deadline so database and
+		// filesystem latency cannot consume the budget before the lock check.
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+			_, err = CaptureAntigravityStatusLine(ctx, root, entry, []byte(`{"quota":{"bucket":{"remaining_fraction":0.2}}}`), func() bool { return true })
+		})
 		return err
 	}
 	g := QuotaDeliveryGuard{client: ClientAntigravity}

@@ -170,6 +170,15 @@ func TestGUIJSONContractFixture(t *testing.T) {
 	if !reflect.DeepEqual(sortedStrings(contractCommands), sortedStrings(wantOutputs)) {
 		t.Fatalf("fixture contract commands = %v, want %v", contractCommands, wantOutputs)
 	}
+	refresh, ok := fixture.Contracts["desktop.quota-refresh"].Success.(map[string]any)
+	data, dataOK := refresh["data"].(map[string]any)
+	proofs, proofOK := data["state_root_ids"].(map[string]any)
+	if !ok || !dataOK || !proofOK || proofs["antigravity"] != "string" {
+		t.Fatal("refresh contract omits the Antigravity delivery proof")
+	}
+	if _, exists := data["state_root_id"]; exists {
+		t.Fatal("Antigravity-only refresh uses Claude's legacy delivery field")
+	}
 	for _, contract := range []struct {
 		encoded []byte
 		fields  []string

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -338,9 +339,10 @@ func quotaStatusLineManager(opts *commandOptions, stateRoot string) (*usagehook.
 }
 
 type desktopQuotaRefreshResult struct {
-	StateRootID string              `json:"state_root_id,omitempty"`
-	GateReasons map[string]*string  `json:"gate_reasons"`
-	Alerts      []desktopQuotaAlert `json:"alerts"`
+	StateRootID  string              `json:"state_root_id,omitempty"`
+	StateRootIDs map[string]string   `json:"state_root_ids,omitempty"`
+	GateReasons  map[string]*string  `json:"gate_reasons"`
+	Alerts       []desktopQuotaAlert `json:"alerts"`
 }
 
 // desktopQuotaAlert is one due notice for the app to post (C10). Threshold is
@@ -357,7 +359,7 @@ type desktopQuotaAlert struct {
 	Threshold     *float64         `json:"threshold,omitempty"`
 }
 
-func desktopQuotaAlertEnvelope(ctx context.Context, ledger *quota.Store, cycle quota.RefreshCycle, guard *quota.QuotaDeliveryGuard, settings quota.Settings, outcome map[quota.Client]quota.Reason, now time.Time) (desktopQuotaRefreshResult, error) {
+func desktopQuotaAlertEnvelope(ctx context.Context, ledger *quota.Store, cycle quota.RefreshCycle, guards quota.RefreshDeliveryGuards, home string, settings quota.Settings, outcome quota.RefreshOutcome, now time.Time) (desktopQuotaRefreshResult, error) {
 	// Do not start a prune that can consume the time reserved for output.
 	// Keep the gate reasons and a valid empty envelope on this fail-open path.
 	budgetOK := true
@@ -366,39 +368,53 @@ func desktopQuotaAlertEnvelope(ctx context.Context, ledger *quota.Store, cycle q
 	}
 	ctx, cancel := context.WithTimeout(ctx, quota.RefreshReportBudget)
 	defer cancel()
-	var rootID string
-	var proofErr error
-	if reason, allowed := outcome[quota.ClientClaude]; budgetOK && allowed && reason == "" {
-		rootID, proofErr = ledger.AlertStateRootID(ctx, cycle, guard)
+	proofs := make(map[quota.Client]quota.AlertDeliveryProof)
+	rootIDs := make(map[string]string)
+	alertClients := make(map[quota.Client]bool)
+	var errs []error
+	if outcome.AllowsAlerts(quota.ClientCodex) {
+		alertClients[quota.ClientCodex] = true
 	}
-	officialClients := map[quota.Client]bool{}
-	for client, reason := range outcome {
-		officialClients[client] = reason == "" && (client != quota.ClientClaude || rootID != "")
-	}
+	guarded := [...]quota.Client{quota.ClientClaude, quota.ClientAntigravity}
 	var due []quota.DueAlert
-	var err error
 	if budgetOK {
-		due, err = quota.DueAlerts(ctx, ledger, settings.ProbeEnabled, officialClients, settings.AlertConfig(), now)
-		if rootID != "" {
-			// Issue the proof against the guard as it exists after collecting
-			// alerts. This check uses the same report deadline and takes no lock.
-			rootID, proofErr = ledger.AlertStateRootID(ctx, cycle, guard)
-			if rootID == "" && proofErr == nil {
-				// A previously valid cycle or refresh lock disappeared during collection.
-				proofErr = quota.ErrQuotaDeliveryUnavailable
+		for _, client := range guarded {
+			if !outcome.AllowsAlerts(client) {
+				continue
+			}
+			proof, err := ledger.AlertDeliveryProof(ctx, cycle, guards[client], client, home, desktop.ClaudeAlertProviderEligible)
+			if err != nil {
+				errs = append(errs, err)
+			} else if proof.StateRootID != "" {
+				proofs[client], alertClients[client] = proof, true
+			}
+		}
+		var err error
+		due, err = quota.DueAlerts(ctx, ledger, settings.ProbeEnabled, alertClients, settings.AlertConfig(), now)
+		errs = append(errs, err)
+		for _, client := range guarded {
+			if before, ok := proofs[client]; ok {
+				after, err := ledger.AlertDeliveryProof(ctx, cycle, guards[client], client, home, desktop.ClaudeAlertProviderEligible)
+				if err == nil && before != after {
+					err = quota.ErrQuotaDeliveryUnavailable
+				}
+				if err != nil {
+					delete(proofs, client)
+					errs = append(errs, err)
+				}
 			}
 		}
 	} else {
-		err = store.ErrStateBusy
+		errs = append(errs, store.ErrStateBusy)
 	}
 	alerts := make([]desktopQuotaAlert, 0, len(due))
-	resultRoot := ""
 	for _, alert := range due {
-		if alert.Client == quota.ClientClaude {
-			if rootID == "" {
+		if alert.Client != quota.ClientCodex {
+			proof, ok := proofs[alert.Client]
+			if !ok || alert.Generation != proof.Generation {
 				continue
 			}
-			resultRoot = rootID
+			rootIDs[string(alert.Client)] = proof.StateRootID
 		}
 		item := desktopQuotaAlert{ID: alert.ID, Kind: string(alert.Kind), Client: string(alert.Client), Label: alert.Label, UsedPercent: alert.UsedPercent, Generation: alert.Generation}
 		if alert.WindowMinutes > 0 {
@@ -411,8 +427,8 @@ func desktopQuotaAlertEnvelope(ctx context.Context, ledger *quota.Store, cycle q
 		}
 		alerts = append(alerts, item)
 	}
-	result := desktopQuotaRefreshResult{StateRootID: resultRoot, Alerts: alerts, GateReasons: map[string]*string{}}
-	for client, reason := range outcome {
+	result := desktopQuotaRefreshResult{StateRootID: rootIDs[string(quota.ClientClaude)], StateRootIDs: rootIDs, Alerts: alerts, GateReasons: map[string]*string{}}
+	for client, reason := range outcome.GateReasons {
 		var text *string
 		if reason != "" {
 			value := string(reason)
@@ -420,11 +436,11 @@ func desktopQuotaAlertEnvelope(ctx context.Context, ledger *quota.Store, cycle q
 		}
 		result.GateReasons[string(client)] = text
 	}
-	return result, errors.Join(err, proofErr)
+	return result, errors.Join(errs...)
 }
 
 func newDesktopQuotaRefreshCommand(opts *commandOptions) *cobra.Command {
-	var manual, localOnly bool
+	var manual, localOnly, legacyManual bool
 	command := &cobra.Command{
 		Use:   "quota-refresh",
 		Short: "Probe subscription quota per the stored settings, then evaluate quota alerts",
@@ -433,13 +449,17 @@ func newDesktopQuotaRefreshCommand(opts *commandOptions) *cobra.Command {
 			if opts.format != "json" {
 				return &inputError{err: errors.New("desktop quota-refresh requires --format json")}
 			}
-			if manual && localOnly {
-				return &inputError{err: errors.New("desktop quota-refresh: --local-only and --manual cannot be combined")}
+			for _, pair := range [][2]string{{"local-only", "manual"}, {"local-only", "legacy-manual"}, {"manual", "legacy-manual"}} {
+				if cmd.Flags().Changed(pair[0]) && cmd.Flags().Changed(pair[1]) {
+					return &inputError{err: fmt.Errorf("desktop quota-refresh: --%s and --%s cannot be combined", pair[0], pair[1])}
+				}
 			}
 			trigger := quota.TriggerBackground
 			switch {
 			case manual:
 				trigger = quota.TriggerManual
+			case legacyManual:
+				trigger = quota.TriggerLegacyManual
 			case localOnly:
 				trigger = quota.TriggerLocalOnly
 			}
@@ -447,15 +467,22 @@ func newDesktopQuotaRefreshCommand(opts *commandOptions) *cobra.Command {
 		},
 	}
 	command.Flags().BoolVar(&manual, "manual", false, "A user-initiated refresh: bypass the quota interval and backoff")
-	command.Flags().BoolVar(&localOnly, "local-only", false, "Refresh Claude quota from local configuration without running probes")
+	command.Flags().BoolVar(&localOnly, "local-only", false, "Refresh from local quota sources without running probes")
+	command.Flags().BoolVar(&legacyManual, "legacy-manual", false, "Refresh Codex and Claude using the manual policy")
+	_ = command.Flags().MarkHidden("legacy-manual")
 	return command
 }
 
-// runDesktopQuotaRefresh runs C9's schedule for both clients and then C10's
-// evaluator, both under the stored settings, and returns the due alerts for
-// the app to deliver; nothing is recorded as sent here. With reading off
-// neither probes nor evaluates anything.
-func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger quota.Trigger) (err error) {
+type desktopQuotaRefreshFlight struct {
+	done     chan struct{}
+	result   desktopQuotaRefreshResult
+	warnings []string
+	err      error
+}
+
+var desktopManualQuotaRefreshes sync.Map // physical state root ID -> *desktopQuotaRefreshFlight
+
+func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger quota.Trigger) error {
 	ctx, cancel := context.WithTimeout(ctx, quota.RefreshTimeout)
 	defer cancel()
 	if quota.RefreshLockWait(ctx) <= 0 {
@@ -470,17 +497,49 @@ func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger q
 		return err
 	}
 	defer root.Close()
+	refresh := func() (desktopQuotaRefreshResult, []string, error) {
+		return collectDesktopQuotaRefresh(ctx, root, trigger)
+	}
+	result, warnings, err := runDesktopQuotaRefreshFlight(ctx, root.StateRootID(), trigger, refresh)
+	if err != nil {
+		return err
+	}
+	return writeEnvelope(opts.stdout, opts.format, "desktop.quota-refresh", result, len(warnings) > 0, warnings)
+}
+
+func runDesktopQuotaRefreshFlight(ctx context.Context, rootID string, trigger quota.Trigger, refresh func() (desktopQuotaRefreshResult, []string, error)) (desktopQuotaRefreshResult, []string, error) {
+	if trigger != quota.TriggerManual {
+		return refresh()
+	}
+	next := &desktopQuotaRefreshFlight{done: make(chan struct{})}
+	value, busy := desktopManualQuotaRefreshes.LoadOrStore(rootID, next)
+	if busy {
+		active := value.(*desktopQuotaRefreshFlight)
+		select {
+		case <-active.done:
+			return active.result, active.warnings, active.err
+		case <-ctx.Done():
+			return desktopQuotaRefreshResult{}, nil, store.ErrStateBusy
+		}
+	}
+	defer desktopManualQuotaRefreshes.Delete(rootID)
+	defer close(next.done)
+	next.result, next.warnings, next.err = refresh()
+	return next.result, next.warnings, next.err
+}
+
+func collectDesktopQuotaRefresh(ctx context.Context, root *quota.RefreshCore, trigger quota.Trigger) (result desktopQuotaRefreshResult, warnings []string, err error) {
 	core := root.Core()
 	// AcquireQuotaRefreshLock intentionally returns plain ErrStateBusy without wrapping
 	// it in ErrLockContention. On contention, the command error path projects it as
 	// resource: unknown in schema-version-1 CLI output.
 	cutoff := quota.RefreshLockDeadline(ctx)
 	if !time.Now().Before(cutoff) {
-		return store.ErrStateBusy
+		return result, nil, store.ErrStateBusy
 	}
 	refreshLock, err := store.AcquireQuotaRefreshLockBefore(ctx, root.Root(), cutoff)
 	if err != nil {
-		return err
+		return result, nil, err
 	}
 	defer func() {
 		if releaseErr := refreshLock.Release(); err == nil && releaseErr != nil {
@@ -489,33 +548,29 @@ func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger q
 	}()
 	home, err := userHomeDir()
 	if err != nil {
-		return err
+		return result, nil, err
 	}
 	settings, err := quota.LoadSettings(ctx, core)
 	if err != nil {
-		return err
+		return result, nil, err
 	}
-	outcome, cycle, guard, err := quotaRefreshService(root.Root(), home).RefreshQuotaCycle(ctx, root, refreshLock, home, trigger, settings, quotaMaxBackoff)
-	if trigger == quota.TriggerLocalOnly {
-		outcome[quota.ClientCodex] = quota.ReasonProbeDisabled
-	}
+	outcome, cycle, guards, err := quotaRefreshService(root.Root(), home).RefreshQuotaCycle(ctx, root, refreshLock, home, trigger, settings, quotaMaxBackoff)
 	guardFailed := errors.Is(err, quota.ErrQuotaDeliveryUnavailable) || errors.Is(err, quota.ErrQuotaDeliveryBusy)
 	if err != nil && !guardFailed {
-		return err
+		return result, nil, err
+	}
+	if trigger == quota.TriggerLocalOnly {
+		outcome.GateReasons[quota.ClientCodex] = quota.ReasonProbeDisabled
 	}
 
-	warnings := []string{}
-	// outcome's empty reason means this cycle's C1 gate passed for that
-	// client; anything else -- not_official, or probe_failed when the gate
-	// itself could not be evaluated (Codex PR #5 eleventh review, P2: an
-	// unknown gate is not a confirmed official one either) -- means the gate
-	// did not affirmatively pass, and its retained windows must not generate
-	// alerts until it does.
-	result, err := desktopQuotaAlertEnvelope(ctx, root.Store(), cycle, guard, settings, outcome, time.Now())
-	if err != nil || guardFailed {
+	warnings = []string{}
+	// Alert eligibility follows the primary window result, including a valid
+	// Antigravity quota read with an unsuccessful optional Credits query.
+	result, alertErr := desktopQuotaAlertEnvelope(ctx, root.Store(), cycle, guards, home, settings, outcome, time.Now())
+	if alertErr != nil || guardFailed {
 		warnings = append(warnings, "quota_alerts_failed")
 	}
-	return writeEnvelope(opts.stdout, opts.format, "desktop.quota-refresh", result, len(warnings) > 0, warnings)
+	return result, warnings, nil
 }
 
 type desktopQuotaAlertsAckResult struct {
@@ -551,13 +606,20 @@ func runDesktopQuotaAlertsAck(ctx context.Context, opts *commandOptions, ids []s
 	if err := quota.ValidateAlertIDs(ids); err != nil {
 		return &inputError{err: err}
 	}
-	core, _, err := opts.openStore(ctx)
+	stateRoot, err := opts.stateRoot()
 	if err != nil {
 		return err
 	}
-	defer core.Close()
-	store := quota.NewStore(core.DB)
-	accepted, err := store.AcknowledgeAlerts(ctx, ids, time.Now())
+	root, err := quota.OpenRefreshCore(ctx, stateRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	home, err := userHomeDir()
+	if err != nil {
+		return err
+	}
+	accepted, err := root.AcknowledgeAlerts(ctx, home, ids, time.Now(), desktop.ClaudeAlertProviderEligible)
 	if err != nil {
 		return err
 	}

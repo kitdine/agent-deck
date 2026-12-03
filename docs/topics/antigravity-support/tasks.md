@@ -29,7 +29,7 @@ created: 2026-12-01
 | 2. `agy-native-sources` | [x] | [x] |
 | 3. `agy-observation-views` | [x] | [x] |
 | 4. `agy-statusline` | [x] | [x] |
-| 5. `agy-manual-refresh` | [ ] | [ ] |
+| 5. `agy-manual-refresh` | [x] | [x] |
 | 6. `agy-quota-measurement` | [ ] | [ ] |
 | 7. `agy-desktop-app` | [ ] | [ ] |
 | 8. `agy-widgets` | [ ] | [ ] |

@@ -425,7 +425,16 @@
       "error_command": "credential.update"
     },
     "desktop.quota-alerts.ack": {
-      "success_schema": null,
+      "success_schema": {
+        "command": "string",
+        "data": {
+          "acknowledged": "number"
+        },
+        "generated_at": "string",
+        "partial": "boolean",
+        "schema_version": "number",
+        "warnings": []
+      },
       "error_schema": {
         "command": "string",
         "data": null,
@@ -442,7 +451,35 @@
       "error_command": "desktop.quota-alerts.ack"
     },
     "desktop.quota-refresh": {
-      "success_schema": null,
+      "success_schema": {
+        "command": "string",
+        "data": {
+          "alerts": [
+            {
+              "client": "string",
+              "generation": "number",
+              "id": "string",
+              "kind": "string",
+              "label": "string",
+              "threshold": "number",
+              "used_percent": "number",
+              "window_minutes": null
+            }
+          ],
+          "gate_reasons": {
+            "antigravity": null,
+            "claude": "string",
+            "codex": "string"
+          },
+          "state_root_ids": {
+            "antigravity": "string"
+          }
+        },
+        "generated_at": "string",
+        "partial": "boolean",
+        "schema_version": "number",
+        "warnings": []
+      },
       "error_schema": {
         "command": "string",
         "data": null,
@@ -6585,6 +6622,8 @@
               "applicable_reason": null,
               "attribution_confirmed": "boolean",
               "client": "string",
+              "credits_reported": "boolean",
+              "credits_source": "string",
               "failure": null,
               "failure_detail": null,
               "identity": {
@@ -6598,11 +6637,16 @@
                 "organization_kind": null,
                 "organization_name": null,
                 "plan_display": {
-                  "basis": null,
-                  "name": null,
-                  "raw": [],
-                  "reason": "string",
-                  "short_name": null,
+                  "basis": "string",
+                  "name": "string",
+                  "raw": [
+                    {
+                      "field": "string",
+                      "value": "string"
+                    }
+                  ],
+                  "reason": null,
+                  "short_name": "string",
                   "source": "string",
                   "state": "string"
                 },
@@ -6613,9 +6657,22 @@
               },
               "observed_at": "string",
               "observed_reset_at": null,
-              "plan": null,
-              "plan_display": null,
-              "plan_reason": "string",
+              "plan": "string",
+              "plan_display": {
+                "basis": "string",
+                "name": "string",
+                "raw": [
+                  {
+                    "field": "string",
+                    "value": "string"
+                  }
+                ],
+                "reason": null,
+                "short_name": "string",
+                "source": "string",
+                "state": "string"
+              },
+              "plan_reason": null,
               "quota_context": null,
               "reset_allowance": null,
               "reset_allowance_reason": "string",
@@ -6633,7 +6690,7 @@
                   "resets_at": "string",
                   "resets_at_reason": null,
                   "source": "string",
-                  "used_percent": "number",
+                  "used_percent": null,
                   "window_minutes": null,
                   "window_minutes_reason": "string"
                 },
@@ -6643,11 +6700,25 @@
                   "observed_at": "string",
                   "pool_key": null,
                   "precision_pp": null,
-                  "remaining_amount": "number",
+                  "remaining_amount": null,
+                  "resets_at": "string",
+                  "resets_at_reason": null,
+                  "source": "string",
+                  "used_percent": "number",
+                  "window_minutes": "number",
+                  "window_minutes_reason": null
+                },
+                {
+                  "key": "string",
+                  "label": "string",
+                  "observed_at": "string",
+                  "pool_key": null,
+                  "precision_pp": null,
+                  "remaining_amount": null,
                   "resets_at": null,
                   "resets_at_reason": "string",
                   "source": "string",
-                  "used_percent": null,
+                  "used_percent": "number",
                   "window_minutes": null,
                   "window_minutes_reason": "string"
                 }

@@ -152,7 +152,10 @@ type antigravityCaptureState struct {
 	ClaudeContext
 	baseline             identityBaseline
 	identityAt, framesAt time.Time
+	creditsObserved      bool
 	failureAt            time.Time
+	failure              Reason
+	identity             IdentityState
 }
 
 func readAntigravityCaptureState(ctx context.Context, conn quotaSQL) (antigravityCaptureState, error) {
@@ -162,8 +165,8 @@ func readAntigravityCaptureState(ctx context.Context, conn quotaSQL) (antigravit
 		return s, err
 	}
 	var observed, failure string
-	err = conn.QueryRowContext(ctx, `SELECT observed_at,failure_observed_at FROM quota_envelopes_v2 WHERE client='antigravity'`).
-		Scan(&observed, &failure)
+	err = conn.QueryRowContext(ctx, `SELECT observed_at,credits_observed_at<>'',failure_observed_at,failure FROM quota_envelopes_v2 WHERE client='antigravity'`).
+		Scan(&observed, &s.creditsObserved, &failure, &s.failure)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return s, err
 	}
@@ -174,8 +177,8 @@ func readAntigravityCaptureState(ctx context.Context, conn quotaSQL) (antigravit
 		return s, err
 	}
 	var identityAt string
-	err = conn.QueryRowContext(ctx, `SELECT baseline_kind,baseline_correlation,baseline_key_id,baseline_observed_at
-		FROM quota_identities WHERE client='antigravity'`).Scan(&s.baseline.kind, &s.baseline.correlation, &s.baseline.keyID, &identityAt)
+	err = conn.QueryRowContext(ctx, `SELECT baseline_kind,baseline_correlation,baseline_key_id,baseline_observed_at,success_state
+		FROM quota_identities WHERE client='antigravity'`).Scan(&s.baseline.kind, &s.baseline.correlation, &s.baseline.keyID, &identityAt, &s.identity)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return s, err
 	}
@@ -186,7 +189,7 @@ func readAntigravityCaptureState(ctx context.Context, conn quotaSQL) (antigravit
 func applyAntigravityBlockedRoute(ctx context.Context, conn quotaSQL, s antigravityCaptureState, route Reason, at time.Time) (bool, Generation, error) {
 	next := s.Generation
 	if route == ReasonNonSubscription || route == ReasonRouteConflict {
-		if s.baseline.kind == "subscription" || !s.framesAt.IsZero() {
+		if s.baseline.kind == "subscription" || !s.framesAt.IsZero() || s.creditsObserved {
 			next++
 			if err := invalidateAntigravity(ctx, conn, next, at, InvalidatedNonSubscription, !s.framesAt.IsZero() || s.Invalidation != ""); err != nil {
 				return false, next, err
@@ -270,7 +273,7 @@ func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 	}
 	identityChanged := correlation != "" && at.After(s.identityAt)
 	if identityChanged {
-		if err := writeAntigravityIdentity(ctx, conn, at, frame.maskedEmail, correlation, keyID); err != nil {
+		if err := writeAntigravityIdentity(ctx, conn, at, frame.maskedEmail, correlation, keyID, PlanSourceAntigravityStatusLine, ""); err != nil {
 			return false, gen, keyID, err
 		}
 	}
@@ -286,14 +289,23 @@ func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 }
 
 func writeAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCaptureState, at time.Time, windows []Observation, parseErr error, evidence int) (bool, error) {
+	reason := ReasonNotReported
+	if parseErr != nil {
+		reason = ReasonParseFailed
+	}
+	changed, _, err := writeAntigravityReading(ctx, conn, s, at, SourceAntigravityStatusLine, windows, reason, evidence)
+	return changed, err
+}
+
+func writeAntigravityReading(ctx context.Context, conn quotaSQL, s antigravityCaptureState, at time.Time, source Source, windows []Observation, reason Reason, evidence int) (changed, published bool, err error) {
 	accepted, published, err := writeAntigravityWindows(ctx, conn, s.Generation, windows, evidence)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	if published && at.After(s.framesAt) {
+	if published && (at.After(s.framesAt) || at.Equal(s.framesAt) && source == SourceAntigravityQuota) {
 		if _, err := conn.ExecContext(ctx, `UPDATE quota_envelopes_v2 SET applicable=1,applicable_reason='',source=?,observed_at=?
-			WHERE client='antigravity'`, SourceAntigravityStatusLine, timeValue(at)); err != nil {
-			return false, err
+			WHERE client='antigravity'`, source, timeValue(at)); err != nil {
+			return false, false, err
 		}
 	}
 	if published {
@@ -301,18 +313,18 @@ func writeAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 			failure=CASE WHEN ? THEN '' ELSE failure END,failure_detail=CASE WHEN ? THEN '' ELSE failure_detail END,
 			failure_observed_at=CASE WHEN ? THEN '' ELSE failure_observed_at END WHERE client='antigravity'`,
 			at.After(s.failureAt), at.After(s.failureAt), at.After(s.failureAt))
-		return true, err
+		return true, true, err
 	}
 	if (len(windows) == 0 || accepted) && at.After(s.framesAt) && at.After(s.failureAt) && s.Invalidation == "" {
-		reason, detail := ReasonNotReported, FailureDetail("")
-		if parseErr != nil {
-			reason, detail = ReasonParseFailed, DetailShapeInvalid
+		detail := FailureDetail("")
+		if reason == ReasonParseFailed {
+			detail = DetailShapeInvalid
 		}
 		_, err := conn.ExecContext(ctx, `UPDATE quota_envelopes_v2 SET failure=?,failure_detail=?,failure_observed_at=?
 			WHERE client='antigravity'`, reason, detail, timeValue(at))
-		return true, err
+		return true, false, err
 	}
-	return accepted, nil
+	return accepted, false, nil
 }
 
 type antigravityWindowPosition struct {
@@ -435,15 +447,16 @@ func setAntigravityCaptureGate(ctx context.Context, conn quotaSQL, open bool, st
 	return err
 }
 
-func writeAntigravityIdentity(ctx context.Context, conn quotaSQL, at time.Time, masked, correlation, keyID string) error {
+func writeAntigravityIdentity(ctx context.Context, conn quotaSQL, at time.Time, masked, correlation, keyID string, source PlanSource, plan string) error {
 	_, err := conn.ExecContext(ctx, `INSERT INTO quota_identities(client,attempted_at,success_state,success_observed_at,account_kind,
-		email_masked,identity_source,baseline_kind,baseline_correlation,baseline_key_id,baseline_observed_at)
-		VALUES('antigravity',?,'identified',?,'subscription',?,?,'subscription',?,?,?)
+		email_masked,identity_source,baseline_kind,baseline_correlation,baseline_key_id,baseline_observed_at,plan_sources_json)
+		VALUES('antigravity',?,'identified',?,'subscription',?,?,'subscription',?,?,?,?)
 		ON CONFLICT(client) DO UPDATE SET attempted_at=excluded.attempted_at,success_state=excluded.success_state,
 		success_observed_at=excluded.success_observed_at,account_kind=excluded.account_kind,email_masked=excluded.email_masked,
 		identity_source=excluded.identity_source,baseline_kind=excluded.baseline_kind,baseline_correlation=excluded.baseline_correlation,
-		baseline_key_id=excluded.baseline_key_id,baseline_observed_at=excluded.baseline_observed_at,association='',association_cycle_seq=0`,
-		timeValue(at), timeValue(at), masked, PlanSourceAntigravityStatusLine, correlation, keyID, timeValue(at))
+		baseline_key_id=excluded.baseline_key_id,baseline_observed_at=excluded.baseline_observed_at,association='',association_cycle_seq=0,
+		plan_sources_json=excluded.plan_sources_json`,
+		timeValue(at), timeValue(at), masked, source, correlation, keyID, timeValue(at), plan)
 	return err
 }
 

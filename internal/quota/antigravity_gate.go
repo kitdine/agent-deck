@@ -2,9 +2,11 @@ package quota
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -39,20 +41,43 @@ func AntigravityGate(home string, settings Settings) Reason {
 }
 
 func antigravityRoute(home string) Reason {
+	return readAntigravityRoute(home).reason
+}
+
+type antigravityRouteState struct {
+	reason Reason
+	path   string
+	info   os.FileInfo
+	digest [sha256.Size]byte
+}
+
+func (r antigravityRouteState) matches(other antigravityRouteState) bool {
+	return r.reason == other.reason && r.path == other.path && r.digest == other.digest &&
+		(r.info == nil && other.info == nil || r.info != nil && other.info != nil &&
+			os.SameFile(r.info, other.info) && r.info.ModTime().Equal(other.info.ModTime()))
+}
+
+func readAntigravityRoute(home string) antigravityRouteState {
+	unknown := antigravityRouteState{reason: ReasonRouteUnknown}
 	paths, err := platform.NewAntigravityPaths(home)
 	if err != nil {
-		return ReasonRouteUnknown
+		return unknown
 	}
-	file, err := paths.Open(filepath.Join(paths.Roots()[0], "settings.json"))
+	path := filepath.Join(paths.Roots()[0], "settings.json")
+	file, err := paths.Open(path)
 	if err != nil {
-		return ReasonRouteUnknown
+		return unknown
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return unknown
+	}
 	raw, err := io.ReadAll(io.LimitReader(file, maxAntigravitySettingsBytes+1))
 	if err != nil || len(raw) > maxAntigravitySettingsBytes {
-		return ReasonRouteUnknown
+		return unknown
 	}
-	return parseAntigravityRoute(raw)
+	return antigravityRouteState{reason: parseAntigravityRoute(raw), path: path, info: info, digest: sha256.Sum256(raw)}
 }
 
 func parseAntigravityRoute(raw []byte) Reason {

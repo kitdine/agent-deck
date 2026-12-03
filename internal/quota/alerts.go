@@ -81,7 +81,7 @@ func parseAlertID(id string) (alertKey, error) {
 	if err := json.Unmarshal(decoded, &key); err != nil {
 		return alertKey{}, ErrInvalidAlertID
 	}
-	validClient := key.Client == ClientCodex || key.Client == ClientClaude
+	validClient := key.Client == ClientCodex || key.Client == ClientClaude || key.Client == ClientAntigravity && !legacy
 	validKind := (key.Kind == AlertThreshold && key.Threshold > 0 && key.Threshold <= 100) || (key.Kind == AlertReset && key.Threshold == 0)
 	canonical := key.id()
 	if legacy {
@@ -154,7 +154,7 @@ const alertNoticeRetention = 31 * 24 * time.Hour
 // no longer this account's current quota and must not still generate
 // threshold or reset alerts, even though they have not yet been probed away.
 func DueAlerts(ctx context.Context, store *Store, probeEnabled bool, officialClients map[Client]bool, cfg AlertConfig, now time.Time) ([]DueAlert, error) {
-	if !probeEnabled || !cfg.Enabled || (!officialClients[ClientClaude] && !officialClients[ClientCodex]) {
+	if !probeEnabled || !cfg.Enabled || (!officialClients[ClientClaude] && !officialClients[ClientCodex] && !officialClients[ClientAntigravity]) {
 		return nil, nil
 	}
 	version, err := readQuota(store.db, ctx, func(reader *SnapshotReader) (int, error) {
@@ -180,7 +180,7 @@ func (r *SnapshotReader) dueAlerts(ctx context.Context, officialClients map[Clie
 	var due []DueAlert
 	thresholds := normalizeThresholds(cfg.Thresholds)
 	var errs []error
-	for _, client := range []Client{ClientCodex, ClientClaude} {
+	for _, client := range []Client{ClientCodex, ClientClaude, ClientAntigravity} {
 		if !officialClients[client] {
 			continue
 		}
@@ -200,15 +200,22 @@ func (r *SnapshotReader) dueAlerts(ctx context.Context, officialClients map[Clie
 			errs = append(errs, err)
 			continue
 		}
-		if ok && rec.Envelope.Failure == ReasonParseFailed && !rec.ClaudeFailureSuperseded(windows) {
+		if client == ClientAntigravity {
+			if !ok || rec.Antigravity.Invalidation != "" || rec.Envelope.ApplicableReason != "" ||
+				rec.Envelope.Failure == ReasonSignedOut || rec.Envelope.Failure == ReasonParseFailed {
+				continue
+			}
+		} else if ok && rec.Envelope.Failure == ReasonParseFailed && !rec.ClaudeFailureSuperseded(windows) {
 			continue
 		}
 		var generation Generation
 		if client == ClientClaude {
 			generation = rec.Claude.Generation
+		} else if client == ClientAntigravity {
+			generation = rec.Antigravity.Generation
 		}
 		for _, w := range windows {
-			if !occurrenceOngoing(w, now) {
+			if !occurrenceOngoing(w, now) || client == ClientAntigravity && (w.Disabled || !w.UsedPercentKnown) {
 				continue
 			}
 			for _, threshold := range thresholds {
@@ -258,6 +265,9 @@ func (s *Store) AcknowledgeAlerts(ctx context.Context, ids []string, now time.Ti
 	_, err := s.quotaWrite(ctx, time.Second, func(ctx context.Context, conn *sql.Conn) (bool, error) {
 		var generation *Generation
 		for key := range keys {
+			if key.Client == ClientAntigravity {
+				continue // Antigravity acknowledgements require a bound delivery guard.
+			}
 			if key.Client == ClientClaude {
 				if generation == nil {
 					state, _, err := readClaudeContext(ctx, conn)
@@ -270,8 +280,7 @@ func (s *Store) AcknowledgeAlerts(ctx context.Context, ids []string, now time.Ti
 					continue
 				}
 			}
-			if _, err := conn.ExecContext(ctx, `INSERT INTO quota_alert_notices_v2(client,window_key,kind,threshold,instance_unix,context_generation,notified_at)
-				VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, key.Client, key.WindowKey, key.Kind, key.Threshold, key.Instance, key.Generation, now.Format(timeLayout)); err != nil {
+			if err := writeAlertAcknowledgement(ctx, conn, key, now); err != nil {
 				return false, err
 			}
 			accepted++
@@ -284,23 +293,205 @@ func (s *Store) AcknowledgeAlerts(ctx context.Context, ids []string, now time.Ti
 	return accepted, nil
 }
 
-// AlertStateRootID returns a proof only while this cycle owns the refresh
-// lock and its bound delivery guard is still usable.
-func (s *Store) AlertStateRootID(ctx context.Context, cycle RefreshCycle, guard *QuotaDeliveryGuard) (string, error) {
-	if guard == nil || guard.cycle != cycle || s.checkCycle(cycle) != nil {
-		return "", nil
+func writeAlertAcknowledgement(ctx context.Context, conn quotaSQL, key alertKey, now time.Time) error {
+	_, err := conn.ExecContext(ctx, `INSERT INTO quota_alert_notices_v2(client,window_key,kind,threshold,instance_unix,context_generation,notified_at)
+		VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, key.Client, key.WindowKey, key.Kind, key.Threshold, key.Instance, key.Generation, now.Format(timeLayout))
+	return err
+}
+
+type AlertDeliveryProof struct {
+	StateRootID string
+	Generation  Generation
+}
+
+type ClaudeAlertProviderGate func(context.Context, *sql.Tx) (bool, error)
+
+// AlertDeliveryProof checks the same client's guard, epoch and refresh cycle.
+// The App obtains its own guard immediately before actual delivery.
+func (s *Store) AlertDeliveryProof(ctx context.Context, cycle RefreshCycle, guard *QuotaDeliveryGuard, client Client, home string, claudeGate ClaudeAlertProviderGate) (proof AlertDeliveryProof, err error) {
+	if guard == nil || guard.client != client || guard.cycle != cycle || s.checkCycle(cycle) != nil ||
+		client == ClientClaude && claudeGate == nil {
+		return proof, nil
 	}
-	var latest CycleSeq
-	if err := s.db.QueryRowContext(ctx, "SELECT seq FROM quota_cycle WHERE singleton=1").Scan(&latest); err != nil {
-		return "", err
+	read := func(held heldDeliveryGuard) error {
+		var err error
+		proof, err = readQuota(s.db, ctx, func(r *SnapshotReader) (AlertDeliveryProof, error) {
+			if ok, err := currentAlertCycle(ctx, r.tx, cycle); err != nil || !ok {
+				return AlertDeliveryProof{}, err
+			}
+			if client == ClientClaude {
+				if ok, err := claudeGate(ctx, r.tx); err != nil || !ok {
+					return AlertDeliveryProof{}, err
+				}
+			}
+			generation, ok, err := alertDeliveryGeneration(ctx, r.tx, guard, held, home)
+			if err != nil || !ok {
+				return AlertDeliveryProof{}, err
+			}
+			return AlertDeliveryProof{held.rootID, generation}, nil
+		})
+		return err
 	}
-	if latest != cycle.seq {
-		return "", nil
+	if client == ClientClaude {
+		err = guard.inspectAlertGuard(ctx, read)
+	} else {
+		g := *guard
+		g.tryOnly = true
+		err = g.locked(ctx, read)
 	}
-	if err := guard.verifyAlertGuard(ctx); err != nil {
-		return "", err
+	return proof, err
+}
+
+func alertDeliveryGeneration(ctx context.Context, conn quotaSQL, guard *QuotaDeliveryGuard, held heldDeliveryGuard, home string) (Generation, bool, error) {
+	if guard.anchor != nil && guard.anchor.checkCore() != nil || guard.verify(held) != nil {
+		return 0, false, ErrQuotaDeliveryUnavailable
 	}
-	return guard.StateRootID(), nil
+	settings, err := LoadSettings(ctx, antigravityCaptureSettings{conn})
+	if err != nil || !settings.ProbeEnabled || !settings.ClientEnabled(guard.client) {
+		return 0, false, err
+	}
+	state, _, err := readClientQuotaContext(ctx, conn, guard.client)
+	if err != nil {
+		return 0, false, err
+	}
+	epoch, ok := guard.layout().readEpoch(held.dir)
+	if !ok || epoch != state.Generation {
+		return 0, false, ErrQuotaDeliveryUnavailable
+	}
+	if guard.client != ClientAntigravity {
+		return state.Generation, true, nil
+	}
+	agy, err := readAntigravityCaptureState(ctx, conn)
+	if err != nil || state.Invalidation != "" || agy.identity == IdentitySignedOut || agy.failure == ReasonSignedOut ||
+		AntigravityGate(home, settings) != "" || agy.baseline.keyID != "" && agy.baseline.keyID != localAntigravityKeyID(held.dir) {
+		return 0, false, err
+	}
+	return state.Generation, true, nil
+}
+
+// AcknowledgeAlerts binds guarded acknowledgements to the current physical
+// root and filters stale clients independently of the rest of the batch.
+func (r *RefreshCore) AcknowledgeAlerts(ctx context.Context, home string, ids []string, now time.Time, claudeGate ClaudeAlertProviderGate) (int, error) {
+	keys := make(map[Client]map[alertKey]struct{})
+	for _, id := range ids {
+		key, err := parseAlertID(id)
+		if err != nil {
+			return 0, err
+		}
+		if keys[key.Client] == nil {
+			keys[key.Client] = make(map[alertKey]struct{})
+		}
+		keys[key.Client][key] = struct{}{}
+	}
+	total := 0
+	for _, client := range []Client{ClientCodex, ClientClaude, ClientAntigravity} {
+		if len(keys[client]) == 0 {
+			continue
+		}
+		if client == ClientCodex {
+			if err := r.checkCore(); err != nil {
+				return total, err
+			}
+			n, err := r.acknowledgeClientAlerts(ctx, nil, heldDeliveryGuard{}, home, keys[client], now, nil)
+			if err != nil {
+				return total, err
+			}
+			total += n
+			continue
+		}
+		g := QuotaDeliveryGuard{root: r.root, id: r.id, client: client, tryOnly: true, anchor: r}
+		err := g.locked(ctx, func(held heldDeliveryGuard) error {
+			var revision *int64
+			if client == ClientClaude {
+				if claudeGate == nil {
+					return nil
+				}
+				var err error
+				revision, err = readQuota(r.store.db, ctx, func(snapshot *SnapshotReader) (*int64, error) {
+					ok, err := claudeGate(ctx, snapshot.tx)
+					if err != nil || !ok {
+						return nil, err
+					}
+					return &snapshot.version.Revision, nil
+				})
+				if err != nil || revision == nil {
+					return err
+				}
+			}
+			n, err := r.acknowledgeClientAlerts(ctx, &g, held, home, keys[client], now, revision)
+			total += n
+			return err
+		})
+		if err != nil && !errors.Is(err, ErrQuotaDeliveryBusy) && !errors.Is(err, ErrQuotaDeliveryUnavailable) {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+func (r *RefreshCore) acknowledgeClientAlerts(ctx context.Context, guard *QuotaDeliveryGuard, held heldDeliveryGuard, home string, keys map[alertKey]struct{}, now time.Time, providerRevision *int64) (int, error) {
+	accepted := 0
+	out, err := r.store.quotaWrite(ctx, time.Second, func(ctx context.Context, conn *sql.Conn) (bool, error) {
+		if providerRevision != nil {
+			// Provider selections and observed-provider events both advance
+			// this revision. Recheck the gate snapshot inside BEGIN IMMEDIATE.
+			var current int64
+			if err := conn.QueryRowContext(ctx, `SELECT revision FROM quota_projection_revision WHERE singleton=1`).Scan(&current); err != nil || current != *providerRevision {
+				return false, err
+			}
+		}
+		var generation Generation
+		if guard != nil {
+			current, ok, err := alertDeliveryGeneration(ctx, conn, guard, held, home)
+			if err != nil || !ok {
+				return false, err
+			}
+			generation = current
+		}
+		for key := range keys {
+			if key.Generation != generation {
+				continue
+			}
+			if key.Client == ClientAntigravity {
+				ok, err := acknowledgeableAntigravityWindow(ctx, conn, key)
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					continue
+				}
+			}
+			if err := writeAlertAcknowledgement(ctx, conn, key, now); err != nil {
+				return false, err
+			}
+			accepted++
+		}
+		if guard != nil && accepted > 0 {
+			current, ok, err := alertDeliveryGeneration(ctx, conn, guard, held, home)
+			return ok && current == generation, err
+		}
+		return accepted > 0, r.checkCore()
+	})
+	if out != WriteCommitted {
+		accepted = 0
+	}
+	return accepted, err
+}
+
+func acknowledgeableAntigravityWindow(ctx context.Context, conn quotaSQL, key alertKey) (bool, error) {
+	var reset string
+	err := conn.QueryRowContext(ctx, `SELECT resets_at FROM quota_windows_v2
+		WHERE client='antigravity' AND window_key=? AND account_id='' AND context_generation=?
+		AND disabled=0 AND used_percent_known=1 AND resets_at<>''`, key.WindowKey, key.Generation).Scan(&reset)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	at, err := parseOptionalQuotaTime(reset)
+	delta := at.Sub(time.Unix(key.Instance, 0))
+	return err == nil && delta >= -alertInstanceTolerance && delta <= alertInstanceTolerance, err
 }
 
 // ValidateAlertIDs checks every id before a caller records any of them.

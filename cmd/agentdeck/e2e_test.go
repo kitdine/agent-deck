@@ -392,8 +392,24 @@ func captureAntigravityQuotaContracts(t *testing.T, state, home string, runState
 	disabled := runStateJSON(state, "desktop.quota-statusline.disable", "", "desktop", "quota-statusline", "disable", "--client", "antigravity")
 	runStateJSON(state, "desktop.quota-statusline.enable", "", "desktop", "quota-statusline", "enable", "--client", "antigravity")
 	restored := runStateJSON(state, "desktop.quota-settings", "", "desktop", "quota-settings", "--reading", "off")
-	for _, body := range [][]byte{settings, enabled, read, text.Bytes(), disabled, restored} {
-		for _, secret := range []string{home, state, "faux.private.account@example.invalid", "faux-native-", "faux_unverified_plan", "faux-private-native-setting", `"command":"cat"`} {
+	manualState := filepath.Join(filepath.Dir(state), "antigravity-manual-state")
+	probe := withSyntheticAntigravityCLIProbe(t)
+	runJSON(t, "--state-dir", manualState, "--format", "json", "desktop", "quota-settings", "--reading", "on", "--clients", "antigravity", "--alerts", "on", "--thresholds", "75")
+	refresh := runStateJSON(manualState, "desktop.quota-refresh", "", "desktop", "quota-refresh", "--manual")
+	var notice struct{ Data desktopQuotaRefreshResult }
+	if err := json.Unmarshal(refresh, &notice); err != nil ||
+		notice.Data.StateRootIDs["antigravity"] == "" || notice.Data.StateRootID != "" ||
+		len(notice.Data.Alerts) != 1 || len(probe.calls) != 2 {
+		t.Fatalf("synthetic manual quota refresh did not emit one guarded notice: %v", err)
+	}
+	ack := runStateJSON(manualState, "desktop.quota-alerts.ack", "", "desktop", "quota-alerts", "ack", "--id", notice.Data.Alerts[0].ID)
+	manual := runStateJSON(manualState, "quota", "", "quota")
+	if !bytes.Contains(manual, []byte(`"credits_reported":true`)) || !bytes.Contains(manual, []byte(`"credits_source":"antigravity_credits"`)) ||
+		!bytes.Contains(ack, []byte(`"acknowledged":1`)) {
+		t.Fatal("synthetic manual quota or acknowledgement contract is missing")
+	}
+	for _, body := range [][]byte{settings, enabled, read, text.Bytes(), disabled, restored, refresh, ack, manual} {
+		for _, secret := range []string{home, state, manualState, "faux.private.account@example.invalid", "faux-native-", "faux_unverified_plan", "faux-private-native-setting", probe.reading.Email, `"synthetic_balance"`, `"command":"cat"`} {
 			if bytes.Contains(body, []byte(secret)) {
 				t.Fatal("Antigravity quota projection disclosed private fixture content")
 			}

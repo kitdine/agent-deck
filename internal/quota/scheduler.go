@@ -7,28 +7,31 @@ import (
 	"time"
 )
 
-// Trigger is architecture.md C9's distinction between why a probe is being
-// considered: it changes only whether the plain interval gates the attempt,
-// never whether C1's gate or C9's backoff do.
+// Trigger selects the refresh policy. Antigravity needs an explicit manual
+// trigger and the same eligibility checks as its local projection.
 type Trigger int
 
 const (
 	// TriggerBackground is a periodic snapshot refresh: quota is not probed
 	// unless its own interval has elapsed since the last successful probe.
 	TriggerBackground Trigger = iota
-	// TriggerManual is a user-initiated refresh: it bypasses the interval,
-	// but not the reading switch, the provider gate, or an active backoff —
-	// C9 names only the interval as something a manual refresh overrides.
+	// TriggerManual is an explicit user-initiated refresh.
 	TriggerManual
 	// TriggerLocalOnly consumes Claude's local config without running probes.
 	TriggerLocalOnly
+	// TriggerLegacyManual applies the original Codex and Claude manual policy.
+	TriggerLegacyManual
 )
 
-// Scheduler runs the two poll-based probes — Codex's JSON-RPC route and
-// Claude's prose route — subject to C1's gate and C9's interval, backoff, and
-// single-flight rules. It never touches Claude's status-line route, which is
-// captured independently of any schedule by quota_capture (C3), driven by
-// Claude Code's own refresh rather than ours.
+func (t Trigger) legacyProbeTrigger() Trigger {
+	if t == TriggerLegacyManual {
+		return TriggerManual
+	}
+	return t
+}
+
+// Scheduler runs Codex and Claude's existing schedules and the guarded
+// Antigravity manual cycle. StatusLine capture is a separate producer.
 //
 // A Scheduler value carries no state of its own beyond configuration: every
 // decision is read fresh from Store on each call, so it is safe to construct
@@ -47,7 +50,9 @@ type Scheduler struct {
 	Now func() time.Time
 	// ClaudeHome is the caller's home for local identity. An empty value
 	// disables the file source without consulting the process's home.
-	ClaudeHome string
+	ClaudeHome          string
+	AntigravityHome     string
+	NewAntigravityProbe func(home string) (AntigravityManualProbe, error)
 	// ProbeCodex and ProbeClaudeProse default to this package's own
 	// ProbeCodex and ProbeClaudeProse. They exist as fields — rather than
 	// requiring a caller to override this package's unexported
@@ -118,9 +123,10 @@ func probeAuthenticationFailed(err error) bool {
 // or from persisting a probe's result, is swallowed rather than returned,
 // because a snapshot refresh must never fail on quota's account.
 func (s Scheduler) Run(ctx context.Context, client Client, trigger Trigger, allowed bool) {
-	if !allowed || trigger == TriggerLocalOnly {
+	if !allowed || trigger == TriggerLocalOnly || client == ClientAntigravity {
 		return
 	}
+	trigger = trigger.legacyProbeTrigger()
 	rec, hasRecord, err := s.Store.Envelope(ctx, client)
 	if err != nil {
 		return

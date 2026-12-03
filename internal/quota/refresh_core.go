@@ -3,6 +3,7 @@ package quota
 import (
 	"context"
 	"os"
+	"path/filepath"
 
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/store"
@@ -17,6 +18,7 @@ type RefreshCore struct {
 	dir   *os.File
 	id    string
 	store *Store
+	db    os.FileInfo
 }
 
 func OpenRefreshCore(ctx context.Context, path string) (*RefreshCore, error) {
@@ -49,9 +51,28 @@ func OpenRefreshCore(ctx context.Context, path string) (*RefreshCore, error) {
 		dir.Close()
 		return nil, err
 	}
-	return &RefreshCore{core: core, store: NewWritableStore(core), root: root, dir: dir, id: id}, nil
+	db, err := os.Lstat(filepath.Join(root, "agentdeck.sqlite3"))
+	if err != nil || !db.Mode().IsRegular() || db.Mode().Perm() != platform.FileMode {
+		core.Close()
+		dir.Close()
+		return nil, ErrQuotaDeliveryUnavailable
+	}
+	return &RefreshCore{core: core, store: NewWritableStore(core), root: root, dir: dir, id: id, db: db}, nil
 }
-func (r *RefreshCore) Core() *store.Store { return r.core }
-func (r *RefreshCore) Store() *Store      { return r.store }
-func (r *RefreshCore) Root() string       { return r.root }
-func (r *RefreshCore) Close()             { r.core.Close(); r.dir.Close() }
+func (r *RefreshCore) Core() *store.Store  { return r.core }
+func (r *RefreshCore) Store() *Store       { return r.store }
+func (r *RefreshCore) Root() string        { return r.root }
+func (r *RefreshCore) StateRootID() string { return r.id }
+func (r *RefreshCore) Close()              { r.core.Close(); r.dir.Close() }
+
+func (r *RefreshCore) checkCore() error {
+	check := QuotaDeliveryGuard{root: r.root, id: r.id}
+	if _, err := check.checkDirectory(int(r.dir.Fd())); err != nil {
+		return err
+	}
+	info, err := os.Lstat(filepath.Join(r.root, "agentdeck.sqlite3"))
+	if err != nil || !os.SameFile(r.db, info) || info.Mode().Perm() != platform.FileMode {
+		return ErrQuotaDeliveryUnavailable
+	}
+	return nil
+}

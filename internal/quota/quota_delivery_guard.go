@@ -41,6 +41,7 @@ type QuotaDeliveryGuard struct {
 	tryOnly     bool
 	refreshCore *store.Store
 	refreshLock *store.Lock
+	anchor      *RefreshCore
 }
 
 // StateRootID is the decimal dev:ino of the verified physical state directory.
@@ -54,6 +55,10 @@ func (s *Store) ReconcileQuotaDelivery(ctx context.Context, cycle RefreshCycle) 
 }
 
 func (s *Store) reconcileQuotaDelivery(ctx context.Context, cycle RefreshCycle, anchor *RefreshCore) (*QuotaDeliveryGuard, error) {
+	return s.reconcileClientQuotaDelivery(ctx, cycle, anchor, ClientClaude)
+}
+
+func (s *Store) reconcileClientQuotaDelivery(ctx context.Context, cycle RefreshCycle, anchor *RefreshCore, client Client) (*QuotaDeliveryGuard, error) {
 	until := time.Now().Add(refreshGuardWait)
 	lookup, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
@@ -67,7 +72,7 @@ func (s *Store) reconcileQuotaDelivery(ctx context.Context, cycle RefreshCycle, 
 		}
 		return nil, ErrQuotaDeliveryUnavailable
 	}
-	g := &QuotaDeliveryGuard{cycle: cycle, root: filepath.Dir(path), syncFD: unix.Fsync}
+	g := &QuotaDeliveryGuard{cycle: cycle, root: filepath.Dir(path), syncFD: unix.Fsync, client: client, anchor: anchor}
 	if anchor != nil {
 		if anchor.store != s || anchor.root != g.root || anchor.id == "" {
 			return nil, ErrQuotaDeliveryUnavailable
@@ -75,11 +80,11 @@ func (s *Store) reconcileQuotaDelivery(ctx context.Context, cycle RefreshCycle, 
 		g.id = anchor.id
 	}
 	err := g.acquire(ctx, until, true, func(lock heldDeliveryGuard) error {
-		state, err := s.CommittedClaudeContext(ctx, cycle)
+		state, err := s.committedDeliveryContext(ctx, cycle, client)
 		if err != nil {
 			return ErrQuotaDeliveryUnavailable
 		}
-		if current, ok := readQuotaEpoch(lock.dir); !ok || current != state.Generation {
+		if current, ok := g.layout().readEpoch(lock.dir); !ok || current != state.Generation {
 			if err := g.publish(lock, state.Generation); err != nil {
 				return err
 			}
@@ -95,6 +100,20 @@ func (s *Store) reconcileQuotaDelivery(ctx context.Context, cycle RefreshCycle, 
 		return nil, err
 	}
 	return g, nil
+}
+
+func (s *Store) committedDeliveryContext(ctx context.Context, cycle RefreshCycle, client Client) (ClaudeContext, error) {
+	if client == ClientClaude {
+		return s.CommittedClaudeContext(ctx, cycle)
+	}
+	return readQuota(s.db, ctx, func(r *SnapshotReader) (ClaudeContext, error) {
+		current, err := currentQuotaCycle(ctx, r.tx, cycle)
+		if err != nil || !current {
+			return ClaudeContext{}, ErrQuotaDeliveryUnavailable
+		}
+		state, _, err := readClientQuotaContext(ctx, r.tx, client)
+		return state, err
+	})
 }
 
 // ApplyClaudeIdentity acquires the bound guard file before entering the frozen
@@ -237,18 +256,16 @@ func (g *QuotaDeliveryGuard) acquire(ctx context.Context, until time.Time, initi
 	return body(held)
 }
 
-// verifyAlertGuard checks the cycle's bound inode for an output proof. A
-// valid guard may be held by the App, so this inspection takes no flock.
-func (g *QuotaDeliveryGuard) verifyAlertGuard(ctx context.Context) error {
+// inspectAlertGuard gives Claude's read-only proof access to the bound files
+// even while a notifier holds the valid guard. The notifier and writers
+// acquire the lock for their own operations.
+func (g *QuotaDeliveryGuard) inspectAlertGuard(ctx context.Context, read func(heldDeliveryGuard) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	root, err := platform.GuardStateRoot(g.root)
 	if err != nil || root != g.root {
 		return ErrQuotaDeliveryUnavailable
-	}
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 	dir, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -267,10 +284,7 @@ func (g *QuotaDeliveryGuard) verifyAlertGuard(ctx context.Context) error {
 		return ErrQuotaDeliveryUnavailable
 	}
 	defer unix.Close(file)
-	if err := g.verify(heldDeliveryGuard{dir: dir, file: file, rootID: g.id, inode: g.inode}); err != nil {
-		return err
-	}
-	return ctx.Err()
+	return read(heldDeliveryGuard{dir: dir, file: file, rootID: g.id, inode: g.inode})
 }
 
 func (g *QuotaDeliveryGuard) checkDirectory(fd int) (string, error) {

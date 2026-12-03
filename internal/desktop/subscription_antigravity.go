@@ -55,6 +55,17 @@ func (s Service) subscriptionAntigravity(ctx context.Context, reader *quota.Snap
 		out.Identity.CurrentUntil = nil
 		transient = true
 	}
+	rec := usage.Envelope
+	// A generation change clears Credits. The window invalidation marker can
+	// still be present after a new Credits read in the current generation.
+	if !rec.CreditsObservedAt.IsZero() {
+		if rec.CreditsAccountEvidence == 0 || currentKey {
+			reported := true
+			out.CreditsReported, out.CreditsSource = &reported, optional("antigravity_credits")
+		} else {
+			transient = true
+		}
+	}
 	if out.QuotaContext != nil {
 		return out, transient, nil
 	}
@@ -66,15 +77,6 @@ func (s Service) subscriptionAntigravity(ctx context.Context, reader *quota.Snap
 	for _, row := range rows {
 		if !row.Disabled {
 			windows = append(windows, row)
-		}
-	}
-	rec := usage.Envelope
-	if !rec.CreditsObservedAt.IsZero() && rec.CreditsAccountEvidence == 1 {
-		if currentKey {
-			reported := true
-			out.CreditsReported, out.CreditsSource = &reported, optional("antigravity_credits")
-		} else {
-			transient = true
 		}
 	}
 	if rec.Failure != "" {
@@ -124,6 +126,9 @@ func (s Service) subscriptionAntigravity(ctx context.Context, reader *quota.Snap
 	out.ObservedResetAt = timeText(observedResetAt)
 	if currentKey {
 		projectWindowAttribution(&out, windows)
+		if out.AttributionConfirmed && out.Identity.PlanDisplay != nil && out.Identity.PlanDisplay.Name != nil {
+			out.PlanDisplay, out.Plan, out.PlanReason = out.Identity.PlanDisplay, out.Identity.PlanDisplay.Name, nil
+		}
 	}
 	return out, transient, nil
 }

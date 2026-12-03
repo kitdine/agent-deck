@@ -164,6 +164,13 @@ func projectWindowAttribution(out *SubscriptionClient, windows []quota.Window) {
 // borrowing the quota read transaction. Only names and timestamps are needed.
 type subscriptionInputs struct{ *sql.Tx }
 
+// ClaudeAlertProviderEligible reuses the subscription gate in a delivery read
+// snapshot. The quota guard separately checks reading and client selection.
+func ClaudeAlertProviderEligible(ctx context.Context, tx *sql.Tx) (bool, error) {
+	allowed, _, err := (subscriptionInputs{tx}).gate(ctx, quota.ClientClaude, true)
+	return allowed, err
+}
+
 func (s subscriptionInputs) Setting(ctx context.Context, key string) (string, bool, error) {
 	var v string
 	err := s.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, key).Scan(&v)

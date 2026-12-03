@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -205,6 +207,52 @@ func TestAntigravityQuotaCapturePassThroughDuringWriteAndMissingCore(t *testing.
 	}
 }
 
+func seedAntigravityRouteRecoveryAccountA(t *testing.T, state string) {
+	t.Helper()
+	ctx := t.Context()
+	// Version 1 key and matching synthetic account facts for the starting generation.
+	key := bytes.Repeat([]byte{'a'}, 32)
+	if err := os.WriteFile(filepath.Join(state, "quota-identity-antigravity.key"),
+		append([]byte("AGENTDECK-QUOTA-IDENTITY-KEY\n\x01"), key...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest := func(label string) string {
+		mac := hmac.New(sha256.New, key)
+		_, _ = mac.Write([]byte("agentdeck-quota-identity/v1\x00antigravity\x00" + label))
+		return fmt.Sprintf("%x", mac.Sum(nil))
+	}
+	at := time.Now().UTC().Format(time.RFC3339Nano)
+	core, err := store.Open(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	tx, err := core.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO quota_identities(client,attempted_at,success_state,success_observed_at,account_kind,
+		email_masked,identity_source,baseline_kind,baseline_correlation,baseline_key_id,baseline_observed_at)
+		VALUES('antigravity',?,'identified',?,'subscription','f***r@example.invalid','antigravity_statusline','subscription',?,?,?)`,
+		at, at, digest("email\x00first.owner@example.invalid"), digest("key-id/v1")[:16], at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE quota_envelopes_v2 SET applicable=1,source='antigravity_statusline',observed_at=? WHERE client='antigravity'`, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO quota_windows_v2(client,window_key,source,observed_at,vendor_order,window_minutes_reason,
+		label,used_percent,resets_at,account_evidence,used_percent_known,remaining_amount) VALUES
+		('antigravity',?,'antigravity_statusline',?,0,'not_reported','Quota window',50,'',1,1,NULL),
+		('antigravity',?,'antigravity_statusline',?,1,'not_reported','Quota window',0,'',1,0,10)`,
+		fmt.Sprintf("agy:%x", sha256.Sum256([]byte("slot"))), at, fmt.Sprintf("agy:%x", sha256.Sum256([]byte("keep"))), at); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAntigravityQuotaCaptureRejectsUnknownEntryAfterRouteRecovery(t *testing.T) {
 	home, state := t.TempDir(), filepath.Join(t.TempDir(), "state")
 	withTestHome(t, home)
@@ -243,9 +291,9 @@ func TestAntigravityQuotaCaptureRejectsUnknownEntryAfterRouteRecovery(t *testing
 			t.Fatalf("prior command forwarded %d bytes, want %d", out.Len(), len(raw))
 		}
 	}
-	const accountA = `{"email":"first.owner@example.invalid","quota":{"slot":{"remaining_fraction":0.5},"keep":{"remaining_amount":10}}}`
 	const accountB = " \n" + `{"email":"second.owner@example.invalid","quota":{"slot":{"remaining_fraction":0.75}}}` + "\t\n"
-	capture(accountA, nil)
+	// Seed the pre-existing state independently of the CLI's best-effort budget.
+	seedAntigravityRouteRecoveryAccountA(t, state)
 
 	core, err := store.OpenReadOnly(t.Context(), state)
 	if err != nil {
