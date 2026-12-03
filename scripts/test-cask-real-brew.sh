@@ -422,9 +422,11 @@ group_containers = runner_home / 'Library/Group Containers'
 assert not list(group_containers.glob('*group.com.kitdine.agentdeck*')), 'legacy launch requires a clean App Group'
 s = Scenario('legacy-first-upgrade', login_home=runner_home)
 s.render(legacy, legacy_template)
+legacy_source = s.cask.read_bytes()
 s.command('install')
 run(['/usr/bin/codesign', '--verify', '--deep', '--strict', s.app], env=s.env)
-widget = (s.app / 'Contents/PlugIns/AgentDeckWidget.appex').resolve()
+widget_target = s.app / 'Contents/PlugIns/AgentDeckWidget.appex'
+widget = widget_target.resolve()
 assert widget.is_dir() and widget.is_relative_to(s.appdir)
 
 
@@ -437,15 +439,88 @@ if legacy_widget_registered():
     run(['/usr/bin/pluginkit', '-r', widget], env=s.env)
 assert not legacy_widget_registered(), 'legacy fixture must start with an unregistered widget'
 
+
+def saved_uninstall_definition(caskroom, version, rendered_source, widget_target):
+    """The files holding the uninstall definition Homebrew saved at install.
+
+    Homebrew reads Casks/<token>.json, .internal.json or .rb, in that order,
+    from the newest .metadata/<version>/<timestamp> directory. Homebrew saves
+    Ruby source verbatim. Compact JSON uses its own "artifacts" or, when
+    omitted, the "uninstall_artifacts" in .metadata/INSTALL_RECEIPT.json.
+    This check requires a saved operation even if Homebrew can use the tap.
+    """
+    token = caskroom.name
+    metadata = caskroom / '.metadata'
+    saved = sorted(metadata.glob('*/*'))
+    assert len(saved) == 1 and saved[0].is_dir(), f'expected exactly one saved definition directory: {saved}'
+    selected = saved[0]
+    saved_version = selected.parent.name
+    assert saved_version == version, f'the saved definition is for version {saved_version}, not {version}: {selected}'
+    candidates = [selected / 'Casks' / f'{token}.{extension}' for extension in ('json', 'internal.json', 'rb')]
+    definition = next((path for path in candidates if path.exists()), None)
+    assert definition is not None and definition.is_file(), \
+        f'no saved definition for {token} below {selected}: {sorted(map(str, selected.rglob("*")))}'
+
+    files = [definition]
+    receipt = metadata / 'INSTALL_RECEIPT.json'
+    recorded, recorded_version = None, None
+    if receipt.is_file():
+        files.append(receipt)
+        recorded = json.loads(receipt.read_text())
+        assert isinstance(recorded, dict), f'{receipt} is not an install receipt'
+        source = recorded.get('source', {})
+        assert isinstance(source, dict), f'{receipt} has invalid source metadata'
+        recorded_version = source.get('version')
+        assert recorded_version in (None, version), f'{receipt} belongs to version {recorded_version}, not {version}'
+
+    if definition.suffix == '.rb':
+        assert definition.read_bytes() == rendered_source, \
+            f'the legacy uninstall step must come from the rendered v{version} Cask source: {definition}'
+        return files
+
+    assert not definition.name.endswith('.internal.json'), \
+        f'a full API definition is not what a tap cask is saved as: {definition}'
+    installed = json.loads(definition.read_text())
+    assert isinstance(installed, dict), f'{definition} is not an installed-cask object'
+    declared_version = installed.get('version')
+    assert declared_version in (None, version), f'the saved definition is for version {declared_version}, not {version}'
+    assert recorded is None or not recorded.get('uninstall_flight_blocks'), \
+        f'{receipt} records Ruby uninstall blocks, which JSON cannot hold'
+
+    origin = definition
+    artifacts = installed.get('artifacts')
+    if artifacts is None:
+        assert recorded is not None, f'{definition} names no artifacts and {receipt} is missing'
+        assert recorded_version == version, f'{receipt} does not identify version {version}'
+        origin = receipt
+        artifacts = recorded.get('uninstall_artifacts')
+    assert isinstance(artifacts, list) and artifacts, f'{origin} saves no uninstall artifacts'
+
+    # Homebrew serializes uninstall keyword arguments as a single hash in an array.
+    message = f'the installed Cask must contain the exact legacy uninstall step: {origin}'
+    scripts = []
+    for artifact in artifacts:
+        assert isinstance(artifact, dict), message
+        if 'uninstall' not in artifact:
+            continue
+        directives = artifact['uninstall']
+        assert artifact.keys() == {'uninstall'} and isinstance(directives, list) and len(directives) == 1, message
+        assert isinstance(directives[0], dict), message
+        if 'script' in directives[0]:
+            scripts.append(directives[0]['script'])
+    assert len(scripts) == 1 and isinstance(scripts[0], dict), message
+    script = scripts[0]
+    expected_args = ['-c', 'if [ -d "$1" ]; then /usr/bin/pluginkit -r "$1"; fi',
+                     'agentdeck-widget-uninstall', str(widget_target)]
+    assert (script.get('executable') == '/bin/sh' and script.get('args') == expected_args
+            and script.get('sudo', False) is False and script.get('must_succeed', True) is True), message
+    return files
+
+
 old_info = (s.app / 'Contents/Info.plist').read_bytes()
 old_receipt = s.receipt.read_bytes() if s.receipt.exists() else None
-legacy_metadata = s.caskroom / '.metadata' / legacy
-legacy_definitions = list(legacy_metadata.glob('*/Casks/agentdeck-app.rb'))
-assert len(legacy_definitions) == 1, legacy_definitions
-legacy_definition = legacy_definitions[0]
-old_definition = legacy_definition.read_bytes()
-legacy_uninstall = b'if [ -d "$1" ]; then /usr/bin/pluginkit -r "$1"; fi'
-assert legacy_uninstall in old_definition, 'the installed Cask must contain the legacy uninstall step'
+legacy_definitions = saved_uninstall_definition(s.caskroom, legacy, legacy_source, widget_target)
+old_definitions = {path: path.read_bytes() for path in legacy_definitions}
 assert plistlib.loads(old_info)['CFBundleShortVersionString'] == legacy
 s.render('1.2.4')
 legacy_output = s.command('upgrade', success=False, timeout=300)
@@ -453,7 +528,9 @@ assert 'remove: no plugin at' in legacy_output, legacy_output
 assert (s.app / 'Contents/Info.plist').read_bytes() == old_info
 run(['/usr/bin/codesign', '--verify', '--deep', '--strict', s.app], env=s.env)
 assert s.versions() == [legacy], s.versions()
-assert legacy_definition.read_bytes() == old_definition
+assert saved_uninstall_definition(s.caskroom, legacy, legacy_source, widget_target) == legacy_definitions
+assert {path: path.read_bytes() for path in legacy_definitions} == old_definitions, \
+    'the failed upgrade changed the saved Cask definition or its Homebrew receipt'
 assert (s.receipt.read_bytes() if s.receipt.exists() else None) == old_receipt
 
 # Run the old Release bundle's real launch path. Its own startup registers

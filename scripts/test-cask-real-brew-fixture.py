@@ -531,5 +531,222 @@ class HomeMismatchJudgementTests(unittest.TestCase):
             self.assertTrue((account / marker).is_file())
 
 
+def saved_uninstall_definition():
+    """The CI script's own reading of Homebrew's installed metadata."""
+    source = Path(__file__).with_name('test-cask-real-brew.sh').read_text()
+    driver = source.split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+    function = next(node for node in ast.parse(driver).body
+                    if isinstance(node, ast.FunctionDef) and node.name == 'saved_uninstall_definition')
+    import json
+    namespace = {'json': json}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), '<actual CI legacy upgrade case>', 'exec'), namespace)
+    return namespace['saved_uninstall_definition']
+
+
+class SavedUninstallDefinitionTests(unittest.TestCase):
+    version = '0.6.5'
+    legacy = 'if [ -d "$1" ]; then /usr/bin/pluginkit -r "$1"; fi'
+    replacement = 'registered=$(/usr/bin/pluginkit -m -A -D -vv -i "$identifier") || exit $?\n'
+    timestamp = '20261203144227.372'
+    widget = Path('/fixture/Applications/AgentDeck.app/Contents/PlugIns/AgentDeckWidget.appex')
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.caskroom = Path(temporary.name) / 'Caskroom/agentdeck-app'
+        self.metadata = self.caskroom / '.metadata'
+        self.receipt = self.metadata / 'INSTALL_RECEIPT.json'
+
+    def write(self, path, content):
+        import json
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content if isinstance(content, str) else json.dumps(content, indent=2))
+        return path
+
+    def definition(self, extension='json', version=None, timestamp=None):
+        return (self.metadata / (version or self.version) / (timestamp or self.timestamp) /
+                'Casks' / f'agentdeck-app.{extension}')
+
+    def ruby_source(self, version=None):
+        return (
+            'cask "agentdeck-app" do\n'
+            f'  version "{version or self.version}"\n'
+            '  uninstall quit: "com.kitdine.agentdeck",\n'
+            '            script: {\n'
+            '              executable: "/bin/sh",\n'
+            f'              args: ["-c", \'{self.legacy}\', "agentdeck-widget-uninstall", "{self.widget}"],\n'
+            '              sudo: false,\n'
+            '            }\n'
+            'end\n'
+        )
+
+    def artifacts(self, script=None):
+        """What Homebrew 7.0.19 recorded for the published v0.6.5 Cask."""
+        return [
+            {'preflight_steps': [{'steps': [{'command': {'path': '/bin/sh'}, 'type': 'run',
+                                             'args': ['-c', "echo 'brew uninstall agentdeck' >&2\nexit 1\n"]}]}]},
+            {'uninstall': [{'quit': 'com.kitdine.agentdeck', 'script': {
+                'executable': '/bin/sh',
+                'args': ['-c', script or self.legacy, 'agentdeck-widget-uninstall', str(self.widget)],
+                'sudo': False}}]},
+            {'app': ['AgentDeck.app']},
+            {'binary': ['/fixture/Applications/AgentDeck.app/Contents/Helpers/agentdeck']},
+            {'zap': [{'trash': ['~/Library/Caches/com.kitdine.agentdeck']}]},
+        ]
+
+    def tab(self, artifacts, version=None, flight_blocks=False):
+        return {'loaded_from_api': False, 'uninstall_flight_blocks': flight_blocks,
+                'source': {'tap': 'agentdeck/test', 'version': version or self.version},
+                'uninstall_artifacts': artifacts}
+
+    def select(self):
+        return saved_uninstall_definition()(self.caskroom, self.version, self.ruby_source().encode(), self.widget)
+
+    def assertRefused(self, pattern):
+        with self.assertRaisesRegex(AssertionError, pattern):
+            self.select()
+
+    def test_json_definition_takes_its_uninstall_step_from_the_install_receipt(self):
+        # Homebrew writes exactly `{}` for this Cask: it has no Ruby uninstall
+        # flight block, so the definition is the receipt's artifacts.
+        definition = self.write(self.definition(), {})
+        self.write(self.receipt, self.tab(self.artifacts()))
+        self.assertEqual(list(self.metadata.glob(f'{self.version}/*/Casks/agentdeck-app.rb')), [])
+        self.assertEqual(self.select(), [definition, self.receipt])
+
+    def test_ruby_source_definition_is_still_read_as_source(self):
+        definition = self.write(self.definition('rb'), self.ruby_source())
+        self.assertEqual(self.select(), [definition])
+        self.write(self.receipt, self.tab([]))
+        self.assertEqual(self.select(), [definition, self.receipt])
+        definition.write_text('uninstall quit: "com.kitdine.agentdeck"\n')
+        self.assertRefused('legacy uninstall step')
+
+    def test_ruby_comment_and_different_declared_version_are_refused(self):
+        with_comment = (
+            'cask "agentdeck-app" do\n'
+            f'  version "{self.version}"\n'
+            f'  # {self.legacy}\n'
+            '  uninstall quit: "com.kitdine.agentdeck"\n'
+            'end\n'
+        )
+        for source in (with_comment, self.ruby_source(version='1.2.4')):
+            with self.subTest(source=source):
+                self.write(self.definition('rb'), source)
+                self.assertRefused('legacy uninstall step')
+
+    def test_json_artifacts_override_the_receipt_as_homebrew_reads_them(self):
+        definition = self.write(self.definition(), {'artifacts': self.artifacts()})
+        self.assertEqual(self.select(), [definition])
+        self.write(self.receipt, self.tab(self.artifacts(self.replacement)))
+        self.assertEqual(self.select(), [definition, self.receipt])
+        self.write(definition, {'artifacts': self.artifacts(self.replacement)})
+        self.write(self.receipt, self.tab(self.artifacts()))
+        self.assertRefused('legacy uninstall step')
+        self.write(definition, {'artifacts': []})
+        self.assertRefused('saves no uninstall artifacts')
+
+    def test_json_is_preferred_over_a_ruby_file_beside_it(self):
+        self.write(self.definition(), {})
+        self.write(self.definition('rb'), self.legacy)
+        self.write(self.receipt, self.tab(self.artifacts(self.replacement)))
+        self.assertRefused('legacy uninstall step')
+
+    def test_unrelated_files_never_stand_in_for_the_definition(self):
+        self.write(self.definition().with_name('other-cask.rb'), self.legacy)
+        self.write(self.metadata / self.version / self.timestamp / 'notes.txt', self.legacy)
+        self.assertRefused('no saved definition for agentdeck-app')
+        self.write(self.definition(), {})
+        self.assertRefused('INSTALL_RECEIPT.json is missing')
+
+    def test_receipt_without_a_saved_uninstall_step_is_refused(self):
+        self.write(self.definition(), {})
+        for artifacts in ([], None, [{'app': ['AgentDeck.app']}],
+                          [{'uninstall': [{'quit': 'com.kitdine.agentdeck'}]}],
+                          self.artifacts(self.replacement),
+                          self.artifacts(self.legacy + ' # and more'),
+                          [{'zap': [{'script': {'executable': '/bin/sh', 'args': ['-c', self.legacy]}}]}],
+                          [{'uninstall': [{'script': '/bin/sh'}]}, {'note': self.legacy}]):
+            with self.subTest(artifacts=artifacts):
+                self.write(self.receipt, self.tab(artifacts))
+                self.assertRefused('saves no uninstall artifacts' if not artifacts else 'legacy uninstall step')
+
+    def test_saved_uninstall_script_requires_the_shell_and_exact_ordered_arguments(self):
+        self.write(self.definition(), {})
+        for case, changes in (
+            ('different executable', {'executable': '/bin/true'}),
+            ('inert trailing argument',
+             {'args': ['-c', ':', 'agentdeck-widget-uninstall', str(self.widget), self.legacy]}),
+            ('repeated command flag',
+             {'args': ['-c', self.legacy, 'agentdeck-widget-uninstall', str(self.widget), '-c']}),
+            ('different widget',
+             {'args': ['-c', self.legacy, 'agentdeck-widget-uninstall', str(self.widget.with_name('Other.appex'))]}),
+            ('runs as root', {'sudo': True}),
+            ('ignores script failure', {'must_succeed': False}),
+        ):
+            with self.subTest(case=case):
+                artifacts = self.artifacts()
+                artifacts[1]['uninstall'][0]['script'].update(changes)
+                self.write(self.receipt, self.tab(artifacts))
+                self.assertRefused('legacy uninstall step')
+
+    def test_uninstall_directive_must_be_unique_and_in_a_serialized_uninstall_stanza(self):
+        self.write(self.definition(), {})
+        artifacts = self.artifacts()
+        uninstall = artifacts[1]['uninstall']
+        for stanzas in (
+            [{'uninstall': uninstall * 2}],
+            [{'app': ['AgentDeck.app'], 'uninstall': uninstall}],
+            [{'uninstall': uninstall}, {'uninstall': uninstall}],
+        ):
+            with self.subTest(stanzas=stanzas):
+                self.write(self.receipt, self.tab(stanzas))
+                self.assertRefused('legacy uninstall step')
+
+    def test_definition_of_another_version_is_refused(self):
+        self.write(self.definition(version='1.2.4'), {})
+        self.write(self.receipt, self.tab(self.artifacts()))
+        self.assertRefused('saved definition is for version 1.2.4')
+        shutil.rmtree(self.metadata / '1.2.4')
+        definition = self.write(self.definition(), {'version': '1.2.4'})
+        self.assertRefused('saved definition is for version 1.2.4')
+        self.write(definition, {})
+        self.write(self.receipt, self.tab(self.artifacts(), version='1.2.4'))
+        self.assertRefused('belongs to version 1.2.4')
+        self.write(self.receipt, self.tab(self.artifacts(), flight_blocks=True))
+        self.assertRefused('Ruby uninstall blocks')
+
+    def test_declared_version_cannot_override_the_metadata_directory(self):
+        self.write(self.definition(version='1.2.4'), {'version': self.version, 'artifacts': self.artifacts()})
+        self.write(self.receipt, self.tab(self.artifacts()))
+        self.assertRefused('saved definition is for version 1.2.4')
+
+    def test_receipt_version_must_agree_even_when_it_supplies_no_artifacts(self):
+        self.write(self.receipt, self.tab([], version='1.2.4'))
+        for extension, content in (('rb', self.ruby_source()), ('json', {'artifacts': self.artifacts()})):
+            with self.subTest(extension=extension):
+                definition = self.write(self.definition(extension), content)
+                self.assertRefused('belongs to version 1.2.4')
+                definition.unlink()
+
+    def test_more_than_one_saved_directory_is_refused(self):
+        self.write(self.definition(), {})
+        self.write(self.receipt, self.tab(self.artifacts()))
+        for version, timestamp in ((self.version, '20261203150000.000'), ('1.2.4', '20261203150000.000')):
+            with self.subTest(version=version):
+                extra = self.write(self.definition(version=version, timestamp=timestamp), {})
+                self.assertRefused('exactly one saved definition directory')
+                shutil.rmtree(extra.parent.parent)
+        self.assertEqual(self.select(), [self.definition(), self.receipt])
+        shutil.rmtree(self.metadata / self.version)
+        self.assertRefused('exactly one saved definition directory')
+
+    def test_full_api_definition_is_refused_instead_of_falling_back_to_ruby(self):
+        self.write(self.definition('rb'), self.ruby_source())
+        self.write(self.definition('internal.json'), {'artifacts': self.artifacts()})
+        self.write(self.receipt, self.tab(self.artifacts()))
+        self.assertRefused('full API definition')
+
+
 if __name__ == '__main__':
     unittest.main()
