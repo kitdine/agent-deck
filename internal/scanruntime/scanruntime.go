@@ -1128,11 +1128,11 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 	}
 	var coreAccepted, sessionsAccepted bool
 	if coreErr == nil {
-		coreAccepted, coreErr = core.AbandonRoundInventories(ctx, r.id)
+		coreAccepted, coreErr = core.AbandonScanInventories(ctx, r.id)
 		coreErr = withStage(domainStage("abandon_round_inventories", false), coreErr)
 	}
 	if sessionsErr == nil {
-		sessionsAccepted, sessionsErr = sessions.AbandonRoundInventories(ctx, r.id)
+		sessionsAccepted, sessionsErr = sessions.AbandonScanInventories(ctx, r.id)
 		sessionsErr = withStage(domainStage("abandon_round_inventories", true), sessionsErr)
 	}
 	r.inventoryID = roundInventoryID(r.id, coreAccepted || sessionsAccepted)

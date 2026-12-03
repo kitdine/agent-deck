@@ -3,9 +3,50 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestAbandonScanInventoriesCommitsReclaimBatches(t *testing.T) {
+	ctx := context.Background()
+	root, core, _ := servingTestStores(t)
+	sources := make([]InventorySource, inventoryInsertBatch+1)
+	for i := range sources {
+		sources[i] = InventorySource{Path: fmt.Sprint(i), Identity: "synthetic", End: 10}
+	}
+	if err := core.stageInventory(ctx, "abandoned", 1, sources, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Abort on the last deletion, independent of which row is selected last.
+	// An unbounded delete would roll back every row in its statement.
+	if _, err := core.DB.Exec(`CREATE TRIGGER stop_reclaim BEFORE DELETE ON source_domain_checkpoints
+WHEN OLD.inventory_id='abandoned' AND
+     (SELECT count(*) FROM source_domain_checkpoints WHERE inventory_id=OLD.inventory_id)=1
+BEGIN SELECT RAISE(ABORT, 'synthetic reclaim failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := AcquireScanLock(ctx, root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+
+	if _, err := core.AbandonScanInventories(ctx, "incoming"); err == nil || !strings.Contains(err.Error(), "synthetic reclaim failure") {
+		t.Fatalf("abandon inventory returned %v, want the synthetic reclaim failure", err)
+	}
+	if state := inventoryStates(t, core)["abandoned"]; state != "paused" {
+		t.Fatalf("abandoned inventory state is %q, want paused", state)
+	}
+	var remaining int
+	if err := core.DB.QueryRow(`SELECT count(*) FROM source_domain_checkpoints WHERE inventory_id='abandoned'`).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 1 {
+		t.Fatalf("reclaim left %d checkpoints, want 1 after committing the first batch", remaining)
+	}
+}
 
 func TestCompletedInventoriesReclaimCheckpointsAndRetainSettlementEvidence(t *testing.T) {
 	ctx := context.Background()

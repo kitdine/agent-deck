@@ -119,6 +119,19 @@ func (s *Store) switchCoverageHead(ctx context.Context, id string) error {
 // replay must then accept under a new attempt id, because inventory ids are
 // unique and the existing coverage rows remain until reclaimed.
 func (s *Store) AbandonRoundInventories(ctx context.Context, roundID string) (bool, error) {
+	return s.abandonInventories(ctx, roundID, false)
+}
+
+// AbandonScanInventories pauses all earlier pending acceptances. The caller
+// holds scan.lock for this state root and has not started the new acceptance.
+// Reclaim abandoned non-head rows before accepting again. The current head and
+// latest complete inventory remain available. Report whether the incoming round
+// needs a fresh attempt ID.
+func (s *Store) AbandonScanInventories(ctx context.Context, roundID string) (bool, error) {
+	return s.abandonInventories(ctx, roundID, true)
+}
+
+func (s *Store) abandonInventories(ctx context.Context, roundID string, exclusiveScan bool) (bool, error) {
 	if s.readOnly || roundID == "" {
 		return false, errors.New("invalid round inventory abandonment")
 	}
@@ -129,7 +142,13 @@ func (s *Store) AbandonRoundInventories(ctx context.Context, roundID string) (bo
 		return false, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE inventory_runs SET state='paused' WHERE state='pending' AND `+round, args...)
+	update := `UPDATE inventory_runs SET state='paused' WHERE state='pending'`
+	var updateArgs []any
+	if !exclusiveScan {
+		update += " AND " + round
+		updateArgs = args
+	}
+	result, err := tx.ExecContext(ctx, update, updateArgs...)
 	if err != nil {
 		return false, err
 	}
@@ -147,7 +166,15 @@ func (s *Store) AbandonRoundInventories(ctx context.Context, roundID string) (bo
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM inventory_runs WHERE `+round+`)`, args...).Scan(&exists); err != nil {
 		return false, err
 	}
-	return exists, tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	if exclusiveScan && paused > 0 {
+		if err = s.reclaimSupersededInventories(ctx); err != nil {
+			return false, err
+		}
+	}
+	return exists, nil
 }
 
 // discardInventory removes one staged inventory that never became the head.

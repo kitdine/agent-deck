@@ -191,7 +191,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	}
 	accepted := false
 	for _, db := range []*store.Store{core, sessions} {
-		exists, err := db.AbandonRoundInventories(ctx, r.id)
+		exists, err := db.AbandonScanInventories(ctx, r.id)
 		if err != nil {
 			fail(withStage("abandon_round_inventories", err))
 			return
