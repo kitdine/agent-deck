@@ -297,6 +297,170 @@ final class MenuBarPanelTests: XCTestCase {
 		XCTAssertNil(details.parent)
 	}
 
+	func testResetDetailsFitTheirContentsAndFollowHover() async throws {
+		let rendered = try await MenuBarCase(url("reset-right")).rendered(height: 500)
+		defer { rendered.close() }
+		let parent = rendered.window
+		let panel = rendered.view.bounds.size
+		guard let screen = NSScreen.main?.visibleFrame, screen.width >= panel.width + CreditsPlacement.width + 30 else {
+			throw XCTSkip("a screen with room for a side flyout is required")
+		}
+		parent.setFrameOrigin(CGPoint(x: screen.minX + 12, y: screen.midY - panel.height / 2))
+		parent.orderFront(nil)
+		let row = NSView(frame: CGRect(x: 25, y: panel.height - 140, width: panel.width - 50, height: 24))
+		rendered.view.addSubview(row)
+		let rowFrame = row.convert(row.bounds, to: nil)
+		let anchor = CreditsFlyoutController.Anchor()
+		anchor.view = row
+		anchor.frame = CGRect(x: rowFrame.minX, y: panel.height - rowFrame.maxY, width: rowFrame.width, height: rowFrame.height)
+		let trigger = parent.convertToScreen(rowFrame)
+		let pointer = ResetDetailsPointer()
+		let controller = CreditsFlyoutController(pointer: pointer.read)
+		defer { controller.close() }
+		let credits = try XCTUnwrap(rendered.model.quotaClients.first { $0.client == "codex" }?.resetAllowance?.credits)
+		let now = rendered.model.currentDate
+		pointer.move(to: CGPoint(x: trigger.midX, y: trigger.midY))
+		controller.open(client: "codex", credits: credits, anchor: anchor, panel: panel, now: now)
+		let details = try XCTUnwrap(controller.window)
+		let content = try XCTUnwrap(details.contentView)
+		let expected = NSHostingView(rootView: CreditsFlyoutView(client: "codex", credits: credits, now: now,
+			side: .right, width: CreditsPlacement.width, arrow: 0)).fittingSize.height
+		XCTAssertGreaterThan(expected, 0)
+		XCTAssertEqual(details.frame.height, expected, accuracy: 1, "the child window fits its SwiftUI content")
+		XCTAssertEqual(content.bounds.height, expected, accuracy: 1, "the hosted content has room to draw")
+		XCTAssertGreaterThan(details.frame.minX, trigger.maxX)
+
+		func assertKeptOpen(at point: CGPoint, _ location: String) async throws {
+			pointer.move(to: point)
+			let deadline = ContinuousClock.now + .seconds(2)
+			while controller.window === details, pointer.sampleSpan < CreditsFlyoutController.grace, ContinuousClock.now < deadline {
+				try await Task.sleep(for: .milliseconds(20))
+			}
+			XCTAssertTrue(controller.window === details, "hovering over \(location) must keep the same flyout open")
+			XCTAssertGreaterThanOrEqual(pointer.sampleSpan, CreditsFlyoutController.grace, "sampled \(location) for the dismissal interval")
+		}
+
+		try await assertKeptOpen(at: CGPoint(x: trigger.midX, y: trigger.midY), "the trigger")
+		try await assertKeptOpen(at: CGPoint(x: (trigger.maxX + details.frame.minX) / 2, y: trigger.midY), "the corridor")
+		try await assertKeptOpen(at: CGPoint(x: details.frame.midX, y: details.frame.midY), "the details")
+		pointer.move(to: CGPoint(x: trigger.midX, y: min(trigger.minY, details.frame.minY) - 20))
+		let deadline = ContinuousClock.now + .seconds(2)
+		while controller.window != nil, ContinuousClock.now < deadline {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+		XCTAssertNil(controller.window, "leaving the flyout and trigger dismisses")
+		XCTAssertGreaterThanOrEqual(pointer.sampleSpan, CreditsFlyoutController.grace)
+	}
+
+	func testResetDetailsKeepTheSameWindowThroughATriggerClick() async throws {
+		let rendered = try await MenuBarCase(url("reset-right")).rendered(height: 500)
+		defer { rendered.close() }
+		let parent = rendered.window
+		let panel = rendered.view.bounds.size
+		let client = try XCTUnwrap(rendered.model.quotaClients.first { $0.client == "codex" })
+		let credits = try XCTUnwrap(client.resetAllowance?.credits)
+		let now = rendered.model.currentDate
+		let pointer = ResetDetailsPointer()
+		let controller = CreditsFlyoutController(pointer: pointer.read)
+		defer { controller.close() }
+		let hosting = NSHostingView(rootView: QuotaPanelView(clients: [client], clock: { now }, credits: controller)
+			.frame(width: panel.width, alignment: .topLeading)
+			.environment(\.panelSize, panel)
+			.coordinateSpace(name: HintSurface.space))
+		hosting.frame = rendered.view.frame
+		parent.contentView = hosting
+		rendered.makeKeyboardWindow()
+		try await waitForKeyWindow(parent)
+		parent.makeFirstResponder(nil)
+		hosting.layoutSubtreeIfNeeded()
+		try await rendered.settle()
+		let row = try XCTUnwrap(resetDetailsAnchor(in: hosting))
+		let trigger = row.convert(row.bounds, to: nil)
+		let point = CGPoint(x: trigger.midX, y: trigger.midY)
+		XCTAssertTrue(hosting.bounds.contains(hosting.convert(point, from: nil)))
+		pointer.move(to: parent.convertPoint(toScreen: point))
+		let anchor = CreditsFlyoutController.Anchor()
+		anchor.view = row
+		anchor.frame = CGRect(x: trigger.minX, y: panel.height - trigger.maxY, width: trigger.width, height: trigger.height)
+
+		func open() throws -> NSPanel {
+			controller.open(client: client.client, credits: credits, anchor: anchor, panel: panel, now: now)
+			return try XCTUnwrap(controller.window)
+		}
+
+		func send(_ type: NSEvent.EventType, to target: NSWindow, at point: CGPoint) throws {
+			let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+				timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber, context: nil,
+				eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+			XCTAssertTrue(event.window === target)
+			NSApp.sendEvent(event)
+		}
+
+		// Initial keyboard focus may open details before the hosting view reaches its final size.
+		// Seed a fresh child at the settled trigger before clicking the row.
+		controller.close()
+		XCTAssertNil(controller.window, "discard any details window opened during layout")
+		let first = try open()
+		XCTAssertFalse(controller.holds)
+		XCTAssertTrue(NSApp.keyWindow === parent)
+		try send(.leftMouseDown, to: parent, at: point)
+		XCTAssertTrue(controller.window === first, "mouse-down on the trigger must keep the open child")
+		try send(.leftMouseUp, to: parent, at: point)
+		try await rendered.settle()
+		XCTAssertTrue(controller.window === first, "focus must keep the original child")
+		XCTAssertTrue(controller.holds, "the trigger received the click and gained focus")
+		XCTAssertTrue(NSApp.keyWindow === parent)
+
+		let child = try XCTUnwrap(controller.window)
+		try send(.leftMouseDown, to: child, at: CGPoint(x: child.frame.width / 2, y: child.frame.height / 2))
+		XCTAssertTrue(controller.window === child)
+		XCTAssertTrue(NSApp.keyWindow === parent)
+		let outside = CGPoint(x: hosting.bounds.midX, y: 2)
+		XCTAssertFalse(trigger.contains(outside))
+		try send(.leftMouseDown, to: parent, at: outside)
+		try send(.leftMouseUp, to: parent, at: outside)
+		XCTAssertNil(controller.window, "clicking outside the trigger and child dismisses")
+
+		let other = NSWindow(contentRect: parent.frame, styleMask: [.titled], backing: .buffered, defer: false)
+		other.isReleasedWhenClosed = false
+		defer { other.close() }
+		other.orderFront(nil)
+		_ = try open()
+		try send(.leftMouseDown, to: other, at: point)
+		XCTAssertNil(controller.window, "the same local coordinates in a different window still dismiss")
+		other.orderOut(nil)
+		try await waitForKeyWindow(parent)
+		_ = try open()
+		NSApp.sendEvent(try XCTUnwrap(rendered.key("\u{1b}", code: 53)))
+		XCTAssertNil(controller.window, "Escape dismisses the flyout")
+		XCTAssertTrue(NSApp.keyWindow === parent)
+	}
+
+	private func resetDetailsAnchor(in view: NSView) -> CreditsAnchorNSView? {
+		(view as? CreditsAnchorNSView) ?? view.subviews.lazy.compactMap { self.resetDetailsAnchor(in: $0) }.first
+	}
+
+	@MainActor
+	private final class ResetDetailsPointer {
+		private var location = CGPoint.zero
+		private var firstSample: ContinuousClock.Instant?
+		private(set) var sampleSpan = Duration.zero
+
+		func move(to point: CGPoint) {
+			location = point
+			firstSample = nil
+			sampleSpan = .zero
+		}
+
+		func read() -> CGPoint {
+			let now = ContinuousClock.now
+			let first = firstSample ?? now
+			firstSample = first
+			sampleSpan = now - first
+			return location
+		}
+	}
+
 	func testResetDetailsCloseIfTheOpenClientsSnapshotChanges() async throws {
 		let item = try MenuBarCase(url("reset-right"))
 		func snapshot(changed client: String) async throws -> [DesktopSubscriptionClientV1] {
