@@ -16,7 +16,7 @@ import (
 // On Darwin, mode bits do not describe every principal that may modify an
 // object: an access control list can let other users add, replace or delete
 // entries in a 0755 directory, or write the content or security of a 0755
-// file. The walk in resolveTrustedClaudeCandidate therefore also reads the ACL
+// file. The walk in resolveTrustedExecutableCandidate therefore also reads the ACL
 // of every object it traverses and trusts the object only if no ACL entry
 // could let anyone modify it.
 //
@@ -106,11 +106,11 @@ func claudeGetattrlist(path string, list *unix.Attrlist, buf []byte, options uin
 	return nil
 }
 
-// claudeACLGrantsNoMutation reports whether the ACL of path itself (a
+// executableACLGrantsNoMutation reports whether the ACL of path itself (a
 // symlink's own, not its target's) lets nobody modify the object, under the
 // policy above. An object without an ACL qualifies; an unreadable or
 // undecodable ACL does not.
-func claudeACLGrantsNoMutation(path string) bool {
+func executableACLGrantsNoMutation(path string) bool {
 	list := unix.Attrlist{
 		Bitmapcount: unix.ATTR_BIT_MAP_COUNT,
 		Commonattr:  unix.ATTR_CMN_RETURNED_ATTRS | unix.ATTR_CMN_EXTENDED_SECURITY,

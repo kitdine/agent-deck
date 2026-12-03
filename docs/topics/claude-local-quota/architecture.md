@@ -1,6 +1,7 @@
 ---
 status: active
 created: 2026-11-28
+updated: 2026-12-02
 ---
 
 # Claude 额度本地优先采集 — 架构
@@ -11,7 +12,7 @@ created: 2026-11-28
 
 ## A1 本地文件读取
 
-- **位置**：环境中设置了 `CLAUDE_CONFIG_DIR` 时为 `$CLAUDE_CONFIG_DIR/.claude.json`，否则为 `~/.claude.json`。`CLAUDE_CONFIG_DIR` 分支在开放门禁 G2 证实之前不启用：设置了该变量时，本地来源视为不可用，按 A10 降级。读取以当前进程实际的环境为准，不另设配置项。
+- **位置**：默认读取 `~/.claude.json`。当前进程设置了 `CLAUDE_CONFIG_DIR` 时，本地来源视为不可用，按 A10 降级。
 - **上限**：文件大于 8 MiB 时不读取，视为本地来源不可用（实测文件约 186 KB）。
 - **解码**：用流式 JSON 解码器只取顶层的 `oauthAccount` 与 `cachedUsageUtilization` 两个对象，其余键直接跳过，不进入业务对象，也不写日志。`utilization` 下只读 `five_hour`、`seven_day`、`limits[]`，其余键（包括混淆命名的键）忽略。`five_hour` 与 `seven_day` 的百分比取 `utilization`，`limits[]` 各项取 `percent`；两者实测为整数，带小数的数字同样接受，不因此作废缓存。
 - **单个窗口可缺**：`five_hour`、`seven_day` 或 `limits[]` 任一缺失或为 null，只表示这次缓存没有该窗口，不是结构失败。
@@ -26,7 +27,7 @@ created: 2026-11-28
 - **身份观测**：每次成功的本地读取都是一次身份观测，写入 `quota_identities` 的现有字段（脱敏邮箱、组织类型与名称、套餐来源、基线比较值），观测时间为读取时刻。`auth status` 的定时观测停止。
 - **身份来源**：`quota_identities` 新增 `identity_source TEXT NOT NULL DEFAULT ''`。本地读取写入 `claude_local_config`；`auth status` 兜底写入 `claude_auth_status`；空字符串表示迁移前的行，Claude 按 `claude_auth_status`、Codex 按 `codex_account_read` 解释。桌面投影（`internal/desktop/subscription_identity.go:70`）改为按该列选择 `identity.source` 与套餐投影规则，不再按客户端写死。
 - **新鲜度**：沿用现有规则，身份观测在两倍 `quota.interval` 内为 `current`（`subscription_identity.go:96`）。桌面每 30 秒读一次本地文件，活跃时身份始终为当前。
-- **兜底**：`oauthAccount` 缺失或比较值无法派生时，运行一次 `claude auth status --json`，仍按现有 `classifyClaudeIdentity` 分类已退出、API key 与解析失败，沿用现有失败退避。开放门禁 G4 通过后，这条路径整体删除。
+- **兜底**：`oauthAccount` 缺失或比较值无法派生时，运行一次 `claude auth status --json`，仍按现有 `classifyClaudeIdentity` 分类已退出、API key 与解析失败，沿用现有失败退避。
 - **身份变化**：比较值与已确认的基线不同，即为身份变化，沿用现有 `context_changed` 失效流程（`identity_transition.go`）。
 - **隐私**：原始邮箱、姓名、`accountUuid`、`organizationUuid` 只在内存中用于派生与脱敏，不落盘，不写日志。门禁实验与 `testdata` 只用合成或脱敏的标识。
 
@@ -166,7 +167,7 @@ created: 2026-11-28
 
 ## A10 降级
 
-本地来源不可用（A1 结构失败，或 `CLAUDE_CONFIG_DIR` 未经证实）时，Claude 回到 v0.7.5 的路径：
+本地来源不可用时（A1 结构失败，或当前进程设置了 `CLAUDE_CONFIG_DIR`），Claude 回到 v0.7.5 的路径：
 
 - 后台 `/usage` 按原规则运行：`quota.interval` 到期即运行，不看缓存年龄；
 - StatusLine 照常，取不到比较值时不带证据；
@@ -274,16 +275,11 @@ created: 2026-11-28
 
 没有被拒绝的需求。
 
-## A16 开放门禁与代码路径
+## A16 实机验收与代码路径
 
 | 门禁 | 影响的代码 | 未通过时 |
 | --- | --- | --- |
-| G1 无会话时的自动刷新 | A8 的到期规则 | 无改动；空闲刷新依赖 `/usage` |
-| G2 `CLAUDE_CONFIG_DIR` | A1 的位置规则 | 保持该分支关闭 |
-| G3 账号切换 | A1 的缓存有效性、A2、A5、A7 | 阻塞账号隔离验收 |
-| G4 退出与 API key | A2 的兜底 | 保留 `auth status` 兜底 |
-| G5 跨重置 | A8 的 2 分钟补探 | 保留补探 |
 | G6 Fable 非零 | A4 的结构化按模型窗口 | 按模型窗口只取文字来源 |
 | G7 Intel Mac 上的 `/usage` | A8 的预算 | 记为平台缺口，重新核算 |
 
-门禁由操作者执行，结果记入对应任务的评审记录。
+实测由操作者执行，结果记入对应任务的评审记录。

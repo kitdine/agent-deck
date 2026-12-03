@@ -364,21 +364,21 @@ func TestClaudeACLGrantsNoMutationOnRealObjects(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	if !claudeACLGrantsNoMutation(file) {
+	if !executableACLGrantsNoMutation(file) {
 		t.Fatalf("file without an ACL was not trusted")
 	}
 	addDarwinACL(t, file, "everyone deny delete")
-	if !claudeACLGrantsNoMutation(file) {
+	if !executableACLGrantsNoMutation(file) {
 		t.Fatalf("deny-only ACL was not trusted")
 	}
 	addDarwinACL(t, file, "everyone allow write")
-	if claudeACLGrantsNoMutation(file) {
+	if executableACLGrantsNoMutation(file) {
 		t.Fatalf("ACL granting write was trusted")
 	}
 
 	link := filepath.Join(dir, "link")
 	symlinkOrFatal(t, file, link)
-	if !claudeACLGrantsNoMutation(link) {
+	if !executableACLGrantsNoMutation(link) {
 		t.Fatalf("symlink without its own ACL was judged by its target's ACL")
 	}
 
@@ -387,14 +387,14 @@ func TestClaudeACLGrantsNoMutationOnRealObjects(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	addDarwinACL(t, unreadable, "everyone deny readsecurity")
-	if claudeACLGrantsNoMutation(unreadable) {
+	if executableACLGrantsNoMutation(unreadable) {
 		t.Fatalf("object whose ACL cannot be read was trusted")
 	}
 
-	if claudeACLGrantsNoMutation(filepath.Join(dir, "missing")) {
+	if executableACLGrantsNoMutation(filepath.Join(dir, "missing")) {
 		t.Fatalf("missing object was trusted")
 	}
-	if claudeACLGrantsNoMutation(dir + "/bad\x00name") {
+	if executableACLGrantsNoMutation(dir + "/bad\x00name") {
 		t.Fatalf("path with a NUL byte was trusted")
 	}
 }

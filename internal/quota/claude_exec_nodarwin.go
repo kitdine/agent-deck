@@ -4,7 +4,7 @@ package quota
 
 import "runtime"
 
-// claudeACLGrantsNoMutation is the counterpart of the Darwin ACL check
+// executableACLGrantsNoMutation is the counterpart of the Darwin ACL check
 // (claude_exec_darwin.go) on other platforms.
 //
 // On Linux, the named-user and named-group entries of a POSIX ACL are bounded
@@ -12,6 +12,6 @@ import "runtime"
 // walk's group/other-write mode checks already reject an ACL that grants
 // writes. No other platform's ACL model is verified here, so the HOME fallback
 // fails closed on them; platforms without Unix ownership are rejected earlier.
-func claudeACLGrantsNoMutation(string) bool {
+func executableACLGrantsNoMutation(string) bool {
 	return runtime.GOOS == "linux"
 }
