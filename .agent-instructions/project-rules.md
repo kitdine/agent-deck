@@ -182,7 +182,8 @@ without explicit authorization.
   or working tree. Classify shared files by hunk and preserve unrelated changes.
 - Present the Skill's Task checkpoint with the proposed scope, exclusions,
   evidence, and delivery recommendations. Ask for commit authorization only when
-  it has not already been granted for that exact action. Do not turn an advisory
+  it has not already been granted for that exact action, either directly or by
+  a multi-agent standing grant under `AGENTS.md`. Do not turn an advisory
   checkpoint into another approval loop or imply that it authorizes delivery.
 - A commit request responding to a checkpoint selects that named scope. Otherwise
   bind it to the current user-authorized work; do not interpret it as permission
@@ -203,7 +204,10 @@ without explicit authorization.
   required checks. Commit permission does not grant push permission.
 - Never use destructive reset/checkout operations to discard user work. Force
   push, rebase, branch deletion, and other history rewrites need their own
-  explicit authorization.
+  explicit authorization. Under a multi-agent standing grant that covers PR
+  delivery, the base update in
+  [Pull request delivery](branching.md#pull-request-delivery) is part of that
+  delivery and needs no further authorization.
 
 ## Dependencies and Vendoring / 依赖与 Vendor
 
