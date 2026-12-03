@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-03
+retired: 2026-12-03
 ---
 
 # 缺陷：未登记的旧 Widget 阻止 Cask 首次升级
