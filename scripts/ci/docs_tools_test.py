@@ -633,9 +633,14 @@ def _validate_caller_contexts(contexts):
         elif key_lower == 'secrets':
             if not isinstance(val, dict):
                 raise ValueError(f'expected mapping for secrets context, got {val!r}')
+            secret_names = set()
             for skey, sval in val.items():
                 if not isinstance(skey, str) or not skey.strip():
                     raise ValueError(f'expected non-empty secret name, got {skey!r}')
+                folded_name = skey.casefold()
+                if folded_name in secret_names:
+                    raise ValueError(f'duplicate secret name {skey!r}')
+                secret_names.add(folded_name)
                 if not isinstance(sval, str) or not sval.strip():
                     raise ValueError(f'expected non-empty string for secret {skey!r}, got {sval!r}')
         elif not isinstance(val, dict):
@@ -1168,9 +1173,9 @@ def evaluate_github_expression(
     workflow_key=None,
 ):
     policy = _workflow_key_eval_policy(workflow_key) if workflow_key is not None else None
+    effective_runner_os = _explicit_runner_os(runner_os, contexts)
     if policy is not None and not policy.allow_expressions:
         raise ValueError(f'GitHub expressions are not allowed in {workflow_key!r}: {value!r}')
-    effective_runner_os = _explicit_runner_os(runner_os, contexts)
 
     ast = _parse_github_expression(value)
     needs_map = {} if needs is None else needs
@@ -3627,6 +3632,57 @@ class GitHubExpressionEvaluatorTest(unittest.TestCase):
         }
         self.assertTrue(evaluate_workflow_if('always()', {}, contexts=known_multi_scope_ctx))
         self.assertEqual(_job_runner_os({'runs-on': 'ubuntu-latest'}, contexts=known_multi_scope_ctx), 'Linux')
+
+    def test_caller_fixture_validation_precedes_field_policy(self):
+        for resolve, value, fixture_arg in (
+            (evaluate_github_expression, 'true', 'contexts'),
+            (_resolve_workflow_value, '${{ true }}', 'contexts'),
+            (resolve_github_expression, '${{ true }}', 'context'),
+        ):
+            with self.subTest(resolve=resolve.__name__):
+                with self.assertRaisesRegex(ValueError, 'unsupported GitHub expression context'):
+                    resolve(value, workflow_key='defaults.run.shell', **{fixture_arg: {'misspelled': {}}})
+                with self.assertRaisesRegex(ValueError, 'GitHub expressions are not allowed'):
+                    resolve(value, workflow_key='defaults.run.shell', **{fixture_arg: {'runner': {'os': 'macOS'}}})
+
+    def test_unknown_workflow_key_precedes_caller_fixture_validation(self):
+        params = {'contexts': {'misspelled': {}}, 'workflow_key': 'no.such.key'}
+        for resolve, value in (
+            (evaluate_github_expression, 'true'),
+            (_resolve_workflow_value, '${{ true }}'),
+        ):
+            with self.subTest(resolve=resolve.__name__):
+                with self.assertRaisesRegex(ValueError, 'unsupported workflow key policy'):
+                    resolve(value, **params)
+        with self.assertRaisesRegex(ValueError, 'unsupported workflow key policy'):
+            evaluate_workflow_if('true', {}, **params)
+        with self.assertRaisesRegex(ValueError, 'unsupported workflow key policy'):
+            resolve_github_expression('${{ true }}', params['contexts'], workflow_key=params['workflow_key'])
+
+    def test_public_interpolation_rejects_non_mapping_caller_fixture(self):
+        with self.assertRaisesRegex(ValueError, 'expected mapping for contexts'):
+            resolve_github_expression('${{ true }}', 'not-a-mapping', workflow_key='no.such.key')
+
+    def test_casefold_duplicate_secrets_are_rejected_at_both_entrypoints(self):
+        for first, second in (('MACOS_CERTIFICATE', 'macos_certificate'), ('Straße', 'STRASSE')):
+            with self.subTest(first=first, second=second):
+                duplicate = {'secrets': {first: 'fixture-one', second: 'fixture-two'}}
+                with self.assertRaisesRegex(ValueError, 'duplicate secret name'):
+                    evaluate_github_expression(
+                        f'secrets.{second}', contexts=duplicate, workflow_key='jobs.<job_id>.steps.env',
+                    )
+                with self.assertRaisesRegex(ValueError, 'duplicate secret name'):
+                    workflow_run_settings(
+                        'desktop', 'Import the Developer ID certificate', filename='release.yml', contexts=duplicate,
+                    )
+        self.assertEqual(
+            evaluate_github_expression(
+                'secrets.fixture_token',
+                contexts={'secrets': {'FIXTURE_TOKEN': 'fixture-value'}},
+                workflow_key='jobs.<job_id>.steps.env',
+            ),
+            'fixture-value',
+        )
 
     def test_r8_partial_fixtures_unified_caller_contexts_and_strict_runner_fields(self):
         # P3 #1: Partial secrets fixture or runner fixture missing runner.temp must fail closed
