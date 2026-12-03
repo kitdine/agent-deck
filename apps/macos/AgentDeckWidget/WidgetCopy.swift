@@ -9,7 +9,7 @@ enum WidgetCopy {
 		"Magnitude", "Composition", "Trust", "Rhythm", "Quota",
 		"Usage", "Breakdown", "Attribution", "Activity",
 		"All clients", "Client", "Period", "Today", "7 days", "30 days",
-		"Some data unavailable", "Updated over 15 minutes ago", "Updated over 6 hours ago", "No activity",
+		"Some data unavailable", "Stale", "Usage data unavailable for this client", "Updated over 15 minutes ago", "Updated over 6 hours ago", "No activity",
 		"Data unavailable", "No spend in this period", "No model usage in this period",
 		"No attribution data", "No activity in the last 30 days", "Cost incomplete",
 		"Tokens", "Sessions", "Average per day", "Peak", "Cache hit", "Top model", "of", "Usage trend", "Date range",
@@ -20,7 +20,12 @@ enum WidgetCopy {
 		"Active days", "Busiest", "Busiest at", "Quietest", "Activity by hour", "Hour of week",
 		"Low", "High", "90-day context", "Updated now", "Updated %@", "Last updated %@", "unpriced",
 		"Not read", "Not applicable", "No quota window to show", "Account attribution unconfirmed", "Quota window", QuotaWindowSpan.daysKey, QuotaWindowSpan.hoursKey,
-		"Reset not reported", "resets in %@",
+		"Reset not reported", "resets in %@", "resetting now", "Usage percentage unavailable",
+		"Selected clients", "Second client (Large)", "None", "Unavailable",
+		"Not selected in Settings", "Quota not observed yet", "Discarded", "account unconfirmed",
+		"Not signed in to a subscription", "Not a subscription sign-in", "Personal subscription quota is unavailable for this route",
+		"%@ more quota window", "%@ more quota windows",
+		"Choose the clients shown by this widget.", "See subscription quota windows for Codex, Claude, or Antigravity.",
 		"Sign-in changed", "Prior quota unlinked", "Signed in %@", "quota unconfirmed", "partly hidden", "No quota data",
 		"No Widget data yet", "Open AgentDeck to refresh",
 		"Widget storage unavailable", "Open AgentDeck to retry",
@@ -39,6 +44,19 @@ enum WidgetCopy {
 
 	static func client(_ client: WidgetClient, bundle: Bundle? = nil) -> String {
 		client == .all ? text("All clients", bundle: bundle) : DesktopPresentationModelV1.clientDisplayLabel(client.rawValue)
+	}
+
+	static func quotaClient(_ client: WidgetClient?, bundle: Bundle? = nil) -> String {
+		client.map { Self.client($0, bundle: bundle) } ?? text("Unavailable", bundle: bundle)
+	}
+
+	static func quotaAttribution(_ client: WidgetClient?, bundle: Bundle? = nil) -> String {
+		text(client == .antigravity ? "Account attribution unconfirmed" : "account unconfirmed", bundle: bundle)
+	}
+
+	static func moreQuotaWindows(_ count: Int, bundle: Bundle? = nil) -> String {
+		format(count == 1 ? "%@ more quota window" : "%@ more quota windows",
+			value: WidgetFormat.fullCount(count), bundle: bundle)
 	}
 
 	static func spokenLogin(_ login: WidgetSurfaceModel.Login, bundle: Bundle? = nil) -> String {

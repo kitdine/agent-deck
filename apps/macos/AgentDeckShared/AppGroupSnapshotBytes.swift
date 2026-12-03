@@ -18,10 +18,9 @@ public struct AppGroupSubscriptionV1: Codable, Equatable, Sendable {
 		removeUnreadIdentityPlans()
 	}
 
-	/// With quota reading off no Widget names a plan.
 	private mutating func removeUnreadIdentityPlans() {
-		guard !reading else { return }
 		for index in clients.indices {
+			if case .record = quotaAccess(for: clients[index].client) { continue }
 			clients[index].removeIdentityPlan()
 		}
 	}
@@ -31,6 +30,16 @@ public struct AppGroupSubscriptionV1: Codable, Equatable, Sendable {
 			clients[index].removeExpiredIdentityPlan(at: publicationTime)
 		}
 	}
+	/// Old snapshots establish access only through an actual same-client record.
+	func quotaAccess(for client: String) -> AppGroupQuotaAccess {
+		guard available else { return .unavailable }
+		guard reading else { return .notRead }
+		if let selectedClients, !selectedClients.contains(client) { return .notSelected }
+		guard let record = clients.first(where: { $0.client == client }) else { return .unavailable }
+		if record.failure == .probeDisabled || record.applicableReason == .probeDisabled { return .notRead }
+		return .record(record)
+	}
+
 	private static func allowedSelection(_ clients: [String]) -> [String] {
 		DesktopSubscriptionClientV1.supportedClients.filter(clients.contains)
 	}
@@ -44,6 +53,13 @@ public struct AppGroupSubscriptionV1: Codable, Equatable, Sendable {
 		clients = try c.decode([AppGroupQuotaClient].self, forKey: .clients)
 		removeUnreadIdentityPlans()
 	}
+}
+
+enum AppGroupQuotaAccess: Equatable, Sendable {
+	case unavailable
+	case notRead
+	case notSelected
+	case record(AppGroupQuotaClient)
 }
 
 struct AppGroupQuotaWindow: Codable, Equatable, Sendable {
@@ -210,13 +226,29 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 		return plan
 	}
 
+	/// Quota and its attribution belong to the current record together.
+	var readableWindows: [AppGroupQuotaWindow] {
+		guard applicable, failure != .probeDisabled, quotaContext.value == nil else { return [] }
+		return windows
+	}
+
+	var shownLoginDeadline: Date? {
+		guard applicable, failure != .probeDisabled,
+			let identity = identity.value, identity.state == .identified, identity.freshness == .current,
+			identity.emailMasked.value != nil else { return nil }
+		if let context = quotaContext.value {
+			// The producer projects only the current generation's identity,
+			// even when a prior generation's invalidation is still reported.
+			guard windows.isEmpty, context.reason != .unrecognized else { return nil }
+		} else if readableWindows.isEmpty {
+			return nil
+		}
+		return identity.currentUntil.value.flatMap(Self.timestamp)
+	}
+
 	/// The deadline a Widget withdraws the shown sign-in or its plan at.
 	var shownSignInDeadline: Date? {
-		guard applicable, failure != .probeDisabled, quotaContext.value == nil, !windows.isEmpty,
-			let identity = identity.value, identity.state == .identified, identity.freshness == .current,
-			identity.emailMasked.value != nil || eligibleIdentityPlan != nil
-		else { return nil }
-		return identity.currentUntil.value.flatMap(Self.timestamp)
+		shownLoginDeadline ?? (eligibleIdentityPlan == nil ? nil : identity.value?.currentUntil.value.flatMap(Self.timestamp))
 	}
 
 	private mutating func removeIneligibleIdentityPlan() {

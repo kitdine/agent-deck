@@ -14,11 +14,7 @@ public enum AppGroupWidgetKind: String, CaseIterable, Codable, Hashable, Sendabl
 
 public struct WidgetSemanticProjection: Equatable, Sendable {
 	private let values: [AppGroupWidgetKind: Data]
-	/// Each quota client's sign-in deadline, in snapshot order. It is not shown:
-	/// it only decides when a shown sign-in is withdrawn, and the timeline reads
-	/// it from the file itself. `values` holds a placeholder in its place.
-	private let signInDeadlines: [Date?]
-	/// The deadlines a Widget timeline withdraws something at, by client.
+	/// Only deadlines for logins or identity plans a configured Large widget can show.
 	let shownSignInDeadlines: [String: Date]
 
 	public init(snapshot: AppGroupDesktopSnapshotV1) throws {
@@ -32,17 +28,19 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 			throw WidgetSemanticProjectionError.invalidSnapshot
 		}
 
-		let quota = Self.quotaSemantics(root["subscription"])
-		signInDeadlines = quota.deadlines
-		shownSignInDeadlines = Dictionary(snapshot.subscription.clients.compactMap { client in
-			client.shownSignInDeadline.map { (client.client, $0) }
-		}, uniquingKeysWith: { first, _ in first })
+		let quota = Self.quotaSemantics(root["subscription"], access: snapshot.subscription)
+		shownSignInDeadlines = Dictionary(uniqueKeysWithValues: DesktopSubscriptionClientV1.supportedClients.compactMap { client in
+			guard case let .record(record) = snapshot.subscription.quotaAccess(for: client),
+				let deadline = record.shownSignInDeadline else { return nil }
+			return (client, deadline)
+		})
+
 		var projections = [AppGroupWidgetKind: Data]()
 		for kind in AppGroupWidgetKind.allCases {
 			let object = try Self.semanticObject(
 				kind: kind,
 				root: root,
-				subscription: quota.subscription,
+				subscription: quota,
 				usage: usage,
 				presentation: presentation
 			)
@@ -55,36 +53,47 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 		var kinds = Set(AppGroupWidgetKind.allCases.filter { values[$0] != previous.values[$0] })
 		// A local read renews the deadline on every beat. A later deadline alone
 		// changes nothing on screen unless it brings an expired sign-in back.
-		let sameSignIns = zip(previous.signInDeadlines, signInDeadlines).allSatisfy { old, new in
-			guard let old, let new else { return old == new }
-			return new >= old && (old > publicationTime) == (new > publicationTime)
+		let clients = Set(previous.shownSignInDeadlines.keys).union(shownSignInDeadlines.keys)
+		let signInChanged = clients.contains { client in
+			let old = previous.shownSignInDeadlines[client]
+			let new = shownSignInDeadlines[client]
+			let oldShown = old.map { $0 > publicationTime } ?? false
+			let newShown = new.map { $0 > publicationTime } ?? false
+			if oldShown != newShown { return true }
+			if let old, let new, newShown { return new < old }
+			return false
 		}
-		if !sameSignIns { kinds.insert(.quota) }
+		if signInChanged { kinds.insert(.quota) }
 		return kinds
 	}
 
-	private static func quotaSemantics(_ raw: Any?) -> (subscription: Any, deadlines: [Date?]) {
-		guard var subscription = raw as? [String: Any], var clients = subscription["clients"] as? [[String: Any]] else {
-			return (raw ?? NSNull(), [])
+	private static func quotaSemantics(_ raw: Any?, access: AppGroupSubscriptionV1) -> Any {
+		guard var subscription = raw as? [String: Any], let clients = subscription["clients"] as? [[String: Any]] else {
+			return raw ?? NSNull()
 		}
-		let selected = subscription.removeValue(forKey: "selected_clients") as? [String]
-		if subscription["available"] as? Bool == true, subscription["reading"] as? Bool == true {
-			let visibleClients = Set(clients.compactMap { $0["client"] as? String })
-			subscription["selection"] = DesktopSubscriptionClientV1.supportedClients.map { client in
-				if let selected { return selected.contains(client) ? "selected" : "unselected" }
-				return visibleClients.contains(client) ? "selected" : "unknown"
+		subscription.removeValue(forKey: "selected_clients")
+		let supported = DesktopSubscriptionClientV1.supportedClients
+		if access.available, access.reading {
+			subscription["selection"] = supported.map { client in
+				switch access.quotaAccess(for: client) {
+				case .record: "selected"
+				case .notRead: "off"
+				case .notSelected: "unselected"
+				case .unavailable: access.selectedClients?.contains(client) == true ? "selected" : "unknown"
+				}
 			}
 		}
-		// Anything that is not a timestamp stays in the projection as it is.
-		let deadlines = clients.indices.map { index -> Date? in
-			guard var identity = clients[index]["identity"] as? [String: Any],
-				let deadline = (identity["current_until"] as? String).flatMap(AppGroupQuotaClient.timestamp) else { return nil }
-			identity["current_until"] = "deadline"
-			clients[index]["identity"] = identity
-			return deadline
+		// Widget-owned slot ordering is independent of the producer's order.
+		subscription["clients"] = supported.compactMap { client -> [String: Any]? in
+			guard case .record = access.quotaAccess(for: client),
+				var record = clients.first(where: { $0["client"] as? String == client }) else { return nil }
+			if var identity = record["identity"] as? [String: Any] {
+				identity.removeValue(forKey: "current_until")
+				record["identity"] = identity
+			}
+			return record
 		}
-		subscription["clients"] = clients
-		return (subscription, deadlines)
+		return subscription
 	}
 
 	private static func semanticObject(

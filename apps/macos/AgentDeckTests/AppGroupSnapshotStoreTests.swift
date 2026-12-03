@@ -791,6 +791,63 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 		XCTAssertEqual(try store.read().subscription.clients.first { $0.client == "claude" }?.identity.value?.plan, .absent)
 	}
 
+	func testAntigravityInvalidationPublishesOnlyNewSafeIdentityAndKeepsPeer() async throws {
+		let envelope = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
+		let fixture = try desktopFixtureData("subscription-antigravity.json")
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:00:00Z"))
+		typealias Object = [String: Any]
+		func candidate(discarded: Bool, selected: [String]) throws -> AppGroupDesktopSnapshotV1 {
+			var wire = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture) as? Object)
+			var clients = try XCTUnwrap(wire["clients"] as? [Object])
+			clients[0]["identity"] = [
+				"state": "identified", "freshness": "current", "current_until": "2026-08-13T10:05:00Z",
+				"source": "antigravity_local_config", "email_masked": discarded ? "n***w@example.test" : "o***d@example.test",
+				"organization_name": "private-organization-sentinel", "quota_association": "unconfirmed",
+			]
+			if discarded {
+				clients[0]["windows"] = []
+				clients[0]["tightest_window_key"] = NSNull()
+				clients[0]["quota_context"] = ["reason": "context_changed", "invalidated_at": "2026-08-13T10:00:00Z"]
+			}
+			wire["clients"] = clients
+			let subscription = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: wire))
+			let codex = try XCTUnwrap(envelope.data.subscription.clients.first { $0.client == "codex" })
+			return AppGroupDesktopSnapshotV1(envelope: envelope.replacingSubscription(.init(
+				available: true, clients: [codex] + subscription.clients, selectedClients: selected
+			)), publicationTime: now)
+		}
+
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		let reloads = TimelineReloadRecorder()
+		let publisher = WidgetSnapshotPublisher(store: store, reloader: .init { reloads.record($0) }, now: { now })
+		let first = try candidate(discarded: false, selected: ["codex", "antigravity"])
+		let second = try candidate(discarded: true, selected: ["codex", "antigravity"])
+		_ = await publisher.publish(first, generation: 1)
+		let result = await publisher.publish(second, generation: 2)
+		XCTAssertEqual(result, .published(affectedKinds: [.quota]))
+		let older = await publisher.publish(first, generation: 1)
+		XCTAssertEqual(older, .superseded)
+		let bytes = try Data(contentsOf: store.snapshotURL)
+		let text = String(decoding: bytes, as: UTF8.self)
+		for privateValue in ["o***d@example.test", "private-organization-sentinel", "remaining_amount", "credits_reported"] {
+			XCTAssertFalse(text.contains(privateValue), privateValue)
+		}
+		let snapshot = try store.read()
+		let record = try XCTUnwrap(snapshot.subscription.clients.first { $0.client == "antigravity" })
+		XCTAssertEqual(record.quotaContext.value?.reason, .contextChanged)
+		XCTAssertTrue(record.windows.isEmpty)
+		XCTAssertEqual(record.identity.value?.emailMasked.value, "n***w@example.test")
+		XCTAssertEqual(record.shownLoginDeadline, now.addingTimeInterval(300))
+		XCTAssertEqual(snapshot.subscription.quotaAccess(for: "codex"), first.subscription.quotaAccess(for: "codex"))
+		let excluded = try candidate(discarded: true, selected: ["codex"])
+		let selection = await publisher.publish(excluded, generation: 3)
+		XCTAssertEqual(selection, .published(affectedKinds: [.quota]))
+		XCTAssertNil(try WidgetSemanticProjection(snapshot: excluded).shownSignInDeadlines["antigravity"])
+		XCTAssertEqual(reloads.calls, [Set(AppGroupWidgetKind.allCases), [.quota], [.quota]])
+	}
+
 	func testNewerPublicationSupersedesOlderSuspendedBeforeCommit() async throws {
 		let original = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")))
 		let newer = try snapshot(from: original) { object in

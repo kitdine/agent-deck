@@ -32,7 +32,7 @@ created: 2026-12-01
 | 5. `agy-manual-refresh` | [x] | [x] |
 | 6. `agy-quota-measurement` | [x] | [x] |
 | 7. `agy-desktop-app` | [x] | [x] |
-| 8. `agy-widgets` | [ ] | [ ] |
+| 8. `agy-widgets` | [x] | [x] |
 | 9. `agy-integration` | [ ] | [ ] |
 
 ## 开始条件与验证

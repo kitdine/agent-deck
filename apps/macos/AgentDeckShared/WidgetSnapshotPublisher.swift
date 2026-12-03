@@ -111,7 +111,7 @@ public actor WidgetSnapshotPublisher {
 			case .unknown:
 				affectedKinds = Set(AppGroupWidgetKind.allCases)
 			}
-			shownSignIns = next.shownSignInDeadlines
+			shownSignIns = next.shownSignInDeadlines.filter { $0.value > publicationTime }
 			if needsSignInDelivery(shownSignIns, at: publicationTime) { affectedKinds.insert(.quota) }
 		} catch {
 			store.discard(prepared)

@@ -88,4 +88,36 @@ final class WidgetCopyTests: XCTestCase {
 			XCTAssertFalse(aging.isOld)
 		}
 	}
+	func testReviewedAntigravityQuotaAndUsageCopy() throws {
+		let expected = [
+			("Selected clients", "已选客户端"),
+			("Second client (Large)", "第二客户端（大号）"),
+			("None", "无"),
+			("Not selected in Settings", "未在设置中选中"),
+			("Not read", "未读取"),
+			("Quota not observed yet", "尚未读到额度"),
+			("Unavailable", "不可用"),
+			("Discarded", "已失效"),
+			("Not a subscription sign-in", "非订阅登录"),
+			("Stale", "已过期"),
+			("resetting now", "即将重置"),
+			("Reset not reported", "重置时间未报告"),
+			("Usage data unavailable for this client", "所选客户端的用量数据不可用"),
+		]
+		for language in ["en", "zh-Hans"] {
+			let bundle = try XCTUnwrap(Bundle(path: XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: language, ofType: "lproj"))))
+			for (english, chinese) in expected {
+				XCTAssertEqual(WidgetCopy.text(english, bundle: bundle), language == "en" ? english : chinese)
+			}
+			XCTAssertEqual(WidgetCopy.quotaAttribution(.antigravity, bundle: bundle),
+				language == "en" ? "Account attribution unconfirmed" : "账号未确认")
+			XCTAssertEqual(WidgetCopy.quotaAttribution(.claude, bundle: bundle),
+				language == "en" ? "account unconfirmed" : "账号未确认")
+			XCTAssertEqual(WidgetCopy.moreQuotaWindows(1, bundle: bundle),
+				language == "en" ? "1 more quota window" : "另有 1 个额度窗口")
+			XCTAssertEqual(WidgetCopy.moreQuotaWindows(2, bundle: bundle),
+				language == "en" ? "2 more quota windows" : "另有 2 个额度窗口")
+		}
+	}
+
 }

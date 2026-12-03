@@ -57,7 +57,8 @@ final class WidgetPresentationTests: XCTestCase {
 			clients[0]["identity"] = identity
 		}
 		let now = try XCTUnwrap(WidgetTimelinePolicy.date(snapshot.generatedAt))
-		let entry = AgentDeckWidgetEntry(date: now, outcome: .loaded(snapshot), kind: .quota, client: .codex, period: .today)
+		let entry = AgentDeckWidgetEntry(date: now, outcome: .loaded(snapshot), kind: .quota, client: .codex, period: .today,
+			quotaSelection: .init(primary: .codex, secondary: .some(.none)))
 		let chinese = WidgetCopy.resourceBundle.preferredLocalizations.first?.hasPrefix("zh") == true
 		let hint = chinese ? "与额度关联未确认" : "quota unconfirmed"
 		let spoken = chinese ? "当前登录 a 部分隐藏 e@example.test" : "Signed in a partly hidden e@example.test"
@@ -67,7 +68,7 @@ final class WidgetPresentationTests: XCTestCase {
 		XCTAssertEqual(visible.contains(hint.filter { !$0.isWhitespace }), expected, "\(labels)", file: file, line: line)
 
 		let model = WidgetSurfaceModel(entry: entry, now: now)
-		let client = try XCTUnwrap(snapshot.subscription.clients.first)
+		let client = try XCTUnwrap(model.presentedQuotaClients(family: .systemLarge).first)
 		let login = try XCTUnwrap(model.quotaLogin(client, family: .systemLarge))
 		XCTAssertEqual(WidgetCopy.spokenLogin(login), spoken + (expected ? ", " + hint : ""), file: file, line: line)
 	}
@@ -126,7 +127,8 @@ final class WidgetPresentationTests: XCTestCase {
 		let date = try XCTUnwrap(WidgetTimelinePolicy.date(snapshot.generatedAt))
 		for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
 			for selection in [WidgetClient.codex, .claude] {
-				let entry = AgentDeckWidgetEntry(date: date, outcome: .loaded(snapshot), kind: .quota, client: selection, period: .today)
+				let entry = AgentDeckWidgetEntry(date: date, outcome: .loaded(snapshot), kind: .quota, client: selection, period: .today,
+					quotaSelection: .init(primary: QuotaWidgetClient(rawValue: selection.rawValue), secondary: selection == .claude ? .codex : .claude))
 				let capture = QuotaGeometryCapture()
 				let size = WidgetLayoutContract.canvas(family)
 				let view = QuotaGeometryProbe(content: AgentDeckWidgetView(entry: entry, familyOverride: family)
@@ -168,11 +170,10 @@ final class WidgetPresentationTests: XCTestCase {
 			clients[1]["quota_context"] = ["reason": "identity_key_reset"]
 		}
 		let date = try XCTUnwrap(WidgetTimelinePolicy.date(snapshot.generatedAt))
-		print("Task 6 rendered footer: \(WidgetCopy.text("Prior quota unlinked"))")
 		for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
 			let entry = AgentDeckWidgetEntry(date: date, outcome: .loaded(snapshot), kind: .quota, client: .claude, period: .today)
 			let model = WidgetSurfaceModel(entry: entry, now: date)
-			XCTAssertEqual(model.quotaContextFooter(family: family), "Prior quota unlinked")
+			XCTAssertEqual(model.quotaFooterStatus(family: family)?.detailKey, "Prior quota unlinked")
 			XCTAssertFalse(model.qualifiers(family: family).contains(.empty))
 			let size = WidgetLayoutContract.canvas(family)
 			let capture = QuotaGeometryCapture()
@@ -206,8 +207,8 @@ final class WidgetPresentationTests: XCTestCase {
 			kind: .quota, client: .codex, period: .today, isPlaceholder: false
 		)
 		let model = WidgetSurfaceModel(entry: entry, now: entry.date)
-		XCTAssertEqual(model.quotaClients.count, 1)
-		let client = model.quotaClients[0]
+		XCTAssertEqual(model.presentedQuotaClients(family: .systemSmall).count, 1)
+		let client = model.presentedQuotaClients(family: .systemSmall)[0]
 		let selectedWindows = model.quotaWindows(for: client, family: .systemSmall)
 		XCTAssertEqual(selectedWindows.count, 1)
 		let selected = selectedWindows[0]
@@ -225,7 +226,7 @@ final class WidgetPresentationTests: XCTestCase {
 		let model = WidgetSurfaceModel(entry: entry, now: entry.date)
 		let clients = model.presentedQuotaClients(family: .systemLarge)
 
-		XCTAssertEqual(clients.map(\.client), ["codex", "claude"])
+		XCTAssertEqual(clients.map(\.id), ["codex", "claude"])
 
 		let capture = QuotaGeometryCapture()
 		let size = WidgetLayoutContract.canvas(.systemLarge)
@@ -264,12 +265,13 @@ final class WidgetPresentationTests: XCTestCase {
 				let snapshot = try JSONDecoder().decode(WidgetDesktopSnapshotV1.self, from: JSONSerialization.data(withJSONObject: object))
 				let entry = AgentDeckWidgetEntry(
 					date: try XCTUnwrap(WidgetTimelinePolicy.date(snapshot.generatedAt)), snapshot: snapshot,
-					kind: .quota, client: configured, period: .today, isPlaceholder: false
+					kind: .quota, client: configured, period: .today, isPlaceholder: false,
+					quotaSelection: .init(primary: QuotaWidgetClient(rawValue: configured.rawValue), secondary: .some(.none))
 				)
 				for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
 					let context = "\(configured.rawValue) \(familyName(family)) \(windowCount) windows"
 					let model = WidgetSurfaceModel(entry: entry, now: entry.date)
-					XCTAssertEqual(model.presentedQuotaClients(family: family).map(\.client), [configured.rawValue], context)
+					XCTAssertEqual(model.presentedQuotaClients(family: family).map(\.id), [configured.rawValue], context)
 					let capture = QuotaGeometryCapture()
 					let size = WidgetLayoutContract.canvas(family)
 					let view = QuotaGeometryProbe(
@@ -369,9 +371,9 @@ final class WidgetPresentationTests: XCTestCase {
 		)
 		let shown = WidgetSurfaceModel(entry: entry, now: entry.date).presentedQuotaClients(family: .systemLarge)
 
-		XCTAssertEqual(shown.map(\.client), ["codex", "claude"])
-		XCTAssertEqual(shown[0].applicableReason, .notOfficial)
-		XCTAssertEqual(shown[1].failure, .parseFailed)
+		XCTAssertEqual(shown.map(\.id), ["codex", "claude"])
+		XCTAssertEqual(shown[0].status, .missing(.notOfficial))
+		XCTAssertEqual(shown[1].status, .missing(.parseFailed))
 	}
 
 	// Codex PR #5 eighth review, P2: isEmpty's quota branch used
@@ -398,8 +400,10 @@ final class WidgetPresentationTests: XCTestCase {
 		)
 		let model = WidgetSurfaceModel(entry: entry, now: entry.date)
 
-		XCTAssertTrue(model.qualifiers(family: .systemSmall).contains(.empty), "small narrows to the configured, now-empty client: genuinely empty")
-		XCTAssertFalse(model.qualifiers(family: .systemLarge).contains(.empty), "large also shows Claude's real windows and must not also claim no activity")
+		XCTAssertTrue(model.isEmpty(family: .systemSmall))
+		XCTAssertNotNil(model.presentedQuotaClients(family: .systemSmall).first?.status)
+		XCTAssertFalse(model.isEmpty(family: .systemLarge))
+		XCTAssertFalse(model.qualifiers(family: .systemLarge).contains(.empty))
 	}
 
 	func testQuotaFooterUsesOldestDisplayedObservationRatherThanFreshSnapshotTime() throws {
@@ -438,7 +442,7 @@ final class WidgetPresentationTests: XCTestCase {
 		)
 		let model = WidgetSurfaceModel(entry: entry, now: entry.date)
 
-		XCTAssertEqual(model.quotaWindows(for: model.quotaClients[0], family: .systemSmall).first?.key, "codex")
+		XCTAssertEqual(model.quotaWindows(for: model.presentedQuotaClients(family: .systemSmall)[0], family: .systemSmall).first?.key, "codex")
 		XCTAssertEqual(model.quotaFooterObservedAt(family: .systemSmall), "2026-08-13T08:00:00Z")
 	}
 
@@ -469,7 +473,7 @@ final class WidgetPresentationTests: XCTestCase {
 		)
 		let model = WidgetSurfaceModel(entry: entry, now: entry.date)
 
-		XCTAssertEqual(model.quotaWindows(for: model.quotaClients[0], family: .systemSmall).first?.key, "codex_bengalfox")
+		XCTAssertEqual(model.quotaWindows(for: model.presentedQuotaClients(family: .systemSmall)[0], family: .systemSmall).first?.key, "codex_bengalfox")
 	}
 
 	func testLargestDynamicTypeDegradesToTheNextFamily() {
@@ -717,7 +721,9 @@ final class WidgetPresentationTests: XCTestCase {
 			client: .all, period: .thirtyDays, isPlaceholder: false
 		)
 		let model = WidgetSurfaceModel(entry: entry, now: generated)
-		let expected = try XCTUnwrap(model.scope).daily.items.map { WidgetFormat.chartValue($0.value) }
+		let items = try XCTUnwrap(model.scope).daily.items
+		let usesTokens = items.contains { $0.value.costIncomplete }
+		let expected = items.map { usesTokens ? Double($0.value.tokens) : WidgetFormat.decimal($0.value.providerCost) }
 
 		XCTAssertEqual(model.chartValues, expected)
 		XCTAssertEqual(model.period?.period, "30d")
@@ -839,7 +845,7 @@ final class WidgetPresentationTests: XCTestCase {
 		case (.rhythm, .systemLarge): ["legend", "hour-axis", "hour-grid", "daily-grid", "day-statistics"]
 		case (.quota, .systemSmall): ["client", "tightest-window", "attribution"]
 		case (.quota, .systemMedium): ["client", "windows", "attribution"]
-		case (.quota, .systemLarge): ["codex", "claude", "windows", "attribution"]
+		case (.quota, .systemLarge): ["clients", "windows", "attribution", "login"]
 		default: []
 		}
 	}
@@ -862,15 +868,13 @@ final class WidgetPresentationTests: XCTestCase {
 
 	@MainActor
 	func testConfiguredQuotaIntentRenderingsAtNativeSizesAreAttached() throws {
-		let snapshot = try widgetFixture("snapshot-complete")
+		let snapshot = try antigravityWidgetFixture()
 		let now = try XCTUnwrap(WidgetTimelinePolicy.date(snapshot.generatedAt))
+		let provider = QuotaTimelineProvider(loader: .init(readSnapshot: { snapshot }), now: { now })
 		for configured in QuotaWidgetClient.allCases {
-			var intent = QuotaWidgetIntent()
-			intent.client = configured
+			let entry = provider.entry(configuration: quotaIntent(configured))
 			for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
 				for scheme in [ColorScheme.light, .dark] {
-					let entry = AgentDeckWidgetEntry(date: now, snapshot: snapshot, kind: .quota,
-						client: try XCTUnwrap(intent.client).widgetClient, period: .today, isPlaceholder: false)
 					let size = WidgetLayoutContract.canvas(family)
 					let view = AgentDeckWidgetView(entry: entry, familyOverride: family)
 						.environment(\.colorScheme, scheme)
@@ -903,6 +907,7 @@ final class WidgetPresentationTests: XCTestCase {
 @MainActor
 private final class QuotaGeometryCapture {
 	var frames = [String: CGRect]()
+	var readingOrder = [QuotaBlockAccessibilityNode]()
 }
 
 @MainActor
@@ -928,6 +933,7 @@ private struct QuotaGeometryProbe<Content: View>: View {
 
 	var body: some View {
 		content.onPreferenceChange(QuotaWidgetGeometryPreferenceKey.self) { capture.frames = $0 }
+			.onPreferenceChange(QuotaBlockAccessibilityPreferenceKey.self) { capture.readingOrder = $0 }
 	}
 }
 
@@ -1323,9 +1329,10 @@ extension WidgetPresentationTests {
 // MARK: ASC-WS-R2-F1 — the Widget sees the same eight rows before and after a cold host
 
 extension WidgetPresentationTests {
-	func testOneMalformedItemOfNineDegradesOnlyItsRowAcrossColdHostRepublication() async throws {
+	func testOneMalformedItemDegradesOnlyItsRowAcrossColdHostRepublication() async throws {
 		let resource = try WidgetBatchResource.load()
 		let auxiliary = try XCTUnwrap(resource.batches["auxiliary"])
+		let expectedPeers = try XCTUnwrap(resource.oracle["auxiliary"]).count - 1
 		guard case let .accepted(accepted) = await WidgetSessionScopeBatchCollector(
 			reader: WidgetBatchReader(auxiliary), now: widgetBatchClock
 		).collect(default: auxiliary[0].default) else { return XCTFail("rejected") }
@@ -1358,9 +1365,9 @@ extension WidgetPresentationTests {
 			return (valid, unavailable)
 		}
 
-		// Read directly: eight rows, only codex/7d unavailable.
+		// Every other row in the versioned client-period matrix stays readable.
 		let direct = try rows(try WidgetSnapshotReader(directoryURL: directory).read(), retained: false)
-		XCTAssertEqual(direct.valid, 8)
+		XCTAssertEqual(direct.valid, expectedPeers)
 		XCTAssertEqual(direct.unavailable, ["codex/7d"])
 
 		// Cold host: reads the file with the host's rules, keeps the set stale
@@ -1376,7 +1383,7 @@ extension WidgetPresentationTests {
 				sessionScopeSummary: kept.retained(reason: AppGroupSessionScopeSummaryReason.selectionUnavailable)
 			))
 			let after = try rows(try WidgetSnapshotReader(directoryURL: directory).read(), retained: true)
-			XCTAssertEqual(after.valid, 8, "round \(round)")
+			XCTAssertEqual(after.valid, expectedPeers, "round \(round)")
 			XCTAssertEqual(after.unavailable, ["codex/7d"], "round \(round)")
 			let bytes = String(decoding: try Data(contentsOf: path), as: UTF8.self)
 			XCTAssertFalse(bytes.contains("\"unknown_count\":null"), "round \(round): the missing key never becomes an explicit null")
@@ -1749,12 +1756,16 @@ extension WidgetPresentationTests {
 	}
 
 	private func quotaEntry(_ snapshot: WidgetDesktopSnapshotV1, client: WidgetClient) throws -> AgentDeckWidgetEntry {
-		AgentDeckWidgetEntry(date: try XCTUnwrap(WidgetTimelinePolicy.date(snapshot.generatedAt)), snapshot: snapshot,
-			kind: .quota, client: client, period: .today, isPlaceholder: false)
+		let clients = snapshot.subscription.clients.map(\.client)
+		let primary = client == .all ? clients.first ?? "codex" : client.rawValue
+		let secondary = clients.first { $0 != primary }.flatMap(QuotaWidgetSecondaryClient.init(rawValue:)) ?? .none
+		return AgentDeckWidgetEntry(date: try XCTUnwrap(WidgetTimelinePolicy.date(snapshot.generatedAt)), snapshot: snapshot,
+			kind: .quota, client: client, period: .today, isPlaceholder: false,
+			quotaSelection: .init(primary: QuotaWidgetClient(rawValue: primary), secondary: secondary))
 	}
 
-	private func presented(_ model: WidgetSurfaceModel, _ client: String, _ family: WidgetFamily) throws -> AppGroupQuotaClient {
-		try XCTUnwrap(model.presentedQuotaClients(family: family).first { $0.client == client }, "\(client) \(familyName(family))")
+	private func presented(_ model: WidgetSurfaceModel, _ client: String, _ family: WidgetFamily) throws -> PresentedQuotaClient {
+		try XCTUnwrap(model.presentedQuotaClients(family: family).first { $0.id == client }, "\(client) \(familyName(family))")
 	}
 
 	func testClaudeQuotaKeepsEveryWindowInTheModel() throws {
@@ -1826,7 +1837,7 @@ extension WidgetPresentationTests {
 		// Reading off keeps the notice away regardless.
 		let gated = try claudeLocalSnapshot(windows: claudeLocalWindows(manyModels: false), confirmed: false, failure: "probe_disabled")
 		let model = WidgetSurfaceModel(entry: try quotaEntry(gated, client: .claude), now: Date())
-		let claude = try XCTUnwrap(model.entry.snapshot?.subscription.clients.first { $0.client == "claude" })
+		let claude = try presented(model, "claude", .systemLarge)
 		XCTAssertFalse(model.quotaNeedsAttribution(claude))
 	}
 
@@ -2225,11 +2236,12 @@ extension WidgetPresentationTests {
 			windows[2]["label"] = long
 			windows[0]["resets_at"] = NSNull()
 			windows[0]["resets_at_reason"] = "not_reported"
+			windows[1]["resets_at"] = "2026-08-13T09:59:00Z"
 			return windows
 		}
 		for language in ["en", "zh-Hans"] {
 			try withWidgetLanguage(language) {
-				let longest = WidgetCopy.text("Reset not reported")
+				let due = WidgetCopy.text("resetting now")
 				for dynamicType in [DynamicTypeSize.large, .accessibility3] {
 					for item in [
 						LayoutCase(family: .systemMedium, claude: 3), LayoutCase(family: .systemMedium, claude: 6, confirmed: false),
@@ -2254,7 +2266,12 @@ extension WidgetPresentationTests {
 								XCTAssertLessThanOrEqual(name.maxX, reset.minX - 2, "\(context) \(key): the name gives way to the countdown")
 								XCTAssertLessThanOrEqual(reset.maxX, percent.minX - 2, "\(context) \(key)")
 								if bar.minX > name.maxX { XCTAssertGreaterThanOrEqual(bar.width, 39, "\(context) \(key): the bar keeps its length") }
-								let countdown = key == "five_hour" ? longest : (windows.first { $0["key"] as? String == key }?["window_minutes"] as? Int == 300 ? "3h" : "6d5h")
+								let countdown = switch key {
+								case "five_hour": "—"
+								case "seven_day": due
+								default: windows.first { $0["key"] as? String == key }?["window_minutes"] as? Int == 300 ? "3h" : "6d5h"
+								}
+								if key == "five_hour" { XCTAssertLessThanOrEqual(reset.width, 18, "\(context): compact missing reset") }
 								let ideal = (countdown as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 8.5)]).width
 								XCTAssertGreaterThanOrEqual(reset.width, ideal - 1.5, "\(context) \(key): the countdown is whole")
 								XCTAssertGreaterThan(percent.width, 8, "\(context) \(key)")
@@ -2337,7 +2354,7 @@ extension WidgetPresentationTests {
 		let model = WidgetSurfaceModel(entry: entry, now: entry.date)
 		for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
 			XCTAssertEqual(model.quotaFooterObservedAt(family: family), "2026-08-13T09:40:00Z", familyName(family))
-			XCTAssertNil(model.quotaFooterReason(family: family))
+			XCTAssertNil(model.quotaFooterStatus(family: family))
 			let text = try ocrLines(entry: entry, family: family, recognitionLanguages: ["en-US"]).joined(separator: " ").lowercased()
 			XCTAssertTrue(text.contains("20 minutes ago"), "\(familyName(family)): \(text)")
 		}
@@ -2350,12 +2367,12 @@ extension WidgetPresentationTests {
 		let windows = claudeWindows(count: 3)
 		func model(_ snapshot: WidgetDesktopSnapshotV1, date: String = "2026-08-13T10:00:00Z") throws -> WidgetSurfaceModel {
 			let date = try XCTUnwrap(WidgetTimelinePolicy.date(date))
-			let entry = AgentDeckWidgetEntry(date: date, snapshot: snapshot, kind: .quota, client: .all, period: .today, isPlaceholder: false)
+			let entry = try quotaEntry(snapshot, client: .all).at(date)
 			return WidgetSurfaceModel(entry: entry, now: date)
 		}
 		func claudePlan(_ snapshot: WidgetDesktopSnapshotV1, _ family: WidgetFamily, date: String = "2026-08-13T10:00:00Z") throws -> String? {
 			let model = try model(snapshot, date: date)
-			guard let client = snapshot.subscription.clients.first(where: { $0.client == "claude" }) else { return nil }
+			guard let client = model.presentedQuotaClients(family: family).first(where: { $0.client == .claude }) else { return nil }
 			return model.quotaPlan(client, family: family)?.name
 		}
 		let confirmed = try claudeLocalSnapshot(windows: windows, confirmed: true, plan: "Max 5x")
@@ -2374,10 +2391,10 @@ extension WidgetPresentationTests {
 		XCTAssertEqual(try claudePlan(expiring, .systemLarge, date: "2026-08-13T10:00:59Z"), "Max 5x")
 		XCTAssertNil(try claudePlan(expiring, .systemLarge, date: "2026-08-13T10:01:00Z"))
 		// Codex: the quota side first; without one, the same identity rule.
-		let codexClient = try XCTUnwrap(confirmed.subscription.clients.first { $0.client == "codex" })
+		let codexClient = try presented(model(confirmed), "codex", .systemLarge)
 		XCTAssertEqual(try model(confirmed).quotaPlan(codexClient, family: .systemLarge)?.name, "Plus")
 		let conflicted = try claudeLocalSnapshot(windows: windows, confirmed: true, codexPlan: ["state": "conflict"])
-		XCTAssertNil(try model(conflicted).quotaPlan(XCTUnwrap(conflicted.subscription.clients.first { $0.client == "codex" }), family: .systemLarge))
+		XCTAssertNil(try model(conflicted).quotaPlan(presented(model(conflicted), "codex", .systemLarge), family: .systemLarge))
 
 		// Rendered: in the block header only, and it never moves a window, a
 		// figure, the login or the footer; a long plan gives way first.
@@ -2420,7 +2437,7 @@ extension WidgetPresentationTests {
 			XCTAssertEqual(WidgetTimelinePolicy.refreshDate(suggestedAt: bare.nextRefreshAt, now: now).timeIntervalSince(now), 180)
 			let provider = QuotaTimelineProvider(loader: .init(readSnapshot: { bare }), now: { now })
 			for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
-				let timeline = provider.timeline(client: .claude, family: family)
+				let timeline = provider.timeline(configuration: quotaIntent(.claude, .some(.none)), family: family)
 				let dates = timeline.entries.map { Int($0.date.timeIntervalSince(now)) }
 				XCTAssertEqual(dates, family == .systemLarge ? [0, seconds] : [0], "\(familyName(family)) \(seconds)")
 			}
@@ -2525,4 +2542,191 @@ private final class WidgetLanguageBundle: Bundle, @unchecked Sendable {
 	override func localizedString(forKey key: String, value: String?, table tableName: String?) -> String {
 		Self.target?.localizedString(forKey: key, value: value, table: tableName) ?? super.localizedString(forKey: key, value: value, table: tableName)
 	}
+}
+
+
+extension WidgetPresentationTests {
+	@MainActor
+	func testAntigravityNativeRowsKeepPriorityAttributionAndReadingOrderWhenCropped() throws {
+		let snapshot = try antigravityWidgetFixture { clients in
+			let index = try XCTUnwrap(clients.firstIndex { $0["client"] as? String == "antigravity" })
+			let original = try XCTUnwrap(clients[index]["windows"] as? [[String: Any]])
+			let template = try XCTUnwrap(original.first)
+			var windows = original + (0..<22).map { index in
+				var window = template
+				window["key"] = "agy-\(index)"
+				window["label"] = "Gemini fixture \(index)"
+				window["window_minutes"] = 10080
+				window["shared"] = index == 0 || index == 1
+				window["used_percent"] = index == 4 ? 99 : index + 4
+				window["observed_at"] = index == 5 ? "2026-08-13T09:05:00Z" : "2026-08-13T09:58:00Z"
+				return window
+			}
+			windows[0]["observed_at"] = "2026-08-13T09:00:00Z"
+			clients[index]["windows"] = windows
+			clients[index]["tightest_window_key"] = "agy-4"
+			clients[index]["attribution_confirmed"] = false
+			clients[index]["identity"] = [
+				"state": "identified", "freshness": "current", "current_until": "2026-08-13T10:05:00Z",
+				"email_masked": "a***y@example.test", "quota_association": "unconfirmed",
+			]
+		}
+		let now = try XCTUnwrap(WidgetTimelinePolicy.date("2026-08-13T10:00:00Z"))
+		let provider = QuotaTimelineProvider(loader: .init(readSnapshot: { snapshot }), now: { now })
+		let entry = provider.entry(configuration: quotaIntent(.antigravity, .claude))
+		let model = WidgetSurfaceModel(entry: entry, now: entry.date)
+
+		for language in ["en", "zh-Hans"] {
+			try withWidgetLanguage(language) {
+				for scheme in [ColorScheme.light, .dark] {
+					for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
+						let capture = QuotaGeometryCapture()
+						let size = WidgetLayoutContract.canvas(family)
+						let view = QuotaGeometryProbe(content: AgentDeckWidgetView(entry: entry, familyOverride: family)
+							.environment(\.colorScheme, scheme)
+							.frame(width: size.width, height: size.height), capture: capture)
+						_ = try renderedViewPNG(view, size: size)
+						let agy = try XCTUnwrap(capture.readingOrder.first)
+						XCTAssertEqual(agy.id, "antigravity")
+						XCTAssertEqual(agy.descriptor.label, "Antigravity")
+						XCTAssertTrue(agy.descriptor.value.contains(WidgetCopy.quotaAttribution(.antigravity)))
+						XCTAssertNotNil(capture.frames["percent.antigravity.agy-4"])
+						XCTAssertNil(capture.frames["percent.antigravity.fixture-unknown-percent"])
+						if family == .systemLarge {
+							XCTAssertEqual(capture.readingOrder.map(\.id), ["antigravity", "claude"])
+							let kept = capture.frames.keys.filter { $0.hasPrefix("row.antigravity.") && !$0.hasSuffix(".absolute") }
+							XCTAssertGreaterThan(kept.count, 3)
+							XCTAssertLessThan(kept.count, 24)
+							XCTAssertNotNil(capture.frames["omitted.antigravity"])
+							let parts = [
+								"Gemini fixture 4", "Gemini fixture 0", "Gemini fixture 1", WidgetCopy.moreQuotaWindows(24 - kept.count),
+								WidgetCopy.quotaAttribution(.antigravity), "example.test",
+							]
+							var cursor = agy.descriptor.value.startIndex
+							for part in parts {
+								let next = try XCTUnwrap(agy.descriptor.value.range(of: part, range: cursor..<agy.descriptor.value.endIndex))
+								cursor = next.upperBound
+							}
+							let first = try XCTUnwrap(capture.frames["slot.antigravity"])
+							let second = try XCTUnwrap(capture.frames["slot.claude"])
+							XCTAssertGreaterThan(first.height, second.height)
+							let agyBar = try XCTUnwrap(capture.frames["bar.antigravity.agy-4"])
+							let peerBar = try XCTUnwrap(capture.frames.first { $0.key.hasPrefix("bar.claude.") && !$0.key.hasSuffix(".absolute") }?.value)
+							XCTAssertEqual(agyBar.height, peerBar.height, accuracy: 0.5)
+							XCTAssertNotNil(capture.frames["login.antigravity"])
+						} else {
+							XCTAssertEqual(capture.readingOrder.map(\.id), ["antigravity"])
+							XCTAssertNil(capture.frames["login.antigravity"])
+							XCTAssertNil(capture.frames["omitted.antigravity"])
+							XCTAssertFalse(agy.descriptor.value.contains("example.test"))
+						}
+					}
+				}
+			}
+		}
+		XCTAssertEqual(model.quotaFooterObservedAt(family: .systemLarge, shown: ["antigravity": ["agy-4"]]), "2026-08-13T09:58:00Z")
+		XCTAssertEqual(model.quotaFooterObservedAt(family: .systemLarge), "2026-08-13T09:00:00Z")
+	}
+
+	func testAntigravityPriorityAndUnknownPercentStayStableAtEveryCapacity() throws {
+		let snapshot = try antigravityWidgetFixture { clients in
+			let index = try XCTUnwrap(clients.firstIndex { $0["client"] as? String == "antigravity" })
+			let original = try XCTUnwrap(clients[index]["windows"] as? [[String: Any]])
+			let template = try XCTUnwrap(original.first)
+			let input: [(String, Bool, Double?)] = [
+				("unknown", false, nil), ("tie-first", false, 91), ("shared-a", true, nil),
+				("shared-b", true, 34), ("tie-second", false, 91), ("zero", false, 0),
+			]
+			clients[index]["windows"] = input.map { key, shared, value in
+				var window = template
+				window["key"] = key
+				window["shared"] = shared
+				window["used_percent"] = value.map { $0 as Any } ?? NSNull()
+				return window
+			}
+			clients[index]["tightest_window_key"] = "tie-second"
+		}
+		let windows = try XCTUnwrap(snapshot.subscription.clients.first { $0.client == "antigravity" }).windows
+		XCTAssertEqual(QuotaWidgetFit.visible(windows, client: "antigravity", rows: 6).map(\.key), windows.map(\.key))
+		let ranked = ["tie-first", "shared-a", "shared-b", "tie-second", "zero", "unknown"]
+		for count in 0..<windows.count {
+			XCTAssertEqual(QuotaWidgetFit.visible(windows, client: "antigravity", rows: count).map(\.key), Array(ranked.prefix(count)))
+		}
+		XCTAssertEqual(QuotaWidgetFit.primary(windows.filter { $0.usedPercent == nil })?.key, "unknown")
+		XCTAssertEqual(quotaPercentText(nil), "—")
+		XCTAssertEqual(quotaPercentText(0), "0%")
+		XCTAssertEqual(QuotaTone(usedPercent: nil), .neutral)
+	}
+
+	func testAntigravityUsageUsesTheSelectedScopeAndKeepsLegacyAndEmptyDistinct() throws {
+		let legacy = try snapshotWithoutClient(widgetFixture("snapshot-complete"), client: "antigravity")
+		let original = try widgetFixture("snapshot-complete")
+		var root = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? Object)
+		var usage = try XCTUnwrap(root["usage"] as? Object)
+		var presentation = try XCTUnwrap(usage["presentation"] as? Object)
+		var scopes = try XCTUnwrap(presentation["scopes"] as? [Object])
+		let codex = try XCTUnwrap(scopes.first { $0["client"] as? String == "codex" })
+		var agy = codex
+		agy["client"] = "antigravity"
+		var periods = try XCTUnwrap(agy["periods"] as? Object)
+		var items = try XCTUnwrap(periods["items"] as? [Object])
+		for index in items.indices {
+			var totals = try XCTUnwrap(items[index]["totals"] as? Object)
+			totals["provider_cost"] = NSNull()
+			totals["known_provider_cost"] = index == 0 ? "0" : "0.75"
+			totals["pricing_complete"] = false
+			totals["cache_write_tokens"] = 0
+			items[index]["totals"] = totals
+			var models = try XCTUnwrap(items[index]["models"] as? [Object])
+			models[0]["model"] = "gemini-synthetic"
+			models[0]["client"] = "antigravity"
+			items[index]["models"] = models
+		}
+		periods["items"] = items
+		agy["periods"] = periods
+		scopes.removeAll { $0["client"] as? String == "antigravity" }
+		scopes.append(agy)
+		presentation["scopes"] = scopes
+		usage["presentation"] = presentation
+		root["usage"] = usage
+		let snapshot = try JSONDecoder().decode(WidgetDesktopSnapshotV1.self, from: JSONSerialization.data(withJSONObject: root))
+		let now = try XCTUnwrap(WidgetTimelinePolicy.date(snapshot.generatedAt))
+		let english = try XCTUnwrap(Bundle(path: XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: "en", ofType: "lproj"))))
+		for kind in [AgentDeckWidgetKind.magnitude, .composition, .trust, .rhythm] {
+			func model(_ snapshot: WidgetDesktopSnapshotV1, _ client: WidgetClient) -> WidgetSurfaceModel {
+				let entry = AgentDeckWidgetEntry(date: now, outcome: .loaded(snapshot), kind: kind, client: client, period: .sevenDays)
+				return WidgetSurfaceModel(entry: entry, now: now)
+			}
+			let current = model(snapshot, .antigravity)
+			XCTAssertEqual(current.surface, .data)
+			XCTAssertEqual(current.scope?.client, "antigravity")
+			XCTAssertEqual(model(legacy, .antigravity).surface, .unavailable)
+			XCTAssertEqual(model(legacy, .all).surface, .data)
+			XCTAssertEqual(model(original, .antigravity).surface, .data, "the published empty scope remains locally readable")
+			let header = WidgetHeaderPresentation(entry: current.entry, family: .systemLarge, bundle: english)
+			let scope = switch kind {
+			case .trust: "Today"
+			case .rhythm: "30 days"
+			default: "Antigravity · 7 days"
+			}
+			XCTAssertEqual(header.scope, scope)
+			if kind == .trust || kind == .rhythm { XCTAssertEqual(header.clientSubtitle, "Antigravity") }
+			if kind == .composition {
+				XCTAssertEqual(current.period?.models.first.map { current.modelDisplay($0).text }, "gemini-synthetic")
+				XCTAssertEqual(TokenComponent.items(for: current)?.first { $0.id == "cache-write" }?.value, 0)
+			}
+			if kind == .trust { XCTAssertTrue(current.trustProviders.isEmpty) }
+			if kind == .rhythm { XCTAssertEqual(current.scope?.rhythm.activeDays, model(snapshot, .codex).scope?.rhythm.activeDays) }
+			if kind == .magnitude {
+				for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
+					let items = current.trendItems(family: family)
+					XCTAssertEqual(items.count, min(WidgetLayoutContract.bucketCount(family), current.scope?.daily.items.count ?? 0))
+				}
+			}
+		}
+		XCTAssertEqual(WidgetFormat.cost(nil, known: "0.00", incomplete: true), "—")
+		XCTAssertEqual(WidgetFormat.cost(nil, known: "0.75", incomplete: true), "≈$0.75")
+		XCTAssertEqual(WidgetFormat.cost("0", known: "0", incomplete: false), "$0.00")
+	}
+
 }

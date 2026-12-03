@@ -61,6 +61,8 @@ enum WidgetQualifier: String, CaseIterable, Equatable, Sendable {
 	case partial
 	case aging
 	case old
+	case stale
+	case incompleteCost
 	case empty
 
 	var titleKey: String {
@@ -68,6 +70,8 @@ enum WidgetQualifier: String, CaseIterable, Equatable, Sendable {
 		case .partial: "Some data unavailable"
 		case .aging: "Updated over 15 minutes ago"
 		case .old: "Updated over 6 hours ago"
+		case .stale: "Stale"
+		case .incompleteCost: "Cost incomplete"
 		case .empty: "No activity"
 		}
 	}
@@ -79,12 +83,12 @@ struct WidgetFooterPresentation: Equatable {
 	let isOld: Bool
 
 	init(qualifiers: [WidgetQualifier], relativeTime: String?, unavailableText: String? = nil, bundle: Bundle? = nil) {
-		isOld = qualifiers.contains(.old)
+		isOld = qualifiers.contains(.old) || qualifiers.contains(.stale)
 		if let unavailableText {
 			updateText = unavailableText
 		} else if let relativeTime {
 			updateText = WidgetCopy.format(
-				isOld ? "Last updated %@" : "Updated %@",
+				qualifiers.contains(.old) ? "Last updated %@" : "Updated %@",
 				value: relativeTime,
 				bundle: bundle
 			)
@@ -98,12 +102,102 @@ struct WidgetFooterPresentation: Equatable {
 	}
 }
 
+struct QuotaWidgetSelection: Equatable {
+	let primary: QuotaWidgetClient
+	let secondary: QuotaWidgetSecondaryClient
+
+	init(primary: QuotaWidgetClient? = nil, secondary: QuotaWidgetSecondaryClient? = nil) {
+		self.primary = primary ?? .codex
+		self.secondary = secondary ?? .claude
+	}
+
+	/// A nil client here is an unknown configuration, in its original slot.
+	func clients(family: WidgetFamily) -> [WidgetClient?] {
+		let first = primary.widgetClient
+		guard family == .systemLarge, secondary != .none else { return [first] }
+		let second = WidgetClient(rawValue: secondary.rawValue)
+		return second != nil && first == second ? [first] : [first, second]
+	}
+}
+
+struct PresentedQuotaClient: Identifiable {
+	let id: String
+	let client: WidgetClient?
+	let access: AppGroupQuotaAccess
+
+	var record: AppGroupQuotaClient? {
+		guard case let .record(record) = access else { return nil }
+		return record
+	}
+
+	var windows: [AppGroupQuotaWindow] { record?.readableWindows ?? [] }
+
+	var status: WidgetQuotaStatus? {
+		switch access {
+		case .unavailable: .unavailable
+		case .notRead: .notRead
+		case .notSelected: .notSelected
+		case let .record(record):
+			if let context = record.quotaContext.value { .discarded(context.reason) }
+			else { windows.isEmpty ? .missing(quotaClientReason(record)) : nil }
+		}
+	}
+}
+
+enum WidgetQuotaStatus: Equatable {
+	case unavailable
+	case notRead
+	case notSelected
+	case missing(DesktopQuotaReasonV1)
+	case discarded(DesktopQuotaContextV1.Reason)
+
+	var titleKey: String {
+		switch self {
+		case .unavailable: "Unavailable"
+		case .notRead: "Not read"
+		case .notSelected: "Not selected in Settings"
+		case let .missing(reason): quotaReasonTextKey(reason)
+		case .discarded: "Discarded"
+		}
+	}
+
+	var detailKey: String? {
+		guard case let .discarded(reason) = self else { return nil }
+		return switch reason {
+		case .contextChanged: "Sign-in changed"
+		case .identityKeyReset: "Prior quota unlinked"
+		case .signedOut: "Not signed in to a subscription"
+		case .nonSubscription: "Not a subscription sign-in"
+		case .unrecognized: "Data unavailable"
+		}
+	}
+}
+
+func quotaClientReason(_ client: AppGroupQuotaClient) -> DesktopQuotaReasonV1 {
+	if !client.applicable { return client.applicableReason ?? .notOfficial }
+	if let failure = client.failure { return failure }
+	return client.observedAt != nil ? .notReported : .neverProbed
+}
+
+func quotaReasonTextKey(_ reason: DesktopQuotaReasonV1) -> String {
+	switch reason {
+	case .probeDisabled: "Not read"
+	case .notOfficial: "Not applicable"
+	case .neverProbed: "Quota not observed yet"
+	case .signedOut: "Not signed in to a subscription"
+	case .nonSubscription: "Not a subscription sign-in"
+	case .routeConflict, .routeUnknown: "Personal subscription quota is unavailable for this route"
+	default: "Unavailable"
+	}
+}
+
 struct AgentDeckWidgetEntry: TimelineEntry {
 	let date: Date
 	let outcome: WidgetLoadOutcome
 	let kind: AgentDeckWidgetKind
 	let client: WidgetClient
 	let period: WidgetPeriod
+	let quotaSelection: QuotaWidgetSelection
 
 	var snapshot: WidgetDesktopSnapshotV1? {
 		guard case let .loaded(snapshot) = outcome else { return nil }
@@ -112,12 +206,22 @@ struct AgentDeckWidgetEntry: TimelineEntry {
 
 	var isPlaceholder: Bool { outcome == .placeholder }
 
-	init(date: Date, outcome: WidgetLoadOutcome, kind: AgentDeckWidgetKind, client: WidgetClient, period: WidgetPeriod) {
+	init(
+		date: Date, outcome: WidgetLoadOutcome, kind: AgentDeckWidgetKind, client: WidgetClient, period: WidgetPeriod,
+		quotaSelection: QuotaWidgetSelection? = nil
+	) {
 		self.date = date
 		self.outcome = outcome
 		self.kind = kind
 		self.client = client
 		self.period = period
+		self.quotaSelection = quotaSelection ?? QuotaWidgetSelection(
+			primary: client == .all ? nil : QuotaWidgetClient(rawValue: client.rawValue)
+		)
+	}
+
+	func at(_ date: Date) -> Self {
+		Self(date: date, outcome: outcome, kind: kind, client: client, period: period, quotaSelection: quotaSelection)
 	}
 
 	init(
@@ -126,14 +230,16 @@ struct AgentDeckWidgetEntry: TimelineEntry {
 		kind: AgentDeckWidgetKind,
 		client: WidgetClient,
 		period: WidgetPeriod,
-		isPlaceholder: Bool
+		isPlaceholder: Bool,
+		quotaSelection: QuotaWidgetSelection? = nil
 	) {
 		self.init(
 			date: date,
 			outcome: isPlaceholder ? .placeholder : snapshot.map(WidgetLoadOutcome.loaded) ?? .failed(.unreadable(category: .decode)),
 			kind: kind,
 			client: client,
-			period: period
+			period: period,
+			quotaSelection: quotaSelection
 		)
 	}
 }
@@ -160,7 +266,7 @@ struct WidgetSurfaceModel {
 		}
 		guard let snapshot = entry.snapshot else { return .unavailable }
 		if entry.kind == .quota { return snapshot.subscription.available ? .data : .unavailable }
-		guard snapshot.usage.presentation.available, scope != nil else { return .unavailable }
+		guard snapshot.usage.available, snapshot.usage.presentation.available, scope != nil else { return .unavailable }
 		return .data
 	}
 
@@ -175,7 +281,8 @@ struct WidgetSurfaceModel {
 
 	var period: DesktopUsagePeriodV1? {
 		let requested = entry.kind == .trust ? WidgetPeriod.today : entry.kind == .rhythm ? .thirtyDays : entry.period
-		return scope?.periods.items.first { $0.period == requested.rawValue }
+		guard let scope, scope.periods.available else { return nil }
+		return scope.periods.items.first { $0.period == requested.rawValue }
 	}
 
 	func modelDisplay(_ item: DesktopPresentationModelV1) -> DesktopPresentationModelDisplay {
@@ -213,27 +320,13 @@ struct WidgetSurfaceModel {
 	func qualifiers(family: WidgetFamily) -> [WidgetQualifier] {
 		guard surface == .data, let snapshot = entry.snapshot else { return [] }
 		var result = [WidgetQualifier]()
-		// Codex PR #5 sixth review, P1: a shown client's latest probe can fail
-		// while its prior windows are retained and displayed (C9); quotaFooterReason
-		// alone stays silent whenever there is still a freshness instant to show,
-		// so the failure needs its own visible qualifier rather than being
-		// suppressed by the retained figures. .partial's existing "Some data
-		// unavailable" wording already fits this: the *current* reading, not the
-		// displayed figures themselves, is what is missing.
-		let quotaHasFailure = entry.kind == .quota && presentedQuotaClients(family: family).contains { $0.failure != nil }
-		if snapshot.partial || quotaHasFailure {
+		let quota = entry.kind == .quota ? presentedQuotaClients(family: family) : []
+		if snapshot.partial || quota.contains(where: { !$0.windows.isEmpty && $0.record?.failure != nil }) {
 			result.append(.partial)
 		}
 		if entry.kind == .quota {
-			// Codex PR #5 eleventh review, P2: quota clients already carry a
-			// window-aware `stale` flag (a five-hour window at the default
-			// interval is stale after 30 minutes, per architecture.md C9),
-			// distinct from the generic snapshot-wide six-hour/fifteen-minute
-			// cutoffs below. Deriving quota's freshness qualifier from that
-			// generic ladder instead disagreed with the same client's own
-			// `stale` reading on the CLI and menu bar.
-			if presentedQuotaClients(family: family).contains(where: \.stale) {
-				result.append(.old)
+			if quota.contains(where: { !$0.windows.isEmpty && $0.record?.stale == true }) {
+				result.append(.stale)
 			}
 		} else if let generated = WidgetTimelinePolicy.date(snapshot.generatedAt) {
 			let age = now.timeIntervalSince(generated)
@@ -243,78 +336,52 @@ struct WidgetSurfaceModel {
 				result.append(.aging)
 			}
 		}
-		if isEmpty(family: family), entry.kind != .quota || quotaContextFooter(family: family) == nil {
+		if entry.kind == .magnitude, period?.totals.pricingComplete == false { result.append(.incompleteCost) }
+		if entry.kind != .quota, isEmpty(family: family) {
 			result.append(.empty)
 		}
 		return result
 	}
 
-	// Codex PR #5 eighth review, P2: the quota branch must derive emptiness
-	// from the clients actually presented for family, not from
-	// quotaClients, which stays narrowed to the configured single client
-	// even on the large family, where presentedQuotaClients shows both. A
-	// configured client with no windows alongside a client that does have
-	// them was rendering real figures while also appending the "No
-	// activity" qualifier for the other, unpresented client's emptiness.
 	func isEmpty(family: WidgetFamily) -> Bool {
+		if entry.kind == .quota { return presentedQuotaClients(family: family).allSatisfy(\.windows.isEmpty) }
 		guard let scope else { return false }
 		switch entry.kind {
 		case .magnitude:
-			guard let period else { return true }
+			guard let period else { return false }
 			return period.totals.tokens == 0 && period.totals.sessions == 0
 		case .composition:
-			guard let period else { return true }
+			guard let period else { return false }
 			return period.models.isEmpty || period.models.allSatisfy { $0.value.tokens == 0 }
 		case .trust:
-			let current = scope.quality.items.filter { $0.period == WidgetPeriod.today.rawValue }
-			return current.isEmpty || current.flatMap(\.tiers).allSatisfy { $0.value.tokens == 0 }
+			let current = scope.quality.items.filter { $0.period == WidgetPeriod.today.rawValue && $0.provider == nil }
+			return scope.quality.available && (current.isEmpty || current.flatMap(\.tiers).allSatisfy { $0.value.tokens == 0 })
 		case .rhythm:
-			return !scope.rhythm.available || scope.rhythm.activeDays == 0 || scope.rhythm.intensities.allSatisfy { $0 == 0 }
+			return scope.rhythm.available && (scope.rhythm.activeDays == 0 || scope.rhythm.intensities.allSatisfy { $0 == 0 })
 		case .quota:
-			return presentedQuotaClients(family: family).allSatisfy { $0.windows.isEmpty }
+			return false
 		}
 	}
 
-	var quotaClients: [AppGroupQuotaClient] {
-		guard let subscription = entry.snapshot?.subscription else { return [] }
-		if entry.client == .all { return subscription.clients }
-		return subscription.clients.filter { $0.client == entry.client.rawValue }
+	func presentedQuotaClients(family: WidgetFamily) -> [PresentedQuotaClient] {
+		entry.quotaSelection.clients(family: family).enumerated().map { index, client in
+			let access = client.flatMap { entry.snapshot?.subscription.quotaAccess(for: $0.rawValue) } ?? .unavailable
+			return PresentedQuotaClient(id: client?.rawValue ?? "unavailable.\(index)", client: client, access: access)
+		}
 	}
 
-	func presentedQuotaClients(family: WidgetFamily) -> [AppGroupQuotaClient] {
-		guard let all = entry.snapshot?.subscription.clients else { return [] }
-		if family == .systemLarge {
-			// The wire reports one explicit state per client. A client with no
-			// windows is still meaningful (not official, never probed, parse
-			// failed, reading off, and so on), so preserve it for the large
-			// widget's per-client reason instead of silently dropping the card.
-			if all.contains(where: { $0.quotaContext.value != nil }) {
-				return all.filter { $0.quotaContext.value == nil && !$0.windows.isEmpty }
-			}
-			return Array(all.prefix(2))
-		}
-		return quotaClients.prefix(1).filter { $0.quotaContext.value == nil }
-	}
-
-	func quotaContextFooter(family: WidgetFamily) -> String? {
-		guard presentedQuotaClients(family: family).isEmpty else { return nil }
-		let candidates = family == .systemLarge ? entry.snapshot?.subscription.clients ?? [] : Array(quotaClients.prefix(1))
-		let reasons = candidates.compactMap { $0.quotaContext.value?.reason }
-		switch reasons.first(where: { $0 != .unrecognized }) ?? reasons.first {
-		case .contextChanged, .signedOut, .nonSubscription: return "Sign-in changed"
-		case .identityKeyReset: return "Prior quota unlinked"
-		case .unrecognized: return "Data unavailable"
-		case nil: return nil
-		}
+	func quotaFooterStatus(family: WidgetFamily) -> WidgetQuotaStatus? {
+		let slots = presentedQuotaClients(family: family)
+		guard slots.allSatisfy(\.windows.isEmpty) else { return nil }
+		return slots.compactMap(\.status).first
 	}
 
 	/// The plan a large block names beside its client, by the menu bar's rule:
 	/// the quota side's plan, else the confirmed, current sign-in's one value
 	/// while there is quota for it to be confirmed against.
 	/// The sign-in's stops being true at `expires`.
-	func quotaPlan(_ client: AppGroupQuotaClient, family: WidgetFamily) -> (name: String, expires: Date?)? {
-		guard family == .systemLarge, entry.snapshot?.subscription.reading == true, client.applicable,
-			client.failure != .probeDisabled, client.quotaContext.value == nil else { return nil }
+	func quotaPlan(_ slot: PresentedQuotaClient, family: WidgetFamily) -> (name: String, expires: Date?)? {
+		guard family == .systemLarge, !slot.windows.isEmpty, let client = slot.record else { return nil }
 		switch client.planDisplay {
 		case .absent:
 			if let plan = client.plan { return (plan, nil) }
@@ -335,95 +402,49 @@ struct WidgetSurfaceModel {
 		let associationUnconfirmed: Bool
 	}
 
-	func quotaLogin(_ client: AppGroupQuotaClient, family: WidgetFamily) -> Login? {
-		guard family == .systemLarge, surface == .data, entry.snapshot?.subscription.reading == true,
-			client.applicable, client.failure != .probeDisabled, client.quotaContext.value == nil, !client.windows.isEmpty,
-			let id = client.identity.value, id.state == .identified, id.freshness == .current,
-			let email = id.emailMasked.value, let raw = id.currentUntil.value,
-			let expires = AppGroupQuotaClient.timestamp(raw), entry.date < expires
+	func quotaLogin(_ slot: PresentedQuotaClient, family: WidgetFamily) -> Login? {
+		guard family == .systemLarge, let client = slot.record,
+			let expires = client.shownLoginDeadline, entry.date < expires,
+			let id = client.identity.value, let email = id.emailMasked.value
 		else { return nil }
+		let unconfirmed = switch slot.client {
+		case .antigravity: id.quotaAssociation.value != .confirmed || !client.attributionConfirmed
+		case .codex: id.quotaAssociation.value != .confirmed
+		default: id.quotaAssociation.value == .unconfirmed
+		}
 		return Login(email: email, expires: expires,
-			associationUnconfirmed: (client.client == "codex" || id.quotaAssociation.value != nil)
-				&& id.quotaAssociation.value != .confirmed)
+			associationUnconfirmed: client.quotaContext.value != nil || unconfirmed)
 	}
 
-	/// The header's scope label for a quota widget. Small and medium narrow
-	/// an `.all`-configured widget down to one client (presentedQuotaClients'
-	/// own selection), so the header must name that client rather than
-	/// keep claiming "All clients" while showing only one of them. Large
-	/// labels the clients actually present in the snapshot, independently of intent.
-	func quotaScopeClient(family: WidgetFamily) -> WidgetClient {
-		if family == .systemLarge {
-			let shown = presentedQuotaClients(family: family)
-			if shown.count == 1, let client = shown.first,
-				let resolved = WidgetClient(rawValue: client.client) {
-				return resolved
-			}
-			return .all
-		}
-		guard entry.client == .all,
-			let shown = presentedQuotaClients(family: family).first ?? quotaClients.first,
-			let resolved = WidgetClient(rawValue: shown.client)
-		else {
-			return entry.client
-		}
-		return resolved
-	}
-
-	/// The oldest observation among the windows actually displayed -- not
-	/// the client-level observed_at, which BuildSubscription derives from
-	/// the newest window or envelope and can therefore be fresher than a
-	/// displayed window after a partial update leaves the client's windows
-	/// at different ages. `shown` names, per client, the windows the view drew;
-	/// without it every window the family may show counts. A window from a
-	/// snapshot without per-window times has its client's time.
+	/// Each displayed window's own observation, with the older wire's
+	/// client-level timestamp as fallback.
 	func quotaFooterObservedAt(family: WidgetFamily, shown: [String: [String]]? = nil) -> String? {
 		presentedQuotaClients(family: family)
-			.flatMap { client in
-				quotaWindows(for: client, family: family)
-					.filter { shown == nil || shown?[client.client]?.contains($0.key) == true }
-					.compactMap { $0.observedAt ?? client.observedAt }
+			.flatMap { slot in
+				quotaWindows(for: slot, family: family)
+					.filter { shown == nil || shown?[slot.id]?.contains($0.key) == true }
+					.compactMap { $0.observedAt ?? slot.record?.observedAt }
 			}
 			.compactMap { value in WidgetTimelinePolicy.date(value).map { (value, $0) } }
 			.min { $0.1 < $1.1 }?.0
 	}
 
-	func quotaFooterReason(family: WidgetFamily) -> DesktopQuotaReasonV1? {
-		let shown = presentedQuotaClients(family: family)
-		guard quotaFooterObservedAt(family: family) == nil else { return nil }
-		return shown.compactMap { !$0.applicable ? ($0.applicableReason ?? .notOfficial) : $0.failure }.first ?? .neverProbed
-	}
-
-	func quotaWindows(for client: AppGroupQuotaClient, family: WidgetFamily) -> [AppGroupQuotaWindow] {
-		if family == .systemSmall {
-			// The wire resolves the tightest window once, from vendor order
-			// (C11); recomputing a tie-break here by key could disagree with
-			// that producer-selected choice whenever two windows share the
-			// highest percentage and their key order differs from vendor
-			// order. Honor tightestWindowKey when it names one of this
-			// client's windows; fall back to the local tie-break only when
-			// it does not (defensive, not expected in practice).
-			if let key = client.tightestWindowKey, let tightest = client.windows.first(where: { $0.key == key }) {
-				return [tightest]
-			}
-			return Array(client.windows.sorted { lhs, rhs in
-				lhs.usedPercent == rhs.usedPercent ? lhs.key < rhs.key : (lhs.usedPercent ?? -1) > (rhs.usedPercent ?? -1)
-			}.prefix(1))
+	func quotaWindows(for slot: PresentedQuotaClient, family: WidgetFamily) -> [AppGroupQuotaWindow] {
+		guard family == .systemSmall else { return slot.windows }
+		if slot.client != .antigravity, let key = slot.record?.tightestWindowKey,
+			let selected = slot.windows.first(where: { $0.key == key }) {
+			return [selected]
 		}
-		// Codex PR #5 eleventh/twelfth review, P2: the Codex adapter
-		// deliberately supports an arbitrary window count, and the large
-		// widget's own contract calls for every window from each client -- a
-		// fixed row cap here silently dropped a bucket beyond it, which can
-		// be the one that actually limits the user. Render every reported
-		// window on both medium and large instead of truncating either.
-		return client.windows
+		return QuotaWidgetFit.primary(slot.windows).map { [$0] } ?? []
 	}
 
-	/// The title-line `Account attribution unconfirmed` notice: Claude only,
-	/// and only while the client-level attribution is unconfirmed (A13; the
-	/// menu bar applies the same condition).
-	func quotaNeedsAttribution(_ client: AppGroupQuotaClient) -> Bool {
-		client.client == "claude" && !client.attributionConfirmed && client.failure != .probeDisabled
+	func quotaNeedsAttribution(_ slot: PresentedQuotaClient) -> Bool {
+		guard slot.client == .claude || slot.client == .antigravity else { return false }
+		return !slot.windows.isEmpty && slot.record?.attributionConfirmed == false
+	}
+
+	func trendItems(family: WidgetFamily) -> [DesktopUsageDailyItemV1] {
+		Array((scope?.daily.items ?? []).suffix(WidgetLayoutContract.bucketCount(family)))
 	}
 
 	var chartValues: [Double] {
@@ -431,7 +452,8 @@ struct WidgetSurfaceModel {
 		if entry.kind == .rhythm {
 			return scope.rhythm.intensities.map(Double.init)
 		}
-		return scope.daily.items.map { WidgetFormat.chartValue($0.value) }
+		let items = scope.daily.items
+		return WidgetFormat.trendValues(items, tokens: WidgetFormat.trendUsesTokens(items))
 	}
 
 }
@@ -445,6 +467,7 @@ struct QuotaBlockContent: Equatable {
 	var title = false
 	/// One line in place of the rows when the client has no window.
 	var reason = false
+	var detail = false
 	/// The attribution line below the rows (medium; large has it in the title).
 	var notice = false
 	var login = false
@@ -618,7 +641,7 @@ enum QuotaWidgetFit {
 			let row = QuotaBlockMetrics.line(percentFont(scale)) + (singleLine ? 0 : inner(scale) + bar(scale))
 			let note = QuotaBlockMetrics.line(noteFont(scale))
 			return (content.title ? QuotaBlockMetrics.line(titleFont(scale)) : 0) + CGFloat(rows) * row
-				+ (content.reason ? note : 0) + (content.notice ? note : 0) + (content.login ? note + QuotaBlockMetrics.loginRule : 0)
+				+ (content.reason ? note : 0) + (content.detail ? note : 0) + (content.notice ? note : 0) + (content.login ? note + QuotaBlockMetrics.loginRule : 0)
 		}
 
 		private func group(_ scale: CGFloat) -> CGFloat { elements(scale) + gaps * gap(scale) }
@@ -683,17 +706,25 @@ enum QuotaWidgetFit {
 		return texts.map { ceil(($0 as NSString).size(withAttributes: [.font: face]).width) + 1 }.max() ?? 0
 	}
 
-	/// Vendor order while everything is shown; otherwise the shared windows
-	/// first, then the others by used percent.
+	static func primary(_ windows: [AppGroupQuotaWindow]) -> AppGroupQuotaWindow? {
+		// max(by:) keeps the first element when the percentages tie.
+		windows.max { ($0.usedPercent ?? -1) < ($1.usedPercent ?? -1) }
+	}
+
+	/// Complete sets retain the vendor order. Antigravity keeps its primary
+	/// window through cropping, then shares the other clients' stable priorities.
 	static func visible(_ windows: [AppGroupQuotaWindow], client: String, rows: Int) -> [AppGroupQuotaWindow] {
 		guard windows.count > rows else { return windows }
-		let others = windows.filter { !$0.isShared(for: client) }.enumerated()
-			.sorted {
-				let lhs = $0.element.usedPercent ?? -1, rhs = $1.element.usedPercent ?? -1
-				return lhs == rhs ? $0.offset < $1.offset : lhs > rhs
-			}
-			.map(\.element)
-		return Array((windows.filter { $0.isShared(for: client) } + others).prefix(rows))
+		guard rows > 0 else { return [] }
+		let first = client == "antigravity" ? primary(windows) : nil
+		let rest = windows.filter { $0.key != first?.key }
+		let shared = rest.filter { $0.isShared(for: client) }
+		let others = rest.enumerated().filter { !$0.element.isShared(for: client) }.sorted {
+			let left = $0.element.usedPercent ?? -1
+			let right = $1.element.usedPercent ?? -1
+			return left == right ? $0.offset < $1.offset : left > right
+		}.map(\.element)
+		return Array(((first.map { [$0] } ?? []) + shared + others).prefix(rows))
 	}
 }
 
@@ -732,7 +763,7 @@ enum WidgetLayoutContract {
 		case (.rhythm, .systemLarge): ["legend", "hour-axis", "hour-grid", "daily-grid", "day-statistics"]
 		case (.rhythm, _): ["eyebrow", "active-days", "busiest"]
 		case (.quota, .systemMedium): ["client", "windows", "attribution"]
-		case (.quota, .systemLarge): ["codex", "claude", "windows", "attribution"]
+		case (.quota, .systemLarge): ["clients", "windows", "attribution", "login"]
 		case (.quota, _): ["client", "tightest-window", "attribution"]
 		}
 	}
@@ -761,7 +792,8 @@ enum WidgetFormat {
 	}
 
 	static func cost(_ current: String?, known: String, incomplete: Bool) -> String {
-		let value = decimal(current ?? known)
+		guard let value = Double(current ?? known), value.isFinite,
+			!incomplete || value > 0 else { return "—" }
 		let prefix = incomplete ? "≈" : ""
 		if value >= 1_000 {
 			return String(format: "%@$%.1fk", prefix, value / 1_000)
@@ -804,8 +836,12 @@ enum WidgetFormat {
 		return String(format: "%.2f", Double(value) * 100 / Double(total))
 	}
 
-	static func chartValue(_ value: DesktopPresentationValueV1) -> Double {
-		value.costIncomplete ? Double(value.tokens) : decimal(value.providerCost)
+	static func trendUsesTokens(_ items: [DesktopUsageDailyItemV1]) -> Bool {
+		items.contains(where: \.value.costIncomplete)
+	}
+
+	static func trendValues(_ items: [DesktopUsageDailyItemV1], tokens: Bool) -> [Double] {
+		items.map { tokens ? Double($0.value.tokens) : decimal($0.value.providerCost) }
 	}
 
 	static func date(_ value: String) -> String {
@@ -852,15 +888,12 @@ struct WidgetTrustTier: Identifiable, Equatable, Sendable {
 	let share: String?
 	let costIncomplete: Bool
 
-	init(tier: DesktopUsageQualityTierV1) {
+	init(tier: DesktopUsageQualityTierV1, showsUnpricedTokens: Bool = true) {
 		quality = tier.quality
 		share = tier.share
 		costIncomplete = tier.value.costIncomplete
-		// An incomplete cost is unknown, not zero, so the projected token amount
-		// is the only figure this tier can honestly state.
-		amount = tier.value.costIncomplete
-			? .tokens(WidgetFormat.tokens(tier.value.tokens))
-			: .cost(WidgetFormat.cost(tier.value.providerCost, known: tier.value.providerCost, incomplete: false))
+		let cost = WidgetFormat.cost(tier.value.providerCost, known: tier.value.providerCost, incomplete: costIncomplete)
+		amount = cost == "—" && showsUnpricedTokens ? .tokens(WidgetFormat.tokens(tier.value.tokens)) : .cost(cost)
 	}
 }
 
@@ -884,10 +917,11 @@ struct WidgetTrustPricing: Equatable, Sendable {
 
 extension WidgetSurfaceModel {
 	var trustTiers: [WidgetTrustTier] {
-		let aggregate = scope?.quality.items.first {
+		guard let scope, scope.quality.available else { return [] }
+		let aggregate = scope.quality.items.first {
 			$0.period == WidgetPeriod.today.rawValue && $0.provider == nil
 		}
-		return (aggregate?.tiers ?? []).map(WidgetTrustTier.init(tier:))
+		return (aggregate?.tiers ?? []).map { WidgetTrustTier(tier: $0, showsUnpricedTokens: entry.client != .antigravity) }
 	}
 
 	var trustHeadline: WidgetTrustTier? {
@@ -895,12 +929,13 @@ extension WidgetSurfaceModel {
 	}
 
 	var trustProviders: [WidgetTrustProviderRow] {
+		guard entry.client != .antigravity else { return [] }
 		let items = scope?.quality.items.filter {
 			$0.period == WidgetPeriod.today.rawValue && $0.provider != nil
 		} ?? []
 		return items.compactMap { item in
 			guard let provider = item.provider else { return nil }
-			let tiers = item.tiers.map(WidgetTrustTier.init(tier:))
+			let tiers = item.tiers.map { WidgetTrustTier(tier: $0) }
 			guard let tier = tiers.first(where: { $0.quality == "determinable" }) ?? tiers.first else {
 				return nil
 			}
@@ -909,7 +944,8 @@ extension WidgetSurfaceModel {
 	}
 
 	var trustPricing: WidgetTrustPricing? {
-		scope?.pricing.items
+		guard let scope, scope.pricing.available else { return nil }
+		return scope.pricing.items
 			.first { $0.period == WidgetPeriod.today.rawValue }
 			.map(WidgetTrustPricing.init(item:))
 	}

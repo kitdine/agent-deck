@@ -62,7 +62,7 @@ private struct QuotaWidget: Widget {
 			AgentDeckWidgetView(entry: entry)
 		}
 		.configurationDisplayName("Quota")
-		.description("See subscription quota windows for Codex or Claude.")
+		.description("See subscription quota windows for Codex, Claude, or Antigravity.")
 		.supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
 	}
 }
