@@ -526,6 +526,73 @@ func TestCoordinatorAbandonsOnePartialPlanWithoutBlockingOtherConsumer(t *testin
 	}
 }
 
+func TestCoordinatorTurnsSourceRemovedBeforeAnchorPlanIntoSourceFailure(t *testing.T) {
+	dir := t.TempDir()
+	removed := filepath.Join(dir, "removed.jsonl")
+	kept := filepath.Join(dir, "kept.jsonl")
+	for _, path := range []string{removed, kept} {
+		if err := os.WriteFile(path, []byte("{}\n{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removedSource, keptSource := testSource(t, removed), testSource(t, kept)
+	coordinator := NewCoordinator([]Source{removedSource, keptSource}, Options{RequirePlans: true})
+	defer coordinator.Close()
+	if err := coordinator.Plan(removed, ConsumerUsage, ReadRange{End: removedSource.Size}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(removed); err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.Plan(removed, ConsumerSession, ReadRange{Start: 3, End: removedSource.Size}); err != nil {
+		t.Fatalf("anchor plan on removed source: %v", err)
+	}
+	coordinator.Skip(removed, ConsumerSession)
+	for _, consumer := range []string{ConsumerUsage, ConsumerSession} {
+		if err := coordinator.Plan(kept, consumer, ReadRange{End: keptSource.Size}); err != nil {
+			t.Fatal(err)
+		}
+		if err := coordinator.Seal(consumer); err != nil {
+			t.Fatalf("seal %s: %v", consumer, err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	coordinator.Start(ctx)
+	consumers := []string{ConsumerUsage, ConsumerSession}
+	type outcome struct {
+		removedErr error
+		kept       Snapshot
+		shared     bool
+		keptErr    error
+	}
+	results := make(chan struct {
+		consumer string
+		outcome
+	}, len(consumers))
+	// Both consumers read the shared source concurrently, as the scan does.
+	for _, consumer := range consumers {
+		go func() {
+			var result outcome
+			_, _, result.removedErr = coordinator.Snapshot(ctx, removed, consumer)
+			result.kept, result.shared, result.keptErr = coordinator.Snapshot(ctx, kept, consumer)
+			results <- struct {
+				consumer string
+				outcome
+			}{consumer, result}
+		}()
+	}
+	for range consumers {
+		result := <-results
+		if !IsSourceReadError(result.removedErr) || !errors.Is(result.removedErr, os.ErrNotExist) {
+			t.Fatalf("%s removed source err=%v", result.consumer, result.removedErr)
+		}
+		if result.keptErr != nil || !result.shared || len(result.kept.Records) != 2 {
+			t.Fatalf("%s kept snapshot=%#v shared=%t err=%v", result.consumer, result.kept, result.shared, result.keptErr)
+		}
+	}
+}
+
 func TestDynamicWorkersUsesEnvironmentAndTaskBounds(t *testing.T) {
 	if got := DynamicWorkers(1); got != 1 {
 		t.Fatalf("one task workers=%d", got)

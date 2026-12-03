@@ -225,11 +225,21 @@ func (s *Store) FinishInventory(ctx context.Context, id, state string) error {
 	if state != "complete" && state != "partial" && state != "paused" && state != "failed" {
 		return errors.New("invalid inventory terminal state")
 	}
-	tx, err := s.DB.BeginTx(ctx, nil)
+	var tx *sql.Tx
+	var release func()
+	var err error
+	if state == "complete" {
+		// Completion reads coverage before writing the terminal state, so it
+		// reserves the writer first; see beginReservedWrite.
+		tx, release, err = beginReservedWrite(ctx, s.DB, "UPDATE inventory_runs SET state=state WHERE 0")
+	} else {
+		tx, err = s.DB.BeginTx(ctx, nil)
+		release = func() { _ = tx.Rollback() }
+	}
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { release() }()
 	if state == "complete" {
 		var total, committed, expected int
 		if err = tx.QueryRowContext(ctx, `SELECT i.source_count,count(c.source_path),coalesce(sum(c.state='complete' AND c.committed_end=c.captured_end),0) FROM inventory_runs i LEFT JOIN source_domain_checkpoints c ON c.inventory_id=i.inventory_id WHERE i.inventory_id=? GROUP BY i.inventory_id`, id).Scan(&expected, &total, &committed); err != nil {
@@ -254,6 +264,9 @@ func (s *Store) FinishInventory(ctx context.Context, id, state string) error {
 	if err = tx.Commit(); err != nil {
 		return err
 	}
+	// Return the connection before reclaim needs one from the pool.
+	release()
+	release = func() {}
 	return s.reclaimSupersededInventories(ctx)
 }
 
