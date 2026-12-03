@@ -17,6 +17,7 @@ type antigravityRefreshInput struct {
 	settings Settings
 	route    antigravityRouteState
 	keyID    string
+	sample   *antigravitySampleBinding
 }
 
 var errAntigravityRefreshInputsChanged = errors.New("Antigravity refresh inputs changed")
@@ -63,10 +64,6 @@ func localAntigravityKeyID(dir int) string {
 	return antigravityKeyID(key)
 }
 
-func (v antigravityRefreshInput) signedOut() bool {
-	return v.state.identity == IdentitySignedOut || v.state.Invalidation == InvalidatedSignedOut || v.state.failure == ReasonSignedOut
-}
-
 func (v antigravityRefreshInput) comparableIdentity(now time.Time) bool {
 	return v.state.identity == IdentityIdentified && v.keyID != "" && v.state.baseline.keyID == v.keyID &&
 		v.state.baseline.correlation != "" && !now.Before(v.state.identityAt) &&
@@ -95,7 +92,7 @@ func (s Scheduler) revalidateAntigravityLocal(ctx context.Context, g *QuotaDeliv
 				changed, next, err = applyAntigravityBlockedRoute(ctx, conn, v.state, reason, at)
 			} else {
 				changed, next, err = revalidateAntigravityPersonalRoute(ctx, conn, v, at)
-				if v.signedOut() {
+				if v.state.signedOut() {
 					reason = ReasonSignedOut
 				}
 			}
@@ -136,7 +133,7 @@ func revalidateAntigravityPersonalRoute(ctx context.Context, conn quotaSQL, v an
 		return false, next, err
 	}
 	stamp, stamped := refreshBootStamp()
-	open := antigravityCaptureSelected(v.settings) && !v.signedOut()
+	open := antigravityCaptureSelected(v.settings) && !v.state.signedOut()
 	if open && state.Gate == CaptureOpen && stamped && state.OpenedAt.Boot == stamp.Boot && state.ConfirmedGeneration == next {
 		return changed > 0, next, nil
 	}
@@ -155,6 +152,7 @@ type antigravityManualResult struct {
 	creditsReason Reason
 	startedAt, at time.Time
 	creditsAt     time.Time
+	sample        *antigravitySampleBinding
 }
 
 func (s Scheduler) runAntigravityManual(ctx context.Context, g *QuotaDeliveryGuard) (Reason, bool, error) {
@@ -171,12 +169,12 @@ func (s Scheduler) runAntigravityManual(ctx context.Context, g *QuotaDeliveryGua
 	if probeFactory == nil {
 		probeFactory = func(home string) (AntigravityManualProbe, error) { return newAntigravityExecutor(home) }
 	}
-	ticket, denied, err := s.readAntigravityTicket(probeCtx, g)
+	ticket, denied, err := s.readAntigravityTicket(probeCtx, g, false)
 	if err != nil || denied != "" {
 		return denied, false, err
 	}
 	probe, probeErr := probeFactory(filepath.Dir(filepath.Dir(filepath.Dir(ticket.route.path))))
-	current, denied, err := s.readAntigravityTicket(probeCtx, g)
+	current, denied, err := s.readAntigravityTicket(probeCtx, g, true)
 	if err != nil || denied != "" {
 		return denied, false, err
 	}
@@ -185,7 +183,12 @@ func (s Scheduler) runAntigravityManual(ctx context.Context, g *QuotaDeliveryGua
 	}
 	result := antigravityManualResult{startedAt: s.now().UTC(), reason: ReasonProbeFailed}
 	if probeErr == nil && probe != nil && probeCtx.Err() == nil {
+		start, startOK := captureMonotonic()
 		result.reading, result.reason = probe.Quota(probeCtx, result.startedAt)
+		end, endOK := captureMonotonic()
+		if startOK && endOK && start > 0 && end >= start {
+			result.sample = current.sample
+		}
 	}
 	if probeCtx.Err() != nil && result.reason != ReasonSignedOut {
 		result.reason = ReasonProbeFailed
@@ -243,11 +246,23 @@ func (v antigravityRefreshInput) manualDenial() Reason {
 	return ""
 }
 
-func (s Scheduler) readAntigravityTicket(ctx context.Context, g *QuotaDeliveryGuard) (v antigravityRefreshInput, denied Reason, err error) {
+func (s Scheduler) readAntigravityTicket(ctx context.Context, g *QuotaDeliveryGuard, bindSample bool) (v antigravityRefreshInput, denied Reason, err error) {
 	err = g.locked(ctx, func(lock heldDeliveryGuard) error {
 		var err error
 		v, err = readQuota(s.Store.db, ctx, func(r *SnapshotReader) (antigravityRefreshInput, error) {
-			return s.antigravityRefreshInput(ctx, r.tx, g, lock)
+			current, err := s.antigravityRefreshInput(ctx, r.tx, g, lock)
+			if err != nil || !bindSample || current.state.signedOut() {
+				return current, err
+			}
+			active, err := readAntigravitySample(ctx, r.tx, sampleActive)
+			if errors.Is(err, errInvalidStoredSample) {
+				return current, nil
+			}
+			if err == nil && active != nil && active.waiting() && active.generation == current.state.Generation {
+				binding := active.antigravitySampleBinding
+				current.sample = &binding
+			}
+			return current, err
 		})
 		if err == nil {
 			denied = v.manualDenial()
@@ -325,7 +340,7 @@ func (s Scheduler) commitAntigravityManual(ctx context.Context, g *QuotaDelivery
 				!state.InvalidatedAt.IsZero() && !result.at.After(state.InvalidatedAt) {
 				return false, nil
 			}
-			changed, published, next, keyID, err := applyAntigravityManual(ctx, conn, lock.dir, current, result)
+			changed, published, next, keyID, err := applyAntigravityManual(ctx, conn, lock.dir, current, result, s.SampleUsagePending)
 			if err != nil {
 				return false, err
 			}
@@ -342,7 +357,7 @@ func (s Scheduler) commitAntigravityManual(ctx context.Context, g *QuotaDelivery
 				}
 			}
 			reason = result.reason
-			if current.signedOut() && (!changed || reason != "") {
+			if current.state.signedOut() && (!changed || reason != "") {
 				reason = ReasonSignedOut
 			} else if result.creditsReason != "" {
 				reason = result.creditsReason
@@ -356,13 +371,13 @@ func (s Scheduler) commitAntigravityManual(ctx context.Context, g *QuotaDelivery
 	return reason, quotaCommitted && err == nil, err
 }
 
-func applyAntigravityManual(ctx context.Context, conn quotaSQL, dir int, input antigravityRefreshInput, result antigravityManualResult) (changed, windowPublished bool, generation Generation, keyID string, err error) {
+func applyAntigravityManual(ctx context.Context, conn quotaSQL, dir int, input antigravityRefreshInput, result antigravityManualResult, pending SampleUsagePending) (changed, windowPublished bool, generation Generation, keyID string, err error) {
 	state := input.state
 	next, keyID := state.Generation, input.keyID
 	at := result.at
 	priorQuota := !state.framesAt.IsZero() || state.Invalidation != ""
 	if result.reason == ReasonSignedOut {
-		if input.signedOut() {
+		if state.signedOut() {
 			return false, false, next, keyID, nil
 		}
 		next++
@@ -377,10 +392,10 @@ func applyAntigravityManual(ctx context.Context, conn quotaSQL, dir int, input a
 		return true, false, next, keyID, err
 	}
 	if result.reason != "" && result.reason != ReasonNotReported {
-		if input.signedOut() {
+		if state.signedOut() {
 			return false, false, next, keyID, nil
 		}
-		changed, _, err := writeAntigravityReading(ctx, conn, state, at, SourceAntigravityQuota, nil, result.reason, 0)
+		changed, _, err := writeAntigravityReading(ctx, conn, state, at, SourceAntigravityQuota, nil, result.reason, 0, nil)
 		return changed, false, next, keyID, err
 	}
 
@@ -437,11 +452,11 @@ func applyAntigravityManual(ctx context.Context, conn quotaSQL, dir int, input a
 			return false, false, next, keyID, err
 		}
 	}
-	if input.signedOut() && !identityChanged {
+	if input.state.signedOut() && !identityChanged {
 		return false, false, next, keyID, nil
 	}
 	evidence := boolToInt(identityChanged || correlation != "" && correlation == state.baseline.correlation && keyID == state.baseline.keyID)
-	if antigravityCaptureSelected(input.settings) && identityChanged && (invalidation != "" || input.signedOut() || state.Gate != CaptureOpen) {
+	if antigravityCaptureSelected(input.settings) && identityChanged && (invalidation != "" || input.state.signedOut() || state.Gate != CaptureOpen) {
 		if stamp, ok := refreshBootStamp(); ok {
 			if err := setAntigravityCaptureGate(ctx, conn, true, stamp); err != nil {
 				return false, false, next, keyID, err
@@ -452,7 +467,16 @@ func applyAntigravityManual(ctx context.Context, conn quotaSQL, dir int, input a
 		window := &result.reading.Windows[i]
 		window.Client, window.Source, window.ObservedAt, window.AccountID = ClientAntigravity, SourceAntigravityQuota, at, ""
 	}
-	changed, windowPublished, err = writeAntigravityReading(ctx, conn, state, at, SourceAntigravityQuota, result.reading.Windows, ReasonNotReported, evidence)
+	var sample *antigravitySampleObservation
+	if result.sample != nil && invalidation == "" {
+		sample = &antigravitySampleObservation{
+			source: SourceAntigravityQuota, ticket: result.sample, from: result.startedAt, to: at, observedAt: at, pending: pending,
+		}
+		if evidence == 1 {
+			sample.accountDigest, sample.keyID = correlation, keyID
+		}
+	}
+	changed, windowPublished, err = writeAntigravityReading(ctx, conn, state, at, SourceAntigravityQuota, result.reading.Windows, ReasonNotReported, evidence, sample)
 	if err != nil {
 		return false, false, next, keyID, err
 	}

@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/installation"
@@ -151,6 +152,25 @@ func TestAntigravityQuotaCaptureSecondaryProcess(t *testing.T) {
 	os.Exit(0)
 }
 
+func runAntigravityCaptureWithVirtualClock(t *testing.T, state, payload string, beforeRead func(*testing.T)) string {
+	t.Helper()
+	var stdout bytes.Buffer
+	entryWall := time.Now().Round(0)
+	synctest.Test(t, func(t *testing.T) {
+		// Match the fixture's real timestamps. The CLI still captures the
+		// kernel boot stamp and applies its 200 ms deadline to the virtual clock.
+		time.Sleep(entryWall.Sub(time.Now()))
+		input := &firstCaptureRead{Reader: strings.NewReader(payload)}
+		if beforeRead != nil {
+			input.before = func() { beforeRead(t) }
+		}
+		if err := run([]string{"--state-dir", state, "quota", "capture", "--client", "antigravity"}, input, &stdout); err != nil {
+			t.Fatal(err)
+		}
+	})
+	return stdout.String()
+}
+
 func TestAntigravityQuotaCapturePassThroughDuringWriteAndMissingCore(t *testing.T) {
 	home, state := t.TempDir(), filepath.Join(t.TempDir(), "state")
 	withTestHome(t, home)
@@ -189,7 +209,9 @@ func TestAntigravityQuotaCapturePassThroughDuringWriteAndMissingCore(t *testing.
 	if rows, err := quota.NewStore(core.DB).Windows(t.Context(), quota.ClientAntigravity); err != nil || len(rows) != 0 {
 		t.Fatalf("contended writer persisted %d windows: %v", len(rows), err)
 	}
-	pass(payload)
+	if out := runAntigravityCaptureWithVirtualClock(t, state, payload, nil); out != payload {
+		t.Fatalf("uncontended capture forwarding changed (%d versus %d bytes)", len(out), len(payload))
+	}
 	if rows, err := quota.NewStore(core.DB).Windows(t.Context(), quota.ClientAntigravity); err != nil || len(rows) != 1 {
 		t.Fatalf("uncontended writer persisted %d windows: %v", len(rows), err)
 	}
@@ -273,22 +295,17 @@ func TestAntigravityQuotaCaptureRejectsUnknownEntryAfterRouteRecovery(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeNative := func(raw []byte) {
+	writeNative := func(t *testing.T, raw []byte) {
 		t.Helper()
 		if err := os.WriteFile(cfg, raw, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	capture := func(raw string, before func()) {
+	capture := func(raw string, before func(*testing.T)) {
 		t.Helper()
-		var out bytes.Buffer
-		reader := &firstCaptureRead{Reader: strings.NewReader(raw), before: before}
-		if err := run([]string{"--state-dir", state, "quota", "capture", "--client", "antigravity"}, reader, &out); err != nil {
-			t.Fatal(err)
-		}
-		if out.String() != raw {
-			t.Fatalf("prior command forwarded %d bytes, want %d", out.Len(), len(raw))
+		if out := runAntigravityCaptureWithVirtualClock(t, state, raw, before); out != raw {
+			t.Fatalf("prior command forwarded %d bytes, want %d", len(out), len(raw))
 		}
 	}
 	const accountB = " \n" + `{"email":"second.owner@example.invalid","quota":{"slot":{"remaining_fraction":0.75}}}` + "\t\n"
@@ -331,12 +348,12 @@ func TestAntigravityQuotaCaptureRejectsUnknownEntryAfterRouteRecovery(t *testing
 		t.Fatalf("A fixture has generation=%d, gate=%q, invalidation=%q, windows=%d",
 			initial.generation, initial.gate, initial.invalidation, len(initial.windows))
 	}
-	writeNative(unknown)
-	capture(accountB, func() {
+	writeNative(t, unknown)
+	capture(accountB, func(t *testing.T) {
 		if reason := quota.AntigravityGate(home, settings); reason != quota.ReasonRouteUnknown {
 			t.Fatalf("route at first stdin read = %q, want route_unknown", reason)
 		}
-		writeNative(personal)
+		writeNative(t, personal)
 	})
 	if after := readState(); !reflect.DeepEqual(after, initial) {
 		t.Fatalf("paused entry changed A state: generation=%d, gate=%q, invalidation=%q, windows=%d, baseline retained=%t",
@@ -460,11 +477,8 @@ func TestAntigravityQuotaReadOnlyRouteProjection(t *testing.T) {
 	if enabled.gate != string(quota.CaptureOpen) || enabled.rows != 0 || enabled.revision <= settingsOnly.revision || version["revision"] != float64(enabled.revision) {
 		t.Fatalf("verified personal route before first capture: watermark %+v, projection %v", enabled, version)
 	}
-	var stdout bytes.Buffer
-	if err := run([]string{"--state-dir", state, "quota", "capture", "--client", "antigravity"},
-		strings.NewReader(`{"email":"safe.user@example.invalid","quota":{"bucket":{"remaining_fraction":0.35}}}`), &stdout); err != nil {
-		t.Fatal(err)
-	}
+	runAntigravityCaptureWithVirtualClock(t, state,
+		`{"email":"safe.user@example.invalid","quota":{"bucket":{"remaining_fraction":0.35}}}`, nil)
 	initial := readWatermark()
 	if initial.rows != 1 {
 		t.Fatalf("capture fixture missing: %+v", initial)
@@ -534,12 +548,8 @@ func TestAntigravityQuotaReadOnlyRouteRecoveryHasNoCommittedProjection(t *testin
 	runJSON(t, append(cli, "desktop", "quota-statusline", "enable", "--client", "antigravity")...)
 	capture := func(remaining float64) {
 		t.Helper()
-		var output bytes.Buffer
 		payload := fmt.Sprintf(`{"email":"fixture.owner@example.invalid","quota":{"first":{"remaining_fraction":%g},"second":{"remaining_fraction":0.7}}}`, remaining)
-		if err := run([]string{"--state-dir", state, "quota", "capture", "--client", "antigravity"},
-			strings.NewReader(payload), &output); err != nil {
-			t.Fatal(err)
-		}
+		runAntigravityCaptureWithVirtualClock(t, state, payload, nil)
 	}
 	read := func() (data, card map[string]any) {
 		t.Helper()
@@ -687,7 +697,7 @@ func TestAntigravityQuotaShowsCreditsWithoutOrdinaryWindows(t *testing.T) {
 		entry := quota.BeginAntigravityStatusLineCapture(home)
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		out, err := quota.CaptureAntigravityStatusLine(ctx, root, entry, []byte(payload), manager.AntigravityCaptureManaged)
+		out, err := quota.CaptureAntigravityStatusLine(ctx, root, entry, []byte(payload), manager.AntigravityCaptureManaged, nil)
 		if err != nil || out != quota.WriteCommitted {
 			t.Fatalf("capture outcome %d, want %d: %v", out, quota.WriteCommitted, err)
 		}

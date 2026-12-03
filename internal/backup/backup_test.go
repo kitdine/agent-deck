@@ -1179,7 +1179,11 @@ func TestPortableQuotaIdentityScrubsCoreBytes(t *testing.T) {
 	const agySample = "portable-antigravity-sample-sentinel"
 	const claudeConsent = "portable-claude-consent-sentinel"
 	const agyConsent = "portable-antigravity-consent-sentinel"
-	markers := []string{old, current, source, attempted, window, notice, sample, agySample, claudeConsent, agyConsent}
+	const agySampleChangeKey = "quota.statusline.antigravity.sample_account_change"
+	const agySampleChangeDigest = "915f676435214a3308c8d0719fed9ff6c5d8cb1caf25c7cd21358f98c8408840"
+	const agySampleIDDigest = "4760311b993dc4790a82feabd6f3ed7655e43c5ad664eb7bcc7b2b3a74728eff"
+	const agySampleChange = `{"generation":7,"samples":[{"session_digest":"` + agySampleChangeDigest + `","sample_digest":"` + agySampleIDDigest + `"}]}`
+	markers := []string{old, current, source, attempted, window, notice, sample, agySample, claudeConsent, agyConsent, agySampleChangeKey, agySampleChangeDigest, agySampleIDDigest}
 	tables := []string{"quota_windows_v2", "quota_envelopes_v2", "quota_identities", "quota_alert_notices_v2", "quota_session_samples", "quota_antigravity_samples"}
 	seed := func(db *sql.DB) {
 		t.Helper()
@@ -1198,11 +1202,13 @@ func TestPortableQuotaIdentityScrubsCoreBytes(t *testing.T) {
 				VALUES('claude','active',:sample,'session','2026-11-27T00:00:00Z','{}');
 			INSERT INTO quota_antigravity_samples(slot,sample_id,session_id,status,context_generation,endpoint_token,registered_at,registered_mono)
 				VALUES('active',:agy_sample,'session','pending_start',7,'portable-token','2026-11-27T00:00:00Z',0);
-			INSERT INTO settings(key,value) VALUES('quota.statusline',:claude_consent),('quota.statusline.antigravity',:agy_consent);
+			INSERT INTO settings(key,value) VALUES('quota.statusline',:claude_consent),('quota.statusline.antigravity',:agy_consent),
+				(:agy_change_key,:agy_change);
 			UPDATE quota_cycle SET seq=7,revalidate_seq=4;`,
 			sql.Named("old", old), sql.Named("current", current), sql.Named("source", source), sql.Named("attempted", attempted),
 			sql.Named("window", window), sql.Named("notice", notice), sql.Named("sample", sample), sql.Named("agy_sample", agySample),
-			sql.Named("claude_consent", claudeConsent), sql.Named("agy_consent", agyConsent)); err != nil {
+			sql.Named("claude_consent", claudeConsent), sql.Named("agy_consent", agyConsent),
+			sql.Named("agy_change_key", agySampleChangeKey), sql.Named("agy_change", agySampleChange)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1218,8 +1224,8 @@ func TestPortableQuotaIdentityScrubsCoreBytes(t *testing.T) {
 				t.Errorf("core %s has %d local rows, want none", table, count)
 			}
 		}
-		if count := scalar[int](t, db, `SELECT count(*) FROM settings WHERE key IN ('quota.statusline','quota.statusline.antigravity')`); count != 0 {
-			t.Errorf("core has %d local consent settings, want none", count)
+		if count := scalar[int](t, db, `SELECT count(*) FROM settings WHERE key GLOB 'quota.statusline*'`); count != 0 {
+			t.Errorf("core has %d local StatusLine settings, want none", count)
 		}
 		if count := scalar[int](t, db, `SELECT count(*) FROM quota_cycle WHERE singleton=1 AND seq=0 AND revalidate_seq=0`); count != 1 {
 			t.Errorf("quota cycle was not reset: %d", count)
@@ -1248,6 +1254,9 @@ func TestPortableQuotaIdentityScrubsCoreBytes(t *testing.T) {
 		(SELECT count(*) FROM settings WHERE (key='quota.statusline' AND value=?) OR (key='quota.statusline.antigravity' AND value=?))=2`,
 		source, attempted, claudeConsent, agyConsent).Scan(&unchanged); err != nil || !unchanged {
 		t.Fatalf("backup changed the source quota state: %v", err)
+	}
+	if value, ok, err := core.Setting(ctx, agySampleChangeKey); err != nil || !ok || value != agySampleChange {
+		t.Fatalf("backup changed source sampling attribution: present=%t, %v", ok, err)
 	}
 	// Simulate an incoming archive from a writer that included local rows.
 	dirtyArchive := tamperCore(t, archive, seed)

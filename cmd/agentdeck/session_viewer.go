@@ -326,7 +326,7 @@ func sessionViewerQuotaLines(report quotaValuationText, width, budget int) []str
 	}
 	// Leave room for the selected invocation and its detail when possible.
 	for _, field := range report.details {
-		detail := sessionShowPricingFieldLines(field, width)
+		detail := sessionShowPricingFieldLinesWithCase(field, width, report.preserveCase)
 		if len(lines)+len(detail) > budget-3 {
 			break
 		}

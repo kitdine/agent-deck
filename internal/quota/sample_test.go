@@ -87,7 +87,7 @@ func newSampleFixture(t *testing.T) *sampleFixture {
 			},
 		},
 		Gate: func(context.Context, *sql.Tx, Client, time.Time) (SampleGate, error) { return f.gate, nil },
-		UsagePending: func(context.Context, *sql.Tx, Client, string, time.Time) (bool, error) {
+		UsagePending: func(context.Context, SampleUsageReader, string, string, time.Time) (bool, error) {
 			return f.pending, nil
 		},
 	}

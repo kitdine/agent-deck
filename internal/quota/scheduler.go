@@ -53,6 +53,8 @@ type Scheduler struct {
 	ClaudeHome          string
 	AntigravityHome     string
 	NewAntigravityProbe func(home string) (AntigravityManualProbe, error)
+	// SampleUsagePending rechecks the selected session at endpoint publication.
+	SampleUsagePending SampleUsagePending
 	// ProbeCodex and ProbeClaudeProse default to this package's own
 	// ProbeCodex and ProbeClaudeProse. They exist as fields — rather than
 	// requiring a caller to override this package's unexported

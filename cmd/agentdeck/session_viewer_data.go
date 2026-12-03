@@ -11,6 +11,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/activity"
 	"github.com/kitdine/agent-deck/internal/ingest"
 	terminaloutput "github.com/kitdine/agent-deck/internal/output"
+	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/usage"
@@ -270,7 +271,7 @@ func sessionViewerTokensPage(summary usage.SessionSummary, invocations []usage.S
 	return sessionViewerPage{
 		Rows:    rows,
 		Summary: summaryLines,
-		Quota:   quotaValuationFields(summary.QuotaValuation),
+		Quota:   quotaValuationFields(summary.QuotaValuation, quota.Client(summary.Client)),
 		Empty:   "No normalized token invocations are indexed for this session.",
 		Page:    max(1, pagination.Page),
 		Total:   pagination.Total,

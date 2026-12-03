@@ -15,9 +15,10 @@ import (
 // antigravityStatusLineV1 represents the agy 1.5.21 StatusLineData shape.
 // Native account, plan, pool and allowance values need separate evidence.
 type antigravityStatusLineV1 struct {
-	windows     []Observation
-	email       string
-	maskedEmail string
+	windows        []Observation
+	conversationID string
+	email          string
+	maskedEmail    string
 }
 
 var errAntigravityStatusLineShape = errors.New("invalid Antigravity status-line shape")
@@ -33,6 +34,8 @@ func parseAntigravityStatusLineV1(raw []byte, at time.Time) (antigravityStatusLi
 	}
 	for _, field := range fields {
 		switch field.name {
+		case "conversation_id":
+			frame.conversationID = jsonString(field.value)
 		case "email":
 			if email, _, masked, ok := maskedIdentityEmail(jsonString(field.value)); ok {
 				frame.email, frame.maskedEmail = email, masked

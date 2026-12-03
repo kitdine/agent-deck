@@ -30,7 +30,7 @@ created: 2026-12-01
 | 3. `agy-observation-views` | [x] | [x] |
 | 4. `agy-statusline` | [x] | [x] |
 | 5. `agy-manual-refresh` | [x] | [x] |
-| 6. `agy-quota-measurement` | [ ] | [ ] |
+| 6. `agy-quota-measurement` | [x] | [x] |
 | 7. `agy-desktop-app` | [ ] | [ ] |
 | 8. `agy-widgets` | [ ] | [ ] |
 | 9. `agy-integration` | [ ] | [ ] |

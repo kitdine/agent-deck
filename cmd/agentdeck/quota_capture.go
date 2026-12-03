@@ -10,6 +10,7 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/usage"
 	"github.com/kitdine/agent-deck/internal/usagehook"
 )
 
@@ -109,7 +110,8 @@ func runQuotaCaptureForClient(ctx context.Context, opts *commandOptions, client 
 	defer cancel()
 	if client == quota.ClientAntigravity {
 		if manager != nil {
-			_, _ = quota.CaptureAntigravityStatusLine(captureCtx, stateRoot, antigravityEntry, payload, manager.AntigravityCaptureManaged)
+			_, _ = quota.CaptureAntigravityStatusLine(captureCtx, stateRoot, antigravityEntry, payload,
+				manager.AntigravityCaptureManaged, usage.QuotaSampleUsagePending)
 		}
 		return nil
 	}

@@ -184,7 +184,7 @@ func testAntigravityPassiveCaptureGenerationsAndWatermarks(t *testing.T, home, r
 		t.Helper()
 		deadline, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		defer cancel()
-		out, err := CaptureAntigravityStatusLine(deadline, root, entry, []byte(raw), func() bool { return true })
+		out, err := CaptureAntigravityStatusLine(deadline, root, entry, []byte(raw), func() bool { return true }, nil)
 		if err != nil || out != want {
 			t.Fatalf("capture outcome %q, want %q: %v", out, want, err)
 		}
@@ -319,7 +319,7 @@ func TestAntigravityCaptureRequiresPreparedNonblockingDeliveryGuard(t *testing.T
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 			defer cancel()
-			_, err = CaptureAntigravityStatusLine(ctx, root, entry, []byte(`{"quota":{"bucket":{"remaining_fraction":0.2}}}`), func() bool { return true })
+			_, err = CaptureAntigravityStatusLine(ctx, root, entry, []byte(`{"quota":{"bucket":{"remaining_fraction":0.2}}}`), func() bool { return true }, nil)
 		})
 		return err
 	}
@@ -377,7 +377,7 @@ func TestAntigravityStatusLineMergesAcceptedWindowOrder(t *testing.T) {
 			if err != nil {
 				return false, err
 			}
-			return writeAntigravityFrame(ctx, conn, state, at, frame.windows, nil, 1)
+			return writeAntigravityFrame(ctx, conn, state, at, frame.windows, nil, 1, nil)
 		})
 		if err != nil || out != wantOutcome {
 			t.Fatalf("capture outcome = %q, want %q: %v", out, wantOutcome, err)

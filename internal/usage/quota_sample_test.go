@@ -51,3 +51,41 @@ func TestQuotaSampleUsagePendingTelemetry(t *testing.T) {
 	}
 	assertPending("codex", false)
 }
+
+func TestAntigravityQuotaSampleUsagePendingReadsPublicationConnection(t *testing.T) {
+	ctx := t.Context()
+	core, err := store.Open(ctx, filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	conn, err := core.DB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+	at := time.Date(2026, 12, 2, 18, 30, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	if _, err := conn.ExecContext(ctx, `INSERT INTO usage_work_signals(client,session_id,turn_index,started_at,state,message_class,source_path)
+		VALUES('antigravity','selected',1,?,'pending','default_work','fixture'),
+		('claude','selected',1,?,'pending','default_work','fixture'),
+		('antigravity','other',1,?,'pending','default_work','fixture')`, at, at, at); err != nil {
+		t.Fatal(err)
+	}
+	last, _ := time.Parse(time.RFC3339Nano, at)
+	if got, err := QuotaSampleUsagePending(ctx, conn, "antigravity", "selected", last); err != nil || !got {
+		t.Fatalf("same-transaction pending evidence = %t, %v", got, err)
+	}
+	if got, err := QuotaSampleUsagePending(ctx, conn, "antigravity", "selected", last.Add(time.Nanosecond)); err != nil || got {
+		t.Fatalf("older pending evidence = %t, %v", got, err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE usage_work_signals SET state='classified' WHERE client='antigravity' AND session_id='selected'`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := QuotaSampleUsagePending(ctx, conn, "antigravity", "selected", last); err != nil || got {
+		t.Fatalf("unrelated pending evidence = %t, %v", got, err)
+	}
+}

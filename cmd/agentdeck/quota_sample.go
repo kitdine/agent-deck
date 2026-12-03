@@ -12,35 +12,33 @@ import (
 	"github.com/kitdine/agent-deck/internal/errdefs"
 	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/session"
-	"github.com/kitdine/agent-deck/internal/usage"
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 const quotaSampleLockTimeout = 20 * time.Second
 
 func newLocalQuotaSampleCommand(opts *commandOptions) *cobra.Command {
 	return newQuotaSampleCommand(opts, func(ctx context.Context, action quota.SampleAction, client quota.Client, sessionID string) (quota.SampleResult, error) {
-		core, stateRoot, err := opts.openStore(ctx)
+		stateRoot, err := opts.stateRoot()
 		if err != nil {
 			return quota.SampleResult{}, err
 		}
-		defer core.Close()
-		// Only a Claude endpoint reads the home, and only for an optional
-		// cache: without one, sampling keeps to the /usage text.
+		var core *store.Store
+		if client != quota.ClientAntigravity {
+			core, err = store.Open(ctx, stateRoot)
+			if err != nil {
+				return quota.SampleResult{}, err
+			}
+			defer core.Close()
+		}
 		var home string
-		if client == quota.ClientClaude && action != quota.SampleCancel {
+		if client != quota.ClientCodex && action != quota.SampleCancel {
 			if dir, err := userHomeDir(); err == nil {
 				home = dir
 			}
 		}
 		service := quotaRefreshService(stateRoot, home)
-		result, err := service.SampleQuota(ctx, core, quotaSampleLockTimeout, action, client, sessionID)
-		if err != nil || action != quota.SampleFinish {
-			return result, err
-		}
-		report := usage.New(core, "")
-		report.Now = service.Now
-		result.Valuation, err = report.CompletedSampleValuation(ctx, client, sessionID, result.Completion())
-		return result, err
+		return service.SampleQuota(ctx, core, quotaSampleLockTimeout, action, client, sessionID)
 	})
 }
 
@@ -65,7 +63,7 @@ func newQuotaSampleCommand(opts *commandOptions, run func(context.Context, quota
 				return runQuotaSample(command.Context(), opts, entry.action, quota.Client(client), sessionID, run)
 			},
 		}
-		command.Flags().StringVar(&client, "client", "", "Client (codex or claude)")
+		command.Flags().StringVar(&client, "client", "", "Client (codex, claude or antigravity)")
 		command.Flags().StringVar(&sessionID, "session", "", "Usage session ID")
 		group.AddCommand(command)
 	}
@@ -93,8 +91,8 @@ func runQuotaSample(ctx context.Context, opts *commandOptions, action quota.Samp
 	if opts.format != "text" && opts.format != "json" {
 		return &inputError{err: errors.New("quota sample supports only text or json format")}
 	}
-	if client != quota.ClientCodex && client != quota.ClientClaude {
-		return &inputError{err: errors.New("--client must be codex or claude")}
+	if client != quota.ClientCodex && client != quota.ClientClaude && client != quota.ClientAntigravity {
+		return &inputError{err: errors.New("--client must be codex, claude or antigravity")}
 	}
 	if strings.TrimSpace(sessionID) == "" {
 		return &inputError{err: errors.New("--session is required")}
@@ -111,22 +109,28 @@ func runQuotaSample(ctx context.Context, opts *commandOptions, action quota.Samp
 		return writeResult(opts.stdout, opts.format, "quota.sample."+string(action), result)
 	}
 	var text strings.Builder
-	switch action {
-	case quota.SampleStart:
+	switch {
+	case result.Status == quota.MeasurementPendingStart:
+		text.WriteString("Waiting for a start reading")
+	case result.Status == quota.MeasurementPendingFinish:
+		text.WriteString("Waiting for a finish reading")
+	case action == quota.SampleStart:
 		text.WriteString("Measurement started")
 		if result.StartedAt != nil {
 			fmt.Fprintf(&text, " (%s)", renderDisplayTimeWithZone(*result.StartedAt))
 		}
-	case quota.SampleFinish:
+	case action == quota.SampleFinish:
 		text.WriteString("Measurement completed")
 		if result.FinishedAt != nil {
 			fmt.Fprintf(&text, " (%s)", renderDisplayTimeWithZone(*result.FinishedAt))
 		}
-	case quota.SampleCancel:
+	case action == quota.SampleCancel && client == quota.ClientAntigravity && !result.Cleared():
+		text.WriteString("No active measurement for this session")
+	case action == quota.SampleCancel:
 		text.WriteString("Measurement cleared")
 	}
 	if _, err := fmt.Fprintln(opts.stdout, text.String()); err != nil {
 		return err
 	}
-	return sessionShowWriteLines(opts.stdout, quotaValuationLines(result.Valuation, sessionShowTextWidth(opts.stdout)))
+	return sessionShowWriteLines(opts.stdout, quotaValuationLines(result.Valuation, sessionShowTextWidth(opts.stdout), client))
 }

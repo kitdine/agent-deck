@@ -74,7 +74,7 @@ func (s *Service) readSessionUsage(ctx context.Context, client, sessionID string
 	defer read.tx.Rollback()
 	var measurement quota.ValuationInput
 	if includeQuota {
-		measurement, err = quota.ReadSessionMeasurement(ctx, read.tx, quota.Client(client), sessionID, nil)
+		measurement, err = s.readQuotaMeasurement(ctx, read.tx, quota.Client(client), sessionID, nil)
 		if err != nil {
 			return SessionSummary{}, nil, InvocationPagination{}, err
 		}

@@ -21,7 +21,7 @@ func (s *Service) CompletedSampleValuation(ctx context.Context, client quota.Cli
 	}
 	defer read.tx.Rollback()
 
-	input, err := quota.ReadSessionMeasurement(ctx, read.tx, client, sessionID, completion)
+	input, err := s.readQuotaMeasurement(ctx, read.tx, client, sessionID, completion)
 	if err != nil {
 		return nil, err
 	}
@@ -37,6 +37,13 @@ func (s *Service) CompletedSampleValuation(ctx context.Context, client quota.Cli
 		return nil, err
 	}
 	return result, read.tx.Commit()
+}
+
+func (s *Service) readQuotaMeasurement(ctx context.Context, tx *sql.Tx, client quota.Client, sessionID string, completion *quota.SampleCompletion) (quota.ValuationInput, error) {
+	if client == quota.ClientAntigravity {
+		return quota.ReadAntigravitySessionMeasurement(ctx, tx, s.Home, sessionID, completion)
+	}
+	return quota.ReadSessionMeasurement(ctx, tx, client, sessionID, completion)
 }
 
 func (r *pricingRead) addQuotaCall(input *quota.ValuationInput, event storedEvent, at time.Time) error {
@@ -93,6 +100,7 @@ func quotaCall(priced InvocationPricing, at time.Time, route eventAttribution) q
 	}
 	// Claude's prose route supplies two windows on its shared pool. The
 	// admitted Codex facts carry neither a per-call pool nor an account ID.
+	// The current Antigravity facts do not prove a per-call pool.
 	if call.Client == quota.ClientClaude {
 		call.Pool = "claude"
 	}

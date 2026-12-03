@@ -52,7 +52,7 @@ func BeginAntigravityStatusLineCapture(home string) AntigravityCaptureEntry {
 
 // CaptureAntigravityStatusLine is called after the prior command has finished.
 // managed checks the current installed status line and its recovery binding.
-func CaptureAntigravityStatusLine(ctx context.Context, root string, entry AntigravityCaptureEntry, raw []byte, managed func() bool) (out WriteOutcome, err error) {
+func CaptureAntigravityStatusLine(ctx context.Context, root string, entry AntigravityCaptureEntry, raw []byte, managed func() bool, pending SampleUsagePending) (out WriteOutcome, err error) {
 	deadline, bounded := ctx.Deadline()
 	at := entry.clock.ObservedAt.UTC()
 	if !bounded || at.IsZero() || len(raw) > MaxStatusLinePayloadBytes || managed == nil {
@@ -110,7 +110,7 @@ func CaptureAntigravityStatusLine(ctx context.Context, root string, entry Antigr
 			if route != "" {
 				changed, next, err = applyAntigravityBlockedRoute(ctx, conn, state, route, time.Now().UTC())
 			} else {
-				changed, next, keyID, err = applyAntigravityFrame(ctx, conn, state, *stamp, at, entry.personalRoute, frame, parseErr, held.dir)
+				changed, next, keyID, err = applyAntigravityFrame(ctx, conn, state, *stamp, at, entry.personalRoute, frame, parseErr, held.dir, pending)
 			}
 			if err != nil || !changed || !checkNative(current) {
 				return false, err
@@ -158,6 +158,10 @@ type antigravityCaptureState struct {
 	identity             IdentityState
 }
 
+func (s antigravityCaptureState) signedOut() bool {
+	return s.identity == IdentitySignedOut || s.Invalidation == InvalidatedSignedOut || s.failure == ReasonSignedOut
+}
+
 func readAntigravityCaptureState(ctx context.Context, conn quotaSQL) (antigravityCaptureState, error) {
 	contextState, _, err := readClientQuotaContext(ctx, conn, ClientAntigravity)
 	s := antigravityCaptureState{ClaudeContext: contextState}
@@ -189,7 +193,11 @@ func readAntigravityCaptureState(ctx context.Context, conn quotaSQL) (antigravit
 func applyAntigravityBlockedRoute(ctx context.Context, conn quotaSQL, s antigravityCaptureState, route Reason, at time.Time) (bool, Generation, error) {
 	next := s.Generation
 	if route == ReasonNonSubscription || route == ReasonRouteConflict {
-		if s.baseline.kind == "subscription" || !s.framesAt.IsZero() || s.creditsObserved {
+		var hasSamples bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM quota_antigravity_samples)`).Scan(&hasSamples); err != nil {
+			return false, next, err
+		}
+		if s.baseline.kind == "subscription" || !s.framesAt.IsZero() || s.creditsObserved || hasSamples {
 			next++
 			if err := invalidateAntigravity(ctx, conn, next, at, InvalidatedNonSubscription, !s.framesAt.IsZero() || s.Invalidation != ""); err != nil {
 				return false, next, err
@@ -207,7 +215,7 @@ func applyAntigravityBlockedRoute(ctx context.Context, conn quotaSQL, s antigrav
 	return rows != 0 || next != s.Generation, next, err
 }
 
-func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCaptureState, stamp BootStamp, at time.Time, personalAtEntry bool, frame antigravityStatusLineV1, parseErr error, dir int) (bool, Generation, string, error) {
+func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCaptureState, stamp BootStamp, at time.Time, personalAtEntry bool, frame antigravityStatusLineV1, parseErr error, dir int, pending SampleUsagePending) (bool, Generation, string, error) {
 	gen := s.Generation
 	sameBoot := s.OpenedAt.Boot == stamp.Boot
 	if sameBoot && stamp.Mono <= s.OpenedAt.Mono || !s.InvalidatedAt.IsZero() && !at.After(s.InvalidatedAt) {
@@ -284,24 +292,41 @@ func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 	if correlation != "" && (identityChanged || correlation == s.baseline.correlation && keyID == s.baseline.keyID) {
 		evidence = 1
 	}
-	changed, err := writeAntigravityFrame(ctx, conn, s, at, frame.windows, parseErr, evidence)
+	var sample *antigravitySampleObservation
+	if frame.conversationID != "" && parseErr == nil {
+		sample = &antigravitySampleObservation{
+			source: SourceAntigravityStatusLine, sessionID: frame.conversationID, stamp: stamp,
+			from: at, to: at, observedAt: at, pending: pending,
+		}
+		if evidence == 1 {
+			sample.accountDigest, sample.keyID = correlation, keyID
+		}
+	}
+	changed, err := writeAntigravityFrame(ctx, conn, s, at, frame.windows, parseErr, evidence, sample)
 	return changed || identityChanged, gen, keyID, err
 }
 
-func writeAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCaptureState, at time.Time, windows []Observation, parseErr error, evidence int) (bool, error) {
+func writeAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCaptureState, at time.Time, windows []Observation, parseErr error, evidence int, sample *antigravitySampleObservation) (bool, error) {
 	reason := ReasonNotReported
 	if parseErr != nil {
 		reason = ReasonParseFailed
 	}
-	changed, _, err := writeAntigravityReading(ctx, conn, s, at, SourceAntigravityStatusLine, windows, reason, evidence)
+	changed, _, err := writeAntigravityReading(ctx, conn, s, at, SourceAntigravityStatusLine, windows, reason, evidence, sample)
 	return changed, err
 }
 
-func writeAntigravityReading(ctx context.Context, conn quotaSQL, s antigravityCaptureState, at time.Time, source Source, windows []Observation, reason Reason, evidence int) (changed, published bool, err error) {
-	accepted, published, err := writeAntigravityWindows(ctx, conn, s.Generation, windows, evidence)
+func writeAntigravityReading(ctx context.Context, conn quotaSQL, s antigravityCaptureState, at time.Time, source Source, windows []Observation, reason Reason, evidence int, sample *antigravitySampleObservation) (changed, published bool, err error) {
+	written, err := writeAntigravityWindows(ctx, conn, s.Generation, windows, evidence)
 	if err != nil {
 		return false, false, err
 	}
+	for _, write := range written {
+		published = published || !write.window.Disabled
+	}
+	if err := publishAntigravitySample(ctx, conn, s, written, sample); err != nil {
+		return false, false, err
+	}
+	accepted := len(written) != 0
 	if published && (at.After(s.framesAt) || at.Equal(s.framesAt) && source == SourceAntigravityQuota) {
 		if _, err := conn.ExecContext(ctx, `UPDATE quota_envelopes_v2 SET applicable=1,applicable_reason='',source=?,observed_at=?
 			WHERE client='antigravity'`, source, timeValue(at)); err != nil {
@@ -332,6 +357,11 @@ type antigravityWindowPosition struct {
 	order int
 }
 
+type antigravityWindowWrite struct {
+	window Observation
+	reset  time.Time
+}
+
 func readAntigravityWindowPositions(ctx context.Context, conn quotaSQL, generation Generation) ([]antigravityWindowPosition, error) {
 	rows, err := conn.QueryContext(ctx, `SELECT window_key, vendor_order FROM quota_windows_v2
 		WHERE client='antigravity' AND account_id='' AND context_generation=? ORDER BY vendor_order, window_key`, generation)
@@ -350,13 +380,13 @@ func readAntigravityWindowPositions(ctx context.Context, conn quotaSQL, generati
 	return positions, rows.Err()
 }
 
-func writeAntigravityWindows(ctx context.Context, conn quotaSQL, generation Generation, windows []Observation, evidence int) (accepted, published bool, err error) {
+func writeAntigravityWindows(ctx context.Context, conn quotaSQL, generation Generation, windows []Observation, evidence int) ([]antigravityWindowWrite, error) {
 	if len(windows) == 0 {
-		return false, false, nil
+		return nil, nil
 	}
 	positions, err := readAntigravityWindowPositions(ctx, conn, generation)
 	if err != nil {
-		return false, false, err
+		return nil, err
 	}
 	orders := make(map[string]int, len(positions))
 	for _, position := range positions {
@@ -368,6 +398,7 @@ func writeAntigravityWindows(ctx context.Context, conn quotaSQL, generation Gene
 	}
 	keys := make([]string, 0, len(windows))
 	written := make(map[string]bool, len(windows))
+	var writes []antigravityWindowWrite
 	for _, window := range windows {
 		order, found := orders[window.WindowKey]
 		if !found {
@@ -377,19 +408,19 @@ func writeAntigravityWindows(ctx context.Context, conn quotaSQL, generation Gene
 		if !window.Disabled {
 			window.AccountEvidence = evidence
 		}
-		ok, _, _, err := writeQuotaWindow(ctx, conn, window, generation, 0)
+		ok, _, reset, err := writeQuotaWindow(ctx, conn, window, generation, 0)
 		if err != nil {
-			return false, false, err
+			return nil, err
 		}
 		if ok {
 			keys = append(keys, window.WindowKey)
 			written[window.WindowKey] = true
 			orders[window.WindowKey] = order
-			published = published || !window.Disabled
+			writes = append(writes, antigravityWindowWrite{window, reset})
 		}
 	}
 	if len(keys) == 0 {
-		return false, false, nil
+		return nil, nil
 	}
 	// Fill the previous slots of accepted windows in frame order. Any extra
 	// accepted keys follow those slots and all unchanged windows.
@@ -403,7 +434,7 @@ func writeAntigravityWindows(ctx context.Context, conn quotaSQL, generation Gene
 	for i, key := range keys[next:] {
 		positions = append(positions, antigravityWindowPosition{key: key, order: firstAppend + i})
 	}
-	return true, published, publishAntigravityWindowOrder(ctx, conn, generation, positions, orders)
+	return writes, publishAntigravityWindowOrder(ctx, conn, generation, positions, orders)
 }
 
 func publishAntigravityWindowOrder(ctx context.Context, conn quotaSQL, generation Generation, positions []antigravityWindowPosition, orders map[string]int) error {
@@ -461,8 +492,19 @@ func writeAntigravityIdentity(ctx context.Context, conn quotaSQL, at time.Time, 
 }
 
 func invalidateAntigravity(ctx context.Context, conn quotaSQL, next Generation, at time.Time, reason ContextInvalidation, hadQuota bool) error {
+	if err := recordAntigravitySampleInvalidation(ctx, conn, next, reason); err != nil {
+		return err
+	}
+	samples, err := conn.ExecContext(ctx, "DELETE FROM quota_antigravity_samples")
+	if err != nil {
+		return err
+	}
+	if n, err := samples.RowsAffected(); err != nil {
+		return err
+	} else if n > 0 && reason == InvalidatedContextChanged {
+		hadQuota = true
+	}
 	for _, statement := range []string{
-		"DELETE FROM quota_antigravity_samples",
 		"DELETE FROM quota_windows_v2 WHERE client='antigravity'",
 		"DELETE FROM quota_alert_notices_v2 WHERE client='antigravity'",
 		"DELETE FROM quota_identities WHERE client='antigravity'",
@@ -477,7 +519,7 @@ func invalidateAntigravity(ctx context.Context, conn quotaSQL, next Generation, 
 	} else {
 		reason = ""
 	}
-	_, err := conn.ExecContext(ctx, `UPDATE quota_envelopes_v2 SET context_generation=?,invalidated_at=?,invalidated_reason=?,
+	_, err = conn.ExecContext(ctx, `UPDATE quota_envelopes_v2 SET context_generation=?,invalidated_at=?,invalidated_reason=?,
 		applicable=?,applicable_reason='',capture_gate='blocked',confirmed_generation=-1,capture_open_boot='',capture_open_mono=0,
 		account_id='',source='',observed_at='',cycle_seq=0,failure='',failure_at='',backoff_until='',failure_observed_at='',failure_detail='',
 		plan='',plan_reason='',plan_unsafe=0,reset_allowance_reason='',reset_total=0,reset_total_reason='',reset_remaining=0,

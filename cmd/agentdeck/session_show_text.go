@@ -11,6 +11,7 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/activity"
 	terminaloutput "github.com/kitdine/agent-deck/internal/output"
+	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/usage"
 	"github.com/mattn/go-runewidth"
@@ -82,7 +83,7 @@ func renderSessionShowText(
 			hasInvocations = true
 		}
 		lines = append(lines, sessionShowUsageLines(*usageSummary, hasInvocations, width)...)
-		lines = append(lines, quotaValuationLines(usageSummary.QuotaValuation, width)...)
+		lines = append(lines, quotaValuationLines(usageSummary.QuotaValuation, width, quota.Client(usageSummary.Client))...)
 		lines = sessionShowSection(lines, "INVOCATIONS", width)
 		lines = append(lines, sessionShowInvocationLines(invocations, width)...)
 		if page, found := pagination["invocations"]; found {
@@ -494,10 +495,14 @@ func sessionShowTimestampFieldLines(label, value string, width int) []string {
 }
 
 func sessionShowPricingFieldLines(field priceTextField, width int) []string {
+	return sessionShowPricingFieldLinesWithCase(field, width, false)
+}
+
+func sessionShowPricingFieldLinesWithCase(field priceTextField, width int, preserveCase bool) []string {
 	if width < 40 || statsVisibleWidth(field.label) <= min(16, max(10, width/5)) {
-		return sessionShowFieldLines(field.label, field.value, width)
+		return sessionShowFieldLinesWithCase(field.label, field.value, width, preserveCase)
 	}
-	lines := []string{"  " + sessionShowFit(field.label, width-2)}
+	lines := []string{"  " + sessionShowFit(sessionShowSafe(field.label), width-2)}
 	for _, line := range sessionShowWrap(field.value, width-4) {
 		lines = append(lines, "    "+line)
 	}
@@ -505,8 +510,15 @@ func sessionShowPricingFieldLines(field priceTextField, width int) []string {
 }
 
 func sessionShowFieldLines(label, value string, width int) []string {
+	return sessionShowFieldLinesWithCase(label, value, width, false)
+}
+
+func sessionShowFieldLinesWithCase(label, value string, width int, preserveCase bool) []string {
 	width = max(1, width)
-	label = strings.ToUpper(sessionShowSafe(label))
+	label = sessionShowSafe(label)
+	if !preserveCase {
+		label = strings.ToUpper(label)
+	}
 	value = sessionShowKnown(value)
 	if width < 40 {
 		lines := []string{sessionShowFit(label+":", width)}

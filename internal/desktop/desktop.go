@@ -366,7 +366,8 @@ func (s Service) RefreshQuotaCycle(ctx context.Context, root *quota.RefreshCore,
 	scheduler := quota.Scheduler{
 		Store: root.Store(), Interval: settings.ProbeInterval, MaxBackoff: maxBackoff, Now: s.now,
 		ClaudeHome: home, AntigravityHome: home, NewAntigravityProbe: s.NewAntigravityProbe,
-		ProbeCodex: s.QuotaProbeCodex, ProbeCodexCycle: s.QuotaProbeCodexCycle,
+		SampleUsagePending: usage.QuotaSampleUsagePending,
+		ProbeCodex:         s.QuotaProbeCodex, ProbeCodexCycle: s.QuotaProbeCodexCycle,
 		ProbeClaudeProse: s.QuotaProbeClaudeProse, ProbeClaudeIdentity: s.QuotaProbeClaudeIdentity,
 	}
 	c, g, outcome, err := scheduler.RunRefreshWithGuards(ctx, root, lock, trigger, gates)
