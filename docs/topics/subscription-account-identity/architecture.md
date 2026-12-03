@@ -81,7 +81,7 @@ created: 2026-11-17
 
 - 请求 id：`initialize`=1，`account/rateLimits/read`=2，`account/read`=3。任一侧到期才启动进程，只发送到期的请求，顺序为握手 → `account/read` → `rateLimits`。
 - **单 reader 分派**：一个 goroutine 逐行读 stdout 并解码 JSON-RPC 信封，按 id 投递给仍在等待的请求（每个请求一个容量为 1 的通道）；没有等待者的 id（超时后迟到的响应）直接丢弃，不解析 result。无法解码的行、读错误或 EOF 作为进程级致命事件广播给所有未完成的请求。
-- **截止**：进程截止 = 启动 + 5 s +（两侧都到期时再加 2 s）。`account/read` 的子截止为发送后 2 s（不超过进程剩余时间）；子截止到期时身份侧记 `probe_failed`，进程保留，继续发送 rateLimits。因此 rateLimits 拿到的剩余时间不少于当前实现（当前 5 s 同样包含启动与握手）。
+- **截止**：进程截止 = 启动 + 5 s +（两侧都到期时再加 5 s）。`account/read` 的子截止为发送后 5 s（不超过进程剩余时间；codex-cli 0.172.0 实测 `account/read` 需 1.2–1.9 s，原 2 s 会间歇性超时）；子截止到期时身份侧记 `probe_failed`，进程保留，继续发送 rateLimits。因此 rateLimits 拿到的剩余时间不少于当前实现（当前 5 s 同样包含启动与握手）。
 - **收尾**：最后一个需要的响应到达后关闭 stdin，`Wait` 受进程截止约束；`cmd.WaitDelay = 500 ms`，防止孙进程持有管道导致 `Wait` 不返回。进程在响应之后非零退出或被信号终止，已应答的各侧一律记失败（沿用 Codex PR #5 第六轮规则：崩溃进程的输出不得持久化）。
 - **致命事件归类**：启动失败、握手失败、应答前退出、截止到期、传输畸形时，本周期**到期且尚未成功的每一侧**各自记失败并按 A1.2 处理退避：畸形 → `parse_failed`，其余 → `probe_failed`。已经成功应答的一侧不受后续致命事件影响，除非进程随后非零退出（上一条）。
 - **调用者取消**：传入的 context 取消时杀进程；失败写入使用同一 context，通常不会落库；下个周期照常重试。不新增特殊处理。
@@ -93,19 +93,19 @@ created: 2026-11-17
 
 ### A1.5 周期总截止（R1-F10）
 
-- 既有总预算不变：Swift `EmbeddedHelperRunner.quotaRefreshTimeout = 40 s`。
-- Go 侧 `desktop quota-refresh` 在命令开始时设 `D = 开始 + 37 s` 的截止。打开 store、取锁、探测、告警评估及输出按此截止分配预算。调用者取消直接传入写操作。Swift 的 3 s 余量用于启动 helper 与完成进程交接。
+- 总预算以现行实现为准：Swift `EmbeddedHelperRunner.quotaRefreshTimeout = 55 s`（`apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift`）。
+- Go 侧 `desktop quota-refresh` 在命令开始时设 `D = 开始 + 50 s` 的截止（`quota.RefreshTimeout`）。打开 store、取锁、探测、告警评估及输出按此截止分配预算。调用者取消直接传入写操作。Swift 的 5 s 余量用于启动 helper 与完成进程交接。
 - **两客户端并行**：Codex 与 Claude 在两个 goroutine 中并行执行，各自内部顺序不变；进程内 per-client single-flight 不变；告警评估在两者都结束后进行。
 - **SQLite 写入与守卫预算（R1-F10）**。每次刷新写操作在入口设单调截止 `min(当前时刻 + 1 s, 父 context 的截止)`，使用同一写 context 获取专用 `*sql.Conn`、申请写锁并执行事务。写操作预算 `W = 1 s`。连接保存原 `busy_timeout`，本次以 `PRAGMA busy_timeout = 0` 禁用 SQLite 内部等待。Go 只在 `BEGIN IMMEDIATE` 返回 `SQLITE_BUSY` 且尚未开启事务时，在截止内等待下一次尝试。每次允许取锁前都核对截止和取消。截止后返回本次写操作已获得的原生 `SQLITE_BUSY`，尚无此错误时返回 `context.DeadlineExceeded`。调用者显式取消沿用 context 取消。获得写锁后再次核对截止和取消，迟到取锁直接进入回滚。事务体至多执行一次，提交出错沿用既有结果规则。
 - **SQLite 写入清理**。需要回滚时先执行 `ROLLBACK`，再恢复原 `busy_timeout`。`BEGIN IMMEDIATE` 的结果因取消或超时而不明确时，按可能已开启事务处理。回滚和恢复共用一个与写截止、调用者取消分离的清理 context，预算 `C = 1 s`。写步骤准入前合计预留 `W + C = 2 s`，包括提交后的设置恢复。清理结束前专用连接仍由本次操作持有。回滚或恢复任一失败时，通过 `Conn.Raw` 的回调返回 `driver.ErrBadConn` 丢弃物理连接。清理只负责释放事务和恢复连接设置，实际耗时单独记录。
 - 投递守卫（A5.7）每次获取预算 `G = 1 s`。首个允许的 Claude 周期将守卫初始化及续作计入首次 `G`，同一截止也约束取锁。一个周期包含一次序号写入（探测前），一次守卫对账（取守卫及一次 24 字节镜像写），一次 Codex 合并提交或失败记录，Claude 身份提交（取守卫并写入一次）、usage 提交或失败记录、至多一次闸门发布，以及一次告警修剪写入。
 - **阶段上限**：
   - 周期序号加守卫对账 `W + C + G + 0.1 = 3.1 s`。
-  - 探测阶段 `P = max(Codex 7 + 0.5 + (W + C), Claude 4 + 0.5 + G + (W + C) + 10 + 0.5 + 2 × (W + C)) = 22 s`。
+  - 探测阶段 `P = max(Codex 5 + 5 + 0.5 + (W + C), Claude 0.5 + 4 + 0.5 + G + 2 × (W + C) + (25 + 0.5 + 0.5 + (W + C))) = max(12.5 s, 38 s) = 38 s`，与 `internal/quota/refresh_schedule.go` 的 `refreshProbes` 一致。Codex 项为 rateLimits 5 s、`account/read` 5 s、进程退出 0.5 s 与一次合并提交；Claude 项为本地文件 0.5 s、`auth status` 4 s、进程退出 0.5 s、守卫 `G`，外层两个 `W + C` 分别预留身份提交和至多一次闸门发布（`canPublishGate` 成立时 usage 准入额外加一个 `W + C`），括号内为 `claudeUsageBudget`：`/usage` 25 s（`DefaultClaudeProseTimeout`）、其进程退出 0.5 s、本地补读 0.5 s 与额度提交的 `W + C`。
   - 告警评估与输出 `R = 0.5 + W + C = 2.5 s`。
 - **锁等待**为 `min(20 s, D − now − (W + C + G + 0.1 s) − P − R)`。结果不大于 0 时返回既有 `ErrStateBusy`，零进程、零刷新写入。
 - **退场条件**：每一步开始前核对 `剩余时间 ≥ 该步上限 + 其后必需写入`，不满足则跳过该步及之后的探测，不记尝试时间；周期序号写入失败 → 整个周期不探测；Claude 身份提交失败 → 本周期不启动 usage；任何守卫提交失败 → 不写失败记录（下个周期照常重试）。
-- **最坏阶段预算**。打开 store 和等待 refresh 锁共分配 `37 − 3.1 − 22 − 2.5 = 9.4 s`。持锁周期分配 27.6 s，包含各写步骤的清理。总计 37 s，Swift 总预算为 40 s。第二个 helper 的锁等待到截止仍未取得时返回 busy，零探测、零刷新写入，App 继续读取订阅段。投递守卫竞争时按截止放弃 Claude 身份提交。验收分别检查各阶段的截止准入和受控时钟的 37 s 组合，再单独记录真实时钟下的等待结束、SQLite 返回、清理及 helper 完成时间。
+- **最坏阶段预算**。打开 store 和等待 refresh 锁共分配 `50 − 3.1 − 38 − 2.5 = 6.4 s`。持锁周期分配 43.6 s，包含各写步骤的清理。总计 50 s，Swift 总预算为 55 s。第二个 helper 的锁等待到截止仍未取得时返回 busy，零探测、零刷新写入，App 继续读取订阅段。投递守卫竞争时按截止放弃 Claude 身份提交。验收分别检查各阶段的截止准入和受控时钟的 50 s 组合，再单独记录真实时钟下的等待结束、SQLite 返回、清理及 helper 完成时间。
 
 ## A2 Codex 身份（account/read）
 
@@ -118,7 +118,7 @@ created: 2026-11-17
 
 ### A2.1 关联判定与绑定（R1-F4）
 
-- **证据**：同一个 app-server 进程内，`account/read` 与 `rateLimits` 都成功应答、都给出 schema 声明的共同稳定键，且值逐字节相等。邮箱、套餐、工作区名相等或同一进程本身都不构成证据。schema 没有该键时恒为 `unconfirmed`（当前事实）。
+- **证据**：同一个 app-server 进程内，`account/read` 与 `rateLimits` 都成功应答、都给出 schema 声明的共同稳定键，且值逐字节相等。邮箱、套餐、工作区名相等或同一进程本身都不构成证据。schema 没有该键时恒为 `unconfirmed`。codex-cli 0.172.0 的 experimental schema 声明了 `workspaceRouting.chatgptAccountId`，与 rateLimits `accountId` 为同一值，已冻结为 `internal/quota/testdata/codex-identity-schema-0.172.0.json` 的 `certified_common_key`；稳定 schema 与 0.169.1 逐字节相同、不含该键。该字段消失时退回 `unconfirmed`。
 - **原子提交**：两侧都在同一进程成功时，身份行、usage（窗口记录、修剪、envelope）与关联判定在**同一个写事务** `CommitCodexCycle(cycleSeq, cycleAt, identity, usage, evidence)` 中提交；证据成立时写 `association = 'confirmed'`、`association_cycle_seq = cycleSeq`，否则写空。任一侧失败时不写 `confirmed`。
 - **自动降级**：只有身份单独成功的提交、只有 usage 单独成功的提交（包括 `PutEnvelope` 路径）、`discardOnAccountChange` 触发的丢弃，都在各自的事务里把 `association` 清空。失败写入不清空，因为它不替换任何一侧，由下一条投影条件约束。
 - **投影**：`identity.quota_association = "confirmed"` 当且仅当 `association = 'confirmed'`，且身份 `success_cycle_seq`、envelope `cycle_seq` 都等于 `association_cycle_seq`（按周期序号而非墙钟比较，同刻或回拨的两个周期不会被当成同一周期），且身份 `freshness = current`（含门禁重新验证地板，A5.2），且本次投影门禁通过；身份为 `identified` 但不满足这些条件时为 `"unconfirmed"`；其余为 null。
@@ -567,7 +567,7 @@ App 持守卫期间只做本地校验并发起提交，解锁后等待回调。h
 | `identity` | `state`、`freshness`、`current_until`、`email_masked`；仅 Codex 另写 `quota_association` | 仅 large |
 | 不写入 | `organization_kind`、`organization_name`、`identity.plan_display`、Claude 的 `quota_association`（恒为 null，不写键）、`identity.observed_at`、`attempted_at`、`failure*`、`source` | — |
 
-- **Codex 关联提示的最小决定（Widget UX §7）**：App Group 只为 Codex 写入既有两态枚举 `quota_association`，取值 `confirmed` 或 `unconfirmed`，按 A10 原样复制，不新增取值。它不含账号、邮箱或组织信息，不改变 D1：只有 large 读取，且只在当前登录行可见时使用；small 与 medium 不读；组织资料仍不写入。Widget large 的 Codex 登录行仅当该值恰为 `confirmed` 时省略 `与额度关联未确认`；`unconfirmed`、显式 null、缺键（旧快照）或无法识别的值一律按未确认渲染，与 UX "快照缺少证明时按未确认渲染"一致。当前样本没有共同键，实际总是未确认。
+- **Codex 关联提示的最小决定（Widget UX §7）**：App Group 只为 Codex 写入既有两态枚举 `quota_association`，取值 `confirmed` 或 `unconfirmed`，按 A10 原样复制，不新增取值。它不含账号、邮箱或组织信息，不改变 D1：只有 large 读取，且只在当前登录行可见时使用；small 与 medium 不读；组织资料仍不写入。Widget large 的 Codex 登录行仅当该值恰为 `confirmed` 时省略 `与额度关联未确认`；`unconfirmed`、显式 null、缺键（旧快照）或无法识别的值一律按未确认渲染，与 UX "快照缺少证明时按未确认渲染"一致。codex-cli 0.172.0 起有共同键（A2.1），同一账号会显示为已确认。
 - **Widget 显示邮箱的条件**：`state = identified`、`freshness = current`、`current_until` 可解析且 **entry 的 `date`** 早于它，三者同时满足；否则省略该行。视图只用 `entry.date` 判断，不调用 `Date()`。small 与 medium 不读取 `identity`。旧 App Group 文件缺这些字段时省略该行；`plan_display` 缺键时回退 `plan`。
 - **到期 entry（R1-F3）**：`QuotaTimelineProvider.timeline` 现在只返回一个 entry，并在 3–5 分钟后刷新（`WidgetTimelinePolicy`）。改为：取 `refresh = refreshDate(...)`；若 large 配置下当前登录行可见，且 `now < current_until < refresh`，返回两个 entry——`[entry(date: now)，entry(date: current_until)]`，第二个用同一快照生成，因 `entry.date ≥ current_until` 不含邮箱，策略仍为 `.after(refresh)`。若 `current_until ≤ now`，唯一的 entry 不含邮箱。WidgetKit 因此在到期那一刻切换到不含邮箱的 entry，不会多显示数分钟。
 - **订阅段单调安装（R1-F3）**：`DesktopRefreshCoordinator` 保存当前已安装订阅段的投影键。所有安装入口统一经过 `installSubscription(candidate, into:)`：`installServingPublication`（包括 `releasePublications` 释放的 held publication）、`publishStandaloneQuota`、完整刷新中的 quota 结果。
@@ -653,7 +653,7 @@ App 持守卫期间只做本地校验并发起提交，解锁后等待回调。h
      - 持锁方挂起时删除并重建世代镜像，helper 在两个连续周期均竞争失败。持锁方释放后 helper 才能执行失效。
      - 持锁方启动执行 `exec` 的子进程。确认子进程完成 `exec` 并保持存活后，持锁方只关闭自身描述符。另一个进程能立即获取守卫，以验证 `O_CLOEXEC`。
 - **独立守卫初始化及排空组合**。分别在暂存文件、`XATTR_CREATE` 成功但根目录尚未同步、绑定同步、发布正式名、清除暂存名和镜像同步后注入中断。验证续作只使用已绑定 inode。单独注入续作的根目录同步失败，断言正式名仍缺失且绑定保留。比较 Go 与 Swift 对根别名、根替换、错误 mode／属主／链接数、符号链接、无效绑定以及守卫丢失或被替换的判定。持旧 inode 时创建同名替代品，断言零失效提交、零 Claude 通知调用、绑定保留和既有 warning。验证 App 前后根目录及扩展属性相同。组合中对既有 v36 根先只读打开，关闭 Store 与池后保留 SQLite 连接，再验证实际 refresh 能取投递守卫，排空仍等待保留连接。释放所有连接后，根目录的排空租约与投递守卫持有者可同时存在。
-- **SQLite 预算（R1-F10）**。用另一连接覆盖无争用、截止前释放、持续持锁、较短父截止、取消与迟到唤醒。核对截止后停止授权取锁、迟到取得的锁先回滚、事务体至多一次、连接原有 `busy_timeout` 恢复，以及 Claude 身份提交受阻时本周期零 usage。分别注入回滚和恢复失败，断言丢弃受影响的物理连接，另一连接可以立即获得写锁，后续池租约使用正常 `busy_timeout`。用受控时钟给每次写入注入 `W + C`，包括最后一次告警修剪回滚和完整的 `C` 清理等待。验证各阶段合计 37 s、refresh 锁等待到 9.4 s 截止、预算不足时返回 busy 且零进程、零刷新写入。分开记录真实时钟的放弃观测、SQLite 返回、清理和进程退出耗时。
+- **SQLite 预算（R1-F10）**。用另一连接覆盖无争用、截止前释放、持续持锁、较短父截止、取消与迟到唤醒。核对截止后停止授权取锁、迟到取得的锁先回滚、事务体至多一次、连接原有 `busy_timeout` 恢复，以及 Claude 身份提交受阻时本周期零 usage。分别注入回滚和恢复失败，断言丢弃受影响的物理连接，另一连接可以立即获得写锁，后续池租约使用正常 `busy_timeout`。用受控时钟给每次写入注入 `W + C`，包括最后一次告警修剪回滚和完整的 `C` 清理等待。验证各阶段合计 50 s、refresh 锁等待到 6.4 s 截止、预算不足时返回 busy 且零进程、零刷新写入。分开记录真实时钟的放弃观测、SQLite 返回、清理和进程退出耗时。
 - **Codex 假进程**：身份静默、身份迟到（子截止后到达且被丢弃）、身份畸形、握手前退出、应答后非零退出、调用者取消；rateLimits 拿到的剩余时间 ≥ 当前实现；致命事件下两侧都推进各自退避；`WaitDelay` 生效。
 - 门禁关闭时进程计数为零；手动刷新不绕过身份退避。
 - A2.1 关联降级矩阵（带共同键的假 schema），含两个周期墙钟相同、序号不同的情形。
