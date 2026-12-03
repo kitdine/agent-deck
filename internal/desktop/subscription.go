@@ -77,6 +77,7 @@ type SubscriptionWindow struct {
 	// it actually displays -- not the client as a whole -- needs each
 	// window's own instant, not the client's.
 	ObservedAt *string `json:"observed_at"`
+	Shared     bool    `json:"shared"`
 	// Source is this window's own provenance, additive for the same reason
 	// as ObservedAt: a status-line refresh that updates only one Claude
 	// window leaves the other stored window from the prose route (C5), and
@@ -352,7 +353,7 @@ func subscriptionClient(ctx context.Context, qs *quota.SnapshotReader, tx *sql.T
 	var observedResetAt time.Time
 	for i := range windows {
 		w := windows[i]
-		out.Windows = append(out.Windows, subscriptionWindow(w))
+		out.Windows = append(out.Windows, subscriptionWindow(client, w))
 		if tightest == nil || w.UsedPercent > tightest.UsedPercent {
 			tightest = &windows[i]
 		}
@@ -400,8 +401,15 @@ func newestWindowSource(windows []quota.Window) (quota.Source, time.Time) {
 	return best.Source, best.ObservedAt
 }
 
-func subscriptionWindow(w quota.Window) SubscriptionWindow {
+func subscriptionWindow(client quota.Client, w quota.Window) SubscriptionWindow {
 	out := SubscriptionWindow{Key: w.WindowKey, UsedPercent: &w.UsedPercent, ResetsAt: timeText(w.ResetsAt), ObservedAt: timeText(w.ObservedAt), Source: sourceText(w.Source)}
+	// Only registered account-wide windows have shared-pool evidence.
+	switch client {
+	case quota.ClientCodex:
+		out.Shared = w.WindowKey == "codex" || w.WindowKey == "codex_secondary"
+	case quota.ClientClaude:
+		out.Shared = w.WindowKey == quota.ClaudeWindowFiveHour || w.WindowKey == quota.ClaudeWindowSevenDay
+	}
 	if w.Label != "" {
 		label := w.Label
 		out.Label = &label

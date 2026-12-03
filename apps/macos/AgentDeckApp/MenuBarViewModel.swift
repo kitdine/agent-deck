@@ -1,4 +1,4 @@
-import AgentDeckShared
+@_spi(DesktopApp) import AgentDeckShared
 import AppKit
 import Foundation
 import Observation
@@ -375,6 +375,7 @@ final class MenuBarViewModel {
 	let sessionScope: SessionScopeController
 
 	var selectedClient = "all"
+	@ObservationIgnored private var explicitRefreshPending = false
 	var selectedPeriod = "today"
 	var selectedPanel: MenuBarPanel = .quota
 
@@ -762,8 +763,7 @@ final class MenuBarViewModel {
 	// MARK: Filters
 
 	var clientTabs: [FilterOption] {
-		let clients = snapshot?.usage.presentation.scopes.map(\.client) ?? []
-		return (clients.isEmpty ? ["all", "codex", "claude"] : clients).map { client in
+		DesktopSessionScopeSelectionV1.clients.map { client in
 			FilterOption(id: client, label: clientLabel(client), value: money(client: client, period: selectedPeriod).text(compact: true))
 		}
 	}
@@ -815,7 +815,11 @@ final class MenuBarViewModel {
 	}
 
 	var quotaClients: [DesktopSubscriptionClientV1] {
-		snapshot?.subscription.clients ?? []
+		guard let subscription = snapshot?.subscription else { return [] }
+		return DesktopSubscriptionClientV1.supportedClients.compactMap { client in
+			guard subscription.selectedClients?.contains(client) != false else { return nil }
+			return subscription.clients.first { $0.client == client }
+		}
 	}
 
 	var activeScope: DesktopUsageScopeV1? {
@@ -1619,7 +1623,8 @@ final class MenuBarViewModel {
 				code: check.code, count: check.count, supportedCount: check.supportedCount,
 				cause: healthCause(check),
 				recoveryProse: check.code == "schema_ahead" ? t(DesktopCopy.schemaSignalRecovery) : healthNextCopy(check.reason),
-				reasonLabel: healthSourceLocation(check) ?? healthReasonCopy(check.reason),
+				reasonLabel: healthSourceLocation(check) ?? healthReasonCopy(check.reason)
+					?? check.reason.flatMap { DesktopCopy.healthManagedClientKeys[$0].map { t($0) } },
 				effect: healthEffectCopy(check.reason),
 				actionLabel: action?.label,
 				actionContent: action?.content
@@ -1638,6 +1643,10 @@ final class MenuBarViewModel {
 			return t(check.reason.flatMap { DesktopCopy.healthSourceReasonKeys[$0] } ?? DesktopCopy.healthSourceReason)
 		}
 		if let reason = check.reason, let copy = healthCauseCopy(reason, resource: check.resource) { return copy }
+		if check.name == "managed_command_owner", check.code == "managed_command_owner_mismatch",
+			let reason = check.reason, DesktopCopy.healthManagedClientKeys[reason] != nil {
+			return t(reason == "antigravity" ? DesktopCopy.healthAntigravityOwnerCause : DesktopCopy.healthMixedOwnerCause)
+		}
 		if let code = check.code, let key = DesktopCopy.healthCodeCauseKeys[code] { return t(key) }
 		if check.code == "schema_ahead", let stored = check.count, let supported = check.supportedCount {
 			return t(DesktopCopy.schemaSignalCause, Int64(stored), Int64(supported))
@@ -1790,6 +1799,20 @@ final class MenuBarViewModel {
 		Task { await coordinator.requestFullRefresh(trigger: .manual) }
 	}
 
+	func refreshFromKeyboard() {
+		guard !switchPresentation.blocksSurface, !isRefreshing else { return }
+		Task { await coordinator.requestFullRefresh(trigger: .keyboardRefresh) }
+	}
+
+	func refreshFromButton() {
+		guard !switchPresentation.blocksSurface, !isRefreshing, !explicitRefreshPending else { return }
+		explicitRefreshPending = true
+		Task {
+			defer { explicitRefreshPending = false }
+			await coordinator.requestExplicitManualRefresh()
+		}
+	}
+
 	func sectionIsExpanded(_ id: String) -> Bool {
 		!collapsedSectionIDs.contains(id)
 	}
@@ -1826,6 +1849,7 @@ final class MenuBarViewModel {
 	func clientLabel(_ value: String) -> String {
 		switch value {
 		case "all": t(DesktopCopy.clientAll)
+		case "antigravity": "Antigravity"
 		default: DesktopPresentationModelV1.clientDisplayLabel(value)
 		}
 	}

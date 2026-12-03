@@ -299,13 +299,12 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 
 		XCTAssertEqual(alerts, [
 			DesktopQuotaAlertV1(id: "qa1.abc", kind: .threshold, client: "codex", label: "GPT-5 Codex", windowMinutes: 300, usedPercent: 80, threshold: 75),
-			DesktopQuotaAlertV1(id: "qa1.def", kind: .reset, client: "claude", usedPercent: 3),
 		])
 
 		let invocations = await process.recordedInvocations()
 		XCTAssertEqual(invocations.map(\.arguments), [
 			["--format", "json", "desktop", "quota-refresh"],
-			["--format", "json", "desktop", "quota-refresh", "--manual"],
+			["--format", "json", "desktop", "quota-refresh", "--legacy-manual"],
 		])
 		XCTAssertTrue(invocations.allSatisfy { $0.environment["HOME"] == "/tmp/isolated-home" })
 		XCTAssertTrue(invocations.allSatisfy { $0.timeout == EmbeddedHelperRunner.quotaRefreshTimeout })
@@ -321,9 +320,29 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 		XCTAssertEqual(good.first?.stateRootID, "7:9")
 		XCTAssertEqual(good.first?.generation, 42)
 		let bad = await runner.refreshQuota(manual: false)
-		XCTAssertEqual(bad.map(\.id), ["qa2.bad", "legacy"])
+		XCTAssertEqual(bad.map(\.id), ["legacy"])
 		XCTAssertNil(bad.first?.generation)
 		XCTAssertNil(bad.first?.stateRootID)
+	}
+
+	func testQuotaAntigravityBindsIndependentProofsAndOnlyExplicitUsesManualFlag() async throws {
+		let payload = Data(#"{"data":{"state_root_ids":{"claude":false,"antigravity":"8:10"},"state_root_id":"7:9","alerts":[{"id":"claude","kind":"reset","client":"claude","used_percent":0,"generation":17},{"id":"agy","kind":"reset","client":"antigravity","used_percent":0,"generation":42,"state_root_id":"injected"},{"id":"codex","kind":"reset","client":"codex","used_percent":0}]}}"#.utf8)
+		let process = RecordingHelperProcess(behaviors: [
+			.output(HelperProcessOutput(exitStatus: 0, stdout: payload)),
+			.output(HelperProcessOutput(exitStatus: 0, stdout: payload)),
+			.output(HelperProcessOutput(exitStatus: 0, stdout: Data(#"{"data":{"state_root_id":"7:9","alerts":[{"id":"agy","kind":"reset","client":"antigravity","used_percent":0,"generation":42}]}}"#.utf8))),
+		])
+		let runner = try makeRunner(process: process)
+		let alerts = await runner.refreshExplicitQuota()
+		XCTAssertEqual(alerts.map(\.id), ["agy", "codex"])
+		XCTAssertEqual(alerts[0].stateRootID, "8:10")
+		XCTAssertEqual(alerts[0].generation, 42)
+		XCTAssertNil(alerts[1].stateRootID)
+		_ = await runner.refreshLocalQuota()
+		let legacy = await runner.refreshQuota(manual: true)
+		XCTAssertTrue(legacy.isEmpty)
+		let invocations = await process.recordedInvocations()
+		XCTAssertEqual(invocations.map { $0.arguments.last }, ["--manual", "--local-only", "--legacy-manual"])
 	}
 
 	func testQuotaAlertAcknowledgementPassesEveryIDAndSkipsAnEmptyBatch() async throws {

@@ -3,6 +3,37 @@ import XCTest
 @testable import AgentDeckShared
 
 final class DesktopWireTests: XCTestCase {
+	func testAntigravitySubscriptionDecodesProducerWindowsAndLocalizesUnknownTokens() throws {
+		typealias Object = [String: Any]
+		let fixture = try desktopFixtureData("subscription-antigravity.json")
+		let decoder = JSONDecoder()
+		let producer = try decoder.decode(DesktopSubscriptionSnapshotV1.self, from: fixture)
+		let client = try XCTUnwrap(producer.clients.first)
+		XCTAssertEqual(producer.selectedClients, ["antigravity"])
+		XCTAssertEqual(client.client, "antigravity")
+		XCTAssertEqual(client.windows.map(\.usedPercent), [nil, 0])
+		XCTAssertEqual(client.windows.map(\.remainingAmount), [120, nil])
+		XCTAssertEqual(client.windows.map(\.source), [.antigravityStatusLine, .antigravityQuota])
+		XCTAssertEqual(client.windows.map(\.shared), [false, false])
+		XCTAssertEqual(client.tightestWindowKey, client.windows.last?.key)
+
+		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture) as? Object)
+		var clients = try XCTUnwrap(object["clients"] as? [Object])
+		var windows = try XCTUnwrap(clients[0]["windows"] as? [Object])
+		windows[0]["used_percent"] = -1
+		windows[0]["source"] = "future-sensitive-source"
+		windows[0]["resets_at_reason"] = "future-sensitive-reason"
+		windows[1]["used_percent"] = 101
+		clients[0]["windows"] = windows
+		clients[0]["failure"] = "future-failure"
+		object["clients"] = clients
+		let decoded = try decoder.decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: object))
+		XCTAssertEqual(decoded.clients[0].windows.map(\.usedPercent), [nil, nil])
+		XCTAssertEqual(decoded.clients[0].windows[0].source, .unrecognized)
+		XCTAssertEqual(decoded.clients[0].windows[0].resetsAtReason, .unrecognized)
+		XCTAssertEqual(decoded.clients[0].failure, .unrecognized)
+		XCTAssertEqual(decoded.clients[0].windows[0].remainingAmount, 120)
+	}
 	func testOptionalRequestPricingReplaysIdenticalWidgetProjection() throws {
 		let base = try desktopFixtureData("snapshot-complete.json")
 		let legacy = try decodeDesktopWireEnvelopeV1(base)
@@ -253,10 +284,10 @@ final class DesktopWireTests: XCTestCase {
 	}
 
 	/// The Widget batch is one helper process: `session-scope --batch` for the
-	/// scope, answered as nine views; anything else is malformed.
-	func testBatchReadStartsOneHelperAndDecodesItsNineViews() async throws {
+	/// scope, answered as twelve views; anything else is malformed.
+	func testBatchReadStartsOneHelperAndDecodesItsTwelveViews() async throws {
 		let views = try WidgetBatchFixture.load().batches["auxiliary"] ?? []
-		XCTAssertEqual(views.count, 9)
+		XCTAssertEqual(views.count, 12)
 		let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(views))
 		func stdout(command: String) throws -> Data {
 			try JSONSerialization.data(withJSONObject: ["schema_version": 1, "command": command,
@@ -387,8 +418,8 @@ final class DesktopWireTests: XCTestCase {
 
         let periods = complete.data.sessions.periods
         XCTAssertTrue(periods.available)
-        XCTAssertEqual(periods.items.count, 9)
-        XCTAssertEqual(Set(periods.items.map(\.client)), ["all", "codex", "claude"])
+        XCTAssertEqual(periods.items.count, 12)
+        XCTAssertEqual(Set(periods.items.map(\.client)), ["all", "codex", "claude", "antigravity"])
 		let todayAll = try XCTUnwrap(periods.items.first { $0.period == "today" && $0.client == "all" })
 		XCTAssertGreaterThanOrEqual(todayAll.sessions, 0)
 		XCTAssertGreaterThanOrEqual(todayAll.medianDurationSeconds, 0)
@@ -402,6 +433,8 @@ final class DesktopWireTests: XCTestCase {
 			"7d/all", "7d/codex", "7d/claude",
 			"30d/all", "30d/codex", "30d/claude",
 		]
+		// This snapshot's Antigravity scope has no native records. The joint
+		// serving batch fixture exercises nonempty Antigravity Work Signals.
 		XCTAssertEqual(workSignals.activity.items.map { $0.period + "/" + $0.client }, signalKeys)
 		XCTAssertEqual(workSignals.workflow.items.map { $0.period + "/" + $0.client }, signalKeys)
 		XCTAssertEqual(workSignals.tooling.items.map { $0.period + "/" + $0.client }, signalKeys)
@@ -569,10 +602,10 @@ final class DesktopWireTests: XCTestCase {
 		let complete = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
 		let presentation = complete.data.usage.presentation
 		XCTAssertTrue(presentation.available)
-		XCTAssertEqual(presentation.scopes.map(\.client), ["all", "codex", "claude"])
+		XCTAssertEqual(presentation.scopes.map(\.client), ["all", "codex", "claude", "antigravity"])
 		XCTAssertTrue(presentation.clientSubtotals.available)
-		XCTAssertEqual(presentation.clientSubtotals.items.count, 6)
-		for scope in presentation.scopes {
+		XCTAssertEqual(presentation.clientSubtotals.items.count, 9)
+		for scope in presentation.scopes where scope.periods.available {
 			XCTAssertEqual(scope.periods.items.map(\.period), ["today", "7d", "30d"], scope.client)
 			XCTAssertEqual(scope.daily.items.count, 90, scope.client)
 			let hourly = try XCTUnwrap(scope.hourly, scope.client)
@@ -612,13 +645,13 @@ final class DesktopWireTests: XCTestCase {
 		XCTAssertFalse(todayProjects.isEmpty)
 		XCTAssertGreaterThan(todayProjects[0].durationSeconds, 0)
 
-		// The exact nine session records, so a dropped or duplicated key fails.
+		// The exact twelve session records, so a dropped or duplicated key fails.
 		XCTAssertEqual(
 			complete.data.sessions.periods.items.map { $0.period + "/" + $0.client },
 			[
-				"today/all", "today/codex", "today/claude",
-				"7d/all", "7d/codex", "7d/claude",
-				"30d/all", "30d/codex", "30d/claude",
+				"today/all", "today/codex", "today/claude", "today/antigravity",
+				"7d/all", "7d/codex", "7d/claude", "7d/antigravity",
+				"30d/all", "30d/codex", "30d/claude", "30d/antigravity",
 			]
 		)
 	}
@@ -651,7 +684,7 @@ final class DesktopWireTests: XCTestCase {
 	func testEmptyClientFixtureReportsUnavailableFamiliesRatherThanZeros() throws {
 		let envelope = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-empty-client.json"))
 		let scopes = envelope.data.usage.presentation.scopes
-		XCTAssertEqual(scopes.map(\.client), ["all", "codex", "claude"])
+		XCTAssertEqual(scopes.map(\.client), ["all", "codex", "claude", "antigravity"])
 		let empty = try XCTUnwrap(scopes.first { $0.client == "claude" })
 		XCTAssertFalse(empty.periods.available)
 		XCTAssertTrue(empty.periods.items.isEmpty)
@@ -706,7 +739,7 @@ final class DesktopWireTests: XCTestCase {
 	func testPresentMalformedSubscriptionFieldsAreRejected() throws {
 		let complete = try desktopFixtureData("snapshot-complete.json")
 		let mutations: [(String, (inout [String: Any]) -> Void)] = [
-			("reason outside the closed set", { $0["failure"] = "unavailable" }),
+			("non-string reason", { $0["failure"] = 42 }),
 			("tightest window not among the windows", { $0["tightest_window_key"] = "missing" }),
 			("malformed timestamp", { $0["observed_at"] = "2026-08-13 09:58:00" }),
 			("unknown client", { $0["client"] = "gemini" }),

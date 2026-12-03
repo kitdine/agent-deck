@@ -5,6 +5,23 @@ import XCTest
 @testable import AgentDeck
 @testable import AgentDeckShared
 
+private actor ChromeQuotaModeRecorder: DesktopQuotaRefreshing {
+	private(set) var modes: [String] = []
+
+	func refreshQuota(manual: Bool) async -> [DesktopQuotaAlertV1] {
+		modes.append(manual ? "legacy" : "periodic")
+		return []
+	}
+
+	func refreshExplicitQuota() async -> [DesktopQuotaAlertV1] {
+		modes.append("explicit")
+		return []
+	}
+
+	func acknowledgeQuotaAlerts(ids: [String]) async {}
+	func fetchSubscription() async -> DesktopSubscriptionSnapshotV1? { nil }
+}
+
 private final class ClientFilterBoundsCapture: @unchecked Sendable {
 	private let lock = NSLock()
 	private var stored: [String: CGRect] = [:]
@@ -227,6 +244,7 @@ final class MenuBarChromeTests: XCTestCase {
 		window.contentView = container
 		window.makeKeyAndOrderFront(nil)
 		Self.retainedFocusWindows.append(window)
+		defer { window.orderOut(nil) }
 
 		func renderState() throws -> UUID {
 			hosting.layoutSubtreeIfNeeded()
@@ -238,8 +256,7 @@ final class MenuBarChromeTests: XCTestCase {
 
 		_ = try renderState()
 		let button = try XCTUnwrap(findRefreshButton(in: hosting))
-		XCTAssertEqual(button.keyEquivalent, "r")
-		XCTAssertEqual(button.keyEquivalentModifierMask, NSEvent.ModifierFlags.command)
+		XCTAssertTrue(button.keyEquivalent.isEmpty)
 		XCTAssertTrue(window.makeFirstResponder(button))
 		XCTAssertTrue(window.firstResponder === button, "Retry must receive actual AppKit first-responder focus")
 		let errorIdentity = try renderState()
@@ -285,6 +302,36 @@ final class MenuBarChromeTests: XCTestCase {
 			if let result = findRefreshButton(in: child) { return result }
 		}
 		return nil
+	}
+
+	func testNativeRefreshButtonSeparatesGenericActionFromAccessibilityPress() async throws {
+		let quota = ChromeQuotaModeRecorder()
+		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
+		let model = await makeModel(host: host, quotaRefresher: quota)
+		await model.coordinator.refresh(manualQuota: false)
+		let hosting = NSHostingView(rootView: MenuBarSurfaceView(model: model))
+		hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 760)
+		hosting.layoutSubtreeIfNeeded()
+		hosting.displayIfNeeded()
+		let button = try XCTUnwrap(findRefreshButton(in: hosting))
+		func waitForModes(_ count: Int) async -> [String] {
+			let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+			while ContinuousClock.now < deadline {
+				let modes = await quota.modes
+				if modes.count >= count, !model.isRefreshing, button.isEnabled { return modes }
+				try? await Task.sleep(for: .milliseconds(10))
+			}
+			return await quota.modes
+		}
+
+		button.performClick(nil)
+		let afterClick = await waitForModes(2)
+		XCTAssertEqual(afterClick, ["periodic", "legacy"])
+		hosting.layoutSubtreeIfNeeded()
+		XCTAssertTrue(button.accessibilityPerformPress())
+		_ = button.accessibilityPerformPress()
+		let afterPress = await waitForModes(3)
+		XCTAssertEqual(afterPress, ["periodic", "legacy", "explicit"])
 	}
 
 	func testFixedHeightPopoverPinsHeaderToTheTopEdge() async throws {
@@ -1051,7 +1098,7 @@ final class MenuBarChromeTests: XCTestCase {
 	/// the native widths in both shipped languages. The selection lists no
 	/// session yet carries work signals — the state the note explains.
 	func testClientFiltersKeepEveryTargetInsideTheAvailableWidth() async throws {
-		for width: CGFloat in [280, 420] {
+		for width: CGFloat in [220, 280, 420] {
 			let available = width - 2 * MenuBarGeometry.padding
 			for language in ["en", "zh-Hans"] {
 				for largeValues in [false, true] {
@@ -1062,6 +1109,7 @@ final class MenuBarChromeTests: XCTestCase {
 							FilterOption(id: "all", label: language == "en" ? "All" : "全部", value: values[0]),
 							FilterOption(id: "codex", label: "Codex", value: values[1]),
 							FilterOption(id: "claude", label: "Claude", value: values[2]),
+							FilterOption(id: "antigravity", label: "Antigravity", value: largeValues ? "≈US$345.67" : "—"),
 						]
 						let capture = ClientFilterBoundsCapture()
 						let root = MenuBarClientFilters(options: options, selectedID: "all", select: { _ in })
@@ -1081,6 +1129,10 @@ final class MenuBarChromeTests: XCTestCase {
 						let label = "\(language), \(width)pt, large values \(largeValues), large type \(largeType)"
 						let frames = capture.frames
 						XCTAssertEqual(Set(frames.keys), Set(options.map(\.id)), label)
+						if let all = frames["all"], let agy = frames["antigravity"] {
+							if width == 220 { XCTAssertNotEqual(all.midY, agy.midY, label) }
+							else { XCTAssertEqual(all.midY, agy.midY, accuracy: 0.5, label) }
+						}
 						for option in options {
 							guard let frame = frames[option.id] else { continue }
 							XCTAssertGreaterThanOrEqual(frame.minX, -0.5, "\(option.id): \(label)")
@@ -2171,7 +2223,7 @@ extension MenuBarChromeTests {
 				"signed_out": "Signed out of the subscription; earlier quota discarded",
 				"non_subscription": "Switched to a non-subscription sign-in; earlier quota discarded",
 				"identity_key_reset": "Cannot compare with the earlier sign-in; earlier quota discarded",
-				"from_a_newer_producer": "Sign-in context changed; earlier quota discarded",
+				"from_a_newer_producer": "Unavailable",
 			],
 			"zh-Hans": [
 				"context_changed": "登录上下文已变化，旧额度已失效",
@@ -2764,6 +2816,20 @@ extension MenuBarChromeTests {
 		XCTAssertEqual(panel.cardRows(card), [.discarded, .signIn])
 		XCTAssertEqual(panel.headerCaption(card, now: now).text, "—")
 		XCTAssertEqual(panel.headerCaption(card, now: now).help, "—")
+	}
+
+	func testFreshAntigravityCreditsStayVisibleWithDiscardedWindows() throws {
+		let panel = QuotaPanelView(clients: [])
+		var fields: [String: Any] = [
+			"observed_at": NSNull(), "windows": [] as [[String: Any]],
+			"tightest_window_key": NSNull(),
+			"quota_context": ["invalidated_at": "2026-11-19T10:00:00Z", "reason": "non_subscription"],
+			"credits_reported": true, "credits_source": "antigravity_credits",
+		]
+		XCTAssertEqual(panel.cardRows(try quotaClient("antigravity", extra: fields)), [.discarded, .credits, .signIn])
+
+		fields["credits_source"] = NSNull()
+		XCTAssertEqual(panel.cardRows(try quotaClient("antigravity", extra: fields)), [.discarded, .signIn])
 	}
 
 	func testUnifiedSignInDetailsForBothClients() throws {

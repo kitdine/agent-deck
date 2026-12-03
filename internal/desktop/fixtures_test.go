@@ -13,6 +13,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/doctor"
 	"github.com/kitdine/agent-deck/internal/hookrefusal"
 	"github.com/kitdine/agent-deck/internal/output"
+	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
 )
@@ -37,6 +38,7 @@ func TestCanonicalFixturesAreReproducibleProducerOutput(t *testing.T) {
 		{name: "snapshot-partial.json", build: buildPartialFixture},
 		{name: "snapshot-empty-client.json", build: buildEmptyClientFixture},
 		{name: "snapshot-schema-ahead.json", build: buildSchemaAheadFixture},
+		{name: "subscription-antigravity.json", build: buildAntigravitySubscriptionFixture},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			generated := fixture.build(t)
@@ -60,6 +62,44 @@ func TestCanonicalFixturesAreReproducibleProducerOutput(t *testing.T) {
 			}
 		})
 	}
+}
+
+func buildAntigravitySubscriptionFixture(t *testing.T) string {
+	t.Helper()
+	core := openSubscriptionStore(t)
+	home := t.TempDir()
+	config := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(config), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saveQuotaSettings(t, core, func(settings *quota.Settings) {
+		settings.ProbeEnabled, settings.ProbeClients = true, []quota.Client{quota.ClientAntigravity}
+	})
+	amount := int64(120)
+	recordQuotaWindow(t, core, quota.Observation{
+		Client: quota.ClientAntigravity, Source: quota.SourceAntigravityStatusLine, WindowKey: "fixture-unknown-percent",
+		Label: "Quota window", WindowMinutesReason: quota.ReasonNotReported, ObservedAt: fixtureNow, RemainingAmount: &amount,
+	})
+	recordQuotaWindow(t, core, quota.Observation{
+		Client: quota.ClientAntigravity, Source: quota.SourceAntigravityQuota, WindowKey: "fixture-known-zero",
+		Label: "Quota window", WindowMinutesReason: quota.ReasonNotReported, ObservedAt: fixtureNow,
+		VendorOrder: 1, UsedPercentKnown: true, ResetsAt: fixtureNow.Add(time.Hour),
+	})
+	view, err := (Service{Home: home}).BuildSubscription(t.Context(), core, fixtureNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Projection != nil {
+		view.Projection = &SubscriptionProjection{CoreEpoch: 1, Revision: view.Projection.Revision, Boot: "fixture-boot", Mono: 1}
+	}
+	data, err := json.MarshalIndent(view, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data) + "\n"
 }
 
 // firstDifference names the first differing line so a mismatch is diagnosable

@@ -341,9 +341,9 @@ final class WidgetTimelineTests: XCTestCase {
 	// windows share the same vendor label, so the label alone cannot tell a
 	// 5-hour row from a 7-day row for the same limit.
 	func testQuotaWindowNameAppendsTheSpanRatherThanReplacingItWithTheVendorLabel() throws {
-		func window(label: String?, minutes: Int?) throws -> DesktopSubscriptionWindowV1 {
+		func window(label: String?, minutes: Int?) throws -> AppGroupQuotaWindow {
 			try JSONDecoder().decode(
-				DesktopSubscriptionWindowV1.self,
+				AppGroupQuotaWindow.self,
 				from: JSONSerialization.data(withJSONObject: [
 					"key": "codex", "label": label as Any, "window_minutes": minutes as Any,
 					"window_minutes_reason": NSNull(), "used_percent": 12, "resets_at": NSNull(),
@@ -369,7 +369,7 @@ final class WidgetTimelineTests: XCTestCase {
 		let bundle = try XCTUnwrap(Bundle(path: XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: "en", ofType: "lproj"))))
 		for minutes in [0, -1, -60, -1440, nil] as [Int?] {
 			for (label, name) in [(nil, "Quota window"), ("Fable", "Fable · Quota window")] as [(String?, String)] {
-				let window = try JSONDecoder().decode(DesktopSubscriptionWindowV1.self, from: JSONSerialization.data(withJSONObject: [
+				let window = try JSONDecoder().decode(AppGroupQuotaWindow.self, from: JSONSerialization.data(withJSONObject: [
 					"key": "w", "label": label as Any, "window_minutes": minutes as Any, "used_percent": 5] as [String: Any]))
 				XCTAssertEqual(quotaWindowName(window, among: [window], bundle: bundle), name, "\(String(describing: minutes))")
 			}
@@ -379,7 +379,7 @@ final class WidgetTimelineTests: XCTestCase {
 	func testQuotaWindowNamesThatRoundAlikeStayApart() throws {
 		let bundle = try XCTUnwrap(Bundle(path: XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: "en", ofType: "lproj"))))
 		let windows = try [(nil, 90), (nil, 60), (nil, 120), ("Opus", 90), ("Fable", 120)].enumerated().map { index, sample in
-			try JSONDecoder().decode(DesktopSubscriptionWindowV1.self, from: JSONSerialization.data(withJSONObject: [
+			try JSONDecoder().decode(AppGroupQuotaWindow.self, from: JSONSerialization.data(withJSONObject: [
 				"key": "w\(index)", "label": sample.0 as String? as Any, "window_minutes": sample.1, "used_percent": 5] as [String: Any]))
 		}
 		XCTAssertEqual(windows.map { quotaWindowName($0, among: windows, bundle: bundle) },
@@ -447,9 +447,9 @@ final class WidgetTimelineTests: XCTestCase {
 	// render nothing here, unlike every other absent field on this row.
 	func testQuotaResetLabelRendersTheReasonWhenResetsAtIsAbsent() throws {
 		let now = Date(timeIntervalSince1970: 10_000)
-		func window(resetsAt: Any, reason: Any) throws -> DesktopSubscriptionWindowV1 {
+		func window(resetsAt: Any, reason: Any) throws -> AppGroupQuotaWindow {
 			try JSONDecoder().decode(
-				DesktopSubscriptionWindowV1.self,
+				AppGroupQuotaWindow.self,
 				from: JSONSerialization.data(withJSONObject: [
 					"key": "codex", "label": NSNull(), "window_minutes": 300,
 					"window_minutes_reason": NSNull(), "used_percent": 40, "resets_at": resetsAt,
@@ -473,9 +473,9 @@ final class WidgetTimelineTests: XCTestCase {
 	// Codex PR #5 twelfth review, P2: the large family's own contract calls
 	// for every window from each client too, not just medium's.
 	func testMediumAndLargeQuotaWidgetsRenderEveryReportedWindowWithoutATruncationCap() throws {
-		func window(_ index: Int) throws -> DesktopSubscriptionWindowV1 {
+		func window(_ index: Int) throws -> AppGroupQuotaWindow {
 			try JSONDecoder().decode(
-				DesktopSubscriptionWindowV1.self,
+				AppGroupQuotaWindow.self,
 				from: JSONSerialization.data(withJSONObject: [
 					"key": "w\(index)", "label": NSNull(), "window_minutes": 300,
 					"window_minutes_reason": NSNull(), "used_percent": Double(index), "resets_at": NSNull(),

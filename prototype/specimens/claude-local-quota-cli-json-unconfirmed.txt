@@ -54,6 +54,7 @@
       "resets_at": "2026-08-18T17:50:00Z",
       "resets_at_reason": null,
       "observed_at": "2026-08-18T14:27:30Z",
+      "shared": true,
       "source": "claude_statusline"
     },
     {
@@ -65,6 +66,7 @@
       "resets_at": "2026-08-24T19:30:00Z",
       "resets_at_reason": null,
       "observed_at": "2026-08-18T14:28:30Z",
+      "shared": true,
       "source": "claude_local_cache"
     },
     {
@@ -76,6 +78,7 @@
       "resets_at": "2026-08-24T19:30:00Z",
       "resets_at_reason": null,
       "observed_at": "2026-08-18T14:28:30Z",
+      "shared": false,
       "source": "claude_local_cache"
     }
   ],

@@ -1,5 +1,5 @@
 import XCTest
-@testable import AgentDeckShared
+@_spi(DesktopApp) @testable import AgentDeckShared
 
 @MainActor
 final class DesktopRefreshSchedulerTests: XCTestCase {
@@ -127,6 +127,50 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 		await periodic.value
 		await manual.value
 		XCTAssertEqual(quota.modes, [.local, .manual], "run one upgraded follow-up")
+	}
+
+	func testButtonWaitsForOrdinaryQuotaAndConsumesOneExplicitCycle() async {
+		let first = expectation(description: "periodic transport entered")
+		let quota = ModeRecordingQuotaRefresher(firstRequest: first)
+		let coordinator = DesktopRefreshCoordinator(host: UnusedQuotaScheduleHost(), quotaRefresher: quota, snapshotStore: nil)
+		let periodic = Task { await coordinator.requestQuotaRefresh(manual: false) }
+		await waitForQuotaRequest(first)
+		let button = Task { await coordinator.requestExplicitManualRefresh() }
+		let keyboard = Task { await coordinator.requestQuotaRefresh(manual: true) }
+		let local = Task { await coordinator.requestLocalQuotaRefresh() }
+		await Task.yield()
+		XCTAssertEqual(quota.modes, [.periodic])
+		quota.releaseFirst()
+		await periodic.value
+		await keyboard.value
+		await local.value
+		await button.value
+		XCTAssertEqual(quota.modes.filter { $0 == .explicit }, [.explicit])
+		XCTAssertEqual(quota.modes.first, .periodic)
+		await coordinator.requestFullRefresh(trigger: .keyboardRefresh)
+		await coordinator.requestFullRefresh(trigger: .providerSwitch)
+		await coordinator.requestFullRefresh(trigger: .manual)
+		XCTAssertEqual(quota.modes.suffix(3), [.manual, .manual, .manual])
+	}
+
+	func testAntigravityEventsAdmitOnlyNativeSourcesAndStaticQuotaPaths() {
+		let home = "/private/tmp/fixture-home"
+		for root in ["antigravity-cli", "antigravity", "antigravity-ide"] {
+			let base = home + "/.gemini/" + root
+			for file in ["conversation_summaries.db", "conversation_summaries.db-wal", "conversation_summaries.db-shm",
+			             "brain/session/.system_generated/logs/transcript.jsonl", "brain/session/.system_generated/logs/transcript_full.jsonl"] {
+				XCTAssertEqual(DesktopSourceChangeMonitor.antigravityChange(base + "/" + file, home: home), .source)
+			}
+			for file in ["conversations/session.db", "brain/session/transcript.jsonl", "brain/a\\b/.system_generated/logs/transcript.jsonl",
+			             "cache/secrets.json", "trace.jsonl", "conversation_summaries.db-journal"] {
+				XCTAssertNil(DesktopSourceChangeMonitor.antigravityChange(base + "/" + file, home: home))
+			}
+			for path in ["settings.json", "cache/onboarding.json"] {
+				XCTAssertEqual(DesktopSourceChangeMonitor.antigravityChange(base + "/" + path, home: home),
+					root == "antigravity-cli" ? .quota : nil)
+			}
+		}
+		XCTAssertNil(DesktopSourceChangeMonitor.antigravityChange(home + "-other/.gemini/antigravity-cli/settings.json", home: home))
 	}
 
 	func testStopAppWorkCancelsQueuedQuotaRefresh() async {
@@ -328,7 +372,7 @@ private final class ClaudeWatcherTestClock {
 
 @MainActor
 private final class ModeRecordingQuotaRefresher: DesktopQuotaRefreshing {
-	enum Mode { case local, periodic, manual }
+	enum Mode { case local, periodic, manual, explicit }
 
 	private(set) var modes = [Mode]()
 	private let firstRequest: XCTestExpectation
@@ -344,6 +388,10 @@ private final class ModeRecordingQuotaRefresher: DesktopQuotaRefreshing {
 
 	func refreshLocalQuota() async -> [DesktopQuotaAlertV1] {
 		await record(.local)
+	}
+
+	func refreshExplicitQuota() async -> [DesktopQuotaAlertV1] {
+		await record(.explicit)
 	}
 
 	private func record(_ mode: Mode) async -> [DesktopQuotaAlertV1] {

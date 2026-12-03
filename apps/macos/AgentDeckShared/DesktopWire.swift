@@ -714,6 +714,7 @@ public struct DesktopPresentationModelV1: Codable, Equatable, Sendable, Identifi
 		switch raw {
 		case "codex": "Codex"
 		case "claude": "Claude"
+		case "antigravity": "Antigravity"
 		default: raw
 		}
 	}
@@ -1274,7 +1275,7 @@ public enum DesktopSessionScopeSummaryReasonV1: String, CaseIterable, Equatable,
 /// One explicit selection: scope × client × period. Every field is required;
 /// there is no implied default.
 public struct DesktopSessionScopeSelectionV1: Codable, Equatable, Hashable, Sendable {
-	public static let clients = ["all", "codex", "claude"]
+	public static let clients = ["all", "codex", "claude", "antigravity"]
 	public static let periods = ["today", "7d", "30d"]
 
 	public let scope: DesktopSessionScopeV1
@@ -1659,7 +1660,8 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
     ]
 
     public static let validReasons: Set<String> = [
-        "claude", "claude,codex", "codex", "codex_memories_usage_not_counted", "executable_unresolved",
+        "antigravity", "claude", "claude,antigravity", "claude,codex", "claude,codex,antigravity",
+        "codex", "codex,antigravity", "codex_memories_usage_not_counted", "executable_unresolved",
         "extension_discovery_failed", "extension_duplicate_id", "extension_fingerprint_update_failed",
         "extension_inventory_unreadable", "extension_managed_drift", "extension_management_anomaly",
         "extension_native_unavailable", "extension_stale_inventory", "extension_state_missing",
@@ -2032,7 +2034,11 @@ public struct DesktopPlanDisplayV1: Codable, Equatable, Sendable {
 	public enum State: String, QuotaWireToken { case known, rawOnly = "raw_only", conflict, missing, unrecognized }
 	public enum Basis: String, QuotaWireToken { case mapping, raw, vendorDisplayName = "vendor_display_name", unrecognized }
 	public enum Reason: String, QuotaWireToken { case notReported = "not_reported", unsafeValue = "unsafe_value", unrecognized }
-	public enum Source: String, QuotaWireToken { case codexRateLimits = "codex_rate_limits", codexAccountRead = "codex_account_read", claudeAuthStatus = "claude_auth_status", claudeLocalConfig = "claude_local_config", unrecognized }
+	public enum Source: String, QuotaWireToken {
+		case codexRateLimits = "codex_rate_limits", codexAccountRead = "codex_account_read"
+		case claudeAuthStatus = "claude_auth_status", claudeLocalConfig = "claude_local_config"
+		case antigravityStatusLine = "antigravity_statusline", antigravityQuota = "antigravity_quota", unrecognized
+	}
 	public struct Raw: Codable, Equatable, Sendable { public let field, value: String }
 	public let state: State
 	public let name, shortName: WireField<String>
@@ -2085,6 +2091,7 @@ public struct DesktopSubscriptionSnapshotV1: Codable, Equatable, Sendable {
 	public let available: Bool
 	public let reading: Bool
 	public let clients: [DesktopSubscriptionClientV1]
+	public let selectedClients: [String]?
 	public let projection: WireField<DesktopQuotaProjectionV1>
 
 	// Until the Widget's allowlisted identity model is installed, publish
@@ -2097,16 +2104,20 @@ public struct DesktopSubscriptionSnapshotV1: Codable, Equatable, Sendable {
 			legacy.quotaContext = .absent
 			legacy.failureDetail = .absent
 			return legacy
-		})
+		}, selectedClients: selectedClients)
 	}
 
-	private enum CodingKeys: String, CodingKey { case available, reading, clients, projection }
+	private enum CodingKeys: String, CodingKey {
+		case available, reading, clients, projection, selectedClients = "selected_clients"
+	}
 
-	public init(available: Bool, reading: Bool = true, clients: [DesktopSubscriptionClientV1], projection: WireField<DesktopQuotaProjectionV1> = .absent) {
+	public init(available: Bool, reading: Bool = true, clients: [DesktopSubscriptionClientV1],
+	            projection: WireField<DesktopQuotaProjectionV1> = .absent, selectedClients: [String]? = nil) {
 		self.projection = projection
 		self.available = available
 		self.reading = reading
 		self.clients = clients
+		self.selectedClients = selectedClients
 	}
 
 	public init(from decoder: Decoder) throws {
@@ -2114,12 +2125,12 @@ public struct DesktopSubscriptionSnapshotV1: Codable, Equatable, Sendable {
 		available = try container.decode(Bool.self, forKey: .available)
 		reading = try container.decodeIfPresent(Bool.self, forKey: .reading) ?? true
 		clients = try container.decode([DesktopSubscriptionClientV1].self, forKey: .clients)
+		selectedClients = try container.decodeIfPresent([String].self, forKey: .selectedClients)
 		projection = try container.decode(WireField<DesktopQuotaProjectionV1>.self, forKey: .projection)
 	}
 }
 
-/// C6's closed reason set. Any other value is rejected.
-public enum DesktopQuotaReasonV1: String, Codable, Equatable, Sendable {
+public enum DesktopQuotaReasonV1: String, QuotaWireToken {
 	case notReported = "not_reported"
 	case notOfficial = "not_official"
 	case neverProbed = "never_probed"
@@ -2127,6 +2138,11 @@ public enum DesktopQuotaReasonV1: String, Codable, Equatable, Sendable {
 	case parseFailed = "parse_failed"
 	case notConsented = "not_consented"
 	case probeDisabled = "probe_disabled"
+	case nonSubscription = "non_subscription"
+	case routeConflict = "route_conflict"
+	case routeUnknown = "route_unknown"
+	case signedOut = "signed_out"
+	case unrecognized
 }
 
 // claude-local-quota A13: tolerant like DesktopPlanDisplayV1.Source. A strict
@@ -2138,6 +2154,8 @@ public enum DesktopQuotaSourceV1: String, QuotaWireToken {
 	case claudeStatusLine = "claude_statusline"
 	case claudeUsageProse = "claude_usage_prose"
 	case claudeLocalCache = "claude_local_cache"
+	case antigravityStatusLine = "antigravity_statusline"
+	case antigravityQuota = "antigravity_quota"
 	case unrecognized
 }
 
@@ -2145,12 +2163,14 @@ public enum DesktopQuotaSourceV1: String, QuotaWireToken {
 public enum QuotaTone: Equatable, Sendable {
 	case neutral, elevated, warning
 
-	public init(usedPercent: Double) {
+	public init(usedPercent: Double?) {
+		guard let usedPercent else { self = .neutral; return }
 		self = usedPercent >= 90 ? .warning : usedPercent >= 75 ? .elevated : .neutral
 	}
 }
 
 public struct DesktopSubscriptionClientV1: Codable, Equatable, Sendable {
+	public static let supportedClients = ["codex", "claude", "antigravity"]
 	public fileprivate(set) var identity: WireField<DesktopQuotaIdentityV1>
 	public fileprivate(set) var planDisplay: WireField<DesktopPlanDisplayV1>
 	public fileprivate(set) var quotaContext: WireField<DesktopQuotaContextV1>
@@ -2180,6 +2200,8 @@ public struct DesktopSubscriptionClientV1: Codable, Equatable, Sendable {
 	public let resetAllowanceReason: DesktopQuotaReasonV1?
 	public let observedResetAt: String?
 	public let failure: DesktopQuotaReasonV1?
+	public let creditsReported: Bool?
+	public let creditsSource: String?
 
 	enum CodingKeys: String, CodingKey {
 		case identity, planDisplay = "plan_display", quotaContext = "quota_context", failureDetail = "failure_detail"
@@ -2198,6 +2220,7 @@ public struct DesktopSubscriptionClientV1: Codable, Equatable, Sendable {
 		case resetAllowanceReason = "reset_allowance_reason"
 		case observedResetAt = "observed_reset_at"
 		case failure
+		case creditsReported = "credits_reported", creditsSource = "credits_source"
 	}
 
 	public init(from decoder: Decoder) throws {
@@ -2207,7 +2230,7 @@ public struct DesktopSubscriptionClientV1: Codable, Equatable, Sendable {
 		planDisplay = try container.decode(WireField<DesktopPlanDisplayV1>.self, forKey: .planDisplay)
 		quotaContext = try container.decode(WireField<DesktopQuotaContextV1>.self, forKey: .quotaContext)
 		failureDetail = try container.decode(WireField<DesktopQuotaFailureDetailV1>.self, forKey: .failureDetail)
-		guard client == "codex" || client == "claude" else {
+		guard Self.supportedClients.contains(client) else {
 			throw DecodingError.dataCorruptedError(forKey: .client, in: container, debugDescription: "unknown quota client")
 		}
 		applicable = try container.decode(Bool.self, forKey: .applicable)
@@ -2227,6 +2250,8 @@ public struct DesktopSubscriptionClientV1: Codable, Equatable, Sendable {
 		resetAllowanceReason = try container.decodeIfPresent(DesktopQuotaReasonV1.self, forKey: .resetAllowanceReason)
 		observedResetAt = try decodeQuotaTimestamp(container, .observedResetAt)
 		failure = try container.decodeIfPresent(DesktopQuotaReasonV1.self, forKey: .failure)
+		creditsReported = try container.decodeIfPresent(Bool.self, forKey: .creditsReported)
+		creditsSource = try container.decodeIfPresent(String.self, forKey: .creditsSource)
 	}
 }
 
@@ -2235,7 +2260,12 @@ public struct DesktopSubscriptionWindowV1: Codable, Equatable, Sendable {
 	public let label: String?
 	public let windowMinutes: Int?
 	public let windowMinutesReason: DesktopQuotaReasonV1?
-	public let usedPercent: Double
+	public let usedPercent: Double?
+	public let remainingAmount: Int64?
+	public let poolKey: String?
+	public let precisionPP: Double?
+	/// Nil in old snapshots. Only the two older clients have key-based evidence.
+	public let shared: Bool?
 	public let resetsAt: String?
 	/// Set only when resetsAt is absent -- mirrors windowMinutesReason,
 	/// except this field has exactly one possible cause (the vendor did not
@@ -2258,6 +2288,7 @@ public struct DesktopSubscriptionWindowV1: Codable, Equatable, Sendable {
 		case windowMinutes = "window_minutes"
 		case windowMinutesReason = "window_minutes_reason"
 		case usedPercent = "used_percent"
+		case remainingAmount = "remaining_amount", poolKey = "pool_key", precisionPP = "precision_pp", shared
 		case resetsAt = "resets_at"
 		case resetsAtReason = "resets_at_reason"
 		case observedAt = "observed_at"
@@ -2270,12 +2301,46 @@ public struct DesktopSubscriptionWindowV1: Codable, Equatable, Sendable {
 		label = try container.decodeIfPresent(String.self, forKey: .label)
 		windowMinutes = try container.decodeIfPresent(Int.self, forKey: .windowMinutes)
 		windowMinutesReason = try container.decodeIfPresent(DesktopQuotaReasonV1.self, forKey: .windowMinutesReason)
-		usedPercent = try container.decode(Double.self, forKey: .usedPercent)
+		usedPercent = decodeQuotaPercent(container, .usedPercent)
+		remainingAmount = (try? container.decode(Int64.self, forKey: .remainingAmount)).flatMap { $0 >= 0 ? $0 : nil }
+		poolKey = try container.decodeIfPresent(String.self, forKey: .poolKey)
+		precisionPP = try container.decodeIfPresent(Double.self, forKey: .precisionPP)
+		shared = try container.decodeIfPresent(Bool.self, forKey: .shared)
 		resetsAt = try decodeQuotaTimestamp(container, .resetsAt)
 		resetsAtReason = try container.decodeIfPresent(DesktopQuotaReasonV1.self, forKey: .resetsAtReason)
 		observedAt = try decodeQuotaTimestamp(container, .observedAt)
 		source = try container.decodeIfPresent(DesktopQuotaSourceV1.self, forKey: .source)
 	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: CodingKeys.self)
+		try container.encode(key, forKey: .key)
+		try container.encodeIfPresent(label, forKey: .label)
+		try container.encodeIfPresent(windowMinutes, forKey: .windowMinutes)
+		try container.encodeIfPresent(windowMinutesReason, forKey: .windowMinutesReason)
+		try container.encode(usedPercent, forKey: .usedPercent)
+		try container.encodeIfPresent(remainingAmount, forKey: .remainingAmount)
+		try container.encodeIfPresent(poolKey, forKey: .poolKey)
+		try container.encodeIfPresent(precisionPP, forKey: .precisionPP)
+		try container.encodeIfPresent(shared, forKey: .shared)
+		try container.encodeIfPresent(resetsAt, forKey: .resetsAt)
+		try container.encodeIfPresent(resetsAtReason, forKey: .resetsAtReason)
+		try container.encodeIfPresent(observedAt, forKey: .observedAt)
+		try container.encodeIfPresent(source, forKey: .source)
+	}
+
+	static func legacyShared(key: String, client: String) -> Bool {
+		switch client {
+		case "codex": ["codex", "codex_secondary"].contains(key)
+		case "claude": ["five_hour", "seven_day"].contains(key)
+		default: false
+		}
+	}
+}
+
+func decodeQuotaPercent<K>(_ container: KeyedDecodingContainer<K>, _ key: K) -> Double? {
+	guard let value = try? container.decode(Double.self, forKey: key), (0...100).contains(value) else { return nil }
+	return value
 }
 
 /// The one rule every surface names a window's span by: whole days, otherwise
@@ -2306,7 +2371,12 @@ public enum QuotaWindowName {
 	/// A window's place among the named windows showing its span; an unnamed
 	/// one counts only unnamed windows, whose names are all the same span.
 	public static func ordinal(_ windows: [DesktopSubscriptionWindowV1], at index: Int, span: (DesktopSubscriptionWindowV1) -> String) -> String {
-		func named(_ window: DesktopSubscriptionWindowV1) -> Bool { window.label?.isEmpty == false }
+		ordinal(windows, at: index, label: \.label, span: span)
+	}
+
+	private static func ordinal<Window>(_ windows: [Window], at index: Int,
+	                                    label: (Window) -> String?, span: (Window) -> String) -> String {
+		func named(_ window: Window) -> Bool { label(window)?.isEmpty == false }
 		let peers = windows.indices.filter {
 			named(windows[$0]) == named(windows[index]) && span(windows[$0]) == span(windows[index])
 		}
@@ -2315,10 +2385,15 @@ public enum QuotaWindowName {
 
 	/// The name shown, with the ordinal only when another window has the same one.
 	public static func distinct(_ windows: [DesktopSubscriptionWindowV1], at index: Int, span: (DesktopSubscriptionWindowV1) -> String) -> String {
-		func name(_ window: DesktopSubscriptionWindowV1) -> String { make(label: window.label, span: span(window)) }
+		distinct(windows, at: index, label: \.label, span: span)
+	}
+
+	static func distinct<Window>(_ windows: [Window], at index: Int,
+	                             label: (Window) -> String?, span: (Window) -> String) -> String {
+		func name(_ window: Window) -> String { make(label: label(window), span: span(window)) }
 		let own = name(windows[index])
 		let duplicated = windows.indices.contains { $0 != index && name(windows[$0]) == own }
-		return duplicated ? own + ordinal(windows, at: index, span: span) : own
+		return duplicated ? own + ordinal(windows, at: index, label: label, span: span) : own
 	}
 }
 
@@ -2363,7 +2438,7 @@ public struct DesktopResetCreditV1: Codable, Equatable, Sendable {
 	}
 }
 
-private func decodeQuotaTimestamp<Key: CodingKey>(_ container: KeyedDecodingContainer<Key>, _ key: Key) throws -> String? {
+func decodeQuotaTimestamp<Key: CodingKey>(_ container: KeyedDecodingContainer<Key>, _ key: Key) throws -> String? {
 	guard let value = try container.decodeIfPresent(String.self, forKey: key) else {
 		return nil
 	}

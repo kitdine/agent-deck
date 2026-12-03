@@ -38,156 +38,55 @@ enum QuotaAlertThresholdChoice: CaseIterable, Identifiable, Sendable {
 	}
 }
 
-/// The Claude settings-window preview of what `enable` would chain
-/// (ux/settings-quota.md: "The chained command is read from the user's
-/// current configuration and shown before they consent"). Read-only, and
-/// never the source AgentDeck itself writes from — that stays entirely on
-/// the Go side (task 3's `usagehook` package), which alone knows the prior
-/// value across a write. A malformed or absent file reads as "no command
-/// configured" rather than an error: the field this feeds only ever renders
-/// a command or its absence, never a parse failure.
-private struct ClaudeStatusLinePreview: Decodable {
-	struct StatusLine: Decodable {
-		let command: String?
-	}
-
-	let statusLine: StatusLine?
-
-	enum CodingKeys: String, CodingKey {
-		case statusLine
-	}
-}
-
-func readChainedStatusLineCommand(claudeSettingsURL: URL) -> String? {
-	guard let data = try? Data(contentsOf: claudeSettingsURL),
-		let decoded = try? JSONDecoder().decode(ClaudeStatusLinePreview.self, from: data),
-		let command = decoded.statusLine?.command,
-		!command.isEmpty,
-		!isManagedStatusLineCommand(command)
-	else {
-		return nil
-	}
-	return command
-}
-
-// Codex PR #5 second review, P2: once AgentDeck's own status-line route is
-// registered, the "current" ~/.claude/settings.json value IS AgentDeck's
-// command, not the prior one it will chain to. Mirrors
-// internal/usagehook/config.go's managedStatusLineCommand suffix/prefix
-// check so that case is never shown back to the user as its own preview.
-private func isManagedStatusLineCommand(_ command: String) -> Bool {
-	let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-	let marker = " quota capture"
-	guard trimmed.hasSuffix(marker) else { return false }
-	let prefix = String(trimmed.dropLast(marker.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-	let stateMarker = " --state-dir "
-	let executable: String
-	let stateDir: String?
-	if let split = prefix.range(of: stateMarker) {
-		executable = String(prefix[..<split.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-		stateDir = String(prefix[split.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-	} else {
-		executable = prefix
-		stateDir = nil
-	}
-	guard isManagedAgentDeckExecutable(executable) else { return false }
-	guard let stateDir else { return true }
-	if stateDir.isEmpty { return false }
-	if stateDir.contains(" --") { return false }
-	if stateDir.hasPrefix("'"), stateDir.hasSuffix("'") { return true }
-	return !stateDir.contains(where: { $0 == " " || $0 == "\t" || $0 == "\r" || $0 == "\n" })
-}
-
-private func isManagedAgentDeckExecutable(_ executable: String) -> Bool {
-	if executable == "agentdeck" { return true }
-	guard executable.hasPrefix("'"), executable.hasSuffix("'") else { return false }
-	let path = String(executable.dropFirst().dropLast())
-	return path.hasPrefix("/") && URL(fileURLWithPath: path).lastPathComponent == "agentdeck"
-}
-
-/// Drives the subscription-quota settings group (ux/settings-quota.md).
-/// Reading and interval are also mirrored into `DesktopPreferences` so the
-/// app's own periodic-refresh scheduler — a synchronous, no-I/O check per
-/// tick — never waits on this controller's async round trip to core state;
-/// this controller's own `settings` is what the window renders, and it is
-/// always what core state, not the local mirror, last confirmed.
-///
-/// Alerts, thresholds, reset notice, and status-line consent have no local
-/// mirror: core state (`internal/quota/settings.go`, task 6's operator
-/// decision 1) is their only home, read and written entirely through
-/// `desktop quota-settings` / `desktop quota-statusline`.
+/// Keeps the scheduler's local preferences in step with confirmed helper settings.
 @MainActor
 @Observable
 final class QuotaSettingsController {
+	static let captureClients = ["claude", "antigravity"]
+
+	private struct RowFeedback {
+		let key: String
+		let severity: NoticeSeverity
+
+		var localized: SettingsRowStatus { SettingsRowStatus(text: t(key), severity: severity) }
+	}
+
 	private let preferences: DesktopPreferences
 	private let transport: any QuotaSettingsTransport
-	private let claudeSettingsURL: URL
 	private let notifications: any NotificationPermissionChecking
-	/// Codex PR #5 tenth review, P2: a snapshot refresh this controller can
-	/// trigger without owning `DesktopRefreshCoordinator` itself -- reading
-	/// off must stop the menu bar/widgets from displaying retained figures
-	/// indefinitely (periodic refresh is independently opt-in and off by
-	/// default), and reading back on must not leave them stuck showing the
-	/// prior off-state until some unrelated refresh happens to run.
 	private let refreshQuotaSnapshot: (() async -> Void)?
 
 	private(set) var settings: DesktopQuotaSettingsValuesV1?
-	private(set) var chainedStatusLineCommand: String?
-	/// Set only by a write this controller made, and cleared by the next
-	/// successful one — a transient failure explains the write that
-	/// triggered it, not every future glance at the window.
-	private(set) var settingsRow: SettingsRowStatus?
-	private(set) var statuslineRow: SettingsRowStatus?
-	/// True while alerts are on but AgentDeck may not post notifications
-	/// (ux/settings-quota.md: "When notifications are not allowed"). The alerts
-	/// setting itself stays on.
+	private(set) var statuslinePreviews: [String: DesktopQuotaStatusLinePreviewV1] = [:]
+	private var hasPerClientPreviews = false
+	private(set) var settingsBusy = false
+	private(set) var busyCaptureClients: Set<String> = []
+	private var settingsFeedback: RowFeedback?
+	private var statuslineFeedback: [String: RowFeedback] = [:]
 	private(set) var notificationsDenied = false
+	var settingsRow: SettingsRowStatus? { settingsFeedback?.localized }
+	var statuslineRows: [String: SettingsRowStatus] { statuslineFeedback.mapValues(\.localized) }
+	var statuslineRow: SettingsRowStatus? { statuslineFeedback["claude"]?.localized }
+
 	@ObservationIgnored private var desiredSettings: DesktopQuotaSettingsDesiredV1?
 	@ObservationIgnored private var pendingSettings: DesktopQuotaSettingsDesiredV1?
 	@ObservationIgnored private var pendingSnapshotRefresh = false
-	@ObservationIgnored private var pendingStatusline: Bool?
+	@ObservationIgnored private var pendingStatusline: [String: Bool] = [:]
 	@ObservationIgnored private var writeGeneration = 0
-	/// Codex PR #5 third review, P1: `quota-settings` and `quota-statusline`
-	/// both do a full read-modify-write of the one settings row core state
-	/// keeps (internal/quota/settings.go's SaveSettings always writes every
-	/// key). Two separate single-flight flags let this app itself run one of
-	/// each concurrently -- an in-flight statusline write's stale read can
-	/// then overwrite a settings write that completed after it started, or
-	/// vice versa. One shared flag serializes every write this controller
-	/// issues through `drainPendingWrites`, whichever kind it is.
-	///
-	/// Codex PR #5 sixth review, P2 named a real gap here: a caller that
-	/// finds a write already in flight queues its own request and returns
-	/// immediately, before that request has actually been sent, and
-	/// `setAlerts` can then read `settingsRow`/`settings` before its own
-	/// queued write ever reached core state. A caller-blocks-until-its-own-
-	/// request-is-processed fix was tried and reverted: it deadlocks
-	/// `QuotaSettingsControllerTests.testSetAlertsRechecksTheFinalPersistedStateBeforeRequestingPermission`,
-	/// which deliberately queues a second `setAlerts` behind an in-flight
-	/// first one and awaits the second *before* releasing the first via
-	/// `completeNext` -- the coalescing queue's fire-and-forget return for a
-	/// queued caller is relied upon there, not incidental. Fixing the P2
-	/// without changing that contract needs a per-request completion signal
-	/// narrower than "wait for the whole shared drain to go idle"; left as
-	/// `isApplyingWrite` pending that design.
 	@ObservationIgnored private var isApplyingWrite = false
 
 	init(
 		preferences: DesktopPreferences,
 		transport: any QuotaSettingsTransport,
-		claudeSettingsURL: URL,
 		notifications: any NotificationPermissionChecking,
 		refreshQuotaSnapshot: (() async -> Void)? = nil
 	) {
 		self.preferences = preferences
 		self.transport = transport
-		self.claudeSettingsURL = claudeSettingsURL
 		self.notifications = notifications
 		self.refreshQuotaSnapshot = refreshQuotaSnapshot
 	}
 
-	/// The alerts field's warning row. Empty with alerts off, whatever the
-	/// permission is.
 	var alertsRow: SettingsRowStatus? {
 		guard notificationsDenied, settings?.alerts == true else { return nil }
 		return SettingsRowStatus(text: t(DesktopCopy.settingsQuotaAlertsNotificationsDenied), severity: .warning)
@@ -201,39 +100,33 @@ final class QuotaSettingsController {
 		settings?.clients.contains(client) == true
 	}
 
-	var statuslineControlEnabled: Bool {
-		settings?.reading == true && clientEnabled("claude")
+	var statuslineControlEnabled: Bool { statuslineControlEnabled(for: "claude") }
+
+	func statuslineConsent(for client: String) -> Bool {
+		statuslinePreviews[client]?.consent ?? (client == "claude" && settings?.statusline == true)
 	}
 
-	/// Codex PR #5 twelfth review, P2: currentDesired() falls back to
-	/// product defaults for alerts/thresholds/resetNotice only while
-	/// `settings` (core state's own last read) is nil -- a reading/interval
-	/// change made before load() resolves resends those defaults as a
-	/// complete settings group, silently overwriting an existing
-	/// installation's real alerts/threshold/reset-notice values. The reading
-	/// and interval controls stay disabled until this is true.
-	var readingControlsEnabled: Bool {
-		settings != nil
-	}
-
-	/// Reads core state once (the window's `onAppear`); a preference change
-	/// afterward always goes through `applySettings`/`applyStatusline`, whose
-	/// own responses are the next source of truth, so this never needs to
-	/// re-poll on a timer.
-	func load() async {
-		chainedStatusLineCommand = readChainedStatusLineCommand(claudeSettingsURL: claudeSettingsURL)
-		let generation = writeGeneration
-		guard case let .decoded(result) = await transport.loadQuotaSettings() else {
-			return
+	func statuslineControlEnabled(for client: String) -> Bool {
+		guard !settingsBusy, !busyCaptureClients.contains(client) else { return false }
+		let selectedForReading = settings?.reading == true && clientEnabled(client)
+		guard let preview = statuslinePreviews[client] else {
+			return !hasPerClientPreviews && client == "claude" && selectedForReading
 		}
-		guard generation == writeGeneration else { return }
-		adopt(result.settings)
+		if preview.consent { return preview.owner == .thisInstallation && preview.canRestore }
+		return selectedForReading && preview.routeReason == nil && preview.owner == .none
+	}
+
+	var readingControlsEnabled: Bool {
+		settings != nil && !settingsBusy && busyCaptureClients.isEmpty
+	}
+
+	func load() async {
+		let generation = writeGeneration
+		guard case let .decoded(result) = await transport.loadQuotaSettings(), generation == writeGeneration else { return }
+		adopt(result)
 		await refreshNotificationPermission()
 	}
 
-	/// Re-reads the permission without prompting — on load and whenever the
-	/// window becomes active again, so returning from System Settings clears
-	/// the row without a restart.
 	func refreshNotificationPermission() async {
 		guard settings?.alerts == true else {
 			notificationsDenied = false
@@ -243,16 +136,14 @@ final class QuotaSettingsController {
 	}
 
 	func setReading(_ on: Bool) async {
-		preferences.quotaProbeEnabled = on
 		var desired = currentDesired()
 		desired.reading = on
-		stage(desired)
 		pendingSnapshotRefresh = true
 		await applySettings(desired)
 	}
 
 	func setClient(_ client: String, enabled: Bool) async {
-		guard client == "codex" || client == "claude" else { return }
+		guard DesktopSubscriptionClientV1.supportedClients.contains(client) else { return }
 		var desired = currentDesired()
 		var selected = Set(desired.clients)
 		if enabled {
@@ -261,42 +152,22 @@ final class QuotaSettingsController {
 			guard selected.count > 1 else { return }
 			selected.remove(client)
 		}
-		desired.clients = ["codex", "claude"].filter(selected.contains)
-		stage(desired)
+		desired.clients = DesktopSubscriptionClientV1.supportedClients.filter(selected.contains)
 		pendingSnapshotRefresh = true
 		await applySettings(desired)
 	}
 
 	func setInterval(_ interval: QuotaProbeInterval) async {
-		preferences.quotaProbeInterval = interval
 		var desired = currentDesired()
 		desired.interval = DesktopQuotaIntervalV1(interval)
-		stage(desired)
 		await applySettings(desired)
 	}
 
-	/// Turning alerts on is when notification permission is requested; a
-	/// refusal keeps the setting on and shows the warning row instead.
-	///
-	/// Codex PR #5 second review, P2: `on` is this call's own stale intent —
-	/// while this write is in flight, a later `setAlerts(false)` can coalesce
-	/// into the same in-progress round trip (`applySettings`'s queue) and
-	/// finish alerts off before this call resumes. Requesting permission is
-	/// therefore keyed on `settings?.alerts` (what actually persisted after
-	/// every coalesced write), not the `on` this call was invoked with.
-	///
-	/// Codex PR #5 third review, P2: `settings?.alerts` alone is still not
-	/// "persisted" -- `stage()` sets it optimistically before the write, and
-	/// a failed or undecodable response never rolls it back (only
-	/// `settingsRow` records the failure). `settingsRow == nil` is what
-	/// `applySettings` actually uses to mean "the last coalesced write in
-	/// this queue was confirmed", so the prompt is gated on both together.
 	func setAlerts(_ on: Bool) async {
 		var desired = currentDesired()
 		desired.alerts = on
-		stage(desired)
 		await applySettings(desired)
-		if settingsRow == nil, settings?.alerts == true {
+		if !isApplyingWrite, settingsFeedback == nil, settings?.alerts == true {
 			notificationsDenied = await !notifications.requestAuthorization()
 		} else {
 			notificationsDenied = false
@@ -306,179 +177,156 @@ final class QuotaSettingsController {
 	func setThresholds(_ choice: QuotaAlertThresholdChoice) async {
 		var desired = currentDesired()
 		desired.thresholds = choice.values
-		stage(desired)
 		await applySettings(desired)
 	}
 
 	func setResetNotice(_ on: Bool) async {
 		var desired = currentDesired()
 		desired.resetNotice = on
-		stage(desired)
 		await applySettings(desired)
 	}
 
-	func setStatuslineConsent(_ on: Bool) async {
+	func setStatuslineConsent(_ on: Bool, client: String = "claude") async {
+		guard Self.captureClients.contains(client) else { return }
 		writeGeneration += 1
-		pendingStatusline = on
+		busyCaptureClients.insert(client)
+		pendingStatusline[client] = on
 		await drainPendingWrites()
 	}
 
-	/// Builds the write payload. `reading`/`interval` always come from the
-	/// local preference mirror — `setReading`/`setInterval` update it
-	/// synchronously before this is ever called, so it is never stale the way
-	/// re-reading `settings` (last confirmed by the *previous* round trip)
-	/// would be. `alerts`/`thresholds`/`resetNotice` have no local mirror
-	/// (core state is their only home), so they come from `settings` and
-	/// fall back to `internal/quota/settings.go`'s own `DefaultSettings()`
-	/// values only when core state has not been read yet at all -- what core
-	/// state would use itself, starting fresh.
-	///
-	/// Codex PR #5 second review, P2: `thresholds` cannot default to `[]`
-	/// here. `EmbeddedHelperRunner.applyQuotaSettings` always resends
-	/// `--thresholds` (task 6's "callers always resend every field they
-	/// know"), and the CLI's `ParseAlertThresholds` rejects an empty value
-	/// outright -- so a reading/interval change made before `load()` resolves
-	/// would otherwise fail the whole write, not just leave thresholds
-	/// unset. `[75, 90]` matches `DefaultSettings()`.
-	///
-	/// Codex PR #5 third review, P2: `resetNotice` has the same failure mode
-	/// and was still defaulting to `false`. `requirements.md`'s "default
-	/// off" describes `alerts` (nothing is evaluated or delivered while
-	/// alerts are off, whatever resetNotice holds) -- `DefaultSettings()`
-	/// itself sets `ResetNotice: true`, so a reading/interval change made
-	/// before load() resolved was silently disabling reset reminders ahead
-	/// of the user ever touching that control.
 	private func currentDesired() -> DesktopQuotaSettingsDesiredV1 {
 		if let desiredSettings { return desiredSettings }
 		return DesktopQuotaSettingsDesiredV1(
-			reading: preferences.quotaProbeEnabled,
+			reading: settings?.reading ?? preferences.quotaProbeEnabled,
 			clients: settings?.clients ?? ["codex", "claude"],
-			interval: DesktopQuotaIntervalV1(preferences.quotaProbeInterval),
+			interval: settings?.interval ?? DesktopQuotaIntervalV1(preferences.quotaProbeInterval),
 			alerts: settings?.alerts ?? false,
 			thresholds: settings?.thresholds ?? [75, 90],
 			resetNotice: settings?.resetNotice ?? true
 		)
 	}
 
-	private func applySettings() async {
-		await applySettings(currentDesired())
-	}
-
 	private func applySettings(_ desired: DesktopQuotaSettingsDesiredV1) async {
+		writeGeneration += 1
+		desiredSettings = desired
 		pendingSettings = desired
+		settingsBusy = true
 		await drainPendingWrites()
 	}
 
-	/// The single worker every settings or statusline write goes through.
-	/// Codex PR #5 third review, P1: both CLI commands do a full
-	/// read-modify-write of the one settings row core state keeps, so running
-	/// one of each concurrently lets the slower one's stale read silently
-	/// overwrite the other's completed write. Draining both queues from one
-	/// `isApplyingWrite` flag guarantees this controller never has two of
-	/// its own writes in flight at once, whichever kind either is.
+	/// The helper serializes all quota writes. Keep one local drain so parent
+	/// changes and per-client writes also observe each other's confirmed result.
 	private func drainPendingWrites() async {
 		guard !isApplyingWrite else { return }
 		isApplyingWrite = true
 		defer { isApplyingWrite = false }
-		while pendingSettings != nil || pendingStatusline != nil {
+		while pendingSettings != nil || !pendingStatusline.isEmpty {
 			if let request = pendingSettings {
 				pendingSettings = nil
-				guard case let .decoded(result) = await transport.applyQuotaSettings(request) else {
-					settingsRow = SettingsRowStatus(text: t(DesktopCopy.settingsQuotaWriteFailed), severity: .error)
-					if pendingSettings == nil { pendingSnapshotRefresh = false }
-					continue
-				}
-				settingsRow = nil
-				if let restore = result.statuslineRestore {
-					applyStatuslineResult(consent: result.settings.statusline, outcome: restore)
-				} else {
-					statuslineRow = nil
-				}
-				// A newer settings intent queued while this request was in
-				// flight owns presentation. Only the last response is allowed
-				// to replace it.
-				if pendingSettings == nil {
-					adopt(result.settings)
-					if pendingSnapshotRefresh {
-						pendingSnapshotRefresh = false
-						await refreshQuotaSnapshot?()
-					}
-				}
-			} else if let on = pendingStatusline {
-				pendingStatusline = nil
-				guard case let .decoded(result) = await transport.setQuotaStatusLine(enabled: on) else {
-					statuslineRow = SettingsRowStatus(text: t(DesktopCopy.settingsQuotaWriteFailed), severity: .error)
-					continue
-				}
-				applyStatuslineResult(consent: result.consent, outcome: result.result)
-				// Codex PR #5 seventh review, P2 (refined tenth review): disabling
-				// capture restores the prior command into ~/.claude/settings.json,
-				// but this preview was last read by load() and never rereads the
-				// file on its own. Reread here, in the worker that actually
-				// performed the write, rather than in the caller that merely
-				// queued it -- a caller whose request coalesced behind an
-				// already-in-flight write returns from drainPendingWrites()
-				// immediately, before this iteration ever runs, so a reread tied
-				// to that caller's own await would race ahead of the write it is
-				// supposed to reflect.
-				chainedStatusLineCommand = readChainedStatusLineCommand(claudeSettingsURL: claudeSettingsURL)
+				await writeSettings(request)
+				settingsBusy = pendingSettings != nil
+			} else if let client = Self.captureClients.first(where: { pendingStatusline[$0] != nil }),
+				let enabled = pendingStatusline.removeValue(forKey: client) {
+				await writeStatusline(client: client, enabled: enabled)
+				if pendingStatusline[client] == nil { busyCaptureClients.remove(client) }
 			}
 		}
 	}
 
-	private func stage(_ desired: DesktopQuotaSettingsDesiredV1) {
-		writeGeneration += 1
-		desiredSettings = desired
-		preferences.quotaAlertsEnabled = desired.alerts
-		settings = DesktopQuotaSettingsValuesV1(
-			reading: desired.reading, clients: desired.clients, interval: desired.interval, alerts: desired.alerts,
-			thresholds: desired.thresholds, resetNotice: desired.resetNotice,
-			statusline: settings?.statusline ?? false
-		)
-	}
-
-	private func applyStatuslineResult(consent: Bool, outcome: DesktopUsageHookResultV1) {
-		switch outcome.outcome {
-		case .configured, .unchanged, .removed, .absent, .skipped:
-			statuslineRow = nil
-		case .restoreIncomplete:
-			statuslineRow = SettingsRowStatus(text: t(DesktopCopy.settingsQuotaStatuslineRestoreIncomplete), severity: .warning)
-		case .failed, .unknown:
-			statuslineRow = SettingsRowStatus(text: t(DesktopCopy.settingsQuotaStatuslineWriteRefused), severity: .error)
+	private func writeSettings(_ request: DesktopQuotaSettingsDesiredV1) async {
+		guard case let .decoded(result) = await transport.applyQuotaSettings(request) else {
+			settingsFeedback = RowFeedback(key: DesktopCopy.settingsQuotaWriteFailed, severity: .error)
+			if pendingSettings == nil { pendingSnapshotRefresh = false }
+			return
 		}
-		// Codex PR #5 eighth review, P2: this control is interactive as soon
-		// as the persisted reading preference mirror says reading is on --
-		// before load() has necessarily supplied `settings`. A `settings ==
-		// nil` guard here silently dropped a write this call already
-		// confirmed succeeded, leaving the toggle showing off (or on) while
-		// core state disagreed until another full write or a relaunch. Seed
-		// from the local mirror and product defaults instead of dropping
-		// it; setStatuslineConsent already bumped writeGeneration, so a
-		// still-pending load() will self-discard as stale rather than
-		// overwrite this with an inconsistent read (see load()'s own
-		// generation check).
-		let base = settings ?? DesktopQuotaSettingsValuesV1(
-			reading: preferences.quotaProbeEnabled,
-			clients: ["codex", "claude"],
-			interval: DesktopQuotaIntervalV1(preferences.quotaProbeInterval),
-			alerts: false, thresholds: [75, 90], resetNotice: true, statusline: false
-		)
+		if let restores = result.statuslineRestores {
+			for restore in restores {
+				if let client = restore.client, Self.captureClients.contains(client) {
+					updateStatuslineFeedback(restore, for: client, enabling: false)
+				}
+			}
+		} else if let restore = result.statuslineRestore {
+			updateStatuslineFeedback(restore, for: "claude", enabling: false)
+		}
+
+		let confirmed = result.settings.reading == request.reading && result.settings.clients == request.clients
+		settingsFeedback = confirmed ? nil : RowFeedback(key: DesktopCopy.settingsQuotaWriteFailed, severity: .error)
+		adopt(result, keepDesired: pendingSettings != nil)
+		if pendingSettings == nil, pendingSnapshotRefresh {
+			pendingSnapshotRefresh = false
+			if confirmed { await refreshQuotaSnapshot?() }
+		}
+	}
+
+	private func writeStatusline(client: String, enabled: Bool) async {
+		let legacyClaude = client == "claude" && !hasPerClientPreviews
+		let outcome = legacyClaude
+			? await transport.setQuotaStatusLine(enabled: enabled)
+			: await transport.setQuotaStatusLine(client: client, enabled: enabled)
+		guard case let .decoded(result) = outcome,
+			result.result.client == client || (result.result.client == nil && legacyClaude) else {
+			statuslineFeedback[client] = RowFeedback(key: DesktopCopy.settingsQuotaWriteFailed, severity: .error)
+			return
+		}
+		updateStatuslineFeedback(result.result, for: client, enabling: enabled)
+		guard result.result.outcome != .failed, result.result.outcome != .unknown else { return }
+		if legacyClaude {
+			// The legacy command returns its committed Claude consent directly.
+			adoptLegacyConsent(result.consent)
+			return
+		}
+		guard case let .decoded(readback) = await transport.loadQuotaSettings(),
+			let preview = readback.statuslineClients?.first(where: { $0.client == client }),
+			preview.consent == result.consent else {
+			statuslineFeedback[client] = RowFeedback(key: DesktopCopy.settingsQuotaStatuslineUnconfirmed, severity: .error)
+			return
+		}
+		adopt(readback, keepDesired: pendingSettings != nil)
+		if statuslineFeedback[client] == nil && (preview.consent != enabled || (enabled && !preview.effectiveCapture)) {
+			statuslineFeedback[client] = RowFeedback(key: DesktopCopy.settingsQuotaStatuslineUnconfirmed, severity: .error)
+		}
+	}
+
+	private func updateStatuslineFeedback(_ result: DesktopUsageHookResultV1, for client: String, enabling: Bool) {
+		let antigravity = client == "antigravity"
+		let feedback: (String, NoticeSeverity)?
+		switch (result.outcome, result.error) {
+		case (.restoreIncomplete, _), (_, "restore_incomplete"):
+			feedback = (antigravity ? DesktopCopy.settingsAntigravityRestoreIncomplete : DesktopCopy.settingsQuotaStatuslineRestoreIncomplete, .warning)
+		case (_, "owner_mismatch"):
+			feedback = (DesktopCopy.settingsStatuslineOwnerMismatch, .warning)
+		case (_, "config_changed"):
+			feedback = (DesktopCopy.settingsStatuslineConfigChanged, .warning)
+		case (_, "route_unknown"), (_, "route_conflict"), (_, "non_subscription"):
+			feedback = (DesktopCopy.settingsAntigravityRouteBlocked, .warning)
+		case (.failed, _), (.unknown, _):
+			let message = antigravity
+				? (enabling ? DesktopCopy.settingsAntigravityWriteRefused : DesktopCopy.settingsAntigravityDisableRefused)
+				: DesktopCopy.settingsQuotaStatuslineWriteRefused
+			feedback = (message, .error)
+		default: feedback = nil
+		}
+		statuslineFeedback[client] = feedback.map { RowFeedback(key: $0.0, severity: $0.1) }
+	}
+
+	private func adoptLegacyConsent(_ consent: Bool) {
+		let base = currentDesired()
 		settings = DesktopQuotaSettingsValuesV1(
-			reading: base.reading, clients: base.clients, interval: base.interval, alerts: base.alerts,
-			thresholds: base.thresholds, resetNotice: base.resetNotice, statusline: consent
+			reading: settings?.reading ?? base.reading, clients: settings?.clients ?? base.clients,
+			interval: settings?.interval ?? base.interval, alerts: settings?.alerts ?? base.alerts,
+			thresholds: settings?.thresholds ?? base.thresholds, resetNotice: settings?.resetNotice ?? base.resetNotice,
+			statusline: consent
 		)
 	}
 
-	/// The single point that keeps every read of core state — the initial
-	/// load and every write's own response — in the same shape, and the
-	/// local preference mirror in step with what core state just confirmed
-	/// (not merely with what this controller asked for).
-	private func adopt(_ values: DesktopQuotaSettingsValuesV1) {
+	private func adopt(_ result: DesktopQuotaSettingsResultV1, keepDesired: Bool = false) {
+		let values = result.settings
+		hasPerClientPreviews = result.statuslineClients != nil
+		statuslinePreviews = Dictionary((result.statuslineClients ?? []).filter {
+			Self.captureClients.contains($0.client)
+		}.map { ($0.client, $0) }, uniquingKeysWith: { prior, _ in prior })
 		settings = values
-		desiredSettings = DesktopQuotaSettingsDesiredV1(
-			reading: values.reading, clients: values.clients, interval: values.interval, alerts: values.alerts,
-			thresholds: values.thresholds, resetNotice: values.resetNotice
-		)
+		if !keepDesired { desiredSettings = nil }
 		preferences.quotaProbeEnabled = values.reading
 		preferences.quotaProbeInterval = QuotaProbeInterval(values.interval)
 		preferences.quotaAlertsEnabled = values.alerts

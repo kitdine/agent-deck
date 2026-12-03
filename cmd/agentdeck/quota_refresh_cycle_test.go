@@ -356,7 +356,7 @@ func TestDesktopQuotaMixedEnvelopePeer(t *testing.T) {
 	flagArgs := append([]string{"--state-dir", state}, args...)
 	var output bytes.Buffer
 	switch {
-	case len(args) == 5 && args[2] == "desktop" && args[3] == "quota-refresh" && args[4] == "--manual":
+	case len(args) == 5 && args[2] == "desktop" && args[3] == "quota-refresh" && args[4] == "--legacy-manual":
 		seedQuotaState(t, state, func(s *quota.Settings) {
 			s.ProbeEnabled = true
 			s.AlertsEnabled = true

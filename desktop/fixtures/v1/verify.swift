@@ -380,9 +380,9 @@ func verifyFixture(at path: String) throws -> DesktopWireEnvelopeV1 {
         // One record per supported period per client scope. A missing record is
         // what would push the host into deriving a figure from the recent list.
         guard envelope.data.sessions.periods.available,
-              envelope.data.sessions.periods.items.count == 9,
+              envelope.data.sessions.periods.items.count == 12,
               Set(envelope.data.sessions.periods.items.map(\.period)) == ["today", "7d", "30d"],
-              Set(envelope.data.sessions.periods.items.map(\.client)) == ["all", "codex", "claude"]
+              Set(envelope.data.sessions.periods.items.map(\.client)) == ["all", "codex", "claude", "antigravity"]
         else {
             throw DesktopWireError.invalidEnvelope("invalid complete fixture session periods")
         }
@@ -460,9 +460,9 @@ func verifyFixture(at path: String) throws -> DesktopWireEnvelopeV1 {
 func verifyPresentationBounds(_ envelope: DesktopWireEnvelopeV1, distinguishPeriods: Bool, path: String) throws {
     let presentation = envelope.data.usage.presentation
     guard presentation.available,
-          presentation.scopes.map(\.client) == ["all", "codex", "claude"],
+          presentation.scopes.map(\.client) == ["all", "codex", "claude", "antigravity"],
           presentation.clientSubtotals.available,
-          presentation.clientSubtotals.items.count == 6
+          presentation.clientSubtotals.items.count == 9
     else {
         throw DesktopWireError.invalidEnvelope("invalid presentation scope set in \(path)")
     }

@@ -34,11 +34,11 @@ enum AgentDeckFoundationVerifier {
         let presentation = envelope.data.usage.presentation
         try require(presentation.available, "\(label) fixture presentation is available")
         try require(
-            presentation.scopes.map(\.client) == ["all", "codex", "claude"],
-            "\(label) fixture carries exactly the three contract scopes"
+            presentation.scopes.map(\.client) == ["all", "codex", "claude", "antigravity"],
+            "\(label) fixture carries exactly the four contract scopes"
         )
         try require(
-            presentation.clientSubtotals.available && presentation.clientSubtotals.items.count == 6,
+            presentation.clientSubtotals.available && presentation.clientSubtotals.items.count == 9,
             "\(label) fixture carries one subtotal per period per concrete client"
         )
         for scope in presentation.scopes where scope.periods.available {

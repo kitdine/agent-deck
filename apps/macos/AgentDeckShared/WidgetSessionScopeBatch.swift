@@ -60,7 +60,7 @@ public enum WidgetSessionScopeBatchOutcome: Equatable, Sendable {
 /// explicit selection whose scope is the confirmed persistent default — never
 /// the Popover's temporary choice. The production reader answers the whole
 /// batch from one helper process, so a publication starts one helper rather
-/// than nine; a reader without that form is read one selection at a time.
+/// than twelve; a reader without that form is read one selection at a time.
 /// When the producer of the publication being published already handed its
 /// batch over, that one is checked first and no helper is started at all.
 /// Either way the first view (all × today) fixes the batch's generation and

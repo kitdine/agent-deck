@@ -60,7 +60,7 @@ func TestAntigravitySubscriptionSelectedClientsAndNullableWindows(t *testing.T) 
 	a, b := agy.Windows[0], agy.Windows[1]
 	if a.UsedPercent != nil || a.RemainingAmount == nil || *a.RemainingAmount != 120 ||
 		a.ResetsAt != nil || !reasonIs(a.ResetsAtReason, quota.ReasonNotReported) ||
-		b.UsedPercent == nil || *b.UsedPercent != 0 || b.RemainingAmount != nil {
+		b.UsedPercent == nil || *b.UsedPercent != 0 || b.RemainingAmount != nil || a.Shared || b.Shared {
 		t.Fatalf("nullable windows = %+v, %+v", a, b)
 	}
 	data, err := json.Marshal(agy)

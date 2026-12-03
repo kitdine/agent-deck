@@ -212,7 +212,7 @@ final class WidgetPresentationTests: XCTestCase {
 		XCTAssertEqual(selectedWindows.count, 1)
 		let selected = selectedWindows[0]
 
-		XCTAssertEqual(selected.usedPercent, client.windows.map(\.usedPercent).max())
+		XCTAssertEqual(try XCTUnwrap(selected.usedPercent), client.windows.compactMap(\.usedPercent).max())
 	}
 
 	@MainActor
@@ -1002,7 +1002,7 @@ extension WidgetPresentationTests {
 		return url
 	}
 
-	/// The L3 joint fixture: Go's nine Auxiliary answers (each client's
+	/// The L3 joint fixture: Go's twelve Auxiliary answers (each client's
 	/// today/7d/30d deliberately distinct) reach every actual Widget client ×
 	/// period as the same-publication oracle's figure, while the Popover's
 	/// temporary Work choice never enters. Confirming All replaces the whole
@@ -1024,7 +1024,7 @@ extension WidgetPresentationTests {
 				figures.insert(oracle.count)
 			}
 		}
-		XCTAssertEqual(figures.count, 9, "every combination's figure is distinct, so none can be borrowed")
+		XCTAssertEqual(figures.count, 12, "every combination's figure is distinct, so none can be borrowed")
 		let scopes = await reader.scopes
 		XCTAssertEqual(Set(scopes), [.auxiliary], "the Popover's Work selection is never read")
 
@@ -1769,8 +1769,8 @@ extension WidgetPresentationTests {
 			["seven_day_model:fable"], "small is unaffected")
 	}
 
-	private func decodedWindow(_ key: String, _ label: String?, _ used: Double) throws -> DesktopSubscriptionWindowV1 {
-		try JSONDecoder().decode(DesktopSubscriptionWindowV1.self, from: JSONSerialization.data(
+	private func decodedWindow(_ key: String, _ label: String?, _ used: Double) throws -> AppGroupQuotaWindow {
+		try JSONDecoder().decode(AppGroupQuotaWindow.self, from: JSONSerialization.data(
 			withJSONObject: claudeWindow(key, label: label, minutes: 10080, used: used)))
 	}
 
@@ -2125,7 +2125,7 @@ extension WidgetPresentationTests {
 					XCTAssertGreaterThanOrEqual(percent.minX, max(name.maxX, reset.maxX) + 9, "\(item.name): text and percentage never meet")
 					XCTAssertGreaterThanOrEqual(bar.minY, reset.maxY - 1, item.name)
 				}
-				let window = try JSONDecoder().decode(DesktopSubscriptionWindowV1.self, from: JSONSerialization.data(withJSONObject: codexWindows(count: 1)[0]))
+				let window = try JSONDecoder().decode(AppGroupQuotaWindow.self, from: JSONSerialization.data(withJSONObject: codexWindows(count: 1)[0]))
 				let now = try XCTUnwrap(WidgetTimelinePolicy.date("2026-08-13T10:00:00Z"))
 				XCTAssertEqual(quotaResetSentence(window, now: now), language == "en" ? "resets in 6d5h" : "6d5h后重置")
 
@@ -2475,7 +2475,7 @@ extension WidgetPresentationTests {
 						let result = try renderLayout(item)
 						let all = client == "codex" ? codexWindows(count: count) : claudeWindows(count: count)
 						let drawn = result.rows(client).map(\.key)
-						let decoded = try all.map { try JSONDecoder().decode(DesktopSubscriptionWindowV1.self, from: JSONSerialization.data(withJSONObject: $0)) }
+						let decoded = try all.map { try JSONDecoder().decode(AppGroupQuotaWindow.self, from: JSONSerialization.data(withJSONObject: $0)) }
 						let expected = QuotaWidgetFit.visible(decoded, client: client, rows: drawn.count).map(\.key)
 						XCTAssertEqual(drawn, expected, "\(language) \(name) \(count)")
 						let found = measure(result, item, client, shown: all.filter { expected.contains($0["key"] as! String) })

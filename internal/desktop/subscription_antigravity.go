@@ -107,7 +107,7 @@ func (s Service) subscriptionAntigravity(ctx context.Context, reader *quota.Snap
 	var observedResetAt time.Time
 	for i := range windows {
 		window := &windows[i]
-		projected := subscriptionWindow(*window)
+		projected := subscriptionWindow(client, *window)
 		projected.antigravity = true
 		projected.RemainingAmount, projected.PoolKey, projected.PrecisionPP = window.RemainingAmount, window.PoolKey, window.PrecisionPP
 		if !window.UsedPercentKnown {

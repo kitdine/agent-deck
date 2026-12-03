@@ -1851,7 +1851,7 @@ final class SettingsWindowPaneTests: XCTestCase {
 						XCTAssertTrue(sameTopRows(fitted, tall), "\(label): the measured height squeezes the rows")
 						XCTAssertEqual(accentPixels(fitted), 0, "\(label): accent fill on a page whose switches are all off")
 						if name == SettingsPane.quota.rawValue {
-							XCTAssertEqual(rendered.checkboxes.count, 2, "\(label): both client checkboxes found")
+							XCTAssertEqual(rendered.checkboxes.count, 3, "\(label): all three client checkboxes found")
 						}
 						XCTAssertEqual(
 							systemBluePixels(fitted, excluding: rendered.checkboxes), 0, "\(label): a selected segment takes the system accent"

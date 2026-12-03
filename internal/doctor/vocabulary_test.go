@@ -133,9 +133,12 @@ func TestHealthVocabularyMatchesTheDesktopFixture(t *testing.T) {
 		sets["Reason"][string(reason)] = true
 	}
 	sets["Reason"][telemetry.WarningMemoriesNotCounted] = true
-	claude, codex := string(usagehook.ClientClaude), string(usagehook.ClientCodex)
-	for _, clients := range []string{claude, codex, claude + "," + codex} {
-		sets["Reason"][clients] = true
+	claude, codex, antigravity := string(usagehook.ClientClaude), string(usagehook.ClientCodex), string(usagehook.ClientAntigravity)
+	for _, clients := range [][]string{
+		{claude}, {codex}, {claude, codex}, {antigravity},
+		{claude, antigravity}, {codex, antigravity}, {claude, codex, antigravity},
+	} {
+		sets["Reason"][strings.Join(clients, ",")] = true
 	}
 	matches("launchservices.go", regexp.MustCompile(`^launchservices_(consistent|conflict|stale|unknown|not_applicable)$`), "Reason")
 	matches("../extension/extension.go", regexp.MustCompile(`^prereq_`), "ManualPrerequisite")

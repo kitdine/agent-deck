@@ -17,11 +17,14 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/credentialvault"
 	"github.com/kitdine/agent-deck/internal/desktop"
+	"github.com/kitdine/agent-deck/internal/installation"
 	"github.com/kitdine/agent-deck/internal/output"
 	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/scanruntime"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/usage"
+	"github.com/kitdine/agent-deck/internal/usagehook"
+	"golang.org/x/sys/unix"
 )
 
 func TestIsolatedEndToEndFlow(t *testing.T) {
@@ -216,6 +219,7 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	runJSON("session.classify", "", "session", "classify", "phase7-run")
 	runJSON("session.classify.list", "", "session", "classify", "list")
 	runJSON("session.scope.get", "", "session", "scope", "get")
+	waitForScanCheckpoint(t, state)
 	runJSON("session.scope.set", "", "session", "scope", "set", "work")
 	runJSON("session.origin_source.status", "", "session", "origin-source", "status")
 	runJSON("session.origin_source.set", "", "session", "origin-source", "set", "claude-mem", "--data-dir", filepath.Join(t.TempDir(), "claude-mem"))
@@ -361,11 +365,40 @@ func captureAntigravityQuotaContracts(t *testing.T, state, home string, runState
 	enabled := runStateJSON(state, "desktop.quota-statusline.enable", "", "desktop", "quota-statusline", "enable", "--client", "antigravity")
 	const first = `{"email":"faux.private.account@example.invalid","plan_tier":"faux_unverified_plan","quota":{"faux-native-first-bucket":{"remaining_fraction":0.25,"remaining_amount":0,"reset_in_seconds":42}}}`
 	const partial = `{"quota":{"faux-native-second-bucket":{"remaining_amount":120}}}`
-	for _, payload := range []string{first, partial} {
-		var stdout bytes.Buffer
-		if err := run([]string{"--state-dir", state, "quota", "capture", "--client", "antigravity"}, strings.NewReader(payload), &stdout); err != nil || stdout.String() != payload {
-			t.Fatalf("Antigravity capture chain did not preserve stdin: %v", err)
+	root, err := installation.StateRoot(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable, _ := quotaExecutable()
+	manager := usagehook.New(usagehook.Environment{Home: home, StateDir: root, Executable: executable})
+	guard, err := unix.Open(filepath.Join(root, "quota-delivery-antigravity.lock"), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(guard)
+	for i, payload := range []string{first, partial} {
+		entry := quota.BeginAntigravityStatusLineCapture(home)
+		// A busy guard makes the CLI exercise byte-exact fail-open forwarding.
+		// Publish each forwarded frame separately through the real capture step
+		// so the contract does not depend on scheduling within the CLI's 200 ms.
+		if err := unix.Flock(guard, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			t.Fatal(err)
 		}
+		var stdout bytes.Buffer
+		runErr := run([]string{"--state-dir", state, "quota", "capture", "--client", "antigravity"}, strings.NewReader(payload), &stdout)
+		if err := unix.Flock(guard, unix.LOCK_UN); err != nil {
+			t.Fatal(err)
+		}
+		if runErr != nil || stdout.String() != payload {
+			t.Fatalf("Antigravity capture chain did not preserve stdin for frame %d: %v", i+1, runErr)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		out, err := quota.CaptureAntigravityStatusLine(ctx, root, entry, stdout.Bytes(), manager.AntigravityCaptureManaged)
+		cancel()
+		if err != nil || out != quota.WriteCommitted {
+			t.Fatalf("Antigravity capture frame %d outcome = %d, want %d: %v", i+1, out, quota.WriteCommitted, err)
+		}
+		t.Logf("Antigravity capture frame %d forwarded byte-for-byte and committed", i+1)
 	}
 	read := runStateJSON(state, "quota", "", "quota")
 	var observed struct {
@@ -380,6 +413,8 @@ func captureAntigravityQuotaContracts(t *testing.T, state, home string, runState
 	projected := observed.Data.Clients[0]
 	if len(projected.Windows) != 2 || projected.Identity == nil || projected.Identity.State != "identified" ||
 		projected.AttributionConfirmed || projected.TightestWindowKey == nil ||
+		projected.Windows[0].Shared || projected.Windows[1].Shared ||
+		!bytes.Contains(read, []byte(`"shared":false`)) ||
 		!bytes.Contains(read, []byte(`"used_percent":null`)) || !bytes.Contains(read, []byte(`"remaining_amount":120`)) {
 		t.Fatalf("Antigravity partial quota wire = %+v", projected)
 	}

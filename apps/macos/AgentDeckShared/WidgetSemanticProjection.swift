@@ -32,7 +32,7 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 			throw WidgetSemanticProjectionError.invalidSnapshot
 		}
 
-		let quota = Self.withoutSignInDeadlines(root["subscription"])
+		let quota = Self.quotaSemantics(root["subscription"])
 		signInDeadlines = quota.deadlines
 		shownSignInDeadlines = Dictionary(snapshot.subscription.clients.compactMap { client in
 			client.shownSignInDeadline.map { (client.client, $0) }
@@ -63,9 +63,17 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 		return kinds
 	}
 
-	private static func withoutSignInDeadlines(_ raw: Any?) -> (subscription: Any, deadlines: [Date?]) {
+	private static func quotaSemantics(_ raw: Any?) -> (subscription: Any, deadlines: [Date?]) {
 		guard var subscription = raw as? [String: Any], var clients = subscription["clients"] as? [[String: Any]] else {
 			return (raw ?? NSNull(), [])
+		}
+		let selected = subscription.removeValue(forKey: "selected_clients") as? [String]
+		if subscription["available"] as? Bool == true, subscription["reading"] as? Bool == true {
+			let visibleClients = Set(clients.compactMap { $0["client"] as? String })
+			subscription["selection"] = DesktopSubscriptionClientV1.supportedClients.map { client in
+				if let selected { return selected.contains(client) ? "selected" : "unselected" }
+				return visibleClients.contains(client) ? "selected" : "unknown"
+			}
 		}
 		// Anything that is not a timestamp stays in the projection as it is.
 		let deadlines = clients.indices.map { index -> Date? in
