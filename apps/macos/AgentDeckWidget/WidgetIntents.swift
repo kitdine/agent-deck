@@ -4,12 +4,14 @@ enum WidgetClient: String, AppEnum, CaseIterable, Codable, Sendable {
 	case all
 	case codex
 	case claude
+	case antigravity
 
 	static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Client")
 	static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
 		.all: "All clients",
 		.codex: "Codex",
 		.claude: "Claude",
+		.antigravity: "Antigravity",
 	]
 }
 

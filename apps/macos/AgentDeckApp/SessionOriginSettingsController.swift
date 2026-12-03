@@ -246,7 +246,7 @@ enum OriginSourceNote: Equatable {
 @MainActor
 @Observable
 final class SessionOriginSettingsController {
-	static let clients = ["codex", "claude"]
+	static let clients = DesktopSubscriptionClientV1.supportedClients
 
 	private(set) var defaultState: OriginDefaultState = .loading
 	private(set) var overrides: OriginOverrideListState = .loading
@@ -445,6 +445,7 @@ final class SessionOriginSettingsController {
 	func setLookupClient(_ client: String) {
 		guard client != lookupClient, Self.clients.contains(client) else { return }
 		lookupClient = client
+		lookupID = ""
 		lookup = .idle
 	}
 
@@ -887,6 +888,7 @@ enum OriginSettingsCopy {
 		switch client {
 		case "codex": "Codex"
 		case "claude": "Claude"
+		case "antigravity": "Antigravity"
 		default: client
 		}
 	}

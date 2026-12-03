@@ -1861,30 +1861,62 @@ public enum DesktopUsageHookOutcomeV1: String, Codable, Equatable, Sendable {
 public struct DesktopUsageHookResultV1: Codable, Equatable, Sendable {
 	public let outcome: DesktopUsageHookOutcomeV1
 	public let error: String?
+	public let client: String?
 
 	enum CodingKeys: String, CodingKey {
-		case outcome, error
+		case outcome, error, client
 	}
 
-	public init(outcome: DesktopUsageHookOutcomeV1, error: String? = nil) {
+	public init(outcome: DesktopUsageHookOutcomeV1, error: String? = nil, client: String? = nil) {
 		self.outcome = outcome
 		self.error = error
+		self.client = client
 	}
 
 	public init(from decoder: Decoder) throws {
 		let container = try decoder.container(keyedBy: CodingKeys.self)
 		outcome = try container.decodeIfPresent(DesktopUsageHookOutcomeV1.self, forKey: .outcome) ?? .unknown
 		error = try container.decodeIfPresent(String.self, forKey: .error)
+		client = try container.decodeIfPresent(String.self, forKey: .client)
+	}
+}
+
+public struct DesktopQuotaStatusLinePreviewV1: Codable, Equatable, Sendable {
+	public enum Owner: String, QuotaWireToken { case thisInstallation = "self", other, none, unknown, unrecognized }
+	public let client: String
+	public let consent: Bool
+	public let effectiveCapture: Bool
+	public let priorCommandPresent: Bool?
+	public let owner: Owner
+	public let fingerprintMatches: Bool?
+	public let canRestore: Bool
+	public let routeReason: DesktopQuotaReasonV1?
+
+	enum CodingKeys: String, CodingKey {
+		case client, consent, owner
+		case effectiveCapture = "effective_capture", priorCommandPresent = "prior_command_present"
+		case fingerprintMatches = "fingerprint_matches", canRestore = "can_restore", routeReason = "route_reason"
 	}
 }
 
 public struct DesktopQuotaSettingsResultV1: Codable, Equatable, Sendable {
 	public let settings: DesktopQuotaSettingsValuesV1
 	public let statuslineRestore: DesktopUsageHookResultV1?
+	public let statuslineClients: [DesktopQuotaStatusLinePreviewV1]?
+	public let statuslineRestores: [DesktopUsageHookResultV1]?
 
 	enum CodingKeys: String, CodingKey {
 		case settings
 		case statuslineRestore = "statusline_restore"
+		case statuslineClients = "statusline_clients", statuslineRestores = "statusline_restores"
+	}
+
+	public init(settings: DesktopQuotaSettingsValuesV1, statuslineRestore: DesktopUsageHookResultV1?,
+	            statuslineClients: [DesktopQuotaStatusLinePreviewV1]? = nil, statuslineRestores: [DesktopUsageHookResultV1]? = nil) {
+		self.settings = settings
+		self.statuslineRestore = statuslineRestore
+		self.statuslineClients = statuslineClients
+		self.statuslineRestores = statuslineRestores
 	}
 }
 
@@ -1933,6 +1965,14 @@ public protocol QuotaSettingsTransport: Sendable {
 	func loadQuotaSettings() async -> DesktopQuotaTransportOutcome<DesktopQuotaSettingsResultV1>
 	func applyQuotaSettings(_ desired: DesktopQuotaSettingsDesiredV1) async -> DesktopQuotaTransportOutcome<DesktopQuotaSettingsResultV1>
 	func setQuotaStatusLine(enabled: Bool) async -> DesktopQuotaTransportOutcome<DesktopQuotaStatusLineResultV1>
+	func setQuotaStatusLine(client: String, enabled: Bool) async -> DesktopQuotaTransportOutcome<DesktopQuotaStatusLineResultV1>
+}
+
+public extension QuotaSettingsTransport {
+	func setQuotaStatusLine(client: String, enabled: Bool) async -> DesktopQuotaTransportOutcome<DesktopQuotaStatusLineResultV1> {
+		guard client == "claude" else { return .undecodable }
+		return await setQuotaStatusLine(enabled: enabled)
+	}
 }
 
 public protocol DesktopQuotaRefreshing: Sendable {
@@ -1941,6 +1981,7 @@ public protocol DesktopQuotaRefreshing: Sendable {
 	/// and acknowledges only the ones the notification service accepted.
 	func refreshQuota(manual: Bool) async -> [DesktopQuotaAlertV1]
 	func refreshLocalQuota() async -> [DesktopQuotaAlertV1]
+	func refreshExplicitQuota() async -> [DesktopQuotaAlertV1]
 	func acknowledgeQuotaAlerts(ids: [String]) async
 	/// Reads the current subscription section without probing anything --
 	/// the same read-only, no-network `agentdeck quota` (C12) a quota-only
@@ -1952,6 +1993,7 @@ public protocol DesktopQuotaRefreshing: Sendable {
 public extension DesktopQuotaRefreshing {
 	// A transport without local-only support must never substitute a probe.
 	func refreshLocalQuota() async -> [DesktopQuotaAlertV1] { [] }
+	func refreshExplicitQuota() async -> [DesktopQuotaAlertV1] { await refreshQuota(manual: true) }
 }
 
 /// Posts due quota alerts under the app's own identity and returns the ids the
@@ -1963,11 +2005,15 @@ public protocol QuotaAlertDelivering: Sendable {
 
 extension EmbeddedHelperRunner: DesktopQuotaRefreshing {
 	public func refreshQuota(manual: Bool) async -> [DesktopQuotaAlertV1] {
-		await refreshQuota(flags: manual ? ["--manual"] : [])
+		await refreshQuota(flags: manual ? ["--legacy-manual"] : [])
 	}
 
 	public func refreshLocalQuota() async -> [DesktopQuotaAlertV1] {
 		await refreshQuota(flags: ["--local-only"])
+	}
+
+	public func refreshExplicitQuota() async -> [DesktopQuotaAlertV1] {
+		await refreshQuota(flags: ["--manual"])
 	}
 
 	private func refreshQuota(flags: [String]) async -> [DesktopQuotaAlertV1] {
@@ -1976,9 +2022,17 @@ extension EmbeddedHelperRunner: DesktopQuotaRefreshing {
 		)
 		guard case let .decoded(result) = outcome else { return [] }
 		// Bind candidates to this response only. The proof is never a path.
-		return result.alerts.map {
+		return result.alerts.compactMap {
 			var alert = $0
-			alert.stateRootID = result.stateRootID
+			switch alert.client {
+			case "codex": break
+			case "claude", "antigravity":
+				let proof = result.stateRootIDs?[alert.client] ??
+					(result.stateRootIDs == nil && alert.client == "claude" ? result.stateRootID : nil)
+				guard let proof else { return nil }
+				alert.stateRootID = proof
+			default: return nil
+			}
 			return alert
 		}
 	}
@@ -1998,17 +2052,20 @@ extension EmbeddedHelperRunner: DesktopQuotaRefreshing {
 
 public struct DesktopQuotaRefreshResultV1: Codable, Equatable, Sendable {
 	public let stateRootID: String?
+	public let stateRootIDs: [String: String]?
 	public let gateReasons: [String: String?]
 	public let alerts: [DesktopQuotaAlertV1]
 
 	enum CodingKeys: String, CodingKey {
 		case gateReasons = "gate_reasons"
 		case stateRootID = "state_root_id"
+		case stateRootIDs = "state_root_ids"
 		case alerts
 	}
 
-	public init(gateReasons: [String: String?], alerts: [DesktopQuotaAlertV1], stateRootID: String? = nil) {
+	public init(gateReasons: [String: String?], alerts: [DesktopQuotaAlertV1], stateRootID: String? = nil, stateRootIDs: [String: String]? = nil) {
 		self.stateRootID = stateRootID
+		self.stateRootIDs = stateRootIDs
 		self.gateReasons = gateReasons
 		self.alerts = alerts
 	}
@@ -2017,7 +2074,18 @@ public struct DesktopQuotaRefreshResultV1: Codable, Equatable, Sendable {
 		let container = try decoder.container(keyedBy: CodingKeys.self)
 		gateReasons = try container.decodeIfPresent([String: String?].self, forKey: .gateReasons) ?? [:]
 		stateRootID = try? container.decode(String.self, forKey: .stateRootID)
+		// A present but unusable map must not revive the legacy scalar.
+		stateRootIDs = container.contains(.stateRootIDs)
+			? ((try? container.decode([String: QuotaRootProof].self, forKey: .stateRootIDs)) ?? [:]).compactMapValues(\.value)
+			: nil
 		alerts = try container.decodeIfPresent([DesktopQuotaAlertV1].self, forKey: .alerts) ?? []
+	}
+
+	private struct QuotaRootProof: Decodable {
+		let value: String?
+		init(from decoder: Decoder) throws {
+			value = try? decoder.singleValueContainer().decode(String.self)
+		}
 	}
 }
 
@@ -2093,6 +2161,11 @@ extension EmbeddedHelperRunner: QuotaSettingsTransport {
 
 	public func setQuotaStatusLine(enabled: Bool) async -> DesktopQuotaTransportOutcome<DesktopQuotaStatusLineResultV1> {
 		await runQuotaCommand(["desktop", "quota-statusline", enabled ? "enable" : "disable"])
+	}
+
+	public func setQuotaStatusLine(client: String, enabled: Bool) async -> DesktopQuotaTransportOutcome<DesktopQuotaStatusLineResultV1> {
+		guard client == "claude" || client == "antigravity" else { return .undecodable }
+		return await runQuotaCommand(["desktop", "quota-statusline", enabled ? "enable" : "disable", "--client", client])
 	}
 
 	func runQuotaCommand<Value: Codable & Equatable & Sendable>(
@@ -2398,7 +2471,12 @@ private func desktopSnapshotIsPartial(_ envelope: DesktopWireEnvelopeV1) -> Bool
 		return true
 	}
 	return data.usage.presentation.scopes.contains { scope in
-		!scope.periods.available || !scope.daily.available || !scope.quality.available || !scope.pricing.available || !scope.rhythm.available
+		let families = [scope.periods.available, scope.daily.available, scope.quality.available,
+		                scope.pricing.available, scope.rhythm.available]
+		// An unused Antigravity client has a scope record with no supplied
+		// families. Its local gap does not degrade the aggregate publication.
+		if scope.client == "antigravity", !families.contains(true) { return false }
+		return families.contains(false)
 	} || !data.usage.presentation.clientSubtotals.available
 }
 
@@ -2530,12 +2608,13 @@ public enum DesktopFullRefreshTrigger: Int, Equatable, Sendable {
 	case sourceChange
 	case manual
 	case providerSwitch
+	case keyboardRefresh
 
 	// A running update may have frozen its inventory before the event, so each
 	// of these leaves exactly one follow-up; any burst of them merges into it.
-	var requestsFollowUp: Bool { self == .wake || self == .sourceChange || self == .manual || self == .providerSwitch }
-	var bypassesAutomaticLimits: Bool { self == .manual || self == .providerSwitch }
-	var quotaIsManual: Bool { self == .manual || self == .providerSwitch }
+	var requestsFollowUp: Bool { self == .wake || self == .sourceChange || bypassesAutomaticLimits }
+	var bypassesAutomaticLimits: Bool { self == .manual || self == .providerSwitch || self == .keyboardRefresh }
+	var quotaIsManual: Bool { bypassesAutomaticLimits }
 }
 
 public enum DesktopFullAttemptState: Equatable, Sendable {
@@ -2559,9 +2638,12 @@ public struct QuotaOperationID: Hashable, Sendable {
 private enum QuotaRequestPriority: Int, Sendable {
 	case localOnly
 	case periodic
-	case manual
+	case legacyManual
+	case explicitManual
 
 	static func merged(_ current: Self?, _ incoming: Self) -> Self {
+		// A queued explicit priority can only have come from a discrete
+		// button activation. Merging ordinary requests cannot create one.
 		guard let current else { return incoming }
 		return current.rawValue >= incoming.rawValue ? current : incoming
 	}
@@ -2589,12 +2671,14 @@ private struct DesktopFullRefreshRequest {
 	var recentLimit: Int
 	var includesSourceChange: Bool
 	var bypassesAutomaticLimits: Bool
+	var explicitQuota = false
 
 	mutating func merge(_ incoming: Self) {
 		if incoming.trigger.rawValue > trigger.rawValue { trigger = incoming.trigger }
 		recentLimit = max(recentLimit, incoming.recentLimit)
 		includesSourceChange = includesSourceChange || incoming.includesSourceChange
 		bypassesAutomaticLimits = bypassesAutomaticLimits || incoming.bypassesAutomaticLimits
+		explicitQuota = explicitQuota || incoming.explicitQuota
 	}
 }
 
@@ -2891,11 +2975,20 @@ public final class DesktopRefreshCoordinator {
 	}
 
 	public func requestQuotaRefresh(manual: Bool) async {
-		await requestQuotaRefresh(priority: manual ? .manual : .periodic)
+		await requestQuotaRefresh(priority: manual ? .legacyManual : .periodic)
 	}
 
 	public func requestLocalQuotaRefresh() async {
 		await requestQuotaRefresh(priority: .localOnly)
+	}
+
+	/// The top-bar pointer and accessibility actions are the sole callers.
+	@_spi(DesktopApp) public func requestExplicitManualRefresh() async {
+		await waitForFullRefresh(
+			DesktopFullRefreshRequest(trigger: .manual, recentLimit: EmbeddedHelperRunner.defaultRecentLimit,
+				includesSourceChange: false, bypassesAutomaticLimits: true, explicitQuota: true),
+			requiresFollowUp: true
+		)
 	}
 
 	private func requestQuotaRefresh(priority: QuotaRequestPriority) async {
@@ -3038,7 +3131,7 @@ public final class DesktopRefreshCoordinator {
 		var next: DesktopFullRefreshRequest? = request
 		while !Task.isCancelled, let request = next {
 			refreshTiming.lastStart = refreshClock.now()
-			await performFullRefresh(trigger: request.trigger, recentLimit: request.recentLimit)
+			await performFullRefresh(trigger: request.trigger, recentLimit: request.recentLimit, explicitQuota: request.explicitQuota)
 			next = Task.isCancelled ? nil : takePendingFullRefreshWhenDue()
 		}
 		activeFullGeneration = nil
@@ -3054,7 +3147,7 @@ public final class DesktopRefreshCoordinator {
 		await drainPendingQuotaIfPossible()
 	}
 
-	private func performFullRefresh(trigger: DesktopFullRefreshTrigger, recentLimit: Int) async {
+	private func performFullRefresh(trigger: DesktopFullRefreshTrigger, recentLimit: Int, explicitQuota: Bool) async {
 		if trigger == .sourceChange { PerfTrace.mark(.sourceProcessing) }
 		generation &+= 1
 		let currentGeneration = generation
@@ -3065,7 +3158,7 @@ public final class DesktopRefreshCoordinator {
 		update(\.state, .refreshing(previous: latestSnapshot))
 		update(\.scanProgress, .waiting)
 
-		let defaultPriority: QuotaRequestPriority = trigger.quotaIsManual ? .manual : .periodic
+		let defaultPriority: QuotaRequestPriority = explicitQuota ? .explicitManual : (trigger.quotaIsManual ? .legacyManual : .periodic)
 		let priority = QuotaRequestPriority.merged(pendingQuotaPriority, defaultPriority)
 		pendingQuotaPriority = nil
 		if let bootstrap = host as? any DesktopSnapshotBootstrapping {
@@ -3147,10 +3240,18 @@ public final class DesktopRefreshCoordinator {
 	) async -> QuotaOperationResult {
 		var precedingLocal: Task<QuotaOperationResult, Never>?
 		if let active = activeQuotaOperation {
-			if active.priority == .localOnly && priority != .localOnly {
+			if priority == .explicitManual && active.priority != .explicitManual {
+				// Even a queued ordinary cycle cannot inherit active rights.
+				// The button waits and consumes its permission in its own cycle.
+				_ = await active.task.value
+				guard !Task.isCancelled, !appWorkStopped else {
+					return QuotaOperationResult(id: active.id, subscription: nil)
+				}
+				return await runQuotaOperation(priority: priority, mode: mode)
+			} else if active.priority == .localOnly && priority != .localOnly {
 				precedingLocal = active.task
 			} else {
-				if active.precedingLocal != nil {
+				if active.precedingLocal != nil && active.priority != .explicitManual && priority != .explicitManual {
 					activeQuotaOperation?.priority = QuotaRequestPriority.merged(active.priority, priority)
 				}
 				return await active.task.value
@@ -3187,10 +3288,11 @@ public final class DesktopRefreshCoordinator {
 			return QuotaOperationResult(id: id, subscription: nil)
 		}
 		let alerts: [DesktopQuotaAlertV1]
-		if priority == .localOnly {
-			alerts = await quotaRefresher.refreshLocalQuota()
-		} else {
-			alerts = await quotaRefresher.refreshQuota(manual: priority == .manual)
+		switch priority {
+		case .localOnly: alerts = await quotaRefresher.refreshLocalQuota()
+		case .periodic: alerts = await quotaRefresher.refreshQuota(manual: false)
+		case .legacyManual: alerts = await quotaRefresher.refreshQuota(manual: true)
+		case .explicitManual: alerts = await quotaRefresher.refreshExplicitQuota()
 		}
 		if !alerts.isEmpty, let alertDeliverer {
 			let delivered = await alertDeliverer.deliver(alerts)
@@ -3198,8 +3300,18 @@ public final class DesktopRefreshCoordinator {
 		}
 		let subscription = await quotaRefresher.fetchSubscription()
 		let result = QuotaOperationResult(id: id, subscription: subscription)
-		if case .standalone = mode {
-			await publishStandaloneQuota(result)
+		switch mode {
+		case .standalone: await publishStandaloneQuota(result)
+		case .deferToFull:
+			// Local eligibility and committed invalidation can withdraw an
+			// older card immediately while other sections are still scanning.
+			if let subscription, subscription.projection.value != nil,
+				subscription.clients.contains(where: {
+					$0.client == "antigravity" && (!$0.applicable || $0.quotaContext.value != nil || $0.failure == .probeDisabled)
+				}) || subscription.selectedClients?.contains("antigravity") == false &&
+					latestSnapshot?.data.subscription.clients.contains(where: { $0.client == "antigravity" }) == true {
+				await publishStandaloneQuota(result)
+			}
 		}
 		return result
 	}
@@ -3309,19 +3421,27 @@ public final class DesktopRefreshCoordinator {
 	}
 
 	private func publishWidgetSnapshot(_ envelope: DesktopWireEnvelopeV1, collectsSessionScope: Bool = true) async {
-		widgetPublicationGeneration &+= 1
-		let publicationGeneration = widgetPublicationGeneration
 		guard let snapshotPublisher else {
-			widgetPublication = .failedBeforeCommit(generation: publicationGeneration, issue: .storageUnavailable)
+			widgetPublicationGeneration &+= 1
+			widgetPublication = .failedBeforeCommit(generation: widgetPublicationGeneration, issue: .storageUnavailable)
 			return
 		}
 		let summary = collectsSessionScope
 			? await widgetSessionScopeSummary(for: envelope, publisher: snapshotPublisher)
 			: await snapshotPublisher.lastSessionScopeSummary() ?? .unavailable(AppGroupSessionScopeSummaryReason.summaryUnavailable)
+		// A completed batch can finish the same source publication after
+		// an independent quota update. Use that newer quota section. An
+		// older standalone write or older source publication has no claim.
+		guard let current = latestSnapshot,
+			current == (collectsSessionScope ? envelope.replacingSubscription(current.data.subscription) : envelope)
+		else { return }
+		widgetPublicationGeneration &+= 1
+		let publicationGeneration = widgetPublicationGeneration
 		let result = await snapshotPublisher.publish(
-			AppGroupDesktopSnapshotV1(envelope: envelope, sessionScopeSummary: summary),
+			AppGroupDesktopSnapshotV1(envelope: current, sessionScopeSummary: summary),
 			generation: publicationGeneration
 		)
+		guard publicationGeneration == widgetPublicationGeneration else { return }
 		switch result {
 		case let .published(affectedKinds):
 			widgetPublication = .succeeded(generation: publicationGeneration, affectedKinds: affectedKinds)
@@ -3353,7 +3473,9 @@ public final class DesktopRefreshCoordinator {
 			let delivered = heldPublication?.header.publicationID ?? servingHeader?.publicationID
 			let collected = await sessionScopeCollector.collectWithViews(default: defaults, publication: delivered)
 			outcome = collected.outcome
-			if case .accepted = outcome {
+			if case .accepted = outcome, let current = latestSnapshot,
+				current == envelope.replacingSubscription(current.data.subscription),
+				delivered == (heldPublication?.header.publicationID ?? servingHeader?.publicationID) {
 				sessionScopeBatch = (servingHeader?.publicationID ?? envelope.data.generatedAt, collected.views)
 			}
 		} else {

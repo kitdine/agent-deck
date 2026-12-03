@@ -610,43 +610,11 @@ struct MenuBarClientFilters: View {
 	@FocusState private var focusedID: String?
 
 	var body: some View {
-		HStack(spacing: 2) {
-			ForEach(options) { option in
-				Button {
-					select(option.id)
-				} label: {
-					let selected = option.id == selectedID
-					VStack(spacing: 1) {
-						Text(verbatim: option.label)
-							.font(.system(size: 11))
-							.foregroundStyle(selected ? Color.white : DesktopVisualTheme.dim)
-						if let value = option.value {
-							Text(verbatim: value)
-								.font(.system(size: 12, weight: .semibold))
-								.monospacedDigit()
-								.foregroundStyle(selected ? Color.white : DesktopVisualTheme.text)
-						}
-					}
-					.lineLimit(1)
-					.minimumScaleFactor(0.7)
-					.padding(.horizontal, 6)
-					.frame(maxWidth: .infinity, minHeight: 38)
-					.contentShape(Rectangle())
-				}
-				.buttonStyle(.plain)
-				.background(option.id == selectedID ? DesktopVisualTheme.accentStrong : .clear,
-					in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-				.focused($focusedID, equals: option.id)
-				.overlay {
-					if focusedID == option.id {
-						RoundedRectangle(cornerRadius: 6, style: .continuous)
-							.strokeBorder(DesktopVisualTheme.info, lineWidth: 2)
-					}
-				}
-				.accessibilityLabel(option.label)
-				.accessibilityValue(option.value ?? "")
-				.accessibilityAddTraits(option.id == selectedID ? [.isSelected] : [])
-				.modifier(ClientFilterFrameProbe(id: option.id))
+		ViewThatFits(in: .horizontal) {
+			row(options)
+			VStack(spacing: 2) {
+				row(Array(options.prefix(2)))
+				row(Array(options.dropFirst(2)))
 			}
 		}
 		.fixedSize(horizontal: false, vertical: true)
@@ -671,6 +639,49 @@ struct MenuBarClientFilters: View {
 			guard isEnabled, let focusedID else { return .ignored }
 			select(focusedID)
 			return .handled
+		}
+	}
+
+	private func row(_ filters: [FilterOption]) -> some View {
+		HStack(spacing: 2) {
+			ForEach(filters) { option in
+				Button {
+					select(option.id)
+				} label: {
+					let selected = option.id == selectedID
+					VStack(spacing: 1) {
+						Text(verbatim: option.label)
+							.font(.system(size: 11))
+							.foregroundStyle(selected ? Color.white : DesktopVisualTheme.dim)
+							.fixedSize(horizontal: true, vertical: false)
+						if let value = option.value {
+							Text(verbatim: value)
+								.font(.system(size: 12, weight: .semibold))
+								.monospacedDigit()
+								.foregroundStyle(selected ? Color.white : DesktopVisualTheme.text)
+								.minimumScaleFactor(0.7)
+						}
+					}
+					.lineLimit(1)
+					.padding(.horizontal, 2)
+					.frame(minWidth: 58, idealWidth: 58, maxWidth: .infinity, minHeight: 38)
+					.contentShape(Rectangle())
+				}
+				.buttonStyle(.plain)
+				.background(option.id == selectedID ? DesktopVisualTheme.accentStrong : .clear,
+					in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+				.focused($focusedID, equals: option.id)
+				.overlay {
+					if focusedID == option.id {
+						RoundedRectangle(cornerRadius: 6, style: .continuous)
+							.strokeBorder(DesktopVisualTheme.info, lineWidth: 2)
+					}
+				}
+				.accessibilityLabel(option.label)
+				.accessibilityValue(option.value ?? "")
+				.accessibilityAddTraits(option.id == selectedID ? [.isSelected] : [])
+				.modifier(ClientFilterFrameProbe(id: option.id))
+			}
 		}
 	}
 }
@@ -743,50 +754,84 @@ private struct StableRefreshButtonRepresentable: NSViewRepresentable {
 		button.bezelStyle = .inline
 		button.isBordered = false
 		button.focusRingType = .default
-		button.keyEquivalent = "r"
-		button.keyEquivalentModifierMask = [.command]
+		button.explicitActivation = { [weak coordinator = context.coordinator] in
+			coordinator?.model.refreshFromButton()
+		}
 		return button
 	}
 
 	func updateNSView(_ button: StableRefreshNSButton, context: Context) {
 		context.coordinator.model = model
+		button.toolTip = t(DesktopCopy.manualRefreshHelp)
 		let enabled = !model.switchPresentation.blocksSurface && !model.isRefreshing
-		let wasFocused = button.window?.firstResponder === button
-		if context.coordinator.wasEnabled == true, !enabled, wasFocused {
-			context.coordinator.restoreFocusWhenEnabled = true
-		}
+		context.coordinator.updateEnabled(enabled, on: button)
 		button.update(
 			title: model.refreshActionState == .failed && !MenuBarGeometry.isNarrow ? t(DesktopCopy.retry) : "",
 			symbol: model.refreshActionSymbol,
 			failed: model.refreshActionState == .failed,
 			running: model.isRefreshing,
 			reduceMotion: reduceMotion,
-			enabled: enabled,
 			accessibilityLabel: model.refreshActionAccessibilityLabel,
 			accessibilityValue: model.isRefreshing ? model.scanProgressStageText ?? t(DesktopCopy.loading) : ""
 		)
-		if context.coordinator.wasEnabled == false, enabled {
-			let shouldRestore = context.coordinator.restoreFocusWhenEnabled
-			context.coordinator.restoreFocusWhenEnabled = false
-			if shouldRestore, button.window?.firstResponder !== button {
-				DispatchQueue.main.async { button.window?.makeFirstResponder(button) }
-			}
-		}
-		context.coordinator.wasEnabled = enabled
 	}
 
 	@MainActor
 	final class Coordinator: NSObject {
 		var model: MenuBarViewModel
-		var restoreFocusWhenEnabled = false
-		var wasEnabled: Bool?
+		private var wantsEnabled = true
+		private var restoreFocusWhenEnabled = false
 		init(model: MenuBarViewModel) { self.model = model }
-		@objc func activate() { model.refresh() }
+
+		func updateEnabled(_ enabled: Bool, on button: StableRefreshNSButton) {
+			wantsEnabled = enabled
+			guard button.isEnabled != enabled else { return }
+			// Disabling a focused AppKit control recomputes the key-view loop.
+			// Do it after SwiftUI finishes updating the view graph it consults.
+			DispatchQueue.main.async { [weak self, weak button] in
+				guard let self, let button, self.wantsEnabled == enabled, button.isEnabled != enabled else { return }
+				if !enabled {
+					self.restoreFocusWhenEnabled = button.window?.firstResponder === button
+				}
+				button.isEnabled = enabled
+				if enabled, self.restoreFocusWhenEnabled {
+					self.restoreFocusWhenEnabled = false
+					button.window?.makeFirstResponder(button)
+				}
+			}
+		}
+
+		@objc func activate(_ sender: StableRefreshNSButton) {
+			let pointer = sender.consumePointerActivation()
+			guard !model.switchPresentation.blocksSurface, !model.isRefreshing else { return }
+			if pointer { model.refreshFromButton() }
+			else { model.refresh() }
+		}
 	}
 }
 
 private final class StableRefreshNSButton: NSButton {
 	private let spinner = NSProgressIndicator()
+	private var pointerActivation = false
+	var explicitActivation: (() -> Void)?
+
+	override func mouseDown(with event: NSEvent) {
+		pointerActivation = isEnabled && event.type == .leftMouseDown
+		defer { pointerActivation = false }
+		super.mouseDown(with: event)
+	}
+
+	func consumePointerActivation() -> Bool {
+		let activation = pointerActivation
+		pointerActivation = false
+		return activation
+	}
+
+	override func accessibilityPerformPress() -> Bool {
+		guard isEnabled, let explicitActivation else { return false }
+		explicitActivation()
+		return true
+	}
 
 	/// A symbol-only title otherwise makes the frame taller than its layout.
 	override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
@@ -819,7 +864,6 @@ private final class StableRefreshNSButton: NSButton {
 		failed: Bool,
 		running: Bool,
 		reduceMotion: Bool,
-		enabled: Bool,
 		accessibilityLabel: String,
 		accessibilityValue: String
 	) {
@@ -827,7 +871,6 @@ private final class StableRefreshNSButton: NSButton {
 		contentTintColor = tint
 		attributedTitle = NSAttributedString(string: title.isEmpty ? "" : " " + title,
 			attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: tint])
-		isEnabled = enabled
 		setAccessibilityLabel(accessibilityLabel)
 		setAccessibilityValue(accessibilityValue)
 		if running, !reduceMotion {

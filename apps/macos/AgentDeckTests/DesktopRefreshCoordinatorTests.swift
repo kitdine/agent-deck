@@ -4,6 +4,42 @@ import XCTest
 
 @MainActor
 final class DesktopRefreshCoordinatorTests: XCTestCase {
+	func testVersionedAntigravityWithdrawalPublishesBeforeTheScanAndStaysWithdrawn() async throws {
+		typealias Object = [String: Any]
+		let fixture = try desktopFixtureData("subscription-antigravity.json")
+		let eligible = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: fixture)
+		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture) as? Object)
+		var key = try XCTUnwrap(object["projection"] as? Object)
+		key["revision"] = (try XCTUnwrap(eligible.projection.value?.revision)) + 1
+		object["projection"] = key
+		var clients = try XCTUnwrap(object["clients"] as? [Object])
+		clients[0]["observed_at"] = NSNull()
+		clients[0]["tightest_window_key"] = NSNull()
+		clients[0]["windows"] = [Object]()
+		clients[0]["quota_context"] = ["reason": "signed_out", "invalidated_at": "2026-08-13T10:00:01Z"]
+		object["clients"] = clients
+		let withdrawn = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: object))
+		let first = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")).replacingSubscription(eligible)
+		let next = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-empty-client.json")).replacingSubscription(eligible)
+		let host = ProgressingSnapshotRefresher(initial: first, next: next)
+		let quota = RecordingQuotaRefresher()
+		let store = AppGroupSnapshotStore(directoryURL: storeDirectory())
+		let c = DesktopRefreshCoordinator(host: host, quotaRefresher: quota, snapshotStore: store)
+		await c.startInitialRefresh().value
+		XCTAssertEqual(try store.read().subscription.clients[0].windows.count, 2)
+		await quota.setSubscription(withdrawn)
+		let refresh = Task { await c.requestFullRefresh(trigger: .manual) }
+		guard await host.waitUntilSuspended(timeout: .seconds(5)) else {
+			refresh.cancel()
+			return XCTFail("the synthetic scan never reached its suspension point")
+		}
+		XCTAssertEqual(c.latestSnapshot, first.replacingSubscription(withdrawn))
+		XCTAssertTrue(try store.read().subscription.clients[0].windows.isEmpty)
+		host.resume()
+		await refresh.value
+		XCTAssertEqual(c.latestSnapshot, next.replacingSubscription(withdrawn))
+		XCTAssertEqual(try store.read().subscription.clients[0].quotaContext.value?.reason, .signedOut)
+	}
 	func testStandaloneRejectsStrictlyOlderQuota() async throws {
 		let page = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
 		let installed = page.replacingSubscription(try newerQuota(than: page, available: true))
@@ -2152,6 +2188,14 @@ private final class ProgressingSnapshotRefresher: DesktopSnapshotRefreshing {
 		}
 	}
 
+	func waitUntilSuspended(timeout: Duration) async -> Bool {
+		let deadline = ContinuousClock.now.advanced(by: timeout)
+		while continuation == nil, ContinuousClock.now < deadline {
+			try? await Task.sleep(for: .milliseconds(5))
+		}
+		return continuation != nil
+	}
+
 	func resume() {
 		continuation?.resume()
 		continuation = nil
@@ -2311,7 +2355,7 @@ final class DesktopRefreshCoordinatorWidgetSummaryTests: XCTestCase {
 
 		let summary = try XCTUnwrap(try store.read().sessionScopeSummary)
 		XCTAssertFalse(summary.stale)
-		XCTAssertEqual(summary.items.count, 9)
+		XCTAssertEqual(summary.items.count, 12)
 		XCTAssertEqual(Set(summary.items.map(\.scope)), [.auxiliary])
 		let reads = await reader.reads
 		XCTAssertEqual(reads.first?.selection.scope, .work, "the first attempt uses the publication's confirmed default")
@@ -2376,7 +2420,7 @@ extension DesktopRefreshCoordinatorWidgetSummaryTests {
 			XCTFail("the producer's batch was rejected")
 			throw CocoaError(.fileReadCorruptFile)
 		}
-		XCTAssertEqual(accepted.items.count, 9)
+		XCTAssertEqual(accepted.items.count, 12)
 		try AppGroupSnapshotStore(directoryURL: directory).write(AppGroupDesktopSnapshotV1(envelope: envelope, sessionScopeSummary: accepted))
 		let path = directory.appendingPathComponent(AppGroupSnapshotStore.fileName)
 		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
@@ -2431,7 +2475,7 @@ extension DesktopRefreshCoordinatorWidgetSummaryTests {
 		// The malformed item keeps only its selection, never repaired into an
 		// explicit null or given figures, identity or time.
 		let written = try fileItems(directory)
-		XCTAssertEqual(written.count, 9)
+		XCTAssertEqual(written.count, 12)
 		let marker = try XCTUnwrap(written.first { isCodexWeek($0["client"] as? String ?? "", $0["period"] as? String ?? "") })
 		XCTAssertEqual(Set(marker.keys), ["available", "client", "period"])
 		XCTAssertEqual(marker["available"] as? Bool, false)
@@ -2548,7 +2592,7 @@ extension DesktopRefreshCoordinatorWidgetSummaryTests {
 		for round in 1 ... 2 {
 			let republished = try await refreshColdHost(directory, envelope: complete)
 			XCTAssertEqual(republished.items.count, 10, "round \(round)")
-			XCTAssertEqual(Array(republished.items.prefix(9)), accepted.items, "round \(round)")
+			XCTAssertEqual(Array(republished.items.prefix(12)), accepted.items, "round \(round)")
 			XCTAssertEqual(republished.items.filter { $0.client == "codex" && $0.period == "7d" }.count, 2, "round \(round)")
 		}
 	}

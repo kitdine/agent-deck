@@ -1663,12 +1663,15 @@ struct QuotaPanelView: View {
 	}
 
 	enum CardRow: Hashable {
-		case discarded, empty, failure, window(Int), officialResets, observedReset, planNotice, signIn
+		case discarded, empty, failure, window(Int), officialResets, observedReset, credits, planNotice, signIn
 	}
 
 	func cardRows(_ client: DesktopSubscriptionClientV1) -> [CardRow] {
 		guard client.applicable, client.failure != .probeDisabled else { return [.empty] }
-		if quotaDiscardedLabel(client) != nil { return [.discarded, .signIn] }
+		let showsCredits = client.client == "antigravity" && client.creditsReported == true && client.creditsSource == "antigravity_credits"
+		if quotaDiscardedLabel(client) != nil {
+			return showsCredits ? [.discarded, .credits, .signIn] : [.discarded, .signIn]
+		}
 		var rows: [CardRow] = []
 		if primaryReason(client) != nil {
 			rows.append(.empty)
@@ -1678,6 +1681,7 @@ struct QuotaPanelView: View {
 		}
 		if client.resetAllowance?.remaining != nil { rows.append(.officialResets) }
 		if client.observedResetAt != nil { rows.append(.observedReset) }
+		if showsCredits { rows.append(.credits) }
 		if primaryReason(client) == nil, planUnavailableLabel(client) != nil { rows.append(.planNotice) }
 		rows.append(.signIn)
 		return rows
@@ -1716,7 +1720,10 @@ struct QuotaPanelView: View {
 				case .empty:
 					if let reason = primaryReason(client) {
 						QuotaMissingRow(label: t(reason == .probeDisabled ? DesktopCopy.quotaTitle : DesktopCopy.quotaNoWindows),
-							value: missingWord(reason), reason: reasonLabel(reason), detail: parseDetailLabel(client))
+							value: missingWord(reason), reason: reasonLabel(reason, client: client.client), detail: parseDetailLabel(client))
+						if client.client == "antigravity", reason == .neverProbed {
+							PanelNote(text: t(DesktopCopy.quotaAntigravityManualHint))
+						}
 					}
 				case .failure:
 					if let failure = client.failure {
@@ -1745,6 +1752,16 @@ struct QuotaPanelView: View {
 						QuotaSeparatedSection {
 							QuotaResetRow(label: t(DesktopCopy.quotaLocallyObservedReset), value: DesktopFormat.ago(observed, now: now))
 						}
+					}
+				case .credits:
+					let label = t(DesktopCopy.quotaCredits)
+					let value = t(DesktopCopy.quotaCreditsReported)
+					let source = t(DesktopCopy.quotaSourceAntigravityCredits)
+					QuotaSeparatedSection {
+						QuotaResetRow(label: label, value: value)
+							.accessibilityElement(children: .ignore)
+							.accessibilityLabel([label, value, source].joined(separator: " · "))
+							.hint("credits-\(client.client)", [source])
 					}
 				case .signIn:
 					QuotaIdentitySection(client: client, clock: clock, expiredDeadline: Binding(
@@ -1780,7 +1797,7 @@ struct QuotaPanelView: View {
 		// the model must be truncated beside the span.
 		let ordinal = windowOrdinal(windows, at: index)
 		let fullLabel = QuotaWindowName.distinct(windows, at: index, span: windowSpan)
-		let countdown = windowResetLabel(window, now: now)
+		let countdown = windowResetLabel(window, now: now) ?? (client.client == "antigravity" ? "—" : nil)
 		let spoken = windowResetLabel(window, now: now, spoken: true)
 		let value = quotaPercentText(window.usedPercent)
 		return VStack(alignment: .leading, spacing: 3) {
@@ -1897,7 +1914,8 @@ struct QuotaPanelView: View {
 		case .signedOut: return t(DesktopCopy.quotaContextSignedOut)
 		case .nonSubscription: return t(DesktopCopy.quotaContextNonSubscription)
 		case .identityKeyReset: return t(DesktopCopy.quotaContextKeyReset)
-		case .contextChanged, .unrecognized: return t(DesktopCopy.quotaContextChanged)
+		case .contextChanged: return t(DesktopCopy.quotaContextChanged)
+		case .unrecognized: return t(DesktopCopy.quotaUnavailable)
 		}
 	}
 
@@ -1927,9 +1945,29 @@ struct QuotaPanelView: View {
 		}
 		return nil
 	}
-	private func missingWord(_ reason: DesktopQuotaReasonV1) -> String { reason == .notOfficial ? t(DesktopCopy.quotaNotApplicable) : reason == .probeDisabled ? t(DesktopCopy.quotaNotRead) : t(DesktopCopy.quotaUnavailable) }
-	private func reasonLabel(_ reason: DesktopQuotaReasonV1) -> String {
-		switch reason { case .notReported: t(DesktopCopy.quotaReasonNotReported); case .notOfficial: t(DesktopCopy.quotaReasonNotOfficial); case .neverProbed: t(DesktopCopy.quotaReasonNeverProbed); case .probeFailed: t(DesktopCopy.quotaReasonProbeFailed); case .parseFailed: t(DesktopCopy.quotaReasonParseFailed); case .notConsented: t(DesktopCopy.quotaReasonNotConsented); case .probeDisabled: t(DesktopCopy.quotaReasonProbeDisabled) }
+	private func missingWord(_ reason: DesktopQuotaReasonV1) -> String {
+		switch reason {
+		case .notOfficial, .nonSubscription, .routeConflict: t(DesktopCopy.quotaNotApplicable)
+		case .probeDisabled: t(DesktopCopy.quotaNotRead)
+		default: t(DesktopCopy.quotaUnavailable)
+		}
+	}
+
+	private func reasonLabel(_ reason: DesktopQuotaReasonV1, client: String? = nil) -> String {
+		switch reason {
+		case .notReported: t(DesktopCopy.quotaReasonNotReported)
+		case .notOfficial: t(DesktopCopy.quotaReasonNotOfficial)
+		case .neverProbed: t(client == "antigravity" ? DesktopCopy.quotaAntigravityNeverObserved : DesktopCopy.quotaReasonNeverProbed)
+		case .probeFailed: t(DesktopCopy.quotaReasonProbeFailed)
+		case .parseFailed: t(DesktopCopy.quotaReasonParseFailed)
+		case .notConsented: t(DesktopCopy.quotaReasonNotConsented)
+		case .probeDisabled: t(DesktopCopy.quotaReasonProbeDisabled)
+		case .nonSubscription: t(DesktopCopy.quotaAntigravityAPIRoute)
+		case .routeConflict: t(DesktopCopy.quotaAntigravityConflictingRoute)
+		case .routeUnknown: t(DesktopCopy.quotaAntigravityUnknownRoute)
+		case .signedOut: t(DesktopCopy.quotaIdentitySignedOut)
+		case .unrecognized: t(DesktopCopy.quotaUnavailable)
+		}
 	}
 	func windowLabel(_ window: DesktopSubscriptionWindowV1) -> String {
 		QuotaWindowName.make(label: window.label, span: windowSpan(window))
@@ -1945,7 +1983,8 @@ struct QuotaPanelView: View {
 	// tint just above and the CLI's own threshold both still correctly
 	// treat it as below 90 -- the displayed figure must not claim a
 	// boundary the value has not actually crossed.
-	func quotaPercentText(_ value: Double) -> String {
+	func quotaPercentText(_ value: Double?) -> String {
+		guard let value else { return "—" }
 		if abs(value.rounded() - value) < 0.05 { return String(format: "%.0f%%", value) }
 		return String(format: "%.1f%%", value)
 	}
@@ -1955,6 +1994,8 @@ struct QuotaPanelView: View {
 		case .claudeStatusLine: t(DesktopCopy.quotaSourceClaudeStatusLine)
 		case .claudeUsageProse: t(DesktopCopy.quotaSourceClaudeUsageProse)
 		case .claudeLocalCache: t(DesktopCopy.quotaSourceClaudeLocalCache)
+		case .antigravityStatusLine: t(DesktopCopy.quotaSourceAntigravityStatusline)
+		case .antigravityQuota: t(DesktopCopy.quotaSourceAntigravityQuota)
 		case .unrecognized: nil
 		}
 	}
@@ -1970,7 +2011,8 @@ struct QuotaPanelView: View {
 	/// The title line's right side: `—` when discarded, reading is off, or
 	/// nothing has been read yet.
 	func headerCaption(_ client: DesktopSubscriptionClientV1, now: Date = Date()) -> ReadingCaption {
-		guard quotaDiscardedLabel(client) == nil, client.failure != .probeDisabled, let observedAt = client.observedAt else {
+		guard client.applicable, quotaDiscardedLabel(client) == nil, client.failure != .probeDisabled,
+			client.client != "antigravity" || !client.windows.isEmpty, let observedAt = client.observedAt else {
 			return ReadingCaption(time: "—", source: nil)
 		}
 		return ReadingCaption(time: Self.readingTime(observedAt, now: now),
@@ -2037,21 +2079,23 @@ private struct AllowanceRow: View {
 
 /// The thin quota meter, with a genuinely empty track at zero.
 struct QuotaWindowBar: View {
-	let usedPercent: Double
+	let usedPercent: Double?
 
 	var body: some View {
-		let value = min(max(usedPercent, 0), 100)
 		GeometryReader { track in
 			ZStack(alignment: .leading) {
 				Capsule().fill(DesktopVisualTheme.surfaceEmphasis)
-				if value > 0 {
-					Capsule().fill(fillColor).frame(width: track.size.width * value / 100)
+				if let usedPercent, usedPercent > 0 {
+					Capsule().fill(fillColor).frame(width: track.size.width * usedPercent / 100)
 				}
 			}
 		}
 		.frame(height: 4)
 		.clipShape(Capsule())
-		.accessibilityRepresentation { ProgressView(value: value, total: 100) }
+		.accessibilityRepresentation {
+			if let usedPercent { ProgressView(value: usedPercent, total: 100) }
+			else { Text("—") }
+		}
 	}
 
 	private var fillColor: Color {
@@ -2267,6 +2311,7 @@ struct QuotaIdentityPresentation: Equatable {
 
 	static func attributionFallback(_ client: DesktopSubscriptionClientV1) -> String? {
 		guard client.applicable, client.failure != .probeDisabled, !client.attributionConfirmed else { return nil }
+		if client.client == "antigravity", client.windows.isEmpty { return nil }
 		return t(DesktopCopy.quotaAttributionUnconfirmed)
 	}
 	/// Deadline for the current presentation, if applicable.

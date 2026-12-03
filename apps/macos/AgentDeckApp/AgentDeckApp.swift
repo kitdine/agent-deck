@@ -33,9 +33,8 @@ func debugAutomaticRefreshEnabled(environment: [String: String]) -> Bool {
 }
 
 /// What `AgentDeckApplicationDelegate.init()` builds its real-HOME-touching
-/// objects (the embedded helper runner, its snapshot store/defaults, and the
-/// `~/.claude/settings.json` URL `QuotaSettingsController.load()` reads from
-/// Settings' `onAppear`) from, resolved once as a pure function so a hosted
+/// objects (the embedded helper runner and its snapshot store/defaults) from,
+/// resolved once as a pure function so a hosted
 /// test's fail-closed behavior is directly testable without constructing the
 /// real delegate. `.real` is reachable only when `XCTestConfigurationFilePath`
 /// is absent (docs/fixes/xctest-state-isolation.md); a hosted run that never
@@ -116,17 +115,8 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 
 	override init() {
 		var runner = EmbeddedHelperRunner()
-		var snapshotStore = AppGroupSnapshotStore()
+		let snapshotStore: AppGroupSnapshotStore?
 		var defaults: UserDefaults = .standard
-		// ~/.claude/settings.json's real location; overridden below to the
-		// same isolated home the acceptance harness already points the
-		// embedded helper's own subprocess environment at, so the
-		// status-line consent preview (a direct, read-only local file read —
-		// see QuotaSettingsController) never reads or reasons about a real
-		// user's file just because the harness is running.
-		var claudeSettingsURL = FileManager.default.homeDirectoryForCurrentUser
-			.appendingPathComponent(".claude", isDirectory: true)
-			.appendingPathComponent("settings.json", isDirectory: false)
 		var automaticRefreshEnabled = true
 		var sourceHome = FileManager.default.homeDirectoryForCurrentUser
 		#if DEBUG || AGENTDECK_PERF
@@ -148,7 +138,7 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			// A measurement build never reads or writes real AgentDeck state.
 			preconditionFailure("Perf builds require an isolated AGENTDECK_TEST_HOME")
 			#else
-			break
+			snapshotStore = AppGroupSnapshotStore()
 			#endif
 		case .isolated(let testHome):
 			sourceHome = testHome
@@ -169,13 +159,13 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			)
 			defaults = UserDefaults(suiteName: "com.kitdine.agentdeck.acceptance") ?? .standard
 			defaults.setVolatileDomain([:], forName: "com.kitdine.agentdeck.acceptance")
-			claudeSettingsURL = testHome.appendingPathComponent(".claude", isDirectory: true)
-				.appendingPathComponent("settings.json", isDirectory: false)
 		case .missingForHostedTest:
 			preconditionFailure("Hosted AgentDeck tests require an isolated AGENTDECK_TEST_HOME")
 		case .unsafeHome:
 			preconditionFailure("AgentDeck test harness requires a safe temporary home")
 		}
+		#else
+		snapshotStore = AppGroupSnapshotStore()
 		#endif
 		let preferences = DesktopPreferences(defaults: defaults)
 		let notifications = SystemUserNotifications()
@@ -194,7 +184,6 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		let quotaSettings = QuotaSettingsController(
 			preferences: preferences,
 			transport: runner,
-			claudeSettingsURL: claudeSettingsURL,
 			notifications: notifications,
 			refreshQuotaSnapshot: { [weak coordinator] in
 				await coordinator?.requestSettingsRefresh(requiresFollowUp: false)
@@ -285,7 +274,9 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		}
 		itemController?.warmsWindowAfterPreparation = true
 		if automaticRefreshEnabled {
-			let monitor = DesktopSourceChangeMonitor(home: sourceHome) { [weak refreshCoordinator] in
+			let monitor = DesktopSourceChangeMonitor(home: sourceHome, quotaRequest: { [weak refreshCoordinator] in
+				Task { await refreshCoordinator?.requestLocalQuotaRefresh() }
+			}) { [weak refreshCoordinator] in
 				refreshCoordinator?.enqueueAutomaticRefresh(trigger: .sourceChange, fromWatcher: true)
 			}
 			let updates = DesktopAutomaticUpdates(
@@ -353,6 +344,9 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		let settings = NSMenuItem(title: t(DesktopCopy.menuSettings), action: #selector(openSettings), keyEquivalent: ",")
 		settings.target = self
 		appMenu.addItem(settings)
+		let refresh = NSMenuItem(title: t(DesktopCopy.keyboardRefreshAction), action: #selector(keyboardRefresh), keyEquivalent: "r")
+		refresh.target = self
+		appMenu.addItem(refresh)
 		appMenu.addItem(.separator())
 		appMenu.addItem(withTitle: t(DesktopCopy.menuQuit), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 		appItem.submenu = appMenu
@@ -362,6 +356,10 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 
 	@objc private func openSettings() {
 		settingsController.show()
+	}
+
+	@objc private func keyboardRefresh() {
+		model.refreshFromKeyboard()
 	}
 
 	/// Wake asks automatic updates for one finite reconciliation (a no-op

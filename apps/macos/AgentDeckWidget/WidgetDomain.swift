@@ -394,7 +394,7 @@ struct WidgetSurfaceModel {
 		return shown.compactMap { !$0.applicable ? ($0.applicableReason ?? .notOfficial) : $0.failure }.first ?? .neverProbed
 	}
 
-	func quotaWindows(for client: AppGroupQuotaClient, family: WidgetFamily) -> [DesktopSubscriptionWindowV1] {
+	func quotaWindows(for client: AppGroupQuotaClient, family: WidgetFamily) -> [AppGroupQuotaWindow] {
 		if family == .systemSmall {
 			// The wire resolves the tightest window once, from vendor order
 			// (C11); recomputing a tie-break here by key could disagree with
@@ -407,7 +407,7 @@ struct WidgetSurfaceModel {
 				return [tightest]
 			}
 			return Array(client.windows.sorted { lhs, rhs in
-				lhs.usedPercent == rhs.usedPercent ? lhs.key < rhs.key : lhs.usedPercent > rhs.usedPercent
+				lhs.usedPercent == rhs.usedPercent ? lhs.key < rhs.key : (lhs.usedPercent ?? -1) > (rhs.usedPercent ?? -1)
 			}.prefix(1))
 		}
 		// Codex PR #5 eleventh/twelfth review, P2: the Codex adapter
@@ -683,21 +683,17 @@ enum QuotaWidgetFit {
 		return texts.map { ceil(($0 as NSString).size(withAttributes: [.font: face]).width) + 1 }.max() ?? 0
 	}
 
-	/// The account-wide windows, by their stable wire keys. The display name
-	/// decides nothing: the vendor may name the main limit or leave another
-	/// one unnamed.
-	static func isShared(_ key: String, client: String) -> Bool {
-		(client == "claude" ? ["five_hour", "seven_day"] : ["codex", "codex_secondary"]).contains(key)
-	}
-
 	/// Vendor order while everything is shown; otherwise the shared windows
 	/// first, then the others by used percent.
-	static func visible(_ windows: [DesktopSubscriptionWindowV1], client: String, rows: Int) -> [DesktopSubscriptionWindowV1] {
+	static func visible(_ windows: [AppGroupQuotaWindow], client: String, rows: Int) -> [AppGroupQuotaWindow] {
 		guard windows.count > rows else { return windows }
-		let others = windows.filter { !isShared($0.key, client: client) }.enumerated()
-			.sorted { $0.element.usedPercent == $1.element.usedPercent ? $0.offset < $1.offset : $0.element.usedPercent > $1.element.usedPercent }
+		let others = windows.filter { !$0.isShared(for: client) }.enumerated()
+			.sorted {
+				let lhs = $0.element.usedPercent ?? -1, rhs = $1.element.usedPercent ?? -1
+				return lhs == rhs ? $0.offset < $1.offset : lhs > rhs
+			}
 			.map(\.element)
-		return Array((windows.filter { isShared($0.key, client: client) } + others).prefix(rows))
+		return Array((windows.filter { $0.isShared(for: client) } + others).prefix(rows))
 	}
 }
 

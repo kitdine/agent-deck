@@ -450,7 +450,8 @@ private struct WidgetHeader: View {
 /// threshold both still correctly treat it as below 90 -- the displayed
 /// figure must not claim a boundary the value has not actually crossed.
 /// Mirrors WidgetFormat.share's own near-integer rule.
-func quotaPercentText(_ value: Double) -> String {
+func quotaPercentText(_ value: Double?) -> String {
+	guard let value else { return "—" }
 	if abs(value.rounded() - value) < 0.05 { return String(format: "%.0f%%", value) }
 	return String(format: "%.1f%%", value)
 }
@@ -621,7 +622,7 @@ private struct QuotaWidgetView: View {
 	}
 
 	@ViewBuilder
-	private func row(_ client: AppGroupQuotaClient, _ window: DesktopSubscriptionWindowV1, _ metrics: QuotaBlockMetrics) -> some View {
+	private func row(_ client: AppGroupQuotaClient, _ window: AppGroupQuotaWindow, _ metrics: QuotaBlockMetrics) -> some View {
 		let id = "\(client.client).\(window.key)"
 		let label = quotaWindowName(window, among: client.windows)
 		let name = Text(verbatim: label).truncationMode(.tail).foregroundStyle(Color.primary.opacity(0.72))
@@ -708,12 +709,12 @@ private struct QuotaWidgetView: View {
 								.background(quotaGeometry("percent.\(client.client).\(window.key)"))
 						}
 						.font(.system(size: 9.5)).lineLimit(1)
-						ProgressView(value: min(max(window.usedPercent, 0), 100), total: 100)
-							// Codex PR #5 sixth review, P2: the quota contract's three
-							// shared tones (below 75% neutral, 75-89.9% elevated, 90%+
-							// warning) match the menu-bar surface and the 75% alert
-							// threshold; this widget skipped the middle tier.
-							.tint(WidgetPalette.quota(QuotaTone(usedPercent: window.usedPercent)))
+						if let usedPercent = window.usedPercent {
+							ProgressView(value: usedPercent, total: 100)
+								.tint(WidgetPalette.quota(QuotaTone(usedPercent: usedPercent)))
+						} else {
+							QuotaBar(usedPercent: nil, height: 4).accessibilityHidden(true)
+						}
 					}
 				}
 			}
@@ -737,21 +738,25 @@ private struct QuotaWidgetView: View {
 
 /// A quota bar of any thickness; it speaks like a ProgressView.
 private struct QuotaBar: View {
-	let usedPercent: Double
+	let usedPercent: Double?
 	let height: CGFloat
 
 	var body: some View {
-		let value = min(max(usedPercent, 0), 100)
 		GeometryReader { track in
 			ZStack(alignment: .leading) {
 				WidgetPalette.track
 				// Clipped by the track, so a thick bar never overstates a small share.
-				Capsule().fill(WidgetPalette.quota(QuotaTone(usedPercent: usedPercent))).frame(width: track.size.width * value / 100)
+				if let usedPercent {
+					Capsule().fill(WidgetPalette.quota(QuotaTone(usedPercent: usedPercent))).frame(width: track.size.width * usedPercent / 100)
+				}
 			}
 		}
 		.frame(height: height)
 		.clipShape(Capsule())
-		.accessibilityRepresentation { ProgressView(value: value, total: 100) }
+		.accessibilityRepresentation {
+			if let usedPercent { ProgressView(value: usedPercent, total: 100) }
+			else { Text("—") }
+		}
 	}
 }
 
@@ -762,7 +767,7 @@ private struct QuotaBar: View {
 // matching quotaResetETA's pattern above.
 // Codex PR #5 eleventh review, P2: a window with no resets_at used to render
 // nothing here, unlike every other absent field on this row.
-func quotaResetLabel(_ window: DesktopSubscriptionWindowV1, now: Date) -> String? {
+func quotaResetLabel(_ window: AppGroupQuotaWindow, now: Date) -> String? {
 	if let resetsAt = window.resetsAt, let eta = quotaResetETA(resetsAt, now: now) {
 		return eta
 	}
@@ -773,7 +778,7 @@ func quotaResetLabel(_ window: DesktopSubscriptionWindowV1, now: Date) -> String
 }
 
 /// The headline's whole sentence around the same countdown.
-func quotaResetSentence(_ window: DesktopSubscriptionWindowV1, now: Date, bundle: Bundle? = nil) -> String? {
+func quotaResetSentence(_ window: AppGroupQuotaWindow, now: Date, bundle: Bundle? = nil) -> String? {
 	if let resetsAt = window.resetsAt, let eta = quotaResetETA(resetsAt, now: now) {
 		return WidgetCopy.format("resets in %@", value: eta, bundle: bundle)
 	}
@@ -782,15 +787,15 @@ func quotaResetSentence(_ window: DesktopSubscriptionWindowV1, now: Date, bundle
 
 /// The menu-bar card's name for this window, told apart from the client's
 /// other windows in the same order the card lists them.
-func quotaWindowName(_ window: DesktopSubscriptionWindowV1, among windows: [DesktopSubscriptionWindowV1], bundle: Bundle? = nil) -> String {
-	func span(_ window: DesktopSubscriptionWindowV1) -> String {
+func quotaWindowName(_ window: AppGroupQuotaWindow, among windows: [AppGroupQuotaWindow], bundle: Bundle? = nil) -> String {
+	func span(_ window: AppGroupQuotaWindow) -> String {
 		guard let span = QuotaWindowSpan(minutes: window.windowMinutes) else { return WidgetCopy.text("Quota window", bundle: bundle) }
 		return String(format: WidgetCopy.text(span.key, bundle: bundle), span.count)
 	}
 	guard let index = windows.firstIndex(where: { $0.key == window.key }) else {
 		return QuotaWindowName.make(label: window.label, span: span(window))
 	}
-	return QuotaWindowName.distinct(windows, at: index, span: span)
+	return QuotaWindowName.distinct(windows, at: index, label: \.label, span: span)
 }
 
 /// The windows each client's block drew, by key.

@@ -635,7 +635,8 @@ final class MenuBarPanelTests: XCTestCase {
 			model.preferences.menuBarValue = .cost
 			XCTAssertEqual(model.hero.amount.text, expected)
 			XCTAssertEqual(model.menuBarText, expected)
-			XCTAssertEqual(model.clientTabs.map(\.value), Array(repeating: expected, count: 3))
+			XCTAssertEqual(model.clientTabs.map(\.id), ["all", "codex", "claude", "antigravity"])
+			XCTAssertEqual(model.clientTabs.map(\.value), [expected, expected, expected, "—"])
 		}
 	}
 

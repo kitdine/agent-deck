@@ -8054,6 +8054,7 @@
               "resets_at": "2026-08-18T13:00:00Z",
               "resets_at_reason": null,
               "observed_at": "2026-08-13T09:58:00Z",
+              "shared": true,
               "source": "codex_app_server"
             },
             {
@@ -8065,6 +8066,7 @@
               "resets_at": "2026-08-13T12:40:00Z",
               "resets_at_reason": null,
               "observed_at": "2026-08-13T09:58:00Z",
+              "shared": false,
               "source": "codex_app_server"
             }
           ],
@@ -8127,6 +8129,7 @@
               "resets_at": "2026-08-13T13:20:00Z",
               "resets_at_reason": null,
               "observed_at": "2026-08-13T09:58:00Z",
+              "shared": true,
               "source": "claude_statusline"
             },
             {
@@ -8138,6 +8141,7 @@
               "resets_at": "2026-08-19T15:00:00Z",
               "resets_at_reason": null,
               "observed_at": "2026-08-13T09:58:00Z",
+              "shared": true,
               "source": "claude_statusline"
             }
           ],

@@ -25,7 +25,30 @@ final class DesktopCopyTests: XCTestCase {
 		XCTAssertNil(DesktopLocale.override)
 		XCTAssertEqual(DesktopLocale.bundle.bundleURL, Bundle.main.bundleURL)
 		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
-		XCTAssertEqual(t(DesktopCopy.refreshAction), "Refresh")
+		XCTAssertEqual(t(DesktopCopy.refreshAction), "Manual Refresh")
+	}
+
+	func testAntigravityManagedCommandReasonsKeepRecoveryAndBilingualNames() throws {
+		let recoveries = [
+			"antigravity": "agentdeck desktop quota-statusline enable --client antigravity --format json",
+			"claude,antigravity": "agentdeck desktop quota-statusline enable --format json",
+			"codex,antigravity": "agentdeck usage hook setup --client codex",
+			"claude,codex,antigravity": "agentdeck usage hook setup --client all",
+		]
+		for (reason, recovery) in recoveries {
+			let raw = try JSONSerialization.data(withJSONObject: [
+				"name": "managed_command_owner", "status": "warning", "code": "managed_command_owner_mismatch",
+				"reason": reason, "recovery_command": recovery,
+			])
+			let check = try JSONDecoder().decode(DesktopHealthCheckV1.self, from: raw)
+			XCTAssertEqual(check.reason, reason)
+			XCTAssertEqual(check.recoveryCommand, recovery)
+			let key = try XCTUnwrap(DesktopCopy.healthManagedClientKeys[reason])
+			let en = try bundle("en").localizedString(forKey: key, value: "missing", table: nil)
+			let zh = try bundle("zh-Hans").localizedString(forKey: key, value: "missing", table: nil)
+			XCTAssertTrue(en.contains(reason == "antigravity" ? "status-line command" : "managed commands"), en)
+			XCTAssertTrue(zh.contains(reason == "antigravity" ? "状态栏命令" : "管理命令"), zh)
+		}
 	}
 
 	func testCalendarDayParsingPreservesLocalDatesAndTimestampFallbacks() throws {
@@ -156,7 +179,9 @@ final class DesktopCopyTests: XCTestCase {
 	func testRefreshPresentationCopyMatchesReviewedEnglishAndChinese() throws {
 		let expected: [String: [String: String]] = [
 			"en": [
-				DesktopCopy.refreshAction: "Refresh",
+				DesktopCopy.refreshAction: "Manual Refresh",
+				DesktopCopy.keyboardRefreshAction: "Refresh",
+				DesktopCopy.manualRefreshHelp: "Manual Refresh. ⌘R reads Antigravity locally.",
 				DesktopCopy.refreshingAction: "Refreshing…",
 				DesktopCopy.updatedAction: "Updated",
 				DesktopCopy.refreshFailedAction: "Refresh failed. Retry",
@@ -166,7 +191,9 @@ final class DesktopCopyTests: XCTestCase {
 				DesktopCopy.widgetPublicationFailed: "Menu-bar data is current · Widgets may be out of date",
 			],
 			"zh-Hans": [
-				DesktopCopy.refreshAction: "刷新",
+				DesktopCopy.refreshAction: "手动刷新",
+				DesktopCopy.keyboardRefreshAction: "刷新",
+				DesktopCopy.manualRefreshHelp: "手动刷新。⌘R 仅读取 Antigravity 本地状态。",
 				DesktopCopy.refreshingAction: "刷新中…",
 				DesktopCopy.updatedAction: "已更新",
 				DesktopCopy.refreshFailedAction: "刷新失败。重试",

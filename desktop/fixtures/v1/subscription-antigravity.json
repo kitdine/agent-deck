@@ -1,0 +1,67 @@
+{
+  "projection": {
+    "core_epoch": 1,
+    "revision": 9,
+    "boot": "fixture-boot",
+    "mono": 1
+  },
+  "available": true,
+  "reading": true,
+  "selected_clients": [
+    "antigravity"
+  ],
+  "clients": [
+    {
+      "plan_display": null,
+      "identity": null,
+      "failure_detail": null,
+      "quota_context": null,
+      "client": "antigravity",
+      "applicable": true,
+      "applicable_reason": null,
+      "source": "antigravity_quota",
+      "observed_at": "2026-08-13T10:00:00Z",
+      "stale": false,
+      "attribution_confirmed": false,
+      "plan": null,
+      "plan_reason": "not_reported",
+      "windows": [
+        {
+          "key": "fixture-unknown-percent",
+          "label": "Quota window",
+          "window_minutes": null,
+          "window_minutes_reason": "not_reported",
+          "used_percent": null,
+          "resets_at": null,
+          "resets_at_reason": "not_reported",
+          "observed_at": "2026-08-13T10:00:00Z",
+          "shared": false,
+          "source": "antigravity_statusline",
+          "remaining_amount": 120,
+          "pool_key": null,
+          "precision_pp": null
+        },
+        {
+          "key": "fixture-known-zero",
+          "label": "Quota window",
+          "window_minutes": null,
+          "window_minutes_reason": "not_reported",
+          "used_percent": 0,
+          "resets_at": "2026-08-13T11:00:00Z",
+          "resets_at_reason": null,
+          "observed_at": "2026-08-13T10:00:00Z",
+          "shared": false,
+          "source": "antigravity_quota",
+          "remaining_amount": null,
+          "pool_key": null,
+          "precision_pp": null
+        }
+      ],
+      "tightest_window_key": "fixture-known-zero",
+      "reset_allowance": null,
+      "reset_allowance_reason": "not_reported",
+      "observed_reset_at": null,
+      "failure": null
+    }
+  ]
+}

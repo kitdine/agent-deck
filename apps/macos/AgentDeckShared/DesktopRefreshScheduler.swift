@@ -52,17 +52,24 @@ public final class DesktopSourceChangeMonitor {
 	private let roots: [String]
 	private let configuration: Bool
 	private let exactFile: Bool
+	private let sourceHome: String?
 	private let request: @MainActor @Sendable () -> Void
+	private let quotaRequest: @MainActor @Sendable () -> Void
 	private var stream: FSEventStreamRef?
 	private var exactPath: String?
 
-	public init(home: URL, request: @escaping @MainActor @Sendable () -> Void) {
+	public init(home: URL, quotaRequest: @escaping @MainActor @Sendable () -> Void = {},
+	            request: @escaping @MainActor @Sendable () -> Void) {
 		configuration = false
 		exactFile = false
-		roots = [".codex/sessions", ".codex/archived_sessions", ".claude/projects"].map {
-			home.appendingPathComponent($0).standardizedFileURL.path
+		let physicalHome = home.resolvingSymlinksInPath().standardizedFileURL
+		sourceHome = physicalHome.path
+		roots = [".codex/sessions", ".codex/archived_sessions", ".claude/projects",
+		         ".gemini/antigravity-cli", ".gemini/antigravity", ".gemini/antigravity-ide"].map {
+			physicalHome.appendingPathComponent($0).path
 		}
 		self.request = request
+		self.quotaRequest = quotaRequest
 	}
 
 	/// Observe one configuration file, including atomic replacement and creation.
@@ -72,6 +79,8 @@ public final class DesktopSourceChangeMonitor {
 		configuration = true
 		self.exactFile = exactFile
 		self.request = request
+		sourceHome = nil
+		quotaRequest = {}
 	}
 
 	@discardableResult
@@ -128,6 +137,42 @@ public final class DesktopSourceChangeMonitor {
 		return codexRoot && path.hasSuffix(".jsonl.zst")
 	}
 
+	enum AntigravityChange: Equatable {
+		case source, quota, directory
+	}
+
+	/// Keep in step with platform.AntigravityPathKind. This is a routing
+	/// predicate only; the helper applies the physical file admission rules.
+	static func antigravityChange(_ path: String, home: String) -> AntigravityChange? {
+		let prefix = home + "/.gemini"
+		guard path == prefix || path.hasPrefix(prefix + "/") else { return nil }
+		if path == prefix { return .directory }
+		let parts = path.dropFirst(prefix.count + 1).split(separator: "/", omittingEmptySubsequences: false)
+		guard let root = parts.first, ["antigravity-cli", "antigravity", "antigravity-ide"].contains(root) else { return nil }
+		if parts.count == 1 { return .directory }
+		switch parts[1] {
+		case "conversation_summaries.db", "conversation_summaries.db-wal", "conversation_summaries.db-shm":
+			return parts.count == 2 ? .source : nil
+		case "settings.json":
+			return root == "antigravity-cli" && parts.count == 2 ? .quota : nil
+		case "cache":
+			guard root == "antigravity-cli" else { return nil }
+			if parts.count == 2 { return .directory }
+			return parts.count == 3 && parts[2] == "onboarding.json" ? .quota : nil
+		case "brain":
+			if parts.count >= 3 {
+				let id = parts[2]
+				guard !id.isEmpty, id != ".", id != "..", id.utf8.count <= 255,
+					!id.contains("\\"), id.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }) else { return nil }
+			}
+			if parts.count >= 4 && parts[3] != ".system_generated" { return nil }
+			if parts.count >= 5 && parts[4] != "logs" { return nil }
+			if parts.count <= 5 { return .directory }
+			return parts.count == 6 && ["transcript.jsonl", "transcript_full.jsonl"].contains(parts[5]) ? .source : nil
+		default: return nil
+		}
+	}
+
 	private func receive(paths: NSArray, flags: UnsafePointer<FSEventStreamEventFlags>, count: Int) {
 		guard stream != nil else { return }
 		if let exactPath {
@@ -138,16 +183,40 @@ public final class DesktopSourceChangeMonitor {
 		}
 		let changed = paths as! [String]
 		let recovery = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged)
-		let relevant = (0..<count).contains { index in
+		let isDirectory = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir)
+		let isLink = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsSymlink)
+		var sourceChanged = false, quotaChanged = false
+		for index in 0..<count {
 			let path = URL(fileURLWithPath: changed[index]).standardizedFileURL.path
-			return flags[index] & recovery != 0 || roots.contains { root in
-				(path == root || path.hasPrefix(root + "/")) &&
-					(configuration || Self.watchesTranscript(path, under: root) || flags[index] & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir) != 0)
+			let lostEvents = flags[index] & recovery != 0
+			if lostEvents, roots.contains(where: { $0 == path || $0.hasPrefix(path + "/") }) {
+				sourceChanged = true
+				quotaChanged = sourceHome != nil
+				continue
 			}
+			if let sourceHome, path == sourceHome + "/.gemini" || path.hasPrefix(sourceHome + "/.gemini/") {
+				guard flags[index] & isLink == 0 else { continue }
+				switch Self.antigravityChange(path, home: sourceHome) {
+				case .source: if flags[index] & isDirectory == 0 { sourceChanged = true }
+				case .quota: if flags[index] & isDirectory == 0 { quotaChanged = true }
+				case .directory:
+					if lostEvents || flags[index] & isDirectory != 0 {
+						sourceChanged = true
+						quotaChanged = true
+					}
+				case nil: break
+				}
+				continue
+			}
+			if roots.contains(where: { root in
+				(path == root || path.hasPrefix(root + "/")) &&
+					(lostEvents || configuration || Self.watchesTranscript(path, under: root) || flags[index] & isDirectory != 0)
+			}) { sourceChanged = true }
 		}
-		guard relevant else { return }
+		guard sourceChanged || quotaChanged else { return }
 		PerfTrace.mark(.sourceFSEvent)
-		request()
+		if quotaChanged { quotaRequest() }
+		if sourceChanged { request() }
 	}
 
 	public func stop() {
