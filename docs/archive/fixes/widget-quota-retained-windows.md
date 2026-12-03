@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-03
+retired: 2026-12-03
 ---
 
 # 缺陷：Widget 原型在探测失败后隐藏已保留的额度
