@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-02
+retired: 2026-12-03
 ---
 
 # 缺陷：共享扫描在写锁竞争和来源变化时中止
