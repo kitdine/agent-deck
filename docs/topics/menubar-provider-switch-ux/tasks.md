@@ -50,8 +50,8 @@ NSPopover 归任务 2 验收。
 
 ### 2. `provider-picker-integration`
 
-依赖任务 1 的组件和验证用例。等 Antigravity 共享改动合入 `main`，由同一负责人
-从最新 `origin/main` 接入。原生范围包括 `MenuBarSurfaceView.swift`、
+依赖任务 1 的组件和验证用例。由同一负责人基于最新 `origin/main` 先接入 Provider 切换。
+原生范围包括 `MenuBarSurfaceView.swift`、
 `MenuBarViewModel.swift`、`DesktopCopy.swift`、`Localizable.xcstrings` 和相关
 测试及夹具，新增 `ProviderSwitchPopoverTests.swift` 并登记 AppTests Sources。
 共享原型接入头部、正文、场景、文案及标本，路径见 [架构](architecture.md#共享原型接入)。

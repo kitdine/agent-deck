@@ -67,7 +67,8 @@ Xcode 项目使用显式文件引用与 Sources phase。独立组件在任务 1 
 `AppTestFixtures.swift`、`DesktopCopyTests.swift`、`MenuBarChromeTests.swift`，
 以及 `prototype/src/{App.jsx,Popover.jsx,data.js,i18n.js,styles.css}` 和原型 README。
 该提交的 diff 中，Xcode 工程文件无改动。任务 1 开工前复核工程登记文件的当前归属。
-任务 2 等 Antigravity 的共享改动合入 `main` 后，从最新 `origin/main` 接上。
-接入时复核共享路径，逐项对齐头部、Esc、刷新、场景传递、夹具和文案键。
+`main` 已提供 `ProviderSwitching`、`SwitchController`、切换目标 wire 和 `.providerSwitch` 回读。
+任务 2 从最新 `origin/main` 先接入并按本主题独立验收。
+两条分支仍共用部分 App 和原型文件。后合入的分支更新基线时，复核头部、Esc、刷新、场景传递、夹具和文案键。
 
 实现后的定向 XCTest 经 `AgentDeck.xcodeproj` / `AgentDeck` scheme，按 [test-macos-app.sh](../../../scripts/test-macos-app.sh#L72-L99) 的临时 HOME、`AGENTDECK_TEST_HOME` 和 `TEST_RUNNER_AGENTDECK_TEST_HOME` 隔离。App 目标用 `xcodebuild test -only-testing:AgentDeckAppTests/<Class>`，检查新模型与布局类、`SwitchFlowTests`、`MenuBarViewModelTests` 的两项 Provider 分组用例、`DesktopCopyTests` 的双语及键唯一性和迁移后的 `MenuBarChromeTests.testApprovedDarkPopoverAndSettingsRenderingsAreAttached`。真实 Popover 结果覆盖用 `makeModel(host:transport:)` 组装已有协调器及可控传输，再按 `MenuBarChromeTests` 的可见锚点打开生产 `MenuBarItemController`。刷新协调专项用 `xcodebuild test -only-testing:AgentDeckSharedTests/DesktopRefreshCoordinatorTests/testProviderSwitchDuringFullRefreshCreatesExactlyOneFollowUp`。共享原型用 `npm run build:single` 加 `node tools/menubar-specimens.mjs --only '^provider-switch'`，用隔离浏览器验证键盘、对比度和布局。真实宿主与人工验收分工见 [菜单栏设计](ux/menubar.md#验收)。

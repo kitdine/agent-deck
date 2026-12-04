@@ -385,8 +385,13 @@ npm run check:menubar              # 构建，核对本节、条件、图片三�
 | 点开会话只换「最近」卡的内容，卡头「‹ 最近」返回；只补滚到整张卡可见，返回恢复滚动位置与焦点 | 整页隐去会丢上下文 | `src/AuxiliarySessions.jsx` | `MenuBarPanelViews.swift`（recentCard、openDetail、closeDetail、PanelScroll） | `sessions-detail-{list,scroll-before,scroll-after,scroll-280-before,scroll-280-after}` |
 | 会话提示条一行，重试在条内右侧；时间写本地「M月D日 HH:mm」，不写 UTC | 按钮单占一行，UTC 要换算 | `src/AuxiliarySessions.jsx`、`src/auxiliaryMenuTime.js` | `SessionScopeController.swift`（SessionScopeNotice、acceptsChoices）、`MenuBarPanelViews.swift`（noticeLine） | `sessions-{loading,failed,failed-280,stale}` |
 | 会话页其余状态 | 空、不可用、旧版本都不猜数字 | `src/AuxiliarySessions.jsx` | `SessionScopeController.swift`（unavailableScopePanel）、`MenuBarPanelViews.swift`（emptyCard） | `sessions-{empty-work,empty-auxiliary,empty-all,unavailable,legacy,default-unknown,first-read,refreshing}` |
+| Provider 切换：顶部入口、原位确认和回到原面板 | 搜索 Provider 或凭据，固定当前路由，按目标资格显示选项和原因 | `src/Popover.jsx`、`src/ProviderSwitchPicker.jsx`、`src/providerSwitchPicker.js` | `MenuBarSurfaceView.swift`、`ProviderSwitchPickerView.swift`、`MenuBarViewModel.swift` | `provider-switch-{catalog,claude-targets,all,keys,no-match,no-routes,no-candidates,only-unavailable,schema,no-snapshot}` `provider-switch-confirm-{280,420}-{light,dark}-{zh,en}` `provider-switch-{progress,pending-readback,failed,indeterminate,indeterminate-read,accepted,readback-failed}` |
 
 <!-- menubar-cases:end -->
+
+Provider 切换标本使用共享菜单栏的顶部入口、合成选项和分开的写入回执与路由读回。
+在原型目录运行 `npm run build:single`，再运行
+`node tools/menubar-specimens.mjs --only '^provider-switch' --out <输出目录>`。
 
 **小组件不变。** 这些裁决只作用于菜单栏面板。小组件没有经用户裁决，内容与布局和 `fce1f520` 一致，
 包括构成小组件的「写缓存计费」和归因小组件的「成本仍然可见地不完整」。会话数与模型分布的样本也沿用改前的

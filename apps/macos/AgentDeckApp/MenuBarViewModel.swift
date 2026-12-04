@@ -450,6 +450,7 @@ final class MenuBarViewModel {
 	private(set) var copiedHealthRowID: String?
 	@ObservationIgnored private var healthCopyGeneration = UUID()
 	var pendingConfirmation: ProviderSwitchTarget?
+	private(set) var providerPickerClient: ProviderSwitchPickerModel.Client?
 	private(set) var collapsedSectionIDs = Set<String>()
 
 	private var dateRevision: UInt64 = 0
@@ -1491,27 +1492,45 @@ final class MenuBarViewModel {
 
 	// MARK: Footer and switching
 
-	var footer: FooterModel {
-		guard let snapshot else {
-			return FooterModel(routesText: t(DesktopCopy.footerProviderUnavailable), sections: [], switchingAvailable: false)
-		}
-		let routes = snapshot.provider.routes
-		let routesText = hasSchemaSignal ? t(DesktopCopy.schemaSignalFooter) : routes.isEmpty
+	var providerRoutesText: String {
+		let routes = snapshot?.provider.routes ?? []
+		return hasSchemaSignal ? t(DesktopCopy.schemaSignalFooter) : routes.isEmpty
 			? t(DesktopCopy.footerProviderUnavailable)
 			: routes.map { "\(clientLabel($0.client)) \($0.provider)" }.joined(separator: " · ")
-		let candidates = snapshot.provider.candidates
+	}
+
+	private func providerPicker(for client: ProviderSwitchPickerModel.Client) -> ProviderSwitchPickerModel {
+		let failedReadback: String?
+		if case .failed = coordinator.fullAttempt { failedReadback = errorCopy }
+		else { failedReadback = nil }
+		let operation = switchController.state
+		let lastRead = failedReadback != nil || (isRefreshing && operation.target != nil)
+		return ProviderSwitchPickerModel(client: client, provider: snapshot?.provider, operation: operation,
+			pendingConfirmation: pendingConfirmation, hasSchemaSignal: hasSchemaSignal, isLastRead: lastRead,
+			refreshFailure: failedReadback)
+	}
+
+	var providerPicker: ProviderSwitchPickerModel? {
+		providerPickerClient.map { providerPicker(for: $0) }
+	}
+
+	var canToggleProviderPicker: Bool { providerPicker?.allowsBrowsing ?? (snapshot != nil && !switchController.state.isInFlight) }
+
+	var footer: FooterModel {
+		guard let provider = snapshot?.provider else {
+			return FooterModel(routesText: providerRoutesText, sections: [], switchingAvailable: false)
+		}
 		let blocked = switchController.state.isInFlight
-		let sections = ["codex", "claude"].map { client -> SwitchClientSection in
-			let current = routes.first(where: { $0.client == client })?.provider
-			let options = candidates.flatMap(\.options).filter { $0.client == client }
-			var providers = current.map { [$0] } ?? []
-			for option in options where !providers.contains(option.provider) {
-				providers.append(option.provider)
+		let sections = ProviderSwitchPickerModel.Client.allCases.map { client -> SwitchClientSection in
+			let picker = providerPicker(for: client)
+			var rows: [SwitchOptionRow] = []
+			if let current = picker.currentRoute {
+				rows.append(SwitchOptionRow(id: "\(client.rawValue):\(current.provider)", label: current.provider,
+					detail: t(blocked ? DesktopCopy.switchOptionBlocked : DesktopCopy.reasonAlreadySelected),
+					enabled: false, isCurrent: true, target: nil, choices: []))
 			}
-			let rows = providers.map { provider -> SwitchOptionRow in
-				let providerOptions = options.filter { $0.provider == provider }
-				let isCurrent = provider == current
-				let ready = blocked || isCurrent ? [] : providerOptions.filter(\.ready)
+			rows += picker.groups.map { group -> SwitchOptionRow in
+				let ready = blocked ? [] : group.readyOptions
 				let choices = ready.map { option in
 					SwitchTargetChoice(
 						id: option.id,
@@ -1522,36 +1541,34 @@ final class MenuBarViewModel {
 				let detail: String?
 				if blocked {
 					detail = t(DesktopCopy.switchOptionBlocked)
-				} else if isCurrent {
-					detail = t(DesktopCopy.reasonAlreadySelected)
 				} else if choices.count > 1 {
 					detail = t(DesktopCopy.switchChooseTarget, Int64(choices.count))
 				} else if choices.count == 1 {
 					detail = t(DesktopCopy.switchReady)
 				} else {
-					detail = providerOptions.compactMap { reasonCopy($0.reasonCode) }.first
+					detail = group.options.compactMap { reasonCopy($0.reasonCode) }.first
 						?? t(DesktopCopy.switchingUnavailable)
 				}
 				return SwitchOptionRow(
-					id: "\(client):\(provider)",
-					label: provider,
+					id: "\(client.rawValue):\(group.provider)",
+					label: group.provider,
 					detail: detail,
-					enabled: !isCurrent && !blocked && !choices.isEmpty,
-					isCurrent: isCurrent,
+					enabled: !choices.isEmpty,
+					isCurrent: false,
 					target: choices.count == 1 ? choices[0].target : nil,
 					choices: choices.count > 1 ? choices : []
 				)
 			}
 			return SwitchClientSection(
-				id: client,
-				title: clientLabel(client),
+				id: client.rawValue,
+				title: client.label,
 				rows: rows
 			)
 		}
 		return FooterModel(
-			routesText: routesText,
+			routesText: providerRoutesText,
 			sections: sections,
-			switchingAvailable: !routes.isEmpty || !candidates.isEmpty
+			switchingAvailable: !provider.routes.isEmpty || !provider.candidates.isEmpty
 		)
 	}
 
@@ -1787,6 +1804,7 @@ final class MenuBarViewModel {
 	// MARK: Actions
 
 	func refresh() {
+		guard !switchController.state.isInFlight else { return }
 		Task { await coordinator.requestFullRefresh(trigger: .manual) }
 	}
 
@@ -1802,10 +1820,44 @@ final class MenuBarViewModel {
 		}
 	}
 
-	func confirmSwitch() {
-		guard let target = pendingConfirmation else { return }
+	func beginProviderPickerPresentation() {
 		pendingConfirmation = nil
-		switchController.start(target)
+		providerPickerClient = switchController.state.target.flatMap { ProviderSwitchPickerModel.Client(rawValue: $0.client) }
+	}
+
+	func endProviderPickerPresentation() {
+		pendingConfirmation = nil
+		providerPickerClient = nil
+	}
+
+	func showProviderPicker() {
+		guard providerPickerClient == nil, canToggleProviderPicker else { return }
+		providerPickerClient = switchController.state.target.flatMap { ProviderSwitchPickerModel.Client(rawValue: $0.client) }
+			?? ProviderSwitchPickerModel.Client(rawValue: selectedClient) ?? .codex
+	}
+
+	func hideProviderPicker() {
+		guard providerPicker?.allowsBrowsing == true else { return }
+		endProviderPickerPresentation()
+	}
+
+	func selectProviderPickerClient(_ client: ProviderSwitchPickerModel.Client) {
+		guard let picker = providerPicker, picker.allowsBrowsing, picker.client != client else { return }
+		pendingConfirmation = nil
+		providerPickerClient = client
+	}
+
+	func selectProviderTarget(_ target: ProviderSwitchTarget) {
+		guard let picker = providerPicker, picker.allowsChoosing,
+			let group = picker.groups.first(where: { $0.provider == target.provider }),
+			group.readyOptions.contains(where: { ProviderSwitchTarget($0) == target }) else { return }
+		pendingConfirmation = target
+	}
+
+	func confirmSwitch() {
+		guard !hasSchemaSignal, let target = pendingConfirmation,
+			switchController.start(target) else { return }
+		pendingConfirmation = nil
 	}
 
 	func cancelConfirmation() {
@@ -1813,6 +1865,7 @@ final class MenuBarViewModel {
 	}
 
 	func retrySwitch() {
+		guard !hasSchemaSignal else { return }
 		switchController.retry()
 	}
 

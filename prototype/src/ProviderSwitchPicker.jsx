@@ -1,48 +1,39 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useReducer, useRef, useState } from "react";
 import { CaretDown, CaretLeft, CaretRight, MagnifyingGlass, X } from "@phosphor-icons/react";
 import { catalogs } from "./i18n.js";
-import { pickerClients, projectProviderSwitchPicker, providerSwitchTargetID } from "./providerSwitchPicker.js";
+import { PROVIDER } from "./data.js";
+import { initialProviderSwitchSession, pickerClients, projectProviderSwitchPicker, providerSwitchTargetID, providerSwitchTransition } from "./providerSwitchPicker.js";
 import "./providerSwitchPicker.css";
 
-// Keep new copy local until the picker is wired into the shared catalog.
-const pickerCopy = {
-  en: {
-    title: "Switch provider", back: "Usage", client: "Client", current: "Current provider", lastRead: "Last read",
-    search: "Search providers or credentials", clear: "Clear search", filters: "Availability", available: "Available",
-    unavailable: "Unavailable", hidden: (count) => `${count} unavailable`, targets: (count) => `${count} targets`,
-    inspect: (provider) => `View targets for ${provider}`, noRoute: "Provider unavailable", noOptions: "No available switches",
-    noMatch: "No matching providers", locked: "No available results. Choose All to see why.", selected: "Selected",
-    direct: "direct", wrapper: "wrapper", confirm: "Confirm switch", close: "Close", requested: "Requested target",
-    busy: "Switching…", succeeded: (client, provider) => `Switched ${client} to ${provider}`,
-    failed: "Switch failed", unknown: "The switch result could not be confirmed",
-    failedDetail: "The switch did not complete. AgentDeck state is unchanged as far as the helper reported.",
-    unknownDetail: "The helper did not return a confirmed result.", missingCredential: "No credential available",
-    credentialMismatch: "Credential is not bound to this client",
-  },
-  zh: {
-    title: "切换 Provider", back: "用量", client: "客户端", current: "当前使用", lastRead: "上次读取",
-    search: "搜索 Provider 或凭据", clear: "清空搜索", filters: "筛选可用性", available: "可用",
-    unavailable: "不可用", hidden: (count) => `${count} 项不可用`, targets: (count) => `${count} 个目标`,
-    inspect: (provider) => `查看 ${provider} 的目标`, noRoute: "Provider 不可用", noOptions: "没有可用的切换目标",
-    noMatch: "没有匹配的 Provider", locked: "没有可用结果，切换到「全部」查看原因", selected: "已选",
-    direct: "直连", wrapper: "包装器", confirm: "确认切换", close: "关闭", requested: "本次目标",
-    busy: "正在切换…", succeeded: (client, provider) => `已将 ${client} 切换到 ${provider}`,
-    failed: "切换失败", unknown: "无法确认切换结果",
-    failedDetail: "切换未完成。就助手所报告的范围而言，AgentDeck 状态没有改变。",
-    unknownDetail: "未收到能确认这次切换的响应。", missingCredential: "缺少凭据", credentialMismatch: "凭据未绑定此客户端",
-  },
-};
+const specimenTarget = PROVIDER.options.find((option) => option.client === "codex" && option.provider === "relay-hk" && option.ready);
+
+export function useProviderSwitchSession(scenario) {
+  const [state, dispatch] = useReducer(providerSwitchTransition, scenario, (key) => initialProviderSwitchSession(key, specimenTarget));
+  const { operation, readback } = state;
+  useEffect(() => {
+    if (operation.kind !== "inFlight" || !operation.simulated) return;
+    const kind = scenario === "write-fails" ? "failed" : scenario === "unknown-write" ? "indeterminate" : "succeeded";
+    const timer = setTimeout(() => dispatch({ type: "receipt", request: operation, kind, code: "state_busy" }), 700);
+    return () => clearTimeout(timer);
+  }, [operation, scenario]);
+  useEffect(() => {
+    if (readback?.kind !== "waiting" || !readback.simulated) return;
+    const timer = setTimeout(() => dispatch({ type: "readback", request: readback, failed: scenario === "read-fails" }), 950);
+    return () => clearTimeout(timer);
+  }, [readback, scenario]);
+  return { state, dispatch, scenario };
+}
 
 export function ProviderSwitchPicker(props) {
   return <Picker key={props.client} {...props} />;
 }
 
 function Picker({
-  lang, client, routes, options, pending, operation, schema, lastRead, refreshFailure,
+  lang, client, routes, options, pending, operation, schema, lastRead, refreshFailure, readingRoute,
   onChangeClient, onBack, onSelect, onConfirm, onCancel, onRetry, onDismiss,
 }) {
   const dict = catalogs[lang];
-  const copy = pickerCopy[lang];
+  const copy = dict.picker;
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("available");
   const [expanded, setExpanded] = useState(null);
@@ -128,8 +119,12 @@ function Picker({
       const first = list.current?.querySelector("[data-picker-row]:not(:disabled)");
       first?.focus();
       if (key === "Enter") first?.click();
-    } else if (target.matches("[data-picker-row]") && (key === "ArrowUp" || key === "ArrowDown")) {
+    } else if (target.matches("[data-picker-row]") && ["ArrowUp", "ArrowDown", "Enter"].includes(key)) {
       consume();
+      if (key === "Enter") {
+        target.click();
+        return;
+      }
       const rows = Array.from(list.current.querySelectorAll("[data-picker-row]:not(:disabled)"));
       const next = rows.indexOf(target) + (key === "ArrowUp" ? -1 : 1);
       (next < 0 ? search.current : rows[next])?.focus();
@@ -178,7 +173,7 @@ function Picker({
 
   function operationTitle() {
     switch (active.kind) {
-      case "inFlight": return copy.busy;
+      case "inFlight": return copy.busy(dict.clients[active.target.client], active.target.provider);
       case "succeeded": return copy.succeeded(dict.clients[active.target.client], active.target.provider);
       case "failed": return [copy.failed, active.code].filter(Boolean).join(" · ");
       case "indeterminate": return copy.unknown;
@@ -223,7 +218,7 @@ function Picker({
       </div>
       <div className="psp-filters" role="group" aria-label={copy.filters}>
         {[["available", copy.available, model.available.length], ["all", dict.clients.all, model.allCount]].map(([value, label, count]) =>
-          <button type="button" key={value} aria-pressed={value === filter} disabled={!allowsBrowsing}
+          <button type="button" key={value} data-picker-filter={value} aria-pressed={value === filter} disabled={!allowsBrowsing}
             onClick={() => { if (value !== filter) { setFilter(value); resetList(); } }}>{label} {count}</button>)}
         {filter === "available" && unavailable > 0 && <span>{copy.hidden(unavailable)}</span>}
       </div>
@@ -250,6 +245,7 @@ function Picker({
       </div>}
       {active.target && <div className="psp-feedback" data-picker-operation={active.kind}>
         <div className="psp-operation-title" role="status">{operationTitle()}</div>
+        {readingRoute && <p className="psp-details" role="status">{copy.reading}</p>}
         {operationDetail && <p className="psp-details">{operationDetail}</p>}
         <div><small>{copy.requested}</small> <b>{active.target.provider}</b></div>
         <p className="psp-details">{details(active.target)}</p>

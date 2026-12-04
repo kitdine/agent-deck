@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { buildSync } from "esbuild";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { pickerClients, projectProviderSwitchPicker, providerSwitchTargetID } from "./providerSwitchPicker.js";
+import { initialProviderSwitchSession, pickerClients, projectProviderSwitchPicker, providerReadRoutes, providerSwitchTargetID, providerSwitchTransition } from "./providerSwitchPicker.js";
 
 // Exercise the shared JSX in React using Vite's JSX transformer. The component's
 // stylesheet is loaded by the browser build and is irrelevant to server markup.
@@ -22,6 +22,45 @@ const current = { client: "codex", provider: "trusted-route", viaWrapper: false 
 const option = (provider, fields = {}) => ({ client: "codex", provider, credential: null, viaWrapper: false, ready: true, ...fields });
 const ready = option("relay-hk", { credential: "Team Primary", viaWrapper: true });
 const backup = option("relay-hk", { credential: "Backup", ready: false, reasonCode: "credential_missing" });
+
+test("a simulated successful write keeps the published route until the readback is accepted", () => {
+  let state = initialProviderSwitchSession("normal", ready);
+  state = providerSwitchTransition(state, { type: "confirm", target: ready });
+  const pending = state.operation;
+  assert.strictEqual(pending.target, ready);
+  assert.strictEqual(providerSwitchTransition(state, { type: "confirm", target: backup }), state);
+  state = providerSwitchTransition(state, { type: "receipt", request: pending, kind: "succeeded" });
+  assert.deepEqual(providerReadRoutes([current], state.overrides), [current]);
+  assert.equal(state.operation.kind, "succeeded");
+  state = providerSwitchTransition(state, { type: "readback", request: state.readback, failed: false });
+  assert.equal(state.operation.kind, "idle");
+  assert.deepEqual(providerReadRoutes([current], state.overrides), [{ client: "codex", provider: "relay-hk", viaWrapper: true }]);
+});
+
+test("failed readback retains the route, and retry uses the stored target", () => {
+  let state = initialProviderSwitchSession("failed", ready);
+  state = providerSwitchTransition(state, { type: "retry", target: backup });
+  assert.strictEqual(state.operation.target, ready);
+  state = providerSwitchTransition(state, { type: "receipt", request: state.operation, kind: "succeeded" });
+  state = providerSwitchTransition(state, { type: "readback", request: state.readback, failed: true });
+  assert.deepEqual(providerReadRoutes([current], state.overrides), [current]);
+  assert.equal(state.readback.kind, "failed");
+  assert.equal(state.operation.kind, "idle");
+});
+
+test("a matching readback never settles an indeterminate receipt", () => {
+  let state = initialProviderSwitchSession("normal", ready);
+  state = providerSwitchTransition(state, { type: "confirm", target: ready });
+  const pending = state.operation;
+  state = providerSwitchTransition(state, { type: "receipt", request: pending, kind: "indeterminate" });
+  const receipt = state.operation;
+  const stale = providerSwitchTransition(state, { type: "receipt", request: pending, kind: "succeeded" });
+  assert.strictEqual(stale, state);
+  state = providerSwitchTransition(state, { type: "readback", request: state.readback, failed: false });
+  assert.strictEqual(state.operation, receipt);
+  assert.strictEqual(state.operation.target, ready);
+  assert.equal(providerReadRoutes([current], state.overrides)[0].provider, ready.provider);
+});
 
 test("the mixed group keeps its direct action and a separate read-only disclosure", () => {
   const props = { client: "codex", routes: [current], options: [ready, backup] };

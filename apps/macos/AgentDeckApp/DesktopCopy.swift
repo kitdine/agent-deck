@@ -430,6 +430,26 @@ enum DesktopCopy {
 	static let switchIndeterminate = "The switch result could not be confirmed"
 	static let switchIndeterminateDetail = "AgentDeck is refreshing to find out what the current route is."
 	static let switchSucceeded = "Switched %1$@ to %2$@"
+	static let pickerEntry = "Provider"
+	static let pickerCurrentProvider = "Current provider"
+	static let pickerLastRead = "Last read"
+	static let pickerSearch = "Search providers or credentials"
+	static let pickerClearSearch = "Clear search"
+	static let pickerUnavailableCount = "%lld unavailable"
+	static let pickerInspectTargets = "View targets for %@"
+	static let pickerExpanded = "Expanded"
+	static let pickerCollapsed = "Collapsed"
+	static let pickerSelected = "Selected"
+	static let pickerCurrent = "Current"
+	static let pickerSwitchTo = "Switch to"
+	static let pickerConfirm = "Confirm switch"
+	static let pickerClose = "Close"
+	static let pickerRequested = "Requested target"
+	static let pickerNoMatches = "No matching providers"
+	static let pickerOnlyUnavailable = "No available results. Choose All to see why."
+	static let pickerUnconfirmedDetail = "The helper did not return a confirmed result."
+	static let pickerSwitchingTo = "Switching %1$@ to %2$@…"
+	static let pickerReadingRoute = "Reading the active provider…"
 	static let reasonCredentialMissing = "No credential available"
 	static let reasonCredentialClientMismatch = "Credential is not bound to this client"
 	static let reasonWrapperNotConfigured = "No wrapper configured"
@@ -895,6 +915,11 @@ enum DesktopCopy {
 		switchDismiss, switchInFlight, switchOptionBlocked, switchFailed,
 		switchFailedDetail, switchIndeterminate, switchIndeterminateDetail,
 		switchSucceeded, reasonCredentialMissing, reasonCredentialClientMismatch,
+		pickerEntry, pickerCurrentProvider, pickerLastRead, pickerSearch,
+		pickerClearSearch, pickerUnavailableCount, pickerInspectTargets, pickerExpanded,
+		pickerCollapsed, pickerSelected, pickerCurrent, pickerSwitchTo,
+		pickerConfirm, pickerClose, pickerRequested, pickerNoMatches,
+		pickerOnlyUnavailable, pickerUnconfirmedDetail, pickerSwitchingTo, pickerReadingRoute,
 		reasonWrapperNotConfigured, reasonAlreadySelected, reasonUnknown,
 		menuShows, menuSettings, menuAbout, menuQuit,
 		settingsTitle, settingsGroupGeneral, settingsGroupMenuBar,

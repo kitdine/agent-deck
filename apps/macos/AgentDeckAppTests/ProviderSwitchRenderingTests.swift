@@ -74,7 +74,7 @@ final class ProviderSwitchRenderingTests: XCTestCase {
 		let snapshot = ProviderPickerFixture.snapshot(candidates: [], routes: [ProviderPickerFixture.route("accepted", client: "claude", via: true)])
 		let client = DesktopPresentationModelV1.clientDisplayLabel(target.client)
 		let cases: [(SwitchControllerState, String, Bool)] = [
-			(.inFlight(target), "Switching…", false),
+			(.inFlight(target), "Switching \(client) to attempted…", false),
 			(.succeeded(target), "Switched \(client) to attempted", false),
 			(.failed(target, code: "permission_denied"), "Switch failed · permission_denied", true),
 		]

@@ -14,6 +14,7 @@ struct ProviderSwitchPickerView: View {
 	let onRetry: (ProviderSwitchTarget) -> Void
 	let onDismiss: () -> Void
 
+	@Environment(\.accessibilityReduceMotion) private var reduceMotion
 	@State private var query = ""
 	@State private var filter: ProviderSwitchPickerModel.Filter = .available
 	@State private var expanded: String?
@@ -40,6 +41,10 @@ struct ProviderSwitchPickerView: View {
 		.background(DesktopVisualTheme.background)
 		.tint(DesktopVisualTheme.accentStrong)
 		.defaultFocus($focus, model.hasRetryableResult ? .close : .search)
+		.onAppear {
+			if model.hasRetryableResult { focus = .close }
+			else if model.allowsBrowsing { focus = .search }
+		}
 		.onChange(of: model.client) {
 			query = ""
 			filter = .available
@@ -49,7 +54,11 @@ struct ProviderSwitchPickerView: View {
 		.onChange(of: model.operation) { _, operation in
 			switch operation {
 			case .failed, .indeterminate: focus = .close
-			case .idle, .succeeded: focus = .search
+			case .idle, .succeeded:
+				switch focus {
+				case nil, .close, .retry, .confirm, .cancel: focus = .search
+				default: break
+				}
 			case .inFlight: break
 			}
 		}
@@ -99,7 +108,10 @@ struct ProviderSwitchPickerView: View {
 				}
 				.buttonStyle(.plain)
 				.desktopSelectedSegment(model.client == client)
+				.focusable(model.allowsBrowsing)
+				.focusEffectDisabled()
 				.focused($focus, equals: .client(client))
+				.overlay { if focus == .client(client) { FocusOutline().padding(4) } }
 				.accessibilityAddTraits(model.client == client ? [.isSelected] : [])
 			}
 		}
@@ -116,7 +128,7 @@ struct ProviderSwitchPickerView: View {
 	}
 
 	private var current: some View {
-		let label = model.showsLastRead ? phrase("Last read", "上次读取") : phrase("Current provider", "当前使用")
+		let label = model.showsLastRead ? t(DesktopCopy.pickerLastRead) : t(DesktopCopy.pickerCurrentProvider)
 		return HStack(spacing: MenuBarGeometry.betweenRows) {
 			Text(label).font(.caption).foregroundStyle(DesktopVisualTheme.muted)
 			Text(currentProvider).fontWeight(.semibold).lineLimit(1).help(currentProvider)
@@ -131,12 +143,13 @@ struct ProviderSwitchPickerView: View {
 	}
 
 	private func search(_ results: ProviderSwitchPickerModel.Results) -> some View {
-		let label = phrase("Search providers or credentials", "搜索 Provider 或凭据")
+		let label = t(DesktopCopy.pickerSearch)
 		return HStack(spacing: MenuBarGeometry.betweenRows) {
 			Image(systemName: "magnifyingglass").accessibilityHidden(true)
 			TextField(label, text: $query)
 				.textFieldStyle(.plain)
 				.accessibilityLabel(label)
+				.accessibilityIdentifier("provider-picker.search")
 				.focused($focus, equals: .search)
 				.onSubmit {
 					guard !isComposing, let first = focusOrder(results).first else { return }
@@ -162,7 +175,7 @@ struct ProviderSwitchPickerView: View {
 					Image(systemName: "xmark.circle.fill")
 				}
 				.buttonStyle(.plain)
-				.accessibilityLabel(phrase("Clear search", "清空搜索"))
+				.accessibilityLabel(t(DesktopCopy.pickerClearSearch))
 			}
 		}
 		.padding(.horizontal, MenuBarGeometry.betweenRows)
@@ -180,7 +193,7 @@ struct ProviderSwitchPickerView: View {
 			filterButton(.all, title: t(DesktopCopy.clientAll), count: results.allCount)
 			Spacer(minLength: 0)
 			if filter == .available && !results.unavailable.isEmpty {
-				Text(phrase("\(results.unavailable.count) unavailable", "\(results.unavailable.count) 项不可用"))
+				Text(t(DesktopCopy.pickerUnavailableCount, Int64(results.unavailable.count)))
 					.font(.caption).foregroundStyle(DesktopVisualTheme.muted)
 			}
 		}
@@ -208,7 +221,7 @@ struct ProviderSwitchPickerView: View {
 					Color.clear.frame(height: 0).id("catalog-start").accessibilityHidden(true)
 					ForEach(results.available) { groupRow($0) }
 					if filter == .all, !results.unavailable.isEmpty {
-						Text(phrase("Unavailable", "不可用"))
+						Text(t(DesktopCopy.quotaUnavailable))
 							.font(.caption).foregroundStyle(DesktopVisualTheme.muted)
 							.padding(6).frame(maxWidth: .infinity, alignment: .leading)
 							.background(DesktopVisualTheme.surfaceRaised)
@@ -252,7 +265,7 @@ struct ProviderSwitchPickerView: View {
 		let detail = group.readyOptions.isEmpty ? reason ?? t(DesktopCopy.switchingUnavailable)
 			: t(DesktopCopy.switchChooseTarget, Int64(group.readyOptions.count))
 		let disclosureLabel = group.directOption == nil ? "\(group.provider) · \(detail)"
-			: phrase("View targets for \(group.provider)", "查看 \(group.provider) 的目标")
+			: t(DesktopCopy.pickerInspectTargets, group.provider)
 		return VStack(spacing: 0) {
 			HStack(spacing: 0) {
 				if let option = group.directOption {
@@ -273,14 +286,17 @@ struct ProviderSwitchPickerView: View {
 						.contentShape(Rectangle())
 					}
 					.buttonStyle(.plain)
+					.focusable(model.allowsBrowsing)
+					.focusEffectDisabled()
 					.focused($focus, equals: id)
-					.onKeyPress(.return) {
+					.onKeyPress(keys: [.return, .space]) { _ in
 						guard model.allowsBrowsing else { return .ignored }
 						toggle(group.id)
 						return .handled
 					}
+					.overlay { if focus == id { FocusOutline().padding(4) } }
 					.accessibilityLabel(disclosureLabel)
-					.accessibilityValue(isExpanded ? phrase("Expanded", "已展开") : phrase("Collapsed", "已收合"))
+					.accessibilityValue(t(isExpanded ? DesktopCopy.pickerExpanded : DesktopCopy.pickerCollapsed))
 					.accessibilityAddTraits(selected && group.directOption == nil ? [.isSelected] : [])
 					.help(disclosureLabel)
 					.disabled(!model.allowsBrowsing)
@@ -327,12 +343,15 @@ struct ProviderSwitchPickerView: View {
 						Rectangle().fill(DesktopVisualTheme.accent).frame(width: 2).allowsHitTesting(false)
 					}
 				}
+				.focusable(model.allowsChoosing)
+				.focusEffectDisabled()
 				.focused($focus, equals: id)
-				.onKeyPress(.return) {
+				.onKeyPress(keys: [.return, .space]) { _ in
 					guard model.allowsChoosing else { return .ignored }
 					onSelect(target)
 					return .handled
 				}
+				.overlay { if focus == id { FocusOutline().padding(4) } }
 				.accessibilityLabel(fullLabel)
 				.accessibilityAddTraits(selected ? [.isSelected] : [])
 				.help(fullLabel)
@@ -355,7 +374,7 @@ struct ProviderSwitchPickerView: View {
 					.frame(maxWidth: width * 0.5, alignment: .trailing)
 			}
 			if selected {
-				Text(phrase("Selected", "已选")).font(.caption).foregroundStyle(DesktopVisualTheme.accent)
+				Text(t(DesktopCopy.pickerSelected)).font(.caption).foregroundStyle(DesktopVisualTheme.accent)
 					.fixedSize()
 			}
 		}
@@ -367,21 +386,23 @@ struct ProviderSwitchPickerView: View {
 		case .idle:
 			if let target = model.confirmingTarget { confirmation(target) }
 		case let .inFlight(target):
-			operationNotice(target, title: t(DesktopCopy.switchInFlight), detail: nil, tint: DesktopVisualTheme.info)
+			operationNotice(target, title: t(DesktopCopy.pickerSwitchingTo, DesktopPresentationModelV1.clientDisplayLabel(target.client), target.provider),
+				detail: nil, tint: DesktopVisualTheme.info)
 		case let .succeeded(target):
-			operationNotice(target, title: t(DesktopCopy.switchSucceeded, DesktopPresentationModelV1.clientDisplayLabel(target.client), target.provider), detail: nil, tint: DesktopVisualTheme.good)
+			operationNotice(target, title: t(DesktopCopy.switchSucceeded, DesktopPresentationModelV1.clientDisplayLabel(target.client), target.provider),
+				detail: model.refreshFailure == nil ? t(DesktopCopy.pickerReadingRoute) : nil, tint: DesktopVisualTheme.good)
 		case let .failed(target, code):
 			operationNotice(target, title: t(DesktopCopy.switchFailed, code), detail: t(DesktopCopy.switchFailedDetail), tint: DesktopVisualTheme.error)
 		case let .indeterminate(target):
 			operationNotice(target, title: t(DesktopCopy.switchIndeterminate),
-				detail: phrase("The helper did not return a confirmed result.", "未收到能确认这次切换的响应。"), tint: DesktopVisualTheme.warning)
+				detail: t(DesktopCopy.pickerUnconfirmedDetail), tint: DesktopVisualTheme.warning)
 		}
 	}
 
 	private func confirmation(_ target: ProviderSwitchTarget) -> some View {
 		let confirm = { if model.allowsChoosing { onConfirm(target) } }
-		let current = valuePair(phrase("Current", "当前"), currentProvider)
-		let next = valuePair(phrase("Switch to", "切换到"), target.provider)
+		let current = valuePair(t(DesktopCopy.pickerCurrent), currentProvider)
+		let next = valuePair(t(DesktopCopy.pickerSwitchTo), target.provider)
 		return VStack(alignment: .leading, spacing: MenuBarGeometry.withinRow) {
 			Divider()
 			ViewThatFits(in: .horizontal) {
@@ -401,7 +422,7 @@ struct ProviderSwitchPickerView: View {
 				Button(t(DesktopCopy.switchCancel), action: cancel)
 					.focused($focus, equals: .cancel)
 					.onKeyPress(.return) { confirm(); return .handled }
-				Button(phrase("Confirm switch", "确认切换"), action: confirm)
+				Button(t(DesktopCopy.pickerConfirm), action: confirm)
 					.buttonStyle(.borderedProminent)
 					.focused($focus, equals: .confirm)
 					.onKeyPress(.return) { confirm(); return .handled }
@@ -416,16 +437,22 @@ struct ProviderSwitchPickerView: View {
 		let retry = { if !model.hasSchemaSignal { onRetry(target) } }
 		return VStack(alignment: .leading, spacing: MenuBarGeometry.withinRow) {
 			Divider()
-			Text(title).fontWeight(.semibold).foregroundStyle(tint).fixedSize(horizontal: false, vertical: true)
+			HStack(alignment: .firstTextBaseline, spacing: MenuBarGeometry.withinRow) {
+				if model.operation.isInFlight {
+					if reduceMotion { Image(systemName: "hourglass").accessibilityHidden(true) }
+					else { ProgressView().controlSize(.small).accessibilityHidden(true) }
+				}
+				Text(title).fontWeight(.semibold).foregroundStyle(tint).fixedSize(horizontal: false, vertical: true)
+			}
 			if let detail {
 				Text(detail).font(.caption).foregroundStyle(DesktopVisualTheme.muted).fixedSize(horizontal: false, vertical: true)
 			}
-			valuePair(phrase("Requested target", "本次目标"), target.provider)
+			valuePair(t(DesktopCopy.pickerRequested), target.provider)
 			targetDetails(target)
 			if model.hasRetryableResult {
 				HStack {
 					Spacer(minLength: 0)
-					Button(t(DesktopCopy.switchDismiss), action: dismiss)
+					Button(t(DesktopCopy.pickerClose), action: dismiss)
 						.focused($focus, equals: .close)
 						.onKeyPress(.return) {
 							if model.hasSchemaSignal { dismiss() }
@@ -463,14 +490,11 @@ struct ProviderSwitchPickerView: View {
 
 	private func mode(_ viaWrapper: Bool) -> String { t(viaWrapper ? DesktopCopy.switchWrapper : DesktopCopy.switchDirect) }
 
-	// Task 2 moves the new strings into the shared desktop catalog with the host wiring.
-	private func phrase(_ english: String, _ chinese: String) -> String { QuotaIdentityPunctuation.isChinese ? chinese : english }
-
 	private func emptyMessage(_ results: ProviderSwitchPickerModel.Results) -> String {
 		if !results.unavailable.isEmpty {
-			return phrase("No available results. Choose All to see why.", "没有可用结果，切换到「全部」查看原因")
+			return t(DesktopCopy.pickerOnlyUnavailable)
 		}
-		return model.groups.isEmpty ? t(DesktopCopy.switchNoOptions) : phrase("No matching providers", "没有匹配的 Provider")
+		return model.groups.isEmpty ? t(DesktopCopy.switchNoOptions) : t(DesktopCopy.pickerNoMatches)
 	}
 
 	private func focusOrder(_ results: ProviderSwitchPickerModel.Results) -> [Focus] {

@@ -76,9 +76,9 @@ export function ServingStatus({ serving, lang, period = "today", quiet = false }
   </section>;
 }
 
-export function ServingEmptyPopover({ serving, lang, width }) {
+export function ServingEmptyPopover({ serving, lang, width, headerAction }) {
   return <section className="popover scan-empty" data-testid="menubar-popover" data-serving-snapshot="none" style={{ "--popover-w": `${width}px` }} data-width={width} aria-label="AgentDeck">
-    <header><div className="brand"><img src="/agentdeck-ad.png" alt="" width={22} height={22} /><strong>AgentDeck</strong></div></header>
+    <header><div className="brand"><img src="/agentdeck-ad.png" alt="" width={22} height={22} /><strong>AgentDeck</strong></div>{headerAction}</header>
     <div className="scan-loading-body"><ServingStatus serving={serving} lang={lang} /></div>
   </section>;
 }

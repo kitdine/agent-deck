@@ -11,6 +11,7 @@
 		73D7A3A9F9B64758B4001001 /* ProviderSwitchPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73D7A3A9F9B64758B4002001 /* ProviderSwitchPickerView.swift */; };
 		73D7A3A9F9B64758B4001002 /* ProviderSwitchPickerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73D7A3A9F9B64758B4002002 /* ProviderSwitchPickerTests.swift */; };
 		73D7A3A9F9B64758B4001003 /* ProviderSwitchRenderingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73D7A3A9F9B64758B4002003 /* ProviderSwitchRenderingTests.swift */; };
+		73D7A3A9F9B64758B4001004 /* ProviderSwitchPopoverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73D7A3A9F9B64758B4002004 /* ProviderSwitchPopoverTests.swift */; };
 		A10000000000000000000001 /* AgentDeckApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* AgentDeckApp.swift */; };
 		A10000000000000000000002 /* AgentDeckShared.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* AgentDeckShared.framework */; };
 		A10000000000000000000003 /* AgentDeckShared.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* AgentDeckShared.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
@@ -111,6 +112,7 @@
 		73D7A3A9F9B64758B4002001 /* ProviderSwitchPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderSwitchPickerView.swift; sourceTree = "<group>"; };
 		73D7A3A9F9B64758B4002002 /* ProviderSwitchPickerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderSwitchPickerTests.swift; sourceTree = "<group>"; };
 		73D7A3A9F9B64758B4002003 /* ProviderSwitchRenderingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderSwitchRenderingTests.swift; sourceTree = "<group>"; };
+		73D7A3A9F9B64758B4002004 /* ProviderSwitchPopoverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderSwitchPopoverTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000001 /* AgentDeckApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentDeckApp.swift; sourceTree = "<group>"; };
 		A20000000000000000000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A20000000000000000000003 /* DesktopWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopWire.swift; sourceTree = "<group>"; };
@@ -382,6 +384,7 @@
 				A20000000000000000000023 /* MenuBarChromeTests.swift */,
 				73D7A3A9F9B64758B4002002 /* ProviderSwitchPickerTests.swift */,
 				73D7A3A9F9B64758B4002003 /* ProviderSwitchRenderingTests.swift */,
+				73D7A3A9F9B64758B4002004 /* ProviderSwitchPopoverTests.swift */,
 				A20000000000000000000043 /* PerfClockTests.swift */,
 				A20000000000000000000075 /* MenuBarCaseRendering.swift */,
 				A20000000000000000000076 /* MenuBarPanelTests.swift */,
@@ -708,6 +711,7 @@
 				A1000000000000000000001E /* MenuBarChromeTests.swift in Sources */,
 				73D7A3A9F9B64758B4001002 /* ProviderSwitchPickerTests.swift in Sources */,
 				73D7A3A9F9B64758B4001003 /* ProviderSwitchRenderingTests.swift in Sources */,
+				73D7A3A9F9B64758B4001004 /* ProviderSwitchPopoverTests.swift in Sources */,
 				A1000000000000000000004A /* PerfClockTests.swift in Sources */,
 				A10000000000000000000075 /* MenuBarCaseRendering.swift in Sources */,
 				A10000000000000000000076 /* MenuBarPanelTests.swift in Sources */,

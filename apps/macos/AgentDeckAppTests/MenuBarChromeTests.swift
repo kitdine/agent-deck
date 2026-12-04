@@ -1138,14 +1138,6 @@ final class MenuBarChromeTests: XCTestCase {
 			.environment(\.colorScheme, .dark)
 		let settings = SettingsPaneView(pane: .general, preferences: model.preferences, quotaSettings: makeQuotaSettingsController(preferences: model.preferences), telemetrySettings: makeTelemetrySettingsController(), scrolls: false)
 			.environment(\.colorScheme, .dark)
-		let providers = ProviderMenuView(model: multiTargetModel, dismiss: {})
-			.environment(\.colorScheme, .dark)
-		let providerTargets = ProviderMenuView(
-			model: multiTargetModel,
-			dismiss: {},
-			selectedRowID: "codex:aigocode"
-		)
-			.environment(\.colorScheme, .dark)
 		let hoveredRhythmCell = try XCTUnwrap(model.rhythmBlock.cells.max { $0.tokens < $1.tokens })
 		let hoveredCalendarBucket = try XCTUnwrap(model.rhythmBlock.calendar.first)
 		let rhythmHover = RhythmBlockView(
@@ -1170,8 +1162,15 @@ final class MenuBarChromeTests: XCTestCase {
 		)
 		model.selectedPanel = .usage
 		let settingsPNG = try renderedViewPNG(settings, size: NSSize(width: 460, height: 400))
-		let providersPNG = try renderedViewPNG(providers, size: NSSize(width: 250, height: 260))
-		let providerTargetsPNG = try renderedViewPNG(providerTargets, size: NSSize(width: 250, height: 260))
+		multiTargetModel.showProviderPicker()
+		let providerSize = NSSize(width: 420, height: 760)
+		let providersPNG = try renderedViewPNG(MenuBarSurfaceView(model: multiTargetModel).environment(\.colorScheme, .dark),
+			size: providerSize)
+		let option = try XCTUnwrap(multiTargetModel.providerPicker?.groups.first?.readyOptions.first)
+		multiTargetModel.selectProviderTarget(ProviderSwitchTarget(option))
+		XCTAssertEqual(multiTargetModel.providerPicker?.confirmingTarget, ProviderSwitchTarget(option))
+		let providerTargetsPNG = try renderedViewPNG(MenuBarSurfaceView(model: multiTargetModel).environment(\.colorScheme, .dark),
+			size: providerSize)
 
 		XCTAssertGreaterThan(popoverPNG.count, 10_000)
 		XCTAssertGreaterThan(rhythmHoverPNG.count, 8_000)
@@ -1185,8 +1184,8 @@ final class MenuBarChromeTests: XCTestCase {
 		add(renderingAttachment(breakdownPNG, named: "AgentDeck breakdown — prototype palette candidate @2x"))
 		add(renderingAttachment(sessionsPNG, named: "AgentDeck sessions — producer duration candidate @2x"))
 		add(renderingAttachment(settingsPNG, named: "AgentDeck settings — approved dark candidate @2x"))
-		add(renderingAttachment(providersPNG, named: "AgentDeck providers — bounded grouped candidate @2x"))
-		add(renderingAttachment(providerTargetsPNG, named: "AgentDeck provider targets — bounded second level @2x"))
+		add(renderingAttachment(providersPNG, named: "AgentDeck provider picker — same popover @2x"))
+		add(renderingAttachment(providerTargetsPNG, named: "AgentDeck provider picker — inline confirmation @2x"))
 	}
 
 	func testLightAttributionAndSessionsRenderingsAreAttached() async throws {

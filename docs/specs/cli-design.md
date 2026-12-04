@@ -2462,9 +2462,14 @@ write action; it holds no state of its own that matters.
   evidence is not a claim of a real dual-App run.
 - **Quota presentation.** Codex and Claude use the same menu-bar card and Widget
   layout; plan, sign-in, source and percentage rules are in Subscription Quota.
-- **Menu-bar surface.** Five panels — quota, usage, breakdown, attribution, and
-  sessions — under one header, plus a notice strip and a provider footer. Widths
-  are 280 and 420 points. Client and period filters govern the applicable
+- **Menu-bar surface.** Quota, usage, breakdown, attribution, and sessions share
+  one header, a notice strip, and a footer with the published Provider summary
+  and Health. The header's Provider button opens a search-first page in the
+  same popover. The page pins the selected client's current Provider and
+  connection method, searches Provider and credential names, and separates
+  available groups from unavailable options and their reasons. Returning
+  restores the prior panel, client, period, Health state, and scroll position.
+  Widths are 280 and 420 points. Client and period filters govern the applicable
   panels. Successful-data age, full-refresh attempt, and Widget publication state
   remain independent: prior data stays visible while running or failed, and a
   Widget publication failure never marks current menu-bar data stale or badged.
@@ -2531,7 +2536,8 @@ write action; it holds no state of its own that matters.
   only `provider_unavailable` / `usage_unavailable`;
   independent warnings, including `sessions_unavailable`, remain. The
   health-count notice remains when another check did not pass. Unavailable panel bodies,
-  provider footer and switching popover name the cause. Health discloses localized
+  Provider summary and read-only switching page name the cause. Selection,
+  confirmation, and retry cannot write while the signal is present. Health discloses localized
   upgrade prose and, when both numbers are present, the version pair, without a
   copy button;
   `hook_deliveries_dropped` discloses its count only. Missing numbers are not
@@ -2541,9 +2547,16 @@ write action; it holds no state of its own that matters.
   A later snapshot without the code removes this treatment. Shared refresh-state
   badge semantics, tab availability marks and widget projection are unchanged;
   the widget retains its existing Data unavailable state.
-- **The one write.** Switching the active provider is the only action that
-  changes anything outside the app, and it goes through the same CLI path a
-  terminal switch uses. Every other surface is read-only.
+- **The one write.** The Provider page accepts Codex and Claude only, protects
+  the whole current Provider group, and uses each published option's readiness.
+  Selecting an available target opens inline confirmation with the exact
+  client, Provider, credential if present, and connection method. Confirming
+  runs one switch through the existing CLI path. Closing the popover leaves
+  the operation running, and reopening restores a pending operation or result
+  with its client. Retry uses the saved target. The current route comes from the
+  accepted refresh snapshot. A failed readback retains the previous route and
+  an indeterminate receipt stays unconfirmed even after a matching readback.
+  Every other surface is read-only.
 - **Refresh scheduling.** Startup remains unconditional. Automatic local-data
   updates are event driven and have no refresh period: while on, a source-file
   change requests one finite update, and wake or re-enabling requests one finite

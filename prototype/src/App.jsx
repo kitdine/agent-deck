@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CaretRight, Check, WarningCircle } from "@phosphor-icons/react";
 import { Popover, caseView } from "./Popover.jsx";
+import { useProviderSwitchSession } from "./ProviderSwitchPicker.jsx";
 import { DEFAULT_PREFS, SettingsWindow } from "./Settings.jsx";
 import { catalogs, formatTokens } from "./i18n.js";
 import { moneyStatus, moneyText } from "./money.js";
@@ -90,6 +91,7 @@ export function App() {
   const { lang, theme, state, width, quota, money, refresh, health, anchor } = stage;
   const dict = catalogs[lang];
   const params = new URLSearchParams(window.location.search);
+  const providerSwitch = useProviderSwitchSession(params.get("providerSwitch"));
   const [open, setOpen] = useState(true);
   const [menu, setMenu] = useState(false);
   const [settings, setSettings] = useState(params.get("settings") === "1");
@@ -181,7 +183,7 @@ export function App() {
           </div>
           <p className="hint">{dict.menu.hint}</p>
         </div>
-        {open && <Popover lang={lang} state={serving.enabled && ["partial", "mixed"].includes(serving.phase) ? "partial" : state} quotaState={quota} money={money} refreshScenario={refresh} healthRecovery={health} width={width} scan={scan.enabled && !serving.enabled ? scan : null} serving={serving.enabled ? serving : null} onClientChange={setClient} auxScenario={auxEnabled ? auxScenario : null} auxDefaultPreference={auxSettingsEnabled ? {value:auxSettingsModel.defaultScope,confirmed:auxSettingsModel.defaultConfirmed} : null} />}
+        {open && <Popover lang={lang} state={serving.enabled && ["partial", "mixed"].includes(serving.phase) ? "partial" : state} quotaState={quota} money={money} refreshScenario={refresh} healthRecovery={health} width={width} scan={scan.enabled && !serving.enabled ? scan : null} serving={serving.enabled ? serving : null} onClientChange={setClient} auxScenario={auxEnabled ? auxScenario : null} auxDefaultPreference={auxSettingsEnabled ? {value:auxSettingsModel.defaultScope,confirmed:auxSettingsModel.defaultConfirmed} : null} providerSwitch={providerSwitch} />}
       </div>
       {settings && (
         <div className="window-backdrop" onMouseDown={() => setSettings(false)}>

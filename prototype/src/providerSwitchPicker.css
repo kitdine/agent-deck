@@ -6,6 +6,36 @@
   font-size: 12px;
 }
 
+.popover > .provider-switch-picker {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.provider-switch-entry {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.provider-switch-entry:hover:not(:disabled),
+.provider-switch-entry[aria-expanded="true"] {
+  background: var(--surface-3);
+}
+
+.provider-switch-entry:disabled {
+  cursor: default;
+  color: var(--muted);
+}
+
 .provider-switch-picker button {
   border: 0;
   background: transparent;
