@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -16,13 +17,53 @@ import (
 	"github.com/kitdine/agent-deck/internal/buildinfo"
 )
 
-const codexIdentityTimeout = 2 * time.Second
+// With codex-cli 0.172.0, account/read was measured at 1.2–1.9 s, too close
+// to the former 2 s limit, so it gets the same allowance as rateLimits.
+// The Codex branch stays far below the Claude probe budget.
+const codexIdentityTimeout = 5 * time.Second
 
 // ProbeCodexCycle returns only due sides. The scheduler supplies trigger and
 // retry timestamps on Failure before CommitCodexCycle, as for other probes.
 func ProbeCodexCycle(ctx context.Context, observedAt time.Time, identityDue, usageDue bool) CodexCycleResult {
-	result, _ := probeCodexCycle(ctx, observedAt, identityDue, usageDue, DefaultCodexTimeout, codexIdentityTimeout, nil)
+	result, _ := probeCodexCycle(ctx, observedAt, identityDue, usageDue, DefaultCodexTimeout, codexIdentityTimeout, codexWorkspaceAccountKey)
 	return result
+}
+
+// codexDeclaredString validates a schema field declared as a string. It is
+// only invoked when the key is present, and then rejects null as well as any
+// other non-string value; the value itself is discarded.
+type codexDeclaredString struct{}
+
+func (*codexDeclaredString) UnmarshalJSON(raw []byte) error {
+	var s *string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return err
+	}
+	if s == nil {
+		return errors.New("declared string is null")
+	}
+	return nil
+}
+
+// codexWorkspaceAccountKey reads workspaceRouting.chatgptAccountId, the
+// account/read field that codex-cli 0.172.0's schema declares and that
+// carries the same value as rateLimits accountId
+// (testdata/codex-identity-schema-0.172.0.json). An absent, empty or
+// non-string value yields no key, so the association stays unconfirmed.
+func codexWorkspaceAccountKey(raw json.RawMessage) []byte {
+	var v struct {
+		WorkspaceRouting *struct {
+			ChatgptAccountID json.RawMessage `json:"chatgptAccountId"`
+		} `json:"workspaceRouting"`
+	}
+	if json.Unmarshal(raw, &v) != nil || v.WorkspaceRouting == nil {
+		return nil
+	}
+	var key string
+	if json.Unmarshal(v.WorkspaceRouting.ChatgptAccountID, &key) != nil || key == "" {
+		return nil
+	}
+	return []byte(key)
 }
 
 type codexReply struct {
@@ -129,9 +170,9 @@ func (d *codexDispatch) request(ctx context.Context, stdin io.Writer, id int, me
 	return codexReply{failure: &CodexFailureError{Kind: CodexFailureDeadline}}
 }
 
-// keyReader is nil for the certified production schema: userId is not the
-// rate-limits accountId. Only a schema with a certified equivalent may
-// supply an extractor. Its bytes never leave this adapter.
+// keyReader extracts the certified common key from account/read; userId is
+// not the rate-limits accountId. Only a schema with a certified equivalent
+// may supply an extractor. Its bytes never leave this adapter.
 type codexKeyReader func(json.RawMessage) []byte
 
 func probeCodexCycle(parent context.Context, at time.Time, identity, usage bool, base, sub time.Duration, keyReader codexKeyReader) (CodexCycleResult, *CodexFailureError) {
@@ -226,6 +267,13 @@ func probeCodexCycle(parent context.Context, at time.Time, identity, usage bool,
 		Account            *struct{ Type, Email, WorkspaceName, PlanType string }
 		RequiresOpenaiAuth *bool
 		UserID             string // deny-list only; never an association key
+		// Typed only so that a mistyped schema field fails the decode as
+		// parse_failed (A2); its value is read by keyReader alone. An absent
+		// or null routing object, or an absent key, leaves the association
+		// unconfirmed.
+		WorkspaceRouting *struct {
+			ChatgptAccountID codexDeclaredString `json:"chatgptAccountId"`
+		} `json:"workspaceRouting"`
 	}
 	var key []byte
 	decodeErr := json.Unmarshal(ir.raw, &account)
