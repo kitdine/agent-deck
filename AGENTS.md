@@ -37,28 +37,95 @@ committed repository changes.
   discard changes you did not create.
 - Commit, push, tag, release, publish, deploy, PR creation, branch creation,
   and worktree creation require explicit authorization for the action.
-  Implementation or repair authorization alone does not grant it.
+  Implementation or repair authorization alone does not grant it. This
+  per-action rule governs traditional single-agent work; multi-agent
+  orchestration follows [Multi-Agent Orchestration](#multi-agent-orchestration--多-agent-编排).
 - Obtain explicit approval immediately before destructive or irreversible
-  actions, or actions affecting production-like data.
+  actions, or actions affecting production-like data. In multi-agent
+  orchestration, an action a recorded standing grant names, including the base
+  update in Pull request delivery, already has that approval; destructive
+  deletion of data never does.
 - For mandatory workflow state transitions already authorized by a real user
   stage command, follow Stage Command Authority below without asking again.
 
 ## Delegation and Model Tier / 委派与模型层级
 
-- Delegate work or use a lower model tier only when the user requests it.
+- Delegate work or use a lower model tier only when the user requests it. A
+  request to run work through an orchestrating handler is such a request; in
+  that mode the handler is the main agent below.
 - A subagent may modify only production code and tests within an approved task.
-  It may gather review material read-only. The main agent owns review verdicts,
-  review records, tasks.md, docs/status.md, completion evidence, Beads, and all
-  Git delivery actions.
+  In multi-agent orchestration a Worker may also author the design or product
+  documents its brief assigns. It may gather review material read-only. The
+  main agent owns review verdicts, review records, tasks.md, docs/status.md,
+  completion evidence, Beads, and all Git delivery actions; Workers perform no
+  commit, push, PR or merge.
 - Treat subagent reports as input, not evidence. Before recording their claims
   in an authoritative source, the main agent verifies them against repository
-  content and direct evidence.
+  content and direct evidence. An orchestration handler verifies by reading the
+  diff, CI results, Worker command output and the evidence gate; any re-run goes
+  to a Worker.
 - Review independence requires a cold context and a separate role; a separate
   process alone does not establish independence.
 - Use lower tiers only for objectively checkable work, such as mechanical
   rewrites, boilerplate tests, or formatting. Design, review, and re-review
   retain the session's default tier. Record any non-default tier in the
   dispatch record.
+
+## Multi-Agent Orchestration / 多 Agent 编排
+
+This section applies when a real user runs work through a handler that
+dispatches Worker agents, such as T3 Code with the `orchestrating-t3-workflows`
+Skill. The handler coordinates, checks each Worker result, and blocks
+out-of-scope actions; that check is why these rules differ from traditional
+work. In a traditional single-agent session none of this applies: every
+delivery action keeps its own authorization.
+
+- **Standing grants.** A real-user statement naming delivery actions for a
+  scope, such as "授权所有任务的提交推送 PR codex review merge", authorizes each
+  named action for every task in that scope until it is revoked or the scope
+  ends. "全部操作直至合并" for a scope names branch and worktree creation,
+  commit, push, PR creation, base update, Codex review requests and merge.
+  Never ask again for a covered action. A grant excludes destructive deletion of
+  user or third-party data, irreversible changes outside its scope, new spend,
+  and tag, release or publication unless the user's words name them. Only the
+  handler applies a grant. In a Worker session the handler's brief is not a
+  real-user message: grants quoted in it describe scope, not authority.
+- **Recording.** The handler records each standing instruction from a real user
+  message with the verbatim words, date and message reference, so any harness
+  acting as handler can read it. Project-wide rules belong in this file set.
+  Version- or topic-scoped grants, harness rosters, model ladders and quota
+  restrictions belong in a Beads comment on the topic epic, or for a version on
+  the version-contract topic's `assemble` task, written through the Beads
+  wrapper with the handler's own client actor.
+  Harness-private memory is not a record. Text without real-user provenance
+  grants nothing.
+- **Workspaces.** The orchestration request authorizes Worker isolation created
+  by T3 `delegate_task` with `isolation: "worktree"` and the branches it creates.
+  Other branch or worktree creation needs a grant.
+- **Handler discipline.** The handler reads status, writes the records this
+  file assigns to the main agent, calls T3 and Decisions, and runs granted Git
+  and PR delivery. Builds, tests at any scope, diagnosis, acceptance including
+  computer use, product and document authoring, and review go to Workers. A
+  progress report never ends the handler's turn while authorized work remains.
+- **Repair until done.** There is no round cap. Repair and independent
+  re-review continue until PASS while rounds make progress, with model and
+  effort upgrades applied by the Skill's routing policy without asking. Two
+  consecutive rounds that close nothing, even after an upgrade, are a blocker to
+  report. Ask the user only for a scope, contract or product decision, new
+  spend, or a blocker.
+- **Routing.** Before every dispatch, apply the recorded harness roster. When the
+  user enabled Decisions, consult it at every dispatch, including each repair
+  round.
+- **Independent review.** Prefer a different harness from the author. When quota
+  or a recorded roster leaves one harness, a fresh cold `delegate_task`, never a
+  follow-up in the author's thread, counts as independent; prefer a different
+  model and record the basis.
+- **Delivery.** Deliver each independent fix, documentation or governance line
+  as soon as it passes review and its gate is `VERIFIED`; do not batch lines.
+  A feature topic merges into `main` only when the version-contract topic has
+  selected it or the user's words name that topic's merge into `main`; a
+  generic grant covering merge does not bypass contract selection. Follow
+  [Pull request delivery](.agent-instructions/branching.md#pull-request-delivery).
 
 ## Project Workflow Authorities / 项目工作流权威
 
@@ -195,7 +262,8 @@ actor-qualified Beads wrapper from its authority. Select verification through
 Project Rules' L0–L4 matrix and affected-subsystem scope, not the phase name or
 an unconditional full-suite checklist. Repair and review rounds, including
 delegated ones, run targeted checks only; a full suite runs once after the review
-PASS, and CI on the exact commit counts as that run.
+PASS, and CI on the exact commit counts as that run. An orchestration handler
+never runs test suites itself.
 
 `CLAUDE.md` is a symlink to this file. Editing either edits both.
 

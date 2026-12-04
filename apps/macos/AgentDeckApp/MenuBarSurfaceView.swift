@@ -202,6 +202,7 @@ struct MenuBarSurfaceView: View {
 	@State private var hints: HintController
 	@State private var scroll = PanelScroll()
 	@State private var showsKeyboardFocus = false
+	@FocusState private var providerEntryFocused: Bool
 	private let preset: PanelPreset
 
 	init(model: MenuBarViewModel, height: CGFloat = MenuBarGeometry.maximumHeight, preset: PanelPreset = PanelPreset(),
@@ -213,12 +214,32 @@ struct MenuBarSurfaceView: View {
 	}
 
 	var body: some View {
+		let picker = model.providerPicker
 		VStack(spacing: 0) {
 			header
-			if model.surface == .loadingSurface {
-				loadingSurface
-			} else {
-				dataSurface
+			ZStack(alignment: .topLeading) {
+				Group {
+					if model.surface == .loadingSurface { loadingSurface }
+					else { dataSurface }
+				}
+				.opacity(picker == nil ? 1 : 0)
+				.allowsHitTesting(picker == nil)
+				.accessibilityHidden(picker != nil)
+				.disabled(picker != nil || model.switchPresentation.blocksSurface)
+
+				if let picker {
+					ProviderSwitchPickerView(model: picker, reasonCopy: model.reasonCopy,
+						onChangeClient: model.selectProviderPickerClient, onBack: returnFromProviderPicker,
+						onSelect: model.selectProviderTarget,
+						onConfirm: { target in
+							if model.pendingConfirmation == target { model.confirmSwitch() }
+						}, onCancel: model.cancelConfirmation,
+						onRetry: { target in
+							if model.providerPicker?.operation.target == target { model.retrySwitch() }
+						}, onDismiss: model.dismissSwitch)
+						.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+						.background(DesktopVisualTheme.background)
+				}
 			}
 		}
 		.frame(width: MenuBarGeometry.width)
@@ -229,6 +250,21 @@ struct MenuBarSurfaceView: View {
 		}
 		.onChange(of: model.presentedPanel) { hints.hide() }
 		.onChange(of: model.showsHealthDetail) { hints.hide() }
+		.onChange(of: model.providerPickerClient) { hints.hide() }
+		.onChange(of: picker?.operation) { _, operation in
+			let announcement: String
+			switch operation {
+			case let .inFlight(target):
+				announcement = t(DesktopCopy.pickerSwitchingTo, model.clientLabel(target.client), target.provider)
+			case let .succeeded(target):
+				announcement = t(DesktopCopy.switchSucceeded, model.clientLabel(target.client), target.provider)
+			case let .failed(_, code): announcement = t(DesktopCopy.switchFailed, code)
+			case .indeterminate: announcement = t(DesktopCopy.switchIndeterminate)
+			case .idle, nil: return
+			}
+			NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+				userInfo: [.announcement: announcement, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+		}
 		.onReceive(NotificationCenter.default.publisher(for: NSPopover.didCloseNotification)) { _ in
 			hints.hide()
 			showsKeyboardFocus = false
@@ -306,7 +342,6 @@ struct MenuBarSurfaceView: View {
 				content
 			}
 
-			SwitchFlowView(model: model)
 			FooterView(model: model)
 		}
 		.background(DesktopVisualTheme.background)
@@ -323,19 +358,19 @@ struct MenuBarSurfaceView: View {
 					.tracking(-0.15)
 			}
 			Spacer(minLength: 0)
-			// Kept while the first read runs: Retry returns to the same control.
 			HStack(spacing: narrow ? 4 : 8) {
-				if let freshnessText = model.freshnessText {
+				if !narrow, let freshnessText = model.freshnessText {
 					Text(freshnessText)
-						.font(.system(size: narrow ? 10 : 11))
+						.font(.system(size: 11))
 						.foregroundStyle(DesktopVisualTheme.dim)
 						.lineLimit(1)
-						.fixedSize()
 				}
+				providerEntry
+				// Kept while the first read runs: Retry returns to the same control.
 				StableRefreshControl(model: model, reduceMotion: reduceMotion)
+					.opacity(model.surface == .loadingSurface ? 0 : 1)
+					.accessibilityHidden(model.surface == .loadingSurface)
 			}
-			.opacity(model.surface == .loadingSurface ? 0 : 1)
-			.accessibilityHidden(model.surface == .loadingSurface)
 		}
 		.padding(.horizontal, narrow ? 9 : 12)
 		.frame(height: 46)
@@ -356,6 +391,46 @@ struct MenuBarSurfaceView: View {
 			}
 		}
 		.zIndex(1)
+	}
+
+	private var providerEntry: some View {
+		let open = model.providerPickerClient != nil
+		let enabled = model.canToggleProviderPicker
+		return Button(action: toggleProviderPicker) {
+			Label(t(DesktopCopy.pickerEntry), systemImage: "arrow.left.arrow.right")
+				.font(.system(size: 11, weight: .semibold))
+				.padding(.horizontal, 7)
+				.frame(minHeight: MenuBarGeometry.rowMinimumHeight)
+				.contentShape(Rectangle())
+		}
+		.buttonStyle(.plain)
+		.fixedSize()
+		.background(open ? DesktopVisualTheme.surfaceEmphasis : DesktopVisualTheme.surfaceRaised,
+			in: RoundedRectangle(cornerRadius: 6))
+		.focusable(enabled)
+		.focusEffectDisabled()
+		.focused($providerEntryFocused)
+		.onKeyPress(keys: [.return, .space]) { _ in
+			guard enabled else { return .ignored }
+			toggleProviderPicker()
+			return .handled
+		}
+		.overlay { if providerEntryFocused { FocusOutline() } }
+		.disabled(!enabled)
+		.accessibilityIdentifier("provider-picker.entry")
+		.accessibilityLabel(t(DesktopCopy.switchMenuTitle))
+		.accessibilityValue(open ? t(DesktopCopy.pickerExpanded) : t(DesktopCopy.pickerCollapsed))
+		.help(model.snapshot == nil ? model.switchingUnavailableText : t(DesktopCopy.switchMenuTitle))
+	}
+
+	private func toggleProviderPicker() {
+		if model.providerPickerClient == nil { model.showProviderPicker() }
+		else { returnFromProviderPicker() }
+	}
+
+	private func returnFromProviderPicker() {
+		model.hideProviderPicker()
+		if model.providerPickerClient == nil { providerEntryFocused = true }
 	}
 
 	/// The pointer area is taller than the line it explains.
@@ -1254,42 +1329,28 @@ private struct HealthCopyButton: NSViewRepresentable {
 
 struct FooterView: View {
 	@Bindable var model: MenuBarViewModel
-	@State private var showsProviderMenu = false
 
 	var body: some View {
-		let footer = model.footer
+		let routesText = model.providerRoutesText
 		HStack(spacing: 0) {
-			Button {
-				showsProviderMenu.toggle()
-			} label: {
-				HStack(spacing: 8) {
-					if !MenuBarGeometry.isNarrow {
-						Text(t(DesktopCopy.footerProviders))
-							.font(.system(size: 11))
-							.foregroundStyle(DesktopVisualTheme.dim)
-					}
-					Text(footer.routesText)
-						.font(.system(size: 11, weight: .medium))
-						.lineLimit(1)
-						.truncationMode(.tail)
-						.frame(maxWidth: .infinity, alignment: .leading)
-					Image(systemName: showsProviderMenu ? "chevron.down" : "chevron.up")
-						.font(.system(size: 10))
+			HStack(spacing: 8) {
+				if !MenuBarGeometry.isNarrow {
+					Text(t(DesktopCopy.footerProviders))
+						.font(.system(size: 11))
 						.foregroundStyle(DesktopVisualTheme.dim)
-						.frame(width: 16)
 				}
-				.padding(.horizontal, 12)
-				.frame(maxWidth: .infinity, minHeight: MenuBarGeometry.footerHeight)
-				.contentShape(Rectangle())
+				Text(routesText)
+					.font(.system(size: 11, weight: .medium))
+					.lineLimit(1)
+					.frame(maxWidth: .infinity, alignment: .leading)
 			}
-			.buttonStyle(.plain)
-			.disabled(model.switchPresentation.blocksSurface)
-			.accessibilityLabel(t(DesktopCopy.switchMenuTitle))
-			.popover(isPresented: $showsProviderMenu, arrowEdge: .bottom) {
-				ProviderMenuView(model: model) {
-					showsProviderMenu = false
-				}
-			}
+			.padding(.horizontal, 12)
+			.frame(maxWidth: .infinity, minHeight: MenuBarGeometry.footerHeight)
+			.accessibilityElement(children: .ignore)
+			.accessibilityLabel(t(DesktopCopy.footerProviders))
+			.accessibilityValue(routesText)
+			.accessibilityIdentifier("provider-picker.summary")
+			.help(routesText)
 			Rectangle().fill(DesktopVisualTheme.lineSoft).frame(width: 1)
 			healthButton
 		}
@@ -1320,235 +1381,5 @@ struct FooterView: View {
 		}
 		.buttonStyle(.plain)
 		.accessibilityLabel(attention == nil ? t(DesktopCopy.healthTitle) : "\(t(DesktopCopy.healthTitle)) · \(t(DesktopCopy.healthAttention))")
-	}
-}
-
-struct ProviderMenuView: View {
-	@Bindable var model: MenuBarViewModel
-	let dismiss: () -> Void
-	@State private var selectedRowID: String?
-
-	init(model: MenuBarViewModel, dismiss: @escaping () -> Void, selectedRowID: String? = nil) {
-		self.model = model
-		self.dismiss = dismiss
-		_selectedRowID = State(initialValue: selectedRowID)
-	}
-
-	var body: some View {
-		ScrollView(.vertical) {
-			VStack(alignment: .leading, spacing: MenuBarGeometry.withinRow) {
-				if let selectedRow {
-					targetList(selectedRow)
-				} else {
-					providerList
-				}
-			}
-			.padding(6)
-		}
-		.frame(width: 250)
-		.frame(height: 260)
-		.background(DesktopVisualTheme.surface)
-		.foregroundStyle(DesktopVisualTheme.text)
-		.tint(DesktopVisualTheme.accent)
-	}
-
-	private var selectedRow: SwitchOptionRow? {
-		guard let selectedRowID else { return nil }
-		return model.footer.sections.flatMap(\.rows).first(where: { $0.id == selectedRowID })
-	}
-
-	@ViewBuilder
-	private var providerList: some View {
-		let footer = model.footer
-		if footer.switchingAvailable {
-			ForEach(footer.sections) { section in
-				Text(section.title)
-					.font(.caption.weight(.semibold))
-					.foregroundStyle(DesktopVisualTheme.dim)
-					.padding(.horizontal, MenuBarGeometry.betweenRows)
-					.padding(.top, MenuBarGeometry.withinRow)
-				if section.rows.isEmpty {
-					Text(t(DesktopCopy.switchNoOptions))
-						.font(.caption)
-						.foregroundStyle(DesktopVisualTheme.muted)
-						.padding(MenuBarGeometry.betweenRows)
-				} else {
-					ForEach(section.rows) { row in
-						providerRow(row)
-					}
-				}
-			}
-		} else {
-			Text(model.switchingUnavailableText)
-				.font(.caption)
-				.foregroundStyle(DesktopVisualTheme.muted)
-				.padding(MenuBarGeometry.betweenRows)
-		}
-	}
-
-	private func providerRow(_ row: SwitchOptionRow) -> some View {
-		Button {
-			if row.choices.isEmpty {
-				guard let target = row.target else { return }
-				dismiss()
-				model.pendingConfirmation = target
-			} else {
-				selectedRowID = row.id
-			}
-		} label: {
-			HStack(spacing: MenuBarGeometry.betweenRows) {
-				VStack(alignment: .leading, spacing: 1) {
-					Text(row.label)
-						.font(.caption.weight(.medium))
-						.lineLimit(1)
-					Text(row.isCurrent ? t(DesktopCopy.reasonAlreadySelected) : row.detail ?? t(DesktopCopy.switchReady))
-						.font(.caption2)
-						.foregroundStyle(row.enabled ? DesktopVisualTheme.muted : DesktopVisualTheme.dim)
-						.lineLimit(1)
-				}
-				Spacer()
-				if row.isCurrent {
-					Image(systemName: "checkmark")
-						.foregroundStyle(DesktopVisualTheme.accent)
-						.accessibilityHidden(true)
-				} else if !row.choices.isEmpty {
-					Image(systemName: "chevron.right")
-						.foregroundStyle(DesktopVisualTheme.dim)
-						.accessibilityHidden(true)
-				}
-			}
-			.padding(.horizontal, MenuBarGeometry.betweenRows)
-			.padding(.vertical, 5)
-			.frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-			.contentShape(Rectangle())
-		}
-		.buttonStyle(.plain)
-		.disabled(!row.enabled)
-		.opacity(row.enabled || row.isCurrent ? 1 : 0.68)
-		.background(DesktopVisualTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-		.accessibilityLabel(row.label)
-		.accessibilityValue(row.isCurrent ? t(DesktopCopy.reasonAlreadySelected) : row.detail ?? t(DesktopCopy.switchReady))
-	}
-
-	private func targetList(_ row: SwitchOptionRow) -> some View {
-		Group {
-			Button {
-				selectedRowID = nil
-			} label: {
-				HStack(spacing: MenuBarGeometry.betweenRows) {
-					Image(systemName: "chevron.left")
-					Text(row.label).font(.caption.weight(.semibold))
-					Spacer()
-				}
-				.padding(.horizontal, MenuBarGeometry.betweenRows)
-				.frame(maxWidth: .infinity, minHeight: 36)
-				.contentShape(Rectangle())
-			}
-			.buttonStyle(.plain)
-			.accessibilityLabel(t(DesktopCopy.healthBack))
-
-			ForEach(row.choices) { choice in
-				Button {
-					dismiss()
-					model.pendingConfirmation = choice.target
-				} label: {
-					HStack {
-						Text(choice.label)
-							.font(.caption.weight(.medium))
-						Spacer()
-						Image(systemName: "chevron.right")
-							.foregroundStyle(DesktopVisualTheme.dim)
-							.accessibilityHidden(true)
-					}
-					.padding(.horizontal, MenuBarGeometry.betweenRows)
-					.frame(maxWidth: .infinity, minHeight: 36)
-					.contentShape(Rectangle())
-				}
-				.buttonStyle(.plain)
-				.background(DesktopVisualTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-				.accessibilityLabel(choice.label)
-			}
-		}
-	}
-}
-
-struct SwitchFlowView: View {
-	@Bindable var model: MenuBarViewModel
-	@Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-	var body: some View {
-		switch model.switchPresentation {
-		case .none:
-			EmptyView()
-		case let .confirming(_, message):
-			card {
-				Text(message).font(.body).fixedSize(horizontal: false, vertical: true)
-				HStack {
-					Button(t(DesktopCopy.switchCancel), role: .cancel) { model.cancelConfirmation() }
-						.keyboardShortcut(.cancelAction)
-					Spacer()
-					Button(t(DesktopCopy.switchConfirm)) { model.confirmSwitch() }
-						.keyboardShortcut(.defaultAction)
-				}
-			}
-		case let .inFlight(message):
-			card {
-				if reduceMotion {
-					Text(message).font(.body)
-				} else {
-					ProgressView(message).controlSize(.small)
-				}
-				HStack {
-					Button(t(DesktopCopy.switchCancel), role: .cancel) {}.disabled(true)
-					Spacer()
-					Button(t(DesktopCopy.switchConfirm)) {}.disabled(true)
-				}
-			}
-		case let .failed(message, detail):
-			card {
-				Label(message, systemImage: NoticeSeverity.error.symbol)
-					.font(.body)
-					.fixedSize(horizontal: false, vertical: true)
-				Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-				terminalActions
-			}
-		case let .indeterminate(message, detail):
-			card {
-				Label(message, systemImage: NoticeSeverity.warning.symbol)
-					.font(.body)
-					.fixedSize(horizontal: false, vertical: true)
-				Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-				terminalActions
-			}
-		case let .succeeded(message):
-			card {
-				Label(message, systemImage: "checkmark.circle")
-					.font(.body)
-					.fixedSize(horizontal: false, vertical: true)
-			}
-		}
-	}
-
-	private var terminalActions: some View {
-		HStack {
-			Button(t(DesktopCopy.switchDismiss)) { model.dismissSwitch() }
-				.keyboardShortcut(.cancelAction)
-			Spacer()
-			Button(t(DesktopCopy.retry)) { model.retrySwitch() }
-				.keyboardShortcut(.defaultAction)
-		}
-	}
-
-	private func card<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-		VStack(alignment: .leading, spacing: MenuBarGeometry.betweenRows) {
-			content()
-		}
-		.padding(MenuBarGeometry.padding)
-		.frame(maxWidth: .infinity, alignment: .leading)
-		.background(DesktopVisualTheme.surfaceRaised)
-		.overlay(alignment: .top) {
-			Rectangle().fill(DesktopVisualTheme.line).frame(height: 1)
-		}
-		.accessibilityElement(children: .contain)
 	}
 }

@@ -4,6 +4,8 @@ import { ScanStatus, ScanEmptyPopover } from "./ScanProgress.jsx";
 import { AuxiliarySessions, sessionCaseTotals } from "./AuxiliarySessions.jsx";
 import { ServingStatus, ServingEmptyPopover } from "./ServingSnapshot.jsx";
 import { Hint, HintProvider, useHintLayer } from "./Hint.jsx";
+import { ProviderSwitchPicker, useProviderSwitchSession } from "./ProviderSwitchPicker.jsx";
+import { pickerClients, providerReadRoutes, providerSwitchTargetID } from "./providerSwitchPicker.js";
 import { AttributionPanel } from "./Attribution.jsx";
 import { BreakdownPanel } from "./Breakdown.jsx";
 import { breakdownCase, breakdownOf, breakdownParams } from "./breakdownCases.js";
@@ -11,11 +13,10 @@ import { modelMoneyStatus, moneyFactor, moneyStatus, moneyText } from "./money.j
 import { spanText } from "./span.js";
 import {
   ArrowClockwise,
-  ArrowsClockwise,
+  ArrowsLeftRight,
   CaretDown,
   CaretLeft,
   CaretRight,
-  CaretUp,
   ChartBar,
   ChartPieSlice,
   Check,
@@ -1555,105 +1556,28 @@ function HealthDetail({ lang, state, healthRecovery, onBack }) {
   );
 }
 
-function ProviderMenu({ lang, schema, onChoose, onClose }) {
-  const dict = useDict(lang);
-  const ref = useRef(null);
-  useEffect(() => {
-    const onDown = (event) => {
-      if (!ref.current?.contains(event.target)) onClose();
-    };
-    window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
-  }, [onClose]);
-  // 弹层 250 pt 宽且会换行，所以这里放得下一整句，不必压缩成 footer 那样的短语。
-  if (schema) {
-    return (
-      <div className="provider-menu" ref={ref} role="status">
-        <p className="menu-note">{dict.status.schemaSignalSwitchUnavailable}</p>
-      </div>
-    );
-  }
-  return (
-    <div className="provider-menu" ref={ref} role="menu">
-      {["codex", "claude"].map((client) => (
-        <div key={client}>
-          <small>{dict.clients[client]}</small>
-          {PROVIDER.candidates
-            .filter((item) => item.client === client)
-            .map((item) => (
-              <button
-                type="button"
-                role="menuitem"
-                key={`${item.client}-${item.provider}`}
-                disabled={item.reason === "wrapper_not_configured"}
-                onClick={() => onChoose(item)}
-              >
-                <span>
-                  <b>{item.provider}</b>
-                  <em>{item.reason ? dict.reasons[item.reason] : dict.footer.ready}</em>
-                </span>
-                {item.reason === "already_selected" && <Check size={14} weight="bold" />}
-              </button>
-            ))}
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function ConfirmDialog({ pending, lang, onCancel, onConfirm }) {
-  const dict = useDict(lang);
-  const ref = useRef(null);
-  useEffect(() => {
-    ref.current?.focus();
-  }, []);
-  return (
-    <div className="dialog-backdrop" onMouseDown={onCancel}>
-      <div
-        className="dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="dialog-title"
-        onMouseDown={(event) => event.stopPropagation()}
-        onKeyDown={(event) => {
-          if (event.key !== "Tab") return;
-          const nodes = event.currentTarget.querySelectorAll("button");
-          const first = nodes[0];
-          const last = nodes[nodes.length - 1];
-          if (event.shiftKey && document.activeElement === first) {
-            event.preventDefault();
-            last.focus();
-          } else if (!event.shiftKey && document.activeElement === last) {
-            event.preventDefault();
-            first.focus();
-          }
-        }}
-      >
-        <ArrowsClockwise size={22} />
-        <h2 id="dialog-title">{dict.confirm.title(pending.provider, dict.clients[pending.client])}</h2>
-        <p>{dict.confirm.body}</p>
-        <div>
-          <button type="button" ref={ref} onClick={onCancel}>
-            {dict.confirm.cancel}
-          </button>
-          <button type="button" className="primary" onClick={onConfirm}>
-            {dict.confirm.ok}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/* ------------------------------------------------------------------ Popover */
-
 function initialParam(name, values, fallback) {
   const value = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get(name);
   return values.includes(value) ? value : fallback;
 }
 
-export function Popover({ lang, state = "normal", quotaState = "normal", money = "normal", initialTab = null, refreshScenario = "idle", healthRecovery = "baseline", embedded = false, width = "420", scan = null, serving = null, onClientChange, auxScenario = null, auxDefaultPreference = null, agy = null }) {
+export function Popover(props) {
+  return props.providerSwitch ? <PopoverSurface {...props} /> : <StandalonePopover {...props} />;
+}
+
+function StandalonePopover(props) {
+  const providerSwitch = useProviderSwitchSession();
+  return <PopoverSurface {...props} providerSwitch={providerSwitch} />;
+}
+
+function PopoverSurface({
+  lang, state = "normal", quotaState = "normal", money = "normal", initialTab = null,
+  refreshScenario = "idle", healthRecovery = "baseline", embedded = false, width = "420",
+  scan = null, serving = null, onClientChange, auxScenario = null, auxDefaultPreference = null,
+  agy = null, providerSwitch,
+}) {
   const dict = useDict(lang);
+  const schema = SCHEMA_STATES.includes(state);
   const clients = agy ? ["all", ...QUOTA_CLIENT_ORDER] : ["all", "codex", "claude"];
   const [client, setClientState] = useState(() => initialParam("client", clients, "all"));
   const [agyQuota, setAgyQuota] = useState(agy);
@@ -1691,15 +1615,23 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
   const quotaVariant = quotaState;
   const visibleTabs = quotaVariant === "readingOff" ? TABS.filter((item) => item.key !== "quota") : TABS;
   const presentedTab = quotaVariant === "readingOff" && tab === "quota" ? "usage" : tab;
-  // 页脚的 provider 与额度面板读同一个对象：一个说 official 另一个说 aigocode
-  // 是这份原型最该防的同屏矛盾。
-  const quotaRoutes = quota(quotaVariant).routes ?? PROVIDER.routes;
+  const { state: providerState, dispatch: providerDispatch, scenario: providerScenario } = providerSwitch;
+  const providerOperation = providerState.operation;
+  const providerWriting = providerOperation.kind === "inFlight";
+  const providerReading = providerState.readback?.kind === "waiting";
+  const providerReadFailed = providerState.readback?.kind === "failed";
+  const providerRoutes = schema ? [] : providerReadRoutes(
+    providerScenario === "no-routes" ? [] : quota(quotaVariant).routes ?? PROVIDER.routes, providerState.overrides);
+  const providerOptions = schema || providerScenario === "no-candidates" ? [] : providerScenario === "only-unavailable"
+    ? PROVIDER.options.filter((item) => !item.ready) : PROVIDER.options;
   const initialRefresh = refreshPresentation(refreshScenario, state);
   const [refreshStatus, setRefreshStatus] = useState(initialRefresh.status);
   const [refreshIssue, setRefreshIssue] = useState(initialRefresh.issue);
   const [ageMinutes, setAgeMinutes] = useState(initialRefresh.age);
-  const [providerMenu, setProviderMenu] = useState(false);
+  const [pickerClient, setPickerClient] = useState(() => providerOperation.target?.client ?? (providerReadFailed ? "codex" : null));
   const [pending, setPending] = useState(null);
+  const pickerEntry = useRef(null);
+  const savedUsageScroll = useRef(null);
   const [healthOpen, setHealthOpen] = useState(false);
   // 弹层锚在面板坐标系里：卡片在可滚动区内，滚动后它的 offsetTop 会变，
   // 所以位置在打开的那一刻用两个 rect 相减算出来，不缓存卡片的布局位置。
@@ -1743,15 +1675,12 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
     const top = side === "overlay" ? anchorBox.bottom - rootBox.top + 6 : Math.max(8, middle - 30);
     setCreditsFlyout({ client: entry.client, entry, anchorNode, side, top, above: anchorBox.top - rootBox.top, arrow: middle - top });
   }, []);
-  const [toast, setToast] = useState("");
   const attempts = useRef(0);
   const timer = useRef(null);
-  const toastTimer = useRef(null);
 
   useEffect(
     () => () => {
       window.clearTimeout(timer.current);
-      window.clearTimeout(toastTimer.current);
       window.clearTimeout(creditsHold.current);
     },
     [],
@@ -1804,20 +1733,12 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
   const mixed = serving?.phase === "mixed";
   const missingPeriod = (serving?.phase === "midnight" && period === "today") || (mixed && period === "7d");
   const effectiveState = unavailable ? "unavailable" : state;
-  // schema 态：快照是新的、也读得到，读不到的是核心库。所以时间戳照常显示，
-  // 而每一个数据域都空——两件事在这一态里同时为真，unavailable 态里不是。
-  const schema = SCHEMA_STATES.includes(state);
   const missingUsageDomain = view.breakdown.missing;
   const unreadableUsage = unavailable && new URLSearchParams(window.location.search).get("usageUnreadable") === "1";
   const noData = unavailable || schema || missingPeriod || missingUsageDomain;
 
-  const showToast = (message) => {
-    window.clearTimeout(toastTimer.current);
-    setToast(message);
-    toastTimer.current = window.setTimeout(() => setToast(""), 2000);
-  };
-
   const refresh = useCallback((manualAgy = false) => {
+    if (providerWriting || providerReading) return;
     if (scan) {
       if (!scan.active) scan.restart();
       return;
@@ -1841,32 +1762,47 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
       setAgeMinutes(0);
       timer.current = window.setTimeout(() => setRefreshStatus("idle"), 1600);
     }, 1100);
-  }, [scan, refreshStatus, unavailable, agyQuota]);
+  }, [scan, refreshStatus, unavailable, providerWriting, providerReading, agyQuota]);
 
-  const choose = (item) => {
-    setProviderMenu(false);
-    if (item.reason === "already_selected") {
-      showToast(dict.confirm.already(item.provider, dict.clients[item.client]));
-      return;
+  function returnFromPicker() {
+    setPending(null);
+    setPickerClient(null);
+    pickerEntry.current?.focus();
+  }
+
+  function togglePicker() {
+    if (pickerClient !== null) {
+      returnFromPicker();
+    } else {
+      savedUsageScroll.current = rootRef.current?.querySelector(".scroll")?.scrollTop ?? 0;
+      hintLayer.hide();
+      setCreditsFlyout(null);
+      setPickerClient(providerOperation.target?.client ?? (pickerClients.includes(client) ? client : "codex"));
     }
-    setPending(item);
-  };
+  }
+
+  useLayoutEffect(() => {
+    if (pickerClient !== null || savedUsageScroll.current === null) return;
+    const scroll = rootRef.current?.querySelector(".scroll");
+    if (scroll) scroll.scrollTop = savedUsageScroll.current;
+    savedUsageScroll.current = null;
+  }, [pickerClient]);
 
   useEffect(() => {
     const onKey = (event) => {
-      if (event.key === "Escape") {
-        if (pending) setPending(null);
-        else if (providerMenu) setProviderMenu(false);
-        else if (signal) setSignal(null);
-      }
+      if (event.defaultPrevented || event.isComposing) return;
+      if (event.key === "Escape" && pickerClient === null && signal) setSignal(null);
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "r") {
         event.preventDefault();
-        refresh();
+        if (!providerWriting && !providerReading) {
+          if (serving) serving.requestRefresh();
+          else refresh();
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [pending, providerMenu, signal, refresh]);
+  }, [pickerClient, signal, refresh, serving, providerWriting, providerReading]);
 
   const heroCost = noData ? null : state === "empty" ? 0 : view.totals.cost;
   const heroStatus = noData ? "none" : state === "empty" ? "exact" : view.status;
@@ -1876,10 +1812,17 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
     : healthChecks.some((check) => check.status !== "ok")
       ? "warn"
       : null;
-  // 面板体、footer、弹层三处的归因文案：同一个条件谓词，三种长度。
   const providerText = schema
     ? dict.status.schemaSignalFooter
-    : quotaRoutes.map((route) => `${dict.clients[route.client]} ${route.provider}`).join(" · ");
+    : providerRoutes.map((route) => `${dict.clients[route.client]} ${route.provider}`).join(" · ") || dict.picker.noRoute;
+  const pickerDisabled = (unavailable && !schema) || ["inFlight", "failed", "indeterminate"].includes(providerOperation.kind);
+  const entry = (loading = false) => (
+    <button type="button" ref={pickerEntry} className="provider-switch-entry" data-provider-switch-entry
+      disabled={loading || pickerDisabled} aria-expanded={pickerClient !== null} aria-label={dict.picker.title}
+      title={loading || unavailable ? dict.picker.noRoute : dict.picker.title} onClick={togglePicker}>
+      <ArrowsLeftRight size={14} aria-hidden="true" />{dict.picker.entry}
+    </button>
+  );
 
   const visibleRefreshStatus = serving && !schema ? (serving.phase === "failed" ? "failed" : serving.active ? "refreshing" : "idle") : scan ? (scan.active ? "refreshing" : scan.phase === "completed" ? "success" : "idle") : refreshStatus;
   const refreshAnnouncement =
@@ -1894,8 +1837,8 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
             : visibleRefreshStatus === "success"
               ? dict.updated
               : "";
-  if (scan && !scan.hasSnapshot) return <ScanEmptyPopover scan={scan} lang={lang} width={width} />;
-  if (serving && !serving.hasSnapshot && !schema) return <ServingEmptyPopover serving={serving} lang={lang} width={width} />;
+  if (scan && !scan.hasSnapshot) return <ScanEmptyPopover scan={scan} lang={lang} width={width} headerAction={entry(true)} />;
+  if (serving && !serving.hasSnapshot && !schema) return <ServingEmptyPopover serving={serving} lang={lang} width={width} headerAction={entry(true)} />;
 
   return (
     <HintProvider value={hintLayer}>
@@ -1941,11 +1884,13 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
               {visibleRefreshStatus === "success" ? dict.status.justNow : freshnessText(serving?.ageMinutes ?? ageMinutes, lang)}
             </span>
           )}
+          {entry()}
           <button
             type="button"
             className={`refresh${visibleRefreshStatus === "failed" ? " failed" : ""}`}
             onClick={agy ? () => refresh(true) : serving ? serving.requestRefresh : refresh}
-            aria-disabled={scan ? scan.active : visibleRefreshStatus === "refreshing"}
+            disabled={providerWriting || providerReading}
+            aria-disabled={providerWriting || providerReading || (scan ? scan.active : visibleRefreshStatus === "refreshing")}
             aria-label={agy ? agyCopy[lang].manual : visibleRefreshStatus === "failed" ? dict.refreshRetryLabel : `${dict.refresh} ⌘R`}
             title={agy ? agyCopy[lang].manualHelp : undefined}
           >
@@ -1968,6 +1913,19 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
         )}
       </header>
 
+      {pickerClient !== null && (
+        <ProviderSwitchPicker lang={lang} client={pickerClient} routes={providerRoutes} options={providerOptions}
+          pending={pending} operation={providerOperation} schema={schema}
+          lastRead={providerReading || providerReadFailed || refreshIssue === "retainedFailure"}
+          readingRoute={providerReading} refreshFailure={providerReadFailed || refreshIssue === "retainedFailure" ? dict.status.refreshRetained : null}
+          onChangeClient={setPickerClient} onBack={returnFromPicker} onSelect={setPending}
+          onCancel={() => setPending(null)} onConfirm={(target) => {
+            if (!pending || providerSwitchTargetID(pending) !== providerSwitchTargetID(target)) return;
+            providerDispatch({ type: "confirm", target: pending });
+            setPending(null);
+          }} onRetry={() => providerDispatch({ type: "retry" })} onDismiss={() => providerDispatch({ type: "dismiss" })} />
+      )}
+      <div className="provider-usage" hidden={pickerClient !== null} inert={pickerClient !== null || providerWriting}>
       {scan && <ScanStatus scan={scan} lang={lang} quiet />}
       {serving && !schema && <ServingStatus serving={serving} lang={lang} period={period} quiet />}
       <div className={`segmented clients${agy ? " is-agy" : ""}`} role="tablist" aria-label={dict.clients.all}>
@@ -2155,17 +2113,10 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
 
       <footer>
         <div className="footer-main">
-          <button
-            type="button"
-            className="provider-entry"
-            aria-expanded={providerMenu}
-            aria-label={`${dict.footer.providers}: ${providerText}`}
-            onClick={() => setProviderMenu((value) => !value)}
-          >
+          <div className="provider-summary" data-provider-summary title={providerText}>
             <span>{dict.footer.providers}</span>
             <strong>{providerText}</strong>
-            <CaretUp size={13} className={providerMenu ? "flip" : undefined} />
-          </button>
+          </div>
           <button
             type="button"
             className={`health-entry${healthTone ? ` has-${healthTone}` : ""}`}
@@ -2176,29 +2127,9 @@ export function Popover({ lang, state = "normal", quotaState = "normal", money =
             <Heartbeat size={15} />
             {healthTone && <i aria-hidden="true" />}
           </button>
-          {providerMenu && (
-            <ProviderMenu lang={lang} schema={schema} onChoose={choose} onClose={() => setProviderMenu(false)} />
-          )}
         </div>
       </footer>
-
-      {pending && (
-        <ConfirmDialog
-          pending={pending}
-          lang={lang}
-          onCancel={() => setPending(null)}
-          onConfirm={() => {
-            showToast(dict.confirm.done(pending.provider, dict.clients[pending.client]));
-            setPending(null);
-          }}
-        />
-      )}
-      {toast && (
-        <div className="toast" role="status">
-          <Check size={13} weight="bold" />
-          {toast}
-        </div>
-      )}
+      </div>
       {hintLayer.layer}
     </section>
     </HintProvider>

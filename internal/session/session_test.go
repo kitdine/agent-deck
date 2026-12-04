@@ -1157,12 +1157,12 @@ func TestScanWithCoordinatorReducesBeforeBeginningPublicationTransaction(t *test
 	t.Cleanup(release)
 
 	transactionStarted := make(chan struct{})
-	oldBegin := beginSessionTx
-	beginSessionTx = func(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	oldBegin := beginSessionPublication
+	beginSessionPublication = func(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
 		close(transactionStarted)
 		return oldBegin(ctx, db)
 	}
-	t.Cleanup(func() { beginSessionTx = oldBegin })
+	t.Cleanup(func() { beginSessionPublication = oldBegin })
 
 	type outcome struct {
 		result ScanResult
@@ -1229,16 +1229,16 @@ func TestScanWithCoordinatorRejectsRewriteGrowthAtPublication(t *testing.T) {
 	}
 	coordinator.Start(ctx)
 
-	originalBegin := beginSessionTx
-	beginSessionTx = func(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	originalBegin := beginSessionPublication
+	beginSessionPublication = func(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
 		rewritten := bytes.Replace(initial, []byte("before"), []byte("mutate"), 1)
 		rewritten = append(rewritten, []byte("{\"type\":\"visible_user_prompt\",\"payload\":{\"text\":\"late\"}}\n")...)
 		if writeErr := os.WriteFile(path, rewritten, 0o600); writeErr != nil {
-			return nil, writeErr
+			return nil, nil, writeErr
 		}
 		return originalBegin(ctx, db)
 	}
-	t.Cleanup(func() { beginSessionTx = originalBegin })
+	t.Cleanup(func() { beginSessionPublication = originalBegin })
 
 	_, err = ScanWithOptions(ctx, database.DB, home, ScanOptions{PreparedSources: sources, Coordinator: coordinator})
 	if !errors.Is(err, ingest.ErrSourceChanged) {
@@ -1470,5 +1470,212 @@ func TestDocumentsPageUsesDeterministicStoragePagination(t *testing.T) {
 	}
 	if len(documents) != 1 || documents[0].Text != "second" || documents[0].EventAt != "2026-08-01T00:00:02Z" {
 		t.Fatalf("documents = %#v", documents)
+	}
+}
+
+func TestScanWithCoordinatorLeavesAppendAfterSealedSkipToNextRound(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	dir := filepath.Join(home, ".codex", "sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	quiet := filepath.Join(dir, "quiet.jsonl")
+	active := filepath.Join(dir, "active.jsonl")
+	line := func(text string) string {
+		return "{\"type\":\"visible_user_prompt\",\"payload\":{\"text\":\"" + text + "\"}}\n"
+	}
+	write := func(path, id, text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("{\"type\":\"session_meta\",\"payload\":{\"session_id\":\""+id+"\"}}\n"+line(text)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendLine := func(path, text string) {
+		t.Helper()
+		file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = file.WriteString(line(text)); err != nil {
+			t.Fatal(err)
+		}
+		if err = file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	found := func(db *sql.DB, query string) bool {
+		t.Helper()
+		docs, err := Search(ctx, db, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(docs) > 0
+	}
+	write(quiet, "quiet", "quietinitial")
+	write(active, "active", "activeinitial")
+	database, err := store.OpenSessions(ctx, filepath.Join(root, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err = Scan(ctx, database.DB, home); err != nil {
+		t.Fatal(err)
+	}
+	quietInfo, err := os.Stat(quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1 observes quiet unchanged and active appended, then quiet grows
+	// after both plans are sealed.
+	appendLine(active, "activeappended")
+	sources, err := ingest.Discover(home)
+	if err != nil || len(sources) != 2 {
+		t.Fatalf("discover sources=%#v err=%v", sources, err)
+	}
+	coordinator := ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true})
+	t.Cleanup(coordinator.Close)
+	if err = PlanForCoordinator(ctx, database.DB, home, sources, coordinator); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range sources {
+		coordinator.Skip(src.Path, ingest.ConsumerUsage)
+	}
+	if err = coordinator.Seal(ingest.ConsumerUsage); err != nil {
+		t.Fatal(err)
+	}
+	if skipped, skipErr := coordinator.SkippedSource(quiet, ingest.ConsumerSession); !skipped || skipErr != nil {
+		t.Fatalf("quiet sealed skip=%t err=%v", skipped, skipErr)
+	}
+	appendLine(quiet, "quietappended")
+	coordinator.Start(ctx)
+	if _, err = ScanWithOptions(ctx, database.DB, home, ScanOptions{PreparedSources: sources, Coordinator: coordinator}); err != nil {
+		t.Fatalf("round with post-seal append: %v", err)
+	}
+	if !found(database.DB, "activeappended") {
+		t.Fatal("active append was not committed by its own round")
+	}
+	if found(database.DB, "quietappended") {
+		t.Fatal("bytes appended after the observation boundary were committed early")
+	}
+	var cursor int64
+	if err = database.DB.QueryRowContext(ctx, "SELECT cursor FROM session_sources WHERE source_path=?", quiet).Scan(&cursor); err != nil || cursor != quietInfo.Size() {
+		t.Fatalf("quiet cursor=%d want=%d err=%v", cursor, quietInfo.Size(), err)
+	}
+
+	// The next round reads only the appended record.
+	if _, err = Scan(ctx, database.DB, home); err != nil {
+		t.Fatal(err)
+	}
+	if !found(database.DB, "quietappended") || !found(database.DB, "quietinitial") {
+		t.Fatal("next round did not add the appended record to the committed source")
+	}
+	if err = database.DB.QueryRowContext(ctx, "SELECT cursor FROM session_sources WHERE source_path=?", quiet).Scan(&cursor); err != nil || cursor <= quietInfo.Size() {
+		t.Fatalf("next round quiet cursor=%d err=%v", cursor, err)
+	}
+}
+
+func TestScanWithCoordinatorFailsSealedSkipWhoseAcceptedBytesChanged(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	dir := filepath.Join(home, ".codex", "sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	quiet := filepath.Join(dir, "quiet.jsonl")
+	active := filepath.Join(dir, "active.jsonl")
+	line := func(text string) string {
+		return "{\"type\":\"visible_user_prompt\",\"payload\":{\"text\":\"" + text + "\"}}\n"
+	}
+	// Past the 4096-byte anchor, so only a whole-range proof sees the edit.
+	var body strings.Builder
+	body.WriteString("{\"type\":\"session_meta\",\"payload\":{\"session_id\":\"quiet\"}}\n")
+	for i := 0; i < 80; i++ {
+		body.WriteString(line(fmt.Sprintf("quietfiller%03d", i)))
+	}
+	body.WriteString(line("quietoriginal"))
+	if err := os.WriteFile(quiet, []byte(body.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	editAt := int64(strings.LastIndex(body.String(), "quietoriginal"))
+	if editAt <= 4096 {
+		t.Fatalf("edit offset %d inside anchor", editAt)
+	}
+	if err := os.WriteFile(active, []byte("{\"type\":\"session_meta\",\"payload\":{\"session_id\":\"active\"}}\n"+line("activeinitial")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	database, err := store.OpenSessions(ctx, filepath.Join(root, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err = Scan(ctx, database.DB, home); err != nil {
+		t.Fatal(err)
+	}
+	before, found, err := loadSource(ctx, database.DB, quiet)
+	if err != nil || !found {
+		t.Fatalf("quiet checkpoint found=%t err=%v", found, err)
+	}
+
+	file, err := os.OpenFile(active, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = file.WriteString(line("activeappended")); err != nil {
+		t.Fatal(err)
+	}
+	file.Close()
+	sources, err := ingest.Discover(home)
+	if err != nil || len(sources) != 2 {
+		t.Fatalf("discover sources=%#v err=%v", sources, err)
+	}
+	coordinator := ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true})
+	t.Cleanup(coordinator.Close)
+	if err = PlanForCoordinator(ctx, database.DB, home, sources, coordinator); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range sources {
+		coordinator.Skip(src.Path, ingest.ConsumerUsage)
+	}
+	if err = coordinator.Seal(ingest.ConsumerUsage); err != nil {
+		t.Fatal(err)
+	}
+	if skipped, skipErr := coordinator.SkippedSource(quiet, ingest.ConsumerSession); !skipped || skipErr != nil {
+		t.Fatalf("quiet sealed skip=%t err=%v", skipped, skipErr)
+	}
+	// Same inode: an accepted byte changes past the anchor, then a record is
+	// appended, so range and anchor checks alone still pass.
+	file, err = os.OpenFile(quiet, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = file.WriteAt([]byte("quietrewrites"), editAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = file.WriteAt([]byte(line("quietappended")), int64(body.Len())); err != nil {
+		t.Fatal(err)
+	}
+	file.Close()
+	coordinator.Start(ctx)
+	_, err = ScanWithOptions(ctx, database.DB, home, ScanOptions{PreparedSources: sources, Coordinator: coordinator})
+	if !ingest.IsSourceReadError(err) || !errors.Is(err, ingest.ErrSourceChanged) {
+		t.Fatalf("scan err=%v, want a local source failure for quiet", err)
+	}
+	if failures := ingest.SourceFailures(err); len(failures) != 1 || failures[0].Path != quiet {
+		t.Fatalf("source failures=%#v", failures)
+	}
+	after, found, err := loadSource(ctx, database.DB, quiet)
+	if err != nil || !found || !sameSourceState(before, after) {
+		t.Fatalf("quiet checkpoint changed: before=%#v after=%#v err=%v", before, after, err)
+	}
+	docs, err := Search(ctx, database.DB, "activeappended")
+	if err != nil || len(docs) == 0 {
+		t.Fatalf("other source did not progress: docs=%d err=%v", len(docs), err)
+	}
+	if docs, err = Search(ctx, database.DB, "quietrewrites"); err != nil || len(docs) != 0 {
+		t.Fatalf("unproven bytes indexed: docs=%d err=%v", len(docs), err)
 	}
 }

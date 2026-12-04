@@ -1411,16 +1411,6 @@ button.hint-icon {
   justify-self: stretch;
 }
 
-.provider-menu .menu-note {
-  margin: 0;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
-  color: var(--dim);
-  line-height: 1.45;
-}
-
 .list-row b {
   font-weight: 560;
   white-space: nowrap;
@@ -1642,7 +1632,7 @@ button.hint-icon {
 
 /* ------------------------------------------------------------ 提示条 / 底栏 */
 
-.popover > footer {
+.provider-usage > footer {
   position: relative;
   flex: 0 0 auto;
   border-top: 1px solid var(--line-soft);
@@ -1689,114 +1679,28 @@ button.hint-icon {
   display: flex;
 }
 
-.provider-entry {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) 16px;
+.provider-usage { display: contents; }
+.provider-usage[hidden] { display: none; }
+
+.provider-summary {
+  display: flex;
+  flex: 1 1 auto;
   gap: 8px;
   align-items: center;
-  width: 100%;
+  min-width: 0;
   min-height: 38px;
   padding: 0 12px;
-  border: 0;
-  background: transparent;
-  text-align: left;
 }
 
-.provider-entry:hover {
-  background: var(--surface-2);
-}
-
-/* MB-Q-F2：英文标签占掉约 55pt，而它标注的服务商列表才是读者要看的那半边——
-   量具报 short by 2px。窄边界下去掉标签列，标签退到按钮的 accessible name 里，
-   与 tab 栏和每模型窗口标签同一条规则。 */
-.popover.narrow .provider-entry {
-  grid-template-columns: minmax(0, 1fr) 16px;
-}
-
-.popover.narrow .provider-entry > span {
-  display: none;
-}
-
-.provider-entry > span {
-  color: var(--dim);
-  font-size: 11px;
-}
-
-.provider-entry > strong {
+.popover.narrow .provider-summary > span { display: none; }
+.provider-summary > span { color: var(--dim); font-size: 11px; }
+.provider-summary > strong {
   min-width: 0;
   font-size: 11px;
   font-weight: 560;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.provider-entry svg {
-  color: var(--dim);
-}
-
-.provider-menu {
-  position: absolute;
-  z-index: 12;
-  bottom: 42px;
-  left: 10px;
-  width: 250px;
-  padding: 6px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
-  box-shadow: var(--shadow);
-}
-
-.provider-menu small {
-  display: block;
-  padding: 6px 8px 3px;
-  color: var(--dim);
-  font-size: 10px;
-  font-weight: 600;
-}
-
-.provider-menu button {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  min-height: 36px;
-  padding: 5px 8px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  text-align: left;
-}
-
-.provider-menu button:hover:not(:disabled) {
-  background: var(--surface-2);
-}
-
-.provider-menu button:disabled {
-  cursor: default;
-  opacity: 0.45;
-}
-
-.provider-menu button span {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.provider-menu b {
-  font-size: 12px;
-  font-weight: 560;
-}
-
-.provider-menu em {
-  color: var(--dim);
-  font-size: 10px;
-  font-style: normal;
-}
-
-.provider-menu svg {
-  color: var(--accent);
 }
 
 .unavailable {
@@ -1812,84 +1716,6 @@ button.hint-icon {
 .unavailable p {
   margin: 0;
   font-size: 12px;
-}
-
-.dialog-backdrop {
-  position: absolute;
-  inset: 0;
-  z-index: 20;
-  display: grid;
-  place-items: center;
-  padding: 24px;
-  background: rgba(6, 9, 13, 0.5);
-  backdrop-filter: blur(3px);
-}
-
-.dialog {
-  width: 300px;
-  padding: 20px;
-  border: 1px solid var(--line);
-  border-radius: 13px;
-  background: var(--surface);
-  box-shadow: var(--shadow);
-  text-align: center;
-}
-
-.dialog > svg {
-  color: var(--accent);
-}
-
-.dialog h2 {
-  margin: 10px 0 0;
-  font-size: 15px;
-  font-weight: 620;
-}
-
-.dialog p {
-  margin: 8px 0 16px;
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 1.5;
-}
-
-.dialog > div {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
-.dialog button {
-  min-height: 32px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface-2);
-  font-size: 12px;
-  font-weight: 560;
-}
-
-.dialog button.primary {
-  border-color: var(--accent-strong);
-  background: var(--accent-strong);
-  color: #fff;
-}
-
-.toast {
-  position: absolute;
-  z-index: 18;
-  bottom: 62px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 330px;
-  padding: 7px 11px;
-  border-radius: 8px;
-  background: rgba(12, 16, 22, 0.94);
-  color: #fff;
-  font-size: 11px;
-  white-space: nowrap;
-  box-shadow: var(--shadow);
 }
 
 /* ------------------------------------------------------------- widget 展板 */
@@ -2759,11 +2585,6 @@ button.notice:hover {
   color: var(--dim);
   font-size: 11px;
   line-height: 1.45;
-}
-
-/* 菜单是往上弹的，箭头就该朝上；展开后翻转 */
-.provider-entry .flip {
-  transform: rotate(180deg);
 }
 
 /* ------------------------------------------------------------------ 设置窗口 */

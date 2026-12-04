@@ -57,8 +57,8 @@ func TestUnchangedSourcesRequireCompleteCurrentCheckpoints(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Pure growth after discovery does not invalidate the already committed
-	// captured range; a fresh inventory will schedule the suffix next time.
+	// Pure growth after discovery is not a failure, but the bounded anchor
+	// cannot vouch for the captured range, so the fast path steps aside.
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -69,8 +69,8 @@ func TestUnchangedSourcesRequireCompleteCurrentCheckpoints(t *testing.T) {
 	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := unchangedSources(ctx, db.DB, paths); err != nil || !ok {
-		t.Fatalf("captured range rejected append growth: %v, %v", ok, err)
+	if ok, err := unchangedSources(ctx, db.DB, paths); err != nil || ok {
+		t.Fatalf("growth after discovery kept the fast path: %v, %v", ok, err)
 	}
 	refreshed, err := sessionSources(home, nil)
 	if err != nil {
@@ -260,5 +260,123 @@ func TestUnchangedSourcesIgnoreProjectedTelemetrySessions(t *testing.T) {
 	}
 	if ok, err := unchangedSources(ctx, db.DB, nil); err != nil || ok {
 		t.Fatalf("a removed file source must still fail the full set: unchanged=%v, %v", ok, err)
+	}
+}
+
+func TestUnchangedFastPathKeepsStableSourcesAndDefersGrowthToNormalScan(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	dir := filepath.Join(home, ".codex", "sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "s.jsonl")
+	line := func(text string) string {
+		return `{"type":"visible_user_prompt","payload":{"text":"` + text + `"}}` + "\n"
+	}
+	// Longer than the 4096-byte anchor, as ordinary sessions are.
+	var body strings.Builder
+	body.WriteString(`{"type":"session_meta","payload":{"session_id":"s"}}` + "\n")
+	for i := 0; i < 80; i++ {
+		body.WriteString(line("stablefiller" + strings.Repeat("x", i%7)))
+	}
+	body.WriteString(line("stableoriginal"))
+	if err := os.WriteFile(path, []byte(body.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.OpenSessions(ctx, filepath.Join(root, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = Scan(ctx, db.DB, home); err != nil {
+		t.Fatal(err)
+	}
+	found := func(query string) bool {
+		t.Helper()
+		docs, searchErr := Search(ctx, db.DB, query)
+		if searchErr != nil {
+			t.Fatal(searchErr)
+		}
+		return len(docs) > 0
+	}
+	cursor := func() int64 {
+		t.Helper()
+		var value int64
+		if scanErr := db.DB.QueryRowContext(ctx, "SELECT cursor FROM session_sources WHERE source_path=?", path).Scan(&value); scanErr != nil {
+			t.Fatal(scanErr)
+		}
+		return value
+	}
+	captured, err := ingest.Discover(home)
+	if err != nil || len(captured) != 1 || !captured[0].Stable || captured[0].Size <= 4096 {
+		t.Skipf("stable file generation unavailable: sources=%#v err=%v", captured, err)
+	}
+	paths, err := sessionSources(home, captured)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A stable source keeps the metadata-only fast path in every caller shape.
+	for _, fullSet := range []bool{true, false} {
+		if ok, checkErr := unchangedSourceSet(ctx, db.DB, paths, fullSet); checkErr != nil || !ok {
+			t.Fatalf("stable fullSet=%t unchanged=%t err=%v", fullSet, ok, checkErr)
+		}
+	}
+	if ok, checkErr := PreparedSourcesUnchanged(ctx, db.DB, home, captured); checkErr != nil || !ok {
+		t.Fatalf("stable prepared unchanged=%t err=%v", ok, checkErr)
+	}
+	if result, scanErr := ScanWithOptions(ctx, db.DB, home, ScanOptions{PreparedSources: captured}); scanErr != nil || result.Skipped != 1 {
+		t.Fatalf("stable round result=%+v err=%v", result, scanErr)
+	}
+
+	// An ordinary append after capture leaves only the bounded anchor as
+	// evidence for the captured range, so no caller may take the fast path.
+	committed := cursor()
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = file.WriteString(line("grownappended")); err != nil {
+		t.Fatal(err)
+	}
+	if err = file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, fullSet := range []bool{true, false} {
+		if ok, checkErr := unchangedSourceSet(ctx, db.DB, paths, fullSet); checkErr != nil || ok {
+			t.Fatalf("grown fullSet=%t unchanged=%t err=%v", fullSet, ok, checkErr)
+		}
+	}
+	if ok, checkErr := PreparedSourcesUnchanged(ctx, db.DB, home, captured); checkErr != nil || ok {
+		t.Fatalf("grown prepared unchanged=%t err=%v", ok, checkErr)
+	}
+	// Declining the fast path writes nothing: committed rows and checkpoint stay.
+	if cursor() != committed || !found("stableoriginal") || found("grownappended") {
+		t.Fatalf("fast-path check changed committed state: cursor=%d want=%d", cursor(), committed)
+	}
+
+	// The normal scan of the captured round and the next fresh round read the
+	// appended record, after which the stable fast path returns.
+	if _, err = ScanWithOptions(ctx, db.DB, home, ScanOptions{PreparedSources: captured}); err != nil {
+		t.Fatalf("captured round after growth: %v", err)
+	}
+	if _, err = Scan(ctx, db.DB, home); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !found("stableoriginal") || !found("grownappended") || cursor() != info.Size() {
+		t.Fatalf("appended input not recovered: cursor=%d size=%d", cursor(), info.Size())
+	}
+	fresh, err := ingest.Discover(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, checkErr := PreparedSourcesUnchanged(ctx, db.DB, home, fresh); checkErr != nil || !ok {
+		t.Fatalf("fresh stable inventory unchanged=%t err=%v", ok, checkErr)
 	}
 }

@@ -23,6 +23,10 @@ const copy = (kind) => ({ act: [["clipboard"], ["click", ".asc-row", 0], ["click
 const flat = (cases) => cases.flat();
 
 const page = (id, title, tab, groups) => ({ id, title, groups: groups.map(([name, cases]) => ({ title: name, cases: flat(cases).map((item) => ({ ...item, q: { ...(tab ? { tab } : {}), ...item.q } })) })) });
+const pickerEntry = ["click", "[data-provider-switch-entry]"];
+const pickerSearch = ".psp-search input";
+const pickRelay = [pickerEntry, ["input", pickerSearch, "relay primary"], ["click", '[data-picker-row="option"]']];
+const confirmRelay = [...pickRelay, ["click", "[data-picker-confirmation] .psp-primary"]];
 
 export const MENUBAR_PAGES = [
   page("header", "顶栏", "usage", [
@@ -39,6 +43,40 @@ export const MENUBAR_PAGES = [
     ]],
     ["悬停", [one("header-hover-money", "悬停 ⓘ", { hint: "money" }, { frame: "menubar" })]],
     ["外观", [looks("header").map((item) => ({ ...item, frame: "menubar" }))]],
+  ]),
+  page("provider-switch", "Provider 切换", "usage", [
+    ["目录与确认", [
+      one("provider-switch-catalog", "目录与当前路由", {}, { act: [pickerEntry] }),
+      one("provider-switch-claude-targets", "Claude 的多个目标", {}, { act: [
+        pickerEntry, ["click", '[data-picker-client][aria-selected="false"]'], ["click", '[data-picker-row="disclosure"]'],
+      ] }),
+      one("provider-switch-all", "全部与不可用原因", {}, { act: [
+        pickerEntry, ["input", pickerSearch, "relay"], ["click", '[data-picker-filter="all"]'], ["click", '[data-picker-row="disclosure"]'],
+      ] }),
+      one("provider-switch-keys", "搜索 Down 后的焦点", {}, { act: [
+        pickerEntry, ["input", pickerSearch, "relay primary"], ["key", "ArrowDown"], ["expect", '[data-picker-row="option"]:focus'],
+      ] }),
+      one("provider-switch-no-match", "无匹配", {}, { act: [pickerEntry, ["input", pickerSearch, "missing-name"]] }),
+      one("provider-switch-no-routes", "无当前路由", { providerSwitch: "no-routes" }, { act: [pickerEntry] }),
+      one("provider-switch-no-candidates", "无候选", { providerSwitch: "no-candidates" }, { act: [pickerEntry] }),
+      one("provider-switch-only-unavailable", "只有不可用项", { providerSwitch: "only-unavailable" }, { act: [pickerEntry] }),
+      one("provider-switch-schema", "数据库版本过新", { state: "schema" }, { act: [pickerEntry] }),
+      one("provider-switch-no-snapshot", "尚无可用快照", { state: "unavailable" }),
+      ["280", "420"].flatMap((width) => ["light", "dark"].flatMap((theme) => ["zh", "en"].map((lang) =>
+        one(`provider-switch-confirm-${width}-${theme}-${lang}`, `长目标确认 · ${width} · ${theme} · ${lang}`, { width, theme, lang }, { act: [
+          pickerEntry, ["input", pickerSearch, "sharedworkspace"], ["click", '[data-picker-row="option"]'],
+        ] })))),
+    ]],
+    ["操作与读回", [
+      ["progress", "pending-readback", "failed", "indeterminate", "indeterminate-read"].map((scenario) =>
+        one(`provider-switch-${scenario}`, scenario, { providerSwitch: scenario })),
+      one("provider-switch-accepted", "接纳新当前路由", {}, { act: [
+        ...confirmRelay, ["expect", '[data-picker-current] b[title="relay-hk"]'],
+      ] }),
+      one("provider-switch-readback-failed", "读回失败，保留旧路由", { providerSwitch: "read-fails" }, { act: [
+        ...confirmRelay, ["expect", ".psp-notice"],
+      ] }),
+    ]],
   ]),
   page("notice", "提示条", "quota", [
     ["无需横条", [
@@ -250,6 +288,16 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function step([kind, selector, index = 0]) {
   const node = () => document.querySelectorAll(selector)[index];
   if (kind === "click") node().click();
+  else if (kind === "input") {
+    const field = document.querySelector(selector);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, index);
+    field.dispatchEvent(new InputEvent("input", { bubbles: true, data: index }));
+  } else if (kind === "key") {
+    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: selector, bubbles: true, cancelable: true }));
+  } else if (kind === "expect") {
+    for (let tries = 0; tries < 60 && !node(); tries += 1) await wait(50);
+    if (!node()) throw new Error(`missing ${selector}`);
+  }
   else if (kind === "focus") {
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab" }));
     node().focus({ focusVisible: true });

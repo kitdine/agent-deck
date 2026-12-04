@@ -1443,10 +1443,12 @@ Homebrew 的文件替换不受 AgentDeck 所有权锁约束，所以不保证替
 不区别同路径新旧二进制世代。PlugInKit 的退出 0 伴诊断或输出格式变化仍有歧义风险；
 条件注销不是所有真实 Widget 注册状态均已验证的保证。
 
-从已发布旧 Cask 首次升级时，Homebrew 仍执行安装记录中的旧卸载定义，新模板不会
-追溯修改它。若有可信且可正常启动的已发布 Release App，可由操作员按其既有正常
-启动注册路径启动、退出后重试原升级命令；**这对受影响旧包及真实环境的效果尚未验证，
-不承诺可解决**。仍失败则沿既有缺陷报告，等待经验证的处置。
+从已发布旧 Cask 首次升级时，Homebrew 执行安装记录中的旧卸载定义。如果
+`brew upgrade --cask agentdeck-app` 在 `remove: no plugin at …` 处失败，保留旧 App
+及安装记录。对仍能启动的 `v0.6.5` 正式版，正常打开旧 App，等待其嵌入的 Widget
+完成登记，退出 App，再重试原升级命令。可用只读查询
+`/usr/bin/pluginkit -m -A -D -vv -i com.kitdine.agentdeck.widget` 确认结果包含
+该旧 App 内 Widget 的确切路径。若启动或登记失败，保留原安装并提交缺陷报告。
 更新 tap、新模板、brew reinstall 或 --force 都不保证绕过此问题；
 不要自动编辑 Caskroom、手工删 App/回执或追加系统注册命令。
 

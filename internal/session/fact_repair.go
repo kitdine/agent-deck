@@ -525,7 +525,7 @@ func (s *repairSource) finish() {
 // sources' coverage is unchanged.
 func ApplyFactRepairs(ctx context.Context, db *sql.DB, repairs *FactRepairs) error {
 	for start := 0; start < len(repairs.sources); start += writeTxRows {
-		tx, err := beginSessionTx(ctx, db)
+		tx, release, err := beginSessionPublicationTx(ctx, db)
 		if err != nil {
 			return err
 		}
@@ -535,6 +535,9 @@ func ApplyFactRepairs(ctx context.Context, db *sql.DB, repairs *FactRepairs) err
 		}
 		if err != nil {
 			_ = tx.Rollback()
+		}
+		release()
+		if err != nil {
 			return err
 		}
 	}

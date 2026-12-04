@@ -16,7 +16,7 @@ subject: tasks.md
 
 - **Reviewer**：Antigravity Gemini 4 Neon，`thought_level` high，冷上下文只读，请求号 `v080-claude-local-quota-tasks-review-e11-a1`；与三份界面文档的最终复核同批评审，各自给出结论。作者为 Claude Code 主控，评审方为不同 harness。
 - **Reviewed state**：`tasks.md` blob `bdf7e740f6ff7ffffab347d537597b07e34e8040`；依据 `requirements.md` blob `a12bad27a978ca7dedec282bde565d11748e4f21`、`architecture.md` blob `b4247e3451ef38769731bca0831d0cc0699d946d` 与三份界面文档；代码基线 `main` `47973047c6d031f7b8803ebd76f6e3228e368333`。
-- **Method**：逐项核对架构 A1–A14、需求验收条目与 G1–G7 的覆盖；在基线上核对各任务列出的文件与符号；按 L0–L4 矩阵核对验收等级；核对文档集；运行 `bash scripts/check-topic-docs.sh claude-local-quota` 与 `python3 scripts/check-docs.py`，均通过。
+- **Method**：逐项核对架构 A1–A14、需求验收条目与 操作者门禁 的覆盖；在基线上核对各任务列出的文件与符号；按 L0–L4 矩阵核对验收等级；核对文档集；运行 `bash scripts/check-topic-docs.sh claude-local-quota` 与 `python3 scripts/check-docs.py`，均通过。
 
 #### 🔴 必须修复
 
@@ -33,7 +33,7 @@ subject: tasks.md
 
 #### 🟢 已满足的部分
 
-文档集与矩阵格式正确；A1–A14 与 G1–G7 均有归属（G2、G4 归任务 2，G3、G6 归任务 3，G1、G5、G7 归任务 4，A14 归专题收尾）；没有超出需求、架构与界面的范围；其余引用的文件与符号在基线上都存在。
+文档集与矩阵格式正确。A1–A14 与该轮审阅的操作者验收项目均有任务归属，A14 归专题收尾。任务范围符合需求、架构与界面约定，其余引用的文件与符号在基线上都存在。
 
 #### 📝 总结
 

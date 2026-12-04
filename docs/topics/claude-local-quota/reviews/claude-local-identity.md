@@ -36,9 +36,9 @@ subject: claude-local-identity
 - 隐私哨兵覆盖库文件字节、命令输出、日志、错误文本与解密后的可移植备份，且先断言库中确有脱敏身份。
 - 清单外的 `desktop.go` 与 `scheduler.go` 只是让生产路径读到本地文件的必要接线；`RefreshQuota` 只有测试调用，采样路径归任务 6，未接线正确。
 
-#### 门禁
+#### 配置目录
 
-G2 未执行，`CLAUDE_CONFIG_DIR` 分支保持关闭；G4 未执行，保留 `auth status` 兜底。两项由操作者执行。评审方另记设计层风险：只在 shell 中设置 `CLAUDE_CONFIG_DIR` 时，由图形界面启动的 helper 读不到该变量，可能读取过期的 `~/.claude.json`，归 G2、G3 跟踪。
+评审方另记设计层风险。只在 shell 中设置 `CLAUDE_CONFIG_DIR` 时，由图形界面启动的 helper 读不到该变量，可能读取过期的 `~/.claude.json`。
 
 #### 📝 总结
 

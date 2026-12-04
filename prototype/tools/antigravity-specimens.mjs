@@ -134,7 +134,9 @@ function browserChecks(item, vendorKeys, sessionID) {
     });
     verify([...popover.querySelectorAll('[role="tab"][data-tab]')].map((tab) => tab.dataset.tab).join(",") ===
       "quota,usage,breakdown,attribution,sessions", "missing or reordered tab");
-    verify(!popover.querySelector(".provider-entry").textContent.includes("Antigravity"), "provider switch claims Antigravity");
+    const providerSummary = popover.querySelector("[data-provider-summary]");
+    verify(providerSummary, "missing Provider summary");
+    verify(!providerSummary.textContent.includes("Antigravity"), "Provider summary includes Antigravity");
     const refresh = popover.querySelector(".refresh");
     verify(refresh.getAttribute("aria-label") === (zh ? "手动刷新" : "Manual Refresh") && refresh.title.includes("⌘R"), "wrong refresh name or help");
     if (item.query.tab === "quota") {

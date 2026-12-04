@@ -9,6 +9,8 @@ import (
 	"strings"
 )
 
+var nativeCLIHomeBin = filepath.Join(".local", "bin")
+
 // claudeHomeInstallDirs lists the fixed, home-relative directories where
 // Claude Code's own installers place the `claude` executable. App-launched
 // helpers get a fixed PATH without these (they are not Homebrew or system
@@ -16,7 +18,7 @@ import (
 // an interactive shell. The list is closed: no shell profile is read, no
 // environment variable names a directory, and nothing is stored.
 var claudeHomeInstallDirs = []string{
-	filepath.Join(".local", "bin"),    // native installer
+	nativeCLIHomeBin,                  // native installer
 	filepath.Join(".claude", "local"), // legacy local installer
 }
 
@@ -35,7 +37,7 @@ var claudeHomeInstallDirs = []string{
 //     one the lookup refused.
 //
 // A home candidate is accepted only if every component the kernel would
-// traverse to reach it is trusted (see resolveTrustedClaudeCandidate), and the
+// traverse to reach it is trusted (see resolveTrustedExecutableCandidate), and the
 // symlink-free path that verification reached is what gets executed. The
 // original lookup error is returned when nothing qualifies.
 func resolveClaudeExecutable(name string) (string, error) {
@@ -49,19 +51,26 @@ func resolveClaudeExecutable(name string) (string, error) {
 	if !errors.Is(lookErr, exec.ErrNotFound) {
 		return "", lookErr
 	}
-	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
-		for _, dir := range claudeHomeInstallDirs {
-			// Concatenated, not filepath.Join'd: Join would lexically clean
-			// a ".." in $HOME that the kernel resolves after following a
-			// symlink, which is exactly what "$HOME/.local/bin/claude" means
-			// to a shell. The walk below applies the kernel's order.
-			candidate := home + string(filepath.Separator) + dir + string(filepath.Separator) + name
-			if real, ok := resolveTrustedClaudeCandidate(candidate); ok {
-				return real, nil
-			}
-		}
+	if real, ok := resolveHomeExecutable(name, claudeHomeInstallDirs...); ok {
+		return real, nil
 	}
 	return "", lookErr
+}
+
+func resolveHomeExecutable(name string, installDirs ...string) (string, bool) {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return "", false
+	}
+	sep := string(filepath.Separator)
+	for _, dir := range installDirs {
+		// Keep any ".." in HOME for the trust walk to resolve in kernel order.
+		candidate := home + sep + dir + sep + name
+		if real, ok := resolveTrustedExecutableCandidate(candidate); ok {
+			return real, true
+		}
+	}
+	return "", false
 }
 
 // maxClaudeSymlinkHops bounds the total number of symlinks the walk follows
@@ -69,7 +78,7 @@ func resolveClaudeExecutable(name string) (string, error) {
 // as well as the native installer's link to its versioned binary.
 const maxClaudeSymlinkHops = 8
 
-// resolveTrustedClaudeCandidate resolves candidate component by component in
+// resolveTrustedExecutableCandidate resolves candidate component by component in
 // the order the kernel does, verifying each step before taking it, and
 // returns the resulting symlink-free path when every step is trusted.
 //
@@ -89,12 +98,12 @@ const maxClaudeSymlinkHops = 8
 //
 // Mode bits are not the whole story where ACLs exist, so "/" and every object
 // the walk looks up — each directory, each symlink itself, and the final
-// file — must also pass claudeACLGrantsNoMutation. Every directory the walk
+// file — must also pass executableACLGrantsNoMutation. Every directory the walk
 // stands in was one of those objects (or "/"), so no traversed object escapes
 // the check. This also keeps an ACL from undoing the sticky exception, since a
 // delete grant on the entry or a delete_child grant on the sticky directory
 // would authorize removal regardless of the sticky bit.
-func resolveTrustedClaudeCandidate(candidate string) (string, bool) {
+func resolveTrustedExecutableCandidate(candidate string) (string, bool) {
 	return resolveTrustedExecutablePath(candidate, false, nil)
 }
 
@@ -110,7 +119,7 @@ func walkTrustedExecutablePath(candidate string, directory bool, allowed func(st
 		return "", errUntrustedExecutablePath
 	}
 	sep := string(filepath.Separator)
-	if !claudeACLGrantsNoMutation(sep) {
+	if !executableACLGrantsNoMutation(sep) {
 		return "", errUntrustedExecutablePath
 	}
 	current := sep
@@ -134,7 +143,7 @@ func walkTrustedExecutablePath(candidate string, directory bool, allowed func(st
 		if err != nil {
 			return "", err
 		}
-		if !claudeACLGrantsNoMutation(next) {
+		if !executableACLGrantsNoMutation(next) {
 			return "", errUntrustedExecutablePath
 		}
 		if info.Mode()&os.ModeSymlink != 0 {

@@ -1,0 +1,209 @@
+{
+  "version": "codex-cli 0.172.0",
+  "generated_utc": "2026-12-03T07:30Z",
+  "command": "codex app-server generate-json-schema --experimental --out <isolated-output>",
+  "source_sha256": {
+    "GetAccountParams": "30b545275f60975b55bd6fbaafd70f15505801d14168ee82d3931b6e93c78aab",
+    "GetAccountResponse": "e0a85601cb9fc0ca0b4f0206a3c684d2460965617e4d5ab421281d7cd57a5d51",
+    "GetAccountRateLimitsResponse": "9c0def7f8ab2396122af939dffbf01b34b8d66082fe4129dd20917bfd4313fdc"
+  },
+  "GetAccountParams": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "properties": {
+      "refreshToken": {
+        "description": "When `true`, requests a proactive token refresh before returning.\n\nIn managed auth mode this triggers the normal refresh-token flow. In external auth mode this flag is ignored. Clients should refresh tokens themselves and call `account/login/start` with `chatgptAuthTokens`.",
+        "type": "boolean"
+      }
+    },
+    "title": "GetAccountParams",
+    "type": "object"
+  },
+  "GetAccountResponse": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "properties": {
+      "account": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/Account"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "requiresOpenaiAuth": {
+        "type": "boolean"
+      },
+      "userId": {
+        "default": null,
+        "description": "ChatGPT user ID belonging to this account response, when available.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "workspaceRouting": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/WorkspaceRouting"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "requiresOpenaiAuth"
+    ],
+    "title": "GetAccountResponse",
+    "type": "object"
+  },
+  "Account": {
+    "oneOf": [
+      {
+        "properties": {
+          "type": {
+            "enum": [
+              "apiKey"
+            ],
+            "title": "ApiKeyAccountType",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "title": "ApiKeyAccount",
+        "type": "object"
+      },
+      {
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "planType": {
+            "$ref": "#/definitions/PlanType"
+          },
+          "type": {
+            "enum": [
+              "chatgpt"
+            ],
+            "title": "ChatgptAccountType",
+            "type": "string"
+          },
+          "workspaceName": {
+            "description": "Display name of the selected ChatGPT workspace, when available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "email",
+          "planType",
+          "type"
+        ],
+        "title": "ChatgptAccount",
+        "type": "object"
+      },
+      {
+        "properties": {
+          "type": {
+            "enum": [
+              "amazonBedrock"
+            ],
+            "title": "AmazonBedrockAccountType",
+            "type": "string"
+          },
+          "usesCodexManagedCredentials": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "title": "AmazonBedrockAccount",
+        "type": "object"
+      },
+      {
+        "description": "Google Cloud Vertex AI with externally managed credentials.",
+        "properties": {
+          "type": {
+            "enum": [
+              "gcp"
+            ],
+            "title": "GcpAccountType",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "title": "GcpAccount",
+        "type": "object"
+      }
+    ]
+  },
+  "PlanType": {
+    "enum": [
+      "free",
+      "go",
+      "plus",
+      "pro",
+      "prolite",
+      "promax",
+      "team",
+      "self_serve_business_prolite",
+      "self_serve_business_usage_based",
+      "business",
+      "ent26",
+      "enterprise_cbp_automation",
+      "enterprise_cbp_usage_based",
+      "enterprise",
+      "edu",
+      "edu_plus",
+      "edu_pro",
+      "sci",
+      "sci_plus",
+      "unknown"
+    ],
+    "type": "string"
+  },
+  "WorkspaceRouting": {
+    "properties": {
+      "accountRoutingOverride": {
+        "$ref": "#/definitions/AccountRoutingOverride"
+      },
+      "backendOrigin": {
+        "type": "string"
+      },
+      "chatgptAccountId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "accountRoutingOverride",
+      "backendOrigin",
+      "chatgptAccountId"
+    ],
+    "type": "object"
+  },
+  "GetAccountRateLimitsResponse.accountId": {
+    "description": "Account associated with this usage snapshot, when supplied by the backend.",
+    "type": [
+      "string",
+      "null"
+    ]
+  },
+  "certified_common_key": {
+    "account/read": "workspaceRouting.chatgptAccountId",
+    "account/rateLimits/read": "accountId",
+    "basis": "Declared by the experimental schema only; the stable schema is byte-identical to 0.169.1 and lacks it. On a signed-in ChatGPT account both values were observed byte-equal on 2026-12-02; raw values are not recorded. When the field is absent the association stays unconfirmed."
+  }
+}

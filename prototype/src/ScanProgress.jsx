@@ -76,9 +76,9 @@ export function ScanStatus({ scan, lang, empty = false, quiet = false }) {
   </section>;
 }
 
-export function ScanEmptyPopover({ scan, lang, width }) {
+export function ScanEmptyPopover({ scan, lang, width, headerAction }) {
   return <section className="popover scan-empty" style={{ "--popover-w": width + "px" }} data-width={width} data-scan-snapshot="none" aria-label="AgentDeck">
-    <header><div className="brand"><img src="/agentdeck-ad.png" alt="" width={22} height={22} /><strong>AgentDeck</strong></div></header>
+    <header><div className="brand"><img src="/agentdeck-ad.png" alt="" width={22} height={22} /><strong>AgentDeck</strong></div>{headerAction}</header>
     <div className="scan-loading-body"><ScanStatus scan={scan} lang={lang} empty /></div>
   </section>;
 }

@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+* { box-sizing:border-box }
+body { margin:0;font:13px/1.42 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;color:var(--foreground) }
+button,input { font:inherit }
+button { cursor:pointer }
+button:focus-visible,input:focus-visible { outline:2px solid #4f93f8;outline-offset:2px }
+.study { display:grid;justify-items:center;gap:10px;padding-block:4px 12px }
+.controls { width:min(100%,420px);display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;font-size:12px;color:var(--muted-foreground,var(--foreground)) }
+.inspect { display:flex;align-items:center;gap:7px }
+.toggle { display:inline-flex;border:1px solid var(--border);padding:2px;border-radius:7px;gap:2px }
+.toggle button { color:var(--foreground);background:transparent;border:0;border-radius:5px;padding:3px 7px }
+.toggle button[aria-pressed=true] { background:var(--secondary);color:var(--secondary-foreground,var(--foreground)) }
+.deck { --surface:#141922;--screen:#0d1117;--raised:#1a202a;--selected:#212936;--border:#2b3543;--ink:#e9eef5;--subtle:#9ba7b6;--accent:#f67d37;--action:#c4520c;--info:#75aaff;--ok:#67cf99;--hover:#1d2632;color:var(--ink);width:min(100%,420px);border:1px solid var(--border);border-radius:15px;overflow:hidden;background:var(--screen);box-shadow:0 9px 28px #0003;font-size:13px }
+.deck[data-size=compact] { width:min(100%,280px) }
+.deck[data-theme=light] { --surface:#fff;--screen:#f7f9fc;--raised:#f2f5f9;--selected:#e8edf4;--border:#dce3ed;--ink:#10161f;--subtle:#596879;--accent:#a34a12;--action:#a8470a;--info:#2f67c4;--ok:#237843;--hover:#edf1f7 }
+.deck button { color:inherit;border:0 }
+.chrome { display:flex;gap:10px;justify-content:space-between;align-items:center;padding:10px 11px 10px 13px;border-bottom:1px solid var(--border) }
+.brand,.chrome-actions { display:flex;gap:8px;align-items:center;white-space:nowrap }
+.brand img { height:19px;width:19px;object-fit:contain }
+.brand strong { font-size:14px;letter-spacing:-.25px }
+.deck .provider-tool { display:flex;gap:6px;align-items:center;background:var(--raised);border:1px solid var(--border);border-radius:7px;padding:4px 9px;font-size:12px;font-weight:650 }
+.provider-tool[aria-expanded=true] .exchange { color:var(--accent) }
+.exchange { font-size:15px;line-height:1 }
+.chrome-meta { font-size:11px;color:var(--subtle) }
+.deck[data-size=compact] .chrome-meta { display:none }
+@media(max-width:410px){ .chrome-meta { display:none } }
+[hidden] { display:none !important }
+.content { padding:10px 12px 0 }
+.breadcrumb { display:flex;align-items:center;gap:9px;margin-bottom:8px }
+.deck .back { background:transparent;color:var(--info);padding:2px 1px;text-align:left;font-size:12px;white-space:nowrap }
+.breadcrumb .context { color:var(--subtle);font-size:12px }
+.client-tabs { display:flex;padding:3px;gap:3px;background:var(--raised);border-radius:8px }
+.client-tabs button { flex:1;padding:5px 3px;border-radius:6px;background:transparent;color:var(--subtle);font-weight:600 }
+.client-tabs button[aria-selected=true] { background:var(--surface);color:var(--ink);box-shadow:0 1px 3px #1017222b }
+.current { display:flex;align-items:center;gap:8px;padding:8px 1px;border-bottom:1px solid var(--border);margin-bottom:9px }
+.current .label { color:var(--subtle);font-size:11px;white-space:nowrap }
+.current .name { font-weight:650;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis }
+.mode { font-size:11px;color:var(--subtle);white-space:nowrap }
+.search { display:flex;align-items:center;gap:7px;border:1px solid var(--border);border-radius:7px;background:var(--surface);padding:0 8px;margin-bottom:6px }
+.search span { font-size:17px;color:var(--subtle);line-height:1 }
+.search input { border:0;background:transparent;padding:7px 0;outline:none;color:var(--ink);width:100%;min-width:0 }
+.search input::-webkit-search-cancel-button { display:none }
+.search:focus-within { border-color:var(--info) }
+.search input::placeholder { color:var(--subtle) }
+.deck .clear { background:transparent;color:var(--subtle);border-radius:5px;padding:0 4px;font-size:16px }
+.catalog-tools { display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px }
+.list-filters { display:flex;gap:3px;align-items:center }
+.deck .filter { background:transparent;color:var(--subtle);padding:3px 7px;border:1px solid transparent;font-size:11px;border-radius:6px;white-space:nowrap }
+.deck .filter[aria-pressed=true] { color:var(--ink);background:var(--raised);border-color:var(--border);font-weight:620 }
+.secondary-count { color:var(--subtle);font-size:11px;white-space:nowrap }
+.list { max-height:204px;min-height:99px;overflow:auto;overscroll-behavior:contain;border:1px solid var(--border);border-radius:8px;background:var(--surface);scrollbar-color:var(--subtle) transparent;scrollbar-width:thin }
+.deck[data-size=compact] .list { max-height:175px }
+.deck .option { display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;text-align:left;padding:6px 9px;min-height:33px;background:transparent;border-bottom:1px solid var(--border) }
+.option:last-child { border-bottom-color:transparent }
+.option:hover,.option[aria-expanded=true] { background:var(--hover) }
+.deck .option.selected { background:var(--selected);box-shadow:inset 2px 0 var(--accent) }
+.option .primary { flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:580 }
+.option .meta,.locked .meta { font-size:11px;color:var(--subtle);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:55% }
+.option .tick { color:var(--accent);font-size:11px;text-align:right;white-space:nowrap }
+.deck .option.subrow { padding-left:21px;min-height:30px }
+.unavailable-title { padding:5px 9px;color:var(--subtle);background:var(--raised);border-block:1px solid var(--border);font-size:11px }
+.locked { display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;color:var(--subtle);border-bottom:1px solid var(--border) }
+.locked strong { min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:530 }
+.empty { padding:15px 9px;color:var(--subtle);text-align:center;margin:0;font-size:12px }
+.selection { padding:8px 0 11px;margin-top:6px;border-top:1px solid var(--border) }
+.change { display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 7px }
+.change .value { font-weight:650;overflow-wrap:anywhere;min-width:0 }
+.change .label,.detail { font-size:11px;color:var(--subtle) }
+.change .arrow { color:var(--subtle) }
+.change .to { color:var(--accent) }
+.detail { overflow-wrap:anywhere;margin-top:1px }
+.actions { display:flex;justify-content:flex-end;gap:7px;margin-top:5px }
+.deck .cancel,.deck .commit { font-size:12px;font-weight:650;border-radius:6px;padding:5px 9px }
+.deck .cancel { background:var(--raised);border:1px solid var(--border) }
+.deck .commit { color:#fff;background:var(--action);border:1px solid transparent }
+.switch-info { padding:5px 0 8px;color:var(--ok);font-size:12px }
+.overview { padding:12px }
+.overview .segments { display:flex;gap:2px;background:var(--raised);border-radius:8px;padding:3px }
+.segments span { text-align:center;flex:1;border-radius:6px;padding:4px 2px;color:var(--subtle);white-space:nowrap }
+.segments span:first-child { background:var(--action);color:#fff }
+.summary { display:flex;justify-content:space-between;align-items:end;padding:14px 0 10px;gap:10px }
+.summary small { display:block;color:var(--subtle) }
+.summary strong.big { color:var(--accent);font-size:28px;letter-spacing:-1px }
+.summary .usage { text-align:right }
+.chart { display:flex;align-items:end;gap:3px;height:130px;background:var(--surface);border:1px solid var(--border);border-radius:9px;padding:12px 8px 9px;margin:5px 0 10px }
+.chart i { flex:1;background:#3971c2;border-radius:2px 2px 0 0 }
+.chart i.highlight { background:#d26828 }
+.home-footer { padding-top:4px;color:var(--subtle);font-size:11px;display:flex;gap:10px;flex-wrap:wrap }
+.sr { position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap }
+</style>
+</head>
+<body>
+<main class="study">
+  <div class="controls">
+    <div class="inspect"><span>宽度</span><div class="toggle">
+      <button type="button" data-size="regular">420 pt</button><button type="button" data-size="compact">280 pt</button>
+    </div></div>
+    <div class="inspect"><div class="toggle">
+      <button type="button" data-theme="dark">深色</button><button type="button" data-theme="light">浅色</button>
+    </div><span>演示数据</span></div>
+  </div>
+  <section class="deck" id="deck" data-size="regular" data-theme="dark" aria-label="AgentDeck">
+    <header class="chrome">
+      <div class="brand"><img src="../../../apps/macos/AgentDeckApp/Resources/AgentDeckMark.png" alt=""><strong>AgentDeck</strong></div>
+      <div class="chrome-actions"><span class="chrome-meta">刚刚更新</span>
+        <button class="provider-tool" id="entry" type="button" aria-expanded="true" aria-controls="picker"><span class="exchange" aria-hidden="true">⇄</span>Provider</button>
+      </div>
+    </header>
+    <div class="overview" id="overview" hidden>
+      <div class="segments"><span>全部</span><span>Codex</span><span>Claude</span></div>
+      <div class="summary"><div><small>今天</small><strong class="big">≈$9.06</strong></div><div class="usage"><strong>16.4M Token</strong><small>75 次调用 · 18 个会话</small></div></div>
+      <div class="chart" id="chart" aria-hidden="true"></div>
+      <div class="home-footer"><span id="home-codex"></span><span id="home-claude"></span></div>
+    </div>
+    <div class="content" id="picker">
+      <div class="breadcrumb"><button class="back" id="back" type="button">‹ 用量</button><span class="context">切换 Provider</span></div>
+      <div class="client-tabs" role="tablist" aria-label="选择客户端">
+        <button type="button" role="tab" aria-selected="true" data-client="Codex">Codex</button><button type="button" role="tab" aria-selected="false" data-client="Claude">Claude</button>
+      </div>
+      <div class="current" id="current"></div>
+      <div class="search"><span aria-hidden="true">⌕</span><label class="sr" for="query">搜索 Provider 或凭据</label><input type="search" id="query" placeholder="搜索 Provider 或凭据" autocomplete="off"><button class="clear" id="clear" type="button" aria-label="清空搜索" hidden>×</button></div>
+      <div class="catalog-tools">
+        <div class="list-filters" role="group" aria-label="筛选可用性">
+          <button type="button" class="filter" data-filter="ready">可用 <span id="ready-count"></span></button>
+          <button type="button" class="filter" data-filter="all">全部 <span id="all-count"></span></button>
+        </div>
+        <span id="unavailable-count" class="secondary-count"></span>
+      </div>
+      <div class="list" id="options" aria-label="Provider 候选列表"></div>
+      <div id="selection"></div>
+      <div class="switch-info" id="notice" role="status" hidden></div>
+    </div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const make = (name, mode = '直连', credential = '', target = '', disabled = '') => ({name, mode, credential, target, disabled});
+const provider = (...targets) => ({name: targets[0].name, targets});
+const catalog = {
+  Codex: [
+    provider(make('official')),
+    provider(make('aigocode', '包装器', '工作')),
+    provider(make('relay-hk', '包装器', '团队主账号', '主路由'), make('relay-hk', '直连', '备用', '备用路由')),
+    provider(make('team-api', '包装器', 'Team')),
+    provider(make('northstar', '直连', '个人')),
+    ...['work-us','relay-jp','studio','dev-sandbox','research','review-lab','runner-eu','edge-sg','backup-west','docs-team','local-dev','integration','design-lab','mobile-dev','coverage','archive','ops-prod'].map(name => provider(make(name))),
+    provider(make('legacy-proxy', '包装器', '', '', '缺少凭据')),
+    provider(make('staging-alt', '包装器', '', '', '包装器未配置'))
+  ],
+  Claude: [
+    provider(make('official')),
+    provider(make('workbench', '直连', '工作')),
+    provider(make('relay-hk', '包装器', '团队主账号', '主路由'), make('relay-hk', '直连', '备用', '备用路由')),
+    ...['team-api','writer','docs','research','studio','remote-sg','dev-eu','review-lab','sandbox','local','backup','ops','archive'].map(name => provider(make(name))),
+    provider(make('legacy-bridge', '包装器', '', '', '缺少凭据'))
+  ]
+};
+const state = {
+  open:true, client:'Codex', query:'', filter:'ready', expanded:'',
+  current:{Codex:catalog.Codex[1].targets[0],Claude:catalog.Claude[0].targets[0]},
+  selected:catalog.Codex[0].targets[0],
+  message:''
+};
+const key = (item) => [item.name,item.mode,item.credential,item.target].join('|');
+const normalize = (value) => value.normalize('NFKC').toLocaleLowerCase();
+function safe(text) {
+  return String(text).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function renderCurrent() {
+  const actual=state.current[state.client];
+  $('current').innerHTML='<span class="label">当前使用</span><span class="name" title="'+safe(actual.name)+'">'+safe(actual.name)+'</span><span class="mode">'+safe(actual.mode)+'</span>';
+  $('home-codex').textContent='Codex · '+state.current.Codex.name;
+  $('home-claude').textContent='Claude · '+state.current.Claude.name;
+}
+function matches() {
+  const terms=normalize(state.query).trim().split(/\s+/).filter(Boolean);
+  const activeKey=key(state.current[state.client]);
+  return catalog[state.client].flatMap((group,i)=>{
+    const targets=group.targets.filter(target=>{
+      const searchable=normalize([target.name,target.credential,target.mode,target.target,target.disabled].join(' '));
+      return key(target)!==activeKey&&terms.every(term=>searchable.includes(term));
+    });
+    return targets.length ? [{name:group.name,i,targets}] : [];
+  });
+}
+function row(target, group, subrow) {
+  const label=subrow?(target.target||target.credential||target.mode):target.name;
+  const details=subrow||group.targets.length===1&&state.query&&target.credential?
+     [target.credential,target.mode].filter(Boolean).join(' · '):target.mode;
+  if(target.disabled) return '<div class="locked"><strong title="'+safe(label)+'">'+safe(label)+'</strong><span class="meta" title="'+safe(target.disabled)+'">'+safe(target.disabled)+'</span></div>';
+  const selected=!!state.selected&&key(state.selected)===key(target);
+  return '<button type="button" class="option'+(subrow?' subrow':'')+(selected?' selected':'')+
+    '" data-group="'+group.i+'" data-target="'+safe(key(target))+'" aria-pressed="'+selected+'">'+
+    '<span class="primary" title="'+safe(label)+'">'+safe(label)+'</span><span class="meta" title="'+safe(details)+'">'+safe(details)+'</span>'+
+    (selected?'<span class="tick">已选</span>':'')+'</button>';
+}
+function groupMarkup(group) {
+  if(group.targets.length===1)return row(group.targets[0],group,false);
+  const expanded=state.expanded===group.name;
+  const selected=state.selected?.name===group.name;
+  return '<button type="button" class="option'+(selected?' selected':'')+'" data-expand="'+group.i+'" aria-expanded="'+expanded+
+    '"><span class="primary" title="'+safe(group.name)+'">'+safe(group.name)+'</span><span class="meta">'+group.targets.length+
+    ' 个目标</span><span class="tick" aria-hidden="true">'+(expanded?'⌄':'›')+'</span></button>'+
+    (expanded?group.targets.map(t=>row(t,group,true)).join(''):'');
+}
+function renderList(keepScroll=true) {
+  const scroller=$('options');
+  const scroll=keepScroll?scroller.scrollTop:0;
+  const all=matches();
+  const ready=all.map(group=>({...group,targets:group.targets.filter(t=>!t.disabled)})).filter(group=>group.targets.length);
+  const locked=all.filter(group=>group.targets.every(t=>t.disabled));
+  $('ready-count').textContent=ready.length;
+  $('all-count').textContent=all.length;
+  $('unavailable-count').textContent=state.filter==='ready'&&locked.length?locked.length+' 项不可用':'';
+  document.querySelectorAll('button[data-filter]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.filter===state.filter));
+  $('clear').hidden=!state.query;
+  if(state.filter==='ready'){
+    scroller.innerHTML=ready.map(groupMarkup).join('')||(locked.length?
+      '<p class="empty">没有可用结果，切换到「全部」查看原因。</p>':'<p class="empty">没有匹配的 Provider</p>');
+  }else{
+    const selectable=all.filter(group=>group.targets.some(t=>!t.disabled));
+    scroller.innerHTML=(selectable.map(groupMarkup).join('')+(locked.length?'<div class="unavailable-title">不可用</div>'+
+      locked.map(groupMarkup).join(''):''))||'<p class="empty">没有匹配的 Provider</p>';
+  }
+  scroller.scrollTop=scroll;
+}
+function renderSelection() {
+  const target=state.selected;
+  $('notice').textContent=state.message;
+  $('notice').hidden=!state.message;
+  if(!target){$('selection').innerHTML=state.message?'':'<div style="height:10px"></div>';return;}
+  $('selection').innerHTML='<div class="selection"><div class="change"><span class="label">当前</span><span class="value">'+
+    safe(state.current[state.client].name)+'</span><span class="arrow" aria-hidden="true">→</span><span class="label">切换到</span><span class="value to">'+
+    safe(target.name)+'</span></div><div class="detail">'+safe([state.client,target.mode,target.credential].filter(Boolean).join(' · '))+
+    '</div><div class="actions"><button id="cancel-selection" class="cancel" type="button">取消</button><button id="commit" class="commit" type="button">确认切换</button></div></div>';
+}
+function openPicker(value) {
+  state.open=value;
+  $('entry').setAttribute('aria-expanded',value);
+  $('overview').hidden=value;$('picker').hidden=!value;
+  if(value)$('query').focus();else $('entry').focus();
+}
+function syncControls() {
+  for(const mode of ['size','theme'])document.querySelectorAll('button[data-'+mode+']').forEach(b=>{
+    b.setAttribute('aria-pressed',b.dataset[mode]===$('deck').dataset[mode]);
+  });
+}
+document.addEventListener('click',event=>{
+  const b=event.target.closest('button');
+  if(!b)return;
+  if(b.dataset.size||b.dataset.theme){
+    const field=b.dataset.size?'size':'theme';
+    $('deck').dataset[field]=b.dataset[field];syncControls();return;
+  }
+  if(b.id==='entry'||b.id==='back'){openPicker(b.id==='entry'&&!state.open);return;}
+  if(b.dataset.client){
+    state.client=b.dataset.client;state.query='';state.expanded='';state.filter='ready';state.selected=null;state.message='';
+    $('query').value='';document.querySelectorAll('button[data-client]').forEach(k=>k.setAttribute('aria-selected',k===b));
+    renderCurrent();renderList(false);renderSelection();$('query').focus();return;
+  }
+  if(b.dataset.filter){
+    state.filter=b.dataset.filter;state.expanded='';renderList(false);return;
+  }
+  if(b.id==='clear'){
+    $('query').value='';state.query='';state.expanded='';renderList(false);$('query').focus();return;
+  }
+  if(b.dataset.expand!==undefined){
+    const group=catalog[state.client][Number(b.dataset.expand)];
+    state.expanded=state.expanded===group.name?'':group.name;renderList();
+    $('options').querySelector('button[data-expand="'+b.dataset.expand+'"]')?.focus();return;
+  }
+  if(b.dataset.target){
+    state.selected=catalog[state.client][Number(b.dataset.group)].targets.find(t=>key(t)===b.dataset.target);
+    state.message='';renderList();renderSelection();
+    Array.from($('options').querySelectorAll('button[data-target]')).find(k=>k.dataset.target===b.dataset.target)?.focus();return;
+  }
+  if(b.id==='cancel-selection'){state.selected=null;renderList();renderSelection();$('query').focus();return;}
+  if(b.id==='commit'&&state.selected){
+    state.current[state.client]=state.selected;state.message='已切换 '+state.client+' 到 '+state.selected.name;
+    state.selected=null;state.expanded='';renderCurrent();renderList();renderSelection();$('query').focus();
+  }
+});
+$('query').addEventListener('input',()=>{state.query=$('query').value;state.expanded='';renderList(false);});
+$('query').addEventListener('keydown',event=>{
+  if(event.isComposing)return;
+  const first=$('options').querySelector('button');
+  if(event.key==='ArrowDown'&&first){event.preventDefault();first.focus();}
+  if(event.key==='Enter'&&first){event.preventDefault();first.click();}
+});
+$('options').addEventListener('keydown',event=>{
+  if(!['ArrowDown','ArrowUp'].includes(event.key))return;
+  const buttons=Array.from($('options').querySelectorAll('button'));
+  const active=buttons.indexOf(document.activeElement);
+  const next=active+(event.key==='ArrowDown'?1:-1);
+  event.preventDefault();
+  if(next>=0&&next<buttons.length)buttons[next].focus();
+  else if(next<0)$('query').focus();
+});
+$('picker').addEventListener('keydown',event=>{
+  if(event.key!=='Escape'||event.isComposing)return;
+  event.preventDefault();
+  if(state.selected){state.selected=null;renderList();renderSelection();$('query').focus();}
+  else openPicker(false);
+});
+[20,15,12,28,30,23,34,43,69,86,70,77,100,73,49,45,21,20,25,9,12,5].forEach((n,i)=>{
+  const bar=document.createElement('i');bar.style.height=n+'%';if(i===12)bar.className='highlight';$('chart').append(bar);
+});
+syncControls();renderCurrent();renderList();renderSelection();
+</script>
+</body>
+</html>

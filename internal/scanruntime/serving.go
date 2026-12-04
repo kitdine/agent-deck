@@ -182,6 +182,28 @@ func (r *round) recordFailure(domain string, err error) {
 	}
 }
 
+// closingSessionScan runs the round's full session scan over its accepted
+// inventory under a sealed session plan, as each batch does. A source
+// appended after capture is then bounded at its captured range, or fails
+// locally when that range cannot be proven, and its suffix is left to the
+// next round instead of moving the cursor past the accepted inventory.
+func (r *round) closingSessionScan(ctx context.Context, sessions *store.Store, sources []ingest.Source, failures *ingest.FailureCache) error {
+	coordinator := ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true})
+	defer coordinator.Close()
+	// Usage finished its inventory before this scan and reads nothing here.
+	if err := coordinator.AbandonPlan(ingest.ConsumerUsage); err != nil {
+		return err
+	}
+	coordinator.ConsumerDone(ingest.ConsumerUsage)
+	if err := session.PlanForCoordinator(ctx, sessions.DB, r.home, sources, coordinator); err != nil {
+		return err
+	}
+	coordinator.Start(ctx)
+	defer coordinator.ConsumerDone(ingest.ConsumerSession)
+	_, err := session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{PreparedSources: sources, Coordinator: coordinator, CoverageInventoryID: r.inventoryID, Failures: failures})
+	return err
+}
+
 func (r *round) failUsage(err error, duration int64) {
 	r.recordFailure("usage", err)
 	r.setUsage(failedUsage(err, duration))
@@ -202,7 +224,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	}
 	accepted := false
 	for _, db := range []*store.Store{core, sessions} {
-		exists, err := db.AbandonRoundInventories(ctx, r.id)
+		exists, err := db.AbandonScanInventories(ctx, r.id)
 		if err != nil {
 			fail(withStage("abandon_round_inventories", err))
 			return
@@ -398,7 +420,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	if err == nil {
 		finishSession := perftrace.Span(perftrace.ScanSession)
 		if sessionIssues == nil {
-			_, err = session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{PreparedSources: sources, CoverageInventoryID: r.inventoryID, Failures: sessionFailures})
+			err = r.closingSessionScan(ctx, sessions, sources, sessionFailures)
 			if ingest.IsSourceReadError(err) {
 				sessionIssues, err = err, nil
 			}

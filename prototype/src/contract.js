@@ -816,6 +816,17 @@ export function runContract() {
         check("small 仍显示最紧的 Fable 41% 且页脚 2m", qSmall.querySelector(".w-headline")?.textContent.trim() === "41%" && qSmall.querySelector(":scope > footer")?.textContent.trim() === (lang === "en" ? "read 2m" : "2m读取"));
       }
       check("小组件没有“还有几项”之类的追加行", [qMedium, qLarge].every((card) => !/\+\s?\d/.test(card.textContent)));
+    } else if (quotaVariant === "claudeLocalUsageFailedRetained") {
+      const largeClaude = qLarge.querySelector('.w-quota-client[data-client="claude"]');
+      check("探测失败后 large 保留 Claude 额度窗口", !!largeClaude?.querySelector(".w-quota-row"));
+      check("large 页脚显示部分数据不可用", qLarge.querySelector("footer")?.textContent.includes(dict.status.partial));
+      if (configuredClient === "claude") {
+        check("small 和 medium 保留选定的 Claude 额度窗口", !!qSmall.querySelector(".w-headline") && !!qMedium.querySelector(".w-quota-row"));
+      }
+      check(
+        "small 和 medium 只为选定的失败客户端显示部分数据不可用",
+        [qSmall, qMedium].every((card) => (card.querySelector("footer")?.textContent.includes(dict.status.partial) ?? false) === (configuredClient === "claude")),
+      );
     } else if (quotaVariant === "claudeLocalContextChanged") {
       // 身份变化后沿用既有失效规则：失效端在 large 上不生成块，因此新登录与归属短句都不出现。
       check("large 只剩 Codex 块", largeClients.map((node) => node.dataset.client).join(",") === "codex");
@@ -1006,7 +1017,11 @@ export function runContract() {
       const claudeBlockNode = largeClients.find((node) => node.dataset.client === "claude");
       const codexBlockNode = largeClients.find((node) => node.dataset.client === "codex");
       if (claudeBlockNode) {
-        const want = quotaVariant === "claudeLocalConfirmed" || quotaVariant === "unifiedReal" ? "Max 5x" : null;
+        const planConfirmed =
+          quotaVariant === "claudeLocalConfirmed" ||
+          quotaVariant === "claudeLocalUsageFailedRetained" ||
+          quotaVariant === "unifiedReal";
+        const want = planConfirmed ? "Max 5x" : null;
         const plan = planOf("claude");
         check("large 的 Claude 套餐只在关联已确认且为单个值时出现", want == null ? !plan : plan?.textContent === want);
         if (want != null && codexBlockNode && planOf("codex")) {
@@ -1074,6 +1089,7 @@ export function runContract() {
     const claudeConfirmed =
       quotaVariant === "claudeLocalConfirmed" ||
       quotaVariant === "claudeLocalRawPlan" ||
+      quotaVariant === "claudeLocalUsageFailedRetained" ||
       quotaVariant === "unifiedReal";
     const claudeAttributionOk = (node) => (claudeConfirmed ? !node?.querySelector(".w-attribution") : visibleAttribution(node));
     check(

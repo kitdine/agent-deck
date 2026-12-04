@@ -119,6 +119,19 @@ func (s *Store) switchCoverageHead(ctx context.Context, id string) error {
 // replay must then accept under a new attempt id, because inventory ids are
 // unique and the existing coverage rows remain until reclaimed.
 func (s *Store) AbandonRoundInventories(ctx context.Context, roundID string) (bool, error) {
+	return s.abandonInventories(ctx, roundID, false)
+}
+
+// AbandonScanInventories pauses all earlier pending acceptances. The caller
+// holds scan.lock for this state root and has not started the new acceptance.
+// Reclaim abandoned non-head rows before accepting again. The current head and
+// latest complete inventory remain available. Report whether the incoming round
+// needs a fresh attempt ID.
+func (s *Store) AbandonScanInventories(ctx context.Context, roundID string) (bool, error) {
+	return s.abandonInventories(ctx, roundID, true)
+}
+
+func (s *Store) abandonInventories(ctx context.Context, roundID string, exclusiveScan bool) (bool, error) {
 	if s.readOnly || roundID == "" {
 		return false, errors.New("invalid round inventory abandonment")
 	}
@@ -129,7 +142,13 @@ func (s *Store) AbandonRoundInventories(ctx context.Context, roundID string) (bo
 		return false, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE inventory_runs SET state='paused' WHERE state='pending' AND `+round, args...)
+	update := `UPDATE inventory_runs SET state='paused' WHERE state='pending'`
+	var updateArgs []any
+	if !exclusiveScan {
+		update += " AND " + round
+		updateArgs = args
+	}
+	result, err := tx.ExecContext(ctx, update, updateArgs...)
 	if err != nil {
 		return false, err
 	}
@@ -147,7 +166,15 @@ func (s *Store) AbandonRoundInventories(ctx context.Context, roundID string) (bo
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM inventory_runs WHERE `+round+`)`, args...).Scan(&exists); err != nil {
 		return false, err
 	}
-	return exists, tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	if exclusiveScan && paused > 0 {
+		if err = s.reclaimSupersededInventories(ctx); err != nil {
+			return false, err
+		}
+	}
+	return exists, nil
 }
 
 // discardInventory removes one staged inventory that never became the head.
@@ -225,11 +252,21 @@ func (s *Store) FinishInventory(ctx context.Context, id, state string) error {
 	if state != "complete" && state != "partial" && state != "paused" && state != "failed" {
 		return errors.New("invalid inventory terminal state")
 	}
-	tx, err := s.DB.BeginTx(ctx, nil)
+	var tx *sql.Tx
+	var release func()
+	var err error
+	if state == "complete" {
+		// Completion reads coverage before writing the terminal state, so it
+		// reserves the writer first; see beginReservedWrite.
+		tx, release, err = beginReservedWrite(ctx, s.DB, "UPDATE inventory_runs SET state=state WHERE 0")
+	} else {
+		tx, err = s.DB.BeginTx(ctx, nil)
+		release = func() { _ = tx.Rollback() }
+	}
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { release() }()
 	if state == "complete" {
 		var total, committed, expected int
 		if err = tx.QueryRowContext(ctx, `SELECT i.source_count,count(c.source_path),coalesce(sum(c.state='complete' AND c.committed_end=c.captured_end),0) FROM inventory_runs i LEFT JOIN source_domain_checkpoints c ON c.inventory_id=i.inventory_id WHERE i.inventory_id=? GROUP BY i.inventory_id`, id).Scan(&expected, &total, &committed); err != nil {
@@ -254,6 +291,9 @@ func (s *Store) FinishInventory(ctx context.Context, id, state string) error {
 	if err = tx.Commit(); err != nil {
 		return err
 	}
+	// Return the connection before reclaim needs one from the pool.
+	release()
+	release = func() {}
 	return s.reclaimSupersededInventories(ctx)
 }
 

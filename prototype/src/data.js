@@ -520,11 +520,19 @@ export const PROVIDER = {
     { client: "codex", provider: "aigocode", viaWrapper: true },
     { client: "claude", provider: "official", viaWrapper: false },
   ],
-  candidates: [
-    { client: "codex", provider: "aigocode", ready: false, reason: "already_selected" },
-    { client: "codex", provider: "official", ready: true, reason: null },
-    { client: "claude", provider: "official", ready: false, reason: "already_selected" },
-    { client: "claude", provider: "aigocode", ready: false, reason: "wrapper_not_configured" },
+  options: [
+    { client: "codex", provider: "aigocode", credential: "Personal", viaWrapper: true, ready: true },
+    { client: "codex", provider: "official", viaWrapper: false, ready: true },
+    { client: "codex", provider: "relay-hk", credential: "Team Primary", viaWrapper: true, ready: true },
+    { client: "codex", provider: "relay-hk", credential: "Team Backup", viaWrapper: false, ready: false, reasonCode: "credential_missing" },
+    { client: "codex", provider: "international-support-gateway".repeat(3), credential: "SharedWorkspaceCredential".repeat(3), viaWrapper: true, ready: true },
+    ...["team-api", "northstar", "relay-jp", "studio", "research", "review-lab", "edge-sg"]
+      .map((provider) => ({ client: "codex", provider, viaWrapper: false, ready: true })),
+    { client: "codex", provider: "legacy-proxy", viaWrapper: true, ready: false, reasonCode: "wrapper_not_configured" },
+    { client: "claude", provider: "official", credential: "Personal", viaWrapper: false, ready: true },
+    { client: "claude", provider: "relay-hk", credential: "Team Primary", viaWrapper: true, ready: true },
+    { client: "claude", provider: "relay-hk", credential: "Team Backup", viaWrapper: false, ready: true },
+    { client: "claude", provider: "aigocode", viaWrapper: true, ready: false, reasonCode: "wrapper_not_configured" },
   ],
 };
 

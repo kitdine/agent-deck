@@ -266,6 +266,40 @@ commits reverted a feature. Verify effective content separately where required.
 Evidence reuse depends on the observed content and assessments, not the merge
 strategy's name.
 
+## Pull request delivery
+
+This sequence applies to every pull request into `main`. Authority differs by
+mode: traditional work authorizes each action separately, and multi-agent
+orchestration uses the standing grants in `AGENTS.md`. It does not replace
+contract selection: a feature topic still merges only as described in
+Merging is a contract topic action.
+
+1. Before opening the PR, before waiting on CI, and before merging, the head
+   must contain the current `origin/main`. Fetch first. Update a branch that
+   this delivery created by rebasing onto `origin/main`, but only when the
+   remote tip equals this delivery's last push and no other Beads actor holds a
+   claim on the branch. Run `git verify-commit` on every rewritten commit and
+   stop unless each one verifies (`%G?` is `G`); only then push with
+   `--force-with-lease`. Otherwise update the branch by merging `origin/main`
+   into it. CI that ran on a stale base is not evidence; do not wait on it.
+   A base update creates a new content state: classify it under Merge
+   classification, send any conflict resolution to review, and re-query the
+   evidence gate before merge.
+2. When the required checks are green on the head commit, comment
+   `@codex review` on the PR and wait for `chatgpt-codex-connector[bot]`'s
+   result for that head commit. No comments, or zero unresolved threads, is not
+   a review. Treat its comments as findings, repair them, and request the review
+   again on the new head.
+3. If the Codex review cannot run, report it and do not merge. Skip it only for a
+   PR whose exemption the user stated explicitly; record that decision.
+4. Merge with a merge commit (`gh pr merge --merge`). Do not change the
+   repository's merge settings. Confirm the merge, then fetch; fast-forward the
+   canonical `main` checkout only when it is clean and no other session is
+   using it.
+
+Cross-line rebase stays prohibited under Prohibited operations; updating a
+topic or fix branch onto the line it targets is not cross-line.
+
 ## Merge classification
 
 Classify the actual references and resulting content, not the topic's position
