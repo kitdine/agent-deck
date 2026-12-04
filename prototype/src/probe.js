@@ -263,26 +263,24 @@ export function runProbe() {
     await wait(40);
     check("方向键移动焦点", document.activeElement === $$(".bar")[1]);
 
-    // 服务商菜单：点外部关闭
-    click($(".provider-entry"));
+    // 同一浮层内打开选择页，搜索先获得焦点。
+    const entry = $("[data-provider-switch-entry]");
+    click(entry);
     await wait(60);
-    check("服务商菜单打开", !!$(".provider-menu"));
-    down(document.body);
+    const search = $(".psp-search input");
+    check("服务商选择页聚焦搜索", document.activeElement === search);
+    click($('[data-picker-filter="all"]'));
     await wait(60);
-    check("点空白处关闭菜单（v6 只能按 Esc）", !$(".provider-menu"));
-
-    // 切换服务商要确认，且不可用项不可点
-    click($(".provider-entry"));
+    check("全部保留不可用原因", !!$(".psp-unavailable"));
+    click($('[data-picker-row="option"]'));
     await wait(60);
-    const items = $$('.provider-menu button[role="menuitem"]');
-    check("未配置 wrapper 的选项被禁用", items.some((node) => node.disabled));
-    click(items.find((node) => !node.disabled && !node.querySelector("svg")));
+    check("切换服务商前原位确认", !!$("[data-picker-confirmation]"));
+    key($('[data-picker-row="option"]'), "Escape");
     await wait(60);
-    check("切换服务商前弹确认", !!$(".dialog"));
-    check("确认框自动聚焦（可直接 Esc/Tab）", $(".dialog").contains(document.activeElement));
-    key(window, "Escape");
+    check("Esc 取消选择并聚焦搜索", !$("[data-picker-confirmation]") && document.activeElement === search);
+    key(search, "Escape");
     await wait(60);
-    check("Esc 关闭确认框", !$(".dialog"));
+    check("再次 Esc 返回并聚焦原入口", !$(".provider-switch-picker") && document.activeElement === entry);
 
     // 健康提示：在内容区顶部，点进去是二级页面而不是就地展开
     const healthState = (name) => click($(`[data-stage-axis="health"] button[data-value="${name}"]`));

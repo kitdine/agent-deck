@@ -117,15 +117,18 @@ final class SwitchFlowTests: XCTestCase {
 
 /// Holds the switch in flight until the test releases it.
 actor SuspendingSwitchTransport: ProviderSwitching {
-	private var continuation: CheckedContinuation<Void, Never>?
+	private var continuation: CheckedContinuation<ProviderSwitchTransportOutcome, Never>?
+	private var targets = [ProviderSwitchTarget]()
 
 	func switchProvider(_ target: ProviderSwitchTarget) async -> ProviderSwitchTransportOutcome {
-		await withCheckedContinuation { continuation = $0 }
-		return .succeeded
+		targets.append(target)
+		return await withCheckedContinuation { continuation = $0 }
 	}
 
-	func release() {
-		continuation?.resume()
+	func recordedTargets() -> [ProviderSwitchTarget] { targets }
+
+	func release(_ outcome: ProviderSwitchTransportOutcome = .succeeded) {
+		continuation?.resume(returning: outcome)
 		continuation = nil
 	}
 }

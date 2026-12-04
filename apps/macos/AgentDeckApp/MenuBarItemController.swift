@@ -29,7 +29,7 @@ final class FirstRefreshTarget: NSObject {
 /// a right-click menu, and the contract puts the application's exits there
 /// rather than in the popover, so the item is managed directly.
 @MainActor
-final class MenuBarItemController: NSObject, NSMenuDelegate {
+final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 	private let model: MenuBarViewModel
 	let statusItem: NSStatusItem
 	private let popover = NSPopover()
@@ -78,6 +78,7 @@ final class MenuBarItemController: NSObject, NSMenuDelegate {
 
 		popover.behavior = .transient
 		popover.animates = false
+		popover.delegate = self
 		let hosting = NSHostingController(rootView: MenuBarSurfaceView(model: model))
 		// The popover's size is set explicitly (configurePopoverGeometry). Without
 		// sizing options the controller no longer re-measures the whole surface
@@ -225,13 +226,19 @@ final class MenuBarItemController: NSObject, NSMenuDelegate {
 			// Each open starts the session area from the confirmed default; the
 			// previous open's temporary scope and pending answers do not carry over.
 			model.beginSessionScopePresentation()
+			model.beginProviderPickerPresentation()
 			PerfTrace.mark(.popoverShowBegin)
 			if PerfTrace.isEnabled { PerfFrameProbe.shared.rearm() }
 			configurePopoverGeometry(for: sender)
 			holdPublicationsUntilFirstFrame()
 			popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
 			retirePreparationWindow()
-			MenuBarItemController.activatePopoverWindow(popover.contentViewController?.view.window)
+			let window = popover.contentViewController?.view.window
+			if model.providerPickerClient != nil {
+				window?.makeKey()
+			} else {
+				MenuBarItemController.activatePopoverWindow(window)
+			}
 			// Show/activation only; the open ends at the data frame's frame.vsync.
 			PerfTrace.mark(.popoverShowEnd)
 		}
@@ -396,6 +403,10 @@ final class MenuBarItemController: NSObject, NSMenuDelegate {
 		openHold?.release()
 		openHold = nil
 		popover.performClose(nil)
+	}
+
+	func popoverDidClose(_ notification: Notification) {
+		model.endProviderPickerPresentation()
 	}
 
 	/// Menu-bar value, Settings, About, and Quit. The popover carries no exits.

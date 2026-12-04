@@ -2,6 +2,19 @@
 // 数字、货币、日期一律走 Intl，跟着语言走，不在字符串里写死 $ 或 en-US。
 
 const zh = {
+  picker: {
+    entry: "Provider", reading: "正在读取当前 Provider…",
+    title: "切换 Provider", back: "用量", client: "客户端", current: "当前使用", lastRead: "上次读取",
+    search: "搜索 Provider 或凭据", clear: "清空搜索", filters: "筛选可用性", available: "可用",
+    unavailable: "不可用", hidden: (count) => `${count} 项不可用`, targets: (count) => `${count} 个目标`,
+    inspect: (provider) => `查看 ${provider} 的目标`, noRoute: "Provider 不可用", noOptions: "没有可用的切换目标",
+    noMatch: "没有匹配的 Provider", locked: "没有可用结果，切换到「全部」查看原因", selected: "已选",
+    direct: "直连", wrapper: "包装器", confirm: "确认切换", close: "关闭", requested: "本次目标",
+    busy: (client, provider) => `正在将 ${client} 切换到 ${provider}…`, succeeded: (client, provider) => `已将 ${client} 切换到 ${provider}`,
+    failed: "切换失败", unknown: "无法确认切换结果",
+    failedDetail: "切换未完成。就助手所报告的范围而言，AgentDeck 状态没有改变。",
+    unknownDetail: "未收到能确认这次切换的响应。", missingCredential: "缺少凭据", credentialMismatch: "凭据未绑定此客户端",
+  },
   locale: "zh-Hans",
   currency: "USD",
   app: "AgentDeck",
@@ -507,6 +520,20 @@ const zh = {
 
 const en = {
   ...zh,
+  picker: {
+    entry: "Provider", reading: "Reading the active provider…",
+    title: "Switch provider", back: "Usage", client: "Client", current: "Current provider", lastRead: "Last read",
+    search: "Search providers or credentials", clear: "Clear search", filters: "Availability", available: "Available",
+    unavailable: "Unavailable", hidden: (count) => `${count} unavailable`, targets: (count) => `${count} targets`,
+    inspect: (provider) => `View targets for ${provider}`, noRoute: "Provider unavailable", noOptions: "No available switches",
+    noMatch: "No matching providers", locked: "No available results. Choose All to see why.", selected: "Selected",
+    direct: "direct", wrapper: "wrapper", confirm: "Confirm switch", close: "Close", requested: "Requested target",
+    busy: (client, provider) => `Switching ${client} to ${provider}…`, succeeded: (client, provider) => `Switched ${client} to ${provider}`,
+    failed: "Switch failed", unknown: "The switch result could not be confirmed",
+    failedDetail: "The switch did not complete. AgentDeck state is unchanged as far as the helper reported.",
+    unknownDetail: "The helper did not return a confirmed result.", missingCredential: "No credential available",
+    credentialMismatch: "Credential is not bound to this client",
+  },
   locale: "en-US",
   refresh: "Refresh",
   refreshing: "Refreshing…",
