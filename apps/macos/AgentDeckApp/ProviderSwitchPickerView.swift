@@ -15,6 +15,7 @@ struct ProviderSwitchPickerView: View {
 	let onDismiss: () -> Void
 
 	@Environment(\.accessibilityReduceMotion) private var reduceMotion
+	@Environment(\.panelSize) private var panelSize
 	@State private var query = ""
 	@State private var filter: ProviderSwitchPickerModel.Filter = .available
 	@State private var expanded: String?
@@ -32,10 +33,14 @@ struct ProviderSwitchPickerView: View {
 	var body: some View {
 		let results = model.results(query: query, filter: filter)
 		let listHeight = catalogHeight(results)
-		ViewThatFits(in: .vertical) {
-			page(results, listHeight: listHeight).fixedSize(horizontal: false, vertical: true)
-			page(results, listHeight: Self.minimumListHeight).fixedSize(horizontal: false, vertical: true)
-			ScrollView { page(results, listHeight: Self.minimumListHeight) }
+		Group {
+			if panelSize.height > 0 {
+				ScrollView {
+					page(results, listHeight: listHeight)
+				}
+			} else {
+				page(results, listHeight: listHeight).fixedSize(horizontal: false, vertical: true)
+			}
 		}
 		.foregroundStyle(DesktopVisualTheme.text)
 		.background(DesktopVisualTheme.background)
