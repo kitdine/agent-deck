@@ -45,11 +45,7 @@ struct ProviderSwitchPickerView: View {
 		.foregroundStyle(DesktopVisualTheme.text)
 		.background(DesktopVisualTheme.background)
 		.tint(DesktopVisualTheme.accentStrong)
-		.defaultFocus($focus, model.hasRetryableResult ? .close : .search)
-		.onAppear {
-			if model.hasRetryableResult { focus = .close }
-			else if model.allowsBrowsing { focus = .search }
-		}
+		.onAppear(perform: focusOnOpen)
 		.onChange(of: model.client) {
 			query = ""
 			filter = .available
@@ -156,8 +152,13 @@ struct ProviderSwitchPickerView: View {
 				.accessibilityLabel(label)
 				.accessibilityIdentifier("provider-picker.search")
 				.focused($focus, equals: .search)
-				.onSubmit {
-					guard !isComposing, let first = focusOrder(results).first else { return }
+				// The field receives these keys while its editor is first responder
+				// and before it handles them: a Return that commits composed text
+				// still sees the marked text here, which a submit action no longer
+				// does. The editor keeps Escape for itself, so the exit command would
+				// not reach the picker from here.
+				.onKeyPress(keys: [.return, KeyEquivalent("\u{3}")]) { _ in
+					guard !isComposing, let first = focusOrder(results).first else { return .ignored }
 					focus = first
 					switch first {
 					case let .target(id):
@@ -167,10 +168,17 @@ struct ProviderSwitchPickerView: View {
 					case let .disclosure(id): toggle(id)
 					default: break
 					}
+					return .handled
 				}
-				.onMoveCommand { direction in
-					guard direction == .down, !isComposing else { return }
-					if let first = focusOrder(results).first { focus = first }
+				.onKeyPress(.downArrow) {
+					guard !isComposing, let first = focusOrder(results).first else { return .ignored }
+					focus = first
+					return .handled
+				}
+				.onKeyPress(.escape) {
+					guard !isComposing else { return .ignored }
+					escape()
+					return .handled
 				}
 			if !query.isEmpty {
 				Button {
@@ -526,6 +534,21 @@ struct ProviderSwitchPickerView: View {
 			+ CGFloat(nestedCount) * Self.targetRowHeight + sectionHeight
 		let limit: CGFloat = width <= MenuBarGeometry.narrowWidth ? 175 : 204
 		return min(limit, max(Self.minimumListHeight, contentHeight))
+	}
+
+	/// The picker appears in the same update that inserts its controls, and the
+	/// search field joins the window only when that update commits. A request
+	/// made from `onAppear` itself is dropped, and focus stays on the entry that
+	/// opened the picker, so typing never reaches the search field. Request it
+	/// on the next main-queue turn, after the field is in the window.
+	///
+	/// There is deliberately no `defaultFocus` on the picker: with one bound to
+	/// this focus state, assigning a row or client tab while the search field
+	/// holds focus is ignored, so Down could never leave the field.
+	private func focusOnOpen() {
+		let initial: Focus? = model.hasRetryableResult ? .close : model.allowsBrowsing ? .search : nil
+		guard let initial else { return }
+		DispatchQueue.main.async { focus = initial }
 	}
 
 	private func toggle(_ id: String) { expanded = expanded == id ? nil : id }

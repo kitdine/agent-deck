@@ -234,6 +234,14 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 		XCTAssertTrue(searchFocused, "Opening the picker must focus its search editor in the key popover")
 		try popover.attach("Provider picker after opening")
 		let searchEditor = try XCTUnwrap(window.firstResponder as? NSTextView)
+		// What is typed reaches the search field: a responder alone does not show it.
+		for (key, code) in [("r", 15), ("e", 14), ("l", 37), ("a", 0), ("y", 16)] as [(String, UInt16)] {
+			try popover.post(key, code: code)
+		}
+		try await wait { popover.has(id: "provider-picker.search", containing: "relay") }
+		XCTAssertTrue(window.firstResponder === searchEditor)
+		let row = "\(codexTarget.provider) · \(codexTarget.credential ?? "") · \(t(DesktopCopy.switchWrapper))"
+		XCTAssertTrue(popover.labels.contains(row), "The typed query keeps the matching row")
 		try popover.post(String(NSEvent.SpecialKey.downArrow.unicodeScalar), code: 125, modifiers: [.function, .numericPad])
 		try await wait { window.firstResponder !== searchEditor }
 		XCTAssertNil(model.pendingConfirmation)

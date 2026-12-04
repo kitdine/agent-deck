@@ -642,7 +642,7 @@ final class MenuBarPanelTests: XCTestCase {
 						checkGeometry(seen, in: rendered.view.bounds.size, label)
 						let joined = compact(seen.map(\.string).joined())
 						let wanted = ([model.hero.amount.text] + expected(model)).flatMap(numbers)
-						let missing = wanted.filter { !joined.contains($0) }
+						let missing = try wanted.filter { try !joined.contains($0) && !readsInPlace($0, rendered, language) }
 						XCTAssertLessThanOrEqual(Double(missing.count), 0.1 * Double(wanted.count), "\(label): \(missing) not in \(joined)")
 					}
 				}
@@ -1586,20 +1586,40 @@ final class MenuBarPanelTests: XCTestCase {
 		let frame: CGRect
 	}
 
-	private func text(_ view: NSView, _ language: String) throws -> [Seen] {
+	/// `region`, in the view's top-left points, limits recognition to those pixels.
+	private func text(_ view: NSView, _ language: String, in region: CGRect? = nil) throws -> [Seen] {
 		let size = view.bounds.size
 		let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 3), pixelsHigh: Int(size.height * 3),
 			bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
 		bitmap.size = size
 		view.cacheDisplay(in: view.bounds, to: bitmap)
+		var image = try XCTUnwrap(bitmap.cgImage)
+		if let region {
+			let pixels = CGRect(x: region.minX * 3, y: region.minY * 3, width: region.width * 3, height: region.height * 3).integral
+			image = try XCTUnwrap(image.cropping(to: pixels))
+		}
 		let request = VNRecognizeTextRequest()
 		request.recognitionLevel = .accurate
 		request.usesLanguageCorrection = false
 		request.recognitionLanguages = language == "zh" ? ["zh-Hans", "en-US"] : ["en-US"]
-		try VNImageRequestHandler(cgImage: XCTUnwrap(bitmap.cgImage), options: [:]).perform([request])
+		try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
 		return (request.results ?? []).compactMap { result in
 			result.topCandidates(1).first.map { Seen(string: $0.string, frame: result.boundingBox) }
 		}
+	}
+
+	/// Whether a value the whole-page read missed is drawn where assistive
+	/// technology places it. A change elsewhere on the page can make Vision skip
+	/// lines whose pixels are unchanged; a value that is clipped, covered or
+	/// moved off its element is still not read from that element's own pixels.
+	private func readsInPlace(_ value: String, _ rendered: MenuBarCase.Rendered, _ language: String) throws -> Bool {
+		let bounds = rendered.view.bounds
+		for element in rendered.elements where element.text.contains(value) {
+			let region = element.frame.insetBy(dx: -4, dy: -4).intersection(bounds)
+			guard !region.isNull, region.width > 8, region.height > 8 else { continue }
+			if try compact(text(rendered.view, language, in: region).map(\.string).joined()).contains(value) { return true }
+		}
+		return false
 	}
 
 	/// Vision pads its boxes by a few points that differ between machines: the
