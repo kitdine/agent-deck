@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# This acceptance test lets real Homebrew stage and run the cask's helper and
-# queries real PlugInKit. It belongs exclusively on the disposable
+# This acceptance test exercises real Homebrew, the cask helper and PlugInKit.
+# It belongs exclusively on the disposable
 # GitHub-hosted macOS runner; on a developer machine the staged helper triggers
-# Gatekeeper. It never registers an extension: unregistering an extension that
-# is registered is verified by the release workflow, not here.
+# Gatekeeper. Only the legacy upgrade case launches an app to register its
+# widget, and only in its disposable installation.
 #
-# Five cases, and nothing else: install; upgrade, including an upgrade whose
+# Cases: install; upgrade, including an upgrade whose
 # registration is refused while a session is open; uninstall followed by
 # another installation taking the stale receipt; another valid owner; and a
-# brew HOME that is not the account directory.
+# brew HOME that is not the account directory; and a first legacy upgrade.
 if [[ ${1:-} != --ci || ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted || ${RUNNER_OS:-} != macOS ]]; then
   echo 'This test requires --ci on a GitHub-hosted macOS runner.' >&2
   exit 2
@@ -27,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import pwd
 import shutil
 import subprocess
 import sys
@@ -73,10 +74,10 @@ for version in ('1.2.3', '1.2.4'):
 
 
 class Scenario:
-    def __init__(self, name, account=None):
+    def __init__(self, name, account=None, login_home=None):
         self.directory = workspace / name
         self.prefix = self.directory / 'brew'
-        self.home = self.directory / 'home'
+        self.home = login_home if login_home is not None else self.directory / 'home'
         # The step may write below brew's HOME only, and the helper writes below
         # its account directory, so the two are one directory unless a case
         # says otherwise.
@@ -115,12 +116,13 @@ class Scenario:
         self.render('1.2.3')
         print(f'Running {name}', flush=True)
 
-    def render(self, version):
+    def render(self, version, template=None):
         archive = archives[version]
         checksums = self.directory / 'checksums.txt'
         checksums.write_text(f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  AgentDeck_v{version}_universal.dmg\n')
-        run(['bash', root / 'scripts/render-homebrew-cask.sh', root / 'packaging/homebrew/agentdeck-app.rb.tmpl',
-             'v' + version, checksums, self.cask])
+        if template is None:
+            template = root / 'packaging/homebrew/agentdeck-app.rb.tmpl'
+        run(['bash', root / 'scripts/render-homebrew-cask.sh', template, 'v' + version, checksums, self.cask])
         lines = self.cask.read_text().splitlines(keepends=True)
         index = next(i for i, line in enumerate(lines) if line.startswith('  url '))
         lines[index:index + 2] = [f'  url {json.dumps(archive.as_uri())}\n']
@@ -388,6 +390,172 @@ attempt = subprocess.run(list(map(str, s.argv('install'))), env=s.env, text=True
                          stderr=subprocess.STDOUT, timeout=300)
 judge_home_mismatch(attempt.returncode, attempt.stdout, s.support,
                     sorted(map(str, s.directory.rglob('installation.json'))), s.app.exists(), s.caskroom.exists())
+
+# First upgrade from the published Cask that unconditionally calls pluginkit -r.
+# Pin both the notarized release artifact and its Cask source.
+legacy = '0.6.5'
+legacy_dmg = workspace / f'AgentDeck_v{legacy}_universal.dmg'
+legacy_template = workspace / 'agentdeck-app-v0.6.5.rb.tmpl'
+for output, url, expected in (
+    (
+        legacy_dmg,
+        'https://github.com/kitdine/agent-deck/releases/download/v0.6.5/AgentDeck_v0.6.5_universal.dmg',
+        '9c7a77073d41352900905a1f7c02ac4aeec9f1fb2e04612a43b35fc2a9e6a9ef',
+    ),
+    (
+        legacy_template,
+        'https://raw.githubusercontent.com/kitdine/agent-deck/819bd4365aef59242a6a38034c379931548d4671/packaging/homebrew/agentdeck-app.rb.tmpl',
+        '7688ca533f41b2418141075100ca61da05cd614474622d49e72e8e004f875dcf',
+    ),
+):
+    run(['/usr/bin/curl', '--fail', '--silent', '--show-error', '--location',
+         '--retry', '2', '--max-time', '45', '--output', output, url], timeout=160)
+    assert hashlib.sha256(output.read_bytes()).hexdigest() == expected, f'legacy fixture checksum mismatch: {output.name}'
+archives[legacy] = legacy_dmg
+
+# The old app resolves the actual login home. Use the same clean hosted
+# account for the legacy App and the replacement cask's receipt and state.
+runner_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+for existing in ('.agentdeck', '.codex', '.claude', 'Library/Application Support/AgentDeck'):
+    assert not (runner_home / existing).exists(), f'legacy launch requires a clean runner account: {existing}'
+group_containers = runner_home / 'Library/Group Containers'
+assert not list(group_containers.glob('*group.com.kitdine.agentdeck*')), 'legacy launch requires a clean App Group'
+s = Scenario('legacy-first-upgrade', login_home=runner_home)
+s.render(legacy, legacy_template)
+legacy_source = s.cask.read_bytes()
+s.command('install')
+run(['/usr/bin/codesign', '--verify', '--deep', '--strict', s.app], env=s.env)
+widget_target = s.app / 'Contents/PlugIns/AgentDeckWidget.appex'
+widget = widget_target.resolve()
+assert widget.is_dir() and widget.is_relative_to(s.appdir)
+
+
+def legacy_widget_registered():
+    output = run(['/usr/bin/pluginkit', '-m', '-A', '-D', '-vv', '-i', 'com.kitdine.agentdeck.widget'], env=s.env)
+    return f'Path = {widget}' in (line.strip() for line in output.splitlines())
+
+
+if legacy_widget_registered():
+    run(['/usr/bin/pluginkit', '-r', widget], env=s.env)
+assert not legacy_widget_registered(), 'legacy fixture must start with an unregistered widget'
+
+
+def saved_uninstall_definition(caskroom, version, rendered_source, widget_target):
+    """The files holding the uninstall definition Homebrew saved at install.
+
+    Homebrew reads Casks/<token>.json, .internal.json or .rb, in that order,
+    from the newest .metadata/<version>/<timestamp> directory. Homebrew saves
+    Ruby source verbatim. Compact JSON uses its own "artifacts" or, when
+    omitted, the "uninstall_artifacts" in .metadata/INSTALL_RECEIPT.json.
+    This check requires a saved operation even if Homebrew can use the tap.
+    """
+    token = caskroom.name
+    metadata = caskroom / '.metadata'
+    saved = sorted(metadata.glob('*/*'))
+    assert len(saved) == 1 and saved[0].is_dir(), f'expected exactly one saved definition directory: {saved}'
+    selected = saved[0]
+    saved_version = selected.parent.name
+    assert saved_version == version, f'the saved definition is for version {saved_version}, not {version}: {selected}'
+    candidates = [selected / 'Casks' / f'{token}.{extension}' for extension in ('json', 'internal.json', 'rb')]
+    definition = next((path for path in candidates if path.exists()), None)
+    assert definition is not None and definition.is_file(), \
+        f'no saved definition for {token} below {selected}: {sorted(map(str, selected.rglob("*")))}'
+
+    files = [definition]
+    receipt = metadata / 'INSTALL_RECEIPT.json'
+    recorded, recorded_version = None, None
+    if receipt.is_file():
+        files.append(receipt)
+        recorded = json.loads(receipt.read_text())
+        assert isinstance(recorded, dict), f'{receipt} is not an install receipt'
+        source = recorded.get('source', {})
+        assert isinstance(source, dict), f'{receipt} has invalid source metadata'
+        recorded_version = source.get('version')
+        assert recorded_version in (None, version), f'{receipt} belongs to version {recorded_version}, not {version}'
+
+    if definition.suffix == '.rb':
+        assert definition.read_bytes() == rendered_source, \
+            f'the legacy uninstall step must come from the rendered v{version} Cask source: {definition}'
+        return files
+
+    assert not definition.name.endswith('.internal.json'), \
+        f'a full API definition is not what a tap cask is saved as: {definition}'
+    installed = json.loads(definition.read_text())
+    assert isinstance(installed, dict), f'{definition} is not an installed-cask object'
+    declared_version = installed.get('version')
+    assert declared_version in (None, version), f'the saved definition is for version {declared_version}, not {version}'
+    assert recorded is None or not recorded.get('uninstall_flight_blocks'), \
+        f'{receipt} records Ruby uninstall blocks, which JSON cannot hold'
+
+    origin = definition
+    artifacts = installed.get('artifacts')
+    if artifacts is None:
+        assert recorded is not None, f'{definition} names no artifacts and {receipt} is missing'
+        assert recorded_version == version, f'{receipt} does not identify version {version}'
+        origin = receipt
+        artifacts = recorded.get('uninstall_artifacts')
+    assert isinstance(artifacts, list) and artifacts, f'{origin} saves no uninstall artifacts'
+
+    # Homebrew serializes uninstall keyword arguments as a single hash in an array.
+    message = f'the installed Cask must contain the exact legacy uninstall step: {origin}'
+    scripts = []
+    for artifact in artifacts:
+        assert isinstance(artifact, dict), message
+        if 'uninstall' not in artifact:
+            continue
+        directives = artifact['uninstall']
+        assert artifact.keys() == {'uninstall'} and isinstance(directives, list) and len(directives) == 1, message
+        assert isinstance(directives[0], dict), message
+        if 'script' in directives[0]:
+            scripts.append(directives[0]['script'])
+    assert len(scripts) == 1 and isinstance(scripts[0], dict), message
+    script = scripts[0]
+    expected_args = ['-c', 'if [ -d "$1" ]; then /usr/bin/pluginkit -r "$1"; fi',
+                     'agentdeck-widget-uninstall', str(widget_target)]
+    assert (script.get('executable') == '/bin/sh' and script.get('args') == expected_args
+            and script.get('sudo', False) is False and script.get('must_succeed', True) is True), message
+    return files
+
+
+old_info = (s.app / 'Contents/Info.plist').read_bytes()
+old_receipt = s.receipt.read_bytes() if s.receipt.exists() else None
+legacy_definitions = saved_uninstall_definition(s.caskroom, legacy, legacy_source, widget_target)
+old_definitions = {path: path.read_bytes() for path in legacy_definitions}
+assert plistlib.loads(old_info)['CFBundleShortVersionString'] == legacy
+s.render('1.2.4')
+legacy_output = s.command('upgrade', success=False, timeout=300)
+assert 'remove: no plugin at' in legacy_output, legacy_output
+assert (s.app / 'Contents/Info.plist').read_bytes() == old_info
+run(['/usr/bin/codesign', '--verify', '--deep', '--strict', s.app], env=s.env)
+assert s.versions() == [legacy], s.versions()
+assert saved_uninstall_definition(s.caskroom, legacy, legacy_source, widget_target) == legacy_definitions
+assert {path: path.read_bytes() for path in legacy_definitions} == old_definitions, \
+    'the failed upgrade changed the saved Cask definition or its Homebrew receipt'
+assert (s.receipt.read_bytes() if s.receipt.exists() else None) == old_receipt
+
+# Run the old Release bundle's real launch path. Its own startup registers
+# its nested widget; issuing pluginkit -a here would not prove the recovery.
+launch_tmp = s.directory / 'launch-tmp'
+launch_tmp.mkdir()
+launch_env = {'HOME': str(runner_home), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'TMPDIR': str(launch_tmp)}
+executable = s.app / 'Contents/MacOS' / plistlib.loads(old_info)['CFBundleExecutable']
+with (s.directory / 'legacy-launch.log').open('w') as launch_log:
+    app_process = subprocess.Popen([executable], env=launch_env, start_new_session=True,
+                                   stdout=launch_log, stderr=subprocess.STDOUT)
+    children.append(app_process)
+    deadline = time.monotonic() + 30
+    while not legacy_widget_registered():
+        assert app_process.poll() is None, 'legacy app exited before registering its widget'
+        assert time.monotonic() < deadline, 'legacy app launch did not register its widget'
+        time.sleep(0.25)
+    os.killpg(app_process.pid, signal.SIGTERM)
+    app_process.wait(timeout=15)
+
+assert legacy_widget_registered(), 'legacy app quit without retaining widget registration'
+s.command('upgrade', timeout=300)
+assert s.version() == '1.2.4' and s.versions() == ['1.2.4']
+receipt = s.record()
+assert (receipt['channel'], receipt['executable']) == ('homebrew_cask', str(s.installed_helper)), receipt
 
 print('Cask real Homebrew regression: PASS', flush=True)
 PY
