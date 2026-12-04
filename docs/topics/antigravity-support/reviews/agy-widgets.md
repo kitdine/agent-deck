@@ -42,6 +42,8 @@ Xcode 26.4 在合成 HOME、App Group 与隔离 DerivedData 中编译并运行�
 
 ✅ 结论: PASS
 
+- **Completion gate**: `VERIFIED`
+
 复评前后均在 `feature/antigravity-support` 的 `f8eb9bd00d7b57c8e6cd246a18ce65ec45cd47ef`，基线树为 `a848c55ece083dff6e7a87243ff67df39980a92e`，暂存区为空。15 个产品路径的 SHA-256 为 `263b94033c09edcd062c3b78a2048db2a28029d5e88109c959b05220f11c891f`。Claude Code 达到用量上限后，由 Codex Standard GPT‑6.2 Astra `medium` 在新的只读工位复评，与 Sol 开发工位独立。交付证据继续绑定本候选。
 
 - **T8-R1-F1 已关闭。** 两个时间线测试用独立的中英文预期覆盖五种失效原因及四种不可用路由。Small 和 Medium 逐项核对主槽状态与失效页脚，Large 覆盖两种槽顺序。源码对照确认通用文案替换、签出和非订阅文案互换会使断言失败。既有窗口、登录、健康同伴及恢复断言仍有效。[时间线测试](../../../../apps/macos/AgentDeckWidgetTests/WidgetTimelineTests.swift)

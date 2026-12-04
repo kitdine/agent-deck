@@ -639,7 +639,7 @@ final class MenuBarPanelTests: XCTestCase {
 						XCTAssertEqual(document.frame.width, CGFloat(Int(width)!), accuracy: 0.5, label)
 						XCTAssertLessThanOrEqual(document.frame.height, rendered.scroll!.contentView.bounds.height + 0.5, "\(label): the rendering holds the whole page")
 						let seen = try text(rendered.view, language)
-						checkGeometry(seen, in: rendered.view.bounds.size, label)
+						try checkGeometry(seen, in: rendered.view, language, label)
 						let joined = compact(seen.map(\.string).joined())
 						let wanted = ([model.hero.amount.text] + expected(model)).flatMap(numbers)
 						let missing = try wanted.filter { try !joined.contains($0) && !readsInPlace($0, rendered, language) }
@@ -1626,21 +1626,61 @@ final class MenuBarPanelTests: XCTestCase {
 	/// Vision pads its boxes by a few points that differ between machines: the
 	/// 14 pt gutter has been read at 8.7 pt, and two lines 3 pt apart as 34 %
 	/// overlapped. The limits leave that much room and no more.
-	private func checkGeometry(_ seen: [Seen], in size: CGSize, _ label: String) {
-		let texts = seen.filter { $0.string.filter { $0.isLetter || $0.isNumber }.count > 1 }
+	///
+	/// A whole-page read can also give one line a box several lines tall: on
+	/// macos-26 a session's 11 pt `1 hour ago` came back 38 pt high, over the
+	/// duration drawn 7 pt above it. A pair over the limit is read again from
+	/// the pixels of its two boxes alone, and passes only when both texts are
+	/// found there in separate boxes within the same limit. Text that is really drawn
+	/// over other text still overlaps, or is not read, in that second pass.
+	private func checkGeometry(_ seen: [Seen], in view: NSView, _ language: String, _ label: String) throws {
+		let texts = seen.filter(isText)
 		XCTAssertGreaterThan(texts.count, 10, label)
-		let inset = 8 / size.width
+		let inset = 8 / view.bounds.width
 		for (index, item) in texts.enumerated() {
 			XCTAssertGreaterThanOrEqual(item.frame.minX, inset, "\(label): \(item)")
 			XCTAssertLessThanOrEqual(item.frame.maxX, 1 - inset, "\(label): \(item)")
-			// OCR sometimes reads the end of a line a second time.
-			for other in texts.dropFirst(index + 1) where !item.string.hasSuffix(other.string) && !other.string.hasSuffix(item.string) {
-				let overlap = item.frame.intersection(other.frame)
-				let area = overlap.isNull ? 0 : overlap.width * overlap.height
-				let smaller = min(item.frame.width * item.frame.height, other.frame.width * other.frame.height)
-				XCTAssertLessThanOrEqual(area, 0.4 * smaller, "\(label): \(item) | \(other)")
+			for other in texts.dropFirst(index + 1) where crowds(item, other) {
+				let again = try readsApart(item, other, view, language)
+				XCTAssertTrue(again.apart, "\(label): \(item) | \(other); read again from their pixels: \(again.seen)")
 			}
 		}
+	}
+
+	private func isText(_ seen: Seen) -> Bool { seen.string.filter { $0.isLetter || $0.isNumber }.count > 1 }
+
+	/// Whether two boxes overlap by more than 40 % of the smaller one. OCR
+	/// sometimes reads the end of a line a second time.
+	private func crowds(_ item: Seen, _ other: Seen) -> Bool {
+		guard !item.string.hasSuffix(other.string), !other.string.hasSuffix(item.string) else { return false }
+		let overlap = item.frame.intersection(other.frame)
+		let area = overlap.isNull ? 0 : overlap.width * overlap.height
+		return area > 0.4 * min(item.frame.width * item.frame.height, other.frame.width * other.frame.height)
+	}
+
+	/// Reads the region the two boxes cover, plus 4 pt, on its own.
+	private func readsApart(_ item: Seen, _ other: Seen, _ view: NSView, _ language: String) throws -> (apart: Bool, seen: [Seen]) {
+		let size = view.bounds.size
+		// Vision's boxes are normalized with their origin at the bottom left.
+		let union = item.frame.union(other.frame)
+		let region = CGRect(x: union.minX * size.width, y: (1 - union.maxY) * size.height,
+			width: union.width * size.width, height: union.height * size.height).insetBy(dx: -4, dy: -4).intersection(view.bounds)
+		guard !region.isNull, region.width > 8, region.height > 8 else { return (false, []) }
+		let again = try text(view, language, in: region).filter(isText)
+		let first = compact(item.string)
+		let second = compact(other.string)
+		let recognized = again.map { compact($0.string) }
+		// Vision can also repeat a line at the same left edge with its last glyph omitted.
+		let truncatedDuplicate = min(first.count, second.count) >= 6
+			&& (first.dropLast() == second || second.dropLast() == first)
+			&& abs(item.frame.minX - other.frame.minX) * size.width < 1
+		let found = recognized.indices.contains { index in
+			recognized[index].contains(first) && recognized.indices.contains {
+				($0 != index || truncatedDuplicate) && recognized[$0].contains(second)
+			}
+		}
+		let clear = again.indices.allSatisfy { index in again.dropFirst(index + 1).allSatisfy { !crowds(again[index], $0) } }
+		return (found && clear, again)
 	}
 
 	/// Digits with their unit: what Vision reads reliably in every language.

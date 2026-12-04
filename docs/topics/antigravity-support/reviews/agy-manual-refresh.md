@@ -204,7 +204,9 @@ Round 8 复评结论继续绑定该候选。完成门禁为 `NOT_VERIFIED 2/3`�
 
 📊 综合评分 100/100
 
-✅ 结论为 PASS
+✅ 结论: PASS
+
+- **Completion gate**: `NOT_VERIFIED`
 
 - **T5-R1-F1 至 T5-R6-F1** 维持关闭，无新增发现。起止候选均为上述 HEAD、26 路径及摘要。排除唯一变动的测试文件可重建 Round 8 候选的 25 路径摘要。
 - 逐字节核对确认全部 13 次采集及原断言保留。虚拟墙钟按入口递增，内核 boot ID、单调戳、SQLite 事务、守卫镜像和 200 ms 预算路径仍参与测试。共享读取池在 `synctest` 外初始化，采集写连接在调用结束前关闭。
@@ -234,7 +236,9 @@ HEAD 保持 `27e3b0f2fc440bc28f564a420775a2c22e627a67`。26 路径候选 SHA-256
 
 📊 综合评分 100/100
 
-✅ 结论为 PASS
+✅ 结论: PASS
+
+- **Completion gate**: `NOT_VERIFIED`
 
 - **T5-R1-F1 至 T5-R6-F1** 维持关闭，无新增发现。起止候选为上述 HEAD、26 路径及摘要。按闭包差异重建 Round 9 摘要，排除该测试文件重建 Round 8 摘要。原生命周期用例字节一致。
 - `synctest` 的范围限于采集及其 200 ms 上下文。入口墙钟和单调戳仍在外部采样，boot ID 仍从 Darwin 内核读取。真实文件锁和 SQLite 断言保留，包括未准备返回 `Unavailable` 且未创建锁、争用返回 `Busy` 和零窗口。模拟争用后等待重试时，现有 `Busy` 断言在 200 ms 虚拟截止处拒绝结果。[守卫夹具](../../../../internal/quota/antigravity_statusline_test.go) · [立即返回分支](../../../../internal/quota/quota_delivery_guard.go)
@@ -266,7 +270,9 @@ Worker 的 27 路径候选 `8048e66216b2b2e962ecbed1a4f2ce2b82b61bd71745ef0f6202
 
 📊 综合评分 100/100
 
-✅ 结论为 PASS
+✅ 结论: PASS
+
+- **Completion gate**: `NOT_VERIFIED`
 
 - **T5-R1-F1 至 T5-R6-F1** 维持关闭，无新增发现。起止清单一致，绑定上述 HEAD、27 路径及摘要。独立重建了 Round 10 与 Worker 候选，确认相较 Round 10 的另外 25 路径逐字节一致。
 - 真实文件见证及存活检查先于一秒截止。取消原因和实际返回时间决定结果，提前、迟到、缺失或原因错误都会失败。同时就绪情形按时间戳判断，启动、回收和错误清理均有界。原认证及后代存活断言保留。两次 Codex 刷新独立计时，首轮用量节奏和后续仅身份到期跳过断言保持。
@@ -294,7 +300,9 @@ Quota vet、隐私、空白、三个夹具的 gofmt、差异及编译输入检�
 
 📊 综合评分 100/100
 
-✅ 结论为 PASS
+✅ 结论: PASS
+
+- **Completion gate**: `VERIFIED`
 
 - **T5-R1-F1 至 T5-R6-F1** 维持关闭，无新增发现。起止均匹配上述 HEAD、27 路径及摘要。回换独立节拍测试函数重建 Round 11 摘要，确认唯一增量为该函数内三行增加、两行删除。
 - 准入对照在相同且有效的 SQLite core、锁、门禁及探针下确认 42.6 秒被拒，周期和探针次数为零，约 50 秒的新预算首轮通过。历史失败无调用前的实测。现逐轮计时，原模拟时钟、到期掩码、探针次数、独立退避、退出登录、配对关联及 11 秒预算退役对照均保留。[调度夹具](../../../../internal/quota/refresh_codex_schedule_test.go) · [准入](../../../../internal/quota/refresh_schedule.go)
