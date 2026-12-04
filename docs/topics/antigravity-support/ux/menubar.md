@@ -5,7 +5,7 @@ created: 2026-12-01
 
 # Antigravity — 菜单栏
 
-Stage: final（已与审定的 [architecture.md](../architecture.md) §8 完成对账，无实质变更，复用 Round 3 评审与原型证据）
+Stage: final，2026-12-03 修订草案（未修订条款沿用 Stage 7a 与 [architecture.md](../architecture.md) §8 的对账及 Round 3 评审与原型证据。§3 标题行、§4 的刷新相关四行、§5「手动动作说明」和 §6 末行按官方 `agy usage` 修订，待重新评审，不沿用旧评审结论）
 
 在菜单栏查看 Antigravity 的用量、会话、原生额度和登录关联。沿用 v0.8.0 面板、[统一额度卡](../../claude-local-quota/ux/menubar.md#2-与-codex-的对齐)和[主题需求](../requirements.md)。Go 发布脱敏视图。面板看到的是当前投影和最近有效观测。
 
@@ -25,7 +25,7 @@ Stage: final（已与审定的 [architecture.md](../architecture.md) §8 完成�
 | 未知占比和重置 | `agy=unknown_percent` | 投影含原始余量时，百分比仍为 `—`，轨道无填充，保留未知重置理由并省略余量行。[未知 en](prototype/menubar-unknown_percent-en-dark-280.png) · [未知 zh](prototype/menubar-unknown_percent-zh-light-280.png) |
 | Credits 与重置次数 | `agy=credits` | 两个独立左标签右值行，与窗口及登录分开。[Credits en](prototype/menubar-credits-en-dark-280.png) · [Credits zh](prototype/menubar-credits-zh-light-280.png) |
 
-额度场景均追加 `tab=quota`。截图展开滚动内容以显示整张卡，宽度和原生窗口内的垂直滚动分别验收。浏览器标本验证布局、文案和交互顺序。原生无障碍读序、字体和跨进程刷新由 G1、G2、G4 和隔离测试验证。[标本 manifest](prototype/manifest.json)
+额度场景均追加 `tab=quota`。2026-12-03 修订已把共享原型的 `policy` 文案改为 §5 的新说明，并用现有生成器重出含该说明的 23 张额度页标本（上表 16 张及 `menubar-confirmed` 的其余 7 个语言、外观和宽度组合）。复评修复后按 §5 资格文案再次重出同一组 23 张。这些标本待随修订复评，用量与会话标本不受影响、保留原字节。截图展开滚动内容以显示整张卡，宽度和原生窗口内的垂直滚动分别验收。浏览器标本验证布局、文案和交互顺序。原生无障碍读序、字体和跨进程刷新由 G1、G2、G4 和隔离测试验证。[标本 manifest](prototype/manifest.json)
 
 ## 2. 布局与筛选
 
@@ -40,7 +40,7 @@ Stage: final（已与审定的 [architecture.md](../architecture.md) §8 完成�
 
 | 卡片区域 | 显示规则 |
 | --- | --- |
-| 标题和来源 | 标题 `Antigravity`。右侧取有效合并窗口最新观测的相对读取时间，过期另加标记，失效写 `—`。悬停和无障碍名称携带识别出的来源名；未知来源只播报时距。窗口行的读取时距与卡头不同才重复标时，自己的来源随提示。后台检查、文件 mtime 和旧缓存重放都不推进观测时间。 |
+| 标题和来源 | 标题 `Antigravity`。右侧取有效合并窗口最新观测的相对读取时间，过期另加标记，失效写 `—`。悬停和无障碍名称携带识别出的来源名；未知来源只播报时距。窗口行的读取时距与卡头不同才重复标时，自己的来源随提示。本地检查、文件 mtime 和旧缓存重放都不推进观测时间，只有状态栏捕获或官方额度查询（人工或计划读取）的新观测才推进。 |
 | 套餐 | 有经验证且安全的额度侧套餐时按统一规则使用胶囊，重复的登录套餐省略。额度侧缺失时仅当当前已识别身份、全窗口同账号、至少有一窗，且身份套餐可安全单值显示时使用身份侧胶囊。读数不提供套餐时省略套餐行，冲突、不可安全显示仍沿用现有提示，有限的安全原值依统一规则只出现在登录明细中。 |
 | 失败和窗口 | 同代普通刷新失败可保留有效旧窗口，失败行位于窗口之前，年龄超限时显示过期。缺窗时用原因行。禁用桶省略，未知百分比显示 `—` 和无填充。未知重置在原倒计时列使用 `resets_at_reason` 的本地化理由，例如「该客户端不提供此字段 / this client does not report it」，无理由时用 `—`。已报告的重置时刻到期后才显示「即将重置」。 |
 | 原始余量 | 合法非负整数 `remaining_amount` 无单位，只留在 JSON 投影。菜单栏省略余量行和单位，百分比未知时对应位置仅显示 `—`。未知池、跨度、精度各自保留未知。 |
@@ -51,12 +51,12 @@ Stage: final（已与审定的 [architecture.md](../architecture.md) §8 完成�
 
 | 状态 | 行为与反馈 |
 | --- | --- |
-| 原生个人路由静态适用，首次尚未观测 | `never_probed`。卡片无数字，提供「手动刷新」现有动作和被动捕获说明。静态默认 OAuth 路由与 onboarding 只能说明适用性，不能证明登录。 |
+| 原生个人路由静态适用，首次尚未观测 | `never_probed`。卡片无数字，提供「手动刷新」现有动作、计划读取和被动捕获说明。静态默认 OAuth 路由与 onboarding 只能说明适用性，不能证明登录。 |
 | StatusLine 捕获 | 被授权命令链产生窗口。当前 `identified`、未过期且全部窗口对同一账号有证据才显示已确认。单个窗口缺少证据时仍可显示合格读数，关联未确认。 |
-| 正在手动刷新 | 复用顶栏全局刷新图标按钮。任一页签的人手点击均可经门禁触发一次原生 `/quota`，同账号当前证据明确适用时在同一预算内再查一次 `/credits`。保留当前合格窗口和年龄，忙时抑制重复启动，失败后可重试。 |
+| 正在手动刷新 | 复用顶栏全局刷新图标按钮。任一页签的人手点击在读取开启、已选、路由适用时可触发一次额度查询。`agy` 1.5.22 及以上且有已登记 usage 形状时为 `agy usage --json`，明确识别且有已登记形状的旧版为 `/quota`，版本未知、不受支持或缺少登记形状时不查询并显示现有失败原因。同账号当前证据明确适用时在同一预算内再查一次 `/credits`。保留当前合格窗口和年龄，忙时抑制重复启动，失败后可重试。 |
 | `⌘R` | 保留现有快捷键的全局刷新入口，并在分发时区分按钮动作与快捷键。`⌘R` 对 Antigravity 只更新本地投影。Codex 和 Claude 继续使用各自在原生 `requestFullRefresh(trigger: .manual)` 中的行为。 |
-| 被动可用、手动尚未完成 | 点击菜单栏、App 启动、FSEvents、30 秒检查及额度间隔只更新本地投影和时效。StatusLine 自己产生新观测时可更新卡片。在额度页提示手动入口，不把定时检查显示为主动查询。 |
-| 手动 `/quota` 合格但无可比较账号 | 显示新窗口并标未确认，既有 StatusLine 邮箱证据不能转给手动窗口。 |
+| 计划读取与本地检查 | App 启动、唤醒、来源变化和定时完整刷新及 30 秒检查共用同一到期判断，未到期时只更新本地投影和时效，重复触发不多查。`⌘R` 和 Provider 切换对 Antigravity 只读本地。读取开启、已选、路由适用、`agy` 1.5.22 及以上且有已登记 usage 形状时，读取间隔到期且没有足够新的读数时后台最多执行一次 `agy usage --json`，结果像其他官方读数一样更新窗口与读取时间，不显示进行中状态，失败时按现有失败行和退避处理。旧版只读本地。StatusLine 自己产生新观测时可更新卡片。额度页按 §5 说明计划读取与手动入口。 |
+| 官方额度查询合格但无可比较账号 | 显示新窗口并标未确认，既有 StatusLine 邮箱证据不能转给人工或计划读取的窗口。 |
 | `signed_out` | 仅明确认证提示或明确签出的 StatusLine 才证明退出。手动命令立即取消回收，卡片显示未登录并清除旧窗口、套餐关联和测量；重新登录由用户在原生客户端完成，面板不弹认证输入。 |
 | 首次 `non_subscription` | `modelProvider == "gemini"` 优先。`applicable: false`、`applicable_reason: non_subscription`，`failure` 与 `quota_context` 均为空。只呈现「不适用」和 Gemini API key 原因。 |
 | GCP、企业、ADC 或未知路由 | 经验证的非个人路线不适用；未知配置表示不可判定，暂停主动、捕获与采样，隐藏不允许投影的数值。仅确认实际改道时永久作废旧上下文。 |
@@ -76,7 +76,7 @@ Stage: final（已与审定的 [architecture.md](../architecture.md) §8 完成�
 | 顶栏刷新无障碍标签 | 手动刷新 | Manual Refresh |
 | 顶栏刷新 tooltip | 手动刷新。⌘R 仅读取 Antigravity 本地状态。 | Manual Refresh. ⌘R reads Antigravity locally. |
 | 暂无读数 | 尚未读到额度 | Quota not observed yet |
-| 手动动作说明 | 状态栏可在使用时提供读数。仅「手动刷新」会查询 Antigravity 额度。 | The status line can supply readings during use. Only Manual Refresh queries Antigravity quota. |
+| 手动动作说明 | 状态栏可在使用时提供读数。读取开启、已选 Antigravity、路由适用，且 agy 1.5.22 及以上的响应格式已受支持时，按读取间隔查询额度，已有较新的读数时跳过。「手动刷新」同样需要路由适用，以及受支持的版本和响应格式。 | The status line can supply readings during use. When quota reading is on, Antigravity is selected, the route is eligible, and the response format of agy 1.5.22 or later is supported, quota is queried at the read interval unless a recent reading exists. Manual Refresh also requires an eligible route and a supported version and response format. |
 | 刷新失败/解析失败 | 探测失败 / 输出格式无法识别 | probe failed / output shape not recognized |
 | 不可用与未知百分比 | 不可用 / — | Unavailable / — |
 | 未知重置 | 该客户端不提供此字段 / — | this client does not report it / — |
@@ -106,4 +106,4 @@ Stage: final（已与审定的 [architecture.md](../architecture.md) §8 完成�
 | `plan`、`plan_reason`、`plan_display`、`reset_allowance`/原因、`observed_reset_at`、可选已验证 Credits 状态/来源 | 卡头与登录套餐去重；重置次数及 Credits 分开，不能供应的安全字段按缺省省略。 |
 | `identity` 状态、新鲜度/到期、脱敏邮箱、可安全组织/套餐、最近读取原因、`identity.quota_association`、`attribution_confirmed` | 登录两行，Go 在裁减前按全部窗口确认，Swift 不接收邮箱原值或比较摘要。 |
 | `quota_context.invalidated_at`、`reason=context_changed\|signed_out\|non_subscription\|identity_key_reset`、发布资格/代次 | 丢弃旧读数和阻止迟到数据显示，永久失效与临时门禁分别处理。 |
-| 人工来源的刷新触发和同一次完成状态、可用性错误、原生执行门禁 | 按钮有界等待、失败与重试，30 秒检查与后台不启动 Antigravity 命令。 |
+| 人工来源的刷新触发和同一次完成状态、计划读取结果、可用性错误、原生执行门禁 | 按钮有界等待、失败与重试。30 秒检查不各自启动命令，后台只在计划读取到期时运行一次 `agy usage --json`。 |

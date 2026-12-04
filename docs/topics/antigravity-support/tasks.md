@@ -39,7 +39,8 @@ created: 2026-12-01
 
 - 实现交接以 `51a1acfabf8375830c8dd9aa52364cc0366acfef`（Core Schema 39）及架构 Round 2 为基线。依赖项通过评审后交接，复用其已验证接口。共享文件以下文各切片所列符号划界。任务 6 和 7 可在其前置任务交接后并行，按 `internal/desktop` 中采样服务与订阅投影的不同文件工作。[架构复评](reviews/architecture.md)
 - 四份 UX 已在 Stage 7a 无实质变更升格为 `final`。各评审记录的 Stage 7a 条目已登记与架构 §8 的最终对账，以及框架评审、原型与门禁证据的复用。后续如有行为、文案、契约或标本的实质变化，须重新完成对应 UX 定稿与评审。[CLI](reviews/ux-cli.md) · [菜单栏](reviews/ux-menubar.md) · [Settings](reviews/ux-settings.md) · [Widget](reviews/ux-widget.md) · [文档工作流](../../documentation-workflow.md)
-- 隔离 home、XCTest 宿主、状态根、SQLite/JSONL 和版本化脱敏夹具，注入记录 argv、env、时钟及调用次数的执行器。代理和自动化一律禁止执行真实 `agy -p`，包括主动入口的测试。禁止读取真实账号、Keychain、Gemini CLI 凭据、T3 ACP 状态或调用厂商接口，Antigravity 无新增 OTel 接入。G1–G4 仅由真实操作者执行，结果按门禁分别登记。[需求与验收](requirements.md)
+- 2026-12-03 用户修订后，CLI、菜单栏、Settings 按官方 usage 方案重新完成受影响范围的定稿与评审。任务 5–8 记录各自已签名交付的范围，官方 usage 增量由任务 9 收口。
+- 隔离 home、XCTest 宿主、状态根、SQLite/JSONL 和版本化脱敏夹具，注入记录 argv、env、时钟及调用次数的执行器。代理验证和自动化测试统一使用模拟原生命令。真实 CLI 的版本、额度查询和身份验证由操作者按 G1–G4 分别登记。原始凭据和厂商账号接口沿用需求的隐私边界。[需求与验收](requirements.md)
 - Go 统一使用 `scripts/run-go-test.sh`。切片开发与评审用下列定向命令，`-run 'Antigravity'` 匹配相应新增顶层回归测试并核对实际命中。任务 1、7、8 各自完成受影响的 Swift 编译与定向 XCTest。完整 Go、涉及的 race、原生套件与构建按项目矩阵在最终相关候选 PASS 后合并执行一次，见任务 9。CLT verifier 证据仅覆盖合成 wire 契约。隐私检查使用 `bash scripts/check-privacy.sh`。证据绑定候选内容，精确提交上的等效 CI 可复用。[项目验证矩阵](../../../.agent-instructions/project-rules.md#testing-and-verification--测试与验证)
 
 ### 共用验证命令
@@ -192,6 +193,9 @@ agentdeck_slice_xctest() (
 ### 9. `agy-integration`
 
 - 依赖 `agy-quota-measurement`、`agy-widgets` 及其已通过评审的前置任务。覆盖架构 §8–§9 和四份 UX 的实际入口。文件范围为 `cmd/agentdeck/` 的隔离集成与已有 `*_pty_darwin_test.go`、`internal/desktop/fixtures_test.go` 与 `desktop/fixtures/v1/`、Swift App/Shared/Widget 测试和两份稳定规格。使用同一套三个来源、旧/新 schema、会话、额度和投递 fixture，串接扫描、CLI、菜单栏、Settings 与三尺寸 Widget。对照文案、窗顺序、原因/缺值、全量归属、实际观察年龄、客户端范围、测量、告警、刷新权限、迁移与可移植备份。种下原始身份、命令、路径、私有内容和余额哨兵，逐个检查其发布/便携边界。用产物生成器复现受影响金标。
+- **官方 usage 修订增量。** 按架构 §4.4–4.6 和 §5.2，补齐 `internal/quota/` 的 Antigravity 执行器、刷新调度、版本与响应夹具，以及 `cmd/agentdeck/` 的入口集成保护。同步 `apps/macos/AgentDeckApp/DesktopCopy.swift`、`Localizable.xcstrings` 及对应 `DesktopCopyTests.swift` 的计划读取说明。菜单栏和 Settings 原型使用原有生成器，校对受影响文案、对应标本和 manifest。
+- **增量验收。** 合成测试覆盖可信执行文件的版本能力复用和更换、版本或响应证据不足时的处置、旧版显式人工分支、计划读取到期及新鲜读数抑制、重复的 30 秒评估、单飞、退避、取消、发布前资格复验及认证快退。计划入口仅使用受支持的 `agy usage --json`，验证 Credits 与采样仍按各自的现有入口处理。分别用 Go 定向普通和 race 检查、受影响的 `DesktopCopyTests`、原型复现及 G1 签认结果覆盖增量。合并验证复用仍适用的前序证据。
+- 用同一隔离夹具验证冷启动、版本退避和在途换号。只有已登记旧版形状且能力缓存为空时，显式人工入口可识别并使用已批准的旧版分支。同一可信二进制的临时 `unknown` 在版本退避后重新探测。已确认的 `unsupported` 保留至文件身份或形状登记集合变化。启动和完整刷新进入 `periodic` 时与 30 秒评估共享单一到期判断。`localOnly` 与 `legacyManual` 只读该端本地状态。计划读取在途时从账号 A 切到 B，迟到的 A 观测不能恢复窗口或确认归属。
 - 验收 L3。CLI 依据 `ux/prototype/cli-transcripts.txt` 比对 UTF-8/换行、stdout/stderr 和退出码。48×10、80×24、120×40 与 resize 走真 PTY，核对非 TTY/禁色回退、CJK/组合字/emoji、选择与滚动、Esc/Ctrl-C/EOF/SIGWINCH 清理，覆盖新端与 Codex/Claude 旧语义。定向运行 `scripts/run-go-test.sh ./cmd/agentdeck ./internal/desktop -run 'Antigravity|PTY|TestCanonicalFixturesAreReproducibleProducerOutput'`。通过最后相关评审后按下列命令汇总并绑定确切候选，原生 XCTest 与真实操作者结果分别登记。
   - `scripts/run-go-test.sh ./...`
   - `scripts/run-go-test.sh -race -p 1 -timeout=30m ./internal/platform ./internal/store ./internal/ingest ./internal/scanruntime ./internal/watch ./internal/activity ./internal/usage ./internal/session ./internal/sessionorigin ./internal/extension ./internal/doctor ./internal/usagehook ./internal/quota ./internal/desktop ./internal/backup ./cmd/agentdeck`
@@ -203,7 +207,7 @@ agentdeck_slice_xctest() (
 
 | 门禁 | 关联切片 | 独立证据与阻断 |
 | --- | --- | --- |
-| G1 手动额度刷新 | `agy-manual-refresh`、`agy-desktop-app`、`agy-integration` | 操作者亲自在菜单栏和终端验证次数、同周期条件 Credits、脱敏响应形状、卡片及认证快退。核对启动、30 秒、⌘R、Provider 切换对 Antigravity 只读本地。未通过阻塞主动额度路径，现有本地降级继续适用。 |
+| G1 官方额度查询 | `agy-manual-refresh`、`agy-desktop-app`、`agy-integration` | 操作者登记官方 CLI 版本和脱敏 usage JSON，核对无提示、无新会话、手动查询次数、条件 Credits、卡片及认证快退。观察至少两个配置间隔，确认每个到期周期最多启动一次 usage，关闭读取或取消选择后停止。用已验证的旧版核对手动兼容与周期降级。未通过阻塞对应的主动额度路径。 |
 | G2 原生 StatusLine | `agy-statusline`、`agy-desktop-app`、`agy-integration` | 真实自定义栏验证独立授权、默认栏和原 stdout、故障透传、脱敏版本字段与停用恢复。未通过阻塞被动集成。 |
 | G3 WidgetKit | `agy-widgets`、`agy-integration` | 添加/编辑三尺寸，覆盖默认、交叉组合、None、重复、未选/关闭、缺值、裁减、双语、字号及读序。未通过阻塞原生 Widget 界面验收。 |
 | G4 登录隔离 | `agy-statusline`、`agy-manual-refresh`、`agy-quota-measurement`、`agy-desktop-app`、`agy-widgets`、`agy-integration` | 真实换号、退出及 API key 路由验证旧窗口/通知/测量与迟到观测失效，最新已提交 App Group 和新时间线无回填。未通过阻塞账号隔离与估值验收。 |

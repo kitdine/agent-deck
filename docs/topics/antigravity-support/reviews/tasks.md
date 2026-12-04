@@ -139,3 +139,35 @@ subject: tasks.md
 - **Evidence**: `bash scripts/check-topic-docs.sh antigravity-support`、`python3 scripts/check-docs.py`、`python3 scripts/check-review-records.py`、`make check-whitespace`、`git diff --check` 全部退出码 `0`；静态与工具链核验确认全部 Go `-run`、Swift `--filter` 与 `-only-testing` 精确命中目标测试。
 - **裁决说明**：裁决为 `PASS`，CEv1 门禁 `3/3 VERIFIED`，整套 7/7 设计文档全部通过，可进入 9 个实施切片的编码阶段。
 - **Completion gate**: `VERIFIED`
+
+## Round 4 — 2026-12-03
+
+### 官方 usage 修订独立评审
+
+✅ 结论: FAIL
+
+- 证据门禁：FAILED
+
+Codex Sol `high` 冷评审读取当前专题修订。协调侧核对文档 blob `5b749a25bcee433049e604c26b3c34552cf043fb`、原型清单（适用时）及 43 路径修订摘要 `a840dc3a2633d2896de8c95adfa4d185c9465e4dba03ccba7f4d28e59785670f`。本轮引用和发现绑定此内容状态。原评审历史继续保留。
+
+- **AGYU-TASK-R4-F1 · 增量验收遗漏恢复和在途换号。** 明确只有旧版已登记形状的冷启动、同一本机二进制在版本退避后恢复、共用周期入口与本地入口边界，以及 A 到 B 换号后拒绝迟到 A 窗口和归属。
+
+修订后的这部分契约需要重新独立评审。
+
+## Round 5 — 2026-12-03
+
+### 官方 usage 修订定向复评
+
+✅ 结论: PASS
+
+- 证据门禁：VERIFIED
+
+Codex GPT-6.2 Astra `high` 独立复评，重算 43 路径摘要 `fc290ab1a25a0c0aaa77e0db611ddc40889f2d6ea2f99306bdfbb70be4520820`，与派发候选一致。本文档 blob 为 `e6472764f40f1748d03edbb8645dfbe8a65e26f9`。复用已有文档结构和差异检查，实查原型清单。
+
+- **AGYU-TASK-R4-F1 已关闭。** Task 9 增量验收覆盖旧版冷启动、同一二进制暂时不可用后的恢复、周期和本地入口、在途换号冲突。
+
+本轮接受此文档的局部内容，范围契约证据随上游执行分流闭合。
+
+### 证据补记 — 2026-12-03
+
+原复评后只同步 Documents 的六个评审勾选。任务范围、前置与验收内容保留原复评结论，已核验同步前后的内容关联。 当前文档 blob 为 `ad7f5d2b60eaef89d96f263b51a9455d154fe0c0`，证据门禁已由待范围契约证据推进为 `VERIFIED`。

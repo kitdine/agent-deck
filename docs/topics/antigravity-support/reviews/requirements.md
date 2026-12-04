@@ -169,3 +169,45 @@ subject: requirements.md
 - **Evidence**: `git diff --check`、`make check-whitespace` 退出码 `0`；`git hash-object` 与声明 blob 完全一致；与 4 份 UX 契约及原型标本交叉核验无冲突。
 - **裁决说明**：Epoch 7 两项用户产品决策完整、准确落地，裁决为 `PASS`；CEv1 门禁 `3/3 VERIFIED`。
 - **Completion gate**: `VERIFIED`
+
+## Round 4 — 2026-12-03
+
+### 官方 usage 修订独立评审
+
+✅ 结论: FAIL
+
+- 证据门禁：FAILED
+
+Codex Sol `high` 冷评审读取当前专题修订。协调侧核对文档 blob `290f58e9351f92682f7b11d8fdd0c1d596f3f9a8`、原型清单（适用时）及 43 路径修订摘要 `a840dc3a2633d2896de8c95adfa4d185c9465e4dba03ccba7f4d28e59785670f`。本轮引用和发现绑定此内容状态。原评审历史继续保留。
+
+- **AGYU-REQ-R4-F1 · 旧版冷启动条件缺失。** 人工路径的版本探测被 usage 形状门禁拦截，只有已登记旧版形状时无法建立版本证据。计划路径与人工路径需要各自按相关登记形状准入。
+
+修订后的这部分契约需要重新独立评审。
+
+## Round 5 — 2026-12-03
+
+### 官方 usage 修订定向复评
+
+✅ 结论: FAIL
+
+- 证据门禁：FAILED
+
+Codex GPT-6.2 Astra `high` 独立复评，重算 43 路径摘要 `fc290ab1a25a0c0aaa77e0db611ddc40889f2d6ea2f99306bdfbb70be4520820`，与派发候选一致。本文档 blob 为 `0148a22065e31d1263e379d39c0caad89d3a610b`。复用已有文档结构和差异检查，实查原型清单。
+
+- **AGYU-REQ-R4-F1 已关闭。** 冷启动的版本探测条件已区分人工及计划路径。
+
+- **AGYU-REQ-R5-F1 · 登记形状的执行门禁。** §5 人工额度命令的执行条件遗漏与命令对应的登记形状。只登记旧版形状时，识别出 1.5.22 仍应执行零次额度命令。
+
+对应条款修订后定向复评。
+
+## Round 6 — 2026-12-03
+
+### 响应形状执行门禁复评
+
+✅ 结论: PASS
+
+- 证据门禁：VERIFIED
+
+Claude Code Opus 5.5 `medium` 独立核对 HEAD 和各文档 SHA-256，沿用本候选的 L0 检查。**AGYU-REQ-R5-F1 已关闭。** 人工刷新只有在所选命令对应的响应格式已登记时才执行额度命令。只登记旧版形状、识别出 1.5.22 时，额度和 Credits 命令均为零次。
+
+当前文档 blob 为 `9086952d65ec8f3ee2b2fae49526c34340260556`，CEv1 三项必需证据均适用。

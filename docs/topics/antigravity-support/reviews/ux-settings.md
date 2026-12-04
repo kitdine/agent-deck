@@ -97,3 +97,35 @@ subject: ux/settings.md
 
 - **影响评估**：已审定的 [architecture.md](../architecture.md)（Round 2 PASS `96/100`，提交 `51a1acfabf8375830c8dd9aa52364cc0366acfef`）§8 对账矩阵完整供给本文 §5 全部数据与交互需求（含 `desktop.quota-settings` additive 按端预览与多端恢复契约、禁止 Swift 直读原生配置），零拒绝项；正文行为、文案、布局与 14 张 Settings PNG 均无实质变更，仅将阶段标记由 `framework` 升格为 `final`。
 - **证据复用**：依 [documentation-workflow.md](../../../documentation-workflow.md) Stage 7a 规则复用 Round 2 `PASS`（97/100）及 CEv1 门禁证据，无须重跑宽范围评审。
+
+## Round 3 — 2026-12-03
+
+### 官方 usage 修订独立评审
+
+✅ 结论: FAIL
+
+- 证据门禁：FAILED
+
+Codex Sol `high` 冷评审读取当前专题修订。协调侧核对文档 blob `0e4955859b8958de0e75426e9677390b8c0bfe94`、原型清单（适用时）及 43 路径修订摘要 `a840dc3a2633d2896de8c95adfa4d185c9465e4dba03ccba7f4d28e59785670f`。本轮引用和发现绑定此内容状态。原评审历史继续保留。
+
+- **AGYU-SET-R3-F1 · 读取关闭仍声称手动可查。** 双语说明和已重出的标本保留立即查询保证，与读取关闭时禁止查询及已登记形状门禁冲突。同步文案、标本及生成断言。
+
+修订后的这部分契约需要重新独立评审。
+
+## Round 4 — 2026-12-03
+
+### 官方 usage 修订定向复评
+
+✅ 结论: PASS
+
+- 证据门禁：VERIFIED
+
+Codex GPT-6.2 Astra `high` 独立复评，重算 43 路径摘要 `fc290ab1a25a0c0aaa77e0db611ddc40889f2d6ea2f99306bdfbb70be4520820`，与派发候选一致。本文档 blob 为 `e06e188286d7c1498a6ab2f21354661e12b67324`。复用已有文档结构和差异检查，实查原型清单。
+
+- **AGYU-SET-R3-F1 已关闭。** 双语文案、生成器断言及读取关闭标本均说明查询取决于读取开关、选端、路由、版本和已登记形状。
+
+本轮接受此文档的局部内容，范围契约证据随上游执行分流闭合。
+
+### 证据补记 — 2026-12-03
+
+沿用原复评通过的 Settings 正文、双语文案和标本。上游执行门禁闭合，范围契约证据已齐。 当前文档 blob 为 `e06e188286d7c1498a6ab2f21354661e12b67324`，证据门禁已由待范围契约证据推进为 `VERIFIED`。

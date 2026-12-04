@@ -6,9 +6,9 @@ export const agyCopy = {
   zh: {
     manual: "手动刷新",
     manualHelp: "手动刷新。⌘R 仅读取 Antigravity 本地状态。",
-    policy: "状态栏可在使用时提供读数。仅「手动刷新」会查询 Antigravity 额度。",
+    policy: "状态栏可在使用时提供读数。读取开启、已选 Antigravity、路由适用，且 agy 1.5.22 及以上的响应格式已受支持时，按读取间隔查询额度，已有较新的读数时跳过。「手动刷新」同样需要路由适用，以及受支持的版本和响应格式。",
     settingsReading: "Codex 和 Claude 仅在 provider 为 official 时读取，使用本机已登录的客户端。Antigravity 仅适用于原生个人订阅路由。AgentDeck 不读取任何凭证。",
-    settingsPolicy: "Antigravity 后台只检查本地状态、已授权的状态栏读数和时效。仅手动刷新可主动查询额度。",
+    settingsPolicy: "读取开启、已选 Antigravity、路由适用，且 agy 1.5.22 及以上的响应格式已受支持时，按此间隔用官方 agy usage 读取额度，已有较新的读数时跳过。其他情况下后台只检查本地状态和状态栏读数。手动刷新同样需要读取开启、已选、路由适用，以及受支持的版本和响应格式。",
     neverProbed: "尚未读到额度",
     signedOut: "未登录订阅账号",
     apiKey: "Gemini API key 模式不提供订阅额度",
@@ -39,9 +39,9 @@ export const agyCopy = {
   en: {
     manual: "Manual Refresh",
     manualHelp: "Manual Refresh. ⌘R reads Antigravity locally.",
-    policy: "The status line can supply readings during use. Only Manual Refresh queries Antigravity quota.",
+    policy: "The status line can supply readings during use. When quota reading is on, Antigravity is selected, the route is eligible, and the response format of agy 1.5.22 or later is supported, quota is queried at the read interval unless a recent reading exists. Manual Refresh also requires an eligible route and a supported version and response format.",
     settingsReading: "Codex and Claude use their signed-in local client when the provider is official. Antigravity requires the native personal subscription route. AgentDeck reads no credentials.",
-    settingsPolicy: "In the background, Antigravity only checks local state, authorized status-line readings, and their age. Only Manual Refresh can query quota.",
+    settingsPolicy: "When quota reading is on, Antigravity is selected, the route is eligible, and the response format of agy 1.5.22 or later is supported, quota is read with the official agy usage command at this interval, skipped when a recent reading exists. Otherwise the background only checks local state and status-line readings. Manual Refresh also requires reading on, Antigravity selected, an eligible route, and a supported version and response format.",
     neverProbed: "Quota not observed yet",
     signedOut: "Not signed in to a subscription",
     apiKey: "Subscription quota unavailable in Gemini API key mode",

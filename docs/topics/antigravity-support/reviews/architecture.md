@@ -56,7 +56,7 @@ subject: architecture.md
 
 - **ARCH-R1-F7** `[P2]` [architecture.md:140-145](../architecture.md#L140-L145)（关联 [architecture.md:305](../architecture.md#L305)） — **`desktop quota-settings` 控制面缺少按端 StatusLine 预览/多端恢复的 Additive Wire 契约，且未切断 Swift 直读原生配置文件路径**
   - **行为风险**：现行 `desktop quota-settings` 仅有 Claude 单端布尔 `settings.statusline` 与单对象 `statusline_restore`；Swift `QuotaSettingsController` 直读 `~/.claude/settings.json`；且 `runDesktopQuotaSettings`/`runDesktopQuotaStatusLine` 现未持 `quota-refresh.lock`。
-  - **证据**：[cmd/agentdeck/quota.go:536-850](../../../../cmd/agentdeck/quota.go#L536-L850)、[EmbeddedHelperRunner.swift:1802-1895](../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L1802-L1895)、[QuotaSettingsController.swift:49-224](../../../../apps/macos/AgentDeckApp/QuotaSettingsController.swift#L49-L224)、[internal/quota/settings.go:34-99](../../../../internal/quota/settings.go#L34-L99)。
+  - **证据**：[quota-settings 评审基线](https://github.com/kitdine/agent-deck/blob/73e6f01dd1747cac714884ef89af1e7a70349282/cmd/agentdeck/quota.go#L553)、[quota-statusline 评审基线](https://github.com/kitdine/agent-deck/blob/73e6f01dd1747cac714884ef89af1e7a70349282/cmd/agentdeck/quota.go#L742)、[EmbeddedHelperRunner.swift:1802-1895](../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L1802-L1895)、[QuotaSettingsController.swift:49-224](../../../../apps/macos/AgentDeckApp/QuotaSettingsController.swift#L49-L224)、[internal/quota/settings.go:34-99](../../../../internal/quota/settings.go#L34-L99)。
   - 💡 **定向修复**：在 §4.3 与 §7.2 定义 `desktop.quota-settings` 的 additive v1 字段（`statusline_clients`、`statusline_restores`，同时保留旧单端字段兼容 Claude），明确禁止 Swift 直读 Antigravity `settings.json`，并指明控制面接入 `quota-refresh.lock` 与 `quota.Settings` 扩展。
   - **处置**：`-> open`
 
@@ -129,3 +129,46 @@ subject: architecture.md
 - **Evidence**: `make check-whitespace`、`git diff --check`、`bash scripts/check-topic-docs.sh antigravity-support`、`python3 scripts/check-docs.py` 全退出码 `0`；79/79 仓库链接有效、0 处 `TBD`；`sqlite3 :memory:` 实测 7 条 `ALTER TABLE`、`quota_antigravity_samples` 建表、约束与删除触发器全部通过。
 - **裁决说明**：裁决为 `PASS`，CEv1 门禁 `3/3 VERIFIED`，可进入 Wave D3（`tasks.md` 实施任务分解）。
 - **Completion gate**: `VERIFIED`
+
+## Round 3 — 2026-12-03
+
+### 官方 usage 修订独立评审
+
+✅ 结论: FAIL
+
+- 证据门禁：FAILED
+
+Codex Sol `high` 冷评审读取当前专题修订。协调侧核对文档 blob `8e8deaf4d3959850c5455a893e5f0463ccc45317`、原型清单（适用时）及 43 路径修订摘要 `a840dc3a2633d2896de8c95adfa4d185c9465e4dba03ccba7f4d28e59785670f`。本轮引用和发现绑定此内容状态。原评审历史继续保留。
+
+- **AGYU-ARCH-R3-F1 · 瞬时未知能力没有到期恢复。** 稳定文件上的 unknown 缓存既不是缺失也不是失效，退避到期后仍会一直命中。区分暂时 unknown 和已确认 unsupported，明确到期可恢复。
+- **AGYU-ARCH-R3-F2 · 共享周期入口契约冲突。** §4.1 把启动和 30 秒检查限定为本地，§4.4 允许这些入口走到期判断。当前 Swift 的普通完整刷新使用相同 periodic 优先级，两个条款会产生不同的子进程行为。
+
+修订后的这部分契约需要重新独立评审。
+
+## Round 4 — 2026-12-03
+
+### 官方 usage 修订定向复评
+
+✅ 结论: FAIL
+
+- 证据门禁：FAILED
+
+Codex GPT-6.2 Astra `high` 独立复评，重算 43 路径摘要 `fc290ab1a25a0c0aaa77e0db611ddc40889f2d6ea2f99306bdfbb70be4520820`，与派发候选一致。本文档 blob 为 `7d4d6ff73de1e650cabe64794f458c78bce5d3cf`。复用已有文档结构和差异检查，实查原型清单。
+
+- **AGYU-ARCH-R3-F1、AGYU-ARCH-R3-F2 已关闭。** 稳定二进制的临时 unknown 到期重探、unsupported 缓存和共享周期入口均已闭合。
+
+- **AGYU-ARCH-R4-F1 · 登记形状的执行门禁。** §4.4 人工分支只写 capability=usage 即执行，尚未与 §4.5–4.6 的响应形状执行门禁对齐。
+
+对应条款修订后定向复评。
+
+## Round 5 — 2026-12-03
+
+### 响应形状执行门禁复评
+
+✅ 结论: PASS
+
+- 证据门禁：VERIFIED
+
+Claude Code Opus 5.5 `medium` 独立核对 HEAD 和各文档 SHA-256，沿用本候选的 L0 检查。**AGYU-ARCH-R4-F1 已关闭。** 版本识别与额度命令准入分开，确认缺少对应形状时执行零次。实际返回结构不匹配才记录 `parse_failed`。
+
+当前文档 blob 为 `fca93bcffc816ddc4d75fb38dcdcf30d193db449`，CEv1 三项必需证据均适用。

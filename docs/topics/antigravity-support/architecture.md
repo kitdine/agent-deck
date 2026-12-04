@@ -5,7 +5,7 @@ created: 2026-12-01
 
 # Antigravity 本地支持 — 架构
 
-设计基线为 `51608645a9ffdf7f8e98415fa92a95d0c5447af0`（Core Schema 39）。以 [需求](requirements.md) 的 Epoch 7 边界和 [CLI](ux/cli.md)、[菜单栏](ux/menubar.md)、[Settings](ux/settings.md)、[Widget](ux/widget.md) 的框架为输入。下文标明基线缺口及其拟定契约。原生字段的证据范围为 `agy` 1.5.21，合成标本用于验证投影及交互。
+设计基线为 `51608645a9ffdf7f8e98415fa92a95d0c5447af0`（Core Schema 39）。以 [需求](requirements.md) 的 Epoch 7 边界和 [CLI](ux/cli.md)、[菜单栏](ux/menubar.md)、[Settings](ux/settings.md)、[Widget](ux/widget.md) 的框架为输入。下文标明基线缺口及其拟定契约。原生字段的证据范围为 `agy` 1.5.21，合成标本用于验证投影及交互。2026-12-03 用户修订以 [1.5.22 发布说明](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.22) 作为官方 `agy usage` 能力证据，修订条款集中在 §4.4–4.6、§5.2、§8 和 §9，在重新评审前不属于已审定契约。
 
 ## 1. 客户端域与发现
 
@@ -92,7 +92,7 @@ created: 2026-12-01
 | 仅 Antigravity | `Antigravity status-line command points to another AgentDeck installation and is ignored.` 恢复为 `agentdeck desktop quota-statusline enable --client antigravity --format json`。 |
 | 混合 | 先输出 `<Claude / Codex / Claude and Codex> managed commands point to another AgentDeck program and are ignored.`，接 Antigravity 单端句，再接 `For Antigravity, use agentdeck desktop quota-statusline enable --client antigravity --format json.`。首个恢复仍按旧端优先级。 |
 
-本主题修复基线 Claude-only 恢复入口漏掉 `--format json` 的问题。旧入口的客户端缺省仍解析为 Claude。诊断保留只读，操作者分别执行各端恢复并受 §4.3 的所有权/授权门禁约束。[现行漏参](../../../internal/doctor/managed_command.go#L73) · [JSON-only 要求](../../../cmd/agentdeck/quota.go#L751)
+本主题修复基线 Claude-only 恢复入口漏掉 `--format json` 的问题。旧入口的客户端缺省仍解析为 Claude。诊断保留只读，操作者分别执行各端恢复并受 §4.3 的所有权/授权门禁约束。[现行漏参](../../../internal/doctor/managed_command.go#L73) · [JSON-only 要求](../../../cmd/agentdeck/quota.go#L725)
 
 Go 生产端按 `claude,codex,antigravity` 的固定顺序生成 `reason`。同步将 `antigravity`、`claude,antigravity`、`codex,antigravity`、`claude,codex,antigravity` 加入 `DesktopHealthCheckV1.validReasons`、`desktop/fixtures/v1/health-vocabulary.json` 和 Health 双语文案表。双语呈现使用相应客户端名及管理命令类型，单独 Antigravity 使用「状态栏命令」/ “status-line command”，混合端使用「管理命令」/ “managed commands”。合法组合保留原 `recoveryCommand` 和 action，恢复优先级按上表。[Swift Health 解码](../../../apps/macos/AgentDeckShared/DesktopWire.swift#L1661) · [Health 词表](../../../desktop/fixtures/v1/health-vocabulary.json) · [Health 文案](../../../apps/macos/AgentDeckApp/DesktopCopy.swift)
 
@@ -100,7 +100,7 @@ Go 生产端按 `claude,codex,antigravity` 的固定顺序生成 `reason`。同�
 
 `backup create` 与 `backup restore` 保留用户选择的 `origin_preferences` 和 `origin_overrides`。`validateOriginState` 的 override 客户端校验接受 `client IN ('codex','claude','antigravity')`，沿用会话 ID、绑定摘要、枚举、revision 和复合键唯一性校验。派生分类、证据及本机 mutation 回执继续清理。
 
-`internal/backup` 在现有加密归档路径内携带允许的设置、历史用量与计价、显式 `--include-sessions` 的索引。对导出私有副本和恢复目标按版本执行同一清理规则。清空现有的 `quota_windows_v2`、`quota_envelopes_v2`、`quota_identities`、`quota_alert_notices_v2`、`quota_session_samples` 和 `quota_antigravity_samples`。旧 schema 对应的旧名额度表按存在性处理。重置周期与投递代次，删除 `quota.statusline` 和 `quota.statusline.antigravity`，保留允许便携的读取/选端等偏好。密钥、原始身份/探测或配置、原生命令/配置文件、管理记录、指纹、回滚备份、App Group 和 guard/epoch 文件禁止列入归档。副本启用 `secure_delete`，提交、checkpoint 并用现有 compact 步骤重建，拒绝未完成的清理。恢复在对外提供结果前清本机状态并 mint 新 snapshot epoch，拒绝未知或超前 schema，保持现有目标冲突与回滚规则。禁止复制原生会话文件和写入 Antigravity `settings.json`。目标端重新发现来源及由用户授权捕获。[导出清理](../../../internal/backup/backup.go#L203) · [恢复清理](../../../internal/backup/backup.go#L912)
+`internal/backup` 在现有加密归档路径内携带允许的设置、历史用量与计价、显式 `--include-sessions` 的索引。对导出私有副本和恢复目标按版本执行同一清理规则。清空现有的 `quota_windows_v2`、`quota_envelopes_v2`、`quota_identities`、`quota_alert_notices_v2`、`quota_session_samples` 和 `quota_antigravity_samples`。旧 schema 对应的旧名额度表按存在性处理。重置周期与投递代次，删除 `quota.statusline` 和 `quota.statusline.antigravity`，保留允许便携的读取/选端等偏好。密钥、原始身份/探测或配置、原生命令/配置文件、管理记录、指纹、回滚备份、App Group、guard/epoch 文件和 `quota-capability-antigravity.json` 能力缓存禁止列入归档。副本启用 `secure_delete`，提交、checkpoint 并用现有 compact 步骤重建，拒绝未完成的清理。恢复在对外提供结果前清本机状态并 mint 新 snapshot epoch，拒绝未知或超前 schema，保持现有目标冲突与回滚规则。禁止复制原生会话文件和写入 Antigravity `settings.json`。目标端重新发现来源及由用户授权捕获。[导出清理](../../../internal/backup/backup.go#L203) · [恢复清理](../../../internal/backup/backup.go#L912)
 
 ## 4. Option B 额度采集
 
@@ -119,7 +119,7 @@ Go 生产端按 `claude,codex,antigravity` 的固定顺序生成 `reason`。同�
 
 首次确认阻断时 `applicable=false`、`applicable_reason=<reason>`、`failure=null`、`quota_context=null`。有正向失效证据及前代个人额度时，发布 `applicable=true`、`applicable_reason=null`、`failure=null`、`quota_context={invalidated_at,reason}`、`windows=[]`。确认换号、明确退出、非订阅及密钥重置分别使用 `context_changed`、`signed_out`、`non_subscription`、`identity_key_reset`。无前代数据的明确退出用 `failure=signed_out`。暂不确定路线时仅隐藏数值并报告原因，已有失效标记须保留，不能回读前代。普通失败为 `probe_failed` 或 `parse_failed`（格式不支持/损坏，`failure_detail=shape_invalid`），合法结构暂没额度值使用 `not_reported`。同代保留合格旧窗口的原观测年龄，只有更新的有效观测可覆盖普通失败。原因映射与文本分支按 [CLI §2](ux/cli.md#2-额度访问和显示) 的对应语义，用量及会话的状态独立发布。
 
-`agentdeck quota` 在同一 SQLite 只读事务取已存投影及允许的静态信息，`projection=null` 的结果只做本次显示；即时失效也只覆盖内存输出。桌面启动、30 秒检查、FSEvents、`watch`、后台间隔、普通 `desktop quota-refresh` 和 `--local-only` 只取本地信息，运行额度周期的入口可将确认的适用性/失效提交为新投影。适用性或代次变化走 SQLite 更新与 projection revision，禁止 mtime、重复相同状态或读取触发伪造观测。Swift 只安装同一状态根的单调投影，临时未知或失效状态不能被迟到的旧快照覆盖。[现行门禁](../../../internal/desktop/subscription_identity.go) · [投影](../../../internal/desktop/subscription.go)
+`agentdeck quota` 在同一 SQLite 只读事务取已存投影及允许的静态信息，`projection=null` 的结果只做本次显示；即时失效也只覆盖内存输出。`watch`、`--local-only` 和 `--legacy-manual` 只取本地信息。Swift 的 `DesktopFullRefreshTrigger` 中 `startup`、`periodic`、`wake`、`sourceChange` 的完整刷新和 30 秒检查都以无标志的 `periodic` 运行 `desktop quota-refresh`，共享 §4.6 的同一到期门禁和间隔，只在到期时启动一次官方 usage 查询，其余时候同样只取本地信息。`manual`、`providerSwitch`、`keyboardRefresh` 走 `legacyManual`，对 Antigravity 只读本地。[刷新触发](../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift)运行额度周期的入口可将确认的适用性/失效提交为新投影。适用性或代次变化走 SQLite 更新与 projection revision，禁止 mtime、重复相同状态或读取触发伪造观测。Swift 只安装同一状态根的单调投影，临时未知或失效状态不能被迟到的旧快照覆盖。[现行门禁](../../../internal/desktop/subscription_identity.go) · [投影](../../../internal/desktop/subscription.go)
 
 ### 4.2 白名单、窗口与账号代次
 
@@ -142,7 +142,7 @@ Go 生产端按 `claude,codex,antigravity` 的固定顺序生成 `reason`。同�
 
 在 SQLite 同一短事务内，确认的新账号、退出、实际非个人路线或 key ID 变化推进 Antigravity 的 `context_generation` 并清前代窗口、套餐/Credits、身份关联、提醒和两条测量槽。保留失效原因和证实的新安全身份。发布使用当前 route、settings、root、generation、entry 水位及 cycle 序号，对迟到输入和与已证新账号矛盾的输入丢弃，拒绝旧观测复活。当前代有效个人读数才能清理失效标记。重验结果使用读取时的安全路由投影，配置指纹只证明路由。账号变化需正向原生证据和当前观测顺序。
 
-首次安装捕获、变更选端/同意、门禁关闭及重新开放均更新持久的 `capture_gate` 与 `capture_open_boot/mono` 水位。入口单调戳须在有效开放水位之后。临时门禁重新开放时保留仍属同一账号上下文的旧数据，暂停期间或开放前已经开始的捕获不能提交。开机变更时先重新验证当前同意、路由及有效的可比身份，再发布新水位，下一次捕获可用。手动周期在发起及发布使用同一 `RefreshCycle`，检查 `quota_cycle.revalidate_seq`、原生资格和账户代次以拒绝禁用后重启之间的迟到结果。静态个人路由已知且此前签出时，显式人手刷新仍可确认重新登录。已验证积极登录证据前，采样保持阻断。G4 验证实际身份信号及迟到观测。[既有身份比较](../../../internal/quota/identity_secret.go) · [身份读法](../../../internal/quota/identity_snapshot.go)
+首次安装捕获、变更选端/同意、门禁关闭及重新开放均更新持久的 `capture_gate` 与 `capture_open_boot/mono` 水位。入口单调戳须在有效开放水位之后。临时门禁重新开放时保留仍属同一账号上下文的旧数据，暂停期间或开放前已经开始的捕获不能提交。开机变更时先重新验证当前同意、路由及有效的可比身份，再发布新水位，下一次捕获可用。手动周期和 §4.6 计划读取在发起及发布使用同一 `RefreshCycle`，检查 `quota_cycle.revalidate_seq`、原生资格和账户代次以拒绝禁用后重启之间的迟到结果。静态个人路由已知且此前签出时，显式人手刷新仍可确认重新登录。已验证积极登录证据前，采样保持阻断。G4 验证实际身份信号及迟到观测。[既有身份比较](../../../internal/quota/identity_secret.go) · [身份读法](../../../internal/quota/identity_snapshot.go)
 
 ### 4.3 控制面与被动捕获
 
@@ -161,7 +161,7 @@ Go 生产端按 `claude,codex,antigravity` 的固定顺序生成 `reason`。同�
 | `statusline_restores` | 数组，每个本次有恢复结果的端包含 `client`、`outcome` 和安全的 `error` 原因码或 null，包含未完成和失败结果。无恢复动作返回 `[]`。 |
 | `settings.statusline`、`statusline_restore` | 旧字段分别保留 Claude 的同意和单端恢复结果。无 Claude 结果时 `statusline_restore=null`。 |
 
-`desktop.quota-statusline.enable/disable` 兼容现有 `data.consent/result`，`result.client` 为本次目标，Antigravity 仅可发布固定的 home 相对路径。原命令和指纹留在 Go。读取或写入失败保留上次确认值，以读回及安全错误驱动反馈。[Claude 现有链路](../../../internal/usagehook/config.go#L936) · [现有 CLI 控制入口](../../../cmd/agentdeck/quota.go#L742)
+`desktop.quota-statusline.enable/disable` 兼容现有 `data.consent/result`，`result.client` 为本次目标，Antigravity 仅可发布固定的 home 相对路径。原命令和指纹留在 Go。读取或写入失败保留上次确认值，以读回及安全错误驱动反馈。[Claude 现有链路](../../../internal/usagehook/config.go#L936) · [现有 CLI 控制入口](../../../cmd/agentdeck/quota.go#L714)
 
 捕获在入口先取得墙钟观测时间和开机单调戳，读取原 stdin 一次。读取私有链路记录并拒绝链接、错误所有者和任何 AgentDeck 管理命令递归。以完全相同的 stdin 执行此前已授权的自定义命令，stdout 逐字节全部转发，AgentDeck 的捕获、失败与报告路径不追加字节。此前不打开 SQLite。读取失败或超过 `MaxStatusLinePayloadBytes` 时照旧链路传原数据并跳过捕获。转发完成后启动唯一的 200ms deadline，解析状态根并用 `store.OpenExisting` 打开已存在的 core，禁止经 `opts.openStore` 在已删除或未初始化的根重建库。检查 schema、同意及选端、管理指纹、当前 native route、代次与安全解析，再用同连接的 SQLite `BEGIN IMMEDIATE` 落库。事务把普通窗口发布和可接受的样本落定一起提交。进入写事务前及提交前重验绑定。任何状态根/迁移竞争、SQLite 锁或写错误、安全校验或时间预算失败均 fail-open 退出 0，放弃未提交数据，已转发的 stdout 保持原字节。
 
@@ -171,25 +171,42 @@ Go 生产端按 `claude,codex,antigravity` 的固定顺序生成 `reason`。同�
 
 ### 4.4 唯一主动入口
 
-人员亲自用指针或 VoiceOver 激活菜单栏顶栏「手动刷新」按钮，或亲自运行 `agentdeck desktop quota-refresh --format json --manual`，才可触发 Antigravity 的查询。`QuotaRequestPriority` 与 `DesktopQuotaRefreshing` 使用下表由低到高的四级优先级，传递至 helper 的对应标志。三个显式标志两两互斥，冲突为 `invalid_argument`、退出 2。
+本节标题保留历史锚点。2026-12-03 修订后，本节定义人员显式手动入口，§4.6 另行定义到期的计划 usage 读取。人员亲自用指针或 VoiceOver 激活菜单栏顶栏「手动刷新」按钮，或亲自运行 `agentdeck desktop quota-refresh --format json --manual`，才可触发 Antigravity 的人工查询。`QuotaRequestPriority` 与 `DesktopQuotaRefreshing` 使用下表由低到高的四级优先级，传递至 helper 的对应标志。三个显式标志两两互斥，冲突为 `invalid_argument`、退出 2。
 
 | 优先级 | CLI 标志 | 权限及调用来源 |
 | --- | --- | --- |
 | `localOnly` | `--local-only` | 只重验本地资格、已存读数及过期状态。 |
-| `periodic` | 无 | 启动、定时等走原定期策略，Antigravity 仅走本地。 |
+| `periodic` | 无 | 启动、30 秒检查、定时等走原定期策略。Antigravity 按 §4.6 判断计划读取是否到期，未到期或不具备能力时仅走本地。 |
 | `legacyManual` | 隐藏的 `--legacy-manual` | `⌘R` 的 `keyboardRefresh`、`DesktopFullRefreshTrigger.providerSwitch` 和所有非按钮的旧 `manual: true` / `manualQuota: true` / `.manual` 入口。Codex/Claude 走现有手动策略，Antigravity 仅走本地。 |
 | `explicitManual` | `--manual` | Swift 仅接收顶栏刷新按钮的指针/VoiceOver 激活。各已选端按手动策略执行，Antigravity 还需通过 §4.1 门禁。 |
 
-`QuotaRequestPriority.merged` 只在前三级中合并普通请求，禁止自动将 `legacyManual` 升为 `explicitManual`。只有独立、尚未消费的按钮激活能在待执行动作中保留 `explicitManual` 权限，该权限随一次手动周期消耗。若非显式周期已在途，已接收的按钮请求等待自己的显式周期。非按钮事件可等待既有在途结果，禁止继承权限或生成下一次主动查询。从 `StableRefreshNSButton` 移除 `keyEquivalent = "r"` 和相应修饰键设置，`⌘R` 由独立键盘命令绑定到 `keyboardRefresh` / `legacyManual`。通用按钮 action 不凭调用本身推定指针或 VoiceOver 来源。自动化和代理用注入的模拟执行器验证，禁止真实 `agy -p`。[刷新桥](../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L2513) · [顶栏按钮](../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L741)
+`QuotaRequestPriority.merged` 只在前三级中合并普通请求，禁止自动将 `legacyManual` 升为 `explicitManual`。只有独立、尚未消费的按钮激活能在待执行动作中保留 `explicitManual` 权限，该权限随一次手动周期消耗。若非显式周期已在途，已接收的按钮请求等待自己的显式周期。非按钮事件可等待既有在途结果，禁止继承人工权限或绕过 §4.6 的到期判断生成查询。从 `StableRefreshNSButton` 移除 `keyEquivalent = "r"` 和相应修饰键设置，`⌘R` 由独立键盘命令绑定到 `keyboardRefresh` / `legacyManual`。通用按钮 action 不凭调用本身推定指针或 VoiceOver 来源。自动化和代理用注入的模拟执行器验证，禁止真实 `agy -p`。[刷新桥](../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L2513) · [顶栏按钮](../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L741)
 
-- 复用 `store.AcquireQuotaRefreshLockBefore`、`quota.RefreshCycle`、进程内单飞与 `quota.RefreshTimeout=50s` 的总预算，保留已有锁获取、回收及报告保留区。重入同端手动请求复用在途动作，否则按锁截止返回现行 busy 错误。锁在已验证的物理根。发布前重新验证读取/选端、原生路由、环境归属、上下文代次、已绑定等待端点及时间。后台动作不创建主动票据。
+- 复用 `store.AcquireQuotaRefreshLockBefore`、`quota.RefreshCycle`、进程内单飞与 `quota.RefreshTimeout=50s` 的总预算，保留已有锁获取、回收及报告保留区。重入同端手动请求复用在途动作，否则按锁截止返回现行 busy 错误。锁在已验证的物理根。发布前重新验证读取/选端、原生路由、环境归属、上下文代次、已绑定等待端点及时间。后台动作不创建人工票据，计划读取使用 §4.6 的独立计划票据，不绑定采样端点。
 - 去除 `GEMINI_HOME` 以及全部 `ANTIGRAVITY_*` 与 `AGY_*`（包括 `AGY_ACCOUNT`、`AGY_ADC_AUTH`、`AGY_CA_CERT`、`AGY_DEV_UI_URL`、`AGY_LLM_GATEWAY_MODELS`、`AGY_BUSINESS_PAYGO_TIER`、`AGY_ACP_FORCE_FILE_STORAGE`）。从空环境构造 `HOME`（已确认原生用户目录）、系统提供的私有 `TMPDIR`（不可用则省略）、只含可信绝对目录的 `PATH`、`LANG`/`LC_CTYPE`（安全 locale 值）的白名单。拒绝继承 OAuth/ADC 凭据、代理、网关、动态加载器、证书覆盖和 routing 变量。查找和子进程使用同一 PATH，不经 shell，stdin 直接 EOF。
-- 每周期先运行一次 `agy -p "/quota" --output-format json`。仅当该结果或当前同代、同可比账号观测明确证明 Credits 适用，才在相同截止时间内运行一次 `agy -p "/credits" --output-format json`。以前周期的成功结果只有在其版本形状能明确证明适用、比较证据为 1 且当前账号关联仍新鲜时才能复用该适用性。单独的额度百分比、套餐名和 banked reset 均不构成适用性。对 stdout/stderr 流式检测 `Authentication required.`（可跨读边界），立即取消、回收子进程组，确认当前代仍有效后提交 `signed_out`。限制两个流的缓冲，超时、命令失败和未识别形状只发布安全状态。摘要独立于窗口，用 `credits_reported=true` 和 `credits_source=antigravity_credits` 表达已获准成功结果。窗口估值不使用 Credits。响应和原始账单余额均不发布。
-- 原生子进程两次都使用同一总 deadline，第二次开始前重查证据和预算。预算耗尽、缺适用性证据或前次失败均跳过第二次。人工 refresh 的 `data.gate_reasons/alerts` 继续沿用现有 envelope。有完整周期结果时退出 0，`gate_reasons.antigravity` 给出门禁或失败原因（例如 `signed_out`），可用时为 null。全命令级状态库/锁错误沿用 CLI error envelope。候选窗口/身份随后的只读投影从已提交状态读取。失败的可重试动作保留同代合格窗口及其年龄。[刷新入口](../../../cmd/agentdeck/quota.go#L395) · [既有预算](../../../internal/quota/refresh_schedule.go)
+- 每个人工周期按 §4.6 的能力缓存运行至多一次额度查询。能力为 `usage` 且已登记对应 usage 响应形状时执行 `agy usage --json`。能力为 `legacy_quota`（版本已明确识别为低于 1.5.22 且属于已批准 `/quota` 形状登记的旧版）时回退执行 `agy -p "/quota" --output-format json`。两者发布同一来源 `antigravity_quota`。能力为 `unknown`、`unsupported` 或缺少所选命令的登记形状时，额度命令执行零次，`gate_reasons.antigravity` 使用现有 `probe_failed`，保留同代合格旧窗口。仅登记旧版形状时，人工周期可进行版本查询。识别到 1.5.22 时额度和 Credits 命令均执行零次，识别到已登记的支持旧版时可执行一次 `/quota`。额度命令普通执行失败为 `probe_failed`，已执行且取得的响应不匹配登记形状时为 `parse_failed`，`failure_detail=shape_invalid`。usage 失败后结束该额度查询，不走旧版回退。额度查询成功且该结果或当前同代同可比账号观测明确证明 Credits 适用时，才在相同截止时间内运行一次 `agy -p "/credits" --output-format json`。以前周期的成功结果只有在其版本形状能明确证明适用、比较证据为 1 且当前账号关联仍新鲜时才能复用该适用性。单独的额度百分比、套餐名和 banked reset 均不构成适用性。对 stdout/stderr 流式检测 `Authentication required.`（可跨读边界），立即取消、回收子进程组，确认当前代仍有效后提交 `signed_out`。限制两个流的缓冲，超时、命令失败和未识别形状只发布安全状态。摘要独立于窗口，用 `credits_reported=true` 和 `credits_source=antigravity_credits` 表达已获准成功结果。窗口估值不使用 Credits。响应和原始账单余额均不发布。
+- 同一人工周期的版本查询、额度查询和条件 Credits 查询使用同一总 deadline，每次开始前重查证据和预算。预算耗尽、缺适用性证据或前次失败均跳过 Credits 查询。人工 refresh 的 `data.gate_reasons/alerts` 继续沿用现有 envelope。有完整周期结果时退出 0，`gate_reasons.antigravity` 给出门禁或失败原因（例如 `signed_out`），可用时为 null。全命令级状态库/锁错误沿用 CLI error envelope。候选窗口/身份随后的只读投影从已提交状态读取。失败的可重试动作保留同代合格窗口及其年龄。[刷新入口](../../../cmd/agentdeck/quota.go#L395) · [既有预算](../../../internal/quota/refresh_schedule.go)
 
 ### 4.5 原生证据不足时的确定行为
 
-结构证据已经覆盖 StatusLine 桶字段及 `CliSetting` 静态配置。审批输入提供的终端和 UI 标本为合成数据，无法认证生产 `/quota`、`/credits` 的 JSON 形状、额外 onboarding 字段、退出信号、套餐字面值、实际窗池/跨度或 banked reset 的业务含义。手动解析器只接受经过 G1 的脱敏版本夹具登记的 JSON 形状和字段映射，输入不在登记集时返回 `parse_failed`，不得回退到自由文本或推断余额。配置中已证的 Gemini/GCP 判定可用，onboarding 只作正向、有样本的冲突补充。未确认退出信号、套餐、池、精度、重置额度及 Credits 适用性各自保持未知。G1/G2/G4 用真实操作者补充这些记录并执行相应验收。源字段欠缺的具体界面处置见 §8。
+结构证据已经覆盖 StatusLine 桶字段及 `CliSetting` 静态配置。审批输入提供的终端和 UI 标本为合成数据，无法认证生产 `agy usage --json`、`/quota`、`/credits` 的 JSON 形状、额外 onboarding 字段、退出信号、套餐字面值、实际窗池/跨度或 banked reset 的业务含义。1.5.22 发布说明只证明 `agy usage` 存在、不启动会话并提供 `--json` 与 `--output-format text|json|stream-json`，没有给出字段、窗口语义、身份字段、Credits 是否包含或刷新频率。[1.5.22 发布说明](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.22) 交互 `/usage` 文档描述打开面板时从本地和后端刷新、同组模型共享周限额和五小时限额，不能直接套用到无界面子命令的响应。[usage 命令](https://antigravity.google/docs/cli/commands/usage/) 解析器只接受经过 G1 的脱敏版本夹具登记的 JSON 形状和字段映射，`agy usage --json` 与旧版 `/quota` 各自按版本登记。输入不在登记集时返回 `parse_failed`，不得回退到自由文本、`stream-json` 或推断余额。实际窗口使用登记形状中原生报告的事实，会话日志继续只作为用量证据。配置中已证的 Gemini/GCP 判定可用，onboarding 只作正向、有样本的冲突补充。未确认退出信号、套餐、池、精度、重置额度及 Credits 适用性各自保持未知。G1/G2/G4 用真实操作者补充这些记录并执行相应验收。源字段欠缺的具体界面处置见 §8。
+
+### 4.6 官方 usage 计划读取
+
+本节为 2026-12-03 修订新增，在复评前属于草案契约。能力和响应结构分开验证。能力来自 [1.5.22 发布说明](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.22) 的 `agy usage` 子命令，响应结构只来自 §4.5 的 G1 登记。Antigravity 服务条款第 6 节和 FAQ 允许通过受支持接口使用未经修改的官方 CLI，并说明滥用、凭据暴露、账号池化和原始代理等限制，因此计划读取只执行 §1 信任链得到的官方可执行文件，不读取凭据，不代理请求，不汇集账号。[服务条款](https://antigravity.google/terms) · [FAQ](https://antigravity.google/docs/faq?authuser=1) 官方来源没有给出轮询频率，频率只由下文复用的现有间隔和退避约束，不表示零风险。
+
+| 判定 | 契约 |
+| --- | --- |
+| 版本证据 | 版本命令为官方安装教程给出的 `agy --version`。[CLI 教程](https://antigravity.google/docs/cli/tutorial) 人工周期只在构建中存在任一已登记形状（旧版 `/quota` 或 usage）时发现版本，只登记旧版形状时也能冷启动识别旧版。计划读取只在存在已登记 usage 形状时发现版本。不满足相应条件时不查询版本，也不启动额度查询。版本输出格式由 G1 登记，合成夹具按候选格式建模。版本查询沿用 §1 信任链、§4.4 的白名单环境、无 shell、stdin EOF、双流上限和本周期预算。规范化结果写入下述能力缓存，跨 helper 调用复用。 |
+| 能力缓存 | 状态根内的本机私有文件 `quota-capability-antigravity.json`，沿用 `quota-identity-antigravity.key` 的 `platform.GuardStateRoot`、仅本人可访问目录和 0600 文件约束，在 `quota-refresh.lock` 内以临时文件加原子替换写入。[既有私有文件](../../../internal/quota/identity_secret.go) 字段只有记录版本、可执行文件真实路径与 dev、inode、大小、mtime、ctime、mode、uid，规范化版本，`capability=usage\|legacy_quota\|unsupported\|unknown`，构建的登记形状集合摘要，检查时刻以及 `failure_at`、`backoff_until`。不含账号、凭据、命令输出或配置，不进入 Core 数据库、设置或便携备份，不新增设置项。 |
+| 缓存校验 | 每次将要执行额度查询前先完成 §1 信任链，再比对真实路径和全部文件事实及形状集合摘要。任何不一致、文件缺失、损坏、链接、所有者或权限不符都视为缺失。`capability=unknown` 只在其 `backoff_until` 之前有效，到期后即使同一可执行文件未变也视为失效。`capability=unsupported` 是已确认结论，保持有效直到可执行文件身份或登记形状集合变化。启动额度子进程前再次比对，若可执行文件已被替换则放弃本次查询并作废缓存。读缓存失败从不当作可信能力。 |
+| 版本查询时机 | 仅在缓存缺失或失效、存在相应的已登记形状（人工为旧版或 usage，计划为 usage）、当前不早于缓存的 `backoff_until`，且刷新预算足以完成版本查询与后续额度查询时执行。计划读取只在 §4.6 到期后才评估，人工周期在本周期内评估，每个周期至多一次。命中有效缓存时不启动版本查询。查询失败、超时或输出无法解析写入 `capability=unknown` 并用现有 `nextBackoff` 推进 `failure_at` / `backoff_until`。明确识别的版本按规则写入 `usage`、`legacy_quota` 或 `unsupported`，直到身份或形状集合变化。缓存写失败不阻断本周期已取得的结果，下一周期视为缺失，计划读取仍受 `usage_attempted_at` 间隔约束。 |
+| 到期 | 仅 `periodic` 触发评估，启动、唤醒、来源变化与定时完整刷新及 30 秒检查共用同一判断，不按入口另设节奏。读取开启、`antigravity` 在选端内、§4.1 门禁通过且当前代未确认签出、`quota-refresh.lock` 已持有、同端投递守卫已校准。`DefaultSettings` 仍是读取关闭、默认选端 Codex 与 Claude、间隔 5 分钟，`quota.interval` 仍只接受 5、15、30 分钟。[默认设置](../../../internal/quota/settings.go) 距 Antigravity 行 `quota_envelopes_v2.usage_attempted_at` 已满一个间隔，当前时刻不早于 `backoff_until`，且最新合格的未禁用窗口观测（StatusLine 或已存 usage）早于当前时刻减一个间隔。 |
+| 执行 | 到期后先写 `usage_attempted_at`，再按能力缓存决定，缓存缺失或失效时按上行规则至多执行一次 `agy --version`。能力不是 `usage` 或没有登记形状时本次不再启动额度子进程，下一次评估等满一个间隔。合格时用 `quotaProbeInFlight` 单飞启动最多一个字面量 `agy usage --json`，与 Codex、Claude 分支共享 `quota.RefreshTimeout` 总预算。认证提示、取消回收、双流上限和发布前重验沿用 §4.4。 |
+| 结果 | 缺少对应登记形状时只提交本地重验结果，额度命令执行零次。执行额度命令后取得的响应不匹配登记形状时为 `parse_failed`，`failure_detail=shape_invalid`。成功按登记形状发布 `antigravity_quota` 来源窗口，清除失败与退避。普通失败、超时和 `parse_failed` 保留同代合格旧窗口及年龄，并用现有 `failure_at`、`backoff_until` 和 `nextBackoff` 退避，从一个间隔起倍增，上限为 `quotaMaxBackoff` 的 1 小时。[退避](../../../internal/quota/scheduler.go) · [上限](../../../cmd/agentdeck/quota.go) `Authentication required.` 在当前代仍有效时提交 `signed_out`，之后计划读取暂停，直到 StatusLine 或人工刷新确认重新登录。 |
+| 禁止 | 计划分支不执行 `agy -p`，不查询 Credits，不复用或推进 Credits 适用性证据，不绑定或落定 `quota_antigravity_samples` 端点，不创建人工票据。共享 `periodic` 的入口重复触发时只服从上述到期判断，`localOnly`、`legacyManual`、`watch`、会话日志和 `quota sample` 不能触发查询。不新增抖动、工作时段或按代理任务联网的设置。 |
+
+上述列均是 Schema 39 已有的按客户端 envelope 字段，能力缓存是状态根内的本机私有文件，本修订不升级 Core Schema。公共 envelope、`gate_reasons`、来源 ID `antigravity_quota` 和 `quotaReadingSource` 标签保持不变，旧调用方的 `--local-only` 与 `--legacy-manual` 仍只读本地。版本不足时 `gate_reasons.antigravity` 保持本地路径的结果，不新增公共原因码。[调度分支](../../../internal/quota/refresh_schedule.go) · [执行器](../../../internal/quota/antigravity_exec.go)
 
 ## 5. 采样与估值
 
@@ -218,8 +235,8 @@ Go 生产端按 `claude,codex,antigravity` 的固定顺序生成 `reason`。同�
 | 来源 | 捕获前提与写时比较 |
 | --- | --- |
 | StatusLine | 入口 `conversation_id` 精确等于等待会话，入口观测时刻 `>= registered_at`。只有非空、可验证且相同的 boot ID 可以比较单调戳，入口须严格晚于登记水位。跨开机或任一 boot ID 为空时，须有独立证据证明采集在登记之后，且状态根/代次未变、墙钟严格可排序，否则保留等待。仅墙钟、空 boot 或占位 mono 不足以通过。事务读取并以当前 token、状态和 generation 条件更新等待槽。仅 `pending_start` 可写起点、`pending_finish` 可写终点。 |
-| 人员手动查询 | 启动原生 `/quota` 前在短事务读取唯一等待槽并绑定其 `sample_id/endpoint_token/session_id/context_generation/registered_at`。执行生效时刻须晚于登记，结果的真实观测时间须 `>= registered_at`。回写仅接受同一绑定和仍等待的槽；换槽、取消或重登记后的响应禁止落定新槽。无等待槽时照常只更新普通投影。 |
-| CLI 只读、启动、间隔、FSEvents、`⌘R` | 允许更新资格或显示时效。禁止消费缓存或将本地操作作为采样观测。 |
+| 人员手动查询 | 启动原生额度查询（`agy usage --json` 或旧版 `/quota`）前在短事务读取唯一等待槽并绑定其 `sample_id/endpoint_token/session_id/context_generation/registered_at`。执行生效时刻须晚于登记，结果的真实观测时间须 `>= registered_at`。回写仅接受同一绑定和仍等待的槽；换槽、取消或重登记后的响应禁止落定新槽。无等待槽时照常只更新普通投影。 |
+| CLI 只读、启动、间隔、FSEvents、`⌘R`、§4.6 计划读取 | 允许更新资格或显示时效，计划读取还可更新普通投影。禁止消费缓存或将本地操作和计划读取作为采样观测。 |
 
 源端点保存 `ValuationEndpoint` 的 source、观测边界和实际 `ObservedAt`。`SourceAntigravityStatusLine` 是精确点，`ProbeStartedAt == ProbeCompletedAt == ObservedAt == entryAt`。`SourceAntigravityQuota` 的 `ProbeStartedAt` 与 `ProbeCompletedAt` 分别为命令发起与完整接收时刻，观测区间为闭区间 `[ProbeStartedAt, ProbeCompletedAt]`，`ObservedAt` 保存实际观测时刻供展示。主动路径从绑定已提交登记后才发起命令的因果顺序及该次执行的单调时序证明先后，墙钟无法排序时拒绝落定。落定要求本次报告至少一项有稳定窗键、有限占比和可信观测时刻的非禁用窗口。端点同时保存窗键/池/跨度/占比/重置/精度和可得的同代 HMAC/key ID。原始账号、命令响应及 Credits 均排除。时钟无序、当前代不符、账号矛盾或无合格窗时跳过落定，缺账号值时保留未确认。
 
@@ -235,7 +252,7 @@ Go 生产端按 `claude,codex,antigravity` 的固定顺序生成 `reason`。同�
 - `validMeasurementSource` 为 `ClientAntigravity` 接受 §5.2 的两个来源。估值的 `readingBounds`、`orderedReadings`、`readingUncertain` 与 `precedes` 分别使用 StatusLine 的精确点和主动查询的完整区间。StatusLine 只在与点相同的时间戳上有边界歧义，Claude cache 的 `fetched()` 和 1ms `fetchPrecision` 不适用于 Antigravity。`ordersCall` 用起点的最晚边界至终点的最早边界判断覆盖，落在观测边界、无法判断先后的调用不计入已覆盖。Antigravity 估值输出的端点 `observed_at`、`started_at` 和 `finished_at` 取相应端点的实际 `ObservedAt`。
 - 按稳定窗键及实例配对。缺配对端点为 `window_missing`。异源有两个读数或 `validSample` 遇到未知 `WindowMinutes` / `ResetsAt`，均为 `window_unverified`、`assumptions=[]`、`estimate=null`。无已知池为 `pool_unresolved`。`digestsCompare` 纳入 `ClientAntigravity`，仅比较同代同 key ID 的可比摘要，确认换号时为 `account_changed`。`accountMissing` 的硬拒绝保持仅限 `ClientCodex`。Antigravity 缺可比账号时保留 `account_unverified` 条件假设。
 - 只有同代可比窗、可解析的池、完整可定价并且可靠正变化才计算 `C/(d/100)`，`C` 为对应调用的 API 等价，`d` 为已用百分比差。精度已知按既有量化区间求估值范围；其余条件满足且有可用正变化时给有条件点估值，`reported_precision_unknown` 紧随 `reported_usage_settled`。跨源时不计算差量或估值假设。时间 coverage 由目标会话的所有调用时间对可排序端点计算（full/portion）。无调用、任意调用缺时间、端点不能排序均为 unknown。
-- `data.usage.quota_valuation` 与完成动作的 `data.quota_valuation` 继续使用 `version=1` 和现行窗/金额/时间字段。新增等待状态允许未知枚举读端局部降级。`quotaReadingSource` 将前述两个 source 分别映射到 `Antigravity status line`、`Antigravity /quota`。在估值路径为 [通用 formatter](../../../cmd/agentdeck/session_show_text.go#L509) 提供保持大小写的分支，保留 `Quota valuation` 及 `5-hour window` 等原标签，复用原安全清理、窄宽缩进和换行规则。两端已有其它 Tokens 字段不改格式。[估值计算](../../../internal/quota/valuation.go) · [CLI 估值渲染](../../../cmd/agentdeck/quota_valuation_text.go)
+- `data.usage.quota_valuation` 与完成动作的 `data.quota_valuation` 继续使用 `version=1` 和现行窗/金额/时间字段。新增等待状态允许未知枚举读端局部降级。`quotaReadingSource` 将前述两个 source 分别映射到 `Antigravity status line`、`Antigravity /quota`。后者标签同时用于 `agy usage --json` 与旧版 `/quota` 的人工结果，修订不改标签。在估值路径为 [通用 formatter](../../../cmd/agentdeck/session_show_text.go#L509) 提供保持大小写的分支，保留 `Quota valuation` 及 `5-hour window` 等原标签，复用原安全清理、窄宽缩进和换行规则。两端已有其它 Tokens 字段不改格式。[估值计算](../../../internal/quota/valuation.go) · [CLI 估值渲染](../../../cmd/agentdeck/quota_valuation_text.go)
 
 ## 6. Core Schema 40 与升级
 
@@ -389,7 +406,7 @@ Large 双块正文约 264 pt、间隔 8 pt，初始平分至约 128 pt，另一�
 | `used_percent`、`remaining_amount` | §4.2、§6、§7.1。独立可空，仅 JSON 无单位余量，text 百分比空为 `—`。 |
 | 套餐、窗口来源/键/池/跨度/精度、重置、年龄与 Credits | §4.2、§4.4–4.5。结构和已证数值供给。无原生事实时套餐/池/精度/重置次数/适用 Credits 保持未知。 |
 | 身份、脱敏、新鲜度、关联、代次与失效 | §4.1–4.2。HMAC 本机，归属由全部窗口证明，旧代丢弃。 |
-| 人手触发、环境、执行器、共享预算、`gate_reasons/alerts` | §1、§4.4、§7.1。真实手动输出结构须 G1 确认，否则返回安全原因。 |
+| 人手触发、计划读取、环境、执行器、共享预算、`gate_reasons/alerts` | §1、§4.4、§4.6、§7.1。真实 usage 与手动输出结构须 G1 确认，否则返回安全原因，计划读取不启动子进程。 |
 | 每端同意、指纹、守卫、恢复、串接及捕获 | §3.1、§4.3。原命令 stdin/out 按字节，按客户端隔离且只读诊断。 |
 | 测量状态、action、时间、结算、重放/取消/失效 | §5.1–5.2、§6。原子槽与代次条件，换号的专用 `measurement_missing`。 |
 | `quota_valuation` 窗口、来源、coverage、原因与文本大小写 | §5.3。异源未核验，池未证时不估值，无条件金额或查不到样本时明确缺口。 |
@@ -406,7 +423,7 @@ Large 双块正文约 264 pt、间隔 8 pt，初始平分至约 128 pt，另一�
 | plan、reset allowance、observed reset、Credits | §4.2、§4.4–4.5、§7.1。实证不足的套餐/重置次数/Credits 省略。 |
 | 身份、新鲜度、脱敏邮箱、安全组织/套餐、原因及归属 | §4.2、§7.1。当前只供应获准邮箱及相应关联。组织无证，保持空项。 |
 | `quota_context` 原因、发布资格及投递代次 | §4.1–4.3、§7.1。旧代拒收，未知门禁临时隐藏，已证换路由等永久失效。 |
-| 人手刷新、完成与门禁 | §4.4、§7.2。按钮指针/VoiceOver 激活开启主动，快捷键、Provider 切换及其他旧手动入口对 Antigravity 仅本地，G1 验证实际结果。 |
+| 人手刷新、计划读取、完成与门禁 | §4.4、§4.6、§7.2。按钮指针/VoiceOver 激活开启人工查询，1.5.22 及以上的到期计划读取可更新卡片，快捷键、Provider 切换及其他旧手动入口对 Antigravity 仅本地，G1 验证实际结果。 |
 
 | Settings §5 需求 | 供给或限制 |
 | --- | --- |
@@ -416,7 +433,7 @@ Large 双块正文约 264 pt、间隔 8 pt，初始平分至约 128 pt，另一�
 | owner、指纹匹配、是否可恢复 | §3.1、§4.3。安全状态投影，真实字段留在 Go。 |
 | 操作终态、已提交设置及安全错误 | §4.3。对失败保留已确认状态，对未恢复独立报告。 |
 | 原生路线、静态未知、读资格与配置权限 | §4.1、§4.3。无个人资格仍可走安全停用。 |
-| 全局和按端的刷新模式 | §4.1、§4.4。设置、发现、升级和定时无主动查询。 |
+| 全局和按端的刷新模式 | §4.1、§4.4、§4.6。设置、发现和升级不查询。读取间隔驱动 1.5.22 及以上版本的计划 usage 读取，旧版只读本地。 |
 | Session origin 客户端、索引、ID、分类、revision 与回执 | §2.2、§7.2。原有查找、应用、撤销、冲突和重放。 |
 
 | Widget §6 需求 | 供给或限制 |
@@ -435,16 +452,16 @@ Large 双块正文约 264 pt、间隔 8 pt，初始平分至约 128 pt，另一�
 | 范围 | 验证 |
 | --- | --- |
 | L2 Go 扫描和 CLI | 隔离 home/SQLite/JSONL 夹具验证三个根、WAL/SHM、合法/恶意来源、游标重放、摘要变化、同会话及步骤去重、CHECKPOINT、来源择优、compact/clean 与历史用量、FTS 可见文本、全部工具与三端 origin Selection。加多 vendor 费率、尾档、零/未知费率、缓存组件及历史账单证据，检查同一 OpenAI 模型的 Antigravity 订阅调用不触发 Codex 专属政策，以及未证池归入 `pool_unresolved`。精确检查 CLI 包装拒绝和输出。 |
-| L2 Go 额度与采样 | 记录 argv/env/时序的注入执行器，覆盖无门禁/无手动触发零查询、`--legacy-manual` 的三端分流、标志互斥、50s 预算、认证提示跨块快败、进程回收、条件 Credits、账户切换、密钥重置。验证原命令 stdout 字节、所有权、独立授权、恢复、点/区间端点及异源估值。覆盖槽登记后新增未结算信号、最新调用处于终点区间内以及 boot 缺失无法证明顺序的情况，逐一检查等待和再次落定。 |
+| L2 Go 额度与采样 | 记录 argv/env/时序的注入执行器，覆盖无门禁/无手动触发零查询、`--legacy-manual` 的三端分流、标志互斥、50s 预算、认证提示跨块快败、进程回收、条件 Credits、账户切换、密钥重置。计划读取覆盖空登记表零子进程、只登记旧版形状时人工冷启动识别旧版而计划读取不查版本、同一可执行文件的 `unknown` 在退避到期后重查、`unsupported` 在身份和登记集合不变时保持、启动/唤醒/来源变化/定时完整刷新与 30 秒检查共用到期判断、`--local-only` 与 `--legacy-manual` 零查询、usage 在途时账号从 A 换到 B 后拒绝迟到的 A 窗口与归属、能力缓存命中时零版本查询、可执行文件替换或文件事实变化后重新查询、缓存损坏或权限不符视为缺失、版本查询失败的退避、明确旧版与未知版本的分流、usage 失败不改用 `/quota`、未到期、新鲜被动或已存窗口、退避增长与上限、重复 30 秒触发、单飞，以及零 `agy -p`、零 Credits、零采样落定。验证原命令 stdout 字节、所有权、独立授权、恢复、点/区间端点及异源估值。覆盖槽登记后新增未结算信号、最新调用处于终点区间内以及 boot 缺失无法证明顺序的情况，逐一检查等待和再次落定。 |
 | L3 存储、安全与多进程 | 用 `scripts/run-go-test.sh -race` 跑受影响的 core/usage/session/scan/extension/desktop/CLI/quota/backup 包。双进程锁和 barrier 验证首次授权后可捕获失效、占用 refresh 锁仍有完整 StatusLine 输出、状态根移除时捕获不重建库、SQLite busy 及清理共用 200ms、登记/发布竞态和旧端点拒绝。验证两端投递守卫隔离、镜像先写崩溃校准、单端证明失败只过滤该端及新代通知拒收旧 ack。覆盖 39→40、fresh、失败回滚、重复迁移、schema-ahead、空重置和 boot、禁用墓碑抗迟到及中途重置保留、槽位约束和低权限/越界。执行 `make check-privacy`（含 `scripts/check-privacy.sh`），追加 App Group 白名单与敏感值哨兵。 |
 | L3 便携归档 | 在隔离状态根为 Antigravity 已知会话写入 `origin_overrides`，执行 `backup create`、`backup restore` 往返。核对客户端、会话键、选择和 revision，验证原有 Codex/Claude 覆盖仍可恢复、越权客户端继续拒绝，以及本机额度、同意、守卫和采样状态被清理。 |
 | L3 macOS SwiftPM/XCTest | 用现有 `make test-macos-app` 和 Xcode widget/host XCTest 路径验证 Desktop/App Group 新旧 wire、Health 词表和双语恢复动作、最小 280/420 pt、Settings 三端弹窗及按端恢复、按钮指针/VoiceOver 与 `⌘R`/Provider 切换分流及合并。覆盖空轨道、四个用量家族、旧/未知 Intent、Large 双槽状态保留/裁减/屏读、已失效后的安全新登录与到期撤下。Widget 沙箱只读共享快照。 |
 
 | 门禁 | 真实操作者动作及阻断 |
 | --- | --- |
-| G1 | 操作者执行顶栏及终端显式手动刷新，核对实际 `/quota` 与条件 `/credits` 响应的脱敏结构、次数、卡片和认证快退。观察 30 秒、启动、`⌘R` 及 Provider 切换时 Antigravity 仅读本地。未通过则主动路径未获验收，按安全原因降级。 |
+| G1 | 操作者登记 `agy --version` 输出格式和 `agy usage --json` 的脱敏实测结构，确认无提示、不启动会话，重复刷新复用版本缓存，替换可执行文件后才重新查询版本。执行顶栏及终端显式手动刷新，核对额度查询与条件 `/credits` 的次数、卡片和认证快退。在读取开启、选中且门禁通过时观察至少两个间隔，每个到期周期最多一次 usage，30 秒、启动、`⌘R` 及 Provider 切换不额外查询。旧版 CLI 核对人工回退与计划降级。未通过则主动路径未获验收，按安全原因降级。 |
 | G2 | 在自定义状态栏已经存在的真实 TUI 上授予并撤回，验证默认栏、原 stdout、写入失败不破坏输出及正确恢复。确认可用的脱敏 StatusLine 版本字段。未通过则被动集成未获验收，保留用户配置。 |
 | G3 | 在 WidgetKit 添加/编辑三种尺寸，验证 Large 默认、交叉双端、None/去重及可用性，同时覆盖多窗让渡、字号、双语和无障碍。未通过则 Widget 原生界面未获验收。 |
 | G4 | 真实换号、退出与 API key 路线，核对旧窗口/身份/测量失效、迟到观测拒绝、App Group/Widget 无回填。未通过则账号隔离和估值未获验收。 |
 
-G1–G4 的证据仅保留版本、脱敏结构、状态和可复查条件。代理和自动化测试一律使用 fixture/mock，即使能构造 `--manual` 也禁止运行真实 `agy -p`。本轮的文档校验按 L0，运行空白、diff、专题文档矩阵和 Markdown 链接检查。产品实现按 [项目验证矩阵](../../../.agent-instructions/project-rules.md#testing-and-verification--测试与验证) 和已审定任务范围执行。
+G1–G4 的证据仅保留版本、脱敏结构、状态和可复查条件。代理和自动化测试一律使用合成 fixture/mock，即使能构造 `--manual` 也禁止运行真实 `agy`，包括 `agy usage` 和 `agy --version`。本轮的文档校验按 L0，运行空白、diff、专题文档矩阵和 Markdown 链接检查。产品实现按 [项目验证矩阵](../../../.agent-instructions/project-rules.md#testing-and-verification--测试与验证) 和已审定任务范围执行。

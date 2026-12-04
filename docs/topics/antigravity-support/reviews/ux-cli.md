@@ -94,7 +94,7 @@ subject: ux/cli.md
 - **Reviewed state**: `HEAD=28f6330e493136f52d5cc8a36d1f164f628c6254`, `docs/topics/antigravity-support/ux/cli.md` blob `f32a52fc9f23c3148b8e86cd1bb5c15c40092c7a`, `docs/topics/antigravity-support/tasks.md` blob `48ea70a666d31fc1e30a78143e2c8ad6e4a648c5`, `docs/topics/antigravity-support/ux/prototype/manifest.json` SHA-256 `811af73e100636bf594c5f66cd8f5bb8c2a94e7a73c2f4afd20a84aeba83d964`, CEv1 content SHA-256 `e982b1eed2dfb850ce0fa00910a6d46109558008fac771e17cedacf82a128d24`。
 - **Reviewer / Method / Scope**: 冷上下文跨 Harness / 跨厂商独立复评（`antigravity` / `gemini-4-neon-xhigh`，Round 2）；主控线程核验后落盘。Target Class: `Design or Contract`，覆盖 [ux/cli.md](../ux/cli.md)、[cli-transcripts.txt](../ux/prototype/cli-transcripts.txt) 与全部 7 张 CLI PNG。
 - **Evidence**: `git diff --check`、`make check-whitespace` 退出码 `0`；`node --test src/*.test.js` 201 pass / 0 fail；`antigravity-specimens.mjs --check` 241 用例通过；`menubar-specimens.mjs --check` 249 用例通过；逐图审阅全部 7 张 CLI PNG 并对照 Go 估值源码核验。
-- **架构阶段非阻塞备注**：[ux/cli.md:104](../ux/cli.md#L104) 为仅 Claude 状态栏失配指定了 `agentdeck desktop quota-statusline enable --format json`，现行 [managed_command.go:73](../../../../internal/doctor/managed_command.go#L73) 未带 `--format json`（[quota.go:751](../../../../cmd/agentdeck/quota.go#L751) 要求 `--format json`），Stage 5 架构需同步纳入该旧路径更新。
+- **架构阶段非阻塞备注**：[ux/cli.md:104](../ux/cli.md#L104) 为仅 Claude 状态栏失配指定了 `agentdeck desktop quota-statusline enable --format json`，现行 [managed_command.go:73](../../../../internal/doctor/managed_command.go#L73) 未带 `--format json`（[quota.go:725](../../../../cmd/agentdeck/quota.go#L725) 要求 `--format json`），Stage 5 架构需同步纳入该旧路径更新。
 - **裁决说明**：Round 1 全部 5 项发现均已闭合，但新增完成估值标本存在 1 项 P2 契约偏差（`CLI-R2-F1`），依零延期规则裁决为 `FAIL`，升级至 `codex / gpt-6.2-astra @ high` 定向修复后进入 Round 3 复评。
 - **Completion gate**: `NOT_VERIFIED`
 
@@ -128,3 +128,45 @@ subject: ux/cli.md
 
 - **影响评估**：已审定的 [architecture.md](../architecture.md)（Round 2 PASS `96/100`，提交 `51a1acfabf8375830c8dd9aa52364cc0366acfef`）§8 对账矩阵完整供给本文 §6 全部数据与交互需求，零拒绝项；正文行为、文案、退出码、转录与 7 张 CLI PNG 均无实质变更，仅将阶段标记由 `framework` 升格为 `final`。
 - **证据复用**：依 [documentation-workflow.md](../../../documentation-workflow.md) Stage 7a 规则复用 Round 3 `PASS`（98/100）及 CEv1 门禁证据，无须重跑宽范围评审。
+
+## Round 4 — 2026-12-03
+
+### 官方 usage 修订独立评审
+
+✅ 结论: FAIL
+
+- 证据门禁：FAILED
+
+Codex Sol `high` 冷评审读取当前专题修订。协调侧核对文档 blob `b5c4ef7c8717eeb9ed3049549197270c72c31c64`、原型清单（适用时）及 43 路径修订摘要 `a840dc3a2633d2896de8c95adfa4d185c9465e4dba03ccba7f4d28e59785670f`。本轮引用和发现绑定此内容状态。原评审历史继续保留。
+
+- **AGYU-CLI-R4-F1 · CLI 入口遗漏能力恢复与登记条件。** CLI 说明只在可执行文件替换时重新识别版本，遗漏登记集合、损坏、暂时失败恢复，入口行也遗漏已登记响应形状条件。
+
+修订后的这部分契约需要重新独立评审。
+
+## Round 5 — 2026-12-03
+
+### 官方 usage 修订定向复评
+
+✅ 结论: FAIL
+
+- 证据门禁：FAILED
+
+Codex GPT-6.2 Astra `high` 独立复评，重算 43 路径摘要 `fc290ab1a25a0c0aaa77e0db611ddc40889f2d6ea2f99306bdfbb70be4520820`，与派发候选一致。本文档 blob 为 `efb42f120185f54ad40d62dec71365c726a73993`。复用已有文档结构和差异检查，实查原型清单。
+
+- **AGYU-CLI-R4-F1 已关闭。** 入口表与版本缓存失效、重查条件已确认。
+
+- **AGYU-CLI-R5-F1 · 登记形状的执行门禁。** §2 把构建缺少登记形状和实际响应不匹配都写成解析失败，无法区分零次执行和已执行后失败。
+
+对应条款修订后定向复评。
+
+## Round 6 — 2026-12-03
+
+### 响应形状执行门禁复评
+
+✅ 结论: PASS
+
+- 证据门禁：VERIFIED
+
+Claude Code Opus 5.5 `medium` 独立核对 HEAD 和各文档 SHA-256，沿用本候选的 L0 检查。**AGYU-CLI-R5-F1 已关闭。** CLI 文案区分未登记形状、已知旧版以及命令执行后响应无法解析。
+
+当前文档 blob 为 `85b906457655084535b365a33a449c59f6cb668e`，CEv1 三项必需证据均适用。

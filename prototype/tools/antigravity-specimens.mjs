@@ -204,8 +204,10 @@ function browserChecks(item, vendorKeys, sessionID) {
       const interval = document.querySelector("#settings-quotaInterval-hint").textContent;
       verify(reading.includes("official") && reading.includes(zh ? "不读取任何凭证" : "reads no credentials") &&
         reading.includes(zh ? "原生个人订阅路由" : "native personal subscription route") &&
-        interval.includes(zh ? "后台只检查本地状态" : "only checks local state") &&
-        interval.includes(zh ? "已授权的状态栏读数" : "authorized status-line readings") &&
+        interval.includes(zh ? "按此间隔用官方 agy usage 读取" : "official agy usage command at this interval") &&
+        interval.includes(zh ? "读取开启、已选 Antigravity、路由适用" : "quota reading is on, Antigravity is selected, the route is eligible") &&
+        interval.includes(zh ? "其他情况下后台只检查本地状态" : "Otherwise the background only checks local state") &&
+        !interval.includes(zh ? "立即查询" : "right away") &&
         !reading.includes(zh ? "手动刷新" : "Manual Refresh"), "reading and interval copy boundary lost");
       const hint = field.querySelector("#settings-agyStatusline-hint").textContent;
       if (["confirmed", "no_existing_statusline"].includes(item.query.agy)) {
