@@ -800,6 +800,12 @@ struct AlwaysUndecodableQuotaSettingsTransport: QuotaSettingsTransport {
 	func setQuotaStatusLine(enabled _: Bool) async -> DesktopQuotaTransportOutcome<DesktopQuotaStatusLineResultV1> { .undecodable }
 }
 
+/// A usable screen height every Settings page fits under, for a test that
+/// expects a page to show whole whatever display it runs on. The hosted
+/// macos-26 runner's is 674 pt (a 534 pt scroll limit), under which the Quota
+/// page scrolls.
+let settingsTallScreenHeight: CGFloat = 1_000
+
 @MainActor
 func makeQuotaSettingsController(
 	preferences: DesktopPreferences? = nil,

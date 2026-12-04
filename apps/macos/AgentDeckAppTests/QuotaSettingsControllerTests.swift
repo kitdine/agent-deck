@@ -1503,6 +1503,7 @@ final class SettingsWindowLayoutTests: XCTestCase {
 			preferences: preferences, transport: transport, notifications: StubNotificationPermission(granted: false)
 		)
 		let controller = SettingsWindowController(preferences: preferences, quotaSettings: quotaSettings, telemetrySettings: makeTelemetrySettingsController())
+		controller.visibleScreenHeight = { _ in settingsTallScreenHeight }
 		controller.show(pane: .quota)
 		let window = try XCTUnwrap(controller.window)
 		defer { controller.tearDown() }

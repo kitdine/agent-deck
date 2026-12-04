@@ -1588,6 +1588,7 @@ final class SettingsWindowPaneTests: XCTestCase {
 	/// height and names the page.
 	func testAToolbarSwitchAnimatesTheHeightInTheActiveWindow() async throws {
 		let controller = makeWindow()
+		controller.visibleScreenHeight = { _ in settingsTallScreenHeight }
 		controller.show(pane: .liveUsage)
 		let window = try XCTUnwrap(controller.window)
 		let previousApplication = NSWorkspace.shared.frontmostApplication

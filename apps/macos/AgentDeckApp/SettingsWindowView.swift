@@ -66,7 +66,12 @@ struct SettingsPaneView: View {
 	/// The tallest a page's content may be before it scrolls inside the page,
 	/// leaving the title bar and toolbar on screen.
 	static var maximumHeight: CGFloat {
-		max(320, (NSScreen.main?.visibleFrame.height ?? 800) - 140)
+		maximumHeight(visibleHeight: NSScreen.main?.visibleFrame.height ?? 800)
+	}
+
+	/// The same limit on a screen whose usable height is `visibleHeight`.
+	static func maximumHeight(visibleHeight: CGFloat) -> CGFloat {
+		max(320, visibleHeight - 140)
 	}
 
 	/// How far past `maximumHeight` a page's height must move before it
