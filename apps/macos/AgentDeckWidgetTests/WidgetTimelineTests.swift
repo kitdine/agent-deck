@@ -646,6 +646,16 @@ final class WidgetTimelineTests: XCTestCase {
 				XCTAssertEqual(slots.map(\.id), family == .systemLarge ? ["antigravity", "claude"] : ["antigravity"])
 				XCTAssertEqual(slots[0].status, expected)
 				XCTAssertEqual(slots[0].windows.isEmpty, expected != nil)
+				if expected == nil {
+					let windows = model.quotaWindows(for: slots[0], family: family)
+					let small = family == .systemSmall
+					XCTAssertEqual(windows.map(\.key), small ? ["fixture-known-zero"] : ["fixture-unknown-percent", "fixture-known-zero"])
+					XCTAssertEqual(windows.map(\.usedPercent), small ? [0] : [nil, 0])
+					XCTAssertEqual(
+						model.quotaFooterObservedAt(family: family, shown: ["antigravity": windows.map(\.key)]),
+						small ? "2026-08-13T10:00:00Z" : "2026-08-13T09:58:00Z"
+					)
+				}
 			}
 		}
 	}

@@ -67,10 +67,9 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 		typealias Object = [String: Any]
 		let fixture = try desktopFixtureData("subscription-antigravity.json")
 		var subscription = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture) as? Object)
+		XCTAssertEqual((subscription["projection"] as? Object)?["boot"] as? String, "fixture-boot")
 		var clients = try XCTUnwrap(subscription["clients"] as? [Object])
 		var windows = try XCTUnwrap(clients[0]["windows"] as? [Object])
-		windows[0]["pool_key"] = "synthetic-private-pool"
-		windows[0]["precision_pp"] = 0.125
 		windows[0]["shared"] = true
 		clients[0]["windows"] = windows
 		clients[0]["credits_reported"] = true
@@ -81,6 +80,7 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 		let encoder = JSONEncoder()
 		let upstream = try decoder.decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: subscription))
 		XCTAssertEqual(upstream.clients[0].windows[0].poolKey, "synthetic-private-pool")
+		XCTAssertEqual(upstream.clients[0].windows[0].precisionPP, 0.125)
 		XCTAssertEqual(upstream.clients[0].creditsReported, true)
 		let output = try encoder.encode(AppGroupSubscriptionV1(upstream))
 		let stored = try decoder.decode(AppGroupSubscriptionV1.self, from: output)
@@ -88,6 +88,7 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 		XCTAssertEqual(stored.clients[0].windows.map(\.key), upstream.clients[0].windows.map(\.key))
 		XCTAssertEqual(stored.clients[0].windows.map(\.usedPercent), [nil, 0])
 		XCTAssertEqual(stored.clients[0].windows.map(\.shared), [true, false])
+		XCTAssertEqual(stored.clients[0].windows.map(\.observedAt), ["2026-08-13T09:58:00Z", "2026-08-13T10:00:00Z"])
 		let raw = String(decoding: output, as: UTF8.self)
 		for forbidden in ["remaining_amount", "pool_key", "precision_pp", "synthetic-private-pool", "credits_reported", "antigravity_credits", "failure_detail", "fixture-boot"] {
 			XCTAssertFalse(raw.contains(forbidden), forbidden)

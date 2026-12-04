@@ -2832,6 +2832,31 @@ extension MenuBarChromeTests {
 		XCTAssertEqual(panel.cardRows(try quotaClient("antigravity", extra: fields)), [.discarded, .signIn])
 	}
 
+	func testAntigravityProducerWindowsKeepTheirAgeAndSourceInTheQuotaCard() throws {
+		let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+			.appendingPathComponent("../../../desktop/fixtures/v1/subscription-antigravity.json").standardizedFileURL
+		let snapshot = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: Data(contentsOf: url))
+		let client = try XCTUnwrap(snapshot.clients.first { $0.client == "antigravity" })
+		let panel = QuotaPanelView(clients: snapshot.clients)
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:00:00Z"))
+		XCTAssertEqual(client.windows.map(\.key), ["fixture-unknown-percent", "fixture-known-zero"])
+		for (language, manual, statusLine, justRead, unknownReset) in [
+			("en", "Antigravity /quota", "Antigravity status line", "just read", "This client does not report it"),
+			("zh-Hans", "Antigravity /quota", "Antigravity 状态栏", "刚刚读取", "该客户端不提供此字段"),
+		] {
+			try withQuotaLocale(language) {
+				let header = panel.headerCaption(client, now: now)
+				XCTAssertEqual(header.source, manual)
+				XCTAssertEqual(header.text, justRead)
+				let older = try XCTUnwrap(panel.windowProvenanceCaption(client.windows[0], header: header, now: now))
+				XCTAssertEqual(older.source, statusLine)
+				XCTAssertEqual(older.time, QuotaPanelView.readingTime("2026-08-13T09:58:00Z", now: now))
+				XCTAssertNil(panel.windowProvenanceCaption(client.windows[1], header: header, now: now))
+				XCTAssertEqual(panel.windowResetLabel(client.windows[0], now: now), unknownReset)
+			}
+		}
+	}
+
 	func testUnifiedSignInDetailsForBothClients() throws {
 		let now = Date()
 		for (language, org, plan, confirmed, unconfirmed, fallback) in [

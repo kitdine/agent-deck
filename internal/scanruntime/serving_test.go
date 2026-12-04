@@ -252,7 +252,10 @@ func TestServingSettledUpdatePlansOnceAndMatchesOrdinaryOracle(t *testing.T) {
 			if change.name == "remove" {
 				// A removal can be verified only by an oracle that previously
 				// observed the same durable usage facts.
-				if result, err := oracle.Request(ctx, ScopeBoth); err != nil || result.Usage.State != "completed" {
+				oracleSeedCtx, stopOracleSeed := context.WithTimeout(context.Background(), 15*time.Second)
+				result, err := oracle.Request(oracleSeedCtx, ScopeBoth)
+				stopOracleSeed()
+				if err != nil || result.Usage.State != "completed" {
 					t.Fatalf("oracle seed: %+v %v", result, err)
 				}
 			}

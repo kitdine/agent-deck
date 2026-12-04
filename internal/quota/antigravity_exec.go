@@ -74,11 +74,15 @@ func antigravityExecutablePathAllowed(path string) bool {
 		!strings.HasSuffix(path, "/.t3/userdata/providers/antigravity")
 }
 
-// AntigravityManualProbe is the versioned response boundary for the two
-// commands within one manual cycle.
+// AntigravityManualProbe is the injection boundary for a manual cycle.
 type AntigravityManualProbe interface {
 	Quota(context.Context, time.Time) (AntigravityQuotaReading, Reason)
 	Credits(context.Context) Reason
+}
+
+// A fixture can also supply an approved usage response for periodic refreshes.
+type antigravityUsageProbe interface {
+	Usage(context.Context, time.Time) (AntigravityQuotaReading, Reason)
 }
 
 type AntigravityQuotaReading struct {
@@ -89,15 +93,22 @@ type AntigravityQuotaReading struct {
 }
 
 type antigravityShapes struct {
-	quota   func([]byte, time.Time) (AntigravityQuotaReading, bool)
+	// Change the ID whenever any of this version's response contracts change.
+	id      string
+	usage   antigravityQuotaDecoder
+	quota   antigravityQuotaDecoder
 	credits func([]byte) bool
 }
 
+type antigravityQuotaDecoder func([]byte, time.Time) (AntigravityQuotaReading, bool)
+
 type antigravityExecutor struct {
-	path, home string
-	executable os.FileInfo
+	home       string
+	executable antigravityExecutableFacts
 	env        []string
+	capability antigravityCapability
 	shapes     antigravityShapes
+	cache      antigravityCapabilityCache
 }
 
 func newAntigravityExecutor(home string) (*antigravityExecutor, error) {
@@ -105,16 +116,24 @@ func newAntigravityExecutor(home string) (*antigravityExecutor, error) {
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !trustedClaudeLeaf(info) {
+	executable, ok := readAntigravityExecutableFacts(path)
+	if !ok {
 		return nil, errAntigravityExecutable
 	}
 	physical, ok := resolveTrustedExecutablePath(home, true, antigravityExecutablePathAllowed)
 	if !ok || trustedPath == "" {
 		return nil, errAntigravityExecutable
 	}
-	// No native manual response shapes have been registered by G1.
-	return &antigravityExecutor{path: path, home: physical, executable: info, env: antigravityEnvironment(physical, trustedPath)}, nil
+	return &antigravityExecutor{home: physical, executable: executable, env: antigravityEnvironment(physical, trustedPath)}, nil
+}
+
+func (p *antigravityExecutor) executableCurrent() bool {
+	facts, ok := readAntigravityExecutableFacts(p.executable.Path)
+	if !ok || facts != p.executable {
+		p.cache.invalidate()
+		return false
+	}
+	return true
 }
 
 func antigravityEnvironment(home, trustedPath string) []string {
@@ -138,24 +157,36 @@ func antigravityEnvironment(home, trustedPath string) []string {
 }
 
 func (p *antigravityExecutor) Quota(ctx context.Context, at time.Time) (AntigravityQuotaReading, Reason) {
-	raw, reason := p.query(ctx, "/quota")
+	var decode antigravityQuotaDecoder
+	var args []string
+	switch p.capability {
+	case antigravityUsage:
+		decode, args = p.shapes.usage, []string{"usage", "--json"}
+	case antigravityLegacyQuota:
+		decode, args = p.shapes.quota, []string{"-p", "/quota", "--output-format", "json"}
+	}
+	if decode == nil {
+		return AntigravityQuotaReading{}, ReasonProbeFailed
+	}
+	raw, reason := p.query(ctx, args...)
 	if reason != "" {
 		return AntigravityQuotaReading{}, reason
 	}
-	if p.shapes.quota != nil {
-		if reading, ok := p.shapes.quota(raw, at); ok {
-			return reading, ""
-		}
+	if reading, ok := decode(raw, at); ok {
+		return reading, ""
 	}
 	return AntigravityQuotaReading{}, ReasonParseFailed
 }
 
 func (p *antigravityExecutor) Credits(ctx context.Context) Reason {
-	raw, reason := p.query(ctx, "/credits")
+	if p.shapes.credits == nil || p.capability != antigravityUsage && p.capability != antigravityLegacyQuota {
+		return ReasonProbeFailed
+	}
+	raw, reason := p.query(ctx, "-p", "/credits", "--output-format", "json")
 	if reason != "" {
 		return reason
 	}
-	if p.shapes.credits == nil || !p.shapes.credits(raw) {
+	if !p.shapes.credits(raw) {
 		return ReasonParseFailed
 	}
 	return ""
@@ -166,19 +197,14 @@ const (
 	antigravityAuthPrompt  = "Authentication required."
 )
 
-func (p *antigravityExecutor) query(ctx context.Context, command string) ([]byte, Reason) {
-	if ctx.Err() != nil {
-		return nil, ReasonProbeFailed
-	}
-	real, ok := resolveTrustedExecutablePath(p.path, false, antigravityExecutablePathAllowed)
-	info, err := os.Lstat(p.path)
-	if !ok || real != p.path || err != nil || !os.SameFile(info, p.executable) {
+func (p *antigravityExecutor) query(ctx context.Context, args ...string) ([]byte, Reason) {
+	if ctx.Err() != nil || !p.executableCurrent() {
 		return nil, ReasonProbeFailed
 	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stdout, stderr := antigravityOutput{capture: true, cancel: cancel}, antigravityOutput{cancel: cancel}
-	cmd := exec.CommandContext(child, real, "-p", command, "--output-format", "json")
+	cmd := exec.CommandContext(child, p.executable.Path, args...)
 	cmd.Env, cmd.Dir = p.env, p.home
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -194,7 +220,7 @@ func (p *antigravityExecutor) query(ctx context.Context, command string) ([]byte
 	if err := cmd.Start(); err != nil {
 		return nil, ReasonProbeFailed
 	}
-	err = cmd.Wait()
+	err := cmd.Wait()
 	// A descendant can outlive the leader even after closing both streams.
 	_ = killGroup()
 	if stdout.auth || stderr.auth {

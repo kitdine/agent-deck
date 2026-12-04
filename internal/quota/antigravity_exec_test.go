@@ -120,18 +120,8 @@ func TestAntigravityTrustedFallbackTraversesSymlinksBeforeDotDot(t *testing.T) {
 
 func syntheticAntigravityShapes() antigravityShapes {
 	return antigravityShapes{
-		quota: func(raw []byte, at time.Time) (AntigravityQuotaReading, bool) {
-			var fixture struct {
-				Schema     string `json:"fixture_schema"`
-				Plan       string `json:"plan_tier"`
-				Applicable *bool  `json:"credits_applicable"`
-			}
-			if json.Unmarshal(raw, &fixture) != nil || fixture.Schema != "agentdeck.synthetic.antigravity.quota/v1" {
-				return AntigravityQuotaReading{}, false
-			}
-			frame, err := parseAntigravityStatusLineV1(raw, at)
-			return AntigravityQuotaReading{Windows: frame.windows, Email: frame.email, PlanTier: fixture.Plan, CreditsApplicable: fixture.Applicable}, err == nil
-		},
+		id:    "synthetic-legacy/v1",
+		quota: syntheticAntigravityQuotaDecoder("agentdeck.synthetic.antigravity.quota/v1"),
 		credits: func(raw []byte) bool {
 			var fixture struct {
 				Schema     string `json:"fixture_schema"`
@@ -141,6 +131,21 @@ func syntheticAntigravityShapes() antigravityShapes {
 			return err == nil && json.Unmarshal(raw, &fixture) == nil &&
 				fixture.Schema == "agentdeck.synthetic.antigravity.credits/v1" && fixture.Applicable
 		},
+	}
+}
+
+func syntheticAntigravityQuotaDecoder(schema string) antigravityQuotaDecoder {
+	return func(raw []byte, at time.Time) (AntigravityQuotaReading, bool) {
+		var fixture struct {
+			Schema     string `json:"fixture_schema"`
+			Plan       string `json:"plan_tier"`
+			Applicable *bool  `json:"credits_applicable"`
+		}
+		if json.Unmarshal(raw, &fixture) != nil || fixture.Schema != schema {
+			return AntigravityQuotaReading{}, false
+		}
+		frame, err := parseAntigravityStatusLineV1(raw, at)
+		return AntigravityQuotaReading{Windows: frame.windows, Email: frame.email, PlanTier: fixture.Plan, CreditsApplicable: fixture.Applicable}, err == nil
 	}
 }
 
@@ -184,9 +189,10 @@ esac`)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	when := time.Now().UTC()
-	if _, reason := executor.Quota(ctx, when); reason != ReasonParseFailed {
-		t.Fatalf("native registry accepted a synthetic shape: %s", reason)
+	if _, reason := executor.Quota(ctx, when); reason != ReasonProbeFailed || executor.Credits(ctx) != ReasonProbeFailed {
+		t.Fatalf("unregistered response shape did not gate command start: %s", reason)
 	}
+	executor.capability = antigravityLegacyQuota
 	executor.shapes = syntheticAntigravityShapes()
 	quota, reason := executor.Quota(ctx, when)
 	if reason != "" || len(quota.Windows) != 4 || quota.CreditsApplicable == nil || !*quota.CreditsApplicable || executor.Credits(ctx) != "" {
@@ -196,7 +202,7 @@ esac`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "-p\n/quota\n--output-format\njson\n-p\n/quota\n--output-format\njson\n-p\n/credits\n--output-format\njson\n"
+	want := "-p\n/quota\n--output-format\njson\n-p\n/credits\n--output-format\njson\n"
 	if string(argv) != want {
 		t.Fatalf("argv = %q", argv)
 	}
@@ -238,6 +244,8 @@ printf '%s\n' "$!" > "$HOME/fixture-child"
 			if err != nil {
 				t.Fatal(err)
 			}
+			executor.capability = antigravityUsage
+			executor.shapes = syntheticAntigravityUsageShapes()
 			witness := filepath.Join(home, "fixture-child")
 			var reason Reason
 			if row.name == "timeout" {

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/session"
@@ -58,6 +59,9 @@ func TestAntigravityQuotaSampleCLIAndTokensUseTheSameMeasurement(t *testing.T) {
 		argv := append([]string{"--state-dir", state, "--format", format}, request(action, id)...)
 		if got := execute(argv, strings.NewReader(""), &stdout, &stderr); got != exit || stdout.Len() != 0 {
 			t.Fatalf("%s %s %s exit=%d stdout=%q stderr=%q", action, id, format, got, &stdout, &stderr)
+		}
+		if !utf8.Valid(stderr.Bytes()) || bytes.Count(stderr.Bytes(), []byte("\n")) != 1 || !bytes.HasSuffix(stderr.Bytes(), []byte("\n")) {
+			t.Fatalf("%s %s %s stderr must be a single UTF-8 line: %q", action, id, format, &stderr)
 		}
 		if format == "text" {
 			if stderr.String() != message+"\n" {
@@ -226,4 +230,11 @@ func TestAntigravityQuotaSampleCLIAndTokensUseTheSameMeasurement(t *testing.T) {
 	fail("json", quota.SampleFinish, "other", 1, "measurement_missing", "The sampled account changed")
 	capture("fourth-synthetic-account@example.invalid")
 	fail("json", quota.SampleFinish, "other", 1, "measurement_missing", "Start a measurement first")
+	writeAntigravitySettings(t, home, `{"modelProvider":"gemini"}`)
+	for _, format := range []string{"text", "json"} {
+		fail(format, quota.SampleStart, quotaFixtureSession, 1, "not_official", "A verified personal subscription route is required for quota sampling")
+	}
+	if len(probe.calls) != 4 {
+		t.Fatalf("sampling and refusal queried the native client: %v", probe.calls)
+	}
 }

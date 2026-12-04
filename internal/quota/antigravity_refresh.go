@@ -13,11 +13,12 @@ import (
 )
 
 type antigravityRefreshInput struct {
-	state    antigravityCaptureState
-	settings Settings
-	route    antigravityRouteState
-	keyID    string
-	sample   *antigravitySampleBinding
+	state        antigravityCaptureState
+	settings     Settings
+	route        antigravityRouteState
+	keyID        string
+	sample       *antigravitySampleBinding
+	newestWindow time.Time
 }
 
 var errAntigravityRefreshInputsChanged = errors.New("Antigravity refresh inputs changed")
@@ -146,7 +147,8 @@ func revalidateAntigravityPersonalRoute(ctx context.Context, conn quotaSQL, v an
 	return changed > 0, next, nil
 }
 
-type antigravityManualResult struct {
+type antigravityRefreshResult struct {
+	trigger       Trigger
 	reading       AntigravityQuotaReading
 	reason        Reason
 	creditsReason Reason
@@ -155,39 +157,112 @@ type antigravityManualResult struct {
 	sample        *antigravitySampleBinding
 }
 
-func (s Scheduler) runAntigravityManual(ctx context.Context, g *QuotaDeliveryGuard) (Reason, bool, error) {
+type antigravityProbePlan struct {
+	quota   func(context.Context, time.Time) (AntigravityQuotaReading, Reason)
+	credits func(context.Context) Reason
+}
+
+func (s Scheduler) prepareAntigravityProbe(ctx context.Context, g *QuotaDeliveryGuard, ticket antigravityRefreshInput, trigger Trigger) antigravityProbePlan {
+	home := filepath.Dir(filepath.Dir(filepath.Dir(ticket.route.path)))
+	if s.NewAntigravityProbe != nil {
+		probe, err := s.NewAntigravityProbe(home)
+		if err != nil || probe == nil {
+			return antigravityProbePlan{}
+		}
+		if trigger == TriggerManual {
+			return antigravityProbePlan{quota: probe.Quota, credits: probe.Credits}
+		}
+		if usage, ok := probe.(antigravityUsageProbe); ok {
+			return antigravityProbePlan{quota: usage.Usage}
+		}
+		return antigravityProbePlan{}
+	}
+	registry := registeredAntigravityProfiles
+	if s.antigravityProfiles != nil {
+		registry = *s.antigravityProfiles
+	}
+	if !registry.permitsDiscovery(trigger) {
+		return antigravityProbePlan{}
+	}
+	probe, err := newAntigravityExecutor(home)
+	if err != nil {
+		return antigravityProbePlan{}
+	}
+	probe.cache = antigravityCapabilityCache{root: g.root, cycle: g.cycle}
+	s.Interval = ticket.settings.ProbeInterval
+	probe.resolveCapability(ctx, s, registry)
+	switch probe.capability {
+	case antigravityUsage:
+		if probe.shapes.usage == nil {
+			return antigravityProbePlan{}
+		}
+	case antigravityLegacyQuota:
+		if trigger != TriggerManual || probe.shapes.quota == nil {
+			return antigravityProbePlan{}
+		}
+	default:
+		return antigravityProbePlan{}
+	}
+	plan := antigravityProbePlan{quota: probe.Quota}
+	if trigger == TriggerManual && probe.shapes.credits != nil {
+		plan.credits = probe.Credits
+	}
+	return plan
+}
+
+func (s Scheduler) runAntigravityProbe(ctx context.Context, g *QuotaDeliveryGuard, trigger Trigger) (Reason, bool, error) {
 	d, ok := ctx.Deadline()
 	if !ok {
 		return ReasonProbeFailed, false, nil
 	}
-	probeCtx, cancel := context.WithDeadline(ctx, d.Add(-RefreshReportBudget-refreshWriteAndCleanup-refreshGuardWait-refreshProcessExit))
+	probeDeadline := d.Add(-RefreshReportBudget - refreshWriteAndCleanup - refreshGuardWait - refreshProcessExit)
+	probeCtx, cancel := context.WithDeadline(ctx, probeDeadline)
 	defer cancel()
 	if probeCtx.Err() != nil {
 		return ReasonProbeFailed, false, nil
 	}
-	probeFactory := s.NewAntigravityProbe
-	if probeFactory == nil {
-		probeFactory = func(home string) (AntigravityManualProbe, error) { return newAntigravityExecutor(home) }
+	var ticket antigravityRefreshInput
+	var denied Reason
+	var err error
+	if trigger == TriggerBackground {
+		var due bool
+		ticket, due, denied, err = s.reserveAntigravityUsage(probeCtx, g)
+		if err != nil || !due {
+			return denied, false, err
+		}
+	} else {
+		ticket, denied, err = s.readAntigravityTicket(probeCtx, g, trigger, false)
 	}
-	ticket, denied, err := s.readAntigravityTicket(probeCtx, g, false)
 	if err != nil || denied != "" {
 		return denied, false, err
 	}
-	probe, probeErr := probeFactory(filepath.Dir(filepath.Dir(filepath.Dir(ticket.route.path))))
-	current, denied, err := s.readAntigravityTicket(probeCtx, g, true)
+	plan := s.prepareAntigravityProbe(probeCtx, g, ticket, trigger)
+	if plan.quota == nil && trigger == TriggerBackground {
+		return "", false, nil
+	}
+	current, denied, err := s.readAntigravityTicket(probeCtx, g, trigger, trigger == TriggerManual && plan.quota != nil)
 	if err != nil || denied != "" {
 		return denied, false, err
 	}
-	if !ticket.matches(current) {
+	if !ticket.matches(current) || trigger == TriggerBackground && ticket.settings.ProbeInterval != current.settings.ProbeInterval {
 		return ReasonProbeFailed, false, errAntigravityRefreshInputsChanged
 	}
-	result := antigravityManualResult{startedAt: s.now().UTC(), reason: ReasonProbeFailed}
-	if probeErr == nil && probe != nil && probeCtx.Err() == nil {
-		start, startOK := captureMonotonic()
-		result.reading, result.reason = probe.Quota(probeCtx, result.startedAt)
-		end, endOK := captureMonotonic()
-		if startOK && endOK && start > 0 && end >= start {
-			result.sample = current.sample
+	result := antigravityRefreshResult{trigger: trigger, startedAt: s.now().UTC(), reason: ReasonProbeFailed}
+	if trigger == TriggerBackground && !current.newestWindow.Before(result.startedAt.Add(-current.settings.ProbeInterval)) {
+		return "", false, nil
+	}
+	if plan.quota != nil && time.Until(probeDeadline) >= refreshProcessExit && probeCtx.Err() == nil {
+		var start int64
+		var startOK bool
+		if current.sample != nil {
+			start, startOK = captureMonotonic()
+		}
+		result.reading, result.reason = plan.quota(probeCtx, result.startedAt)
+		if startOK {
+			end, endOK := captureMonotonic()
+			if endOK && start > 0 && end >= start {
+				result.sample = current.sample
+			}
 		}
 	}
 	if probeCtx.Err() != nil && result.reason != ReasonSignedOut {
@@ -197,7 +272,7 @@ func (s Scheduler) runAntigravityManual(ctx context.Context, g *QuotaDeliveryGua
 	if result.at.Before(result.startedAt) {
 		return ReasonProbeFailed, false, nil
 	}
-	if result.reason == "" && probeCtx.Err() == nil {
+	if result.reason == "" && plan.credits != nil && probeCtx.Err() == nil {
 		credits, denied, err := s.antigravityCreditsEligible(probeCtx, g, ticket, result.reading)
 		if err != nil || denied != "" {
 			if probeCtx.Err() == nil {
@@ -206,8 +281,8 @@ func (s Scheduler) runAntigravityManual(ctx context.Context, g *QuotaDeliveryGua
 			// The primary reading can still use the reserved commit budget.
 			credits = false
 		}
-		if credits && probeCtx.Err() == nil {
-			switch reason := probe.Credits(probeCtx); reason {
+		if credits && time.Until(probeDeadline) >= refreshProcessExit && probeCtx.Err() == nil {
+			switch reason := plan.credits(probeCtx); reason {
 			case ReasonSignedOut:
 				result.reason, result.at = ReasonSignedOut, s.now().UTC()
 			case "":
@@ -220,14 +295,14 @@ func (s Scheduler) runAntigravityManual(ctx context.Context, g *QuotaDeliveryGua
 				result.creditsReason = reason
 			}
 		}
-		if result.reason == "" && !hasAntigravityWindow(result.reading.Windows) {
-			result.reason = ReasonNotReported
-		}
+	}
+	if result.reason == "" && !hasAntigravityWindow(result.reading.Windows) {
+		result.reason = ReasonNotReported
 	}
 	if !hasRefreshBudget(ctx, refreshGuardWait+refreshWriteAndCleanup) || result.at.Before(result.startedAt) {
 		return ReasonProbeFailed, false, nil
 	}
-	return s.commitAntigravityManual(ctx, g, ticket, result)
+	return s.commitAntigravityProbe(ctx, g, ticket, result)
 }
 
 func (v antigravityRefreshInput) matches(current antigravityRefreshInput) bool {
@@ -236,9 +311,12 @@ func (v antigravityRefreshInput) matches(current antigravityRefreshInput) bool {
 		v.state.identity == current.state.identity && v.keyID == current.keyID
 }
 
-func (v antigravityRefreshInput) manualDenial() Reason {
+func (v antigravityRefreshInput) probeDenial(trigger Trigger) Reason {
 	if v.route.reason != "" {
 		return v.route.reason
+	}
+	if trigger == TriggerBackground && v.state.signedOut() {
+		return ReasonSignedOut
 	}
 	if guarded, err := platform.GuardClientWrite(v.route.path); err != nil || guarded != v.route.path {
 		return ReasonProbeFailed
@@ -246,13 +324,24 @@ func (v antigravityRefreshInput) manualDenial() Reason {
 	return ""
 }
 
-func (s Scheduler) readAntigravityTicket(ctx context.Context, g *QuotaDeliveryGuard, bindSample bool) (v antigravityRefreshInput, denied Reason, err error) {
+func (s Scheduler) readAntigravityTicket(ctx context.Context, g *QuotaDeliveryGuard, trigger Trigger, bindSample bool) (v antigravityRefreshInput, denied Reason, err error) {
 	err = g.locked(ctx, func(lock heldDeliveryGuard) error {
 		var err error
 		v, err = readQuota(s.Store.db, ctx, func(r *SnapshotReader) (antigravityRefreshInput, error) {
 			current, err := s.antigravityRefreshInput(ctx, r.tx, g, lock)
-			if err != nil || !bindSample || current.state.signedOut() {
+			if err != nil {
 				return current, err
+			}
+			denied = current.probeDenial(trigger)
+			if denied != "" {
+				return current, nil
+			}
+			if trigger == TriggerBackground {
+				current.newestWindow, err = newestAntigravityWindow(ctx, r.tx, current.state.Generation)
+				return current, err
+			}
+			if !bindSample || current.state.signedOut() {
+				return current, nil
 			}
 			active, err := readAntigravitySample(ctx, r.tx, sampleActive)
 			if errors.Is(err, errInvalidStoredSample) {
@@ -264,9 +353,6 @@ func (s Scheduler) readAntigravityTicket(ctx context.Context, g *QuotaDeliveryGu
 			}
 			return current, err
 		})
-		if err == nil {
-			denied = v.manualDenial()
-		}
 		return err
 	})
 	return v, denied, err
@@ -279,7 +365,7 @@ func (s Scheduler) antigravityCreditsEligible(ctx context.Context, g *QuotaDeliv
 			if err != nil {
 				return false, err
 			}
-			if denied = current.manualDenial(); denied != "" {
+			if denied = current.probeDenial(TriggerManual); denied != "" {
 				return false, nil
 			}
 			if !ticket.matches(current) {
@@ -318,7 +404,7 @@ func hasAntigravityWindow(windows []Observation) bool {
 	return false
 }
 
-func (s Scheduler) commitAntigravityManual(ctx context.Context, g *QuotaDeliveryGuard, ticket antigravityRefreshInput, result antigravityManualResult) (Reason, bool, error) {
+func (s Scheduler) commitAntigravityProbe(ctx context.Context, g *QuotaDeliveryGuard, ticket antigravityRefreshInput, result antigravityRefreshResult) (Reason, bool, error) {
 	reason := ReasonProbeFailed
 	quotaCommitted := false
 	err := g.locked(ctx, func(lock heldDeliveryGuard) error {
@@ -328,24 +414,33 @@ func (s Scheduler) commitAntigravityManual(ctx context.Context, g *QuotaDelivery
 			if err != nil {
 				return false, err
 			}
-			if denied := current.manualDenial(); denied != "" {
+			if denied := current.probeDenial(result.trigger); denied != "" {
 				reason = denied
 				return false, nil
 			}
 			state := current.state
-			if !ticket.matches(current) {
+			if !ticket.matches(current) || result.trigger == TriggerBackground && ticket.settings.ProbeInterval != current.settings.ProbeInterval {
 				return false, errAntigravityRefreshInputsChanged
 			}
 			if (state.identityAt.After(result.startedAt) || state.framesAt.After(result.startedAt)) && result.reason == ReasonSignedOut ||
 				!state.InvalidatedAt.IsZero() && !result.at.After(state.InvalidatedAt) {
 				return false, nil
 			}
-			changed, published, next, keyID, err := applyAntigravityManual(ctx, conn, lock.dir, current, result, s.SampleUsagePending)
+			if result.trigger == TriggerBackground && state.framesAt.After(result.startedAt) &&
+				(result.reason == ReasonProbeFailed || result.reason == ReasonParseFailed) {
+				reason = ""
+				return false, nil
+			}
+			changed, published, next, keyID, err := applyAntigravityProbe(ctx, conn, lock.dir, current, result, s.SampleUsagePending)
+			if err != nil {
+				return false, err
+			}
+			backedOff, err := s.recordAntigravityUsageBackoff(ctx, conn, current, result)
 			if err != nil {
 				return false, err
 			}
 			current.route = readAntigravityRoute(s.AntigravityHome)
-			if current.manualDenial() != "" || !ticket.route.matches(current.route) || keyID != localAntigravityKeyID(lock.dir) {
+			if current.probeDenial(result.trigger) != "" || !ticket.route.matches(current.route) || keyID != localAntigravityKeyID(lock.dir) {
 				return false, errAntigravityRefreshInputsChanged
 			}
 			if g.anchor.checkCore() != nil || g.verify(lock) != nil {
@@ -363,7 +458,7 @@ func (s Scheduler) commitAntigravityManual(ctx context.Context, g *QuotaDelivery
 				reason = result.creditsReason
 			}
 			windowPublished = published
-			return changed, nil
+			return changed || backedOff, nil
 		})
 		quotaCommitted = outcome == WriteCommitted && windowPublished
 		return err
@@ -371,7 +466,7 @@ func (s Scheduler) commitAntigravityManual(ctx context.Context, g *QuotaDelivery
 	return reason, quotaCommitted && err == nil, err
 }
 
-func applyAntigravityManual(ctx context.Context, conn quotaSQL, dir int, input antigravityRefreshInput, result antigravityManualResult, pending SampleUsagePending) (changed, windowPublished bool, generation Generation, keyID string, err error) {
+func applyAntigravityProbe(ctx context.Context, conn quotaSQL, dir int, input antigravityRefreshInput, result antigravityRefreshResult, pending SampleUsagePending) (changed, windowPublished bool, generation Generation, keyID string, err error) {
 	state := input.state
 	next, keyID := state.Generation, input.keyID
 	at := result.at
@@ -468,7 +563,8 @@ func applyAntigravityManual(ctx context.Context, conn quotaSQL, dir int, input a
 		window.Client, window.Source, window.ObservedAt, window.AccountID = ClientAntigravity, SourceAntigravityQuota, at, ""
 	}
 	var sample *antigravitySampleObservation
-	if result.sample != nil && invalidation == "" {
+	manual := result.trigger == TriggerManual
+	if manual && result.sample != nil && invalidation == "" {
 		sample = &antigravitySampleObservation{
 			source: SourceAntigravityQuota, ticket: result.sample, from: result.startedAt, to: at, observedAt: at, pending: pending,
 		}
@@ -479,6 +575,9 @@ func applyAntigravityManual(ctx context.Context, conn quotaSQL, dir int, input a
 	changed, windowPublished, err = writeAntigravityReading(ctx, conn, state, at, SourceAntigravityQuota, result.reading.Windows, ReasonNotReported, evidence, sample)
 	if err != nil {
 		return false, false, next, keyID, err
+	}
+	if !manual {
+		return changed || identityChanged, windowPublished, next, keyID, nil
 	}
 	if !result.creditsAt.IsZero() {
 		_, err = conn.ExecContext(ctx, `UPDATE quota_envelopes_v2 SET credits_observed_at=?,credits_account_evidence=? WHERE client='antigravity'`,

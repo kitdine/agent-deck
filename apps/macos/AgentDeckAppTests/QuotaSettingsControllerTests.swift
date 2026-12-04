@@ -609,9 +609,13 @@ private final class QuotaSettingsRefreshHost: DesktopSnapshotRefreshing {
 
 private actor SuspendingQuotaSettingsTransport: QuotaSettingsTransport {
 	enum Completion { case success, failure }
-	private var settings = StubQuotaSettingsTransport.defaultSettings
+	private var settings: DesktopQuotaSettingsValuesV1
 	private var pending = [(DesktopQuotaSettingsDesiredV1, CheckedContinuation<DesktopQuotaTransportOutcome<DesktopQuotaSettingsResultV1>, Never>)]()
 	private(set) var applyCalls = [DesktopQuotaSettingsDesiredV1]()
+
+	init(settings: DesktopQuotaSettingsValuesV1 = StubQuotaSettingsTransport.defaultSettings) {
+		self.settings = settings
+	}
 
 	func loadQuotaSettings() async -> DesktopQuotaTransportOutcome<DesktopQuotaSettingsResultV1> {
 		.decoded(DesktopQuotaSettingsResultV1(settings: settings, statuslineRestore: nil))
@@ -875,21 +879,33 @@ final class QuotaAlertPermissionTests: XCTestCase {
 		XCTAssertEqual(controller.settings?.alerts, false)
 	}
 
-	// Codex PR #5 third review, P2: settings?.alerts alone is not "persisted"
-	// -- stage() sets it optimistically before the write, and a failed or
-	// undecodable response never rolls it back. Gating solely on that value
-	// still shows the permission prompt after a write core state never
-	// actually accepted.
+	// A failed enable must not prompt on the requested value. A failed
+	// disable must not prompt on the retained, previously confirmed value.
 	func testFailedAlertWriteDoesNotPromptOnTheStaleOptimisticValue() async {
-		let permission = StubNotificationPermission(granted: true)
-		let controller = makeQuotaSettingsController(transport: AlwaysUndecodableQuotaSettingsTransport(), notifications: permission)
+		for confirmedAlerts in [false, true] {
+			let transport = SuspendingQuotaSettingsTransport(settings: DesktopQuotaSettingsValuesV1(
+				reading: true, interval: .fiveMinutes, alerts: confirmedAlerts, thresholds: [75], resetNotice: false, statusline: false
+			))
+			let permission = StubNotificationPermission(granted: true)
+			let controller = makeQuotaSettingsController(transport: transport, notifications: permission)
+			await controller.load()
+			XCTAssertEqual(controller.settings?.alerts, confirmedAlerts)
 
-		await controller.setAlerts(true)
+			let write = Task { await controller.setAlerts(!confirmedAlerts) }
+			await transport.waitForApplyCount(1)
+			let calls = await transport.applyCalls
+			XCTAssertEqual(calls.map(\.alerts), [!confirmedAlerts])
+			XCTAssertTrue(controller.settingsBusy)
+			XCTAssertEqual(controller.settings?.alerts, confirmedAlerts, "the pending request leaves the confirmed value visible")
+			await transport.completeNext(.failure)
+			await write.value
 
-		XCTAssertEqual(controller.settingsRow?.severity, .error)
-		XCTAssertEqual(controller.settings?.alerts, true, "stage() still optimistically shows the toggle on")
-		let requests = await permission.requestCount
-		XCTAssertEqual(requests, 0, "the write was never confirmed; must not still prompt on the unconfirmed optimistic value")
+			XCTAssertFalse(controller.settingsBusy)
+			XCTAssertEqual(controller.settingsRow?.severity, .error)
+			XCTAssertEqual(controller.settings?.alerts, confirmedAlerts, "a failed write preserves the confirmed value")
+			let requests = await permission.requestCount
+			XCTAssertEqual(requests, 0, "a failed write must not prompt for notification permission")
+		}
 	}
 }
 

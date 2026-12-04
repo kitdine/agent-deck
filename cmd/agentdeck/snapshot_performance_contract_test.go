@@ -331,12 +331,20 @@ func TestSnapshotPerformanceContractSyntheticCorpus(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	oldNow := desktopNow
+	t.Cleanup(func() { desktopNow = oldNow })
+	// Keep any cache published by the seed refresh newer than the reference read.
+	desktopNow = func() time.Time { return snapshotPerformanceNow.Add(time.Second) }
 	cold, partial, warnings, err := refreshDesktopIndexes(context.Background(), state, corpus.Home)
 	if err != nil {
 		t.Fatalf("cold refresh: %v", err)
 	}
 	assertCompleteDesktopRefresh(t, "cold", cold, partial, warnings)
+	desktopNow = func() time.Time { return snapshotPerformanceNow }
 	reference := captureSnapshotPerformanceReference(t, state, corpus.Home)
+	if reference.Result.DerivedCacheHit {
+		t.Fatal("cold snapshot unexpectedly used the derived cache")
+	}
 	for name, rows := range reference.Rows {
 		if len(rows) == 0 {
 			t.Fatalf("fixed corpus did not exercise required logical table %s", name)
@@ -356,11 +364,21 @@ func TestSnapshotPerformanceContractSyntheticCorpus(t *testing.T) {
 		t.Fatalf("unchanged refresh: %v", err)
 	}
 	assertCompleteDesktopRefresh(t, "unchanged", unchanged, partial, warnings)
+	// Publish for the same UTC window used by the reference reader.
+	cache := desktop.Service{StateRoot: state, Home: corpus.Home, Now: desktopNow, Location: time.UTC}
+	if err := cache.PublishDerivedSnapshotCache(context.Background(), desktop.WireVersion); err != nil {
+		t.Fatalf("publish unchanged derived snapshot: %v", err)
+	}
 	got := captureSnapshotPerformanceReference(t, state, corpus.Home)
+	if !got.Result.DerivedCacheHit {
+		t.Fatal("unchanged snapshot missed the derived cache")
+	}
 	if !bytes.Equal(got.Payload, reference.Payload) {
 		t.Fatalf("unchanged complete serialized snapshot differs at %s", firstByteDifference(reference.Payload, got.Payload))
 	}
-	if !reflect.DeepEqual(got.Result, reference.Result) {
+	gotResult := got.Result
+	gotResult.DerivedCacheHit = false
+	if !reflect.DeepEqual(gotResult, reference.Result) {
 		t.Fatal("unchanged snapshot differs in internal fields omitted from JSON")
 	}
 	if !reflect.DeepEqual(got.Rows, reference.Rows) {
@@ -1024,9 +1042,6 @@ func assertCompleteDesktopRefresh(t *testing.T, scenario string, result desktopI
 
 func captureSnapshotPerformanceReference(t *testing.T, state, home string) snapshotPerformanceReference {
 	t.Helper()
-	oldNow := desktopNow
-	desktopNow = func() time.Time { return snapshotPerformanceNow }
-	t.Cleanup(func() { desktopNow = oldNow })
 	result, err := (desktop.Service{
 		RegistrationProbe: doctorRegistrationProbe,
 		StateRoot:         state,

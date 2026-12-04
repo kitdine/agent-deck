@@ -169,18 +169,23 @@ func (s Scheduler) runScheduledAntigravity(ctx context.Context, cycle RefreshCyc
 	if err != nil {
 		return nil, ReasonProbeFailed, false, errors.Join(ErrQuotaDeliveryUnavailable, err)
 	}
-	if trigger != TriggerManual || reason != "" && reason != ReasonSignedOut {
+	manual := trigger == TriggerManual
+	periodic := trigger == TriggerBackground
+	if !(manual && (reason == "" || reason == ReasonSignedOut) || periodic && reason == "") {
 		return guard, reason, false, nil
 	}
 	if _, busy := quotaProbeInFlight.LoadOrStore(ClientAntigravity, struct{}{}); busy {
+		if periodic {
+			return guard, reason, false, nil
+		}
 		return nil, ReasonProbeFailed, false, ErrQuotaDeliveryBusy
 	}
 	defer quotaProbeInFlight.Delete(ClientAntigravity)
-	reason, quotaCommitted, err := s.runAntigravityManual(ctx, guard)
+	reason, quotaCommitted, err := s.runAntigravityProbe(ctx, guard, trigger)
 	if errors.Is(err, errAntigravityRefreshInputsChanged) ||
 		reason == ReasonNonSubscription || reason == ReasonRouteConflict || reason == ReasonRouteUnknown {
 		// Publish a verified route or identity transition independently of the
-		// stale manual response, using the remaining write and report budget.
+		// stale response, using the remaining write and report budget.
 		err = nil
 		quotaCommitted = false
 		if hasRefreshBudget(ctx, refreshGuardWait+refreshWriteAndCleanup) {

@@ -3,18 +3,56 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"time"
 )
+
+// errSchemaProbeSourceChanged reports that a source file changed while it was
+// being copied, so the private snapshot may be torn and was discarded.
+var errSchemaProbeSourceChanged = errors.New("probe source changed")
+
+// The state lock does not stop Store handles opened earlier from committing
+// while a locked open copies the files. Bound the fresh-snapshot retries so
+// sustained instability still fails closed.
+const (
+	schemaProbeLockedAttempts = 3
+	schemaProbeRetryPause     = 20 * time.Millisecond
+)
+
+// schemaProbeCopied runs after each attempt copies the sources and before it
+// checks them. Tests replace it to change a source at that point.
+var schemaProbeCopied = func() {}
 
 // SQLite's read-only WAL connections can still create or update shared memory.
 // Copy the main file and its recovery journals so SQLite can replay committed
 // WAL frames or roll back uncommitted pages in the writable private snapshot.
 func schemaProbeSnapshot(ctx context.Context, root string, verifyContent bool) (string, func(), error) {
+	if verifyContent {
+		// The contention fallback treats any failure as an unknown version.
+		return schemaProbeSnapshotAttempt(ctx, root, true)
+	}
+	for attempt := 1; ; attempt++ {
+		path, cleanup, err := schemaProbeSnapshotAttempt(ctx, root, false)
+		if !errors.Is(err, errSchemaProbeSourceChanged) || attempt == schemaProbeLockedAttempts {
+			return path, cleanup, err
+		}
+		timer := time.NewTimer(time.Duration(attempt) * schemaProbeRetryPause)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func schemaProbeSnapshotAttempt(ctx context.Context, root string, verifyContent bool) (string, func(), error) {
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
@@ -84,6 +122,7 @@ func schemaProbeSnapshot(ctx context.Context, root string, verifyContent bool) (
 			return "", nil, closeErr
 		}
 	}
+	schemaProbeCopied()
 	for _, file := range files {
 		source := filepath.Join(root, name+file.suffix)
 		info, err := os.Stat(source)
@@ -94,7 +133,7 @@ func schemaProbeSnapshot(ctx context.Context, root string, verifyContent bool) (
 			return "", nil, err
 		}
 		if !file.exists || !os.SameFile(file.info, info) || file.info.Size() != info.Size() || !file.info.ModTime().Equal(info.ModTime()) {
-			return "", nil, fmt.Errorf("probe source changed")
+			return "", nil, errSchemaProbeSourceChanged
 		}
 		if !verifyContent {
 			continue
@@ -106,7 +145,7 @@ func schemaProbeSnapshot(ctx context.Context, root string, verifyContent bool) (
 		var digest [sha256.Size]byte
 		copy(digest[:], hash.Sum(nil))
 		if digest != file.digest {
-			return "", nil, fmt.Errorf("probe source changed")
+			return "", nil, errSchemaProbeSourceChanged
 		}
 	}
 	ok = true

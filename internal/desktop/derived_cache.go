@@ -110,6 +110,7 @@ func (s Service) applyDerivedSnapshotPayload(now time.Time, result *Result, payl
 	from, to := localDay(now, s.location())
 	presentation := payload.Presentation
 	presentation.Summary = payload.Summary
+	presentation.RequestPricing = payload.Pricing
 	usageSnapshot := usageSnapshot(payload.Summary, from, to)
 	usageSnapshot.Presentation = presentation
 	result.Snapshot.Usage = usageSnapshot

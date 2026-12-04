@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// Trigger selects the refresh policy. Antigravity needs an explicit manual
-// trigger and the same eligibility checks as its local projection.
+// Trigger selects the refresh policy. Antigravity uses the same eligibility
+// checks for local projection, explicit manual queries, and planned usage.
 type Trigger int
 
 const (
@@ -31,7 +31,7 @@ func (t Trigger) legacyProbeTrigger() Trigger {
 }
 
 // Scheduler runs Codex and Claude's existing schedules and the guarded
-// Antigravity manual cycle. StatusLine capture is a separate producer.
+// Antigravity refresh cycle. StatusLine capture is a separate producer.
 //
 // A Scheduler value carries no state of its own beyond configuration: every
 // decision is read fresh from Store on each call, so it is safe to construct
@@ -53,6 +53,7 @@ type Scheduler struct {
 	ClaudeHome          string
 	AntigravityHome     string
 	NewAntigravityProbe func(home string) (AntigravityManualProbe, error)
+	antigravityProfiles *antigravityProfileRegistry
 	// SampleUsagePending rechecks the selected session at endpoint publication.
 	SampleUsagePending SampleUsagePending
 	// ProbeCodex and ProbeClaudeProse default to this package's own

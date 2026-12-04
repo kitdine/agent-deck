@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -79,4 +81,194 @@ func probeSourceFiles(t *testing.T, root string) map[string]string {
 		result[name] = string(data)
 	}
 	return result
+}
+
+// replaceSchemaProbeCopied installs a hook that runs after each probe attempt
+// copies the sources, and counts the attempts.
+func replaceSchemaProbeCopied(t *testing.T, hook func(attempt int)) *int {
+	t.Helper()
+	attempts := new(int)
+	previous := schemaProbeCopied
+	schemaProbeCopied = func() {
+		*attempts++
+		hook(*attempts)
+	}
+	t.Cleanup(func() { schemaProbeCopied = previous })
+	return attempts
+}
+
+// touchProbeSource changes only a source file's mtime, as the CLI failure did.
+func touchProbeSource(t *testing.T, path string, attempt int) {
+	t.Helper()
+	when := time.Now().Add(time.Hour + time.Duration(attempt)*time.Second)
+	if err := os.Chtimes(path, when, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLockedSchemaProbeRetriesAfterATransientSourceWrite(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"delete", "wal"} {
+		t.Run(mode, func(t *testing.T) {
+			root := antigravitySchemaAheadFixture(t, mode, CurrentSchemaVersion)
+			path := filepath.Join(root, "agentdeck.sqlite3")
+			// Another handle commits while the first attempt copies the files.
+			attempts := replaceSchemaProbeCopied(t, func(attempt int) {
+				if attempt != 1 {
+					return
+				}
+				writer, err := sql.Open("sqlite", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer writer.Close()
+				ownershipExec(t, writer, `INSERT INTO settings(key,value) VALUES('probe.retry','committed')`)
+			})
+			core, err := Open(ctx, root)
+			if err != nil {
+				t.Fatalf("open after one transient source write = %v, attempts %d", err, *attempts)
+			}
+			defer core.Close()
+			if *attempts != 2 {
+				t.Fatalf("probe attempts = %d, want 2", *attempts)
+			}
+			if got, err := schemaVersion(ctx, core.DB); err != nil || got != CurrentSchemaVersion {
+				t.Fatalf("schema version = %d, want %d: %v", got, CurrentSchemaVersion, err)
+			}
+			if got := ownershipCount(t, core.DB, `SELECT count(*) FROM settings WHERE key='probe.retry' AND value='committed'`); got != 1 {
+				t.Fatal("lost the write that happened during the first probe attempt")
+			}
+		})
+	}
+}
+
+func TestLockedSchemaProbeRetryReadsNewerSchema(t *testing.T) {
+	ctx := context.Background()
+	root := antigravitySchemaAheadFixture(t, "wal", CurrentSchemaVersion)
+	writer, err := sql.Open("sqlite", filepath.Join(root, "agentdeck.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	writer.SetMaxOpenConns(1)
+	ownershipExec(t, writer, "PRAGMA wal_autocheckpoint=0")
+
+	newer := CurrentSchemaVersion + 1
+	attempts := replaceSchemaProbeCopied(t, func(attempt int) {
+		if attempt == 1 {
+			// Commit the newer schema version after the first copy of the WAL.
+			if _, err := writer.ExecContext(ctx, "UPDATE schema_metadata SET version = ?", newer); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	err = probeCoreSchema(ctx, root, CurrentSchemaVersion, false)
+	assertSchemaAhead(t, err, newer)
+	if *attempts != 2 {
+		t.Fatalf("probe attempts = %d, want 2", *attempts)
+	}
+	assertNoSchemaProbeDirs(t, root)
+}
+
+func TestLockedSchemaProbeFailsClosedBeforeWritingCore(t *testing.T) {
+	ctx := context.Background()
+	entries := []struct {
+		name string
+		open func(context.Context, string) (*Store, error)
+	}{{"Open", Open}, {"OpenExisting", OpenExisting}}
+	for _, scenario := range []struct {
+		name         string
+		version      int
+		unstable     int // leading attempts whose source changes
+		wantAttempts int
+		wantAhead    bool
+	}{
+		{"supported/persistent", CurrentSchemaVersion, 3, 3, false},
+		{"ahead/transient", CurrentSchemaVersion + 1, 1, 2, true},
+		{"ahead/persistent", CurrentSchemaVersion + 1, 3, 3, false},
+	} {
+		for _, mode := range []string{"delete", "wal"} {
+			for _, entry := range entries {
+				t.Run(fmt.Sprintf("%s/%s/%s", scenario.name, mode, entry.name), func(t *testing.T) {
+					root := antigravitySchemaAheadFixture(t, mode, scenario.version)
+					// In WAL mode the newest committed schema change is only in the WAL.
+					source := filepath.Join(root, "agentdeck.sqlite3")
+					if mode == "wal" {
+						source += "-wal"
+					}
+					before := antigravityCoreFileStates(t, root)
+					attempts := replaceSchemaProbeCopied(t, func(attempt int) {
+						if attempt <= scenario.unstable {
+							touchProbeSource(t, source, attempt)
+						}
+					})
+					core, err := entry.open(ctx, root)
+					if core != nil {
+						core.Close()
+						t.Fatal("open returned a writable store")
+					}
+					if *attempts != scenario.wantAttempts {
+						t.Fatalf("probe attempts = %d, want %d", *attempts, scenario.wantAttempts)
+					}
+					if scenario.wantAhead {
+						assertSchemaAhead(t, err, scenario.version)
+					} else if !errors.Is(err, errSchemaProbeSourceChanged) {
+						t.Fatalf("persistent instability = %v, want %v", err, errSchemaProbeSourceChanged)
+					}
+					if after := antigravityCoreFileStates(t, root); !reflect.DeepEqual(before, after) {
+						t.Fatalf("probe changed source files: before %+v, after %+v", before, after)
+					}
+					assertNoSchemaProbeDirs(t, root)
+				})
+			}
+		}
+	}
+}
+
+func TestLockedSchemaProbeRetryStopsOnCancellation(t *testing.T) {
+	root := antigravitySchemaAheadFixture(t, "delete", CurrentSchemaVersion)
+	before := antigravityCoreFileStates(t, root)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	attempts := replaceSchemaProbeCopied(t, func(attempt int) {
+		touchProbeSource(t, filepath.Join(root, "agentdeck.sqlite3"), attempt)
+		cancel()
+	})
+	core, err := Open(ctx, root)
+	if core != nil {
+		core.Close()
+		t.Fatal("canceled open returned a store")
+	}
+	if !errors.Is(err, context.Canceled) || *attempts != 1 {
+		t.Fatalf("canceled open = %v after %d attempts, want context.Canceled after 1", err, *attempts)
+	}
+	if after := antigravityCoreFileStates(t, root); !reflect.DeepEqual(before, after) {
+		t.Fatalf("probe changed source files: before %+v, after %+v", before, after)
+	}
+	assertNoSchemaProbeDirs(t, root)
+}
+
+func assertNoSchemaProbeDirs(t *testing.T, root string) {
+	t.Helper()
+	leftovers, err := filepath.Glob(filepath.Join(root, "agentdeck-schema-probe-*"))
+	if err != nil || len(leftovers) != 0 {
+		t.Fatalf("probe snapshots left behind: %v %v", leftovers, err)
+	}
+}
+
+func TestContentionSchemaProbeDoesNotRetry(t *testing.T) {
+	root := antigravitySchemaAheadFixture(t, "delete", CurrentSchemaVersion+1)
+	before := antigravityCoreFileStates(t, root)
+	attempts := replaceSchemaProbeCopied(t, func(attempt int) {
+		touchProbeSource(t, filepath.Join(root, "agentdeck.sqlite3"), attempt)
+	})
+	// Without the state lock, an unstable source leaves the version unknown and
+	// the caller keeps its contention error.
+	if ahead := schemaAheadAtRest(context.Background(), root, CurrentSchemaVersion); ahead != nil || *attempts != 1 {
+		t.Fatalf("contention probe = %v after %d attempts, want unknown after 1", ahead, *attempts)
+	}
+	if after := antigravityCoreFileStates(t, root); !reflect.DeepEqual(before, after) {
+		t.Fatalf("probe changed source files: before %+v, after %+v", before, after)
+	}
 }

@@ -33,7 +33,7 @@ created: 2026-12-01
 | 6. `agy-quota-measurement` | [x] | [x] |
 | 7. `agy-desktop-app` | [x] | [x] |
 | 8. `agy-widgets` | [x] | [x] |
-| 9. `agy-integration` | [ ] | [ ] |
+| 9. `agy-integration` | [x] | [x] |
 
 ## 开始条件与验证
 
@@ -204,6 +204,8 @@ agentdeck_slice_xctest() (
 - 收口前核对 `docs/specs/cli-design.md`、`docs/specs/cli-manual.md` 的客户端域、扫描/Watch、用量/计价、会话/来源、扩展/诊断、Schema/备份、Option B/触发和额度/采样、Desktop/Widget 兼容条目。最后一个实现评审 PASS 且适用证据门禁解决后，将本切片的对账落到两份稳定规格，用 `make check-whitespace`、`git diff --check`、`bash scripts/check-topic-docs.sh antigravity-support`、`python3 scripts/check-docs.py` 验证文档。集成状态由版本装配登记，专题收口不编辑 `docs/status.md`。[文档工作流](../../documentation-workflow.md#status)
 
 ## 操作者门禁
+
+G1–G4 在发布候选（RC）阶段统一验收。专题按本任务的自动化证据完成本地签名交付，版本主控接手 PR 并在 RC 阶段逐项登记操作者结果。
 
 | 门禁 | 关联切片 | 独立证据与阻断 |
 | --- | --- | --- |

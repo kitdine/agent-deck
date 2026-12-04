@@ -611,7 +611,7 @@ enum DesktopCopy {
 	static let settingsQuotaClientsHint = "Choose which signed-in clients AgentDeck may read; at least one stays selected"
 	static let settingsQuotaInterval = "Read interval"
 	static let settingsQuotaIntervalHint =
-		"A manual refresh reads quota with the snapshot. Antigravity background refresh checks local state, authorized status-line readings, and their age. Only Manual Refresh can query quota."
+		"A manual refresh reads quota with the snapshot. When quota reading is on, Antigravity is selected, the route is eligible, and the response format of agy 1.5.22 or later is supported, quota is read with the official agy usage command at this interval, skipped when a recent reading exists. Otherwise the background only checks local state and status-line readings. Manual Refresh also requires reading on, Antigravity selected, an eligible route, and a supported version and response format."
 	static let settingsQuotaInterval5m = "5m"
 	static let settingsQuotaInterval15m = "15m"
 	static let settingsQuotaInterval30m = "30m"
@@ -691,7 +691,8 @@ enum DesktopCopy {
 	static let quotaReasonNotConsented = "Status-line route not enabled"
 	static let quotaReasonProbeDisabled = "Quota reading is off"
 	static let quotaAntigravityNeverObserved = "Quota not observed yet"
-	static let quotaAntigravityManualHint = "The status line can supply readings during use. Only Manual Refresh queries Antigravity quota."
+	static let quotaAntigravityManualHint =
+		"The status line can supply readings during use. When quota reading is on, Antigravity is selected, the route is eligible, and the response format of agy 1.5.22 or later is supported, quota is queried at the read interval unless a recent reading exists. Manual Refresh also requires an eligible route and a supported version and response format."
 	static let quotaAntigravityAPIRoute = "Subscription quota unavailable in Gemini API key mode"
 	static let quotaAntigravityConflictingRoute = "Personal subscription quota is unavailable for this route"
 	static let quotaAntigravityUnknownRoute = "Personal subscription route could not be verified"

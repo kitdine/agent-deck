@@ -14,6 +14,9 @@ final class DesktopWireTests: XCTestCase {
 		XCTAssertEqual(client.windows.map(\.usedPercent), [nil, 0])
 		XCTAssertEqual(client.windows.map(\.remainingAmount), [120, nil])
 		XCTAssertEqual(client.windows.map(\.source), [.antigravityStatusLine, .antigravityQuota])
+		XCTAssertEqual(client.windows.map(\.observedAt), ["2026-08-13T09:58:00Z", "2026-08-13T10:00:00Z"])
+		XCTAssertEqual(client.observedAt, "2026-08-13T10:00:00Z")
+		XCTAssertEqual(client.windows[0].resetsAtReason, .notReported)
 		XCTAssertEqual(client.windows.map(\.shared), [false, false])
 		XCTAssertEqual(client.tightestWindowKey, client.windows.last?.key)
 

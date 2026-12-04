@@ -56,7 +56,11 @@ func newSyntheticAntigravityCLIProbe(t *testing.T) *syntheticAntigravityCLIProbe
 }
 
 func (p *syntheticAntigravityCLIProbe) Quota(_ context.Context, _ time.Time) (quota.AntigravityQuotaReading, quota.Reason) {
-	p.calls = append(p.calls, "/quota")
+	return p.readQuota("/quota")
+}
+
+func (p *syntheticAntigravityCLIProbe) readQuota(command string) (quota.AntigravityQuotaReading, quota.Reason) {
+	p.calls = append(p.calls, command)
 	out := p.reading
 	out.Windows = slices.Clone(out.Windows)
 	return out, p.reason
@@ -121,6 +125,53 @@ func TestAntigravityDesktopRefreshDiscriminatesTriggersAndConflicts(t *testing.T
 	data := runJSON(t, append(cli, "--manual")...)
 	if data["gate_reasons"].(map[string]any)["antigravity"] != "signed_out" || probe.calls[len(probe.calls)-1] != "/quota" {
 		t.Fatalf("signed-out refresh = %+v, %v", data, probe.calls)
+	}
+}
+
+type syntheticAntigravityCLIUsageProbe struct {
+	*syntheticAntigravityCLIProbe
+}
+
+func (p syntheticAntigravityCLIUsageProbe) Usage(context.Context, time.Time) (quota.AntigravityQuotaReading, quota.Reason) {
+	return p.readQuota("usage --json")
+}
+
+func TestAntigravityDesktopScheduledUsageSharesOneCadenceAndKeepsLocalEntriesLocal(t *testing.T) {
+	home, state := t.TempDir(), filepath.Join(t.TempDir(), "state")
+	withTestHome(t, home)
+	t.Setenv("PATH", t.TempDir())
+	writeAntigravitySettings(t, home, "{}")
+	seedQuotaState(t, state, func(settings *quota.Settings) {
+		settings.ProbeEnabled = true
+		settings.ProbeClients = []quota.Client{quota.ClientAntigravity}
+	})
+	probe := newSyntheticAntigravityCLIProbe(t)
+	previous := quotaRefreshService
+	quotaRefreshService = func(state, home string) desktop.Service {
+		s := previous(state, home)
+		s.NewAntigravityProbe = func(string) (quota.AntigravityManualProbe, error) {
+			return syntheticAntigravityCLIUsageProbe{probe}, nil
+		}
+		return s
+	}
+	t.Cleanup(func() { quotaRefreshService = previous })
+	prefix := []string{"--state-dir", state, "--format", "json"}
+	refresh := append(slices.Clone(prefix), "desktop", "quota-refresh")
+	view := append(slices.Clone(prefix), "quota")
+	runJSON(t, view...)
+	runJSON(t, append(slices.Clone(refresh), "--legacy-manual")...)
+	runJSON(t, append(slices.Clone(refresh), "--local-only")...)
+	if len(probe.calls) != 0 {
+		t.Fatalf("local entries invoked a probe: %v", probe.calls)
+	}
+	first := runJSON(t, refresh...)
+	runJSON(t, refresh...)
+	runJSON(t, refresh...)
+	card := quotaClientFromJSON(t, runJSON(t, view...), "antigravity")
+	if first["gate_reasons"].(map[string]any)["antigravity"] != nil ||
+		!slices.Equal(probe.calls, []string{"usage --json"}) || card["source"] != "antigravity_quota" ||
+		card["attribution_confirmed"] != true || card["credits_reported"] == true || card["credits_source"] != nil {
+		t.Fatalf("scheduled refresh = %v, calls %v, projection %v", first["gate_reasons"], probe.calls, card)
 	}
 }
 

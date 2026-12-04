@@ -323,6 +323,7 @@ func writeAntigravityReading(ctx context.Context, conn quotaSQL, s antigravityCa
 	for _, write := range written {
 		published = published || !write.window.Disabled
 	}
+	// A window can carry reset evidence even without a sample endpoint.
 	if err := publishAntigravitySample(ctx, conn, s, written, sample); err != nil {
 		return false, false, err
 	}
@@ -334,10 +335,12 @@ func writeAntigravityReading(ctx context.Context, conn quotaSQL, s antigravityCa
 		}
 	}
 	if published {
+		newer := at.After(s.failureAt)
 		_, err := conn.ExecContext(ctx, `UPDATE quota_envelopes_v2 SET invalidated_at='',invalidated_reason='',
 			failure=CASE WHEN ? THEN '' ELSE failure END,failure_detail=CASE WHEN ? THEN '' ELSE failure_detail END,
+			failure_at=CASE WHEN ? THEN '' ELSE failure_at END,backoff_until=CASE WHEN ? THEN '' ELSE backoff_until END,
 			failure_observed_at=CASE WHEN ? THEN '' ELSE failure_observed_at END WHERE client='antigravity'`,
-			at.After(s.failureAt), at.After(s.failureAt), at.After(s.failureAt))
+			newer, newer, newer, newer, newer)
 		return true, true, err
 	}
 	if (len(windows) == 0 || accepted) && at.After(s.framesAt) && at.After(s.failureAt) && s.Invalidation == "" {

@@ -79,9 +79,13 @@ func buildAntigravitySubscriptionFixture(t *testing.T) string {
 		settings.ProbeEnabled, settings.ProbeClients = true, []quota.Client{quota.ClientAntigravity}
 	})
 	amount := int64(120)
+	pool, precision := "synthetic-private-pool", 0.125
+	// The title uses the latest window, while consumers that show the older
+	// window must retain its own read time and provenance.
 	recordQuotaWindow(t, core, quota.Observation{
 		Client: quota.ClientAntigravity, Source: quota.SourceAntigravityStatusLine, WindowKey: "fixture-unknown-percent",
-		Label: "Quota window", WindowMinutesReason: quota.ReasonNotReported, ObservedAt: fixtureNow, RemainingAmount: &amount,
+		Label: "Quota window", WindowMinutesReason: quota.ReasonNotReported, ObservedAt: fixtureNow.Add(-2 * time.Minute),
+		RemainingAmount: &amount, PoolKey: &pool, PrecisionPP: &precision,
 	})
 	recordQuotaWindow(t, core, quota.Observation{
 		Client: quota.ClientAntigravity, Source: quota.SourceAntigravityQuota, WindowKey: "fixture-known-zero",

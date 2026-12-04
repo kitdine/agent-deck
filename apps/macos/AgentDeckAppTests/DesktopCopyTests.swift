@@ -211,6 +211,25 @@ final class DesktopCopyTests: XCTestCase {
 		}
 	}
 
+	func testAntigravityQuotaCopyExplainsScheduledAndManualEligibility() throws {
+		let expected: [String: [String: String]] = [
+			"en": [
+				DesktopCopy.settingsQuotaIntervalHint: "A manual refresh reads quota with the snapshot. When quota reading is on, Antigravity is selected, the route is eligible, and the response format of agy 1.5.22 or later is supported, quota is read with the official agy usage command at this interval, skipped when a recent reading exists. Otherwise the background only checks local state and status-line readings. Manual Refresh also requires reading on, Antigravity selected, an eligible route, and a supported version and response format.",
+				DesktopCopy.quotaAntigravityManualHint: "The status line can supply readings during use. When quota reading is on, Antigravity is selected, the route is eligible, and the response format of agy 1.5.22 or later is supported, quota is queried at the read interval unless a recent reading exists. Manual Refresh also requires an eligible route and a supported version and response format.",
+			],
+			"zh-Hans": [
+				DesktopCopy.settingsQuotaIntervalHint: "手动刷新时随快照一起读取。读取开启、已选 Antigravity、路由适用，且 agy 1.5.22 及以上的响应格式已受支持时，按此间隔用官方 agy usage 读取额度，已有较新的读数时跳过。其他情况下后台只检查本地状态和状态栏读数。手动刷新同样需要读取开启、已选、路由适用，以及受支持的版本和响应格式。",
+				DesktopCopy.quotaAntigravityManualHint: "状态栏可在使用时提供读数。读取开启、已选 Antigravity、路由适用，且 agy 1.5.22 及以上的响应格式已受支持时，按读取间隔查询额度，已有较新的读数时跳过。「手动刷新」同样需要路由适用，以及受支持的版本和响应格式。",
+			],
+		]
+		for (language, values) in expected {
+			let localized = try bundle(language)
+			for (key, value) in values {
+				XCTAssertEqual(localized.localizedString(forKey: key, value: nil, table: nil), value)
+			}
+		}
+	}
+
 	/// The version withdrew the update check entirely, so no shipped string may
 	/// offer one. "Updated <relative>" is freshness, not an update check, which
 	/// is why the assertion names phrases rather than the word.

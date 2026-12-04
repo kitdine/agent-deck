@@ -22,8 +22,12 @@ type syntheticAntigravityProbe struct {
 }
 
 func (p *syntheticAntigravityProbe) Quota(ctx context.Context, _ time.Time) (AntigravityQuotaReading, Reason) {
+	return p.readQuota(ctx, "/quota")
+}
+
+func (p *syntheticAntigravityProbe) readQuota(ctx context.Context, command string) (AntigravityQuotaReading, Reason) {
 	d, _ := ctx.Deadline()
-	p.calls, p.deadlines = append(p.calls, "/quota"), append(p.deadlines, d)
+	p.calls, p.deadlines = append(p.calls, command), append(p.deadlines, d)
 	if p.beforeQuotaReply != nil {
 		p.beforeQuotaReply()
 	}

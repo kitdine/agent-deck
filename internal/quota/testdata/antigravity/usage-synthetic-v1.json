@@ -1,0 +1,10 @@
+{
+  "fixture_schema": "agentdeck.synthetic.antigravity.usage/v1",
+  "email": "fixture-usage@example.invalid",
+  "plan_tier": "fixture_pro",
+  "credits_applicable": true,
+  "quota": {
+    "synthetic-usage": {"remaining_fraction": 0.6, "reset_in_seconds": 3600},
+    "synthetic-disabled": {"disabled": true, "remaining_fraction": 0.01}
+  }
+}
