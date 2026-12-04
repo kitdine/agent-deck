@@ -312,3 +312,33 @@ func snapshotWithUnavailablePeriods(_ snapshot: WidgetDesktopSnapshotV1, client:
 		from: JSONSerialization.data(withJSONObject: object)
 	)
 }
+
+func quotaIntent(_ primary: QuotaWidgetClient? = nil, _ secondary: QuotaWidgetSecondaryClient? = nil) -> QuotaWidgetIntent {
+	var intent = QuotaWidgetIntent()
+	intent.client = primary
+	intent.secondClient = secondary
+	return intent
+}
+
+/// The producer's versioned Antigravity quota specimen alongside the legacy
+/// peers. Tests can change one slot of the same App Group wire at a time.
+func antigravityWidgetFixture(
+	selected: [String]? = ["codex", "claude", "antigravity"],
+	reading: Bool = true,
+	edit: (inout [[String: Any]]) throws -> Void = { _ in }
+) throws -> WidgetDesktopSnapshotV1 {
+	let specimenURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+		.appendingPathComponent("../../../desktop/fixtures/v1/subscription-antigravity.json").standardizedFileURL
+	let specimen = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: Data(contentsOf: specimenURL))
+	var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(widgetFixture("snapshot-complete"))) as? [String: Any])
+	var subscription = try XCTUnwrap(object["subscription"] as? [String: Any])
+	var clients = try XCTUnwrap(subscription["clients"] as? [[String: Any]])
+	let agy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(AppGroupSubscriptionV1(specimen))) as? [String: Any]
+	clients += try XCTUnwrap(agy?["clients"] as? [[String: Any]])
+	try edit(&clients)
+	subscription["selected_clients"] = selected
+	subscription["reading"] = reading
+	subscription["clients"] = clients
+	object["subscription"] = subscription
+	return try JSONDecoder().decode(WidgetDesktopSnapshotV1.self, from: JSONSerialization.data(withJSONObject: object))
+}

@@ -47,6 +47,27 @@ type RequestPricingEvidence struct {
 	Eligibility     []string `json:"eligibility,omitempty"`
 }
 
+// The scanner can attach a verified native channel to an invocation fact.
+// A live route, AgentDeck provider selection, or an unbound observation cannot
+// change an earlier call's billing channel.
+func antigravityPricingEvidence(event storedEvent) RequestPricingEvidence {
+	facts := event.Facts
+	if facts == nil || facts.Source != "antigravity_jsonl" || facts.Association != "planner_response" ||
+		facts.ObservedAt != event.EventAt || facts.Pricing == nil {
+		return RequestPricingEvidence{}
+	}
+	switch facts.Pricing.Channel {
+	case "personal_subscription", "api_key":
+		return RequestPricingEvidence{Channel: facts.Pricing.Channel}
+	default:
+		return RequestPricingEvidence{}
+	}
+}
+
+func unattributedPricingRoute() eventAttribution {
+	return eventAttribution{provider: "unknown", multiplier: "1", quality: "unattributed"}
+}
+
 type PricingAmount struct {
 	value       *big.Rat
 	Currency    string  `json:"currency"`

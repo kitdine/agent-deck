@@ -3,20 +3,67 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"time"
 )
 
+// errSchemaProbeSourceChanged reports that a source file changed while it was
+// being copied, so the private snapshot may be torn and was discarded.
+var errSchemaProbeSourceChanged = errors.New("probe source changed")
+
+// The state lock does not stop Store handles opened earlier from committing
+// while a locked open copies the files. Bound the fresh-snapshot retries so
+// sustained instability still fails closed.
+const (
+	schemaProbeLockedAttempts = 3
+	schemaProbeRetryPause     = 20 * time.Millisecond
+)
+
+// schemaProbeCopied runs after each attempt copies the sources and before it
+// checks them. Tests replace it to change a source at that point.
+var schemaProbeCopied = func() {}
+
 // SQLite's read-only WAL connections can still create or update shared memory.
-// Recover a private copy instead, including committed WAL frames. Refuse a
-// changing source rather than diagnosing a version from a torn copy.
-func schemaProbeSnapshot(ctx context.Context, root string) (string, func(), error) {
+// Copy the main file and its recovery journals so SQLite can replay committed
+// WAL frames or roll back uncommitted pages in the writable private snapshot.
+func schemaProbeSnapshot(ctx context.Context, root string, verifyContent bool) (string, func(), error) {
+	if verifyContent {
+		// The contention fallback treats any failure as an unknown version.
+		return schemaProbeSnapshotAttempt(ctx, root, true)
+	}
+	for attempt := 1; ; attempt++ {
+		path, cleanup, err := schemaProbeSnapshotAttempt(ctx, root, false)
+		if !errors.Is(err, errSchemaProbeSourceChanged) || attempt == schemaProbeLockedAttempts {
+			return path, cleanup, err
+		}
+		timer := time.NewTimer(time.Duration(attempt) * schemaProbeRetryPause)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func schemaProbeSnapshotAttempt(ctx context.Context, root string, verifyContent bool) (string, func(), error) {
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
-	dir, err := os.MkdirTemp("", "agentdeck-schema-probe-")
+	// The contention fallback has no state lock and verifies the source
+	// contents. A routine open can clone the files onto the same volume.
+	clone := runtime.GOOS == "darwin" && !verifyContent
+	var parent string
+	if clone {
+		parent = root
+	}
+	dir, err := os.MkdirTemp(parent, "agentdeck-schema-probe-")
 	if err != nil {
 		return "", nil, err
 	}
@@ -37,33 +84,36 @@ func schemaProbeSnapshot(ctx context.Context, root string) (string, func(), erro
 	files := []sourceFile{{suffix: ""}, {suffix: "-wal"}, {suffix: "-journal"}}
 	for i := range files {
 		file := &files[i]
-		source, err := os.Open(filepath.Join(root, name+file.suffix))
+		source := filepath.Join(root, name+file.suffix)
+		file.info, err = os.Stat(source)
 		if os.IsNotExist(err) && file.suffix != "" {
 			continue
 		}
 		if err != nil {
 			return "", nil, err
 		}
-		file.exists = true
-		file.info, err = source.Stat()
-		if err != nil || !file.info.Mode().IsRegular() {
-			source.Close()
+		if !file.info.Mode().IsRegular() {
 			return "", nil, fmt.Errorf("invalid probe source")
 		}
-		// A rollback journal may represent an unfinished transaction. Do not
-		// recover it without the state lock or mistake its pages for committed data.
-		if file.suffix == "-journal" && file.info.Size() != 0 {
-			source.Close()
-			return "", nil, fmt.Errorf("active rollback journal")
+		file.exists = true
+		target := filepath.Join(dir, name+file.suffix)
+		if clone {
+			if err := cloneSchemaProbeFile(ctx, source, target); err != nil {
+				return "", nil, err
+			}
+			continue
 		}
-		dest, err := os.OpenFile(filepath.Join(dir, name+file.suffix), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		dest, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
-			source.Close()
 			return "", nil, err
 		}
-		hash := sha256.New()
-		_, err = io.Copy(io.MultiWriter(dest, hash), probeContextReader{ctx, source})
-		source.Close()
+		if verifyContent {
+			hash := sha256.New()
+			err = streamSchemaProbeFile(ctx, source, io.MultiWriter(dest, hash))
+			copy(file.digest[:], hash.Sum(nil))
+		} else {
+			err = streamSchemaProbeFile(ctx, source, dest)
+		}
 		closeErr := dest.Close()
 		if err != nil {
 			return "", nil, err
@@ -71,45 +121,50 @@ func schemaProbeSnapshot(ctx context.Context, root string) (string, func(), erro
 		if closeErr != nil {
 			return "", nil, closeErr
 		}
-		copy(file.digest[:], hash.Sum(nil))
 	}
+	schemaProbeCopied()
 	for _, file := range files {
-		source, err := os.Open(filepath.Join(root, name+file.suffix))
+		source := filepath.Join(root, name+file.suffix)
+		info, err := os.Stat(source)
 		if !file.exists && os.IsNotExist(err) {
 			continue
 		}
 		if err != nil {
 			return "", nil, err
 		}
-		info, statErr := source.Stat()
-		if !file.exists || statErr != nil || !os.SameFile(file.info, info) || file.info.Size() != info.Size() || !file.info.ModTime().Equal(info.ModTime()) {
-			source.Close()
-			return "", nil, fmt.Errorf("probe source changed")
+		if !file.exists || !os.SameFile(file.info, info) || file.info.Size() != info.Size() || !file.info.ModTime().Equal(info.ModTime()) {
+			return "", nil, errSchemaProbeSourceChanged
+		}
+		if !verifyContent {
+			continue
 		}
 		hash := sha256.New()
-		_, err = io.Copy(hash, probeContextReader{ctx, source})
-		source.Close()
-		if err != nil {
+		if err := streamSchemaProbeFile(ctx, source, hash); err != nil {
 			return "", nil, err
 		}
-		var digest [32]byte
+		var digest [sha256.Size]byte
 		copy(digest[:], hash.Sum(nil))
 		if digest != file.digest {
-			return "", nil, fmt.Errorf("probe source changed")
+			return "", nil, errSchemaProbeSourceChanged
 		}
 	}
 	ok = true
 	return filepath.Join(dir, name), cleanup, nil
 }
 
-type probeContextReader struct {
-	ctx    context.Context
-	reader io.Reader
+func cloneSchemaProbeFile(ctx context.Context, source, target string) error {
+	// macOS cp -c uses clonefile with a copyfile fallback. Keeping both
+	// operations in a child process preserves SQLite locks owned by this one.
+	if err := exec.CommandContext(ctx, "/bin/cp", "-c", source, target).Run(); err != nil {
+		return fmt.Errorf("copy schema probe file: %w", err)
+	}
+	return os.Chmod(target, 0600)
 }
 
-func (r probeContextReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.reader.Read(p)
+func streamSchemaProbeFile(ctx context.Context, path string, dest io.Writer) error {
+	// Closing a descriptor for the main file releases this process's POSIX
+	// locks on it. Keep source descriptors in the child during copy and hash.
+	command := exec.CommandContext(ctx, "/bin/cat", path)
+	command.Stdout = dest
+	return command.Run()
 }

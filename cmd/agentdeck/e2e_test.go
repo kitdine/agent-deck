@@ -17,22 +17,28 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/credentialvault"
 	"github.com/kitdine/agent-deck/internal/desktop"
+	"github.com/kitdine/agent-deck/internal/installation"
 	"github.com/kitdine/agent-deck/internal/output"
 	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/scanruntime"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/usage"
+	"github.com/kitdine/agent-deck/internal/usagehook"
+	"golang.org/x/sys/unix"
 )
 
 func TestIsolatedEndToEndFlow(t *testing.T) {
 	// Keep the command contract's historical fixture while putting the
 	// synthetic selection, managed run and event on one UTC timeline.
 	useUTCDisplayClock(t)
-	previousProcesses, previousClock := runClientProcesses, runClientNow
+	previousProcesses, previousClock, previousDesktopClock := runClientProcesses, runClientNow, desktopNow
 	runClientProcesses = func(string) ([]int, error) { return nil, nil }
 	fixtureClock := time.Date(2026, 7, 14, 0, 0, 0, 0, time.UTC)
 	runClientNow = func() time.Time { return fixtureClock }
-	t.Cleanup(func() { runClientProcesses, runClientNow = previousProcesses, previousClock })
+	desktopNow = func() time.Time { return time.Date(2026, 12, 2, 13, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() {
+		runClientProcesses, runClientNow, desktopNow = previousProcesses, previousClock, previousDesktopClock
+	})
 	fixture := loadGUIContract(t)
 	observed := make(map[string]guiCommandContract, len(fixture.Contracts))
 	root := t.TempDir()
@@ -162,6 +168,8 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 		t.Fatalf("exact run = %#v, %v", runEnvelope.Data, err)
 	}
 	runJSON("run.claude", "", "run", "claude", "--", "phase7")
+	seedAntigravityObservation(t, home, "phase7-native")
+	noNativeExecution := stubAntigravityExecutable(t)
 	runJSON("scan", "", "scan")
 	runJSON("usage.scan", "", "usage", "scan")
 	runJSON("usage.summary", "", "usage", "summary")
@@ -211,9 +219,11 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	runJSON("session.classify", "", "session", "classify", "phase7-run")
 	runJSON("session.classify.list", "", "session", "classify", "list")
 	runJSON("session.scope.get", "", "session", "scope", "get")
+	waitForScanCheckpoint(t, state)
 	runJSON("session.scope.set", "", "session", "scope", "set", "work")
 	runJSON("session.origin_source.status", "", "session", "origin-source", "status")
 	runJSON("session.origin_source.set", "", "session", "origin-source", "set", "claude-mem", "--data-dir", filepath.Join(t.TempDir(), "claude-mem"))
+	waitForScanCheckpoint(t, state)
 	runJSON("session.origin_source.disable", "", "session", "origin-source", "disable", "claude-mem")
 	releaseScan, err := scanruntime.AcquireMaintenance(context.Background(), state, 5*time.Second)
 	if err != nil {
@@ -222,7 +232,14 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	if err = releaseScan(); err != nil {
 		t.Fatalf("release scan maintenance boundary: %v", err)
 	}
-	runJSON("desktop.snapshot", "", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "5")
+	snapshot := runJSON("desktop.snapshot", "", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "5")
+	if !bytes.Contains(snapshot, []byte(`"client":"antigravity"`)) {
+		t.Fatal("desktop contract omitted the Antigravity scope")
+	}
+	agyScope := runJSON("desktop.session-scope", "", "desktop", "session-scope", "--client", "antigravity", "--scope", "work", "--period", "30d", "--as-of", "2026-11-20T12:00:00Z")
+	if !bytes.Contains(agyScope, []byte(`"selection":{"scope":"work","client":"antigravity","period":"30d"}`)) {
+		t.Fatalf("native single-scope contract = %s", agyScope)
+	}
 	if !bytes.Contains(search, []byte("phase7 visible prompt")) {
 		t.Fatalf("session search did not return approved synthetic content: %s", search)
 	}
@@ -236,7 +253,13 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	if err := json.Unmarshal(extensions, &extensionEnvelope); err != nil || len(extensionEnvelope.Data) == 0 {
 		t.Fatalf("extensions = %#v, %v", extensionEnvelope, err)
 	}
-	extensionID := extensionEnvelope.Data[0].ID
+	const extensionID = "codex:mcp:user:synthetic"
+	const nativeExtensionID = "antigravity:mcp:user:native-fixture"
+	nativeInventory := runJSON("extension.list", "", "extension", "list", "--client", "antigravity", "--kind", "mcp")
+	if !bytes.Contains(nativeInventory, []byte(nativeExtensionID)) {
+		t.Fatal("native extension missing from filtered inventory")
+	}
+	nativeExtension := runJSON("extension.show", "", "extension", "show", nativeExtensionID)
 	runJSON("extension.show", "", "extension", "show", extensionID)
 	runJSON("extension.doctor", "", "extension", "doctor")
 	runJSON("extension.adopt", "", "extension", "adopt", extensionID)
@@ -311,6 +334,15 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	observed["watch"] = watchContract
 	captureCommandErrorContracts(t, state, observed)
 	captureQuotaSampleSuccessContracts(t, filepath.Join(root, "quota-sample-state"), runStateJSON)
+	captureAntigravityQuotaContracts(t, filepath.Join(root, "antigravity-quota-state"), home, runStateJSON)
+	noNativeExecution()
+	for _, contents := range [][]byte{snapshot, agyScope, nativeInventory, nativeExtension, search, restoredOutput.Bytes()} {
+		for _, private := range []string{"phase7-e2e-secret", "FauxPrivateThought", "FauxPrivateCommand", "FauxPrivateExtensionValue"} {
+			if bytes.Contains(contents, []byte(private)) {
+				t.Fatalf("end-to-end output exposed private fixture content")
+			}
+		}
+	}
 	if os.Getenv("UPDATE_AGENTDECK_GOLDEN") == "1" {
 		fixture.LeafCommands = leafCommandPaths(newRootCommand(bytes.NewReader(nil), &bytes.Buffer{}))
 		fixture.Contracts = observed
@@ -324,10 +356,104 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 		return
 	}
 	assertCommandContracts(t, fixture.Contracts, observed)
-	for _, contents := range [][]byte{search, restoredOutput.Bytes()} {
-		if bytes.Contains(contents, []byte("phase7-e2e-secret")) {
-			t.Fatal("end-to-end output exposed credential")
+}
+
+func captureAntigravityQuotaContracts(t *testing.T, state, home string, runStateJSON func(string, string, string, ...string) []byte) {
+	t.Helper()
+	cfg := writeAntigravitySettings(t, home, `{"statusLine":{"type":"command","command":"cat","enabled":true},"keep":"faux-private-native-setting"}`)
+	settings := runStateJSON(state, "desktop.quota-settings", "", "desktop", "quota-settings", "--reading", "on", "--clients", "antigravity")
+	enabled := runStateJSON(state, "desktop.quota-statusline.enable", "", "desktop", "quota-statusline", "enable", "--client", "antigravity")
+	const first = `{"email":"faux.private.account@example.invalid","plan_tier":"faux_unverified_plan","quota":{"faux-native-first-bucket":{"remaining_fraction":0.25,"remaining_amount":0,"reset_in_seconds":42}}}`
+	const partial = `{"quota":{"faux-native-second-bucket":{"remaining_amount":120}}}`
+	root, err := installation.StateRoot(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable, _ := quotaExecutable()
+	manager := usagehook.New(usagehook.Environment{Home: home, StateDir: root, Executable: executable})
+	guard, err := unix.Open(filepath.Join(root, "quota-delivery-antigravity.lock"), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(guard)
+	for i, payload := range []string{first, partial} {
+		entry := quota.BeginAntigravityStatusLineCapture(home)
+		// A busy guard makes the CLI exercise byte-exact fail-open forwarding.
+		// Publish each forwarded frame separately through the real capture step
+		// so the contract does not depend on scheduling within the CLI's 200 ms.
+		if err := unix.Flock(guard, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			t.Fatal(err)
 		}
+		var stdout bytes.Buffer
+		runErr := run([]string{"--state-dir", state, "quota", "capture", "--client", "antigravity"}, strings.NewReader(payload), &stdout)
+		if err := unix.Flock(guard, unix.LOCK_UN); err != nil {
+			t.Fatal(err)
+		}
+		if runErr != nil || stdout.String() != payload {
+			t.Fatalf("Antigravity capture chain did not preserve stdin for frame %d: %v", i+1, runErr)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		out, err := quota.CaptureAntigravityStatusLine(ctx, root, entry, stdout.Bytes(),
+			manager.AntigravityCaptureManaged, usage.QuotaSampleUsagePending)
+		cancel()
+		if err != nil || out != quota.WriteCommitted {
+			t.Fatalf("Antigravity capture frame %d outcome = %d, want %d: %v", i+1, out, quota.WriteCommitted, err)
+		}
+		t.Logf("Antigravity capture frame %d forwarded byte-for-byte and committed", i+1)
+	}
+	read := runStateJSON(state, "quota", "", "quota")
+	var observed struct {
+		Data desktop.SubscriptionSnapshot
+	}
+	if err := json.Unmarshal(read, &observed); err != nil {
+		t.Fatal(err)
+	}
+	if len(observed.Data.Clients) != 1 || observed.Data.SelectedClients == nil || len(*observed.Data.SelectedClients) != 1 {
+		t.Fatalf("Antigravity quota selection = %+v", observed.Data)
+	}
+	projected := observed.Data.Clients[0]
+	if len(projected.Windows) != 2 || projected.Identity == nil || projected.Identity.State != "identified" ||
+		projected.AttributionConfirmed || projected.TightestWindowKey == nil ||
+		projected.Windows[0].Shared || projected.Windows[1].Shared ||
+		!bytes.Contains(read, []byte(`"shared":false`)) ||
+		!bytes.Contains(read, []byte(`"used_percent":null`)) || !bytes.Contains(read, []byte(`"remaining_amount":120`)) {
+		t.Fatalf("Antigravity partial quota wire = %+v", projected)
+	}
+	var text bytes.Buffer
+	if err := run([]string{"--state-dir", state, "quota"}, bytes.NewReader(nil), &text); err != nil ||
+		!strings.Contains(text.String(), "Antigravity, plan not reported, via Antigravity status line") ||
+		!strings.Contains(text.String(), "—  reset time not reported") || strings.Contains(text.String(), "120") {
+		t.Fatalf("Antigravity quota text = %q, %v", text.String(), err)
+	}
+	disabled := runStateJSON(state, "desktop.quota-statusline.disable", "", "desktop", "quota-statusline", "disable", "--client", "antigravity")
+	runStateJSON(state, "desktop.quota-statusline.enable", "", "desktop", "quota-statusline", "enable", "--client", "antigravity")
+	restored := runStateJSON(state, "desktop.quota-settings", "", "desktop", "quota-settings", "--reading", "off")
+	manualState := filepath.Join(filepath.Dir(state), "antigravity-manual-state")
+	probe := withSyntheticAntigravityCLIProbe(t)
+	runJSON(t, "--state-dir", manualState, "--format", "json", "desktop", "quota-settings", "--reading", "on", "--clients", "antigravity", "--alerts", "on", "--thresholds", "75")
+	refresh := runStateJSON(manualState, "desktop.quota-refresh", "", "desktop", "quota-refresh", "--manual")
+	var notice struct{ Data desktopQuotaRefreshResult }
+	if err := json.Unmarshal(refresh, &notice); err != nil ||
+		notice.Data.StateRootIDs["antigravity"] == "" || notice.Data.StateRootID != "" ||
+		len(notice.Data.Alerts) != 1 || len(probe.calls) != 2 {
+		t.Fatalf("synthetic manual quota refresh did not emit one guarded notice: %v", err)
+	}
+	ack := runStateJSON(manualState, "desktop.quota-alerts.ack", "", "desktop", "quota-alerts", "ack", "--id", notice.Data.Alerts[0].ID)
+	manual := runStateJSON(manualState, "quota", "", "quota")
+	if !bytes.Contains(manual, []byte(`"credits_reported":true`)) || !bytes.Contains(manual, []byte(`"credits_source":"antigravity_credits"`)) ||
+		!bytes.Contains(ack, []byte(`"acknowledged":1`)) {
+		t.Fatal("synthetic manual quota or acknowledgement contract is missing")
+	}
+	for _, body := range [][]byte{settings, enabled, read, text.Bytes(), disabled, restored, refresh, ack, manual} {
+		for _, secret := range []string{home, state, manualState, "faux.private.account@example.invalid", "faux-native-", "faux_unverified_plan", "faux-private-native-setting", probe.reading.Email, `"synthetic_balance"`, `"command":"cat"`} {
+			if bytes.Contains(body, []byte(secret)) {
+				t.Fatal("Antigravity quota projection disclosed private fixture content")
+			}
+		}
+	}
+	raw, err := os.ReadFile(cfg)
+	if err != nil || !bytes.Contains(raw, []byte(`"command":"cat"`)) || bytes.Contains(raw, []byte("quota capture")) {
+		t.Fatalf("Antigravity prior config did not restore: %v", err)
 	}
 }
 

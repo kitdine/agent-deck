@@ -20,10 +20,15 @@ import (
 
 func TestCLICompressedRolloutUsageAndSessionIndex(t *testing.T) {
 	home := t.TempDir()
-	state := filepath.Join(t.TempDir(), "state")
+	// Either scan can finish indexing both domains. Give each scan its own
+	// fresh state so the test observes both first-scan results.
+	usageState := filepath.Join(t.TempDir(), "state")
+	sessionState := filepath.Join(t.TempDir(), "state")
 	oldHome := userHomeDir
 	userHomeDir = func() (string, error) { return home, nil }
 	t.Cleanup(func() { userHomeDir = oldHome })
+	waitForBackgroundScan(t, usageState)
+	waitForBackgroundScan(t, sessionState)
 	path := filepath.Join(home, ".codex", "archived_sessions", "synthetic.jsonl.zst")
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
@@ -44,15 +49,16 @@ func TestCLICompressedRolloutUsageAndSessionIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, row := range []struct {
-		args []string
-		want string
+		state string
+		args  []string
+		want  string
 	}{
-		{[]string{"usage", "scan"}, `"imported":1`},
-		{[]string{"session", "scan"}, `"documents":1`},
-		{[]string{"session", "search", "zipcliprompt"}, "zipcliprompt"},
-		{[]string{"session", "show", "synthetic", "--client", "codex", "--activity"}, "shell_command"},
+		{usageState, []string{"usage", "scan"}, `"imported":1`},
+		{sessionState, []string{"session", "scan"}, `"documents":1`},
+		{sessionState, []string{"session", "search", "zipcliprompt"}, "zipcliprompt"},
+		{sessionState, []string{"session", "show", "synthetic", "--client", "codex", "--activity"}, "shell_command"},
 	} {
-		args := append([]string{"--state-dir", state, "--format", "json"}, row.args...)
+		args := append([]string{"--state-dir", row.state, "--format", "json"}, row.args...)
 		var output, stderr bytes.Buffer
 		if exit := execute(args, bytes.NewReader(nil), &output, &stderr); exit != 0 {
 			t.Fatalf("%v exit=%d stdout=%q stderr=%q", row.args, exit, output.String(), stderr.String())
@@ -61,7 +67,9 @@ func TestCLICompressedRolloutUsageAndSessionIndex(t *testing.T) {
 		if !strings.Contains(compacted, row.want) {
 			t.Fatalf("%v missing %q: %s", row.args, row.want, output.String())
 		}
-		waitForBackgroundScan(t, state)
+		if row.args[1] == "scan" {
+			waitForScanCheckpoint(t, row.state)
+		}
 	}
 }
 
@@ -491,7 +499,7 @@ func TestRunWithUnreadableSourceIsExactOnlyWhenProvenUnchanged(t *testing.T) {
 			call := func(args ...string) (int, string) {
 				var stdout, stderr bytes.Buffer
 				exit := execute(append([]string{"--state-dir", state, "--format", "json"}, args...), bytes.NewReader(nil), &stdout, &stderr)
-				waitForBackgroundScan(t, state)
+				waitForScanCheckpoint(t, state)
 				return exit, stdout.String() + stderr.String()
 			}
 			if row.before != "" && !row.unscanned {

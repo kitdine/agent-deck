@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/perftrace"
 )
 
@@ -190,6 +191,9 @@ func (a *presentationAccumulator) add(event storedEvent, result Result, costs ..
 		return err
 	}
 	a.logicalInput += event.Tokens["input_tokens"]
+	if event.Client == ingest.Antigravity {
+		a.logicalInput += event.Tokens["cache_read_tokens"]
+	}
 	if event.Client == "claude" {
 		a.logicalInput += event.Tokens["cache_read_tokens"] + event.Tokens["cache_write_5m_tokens"] + event.Tokens["cache_write_1h_tokens"]
 		if event.Tokens["cache_write_5m_tokens"]+event.Tokens["cache_write_1h_tokens"] == 0 {
@@ -198,6 +202,8 @@ func (a *presentationAccumulator) add(event storedEvent, result Result, costs ..
 	}
 	return nil
 }
+
+var presentationClients = [...]string{"all", "codex", "claude", ingest.Antigravity}
 
 type presentationPeriodAccumulator struct {
 	total     *presentationAccumulator
@@ -289,8 +295,9 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 	if err != nil {
 		return PresentationReport{}, err
 	}
-	scopes := map[string]*presentationScopeAccumulator{
-		"all": newPresentationScopeAccumulator(periods), "codex": newPresentationScopeAccumulator(periods), "claude": newPresentationScopeAccumulator(periods),
+	scopes := make(map[string]*presentationScopeAccumulator, len(presentationClients))
+	for _, client := range presentationClients {
+		scopes[client] = newPresentationScopeAccumulator(periods)
 	}
 	summary := newUsageSummaryBuilder()
 
@@ -401,14 +408,14 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 		}
 	}
 
-	report := PresentationReport{Available: true, Scopes: make([]PresentationScope, 0, 3), ClientSubtotals: PresentationClientSubtotals{Available: true, Items: []PresentationClientSubtotal{}}, Summary: summary.finish()}
+	report := PresentationReport{Available: true, Scopes: make([]PresentationScope, 0, len(presentationClients)), ClientSubtotals: PresentationClientSubtotals{Available: true, Items: []PresentationClientSubtotal{}}, Summary: summary.finish()}
 	report.RequestPricing = buildPricingPresentation(scopes, periods, pricingWindow)
 	sort.Strings(report.Summary.Warnings)
-	for _, scopeName := range []string{"all", "codex", "claude"} {
+	for _, scopeName := range presentationClients {
 		report.Scopes = append(report.Scopes, buildPresentationScope(scopeName, scopes[scopeName], periods, start90, today, currentHour))
 	}
 	for _, period := range periods {
-		for _, client := range []string{"codex", "claude"} {
+		for _, client := range presentationClients[1:] {
 			report.ClientSubtotals.Items = append(report.ClientSubtotals.Items, PresentationClientSubtotal{
 				Period: period.name, Client: client, Value: presentationDisplayValue(scopes[client].periods[period.name].total.stats),
 			})

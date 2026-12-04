@@ -1,13 +1,14 @@
 import { createContext, useContext, useLayoutEffect, useRef, useState } from "react";
 import { AUX_WIDGET_STATES, auxiliaryWidgetProjection } from "./auxiliaryWidget.js";
 import { ChartBar, ChartPieSlice, ClockCounterClockwise, Gauge, ShieldCheck, WarningCircle } from "@phosphor-icons/react";
-import { meta, quota, quotaMeta, rhythm, specimenQuota, vendorLabel, widgetScope } from "./data.js";
+import { CLIENTS, meta, quota, quotaMeta, rhythm, specimenQuota, vendorLabel, widgetScope } from "./data.js";
 import { catalogs, formatCost, formatDate, formatHourRangeShort, formatShare, formatTokens, spokenMaskedEmail } from "./i18n.js";
-import { layoutStyle, solveQuotaBlocks, solveQuotaLayout } from "./quotaLayout.js";
+import { layoutStyle, lendQuotaBlockHeight, solveQuotaBlocks, solveQuotaLayout } from "./quotaLayout.js";
 import { identityIsCurrent, identityPillPlan, quotaAssociationConfirmed, quotaSidePlan } from "./quotaPlan.js";
 import { quotaPercent } from "./quotaPercent.js";
 import { StageControls, useStagePrefs } from "./Stage.jsx";
 import { ModelLabel, modelKey } from "./ModelLabel.jsx";
+import { agyCopy, agyQuotaPayload, agyReadingClients, agyWidgetClients, agyWidgetWindows, QUOTA_CLIENT_ORDER, QUOTA_SECONDARY_CLIENTS } from "./antigravity.js";
 
 // 尺寸按真机比例：small 正方，medium 与 small 同高、约两倍宽，large 与 medium 同宽、约 2.2 倍高。
 // large 不再是横跨整行的宽条——那个比例真机上不存在，会让人高估它能放下的内容。
@@ -47,7 +48,7 @@ function refreshPresentation(scenario, dict) {
     case "containerUnavailable": return { failure: dict.widgets.refresh.containerUnavailable };
     case "readFailed": return { failure: dict.widgets.refresh.readFailed };
     case "unsupported": return { failure: dict.widgets.refresh.unsupported };
-    default: return { footer: dict.status.justNow };
+    default: return { footer: dict.widgets.updatedNow };
   }
 }
 
@@ -60,23 +61,24 @@ function WidgetLoadFailure({ copy }) {
   );
 }
 
-function Frame({ kind, size, lang, scopeText, children, Icon, footText }) {
+function Frame({ kind, size, lang, scopeText, scopeClient, children, Icon, footText }) {
   const dict = catalogs[lang];
   const scenario = useContext(WidgetRefreshContext);
   const presentation = refreshPresentation(scenario, dict);
   const footer = presentation.failure?.footer ?? footText ?? presentation.footer;
   const accessibilityStatus = presentation.failure?.title ?? footer;
   return (
-    <article className={`widget widget-${size}`} aria-label={`${dict.widgets.kinds[kind].title} · ${dict.widgets.sizes[size]} · ${accessibilityStatus}`}>
-      <header>
+    <article className={`widget widget-${size}`} aria-label={[dict.widgets.kinds[kind].title, dict.widgets.sizes[size], scopeClient, scopeText, accessibilityStatus].filter(Boolean).join(" · ")}>
+      <header className={scopeClient ? "w-header-scoped" : undefined}>
         <span>
           <Icon size={12} weight="fill" />
           {dict.widgets.kinds[kind].title}
         </span>
         <small>{scopeText}</small>
+        {scopeClient && <small className="w-scope-client">{scopeClient}</small>}
       </header>
       <div className="widget-body">{presentation.failure ? <WidgetLoadFailure copy={presentation.failure} /> : children}</div>
-      <footer>{footer}</footer>
+      {footer && <footer>{footer}</footer>}
     </article>
   );
 }
@@ -144,9 +146,8 @@ function WStats({ items }) {
   );
 }
 
-function Heat({ lang, compact = false }) {
+function Heat({ lang, data, compact = false }) {
   const dict = catalogs[lang];
-  const data = rhythm.all;
   return (
     <div className={`w-heat${compact ? " compact" : ""}`}>
       {[1, 2, 3, 4, 5, 6, 0].map((weekday) => (
@@ -182,18 +183,31 @@ function WLegend({ lang }) {
 
 /* ------------------------------------------------------------------ 四个族 */
 
-function Magnitude({ size, lang }) {
+function usageHeader(kind, size, dict, client) {
+  const periodFamily = kind === "magnitude" || kind === "composition";
+  const period = kind === "rhythm" || (periodFamily && size === "large") ? dict.periods["30d"] : dict.widgets.periodToday;
+  const label = client === "all" ? dict.widgets.allClients : dict.clients[client];
+  if (periodFamily && size !== "small") return { scopeText: `${label} · ${period}` };
+  return { scopeText: period, scopeClient: client === "all" ? undefined : label };
+}
+
+function scopedAmount(cost, view, lang, options) {
+  const partial = view.client === "antigravity" && !view.pricingComplete && cost > 0;
+  return `${partial ? "≈" : ""}${formatCost(cost, lang, options)}`;
+}
+
+function Magnitude({ size, lang, usageClient = "all" }) {
   const auxiliary=useContext(AuxiliaryWidgetContext);
   const dict = catalogs[lang];
-  const today = widgetScope("all", "today");
-  const week = widgetScope("all", "7d");
-  const month = widgetScope("all", "30d");
-  const incomplete = !today.pricingComplete;
-  const scopeText = size === "small" ? dict.periods.today : `${dict.widgets.allClients} · ${size === "large" ? dict.periods["30d"] : dict.periods.today}`;
+  const today = widgetScope(usageClient, "today");
+  const week = widgetScope(usageClient, "7d");
+  const month = widgetScope(usageClient, "30d");
+  const incomplete = !(size === "large" ? month : today).pricingComplete;
+  const header = usageHeader("magnitude", size, dict, usageClient);
 
   if (size === "small") {
     return (
-      <Frame kind="magnitude" size={size} lang={lang} scopeText={scopeText} Icon={ChartBar}>
+      <Frame kind="magnitude" size={size} lang={lang} {...header} Icon={ChartBar}>
         <strong className="w-headline accent">
           {incomplete ? "≈" : ""}
           {formatCost(today.totals.cost, lang)}
@@ -212,7 +226,7 @@ function Magnitude({ size, lang }) {
     // 否则轴说的是 30 天前而柱子画的是 20 天。
     const mediumBuckets = month.daily.slice(-MEDIUM_BUCKETS);
     return (
-      <Frame kind="magnitude" size={size} lang={lang} scopeText={scopeText} Icon={ChartBar}>
+      <Frame kind="magnitude" size={size} lang={lang} {...header} Icon={ChartBar}>
         <div className="w-periods">
           {[
             [dict.periods.today, today],
@@ -221,7 +235,7 @@ function Magnitude({ size, lang }) {
           ].map(([label, value]) => (
             <div key={label}>
               <span>{label}</span>
-              <strong>{formatCost(value.totals.cost, lang, { compact: true })}</strong>
+              <strong>{scopedAmount(value.totals.cost, value, lang, { compact: true })}</strong>
               {/* 成本单独一个数没法自检，token 紧跟在下面——每个尺寸都一样 */}
               <small>{formatTokens(value.totals.tokens)}</small>
             </div>
@@ -237,7 +251,7 @@ function Magnitude({ size, lang }) {
   }
 
   return (
-    <Frame kind="magnitude" size={size} lang={lang} scopeText={scopeText} Icon={ChartBar}>
+    <Frame kind="magnitude" size={size} lang={lang} {...header} Icon={ChartBar}>
       <div className="w-hero">
         <strong className="accent">
           {incomplete ? "≈" : ""}
@@ -256,7 +270,7 @@ function Magnitude({ size, lang }) {
         ].map(([label, value]) => (
           <div key={label}>
             <span>{label}</span>
-            <strong>{formatCost(value.totals.cost, lang, { compact: true })}</strong>
+            <strong>{scopedAmount(value.totals.cost, value, lang, { compact: true })}</strong>
           </div>
         ))}
       </div>
@@ -267,10 +281,10 @@ function Magnitude({ size, lang }) {
       </div>
       <WStats
         items={[
-          { label: dict.usage.avgPerDay, value: formatCost(month.averagePerDay, lang) },
+          { label: dict.usage.avgPerDay, value: scopedAmount(month.averagePerDay, month, lang) },
           {
             label: dict.usage.peak,
-            value: formatCost(month.peak.totals.cost, lang),
+            value: scopedAmount(month.peak.totals.cost, month, lang),
             sub: formatDate(month.peak.date, lang),
           },
           { label: dict.usage.cacheHit, value: formatShare(month.cacheHitShare, lang) },
@@ -280,15 +294,15 @@ function Magnitude({ size, lang }) {
   );
 }
 
-function Composition({ size, lang }) {
+function Composition({ size, lang, usageClient = "all" }) {
   const dict = catalogs[lang];
-  const view = widgetScope("all", size === "large" ? "30d" : "today");
+  const view = widgetScope(usageClient, size === "large" ? "30d" : "today");
   const top = view.models[0];
-  const scopeText = size === "small" ? dict.periods.today : `${dict.widgets.allClients} · ${size === "large" ? dict.periods["30d"] : dict.periods.today}`;
+  const header = usageHeader("composition", size, dict, usageClient);
 
   if (size === "small") {
     return (
-      <Frame kind="composition" size={size} lang={lang} scopeText={scopeText} Icon={ChartPieSlice}>
+      <Frame kind="composition" size={size} lang={lang} {...header} Icon={ChartPieSlice}>
         <span className="w-eyebrow">{dict.widgets.topModel}</span>
         <strong className="w-model">
           <ModelLabel model={top} scopeClient={view.client} lang={lang} />
@@ -304,7 +318,7 @@ function Composition({ size, lang }) {
 
   if (size === "medium") {
     return (
-      <Frame kind="composition" size={size} lang={lang} scopeText={scopeText} Icon={ChartPieSlice}>
+      <Frame kind="composition" size={size} lang={lang} {...header} Icon={ChartPieSlice}>
         <div className="w-list">
           {view.models.slice(0, 4).map((model) => (
             <WRow key={modelKey(model)} dot label={<ModelLabel model={model} scopeClient={view.client} lang={lang} />} value={formatTokens(model.tokens)} share={model.share} tone={model.tone} lang={lang} />
@@ -315,7 +329,7 @@ function Composition({ size, lang }) {
   }
 
   return (
-    <Frame kind="composition" size={size} lang={lang} scopeText={scopeText} Icon={ChartPieSlice}>
+    <Frame kind="composition" size={size} lang={lang} {...header} Icon={ChartPieSlice}>
       <span className="w-eyebrow">{dict.breakdown.models}</span>
       <div className="w-list">
         {view.models.slice(0, 4).map((model) => (
@@ -324,7 +338,7 @@ function Composition({ size, lang }) {
       </div>
       <div className="w-divider">
         <span className="w-eyebrow">{dict.breakdown.tokenMix}</span>
-        <small className="tone-text-warn">{dict.breakdown.cacheWriteBilled}</small>
+        {view.totals.cacheWrite > 0 && <small className="tone-text-warn">{dict.breakdown.cacheWriteBilled}</small>}
       </div>
       <div className="w-stack">
         {view.tokenMix.map((item) => (
@@ -333,7 +347,7 @@ function Composition({ size, lang }) {
       </div>
       <div className="w-mix">
         {view.tokenMix.map((item) => (
-          <div key={item.key}>
+          <div key={item.key} data-token-component={item.key}>
             <span>
               <i className={`dot tone-${item.tone}`} />
               {dict.breakdown[item.key]}
@@ -343,35 +357,36 @@ function Composition({ size, lang }) {
           </div>
         ))}
       </div>
-      <div className="w-inline">
+      {usageClient === "all" && <div className="w-inline">
         <span>{dict.breakdown.subtotals}</span>
         {view.clientSubtotals.map((item) => (
           <strong key={item.client}>
             {dict.clients[item.client]} {formatCost(item.cost, lang, { compact: true })}
           </strong>
         ))}
-      </div>
+      </div>}
     </Frame>
   );
 }
 
-function Trust({ size, lang }) {
+function Trust({ size, lang, usageClient = "all" }) {
   const dict = catalogs[lang];
-  const view = widgetScope("all", "today");
+  const view = widgetScope(usageClient, "today");
+  const header = usageHeader("trust", size, dict, usageClient);
   const [determinable, inferred, unattributed] = view.quality;
   const tones = { determinable: "good", inferred: "model-b", unattributed: "warn" };
 
   if (size === "small") {
     return (
-      <Frame kind="trust" size={size} lang={lang} scopeText={dict.periods.today} Icon={ShieldCheck}>
+      <Frame kind="trust" size={size} lang={lang} {...header} Icon={ShieldCheck}>
         <span className="w-eyebrow">{dict.attribution.determinable}</span>
         <strong className="w-headline good">{formatShare(determinable.share, lang)}</strong>
         <div className="w-track">
           <i className="tone-good" style={{ width: `${determinable.share}%` }} />
         </div>
         <small className="w-support">
-          {dict.attribution.inferred} {formatCost(inferred.cost, lang)} · {dict.attribution.unattributed}{" "}
-          {formatCost(unattributed.cost, lang)}
+          {dict.attribution.inferred} {scopedAmount(inferred.cost, view, lang)} · {dict.attribution.unattributed}{" "}
+          {scopedAmount(unattributed.cost, view, lang)}
         </small>
       </Frame>
     );
@@ -379,13 +394,13 @@ function Trust({ size, lang }) {
 
   if (size === "medium") {
     return (
-      <Frame kind="trust" size={size} lang={lang} scopeText={dict.periods.today} Icon={ShieldCheck}>
+      <Frame kind="trust" size={size} lang={lang} {...header} Icon={ShieldCheck}>
         <div className="w-list">
           {view.quality.map((tier) => (
             <WRow
               key={tier.quality}
               label={dict.attribution[tier.quality]}
-              value={formatCost(tier.cost, lang)}
+              value={scopedAmount(tier.cost, view, lang)}
               share={tier.share}
               tone={tones[tier.quality]}
               lang={lang}
@@ -406,7 +421,7 @@ function Trust({ size, lang }) {
   }
 
   return (
-    <Frame kind="trust" size={size} lang={lang} scopeText={dict.periods.today} Icon={ShieldCheck}>
+    <Frame kind="trust" size={size} lang={lang} {...header} Icon={ShieldCheck}>
       <span className="w-eyebrow">{dict.widgets.measurement}</span>
       <strong className="w-headline good">{formatShare(determinable.share, lang)}</strong>
       <small className="w-support">{dict.widgets.determinateCost}</small>
@@ -415,7 +430,7 @@ function Trust({ size, lang }) {
           <WRow
             key={tier.quality}
             label={dict.attribution[tier.quality]}
-            value={formatCost(tier.cost, lang)}
+            value={scopedAmount(tier.cost, view, lang)}
             share={tier.share}
             tone={tones[tier.quality]}
             lang={lang}
@@ -423,10 +438,10 @@ function Trust({ size, lang }) {
         ))}
       </div>
       <div className="w-divider">
-        <span className="w-eyebrow">{dict.attribution.byProvider}</span>
+        <span className="w-eyebrow">{view.providerQuality.length ? dict.attribution.byProvider : dict.attribution.coverage}</span>
         <small>{formatShare(view.pricing.coverage, lang)}</small>
       </div>
-      <div className="w-list">
+      {view.providerQuality.length > 0 && <div className="w-list" data-widget-provider-quality>
         {view.providerQuality.map((item) => (
           <WRow
             key={item.provider}
@@ -437,27 +452,27 @@ function Trust({ size, lang }) {
             lang={lang}
           />
         ))}
-      </div>
-      <div className="w-note">
+      </div>}
+      {!view.pricingComplete && <div className="w-note">
         <span>{dict.attribution.unpriced}</span>
         <strong>{view.pricing.identifiers[0]}</strong>
         <small>{dict.attribution.incompleteNote}</small>
-      </div>
+      </div>}
     </Frame>
   );
 }
 
-function Rhythm({ size, lang }) {
+function Rhythm({ size, lang, usageClient = "all" }) {
   const dict = catalogs[lang];
-  const data = rhythm.all;
-  const calendar = widgetScope("all", "30d").daily;
+  const data = rhythm[usageClient];
+  const calendar = widgetScope(usageClient, "30d").daily;
   const max = Math.max(...calendar.map((item) => item.value), 0.0001);
   const level = (value) => (value <= 0 ? 0 : Math.min(5, Math.max(1, Math.ceil((value / max) * 5))));
-  const scopeText = `${dict.periods["30d"]}`;
+  const header = usageHeader("rhythm", size, dict, usageClient);
 
   if (size === "small") {
     return (
-      <Frame kind="rhythm" size={size} lang={lang} scopeText={scopeText} Icon={ClockCounterClockwise}>
+      <Frame kind="rhythm" size={size} lang={lang} {...header} Icon={ClockCounterClockwise}>
         <span className="w-eyebrow">{dict.widgets.activeDays}</span>
         <strong className="w-headline accent">
           {data.activeDays}
@@ -472,7 +487,7 @@ function Rhythm({ size, lang }) {
 
   if (size === "medium") {
     return (
-      <Frame kind="rhythm" size={size} lang={lang} scopeText={scopeText} Icon={ClockCounterClockwise}>
+      <Frame kind="rhythm" size={size} lang={lang} {...header} Icon={ClockCounterClockwise}>
         <div className="w-axis-row">
           <div className="w-hour-axis" aria-hidden="true">
             {["00", "06", "12", "18", "24"].map((mark) => (
@@ -481,13 +496,13 @@ function Rhythm({ size, lang }) {
           </div>
           <WLegend lang={lang} />
         </div>
-        <Heat lang={lang} compact />
+        <Heat lang={lang} data={data} compact />
       </Frame>
     );
   }
 
   return (
-    <Frame kind="rhythm" size={size} lang={lang} scopeText={scopeText} Icon={ClockCounterClockwise}>
+    <Frame kind="rhythm" size={size} lang={lang} {...header} Icon={ClockCounterClockwise}>
       <div className="w-axis-row">
         <span className="w-eyebrow">{dict.rhythm.hourOfWeek}</span>
         <WLegend lang={lang} />
@@ -497,7 +512,7 @@ function Rhythm({ size, lang }) {
           <span key={mark}>{mark}</span>
         ))}
       </div>
-      <Heat lang={lang} />
+      <Heat lang={lang} data={data} />
       <div className="w-divider">
         <span className="w-eyebrow">{dict.widgets.context90}</span>
         <small>
@@ -550,6 +565,13 @@ function quotaAgo(observedAt, now) {
   return `${Math.floor(hours / 24)}d`;
 }
 
+function quotaWidgetAge(observedAt, now, dict, agy) {
+  if (observedAt == null) return "";
+  const ago = quotaAgo(observedAt, now);
+  if (!agy) return dict.quota.observedAt(ago);
+  return now - observedAt < 60 ? dict.widgets.updatedNow : dict.widgets.updated(ago);
+}
+
 // 页脚时间取本尺寸实际显示的窗口里最旧的那次观测：一张卡只有它最陈旧的数字
 // 那么新。窗口不带自己的时刻时沿用端级时刻。
 function oldestDisplayedAt(shown) {
@@ -560,6 +582,7 @@ function oldestDisplayedAt(shown) {
 }
 
 function quotaEta(resetsAt, now) {
+  if (resetsAt == null) return "—";
   const minutes = Math.max(0, Math.floor((resetsAt - now) / 60));
   if (minutes < 60) return `${minutes}m`;
   const hours = Math.floor(minutes / 60);
@@ -576,12 +599,20 @@ function widgetWindowLabel(window, dict) {
   return window.label ? `${vendorLabel(window, dict)} · ${span}` : span;
 }
 
+const quotaWindowPercent = (window) => window.used_percent == null ? "—" : quotaPercent(window.used_percent);
+function quotaWindowReset(window, dict, now) {
+  if (window.resets_at == null) return window.resets_at_reason === "not_reported" ? dict.widgets.resetNotReported : "—";
+  return window.resets_at <= now ? dict.quota.resetsNow : dict.quota.resetsIn(quotaEta(window.resets_at, now));
+}
+
+const quotaAttributionText = (entry, dict) => entry.client === "antigravity" ? dict.widgets.quotaAttribution : dict.quota.attributionShort;
+
 // 归属说明必须是看得见的一行，不能只塞进 title 或辅助名称：需求 11 要的是
 // 「屏幕上说出来」，一个读屏才听得到的声明保护不了用眼睛看数字的人。
 // 三个尺寸都用短式，因为 148px 的卡放不下整句，而"放不下"不是省略的理由。
 function QuotaAttribution({ entry, lang }) {
   if (entry.attribution_confirmed !== false) return null;
-  return <small className="w-attribution">{catalogs[lang].quota.attributionShort}</small>;
+  return <small className="w-attribution">{quotaAttributionText(entry, catalogs[lang])}</small>;
 }
 
 // large 端块标题上的套餐，两端同一规则（quotaPlan.js）：额度侧有套餐显示它的短名；没有时，
@@ -636,8 +667,8 @@ function layoutRows(windows, dict, lang, now) {
     window,
     name: widgetWindowLabel(window, dict),
     countdown: tabular(quotaEta(window.resets_at, now)),
-    resets: tabular(dict.quota.resetsIn(quotaEta(window.resets_at, now))),
-    percent: tabular(quotaPercent(window.used_percent)),
+    resets: tabular(quotaWindowReset(window, dict, now)),
+    percent: tabular(quotaWindowPercent(window)),
   }));
 }
 
@@ -648,7 +679,7 @@ const BLOCK_PAD = { dual: 5, solo: 12 };
 const FILL_AIM = { medium: 0.93, dual: 0.96, solo: 0.84 };
 
 // 每个端块的求解输入；字号与条粗由 solveQuotaBlocks 对全部端块一起决定。
-function blockInput(entry, count, area, dict, lang, now) {
+function blockInput(entry, count, area, dict, lang, now, showOverflow) {
   const solo = count === 1;
   const pad = solo ? BLOCK_PAD.solo : BLOCK_PAD.dual;
   const height = solo ? area.height : (area.height - SPLIT_GAP * (count - 1)) / count;
@@ -658,11 +689,13 @@ function blockInput(entry, count, area, dict, lang, now) {
     height: height - 2 * pad,
     aim: solo ? FILL_AIM.solo : FILL_AIM.dual,
     width: area.width - BLOCK_SIDES,
+    showOverflow,
+    selectWindows: entry.client === "antigravity" ? agyWidgetWindows : undefined,
     rows: layoutRows(entry.windows, dict, lang, now),
     // 套餐名按设计可省略，不参与字号约束；端名与归属短句不可省略。
     headerParts: [
       dict.clients[entry.client],
-      ...(entry.attribution_confirmed === false ? [dict.quota.attributionShort] : []),
+      ...(entry.attribution_confirmed === false ? [quotaAttributionText(entry, dict)] : []),
     ],
     loginParts: login.email
       ? [dict.widgets.quotaSignedIn(login.email), ...(login.unconfirmed ? [`· ${dict.widgets.quotaAssociationUnconfirmed}`] : [])]
@@ -678,27 +711,28 @@ const layoutClass = (layout) => (isHeadline(layout) ? "is-headline" : `is-${layo
 function QuotaRow({ window, layout, dict, lang, now }) {
   const eta = quotaEta(window.resets_at, now);
   const label = widgetWindowLabel(window, dict);
+  const reset = quotaWindowReset(window, dict, now);
   return (
-    <div className="w-quota-row">
+    <div className="w-quota-row" data-window-key={window.key}>
       <div>
         <span title={label}>{label}</span>
-        <b>{isHeadline(layout) ? dict.quota.resetsIn(eta) : eta}</b>
+        <b title={reset} aria-label={reset}>{isHeadline(layout) ? reset : eta}</b>
         {/* 数字：正文色，75% 起紫、90% 起告警色 */}
         <strong className={`quota-digits ${quotaWidgetTone(window.used_percent)}`}>
-          {quotaPercent(window.used_percent)}
+          {quotaWindowPercent(window)}
         </strong>
       </div>
       <div className="w-track">
-        <i
+        {window.used_percent != null && <i
           className={`tone-${quotaWidgetTone(window.used_percent)}`}
           style={{ width: `${window.used_percent}%` }}
-        />
+        />}
       </div>
     </div>
   );
 }
 
-function QuotaClientBlock({ entry, size, lang, now, windows, layout }) {
+function QuotaClientBlock({ entry, size, lang, now, windows, layout, status = null, omitted = 0 }) {
   const dict = catalogs[lang];
   const planLabel = widgetQuotaPlanLabel(entry, now);
   const login = size === "large" ? quotaLogin(entry, now) : { email: null, unconfirmed: false };
@@ -714,8 +748,8 @@ function QuotaClientBlock({ entry, size, lang, now, windows, layout }) {
 
   return (
     <section
-      className={`w-quota-client w-fit-group ${layoutClass(layout)}`}
-      style={layoutStyle(layout, layout.pad)}
+      className={status ? "w-quota-client w-quota-state-slot" : `w-quota-client w-fit-group ${layoutClass(layout)}`}
+      style={status ? undefined : layoutStyle(layout, layout.pad)}
       data-client={entry.client}
     >
       <header>
@@ -725,13 +759,17 @@ function QuotaClientBlock({ entry, size, lang, now, windows, layout }) {
             {planLabel}
           </small>
         )}
-        <QuotaAttribution entry={entry} lang={lang} />
+        {!status && <QuotaAttribution entry={entry} lang={lang} />}
+        {omitted > 0 && (
+          <small className="w-quota-overflow" role="group" aria-label={agyCopy[lang].omittedWindows(omitted)}
+            title={agyCopy[lang].omittedWindows(omitted)}><span aria-hidden="true">+{omitted}</span></small>
+        )}
       </header>
-      <div className="w-quota-client-windows">
+      {status ? <div className="w-quota-status" data-quota-status={status.reason}><b>{status.label}</b>{status.detail && <small>{status.detail}</small>}</div> : <div className="w-quota-client-windows">
         {windows.map((window) => (
           <QuotaRow key={`${entry.client}-${window.key}`} window={window} layout={layout} dict={dict} lang={lang} now={now} />
         ))}
-      </div>
+      </div>}
       {signedInEmail && (
         <div className="w-quota-signed-in" role="group" aria-label={signedInAriaLabel}>
           <span className="w-quota-signed-in-text" aria-hidden="true">
@@ -752,7 +790,7 @@ function QuotaClientBlock({ entry, size, lang, now, windows, layout }) {
 // 告诉用户"尚未成功探测"，把一个开关问题说成一个故障。
 // 本尺寸下的最终形态由 ux/widget-quota.md 的设计轮次裁定；这里只保证
 // 现在说的是实话。
-function QuotaNoData({ size, lang, scopeText, reason = "never_probed" }) {
+function QuotaNoData({ size, lang, scopeText, reason = "never_probed", status = null }) {
   const dict = catalogs[lang];
   const invalidationText = {
     context_changed: dict.widgets.quotaContextChanged,
@@ -760,7 +798,7 @@ function QuotaNoData({ size, lang, scopeText, reason = "never_probed" }) {
     non_subscription: dict.widgets.quotaContextChanged,
     identity_key_reset: dict.widgets.quotaIdentityKeyReset,
   };
-  const footText = invalidationText[reason] ?? dict.quota.reasons[reason] ?? dict.quota.reasons.never_probed;
+  const footText = status ? status.detail ?? "" : invalidationText[reason] ?? dict.quota.reasons[reason] ?? dict.quota.reasons.never_probed;
   return (
     <Frame
       kind="quota"
@@ -770,17 +808,35 @@ function QuotaNoData({ size, lang, scopeText, reason = "never_probed" }) {
       Icon={Gauge}
       footText={footText}
     >
-      <p className="w-quota-none">
-        {reason === "probe_disabled" ? dict.quota.readingOff : dict.widgets.quotaNoData}
+      <p className="w-quota-none" data-quota-status={status?.reason}>
+        {status?.label ?? (reason === "probe_disabled" ? dict.quota.readingOff : dict.widgets.quotaNoData)}
       </p>
     </Frame>
   );
 }
 
-function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "codex" }) {
+function agyQuotaStatus(entry, dict, lang) {
+  const discarded = entry?.applicable !== false && entry?.failure !== "probe_disabled" ? entry?.quota_context?.reason : null;
+  const reason = discarded ?? entry?.applicable_reason ?? entry?.failure ?? "never_probed";
+  const copy = agyCopy[lang];
+  if (discarded) {
+    const detail = { signed_out: dict.quota.identity.signedOut, non_subscription: dict.widgets.nonSubscription,
+      context_changed: dict.widgets.quotaContextChanged, identity_key_reset: dict.widgets.quotaIdentityKeyReset }[reason];
+    return { reason, label: dict.quota.discarded, detail };
+  }
+  if (reason === "non_subscription") return { reason, label: dict.widgets.nonSubscription };
+  if (reason === "never_probed") return { reason, label: copy.neverProbed };
+  if (reason === "probe_disabled") return { reason, label: dict.quota.readingOff };
+  if (reason === "not_selected") return { reason, label: copy.notSelected };
+  return { reason, label: dict.quota.unavailable, detail: dict.quota.reasons[reason] };
+}
+
+function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "codex", widgetSecondClient = "claude", agy = null }) {
   const dict = catalogs[lang];
-  const payload = specimenQuota(quota(quotaVariant), new URLSearchParams(window.location.search));
+  const params = new URLSearchParams(window.location.search);
   const now = quotaMeta.now;
+  const payload = agy ? agyQuotaPayload(quota("unifiedReal"), agy, now) : specimenQuota(quota(quotaVariant), params);
+  const readingClients = agy ? agyReadingClients(params) : [];
   const [areaRef, area] = useMeasuredBox();
   const measured = area ?? { width: FALLBACK_BOX.width, height: FALLBACK_BOX.height[size] ?? FALLBACK_BOX.height.large, family: FALLBACK_BOX.family };
   // 身份上下文有效且读取开启时，探测失败仍可展示上次取得的额度窗口。
@@ -790,6 +846,7 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
       entry.applicable &&
       entry.failure !== "probe_disabled" &&
       !entryContextInvalidated(entry) &&
+      (!agy || readingClients.includes(entry.client)) &&
       entry.windows.length > 0,
   );
   const quotaFooter = (age, hasFailure) => hasFailure ? `${age} · ${dict.status.partial}` : age;
@@ -797,6 +854,11 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
   const allProbeDisabled = payload.clients.every((entry) => entry.failure === "probe_disabled");
   const selectedClient = payload.clients.find((item) => item.client === widgetClient);
   const invalidatedClient = payload.clients.find(entryContextInvalidated);
+  const configuredStatus = (client, entry) => {
+    if (allProbeDisabled) return agyQuotaStatus({ failure: "probe_disabled" }, dict, lang);
+    if (!readingClients.includes(client)) return agyQuotaStatus({ failure: "not_selected" }, dict, lang);
+    return agyQuotaStatus(entry, dict, lang);
+  };
   const smallMediumReason = allProbeDisabled
     ? "probe_disabled"
     : selectedClient?.quota_context?.reason ?? "never_probed";
@@ -808,14 +870,14 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
   // 选定端无数据时不偷换成另一端——配置说 Codex 却看到 Claude，配置就不可信了。
   if (size === "small" || size === "medium") {
     const entry = available.find((item) => item.client === widgetClient);
-    if (!entry) return <QuotaNoData size={size} lang={lang} scopeText="" reason={smallMediumReason} />;
-    const ageOf = (windows) =>
-      dict.quota.observedAt(quotaAgo(oldestDisplayedAt([{ entry, windows }]) ?? entry.observed_at, now));
+    if (!entry) return <QuotaNoData size={size} lang={lang} scopeText={agy ? dict.clients[widgetClient] : ""}
+      reason={smallMediumReason} status={agy ? configuredStatus(widgetClient, selectedClient) : null} />;
+    const ageOf = (windows) => quotaWidgetAge(oldestDisplayedAt([{ entry, windows }]) ?? entry.observed_at, now, dict, agy);
 
     if (size === "small") {
       // small 只有一个数字的位置，所以给已用最高的那个窗口——会先挡住工作的
       // 是它，而不是返回顺序里的第一个。
-      const window = worstWindow(entry);
+      const window = entry.client === "antigravity" ? agyWidgetWindows(entry.windows, 1)[0] : worstWindow(entry);
       const age = ageOf([window]);
       return (
         <Frame
@@ -830,15 +892,15 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
             {widgetWindowLabel(window, dict)}
           </span>
           <strong className={`w-headline quota-digits ${quotaWidgetTone(window.used_percent)}`}>
-            {quotaPercent(window.used_percent)}
+            {quotaWindowPercent(window)}
           </strong>
           <div className="w-track">
-            <i
+            {window.used_percent != null && <i
               className={`tone-${quotaWidgetTone(window.used_percent)}`}
               style={{ width: `${window.used_percent}%` }}
-            />
+            />}
           </div>
-          <small className="w-support">{dict.quota.resetsIn(quotaEta(window.resets_at, now))}</small>
+          <small className="w-support">{quotaWindowReset(window, dict, now)}</small>
           <QuotaAttribution entry={entry} lang={lang} />
         </Frame>
       );
@@ -852,6 +914,7 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
       aim: FILL_AIM.medium,
       width: measured.width,
       rows: layoutRows(entry.windows, dict, lang, now),
+      selectWindows: entry.client === "antigravity" ? agyWidgetWindows : undefined,
       notice: entry.attribution_confirmed === false,
       measure: textMeasure(measured.family),
     });
@@ -878,33 +941,41 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
     );
   }
 
-  // large：两端同时呈现，上下等分，各自在自己那一半里居中。
-  // 等分而不是按窗口数分配高度，是因为两端的相对重要性不随窗口多少变化。
-  if (available.length === 0)
-    return (
-      <QuotaNoData size={size} lang={lang} scopeText={dict.widgets.allClients} reason={largeNoDataReason} />
-    );
-  const inputs = available.map((entry) => blockInput(entry, available.length, measured, dict, lang, now));
+  const configuredClients = agy ? agyWidgetClients(widgetClient, widgetSecondClient) : [];
+  const slots = agy ? configuredClients.map((client) => {
+    const entry = payload.clients.find((item) => item.client === client);
+    if (available.includes(entry)) return { entry, status: null };
+    const status = configuredStatus(client, entry);
+    const visibleIdentity = !allProbeDisabled && readingClients.includes(client) ? entry : null;
+    return { entry: { ...visibleIdentity, client, windows: [] }, status };
+  }) : available.map((entry) => ({ entry, status: null }));
+  const scopeText = agy ? configuredClients.length === 1 ? dict.clients[configuredClients[0]] : agyCopy[lang].selectedClients : dict.widgets.allClients;
+  if (slots.length === 0)
+    return <QuotaNoData size={size} lang={lang} scopeText={scopeText} reason={largeNoDataReason}
+      status={agy ? agyQuotaStatus({ failure: "not_selected" }, dict, lang) : null} />;
+  const equalInputs = slots.map(({ entry }) => blockInput(entry, slots.length, measured, dict, lang, now, !!agy));
+  const inputs = agy ? lendQuotaBlockHeight(equalInputs) : equalInputs;
+  const gridTemplateRows = inputs !== equalInputs ? inputs.map(({ height, pad }) => `${height + 2 * pad}px`).join(" ") : undefined;
   const blocks = solveQuotaBlocks(inputs).map((layout, index) => ({
-    entry: available[index],
+    ...slots[index],
     layout: { ...layout, pad: inputs[index].pad },
     windows: layout.windows,
   }));
   const observedAt = oldestDisplayedAt(blocks);
   const age = observedAt != null
-    ? dict.quota.observedAt(quotaAgo(observedAt, now))
-    : dict.quota.reasons.never_probed;
+    ? quotaWidgetAge(observedAt, now, dict, agy)
+    : agy ? "" : dict.quota.reasons.never_probed;
   return (
     <Frame
       kind="quota"
       size={size}
       lang={lang}
-      scopeText={dict.widgets.allClients}
+      scopeText={scopeText}
       Icon={Gauge}
-      footText={quotaFooter(age, available.some((entry) => entry.failure != null))}
+      footText={quotaFooter(age, blocks.some(({ entry, windows }) => windows.length > 0 && entry.failure != null))}
     >
-      <div className="w-quota-split" ref={areaRef}>
-        {blocks.map(({ entry, windows, layout }) => (
+      <div className="w-quota-split" ref={areaRef} style={gridTemplateRows ? { gridTemplateRows } : undefined}>
+        {blocks.map(({ entry, windows, layout, status }) => (
           <QuotaClientBlock
             key={entry.client}
             entry={entry}
@@ -913,6 +984,8 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
             now={now}
             windows={windows}
             layout={layout}
+            status={status}
+            omitted={agy ? entry.windows.length - windows.length : 0}
           />
         ))}
       </div>
@@ -922,11 +995,12 @@ function QuotaWidget({ size, lang, quotaVariant = "normal", widgetClient = "code
 
 const RENDERERS = { magnitude: Magnitude, composition: Composition, trust: Trust, rhythm: Rhythm, quota: QuotaWidget };
 
-function Group({ kind, Icon, lang, quotaVariant, widgetClient }) {
+function Group({ kind, Icon, lang, quotaVariant, widgetClient, widgetSecondClient, agy = null, usageClient }) {
   const dict = catalogs[lang];
   const Renderer = RENDERERS[kind];
+  const unavailable = kind !== "quota" && usageClient && !CLIENTS.includes(usageClient);
   return (
-    <section className="widget-group">
+    <section className="widget-group" data-widget-kind={kind}>
       <div className="group-head">
         <span>
           <Icon size={16} weight="fill" />
@@ -938,9 +1012,12 @@ function Group({ kind, Icon, lang, quotaVariant, widgetClient }) {
         <div className="size-tag tag-small">{dict.widgets.sizes.small}</div>
         <div className="size-tag tag-medium">{dict.widgets.sizes.medium}</div>
         <div className="size-tag tag-large">{dict.widgets.sizes.large}</div>
-        <Renderer size="small" lang={lang} quotaVariant={quotaVariant} widgetClient={widgetClient} />
-        <Renderer size="medium" lang={lang} quotaVariant={quotaVariant} widgetClient={widgetClient} />
-        <Renderer size="large" lang={lang} quotaVariant={quotaVariant} widgetClient={widgetClient} />
+        {["small", "medium", "large"].map((size) => unavailable ? (
+          <Frame key={size} kind={kind} size={size} lang={lang} {...usageHeader(kind, size, dict, usageClient)} Icon={Icon}>
+            <p className="w-quota-none" data-usage-unavailable>{dict.widgets.scopeUnavailable}</p>
+          </Frame>
+        ) : <Renderer key={size} size={size} lang={lang} quotaVariant={quotaVariant} widgetClient={widgetClient}
+          widgetSecondClient={widgetSecondClient} agy={agy} usageClient={usageClient} />)}
       </div>
     </section>
   );
@@ -951,13 +1028,30 @@ export function WidgetGallery() {
   const { lang, theme } = prefs;
   const dict = catalogs[lang];
   const params=new URLSearchParams(window.location.search);
+  const agy=params.get("agy");
+  const usageOptions=["all","codex","claude","antigravity"];
+  const [usageClient,setUsageClient]=useState(usageOptions.includes(params.get("agyUsage"))?params.get("agyUsage"):"all");
+  const secondClient = params.get("widgetSecondClient");
+  const [widgetSecondClient, setWidgetSecondClient] = useState(QUOTA_SECONDARY_CLIENTS.includes(secondClient) ? secondClient : "claude");
+  const quotaCopy = agyCopy[lang];
   const enabled=params.has('auxWidget');
   const [awState,setAwState]=useState(params.get('auxWidget')||'normal');
   const [awScope,setAwScope]=useState(params.get('awScope')||'work');
   const [awDefault,setAwDefault]=useState(params.get('awDefault')||'work');
   return (
-    <main className="board" data-theme={theme}>
-      <StageControls prefs={prefs} showState={false} showWidgetRefresh showWidgetClient />
+    <main className={`board${agy ? " agy-widget-board" : ""}`} data-theme={theme}>
+      <StageControls prefs={prefs} showState={false} showWidgetRefresh showWidgetClient={!agy} />
+      {agy && <div className="scan-stage-controls">
+        <label>{lang === "zh" ? "用量客户端（舞台）" : "Usage client (stage)"} <select data-agy-usage-client value={usageClient} onChange={(event) => setUsageClient(event.target.value)}>
+          {usageOptions.map((client) => <option key={client} value={client}>{client === "all" ? dict.widgets.allClients : dict.clients[client]}</option>)}
+        </select></label>
+        <label>{quotaCopy.quotaClient} <select data-quota-client value={prefs.widgetClient} onChange={(event) => prefs.setWidgetClient(event.target.value)}>
+          {QUOTA_CLIENT_ORDER.map((client) => <option key={client} value={client}>{dict.clients[client]}</option>)}
+        </select></label>
+        <label>{quotaCopy.quotaSecondClient} <select data-quota-second-client value={widgetSecondClient} onChange={(event) => setWidgetSecondClient(event.target.value)}>
+          {QUOTA_SECONDARY_CLIENTS.map((client) => <option key={client} value={client}>{client === "none" ? quotaCopy.quotaNone : dict.clients[client]}</option>)}
+        </select></label>
+      </div>}
       {enabled&&<div style={{padding:'12px',display:'flex',gap:'12px',flexWrap:'wrap'}} aria-label="Auxiliary Widget specimen controls">
         <label>State (stage) <select data-aw-state value={awState} onChange={e=>setAwState(e.target.value)}>{AUX_WIDGET_STATES.map(s=><option key={s}>{s}</option>)}</select></label>
         <label>Published scope (stage) <select data-aw-scope-select value={awScope} onChange={e=>setAwScope(e.target.value)}>{['work','auxiliary','all'].map(s=><option key={s}>{s}</option>)}</select></label>
@@ -971,8 +1065,9 @@ export function WidgetGallery() {
       <WidgetRefreshContext.Provider value={enabled&&['pending','stale'].includes(awState)&&!['missing','containerUnavailable','readFailed','unsupported'].includes(prefs.widgetRefresh)?'old':prefs.widgetRefresh}>
         <AuxiliaryWidgetContext.Provider value={enabled?{state:awState,scope:awScope}:null}>
         <div className="board-grid">
-          {(enabled?KINDS.filter(x=>x.key==='magnitude'):KINDS).map(({ key, Icon }) => (
-            <Group key={key} kind={key} Icon={Icon} lang={lang} quotaVariant={prefs.quota} widgetClient={prefs.widgetClient} />
+          {(!agy&&enabled?KINDS.filter(x=>x.key==='magnitude'):KINDS).map(({ key, Icon }) => (
+            <Group key={key} kind={key} Icon={Icon} lang={lang} quotaVariant={prefs.quota} widgetClient={prefs.widgetClient}
+              widgetSecondClient={widgetSecondClient} agy={agy} usageClient={agy ? usageClient : undefined} />
           ))}
         </div>
         </AuxiliaryWidgetContext.Provider>

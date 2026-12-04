@@ -84,7 +84,7 @@ func TestManagedCommandOwnerCases(t *testing.T) {
 		}, status: "warning", code: "managed_command_owner_mismatch", reason: "claude,codex", rc: "agentdeck usage hook setup --client all"},
 		{name: "statusline-mismatch", claude: func(_, other string) string {
 			return `{"statusLine":{"type":"command","command":` + quoteJSON(fixtureProgram(other, true)+" quota capture") + `}}`
-		}, status: "warning", code: "managed_command_owner_mismatch", reason: "claude", rc: "agentdeck desktop quota-statusline enable"},
+		}, status: "warning", code: "managed_command_owner_mismatch", reason: "claude", rc: "agentdeck desktop quota-statusline enable --format json"},
 		{name: "missing-program", claude: func(self, _ string) string {
 			return hookDocument(fixtureProgram(self+"-gone/agentdeck", false) + " usage hook event claude")
 		}, status: "warning", code: "managed_command_owner_mismatch", reason: "claude", rc: "agentdeck usage hook setup --client claude"},
@@ -103,6 +103,52 @@ func TestManagedCommandOwnerCases(t *testing.T) {
 			}
 			if strings.Contains(check.Reason+check.Recovery, "/") {
 				t.Fatalf("check discloses a path: %+v", check)
+			}
+		})
+	}
+}
+
+func TestAntigravityManagedCommandOwnerCombinations(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason, recovery, prefix string
+		claude, codex                  bool
+	}{
+		{"agy", "antigravity", antigravityStatusLineRecovery, "", false, false},
+		{"claude", "claude,antigravity", "agentdeck desktop quota-statusline enable --format json", "Claude", true, false},
+		{"codex", "codex,antigravity", "agentdeck usage hook setup --client codex", "Codex", false, true},
+		{"both", "claude,codex,antigravity", "agentdeck usage hook setup --client codex", "Claude and Codex", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, self, other := ownerFixture(t)
+			command := fixtureProgram(other, true) + " --state-dir '/isolated root' quota capture --client antigravity"
+			cfg := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
+			writeClientFile(t, cfg, `{"statusLine":{"type":"command","command":`+quoteJSON(command)+`,"enabled":true,"stack_with_default":true}}`)
+			if tc.claude {
+				writeClientFile(t, filepath.Join(home, ".claude", "settings.json"),
+					`{"statusLine":{"type":"command","command":`+quoteJSON(fixtureProgram(other, true)+" quota capture")+`}}`)
+			}
+			if tc.codex {
+				writeClientFile(t, filepath.Join(home, ".codex", "hooks.json"), hookDocument(fixtureProgram(other, true)+" usage hook event codex"))
+			}
+			check, ok := managedCommandOwnerCheck(home)
+			if !ok || check.Status != "warning" || check.Reason != tc.reason || check.Recovery != tc.recovery ||
+				check.Code != "managed_command_owner_mismatch" {
+				t.Fatalf("managed owner = %+v, ran=%v", check, ok)
+			}
+			const nextAgy = "Antigravity status-line command points to another AgentDeck installation and is ignored."
+			expected := nextAgy
+			if tc.prefix != "" {
+				expected = tc.prefix + " managed commands point to another AgentDeck program and are ignored. " +
+					nextAgy + " For Antigravity, use " + antigravityStatusLineRecovery + "."
+			}
+			if got := ManagedCommandOwnerNext(check.Reason); got != expected || strings.Contains(got, other) {
+				t.Fatalf("next = %q, want %q", got, expected)
+			}
+			writeClientFile(t, cfg, `{"statusLine":{"type":"command","command":`+
+				quoteJSON(fixtureProgram(self, true)+" quota capture --client antigravity")+`}}`)
+			check, _ = managedCommandOwnerCheck(home)
+			if strings.Contains(check.Reason, "antigravity") {
+				t.Fatalf("self command flagged: %+v", check)
 			}
 		})
 	}

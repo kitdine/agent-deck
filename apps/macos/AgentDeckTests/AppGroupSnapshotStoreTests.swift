@@ -19,7 +19,7 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 		XCTAssertFalse(encoded.contains("recovery_command"))
 		XCTAssertFalse(encoded.contains("credential"))
 		XCTAssertEqual(projection.nextRefreshAt, "2026-08-13T10:01:00Z")
-		XCTAssertEqual(projection.usage.presentation.scopes.map(\.client), ["all", "codex", "claude"])
+		XCTAssertEqual(projection.usage.presentation.scopes.map(\.client), ["all", "codex", "claude", "antigravity"])
 		XCTAssertEqual(
 			projection.usage.presentation.scopes.first?.periods.items.map(\.period),
 			["today", "7d", "30d"]
@@ -46,12 +46,77 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 			XCTAssertEqual(widget.usage.catalogBaseCost, envelope.data.usage.catalogBaseCost, name)
 			XCTAssertEqual(widget.usage.pricingComplete, envelope.data.usage.pricingComplete, name)
 			XCTAssertEqual(widget.usage.presentation, envelope.data.usage.presentation, name)
-			// Compare all pre-A11 fields, including per-window source, failure and reset credits.
-			let expected = envelope.data.subscription.legacyWidgetSubscription
+			let expected = envelope.data.subscription
 			let legacy = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from:
 				JSONSerialization.data(withJSONObject: legacySubscription(widget.subscription)))
-			XCTAssertEqual(legacy, expected, name)
+			XCTAssertEqual(legacy.selectedClients, expected.selectedClients, name)
+			XCTAssertEqual(legacy.reading, expected.reading, name)
+			XCTAssertEqual(legacy.available, expected.available, name)
+			XCTAssertEqual(legacy.clients.map(\.client), expected.clients.map(\.client), name)
+			for (projected, source) in zip(legacy.clients, expected.clients) {
+				XCTAssertEqual(projected.windows.map(\.usedPercent), source.windows.map(\.usedPercent), name)
+				XCTAssertEqual(projected.windows.map(\.source), source.windows.map(\.source), name)
+				XCTAssertEqual(projected.failure, source.failure, name)
+				XCTAssertEqual(projected.tightestWindowKey, source.tightestWindowKey, name)
+				XCTAssertNil(projected.resetAllowance, name)
+			}
 		}
+	}
+
+	func testAntigravityAppGroupFiltersPrivateQuotaAndKeepsSelectionStates() throws {
+		typealias Object = [String: Any]
+		let fixture = try desktopFixtureData("subscription-antigravity.json")
+		var subscription = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture) as? Object)
+		XCTAssertEqual((subscription["projection"] as? Object)?["boot"] as? String, "fixture-boot")
+		var clients = try XCTUnwrap(subscription["clients"] as? [Object])
+		var windows = try XCTUnwrap(clients[0]["windows"] as? [Object])
+		windows[0]["shared"] = true
+		clients[0]["windows"] = windows
+		clients[0]["credits_reported"] = true
+		clients[0]["credits_source"] = "antigravity_credits"
+		clients[0]["failure_detail"] = "shape_invalid"
+		subscription["clients"] = clients
+		let decoder = JSONDecoder()
+		let encoder = JSONEncoder()
+		let upstream = try decoder.decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: subscription))
+		XCTAssertEqual(upstream.clients[0].windows[0].poolKey, "synthetic-private-pool")
+		XCTAssertEqual(upstream.clients[0].windows[0].precisionPP, 0.125)
+		XCTAssertEqual(upstream.clients[0].creditsReported, true)
+		let output = try encoder.encode(AppGroupSubscriptionV1(upstream))
+		let stored = try decoder.decode(AppGroupSubscriptionV1.self, from: output)
+		XCTAssertEqual(stored.selectedClients, ["antigravity"])
+		XCTAssertEqual(stored.clients[0].windows.map(\.key), upstream.clients[0].windows.map(\.key))
+		XCTAssertEqual(stored.clients[0].windows.map(\.usedPercent), [nil, 0])
+		XCTAssertEqual(stored.clients[0].windows.map(\.shared), [true, false])
+		XCTAssertEqual(stored.clients[0].windows.map(\.observedAt), ["2026-08-13T09:58:00Z", "2026-08-13T10:00:00Z"])
+		let raw = String(decoding: output, as: UTF8.self)
+		for forbidden in ["remaining_amount", "pool_key", "precision_pp", "synthetic-private-pool", "credits_reported", "antigravity_credits", "failure_detail", "fixture-boot"] {
+			XCTAssertFalse(raw.contains(forbidden), forbidden)
+		}
+		for selection in [nil, [], ["antigravity"]] as [[String]?] {
+			let off = DesktopSubscriptionSnapshotV1(available: true, reading: false, clients: [], selectedClients: selection)
+			let roundTrip = try decoder.decode(AppGroupSubscriptionV1.self, from: encoder.encode(AppGroupSubscriptionV1(off)))
+			XCTAssertEqual(roundTrip.selectedClients, selection)
+			XCTAssertFalse(roundTrip.reading)
+		}
+	}
+
+	func testLegacySharedWindowsUseOnlyTheirOwnClientKeys() throws {
+		let windows = Data(#"[{"key":"codex","used_percent":12},{"key":"five_hour","used_percent":0},{"key":"seven_day","used_percent":null,"shared":false}]"#.utf8)
+		let values = try JSONDecoder().decode([AppGroupQuotaWindow].self, from: windows)
+		XCTAssertEqual(values.map { $0.isShared(for: "codex") }, [true, false, false])
+		XCTAssertEqual(values.map { $0.isShared(for: "claude") }, [false, true, false])
+		XCTAssertEqual(values.map { $0.isShared(for: "antigravity") }, [false, false, false])
+	}
+
+	func testSelectedClientsChangesOnlyQuotaWidgetSemantics() throws {
+		let page = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
+		let legacy = page.replacingSubscription(.init(available: true, clients: []))
+		let selected = page.replacingSubscription(.init(available: true, clients: [], selectedClients: ["antigravity"]))
+		let empty = page.replacingSubscription(.init(available: true, clients: [], selectedClients: []))
+		let samples = try [legacy, selected, empty].map { try WidgetSemanticProjection(snapshot: .init(envelope: $0)) }
+		XCTAssertEqual(samples[1].affectedKinds(comparedTo: samples[0], at: .now), [.quota])
+		XCTAssertEqual(samples[2].affectedKinds(comparedTo: samples[1], at: .now), [.quota])
 	}
 
 	private func unpricedUsage(_ wire: Data) throws -> Data {
@@ -162,7 +227,8 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 		let data = try Data(contentsOf: store.snapshotURL)
 		let file = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? Object)
 		let output = try XCTUnwrap(file["subscription"] as? Object)
-		XCTAssertEqual(Set(output.keys), ["available", "reading", "clients"])
+		XCTAssertEqual(Set(output.keys), ["available", "reading", "clients", "selected_clients"])
+		XCTAssertEqual(output["selected_clients"] as? [String], ["codex", "claude"])
 		let clients = try XCTUnwrap(output["clients"] as? [Object])
 		let id = try XCTUnwrap(clients[i]["identity"] as? Object)
 		// claude-local-quota A13: Claude's quota_association is stored like Codex's.
@@ -197,9 +263,9 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 			XCTAssertFalse(raw.contains(forbidden), forbidden)
 		}
 		let restored = try store.read().subscription
-		XCTAssertEqual(restored.clients.map(\.windows), input.clients.map(\.windows))
+		XCTAssertEqual(restored.clients.map { $0.windows.map(\.key) }, input.clients.map { $0.windows.map(\.key) })
 		XCTAssertEqual(restored.clients.map(\.plan), input.clients.map(\.plan))
-		XCTAssertEqual(restored.clients.map(\.resetAllowance), input.clients.map(\.resetAllowance))
+		XCTAssertTrue(clients.allSatisfy { $0["reset_allowance"] == nil })
 		XCTAssertEqual(restored.clients[i].planDisplay, .absent)
 		XCTAssertEqual(restored.clients[0].quotaContext, .null)
 		XCTAssertEqual(restored.clients[i].quotaContext.value?.reason, .signedOut)
@@ -724,6 +790,63 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 
 		try store.write(cached, publicationTime: deadline.addingTimeInterval(1))
 		XCTAssertEqual(try store.read().subscription.clients.first { $0.client == "claude" }?.identity.value?.plan, .absent)
+	}
+
+	func testAntigravityInvalidationPublishesOnlyNewSafeIdentityAndKeepsPeer() async throws {
+		let envelope = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
+		let fixture = try desktopFixtureData("subscription-antigravity.json")
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:00:00Z"))
+		typealias Object = [String: Any]
+		func candidate(discarded: Bool, selected: [String]) throws -> AppGroupDesktopSnapshotV1 {
+			var wire = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture) as? Object)
+			var clients = try XCTUnwrap(wire["clients"] as? [Object])
+			clients[0]["identity"] = [
+				"state": "identified", "freshness": "current", "current_until": "2026-08-13T10:05:00Z",
+				"source": "antigravity_local_config", "email_masked": discarded ? "n***w@example.test" : "o***d@example.test",
+				"organization_name": "private-organization-sentinel", "quota_association": "unconfirmed",
+			]
+			if discarded {
+				clients[0]["windows"] = []
+				clients[0]["tightest_window_key"] = NSNull()
+				clients[0]["quota_context"] = ["reason": "context_changed", "invalidated_at": "2026-08-13T10:00:00Z"]
+			}
+			wire["clients"] = clients
+			let subscription = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: wire))
+			let codex = try XCTUnwrap(envelope.data.subscription.clients.first { $0.client == "codex" })
+			return AppGroupDesktopSnapshotV1(envelope: envelope.replacingSubscription(.init(
+				available: true, clients: [codex] + subscription.clients, selectedClients: selected
+			)), publicationTime: now)
+		}
+
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		let reloads = TimelineReloadRecorder()
+		let publisher = WidgetSnapshotPublisher(store: store, reloader: .init { reloads.record($0) }, now: { now })
+		let first = try candidate(discarded: false, selected: ["codex", "antigravity"])
+		let second = try candidate(discarded: true, selected: ["codex", "antigravity"])
+		_ = await publisher.publish(first, generation: 1)
+		let result = await publisher.publish(second, generation: 2)
+		XCTAssertEqual(result, .published(affectedKinds: [.quota]))
+		let older = await publisher.publish(first, generation: 1)
+		XCTAssertEqual(older, .superseded)
+		let bytes = try Data(contentsOf: store.snapshotURL)
+		let text = String(decoding: bytes, as: UTF8.self)
+		for privateValue in ["o***d@example.test", "private-organization-sentinel", "remaining_amount", "credits_reported"] {
+			XCTAssertFalse(text.contains(privateValue), privateValue)
+		}
+		let snapshot = try store.read()
+		let record = try XCTUnwrap(snapshot.subscription.clients.first { $0.client == "antigravity" })
+		XCTAssertEqual(record.quotaContext.value?.reason, .contextChanged)
+		XCTAssertTrue(record.windows.isEmpty)
+		XCTAssertEqual(record.identity.value?.emailMasked.value, "n***w@example.test")
+		XCTAssertEqual(record.shownLoginDeadline, now.addingTimeInterval(300))
+		XCTAssertEqual(snapshot.subscription.quotaAccess(for: "codex"), first.subscription.quotaAccess(for: "codex"))
+		let excluded = try candidate(discarded: true, selected: ["codex"])
+		let selection = await publisher.publish(excluded, generation: 3)
+		XCTAssertEqual(selection, .published(affectedKinds: [.quota]))
+		XCTAssertNil(try WidgetSemanticProjection(snapshot: excluded).shownSignInDeadlines["antigravity"])
+		XCTAssertEqual(reloads.calls, [Set(AppGroupWidgetKind.allCases), [.quota], [.quota]])
 	}
 
 	func testNewerPublicationSupersedesOlderSuspendedBeforeCommit() async throws {
@@ -1301,7 +1424,7 @@ let widgetBatchNow: @Sendable () -> Date = { ISO8601DateFormatter().date(from: "
 
 final class WidgetSessionScopeBatchTests: XCTestCase {
 	/// A reader with the batch form is asked once per attempt and never for a
-	/// single selection: a publication starts one helper, not nine.
+	/// single selection: a publication starts one helper for all selections.
 	func testABatchReaderIsAskedOnceAndItsAnswerMatchesTheOracle() async throws {
 		let fixture = try WidgetBatchFixture.load()
 		let views = try XCTUnwrap(fixture.batches["auxiliary"])
@@ -1309,7 +1432,7 @@ final class WidgetSessionScopeBatchTests: XCTestCase {
 		let collected = await WidgetSessionScopeBatchCollector(reader: reader, now: widgetBatchNow).collectWithViews(default: views[0].default)
 		guard case let .accepted(set) = collected.outcome else { return XCTFail("\(collected.outcome)") }
 		XCTAssertEqual(collected.views, views)
-		XCTAssertEqual(set.items.count, 9)
+		XCTAssertEqual(set.items.count, 12)
 		for item in set.items {
 			let row = try XCTUnwrap(fixture.oracle["auxiliary"]?["\(item.client)/\(item.period)"])
 			XCTAssertEqual(item.count, row.count, "\(item.client)/\(item.period)")
@@ -1335,7 +1458,7 @@ final class WidgetSessionScopeBatchTests: XCTestCase {
 		let collected = await collector.collectWithViews(default: views[0].default, publication: "publication-a")
 		guard case let .accepted(set) = collected.outcome else { return XCTFail("\(collected.outcome)") }
 		XCTAssertEqual(collected.views, views)
-		XCTAssertEqual(set.items.map(\.generatedAt), Array(repeating: fixture.asOf, count: 9))
+		XCTAssertEqual(set.items.map(\.generatedAt), Array(repeating: fixture.asOf, count: 12))
 		var batchReads = await reader.batchReads
 		var singleReads = await reader.singleReads
 		XCTAssertEqual(batchReads.count, 0)
@@ -1415,7 +1538,7 @@ final class WidgetSessionScopeBatchTests: XCTestCase {
 		let reader = ScriptedWidgetBatchReader([.success(cut), .success(views)])
 		let collected = await WidgetSessionScopeBatchCollector(reader: reader, now: widgetBatchNow).collectWithViews(default: views[0].default)
 		guard case let .accepted(set) = collected.outcome else { return XCTFail("\(collected.outcome)") }
-		XCTAssertEqual(set.items.count, 9)
+		XCTAssertEqual(set.items.count, 12)
 		XCTAssertEqual(collected.views, views)
 		let batchReads = await reader.batchReads
 		XCTAssertEqual(batchReads.count, 2)
@@ -1434,7 +1557,7 @@ final class WidgetSessionScopeBatchTests: XCTestCase {
 		XCTAssertEqual(singleReads, 0)
 	}
 
-	/// An accepted batch hands back the nine complete views it was built from,
+	/// An accepted batch hands back the twelve complete views it was built from,
 	/// one per client and period; a rejected one hands back none.
 	func testAnAcceptedBatchKeepsItsCompleteViewsAndARejectedOneKeepsNone() async throws {
 		let fixture = try WidgetBatchFixture.load()
@@ -1443,8 +1566,8 @@ final class WidgetSessionScopeBatchTests: XCTestCase {
 		let collector = WidgetSessionScopeBatchCollector(reader: ScriptedWidgetScopeReader(views: views), now: widgetBatchNow)
 		let accepted = await collector.collectWithViews(default: defaults)
 		guard case .accepted = accepted.outcome else { return XCTFail("the producer's batch was rejected") }
-		XCTAssertEqual(accepted.views.count, 9)
-		XCTAssertEqual(Set(accepted.views.compactMap(\.selection)).count, 9)
+		XCTAssertEqual(accepted.views.count, 12)
+		XCTAssertEqual(Set(accepted.views.compactMap(\.selection)).count, 12)
 		XCTAssertEqual(Set(accepted.views.compactMap(\.selection?.scope)), [.auxiliary])
 		XCTAssertTrue(accepted.views.allSatisfy(\.available))
 
@@ -1453,7 +1576,7 @@ final class WidgetSessionScopeBatchTests: XCTestCase {
 		XCTAssertTrue(rejected.views.isEmpty)
 	}
 
-	func testGoBatchBecomesNineWhitelistedSummariesThatMatchTheOracle() async throws {
+	func testGoBatchBecomesTwelveWhitelistedSummariesThatMatchTheOracle() async throws {
 		let fixture = try WidgetBatchFixture.load()
 		let reader = ScriptedWidgetScopeReader(views: try XCTUnwrap(fixture.batches["auxiliary"]))
 		let collector = WidgetSessionScopeBatchCollector(reader: reader, now: widgetBatchNow)
@@ -1464,7 +1587,7 @@ final class WidgetSessionScopeBatchTests: XCTestCase {
 		}
 		XCTAssertFalse(set.stale)
 		XCTAssertNil(set.reason)
-		XCTAssertEqual(set.items.count, 9)
+		XCTAssertEqual(set.items.count, 12)
 		for item in set.items {
 			let row = try XCTUnwrap(fixture.oracle["auxiliary"]?["\(item.client)/\(item.period)"])
 			XCTAssertEqual(item.scope, .auxiliary)
@@ -1473,10 +1596,10 @@ final class WidgetSessionScopeBatchTests: XCTestCase {
 			XCTAssertEqual(item.publicationID, "fixture-session-scope-generation-auxiliary")
 			XCTAssertEqual(item.generatedAt, fixture.asOf)
 		}
-		// all × today first fixes the generation; the other eight pin it, and
+		// all × today first fixes the generation; the remaining eleven pin it, and
 		// every read shares one instant.
 		let reads = await reader.reads
-		XCTAssertEqual(reads.count, 9)
+		XCTAssertEqual(reads.count, 12)
 		XCTAssertEqual(reads.first?.selection, DesktopSessionScopeSelectionV1(scope: .auxiliary, client: "all", period: "today"))
 		XCTAssertNil(reads.first?.generationID)
 		XCTAssertEqual(Set(reads.dropFirst().map(\.generationID)), ["fixture-session-scope-generation-auxiliary"])
@@ -1531,9 +1654,9 @@ final class WidgetSessionScopeBatchTests: XCTestCase {
 		let reader = ScriptedWidgetScopeReader(views: views, overrides: [3: .success(unavailable)])
 		let outcome = await WidgetSessionScopeBatchCollector(reader: reader, now: widgetBatchNow).collect(default: views[0].default)
 		guard case let .accepted(set) = outcome else { return XCTFail("\(outcome)") }
-		XCTAssertEqual(set.items.count, 9)
+		XCTAssertEqual(set.items.count, 12)
 		let reads = await reader.reads
-		XCTAssertEqual(reads.count, 4 + 9)
+		XCTAssertEqual(reads.count, 4 + 12)
 		XCTAssertNil(reads[4].generationID, "a retry starts a new batch identity")
 	}
 
@@ -1550,7 +1673,7 @@ final class WidgetSessionScopeBatchTests: XCTestCase {
 		guard case let .accepted(set) = outcome else { return XCTFail("\(outcome)") }
 		XCTAssertEqual(Set(set.items.map(\.scope)), [.all], "the retry used the newly confirmed default")
 		let reads = await reader.reads
-		XCTAssertEqual(reads.count, 3 + 9)
+		XCTAssertEqual(reads.count, 3 + 12)
 		XCTAssertEqual(Set(reads.dropFirst(3).map(\.selection.scope)), [.all])
 		for item in set.items {
 			XCTAssertEqual(item.count, fixture.oracle["all"]?["\(item.client)/\(item.period)"]?.count)

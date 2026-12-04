@@ -36,10 +36,14 @@ const (
 )
 
 type SampleError struct {
-	Code SampleErrorCode
+	Code    SampleErrorCode
+	message string
 }
 
 func (e *SampleError) Error() string {
+	if e.message != "" {
+		return e.message
+	}
 	switch e.Code {
 	case SampleConflict:
 		return "Another measurement is active"
@@ -71,7 +75,11 @@ type SampleResult struct {
 	Valuation  *ValuationResult  `json:"quota_valuation,omitempty"`
 
 	completion *SampleCompletion
+	cleared    bool
 }
+
+// Cleared reports whether a cancel removed the selected session's active slot.
+func (r SampleResult) Cleared() bool { return r.cleared }
 
 // SampleGate supplies the current quota gate facts for the selected client.
 // RouteChanged requires positive evidence that the sampled official route has
@@ -88,21 +96,32 @@ type SampleGate struct {
 	AuthenticationFailed bool
 }
 
-// Sampler runs explicit probes under the same state-root lock as quota refresh.
+// SampleUsageReader is the read-only part shared by snapshot transactions and
+// the connection holding the quota publication write transaction.
+type SampleUsageReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+type SampleUsagePending func(context.Context, SampleUsageReader, string, string, time.Time) (bool, error)
+
+// Sampler runs explicit probes or registers Antigravity endpoints under the
+// same state-root lock as quota refresh.
 // Gate rechecks routing inside the transaction, including changes since the
 // nonzero probe start on publication. UsagePending reads outstanding usage in
 // the same transaction.
 type Sampler struct {
-	Scheduler    Scheduler
-	StateRoot    string
-	LockTimeout  time.Duration
-	Gate         func(context.Context, *sql.Tx, Client, time.Time) (SampleGate, error)
-	UsagePending func(context.Context, *sql.Tx, Client, string, time.Time) (bool, error)
+	Scheduler       Scheduler
+	StateRoot       string
+	AntigravityRoot *RefreshCore
+	LockTimeout     time.Duration
+	Gate            func(context.Context, *sql.Tx, Client, time.Time) (SampleGate, error)
+	UsagePending    SampleUsagePending
 }
 
 func (s Sampler) Run(ctx context.Context, action SampleAction, client Client, sessionID string) (result SampleResult, err error) {
 	if (action != SampleStart && action != SampleFinish && action != SampleCancel) ||
-		(client != ClientCodex && client != ClientClaude) || sessionID == "" {
+		(client != ClientCodex && client != ClientClaude && client != ClientAntigravity) || sessionID == "" {
 		return result, errors.New("invalid quota sample selection")
 	}
 	writer := s.Scheduler.Store
@@ -123,6 +142,9 @@ func (s Sampler) Run(ctx context.Context, action SampleAction, client Client, se
 	}
 
 	result = SampleResult{Action: action, Status: MeasurementMissing}
+	if client == ClientAntigravity {
+		return s.runAntigravitySample(ctx, lock, result, sessionID)
+	}
 	active, beforeUsage, done, err := s.prepare(ctx, action, client, sessionID, &result)
 	if err != nil || done {
 		return result, err
@@ -189,6 +211,7 @@ func (s Sampler) prepare(ctx context.Context, action SampleAction, client Client
 			if err := deleteActiveSample(ctx, tx, client, active); err != nil {
 				return nil, sampleUsageState{}, false, err
 			}
+			result.cleared = true
 			return nil, sampleUsageState{}, true, tx.Commit()
 		}
 		return nil, sampleUsageState{}, true, nil
@@ -238,7 +261,7 @@ func (s Sampler) prepare(ctx context.Context, action SampleAction, client Client
 	return active, usageState, false, nil
 }
 
-func selectedSession(ctx context.Context, tx *sql.Tx, client Client, sessionID string) (time.Time, error) {
+func selectedSession(ctx context.Context, tx SampleUsageReader, client Client, sessionID string) (time.Time, error) {
 	var last string
 	err := tx.QueryRowContext(ctx, `SELECT last_at FROM usage_sessions WHERE client=? AND session_id=?`, client, sessionID).Scan(&last)
 	switch {
@@ -329,11 +352,11 @@ func (s Sampler) checkGate(ctx context.Context, tx *sql.Tx, client Client, repla
 	return nil
 }
 
-func (s Sampler) checkPending(ctx context.Context, tx *sql.Tx, client Client, sessionID string, lastCallAt time.Time) error {
+func (s Sampler) checkPending(ctx context.Context, tx SampleUsageReader, client Client, sessionID string, lastCallAt time.Time) error {
 	if s.UsagePending == nil {
 		return nil
 	}
-	pending, err := s.UsagePending(ctx, tx, client, sessionID, lastCallAt)
+	pending, err := s.UsagePending(ctx, tx, string(client), sessionID, lastCallAt)
 	if err != nil {
 		return err
 	}

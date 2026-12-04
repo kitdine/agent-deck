@@ -733,6 +733,7 @@ actor StubSwitchTransport: ProviderSwitching {
 actor StubQuotaSettingsTransport: QuotaSettingsTransport {
 	private var settings: DesktopQuotaSettingsValuesV1
 	private var statuslineOutcome: DesktopUsageHookOutcomeV1
+	private let statuslineClient: String?
 	private(set) var applyCalls = [DesktopQuotaSettingsDesiredV1]()
 	private(set) var statuslineCalls = [Bool]()
 
@@ -742,10 +743,12 @@ actor StubQuotaSettingsTransport: QuotaSettingsTransport {
 
 	init(
 		settings: DesktopQuotaSettingsValuesV1 = StubQuotaSettingsTransport.defaultSettings,
-		statuslineOutcome: DesktopUsageHookOutcomeV1 = .configured
+		statuslineOutcome: DesktopUsageHookOutcomeV1 = .configured,
+		statuslineClient: String? = nil
 	) {
 		self.settings = settings
 		self.statuslineOutcome = statuslineOutcome
+		self.statuslineClient = statuslineClient
 	}
 
 	func loadQuotaSettings() async -> DesktopQuotaTransportOutcome<DesktopQuotaSettingsResultV1> {
@@ -776,7 +779,8 @@ actor StubQuotaSettingsTransport: QuotaSettingsTransport {
 			reading: settings.reading, clients: settings.clients, interval: settings.interval, alerts: settings.alerts,
 			thresholds: settings.thresholds, resetNotice: settings.resetNotice, statusline: consent
 		)
-		return .decoded(DesktopQuotaStatusLineResultV1(consent: consent, result: DesktopUsageHookResultV1(outcome: statuslineOutcome)))
+		return .decoded(DesktopQuotaStatusLineResultV1(consent: consent,
+			result: DesktopUsageHookResultV1(outcome: statuslineOutcome, client: statuslineClient)))
 	}
 }
 
@@ -796,18 +800,22 @@ struct AlwaysUndecodableQuotaSettingsTransport: QuotaSettingsTransport {
 	func setQuotaStatusLine(enabled _: Bool) async -> DesktopQuotaTransportOutcome<DesktopQuotaStatusLineResultV1> { .undecodable }
 }
 
+/// A usable screen height every Settings page fits under, for a test that
+/// expects a page to show whole whatever display it runs on. The hosted
+/// macos-26 runner's is 674 pt (a 534 pt scroll limit), under which the Quota
+/// page scrolls.
+let settingsTallScreenHeight: CGFloat = 1_000
+
 @MainActor
 func makeQuotaSettingsController(
 	preferences: DesktopPreferences? = nil,
 	transport: any QuotaSettingsTransport = StubQuotaSettingsTransport(),
-	claudeSettingsURL: URL = URL(fileURLWithPath: "/nonexistent/agentdeck-test/.claude/settings.json"),
 	notifications: any NotificationPermissionChecking = StubNotificationPermission(granted: true),
 	refreshQuotaSnapshot: (() async -> Void)? = nil
 ) -> QuotaSettingsController {
 	QuotaSettingsController(
 		preferences: preferences ?? DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar()),
 		transport: transport,
-		claudeSettingsURL: claudeSettingsURL,
 		notifications: notifications,
 		refreshQuotaSnapshot: refreshQuotaSnapshot
 	)
@@ -908,6 +916,7 @@ func makeModel(
 	preferences: DesktopPreferences? = nil,
 	transport: any ProviderSwitching = StubSwitchTransport(),
 	snapshotStore: AppGroupSnapshotStore? = nil,
+	quotaRefresher: (any DesktopQuotaRefreshing)? = nil,
 	sessionScopeReader: (any DesktopSessionScopeReading)? = nil,
 	// One minute after the fixtures' `generated_at`. A clock further out makes
 	// every derived state additionally `aged`, which silently changes the empty
@@ -915,7 +924,7 @@ func makeModel(
 	// that rule.
 	now: @escaping () -> Date = { Date(timeIntervalSince1970: 1_786_615_260) }
 ) async -> MenuBarViewModel {
-	let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: snapshotStore)
+	let coordinator = DesktopRefreshCoordinator(host: host, quotaRefresher: quotaRefresher, snapshotStore: snapshotStore)
 	let controller = SwitchController(transport: transport, refreshCoordinator: coordinator)
 	let resolvedPreferences = preferences ?? DesktopPreferences(
 		defaults: isolatedDefaults(),

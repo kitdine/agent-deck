@@ -47,7 +47,7 @@ INSERT INTO usage_run_bindings(event_key,run_id) VALUES ('exact',1)`); err != ni
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !report.Available || len(report.Scopes) != 3 || len(report.ClientSubtotals.Items) != 6 {
+	if !report.Available || len(report.Scopes) != 4 || len(report.ClientSubtotals.Items) != 9 {
 		t.Fatalf("presentation shape = %#v", report)
 	}
 	all := report.Scopes[0]
@@ -251,8 +251,8 @@ INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,inp
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(report.Scopes) != 3 {
-		t.Fatalf("scopes = %d, want the three contract records", len(report.Scopes))
+	if len(report.Scopes) != 4 {
+		t.Fatalf("scopes = %d, want the four contract records", len(report.Scopes))
 	}
 
 	claude := report.Scopes[2]

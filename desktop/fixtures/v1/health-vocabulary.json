@@ -30,9 +30,13 @@
     "usage_sources"
   ],
   "reasons": [
+    "antigravity",
     "claude",
+    "claude,antigravity",
     "claude,codex",
+    "claude,codex,antigravity",
     "codex",
+    "codex,antigravity",
     "codex_memories_usage_not_counted",
     "executable_unresolved",
     "extension_discovery_failed",

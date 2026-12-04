@@ -178,7 +178,7 @@ func TestDesktopBootstrapUsesSeparateVersionedStream(t *testing.T) {
 	if !reflect.DeepEqual(order, []string{"terminal", "session_scope_batch"}) {
 		t.Fatalf("stream tail = %v", order)
 	}
-	if lastPublication == "" || batch.PublicationID != lastPublication || !batch.Default.Confirmed || batch.Default.Value == nil || *batch.Default.Value != "work" || len(batch.Views) != 9 {
+	if lastPublication == "" || batch.PublicationID != lastPublication || !batch.Default.Confirmed || batch.Default.Value == nil || *batch.Default.Value != "work" || len(batch.Views) != 12 {
 		t.Fatalf("session-scope batch = %+v, last publication %q", batch, lastPublication)
 	}
 	asOf, err := time.Parse(time.RFC3339, batch.AsOf)

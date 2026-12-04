@@ -188,6 +188,7 @@ func TestPublicationWaitPreservesSourceAndCancellation(t *testing.T) {
 			}
 			defer external.Close()
 			var externalTx *sql.Tx
+			var canceledAt time.Time
 			done := make(chan error, 1)
 			d := &publicationDriver{match: "SELECT DISTINCT client,session_id FROM usage_events WHERE source_path=?", afterRead: func() {}}
 			d.beforeWrite = func() {
@@ -200,6 +201,7 @@ func TestPublicationWaitPreservesSourceAndCancellation(t *testing.T) {
 				}
 				time.AfterFunc(100*time.Millisecond, func() {
 					if mode == "cancel" {
+						canceledAt = time.Now()
 						cancel()
 						done <- nil
 						return
@@ -224,9 +226,8 @@ func TestPublicationWaitPreservesSourceAndCancellation(t *testing.T) {
 			}
 			defer db.Close()
 			db.SetMaxOpenConns(1)
-			started := time.Now()
 			_, scanErr := New(&store.Store{DB: db}, home).Scan(ctx)
-			elapsed := time.Since(started)
+			returnedAt := time.Now()
 			if externalTx != nil {
 				_ = externalTx.Rollback()
 			}
@@ -238,8 +239,9 @@ func TestPublicationWaitPreservesSourceAndCancellation(t *testing.T) {
 				if !errors.Is(scanErr, context.Canceled) {
 					t.Errorf("scan error=%v want canceled", scanErr)
 				}
-				if elapsed > time.Second {
-					t.Errorf("cancellation took %v", elapsed)
+				// The receive from done synchronizes with the cancellation timestamp.
+				if elapsed := returnedAt.Sub(canceledAt); elapsed < 0 || elapsed > time.Second {
+					t.Errorf("scan returned %v after cancellation, want 0 to 1s", elapsed)
 				}
 			case "wait":
 				if scanErr != nil {

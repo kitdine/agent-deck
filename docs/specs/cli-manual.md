@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-07-16
-updated: 2026-11-16
+updated: 2026-12-04
 ---
 
 # AgentDeck CLI 目标命令手册
@@ -132,6 +132,14 @@ Provider definition 是命名 credential 的逻辑分组。每个 credential 独
 definition 的 JSON 只包含 aggregate `clients` 和 `credential_count`，不重复 endpoint、
 multiplier、reference 或 credential 明细；`provider status` 只通过复数 `credentials`
 返回 credential 明细，不再保留单数 `credential` 投影。
+
+Provider、Credential、`run`、`shell` 与 attribution Hook 的客户端域只有 Codex 和
+Claude。`provider add|update`、`credential add|update` 的 `--clients` 任一成员、
+`provider use`、`credential list` 的 `--client`、`run antigravity --`、
+`shell env antigravity` 以及 `usage hook` 的 `antigravity` 都返回各入口现有的
+`invalid_argument` 文案并退出 `2`，拒绝发生在配置、凭据或进程副作用之前。
+`provider status [name]` 保持两端矩阵。AgentDeck 不为 Antigravity 创建 provider
+选择、运行绑定或推断的 provider 行，菜单栏 Provider 页脚与切换也只覆盖两端。
 
 | 命令 | 含义与典型用例 | 参数与 Flags | 必填规则 | 示例 |
 | --- | --- | --- | --- | --- |
@@ -510,13 +518,39 @@ Detail，并立即把高度归还给列表；
 
 | 命令 | 含义与典型用例 | 参数与 Flags | 必填规则 | 示例 |
 | --- | --- | --- | --- | --- |
-| `usage scan` | 增量扫描本地 Codex/Claude usage sources | 无 | 无 | `agentdeck usage scan` |
+| `usage scan` | 增量扫描本地 Codex/Claude/Antigravity usage sources | 无 | 无 | `agentdeck usage scan` |
 | `usage summary [daily\|weekly\|monthly]` | 默认扫描后汇总全部历史，或按本机时区快捷查看今天、本周（周一开始）、本月 | 可选周期位置参数、`--no-scan` | 否；`--no-scan` 直接使用已存聚合 | `agentdeck usage summary weekly --no-scan` |
 | `usage stats` | 默认扫描后输出 KPI、趋势、封顶模型列表、cache hit、client/provider 占比、均值、峰值、计价覆盖和 activity，并在非交互 text 中加入 Work Kind、Workflow、Tooling；`--interactive` 显式打开不含 work signals 的只读 TTY viewer；`--activity` 的 `MODEL ACTIVITY` range 在 text 中使用本机时区并在值后标出 | `--period`、`--from/--to`、`--group-by`、`--metric`、`--client`、`--model`、`--provider`、`--activity`、`--no-scan`、`--top`、`--interactive` | 默认 `7d/auto/tokens`；日期必须成对；`--provider` 接受精确 runtime provider 名称且不做枚举校验；`--activity` 必须与 `--model` 同用；`--no-scan` 直接使用已存聚合；`--top` 必须为非负整数，不传使用各区块默认封顶，`0` 还原未封顶完整文本列表，正整数 N 统一覆盖该次输出的封顶值；`--interactive` 仅允许 text、TTY stdin/stdout、非 dumb TERM 且至少 48x10 | `agentdeck usage stats --provider official --no-scan` |
 | `usage signals` | 默认同步扫描后读取持久化 Work Signals 派生，按同一 scope 展示 Activity、Workflow、Tooling；扫描失败时返回上次已提交数据并标记 `partial: true` / `scan_incomplete` | 复用 `--period`、`--client`、`--format`、`--no-color`；新增可重复 `--kind`，以及 `--sub`、`--activity`；没有 `--top` 或 `--no-scan` | 每次报告前都尝试扫描，没有 stored-only 模式；`--kind` 选择模块；`--activity` 接受 category 或 subcategory、隐含 `--sub`、让三组模块使用同一批 turns，并在过滤 scope 内重算 share 而不改变绝对 cost/event | `agentdeck usage signals --period 7d --client codex --kind activity --sub` |
 | `usage sessions` | 按 session 分列展示各类 token、成本和计价状态；使用共享响应式列原语，窄终端将次要 token 放到 continuation 行；`FIRST`/`LAST` 在 text 中使用本机时区并在列名标出 | 无 | 无 | `agentdeck usage sessions` |
 | `usage diagnose` | 展示 source、event、session、run、价格覆盖和 attribution 诊断 | 无 | 无 | `agentdeck usage diagnose` |
 | `usage rebuild` | 逐 source 原子重建 usage metadata；缺失源保留已入库用量，失败源保留旧数据并返回 partial warning，缺失源的归位留给下一次扫描 | 无 | 无 | `agentdeck usage rebuild` |
+
+`usage stats|signals --client` 接受 `codex`、`claude`、`antigravity`。Antigravity
+只读物理 home 下 `.gemini/antigravity-cli`（CLI）、`.gemini/antigravity`（App 2.0）、
+`.gemini/antigravity-ide`（IDE）三个原生根，逐级拒绝链接、越界、错误类型以及由
+`GEMINI_HOME`、`ANTIGRAVITY_*`、`AGY_*` 改道的根。每个根以只读快照显式列读取
+`conversation_summaries.db`，主库与现存 `-wal`/`-shm` 同样准入，不创建侧车也不
+checkpoint，活跃库缺可信侧车时记为暂不可读。调用来自
+`<app-data-dir>/brain/<id>/.system_generated/logs/transcript.jsonl`，主日志不可用且
+形状可识别时才读同目录 `transcript_full.jsonl`。二进制 `conversations/<uuid>.db`、独立
+Gemini CLI 的顶层设置与凭据、T3 ACP 根都不是来源。
+
+每个有效 `PLANNER_RESPONSE` 按 `conversation_id` 与 `step_index` 计一次，跨根副本、
+主备交接与重放不重复；`CHECKPOINT` 的汇总不进入用量。普通输入为 `input_tokens`、
+缓存读取为 `cache_read_tokens`、输出为 `output_tokens`、缓存写入为 0，逻辑输入与
+上下文档位取普通输入加缓存读取，各组件只计价一次。工具按 `read`、`edit`、`bash`、
+`mcp`、`other`（含 planning 与 delegation 证据）派生工作信号，原始参数、命令、路径和
+结果不保存。来源经 `agy conversations clean|compact` 或手工删除后，只有全部获准位置都
+确认消失才移出会话索引，已确认的历史用量与计价证据保留。
+
+计价先查完整 slug 与现行显式别名，未命中时只去掉一次末尾推理档位
+`-low|-medium|-high|-xhigh|-max` 再查；档位不当作 speed tier，内部 ID 只按完整 ID
+或有证据的别名定价。账单通道只取绑定该调用或可证明覆盖它的原生证据：个人订阅为
+`personal_subscription` 并显示 API 等价金额，已证 `modelProvider == "gemini"` 为
+`api_key`，其余为 `unknown` 但仍可显示 API 等价金额。当前设置、mtime 与 AgentDeck
+Provider 选择不是历史证据。ChatGPT 订阅政策只用于 Codex 调用，无可信费率的模型保留
+用量并列入 `unpriced_models`。
 
 #### 用量成本
 
@@ -546,7 +580,9 @@ JSON 的 `pricing.cost` 以十进制字符串返回金额，`status` 为 `comple
 #### Usage Hook 生命周期
 
 `agentdeck usage hook setup|status|remove [--client codex|claude|all]` 采用与
-`agentdeck shell setup|status|remove` 相同的生命周期语义：`setup` 只合并
+`agentdeck shell setup|status|remove` 相同的生命周期语义（`--client all` 只展开
+Codex 与 Claude，不写 Antigravity 的 `hooks.json`，`antigravity` 返回
+`usage hook client must be codex, claude, or all` 并退出 `2`）：`setup` 只合并
 AgentDeck-owned command-hook entries、幂等；`status` 报告 `absent`、`configured`、
 `modified` 或 `invalid`；`remove` 只移除可验证为 AgentDeck-owned 的 entries，绝不覆盖
 已编辑或不可验证的受管区域，也不会因安装软件包而自动执行。实现不同之处是 Hook 合并
@@ -820,17 +856,23 @@ Session interactive 内容在最多 120 个 visible cells 的左对齐画布内�
 | --- | --- | --- | --- | --- |
 | `session --interactive` | 以只读 TTY browser 浏览已索引 sessions，并进入分区详情；不会隐式执行 scan | `--interactive`；`--session-scope`（初始范围） | 不接受位置参数；要求 text 输出以及 TTY stdin/stdout | `agentdeck session --interactive` |
 | `session scan` | 增量建立可清除的 session 搜索索引；启用时在 stderr 报告聚合进度 | 无 | 无 | `agentdeck session scan` |
-| `session list` | 列出索引中的 sessions | `--client codex\|claude`；`--session-scope work\|auxiliary\|all`；`--page`、`--limit`、`--all` | 无 | `agentdeck session list --client codex --page 2` |
+| `session list` | 列出索引中的 sessions | `--client codex\|claude\|antigravity`；`--session-scope work\|auxiliary\|all`；`--page`、`--limit`、`--all` | 无 | `agentdeck session list --client codex --page 2` |
 | `session search <query>` | 搜索 approved visible session text | `query`：搜索文本；`--client`：可选过滤；`--session-scope`；`--page`、`--limit`、`--all` | `query` 必填 | `agentdeck session search "provider timeout" --client codex --page 2` |
-| `session show <session-id>` | 分区显示一个 session；可按需读取安全 activity/tool 元数据或 normalized invocation usage | `--client codex\|claude`、`--activity`、`--tokens`、`--interactive`、`--page`、`--limit`、`--all` | `session-id` 必填；跨 client 冲突时 `--client` 条件必填 | `agentdeck session show 019abc --client codex --tokens --page 2` |
+| `session show <session-id>` | 分区显示一个 session；可按需读取安全 activity/tool 元数据或 normalized invocation usage | `--client codex\|claude\|antigravity`、`--activity`、`--tokens`、`--interactive`、`--page`、`--limit`、`--all` | `session-id` 必填；跨 client 冲突时 `--client` 条件必填 | `agentdeck session show 019abc --client codex --tokens --page 2` |
 | `session exclude` | 持久化索引排除规则 | `--kind project\|path\|session\|client`；`--value <value>` | 两个 flags 均必填 | `agentdeck session exclude --kind client --value claude` |
 | `session rebuild` | 重建 purgeable index，不删除源日志；不可读源保留已有文档，其余源照常重建并返回 partial warning | 无 | 无 | `agentdeck session rebuild` |
 | `session purge-index` | 删除 sessions.sqlite3，不删除源日志或 core DB | 无 | 无 | `agentdeck session purge-index` |
 
+Antigravity 会话以 `(antigravity, conversation_id)` 为键，只把 `USER_INPUT` 与
+`PLANNER_RESPONSE` 的用户可见文本写入 `sessions.sqlite3` 的 FTS5；`thinking`、系统与
+临时消息、工具参数、结果和命令都不进入索引，会话正文不进入核心库。项目取摘要中的本机
+`file://` `workspace_uris` 与 `project_id`，标题和预览经确认用户可见后才显示。
+`session exclude --kind client --value antigravity` 只改变索引，不删除原生文件或历史用量。
+
 `session purge-index` 仅清除 session watch checkpoint，不影响 usage/extension checkpoint；
-下次 session watch 会 bootstrap 重建索引。`session show` 在同一 ID 同时存在于 Codex 和
-Claude 时返回歧义错误并要求 `--client`。Session 与 credential 的 `--client` 都只接受
-`codex|claude`。
+下次 session watch 会 bootstrap 重建索引。Codex、Claude、Antigravity 任意两端有同一 ID
+时，`session show` 返回歧义错误并要求 `--client`。Session 的 `--client` 接受
+`codex|claude|antigravity`。Credential 的 `--client` 只接受 `codex|claude`。
 `session list` 与 `session show` 的 text 输出含 PROJECT 与 TITLE，JSON 增加
 `project_label` 与可选 `title`。worktree 与仓库子目录归入主仓库；没有目录的 session
 先继承其它来源、turn context 或父线程的目录，仍没有时归入 `Codex chats` 或
@@ -948,7 +990,12 @@ publication_pending；保存成功但视图尚未发布时显示 `Views: pending
 `claude-mem-observer-path-v1`（工作目录在 claude-mem 的 `observer-sessions` 下）、
 `claude-local-command-v2`（SDK 在 `/` 启动的 Claude 会话只有本地命令，没有提问和模型调用；手动执行的命令仍是工作）、
 `codex-guardian-review-v1`（Codex 自动评审）、`claude-mem-sdk-map-v1`（可选映射）与
-`codex-otel-tui-background-v1`。claude-mem 未配置、不可读或版本不符都是中性状态。内建 Codex 来源只读 AgentDeck 自身的 OTel 会话标记，不可 set/disable
+`codex-otel-tui-background-v1`，以及 `antigravity-brain-update-v1`（摘要明确标为
+`BRAIN_UPDATE`、根会话即本行且无父会话的 Antigravity 维护会话，须与本轮获准日志一同
+发布；缺日志、摘要损坏、副本不一致或日志含用户输入时保持工作）。`session classify
+--client antigravity` 与 `--session-scope` 同样适用：可读根会话默认 work，子会话只有能
+关联父步骤的 `invoke_subagent` 自动辅助用途或同代维护/后台证据时才归 auxiliary，仅有
+父子关系或缺标题、代理名时仍按未确认子任务保持 work。claude-mem 未配置、不可读或版本不符都是中性状态。内建 Codex 来源只读 AgentDeck 自身的 OTel 会话标记，不可 set/disable
 （调用为参数错误）；要把这类会话计入工作，用单会话 `--set work`。
 
 `origin-source status` 的 JSON command 为 `session.origin_source.status`，`data.sources` 固定两项、
@@ -981,14 +1028,14 @@ source_default、availability、unknown_count、read_vector、publication_id）�
 不显示伪造的空列表。
 
 桌面内部只读接口 `agentdeck --format json desktop session-scope --scope work|auxiliary|all`
-返回显式范围的视图，`--client all|codex|claude` 默认 all，`--period today|7d|30d` 默认 today。
-`--batch` 返回受支持 client/period 组合的整批视图，不能与显式 `--client` 或 `--period` 同用。
+返回显式范围的视图，`--client all|codex|claude|antigravity` 默认 all，`--period today|7d|30d` 默认 today。
+`--batch` 返回受支持 client/period 组合（4 × 3 共 12 项同代视图）的整批视图，不能与显式 `--client` 或 `--period` 同用。
 `--generation-id` 限定已提交代次，`--as-of` 接受 RFC 3339 时间，`--recent-limit` 为 1–20。
 宿主优先复用 bootstrap 携带的批次，
 必要时才调用批量回退；Widget 只读取 App Group 快照。缺少 `session_scope_summary` 时只将
 Widget 的会话行标为不可用，不把未知数显示为 0，也不影响全量费用显示。
 
-可移植备份只保留默认范围与用户覆盖，不含自动分类、适配器运行摘要、回执或本机数据根；
+可移植备份只保留默认范围与用户覆盖（`codex`、`claude`、`antigravity` 三端），不含自动分类、适配器运行摘要、回执或本机数据根；
 恢复后覆盖为 unmatched，待当前来源身份精确重新绑定后才生效。`session purge-index`
 不删除 core 中的默认与覆盖。
 
@@ -1041,7 +1088,7 @@ Text/JSON 的 progress 使用英文 stderr，最多每秒五次：等待当前�
 JSON 消费者须容忍未知的来源值、窗口键与原因值。
 
 要测量某个用量会话对应的额度变化，
-使用 `quota sample start|finish|cancel --client <codex|claude> --session <id>`。
+使用 `quota sample start|finish|cancel --client <codex|claude> --session <id>`（Antigravity 见下文）。
 Claude 的 start 与 finish 执行 `/usage`，成功后重读本地文件：有效缓存前进且有可用窗口时取
 结构化端点及其观测时间，否则取文字。普通缓存写入要求与订阅基线同号，文字端点还要求探测前后
 均确认同号；前后两次都读不到本地账号对象时，文字端点沿用旧写入规则。不满足时只保存端点。两端摘要不同判为换号，
@@ -1057,11 +1104,122 @@ Claude 的 start 与 finish 执行 `/usage`，成功后重读本地文件：有�
 `measurement_missing`，消息说明账号已变化。其他拒绝原因通过统一错误 envelope
 返回。
 
-`agentdeck session show <id> --client <codex|claude> --tokens` 读取已存测量，
+`agentdeck session show <id> --client <codex|claude|antigravity> --tokens` 读取已存测量，
 在全会话成本下显示额度窗口的观测变化和条件估值。交互 Tokens 页使用同一
 结果，`--page` 只改变逐笔调用列表。测量片段会标记其范围，窗口缺少可比端点、
 适用价格或独占使用证据时显示可用读数及原因。JSON 位于
 `data.usage.quota_valuation`，其中 `observed_delta_pp` 以百分点计。
+
+### Antigravity 额度
+
+Antigravity 额度需开启读取并选中 `antigravity`；默认读取关闭、默认选端为 Codex 与
+Claude、间隔 5 分钟，`quota.interval` 只接受 5、15、30 分钟。日常只读已存投影、获准的
+静态配置和用户授权的 StatusLine 捕获，与 AgentDeck Provider 选择无关。
+
+- **原生路线门禁。** 依次读取 CLI 根 `settings.json` 与经版本验证的
+  `cache/onboarding.json` 非凭据字段：`modelProvider == "gemini"` 为
+  `non_subscription`；`gcp.project`/`gcp.location` 非空或已证企业/ADC 路由为
+  `route_conflict`；未知非空 `modelProvider` 或不可判定配置为 `route_unknown`，暂时隐藏
+  读数并暂停主动读取、捕获与测量，但不删除前代个人记录；缺省或空 `modelProvider` 且无
+  冲突为默认个人 OAuth 路线，无观测时为 `never_probed`。只有官方查询快速返回的
+  `Authentication required.` 或经版本验证的 StatusLine 退出信号才确认 `signed_out`。
+  首次阻断为 `applicable: false`、`failure` 与 `quota_context` 均为 null，文本
+  `Antigravity: not applicable, <reason>`；前代额度因换号、退出、非个人路线或密钥重置失效时
+  为 `applicable: true`、`quota_context {invalidated_at, reason}` 且无窗口。
+- **StatusLine 捕获。** `agentdeck desktop quota-statusline enable|disable --client
+  antigravity --format json` 管理独立的同意 `quota.statusline.antigravity`（默认关闭）、
+  私有恢复记录、指纹与所有权，省略 `--client` 仍为 Claude。启用只把
+  `~/.gemini/antigravity-cli/settings.json` 的 `statusLine` 换成
+  `{"type":"command","command":"<AgentDeck> quota capture --client antigravity","enabled":true,"stack_with_default":true}`，
+  保留原值（或缺键）、默认栏与链式命令；预览、写入、补偿和读回持有
+  `quota-refresh.lock`。停用按所有权与指纹恢复，结果为 `write_refused`、
+  `disable_write_refused`、`config_changed`、`owner_mismatch` 或 `restore_incomplete`
+  等安全原因。`desktop quota-settings` 增加按端的 `statusline_clients` 与
+  `statusline_restores`，旧字段继续表示 Claude。隐藏的 `quota capture --client
+  antigravity` 先逐字节转发原命令 stdin/stdout，再在 200ms 内只打开已有核心库写入，
+  任何失败都放弃本次捕获并退出 0。
+- **窗口与身份。** 只读 `quota.<bucket>` 的 `remaining_fraction`、`remaining_amount`、
+  `reset_time`、`reset_in_seconds`、`disabled`，以及顶层 `plan_tier`、`banked_resets`、
+  `email`；`context_window.*` 永不用于额度。有限且在 `[0,1]` 的 `remaining_fraction`
+  换算为 `used_percent`，其余为 null；`remaining_amount` 只作无单位原始整数出现在 JSON；
+  `disabled` 桶写入同代墓碑并排除出投影、归属、采样与提醒。套餐与重置次数未经版本样本
+  验证时为 `not_reported`。邮箱只在 Go 内用独立 `quota-identity-antigravity.key` 派生
+  HMAC，原值不落盘；`attribution_confirmed` 要求当前身份新鲜、至少一窗且全部窗口（含因
+  篇幅省略者）同号。确认换号、退出、非个人路线或密钥变化在同一事务推进代次并清除窗口、
+  套餐、Credits、提醒、身份关联与测量。
+- **版本与形状准入。** 主动查询只执行 `exec.LookPath("agy")` 得到的官方 `agy`，仅
+  `exec.ErrNotFound` 时检查经链接、所有权、写位、sticky 与 Darwin ACL 校验的
+  `~/.local/bin/agy`；拒绝 App Bundle 与 ACP 路径。子进程使用白名单环境（去除
+  `GEMINI_HOME`、`ANTIGRAVITY_*`、`AGY_*`、凭据、代理与路由变量），不经 shell，stdin
+  直接 EOF。能力按可信可执行文件身份缓存在状态根的私有文件
+  `quota-capability-antigravity.json`（0600，不进核心库、设置或备份），键为真实路径、
+  dev、inode、大小、mtime、ctime、mode、uid 以及构建已登记版本格式与响应形状的摘要。
+  只有缓存缺失或失效、预算足够，且构建登记了版本格式和该入口可用的形状（任一 usage 形状；
+  人工入口另可为旧版 `/quota` 形状）时，每个周期最多执行一次 `agy --version`。解析为
+  1.5.22 及以上为 `usage`；更早版本只有为该确切版本登记了 `/quota` 形状才是
+  `legacy_quota`，否则为 `unsupported`；查询失败、超时或无法解析为 `unknown` 并按现有
+  退避（从一个间隔起倍增，上限 1 小时）重查。`unknown` 只在退避期内有效，其他结论保持到
+  可执行文件身份或登记集合变化。确切版本登记了对应响应形状才执行额度命令，启动前发现
+  可执行文件被替换则放弃本次查询并作废缓存。
+- **人员显式手动。** 只有人员亲自运行
+  `agentdeck desktop quota-refresh --format json --manual` 或用指针/VoiceOver 激活菜单栏
+  「手动刷新」才可查询。门禁通过时（已签出的个人路线仍可人工查询以确认重新登录），`usage` 能力且有登记形状执行一次 `agy usage --json`，
+  `legacy_quota` 执行一次 `agy -p "/quota" --output-format json`，usage 失败不改用 `/quota`。
+  本次额度查询成功后，须已登记 Credits 形状，且本次结果或当前同代同账号观测证明适用，
+  才可在同一截止时间内再执行一次 `agy -p "/credits" --output-format json`。
+  只发布 `credits_reported` 与
+  `credits_source=antigravity_credits`。缺能力或形状时额度命令执行零次，
+  `gate_reasons.antigravity` 为 `probe_failed`；已执行但响应不符登记形状为
+  `parse_failed`（`failure_detail=shape_invalid`）；任一输出流出现
+  `Authentication required.` 立即回收进程组并提交 `signed_out`。已有查询在途时人工请求为
+  busy。`--manual`、`--local-only`、`--legacy-manual` 两两互斥，冲突为
+  `invalid_argument`、退出 2。
+- **共享周期门禁。** 只有无标志的 `desktop quota-refresh` 评估计划读取，桌面启动、唤醒、
+  来源变化、定时完整刷新与 30 秒检查共用同一到期判断。到期需读取开启并选中、路线门禁通过
+  且当前代未签出、投递守卫已校准、距 `usage_attempted_at` 满一个间隔、不在失败退避期，
+  且没有比一个间隔更新的合格未禁用窗口（StatusLine 或已存 usage）。到期时先记录尝试时间，
+  再最多执行一次版本查询和一个 `agy usage --json`，与 Codex/Claude 共用 50 秒预算和单飞；
+  遇到在途查询时本次跳过。计划读取不执行 `agy -p`、不查 Credits、不落定采样端点，旧版、
+  未知或不受支持的能力不查询。成功发布 `antigravity_quota` 窗口并清除退避；普通失败、
+  超时与 `parse_failed` 保留同代旧窗口及年龄并退避；`signed_out` 后暂停计划读取，直到
+  StatusLine 或人工刷新确认重新登录。人工和计划读取在发布前重新核对读取开关、当前选端、
+  原生路线与账号代次。已被替换代次的迟到结果会被丢弃，保留当前账号的窗口和归属。
+- **旧入口与本地路径。** `--local-only`、隐藏的 `--legacy-manual`（⌘R、Provider 切换及
+  其他非按钮旧手动入口）、`watch` 与 `quota sample` 只在本地重验资格、已存读数与年龄。
+  FSEvents 和会话日志事件处理本地变化，排入的来源变化完整刷新走共享周期门禁。
+  Codex/Claude 在 `--legacy-manual` 下保留原手动策略。
+  `agentdeck quota` 在一个只读事务中读取已存投影与获准静态信息，不写库也不执行 `agy`：
+  未知百分比显示 `—`，未知重置为 `reset time not reported`，文本不显示原始余量，适用时
+  另列 `Credits: reported  (via antigravity_credits)`。含 Antigravity 的刷新按已提交的
+  SQLite 代次校准该端投递守卫；提醒 envelope 带按端 `data.state_root_ids`，旧单值只绑定
+  Claude，Antigravity 缺证明时过滤该端，禁用、未知百分比或无重置时刻的窗口不提醒。
+- **当前生产 profile。** 尚无 `agy --version` 输出格式和 usage、`/quota`、`/credits`
+  响应形状通过操作者门禁 G1，发布构建的登记表为空。因此发布构建不执行任何 `agy` 命令：
+  计划读取到期只记录尝试、不启动进程，人员显式手动返回 `probe_failed` 且命令零次，Credits
+  从不查询，Antigravity 数字只来自已授权的 StatusLine 捕获。合成夹具不登记为原生证据，只有
+  登记经 G1 核实的版本格式与形状才会放开准入。
+- **测量。** `quota sample start|finish|cancel --client antigravity --session <id>` 从不执行
+  命令，也不消费登记前的读数。`quota_antigravity_samples` 保留一条活跃记录
+  （`pending_start`、`active`、`pending_finish`）和一条最近完成记录。无活跃记录的 `start`
+  保存 `pending_start` 并退出 0（`Waiting for a start reading`）；已结算的 `active` 上
+  `finish` 保存 `pending_finish`（`Waiting for a finish reading`）；重放返回既有状态，
+  同会话无活跃记录时 `finish` 回读最近完成。`finish` 遇到 `pending_start` 或未结算为
+  `unsettled`，他会话活跃为 `measurement_conflict`，无可重放为 `measurement_missing`
+  （确认换号时文案为 `The sampled account changed`），读取关闭或未选为 `probe_disabled`，
+  非个人、未知路线或已签出为 `not_official`，均退出 1。`cancel` 只清除匹配的等待或活跃
+  记录，退出 0 并返回 `data.status=missing`。等待端点只由 `conversation_id` 完全相同、
+  入口时间不早于登记的 StatusLine 捕获，或登记后发起并绑定该端点的人员手动查询落定；计划、
+  后台和只读路径不落定。落定要求原 token、账号代次及至少一个合格窗口。已证账号冲突会
+  拒绝端点。缺可比账号证据时，其他条件合格的端点仍可落定，估值保留 `account_unverified`。
+  终点另要求用量已结算且最后一次调用早于端点起始。估值新增 `pending_start`（`coverage=unknown`、`windows=[]`）与
+  `pending_finish`（仅 `before`，`measurement_in_progress`）；来源标签为
+  `Antigravity status line` 与 `Antigravity /quota`（后者也用于 `agy usage --json`）；异源为
+  `window_unverified` 且 `assumptions: []`，未证池为 `pool_unresolved`。
+- **操作者门禁。** 真实客户端验收分别登记，未通过只阻塞对应能力：G1 官方查询（版本格式与
+  脱敏 usage JSON、无提示与新会话、每次人工动作一次查询加条件 Credits、至少两个间隔内每个
+  到期周期最多一次 usage、关闭或取消选中后停止、快速签出、旧版人工回退与周期降级）；G2 原生
+  StatusLine；G3 WidgetKit；G4 登录隔离。门禁只记录版本、脱敏结构、状态和可复查条件。
+  自动化测试与代理永不运行真实 `agy`，包括 `agy usage` 和 `agy --version`。
 
 ## Desktop
 
@@ -1090,7 +1248,7 @@ envelope 写入 stderr 并退出 `2`。省略 `--format json` 或选择 text/NDJ
 `sessions.work_signals` additively
 包含 `activity`、`workflow`、`tooling` 三个 family；每个 family 都有自己的
 `available` 与按 `period`、`client` keyed 的 bounded `items[]`。producer 固定生成
-`today|7d|30d` x `all|codex|claude` positions；Activity 保持四个 category 的固定顺序，
+`today|7d|30d` x `all|codex|claude|antigravity` 共 12 个 positions；Activity 保持四个 category 的固定顺序，
 Workflow 使用与 `usage signals` 相同的六个 nullable fields，Tooling 最多五个 non-empty
 fixed-kind rows 和 top MCP pair。旧 payload 缺少整个 `work_signals` 时三族均解码为
 unavailable；单族缺少一个 position 不会让同 scope 的其它已捕获族失效，也不提高
@@ -1099,6 +1257,16 @@ unavailable；单族缺少一个 position 不会让同 scope 的其它已捕获�
 稳定的 `*_unavailable` warning。只读数据库 close 失败会加入
 `state_close_failed` 或 `sessions_close_failed`，但不丢弃已解码 section。
 空数组和 map 不返回 `null`。
+
+wire v1 与 App Group schema v1 以增量方式加入 Antigravity：用量、会话、计价、工作信号、
+会话范围与 Widget summary 使用 `all|codex|claude|antigravity`，Provider 投影仍为两端。
+缺 `antigravity` scope 的旧 payload 对该端为不可用而非空，明确的空 scope 才显示为空。
+订阅窗口的 `used_percent` 为数值或 `null`，Codex/Claude 读数仍为数值；每个窗口都有
+`shared`，Antigravity 窗口总带 `remaining_amount`（无单位非负整数或 null）、`pool_key`、
+`precision_pp`，来源为 `antigravity_statusline` 或 `antigravity_quota`。可选
+`selected_clients` 表达已选额度客户端（无选端为 `[]`，未知时省略）；Credits 只以
+`credits_reported`、`credits_source` 出现，不含余额。App Group 额度窗口排除
+`remaining_amount`、池、精度与 Credits。未知来源与原因按字段降级。
 
 快照中的 provider 只含 client、provider 名、selected time 和
 `via_wrapper`；usage 只含本地当天范围、聚合 token/count、nullable cost、
@@ -1115,8 +1283,8 @@ contract tests 与后续 `AgentDeckShared` Swift `Codable` decoder tests 必须�
 **没有更新检查。** 早期版本曾在此规定一个 opt-in 的 GitHub latest stable
 release 检查，v0.5.0 在实现之前将其撤回，且没有任何替代物。桌面应用不发起
 更新请求。Swift 应用不直接发起 HTTP 或读取客户端凭据；开启订阅配额读取后，
-内嵌 CLI 的探测会启动已认证的 Codex/Claude 客户端，客户端可能与厂商服务
-通信。没有任何菜单项、偏好或文案提到应用更新，应用也从不下载、安装、
+内嵌 CLI 的探测会启动已认证的 Codex/Claude 客户端，人员显式手动或到期的计划读取还可
+按 Antigravity 额度规则启动官方 `agy`，客户端可能与厂商服务通信。没有任何菜单项、偏好或文案提到应用更新，应用也从不下载、安装、
 替换、重启或请求提权。
 
 ### OTel 用量采集
@@ -1163,7 +1331,8 @@ provider 切换和配额/提醒设置。
   不受筛选的 rhythm 区块、承载刷新、Widget 发布、schema 与 health 详情的通知条，
   以及 provider 页脚。成功数据时间、完整刷新尝试与 Widget 发布状态相互独立：
   running/失败保留已有数据，Widget 发布失败不会把当前菜单栏数据标为 stale 或 badge。
-  client 与 period 两个筛选器统辖适用的数据面板。三个 work-signal 模块读取所选
+  client（All、Codex、Claude、Antigravity）与 period 两个筛选器统辖适用的数据面板，
+  provider 页脚仍只有两端。三个 work-signal 模块读取所选
   Client x Period item，渲染 captured summary cards 与 Activity、Workflow、Tooling
   details；每族只有在自身 unavailable 时保留 `Not captured yet`，可读但无该族数据的
   scope 使用 empty 或 `—`，不隐藏同 scope 已捕获的 sibling families。
@@ -1174,7 +1343,14 @@ provider 切换和配额/提醒设置。
   开启时，来源文件变化发起一次有限更新；唤醒或重新开启时发起一次有限校对，覆盖没有
   事件报告的变化；更新进行中到达的这些请求合并为恰好一次后续更新。关闭时 App 既不
   监听也不轮询日志文件。手动刷新与 provider switch 始终可用；quota 保持独立的
-  single-flight lane 与调度，不发起数据更新。
+  single-flight lane 与调度，不发起数据更新。额度刷新的启动、唤醒、来源变化、定时完整
+  刷新与 30 秒检查都以无标志的 periodic 调用 helper，共享 Antigravity 计划读取的同一
+  到期判断；⌘R（独立键盘命令，刷新按钮不再绑定快捷键）、provider switch 及其他非按钮
+  旧手动请求使用 `--legacy-manual`，对 Antigravity 只读本地；只有指针或 VoiceOver 激活
+  顶栏「手动刷新」按钮才发送 `--manual`，每次动作一次，请求合并不能升级权限。
+  Antigravity 的 FSEvents 只监听三个原生根的摘要库与侧车、两个获准日志名，以及 CLI 根的
+  `settings.json`、`cache/onboarding.json`。文件事件本身处理本地来源，可排入一次完整刷新，
+  后者按共享周期门禁判断额度是否到期。
 - **退出**：App 退出停止自身 watcher、接收端与 App-owned 工作，在 checkpoint
   暂停历史补齐；已经接受的有限 CLI 工作仍完成其范围。关闭 popover 不等于退出 App。
 - **设置**：常规偏好包括自动更新本地数据（沿用原周期刷新偏好的存储：已存的值，包括
@@ -1183,6 +1359,11 @@ provider 切换和配额/提醒设置。
   而非开关的意图，因此系统拒绝是可见的而不是被默认成功。配额设置另有
   读取开关、读取间隔（后台探测的基础间隔）、状态行授权、提醒开关、阈值和重置通知六项控件；依赖
   读取或系统通知权限的控件会显示不可用状态，不将关闭或失败解释为零配额。
+  额度客户端为三个独立复选框（Codex、Claude 默认选中，至少保留一项）；状态行授权、
+  忙状态、恢复与行内反馈按 Claude、Antigravity 分别跟踪，只消费 helper 返回的
+  `statusline_clients`/`statusline_restores`，App 不直接读取
+  `~/.gemini/antigravity-cli/settings.json`，开关在读回确认后才显示成功。读取间隔说明
+  Antigravity 计划读取需要受支持的 `agy`，否则只读本地。会话来源弹窗使用同一三端列表。
 - **Widget**：沙箱化的 WidgetKit 扩展，提供 magnitude、composition、trust、
   rhythm、quota 五种 kind，每种三种系统尺寸，共十五种配置。它只通过共享的
   8 MiB bounded reader 读取应用写出的脱敏 App Group 投影；missing、container、
@@ -1197,6 +1378,16 @@ provider 切换和配额/提醒设置。
   测试覆盖五种 kind 和三种尺寸。安装态 WidgetKit 注册/容器访问、真实 callback
   timing、代表性 intent 配置，以及十五种配置的真实数据渲染仍是 native acceptance
   缺口；只有在获得明确安装/GUI 授权后实际执行，或用户明确 waiver，才能关闭。
+  四个用量 kind 共用 `WidgetClient`（`all|codex|claude|antigravity`，默认 All，
+  Antigravity 无 provider 行）。额度 kind 保留 `com.kitdine.agentdeck.widget.quota` 和
+  `client`（Codex、Claude、Antigravity，默认 Codex）；Small/Medium 只用该槽，Large 另有
+  `secondClient`（None、Codex、Claude、Antigravity，默认 Claude，旧安装缺该值也按 Claude），
+  去掉 None 与重复后按槽序呈现 1–2 块，两块时使用独立的「已选客户端」标头。每槽各自保留
+  读取关闭、未选（显式 `selected_clients`，旧快照按该端实际记录）、失效、缺数据或未识别配置
+  的状态；Large 用 `+N` 标出裁减的窗口，归属与紧张度用全部窗口计算。新鲜度脚注取本尺寸
+  实际显示窗口中最早的观测。未知百分比显示空轨道与 `—`，不显示 0% 或原始余量。只有 Large 可为读取开启、
+  已选且适用的客户端显示已发布的当前脱敏登录，要求 `identified` 和 `freshness=current`，
+  到 `current_until` 撤下。失效且无窗时，只可显示已准入的新代当前脱敏登录，并标注归属未确认。
 - **本地化**：英文与简体中文同时提供。
 - **状态**：应用不创建 state root、不执行迁移、不修改已提交的 SQLite 内容。
   卸载它不会影响 `~/.agentdeck`。
@@ -1267,7 +1458,7 @@ Extension ID 是稳定资源标识，继续使用位置参数。
 
 | 命令 | 含义与典型用例 | 参数与 Flags | 必填规则 | 示例 |
 | --- | --- | --- | --- | --- |
-| `extension scan` | 扫描 Codex/Claude 原生 plugin、MCP 和 skill；报告 found/added/updated/removed/unchanged 和排序汇总 | 无 | 无 | `agentdeck extension scan` |
+| `extension scan` | 扫描 Codex/Claude/Antigravity 原生 plugin、MCP 和 skill；报告 found/added/updated/removed/unchanged 和排序汇总 | 无 | 无 | `agentdeck extension scan` |
 | `extension list` | 列出发现的 extensions | `--client`、`--kind`：可选过滤 | 无 | `agentdeck extension list --client codex --kind skill` |
 | `extension show <id>` | 显示 extension metadata 和 diagnostics | `id`：extension ID | `id` 必填 | `agentdeck extension show codex:skill:user:sample` |
 | `extension doctor` | 只读分类陈旧库存、重复身份、管理漂移、原生路径不可用、发现失败和指纹同步不完整；输出原因与安全后续步骤 | 无 | 无 | `agentdeck extension doctor` |
@@ -1275,6 +1466,15 @@ Extension ID 是稳定资源标识，继续使用位置参数。
 | `extension release <id>` | 释放管理 metadata，不删除原生 extension | `id` | `id` 必填 | `agentdeck extension release codex:skill:user:sample` |
 | `extension enable <id>` | 请求启用；adapter 无可靠写入契约时返回 `extension_read_only` | `id` | `id` 必填 | `agentdeck extension enable codex:skill:user:sample` |
 | `extension disable <id>` | 请求禁用；adapter 无可靠写入契约时返回 `extension_read_only` | `id` | `id` 必填 | `agentdeck extension disable codex:skill:user:sample` |
+
+Antigravity 扩展 ID 形如 `antigravity:<kind>:<scope>:<native-id>`，类型为
+`plugin|skill|mcp`。用户层只读 `~/.gemini/config/` 下 `plugins/`、`skills/`、
+`mcp_config.json`、`config.json`、`skills.json`、`plugins.json` 中经验证的段，以及
+`~/.gemini/antigravity/mcp_config.json`；项目层依次检查已准入项目根的 `.agents/`、
+`.agent/`、`_agents/`、`_agent/`，按首个匹配层去重并保留冲突诊断。`GEMINI.md`、
+`AGENTS.md`、`.agents/rules/*` 与 `hooks.json` 不是扩展类型。无经验证的原生开关时均为
+`read-only`。`extension list --client antigravity` 过滤，`scan` 与 `doctor` 纳入全部支持端，
+`show` 使用全限定 ID；扫描不启动扩展或 MCP，也不复制内容、密文或命令。
 
 Skill discovery follows valid directory links for ordinary skills, `.system`
 child skills, and a linked `.system` directory. Link target content changes and
@@ -1300,6 +1500,15 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
 安装回执、ownership.lock、安装方式私有清理清单与 helper 副本不属于便携状态，
 不进入备份；恢复数据不会为目标机器或新路径认领安装身份。
 
+便携备份保留三个客户端的 `origin_overrides` 和 `origin_preferences`。恢复时校验客户端、
+会话键、选择值、`revision` 和唯一性约束。额度状态只属于本机。导出私有副本与恢复目标都清空 `quota_windows_v2`、
+`quota_envelopes_v2`、`quota_identities`、`quota_alert_notices_v2`、
+`quota_session_samples`、`quota_antigravity_samples` 及存在的旧额度表，并删除全部
+`quota.statusline*` 设置（含 `quota.statusline.antigravity`），保留读取与选端偏好。身份密钥、
+原始身份或探测数据、StatusLine 管理与回滚记录、指纹、投递守卫与代次、App Group 和
+`quota-capability-antigravity.json` 都不进入归档。恢复不复制 Antigravity 原生会话文件，
+也不写 Antigravity `settings.json`，目标机从自身原生来源和重新授权重建。
+
 ## Doctor、Watch、Run、Version、Help 与 Completion
 
 | 命令 | 含义与典型用例 | 参数与 Flags | 必填规则 | 示例 |
@@ -1317,12 +1526,15 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
 release/support identity，不是运行时领域 instant，因此保持固定 UTC 格式，并在字段名中
 明确标出 UTC。
 
-Doctor quick/full 使用同一 core schema 契约。以当前支持 schema 35 的二进制为例：
-旧 schema 12 报告 `schema_outdated`、`count=12`、`supported_count=35` 和可复制的
-`agentdeck state migrate`；完整受支持 schema 报告 `ok`、`count=35`；声明受支持版本
-却缺少 `usage_tool_calls` 时报告 `schema_incompatible`。未来 schema 99 报告
-`database` check，`code=schema_ahead`、`count=99`、`supported_count=35`，没有
-`recovery_command`；text 提示升级 AgentDeck。这里的数字是数据库 schema，不是产品版本。
+Doctor quick/full 使用同一 Core Schema 契约。当前最大支持版本为 40。只读路径读取
+Schema 39 时为新增的 Antigravity 字段补默认值或空值。39→40 在状态根锁内用单个事务
+迁移，失败回滚。已记录版本 40 时跳过该迁移。超前版本在原库可写打开或创建原库侧车文件之前
+被拒绝。例如 Schema 99 报告 `database` check、`schema_ahead`、`count=99` 和
+`supported_count=40`，缺省 `recovery_command`，文本提示升级 AgentDeck。
+
+v0.7.0 的历史支持版本是 35。当时旧 Schema 12 报告 `schema_outdated`、`count=12`、
+`supported_count=35` 和可复制的 `agentdeck state migrate`。完整 Schema 35 报告 `ok`
+及 `count=35`。声明受支持版本却缺少 `usage_tool_calls` 时报告 `schema_incompatible`。
 
 缺失状态或无法打开 core 库而提前结束时，JSON envelope 设置 `partial: true`，
 `warnings` 包含 `checks_skipped`，text 明示剩余检查未运行。成功输出诊断报告仍退出
@@ -1352,6 +1564,19 @@ formula keg 的可复制恢复命令是 `agentdeck install claim`。JSON 复用�
 绝对路径是否指向当前拥有者。`managed_command_owner_mismatch` 会标明受影响客户端，
 按 recovery_command 重新 setup Hook/statusline。基于 PATH 的命令只标为
 `path_resolved`，因为实际客户端环境的 PATH 无法由 doctor 复现，不是已核验其实际程序。
+
+该检查也覆盖 Antigravity StatusLine 命令（本安装的结构化
+`quota capture --client antigravity` argv）。`reason` 按 `claude,codex,antigravity`
+去重排序。仅 Antigravity 失配时 `next` 为
+`Antigravity status-line command points to another AgentDeck installation and is ignored.`；
+混合失配先输出
+`<Claude / Codex / Claude and Codex> managed commands point to another AgentDeck program and are ignored.`，
+再接 Antigravity 句与
+`For Antigravity, use agentdeck desktop quota-statusline enable --client antigravity --format json.`。
+JSON `recovery_command` 与文本 `recovery:` 只给首个命令：两端 Hook 为
+`agentdeck usage hook setup --client all`，单端 Hook 为对应端，Claude 状态栏为
+`agentdeck desktop quota-statusline enable --format json`，其余为 Antigravity 恢复命令。
+Antigravity 不新增独立检查名，doctor 不探测额度也不接管客户端配置。
 
 未安装程序显式请求真实根时，doctor 不访问该目录，只输出 installation 与
 state（error / `state_ownership_refused`）两项，成功 envelope 的 partial 为 true，
@@ -1409,6 +1634,7 @@ daemon 重启、真实数据库重建或可执行的 OS `recovery_command`。
   scanner；单个 changed path 不能触发全域内容读取。
 - Standalone scan 与 watch 必须共用同一个 inventory、checkpoint 和 incremental scanner
   实现，不能维护两套变化判定逻辑。
+- Watch 以与扫描相同的原生发现和准入覆盖 Antigravity 三个根，从不启动额度命令。
 
 ## 默认 Text 输出
 

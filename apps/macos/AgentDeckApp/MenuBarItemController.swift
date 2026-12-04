@@ -538,6 +538,12 @@ final class SettingsWindowController {
 	var resizeWindow: (NSWindow, NSRect, Bool) -> Void = { window, frame, animate in
 		window.setFrame(frame, display: true, animate: animate)
 	}
+	/// The usable height of the window's screen; with no window, of the main
+	/// screen, whose height each page's scroll limit follows. A test fixes it
+	/// so a page's fit does not depend on the display the tests run on.
+	var visibleScreenHeight: (NSWindow?) -> CGFloat = { window in
+		(window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
+	}
 	private let preferences: DesktopPreferences
 	private let quotaSettings: QuotaSettingsController
 	private let telemetrySettings: TelemetrySettingsController
@@ -678,7 +684,10 @@ final class SettingsWindowController {
 				rootView: SettingsPaneView(
 					pane: pane, preferences: preferences, quotaSettings: quotaSettings,
 					telemetrySettings: telemetrySettings, sessionOrigin: sessionOrigin,
-					onNaturalHeight: { [weak self] _ in self?.paneContentChanged(pane) }
+					onNaturalHeight: { [weak self] _ in self?.paneContentChanged(pane) },
+					screenLimit: { [weak self] in
+						self.map { SettingsPaneView.maximumHeight(visibleHeight: $0.visibleScreenHeight(nil)) } ?? SettingsPaneView.maximumHeight
+					}
 				)
 			)
 			// No constraints or SwiftUI-managed preferred size: the controller
@@ -778,7 +787,7 @@ final class SettingsWindowController {
 			return
 		}
 		let chrome = window.frame.height - contentView.frame.height
-		let available = (window.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
+		let available = visibleScreenHeight(window)
 		let height = min(size.height, available - chrome)
 		let width: CGFloat = 460
 		guard abs(contentView.frame.height - height) > 0.5 || abs(contentView.frame.width - width) > 0.5 else { return }

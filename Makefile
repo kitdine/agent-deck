@@ -64,10 +64,16 @@ check-arm64-size: build-all
 test:
 	env GOCACHE=$(GOCACHE) GO_TEST_BIN=$(GO) $(GO_TEST_RUNNER) ./...
 
-# Race-instrumented SQLite suites compete heavily for runner resources. Bound
-# package concurrency and budget the full CLI suite; keep individual deadlines.
+# Race-instrumented SQLite suites compete heavily for runner resources. The
+# CLI package can take more than 50 minutes to run its full race suite.
+ifneq ($(filter ./... ./cmd/... $(PACKAGE) github.com/kitdine/agent-deck/cmd/agentdeck,$(GO_RACE_PACKAGES)),)
+GO_RACE_TIMEOUT ?= 75m
+else
+GO_RACE_TIMEOUT ?= 30m
+endif
+
 test-race:
-	env GOCACHE=$(GOCACHE) GO_TEST_BIN=$(GO) $(GO_TEST_RUNNER) -race -p 1 -timeout=30m $(GO_RACE_PACKAGES)
+	env GOCACHE=$(GOCACHE) GO_TEST_BIN=$(GO) $(GO_TEST_RUNNER) -race -p 1 -timeout=$(GO_RACE_TIMEOUT) $(GO_RACE_PACKAGES)
 
 test-macos-app:
 	bash scripts/test-macos-app.sh

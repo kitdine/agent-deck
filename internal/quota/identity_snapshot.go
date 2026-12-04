@@ -24,11 +24,23 @@ type SnapshotReader struct {
 	version ReadVersion
 }
 
+func readQuotaSchemaVersion(ctx context.Context, q quotaSQL) (int, error) {
+	var version int
+	if err := q.QueryRowContext(ctx, "SELECT version FROM schema_metadata").Scan(&version); err != nil {
+		return 0, err
+	}
+	if version > store.CurrentSchemaVersion {
+		return 0, &store.SchemaAhead{Stored: version, Supported: store.CurrentSchemaVersion}
+	}
+	return version, nil
+}
+
 func NewSnapshotReader(ctx context.Context, tx *sql.Tx) (*SnapshotReader, error) {
-	r := &SnapshotReader{tx: tx}
-	if err := tx.QueryRowContext(ctx, "SELECT version FROM schema_metadata").Scan(&r.version.Schema); err != nil {
+	version, err := readQuotaSchemaVersion(ctx, tx)
+	if err != nil {
 		return nil, err
 	}
+	r := &SnapshotReader{tx: tx, version: ReadVersion{Schema: version}}
 	if r.version.Schema >= MinSchemaVersion {
 		if err := tx.QueryRowContext(ctx, "SELECT epoch FROM derived_snapshot_generation WHERE singleton=1").Scan(&r.version.CoreEpoch); err != nil {
 			return nil, err

@@ -80,22 +80,33 @@ func localSubscriptionIdentity(display quota.IdentityDisplay, now time.Time, int
 func projectSubscriptionFacts(ctx context.Context, out *SubscriptionClient, r *quota.SnapshotReader, tx *sql.Tx, c quota.Client, u quota.UsageRecord, now time.Time, interval time.Duration) error {
 	if c == quota.ClientCodex {
 		out.PlanDisplay = subscriptionPlan(quota.PlanSourceCodexRateLimits, u.Plan)
-	} else if at := timeText(u.Claude.InvalidatedAt); at != nil {
-		out.QuotaContext = &SubscriptionContext{*at, string(u.Claude.Invalidation)}
+	} else {
+		state := u.Claude
+		if c == quota.ClientAntigravity {
+			state = u.Antigravity
+		}
+		if at := timeText(state.InvalidatedAt); at != nil {
+			out.QuotaContext = &SubscriptionContext{*at, string(state.Invalidation)}
+		}
 	}
 	v := r.ReadVersion()
 	if v.Schema < 36 {
 		return nil
 	}
-	row, _, err := r.Identity(ctx, c)
+	row, present, err := r.Identity(ctx, c)
 	if err != nil {
 		return err
+	}
+	if c == quota.ClientAntigravity && !present {
+		return nil
 	}
 	src := row.Source
 	if src == "" {
 		src = quota.PlanSourceClaudeAuthStatus
 		if c == quota.ClientCodex {
 			src = quota.PlanSourceCodexAccountRead
+		} else if c == quota.ClientAntigravity {
+			src = quota.PlanSourceAntigravityStatusLine
 		}
 	}
 	i := &SubscriptionIdentity{State: string(row.SuccessState), Source: src, Freshness: "last_read", ObservedAt: timeText(row.ObservedAt), AttemptedAt: timeText(row.AttemptedAt)}
@@ -106,10 +117,10 @@ func projectSubscriptionFacts(ctx context.Context, out *SubscriptionClient, r *q
 		i.Failure = optional(string(row.Failure))
 		i.FailureAt = i.AttemptedAt
 		i.UnknownReason = i.Failure
-	case row.SuccessSeq == 0:
+	case row.SuccessSeq == 0 && (c != quota.ClientAntigravity || row.ObservedAt.IsZero()):
 		i.State = "unknown"
 		i.UnknownReason = optional("never_probed")
-	case row.SuccessSeq > v.RevalidateSeq && !now.Before(row.ObservedAt) && !now.After(row.ObservedAt.Add(2*interval)):
+	case (c == quota.ClientAntigravity || row.SuccessSeq > v.RevalidateSeq) && !now.Before(row.ObservedAt) && !now.After(row.ObservedAt.Add(2*interval)):
 		i.Freshness = "current"
 		i.CurrentUntil = timeText(row.ObservedAt.Add(2 * interval))
 	}
@@ -135,7 +146,7 @@ func projectSubscriptionFacts(ctx context.Context, out *SubscriptionClient, r *q
 	return nil
 }
 
-func projectClaudeAttribution(out *SubscriptionClient, windows []quota.Window) {
+func projectWindowAttribution(out *SubscriptionClient, windows []quota.Window) {
 	i := out.Identity
 	if i == nil || i.State != "identified" || i.Freshness != "current" || len(windows) == 0 {
 		return
@@ -152,6 +163,13 @@ func projectClaudeAttribution(out *SubscriptionClient, windows []quota.Window) {
 // Read the same gate inputs as provider.Current and LatestObservedProvider,
 // borrowing the quota read transaction. Only names and timestamps are needed.
 type subscriptionInputs struct{ *sql.Tx }
+
+// ClaudeAlertProviderEligible reuses the subscription gate in a delivery read
+// snapshot. The quota guard separately checks reading and client selection.
+func ClaudeAlertProviderEligible(ctx context.Context, tx *sql.Tx) (bool, error) {
+	allowed, _, err := (subscriptionInputs{tx}).gate(ctx, quota.ClientClaude, true)
+	return allowed, err
+}
 
 func (s subscriptionInputs) Setting(ctx context.Context, key string) (string, bool, error) {
 	var v string

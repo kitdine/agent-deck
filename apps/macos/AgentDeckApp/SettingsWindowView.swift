@@ -66,7 +66,12 @@ struct SettingsPaneView: View {
 	/// The tallest a page's content may be before it scrolls inside the page,
 	/// leaving the title bar and toolbar on screen.
 	static var maximumHeight: CGFloat {
-		max(320, (NSScreen.main?.visibleFrame.height ?? 800) - 140)
+		maximumHeight(visibleHeight: NSScreen.main?.visibleFrame.height ?? 800)
+	}
+
+	/// The same limit on a screen whose usable height is `visibleHeight`.
+	static func maximumHeight(visibleHeight: CGFloat) -> CGFloat {
+		max(320, visibleHeight - 140)
 	}
 
 	/// How far past `maximumHeight` a page's height must move before it
@@ -275,9 +280,9 @@ struct SettingsPaneView: View {
 			status: nil
 		) {
 			HStack(spacing: 12) {
-				ForEach(["codex", "claude"], id: \.self) { client in
+				ForEach(DesktopSubscriptionClientV1.supportedClients, id: \.self) { client in
 					QuotaClientCheckbox(
-						title: client == "codex" ? "Codex" : "Claude",
+						title: DesktopPresentationModelV1.clientDisplayLabel(client),
 						identifier: NSUserInterfaceItemIdentifier("quota-client-\(client)"),
 						isOn: Binding(
 							get: { quotaSettings.clientEnabled(client) },
@@ -315,27 +320,9 @@ struct SettingsPaneView: View {
 			.accessibilityLabel(t(DesktopCopy.settingsQuotaInterval))
 		}
 		Divider()
-		SettingsRow(
-			label: t(DesktopCopy.settingsQuotaStatusline),
-			note: statuslineHint,
-			status: quotaSettings.statuslineRow
-		) {
-			Toggle(
-				t(DesktopCopy.settingsQuotaStatusline),
-				isOn: Binding(
-					get: { quotaSettings.settings?.statusline ?? false },
-					set: { newValue in Task { await quotaSettings.setStatuslineConsent(newValue) } }
-				)
-			)
-			.toggleStyle(.switch)
-			.tint(DesktopVisualTheme.accent)
-			.labelsHidden()
-			// Dependency shown as disabled, not hidden (ux/settings-quota.md):
-			// the status-line route needs reading on, and the reason is
-			// legible from the group above it.
-			.disabled(!quotaSettings.statuslineControlEnabled)
-			.accessibilityLabel(t(DesktopCopy.settingsQuotaStatusline))
-		}
+		statuslineRow(for: "claude")
+		Divider()
+		statuslineRow(for: "antigravity")
 		Divider()
 		SettingsRow(
 			label: t(DesktopCopy.settingsQuotaAlerts),
@@ -356,7 +343,7 @@ struct SettingsPaneView: View {
 			.toggleStyle(.switch)
 			.tint(DesktopVisualTheme.accent)
 			.labelsHidden()
-			.disabled(!preferences.quotaProbeEnabled)
+			.disabled(!preferences.quotaProbeEnabled || !quotaSettings.readingControlsEnabled)
 			.accessibilityLabel(t(DesktopCopy.settingsQuotaAlerts))
 		}
 		Divider()
@@ -379,6 +366,7 @@ struct SettingsPaneView: View {
 			.settingsSegmented()
 			.labelsHidden()
 			.fixedSize()
+			.disabled(!quotaSettings.readingControlsEnabled)
 			.accessibilityLabel(t(DesktopCopy.settingsQuotaThresholds))
 			// Always readable regardless of the alerts switch above —
 			// "seeing what the thresholds are is useful before deciding
@@ -400,19 +388,56 @@ struct SettingsPaneView: View {
 			.toggleStyle(.switch)
 			.tint(DesktopVisualTheme.accent)
 			.labelsHidden()
-			.disabled(!quotaSettings.resetNoticeControlEnabled)
+			.disabled(!quotaSettings.resetNoticeControlEnabled || !quotaSettings.readingControlsEnabled)
 			.accessibilityLabel(t(DesktopCopy.settingsQuotaResetNotice))
 		}
 	}
 
-	/// `settings.quotaStatuslineHint` plus whichever of `quotaStatuslineChained`
-	/// or `quotaStatuslineNone` applies, joined the way the rendered specimen
-	/// shows them: one note line, a lone `·` between the fixed hint and the
-	/// live preview of what consenting would actually do.
-	private var statuslineHint: String {
-		let chained = quotaSettings.chainedStatusLineCommand.map { t(DesktopCopy.settingsQuotaStatuslineChained, $0) }
-			?? t(DesktopCopy.settingsQuotaStatuslineNone)
-		return "\(t(DesktopCopy.settingsQuotaStatuslineHint)) · \(chained)"
+	private func statuslineRow(for client: String) -> some View {
+		let antigravity = client == "antigravity"
+		let label = t(antigravity ? DesktopCopy.settingsAntigravityStatusline : DesktopCopy.settingsQuotaStatusline)
+		let preview = quotaSettings.statuslinePreviews[client]
+		var notes = [t(antigravity ? DesktopCopy.settingsAntigravityStatuslineHint : DesktopCopy.settingsQuotaStatuslineHint)]
+		if quotaSettings.busyCaptureClients.contains(client) { notes.append(t(DesktopCopy.loading)) }
+		switch preview?.priorCommandPresent {
+		case true?: notes.append(t(DesktopCopy.settingsStatuslineWillChain))
+		case false?: notes.append(t(DesktopCopy.settingsQuotaStatuslineNone))
+		case nil: notes.append(t(DesktopCopy.settingsStatuslinePreviewUnknown))
+		}
+		switch preview?.owner {
+		case .thisInstallation?: notes.append(t(DesktopCopy.settingsStatuslineManaged))
+		case .other?: notes.append(t(DesktopCopy.settingsStatuslineOtherOwner))
+		case .some(.none): notes.append(t(DesktopCopy.settingsStatuslineOff))
+		default: break
+		}
+		if preview?.consent == true, preview?.effectiveCapture == false {
+			notes.append(t(DesktopCopy.settingsStatuslineInactive))
+		}
+		if quotaSettings.statuslineRows[client] == nil {
+			if preview?.owner == .other { notes.append(t(DesktopCopy.settingsStatuslineOwnerMismatch)) }
+			else if preview?.owner == .thisInstallation, preview?.fingerprintMatches == false {
+				notes.append(t(DesktopCopy.settingsStatuslineConfigChanged))
+			}
+		}
+		if antigravity, let settings = quotaSettings.settings {
+			if preview?.routeReason == .probeDisabled || !settings.reading || !quotaSettings.clientEnabled(client) {
+				notes.append(t(DesktopCopy.settingsAntigravityNeedsSelection))
+			} else if preview?.routeReason != nil {
+				notes.append(t(DesktopCopy.settingsAntigravityRouteBlocked))
+			}
+		}
+		let feedback = quotaSettings.statuslineRows[client]
+		return SettingsRow(label: label, note: notes.joined(separator: " · "), status: feedback) {
+			Toggle(label, isOn: Binding(
+				get: { quotaSettings.statuslineConsent(for: client) },
+				set: { value in Task { await quotaSettings.setStatuslineConsent(value, client: client) } }
+			))
+			.toggleStyle(.switch)
+			.tint(DesktopVisualTheme.accent)
+			.labelsHidden()
+			.disabled(!quotaSettings.statuslineControlEnabled(for: client))
+			.accessibilityLabel(label)
+		}
 	}
 
 	/// `requiresApproval` is not a failure and is not worded as one.
@@ -974,20 +999,20 @@ struct OriginManageSheet: View {
 	private var find: some View {
 		VStack(alignment: .leading, spacing: 6) {
 			sectionTitle(t(DesktopCopy.originFindTitle))
-			HStack(spacing: 8) {
-				Picker(
-					t(DesktopCopy.clientFilter),
-					selection: Binding(get: { controller.lookupClient }, set: { controller.setLookupClient($0) })
-				) {
-					ForEach(SessionOriginSettingsController.clients, id: \.self) { client in
-						Text(OriginSettingsCopy.clientLabel(client)).tag(client)
-					}
+			Picker(
+				t(DesktopCopy.clientFilter),
+				selection: Binding(get: { controller.lookupClient }, set: { controller.setLookupClient($0) })
+			) {
+				ForEach(SessionOriginSettingsController.clients, id: \.self) { client in
+					Text(OriginSettingsCopy.clientLabel(client)).tag(client)
 				}
-				.settingsSegmented()
-				.labelsHidden()
-				.fixedSize()
-				.disabled(!controller.writesEnabled)
-				.accessibilityLabel(t(DesktopCopy.clientFilter))
+			}
+			.settingsSegmented()
+			.labelsHidden()
+			.fixedSize()
+			.disabled(!controller.writesEnabled)
+			.accessibilityLabel(t(DesktopCopy.clientFilter))
+			HStack(spacing: 8) {
 				TextField(
 					t(DesktopCopy.originSessionID),
 					text: Binding(get: { controller.lookupID }, set: { controller.setLookupID($0) })

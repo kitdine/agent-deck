@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/provider"
+	"github.com/kitdine/agent-deck/internal/quota"
 )
 
 // ObservedNonOfficialSinceTx detects a Hook-observed excursion that may
@@ -24,7 +25,7 @@ func ObservedNonOfficialSinceTx(ctx context.Context, tx *sql.Tx, client string, 
 // QuotaSampleUsagePending reads positive evidence for the selected session
 // only. A pending turn older than an already admitted call can be an abandoned
 // message and does not show that the current usage is still settling.
-func QuotaSampleUsagePending(ctx context.Context, tx *sql.Tx, client, sessionID string, lastCallAt time.Time) (bool, error) {
+func QuotaSampleUsagePending(ctx context.Context, tx quota.SampleUsageReader, client, sessionID string, lastCallAt time.Time) (bool, error) {
 	if client == "codex" {
 		var pending bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telemetry_observations

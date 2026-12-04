@@ -299,89 +299,89 @@ final class QuotaSettingsControllerTests: XCTestCase {
 		XCTAssertEqual(calls.last?.alerts, true, "the next write must not resend the stale load's alerts-off value")
 	}
 
-	func testChainedStatusLineCommandPreviewReadsTheConfiguredCommandReadOnly() async throws {
-		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-		defer { try? FileManager.default.removeItem(at: directory) }
-		let settingsURL = directory.appendingPathComponent("settings.json")
-		try #"{"statusLine":{"type":"command","command":"python3 ~/.claude/statusline.py"}}"#
-			.write(to: settingsURL, atomically: true, encoding: .utf8)
-
-		let controller = makeQuotaSettingsController(claudeSettingsURL: settingsURL)
+	func testLegacyReadKeepsClaudeConsentAndUnknownPreviews() async {
+		let values = DesktopQuotaSettingsValuesV1(
+			reading: true, interval: .fiveMinutes, alerts: false, thresholds: [75, 90], resetNotice: true, statusline: true
+		)
+		let transport = StubQuotaSettingsTransport(settings: values, statuslineOutcome: .removed, statuslineClient: "claude")
+		let controller = makeQuotaSettingsController(transport: transport)
 		await controller.load()
-
-		XCTAssertEqual(controller.chainedStatusLineCommand, "python3 ~/.claude/statusline.py")
-	}
-
-	func testChainedStatusLineCommandPreviewIsNilWithoutAFile() async {
-		let controller = makeQuotaSettingsController()
-		await controller.load()
-
-		XCTAssertNil(controller.chainedStatusLineCommand)
-	}
-
-	// Codex PR #5 second review, P2: once AgentDeck's own route is registered,
-	// the file's "current" command is AgentDeck's, not the prior one it will
-	// chain to -- previewing it back would falsely claim AgentDeck chains
-	// itself.
-	func testChainedStatusLineCommandPreviewOmitsAgentDecksOwnRegisteredCommand() async throws {
-		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-		defer { try? FileManager.default.removeItem(at: directory) }
-		let settingsURL = directory.appendingPathComponent("settings.json")
-		try #"{"statusLine":{"type":"command","command":"agentdeck --state-dir /tmp/state quota capture"}}"#
-			.write(to: settingsURL, atomically: true, encoding: .utf8)
-
-		let controller = makeQuotaSettingsController(claudeSettingsURL: settingsURL)
-		await controller.load()
-
-		XCTAssertNil(controller.chainedStatusLineCommand)
-	}
-
-	func testChainedStatusLineCommandPreviewOmitsTheEmbeddedHelpersAbsoluteRoute() async throws {
-		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-		defer { try? FileManager.default.removeItem(at: directory) }
-		let settingsURL = directory.appendingPathComponent("settings.json")
-		try #"{"statusLine":{"type":"command","command":"'/Applications/AgentDeck.app/Contents/Helpers/agentdeck' --state-dir '/tmp/state dir' quota capture"}}"#
-			.write(to: settingsURL, atomically: true, encoding: .utf8)
-
-		let controller = makeQuotaSettingsController(claudeSettingsURL: settingsURL)
-		await controller.load()
-
-		XCTAssertNil(controller.chainedStatusLineCommand)
-	}
-
-	// Codex PR #5 seventh review, P2: disabling capture restores the prior
-	// command into ~/.claude/settings.json, but this preview was last read
-	// by load() and never reread the file -- an immediate re-enable then
-	// offered consent while still claiming no command would be chained.
-	func testStatuslineConsentRefreshesTheChainedCommandPreviewAfterAWrite() async throws {
-		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-		defer { try? FileManager.default.removeItem(at: directory) }
-		let settingsURL = directory.appendingPathComponent("settings.json")
-		try #"{"statusLine":{"type":"command","command":"agentdeck quota capture"}}"#
-			.write(to: settingsURL, atomically: true, encoding: .utf8)
-
-		let controller = makeQuotaSettingsController(claudeSettingsURL: settingsURL)
-		await controller.load()
-		XCTAssertNil(controller.chainedStatusLineCommand, "AgentDeck's own route must not preview as something it would chain to")
-
-		// Simulate the disable's own restore: the file now has the prior
-		// command back on disk, written by something other than this
-		// controller's own in-memory state.
-		try #"{"statusLine":{"type":"command","command":"python3 ~/.claude/statusline.py"}}"#
-			.write(to: settingsURL, atomically: true, encoding: .utf8)
+		XCTAssertTrue(controller.statuslineConsent(for: "claude"))
+		XCTAssertTrue(controller.statuslinePreviews.isEmpty)
+		XCTAssertFalse(controller.statuslineConsent(for: "antigravity"))
+		XCTAssertFalse(controller.statuslineControlEnabled(for: "antigravity"))
 		await controller.setStatuslineConsent(false)
-
-		XCTAssertEqual(controller.chainedStatusLineCommand, "python3 ~/.claude/statusline.py", "must reread the file after the write completes instead of keeping the stale load()-time preview")
+		XCTAssertFalse(controller.statuslineConsent(for: "claude"))
+		XCTAssertNil(controller.statuslineRow)
 	}
 
-	// Codex PR #5 eighth review, P2: this control is interactive as soon as
-	// the persisted reading preference mirror says reading is on, before
-	// load() has necessarily supplied `settings`. A confirmed statusline
-	// write arriving in that window must not be silently dropped.
+	func testAntigravityCaptureUsesIndependentPreviewAndConfirmation() async throws {
+		let transport = try AntigravityStatuslineTestTransport()
+		let controller = makeQuotaSettingsController(transport: transport)
+		await controller.load()
+		XCTAssertTrue(controller.statuslineControlEnabled(for: "antigravity"))
+		XCTAssertFalse(controller.statuslineConsent(for: "antigravity"))
+		XCTAssertEqual(controller.statuslinePreviews["antigravity"]?.priorCommandPresent, true)
+		XCTAssertTrue(controller.statuslineConsent(for: "claude"))
+
+		await transport.setConfirm(allowed: false)
+		await controller.setStatuslineConsent(true, client: "antigravity")
+		XCTAssertFalse(controller.statuslineConsent(for: "antigravity"))
+		XCTAssertEqual(controller.statuslineRows["antigravity"]?.severity, .error)
+		XCTAssertNil(controller.statuslineRows["claude"])
+
+		await transport.setConfirm(allowed: true)
+		await controller.setStatuslineConsent(true, client: "antigravity")
+		XCTAssertTrue(controller.statuslineConsent(for: "antigravity"))
+		XCTAssertTrue(controller.statuslineConsent(for: "claude"))
+		XCTAssertNil(controller.statuslineRows["antigravity"])
+		let writes = await transport.writes
+		XCTAssertEqual(writes, ["antigravity", "antigravity"])
+	}
+
+	func testAntigravityBlockedRouteAllowsSafeWithdrawalAndPreservesFailedParentWrite() async throws {
+		let transport = try AntigravityStatuslineTestTransport(initialConsent: true, blockedRoute: true)
+		let controller = makeQuotaSettingsController(transport: transport)
+		await controller.load()
+		XCTAssertTrue(controller.statuslineControlEnabled(for: "antigravity"))
+		XCTAssertEqual(controller.statuslinePreviews["antigravity"]?.routeReason, .routeUnknown)
+		XCTAssertFalse(try XCTUnwrap(controller.statuslinePreviews["antigravity"]).effectiveCapture)
+
+		await controller.setClient("antigravity", enabled: false)
+		XCTAssertTrue(controller.clientEnabled("antigravity"))
+		XCTAssertTrue(controller.statuslineConsent(for: "antigravity"))
+		XCTAssertEqual(controller.statuslineRows["antigravity"]?.severity, .error)
+		XCTAssertNil(controller.statuslineRows["claude"])
+
+		await controller.setStatuslineConsent(false, client: "antigravity")
+		XCTAssertFalse(controller.statuslineConsent(for: "antigravity"))
+		XCTAssertFalse(controller.statuslineControlEnabled(for: "antigravity"))
+		XCTAssertNil(controller.statuslineRows["antigravity"])
+		XCTAssertTrue(controller.statuslineConsent(for: "claude"))
+	}
+
+	func testAntigravityStatuslineFailureFeedbackFollowsLanguage() async throws {
+		let previousLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let previousLocale { setenv("AGENTDECK_TEST_LOCALE", previousLocale, 1) }
+			else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+
+		let transport = try AntigravityStatuslineTestTransport(initialConsent: true, blockedRoute: true)
+		let controller = makeQuotaSettingsController(transport: transport)
+		await controller.load()
+		await controller.setClient("antigravity", enabled: false)
+		let key = DesktopCopy.settingsAntigravityDisableRefused
+		let english = try XCTUnwrap(controller.statuslineRows["antigravity"])
+		XCTAssertEqual(english, SettingsRowStatus(text: t(key), severity: .error))
+
+		setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
+		let translated = t(key)
+		XCTAssertNotEqual(translated, english.text)
+		XCTAssertEqual(controller.statuslineRows["antigravity"], SettingsRowStatus(text: translated, severity: .error))
+	}
+
 	func testStatuslineConsentSeedsSettingsWhenTheInitialLoadHasNotResolvedYet() async {
 		let preferences = DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar())
 		preferences.quotaProbeEnabled = true
@@ -401,43 +401,6 @@ final class QuotaSettingsControllerTests: XCTestCase {
 	// return happens before the queued write is ever processed. The preview
 	// must instead reflect what is on disk once the queued write actually
 	// completes, not whatever was there when it was merely queued.
-	func testChainedStatusLineCommandPreviewRefreshesOnlyAfterAQueuedStatuslineWriteActuallyCompletes() async throws {
-		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-		defer { try? FileManager.default.removeItem(at: directory) }
-		let settingsURL = directory.appendingPathComponent("settings.json")
-		try #"{"statusLine":{"type":"command","command":"agentdeck quota capture"}}"#
-			.write(to: settingsURL, atomically: true, encoding: .utf8)
-
-		let transport = SuspendingBothQuotaSettingsTransport()
-		let controller = makeQuotaSettingsController(transport: transport, claudeSettingsURL: settingsURL)
-		await controller.load()
-		XCTAssertNil(controller.chainedStatusLineCommand)
-
-		let settingsWrite = Task { await controller.setAlerts(true) }
-		await transport.waitForApplyCount(1)
-
-		let statuslineWrite = Task { await controller.setStatuslineConsent(false) }
-		for _ in 0 ..< 50 { await Task.yield() }
-
-		// The file changes only now, after the statusline call has already
-		// queued (and, under the old code, already performed its premature
-		// reread) but before either write in this test resolves.
-		try #"{"statusLine":{"type":"command","command":"python3 ~/.claude/statusline.py"}}"#
-			.write(to: settingsURL, atomically: true, encoding: .utf8)
-
-		await transport.completeNextSettings(.success)
-		await transport.waitForStatuslineCount(1)
-		await transport.completeNextStatusline(.success)
-		await settingsWrite.value
-		await statuslineWrite.value
-
-		XCTAssertEqual(
-			controller.chainedStatusLineCommand, "python3 ~/.claude/statusline.py",
-			"must reread after the queued write actually completed, not at the moment it was merely queued"
-		)
-	}
-
 	// Codex PR #5 twelfth review, P2: currentDesired() falls back to product
 	// defaults for alerts/thresholds/resetNotice only while settings is nil
 	// -- the reading and interval controls this gates must stay disabled
@@ -470,13 +433,13 @@ final class QuotaSettingsControllerTests: XCTestCase {
 		let transport = SuspendingQuotaSettingsTransport()
 		let controller = makeQuotaSettingsController(preferences: preferences, transport: transport)
 		await controller.load()
+		let confirmed = controller.settings
 
 		let first = Task { await controller.setAlerts(true) }
 		await transport.waitForApplyCount(1)
 		await controller.setThresholds(.both)
-		let optimistic = try? XCTUnwrap(controller.settings)
-		XCTAssertEqual(optimistic?.alerts, true)
-		XCTAssertEqual(optimistic?.thresholds, [75, 90])
+		XCTAssertEqual(controller.settings, confirmed)
+		XCTAssertTrue(controller.settingsBusy)
 
 		await transport.completeNext(.success)
 		await transport.waitForApplyCount(2)
@@ -646,9 +609,13 @@ private final class QuotaSettingsRefreshHost: DesktopSnapshotRefreshing {
 
 private actor SuspendingQuotaSettingsTransport: QuotaSettingsTransport {
 	enum Completion { case success, failure }
-	private var settings = StubQuotaSettingsTransport.defaultSettings
+	private var settings: DesktopQuotaSettingsValuesV1
 	private var pending = [(DesktopQuotaSettingsDesiredV1, CheckedContinuation<DesktopQuotaTransportOutcome<DesktopQuotaSettingsResultV1>, Never>)]()
 	private(set) var applyCalls = [DesktopQuotaSettingsDesiredV1]()
+
+	init(settings: DesktopQuotaSettingsValuesV1 = StubQuotaSettingsTransport.defaultSettings) {
+		self.settings = settings
+	}
 
 	func loadQuotaSettings() async -> DesktopQuotaTransportOutcome<DesktopQuotaSettingsResultV1> {
 		.decoded(DesktopQuotaSettingsResultV1(settings: settings, statuslineRestore: nil))
@@ -736,6 +703,56 @@ private actor SuspendingBothQuotaSettingsTransport: QuotaSettingsTransport {
 			thresholds: settings.thresholds, resetNotice: settings.resetNotice, statusline: true
 		)
 		continuation.resume(returning: .decoded(DesktopQuotaStatusLineResultV1(consent: true, result: DesktopUsageHookResultV1(outcome: .configured))))
+	}
+}
+
+private actor AntigravityStatuslineTestTransport: QuotaSettingsTransport {
+	private let settings = DesktopQuotaSettingsValuesV1(
+		reading: true, clients: ["codex", "claude", "antigravity"], interval: .fiveMinutes,
+		alerts: false, thresholds: [75, 90], resetNotice: true, statusline: true
+	)
+	private let claude: DesktopQuotaStatusLinePreviewV1
+	private let enabled: DesktopQuotaStatusLinePreviewV1
+	private let disabled: DesktopQuotaStatusLinePreviewV1
+	private var antigravityConsent: Bool
+	private var confirm = true
+	private(set) var writes: [String] = []
+
+	init(initialConsent: Bool = false, blockedRoute: Bool = false) throws {
+		func preview(_ client: String, consent: Bool) throws -> DesktopQuotaStatusLinePreviewV1 {
+			let blocked = client == "antigravity" && blockedRoute
+			let data = try JSONSerialization.data(withJSONObject: [
+				"client": client, "consent": consent, "effective_capture": consent && !blocked,
+				"prior_command_present": true, "owner": consent ? "self" : "none",
+				"fingerprint_matches": consent, "can_restore": consent, "route_reason": blocked ? "route_unknown" as Any : NSNull(),
+			] as [String: Any])
+			return try JSONDecoder().decode(DesktopQuotaStatusLinePreviewV1.self, from: data)
+		}
+		claude = try preview("claude", consent: true)
+		enabled = try preview("antigravity", consent: true)
+		disabled = try preview("antigravity", consent: false)
+		antigravityConsent = initialConsent
+	}
+
+	func setConfirm(allowed: Bool) { confirm = allowed }
+
+	func loadQuotaSettings() async -> DesktopQuotaTransportOutcome<DesktopQuotaSettingsResultV1> {
+		.decoded(.init(settings: settings, statuslineRestore: nil,
+		               statuslineClients: [claude, antigravityConsent ? enabled : disabled], statuslineRestores: []))
+	}
+
+	func applyQuotaSettings(_ desired: DesktopQuotaSettingsDesiredV1) async -> DesktopQuotaTransportOutcome<DesktopQuotaSettingsResultV1> {
+		.decoded(.init(settings: settings, statuslineRestore: nil,
+		               statuslineClients: [claude, antigravityConsent ? enabled : disabled],
+		               statuslineRestores: [.init(outcome: .failed, error: "disable_write_refused", client: "antigravity")]))
+	}
+
+	func setQuotaStatusLine(enabled: Bool) async -> DesktopQuotaTransportOutcome<DesktopQuotaStatusLineResultV1> { .undecodable }
+
+	func setQuotaStatusLine(client: String, enabled: Bool) async -> DesktopQuotaTransportOutcome<DesktopQuotaStatusLineResultV1> {
+		writes.append(client)
+		if confirm { antigravityConsent = enabled }
+		return .decoded(.init(consent: enabled, result: .init(outcome: enabled ? .configured : .removed, client: client)))
 	}
 }
 
@@ -862,21 +879,33 @@ final class QuotaAlertPermissionTests: XCTestCase {
 		XCTAssertEqual(controller.settings?.alerts, false)
 	}
 
-	// Codex PR #5 third review, P2: settings?.alerts alone is not "persisted"
-	// -- stage() sets it optimistically before the write, and a failed or
-	// undecodable response never rolls it back. Gating solely on that value
-	// still shows the permission prompt after a write core state never
-	// actually accepted.
+	// A failed enable must not prompt on the requested value. A failed
+	// disable must not prompt on the retained, previously confirmed value.
 	func testFailedAlertWriteDoesNotPromptOnTheStaleOptimisticValue() async {
-		let permission = StubNotificationPermission(granted: true)
-		let controller = makeQuotaSettingsController(transport: AlwaysUndecodableQuotaSettingsTransport(), notifications: permission)
+		for confirmedAlerts in [false, true] {
+			let transport = SuspendingQuotaSettingsTransport(settings: DesktopQuotaSettingsValuesV1(
+				reading: true, interval: .fiveMinutes, alerts: confirmedAlerts, thresholds: [75], resetNotice: false, statusline: false
+			))
+			let permission = StubNotificationPermission(granted: true)
+			let controller = makeQuotaSettingsController(transport: transport, notifications: permission)
+			await controller.load()
+			XCTAssertEqual(controller.settings?.alerts, confirmedAlerts)
 
-		await controller.setAlerts(true)
+			let write = Task { await controller.setAlerts(!confirmedAlerts) }
+			await transport.waitForApplyCount(1)
+			let calls = await transport.applyCalls
+			XCTAssertEqual(calls.map(\.alerts), [!confirmedAlerts])
+			XCTAssertTrue(controller.settingsBusy)
+			XCTAssertEqual(controller.settings?.alerts, confirmedAlerts, "the pending request leaves the confirmed value visible")
+			await transport.completeNext(.failure)
+			await write.value
 
-		XCTAssertEqual(controller.settingsRow?.severity, .error)
-		XCTAssertEqual(controller.settings?.alerts, true, "stage() still optimistically shows the toggle on")
-		let requests = await permission.requestCount
-		XCTAssertEqual(requests, 0, "the write was never confirmed; must not still prompt on the unconfirmed optimistic value")
+			XCTAssertFalse(controller.settingsBusy)
+			XCTAssertEqual(controller.settingsRow?.severity, .error)
+			XCTAssertEqual(controller.settings?.alerts, confirmedAlerts, "a failed write preserves the confirmed value")
+			let requests = await permission.requestCount
+			XCTAssertEqual(requests, 0, "a failed write must not prompt for notification permission")
+		}
 	}
 }
 
@@ -909,16 +938,16 @@ private final class RecordingNotificationPoster: NotificationPosting, @unchecked
 }
 
 // Synthetic helper fixture. Production App code only opens and validates.
-private func createQuotaGuardFixture(_ root: URL) throws -> Int32 {
+private func createQuotaGuardFixture(_ root: URL, prefix: String = "quota-delivery") throws -> Int32 {
 	let dir = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 	guard dir >= 0 else { throw POSIXError(.EIO) }
 	defer { close(dir) }
-	let fd = openat(dir, "quota-delivery.lock", O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+	let fd = openat(dir, prefix + ".lock", O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
 	guard fd >= 0 else { throw POSIXError(.EIO) }
 	var info = stat()
 	guard fstat(fd, &info) == 0 else { close(fd); throw POSIXError(.EIO) }
 	let binding = [UInt64(bitPattern: Int64(info.st_dev)).bigEndian, UInt64(info.st_ino).bigEndian]
-	let rc = binding.withUnsafeBytes { fsetxattr(dir, "user.agentdeck.quota-delivery-lock", $0.baseAddress, $0.count, 0, XATTR_CREATE) }
+	let rc = binding.withUnsafeBytes { fsetxattr(dir, "user.agentdeck." + prefix + "-lock", $0.baseAddress, $0.count, 0, XATTR_CREATE) }
 	guard rc == 0 else { close(fd); throw POSIXError(.EIO) }
 	return fd
 }
@@ -946,6 +975,39 @@ private func quotaGuardRootSnapshot(_ root: URL) throws -> [String] {
 
 @MainActor
 final class QuotaAlertNotifierTests: XCTestCase {
+	func testAntigravityGuardUsesItsOwnMirrorAndContinuesPastBusyClaude() async throws {
+		let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+		defer { try? FileManager.default.removeItem(at: root) }
+		let claude = try createQuotaGuardFixture(root)
+		defer { close(claude) }
+		let agy = try createQuotaGuardFixture(root, prefix: "quota-delivery-antigravity")
+		defer { close(agy) }
+		for (prefix, epoch) in [("quota-delivery", UInt8(11)), ("quota-delivery-antigravity", UInt8(23))] {
+			let url = root.appendingPathComponent(prefix + ".epoch")
+			try Data(Array("AGENTDECK-QDG-1\n".utf8) + [UInt8](repeating: 0, count: 7) + [epoch]).write(to: url)
+			XCTAssertEqual(chmod(url.path, 0o600), 0)
+		}
+		var info = stat()
+		XCTAssertEqual(stat(root.path, &info), 0)
+		let proof = "\(UInt64(bitPattern: Int64(info.st_dev))):\(info.st_ino)"
+		let poster = RecordingNotificationPoster()
+		let notifier = QuotaAlertNotifier(permission: StubNotificationPermission(granted: true), poster: poster,
+		                                  stateRoot: { root }, lockWait: .milliseconds(40))
+		let alerts = [
+			DesktopQuotaAlertV1(id: "claude", kind: .reset, client: "claude", usedPercent: 0, generation: 11, stateRootID: proof),
+			DesktopQuotaAlertV1(id: "wrong-epoch", kind: .reset, client: "antigravity", usedPercent: 0, generation: 11, stateRootID: proof),
+			DesktopQuotaAlertV1(id: "wrong-root", kind: .reset, client: "antigravity", usedPercent: 0, generation: 23, stateRootID: "7:9"),
+			DesktopQuotaAlertV1(id: "no-proof", kind: .reset, client: "antigravity", usedPercent: 0, generation: 23),
+			DesktopQuotaAlertV1(id: "agy", kind: .reset, client: "antigravity", usedPercent: 0, generation: 23, stateRootID: proof),
+			DesktopQuotaAlertV1(id: "codex", kind: .reset, client: "codex", usedPercent: 0),
+		]
+		XCTAssertEqual(flock(claude, LOCK_EX | LOCK_NB), 0)
+		let accepted = await notifier.deliver(alerts)
+		XCTAssertEqual(accepted, ["agy", "codex"])
+		XCTAssertEqual(poster.posted.map(\.identifier), ["codex", "agy"])
+		XCTAssertTrue(try XCTUnwrap(poster.posted.last?.title).contains("Antigravity"))
+	}
 	private let threshold = DesktopQuotaAlertV1(id: "qa1.threshold", kind: .threshold, client: "codex", windowMinutes: 300, usedPercent: 80.4, threshold: 75)
 	private let reset = DesktopQuotaAlertV1(id: "qa1.reset", kind: .reset, client: "claude", label: "Opus", windowMinutes: 10080, usedPercent: 3)
 
@@ -961,15 +1023,17 @@ final class QuotaAlertNotifierTests: XCTestCase {
 	}
 
 	func testOnlyAcceptedPostsAreReturnedAndEachUsesTheAlertIDAsItsIdentifier() async {
-		let poster = RecordingNotificationPoster(failing: ["qa1.reset"])
+		let acceptedID = threshold.id
+		let failed = DesktopQuotaAlertV1(id: "qa1.failed", kind: .reset, client: "codex", usedPercent: 3)
+		let poster = RecordingNotificationPoster { id, completion in completion(id == acceptedID) }
 		let notifier = QuotaAlertNotifier(permission: StubNotificationPermission(granted: true), poster: poster)
 		let legacyClient = DesktopQuotaAlertV1(id: "qa1.legacy", kind: .reset, client: "legacy", usedPercent: 3)
 
-		let delivered = await notifier.deliver([threshold, reset, legacyClient])
+		let delivered = await notifier.deliver([threshold, reset, failed, legacyClient])
 
-		XCTAssertEqual(delivered, ["qa1.threshold", "qa1.legacy"])
+		XCTAssertEqual(delivered, [acceptedID])
 		let posted = poster.posted
-		XCTAssertEqual(posted.map(\.identifier), ["qa1.threshold", "qa1.legacy"])
+		XCTAssertEqual(posted.map(\.identifier), [acceptedID, failed.id])
 	}
 
 	func testGuardedSubmissionAndCallbackBoundary() async throws {
@@ -1392,14 +1456,19 @@ final class SettingsWindowLayoutTests: XCTestCase {
 		let hosting = try XCTUnwrap(controller.paneController(.quota)?.view)
 		let codex = try XCTUnwrap(findButton(in: hosting, identifier: "quota-client-codex"))
 		let claude = try XCTUnwrap(findButton(in: hosting, identifier: "quota-client-claude"))
+		let agy = try XCTUnwrap(findButton(in: hosting, identifier: "quota-client-antigravity"))
 		XCTAssertEqual(codex.title, "Codex")
 		XCTAssertEqual(claude.title, "Claude")
+		XCTAssertEqual(agy.title, "Antigravity")
+		XCTAssertEqual(agy.accessibilityLabel(), "Antigravity")
 		XCTAssertEqual(codex.accessibilityRole(), .checkBox)
 		XCTAssertEqual(claude.accessibilityRole(), .checkBox)
 		XCTAssertEqual(codex.accessibilityLabel(), "Codex")
 		XCTAssertEqual(claude.accessibilityLabel(), "Claude")
 		XCTAssertFalse(codex.isEnabled)
 		XCTAssertFalse(claude.isEnabled)
+		XCTAssertFalse(agy.isEnabled)
+		XCTAssertEqual(agy.state, .off)
 		XCTAssertEqual(codex.state, .on, "the remembered selection remains checked while disabled")
 		XCTAssertEqual(claude.state, .on)
 
@@ -1407,6 +1476,7 @@ final class SettingsWindowLayoutTests: XCTestCase {
 		settle(window)
 		XCTAssertTrue(codex.isEnabled)
 		XCTAssertTrue(claude.isEnabled)
+		XCTAssertTrue(agy.isEnabled)
 
 		claude.performClick(nil)
 		for _ in 0..<50 {
@@ -1433,6 +1503,7 @@ final class SettingsWindowLayoutTests: XCTestCase {
 			preferences: preferences, transport: transport, notifications: StubNotificationPermission(granted: false)
 		)
 		let controller = SettingsWindowController(preferences: preferences, quotaSettings: quotaSettings, telemetrySettings: makeTelemetrySettingsController())
+		controller.visibleScreenHeight = { _ in settingsTallScreenHeight }
 		controller.show(pane: .quota)
 		let window = try XCTUnwrap(controller.window)
 		defer { controller.tearDown() }

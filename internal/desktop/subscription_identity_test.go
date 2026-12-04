@@ -283,7 +283,8 @@ func TestSubscriptionServingOverlay(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := subscriptionFor(t, reconfirmed.Payload.Data.Subscription, "claude")
-	if c.QuotaContext != nil || c.FailureDetail != nil || len(c.Windows) != 1 || c.Windows[0].UsedPercent != 11 || c.AttributionConfirmed {
+	if c.QuotaContext != nil || c.FailureDetail != nil || len(c.Windows) != 1 || c.Windows[0].UsedPercent == nil ||
+		*c.Windows[0].UsedPercent != 11 || c.AttributionConfirmed {
 		t.Fatal(c)
 	}
 	projectionSQL(t, core, `UPDATE settings SET value='broken' WHERE key='quota.probe'`)

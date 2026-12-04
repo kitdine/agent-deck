@@ -21,3 +21,12 @@ func waitForBackgroundScan(t *testing.T, stateRoot string) {
 		}
 	})
 }
+
+func waitForScanCheckpoint(t *testing.T, stateRoot string) {
+	t.Helper()
+	// Serving can publish a snapshot before the detached worker finishes its
+	// last write. A subsequent schema probe needs the completed checkpoint.
+	if err := scanruntime.WithMaintenance(t.Context(), stateRoot, 5*time.Second, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("wait for scan checkpoint: %v", err)
+	}
+}

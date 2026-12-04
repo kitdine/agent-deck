@@ -7,6 +7,10 @@
   },
   "available": true,
   "reading": true,
+  "selected_clients": [
+    "codex",
+    "claude"
+  ],
   "clients": [
     {
       "plan_display": {
@@ -122,6 +126,7 @@
           "resets_at": "2026-11-18T13:00:00Z",
           "resets_at_reason": null,
           "observed_at": "2026-11-18T12:00:00Z",
+          "shared": true,
           "source": "claude_statusline"
         }
       ],

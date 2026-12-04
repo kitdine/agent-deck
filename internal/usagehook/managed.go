@@ -69,6 +69,13 @@ func (m *Manager) ManagedCommands() []ManagedCommand {
 			}
 		}
 	}
+	if snapshot, err := m.readAntigravityStatusLine(); err == nil {
+		if command, ok := decodeStatusLineCommandEntry(snapshot.raw); ok {
+			if executable, ok := parseManagedCommand(command, antigravityCaptureArgv); ok {
+				commands = append(commands, ManagedCommand{Client: ClientAntigravity, Kind: ManagedStatusLine, Executable: executable})
+			}
+		}
+	}
 	return commands
 }
 
@@ -76,21 +83,26 @@ func (m *Manager) ManagedCommands() []ManagedCommand {
 // the program is the bare word `agentdeck` (returned as "") or an absolute
 // path whose base name is agentdeck, plain or in shellQuote's encoding.
 func parseManagedCommand(command string, tail []string) (string, bool) {
+	executable, _, ok := parseManagedCommandRoute(command, tail)
+	return executable, ok
+}
+
+func parseManagedCommandRoute(command string, tail []string) (string, string, bool) {
 	executable, rest, quoted, ok := statusLineShellWord(strings.TrimSpace(command))
 	if !ok {
-		return "", false
+		return "", "", false
 	}
 	switch {
 	case executable == "agentdeck" && !quoted:
 		executable = ""
 	case filepath.IsAbs(executable) && filepath.Base(executable) == "agentdeck":
 	default:
-		return "", false
+		return "", "", false
 	}
 	var args []string
 	for rest != "" {
 		if rest[0] != ' ' && rest[0] != '\t' {
-			return "", false
+			return "", "", false
 		}
 		rest = strings.TrimLeft(rest, " \t")
 		if rest == "" {
@@ -98,21 +110,32 @@ func parseManagedCommand(command string, tail []string) (string, bool) {
 		}
 		word, next, _, valid := statusLineShellWord(rest)
 		if !valid {
-			return "", false
+			return "", "", false
 		}
 		args = append(args, word)
 		rest = next
 	}
+	var state string
 	if len(args) == len(tail)+2 && args[0] == "--state-dir" && args[1] != "" {
+		state = args[1]
 		args = args[2:]
 	}
 	if len(args) != len(tail) {
-		return "", false
+		return "", "", false
 	}
 	for index := range tail {
 		if args[index] != tail[index] {
-			return "", false
+			return "", "", false
 		}
 	}
-	return executable, true
+	return executable, state, true
+}
+
+func anyManagedStatusLineCommand(command string) bool {
+	for _, argv := range [][]string{{"quota", "capture"}, {"quota", "capture", "--client", "claude"}, antigravityCaptureArgv} {
+		if _, ok := parseManagedCommand(command, argv); ok {
+			return true
+		}
+	}
+	return false
 }

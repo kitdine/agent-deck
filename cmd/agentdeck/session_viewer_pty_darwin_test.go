@@ -3,21 +3,192 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
+	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
+	"github.com/kitdine/agent-deck/internal/platform"
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
+
+func TestAntigravitySessionViewerPTYKeepsIndexedSelectionThroughResize(t *testing.T) {
+	home, state := t.TempDir(), filepath.Join(t.TempDir(), "state")
+	withTestHome(t, home)
+	t.Setenv("HOME", home)
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("NO_COLOR", "1")
+	t.Chdir(t.TempDir())
+	useUTCDisplayClock(t)
+	t.Cleanup(stubAntigravityExecutable(t))
+	seedMixedAntigravitySessions(t, home)
+	root := fixture.Roots(t, home)[0]
+	path := platform.AntigravityLogPath(root, mixedSessionID, platform.AntigravityPrimaryLog)
+	for step := 2; step <= 13; step++ {
+		text := fmt.Sprintf("pick-%02d %s", step, mixedVisibleTerminalText)
+		line := fixture.Planner(step, step, fmt.Sprintf(`,"text":%q`, text))
+		fixture.Append(t, path, strings.Replace(line, fixture.At, fmt.Sprintf("2026-11-20T08:00:%02dZ", step), 1))
+	}
+	scanMixedAntigravitySessions(t, state)
+
+	args := []string{"--state-dir", state, "session", "show", mixedSessionID, "--client", "antigravity"}
+	var stdout, stderr bytes.Buffer
+	for _, option := range []string{"--interactive", "--no-color"} {
+		stdout.Reset()
+		stderr.Reset()
+		exit := execute(append(args, option), strings.NewReader(""), &stdout, &stderr)
+		if option == "--interactive" {
+			if exit != 2 || stdout.Len() != 0 || stderr.String() != "--interactive requires TTY stdin and stdout\n" {
+				t.Fatalf("piped interactive exit=%d stdout=%q stderr=%q", exit, &stdout, &stderr)
+			}
+			continue
+		}
+		if exit != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), mixedVisibleTerminalText) ||
+			!utf8.Valid(stdout.Bytes()) || strings.ContainsAny(stdout.String(), "\r\x1b") || !strings.HasSuffix(stdout.String(), "\n") {
+			t.Fatalf("piped text exit=%d stdout=%q stderr=%q", exit, &stdout, &stderr)
+		}
+	}
+
+	master, slave := openSessionViewerPTY(t)
+	defer slave.Close()
+	defer master.Close()
+	// openSessionViewerPTY needs Fd for the Darwin setup ioctls. Fd can
+	// switch the master to blocking I/O, defeating a Go read deadline.
+	if err := unix.SetNonblock(int(master.Fd()), true); err != nil {
+		t.Fatal(err)
+	}
+	setSize := func(cols, rows uint16) {
+		t.Helper()
+		if err := unix.IoctlSetWinsize(int(slave.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Col: cols, Row: rows}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setSize(80, 24)
+	before, err := term.GetState(int(slave.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	done := make(chan struct{})
+	var exit int
+	go func() {
+		defer close(done)
+		exit = execute(append(args, "--interactive"), slave, slave, &stderr)
+	}()
+	defer func() {
+		_ = master.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("viewer still owns the terminal after hangup")
+		}
+	}()
+
+	reader := bufio.NewReader(master)
+	sgr := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	readFrame := func(cols, rows int, want func(string) bool) string {
+		t.Helper()
+		if err := master.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var frame strings.Builder
+		var count int
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatalf("read %d×%d viewer: %v; latest frame=%q", cols, rows, err, frame.String())
+			}
+			if _, rest, ok := strings.Cut(line, "\x1b[H\x1b[2J"); ok {
+				frame.Reset()
+				count = 0
+				line = rest
+			}
+			if !utf8.ValidString(line) || sgr.MatchString(line) || !strings.HasSuffix(line, "\r\n") {
+				t.Fatalf("invalid plain terminal line: %q", line)
+			}
+			frame.WriteString(line)
+			count++
+			if strings.Contains(line, "pgup/pgdn page") && want(frame.String()) {
+				if count > rows {
+					t.Fatalf("%d×%d viewer emitted %d rows", cols, rows, count)
+				}
+				for _, visible := range strings.Split(frame.String(), "\r\n") {
+					if width := statsVisibleWidth(visible); width > cols {
+						t.Fatalf("%d×%d viewer emitted a %d-cell row: %q", cols, rows, width, visible)
+					}
+				}
+				return frame.String()
+			}
+		}
+	}
+	write := func(keys string) {
+		t.Helper()
+		if _, err := master.WriteString(keys); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readFrame(80, 24, func(frame string) bool {
+		return strings.Contains(frame, "[OVERVIEW]") && strings.Contains(frame, "ANTIGRAVITY")
+	})
+	write("\t")
+	readFrame(80, 24, func(frame string) bool {
+		return strings.Contains(frame, "[DOCUMENTS]") && strings.Contains(frame, mixedVisibleTerminalText)
+	})
+	write(strings.Repeat("\x1b[B", 8))
+	selected := func(frame string) bool {
+		return slices.ContainsFunc(strings.Split(frame, "\r\n"), func(line string) bool {
+			// The timestamp uniquely identifies the selected document even
+			// when the 48-column frame ellipsizes its preview.
+			return strings.HasPrefix(line, "> ") && strings.Contains(line, "08:00:09")
+		})
+	}
+	readFrame(80, 24, selected)
+	for _, geometry := range []struct{ cols, rows uint16 }{{48, 10}, {120, 40}} {
+		setSize(geometry.cols, geometry.rows)
+		if err := syscall.Kill(os.Getpid(), syscall.SIGWINCH); err != nil {
+			t.Fatal(err)
+		}
+		frame := readFrame(int(geometry.cols), int(geometry.rows), selected)
+		if geometry.cols == 120 && !strings.Contains(frame, "pick-09 "+mixedVisibleTerminalText) {
+			t.Fatalf("wide frame lost the indexed UTF-8 text: %q", frame)
+		}
+	}
+	write("\x1b")
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("viewer did not exit on Escape")
+	}
+	if exit != 0 || stderr.Len() != 0 {
+		t.Fatalf("viewer exit=%d stderr=%q", exit, &stderr)
+	}
+	if after, err := term.GetState(int(slave.Fd())); err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatalf("viewer did not restore terminal state: %v", err)
+	}
+	if err := master.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	const restoredSequence = "\x1b[?25h\x1b[?1049l"
+	restored := make([]byte, len(restoredSequence))
+	if _, err := io.ReadFull(reader, restored); err != nil || string(restored) != restoredSequence {
+		t.Fatalf("viewer did not restore the alternate screen and cursor: %q, %v", restored, err)
+	}
+}
 
 func TestRunSessionViewerPTYExitResizeAndRestore(t *testing.T) {
 	t.Setenv("TERM", "xterm-256color")

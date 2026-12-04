@@ -221,7 +221,7 @@ type ScanOptions struct {
 // client-specific allowlist as a visible user prompt or final assistant reply
 // can enter sessions.sqlite3.
 func ApprovedDocument(client, sessionID, kind, text string) (Document, error) {
-	if client != "codex" && client != "claude" {
+	if client != "codex" && client != "claude" && client != ingest.Antigravity {
 		return Document{}, errors.New("unsupported client")
 	}
 	if sessionID == "" || strings.TrimSpace(text) == "" {
@@ -441,6 +441,11 @@ func scanMode(ctx context.Context, executor sessionExecutor, paths []source, pro
 	if err != nil && !ingest.IsSourceReadError(err) {
 		return result, err
 	}
+	for _, p := range scanned {
+		if p.client == ingest.Antigravity {
+			seen[p.path] = true
+		}
+	}
 	if err = removeMissing(seen); err != nil {
 		return result, err
 	}
@@ -472,7 +477,7 @@ func sessionSources(home string, prepared []ingest.Source) ([]source, error) {
 	}
 	paths := make([]source, 0, len(prepared))
 	for _, item := range prepared {
-		paths = append(paths, source{client: item.Client, path: item.Path, priority: item.Priority, identity: item.Identity, size: item.Size, modifiedAt: item.ModifiedAt, changedAt: item.ChangedAt, stable: item.Stable, readError: item.ReadError})
+		paths = append(paths, source{client: item.Client, path: item.Path, priority: item.Priority, identity: item.Identity, size: item.Size, modifiedAt: item.ModifiedAt, changedAt: item.ChangedAt, stable: item.Stable, readError: item.ReadError, native: item.Native})
 	}
 	sort.Slice(paths, func(i, j int) bool {
 		if paths[i].priority != paths[j].priority {
@@ -529,7 +534,7 @@ func observedUnchanged(src source, state sourceState, path string) bool {
 
 func plannedReadRange(ctx context.Context, executor sessionExecutor, src source) (ingest.ReadRange, bool, error) {
 	path := filepath.Clean(src.path)
-	if src.readError != nil || ingest.CompressedIdentity(src.identity) {
+	if src.readError != nil || src.native != nil || ingest.CompressedIdentity(src.identity) {
 		return ingest.ReadRange{}, false, nil
 	}
 	state, found, err := loadSource(ctx, executor, path)
@@ -584,6 +589,9 @@ type source struct {
 	changedAt         int64
 	stable            bool
 	readError         error
+	native            *ingest.AntigravitySource
+	// Rebuild removes the checkpoint in its transaction before reading the source.
+	rebuildPriorIdentity string
 	// bounded marks a source of an accepted inventory: no read passes its
 	// captured size, so an append after capture is left to the next round.
 	bounded bool
@@ -591,7 +599,7 @@ type source struct {
 
 func (src source) observed() ingest.Source {
 	return ingest.Source{Client: src.client, Path: src.path, Priority: src.priority,
-		Identity: src.identity, Size: src.size, ModifiedAt: src.modifiedAt, ChangedAt: src.changedAt, Stable: src.stable}
+		Identity: src.identity, Size: src.size, ModifiedAt: src.modifiedAt, ChangedAt: src.changedAt, Stable: src.stable, Native: src.native, ReadError: src.readError}
 }
 
 type sourceState struct {
@@ -684,6 +692,11 @@ func commitUnchangedSessionCoverageTx(ctx context.Context, tx *sql.Tx, sources [
 	}
 	defer coverage.Close()
 	for _, src := range sources {
+		if src.native != nil {
+			if err = ingest.Validate(src.observed()); err != nil {
+				return ingest.SourceFailure(src.observed(), err)
+			}
+		}
 		var cursor int64
 		if err = lookup.QueryRowContext(ctx, src.path, src.identity, src.size, ParserVersion, src.modifiedAt, src.changedAt).Scan(&cursor); errors.Is(err, sql.ErrNoRows) {
 			// The checkpoint no longer matches the observation it covers.
@@ -710,6 +723,11 @@ func scanSourceExecWithCoordinator(ctx context.Context, executor sessionExecutor
 	if !changed && update.movedFrom == "" {
 		return false, 0, nil
 	}
+	if src.native != nil {
+		if err := validateSourceUpdate(ctx, executor, update); err != nil {
+			return false, 0, err
+		}
+	}
 	docs, err := applySourceUpdate(ctx, executor, update)
 	if err != nil {
 		return false, 0, err
@@ -729,6 +747,9 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	path := filepath.Clean(src.path)
 	if src.readError != nil {
 		return sourceUpdate{}, false, ingest.SourceFailure(src.observed(), src.readError)
+	}
+	if src.native != nil {
+		return prepareAntigravity(ctx, executor, src)
 	}
 	state, found, err := loadSource(ctx, executor, path)
 	if err != nil {
@@ -1110,7 +1131,8 @@ func applySourceUpdate(ctx context.Context, executor sessionExecutor, update sou
 			return 0, err
 		}
 	}
-	if previous := update.precondition.state; update.appendOnly && tailAt(previous.cursor, previous.tailHash) == "" {
+	if previous := update.precondition.state; update.appendOnly && !ingest.IsAntigravitySourceIdentity(update.state.identity) &&
+		tailAt(previous.cursor, previous.tailHash) == "" {
 		// A legacy writer may have left complete bits on metadata it changed.
 		// Keep those facts eligible for bounded repair when this append upgrades the anchor.
 		if _, err := executor.ExecContext(ctx, `UPDATE session_metadata SET record_facts=record_facts&? WHERE source_path=?`,
@@ -1243,12 +1265,25 @@ func FinalizeInventory(ctx context.Context, db *sql.DB, home string, sources []i
 // read, so each path is checked again before its text goes.
 func removeMissingSourcesExec(ctx context.Context, executor sessionExecutor, home string, seen map[string]bool) error {
 	missing, err := fileSourcePaths(ctx, executor, func(path string) bool {
-		return !seen[path] && ingest.SourceGone(ingest.SourceClient(home, path), path, seen, os.Stat)
+		return !seen[path] && ingest.DiscoveredSourceGone(home, path, seen, os.Stat)
 	})
 	if err != nil {
 		return err
 	}
-	return deleteSources(ctx, executor, missing)
+	var native []string
+	for _, path := range missing {
+		if ingest.SourceClient(home, path) == ingest.Antigravity {
+			native = append(native, path)
+		}
+	}
+	var proof *ingest.AntigravityDeletionProof
+	if len(native) > 0 {
+		proof = ingest.CaptureAntigravityDeletion(home)
+	}
+	if err := deleteSources(ctx, executor, missing); err != nil {
+		return err
+	}
+	return proof.Validate(native)
 }
 
 // fileSourcePaths lists the selected registered sources that are files.
@@ -1969,14 +2004,20 @@ func insertResult(ctx context.Context, executor sessionExecutor, r Result) error
 	if err := insertDocuments(ctx, executor, r.SourcePath, r.Documents); err != nil {
 		return err
 	}
+	// Native timestamps are canonical UTC. Dropping the suffix makes a
+	// whole second sort before its fractional instants, at full precision.
 	_, err := executor.ExecContext(ctx, `INSERT INTO session_metadata(source_path,client,session_id,project,model,parser_version,first_at,last_at,record_facts,parent_id,custom_title,ai_title)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_path,client,session_id) DO UPDATE SET
 project_root=CASE WHEN excluded.project IN ('',session_metadata.project) THEN session_metadata.project_root ELSE '' END,
 project=CASE WHEN excluded.project='' THEN session_metadata.project ELSE excluded.project END,
 model=CASE WHEN excluded.model='' THEN session_metadata.model ELSE excluded.model END,
 parser_version=excluded.parser_version,
-first_at=CASE WHEN session_metadata.first_at='' OR (excluded.first_at<>'' AND excluded.first_at<session_metadata.first_at) THEN excluded.first_at ELSE session_metadata.first_at END,
-last_at=CASE WHEN excluded.last_at>session_metadata.last_at THEN excluded.last_at ELSE session_metadata.last_at END,
+first_at=CASE WHEN session_metadata.first_at='' OR (excluded.first_at<>'' AND
+	CASE WHEN excluded.client='antigravity' THEN rtrim(excluded.first_at,'Z')<rtrim(session_metadata.first_at,'Z')
+	ELSE excluded.first_at<session_metadata.first_at END) THEN excluded.first_at ELSE session_metadata.first_at END,
+last_at=CASE WHEN
+	CASE WHEN excluded.client='antigravity' THEN rtrim(excluded.last_at,'Z')>rtrim(session_metadata.last_at,'Z')
+	ELSE excluded.last_at>session_metadata.last_at END THEN excluded.last_at ELSE session_metadata.last_at END,
 record_facts=(session_metadata.record_facts|(excluded.record_facts&~1)) &
 	CASE WHEN excluded.project IN ('',session_metadata.project) THEN -1 ELSE ~? END,
 parent_id=CASE WHEN session_metadata.parent_id='' THEN excluded.parent_id ELSE session_metadata.parent_id END,
@@ -2046,7 +2087,12 @@ func Search(ctx context.Context, db *sql.DB, query string) ([]Document, error) {
 	return searchDocuments(ctx, db, query)
 }
 
-const searchSQL = `WITH visible AS (SELECT m.source_path,m.client,m.session_id,row_number() OVER (PARTITION BY m.client,m.session_id ORDER BY s.priority DESC,m.source_path) AS n FROM session_metadata m JOIN session_sources s ON s.source_path=m.source_path) SELECT d.client,d.session_id,d.event_at,d.kind,d.text FROM session_documents d JOIN visible v ON v.source_path=d.source_path AND v.client=d.client AND v.session_id=d.session_id WHERE v.n=1 AND session_documents MATCH ? ORDER BY CASE WHEN d.event_at='' THEN 1 ELSE 0 END,d.event_at DESC,d.client,d.session_id,d.rowid`
+// The stored UTC RFC3339Nano values sort chronologically without the final Z,
+// including a whole second and fractional times of different lengths.
+const searchSQL = `WITH visible AS (SELECT m.source_path,m.client,m.session_id,row_number() OVER (PARTITION BY m.client,m.session_id ORDER BY s.priority DESC,m.source_path) AS n FROM session_metadata m JOIN session_sources s ON s.source_path=m.source_path)
+SELECT d.client,d.session_id,d.event_at,d.kind,d.text FROM session_documents d JOIN visible v ON v.source_path=d.source_path AND v.client=d.client AND v.session_id=d.session_id
+WHERE v.n=1 AND session_documents MATCH ?
+ORDER BY CASE WHEN d.event_at='' THEN 1 ELSE 0 END,rtrim(d.event_at,'Z') DESC,d.client,d.session_id,d.rowid`
 
 // List returns every visible session, newest first. Project labels are set by
 // ResolveProjects.
@@ -2139,8 +2185,8 @@ func ShowWithActivity(ctx context.Context, db *sql.DB, client, id string, includ
 	if err = docs.Err(); err != nil {
 		return r, err
 	}
-	// A projected OTel source has no file, so it has no activity details.
-	if includeActivity && !IsTelemetrySource(r.SourcePath) {
+	// Native activity is reduced during ingestion into the core database.
+	if includeActivity && client != ingest.Antigravity && !IsTelemetrySource(r.SourcePath) {
 		r.Activity, err = activity.ReadDetails(r.SourcePath, client, id)
 		if err == nil {
 			r.ActivitySummary = SummarizeActivity(r.Activity)
@@ -2240,6 +2286,13 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 	var retry []string
 	result, err := scan(ctx, tx, paths, options.Progress,
 		func(src source) (bool, int, error) {
+			if src.native.SummaryOnly() {
+				prior, _, err := loadSource(ctx, db, src.path)
+				if err != nil {
+					return false, 0, err
+				}
+				src.rebuildPriorIdentity = prior.identity
+			}
 			changed, documents, err := scanSourceExecWithCoordinator(ctx, tx, src, options.Coordinator)
 			if ctx.Err() == nil && ingest.IsSourceReadError(err) {
 				options.Failures.Remember(src.observed(), err, home, false)
@@ -2262,11 +2315,20 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 		return result, err
 	}
 	// The index before this transaction still holds the sources to keep.
+	var nativeRemovals []string
 	kept, err := fileSourcePaths(ctx, db, func(path string) bool {
-		return unread[path] || !rebuilt[path] && !ingest.SourceGone(ingest.SourceClient(home, path), path, unread, os.Stat)
+		keep := unread[path] || !rebuilt[path] && !ingest.DiscoveredSourceGone(home, path, unread, os.Stat)
+		if !keep && !rebuilt[path] && ingest.SourceClient(home, path) == ingest.Antigravity {
+			nativeRemovals = append(nativeRemovals, path)
+		}
+		return keep
 	})
 	if err != nil {
 		return result, err
+	}
+	var proof *ingest.AntigravityDeletionProof
+	if len(nativeRemovals) > 0 {
+		proof = ingest.CaptureAntigravityDeletion(home)
 	}
 	if err = keepRebuiltBirths(ctx, db, tx, rebuilt); err != nil {
 		return result, err
@@ -2278,6 +2340,9 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 		return result, err
 	}
 	if _, err = store.MintSessionIndexEpoch(ctx, tx); err != nil {
+		return ScanResult{}, err
+	}
+	if err = proof.Validate(nativeRemovals); err != nil {
 		return ScanResult{}, err
 	}
 	if err = tx.Commit(); err != nil {

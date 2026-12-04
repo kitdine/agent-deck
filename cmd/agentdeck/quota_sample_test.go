@@ -373,7 +373,7 @@ func TestQuotaValuationTextNamesReadingSources(t *testing.T) {
 	} {
 		lines := strings.Join(quotaValuationLines(&quota.ValuationResult{Status: quota.MeasurementActive, Windows: []quota.WindowValuation{{
 			Label: "5-hour", Before: &quota.ValuationReading{UsedPercent: 40, Source: source},
-		}}}, 200), "\n")
+		}}}, 200, quota.ClientClaude), "\n")
 		if !strings.Contains(lines, " · "+want) {
 			t.Fatalf("%s reading text = %s", source, lines)
 		}

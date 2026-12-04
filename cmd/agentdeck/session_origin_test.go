@@ -771,6 +771,7 @@ func TestUsageSignalsAndStatsApplySessionScopeOnlyToWorkAnalysis(t *testing.T) {
 	if result := runOriginCLI(t, state, "session", "scan"); result.exit != 0 {
 		t.Fatalf("scan = %#v", result)
 	}
+	waitForScanCheckpoint(t, state)
 	mustOriginOK(t, runOriginCLI(t, state, "--format", "json", "session", "classify", "signal-aux", "--client", "claude", "--set", "auxiliary"))
 	calls := func(scope string) (float64, map[string]any) {
 		t.Helper()
@@ -779,6 +780,7 @@ func TestUsageSignalsAndStatsApplySessionScopeOnlyToWorkAnalysis(t *testing.T) {
 			args = append(args, "--session-scope", scope)
 		}
 		envelope := mustOriginOK(t, runOriginCLI(t, state, args...))
+		waitForScanCheckpoint(t, state)
 		tooling := envelope["data"].(map[string]any)["tooling"].(map[string]any)
 		return tooling["calls"].(float64), envelope["session_selection"].(map[string]any)
 	}
@@ -795,6 +797,7 @@ func TestUsageSignalsAndStatsApplySessionScopeOnlyToWorkAnalysis(t *testing.T) {
 	if text.exit != 0 || !strings.HasPrefix(text.stdout, "Scope: work") {
 		t.Fatalf("signals text = %#v", text)
 	}
+	waitForScanCheckpoint(t, state)
 
 	totals := func(scope string) any {
 		envelope := mustOriginOK(t, runOriginCLI(t, state, "--format", "json", "usage", "stats", "--no-scan", "--period", "all", "--session-scope", scope))
@@ -921,7 +924,7 @@ func TestOriginSourceCountsUseTheSameVersionTolerantRule(t *testing.T) {
 	if sources[1]["background_sessions"] != float64(2) || sources[1]["otel_owned_sessions"] != float64(5) || sources[1]["rule_version"] != "codex-otel-tui-background-v1" {
 		t.Fatalf("counts %#v", sources[1])
 	}
-	if !reflect.DeepEqual(data["builtin_rules"], []any{"claude-mem-observer-path-v1", "claude-local-command-v2", "codex-guardian-review-v1", "claude-mem-sdk-map-v1", "codex-otel-tui-background-v1", "codex-otel-exec-work-v1", "default-work-v1"}) {
+	if !reflect.DeepEqual(data["builtin_rules"], []any{"claude-mem-observer-path-v1", "claude-local-command-v2", "codex-guardian-review-v1", "antigravity-brain-update-v1", "claude-mem-sdk-map-v1", "codex-otel-tui-background-v1", "codex-otel-exec-work-v1", "default-work-v1"}) {
 		t.Fatalf("rule order %#v", data)
 	}
 	text := runOriginCLI(t, state, "session", "origin-source", "status").stdout

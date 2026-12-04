@@ -59,34 +59,77 @@ func hasRefreshBudget(ctx context.Context, work time.Duration) bool {
 	return ok && ctx.Err() == nil && time.Until(d) >= work+RefreshReportBudget
 }
 
-// RunRefresh owns both branches until they have settled. The caller retains
-// the same refresh lock and open core through subsequent alert evaluation.
+// RunRefresh retains the Claude-only guard interface for older callers.
 func (s Scheduler) RunRefresh(ctx context.Context, root *RefreshCore, lock *store.Lock, trigger Trigger, gates map[Client]Reason) (RefreshCycle, *QuotaDeliveryGuard, error) {
+	if trigger == TriggerManual {
+		trigger = TriggerLegacyManual
+	}
+	cycle, guards, _, err := s.RunRefreshWithGuards(ctx, root, lock, trigger, gates)
+	return cycle, guards[ClientClaude], err
+}
+
+type RefreshDeliveryGuards map[Client]*QuotaDeliveryGuard
+
+type RefreshOutcome struct {
+	GateReasons               map[Client]Reason
+	antigravityQuotaCommitted bool
+}
+
+func (o RefreshOutcome) AllowsAlerts(client Client) bool {
+	reason, present := o.GateReasons[client]
+	// A Credits failure can accompany a committed primary quota result.
+	return present && (reason == "" || client == ClientAntigravity && o.antigravityQuotaCommitted)
+}
+
+// RunRefreshWithGuards owns the scheduled branches until they settle. The
+// caller retains the same refresh lock and open core through alert evaluation.
+func (s Scheduler) RunRefreshWithGuards(ctx context.Context, root *RefreshCore, lock *store.Lock, trigger Trigger, gates map[Client]Reason) (RefreshCycle, RefreshDeliveryGuards, RefreshOutcome, error) {
+	outcome := RefreshOutcome{GateReasons: gates}
 	allowed := func(c Client) bool {
 		r, ok := gates[c]
 		return ok && r == "" && (trigger != TriggerLocalOnly || c == ClientClaude)
 	}
-	if !allowed(ClientClaude) && !allowed(ClientCodex) {
-		return RefreshCycle{}, nil, nil
+	runCodex, runClaude := allowed(ClientCodex), allowed(ClientClaude)
+	_, runAntigravity := gates[ClientAntigravity]
+	if !runClaude && !runCodex && !runAntigravity {
+		return RefreshCycle{}, nil, outcome, nil
 	}
 	if root == nil || root.store != s.Store || !hasRefreshBudget(ctx, refreshPreparation+refreshProbes) {
-		return RefreshCycle{}, nil, store.ErrStateBusy
+		return RefreshCycle{}, nil, outcome, store.ErrStateBusy
 	}
 	// The root name may have changed between opening the core and acquiring
 	// the lock. Bind their directories before BeginRefreshCycle checks the entry.
 	if !lock.AcquiredIn(root.dir) {
-		return RefreshCycle{}, nil, store.ErrLockLost
+		return RefreshCycle{}, nil, outcome, store.ErrLockLost
 	}
 	cycle, err := s.Store.BeginRefreshCycle(ctx, lock, s.now())
 	if err != nil {
-		return RefreshCycle{}, nil, err
+		return RefreshCycle{}, nil, outcome, err
 	}
-	var guard *QuotaDeliveryGuard
+	var antigravityGuard *QuotaDeliveryGuard
+	var antigravityReason Reason
+	var antigravityErr error
+	antigravityDone := make(chan struct{})
+	go func() {
+		defer close(antigravityDone)
+		if runAntigravity {
+			antigravityGuard, antigravityReason, outcome.antigravityQuotaCommitted, antigravityErr = s.runScheduledAntigravity(ctx, cycle, root, trigger)
+		}
+	}()
+	previousManualPolicy := trigger.legacyProbeTrigger()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if runCodex {
+			s.runScheduledCodex(ctx, cycle, previousManualPolicy)
+		}
+	}()
+	var claudeGuard *QuotaDeliveryGuard
 	var guardErr error
-	if allowed(ClientClaude) {
+	if runClaude {
 		if hasRefreshBudget(ctx, refreshReconcileBudget+refreshProbes) {
 			var e error
-			guard, e = s.Store.reconcileQuotaDelivery(ctx, cycle, root)
+			claudeGuard, e = s.Store.reconcileQuotaDelivery(ctx, cycle, root)
 			if errors.Is(e, ErrQuotaDeliveryUnavailable) || errors.Is(e, ErrQuotaDeliveryBusy) {
 				guardErr = e
 			}
@@ -94,28 +137,69 @@ func (s Scheduler) RunRefresh(ctx context.Context, root *RefreshCore, lock *stor
 			guardErr = ErrQuotaDeliveryBusy
 		}
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if allowed(ClientCodex) {
-			s.runScheduledCodex(ctx, cycle, trigger)
-		}
-	}()
-	if guard != nil {
+	if claudeGuard != nil {
 		if _, busy := quotaProbeInFlight.LoadOrStore(ClientClaude, struct{}{}); !busy {
 			defer quotaProbeInFlight.Delete(ClientClaude)
 			var available bool
-			available, guardErr = s.runGuardedClaude(ctx, cycle, guard, trigger)
+			available, guardErr = s.runGuardedClaude(ctx, cycle, claudeGuard, previousManualPolicy)
 			if !available {
-				guard = nil
+				claudeGuard = nil
 			}
 		} else {
-			guard = nil
+			claudeGuard = nil
 		}
 	}
 	<-done
-	// A partial guard failure travels with the completed Codex branch.
-	return cycle, guard, guardErr
+	<-antigravityDone
+	if runAntigravity {
+		gates[ClientAntigravity] = antigravityReason
+	}
+	return cycle, RefreshDeliveryGuards{ClientClaude: claudeGuard, ClientAntigravity: antigravityGuard}, outcome, errors.Join(guardErr, antigravityErr)
+}
+
+func (s Scheduler) runScheduledAntigravity(ctx context.Context, cycle RefreshCycle, root *RefreshCore, trigger Trigger) (*QuotaDeliveryGuard, Reason, bool, error) {
+	if !hasRefreshBudget(ctx, refreshReconcileBudget+refreshGuardWait+refreshWriteAndCleanup) {
+		return nil, ReasonProbeFailed, false, ErrQuotaDeliveryBusy
+	}
+	guard, err := s.Store.reconcileClientQuotaDelivery(ctx, cycle, root, ClientAntigravity)
+	if err != nil {
+		return nil, ReasonProbeFailed, false, errors.Join(ErrQuotaDeliveryUnavailable, err)
+	}
+	reason, err := s.revalidateAntigravityLocal(ctx, guard)
+	if err != nil {
+		return nil, ReasonProbeFailed, false, errors.Join(ErrQuotaDeliveryUnavailable, err)
+	}
+	manual := trigger == TriggerManual
+	periodic := trigger == TriggerBackground
+	if !(manual && (reason == "" || reason == ReasonSignedOut) || periodic && reason == "") {
+		return guard, reason, false, nil
+	}
+	if _, busy := quotaProbeInFlight.LoadOrStore(ClientAntigravity, struct{}{}); busy {
+		if periodic {
+			return guard, reason, false, nil
+		}
+		return nil, ReasonProbeFailed, false, ErrQuotaDeliveryBusy
+	}
+	defer quotaProbeInFlight.Delete(ClientAntigravity)
+	reason, quotaCommitted, err := s.runAntigravityProbe(ctx, guard, trigger)
+	if errors.Is(err, errAntigravityRefreshInputsChanged) ||
+		reason == ReasonNonSubscription || reason == ReasonRouteConflict || reason == ReasonRouteUnknown {
+		// Publish a verified route or identity transition independently of the
+		// stale response, using the remaining write and report budget.
+		err = nil
+		quotaCommitted = false
+		if hasRefreshBudget(ctx, refreshGuardWait+refreshWriteAndCleanup) {
+			var local Reason
+			local, err = s.revalidateAntigravityLocal(ctx, guard)
+			if local != "" {
+				reason = local
+			}
+		}
+	}
+	if err != nil {
+		return nil, ReasonProbeFailed, false, errors.Join(ErrQuotaDeliveryUnavailable, err)
+	}
+	return guard, reason, quotaCommitted, nil
 }
 
 // Codex's two sides share a transport, never a cadence. Read their inputs

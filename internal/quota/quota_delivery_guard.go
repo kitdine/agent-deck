@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/store"
 	"golang.org/x/sys/unix"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -31,11 +32,16 @@ var (
 // retains its ownership session and refresh lock throughout the cycle. No
 // directory descriptor is retained between reconciliation and the transition.
 type QuotaDeliveryGuard struct {
-	cycle  RefreshCycle
-	root   string
-	id     string
-	inode  deliveryInode
-	syncFD func(int) error
+	cycle       RefreshCycle
+	root        string
+	id          string
+	inode       deliveryInode
+	syncFD      func(int) error
+	client      Client
+	tryOnly     bool
+	refreshCore *store.Store
+	refreshLock *store.Lock
+	anchor      *RefreshCore
 }
 
 // StateRootID is the decimal dev:ino of the verified physical state directory.
@@ -49,6 +55,10 @@ func (s *Store) ReconcileQuotaDelivery(ctx context.Context, cycle RefreshCycle) 
 }
 
 func (s *Store) reconcileQuotaDelivery(ctx context.Context, cycle RefreshCycle, anchor *RefreshCore) (*QuotaDeliveryGuard, error) {
+	return s.reconcileClientQuotaDelivery(ctx, cycle, anchor, ClientClaude)
+}
+
+func (s *Store) reconcileClientQuotaDelivery(ctx context.Context, cycle RefreshCycle, anchor *RefreshCore, client Client) (*QuotaDeliveryGuard, error) {
 	until := time.Now().Add(refreshGuardWait)
 	lookup, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
@@ -62,7 +72,7 @@ func (s *Store) reconcileQuotaDelivery(ctx context.Context, cycle RefreshCycle, 
 		}
 		return nil, ErrQuotaDeliveryUnavailable
 	}
-	g := &QuotaDeliveryGuard{cycle: cycle, root: filepath.Dir(path), syncFD: unix.Fsync}
+	g := &QuotaDeliveryGuard{cycle: cycle, root: filepath.Dir(path), syncFD: unix.Fsync, client: client, anchor: anchor}
 	if anchor != nil {
 		if anchor.store != s || anchor.root != g.root || anchor.id == "" {
 			return nil, ErrQuotaDeliveryUnavailable
@@ -70,11 +80,11 @@ func (s *Store) reconcileQuotaDelivery(ctx context.Context, cycle RefreshCycle, 
 		g.id = anchor.id
 	}
 	err := g.acquire(ctx, until, true, func(lock heldDeliveryGuard) error {
-		state, err := s.CommittedClaudeContext(ctx, cycle)
+		state, err := s.committedDeliveryContext(ctx, cycle, client)
 		if err != nil {
 			return ErrQuotaDeliveryUnavailable
 		}
-		if current, ok := readQuotaEpoch(lock.dir); !ok || current != state.Generation {
+		if current, ok := g.layout().readEpoch(lock.dir); !ok || current != state.Generation {
 			if err := g.publish(lock, state.Generation); err != nil {
 				return err
 			}
@@ -90,6 +100,20 @@ func (s *Store) reconcileQuotaDelivery(ctx context.Context, cycle RefreshCycle, 
 		return nil, err
 	}
 	return g, nil
+}
+
+func (s *Store) committedDeliveryContext(ctx context.Context, cycle RefreshCycle, client Client) (ClaudeContext, error) {
+	if client == ClientClaude {
+		return s.CommittedClaudeContext(ctx, cycle)
+	}
+	return readQuota(s.db, ctx, func(r *SnapshotReader) (ClaudeContext, error) {
+		current, err := currentQuotaCycle(ctx, r.tx, cycle)
+		if err != nil || !current {
+			return ClaudeContext{}, ErrQuotaDeliveryUnavailable
+		}
+		state, _, err := readClientQuotaContext(ctx, r.tx, client)
+		return state, err
+	})
 }
 
 // ApplyClaudeIdentity acquires the bound guard file before entering the frozen
@@ -146,7 +170,9 @@ func (g *QuotaDeliveryGuard) acquire(ctx context.Context, until time.Time, initi
 		return err
 	}
 	if initialize && g.cycle.owner == nil {
-		return ErrQuotaDeliveryUnavailable
+		if g.refreshCore == nil || g.refreshCore.CheckQuotaRefreshLock(g.refreshLock) != nil {
+			return ErrQuotaDeliveryUnavailable
+		}
 	}
 	if g.cycle.owner != nil {
 		if err := g.cycle.owner.checkCycle(g.cycle); err != nil {
@@ -181,17 +207,18 @@ func (g *QuotaDeliveryGuard) acquire(ctx context.Context, until time.Time, initi
 	if err != nil {
 		return err
 	}
-	inode, ok, err := deliveryBinding(dir)
+	names := g.layout()
+	inode, ok, err := names.binding(dir)
 	if err != nil || !ok || (g.inode != (deliveryInode{}) && g.inode != inode) {
 		return ErrQuotaDeliveryUnavailable
 	}
-	if err := checkDeliveryEntry(dir, deliveryName, inode, 1); err != nil {
+	if err := checkDeliveryEntry(dir, names.lock, inode, 1); err != nil {
 		return err
 	}
 	if err = a.budget(); err != nil {
 		return err
 	}
-	file, err := unix.Openat(dir, deliveryName, deliveryOpenFlags, 0)
+	file, err := unix.Openat(dir, names.lock, deliveryOpenFlags, 0)
 	if err != nil {
 		return ErrQuotaDeliveryUnavailable
 	}
@@ -207,6 +234,9 @@ func (g *QuotaDeliveryGuard) acquire(ctx context.Context, until time.Time, initi
 		}
 		if err != unix.EWOULDBLOCK && err != unix.EINTR {
 			return ErrQuotaDeliveryUnavailable
+		}
+		if g.tryOnly {
+			return ErrQuotaDeliveryBusy
 		}
 		select {
 		case <-ctx.Done():
@@ -226,9 +256,10 @@ func (g *QuotaDeliveryGuard) acquire(ctx context.Context, until time.Time, initi
 	return body(held)
 }
 
-// verifyAlertGuard checks the cycle's bound inode for an output proof. A
-// valid guard may be held by the App, so this inspection takes no flock.
-func (g *QuotaDeliveryGuard) verifyAlertGuard(ctx context.Context) error {
+// inspectAlertGuard gives Claude's read-only proof access to the bound files
+// even while a notifier holds the valid guard. The notifier and writers
+// acquire the lock for their own operations.
+func (g *QuotaDeliveryGuard) inspectAlertGuard(ctx context.Context, read func(heldDeliveryGuard) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -236,29 +267,24 @@ func (g *QuotaDeliveryGuard) verifyAlertGuard(ctx context.Context) error {
 	if err != nil || root != g.root {
 		return ErrQuotaDeliveryUnavailable
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	dir, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return ErrQuotaDeliveryUnavailable
 	}
 	defer unix.Close(dir)
-	if err := checkDeliveryEntry(dir, deliveryName, g.inode, 1); err != nil {
+	name := g.layout().lock
+	if err := checkDeliveryEntry(dir, name, g.inode, 1); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	file, err := unix.Openat(dir, deliveryName, deliveryOpenFlags, 0)
+	file, err := unix.Openat(dir, name, deliveryOpenFlags, 0)
 	if err != nil {
 		return ErrQuotaDeliveryUnavailable
 	}
 	defer unix.Close(file)
-	if err := g.verify(heldDeliveryGuard{dir: dir, file: file, rootID: g.id, inode: g.inode}); err != nil {
-		return err
-	}
-	return ctx.Err()
+	return read(heldDeliveryGuard{dir: dir, file: file, rootID: g.id, inode: g.inode})
 }
 
 func (g *QuotaDeliveryGuard) checkDirectory(fd int) (string, error) {
@@ -277,7 +303,11 @@ func (g *QuotaDeliveryGuard) checkDirectory(fd int) (string, error) {
 }
 
 func readQuotaEpoch(dir int) (Generation, bool) {
-	fd, err := unix.Openat(dir, quotaEpochName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	return (deliveryLayout{epoch: quotaEpochName}).readEpoch(dir)
+}
+
+func (names deliveryLayout) readEpoch(dir int) (Generation, bool) {
+	fd, err := unix.Openat(dir, names.epoch, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return 0, false
 	}
@@ -306,7 +336,8 @@ func (g *QuotaDeliveryGuard) publish(lock heldDeliveryGuard, next Generation) er
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return ErrQuotaDeliveryUnavailable
 	}
-	tmp := "." + quotaEpochName + "-" + hex.EncodeToString(nonce[:])
+	epoch := g.layout().epoch
+	tmp := "." + epoch + "-" + hex.EncodeToString(nonce[:])
 	fd, err := unix.Openat(dir, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
 		return ErrQuotaDeliveryUnavailable
@@ -327,7 +358,7 @@ func (g *QuotaDeliveryGuard) publish(lock heldDeliveryGuard, next Generation) er
 		err = g.syncFD(fd)
 	}
 	closeErr := unix.Close(fd)
-	if err != nil || closeErr != nil || g.verify(lock) != nil || unix.Renameat(dir, tmp, dir, quotaEpochName) != nil || g.syncFD(dir) != nil {
+	if err != nil || closeErr != nil || g.verify(lock) != nil || unix.Renameat(dir, tmp, dir, epoch) != nil || g.syncFD(dir) != nil {
 		return ErrQuotaDeliveryUnavailable
 	}
 	return g.verify(lock)

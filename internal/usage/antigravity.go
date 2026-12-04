@@ -1,0 +1,162 @@
+package usage
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"math"
+	"strconv"
+	"strings"
+
+	"github.com/kitdine/agent-deck/internal/activity"
+	"github.com/kitdine/agent-deck/internal/ingest"
+)
+
+var errAntigravityEventConflict = errors.New("conflicting Antigravity step evidence")
+
+// A legacy class:sub checkpoint has no proof of physical source ownership.
+func decodeAntigravityCursor(turn string) (key, class, intent string) {
+	key, pending, _ := strings.Cut(turn, ":")
+	class, intent, ok := strings.Cut(pending, ":")
+	if !ok || class == "" {
+		return "", "", ""
+	}
+	return key, class, intent
+}
+
+func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource) error {
+	entry := p.entry
+	src := entry.source()
+	checkpoint, err := loadUsageCheckpoint(ctx, s.Store.DB, entry.Path)
+	if err != nil {
+		return err
+	}
+	p.checkpoint, p.found = checkpoint, checkpoint.found
+	p.thread = sql.NullString{Valid: true}
+	p.priorStarted = checkpoint.started
+	p.state.session = src.Native.Summary.ID
+	cursorKey := src.Native.SessionCursorKey()
+	priorKey, priorClass, priorIntent := decodeAntigravityCursor(checkpoint.turn)
+	reuse := !p.forceRebuild && priorKey == cursorKey && checkpoint.parserVersion == ParserVersion &&
+		checkpoint.changed >= 0 && entry.Size >= checkpoint.size
+	if reuse && checkpoint.identity == entry.Identity && checkpoint.size == entry.Size &&
+		checkpoint.modified == entry.ModifiedAt && checkpoint.changed == entry.ChangedAt {
+		p.unchanged = true
+		return ingest.SourceFailure(src, ingest.Validate(src))
+	}
+	prior := ingest.AntigravityCheckpoint{Identity: checkpoint.identity}
+	if reuse {
+		prior.Cursor, prior.Prefix = checkpoint.cursor, checkpoint.hash
+	}
+	var machine string
+	messageClass, intent := activity.MessageClassNone, ""
+	restore := func() { messageClass, intent = priorClass, priorIntent }
+	capture, err := ingest.ResumeAntigravity(ctx, src, prior, restore, func(r ingest.AntigravityRecord) {
+		if r.Kind == "USER_INPUT" {
+			messageClass, intent = activity.ScanMessage(r.Text)
+		}
+		if r.Kind != "PLANNER_RESPONSE" {
+			return
+		}
+		if r.At == "" || r.Step == nil || *r.Step >= math.MaxInt {
+			p.r["unsupported"]++
+			return
+		}
+		id := strconv.FormatInt(*r.Step, 10)
+		key := ingest.AntigravityEventKey(p.state.session, id)
+		turn := int(*r.Step) + 1
+		zero := int64(0)
+		facts := &RequestFacts{
+			Source: "antigravity_jsonl", Association: "planner_response", ObservedAt: r.At,
+			InputTokens: r.Input, CachedReadTokens: r.CacheRead, OutputTokens: r.Output,
+			ContextInputTokens: r.LogicalInput, CacheWriteTokens: &zero,
+		}
+		tokens := make(map[string]int64, 3)
+		for component, value := range map[string]*int64{"input_tokens": r.Input, "cache_read_tokens": r.CacheRead, "output_tokens": r.Output} {
+			if value != nil {
+				tokens[component] = *value
+			}
+		}
+		p.events = append(p.events, Event{
+			Key: key, Client: ingest.Antigravity, SessionID: p.state.session, EventID: id,
+			EventAt: r.At, Model: r.Model, SourcePath: entry.Path, SourceOffset: r.Offset,
+			TurnIndex: turn, Tokens: tokens, Facts: facts,
+		})
+		p.state.startedAt = earlierSessionStart(p.state.startedAt, r.At)
+		p.state.signals = append(p.state.signals, turnSignal{
+			client: ingest.Antigravity, session: p.state.session, turnIndex: turn, startedAt: r.At,
+			messageClass: messageClass, intentSub: intent, sourceOffset: r.Offset,
+		})
+		messageClass, intent = activity.MessageClassNone, ""
+		if len(r.Tools) != 0 {
+			if machine == "" {
+				machine = s.activityMachineIdentity(ctx)
+			}
+			p.tools = append(p.tools, activity.AntigravityCalls(key, p.state.session, r.Model, r.At,
+				entry.Path, src.Native.Summary.Project, machine, r.Offset, turn, r.Tools)...)
+		}
+	})
+	if err != nil {
+		return ingest.SourceFailure(src, err)
+	}
+	if capture.Conflict {
+		p.r["native_conflicts"]++
+	}
+	p.cursor, p.anchorHash = capture.Cursor, capture.Prefix
+	p.state.turn = cursorKey + ":" + messageClass + ":" + intent
+	p.readBytes = capture.Cursor
+	if capture.Append {
+		p.readBytes -= prior.Cursor
+	}
+	p.validateCaptured = func() error { return ingest.SourceFailure(src, capture.Validate()) }
+	return nil
+}
+
+// Merge newly established components without replacing previously verified
+// values. A conflicting replay cannot mutate the historical request.
+func mergeAntigravityRequest(event *Event, at, model string, stored sql.NullString) error {
+	if at != event.EventAt || model != "" && event.Model != "" && model != event.Model {
+		return errAntigravityEventConflict
+	}
+	if model != "" {
+		event.Model = model
+	}
+	if !stored.Valid || event.Facts == nil {
+		return nil
+	}
+	var prior RequestFacts
+	if err := json.Unmarshal([]byte(stored.String), &prior); err != nil {
+		return err
+	}
+	facts := *event.Facts
+	tokens := make(map[string]int64, 3)
+	for _, component := range []struct {
+		name    string
+		prior   *int64
+		current **int64
+	}{
+		{"input_tokens", prior.InputTokens, &facts.InputTokens},
+		{"cache_read_tokens", prior.CachedReadTokens, &facts.CachedReadTokens},
+		{"output_tokens", prior.OutputTokens, &facts.OutputTokens},
+	} {
+		if component.prior != nil {
+			if *component.current != nil && **component.current != *component.prior {
+				return errAntigravityEventConflict
+			}
+			*component.current = component.prior
+		}
+		if *component.current != nil {
+			tokens[component.name] = **component.current
+		}
+	}
+	if facts.InputTokens != nil && facts.CachedReadTokens != nil {
+		if *facts.InputTokens > math.MaxInt64-*facts.CachedReadTokens {
+			return errAntigravityEventConflict
+		}
+		total := *facts.InputTokens + *facts.CachedReadTokens
+		facts.ContextInputTokens = &total
+	}
+	event.Tokens, event.Facts = tokens, &facts
+	return nil
+}

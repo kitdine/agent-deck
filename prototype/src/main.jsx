@@ -4,6 +4,7 @@ import { App } from "./App.jsx";
 import { WidgetGallery } from "./Widgets.jsx";
 import { StateBoard } from "./States.jsx";
 import { CliSurface } from "./Cli.jsx";
+import { AntigravityCli } from "./AntigravityCli.jsx";
 import { PricingSpecimens } from "./PricingSpecimens.jsx";
 import { Cases } from "./Cases.jsx";
 import { runCase } from "./menubarCases.js";
@@ -14,11 +15,13 @@ import { runProbe } from "./probe.js";
 import { runScanProbe } from "./scan-probe.js";
 import { runHealthRecoveryProbe } from "./health-recovery-probe.js";
 
-const surface = new URLSearchParams(window.location.search).get("surface");
+const params = new URLSearchParams(window.location.search);
+const surface = params.get("surface");
 const Surface =
   surface === "cases" ? Cases :
   surface === "pricing-menubar" ? PricingSpecimens :
-    surface === "widgets" ? WidgetGallery : surface === "states" ? StateBoard : surface === "cli" ? CliSurface : App;
+    surface === "widgets" ? WidgetGallery : surface === "states" ? StateBoard :
+      surface === "cli" ? (params.has("agyCli") ? AntigravityCli : CliSurface) : App;
 
 if (import.meta.env.DEV && new URLSearchParams(window.location.search).get("widgetContrast") === "1") {
   import("./widget-contrast-probe.js").then(({ runWidgetContrastProbe }) => runWidgetContrastProbe());

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -9,15 +10,16 @@ import (
 )
 
 type quotaValuationText struct {
-	summary []priceTextField
-	details []priceTextField
+	summary      []priceTextField
+	details      []priceTextField
+	preserveCase bool
 }
 
-func quotaValuationFields(value *quota.ValuationResult) quotaValuationText {
+func quotaValuationFields(value *quota.ValuationResult, client quota.Client) quotaValuationText {
 	if value == nil {
 		return quotaValuationText{}
 	}
-	report := quotaValuationText{}
+	report := quotaValuationText{preserveCase: client == quota.ClientAntigravity}
 	switch value.Status {
 	case quota.MeasurementMissing:
 		message := "No saved measurement"
@@ -28,10 +30,19 @@ func quotaValuationFields(value *quota.ValuationResult) quotaValuationText {
 		return report
 	case quota.MeasurementActive:
 		report.summary = append(report.summary, priceTextField{"Quota valuation", "Measurement in progress · finish to see window changes"})
+	case quota.MeasurementPendingStart:
+		report.summary = append(report.summary, priceTextField{"Quota valuation", "Waiting for a start reading"})
+	case quota.MeasurementPendingFinish:
+		report.summary = append(report.summary, priceTextField{"Quota valuation", "Waiting for a finish reading"})
 	case quota.MeasurementComplete:
 		message := "Measurement complete"
 		if value.Coverage == quota.CoveragePortion {
 			message = "Measured portion"
+			if report.preserveCase && slices.ContainsFunc(value.Windows, func(w quota.WindowValuation) bool {
+				return w.Before != nil && w.After != nil && w.Before.Source != w.After.Source
+			}) {
+				message = "Measurement complete"
+			}
 		}
 		if len(value.Windows) == 0 {
 			message += " · No comparable windows"
@@ -68,11 +79,11 @@ func quotaValuationFields(value *quota.ValuationResult) quotaValuationText {
 	return report
 }
 
-func quotaValuationLines(value *quota.ValuationResult, width int) []string {
-	report := quotaValuationFields(value)
+func quotaValuationLines(value *quota.ValuationResult, width int, client quota.Client) []string {
+	report := quotaValuationFields(value, client)
 	var lines []string
 	for _, field := range append(report.summary, report.details...) {
-		lines = append(lines, sessionShowPricingFieldLines(field, width)...)
+		lines = append(lines, sessionShowPricingFieldLinesWithCase(field, width, report.preserveCase)...)
 	}
 	return lines
 }
@@ -136,6 +147,10 @@ func quotaReadingSource(source quota.Source) string {
 		return "Claude local cache"
 	case quota.SourceCodex:
 		return "Codex rate limits"
+	case quota.SourceAntigravityStatusLine:
+		return "Antigravity status line"
+	case quota.SourceAntigravityQuota:
+		return "Antigravity /quota"
 	default:
 		return "Source unavailable"
 	}

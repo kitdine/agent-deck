@@ -27,6 +27,10 @@ const (
 	FactTitlesDropped
 	// FactProjectWorktree marks a resolved project root from a gitdir pointer.
 	FactProjectWorktree
+	// FactAntigravityBrainUpdate marks an explicitly typed native maintenance trajectory.
+	FactAntigravityBrainUpdate
+	// FactAntigravityUserInput preserves work when a maintenance trajectory also has prompts.
+	FactAntigravityUserInput
 )
 
 // LocalCommandsOnly reports a fully read copy that holds local commands and

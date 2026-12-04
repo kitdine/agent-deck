@@ -7,7 +7,8 @@ import (
 )
 
 func TestScheduledCodexIndependentCadence(t *testing.T) {
-	ctx, r, lock := refreshFixture(t)
+	_, r, lock := refreshFixture(t)
+	ctx := t.Context()
 	t0 := time.Now().UTC()
 	now := t0
 	s := Scheduler{Store: r.store, Interval: time.Minute, MaxBackoff: time.Hour, Now: func() time.Time { return now }}
@@ -27,7 +28,7 @@ func TestScheduledCodexIndependentCadence(t *testing.T) {
 			}
 			return res
 		}
-		if _, _, err := s.RunRefresh(ctx, r, lock, trigger, map[Client]Reason{ClientCodex: ""}); err != nil {
+		if _, _, err := s.RunRefresh(refreshContext(t), r, lock, trigger, map[Client]Reason{ClientCodex: ""}); err != nil {
 			t.Fatal(err)
 		}
 		if (n == 1) != (id || us) || n > 1 {
@@ -77,7 +78,8 @@ func TestScheduledCodexIndependentCadence(t *testing.T) {
 }
 
 func TestScheduledCodexLegacyProbeSkipsIdentityOnly(t *testing.T) {
-	ctx, root, lock := refreshFixture(t)
+	_, root, lock := refreshFixture(t)
+	ctx := t.Context()
 	firstAt := time.Now().UTC()
 	now := firstAt
 	calls := 0
@@ -91,7 +93,7 @@ func TestScheduledCodexLegacyProbeSkipsIdentityOnly(t *testing.T) {
 		},
 	}
 	gates := map[Client]Reason{ClientCodex: ""}
-	if _, _, err := scheduler.RunRefresh(ctx, root, lock, TriggerBackground, gates); err != nil {
+	if _, _, err := scheduler.RunRefresh(refreshContext(t), root, lock, TriggerBackground, gates); err != nil {
 		t.Fatal(err)
 	}
 	before, err := scheduler.scheduleState(ctx, ClientCodex)
@@ -104,7 +106,7 @@ func TestScheduledCodexLegacyProbeSkipsIdentityOnly(t *testing.T) {
 
 	// Usage is fresh and no identity has ever been probed.
 	now = firstAt.Add(time.Second)
-	if _, _, err := scheduler.RunRefresh(ctx, root, lock, TriggerBackground, gates); err != nil {
+	if _, _, err := scheduler.RunRefresh(refreshContext(t), root, lock, TriggerBackground, gates); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 {

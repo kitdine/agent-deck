@@ -37,6 +37,7 @@ var builtinRules = []BuiltinRule{
 	{RuleClaudeMemObserverPathV1, 5, ClassAuxiliary, "Recorded working directory inside claude-mem's observer-sessions directory.", hasAuxiliary(RuleClaudeMemObserverPathV1)},
 	{RuleClaudeLocalCommandV2, 6, ClassAuxiliary, "Claude SDK session at the root directory that holds only local commands, without a prompt or a model call.", hasAuxiliary(RuleClaudeLocalCommandV2)},
 	{RuleCodexGuardianReviewV1, 7, ClassAuxiliary, "Codex automatic review declared by its session metadata.", hasAuxiliary(RuleCodexGuardianReviewV1)},
+	{RuleAntigravityBrainUpdateV1, 8, ClassAuxiliary, "Antigravity conversation with a dedicated native brain-update trajectory.", hasAuxiliary(RuleAntigravityBrainUpdateV1)},
 	{RuleClaudeMemSDKMapV1, 10, ClassAuxiliary, "Exact mapping from the enabled optional claude-mem adapter.", hasAuxiliary(RuleClaudeMemSDKMapV1)},
 	{RuleCodexOTelTUIBackgroundV1, 20, ClassAuxiliary, "Inferred from an OTel-owned Codex TUI conversation without JSONL; a rollout-less main conversation can also match.", hasAuxiliary(RuleCodexOTelTUIBackgroundV1)},
 	{RuleCodexOTelExecWorkV1, 30, ClassWork, "Work by default for an OTel-owned Codex exec conversation; background Memories work can also match.", func(a Assessment) bool { return a.FallbackRule == RuleCodexOTelExecWorkV1 }},

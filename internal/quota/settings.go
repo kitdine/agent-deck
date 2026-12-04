@@ -2,12 +2,15 @@ package quota
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 // The quota preferences live in the core state's settings table (wire-and-cli
@@ -15,13 +18,14 @@ import (
 // desktop's quota refresh read one authority. An absent key means the product
 // default.
 const (
-	settingProbeEnabled      = "quota.probe"
-	settingProbeClients      = "quota.probe.clients"
-	settingProbeInterval     = "quota.interval"
-	settingAlertsEnabled     = "quota.alerts"
-	settingAlertThresholds   = "quota.thresholds"
-	settingResetNotice       = "quota.reset_notice"
-	settingStatusLineConsent = "quota.statusline"
+	settingProbeEnabled                 = "quota.probe"
+	settingProbeClients                 = "quota.probe.clients"
+	settingProbeInterval                = "quota.interval"
+	settingAlertsEnabled                = "quota.alerts"
+	settingAlertThresholds              = "quota.thresholds"
+	settingResetNotice                  = "quota.reset_notice"
+	settingStatusLineConsent            = "quota.statusline"
+	settingAntigravityStatusLineConsent = "quota.statusline.antigravity"
 )
 
 // ProbeIntervals are C9's three selectable background cadences.
@@ -32,13 +36,14 @@ var AlertThresholdChoices = []float64{75, 90}
 
 // Settings is the subscription-quota settings group.
 type Settings struct {
-	ProbeEnabled      bool
-	ProbeClients      []Client
-	ProbeInterval     time.Duration
-	AlertsEnabled     bool
-	AlertThresholds   []float64
-	ResetNotice       bool
-	StatusLineConsent bool
+	ProbeEnabled                 bool
+	ProbeClients                 []Client
+	ProbeInterval                time.Duration
+	AlertsEnabled                bool
+	AlertThresholds              []float64
+	ResetNotice                  bool
+	StatusLineConsent            bool
+	AntigravityStatusLineConsent bool
 }
 
 // DefaultSettings is the product default: the three switches off
@@ -56,6 +61,17 @@ func (s Settings) ClientEnabled(client Client) bool {
 	return slices.Contains(s.ProbeClients, client)
 }
 
+func (s Settings) CaptureConsent(client Client) bool {
+	switch client {
+	case ClientClaude:
+		return s.StatusLineConsent
+	case ClientAntigravity:
+		return s.AntigravityStatusLineConsent
+	default:
+		return false
+	}
+}
+
 // AlertConfig projects the alert half for DueAlerts.
 func (s Settings) AlertConfig() AlertConfig {
 	return AlertConfig{Enabled: s.AlertsEnabled, Thresholds: slices.Clone(s.AlertThresholds), ResetNotice: s.ResetNotice}
@@ -65,18 +81,21 @@ func (s Settings) AlertConfig() AlertConfig {
 // while reading is off (requirements.md clause 14), an interval outside C9's
 // three values, and thresholds outside the offered choices.
 func (s Settings) Validate() error {
-	if s.StatusLineConsent && !s.ProbeEnabled {
+	if (s.StatusLineConsent || s.AntigravityStatusLineConsent) && !s.ProbeEnabled {
 		return errors.New("status-line consent requires quota reading to be on")
 	}
 	if s.StatusLineConsent && !s.ClientEnabled(ClientClaude) {
 		return errors.New("status-line consent requires Claude quota reading")
+	}
+	if s.AntigravityStatusLineConsent && !s.ClientEnabled(ClientAntigravity) {
+		return errors.New("status-line consent requires Antigravity quota reading")
 	}
 	if len(s.ProbeClients) == 0 {
 		return errors.New("at least one quota client is required")
 	}
 	seenClients := make(map[Client]bool, len(s.ProbeClients))
 	for _, client := range s.ProbeClients {
-		if client != ClientCodex && client != ClientClaude {
+		if client != ClientCodex && client != ClientClaude && client != ClientAntigravity {
 			return fmt.Errorf("unsupported quota client %q", client)
 		}
 		if seenClients[client] {
@@ -145,6 +164,7 @@ func LoadSettings(ctx context.Context, r SettingReader) (Settings, error) {
 		{settingAlertThresholds, func(value string) (err error) { s.AlertThresholds, err = ParseAlertThresholds(value); return err }},
 		{settingResetNotice, switchInto(&s.ResetNotice)},
 		{settingStatusLineConsent, switchInto(&s.StatusLineConsent)},
+		{settingAntigravityStatusLineConsent, switchInto(&s.AntigravityStatusLineConsent)},
 	} {
 		if err := load(step.key, step.apply); err != nil {
 			return Settings{}, err
@@ -161,23 +181,69 @@ func SaveSettings(ctx context.Context, w SettingStore, s Settings) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	return w.SetSettings(ctx, map[string]string{
-		settingProbeEnabled:      FormatSwitch(s.ProbeEnabled),
-		settingProbeClients:      FormatProbeClients(s.ProbeClients),
-		settingProbeInterval:     s.ProbeInterval.String(),
-		settingAlertsEnabled:     FormatSwitch(s.AlertsEnabled),
-		settingAlertThresholds:   FormatAlertThresholds(s.AlertThresholds),
-		settingResetNotice:       FormatSwitch(s.ResetNotice),
-		settingStatusLineConsent: FormatSwitch(s.StatusLineConsent),
+	values := settingsValues(s)
+	if !s.AntigravityStatusLineConsent {
+		_, exists, err := w.Setting(ctx, settingAntigravityStatusLineConsent)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			delete(values, settingAntigravityStatusLineConsent)
+		}
+	}
+	return w.SetSettings(ctx, values)
+}
+
+// SaveManagedSettings changes only the requested settings. The passive
+// capture watermark and consent change together under the refresh lock.
+func SaveManagedSettings(ctx context.Context, core *store.Store, lock *store.Lock, prior, next Settings, rebindAntigravity bool) error {
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if err := core.CheckQuotaRefreshLock(lock); err != nil {
+		return err
+	}
+	before, after := settingsValues(prior), settingsValues(next)
+	for key, value := range after {
+		if before[key] == value {
+			delete(after, key)
+		}
+	}
+	selected := next.ClientEnabled(ClientAntigravity)
+	wasSelected := prior.ClientEnabled(ClientAntigravity)
+	gateChanged := rebindAntigravity || prior.AntigravityStatusLineConsent != next.AntigravityStatusLineConsent ||
+		wasSelected != selected || selected && prior.ProbeEnabled != next.ProbeEnabled
+	if !gateChanged {
+		if len(after) == 0 {
+			return nil
+		}
+		return core.SetSettings(ctx, after)
+	}
+	return core.SetSettingsAnd(ctx, after, func(tx *sql.Tx) error {
+		stamp, stamped := refreshBootStamp()
+		return setAntigravityCaptureGate(ctx, tx, stamped && antigravityCaptureSelected(next), stamp)
 	})
+}
+
+func settingsValues(s Settings) map[string]string {
+	return map[string]string{
+		settingProbeEnabled:                 FormatSwitch(s.ProbeEnabled),
+		settingProbeClients:                 FormatProbeClients(s.ProbeClients),
+		settingProbeInterval:                s.ProbeInterval.String(),
+		settingAlertsEnabled:                FormatSwitch(s.AlertsEnabled),
+		settingAlertThresholds:              FormatAlertThresholds(s.AlertThresholds),
+		settingResetNotice:                  FormatSwitch(s.ResetNotice),
+		settingStatusLineConsent:            FormatSwitch(s.StatusLineConsent),
+		settingAntigravityStatusLineConsent: FormatSwitch(s.AntigravityStatusLineConsent),
+	}
 }
 
 func ParseProbeClients(value string) ([]Client, error) {
 	seen := map[Client]bool{}
 	for _, part := range strings.Split(value, ",") {
 		client := Client(strings.TrimSpace(part))
-		if client != ClientCodex && client != ClientClaude {
-			return nil, fmt.Errorf("%q is not codex, claude, or codex,claude", value)
+		if client != ClientCodex && client != ClientClaude && client != ClientAntigravity {
+			return nil, fmt.Errorf("%q is not a quota client selection (codex, claude, antigravity)", value)
 		}
 		if seen[client] {
 			return nil, fmt.Errorf("%q repeats quota client %q", value, client)
@@ -185,7 +251,7 @@ func ParseProbeClients(value string) ([]Client, error) {
 		seen[client] = true
 	}
 	clients := make([]Client, 0, len(seen))
-	for _, client := range []Client{ClientCodex, ClientClaude} {
+	for _, client := range []Client{ClientCodex, ClientClaude, ClientAntigravity} {
 		if seen[client] {
 			clients = append(clients, client)
 		}

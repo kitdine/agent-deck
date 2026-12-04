@@ -86,7 +86,7 @@ func (s *Service) sourceClient(source store.UnassessedSource) string {
 // is never recorded as carrying no identity. A missing source keeps the
 // identity its canonical rollout name proves.
 func (s *Service) assessSourceIdentity(source store.UnassessedSource) (string, bool) {
-	if s.sourceClient(source) == "claude" {
+	if client := s.sourceClient(source); client == "claude" || client == ingest.Antigravity || ingest.IsAntigravitySourceIdentity(source.Identity) {
 		return "", true
 	}
 	physical := ingest.RolloutPhysicalPath(source.Path, source.Identity)

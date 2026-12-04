@@ -1,9 +1,11 @@
 package quota
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -16,11 +18,13 @@ import (
 )
 
 const (
-	claudeIdentityKeyName   = "quota-identity.key"
-	claudeIdentityKeyPrefix = "." + claudeIdentityKeyName + "-"
-	claudeIdentityKeyMagic  = "AGENTDECK-QUOTA-IDENTITY-KEY\n"
-	claudeIdentityKeyV1     = 1
-	claudeIdentityKeySize   = 32
+	claudeIdentityKeyName      = "quota-identity.key"
+	claudeIdentityKeyPrefix    = "." + claudeIdentityKeyName + "-"
+	claudeIdentityKeyMagic     = "AGENTDECK-QUOTA-IDENTITY-KEY\n"
+	claudeIdentityKeyV1        = 1
+	claudeIdentityKeySize      = 32
+	antigravityIdentityKeyName = "quota-identity-antigravity.key"
+	antigravityIdentityDomain  = "agentdeck-quota-identity/v1\x00antigravity\x00"
 )
 
 var errInvalidClaudeIdentityKey = errors.New("invalid quota identity key")
@@ -97,11 +101,15 @@ func existingClaudeComparison(stateRoot, email, org string) *claudeComparison {
 }
 
 func readClaudeIdentityKey(dirFD int) (key [claudeIdentityKeySize]byte, err error) {
-	fd, err := unix.Openat(dirFD, claudeIdentityKeyName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	return readIdentityKey(dirFD, claudeIdentityKeyName)
+}
+
+func readIdentityKey(dirFD int, name string) (key [claudeIdentityKeySize]byte, err error) {
+	fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return key, err
 	}
-	file := os.NewFile(uintptr(fd), claudeIdentityKeyName)
+	file := os.NewFile(uintptr(fd), name)
 	defer file.Close()
 	return readClaudeIdentityKeyFile(file)
 }
@@ -124,11 +132,15 @@ func readClaudeIdentityKeyFile(file *os.File) (key [claudeIdentityKeySize]byte, 
 }
 
 func createClaudeIdentityKey(dirFD int) error {
+	return createIdentityKey(dirFD, claudeIdentityKeyName)
+}
+
+func createIdentityKey(dirFD int, keyName string) error {
 	var random [claudeIdentityKeySize + 16]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return err
 	}
-	name := claudeIdentityKeyPrefix + hex.EncodeToString(random[claudeIdentityKeySize:])
+	name := "." + keyName + "-" + hex.EncodeToString(random[claudeIdentityKeySize:])
 	fd, err := unix.Openat(dirFD, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
 		return err
@@ -150,10 +162,51 @@ func createClaudeIdentityKey(dirFD int) error {
 		return err
 	}
 	// Linking never overwrites a winner, including an invalid existing key.
-	if err := unix.Linkat(dirFD, name, dirFD, claudeIdentityKeyName, 0); err != nil && !errors.Is(err, unix.EEXIST) {
+	if err := unix.Linkat(dirFD, name, dirFD, keyName, 0); err != nil && !errors.Is(err, unix.EEXIST) {
 		return err
 	}
 	return unix.Fsync(dirFD)
+}
+
+func antigravityKeyID(key [claudeIdentityKeySize]byte) string {
+	return antigravityIdentityMAC(key, "key-id/v1")[:16]
+}
+
+func antigravityIdentityMAC(key [claudeIdentityKeySize]byte, input string) string {
+	mac := hmac.New(sha256.New, key[:])
+	_, _ = io.WriteString(mac, antigravityIdentityDomain+input)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// AntigravityKeyState compares the snapshot's key ID with the local key.
+// Loss of access with no replacement supplies no positive reset evidence.
+func (r *SnapshotReader) AntigravityKeyState(ctx context.Context, stateRoot string) (current, replaced bool, err error) {
+	if r.version.Schema < identitySchemaVersion {
+		return false, false, nil
+	}
+	var id string
+	err = r.tx.QueryRowContext(ctx, "SELECT baseline_key_id FROM quota_identities WHERE client='antigravity'").Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil || id == "" {
+		return false, false, err
+	}
+	root, err := platform.GuardStateRoot(stateRoot)
+	if err != nil {
+		return false, false, nil
+	}
+	dir, err := openClaudeIdentityDir(root)
+	if err != nil {
+		return false, false, nil
+	}
+	defer dir.Close()
+	key, err := readIdentityKey(int(dir.Fd()), antigravityIdentityKeyName)
+	if err != nil {
+		return false, false, nil
+	}
+	matches := antigravityKeyID(key) == id
+	return matches, !matches, nil
 }
 
 func cleanAbandonedClaudeKeys(dir *os.File, now time.Time) {

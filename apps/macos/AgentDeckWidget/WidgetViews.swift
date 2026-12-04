@@ -96,18 +96,20 @@ enum WidgetAccessibility {
 
 	static func trend(
 		items: [DesktopUsageDailyItemV1],
-		label: String = WidgetCopy.text("Usage trend")
+		label: String = WidgetCopy.text("Usage trend"),
+		usesTokens: Bool? = nil
 	) -> WidgetAccessibilityDescriptor {
 		guard let first = items.first, let last = items.last else {
 			return metric(label: label, values: [WidgetCopy.text("Data unavailable")])
 		}
-		let values = items.map { WidgetFormat.chartValue($0.value) }
+		let tokens = usesTokens ?? WidgetFormat.trendUsesTokens(items)
+		let values = WidgetFormat.trendValues(items, tokens: tokens)
 		let peak = items.enumerated().max { left, right in
 			values[left.offset] < values[right.offset]
 		}?.element ?? first
 		return metric(label: label, values: [
 			"\(WidgetCopy.text("Date range")): \(WidgetFormat.date(first.date)) – \(WidgetFormat.date(last.date))",
-			"\(WidgetCopy.text("Peak")): \(WidgetFormat.date(peak.date)), \(amount(peak.value))",
+			"\(WidgetCopy.text("Peak")): \(WidgetFormat.date(peak.date)), \(amount(peak.value, tokens: tokens))",
 			"\(WidgetCopy.text("Trend")): \(trendDirection(values))",
 		])
 	}
@@ -138,10 +140,8 @@ enum WidgetAccessibility {
 		return WidgetCopy.text("Steady")
 	}
 
-	private static func amount(_ value: DesktopPresentationValueV1) -> String {
-		guard !value.costIncomplete else {
-			return "\(WidgetFormat.tokens(value.tokens)) \(WidgetCopy.text("Tokens"))"
-		}
+	private static func amount(_ value: DesktopPresentationValueV1, tokens: Bool) -> String {
+		if tokens { return "\(WidgetFormat.tokens(value.tokens)) \(WidgetCopy.text("Tokens"))" }
 		return WidgetFormat.cost(value.providerCost, known: value.providerCost, incomplete: false)
 	}
 }
@@ -179,13 +179,9 @@ struct WidgetHeaderPresentation {
 	let titleKey: String
 	let title: String
 	let scope: String
+	let clientSubtitle: String?
 
-	init(
-		entry: AgentDeckWidgetEntry,
-		family: WidgetFamily,
-		quotaScopeClient: WidgetClient? = nil,
-		bundle: Bundle? = nil
-	) {
+	init(entry: AgentDeckWidgetEntry, family: WidgetFamily, bundle: Bundle? = nil) {
 		titleKey = switch entry.kind {
 		case .magnitude: "Usage"
 		case .composition: "Breakdown"
@@ -194,14 +190,21 @@ struct WidgetHeaderPresentation {
 		case .quota: "Quota"
 		}
 		title = WidgetCopy.text(titleKey, bundle: bundle)
-		scope = switch entry.kind {
+		let client = WidgetCopy.client(entry.client, bundle: bundle)
+		switch entry.kind {
 		case .magnitude, .composition:
-			family == .systemSmall
-				? WidgetCopy.period(entry.period, bundle: bundle)
-				: "\(WidgetCopy.client(entry.client, bundle: bundle)) · \(WidgetCopy.period(entry.period, bundle: bundle))"
-		case .trust: WidgetCopy.period(.today, bundle: bundle)
-		case .rhythm: WidgetCopy.period(.thirtyDays, bundle: bundle)
-		case .quota: WidgetCopy.client(quotaScopeClient ?? entry.client, bundle: bundle)
+			let period = WidgetCopy.period(entry.period, bundle: bundle)
+			scope = family == .systemSmall ? period : "\(client) · \(period)"
+			clientSubtitle = family == .systemSmall && entry.client != .all ? client : nil
+		case .trust, .rhythm:
+			scope = WidgetCopy.period(entry.kind == .trust ? .today : .thirtyDays, bundle: bundle)
+			clientSubtitle = entry.client != .all ? client : nil
+		case .quota:
+			let slots = entry.quotaSelection.clients(family: family)
+			scope = slots.count == 2
+				? WidgetCopy.text("Selected clients", bundle: bundle)
+				: WidgetCopy.quotaClient(slots[0], bundle: bundle)
+			clientSubtitle = nil
 		}
 	}
 }
@@ -290,7 +293,7 @@ struct AgentDeckWidgetView: View {
 				if let failure = model.loadFailure {
 					TypedUnavailableWidget(entry: entry, family: family, failure: failure)
 				} else {
-					UnavailableWidget(kind: entry.kind)
+					widgetContent(model)
 				}
 			case .data:
 				widgetContent(model)
@@ -308,17 +311,23 @@ struct AgentDeckWidgetView: View {
 	@ViewBuilder private func widgetContent(_ model: WidgetSurfaceModel) -> some View {
 		WidgetFrame(
 			entry: entry, qualifiers: model.qualifiers(family: family), family: family,
-			quotaObservedAt: entry.kind == .quota ? { model.quotaFooterObservedAt(family: family, shown: $0) } : nil,
-			quotaReason: entry.kind == .quota ? model.quotaFooterReason(family: family) : nil,
-			quotaScopeClient: entry.kind == .quota ? model.quotaScopeClient(family: family) : nil,
-			fixedFooterText: entry.kind == .quota ? model.quotaContextFooter(family: family).map { WidgetCopy.text($0) } : nil
+			quotaObservedAt: entry.kind == .quota && model.surface == .data
+				? { model.quotaFooterObservedAt(family: family, shown: $0) } : nil,
+			fixedFooterText: entry.kind == .quota ? model.quotaFooterStatus(family: family).map {
+				WidgetCopy.text($0.detailKey ?? $0.titleKey)
+			} : nil
 		) {
-			switch entry.kind {
-			case .magnitude: MagnitudeWidgetView(model: model, family: family)
-			case .composition: CompositionWidgetView(model: model, family: family)
-			case .trust: TrustWidgetView(model: model, family: family)
-			case .rhythm: RhythmWidgetView(model: model, family: family)
-			case .quota: QuotaWidgetView(model: model, family: family)
+			if model.surface == .unavailable {
+				let missingClient = entry.kind != .quota && entry.client != .all && model.scope == nil
+				UnavailableWidget(kind: entry.kind, missingClient: missingClient)
+			} else {
+				switch entry.kind {
+				case .magnitude: MagnitudeWidgetView(model: model, family: family)
+				case .composition: CompositionWidgetView(model: model, family: family)
+				case .trust: TrustWidgetView(model: model, family: family)
+				case .rhythm: RhythmWidgetView(model: model, family: family)
+				case .quota: QuotaWidgetView(model: model, family: family)
+				}
 			}
 		}
 	}
@@ -330,8 +339,6 @@ private struct WidgetFrame<Content: View>: View {
 	let family: WidgetFamily
 	/// The footer time for the windows the content drew.
 	let quotaObservedAt: (([String: [String]]) -> String?)?
-	let quotaReason: DesktopQuotaReasonV1?
-	let quotaScopeClient: WidgetClient?
 	let fixedFooterText: String?
 	let failureSemantics: WidgetFailureSurfaceSemantics?
 	let content: Content
@@ -341,8 +348,6 @@ private struct WidgetFrame<Content: View>: View {
 		qualifiers: [WidgetQualifier],
 		family: WidgetFamily,
 		quotaObservedAt: (([String: [String]]) -> String?)? = nil,
-		quotaReason: DesktopQuotaReasonV1? = nil,
-		quotaScopeClient: WidgetClient? = nil,
 		fixedFooterText: String? = nil,
 		failureSemantics: WidgetFailureSurfaceSemantics? = nil,
 		@ViewBuilder content: () -> Content
@@ -351,8 +356,6 @@ private struct WidgetFrame<Content: View>: View {
 		self.qualifiers = qualifiers
 		self.family = family
 		self.quotaObservedAt = quotaObservedAt
-		self.quotaReason = quotaReason
-		self.quotaScopeClient = quotaScopeClient
 		self.fixedFooterText = fixedFooterText
 		self.failureSemantics = failureSemantics
 		self.content = content()
@@ -363,7 +366,6 @@ private struct WidgetFrame<Content: View>: View {
 			WidgetHeader(
 				entry: entry,
 				family: family,
-				quotaScopeClient: quotaScopeClient,
 				failureAccessibilityNode: failureSemantics?.accessibilityNodes[0],
 				failureGeometryRole: failureSemantics == nil ? nil : .header
 			)
@@ -383,7 +385,7 @@ private struct WidgetFrame<Content: View>: View {
 	private func footer(_ observedAt: String?) -> some View {
 		WidgetFooter(
 			entry: entry, qualifiers: qualifiers, quotaObservedAt: observedAt,
-			quotaReason: quotaReason, fixedText: fixedFooterText,
+			fixedText: fixedFooterText, lineLimit: entry.kind == .quota && family == .systemSmall ? 2 : 1,
 			failureAccessibilityNode: failureSemantics?.accessibilityNodes[2],
 			failureGeometryRole: failureSemantics == nil ? nil : .footer
 		)
@@ -393,33 +395,37 @@ private struct WidgetFrame<Content: View>: View {
 private struct WidgetHeader: View {
 	let entry: AgentDeckWidgetEntry
 	let family: WidgetFamily
-	var quotaScopeClient: WidgetClient? = nil
 	var failureAccessibilityNode: WidgetFailureAccessibilityNode? = nil
 	var failureGeometryRole: WidgetFailureAccessibilityRole? = nil
 
 	var body: some View {
-		let presentation = WidgetHeaderPresentation(
-			entry: entry, family: family, quotaScopeClient: quotaScopeClient
-		)
-		HStack(spacing: 5) {
-			Image(systemName: icon)
-				.font(.system(size: 11, weight: .semibold))
-				.foregroundStyle(WidgetPalette.accent)
-				.accessibilityHidden(true)
-			Text(presentation.title)
-				.font(.system(size: 10.5, weight: .semibold))
-				.foregroundStyle(.secondary)
-				.lineLimit(1)
-			Spacer(minLength: 4)
-			Text(presentation.scope)
-				.font(.system(size: 9))
-				.foregroundStyle(.tertiary)
-				.lineLimit(1)
-				.minimumScaleFactor(0.82)
+		let presentation = WidgetHeaderPresentation(entry: entry, family: family)
+		VStack(alignment: .leading, spacing: 2) {
+			HStack(spacing: 5) {
+				Image(systemName: icon)
+					.font(.system(size: 11, weight: .semibold))
+					.foregroundStyle(WidgetPalette.accent)
+					.accessibilityHidden(true)
+				Text(presentation.title)
+					.font(.system(size: 10.5, weight: .semibold))
+					.foregroundStyle(.secondary)
+					.lineLimit(1)
+				Spacer(minLength: 4)
+				Text(presentation.scope)
+					.font(.system(size: 9))
+					.foregroundStyle(.secondary)
+					.lineLimit(1)
+					.minimumScaleFactor(0.82)
+			}
+			if let client = presentation.clientSubtitle {
+				Text(client).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
+			}
 		}
 		.padding(.bottom, 6)
 		.widgetAccessibility(
-			failureAccessibilityNode?.descriptor ?? WidgetAccessibility.metric(label: presentation.title, values: [presentation.scope])
+			failureAccessibilityNode?.descriptor ?? WidgetAccessibility.metric(
+				label: presentation.title, values: [presentation.clientSubtitle, presentation.scope]
+			)
 		)
 		.preference(
 			key: WidgetFailureAccessibilityPreferenceKey.self,
@@ -450,7 +456,8 @@ private struct WidgetHeader: View {
 /// threshold both still correctly treat it as below 90 -- the displayed
 /// figure must not claim a boundary the value has not actually crossed.
 /// Mirrors WidgetFormat.share's own near-integer rule.
-func quotaPercentText(_ value: Double) -> String {
+func quotaPercentText(_ value: Double?) -> String {
+	guard let value else { return "—" }
 	if abs(value.rounded() - value) < 0.05 { return String(format: "%.0f%%", value) }
 	return String(format: "%.1f%%", value)
 }
@@ -480,72 +487,65 @@ private struct QuotaWidgetView: View {
 	let family: WidgetFamily
 
 	var body: some View {
-		let clients = model.presentedQuotaClients(family: family)
-		if clients.isEmpty {
-			Text(WidgetCopy.text("No quota data")).font(.caption).foregroundStyle(.secondary)
-		} else if family != .systemSmall {
-			GeometryReader { area in
-				let plan = QuotaWidgetFit.plan(clients.map(content), size: area.size, family: family)
+		let slots = model.presentedQuotaClients(family: family)
+		GeometryReader { area in
+			if family == .systemSmall, let slot = slots.first {
+				ViewThatFits(in: .vertical) {
+					smallBlock(slot, headline: 24)
+						.fixedSize(horizontal: false, vertical: true)
+					smallBlock(slot, headline: 18)
+				}
+				.background(quotaGeometry("content.\(slot.id)"))
+				.frame(width: area.size.width, height: area.size.height,
+					alignment: slot.windows.isEmpty ? .topLeading : .center)
+				.background(quotaGeometry("slot.\(slot.id)"))
+			} else {
+				let contents = slots.map { content($0, singleBlock: slots.count == 1) }
+				let plan = QuotaWidgetFit.plan(contents, size: area.size, family: family)
 				VStack(alignment: .leading, spacing: QuotaWidgetFit.blockSpacing) {
-					ForEach(Array(clients.enumerated()), id: \.element.client) { index, client in
+					ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
 						Group {
 							if family == .systemLarge {
-								tinted(client, plan.blocks[index], width: area.size.width, height: clients.count > 1 ? plan.slots[index] : nil)
+								tinted(slot, plan.blocks[index], width: area.size.width, height: slots.count > 1 ? plan.slots[index] : nil)
 							} else {
-								block(client, plan.blocks[index], width: area.size.width)
+								block(slot, plan.blocks[index], width: area.size.width)
 							}
 						}
 						.frame(width: area.size.width, height: plan.slots[index], alignment: .center)
-						.background(quotaGeometry("slot.\(client.client)"))
+						.background(quotaGeometry("slot.\(slot.id)"))
+						.accessibilitySortPriority(Double(slots.count - index))
 					}
 				}
+				.accessibilityElement(children: .contain)
 			}
-			.coordinateSpace(name: "quota-large-body")
-		} else {
-			GeometryReader { slot in
-				ViewThatFits(in: .vertical) {
-					smallBlock(clients[0])
-						.fixedSize(horizontal: false, vertical: true)
-						.background(quotaGeometry("content.\(clients[0].client)"))
-						.frame(maxHeight: .infinity, alignment: .center)
-					VStack(alignment: .leading, spacing: 5) {
-						smallBlock(clients[0], includesAttribution: false)
-							.fixedSize(horizontal: false, vertical: true)
-							.background(quotaGeometry("content.\(clients[0].client)"))
-							.frame(minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
-							.clipped()
-						if needsQuotaAttribution(clients[0]) { quotaAttribution(clients[0]) }
-					}
-					.frame(minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
-				}
-				.frame(width: slot.size.width, height: slot.size.height, alignment: .topLeading)
-				.background(quotaGeometry("slot.\(clients[0].client)"))
-			}
-			.clipped()
-			.coordinateSpace(name: "quota-large-body")
 		}
+		.coordinateSpace(name: "quota-large-body")
 	}
 
-	private func content(_ client: AppGroupQuotaClient) -> QuotaBlockContent {
-		let windows = model.quotaWindows(for: client, family: family)
-		let headline = windows.count == 1 && (family == .systemMedium || model.presentedQuotaClients(family: family).count == 1)
+	private func content(_ slot: PresentedQuotaClient, singleBlock: Bool) -> QuotaBlockContent {
+		let windows = slot.windows
+		let headline = windows.count == 1 && singleBlock
 		return QuotaBlockContent(
-			names: windows.map { quotaWindowName($0, among: client.windows) },
+			names: windows.map { quotaWindowName($0, among: windows) },
 			resets: windows.map { headline ? quotaResetSentence($0, now: model.now) : quotaResetLabel($0, now: model.now) },
 			percents: windows.map { quotaPercentText($0.usedPercent) },
 			title: family == .systemLarge,
 			reason: windows.isEmpty,
-			notice: family != .systemLarge && needsQuotaAttribution(client),
-			login: model.quotaLogin(client, family: family) != nil,
+			detail: family == .systemLarge && slot.status?.detailKey != nil,
+			notice: family != .systemLarge && model.quotaNeedsAttribution(slot),
+			login: model.quotaLogin(slot, family: family) != nil,
 			headline: headline
 		)
 	}
 
-	/// subscription-quota ux/widget-quota.md "Client distinction": a left rule
-	/// and a light tint. Two blocks fill their halves; one hugs its content.
-	private func tinted(_ client: AppGroupQuotaClient, _ metrics: QuotaBlockMetrics, width: CGFloat, height: CGFloat?) -> some View {
-		let tone = client.client == "codex" ? WidgetPalette.accent : WidgetPalette.model(1)
-		return block(client, metrics, width: QuotaWidgetFit.contentWidth(width, family: family))
+	private func tinted(_ slot: PresentedQuotaClient, _ metrics: QuotaBlockMetrics, width: CGFloat, height: CGFloat?) -> some View {
+		let tone = switch slot.client {
+		case .codex: WidgetPalette.accent
+		case .claude: WidgetPalette.model(1)
+		case .antigravity: WidgetPalette.model(2)
+		default: Color.secondary
+		}
+		return block(slot, metrics, width: QuotaWidgetFit.contentWidth(width, family: family))
 			.padding(.leading, QuotaWidgetFit.ruleWidth + QuotaWidgetFit.blockInsets.leading)
 			.padding(.trailing, QuotaWidgetFit.blockInsets.trailing)
 			.padding(.vertical, height == nil ? metrics.padding : 0)
@@ -557,47 +557,59 @@ private struct QuotaWidgetView: View {
 				}
 				.clipShape(RoundedRectangle(cornerRadius: 6))
 			}
-			.background(quotaGeometry("block.\(client.client)"))
+			.background(quotaGeometry("block.\(slot.id)"))
 	}
 
-	private func block(_ client: AppGroupQuotaClient, _ metrics: QuotaBlockMetrics, width: CGFloat) -> some View {
-		let windows = model.quotaWindows(for: client, family: family)
-		let shown = QuotaWidgetFit.visible(windows, client: client.client, rows: metrics.rows)
+	private func block(_ slot: PresentedQuotaClient, _ metrics: QuotaBlockMetrics, width: CGFloat) -> some View {
+		let windows = slot.windows
+		let shown = QuotaWidgetFit.visible(windows, client: slot.id, rows: metrics.rows)
+		let omitted = family == .systemLarge ? windows.count - shown.count : 0
+		let plan = model.quotaPlan(slot, family: family)?.name
+		let login = model.quotaLogin(slot, family: family)
 		return VStack(alignment: .leading, spacing: metrics.gap) {
-			// Medium's single client is named in the frame header instead.
 			if family == .systemLarge {
 				HStack(alignment: .firstTextBaseline, spacing: QuotaBlockMetrics.columnSpacing) {
-					Text(DesktopPresentationModelV1.clientDisplayLabel(client.client)).font(.system(size: metrics.titleFont, weight: .semibold))
+					Text(WidgetCopy.quotaClient(slot.client)).font(.system(size: metrics.titleFont, weight: .semibold))
 						.lineLimit(1).fixedSize()
-					if let plan = model.quotaPlan(client, family: family)?.name {
-						// The plan gives way first; the client's name and notice stay.
+					if let plan {
 						Text(verbatim: plan).font(.system(size: metrics.noteFont)).foregroundStyle(.secondary)
 							.lineLimit(1).truncationMode(.tail).layoutPriority(-1)
-							.background(quotaGeometry("plan.\(client.client)"))
+							.background(quotaGeometry("plan.\(slot.id)"))
 					}
 					Spacer(minLength: 0)
-					if needsQuotaAttribution(client) { quotaAttribution(client, font: metrics.noteFont).fixedSize() }
+					if model.quotaNeedsAttribution(slot) {
+						quotaAttribution(slot, font: metrics.noteFont).fixedSize()
+					}
+					if omitted > 0 {
+						Text("+\(omitted)").font(.system(size: metrics.noteFont, weight: .medium))
+							.foregroundStyle(.secondary).fixedSize()
+							.background(quotaGeometry("omitted.\(slot.id)"))
+					}
 				}
 				.frame(height: metrics.titleHeight)
-				.background(quotaGeometry("title.\(client.client)"))
+				.background(quotaGeometry("title.\(slot.id)"))
 			}
-			if windows.isEmpty {
-				// Codex PR #5 fifth review, P2: two clients in the large
-				// widget's per-client rows can be unavailable for different
-				// reasons (not applicable, never probed, parse failed, ...)
-				// and must not collapse to the same generic string.
-				Text(quotaReasonText(quotaClientReason(client))).font(.system(size: metrics.noteFont)).foregroundStyle(.secondary)
-					.lineLimit(1).frame(height: metrics.noteHeight)
+			if let status = slot.status {
+				VStack(alignment: .leading, spacing: 0) {
+					Text(WidgetCopy.text(status.titleKey)).fontWeight(.medium)
+					if family == .systemLarge, let detail = status.detailKey {
+						Text(WidgetCopy.text(detail))
+					}
+				}
+				.font(.system(size: metrics.noteFont)).foregroundStyle(.secondary)
+				.lineLimit(1).minimumScaleFactor(0.82)
+				.frame(height: metrics.noteHeight * (family == .systemLarge && status.detailKey != nil ? 2 : 1))
+				.background(quotaGeometry("status.\(slot.id)"))
 			}
 			ForEach(shown, id: \.key) { window in
-				row(client, window, metrics)
+				row(slot, window, metrics)
 					.frame(height: metrics.rowHeight)
-					.background(quotaGeometry("row.\(client.client).\(window.key)"))
+					.background(quotaGeometry("row.\(slot.id).\(window.key)"))
 			}
-			if family != .systemLarge, needsQuotaAttribution(client) {
-				quotaAttribution(client, font: metrics.noteFont).frame(height: metrics.noteHeight)
+			if family != .systemLarge, model.quotaNeedsAttribution(slot) {
+				quotaAttribution(slot, font: metrics.noteFont).frame(height: metrics.noteHeight)
 			}
-			if let login = model.quotaLogin(client, family: family) {
+			if let login {
 				VStack(alignment: .leading, spacing: 0) {
 					Divider().frame(height: QuotaBlockMetrics.loginRule, alignment: .top)
 					HStack(spacing: 3) {
@@ -608,27 +620,45 @@ private struct QuotaWidgetView: View {
 					}
 					.font(.system(size: metrics.noteFont)).foregroundStyle(.secondary).lineLimit(1)
 					.frame(height: metrics.noteHeight)
-					.accessibilityElement(children: .ignore)
-					.accessibilityLabel(WidgetCopy.spokenLogin(login))
-					.background(quotaGeometry("login.\(client.client)"))
+					.background(quotaGeometry("login.\(slot.id)"))
 				}
-				.background(quotaGeometry("loginGroup.\(client.client)"))
+				.background(quotaGeometry("loginGroup.\(slot.id)"))
 			}
 		}
 		.frame(width: width, alignment: .leading)
-		.background(quotaGeometry("content.\(client.client)"))
-		.preference(key: QuotaShownWindowsPreferenceKey.self, value: [client.client: shown.map(\.key)])
+		.background(quotaGeometry("content.\(slot.id)"))
+		.quotaBlockAccessibility(accessibility(slot, shown: shown, omitted: omitted, plan: plan, login: login), id: slot.id)
+		.preference(key: QuotaShownWindowsPreferenceKey.self, value: [slot.id: shown.map(\.key)])
+	}
+
+	private func accessibility(
+		_ slot: PresentedQuotaClient, shown: [AppGroupQuotaWindow], omitted: Int = 0,
+		plan: String? = nil, login: WidgetSurfaceModel.Login? = nil
+	) -> WidgetAccessibilityDescriptor {
+		let rows: [String?] = shown.map {
+			let name = quotaWindowName($0, among: slot.windows)
+			let percent = $0.usedPercent.map(quotaPercentText) ?? WidgetCopy.text("Usage percentage unavailable")
+			return "\(name), \(percent), \(quotaResetSentence($0, now: model.now))"
+		}
+		return WidgetAccessibility.metric(label: WidgetCopy.quotaClient(slot.client), values: rows + [
+			slot.status.map { WidgetCopy.text($0.titleKey) },
+			slot.status?.detailKey.map { WidgetCopy.text($0) },
+			omitted > 0 ? WidgetCopy.moreQuotaWindows(omitted) : nil,
+			model.quotaNeedsAttribution(slot) ? WidgetCopy.quotaAttribution(slot.client) : nil,
+			plan,
+			login.map { WidgetCopy.spokenLogin($0) },
+		])
 	}
 
 	@ViewBuilder
-	private func row(_ client: AppGroupQuotaClient, _ window: DesktopSubscriptionWindowV1, _ metrics: QuotaBlockMetrics) -> some View {
-		let id = "\(client.client).\(window.key)"
-		let label = quotaWindowName(window, among: client.windows)
+	private func row(_ slot: PresentedQuotaClient, _ window: AppGroupQuotaWindow, _ metrics: QuotaBlockMetrics) -> some View {
+		let id = "\(slot.id).\(window.key)"
+		let label = quotaWindowName(window, among: slot.windows)
 		let name = Text(verbatim: label).truncationMode(.tail).foregroundStyle(Color.primary.opacity(0.72))
 			.quotaRowName(label, id: id).background(quotaGeometry("name.\(id)"))
 		let sentence = metrics.headline == nil ? quotaResetLabel(window, now: model.now) : quotaResetSentence(window, now: model.now)
 		let tone = QuotaTone(usedPercent: window.usedPercent)
-		let reset = Text(sentence ?? "").font(.system(size: metrics.resetFont)).foregroundStyle(.secondary)
+		let reset = Text(sentence).font(.system(size: metrics.resetFont)).foregroundStyle(.secondary)
 			.monospacedDigit().fixedSize(horizontal: true, vertical: false).background(quotaGeometry("reset.\(id)"))
 		let percent = Text(quotaPercentText(window.usedPercent)).font(.system(size: metrics.percentFont, weight: .semibold)).monospacedDigit()
 			.foregroundStyle(WidgetPalette.quotaDigits(tone, colorScheme))
@@ -683,75 +713,62 @@ private struct QuotaWidgetView: View {
 		}
 	}
 
-	/// The small widget keeps its own composition.
-	private func smallBlock(_ client: AppGroupQuotaClient, includesAttribution: Bool = true) -> some View {
-		let selected = model.quotaWindows(for: client, family: family)
-		return VStack(alignment: .leading, spacing: 5) {
-			HStack {
-				Text(DesktopPresentationModelV1.clientDisplayLabel(client.client)).font(.system(size: 11, weight: .semibold))
-				Spacer(minLength: 0)
+	private func smallBlock(_ slot: PresentedQuotaClient, headline: CGFloat) -> some View {
+		let selected = model.quotaWindows(for: slot, family: family)
+		return VStack(alignment: .leading, spacing: 3) {
+			if let status = slot.status {
+				Text(WidgetCopy.text(status.titleKey)).font(.caption).foregroundStyle(.secondary)
+					.lineLimit(2).background(quotaGeometry("status.\(slot.id)"))
+			} else if let window = selected.first {
+				let id = "\(slot.id).\(window.key)"
+				let label = quotaWindowName(window, among: slot.windows)
+				Text(verbatim: label).font(.system(size: 9.5)).lineLimit(1)
+					.quotaRowName(label, id: id)
+				Text(quotaPercentText(window.usedPercent)).font(.system(size: headline, weight: .semibold)).monospacedDigit()
+					.foregroundStyle(WidgetPalette.quotaDigits(QuotaTone(usedPercent: window.usedPercent), colorScheme))
+					.background(quotaGeometry("percent.\(id)"))
+				QuotaBar(usedPercent: window.usedPercent, height: 4).background(quotaGeometry("bar.\(id)"))
+				Text(quotaResetSentence(window, now: model.now)).font(.system(size: 9.5))
+					.foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.82)
+					.background(quotaGeometry("reset.\(id)"))
 			}
-			if selected.isEmpty {
-				Text(quotaReasonText(quotaClientReason(client))).font(.caption).foregroundStyle(.secondary)
-			} else {
-				ForEach(Array(selected), id: \.key) { window in
-					VStack(alignment: .leading, spacing: 2) {
-						HStack {
-							Text(verbatim: quotaWindowName(window, among: client.windows))
-							if let label = quotaResetLabel(window, now: model.now) {
-								Text(label).foregroundStyle(.secondary)
-							}
-							Spacer()
-							Text(quotaPercentText(window.usedPercent)).monospacedDigit()
-								.foregroundStyle(WidgetPalette.quotaDigits(QuotaTone(usedPercent: window.usedPercent), colorScheme))
-								.fixedSize(horizontal: true, vertical: false)
-								.background(quotaGeometry("percent.\(client.client).\(window.key)"))
-						}
-						.font(.system(size: 9.5)).lineLimit(1)
-						ProgressView(value: min(max(window.usedPercent, 0), 100), total: 100)
-							// Codex PR #5 sixth review, P2: the quota contract's three
-							// shared tones (below 75% neutral, 75-89.9% elevated, 90%+
-							// warning) match the menu-bar surface and the 75% alert
-							// threshold; this widget skipped the middle tier.
-							.tint(WidgetPalette.quota(QuotaTone(usedPercent: window.usedPercent)))
-					}
-				}
-			}
-			if includesAttribution, needsQuotaAttribution(client) { quotaAttribution(client) }
+			if model.quotaNeedsAttribution(slot) { quotaAttribution(slot) }
 		}
 		.frame(maxWidth: .infinity, alignment: .leading)
-		.preference(key: QuotaShownWindowsPreferenceKey.self, value: [client.client: selected.map(\.key)])
+		.quotaBlockAccessibility(accessibility(slot, shown: selected), id: slot.id)
+		.preference(key: QuotaShownWindowsPreferenceKey.self, value: [slot.id: selected.map(\.key)])
 	}
 
-	private func needsQuotaAttribution(_ client: AppGroupQuotaClient) -> Bool {
-		model.quotaNeedsAttribution(client)
-	}
-
-	private func quotaAttribution(_ client: AppGroupQuotaClient, font: CGFloat = 8.5) -> some View {
-		Text(WidgetCopy.text("Account attribution unconfirmed"))
-			.font(.system(size: font)).foregroundStyle(.secondary).lineLimit(1)
-			.background(quotaGeometry("attribution.\(client.client)"))
+	private func quotaAttribution(_ slot: PresentedQuotaClient, font: CGFloat = 8.5) -> some View {
+		Text(WidgetCopy.quotaAttribution(slot.client))
+			.font(.system(size: font)).foregroundStyle(.secondary)
+			.lineLimit(family == .systemSmall ? 2 : 1)
+			.background(quotaGeometry("attribution.\(slot.id)"))
 	}
 
 }
 
 /// A quota bar of any thickness; it speaks like a ProgressView.
 private struct QuotaBar: View {
-	let usedPercent: Double
+	let usedPercent: Double?
 	let height: CGFloat
 
 	var body: some View {
-		let value = min(max(usedPercent, 0), 100)
 		GeometryReader { track in
 			ZStack(alignment: .leading) {
 				WidgetPalette.track
 				// Clipped by the track, so a thick bar never overstates a small share.
-				Capsule().fill(WidgetPalette.quota(QuotaTone(usedPercent: usedPercent))).frame(width: track.size.width * value / 100)
+				if let usedPercent {
+					Capsule().fill(WidgetPalette.quota(QuotaTone(usedPercent: usedPercent))).frame(width: track.size.width * usedPercent / 100)
+				}
 			}
 		}
 		.frame(height: height)
 		.clipShape(Capsule())
-		.accessibilityRepresentation { ProgressView(value: value, total: 100) }
+		.accessibilityRepresentation {
+			if let usedPercent { ProgressView(value: usedPercent, total: 100) }
+			else { Text("—") }
+		}
 	}
 }
 
@@ -762,35 +779,34 @@ private struct QuotaBar: View {
 // matching quotaResetETA's pattern above.
 // Codex PR #5 eleventh review, P2: a window with no resets_at used to render
 // nothing here, unlike every other absent field on this row.
-func quotaResetLabel(_ window: DesktopSubscriptionWindowV1, now: Date) -> String? {
-	if let resetsAt = window.resetsAt, let eta = quotaResetETA(resetsAt, now: now) {
-		return eta
-	}
-	if window.resetsAtReason != nil {
-		return WidgetCopy.text("Reset not reported")
-	}
-	return nil
+func quotaResetLabel(_ window: AppGroupQuotaWindow, now: Date, bundle: Bundle? = nil) -> String {
+	quotaResetText(window, now: now, compact: true, bundle: bundle)
 }
 
-/// The headline's whole sentence around the same countdown.
-func quotaResetSentence(_ window: DesktopSubscriptionWindowV1, now: Date, bundle: Bundle? = nil) -> String? {
-	if let resetsAt = window.resetsAt, let eta = quotaResetETA(resetsAt, now: now) {
-		return WidgetCopy.format("resets in %@", value: eta, bundle: bundle)
+func quotaResetSentence(_ window: AppGroupQuotaWindow, now: Date, bundle: Bundle? = nil) -> String {
+	quotaResetText(window, now: now, compact: false, bundle: bundle)
+}
+
+private func quotaResetText(_ window: AppGroupQuotaWindow, now: Date, compact: Bool, bundle: Bundle?) -> String {
+	guard let resetsAt = window.resetsAt, let reset = WidgetTimelinePolicy.date(resetsAt) else {
+		return compact ? "—" : WidgetCopy.text("Reset not reported", bundle: bundle)
 	}
-	return quotaResetLabel(window, now: now)
+	if reset <= now { return WidgetCopy.text("resetting now", bundle: bundle) }
+	guard let eta = quotaResetETA(resetsAt, now: now) else { return "—" }
+	return compact ? eta : WidgetCopy.format("resets in %@", value: eta, bundle: bundle)
 }
 
 /// The menu-bar card's name for this window, told apart from the client's
 /// other windows in the same order the card lists them.
-func quotaWindowName(_ window: DesktopSubscriptionWindowV1, among windows: [DesktopSubscriptionWindowV1], bundle: Bundle? = nil) -> String {
-	func span(_ window: DesktopSubscriptionWindowV1) -> String {
+func quotaWindowName(_ window: AppGroupQuotaWindow, among windows: [AppGroupQuotaWindow], bundle: Bundle? = nil) -> String {
+	func span(_ window: AppGroupQuotaWindow) -> String {
 		guard let span = QuotaWindowSpan(minutes: window.windowMinutes) else { return WidgetCopy.text("Quota window", bundle: bundle) }
 		return String(format: WidgetCopy.text(span.key, bundle: bundle), span.count)
 	}
 	guard let index = windows.firstIndex(where: { $0.key == window.key }) else {
 		return QuotaWindowName.make(label: window.label, span: span(window))
 	}
-	return QuotaWindowName.distinct(windows, at: index, span: span)
+	return QuotaWindowName.distinct(windows, at: index, label: \.label, span: span)
 }
 
 /// The windows each client's block drew, by key.
@@ -809,7 +825,24 @@ struct QuotaRowNamePreferenceKey: PreferenceKey {
 	}
 }
 
+struct QuotaBlockAccessibilityNode: Equatable {
+	let id: String
+	let descriptor: WidgetAccessibilityDescriptor
+}
+
+struct QuotaBlockAccessibilityPreferenceKey: PreferenceKey {
+	static let defaultValue = [QuotaBlockAccessibilityNode]()
+	static func reduce(value: inout [QuotaBlockAccessibilityNode], nextValue: () -> [QuotaBlockAccessibilityNode]) {
+		value.append(contentsOf: nextValue())
+	}
+}
+
 private extension View {
+	func quotaBlockAccessibility(_ descriptor: WidgetAccessibilityDescriptor, id: String) -> some View {
+		widgetAccessibility(descriptor)
+			.preference(key: QuotaBlockAccessibilityPreferenceKey.self, value: [.init(id: id, descriptor: descriptor)])
+	}
+
 	func quotaRowName(_ name: String, id: String) -> some View {
 		accessibilityLabel(Text(verbatim: name)).preference(key: QuotaRowNamePreferenceKey.self, value: [id: name])
 	}
@@ -822,37 +855,19 @@ struct QuotaWidgetGeometryPreferenceKey: PreferenceKey {
 	}
 }
 
-/// Each unavailable client's own reason (C6), not a single shared fallback
-/// -- mirrors MenuBarPanelViews' primaryReason. observedAt distinguishes a
-/// successful probe that legitimately returned no windows (.notReported)
-/// from a client that has never been probed at all (.neverProbed).
-func quotaClientReason(_ client: AppGroupQuotaClient) -> DesktopQuotaReasonV1 {
-	if !client.applicable { return client.applicableReason ?? .notOfficial }
-	if let failure = client.failure { return failure }
-	return client.observedAt != nil ? .notReported : .neverProbed
-}
-
-func quotaReasonText(_ reason: DesktopQuotaReasonV1) -> String {
-	switch reason {
-	case .probeDisabled: WidgetCopy.text("Not read")
-	case .notOfficial: WidgetCopy.text("Not applicable")
-	default: WidgetCopy.text("Data unavailable")
-	}
-}
-
 private struct WidgetFooter: View {
 	let entry: AgentDeckWidgetEntry
 	let qualifiers: [WidgetQualifier]
 	let quotaObservedAt: String?
-	let quotaReason: DesktopQuotaReasonV1?
 	var fixedText: String? = nil
+	var lineLimit = 1
 	var failureAccessibilityNode: WidgetFailureAccessibilityNode? = nil
 	var failureGeometryRole: WidgetFailureAccessibilityRole? = nil
 
 	var body: some View {
 		let presentation = WidgetFooterPresentation(
 			qualifiers: qualifiers, relativeTime: relativeTime,
-			unavailableText: fixedText ?? quotaReason.map(quotaReasonText)
+			unavailableText: fixedText ?? (entry.kind == .quota && quotaObservedAt == nil ? WidgetCopy.text("Unavailable") : nil)
 		)
 		HStack(spacing: 5) {
 			Text(presentation.updateText)
@@ -873,7 +888,7 @@ private struct WidgetFooter: View {
 		}
 		.font(.system(size: 9))
 		.foregroundStyle(.tertiary)
-		.lineLimit(1)
+		.lineLimit(lineLimit)
 		.minimumScaleFactor(0.75)
 		.padding(.top, 6)
 		.background {
@@ -897,7 +912,8 @@ private struct WidgetFooter: View {
 	}
 
 	private var relativeTime: String? {
-		guard let generatedAt = quotaObservedAt ?? entry.snapshot?.generatedAt,
+		let source = entry.kind == .quota ? quotaObservedAt : entry.snapshot?.generatedAt
+		guard let generatedAt = source,
 			let generated = WidgetTimelinePolicy.date(generatedAt),
 			entry.date.timeIntervalSince(generated) >= 60
 		else {
@@ -1032,15 +1048,15 @@ private struct MagnitudeWidgetView: View {
 			case .systemLarge:
 				large(scope: scope, selected: selected)
 			default:
-				small(scope: scope, selected: selected)
+				small(selected: selected)
 			}
 		} else {
 			UnavailableWidget(kind: .magnitude)
 		}
 	}
 
-	private func small(scope: DesktopUsageScopeV1, selected: DesktopUsagePeriodV1) -> some View {
-		let items = Array(scope.daily.items.suffix(WidgetLayoutContract.bucketCount(.systemSmall)))
+	private func small(selected: DesktopUsagePeriodV1) -> some View {
+		let items = model.trendItems(family: .systemSmall)
 		return VStack(alignment: .leading, spacing: 0) {
 			VStack(alignment: .leading, spacing: 0) {
 				Text(cost(selected))
@@ -1063,7 +1079,7 @@ private struct MagnitudeWidgetView: View {
 			// The compact 7-bucket chart yields height to the session row
 			// (ux/widget.md: at least 14pt, 4pt above).
 			MiniBarChart(
-				values: items.map { WidgetFormat.chartValue($0.value) },
+				values: WidgetFormat.trendValues(items, tokens: WidgetFormat.trendUsesTokens(items)),
 				tone: WidgetPalette.info
 			)
 			.frame(minHeight: 14)
@@ -1073,10 +1089,10 @@ private struct MagnitudeWidgetView: View {
 	}
 
 	private func medium(scope: DesktopUsageScopeV1) -> some View {
-		let buckets = Array(scope.daily.items.suffix(WidgetLayoutContract.bucketCount(.systemMedium)))
+		let buckets = model.trendItems(family: .systemMedium)
 		return VStack(alignment: .leading, spacing: 0) {
 			PeriodColumns(items: Array(scope.periods.items.prefix(3)), showsTokens: true)
-			MiniBarChart(values: buckets.map { WidgetFormat.chartValue($0.value) }, tone: WidgetPalette.info)
+			MiniBarChart(values: WidgetFormat.trendValues(buckets, tokens: WidgetFormat.trendUsesTokens(buckets)), tone: WidgetPalette.info)
 				.padding(.top, 7)
 				.widgetAccessibility(WidgetAccessibility.trend(items: buckets))
 			DateAxis(first: buckets.first?.date, last: buckets.last?.date)
@@ -1085,6 +1101,7 @@ private struct MagnitudeWidgetView: View {
 	}
 
 	private func large(scope: DesktopUsageScopeV1, selected: DesktopUsagePeriodV1) -> some View {
+		let items = model.trendItems(family: .systemLarge)
 		let referencePeriods = scope.periods.items.filter {
 			$0.period == WidgetPeriod.today.rawValue || $0.period == WidgetPeriod.sevenDays.rawValue
 		}
@@ -1117,11 +1134,11 @@ private struct MagnitudeWidgetView: View {
 			PeriodColumns(items: referencePeriods, showsTokens: false)
 				.frame(maxWidth: 150, alignment: .leading)
 				.padding(.top, 7)
-			AreaSeriesChart(values: dailyValues(scope))
+			AreaSeriesChart(values: WidgetFormat.trendValues(items, tokens: WidgetFormat.trendUsesTokens(items)))
 				.frame(height: 66)
 				.padding(.top, 8)
-				.widgetAccessibility(WidgetAccessibility.trend(items: scope.daily.items))
-			DateAxis(first: scope.daily.items.first?.date, last: scope.daily.items.last?.date)
+				.widgetAccessibility(WidgetAccessibility.trend(items: items))
+			DateAxis(first: items.first?.date, last: items.last?.date)
 				.accessibilityHidden(true)
 			Spacer(minLength: 5)
 			StatChipRow(items: [
@@ -1133,10 +1150,6 @@ private struct MagnitudeWidgetView: View {
 				StatItem(label: WidgetCopy.text("Cache hit"), value: WidgetFormat.share(selected.cacheHitShare)),
 			])
 		}
-	}
-
-	private func dailyValues(_ scope: DesktopUsageScopeV1) -> [Double] {
-		scope.daily.items.map { WidgetFormat.chartValue($0.value) }
 	}
 
 	/// Tokens are total usage: the session scope never filters them. The
@@ -1177,7 +1190,7 @@ private struct CompositionWidgetView: View {
 				small(period: period, top: top)
 			}
 		} else {
-			UnavailableWidget(kind: .composition)
+			UnavailableWidget(kind: .composition, availableEmpty: model.isEmpty(family: family))
 		}
 	}
 
@@ -1235,7 +1248,7 @@ private struct CompositionWidgetView: View {
 			modelList(period).padding(.top, 2)
 			SectionDivider(
 				title: WidgetCopy.text("Token mix"),
-				trailing: WidgetCopy.text("Cache write is billed"),
+				trailing: components.contains { $0.id == "cache-write" && $0.value > 0 } ? WidgetCopy.text("Cache write is billed") : nil,
 				trailingColor: WidgetPalette.warn
 			)
 			TokenStackBar(items: components).padding(.top, 7)
@@ -1248,8 +1261,9 @@ private struct CompositionWidgetView: View {
 			// The summary is the large surface's bottom anchor. Flexible space
 			// belongs above it and collapses before any content is compressed.
 			Spacer(minLength: 0)
-			ClientSubtotals(period: period.period, model: model)
-				.padding(.top, 10)
+			if model.entry.client == .all {
+				ClientSubtotals(period: period.period, model: model).padding(.top, 10)
+			}
 		}
 	}
 }
@@ -1269,7 +1283,7 @@ private struct TrustWidgetView: View {
 				small(headline)
 			}
 		} else {
-			UnavailableWidget(kind: .trust)
+			UnavailableWidget(kind: .trust, availableEmpty: model.isEmpty(family: family))
 		}
 	}
 
@@ -1359,21 +1373,23 @@ private struct TrustWidgetView: View {
 				}
 			}
 			.padding(.top, 7)
-			SectionDivider(
-				title: WidgetCopy.text("By provider"),
-				trailing: model.trustPricing.map { WidgetFormat.share($0.coverage) }
-			)
-			VStack(spacing: 4) {
-				ForEach(model.trustProviders) { row in
-					ShareMetricRow(
-						label: row.provider.capitalized,
-						value: amountText(row.tier),
-						share: row.tier.share,
-						tone: WidgetPalette.good
-					)
+			if !model.trustProviders.isEmpty {
+				SectionDivider(
+					title: WidgetCopy.text("By provider"),
+					trailing: model.trustPricing.map { WidgetFormat.share($0.coverage) }
+				)
+				VStack(spacing: 4) {
+					ForEach(model.trustProviders) { row in
+						ShareMetricRow(
+							label: row.provider.capitalized,
+							value: amountText(row.tier),
+							share: row.tier.share,
+							tone: WidgetPalette.good
+						)
+					}
 				}
+				.padding(.top, 5)
 			}
-			.padding(.top, 5)
 			if let pricing = model.trustPricing {
 				// Keep both complete and incomplete pricing summaries aligned with
 				// the other large surfaces' bottom information element.
@@ -1484,7 +1500,8 @@ private struct RhythmWidgetView: View {
 	}
 
 	private func large(_ scope: DesktopUsageScopeV1) -> some View {
-		let calendarValues = scope.daily.items.map { WidgetFormat.chartValue($0.value) }
+		let items = model.trendItems(family: .systemLarge)
+		let calendarValues = WidgetFormat.trendValues(items, tokens: true)
 		return VStack(alignment: .leading, spacing: 0) {
 			HStack(alignment: .center, spacing: 8) {
 				Eyebrow(WidgetCopy.text("Hour of week"))
@@ -1499,13 +1516,13 @@ private struct RhythmWidgetView: View {
 				.widgetAccessibility(WidgetAccessibility.hourGrid(scope.rhythm))
 			SectionDivider(
 				title: WidgetCopy.text("90-day context"),
-				trailing: dateRange(scope.daily.items)
+				trailing: dateRange(items)
 			)
 			CalendarGrid(values: calendarValues)
 				.padding(.top, 6)
 				.widgetAccessibility(WidgetAccessibility.trend(
-					items: scope.daily.items,
-					label: WidgetCopy.text("90-day context")
+					items: items,
+					label: WidgetCopy.text("90-day context"), usesTokens: true
 				))
 			Spacer(minLength: 5)
 			StatChipRow(items: [
@@ -1899,7 +1916,7 @@ private struct ClientSubtotals: View {
 			Text(WidgetCopy.text("Client subtotals")).foregroundStyle(.tertiary)
 			Spacer(minLength: 3)
 			ForEach(items) { item in
-				Text("\(item.client.capitalized) \(WidgetFormat.cost(item.value.providerCost, known: item.value.providerCost, incomplete: item.value.costIncomplete))")
+				Text("\(DesktopPresentationModelV1.clientDisplayLabel(item.client)) \(WidgetFormat.cost(item.value.providerCost, known: item.value.providerCost, incomplete: item.value.costIncomplete))")
 					.fontWeight(.semibold)
 					.lineLimit(1)
 			}
@@ -1911,7 +1928,7 @@ private struct ClientSubtotals: View {
 		.widgetAccessibility(WidgetAccessibility.metric(
 			label: WidgetCopy.text("Client subtotals"),
 			values: items.map { item in
-				"\(item.client.capitalized): \(WidgetFormat.cost(item.value.providerCost, known: item.value.providerCost, incomplete: item.value.costIncomplete))"
+				"\(DesktopPresentationModelV1.clientDisplayLabel(item.client)): \(WidgetFormat.cost(item.value.providerCost, known: item.value.providerCost, incomplete: item.value.costIncomplete))"
 			}
 		))
 	}
@@ -2062,16 +2079,20 @@ private struct StatChip: View {
 
 private struct UnavailableWidget: View {
 	let kind: AgentDeckWidgetKind
+	var missingClient = false
+	var availableEmpty = false
+
 	var body: some View {
+		let title = WidgetCopy.text(availableEmpty ? kind.emptyKey : missingClient ? "Usage data unavailable for this client" : "Data unavailable")
 		VStack(alignment: .leading, spacing: 8) {
 			Image(systemName: "exclamationmark.triangle").accessibilityHidden(true)
-			Text(WidgetCopy.text("Data unavailable")).font(.headline)
-			Text(WidgetCopy.text(kind.emptyKey)).font(.caption).foregroundStyle(.secondary)
+			Text(title).font(.headline).lineLimit(3)
+			if !missingClient, !availableEmpty { Text(WidgetCopy.text(kind.emptyKey)).font(.caption).foregroundStyle(.secondary) }
 		}
 		.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
 		.widgetAccessibility(WidgetAccessibility.metric(
-			label: WidgetCopy.text("Data unavailable"),
-			values: [WidgetCopy.text(kind.emptyKey)]
+			label: title,
+			values: [missingClient || availableEmpty ? nil : WidgetCopy.text(kind.emptyKey)]
 		))
 	}
 }

@@ -8,9 +8,11 @@ import (
 type MeasurementStatus string
 
 const (
-	MeasurementMissing  MeasurementStatus = "missing"
-	MeasurementActive   MeasurementStatus = "active"
-	MeasurementComplete MeasurementStatus = "complete"
+	MeasurementMissing       MeasurementStatus = "missing"
+	MeasurementPendingStart  MeasurementStatus = "pending_start"
+	MeasurementActive        MeasurementStatus = "active"
+	MeasurementPendingFinish MeasurementStatus = "pending_finish"
+	MeasurementComplete      MeasurementStatus = "complete"
 )
 
 type ValuationCoverage string
@@ -65,17 +67,18 @@ type SampleWindow struct {
 	ResetTimeAmbiguous bool
 }
 
-// ValuationEndpoint is one successful explicit probe. AccountDigest contains
-// only the comparable local digest. An empty digest means it is unavailable.
-// ObservedAt is when a Claude cache endpoint was fetched, to the millisecond.
-// Other sources have none: their reading lies somewhere within the probe.
+// ValuationEndpoint contains the reading's acquisition bounds. ObservedAt is
+// the Claude cache fetch time or the actual Antigravity observation time.
+// AccountDigest carries only a local comparison value.
 type ValuationEndpoint struct {
-	ProbeStartedAt   time.Time
-	ProbeCompletedAt time.Time
-	ObservedAt       time.Time
-	Source           Source
-	AccountDigest    string
-	Windows          []SampleWindow
+	ProbeStartedAt    time.Time
+	ProbeCompletedAt  time.Time
+	ObservedAt        time.Time
+	Source            Source
+	AccountDigest     string
+	AccountKeyID      string
+	ContextGeneration Generation
+	Windows           []SampleWindow
 }
 
 type SubscriptionEligibility string
@@ -114,6 +117,7 @@ type ValuationEvidence struct {
 type ValuationInput struct {
 	Client    Client
 	SessionID string
+	Status    MeasurementStatus
 	Before    *ValuationEndpoint
 	After     *ValuationEndpoint
 	Calls     []ValuationCall
@@ -194,9 +198,18 @@ func EvaluateValuation(input ValuationInput) ValuationResult {
 	if input.Before != nil {
 		result.Status = MeasurementActive
 		result.StartedAt = observedTime(input.Before.ProbeStartedAt)
+		if input.Client == ClientAntigravity {
+			result.StartedAt = observedTime(input.Before.ObservedAt)
+			if input.Status == MeasurementPendingFinish {
+				result.Status = MeasurementPendingFinish
+			}
+		}
 		if input.After != nil {
 			result.Status = MeasurementComplete
 			result.FinishedAt = observedTime(input.After.ProbeCompletedAt)
+			if input.Client == ClientAntigravity {
+				result.FinishedAt = observedTime(input.After.ObservedAt)
+			}
 			if orderedProbes(input) {
 				_, start := input.Before.readingBounds()
 				end, _ := input.After.readingBounds()
@@ -204,6 +217,8 @@ func EvaluateValuation(input ValuationInput) ValuationResult {
 				result.Coverage = measurementCoverage(input, *result.Period)
 			}
 		}
+	} else if input.Client == ClientAntigravity && input.Status == MeasurementPendingStart {
+		result.Status = MeasurementPendingStart
 	}
 
 	// Preserve the first probe's window order, then append finish-only windows.
@@ -286,7 +301,9 @@ func reading(endpoint *ValuationEndpoint, window *SampleWindow) *ValuationReadin
 		source = endpoint.Source
 	}
 	var observedAt time.Time
-	if endpoint.fetched() || endpoint.Source != SourceClaudeLocalCache {
+	if antigravityMeasurementSource(endpoint.Source) {
+		observedAt = endpoint.ObservedAt.UTC()
+	} else if endpoint.fetched() || endpoint.Source != SourceClaudeLocalCache {
 		_, observedAt = endpoint.readingBounds()
 	}
 	return &ValuationReading{
@@ -338,6 +355,9 @@ func orderedReadings(before, after *ValuationEndpoint) bool {
 		if e.Source == SourceClaudeLocalCache && (!e.fetched() || e.ObservedAt.After(e.ProbeCompletedAt)) {
 			return false
 		}
+		if antigravityMeasurementSource(e.Source) && !validAntigravityReading(e.Source, e.ProbeStartedAt, e.ProbeCompletedAt, e.ObservedAt) {
+			return false
+		}
 	}
 	_, start := before.readingBounds()
 	end, _ := after.readingBounds()
@@ -384,6 +404,9 @@ func validSample(window *SampleWindow, endpoint *ValuationEndpoint) bool {
 }
 
 func resetAnchor(source Source, instant time.Time) time.Time {
+	if antigravityMeasurementSource(source) {
+		return instant.UTC()
+	}
 	precision := time.Second
 	if source == SourceClaudeProse {
 		precision = time.Minute
@@ -428,12 +451,13 @@ func evaluateWindow(input ValuationInput, status MeasurementStatus, period *Obse
 	switch {
 	case status == MeasurementMissing:
 		return ValuationMeasurementMissing
-	case status == MeasurementActive:
+	case status == MeasurementActive || status == MeasurementPendingFinish:
 		return ValuationMeasurementInProgress
 	case before == nil || after == nil:
 		return ValuationWindowMissing
 	case pair.duplicate, period == nil, input.Evidence.SourceChanged,
 		!validMeasurementSource(input.Client, input.Before.Source), input.Before.Source != input.After.Source,
+		input.Client == ClientAntigravity && input.Before.ContextGeneration != input.After.ContextGeneration,
 		before.WindowMinutes != after.WindowMinutes, before.Slot != after.Slot,
 		input.Client == ClientCodex && before.Slot == "",
 		!validSample(before, input.Before), !validSample(after, input.After):
@@ -444,7 +468,8 @@ func evaluateWindow(input ValuationInput, status MeasurementStatus, period *Obse
 
 	usage := windowUsage(input, *period, before.Pool, ambiguousPool)
 	// Both endpoints have the same source by now. Claude text never compares.
-	digestsCompare := input.Client == ClientCodex || input.Before.Source == SourceClaudeLocalCache
+	digestsCompare := input.Client == ClientCodex || input.Before.Source == SourceClaudeLocalCache ||
+		input.Client == ClientAntigravity && input.Before.AccountKeyID != "" && input.Before.AccountKeyID == input.After.AccountKeyID
 	digestMissing := input.Before.AccountDigest == "" || input.After.AccountDigest == ""
 	endpointAccountChanged := input.Evidence.AccountChanged ||
 		(digestsCompare && !digestMissing && input.Before.AccountDigest != input.After.AccountDigest)
@@ -506,7 +531,19 @@ func evaluateWindow(input ValuationInput, status MeasurementStatus, period *Obse
 
 func validMeasurementSource(client Client, source Source) bool {
 	return client == ClientCodex && source == SourceCodex ||
-		client == ClientClaude && (source == SourceClaudeProse || source == SourceClaudeLocalCache)
+		client == ClientClaude && (source == SourceClaudeProse || source == SourceClaudeLocalCache) ||
+		client == ClientAntigravity && antigravityMeasurementSource(source)
+}
+
+func antigravityMeasurementSource(source Source) bool {
+	return source == SourceAntigravityStatusLine || source == SourceAntigravityQuota
+}
+
+func validAntigravityReading(source Source, from, to, observed time.Time) bool {
+	if observed.IsZero() || from.IsZero() || observed.Before(from) || observed.After(to) {
+		return false
+	}
+	return source == SourceAntigravityQuota || source == SourceAntigravityStatusLine && from.Equal(to)
 }
 
 // Local calls carry no per-model quota membership, so Claude's model windows

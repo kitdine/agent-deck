@@ -1,0 +1,13 @@
+{
+  "fixture_schema": "agentdeck.synthetic.antigravity.quota/v1",
+  "email": "fixture-manual@example.invalid",
+  "plan_tier": "fixture_pro",
+  "credits_applicable": true,
+  "quota": {
+    "synthetic-bucket": {"remaining_fraction": 0.125, "remaining_amount": 0, "reset_in_seconds": 3600},
+    "synthetic-unknown": {"remaining_amount": 0, "reset_in_seconds": 3600},
+    "synthetic-no-reset": {"remaining_fraction": 0.01},
+    "synthetic-disabled": {"disabled": true, "remaining_fraction": 0.01, "reset_in_seconds": 3600}
+  },
+  "context_window": {"remaining_fraction": 0.01}
+}

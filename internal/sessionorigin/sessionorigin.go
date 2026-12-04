@@ -42,6 +42,7 @@ const (
 	RuleClaudeMemObserverPathV1  = "claude-mem-observer-path-v1"
 	RuleClaudeLocalCommandV2     = "claude-local-command-v2"
 	RuleCodexGuardianReviewV1    = "codex-guardian-review-v1"
+	RuleAntigravityBrainUpdateV1 = "antigravity-brain-update-v1"
 )
 
 // Classification reason codes are a closed, externally stable enum
@@ -470,10 +471,13 @@ func PayloadHash(m store.OriginMutation, explicitExpected *int64) string {
 }
 
 // Clients whose sessions can be classified.
-var knownClients = map[string]bool{"codex": true, "claude": true}
+var knownClients = map[string]bool{"codex": true, "claude": true, "antigravity": true}
+
+// KnownClient reports whether a client participates in session observation.
+func KnownClient(client string) bool { return knownClients[client] }
 
 func validTarget(client, sessionID string) error {
-	if !knownClients[client] {
+	if !KnownClient(client) {
 		return fmt.Errorf("%w: client", ErrInvalidArgument)
 	}
 	if sessionID == "" || len(sessionID) > 256 || strings.ContainsAny(sessionID, "\x00\n\r/") {

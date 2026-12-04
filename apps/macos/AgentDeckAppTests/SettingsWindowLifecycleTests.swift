@@ -50,7 +50,8 @@ final class SettingsPaneLayoutStabilityTests: XCTestCase {
 			let reports = ReportCounter()
 			let hosting = NSHostingController(rootView: AnyView(SettingsPaneView(
 				pane: pane, preferences: preferences, quotaSettings: quota, telemetrySettings: telemetry,
-				onNaturalHeight: { _ in reports.count += 1 }
+				onNaturalHeight: { _ in reports.count += 1 },
+				screenLimit: { SettingsPaneView.maximumHeight(visibleHeight: settingsTallScreenHeight) }
 			).environment(\.displayScale, 1)))
 			hosting.sizingOptions = []
 			// The window controller's fit: the natural height rounded up.
@@ -357,6 +358,7 @@ final class SettingsWindowLifecycleTests: XCTestCase {
 			preferences: preferences, transport: transport, notifications: StubNotificationPermission(granted: false)
 		)
 		let controller = makeWindow(quotaSettings: quotaSettings, preferences: preferences)
+		controller.visibleScreenHeight = { _ in settingsTallScreenHeight }
 		controller.show(pane: .quota)
 		let window = try XCTUnwrap(controller.window)
 		await quotaSettings.load()
@@ -411,6 +413,37 @@ final class SettingsWindowLifecycleTests: XCTestCase {
 		NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
 		settle(nil)
 		XCTAssertEqual(resizes.frames, [])
+	}
+
+	/// The other side of the tall screen the tests above fix: on a screen too
+	/// short for the Quota page, as on the hosted macos-26 runner, the window
+	/// stops at the screen's limit with its whole frame on the screen, and the
+	/// page scrolls inside it.
+	func testAPageTallerThanAShortScreenScrollsInsideAWindowThatFitsTheScreen() async throws {
+		let screen: CGFloat = 674
+		let limit = SettingsPaneView.maximumHeight(visibleHeight: screen)
+		let preferences = DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar())
+		let quotaSettings = makeQuotaSettingsController(preferences: preferences)
+		await quotaSettings.load()
+		let whole = NSHostingController(rootView: SettingsPaneView(
+			pane: .quota, preferences: preferences, quotaSettings: quotaSettings,
+			telemetrySettings: makeTelemetrySettingsController(), scrolls: false
+		)).sizeThatFits(in: NSSize(width: 460, height: CGFloat.greatestFiniteMagnitude)).height
+		XCTAssertGreaterThan(whole, limit + SettingsPaneView.scrollHysteresis, "the Quota page is taller than the short screen's limit")
+
+		let controller = makeWindow(quotaSettings: quotaSettings, preferences: preferences)
+		controller.visibleScreenHeight = { _ in screen }
+		controller.show(pane: .quota)
+		let window = try XCTUnwrap(controller.window)
+		settle(window)
+		let page = try XCTUnwrap(controller.paneController(.quota)).view
+		XCTAssertTrue(containsScrollView(page), "the page scrolls inside the window")
+		XCTAssertEqual(window.contentView?.frame.height ?? 0, limit, accuracy: 1, "the window holds the page up to the limit")
+		XCTAssertLessThanOrEqual(window.frame.height, screen, "the whole window fits the short screen")
+	}
+
+	private func containsScrollView(_ view: NSView) -> Bool {
+		view is NSScrollView || view.subviews.contains(where: containsScrollView)
 	}
 }
 

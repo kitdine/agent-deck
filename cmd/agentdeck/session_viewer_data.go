@@ -11,12 +11,17 @@ import (
 	"github.com/kitdine/agent-deck/internal/activity"
 	"github.com/kitdine/agent-deck/internal/ingest"
 	terminaloutput "github.com/kitdine/agent-deck/internal/output"
+	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/usage"
 )
 
 const sessionViewerDocumentPreviewRunes = 4000
+
+func sessionHasDirectSource(metadata session.Metadata) bool {
+	return metadata.Client != ingest.Antigravity && !session.IsTelemetrySource(metadata.SourcePath)
+}
 
 func newSessionViewerLoad(ctx context.Context, database *store.Store, metadata session.Metadata, service *usage.Service) sessionViewerLoad {
 	return func(_ context.Context, section sessionViewerSection, page, limit int) (sessionViewerPage, error) {
@@ -28,9 +33,9 @@ func newSessionViewerLoad(ctx context.Context, database *store.Store, metadata s
 			if err != nil {
 				return sessionViewerPage{}, err
 			}
-			// A projected OTel source is not a file and is never stale.
+			// A logical source is verified by its scanner, without opening it here.
 			var sourceErr error
-			if !session.IsTelemetrySource(metadata.SourcePath) {
+			if sessionHasDirectSource(metadata) {
 				_, sourceErr = os.Stat(ingest.RolloutPath(metadata.Client, metadata.SourcePath))
 			}
 			return sessionViewerPage{
@@ -41,7 +46,7 @@ func newSessionViewerLoad(ctx context.Context, database *store.Store, metadata s
 				Stale: os.IsNotExist(sourceErr),
 			}, nil
 		case viewerActivity:
-			if session.IsTelemetrySource(metadata.SourcePath) {
+			if !sessionHasDirectSource(metadata) {
 				return sessionViewerPage{Empty: "No safe activity details are available.", Page: page}, nil
 			}
 			result, err := activity.ReadDetailsPage(metadata.SourcePath, metadata.Client, metadata.SessionID, page, limit, false)
@@ -266,7 +271,7 @@ func sessionViewerTokensPage(summary usage.SessionSummary, invocations []usage.S
 	return sessionViewerPage{
 		Rows:    rows,
 		Summary: summaryLines,
-		Quota:   quotaValuationFields(summary.QuotaValuation),
+		Quota:   quotaValuationFields(summary.QuotaValuation, quota.Client(summary.Client)),
 		Empty:   "No normalized token invocations are indexed for this session.",
 		Page:    max(1, pagination.Page),
 		Total:   pagination.Total,

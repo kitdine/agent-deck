@@ -491,6 +491,7 @@ public struct AppGroupSnapshotStore: Sendable {
 	static let abandonedTemporaryFileMinimumAge: TimeInterval = 60 * 60
 
 	public let directoryURL: URL
+	let usesSystemContainer: Bool
 	private let atomicReplace: AtomicReplace
 	private let durabilitySync: DurabilitySync
 
@@ -505,11 +506,13 @@ public struct AppGroupSnapshotStore: Sendable {
 	init(
 		directoryURL: URL,
 		atomicReplace: @escaping AtomicReplace,
-		durabilitySync: @escaping DurabilitySync = Self.synchronizeDurably
+		durabilitySync: @escaping DurabilitySync = Self.synchronizeDurably,
+		usesSystemContainer: Bool = false
 	) {
 		self.directoryURL = directoryURL
 		self.atomicReplace = atomicReplace
 		self.durabilitySync = durabilitySync
+		self.usesSystemContainer = usesSystemContainer
 	}
 
 	public init?(appGroupIdentifier: String = Self.appGroupIdentifier) {
@@ -519,7 +522,7 @@ public struct AppGroupSnapshotStore: Sendable {
 		) else {
 			return nil
 		}
-		self.init(directoryURL: directoryURL)
+		self.init(directoryURL: directoryURL, atomicReplace: Self.replaceAtomically, usesSystemContainer: true)
 	}
 
 	public var snapshotURL: URL {

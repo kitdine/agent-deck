@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -15,10 +16,11 @@ import (
 // section could not be built at all; every per-client state, including the
 // gate and reading off, is a client record rather than a missing section.
 type SubscriptionSnapshot struct {
-	Projection *SubscriptionProjection `json:"projection"`
-	Available  bool                    `json:"available"`
-	Reading    bool                    `json:"reading"`
-	Clients    []SubscriptionClient    `json:"clients"`
+	Projection      *SubscriptionProjection `json:"projection"`
+	Available       bool                    `json:"available"`
+	Reading         bool                    `json:"reading"`
+	SelectedClients *[]quota.Client         `json:"selected_clients,omitempty"`
+	Clients         []SubscriptionClient    `json:"clients"`
 }
 
 // SubscriptionClient follows the prototype's quota fixture: an absent field is
@@ -44,16 +46,21 @@ type SubscriptionClient struct {
 	ResetAllowanceReason *string                     `json:"reset_allowance_reason"`
 	ObservedResetAt      *string                     `json:"observed_reset_at"`
 	Failure              *string                     `json:"failure"`
+	CreditsReported      *bool                       `json:"credits_reported,omitempty"`
+	CreditsSource        *string                     `json:"credits_source,omitempty"`
 }
 
 // SubscriptionWindow keeps the vendor's order within Clients[].Windows (C11).
 type SubscriptionWindow struct {
-	Key                 string  `json:"key"`
-	Label               *string `json:"label"`
-	WindowMinutes       *int    `json:"window_minutes"`
-	WindowMinutesReason *string `json:"window_minutes_reason"`
-	UsedPercent         float64 `json:"used_percent"`
-	ResetsAt            *string `json:"resets_at"`
+	Key                 string   `json:"key"`
+	Label               *string  `json:"label"`
+	WindowMinutes       *int     `json:"window_minutes"`
+	WindowMinutesReason *string  `json:"window_minutes_reason"`
+	UsedPercent         *float64 `json:"used_percent"`
+	RemainingAmount     *int64   `json:"remaining_amount,omitempty"`
+	PoolKey             *string  `json:"pool_key,omitempty"`
+	PrecisionPP         *float64 `json:"precision_pp,omitempty"`
+	ResetsAt            *string  `json:"resets_at"`
 	// ResetsAtReason is set only when ResetsAt is absent (C6): both adapters
 	// leave a window's ResetsAt at its zero value whenever the vendor's own
 	// payload omits it, the one cause this can ever have, so it is derived
@@ -70,13 +77,28 @@ type SubscriptionWindow struct {
 	// it actually displays -- not the client as a whole -- needs each
 	// window's own instant, not the client's.
 	ObservedAt *string `json:"observed_at"`
+	Shared     bool    `json:"shared"`
 	// Source is this window's own provenance, additive for the same reason
 	// as ObservedAt: a status-line refresh that updates only one Claude
 	// window leaves the other stored window from the prose route (C5), and
 	// newestWindowSource's single client-level Source would otherwise
 	// mislabel it as coming from whichever route reported most recently
 	// (Codex PR #5 sixth review, P2).
-	Source *string `json:"source"`
+	Source      *string `json:"source"`
+	antigravity bool
+}
+
+func (w SubscriptionWindow) MarshalJSON() ([]byte, error) {
+	type window SubscriptionWindow
+	if !w.antigravity && (w.Source == nil || (*w.Source != string(quota.SourceAntigravityStatusLine) && *w.Source != string(quota.SourceAntigravityQuota))) {
+		return json.Marshal(window(w))
+	}
+	return json.Marshal(struct {
+		window
+		RemainingAmount *int64   `json:"remaining_amount"`
+		PoolKey         *string  `json:"pool_key"`
+		PrecisionPP     *float64 `json:"precision_pp"`
+	}{window(w), w.RemainingAmount, w.PoolKey, w.PrecisionPP})
 }
 
 // SubscriptionResetAllowance is the Codex reset allowance (C6). Credits carry
@@ -105,11 +127,12 @@ func unavailableSubscription() SubscriptionSnapshot {
 // setting is its default, so reading is off for both clients.
 func ReadingOffSubscription() SubscriptionSnapshot {
 	clients := make([]SubscriptionClient, 0, 2)
-	for _, client := range []quota.Client{quota.ClientCodex, quota.ClientClaude} {
+	selected := quota.DefaultSettings().ProbeClients
+	for _, client := range selected {
 		entry, _ := subscriptionClient(context.Background(), nil, nil, client, false, quota.ReasonProbeDisabled, 0, time.Time{}, nil)
 		clients = append(clients, entry)
 	}
-	return SubscriptionSnapshot{Available: true, Reading: false, Clients: clients}
+	return SubscriptionSnapshot{Available: true, Reading: false, Clients: clients, SelectedClients: &selected}
 }
 
 func (s Service) loadSubscription(ctx context.Context, core *store.Store, _ time.Time, result *Result) {
@@ -170,6 +193,17 @@ func (s Service) buildSubscription(ctx context.Context, core *store.Store, now t
 	}
 	clients := make([]SubscriptionClient, 0, len(settings.ProbeClients))
 	for _, client := range settings.ProbeClients {
+		if client == quota.ClientAntigravity {
+			entry, transient, err := s.subscriptionAntigravity(ctx, reader, tx, settings, now)
+			if err != nil {
+				return unavailableSubscription(), err
+			}
+			if transient {
+				projection = nil
+			}
+			clients = append(clients, entry)
+			continue
+		}
 		allowed, reason, err := inputs.gate(ctx, client, settings.ProbeEnabled)
 		if err != nil {
 			return unavailableSubscription(), err
@@ -184,7 +218,8 @@ func (s Service) buildSubscription(ctx context.Context, core *store.Store, now t
 		}
 		clients = append(clients, entry)
 	}
-	return SubscriptionSnapshot{Available: true, Reading: settings.ProbeEnabled, Clients: clients, Projection: projection}, nil
+	selected := append([]quota.Client{}, settings.ProbeClients...)
+	return SubscriptionSnapshot{Available: true, Reading: settings.ProbeEnabled, Clients: clients, Projection: projection, SelectedClients: &selected}, nil
 }
 
 // subscriptionClient projects one client. Reading off keeps applicable true
@@ -318,7 +353,7 @@ func subscriptionClient(ctx context.Context, qs *quota.SnapshotReader, tx *sql.T
 	var observedResetAt time.Time
 	for i := range windows {
 		w := windows[i]
-		out.Windows = append(out.Windows, subscriptionWindow(w))
+		out.Windows = append(out.Windows, subscriptionWindow(client, w))
 		if tightest == nil || w.UsedPercent > tightest.UsedPercent {
 			tightest = &windows[i]
 		}
@@ -333,7 +368,7 @@ func subscriptionClient(ctx context.Context, qs *quota.SnapshotReader, tx *sql.T
 	out.ObservedResetAt = timeText(observedResetAt)
 
 	if client == quota.ClientClaude {
-		projectClaudeAttribution(&out, windows)
+		projectWindowAttribution(&out, windows)
 	}
 	if client == quota.ClientCodex {
 		if !hasRecord || rec.ObservedAt.IsZero() {
@@ -354,22 +389,27 @@ func subscriptionClient(ctx context.Context, qs *quota.SnapshotReader, tx *sql.T
 	return out, nil
 }
 
-// newestWindowSource is C5 at the client level: the newest window's source,
-// preferring the status-line route at equal age.
+// newestWindowSource uses the same per-client precedence as persistence.
 func newestWindowSource(windows []quota.Window) (quota.Source, time.Time) {
-	var source quota.Source
-	var observedAt time.Time
+	var best quota.Observation
 	for _, w := range windows {
-		if w.ObservedAt.After(observedAt) ||
-			(w.ObservedAt.Equal(observedAt) && w.Source == quota.SourceClaudeStatusLine && source != quota.SourceClaudeStatusLine) {
-			source, observedAt = w.Source, w.ObservedAt
+		current := quota.Observation{Source: w.Source, ObservedAt: w.ObservedAt}
+		if quota.Accept(best, current) {
+			best = current
 		}
 	}
-	return source, observedAt
+	return best.Source, best.ObservedAt
 }
 
-func subscriptionWindow(w quota.Window) SubscriptionWindow {
-	out := SubscriptionWindow{Key: w.WindowKey, UsedPercent: w.UsedPercent, ResetsAt: timeText(w.ResetsAt), ObservedAt: timeText(w.ObservedAt), Source: sourceText(w.Source)}
+func subscriptionWindow(client quota.Client, w quota.Window) SubscriptionWindow {
+	out := SubscriptionWindow{Key: w.WindowKey, UsedPercent: &w.UsedPercent, ResetsAt: timeText(w.ResetsAt), ObservedAt: timeText(w.ObservedAt), Source: sourceText(w.Source)}
+	// Only registered account-wide windows have shared-pool evidence.
+	switch client {
+	case quota.ClientCodex:
+		out.Shared = w.WindowKey == "codex" || w.WindowKey == "codex_secondary"
+	case quota.ClientClaude:
+		out.Shared = w.WindowKey == quota.ClaudeWindowFiveHour || w.WindowKey == quota.ClaudeWindowSevenDay
+	}
 	if w.Label != "" {
 		label := w.Label
 		out.Label = &label
@@ -425,6 +465,8 @@ func sourceText(source quota.Source) *string {
 		name = "claude_usage_prose"
 	case quota.SourceClaudeLocalCache:
 		name = "claude_local_cache"
+	case quota.SourceAntigravityStatusLine, quota.SourceAntigravityQuota:
+		name = string(source)
 	default:
 		return nil
 	}

@@ -30,7 +30,9 @@ enum DesktopCopy {
 	static let retry = "Retry"
 	static let refreshNow = "Refresh now"
 	static let refreshTimedOut = "Refresh timed out; showing the previous snapshot"
-	static let refreshAction = "Refresh"
+	static let refreshAction = "Manual Refresh"
+	static let keyboardRefreshAction = "Refresh"
+	static let manualRefreshHelp = "Manual Refresh. ⌘R reads Antigravity locally."
 	static let refreshingAction = "Refreshing…"
 	static let updatedAction = "Updated"
 	static let refreshFailedAction = "Refresh failed. Retry"
@@ -330,6 +332,14 @@ enum DesktopCopy {
 		"launchservices_stale": "macOS still has an AgentDeck copy registered that no longer exists.",
 		"launchservices_unknown": "The app registration could not be fully read.",
 	]
+	static let healthManagedClientKeys: [String: String] = [
+		"antigravity": "Antigravity status-line command",
+		"claude,antigravity": "Claude and Antigravity managed commands",
+		"codex,antigravity": "Codex and Antigravity managed commands",
+		"claude,codex,antigravity": "Claude, Codex, and Antigravity managed commands",
+	]
+	static let healthAntigravityOwnerCause = "The Antigravity status-line command belongs to another AgentDeck installation."
+	static let healthMixedOwnerCause = "These managed commands belong to another AgentDeck installation."
 	// Location and reason of session files the last scan could not read.
 	static let healthSourceLocation = "Other session folder"
 	static let healthSourceLocationKeys: [String: String] = [
@@ -616,24 +626,39 @@ enum DesktopCopy {
 	static let settingsGroupQuota = "Subscription quota"
 	static let settingsQuotaProbe = "Read quota"
 	static let settingsQuotaProbeHint =
-		"Only for clients whose provider is official. Invokes your already-signed-in client command; reads no credential"
+		"Codex and Claude use their signed-in local client when the provider is official. Antigravity requires the native personal subscription route. AgentDeck reads no credentials."
 	static let settingsQuotaClients = "Clients"
 	static let settingsQuotaClientsHint = "Choose which signed-in clients AgentDeck may read; at least one stays selected"
 	static let settingsQuotaInterval = "Read interval"
 	static let settingsQuotaIntervalHint =
-		"A manual refresh reads quota with the snapshot; background refresh keeps this separate, slower interval"
+		"A manual refresh reads quota with the snapshot. When quota reading is on, Antigravity is selected, the route is eligible, and the response format of agy 1.5.22 or later is supported, quota is read with the official agy usage command at this interval, skipped when a recent reading exists. Otherwise the background only checks local state and status-line readings. Manual Refresh also requires reading on, Antigravity selected, an eligible route, and a supported version and response format."
 	static let settingsQuotaInterval5m = "5m"
 	static let settingsQuotaInterval15m = "15m"
 	static let settingsQuotaInterval30m = "30m"
 	static let settingsQuotaStatusline = "Enable the Claude status-line route"
 	static let settingsQuotaStatuslineHint =
-		"Writes statusLine into ~/.claude/settings.json and chains your existing command; turning it off restores the previous configuration"
-	static let settingsQuotaStatuslineChained = "Will chain: %@"
+		"Updates statusLine in ~/.claude/settings.json. Turn off to restore the previous setting."
 	static let settingsQuotaStatuslineNone = "No statusLine is currently configured"
 	static let settingsQuotaStatuslineWriteRefused =
 		"Could not write ~/.claude/settings.json, so the switch stayed off. Check the file's permissions, then turn it on again to retry."
 	static let settingsQuotaStatuslineRestoreIncomplete =
 		"AgentDeck's statusLine was removed, but the previous value had changed in the meantime and was not restored. Check ~/.claude/settings.json by hand."
+	static let settingsAntigravityStatusline = "Enable Antigravity status-line capture"
+	static let settingsAntigravityStatuslineHint = "Updates statusLine in ~/.gemini/antigravity-cli/settings.json and keeps the default bar. Turn off to restore the previous setting."
+	static let settingsStatuslineWillChain = "Will chain your existing command."
+	static let settingsStatuslinePreviewUnknown = "Status-line preview unavailable"
+	static let settingsStatuslineOff = "Off"
+	static let settingsStatuslineManaged = "Managed by this installation"
+	static let settingsStatuslineOtherOwner = "Managed by another installation"
+	static let settingsStatuslineInactive = "Capture is paused"
+	static let settingsAntigravityNeedsSelection = "Turn on Read quota and select Antigravity."
+	static let settingsAntigravityWriteRefused = "Could not update Antigravity status-line settings. Capture stayed off. Try enabling it again after checking permissions."
+	static let settingsAntigravityDisableRefused = "Could not update Antigravity status-line settings. The previous state was kept."
+	static let settingsAntigravityRestoreIncomplete = "Antigravity status-line capture stopped. The previous setting could not be restored. Check ~/.gemini/antigravity-cli/settings.json."
+	static let settingsStatuslineOwnerMismatch = "Another installation manages this status-line command. Run agentdeck doctor for recovery steps."
+	static let settingsStatuslineConfigChanged = "Status-line settings changed. Run agentdeck doctor for recovery steps."
+	static let settingsAntigravityRouteBlocked = "Personal subscription quota cannot be captured for this route."
+	static let settingsQuotaStatuslineUnconfirmed = "Could not confirm the status-line setting. Read Settings again before retrying."
 	static let settingsQuotaAlerts = "Quota alerts"
 	static let settingsQuotaAlertsHint = "Off by default. When on, each window notifies once per threshold crossing"
 	static let settingsQuotaThresholds = "Alert thresholds"
@@ -685,6 +710,12 @@ enum DesktopCopy {
 	static let quotaReasonParseFailed = "Output shape not recognized"
 	static let quotaReasonNotConsented = "Status-line route not enabled"
 	static let quotaReasonProbeDisabled = "Quota reading is off"
+	static let quotaAntigravityNeverObserved = "Quota not observed yet"
+	static let quotaAntigravityManualHint =
+		"The status line can supply readings during use. When quota reading is on, Antigravity is selected, the route is eligible, and the response format of agy 1.5.22 or later is supported, quota is queried at the read interval unless a recent reading exists. Manual Refresh also requires an eligible route and a supported version and response format."
+	static let quotaAntigravityAPIRoute = "Subscription quota unavailable in Gemini API key mode"
+	static let quotaAntigravityConflictingRoute = "Personal subscription quota is unavailable for this route"
+	static let quotaAntigravityUnknownRoute = "Personal subscription route could not be verified"
 	static let quotaCreditGranted = "granted %@"
 	static let quotaCreditExpires = "expires in %@"
 	static let quotaCreditUsed = "Used"
@@ -698,6 +729,11 @@ enum DesktopCopy {
 	static let quotaSourceClaudeUsageProse = "Claude /usage"
 	// claude-local-quota A15: the local cache source name (ux/menubar.md §4).
 	static let quotaSourceClaudeLocalCache = "Claude local cache"
+	static let quotaSourceAntigravityStatusline = "Antigravity status line"
+	static let quotaSourceAntigravityQuota = "Antigravity /quota"
+	static let quotaSourceAntigravityCredits = "Antigravity /credits"
+	static let quotaCredits = "Credits"
+	static let quotaCreditsReported = "Reported"
 	// subscription-account-identity ux/menubar.md §5. Each key doubles as its
 	// en-US value; the catalog carries the reviewed zh-Hans wording.
 	static let quotaIdentityTitle = "Signed in"
@@ -839,7 +875,7 @@ enum DesktopCopy {
 		loading, scanWaiting, scanChecking, scanImporting, scanStatistics, scanFinished,
 		offline, failing, partial, emptyToday, emptySnapshot,
 		freshnessLastUpdated, retry, refreshNow, refreshTimedOut,
-		refreshAction, refreshingAction, updatedAction, refreshFailedAction,
+		refreshAction, keyboardRefreshAction, manualRefreshHelp, refreshingAction, updatedAction, refreshFailedAction,
 		refreshFailedShowingPrevious, firstRefreshFailed, firstRefreshEmpty, widgetPublicationFailed, appName,
 		badgedOffline, badgedFailing, qualifierList,
 		clientFilter, periodFilter, clientAll, periodToday, period7d, period30d,
@@ -854,6 +890,9 @@ enum DesktopCopy {
 		quotaReasonNeverProbed, quotaReasonProbeFailed, quotaReasonParseFailed,
 		quotaReasonNotConsented, quotaReasonProbeDisabled, quotaCreditGranted, quotaCreditExpires, quotaCreditUsed, quotaCreditExpired,
 		quotaSourceCodexAppServer, quotaSourceClaudeStatusLine, quotaSourceClaudeUsageProse, quotaSourceClaudeLocalCache,
+		quotaSourceAntigravityStatusline, quotaSourceAntigravityQuota, quotaSourceAntigravityCredits, quotaCredits, quotaCreditsReported,
+		quotaAntigravityNeverObserved, quotaAntigravityManualHint, quotaAntigravityAPIRoute,
+		quotaAntigravityConflictingRoute, quotaAntigravityUnknownRoute,
 		quotaIdentityTitle, quotaIdentityLastKnown, quotaIdentityPastStatus, quotaIdentityUnknown,
 		quotaIdentitySignedOut, quotaIdentityNonSubscription, quotaIdentityLastRead,
 		quotaIdentityOrganization, quotaIdentityPlanPrefix,
@@ -899,9 +938,9 @@ enum DesktopCopy {
 		healthUnknownCheck, healthAffectedCount,
 		healthNoticeStale, healthNoticeIncomplete, healthCauseStateLive, healthCauseScanLive,
 		healthEffectStale, healthEffectIncomplete,
-		healthSourceLocation, healthSourceReason,
+		healthSourceLocation, healthSourceReason, healthAntigravityOwnerCause, healthMixedOwnerCause,
 	] + Array(healthSourceLocationKeys.values) + Array(healthSourceReasonKeys.values)
-		+ sessionProjectLabels + Array(healthCheckNameKeys.values) + Array(healthCodeCauseKeys.values) + Array(healthReasonKeys.values) + Array(healthCauseKeys.values) + Array(healthNextKeys.values) + Array(healthPrerequisiteKeys.values) + [
+		+ sessionProjectLabels + Array(healthCheckNameKeys.values) + Array(healthCodeCauseKeys.values) + Array(healthManagedClientKeys.values) + Array(healthReasonKeys.values) + Array(healthCauseKeys.values) + Array(healthNextKeys.values) + Array(healthPrerequisiteKeys.values) + [
 		noticeMore,
 		warningProviderUnavailable, warningProviderCandidatesUnavailable,
 		warningUsageUnavailable, warningSessionsUnavailable,
@@ -955,7 +994,12 @@ enum DesktopCopy {
 		settingsQuotaInterval, settingsQuotaIntervalHint,
 		settingsQuotaInterval5m, settingsQuotaInterval15m, settingsQuotaInterval30m,
 		settingsQuotaStatusline, settingsQuotaStatuslineHint,
-		settingsQuotaStatuslineChained, settingsQuotaStatuslineNone,
+		settingsQuotaStatuslineNone, settingsAntigravityStatusline, settingsAntigravityStatuslineHint,
+		settingsStatuslineWillChain, settingsStatuslinePreviewUnknown, settingsStatuslineOff,
+		settingsStatuslineManaged, settingsStatuslineOtherOwner, settingsStatuslineInactive,
+		settingsAntigravityNeedsSelection, settingsAntigravityWriteRefused, settingsAntigravityDisableRefused,
+		settingsAntigravityRestoreIncomplete, settingsStatuslineOwnerMismatch, settingsStatuslineConfigChanged,
+		settingsAntigravityRouteBlocked, settingsQuotaStatuslineUnconfirmed,
 		settingsQuotaStatuslineWriteRefused, settingsQuotaStatuslineRestoreIncomplete,
 		settingsQuotaAlerts, settingsQuotaAlertsHint, settingsQuotaThresholds,
 		settingsQuotaThreshold75, settingsQuotaThreshold90, settingsQuotaThresholdBoth,

@@ -32,7 +32,7 @@ func readClaudeWindowFacts(ctx context.Context, q quotaSQL) (claudeWindowFacts, 
 		if err := rows.Scan(&key, &fact.usedPercent, &reset); err != nil {
 			return nil, err
 		}
-		fact.resetsAt, err = time.Parse(timeLayout, reset)
+		fact.resetsAt, err = parseOptionalQuotaTime(reset)
 		if err != nil {
 			return nil, err
 		}

@@ -1119,13 +1119,32 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 		defer sessions.Close()
 	}
 	sessionsErr = withStage("open_sessions", sessionsErr)
-	// Either index that opens names the sources a link hides.
-	sources = ingest.WithHidden(r.home, sources, store.KnownSources(ctx, stateRoot))
-	inventoryFingerprint := session.InventoryFingerprint(r.home, sources)
-	if serving && coreErr == nil && sessionsErr == nil {
-		r.executeServingDiscovered(ctx, stateRoot, started, sources, core, sessions)
-		return
+	// Keep provisional native deletions separate from the frozen source list.
+	// A stale proof supersedes this acceptance before either consumer starts.
+	sources, missing := ingest.PlanHidden(r.home, sources, store.KnownSources(ctx, stateRoot))
+	cleanup := nativeCleanup{paths: missing}
+	if coreErr != nil || sessionsErr != nil {
+		cleanup.withhold()
+		sources = ingest.WithPendingAntigravityRemovals(sources, cleanup.retry)
+		cleanup.retry = nil
 	}
+	for {
+		if serving && coreErr == nil && sessionsErr == nil {
+			r.executeServingDiscovered(ctx, stateRoot, started, sources, core, sessions, &cleanup)
+		} else {
+			r.executeDiscovered(ctx, stateRoot, started, sources, core, sessions, coreErr, sessionsErr, &cleanup)
+		}
+		if len(cleanup.retry) == 0 {
+			return
+		}
+		sources = ingest.WithPendingAntigravityRemovals(sources, cleanup.retry)
+		cleanup.retry = nil
+		cleanup.superseded = true
+	}
+}
+
+func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started time.Time, sources []ingest.Source, core, sessions *store.Store, coreErr, sessionsErr error, cleanup *nativeCleanup) {
+	inventoryFingerprint := session.InventoryFingerprint(r.home, sources)
 	var coreAccepted, sessionsAccepted bool
 	if coreErr == nil {
 		coreAccepted, coreErr = core.AbandonScanInventories(ctx, r.id)
@@ -1178,6 +1197,10 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 			sessionPlanErr = sessionsErr
 		}
 	}
+	if len(cleanup.paths) != 0 && (usagePlanErr != nil || sessionPlanErr != nil) {
+		cleanup.withhold()
+		return
+	}
 	if usagePlanErr != nil && sessionPlanErr != nil {
 		r.failUsage(usagePlanErr, 0)
 		r.failSession(sessionPlanErr, 0)
@@ -1203,10 +1226,34 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 	}
 	r.setProgressStage("importing")
 	finishIngest := perftrace.Span(perftrace.IngestRead)
-	if r.beforeImport != nil {
+	if r.beforeImport != nil && !cleanup.superseded {
 		r.beforeImport()
 	}
+	if err := cleanup.resolve(ctx, r.home, stateRoot, sessions, &usageInventory); err != nil {
+		r.failUsage(withStage("native_cleanup", err), 0)
+		r.failSession(withStage("native_cleanup", err), 0)
+		return
+	}
+	if len(cleanup.retry) != 0 {
+		return
+	}
 	coordinator.Start(ctx)
+	nativePaths := acceptedNativePaths(sources)
+	var usageNative, sessionNative chan error
+	if len(nativePaths) > 0 && usagePlanErr == nil && sessionPlanErr == nil {
+		usageNative, sessionNative = make(chan error, 1), make(chan error, 1)
+	}
+	// A reducer must release its streams before waiting for its peer. Only
+	// native sources need this exchange; caches and public issues stay local.
+	coverageIssues := func(scanErr error, send, receive chan error) (error, bool) {
+		nativeErr := nativePaths.failures(scanErr)
+		if send == nil {
+			return scanErr, nativeErr != nil
+		}
+		send <- nativeErr
+		peerErr := <-receive
+		return errors.Join(scanErr, peerErr), nativeErr != nil || peerErr != nil
+	}
 	var wait sync.WaitGroup
 	wait.Add(1)
 	if usagePlanErr == nil {
@@ -1214,11 +1261,12 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			defer coordinator.ConsumerDone(ingest.ConsumerUsage)
 			defer perftrace.Span(perftrace.ScanUsage)()
 			started := time.Now()
 			changes, scanErr := usageService.ScanInventory(ctx, usageInventory)
 			duration := time.Since(started).Milliseconds()
+			coordinator.ConsumerDone(ingest.ConsumerUsage)
+			issues, nativePartial := coverageIssues(scanErr, usageNative, sessionNative)
 			if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
 				finishDomainInventory(core, r.inventoryID, scanErr)
 				r.failUsage(withStage("scan_usage", scanErr), duration)
@@ -1228,11 +1276,11 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 				r.failUsage(withStage("save_usage_failures", err), duration)
 				return
 			}
-			if err := core.MarkInventorySourceFailures(ctx, r.inventoryID, scanErr); err != nil {
+			if err := core.MarkInventorySourceFailures(ctx, r.inventoryID, issues); err != nil {
 				r.failUsage(withStage("mark_usage_failures", err), duration)
 				return
 			}
-			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID); err != nil {
+			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID, nativePartial); err != nil {
 				r.failUsage(withStage("finish_usage_inventory", err), duration)
 				return
 			}
@@ -1271,22 +1319,25 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			defer coordinator.ConsumerDone(ingest.ConsumerSession)
 			// Ends when the scan returns, before the wait for usage below.
 			finishSession := perftrace.Span(perftrace.ScanSession)
 			started := time.Now()
 			scan, scanErr := session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{PreparedSources: sources, Coordinator: coordinator, Progress: sessionRoundProgress{round: r}, CoverageInventoryID: r.inventoryID, Failures: sessionFailures})
+			scan.Documents += cleanup.documents
+			scan.Removed += cleanup.removed
 			finishSession()
+			coordinator.ConsumerDone(ingest.ConsumerSession)
+			issues, nativePartial := coverageIssues(scanErr, sessionNative, usageNative)
 			if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
 				finishDomainInventory(sessions, r.inventoryID, scanErr)
 				r.failSession(withStage("scan_session", scanErr), time.Since(started).Milliseconds())
 				return
 			}
-			if err := sessions.MarkInventorySourceFailures(ctx, r.inventoryID, scanErr); err != nil {
+			if err := sessions.MarkInventorySourceFailures(ctx, r.inventoryID, issues); err != nil {
 				r.failSession(withStage("mark_session_failures", err), time.Since(started).Milliseconds())
 				return
 			}
-			if err := finishAcceptedInventory(ctx, sessions, r.inventoryID); err != nil {
+			if err := finishAcceptedInventory(ctx, sessions, r.inventoryID, nativePartial); err != nil {
 				r.failSession(withStage("finish_session_inventory", err), time.Since(started).Milliseconds())
 				return
 			}
@@ -1299,9 +1350,7 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 				// The core database has one writer per round. Usage publishes
 				// through deferred transactions that read before writing, so a
 				// concurrent checkpoint commit fails them with SQLITE_BUSY_SNAPSHOT
-				// instead of waiting. Every session stream is drained here, so
-				// releasing the consumer first cannot block the usage readers.
-				coordinator.ConsumerDone(ingest.ConsumerSession)
+				// instead of waiting.
 				<-r.usageDone
 				if err := core.SaveSourceFailures(ctx, ingest.ConsumerSession, sessionFailures, sources); err != nil {
 					r.failSession(withStage("save_session_failures", err), time.Since(started).Milliseconds())

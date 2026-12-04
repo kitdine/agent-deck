@@ -3,6 +3,7 @@ import { Gauge, GearSix, Pulse, Stack, WarningCircle, X } from "@phosphor-icons/
 import { catalogs } from "./i18n.js";
 import { AuxiliarySettings } from "./AuxiliarySettings.jsx";
 import { TelemetrySettings } from "./TelemetrySettings.jsx";
+import { agyCopy, QUOTA_CLIENT_ORDER } from "./antigravity.js";
 import "./settingsTabs.css";
 
 // 分页设置（用户 2026-11-07 提出，2026-11-08 定为默认；?settingsTabs=0 只用于对照旧的单页长列表）。
@@ -104,7 +105,7 @@ function Segmented({ value, options, onChange, label, describedBy }) {
 
 function Field({ id, label, hint, children, error, errorTone = "bad" }) {
   return (
-    <div className="settings-field">
+    <div className="settings-field" data-field={id}>
       <div className="settings-label">
         <span>{label}</span>
         {hint && <small id={hintId(id)}>{hint}</small>}
@@ -124,7 +125,7 @@ function Field({ id, label, hint, children, error, errorTone = "bad" }) {
   );
 }
 
-export function SettingsWindow({ lang, prefs, onChange, onClose, embedded = false, telemetryScenario = "unconfigured", eventDriven = false, auxSettings = null, tabbed = false, initialPane = null }) {
+export function SettingsWindow({ lang, prefs, onChange, onClose, embedded = false, telemetryScenario = "unconfigured", eventDriven = false, auxSettings = null, tabbed = false, initialPane = null, agy = null }) {
   const dict = catalogs[lang];
   const windowRef = useRef(null);
   const loginRefusedOnce = useRef(false);
@@ -159,13 +160,50 @@ export function SettingsWindow({ lang, prefs, onChange, onClose, embedded = fals
   }, [onClose, embedded]);
 
   const set = (key) => (value) => onChange({ ...prefs, [key]: value });
+  const clientOrder = agy ? QUOTA_CLIENT_ORDER : ["codex", "claude"];
+  const agyWords = agyCopy[lang];
+  const agySelected = prefs.quotaProbe && prefs.quotaClients.includes("antigravity");
+  const agyIssue = prefs.agyStatuslineIssue;
+  const agyOwnedElsewhere = agyIssue === "owner_mismatch";
+  const agyWriteBlocked = agyOwnedElsewhere || agyIssue === "config_changed";
+  const agyCanEnable = agySelected && !prefs.agyRouteBlocked;
+  const agyStatusText = agyOwnedElsewhere ? agyWords.owner : prefs.agyStatusline ? agyWords.managed : agyWords.off;
+  const agyHint = [agyStatusText, agyWords.consentHint,
+    !prefs.agyStatusline && (prefs.agyExistingStatusline ? agyWords.chainExisting : agyWords.chainNone),
+    !agySelected && agyWords.prerequisite, prefs.agyRouteBlocked && agyWords.routeBlocked].filter(Boolean).join(" · ");
+  const agyErrorText = {
+    owner_mismatch: agyWords.ownerMismatch,
+    write_refused: agyWords.refused,
+    disable_write_refused: agyWords.disableRefused,
+    restore_incomplete: agyWords.incomplete,
+    config_changed: agyWords.configChanged,
+  }[agyIssue];
+  const toggleAgyStatusline = (value, changes = {}) => {
+    if (agyWriteBlocked || (value && !agyCanEnable)) return;
+    if (!value && agy === "config_changed") {
+      onChange({ ...prefs, agyStatuslineIssue: "config_changed" });
+      return;
+    }
+    if (!value && agy === "disable_write_refused" && agyIssue !== "disable_write_refused") {
+      onChange({ ...prefs, agyStatuslineIssue: "disable_write_refused" });
+      return;
+    }
+    onChange({ ...prefs, ...changes, agyStatusline: value, agyStatuslineIssue: null });
+  };
+  const updateQuotaPrefs = (changes) => {
+    const next = { ...prefs, ...changes };
+    if (agy && prefs.agyStatusline && (!next.quotaProbe || !next.quotaClients.includes("antigravity"))) {
+      toggleAgyStatusline(false, changes);
+    } else {
+      onChange(next);
+    }
+  };
   const toggleQuotaClient = (client) => (enabled) => {
     const selected = new Set(prefs.quotaClients);
     if (enabled) selected.add(client);
     else if (selected.size > 1) selected.delete(client);
-    const quotaClients = ["codex", "claude"].filter((value) => selected.has(value));
-    onChange({
-      ...prefs,
+    const quotaClients = clientOrder.filter((value) => selected.has(value));
+    updateQuotaPrefs({
       quotaClients,
       quotaStatusline: client === "claude" && !quotaClients.includes("claude") ? false : prefs.quotaStatusline,
     });
@@ -304,7 +342,7 @@ export function SettingsWindow({ lang, prefs, onChange, onClose, embedded = fals
         </div>
 
         {/* 会话默认范围决定菜单栏「会话」页下次打开看什么，紧跟菜单栏组。 */}
-        {auxSettings && <AuxiliarySettings lang={lang} {...auxSettings} hidden={!show("sessions")} />}
+        {auxSettings && <AuxiliarySettings lang={lang} {...auxSettings} hidden={!show("sessions")} agy={agy} />}
 
         <TelemetrySettings lang={lang} enabled={!!prefs.otelEnabled} onEnabled={set("otelEnabled")} scenario={telemetryScenario} hidden={!show("live")} />
 
@@ -313,21 +351,18 @@ export function SettingsWindow({ lang, prefs, onChange, onClose, embedded = fals
             不开提醒 → 阈值不可编辑。禁用而不是隐藏，
             因为隐藏会让人以为产品没有这个能力。 */}
         <div className="settings-group" data-group="quota" hidden={!show("quota")}>
-          <span className="settings-group-title">{dict.settings.quota}</span>
-          <Field id="quotaProbe" label={dict.settings.quotaProbe} hint={dict.settings.quotaProbeHint}>
+          <span className="settings-group-title">{agy ? dict.tabs.quota : dict.settings.quota}</span>
+          <Field id="quotaProbe" label={dict.settings.quotaProbe} hint={agy ? agyWords.settingsReading : dict.settings.quotaProbeHint}>
             <Switch
               checked={prefs.quotaProbe}
-              onChange={set("quotaProbe")}
+              onChange={(value) => updateQuotaPrefs({ quotaProbe: value })}
               label={dict.settings.quotaProbe}
               describedBy={hintId("quotaProbe")}
             />
           </Field>
           <Field id="quotaClients" label={dict.settings.quotaClients} hint={dict.settings.quotaClientsHint}>
-            <div className="settings-checks">
-              {[
-                ["codex", "Codex"],
-                ["claude", "Claude"],
-              ].map(([client, label]) => (
+            <div className={`settings-checks${agy ? " is-agy" : ""}`}>
+              {clientOrder.map((client) => (
                 <label key={client}>
                   <input
                     type="checkbox"
@@ -335,12 +370,13 @@ export function SettingsWindow({ lang, prefs, onChange, onClose, embedded = fals
                     disabled={!prefs.quotaProbe}
                     onChange={(event) => toggleQuotaClient(client)(event.target.checked)}
                   />
-                  {label}
+                  {dict.clients[client]}
                 </label>
               ))}
             </div>
           </Field>
-          <Field id="quotaInterval" label={dict.settings.quotaInterval} hint={dict.settings.quotaIntervalHint}>
+          <Field id="quotaInterval" label={dict.settings.quotaInterval}
+            hint={agy ? `${dict.settings.quotaIntervalHint} · ${agyWords.settingsPolicy}` : dict.settings.quotaIntervalHint}>
             <Segmented
               value={prefs.quotaInterval}
               label={dict.settings.quotaInterval}
@@ -380,6 +416,13 @@ export function SettingsWindow({ lang, prefs, onChange, onClose, embedded = fals
               disabled={!prefs.quotaProbe || !prefs.quotaClients.includes("claude")}
             />
           </Field>
+          {agy && (
+            <Field id="agyStatusline" label={agyWords.consent}
+              hint={agyHint} error={agyErrorText} errorTone={["write_refused", "disable_write_refused"].includes(agyIssue) ? "bad" : "warn"}>
+              <Switch checked={prefs.agyStatusline} label={agyWords.consent} describedBy={hintId("agyStatusline")}
+                onChange={toggleAgyStatusline} disabled={agyWriteBlocked || (!prefs.agyStatusline && !agyCanEnable)} />
+            </Field>
+          )}
           <Field id="quotaAlerts" label={dict.settings.quotaAlerts} hint={dict.settings.quotaAlertsHint}>
             <Switch
               checked={prefs.quotaAlerts}

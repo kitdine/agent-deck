@@ -47,12 +47,12 @@ public actor WidgetSnapshotPublisher {
 
 	public init(
 		store: AppGroupSnapshotStore,
-		reloader: WidgetTimelineReloader = .live,
+		reloader: WidgetTimelineReloader? = nil,
 		now: @escaping @Sendable () -> Date = Date.init,
 		beforeCommit: @escaping @Sendable () async throws -> Void = {}
 	) {
 		self.store = store
-		self.reloader = reloader
+		self.reloader = reloader ?? (store.usesSystemContainer ? .live : WidgetTimelineReloader { _ in })
 		self.beforeCommit = beforeCommit
 		self.now = now
 	}
@@ -111,7 +111,7 @@ public actor WidgetSnapshotPublisher {
 			case .unknown:
 				affectedKinds = Set(AppGroupWidgetKind.allCases)
 			}
-			shownSignIns = next.shownSignInDeadlines
+			shownSignIns = next.shownSignInDeadlines.filter { $0.value > publicationTime }
 			if needsSignInDelivery(shownSignIns, at: publicationTime) { affectedKinds.insert(.quota) }
 		} catch {
 			store.discard(prepared)

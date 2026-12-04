@@ -92,6 +92,10 @@ type SessionSignalSummary struct {
 	FirstEditSeconds *int
 }
 
+func validSignalClient(client string) bool {
+	return client == "" || client == "codex" || client == "claude" || client == "antigravity"
+}
+
 func (s *Service) Signals(ctx context.Context, options SignalOptions) (SignalReport, error) {
 	return s.signalsWithCost(ctx, options, nil)
 }
@@ -100,8 +104,8 @@ func (s *Service) signalsWithCost(ctx context.Context, options SignalOptions, pr
 	if !options.From.Before(options.To) {
 		return SignalReport{}, fmt.Errorf("usage signals range must have from before to")
 	}
-	if options.Client != "" && options.Client != "codex" && options.Client != "claude" {
-		return SignalReport{}, fmt.Errorf("usage signals client must be codex or claude")
+	if !validSignalClient(options.Client) {
+		return SignalReport{}, fmt.Errorf("usage signals client must be codex, claude or antigravity")
 	}
 	if options.Activity != "" && !ValidActivityFilter(options.Activity) {
 		return SignalReport{}, fmt.Errorf("usage signals activity must be a documented category or subcategory")

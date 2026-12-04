@@ -57,7 +57,11 @@ struct QuotaAlertNotifier: QuotaAlertDelivering {
 			return []
 		}
 		var seen = Set<String>()
-		let unique = alerts.filter { seen.insert($0.id).inserted }
+		let unique = alerts.filter {
+			DesktopSubscriptionClientV1.supportedClients.contains($0.client) &&
+				(0...100).contains($0.usedPercent) && ($0.threshold.map { (0...100).contains($0) } ?? true) &&
+				seen.insert($0.id).inserted
+		}
 		let prepared = await MainActor.run { unique.map { ($0, QuotaAlertContent($0)) } }
 		let (events, sink) = AsyncStream<(String, Bool, ContinuousClock.Instant)>.makeStream()
 		var pending = Set<String>()
@@ -67,14 +71,20 @@ struct QuotaAlertNotifier: QuotaAlertDelivering {
 				sink.yield((alert.id, success, .now))
 			}
 		}
-		for (alert, content) in prepared where alert.client != "claude" { submit(alert, content) }
-		let guarded = prepared.filter { $0.0.client == "claude" && $0.0.stateRootID != nil && ($0.0.generation ?? -1) >= 0 }
-		let guardDeadline = ContinuousClock.now.advanced(by: min(lockWait, .seconds(1)))
+		for (alert, content) in prepared where alert.client == "codex" { submit(alert, content) }
+		let guarded = prepared.filter { $0.0.client != "codex" && $0.0.stateRootID != nil && ($0.0.generation ?? -1) >= 0 }
+		let resolutionStart = ContinuousClock.now
 		if !guarded.isEmpty, let stateRoot, let root = try? await stateRoot() {
-			await withQuotaEpoch(root, deadline: guardDeadline, onContention: onLockContention) { identity, epoch, stillBound in
-				for (alert, content) in guarded where alert.stateRootID == identity && alert.generation == epoch {
-					guard stillBound() else { return }
-					submit(alert, content)
+			let remaining = min(lockWait, .seconds(1)) - resolutionStart.duration(to: .now)
+			for client in ["claude", "antigravity"] {
+				let candidates = guarded.filter { $0.0.client == client }
+				guard !candidates.isEmpty else { continue }
+				let deadline = ContinuousClock.now.advanced(by: remaining)
+				await withQuotaEpoch(root, client: client, deadline: deadline, onContention: onLockContention) { identity, epoch, stillBound in
+					for (alert, content) in candidates where alert.stateRootID == identity && alert.generation == epoch {
+						guard stillBound() else { return }
+						submit(alert, content)
+					}
 				}
 			}
 		}
@@ -101,7 +111,7 @@ func isPrivateQuotaDeliveryFile(_ st: stat) -> Bool {
 
 // Only the wait for flock may suspend. Closing the descriptor releases the
 // lock after the synchronous submission body, including every failure path.
-private func withQuotaEpoch(_ root: URL, deadline: ContinuousClock.Instant, onContention: (@Sendable () -> Void)?,
+private func withQuotaEpoch(_ root: URL, client: String, deadline: ContinuousClock.Instant, onContention: (@Sendable () -> Void)?,
                             body: (String, Int64, () -> Bool) -> Void) async {
 	func inTime() -> Bool { !Task.isCancelled && ContinuousClock.now < deadline }
 	let path = root.path
@@ -113,7 +123,8 @@ private func withQuotaEpoch(_ root: URL, deadline: ContinuousClock.Instant, onCo
 	guard dir >= 0 else { return }
 	defer { close(dir) }
 	let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
-	let name = "quota-delivery.lock"
+	let prefix = client == "antigravity" ? "quota-delivery-antigravity" : "quota-delivery"
+	let name = prefix + ".lock"
 	var named = stat()
 	guard inTime(), fstatat(dir, name, &named, AT_SYMLINK_NOFOLLOW) == 0, isPrivateQuotaDeliveryFile(named), inTime() else { return }
 	let file = openat(dir, name, flags)
@@ -138,23 +149,29 @@ private func withQuotaEpoch(_ root: URL, deadline: ContinuousClock.Instant, onCo
 		      fstat(file, &guardInfo) == 0, fstatat(dir, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,
 		      isPrivateQuotaDeliveryFile(guardInfo), isPrivateQuotaDeliveryFile(entry), guardInfo.st_dev == entry.st_dev, guardInfo.st_ino == entry.st_ino else { return nil }
 		var pending = stat()
-		guard fstatat(dir, ".quota-delivery.lock.pending", &pending, AT_SYMLINK_NOFOLLOW) == -1, errno == ENOENT else { return nil }
+		guard fstatat(dir, "." + name + ".pending", &pending, AT_SYMLINK_NOFOLLOW) == -1, errno == ENOENT else { return nil }
 		var bytes = [UInt8](repeating: 0, count: 16)
-		let count = bytes.withUnsafeMutableBytes { fgetxattr(dir, "user.agentdeck.quota-delivery-lock", $0.baseAddress, $0.count, 0, 0) }
+		let count = bytes.withUnsafeMutableBytes { fgetxattr(dir, "user.agentdeck." + prefix + "-lock", $0.baseAddress, $0.count, 0, 0) }
 		guard count == 16, bytes.prefix(8).reduce(UInt64(0), { ($0 << 8) | UInt64($1) }) == UInt64(bitPattern: Int64(guardInfo.st_dev)),
 		      bytes.suffix(8).reduce(UInt64(0), { ($0 << 8) | UInt64($1) }) == guardInfo.st_ino else { return nil }
 		return "\(UInt64(bitPattern: Int64(held.st_dev))):\(held.st_ino)"
 	}
 	guard let identity = verifiedRootID(), inTime() else { return }
-	let image = openat(dir, "quota-delivery.epoch", flags)
+	let epochName = prefix + ".epoch"
+	let image = openat(dir, epochName, flags)
 	guard image >= 0 else { return }
 	defer { close(image) }
-	var info = stat()
-	guard inTime(), fstat(image, &info) == 0, isPrivateQuotaDeliveryFile(info), info.st_size == 24 else { return }
-	var bytes = [UInt8](repeating: 0, count: 24)
-	guard inTime(), read(image, &bytes, 24) == 24, bytes.starts(with: "AGENTDECK-QDG-1\n".utf8),
-	      let epoch = Int64(exactly: bytes.suffix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }) else { return }
-	body(identity, epoch) { verifiedRootID() == identity && inTime() }
+	func readEpoch() -> Int64? {
+		var info = stat(), named = stat()
+		guard inTime(), fstat(image, &info) == 0, isPrivateQuotaDeliveryFile(info), info.st_size == 24,
+		      fstatat(dir, epochName, &named, AT_SYMLINK_NOFOLLOW) == 0,
+		      info.st_dev == named.st_dev, info.st_ino == named.st_ino else { return nil }
+		var bytes = [UInt8](repeating: 0, count: 24)
+		guard pread(image, &bytes, 24, 0) == 24, bytes.starts(with: "AGENTDECK-QDG-1\n".utf8) else { return nil }
+		return Int64(exactly: bytes.suffix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) })
+	}
+	guard let epoch = readEpoch() else { return }
+	body(identity, epoch) { verifiedRootID() == identity && readEpoch() == epoch && inTime() }
 }
 
 /// Localized notification copy in the app's language. It names the client,
@@ -181,6 +198,7 @@ struct QuotaAlertContent: Equatable {
 		switch client {
 		case "codex": "Codex"
 		case "claude": "Claude"
+		case "antigravity": "Antigravity"
 		default: client
 		}
 	}

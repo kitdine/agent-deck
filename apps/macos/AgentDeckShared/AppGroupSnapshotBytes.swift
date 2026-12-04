@@ -5,6 +5,7 @@ import Foundation
 // have no storage for installation stamps, organization, or identity diagnostics.
 public struct AppGroupSubscriptionV1: Codable, Equatable, Sendable {
 	let available, reading: Bool
+	let selectedClients: [String]?
 	private(set) var clients: [AppGroupQuotaClient]
 
 	static let unavailable = Self(DesktopSubscriptionSnapshotV1.unavailable)
@@ -12,14 +13,14 @@ public struct AppGroupSubscriptionV1: Codable, Equatable, Sendable {
 	init(_ source: DesktopSubscriptionSnapshotV1, publicationTime: Date = Date()) {
 		available = source.available
 		reading = source.reading
+		selectedClients = source.selectedClients.map(Self.allowedSelection)
 		clients = source.clients.map { AppGroupQuotaClient($0, publicationTime: publicationTime) }
 		removeUnreadIdentityPlans()
 	}
 
-	/// With quota reading off no Widget names a plan.
 	private mutating func removeUnreadIdentityPlans() {
-		guard !reading else { return }
 		for index in clients.indices {
+			if case .record = quotaAccess(for: clients[index].client) { continue }
 			clients[index].removeIdentityPlan()
 		}
 	}
@@ -29,13 +30,99 @@ public struct AppGroupSubscriptionV1: Codable, Equatable, Sendable {
 			clients[index].removeExpiredIdentityPlan(at: publicationTime)
 		}
 	}
-	enum CodingKeys: CodingKey { case available, reading, clients }
+	/// Old snapshots establish access only through an actual same-client record.
+	func quotaAccess(for client: String) -> AppGroupQuotaAccess {
+		guard available else { return .unavailable }
+		guard reading else { return .notRead }
+		if let selectedClients, !selectedClients.contains(client) { return .notSelected }
+		guard let record = clients.first(where: { $0.client == client }) else { return .unavailable }
+		if record.failure == .probeDisabled || record.applicableReason == .probeDisabled { return .notRead }
+		return .record(record)
+	}
+
+	private static func allowedSelection(_ clients: [String]) -> [String] {
+		DesktopSubscriptionClientV1.supportedClients.filter(clients.contains)
+	}
+
+	enum CodingKeys: String, CodingKey { case available, reading, clients, selectedClients = "selected_clients" }
 	public init(from decoder: Decoder) throws {
 		let c = try decoder.container(keyedBy: CodingKeys.self)
 		available = try c.decode(Bool.self, forKey: .available)
 		reading = try c.decodeIfPresent(Bool.self, forKey: .reading) ?? true
+		selectedClients = try c.decodeIfPresent([String].self, forKey: .selectedClients).map(Self.allowedSelection)
 		clients = try c.decode([AppGroupQuotaClient].self, forKey: .clients)
 		removeUnreadIdentityPlans()
+	}
+}
+
+enum AppGroupQuotaAccess: Equatable, Sendable {
+	case unavailable
+	case notRead
+	case notSelected
+	case record(AppGroupQuotaClient)
+}
+
+struct AppGroupQuotaWindow: Codable, Equatable, Sendable {
+	let key: String
+	let label: String?
+	let windowMinutes: Int?
+	let windowMinutesReason: DesktopQuotaReasonV1?
+	let usedPercent: Double?
+	let resetsAt: String?
+	let resetsAtReason: DesktopQuotaReasonV1?
+	let observedAt: String?
+	let source: DesktopQuotaSourceV1?
+	let shared: Bool?
+
+	init(_ window: DesktopSubscriptionWindowV1, client: String) {
+		key = window.key
+		label = window.label
+		windowMinutes = window.windowMinutes
+		windowMinutesReason = window.windowMinutesReason
+		usedPercent = window.usedPercent
+		resetsAt = window.resetsAt
+		resetsAtReason = window.resetsAtReason
+		observedAt = window.observedAt
+		source = window.source
+		shared = window.shared ?? DesktopSubscriptionWindowV1.legacyShared(key: key, client: client)
+	}
+
+	func isShared(for client: String) -> Bool {
+		shared ?? DesktopSubscriptionWindowV1.legacyShared(key: key, client: client)
+	}
+
+	enum CodingKeys: String, CodingKey {
+		case key, label, source, shared
+		case windowMinutes = "window_minutes", windowMinutesReason = "window_minutes_reason"
+		case usedPercent = "used_percent", resetsAt = "resets_at", resetsAtReason = "resets_at_reason", observedAt = "observed_at"
+	}
+
+	init(from decoder: Decoder) throws {
+		let c = try decoder.container(keyedBy: CodingKeys.self)
+		key = try c.decode(String.self, forKey: .key)
+		label = try c.decodeIfPresent(String.self, forKey: .label)
+		windowMinutes = try c.decodeIfPresent(Int.self, forKey: .windowMinutes)
+		windowMinutesReason = try c.decodeIfPresent(DesktopQuotaReasonV1.self, forKey: .windowMinutesReason)
+		usedPercent = decodeQuotaPercent(c, .usedPercent)
+		resetsAt = try decodeQuotaTimestamp(c, .resetsAt)
+		resetsAtReason = try c.decodeIfPresent(DesktopQuotaReasonV1.self, forKey: .resetsAtReason)
+		observedAt = try decodeQuotaTimestamp(c, .observedAt)
+		source = try c.decodeIfPresent(DesktopQuotaSourceV1.self, forKey: .source)
+		shared = try c.decodeIfPresent(Bool.self, forKey: .shared)
+	}
+
+	func encode(to encoder: Encoder) throws {
+		var c = encoder.container(keyedBy: CodingKeys.self)
+		try c.encode(key, forKey: .key)
+		try c.encodeIfPresent(label, forKey: .label)
+		try c.encodeIfPresent(windowMinutes, forKey: .windowMinutes)
+		try c.encodeIfPresent(windowMinutesReason, forKey: .windowMinutesReason)
+		try c.encode(usedPercent, forKey: .usedPercent)
+		try c.encodeIfPresent(resetsAt, forKey: .resetsAt)
+		try c.encodeIfPresent(resetsAtReason, forKey: .resetsAtReason)
+		try c.encodeIfPresent(observedAt, forKey: .observedAt)
+		try c.encodeIfPresent(source, forKey: .source)
+		try c.encodeIfPresent(shared, forKey: .shared)
 	}
 }
 
@@ -48,10 +135,8 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 	let stale, attributionConfirmed: Bool
 	let plan: String?
 	let planReason: DesktopQuotaReasonV1?
-	let windows: [DesktopSubscriptionWindowV1]
+	let windows: [AppGroupQuotaWindow]
 	let tightestWindowKey: String?
-	let resetAllowance: DesktopResetAllowanceV1?
-	let resetAllowanceReason: DesktopQuotaReasonV1?
 	let observedResetAt: String?
 	let failure: DesktopQuotaReasonV1?
 	let planDisplay: WireField<Plan>
@@ -111,10 +196,8 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 		attributionConfirmed = source.attributionConfirmed
 		plan = source.plan
 		planReason = source.planReason
-		windows = source.windows
+		windows = source.windows.map { AppGroupQuotaWindow($0, client: source.client) }
 		tightestWindowKey = source.tightestWindowKey
-		resetAllowance = source.resetAllowance
-		resetAllowanceReason = source.resetAllowanceReason
 		observedResetAt = source.observedResetAt
 		failure = source.failure
 		planDisplay = source.planDisplay.project { Plan(state: $0.state, shortName: $0.shortName) }
@@ -143,13 +226,29 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 		return plan
 	}
 
+	/// Quota and its attribution belong to the current record together.
+	var readableWindows: [AppGroupQuotaWindow] {
+		guard applicable, failure != .probeDisabled, quotaContext.value == nil else { return [] }
+		return windows
+	}
+
+	var shownLoginDeadline: Date? {
+		guard applicable, failure != .probeDisabled,
+			let identity = identity.value, identity.state == .identified, identity.freshness == .current,
+			identity.emailMasked.value != nil else { return nil }
+		if let context = quotaContext.value {
+			// The producer projects only the current generation's identity,
+			// even when a prior generation's invalidation is still reported.
+			guard windows.isEmpty, context.reason != .unrecognized else { return nil }
+		} else if readableWindows.isEmpty {
+			return nil
+		}
+		return identity.currentUntil.value.flatMap(Self.timestamp)
+	}
+
 	/// The deadline a Widget withdraws the shown sign-in or its plan at.
 	var shownSignInDeadline: Date? {
-		guard applicable, failure != .probeDisabled, quotaContext.value == nil, !windows.isEmpty,
-			let identity = identity.value, identity.state == .identified, identity.freshness == .current,
-			identity.emailMasked.value != nil || eligibleIdentityPlan != nil
-		else { return nil }
-		return identity.currentUntil.value.flatMap(Self.timestamp)
+		shownLoginDeadline ?? (eligibleIdentityPlan == nil ? nil : identity.value?.currentUntil.value.flatMap(Self.timestamp))
 	}
 
 	private mutating func removeIneligibleIdentityPlan() {
@@ -172,8 +271,7 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 	enum CodingKeys: String, CodingKey {
 		case client, applicable, source, stale, plan, windows, failure, identity
 		case applicableReason = "applicable_reason", observedAt = "observed_at", attributionConfirmed = "attribution_confirmed"
-		case planReason = "plan_reason", tightestWindowKey = "tightest_window_key", resetAllowance = "reset_allowance"
-		case resetAllowanceReason = "reset_allowance_reason", observedResetAt = "observed_reset_at"
+		case planReason = "plan_reason", tightestWindowKey = "tightest_window_key", observedResetAt = "observed_reset_at"
 		case planDisplay = "plan_display", quotaContext = "quota_context"
 	}
 
@@ -205,7 +303,7 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 	init(from decoder: Decoder) throws {
 		let c = try decoder.container(keyedBy: CodingKeys.self)
 		let name = try c.decode(String.self, forKey: .client)
-		guard name == "claude" || name == "codex" else {
+		guard DesktopSubscriptionClientV1.supportedClients.contains(name) else {
 			throw DecodingError.dataCorruptedError(forKey: .client, in: c, debugDescription: "Unknown quota client")
 		}
 		client = name
@@ -224,13 +322,11 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 		attributionConfirmed = try c.decode(Bool.self, forKey: .attributionConfirmed)
 		plan = try c.decodeIfPresent(String.self, forKey: .plan)
 		planReason = try c.decodeIfPresent(DesktopQuotaReasonV1.self, forKey: .planReason)
-		windows = try c.decode([DesktopSubscriptionWindowV1].self, forKey: .windows)
+		windows = try c.decode([AppGroupQuotaWindow].self, forKey: .windows)
 		tightestWindowKey = try c.decodeIfPresent(String.self, forKey: .tightestWindowKey)
 		if let key = tightestWindowKey, !windows.contains(where: { $0.key == key }) {
 			throw DecodingError.dataCorruptedError(forKey: .tightestWindowKey, in: c, debugDescription: "Unknown window")
 		}
-		resetAllowance = try c.decodeIfPresent(DesktopResetAllowanceV1.self, forKey: .resetAllowance)
-		resetAllowanceReason = try c.decodeIfPresent(DesktopQuotaReasonV1.self, forKey: .resetAllowanceReason)
 		observedResetAt = try observation(.observedResetAt)
 		failure = try c.decodeIfPresent(DesktopQuotaReasonV1.self, forKey: .failure)
 		planDisplay = try c.decode(WireField<Plan>.self, forKey: .planDisplay)

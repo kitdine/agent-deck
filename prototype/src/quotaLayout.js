@@ -191,9 +191,10 @@ function solveMode(mode, input) {
 }
 
 // 放不下时按取舍规则找出能显示的最多行；solve(subset) 放不下时返回 null。
-function trimmed(rows, solve) {
+function trimmed(rows, solve, selectWindows = fitWindows) {
+  const windows = rows.map((row) => row.window);
   for (let capacity = rows.length - 1; capacity >= 1; capacity -= 1) {
-    const kept = fitWindows(rows.map((row) => row.window), capacity);
+    const kept = selectWindows(windows, capacity);
     const layout = solve(kept.map((window) => rows.find((row) => row.window === window)));
     if (layout) return { ...layout, windows: kept, capacity };
   }
@@ -210,7 +211,7 @@ export function solveQuotaLayout(input) {
   if (full) return { ...full, windows: all, capacity: null };
 
   // 单行最小尺寸也放不下：画布容纳不了。按取舍规则显示放得下的部分。
-  const part = trimmed(rows, (subset) => solveMode("one", { ...input, rows: subset }));
+  const part = trimmed(rows, (subset) => solveMode("one", { ...input, rows: subset }), input.selectWindows);
   return part ?? { ...metrics("one", 0, 0), t: 0, s: 0, gap: MIN_ROW_GAP.one, edge: 1, height: 0, windows: [], capacity: 0 };
 }
 
@@ -218,6 +219,19 @@ export function solveQuotaLayout(input) {
 
 const blockParts = (input) => ({ header: !!input.headerParts, notice: false, login: !!input.loginParts });
 const blockHeight = (input, count, m, gap) => groupHeight(m, count, gap, blockParts(input));
+
+// 双块先等分；紧凑行仍放不下时，可以借用另一块放下全部紧凑行后的余量。
+export function lendQuotaBlockHeight(inputs) {
+  if (inputs.length !== 2 || inputs.some((input) => input.rows.length === 0)) return inputs;
+  const tightest = largeMetrics("one", 0, 0);
+  const minima = inputs.map((input) => blockHeight(input, input.rows.length, tightest, MIN_ROW_GAP.one));
+  const receiver = minima.findIndex((height, index) => height > inputs[index].height);
+  if (receiver === -1) return inputs;
+  const donor = 1 - receiver;
+  const borrowed = Math.min(minima[receiver] - inputs[receiver].height, inputs[donor].height - minima[donor]);
+  if (borrowed <= 0) return inputs;
+  return inputs.map((input, index) => ({ ...input, height: input.height + (index === receiver ? borrowed : -borrowed) }));
+}
 
 // 一个端块单独能用到多大的字号：先两行布局，最小尺寸也放不下才用单行。
 function largeType(mode, input) {
@@ -241,7 +255,10 @@ export function solveQuotaBlocks(inputs) {
     (input) =>
       largeType("two", input) ??
       largeType("one", input) ??
-      trimmed(input.rows, (subset) => largeType("one", { ...input, rows: subset })) ??
+      trimmed(input.rows, (subset) => {
+        const headerParts = input.showOverflow ? [...input.headerParts, `+${input.rows.length - subset.length}`] : input.headerParts;
+        return largeType("one", { ...input, rows: subset, headerParts });
+      }, input.selectWindows) ??
       { mode: "one", t: 0, rows: [], windows: [], capacity: 0 },
   );
   const t = Math.min(...types.map((type) => type.t));

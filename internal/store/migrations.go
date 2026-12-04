@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,6 +17,9 @@ type migration struct {
 	statements []string
 	apply      func(context.Context, *sql.Tx) error
 }
+
+//go:embed quota_antigravity.sql
+var antigravityQuotaSQL string
 
 var migrations = []migration{
 	{
@@ -354,6 +358,7 @@ var migrations = []migration{
 		// version 26, and classification then scans every tool call per turn.
 		`CREATE INDEX IF NOT EXISTS usage_tool_calls_turn ON usage_tool_calls(client,session_id,turn_index)`,
 	}},
+	{version: AntigravitySchemaVersion, statements: []string{antigravityQuotaSQL}},
 }
 
 const createQuotaAlertNotices = `CREATE TABLE quota_alert_notices (

@@ -129,6 +129,9 @@ func continues(ctx context.Context, path string, old, current sourceState) bool 
 	if old.identity != current.identity || current.cursor < old.cursor || current.size < old.size {
 		return false
 	}
+	if ingest.IsAntigravitySourceIdentity(current.identity) {
+		return old.cursor == current.cursor && old.prefixHash == current.prefixHash
+	}
 	anchor, _, _ := ingest.UnpackPrefix(old.prefixHash)
 	oldTail := tailAt(old.cursor, old.tailHash)
 	if ingest.CompressedIdentity(current.identity) {

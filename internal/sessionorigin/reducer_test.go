@@ -149,7 +149,7 @@ func TestBuiltinRulesAreOrderedAndDefaultsDoNotConflict(t *testing.T) {
 		seen[r.ID] = true
 		priority = r.Priority
 	}
-	if seen[RuleCodexOTelBackgroundV1] || len(rules) != 7 {
+	if seen[RuleCodexOTelBackgroundV1] || !seen[RuleAntigravityBrainUpdateV1] || len(rules) != 8 {
 		t.Fatalf("rules %+v", rules)
 	}
 	got := Reduce(Assessment{FallbackRule: RuleCodexOTelExecWorkV1, Evidence: []Evidence{auxiliaryEvidence(RuleClaudeMemSDKMapV1)}})

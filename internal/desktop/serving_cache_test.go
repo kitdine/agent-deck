@@ -348,7 +348,7 @@ func TestServingRequestPricingRefreshRetainsPreviousPublicationOnReadFailure(t *
 		t.Fatalf("initial pricing publication: %v", err)
 	}
 	pricing := first.Payload.Data.Pricing.Scopes[0].Periods[0].Pricing
-	if pricing == nil || pricing.RuleSet == "" || len(first.Payload.Data.Usage.Presentation.Scopes) != 3 {
+	if pricing == nil || pricing.RuleSet == "" || len(first.Payload.Data.Usage.Presentation.Scopes) != 4 {
 		t.Fatalf("pricing/legacy usage unavailable: %+v", first.Payload.Data.Pricing)
 	}
 	dbErr := func() error {

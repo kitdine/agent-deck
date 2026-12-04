@@ -4,6 +4,42 @@ import XCTest
 
 @MainActor
 final class DesktopRefreshCoordinatorTests: XCTestCase {
+	func testVersionedAntigravityWithdrawalPublishesBeforeTheScanAndStaysWithdrawn() async throws {
+		typealias Object = [String: Any]
+		let fixture = try desktopFixtureData("subscription-antigravity.json")
+		let eligible = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: fixture)
+		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture) as? Object)
+		var key = try XCTUnwrap(object["projection"] as? Object)
+		key["revision"] = (try XCTUnwrap(eligible.projection.value?.revision)) + 1
+		object["projection"] = key
+		var clients = try XCTUnwrap(object["clients"] as? [Object])
+		clients[0]["observed_at"] = NSNull()
+		clients[0]["tightest_window_key"] = NSNull()
+		clients[0]["windows"] = [Object]()
+		clients[0]["quota_context"] = ["reason": "signed_out", "invalidated_at": "2026-08-13T10:00:01Z"]
+		object["clients"] = clients
+		let withdrawn = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: object))
+		let first = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")).replacingSubscription(eligible)
+		let next = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-empty-client.json")).replacingSubscription(eligible)
+		let host = ProgressingSnapshotRefresher(initial: first, next: next)
+		let quota = RecordingQuotaRefresher()
+		let store = AppGroupSnapshotStore(directoryURL: storeDirectory())
+		let c = DesktopRefreshCoordinator(host: host, quotaRefresher: quota, snapshotStore: store)
+		await c.startInitialRefresh().value
+		XCTAssertEqual(try store.read().subscription.clients[0].windows.count, 2)
+		await quota.setSubscription(withdrawn)
+		let refresh = Task { await c.requestFullRefresh(trigger: .manual) }
+		guard await host.waitUntilSuspended(timeout: .seconds(5)) else {
+			refresh.cancel()
+			return XCTFail("the synthetic scan never reached its suspension point")
+		}
+		XCTAssertEqual(c.latestSnapshot, first.replacingSubscription(withdrawn))
+		XCTAssertTrue(try store.read().subscription.clients[0].windows.isEmpty)
+		host.resume()
+		await refresh.value
+		XCTAssertEqual(c.latestSnapshot, next.replacingSubscription(withdrawn))
+		XCTAssertEqual(try store.read().subscription.clients[0].quotaContext.value?.reason, .signedOut)
+	}
 	func testStandaloneRejectsStrictlyOlderQuota() async throws {
 		let page = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
 		let installed = page.replacingSubscription(try newerQuota(than: page, available: true))
@@ -245,7 +281,7 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 
 	func testServingAcceptsKnownSchemasAndRejectsUnknownFutureSchema() throws {
 		let supportedSchema = DesktopServingGenerationV2.maximumSupportedCoreSchema
-		XCTAssertEqual(supportedSchema, 39)
+		XCTAssertEqual(supportedSchema, 40)
 		for schema in 35 ... supportedSchema {
 			let snapshot = try servingCoordinatorFixture(id: "schema-\(schema)", full: true,
 				generationChanges: ["core_schema": schema])
@@ -280,7 +316,13 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		XCTAssertTrue(DesktopServingGenerationV2.compatibleCoreSchema(stored: 38, current: 39))
 		XCTAssertTrue(DesktopServingGenerationV2.compatibleCoreSchema(stored: 39, current: 39))
 		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 39, current: 38))
-		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 40, current: 40))
+		XCTAssertTrue(DesktopServingGenerationV2.compatibleCoreSchema(stored: 40, current: 40))
+		for oldSchema in 31...39 {
+			XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: oldSchema, current: 40))
+		}
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 40, current: 39))
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 41, current: 40))
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 41, current: 41))
 	}
 
 	func testServingPartialPublicationDoesNotWaitForQuotaOrGlobalTerminal() async throws {
@@ -2146,6 +2188,14 @@ private final class ProgressingSnapshotRefresher: DesktopSnapshotRefreshing {
 		}
 	}
 
+	func waitUntilSuspended(timeout: Duration) async -> Bool {
+		let deadline = ContinuousClock.now.advanced(by: timeout)
+		while continuation == nil, ContinuousClock.now < deadline {
+			try? await Task.sleep(for: .milliseconds(5))
+		}
+		return continuation != nil
+	}
+
 	func resume() {
 		continuation?.resume()
 		continuation = nil
@@ -2305,7 +2355,7 @@ final class DesktopRefreshCoordinatorWidgetSummaryTests: XCTestCase {
 
 		let summary = try XCTUnwrap(try store.read().sessionScopeSummary)
 		XCTAssertFalse(summary.stale)
-		XCTAssertEqual(summary.items.count, 9)
+		XCTAssertEqual(summary.items.count, 12)
 		XCTAssertEqual(Set(summary.items.map(\.scope)), [.auxiliary])
 		let reads = await reader.reads
 		XCTAssertEqual(reads.first?.selection.scope, .work, "the first attempt uses the publication's confirmed default")
@@ -2354,12 +2404,12 @@ final class DesktopRefreshCoordinatorWidgetSummaryTests: XCTestCase {
 	}
 }
 
-// MARK: ASC-WS-R2-F1 — one malformed item never clears the other eight
+// MARK: ASC-WS-R2-F1 — one malformed item never clears another selection
 
 extension DesktopRefreshCoordinatorWidgetSummaryTests {
-	/// Writes the producer's accepted nine-item Auxiliary set, then removes
+	/// Writes the producer's accepted Auxiliary set, then removes
 	/// `unknown_count` from the items `malformed` selects, in the file itself.
-	private func nineItemFile(
+	private func writeAcceptedBatch(
 		_ directory: URL, envelope: DesktopWireEnvelopeV1, malformed: (String, String) -> Bool
 	) async throws -> AppGroupSessionScopeSummarySetV1 {
 		let fixture = try WidgetBatchFixture.load()
@@ -2370,7 +2420,11 @@ extension DesktopRefreshCoordinatorWidgetSummaryTests {
 			XCTFail("the producer's batch was rejected")
 			throw CocoaError(.fileReadCorruptFile)
 		}
-		XCTAssertEqual(accepted.items.count, 9)
+		let expectedSelections = ["all", "codex", "claude", "antigravity"].flatMap { client in
+			["today", "7d", "30d"].map { period in "\(client)/\(period)" }
+		}
+		XCTAssertEqual(accepted.items.map { "\($0.client)/\($0.period)" }, expectedSelections)
+		XCTAssertEqual(Set(accepted.items.map(\.scope)), [.auxiliary])
 		try AppGroupSnapshotStore(directoryURL: directory).write(AppGroupDesktopSnapshotV1(envelope: envelope, sessionScopeSummary: accepted))
 		let path = directory.appendingPathComponent(AppGroupSnapshotStore.fileName)
 		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
@@ -2396,9 +2450,8 @@ extension DesktopRefreshCoordinatorWidgetSummaryTests {
 		let complete = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
 		let directory = storeDirectory()
 		let isCodexWeek: (String, String) -> Bool = { $0 == "codex" && $1 == "7d" }
-		let accepted = try await nineItemFile(directory, envelope: complete, malformed: isCodexWeek)
+		let accepted = try await writeAcceptedBatch(directory, envelope: complete, malformed: isCodexWeek)
 		let wellFormed = accepted.items.filter { !isCodexWeek($0.client, $0.period) }
-		XCTAssertEqual(wellFormed.count, 8)
 
 		// A cold host (new process) reads the file before its first publication.
 		let publisher = WidgetSnapshotPublisher(store: AppGroupSnapshotStore(directoryURL: directory), reloader: WidgetTimelineReloader { _ in })
@@ -2409,7 +2462,7 @@ extension DesktopRefreshCoordinatorWidgetSummaryTests {
 		let codexWeek = try XCTUnwrap(DesktopSessionScopeSummarySelectionV1(client: "codex", period: "7d"))
 		XCTAssertEqual(try XCTUnwrap(retainedValue).unreadable, [codexWeek], "the malformed item's selection stays untrusted")
 
-		// Cold host whose batch fails: re-publishes the eight, whole and stale.
+		// A cold host whose batch fails re-publishes the well-formed items unchanged and stale.
 		let failing = DesktopRefreshCoordinator(
 			host: ScriptedSnapshotRefresher(responses: [.snapshot(complete)]),
 			snapshotStore: AppGroupSnapshotStore(directoryURL: directory),
@@ -2425,14 +2478,14 @@ extension DesktopRefreshCoordinatorWidgetSummaryTests {
 		// The malformed item keeps only its selection, never repaired into an
 		// explicit null or given figures, identity or time.
 		let written = try fileItems(directory)
-		XCTAssertEqual(written.count, 9)
+		XCTAssertEqual(written.count, accepted.items.count)
 		let marker = try XCTUnwrap(written.first { isCodexWeek($0["client"] as? String ?? "", $0["period"] as? String ?? "") })
 		XCTAssertEqual(Set(marker.keys), ["available", "client", "period"])
 		XCTAssertEqual(marker["available"] as? Bool, false)
 		XCTAssertTrue(written.filter { $0["available"] as? Bool == true }.allSatisfy { ($0["unknown_count"] as? Int) == 0 },
 			"every kept Auxiliary item keeps its explicit 0")
 
-		// A second cold host re-publishing again keeps exactly the same eight.
+		// A second cold host keeps exactly the same set, including the marker.
 		let again = DesktopRefreshCoordinator(
 			host: ScriptedSnapshotRefresher(responses: [.snapshot(complete)]),
 			snapshotStore: AppGroupSnapshotStore(directoryURL: directory),
@@ -2445,7 +2498,7 @@ extension DesktopRefreshCoordinatorWidgetSummaryTests {
 	func testColdHostKeepsNothingWhenEveryItemIsMalformed() async throws {
 		let complete = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
 		let directory = storeDirectory()
-		_ = try await nineItemFile(directory, envelope: complete) { _, _ in true }
+		_ = try await writeAcceptedBatch(directory, envelope: complete) { _, _ in true }
 		let publisher = WidgetSnapshotPublisher(store: AppGroupSnapshotStore(directoryURL: directory), reloader: WidgetTimelineReloader { _ in })
 		let retained = await publisher.retainedSessionScopeSummary()
 		XCTAssertNil(retained)
@@ -2467,17 +2520,16 @@ extension DesktopRefreshCoordinatorWidgetSummaryTests {
 // MARK: ASC-WS-R3-F1 — a malformed duplicate keeps its selection ambiguous
 
 extension DesktopRefreshCoordinatorWidgetSummaryTests {
-	/// Nine well-formed Auxiliary items plus `extra` raw items appended to the
-	/// file; returns the accepted nine.
-	private func nineItemFileWithExtras(
-		_ directory: URL, envelope: DesktopWireEnvelopeV1, extras: ([[String: Any]]) -> [[String: Any]]
+	/// Appends raw items to the file and returns the original accepted batch.
+	private func writeBatchWithExtras(
+		_ directory: URL, envelope: DesktopWireEnvelopeV1, extras: ([[String: Any]]) throws -> [[String: Any]]
 	) async throws -> AppGroupSessionScopeSummarySetV1 {
-		let accepted = try await nineItemFile(directory, envelope: envelope) { _, _ in false }
+		let accepted = try await writeAcceptedBatch(directory, envelope: envelope) { _, _ in false }
 		let path = directory.appendingPathComponent(AppGroupSnapshotStore.fileName)
 		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
 		var set = try XCTUnwrap(object["session_scope_summary"] as? [String: Any])
 		let items = try XCTUnwrap(set["items"] as? [[String: Any]])
-		set["items"] = items + extras(items)
+		set["items"] = items + (try extras(items))
 		object["session_scope_summary"] = set
 		try JSONSerialization.data(withJSONObject: object).write(to: path)
 		return accepted
@@ -2511,7 +2563,7 @@ extension DesktopRefreshCoordinatorWidgetSummaryTests {
 		for (name, extras, untrusted) in cases {
 			let directory = storeDirectory()
 			var extraItems = [[String: Any]]()
-			let accepted = try await nineItemFileWithExtras(directory, envelope: complete) { items in
+			let accepted = try await writeBatchWithExtras(directory, envelope: complete) { items in
 				extraItems = (try? extras(items)) ?? []
 				return extraItems
 			}
@@ -2520,7 +2572,7 @@ extension DesktopRefreshCoordinatorWidgetSummaryTests {
 			for round in 1 ... 2 {
 				let republished = try await refreshColdHost(directory, envelope: complete)
 				XCTAssertTrue(republished.stale, "\(name) round \(round)")
-				XCTAssertEqual(republished.items, accepted.items, "\(name) round \(round): the nine keep their identity and time")
+				XCTAssertEqual(republished.items, accepted.items, "\(name) round \(round): the accepted items keep their identity and time")
 				XCTAssertEqual(republished.unreadable, untrusted, "\(name) round \(round)")
 				if let previous { XCTAssertEqual(republished, previous, "\(name): re-publication is stable") }
 				previous = republished
@@ -2534,16 +2586,25 @@ extension DesktopRefreshCoordinatorWidgetSummaryTests {
 	func testWellFormedDuplicateIsKeptSoItsSelectionStaysAmbiguous() async throws {
 		let complete = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
 		let directory = storeDirectory()
-		let accepted = try await nineItemFileWithExtras(directory, envelope: complete) { items in
-			var copy = items.first { $0["client"] as? String == "codex" && $0["period"] as? String == "7d" } ?? [:]
-			copy["count"] = 105
+		let duplicateCount = 105
+		let accepted = try await writeBatchWithExtras(directory, envelope: complete) { items in
+			var copy = try XCTUnwrap(items.first { $0["client"] as? String == "codex" && $0["period"] as? String == "7d" })
+			copy["count"] = duplicateCount
 			return [copy]
 		}
+		let original = try XCTUnwrap(accepted.items.first { $0.client == "codex" && $0.period == "7d" })
+		XCTAssertNotEqual(original.count, duplicateCount)
+		let twin = AppGroupSessionScopeSummaryV1(
+			scope: original.scope, count: duplicateCount, unknownCount: original.unknownCount,
+			client: original.client, period: original.period, publicationID: original.publicationID, generatedAt: original.generatedAt
+		)
+		let expectedItems = accepted.items + [twin]
 		for round in 1 ... 2 {
 			let republished = try await refreshColdHost(directory, envelope: complete)
-			XCTAssertEqual(republished.items.count, 10, "round \(round)")
-			XCTAssertEqual(Array(republished.items.prefix(9)), accepted.items, "round \(round)")
-			XCTAssertEqual(republished.items.filter { $0.client == "codex" && $0.period == "7d" }.count, 2, "round \(round)")
+			XCTAssertTrue(republished.stale, "round \(round)")
+			XCTAssertEqual(republished.reason, AppGroupSessionScopeSummaryReason.selectionUnavailable, "round \(round)")
+			XCTAssertTrue(republished.unreadable.isEmpty, "round \(round): the duplicate is well-formed")
+			XCTAssertEqual(republished.items, expectedItems, "round \(round): both Codex week answers remain, so the Widget cannot choose one")
 		}
 	}
 }

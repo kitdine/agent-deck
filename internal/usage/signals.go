@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/kitdine/agent-deck/internal/activity"
+	"github.com/kitdine/agent-deck/internal/ingest"
 )
 
 // Decision 11's two row states. `pending` is a turn that does not exist yet:
@@ -30,21 +31,30 @@ func upsertWorkSignalTx(ctx context.Context, tx *sql.Tx, signal turnSignal, path
 		// recorded directly as classified when its first assistant call arrives.
 		return nil
 	}
-	var existingPath, existingState string
+	var existingPath, existingState, existingClass string
 	var existingIndexed int
-	lookupErr := tx.QueryRowContext(ctx, `SELECT w.source_path,w.state,CASE WHEN f.path IS NULL OR f.changed_at<0 THEN 0 ELSE 1 END FROM usage_work_signals w LEFT JOIN usage_source_files f ON f.path=w.source_path WHERE w.client=? AND w.session_id=? AND w.turn_index=?`,
-		signal.client, signal.session, signal.turnIndex).Scan(&existingPath, &existingState, &existingIndexed)
+	lookupErr := tx.QueryRowContext(ctx, `SELECT w.source_path,w.state,COALESCE(w.message_class,''),CASE WHEN f.path IS NULL OR f.changed_at<0 THEN 0 ELSE 1 END
+		FROM usage_work_signals w LEFT JOIN usage_source_files f ON f.path=w.source_path WHERE w.client=? AND w.session_id=? AND w.turn_index=?`,
+		signal.client, signal.session, signal.turnIndex).Scan(&existingPath, &existingState, &existingClass, &existingIndexed)
 	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
 		return lookupErr
 	}
 	if lookupErr == nil && existingIndexed == 1 && existingPath > path {
 		return nil
 	}
+	// A native step replay can complete a tool while contributing no new
+	// message classification. Preserve the same owner's original evidence.
+	sameOwner := lookupErr == nil && existingPath == path
+	if sameOwner && signal.client == ingest.Antigravity &&
+		signal.messageClass == activity.MessageClassNone &&
+		existingClass != "" && existingClass != activity.MessageClassNone {
+		return nil
+	}
 	// An already classified turn keeps its verdict: a later scan of the same
 	// content re-derives it, and a message replayed after promotion must not
 	// demote the turn back to pending.
 	state := signalStatePending
-	if lookupErr == nil && existingState == signalStateClassified && existingPath == path {
+	if sameOwner && existingState == signalStateClassified {
 		state = signalStateClassified
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO usage_work_signals(client,session_id,turn_index,started_at,state,message_class,intent_sub,activity_kind,activity_sub,source_path) VALUES(?,?,?,?,?,?,?,'','',?) ON CONFLICT(client,session_id,turn_index) DO UPDATE SET started_at=excluded.started_at,state=CASE WHEN usage_work_signals.state=? AND usage_work_signals.source_path=excluded.source_path THEN usage_work_signals.state ELSE excluded.state END,message_class=excluded.message_class,intent_sub=excluded.intent_sub,source_path=excluded.source_path`,
@@ -77,9 +87,9 @@ WITH assistant_turns AS MATERIALIZED (
         1 AS any_call,
         MAX(a.tool_kind='edit') AS edited,
         MAX(a.tool_kind='read') AS read_call,
-        MAX(a.tool_name IN ('spawn_agent','Task','Agent')) AS delegated,
+        MAX(a.tool_name IN ('spawn_agent','Task','Agent','invoke_subagent')) AS delegated,
         MAX(a.tool_name IN ('Skill','Workflow')) AS workflow,
-        MAX(a.tool_name IN ('update_plan','TodoWrite')) AS planned,
+        MAX(a.tool_name IN ('update_plan','TodoWrite','enter_plan_mode','exit_plan_mode','update_steps')) AS planned,
         MAX(a.command_hint='testing') AS testing,
         MAX(a.command_hint='chore') AS chore
  FROM usage_work_signals owned CROSS JOIN usage_tool_calls a
@@ -176,11 +186,11 @@ func turnShape(ctx context.Context, tx *sql.Tx, client, session string, turnInde
 			shape.Read = true
 		}
 		switch name {
-		case "spawn_agent", "Task", "Agent":
+		case "spawn_agent", "Task", "Agent", "invoke_subagent":
 			shape.Delegated = true
 		case "Skill", "Workflow":
 			shape.Workflow = true
-		case "update_plan", "TodoWrite":
+		case "update_plan", "TodoWrite", "enter_plan_mode", "exit_plan_mode", "update_steps":
 			shape.Planned = true
 		}
 		switch commandHint {

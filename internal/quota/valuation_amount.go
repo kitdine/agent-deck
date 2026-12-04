@@ -54,7 +54,7 @@ func windowUsage(input ValuationInput, period ObservationPeriod, pool string, am
 			continue
 		}
 		usage.accountChanged = usage.accountChanged || accountMismatch
-		if call.Pool == "" && ambiguousPool {
+		if call.Pool == "" && (ambiguousPool || input.Client == ClientAntigravity) {
 			usage.poolUnresolved = true
 			continue
 		}
@@ -78,6 +78,7 @@ func windowUsage(input ValuationInput, period ObservationPeriod, pool string, am
 // the finish reading.
 func (input ValuationInput) ordersCall(period ObservationPeriod, at time.Time) bool {
 	return period.contains(at) &&
+		(input.Client != ClientAntigravity || at.After(period.Start)) &&
 		!(input.Before.fetched() && input.Before.readingUncertain(at)) &&
 		!(input.After.fetched() && input.After.readingUncertain(at))
 }

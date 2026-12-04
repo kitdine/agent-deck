@@ -65,6 +65,9 @@ func CheckHealth(ctx context.Context, stateRoot string, full bool) (Health, erro
 				rows.Close()
 				return Health{}, err
 			}
+			if ingest.IsAntigravitySourceIdentity(identity) {
+				continue
+			}
 			file, openErr := os.Open(ingest.RolloutPhysicalPath(sourcePath, identity))
 			if openErr != nil {
 				health.UnreadableSources++

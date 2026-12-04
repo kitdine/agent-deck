@@ -8,8 +8,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -93,7 +93,7 @@ func loadQuotaSubscription(ctx context.Context, opts *commandOptions) (desktop.S
 		return desktop.SubscriptionSnapshot{}, err
 	}
 	defer core.Close()
-	service := desktop.Service{}
+	service := desktop.Service{Home: home, StateRoot: stateRoot, Now: quotaCommandNow}
 	return service.BuildQuotaCommandSubscription(ctx, core, func(ctx context.Context, reader *quota.SnapshotReader, windows []quota.Window) (*quota.ClaudeLocalProjection, error) {
 		return readQuotaClaudeLocal(reader, ctx, home, stateRoot, windows, quotaCommandNow)
 	})
@@ -113,12 +113,17 @@ func renderQuotaText(w io.Writer, subscription desktop.SubscriptionSnapshot) err
 			fmt.Fprintf(&b, "%s: not applicable, %s\n", name, quotaReasonPhrase(client.ApplicableReason))
 			continue
 		}
+		var creditsLine string
+		if client.CreditsReported != nil && *client.CreditsReported && client.CreditsSource != nil {
+			creditsLine = fmt.Sprintf("  Credits: reported  (via %s)\n", *client.CreditsSource)
+		}
 		if client.Failure != nil && client.QuotaContext == nil && len(client.Windows) == 0 {
 			fmt.Fprintf(&b, "%s: no figures, %s", name, quotaReasonPhrase(client.Failure))
-			if client.ObservedAt != nil {
+			if client.ObservedAt != nil && *client.Failure != string(quota.ReasonSignedOut) {
 				fmt.Fprintf(&b, " (attempted %s)", renderDisplayTimeWithZone(*client.ObservedAt))
 			}
 			b.WriteString("\n")
+			b.WriteString(creditsLine)
 			continue
 		}
 		header := []string{name}
@@ -132,7 +137,7 @@ func renderQuotaText(w io.Writer, subscription desktop.SubscriptionSnapshot) err
 			header = append(header, "plan "+quotaReasonPhrase(client.PlanReason))
 		}
 		if client.Source != nil {
-			header = append(header, "via "+*client.Source)
+			header = append(header, "via "+quotaSourceName(*client.Source))
 		}
 		if client.ObservedAt != nil {
 			header = append(header, "observed "+renderDisplayTimeWithZone(*client.ObservedAt))
@@ -156,7 +161,11 @@ func renderQuotaText(w io.Writer, subscription desktop.SubscriptionSnapshot) err
 			if client.TightestWindowKey != nil && *client.TightestWindowKey == window.Key {
 				marker = "  tightest"
 			}
-			fmt.Fprintf(&b, "  %-32s %s  %s%s", quotaWindowName(window), quotaPercentText(window.UsedPercent), resets, marker)
+			percent := "    —"
+			if window.UsedPercent != nil {
+				percent = quotaPercentText(*window.UsedPercent)
+			}
+			fmt.Fprintf(&b, "  %-32s %s  %s%s", quotaWindowName(window), percent, resets, marker)
 			// Codex PR #5 sixth review, P2: a partial mixed-age Claude update
 			// can leave one window observed well before the client-level
 			// timestamp above; print each window's own instant rather than
@@ -168,7 +177,7 @@ func renderQuotaText(w io.Writer, subscription desktop.SubscriptionSnapshot) err
 			// update can leave one window from a different route than the
 			// header's newest-source label; print each row's own source.
 			if window.Source != nil {
-				fmt.Fprintf(&b, "  (via %s)", *window.Source)
+				fmt.Fprintf(&b, "  (via %s)", quotaSourceName(*window.Source))
 			}
 			b.WriteString("\n")
 		}
@@ -190,6 +199,7 @@ func renderQuotaText(w io.Writer, subscription desktop.SubscriptionSnapshot) err
 		if client.ObservedResetAt != nil {
 			fmt.Fprintf(&b, "  last observed reset: %s\n", renderDisplayTimeWithZone(*client.ObservedResetAt))
 		}
+		b.WriteString(creditsLine)
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
@@ -201,8 +211,21 @@ func quotaClientName(client string) string {
 		return "Codex"
 	case "claude":
 		return "Claude"
+	case "antigravity":
+		return "Antigravity"
 	default:
 		return client
+	}
+}
+
+func quotaSourceName(source string) string {
+	switch quota.Source(source) {
+	case quota.SourceAntigravityStatusLine:
+		return "Antigravity status line"
+	case quota.SourceAntigravityQuota:
+		return "Antigravity /quota"
+	default:
+		return source
 	}
 }
 
@@ -225,6 +248,14 @@ func quotaReasonPhrase(reason *string) string {
 		return "status-line route not consented"
 	case quota.ReasonNotReported:
 		return "not reported"
+	case quota.ReasonNonSubscription:
+		return "Gemini API key mode"
+	case quota.ReasonRouteConflict:
+		return "non-personal subscription route"
+	case quota.ReasonRouteUnknown:
+		return "personal subscription route could not be verified"
+	case quota.ReasonSignedOut:
+		return "not signed in"
 	default:
 		return *reason
 	}
@@ -303,13 +334,15 @@ func quotaStatusLineManager(opts *commandOptions, stateRoot string) (*usagehook.
 	if err != nil {
 		return nil, err
 	}
-	return usagehook.New(usagehook.Environment{Home: home, AgentDeckCommand: quotaAgentDeckCommand(opts), StateDir: stateRoot}), nil
+	executable, _ := quotaExecutable()
+	return usagehook.New(usagehook.Environment{Home: home, AgentDeckCommand: quotaAgentDeckCommand(opts), StateDir: stateRoot, Executable: executable}), nil
 }
 
 type desktopQuotaRefreshResult struct {
-	StateRootID string              `json:"state_root_id,omitempty"`
-	GateReasons map[string]*string  `json:"gate_reasons"`
-	Alerts      []desktopQuotaAlert `json:"alerts"`
+	StateRootID  string              `json:"state_root_id,omitempty"`
+	StateRootIDs map[string]string   `json:"state_root_ids,omitempty"`
+	GateReasons  map[string]*string  `json:"gate_reasons"`
+	Alerts       []desktopQuotaAlert `json:"alerts"`
 }
 
 // desktopQuotaAlert is one due notice for the app to post (C10). Threshold is
@@ -326,7 +359,7 @@ type desktopQuotaAlert struct {
 	Threshold     *float64         `json:"threshold,omitempty"`
 }
 
-func desktopQuotaAlertEnvelope(ctx context.Context, ledger *quota.Store, cycle quota.RefreshCycle, guard *quota.QuotaDeliveryGuard, settings quota.Settings, outcome map[quota.Client]quota.Reason, now time.Time) (desktopQuotaRefreshResult, error) {
+func desktopQuotaAlertEnvelope(ctx context.Context, ledger *quota.Store, cycle quota.RefreshCycle, guards quota.RefreshDeliveryGuards, home string, settings quota.Settings, outcome quota.RefreshOutcome, now time.Time) (desktopQuotaRefreshResult, error) {
 	// Do not start a prune that can consume the time reserved for output.
 	// Keep the gate reasons and a valid empty envelope on this fail-open path.
 	budgetOK := true
@@ -335,39 +368,53 @@ func desktopQuotaAlertEnvelope(ctx context.Context, ledger *quota.Store, cycle q
 	}
 	ctx, cancel := context.WithTimeout(ctx, quota.RefreshReportBudget)
 	defer cancel()
-	var rootID string
-	var proofErr error
-	if reason, allowed := outcome[quota.ClientClaude]; budgetOK && allowed && reason == "" {
-		rootID, proofErr = ledger.AlertStateRootID(ctx, cycle, guard)
+	proofs := make(map[quota.Client]quota.AlertDeliveryProof)
+	rootIDs := make(map[string]string)
+	alertClients := make(map[quota.Client]bool)
+	var errs []error
+	if outcome.AllowsAlerts(quota.ClientCodex) {
+		alertClients[quota.ClientCodex] = true
 	}
-	officialClients := map[quota.Client]bool{}
-	for client, reason := range outcome {
-		officialClients[client] = reason == "" && (client != quota.ClientClaude || rootID != "")
-	}
+	guarded := [...]quota.Client{quota.ClientClaude, quota.ClientAntigravity}
 	var due []quota.DueAlert
-	var err error
 	if budgetOK {
-		due, err = quota.DueAlerts(ctx, ledger, settings.ProbeEnabled, officialClients, settings.AlertConfig(), now)
-		if rootID != "" {
-			// Issue the proof against the guard as it exists after collecting
-			// alerts. This check uses the same report deadline and takes no lock.
-			rootID, proofErr = ledger.AlertStateRootID(ctx, cycle, guard)
-			if rootID == "" && proofErr == nil {
-				// A previously valid cycle or refresh lock disappeared during collection.
-				proofErr = quota.ErrQuotaDeliveryUnavailable
+		for _, client := range guarded {
+			if !outcome.AllowsAlerts(client) {
+				continue
+			}
+			proof, err := ledger.AlertDeliveryProof(ctx, cycle, guards[client], client, home, desktop.ClaudeAlertProviderEligible)
+			if err != nil {
+				errs = append(errs, err)
+			} else if proof.StateRootID != "" {
+				proofs[client], alertClients[client] = proof, true
+			}
+		}
+		var err error
+		due, err = quota.DueAlerts(ctx, ledger, settings.ProbeEnabled, alertClients, settings.AlertConfig(), now)
+		errs = append(errs, err)
+		for _, client := range guarded {
+			if before, ok := proofs[client]; ok {
+				after, err := ledger.AlertDeliveryProof(ctx, cycle, guards[client], client, home, desktop.ClaudeAlertProviderEligible)
+				if err == nil && before != after {
+					err = quota.ErrQuotaDeliveryUnavailable
+				}
+				if err != nil {
+					delete(proofs, client)
+					errs = append(errs, err)
+				}
 			}
 		}
 	} else {
-		err = store.ErrStateBusy
+		errs = append(errs, store.ErrStateBusy)
 	}
 	alerts := make([]desktopQuotaAlert, 0, len(due))
-	resultRoot := ""
 	for _, alert := range due {
-		if alert.Client == quota.ClientClaude {
-			if rootID == "" {
+		if alert.Client != quota.ClientCodex {
+			proof, ok := proofs[alert.Client]
+			if !ok || alert.Generation != proof.Generation {
 				continue
 			}
-			resultRoot = rootID
+			rootIDs[string(alert.Client)] = proof.StateRootID
 		}
 		item := desktopQuotaAlert{ID: alert.ID, Kind: string(alert.Kind), Client: string(alert.Client), Label: alert.Label, UsedPercent: alert.UsedPercent, Generation: alert.Generation}
 		if alert.WindowMinutes > 0 {
@@ -380,8 +427,8 @@ func desktopQuotaAlertEnvelope(ctx context.Context, ledger *quota.Store, cycle q
 		}
 		alerts = append(alerts, item)
 	}
-	result := desktopQuotaRefreshResult{StateRootID: resultRoot, Alerts: alerts, GateReasons: map[string]*string{}}
-	for client, reason := range outcome {
+	result := desktopQuotaRefreshResult{StateRootID: rootIDs[string(quota.ClientClaude)], StateRootIDs: rootIDs, Alerts: alerts, GateReasons: map[string]*string{}}
+	for client, reason := range outcome.GateReasons {
 		var text *string
 		if reason != "" {
 			value := string(reason)
@@ -389,11 +436,11 @@ func desktopQuotaAlertEnvelope(ctx context.Context, ledger *quota.Store, cycle q
 		}
 		result.GateReasons[string(client)] = text
 	}
-	return result, errors.Join(err, proofErr)
+	return result, errors.Join(errs...)
 }
 
 func newDesktopQuotaRefreshCommand(opts *commandOptions) *cobra.Command {
-	var manual, localOnly bool
+	var manual, localOnly, legacyManual bool
 	command := &cobra.Command{
 		Use:   "quota-refresh",
 		Short: "Probe subscription quota per the stored settings, then evaluate quota alerts",
@@ -402,13 +449,17 @@ func newDesktopQuotaRefreshCommand(opts *commandOptions) *cobra.Command {
 			if opts.format != "json" {
 				return &inputError{err: errors.New("desktop quota-refresh requires --format json")}
 			}
-			if manual && localOnly {
-				return &inputError{err: errors.New("desktop quota-refresh: --local-only and --manual cannot be combined")}
+			for _, pair := range [][2]string{{"local-only", "manual"}, {"local-only", "legacy-manual"}, {"manual", "legacy-manual"}} {
+				if cmd.Flags().Changed(pair[0]) && cmd.Flags().Changed(pair[1]) {
+					return &inputError{err: fmt.Errorf("desktop quota-refresh: --%s and --%s cannot be combined", pair[0], pair[1])}
+				}
 			}
 			trigger := quota.TriggerBackground
 			switch {
 			case manual:
 				trigger = quota.TriggerManual
+			case legacyManual:
+				trigger = quota.TriggerLegacyManual
 			case localOnly:
 				trigger = quota.TriggerLocalOnly
 			}
@@ -416,15 +467,22 @@ func newDesktopQuotaRefreshCommand(opts *commandOptions) *cobra.Command {
 		},
 	}
 	command.Flags().BoolVar(&manual, "manual", false, "A user-initiated refresh: bypass the quota interval and backoff")
-	command.Flags().BoolVar(&localOnly, "local-only", false, "Refresh Claude quota from local configuration without running probes")
+	command.Flags().BoolVar(&localOnly, "local-only", false, "Refresh from local quota sources without running probes")
+	command.Flags().BoolVar(&legacyManual, "legacy-manual", false, "Refresh Codex and Claude using the manual policy")
+	_ = command.Flags().MarkHidden("legacy-manual")
 	return command
 }
 
-// runDesktopQuotaRefresh runs C9's schedule for both clients and then C10's
-// evaluator, both under the stored settings, and returns the due alerts for
-// the app to deliver; nothing is recorded as sent here. With reading off
-// neither probes nor evaluates anything.
-func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger quota.Trigger) (err error) {
+type desktopQuotaRefreshFlight struct {
+	done     chan struct{}
+	result   desktopQuotaRefreshResult
+	warnings []string
+	err      error
+}
+
+var desktopManualQuotaRefreshes sync.Map // physical state root ID -> *desktopQuotaRefreshFlight
+
+func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger quota.Trigger) error {
 	ctx, cancel := context.WithTimeout(ctx, quota.RefreshTimeout)
 	defer cancel()
 	if quota.RefreshLockWait(ctx) <= 0 {
@@ -439,17 +497,49 @@ func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger q
 		return err
 	}
 	defer root.Close()
+	refresh := func() (desktopQuotaRefreshResult, []string, error) {
+		return collectDesktopQuotaRefresh(ctx, root, trigger)
+	}
+	result, warnings, err := runDesktopQuotaRefreshFlight(ctx, root.StateRootID(), trigger, refresh)
+	if err != nil {
+		return err
+	}
+	return writeEnvelope(opts.stdout, opts.format, "desktop.quota-refresh", result, len(warnings) > 0, warnings)
+}
+
+func runDesktopQuotaRefreshFlight(ctx context.Context, rootID string, trigger quota.Trigger, refresh func() (desktopQuotaRefreshResult, []string, error)) (desktopQuotaRefreshResult, []string, error) {
+	if trigger != quota.TriggerManual {
+		return refresh()
+	}
+	next := &desktopQuotaRefreshFlight{done: make(chan struct{})}
+	value, busy := desktopManualQuotaRefreshes.LoadOrStore(rootID, next)
+	if busy {
+		active := value.(*desktopQuotaRefreshFlight)
+		select {
+		case <-active.done:
+			return active.result, active.warnings, active.err
+		case <-ctx.Done():
+			return desktopQuotaRefreshResult{}, nil, store.ErrStateBusy
+		}
+	}
+	defer desktopManualQuotaRefreshes.Delete(rootID)
+	defer close(next.done)
+	next.result, next.warnings, next.err = refresh()
+	return next.result, next.warnings, next.err
+}
+
+func collectDesktopQuotaRefresh(ctx context.Context, root *quota.RefreshCore, trigger quota.Trigger) (result desktopQuotaRefreshResult, warnings []string, err error) {
 	core := root.Core()
 	// AcquireQuotaRefreshLock intentionally returns plain ErrStateBusy without wrapping
 	// it in ErrLockContention. On contention, the command error path projects it as
 	// resource: unknown in schema-version-1 CLI output.
 	cutoff := quota.RefreshLockDeadline(ctx)
 	if !time.Now().Before(cutoff) {
-		return store.ErrStateBusy
+		return result, nil, store.ErrStateBusy
 	}
 	refreshLock, err := store.AcquireQuotaRefreshLockBefore(ctx, root.Root(), cutoff)
 	if err != nil {
-		return err
+		return result, nil, err
 	}
 	defer func() {
 		if releaseErr := refreshLock.Release(); err == nil && releaseErr != nil {
@@ -458,33 +548,29 @@ func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger q
 	}()
 	home, err := userHomeDir()
 	if err != nil {
-		return err
+		return result, nil, err
 	}
 	settings, err := quota.LoadSettings(ctx, core)
 	if err != nil {
-		return err
+		return result, nil, err
 	}
-	outcome, cycle, guard, err := quotaRefreshService(root.Root(), home).RefreshQuotaCycle(ctx, root, refreshLock, home, trigger, settings, quotaMaxBackoff)
-	if trigger == quota.TriggerLocalOnly {
-		outcome[quota.ClientCodex] = quota.ReasonProbeDisabled
-	}
+	outcome, cycle, guards, err := quotaRefreshService(root.Root(), home).RefreshQuotaCycle(ctx, root, refreshLock, home, trigger, settings, quotaMaxBackoff)
 	guardFailed := errors.Is(err, quota.ErrQuotaDeliveryUnavailable) || errors.Is(err, quota.ErrQuotaDeliveryBusy)
 	if err != nil && !guardFailed {
-		return err
+		return result, nil, err
+	}
+	if trigger == quota.TriggerLocalOnly {
+		outcome.GateReasons[quota.ClientCodex] = quota.ReasonProbeDisabled
 	}
 
-	warnings := []string{}
-	// outcome's empty reason means this cycle's C1 gate passed for that
-	// client; anything else -- not_official, or probe_failed when the gate
-	// itself could not be evaluated (Codex PR #5 eleventh review, P2: an
-	// unknown gate is not a confirmed official one either) -- means the gate
-	// did not affirmatively pass, and its retained windows must not generate
-	// alerts until it does.
-	result, err := desktopQuotaAlertEnvelope(ctx, root.Store(), cycle, guard, settings, outcome, time.Now())
-	if err != nil || guardFailed {
+	warnings = []string{}
+	// Alert eligibility follows the primary window result, including a valid
+	// Antigravity quota read with an unsuccessful optional Credits query.
+	result, alertErr := desktopQuotaAlertEnvelope(ctx, root.Store(), cycle, guards, home, settings, outcome, time.Now())
+	if alertErr != nil || guardFailed {
 		warnings = append(warnings, "quota_alerts_failed")
 	}
-	return writeEnvelope(opts.stdout, opts.format, "desktop.quota-refresh", result, len(warnings) > 0, warnings)
+	return result, warnings, nil
 }
 
 type desktopQuotaAlertsAckResult struct {
@@ -520,13 +606,20 @@ func runDesktopQuotaAlertsAck(ctx context.Context, opts *commandOptions, ids []s
 	if err := quota.ValidateAlertIDs(ids); err != nil {
 		return &inputError{err: err}
 	}
-	core, _, err := opts.openStore(ctx)
+	stateRoot, err := opts.stateRoot()
 	if err != nil {
 		return err
 	}
-	defer core.Close()
-	store := quota.NewStore(core.DB)
-	accepted, err := store.AcknowledgeAlerts(ctx, ids, time.Now())
+	root, err := quota.OpenRefreshCore(ctx, stateRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	home, err := userHomeDir()
+	if err != nil {
+		return err
+	}
+	accepted, err := root.AcknowledgeAlerts(ctx, home, ids, time.Now(), desktop.ClaudeAlertProviderEligible)
 	if err != nil {
 		return err
 	}
@@ -551,8 +644,10 @@ func quotaSettingsView(s quota.Settings) desktopQuotaSettingsView {
 }
 
 type desktopQuotaSettingsResult struct {
-	Settings          desktopQuotaSettingsView `json:"settings"`
-	StatusLineRestore *usagehook.Result        `json:"statusline_restore"`
+	Settings           desktopQuotaSettingsView   `json:"settings"`
+	StatusLineRestore  *usagehook.Result          `json:"statusline_restore"`
+	StatusLineClients  []desktopStatusLineClient  `json:"statusline_clients"`
+	StatusLineRestores []desktopStatusLineRestore `json:"statusline_restores"`
 }
 
 func newDesktopQuotaSettingsCommand(opts *commandOptions) *cobra.Command {
@@ -603,135 +698,12 @@ func newDesktopQuotaSettingsCommand(opts *commandOptions) *cobra.Command {
 		},
 	}
 	command.Flags().StringVar(&reading, "reading", "", "Quota reading: on or off")
-	command.Flags().StringVar(&clients, "clients", "", "Quota clients: codex, claude, or codex,claude")
+	command.Flags().StringVar(&clients, "clients", "", "Comma-separated quota clients: codex, claude, antigravity")
 	command.Flags().StringVar(&interval, "interval", "", "Background probe interval: 5m, 15m, or 30m")
 	command.Flags().StringVar(&alerts, "alerts", "", "Quota alerts: on or off")
 	command.Flags().StringVar(&thresholds, "thresholds", "", "Alert thresholds: 75, 90, or 75,90")
 	command.Flags().StringVar(&resetNotice, "reset-notice", "", "Notify when a window resets: on or off")
 	return command
-}
-
-// runDesktopQuotaSettings applies requested changes. Turning reading off
-// performs C9's transition as part of the same action: it restores an
-// installed status-line route and clears the consent flag, and a file that
-// changed underneath reports restore_incomplete. Stored observations are not
-// touched.
-func runDesktopQuotaSettings(ctx context.Context, opts *commandOptions, apply func(*quota.Settings) error) error {
-	core, stateRoot, err := opts.openStore(ctx)
-	if err != nil {
-		return err
-	}
-	defer core.Close()
-	current, err := quota.LoadSettings(ctx, core)
-	if err != nil {
-		return err
-	}
-	next := current
-	if err := apply(&next); err != nil {
-		return &inputError{err: err}
-	}
-	// Codex PR #5 tenth review, P2: the app loads settings by invoking this
-	// command with no mutation flags, so apply is a no-op and next stays
-	// equal to the just-read current. Saving unconditionally below turns
-	// that load into a read-modify-write: a concurrent helper process's
-	// confirmed write landing between this read and the save would be
-	// silently undone by this call re-persisting the stale value it read.
-	// Nothing changed, so there is nothing to validate or persist.
-	if reflect.DeepEqual(next, current) {
-		return writeResult(opts.stdout, opts.format, "desktop.quota-settings", desktopQuotaSettingsResult{Settings: quotaSettingsView(current), StatusLineRestore: nil})
-	}
-
-	var restore *usagehook.Result
-	var restoreManager *usagehook.Manager
-	readingTurnedOff := current.ProbeEnabled && !next.ProbeEnabled
-	claudeTurnedOff := current.StatusLineConsent && current.ClientEnabled(quota.ClientClaude) && !next.ClientEnabled(quota.ClientClaude)
-	if readingTurnedOff || claudeTurnedOff {
-		manager, err := quotaStatusLineManager(opts, stateRoot)
-		if err != nil {
-			return err
-		}
-		status, err := manager.StatusLineStatus()
-		if err != nil {
-			return err
-		}
-		// Restore only a route this state installed. ConfigurationModified
-		// means something recognizable as an AgentDeck route is registered
-		// but does not exactly match this state's own desired entry --
-		// managedStatusLineCommand deliberately ignores --state-dir (for
-		// RestoreStatusLine's dead-lock safety elsewhere), so that state is
-		// reached just as readily by a *different* state directory's active,
-		// consented route as by this state's own drifted one. Without
-		// current.StatusLineConsent already true, RestoreStatusLine's
-		// modified-managed branch would delete that other state's route
-		// outright, with no prior record of its own to restore (Codex PR #5
-		// sixth review, P2). A statusLine that is not AgentDeck's command at
-		// all belongs to the user and is left alone either way.
-		if current.StatusLineConsent || status.Configuration == usagehook.ConfigurationConfigured {
-			result, err := manager.RestoreStatusLine()
-			if err != nil {
-				return err
-			}
-			restore = &result
-			if result.Outcome == usagehook.OutcomeRemoved {
-				restoreManager = manager
-			}
-		}
-		if restore == nil || restore.Outcome != usagehook.OutcomeFailed {
-			next.StatusLineConsent = false
-		}
-	}
-	// Codex PR #5 eighth review, P2: on a failed restore, next still carries
-	// StatusLineConsent=true with ProbeEnabled=false -- a combination
-	// Validate() correctly refuses to persist, but only with its own generic
-	// message, masking the more specific and actionable restore failure
-	// below. Report that failure directly, before Validate ever sees this
-	// intentionally unpersisted intermediate state; nothing here is saved.
-	if restore != nil && restore.Outcome == usagehook.OutcomeFailed {
-		if err := writeResult(opts.stdout, opts.format, "desktop.quota-settings", desktopQuotaSettingsResult{Settings: quotaSettingsView(current), StatusLineRestore: restore}); err != nil {
-			return err
-		}
-		return fmt.Errorf("quota status-line restore failed: %s", restore.Error)
-	}
-	if err := next.Validate(); err != nil {
-		return &inputError{err: err}
-	}
-	if err := saveQuotaSettings(ctx, core, next); err != nil {
-		// Codex PR #5 twelfth review, P2: SetSettings commits its transaction
-		// before running secureFiles (mirroring the statusline command's own
-		// rollback exemption above), so this specific error means next is
-		// already durably persisted -- only the post-commit permission
-		// hardening failed. Returning here without writing a result would
-		// make an already-committed write look uncommitted to the app (whose
-		// transport reads decoded JSON, not this process's exit status), and
-		// skip the settingsRow==nil-gated snapshot refresh that a real
-		// reading/interval change is supposed to trigger.
-		if !errors.Is(err, store.ErrSettingsSecureFilesFailed) {
-			if restoreManager != nil {
-				reinstall, reinstallErr := restoreManager.ReinstallRestoredStatusLine()
-				if reinstallErr != nil {
-					return errors.Join(err, fmt.Errorf("restore quota status-line route: %w", reinstallErr))
-				}
-				if reinstall.Outcome == usagehook.OutcomeFailed {
-					return errors.Join(err, fmt.Errorf("restore quota status-line route: %s", reinstall.Error))
-				}
-			}
-			return err
-		}
-		if writeErr := writeResult(opts.stdout, opts.format, "desktop.quota-settings", desktopQuotaSettingsResult{Settings: quotaSettingsView(next), StatusLineRestore: restore}); writeErr != nil {
-			return writeErr
-		}
-		if opts.stderr != nil {
-			fmt.Fprintf(opts.stderr, "advisory: quota settings saved but permission hardening failed: %v\n", err)
-		}
-		return nil
-	}
-	if err := writeResult(opts.stdout, opts.format, "desktop.quota-settings", desktopQuotaSettingsResult{Settings: quotaSettingsView(next), StatusLineRestore: restore}); err != nil {
-		return err
-	}
-	if restore != nil && restore.Outcome == usagehook.OutcomeFailed {
-		return fmt.Errorf("quota status-line restore failed: %s", restore.Error)
-	}
-	return nil
 }
 
 type desktopQuotaStatusLineResult struct {
@@ -740,10 +712,11 @@ type desktopQuotaStatusLineResult struct {
 }
 
 func newDesktopQuotaStatusLineCommand(opts *commandOptions) *cobra.Command {
-	command := &cobra.Command{Use: "quota-statusline", Short: "Consent to or withdraw the Claude status-line route"}
+	command := &cobra.Command{Use: "quota-statusline", Short: "Consent to or withdraw a client's status-line route"}
 	for _, operation := range []string{"enable", "disable"} {
 		operation := operation
-		command.AddCommand(&cobra.Command{
+		var client string
+		sub := &cobra.Command{
 			Use:   operation,
 			Short: "Status-line route: " + operation,
 			Args:  exactArgs(0),
@@ -751,100 +724,15 @@ func newDesktopQuotaStatusLineCommand(opts *commandOptions) *cobra.Command {
 				if opts.format != "json" {
 					return &inputError{err: fmt.Errorf("desktop quota-statusline %s requires --format json", operation)}
 				}
-				return runDesktopQuotaStatusLine(cmd.Context(), opts, operation)
+				target, err := parseStatusLineClient(client)
+				if err != nil {
+					return err
+				}
+				return runDesktopQuotaStatusLineForClient(cmd.Context(), opts, operation, target)
 			},
-		})
+		}
+		sub.Flags().StringVar(&client, "client", "claude", "Status-line client: claude or antigravity")
+		command.AddCommand(sub)
 	}
 	return command
-}
-
-// runDesktopQuotaStatusLine is the consent switch's control path (C3):
-// enabling registers AgentDeck's capture command and requires reading to be
-// on (requirements.md clause 14); disabling restores the prior configuration.
-func runDesktopQuotaStatusLine(ctx context.Context, opts *commandOptions, operation string) error {
-	core, stateRoot, err := opts.openStore(ctx)
-	if err != nil {
-		return err
-	}
-	defer core.Close()
-	settings, err := quota.LoadSettings(ctx, core)
-	if err != nil {
-		return err
-	}
-	manager, err := quotaStatusLineManager(opts, stateRoot)
-	if err != nil {
-		return err
-	}
-	var result usagehook.Result
-	switch operation {
-	case "enable":
-		if !settings.ProbeEnabled {
-			return &inputError{err: errors.New("the status-line route requires quota reading to be on")}
-		}
-		if !settings.ClientEnabled(quota.ClientClaude) {
-			return &inputError{err: errors.New("the status-line route requires Claude quota reading")}
-		}
-		if result, err = manager.SetupStatusLine(); err != nil {
-			return err
-		}
-		if result.Outcome == usagehook.OutcomeConfigured || result.Outcome == usagehook.OutcomeUnchanged {
-			settings.StatusLineConsent = true
-		}
-	default:
-		if result, err = manager.RestoreStatusLine(); err != nil {
-			return err
-		}
-		// RestoreStatusLine reports a failed removal as Outcome=Failed with no
-		// Go error (checked below, after settings persist); the file's actual
-		// on-disk state is then unknown, so consent must not be recorded as
-		// revoked when AgentDeck's registration may still be active there.
-		if result.Outcome != usagehook.OutcomeFailed {
-			settings.StatusLineConsent = false
-		}
-	}
-	if err := saveQuotaStatusLineSettings(ctx, core, settings); err != nil {
-		// SetupStatusLine has already changed ~/.claude/settings.json. If the
-		// consent bit cannot be persisted, undo a route this invocation newly
-		// installed so capture cannot run without durable consent.
-		//
-		// Codex PR #5 ninth review, P2: SetSettings commits its transaction
-		// before running secureFiles, so a chmod failure there returns
-		// ErrSettingsSecureFilesFailed even though the consent bit is
-		// already durably persisted. Rolling back the just-installed route
-		// in that case would make the stored StatusLineConsent=true
-		// disagree with the route actually left on disk.
-		if operation == "enable" && result.Outcome == usagehook.OutcomeConfigured && !errors.Is(err, store.ErrSettingsSecureFilesFailed) {
-			rollback, rollbackErr := manager.RollbackStatusLineSetup()
-			switch {
-			case rollbackErr != nil:
-				return errors.Join(err, fmt.Errorf("roll back quota status-line route: %w", rollbackErr))
-			case rollback.Outcome == usagehook.OutcomeFailed:
-				return errors.Join(err, fmt.Errorf("roll back quota status-line route: %s", rollback.Error))
-			}
-		}
-		// Codex PR #5 tenth review, P2: mirror image of the enable rollback
-		// above. RestoreStatusLine may have already removed AgentDeck's route
-		// from ~/.claude/settings.json before this persistence failure, but
-		// core state still carries the prior (pre-call) StatusLineConsent,
-		// which for a disable call means "true" -- so the next load would
-		// present capture as enabled while no route is actually installed.
-		// Reinstall it so the file agrees with what is (still) persisted.
-		if operation == "disable" && result.Outcome != usagehook.OutcomeFailed && !errors.Is(err, store.ErrSettingsSecureFilesFailed) {
-			reinstall, reinstallErr := manager.SetupStatusLine()
-			switch {
-			case reinstallErr != nil:
-				return errors.Join(err, fmt.Errorf("restore quota status-line route: %w", reinstallErr))
-			case reinstall.Outcome == usagehook.OutcomeFailed:
-				return errors.Join(err, fmt.Errorf("restore quota status-line route: %s", reinstall.Error))
-			}
-		}
-		return err
-	}
-	if err := writeResult(opts.stdout, opts.format, "desktop.quota-statusline."+operation, desktopQuotaStatusLineResult{Consent: settings.StatusLineConsent, Result: result}); err != nil {
-		return err
-	}
-	if result.Outcome == usagehook.OutcomeFailed {
-		return fmt.Errorf("quota status-line %s failed: %s", operation, result.Error)
-	}
-	return nil
 }

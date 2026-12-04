@@ -6280,6 +6280,40 @@
               "busiest_day": "thursday",
               "quietest_day": "monday"
             }
+          },
+          {
+            "client": "antigravity",
+            "periods": {
+              "available": false,
+              "items": []
+            },
+            "daily": {
+              "available": false,
+              "items": []
+            },
+            "hourly": {
+              "available": false,
+              "through_hour": 10,
+              "items": []
+            },
+            "quality": {
+              "available": false,
+              "items": []
+            },
+            "pricing": {
+              "available": false,
+              "items": []
+            },
+            "rhythm": {
+              "available": false,
+              "intensities": [],
+              "tokens": [],
+              "provider_costs": [],
+              "cost_incomplete": [],
+              "active_days": 0,
+              "busiest_day": "",
+              "quietest_day": ""
+            }
           }
         ],
         "client_subtotals": {
@@ -6306,6 +6340,16 @@
               }
             },
             {
+              "period": "today",
+              "client": "antigravity",
+              "value": {
+                "tokens": 0,
+                "events": 0,
+                "provider_cost": "0.000000000",
+                "cost_incomplete": false
+              }
+            },
+            {
               "period": "7d",
               "client": "codex",
               "value": {
@@ -6326,6 +6370,16 @@
               }
             },
             {
+              "period": "7d",
+              "client": "antigravity",
+              "value": {
+                "tokens": 0,
+                "events": 0,
+                "provider_cost": "0.000000000",
+                "cost_incomplete": false
+              }
+            },
+            {
               "period": "30d",
               "client": "codex",
               "value": {
@@ -6343,6 +6397,16 @@
                 "events": 3,
                 "provider_cost": "0.000000000",
                 "cost_incomplete": true
+              }
+            },
+            {
+              "period": "30d",
+              "client": "antigravity",
+              "value": {
+                "tokens": 0,
+                "events": 0,
+                "provider_cost": "0.000000000",
+                "cost_incomplete": false
               }
             }
           ]
@@ -6416,6 +6480,15 @@
             ]
           },
           {
+            "period": "today",
+            "client": "antigravity",
+            "sessions": 0,
+            "total_duration_seconds": 0,
+            "median_duration_seconds": 0,
+            "distinct_projects": 0,
+            "projects": []
+          },
+          {
             "period": "7d",
             "client": "all",
             "sessions": 4,
@@ -6476,6 +6549,15 @@
             ]
           },
           {
+            "period": "7d",
+            "client": "antigravity",
+            "sessions": 0,
+            "total_duration_seconds": 0,
+            "median_duration_seconds": 0,
+            "distinct_projects": 0,
+            "projects": []
+          },
+          {
             "period": "30d",
             "client": "all",
             "sessions": 5,
@@ -6534,6 +6616,15 @@
                 "duration_seconds": 4800
               }
             ]
+          },
+          {
+            "period": "30d",
+            "client": "antigravity",
+            "sessions": 0,
+            "total_duration_seconds": 0,
+            "median_duration_seconds": 0,
+            "distinct_projects": 0,
+            "projects": []
           }
         ]
       },
@@ -7847,7 +7938,7 @@
         {
           "name": "schema",
           "status": "ok",
-          "count": 39
+          "count": 40
         },
         {
           "name": "pending_operations",
@@ -7906,6 +7997,10 @@
       },
       "available": true,
       "reading": true,
+      "selected_clients": [
+        "codex",
+        "claude"
+      ],
       "clients": [
         {
           "plan_display": {
@@ -7959,6 +8054,7 @@
               "resets_at": "2026-08-18T13:00:00Z",
               "resets_at_reason": null,
               "observed_at": "2026-08-13T09:58:00Z",
+              "shared": true,
               "source": "codex_app_server"
             },
             {
@@ -7970,6 +8066,7 @@
               "resets_at": "2026-08-13T12:40:00Z",
               "resets_at_reason": null,
               "observed_at": "2026-08-13T09:58:00Z",
+              "shared": false,
               "source": "codex_app_server"
             }
           ],
@@ -8032,6 +8129,7 @@
               "resets_at": "2026-08-13T13:20:00Z",
               "resets_at_reason": null,
               "observed_at": "2026-08-13T09:58:00Z",
+              "shared": true,
               "source": "claude_statusline"
             },
             {
@@ -8043,6 +8141,7 @@
               "resets_at": "2026-08-19T15:00:00Z",
               "resets_at_reason": null,
               "observed_at": "2026-08-13T09:58:00Z",
+              "shared": true,
               "source": "claude_statusline"
             }
           ],

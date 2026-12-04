@@ -167,7 +167,7 @@ func (w *usageWriter) publish(p *preparedSource) error {
 // imports the source again over the committed prefix. A rewritten or reset
 // source is never split: its replacement must not become visible in parts.
 func (w *usageWriter) publishPrefix(p *preparedSource) error {
-	if p.found || p.reset || ingest.CompressedIdentity(p.entry.Identity) || len(p.events)+len(p.tools) <= writeTxRows {
+	if p.found || p.reset || p.entry.native != nil || ingest.CompressedIdentity(p.entry.Identity) || len(p.events)+len(p.tools) <= writeTxRows {
 		return nil
 	}
 	if err := w.commit(); err != nil {
@@ -190,7 +190,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 			w.abort()
 			return err
 		}
-		if err := publishFacts(w.ctx, w.tx, p.entry.Path, p.sourceThreads(), true, events, tools, p.r); err != nil {
+		if _, err := publishFacts(w.ctx, w.tx, p.entry.Path, p.sourceThreads(), true, events, tools, p.r); err != nil {
 			w.abort()
 			return err
 		}
@@ -282,6 +282,9 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 			if err == nil {
 				failures.Clear(p.entry.Path)
 				stats(p.r)
+				if p.r["native_conflicts"] > 0 {
+					sourceErrors = errors.Join(sourceErrors, ingest.SourceFailure(p.entry.source(), errAntigravityEventConflict))
+				}
 			} else {
 				failures.Remember(p.entry.source(), err, s.Home, p.forceRebuild)
 			}
@@ -301,6 +304,11 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 func (s *Service) commitUnchangedCoverageTx(ctx context.Context, tx *sql.Tx, entry InventoryEntry) error {
 	if s.CoverageInventoryID == "" {
 		return nil
+	}
+	if entry.native != nil {
+		if err := ingest.Validate(entry.source()); err != nil {
+			return ingest.SourceFailure(entry.source(), err)
+		}
 	}
 	var cursor int64
 	var parserVersion int

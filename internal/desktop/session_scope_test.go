@@ -243,7 +243,7 @@ func TestSessionScopeViewProjectsAddUpToTheCounts(t *testing.T) {
 	}
 	s := scopeService(t, root)
 	for _, scope := range []string{"work", "auxiliary", "all"} {
-		for _, client := range []string{"all", "codex", "claude"} {
+		for _, client := range []string{"all", "codex", "claude", "antigravity"} {
 			for _, period := range []string{"today", "7d", "30d"} {
 				view := readScope(t, s, scope, client, period, 5)
 				sessions, missing, known := view.ProjectsMore.Sessions, 0, int64(0)
@@ -487,7 +487,7 @@ func TestSessionScopeViewReadsWithoutWriting(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, scope := range []string{"work", "auxiliary", "all"} {
-		for _, client := range []string{"all", "codex", "claude"} {
+		for _, client := range []string{"all", "codex", "claude", "antigravity"} {
 			for _, period := range []string{"today", "7d", "30d"} {
 				readScope(t, s, scope, client, period, 5)
 			}

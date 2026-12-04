@@ -11,6 +11,7 @@ import { AUX_MENUBAR_STATES } from "./AuxiliarySessions.jsx";
 import { SETTINGS_SCENARIOS, initialAuxSettings, auxiliarySettingsTransition } from "./auxiliarySettingsModel.js";
 import { ServingStageControls, useServingScenario } from "./ServingSnapshot.jsx";
 import { TELEMETRY_SCENARIOS, TelemetryStageControls } from "./TelemetrySettings.jsx";
+import { agyScenario, agySettingsState } from "./antigravity.js";
 
 // 菜单栏图标：左键开关 popover，右键或双击弹出原生风格菜单。
 // 设置 / 检查更新 / 关于 / 退出 都在这个菜单里，所以 popover 底部不必再堆入口。
@@ -91,6 +92,7 @@ export function App() {
   const { lang, theme, state, width, quota, money, refresh, health, anchor } = stage;
   const dict = catalogs[lang];
   const params = new URLSearchParams(window.location.search);
+  const agy = agyScenario();
   const providerSwitch = useProviderSwitchSession(params.get("providerSwitch"));
   const [open, setOpen] = useState(true);
   const [menu, setMenu] = useState(false);
@@ -99,11 +101,12 @@ export function App() {
   const [prefs, setPrefs] = useState(() => ({
     ...DEFAULT_PREFS,
     periodicRefresh: serving.enabled ? true : DEFAULT_PREFS.periodicRefresh,
+    ...(agy ? agySettingsState(agy) : null),
   }));
   const [client, setClient] = useState("all");
   const [auxScenario, setAuxScenario] = useState(params.get("auxMenu") || "normal");
   const auxEnabled = params.has("auxMenu");
-  const auxSettingsEnabled=params.has('auxSettings');
+  const auxSettingsEnabled=params.has('auxSettings') || !!agy;
   const [auxSettingsModel,setAuxSettingsModel]=useState(()=>initialAuxSettings(params.get('auxSettings')||'normal'));
   const auxDispatch=event=>setAuxSettingsModel(current=>auxiliarySettingsTransition(current,event));
   // 舞台控件只属于原型：设置窗口关着时在页面顶部，开着时排在窗口上方，不再浮盖在窗口上。
@@ -144,7 +147,7 @@ export function App() {
   return (
     <main className="stage" data-theme={theme}>
       <StageControls prefs={stage} showAnchor showMoney showRefresh showHealth />
-      {!settings&&auxStage}
+      {!settings&&params.has("auxSettings")&&auxStage}
       {auxEnabled && <label style={{padding:'8px 20px'}}> {lang === 'zh' ? '辅助会话标本状态（舞台）' : 'Auxiliary session scenario (stage)'} <select value={auxScenario} onChange={e=>setAuxScenario(e.target.value)}>{AUX_MENUBAR_STATES.map(value=><option key={value}>{value}</option>)}</select></label>}
       {scan.enabled && !serving.enabled && <ScanStageControls scan={scan} lang={lang} attached={open} />}
       {serving.enabled && <ServingStageControls serving={serving} lang={lang} />}
@@ -183,14 +186,31 @@ export function App() {
           </div>
           <p className="hint">{dict.menu.hint}</p>
         </div>
-        {open && <Popover lang={lang} state={serving.enabled && ["partial", "mixed"].includes(serving.phase) ? "partial" : state} quotaState={quota} money={money} refreshScenario={refresh} healthRecovery={health} width={width} scan={scan.enabled && !serving.enabled ? scan : null} serving={serving.enabled ? serving : null} onClientChange={setClient} auxScenario={auxEnabled ? auxScenario : null} auxDefaultPreference={auxSettingsEnabled ? {value:auxSettingsModel.defaultScope,confirmed:auxSettingsModel.defaultConfirmed} : null} providerSwitch={providerSwitch} />}
+        {open && (
+          <Popover
+            lang={lang}
+            state={serving.enabled && ["partial", "mixed"].includes(serving.phase) ? "partial" : state}
+            quotaState={quota}
+            money={money}
+            refreshScenario={refresh}
+            healthRecovery={health}
+            width={width}
+            scan={scan.enabled && !serving.enabled ? scan : null}
+            serving={serving.enabled ? serving : null}
+            onClientChange={setClient}
+            auxScenario={auxEnabled ? auxScenario : null}
+            auxDefaultPreference={auxSettingsEnabled ? { value: auxSettingsModel.defaultScope, confirmed: auxSettingsModel.defaultConfirmed } : null}
+            agy={agy}
+            providerSwitch={providerSwitch}
+          />
+        )}
       </div>
       {settings && (
         <div className="window-backdrop" onMouseDown={() => setSettings(false)}>
           <div onMouseDown={(event) => event.stopPropagation()}>
-            {auxStage}
+            {params.has("auxSettings") && auxStage}
             {!auxSettingsEnabled && <TelemetryStageControls lang={lang} scenario={telemetryScenario} onScenario={setTelemetryScenario} />}
-            <SettingsWindow lang={lang} prefs={prefs} onChange={setPrefs} onClose={() => setSettings(false)} telemetryScenario={telemetryScenario} eventDriven={serving.enabled} auxSettings={auxSettingsEnabled ? {model:auxSettingsModel,dispatch:auxDispatch} : null} tabbed={params.get("settingsTabs") !== "0"} initialPane={params.get("settingsPane")} />
+            <SettingsWindow lang={lang} prefs={prefs} onChange={setPrefs} onClose={() => setSettings(false)} telemetryScenario={telemetryScenario} eventDriven={serving.enabled} auxSettings={auxSettingsEnabled ? {model:auxSettingsModel,dispatch:auxDispatch} : null} tabbed={params.get("settingsTabs") !== "0"} initialPane={params.get("settingsPane")} agy={agy} />
           </div>
         </div>
       )}

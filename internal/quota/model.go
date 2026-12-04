@@ -14,18 +14,21 @@ import (
 type Client string
 
 const (
-	ClientCodex  Client = "codex"
-	ClientClaude Client = "claude"
+	ClientCodex       Client = "codex"
+	ClientClaude      Client = "claude"
+	ClientAntigravity Client = "antigravity"
 )
 
 // Source identifies which adapter route produced an Observation.
 type Source string
 
 const (
-	SourceCodex            Source = "codex"
-	SourceClaudeStatusLine Source = "claude_status_line"
-	SourceClaudeProse      Source = "claude_prose"
-	SourceClaudeLocalCache Source = "claude_local_cache"
+	SourceCodex                 Source = "codex"
+	SourceClaudeStatusLine      Source = "claude_status_line"
+	SourceClaudeProse           Source = "claude_prose"
+	SourceClaudeLocalCache      Source = "claude_local_cache"
+	SourceAntigravityStatusLine Source = "antigravity_statusline"
+	SourceAntigravityQuota      Source = "antigravity_quota"
 )
 
 // Reason is architecture.md C6's closed set of causes for an absent or
@@ -34,13 +37,17 @@ const (
 type Reason string
 
 const (
-	ReasonNotReported   Reason = "not_reported"
-	ReasonNotOfficial   Reason = "not_official"
-	ReasonNeverProbed   Reason = "never_probed"
-	ReasonProbeFailed   Reason = "probe_failed"
-	ReasonParseFailed   Reason = "parse_failed"
-	ReasonNotConsented  Reason = "not_consented"
-	ReasonProbeDisabled Reason = "probe_disabled"
+	ReasonNotReported     Reason = "not_reported"
+	ReasonNotOfficial     Reason = "not_official"
+	ReasonNeverProbed     Reason = "never_probed"
+	ReasonProbeFailed     Reason = "probe_failed"
+	ReasonParseFailed     Reason = "parse_failed"
+	ReasonNotConsented    Reason = "not_consented"
+	ReasonProbeDisabled   Reason = "probe_disabled"
+	ReasonNonSubscription Reason = "non_subscription"
+	ReasonRouteConflict   Reason = "route_conflict"
+	ReasonRouteUnknown    Reason = "route_unknown"
+	ReasonSignedOut       Reason = "signed_out"
 )
 
 // Reasons enumerates the closed set exhaustively, so a caller can validate
@@ -53,6 +60,10 @@ var Reasons = []Reason{
 	ReasonParseFailed,
 	ReasonNotConsented,
 	ReasonProbeDisabled,
+	ReasonNonSubscription,
+	ReasonRouteConflict,
+	ReasonRouteUnknown,
+	ReasonSignedOut,
 }
 
 // Valid reports whether r is a member of the closed Reason set.
@@ -164,8 +175,16 @@ func AllowedAge(windowMinutes int, probeInterval time.Duration) time.Duration {
 // stale sibling the card still shows.
 func Stale(now time.Time, windows []Window, probeInterval time.Duration) bool {
 	var shortest *Window
+	var oldestAntigravity time.Time
 	for i := range windows {
 		w := &windows[i]
+		if w.Disabled {
+			continue
+		}
+		if (w.Source == SourceAntigravityStatusLine || w.Source == SourceAntigravityQuota) &&
+			(oldestAntigravity.IsZero() || w.ObservedAt.Before(oldestAntigravity)) {
+			oldestAntigravity = w.ObservedAt
+		}
 		if w.WindowMinutesReason != "" {
 			continue
 		}
@@ -177,7 +196,7 @@ func Stale(now time.Time, windows []Window, probeInterval time.Duration) bool {
 		}
 	}
 	if shortest == nil {
-		return false
+		return !oldestAntigravity.IsZero() && now.Sub(oldestAntigravity) > 2*probeInterval
 	}
 	return now.Sub(shortest.ObservedAt) > AllowedAge(shortest.WindowMinutes, probeInterval)
 }
@@ -198,7 +217,7 @@ type Window struct {
 	Source     Source
 	ObservedAt time.Time
 
-	AccountEvidence int // 1 when the observation matched the Claude subscription baseline.
+	AccountEvidence int // 1 when the observation matched the subscription baseline.
 
 	// VendorOrder is this window's position in the vendor's own response
 	// order (C11 — windows[] keeps vendor order, never sorted). It is
@@ -209,7 +228,12 @@ type Window struct {
 	WindowMinutes       int
 	WindowMinutesReason Reason // set only when WindowMinutes is absent
 
-	UsedPercent float64
+	UsedPercent      float64
+	UsedPercentKnown bool // A persisted numeric zero and an unknown reading have distinct known bits.
+	RemainingAmount  *int64
+	PoolKey          *string
+	PrecisionPP      *float64
+	Disabled         bool
 
 	// ResetsAt is when this window reopens, per the vendor. It is one of the
 	// three reset semantics (C6) and is never conflated with the other two.
@@ -316,6 +340,9 @@ type EnvelopeRecord struct {
 	ResetAllowanceReason Reason // set when ResetAllowance is wholly absent (Claude has none)
 
 	Billing Billing
+
+	CreditsObservedAt      time.Time // Zero when no Credits reading has been recorded.
+	CreditsAccountEvidence int       // 1 when the Credits reading matched the subscription baseline.
 
 	// Failure and FailureAt describe the last probe attempt that did not
 	// produce a reading. They are independent of ObservedAt, which stays the

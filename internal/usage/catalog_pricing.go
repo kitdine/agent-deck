@@ -11,9 +11,11 @@ import (
 )
 
 type billingCatalog struct {
-	primary   map[string]billingModel
-	overrides map[string][]readPriceRow
-	layers    modelsDevLayers
+	antigravityIDs     map[string][]*readPriceRow
+	antigravityAliases map[string][]*readPriceRow
+	primary            map[string]billingModel
+	overrides          map[string][]readPriceRow
+	layers             modelsDevLayers
 }
 
 type billingModel struct {
@@ -100,11 +102,20 @@ func billingWithCompiled(rows []readPriceRow) (billingCatalog, error) {
 }
 
 func selectBillingCatalog(rows []readPriceRow) billingCatalog {
-	out := billingCatalog{primary: make(map[string]billingModel), overrides: make(map[string][]readPriceRow)}
+	out := billingCatalog{
+		primary: make(map[string]billingModel), overrides: make(map[string][]readPriceRow),
+		antigravityIDs: make(map[string][]*readPriceRow), antigravityAliases: make(map[string][]*readPriceRow),
+	}
 	type aliasRow struct{ key, id string }
 	var aliases []aliasRow
 	for i := range rows {
 		row := &rows[i]
+		if ValidModelProvider(row.price.Provider) && firstPartyModel(row.price.Provider, row.model) {
+			out.antigravityIDs[row.model] = append(out.antigravityIDs[row.model], row)
+			for _, alias := range row.price.Aliases {
+				out.antigravityAliases[alias] = append(out.antigravityAliases[alias], row)
+			}
+		}
 		key := normalizePriceModel(row.model)
 		if key == "" {
 			continue
@@ -190,6 +201,80 @@ func (c billingCatalog) model(id string, at time.Time) (billingModel, []readPric
 	return model, rows
 }
 
+// Antigravity slugs allow one reasoning suffix after exact IDs and declared
+// aliases have been considered. The suffix is unrelated to processing speed.
+func (c billingCatalog) antigravityModel(id string, at time.Time) (billingModel, []readPriceRow) {
+	model, overrides, found := c.antigravityExactModel(id, at)
+	if found {
+		return model, overrides
+	}
+	for _, suffix := range []string{"-low", "-medium", "-high", "-xhigh", "-max"} {
+		if base, ok := strings.CutSuffix(id, suffix); ok {
+			model, overrides, _ = c.antigravityExactModel(base, at)
+			break
+		}
+	}
+	return model, overrides
+}
+
+func antigravityRateApplies(row *readPriceRow, at time.Time) bool {
+	// models.dev timestamps identify snapshots. Historical tariff rules take
+	// precedence over their fallback rates in catalogRate.
+	return isModelsDev(row.order.sourceKind) ||
+		!at.Before(row.modelEffective) && (row.order.sourceKind == "official" || !at.Before(row.catalogEffective))
+}
+
+func (c billingCatalog) antigravityExactModel(id string, at time.Time) (billingModel, []readPriceRow, bool) {
+	if id == "" {
+		return billingModel{}, nil, false
+	}
+	for _, matches := range [][]*readPriceRow{c.antigravityIDs[id], c.antigravityAliases[id]} {
+		var first *readPriceRow
+		for _, row := range matches {
+			if !antigravityRateApplies(row, at) {
+				continue
+			}
+			if first == nil {
+				first = row
+			} else if row.price.Provider != first.price.Provider || row.model != first.model {
+				// Neither a foreign vendor nor an ambiguous alias can establish
+				// a model. Never hide this conflict with the suffix fallback.
+				return billingModel{}, nil, true
+			}
+		}
+		if first == nil {
+			if len(matches) > 0 {
+				return billingModel{}, nil, true
+			}
+			continue
+		}
+		// Matched rows establish the model and vendor. The canonical model
+		// determines the invocation's effective base and component rates.
+		var base *readPriceRow
+		var overrides []readPriceRow
+		for _, row := range c.antigravityIDs[first.model] {
+			if row.price.Provider != first.price.Provider || !antigravityRateApplies(row, at) {
+				continue
+			}
+			if row.order.sourceKind == "official" {
+				overrides = append(overrides, *row)
+			} else if base == nil {
+				base = row
+			}
+		}
+		if base == nil {
+			return newBillingModel(first.model, first.price.Provider, first.sourceURL, nil), overrides, true
+		}
+		model := c.primary[base.model]
+		if model.basis != base {
+			model = newBillingModel(base.model, base.price.Provider, base.sourceURL, base.price.Prices)
+		}
+		model.legacy = nil // The base row is already selected for this invocation.
+		return model, overrides, true
+	}
+	return billingModel{}, nil, false
+}
+
 type billingToken struct {
 	kind  string
 	count int64
@@ -267,7 +352,10 @@ func (r invocationRules) evaluateCatalog(models billingCatalog, event storedEven
 		APIEquivalent: PricingAmount{Currency: pricingCurrency, Status: pricingUnavailable},
 	}
 	var evidence RequestPricingEvidence
-	if event.Facts != nil {
+	if event.Client == "antigravity" {
+		evidence = antigravityPricingEvidence(event)
+		route = unattributedPricingRoute()
+	} else if event.Facts != nil {
 		if tier := pricingTier(event.Facts.ExecutedTier); tier != "" {
 			out.ExecutedTier = tier
 		}
@@ -280,7 +368,13 @@ func (r invocationRules) evaluateCatalog(models billingCatalog, event storedEven
 	if evidence.ActualModel != "" {
 		modelID = evidence.ActualModel
 	}
-	model, overrides := models.model(modelID, at)
+	var model billingModel
+	var overrides []readPriceRow
+	if event.Client == "antigravity" {
+		model, overrides = models.antigravityModel(modelID, at)
+	} else {
+		model, overrides = models.model(modelID, at)
+	}
 	out.PricedModel = model.id
 	out.Subscription = catalogSubscription(event.Client, evidence, route)
 	subscription := tariffSelection{provider: "openai", channel: "chatgpt_subscription", model: model.id,
@@ -322,7 +416,7 @@ func (r invocationRules) evaluateCatalog(models billingCatalog, event storedEven
 		tier: tier, context: &context}
 	mode, rateContext := tier, context
 	var speed *PricingPolicy
-	if out.Subscription.Channel == "personal_subscription" {
+	if event.Client == "codex" && out.Subscription.Channel == "personal_subscription" {
 		if relief := tariffPolicy(r.selectTerm(subscription, at, tariffField{policy: "no_context_surcharge"})); relief != nil {
 			rateContext = 0
 			out.Subscription.SubscriptionLongContext = "exempt"
@@ -347,14 +441,28 @@ func (r invocationRules) evaluateCatalog(models billingCatalog, event storedEven
 	if alias := r.selectTerm(selection, at, tariffField{alias: true}); alias.rule != nil {
 		selection.model = alias.value
 	}
-	if model.hasLongTier(mode, rateContext) {
+	contextKnown := true
+	var reasons pricingReasons
+	if event.Client == "antigravity" {
+		facts := event.Facts
+		contextKnown = facts != nil && facts.InputTokens != nil && facts.CachedReadTokens != nil
+		if !contextKnown || facts.OutputTokens == nil {
+			reasons.add(reasonCounts)
+			if evaluation == catalogCoverage {
+				return out
+			}
+		}
+	}
+	if contextKnown && model.hasLongTier(mode, rateContext) {
 		out.ContextTier = "long"
 	}
-	var reasons pricingReasons
 	var sum, contribution big.Rat
 	rated := false
 	for _, token := range tokens {
 		if token.count == 0 {
+			continue
+		}
+		if !contextKnown && model.contextDependent(token.kind) {
 			continue
 		}
 		component, rate, downgraded := catalogRate(r, at, selection, model, token, speed, overrides, evaluation)
@@ -455,6 +563,12 @@ func catalogSubscription(client string, evidence RequestPricingEvidence, route e
 		out.Status, out.QuotaEligibility, out.QuotaReason = "included", "eligible", "included_observed"
 	}
 	return out
+}
+
+func (m billingModel) contextDependent(key string) bool {
+	return slices.ContainsFunc(m.tiers["standard"], func(t billingTier) bool {
+		return t.rates[key] != ""
+	})
 }
 
 func (m billingModel) hasLongTier(tier string, context int64) bool {

@@ -62,14 +62,16 @@ struct WidgetSnapshotLoader: Sendable {
 		client: WidgetClient,
 		period: WidgetPeriod,
 		now: Date,
-		placeholder: Bool = false
+		placeholder: Bool = false,
+		quotaSelection: QuotaWidgetSelection? = nil
 	) -> AgentDeckWidgetEntry {
 		AgentDeckWidgetEntry(
 			date: now,
 			outcome: placeholder ? .placeholder : loadOutcome(),
 			kind: kind,
 			client: client,
-			period: period
+			period: period,
+			quotaSelection: quotaSelection
 		)
 	}
 }
@@ -160,31 +162,33 @@ struct QuotaTimelineProvider: AppIntentTimelineProvider {
 		self.now = now
 	}
 
-	func entry(client: WidgetClient, placeholder: Bool = false) -> AgentDeckWidgetEntry {
-		loader.entry(kind: .quota, client: client, period: .today, now: now(), placeholder: placeholder)
+	func entry(configuration: QuotaWidgetIntent = QuotaWidgetIntent(), placeholder: Bool = false) -> AgentDeckWidgetEntry {
+		let selection = QuotaWidgetSelection(primary: configuration.client, secondary: configuration.secondClient)
+		return loader.entry(
+			kind: .quota, client: selection.primary.widgetClient ?? .all, period: .today, now: now(),
+			placeholder: placeholder, quotaSelection: selection
+		)
 	}
 
 	func placeholder(in context: Context) -> AgentDeckWidgetEntry {
-		entry(client: .codex, placeholder: true)
+		entry(placeholder: true)
 	}
 
 	func snapshot(for configuration: QuotaWidgetIntent, in context: Context) async -> AgentDeckWidgetEntry {
-		entry(client: (configuration.client ?? .codex).widgetClient)
+		entry(configuration: configuration)
 	}
 
 	func timeline(for configuration: QuotaWidgetIntent, in context: Context) async -> Timeline<AgentDeckWidgetEntry> {
-		timeline(client: (configuration.client ?? .codex).widgetClient, family: context.family)
+		timeline(configuration: configuration, family: context.family)
 	}
 
-	func timeline(client: WidgetClient, family: WidgetFamily) -> Timeline<AgentDeckWidgetEntry> {
-		let entry = entry(client: client)
+	func timeline(configuration: QuotaWidgetIntent = QuotaWidgetIntent(), family: WidgetFamily) -> Timeline<AgentDeckWidgetEntry> {
+		let entry = entry(configuration: configuration)
 		let refresh = WidgetTimelinePolicy.refreshDate(suggestedAt: entry.snapshot?.nextRefreshAt, now: entry.date)
 		let model = WidgetSurfaceModel(entry: entry, now: entry.date)
-		let expiries = Set(model.presentedQuotaClients(family: family)
-			.flatMap { [model.quotaLogin($0, family: family)?.expires, model.quotaPlan($0, family: family)?.expires].compactMap { $0 } })
-		let entries = expiries.sorted().map {
-			AgentDeckWidgetEntry(date: $0, outcome: entry.outcome, kind: entry.kind, client: client, period: entry.period)
-		}
-		return Timeline(entries: [entry] + entries, policy: .after(refresh))
+		let expiries = Set(model.presentedQuotaClients(family: family).flatMap { slot in
+			[model.quotaLogin(slot, family: family)?.expires, model.quotaPlan(slot, family: family)?.expires].compactMap { $0 }
+		})
+		return Timeline(entries: [entry] + expiries.sorted().map(entry.at), policy: .after(refresh))
 	}
 }

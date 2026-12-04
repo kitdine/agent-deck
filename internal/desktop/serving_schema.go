@@ -13,7 +13,8 @@ import "github.com/kitdine/agent-deck/internal/store"
 // requiring an older publication to be rebuilt. Migration 38 adds local
 // sampling state and can retain a schema-37 publication. Migration 39 adds
 // local quota attribution and scheduling fields; schemas 37 and 38 can still
-// be retained with live subscription reprojection.
+// be retained with live subscription reprojection. Migration 40 adds a
+// client scope, so it requires a same-version publication of both domains.
 func compatibleServingCoreSchema(stored, current int) bool {
 	if stored <= 0 || current > store.CurrentSchemaVersion {
 		return false

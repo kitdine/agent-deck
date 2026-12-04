@@ -14,18 +14,33 @@ import (
 )
 
 func (s Service) SampleQuota(ctx context.Context, core *store.Store, lockTimeout time.Duration, action quota.SampleAction, client quota.Client, sessionID string) (quota.SampleResult, error) {
+	var root *quota.RefreshCore
+	stateRoot := s.StateRoot
+	if client == quota.ClientAntigravity {
+		var err error
+		root, err = quota.OpenRefreshCore(ctx, stateRoot)
+		if err != nil {
+			return quota.SampleResult{}, err
+		}
+		defer root.Close()
+		core, stateRoot = root.Core(), root.Root()
+	}
 	sampler := quota.Sampler{
-		StateRoot: s.StateRoot, LockTimeout: lockTimeout,
+		StateRoot: stateRoot, AntigravityRoot: root, LockTimeout: lockTimeout,
 		Scheduler: quota.Scheduler{
-			Store: quota.NewWritableStore(core), Now: s.now, ClaudeHome: s.Home,
+			Store: quota.NewWritableStore(core), Now: s.now, ClaudeHome: s.Home, AntigravityHome: s.Home,
 			ProbeCodex: s.QuotaProbeCodex, ProbeClaudeProse: s.QuotaProbeClaudeProse,
 		},
-		Gate: quotaSampleGate,
-		UsagePending: func(ctx context.Context, tx *sql.Tx, client quota.Client, sessionID string, lastCallAt time.Time) (bool, error) {
-			return usage.QuotaSampleUsagePending(ctx, tx, string(client), sessionID, lastCallAt)
-		},
+		Gate:         quotaSampleGate,
+		UsagePending: usage.QuotaSampleUsagePending,
 	}
-	return sampler.Run(ctx, action, client, sessionID)
+	result, err := sampler.Run(ctx, action, client, sessionID)
+	if err == nil && result.Completion() != nil {
+		report := usage.New(core, s.Home)
+		report.Now = s.Now
+		result.Valuation, err = report.CompletedSampleValuation(ctx, client, sessionID, result.Completion())
+	}
+	return result, err
 }
 
 func quotaSampleGate(ctx context.Context, tx *sql.Tx, client quota.Client, probeStartedAt time.Time) (quota.SampleGate, error) {

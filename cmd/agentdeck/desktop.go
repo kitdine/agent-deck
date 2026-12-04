@@ -220,7 +220,7 @@ func newDesktopSessionScopeCommand(opts *commandOptions) *cobra.Command {
 		},
 	}
 	command.Flags().StringVar(&request.Scope, "scope", "", "Session scope: work, auxiliary or all (required)")
-	command.Flags().StringVar(&request.Client, "client", request.Client, "Client: all, codex or claude")
+	command.Flags().StringVar(&request.Client, "client", request.Client, "Client: all, codex, claude or antigravity")
 	command.Flags().StringVar(&request.Period, "period", request.Period, "Period: today, 7d or 30d")
 	command.Flags().IntVar(&request.RecentLimit, "recent-limit", request.RecentLimit, "Recent sessions to include (1-20)")
 	command.Flags().StringVar(&request.GenerationID, "generation-id", "", "Answer only from this committed generation; otherwise the view is unavailable")

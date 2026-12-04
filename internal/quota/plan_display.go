@@ -1,10 +1,12 @@
 package quota
 
 const (
-	PlanSourceClaudeAuthStatus  PlanSource = "claude_auth_status"
-	PlanSourceClaudeLocalConfig PlanSource = "claude_local_config"
-	PlanSourceCodexAccountRead  PlanSource = "codex_account_read"
-	PlanSourceCodexRateLimits   PlanSource = "codex_rate_limits"
+	PlanSourceClaudeAuthStatus      PlanSource = "claude_auth_status"
+	PlanSourceClaudeLocalConfig     PlanSource = "claude_local_config"
+	PlanSourceCodexAccountRead      PlanSource = "codex_account_read"
+	PlanSourceCodexRateLimits       PlanSource = "codex_rate_limits"
+	PlanSourceAntigravityStatusLine PlanSource = "antigravity_statusline"
+	PlanSourceAntigravityQuota      PlanSource = "antigravity_quota"
 
 	PlanKnown    PlanState = "known"
 	PlanRawOnly  PlanState = "raw_only"
@@ -41,6 +43,8 @@ func ProjectPlan(source PlanSource, sources PlanSources) PlanDisplay {
 	case PlanSourceClaudeLocalConfig:
 		local := sources.localClaudeFields()
 		fields = local[:]
+	case PlanSourceAntigravityStatusLine, PlanSourceAntigravityQuota:
+		fields = []namedPlanField{{"plan_tier", sources.planTier}}
 	}
 	for _, field := range fields {
 		if field.rejected || (field.value != "" && !safePlanToken(field.value)) {

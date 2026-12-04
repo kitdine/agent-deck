@@ -257,6 +257,7 @@ type Service struct {
 	QuotaProbeCodex          func(ctx context.Context, observedAt time.Time, timeout time.Duration) (quota.CodexResult, error)
 	QuotaProbeCodexCycle     func(ctx context.Context, observedAt time.Time, identityDue, usageDue bool) quota.CodexCycleResult
 	QuotaProbeClaudeIdentity func(context.Context, string) quota.IdentityObservation
+	NewAntigravityProbe      func(string) (quota.AntigravityManualProbe, error)
 	QuotaProbeClaudeProse    func(ctx context.Context, observedAt time.Time, timeout time.Duration) (quota.ClaudeProseResult, error)
 }
 
@@ -357,15 +358,22 @@ func (s Service) RefreshQuota(ctx context.Context, core *store.Store, home strin
 	return outcome
 }
 
-func (s Service) RefreshQuotaCycle(ctx context.Context, root *quota.RefreshCore, lock *store.Lock, home string, trigger quota.Trigger, settings quota.Settings, maxBackoff time.Duration) (map[quota.Client]quota.Reason, quota.RefreshCycle, *quota.QuotaDeliveryGuard, error) {
-	outcome := s.refreshGates(ctx, root.Core(), home, settings.ProbeEnabled, settings.ProbeClients)
+func (s Service) RefreshQuotaCycle(ctx context.Context, root *quota.RefreshCore, lock *store.Lock, home string, trigger quota.Trigger, settings quota.Settings, maxBackoff time.Duration) (quota.RefreshOutcome, quota.RefreshCycle, quota.RefreshDeliveryGuards, error) {
+	gates := s.refreshGates(ctx, root.Core(), home, settings.ProbeEnabled, settings.ProbeClients)
+	if settings.ClientEnabled(quota.ClientAntigravity) {
+		gates[quota.ClientAntigravity] = quota.ReasonProbeDisabled
+	}
 	scheduler := quota.Scheduler{
 		Store: root.Store(), Interval: settings.ProbeInterval, MaxBackoff: maxBackoff, Now: s.now,
-		ClaudeHome: home,
-		ProbeCodex: s.QuotaProbeCodex, ProbeCodexCycle: s.QuotaProbeCodexCycle,
+		ClaudeHome: home, AntigravityHome: home, NewAntigravityProbe: s.NewAntigravityProbe,
+		SampleUsagePending: usage.QuotaSampleUsagePending,
+		ProbeCodex:         s.QuotaProbeCodex, ProbeCodexCycle: s.QuotaProbeCodexCycle,
 		ProbeClaudeProse: s.QuotaProbeClaudeProse, ProbeClaudeIdentity: s.QuotaProbeClaudeIdentity,
 	}
-	c, g, err := scheduler.RunRefresh(ctx, root, lock, trigger, outcome)
+	c, g, outcome, err := scheduler.RunRefreshWithGuards(ctx, root, lock, trigger, gates)
+	if _, included := gates[quota.ClientAntigravity]; !included {
+		gates[quota.ClientAntigravity] = quota.ReasonProbeDisabled
+	}
 	return outcome, c, g, err
 }
 
@@ -749,7 +757,11 @@ func (s Service) workSignalsSnapshotWithProjection(ctx context.Context, core *st
 	service.Now = func() time.Time { return now }
 	var options []usage.SignalOptions
 	for _, period := range desktopPeriodRanges(now, s.location()) {
-		for _, client := range []string{"", "codex", "claude"} {
+		for _, scope := range SessionScopeBatchClients {
+			client := scope
+			if scope == "all" {
+				client = ""
+			}
 			options = append(options, usage.SignalOptions{Period: period.name, From: period.start, To: period.end, Client: client, IncludeSub: true})
 		}
 	}
@@ -768,7 +780,7 @@ func (s Service) workSignalsSnapshotWithProjection(ctx context.Context, core *st
 		Tooling:  WorkSignalToolingFamily{Available: true, Items: []WorkSignalToolingItem{}},
 	}
 	for _, period := range desktopPeriodRanges(now, s.location()) {
-		for _, client := range []string{"all", "codex", "claude"} {
+		for _, client := range SessionScopeBatchClients {
 			report := reports[reportIndex]
 			reportIndex++
 			if err := appendWorkSignalReport(&snapshot, period.name, client, report); err != nil {
@@ -827,9 +839,9 @@ func appendWorkSignalReport(snapshot *WorkSignalsSnapshot, period, client string
 // A session belongs to a period when its last event falls inside it.
 func sessionsPeriods(values []session.Metadata, now time.Time, location *time.Location) SessionsPeriods {
 	periods := desktopPeriodRanges(now, location)
-	items := make([]SessionsPeriodItem, 0, len(periods)*3)
+	items := make([]SessionsPeriodItem, 0, len(periods)*len(SessionScopeBatchClients))
 	for _, period := range periods {
-		for _, client := range []string{"all", "codex", "claude"} {
+		for _, client := range SessionScopeBatchClients {
 			items = append(items, sessionsPeriodItem(values, period.name, period.start, period.end, client))
 		}
 	}

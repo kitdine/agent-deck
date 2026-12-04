@@ -1,0 +1,866 @@
+package ingest
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/kitdine/agent-deck/internal/platform"
+	_ "modernc.org/sqlite"
+)
+
+const Antigravity = platform.AntigravityClient
+const antigravitySummaryIdentity = "summary"
+
+var errAntigravitySummary = errors.New("unreadable Antigravity summary snapshot")
+var errAntigravityTranscript = errors.New("unrecognized Antigravity transcript")
+
+// AntigravitySummary carries allowlisted metadata for one logical conversation.
+type AntigravitySummary struct {
+	ID, Project, ProjectID, ParentID, AgentName, Title, Preview, Status string
+	ModifiedAt, UserInputAt                                             string
+	StepCount, NestingDepth                                             *int64
+	BrainUpdate                                                         bool `json:",omitempty"`
+}
+
+type AntigravitySource struct {
+	Summary     AntigravitySummary
+	paths       platform.AntigravityPaths
+	log         string
+	summaries   map[string]Source
+	logs        map[string]Source
+	rejected    map[string]bool
+	duplicates  []Source
+	observation Source
+	fallback    bool
+	logsAbsent  bool
+}
+
+func observeAntigravity(paths platform.AntigravityPaths, path string) (Source, error) {
+	f, err := paths.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return Source{}, nil
+	}
+	if err != nil {
+		return Source{}, err
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		return Source{}, err
+	}
+	return ObserveSource(Antigravity, path, 0, stat), nil
+}
+
+func validateAntigravityFiles(paths platform.AntigravityPaths, sources map[string]Source) error {
+	for path, expected := range sources {
+		current, err := observeAntigravity(paths, path)
+		if err != nil || current != expected {
+			return ErrSourceChanged
+		}
+	}
+	return nil
+}
+
+func (a *AntigravitySource) validate() error {
+	if err := validateAntigravityFiles(a.paths, a.summaries); err != nil {
+		return err
+	}
+	for path, expected := range a.logs {
+		current, err := observeAntigravity(a.paths, path)
+		if (err != nil) != a.rejected[path] || current != expected {
+			return ErrSourceChanged
+		}
+	}
+	return nil
+}
+
+type antigravityCandidate struct {
+	summary AntigravitySummary
+	root    string
+}
+
+func discoverAntigravity(home string) []Source {
+	paths, err := platform.NewAntigravityPaths(home)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || !filepath.IsAbs(home) {
+			return nil
+		}
+		return []Source{antigravityUnreadable(filepath.Join(home, ".gemini"), err)}
+	}
+	roots := paths.Roots()
+	generations := make(map[string]Source)
+	candidates := make(map[string][]antigravityCandidate)
+	var sources []Source
+	var summaryErr error
+	for _, root := range roots {
+		rows, observations, err := antigravitySummaries(paths, root)
+		if err != nil {
+			sources = append(sources, antigravityUnreadable(root, err))
+			summaryErr = err
+			continue
+		}
+		for path, src := range observations {
+			generations[path] = src
+		}
+		for id, candidate := range rows {
+			candidates[id] = append(candidates[id], candidate)
+		}
+	}
+	projects := make(map[string]string)
+	for _, rows := range candidates {
+		for _, row := range rows {
+			id, project := row.summary.ProjectID, row.summary.Project
+			if id == "" || project == "" {
+				continue
+			}
+			if known, found := projects[id]; found && known != project {
+				projects[id] = ""
+			} else if !found {
+				projects[id] = project
+			}
+		}
+	}
+	for id, rows := range candidates {
+		logicalPath := platform.AntigravityLogPath(roots[0], id, platform.AntigravityPrimaryLog)
+		native := &AntigravitySource{
+			paths: paths, summaries: generations,
+			logs: make(map[string]Source), rejected: make(map[string]bool),
+		}
+		byRoot := make(map[string]AntigravitySummary, len(rows))
+		for _, row := range rows {
+			if _, found := byRoot[row.root]; !found {
+				byRoot[row.root] = row.summary
+			}
+		}
+		var readErr error
+		var unverifiedReplica bool
+	selection:
+		for _, name := range []string{platform.AntigravityPrimaryLog, platform.AntigravityFullLog} {
+			for _, root := range roots {
+				summary, admitted := byRoot[root]
+				if !admitted && (summaryErr == nil || native.log != "") {
+					continue
+				}
+				log := platform.AntigravityLogPath(root, id, name)
+				observed, err := observeAntigravity(paths, log)
+				native.logs[log] = observed
+				native.rejected[log] = err != nil
+				if err == nil && observed.Path != "" {
+					switch {
+					case !admitted:
+						// An unreadable summary may refer to any admitted data root.
+						err = summaryErr
+					case name == platform.AntigravityFullLog:
+						var recognized bool
+						recognized, err = checkAntigravityFallback(paths, observed)
+						if err == nil && !recognized {
+							readErr = errAntigravityTranscript
+							unverifiedReplica = true
+							continue
+						}
+					}
+				}
+				if err != nil {
+					if native.log == "" {
+						readErr = err
+						break selection
+					}
+					unverifiedReplica = true
+					continue
+				}
+				if observed.Path == "" {
+					continue
+				}
+				if native.log == "" {
+					native.Summary, native.log, native.observation = summary, log, observed
+					native.fallback = name == platform.AntigravityFullLog
+				} else {
+					native.duplicates = append(native.duplicates, observed)
+				}
+			}
+			if native.log != "" {
+				break
+			}
+		}
+		if native.Summary.Project == "" {
+			native.Summary.Project = projects[native.Summary.ProjectID]
+		}
+		// A replica with no verified maintenance purpose keeps this conversation in Work.
+		native.Summary.BrainUpdate = native.Summary.BrainUpdate && summaryErr == nil && !unverifiedReplica && len(native.duplicates) == 0
+		for _, row := range rows {
+			native.Summary.BrainUpdate = native.Summary.BrainUpdate && row.summary.BrainUpdate
+		}
+		switch {
+		case native.log != "":
+			sources = append(sources, observeAntigravitySource(logicalPath, native.observation, native))
+		case readErr != nil:
+			sources = append(sources, antigravityUnreadable(logicalPath, readErr))
+		default:
+			// A current summary may precede the first transcript.
+			native.Summary = rows[0].summary
+			if native.Summary.Project == "" {
+				native.Summary.Project = projects[native.Summary.ProjectID]
+			}
+			// Check absence without admitting any additional root as a log owner.
+			native.logsAbsent = summaryErr == nil && antigravityLogsGone(paths, id)
+			empty := Source{Client: Antigravity, Identity: antigravitySummaryIdentity, Stable: true}
+			sources = append(sources, observeAntigravitySource(logicalPath, empty, native))
+		}
+	}
+	return sources
+}
+
+func checkAntigravityFallback(paths platform.AntigravityPaths, source Source) (bool, error) {
+	f, err := paths.Open(source.Path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil || !SameGeneration(source, stat) {
+		return false, ErrSourceChanged
+	}
+	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, min(source.Size, 4<<20)), 64<<10)
+	for range 32 {
+		line, err := readAntigravityLine(reader)
+		if errors.Is(err, io.EOF) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if antigravityRecord(line, 0).Kind != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func observeAntigravitySource(path string, observation Source, native *AntigravitySource) Source {
+	src := observation
+	src.Path, src.Native = path, native
+	// Both inventories use this generation to notice summary and replica changes.
+	metadata, _ := json.Marshal(native.Summary)
+	copies := FingerprintSources(native.duplicates)
+	digest := sha256.Sum256(append(metadata, copies...))
+	src.Identity = "agy:" + observation.Identity + ":" + hex.EncodeToString(digest[:])
+	if native.log == "" {
+		src.ChangedAt = 1
+	}
+	return src
+}
+
+// SessionCursorKey binds a transcript prefix to its selected physical log and
+// the summary facts that affect interpretation of previously parsed records.
+func (a *AntigravitySource) SessionCursorKey() string {
+	summary := a.Summary
+	summary.ModifiedAt, summary.UserInputAt, summary.StepCount = "", "", nil
+	data, _ := json.Marshal(struct {
+		Log, Identity string
+		Summary       AntigravitySummary
+	}{a.log, a.observation.Identity, summary})
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:])
+}
+
+func IsAntigravitySourceIdentity(identity string) bool { return strings.HasPrefix(identity, "agy:") }
+
+func (a *AntigravitySource) SummaryOnly() bool { return a != nil && a.log == "" }
+
+func (a *AntigravitySource) validateSummaryReplacement() error {
+	if !a.logsAbsent {
+		return ErrSourceChanged
+	}
+	if err := validateAntigravityFiles(a.paths, a.summaries); err != nil {
+		return err
+	}
+	if !antigravityLogsGone(a.paths, a.Summary.ID) {
+		return ErrSourceChanged
+	}
+	return nil
+}
+
+func antigravityUnreadable(path string, err error) Source {
+	return Source{Client: Antigravity, Path: path, Identity: "unreadable", ReadError: err}
+}
+
+func antigravitySummaries(paths platform.AntigravityPaths, root string) (map[string]antigravityCandidate, map[string]Source, error) {
+	file := filepath.Join(root, platform.AntigravitySummaryDB)
+	observed := make(map[string]Source, 3)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		path := file + suffix
+		src, err := observeAntigravity(paths, path)
+		if err != nil {
+			return nil, nil, err
+		}
+		observed[path] = src
+	}
+	if observed[file].Path == "" {
+		if observed[file+"-wal"].Path != "" || observed[file+"-shm"].Path != "" {
+			return nil, nil, errAntigravitySummary
+		}
+		return nil, observed, nil
+	}
+	if (observed[file+"-wal"].Path == "") != (observed[file+"-shm"].Path == "") {
+		return nil, nil, errAntigravitySummary
+	}
+	// SQLite opens only private copies. No SQLite VFS open, recovery or lock
+	// can operate on an untrusted native pathname or modify a native sidecar.
+	temp, err := os.MkdirTemp("", "agentdeck-agy-summary-")
+	if err != nil {
+		return nil, nil, errAntigravitySummary
+	}
+	defer os.RemoveAll(temp)
+	privateFile := filepath.Join(temp, platform.AntigravitySummaryDB)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if src := observed[file+suffix]; src.Path != "" {
+			if err = copyAntigravitySnapshot(paths, src, privateFile+suffix); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	if err = validateAntigravityFiles(paths, observed); err != nil {
+		return nil, nil, err
+	}
+	dsn := (&url.URL{Scheme: "file", Path: privateFile, RawQuery: "mode=ro&_pragma=trusted_schema(OFF)"}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, nil, errAntigravitySummary
+	}
+	defer db.Close()
+	var kind string
+	var hasRawSummary bool
+	err = db.QueryRow(`SELECT type, EXISTS (
+SELECT 1 FROM pragma_table_xinfo('conversation_summaries', 'main')
+WHERE name='raw_summary' AND upper(type)='BLOB' AND hidden=0
+) FROM pragma_table_list WHERE schema='main' AND name='conversation_summaries'`).Scan(&kind, &hasRawSummary)
+	if err != nil || kind != "table" {
+		return nil, nil, errAntigravitySummary
+	}
+	rawSummary := "NULL"
+	if hasRawSummary {
+		rawSummary = `CASE WHEN typeof(raw_summary)='blob' AND length(raw_summary) BETWEEN 1 AND 1048576 THEN raw_summary END`
+	}
+	rows, err := db.Query(`SELECT conversation_id, workspace_uris, project_id, app_data_dir,
+last_modified_time, last_user_input_time, step_count, status, parent_conversation_id,
+nesting_depth, agent_name, title, preview, ` + rawSummary + ` FROM main.conversation_summaries`)
+	if err != nil {
+		return nil, nil, errAntigravitySummary
+	}
+	defer rows.Close()
+	summaries := make(map[string]antigravityCandidate)
+	for rows.Next() {
+		var values [14]any
+		dest := make([]any, len(values))
+		for i := range values {
+			dest[i] = &values[i]
+		}
+		if err = rows.Scan(dest...); err != nil {
+			return nil, nil, errAntigravitySummary
+		}
+		id := summaryText(values[0], 255)
+		if !platform.AntigravityConversationID(id) {
+			return nil, nil, errAntigravitySummary
+		}
+		if _, duplicate := summaries[id]; duplicate {
+			return nil, nil, errAntigravitySummary
+		}
+		dataRoot := root
+		if dir := summaryText(values[3], 4096); values[3] != nil && values[3] != "" {
+			dataRoot = dir
+			allowed := false
+			for _, possible := range paths.Roots() {
+				allowed = allowed || dataRoot == possible
+			}
+			if !allowed {
+				return nil, nil, errAntigravitySummary
+			}
+		}
+		parent := summaryText(values[8], 255)
+		depth := summaryCount(values[9])
+		rootSummary := (values[8] == nil || values[8] == "") && (values[9] == nil || depth != nil && *depth == 0)
+		if !platform.AntigravityConversationID(parent) || parent == id {
+			parent = ""
+		}
+		raw, _ := values[13].([]byte)
+		summaries[id] = antigravityCandidate{root: dataRoot, summary: AntigravitySummary{
+			ID: id, Project: antigravityProject(summaryText(values[1], 16384)), ProjectID: summaryText(values[2], 255),
+			ModifiedAt: AntigravityTime(summaryText(values[4], 64)), UserInputAt: AntigravityTime(summaryText(values[5], 64)),
+			StepCount: summaryCount(values[6]), Status: summaryText(values[7], 64), ParentID: parent,
+			NestingDepth: depth, AgentName: summaryText(values[10], 255),
+			Title: summaryText(values[11], 4096), Preview: summaryText(values[12], 4096),
+			BrainUpdate: rootSummary && rawAntigravityBrainUpdate(raw, id),
+		}}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, nil, errAntigravitySummary
+	}
+	if err = validateAntigravityFiles(paths, observed); err != nil {
+		return nil, nil, err
+	}
+	return summaries, observed, nil
+}
+
+func copyAntigravitySnapshot(paths platform.AntigravityPaths, src Source, target string) error {
+	if src.Size > 256<<20 {
+		return errAntigravitySummary
+	}
+	f, err := paths.Open(src.Path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !SameGeneration(src, info) {
+		return ErrSourceChanged
+	}
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return errAntigravitySummary
+	}
+	_, err = io.CopyN(out, f, src.Size)
+	if errors.Join(err, out.Close()) != nil {
+		return errAntigravitySummary
+	}
+	return nil
+}
+
+func summaryText(value any, limit int) string {
+	text, _ := value.(string)
+	if len(text) > limit || !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
+		return ""
+	}
+	return text
+}
+
+func summaryCount(value any) *int64 {
+	count, ok := value.(int64)
+	if !ok || count < 0 {
+		return nil
+	}
+	return &count
+}
+
+func antigravityProject(value string) string {
+	var uris []string
+	if json.Unmarshal([]byte(value), &uris) != nil {
+		return ""
+	}
+	for _, raw := range uris {
+		uri, err := url.Parse(raw)
+		if err == nil && uri.Scheme == "file" && uri.Opaque == "" && uri.User == nil &&
+			(uri.Host == "" || strings.EqualFold(uri.Host, "localhost")) && uri.RawQuery == "" &&
+			!uri.ForceQuery && !strings.Contains(raw, "#") && filepath.IsAbs(uri.Path) && !strings.ContainsRune(uri.Path, 0) {
+			return filepath.Clean(uri.Path)
+		}
+	}
+	return ""
+}
+
+var antigravityTimestamp = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-]([0-1][0-9]|2[0-3]):[0-5][0-9])$`)
+
+func AntigravityTime(raw string) string {
+	if !antigravityTimestamp.MatchString(raw) {
+		return ""
+	}
+	at, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return ""
+	}
+	return at.UTC().Format(time.RFC3339Nano)
+}
+
+var antigravityModel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+type AntigravityRecord struct {
+	Kind, Text, At, Model                  string
+	Step                                   *int64
+	Input, CacheRead, Output, LogicalInput *int64
+	Tools                                  []any
+	Offset                                 int64
+}
+
+func antigravityRecord(line []byte, offset int64) AntigravityRecord {
+	var value map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(line))
+	decoder.UseNumber()
+	if decoder.Decode(&value) != nil || decoder.Decode(new(any)) != io.EOF {
+		return AntigravityRecord{}
+	}
+	text := func(name string) string { v, _ := value[name].(string); return v }
+	count := func(name string) *int64 {
+		number, ok := value[name].(json.Number)
+		if !ok {
+			return nil
+		}
+		n, err := number.Int64()
+		if err != nil || n < 0 {
+			return nil
+		}
+		return &n
+	}
+	r := AntigravityRecord{Kind: text("type"), Offset: offset, Step: count("step_index"), At: AntigravityTime(text("created_at"))}
+	switch r.Kind {
+	case "USER_INPUT", "PLANNER_RESPONSE":
+		if r.Step == nil {
+			return AntigravityRecord{}
+		}
+		r.Text = text("text")
+	case "CHECKPOINT", "SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE":
+		return r
+	default:
+		return AntigravityRecord{}
+	}
+	if r.Kind == "PLANNER_RESPONSE" {
+		if model := text("model"); antigravityModel.MatchString(model) {
+			r.Model = model
+		}
+		r.Input, r.CacheRead, r.Output = count("input_tokens"), count("cache_read_tokens"), count("output_tokens")
+		if r.Input != nil && r.CacheRead != nil {
+			if *r.Input <= math.MaxInt64-*r.CacheRead {
+				total := *r.Input + *r.CacheRead
+				r.LogicalInput = &total
+			} else {
+				r.Input, r.CacheRead = nil, nil
+			}
+		}
+		r.Tools, _ = value["tool_calls"].([]any)
+	}
+	return r
+}
+
+func AntigravityEventKey(id, step string) string {
+	sum := sha256.Sum256([]byte(Antigravity + "\x00" + id + "\x00" + step))
+	return hex.EncodeToString(sum[:])
+}
+
+type AntigravityCapture struct {
+	Cursor   int64
+	Prefix   string
+	Append   bool
+	Conflict bool
+	Validate func() error
+}
+
+type AntigravityCheckpoint struct {
+	// Identity identifies the committed source even when a full replay is needed.
+	Identity string
+	Cursor   int64
+	Prefix   string
+}
+
+func ReadAntigravity(ctx context.Context, src Source, checkpoint AntigravityCheckpoint, consume func(AntigravityRecord)) (AntigravityCapture, error) {
+	return ResumeAntigravity(ctx, src, checkpoint, nil, consume)
+}
+
+// ResumeAntigravity restores parser state only after the selected log proves
+// the committed prefix, before delivering any records from the suffix.
+func ResumeAntigravity(ctx context.Context, src Source, checkpoint AntigravityCheckpoint, restore func(), consume func(AntigravityRecord)) (AntigravityCapture, error) {
+	a := src.Native
+	validate := a.validate
+	if a.SummaryOnly() && IsAntigravitySourceIdentity(checkpoint.Identity) &&
+		!strings.HasPrefix(checkpoint.Identity, "agy:"+antigravitySummaryIdentity+":") {
+		validate = a.validateSummaryReplacement
+	}
+	if err := validate(); err != nil {
+		return AntigravityCapture{}, err
+	}
+	if a.SummaryOnly() {
+		return AntigravityCapture{Validate: validate}, nil
+	}
+	var conflicts bool
+	if len(a.duplicates) > 0 {
+		var err error
+		conflicts, err = a.compareDuplicates(ctx)
+		if err != nil {
+			return AntigravityCapture{}, err
+		}
+	}
+	capture, err := readAntigravityLog(ctx, a.paths, a.observation, checkpoint.Cursor, checkpoint.Prefix, a.fallback, restore, consume)
+	if err != nil {
+		return AntigravityCapture{}, err
+	}
+	if err = a.validate(); err != nil {
+		return AntigravityCapture{}, err
+	}
+	capture.Validate, capture.Conflict = a.validate, conflicts
+	return capture, nil
+}
+
+type antigravityStepEvidence struct {
+	at, model, input, cache, output string
+}
+
+func (a *AntigravitySource) compareDuplicates(ctx context.Context) (bool, error) {
+	count := func(n *int64) string {
+		if n == nil {
+			return ""
+		}
+		return strconv.FormatInt(*n, 10)
+	}
+	evidence := func(r AntigravityRecord) antigravityStepEvidence {
+		return antigravityStepEvidence{r.At, r.Model, count(r.Input), count(r.CacheRead), count(r.Output)}
+	}
+	steps := make(map[int64]antigravityStepEvidence)
+	_, err := readAntigravityLog(ctx, a.paths, a.observation, 0, "", a.fallback, nil, func(r AntigravityRecord) {
+		if r.Kind == "PLANNER_RESPONSE" && r.At != "" {
+			if _, exists := steps[*r.Step]; !exists {
+				steps[*r.Step] = evidence(r)
+			}
+		}
+	})
+	if err != nil {
+		return false, err
+	}
+	conflict := false
+	differs := func(left, right string) bool { return left != "" && right != "" && left != right }
+	for _, source := range a.duplicates {
+		_, err := readAntigravityLog(ctx, a.paths, source, 0, "", a.fallback, nil, func(r AntigravityRecord) {
+			if r.Kind != "PLANNER_RESPONSE" {
+				return
+			}
+			left, shared := steps[*r.Step]
+			right := evidence(r)
+			conflict = conflict || shared && (differs(left.at, right.at) || differs(left.model, right.model) ||
+				differs(left.input, right.input) || differs(left.cache, right.cache) || differs(left.output, right.output))
+		})
+		if err != nil {
+			return false, err
+		}
+	}
+	return conflict, nil
+}
+
+func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, src Source, cursor int64, prefix string, fallback bool, restore func(), consume func(AntigravityRecord)) (AntigravityCapture, error) {
+	f, err := paths.Open(src.Path)
+	if err != nil {
+		return AntigravityCapture{}, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !SameGeneration(src, info) {
+		return AntigravityCapture{}, ErrSourceChanged
+	}
+	digest := newPrefixDigest()
+	appendOnly := false
+	if cursor > 0 && cursor <= src.Size && prefix != "" {
+		if _, err = io.CopyN(digest, f, cursor); err != nil {
+			return AntigravityCapture{}, err
+		}
+		appendOnly = digest.proof().Digest == prefix
+	}
+	if !appendOnly {
+		cursor = 0
+		digest = newPrefixDigest()
+	} else if restore != nil {
+		restore()
+	}
+	// Bound individual native records before decoding; the unresolved suffix
+	// is read again on the next observation without storing raw fragments.
+	reader := bufio.NewReaderSize(io.NewSectionReader(f, cursor, src.Size-cursor), 64<<10)
+	recognized := appendOnly
+	for {
+		if err = ctx.Err(); err != nil {
+			return AntigravityCapture{}, err
+		}
+		line, err := readAntigravityLine(reader)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return AntigravityCapture{}, err
+		}
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			r := antigravityRecord(line, cursor)
+			if r.Kind != "" {
+				recognized = true
+				consume(r)
+			} else if len(bytes.TrimSpace(line)) != 0 && !json.Valid(line) {
+				return AntigravityCapture{}, errAntigravityTranscript
+			}
+			_, _ = digest.Write(line)
+			cursor += int64(len(line))
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+	}
+	if fallback && !recognized {
+		return AntigravityCapture{}, errAntigravityTranscript
+	}
+	return AntigravityCapture{Cursor: cursor, Prefix: digest.proof().Digest, Append: appendOnly}, nil
+}
+
+// AntigravityGone only accepts cleanup after the current inventory reports no
+// unreadable native roots and neither allowlisted log can still be opened.
+func AntigravityGone(home, path string, observed map[string]bool) bool {
+	paths, err := platform.NewAntigravityPaths(home)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	return antigravitySourceGone(paths, antigravityLogicalID(path), observed)
+}
+
+// A committed logical path establishes the conversation ID. A log without a
+// current summary can block deletion, but cannot supply records to either index.
+func antigravityLogicalPath(home, path string) (platform.AntigravityPaths, string, bool) {
+	if filepath.Base(path) != platform.AntigravityPrimaryLog {
+		return platform.AntigravityPaths{}, "", false
+	}
+	paths, err := platform.NewAntigravityPaths(home)
+	id := antigravityLogicalID(path)
+	return paths, id, err == nil && platform.AntigravityConversationID(id) &&
+		path == platform.AntigravityLogPath(paths.Roots()[0], id, platform.AntigravityPrimaryLog)
+}
+
+// AntigravityDeletionProof binds the absence of the candidate summaries to the
+// three snapshot generations. Log absence is checked again at each commit.
+type AntigravityDeletionProof struct {
+	paths     platform.AntigravityPaths
+	summaries map[string]Source
+	listed    map[string]bool
+}
+
+func CaptureAntigravityDeletion(home string) *AntigravityDeletionProof {
+	paths, err := platform.NewAntigravityPaths(home)
+	if err != nil {
+		return nil
+	}
+	proof := &AntigravityDeletionProof{paths: paths, summaries: map[string]Source{}, listed: map[string]bool{}}
+	for _, root := range paths.Roots() {
+		rows, generations, err := antigravitySummaries(paths, root)
+		if err != nil {
+			return nil
+		}
+		for id := range rows {
+			proof.listed[id] = true
+		}
+		for path, generation := range generations {
+			proof.summaries[path] = generation
+		}
+	}
+	return proof
+}
+
+func (p *AntigravityDeletionProof) Gone(path string) bool {
+	id := antigravityLogicalID(path)
+	return p != nil && platform.AntigravityConversationID(id) && path == platform.AntigravityLogPath(p.paths.Roots()[0], id, platform.AntigravityPrimaryLog) &&
+		!p.listed[id] && antigravityLogsGone(p.paths, id) && validateAntigravityFiles(p.paths, p.summaries) == nil
+}
+
+// Commit publishes a staged removal only while its summary and log absence
+// proofs still hold. A false result leaves the previous checkpoint intact.
+func (p *AntigravityDeletionProof) Commit(ctx context.Context, db interface {
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+}, path string, stage func(*sql.Tx) error) (bool, error) {
+	if !p.Gone(path) {
+		return false, ctx.Err()
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := stage(tx); err != nil {
+		return false, err
+	}
+	if !p.Gone(path) {
+		return false, ctx.Err()
+	}
+	err = tx.Commit()
+	return err == nil, err
+}
+
+// Validate guards the final commit of an existing cleanup or rebuild transaction.
+func (p *AntigravityDeletionProof) Validate(paths []string) error {
+	for _, path := range paths {
+		if !p.Gone(path) {
+			return SourceFailure(antigravityUnreadable(path, ErrSourceChanged), ErrSourceChanged)
+		}
+	}
+	return nil
+}
+
+func WithPendingAntigravityRemovals(sources []Source, paths []string) []Source {
+	for _, path := range paths {
+		sources = append(sources, antigravityUnreadable(path, ErrSourceChanged))
+	}
+	sortSources(sources)
+	return sources
+}
+
+func antigravityLogicalID(path string) string {
+	return filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path))))
+}
+
+func antigravitySourceGone(paths platform.AntigravityPaths, id string, observed map[string]bool) bool {
+	roots := paths.Roots()
+	if observed[filepath.Dir(roots[0])] || !platform.AntigravityConversationID(id) {
+		return false
+	}
+	for _, root := range roots {
+		if observed[root] {
+			return false
+		}
+	}
+	return antigravityLogsGone(paths, id)
+}
+
+func antigravityLogsGone(paths platform.AntigravityPaths, id string) bool {
+	for _, root := range paths.Roots() {
+		for _, name := range []string{platform.AntigravityPrimaryLog, platform.AntigravityFullLog} {
+			src, err := observeAntigravity(paths, platform.AntigravityLogPath(root, id, name))
+			if err != nil || src.Path != "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func AntigravitySourceClient(home, path string) bool {
+	if !strings.Contains(path, "/.gemini") {
+		return false
+	}
+	paths, err := platform.NewAntigravityPaths(home)
+	if err != nil {
+		return false
+	}
+	roots := paths.Roots()
+	for _, root := range roots {
+		if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return path == filepath.Dir(roots[0])
+}
+
+// Bound memory used by an individual native line, including its partial tail.
+func readAntigravityLine(reader *bufio.Reader) ([]byte, error) {
+	line, err := reader.ReadSlice('\n')
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		return line, err
+	}
+	complete := append([]byte(nil), line...)
+	for errors.Is(err, bufio.ErrBufferFull) {
+		line, err = reader.ReadSlice('\n')
+		if len(complete)+len(line) > 4<<20 {
+			return nil, errAntigravityTranscript
+		}
+		complete = append(complete, line...)
+	}
+	return complete, err
+}

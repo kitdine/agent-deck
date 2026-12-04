@@ -62,6 +62,9 @@ func TestUsageSignalsAndSessionShowReadTheSameSafeDerivation(t *testing.T) {
 	if err := run([]string{"--state-dir", state, "session", "scan"}, bytes.NewReader(nil), &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
+	// The scoped scan returns while its detached round still checkpoints the
+	// core database. The next command's schema probe needs that to finish.
+	waitForScanCheckpoint(t, state)
 	var signals bytes.Buffer
 	if err := run([]string{"--state-dir", state, "--no-color", "usage", "signals", "--period", "all", "--client", "claude", "--sub"}, bytes.NewReader(nil), &signals); err != nil {
 		t.Fatal(err)

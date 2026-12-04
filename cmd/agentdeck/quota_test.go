@@ -479,6 +479,14 @@ func TestDesktopQuotaAlertEnvelopeCycleBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Release()
+	settings := quota.DefaultSettings()
+	settings.ProbeEnabled, settings.AlertsEnabled, settings.AlertThresholds = true, true, []float64{75}
+	if err := quota.SaveSettings(ctx, core, settings); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.RecordSelection(ctx, store.Selection{Client: "claude", ProviderName: "official", SelectedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
 	s := quota.NewWritableStore(core)
 	now := time.Now().UTC()
 	cycle, err := s.BeginRefreshCycle(ctx, lock, now)
@@ -501,11 +509,10 @@ func TestDesktopQuotaAlertEnvelopeCycleBinding(t *testing.T) {
 	if err != nil || len(due) != 1 {
 		t.Fatal(due, err)
 	}
-	settings := quota.Settings{ProbeEnabled: true, AlertsEnabled: true, AlertThresholds: []float64{75}}
 	check := func(c quota.RefreshCycle, guard *quota.QuotaDeliveryGuard, wantProof bool) {
 		t.Helper()
 		var buf bytes.Buffer
-		result, err := desktopQuotaAlertEnvelope(ctx, s, c, guard, settings, map[quota.Client]quota.Reason{quota.ClientClaude: ""}, now)
+		result, err := desktopQuotaAlertEnvelope(ctx, s, c, quota.RefreshDeliveryGuards{quota.ClientClaude: guard}, "", settings, quota.RefreshOutcome{GateReasons: map[quota.Client]quota.Reason{quota.ClientClaude: ""}}, now)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -514,7 +521,8 @@ func TestDesktopQuotaAlertEnvelopeCycleBinding(t *testing.T) {
 		}
 		var wire struct {
 			Data struct {
-				Root   *string `json:"state_root_id"`
+				Root   *string           `json:"state_root_id"`
+				Roots  map[string]string `json:"state_root_ids"`
 				Alerts []struct {
 					ID         string
 					Generation *int64
@@ -530,12 +538,13 @@ func TestDesktopQuotaAlertEnvelopeCycleBinding(t *testing.T) {
 			}
 			return
 		}
-		if wire.Data.Root == nil || *wire.Data.Root != g.StateRootID() || len(wire.Data.Alerts) != 1 || wire.Data.Alerts[0].Generation == nil || *wire.Data.Alerts[0].Generation != 1 || wire.Data.Alerts[0].ID != due[0].ID {
+		if wire.Data.Root == nil || *wire.Data.Root != g.StateRootID() || len(wire.Data.Roots) != 1 || wire.Data.Roots["claude"] != *wire.Data.Root ||
+			len(wire.Data.Alerts) != 1 || wire.Data.Alerts[0].Generation == nil || *wire.Data.Alerts[0].Generation != 1 || wire.Data.Alerts[0].ID != due[0].ID {
 			t.Fatal(buf.String())
 		}
 	}
 	check(cycle, g, true)
-	missing, err := desktopQuotaAlertEnvelope(ctx, s, cycle, g, settings, nil, now)
+	missing, err := desktopQuotaAlertEnvelope(ctx, s, cycle, quota.RefreshDeliveryGuards{quota.ClientClaude: g}, "", settings, quota.RefreshOutcome{}, now)
 	if err != nil || len(missing.Alerts) != 0 {
 		t.Fatalf("missing provider outcome emitted alerts: %+v: %v", missing.Alerts, err)
 	}

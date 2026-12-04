@@ -47,7 +47,7 @@ func (s Selection) Validate() error {
 	if s.Scope != ScopeWork && s.Scope != ScopeAuxiliary && s.Scope != ScopeAll {
 		return fmt.Errorf("%w: session scope", ErrInvalidArgument)
 	}
-	if s.Client != "" && s.Client != "codex" && s.Client != "claude" {
+	if s.Client != "" && !KnownClient(s.Client) {
 		return fmt.Errorf("%w: client", ErrInvalidArgument)
 	}
 	if s.From.IsZero() != s.To.IsZero() || (!s.From.IsZero() && !s.From.Before(s.To)) {

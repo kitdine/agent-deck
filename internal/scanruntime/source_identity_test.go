@@ -102,7 +102,7 @@ func TestIdentityIncompleteInventoryCannotReportCompleted(t *testing.T) {
 	if err = db.AcceptInventory(ctx, "identity", 1, nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	err = finishUsageInventory(ctx, db, usage.New(db, home), "identity")
+	err = finishUsageInventory(ctx, db, usage.New(db, home), "identity", false)
 	if !errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
 		t.Fatalf("inventory %v", err)
 	}
@@ -121,7 +121,7 @@ func TestIdentityIncompleteInventoryCannotReportCompleted(t *testing.T) {
 	if err = db.AcceptInventory(ctx, "recovery", 1, nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err = finishUsageInventory(ctx, db, usage.New(db, home), "recovery"); err != nil {
+	if err = finishUsageInventory(ctx, db, usage.New(db, home), "recovery", false); err != nil {
 		t.Fatal(err)
 	}
 	if err = db.DB.QueryRow(`SELECT state FROM inventory_runs WHERE inventory_id='recovery'`).Scan(&state); err != nil || state != "complete" {

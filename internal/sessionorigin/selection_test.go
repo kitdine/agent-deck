@@ -822,6 +822,15 @@ func TestSchema34ReadOnlyKeepsLegacyOriginUntilNormalUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err = s.core.DB.Exec(`
+         DROP TRIGGER quota_antigravity_samples_on_session_delete;
+         DROP TABLE quota_antigravity_samples;
+         ALTER TABLE quota_envelopes_v2 DROP COLUMN credits_account_evidence;
+         ALTER TABLE quota_envelopes_v2 DROP COLUMN credits_observed_at;
+         ALTER TABLE quota_windows_v2 DROP COLUMN disabled;
+         ALTER TABLE quota_windows_v2 DROP COLUMN precision_pp;
+         ALTER TABLE quota_windows_v2 DROP COLUMN pool_key;
+         ALTER TABLE quota_windows_v2 DROP COLUMN remaining_amount;
+         ALTER TABLE quota_windows_v2 DROP COLUMN used_percent_known;
          DROP TRIGGER quota_samples_on_session_delete;
          DROP TRIGGER quota_samples_on_provider_selection;
          DROP TRIGGER quota_samples_on_observed_provider;

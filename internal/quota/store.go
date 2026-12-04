@@ -37,12 +37,8 @@ func NewWritableStore(core *store.Store) *Store {
 
 const timeLayout = time.RFC3339Nano
 
-// MinSchemaVersion is the first internal/store/migrations.go version whose
-// database has quota_windows_v2 and quota_envelopes_v2. A read-only caller that
-// cannot migrate (store.OpenReadOnly accepts any version up to and including
-// store.CurrentSchemaVersion) must check this before querying either table,
-// rather than let an older, still-supported install's "no such table" surface
-// as a hard command failure (Codex PR #5 sixth review, P1).
+// MinSchemaVersion is the first schema with persisted quota windows and
+// envelopes. Read-only callers also support cores predating those tables.
 const MinSchemaVersion = 27
 
 // accountDigestDomain namespaces the one-way account digest so it cannot be
@@ -130,41 +126,50 @@ func writeQuotaWindow(ctx context.Context, tx quotaSQL, obs Observation, generat
 		return false, false, sticky, nil
 	}
 
-	updated, observedResetAt, reset := ApplyObservation(existing, obs)
-
 	newSticky := sticky
-	if reset {
-		newSticky = observedResetAt
-	}
-
+	var reset bool
 	var priorUsedPercent sql.NullFloat64
 	var priorObservedAt sql.NullString
-	if updated.Prior != nil {
-		priorUsedPercent = sql.NullFloat64{Float64: updated.Prior.UsedPercent, Valid: true}
-		priorObservedAt = sql.NullString{String: updated.Prior.ObservedAt.Format(timeLayout), Valid: true}
+	known := obs.hasKnownPercent()
+	// An unknown reading or a disabled window cannot supply a comparison.
+	// Leave the existing history in place when this write has no eligible prior.
+	if existing != nil && existing.Latest.hasKnownPercent() && !existing.Latest.Disabled && known && !obs.Disabled {
+		updated, observedResetAt, observed := ApplyObservation(existing, obs)
+		if observed {
+			reset, newSticky = true, observedResetAt
+		}
+		if updated.Prior != nil {
+			priorUsedPercent = sql.NullFloat64{Float64: updated.Prior.UsedPercent, Valid: true}
+			priorObservedAt = sql.NullString{String: updated.Prior.ObservedAt.Format(timeLayout), Valid: true}
+		}
 	}
 
-	stickyText := ""
-	if !newSticky.IsZero() {
-		stickyText = newSticky.Format(timeLayout)
+	usedPercent := obs.UsedPercent
+	if !known {
+		usedPercent = 0
 	}
 
 	if _, err := tx.ExecContext(ctx, `INSERT INTO quota_windows_v2(
 			client, account_id, window_key, source, observed_at, vendor_order,
 			window_minutes, window_minutes_reason, label, used_percent, resets_at,
-			observed_reset_at, prior_used_percent, prior_observed_at, context_generation, cycle_seq, account_evidence
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			observed_reset_at, prior_used_percent, prior_observed_at, context_generation, cycle_seq, account_evidence,
+			used_percent_known, remaining_amount, pool_key, precision_pp, disabled
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(client, account_id, window_key) DO UPDATE SET
 			source=excluded.source, observed_at=excluded.observed_at, vendor_order=excluded.vendor_order,
 			window_minutes=excluded.window_minutes, window_minutes_reason=excluded.window_minutes_reason,
 			label=excluded.label, used_percent=excluded.used_percent, resets_at=excluded.resets_at,
 			observed_reset_at=excluded.observed_reset_at,
-			prior_used_percent=excluded.prior_used_percent, prior_observed_at=excluded.prior_observed_at,
+			prior_used_percent=COALESCE(excluded.prior_used_percent, quota_windows_v2.prior_used_percent),
+			prior_observed_at=COALESCE(excluded.prior_observed_at, quota_windows_v2.prior_observed_at),
 			context_generation=excluded.context_generation, cycle_seq=excluded.cycle_seq,
-			account_evidence=excluded.account_evidence`,
+			account_evidence=excluded.account_evidence, used_percent_known=excluded.used_percent_known,
+			remaining_amount=excluded.remaining_amount, pool_key=excluded.pool_key, precision_pp=excluded.precision_pp,
+			disabled=excluded.disabled`,
 		string(obs.Client), digest, obs.WindowKey, string(obs.Source), obs.ObservedAt.Format(timeLayout), obs.VendorOrder,
-		obs.WindowMinutes, string(obs.WindowMinutesReason), obs.Label, obs.UsedPercent, obs.ResetsAt.Format(timeLayout),
-		stickyText, priorUsedPercent, priorObservedAt, generation, seq, obs.AccountEvidence,
+		obs.WindowMinutes, string(obs.WindowMinutesReason), obs.Label, usedPercent, formatOptionalQuotaTime(obs.ResetsAt),
+		formatOptionalQuotaTime(newSticky), priorUsedPercent, priorObservedAt, generation, seq, obs.AccountEvidence,
+		boolToInt(known), obs.RemainingAmount, obs.PoolKey, obs.PrecisionPP, boolToInt(obs.Disabled),
 	); err != nil {
 		return false, false, time.Time{}, err
 	}
@@ -252,48 +257,74 @@ func currentAccount(ctx context.Context, tx quotaSQL, client Client) (accountID 
 	}
 }
 
+func quotaWindowReadShape(schema int) (table, columns string) {
+	table = "quota_windows"
+	evidence, fields := "0", "1, NULL, NULL, NULL, 0"
+	if schema >= identitySchemaVersion {
+		table = "quota_windows_v2"
+	}
+	if schema >= store.ClaudeLocalQuotaSchemaVersion {
+		evidence = "account_evidence"
+	}
+	if schema >= store.AntigravitySchemaVersion {
+		fields = "used_percent_known, remaining_amount, pool_key, precision_pp, disabled"
+	}
+	return table, evidence + ", " + fields
+}
+
+func parseOptionalQuotaTime(text string) (time.Time, error) {
+	if text == "" {
+		return time.Time{}, nil
+	}
+	return time.Parse(timeLayout, text)
+}
+
+func formatOptionalQuotaTime(at time.Time) string {
+	if at.IsZero() {
+		return ""
+	}
+	return at.Format(timeLayout)
+}
+
 // queryStored reads the current Stored.Latest and the sticky observed_reset_at
 // for one key in a single query, propagating a corrupt or unparseable
 // observed_reset_at as an error rather than silently treating it as absent
 // (QD-R1-F8). accountID here is an accountDigest output, and the returned
 // Observation.AccountID carries that same digest, not a raw value (QD-R3-F2).
 func queryStored(ctx context.Context, tx quotaSQL, client Client, accountID, windowKey string) (stored *Stored, sticky time.Time, err error) {
+	schema, err := readQuotaSchemaVersion(ctx, tx)
+	if err != nil || schema < MinSchemaVersion {
+		return nil, time.Time{}, err
+	}
+	table, columns := quotaWindowReadShape(schema)
 	row := tx.QueryRowContext(ctx, `SELECT source, observed_at, vendor_order, window_minutes, window_minutes_reason,
-			label, used_percent, resets_at, observed_reset_at
-		FROM quota_windows_v2 WHERE client = ? AND account_id = ? AND window_key = ?`,
+			label, used_percent, resets_at, observed_reset_at, `+columns+`
+		FROM `+table+` WHERE client = ? AND account_id = ? AND window_key = ?`,
 		string(client), accountID, windowKey)
 
+	obs := Observation{Client: client, AccountID: accountID, WindowKey: windowKey}
 	var source, observedAtText, minutesReason, label, resetsAtText, observedResetAtText string
-	var vendorOrder, minutes int
-	var usedPercent float64
-	switch scanErr := row.Scan(&source, &observedAtText, &vendorOrder, &minutes, &minutesReason,
-		&label, &usedPercent, &resetsAtText, &observedResetAtText); {
+	switch scanErr := row.Scan(&source, &observedAtText, &obs.VendorOrder, &obs.WindowMinutes, &minutesReason,
+		&label, &obs.UsedPercent, &resetsAtText, &observedResetAtText, &obs.AccountEvidence,
+		&obs.UsedPercentKnown, &obs.RemainingAmount, &obs.PoolKey, &obs.PrecisionPP, &obs.Disabled); {
 	case scanErr == sql.ErrNoRows:
 		return nil, time.Time{}, nil
 	case scanErr != nil:
 		return nil, time.Time{}, scanErr
 	}
 
-	observedAt, err := time.Parse(timeLayout, observedAtText)
-	if err != nil {
+	obs.Source, obs.WindowMinutesReason, obs.Label = Source(source), Reason(minutesReason), label
+	if obs.ObservedAt, err = time.Parse(timeLayout, observedAtText); err != nil {
 		return nil, time.Time{}, err
 	}
-	resetsAt, err := time.Parse(timeLayout, resetsAtText)
-	if err != nil {
+	if obs.ResetsAt, err = parseOptionalQuotaTime(resetsAtText); err != nil {
 		return nil, time.Time{}, err
 	}
-	if observedResetAtText != "" {
-		if sticky, err = time.Parse(timeLayout, observedResetAtText); err != nil {
-			return nil, time.Time{}, err
-		}
+	if sticky, err = parseOptionalQuotaTime(observedResetAtText); err != nil {
+		return nil, time.Time{}, err
 	}
 
-	return &Stored{Latest: Observation{
-		Client: client, AccountID: accountID, WindowKey: windowKey,
-		Source: Source(source), ObservedAt: observedAt, VendorOrder: vendorOrder,
-		WindowMinutes: minutes, WindowMinutesReason: Reason(minutesReason),
-		Label: label, UsedPercent: usedPercent, ResetsAt: resetsAt,
-	}}, sticky, nil
+	return &Stored{Latest: obs}, sticky, nil
 }
 
 // Windows returns every currently stored window for a client, as domain
@@ -309,17 +340,14 @@ func (r *SnapshotReader) Windows(ctx context.Context, client Client) ([]Window, 
 	if r.version.Schema < MinSchemaVersion {
 		return nil, nil
 	}
-	table := "quota_windows"
-	if r.version.Schema >= identitySchemaVersion {
-		table = "quota_windows_v2"
-	}
-	evidence := "0"
-	if r.version.Schema >= store.ClaudeLocalQuotaSchemaVersion {
-		evidence = "account_evidence"
+	table, columns := quotaWindowReadShape(r.version.Schema)
+	generationFilter := ""
+	if client == ClientAntigravity && r.version.Schema >= store.AntigravitySchemaVersion {
+		generationFilter = " AND context_generation=COALESCE((SELECT context_generation FROM quota_envelopes_v2 WHERE client='antigravity'),0)"
 	}
 	rows, err := r.tx.QueryContext(ctx, `SELECT window_key, source, observed_at, vendor_order, window_minutes,
-			window_minutes_reason, label, used_percent, resets_at, observed_reset_at, `+evidence+`
-		FROM `+table+` WHERE client = ? ORDER BY vendor_order, window_key`, string(client))
+			window_minutes_reason, label, used_percent, resets_at, observed_reset_at, `+columns+`
+		FROM `+table+` WHERE client = ?`+generationFilter+` ORDER BY vendor_order, window_key`, string(client))
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +358,8 @@ func (r *SnapshotReader) Windows(ctx context.Context, client Client) ([]Window, 
 		var w Window
 		var source, observedAtText, minutesReason, resetsAtText, observedResetAtText string
 		if err := rows.Scan(&w.WindowKey, &source, &observedAtText, &w.VendorOrder, &w.WindowMinutes, &minutesReason,
-			&w.Label, &w.UsedPercent, &resetsAtText, &observedResetAtText, &w.AccountEvidence); err != nil {
+			&w.Label, &w.UsedPercent, &resetsAtText, &observedResetAtText, &w.AccountEvidence,
+			&w.UsedPercentKnown, &w.RemainingAmount, &w.PoolKey, &w.PrecisionPP, &w.Disabled); err != nil {
 			return nil, err
 		}
 		w.Source = Source(source)
@@ -338,7 +367,7 @@ func (r *SnapshotReader) Windows(ctx context.Context, client Client) ([]Window, 
 		if w.ObservedAt, err = time.Parse(timeLayout, observedAtText); err != nil {
 			return nil, err
 		}
-		if w.ResetsAt, err = time.Parse(timeLayout, resetsAtText); err != nil {
+		if w.ResetsAt, err = parseOptionalQuotaTime(resetsAtText); err != nil {
 			return nil, err
 		}
 		if observedResetAtText != "" {
@@ -517,8 +546,9 @@ func putEnvelope(ctx context.Context, tx quotaSQL, rec EnvelopeRecord, unsafePla
 			client, account_id, applicable, applicable_reason, source, observed_at,
 			plan, plan_reason, reset_allowance_reason,
 			reset_total, reset_total_reason, reset_remaining, reset_has_remaining, reset_credits_json,
-			billing_balance, billing_has_balance, failure, failure_at, backoff_until, failure_observed_at, plan_unsafe, context_generation, cycle_seq
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			billing_balance, billing_has_balance, failure, failure_at, backoff_until, failure_observed_at, plan_unsafe, context_generation, cycle_seq,
+			credits_observed_at, credits_account_evidence
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(client) DO UPDATE SET
 			account_id=excluded.account_id,
 			applicable=excluded.applicable, applicable_reason=excluded.applicable_reason,
@@ -530,11 +560,13 @@ func putEnvelope(ctx context.Context, tx quotaSQL, rec EnvelopeRecord, unsafePla
 			billing_balance=excluded.billing_balance, billing_has_balance=excluded.billing_has_balance,
 			failure=excluded.failure, failure_at=excluded.failure_at, backoff_until=excluded.backoff_until,
 			failure_observed_at=excluded.failure_observed_at, plan_unsafe=excluded.plan_unsafe,
+			credits_observed_at=excluded.credits_observed_at, credits_account_evidence=excluded.credits_account_evidence,
             context_generation=excluded.context_generation, cycle_seq=excluded.cycle_seq, failure_detail=''`,
 		string(rec.Client), digest, boolToInt(rec.Applicable), string(rec.ApplicableReason), string(rec.Source), rec.ObservedAt.Format(timeLayout),
 		rec.Plan, string(rec.PlanReason), string(rec.ResetAllowanceReason),
 		rec.ResetAllowance.Total, string(rec.ResetAllowance.TotalReason), rec.ResetAllowance.Remaining, boolToInt(rec.ResetAllowance.HasRemaining), string(creditsJSON),
 		rec.Billing.Balance, boolToInt(rec.Billing.HasBalance), string(rec.Failure), failureAtText, backoffUntilText, failureObservedAtText, boolToInt(unsafePlan), generation, seq,
+		formatOptionalQuotaTime(rec.CreditsObservedAt), rec.CreditsAccountEvidence,
 	); err != nil {
 		return err
 	}
@@ -630,6 +662,7 @@ func (r *SnapshotReader) Usage(ctx context.Context, client Client) (usage UsageR
 	backoff, failureOrder := "''", "''"
 	extras := "0,0,0,'','','open_initial',-1,'',0,''"
 	schedule := "'',0,0"
+	credits := "'',0"
 	if r.version.Schema >= 28 {
 		backoff = "backoff_until"
 	}
@@ -643,15 +676,18 @@ func (r *SnapshotReader) Usage(ctx context.Context, client Client) (usage UsageR
 	if r.version.Schema >= store.ClaudeLocalQuotaSchemaVersion {
 		schedule = "usage_attempted_at,usage_unchanged_runs,usage_interval_seconds"
 	}
+	if r.version.Schema >= store.AntigravitySchemaVersion {
+		credits = "credits_observed_at,credits_account_evidence"
+	}
 	row := r.tx.QueryRowContext(ctx, `SELECT account_id, applicable, applicable_reason, source, observed_at,
             plan, plan_reason, reset_allowance_reason,
             reset_total, reset_total_reason, reset_remaining, reset_has_remaining, reset_credits_json,
-            billing_balance, billing_has_balance, failure, failure_at,`+backoff+`,`+failureOrder+`,`+extras+`,`+schedule+
+            billing_balance, billing_has_balance, failure, failure_at,`+backoff+`,`+failureOrder+`,`+extras+`,`+schedule+`,`+credits+
 		` FROM `+table+` WHERE client = ?`, string(client))
 	var rec EnvelopeRecord
 	var planUnsafe bool
 	var invalidatedAt string
-	var usageAttemptedAt string
+	var usageAttemptedAt, creditsObservedAt string
 
 	rec.Client = client
 	var applicableInt, hasRemainingInt, hasBalanceInt int
@@ -662,7 +698,8 @@ func (r *SnapshotReader) Usage(ctx context.Context, client Client) (usage UsageR
 		&rec.Billing.Balance, &hasBalanceInt, &failure, &failureAtText, &backoffUntilText, &failureObservedAtText, &planUnsafe, &usage.Seq, &usage.Claude.Generation,
 		&invalidatedAt, &usage.Claude.Invalidation, &usage.Claude.Gate, &usage.Claude.ConfirmedGeneration,
 		&usage.Claude.OpenedAt.Boot, &usage.Claude.OpenedAt.Mono, &usage.Detail,
-		&usageAttemptedAt, &usage.claudeSchedule.UnchangedRuns, &usage.claudeSchedule.IntervalSeconds); {
+		&usageAttemptedAt, &usage.claudeSchedule.UnchangedRuns, &usage.claudeSchedule.IntervalSeconds,
+		&creditsObservedAt, &rec.CreditsAccountEvidence); {
 	case scanErr == sql.ErrNoRows:
 		return UsageRecord{}, false, nil
 	case scanErr != nil:
@@ -672,6 +709,9 @@ func (r *SnapshotReader) Usage(ctx context.Context, client Client) (usage UsageR
 		if usage.claudeSchedule.AttemptedAt, err = time.Parse(timeLayout, usageAttemptedAt); err != nil {
 			return UsageRecord{}, false, err
 		}
+	}
+	if rec.CreditsObservedAt, err = parseOptionalQuotaTime(creditsObservedAt); err != nil {
+		return UsageRecord{}, false, err
 	}
 
 	rec.Applicable = applicableInt != 0
@@ -713,6 +753,9 @@ func (r *SnapshotReader) Usage(ctx context.Context, client Client) (usage UsageR
 		if usage.Claude.InvalidatedAt, err = time.Parse(timeLayout, invalidatedAt); err != nil {
 			return UsageRecord{}, false, err
 		}
+	}
+	if client == ClientAntigravity {
+		usage.Antigravity, usage.Claude = usage.Claude, ClaudeContext{}
 	}
 	if client == ClientCodex && rec.Plan != "" && !safePlanToken(rec.Plan) {
 		rec.Plan, rec.PlanReason, planUnsafe = "", ReasonNotReported, true

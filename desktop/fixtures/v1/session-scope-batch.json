@@ -25,20 +25,20 @@
           "generated_at": "2026-08-13T10:00:00Z",
           "origin_coverage": {
             "complete": true,
-            "unknown_count": 3,
+            "unknown_count": 12,
             "reasons": []
           },
           "counts": {
-            "sessions": 7,
+            "sessions": 20,
             "projects": 1,
-            "known_duration_ms": 41400000,
+            "known_duration_ms": 57000000,
             "missing_duration_count": 0
           },
           "projects": [
             {
               "label": "project",
-              "sessions": 7,
-              "known_duration_ms": 41400000,
+              "sessions": 20,
+              "known_duration_ms": 57000000,
               "missing_duration_count": 0
             }
           ],
@@ -48,8 +48,8 @@
           },
           "recent": [
             {
-              "client": "claude",
-              "session_id": "claude-10",
+              "client": "antigravity",
+              "session_id": "antigravity-24",
               "project": "project",
               "model": "synthetic",
               "first_at": "2026-08-13T09:10:00Z",
@@ -105,20 +105,20 @@
           "generated_at": "2026-08-13T10:00:00Z",
           "origin_coverage": {
             "complete": true,
-            "unknown_count": 10,
+            "unknown_count": 20,
             "reasons": []
           },
           "counts": {
-            "sessions": 18,
+            "sessions": 37,
             "projects": 1,
-            "known_duration_ms": 60000000,
+            "known_duration_ms": 82800000,
             "missing_duration_count": 0
           },
           "projects": [
             {
               "label": "project",
-              "sessions": 18,
-              "known_duration_ms": 60000000,
+              "sessions": 37,
+              "known_duration_ms": 82800000,
               "missing_duration_count": 0
             }
           ],
@@ -128,8 +128,8 @@
           },
           "recent": [
             {
-              "client": "claude",
-              "session_id": "claude-10",
+              "client": "antigravity",
+              "session_id": "antigravity-24",
               "project": "project",
               "model": "synthetic",
               "first_at": "2026-08-13T09:10:00Z",
@@ -185,20 +185,20 @@
           "generated_at": "2026-08-13T10:00:00Z",
           "origin_coverage": {
             "complete": true,
-            "unknown_count": 12,
+            "unknown_count": 23,
             "reasons": []
           },
           "counts": {
-            "sessions": 24,
+            "sessions": 45,
             "projects": 1,
-            "known_duration_ms": 67200000,
+            "known_duration_ms": 92400000,
             "missing_duration_count": 0
           },
           "projects": [
             {
               "label": "project",
-              "sessions": 24,
-              "known_duration_ms": 67200000,
+              "sessions": 45,
+              "known_duration_ms": 92400000,
               "missing_duration_count": 0
             }
           ],
@@ -208,8 +208,8 @@
           },
           "recent": [
             {
-              "client": "claude",
-              "session_id": "claude-10",
+              "client": "antigravity",
+              "session_id": "antigravity-24",
               "project": "project",
               "model": "synthetic",
               "first_at": "2026-08-13T09:10:00Z",
@@ -721,6 +721,246 @@
         },
         "warnings": [],
         "partial": false
+      },
+      {
+        "schema_version": 1,
+        "command": "desktop.session-scope",
+        "generated_at": "2026-08-13T10:00:00Z",
+        "data": {
+          "available": true,
+          "reason": null,
+          "default": {
+            "confirmed": true,
+            "value": "all",
+            "revision": 2,
+            "reason": null
+          },
+          "selection": {
+            "scope": "all",
+            "client": "antigravity",
+            "period": "today"
+          },
+          "publication_id": "fixture-session-scope-publication",
+          "generation_id": "fixture-session-scope-generation-all",
+          "generated_at": "2026-08-13T10:00:00Z",
+          "origin_coverage": {
+            "complete": true,
+            "unknown_count": 9,
+            "reasons": []
+          },
+          "counts": {
+            "sessions": 13,
+            "projects": 1,
+            "known_duration_ms": 15600000,
+            "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 13,
+              "known_duration_ms": 15600000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
+          },
+          "recent": [
+            {
+              "client": "antigravity",
+              "session_id": "antigravity-24",
+              "project": "project",
+              "model": "synthetic",
+              "first_at": "2026-08-13T09:10:00Z",
+              "last_at": "2026-08-13T09:30:00Z",
+              "origin": {
+                "automatic": "auxiliary",
+                "effective": "auxiliary",
+                "reason_code": "maintenance_origin",
+                "rule_version": "codex-otel-background-v1",
+                "override": null,
+                "revision": 0
+              }
+            }
+          ],
+          "work_signals": {
+            "activity": {
+              "available": false,
+              "items": []
+            },
+            "workflow": {
+              "available": false,
+              "items": []
+            },
+            "tooling": {
+              "available": false,
+              "items": []
+            }
+          }
+        },
+        "warnings": [],
+        "partial": false
+      },
+      {
+        "schema_version": 1,
+        "command": "desktop.session-scope",
+        "generated_at": "2026-08-13T10:00:00Z",
+        "data": {
+          "available": true,
+          "reason": null,
+          "default": {
+            "confirmed": true,
+            "value": "all",
+            "revision": 2,
+            "reason": null
+          },
+          "selection": {
+            "scope": "all",
+            "client": "antigravity",
+            "period": "7d"
+          },
+          "publication_id": "fixture-session-scope-publication",
+          "generation_id": "fixture-session-scope-generation-all",
+          "generated_at": "2026-08-13T10:00:00Z",
+          "origin_coverage": {
+            "complete": true,
+            "unknown_count": 10,
+            "reasons": []
+          },
+          "counts": {
+            "sessions": 19,
+            "projects": 1,
+            "known_duration_ms": 22800000,
+            "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 19,
+              "known_duration_ms": 22800000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
+          },
+          "recent": [
+            {
+              "client": "antigravity",
+              "session_id": "antigravity-24",
+              "project": "project",
+              "model": "synthetic",
+              "first_at": "2026-08-13T09:10:00Z",
+              "last_at": "2026-08-13T09:30:00Z",
+              "origin": {
+                "automatic": "auxiliary",
+                "effective": "auxiliary",
+                "reason_code": "maintenance_origin",
+                "rule_version": "codex-otel-background-v1",
+                "override": null,
+                "revision": 0
+              }
+            }
+          ],
+          "work_signals": {
+            "activity": {
+              "available": false,
+              "items": []
+            },
+            "workflow": {
+              "available": false,
+              "items": []
+            },
+            "tooling": {
+              "available": false,
+              "items": []
+            }
+          }
+        },
+        "warnings": [],
+        "partial": false
+      },
+      {
+        "schema_version": 1,
+        "command": "desktop.session-scope",
+        "generated_at": "2026-08-13T10:00:00Z",
+        "data": {
+          "available": true,
+          "reason": null,
+          "default": {
+            "confirmed": true,
+            "value": "all",
+            "revision": 2,
+            "reason": null
+          },
+          "selection": {
+            "scope": "all",
+            "client": "antigravity",
+            "period": "30d"
+          },
+          "publication_id": "fixture-session-scope-publication",
+          "generation_id": "fixture-session-scope-generation-all",
+          "generated_at": "2026-08-13T10:00:00Z",
+          "origin_coverage": {
+            "complete": true,
+            "unknown_count": 11,
+            "reasons": []
+          },
+          "counts": {
+            "sessions": 21,
+            "projects": 1,
+            "known_duration_ms": 25200000,
+            "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 21,
+              "known_duration_ms": 25200000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
+          },
+          "recent": [
+            {
+              "client": "antigravity",
+              "session_id": "antigravity-24",
+              "project": "project",
+              "model": "synthetic",
+              "first_at": "2026-08-13T09:10:00Z",
+              "last_at": "2026-08-13T09:30:00Z",
+              "origin": {
+                "automatic": "auxiliary",
+                "effective": "auxiliary",
+                "reason_code": "maintenance_origin",
+                "rule_version": "codex-otel-background-v1",
+                "override": null,
+                "revision": 0
+              }
+            }
+          ],
+          "work_signals": {
+            "activity": {
+              "available": false,
+              "items": []
+            },
+            "workflow": {
+              "available": false,
+              "items": []
+            },
+            "tooling": {
+              "available": false,
+              "items": []
+            }
+          }
+        },
+        "warnings": [],
+        "partial": false
       }
     ],
     "auxiliary": [
@@ -751,16 +991,16 @@
             "reasons": []
           },
           "counts": {
-            "sessions": 4,
+            "sessions": 8,
             "projects": 1,
-            "known_duration_ms": 37800000,
+            "known_duration_ms": 42600000,
             "missing_duration_count": 0
           },
           "projects": [
             {
               "label": "project",
-              "sessions": 4,
-              "known_duration_ms": 37800000,
+              "sessions": 8,
+              "known_duration_ms": 42600000,
               "missing_duration_count": 0
             }
           ],
@@ -770,8 +1010,8 @@
           },
           "recent": [
             {
-              "client": "claude",
-              "session_id": "claude-10",
+              "client": "antigravity",
+              "session_id": "antigravity-24",
               "project": "project",
               "model": "synthetic",
               "first_at": "2026-08-13T09:10:00Z",
@@ -831,16 +1071,16 @@
             "reasons": []
           },
           "counts": {
-            "sessions": 8,
+            "sessions": 17,
             "projects": 1,
-            "known_duration_ms": 48000000,
+            "known_duration_ms": 58800000,
             "missing_duration_count": 0
           },
           "projects": [
             {
               "label": "project",
-              "sessions": 8,
-              "known_duration_ms": 48000000,
+              "sessions": 17,
+              "known_duration_ms": 58800000,
               "missing_duration_count": 0
             }
           ],
@@ -850,8 +1090,8 @@
           },
           "recent": [
             {
-              "client": "claude",
-              "session_id": "claude-10",
+              "client": "antigravity",
+              "session_id": "antigravity-24",
               "project": "project",
               "model": "synthetic",
               "first_at": "2026-08-13T09:10:00Z",
@@ -911,16 +1151,16 @@
             "reasons": []
           },
           "counts": {
-            "sessions": 12,
+            "sessions": 22,
             "projects": 1,
-            "known_duration_ms": 52800000,
+            "known_duration_ms": 64800000,
             "missing_duration_count": 0
           },
           "projects": [
             {
               "label": "project",
-              "sessions": 12,
-              "known_duration_ms": 52800000,
+              "sessions": 22,
+              "known_duration_ms": 64800000,
               "missing_duration_count": 0
             }
           ],
@@ -930,8 +1170,8 @@
           },
           "recent": [
             {
-              "client": "claude",
-              "session_id": "claude-10",
+              "client": "antigravity",
+              "session_id": "antigravity-24",
               "project": "project",
               "model": "synthetic",
               "first_at": "2026-08-13T09:10:00Z",
@@ -1443,6 +1683,246 @@
         },
         "warnings": [],
         "partial": false
+      },
+      {
+        "schema_version": 1,
+        "command": "desktop.session-scope",
+        "generated_at": "2026-08-13T10:00:00Z",
+        "data": {
+          "available": true,
+          "reason": null,
+          "default": {
+            "confirmed": true,
+            "value": "auxiliary",
+            "revision": 1,
+            "reason": null
+          },
+          "selection": {
+            "scope": "auxiliary",
+            "client": "antigravity",
+            "period": "today"
+          },
+          "publication_id": "fixture-session-scope-publication",
+          "generation_id": "fixture-session-scope-generation-auxiliary",
+          "generated_at": "2026-08-13T10:00:00Z",
+          "origin_coverage": {
+            "complete": true,
+            "unknown_count": 0,
+            "reasons": []
+          },
+          "counts": {
+            "sessions": 4,
+            "projects": 1,
+            "known_duration_ms": 4800000,
+            "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 4,
+              "known_duration_ms": 4800000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
+          },
+          "recent": [
+            {
+              "client": "antigravity",
+              "session_id": "antigravity-24",
+              "project": "project",
+              "model": "synthetic",
+              "first_at": "2026-08-13T09:10:00Z",
+              "last_at": "2026-08-13T09:30:00Z",
+              "origin": {
+                "automatic": "auxiliary",
+                "effective": "auxiliary",
+                "reason_code": "maintenance_origin",
+                "rule_version": "codex-otel-background-v1",
+                "override": null,
+                "revision": 0
+              }
+            }
+          ],
+          "work_signals": {
+            "activity": {
+              "available": false,
+              "items": []
+            },
+            "workflow": {
+              "available": false,
+              "items": []
+            },
+            "tooling": {
+              "available": false,
+              "items": []
+            }
+          }
+        },
+        "warnings": [],
+        "partial": false
+      },
+      {
+        "schema_version": 1,
+        "command": "desktop.session-scope",
+        "generated_at": "2026-08-13T10:00:00Z",
+        "data": {
+          "available": true,
+          "reason": null,
+          "default": {
+            "confirmed": true,
+            "value": "auxiliary",
+            "revision": 1,
+            "reason": null
+          },
+          "selection": {
+            "scope": "auxiliary",
+            "client": "antigravity",
+            "period": "7d"
+          },
+          "publication_id": "fixture-session-scope-publication",
+          "generation_id": "fixture-session-scope-generation-auxiliary",
+          "generated_at": "2026-08-13T10:00:00Z",
+          "origin_coverage": {
+            "complete": true,
+            "unknown_count": 0,
+            "reasons": []
+          },
+          "counts": {
+            "sessions": 9,
+            "projects": 1,
+            "known_duration_ms": 10800000,
+            "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 9,
+              "known_duration_ms": 10800000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
+          },
+          "recent": [
+            {
+              "client": "antigravity",
+              "session_id": "antigravity-24",
+              "project": "project",
+              "model": "synthetic",
+              "first_at": "2026-08-13T09:10:00Z",
+              "last_at": "2026-08-13T09:30:00Z",
+              "origin": {
+                "automatic": "auxiliary",
+                "effective": "auxiliary",
+                "reason_code": "maintenance_origin",
+                "rule_version": "codex-otel-background-v1",
+                "override": null,
+                "revision": 0
+              }
+            }
+          ],
+          "work_signals": {
+            "activity": {
+              "available": false,
+              "items": []
+            },
+            "workflow": {
+              "available": false,
+              "items": []
+            },
+            "tooling": {
+              "available": false,
+              "items": []
+            }
+          }
+        },
+        "warnings": [],
+        "partial": false
+      },
+      {
+        "schema_version": 1,
+        "command": "desktop.session-scope",
+        "generated_at": "2026-08-13T10:00:00Z",
+        "data": {
+          "available": true,
+          "reason": null,
+          "default": {
+            "confirmed": true,
+            "value": "auxiliary",
+            "revision": 1,
+            "reason": null
+          },
+          "selection": {
+            "scope": "auxiliary",
+            "client": "antigravity",
+            "period": "30d"
+          },
+          "publication_id": "fixture-session-scope-publication",
+          "generation_id": "fixture-session-scope-generation-auxiliary",
+          "generated_at": "2026-08-13T10:00:00Z",
+          "origin_coverage": {
+            "complete": true,
+            "unknown_count": 0,
+            "reasons": []
+          },
+          "counts": {
+            "sessions": 10,
+            "projects": 1,
+            "known_duration_ms": 12000000,
+            "missing_duration_count": 0
+          },
+          "projects": [
+            {
+              "label": "project",
+              "sessions": 10,
+              "known_duration_ms": 12000000,
+              "missing_duration_count": 0
+            }
+          ],
+          "projects_more": {
+            "projects": 0,
+            "sessions": 0
+          },
+          "recent": [
+            {
+              "client": "antigravity",
+              "session_id": "antigravity-24",
+              "project": "project",
+              "model": "synthetic",
+              "first_at": "2026-08-13T09:10:00Z",
+              "last_at": "2026-08-13T09:30:00Z",
+              "origin": {
+                "automatic": "auxiliary",
+                "effective": "auxiliary",
+                "reason_code": "maintenance_origin",
+                "rule_version": "codex-otel-background-v1",
+                "override": null,
+                "revision": 0
+              }
+            }
+          ],
+          "work_signals": {
+            "activity": {
+              "available": false,
+              "items": []
+            },
+            "workflow": {
+              "available": false,
+              "items": []
+            },
+            "tooling": {
+              "available": false,
+              "items": []
+            }
+          }
+        },
+        "warnings": [],
+        "partial": false
       }
     ]
   },
@@ -1469,20 +1949,20 @@
       "generated_at": "2026-08-13T10:00:00Z",
       "origin_coverage": {
         "complete": true,
-        "unknown_count": 3,
+        "unknown_count": 12,
         "reasons": []
       },
       "counts": {
-        "sessions": 3,
+        "sessions": 12,
         "projects": 1,
-        "known_duration_ms": 3600000,
+        "known_duration_ms": 14400000,
         "missing_duration_count": 0
       },
       "projects": [
         {
           "label": "project",
-          "sessions": 3,
-          "known_duration_ms": 3600000,
+          "sessions": 12,
+          "known_duration_ms": 14400000,
           "missing_duration_count": 0
         }
       ],
@@ -1492,8 +1972,8 @@
       },
       "recent": [
         {
-          "client": "claude",
-          "session_id": "claude-17",
+          "client": "antigravity",
+          "session_id": "antigravity-34",
           "project": "project",
           "model": "synthetic",
           "first_at": "2026-08-13T09:10:00Z",
@@ -1529,16 +2009,28 @@
   "oracle": {
     "all": {
       "all/30d": {
-        "count": 24,
-        "unknown": 12
+        "count": 45,
+        "unknown": 23
       },
       "all/7d": {
-        "count": 18,
-        "unknown": 10
+        "count": 37,
+        "unknown": 20
       },
       "all/today": {
-        "count": 7,
-        "unknown": 3
+        "count": 20,
+        "unknown": 12
+      },
+      "antigravity/30d": {
+        "count": 21,
+        "unknown": 11
+      },
+      "antigravity/7d": {
+        "count": 19,
+        "unknown": 10
+      },
+      "antigravity/today": {
+        "count": 13,
+        "unknown": 9
       },
       "claude/30d": {
         "count": 14,
@@ -1567,14 +2059,26 @@
     },
     "auxiliary": {
       "all/30d": {
-        "count": 12,
+        "count": 22,
         "unknown": 0
       },
       "all/7d": {
-        "count": 8,
+        "count": 17,
         "unknown": 0
       },
       "all/today": {
+        "count": 8,
+        "unknown": 0
+      },
+      "antigravity/30d": {
+        "count": 10,
+        "unknown": 0
+      },
+      "antigravity/7d": {
+        "count": 9,
+        "unknown": 0
+      },
+      "antigravity/today": {
         "count": 4,
         "unknown": 0
       },

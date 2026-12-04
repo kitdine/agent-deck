@@ -27,9 +27,10 @@ const (
 type Client string
 
 const (
-	ClientCodex  Client = "codex"
-	ClientClaude Client = "claude"
-	ClientAll    Client = "all"
+	ClientCodex       Client = "codex"
+	ClientClaude      Client = "claude"
+	ClientAntigravity Client = "antigravity"
+	ClientAll         Client = "all"
 )
 
 type ConfigurationState string
@@ -70,6 +71,7 @@ const (
 type Environment struct {
 	Home             string
 	AgentDeckCommand string
+	Executable       string
 	// StateDir is where SetupStatusLine/RestoreStatusLine record the prior
 	// statusLine value (CLA-R1-F1): kept in AgentDeck's own state rather than
 	// in ~/.claude/settings.json, so the only key AgentDeck ever writes
@@ -1258,6 +1260,15 @@ func (m *Manager) RestoreStatusLine() (Result, error) {
 		result.Outcome, result.Configuration = OutcomeAbsent, ConfigurationAbsent
 		return result, nil
 	}
+	writeRestored := func(updated []byte) error {
+		return m.writeAtomicChecked(path, updated, snap.mode.Perm(), func() error {
+			current, err := m.readSnapshot(path)
+			if err != nil || current.mode != snap.mode || !bytes.Equal(current.original, snap.original) {
+				return errors.New("statusLine configuration changed during restoration")
+			}
+			return nil
+		})
+	}
 
 	if jsonEquivalent(currentRaw, m.desiredStatusLineEntry()) {
 		prior, priorFound, priorErr := m.readStatusLinePrior()
@@ -1275,7 +1286,7 @@ func (m *Manager) RestoreStatusLine() (Result, error) {
 			result.Outcome, result.Configuration, result.Error = OutcomeFailed, ConfigurationInvalid, err.Error()
 			return result, nil
 		}
-		if err := m.writeAtomic(path, updated, snap.mode.Perm()); err != nil {
+		if err := writeRestored(updated); err != nil {
 			result.Outcome, result.Configuration, result.Error = OutcomeFailed, ConfigurationInvalid, err.Error()
 			return result, nil
 		}
@@ -1313,10 +1324,11 @@ func (m *Manager) RestoreStatusLine() (Result, error) {
 			result.Outcome, result.Configuration, result.Error = OutcomeFailed, ConfigurationInvalid, err.Error()
 			return result, nil
 		}
-		if err := m.writeAtomic(path, updated, snap.mode.Perm()); err != nil {
+		if err := writeRestored(updated); err != nil {
 			result.Outcome, result.Configuration, result.Error = OutcomeFailed, ConfigurationInvalid, err.Error()
 			return result, nil
 		}
+		m.statusLineRestore = &statusLineRestoreReceipt{removed: append(json.RawMessage(nil), currentRaw...)}
 		result.Outcome = OutcomeRestoreIncomplete
 		result.Configuration = ConfigurationAbsent
 		result.Error = "statusLine no longer matched AgentDeck's registered command; removed it without restoring the recorded prior value, check " + path + " manually"
@@ -1329,9 +1341,8 @@ func (m *Manager) RestoreStatusLine() (Result, error) {
 	return result, nil
 }
 
-// ReinstallRestoredStatusLine compensates only this manager's last successful
-// exact-route removal. It preserves the prior record and refuses to overwrite
-// a statusLine subsequently written by the user or another installation.
+// ReinstallRestoredStatusLine reverses this manager's last native edit only
+// while the statusLine still matches the result of that edit.
 func (m *Manager) ReinstallRestoredStatusLine() (Result, error) {
 	path := m.path(ClientClaude)
 	result := Result{Client: ClientClaude, Path: path, Trust: TrustNotApplicable, Outcome: OutcomeSkipped}
@@ -1360,7 +1371,7 @@ func (m *Manager) ReinstallRestoredStatusLine() (Result, error) {
 		result.Outcome, result.Configuration = OutcomeUnchanged, ConfigurationConfigured
 		return result, nil
 	}
-	if found != receipt.found || (found && !jsonEquivalent(raw, receipt.restored)) {
+	if found != receipt.found || (found && !bytes.Equal(raw, receipt.restored)) {
 		result.Outcome, result.Configuration, result.Error = OutcomeFailed, ConfigurationModified, "statusLine changed after removal; left untouched"
 		return result, nil
 	}
@@ -1444,7 +1455,7 @@ func (m *Manager) PriorStatusLineCommand() (command string, ok bool) {
 		return "", false
 	}
 	command, ok = decodeStatusLineCommandEntry(prior.Value)
-	if !ok || managedStatusLineCommand(command) {
+	if !ok || anyManagedStatusLineCommand(command) {
 		return "", false
 	}
 	return command, true
@@ -1462,7 +1473,7 @@ func (m *Manager) readStatusLinePrior() (statusLinePriorRecord, bool, error) {
 	if err != nil {
 		return statusLinePriorRecord{}, false, err
 	}
-	contents, err := m.files.readFile(path)
+	contents, err := readPrivateStatusLineFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return statusLinePriorRecord{}, false, nil
 	}
@@ -1683,6 +1694,9 @@ func (m *Manager) path(client Client) string {
 	if client == ClientCodex {
 		return filepath.Join(m.environment.Home, ".codex", "hooks.json")
 	}
+	if client == ClientAntigravity {
+		return filepath.Join(m.environment.Home, ".gemini", "antigravity-cli", "settings.json")
+	}
 	return filepath.Join(m.environment.Home, ".claude", "settings.json")
 }
 
@@ -1742,6 +1756,11 @@ func (m *Manager) writeFileAtomic(path string, contents []byte, mode fs.FileMode
 	if err := m.files.chmod(directory, privateDirMode); err != nil {
 		return fmt.Errorf("secure hook configuration directory: %w", err)
 	}
+	return m.replaceFileAtomic(path, contents, mode, beforeReplace)
+}
+
+func (m *Manager) replaceFileAtomic(path string, contents []byte, mode fs.FileMode, beforeReplace func() error) error {
+	directory := filepath.Dir(path)
 	temporary, err := m.files.createTemp(directory, ".agentdeck-usage-hook-*")
 	if err != nil {
 		return fmt.Errorf("create hook configuration temporary file: %w", err)

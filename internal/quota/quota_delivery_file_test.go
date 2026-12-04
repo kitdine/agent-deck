@@ -403,6 +403,7 @@ func canonicalQuotaFixtureRoot(t *testing.T, path string) string {
 
 func TestQuotaDeliveryProcessDeathDuringSetup(t *testing.T) {
 	const fixture = "quota-file-crash-fixture"
+	const phaseTimeout = 8 * time.Second
 	open := func(t *testing.T, root string) (*Store, RefreshCycle) {
 		t.Helper()
 		core, e := corestore.Open(t.Context(), root)
@@ -457,7 +458,7 @@ func TestQuotaDeliveryProcessDeathDuringSetup(t *testing.T) {
 			if e := os.WriteFile(filepath.Join(root, "test-fixture"), []byte(fixture), 0600); e != nil {
 				t.Fatal(e)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), phaseTimeout)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestQuotaDeliveryProcessDeathDuringSetup$", "--", fixture, strconv.Itoa(idx+1))
 			cmd.Dir = root
@@ -530,7 +531,9 @@ func TestQuotaDeliveryProcessDeathDuringSetup(t *testing.T) {
 					}
 				}
 			}
-			if _, e = s.ReconcileQuotaDelivery(ctx, c); e != nil {
+			reconcileCtx, stopReconcile := context.WithTimeout(t.Context(), phaseTimeout)
+			defer stopReconcile()
+			if _, e = s.ReconcileQuotaDelivery(reconcileCtx, c); e != nil {
 				t.Fatal(e)
 			}
 			after, e := os.Lstat(filepath.Join(root, deliveryName))

@@ -20,6 +20,20 @@ const (
 
 type deliveryInode [16]byte
 
+type deliveryLayout struct {
+	lock, pending, attr, epoch string
+}
+
+func (g *QuotaDeliveryGuard) layout() deliveryLayout {
+	if g.client == ClientAntigravity {
+		return deliveryLayout{
+			lock: "quota-delivery-antigravity.lock", pending: ".quota-delivery-antigravity.lock.pending",
+			attr: "user.agentdeck.quota-delivery-antigravity-lock", epoch: "quota-delivery-antigravity.epoch",
+		}
+	}
+	return deliveryLayout{deliveryName, deliveryPending, deliveryAttr, quotaEpochName}
+}
+
 func deliveryID(st *unix.Stat_t) (id deliveryInode) {
 	binary.BigEndian.PutUint64(id[:8], uint64(st.Dev))
 	binary.BigEndian.PutUint64(id[8:], uint64(st.Ino))
@@ -27,7 +41,11 @@ func deliveryID(st *unix.Stat_t) (id deliveryInode) {
 }
 
 func deliveryBinding(dir int) (id deliveryInode, present bool, err error) {
-	n, err := unix.Fgetxattr(dir, deliveryAttr, id[:])
+	return (deliveryLayout{attr: deliveryAttr}).binding(dir)
+}
+
+func (names deliveryLayout) binding(dir int) (id deliveryInode, present bool, err error) {
+	n, err := unix.Fgetxattr(dir, names.attr, id[:])
 	// Darwin returns ENOATTR and Linux returns ENODATA. Other xattr errors
 	// (including unsupported filesystems and oversized values) fail closed.
 	var errno syscall.Errno
@@ -131,15 +149,16 @@ func (a deliverySetup) prepare() error {
 	if err := a.next(); err != nil {
 		return err
 	}
-	id, bound, err := deliveryBinding(a.dir)
+	names := a.guard.layout()
+	id, bound, err := names.binding(a.dir)
 	if err != nil {
 		return err
 	}
-	official, live, err := deliveryEntry(a.dir, deliveryName)
+	official, live, err := deliveryEntry(a.dir, names.lock)
 	if err != nil {
 		return err
 	}
-	stage, pending, err := deliveryEntry(a.dir, deliveryPending)
+	stage, pending, err := deliveryEntry(a.dir, names.pending)
 	if err != nil {
 		return err
 	}
@@ -153,7 +172,7 @@ func (a deliverySetup) prepare() error {
 		// A previous unlink may have completed just before its directory sync.
 		return a.sync(a.dir)
 	}
-	_, epoch, err := deliveryEntry(a.dir, quotaEpochName)
+	_, epoch, err := deliveryEntry(a.dir, names.epoch)
 	if err != nil || epoch || (bound && !pending) {
 		return ErrQuotaDeliveryUnavailable
 	}
@@ -171,7 +190,7 @@ func (a deliverySetup) prepare() error {
 	if err := a.next(); err != nil {
 		return err
 	}
-	fd, err := unix.Openat(a.dir, deliveryPending, flags, 0600)
+	fd, err := unix.Openat(a.dir, names.pending, flags, 0600)
 	if err != nil {
 		return ErrQuotaDeliveryUnavailable
 	}
@@ -185,7 +204,7 @@ func (a deliverySetup) prepare() error {
 		if pending && id != deliveryID(&stage) {
 			return ErrQuotaDeliveryUnavailable
 		}
-		if err := checkDeliveryFile(a.dir, fd, deliveryPending, id, 1); err != nil {
+		if err := checkDeliveryFile(a.dir, fd, names.pending, id, 1); err != nil {
 			return err
 		}
 		if err := a.sync(fd); err != nil {
@@ -197,19 +216,19 @@ func (a deliverySetup) prepare() error {
 		if err := a.next(); err != nil {
 			return err
 		}
-		if err := checkDeliveryFile(a.dir, fd, deliveryPending, id, 1); err != nil {
+		if err := checkDeliveryFile(a.dir, fd, names.pending, id, 1); err != nil {
 			return err
 		}
-		if err := requireDeliveryAbsent(a.dir, deliveryName); err != nil {
+		if err := requireDeliveryAbsent(a.dir, names.lock); err != nil {
 			return err
 		}
-		if err := requireDeliveryAbsent(a.dir, quotaEpochName); err != nil {
+		if err := requireDeliveryAbsent(a.dir, names.epoch); err != nil {
 			return err
 		}
 		if err := a.budget(); err != nil {
 			return err
 		}
-		if unix.Fsetxattr(a.dir, deliveryAttr, id[:], unix.XATTR_CREATE) != nil {
+		if unix.Fsetxattr(a.dir, names.attr, id[:], unix.XATTR_CREATE) != nil {
 			return ErrQuotaDeliveryUnavailable
 		}
 	}
@@ -217,14 +236,14 @@ func (a deliverySetup) prepare() error {
 		if err := a.next(); err != nil {
 			return err
 		}
-		got, ok, err := deliveryBinding(a.dir)
+		got, ok, err := names.binding(a.dir)
 		if err != nil || !ok || got != id {
 			return ErrQuotaDeliveryUnavailable
 		}
-		if err := requireDeliveryAbsent(a.dir, quotaEpochName); err != nil {
+		if err := requireDeliveryAbsent(a.dir, names.epoch); err != nil {
 			return err
 		}
-		return checkDeliveryFile(a.dir, fd, deliveryPending, id, n)
+		return checkDeliveryFile(a.dir, fd, names.pending, id, n)
 	}
 	if err := verify(links); err != nil {
 		return err
@@ -240,14 +259,14 @@ func (a deliverySetup) prepare() error {
 		if err := a.budget(); err != nil {
 			return err
 		}
-		if unix.Linkat(a.dir, deliveryPending, a.dir, deliveryName, 0) != nil {
+		if unix.Linkat(a.dir, names.pending, a.dir, names.lock, 0) != nil {
 			return ErrQuotaDeliveryUnavailable
 		}
 	}
 	if err := verify(2); err != nil {
 		return err
 	}
-	if err := checkDeliveryFile(a.dir, fd, deliveryName, id, 2); err != nil {
+	if err := checkDeliveryFile(a.dir, fd, names.lock, id, 2); err != nil {
 		return err
 	}
 	// Make the second name durable before dropping the first.
@@ -257,13 +276,13 @@ func (a deliverySetup) prepare() error {
 	if err := verify(2); err != nil {
 		return err
 	}
-	if err := checkDeliveryFile(a.dir, fd, deliveryName, id, 2); err != nil {
+	if err := checkDeliveryFile(a.dir, fd, names.lock, id, 2); err != nil {
 		return err
 	}
 	if err := a.budget(); err != nil {
 		return err
 	}
-	if unix.Unlinkat(a.dir, deliveryPending, 0) != nil {
+	if unix.Unlinkat(a.dir, names.pending, 0) != nil {
 		return ErrQuotaDeliveryUnavailable
 	}
 	return a.sync(a.dir)
@@ -280,12 +299,13 @@ func (g *QuotaDeliveryGuard) verify(lock heldDeliveryGuard) error {
 	if err != nil || id != lock.rootID {
 		return ErrQuotaDeliveryUnavailable
 	}
-	bound, ok, err := deliveryBinding(lock.dir)
+	names := g.layout()
+	bound, ok, err := names.binding(lock.dir)
 	if err != nil || !ok || bound != lock.inode {
 		return ErrQuotaDeliveryUnavailable
 	}
-	if err := requireDeliveryAbsent(lock.dir, deliveryPending); err != nil {
+	if err := requireDeliveryAbsent(lock.dir, names.pending); err != nil {
 		return err
 	}
-	return checkDeliveryFile(lock.dir, lock.file, deliveryName, bound, 1)
+	return checkDeliveryFile(lock.dir, lock.file, names.lock, bound, 1)
 }
