@@ -12,7 +12,7 @@ see `docs/archive/topics/v0-6-0-contract/tasks.md`. Selection is not an implemen
 decomposition, and it does not authorize a merge.
 
 Promoted from the operator's **2026-09-05 v0.6.0 planning decision**
-(`docs/roadmap.md#v060--trusted-usage-and-subscription-visibility`), not from a
+(`docs/archive/roadmap.md#v060--trusted-usage-and-subscription-visibility`), not from a
 measured defect. The capability does not exist today, so this document records
 a goal, the current limitation, and the source feasibility that was actually
 verified — never a runtime measurement of behavior that has never run.
@@ -221,7 +221,7 @@ consequence; it does not get to narrow this decision further.
   `planType` for Claude, reset allowance for Claude, and a *total* or *used*
   reset count for either are not available. They render as unavailable naming
   why. They are never `0`, never blank, and never silently dropped from the
-  surface — `docs/roadmap.md#v060--trusted-usage-and-subscription-visibility` and
+  surface — `docs/archive/roadmap.md#v060--trusted-usage-and-subscription-visibility` and
   `docs/archive/topics/v0-6-0-contract/tasks.md#assembly-list`.
 
 - **Freshness is always visible, and stale is never shown as current.** Every

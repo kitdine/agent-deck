@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-09-02
+retired: 2026-12-06
 ---
 
 # 验收：双公证 Cask 的离线首次启动

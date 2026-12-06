@@ -43,7 +43,7 @@ performance remains failed with explicit delivery risk acceptance;
 and does not block this closeout. WidgetTimeline, collision causality and actual
 recovery are unverified.
 At retirement, Footer P3 remained open; its later bounded administrative
-disposition is retained in the [P3 carrier](../fixes/footer-routes-narrow-truncation.md).
+disposition is retained in the [P3 carrier](fixes/footer-routes-narrow-truncation.md).
 Aggregate v0.6.5/release work remains open.
 
 ## 2026-10-02 retirement: approved AD shared-stroke icon
@@ -63,7 +63,7 @@ known defect assigned to the next iteration. Failed technical observations and
 native/performance exceptions are retained, not relabelled PASS.
 
 Current release state is in [Project Status](../status.md#release); the
-operator selected one concentrated [v0.6.5 defects iteration](../roadmap.md#v065--concentrated-defect-repair).
+operator selected one concentrated [v0.6.5 defects iteration](roadmap.md#v065--concentrated-defect-repair).
 The archived worktree bindings, pending instructions and older handoffs are
 provenance rather than a new dispatch source.
 

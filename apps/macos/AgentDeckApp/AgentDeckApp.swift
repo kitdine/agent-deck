@@ -37,7 +37,7 @@ func debugAutomaticRefreshEnabled(environment: [String: String]) -> Bool {
 /// resolved once as a pure function so a hosted
 /// test's fail-closed behavior is directly testable without constructing the
 /// real delegate. `.real` is reachable only when `XCTestConfigurationFilePath`
-/// is absent (docs/fixes/xctest-state-isolation.md); a hosted run that never
+/// is absent (docs/archive/fixes/xctest-state-isolation.md); a hosted run that never
 /// resolves an isolated home must not silently fall through to it merely
 /// because automatic refresh is separately disabled.
 enum DebugHomeResolution: Equatable {
@@ -123,7 +123,7 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		// AgentDeckAppTests is a hosted XCTest target: starting the test bundle
 		// starts this application delegate, including its initial helper refresh.
 		// resolveDebugHome is the single fail-closed decision for every
-		// real-HOME-touching object built below (docs/fixes/xctest-state-isolation.md
+		// real-HOME-touching object built below (docs/archive/fixes/xctest-state-isolation.md
 		// covers automatic refresh; QuotaSettingsController.load(), reachable
 		// from Settings' onAppear independent of automatic refresh, needed the
 		// same guard). A hosted test that never resolves an isolated home --

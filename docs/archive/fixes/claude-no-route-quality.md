@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-09-03
+retired: 2026-12-06
 ---
 
 # 缺陷：Claude 归因判据被整条移除，66.4% 的可判定事件被标为推断
@@ -1637,7 +1638,7 @@ route，另行 triage」的 triage 已完成。**该 triage 不产生新任务**
 ### 归属错了：根因已有承载 topic，不是待 triage 的孤儿
 
 Codex 侧那个窗口的根因是 **schema 超前**，即
-[`schema-version-signal`](../topics/schema-version-signal/requirements.md) 这个 Lane B
+[`schema-version-signal`](../../topics/schema-version-signal/requirements.md) 这个 Lane B
 topic 已经承载的同一个条件：开发构建把 `~/.agentdeck` 迁到 schema `21`（迁移 19/20/21
 分别落于 `8703fed` 08-26、`cf539a2` 08-27、`276986e` 08-29），而 Hook 调用的
 `/usr/local/bin/agentdeck` 当时是 v0.4.1、`CurrentSchemaVersion` 为 `18`。该 topic 的

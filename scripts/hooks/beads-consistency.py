@@ -88,9 +88,10 @@ FINDING_CLOSED = re.compile(
 FINDING_SUFFIX_GROUP = re.compile(r"\b(?:all|both|are|were)\b|均|都|全部", re.I)
 FINDING_CLAUSE_BREAK = re.compile(r"[.;。；](?:[*_`]+)?\s+")
 FINDING_REFERENCE_CLAUSE = re.compile(r"^(?:see\b|参见)", re.I)
-# New findings use Beads. Retain named Backlog carriers for historical records;
-# their migration follows documentation-workflow.md, not this syntax check.
-FINDING_CARRIER = re.compile(r"\bad-[a-z0-9][a-z0-9-]*\b|roadmap\.md Backlog:")
+# A carried finding names a Beads issue. The roadmap was retired on 2026-12-06,
+# so a `roadmap.md Backlog:` disposition is provenance, not a carrier; see
+# documentation-workflow.md, "Issue intake and planning ownership".
+FINDING_CARRIER = re.compile(r"\bad-[a-z0-9][a-z0-9-]*\b")
 
 AUTHORIZATION_WAIT = re.compile(
     r"(?m)^WORKFLOW_AUTHORIZATION_WAIT:\s*"

@@ -1,6 +1,6 @@
 ---
 status: active
-updated: 2026-11-07
+updated: 2026-12-06
 ---
 
 # Documentation Workflow
@@ -12,7 +12,7 @@ receipts, and next instructions. This document supplies project-specific
 prerequisites and artifacts without defining a second phase protocol.
 
 Use [Project Status](status.md) for integrated project and release state,
-[Roadmap](roadmap.md) for cross-version direction and planning decisions, and
+Beads for issue intake, deferred work and version-planning direction, and
 [Documentation](README.md) for stable navigation.
 [Review Records](../.agent-instructions/review-records.md)
 owns record locations and metadata; [Evidence](../.agent-instructions/evidence.md)
@@ -35,7 +35,7 @@ status are distinct.
   when useful. A distinct goal or acceptance boundary becomes a separate topic.
 - Record actionable candidates and deferred follow-ups in Beads. Topic documents
   may retain design context and link the issue; they need no duplicate backlog.
-  Follow [Issue intake and roadmap ownership](#issue-intake-and-roadmap-ownership).
+  Follow [Issue intake and planning ownership](#issue-intake-and-planning-ownership).
 
 Use frontmatter appropriate to the document; do not invent historical dates:
 
@@ -59,35 +59,47 @@ version: N            # versioned specifications only
 | `docs/archive/` | Historical topics and supporting records | Preserve history; consult it for provenance, not as the default current authority. |
 | `docs/README.md` | Stable navigation | Update for documentation topology or authority changes. |
 | `docs/status.md` | Integrated project and release state | Update at the authorized integration/version-assembly boundary; do not mirror unmerged topic task progress. |
-| `docs/roadmap.md` | Cross-version direction, significant tradeoffs, and withdrawal decisions | Update material planning decisions under the ownership rules below. |
 
-### Issue intake and roadmap ownership
+<a id="issue-intake-and-roadmap-ownership"></a>
 
-Beads is the live queue for issues, actionable candidates, and deferred work.
-The roadmap records cross-version direction and significant planning tradeoffs,
-including why a direction was selected or withdrawn. Approved requirements and
-execution state belong to the owning topic; active release membership belongs
-to the version-contract topic and is projected in `docs/status.md`.
+### Issue intake and planning ownership
+
+Beads is the live queue for issues, actionable candidates, deferred work and
+version-planning direction. Every piece of unfinished work, including a carried
+review finding, needs a Beads carrier; no repository document is a backlog or
+finding carrier. Approved requirements and execution state belong to the owning
+topic; active release membership belongs to the version-contract topic and is
+projected in `docs/status.md`. The choice of what a version takes on, and why,
+is recorded on that version's Beads planning issue. Withdrawn directions and
+standing product principles live in the CLI design's
+[Withdrawn directions and standing principles](specs/cli-design.md#withdrawn-directions-and-standing-principles).
+
+The former `docs/roadmap.md` was retired on 2026-12-06 to
+[`docs/archive/roadmap.md`](archive/roadmap.md). It is provenance only: neither
+a current authority nor a carrier, and it receives no further planning updates.
 
 - Recording, deferring, reprioritizing, resuming, or closing an issue does not
-  trigger a roadmap update. Topic phase changes and review findings do not
-  trigger one either. Keep each subject's required records in its own authority.
-- Update the roadmap only when an authorized planning decision changes its
-  direction or rationale. An issue can inform that decision without becoming a
-  second checklist entry. A roadmap update neither starts implementation nor
-  assigns active release membership.
-- Deliver a material roadmap change with the related authorized planning or
-  integration change. Do not create a separate commit or PR merely to mirror
-  issue intake or state. An explicitly requested substantive planning change
-  can have its own delivery scope. Branch preparation and Git delivery retain
-  their separate authorization boundaries; do not edit another checkout to
-  synchronize an issue or topic transition.
-- Retain existing Backlog entries and historical review carriers as provenance,
-  not as a required live mirror. Reconcile an entry during related authorized
-  planning work: check for an existing Beads issue before creating one, retain
-  decisions and origin references, and transfer outstanding work before removing
-  its only carrier. This rule does not require a bulk migration or rewriting
-  completed review history.
+  by itself require a change to a project-wide planning document. Topic phase
+  changes and review findings do not require one either. Record topic phase
+  changes in the topic's applicable task matrix and review findings in its
+  review records.
+- Change the withdrawn directions or standing principles only when an authorized
+  planning decision withdraws, supersedes, or reopens a direction, and record the
+  decision and its reason there. An issue can inform that decision without
+  becoming a second checklist entry. Such a change neither starts implementation
+  nor assigns active release membership.
+- Deliver that change with the related authorized planning or integration
+  change. Do not create a separate commit or PR merely to mirror issue intake or
+  state. An explicitly requested substantive planning change can have its own
+  delivery scope. Branch preparation and Git delivery retain their separate
+  authorization boundaries; do not edit another checkout to synchronize an issue
+  or topic transition.
+- Archived roadmap Backlog entries and historical `roadmap.md Backlog: <item>`
+  review dispositions are provenance, not carriers. Before relying on one,
+  confirm that the work has a Beads issue; when related work resumes, check for
+  an existing issue before creating one and transfer the outstanding work with
+  its decisions and origin references. This rule does not require a bulk
+  migration or rewriting completed review history.
 
 ### Status ownership across worktrees
 
@@ -119,8 +131,8 @@ can supersede their pending delivery advice without rewriting the old rounds.
 ### Topic structure
 
 A feature topic owns one coherent behavior change. Active version membership is
-owned by the version-contract topic and projected in `docs/status.md`; cross-version
-direction belongs in `docs/roadmap.md`, and issue intake belongs in Beads.
+owned by the version-contract topic and projected in `docs/status.md`; version
+direction and issue intake belong in Beads.
 See [Branching](../.agent-instructions/branching.md). Changing a proposed release
 assignment does not rename the feature topic or invalidate its review by itself.
 
@@ -270,8 +282,8 @@ retains its Go verification responsibilities.
 
 #### Creating a topic
 
-Record the topic's origin in `requirements.md`: a narrowed roadmap theme, a Beads
-issue or retained planning candidate, another review's finding, a measured defect
+Record the topic's origin in `requirements.md`: a Beads issue or planning
+candidate, a version-planning decision, another review's finding, a measured defect
 requiring a new contract, or a direct user request. A repair that restores an
 existing contract is Lane A and follows Fix records instead of creating a topic.
 
@@ -471,8 +483,8 @@ or that the snapshot is the current workflow contract.
   routing, not every detailed workflow rule.
 - `docs/README.md` contains stable navigation and authority pointers.
 - `docs/status.md` contains integrated project/release state and residual risk;
-  `docs/roadmap.md` contains cross-version direction and planning decisions;
-  Beads carries live issue intake and deferred work.
+  Beads carries live issue intake, deferred work and version-planning direction.
+  The archived roadmap is provenance only.
 - Detailed rules have one routed owner. Topic status stays in `tasks.md` and
   full review history stays in its review record.
 

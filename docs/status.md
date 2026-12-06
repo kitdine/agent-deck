@@ -11,7 +11,8 @@ execution status. Topic-internal document/task cells, rounds, findings, and
 evidence remain in each topic's `tasks.md` and `reviews/`. Active version
 membership is decided by the applicable `vX-Y-Z-contract` topic; the Version
 column below is its current execution-status projection. Later version direction
-is recorded in `roadmap.md`.
+is recorded on the Beads version-planning issues; the retired roadmap is
+provenance only.
 ## Current State
 
 `v0.8.0` ended on 2026-12-01 at `v0.8.0-rc.2` by operator decision: no stable
@@ -270,7 +271,7 @@ The entries below are the earlier release records as written at the time; their
   **That launch alone does not attribute the result to the ticket** — this
   machine had already assessed the signature online during the install, so a
   cache-free differential would need a machine that has never seen it. The
-  acceptance record is `docs/fixes/staple-offline-first-launch.md` on
+  acceptance record is `docs/archive/fixes/staple-offline-first-launch.md` on
   `ad-verify-staple-offline-first-launch`. The notarization acceptance remains
   measured, and its record reached `PASS` at Round 5 with all six required
   completion criteria recorded `pass`; that round's partial independence is
@@ -291,7 +292,7 @@ The entries below are the earlier release records as written at the time; their
   1.16% (22 of 803). Those 22 are the first `claude|startup` route this store
   has ever held, written at 2026-09-03T03:26:37Z by an `rc.5` interactive
   Claude Code session. Its task-owned acceptance is now recorded in
-  [`claude-startup-route-live.md`](fixes/claude-startup-route-live.md): every
+  [`claude-startup-route-live.md`](archive/fixes/claude-startup-route-live.md): every
   invocation present in its timestamped acceptance snapshot reads determinable,
   and the desktop 7d determinable bucket matches that snapshot's session events,
   tokens, and cost. The sample remains one qualifying startup; the record
@@ -387,7 +388,7 @@ one complete per-document proposal and approval.
 
 Historical integrated version scope: **v0.6.0**, re-selected on 2026-09-05 and narrowed on
 2026-09-26. Its five areas and their boundaries are recorded in
-[the roadmap](roadmap.md#v060--trusted-usage-and-subscription-visibility), with
+[the roadmap](archive/roadmap.md#v060--trusted-usage-and-subscription-visibility), with
 Beads coordination under `ad-v060-iteration`: schema/Hook visibility, desktop
 refresh, snapshot performance, health recovery, and
 Codex/Claude subscription accounts, quota, reset information and reminders.
@@ -417,8 +418,10 @@ The nineteen-member intake is historical: eighteen repairs and one bounded
 administrative disposition have been delivered/accounted for in main. The
 [contract ledger](archive/topics/v0-6-5-contract/tasks.md#current-member-dispositions)
 owns their actual assembly/evidence state; three unimplemented feature candidates
-and retained version-planning records remain separate. The [roadmap](roadmap.md#v065--concentrated-defect-repair)
-owns membership/priorities. Aggregate review, final contract and release readiness
+and retained version-planning records remain separate. The delivered membership is kept by that
+version's contract ledger; Beads carries the planning records and priorities, and
+the archived [roadmap](archive/roadmap.md#v065--concentrated-defect-repair) is the
+historical source of that intake. Aggregate review, final contract and release readiness
 remain separate; no historical technical failure is converted into acceptance PASS.
 
 The current [v0.7.0 contract](topics/v0-7-0-contract/tasks.md), tracked by

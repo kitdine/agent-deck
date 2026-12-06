@@ -591,7 +591,6 @@ scripts/         Release privacy checks
 docs/specs/      Approved behavior and architecture contracts
 docs/topics/     Requirements, design, tasks, and reviews per topic
 docs/status.md   Current release and cross-topic execution status
-docs/roadmap.md  Later roadmap, backlog, and withdrawn candidates
 vendor/          Committed Go dependencies
 ```
 
@@ -599,7 +598,6 @@ vendor/          Committed Go dependencies
 
 - [Documentation index](docs/README.md)
 - [Execution status](docs/status.md)
-- [Roadmap and backlog](docs/roadmap.md)
 - [Documentation workflow](docs/documentation-workflow.md)
 - [CLI design and contracts](docs/specs/cli-design.md)
 - [CLI command manual](docs/specs/cli-manual.md)

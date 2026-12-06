@@ -10,8 +10,8 @@ execution, review presentation, and completion receipts.
 
 A feature topic owns one coherent behavior change and has no version segment in
 its name. A version-contract topic owns active membership; [Project Status](../docs/status.md)
-projects it, while [Roadmap](../docs/roadmap.md) owns cross-version direction and
-planning decisions. [Beads](beads.md) owns live issue intake and deferral.
+projects it. [Beads](beads.md) owns live issue intake, deferral, and
+version-planning direction.
 Changing intended membership does not by itself change feature content, branch
 identity, or evidence validity.
 
@@ -95,7 +95,7 @@ task claim or product work and return `进入工作：<topic>` as the prerequisi
 After entry, topic design documents, task matrices, implementation, and topic
 review records belong to the topic branch. Existing topic history committed on
 `main` is inherited without rewriting it. `main` holds the integrated baseline
-for project governance, stable indexes, roadmap, and project status. Authorized
+for project governance, stable indexes, and project status. Authorized
 governance changes are prepared in the selected worktree and delivered through
 the applicable PR/integration boundary; canonical ownership is not an instruction
 to edit or commit another checkout during a topic task.
@@ -215,7 +215,7 @@ docs/topics/vX-Y-Z-contract/tasks.md
 Select whole coherent feature topics. If a feature must ship in independent
 slices, resolve that decomposition before assembly rather than silently merging
 half of a reviewed topic. Update active membership in the contract topic and its
-status projection; do not maintain another membership list in the roadmap.
+status projection; do not maintain another membership list in another document.
 
 ### Excluding and deferring topics
 
@@ -417,7 +417,7 @@ records, while recording the actual branch and content identity for each claim:
 | Document | Location responsibility |
 | --- | --- |
 | `AGENTS.md`, `.agent-instructions/*` | `main` holds the integrated baseline; prepare explicitly authorized rule changes in the selected worktree for PR/integration |
-| Stable index, project status, roadmap | Integrated project view on `main`; update under their own topology, integration, or planning scope, not for each feature task |
+| Stable index, project status | Integrated project view on `main`; update under their own topology, integration, or planning scope, not for each feature task |
 | Topic requirements, UX, architecture, decomposition | Belong to the topic branch after topic entry; existing history on `main` is inherited without rewriting it |
 | Task/integration review of branch code | Stored with or explicitly bound to that code's reviewed state |
 | Document review | Bound to the reviewed document and any dependent specimen, not to an unrelated branch's latest round |

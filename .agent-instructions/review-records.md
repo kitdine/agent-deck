@@ -77,11 +77,12 @@ finding in that record must be in one of these states:
 | Closed by explicit user decision | Name the finding ID, mark it `CLOSED`, and record the user's decision and its source. Preserve the finding history; do not infer approval or re-raise a declined finding. |
 | Carried elsewhere | `-> open`, **followed on the same finding by a carrier**: a Beads issue ID |
 
-Use Beads for new or newly transferred findings. Historical
-`roadmap.md Backlog: <item>` carriers remain valid provenance; do not rewrite
-completed reviews or create a roadmap entry merely to satisfy this rule.
-When related work resumes, resolve the existing issue or transfer still-open
-work under [Issue intake and roadmap ownership](../docs/documentation-workflow.md#issue-intake-and-roadmap-ownership).
+A carried finding names a Beads issue. The roadmap was retired on 2026-12-06
+and is no longer a carrier: historical `roadmap.md Backlog: <item>` dispositions
+in completed records remain provenance and are not rewritten, but they do not
+account for a finding in a new PASS. When related work resumes, resolve the
+existing Beads issue or transfer still-open work under
+[Issue intake and planning ownership](../docs/documentation-workflow.md#issue-intake-and-planning-ownership).
 
 A bare `-> open`, `follow-up`, `后续处理`, or `待定` is **not** a destination.
 A review record retires with its topic; once it is under `docs/archive/`, nobody

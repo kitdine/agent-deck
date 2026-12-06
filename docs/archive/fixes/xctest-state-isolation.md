@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-09-13
+retired: 2026-12-06
 ---
 
 # 缺陷：原生 XCTest 使用真实 state root 导致安装版不可用

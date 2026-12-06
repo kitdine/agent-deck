@@ -1,12 +1,37 @@
 ---
-status: active
+status: historical
 created: 2026-08-25
 updated: 2026-12-01
+retired: 2026-12-06
 ---
 
 <a id="agentdeck-roadmap-and-backlog"></a>
 
 # AgentDeck Roadmap
+
+> **Retired on 2026-12-06. Historical provenance only.** From this date Beads
+> carries all backlog, deferred work and version-planning direction; nothing in
+> this file is a current authority, carrier or plan, and statements below about
+> ownership, status or scope describe their recorded snapshots. Withdrawn
+> directions and the standing principles that still hold moved to the CLI
+> design's [Withdrawn directions and standing principles](../specs/cli-design.md#withdrawn-directions-and-standing-principles).
+> The assumption that client breadth stays at Codex and Claude was not carried
+> forward, because in-tree Antigravity support (CLI design version 43)
+> superseded it. The body below is preserved; only relative link paths changed
+> when the file moved from `docs/roadmap.md`.
+>
+> Unfinished items that had no Beads carrier at retirement were dispositioned
+> by the user on 2026-12-06:
+>
+> | Item in this file | Beads carrier |
+> | --- | --- |
+> | Automatic updating (the v0.6.0 "no automatic updater" sentence and the v0.7.0 "outside the proposed scope" sentence), together with the Withdrawn "Desktop update check" | `ad-auto-update`; the 2026-08-18 withdrawal is superseded |
+> | `auto-code-review` calculation (v0.8.0 pricing direction, 2026-10-08 intake item 3, Backlog) | `ad-codex-auto-review-pricing`, v0.10.0 |
+> | A/B-rollout models in pricing and presentation (2026-10-08 intake item 4) | Merged into `ad-codex-auto-review-pricing` |
+> | Price source and version freshness (2026-10-08 design considerations) | `ad-price-catalog-staleness-hint` |
+>
+> The remaining unfinished items already had Beads carriers. Consult Beads,
+> not this file, for their state.
 
 This file is the authority for cross-version direction, significant planning
 tradeoffs, and withdrawal decisions. Beads owns live issue intake and deferred
@@ -14,7 +39,7 @@ work; recording or changing an issue does not require a roadmap update. Active
 version membership is owned by the applicable `vX-Y-Z-contract` topic and
 projected in `status.md`. Moving an item
 between these sections is a planning decision, not implementation authorization.
-Follow [Issue intake and roadmap ownership](documentation-workflow.md#issue-intake-and-roadmap-ownership)
+Follow [Issue intake and roadmap ownership](../documentation-workflow.md#issue-intake-and-roadmap-ownership)
 for update and delivery triggers. Existing release inventories and Backlog entries
 retain their recorded planning context, not current dispatch or approval state.
 
@@ -24,7 +49,7 @@ Stable `v0.6.0` was published on 2026-09-30 from `a5e969d7`. The five feature
 areas below are delivered membership, retained for provenance. Release
 was closed by the operator with `ad-bug-cask-widget-registration-missing`
 transferred to the next release;
-current evidence and channel status belong to [Project Status](status.md#release).
+current evidence and channel status belong to [Project Status](../status.md#release).
 
 Re-planned by the operator on 2026-09-05 after stable v0.5.0. This decision
 reuses the version number with a new scope; the old cancelled cost-truthfulness
@@ -98,7 +123,7 @@ usage and rounded readings can limit attribution or prevent an estimate.
 ### Historical planning assumptions
 
 The following assumptions informed the retired release bundles. Current
-product behavior is defined in the [CLI design](specs/cli-design.md).
+product behavior is defined in the [CLI design](../specs/cli-design.md).
 
 - Client breadth stays at Codex and Claude. An explicit versioned client adapter
   contract is extracted so a later out-of-process plugin model can add clients
@@ -128,7 +153,7 @@ started by this planning/coordination change.
 The selected scope is delivered through the archived version contract. On
 2026-10-08 the operator accepted RC2 and selected its exact source for stable
 `v0.6.5` promotion. Current publication and distribution evidence belongs to
-[Project Status](status.md#release). The inventory below preserves intake and
+[Project Status](../status.md#release). The inventory below preserves intake and
 delivery provenance; deferred performance and feature candidates remain later
 work.
 
@@ -142,7 +167,7 @@ repair. Version-number semantics remain in the stable CLI design contract.
 
 The operator's 2026-10-07 B decision retains v0.6.5 and permits only PR24's
 already-delivered `session_sources.parser_context` column and additive migration
-as a narrow schema exception. The [primary version contract](specs/cli-design.md#version-number-semantics)
+as a narrow schema exception. The [primary version contract](../specs/cli-design.md#version-number-semantics)
 owns its exact scope and mandatory compatibility checks. This does not select
 another schema change, feature, product repair or release operation.
 
@@ -186,7 +211,7 @@ those schedules.
 
 At the 2026-09-30 intake all nineteen retained Bugs were labelled `v0.6.5`,
 open and unclaimed; that historical state is not the current repair queue. The
-2026-10-06 [contract ledger](archive/topics/v0-6-5-contract/tasks.md#current-member-dispositions)
+2026-10-06 [contract ledger](topics/v0-6-5-contract/tasks.md#current-member-dispositions)
 records eighteen delivered repairs and one bounded administrative not-a-defect,
 with all nineteen Beads carriers closed. Aggregate Task2/3 evidence and release
 readiness remain separate. Reproduce a new current signal before reopening or
@@ -272,13 +297,13 @@ second independently maintained task matrix for every Beads issue.
 
 The selected mode is one reusable serial Fix workspace, one issue branch and
 one PR per repair. Execution rules have one owner:
-[Serial Lane A Fix workspace entry](../.agent-instructions/branching.md#serial-lane-a-fix-workspace-entry).
+[Serial Lane A Fix workspace entry](../../.agent-instructions/branching.md#serial-lane-a-fix-workspace-entry).
 They define entry/reentry, verified current-main bases by default (supported-release
 bases only for explicitly selected maintenance), issue bindings, safe switch boundaries,
 owner conflicts, CodeGraph preparation and late-review return. The independent
 reviewer needs cold context and frozen content, not a permanent extra worktree.
 
-[The v0.6.5 contract](archive/topics/v0-6-5-contract/tasks.md) owns adoption readiness and
+[The v0.6.5 contract](topics/v0-6-5-contract/tasks.md) owns adoption readiness and
 version execution; this roadmap does not approve that task's implementation or
 mirror its progress. Use the rules only after their required review and delivery.
 Parallel issue work remains a separately authorized choice.
@@ -427,7 +452,7 @@ credits are now explicitly included in that redesign; Context Efficiency remains
 undecided. The attribution defect is
 no longer a Backlog candidate:
 it was delivered by the archived
-[`usage-attribution-precision`](archive/topics/usage-attribution-precision/tasks.md)
+[`usage-attribution-precision`](topics/usage-attribution-precision/tasks.md)
 topic. That topic corrects the current contract that reserves `exact` for
 `agentdeck run` while hardcoding otherwise determinable Hook routes as
 `estimated`; a determinable event classified as `inferred` is not publishable.

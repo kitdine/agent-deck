@@ -107,7 +107,7 @@ sessions of 306, 277, 228 and 153 events. The span closes at the first session
 after `rc.4` — which supports 21 — was installed on `2026-09-01T19:58`. Those
 routes cannot be reconstructed: a route is an observation, and synthesising one
 from a timeline is manufacturing evidence, a boundary
-[`claude-no-route-quality`](../../fixes/claude-no-route-quality.md) already
+[`claude-no-route-quality`](../../archive/fixes/claude-no-route-quality.md) already
 established. The loss is permanent for that span.
 
 This row does not by itself decide the fix. It states a condition the signal
@@ -232,7 +232,7 @@ what has to be added is declared in Contract changes below.
 - **No change to migration mechanics.** Migrations `19`–`21` are correct and are
   not revisited. `CurrentSchemaVersion` keeps its meaning.
 - **No in-app updater.** Desktop update checking was withdrawn from `v0.5.0`
-  deliberately (`docs/roadmap.md`, Withdrawn Candidates). Naming the recovery is
+  deliberately (`docs/archive/roadmap.md`, Withdrawn Candidates). Naming the recovery is
   not performing it, and this topic adds no outbound request.
 - **No change to installation or packaging.** The Cask already binds the app and
   the CLI to one binary via

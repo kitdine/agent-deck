@@ -11,7 +11,7 @@ Retired after v0.6.0 publication and operator-directed closeout. Historical
 reviews, pending instructions and acceptance exceptions are retained as
 provenance; they do not dispatch new work. Current state is in
 [Project Status](../../../status.md); next iteration selection is in
-[Roadmap](../../../roadmap.md#v065--concentrated-defect-repair).
+[Roadmap](../../roadmap.md#v065--concentrated-defect-repair).
 
 Target version: `v0.6.0`. This draft establishes version membership and the
 integration/contract-closure boundary. It implements no feature and authorizes
@@ -48,7 +48,7 @@ files or product content between worktrees as a substitute for authorized merges
 ## Assembly list
 
 The selection was established by the operator's 2026-09-05 v0.6.0 decision in
-[Roadmap](../../../roadmap.md#v060--trusted-usage-and-subscription-visibility),
+[Roadmap](../../roadmap.md#v060--trusted-usage-and-subscription-visibility),
 and narrowed by the operator on 2026-09-26 to defer cost transparency outside
 this version. Beads coordination remains under `ad-v060-iteration`. This
 contract owns the five retained areas; the membership change requires its own
@@ -238,7 +238,7 @@ v0.6.0, with known defects handled by the next release. Version coordination is
 therefore closed by disposition, not by manufacturing technical PASS. Retain
 the failed installation observation and earlier native/performance exceptions.
 Next-version defect triage is a proposal in
-[Roadmap](../../../roadmap.md#v065--concentrated-defect-repair); the version number
+[Roadmap](../../roadmap.md#v065--concentrated-defect-repair); the version number
 was subsequently selected as v0.6.5. This does not reopen completed contract
 Tasks or start next-version implementation. The operator authorised full local
 project closeout and Git delivery on 2026-09-30.
