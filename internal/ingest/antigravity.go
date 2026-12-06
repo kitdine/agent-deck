@@ -365,6 +365,7 @@ nesting_depth, agent_name, title, preview, ` + rawSummary + ` FROM main.conversa
 	}
 	defer rows.Close()
 	summaries := make(map[string]antigravityCandidate)
+	roots := paths.Roots()
 	for rows.Next() {
 		var values [14]any
 		dest := make([]any, len(values))
@@ -383,12 +384,14 @@ nesting_depth, agent_name, title, preview, ` + rawSummary + ` FROM main.conversa
 		}
 		dataRoot := root
 		if dir := summaryText(values[3], 4096); values[3] != nil && values[3] != "" {
-			dataRoot = dir
-			allowed := false
-			for _, possible := range paths.Roots() {
-				allowed = allowed || dataRoot == possible
+			dataRoot = ""
+			for _, allowedRoot := range roots {
+				if dir == allowedRoot || dir == filepath.Base(allowedRoot) {
+					dataRoot = allowedRoot
+					break
+				}
 			}
-			if !allowed {
+			if dataRoot == "" {
 				return nil, nil, errAntigravitySummary
 			}
 		}
