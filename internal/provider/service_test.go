@@ -1253,7 +1253,7 @@ func TestUseRecordsWhetherTheClaudeClientAlreadyHeldACredential(t *testing.T) {
 		// Distinct literal so the leak assertion below covers the unmanaged
 		// credential separately from the managed one. The redactor once
 		// stripped only ANTHROPIC_AUTH_TOKEN and copied this key into the
-		// backup verbatim; see docs/fixes/claude-backup-api-key-redaction.md.
+		// backup verbatim; see docs/archive/fixes/claude-backup-api-key-redaction.md.
 		{"client carries an unmanaged api key", `{"env":{"ANTHROPIC_API_KEY":"unmanaged-key-literal"}}`, 1},
 		{"client carries an api key helper", `{"apiKeyHelper":"/bin/echo"}`, 1},
 	} {
