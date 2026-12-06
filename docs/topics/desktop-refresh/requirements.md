@@ -13,7 +13,7 @@ surface can actually read, while increasing useful refresh frequency without
 turning unchanged data into repeated Widget reloads.
 
 This topic is the `ad-desktop-refresh` planning entry selected for v0.6.0 in
-the [roadmap](../../roadmap.md). Its defect origin is
+the [roadmap](../../archive/roadmap.md). Its defect origin is
 `ad-bug-widget-refresh-stale`: a development machine's stale sandbox container
 prevented the Widget extension from reading the current App Group, while the
 Widget continued to render old values as "just updated." That local container

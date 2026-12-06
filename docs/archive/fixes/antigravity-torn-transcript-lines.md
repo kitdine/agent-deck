@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-06
+retired: 2026-12-06
 ---
 
 # 缺陷：Antigravity 转录中一行残片让整份转录不可读

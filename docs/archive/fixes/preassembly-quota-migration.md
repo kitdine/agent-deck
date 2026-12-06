@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-09-28
+retired: 2026-12-06
 ---
 
 # 缺陷：预组装 quota schema 阻断 RC1 core 迁移
@@ -77,7 +78,7 @@ sessions 数据库仍能完成扫描，所以 UI 同时显示 completed 进度�
 
 ### 🔴 严重问题——必须修复
 
-[`internal/store/migrations.go:356`](../../internal/store/migrations.go#L356) `R1-F1` `[P1]`：
+[`internal/store/migrations.go:356`](../../../internal/store/migrations.go#L356) `R1-F1` `[P1]`：
 `ensureQuotaAlertNotices` 只比较 `PRAGMA table_info` 的列元数据，却据此把现有对象判定为
 “精确旧表”。SQLite 的表级 `CHECK`、额外 `UNIQUE` 等约束不出现在该 PRAGMA 中；带有
 这些非规范约束的表会通过接管、把 `schema_metadata` 推进到 30，随后仍可能拒绝合法

@@ -8,7 +8,7 @@ retired: 2026-09-01
 # Usage Attribution Precision — Requirements
 
 This is the first bounded topic promoted out of the
-[`v0.5.0` cost-truthfulness planning intake](../../../roadmap.md#backlog). Version membership
+[`v0.5.0` cost-truthfulness planning intake](../../roadmap.md#backlog). Version membership
 is decided by that version's contract topic and the Roadmap, not here; this
 topic carries no version of its own. Independent `v0.5.0` cost-truthfulness
 candidates such as pricing correction, `codex-auto-review` classification, and

@@ -59,7 +59,7 @@ The accepted near-term release order is:
    package, Cask, direct download, signing, notarization, and release gates.
 
 Releases after `v0.5.0` were re-planned on 2026-08-13 and are recorded in
-[the roadmap](../../../roadmap.md#roadmap). This topic no longer
+[the roadmap](../../roadmap.md#roadmap). This topic no longer
 defines them.
 
 The extension lifecycle direction previously recorded here — a Go domain engine

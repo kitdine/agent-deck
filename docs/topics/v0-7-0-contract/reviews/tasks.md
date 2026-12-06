@@ -84,7 +84,7 @@ subject: tasks.md
    common Git directory 与主仓库一致；HEAD 与设计移交一致。`git hash-object`
    证明输入文档与设计方移交 blob 相同。`git rev-parse 'v0.6.5^{commit}'`
    返回 `819bd4365aef59242a6a38034c379931548d4671`，与兼容基线一致。
-2. 核对 [Roadmap](../../../roadmap.md#v070--scan-performance-pricing-redesign-and-work-sessions-proposed)、
+2. 核对 [Roadmap](../../../archive/roadmap.md#v070--scan-performance-pricing-redesign-and-work-sessions-proposed)、
    [文档工作流](../../../documentation-workflow.md#topic-structure)、
    [分支与集成规则](../../../../.agent-instructions/branching.md#merging-is-a-contract-topic-action)
    及 [版本语义](../../../specs/cli-design.md#version-number-semantics)。

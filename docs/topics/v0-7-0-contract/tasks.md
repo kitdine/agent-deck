@@ -13,7 +13,7 @@ and OpenCode product support are excluded by the
 [2026-11-15 membership decision](#membership-change--2026-11-15).
 Origin: the operator's 2026-10-08 four-theme proposal and subsequent explicit
 request to design this version contract. The intake is recorded in
-[Roadmap](../../roadmap.md#v070--scan-performance-pricing-redesign-and-work-sessions-proposed)
+[Roadmap](../../archive/roadmap.md#v070--scan-performance-pricing-redesign-and-work-sessions-proposed)
 and Beads epic `ad-v070-iteration`.
 
 Input is sufficient for version membership and coordination design. This draft
@@ -118,9 +118,10 @@ remain prerequisites, not consequences of membership.
 This material change returns the document to independent review. It authorizes
 contract and planning synchronization, not product implementation, branch
 refresh, commit, push, PR, merge, installation or release. Per the operator's explicit workspace boundary, this revision changes only
-the contract worktree. Global `docs/status.md` / `docs/roadmap.md` projections
-remain at their integrated baseline and will be reconciled at authorized
-integration/version closure. Their older intake does not override this explicit
+the contract worktree. Global `docs/status.md` projection
+remains at its integrated baseline and will be reconciled at authorized
+integration/version closure; `docs/roadmap.md` was retired to
+`docs/archive/roadmap.md` on 2026-12-06 and is no longer reconciled. Their older intake does not override this explicit
 membership decision. No main modification or branch merge is implied.
 
 ## Selected membership
@@ -752,9 +753,10 @@ claims agree; the contract completion gate is resolved for the actual content.
 
 **Files/boundary:** `docs/specs/cli-design.md`, affected
 `docs/specs/cli-manual.md`, this topic's `tasks.md` and
-`reviews/v0-7-0-contract.md`, integrated `docs/status.md`, `docs/roadmap.md`
-(only the explicit pricing/OpenCode withdrawal and version-direction reconciliation,
-without a second membership list), necessary
+`reviews/v0-7-0-contract.md`, integrated `docs/status.md`, and the corresponding Beads planning records
+(the explicit pricing/OpenCode withdrawal and version-direction reconciliation,
+without a second membership list; `docs/roadmap.md` was retired to
+`docs/archive/roadmap.md` on 2026-12-06 and is no longer a delivery file), necessary
 `docs/README.md` / archive-index pointers, and member-topic retirement metadata
 only at the authorized lifecycle boundary.
 
@@ -783,7 +785,7 @@ unchecked at the Design handoff; both implementation tasks are unstarted. The do
 `ad-v0-7-0-contract-doc-tasks-design`; other selected carriers retain their own
 status, ownership and histories. No feature implementation dispatch is created.
 
-Review this document against the current roadmap/intake, owning feature boundaries,
+At that 2026-10-08 handoff, review this document against the then-current roadmap/intake, owning feature boundaries,
 primary product contract, Branching and Documentation Workflow. Verify the scoped
 document set and L0 checks. The reviewed-document WorkUnit is logically
 `v0-7-0-contract:tasks.md`; resolve its canonical CEv1 ID and required criteria at

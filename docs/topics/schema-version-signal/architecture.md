@@ -414,7 +414,7 @@ that never goes away.
 **What it does not claim.** The record does not identify *which* deliveries were
 lost, and cannot: the sessions it would name are the ones whose routes were
 never written. It converts an unexplained span into a dated, counted, named
-one. `docs/fixes/claude-no-route-quality.md`'s boundary stands — nothing here
+one. `docs/archive/fixes/claude-no-route-quality.md`'s boundary stands — nothing here
 reconstructs a route.
 
 ## C6 — `recovery_command` stays absent, and where the recovery lives instead

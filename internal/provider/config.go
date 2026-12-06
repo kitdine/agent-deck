@@ -830,7 +830,7 @@ func writeRedactedBackup(client Client, source, destination string) error {
 			// a secret -- a command line can embed one -- only that whether a
 			// command string counts as a credential here is a separate
 			// decision, triaged on its own. See
-			// docs/fixes/claude-backup-api-key-redaction.md.
+			// docs/archive/fixes/claude-backup-api-key-redaction.md.
 			delete(env, "ANTHROPIC_API_KEY")
 		}
 		contents, err = json.MarshalIndent(document, "", "  ")

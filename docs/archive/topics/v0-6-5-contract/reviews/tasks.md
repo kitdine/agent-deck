@@ -255,7 +255,7 @@ CLI 0.160.0，自然 exit 0；未 resume/fork 作者或 QA，未写记录/状态
 主 executor `01a10a8f-0f6c-7aa0-b230-7fb286b520bc` 复核并拥有本轮 verdict。
 Method：冻结身份、原始 issue 契约、13 源 blob、14 离屏图及实际 popover、
 字形检测、后到用户确认与历史记录的只读核对；完整报告追加于
-[P3 行政 carrier](../../../../fixes/footer-routes-narrow-truncation.md)。
+[P3 行政 carrier](../../../fixes/footer-routes-narrow-truncation.md)。
 Scope：tasks.md 的 P3 指针/限定处置；不重新审计十九 Bug，不改成员、排除项、
 doctor 契约或所有 Documents/Tasks 聚合矩阵。无产品或 Git 操作。
 
@@ -328,7 +328,7 @@ Locations:
 
 - [tasks.md:213](../tasks.md): before the next issue, require “the correct updated release base”.
 - [tasks.md:248](../tasks.md): Task 1 defines entry/reentry using an “exact release base”.
-- Related consumer: [roadmap.md:232](../../../../roadmap.md) still describes the rules as defining “release bases”.
+- Related consumer: [roadmap.md:232](../../../roadmap.md) still describes the rules as defining “release bases”.
 
 **Behavior risk:** after completing a normal current-iteration repair, an operator following step 6 can select or require the release-line base for the next issue, contradicting the newly approved main-first route. This is an active operational instruction, not merely retained historical provenance.
 
@@ -427,7 +427,7 @@ The repair resolves the three active routing statements without changing policy:
 
 - [tasks.md:213](../tasks.md) now requires the verified selected base, defaulting to current main.
 - [tasks.md:249](../tasks.md) applies the same distinction to entry/reentry.
-- [roadmap.md:232](../../../../roadmap.md) accurately describes its authoritative consumer.
+- [roadmap.md:232](../../../roadmap.md) accurately describes its authoritative consumer.
 
 These agree with [Branching:130](../../../../../.agent-instructions/branching.md): normal iteration fixes start from verified current main; explicitly selected supported-release maintenance starts from the appropriate supported line and subsequently propagates.
 
@@ -658,3 +658,12 @@ Document review PASS. 提交建议：等待 exact-target required gate和单独�
 Main exact-state finalization: pre-retirement candidate d32c4b9786efdd7d29a111b2b461deabc9defbb4304af33ca76ec8554e074c2f returned Task2 VERIFIED6/6, document VERIFIED3/3 and Task3 VERIFIED5/5, with no missing or unresolved criteria. Document target623ab43a2064b29c4cfad464b4cafdb695c317e4f112257a5371ce01f9565cdd. Initial repaired-target NOT_VERIFIED envelopes remain unchanged. The canonical field records this actual later query, not a claim about a future target.
 
 Only after these gates passed, five delivered fix carriers were moved to docs/archive/fixes with historical/retired frontmatter. Every body/review-history byte was preserved; five current task links were updated. Main retirement/body/link assessment and final scoped L0/target roll-up remain explicit independent obligations; no new product/native acceptance or delivery is inferred. Raw prerequisite and retirement identities are retained in operator-local pre-retirement-gates.json and retirement-results.json.
+
+### Closure cross-reference — added 2026-12-06
+
+Addendum only; it does not alter any earlier round or verdict. The Round 8 FAIL above
+cites `V065-COMPAT-R1-F1` as OPEN, which was accurate for that round. That finding is
+closed: `V065-COMPAT-R1-F1` closed in independent contract Round 3 of
+[契约评审](v0-6-5-contract.md), where the real user's decision B was reconciled with the
+contract, manual and task acceptance (see the Round 3 disposition and the
+`V065-COMPAT-R1-F1 CLOSED` entry there). Round 8's historical FAIL text is unchanged.

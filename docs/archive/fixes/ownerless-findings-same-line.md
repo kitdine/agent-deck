@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-09-03
+retired: 2026-12-06
 ---
 
 # 缺陷：无主 finding 判定既会漏判也会误判

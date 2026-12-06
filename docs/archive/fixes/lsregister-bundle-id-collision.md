@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-09-07
+retired: 2026-12-06
 ---
 
 # 缺陷：分发测试用生产 bundle identifier 造 fixture，污染 LaunchServices 并打停全部出货 widget

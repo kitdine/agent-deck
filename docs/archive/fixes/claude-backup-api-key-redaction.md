@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-09-03
+retired: 2026-12-06
 ---
 
 # 缺陷：脱敏备份保留 Claude 的非托管 `ANTHROPIC_API_KEY` 明文

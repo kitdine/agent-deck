@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-06
+retired: 2026-12-06
 ---
 
 # 缺陷：schema 探测目录残留无人回收，未登记的 Antigravity 来源让每轮扫描遍历全文索引

@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-10-04
+retired: 2026-12-06
 ---
 
 # 缺陷：Session NEXT PAGE 测试断言将合法续行误判为分页参数缺失

@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-09-03
+retired: 2026-12-06
 ---
 
 # 缺陷：hook transcript 准入的其余边界仍会静默丢 route

@@ -96,7 +96,7 @@ class ParserV3Test(unittest.TestCase):
         for slug in ['claude-backup-api-key-redaction', 'claude-no-route-quality', 'claude-startup-route-live',
                      'hook-transcript-admission-edges', 'ownerless-findings-same-line', 'preassembly-quota-migration',
                      'staple-offline-first-launch']:
-            path = ROOT / 'docs/fixes' / (slug + '.md')
+            path = ROOT / 'docs/archive/fixes' / (slug + '.md')
             with self.subTest(slug=slug):
                 self.assertEqual(REVIEW.latest_review_state(path), ('PASS', 'VERIFIED'))
                 self.assertEqual(REVIEW.validation_errors(path.read_text(), path.read_text()), [])
