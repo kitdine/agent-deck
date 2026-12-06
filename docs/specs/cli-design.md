@@ -1,7 +1,7 @@
 ---
 status: active
 version: 43
-updated: 2026-12-04
+updated: 2026-12-06
 created: 2026-07-14
 ---
 
@@ -9,8 +9,10 @@ created: 2026-07-14
 
 This document describes what the system does and must keep doing. It is revised
 in place as the contract changes and is not superseded by a dated replacement.
-Execution state — what is built, in flight, or deferred — lives in
-`docs/status.md`; roadmap and backlog state lives in `docs/roadmap.md`.
+Integrated project and release state is recorded in `docs/status.md`. Unmerged
+topic progress is recorded in the owning topic's `tasks.md`. Issue intake,
+deferred work, and version-planning direction live in Beads. Withdrawn directions
+and standing principles are recorded below under Non-Goals.
 
 ## Product Definition
 
@@ -91,6 +93,79 @@ The first release will not:
   because macOS refuses to run an unnotarized bundle a user downloaded; it is
   still installed per-user and never requests privilege;
 - maintain compatibility aliases for the legacy Python and Bash commands.
+
+### Withdrawn directions and standing principles
+
+These planning decisions moved here on 2026-12-06 from the retired
+[roadmap](../archive/roadmap.md#withdrawn-candidates), so that a withdrawn
+direction is not rediscovered as a gap. They constrain direction; they do not
+assign release membership, and unfinished work is carried only in Beads. Reopen
+a withdrawn direction only when its stated reason stops holding, through an
+authorized planning decision recorded here with its reason.
+
+Withdrawn:
+
+- **Homebrew core submission.** Not important to this project; the personal tap
+  already serves the stable and release-candidate channels.
+- **Claude subscription or account switching.** Technically reachable — the
+  login state is a single per-system-user macOS Keychain entry — but withdrawn:
+  OAuth refresh tokens rotate server-side, so a saved snapshot silently expires
+  and cannot be validated offline; persisting another product's credential
+  contradicts this project's no-plaintext-credential rule; cross-application
+  Keychain access is hard to justify in the trust model; and a failed write
+  leaves the user unable to authenticate with no rollback path.
+- **Extension mutation lifecycle.** The preview/plan/apply/ownership/rollback
+  engine and its GUI, previously planned as two whole releases, would chase each
+  client's evolving extension format and duplicate management surfaces the
+  clients already ship. Extension work is bounded to cross-client observability.
+  The roadmap named a `v0.9.0` observability release as the replacement; that
+  bundle was retired on 2026-11-18, and the observability candidates are
+  unversioned Beads issues.
+- **Credit conversion proposal.** The early proposal to convert subscription
+  use into credits and relate estimated credits to displayed monetary figures was
+  retired by the operator, and the choice of price source was reopened
+  (retained in the archived roadmap's v0.8.0 pricing direction). The replacement
+  values a session's attributable calls at their API-equivalent cost and, for
+  each account and quota window, divides that cost by the share of the window the
+  session consumed; this is the conditional `quota_valuation` estimate defined
+  under the quota valuation rules. Estimated figures are never presented as
+  actual subscription debits, balances or invoices. This is distinct from the
+  Antigravity `credits_reported` and `credits_source` fields, which publish only
+  what that client itself reports and are neither converted nor estimated.
+
+Superseded:
+
+- **Desktop update check.** Withdrawn from `v0.5.0` entirely on 2026-08-18 — no
+  menu item, no preference, no copy, no network request — because the Cask and a
+  direct download already carry an upgrade path, so an in-app check would have
+  added the product's only outbound request to duplicate one. On 2026-12-06 the
+  user superseded that withdrawal: automatic updating is to be implemented, with
+  the update check folded into it, under Beads `ad-auto-update`. The earlier
+  decision reflected the absence of an update capability rather than a rejection
+  of one. Until a topic changes this contract, the Desktop Snapshot Contract's
+  "There is no update discovery" rule describes current behavior, and
+  reintroduction still needs its own requirement, surface contract, and privacy
+  analysis.
+
+Standing principles:
+
+- Each machine remains its own authoritative store. Cross-device support is
+  read-only aggregation, never bidirectional synchronization.
+- Proactive behavior, such as alerting and scheduled evaluation, is hosted by
+  the menu-bar application. Reminders and scheduled evaluation introduce no
+  daemon, LaunchAgent, or network listener of their own. This limit does not
+  change the optional, default-off, loopback-only OTel receiver, which runs only
+  with the App under
+  [Serving Publications and Optional Telemetry](#serving-publications-and-optional-telemetry).
+- Alert rules stay in the Go core, which evaluates them and decides which notices
+  are due; the menu-bar application hosts that evaluation and delivers the
+  notices under its own identity.
+- The GUI stays macOS-only. Support for another platform starts with the CLI,
+  and capability layering between CLI and GUI is explicit rather than accidental.
+- Cost keeps distinct dimensions: third-party API use with a provider multiplier
+  and official API use are real spend computed locally, while subscription use is
+  quota. API-equivalent cost is retained as the reference baseline for every
+  mode.
 
 ## User Interface
 

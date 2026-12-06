@@ -379,7 +379,6 @@ scripts/         发布隐私检查
 docs/specs/      已批准的行为和架构契约
 docs/topics/     按主题组织的需求、设计、任务与评审
 docs/status.md   当前发布与跨 topic 执行状态
-docs/roadmap.md  后续路线图、Backlog 与撤回项
 vendor/          已提交的 Go 依赖
 ```
 
@@ -387,7 +386,6 @@ vendor/          已提交的 Go 依赖
 
 - [文档索引](docs/README.md)
 - [执行状态](docs/status.md)
-- [路线图与 Backlog](docs/roadmap.md)
 - [文档工作流](docs/documentation-workflow.md)
 - [CLI 设计与契约](docs/specs/cli-design.md)
 - [CLI 命令手册](docs/specs/cli-manual.md)

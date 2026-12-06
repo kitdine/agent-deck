@@ -357,7 +357,7 @@ Lane C uses a Beads issue in `deferred`. Retain the observed problem or candidat
 available diagnostic evidence, the user's deferral decision, and enough scope
 and origin context to resume it. Reuse an existing issue for the same work.
 Issue intake and deferral are complete when that record is persisted; they do
-not require a roadmap entry, tracked-document change, commit, or PR. Create no
+not require a tracked-document change, commit, or PR. Create no
 Design, Development, or CEv1 gate solely to record or defer work.
 
 Re-triage when the issue is promoted, using the current contract and the user's
@@ -365,8 +365,9 @@ decision; do not create a replacement bug merely to restart its history. Existin
 topic, review, evidence, and delivery obligations still apply to work already
 underway. An issue state change does not grant phase or delivery authority.
 
-[Issue intake and roadmap ownership](../docs/documentation-workflow.md#issue-intake-and-roadmap-ownership)
-defines when a planning decision belongs in the roadmap. Beads intake does not
+[Issue intake and planning ownership](../docs/documentation-workflow.md#issue-intake-and-planning-ownership)
+defines where planning decisions are recorded. Beads is the only carrier for
+unfinished work; the archived roadmap is not one. Beads intake does not
 establish an approved product requirement or release assignment.
 
 ## State transitions and authority

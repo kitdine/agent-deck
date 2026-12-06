@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-09-03
+retired: 2026-12-06
 ---
 
 # 验收：真实 Claude startup route 生效

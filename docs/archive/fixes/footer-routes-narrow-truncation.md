@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-10-05
+retired: 2026-12-06
 ---
 
 # P3 footer 窄边界信号：行政核验与处置
@@ -11,7 +12,7 @@ created: 2026-10-05
 
 ## 原始信号与处置范围
 
-[原评审](../topics/schema-version-signal/reviews/ux-menubar-schema-signal.md)
+[原评审](../../topics/schema-version-signal/reviews/ux-menubar-schema-signal.md)
 第 286–292 行记录 en/280pt 的 `Codex aigocode · Claude official` 在 CSS
 原型中 short by 2px，明确指出 CSS grid 与 HStack/Spacer、字体度量的差异，
 将其列为待 native 核实信号。live Beads 描述另称原型五态均出现，并建议使用
@@ -32,18 +33,18 @@ MenuBarViewModel `0f2c9056dcefb999709b2b574b164860a1fcc731`。
 复制源位于下述 operator-local BASE 的 `isolated/source/app/` 和 `shared/`。
 完整 surface 与依赖未修改；QA fixture/host 不属于产品代码。
 
-- [MenuBarSurfaceView](../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift)
+- [MenuBarSurfaceView](../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift)
   第 87–105 行：defaultWidth=420、narrowWidth=280；宽度 override 在 `#if DEBUG`。
   第 186–214 行：dataSurface 使用同一 FooterView，位于内容之后的固定区域。
   第 870–905 行：HStack/Spacer；标签 caption、路由 caption/medium，
   `lineLimit(1)`、`truncationMode(.middle)`，没有缩放兜底。
-- [MenuBarViewModel](../../apps/macos/AgentDeckApp/MenuBarViewModel.swift)
+- [MenuBarViewModel](../../../apps/macos/AgentDeckApp/MenuBarViewModel.swift)
   第 1314–1322 行：正常路由按 client/provider 名称拼接；schema signal 或空路由
   会改变文案。FooterView 没有原型 normal/empty/aged/partial/pending 五态分支，
   但这项源码事实不能替代各状态的运行证据。
-- [历史几何契约](../archive/topics/desktop-app/ux/menubar.md) 第 561–566 行：
+- [历史几何契约](../topics/desktop-app/ux/menubar.md) 第 561–566 行：
   default 420pt、narrow 280pt、footer 固定一行。
-- [历史验收路线](../archive/topics/desktop-app/acceptance/menubar-experience.md)
+- [历史验收路线](../topics/desktop-app/acceptance/menubar-experience.md)
   第 53 行：280pt 使用 `AGENTDECK_TEST_WIDTH=280` acceptance harness。
 
 ## 既有直接证据

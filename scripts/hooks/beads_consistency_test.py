@@ -855,13 +855,15 @@ class OwnerlessFindingsTest(unittest.TestCase):
         )
         self.assertEqual(MODULE.ownerless_findings(path), [])
 
-    def test_backlog_carrier_accounts_for_it(self):
+    def test_retired_roadmap_backlog_is_not_a_carrier(self):
+        # The roadmap was retired on 2026-12-06; only a Beads issue carries a
+        # finding, so a Backlog disposition leaves it ownerless.
         path = self.record(
             "## Round 1\n- Findings:\n"
             "  - [P1] **X1-F1** a defect -> roadmap.md Backlog: pricing tiers\n"
             "- Verdict: PASS\n"
         )
-        self.assertEqual(MODULE.ownerless_findings(path), [])
+        self.assertEqual(MODULE.ownerless_findings(path), ["X1-F1"])
 
     def test_later_round_naming_the_id_closes_it(self):
         path = self.record(

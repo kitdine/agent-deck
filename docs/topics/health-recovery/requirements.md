@@ -13,7 +13,7 @@ safe recovery path instead of repeating a diagnostic command that cannot change
 the reported condition.
 
 This topic is the `ad-health-recovery` planning entry selected for v0.6.0 in
-the [roadmap](../../roadmap.md). It retains two independent defect origins:
+the [roadmap](../../archive/roadmap.md). It retains two independent defect origins:
 
 - `ad-bug-state-busy-recovery-guidance`: `state_busy` says only that a lock
   timed out. It does not identify `state.lock` versus `scan.lock`, distinguish a

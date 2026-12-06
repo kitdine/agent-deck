@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-09-06
+retired: 2026-12-06
 ---
 
 # 缺陷：同步 tasks.md 状态矩阵被误报为未认领的分解任务

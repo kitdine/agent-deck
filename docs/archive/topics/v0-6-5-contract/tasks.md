@@ -13,7 +13,7 @@ The operator's 2026-10-03 decision adds one bounded Lane B exception:
 `ad-bug-lsregister-collision-no-recovery-path`, ships with v0.6.5 after its own
 requirements, terminal surface, architecture and decomposition pass independent
 review. All other membership and feature exclusions remain in force.
-Origin: the operator's version selection in [Roadmap](../../../roadmap.md#v065--concentrated-defect-repair)
+Origin: the operator's version selection in [Roadmap](../../roadmap.md#v065--concentrated-defect-repair)
 and explicit request to design this version contract. Input is sufficient for
 version decomposition; individual Bug causes, lanes and implementation scopes
 still require current-state triage. This reviewed plan selects membership and
@@ -90,7 +90,7 @@ dependencies. Do not start a Bug under this document-design command.
 | P2 | `ad-bug-hook-check3-directory-entries` | New untracked-directory entries expose relevant Markdown to the scoped observer. | L1 Hook fixtures; both runtimes |
 | P2 | `ad-bug-hook-check5-lifecycle-word-match` | Distinguish obsolete lifecycle assertions from quotations and ordinary language. | L1 Hook fixtures; both runtimes |
 | P2 | `ad-bug-lsregister-collision-no-recovery-path` | Operator-selected Lane B `launchservices-recovery`: new read-only doctor diagnosis and truthful manual recovery guidance, with independently reviewed feature contracts before implementation. | L2 doctor/health/output core contract, failure-first fixtures and isolated macOS read-only acceptance |
-| P3 | `ad-bug-footer-routes-narrow-truncation` | Real native 280 pt reproduction and existing-policy check before repair or Lane B decision. 2026-10-05 bounded administrative evidence/disposition: [P3 carrier](../../../fixes/footer-routes-narrow-truncation.md); no implemented repair or general native layout PASS. | L1 native surface; L0 administrative documents |
+| P3 | `ad-bug-footer-routes-narrow-truncation` | Real native 280 pt reproduction and existing-policy check before repair or Lane B decision. 2026-10-05 bounded administrative evidence/disposition: [P3 carrier](../../fixes/footer-routes-narrow-truncation.md); no implemented repair or general native layout PASS. | L1 native surface; L0 administrative documents |
 | P3 | `ad-bug-disttest-fixture-registrations-linger` | Bounded fixture registration cleanup with production identifiers unaffected. | L3 distribution lifecycle |
 
 Levels are initial impact routes, not a substitute for per-issue scope discovery.
@@ -396,7 +396,7 @@ download link. Applicable gates below name their historical delivered targets.
 | P2 | `ad-bug-hook-check3-directory-entries` | delivered bounded repair; [PR #31](https://github.com/kitdine/agent-deck/pull/31); [carrier](../../fixes/hook-check3-directory-entries.md) | `c9e59d775d6842e0c8b3be09ce3358c5001cc9f9` / `2eed6aff500c0691e8f02ad80976bc8e5dff2b58` | `fix:hook-check3-directory-entries`, 3/3 at `hook-consistency-batch:commit:2eed6aff500c0691e8f02ad80976bc8e5dff2b58` |
 | P2 | `ad-bug-hook-check5-lifecycle-word-match` | delivered bounded repair; [PR #31](https://github.com/kitdine/agent-deck/pull/31); [carrier](../../fixes/hook-check5-lifecycle-word-match.md) | `c9e59d775d6842e0c8b3be09ce3358c5001cc9f9` / `2eed6aff500c0691e8f02ad80976bc8e5dff2b58` | `fix:hook-check5-lifecycle-word-match`, 3/3 at `hook-consistency-batch:commit:2eed6aff500c0691e8f02ad80976bc8e5dff2b58` |
 | P2 | `ad-bug-lsregister-collision-no-recovery-path` | delivered Lane B diagnosis/guidance; [PR #42](https://github.com/kitdine/agent-deck/pull/42); followups #44/#45; [carrier](../launchservices-recovery/tasks.md) | `4f1283ad19cdbfdc49344f51aac53dd4f81fb190` / `f84e58a9ed8085b37d8bea605070ead5d837fc5f` | `launchservices-recovery`, 2/2 at `launchservices-recovery:state:31e761c02810898d7e362348f6be2fce2e47b60c8167e01c69f02a4be0df16f6` |
-| P3 | `ad-bug-footer-routes-narrow-truncation` | bounded administrative not-a-defect; no product repair; followups #46; [carrier](../../../fixes/footer-routes-narrow-truncation.md) | PR46 source `909d731847362d2d6453c7a5ede9870a0c35079e` / merge `71e8047e0dd8d638be8587ff1a016c38a9cea635` | no product WorkUnit; applicable `v0-6-5-contract:tasks.md` document gate |
+| P3 | `ad-bug-footer-routes-narrow-truncation` | bounded administrative not-a-defect; no product repair; followups #46; [carrier](../../fixes/footer-routes-narrow-truncation.md) | PR46 source `909d731847362d2d6453c7a5ede9870a0c35079e` / merge `71e8047e0dd8d638be8587ff1a016c38a9cea635` | no product WorkUnit; applicable `v0-6-5-contract:tasks.md` document gate |
 | P3 | `ad-bug-disttest-fixture-registrations-linger` | delivered bounded repair; [PR #36](https://github.com/kitdine/agent-deck/pull/36); followups #37; [carrier](../../fixes/disttest-fixture-registrations-linger.md) | `391c9f15b38f05b69c23c97bd1346f4c752e207e` / `41f43651cb5b436b7ff374fe46b39e21f92e2e0a` | `fix:disttest-fixture-registrations-linger`, 5/5 at `fix:disttest-fixture-registrations-linger:state:archive-final-merge-4b4b67a6` |
 
 The original intake table remains version membership and acceptance routing; it

@@ -49,7 +49,7 @@ Beads：`ad-bug-widget-quota-centering`。工作区 `agent-deck.fix.widget-quota
 
 仅修改额度 Widget 的单槽垂直布局并扩展既有几何 preference 观测；标题、页脚、窗口数据和客户端筛选不变。真实 SwiftUI 渲染断言覆盖 Codex/Claude、一窗/多窗、small/medium/large，保留双端等高半区居中的既有验证。
 
-长扫描性能问题另由 `ad-bug-menubar-long-scan-timeout` 延期跟踪，已纳入 [`roadmap.md`](../../roadmap.md) 的下一版本规划候选；本次不修改扫描、超时或后台工作状态。
+长扫描性能问题另由 `ad-bug-menubar-long-scan-timeout` 延期跟踪，已纳入 [`roadmap.md`](../roadmap.md) 的下一版本规划候选；本次不修改扫描、超时或后台工作状态。
 
 ## 验证
 

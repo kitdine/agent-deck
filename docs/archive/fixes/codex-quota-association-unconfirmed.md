@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-02
+retired: 2026-12-06
 ---
 
 # 缺陷：Codex 同一账号始终显示与额度的账号关联未确认
