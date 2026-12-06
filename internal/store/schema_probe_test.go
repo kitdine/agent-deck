@@ -309,3 +309,89 @@ func TestContentionSchemaProbeSkipsOversizedWAL(t *testing.T) {
 	}
 	assertNoSchemaProbeDirs(t, root)
 }
+
+// A probe whose process was terminated leaves its directory behind. The next
+// locked open removes it, without following a planted symlink.
+func TestLockedOpenSweepsAbandonedSchemaProbes(t *testing.T) {
+	ctx := context.Background()
+	root := antigravitySchemaAheadFixture(t, "wal", CurrentSchemaVersion)
+	temp := t.TempDir()
+	t.Setenv("TMPDIR", temp)
+
+	write := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	abandoned := filepath.Join(root, schemaProbeDirPrefix+"111")
+	write(filepath.Join(abandoned, "agentdeck.sqlite3"))
+	outside := filepath.Join(t.TempDir(), "kept")
+	write(filepath.Join(outside, "data"))
+	link := filepath.Join(root, schemaProbeDirPrefix+"222")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	plainFile := filepath.Join(root, schemaProbeDirPrefix+"333")
+	write(plainFile)
+	unrelated := filepath.Join(root, "backups", "kept")
+	write(unrelated)
+
+	staleTemp := filepath.Join(temp, schemaProbeDirPrefix+"444")
+	write(filepath.Join(staleTemp, "agentdeck.sqlite3"))
+	old := time.Now().Add(-2 * schemaProbeAbandonedAge)
+	if err := os.Chtimes(staleTemp, old, old); err != nil {
+		t.Fatal(err)
+	}
+	liveTemp := filepath.Join(temp, schemaProbeDirPrefix+"555")
+	write(filepath.Join(liveTemp, "agentdeck.sqlite3"))
+
+	core, err := Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+
+	for _, gone := range []string{abandoned, staleTemp} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Fatalf("abandoned probe %s was not removed: %v", gone, err)
+		}
+	}
+	for _, kept := range []string{filepath.Join(outside, "data"), link, plainFile, unrelated, filepath.Join(liveTemp, "agentdeck.sqlite3")} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("sweep removed %s: %v", kept, err)
+		}
+	}
+}
+
+// With the temporary directory aliased to the state root, a contention probe
+// of another process may be live there, so only old directories are removed.
+func TestLockedOpenKeepsRecentProbesWhenTempIsTheStateRoot(t *testing.T) {
+	root := antigravitySchemaAheadFixture(t, "wal", CurrentSchemaVersion)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", alias)
+	recent := filepath.Join(root, schemaProbeDirPrefix+"111")
+	stale := filepath.Join(root, schemaProbeDirPrefix+"222")
+	for _, dir := range []string{recent, stale} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-2 * schemaProbeAbandonedAge)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+	sweepAbandonedSchemaProbes(root)
+	if _, err := os.Lstat(recent); err != nil {
+		t.Fatalf("recent probe was removed: %v", err)
+	}
+	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale probe was kept: %v", err)
+	}
+}

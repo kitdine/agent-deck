@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -106,7 +107,7 @@ func schemaProbeSnapshotAttempt(ctx context.Context, root string, verifyContent 
 		totalBytes += file.info.Size()
 		file.exists = true
 	}
-	dir, err := os.MkdirTemp(parent, "agentdeck-schema-probe-")
+	dir, err := os.MkdirTemp(parent, schemaProbeDirPrefix)
 	if err != nil {
 		return "", nil, err
 	}
@@ -177,6 +178,74 @@ func schemaProbeSnapshotAttempt(ctx context.Context, root string, verifyContent 
 	}
 	ok = true
 	return filepath.Join(dir, name), cleanup, nil
+}
+
+// A probe terminated before its cleanup leaves its directory behind, and a
+// clone of a large store keeps that space allocated.
+const schemaProbeDirPrefix = "agentdeck-schema-probe-"
+
+// Contention probes run without the state lock, so one in the system temporary
+// directory may still be in use. They are bounded by
+// schemaContentionProbeTimeout; this age is far beyond any live one.
+const schemaProbeAbandonedAge = time.Hour
+
+// sweepAbandonedSchemaProbes removes probe directories that an earlier process
+// left behind. The caller holds the state lock. Probes in the state root are
+// created only under that lock, so each one found there is abandoned. That
+// does not hold when the system temporary directory is the state root, because
+// contention probes are created there without the lock.
+func sweepAbandonedSchemaProbes(root string) {
+	temp := os.TempDir()
+	rootInfo, rootErr := os.Stat(root)
+	tempInfo, tempErr := os.Stat(temp)
+	if rootErr != nil || tempErr != nil || os.SameFile(rootInfo, tempInfo) {
+		// Unknown identity takes the conservative threshold as well.
+		sweepSchemaProbeDirs(root, schemaProbeAbandonedAge)
+		return
+	}
+	sweepSchemaProbeDirs(root, 0)
+	sweepSchemaProbeDirs(temp, schemaProbeAbandonedAge)
+}
+
+func sweepSchemaProbeDirs(parent string, minAge time.Duration) {
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), schemaProbeDirPrefix) {
+			continue
+		}
+		// Lstat rejects a symlink planted under the probe name.
+		dir := filepath.Join(parent, entry.Name())
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() || !ownedByCurrentUser(info) {
+			continue
+		}
+		if minAge > 0 && time.Since(info.ModTime()) < minAge {
+			continue
+		}
+		removeSchemaProbe(dir, schemaProbeDirBytes(dir) >= schemaProbeAsyncCleanupBytes)
+	}
+}
+
+func schemaProbeDirBytes(dir string) int64 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, entry := range entries {
+		if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
+func ownedByCurrentUser(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(stat.Uid) == os.Getuid()
 }
 
 func removeSchemaProbe(dir string, async bool) {
