@@ -504,6 +504,8 @@ func OpenReadOnly(ctx context.Context, stateRoot string) (*Store, error) {
 // schemaAheadAtRest preserves the lock contention error when a stable version
 // cannot be read without the state lock.
 func schemaAheadAtRest(ctx context.Context, stateRoot string, maxVersion int) *SchemaAhead {
+	ctx, cancel := context.WithTimeout(ctx, schemaContentionProbeTimeout)
+	defer cancel()
 	var ahead *SchemaAhead
 	_ = errors.As(probeCoreSchema(ctx, stateRoot, maxVersion, true), &ahead)
 	return ahead
@@ -559,6 +561,7 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 		releaseErr := lock.Release()
 		if err == nil && releaseErr == nil {
 			_ = hookrefusal.Clear(stateRoot)
+			primeServingReadPool(ctx, store.path)
 		}
 		if err != nil || releaseErr == nil {
 			return
@@ -607,7 +610,6 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 		db.Close()
 		return nil, err
 	}
-	primeServingReadPool(ctx, path)
 	return store, nil
 }
 

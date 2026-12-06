@@ -219,11 +219,11 @@ final class QuotaSettingsController {
 	private func drainPendingWrites() async {
 		guard !isApplyingWrite else { return }
 		isApplyingWrite = true
-		defer { isApplyingWrite = false }
+		var refresh = false
 		while pendingSettings != nil || !pendingStatusline.isEmpty {
 			if let request = pendingSettings {
 				pendingSettings = nil
-				await writeSettings(request)
+				if await writeSettings(request) { refresh = true }
 				settingsBusy = pendingSettings != nil
 			} else if let client = Self.captureClients.first(where: { pendingStatusline[$0] != nil }),
 				let enabled = pendingStatusline.removeValue(forKey: client) {
@@ -231,13 +231,17 @@ final class QuotaSettingsController {
 				if pendingStatusline[client] == nil { busyCaptureClients.remove(client) }
 			}
 		}
+		isApplyingWrite = false
+		// A saved setting can request a refresh that joins a long scan. The
+		// remaining controls only need to wait for the settings writes.
+		if refresh { await refreshQuotaSnapshot?() }
 	}
 
-	private func writeSettings(_ request: DesktopQuotaSettingsDesiredV1) async {
+	private func writeSettings(_ request: DesktopQuotaSettingsDesiredV1) async -> Bool {
 		guard case let .decoded(result) = await transport.applyQuotaSettings(request) else {
 			settingsFeedback = RowFeedback(key: DesktopCopy.settingsQuotaWriteFailed, severity: .error)
 			if pendingSettings == nil { pendingSnapshotRefresh = false }
-			return
+			return false
 		}
 		if let restores = result.statuslineRestores {
 			for restore in restores {
@@ -254,8 +258,9 @@ final class QuotaSettingsController {
 		adopt(result, keepDesired: pendingSettings != nil)
 		if pendingSettings == nil, pendingSnapshotRefresh {
 			pendingSnapshotRefresh = false
-			if confirmed { await refreshQuotaSnapshot?() }
+			return confirmed
 		}
+		return false
 	}
 
 	private func writeStatusline(client: String, enabled: Bool) async {

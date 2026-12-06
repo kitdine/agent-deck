@@ -272,3 +272,20 @@ func TestContentionSchemaProbeDoesNotRetry(t *testing.T) {
 		t.Fatalf("probe changed source files: before %+v, after %+v", before, after)
 	}
 }
+
+func TestContentionSchemaProbeSkipsOversizedWAL(t *testing.T) {
+	root := antigravitySchemaAheadFixture(t, "delete", CurrentSchemaVersion+1)
+	wal := filepath.Join(root, "agentdeck.sqlite3-wal")
+	if err := os.WriteFile(wal, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(wal, schemaContentionProbeMaxBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	attempts := replaceSchemaProbeCopied(t, func(int) {})
+
+	if ahead := schemaAheadAtRest(context.Background(), root, CurrentSchemaVersion); ahead != nil || *attempts != 0 {
+		t.Fatalf("contention probe = %v after %d copies, want unknown without copying", ahead, *attempts)
+	}
+	assertNoSchemaProbeDirs(t, root)
+}
