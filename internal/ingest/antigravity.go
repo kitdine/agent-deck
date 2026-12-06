@@ -558,6 +558,8 @@ type AntigravityCapture struct {
 	Prefix   string
 	Append   bool
 	Conflict bool
+	// Torn counts complete lines of this read that were not JSON.
+	Torn     int
 	Validate func() error
 }
 
@@ -678,6 +680,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	// is read again on the next observation without storing raw fragments.
 	reader := bufio.NewReaderSize(io.NewSectionReader(f, cursor, src.Size-cursor), 64<<10)
 	recognized := appendOnly
+	torn := 0
 	for {
 		if err = ctx.Err(); err != nil {
 			return AntigravityCapture{}, err
@@ -692,7 +695,9 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 				recognized = true
 				consume(r)
 			} else if len(bytes.TrimSpace(line)) != 0 && !json.Valid(line) {
-				return AntigravityCapture{}, errAntigravityTranscript
+				// Antigravity can leave a record without its head. Drop that
+				// record and keep the complete ones around it.
+				torn++
 			}
 			_, _ = digest.Write(line)
 			cursor += int64(len(line))
@@ -701,10 +706,11 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 			break
 		}
 	}
-	if fallback && !recognized {
+	// A full read with torn lines and no recognized record is not a transcript.
+	if (fallback || torn > 0) && !recognized {
 		return AntigravityCapture{}, errAntigravityTranscript
 	}
-	return AntigravityCapture{Cursor: cursor, Prefix: digest.proof().Digest, Append: appendOnly}, nil
+	return AntigravityCapture{Cursor: cursor, Prefix: digest.proof().Digest, Append: appendOnly, Torn: torn}, nil
 }
 
 // AntigravityGone only accepts cleanup after the current inventory reports no

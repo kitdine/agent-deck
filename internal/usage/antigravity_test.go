@@ -555,3 +555,26 @@ func TestAntigravityScanInventoryRechecksPlannedDeletion(t *testing.T) {
 		t.Fatalf("active cursor=%d, want %d: %v", cursor, len(data), err)
 	}
 }
+
+func TestAntigravityUsageKeepsStepsAroundATornLine(t *testing.T) {
+	ctx := t.Context()
+	home, state := t.TempDir(), t.TempDir()
+	root := fixture.Roots(t, home)[0]
+	fixture.Row(t, fixture.Summary(t, root, false), "torn", "", "")
+	fixture.Log(t, root, "torn", platform.AntigravityPrimaryLog,
+		fixture.Planner(1, 3, "")+`tion":"\"Read file\""}}]}`+"\n"+fixture.Planner(3, 5, ""))
+	db, err := store.Open(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	result, err := New(db, home).Scan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var turns string
+	err = db.DB.QueryRow("SELECT group_concat(turn_index) FROM (SELECT turn_index FROM usage_events WHERE client='antigravity' AND session_id='torn' ORDER BY turn_index)").Scan(&turns)
+	if err != nil || turns != "2,4" || result["malformed"] != 1 {
+		t.Fatalf("turns = %q, malformed = %d, want 2,4 and 1: %v", turns, result["malformed"], err)
+	}
+}

@@ -103,6 +103,7 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource) err
 	if capture.Conflict {
 		p.r["native_conflicts"]++
 	}
+	p.r["malformed"] += capture.Torn
 	p.cursor, p.anchorHash = capture.Cursor, capture.Prefix
 	p.state.turn = cursorKey + ":" + messageClass + ":" + intent
 	p.readBytes = capture.Cursor

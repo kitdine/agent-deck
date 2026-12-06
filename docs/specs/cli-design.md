@@ -1,7 +1,7 @@
 ---
 status: active
-version: 43
-updated: 2026-12-04
+version: 44
+updated: 2026-12-06
 created: 2026-07-14
 ---
 
@@ -1346,6 +1346,12 @@ home. Calls come from
 `<app-data-dir>/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`;
 the sibling `transcript_full.jsonl` is used only when the main log is
 unavailable and its shape is recognized.
+A complete line that is not valid JSON, typically the remainder of a record
+Antigravity wrote without its head, is skipped. Whatever it carried is not
+counted, the records around it are kept, and `usage scan` counts the line as
+`malformed`. A full read of a log with such a line and no recognized record
+makes the log unreadable. A line over the per-record bound still makes the log
+unreadable.
 
 Each valid `PLANNER_RESPONSE` step is one call keyed by
 `antigravity\x00<conversation_id>\x00<step_index>`, independent of root, log
@@ -4112,6 +4118,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 44 | 2026-12-06 | An Antigravity log line that is complete but not valid JSON is skipped, typically a record written without its head; whatever it carried is not counted, the surrounding records are kept, and `usage scan` counts it as `malformed`. A full read of a log with such a line and no recognized record stays unreadable, as does a log with a line over the per-record bound. Previously one such line made the whole log unreadable on every scan. |
 | 43 | 2026-12-04 | Reconciles antigravity-support (core schema 40): `antigravity` joins usage, pricing, sessions and origin classification, extensions, diagnostics, backup, quota, desktop wire v1, and the Widget, while provider, credential, run, shell, and attribution Hooks stay Codex and Claude. Adds the three admitted native roots and summary/log rules, step-keyed deduplication, tier-stripping price lookup and per-call billing evidence, `antigravity-brain-update-v1`, the Antigravity extension layers, per-client StatusLine consent, capture, and `managed_command_owner` recovery, the native route gate, version and profile admission for the explicit manual read and the shared periodic planned `agy usage --json` read, local-only legacy paths, persistent waiting measurements and their valuation states, schema 40 columns and `quota_antigravity_samples`, portable quota cleanup, twelve client-by-period scopes, nullable quota percentages, and the Large quota Widget's second client. The shipped profile registry is empty until G1, so shipped builds run no `agy` command. |
 | 42 | 2026-12-01 | Adds the session measurement and valuation contract delivered by subscription-quota-conversion (core schema 38), which the CLI manual already described and this document had omitted. No behavior change. |
 | 41 | 2026-11-30 | Menu-bar panel for v0.8.0: three amount forms, one hover explanation, the content of the five pages, reset credits beside the panel, a session detail that replaces only the recent list, a notice strip limited to what needs the user, and the presentation of older helpers. |
