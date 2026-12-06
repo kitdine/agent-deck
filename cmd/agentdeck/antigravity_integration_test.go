@@ -42,7 +42,7 @@ func seedMixedAntigravitySessions(t *testing.T, home string) {
 	for i, root := range fixture.Roots(t, home) {
 		id := []string{mixedSessionID, "mixed-app", "mixed-ide"}[i]
 		summary := fixture.Summary(t, root, i == 1)
-		fixture.Row(t, summary, id, "", "")
+		fixture.Row(t, summary, id, filepath.Base(root), "")
 		log := platform.AntigravityPrimaryLog
 		if i == 2 {
 			log = platform.AntigravityFullLog

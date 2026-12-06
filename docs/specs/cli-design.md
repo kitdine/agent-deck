@@ -1339,8 +1339,10 @@ sources. Each root's `conversation_summaries.db` is read through a read-only
 snapshot of explicit columns of `conversation_summaries`; the main file and
 existing `-wal`/`-shm` sidecars pass the same admission, no sidecar is created
 and no checkpoint runs, and an active database without a trusted sidecar is
-temporarily unreadable rather than opened `immutable`. `app_data_dir` must
-resolve to one of the three roots. Calls come from
+temporarily unreadable rather than opened `immutable`. An `app_data_dir` value
+may name a root by its absolute path or its fixed directory name, such as
+`antigravity-cli`. Both forms resolve to an admitted root under the physical
+home. Calls come from
 `<app-data-dir>/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`;
 the sibling `transcript_full.jsonl` is used only when the main log is
 unavailable and its shape is recognized.
