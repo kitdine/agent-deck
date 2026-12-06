@@ -359,7 +359,12 @@ func scanMode(ctx context.Context, executor sessionExecutor, paths []source, pro
 	needsOrphanCheck := false
 	for _, item := range paths {
 		if !registered[filepath.Clean(item.path)] {
-			needsOrphanCheck = true
+			// prepareAntigravity never reads the orphan set. A summary whose
+			// transcript stays unrecognized is never registered, so counting it
+			// here would walk the whole FTS table on every round. This relies on
+			// every Antigravity source carrying native state or a read error, the
+			// two cases prepareSourceUpdate handles before the JSONL path.
+			needsOrphanCheck = needsOrphanCheck || item.client != ingest.Antigravity
 			changedPaths[filepath.Clean(item.path)] = true
 			// prepareSourceUpdate resolves new paths by identity before moving
 			// their rows. Capture moved-from owners before that mutation, even
