@@ -342,3 +342,65 @@ func TestAntigravityTornRecordKeepsCompleteRecords(t *testing.T) {
 		t.Fatalf("checked %d of the headless and noise sources", checked)
 	}
 }
+
+func TestAntigravityTornLineCannotReplacePublishedContent(t *testing.T) {
+	home := t.TempDir()
+	root := fixture.Roots(t, home)[0]
+	fixture.Row(t, fixture.Summary(t, root, false), "kept", "", "")
+	fragment := `tion":"\"Read file\""}}]}` + "\n"
+	published := fixture.Planner(1, 12, "")
+	fixture.Log(t, root, "kept", platform.AntigravityPrimaryLog, published)
+	var steps []int64
+	collect := func(record AntigravityRecord) { steps = append(steps, *record.Step) }
+	src := nativeSources(t, home)[0]
+	first, err := ReadAntigravity(t.Context(), src, AntigravityCheckpoint{}, collect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A full replay clears the cursor and keeps the proof of what was published.
+	replay := AntigravityCheckpoint{Identity: src.Identity, CommittedCursor: first.Cursor, CommittedPrefix: first.Prefix}
+
+	fixture.Log(t, root, "kept", platform.AntigravityPrimaryLog, fragment+fixture.Planner(9, 4, ""))
+	if _, err := ReadAntigravity(t.Context(), nativeSources(t, home)[0], replay, collect); !errors.Is(err, errAntigravityTranscript) {
+		t.Fatalf("a rewritten log with a torn line replaced published content: %v", err)
+	}
+
+	// A file shorter than the published content never extends it.
+	fixture.Log(t, root, "kept", platform.AntigravityPrimaryLog, "x\n"+`{"type":"CHECKPOINT"}`+"\n")
+	if _, err := ReadAntigravity(t.Context(), nativeSources(t, home)[0], replay, func(AntigravityRecord) {}); !errors.Is(err, errAntigravityTranscript) {
+		t.Fatalf("a shorter rewritten log with a torn line was accepted: %v", err)
+	}
+
+	fixture.Log(t, root, "kept", platform.AntigravityPrimaryLog, published+fragment+fixture.Planner(3, 8, ""))
+	steps = nil
+	if _, err := ReadAntigravity(t.Context(), nativeSources(t, home)[0], replay, collect); err != nil || len(steps) != 2 || steps[1] != 3 {
+		t.Fatalf("a replay that extends published content was rejected: %v, %v", steps, err)
+	}
+}
+
+func TestAntigravityTornLineInANewlySelectedLogIsSkipped(t *testing.T) {
+	home := t.TempDir()
+	root := fixture.Roots(t, home)[0]
+	fixture.Row(t, fixture.Summary(t, root, false), "moved", "", "")
+	fixture.Log(t, root, "moved", platform.AntigravityFullLog, fixture.Planner(1, 12, ""))
+	var steps []int64
+	collect := func(record AntigravityRecord) {
+		if record.Step != nil {
+			steps = append(steps, *record.Step)
+		}
+	}
+	src := nativeSources(t, home)[0]
+	first, err := ReadAntigravity(t.Context(), src, AntigravityCheckpoint{}, collect)
+	if err != nil || !src.Native.fallback {
+		t.Fatalf("fallback read: %+v, %v", src.Native, err)
+	}
+	stored := AntigravityCheckpoint{Identity: src.Identity, CommittedCursor: first.Cursor, CommittedPrefix: first.Prefix}
+	// The main log appears later. The stored proof describes the fallback file.
+	fixture.Log(t, root, "moved", platform.AntigravityPrimaryLog,
+		`{"type":"CHECKPOINT"}`+"\n"+fixture.Planner(1, 12, "")+`tion":"\"Read file\""}}]}`+"\n"+fixture.Planner(3, 8, ""))
+	steps = nil
+	capture, err := ReadAntigravity(t.Context(), nativeSources(t, home)[0], stored, collect)
+	if err != nil || capture.Torn != 1 || len(steps) != 2 {
+		t.Fatalf("a torn line in the newly selected log made it unreadable: %v, %+v, %v", steps, capture, err)
+	}
+}

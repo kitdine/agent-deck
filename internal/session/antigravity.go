@@ -51,6 +51,8 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 	checkpoint := ingest.AntigravityCheckpoint{Identity: previous.identity}
 	if !found {
 		checkpoint.Identity = src.rebuildPriorIdentity
+	} else {
+		checkpoint.CommittedCursor, checkpoint.CommittedPrefix = previous.cursor, previous.prefixHash
 	}
 	priorMax := noAntigravityStep
 	// The metadata upsert retains the latest time. Replay when summary
