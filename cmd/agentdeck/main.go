@@ -4156,6 +4156,31 @@ func resolveWithinExistingAncestor(path string) (string, error) {
 	}
 }
 
+func openUsageReportStore(ctx context.Context, opts *commandOptions, storedOnly bool) (*store.Store, error) {
+	root, err := opts.stateRoot()
+	if err != nil {
+		return nil, err
+	}
+	database, err := store.OpenReadOnly(ctx, root)
+	if storedOnly || errors.Is(err, store.ErrSchemaAhead) || ctx.Err() != nil {
+		return database, err
+	}
+	if err == nil {
+		version, versionErr := database.SchemaVersion(ctx)
+		if versionErr == nil && version == store.CurrentSchemaVersion {
+			return database, nil
+		}
+		_ = database.Close()
+		if versionErr != nil {
+			return nil, versionErr
+		}
+	}
+	// An ordinary report still initializes a fresh root and migrates older
+	// supported schemas. Current databases only need the read connection.
+	database, _, err = opts.openStore(ctx)
+	return database, err
+}
+
 func newUsageCommand(opts *commandOptions) *cobra.Command {
 	cmd := &cobra.Command{Use: "usage", Short: "Inspect usage and pricing"}
 	var statsInteractive bool
@@ -4170,17 +4195,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 				}
 			}
 			storedOnly, _ := command.Flags().GetBool("no-scan")
-			var database *store.Store
-			var err error
-			if storedOnly {
-				root, rootErr := opts.stateRoot()
-				if rootErr != nil {
-					return rootErr
-				}
-				database, err = store.OpenReadOnly(command.Context(), root)
-			} else {
-				database, _, err = opts.openStore(command.Context())
-			}
+			database, err := openUsageReportStore(command.Context(), opts, storedOnly)
 			if err != nil {
 				return err
 			}

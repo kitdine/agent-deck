@@ -36,11 +36,14 @@ final class QuotaSettingsControllerTests: XCTestCase {
 		XCTAssertEqual(count, 1, "a confirmed reading change must trigger exactly one snapshot refresh")
 	}
 
-	func testNextQuotaWriteRemainsQueuedWhileRefreshAwaitsPublication() async {
+	func testAntigravitySelectionPersistsWhileRefreshAwaitsPublication() async {
 		let refreshStarted = expectation(description: "confirmed reading write requests publication")
 		var finishRefresh: CheckedContinuation<Void, Never>?
+		var refreshCount = 0
 		let transport = StubQuotaSettingsTransport()
 		let controller = makeQuotaSettingsController(transport: transport, refreshQuotaSnapshot: {
+			refreshCount += 1
+			guard refreshCount == 1 else { return }
 			await withCheckedContinuation { continuation in
 				finishRefresh = continuation
 				refreshStarted.fulfill()
@@ -55,14 +58,14 @@ final class QuotaSettingsControllerTests: XCTestCase {
 			reading.cancel()
 			return
 		}
-		await controller.setInterval(.fifteenMinutes)
+		XCTAssertTrue(controller.readingControlsEnabled)
+		await controller.setClient("antigravity", enabled: true)
 		let callsBeforePublication = await transport.applyCalls
-		XCTAssertEqual(callsBeforePublication.count, 1, "the publisher still owns the write sequence")
+		XCTAssertEqual(callsBeforePublication.count, 2)
+		XCTAssertTrue(controller.clientEnabled("antigravity"))
+		XCTAssertEqual(refreshCount, 2)
 		finishRefresh.resume()
 		await reading.value
-		let calls = await transport.applyCalls
-		XCTAssertEqual(calls.count, 2)
-		XCTAssertEqual(calls.last?.interval, .fifteenMinutes)
 	}
 
 	func testReadingWritesDuringAScanPublishTheLastCommittedSetting() async {
@@ -70,8 +73,12 @@ final class QuotaSettingsControllerTests: XCTestCase {
 		let firstScan = expectation(description: "first scan captured reading on")
 		let host = QuotaSettingsRefreshHost(transport: transport, firstScan: firstScan)
 		let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: nil)
+		let followUpRequested = expectation(description: "second confirmed write requests publication")
+		var refreshCount = 0
 		let controller = makeQuotaSettingsController(transport: transport, refreshQuotaSnapshot: {
-			await coordinator.requestSettingsRefresh(requiresFollowUp: false)
+			refreshCount += 1
+			if refreshCount == 2 { followUpRequested.fulfill() }
+			await coordinator.requestSettingsRefresh(requiresFollowUp: true)
 		})
 		await controller.load()
 
@@ -84,14 +91,17 @@ final class QuotaSettingsControllerTests: XCTestCase {
 			await enable.value
 			return
 		}
-		await controller.setReading(false)
+		let disable = Task { await controller.setReading(false) }
+		let followUp = await XCTWaiter.fulfillment(of: [followUpRequested], timeout: 3)
+		XCTAssertEqual(followUp, .completed)
 		let pendingWrites = await transport.applyCalls
-		XCTAssertEqual(pendingWrites.map(\.reading), [true], "the second write waits for the first publication")
+		XCTAssertEqual(pendingWrites.map(\.reading), [true, false])
 		XCTAssertEqual(host.readingAtStart, [true], "the first scan owns only the first write")
 		XCTAssertNil(coordinator.latestSnapshot)
 
 		host.resumeFirstScan()
 		await enable.value
+		await disable.value
 		let writes = await transport.applyCalls
 		XCTAssertEqual(writes.map(\.reading), [true, false])
 		XCTAssertEqual(host.readingAtStart, [true, false], "each round reads its committed write")

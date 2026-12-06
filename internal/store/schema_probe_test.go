@@ -66,6 +66,26 @@ func TestSchemaProbeWALPreservesSource(t *testing.T) {
 	}
 }
 
+func TestPrivateSchemaProbeReadsCommittedWALWithoutCheckpointing(t *testing.T) {
+	ctx := context.Background()
+	root := antigravitySchemaAheadFixture(t, "wal", CurrentSchemaVersion+1)
+	path, cleanup, err := schemaProbeSnapshot(ctx, root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	before := probeSourceFiles(t, filepath.Dir(path))
+	if len(before["agentdeck.sqlite3-wal"]) == 0 {
+		t.Fatal("probe fixture lacks a committed WAL")
+	}
+
+	assertSchemaAhead(t, readPrivateCoreSchema(ctx, path, CurrentSchemaVersion), CurrentSchemaVersion+1)
+	after := probeSourceFiles(t, filepath.Dir(path))
+	if before["agentdeck.sqlite3"] != after["agentdeck.sqlite3"] || before["agentdeck.sqlite3-wal"] != after["agentdeck.sqlite3-wal"] {
+		t.Fatal("closing the schema probe checkpointed its private WAL")
+	}
+}
+
 func probeSourceFiles(t *testing.T, root string) map[string]string {
 	t.Helper()
 	result := map[string]string{}
@@ -271,4 +291,21 @@ func TestContentionSchemaProbeDoesNotRetry(t *testing.T) {
 	if after := antigravityCoreFileStates(t, root); !reflect.DeepEqual(before, after) {
 		t.Fatalf("probe changed source files: before %+v, after %+v", before, after)
 	}
+}
+
+func TestContentionSchemaProbeSkipsOversizedWAL(t *testing.T) {
+	root := antigravitySchemaAheadFixture(t, "delete", CurrentSchemaVersion+1)
+	wal := filepath.Join(root, "agentdeck.sqlite3-wal")
+	if err := os.WriteFile(wal, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(wal, schemaContentionProbeMaxBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	attempts := replaceSchemaProbeCopied(t, func(int) {})
+
+	if ahead := schemaAheadAtRest(context.Background(), root, CurrentSchemaVersion); ahead != nil || *attempts != 0 {
+		t.Fatalf("contention probe = %v after %d copies, want unknown without copying", ahead, *attempts)
+	}
+	assertNoSchemaProbeDirs(t, root)
 }

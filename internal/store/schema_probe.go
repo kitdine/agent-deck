@@ -10,12 +10,22 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"time"
 )
 
 // errSchemaProbeSourceChanged reports that a source file changed while it was
 // being copied, so the private snapshot may be torn and was discarded.
 var errSchemaProbeSourceChanged = errors.New("probe source changed")
+
+// A contention probe is diagnostic only. Do not copy and hash a large store
+// when the operation already failed to acquire the state lock.
+const schemaContentionProbeMaxBytes = 16 << 20
+const schemaContentionProbeTimeout = time.Second
+
+// APFS can spend seconds discarding the extents of a large clone. Small
+// probe directories are cheap to remove in the opening process.
+const schemaProbeAsyncCleanupBytes = 16 << 20
 
 // The state lock does not stop Store handles opened earlier from committing
 // while a locked open copies the files. Bound the fresh-snapshot retries so
@@ -63,17 +73,6 @@ func schemaProbeSnapshotAttempt(ctx context.Context, root string, verifyContent 
 	if clone {
 		parent = root
 	}
-	dir, err := os.MkdirTemp(parent, "agentdeck-schema-probe-")
-	if err != nil {
-		return "", nil, err
-	}
-	cleanup := func() { _ = os.RemoveAll(dir) }
-	ok := false
-	defer func() {
-		if !ok {
-			cleanup()
-		}
-	}()
 	name := "agentdeck.sqlite3"
 	type sourceFile struct {
 		suffix string
@@ -82,6 +81,9 @@ func schemaProbeSnapshotAttempt(ctx context.Context, root string, verifyContent 
 		info   os.FileInfo
 	}
 	files := []sourceFile{{suffix: ""}, {suffix: "-wal"}, {suffix: "-journal"}}
+	var bytesLeft int64 = schemaContentionProbeMaxBytes
+	var totalBytes int64
+	var err error
 	for i := range files {
 		file := &files[i]
 		source := filepath.Join(root, name+file.suffix)
@@ -95,7 +97,32 @@ func schemaProbeSnapshotAttempt(ctx context.Context, root string, verifyContent 
 		if !file.info.Mode().IsRegular() {
 			return "", nil, fmt.Errorf("invalid probe source")
 		}
+		if verifyContent {
+			if file.info.Size() > bytesLeft {
+				return "", nil, errors.New("schema probe exceeds contention size limit")
+			}
+			bytesLeft -= file.info.Size()
+		}
+		totalBytes += file.info.Size()
 		file.exists = true
+	}
+	dir, err := os.MkdirTemp(parent, "agentdeck-schema-probe-")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { removeSchemaProbe(dir, clone && totalBytes >= schemaProbeAsyncCleanupBytes) }
+	ok := false
+	defer func() {
+		if !ok {
+			cleanup()
+		}
+	}()
+	for i := range files {
+		file := &files[i]
+		if !file.exists {
+			continue
+		}
+		source := filepath.Join(root, name+file.suffix)
 		target := filepath.Join(dir, name+file.suffix)
 		if clone {
 			if err := cloneSchemaProbeFile(ctx, source, target); err != nil {
@@ -150,6 +177,20 @@ func schemaProbeSnapshotAttempt(ctx context.Context, root string, verifyContent 
 	}
 	ok = true
 	return filepath.Join(dir, name), cleanup, nil
+}
+
+func removeSchemaProbe(dir string, async bool) {
+	if async {
+		// The child owns cleanup even if the desktop runner terminates the
+		// helper's process group. No SQLite connection to the snapshot remains.
+		command := exec.Command("/bin/rm", "-rf", "--", dir)
+		command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if command.Start() == nil {
+			go func() { _ = command.Wait() }()
+			return
+		}
+	}
+	_ = os.RemoveAll(dir)
 }
 
 func cloneSchemaProbeFile(ctx context.Context, source, target string) error {

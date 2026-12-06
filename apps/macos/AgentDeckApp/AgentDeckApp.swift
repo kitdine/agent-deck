@@ -186,7 +186,7 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			transport: runner,
 			notifications: notifications,
 			refreshQuotaSnapshot: { [weak coordinator] in
-				await coordinator?.requestSettingsRefresh(requiresFollowUp: false)
+				await coordinator?.requestSettingsRefresh(requiresFollowUp: true)
 			}
 		)
 		self.preferences = preferences
