@@ -229,11 +229,13 @@ func TestAntigravitySummaryOwnsProjectAndSourceGeneration(t *testing.T) {
 	if !errors.Is(err, ErrSourceChanged) || capture.Cursor != 0 {
 		t.Fatalf("advanced through a changed summary: %+v %v", capture, err)
 	}
-	if _, err = summary.Exec("UPDATE conversation_summaries SET app_data_dir=? WHERE conversation_id='redirected'", t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	if sources := nativeSources(t, home); len(sources) != 1 || !errors.Is(sources[0].ReadError, errAntigravitySummary) {
-		t.Fatalf("unadmitted app data directory: %+v", sources)
+	for _, dir := range []string{t.TempDir(), "./antigravity-cli", "../antigravity-cli", "nested/antigravity-cli"} {
+		if _, err = summary.Exec("UPDATE conversation_summaries SET app_data_dir=? WHERE conversation_id='redirected'", dir); err != nil {
+			t.Fatal(err)
+		}
+		if sources := nativeSources(t, home); len(sources) != 1 || !errors.Is(sources[0].ReadError, errAntigravitySummary) {
+			t.Fatalf("unadmitted app data directory %q: %+v", dir, sources)
+		}
 	}
 }
 

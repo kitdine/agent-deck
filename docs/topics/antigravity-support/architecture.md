@@ -30,7 +30,7 @@ created: 2026-12-01
 | --- | --- |
 | `conversation_id` | 以原字节串匹配会话及 StatusLine。检查其为单一安全文件名组件。逻辑会话键为 `(antigravity, conversation_id)`。 |
 | `workspace_uris`、`project_id` | 解析本机文件 URI（空 authority 或 localhost，拒绝凭据、查询和片段），复用物理项目归属与稳定项目键。URI 仅作项目提示或已有项目扩展发现入口。原生 ID 只作同端项目关联。 |
-| `app_data_dir` | 绝对路径须指向三个获准根之一并通过物理校验。缺省且摘要来源自身合法时使用该摘要根，错误或越界值使该来源不可用。 |
+| `app_data_dir` | 接受三个获准根的绝对路径或对应的固定目录名，两种形式均通过相同的物理校验。缺省且摘要来源自身合法时使用该摘要根，错误或越界值使该来源不可用。 |
 | `last_modified_time`、`last_user_input_time`、`step_count`、`status` | 用于摘要代次、清单时间及有证据的会话状态，非法或缺失保留未知。摘要时间和文件时间均不代替调用时间，也不单独证明一笔用量已结算。 |
 | `parent_conversation_id`、`nesting_depth`、`agent_name` | 同代父子关系的结构化提示，按 §2.2 与调用证据联合分类。 |
 | 可选 `raw_summary` | 从 `agy` 1.5.21 的 `CascadeTrajectorySummary` 有界投影字段 22 的 `BRAIN_UPDATE`（16）。字段 17 内的 `root_conversation_id` 必须等于本行会话 ID，且父 ID 为空、深度为零或缺省。只保留类型判定，跳过其余 Protobuf 内容。 |
