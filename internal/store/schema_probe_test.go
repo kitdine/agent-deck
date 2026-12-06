@@ -66,6 +66,26 @@ func TestSchemaProbeWALPreservesSource(t *testing.T) {
 	}
 }
 
+func TestPrivateSchemaProbeReadsCommittedWALWithoutCheckpointing(t *testing.T) {
+	ctx := context.Background()
+	root := antigravitySchemaAheadFixture(t, "wal", CurrentSchemaVersion+1)
+	path, cleanup, err := schemaProbeSnapshot(ctx, root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	before := probeSourceFiles(t, filepath.Dir(path))
+	if len(before["agentdeck.sqlite3-wal"]) == 0 {
+		t.Fatal("probe fixture lacks a committed WAL")
+	}
+
+	assertSchemaAhead(t, readPrivateCoreSchema(ctx, path, CurrentSchemaVersion), CurrentSchemaVersion+1)
+	after := probeSourceFiles(t, filepath.Dir(path))
+	if before["agentdeck.sqlite3"] != after["agentdeck.sqlite3"] || before["agentdeck.sqlite3-wal"] != after["agentdeck.sqlite3-wal"] {
+		t.Fatal("closing the schema probe checkpointed its private WAL")
+	}
+}
+
 func probeSourceFiles(t *testing.T, root string) map[string]string {
 	t.Helper()
 	result := map[string]string{}

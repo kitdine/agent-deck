@@ -23,6 +23,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/platform"
 	"golang.org/x/sys/unix"
 	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -511,7 +512,7 @@ func schemaAheadAtRest(ctx context.Context, stateRoot string, maxVersion int) *S
 	return ahead
 }
 
-// probeCoreSchema recovers any committed WAL frames on a private copy. Even a
+// probeCoreSchema reads committed WAL frames on a private copy. Even a
 // read-only SQLite connection to the original could change its sidecars.
 func probeCoreSchema(ctx context.Context, stateRoot string, maxVersion int, verifyContent bool) error {
 	path, cleanup, err := schemaProbeSnapshot(ctx, stateRoot, verifyContent)
@@ -519,7 +520,23 @@ func probeCoreSchema(ctx context.Context, stateRoot string, maxVersion int, veri
 		return err
 	}
 	defer cleanup()
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw"}
+	return readPrivateCoreSchema(ctx, path, maxVersion)
+}
+
+func readPrivateCoreSchema(ctx context.Context, path string, maxVersion int) error {
+	// The private directory permits WAL shared-memory setup. A read-only
+	// connection can see committed WAL without checkpointing into a large clone
+	// when it closes. Only a hot rollback journal needs a writable connection.
+	err := readProbeSchema(ctx, path, maxVersion, "ro")
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_READONLY_ROLLBACK {
+		return readProbeSchema(ctx, path, maxVersion, "rw")
+	}
+	return err
+}
+
+func readProbeSchema(ctx context.Context, path string, maxVersion int, mode string) error {
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=" + mode}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return err
