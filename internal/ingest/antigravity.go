@@ -268,13 +268,18 @@ func observeAntigravitySource(path string, observation Source, native *Antigravi
 
 // SessionCursorKey binds a transcript prefix to its selected physical log and
 // the summary facts that affect interpretation of previously parsed records.
+// antigravityReaderVersion changes when the same log bytes yield different
+// records. It is part of the cursor key, so each source is read again once.
+const antigravityReaderVersion = 2
+
 func (a *AntigravitySource) SessionCursorKey() string {
 	summary := a.Summary
 	summary.ModifiedAt, summary.UserInputAt, summary.StepCount = "", "", nil
 	data, _ := json.Marshal(struct {
 		Log, Identity string
 		Summary       AntigravitySummary
-	}{a.log, a.observation.Identity, summary})
+		Reader        int
+	}{a.log, a.observation.Identity, summary, antigravityReaderVersion})
 	digest := sha256.Sum256(data)
 	return hex.EncodeToString(digest[:])
 }
@@ -489,6 +494,29 @@ func AntigravityTime(raw string) string {
 	return at.UTC().Format(time.RFC3339Nano)
 }
 
+// antigravityVisibleText returns what the person typed or the reply they saw
+// from a record's content field. Antigravity wraps a prompt in a request
+// element and appends metadata the person did not write.
+func antigravityVisibleText(kind, content string) string {
+	if kind != "USER_INPUT" {
+		return content
+	}
+	const open, closing = "<USER_REQUEST>\n", "\n</USER_REQUEST>"
+	if !strings.HasPrefix(content, open) {
+		// An element in another position is a shape this reader does not
+		// know, and its metadata cannot be told from the prompt.
+		if strings.Contains(content, "<USER_REQUEST>") || strings.Contains(content, "<ADDITIONAL_METADATA>") {
+			return ""
+		}
+		return content
+	}
+	end := strings.LastIndex(content, closing)
+	if end < len(open) {
+		return ""
+	}
+	return content[len(open):end]
+}
+
 var antigravityModel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 type AntigravityRecord struct {
@@ -524,7 +552,9 @@ func antigravityRecord(line []byte, offset int64) AntigravityRecord {
 		if r.Step == nil {
 			return AntigravityRecord{}
 		}
-		r.Text = text("text")
+		if r.Text = text("text"); r.Text == "" {
+			r.Text = antigravityVisibleText(r.Kind, text("content"))
+		}
 	case "CHECKPOINT", "SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE":
 		return r
 	default:
@@ -559,8 +589,10 @@ type AntigravityCapture struct {
 	Append   bool
 	Conflict bool
 	// Torn counts complete lines of this read that were not JSON.
-	Torn     int
-	Validate func() error
+	Torn int
+	// Recovered counts the torn lines whose record was read from the full log.
+	Recovered int
+	Validate  func() error
 }
 
 type AntigravityCheckpoint struct {
@@ -606,7 +638,13 @@ func ResumeAntigravity(ctx context.Context, src Source, checkpoint AntigravityCh
 	if !strings.HasPrefix(checkpoint.Identity, "agy:"+a.observation.Identity+":") {
 		checkpoint.CommittedCursor, checkpoint.CommittedPrefix = 0, ""
 	}
-	capture, err := readAntigravityLog(ctx, a.paths, a.observation, checkpoint, a.fallback, restore, consume)
+	// The full log beside the primary log can still hold a record whose line
+	// the primary log tore.
+	full := ""
+	if !a.fallback && filepath.Base(a.observation.Path) == platform.AntigravityPrimaryLog {
+		full = filepath.Join(filepath.Dir(a.observation.Path), platform.AntigravityFullLog)
+	}
+	capture, err := readAntigravityLog(ctx, a.paths, a.observation, checkpoint, a.fallback, restore, consume, full)
 	if err != nil {
 		return AntigravityCapture{}, err
 	}
@@ -661,7 +699,7 @@ func (a *AntigravitySource) compareDuplicates(ctx context.Context) (bool, error)
 	return conflict, nil
 }
 
-func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, src Source, checkpoint AntigravityCheckpoint, fallback bool, restore func(), consume func(AntigravityRecord)) (AntigravityCapture, error) {
+func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, src Source, checkpoint AntigravityCheckpoint, fallback bool, restore func(), consume func(AntigravityRecord), full ...string) (AntigravityCapture, error) {
 	cursor, prefix := checkpoint.Cursor, checkpoint.Prefix
 	f, err := paths.Open(src.Path)
 	if err != nil {
@@ -691,6 +729,39 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	reader := bufio.NewReaderSize(io.NewSectionReader(f, cursor, src.Size-cursor), 64<<10)
 	recognized := appendOnly
 	torn := 0
+	// Steps are numbered in order. When the lines torn between two numbered
+	// records are exactly the steps missing between them, each torn line held
+	// one of those steps and the full log may still have it.
+	start, pending, pendingAt, recovered := cursor, int64(0), int64(0), 0
+	last, lastKnown := int64(-1), cursor == 0
+	seen := make(map[int64]bool)
+	var spare map[int64]AntigravityRecord
+	// Lines torn at the end of the log are not matched: the steps they held
+	// cannot be counted until a later numbered record, and the primary log
+	// may still append them itself.
+	recoverTorn := func(next *int64) {
+		defer func() { pending = 0 }()
+		if pending == 0 || len(full) == 0 || full[0] == "" {
+			return
+		}
+		if !lastKnown {
+			last, lastKnown = lastAntigravityStep(f, start), true
+		}
+		if *next-last-1 != pending {
+			return
+		}
+		if spare == nil {
+			spare = antigravityFullSteps(ctx, paths, full[0])
+		}
+		for step := last + 1; step <= last+pending; step++ {
+			if r, ok := spare[step]; ok && !seen[step] {
+				seen[step] = true
+				r.Offset = pendingAt
+				recovered++
+				consume(r)
+			}
+		}
+	}
 	// A torn line must not replace published content. The log may drop one
 	// only while it still begins with the bytes that were published.
 	committed := checkpoint.CommittedCursor > 0 && checkpoint.CommittedPrefix != ""
@@ -705,13 +776,27 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 		}
 		if len(line) > 0 && line[len(line)-1] == '\n' {
 			r := antigravityRecord(line, cursor)
+			step := r.Step
+			if r.Kind == "" && len(bytes.TrimSpace(line)) != 0 {
+				if json.Valid(line) {
+					step = antigravityLineStep(line)
+				} else {
+					// Antigravity can leave a record without its head. Drop
+					// that record and keep the complete ones around it.
+					torn++
+					if pending++; pending == 1 {
+						pendingAt = cursor
+					}
+				}
+			}
+			if step != nil {
+				recoverTorn(step)
+				last, lastKnown = *step, true
+				seen[*step] = true
+			}
 			if r.Kind != "" {
 				recognized = true
 				consume(r)
-			} else if len(bytes.TrimSpace(line)) != 0 && !json.Valid(line) {
-				// Antigravity can leave a record without its head. Drop that
-				// record and keep the complete ones around it.
-				torn++
 			}
 			_, _ = digest.Write(line)
 			cursor += int64(len(line))
@@ -727,7 +812,81 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	if (fallback || torn > 0) && !recognized || torn > 0 && committed && !extends {
 		return AntigravityCapture{}, errAntigravityTranscript
 	}
-	return AntigravityCapture{Cursor: cursor, Prefix: digest.proof().Digest, Append: appendOnly, Torn: torn}, nil
+	return AntigravityCapture{Cursor: cursor, Prefix: digest.proof().Digest, Append: appendOnly, Torn: torn, Recovered: recovered}, nil
+}
+
+// antigravityLineStep returns the step number of a complete record of any type.
+func antigravityLineStep(line []byte) *int64 {
+	var value struct {
+		Step *json.Number `json:"step_index"`
+	}
+	if json.Unmarshal(line, &value) != nil || value.Step == nil {
+		return nil
+	}
+	n, err := value.Step.Int64()
+	if err != nil || n < 0 {
+		return nil
+	}
+	return &n
+}
+
+// lastAntigravityStep returns the last step number before offset, or -1.
+func lastAntigravityStep(f io.ReaderAt, offset int64) int64 {
+	last := int64(-1)
+	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, offset), 64<<10)
+	for {
+		line, err := readAntigravityLine(reader)
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			if step := antigravityLineStep(line); step != nil {
+				last = *step
+			}
+		}
+		if err != nil {
+			return last
+		}
+	}
+}
+
+const antigravityFullLogLimit = 256 << 20
+
+// antigravityFullSteps reads the visible records of the full log by step. It
+// is best effort: a log that is missing, unreadable, too large, or changing
+// yields nothing, and the torn lines stay dropped.
+func antigravityFullSteps(ctx context.Context, paths platform.AntigravityPaths, path string) map[int64]AntigravityRecord {
+	steps := map[int64]AntigravityRecord{}
+	f, err := paths.Open(path)
+	if err != nil {
+		return steps
+	}
+	defer f.Close()
+	before, err := f.Stat()
+	if err != nil || before.Size() > antigravityFullLogLimit {
+		return steps
+	}
+	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, before.Size()), 64<<10)
+	for {
+		if ctx.Err() != nil {
+			return map[int64]AntigravityRecord{}
+		}
+		line, err := readAntigravityLine(reader)
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			if r := antigravityRecord(line, 0); r.Kind == "USER_INPUT" || r.Kind == "PLANNER_RESPONSE" {
+				if _, exists := steps[*r.Step]; !exists {
+					steps[*r.Step] = r
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return map[int64]AntigravityRecord{}
+		}
+	}
+	if after, err := f.Stat(); err != nil || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+		return map[int64]AntigravityRecord{}
+	}
+	return steps
 }
 
 // AntigravityGone only accepts cleanup after the current inventory reports no
