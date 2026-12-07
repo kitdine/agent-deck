@@ -592,6 +592,7 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 
 	path := filepath.Join(stateRoot, "agentdeck.sqlite3")
 	if _, statErr := os.Stat(path); statErr == nil {
+		sweepAbandonedSchemaProbes(stateRoot)
 		if err := probeCoreSchema(ctx, stateRoot, maxVersion, false); err != nil {
 			return nil, err
 		}

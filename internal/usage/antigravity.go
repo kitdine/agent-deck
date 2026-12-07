@@ -46,6 +46,9 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource) err
 		return ingest.SourceFailure(src, ingest.Validate(src))
 	}
 	prior := ingest.AntigravityCheckpoint{Identity: checkpoint.identity}
+	if checkpoint.found {
+		prior.CommittedCursor, prior.CommittedPrefix = checkpoint.cursor, checkpoint.hash
+	}
 	if reuse {
 		prior.Cursor, prior.Prefix = checkpoint.cursor, checkpoint.hash
 	}
@@ -103,6 +106,7 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource) err
 	if capture.Conflict {
 		p.r["native_conflicts"]++
 	}
+	p.r["malformed"] += capture.Torn
 	p.cursor, p.anchorHash = capture.Cursor, capture.Prefix
 	p.state.turn = cursorKey + ":" + messageClass + ":" + intent
 	p.readBytes = capture.Cursor

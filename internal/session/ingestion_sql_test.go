@@ -3,11 +3,13 @@ package session
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -86,5 +88,46 @@ func TestNewSourceAvoidsFTSDeleteButRewriteAndOrphanAreCleaned(t *testing.T) {
 	var count int
 	if err = db.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM session_documents").Scan(&count); err != nil || count != 1 {
 		t.Fatalf("documents=%d err=%v", count, err)
+	}
+}
+
+// An Antigravity source whose transcript is not recognized is never registered.
+// It must not make every round walk the FTS table for orphan projections.
+func TestUnregisteredAntigravitySourceSkipsOrphanWalk(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenSessions(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// A mixed scan still needs the set for its other new source, in either order.
+	for _, tc := range []struct {
+		clients []string
+		want    int
+	}{
+		{[]string{ingest.Antigravity}, 0},
+		{[]string{"codex"}, 1},
+		{[]string{"codex", ingest.Antigravity}, 1},
+		{[]string{ingest.Antigravity, "codex"}, 1},
+	} {
+		e := &deleteCountingExecutor{DB: db.DB}
+		paths := []source{}
+		for i, client := range tc.clients {
+			paths = append(paths, source{client: client, path: filepath.Join(t.TempDir(), fmt.Sprintf("unregistered-%d.jsonl", i))})
+		}
+		_, err := scanMode(ctx, e, paths, nil,
+			func(paths []source, each func(bool, int)) error {
+				for range paths {
+					each(false, 0)
+				}
+				return nil
+			},
+			func(map[string]bool) error { return nil }, true, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e.orphanChecks != tc.want {
+			t.Fatalf("%v: orphan checks = %d, want %d", tc.clients, e.orphanChecks, tc.want)
+		}
 	}
 }

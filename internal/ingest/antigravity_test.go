@@ -280,3 +280,127 @@ func TestAntigravityDeletionProofRecheckedAfterStagedWrite(t *testing.T) {
 		})
 	}
 }
+
+func TestAntigravityTornRecordKeepsCompleteRecords(t *testing.T) {
+	home := t.TempDir()
+	roots := fixture.Roots(t, home)
+	fixture.Row(t, fixture.Summary(t, roots[0], false), "torn", "", "")
+	// The fragment is the tail of a record whose head was lost.
+	fragment := `tion":"\"Read file\""}}]}` + "\n"
+	path := fixture.Log(t, roots[0], "torn", platform.AntigravityPrimaryLog,
+		fixture.Planner(1, 12, "")+fragment+fixture.Planner(3, 8, ""))
+	var steps []int64
+	collect := func(record AntigravityRecord) { steps = append(steps, *record.Step) }
+	src := nativeSources(t, home)[0]
+	capture, err := ReadAntigravity(t.Context(), src, AntigravityCheckpoint{}, collect)
+	if err != nil || capture.Cursor != src.Size || capture.Torn != 1 || len(steps) != 2 || steps[0] != 1 || steps[1] != 3 {
+		t.Fatalf("steps = %v, capture = %+v, err = %v", steps, capture, err)
+	}
+	// A torn line appended later does not discard the stored prefix.
+	fixture.Append(t, path, fragment+fixture.Planner(5, 4, ""))
+	steps = nil
+	checkpoint := AntigravityCheckpoint{Identity: src.Identity, Cursor: capture.Cursor, Prefix: capture.Prefix}
+	next, err := ReadAntigravity(t.Context(), nativeSources(t, home)[0], checkpoint, collect)
+	if err != nil || !next.Append || len(steps) != 1 || steps[0] != 5 {
+		t.Fatalf("append steps = %v, capture = %+v, err = %v", steps, next, err)
+	}
+
+	// The outcome of an append that holds only a torn line follows the stored prefix.
+	fixture.Append(t, path, fragment)
+	checkpoint = AntigravityCheckpoint{Identity: src.Identity, Cursor: next.Cursor, Prefix: next.Prefix}
+	steps = nil
+	if last, err := ReadAntigravity(t.Context(), nativeSources(t, home)[0], checkpoint, collect); err != nil || !last.Append || last.Torn != 1 || len(steps) != 0 {
+		t.Fatalf("torn-only append: steps = %v, capture = %+v, err = %v", steps, last, err)
+	}
+
+	fixture.Row(t, fixture.Summary(t, roots[2], false), "headless", "", "")
+	fixture.Log(t, roots[2], "headless", platform.AntigravityPrimaryLog, fragment+fixture.Planner(2, 6, ""))
+	fixture.Row(t, fixture.Summary(t, roots[1], false), "noise", "", "")
+	fixture.Log(t, roots[1], "noise", platform.AntigravityPrimaryLog, fragment+"{\"type\":\"UNKNOWN\"}\n")
+	checked := 0
+	for _, source := range nativeSources(t, home) {
+		if source.Native == nil {
+			continue
+		}
+		steps = nil
+		_, err := ReadAntigravity(t.Context(), source, AntigravityCheckpoint{}, collect)
+		switch source.Native.Summary.ID {
+		case "headless":
+			if err != nil || len(steps) != 1 || steps[0] != 2 {
+				t.Fatalf("a torn first line hid the record after it: %v, %v", steps, err)
+			}
+		case "noise":
+			if !errors.Is(err, errAntigravityTranscript) {
+				t.Fatalf("a file with no recognized record was accepted: %v", err)
+			}
+		default:
+			continue
+		}
+		checked++
+	}
+	if checked != 2 {
+		t.Fatalf("checked %d of the headless and noise sources", checked)
+	}
+}
+
+func TestAntigravityTornLineCannotReplacePublishedContent(t *testing.T) {
+	home := t.TempDir()
+	root := fixture.Roots(t, home)[0]
+	fixture.Row(t, fixture.Summary(t, root, false), "kept", "", "")
+	fragment := `tion":"\"Read file\""}}]}` + "\n"
+	published := fixture.Planner(1, 12, "")
+	fixture.Log(t, root, "kept", platform.AntigravityPrimaryLog, published)
+	var steps []int64
+	collect := func(record AntigravityRecord) { steps = append(steps, *record.Step) }
+	src := nativeSources(t, home)[0]
+	first, err := ReadAntigravity(t.Context(), src, AntigravityCheckpoint{}, collect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A full replay clears the cursor and keeps the proof of what was published.
+	replay := AntigravityCheckpoint{Identity: src.Identity, CommittedCursor: first.Cursor, CommittedPrefix: first.Prefix}
+
+	fixture.Log(t, root, "kept", platform.AntigravityPrimaryLog, fragment+fixture.Planner(9, 4, ""))
+	if _, err := ReadAntigravity(t.Context(), nativeSources(t, home)[0], replay, collect); !errors.Is(err, errAntigravityTranscript) {
+		t.Fatalf("a rewritten log with a torn line replaced published content: %v", err)
+	}
+
+	// A file shorter than the published content never extends it.
+	fixture.Log(t, root, "kept", platform.AntigravityPrimaryLog, "x\n"+`{"type":"CHECKPOINT"}`+"\n")
+	if _, err := ReadAntigravity(t.Context(), nativeSources(t, home)[0], replay, func(AntigravityRecord) {}); !errors.Is(err, errAntigravityTranscript) {
+		t.Fatalf("a shorter rewritten log with a torn line was accepted: %v", err)
+	}
+
+	fixture.Log(t, root, "kept", platform.AntigravityPrimaryLog, published+fragment+fixture.Planner(3, 8, ""))
+	steps = nil
+	if _, err := ReadAntigravity(t.Context(), nativeSources(t, home)[0], replay, collect); err != nil || len(steps) != 2 || steps[1] != 3 {
+		t.Fatalf("a replay that extends published content was rejected: %v, %v", steps, err)
+	}
+}
+
+func TestAntigravityTornLineInANewlySelectedLogIsSkipped(t *testing.T) {
+	home := t.TempDir()
+	root := fixture.Roots(t, home)[0]
+	fixture.Row(t, fixture.Summary(t, root, false), "moved", "", "")
+	fixture.Log(t, root, "moved", platform.AntigravityFullLog, fixture.Planner(1, 12, ""))
+	var steps []int64
+	collect := func(record AntigravityRecord) {
+		if record.Step != nil {
+			steps = append(steps, *record.Step)
+		}
+	}
+	src := nativeSources(t, home)[0]
+	first, err := ReadAntigravity(t.Context(), src, AntigravityCheckpoint{}, collect)
+	if err != nil || !src.Native.fallback {
+		t.Fatalf("fallback read: %+v, %v", src.Native, err)
+	}
+	stored := AntigravityCheckpoint{Identity: src.Identity, CommittedCursor: first.Cursor, CommittedPrefix: first.Prefix}
+	// The main log appears later. The stored proof describes the fallback file.
+	fixture.Log(t, root, "moved", platform.AntigravityPrimaryLog,
+		`{"type":"CHECKPOINT"}`+"\n"+fixture.Planner(1, 12, "")+`tion":"\"Read file\""}}]}`+"\n"+fixture.Planner(3, 8, ""))
+	steps = nil
+	capture, err := ReadAntigravity(t.Context(), nativeSources(t, home)[0], stored, collect)
+	if err != nil || capture.Torn != 1 || len(steps) != 2 {
+		t.Fatalf("a torn line in the newly selected log made it unreadable: %v, %+v, %v", steps, capture, err)
+	}
+}

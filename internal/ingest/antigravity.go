@@ -558,6 +558,8 @@ type AntigravityCapture struct {
 	Prefix   string
 	Append   bool
 	Conflict bool
+	// Torn counts complete lines of this read that were not JSON.
+	Torn     int
 	Validate func() error
 }
 
@@ -566,6 +568,10 @@ type AntigravityCheckpoint struct {
 	Identity string
 	Cursor   int64
 	Prefix   string
+	// CommittedCursor and CommittedPrefix prove the content already published
+	// for this source. They stay set when Cursor is cleared for a full replay.
+	CommittedCursor int64
+	CommittedPrefix string
 }
 
 func ReadAntigravity(ctx context.Context, src Source, checkpoint AntigravityCheckpoint, consume func(AntigravityRecord)) (AntigravityCapture, error) {
@@ -595,7 +601,12 @@ func ResumeAntigravity(ctx context.Context, src Source, checkpoint AntigravityCh
 			return AntigravityCapture{}, err
 		}
 	}
-	capture, err := readAntigravityLog(ctx, a.paths, a.observation, checkpoint.Cursor, checkpoint.Prefix, a.fallback, restore, consume)
+	// The proof describes the log file that was selected when it was stored.
+	// Another file selected since then is read as a first observation.
+	if !strings.HasPrefix(checkpoint.Identity, "agy:"+a.observation.Identity+":") {
+		checkpoint.CommittedCursor, checkpoint.CommittedPrefix = 0, ""
+	}
+	capture, err := readAntigravityLog(ctx, a.paths, a.observation, checkpoint, a.fallback, restore, consume)
 	if err != nil {
 		return AntigravityCapture{}, err
 	}
@@ -621,7 +632,7 @@ func (a *AntigravitySource) compareDuplicates(ctx context.Context) (bool, error)
 		return antigravityStepEvidence{r.At, r.Model, count(r.Input), count(r.CacheRead), count(r.Output)}
 	}
 	steps := make(map[int64]antigravityStepEvidence)
-	_, err := readAntigravityLog(ctx, a.paths, a.observation, 0, "", a.fallback, nil, func(r AntigravityRecord) {
+	_, err := readAntigravityLog(ctx, a.paths, a.observation, AntigravityCheckpoint{}, a.fallback, nil, func(r AntigravityRecord) {
 		if r.Kind == "PLANNER_RESPONSE" && r.At != "" {
 			if _, exists := steps[*r.Step]; !exists {
 				steps[*r.Step] = evidence(r)
@@ -634,7 +645,7 @@ func (a *AntigravitySource) compareDuplicates(ctx context.Context) (bool, error)
 	conflict := false
 	differs := func(left, right string) bool { return left != "" && right != "" && left != right }
 	for _, source := range a.duplicates {
-		_, err := readAntigravityLog(ctx, a.paths, source, 0, "", a.fallback, nil, func(r AntigravityRecord) {
+		_, err := readAntigravityLog(ctx, a.paths, source, AntigravityCheckpoint{}, a.fallback, nil, func(r AntigravityRecord) {
 			if r.Kind != "PLANNER_RESPONSE" {
 				return
 			}
@@ -650,7 +661,8 @@ func (a *AntigravitySource) compareDuplicates(ctx context.Context) (bool, error)
 	return conflict, nil
 }
 
-func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, src Source, cursor int64, prefix string, fallback bool, restore func(), consume func(AntigravityRecord)) (AntigravityCapture, error) {
+func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, src Source, checkpoint AntigravityCheckpoint, fallback bool, restore func(), consume func(AntigravityRecord)) (AntigravityCapture, error) {
+	cursor, prefix := checkpoint.Cursor, checkpoint.Prefix
 	f, err := paths.Open(src.Path)
 	if err != nil {
 		return AntigravityCapture{}, err
@@ -678,6 +690,11 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	// is read again on the next observation without storing raw fragments.
 	reader := bufio.NewReaderSize(io.NewSectionReader(f, cursor, src.Size-cursor), 64<<10)
 	recognized := appendOnly
+	torn := 0
+	// A torn line must not replace published content. The log may drop one
+	// only while it still begins with the bytes that were published.
+	committed := checkpoint.CommittedCursor > 0 && checkpoint.CommittedPrefix != ""
+	extends := appendOnly
 	for {
 		if err = ctx.Err(); err != nil {
 			return AntigravityCapture{}, err
@@ -692,19 +709,25 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 				recognized = true
 				consume(r)
 			} else if len(bytes.TrimSpace(line)) != 0 && !json.Valid(line) {
-				return AntigravityCapture{}, errAntigravityTranscript
+				// Antigravity can leave a record without its head. Drop that
+				// record and keep the complete ones around it.
+				torn++
 			}
 			_, _ = digest.Write(line)
 			cursor += int64(len(line))
+			if committed && !extends && cursor == checkpoint.CommittedCursor {
+				extends = digest.proof().Digest == checkpoint.CommittedPrefix
+			}
 		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
 	}
-	if fallback && !recognized {
+	// A full read with torn lines and no recognized record is not a transcript.
+	if (fallback || torn > 0) && !recognized || torn > 0 && committed && !extends {
 		return AntigravityCapture{}, errAntigravityTranscript
 	}
-	return AntigravityCapture{Cursor: cursor, Prefix: digest.proof().Digest, Append: appendOnly}, nil
+	return AntigravityCapture{Cursor: cursor, Prefix: digest.proof().Digest, Append: appendOnly, Torn: torn}, nil
 }
 
 // AntigravityGone only accepts cleanup after the current inventory reports no
