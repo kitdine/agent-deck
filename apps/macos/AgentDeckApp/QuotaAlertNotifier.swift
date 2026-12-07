@@ -152,8 +152,10 @@ private func withQuotaEpoch(_ root: URL, client: String, deadline: ContinuousClo
 		guard fstatat(dir, "." + name + ".pending", &pending, AT_SYMLINK_NOFOLLOW) == -1, errno == ENOENT else { return nil }
 		var bytes = [UInt8](repeating: 0, count: 16)
 		let count = bytes.withUnsafeMutableBytes { fgetxattr(dir, "user.agentdeck." + prefix + "-lock", $0.baseAddress, $0.count, 0, 0) }
-		guard count == 16, bytes.prefix(8).reduce(UInt64(0), { ($0 << 8) | UInt64($1) }) == UInt64(bitPattern: Int64(guardInfo.st_dev)),
-		      bytes.suffix(8).reduce(UInt64(0), { ($0 << 8) | UInt64($1) }) == guardInfo.st_ino else { return nil }
+		// The binding names an inode of this directory. A volume's device
+		// number can differ after a restart, so the recorded one is not
+		// compared; the entry was read from the directory holding the binding.
+		guard count == 16, bytes.suffix(8).reduce(UInt64(0), { ($0 << 8) | UInt64($1) }) == guardInfo.st_ino else { return nil }
 		return "\(UInt64(bitPattern: Int64(held.st_dev))):\(held.st_ino)"
 	}
 	guard let identity = verifiedRootID(), inTime() else { return }

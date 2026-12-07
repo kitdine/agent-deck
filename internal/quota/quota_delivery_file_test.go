@@ -547,3 +547,39 @@ func TestQuotaDeliveryProcessDeathDuringSetup(t *testing.T) {
 		})
 	}
 }
+
+// A volume's device number can differ after a restart. The binding names an
+// inode of the state root, so a recorded device number that no longer matches
+// must not make the guard unavailable; a different inode still does.
+func TestQuotaDeliveryBindingSurvivesAnotherDeviceNumber(t *testing.T) {
+	ctx, r, lock := refreshFixture(t)
+	c := startIdentityCycle(t, ctx, r.store, lock, time.Now())
+	g, err := r.store.reconcileQuotaDelivery(ctx, c, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := unix.Open(r.root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(dir)
+	recorded := g.inode
+	binary.BigEndian.PutUint64(recorded[:8], binary.BigEndian.Uint64(recorded[:8])+1)
+	if err := unix.Fsetxattr(dir, deliveryAttr, recorded[:], unix.XATTR_REPLACE); err != nil {
+		t.Fatal(err)
+	}
+	again, err := r.store.reconcileQuotaDelivery(ctx, c, r)
+	if err != nil || again == nil || again.inode != g.inode {
+		t.Fatalf("guard after the device number changed = %v, %v", again, err)
+	}
+	if err := again.locked(ctx, func(heldDeliveryGuard) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	binary.BigEndian.PutUint64(recorded[8:], binary.BigEndian.Uint64(recorded[8:])+1)
+	if err := unix.Fsetxattr(dir, deliveryAttr, recorded[:], unix.XATTR_REPLACE); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := r.store.reconcileQuotaDelivery(ctx, c, r); other != nil || !errors.Is(err, ErrQuotaDeliveryUnavailable) {
+		t.Fatalf("guard bound to another inode = %v, %v", other, err)
+	}
+}

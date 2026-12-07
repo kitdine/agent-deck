@@ -55,6 +55,14 @@ func (names deliveryLayout) binding(dir int) (id deliveryInode, present bool, er
 	if err != nil || n != len(id) {
 		return id, false, ErrQuotaDeliveryUnavailable
 	}
+	// The binding names an inode of this directory. A volume's device number
+	// can differ after a restart, so the recorded one is not compared: the
+	// directory the attribute is read from supplies the current number.
+	var st unix.Stat_t
+	if unix.Fstat(dir, &st) != nil {
+		return id, false, ErrQuotaDeliveryUnavailable
+	}
+	binary.BigEndian.PutUint64(id[:8], uint64(st.Dev))
 	return id, true, nil
 }
 
