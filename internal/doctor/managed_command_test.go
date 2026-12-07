@@ -391,3 +391,31 @@ func TestAntigravityCaptureCheckReportsAnUnregisteredCapture(t *testing.T) {
 		}
 	}
 }
+
+// A delivery guard that can no longer be used stops a client's quota from
+// updating; a root without one reports nothing.
+func TestQuotaDeliveryChecksReportAnUnusableGuard(t *testing.T) {
+	root := t.TempDir()
+	on := captureSwitches{"quota.probe": "on", "quota.probe.clients": "codex,claude,antigravity"}
+	if checks := quotaDeliveryChecks(context.Background(), on, root); len(checks) != 0 {
+		t.Fatalf("checks without a guard = %+v", checks)
+	}
+	// A lock file with no binding is a guard that every refresh refuses.
+	if err := os.WriteFile(filepath.Join(root, "quota-delivery.lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A client whose quota is not read has no check: a manual refresh
+	// would not reach its guard.
+	for name, off := range map[string]captureSwitches{
+		"reading off":  {"quota.probe": "off", "quota.probe.clients": "codex,claude"},
+		"not selected": {"quota.probe": "on", "quota.probe.clients": "codex"},
+	} {
+		if checks := quotaDeliveryChecks(context.Background(), off, root); len(checks) != 0 {
+			t.Fatalf("%s: checks = %+v", name, checks)
+		}
+	}
+	checks := quotaDeliveryChecks(context.Background(), on, root)
+	if len(checks) != 1 || checks[0].Name != "claude_quota_delivery" || checks[0].Status != "warning" || checks[0].Code != "quota_delivery_unavailable" || checks[0].Recovery != quotaDeliveryRecovery {
+		t.Fatalf("checks = %+v", checks)
+	}
+}

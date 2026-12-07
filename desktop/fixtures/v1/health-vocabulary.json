@@ -1,6 +1,8 @@
 {
   "names": [
     "antigravity_capture",
+    "antigravity_quota_delivery",
+    "claude_quota_delivery",
     "database",
     "database_integrity",
     "extensions",

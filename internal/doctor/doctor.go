@@ -132,6 +132,9 @@ func (s Service) Check(ctx context.Context, full bool) (Report, error) {
 	if check, ok := antigravityCaptureCheck(ctx, database, s.Home, s.StateRoot); ok {
 		report.add(check)
 	}
+	for _, check := range quotaDeliveryChecks(ctx, database, s.StateRoot) {
+		report.add(check)
+	}
 	if full {
 		integrity, err := database.IntegrityCheck(ctx)
 		if err != nil {

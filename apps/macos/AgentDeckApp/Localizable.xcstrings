@@ -1942,6 +1942,54 @@
         }
       }
     },
+    "Claude quota updates": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude quota updates"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude 额度更新"
+          }
+        }
+      }
+    },
+    "Antigravity quota updates": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity quota updates"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 额度更新"
+          }
+        }
+      }
+    },
+    "AgentDeck's quota lock file was replaced or damaged, so new quota readings are not saved.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AgentDeck's quota lock file was replaced or damaged, so new quota readings are not saved."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AgentDeck 的额度锁文件被替换或损坏，新的额度读数无法保存。"
+          }
+        }
+      }
+    },
     "Antigravity quota capture": {
       "localizations": {
         "en": {

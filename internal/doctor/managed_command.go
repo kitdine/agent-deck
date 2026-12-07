@@ -145,3 +145,39 @@ func antigravityCaptureCheck(ctx context.Context, settings quota.SettingReader, 
 	}
 	return check, true
 }
+
+// A refresh the person asks for sets an unusable guard up again.
+const quotaDeliveryRecovery = "agentdeck desktop quota-refresh --manual --format json"
+
+// quotaDeliveryChecks reports the quota delivery guard of each client whose
+// quota is being read, once it has been set up. One that can no longer be used
+// refuses every commit of that client's quota readings, so the stored readings
+// stop changing with no other sign. A client that is not read has no check:
+// its guard does nothing, and a manual refresh would not reach it.
+func quotaDeliveryChecks(ctx context.Context, settings quota.SettingReader, stateRoot string) []Check {
+	current, err := quota.LoadSettings(ctx, settings)
+	if err != nil || !current.ProbeEnabled {
+		return nil
+	}
+	var checks []Check
+	for _, check := range []struct {
+		client quota.Client
+		check  Check
+	}{
+		{quota.ClientClaude, Check{Name: "claude_quota_delivery", Status: "ok"}},
+		{quota.ClientAntigravity, Check{Name: "antigravity_quota_delivery", Status: "ok"}},
+	} {
+		if !current.ClientEnabled(check.client) {
+			continue
+		}
+		present, usable := quota.DeliveryGuardUsable(stateRoot, check.client)
+		if !present {
+			continue
+		}
+		if !usable {
+			check.check.Status, check.check.Code, check.check.Recovery = "warning", "quota_delivery_unavailable", quotaDeliveryRecovery
+		}
+		checks = append(checks, check.check)
+	}
+	return checks
+}
