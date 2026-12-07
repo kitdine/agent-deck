@@ -290,6 +290,9 @@ enum DesktopCopy {
 	static let healthCheckNameKeys: [String: String] = [
 		"installation": "Installation",
 		"managed_command_owner": "Hook command owner",
+		"antigravity_capture": "Antigravity quota capture",
+		"claude_quota_delivery": "Claude quota updates",
+		"antigravity_quota_delivery": "Antigravity quota updates",
 		"state": "State",
 		"state_permissions": "State file permissions",
 		"state_lock": healthStateLock,
@@ -328,6 +331,8 @@ enum DesktopCopy {
 	static let healthCodeCauseKeys: [String: String] = [
 		"not_installed": "This copy is not installed; isolated state is in use.",
 		"managed_command_owner_mismatch": "The Hook command belongs to another AgentDeck installation.",
+		"quota_delivery_unavailable": "AgentDeck's quota lock file was replaced or damaged, so new quota readings are not saved.",
+		"antigravity_capture_inactive": "Antigravity's settings no longer hold AgentDeck's status-line command, so no quota is captured.",
 		"launchservices_conflict": "macOS also has another build of AgentDeck registered, usually a development or backup copy.",
 		"launchservices_stale": "macOS still has an AgentDeck copy registered that no longer exists.",
 		"launchservices_unknown": "The app registration could not be fully read.",

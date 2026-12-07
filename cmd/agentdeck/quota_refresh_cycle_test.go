@@ -300,7 +300,17 @@ func TestDesktopQuotaIndependentGuardPartialWarning(t *testing.T) {
 			if e := json.Unmarshal(out.Bytes(), &env); e != nil {
 				t.Fatal(e)
 			}
-			if mode == "held-during-usage" {
+			// The refresh was asked for by the person, so a guard found unusable
+			// before the cycle is set up again; one damaged mid-cycle is not.
+			rebuilt := mode == "missing" || mode == "replaced"
+			if rebuilt {
+				if env.Partial || len(env.Warnings) != 0 {
+					t.Fatal("a manual refresh did not set the guard up again:", out.String())
+				}
+				if present, usable := quota.DeliveryGuardUsable(state, quota.ClientClaude); !present || !usable {
+					t.Fatalf("guard after the manual refresh: %v, %v", present, usable)
+				}
+			} else if mode == "held-during-usage" {
 				if env.Partial || len(env.Warnings) != 0 || len(env.Data.Alerts) != 2 || env.Data.StateRootID == "" {
 					t.Fatal("a held but valid guard must still vouch for the result:", out.String())
 				}
@@ -308,7 +318,7 @@ func TestDesktopQuotaIndependentGuardPartialWarning(t *testing.T) {
 				t.Fatal(out.String())
 			}
 			wantClaudeCalls := before.claudeCalls
-			if duringUsage {
+			if duringUsage || rebuilt {
 				wantClaudeCalls++
 			}
 			if fake.claudeCalls != wantClaudeCalls || fake.codexCalls != before.codexCalls+1 {

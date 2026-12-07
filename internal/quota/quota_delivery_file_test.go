@@ -263,6 +263,10 @@ func TestQuotaDeliveryRefusesRebind(t *testing.T) {
 				}
 				return string(b[:n])
 			}
+			// The read-only report agrees with the guard on every refused state.
+			if present, usable := DeliveryGuardUsable(r.root, ClientClaude); !present || usable {
+				t.Fatalf("a refused guard is reported as %v, %v", present, usable)
+			}
 			before := attr()
 			if newGuard, e := r.store.reconcileQuotaDelivery(ctx, c, r); newGuard != nil || !errors.Is(e, ErrQuotaDeliveryUnavailable) {
 				t.Fatalf("refreshed invalid guard: %v", e)
@@ -475,6 +479,11 @@ func TestQuotaDeliveryProcessDeathDuringSetup(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
+			// A setup that died part way can resume, so it is never a guard
+			// the manual rebuild may remove.
+			if present, usable := DeliveryGuardUsable(root, ClientClaude); !present || !usable {
+				t.Fatalf("an interrupted setup is reported as %v, %v", present, usable)
+			}
 			s, c := open(t, root)
 			if idx == 2 {
 				// The child exited after XATTR_CREATE but before fsync(root).
@@ -545,5 +554,206 @@ func TestQuotaDeliveryProcessDeathDuringSetup(t *testing.T) {
 			}
 			checkEpochImage(t, filepath.Join(root, quotaEpochName), 0)
 		})
+	}
+}
+
+// A volume's device number can differ after a restart. The binding names an
+// inode of the state root, so a recorded device number that no longer matches
+// must not make the guard unavailable; a different inode still does.
+func TestQuotaDeliveryBindingSurvivesAnotherDeviceNumber(t *testing.T) {
+	ctx, r, lock := refreshFixture(t)
+	c := startIdentityCycle(t, ctx, r.store, lock, time.Now())
+	if present, _ := DeliveryGuardUsable(r.root, ClientClaude); present {
+		t.Fatal("a guard is reported before any was set up")
+	}
+	g, err := r.store.reconcileQuotaDelivery(ctx, c, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if present, usable := DeliveryGuardUsable(r.root, ClientClaude); !present || !usable {
+		t.Fatalf("a new guard is reported as %v, %v", present, usable)
+	}
+	if present, _ := DeliveryGuardUsable(r.root, ClientAntigravity); present {
+		t.Fatal("the other client's guard is reported")
+	}
+	dir, err := unix.Open(r.root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(dir)
+	recorded := g.inode
+	binary.BigEndian.PutUint64(recorded[:8], binary.BigEndian.Uint64(recorded[:8])+1)
+	if err := unix.Fsetxattr(dir, deliveryAttr, recorded[:], unix.XATTR_REPLACE); err != nil {
+		t.Fatal(err)
+	}
+	again, err := r.store.reconcileQuotaDelivery(ctx, c, r)
+	if err != nil || again == nil || again.inode != g.inode {
+		t.Fatalf("guard after the device number changed = %v, %v", again, err)
+	}
+	if err := again.locked(ctx, func(heldDeliveryGuard) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if present, usable := DeliveryGuardUsable(r.root, ClientClaude); !present || !usable {
+		t.Fatalf("after the device number changed the guard is reported as %v, %v", present, usable)
+	}
+	binary.BigEndian.PutUint64(recorded[8:], binary.BigEndian.Uint64(recorded[8:])+1)
+	if err := unix.Fsetxattr(dir, deliveryAttr, recorded[:], unix.XATTR_REPLACE); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := r.store.reconcileQuotaDelivery(ctx, c, r); other != nil || !errors.Is(err, ErrQuotaDeliveryUnavailable) {
+		t.Fatalf("guard bound to another inode = %v, %v", other, err)
+	}
+	if present, usable := DeliveryGuardUsable(r.root, ClientClaude); !present || usable {
+		t.Fatalf("a guard bound to another inode is reported as %v, %v", present, usable)
+	}
+}
+
+// A guard whose binding no longer matches stays refused on scheduled
+// refreshes. A refresh the person asked for sets it up again, with the
+// committed generation, because nothing else can.
+func TestManualRefreshRebuildsAnUnusableDeliveryGuard(t *testing.T) {
+	ctx, r, lock := refreshFixture(t)
+	c := startIdentityCycle(t, ctx, r.store, lock, time.Now())
+	g, err := r.store.reconcileQuotaDelivery(ctx, c, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := unix.Open(r.root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(dir)
+	before, ok := readQuotaEpoch(dir)
+	if !ok {
+		t.Fatal("no epoch was published")
+	}
+	other := g.inode
+	binary.BigEndian.PutUint64(other[8:], binary.BigEndian.Uint64(other[8:])+1)
+	if err := unix.Fsetxattr(dir, deliveryAttr, other[:], unix.XATTR_REPLACE); err != nil {
+		t.Fatal(err)
+	}
+	s := Scheduler{Store: r.store}
+	if again, err := s.reconcileDelivery(ctx, c, r, ClientClaude, TriggerBackground); again != nil || !errors.Is(err, ErrQuotaDeliveryUnavailable) {
+		t.Fatalf("a scheduled refresh rebuilt the guard: %v, %v", again, err)
+	}
+	if present, usable := DeliveryGuardUsable(r.root, ClientClaude); !present || usable {
+		t.Fatalf("after a scheduled refresh the guard is %v, %v", present, usable)
+	}
+	rebuilt, err := s.reconcileDelivery(ctx, c, r, ClientClaude, TriggerManual)
+	if err != nil || rebuilt == nil {
+		t.Fatalf("a manual refresh left the guard unusable: %v", err)
+	}
+	if err := rebuilt.locked(ctx, func(heldDeliveryGuard) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if present, usable := DeliveryGuardUsable(r.root, ClientClaude); !present || !usable {
+		t.Fatalf("the rebuilt guard is %v, %v", present, usable)
+	}
+	if after, ok := readQuotaEpoch(dir); !ok || after != before {
+		t.Fatalf("epoch after the rebuild = %v, %v, want %v", after, ok, before)
+	}
+	// A usable guard is left as it is.
+	kept, err := s.reconcileDelivery(ctx, c, r, ClientClaude, TriggerManual)
+	if err != nil || kept == nil || kept.inode != rebuilt.inode {
+		t.Fatalf("a usable guard was replaced: %v, %v", kept, err)
+	}
+}
+
+// The rebuild removes files only from a guard its own files show to be
+// unusable. A guard refused for another reason keeps them.
+func TestManualRefreshKeepsAGuardRefusedForAnotherReason(t *testing.T) {
+	ctx, r, lock := refreshFixture(t)
+	c := startIdentityCycle(t, ctx, r.store, lock, time.Now())
+	g, err := r.store.reconcileQuotaDelivery(ctx, c, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The generation file cannot be replaced, so reconciliation is refused
+	// while the lock file and its binding still agree.
+	epoch := filepath.Join(r.root, quotaEpochName)
+	if err := os.Remove(epoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(epoch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if present, usable := DeliveryGuardUsable(r.root, ClientClaude); !present || !usable {
+		t.Fatalf("the guard's own files are reported as %v, %v", present, usable)
+	}
+	s := Scheduler{Store: r.store}
+	if again, err := s.reconcileDelivery(ctx, c, r, ClientClaude, TriggerManual); again != nil || !errors.Is(err, ErrQuotaDeliveryUnavailable) {
+		t.Fatalf("reconciliation = %v, %v", again, err)
+	}
+	dir, err := unix.Open(r.root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(dir)
+	if id, bound, err := deliveryBinding(dir); err != nil || !bound || id != g.inode {
+		t.Fatalf("binding after the refused refresh = %v, %v, %v", id, bound, err)
+	}
+	if st, live, err := deliveryEntry(dir, deliveryName); err != nil || !live || deliveryID(&st) != g.inode {
+		t.Fatalf("lock file after the refused refresh: %v, %v", live, err)
+	}
+}
+
+// A stray staged file makes the guard unusable; the rebuild removes it too.
+func TestManualRefreshRebuildsAGuardWithAStrayStagedFile(t *testing.T) {
+	ctx, r, lock := refreshFixture(t)
+	c := startIdentityCycle(t, ctx, r.store, lock, time.Now())
+	if _, err := r.store.reconcileQuotaDelivery(ctx, c, r); err != nil {
+		t.Fatal(err)
+	}
+	// Not a private file, so a later setup cannot adopt and remove it itself.
+	if err := os.WriteFile(filepath.Join(r.root, deliveryPending), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(r.root, deliveryPending), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if present, usable := DeliveryGuardUsable(r.root, ClientClaude); !present || usable {
+		t.Fatalf("a guard with a stray staged file is reported as %v, %v", present, usable)
+	}
+	rebuilt, err := (Scheduler{Store: r.store}).reconcileDelivery(ctx, c, r, ClientClaude, TriggerManual)
+	if err != nil || rebuilt == nil {
+		t.Fatalf("manual refresh: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(r.root, deliveryPending)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the staged file is still there: %v", err)
+	}
+	if present, usable := DeliveryGuardUsable(r.root, ClientClaude); !present || !usable {
+		t.Fatalf("the rebuilt guard is %v, %v", present, usable)
+	}
+}
+
+// Nothing is removed by a cycle that no longer holds the refresh lock.
+func TestManualRefreshRemovesNothingWithoutTheRefreshLock(t *testing.T) {
+	ctx, r, lock := refreshFixture(t)
+	c := startIdentityCycle(t, ctx, r.store, lock, time.Now())
+	g, err := r.store.reconcileQuotaDelivery(ctx, c, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := unix.Open(r.root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(dir)
+	other := g.inode
+	binary.BigEndian.PutUint64(other[8:], binary.BigEndian.Uint64(other[8:])+1)
+	if err := unix.Fsetxattr(dir, deliveryAttr, other[:], unix.XATTR_REPLACE); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(r.root, "quota-refresh.lock")); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := (Scheduler{Store: r.store}).reconcileDelivery(ctx, c, r, ClientClaude, TriggerManual); again != nil || !errors.Is(err, ErrQuotaDeliveryUnavailable) {
+		t.Fatalf("reconciliation without the refresh lock = %v, %v", again, err)
+	}
+	if st, live, err := deliveryEntry(dir, deliveryName); err != nil || !live || deliveryID(&st) != g.inode {
+		t.Fatalf("lock file after the refused refresh: %v, %v", live, err)
+	}
+	if id, bound, err := deliveryBinding(dir); err != nil || !bound || id != other {
+		t.Fatalf("binding after the refused refresh = %v, %v, %v", id, bound, err)
 	}
 }

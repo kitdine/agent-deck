@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/quota"
 )
 
@@ -69,7 +70,7 @@ func TestAntigravityPricingPrefersExactIDsAndAliasesThenOneReasoningSuffix(t *te
 			event := antigravityPricingEvent(test.slug, test.at, 1_000_000, 0, 0, "")
 			got := (invocationRules{}).catalogPrice(catalog, event, test.at, eventAttribution{})
 			if got.ObservedModel != test.slug || got.PricedModel != test.priced || got.ExecutedTier != "standard" ||
-				got.Subscription.Channel != "unknown" {
+				got.Subscription.Channel != "personal_subscription" {
 				t.Fatalf("invocation = %+v", got)
 			}
 			if test.amount == "" {
@@ -141,7 +142,28 @@ func TestAntigravityPricingUsesOnlyHistoricalChannelAndNoChatGPTPolicy(t *testin
 	}
 	event.Facts.ObservedAt = at.Add(time.Minute).Format(time.RFC3339Nano)
 	got = read.evaluate(event, at, foreignRoute)
-	if got.Subscription.Channel != "unknown" || got.APIEquivalent.Amount == nil {
-		t.Fatalf("current/unbound route changed historical pricing: %+v", got)
+	// Evidence that is not bound to the call proves no API key, so the call
+	// keeps the native sign-in's subscription.
+	if got.Subscription.Channel != "personal_subscription" || got.Subscription.Status != "included" || got.APIEquivalent.Amount == nil {
+		t.Fatalf("unbound evidence changed the default channel: %+v", got)
+	}
+	event.Facts.Pricing = nil
+	if got = read.evaluate(event, at, eventAttribution{}); got.Subscription.Channel != "personal_subscription" ||
+		quotaCall(got, at, antigravityOfficialRoute()).Eligibility != quota.EligibilityIncluded {
+		t.Fatalf("a call without channel evidence = %+v", got.Subscription)
+	}
+}
+
+// Antigravity runs on its native sign-in, which the built-in official provider
+// stands for, as it does for the other clients.
+func TestAntigravityEventsAreAttributedToTheOfficialProvider(t *testing.T) {
+	var event storedEvent
+	event.Client = ingest.Antigravity
+	attribution, err := readPriceResolver{}.priceForEvent(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attribution.provider != "official" || attribution.quality != "exact" || attribution.reason != attributionReasonEffectiveRoute || !attribution.spendEligible {
+		t.Fatalf("antigravity attribution = %+v", attribution)
 	}
 }

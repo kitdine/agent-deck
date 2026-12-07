@@ -3945,7 +3945,7 @@ func exactRunRoute(event storedEvent) (provider, multiplier string, err error) {
 func (r readPriceResolver) priceForEvent(event storedEvent) (eventAttribution, error) {
 	attribution := unattributedPricingRoute()
 	if event.Client == ingest.Antigravity {
-		return attribution, nil
+		return antigravityOfficialRoute(), nil
 	}
 	if event.runID.Valid && event.runExact.Valid && event.runExact.Int64 == 1 {
 		provider, multiplier, routeErr := exactRunRoute(event)

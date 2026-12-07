@@ -1,7 +1,7 @@
 ---
 status: active
-version: 44
-updated: 2026-12-06
+version: 45
+updated: 2026-12-07
 created: 2026-07-14
 ---
 
@@ -834,9 +834,10 @@ and `provider status [name]` keeps its two-client matrix. `run <client>`,
 `hooks.json`, and `usage hook event` accepts only a concrete Codex or Claude
 client. `antigravity` in any of these positions is `invalid_argument` with
 exit `2` and the existing per-entry message, refused before any configuration,
-credential, or process side effect. AgentDeck creates no provider selection,
-run binding, or inferred provider row for Antigravity, and the menu-bar
-provider footer and switcher stay two-client.
+credential, or process side effect. AgentDeck creates no provider selection or
+run binding for Antigravity and stores no provider row for it; its usage is
+attributed to the built-in `official` provider (see Antigravity pricing). The
+menu-bar provider footer and switcher stay two-client.
 
 Authentication is decided by which provider is selected, not by a separate
 setting. A custom provider always writes its selected credential into client
@@ -1420,11 +1421,28 @@ may name a root by its absolute path or its fixed directory name, such as
 home. Calls come from
 `<app-data-dir>/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`;
 the sibling `transcript_full.jsonl` is used only when the main log is
-unavailable and its shape is recognized.
+unavailable and its shape is recognized, and to recover torn lines as described
+below. Visible text is a record's `text`, or else its `content`; a prompt's
+`content` contributes only the body of its leading `USER_REQUEST` element, not
+the metadata Antigravity appends after it, and nothing when that element or
+the metadata element appears in any other arrangement.
 A complete line that is not valid JSON, typically the remainder of a record
 Antigravity wrote without its head, is skipped. Whatever it carried is not
 counted, the records around it are kept, and `usage scan` counts the line as
-`malformed`. A full read of a log with such a line and no recognized record
+`malformed`. Step numbers identify what such lines held: when the steps missing
+between the numbered records before and after them are exactly as many as the
+lines, each of those steps that the sibling `transcript_full.jsonl` still holds
+is read from it and its line is not counted as `malformed`. Any other count,
+lines at the end of the log, a step already read, or a full log that is
+missing, unreadable, changing, or without the step recovers nothing. Recovery
+is best effort: the full log is a rolling window, so a session document
+recovered from it is not restored by a later full read of the log once the
+window has moved on, while the usage event already stored for it is kept. A
+read that resumes after torn lines counts only the lines of its own range, so
+it can recover fewer steps than a full read would. A recovered step that the
+primary log later holds with a different time, model or token count is
+conflicting step evidence under the rule above. A full read of a log with such
+a line and no recognized record
 makes the log unreadable. When a log file no longer begins with the content
 already published from that same file, such a line also makes it unreadable, so
 a log rewritten in place cannot replace published records with a damaged copy.
@@ -1463,13 +1481,15 @@ explicit aliases first, then strips one recognized trailing reasoning tier
 never acts as a speed tier, and internal IDs such as `gemini-flash-worker-agy`
 are priced only through an exact ID or evidenced alias. A match must resolve to
 one supported first-party vendor (`google`, `anthropic`, `openai`, and so on)
-with a rate valid at the call time. The billing channel comes only from native
-evidence bound to the call or to an interval proven to cover it: a personal
-subscription is `personal_subscription` and shows the API-equivalent amount,
-a proven `modelProvider == "gemini"` is `api_key`, and anything else is
-`unknown` while still showing the API equivalent. Current settings, file
-mtimes, current account digests, and AgentDeck provider selections are no
-historical evidence. The ChatGPT subscription policy applies only to Codex
+with a rate valid at the call time. Every Antigravity call, past ones
+included, is attributed to the built-in `official` provider with `exact`
+quality and the `effective_route` reason, as the native sign-in of the other
+clients is. Its billing channel is `personal_subscription`, which shows the
+API-equivalent amount, unless native evidence bound to the call proves an API
+key (`modelProvider == "gemini"`), which is `api_key`. Current settings, file
+mtimes, and current account digests are no evidence of an API key for a past
+call. AgentDeck does not switch Antigravity to an API key or another provider.
+The ChatGPT subscription policy applies only to Codex
 calls, so an Antigravity call to an OpenAI model uses the API-equivalent rate.
 Models without a trusted rate keep their usage and appear in
 `unpriced_models`, and a zero price requires an explicit rate or policy.
@@ -1679,6 +1699,8 @@ the position; both are `unattributed`.
 
 Every event carries exactly one reason: `exact_run`, `effective_route`,
 `ambiguous_route`, `timeline_snapshot`, `before_adoption`, or `coverage_gap`.
+Antigravity events do not use the timeline: they are `official`, `exact`, and
+`effective_route`.
 `usage summary` exposes all six initialized keys in JSON and the non-zero keys
 in text. Provider-cost fields are real-spend fields: non-spend-eligible and
 partially priced events do not enter `known_provider_cost`, any such event makes
@@ -2848,7 +2870,7 @@ write action; it holds no state of its own that matters.
   and Widget declare `N2FZ2FNRTU.group.com.kitdine.agentdeck`; automated build,
   sandbox, localization and render tests cover all five kinds and three sizes.
   The four usage kinds share `WidgetClient` `all|codex|claude|antigravity`
-  (default All; Antigravity has no provider row and a zero cache write). The
+  (default All; Antigravity has the `official` row only and a zero cache write). The
   quota kind keeps `com.kitdine.agentdeck.widget.quota` and its `client`
   parameter (Codex, Claude, Antigravity; default Codex); Small and Medium use
   only that slot, and Large adds `secondClient` (None, Codex, Claude,
@@ -3035,6 +3057,9 @@ or 30 minutes. AgentDeck provider selections play no part.
   keeping the previous raw value (or its absence), the default bar, and any
   chained command. Preview, write, compensation, and read-back hold the state
   root's `quota-refresh.lock`; busy and no-change calls return safe results.
+  The fingerprint compares the content of the `statusLine` value, not its
+  bytes: Antigravity rewrites its settings file with its own indentation and
+  key order, and a registration whose content is unchanged stays managed.
   Disabling checks ownership, fingerprint, and write permission independently
   of the route and restores the previous value or removes an absent key, with
   `write_refused`, `disable_write_refused`, `config_changed`,
@@ -3263,7 +3288,11 @@ plugin, skill, and MCP sections of `~/.gemini/config/{plugins/,skills/,mcp_confi
 and `~/.gemini/antigravity/mcp_config.json`. The project scope checks
 `.agents/`, `.agent/`, `_agents/`, and `_agent/` in an admitted project root, in
 that order, with the same file set, deduplicating by the first matching layer
-and keeping conflict diagnostics. `GEMINI.md`, `AGENTS.md`, `.agents/rules/*`,
+and keeping conflict diagnostics. Within one layer, a plugin or skill directory
+and a configuration entry with the same ID are one item that takes its state
+from the entry, and entries with the same ID and the same content are one item;
+the two user MCP files are one layer. Entries of one layer that differ, and the
+same ID in different project layers, keep `duplicate_id`. `GEMINI.md`, `AGENTS.md`, `.agents/rules/*`,
 and `hooks.json` are native instructions or lifecycle configuration, not
 extension kinds, and the standalone Gemini CLI and ACP paths are excluded.
 Without a verified native toggle every item is `read-only`. `extension list
@@ -3422,6 +3451,17 @@ missing, malformed, changing or otherwise inconclusive source preserves the
 original lock error. The probe includes committed WAL data via a private copy
 without creating or modifying source database sidecars, honors cancellation,
 and is not added to successful opens.
+
+A core open that holds the state lock checks the stored version before it
+writes. For a store in WAL mode with no rollback journal content it reads the
+version through a hard link to the main file and a copy of the log, in a child
+process that takes no file locks and keeps the log index in memory, and does
+not copy the main file; this path is used on macOS only. The read is discarded and repeated when the main file
+changed meanwhile, the log was replaced, or the log restarted while it was
+copied, for about a second, and then fails closed. Commits by handles opened
+earlier that only extend the log do not fail the open. A
+rollback journal with content, a missing system SQLite shell, or any answer
+other than one version row is decided on a private copy of the files.
 
 Migrations are defined explicitly and applied in order. A normal writable
 core open automatically migrates known older schemas transactionally;
@@ -3707,6 +3747,48 @@ client and its re-setup command. PATH-based commands report `path_resolved`:
 doctor cannot reproduce the client's runtime PATH, so this is not proof of
 which executable the client will run. Non-owner and short-circuit reports do
 not run this check.
+
+When quota reading, the Antigravity client, and its StatusLine consent are all
+on, `antigravity_capture` reports whether Antigravity's settings still hold the
+registration recorded for this state root. A missing or different registration
+drops every capture without a reading, and is `warning`,
+`antigravity_capture_inactive`, with the StatusLine re-enable command. The
+check is absent while capture is off.
+
+`claude_quota_delivery` and `antigravity_quota_delivery` are present while
+quota reading is on and that client is selected, once the client's quota
+delivery guard has been set up. A guard whose lock file or
+binding no longer matches refuses every commit of that client's readings, and
+is `warning`, `quota_delivery_unavailable`, with the manual refresh command.
+Scheduled refreshes keep refusing such a guard. A refresh the person asks for,
+`desktop quota-refresh --manual` or the App's explicit refresh control, removes
+that client's guard files and binding once, sets the guard up again and
+publishes the committed generation; a guard that is usable is left as it is,
+and nothing is removed unless the cycle still holds the refresh lock on the
+state root it opened. The guard is reached only when that client is refreshed
+in the cycle, so Claude's is not rebuilt while Claude is not on the `official`
+provider; its check and recovery command stay until Claude is back on
+`official` and refreshed manually. `--legacy-manual`, `--local-only` and scheduled refreshes do not
+rebuild.
+
+The quota delivery guard's binding and the Antigravity StatusLine record name
+the lock file and the state root by inode. A device number recorded with them
+is not compared, because the same volume can report another one after a
+restart; a different inode is refused as before.
+
+A source identity is `<device>:<inode>`. The state root carries the device
+number its volume had when the root was first prepared for writing, in the
+extended attribute `user.agentdeck.source-device`; the record is never
+replaced. While that volume reports another number, identities of files on it
+are written with the recorded one, so stored identities and everything derived
+from them stay equal to their files across a restart. A volume that then
+reports the recorded number is written with the state root volume's current
+one. Read-only commands use an existing record and do not create it. Files on
+other volumes keep the number their volume reports. A state root copied
+without the attribute records the current number again. A state root copied
+with the attribute to another volume, or a source volume that reports the
+recorded number while the state root's volume reports another, has its sources
+read again once.
 
 The check also covers the Antigravity StatusLine command, verified as the
 structured `quota capture --client antigravity` argv of this installation.
@@ -4197,6 +4279,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 45 | 2026-12-07 | A locked core open of a WAL-mode store reads the stored version through a hard link and a copy of the log in a lock-free child process instead of copying the main file, and log growth alone no longer fails it. The Antigravity StatusLine fingerprint compares content, not bytes. Antigravity usage is attributed to the built-in `official` provider on the `personal_subscription` channel unless a call proves an API key, replacing the unattributed route and the `unknown` channel. Antigravity records take visible text from `content` when `text` is absent, and a torn line whose step the full log still holds is recovered. Within one Antigravity extension layer a directory and its configuration entry, and entries with the same content, are one item. The quota delivery binding and the Antigravity StatusLine record identify their file and state root by inode alone, because a volume's device number can differ after a restart. `doctor` adds `antigravity_capture`, `claude_quota_delivery` and `antigravity_quota_delivery`. Source identities use the device number recorded on the state root, so a restart that changes the volume's number no longer makes every source look replaced. |
 | 44 | 2026-12-06 | An Antigravity log line that is complete but not valid JSON is skipped, typically a record written without its head; whatever it carried is not counted, the surrounding records are kept, and `usage scan` counts it as `malformed`. A full read of a log with such a line and no recognized record stays unreadable, as does a log file with such a line that no longer begins with the content published from that same file, and a log with a line over the per-record bound. Previously one such line made the whole log unreadable on every scan. |
 | 43 | 2026-12-04 | Reconciles antigravity-support (core schema 40): `antigravity` joins usage, pricing, sessions and origin classification, extensions, diagnostics, backup, quota, desktop wire v1, and the Widget, while provider, credential, run, shell, and attribution Hooks stay Codex and Claude. Adds the three admitted native roots and summary/log rules, step-keyed deduplication, tier-stripping price lookup and per-call billing evidence, `antigravity-brain-update-v1`, the Antigravity extension layers, per-client StatusLine consent, capture, and `managed_command_owner` recovery, the native route gate, version and profile admission for the explicit manual read and the shared periodic planned `agy usage --json` read, local-only legacy paths, persistent waiting measurements and their valuation states, schema 40 columns and `quota_antigravity_samples`, portable quota cleanup, twelve client-by-period scopes, nullable quota percentages, and the Large quota Widget's second client. The shipped profile registry is empty until G1, so shipped builds run no `agy` command. |
 | 42 | 2026-12-01 | Adds the session measurement and valuation contract delivered by subscription-quota-conversion (core schema 38), which the CLI manual already described and this document had omitted. No behavior change. |

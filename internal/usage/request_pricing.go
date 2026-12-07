@@ -64,6 +64,14 @@ func antigravityPricingEvidence(event storedEvent) RequestPricingEvidence {
 	}
 }
 
+// antigravityOfficialRoute attributes every Antigravity call to the built-in
+// official provider. AgentDeck cannot switch Antigravity to another provider,
+// so its calls, past ones included, ran on the native sign-in.
+func antigravityOfficialRoute() eventAttribution {
+	return eventAttribution{provider: "official", multiplier: "1", quality: "exact",
+		reason: attributionReasonEffectiveRoute, spendEligible: true}
+}
+
 func unattributedPricingRoute() eventAttribution {
 	return eventAttribution{provider: "unknown", multiplier: "1", quality: "unattributed"}
 }

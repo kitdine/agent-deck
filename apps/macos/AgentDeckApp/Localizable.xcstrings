@@ -1942,6 +1942,86 @@
         }
       }
     },
+    "Claude quota updates": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude quota updates"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude 额度更新"
+          }
+        }
+      }
+    },
+    "Antigravity quota updates": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity quota updates"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 额度更新"
+          }
+        }
+      }
+    },
+    "AgentDeck's quota lock file was replaced or damaged, so new quota readings are not saved.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AgentDeck's quota lock file was replaced or damaged, so new quota readings are not saved."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AgentDeck 的额度锁文件被替换或损坏，新的额度读数无法保存。"
+          }
+        }
+      }
+    },
+    "Antigravity quota capture": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity quota capture"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 额度捕获"
+          }
+        }
+      }
+    },
+    "Antigravity's settings no longer hold AgentDeck's status-line command, so no quota is captured.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity's settings no longer hold AgentDeck's status-line command, so no quota is captured."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 的设置里已没有 AgentDeck 的状态行命令，因此读不到额度。"
+          }
+        }
+      }
+    },
     "This copy is not installed; isolated state is in use.": {
       "localizations": {
         "en": {

@@ -3,9 +3,11 @@ package ingest
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -403,4 +405,163 @@ func TestAntigravityTornLineInANewlySelectedLogIsSkipped(t *testing.T) {
 	if err != nil || capture.Torn != 1 || len(steps) != 2 {
 		t.Fatalf("a torn line in the newly selected log made it unreadable: %v, %+v, %v", steps, capture, err)
 	}
+}
+
+// Antigravity writes visible text in content, and wraps a prompt in a request
+// element followed by metadata the person did not type.
+func TestAntigravityRecordsReadVisibleTextFromContent(t *testing.T) {
+	for _, test := range []struct{ name, line, want string }{
+		{"wrapped prompt", `{"type":"USER_INPUT","step_index":1,"content":"<USER_REQUEST>\nfix the crash\nsecond line\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nFauxPrivateMetadata\n</ADDITIONAL_METADATA>"}`, "fix the crash\nsecond line"},
+		{"prompt quoting the element", `{"type":"USER_INPUT","step_index":1,"content":"<USER_REQUEST>\nwhat is\n</USER_REQUEST>\nfor\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nFauxPrivateMetadata\n</ADDITIONAL_METADATA>"}`, "what is\n</USER_REQUEST>\nfor"},
+		{"unclosed prompt", `{"type":"USER_INPUT","step_index":1,"content":"<USER_REQUEST>\nFauxPrivateMetadata"}`, ""},
+		{"plain prompt", `{"type":"USER_INPUT","step_index":1,"content":"fix the crash"}`, "fix the crash"},
+		{"element not first", `{"type":"USER_INPUT","step_index":1,"content":" <USER_REQUEST>\nfix\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nFauxPrivateMetadata\n</ADDITIONAL_METADATA>"}`, ""},
+		{"carriage returns", `{"type":"USER_INPUT","step_index":1,"content":"<USER_REQUEST>\r\nfix\r\n</USER_REQUEST>"}`, ""},
+		{"metadata without a request", `{"type":"USER_INPUT","step_index":1,"content":"fix\n<ADDITIONAL_METADATA>\nFauxPrivateMetadata\n</ADDITIONAL_METADATA>"}`, ""},
+		{"reply", `{"type":"PLANNER_RESPONSE","step_index":2,"content":"<USER_REQUEST>\nquoted\n</USER_REQUEST>"}`, "<USER_REQUEST>\nquoted\n</USER_REQUEST>"},
+		{"text wins", `{"type":"USER_INPUT","step_index":1,"text":"from text","content":"from content"}`, "from text"},
+		{"hidden kinds stay empty", `{"type":"SYSTEM_MESSAGE","step_index":1,"content":"FauxSystemPrivate"}`, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := antigravityRecord([]byte(test.line), 0).Text; got != test.want {
+				t.Fatalf("text = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+// A record whose line the primary log tore is read from the full log when the
+// step numbers around the torn lines show exactly which steps they held.
+func TestAntigravityTornRecordIsRecoveredFromTheFullLog(t *testing.T) {
+	const fragment = `tion":"\"Read file\""}}]}` + "\n"
+	prompt := func(step int) string {
+		return fmt.Sprintf(`{"type":"USER_INPUT","step_index":%d,"content":"FauxPrompt"}`, step) + "\n"
+	}
+	other := func(step int) string {
+		return fmt.Sprintf(`{"type":"GENERIC","step_index":%d,"content":"FauxToolOutput"}`, step) + "\n"
+	}
+	read := func(t *testing.T, primary, full string) ([]int64, []int64, AntigravityCapture, string, string) {
+		t.Helper()
+		home := t.TempDir()
+		roots := fixture.Roots(t, home)
+		fixture.Row(t, fixture.Summary(t, roots[0], false), "torn", "", "")
+		path := fixture.Log(t, roots[0], "torn", platform.AntigravityPrimaryLog, primary)
+		if full != "" {
+			fixture.Log(t, roots[0], "torn", platform.AntigravityFullLog, full)
+		}
+		var steps, offsets []int64
+		src := nativeSources(t, home)[0]
+		capture, err := ReadAntigravity(t.Context(), src, AntigravityCheckpoint{}, func(r AntigravityRecord) {
+			steps, offsets = append(steps, *r.Step), append(offsets, r.Offset)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return steps, offsets, capture, path, home
+	}
+	whole := prompt(0) + fixture.Planner(1, 12, "") + fixture.Planner(2, 9, "") + fixture.Planner(3, 8, "") + fixture.Planner(4, 7, "")
+
+	t.Run("between two steps", func(t *testing.T) {
+		first := fixture.Planner(1, 12, "")
+		steps, offsets, capture, _, _ := read(t, first+fragment+fixture.Planner(3, 8, ""), whole)
+		if !slices.Equal(steps, []int64{1, 2, 3}) || capture.Torn != 1 || capture.Recovered != 1 || offsets[1] != int64(len(first)) {
+			t.Fatalf("steps = %v at %v, capture = %+v", steps, offsets, capture)
+		}
+	})
+	t.Run("several torn lines", func(t *testing.T) {
+		first := fixture.Planner(1, 12, "")
+		steps, offsets, capture, _, _ := read(t, first+fragment+fragment+fixture.Planner(4, 7, ""), whole)
+		if !slices.Equal(steps, []int64{1, 2, 3, 4}) || capture.Torn != 2 || capture.Recovered != 2 {
+			t.Fatalf("steps = %v, capture = %+v", steps, capture)
+		}
+		// Each recovered step stands where its own torn line was, so a
+		// rejection of one does not reach the other.
+		if at := int64(len(first)); offsets[1] != at || offsets[2] != at+int64(len(fragment)) {
+			t.Fatalf("offsets = %v", offsets)
+		}
+	})
+	t.Run("before the first step", func(t *testing.T) {
+		steps, _, capture, _, _ := read(t, fragment+fixture.Planner(1, 12, ""), whole)
+		if !slices.Equal(steps, []int64{0, 1}) || capture.Recovered != 1 {
+			t.Fatalf("steps = %v, capture = %+v", steps, capture)
+		}
+	})
+	// The primary log may still append the step itself.
+	t.Run("at the end nothing is guessed", func(t *testing.T) {
+		steps, _, capture, _, _ := read(t, fixture.Planner(1, 12, "")+fragment, whole)
+		if !slices.Equal(steps, []int64{1}) || capture.Torn != 1 || capture.Recovered != 0 {
+			t.Fatalf("steps = %v, capture = %+v", steps, capture)
+		}
+	})
+	// The torn lines cannot be matched to steps, so none is guessed.
+	t.Run("torn lines and missing steps differ", func(t *testing.T) {
+		for _, primary := range []string{
+			fixture.Planner(1, 12, "") + fragment + fixture.Planner(4, 7, ""),
+			fixture.Planner(1, 12, "") + fragment + fixture.Planner(2, 9, ""),
+			fixture.Planner(3, 8, "") + fragment + fixture.Planner(1, 12, ""),
+		} {
+			steps, _, capture, _, _ := read(t, primary, whole)
+			if len(steps) != 2 || capture.Torn != 1 || capture.Recovered != 0 {
+				t.Fatalf("steps = %v, capture = %+v", steps, capture)
+			}
+		}
+	})
+	t.Run("the step is of another type", func(t *testing.T) {
+		steps, _, capture, _, _ := read(t, fixture.Planner(1, 12, "")+other(2)+fragment+fixture.Planner(4, 7, ""),
+			fixture.Planner(1, 12, "")+other(2)+other(3)+fixture.Planner(4, 7, ""))
+		if !slices.Equal(steps, []int64{1, 4}) || capture.Recovered != 0 {
+			t.Fatalf("steps = %v, capture = %+v", steps, capture)
+		}
+	})
+	t.Run("the full log lacks the step", func(t *testing.T) {
+		steps, _, capture, _, _ := read(t, fixture.Planner(1, 12, "")+fragment+fixture.Planner(3, 8, ""), fixture.Planner(3, 8, "")+fixture.Planner(4, 7, ""))
+		if !slices.Equal(steps, []int64{1, 3}) || capture.Recovered != 0 {
+			t.Fatalf("steps = %v, capture = %+v", steps, capture)
+		}
+	})
+	t.Run("a step already read is not repeated", func(t *testing.T) {
+		steps, _, capture, _, _ := read(t, fixture.Planner(2, 9, "")+fixture.Planner(1, 12, "")+fragment+fixture.Planner(3, 8, ""), whole)
+		if !slices.Equal(steps, []int64{2, 1, 3}) || capture.Recovered != 0 {
+			t.Fatalf("steps = %v, capture = %+v", steps, capture)
+		}
+	})
+	// A read may stop right after torn lines. The next one still matches
+	// them, so the result does not depend on where the earlier read stopped.
+	t.Run("torn before an append", func(t *testing.T) {
+		first := fixture.Planner(1, 12, "")
+		steps, _, capture, path, home := read(t, first+fragment+fragment, whole)
+		if !slices.Equal(steps, []int64{1}) || capture.Torn != 2 || capture.Recovered != 0 {
+			t.Fatalf("steps = %v, capture = %+v", steps, capture)
+		}
+		identity := nativeSources(t, home)[0].Identity
+		fixture.Append(t, path, fragment+fixture.Planner(5, 6, ""))
+		whole := whole + fixture.Planner(5, 6, "")
+		fixture.Log(t, fixture.Roots(t, home)[0], "torn", platform.AntigravityFullLog, whole)
+		var next, offsets []int64
+		checkpoint := AntigravityCheckpoint{Identity: identity, Cursor: capture.Cursor, Prefix: capture.Prefix}
+		got, err := ReadAntigravity(t.Context(), nativeSources(t, home)[0], checkpoint, func(r AntigravityRecord) {
+			next, offsets = append(next, *r.Step), append(offsets, r.Offset)
+		})
+		// Only the line torn in this read is counted here; the earlier two
+		// were counted by the read that saw them.
+		if err != nil || !got.Append || !slices.Equal(next, []int64{2, 3, 4, 5}) || got.Torn != 1 || got.Recovered != 1 {
+			t.Fatalf("append steps = %v, capture = %+v, err = %v", next, got, err)
+		}
+		at := int64(len(first))
+		if n := int64(len(fragment)); offsets[0] != at || offsets[1] != at+n || offsets[2] != at+2*n {
+			t.Fatalf("offsets = %v", offsets)
+		}
+	})
+	// An append knows the step before it only from the stored prefix.
+	t.Run("in an append", func(t *testing.T) {
+		_, _, capture, path, home := read(t, prompt(0)+other(1), whole+other(5)+fixture.Planner(6, 5, ""))
+		identity := nativeSources(t, home)[0].Identity
+		fixture.Append(t, path, fragment+fixture.Planner(3, 8, ""))
+		var steps []int64
+		checkpoint := AntigravityCheckpoint{Identity: identity, Cursor: capture.Cursor, Prefix: capture.Prefix}
+		next, err := ReadAntigravity(t.Context(), nativeSources(t, home)[0], checkpoint, func(r AntigravityRecord) { steps = append(steps, *r.Step) })
+		if err != nil || !next.Append || !slices.Equal(steps, []int64{2, 3}) || next.Recovered != 1 {
+			t.Fatalf("append steps = %v, capture = %+v, err = %v", steps, next, err)
+		}
+	})
 }

@@ -354,7 +354,7 @@ func (r invocationRules) evaluateCatalog(models billingCatalog, event storedEven
 	var evidence RequestPricingEvidence
 	if event.Client == "antigravity" {
 		evidence = antigravityPricingEvidence(event)
-		route = unattributedPricingRoute()
+		route = antigravityOfficialRoute()
 	} else if event.Facts != nil {
 		if tier := pricingTier(event.Facts.ExecutedTier); tier != "" {
 			out.ExecutedTier = tier
@@ -543,6 +543,10 @@ func catalogSubscription(client string, evidence RequestPricingEvidence, route e
 	if channel == "" {
 		switch {
 		case client == "codex" && (evidence.ChatGPT || route.provider == "official" && route.quality == "exact"):
+			channel = "personal_subscription"
+		case client == "antigravity" && route.provider == "official" && route.quality == "exact":
+			// The native sign-in is the subscription unless the call carries
+			// evidence of an API key.
 			channel = "personal_subscription"
 		default:
 			channel = "unknown"
