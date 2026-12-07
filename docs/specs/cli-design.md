@@ -3755,6 +3755,22 @@ drops every capture without a reading, and is `warning`,
 `antigravity_capture_inactive`, with the StatusLine re-enable command. The
 check is absent while capture is off.
 
+`claude_quota_delivery` and `antigravity_quota_delivery` are present while
+quota reading is on and that client is selected, once the client's quota
+delivery guard has been set up. A guard whose lock file or
+binding no longer matches refuses every commit of that client's readings, and
+is `warning`, `quota_delivery_unavailable`, with the manual refresh command.
+Scheduled refreshes keep refusing such a guard. A refresh the person asks for,
+`desktop quota-refresh --manual` or the App's explicit refresh control, removes
+that client's guard files and binding once, sets the guard up again and
+publishes the committed generation; a guard that is usable is left as it is,
+and nothing is removed unless the cycle still holds the refresh lock on the
+state root it opened. The guard is reached only when that client is refreshed
+in the cycle, so Claude's is not rebuilt while Claude is not on the `official`
+provider; its check and recovery command stay until Claude is back on
+`official` and refreshed manually. `--legacy-manual`, `--local-only` and scheduled refreshes do not
+rebuild.
+
 The quota delivery guard's binding and the Antigravity StatusLine record name
 the lock file and the state root by inode. A device number recorded with them
 is not compared, because the same volume can report another one after a
@@ -4263,7 +4279,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
-| 45 | 2026-12-07 | A locked core open of a WAL-mode store reads the stored version through a hard link and a copy of the log in a lock-free child process instead of copying the main file, and log growth alone no longer fails it. The Antigravity StatusLine fingerprint compares content, not bytes. Antigravity usage is attributed to the built-in `official` provider on the `personal_subscription` channel unless a call proves an API key, replacing the unattributed route and the `unknown` channel. Antigravity records take visible text from `content` when `text` is absent, and a torn line whose step the full log still holds is recovered. Within one Antigravity extension layer a directory and its configuration entry, and entries with the same content, are one item. The quota delivery binding and the Antigravity StatusLine record identify their file and state root by inode alone, because a volume's device number can differ after a restart. `doctor` adds `antigravity_capture`. Source identities use the device number recorded on the state root, so a restart that changes the volume's number no longer makes every source look replaced. |
+| 45 | 2026-12-07 | A locked core open of a WAL-mode store reads the stored version through a hard link and a copy of the log in a lock-free child process instead of copying the main file, and log growth alone no longer fails it. The Antigravity StatusLine fingerprint compares content, not bytes. Antigravity usage is attributed to the built-in `official` provider on the `personal_subscription` channel unless a call proves an API key, replacing the unattributed route and the `unknown` channel. Antigravity records take visible text from `content` when `text` is absent, and a torn line whose step the full log still holds is recovered. Within one Antigravity extension layer a directory and its configuration entry, and entries with the same content, are one item. The quota delivery binding and the Antigravity StatusLine record identify their file and state root by inode alone, because a volume's device number can differ after a restart. `doctor` adds `antigravity_capture`, `claude_quota_delivery` and `antigravity_quota_delivery`. Source identities use the device number recorded on the state root, so a restart that changes the volume's number no longer makes every source look replaced. |
 | 44 | 2026-12-06 | An Antigravity log line that is complete but not valid JSON is skipped, typically a record written without its head; whatever it carried is not counted, the surrounding records are kept, and `usage scan` counts it as `malformed`. A full read of a log with such a line and no recognized record stays unreadable, as does a log file with such a line that no longer begins with the content published from that same file, and a log with a line over the per-record bound. Previously one such line made the whole log unreadable on every scan. |
 | 43 | 2026-12-04 | Reconciles antigravity-support (core schema 40): `antigravity` joins usage, pricing, sessions and origin classification, extensions, diagnostics, backup, quota, desktop wire v1, and the Widget, while provider, credential, run, shell, and attribution Hooks stay Codex and Claude. Adds the three admitted native roots and summary/log rules, step-keyed deduplication, tier-stripping price lookup and per-call billing evidence, `antigravity-brain-update-v1`, the Antigravity extension layers, per-client StatusLine consent, capture, and `managed_command_owner` recovery, the native route gate, version and profile admission for the explicit manual read and the shared periodic planned `agy usage --json` read, local-only legacy paths, persistent waiting measurements and their valuation states, schema 40 columns and `quota_antigravity_samples`, portable quota cleanup, twelve client-by-period scopes, nullable quota percentages, and the Large quota Widget's second client. The shipped profile registry is empty until G1, so shipped builds run no `agy` command. |
 | 42 | 2026-12-01 | Adds the session measurement and valuation contract delivered by subscription-quota-conversion (core schema 38), which the CLI manual already described and this document had omitted. No behavior change. |
