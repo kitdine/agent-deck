@@ -129,6 +129,9 @@ func (s Service) Check(ctx context.Context, full bool) (Report, error) {
 	} else {
 		report.add(Check{Name: "schema", Status: "ok", Count: version})
 	}
+	if check, ok := antigravityCaptureCheck(ctx, database, s.Home, s.StateRoot); ok {
+		report.add(check)
+	}
 	if full {
 		integrity, err := database.IntegrityCheck(ctx)
 		if err != nil {

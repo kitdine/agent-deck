@@ -1,11 +1,13 @@
 package doctor
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/usagehook"
 )
 
@@ -126,4 +128,20 @@ func sortClients(values []string) {
 	if len(values) == 2 && values[0] == "codex" {
 		values[0], values[1] = values[1], values[0]
 	}
+}
+
+// antigravityCaptureCheck reports a StatusLine capture that the person turned
+// on but that cannot record anything: Antigravity's settings no longer hold
+// the registration AgentDeck wrote, so each capture is dropped without a trace.
+// It reports nothing when capture is off or the switches cannot be read.
+func antigravityCaptureCheck(ctx context.Context, settings quota.SettingReader, home, stateRoot string) (Check, bool) {
+	current, err := quota.LoadSettings(ctx, settings)
+	if err != nil || !current.ProbeEnabled || !current.ClientEnabled(quota.ClientAntigravity) || !current.AntigravityStatusLineConsent {
+		return Check{}, false
+	}
+	check := Check{Name: "antigravity_capture", Status: "ok"}
+	if !usagehook.New(usagehook.Environment{Home: home, StateDir: stateRoot}).AntigravityCaptureRegistered() {
+		check.Status, check.Code, check.Recovery = "warning", "antigravity_capture_inactive", antigravityStatusLineRecovery
+	}
+	return check, true
 }

@@ -360,3 +360,34 @@ func TestManagedCommandOwnerHookRecoveryClearsCoexistingAndRemovedRoutes(t *test
 		}
 	}
 }
+
+type captureSwitches map[string]string
+
+func (s captureSwitches) Setting(_ context.Context, key string) (string, bool, error) {
+	value, ok := s[key]
+	return value, ok, nil
+}
+
+// A capture that is turned on but not registered in Antigravity's settings
+// records nothing, and doctor is the only place that says so.
+func TestAntigravityCaptureCheckReportsAnUnregisteredCapture(t *testing.T) {
+	on := captureSwitches{"quota.probe": "on", "quota.probe.clients": "codex,claude,antigravity", "quota.statusline.antigravity": "on"}
+	home, state := t.TempDir(), t.TempDir()
+	if err := os.Chmod(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	check, ok := antigravityCaptureCheck(context.Background(), on, home, state)
+	if !ok || check.Name != "antigravity_capture" || check.Status != "warning" ||
+		check.Code != "antigravity_capture_inactive" || check.Recovery != antigravityStatusLineRecovery {
+		t.Fatalf("check = %+v, %v", check, ok)
+	}
+	for name, off := range map[string]captureSwitches{
+		"reading off":    {"quota.probe": "off", "quota.probe.clients": "codex,claude,antigravity"},
+		"not selected":   {"quota.probe": "on", "quota.probe.clients": "codex,claude"},
+		"consent absent": {"quota.probe": "on", "quota.probe.clients": "codex,claude,antigravity"},
+	} {
+		if check, ok := antigravityCaptureCheck(context.Background(), off, home, state); ok {
+			t.Fatalf("%s: check = %+v", name, check)
+		}
+	}
+}
