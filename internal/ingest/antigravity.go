@@ -732,7 +732,10 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	// Steps are numbered in order. When the lines torn between two numbered
 	// records are exactly the steps missing between them, each torn line held
 	// one of those steps and the full log may still have it.
-	start, pending, pendingAt, recovered := cursor, int64(0), int64(0), 0
+	// pendingAt holds the offset of each torn line since the last numbered
+	// record, so a recovered step is placed where its own line was.
+	start, pending, recovered := cursor, int64(0), 0
+	var pendingAt []int64
 	last, lastKnown := int64(-1), cursor == 0
 	seen := make(map[int64]bool)
 	var spare map[int64]AntigravityRecord
@@ -740,7 +743,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	// cannot be counted until a later numbered record, and the primary log
 	// may still append them itself.
 	recoverTorn := func(next *int64) {
-		defer func() { pending = 0 }()
+		defer func() { pending, pendingAt = 0, pendingAt[:0] }()
 		if pending == 0 || len(full) == 0 || full[0] == "" {
 			return
 		}
@@ -756,7 +759,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 		for step := last + 1; step <= last+pending; step++ {
 			if r, ok := spare[step]; ok && !seen[step] {
 				seen[step] = true
-				r.Offset = pendingAt
+				r.Offset = pendingAt[step-last-1]
 				recovered++
 				consume(r)
 			}
@@ -784,9 +787,8 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 					// Antigravity can leave a record without its head. Drop
 					// that record and keep the complete ones around it.
 					torn++
-					if pending++; pending == 1 {
-						pendingAt = cursor
-					}
+					pending++
+					pendingAt = append(pendingAt, cursor)
 				}
 			}
 			if step != nil {

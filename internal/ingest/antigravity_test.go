@@ -469,9 +469,15 @@ func TestAntigravityTornRecordIsRecoveredFromTheFullLog(t *testing.T) {
 		}
 	})
 	t.Run("several torn lines", func(t *testing.T) {
-		steps, _, capture, _, _ := read(t, fixture.Planner(1, 12, "")+fragment+fragment+fixture.Planner(4, 7, ""), whole)
+		first := fixture.Planner(1, 12, "")
+		steps, offsets, capture, _, _ := read(t, first+fragment+fragment+fixture.Planner(4, 7, ""), whole)
 		if !slices.Equal(steps, []int64{1, 2, 3, 4}) || capture.Torn != 2 || capture.Recovered != 2 {
 			t.Fatalf("steps = %v, capture = %+v", steps, capture)
+		}
+		// Each recovered step stands where its own torn line was, so a
+		// rejection of one does not reach the other.
+		if at := int64(len(first)); offsets[1] != at || offsets[2] != at+int64(len(fragment)) {
+			t.Fatalf("offsets = %v", offsets)
 		}
 	})
 	t.Run("before the first step", func(t *testing.T) {
