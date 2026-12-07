@@ -244,6 +244,8 @@ antigravity-support 的设计把「不做 Antigravity 的 API key 切换」写�
 
 ## Review — Round 1
 
+- Completion gate: NOT_VERIFIED
+
 Verdict: FAIL。冷上下文独立评审，范围为当时的四项修复。
 
 - R1-F1 [major] 日志副本跨越 WAL 重启时探测可读到偏低的版本并放行。已核实：
@@ -257,6 +259,8 @@ Verdict: FAIL。冷上下文独立评审，范围为当时的四项修复。
 
 
 ## Review — Round 2
+
+- Completion gate: NOT_VERIFIED
 
 Verdict: FAIL。冷上下文独立评审，范围为 Round 1 的修复与其后新增的归因、正文、残片补回。
 R1-F1 至 R1-F5 均判为已关闭。
@@ -273,6 +277,8 @@ R1-F1 至 R1-F5 均判为已关闭。
 
 ## Review — Round 3
 
+- Completion gate: NOT_VERIFIED
+
 Verdict: FAIL。冷上下文独立评审，范围为 Round 2 的处置与其后新增的设备号修复、
 `antigravity_capture` 检查。R2-F1 至 R2-F4、R2-F6、R2-F7 判为已关闭，R2-F5 未关闭。
 Go 侧只按 inode 的放宽经核对自洽，未打开新的接受路径。
@@ -288,6 +294,8 @@ Go 侧只按 inode 的放宽经核对自洽，未打开新的接受路径。
 
 ## Review — Round 4
 
+- Completion gate: NOT_VERIFIED
+
 Verdict: FAIL。冷上下文独立评审，范围为 Round 3 四项发现的修复。R3-F1、R3-F2 判为已关闭；
 新加的 Swift 测试经仓库外桩文件类型检查与逐行核对，未在 App 测试目标里实跑。
 
@@ -296,6 +304,8 @@ Verdict: FAIL。冷上下文独立评审，范围为 Round 3 四项发现的修�
 - R4-F2 [minor] 手册把新检查写在 `--full` 的说明格里。已移到含义列并写明两种模式都报告。
 
 ## Review — Round 5
+
+- Completion gate: NOT_VERIFIED
 
 Verdict: PASS。冷上下文独立评审，范围为 Round 4 两项的处置与来源标识的设备号记录。
 R4-F1、R4-F2 判为已关闭。入口顺序、多状态根、写入失败、反向映射、非 darwin 构建经核对
@@ -308,6 +318,8 @@ R4-F1、R4-F2 判为已关闭。入口顺序、多状态根、写入失败、反
 
 ## Review — Round 6
 
+- Completion gate: NOT_VERIFIED
+
 Verdict: FAIL。冷上下文独立评审，范围为守卫不可用的只读报告。评审时手动刷新的重建尚未
 写完，不在该轮范围内。
 
@@ -319,6 +331,8 @@ Verdict: FAIL。冷上下文独立评审，范围为守卫不可用的只读报�
   且对账已返回不可用之后进行，不受这个窗口影响。
 
 ## Review — Round 7
+
+- Completion gate: NOT_VERIFIED
 
 Verdict: FAIL。冷上下文独立评审，范围为守卫不可用的报告与手动刷新的重建。R6-F1 至 R6-F3
 判为已关闭。重建不破坏守卫与代次的保证：代次取库内已提交值，提醒的去重与确认按提醒 ID
@@ -345,6 +359,8 @@ Codex 在首批提交上的评审有一条 P2：连续多行残片补回的步�
 
 ## Review — Round 8
 
+- Completion gate: NOT_VERIFIED
+
 Verdict: PASS。冷上下文独立评审，范围为 Round 7 的处置、CI 暴露的两处与 Codex 的 P2。
 R7-F1 至 R7-F5 判为已关闭。契约夹具的五类差异全部由 Antigravity 归到 `official` 订阅解释。
 补回步骤的偏移下标不越界，偏移不进入事件身份。
@@ -354,3 +370,13 @@ R7-F1 至 R7-F5 判为已关闭。契约夹具的五类差异全部由 Antigravi
 - R8-F3 [minor] 删除前的两处复核没有回归测试。已补失锁的用例。
 - R8-F4 [minor] 复核之后仍按路径重新打开目录。删除改用本周期已打开的目录描述符。
 - R8-F5 [minor] subscription-account-identity 架构文档另一处与新行为不一致。已加限定。
+
+Round 8 之后的两处，均在已推送的提交上暴露：
+
+- 文档门禁要求每轮评审各有一个完成门禁声明，本记录八轮都缺。已逐轮补上
+  `Completion gate: NOT_VERIFIED`。
+- Codex 的第二条 P2：一次读取恰好停在残缺行之后时，游标越过该行而待补状态丢失，
+  下一条带编号的记录稍后追加也补不回来，结果取决于扫描时刻。已核实。续读现在从已读部分
+  取回上一步的编号与其后的残缺行位置，再与新读到的合并判断；早先那次读取已计过数的
+  残缺行不重复计入本次的补回数。有用例覆盖跨两次读取的三行残片。
+
