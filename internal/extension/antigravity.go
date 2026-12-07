@@ -43,6 +43,14 @@ type antigravityObservation struct {
 	// For an incomplete observation, source identifies either one config or
 	// manifest, the contents of a directory, or an unresolved root's scope.
 	source antigravityFailedSource
+	// layer names the native layer the item was read from. The two user files
+	// that hold MCP servers are one layer.
+	layer string
+	// installed marks a plugin or skill directory, which proves installation
+	// and defines nothing a configuration entry of the same layer contradicts.
+	installed bool
+	// entry is the canonical content of a configuration entry.
+	entry string
 }
 
 type antigravityFailedSource struct {
@@ -57,7 +65,7 @@ func scanAntigravityExtensions(home, workdir string) antigravityDiscovery {
 	} else if root != "" {
 		base := filepath.Join(root, ".gemini")
 		discovered.scanLayer("user", filepath.Join(base, "config"))
-		discovered.scanConfig("user", filepath.Join(base, "antigravity", "mcp_config.json"), "mcp")
+		discovered.scanConfig("user", filepath.Join(base, "config"), filepath.Join(base, "antigravity", "mcp_config.json"), "mcp")
 	}
 	if root, err := antigravityExtensionRoot(workdir); err != nil {
 		discovered.markIncomplete(antigravityUnreadable, antigravityFailedSource{scope: "project"})
@@ -91,7 +99,7 @@ func (i *antigravityDiscovery) scanLayer(scope, path string) {
 	for _, config := range []struct{ file, kind string }{
 		{"mcp_config.json", "mcp"}, {"plugins.json", "plugin"}, {"skills.json", "skill"}, {"config.json", ""},
 	} {
-		i.scanConfig(scope, filepath.Join(path, config.file), config.kind)
+		i.scanConfig(scope, path, filepath.Join(path, config.file), config.kind)
 	}
 	for _, kind := range []string{"plugin", "skill"} {
 		dir := filepath.Join(path, kind+"s")
@@ -139,12 +147,12 @@ func (i *antigravityDiscovery) scanLayer(scope, path string) {
 				i.markIncomplete(antigravityUnreadable, antigravityFailedSource{path: source})
 				continue
 			}
-			i.add(scope, kind, id, source, unknown, unknown, antigravityExtensionFingerprint(data))
+			i.add(scope, kind, id, source, unknown, unknown, antigravityExtensionFingerprint(data), path, true, "")
 		}
 	}
 }
 
-func (i *antigravityDiscovery) scanConfig(scope, path, kind string) {
+func (i *antigravityDiscovery) scanConfig(scope, layer, path, kind string) {
 	source := antigravityFailedSource{path: path}
 	f, err := openAntigravityExtension(path, false)
 	if err != nil {
@@ -206,14 +214,45 @@ func (i *antigravityDiscovery) scanConfig(scope, path, kind string) {
 					enabled = "disabled"
 				}
 			}
-			i.add(scope, section.kind, id, path, version, enabled, fingerprint)
+			i.add(scope, section.kind, id, path, version, enabled, fingerprint, layer, false, canonicalAntigravityEntry(entry))
 		}
 	}
 }
 
 func isJSONObject(data []byte) bool { return bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) }
 
-func (i *antigravityDiscovery) add(scope, kind, id, path, version, enabled, fingerprint string) {
+// canonicalAntigravityEntry renders an entry independent of key order and
+// spacing, so that two files defining the same thing compare equal.
+func canonicalAntigravityEntry(entry json.RawMessage) string {
+	var value any
+	// Numbers keep their text, so large integers do not compare equal as
+	// floating point.
+	decoder := json.NewDecoder(bytes.NewReader(entry))
+	decoder.UseNumber()
+	if decoder.Decode(&value) != nil {
+		return ""
+	}
+	canonical, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	return string(canonical)
+}
+
+// sameAntigravityDefinition reports whether a later observation of an ID only
+// repeats the first one: the installation directory of an entry configured in
+// the same layer, or an entry of that layer with the same content.
+func sameAntigravityDefinition(first, later antigravityObservation) bool {
+	if first.layer == "" || first.layer != later.layer {
+		return false
+	}
+	if later.installed {
+		return !first.installed
+	}
+	return !first.installed && first.entry != "" && first.entry == later.entry
+}
+
+func (i *antigravityDiscovery) add(scope, kind, id, path, version, enabled, fingerprint, layer string, installed bool, entry string) {
 	canonical, err := CanonicalID(platform.AntigravityClient, kind, scope, id)
 	if err != nil {
 		i.note(antigravityInvalidMetadata)
@@ -223,7 +262,7 @@ func (i *antigravityDiscovery) add(scope, kind, id, path, version, enabled, fing
 		ID: canonical, Client: platform.AntigravityClient, Kind: kind, Scope: scope, NativeID: id,
 		SourcePath: path, Version: version, Enabled: enabled, Fingerprint: fingerprint,
 		Capabilities: []string{ReadOnlyCapability}, Diagnostics: []string{},
-	}})
+	}, layer: layer, installed: installed, entry: entry})
 }
 
 func (i *antigravityDiscovery) inventory(previous []store.Extension) (map[string]store.Extension, map[string]bool) {
@@ -250,13 +289,15 @@ func (i *antigravityDiscovery) inventory(previous []store.Extension) (map[string
 
 	// Replay in native precedence. A verified higher layer wins, while a
 	// lower layer cannot displace an unverified row from a preferred source.
+	firsts := make(map[string]antigravityObservation, len(i.observations))
 	for _, observed := range i.observations {
 		item, source := observed.item, observed.source
 		switch {
 		case item.ID != "":
 			if first, exists := items[item.ID]; !exists {
 				items[item.ID] = item
-			} else if !retained[item.ID] {
+				firsts[item.ID] = observed
+			} else if !retained[item.ID] && !sameAntigravityDefinition(firsts[item.ID], observed) {
 				first.Diagnostics = []string{antigravityDuplicateID}
 				items[item.ID] = first
 				i.note("antigravity_extension_duplicate_id")
