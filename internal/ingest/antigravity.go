@@ -734,7 +734,10 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	// one of those steps and the full log may still have it.
 	// pendingAt holds the offset of each torn line since the last numbered
 	// record, so a recovered step is placed where its own line was.
-	start, pending, recovered := cursor, int64(0), 0
+	// A read that resumes after torn lines takes them, and the step before
+	// them, from the part already read, so the result does not depend on
+	// where an earlier read stopped. carried counts those earlier lines.
+	start, pending, carried, recovered := cursor, int64(0), int64(0), 0
 	var pendingAt []int64
 	last, lastKnown := int64(-1), cursor == 0
 	seen := make(map[int64]bool)
@@ -743,12 +746,9 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	// cannot be counted until a later numbered record, and the primary log
 	// may still append them itself.
 	recoverTorn := func(next *int64) {
-		defer func() { pending, pendingAt = 0, pendingAt[:0] }()
+		defer func() { pending, carried, pendingAt = 0, 0, pendingAt[:0] }()
 		if pending == 0 || len(full) == 0 || full[0] == "" {
 			return
-		}
-		if !lastKnown {
-			last, lastKnown = lastAntigravityStep(f, start), true
 		}
 		if *next-last-1 != pending {
 			return
@@ -760,7 +760,10 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 			if r, ok := spare[step]; ok && !seen[step] {
 				seen[step] = true
 				r.Offset = pendingAt[step-last-1]
-				recovered++
+				// A line torn before this read began was counted then.
+				if step-last-1 >= carried {
+					recovered++
+				}
 				consume(r)
 			}
 		}
@@ -792,6 +795,16 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 				}
 			}
 			if step != nil {
+				if !lastKnown {
+					lastKnown = true
+					if len(full) > 0 && full[0] != "" {
+						var earlier []int64
+						last, earlier = antigravityPrefixTail(f, start)
+						carried = int64(len(earlier))
+						pending += carried
+						pendingAt = append(earlier, pendingAt...)
+					}
+				}
 				recoverTorn(step)
 				last, lastKnown = *step, true
 				seen[*step] = true
@@ -832,19 +845,30 @@ func antigravityLineStep(line []byte) *int64 {
 	return &n
 }
 
-// lastAntigravityStep returns the last step number before offset, or -1.
-func lastAntigravityStep(f io.ReaderAt, offset int64) int64 {
-	last := int64(-1)
+// antigravityPrefixTail reads the log before offset and returns its last step
+// number, or -1, and the offsets of the lines torn after that step.
+func antigravityPrefixTail(f io.ReaderAt, offset int64) (last int64, torn []int64) {
+	last = -1
 	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, offset), 64<<10)
-	for {
+	for at := int64(0); ; {
 		line, err := readAntigravityLine(reader)
 		if len(line) > 0 && line[len(line)-1] == '\n' {
-			if step := antigravityLineStep(line); step != nil {
-				last = *step
+			r := antigravityRecord(line, at)
+			step := r.Step
+			if r.Kind == "" && len(bytes.TrimSpace(line)) != 0 {
+				if json.Valid(line) {
+					step = antigravityLineStep(line)
+				} else {
+					torn = append(torn, at)
+				}
+			}
+			if step != nil {
+				last, torn = *step, torn[:0]
 			}
 		}
+		at += int64(len(line))
 		if err != nil {
-			return last
+			return last, torn
 		}
 	}
 }

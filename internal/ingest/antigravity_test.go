@@ -525,6 +525,33 @@ func TestAntigravityTornRecordIsRecoveredFromTheFullLog(t *testing.T) {
 			t.Fatalf("steps = %v, capture = %+v", steps, capture)
 		}
 	})
+	// A read may stop right after torn lines. The next one still matches
+	// them, so the result does not depend on where the earlier read stopped.
+	t.Run("torn before an append", func(t *testing.T) {
+		first := fixture.Planner(1, 12, "")
+		steps, _, capture, path, home := read(t, first+fragment+fragment, whole)
+		if !slices.Equal(steps, []int64{1}) || capture.Torn != 2 || capture.Recovered != 0 {
+			t.Fatalf("steps = %v, capture = %+v", steps, capture)
+		}
+		identity := nativeSources(t, home)[0].Identity
+		fixture.Append(t, path, fragment+fixture.Planner(5, 6, ""))
+		whole := whole + fixture.Planner(5, 6, "")
+		fixture.Log(t, fixture.Roots(t, home)[0], "torn", platform.AntigravityFullLog, whole)
+		var next, offsets []int64
+		checkpoint := AntigravityCheckpoint{Identity: identity, Cursor: capture.Cursor, Prefix: capture.Prefix}
+		got, err := ReadAntigravity(t.Context(), nativeSources(t, home)[0], checkpoint, func(r AntigravityRecord) {
+			next, offsets = append(next, *r.Step), append(offsets, r.Offset)
+		})
+		// Only the line torn in this read is counted here; the earlier two
+		// were counted by the read that saw them.
+		if err != nil || !got.Append || !slices.Equal(next, []int64{2, 3, 4, 5}) || got.Torn != 1 || got.Recovered != 1 {
+			t.Fatalf("append steps = %v, capture = %+v, err = %v", next, got, err)
+		}
+		at := int64(len(first))
+		if n := int64(len(fragment)); offsets[0] != at || offsets[1] != at+n || offsets[2] != at+2*n {
+			t.Fatalf("offsets = %v", offsets)
+		}
+	})
 	// An append knows the step before it only from the stored prefix.
 	t.Run("in an append", func(t *testing.T) {
 		_, _, capture, path, home := read(t, prompt(0)+other(1), whole+other(5)+fixture.Planner(6, 5, ""))
