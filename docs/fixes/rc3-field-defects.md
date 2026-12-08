@@ -364,3 +364,22 @@ Verdict: FAIL。冷上下文独立评审，范围为第六轮修复的一次提�
 - R7-F4 `ux/cli.md` 的沿用条件缺密钥条件。已补。
 
 评审另指出：去掉链接跟随的跳数上限时，成环用例表现为超时而不是断言失败。
+
+## Review — Round 8
+
+- Completion gate: NOT_VERIFIED
+
+Verdict: PASS。冷上下文独立评审，范围为第七轮修复的一次提交。R7-F1 至 R7-F4 均确认关闭；
+文案清单 673 项无重复。没有 P1 或 P2，四项 P3 都是文档措辞，全部处理：
+
+- R8-F1 `architecture.md` 说套餐只在归属确认时显示，实际只有额度卡受此限，登录明细行与
+  `identity.plan_display` 不受限。已改。
+- R8-F2 套餐名过滤规则的描述与代码不符（令牌、32 字节上限、被拒名称为 `unsafe_value`）。
+  已改。
+- R8-F3 沿用条件漏了“未签出、未触发失效”。已补。
+- R8-F4 `ux/menubar.md`、`requirements.md`、`tasks.md` 仍有“经验证”的旧措辞。已改。
+
+评审另指出规格与手册只说套餐名随 StatusLine 帧确认的身份保存，实际带可比较邮箱的读数也
+会保存。已补。
+
+完成门禁仍为 NOT_VERIFIED：CI 尚未在最终提交上跑完，CEv1 门禁尚未写入。

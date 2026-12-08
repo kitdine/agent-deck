@@ -1155,7 +1155,7 @@ Antigravity 的 usage 输出不带账号，不带邮箱的 StatusLine 帧同理�
   `disabled` 桶写入同代墓碑并排除出投影、归属、采样与提醒。`reset_time` 有效且晚于 Unix
   纪元时采用；不晚于纪元时按未报告处理，且不再参考旁边的秒数；没有有效 `reset_time` 时
   采用观测时间加正数 `reset_in_seconds`。时长与名称来自“当前生产 profile”列出的四个已知
-  桶名，其他桶为通用名称和未报告的时长。`plan_tier` 随 StatusLine 帧确认的身份一起保存，
+  桶名，其他桶为通用名称和未报告的时长。`plan_tier` 随 StatusLine 帧或带可比较邮箱的读数所确认的身份一起保存，
   可在词之间含单个空格（如 `Google AI Pro`），该放宽只适用于 Antigravity 来源，与账号地址
   重复的名称被拒绝。重置次数为 `not_reported`。邮箱只在 Go 内用独立 `quota-identity-antigravity.key` 派生
   HMAC，原值不落盘；`attribution_confirmed` 要求当前身份新鲜、至少一窗且全部窗口（含因

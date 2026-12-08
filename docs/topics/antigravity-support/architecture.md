@@ -133,12 +133,12 @@ Go 生产端按 `claude,codex,antigravity` 的固定顺序生成 `reason`。同�
 | `reset_time`、`reset_in_seconds` | 优先合法绝对时刻，归一 UTC。否则以入口观测时刻加合法可表示的非负秒数。两者都不可用则 `resets_at=null`、`resets_at_reason=not_reported`。 |
 | 顶层 `email` | 仅在 Go 内校验与规范化，利用安装侧 32 字节密钥派生 `HMAC-SHA256`。复用 Claude 的受守卫 0700 根及 0600 密钥文件算法，为 Antigravity 使用独立文件 `quota-identity-antigravity.key` 和域 `agentdeck-quota-identity/v1\x00antigravity\x00`。保存比较摘要/本机 key ID 和安全遮罩。原值、原生账号 ID 和域外比较值拒绝持久化。 |
 | `conversation_id` | 仅用于在捕获事务中精确匹配等待会话，禁止用作账号、计价或其它路由证据。 |
-| `plan_tier` | 接收通过套餐名安全过滤（`sanitizeAntigravityPlan`，允许单个空格、拒绝邮箱与地址样式）的非空值，其他用 `not_reported`；不再要求版本样本验证（2026-12-07 用户决定放开显示套餐名）。套餐只在整卡归属已确认时显示。 |
+| `plan_tier` | 接收通过套餐名安全过滤（`sanitizeAntigravityPlan`）的非空值：允许单个空格、每段为字母数字开头的 `._-` 令牌、总长不超过 32 字节，拒绝重复账号地址或其本地部分的名称；不再要求版本样本验证（2026-12-07 用户决定放开显示套餐名）。被拒名称在身份侧为 `unsafe_value`，额度卡的 `plan_reason` 仍为 `not_reported`。身份侧套餐只在整卡归属已确认时进入额度卡的 `plan`/`plan_display`（标题胶囊与 CLI 卡头）；`identity.plan_display` 与登录明细行不受此限。 |
 | `banked_resets.{total_remaining,claimable_count,soonest_expire_time}` | 版本化样本确认含义后解码非负计数及可信时间，`total_remaining` 才可用于官方剩余重置。无证据时 `reset_allowance=null`、`reset_allowance_reason=not_reported`。拒绝由 claimable count 推算总量，禁止合并入 Credits 或普通窗口。 |
 
 原生 bucket ID 派生稳定窗口 key（安全的版本登记键，其他为 `agy:` 加原始 ID 的 SHA-256）。保存报告内原生顺序；部分帧未包含的合格窗口保留其原顺序和年龄。共享池、模型池、跨度、标签和精度须来自版本登记的结构证据。未知池不参与估值，标签使用安全通用回退，跨度与精度为 null。空百分比也可作为有效窗口承载重置/未知状态，紧张度和阈值只考虑已知占比。合并以 `client + generation + window_key` 为边界，按观测时间择新，同一时刻以 `antigravity_quota` 优先。`observed_reset_at` 沿用已知同池数值与重置锚的比较，未知值不生成重置或阈值提醒。窗龄沿用已知最短窗的规则；Antigravity 没有已知跨度时，取最早窗口观测与 `2 × quota.interval` 比较。卡头观测来自最新有效窗口。[现有窗口模型](../../../internal/quota/model.go)
 
-首次身份由授权的、通过静态门禁且具有有效顶层邮箱的 StatusLine 观测或同等的经版本验证的原生查询字段建立。仅保留单调的新鲜身份，沿用 `identity.state/freshness/current_until` 的既有时效规则。每窗 `account_evidence` 来自该次观测与当前同代 HMAC 的比较；观测不带可比账号（usage 读数、不带可比较邮箱的 StatusLine 帧）时，若本代身份为 `identified`、有可比较基线且基线密钥就是本机当前密钥，窗口沿用该账号、证据位为 1，否则为 0（2026-12-08 用户决定）。沿用的证据只作用于窗口，采样端点与 Credits 不使用。`attribution_confirmed` 仅在当前身份为 `identified`、未到 `current_until`、可发布窗非空且全窗有同号证据时为真，`quota_association` 同步派生。账号更换尚未被观测到时，下一帧 StatusLine 之前的无账号读数会显示在旧账号名下；换账号会开启新一代并清空窗口。
+首次身份由授权的、通过静态门禁且具有有效顶层邮箱的 StatusLine 观测或同等的经版本验证的原生查询字段建立。仅保留单调的新鲜身份，沿用 `identity.state/freshness/current_until` 的既有时效规则。每窗 `account_evidence` 来自该次观测与当前同代 HMAC 的比较；观测不带可比账号（usage 读数、不带可比较邮箱的 StatusLine 帧）时，若本代身份为 `identified`、有可比较基线、基线密钥就是本机当前密钥，且客户端未处于签出状态、本次读数未触发失效，窗口沿用该账号、证据位为 1，否则为 0（2026-12-08 用户决定）。沿用的证据只作用于窗口，采样端点与 Credits 不使用。`attribution_confirmed` 仅在当前身份为 `identified`、未到 `current_until`、可发布窗非空且全窗有同号证据时为真，`quota_association` 同步派生。账号更换尚未被观测到时，下一帧 StatusLine 之前的无账号读数会显示在旧账号名下；换账号会开启新一代并清空窗口。
 
 在 SQLite 同一短事务内，确认的新账号、退出、实际非个人路线或 key ID 变化推进 Antigravity 的 `context_generation` 并清前代窗口、套餐/Credits、身份关联、提醒和两条测量槽。保留失效原因和证实的新安全身份。发布使用当前 route、settings、root、generation、entry 水位及 cycle 序号，对迟到输入和与已证新账号矛盾的输入丢弃，拒绝旧观测复活。当前代有效个人读数才能清理失效标记。重验结果使用读取时的安全路由投影，配置指纹只证明路由。账号变化需正向原生证据和当前观测顺序。
 

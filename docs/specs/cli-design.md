@@ -3106,7 +3106,7 @@ or 30 minutes. AgentDeck provider selections play no part.
   known bucket IDs named under Current production profile; any other bucket
   has the generic label and an unreported span. Pool and precision are not
   reported. `plan_tier` is stored with the identity a StatusLine frame
-  confirms. It may contain single spaces between tokens, for example
+  confirms, or one that a reading carrying a comparable e-mail confirms. It may contain single spaces between tokens, for example
   `Google AI Pro`; this wider rule applies to Antigravity sources only, and a
   name that repeats part of the account address is rejected. `banked_resets`
   is `not_reported`. Windows merge by
