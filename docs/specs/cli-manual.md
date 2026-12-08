@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-07-16
-updated: 2026-12-04
+updated: 2026-12-08
 ---
 
 # AgentDeck CLI 目标命令手册
@@ -546,7 +546,12 @@ Gemini CLI 的顶层设置与凭据、T3 ACP 根都不是来源。
 
 计价先查完整 slug 与现行显式别名，未命中时只去掉一次末尾推理档位
 `-low|-medium|-high|-xhigh|-max` 再查；档位不当作 speed tier，内部 ID 只按完整 ID
-或有证据的别名定价。账单通道只取绑定该调用或可证明覆盖它的原生证据：个人订阅为
+或显式别名定价。用户指定的别名 `gemini-flash-worker-agy` 对应 `gemini-flash-latest`、
+`gemini-pro-orchestrator-g1-pro` 对应 `gemini-pro-latest`，按名称映射两个 Antigravity
+代理名；这是用户 2026-12-07 的决定，不是厂商公布的别名。`doctor --full` 的
+`unpriced_models` 只统计价目里没有价格的模型；客户端没有记录模型名的用量不算在内，
+另以信息项 `model_not_recorded` 报告事件数，状态为 `ok`、没有恢复命令。2026 年 11 月
+中旬之前的 Antigravity 日志不带模型名。账单通道只取绑定该调用或可证明覆盖它的原生证据：个人订阅为
 `personal_subscription` 并显示 API 等价金额，已证 `modelProvider == "gemini"` 为
 `api_key`，其余为 `unknown` 但仍可显示 API 等价金额。当前设置、mtime 与 AgentDeck
 Provider 选择不是历史证据。ChatGPT 订阅政策只用于 Codex 调用，无可信费率的模型保留
@@ -1116,6 +1121,11 @@ Antigravity 额度需开启读取并选中 `antigravity`；默认读取关闭、
 Claude、间隔 5 分钟，`quota.interval` 只接受 5、15、30 分钟。日常只读已存投影、获准的
 静态配置和用户授权的 StatusLine 捕获，与 AgentDeck Provider 选择无关。
 
+Antigravity 的 usage 输出不带账号，不带邮箱的 StatusLine 帧同理。本代身份已识别、有可比较基线且基线密钥就是本机当前密钥时，usage 读到的窗口以及不带可比较邮箱
+的 StatusLine 帧的窗口沿用该账号，
+归属与套餐不会在每次读取后消失；账号更换尚未被观测到时，下一帧 StatusLine 之前的读数会显示在
+旧账号名下。没有这样的身份或读数结束了签出状态时保持未确认。
+
 - **原生路线门禁。** 依次读取 CLI 根 `settings.json` 与经版本验证的
   `cache/onboarding.json` 非凭据字段：`modelProvider == "gemini"` 为
   `non_subscription`；`gcp.project`/`gcp.location` 非空或已证企业/ADC 路由为
@@ -1142,8 +1152,12 @@ Claude、间隔 5 分钟，`quota.interval` 只接受 5、15、30 分钟。日�
   `reset_time`、`reset_in_seconds`、`disabled`，以及顶层 `plan_tier`、`banked_resets`、
   `email`；`context_window.*` 永不用于额度。有限且在 `[0,1]` 的 `remaining_fraction`
   换算为 `used_percent`，其余为 null；`remaining_amount` 只作无单位原始整数出现在 JSON；
-  `disabled` 桶写入同代墓碑并排除出投影、归属、采样与提醒。套餐与重置次数未经版本样本
-  验证时为 `not_reported`。邮箱只在 Go 内用独立 `quota-identity-antigravity.key` 派生
+  `disabled` 桶写入同代墓碑并排除出投影、归属、采样与提醒。`reset_time` 有效且晚于 Unix
+  纪元时采用；不晚于纪元时按未报告处理，且不再参考旁边的秒数；没有有效 `reset_time` 时
+  采用观测时间加正数 `reset_in_seconds`。时长与名称来自“当前生产 profile”列出的四个已知
+  桶名，其他桶为通用名称和未报告的时长。`plan_tier` 随 StatusLine 帧或带可比较邮箱的读数所确认的身份一起保存，
+  可在词之间含单个空格（如 `Google AI Pro`），该放宽只适用于 Antigravity 来源，与账号地址
+  重复的名称被拒绝。重置次数为 `not_reported`。邮箱只在 Go 内用独立 `quota-identity-antigravity.key` 派生
   HMAC，原值不落盘；`attribution_confirmed` 要求当前身份新鲜、至少一窗且全部窗口（含因
   篇幅省略者）同号。确认换号、退出、非个人路线或密钥变化在同一事务推进代次并清除窗口、
   套餐、Credits、提醒、身份关联与测量。
@@ -1153,25 +1167,28 @@ Claude、间隔 5 分钟，`quota.interval` 只接受 5、15、30 分钟。日�
   `GEMINI_HOME`、`ANTIGRAVITY_*`、`AGY_*`、凭据、代理与路由变量），不经 shell，stdin
   直接 EOF。能力按可信可执行文件身份缓存在状态根的私有文件
   `quota-capability-antigravity.json`（0600，不进核心库、设置或备份），键为真实路径、
-  dev、inode、大小、mtime、ctime、mode、uid 以及构建已登记版本格式与响应形状的摘要。
-  只有缓存缺失或失效、预算足够，且构建登记了版本格式和该入口可用的形状（任一 usage 形状；
+  dev、inode、大小、mtime、ctime、mode、uid 以及构建的版本格式与响应解码器的摘要。
+  只有缓存缺失或失效、预算足够，且构建带有版本格式和该入口可用的解码器（usage 解码器；
   人工入口另可为旧版 `/quota` 形状）时，每个周期最多执行一次 `agy --version`。解析为
   1.5.22 及以上为 `usage`；更早版本只有为该确切版本登记了 `/quota` 形状才是
   `legacy_quota`，否则为 `unsupported`；查询失败、超时或无法解析为 `unknown` 并按现有
   退避（从一个间隔起倍增，上限 1 小时）重查。`unknown` 只在退避期内有效，其他结论保持到
-  可执行文件身份或登记集合变化。确切版本登记了对应响应形状才执行额度命令，启动前发现
+  可执行文件身份或登记集合变化。`usage` 不需要为确切版本登记：响应按结构准入。旧版 `/quota`
+  仍只在为确切版本登记了形状时执行，目前没有登记。启动前发现
   可执行文件被替换则放弃本次查询并作废缓存。
 - **人员显式手动。** 只有人员亲自运行
   `agentdeck desktop quota-refresh --format json --manual` 或用指针/VoiceOver 激活菜单栏
-  「手动刷新」才可查询。门禁通过时（已签出的个人路线仍可人工查询以确认重新登录），`usage` 能力且有登记形状执行一次 `agy usage --json`，
+  「手动刷新」才可查询。门禁通过时（已签出的个人路线仍可人工查询以确认重新登录），`usage` 能力执行一次 `agy usage --json`，
   `legacy_quota` 执行一次 `agy -p "/quota" --output-format json`，usage 失败不改用 `/quota`。
   本次额度查询成功后，须已登记 Credits 形状，且本次结果或当前同代同账号观测证明适用，
   才可在同一截止时间内再执行一次 `agy -p "/credits" --output-format json`。
   只发布 `credits_reported` 与
   `credits_source=antigravity_credits`。缺能力或形状时额度命令执行零次，
-  `gate_reasons.antigravity` 为 `probe_failed`；已执行但响应不符登记形状为
+  `gate_reasons.antigravity` 为 `probe_failed`；已执行但解码器不接受的响应为
   `parse_failed`（`failure_detail=shape_invalid`）；任一输出流出现
-  `Authentication required.` 立即回收进程组并提交 `signed_out`。已有查询在途时人工请求为
+  `Authentication required.` 立即回收进程组并提交 `signed_out`。usage 响应不带账号，
+  因此处于签出状态时，返回至少一个可用窗口的人工读取会结束签出状态，读数按未确认保存；
+  计划读取不查询已签出的客户端。已有查询在途时人工请求为
   busy。`--manual`、`--local-only`、`--legacy-manual` 两两互斥，冲突为
   `invalid_argument`、退出 2。
 - **共享周期门禁。** 只有无标志的 `desktop quota-refresh` 评估计划读取，桌面启动、唤醒、
@@ -1193,11 +1210,20 @@ Claude、间隔 5 分钟，`quota.interval` 只接受 5、15、30 分钟。日�
   另列 `Credits: reported  (via antigravity_credits)`。含 Antigravity 的刷新按已提交的
   SQLite 代次校准该端投递守卫；提醒 envelope 带按端 `data.state_root_ids`，旧单值只绑定
   Claude，Antigravity 缺证明时过滤该端，禁用、未知百分比或无重置时刻的窗口不提醒。
-- **当前生产 profile。** 尚无 `agy --version` 输出格式和 usage、`/quota`、`/credits`
-  响应形状通过操作者门禁 G1，发布构建的登记表为空。因此发布构建不执行任何 `agy` 命令：
-  计划读取到期只记录尝试、不启动进程，人员显式手动返回 `probe_failed` 且命令零次，Credits
-  从不查询，Antigravity 数字只来自已授权的 StatusLine 捕获。合成夹具不登记为原生证据，只有
-  登记经 G1 核实的版本格式与形状才会放开准入。
+- **当前生产 profile。** 发布构建按响应结构准入官方 usage 读取，与 Codex、Claude 的读数
+  准入方式一致，不再按 `agy` 版本逐个登记响应形状。`agy --version` 每个可执行文件只读一次
+  并缓存：输出整体须为 `MAJOR.MINOR.PATCH`，且只用来判断 `usage` 子命令是否存在，因为早于
+  1.5.22 的 `agy` 会把 `usage` 当成提问并启动会话。1.5.22 起，计划读取和人员显式手动读取
+  执行 `agy usage --json`，仅当 `status` 为 `SUCCESS`、命令为 `usage`、`num_turns` 为 `0`、
+  桶 id 不重复且每个桶带 0 到 1 之间的 `remaining_fraction` 时接受，否则返回 `parse_failed`；命令本身失败返回 `probe_failed`。
+  因此 `agy` 更新不需要 AgentDeck 发新版。`gemini-5h`、`gemini-weekly`、`3p-5h`、`3p-weekly`
+  四个桶在 usage 读取与 StatusLine 捕获中统一命名为 `Gemini` 与 `Claude and GPT`，时长为
+  300 与 10080 分钟；其他桶保留通用名称和未报告的时长。usage 的桶按桶 id 排序，与 StatusLine
+  的顺序一致；usage 响应的键名不区分大小写也必须互不相同。重置时间不晚于 Unix 纪元或剩余
+  秒数为零时按未报告处理。usage 响应不带账号和套餐，单凭它不确认身份。`/quota` 与
+  `/credits` 形状未登记：早于 1.5.22 的 `agy` 不查询，Credits 从不查询。结构依据
+  `agy` 1.5.25 与 1.5.26 的实测；合成夹具不登记为原生证据。未注入登记表的测试进程不执行
+  任何 `agy` 命令。
 - **测量。** `quota sample start|finish|cancel --client antigravity --session <id>` 从不执行
   命令，也不消费登记前的读数。`quota_antigravity_samples` 保留一条活跃记录
   （`pending_start`、`active`、`pending_finish`）和一条最近完成记录。无活跃记录的 `start`
@@ -1215,7 +1241,8 @@ Claude、间隔 5 分钟，`quota.interval` 只接受 5、15、30 分钟。日�
   `pending_finish`（仅 `before`，`measurement_in_progress`）；来源标签为
   `Antigravity status line` 与 `Antigravity /quota`（后者也用于 `agy usage --json`）；异源为
   `window_unverified` 且 `assumptions: []`，未证池为 `pool_unresolved`。
-- **操作者门禁。** 真实客户端验收分别登记，未通过只阻塞对应能力：G1 官方查询（版本格式与
+- **操作者门禁。** 真实客户端验收分别登记。G1 是安装后的验收检查，不再拦住 usage 读取
+  （它按结构准入随版本发布）；G2 至 G4 未通过只阻塞对应能力。G1 官方查询（版本格式与
   脱敏 usage JSON、无提示与新会话、每次人工动作一次查询加条件 Credits、至少两个间隔内每个
   到期周期最多一次 usage、关闭或取消选中后停止、快速签出、旧版人工回退与周期降级）；G2 原生
   StatusLine；G3 WidgetKit；G4 登录隔离。门禁只记录版本、脱敏结构、状态和可复查条件。
@@ -1442,6 +1469,11 @@ Homebrew 的文件替换不受 AgentDeck 所有权锁约束，所以不保证替
 会话，也不保证和本地 App 同路径交错时的延迟清理安全。回执按路径/channel 判定，
 不区别同路径新旧二进制世代。PlugInKit 的退出 0 伴诊断或输出格式变化仍有歧义风险；
 条件注销不是所有真实 Widget 注册状态均已验证的保证。
+Homebrew 的升级与重装会先执行同一份卸载，且不告知脚本当前是哪一种；卸载脚本在父进程链里
+找到最近的 `brew.rb`，其命令为 `upgrade`、`reinstall`、`install` 或其别名 `instal`（对已安装的 Cask 执行
+`brew install` 也是升级）时不注销 Widget，避免 App 在同一路径被替换期间
+桌面上已放置的小组件被移除；判断不出时照常注销。升级执行的是已安装版本保存的卸载定义，
+因此从带有该判断的版本起的下一次升级才生效。
 
 从已发布旧 Cask 首次升级时，Homebrew 执行安装记录中的旧卸载定义。如果
 `brew upgrade --cask agentdeck-app` 在 `remove: no plugin at …` 处失败，保留旧 App
@@ -1601,8 +1633,8 @@ Host 使用 NSWorkspace URLs 与 Finder 正对照，Widget 单独使用 targeted
 
 五个 code 为 `launchservices_consistent`、`launchservices_conflict`、
 `launchservices_stale`、`launchservices_unknown` 和 `launchservices_not_applicable`。
-conflict 与 stale 是 warning，其余是 ok；读不全或超时的 unknown 不算问题，unknown 优先于 conflict、stale、
-consistent。缺失或不完整的 source/control/metadata 不能报告一致。Quick/full 共享
+conflict 与 stale 是 warning，其余是 ok；读不全或超时的 unknown 不算问题，unknown 优先于 stale、
+consistent。某一 source 已完整读取并含有与其 canonical 不同的 build 时报 conflict，另一 source 读不全不会把它盖住。缺失或不完整的 source/control/metadata 不能报告一致。Quick/full 共享
 总获取预算 500ms/1.5s；详细状态、limits 与 optional `registration_details` 见
 [稳定契约](cli-design.md#launchservices-registration-diagnosis)。Desktop health 不传递
 本地 paths/builds/raw details。建议是手工安全指导，没有自动 unregister、清理、

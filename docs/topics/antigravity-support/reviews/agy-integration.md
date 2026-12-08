@@ -19,7 +19,7 @@ subject: agy-integration
 #### 回归保护
 
 - 扫描、CLI、Desktop 和便携恢复共用三个 Antigravity 原生根。App 摘要行只在打开的 WAL 里，IDE 夹具仅提供备用日志。三端共享同一会话 ID，测试分别核对用量、索引、分类选择和修订，从恢复后的两个 SQLite 库排除敏感哨兵。[混合客户端集成测试](../../../../cmd/agentdeck/antigravity_integration_test.go)
-- 额度测试验证整卡归属随无账号证明的手动观测降级，各窗口保留自己的时间和来源。正规额度金标由 Go 产出，菜单栏、App Group 和三尺寸 Widget 共用该输入。Credits 正向资格和账号证明由既有主动刷新用例补足。设置授权、旧 wire、迁移和采样失效沿用对应的既有用例。[金标生成测试](../../../../internal/desktop/fixtures_test.go) · [Widget 时间线测试](../../../../apps/macos/AgentDeckWidgetTests/WidgetTimelineTests.swift)
+- 额度测试原先验证整卡归属随无账号证明的手动观测降级；自 2026-12-08 起改为验证这类观测沿用本代已证明的账号、整卡保持已确认。各窗口保留自己的时间和来源。正规额度金标由 Go 产出，菜单栏、App Group 和三尺寸 Widget 共用该输入。Credits 正向资格和账号证明由既有主动刷新用例补足。设置授权、旧 wire、迁移和采样失效沿用对应的既有用例。[金标生成测试](../../../../internal/desktop/fixtures_test.go) · [Widget 时间线测试](../../../../apps/macos/AgentDeckWidgetTests/WidgetTimelineTests.swift)
 - Darwin 真 PTY 核对三种尺寸、SIGWINCH、选中项、UTF-8 和可见宽度、禁色、非 TTY 退出及 Esc 后终端恢复。Ctrl-C 与 EOF 由既有用例覆盖。[终端测试](../../../../cmd/agentdeck/session_viewer_pty_darwin_test.go)
 
 #### 定向证据与后续

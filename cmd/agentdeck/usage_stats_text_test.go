@@ -1620,3 +1620,17 @@ func usageStatsTextFixture() usage.StatsReport {
 		UnpricedModels: []usage.StatsUnpricedModel{{Client: "claude", Model: "claude-fable-5", Components: []string{"output"}}},
 	}
 }
+
+// Usage a client wrote without a model name is listed in words, not as an
+// empty name after the slash.
+func TestUsageStatsNamesUnpricedUsageWithoutAModel(t *testing.T) {
+	report := usageStatsTextFixture()
+	report.UnpricedModels = []usage.StatsUnpricedModel{{Client: "antigravity", Model: "", Components: []string{"output"}}}
+	var output bytes.Buffer
+	if err := renderUsageStatsWithOptions(&output, report, usageTextRenderOptions{width: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if text := output.String(); !strings.Contains(text, "Antigravity/(no model) · output") {
+		t.Fatalf("unnamed model entry missing:\n%s", text)
+	}
+}

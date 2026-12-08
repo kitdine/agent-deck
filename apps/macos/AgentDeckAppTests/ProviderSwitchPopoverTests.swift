@@ -74,8 +74,10 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 		XCTAssertTrue(popover.has(id: "provider-picker.current", containing: "trusted-claude"))
 		host.resume()
 		try await wait { popover.has(id: "provider-picker.current", containing: self.claudeTarget.provider) }
+		// The readback reaches the picker one step before the switch controller
+		// settles, so the idle state is awaited, not read at the same instant.
+		try await wait { model.providerPicker?.operation == .idle }
 		XCTAssertNil(model.providerPicker?.confirmingTarget)
-		XCTAssertEqual(model.providerPicker?.operation, .idle)
 		try await popover.press(label: t(DesktopCopy.panelUsage))
 		try await wait { popover.has(id: "provider-picker.summary", containing: self.claudeTarget.provider) }
 		XCTAssertEqual(model.selectedClient, "codex")

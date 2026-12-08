@@ -2699,39 +2699,46 @@ func (s *Service) PriceList(ctx context.Context, providerFilter, modelFilter str
 	return s.reportPriceList(ctx, providerFilter, modelFilter, at, at)
 }
 
-// PriceDiagnostics returns only aggregate catalog health counts. It never
+// PriceDiagnostics returns only aggregate catalog health counts, and the number
+// of events whose client recorded no model name. It never
 // exposes catalog contents or contacts the network.
-func (s *Service) PriceDiagnostics(ctx context.Context) (invalidProvenance, unpricedModels int, err error) {
+func (s *Service) PriceDiagnostics(ctx context.Context) (invalidProvenance, unpricedModels, modelNotRecorded int, err error) {
 	read, err := s.openPricingRead(ctx, s.now())
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	defer read.tx.Rollback()
 	rows, err := read.tx.QueryContext(ctx, `SELECT source_kind,source_url,COALESCE(commit_sha,''),content_sha256,schema_version FROM price_catalogs`)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var kind, url, commit, content string
 		var schema int
 		if err = rows.Scan(&kind, &url, &commit, &content, &schema); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		if !validPriceProvenance(kind, url, commit, content, schema) {
 			invalidProvenance++
 		}
 	}
 	if err = rows.Err(); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	if err = rows.Close(); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	unpriced := make(map[string]bool)
 	err = read.visit(ctx, InvocationPricingFilter{}, func(event storedEvent, at time.Time) error {
 		if key := negativeBillingToken(event.Tokens); key != "" {
 			return fmt.Errorf("invalid token count: %s", key)
+		}
+		// A client that wrote no model name left nothing to look a price up by.
+		// That is a gap in the source, not in the catalog.
+		if event.Model == "" {
+			modelNotRecorded++
+			return nil
 		}
 		if unpriced[event.Model] {
 			return nil
@@ -2752,9 +2759,9 @@ func (s *Service) PriceDiagnostics(ctx context.Context) (invalidProvenance, unpr
 		return nil
 	})
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
-	return invalidProvenance, len(unpriced), read.tx.Commit()
+	return invalidProvenance, len(unpriced), modelNotRecorded, read.tx.Commit()
 }
 
 func validPriceProvenance(kind, url, commit, content string, schema int) bool {

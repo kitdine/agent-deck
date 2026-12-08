@@ -2888,6 +2888,22 @@
         }
       }
     },
+    "Usage without a model name": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usage without a model name"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "客户端未记录模型的用量"
+          }
+        }
+      }
+    },
     "Other health check": {
       "localizations": {
         "en": {
@@ -6315,6 +6331,7 @@
         }
       }
     },
+    "Claude and GPT": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Claude and GPT"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"Claude 与 GPT"}}}},
     "Copy sync command": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Copy sync command"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"复制同步命令"}}}},
     "Copy diagnostic command": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Copy diagnostic command"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"复制诊断命令"}}}},
     "Copy safety steps": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Copy safety steps"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"复制安全步骤"}}}},

@@ -3,13 +3,18 @@ package quota
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -264,4 +269,135 @@ func (w *antigravityOutput) Write(p []byte) (int, error) {
 		w.cancel()
 	}
 	return len(p), nil
+}
+
+// decodeAntigravityUsageJSON reads `agy usage --json`. It accepts only a
+// completed usage command that started no turn, and names windows the same
+// way the status line does so both sources update one window.
+func decodeAntigravityUsageJSON(raw []byte, at time.Time) (AntigravityQuotaReading, bool) {
+	if len(raw) > MaxStatusLinePayloadBytes || !utf8.Valid(raw) {
+		return AntigravityQuotaReading{}, false
+	}
+	if _, err := orderedAntigravityObject(raw); err != nil || !antigravityKeysDistinctIgnoringCase(raw) {
+		return AntigravityQuotaReading{}, false
+	}
+	var response struct {
+		Status   string `json:"status"`
+		NumTurns *int   `json:"num_turns"`
+		Command  struct {
+			Name string `json:"name"`
+			Data struct {
+				Groups []struct {
+					Buckets []struct {
+						ID                string          `json:"id"`
+						RemainingFraction json.RawMessage `json:"remaining_fraction"`
+						ResetTime         json.RawMessage `json:"reset_time"`
+					} `json:"buckets"`
+				} `json:"groups"`
+			} `json:"data"`
+		} `json:"command"`
+	}
+	if json.Unmarshal(raw, &response) != nil || response.Status != "SUCCESS" || response.Command.Name != "usage" ||
+		response.NumTurns == nil || *response.NumTurns != 0 {
+		return AntigravityQuotaReading{}, false
+	}
+	var reading AntigravityQuotaReading
+	var buckets []antigravityUsageBucket
+	seen := map[string]bool{}
+	for _, group := range response.Command.Data.Groups {
+		for _, bucket := range group.Buckets {
+			if bucket.ID == "" || seen[bucket.ID] || bucket.RemainingFraction == nil {
+				return AntigravityQuotaReading{}, false
+			}
+			seen[bucket.ID] = true
+			fields := map[string]json.RawMessage{"remaining_fraction": bucket.RemainingFraction}
+			if bucket.ResetTime != nil {
+				fields["reset_time"] = bucket.ResetTime
+			}
+			value, err := json.Marshal(fields)
+			if err != nil {
+				return AntigravityQuotaReading{}, false
+			}
+			buckets = append(buckets, antigravityUsageBucket{id: bucket.ID, value: value})
+		}
+	}
+	// The status line lists buckets by name. Keep that order here so the
+	// windows do not swap places when the source alternates.
+	slices.SortStableFunc(buckets, func(a, b antigravityUsageBucket) int { return strings.Compare(a.id, b.id) })
+	for _, bucket := range buckets {
+		window, ok := antigravityBucketV1(antigravityJSONField{name: bucket.id, value: bucket.value}, at.UTC(), len(reading.Windows))
+		if !ok || !window.UsedPercentKnown {
+			return AntigravityQuotaReading{}, false
+		}
+		window.Source = SourceAntigravityQuota
+		reading.Windows = append(reading.Windows, window)
+	}
+	return reading, len(reading.Windows) > 0
+}
+
+// antigravityFoldRune maps a rune to the smallest member of its simple
+// case-folding orbit, so "s", "S" and U+017F compare equal.
+func antigravityFoldRune(r rune) rune {
+	least := r
+	for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+		least = min(least, next)
+	}
+	return least
+}
+
+type antigravityUsageBucket struct {
+	id    string
+	value []byte
+}
+
+// antigravityKeysDistinctIgnoringCase reports whether no object in raw holds
+// two keys that differ only by case. encoding/json matches struct fields under
+// Unicode simple case folding, so such a pair could replace a checked field.
+func antigravityKeysDistinctIgnoringCase(raw []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	type frame struct {
+		object bool
+		key    bool
+		seen   map[string]bool
+	}
+	var stack []frame
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return len(stack) == 0
+		}
+		if err != nil {
+			return false
+		}
+		top := len(stack) - 1
+		if delim, ok := token.(json.Delim); ok {
+			switch delim {
+			case '{':
+				stack = append(stack, frame{object: true, key: true, seen: map[string]bool{}})
+			case '[':
+				stack = append(stack, frame{})
+			default:
+				stack = stack[:top]
+				if top > 0 && stack[top-1].object {
+					stack[top-1].key = true
+				}
+			}
+			continue
+		}
+		if top < 0 || !stack[top].object {
+			continue
+		}
+		if !stack[top].key {
+			stack[top].key = true
+			continue
+		}
+		name, _ := token.(string)
+		folded := strings.Map(antigravityFoldRune, name)
+		if stack[top].seen[folded] {
+			return false
+		}
+		stack[top].seen[folded] = true
+		stack[top].key = false
+	}
 }

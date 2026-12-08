@@ -1387,12 +1387,13 @@ func TestPriceDiagnosticsValidatesLiteLLMProvenanceAndCountsDistinctModels(t *te
 	if _, err = s.Exec(ctx, `INSERT INTO price_catalogs(version,source_kind,source_url,commit_sha,content_sha256,imported_at,effective_from,currency,schema_version) VALUES('good','litellm',?,?,?,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','USD',1),('bad-commit','litellm',?,?,?,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','USD',1),('bad-url','litellm',?,?,?,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','USD',1),('bad-hash','official','https://example.invalid','','short','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','USD',1)`, validURL, commit, hash, validURL, "short", hash, "https://example.invalid/not-pinned", commit, hash); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.Exec(ctx, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,cached_input_tokens,output_tokens,source_path,source_offset) VALUES('one','codex','s','one','2026-01-01T00:00:00Z','missing-model',1,0,1,'fixture',0),('two','codex','s','two','2026-01-01T00:00:00Z','missing-model',2,0,2,'fixture',1)`); err != nil {
+	if _, err = s.Exec(ctx, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,cached_input_tokens,output_tokens,source_path,source_offset) VALUES('one','codex','s','one','2026-01-01T00:00:00Z','missing-model',1,0,1,'fixture',0),('two','codex','s','two','2026-01-01T00:00:00Z','missing-model',2,0,2,'fixture',1),('three','antigravity','s','three','2026-01-01T00:00:00Z','',3,0,3,'fixture',2),('four','antigravity','s','four','2026-01-01T00:00:00Z','',4,0,4,'fixture',3)`); err != nil {
 		t.Fatal(err)
 	}
-	invalid, unpriced, err := New(s, "").PriceDiagnostics(ctx)
-	if err != nil || invalid != 3 || unpriced != 1 {
-		t.Fatalf("PriceDiagnostics = invalid:%d unpriced:%d err:%v", invalid, unpriced, err)
+	// Events without a model name are counted apart and are not an unpriced model.
+	invalid, unpriced, notRecorded, err := New(s, "").PriceDiagnostics(ctx)
+	if err != nil || invalid != 3 || unpriced != 1 || notRecorded != 2 {
+		t.Fatalf("PriceDiagnostics = invalid:%d unpriced:%d not recorded:%d err:%v", invalid, unpriced, notRecorded, err)
 	}
 }
 
@@ -1416,7 +1417,7 @@ func TestPriceDiagnosticsUsesCurrentPricesOnlyForMissingHistoricalComponents(t *
 			('event','codex','session','event','2026-01-02T00:00:00Z','gpt-partial',1,1,'fixture',0)`); err != nil {
 		t.Fatal(err)
 	}
-	_, unpriced, err := service.PriceDiagnostics(ctx)
+	_, unpriced, _, err := service.PriceDiagnostics(ctx)
 	if err != nil || unpriced != 0 {
 		t.Fatalf("PriceDiagnostics = unpriced:%d err:%v", unpriced, err)
 	}
@@ -1481,7 +1482,7 @@ func TestPriceReadPathsKeepQueryCountConstantForLargeFixture(t *testing.T) {
 	service := New(countedStore, "")
 	service.Now = func() time.Time { return time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC) }
 
-	invalidProvenance, unpricedModels, err := service.PriceDiagnostics(ctx)
+	invalidProvenance, unpricedModels, _, err := service.PriceDiagnostics(ctx)
 	if err != nil || invalidProvenance != 0 || unpricedModels != 0 {
 		t.Fatalf("PriceDiagnostics = invalid:%d unpriced:%d err:%v", invalidProvenance, unpricedModels, err)
 	}

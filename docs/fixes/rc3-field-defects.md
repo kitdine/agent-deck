@@ -1,0 +1,398 @@
+---
+status: active
+created: 2026-12-07
+---
+
+# 缺陷：v0.9.0-rc.3 本机验收暴露的缺陷
+
+本记录承载 v0.9.0-rc.3 安装后本机验收定位的缺陷，随同一个 PR 交付。用户在 2026-12-07
+指示先把它们修复后发布 rc.4，因此共用一份记录。
+
+## 现象
+
+### doctor 把应用登记冲突报成正常
+
+升级 cask 后系统拉起了一份旧的开发构建。当时系统里同一应用标识有 55 条登记，
+`doctor` 的宿主来源已经完整读到两条 `different_build`，但小组件来源读取结果为
+`unknown_format`，检查结论是 `launchservices_unknown`、状态 ok。Beads
+`ad-doctor-launchservices-unknown-hides-conflict`。
+
+### doctor --full 报告 111 个不可读的会话来源
+
+`session_source_unreadable` 计数 111，全部是 `otel:codex` 开头的遥测来源。它们不对应
+任何文件，本来就没有可读的路径。Beads `ad-doctor-full-counts-otel-sources-unreadable`。
+
+### 开启 StatusLine 捕获后写入的命令路径不是 App 内的路径
+
+通过 `/usr/local/bin/agentdeck`（cask 建的链接）执行 `quota-statusline enable`，写进
+Antigravity 设置的命令是链接路径。卸载或换安装方式后该路径失效，且与界面里开启时写入的
+路径不一致，撤回时比对不上。Beads `ad-statusline-enable-records-invoked-path`。
+
+### Antigravity 额度窗口没有名称、时长和套餐，未使用的窗口显示 1970 年重置
+
+StatusLine 捕获的四个窗口全部显示为 “Quota window”，没有时长。从未使用的窗口带
+`reset_time: 1970-01-01T00:00:00Z` 与 `reset_in_seconds: 0`，被当成一个已到期的重置时刻。
+Beads `ad-antigravity-statusline-window-fields`。
+
+### Antigravity 主动额度查询在发布构建里从不执行
+
+手动刷新 Antigravity 额度返回 `probe_failed`，且没有执行任何 `agy` 命令。Beads
+`ad-antigravity-quota-version-registry-gate`。
+
+### doctor --full 把没有模型名的旧记录算作未计价模型
+
+`unpriced_models` 计数 4，其中一项是空模型名，对应 Antigravity 的 8,512 条事件。另两项是
+`gemini-flash-worker-agy`（255 条）与 `gemini-pro-orchestrator-g1-pro`（293 条）。Beads
+`ad-antigravity-legacy-events-empty-model`。
+
+### brew 升级后桌面上的小组件消失
+
+用户在 2026-12-08 报告升级后已放置的小组件不见了，并要求必须修改“升级先卸载”的做法。
+
+## 根因
+
+### doctor 把应用登记冲突报成正常
+
+`registrationCheck` 先判断整体是否完整，任一来源不完整就返回 unknown，已经在完整来源里
+读到的冲突被盖住。
+
+### doctor --full 报告 111 个不可读的会话来源
+
+`CheckHealth` 只排除了 Antigravity 来源，对以 `otel:` 为前缀的遥测来源也执行了文件检查。
+
+### 开启 StatusLine 捕获后写入的命令路径不是 App 内的路径
+
+`quotaAgentDeckCommand` 直接使用进程被调用时的路径，没有解析指向 App 包内 helper 的链接。
+
+### Antigravity 额度窗口没有名称、时长和套餐，未使用的窗口显示 1970 年重置
+
+`antigravityBucketV1` 把桶名只用作窗口键，标签写死为 “Quota window”，时长写死为未报告；
+重置时间只校验年份在 1 到 9999 之间，纪元零点被接受。
+
+### Antigravity 主动额度查询在发布构建里从不执行
+
+`registeredAntigravityProfiles` 按精确版本号登记响应形状，发布构建的登记表为空，
+`permitsDiscovery` 因此恒为假。Codex 与 Claude 的额度读取没有按客户端版本逐个登记的
+门槛。用户在 2026-12-07 判定这是过度设计，要求与 Codex、Claude 对齐。
+
+### doctor --full 把没有模型名的旧记录算作未计价模型
+
+只读统计本机 182 份 Antigravity 日志：2026-06 至 2026-11 中旬的 17,336 条应答记录没有
+`model` 字段，日志里其他记录类型也不带模型，无法补推。`PriceDiagnostics` 把空模型名
+当成一个缺价的模型。两个代理名在价目里没有条目。
+
+### brew 升级后桌面上的小组件消失
+
+Homebrew 的升级与重装就是先完整执行旧版本的卸载、再安装新版本；`uninstall` 里只有
+`signal` 在升级时被跳过，`script` 照常执行，Homebrew 也不向脚本传递当前是升级还是卸载
+（核对的是本机 Homebrew 源码 `cask/artifact/abstract_uninstall.rb` 与 `cask/upgrade.rb`）。
+cask 的卸载脚本在其中执行 `pluginkit -r` 注销小组件扩展。当晚还叠加了另外两件事：升级后
+系统拉起了别处的旧开发构建，以及随后对多余副本的注销与删除。三者各自的作用没有分离验证。
+
+## 修复边界
+
+- `internal/doctor/launchservices.go`：完整读取的来源里出现不同构建时报
+  `launchservices_conflict`，即使另一来源不完整。不完整来源里的冲突仍按 unknown 处理，
+  因为它可能是读了一半的结果。`cli-design.md` 与 `cli-manual.md` 的优先级说明同步修改。
+- `internal/session/doctor.go`：`CheckHealth` 跳过 `otel:` 前缀的来源。
+- `cmd/agentdeck/quota.go`：`bundledHelperPath` 仅当链接目标是
+  `<X>.app/Contents/Helpers/agentdeck` 时解析链接。formula 与 Cellar 的链接保持被调用时的
+  路径，因为它们的目标随版本变化。
+- `internal/quota/antigravity_statusline.go`：`gemini-5h`、`gemini-weekly`、`3p-5h`、
+  `3p-weekly` 命名为 `Gemini` 与 `Claude and GPT`，时长 300 与 10080 分钟；其他桶名保留
+  通用名称与未报告的时长。窗口键不变，已有读数不需要迁移。重置时间不晚于 Unix 纪元时
+  按未报告处理，且不回退到旁边的秒数；秒数为零同样按未报告处理。
+- `internal/quota/antigravity_capability.go`、`antigravity_exec.go`、
+  `antigravity_refresh.go`：登记表新增一个不绑定版本的 usage 解码器。
+  `agy --version` 仍读取一次并缓存，只用来判断 `usage` 子命令是否存在：早于 1.5.22 的
+  `agy` 会把 `usage` 当成提问并启动会话，这一步不能省。输出须整体为
+  `MAJOR.MINOR.PATCH`。`decodeAntigravityUsageJSON` 按结构准入：`status` 为 `SUCCESS`、
+  命令为 `usage`、`num_turns` 为 0、桶 id 不重复、每个桶有 0 到 1 的
+  `remaining_fraction`。窗口命名与窗口键复用 StatusLine 的同一函数，两个来源更新同一个
+  窗口。未注入登记表的测试进程用空登记表，保证自动化测试不会执行 PATH 上的 `agy`。
+  `cli-design.md` 与 `cli-manual.md` 的 “Current production profile” 一段重写。
+
+- 签出后的恢复（Round 1 的 R1-F1）：usage 响应不带账号，原逻辑要求身份变化才结束签出
+  状态，于是签出后再登录，手动读取永远返回 `signed_out`。现在处于签出状态时，返回至少
+  一个可用窗口的人工读取会删除签出身份记录、清除签出失败标记，读数按未确认保存。计划
+  读取仍不查询已签出的客户端。
+- usage 解码的严格性（R1-F3、R1-F5）：任何对象里出现只差大小写的键即拒绝；桶按 id 排序，
+  与 StatusLine 的顺序一致，两个来源交替时窗口不换位。
+- `internal/usage/usage.go`、`internal/doctor/doctor.go`：`PriceDiagnostics` 把没有模型名
+  的事件单独计数，不再计入未计价模型。`doctor --full` 在计数大于零时增加信息项
+  `model_not_recorded`，状态 ok、无恢复命令。桌面词汇表
+  `desktop/fixtures/v1/health-vocabulary.json`、`DesktopCopy.swift` 与本地化同步登记。
+  用户在 2026-12-07 选定“如实标注为客户端未记录”。
+- `internal/usage/models_dev.go`、`model-prices.json`：用户指定别名
+  `gemini-flash-worker-agy` 对应 `gemini-flash-latest`、`gemini-pro-orchestrator-g1-pro`
+  对应 `gemini-pro-latest`，内置价目版本随内容更新。用户在 2026-12-07 选定按名称对应。
+- 套餐名：StatusLine 的 `plan_tier` 随帧确认的身份保存。`safePlanName` 允许词之间的单个
+  空格，只用于 Antigravity 来源；其他来源的单词规则不变。与账号地址重复的名称被拒绝。
+  用户在 2026-12-07 选定在 rc.4 放开。
+
+- `packaging/homebrew/agentdeck-app.rb.tmpl`：卸载脚本先沿父进程链查找
+  最近的 `brew.rb`，其命令为 `upgrade`、`reinstall` 或 `install`（命令前可带选项）时不查询
+  也不注销，直接成功退出；判断不出时按原行为注销。真正的 `brew uninstall` 行为不变。
+
+没有改动：`/quota` 与 `/credits` 形状仍未登记，早于 1.5.22 的 `agy` 不查询，Credits
+不查询。usage 响应不带账号与套餐，所以主动查询不写套餐。任一输出流出现
+`Authentication required.` 即判签出的既有做法没有改（R1-F4）；误判后可由下一次人工读取
+恢复。`testing.Testing()` 守卫保留（R1-F8）。
+
+## 验证
+
+- `internal/doctor`：`TestRegistrationConflictSurvivesAnIncompleteSource` 与表驱动用例
+  `conflict_survives_other_source_timeout`、`unknown_without_conflict`。
+- `internal/session`：`TestFullCheckHealthSkipsTelemetrySessionsThatNameNoFile`。
+- `cmd/agentdeck`：`TestBundledHelperPathResolvesOnlyLinksIntoAnAppBundle`。
+- `internal/quota`：`TestAntigravityStatusLineNamesKnownBucketsAndDropsEpochResets`、
+  `TestDecodeAntigravityUsageJSONAdmitsByStructure`、
+  `TestShippedAntigravityRegistryNeedsNoPerVersionEntry`、
+  `TestShippedAntigravityRegistryStoresAUsageReadingEndToEnd`。最后一条用替身可执行文件
+  走完整刷新周期：读一次版本、执行 `usage --json`、四个窗口按名称与时长入库、第二次
+  不再读版本、结构不符返回 `parse_failed`、1.5.21 只读版本不执行查询。
+- `internal/quota`：`TestShippedAntigravityRegistryRecoversFromSignedOutOnAManualRead`，
+  覆盖签出前有无读数两种情况：签出后窗口清空、仍签出时继续报 `signed_out`、计划读取不
+  执行命令、重新登录后的人工读取写入四个未确认窗口且不留签出标记。
+  `TestAntigravityStatusLinePlanNameAllowsSingleSpaces` 与被动捕获用例里的套餐断言。
+- `internal/usage`：别名计价两例，`PriceDiagnostics` 对无模型名事件的单独计数。
+  `internal/doctor`：`TestFullCheckReportsUsageWithoutAModelNameApartFromUnpricedModels`。
+- `cmd/agentdeck`：路径解析补四个各缺一段的反例（R1-F7）。
+- 夹具 `statusline-1.5.26.json` 与 `usage-1.5.26.json` 保留 `agy` 1.5.26 实测载荷的字段名
+  与值类型，值全部为合成值。
+- `internal/quota` 整包、`cmd/agentdeck` 与 `internal/desktop` 的 Antigravity、额度相关
+  用例通过。把一个只记录调用的 `agy` 替身放在 PATH 首位并移除真实 `agy` 所在目录后重跑，
+  替身被调用 0 次。
+- 全量测试由 PR 的 CI 承担。
+
+- `scripts/test-cask-migration.sh --local-only`：用替身进程表验证升级、重装（含带选项的
+  五种写法）时 `pluginkit` 调用零次；真正卸载、名为 upgrade 的 cask、没有 Homebrew 祖先时
+  照常注销。把判断改坏后该测试失败。
+
+没有验证：升级时保留登记是否足以让已放置的小组件留在桌面，没有实测。升级使用的是已安装
+版本保存的卸载定义，所以 rc.3 升到 rc.4 仍会注销，效果要到从 rc.4 起的下一次升级才能
+看到。真实 Homebrew 下的行为由 CI 的真实 brew 测试承担。Swift 侧的词汇表与文案改动没有在本机编译或运行，由 CI 承担。新逻辑没有对真实
+`agy` 运行过。规格规定自动化测试与代理不运行真实 `agy`，
+实机验证在 rc.4 安装后由操作者门禁 G1 完成。
+
+## 未解决
+
+- **cask 升级后拉起别处的同标识副本。** Beads `ad-cask-upgrade-reopens-stray-bundle`。
+  Homebrew 在重开前已经对正式安装执行 `lsregister -f`，然后用应用标识 `open -b`，
+  系统仍选中了别处的副本。cask 的安装步骤在沙箱里执行，能否访问登记服务没有验证，
+  本机也不能反复跑真实 brew 测试。本次只修了 doctor 的检出，没有改 cask。
+- **构建留下的登记。** Beads `ad-macos-builds-leave-launchservices-registrations`。
+  构建、测试、验收脚本自 2026-11-30 起在退出时注销自己的产物。本机那 55 条是此前的
+  构建和手工 `xcodebuild` 留下的，已在 2026-12-07 清理。本次没有新增代码。
+
+用户在 2026-12-07 决定 rc.4 对上面两项只依靠 doctor 检出。
+
+## Review — Round 1
+
+- Completion gate: NOT_VERIFIED
+
+Verdict: FAIL。冷上下文独立评审，范围为最初五项修复；评审期间新增的模型名、别名与套餐
+改动不在本轮范围内。评审在工作树外的副本上做了 13 个变异，11 个被击杀。
+
+- R1-F1（P1）签出状态无法被 usage 读取清除。已修复，见修复边界。
+- R1-F2（P2）规格的版本准入、人工读取、重置时间与窗口命名段落仍是旧说法。已同步
+  `cli-design.md` 与 `cli-manual.md`。
+- R1-F3（P3）usage 解码对键名大小写不严格。已修复。
+- R1-F4（P3）`Authentication required.` 出现在任意位置即判签出。既有做法，未改。
+- R1-F5（P3）窗口顺序随最后写入的来源变化。已修复。
+- R1-F6（P3）`registrationCheck` 有一个恒被蕴含的条件。已删除。
+- R1-F7（P3）路径解析测试没有钉住每个条件。已补反例。
+- R1-F8（P3）生产代码里的 `testing.Testing()`。保留。
+
+## Review — Round 2
+
+- Completion gate: NOT_VERIFIED
+
+Verdict: FAIL。冷上下文独立评审，范围为 Round 1 的处置与其后新增的模型名、别名、套餐改动。
+评审判定 R1-F1 的恢复逻辑正确且安全，并在工作树外的副本上做了 25 个变异。
+
+- R2-F1（P1）新增的两条别名计价用例失败。原因在用例：用了 Codex、Claude 的事件形状，
+  缺少 Antigravity 计价路径需要的字段；产品行为正确。已改用 Antigravity 事件形状，并断言
+  落到的计价模型。
+- R2-F2（P3）键名大小写校验漏了 Unicode 折叠（如 U+017F）。已改为按简单折叠归一。
+- R2-F3（P3）恢复分支有一个不可达条件。已删除。清除签出失败标记的语句保留，用于时钟
+  回拨的情况；“没有可用窗口不恢复”的条件没有用例钉住，因为发布的解码器不会产生这种
+  读数。
+- R2-F4（P3）没有用例断言计数为零时不出现 `model_not_recorded`。已补。
+- R2-F5（P3）套餐名逐词比对账号地址的逻辑没有用例钉住。已补短地址用例。
+- R2-F6（P3）`cli-design.md` 没有递增版本与变更表。已记为 46。
+- R2-F7（P3）antigravity-support 专题文档仍写旧的别名规则。已同步。
+- R2-F8（P3）被拒绝的套餐名存成了缺失。已改为存成被拒绝，与其他客户端一致。
+
+评审另指出、本次没有处理：`usage stats` 的 `unpriced_models` 仍可能列出空模型名一项；
+`model-prices.json` 的别名列表与 `modelsDevAliases` 之间没有用例绑定，只有版本摘要校验。
+
+## Review — Round 3
+
+- Completion gate: NOT_VERIFIED
+
+Verdict: PASS。冷上下文独立复评，范围为 Round 2 八项的处置与整份改动的再读。八项均判为
+已关闭，没有 P1 或 P2。评审在工作树外的副本上做了 14 个变异，并对全部 2,906 个带大小写
+折叠的字符做了与 `encoding/json` 的差分比对。七项 P3：
+
+- R3-F1 别名表与内置价目之间没有用例绑定。已补
+  `TestBundledCatalogCarriesEveryUserSpecifiedAlias`。
+- R3-F2 恢复分支里清除签出失败标记的语句、以及仅限人工读取的条件没有用例钉住。前者只在
+  时钟回拨时起作用，后者已被更早的门禁挡住。未处理。
+- R3-F3 被拒绝的套餐名存成被拒绝这一行为没有用例。已在被动捕获用例里补断言。
+- R3-F4 规格里操作者门禁一句仍说 G1 未通过会阻塞官方查询。已改为 G1 是安装后的验收检查。
+- R3-F5 变更表行序与手册更新日期。已改。
+- R3-F6 需要写明的行为：计划的 usage 读取每个间隔执行一次，写入的窗口不带账号证据，
+  所以界面上的“已确认归属”与套餐标记会在每次 usage 读取后消失，直到下一帧带邮箱的
+  StatusLine 到来。这符合规格“usage 响应单凭自身不确认身份”，但限制了套餐名修复的可见
+  效果。未处理。
+- R3-F7 `bundledHelperPath` 对直接调用的 helper 也返回完全解析后的路径；App 位于带符号
+  链接的父目录下时，登记的字符串会与未解析的路径不同。`/Applications` 下无影响。未处理。
+
+## Review — Round 4
+
+- Completion gate: NOT_VERIFIED
+
+Verdict: FAIL。冷上下文独立评审，范围为 cask 卸载脚本在升级时保留 Widget 登记的改动。
+评审对照本机 Homebrew 源码确认：升级与重装确实执行已安装版本的卸载脚本，且没有官方方式
+区分；脚本的 shell 写法正确，判断不出时按原行为注销。
+
+- R4-F1（P2）对已安装的旧版本执行 `brew install` 也是升级，脚本没有识别。已把 `install`
+  加入；全新安装不会执行卸载步骤。
+- R4-F2（P3）没有在最近的 `brew.rb` 处停下，位于某个升级之下的卸载会被误判。已改为只看
+  最近的一个，并补两个方向的用例。
+- R4-F3（P3）第一跳是脚本自身的命令行，且展开时会做文件名匹配。已改为从父进程开始，并
+  关闭文件名匹配。
+- R4-F4（P3）`brew reinstall` 中途失败时，App 已被移除而登记仍在。未处理：此时没有 App，
+  登记指向不存在的路径，下一次安装会重新登记。
+- R4-F5（P3）没有任何测试或实测证明保留登记能让已放置的小组件留在桌面。未处理，见验证
+  一节的说明。
+
+## 第四轮评审之后的改动（2026-12-08，用户决定全部修）
+
+以下改动在第四轮评审之后做出。
+
+- R3-F6：usage 读数的窗口沿用本代已证明的账号（`applyAntigravityProbe` 的 `windowEvidence`）。
+  条件是读数不带账号、没有失效、未签出、身份为 `identified` 且基线可比较。采样与 Credits
+  不使用沿用的证据。这取代了规格与需求里“不带可比较账号的读数不得借用旧证明”的规定，
+  代价是账号更换尚未被观测到时，下一帧 StatusLine 之前的读数会显示在旧账号名下。受影响的
+  既有用例 `TestAntigravityIntegrationScansAndRestoresMixedClients` 的断言随之反转。新增
+  `TestShippedAntigravityRegistryKeepsTheProvenAccountAcrossAUsageRead`。
+- `usage stats` 文本里没有模型名的未定价条目写成 `(no model)`（最初为 `(model not recorded)`）；JSON 仍是空字符串。
+- R3-F2：新增 `TestShippedAntigravityRegistryClearsASignedOutFailureOfTheSameInstant`，删掉
+  清除语句后该用例失败。“仅限人工读取”的条件仍没有用例，它被更早的门禁挡住。
+- R3-F7：`bundledHelperPath` 只跟随符号链接本身，直接调用的 helper 保留调用时的写法。
+- 窗口名 `Claude and GPT` 在界面、通知与小组件里按语言显示，中文为“Claude 与 GPT”；厂商给
+  的名称不翻译。命令行输出仍是英文。Swift 改动只做了语法解析，没有在本机编译或运行。
+- cask 卸载脚本关闭文件名匹配的那一行没有测试守着：把它去掉后现有用例仍通过。
+
+## Review — Round 5
+
+- Completion gate: NOT_VERIFIED
+
+Verdict: PASS。冷上下文独立评审，范围为第四轮之后的全部改动（cask、usage 读数沿用账号、
+文本与 helper 路径、窗口名翻译、文档）。没有 P1 或 P2，12 项 P3。评审对沿用账号的条件
+做了 11 个变异，并只读核对了 Swift 改动。Swift 没有编译或运行。
+
+已处理：
+
+- R5-F4 不带邮箱的 StatusLine 帧仍把窗口写成未确认，与 usage 读数相反。已改为同样沿用
+  本代账号。这一处没有新增用例。
+- R5-F5 `ux/menubar.md` 与 `ux/cli.md` 仍写着旧规则。已改。
+- R5-F6 另外两处文本仍把没有模型名的条目印成空名。`unpricedModelText` 曾加入同样的替换，后经核实该路径不会收到空名，已撤回。`usage_family_text.go` 的模型行未改，会话视图仍写 `unknown`。
+- R5-F9 菜单栏放不下时的截断标签没有翻译。已改。
+- R5-F12 手册段落位置与日期、规格变更表日期。已改。
+
+随后按用户 2026-12-08 的要求（评审发现全部修完，不得只修一部分）补齐其余各项：
+
+- R5-F1、R5-F3 沿用条件抽成 `carriesProvenAccount`，并要求基线密钥等于本机当前密钥。
+  `TestAntigravityCarriesTheProvenAccountOnlyForACurrentIdentifiedIdentity` 逐项钉住。
+- R5-F2 `TestAntigravityCarriedAccountStaysOutOfSamplesAndCredits` 用带邮箱的帧建立账号，
+  再用不带邮箱的帧和不带账号的读数验证：窗口保持已确认，采样端点不带账号摘要，Credits
+  证据为 0。这也覆盖了 R5-F4 的改动。
+- R5-F7 `bundledHelperPath` 只逐级跟随链接本身，不解析父目录，两种调用方式得到同一写法。
+  补了相对链接、链式链接、经符号链接父目录的用例。
+- R5-F8 同一时刻的用例改为真实的连续两次读取，不再改库。
+- “仅人工读取才结束签出状态”补了 `TestAntigravityPlannedReadingNeverEndsASignedOutState`，
+  去掉该条件后用例失败。
+- R5-F10 `TestAntigravityOwnWindowLabelIsKnownToTheDesktopTranslations` 把 Go 标签与
+  `QuotaWindowName.ownLabels` 及两份翻译表绑定。
+- R5-F11 cask 测试的进程表替身只认脚本的真实父进程，其他未知进程一律答“升级”；运行目录
+  里放了一个名为 `upgrade` 的文件。把起点改成 `$$`、去掉 `set -f`、去掉 `instal` 三个
+  变异都被发现。卸载脚本同时识别 Homebrew 的别名 `instal`。
+- R5-F6 余下部分：按模型族的文本行、App 的未定价标识与小组件的未定价提示，遇到没有模型名
+  的条目都写成文字；命令行里写作 `(no model)`，以便在 80 列的名称栏内放得下。会话视图里的 `unknown` 是通用的缺值写法，不专指模型名，未改。
+
+仍未验证：Swift 改动只做了语法解析，没有在本机编译或运行。
+
+## Review — Round 6
+
+- Completion gate: NOT_VERIFIED
+
+Verdict: FAIL。冷上下文独立评审，范围为第五轮之后的两次提交。两项 P2 与 CI 在同一提交上
+的两处失败一致，另有 7 项 P3。全部处理：
+
+- R6-F1（P2）端到端用例仍按旧规则断言不带邮箱的帧为未确认。已改为已确认。归属确认后套餐
+  名随之显示，这是 2026-12-07 用户决定的结果，用例的保密清单不再包含套餐名。
+- R6-F2（P2）cask 测试在系统自带的 bash 3.2 下失败：子 shell 让脚本的父进程不同于记录值。
+  已改为不经子 shell 运行；在 bash 3.2 与 5.3 下都通过，起点改错、去掉 `set -f`、去掉
+  `instal` 三个变异在 bash 3.2 下都被发现。
+- R6-F3 补了“本机密钥文件不在时不沿用”的用例。
+- R6-F4 `TestAntigravityUsageReadEndpointNeverTakesTheCarriedAccount` 让 usage 读数经采样
+  路径结算端点；另一用例里的条件判断改为硬性要求。
+- R6-F5 改了注释，说明提交步骤已先行拒绝；补了“窗口全部不可用时不结束签出状态”。
+- R6-F6 补了链接成环与悬空链接的用例。
+- R6-F7 撤回走不到的分支，补了按模型族文本的用例。
+- R6-F8 手册、需求与界面文档补上密钥条件、不带可比较邮箱的帧与 `instal`。
+- R6-F9 补了 `UnpricedIdentifierName` 的用例。文案常量与健康词汇共用同一个键，已在清单内。
+
+另外，契约金标 `gui-json-contract.json` 因新增的两条模型别名价格行多出一种 `price.list`
+条目形状，已重新生成。此前各次提交的 CI 都被后续推送取消，这是第一次跑完。
+
+## Review — Round 7
+
+- Completion gate: NOT_VERIFIED
+
+Verdict: FAIL。冷上下文独立评审，范围为第六轮修复的一次提交。第六轮各项均确认关闭，
+变异逐项被发现，没有发现为通过而削弱用例。一项 P2 与三项 P3，全部处理：
+
+- R7-F1（P2）第六轮把文案常量加进清单，与健康词汇里的同一个键重复，清单唯一性用例会失败。
+  已从清单移除并加注释。
+- R7-F2 `architecture.md` 仍写着“禁止用已缓存邮箱证明新的无账号读数”。已改为沿用规则。
+- R7-F3 `requirements.md` 与 `architecture.md` 仍写着套餐名须经版本样本验证。已改为现行的
+  安全过滤规则。
+- R7-F4 `ux/cli.md` 的沿用条件缺密钥条件。已补。
+
+评审另指出：去掉链接跟随的跳数上限时，成环用例表现为超时而不是断言失败。
+
+## Review — Round 8
+
+- Completion gate: NOT_VERIFIED
+
+Verdict: PASS。冷上下文独立评审，范围为第七轮修复的一次提交。R7-F1 至 R7-F4 均确认关闭；
+文案清单 673 项无重复。没有 P1 或 P2，四项 P3 都是文档措辞，全部处理：
+
+- R8-F1 `architecture.md` 说套餐只在归属确认时显示，实际只有额度卡受此限，登录明细行与
+  `identity.plan_display` 不受限。已改。
+- R8-F2 套餐名过滤规则的描述与代码不符（令牌、32 字节上限、被拒名称为 `unsafe_value`）。
+  已改。
+- R8-F3 沿用条件漏了“未签出、未触发失效”。已补。
+- R8-F4 `ux/menubar.md`、`requirements.md`、`tasks.md` 仍有“经验证”的旧措辞。已改。
+
+评审另指出规格与手册只说套餐名随 StatusLine 帧确认的身份保存，实际带可比较邮箱的读数也
+会保存。已补。
+
+完成门禁仍为 NOT_VERIFIED：CI 尚未在最终提交上跑完，CEv1 门禁尚未写入。
+
+## 第八轮评审之后的改动
+
+CI 在 5c571c52 上的桌面端检查失败，失败的是
+`ProviderSwitchPopoverTests.testPendingReopenAndAcceptedReadbackKeepExactClaudeTarget`
+第 78 行。该用例与本修复无关：2026-12-06 在 `main` 的 74f8e1f5 与 347111ac 上已因同一行
+失败过。切换成功后读回先到达选择器，控制器再过一步才从 `succeeded` 回到 `idle`，用例在同
+一瞬间读取状态。8f809cd6 改为等待 `idle`，产品代码未动。
+
+本机用 `make test-macos-app` 跑了一次完整的 Swift 构建与测试：构建通过，该用例通过；404
+个用例中另有 `SettingsWindowPaneTests.testAToolbarSwitchAnimatesTheHeightInTheActiveWindow`
+失败，窗口高度 650 对 648。该用例在 CI 的同一次运行中通过，本分支未改动 Settings，按本机
+显示环境差异记录，未作修改。

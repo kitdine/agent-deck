@@ -10,6 +10,7 @@
     "installation",
     "launchservices",
     "managed_command_owner",
+    "model_not_recorded",
     "pending_operations",
     "price_provenance",
     "prices",

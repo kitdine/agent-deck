@@ -390,7 +390,11 @@ func (r statsTextRenderer) responsiveCoverageLines(width int) []string {
 	}
 	lines = append(lines, "", r.style("UNPRICED MODELS", usageColorWarning))
 	for _, model := range shown {
-		entry := fmt.Sprintf("%s/%s · %s", statsTitle(model.Client), model.Model, strings.Join(model.Components, ", "))
+		name := model.Model
+		if name == "" {
+			name = modelNotRecordedText
+		}
+		entry := fmt.Sprintf("%s/%s · %s", statsTitle(model.Client), name, strings.Join(model.Components, ", "))
 		lines = append(lines, statsWrap(entry, width)...)
 	}
 	return append(lines, r.topNFooterLine(len(r.report.UnpricedModels), len(shown), "unpriced models")...)

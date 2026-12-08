@@ -635,7 +635,7 @@ func (s Service) checkUsage(ctx context.Context, database *store.Store, report *
 	if report.Mode != "full" {
 		return nil
 	}
-	invalidProvenance, unpricedModels, err := service.PriceDiagnostics(ctx)
+	invalidProvenance, unpricedModels, modelNotRecorded, err := service.PriceDiagnostics(ctx)
 	if err != nil {
 		return err
 	}
@@ -648,6 +648,11 @@ func (s Service) checkUsage(ctx context.Context, database *store.Store, report *
 		report.add(Check{Name: "unpriced_models", Status: "warning", Code: "unpriced_models", Count: unpricedModels, Recovery: "agentdeck price status"})
 	} else {
 		report.add(Check{Name: "unpriced_models", Status: "ok"})
+	}
+	// Reported for information only: nothing the user can run recovers a model
+	// name the client never wrote.
+	if modelNotRecorded > 0 {
+		report.add(Check{Name: "model_not_recorded", Status: "ok", Code: "model_not_recorded", Count: modelNotRecorded})
 	}
 	return nil
 }

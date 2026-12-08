@@ -46,6 +46,10 @@ func titlePricing(raw string) string {
 
 type priceTextField struct{ label, value string }
 
+// modelNotRecordedText stands for usage a client wrote without naming a model.
+// It is short enough for the 80-column model coverage name column.
+const modelNotRecordedText = "(no model)"
+
 func unpricedModelText(models []string) string {
 	names := make([]string, len(models))
 	for i, model := range models {

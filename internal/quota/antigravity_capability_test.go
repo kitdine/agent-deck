@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/store"
+	"golang.org/x/sys/unix"
 )
 
 func syntheticAntigravityUsageShapes() antigravityShapes {
@@ -247,5 +249,237 @@ func TestAntigravityCapabilityRechecksExecutableBeforeQuotaStart(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(f.root.Root(), antigravityCapabilityName)); !os.IsNotExist(err) {
 		t.Fatalf("changed executable left cached capability: %v", err)
+	}
+}
+
+// The shipped registry, driven end to end by a fixture executable that answers
+// like agy 1.5.26: the version is read once, then the usage response is
+// admitted by its structure and its windows are stored.
+func TestShippedAntigravityRegistryStoresAUsageReadingEndToEnd(t *testing.T) {
+	f := newAntigravityCommandFixture(t)
+	f.profiles = registeredAntigravityProfiles
+	f.write("version.txt", "1.5.26\n")
+	f.copy("usage-1.5.26.json", "usage.json")
+	f.cycle(TriggerManual, "", "--version", "usage --json")
+	if got := f.capability(); got.Capability != antigravityUsage || got.Version != "1.5.26" {
+		t.Fatalf("capability = %+v", got)
+	}
+	rows, err := f.root.core.DB.QueryContext(t.Context(),
+		`SELECT label, window_minutes, used_percent FROM quota_windows_v2 WHERE client='antigravity' ORDER BY vendor_order`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var label string
+		var minutes int
+		var used float64
+		if err := rows.Scan(&label, &minutes, &used); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, fmt.Sprintf("%s/%d/%g", label, minutes, used))
+	}
+	want := []string{"Claude and GPT/300/0", "Claude and GPT/10080/0", "Gemini/300/0", "Gemini/10080/25"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("stored windows = %v, want %v", got, want)
+	}
+	// The version is cached: the next read runs only the usage command.
+	f.cycle(TriggerManual, "", "usage --json")
+	// A response of another structure is refused, and an older agy is never asked.
+	f.write("usage.json", `{"status":"SUCCESS","num_turns":1,"command":{"name":"usage","data":{"groups":[]}}}`)
+	f.cycle(TriggerManual, ReasonParseFailed, "usage --json")
+
+	old := newAntigravityCommandFixture(t)
+	old.profiles = registeredAntigravityProfiles
+	old.write("version.txt", "1.5.21\n")
+	old.cycle(TriggerManual, ReasonProbeFailed, "--version")
+	old.cycle(TriggerManual, ReasonProbeFailed)
+}
+
+// agy reports a lapsed sign-in on a usage read. The usage response names no
+// account, so the next manual read that returns windows is what ends the
+// signed-out state. A planned read does not query a signed-out client.
+func TestShippedAntigravityRegistryRecoversFromSignedOutOnAManualRead(t *testing.T) {
+	windows := func(f *antigravityCommandFixture) (count, confirmed int) {
+		t.Helper()
+		if err := f.root.core.DB.QueryRowContext(t.Context(),
+			`SELECT count(*), COALESCE(sum(account_evidence),0) FROM quota_windows_v2 WHERE client='antigravity'`).Scan(&count, &confirmed); err != nil {
+			t.Fatal(err)
+		}
+		return count, confirmed
+	}
+	for _, prior := range []bool{false, true} {
+		f := newAntigravityCommandFixture(t)
+		f.profiles = registeredAntigravityProfiles
+		f.write("version.txt", "1.5.26\n")
+		f.copy("usage-1.5.26.json", "usage.json")
+		calls := []string{"--version", "usage --json"}
+		if prior {
+			f.cycle(TriggerManual, "", calls...)
+			calls = calls[1:]
+		}
+		// Each read happens later than the one before, as it does outside a test.
+		later := func() { *f.now = f.now.Add(time.Minute) }
+		later()
+		f.write("usage.json", "Authentication required.\n")
+		f.cycle(TriggerManual, ReasonSignedOut, calls...)
+		if count, _ := windows(f); count != 0 {
+			t.Fatalf("prior=%v: %d windows kept after sign-out", prior, count)
+		}
+		later()
+		f.cycle(TriggerManual, ReasonSignedOut, "usage --json")
+		f.copy("usage-1.5.26.json", "usage.json")
+		later()
+		f.cycle(TriggerBackground, ReasonSignedOut)
+		later()
+		f.cycle(TriggerManual, "", "usage --json")
+		if count, confirmed := windows(f); count != 4 || confirmed != 0 {
+			t.Fatalf("prior=%v: %d windows, %d confirmed after signing in again", prior, count, confirmed)
+		}
+		var signedOut int
+		if err := f.root.core.DB.QueryRowContext(t.Context(), `SELECT (SELECT count(*) FROM quota_identities WHERE client='antigravity' AND success_state='signed_out')
+			+ (SELECT count(*) FROM quota_envelopes_v2 WHERE client='antigravity' AND (failure='signed_out' OR invalidated_reason<>''))`).Scan(&signedOut); err != nil || signedOut != 0 {
+			t.Fatalf("prior=%v: signed-out state left behind: %d, %v", prior, signedOut, err)
+		}
+		later()
+		f.cycle(TriggerManual, "", "usage --json")
+	}
+}
+
+// A usage response names no account. Windows read while a status-line frame's
+// account is still the current one keep that account, so attribution does not
+// vanish after every read; without such an account they stay unconfirmed.
+func TestShippedAntigravityRegistryKeepsTheProvenAccountAcrossAUsageRead(t *testing.T) {
+	f := newAntigravityCommandFixture(t)
+	f.profiles = registeredAntigravityProfiles
+	f.write("version.txt", "1.5.26\n")
+	f.copy("usage-1.5.26.json", "usage.json")
+	confirmed := func() (count, confirmed int) {
+		t.Helper()
+		if err := f.root.core.DB.QueryRowContext(t.Context(),
+			`SELECT count(*), COALESCE(sum(account_evidence),0) FROM quota_windows_v2 WHERE client='antigravity'`).Scan(&count, &confirmed); err != nil {
+			t.Fatal(err)
+		}
+		return count, confirmed
+	}
+	f.cycle(TriggerManual, "", "--version", "usage --json")
+	if count, got := confirmed(); count != 4 || got != 0 {
+		t.Fatalf("no proven account: %d windows, %d confirmed", count, got)
+	}
+	dir, err := unix.Open(f.root.Root(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(dir) })
+	if err := createIdentityKey(dir, antigravityIdentityKeyName); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAntigravityIdentity(t.Context(), f.root.core.DB, *f.now, "a***@example.test", "correlation", localAntigravityKeyID(dir), PlanSourceAntigravityStatusLine, ""); err != nil {
+		t.Fatal(err)
+	}
+	*f.now = f.now.Add(time.Minute)
+	f.cycle(TriggerManual, "", "usage --json")
+	if count, got := confirmed(); count != 4 || got != 4 {
+		t.Fatalf("proven account: %d windows, %d confirmed", count, got)
+	}
+	var credits int
+	if err := f.root.core.DB.QueryRowContext(t.Context(),
+		`SELECT credits_account_evidence FROM quota_envelopes_v2 WHERE client='antigravity'`).Scan(&credits); err != nil || credits != 0 {
+		t.Fatalf("Credits evidence = %d, %v; a usage read proves none", credits, err)
+	}
+	// With the installation's key gone the stored identity proves nothing.
+	if err := unix.Unlinkat(dir, antigravityIdentityKeyName, 0); err != nil {
+		t.Fatal(err)
+	}
+	*f.now = f.now.Add(time.Minute)
+	f.cycle(TriggerManual, "", "usage --json")
+	if count, got := confirmed(); count != 4 || got != 0 {
+		t.Fatalf("key gone: %d windows, %d confirmed", count, got)
+	}
+}
+
+// A signed-out failure is not older than a read made at the same instant, so
+// the general "a newer reading clears the failure" rule leaves it in place.
+// The recovery clears it itself.
+func TestShippedAntigravityRegistryClearsASignedOutFailureOfTheSameInstant(t *testing.T) {
+	f := newAntigravityCommandFixture(t)
+	f.profiles = registeredAntigravityProfiles
+	f.write("version.txt", "1.5.26\n")
+	f.write("usage.json", "Authentication required.\n")
+	f.cycle(TriggerManual, ReasonSignedOut, "--version", "usage --json")
+	f.copy("usage-1.5.26.json", "usage.json")
+	f.cycle(TriggerManual, "", "usage --json")
+	var failure string
+	var windows int
+	if err := f.root.core.DB.QueryRowContext(t.Context(), `SELECT failure,(SELECT count(*) FROM quota_windows_v2 WHERE client='antigravity')
+		FROM quota_envelopes_v2 WHERE client='antigravity'`).Scan(&failure, &windows); err != nil || failure != "" || windows != 4 {
+		t.Fatalf("failure = %q with %d windows, %v", failure, windows, err)
+	}
+}
+
+func TestAntigravityCarriesTheProvenAccountOnlyForACurrentIdentifiedIdentity(t *testing.T) {
+	proven := antigravityCaptureState{identity: IdentityIdentified, baseline: identityBaseline{correlation: "c", keyID: "k"}}
+	if !proven.carriesProvenAccount("k", false) {
+		t.Fatal("a current identified identity under the local key carries its account")
+	}
+	for name, tc := range map[string]struct {
+		change    func(*antigravityCaptureState)
+		key       string
+		signedOut bool
+	}{
+		"signed out":       {func(*antigravityCaptureState) {}, "k", true},
+		"not identified":   {func(s *antigravityCaptureState) { s.identity = IdentitySignedOut }, "k", false},
+		"unknown identity": {func(s *antigravityCaptureState) { s.identity = "" }, "k", false},
+		"no correlation":   {func(s *antigravityCaptureState) { s.baseline.correlation = "" }, "k", false},
+		"no local key":     {func(*antigravityCaptureState) {}, "", false},
+		"no baseline key":  {func(s *antigravityCaptureState) { s.baseline.keyID = "" }, "", false},
+		"another key":      {func(*antigravityCaptureState) {}, "other", false},
+	} {
+		s := proven
+		tc.change(&s)
+		if s.carriesProvenAccount(tc.key, tc.signedOut) {
+			t.Errorf("%s: carried", name)
+		}
+	}
+}
+
+// The commit step already denies a planned result for a signed-out client
+// before it reaches applyAntigravityProbe. This pins the inner guard: only a
+// manual reading with a usable window ends the signed-out state.
+func TestAntigravityPlannedReadingNeverEndsASignedOutState(t *testing.T) {
+	f := newAntigravityCommandFixture(t)
+	f.profiles = registeredAntigravityProfiles
+	f.write("version.txt", "1.5.26\n")
+	f.write("usage.json", "Authentication required.\n")
+	f.cycle(TriggerManual, ReasonSignedOut, "--version", "usage --json")
+	raw, err := os.ReadFile(filepath.Join("testdata", "antigravity", "usage-1.5.26.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := f.now.Add(time.Minute)
+	reading, ok := decodeAntigravityUsageJSON(raw, at)
+	if !ok {
+		t.Fatal("fixture not admitted")
+	}
+	db := f.root.core.DB
+	for _, tc := range []struct {
+		trigger  Trigger
+		disabled bool
+		want     bool
+	}{{TriggerBackground, false, false}, {TriggerManual, true, false}, {TriggerManual, false, true}} {
+		state, err := readAntigravityCaptureState(t.Context(), db)
+		if err != nil || !state.signedOut() {
+			t.Fatalf("state = %+v, %v", state, err)
+		}
+		result := antigravityRefreshResult{trigger: tc.trigger, reading: reading, startedAt: at, at: at}
+		result.reading.Windows = slices.Clone(reading.Windows)
+		for i := range result.reading.Windows {
+			result.reading.Windows[i].Disabled = tc.disabled
+		}
+		changed, _, _, _, err := applyAntigravityProbe(t.Context(), db, -1, antigravityRefreshInput{state: state}, result, nil)
+		if err != nil || changed != tc.want {
+			t.Fatalf("trigger %d, disabled %v: changed = %v, %v; want %v", tc.trigger, tc.disabled, changed, err, tc.want)
+		}
 	}
 }
