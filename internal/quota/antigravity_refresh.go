@@ -571,6 +571,16 @@ func applyAntigravityProbe(ctx context.Context, conn quotaSQL, dir int, input an
 		}
 	}
 	evidence := boolToInt(identityChanged || correlation != "" && correlation == state.baseline.correlation && keyID == state.baseline.keyID)
+	// A usage response names no account. Within one context generation the
+	// account is the one the last status-line frame proved: a different account
+	// starts a new generation and discards these windows. The windows therefore
+	// keep that account, so that attribution and the plan do not vanish after
+	// every read. Samples and Credits still need evidence of their own.
+	windowEvidence := evidence
+	if correlation == "" && invalidation == "" && !input.state.signedOut() &&
+		state.identity == IdentityIdentified && state.baseline.correlation != "" && state.baseline.keyID != "" {
+		windowEvidence = 1
+	}
 	if antigravityCaptureSelected(input.settings) && identityChanged && (invalidation != "" || input.state.signedOut() || state.Gate != CaptureOpen) {
 		if stamp, ok := refreshBootStamp(); ok {
 			if err := setAntigravityCaptureGate(ctx, conn, true, stamp); err != nil {
@@ -592,7 +602,7 @@ func applyAntigravityProbe(ctx context.Context, conn quotaSQL, dir int, input an
 			sample.accountDigest, sample.keyID = correlation, keyID
 		}
 	}
-	changed, windowPublished, err = writeAntigravityReading(ctx, conn, state, at, SourceAntigravityQuota, result.reading.Windows, ReasonNotReported, evidence, sample)
+	changed, windowPublished, err = writeAntigravityReading(ctx, conn, state, at, SourceAntigravityQuota, result.reading.Windows, ReasonNotReported, windowEvidence, sample)
 	if err != nil {
 		return false, false, next, keyID, err
 	}

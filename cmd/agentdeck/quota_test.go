@@ -1420,9 +1420,19 @@ func TestBundledHelperPathResolvesOnlyLinksIntoAnAppBundle(t *testing.T) {
 			t.Errorf("link to %s resolved to %s", strings.Join(parts, "/"), got)
 		}
 	}
+	// The same helper reached through a symlinked parent directory.
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(helper)))), alias); err != nil {
+		t.Fatal(err)
+	}
+	viaAlias := filepath.Join(alias, "AgentDeck.app", "Contents", "Helpers", "agentdeck")
+	if _, err := os.Stat(viaAlias); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct{ name, in, want string }{
 		{"cask link", caskLink, helper},
 		{"helper itself", helper, helper},
+		{"helper under a symlinked parent stays as invoked", viaAlias, viaAlias},
 		{"formula link stays as invoked", formulaLink, formulaLink},
 		{"missing", filepath.Join(root, "gone", "agentdeck"), filepath.Join(root, "gone", "agentdeck")},
 	} {

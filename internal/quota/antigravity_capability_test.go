@@ -345,3 +345,71 @@ func TestShippedAntigravityRegistryRecoversFromSignedOutOnAManualRead(t *testing
 		f.cycle(TriggerManual, "", "usage --json")
 	}
 }
+
+// A usage response names no account. Windows read while a status-line frame's
+// account is still the current one keep that account, so attribution does not
+// vanish after every read; without such an account they stay unconfirmed.
+func TestShippedAntigravityRegistryKeepsTheProvenAccountAcrossAUsageRead(t *testing.T) {
+	f := newAntigravityCommandFixture(t)
+	f.profiles = registeredAntigravityProfiles
+	f.write("version.txt", "1.5.26\n")
+	f.copy("usage-1.5.26.json", "usage.json")
+	confirmed := func() (count, confirmed int) {
+		t.Helper()
+		if err := f.root.core.DB.QueryRowContext(t.Context(),
+			`SELECT count(*), COALESCE(sum(account_evidence),0) FROM quota_windows_v2 WHERE client='antigravity'`).Scan(&count, &confirmed); err != nil {
+			t.Fatal(err)
+		}
+		return count, confirmed
+	}
+	f.cycle(TriggerManual, "", "--version", "usage --json")
+	if count, got := confirmed(); count != 4 || got != 0 {
+		t.Fatalf("no proven account: %d windows, %d confirmed", count, got)
+	}
+	if err := writeAntigravityIdentity(t.Context(), f.root.core.DB, *f.now, "a***@example.test", "correlation", "key", PlanSourceAntigravityStatusLine, ""); err != nil {
+		t.Fatal(err)
+	}
+	*f.now = f.now.Add(time.Minute)
+	f.cycle(TriggerManual, "", "usage --json")
+	if count, got := confirmed(); count != 4 || got != 4 {
+		t.Fatalf("proven account: %d windows, %d confirmed", count, got)
+	}
+	var credits int
+	if err := f.root.core.DB.QueryRowContext(t.Context(),
+		`SELECT credits_account_evidence FROM quota_envelopes_v2 WHERE client='antigravity'`).Scan(&credits); err != nil || credits != 0 {
+		t.Fatalf("Credits evidence = %d, %v; a usage read proves none", credits, err)
+	}
+	// An account whose baseline is gone proves nothing.
+	if _, err := f.root.core.DB.ExecContext(t.Context(), `UPDATE quota_identities SET baseline_correlation='' WHERE client='antigravity'`); err != nil {
+		t.Fatal(err)
+	}
+	*f.now = f.now.Add(time.Minute)
+	f.cycle(TriggerManual, "", "usage --json")
+	if count, got := confirmed(); count != 4 || got != 0 {
+		t.Fatalf("baseline gone: %d windows, %d confirmed", count, got)
+	}
+}
+
+// A signed-out failure is not older than a read made at the same instant, so
+// the general "a newer reading clears the failure" rule leaves it in place.
+// The recovery clears it itself.
+func TestShippedAntigravityRegistryClearsASignedOutFailureOfTheSameInstant(t *testing.T) {
+	f := newAntigravityCommandFixture(t)
+	f.profiles = registeredAntigravityProfiles
+	f.write("version.txt", "1.5.26\n")
+	f.write("usage.json", "Authentication required.\n")
+	f.cycle(TriggerManual, ReasonSignedOut, "--version", "usage --json")
+	f.copy("usage-1.5.26.json", "usage.json")
+	if _, err := f.root.core.DB.ExecContext(t.Context(), `UPDATE quota_envelopes_v2 SET failure_observed_at=? WHERE client='antigravity'`,
+		timeValue(f.now.Add(time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	*f.now = f.now.Add(time.Minute)
+	f.cycle(TriggerManual, "", "usage --json")
+	var failure string
+	var windows int
+	if err := f.root.core.DB.QueryRowContext(t.Context(), `SELECT failure,(SELECT count(*) FROM quota_windows_v2 WHERE client='antigravity')
+		FROM quota_envelopes_v2 WHERE client='antigravity'`).Scan(&failure, &windows); err != nil || failure != "" || windows != 4 {
+		t.Fatalf("failure = %q with %d windows, %v", failure, windows, err)
+	}
+}
