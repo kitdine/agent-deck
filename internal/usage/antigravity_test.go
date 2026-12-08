@@ -604,3 +604,107 @@ func TestAntigravityUsageReadsATornMainLogAfterFallback(t *testing.T) {
 		t.Fatalf("turns = %q, want 2,4: %v", turns, err)
 	}
 }
+
+func TestAntigravityMergeGenerationModelIdentity(t *testing.T) {
+	for _, tt := range []struct {
+		name, stored, incoming, want string
+		conflict                     bool
+	}{
+		{"unknown enum names on replay", "MODEL_UNKNOWN", "gemini-known", "gemini-known", false},
+		{"known enum agrees", "MODEL_PLACEHOLDER_M26", "claude-opus-4-6-thinking", "claude-opus-4-6-thinking", false},
+		{"known enum conflicts", "MODEL_PLACEHOLDER_M26", "gemini-other", "gemini-other", true},
+		{"two names conflict", "claude-original", "gemini-other", "gemini-other", true},
+		{"incoming unknown enum keeps stored name", "claude-original", "MODEL_UNKNOWN", "claude-original", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			event := Event{Model: tt.incoming, EventAt: fixture.At}
+			err := mergeAntigravityRequest(&event, fixture.At, tt.stored, sql.NullString{})
+			if (err == errAntigravityEventConflict) != tt.conflict || err != nil && err != errAntigravityEventConflict || event.Model != tt.want {
+				t.Fatalf("merged model = %q with %v, want %q conflict=%t", event.Model, err, tt.want, tt.conflict)
+			}
+		})
+	}
+}
+
+func TestAntigravityUsageGenerationReplay(t *testing.T) {
+	for _, mode := range []string{"database added after first scan", "transient snapshot retried"} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			const id = "generation-replay"
+			const model = "claude-opus-4-6-thinking"
+			root := fixture.Roots(t, home)[0]
+			fixture.Row(t, fixture.Summary(t, root, false), id, "", "")
+			log := fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":%q,"tool_calls":[{"name":"read_file","id":"unnamed-tool"}]}`+"\n"+
+				`{"type":"PLANNER_RESPONSE","step_index":2,"created_at":%q,"model":"MODEL_UNKNOWN","tool_calls":[{"name":"read_file","id":"enum-tool"}]}`+"\n", fixture.At, fixture.At)
+			path := fixture.Log(t, root, id, platform.AntigravityPrimaryLog, log)
+			create := func() string {
+				return fixture.Conversation(t, root, id,
+					fixture.Generation(1, model, 11, 7, 3), fixture.Generation(2, model, 22, 8, 4))
+			}
+			var journal string
+			if mode == "transient snapshot retried" {
+				journal = create() + "-journal"
+				if err := os.WriteFile(journal, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db, err := store.Open(t.Context(), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			service := New(db, home)
+			scan := func() {
+				t.Helper()
+				if _, err := service.Scan(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(names string, input, cache, output int) {
+				t.Helper()
+				var n, gotInput, gotCache, gotOutput int
+				var models, tools string
+				err := db.DB.QueryRow(`SELECT count(*),group_concat(model,'|'),sum(input_tokens),sum(cache_read_tokens),sum(output_tokens)
+					FROM (SELECT * FROM usage_events WHERE session_id=? ORDER BY event_id)`, id).Scan(&n, &models, &gotInput, &gotCache, &gotOutput)
+				if err != nil || n != 2 || models != names || gotInput != input || gotCache != cache || gotOutput != output {
+					t.Fatalf("events = (%d, %q, %d, %d, %d) err=%v, want (2, %q, %d, %d, %d)",
+						n, models, gotInput, gotCache, gotOutput, err, names, input, cache, output)
+				}
+				err = db.DB.QueryRow(`SELECT count(*),group_concat(model,'|')
+					FROM (SELECT model FROM usage_tool_calls WHERE session_id=? ORDER BY turn_index)`, id).Scan(&n, &tools)
+				if err != nil || n != 2 || tools != names {
+					t.Fatalf("tools = (%d, %q) err=%v, want (2, %q)", n, tools, err, names)
+				}
+			}
+			scan()
+			check("|MODEL_UNKNOWN", 0, 0, 0)
+			prior, err := loadUsageCheckpoint(t.Context(), db.DB, path)
+			if err != nil || !prior.found {
+				t.Fatalf("checkpoint missing: %v", err)
+			}
+			key, _, _ := decodeAntigravityCursor(prior.turn)
+			if journal != "" {
+				if err := os.Remove(journal); err != nil {
+					t.Fatal(err)
+				}
+				// The transcript bytes and mtime are identical to the first scan.
+				scan()
+			} else {
+				if key == "" {
+					t.Fatal("missing database should persist a reusable checkpoint")
+				}
+				create()
+				scan()
+				check("|MODEL_UNKNOWN", 0, 0, 0)
+				// An ordinary transcript rewrite replays stored events and tools.
+				fixture.Log(t, root, id, platform.AntigravityPrimaryLog, "\n"+log)
+				scan()
+			}
+			check(model+"|"+model, 33, 15, 7)
+			current, err := loadUsageCheckpoint(t.Context(), db.DB, path)
+			if key, _, _ := decodeAntigravityCursor(current.turn); err != nil || key == "" {
+				t.Fatalf("completed replay left an unusable checkpoint: %v", err)
+			}
+		})
+	}
+}

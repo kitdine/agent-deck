@@ -2,6 +2,7 @@ package session
 
 import (
 	"database/sql"
+	"encoding/json"
 	"os"
 	"slices"
 	"strings"
@@ -530,5 +531,51 @@ func TestAntigravityKnownEmptyCursorSkipsUnchangedLog(t *testing.T) {
 	fixture.Append(t, path, fixture.Planner(0, 1, `,"text":"FirstVisible"`))
 	if scan, err := Scan(ctx, index, home); err != nil || scan.Documents != 1 {
 		t.Fatalf("first visible step scan = %+v, err = %v", scan, err)
+	}
+}
+
+func TestAntigravitySessionRetriesGenerationSnapshot(t *testing.T) {
+	home := t.TempDir()
+	ctx := t.Context()
+	root := fixture.Roots(t, home)[0]
+	const id = "transient-generation"
+	const model = "claude-opus-4-6-thinking"
+	fixture.Row(t, fixture.Summary(t, root, false), id, "", "")
+	path := fixture.Log(t, root, id, platform.AntigravityPrimaryLog,
+		`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-20T08:00:00Z","text":"Stable assistant reply"}`+"\n")
+	journal := fixture.Conversation(t, root, id, fixture.Generation(1, model, 11, 7, 3)) + "-journal"
+	if err := os.WriteFile(journal, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	index := openAntigravityTestIndex(t)
+	check := func(want string) {
+		t.Helper()
+		var got string
+		if err := index.QueryRow("SELECT model FROM session_metadata WHERE session_id=?", id).Scan(&got); err != nil || got != want {
+			t.Fatalf("session model = %q with %v, want %q", got, err, want)
+		}
+		hits, err := Search(ctx, index, "Stable assistant reply")
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("session search returned %d hits with %v, want one", len(hits), err)
+		}
+	}
+	if _, err := Scan(ctx, index, home); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Scan(ctx, index, home); err != nil {
+		t.Fatal(err)
+	}
+	check(model)
+	state, found, err := loadSource(ctx, index, path)
+	if err != nil || !found {
+		t.Fatalf("session checkpoint absent after replay: %v", err)
+	}
+	var context antigravityParserContext
+	if err := json.Unmarshal([]byte(state.parserContext), &context); err != nil || context.CursorKey == "" {
+		t.Fatalf("session replay left an unusable checkpoint: %v", err)
 	}
 }

@@ -83,6 +83,36 @@ func TestAntigravityPricingPrefersExactIDsAndAliasesThenOneReasoningSuffix(t *te
 	}
 }
 
+func TestAntigravityPricingNamesFromLegacyGenerations(t *testing.T) {
+	at := pricingTime("2026-11-20T00:00:00Z")
+	// Exercise alias normalization as well as the catalog's suffix matching.
+	fixture := validModelsDevFixture(t, `{
+		"anthropic":{"models":{"claude-opus-4-6":{"cost":{"input":7,"output":7}}}},
+		"google":{"models":{"gemini-3.1-pro-preview":{"cost":{"input":8,"output":8}}}}
+	}`)
+	catalog, err := modelsDevCatalog([]byte(fixture), at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prices := selectBillingCatalog([]readPriceRow{
+		{model: "claude-opus-4-6", price: catalog.Models["claude-opus-4-6"]},
+		{model: "gemini-3.1-pro-preview", price: catalog.Models["gemini-3.1-pro-preview"]},
+	})
+	for _, tt := range []struct{ slug, priced, amount string }{
+		{"claude-opus-4-6-thinking", "claude-opus-4-6", "7.000000000"},
+		{"gemini-3.1-pro-high", "gemini-3.1-pro-preview", "8.000000000"},
+	} {
+		t.Run(tt.slug, func(t *testing.T) {
+			event := antigravityPricingEvent(tt.slug, at, 1_000_000, 0, 0, "")
+			got := (invocationRules{}).catalogPrice(prices, event, at, eventAttribution{})
+			if got.PricedModel != tt.priced || got.ObservedModel != tt.slug {
+				t.Fatalf("pricing identified %q as %q (from %q), want %q", tt.slug, got.PricedModel, got.ObservedModel, tt.priced)
+			}
+			checkPriceAmount(t, got.APIEquivalent, pricingComplete, tt.amount, tt.amount)
+		})
+	}
+}
+
 func TestAntigravityPricingKeepsContextComponentsAndUnknownCounts(t *testing.T) {
 	at := pricingTime("2026-11-29T10:00:00Z")
 	catalog := selectBillingCatalog([]readPriceRow{{

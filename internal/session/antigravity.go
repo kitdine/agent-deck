@@ -72,12 +72,15 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 	}
 	current.MaxStep = &maxStep
 	current.TitleMatched = result.aiTitle != "" && result.aiTitle == cleanTitle(summary.Title)
+	update.sameGeneration = capture.Append || sameIdentity && (prior.CursorKey == "" || prior.CursorKey == current.CursorKey)
+	if capture.RetryGenerations {
+		current.CursorKey = ""
+	}
 	encoded, err := json.Marshal(current)
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
 	update.appendOnly = capture.Append
-	update.sameGeneration = capture.Append || sameIdentity && (prior.CursorKey == "" || prior.CursorKey == current.CursorKey)
 	update.validateRollout = func() error { return ingest.SourceFailure(observation, capture.Validate()) }
 	update.writeState = true
 	update.state = sourceState{

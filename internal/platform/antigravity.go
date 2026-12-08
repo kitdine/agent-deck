@@ -137,8 +137,11 @@ func (p AntigravityPaths) OpenConversationDB(path string) (*os.File, error) {
 		return nil, ErrAntigravityPath
 	}
 	name := parts[3]
-	for _, suffix := range []string{"-wal", "-shm"} {
-		name = strings.TrimSuffix(name, suffix)
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if base, found := strings.CutSuffix(name, suffix); found {
+			name = base
+			break
+		}
 	}
 	id, ok := strings.CutSuffix(name, ".db")
 	if !ok || !AntigravityConversationID(id) {

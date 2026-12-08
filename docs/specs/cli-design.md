@@ -1418,9 +1418,10 @@ walks each component from the home directory and rejects empty components,
 `..`, symbolic links, unexpected file types, out-of-bounds targets, and roots
 chosen through `GEMINI_HOME`, `ANTIGRAVITY_*`, or `AGY_*`; it rechecks on open.
 Only the named files are read. The standalone Gemini CLI's top-level settings,
-credentials, accounts, state, projects, and trusted-folder files, the binary
-`conversations/<uuid>.db`, and anything resolving into a T3 ACP root are never
-sources. Each root's `conversation_summaries.db` is read through a read-only
+credentials, accounts, state, projects, and trusted-folder files and anything
+resolving into a T3 ACP root are excluded. The conversation database is used
+only to complete transcript responses under the rules below. Each root's
+`conversation_summaries.db` is read through a read-only
 snapshot of explicit columns of `conversation_summaries`; the main file and
 existing `-wal`/`-shm` sidecars pass the same admission, no sidecar is created
 and no checkpoint runs, and an active database without a trusted sidecar is
@@ -1476,28 +1477,48 @@ per response in `<app-data-dir>/conversations/<conversation_id>.db`, table
 transcript leaves incomplete is completed from the generation whose
 `last_step_index` is one less than its `step_index`:
 
-- A response that carries all three counts takes a model only from a generation
-  with the same three counts.
+- A response that carries all three counts and lacks a known model takes a name
+  only from a generation with the same three counts. This comparison uses that
+  response alone.
 - A response that carries no count takes the generation's counts and model only
-  when every response of the same log that carries counts and has a generation
-  agrees with it.
+  after a successful whole-log check. The check compares every counted
+  occurrence with a generation, including repeated steps, the prefix before
+  the cursor, and every counted occurrence in `transcript_full.jsonl` when it
+  supplies torn-line recovery. Counted responses without a generation do not
+  block completion. A verified log with no counted responses qualifies.
+  An unreadable, oversized, changing, or cancelled check cannot establish
+  agreement.
 - A response that carries some of the counts, or whose step two generations
   describe differently, is left as written.
+- A generation contributes nothing when its model and the transcript's
+  established model disagree. When it would supply a model that disagrees
+  with an explicit name for that step in an admitted duplicate log, completion
+  for the step is withheld and the scan reports conflicting evidence.
 
-The database is read on demand, for a log being read, through a private
-no-follow copy of the file and its existing SQLite sidecars; it is never opened
-in place, is not a watched path, and a missing, oversized, changing or
-unrecognized database completes nothing and fails nothing. A generation names
+For a log being read, the completion reader opens a private no-follow copy of
+the database and any `-wal` and `-shm` sidecars. Before and after copying it
+compares the device, inode, size, and modification time of all four paths,
+including `-journal` and absent files. A present rollback journal or a changed
+file set prevents completion. The reader queries only an ordinary
+`gen_metadata` table with an ordinary stored `data` BLOB column and skips
+malformed records and counts whose sum exceeds the supported range. The
+database is outside the watched paths. A transient snapshot or read failure
+causes the next usage and session scans to start that log from the beginning.
+A missing, oversized, or unrecognized database leaves the response incomplete
+and the log eligible for normal incremental scanning. A generation names
 its model by an internal enum, a gateway name and a display name. A known enum
 decides the name; otherwise a display name that starts with a model family and
 carries a version is used in transcript form (`Gemini 3.8 Flash (High)` is
 `gemini-3.8-flash-high`, Claude versions take a hyphen); otherwise the gateway
 name. A transcript that carries a known enum in place of a model name is read
-as that name; an unknown enum stays as written. Antigravity model names accept
+as that name. An unknown enum stays as written unless a generation that
+satisfies the completion rules supplies a name. Antigravity model names accept
 one reasoning suffix, `-low`, `-medium`, `-high`, `-xhigh`, `-max` or
-`-thinking`, after exact names and aliases have been tried. A replay names a
-stored call or tool call that had no model or an enum, and fills counts the
-stored call lacked; it never replaces a stored name or count. Tool
+`-thinking`, after exact names and aliases have been tried. A replay can name
+a stored call or tool call and fill missing counts. A stored known enum
+establishes the same identity as its resolved name, so a different replayed
+name conflicts. An unknown enum leaves the replay eligible to supply a name.
+Replays preserve established names and counts. Tool
 calls map to the existing work-signal categories: `read_file`, `view_file`,
 `grep_search`, `list_dir`, and `find_by_name` are `read`; `write_file`,
 `edit_file`, `write_to_file`, `replace_file_content`, and
@@ -4110,9 +4131,9 @@ indexed sources. Its `unpriced_models` warning counts distinct models the
 catalog has no price for. Usage whose client recorded no model name is not
 such a model: `--full` reports it apart as the informational check
 `model_not_recorded` with the event count, status `ok` and no recovery
-command, because nothing can recover a name the client never wrote.
-Antigravity responses before mid-November 2026 carry no model name in the
-transcript; the ones their conversation database cannot complete remain here. Neither mode accesses the network, prints credentials, or
+command. Antigravity responses before mid-November 2026 carry no model name
+in the transcript. Responses whose conversation database cannot supply a
+name remain here. Neither mode accesses the network, prints credentials, or
 prints session text.
 Credential readiness checks enumerate every applicable named credential and
 client binding rather than stopping after the first credential.
