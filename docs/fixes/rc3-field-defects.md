@@ -383,3 +383,16 @@ Verdict: PASS。冷上下文独立评审，范围为第七轮修复的一次提�
 会保存。已补。
 
 完成门禁仍为 NOT_VERIFIED：CI 尚未在最终提交上跑完，CEv1 门禁尚未写入。
+
+## 第八轮评审之后的改动
+
+CI 在 5c571c52 上的桌面端检查失败，失败的是
+`ProviderSwitchPopoverTests.testPendingReopenAndAcceptedReadbackKeepExactClaudeTarget`
+第 78 行。该用例与本修复无关：2026-12-06 在 `main` 的 74f8e1f5 与 347111ac 上已因同一行
+失败过。切换成功后读回先到达选择器，控制器再过一步才从 `succeeded` 回到 `idle`，用例在同
+一瞬间读取状态。8f809cd6 改为等待 `idle`，产品代码未动。
+
+本机用 `make test-macos-app` 跑了一次完整的 Swift 构建与测试：构建通过，该用例通过；404
+个用例中另有 `SettingsWindowPaneTests.testAToolbarSwitchAnimatesTheHeightInTheActiveWindow`
+失败，窗口高度 650 对 648。该用例在 CI 的同一次运行中通过，本分支未改动 Settings，按本机
+显示环境差异记录，未作修改。
