@@ -19,7 +19,7 @@ enum WidgetCopy {
 		"Measurement quality", "Determinate cost", "Unpriced identifiers", "Cost remains visibly incomplete",
 		"Active days", "Busiest", "Busiest at", "Quietest", "Activity by hour", "Hour of week",
 		"Low", "High", "90-day context", "Updated now", "Updated %@", "Last updated %@", "unpriced",
-		"Not read", "Not applicable", "No quota window to show", "Account attribution unconfirmed", "Quota window", QuotaWindowSpan.daysKey, QuotaWindowSpan.hoursKey,
+		"Not read", "Not applicable", "No quota window to show", "Account attribution unconfirmed", "Quota window", "Claude and GPT", QuotaWindowSpan.daysKey, QuotaWindowSpan.hoursKey,
 		"Reset not reported", "resets in %@", "resetting now", "Usage percentage unavailable",
 		"Selected clients", "Second client (Large)", "None", "Unavailable",
 		"Not selected in Settings", "Quota not observed yet", "Discarded", "account unconfirmed",

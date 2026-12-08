@@ -804,9 +804,9 @@ func quotaWindowName(_ window: AppGroupQuotaWindow, among windows: [AppGroupQuot
 		return String(format: WidgetCopy.text(span.key, bundle: bundle), span.count)
 	}
 	guard let index = windows.firstIndex(where: { $0.key == window.key }) else {
-		return QuotaWindowName.make(label: window.label, span: span(window))
+		return QuotaWindowName.make(label: window.label, span: span(window), translate: { WidgetCopy.text($0, bundle: bundle) })
 	}
-	return QuotaWindowName.distinct(windows, at: index, label: \.label, span: span)
+	return QuotaWindowName.distinct(windows, at: index, label: \.label, span: span, translate: { WidgetCopy.text($0, bundle: bundle) })
 }
 
 /// The windows each client's block drew, by key.

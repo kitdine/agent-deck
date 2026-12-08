@@ -1796,7 +1796,7 @@ struct QuotaPanelView: View {
 		// Show the position only when the full label is already duplicated or
 		// the model must be truncated beside the span.
 		let ordinal = windowOrdinal(windows, at: index)
-		let fullLabel = QuotaWindowName.distinct(windows, at: index, span: windowSpan)
+		let fullLabel = QuotaWindowName.distinct(windows, at: index, span: windowSpan, translate: { t($0) })
 		let countdown = windowResetLabel(window, now: now) ?? (client.client == "antigravity" ? "—" : nil)
 		let spoken = windowResetLabel(window, now: now, spoken: true)
 		let value = quotaPercentText(window.usedPercent)
@@ -1970,7 +1970,7 @@ struct QuotaPanelView: View {
 		}
 	}
 	func windowLabel(_ window: DesktopSubscriptionWindowV1) -> String {
-		QuotaWindowName.make(label: window.label, span: windowSpan(window))
+		QuotaWindowName.make(label: window.label, span: windowSpan(window), translate: { t($0) })
 	}
 
 	private func windowSpan(_ window: DesktopSubscriptionWindowV1) -> String {

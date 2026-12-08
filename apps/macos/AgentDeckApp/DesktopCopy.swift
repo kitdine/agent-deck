@@ -681,6 +681,8 @@ enum DesktopCopy {
 	static let notificationQuotaThresholdBody = "%1$@ at %2$lld%% (alert threshold %3$lld%%)"
 	static let notificationQuotaResetBody = "%1$@ has reset — now at %2$lld%%"
 	static let notificationQuotaWindowFallback = "Quota window"
+	/// The Antigravity pool AgentDeck names; see `QuotaWindowName.ownLabels`.
+	static let quotaWindowLabelClaudeAndGPT = "Claude and GPT"
 	/// Not part of ux/settings-quota.md's own copy table: that document's two
 	/// named failures are specific to the status-line file write. A plain
 	/// settings write goes to AgentDeck's own core state and fails only on a
@@ -1012,7 +1014,7 @@ enum DesktopCopy {
 		settingsQuotaResetNotice, settingsQuotaWriteFailed,
 		settingsQuotaAlertsNotificationsDenied, settingsQuotaAlertsOpenNotificationSettings,
 		notificationQuotaTitle, notificationQuotaThresholdBody, notificationQuotaResetBody,
-		notificationQuotaWindowFallback,
+		notificationQuotaWindowFallback, quotaWindowLabelClaudeAndGPT,
 	]
 }
 

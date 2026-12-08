@@ -2363,10 +2363,14 @@ public struct QuotaWindowSpan: Equatable, Sendable {
 public enum QuotaWindowName {
 	/// A limit's two windows share its vendor label, so the span is always
 	/// appended, never replaced by the label.
-	public static func make(label: String?, span: String) -> String {
+	public static func make(label: String?, span: String, translate: (String) -> String = { $0 }) -> String {
 		guard let label, !label.isEmpty else { return span }
-		return "\(label) · \(span)"
+		return "\(ownLabels.contains(label) ? translate(label) : label) · \(span)"
 	}
+
+	/// Labels AgentDeck writes itself and therefore translates. Every other
+	/// label is a vendor's name and is shown as sent.
+	public static let ownLabels: Set<String> = ["Claude and GPT"]
 
 	/// A window's place among the named windows showing its span; an unnamed
 	/// one counts only unnamed windows, whose names are all the same span.
@@ -2384,13 +2388,15 @@ public enum QuotaWindowName {
 	}
 
 	/// The name shown, with the ordinal only when another window has the same one.
-	public static func distinct(_ windows: [DesktopSubscriptionWindowV1], at index: Int, span: (DesktopSubscriptionWindowV1) -> String) -> String {
-		distinct(windows, at: index, label: \.label, span: span)
+	public static func distinct(_ windows: [DesktopSubscriptionWindowV1], at index: Int, span: (DesktopSubscriptionWindowV1) -> String,
+	                            translate: (String) -> String = { $0 }) -> String {
+		distinct(windows, at: index, label: \.label, span: span, translate: translate)
 	}
 
 	static func distinct<Window>(_ windows: [Window], at index: Int,
-	                             label: (Window) -> String?, span: (Window) -> String) -> String {
-		func name(_ window: Window) -> String { make(label: label(window), span: span(window)) }
+	                             label: (Window) -> String?, span: (Window) -> String,
+	                             translate: (String) -> String = { $0 }) -> String {
+		func name(_ window: Window) -> String { make(label: label(window), span: span(window), translate: translate) }
 		let own = name(windows[index])
 		let duplicated = windows.indices.contains { $0 != index && name(windows[$0]) == own }
 		return duplicated ? own + ordinal(windows, at: index, label: label, span: span) : own

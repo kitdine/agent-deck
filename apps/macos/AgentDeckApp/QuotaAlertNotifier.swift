@@ -207,7 +207,7 @@ struct QuotaAlertContent: Equatable {
 
 	@MainActor
 	private static func windowName(label: String?, minutes: Int?) -> String {
-		QuotaWindowName.make(label: label, span: quotaWindowSpanText(minutes) ?? t(DesktopCopy.notificationQuotaWindowFallback))
+		QuotaWindowName.make(label: label, span: quotaWindowSpanText(minutes) ?? t(DesktopCopy.notificationQuotaWindowFallback), translate: { t($0) })
 	}
 }
 
