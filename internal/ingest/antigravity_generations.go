@@ -100,7 +100,9 @@ func antigravityGenerationModel(enum, gateway, display string) string {
 }
 
 // protoFields walks one protobuf message without a schema. It reports false
-// for bytes that are not a well-formed message.
+// for bytes that are not a well-formed message. The deprecated group wire
+// types are treated as malformed: no observed record uses them, and a record
+// that cannot be read completes nothing.
 func protoFields(data []byte, visit func(field int, wire int, number uint64, bytes []byte)) bool {
 	for len(data) > 0 {
 		key, n := protoVarint(data)
@@ -325,7 +327,8 @@ func copyAntigravityConversation(paths platform.AntigravityPaths, path, target s
 // A response that carries its token counts takes a model only from a
 // generation with the same three counts. A response without any count has
 // nothing to compare, so it is completed only when every response of the log
-// that does carry counts agrees with its generation.
+// that carries counts and has a generation agrees with it. A counted response
+// without a generation shows a gap in the database, not a misalignment.
 func (a *AntigravitySource) completeFromGenerations(ctx context.Context, consume func(AntigravityRecord)) func(AntigravityRecord) {
 	var loaded, countless bool
 	var generations map[int64]antigravityGeneration

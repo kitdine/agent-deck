@@ -1479,8 +1479,8 @@ transcript leaves incomplete is completed from the generation whose
 - A response that carries all three counts takes a model only from a generation
   with the same three counts.
 - A response that carries no count takes the generation's counts and model only
-  when every response of the same log that does carry counts agrees with its
-  generation.
+  when every response of the same log that carries counts and has a generation
+  agrees with it.
 - A response that carries some of the counts, or whose step two generations
   describe differently, is left as written.
 
