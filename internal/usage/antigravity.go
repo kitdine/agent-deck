@@ -120,6 +120,11 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource) err
 // Merge newly established components without replacing previously verified
 // values. A conflicting replay cannot mutate the historical request.
 func mergeAntigravityRequest(event *Event, at, model string, stored sql.NullString) error {
+	// An internal enum stored in place of a name is not a name: a later read
+	// that resolves it replaces it.
+	if strings.HasPrefix(model, "MODEL_") && event.Model != "" {
+		model = ""
+	}
 	if at != event.EventAt || model != "" && event.Model != "" && model != event.Model {
 		return errAntigravityEventConflict
 	}

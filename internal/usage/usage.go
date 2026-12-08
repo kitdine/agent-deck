@@ -2239,6 +2239,11 @@ func upsertToolActivityTx(ctx context.Context, tx ingestionExecutor, record acti
 		return lookupErr
 	}
 	if exists && record.Client == ingest.Antigravity {
+		if record.Model != "" && !strings.HasPrefix(record.Model, "MODEL_") {
+			if _, err := tx.ExecContext(ctx, nameAntigravityToolReplaySQL, record.Model, record.Key, record.Tool, record.StartedAt); err != nil {
+				return err
+			}
+		}
 		if record.Status == "completed" || record.Status == "failed" {
 			_, err := tx.ExecContext(ctx, completeAntigravityToolReplaySQL, record.Status, nullableString(record.CompletedAt), record.Key, record.Tool, record.StartedAt)
 			return err

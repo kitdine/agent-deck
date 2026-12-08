@@ -208,7 +208,7 @@ func (c billingCatalog) antigravityModel(id string, at time.Time) (billingModel,
 	if found {
 		return model, overrides
 	}
-	for _, suffix := range []string{"-low", "-medium", "-high", "-xhigh", "-max"} {
+	for _, suffix := range []string{"-low", "-medium", "-high", "-xhigh", "-max", "-thinking"} {
 		if base, ok := strings.CutSuffix(id, suffix); ok {
 			model, overrides, _ = c.antigravityExactModel(base, at)
 			break

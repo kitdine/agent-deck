@@ -270,7 +270,7 @@ func observeAntigravitySource(path string, observation Source, native *Antigravi
 // the summary facts that affect interpretation of previously parsed records.
 // antigravityReaderVersion changes when the same log bytes yield different
 // records. It is part of the cursor key, so each source is read again once.
-const antigravityReaderVersion = 2
+const antigravityReaderVersion = 3
 
 func (a *AntigravitySource) SessionCursorKey() string {
 	summary := a.Summary
@@ -644,7 +644,7 @@ func ResumeAntigravity(ctx context.Context, src Source, checkpoint AntigravityCh
 	if !a.fallback && filepath.Base(a.observation.Path) == platform.AntigravityPrimaryLog {
 		full = filepath.Join(filepath.Dir(a.observation.Path), platform.AntigravityFullLog)
 	}
-	capture, err := readAntigravityLog(ctx, a.paths, a.observation, checkpoint, a.fallback, restore, consume, full)
+	capture, err := readAntigravityLog(ctx, a.paths, a.observation, checkpoint, a.fallback, restore, a.completeFromGenerations(ctx, consume), full)
 	if err != nil {
 		return AntigravityCapture{}, err
 	}
