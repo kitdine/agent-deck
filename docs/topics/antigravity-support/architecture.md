@@ -64,7 +64,7 @@ created: 2026-12-01
 
 ### 2.3 模型目录与账单证据
 
-`internal/usage` 复用 V1 pricing facts、`price_catalogs`/`model_prices`/`price_rule_sets` 和本地 `models.dev` 分层回退。先按完整 slug 查 ID 与现有显式 alias，未命中时仅剥离一次末尾 `-low`、`-medium`、`-high`、`-xhigh`、`-max`，用剩余 ID 重查。此后缀不设置输入/输出 speed tier。匹配须取得唯一、受支持的第一方厂商及对调用时间有效的费率（`google`、`anthropic`、`openai` 等）。内部 `gemini-flash-worker-agy` 只接受完整 ID 或有证据的明确别名。无可信模型、未知组件或同档冲突保留原始 slug、Token 和覆盖缺口，呈现在 `unpriced_models`。已知部分金额标为近似，零价仅来自显式费率或政策证据。[计价读端](../../../internal/usage/request_pricing.go) · [价格目录](../../specs/cli-design.md#price-catalog)
+`internal/usage` 复用 V1 pricing facts、`price_catalogs`/`model_prices`/`price_rule_sets` 和本地 `models.dev` 分层回退。先按完整 slug 查 ID 与现有显式 alias，未命中时仅剥离一次末尾 `-low`、`-medium`、`-high`、`-xhigh`、`-max`，用剩余 ID 重查。此后缀不设置输入/输出 speed tier。匹配须取得唯一、受支持的第一方厂商及对调用时间有效的费率（`google`、`anthropic`、`openai` 等）。内部 ID 只接受完整 ID 或显式别名；`gemini-flash-worker-agy` 与 `gemini-pro-orchestrator-g1-pro` 由用户在 2026-12-07 指定别名到 `gemini-flash-latest` 与 `gemini-pro-latest`。无可信模型、未知组件或同档冲突保留原始 slug、Token 和覆盖缺口，呈现在 `unpriced_models`。已知部分金额标为近似，零价仅来自显式费率或政策证据。[计价读端](../../../internal/usage/request_pricing.go) · [价格目录](../../specs/cli-design.md#price-catalog)
 
 `RequestPricingEvidence.Channel` 仅从该次调用或已证实覆盖它的原生时间段派生。`subscription` → `personal_subscription`（合格、已含费用，显示 API 等价），证实 `modelProvider == "gemini"` → `api_key`（按用量计费、排除订阅估值），缺证据 → `unknown`（API 等价仍可计算）。当下的设置、文件 mtime、当前 HMAC、当前 Provider 选项均无历史证明效力。Antigravity 不写 AgentDeck Provider 选择、运行绑定或推断第三方 Provider 行。账单归因只发布已有证据和相应覆盖率。[通道线值](../../../internal/usage/catalog_pricing.go)
 
