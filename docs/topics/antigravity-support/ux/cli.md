@@ -91,7 +91,7 @@ Provider/Credential、运行包装、shell 集成及运行时 attribution Hook �
 
 | 原型 case | 入口及差异 |
 | --- | --- |
-| `quota-confirmed`、`quota-manual` | `quota` 中 Antigravity 段的同号 StatusLine 读数和手动读数（本代无已识别身份时手动读数为未确认账号），逐窗来源与观测时间可辨 |
+| `quota-confirmed`、`quota-manual` | `quota` 中 Antigravity 段的同号 StatusLine 读数和手动读数（本代身份已识别、有可比较基线且基线密钥就是本机当前密钥时手动读数沿用该账号，否则为未确认账号），逐窗来源与观测时间可辨 |
 | `quota-never-probed`、`quota-signed-out`、`quota-api-key`、`quota-route-conflict`、`quota-route-unknown` | 首次无观测、签出和三类路线门禁。`quota-signed-out-discarded`、`quota-api-key-discarded` 证明失效上下文独立保留 |
 | `quota-unknown-percent`、`quota-credits` | 百分比及重置时间未知、无单位的原始余量只出现在 JSON，以及独立 Credits 状态及来源 |
 | `manual`、`manual-signed-out`、`manual-conflict` | 手动刷新 JSON-only 与成功/快退/参数冲突的输出位置 |
