@@ -1464,6 +1464,10 @@ Homebrew 的文件替换不受 AgentDeck 所有权锁约束，所以不保证替
 会话，也不保证和本地 App 同路径交错时的延迟清理安全。回执按路径/channel 判定，
 不区别同路径新旧二进制世代。PlugInKit 的退出 0 伴诊断或输出格式变化仍有歧义风险；
 条件注销不是所有真实 Widget 注册状态均已验证的保证。
+Homebrew 的升级与重装会先执行同一份卸载，且不告知脚本当前是哪一种；卸载脚本在父进程链里
+找到 `brew.rb upgrade` 或 `brew.rb reinstall` 时不注销 Widget，避免 App 在同一路径被替换期间
+桌面上已放置的小组件被移除；判断不出时照常注销。升级执行的是已安装版本保存的卸载定义，
+因此从带有该判断的版本起的下一次升级才生效。
 
 从已发布旧 Cask 首次升级时，Homebrew 执行安装记录中的旧卸载定义。如果
 `brew upgrade --cask agentdeck-app` 在 `remove: no plugin at …` 处失败，保留旧 App

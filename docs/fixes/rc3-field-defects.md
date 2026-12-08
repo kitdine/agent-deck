@@ -45,6 +45,10 @@ Beads `ad-antigravity-statusline-window-fields`。
 `gemini-flash-worker-agy`（255 条）与 `gemini-pro-orchestrator-g1-pro`（293 条）。Beads
 `ad-antigravity-legacy-events-empty-model`。
 
+### brew 升级后桌面上的小组件消失
+
+用户在 2026-12-08 报告升级后已放置的小组件不见了，并要求必须修改“升级先卸载”的做法。
+
 ## 根因
 
 ### doctor 把应用登记冲突报成正常
@@ -76,6 +80,14 @@ Beads `ad-antigravity-statusline-window-fields`。
 只读统计本机 182 份 Antigravity 日志：2026-06 至 2026-11 中旬的 17,336 条应答记录没有
 `model` 字段，日志里其他记录类型也不带模型，无法补推。`PriceDiagnostics` 把空模型名
 当成一个缺价的模型。两个代理名在价目里没有条目。
+
+### brew 升级后桌面上的小组件消失
+
+Homebrew 的升级与重装就是先完整执行旧版本的卸载、再安装新版本；`uninstall` 里只有
+`signal` 在升级时被跳过，`script` 照常执行，Homebrew 也不向脚本传递当前是升级还是卸载
+（核对的是本机 Homebrew 源码 `cask/artifact/abstract_uninstall.rb` 与 `cask/upgrade.rb`）。
+cask 的卸载脚本在其中执行 `pluginkit -r` 注销小组件扩展。当晚还叠加了另外两件事：升级后
+系统拉起了别处的旧开发构建，以及随后对多余副本的注销与删除。三者各自的作用没有分离验证。
 
 ## 修复边界
 
@@ -118,6 +130,11 @@ Beads `ad-antigravity-statusline-window-fields`。
   空格，只用于 Antigravity 来源；其他来源的单词规则不变。与账号地址重复的名称被拒绝。
   用户在 2026-12-07 选定在 rc.4 放开。
 
+- `packaging/homebrew/agentdeck-app.rb.tmpl`：卸载脚本先沿父进程链查找
+  `brew.rb upgrade` 或 `brew.rb reinstall`（命令前可带选项），找到就不查询也不注销，直接
+  成功退出；判断不出时按原行为注销。真正的 `brew uninstall` 行为不变。这是 Round 3 之后
+  新增的改动，未经独立评审。
+
 没有改动：`/quota` 与 `/credits` 形状仍未登记，早于 1.5.22 的 `agy` 不查询，Credits
 不查询。usage 响应不带账号与套餐，所以主动查询不写套餐。任一输出流出现
 `Authentication required.` 即判签出的既有做法没有改（R1-F4）；误判后可由下一次人工读取
@@ -149,7 +166,13 @@ Beads `ad-antigravity-statusline-window-fields`。
   替身被调用 0 次。
 - 全量测试由 PR 的 CI 承担。
 
-没有验证：Swift 侧的词汇表与文案改动没有在本机编译或运行，由 CI 承担。新逻辑没有对真实
+- `scripts/test-cask-migration.sh --local-only`：用替身进程表验证升级、重装（含带选项的
+  五种写法）时 `pluginkit` 调用零次；真正卸载、名为 upgrade 的 cask、没有 Homebrew 祖先时
+  照常注销。把判断改坏后该测试失败。
+
+没有验证：升级时保留登记是否足以让已放置的小组件留在桌面，没有实测。升级使用的是已安装
+版本保存的卸载定义，所以 rc.3 升到 rc.4 仍会注销，效果要到从 rc.4 起的下一次升级才能
+看到。真实 Homebrew 下的行为由 CI 的真实 brew 测试承担。Swift 侧的词汇表与文案改动没有在本机编译或运行，由 CI 承担。新逻辑没有对真实
 `agy` 运行过。规格规定自动化测试与代理不运行真实 `agy`，
 实机验证在 rc.4 安装后由操作者门禁 G1 完成。
 
