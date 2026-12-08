@@ -281,7 +281,15 @@ func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 	}
 	identityChanged := correlation != "" && at.After(s.identityAt)
 	if identityChanged {
-		if err := writeAntigravityIdentity(ctx, conn, at, frame.maskedEmail, correlation, keyID, PlanSourceAntigravityStatusLine, ""); err != nil {
+		// A rejected name is stored as rejected, as for the other clients.
+		plan := ""
+		if frame.plan != (planField{}) {
+			var err error
+			if plan, err = encodePlanSources(PlanSourceAntigravityStatusLine, PlanSources{planTier: frame.plan}); err != nil {
+				return false, gen, keyID, err
+			}
+		}
+		if err := writeAntigravityIdentity(ctx, conn, at, frame.maskedEmail, correlation, keyID, PlanSourceAntigravityStatusLine, plan); err != nil {
 			return false, gen, keyID, err
 		}
 	}

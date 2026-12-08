@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -247,5 +248,100 @@ func TestAntigravityCapabilityRechecksExecutableBeforeQuotaStart(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(f.root.Root(), antigravityCapabilityName)); !os.IsNotExist(err) {
 		t.Fatalf("changed executable left cached capability: %v", err)
+	}
+}
+
+// The shipped registry, driven end to end by a fixture executable that answers
+// like agy 1.5.26: the version is read once, then the usage response is
+// admitted by its structure and its windows are stored.
+func TestShippedAntigravityRegistryStoresAUsageReadingEndToEnd(t *testing.T) {
+	f := newAntigravityCommandFixture(t)
+	f.profiles = registeredAntigravityProfiles
+	f.write("version.txt", "1.5.26\n")
+	f.copy("usage-1.5.26.json", "usage.json")
+	f.cycle(TriggerManual, "", "--version", "usage --json")
+	if got := f.capability(); got.Capability != antigravityUsage || got.Version != "1.5.26" {
+		t.Fatalf("capability = %+v", got)
+	}
+	rows, err := f.root.core.DB.QueryContext(t.Context(),
+		`SELECT label, window_minutes, used_percent FROM quota_windows_v2 WHERE client='antigravity' ORDER BY vendor_order`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var label string
+		var minutes int
+		var used float64
+		if err := rows.Scan(&label, &minutes, &used); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, fmt.Sprintf("%s/%d/%g", label, minutes, used))
+	}
+	want := []string{"Claude and GPT/300/0", "Claude and GPT/10080/0", "Gemini/300/0", "Gemini/10080/25"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("stored windows = %v, want %v", got, want)
+	}
+	// The version is cached: the next read runs only the usage command.
+	f.cycle(TriggerManual, "", "usage --json")
+	// A response of another structure is refused, and an older agy is never asked.
+	f.write("usage.json", `{"status":"SUCCESS","num_turns":1,"command":{"name":"usage","data":{"groups":[]}}}`)
+	f.cycle(TriggerManual, ReasonParseFailed, "usage --json")
+
+	old := newAntigravityCommandFixture(t)
+	old.profiles = registeredAntigravityProfiles
+	old.write("version.txt", "1.5.21\n")
+	old.cycle(TriggerManual, ReasonProbeFailed, "--version")
+	old.cycle(TriggerManual, ReasonProbeFailed)
+}
+
+// agy reports a lapsed sign-in on a usage read. The usage response names no
+// account, so the next manual read that returns windows is what ends the
+// signed-out state. A planned read does not query a signed-out client.
+func TestShippedAntigravityRegistryRecoversFromSignedOutOnAManualRead(t *testing.T) {
+	windows := func(f *antigravityCommandFixture) (count, confirmed int) {
+		t.Helper()
+		if err := f.root.core.DB.QueryRowContext(t.Context(),
+			`SELECT count(*), COALESCE(sum(account_evidence),0) FROM quota_windows_v2 WHERE client='antigravity'`).Scan(&count, &confirmed); err != nil {
+			t.Fatal(err)
+		}
+		return count, confirmed
+	}
+	for _, prior := range []bool{false, true} {
+		f := newAntigravityCommandFixture(t)
+		f.profiles = registeredAntigravityProfiles
+		f.write("version.txt", "1.5.26\n")
+		f.copy("usage-1.5.26.json", "usage.json")
+		calls := []string{"--version", "usage --json"}
+		if prior {
+			f.cycle(TriggerManual, "", calls...)
+			calls = calls[1:]
+		}
+		// Each read happens later than the one before, as it does outside a test.
+		later := func() { *f.now = f.now.Add(time.Minute) }
+		later()
+		f.write("usage.json", "Authentication required.\n")
+		f.cycle(TriggerManual, ReasonSignedOut, calls...)
+		if count, _ := windows(f); count != 0 {
+			t.Fatalf("prior=%v: %d windows kept after sign-out", prior, count)
+		}
+		later()
+		f.cycle(TriggerManual, ReasonSignedOut, "usage --json")
+		f.copy("usage-1.5.26.json", "usage.json")
+		later()
+		f.cycle(TriggerBackground, ReasonSignedOut)
+		later()
+		f.cycle(TriggerManual, "", "usage --json")
+		if count, confirmed := windows(f); count != 4 || confirmed != 0 {
+			t.Fatalf("prior=%v: %d windows, %d confirmed after signing in again", prior, count, confirmed)
+		}
+		var signedOut int
+		if err := f.root.core.DB.QueryRowContext(t.Context(), `SELECT (SELECT count(*) FROM quota_identities WHERE client='antigravity' AND success_state='signed_out')
+			+ (SELECT count(*) FROM quota_envelopes_v2 WHERE client='antigravity' AND (failure='signed_out' OR invalidated_reason<>''))`).Scan(&signedOut); err != nil || signedOut != 0 {
+			t.Fatalf("prior=%v: signed-out state left behind: %d, %v", prior, signedOut, err)
+		}
+		later()
+		f.cycle(TriggerManual, "", "usage --json")
 	}
 }

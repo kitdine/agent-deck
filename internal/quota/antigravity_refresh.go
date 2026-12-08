@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/platform"
@@ -180,6 +181,9 @@ func (s Scheduler) prepareAntigravityProbe(ctx context.Context, g *QuotaDelivery
 	registry := registeredAntigravityProfiles
 	if s.antigravityProfiles != nil {
 		registry = *s.antigravityProfiles
+	} else if testing.Testing() {
+		// A test that injects no registry must never reach an agy on PATH.
+		registry = antigravityProfileRegistry{}
 	}
 	if !registry.permitsDiscovery(trigger) {
 		return antigravityProbePlan{}
@@ -534,7 +538,7 @@ func applyAntigravityProbe(ctx context.Context, conn quotaSQL, dir int, input an
 
 	identityChanged := correlation != "" && !at.Before(state.identityAt)
 	if identityChanged {
-		safe := sanitizeIdentityPlan(result.reading.PlanTier, newIdentityForbiddenSet(local, email))
+		safe := sanitizeAntigravityPlan(result.reading.PlanTier, newIdentityForbiddenSet(local, email))
 		plan := ""
 		if safe.value != "" {
 			var err error
@@ -548,7 +552,23 @@ func applyAntigravityProbe(ctx context.Context, conn quotaSQL, dir int, input an
 		}
 	}
 	if input.state.signedOut() && !identityChanged {
-		return false, false, next, keyID, nil
+		// A usage response names no account. A manual read that returns a usable
+		// window still shows that someone signed in again, so the signed-out
+		// record is dropped and the figures are stored as unconfirmed.
+		usable := false
+		for _, window := range result.reading.Windows {
+			usable = usable || !window.Disabled
+		}
+		if result.trigger != TriggerManual || !usable {
+			return false, false, next, keyID, nil
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM quota_identities WHERE client='antigravity' AND success_state='signed_out'`); err != nil {
+			return false, false, next, keyID, err
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE quota_envelopes_v2 SET failure='',failure_detail='',failure_observed_at=''
+			WHERE client='antigravity' AND failure='signed_out'`); err != nil {
+			return false, false, next, keyID, err
+		}
 	}
 	evidence := boolToInt(identityChanged || correlation != "" && correlation == state.baseline.correlation && keyID == state.baseline.keyID)
 	if antigravityCaptureSelected(input.settings) && identityChanged && (invalidation != "" || input.state.signedOut() || state.Gate != CaptureOpen) {
