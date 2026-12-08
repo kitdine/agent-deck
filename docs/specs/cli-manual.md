@@ -578,9 +578,8 @@ T3 ACP 根都不是来源。
 代理名；这是用户 2026-12-07 的决定。`gemini-3.1-pro` 对应价目表中的 `gemini-3.1-pro-preview`。`doctor --full` 的
 `unpriced_models` 只统计价目里没有价格的模型；仍无可用模型名的用量不算在内，
 另以信息项 `model_not_recorded` 报告事件数，状态为 `ok`、没有恢复命令。2026 年 11 月
-中旬之前的 Antigravity 日志不带模型名。账单通道只取绑定该调用或可证明覆盖它的原生证据：个人订阅为
-`personal_subscription` 并显示 API 等价金额，已证 `modelProvider == "gemini"` 为
-`api_key`，其余为 `unknown` 但仍可显示 API 等价金额。当前设置、mtime 与 AgentDeck
+中旬之前的 Antigravity 日志不带模型名。账单通道默认为 `personal_subscription` 并显示 API 等价金额；只有绑定该调用的
+原生证据证明 `modelProvider == "gemini"` 时才是 `api_key`。当前设置、mtime 与 AgentDeck
 Provider 选择不是历史证据。ChatGPT 订阅政策只用于 Codex 调用，无可信费率的模型保留
 用量并列入 `unpriced_models`。
 
