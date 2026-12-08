@@ -905,7 +905,7 @@ func (s *Service) Inventory(ctx context.Context) (Inventory, error) {
 			if previous.parserVersion != replayParserVersion && entry.Stable && previous.identity == entry.Identity && previous.size == entry.Size && previous.modified == entry.ModifiedAt && previous.changedAt == entry.ChangedAt {
 				parserVersionRereads++
 			}
-		case entry.native != nil && previous.nativeCursorKey != entry.native.SessionCursorKey():
+		case entry.native != nil && previous.nativeCursorKey != entry.native.SessionCursorKey(previous.nativeCursorKey):
 			// The selected log or its owner changed, or this source still has
 			// a legacy native checkpoint without a continuation proof.
 			inventory.Mutated = append(inventory.Mutated, entry.Path)
@@ -2226,6 +2226,11 @@ func upsertTx(ctx context.Context, tx ingestionExecutor, e Event) (inserted, cha
 			return false, false, err
 		}
 	}
+	if exists && e.Client == ingest.Antigravity && e.Model != existingModel && ingest.AntigravityModelName(e.Model) != "" {
+		if _, err = tx.ExecContext(ctx, nameAntigravityRequestToolsSQL, e.Model, e.SessionID, existingTurnIndex, existingPath, e.EventAt); err != nil {
+			return false, false, err
+		}
+	}
 	logicalChanged := !exists || factsChanged || existingEventAt != e.EventAt || existingModel != e.Model || existingTurnIndex != e.TurnIndex || existingInput != e.Tokens["input_tokens"] || existingCachedInput != e.Tokens["cached_input_tokens"] || existingOutput != e.Tokens["output_tokens"] || existingCacheRead != e.Tokens["cache_read_tokens"] || existingCacheCreation != e.Tokens["cache_creation_tokens"] || existingCacheWrite5m != e.Tokens["cache_write_5m_tokens"] || existingCacheWrite1h != e.Tokens["cache_write_1h_tokens"] || existingCacheWrite != e.Tokens["cache_write_tokens"]
 	return !exists, logicalChanged, nil
 }
@@ -2238,7 +2243,25 @@ func upsertToolActivityTx(ctx context.Context, tx ingestionExecutor, record acti
 	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
 		return lookupErr
 	}
+	// All request occurrences have already been merged. A later sparse
+	// occurrence may have named the request before its first tool is inserted.
+	if record.Client == ingest.Antigravity && ingest.AntigravityModelName(record.Model) == "" {
+		key := ingest.AntigravityEventKey(record.SessionID, strconv.Itoa(record.TurnIndex-1))
+		var model string
+		err := tx.QueryRowContext(ctx, lookupAntigravityToolRequestModelSQL, key, record.SessionID, record.TurnIndex, record.SourcePath, record.StartedAt).Scan(&model)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if name := ingest.AntigravityModelName(model); name != "" {
+			record.Model = name
+		}
+	}
 	if exists && record.Client == ingest.Antigravity {
+		if record.Model != "" && !strings.HasPrefix(record.Model, "MODEL_") {
+			if _, err := tx.ExecContext(ctx, nameAntigravityToolReplaySQL, record.Model, record.Key, record.Tool, record.StartedAt); err != nil {
+				return err
+			}
+		}
 		if record.Status == "completed" || record.Status == "failed" {
 			_, err := tx.ExecContext(ctx, completeAntigravityToolReplaySQL, record.Status, nullableString(record.CompletedAt), record.Key, record.Tool, record.StartedAt)
 			return err

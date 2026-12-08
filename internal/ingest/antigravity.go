@@ -270,16 +270,30 @@ func observeAntigravitySource(path string, observation Source, native *Antigravi
 // the summary facts that affect interpretation of previously parsed records.
 // antigravityReaderVersion changes when the same log bytes yield different
 // records. It is part of the cursor key, so each source is read again once.
-const antigravityReaderVersion = 2
+const antigravityReaderVersion = 6
 
-func (a *AntigravitySource) SessionCursorKey() string {
+func (a *AntigravitySource) SessionCursorKey(previous string) string {
+	key := a.cursorKey()
+	logKey, _, failed := strings.Cut(previous, ".")
+	if _, _, recovered := strings.Cut(logKey, "~"); recovered {
+		if recovery := a.recovery(); recovery != nil {
+			key += "~" + recovery.key()
+		}
+	}
+	if failed {
+		key += "." + a.generationSnapshotKey()
+	}
+	return key
+}
+
+func (a *AntigravitySource) cursorKey() string {
 	summary := a.Summary
 	summary.ModifiedAt, summary.UserInputAt, summary.StepCount = "", "", nil
 	data, _ := json.Marshal(struct {
-		Log, Identity string
-		Summary       AntigravitySummary
-		Reader        int
-	}{a.log, a.observation.Identity, summary, antigravityReaderVersion})
+		Log, Identity, Replicas string
+		Summary                 AntigravitySummary
+		Reader                  int
+	}{a.log, a.observation.Identity, FingerprintSources(a.duplicates), summary, antigravityReaderVersion})
 	digest := sha256.Sum256(data)
 	return hex.EncodeToString(digest[:])
 }
@@ -525,6 +539,7 @@ type AntigravityRecord struct {
 	Input, CacheRead, Output, LogicalInput *int64
 	Tools                                  []any
 	Offset                                 int64
+	hasCounts                              bool
 }
 
 func antigravityRecord(line []byte, offset int64) AntigravityRecord {
@@ -564,6 +579,10 @@ func antigravityRecord(line []byte, offset int64) AntigravityRecord {
 		if model := text("model"); antigravityModel.MatchString(model) {
 			r.Model = model
 		}
+		_, hasInput := value["input_tokens"]
+		_, hasCache := value["cache_read_tokens"]
+		_, hasOutput := value["output_tokens"]
+		r.hasCounts = hasInput || hasCache || hasOutput
 		r.Input, r.CacheRead, r.Output = count("input_tokens"), count("cache_read_tokens"), count("output_tokens")
 		if r.Input != nil && r.CacheRead != nil {
 			if *r.Input <= math.MaxInt64-*r.CacheRead {
@@ -588,6 +607,11 @@ type AntigravityCapture struct {
 	Prefix   string
 	Append   bool
 	Conflict bool
+	// A failed generation snapshot keeps a checkpoint tied to that observation.
+	RetryGenerations   bool
+	MissingGenerations bool
+	CursorKey          string
+	PreservedPrefix    bool
 	// Torn counts complete lines of this read that were not JSON.
 	Torn int
 	// Recovered counts the torn lines whose record was read from the full log.
@@ -597,9 +621,10 @@ type AntigravityCapture struct {
 
 type AntigravityCheckpoint struct {
 	// Identity identifies the committed source even when a full replay is needed.
-	Identity string
-	Cursor   int64
-	Prefix   string
+	Identity  string
+	Cursor    int64
+	Prefix    string
+	CursorKey string
 	// CommittedCursor and CommittedPrefix prove the content already published
 	// for this source. They stay set when Cursor is cleared for a full replay.
 	CommittedCursor int64
@@ -623,83 +648,193 @@ func ResumeAntigravity(ctx context.Context, src Source, checkpoint AntigravityCh
 		return AntigravityCapture{}, err
 	}
 	if a.SummaryOnly() {
-		return AntigravityCapture{Validate: validate}, nil
-	}
-	var conflicts bool
-	if len(a.duplicates) > 0 {
-		var err error
-		conflicts, err = a.compareDuplicates(ctx)
-		if err != nil {
-			return AntigravityCapture{}, err
-		}
+		return AntigravityCapture{Validate: validate, CursorKey: a.cursorKey()}, nil
 	}
 	// The proof describes the log file that was selected when it was stored.
 	// Another file selected since then is read as a first observation.
 	if !strings.HasPrefix(checkpoint.Identity, "agy:"+a.observation.Identity+":") {
 		checkpoint.CommittedCursor, checkpoint.CommittedPrefix = 0, ""
 	}
-	// The full log beside the primary log can still hold a record whose line
-	// the primary log tore.
-	full := ""
-	if !a.fallback && filepath.Base(a.observation.Path) == platform.AntigravityPrimaryLog {
-		full = filepath.Join(filepath.Dir(a.observation.Path), platform.AntigravityFullLog)
+	completion := antigravityCompletion{ctx: ctx, source: a, recovery: a.recovery()}
+	priorLogKey, priorFailureKey, _ := strings.Cut(checkpoint.CursorKey, ".")
+	_, priorRecoveryKey, _ := strings.Cut(priorLogKey, "~")
+	if len(a.duplicates) > 0 {
+		if err := completion.compareDuplicates(); err != nil {
+			return AntigravityCapture{}, err
+		}
 	}
-	capture, err := readAntigravityLog(ctx, a.paths, a.observation, checkpoint, a.fallback, restore, consume, full)
+	capture, err := readAntigravityLog(ctx, a.paths, a.observation, checkpoint, a.fallback, restore, func(r AntigravityRecord) {
+		consume(completion.complete(r))
+	}, completion.recovery)
 	if err != nil {
 		return AntigravityCapture{}, err
 	}
-	if err = a.validate(); err != nil {
+	var recoveryKey string
+	if recovery := completion.recovery; recovery != nil && (recovery.used || capture.Append && priorRecoveryKey != "") {
+		recoveryKey = recovery.key()
+		if capture.Append && priorRecoveryKey != "" && recoveryKey != priorRecoveryKey {
+			return AntigravityCapture{}, ErrSourceChanged
+		}
+	}
+	capture.Validate = func() error {
+		if err := a.validate(); err != nil {
+			return err
+		}
+		if recoveryKey != "" {
+			return completion.recovery.validate()
+		}
+		return nil
+	}
+	if err := capture.Validate(); err != nil {
 		return AntigravityCapture{}, err
 	}
-	capture.Validate, capture.Conflict = a.validate, conflicts
+	capture.Conflict = completion.conflict
+	capture.RetryGenerations = completion.status.retry()
+	capture.MissingGenerations = completion.status == antigravityGenerationMissing
+	capture.PreservedPrefix = capture.PreservedPrefix && recoveryKey == priorRecoveryKey
+	capture.CursorKey = a.cursorKey()
+	if recoveryKey != "" {
+		capture.CursorKey += "~" + recoveryKey
+	}
+	if capture.RetryGenerations {
+		capture.CursorKey += "." + completion.failureKey
+		// An extra marker makes the next scan re-read even if the native
+		// database is unchanged. One such retry is enough per observation.
+		if completion.status == antigravityGenerationCopyFailed && strings.TrimSuffix(priorFailureKey, "!") != completion.failureKey {
+			capture.CursorKey += "!"
+		}
+	} else if capture.Append && !completion.loaded && priorFailureKey != "" {
+		capture.CursorKey += "." + priorFailureKey
+	}
 	return capture, nil
 }
 
-type antigravityStepEvidence struct {
-	at, model, input, cache, output string
+type antigravityFieldEvidence struct {
+	value    string
+	disputed bool
 }
 
-func (a *AntigravitySource) compareDuplicates(ctx context.Context) (bool, error) {
+func (e antigravityFieldEvidence) differs(value string) bool {
+	return value != "" && e.value != "" && (e.disputed || e.value != value)
+}
+
+func (e antigravityFieldEvidence) conflictsWith(other antigravityFieldEvidence) bool {
+	return e.differs(other.value) || other.differs(e.value)
+}
+
+const antigravityModelEvidence = 1
+
+type antigravityStepEvidence struct {
+	// Time, model, input, cache read and output, in that order.
+	fields                                      [5]antigravityFieldEvidence
+	candidate, counted, invalidCounts, withheld bool
+}
+
+func (e antigravityStepEvidence) conflictsWith(other antigravityStepEvidence) bool {
+	for i, field := range e.fields {
+		if field.conflictsWith(other.fields[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e antigravityStepEvidence) countsConflict(other antigravityStepEvidence) bool {
+	for i := 2; i < len(e.fields); i++ {
+		if e.fields[i].conflictsWith(other.fields[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func addAntigravityEvidence(steps map[int64]antigravityStepEvidence, r AntigravityRecord) {
+	step := *r.Step
+	evidence := steps[step]
 	count := func(n *int64) string {
 		if n == nil {
 			return ""
 		}
 		return strconv.FormatInt(*n, 10)
 	}
-	evidence := func(r AntigravityRecord) antigravityStepEvidence {
-		return antigravityStepEvidence{r.At, r.Model, count(r.Input), count(r.CacheRead), count(r.Output)}
-	}
-	steps := make(map[int64]antigravityStepEvidence)
-	_, err := readAntigravityLog(ctx, a.paths, a.observation, AntigravityCheckpoint{}, a.fallback, nil, func(r AntigravityRecord) {
-		if r.Kind == "PLANNER_RESPONSE" && r.At != "" {
-			if _, exists := steps[*r.Step]; !exists {
-				steps[*r.Step] = evidence(r)
-			}
-		}
-	})
-	if err != nil {
-		return false, err
-	}
-	conflict := false
-	differs := func(left, right string) bool { return left != "" && right != "" && left != right }
-	for _, source := range a.duplicates {
-		_, err := readAntigravityLog(ctx, a.paths, source, AntigravityCheckpoint{}, a.fallback, nil, func(r AntigravityRecord) {
-			if r.Kind != "PLANNER_RESPONSE" {
-				return
-			}
-			left, shared := steps[*r.Step]
-			right := evidence(r)
-			conflict = conflict || shared && (differs(left.at, right.at) || differs(left.model, right.model) ||
-				differs(left.input, right.input) || differs(left.cache, right.cache) || differs(left.output, right.output))
-		})
-		if err != nil {
-			return false, err
+	values := [...]string{r.At, AntigravityModelName(r.Model), count(r.Input), count(r.CacheRead), count(r.Output)}
+	for i, value := range values {
+		field := &evidence.fields[i]
+		if field.differs(value) {
+			field.disputed = true
+		} else if field.value == "" {
+			field.value = value
 		}
 	}
-	return conflict, nil
+	counted := r.counted()
+	evidence.counted = evidence.counted || counted
+	evidence.invalidCounts = evidence.invalidCounts || r.hasCounts && !counted
+	evidence.candidate = evidence.candidate || r.needsGeneration()
+	steps[step] = evidence
 }
 
-func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, src Source, checkpoint AntigravityCheckpoint, fallback bool, restore func(), consume func(AntigravityRecord), full ...string) (AntigravityCapture, error) {
+func (c *antigravityCompletion) compareDuplicates() error {
+	a := c.source
+	if a.observation.Size > antigravityFullLogLimit {
+		// Replica agreement could not be established within the evidence limit.
+		c.conflict = true
+		return nil
+	}
+	c.replicas = make(map[int64]antigravityStepEvidence)
+	for _, source := range a.duplicates {
+		_, err := c.readEvidence(source, a.fallback, nil, func(r AntigravityRecord) {
+			if r.Kind == "PLANNER_RESPONSE" {
+				addAntigravityEvidence(c.replicas, r)
+			}
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return c.checkEvidence()
+}
+
+type antigravityRecovery struct {
+	paths    platform.AntigravityPaths
+	path     string
+	source   Source
+	err      error
+	observed bool
+	used     bool
+}
+
+func (a *AntigravitySource) recovery() *antigravityRecovery {
+	if a.fallback || filepath.Base(a.observation.Path) != platform.AntigravityPrimaryLog {
+		return nil
+	}
+	return &antigravityRecovery{paths: a.paths, path: filepath.Join(filepath.Dir(a.observation.Path), platform.AntigravityFullLog)}
+}
+
+func (r *antigravityRecovery) key() string {
+	source, err := r.observe()
+	if err != nil || source.Path == "" {
+		return ""
+	}
+	return FingerprintSources([]Source{source})
+}
+
+func (r *antigravityRecovery) observe() (Source, error) {
+	if !r.observed {
+		r.observed = true
+		r.source, r.err = observeAntigravity(r.paths, r.path)
+	}
+	return r.source, r.err
+}
+
+func (r *antigravityRecovery) validate() error {
+	current, err := observeAntigravity(r.paths, r.path)
+	if err != nil || current != r.source {
+		return ErrSourceChanged
+	}
+	return nil
+}
+
+func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, src Source, checkpoint AntigravityCheckpoint, fallback bool, restore func(), consume func(AntigravityRecord), full *antigravityRecovery) (AntigravityCapture, error) {
 	cursor, prefix := checkpoint.Cursor, checkpoint.Prefix
 	f, err := paths.Open(src.Path)
 	if err != nil {
@@ -747,18 +882,22 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	// may still append them itself.
 	recoverTorn := func(next *int64) {
 		defer func() { pending, carried, pendingAt = 0, 0, pendingAt[:0] }()
-		if pending == 0 || len(full) == 0 || full[0] == "" {
+		if pending == 0 || full == nil {
 			return
 		}
 		if *next-last-1 != pending {
 			return
 		}
 		if spare == nil {
-			spare = antigravityFullSteps(ctx, paths, full[0])
+			spare = map[int64]AntigravityRecord{}
+			if observed, err := full.observe(); err == nil && observed.Path != "" {
+				spare = antigravityFullSteps(ctx, paths, observed)
+			}
 		}
 		for step := last + 1; step <= last+pending; step++ {
 			if r, ok := spare[step]; ok && !seen[step] {
 				seen[step] = true
+				full.used = true
 				r.Offset = pendingAt[step-last-1]
 				// A line torn before this read began was counted then.
 				if step-last-1 >= carried {
@@ -797,7 +936,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 			if step != nil {
 				if !lastKnown {
 					lastKnown = true
-					if len(full) > 0 && full[0] != "" {
+					if full != nil {
 						var earlier []int64
 						last, earlier = antigravityPrefixTail(f, start)
 						carried = int64(len(earlier))
@@ -827,7 +966,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	if (fallback || torn > 0) && !recognized || torn > 0 && committed && !extends {
 		return AntigravityCapture{}, errAntigravityTranscript
 	}
-	return AntigravityCapture{Cursor: cursor, Prefix: digest.proof().Digest, Append: appendOnly, Torn: torn, Recovered: recovered}, nil
+	return AntigravityCapture{Cursor: cursor, Prefix: digest.proof().Digest, Append: appendOnly, Torn: torn, Recovered: recovered, PreservedPrefix: committed && extends}, nil
 }
 
 // antigravityLineStep returns the step number of a complete record of any type.
@@ -878,15 +1017,15 @@ const antigravityFullLogLimit = 256 << 20
 // antigravityFullSteps reads the visible records of the full log by step. It
 // is best effort: a log that is missing, unreadable, too large, or changing
 // yields nothing, and the torn lines stay dropped.
-func antigravityFullSteps(ctx context.Context, paths platform.AntigravityPaths, path string) map[int64]AntigravityRecord {
+func antigravityFullSteps(ctx context.Context, paths platform.AntigravityPaths, source Source) map[int64]AntigravityRecord {
 	steps := map[int64]AntigravityRecord{}
-	f, err := paths.Open(path)
+	f, err := paths.Open(source.Path)
 	if err != nil {
 		return steps
 	}
 	defer f.Close()
 	before, err := f.Stat()
-	if err != nil || before.Size() > antigravityFullLogLimit {
+	if err != nil || !SameGeneration(source, before) || source.Size > antigravityFullLogLimit {
 		return steps
 	}
 	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, before.Size()), 64<<10)
@@ -909,7 +1048,7 @@ func antigravityFullSteps(ctx context.Context, paths platform.AntigravityPaths, 
 			return map[int64]AntigravityRecord{}
 		}
 	}
-	if after, err := f.Stat(); err != nil || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+	if after, err := observeAntigravity(paths, source.Path); err != nil || after != source || ctx.Err() != nil {
 		return map[int64]AntigravityRecord{}
 	}
 	return steps

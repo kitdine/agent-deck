@@ -107,6 +107,50 @@ func (p AntigravityPaths) Open(path string) (*os.File, error) {
 	if !allowed {
 		return nil, ErrAntigravityPath
 	}
+	return openAntigravityPath(path, directory)
+}
+
+// AntigravityConversationDB is the database a client keeps for one
+// conversation; suffix names a SQLite sidecar or is empty.
+func AntigravityConversationDB(root, id, suffix string) string {
+	return filepath.Join(root, "conversations", id+".db"+suffix)
+}
+
+// OpenConversationDB opens one conversation database or sidecar under the
+// same no-follow rules as Open. The directory is not part of the watched
+// tree: it is read on demand, for a conversation whose log is being read.
+func (p AntigravityPaths) OpenConversationDB(path string) (*os.File, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, ErrAntigravityPath
+	}
+	relative, err := filepath.Rel(p.home, path)
+	if err != nil {
+		return nil, ErrAntigravityPath
+	}
+	parts := strings.Split(relative, string(filepath.Separator))
+	if len(parts) != 4 || parts[0] != ".gemini" || parts[2] != "conversations" {
+		return nil, ErrAntigravityPath
+	}
+	switch parts[1] {
+	case "antigravity-cli", "antigravity", "antigravity-ide":
+	default:
+		return nil, ErrAntigravityPath
+	}
+	name := parts[3]
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if base, found := strings.CutSuffix(name, suffix); found {
+			name = base
+			break
+		}
+	}
+	id, ok := strings.CutSuffix(name, ".db")
+	if !ok || !AntigravityConversationID(id) {
+		return nil, ErrAntigravityPath
+	}
+	return openAntigravityPath(path, false)
+}
+
+func openAntigravityPath(path string, directory bool) (*os.File, error) {
 	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 	fd, err := unix.Open("/", flags|unix.O_DIRECTORY, 0)
 	if err != nil {

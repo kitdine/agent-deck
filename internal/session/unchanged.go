@@ -61,7 +61,7 @@ func unchangedSourceSet(ctx context.Context, db *sql.DB, paths []source, fullSet
 			return false, nil
 		}
 		if src.native != nil {
-			if _, known := antigravityContext(parserContext, src.native.SessionCursorKey()); !known {
+			if state, known := antigravityContext(parserContext); !known || state.CursorKey != src.native.SessionCursorKey(state.CursorKey) {
 				return false, nil
 			}
 		}

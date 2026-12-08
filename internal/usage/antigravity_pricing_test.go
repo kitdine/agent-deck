@@ -2,6 +2,9 @@ package usage
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,6 +82,36 @@ func TestAntigravityPricingPrefersExactIDsAndAliasesThenOneReasoningSuffix(t *te
 			} else {
 				checkPriceAmount(t, got.APIEquivalent, pricingComplete, test.amount, test.amount)
 			}
+		})
+	}
+}
+
+func TestAntigravityPricingNamesFromLegacyGenerations(t *testing.T) {
+	at := pricingTime("2026-11-20T00:00:00Z")
+	// Exercise alias normalization as well as the catalog's suffix matching.
+	fixture := validModelsDevFixture(t, `{
+		"anthropic":{"models":{"claude-opus-4-6":{"cost":{"input":7,"output":7}}}},
+		"google":{"models":{"gemini-3.1-pro-preview":{"cost":{"input":8,"output":8}}}}
+	}`)
+	catalog, err := modelsDevCatalog([]byte(fixture), at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prices := selectBillingCatalog([]readPriceRow{
+		{model: "claude-opus-4-6", price: catalog.Models["claude-opus-4-6"]},
+		{model: "gemini-3.1-pro-preview", price: catalog.Models["gemini-3.1-pro-preview"]},
+	})
+	for _, tt := range []struct{ slug, priced, amount string }{
+		{"claude-opus-4-6-thinking", "claude-opus-4-6", "7.000000000"},
+		{"gemini-3.1-pro-high", "gemini-3.1-pro-preview", "8.000000000"},
+	} {
+		t.Run(tt.slug, func(t *testing.T) {
+			event := antigravityPricingEvent(tt.slug, at, 1_000_000, 0, 0, "")
+			got := (invocationRules{}).catalogPrice(prices, event, at, eventAttribution{})
+			if got.PricedModel != tt.priced || got.ObservedModel != tt.slug {
+				t.Fatalf("pricing identified %q as %q (from %q), want %q", tt.slug, got.PricedModel, got.ObservedModel, tt.priced)
+			}
+			checkPriceAmount(t, got.APIEquivalent, pricingComplete, tt.amount, tt.amount)
 		})
 	}
 }
@@ -165,5 +198,24 @@ func TestAntigravityEventsAreAttributedToTheOfficialProvider(t *testing.T) {
 	}
 	if attribution.provider != "official" || attribution.quality != "exact" || attribution.reason != attributionReasonEffectiveRoute || !attribution.spendEligible {
 		t.Fatalf("antigravity attribution = %+v", attribution)
+	}
+}
+
+func TestAntigravityRound10PricingDocsIncludeReasoningSuffix(t *testing.T) {
+	for _, doc := range []struct {
+		path, list string
+	}{
+		{"../../docs/specs/cli-design.md", "(`-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-thinking`)"},
+		{"../../docs/topics/antigravity-support/architecture.md", "`-low`、`-medium`、`-high`、`-xhigh`、`-max`、`-thinking`"},
+	} {
+		t.Run(filepath.Base(doc.path), func(t *testing.T) {
+			data, err := os.ReadFile(doc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(data), doc.list) {
+				t.Fatalf("%s omits a supported Antigravity pricing suffix from its pricing list", doc.path)
+			}
+		})
 	}
 }

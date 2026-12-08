@@ -533,8 +533,35 @@ Detail，并立即把高度归还给列表；
 `conversation_summaries.db`，主库与现存 `-wal`/`-shm` 同样准入，不创建侧车也不
 checkpoint，活跃库缺可信侧车时记为暂不可读。调用来自
 `<app-data-dir>/brain/<id>/.system_generated/logs/transcript.jsonl`，主日志不可用且
-形状可识别时才读同目录 `transcript_full.jsonl`。二进制 `conversations/<uuid>.db`、独立
-Gemini CLI 的顶层设置与凭据、T3 ACP 根都不是来源。
+形状可识别时使用同目录 `transcript_full.jsonl`，也可从它恢复主日志的破损行。
+实际提供恢复记录的备用日志参与用量和会话游标，仅修改该备用日志也会触发两端重读。
+独立 Gemini CLI 的顶层设置与凭据、
+T3 ACP 根都不是来源。
+
+2026 年 11 月中旬之前的客户端写 `PLANNER_RESPONSE` 时不带模型名，更早的连 Token 数也
+不带。客户端在 `<app-data-dir>/conversations/<id>.db` 的 `gen_metadata` 表里为每次响应
+另存一条生成记录，含模型与三项 Token 数。日志里不完整的响应按步骤号从这条记录补全：
+
+- 日志带齐三项可用 Token 数但缺少可识别模型名时，三项数值完全相同且该步骤各次出现的
+  明示名字均相容，才取生成记录的模型名。
+- 日志省略全部三项 Token 字段时，须先成功核对整份日志，包括游标前、重复步骤和实际恢复
+  至少一条破损记录的备用日志。缺少对应生成记录的带数响应不阻止核对。存在部分、无效、
+  溢出、有争议或不一致的数值，或核对无法完成时，不补数。
+- 选定日志和用于恢复的备用日志中，同一步的任何明示异名都阻止该步补全。获准跨根副本按
+  步汇总，证据冲突时跳过补全并报告冲突。选定日志超过 256 MiB 时跳过补全，存在获准
+  跨根副本时以冲突提示无法核对一致性。
+
+扫描按需以不跟随链接的方式复制主库、现有 `-wal` 与 `-shm`，复制前后核对这三个路径及
+`-journal` 的身份、大小、时间与缺失状态。存在回滚日志或文件有变化时放弃补全。扫描只查询
+普通 `gen_metadata` 表中实际保存的 `data` BLOB 列，跳过损坏、重复字段互相矛盾或 Token
+总数溢出的记录。会话库不在监听范围。暂时失败时保留检查点，失败快照变化后用量和会话
+重读日志。主机创建或写入私有副本失败时，同一数据库观测还会在下一轮重试一次。跨根副本
+变化也会触发两端重读。库缺失、过大或形状不识别时继续正常增量扫描。库缺失或暂不可读时
+若触发重放，只要已证实的前缀和恢复证据保持一致、扫描未报告冲突且后续记录未提供可识别
+模型，会话索引保留前缀已有的模型。
+已知内部代号按映射解析，未知代号在生成记录通过核对并提供名字时才替换。重放保留已确认的
+名字、数值及与该调用绑定的兼容计价选择。已接受的请求模型也用于关联无名工具，包括
+同次扫描中先出现工具、另一条未带工具的记录才提供模型的情况。
 
 每个有效 `PLANNER_RESPONSE` 按 `conversation_id` 与 `step_index` 计一次，跨根副本、
 主备交接与重放不重复；`CHECKPOINT` 的汇总不进入用量。普通输入为 `input_tokens`、
@@ -545,15 +572,14 @@ Gemini CLI 的顶层设置与凭据、T3 ACP 根都不是来源。
 确认消失才移出会话索引，已确认的历史用量与计价证据保留。
 
 计价先查完整 slug 与现行显式别名，未命中时只去掉一次末尾推理档位
-`-low|-medium|-high|-xhigh|-max` 再查；档位不当作 speed tier，内部 ID 只按完整 ID
+`-low|-medium|-high|-xhigh|-max|-thinking` 再查；档位不当作 speed tier，内部 ID 只按完整 ID
 或显式别名定价。用户指定的别名 `gemini-flash-worker-agy` 对应 `gemini-flash-latest`、
 `gemini-pro-orchestrator-g1-pro` 对应 `gemini-pro-latest`，按名称映射两个 Antigravity
-代理名；这是用户 2026-12-07 的决定，不是厂商公布的别名。`doctor --full` 的
-`unpriced_models` 只统计价目里没有价格的模型；客户端没有记录模型名的用量不算在内，
+代理名；这是用户 2026-12-07 的决定。`gemini-3.1-pro` 对应价目表中的 `gemini-3.1-pro-preview`。`doctor --full` 的
+`unpriced_models` 只统计价目里没有价格的模型；仍无可用模型名的用量不算在内，
 另以信息项 `model_not_recorded` 报告事件数，状态为 `ok`、没有恢复命令。2026 年 11 月
-中旬之前的 Antigravity 日志不带模型名。账单通道只取绑定该调用或可证明覆盖它的原生证据：个人订阅为
-`personal_subscription` 并显示 API 等价金额，已证 `modelProvider == "gemini"` 为
-`api_key`，其余为 `unknown` 但仍可显示 API 等价金额。当前设置、mtime 与 AgentDeck
+中旬之前的 Antigravity 日志不带模型名。账单通道默认为 `personal_subscription` 并显示 API 等价金额；只有绑定该调用的
+原生证据证明 `modelProvider == "gemini"` 时才是 `api_key`。当前设置、mtime 与 AgentDeck
 Provider 选择不是历史证据。ChatGPT 订阅政策只用于 Codex 调用，无可信费率的模型保留
 用量并列入 `unpriced_models`。
 

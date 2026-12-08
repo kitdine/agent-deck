@@ -1418,9 +1418,10 @@ walks each component from the home directory and rejects empty components,
 `..`, symbolic links, unexpected file types, out-of-bounds targets, and roots
 chosen through `GEMINI_HOME`, `ANTIGRAVITY_*`, or `AGY_*`; it rechecks on open.
 Only the named files are read. The standalone Gemini CLI's top-level settings,
-credentials, accounts, state, projects, and trusted-folder files, the binary
-`conversations/<uuid>.db`, and anything resolving into a T3 ACP root are never
-sources. Each root's `conversation_summaries.db` is read through a read-only
+credentials, accounts, state, projects, and trusted-folder files and anything
+resolving into a T3 ACP root are excluded. The conversation database is used
+only to complete transcript responses under the rules below. Each root's
+`conversation_summaries.db` is read through a read-only
 snapshot of explicit columns of `conversation_summaries`; the main file and
 existing `-wal`/`-shm` sidecars pass the same admission, no sidecar is created
 and no checkpoint runs, and an active database without a trusted sidecar is
@@ -1446,8 +1447,12 @@ lines at the end of the log, a step already read, or a full log that is
 missing, unreadable, changing, or without the step recovers nothing. Recovery
 is best effort: the full log is a rolling window, so a session document
 recovered from it is not restored by a later full read of the log once the
-window has moved on, while the usage event already stored for it is kept. A
-read that resumes after torn lines counts only the lines of its own range, so
+window has moved on, while the usage event already stored for it is kept.
+When the sibling supplies a recovered record, its file observation becomes
+part of the cursor key for usage and session. A change to that sibling alone
+makes both re-read the primary. An unused sibling does not affect either cursor. A
+makes both re-read the primary. An unused sibling does not affect either cursor.
+A read that resumes after torn lines counts only the lines of its own range, so
 it can recover fewer steps than a full read would. A recovered step that the
 primary log later holds with a different time, model or token count is
 conflicting step evidence under the rule above. A full read of a log with such
@@ -1467,8 +1472,69 @@ the canonical path. `CHECKPOINT` totals are never usage events. A call keeps
 its raw model, UTC `created_at`, and verified non-negative tokens: plain input
 is `input_tokens`, cache read is `cache_read_tokens`, output is
 `output_tokens`, and cache write is zero; logical input and the context band
-are plain input plus cache read, and each component is priced once. Tool
-calls map to the existing work-signal categories: `read_file`, `view_file`,
+are plain input plus cache read, and each component is priced once.
+
+Clients before mid-November 2026 wrote a `PLANNER_RESPONSE` without its model,
+and the oldest without its token counts. The client keeps one generation record
+per response in `<app-data-dir>/conversations/<conversation_id>.db`, table
+`gen_metadata`, naming the model and the three counts. A response the
+transcript leaves incomplete is completed from the generation whose
+`last_step_index` is one less than its `step_index`:
+
+- A response that carries all three usable counts and lacks a known model
+  takes a name only from a generation with the same three counts and an
+  agreed model across all occurrences of that step.
+- A response that omits all three count fields takes the generation's counts
+  and model only after a successful whole-log check. The check includes
+  repeated steps, the prefix before the cursor, and every occurrence in
+  `transcript_full.jsonl` when it supplies at least one recovered record.
+  Counted responses without a generation do not block completion. Partial,
+  invalid, overflowing, disputed, or mismatched counted evidence prevents
+  backfill. A verified log with no count fields qualifies. An unreadable,
+  oversized, changing, or cancelled check cannot establish agreement.
+- The reader checks explicit names before accepting any generation evidence
+  for a step. It compares all occurrences in the selected log and in a
+  sibling used for recovery. Each admitted cross-root replica contributes
+  one summary per step. Conflicting replica evidence withholds completion
+  for that step and is reported by the scan. If the selected log exceeds
+  the 256 MiB evidence limit, completion is declined and any admitted
+  cross-root replica makes the scan report unverified agreement as a conflict.
+
+For a log being read, the completion reader opens a private no-follow copy of
+the database and any `-wal` and `-shm` sidecars. Before and after copying it
+compares the device, inode, size, modification time, and file generation of
+all four paths, including `-journal` and absent files. A present rollback
+journal or a changed file set prevents completion. The reader queries only an
+ordinary `gen_metadata` table with a stored `data` BLOB column. It skips
+malformed records, disagreeing repeated protobuf facts, and counts whose sum
+exceeds the supported range. The database is outside the watched paths. Usage
+and session retain the checkpoint for a failed snapshot and re-read the log
+when the failed snapshot changes. A host-side failure creating or writing the
+private copy also schedules one retry on the next scan for that database
+observation. When the database is missing or temporarily unavailable during
+replay, a proved transcript prefix keeps its previously indexed model if the
+recovery evidence is unchanged, the scan reports no conflict, and the suffix
+supplies no recognized model. A change to an admitted replica also replays the
+selected log in both domains.
+A missing, oversized, or unrecognized database leaves the response incomplete
+and the log eligible for normal incremental scanning. A generation names
+its model by an internal enum, a gateway name and a display name. A known enum
+decides the name; otherwise a display name that starts with a model family and
+carries a version is used in transcript form (`Gemini 3.8 Flash (High)` is
+`gemini-3.8-flash-high`, Claude versions take a hyphen); otherwise the gateway
+name. A transcript that carries a known enum in place of a model name is read
+as that name. An unknown enum stays as written unless a generation that
+satisfies the completion rules supplies a name. Antigravity model names accept
+one reasoning suffix, `-low`, `-medium`, `-high`, `-xhigh`, `-max` or
+`-thinking`, after exact names and aliases have been tried. A replay can name
+a stored call or tool call and fill missing counts. A stored known enum
+establishes the same identity as its resolved name, so a different replayed
+name conflicts. An unknown enum leaves the replay eligible to supply a name.
+Replays preserve established names, counts, and compatible pricing selectors
+bound to the invocation. An accepted request name also names its associated
+unnamed tools, including when an occurrence without tool entries supplies the
+name in the same scan that first supplies the tool. Tool calls map to the
+existing work-signal categories: `read_file`, `view_file`,
 `grep_search`, `list_dir`, and `find_by_name` are `read`; `write_file`,
 `edit_file`, `write_to_file`, `replace_file_content`, and
 `multi_replace_file_content` are `edit`; `run_command` is `bash`;
@@ -1486,7 +1552,7 @@ wherever they accept a client, including `usage stats|signals --client`.
 
 **Antigravity pricing.** Pricing looks up the full raw slug and current
 explicit aliases first, then strips one recognized trailing reasoning tier
-(`-low`, `-medium`, `-high`, `-xhigh`, `-max`) and looks up once more; the tier
+(`-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-thinking`) and looks up once more; the tier
 never acts as a speed tier, and internal IDs are priced only through an exact
 ID or an explicit alias. The user-specified aliases `gemini-flash-worker-agy`
 to `gemini-flash-latest` and `gemini-pro-orchestrator-g1-pro` to
@@ -4080,8 +4146,9 @@ indexed sources. Its `unpriced_models` warning counts distinct models the
 catalog has no price for. Usage whose client recorded no model name is not
 such a model: `--full` reports it apart as the informational check
 `model_not_recorded` with the event count, status `ok` and no recovery
-command, because nothing can recover a name the client never wrote.
-Antigravity logs before mid-November 2026 carry no model name. Neither mode accesses the network, prints credentials, or
+command. Antigravity responses before mid-November 2026 carry no model name
+in the transcript. Responses whose conversation database cannot supply a
+name remain here. Neither mode accesses the network, prints credentials, or
 prints session text.
 Credential readiness checks enumerate every applicable named credential and
 client binding rather than stopping after the first credential.

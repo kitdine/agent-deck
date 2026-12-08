@@ -2,6 +2,7 @@ package session
 
 import (
 	"database/sql"
+	"encoding/json"
 	"os"
 	"slices"
 	"strings"
@@ -531,4 +532,120 @@ func TestAntigravityKnownEmptyCursorSkipsUnchangedLog(t *testing.T) {
 	if scan, err := Scan(ctx, index, home); err != nil || scan.Documents != 1 {
 		t.Fatalf("first visible step scan = %+v, err = %v", scan, err)
 	}
+}
+
+func TestAntigravitySessionRetriesGenerationSnapshot(t *testing.T) {
+	home := t.TempDir()
+	ctx := t.Context()
+	root := fixture.Roots(t, home)[0]
+	const id = "transient-generation"
+	const model = "claude-opus-4-6-thinking"
+	fixture.Row(t, fixture.Summary(t, root, false), id, "", "")
+	path := fixture.Log(t, root, id, platform.AntigravityPrimaryLog,
+		`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-20T08:00:00Z","text":"Stable assistant reply"}`+"\n")
+	journal := fixture.Conversation(t, root, id, fixture.Generation(1, model, 11, 7, 3)) + "-journal"
+	if err := os.WriteFile(journal, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	index := openAntigravityTestIndex(t)
+	check := func(want string) {
+		t.Helper()
+		var got string
+		if err := index.QueryRow("SELECT model FROM session_metadata WHERE session_id=?", id).Scan(&got); err != nil || got != want {
+			t.Fatalf("session model = %q with %v, want %q", got, err, want)
+		}
+		hits, err := Search(ctx, index, "Stable assistant reply")
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("session search returned %d hits with %v, want one", len(hits), err)
+		}
+	}
+	if _, err := Scan(ctx, index, home); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Scan(ctx, index, home); err != nil {
+		t.Fatal(err)
+	}
+	check(model)
+	state, found, err := loadSource(ctx, index, path)
+	if err != nil || !found {
+		t.Fatalf("session checkpoint absent after replay: %v", err)
+	}
+	var context antigravityParserContext
+	if err := json.Unmarshal([]byte(state.parserContext), &context); err != nil || context.CursorKey == "" {
+		t.Fatalf("session replay left an unusable checkpoint: %v", err)
+	}
+}
+
+func TestAntigravityRound10ReplicaCorrectionReplaysSession(t *testing.T) {
+	home := t.TempDir()
+	const id = "replica-replays-session"
+	const model = "claude-opus-4-6-thinking"
+	roots := fixture.Roots(t, home)
+	for _, root := range roots[:2] {
+		fixture.Row(t, fixture.Summary(t, root, false), id, "", "")
+	}
+	line := `{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-20T08:00:00Z","input_tokens":11,"cache_read_tokens":7,"output_tokens":3,"text":"Stable assistant reply"}` + "\n"
+	fixture.Log(t, roots[0], id, platform.AntigravityPrimaryLog, line)
+	fixture.Log(t, roots[1], id, platform.AntigravityPrimaryLog, fixture.Planner(1, 11, ""))
+	fixture.Conversation(t, roots[0], id, fixture.Generation(1, model, 11, 7, 3))
+	index := openAntigravityTestIndex(t)
+	scan := func(want string) {
+		t.Helper()
+		if _, err := Scan(t.Context(), index, home); err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		if err := index.QueryRow("SELECT model FROM session_metadata WHERE session_id=?", id).Scan(&got); err != nil || got != want {
+			t.Fatalf("session model = %q, want %q: %v", got, want, err)
+		}
+	}
+	scan("")
+	fixture.Log(t, roots[1], id, platform.AntigravityPrimaryLog, line)
+	scan(model)
+}
+
+func TestAntigravityRound10PersistentSnapshotSession(t *testing.T) {
+	home := t.TempDir()
+	const id = "snapshot-replays-session"
+	const model = "claude-opus-4-6-thinking"
+	roots := fixture.Roots(t, home)
+	fixture.Row(t, fixture.Summary(t, roots[0], false), id, "", "")
+	line := `{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-20T08:00:00Z","model":"gemini-explicit","input_tokens":11,"cache_read_tokens":7,"output_tokens":3}` + "\n" +
+		`{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-11-20T08:00:01Z","text":"Stable assistant reply"}` + "\n"
+	path := fixture.Log(t, roots[0], id, platform.AntigravityPrimaryLog, line)
+	journal := fixture.Conversation(t, roots[0], id, fixture.Generation(2, model, 11, 7, 3)) + "-journal"
+	index := openAntigravityTestIndex(t)
+	scan := func(wantModel string, wantSources int) {
+		t.Helper()
+		result, err := Scan(t.Context(), index, home)
+		if err != nil || result.Sources != wantSources {
+			t.Fatalf("processed %d sources, want %d: %v", result.Sources, wantSources, err)
+		}
+		var got string
+		if err := index.QueryRow("SELECT model FROM session_metadata WHERE session_id=?", id).Scan(&got); err != nil || got != wantModel {
+			t.Fatalf("session model = %q, want %q: %v", got, wantModel, err)
+		}
+	}
+	scan(model, 1)
+	if err := os.WriteFile(journal, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A newly admitted replica forces a replay with the same primary prefix.
+	fixture.Row(t, fixture.Summary(t, roots[1], false), id, "", "")
+	fixture.Log(t, roots[1], id, platform.AntigravityPrimaryLog, line)
+	scan(model, 1)
+	scan(model, 0)
+	state, found, err := loadSource(t.Context(), index, path)
+	if err != nil || !found || state.cursor != int64(len(line)) {
+		t.Fatalf("checkpoint missing under an unchanged blocker: %+v, %v", state, err)
+	}
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	scan(model, 1)
+	scan(model, 0)
 }

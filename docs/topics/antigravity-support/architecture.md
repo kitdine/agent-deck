@@ -36,17 +36,17 @@ created: 2026-12-01
 | 可选 `raw_summary` | 从 `agy` 1.5.21 的 `CascadeTrajectorySummary` 有界投影字段 22 的 `BRAIN_UPDATE`（16）。字段 17 内的 `root_conversation_id` 必须等于本行会话 ID，且父 ID 为空、深度为零或缺省。只保留类型判定，跳过其余 Protobuf 内容。 |
 | `title`、`preview` | 经用户可见来源验证后用作显示。无法确认可见时使用已获准的日志文本或现有标题回退。原始摘要预览不进入 FTS。 |
 
-日志限定 `<app-data-dir>/brain/<id>/.system_generated/logs/transcript.jsonl`。主日志确认不可用、且备用 `transcript_full.jsonl` 形状可识别时选备用。二进制 `conversations/<uuid>.db` 排除。FSEvents 和 `agentdeck watch` 共享路径谓词，监听三个根的摘要库、侧车与两种日志，另监听 CLI 根的 `settings.json`、`cache/onboarding.json` 触发本地额度重验。可监听最近已存在的合格祖先以检测创建，目录恢复事件只重新枚举白名单。文件监听不启动额度命令。[发现](../../../internal/ingest/ingest.go) · [FSEvents](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift)
+日志限定 `<app-data-dir>/brain/<id>/.system_generated/logs/transcript.jsonl`。主日志确认不可用、且备用 `transcript_full.jsonl` 形状可识别时选备用。二进制 `conversations/<uuid>.db` 不是独立来源、不在监听范围内，只在读取对应日志时按需补全旧响应缺失的模型名与 Token 数（2026-12-08 用户决定，规则见 `cli-design.md`）。FSEvents 和 `agentdeck watch` 共享路径谓词，监听三个根的摘要库、侧车与两种日志，另监听 CLI 根的 `settings.json`、`cache/onboarding.json` 触发本地额度重验。可监听最近已存在的合格祖先以检测创建，目录恢复事件只重新枚举白名单。文件监听不启动额度命令。[发现](../../../internal/ingest/ingest.go) · [FSEvents](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift)
 
-`internal/scanruntime` 复用共享发现、来源身份/代次、物理游标、前缀校验和事务发布。`internal/ingest` 提供摘要与日志解析，保留完整行边界。仅在同 inode、前缀一致且尾部完整时增量读；轮换、截断、权限恢复及 parser 版本变化从新快照重放。摘要、sidecar 或日志读期间代次变化时不推进游标，标为局部覆盖并重试。主/备切换及三个根的复制使用同一逻辑会话键。主日志优先于备用，同级按 CLI、App、IDE 再按规范路径稳定选源，保持已有已确认事件的所有权。同一步不一致的副本不合加，保留可验证的既有值并标部分覆盖。没有既有值时使用获准主来源，无法确定其值时保留缺口。游标和该源的规范化用量/信号在同一 core 事务中发布，索引以自己的事务替换该会话的可见快照。Serving 只将共同完成的清单批次发布为全覆盖。[扫描与发布](../../../internal/scanruntime/serving.go) · [用量 upsert](../../../internal/usage/usage.go) · [索引管线](../../../internal/session/source_pipeline.go)
+`internal/scanruntime` 复用共享发现、来源身份/代次、物理游标、前缀校验和事务发布。`internal/ingest` 提供摘要与日志解析，保留完整行边界。仅在同 inode、前缀一致且尾部完整时增量读；轮换、截断、权限恢复及 parser 版本变化从新快照重放。摘要、sidecar 或日志读期间代次变化时不推进游标，标为局部覆盖并重试。主/备切换及三个根的复制使用同一逻辑会话键。主日志优先于备用，同级按 CLI、App、IDE 再按规范路径稳定选源，保持已有已确认事件的所有权。跨根副本和实际提供恢复记录的同目录备用日志参与检查点身份，任一变化均触发用量与会话重读选定日志。暂时无法打开会话库时，检查点记住所见快照，快照变化后重放。主机创建或写入私有副本失败时，同一数据库观测还在下一轮重试一次。缺失或暂不可读的库不使会话重放丢失已证实前缀的模型，条件是恢复证据未变、扫描未报告冲突且后续记录未提供可识别模型。同一步不一致的副本不合加，保留可验证的既有值并标部分覆盖。选定日志超过 256 MiB 时停止补全，有获准跨根副本则以冲突标记无法核对一致性。没有既有值时使用获准主来源，无法确定其值时保留缺口。游标和该源的规范化用量/信号在同一 core 事务中发布，索引以自己的事务替换该会话的可见快照。Serving 只将共同完成的清单批次发布为全覆盖。[扫描与发布](../../../internal/scanruntime/serving.go) · [用量 upsert](../../../internal/usage/usage.go) · [索引管线](../../../internal/session/source_pipeline.go)
 
 已确认的 `clean\|compact` 或文件删除按现有缺失来源核验，在所有获准位置都确认消失时移除当前来源、会话清单及 FTS 索引。重放受支持的紧凑日志时按逻辑会话和步骤收敛，仍保留已确认的历史 `usage_events` 与计价证据。暂不可读或相邻 WAL 变化保留上次已确认记录，标记不完整。历史消耗仍进入 All 用量。全文索引只接收 `USER_INPUT`、`PLANNER_RESPONSE` 中明确为用户可见的文本，跳过 `thinking`、系统/临时消息、工具参数、调用结果和命令。会话正文专存 `sessions.sqlite3`，核心库只接收用量及安全元数据。
 
 ### 2.2 逻辑调用、工具与会话来源
 
 - 每个有效 `PLANNER_RESPONSE` 为一个事件。`event_id` 为经校验的非负 `step_index` 十进制串，`event_key` 取 SHA-256 的十六进制，输入为 `antigravity\x00<conversation_id>\x00<event_id>`。这两个键不含根类型、日志名、offset 或 mtime。使用原始 `model`、实际 `created_at`（RFC3339Nano 归一到 UTC）和已验证的非负整数 Token。保留已知的普通输入、缓存读和输出，缺失或有冲突的数量以 V1 request facts 表示未验证，拒绝溢出和由时间/模型猜测产生的费用。`CHECKPOINT` 只作为扫描/结算线索，拒绝将累计 Token 写成调用或依据它补造模型和时间。
-- `usage.Event` 保持现行组件口径，普通 input 为原生 `input_tokens`，cache read 为 `cache_read_tokens`，output 为 `output_tokens`，cache write 为 0。逻辑输入和计价上下文量为普通 input + cache read，价格只对各自组件数量计算一次。用量与 Session Tokens 消费相同的已去重事件。`usage_request_facts` 保存可验证的计价字段及缺口。
-- 工具活动键由上述逻辑调用键加稳定的工具调用 ID 派生。仅在无 ID 的已知格式中回退到该步骤内的调用序号。用 `internal/activity` 的安全元数据和匿名文件摘要生成 `usage_tool_calls`、`usage_tool_files`、`usage_work_signals`。只从路径参数瞬时派生有盐摘要，状态只有观测到的完成/失败等值，未知留空。允许的工具映射如下。[工作信号分类](../../../internal/activity/classify.go)
+- `usage.Event` 保持现行组件口径，普通 input 为原生 `input_tokens`，cache read 为 `cache_read_tokens`，output 为 `output_tokens`，cache write 为 0。逻辑输入和计价上下文量为普通 input + cache read，价格只对各自组件数量计算一次。用量与 Session Tokens 消费相同的已去重事件。`usage_request_facts` 保存可验证的计价字段及缺口，重放保留与原调用绑定的兼容计价选择。
+- 工具活动键由上述逻辑调用键加稳定的工具调用 ID 派生。仅在无 ID 的已知格式中回退到该步骤内的调用序号。用 `internal/activity` 的安全元数据和匿名文件摘要生成 `usage_tool_calls`、`usage_tool_files`、`usage_work_signals`。只从路径参数瞬时派生有盐摘要，状态只有观测到的完成/失败等值，未知留空。获准补名的调用按已存来源、会话、步骤和起始时刻为关联工具补名。即使模型来自同次扫描中另一条未带工具的记录，首次写入的无名工具也采用已接受的请求模型。允许的工具映射如下。[工作信号分类](../../../internal/activity/classify.go)
 
 | `tool_calls` 的工具名 | 类别、信号证据 |
 | --- | --- |
@@ -64,7 +64,7 @@ created: 2026-12-01
 
 ### 2.3 模型目录与账单证据
 
-`internal/usage` 复用 V1 pricing facts、`price_catalogs`/`model_prices`/`price_rule_sets` 和本地 `models.dev` 分层回退。先按完整 slug 查 ID 与现有显式 alias，未命中时仅剥离一次末尾 `-low`、`-medium`、`-high`、`-xhigh`、`-max`，用剩余 ID 重查。此后缀不设置输入/输出 speed tier。匹配须取得唯一、受支持的第一方厂商及对调用时间有效的费率（`google`、`anthropic`、`openai` 等）。内部 ID 只接受完整 ID 或显式别名；`gemini-flash-worker-agy` 与 `gemini-pro-orchestrator-g1-pro` 由用户在 2026-12-07 指定别名到 `gemini-flash-latest` 与 `gemini-pro-latest`。无可信模型、未知组件或同档冲突保留原始 slug、Token 和覆盖缺口，呈现在 `unpriced_models`。已知部分金额标为近似，零价仅来自显式费率或政策证据。[计价读端](../../../internal/usage/request_pricing.go) · [价格目录](../../specs/cli-design.md#price-catalog)
+`internal/usage` 复用 V1 pricing facts、`price_catalogs`/`model_prices`/`price_rule_sets` 和本地 `models.dev` 分层回退。先按完整 slug 查 ID 与现有显式 alias，未命中时仅剥离一次末尾 `-low`、`-medium`、`-high`、`-xhigh`、`-max`、`-thinking`，用剩余 ID 重查。此后缀不设置输入/输出 speed tier。匹配须取得唯一、受支持的第一方厂商及对调用时间有效的费率（`google`、`anthropic`、`openai` 等）。内部 ID 只接受完整 ID 或显式别名；`gemini-flash-worker-agy` 与 `gemini-pro-orchestrator-g1-pro` 由用户在 2026-12-07 指定别名到 `gemini-flash-latest` 与 `gemini-pro-latest`。无可信模型、未知组件或同档冲突保留原始 slug、Token 和覆盖缺口，呈现在 `unpriced_models`。已知部分金额标为近似，零价仅来自显式费率或政策证据。[计价读端](../../../internal/usage/request_pricing.go) · [价格目录](../../specs/cli-design.md#price-catalog)
 
 `RequestPricingEvidence.Channel` 仅从该次调用或已证实覆盖它的原生时间段派生。`subscription` → `personal_subscription`（合格、已含费用，显示 API 等价），证实 `modelProvider == "gemini"` → `api_key`（按用量计费、排除订阅估值），缺证据 → `unknown`（API 等价仍可计算）。当下的设置、文件 mtime、当前 HMAC、当前 Provider 选项均无历史证明效力。Antigravity 不写 AgentDeck Provider 选择、运行绑定或推断第三方 Provider 行。账单归因只发布已有证据和相应覆盖率。[通道线值](../../../internal/usage/catalog_pricing.go)
 

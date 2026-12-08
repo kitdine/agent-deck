@@ -3,9 +3,11 @@ package antigravitytest
 
 import (
 	"database/sql"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/kitdine/agent-deck/internal/platform"
@@ -92,4 +94,49 @@ func Append(t testing.TB, path, data string) {
 func Planner(step, input int, suffix string) string {
 	return fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":%d,"created_at":%q,"model":"gemini-4-carbon-high","input_tokens":%d,"cache_read_tokens":7,"output_tokens":3%s}`+"\n",
 		step, At, input, suffix)
+}
+
+const GenerationSchema = `CREATE TABLE gen_metadata (
+idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0
+)`
+
+func Conversation(t testing.TB, root, id string, blobs ...[]byte) string {
+	t.Helper()
+	path := platform.AntigravityConversationDB(root, id, "")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(GenerationSchema); err != nil {
+		t.Fatal(err)
+	}
+	for _, blob := range blobs {
+		if _, err := db.Exec("INSERT INTO gen_metadata(data) VALUES (?)", blob); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path
+}
+
+func ProtoBytes(field uint64, data []byte) []byte {
+	buf := binary.AppendUvarint(nil, field<<3|2)
+	buf = binary.AppendUvarint(buf, uint64(len(data)))
+	return append(buf, data...)
+}
+
+func ProtoUint(field, value uint64) []byte {
+	return binary.AppendUvarint(binary.AppendUvarint(nil, field<<3), value)
+}
+
+func Generation(step int, model string, input, cache, output uint64) []byte {
+	usage := append(ProtoUint(2, input), ProtoUint(5, cache)...)
+	usage = append(usage, ProtoUint(3, output)...)
+	body := ProtoBytes(4, usage)
+	body = append(body, ProtoBytes(19, []byte(model))...)
+	pair := append(ProtoBytes(1, []byte("last_step_index")), ProtoBytes(2, []byte(strconv.Itoa(step-1)))...)
+	return ProtoBytes(1, append(body, ProtoBytes(20, pair)...))
 }
