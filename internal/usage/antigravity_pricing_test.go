@@ -2,6 +2,9 @@ package usage
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -195,5 +198,24 @@ func TestAntigravityEventsAreAttributedToTheOfficialProvider(t *testing.T) {
 	}
 	if attribution.provider != "official" || attribution.quality != "exact" || attribution.reason != attributionReasonEffectiveRoute || !attribution.spendEligible {
 		t.Fatalf("antigravity attribution = %+v", attribution)
+	}
+}
+
+func TestAntigravityRound10PricingDocsIncludeReasoningSuffix(t *testing.T) {
+	for _, doc := range []struct {
+		path, list string
+	}{
+		{"../../docs/specs/cli-design.md", "(`-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-thinking`)"},
+		{"../../docs/topics/antigravity-support/architecture.md", "`-low`、`-medium`、`-high`、`-xhigh`、`-max`、`-thinking`"},
+	} {
+		t.Run(filepath.Base(doc.path), func(t *testing.T) {
+			data, err := os.ReadFile(doc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(data), doc.list) {
+				t.Fatalf("%s omits a supported Antigravity pricing suffix from its pricing list", doc.path)
+			}
+		})
 	}
 }

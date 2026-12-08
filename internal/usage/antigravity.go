@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -36,8 +37,8 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource) err
 	p.thread = sql.NullString{Valid: true}
 	p.priorStarted = checkpoint.started
 	p.state.session = src.Native.Summary.ID
-	cursorKey := src.Native.SessionCursorKey()
 	priorKey, priorClass, priorIntent := decodeAntigravityCursor(checkpoint.turn)
+	cursorKey := src.Native.SessionCursorKey(priorKey)
 	reuse := !p.forceRebuild && priorKey == cursorKey && checkpoint.parserVersion == ParserVersion &&
 		checkpoint.changed >= 0 && entry.Size >= checkpoint.size
 	if reuse && checkpoint.identity == entry.Identity && checkpoint.size == entry.Size &&
@@ -45,7 +46,7 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource) err
 		p.unchanged = true
 		return ingest.SourceFailure(src, ingest.Validate(src))
 	}
-	prior := ingest.AntigravityCheckpoint{Identity: checkpoint.identity}
+	prior := ingest.AntigravityCheckpoint{Identity: checkpoint.identity, CursorKey: cursorKey}
 	if checkpoint.found {
 		prior.CommittedCursor, prior.CommittedPrefix = checkpoint.cursor, checkpoint.hash
 	}
@@ -108,10 +109,7 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource) err
 	}
 	p.r["malformed"] += capture.Torn - capture.Recovered
 	p.cursor, p.anchorHash = capture.Cursor, capture.Prefix
-	if capture.RetryGenerations {
-		cursorKey = ""
-	}
-	p.state.turn = cursorKey + ":" + messageClass + ":" + intent
+	p.state.turn = capture.CursorKey + ":" + messageClass + ":" + intent
 	p.readBytes = capture.Cursor
 	if capture.Append {
 		p.readBytes -= prior.Cursor
@@ -144,6 +142,13 @@ func mergeAntigravityRequest(event *Event, at, model string, stored sql.NullStri
 		return err
 	}
 	facts := *event.Facts
+	if prior.Source == facts.Source && prior.Association == facts.Association &&
+		prior.ObservedAt == at && facts.ObservedAt == at && prior.Pricing != nil {
+		if facts.Pricing != nil && !reflect.DeepEqual(facts.Pricing, prior.Pricing) {
+			return errAntigravityEventConflict
+		}
+		facts.Pricing = prior.Pricing
+	}
 	tokens := make(map[string]int64, 3)
 	for _, component := range []struct {
 		name    string

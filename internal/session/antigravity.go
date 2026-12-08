@@ -21,9 +21,9 @@ type antigravityParserContext struct {
 	TitleMatched bool   `json:"title_matched"`
 }
 
-func antigravityContext(encoded, key string) (antigravityParserContext, bool) {
+func antigravityContext(encoded string) (antigravityParserContext, bool) {
 	var state antigravityParserContext
-	valid := json.Unmarshal([]byte(encoded), &state) == nil && state.MaxStep != nil && *state.MaxStep >= noAntigravityStep && state.CursorKey == key
+	valid := json.Unmarshal([]byte(encoded), &state) == nil && state.MaxStep != nil && *state.MaxStep >= noAntigravityStep && state.CursorKey != ""
 	return state, valid
 }
 
@@ -38,17 +38,18 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 	}
 	observation := src.observed()
 	summary := src.native.Summary
+	prior, known := antigravityContext(previous.parserContext)
 	current := antigravityParserContext{
-		CursorKey: src.native.SessionCursorKey(),
+		CursorKey: src.native.SessionCursorKey(prior.CursorKey),
 		SummaryAt: laterAntigravityTime(summary.ModifiedAt, summary.UserInputAt),
 		StepCount: summary.StepCount,
 	}
-	prior, known := antigravityContext(previous.parserContext, current.CursorKey)
+	known = known && prior.CursorKey == current.CursorKey
 	sameIdentity := found && previous.identity == src.identity && previous.parserVersion == ParserVersion
 	if sameIdentity && known && previous.size == src.size && previous.modifiedAt == src.modifiedAt && previous.changedAt == src.changedAt {
 		return update, false, ingest.SourceFailure(observation, ingest.Validate(observation))
 	}
-	checkpoint := ingest.AntigravityCheckpoint{Identity: previous.identity}
+	checkpoint := ingest.AntigravityCheckpoint{Identity: previous.identity, CursorKey: current.CursorKey}
 	if !found {
 		checkpoint.Identity = src.rebuildPriorIdentity
 	} else {
@@ -62,7 +63,7 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 		laterAntigravityTime(current.SummaryAt, prior.SummaryAt) == current.SummaryAt {
 		checkpoint.Cursor, checkpoint.Prefix, priorMax = previous.cursor, previous.prefixHash, *prior.MaxStep
 	}
-	result, capture, maxStep, err := readAntigravitySession(ctx, observation, checkpoint, priorMax)
+	result, capture, maxStep, modelInSuffix, err := readAntigravitySession(ctx, observation, checkpoint, priorMax)
 	if err != nil {
 		return sourceUpdate{}, false, ingest.SourceFailure(observation, err)
 	}
@@ -73,8 +74,18 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 	current.MaxStep = &maxStep
 	current.TitleMatched = result.aiTitle != "" && result.aiTitle == cleanTitle(summary.Title)
 	update.sameGeneration = capture.Append || sameIdentity && (prior.CursorKey == "" || prior.CursorKey == current.CursorKey)
-	if capture.RetryGenerations {
-		current.CursorKey = ""
+	current.CursorKey = capture.CursorKey
+	if capture.RetryGenerations && !capture.Append && capture.PreservedPrefix &&
+		!modelInSuffix {
+		var priorModel string
+		err := executor.QueryRowContext(ctx, `SELECT model FROM session_metadata
+WHERE source_path=? AND client=? AND session_id=?`, src.path, ingest.Antigravity, summary.ID).Scan(&priorModel)
+		if err != nil && err != sql.ErrNoRows {
+			return sourceUpdate{}, false, err
+		}
+		if ingest.AntigravityModelName(priorModel) != "" {
+			result.Model = priorModel
+		}
 	}
 	encoded, err := json.Marshal(current)
 	if err != nil {
@@ -92,29 +103,40 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 	return update, true, nil
 }
 
-func readAntigravitySession(ctx context.Context, observation ingest.Source, checkpoint ingest.AntigravityCheckpoint, priorMax int64) (Result, ingest.AntigravityCapture, int64, error) {
+func readAntigravitySession(ctx context.Context, observation ingest.Source, checkpoint ingest.AntigravityCheckpoint, priorMax int64) (Result, ingest.AntigravityCapture, int64, bool, error) {
 	summary := observation.Native.Summary
 	result := Result{Metadata: Metadata{
 		Client: ingest.Antigravity, SessionID: summary.ID, SourcePath: observation.Path, Project: summary.Project,
 		LastAt: laterAntigravityTime(summary.ModifiedAt, summary.UserInputAt), parentID: summary.ParentID,
 	}}
 	seen := make(map[int64]bool)
+	modelStep, modelOffset := noAntigravityStep, int64(-1)
 	maxStep := noAntigravityStep
 	overlaps := false
 	capture, err := ingest.ReadAntigravity(ctx, observation, checkpoint, func(r ingest.AntigravityRecord) {
 		if summary.BrainUpdate && r.Kind == "USER_INPUT" {
 			result.facts |= FactAntigravityUserInput
 		}
-		if r.Kind != "USER_INPUT" && r.Kind != "PLANNER_RESPONSE" || seen[*r.Step] {
+		if r.Kind != "USER_INPUT" && r.Kind != "PLANNER_RESPONSE" {
 			return
 		}
-		seen[*r.Step] = true
+		step := *r.Step
+		if seen[step] {
+			if step > modelStep && ingest.AntigravityModelName(r.Model) != "" {
+				result.Model, modelStep, modelOffset = r.Model, step, r.Offset
+			}
+			return
+		}
+		seen[step] = true
 		maxStep = max(maxStep, *r.Step)
 		overlaps = overlaps || *r.Step <= priorMax
 		result.FirstAt = pickAntigravityTime(result.FirstAt, r.At, time.Time.Before)
 		result.LastAt = laterAntigravityTime(result.LastAt, r.At)
 		if r.Model != "" {
 			result.Model = r.Model
+			if ingest.AntigravityModelName(r.Model) != "" {
+				modelStep, modelOffset = step, r.Offset
+			}
 		}
 		kind := "user_prompt"
 		if r.Kind == "PLANNER_RESPONSE" {
@@ -145,7 +167,7 @@ func readAntigravitySession(ctx context.Context, observation ingest.Source, chec
 	if err == nil && summary.BrainUpdate && capture.Cursor > 0 {
 		result.facts |= FactAntigravityBrainUpdate
 	}
-	return result, capture, maxStep, err
+	return result, capture, maxStep, modelOffset >= checkpoint.CommittedCursor, err
 }
 
 func laterAntigravityTime(a, b string) string {

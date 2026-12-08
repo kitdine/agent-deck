@@ -1477,33 +1477,35 @@ per response in `<app-data-dir>/conversations/<conversation_id>.db`, table
 transcript leaves incomplete is completed from the generation whose
 `last_step_index` is one less than its `step_index`:
 
-- A response that carries all three counts and lacks a known model takes a name
-  only from a generation with the same three counts. This comparison uses that
-  response alone.
-- A response that carries no count takes the generation's counts and model only
-  after a successful whole-log check. The check compares every counted
-  occurrence with a generation, including repeated steps, the prefix before
-  the cursor, and every counted occurrence in `transcript_full.jsonl` when it
-  supplies torn-line recovery. Counted responses without a generation do not
-  block completion. A verified log with no counted responses qualifies.
-  An unreadable, oversized, changing, or cancelled check cannot establish
-  agreement.
-- A response that carries some of the counts, or whose step two generations
-  describe differently, is left as written.
-- A generation contributes nothing when its model and the transcript's
-  established model disagree. When it would supply a model that disagrees
-  with an explicit name for that step in an admitted duplicate log, completion
-  for the step is withheld and the scan reports conflicting evidence.
+- A response that carries all three usable counts and lacks a known model
+  takes a name only from a generation with the same three counts and an
+  agreed model across all occurrences of that step.
+- A response that omits all three count fields takes the generation's counts
+  and model only after a successful whole-log check. The check includes
+  repeated steps, the prefix before the cursor, and every occurrence in
+  `transcript_full.jsonl` when it supplies at least one recovered record.
+  Counted responses without a generation do not block completion. Partial,
+  invalid, overflowing, disputed, or mismatched counted evidence prevents
+  backfill. A verified log with no count fields qualifies. An unreadable,
+  oversized, changing, or cancelled check cannot establish agreement.
+- The reader checks explicit names before accepting any generation evidence
+  for a step. It compares all occurrences in the selected log and in a
+  sibling used for recovery. Each admitted cross-root replica contributes
+  one summary per step. Conflicting replica evidence withholds completion
+  for that step and is reported by the scan.
 
 For a log being read, the completion reader opens a private no-follow copy of
 the database and any `-wal` and `-shm` sidecars. Before and after copying it
-compares the device, inode, size, and modification time of all four paths,
-including `-journal` and absent files. A present rollback journal or a changed
-file set prevents completion. The reader queries only an ordinary
-`gen_metadata` table with an ordinary stored `data` BLOB column and skips
-malformed records and counts whose sum exceeds the supported range. The
-database is outside the watched paths. A transient snapshot or read failure
-causes the next usage and session scans to start that log from the beginning.
+compares the device, inode, size, modification time, and file generation of
+all four paths, including `-journal` and absent files. A present rollback
+journal or a changed file set prevents completion. The reader queries only an
+ordinary `gen_metadata` table with a stored `data` BLOB column. It skips
+malformed records, disagreeing repeated protobuf facts, and counts whose sum
+exceeds the supported range. The database is outside the watched paths. Usage
+and session retain the checkpoint for a failed snapshot and re-read the log
+when the failed snapshot changes. A proved transcript prefix keeps its
+previously indexed model during a replay with an unavailable database. A
+change to an admitted replica also replays the selected log in both domains.
 A missing, oversized, or unrecognized database leaves the response incomplete
 and the log eligible for normal incremental scanning. A generation names
 its model by an internal enum, a gateway name and a display name. A known enum
@@ -1518,8 +1520,9 @@ one reasoning suffix, `-low`, `-medium`, `-high`, `-xhigh`, `-max` or
 a stored call or tool call and fill missing counts. A stored known enum
 establishes the same identity as its resolved name, so a different replayed
 name conflicts. An unknown enum leaves the replay eligible to supply a name.
-Replays preserve established names and counts. Tool
-calls map to the existing work-signal categories: `read_file`, `view_file`,
+Replays preserve established names, counts, and compatible pricing selectors
+bound to the invocation. Naming a stored call also names its associated
+unnamed tools, including when the replay omits tool entries. Tool calls map to the existing work-signal categories: `read_file`, `view_file`,
 `grep_search`, `list_dir`, and `find_by_name` are `read`; `write_file`,
 `edit_file`, `write_to_file`, `replace_file_content`, and
 `multi_replace_file_content` are `edit`; `run_command` is `bash`;
@@ -1537,7 +1540,7 @@ wherever they accept a client, including `usage stats|signals --client`.
 
 **Antigravity pricing.** Pricing looks up the full raw slug and current
 explicit aliases first, then strips one recognized trailing reasoning tier
-(`-low`, `-medium`, `-high`, `-xhigh`, `-max`) and looks up once more; the tier
+(`-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-thinking`) and looks up once more; the tier
 never acts as a speed tier, and internal IDs are priced only through an exact
 ID or an explicit alias. The user-specified aliases `gemini-flash-worker-agy`
 to `gemini-flash-latest` and `gemini-pro-orchestrator-g1-pro` to

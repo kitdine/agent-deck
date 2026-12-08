@@ -37,11 +37,20 @@ const nameAntigravityToolReplaySQL = `UPDATE usage_tool_calls SET model=?1
 WHERE activity_key=?2 AND client='antigravity' AND tool_name=?3 AND started_at=?4
 AND (model='' OR substr(model,1,6)='MODEL_')`
 
+// A stored Antigravity turn is step_index + 1. Together with the accepted
+// request's source, session and instant it identifies the request's tools.
+const nameAntigravityRequestToolsSQL = `UPDATE usage_tool_calls SET model=?1
+WHERE (activity_key, tool_name) IN (
+  SELECT activity_key, tool_name FROM usage_tool_calls
+  WHERE client='antigravity' AND session_id=?2 AND turn_index=?3 AND source_path=?4 AND started_at=?5
+)
+AND client='antigravity' AND started_at=?5 AND (model='' OR substr(model,1,6)='MODEL_')`
+
 type ingestionStatements struct{ statements map[string]*sql.Stmt }
 
 func prepareIngestion(ctx context.Context, tx *sql.Tx) (*ingestionStatements, error) {
 	p := &ingestionStatements{statements: make(map[string]*sql.Stmt)}
-	for _, q := range []string{lookupUsageEventSQL, upsertUsageEventSQL, upsertRequestFactsSQL, deleteRequestFactsSQL, lookupToolActivitySQL, startToolActivitySQL, deleteToolFilesSQL, upsertToolFileSQL, completeToolActivitySQL, completeAntigravityToolReplaySQL, nameAntigravityToolReplaySQL} {
+	for _, q := range []string{lookupUsageEventSQL, upsertUsageEventSQL, upsertRequestFactsSQL, deleteRequestFactsSQL, lookupToolActivitySQL, startToolActivitySQL, deleteToolFilesSQL, upsertToolFileSQL, completeToolActivitySQL, completeAntigravityToolReplaySQL, nameAntigravityToolReplaySQL, nameAntigravityRequestToolsSQL} {
 		s, e := tx.PrepareContext(ctx, q)
 		if e != nil {
 			p.Close()

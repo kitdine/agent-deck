@@ -34,7 +34,7 @@ func TestDecodeAntigravityGeneration(t *testing.T) {
 	}
 	with := func(extra ...byte) []byte { return fixture.ProtoBytes(1, slices.Concat(body, extra)) }
 	overflow := fixture.Generation(42, "", 1<<62-1, 1<<62-1, 2)
-	want := antigravityGeneration{"claude-opus-4-6-thinking", 11, 7, 3}
+	want := antigravityGeneration{"claude-opus-4-6-thinking", 11, 7, 3, false}
 	for _, tt := range []struct {
 		name string
 		data []byte
@@ -44,7 +44,7 @@ func TestDecodeAntigravityGeneration(t *testing.T) {
 		{"full", full, want, true},
 		{"unknown wire fields", with(unknown...), want, true},
 		{"omitted counts are zero", fixture.ProtoBytes(1, slices.Concat(step, fixture.ProtoBytes(4, nil))), antigravityGeneration{}, true},
-		{"max total", fixture.Generation(42, "", math.MaxInt64-2, 1, 1), antigravityGeneration{"", math.MaxInt64 - 2, 1, 1}, true},
+		{"max total", fixture.Generation(42, "", math.MaxInt64-2, 1, 1), antigravityGeneration{"", math.MaxInt64 - 2, 1, 1, false}, true},
 		{"no usage", fixture.ProtoBytes(1, step), antigravityGeneration{}, false},
 		{"no step", fixture.ProtoBytes(1, usage), antigravityGeneration{}, false},
 		{"negative step", with(generationPair("last_step_index", "-1")...), antigravityGeneration{}, false},
@@ -120,8 +120,8 @@ func TestAntigravityGenerationDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, retry := antigravityGenerations(t.Context(), paths, root, id)
-	if len(got) != 1 || got[3] != (antigravityGeneration{"claude-gateway", 11, 7, 3}) || retry {
-		t.Fatalf("generations = %v retry=%t, want only undisputed step 3", got, retry)
+	if len(got) != 2 || !got[2].disputed || got[3] != (antigravityGeneration{"claude-gateway", 11, 7, 3, false}) || retry {
+		t.Fatalf("generations = %v retry=%t, want disputed step 2 and usable step 3", got, retry)
 	}
 	after, err := os.ReadFile(file)
 	if err != nil || !bytes.Equal(before, after) {
@@ -198,7 +198,7 @@ func TestAntigravityGenerationCommittedWAL(t *testing.T) {
 		before[suffix] = data
 	}
 	got, retry := antigravityGenerations(t.Context(), paths, root, "wal")
-	if len(got) != 1 || got[1] != (antigravityGeneration{"gemini-gateway", 11, 7, 3}) || retry {
+	if len(got) != 1 || got[1] != (antigravityGeneration{"gemini-gateway", 11, 7, 3, false}) || retry {
 		t.Fatalf("committed WAL generations = %v retry=%t", got, retry)
 	}
 	for suffix, want := range before {
@@ -408,15 +408,10 @@ func TestAntigravityGenerationVerifiesAllCountedOccurrences(t *testing.T) {
 }
 
 func TestAntigravityGenerationVerificationFailsClosed(t *testing.T) {
-	for _, mode := range []string{"unreadable", "oversized", "changed during lookup", "cancelled", "changing during verification", "unreadable full recovery log", "oversized full recovery log"} {
+	for _, mode := range []string{"unreadable", "oversized", "changed during lookup", "changing during verification", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
-			paths, root, home := generationPaths(t)
-			logData := generationPlanner(1, "")
-			recoveryLog := mode == "unreadable full recovery log" || mode == "oversized full recovery log"
-			if recoveryLog {
-				logData += "torn}\n" + generationPlanner(3, generationCounted)
-			}
-			log := generationLog(t, root, logData)
+			_, root, home := generationPaths(t)
+			log := generationLog(t, root, generationPlanner(1, ""))
 			if mode == "oversized" {
 				if err := os.Truncate(log, antigravityFullLogLimit+1); err != nil {
 					t.Fatal(err)
@@ -434,33 +429,18 @@ func TestAntigravityGenerationVerificationFailsClosed(t *testing.T) {
 				}
 			case "changed during lookup":
 				fixture.Append(t, log, generationPlanner(2, generationCounted))
-			case "cancelled":
-				c.loaded = true
-				c.generations = map[int64]antigravityGeneration{1: {generationName, 11, 7, 3}}
-				cancel()
 			case "changing during verification":
-				if verifyAntigravityCountLog(ctx, paths, source.Native.observation, func(antigravityCountRecord, bool) bool {
+				_, err := c.readEvidence(source.Native.observation, false, nil, func(AntigravityRecord) {
 					fixture.Append(t, log, generationPlanner(2, generationCounted))
-					return true
-				}) {
-					t.Fatal("verified a log changed during verification")
+				})
+				if !errors.Is(err, ErrSourceChanged) {
+					t.Fatalf("changing evidence scan returned %v, want source change", err)
 				}
 				return
-			case "unreadable full recovery log", "oversized full recovery log":
-				full := platform.AntigravityLogPath(root, generationLogID, platform.AntigravityFullLog)
-				if mode == "unreadable full recovery log" {
-					other := filepath.Join(t.TempDir(), "recovery.jsonl")
-					generationWrite(t, other, []byte(generationPlanner(2, generationCounted)))
-					if err := os.Symlink(other, full); err != nil {
-						t.Fatal(err)
-					}
-				} else {
-					fixture.Log(t, root, generationLogID, platform.AntigravityFullLog, generationPlanner(2, generationCounted))
-					if err := os.Truncate(full, antigravityFullLogLimit+1); err != nil {
-						t.Fatal(err)
-					}
-				}
-				c.recovery = &antigravityRecovery{paths: paths, path: full}
+			case "cancelled":
+				c.loaded = true
+				c.generations = map[int64]antigravityGeneration{1: {generationName, 11, 7, 3, false}}
+				cancel()
 			}
 			r := c.complete(antigravityRecord([]byte(generationPlanner(1, "")), 0))
 			requireGenerationRecord(t, r, "")
@@ -473,7 +453,7 @@ func TestAntigravityGenerationVerificationFailsClosed(t *testing.T) {
 
 func TestAntigravityGenerationModelLookupIsLazy(t *testing.T) {
 	_, root, home := generationPaths(t)
-	log := generationLog(t, root, generationPlanner(1, generationCounted))
+	generationLog(t, root, generationPlanner(1, generationCounted))
 	source := generationSource(t, home)
 	db := fixture.Conversation(t, root, generationLogID, fixture.Generation(1, generationName, 11, 7, 3))
 	// A blocked database would set a retry flag if a fully known response read it.
@@ -491,12 +471,11 @@ func TestAntigravityGenerationModelLookupIsLazy(t *testing.T) {
 	if err := os.Remove(db + "-journal"); err != nil {
 		t.Fatal(err)
 	}
-	// A model-only lookup needs no count evidence from the rest of the file.
-	fixture.Append(t, log, generationPlanner(2, generationCounted))
+	// A model-only lookup also establishes whole-log model agreement.
 	r.Model = ""
 	requireGenerationRecord(t, c.complete(r), generationName, 11, 7, 3, 18)
-	if !c.loaded || c.checked {
-		t.Fatalf("model-only lookup used the whole-log count check: loaded=%t checked=%t", c.loaded, c.checked)
+	if !c.loaded || !c.checked {
+		t.Fatalf("model-only lookup skipped the whole-log evidence check: loaded=%t checked=%t", c.loaded, c.checked)
 	}
 }
 
@@ -509,7 +488,7 @@ func TestAntigravityGenerationReplicaModelConflict(t *testing.T) {
 		{"counted conflict", generationCounted, `,"model":"gemini-other"` + generationCounted, "", true, []int64{11, 7, 3, 18}},
 		{"uncounted conflict", "", `,"model":"gemini-other"` + generationCounted, "", true, nil},
 		{"agreeing replica", "", `,"model":"claude-gateway"` + generationCounted, generationName, false, []int64{11, 7, 3, 18}},
-		{"count conflict after completion", "", `,"input_tokens":12,"cache_read_tokens":7,"output_tokens":3`, generationName, true, []int64{11, 7, 3, 18}},
+		{"count conflict after completion", "", `,"input_tokens":12,"cache_read_tokens":7,"output_tokens":3`, "", true, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			paths, cli, home := generationPaths(t)
@@ -532,5 +511,216 @@ func TestAntigravityGenerationReplicaModelConflict(t *testing.T) {
 					len(records), resumed.Append, resumed.Conflict, tt.wantConflict)
 			}
 		})
+	}
+}
+
+func TestAntigravityRound10ExplicitModelAcrossOccurrences(t *testing.T) {
+	const explicitModel = "gemini-transcript"
+	unnamed := generationPlanner(1, generationCounted)
+	explicit := generationPlanner(1, `,"model":"gemini-transcript"`+generationCounted)
+	for _, tc := range []struct {
+		name, first, second, firstModel, secondModel string
+	}{
+		{"unnamed first", unnamed, explicit, "", explicitModel},
+		{"explicit first", explicit, unnamed, explicitModel, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, root, home := generationPaths(t)
+			log := generationLog(t, root, tc.first)
+			before := generationSource(t, home)
+			_, prior := generationRead(t, before, AntigravityCheckpoint{})
+			fixture.Append(t, log, tc.second)
+			fixture.Conversation(t, root, generationLogID, fixture.Generation(1, generationName, 11, 7, 3))
+			src := generationSource(t, home)
+			records, _ := generationRead(t, src, AntigravityCheckpoint{})
+			if len(records) != 2 {
+				t.Fatalf("full read delivered %d records, want two", len(records))
+			}
+			requireGenerationRecord(t, records[0], tc.firstModel, 11, 7, 3, 18)
+			requireGenerationRecord(t, records[1], tc.secondModel, 11, 7, 3, 18)
+			records, capture := generationRead(t, src, AntigravityCheckpoint{
+				Identity: before.Identity, Cursor: prior.Cursor, Prefix: prior.Prefix,
+				CommittedCursor: prior.Cursor, CommittedPrefix: prior.Prefix,
+			})
+			if !capture.Append || len(records) != 1 {
+				t.Fatalf("resumed read delivered %d records with append=%t", len(records), capture.Append)
+			}
+			requireGenerationRecord(t, records[0], tc.secondModel, 11, 7, 3, 18)
+		})
+	}
+	t.Run("conflicting occurrence in recovery sibling", func(t *testing.T) {
+		_, root, home := generationPaths(t)
+		generationLog(t, root, unnamed+"torn}\n"+generationPlanner(3, generationCounted))
+		fixture.Log(t, root, generationLogID, platform.AntigravityFullLog, generationPlanner(2, generationCounted)+explicit)
+		fixture.Conversation(t, root, generationLogID, fixture.Generation(1, generationName, 11, 7, 3))
+		records, capture := generationRead(t, generationSource(t, home), AntigravityCheckpoint{})
+		if len(records) != 3 || capture.Recovered != 1 {
+			t.Fatalf("expected a recovered step: %+v (%d records)", capture, len(records))
+		}
+		requireGenerationRecord(t, records[0], "", 11, 7, 3, 18)
+	})
+}
+
+func TestAntigravityRound10DisputedOrUnusableCountedEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, counted string
+		generations   [][]byte
+		wantModel     string
+	}{
+		{"absent generation", generationCounted, nil, generationName},
+		{"disputed generation", generationCounted, [][]byte{
+			fixture.Generation(1, generationName, 99, 7, 3),
+			fixture.Generation(1, generationName, 98, 7, 3),
+		}, ""},
+		{"overflowed input", `,"input_tokens":9223372036854775807,"cache_read_tokens":1,"output_tokens":0`, nil, ""},
+		{"overflowed total", `,"input_tokens":9223372036854775807,"cache_read_tokens":0,"output_tokens":1`, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, root, home := generationPaths(t)
+			generationLog(t, root, generationPlanner(1, tc.counted)+generationPlanner(2, ""))
+			fixture.Conversation(t, root, generationLogID, append(tc.generations, fixture.Generation(2, generationName, 11, 7, 3))...)
+			records, _ := generationRead(t, generationSource(t, home), AntigravityCheckpoint{})
+			if len(records) != 2 {
+				t.Fatalf("got %d records, want two", len(records))
+			}
+			if tc.wantModel == "" {
+				requireGenerationRecord(t, records[1], "")
+			} else {
+				requireGenerationRecord(t, records[1], tc.wantModel, 11, 7, 3, 18)
+			}
+		})
+	}
+}
+
+func TestAntigravityRound10CountFieldPresence(t *testing.T) {
+	for _, fields := range []string{
+		`,"input_tokens":9223372036854775807,"cache_read_tokens":1`,
+		`,"input_tokens":9223372036854775808`,
+		`,"cache_read_tokens":null`,
+		`,"output_tokens":"3"`,
+	} {
+		t.Run(fields, func(t *testing.T) {
+			_, root, home := generationPaths(t)
+			generationLog(t, root, generationPlanner(1, fields)+generationPlanner(2, ""))
+			fixture.Conversation(t, root, generationLogID, fixture.Generation(1, generationName, 11, 7, 3),
+				fixture.Generation(2, generationName, 11, 7, 3))
+			records, _ := generationRead(t, generationSource(t, home), AntigravityCheckpoint{})
+			if len(records) != 2 {
+				t.Fatalf("got %d records, want two", len(records))
+			}
+			requireGenerationRecord(t, records[0], "")
+			requireGenerationRecord(t, records[1], "")
+		})
+	}
+}
+
+func TestAntigravityRound10ReplicaUsesLaterPrimaryOccurrence(t *testing.T) {
+	paths, root, home := generationPaths(t)
+	log := generationLog(t, root, generationPlanner(1, `,"input_tokens":11`))
+	generationLog(t, paths.Roots()[1], generationPlanner(1, `,"model":"gemini-other"`+generationCounted))
+	src := generationSource(t, home)
+	_, prior := generationRead(t, src, AntigravityCheckpoint{})
+	fixture.Append(t, log, generationPlanner(1, `,"model":"claude-gateway"`+generationCounted))
+	records, capture := generationRead(t, generationSource(t, home), AntigravityCheckpoint{
+		Identity: src.Identity, Cursor: prior.Cursor, Prefix: prior.Prefix,
+	})
+	if !capture.Append || !capture.Conflict || len(records) != 1 {
+		t.Fatalf("later primary occurrence should report the replica conflict: %+v (%d records)", capture, len(records))
+	}
+	requireGenerationRecord(t, records[0], generationName, 11, 7, 3, 18)
+}
+
+func TestAntigravityRound10UnusedRecoverySiblingDoesNotVeto(t *testing.T) {
+	_, root, home := generationPaths(t)
+	generationLog(t, root, generationPlanner(1, generationCounted)+"torn}\n"+generationPlanner(3, ""))
+	fixture.Log(t, root, generationLogID, platform.AntigravityFullLog,
+		generationPlanner(1, `,"input_tokens":12,"cache_read_tokens":7,"output_tokens":3"`))
+	fixture.Conversation(t, root, generationLogID, fixture.Generation(1, generationName, 11, 7, 3),
+		fixture.Generation(3, generationName, 11, 7, 3))
+	records, capture := generationRead(t, generationSource(t, home), AntigravityCheckpoint{})
+	if capture.Torn != 1 || capture.Recovered != 0 || len(records) != 2 {
+		t.Fatalf("expected a torn step without recovery: %+v (%d records)", capture, len(records))
+	}
+	requireGenerationRecord(t, records[1], generationName, 11, 7, 3, 18)
+}
+
+func TestAntigravityRound10SQLiteMetadataCannotBeShadowed(t *testing.T) {
+	paths, root, _ := generationPaths(t)
+	const table = "CREATE TABLE gen_metadata (data BLOB)"
+	const view = "CREATE TABLE other (data BLOB); CREATE VIEW gen_metadata AS SELECT data FROM other"
+	const forgedList = "CREATE VIEW pragma_table_list AS SELECT 'main' AS schema, 'gen_metadata' AS name, 'table' AS type"
+	for i, tc := range []struct {
+		name, schema, destination string
+		want                      int
+	}{
+		{"ordinary table", table + "; CREATE TABLE pragma_table_list (irrelevant); CREATE TABLE pragma_table_xinfo (irrelevant)", "gen_metadata", 1},
+		{"view with forged kind", view + "; " + forgedList, "other", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := fmt.Sprintf("schema-%d", i)
+			path := platform.AntigravityConversationDB(root, id, "")
+			fixture.Conversation(t, root, id)
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec("DROP TABLE gen_metadata; " + tc.schema); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("INSERT INTO "+tc.destination+" VALUES (?)", fixture.Generation(1, generationName, 11, 7, 3)); err != nil {
+				t.Fatal(err)
+			}
+			got, retry := antigravityGenerations(t.Context(), paths, root, id)
+			if len(got) != tc.want || retry {
+				t.Fatalf("got %v retry=%t, want %d generations", got, retry, tc.want)
+			}
+		})
+	}
+}
+
+func TestAntigravityRound10ConflictingRepeatedProtobuf(t *testing.T) {
+	step := generationPair("last_step_index", "4")
+	model := generationPair("model_enum", "MODEL_PLACEHOLDER_M26")
+	usage := fixture.ProtoBytes(4, fixture.ProtoUint(2, 11))
+	body := slices.Concat(step, model, usage)
+	wrap := func(data []byte) []byte { return fixture.ProtoBytes(1, data) }
+	for _, tc := range []struct {
+		name string
+		data []byte
+		ok   bool
+	}{
+		{"equal duplicate body", slices.Concat(wrap(body), wrap(body)), true},
+		{"equal duplicate fields", wrap(slices.Concat(body, step, model, usage)), true},
+		{"different body", slices.Concat(wrap(body), wrap(slices.Concat(generationPair("last_step_index", "5"), model, usage))), false},
+		{"different usage", wrap(slices.Concat(body, fixture.ProtoBytes(4, fixture.ProtoUint(2, 12)))), false},
+		{"different last step", wrap(slices.Concat(body, generationPair("last_step_index", "5"))), false},
+		{"different enum", wrap(slices.Concat(body, generationPair("model_enum", "MODEL_PLACEHOLDER_M35"))), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step, g, ok := decodeAntigravityGeneration(tc.data)
+			if ok != tc.ok || ok && (step != 5 || g.model != "claude-opus-4-6-thinking" || g.input != 11) {
+				t.Fatalf("decoded step %d generation %+v with ok=%t, want ok=%t", step, g, ok, tc.ok)
+			}
+		})
+	}
+}
+
+func TestAntigravityRound10ReplicaSummaryHasBoundedStorage(t *testing.T) {
+	record := antigravityRecord([]byte(generationPlanner(1, `,"model":"claude-gateway"`)), 0)
+	other := record
+	other.Model = "gemini-other"
+	allocations := testing.AllocsPerRun(10, func() {
+		steps := make(map[int64]antigravityStepEvidence)
+		for range 128 {
+			addAntigravityEvidence(steps, record)
+		}
+		addAntigravityEvidence(steps, other)
+		if len(steps) != 1 || !steps[1].fields[1].disputed {
+			t.Fatalf("repeated replica observations did not yield one disputed step: %+v", steps)
+		}
+	})
+	if allocations > 2 {
+		t.Fatalf("129 observations of one step allocated %.1f times, want at most two", allocations)
 	}
 }

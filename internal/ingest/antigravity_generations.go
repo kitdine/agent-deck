@@ -1,11 +1,8 @@
 package ingest
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -36,6 +33,7 @@ const (
 type antigravityGeneration struct {
 	model                    string
 	input, cacheRead, output int64
+	disputed                 bool
 }
 
 // The client names a model by an internal enum, a gateway name and a display
@@ -170,13 +168,27 @@ func protoVarint(data []byte) (uint64, int) {
 	return 0, 0
 }
 
+type antigravityProtoString struct {
+	value   string
+	present bool
+}
+
+func (field *antigravityProtoString) add(data []byte) bool {
+	value := string(data)
+	if field.present && field.value != value {
+		return false
+	}
+	*field = antigravityProtoString{value, true}
+	return true
+}
+
 // decodeAntigravityGeneration reads the step, the token counts and the model
 // of one generation record. It reports false for a record that states no
 // step or no usage, or that is not the expected message.
 func decodeAntigravityGeneration(data []byte) (step int64, g antigravityGeneration, ok bool) {
 	type generationBody struct {
-		enum, gateway, display, lastStep string
-		hasStep, hasUsage                bool
+		enum, gateway, display, lastStep antigravityProtoString
+		hasUsage                         bool
 		counts                           [6]uint64
 	}
 	parseBody := func(body *generationBody, field, wire int, bytes []byte) bool {
@@ -191,27 +203,29 @@ func decodeAntigravityGeneration(data []byte) (step int64, g antigravityGenerati
 		switch field {
 		case 4:
 			var parsed [6]uint64
+			var seen [6]bool
 			if !protoFields(bytes, func(field, wire int, number uint64, _ []byte) bool {
 				switch field {
 				case 2, 3, 5:
-					if wire != 0 {
+					if wire != 0 || seen[field] && parsed[field] != number {
 						return false
 					}
-					parsed[field] = number
+					parsed[field], seen[field] = number, true
 				}
 				return true
 			}) {
 				return false
 			}
-			if !body.hasUsage {
-				body.counts, body.hasUsage = parsed, true
+			if body.hasUsage && body.counts != parsed {
+				return false
 			}
+			body.counts, body.hasUsage = parsed, true
 		case 19:
-			body.gateway = string(bytes)
+			return body.gateway.add(bytes)
 		case 21:
-			body.display = string(bytes)
+			return body.display.add(bytes)
 		case 20:
-			var key, value string
+			var key, value antigravityProtoString
 			if !protoFields(bytes, func(field, wire int, _ uint64, bytes []byte) bool {
 				switch field {
 				case 1, 2:
@@ -219,20 +233,19 @@ func decodeAntigravityGeneration(data []byte) (step int64, g antigravityGenerati
 						return false
 					}
 					if field == 1 {
-						key = string(bytes)
-					} else {
-						value = string(bytes)
+						return key.add(bytes)
 					}
+					return value.add(bytes)
 				}
 				return true
 			}) {
 				return false
 			}
-			switch key {
+			switch key.value {
 			case "model_enum":
-				body.enum = value
+				return body.enum.add([]byte(value.value))
 			case "last_step_index":
-				body.lastStep, body.hasStep = value, true
+				return body.lastStep.add([]byte(value.value))
 			}
 		}
 		return true
@@ -251,16 +264,16 @@ func decodeAntigravityGeneration(data []byte) (step int64, g antigravityGenerati
 		}) {
 			return false
 		}
-		// Validate repeated bodies while keeping the first body's facts.
-		if body == nil {
-			body = parsed
+		if body != nil && *body != *parsed {
+			return false
 		}
+		body = parsed
 		return true
 	})
-	if !valid || body == nil || !body.hasUsage || !body.hasStep {
+	if !valid || body == nil || !body.hasUsage || !body.lastStep.present {
 		return 0, g, false
 	}
-	last, err := strconv.ParseInt(body.lastStep, 10, 64)
+	last, err := strconv.ParseInt(body.lastStep.value, 10, 64)
 	if err != nil || last < 0 || last >= 1<<62 {
 		return 0, g, false
 	}
@@ -269,7 +282,7 @@ func decodeAntigravityGeneration(data []byte) (step int64, g antigravityGenerati
 		return 0, g, false
 	}
 	g = antigravityGeneration{
-		model: antigravityGenerationModel(body.enum, body.gateway, body.display),
+		model: antigravityGenerationModel(body.enum.value, body.gateway.value, body.display.value),
 		input: int64(input), cacheRead: int64(cache), output: int64(output),
 	}
 	return last + 1, g, true
@@ -313,13 +326,15 @@ func antigravityGenerations(ctx context.Context, paths platform.AntigravityPaths
 		return nil, transientAntigravitySQLite(ctx, err)
 	}
 	defer db.Close()
-	var kind string
-	var hasData bool
-	err = db.QueryRowContext(ctx, `SELECT type, EXISTS (
-SELECT 1 FROM pragma_table_xinfo('gen_metadata', 'main')
-WHERE name='data' AND upper(type)='BLOB' AND hidden=0
-) FROM pragma_table_list WHERE schema='main' AND name='gen_metadata'`).Scan(&kind, &hasData)
-	if err != nil || kind != "table" || !hasData {
+	var ordinary bool
+	err = db.QueryRowContext(ctx, `SELECT EXISTS (
+SELECT 1 FROM main.sqlite_schema WHERE name='gen_metadata' AND type='table'
+AND upper(ltrim(sql)) NOT LIKE 'CREATE VIRTUAL%')`).Scan(&ordinary)
+	if err != nil || !ordinary {
+		return nil, transientAntigravitySQLite(ctx, err)
+	}
+	hasData, err := antigravityGenerationDataColumn(ctx, db)
+	if err != nil || !hasData {
 		return nil, transientAntigravitySQLite(ctx, err)
 	}
 	rows, err := db.QueryContext(ctx, `SELECT data FROM main.gen_metadata
@@ -329,7 +344,6 @@ WHERE typeof(data)='blob' AND length(data) BETWEEN 1 AND `+strconv.Itoa(antigrav
 	}
 	defer rows.Close()
 	generations := map[int64]antigravityGeneration{}
-	disputed := map[int64]bool{}
 	for rows.Next() {
 		var data []byte
 		if err := rows.Scan(&data); err != nil {
@@ -340,17 +354,35 @@ WHERE typeof(data)='blob' AND length(data) BETWEEN 1 AND `+strconv.Itoa(antigrav
 			continue
 		}
 		if prior, seen := generations[step]; seen && prior != generation {
-			disputed[step] = true
+			generation = antigravityGeneration{disputed: true}
 		}
 		generations[step] = generation
 	}
 	if err := rows.Err(); err != nil || ctx.Err() != nil {
 		return nil, transientAntigravitySQLite(ctx, err)
 	}
-	for step := range disputed {
-		delete(generations, step)
-	}
 	return generations, false
+}
+
+// The PRAGMA statement cannot be shadowed by a native schema object.
+func antigravityGenerationDataColumn(ctx context.Context, db *sql.DB) (bool, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA main.table_xinfo('gen_metadata')`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, primaryKey, hidden int
+		var name, kind string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &primaryKey, &hidden); err != nil {
+			return false, err
+		}
+		if name == "data" && strings.EqualFold(kind, "BLOB") && hidden == 0 {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func transientAntigravitySQLite(ctx context.Context, err error) bool {
@@ -449,61 +481,61 @@ func copyAntigravityConversation(paths platform.AntigravityPaths, path, target s
 	return err
 }
 
-// antigravityCompletion shares the database snapshot and verification result
-// between duplicate comparison and delivery for one read.
+// antigravityCompletion shares one evidence pass and one database lookup per read.
 type antigravityCompletion struct {
 	ctx                       context.Context
 	source                    *AntigravitySource
 	recovery                  *antigravityRecovery
 	loaded, checked, verified bool
 	retry, conflict           bool
+	failureKey                string
 	generations               map[int64]antigravityGeneration
-	replicas                  map[int64][]antigravityStepEvidence
+	primary, replicas         map[int64]antigravityStepEvidence
+}
+
+func (c *antigravityCompletion) load() {
+	if !c.loaded {
+		c.loaded = true
+		snapshot := c.source.generationSnapshotKey()
+		c.generations, c.retry = c.source.loadGenerations(c.ctx)
+		if c.retry {
+			c.failureKey = snapshot
+		}
+	}
+}
+
+func (r AntigravityRecord) needsGeneration() bool {
+	return r.Kind == "PLANNER_RESPONSE" && (!r.hasCounts ||
+		r.counted() && AntigravityModelName(r.Model) == "")
+}
+
+func (r AntigravityRecord) counted() bool {
+	return r.LogicalInput != nil && r.Output != nil && *r.LogicalInput <= math.MaxInt64-*r.Output
 }
 
 func (c *antigravityCompletion) complete(r AntigravityRecord) AntigravityRecord {
-	if r.Kind != "PLANNER_RESPONSE" || r.Step == nil {
-		return r
-	}
-	name := AntigravityModelName(r.Model)
-	if name != "" {
+	needsGeneration := r.needsGeneration()
+	if name := AntigravityModelName(r.Model); name != "" {
 		r.Model = name
 	}
-	counted := r.Input != nil && r.CacheRead != nil && r.Output != nil
-	uncounted := r.Input == nil && r.CacheRead == nil && r.Output == nil
-	if !uncounted && (!counted || name != "") {
+	if !needsGeneration {
 		return r
 	}
-	if !c.loaded {
-		c.loaded = true
-		c.generations, c.retry = c.source.loadGenerations(c.ctx)
-	}
+	c.load()
 	g, found := c.generations[*r.Step]
-	if !found || name != "" && g.model != "" && name != g.model {
+	if !found || g.disputed || r.hasCounts && (g.model == "" || !g.matches(r.Input, r.CacheRead, r.Output)) {
 		return r
 	}
-	if counted && (g.model == "" || !g.matches(r.Input, r.CacheRead, r.Output)) {
+	if !c.checked {
+		_ = c.checkEvidence()
+	}
+	if c.primary == nil || c.primary[*r.Step].withheld || !r.hasCounts && !c.verified {
 		return r
 	}
-	if uncounted {
-		if !c.checked {
-			c.checked = true
-			c.verified = c.verifyCounts()
-		}
-		if !c.verified {
-			return r
-		}
-	}
-	if name == "" && g.model != "" {
-		for _, replica := range c.replicas[*r.Step] {
-			if replica.model != "" && replica.model != g.model {
-				c.conflict = true
-				return r
-			}
-		}
+	if AntigravityModelName(r.Model) == "" && g.model != "" {
 		r.Model = g.model
 	}
-	if uncounted {
+	if !r.hasCounts {
 		logicalInput := g.input + g.cacheRead
 		r.Input, r.CacheRead, r.Output, r.LogicalInput = &g.input, &g.cacheRead, &g.output, &logicalInput
 	}
@@ -514,155 +546,108 @@ func (g antigravityGeneration) matches(input, cache, output *int64) bool {
 	return *input == g.input && *cache == g.cacheRead && *output == g.output
 }
 
-func (a *AntigravitySource) loadGenerations(ctx context.Context) (map[int64]antigravityGeneration, bool) {
+func (g antigravityGeneration) evidence() antigravityStepEvidence {
+	return antigravityStepEvidence{fields: [5]antigravityFieldEvidence{
+		{}, {value: g.model}, {value: strconv.FormatInt(g.input, 10)},
+		{value: strconv.FormatInt(g.cacheRead, 10)}, {value: strconv.FormatInt(g.output, 10)},
+	}}
+}
+
+func (a *AntigravitySource) conversationDB() (root, id string, ok bool) {
 	logs := filepath.Dir(a.observation.Path)
-	root := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(logs))))
-	id := filepath.Base(filepath.Dir(filepath.Dir(logs)))
-	if platform.AntigravityLogPath(root, id, filepath.Base(a.observation.Path)) != a.observation.Path {
+	root = filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(logs))))
+	id = filepath.Base(filepath.Dir(filepath.Dir(logs)))
+	return root, id, platform.AntigravityConversationID(id) &&
+		platform.AntigravityLogPath(root, id, filepath.Base(a.observation.Path)) == a.observation.Path
+}
+
+func (a *AntigravitySource) loadGenerations(ctx context.Context) (map[int64]antigravityGeneration, bool) {
+	root, id, ok := a.conversationDB()
+	if !ok {
 		return nil, false
 	}
 	return antigravityGenerations(ctx, a.paths, root, id)
 }
 
-// verifyCounts checks every counted occurrence with a generation, including
-// the prefix before a resumed cursor. A missing generation is a coverage gap.
-func (c *antigravityCompletion) verifyCounts() bool {
-	agrees := func(r antigravityCountRecord) bool {
-		if r.kind != "PLANNER_RESPONSE" || r.step == nil || r.input == nil || r.cache == nil || r.output == nil ||
-			*r.input > math.MaxInt64-*r.cache {
-			return true
-		}
-		g, found := c.generations[*r.step]
-		return !found || g.matches(r.input, r.cache, r.output)
+// This fingerprint only schedules a retry. The no-follow snapshot reader
+// independently verifies admission and compares the identities it actually opens.
+func (a *AntigravitySource) generationSnapshotKey() string {
+	root, id, ok := a.conversationDB()
+	if !ok {
+		return ""
 	}
-	var usedFull bool
-	var torn int64
-	last := int64(-1)
-	verified := verifyAntigravityCountLog(c.ctx, c.source.paths, c.source.observation, func(r antigravityCountRecord, malformed bool) bool {
-		if malformed {
-			torn++
-		}
-		if r.step != nil {
-			if !usedFull && c.recovery != nil && torn > 0 && *r.step-last-1 == torn {
-				usedFull = true
-				full, err := c.recovery.observe()
-				if err != nil || full.Path != "" && !verifyAntigravityCountLog(c.ctx, c.source.paths, full, func(r antigravityCountRecord, _ bool) bool {
-					return agrees(r)
-				}) {
-					return false
-				}
-			}
-			last, torn = *r.step, 0
-		}
-		return agrees(r)
-	})
-	if verified && usedFull {
-		verified = c.recovery.validate() == nil
-		c.recovery.verified = verified
-	}
-	return verified
-}
-
-func verifyAntigravityCountLog(ctx context.Context, paths platform.AntigravityPaths, source Source, compare func(antigravityCountRecord, bool) bool) bool {
-	if source.Size > antigravityFullLogLimit || ctx.Err() != nil {
-		return false
-	}
-	f, err := paths.Open(source.Path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	before, err := f.Stat()
-	if err != nil || !SameGeneration(source, before) {
-		return false
-	}
-	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, source.Size), 64<<10)
-	for {
-		if ctx.Err() != nil {
-			return false
-		}
-		line, err := readAntigravityLine(reader)
-		if len(line) > 0 && line[len(line)-1] == '\n' {
-			r, valid := readAntigravityCountRecord(line)
-			if !compare(r, !valid) {
-				return false
-			}
-		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
+	file := platform.AntigravityConversationDB(root, id, "")
+	var files [len(antigravityConversationSuffixes)]Source
+	for i, suffix := range antigravityConversationSuffixes {
+		path := file + suffix
+		info, err := os.Lstat(path)
 		if err != nil {
-			return false
-		}
-	}
-	after, err := observeAntigravity(paths, source.Path)
-	return err == nil && after == source && ctx.Err() == nil
-}
-
-type antigravityCountRecord struct {
-	kind                       string
-	step, input, cache, output *int64
-}
-
-type discardAntigravityJSON struct{}
-
-func (discardAntigravityJSON) UnmarshalJSON([]byte) error { return nil }
-
-// Use exact field names, as in the native reader, and discard payloads while
-// traversing each line. The only retained values are the kind and counts.
-func readAntigravityCountRecord(line []byte) (r antigravityCountRecord, valid bool) {
-	trimmed := bytes.TrimSpace(line)
-	if len(trimmed) == 0 {
-		return r, true
-	}
-	if !json.Valid(line) {
-		return r, false
-	}
-	if trimmed[0] != '{' {
-		return r, true
-	}
-	decoder := json.NewDecoder(bytes.NewReader(line))
-	_, _ = decoder.Token()
-	for decoder.More() {
-		key, _ := decoder.Token()
-		var target **int64
-		switch key {
-		case "type":
-			var raw json.RawMessage
-			_ = decoder.Decode(&raw)
-			r.kind = ""
-			_ = json.Unmarshal(raw, &r.kind)
-			continue
-		case "step_index":
-			target = &r.step
-		case "input_tokens":
-			target = &r.input
-		case "cache_read_tokens":
-			target = &r.cache
-		case "output_tokens":
-			target = &r.output
-		default:
-			_ = decoder.Decode(&discardAntigravityJSON{})
+			files[i] = Source{Path: path, Identity: err.Error()}
 			continue
 		}
-		var raw json.RawMessage
-		_ = decoder.Decode(&raw)
-		*target = nil
-		if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil && n >= 0 {
-			*target = &n
-		}
+		files[i] = ObserveSource(Antigravity, path, 0, info)
 	}
-	if r.step == nil || r.kind != "PLANNER_RESPONSE" {
-		switch r.kind {
-		case "CHECKPOINT", "SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE":
-		default:
-			if r.step == nil || r.kind != "USER_INPUT" {
-				r.step = antigravityLineStep(line)
+	return FingerprintSources(files[:])
+}
+
+// checkEvidence uses the same recovery decision as delivery. Only a sibling
+// that supplies a recovered record can add evidence to the selected log.
+func (c *antigravityCompletion) checkEvidence() error {
+	c.checked = true
+	a := c.source
+	if a.observation.Size > antigravityFullLogLimit {
+		return nil
+	}
+	primary := make(map[int64]antigravityStepEvidence)
+	record := func(r AntigravityRecord) {
+		if r.Kind == "PLANNER_RESPONSE" {
+			if r.needsGeneration() {
+				c.load()
 			}
+			addAntigravityEvidence(primary, r)
 		}
-		// Step-only fallback can bound torn recovery, but cannot make a
-		// planner response with an invalid step eligible for count comparison.
-		r.kind = ""
 	}
-	return r, true
+	capture, err := c.readEvidence(a.observation, a.fallback, c.recovery, record)
+	if err != nil {
+		return err
+	}
+	if capture.Recovered > 0 {
+		if _, err := c.readEvidence(c.recovery.source, false, nil, record); err != nil {
+			return err
+		}
+	}
+	c.primary, c.verified = primary, true
+	for step, evidence := range primary {
+		replica, replicated := c.replicas[step]
+		g, found := c.generations[step]
+		model := evidence.fields[antigravityModelEvidence]
+		explicitConflict := model.disputed || model.differs(g.model)
+		replicaConflict := evidence.conflictsWith(replica)
+		if found && !g.disputed {
+			generation := g.evidence()
+			if evidence.counted && evidence.countsConflict(generation) {
+				c.verified = false
+			}
+			replicaConflict = replicaConflict || replicated && evidence.candidate && !explicitConflict && replica.conflictsWith(generation)
+		}
+		if evidence.invalidCounts || evidence.counted && g.disputed {
+			c.verified = false
+		}
+		c.conflict = c.conflict || replicaConflict
+		evidence.withheld = explicitConflict || replicaConflict
+		primary[step] = evidence
+	}
+	return nil
+}
+
+func (c *antigravityCompletion) readEvidence(source Source, fallback bool, recovery *antigravityRecovery, consume func(AntigravityRecord)) (AntigravityCapture, error) {
+	paths := c.source.paths
+	capture, err := readAntigravityLog(c.ctx, paths, source, AntigravityCheckpoint{}, fallback, nil, consume, recovery)
+	if err != nil {
+		return capture, err
+	}
+	if current, err := observeAntigravity(paths, source.Path); err != nil || current != source {
+		return capture, ErrSourceChanged
+	}
+	return capture, c.ctx.Err()
 }

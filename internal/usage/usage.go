@@ -905,7 +905,7 @@ func (s *Service) Inventory(ctx context.Context) (Inventory, error) {
 			if previous.parserVersion != replayParserVersion && entry.Stable && previous.identity == entry.Identity && previous.size == entry.Size && previous.modified == entry.ModifiedAt && previous.changedAt == entry.ChangedAt {
 				parserVersionRereads++
 			}
-		case entry.native != nil && previous.nativeCursorKey != entry.native.SessionCursorKey():
+		case entry.native != nil && previous.nativeCursorKey != entry.native.SessionCursorKey(previous.nativeCursorKey):
 			// The selected log or its owner changed, or this source still has
 			// a legacy native checkpoint without a continuation proof.
 			inventory.Mutated = append(inventory.Mutated, entry.Path)
@@ -2223,6 +2223,11 @@ func upsertTx(ctx context.Context, tx ingestionExecutor, e Event) (inserted, cha
 			_, err = tx.ExecContext(ctx, deleteRequestFactsSQL, e.Key)
 		}
 		if err != nil {
+			return false, false, err
+		}
+	}
+	if exists && e.Client == ingest.Antigravity && e.Model != existingModel && ingest.AntigravityModelName(e.Model) != "" {
+		if _, err = tx.ExecContext(ctx, nameAntigravityRequestToolsSQL, e.Model, e.SessionID, existingTurnIndex, existingPath, e.EventAt); err != nil {
 			return false, false, err
 		}
 	}

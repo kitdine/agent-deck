@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -706,5 +708,150 @@ func TestAntigravityUsageGenerationReplay(t *testing.T) {
 				t.Fatalf("completed replay left an unusable checkpoint: %v", err)
 			}
 		})
+	}
+}
+
+func TestAntigravityRound10ReplayPreservesPricingEvidence(t *testing.T) {
+	const id = "pricing-replay"
+	service, root := antigravityRound10Usage(t, id)
+	line := fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":%q}`+"\n", fixture.At)
+	fixture.Log(t, root, id, platform.AntigravityPrimaryLog, line)
+	scanAntigravityRound10Usage(t, service)
+	eventKey := ingest.AntigravityEventKey(id, "1")
+	if _, err := service.Store.DB.Exec(`UPDATE usage_request_facts SET facts_json =
+		json_set(facts_json, '$.pricing_evidence', json('{"channel":"api_key","requested_tier":"standard"}'))
+		WHERE event_key=?`, eventKey); err != nil {
+		t.Fatal(err)
+	}
+	const model = "claude-opus-4-6-thinking"
+	fixture.Conversation(t, root, id, fixture.Generation(1, model, 11, 7, 3))
+	fixture.Log(t, root, id, platform.AntigravityPrimaryLog, "\n"+line)
+	scanAntigravityRound10Usage(t, service)
+	var encoded, gotModel string
+	var gotInput int
+	err := service.Store.DB.QueryRow(`SELECT e.model, e.input_tokens, p.facts_json
+		FROM usage_events e JOIN usage_request_facts p USING(event_key) WHERE e.event_key=?`, eventKey).
+		Scan(&gotModel, &gotInput, &encoded)
+	if err != nil || gotModel != model || gotInput != 11 {
+		t.Fatalf("completion stored (%q, %d), err=%v", gotModel, gotInput, err)
+	}
+	var facts RequestFacts
+	if err := json.Unmarshal([]byte(encoded), &facts); err != nil {
+		t.Fatal(err)
+	}
+	event := storedEvent{Event: Event{EventAt: fixture.At, Facts: &facts}}
+	if antigravityPricingEvidence(event).Channel != "api_key" || facts.Pricing.RequestedTier != "standard" {
+		t.Fatalf("replay changed invocation pricing selectors: %+v", facts.Pricing)
+	}
+}
+
+func TestAntigravityRound10ReplicaCorrectionReplaysUsage(t *testing.T) {
+	const id = "replica-replays-usage"
+	service, root := antigravityRound10Usage(t, id)
+	app := fixture.Roots(t, service.Home)[1]
+	fixture.Row(t, fixture.Summary(t, app, false), id, "", "")
+	line := fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":%q,"input_tokens":11,"cache_read_tokens":7,"output_tokens":3}`+"\n", fixture.At)
+	fixture.Log(t, root, id, platform.AntigravityPrimaryLog, line)
+	fixture.Log(t, app, id, platform.AntigravityPrimaryLog, fixture.Planner(1, 11, ""))
+	const model = "claude-opus-4-6-thinking"
+	fixture.Conversation(t, root, id, fixture.Generation(1, model, 11, 7, 3))
+	if _, err := service.Scan(t.Context()); !ingest.NeedsRetry(err) {
+		t.Fatalf("replica conflict was not reported: %v", err)
+	}
+	requireAntigravityRound10UsageModel(t, service, id, "")
+	fixture.Log(t, app, id, platform.AntigravityPrimaryLog, line)
+	scanAntigravityRound10Usage(t, service)
+	requireAntigravityRound10UsageModel(t, service, id, model)
+}
+
+func TestAntigravityRound10PersistentSnapshotUsage(t *testing.T) {
+	const id = "snapshot-replays-usage"
+	service, root := antigravityRound10Usage(t, id)
+	line := fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":%q}`+"\n", fixture.At)
+	path := fixture.Log(t, root, id, platform.AntigravityPrimaryLog, line)
+	const model = "claude-opus-4-6-thinking"
+	journal := fixture.Conversation(t, root, id, fixture.Generation(1, model, 11, 7, 3)) + "-journal"
+	if err := os.WriteFile(journal, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	scanAntigravityRound10Usage(t, service)
+	requireAntigravityRound10UsageModel(t, service, id, "")
+	checkMutation := func(want bool) {
+		t.Helper()
+		inventory, err := service.Inventory(t.Context())
+		if err != nil || slices.Contains(inventory.Mutated, path) != want {
+			t.Fatalf("mutated paths = %v (want path present=%t), err=%v", inventory.Mutated, want, err)
+		}
+	}
+	checkMutation(false)
+	scanAntigravityRound10Usage(t, service)
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	checkMutation(true)
+	scanAntigravityRound10Usage(t, service)
+	requireAntigravityRound10UsageModel(t, service, id, model)
+	checkMutation(false)
+}
+
+func TestAntigravityRound10SparseReplayNamesStoredTools(t *testing.T) {
+	const id = "sparse-tool-replay"
+	service, root := antigravityRound10Usage(t, id)
+	line := func(step int, fields string) string {
+		return fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":%d,"created_at":%q%s}`+"\n", step, fixture.At, fields)
+	}
+	tool := `,"tool_calls":[{"name":"read_file","id":"same-tool","status":"completed"}]`
+	log := fixture.Log(t, root, id, platform.AntigravityPrimaryLog, line(1, tool)+line(2, tool))
+	scanAntigravityRound10Usage(t, service)
+	fixture.Append(t, log, line(1, `,"model":"gemini-explicit"`))
+	scanAntigravityRound10Usage(t, service)
+	requireAntigravityRound10UsageModel(t, service, id, "gemini-explicit")
+	rows, err := service.Store.DB.Query(`SELECT turn_index, model, status
+		FROM usage_tool_calls WHERE client='antigravity' AND session_id=? ORDER BY turn_index`, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for step, want := range []string{"gemini-explicit", ""} {
+		var turn int
+		var model, status string
+		if !rows.Next() {
+			t.Fatalf("missing stored tool for step %d: %v", step+1, rows.Err())
+		}
+		if err := rows.Scan(&turn, &model, &status); err != nil || turn != step+2 || model != want || status != "completed" {
+			t.Fatalf("tool = (%d, %q, %q), want (%d, %q, completed): %v", turn, model, status, step+2, want, err)
+		}
+	}
+	if rows.Next() || rows.Err() != nil {
+		t.Fatalf("unexpected additional tool rows: %v", rows.Err())
+	}
+}
+
+func antigravityRound10Usage(t *testing.T, id string) (*Service, string) {
+	t.Helper()
+	home := t.TempDir()
+	root := fixture.Roots(t, home)[0]
+	fixture.Row(t, fixture.Summary(t, root, false), id, "", "")
+	db, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return New(db, home), root
+}
+
+func scanAntigravityRound10Usage(t *testing.T, service *Service) {
+	t.Helper()
+	if _, err := service.Scan(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireAntigravityRound10UsageModel(t *testing.T, service *Service, id, want string) {
+	t.Helper()
+	var model string
+	key := ingest.AntigravityEventKey(id, "1")
+	if err := service.Store.DB.QueryRow("SELECT model FROM usage_events WHERE event_key=?", key).Scan(&model); err != nil || model != want {
+		t.Fatalf("request model = %q, want %q: %v", model, want, err)
 	}
 }
