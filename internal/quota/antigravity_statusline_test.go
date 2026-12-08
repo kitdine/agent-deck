@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -555,5 +556,42 @@ func TestAntigravityStatusLinePlanNameAllowsSingleSpaces(t *testing.T) {
 	leak, err := parseAntigravityStatusLineV1([]byte(`{"email":"subject@example.invalid","plan_tier":"Plan subject","quota":{}}`), at)
 	if err != nil || leak.plan != (planField{rejected: true}) {
 		t.Fatalf("plan repeating the address = %+v, err=%v", leak.plan, err)
+	}
+}
+
+// The pool label AgentDeck names itself is translated by the App and the
+// Widget. Renaming it here without their tables would silently show English.
+func TestAntigravityOwnWindowLabelIsKnownToTheDesktopTranslations(t *testing.T) {
+	label, _, ok := antigravityBucketName("3p-5h")
+	if !ok || label == "" {
+		t.Fatal("3p-5h has no label")
+	}
+	macos := filepath.Join("..", "..", "apps", "macos")
+	wire, err := os.ReadFile(filepath.Join(macos, "AgentDeckShared", "DesktopWire.swift"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wire), fmt.Sprintf("ownLabels: Set<String> = [%q]", label)) {
+		t.Errorf("QuotaWindowName.ownLabels does not list %q", label)
+	}
+	for _, catalog := range []string{"AgentDeckApp", "AgentDeckWidget"} {
+		raw, err := os.ReadFile(filepath.Join(macos, catalog, "Localizable.xcstrings"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var table struct {
+			Strings map[string]struct {
+				Localizations map[string]struct {
+					StringUnit struct{ Value string } `json:"stringUnit"`
+				} `json:"localizations"`
+			} `json:"strings"`
+		}
+		if err := json.Unmarshal(raw, &table); err != nil {
+			t.Fatal(err)
+		}
+		entry := table.Strings[label].Localizations
+		if entry["en"].StringUnit.Value != label || entry["zh-Hans"].StringUnit.Value == "" || entry["zh-Hans"].StringUnit.Value == label {
+			t.Errorf("%s: %q is not translated: %+v", catalog, label, entry)
+		}
 	}
 }

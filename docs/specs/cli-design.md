@@ -643,7 +643,8 @@ path and lets Homebrew remove the App and linked artifacts. Homebrew upgrades
 and reinstalls by running that same uninstall before installing and tells the
 script nothing about which it is, so the script finds the nearest `brew.rb`
 among its ancestor processes and, when that command is `upgrade`, `reinstall`
-or `install` (`brew install` upgrades a Cask that is already installed), leaves
+or `install` or its alias `instal` (`brew install` upgrades a Cask that is
+already installed), leaves
 the Widget registered, so that placed widgets are not removed while the App is replaced
 at the same path. When it cannot tell, it unregisters. An upgrade runs the
 uninstall definition saved with the installed version, so this takes effect
@@ -3118,7 +3119,8 @@ or 30 minutes. AgentDeck provider selections play no part.
   `attribution_confirmed` requires a fresh identified identity, at least one
   window, and same-account evidence on every window, including windows omitted
   for space. A usage response names no account. While the identity of the
-  current generation is `identified` with a comparable baseline, a usage
+  current generation is `identified` with a comparable baseline under the
+  installation's current key, a usage
   reading's windows, and those of a status-line frame without an e-mail,
   keep that account: a different account starts a new
   generation and clears them, so they would otherwise lose attribution and

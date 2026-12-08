@@ -96,6 +96,10 @@ printf 'no-matches\n' >"$pluginkit_mode"
 ps_stub="$temporary/ps"
 ps_command="$temporary/ps.command"
 ps_outer="$temporary/ps.outer"
+ps_parent="$temporary/ps.parent"
+ps_directory="$temporary/ps-directory"
+mkdir "$ps_directory"
+: >"$ps_directory/upgrade"
 cat >"$ps_stub" <<EOF
 #!/bin/sh
 # ps -o command=|ppid= -p <pid>
@@ -103,7 +107,9 @@ case "\$4" in
   800) if [ "\$2" = ppid= ]; then echo '    1'; else cat "$ps_outer"; fi ;;
   700) if [ "\$2" = ppid= ]; then echo '  800'; else cat "$ps_command"; fi ;;
   600) if [ "\$2" = ppid= ]; then echo '  700'; else echo '/bin/sh -c script agentdeck-widget-uninstall'; fi ;;
-  *) if [ "\$2" = ppid= ]; then echo '  600'; else echo '/bin/sh -c script'; fi ;;
+  *) if [ "\$4" != "\$(cat "$ps_parent")" ]; then
+       if [ "\$2" = ppid= ]; then echo '    1'; else echo '/x/Library/Homebrew/brew.rb upgrade'; fi
+     elif [ "\$2" = ppid= ]; then echo '  600'; else echo '/bin/bash test'; fi ;;
 esac
 EOF
 chmod 0755 "$ps_stub"
@@ -275,7 +281,14 @@ run_uninstall_script() {
   [[ $(grep -c '/bin/ps ' <<<"$script") == 2 ]] ||
     fail "the uninstall script must read one ancestor's command and parent per step"
   argv[2]=${script//\/bin\/ps/$ps_stub}
-  "${argv[@]}"
+  # The script's parent is this shell. The stand-in answers for that process
+  # only; asked about any other unknown one, the script's own included, it
+  # reports an upgrade, so a walk that starts anywhere else fails the cases
+  # that must unregister. The directory holds a file named like a command, so
+  # a command line with a pattern in it fails them too unless the script turns
+  # filename expansion off.
+  /bin/sh -c 'echo $PPID' >"$ps_parent"
+  (cd "$ps_directory" && "${argv[@]}")
 }
 
 # --- a stand-in for Homebrew's file handling ------------------------------
@@ -728,7 +741,7 @@ printf '0\n' >"$pluginkit_remove_status"
 uninstall_case registered registered 0 "$query"$'\n'"-r $extension"
 # An upgrade or a reinstall runs this same script. It must leave the extension
 # registered and ask PlugInKit nothing, whatever flags precede the command.
-for homebrew_command in 'upgrade' 'upgrade --cask agentdeck-app' 'reinstall --cask agentdeck-app' '--verbose upgrade' '-d -v reinstall agentdeck-app' 'install --cask agentdeck-app' 'install agentdeck-app'; do
+for homebrew_command in 'upgrade' 'upgrade --cask agentdeck-app' 'reinstall --cask agentdeck-app' '--verbose upgrade' '-d -v reinstall agentdeck-app' 'install --cask agentdeck-app' 'install agentdeck-app' 'instal agentdeck-app'; do
   printf '%s\n' "$homebrew_ruby $homebrew_command" >"$ps_command"
   uninstall_case "during: $homebrew_command" registered 0 ""
 done

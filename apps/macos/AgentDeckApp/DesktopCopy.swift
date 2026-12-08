@@ -681,6 +681,8 @@ enum DesktopCopy {
 	static let notificationQuotaThresholdBody = "%1$@ at %2$lld%% (alert threshold %3$lld%%)"
 	static let notificationQuotaResetBody = "%1$@ has reset — now at %2$lld%%"
 	static let notificationQuotaWindowFallback = "Quota window"
+	/// Shown for an unpriced identifier that has no model name.
+	static let unpricedModelNotRecorded = "Usage without a model name"
 	/// The Antigravity pool AgentDeck names; see `QuotaWindowName.ownLabels`.
 	static let quotaWindowLabelClaudeAndGPT = "Claude and GPT"
 	/// Not part of ux/settings-quota.md's own copy table: that document's two

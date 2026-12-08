@@ -162,6 +162,14 @@ func (s antigravityCaptureState) signedOut() bool {
 	return s.identity == IdentitySignedOut || s.Invalidation == InvalidatedSignedOut || s.failure == ReasonSignedOut
 }
 
+// carriesProvenAccount reports whether windows read without an account keep
+// the one this generation's identity proved. The identity must be identified
+// under the installation's current key, and the client must not be signed out.
+func (s antigravityCaptureState) carriesProvenAccount(localKeyID string, signedOut bool) bool {
+	return !signedOut && s.identity == IdentityIdentified && s.baseline.correlation != "" &&
+		localKeyID != "" && s.baseline.keyID == localKeyID
+}
+
 func readAntigravityCaptureState(ctx context.Context, conn quotaSQL) (antigravityCaptureState, error) {
 	contextState, _, err := readClientQuotaContext(ctx, conn, ClientAntigravity)
 	s := antigravityCaptureState{ClaudeContext: contextState}
@@ -303,7 +311,7 @@ func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 	// A frame without an e-mail keeps the account proven for this generation,
 	// as a usage read does; samples still need evidence of their own.
 	windowEvidence := evidence
-	if correlation == "" && !s.signedOut() && s.identity == IdentityIdentified && s.baseline.correlation != "" && s.baseline.keyID != "" {
+	if correlation == "" && s.carriesProvenAccount(keyID, s.signedOut()) {
 		windowEvidence = 1
 	}
 	var sample *antigravitySampleObservation

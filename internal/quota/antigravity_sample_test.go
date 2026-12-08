@@ -451,3 +451,54 @@ func TestAntigravitySampleGenerationFenceAndSafeCancel(t *testing.T) {
 		t.Fatal("disabling reading prevented safe cancellation")
 	}
 }
+
+// Windows read without an account keep the one the generation proved, from a
+// status-line frame and from a usage read alike. A sample endpoint and Credits
+// never take that carried account.
+func TestAntigravityCarriedAccountStaysOutOfSamplesAndCredits(t *testing.T) {
+	f := newAntigravitySampleFixture(t)
+	f.exec(`INSERT INTO settings(key,value) VALUES(?, 'on') ON CONFLICT(key) DO UPDATE SET value='on'`, settingAntigravityStatusLineConsent)
+	const account = "fixture-account-a@example.invalid"
+	const bucket = "private-native-bucket"
+	evidence := func() (windows, confirmed, credits int) {
+		t.Helper()
+		if err := f.root.Core().DB.QueryRowContext(t.Context(), `SELECT (SELECT count(*) FROM quota_windows_v2 WHERE client='antigravity'),
+			(SELECT COALESCE(sum(account_evidence),0) FROM quota_windows_v2 WHERE client='antigravity'),
+			(SELECT credits_account_evidence FROM quota_envelopes_v2 WHERE client='antigravity')`).Scan(&windows, &confirmed, &credits); err != nil {
+			t.Fatal(err)
+		}
+		return windows, confirmed, credits
+	}
+	f.command(SampleStart, "selected", MeasurementPendingStart, "")
+	f.capture(f.entry(time.Second), "selected", account, bucket, 0.8)
+	if !f.command(SampleCancel, "selected", MeasurementMissing, "").Cleared() {
+		t.Fatal("cancel did not remove the awaiting warm-up")
+	}
+	f.capture(f.entry(time.Second), "selected", account, bucket, 0.75)
+	if windows, confirmed, _ := evidence(); windows == 0 || confirmed != windows {
+		t.Fatalf("frame with the account: %d windows, %d confirmed", windows, confirmed)
+	}
+
+	f.command(SampleStart, "selected", MeasurementPendingStart, "")
+	f.capture(f.entry(time.Second), "selected", "", bucket, 0.6)
+	if windows, confirmed, _ := evidence(); windows == 0 || confirmed != windows {
+		t.Fatalf("frame without an account: %d windows, %d confirmed", windows, confirmed)
+	}
+	row := f.sample(sampleActive)
+	if row == nil {
+		t.Fatal("sample slot missing")
+	}
+	if row.startJSON.Valid {
+		endpoint, err := decodeValuationEndpoint(row.startJSON.String)
+		if err != nil || endpoint.AccountDigest != "" || endpoint.AccountKeyID != "" {
+			t.Fatalf("endpoint took the carried account: %+v, %v", endpoint, err)
+		}
+	}
+
+	f.probe.reading.Email = ""
+	f.refresh(time.Minute)
+	windows, confirmed, credits := evidence()
+	if windows == 0 || confirmed != windows || credits != 0 || !strings.Contains(strings.Join(f.probe.calls, " "), "/credits") {
+		t.Fatalf("usage read: %d windows, %d confirmed, Credits evidence %d, calls %v", windows, confirmed, credits, f.probe.calls)
+	}
+}

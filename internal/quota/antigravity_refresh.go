@@ -577,8 +577,7 @@ func applyAntigravityProbe(ctx context.Context, conn quotaSQL, dir int, input an
 	// keep that account, so that attribution and the plan do not vanish after
 	// every read. Samples and Credits still need evidence of their own.
 	windowEvidence := evidence
-	if correlation == "" && invalidation == "" && !input.state.signedOut() &&
-		state.identity == IdentityIdentified && state.baseline.correlation != "" && state.baseline.keyID != "" {
+	if correlation == "" && invalidation == "" && state.carriesProvenAccount(keyID, input.state.signedOut()) {
 		windowEvidence = 1
 	}
 	if antigravityCaptureSelected(input.settings) && identityChanged && (invalidation != "" || input.state.signedOut() || state.Gate != CaptureOpen) {

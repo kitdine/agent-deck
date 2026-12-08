@@ -1429,10 +1429,23 @@ func TestBundledHelperPathResolvesOnlyLinksIntoAnAppBundle(t *testing.T) {
 	if _, err := os.Stat(viaAlias); err != nil {
 		t.Fatal(err)
 	}
+	aliasLink, relativeLink, chainedLink := filepath.Join(bin, "via-alias"), filepath.Join(bin, "relative"), filepath.Join(bin, "chained")
+	relative, err := filepath.Rel(bin, helper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{aliasLink: viaAlias, relativeLink: relative, chainedLink: caskLink} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, tc := range []struct{ name, in, want string }{
 		{"cask link", caskLink, helper},
 		{"helper itself", helper, helper},
 		{"helper under a symlinked parent stays as invoked", viaAlias, viaAlias},
+		{"link to a helper under a symlinked parent keeps the link's spelling", aliasLink, viaAlias},
+		{"relative link", relativeLink, helper},
+		{"chained link", chainedLink, helper},
 		{"formula link stays as invoked", formulaLink, formulaLink},
 		{"missing", filepath.Join(root, "gone", "agentdeck"), filepath.Join(root, "gone", "agentdeck")},
 	} {

@@ -304,16 +304,24 @@ Verdict: PASS。冷上下文独立评审，范围为第四轮之后的全部改�
 - R5-F9 菜单栏放不下时的截断标签没有翻译。已改。
 - R5-F12 手册段落位置与日期、规格变更表日期。已改。
 
-未处理：
+随后按用户 2026-12-08 的要求（评审发现全部修完，不得只修一部分）补齐其余各项：
 
-- R5-F1 沿用条件里“未签出”一项没有用例钉住；去掉后现有用例仍通过。
-- R5-F2 “Credits 与采样不使用沿用证据”没有用例钉住；现行登记不查询 Credits。
-- R5-F3 沿用条件只要求基线密钥非空，没有与本机密钥比对。展示层在密钥更换时会丢弃
-  身份，界面不受影响。
-- R5-F7 App 位于带符号链接的父目录下时，cask 链接与直接调用登记的写法不同。
-  `/Applications` 下无影响。
-- R5-F8 同一时刻签出失败的用例靠直接改库构造状态。
-- R5-F10 `QuotaWindowName.ownLabels` 与 Go 一侧的标签字面值没有用例绑定，改名会静默回落
-  为英文。
-- R5-F11 cask 测试的进程表替身对未知进程号一律同样作答，`$PPID` 改回 `$$` 不会被发现；
-  Homebrew 内部别名 `instal` 不被识别，会按卸载处理。
+- R5-F1、R5-F3 沿用条件抽成 `carriesProvenAccount`，并要求基线密钥等于本机当前密钥。
+  `TestAntigravityCarriesTheProvenAccountOnlyForACurrentIdentifiedIdentity` 逐项钉住。
+- R5-F2 `TestAntigravityCarriedAccountStaysOutOfSamplesAndCredits` 用带邮箱的帧建立账号，
+  再用不带邮箱的帧和不带账号的读数验证：窗口保持已确认，采样端点不带账号摘要，Credits
+  证据为 0。这也覆盖了 R5-F4 的改动。
+- R5-F7 `bundledHelperPath` 只逐级跟随链接本身，不解析父目录，两种调用方式得到同一写法。
+  补了相对链接、链式链接、经符号链接父目录的用例。
+- R5-F8 同一时刻的用例改为真实的连续两次读取，不再改库。
+- “仅人工读取才结束签出状态”补了 `TestAntigravityPlannedReadingNeverEndsASignedOutState`，
+  去掉该条件后用例失败。
+- R5-F10 `TestAntigravityOwnWindowLabelIsKnownToTheDesktopTranslations` 把 Go 标签与
+  `QuotaWindowName.ownLabels` 及两份翻译表绑定。
+- R5-F11 cask 测试的进程表替身只认脚本的真实父进程，其他未知进程一律答“升级”；运行目录
+  里放了一个名为 `upgrade` 的文件。把起点改成 `$$`、去掉 `set -f`、去掉 `instal` 三个
+  变异都被发现。卸载脚本同时识别 Homebrew 的别名 `instal`。
+- R5-F6 余下部分：按模型族的文本行、App 的未定价标识与小组件的未定价提示，遇到没有模型名
+  的条目都写成文字。会话视图里的 `unknown` 是通用的缺值写法，不专指模型名，未改。
+
+仍未验证：Swift 改动只做了语法解析，没有在本机编译或运行。

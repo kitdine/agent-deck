@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/store"
+	"golang.org/x/sys/unix"
 )
 
 func syntheticAntigravityUsageShapes() antigravityShapes {
@@ -366,7 +367,15 @@ func TestShippedAntigravityRegistryKeepsTheProvenAccountAcrossAUsageRead(t *test
 	if count, got := confirmed(); count != 4 || got != 0 {
 		t.Fatalf("no proven account: %d windows, %d confirmed", count, got)
 	}
-	if err := writeAntigravityIdentity(t.Context(), f.root.core.DB, *f.now, "a***@example.test", "correlation", "key", PlanSourceAntigravityStatusLine, ""); err != nil {
+	dir, err := unix.Open(f.root.Root(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(dir) })
+	if err := createIdentityKey(dir, antigravityIdentityKeyName); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAntigravityIdentity(t.Context(), f.root.core.DB, *f.now, "a***@example.test", "correlation", localAntigravityKeyID(dir), PlanSourceAntigravityStatusLine, ""); err != nil {
 		t.Fatal(err)
 	}
 	*f.now = f.now.Add(time.Minute)
@@ -378,15 +387,6 @@ func TestShippedAntigravityRegistryKeepsTheProvenAccountAcrossAUsageRead(t *test
 	if err := f.root.core.DB.QueryRowContext(t.Context(),
 		`SELECT credits_account_evidence FROM quota_envelopes_v2 WHERE client='antigravity'`).Scan(&credits); err != nil || credits != 0 {
 		t.Fatalf("Credits evidence = %d, %v; a usage read proves none", credits, err)
-	}
-	// An account whose baseline is gone proves nothing.
-	if _, err := f.root.core.DB.ExecContext(t.Context(), `UPDATE quota_identities SET baseline_correlation='' WHERE client='antigravity'`); err != nil {
-		t.Fatal(err)
-	}
-	*f.now = f.now.Add(time.Minute)
-	f.cycle(TriggerManual, "", "usage --json")
-	if count, got := confirmed(); count != 4 || got != 0 {
-		t.Fatalf("baseline gone: %d windows, %d confirmed", count, got)
 	}
 }
 
@@ -400,16 +400,73 @@ func TestShippedAntigravityRegistryClearsASignedOutFailureOfTheSameInstant(t *te
 	f.write("usage.json", "Authentication required.\n")
 	f.cycle(TriggerManual, ReasonSignedOut, "--version", "usage --json")
 	f.copy("usage-1.5.26.json", "usage.json")
-	if _, err := f.root.core.DB.ExecContext(t.Context(), `UPDATE quota_envelopes_v2 SET failure_observed_at=? WHERE client='antigravity'`,
-		timeValue(f.now.Add(time.Minute))); err != nil {
-		t.Fatal(err)
-	}
-	*f.now = f.now.Add(time.Minute)
 	f.cycle(TriggerManual, "", "usage --json")
 	var failure string
 	var windows int
 	if err := f.root.core.DB.QueryRowContext(t.Context(), `SELECT failure,(SELECT count(*) FROM quota_windows_v2 WHERE client='antigravity')
 		FROM quota_envelopes_v2 WHERE client='antigravity'`).Scan(&failure, &windows); err != nil || failure != "" || windows != 4 {
 		t.Fatalf("failure = %q with %d windows, %v", failure, windows, err)
+	}
+}
+
+func TestAntigravityCarriesTheProvenAccountOnlyForACurrentIdentifiedIdentity(t *testing.T) {
+	proven := antigravityCaptureState{identity: IdentityIdentified, baseline: identityBaseline{correlation: "c", keyID: "k"}}
+	if !proven.carriesProvenAccount("k", false) {
+		t.Fatal("a current identified identity under the local key carries its account")
+	}
+	for name, tc := range map[string]struct {
+		change    func(*antigravityCaptureState)
+		key       string
+		signedOut bool
+	}{
+		"signed out":       {func(*antigravityCaptureState) {}, "k", true},
+		"not identified":   {func(s *antigravityCaptureState) { s.identity = IdentitySignedOut }, "k", false},
+		"unknown identity": {func(s *antigravityCaptureState) { s.identity = "" }, "k", false},
+		"no correlation":   {func(s *antigravityCaptureState) { s.baseline.correlation = "" }, "k", false},
+		"no local key":     {func(*antigravityCaptureState) {}, "", false},
+		"no baseline key":  {func(s *antigravityCaptureState) { s.baseline.keyID = "" }, "", false},
+		"another key":      {func(*antigravityCaptureState) {}, "other", false},
+	} {
+		s := proven
+		tc.change(&s)
+		if s.carriesProvenAccount(tc.key, tc.signedOut) {
+			t.Errorf("%s: carried", name)
+		}
+	}
+}
+
+// A planned read is not dispatched for a signed-out client, but the sign-out
+// can land between dispatch and commit. Such a result changes nothing: only a
+// manual read ends the signed-out state.
+func TestAntigravityPlannedReadingNeverEndsASignedOutState(t *testing.T) {
+	f := newAntigravityCommandFixture(t)
+	f.profiles = registeredAntigravityProfiles
+	f.write("version.txt", "1.5.26\n")
+	f.write("usage.json", "Authentication required.\n")
+	f.cycle(TriggerManual, ReasonSignedOut, "--version", "usage --json")
+	raw, err := os.ReadFile(filepath.Join("testdata", "antigravity", "usage-1.5.26.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := f.now.Add(time.Minute)
+	reading, ok := decodeAntigravityUsageJSON(raw, at)
+	if !ok {
+		t.Fatal("fixture not admitted")
+	}
+	db := f.root.core.DB
+	for _, tc := range []struct {
+		trigger Trigger
+		want    bool
+	}{{TriggerBackground, false}, {TriggerManual, true}} {
+		state, err := readAntigravityCaptureState(t.Context(), db)
+		if err != nil || !state.signedOut() {
+			t.Fatalf("state = %+v, %v", state, err)
+		}
+		result := antigravityRefreshResult{trigger: tc.trigger, reading: reading, startedAt: at, at: at}
+		result.reading.Windows = slices.Clone(reading.Windows)
+		changed, _, _, _, err := applyAntigravityProbe(t.Context(), db, -1, antigravityRefreshInput{state: state}, result, nil)
+		if err != nil || changed != tc.want {
+			t.Fatalf("trigger %d: changed = %v, %v; want %v", tc.trigger, changed, err, tc.want)
+		}
 	}
 }

@@ -1940,10 +1940,13 @@ private struct ClientSubtotals: View {
 
 private struct UnpricedNote: View {
 	let identifiers: [String]
+	private var first: String {
+		identifiers.first.map { UnpricedIdentifierName.shown($0, notRecorded: WidgetCopy.text("Usage without a model name")) } ?? "—"
+	}
 	var body: some View {
 		VStack(alignment: .leading, spacing: 2) {
 			Text(WidgetCopy.text("Unpriced identifiers")).font(.system(size: 9)).foregroundStyle(WidgetPalette.warn)
-			Text(identifiers.first ?? "—").font(.system(size: 10, weight: .semibold)).lineLimit(1)
+			Text(first).font(.system(size: 10, weight: .semibold)).lineLimit(1)
 			Text(WidgetCopy.text("Cost remains visibly incomplete")).font(.system(size: 9)).foregroundStyle(.tertiary)
 		}
 		.padding(.horizontal, 9)
@@ -1952,7 +1955,7 @@ private struct UnpricedNote: View {
 		.background(WidgetPalette.warn.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
 		.widgetAccessibility(WidgetAccessibility.metric(
 			label: WidgetCopy.text("Unpriced identifiers"),
-			values: [identifiers.first ?? "—", WidgetCopy.text("Cost remains visibly incomplete")]
+			values: [first, WidgetCopy.text("Cost remains visibly incomplete")]
 		))
 	}
 }

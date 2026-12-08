@@ -16,7 +16,7 @@ enum WidgetCopy {
 		"Trend", "Rising", "Falling", "Steady",
 		"Input", "Output", "Cache read", "Cache write", "Cache write is billed", "Client subtotals",
 		"Models", "Token mix", "Determinable", "Inferred", "Unattributed", "Pricing coverage", "By provider",
-		"Measurement quality", "Determinate cost", "Unpriced identifiers", "Cost remains visibly incomplete",
+		"Measurement quality", "Determinate cost", "Unpriced identifiers", "Usage without a model name", "Cost remains visibly incomplete",
 		"Active days", "Busiest", "Busiest at", "Quietest", "Activity by hour", "Hour of week",
 		"Low", "High", "90-day context", "Updated now", "Updated %@", "Last updated %@", "unpriced",
 		"Not read", "Not applicable", "No quota window to show", "Account attribution unconfirmed", "Quota window", "Claude and GPT", QuotaWindowSpan.daysKey, QuotaWindowSpan.hoursKey,

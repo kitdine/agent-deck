@@ -334,14 +334,28 @@ func quotaAgentDeckCommand(opts *commandOptions) string {
 // same command the app registers. Any other link is kept as invoked: a formula
 // link resolves into a versioned Cellar path that an upgrade removes.
 func bundledHelperPath(executable string) string {
-	// Only a link is followed. A helper run by its own path keeps that
-	// spelling, so a symlinked parent directory does not change what is
-	// registered.
-	if info, err := os.Lstat(executable); err != nil || info.Mode()&os.ModeSymlink == 0 {
-		return executable
+	// Only the link itself is followed, never a symlinked parent directory, so
+	// a helper reached through a link and one run by its own path are spelled
+	// the same way.
+	resolved := executable
+	for hops := 0; ; hops++ {
+		info, err := os.Lstat(resolved)
+		if err != nil {
+			return executable
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			break
+		}
+		target, err := os.Readlink(resolved)
+		if err != nil || hops == 8 {
+			return executable
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(resolved), target)
+		}
+		resolved = filepath.Clean(target)
 	}
-	resolved, err := filepath.EvalSymlinks(executable)
-	if err != nil || !filepath.IsAbs(resolved) || filepath.Base(resolved) != "agentdeck" {
+	if resolved == executable || !filepath.IsAbs(resolved) || filepath.Base(resolved) != "agentdeck" {
 		return executable
 	}
 	helpers := filepath.Dir(resolved)

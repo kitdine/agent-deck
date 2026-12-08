@@ -376,7 +376,7 @@ struct AttributionPanelView: View {
 			if !names.isEmpty {
 				ChipFlow(spacing: 5) {
 					ForEach(names.prefix(showsAllUnpriced ? names.count : Self.unpricedLimit), id: \.self) { name in
-						Text(verbatim: name)
+						Text(verbatim: UnpricedIdentifierName.shown(name, notRecorded: t(DesktopCopy.unpricedModelNotRecorded)))
 							.font(.system(size: 11))
 							.lineLimit(1)
 							.truncationMode(.middle)

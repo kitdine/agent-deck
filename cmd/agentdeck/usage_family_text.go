@@ -121,7 +121,11 @@ func renderUsageFamilySummary(w io.Writer, value usage.Summary, options usageTex
 	}
 	usageAlignColumnRows(modelDetails)
 	for index, model := range value.Models {
-		name := statsTitle(model.Client) + " / " + statsTitle(model.Model)
+		modelName := statsTitle(model.Model)
+		if modelName == "" {
+			modelName = modelNotRecordedText
+		}
+		name := statsTitle(model.Client) + " / " + modelName
 		coverage := float64(0)
 		if model.Events > 0 {
 			coverage = float64(model.PricedEvents) / float64(model.Events) * 100

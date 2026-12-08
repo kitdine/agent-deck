@@ -88,8 +88,9 @@ cask "@CASK_TOKEN@" do
   # removes the widgets the user placed, although the new App takes the same
   # path a moment later. The script therefore finds the nearest `brew.rb`
   # among its ancestors and leaves the registration alone when that command is
-  # `upgrade`, `reinstall` or `install`: `brew install` upgrades a cask that is
-  # already installed and never runs this stanza for a fresh install. If it
+  # `upgrade`, `reinstall` or `install` (or its alias `instal`): `brew install`
+  # upgrades a cask that is already installed and never runs this stanza for a
+  # fresh install. If it
   # cannot tell, it unregisters as before.
   uninstall quit:   "com.kitdine.agentdeck",
             script: {
@@ -108,7 +109,7 @@ cask "@CASK_TOKEN@" do
                       for word in ${ancestor#*"/brew.rb "}; do
                         case "$word" in
                           -*) continue ;;
-                          upgrade|reinstall|install) exit 0 ;;
+                          upgrade|reinstall|install|instal) exit 0 ;;
                           *) break ;;
                         esac
                       done

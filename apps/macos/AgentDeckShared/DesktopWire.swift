@@ -2360,6 +2360,15 @@ public struct QuotaWindowSpan: Equatable, Sendable {
 	}
 }
 
+public enum UnpricedIdentifierName {
+	/// An identifier with no model part stands for usage a client wrote
+	/// without naming a model; it is shown in words, not as an empty name.
+	public static func shown(_ identifier: String, notRecorded: String) -> String {
+		if identifier.isEmpty { return notRecorded }
+		return identifier.hasSuffix("/") ? identifier + notRecorded : identifier
+	}
+}
+
 public enum QuotaWindowName {
 	/// A limit's two windows share its vendor label, so the span is always
 	/// appended, never replaced by the label.
