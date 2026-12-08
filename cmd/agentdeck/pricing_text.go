@@ -50,6 +50,15 @@ type priceTextField struct{ label, value string }
 // It is short enough for the 80-column model coverage name column.
 const modelNotRecordedText = "(no model)"
 
+// shownModelName is the name a text surface prints for a model row: the
+// recorded name, or the stand-in when the client recorded none.
+func shownModelName(name string) string {
+	if name == "" {
+		return modelNotRecordedText
+	}
+	return name
+}
+
 func unpricedModelText(models []string) string {
 	names := make([]string, len(models))
 	for i, model := range models {

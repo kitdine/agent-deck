@@ -243,6 +243,8 @@ func (s *usageViewerState) reportRows() []usageViewerRow {
 			case s.section == usageViewerClients:
 				name = statsTitle(d.Name)
 				client = d.Name
+			case s.section == usageViewerModels:
+				name = shownModelName(d.Name)
 			case s.section == usageViewerProviders && d.Client != "":
 				name = statsTitle(d.Client) + "/" + d.Name
 			}

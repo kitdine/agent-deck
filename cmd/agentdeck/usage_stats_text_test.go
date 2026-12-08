@@ -1634,3 +1634,42 @@ func TestUsageStatsNamesUnpricedUsageWithoutAModel(t *testing.T) {
 		t.Fatalf("unnamed model entry missing:\n%s", text)
 	}
 }
+
+// Usage a client recorded without a model is the largest Antigravity row on a
+// real state, so every text surface that prints a model name words it.
+func TestUsageStatsNamesAModelRowWithoutAModelOnEveryTextSurface(t *testing.T) {
+	hit := "91.13"
+	report := usageStatsTextFixture()
+	share := "0.7"
+	unnamed := usage.StatsDimension{Name: "", Client: "antigravity", Tokens: 500_000_000, KnownShare: "0.7", Share: &share,
+		CacheHitRate: &hit, CachedReadTokens: 400_000_000}
+	report.Models = append([]usage.StatsDimension{unnamed}, report.Models...)
+	report.UnpricedModels = []usage.StatsUnpricedModel{{Client: "antigravity", Model: "", Components: []string{"model_unresolved"}}}
+	report.Totals.Pricing = &usage.PricingReport{}
+	for _, width := range []int{80, 100, 140} {
+		var output bytes.Buffer
+		if err := renderUsageStatsWithOptions(&output, report, usageTextRenderOptions{width: width}); err != nil {
+			t.Fatal(err)
+		}
+		text := output.String()
+		if strings.Contains(text, "Antigravity/ ") || strings.Contains(text, "Antigravity/\n") {
+			t.Errorf("width %d prints a model row with no name:\n%s", width, text)
+		}
+		if got := strings.Count(text, modelNotRecordedText); got < 3 {
+			t.Errorf("width %d names the unrecorded model %d times, want the model row, the cache row and the unpriced line:\n%s", width, got, text)
+		}
+		if !strings.Contains(text, "UNPRICED "+modelNotRecordedText) && !strings.Contains(text, "Antigravity/"+modelNotRecordedText+" · model_unresolved") {
+			t.Errorf("width %d omits the unrecorded model from the unpriced list:\n%s", width, text)
+		}
+	}
+
+	report.ShowModelActivity = true
+	report.Models = []usage.StatsDimension{unnamed}
+	var activity bytes.Buffer
+	if err := renderUsageStatsWithOptions(&activity, report, usageTextRenderOptions{width: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(activity.String(), "MODEL ACTIVITY · "+modelNotRecordedText) {
+		t.Errorf("model activity title has no name:\n%s", activity.String())
+	}
+}
