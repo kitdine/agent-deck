@@ -46,10 +46,16 @@ func titlePricing(raw string) string {
 
 type priceTextField struct{ label, value string }
 
+// modelNotRecordedText stands for usage a client wrote without naming a model.
+const modelNotRecordedText = "(model not recorded)"
+
 func unpricedModelText(models []string) string {
 	names := make([]string, len(models))
 	for i, model := range models {
 		names[i] = strings.TrimSpace(output.SanitizeTerminalCell(model))
+		if names[i] == "" {
+			names[i] = modelNotRecordedText
+		}
 	}
 	return strings.Join(names, ", ")
 }

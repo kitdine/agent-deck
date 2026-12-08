@@ -392,8 +392,7 @@ func (r statsTextRenderer) responsiveCoverageLines(width int) []string {
 	for _, model := range shown {
 		name := model.Model
 		if name == "" {
-			// The client wrote the usage without naming a model.
-			name = "(model not recorded)"
+			name = modelNotRecordedText
 		}
 		entry := fmt.Sprintf("%s/%s · %s", statsTitle(model.Client), name, strings.Join(model.Components, ", "))
 		lines = append(lines, statsWrap(entry, width)...)

@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-07-16
-updated: 2026-12-07
+updated: 2026-12-08
 ---
 
 # AgentDeck CLI 目标命令手册
@@ -1121,6 +1121,10 @@ Antigravity 额度需开启读取并选中 `antigravity`；默认读取关闭、
 Claude、间隔 5 分钟，`quota.interval` 只接受 5、15、30 分钟。日常只读已存投影、获准的
 静态配置和用户授权的 StatusLine 捕获，与 AgentDeck Provider 选择无关。
 
+Antigravity 的 usage 输出不带账号，不带邮箱的 StatusLine 帧同理。本代身份已识别且有可比较基线时，usage 读到的窗口沿用该账号，
+归属与套餐不会在每次读取后消失；账号更换尚未被观测到时，下一帧 StatusLine 之前的读数会显示在
+旧账号名下。没有这样的身份或读数结束了签出状态时保持未确认。
+
 - **原生路线门禁。** 依次读取 CLI 根 `settings.json` 与经版本验证的
   `cache/onboarding.json` 非凭据字段：`modelProvider == "gemini"` 为
   `non_subscription`；`gcp.project`/`gcp.location` 非空或已证企业/ADC 路由为
@@ -1464,10 +1468,6 @@ Homebrew 的文件替换不受 AgentDeck 所有权锁约束，所以不保证替
 会话，也不保证和本地 App 同路径交错时的延迟清理安全。回执按路径/channel 判定，
 不区别同路径新旧二进制世代。PlugInKit 的退出 0 伴诊断或输出格式变化仍有歧义风险；
 条件注销不是所有真实 Widget 注册状态均已验证的保证。
-
-Antigravity 的 usage 输出不带账号。本代身份已识别且有可比较基线时，usage 读到的窗口沿用该账号，
-归属与套餐不会在每次读取后消失；账号更换尚未被观测到时，下一帧 StatusLine 之前的读数会显示在
-旧账号名下。没有这样的身份或读数结束了签出状态时保持未确认。
 Homebrew 的升级与重装会先执行同一份卸载，且不告知脚本当前是哪一种；卸载脚本在父进程链里
 找到最近的 `brew.rb`，其命令为 `upgrade`、`reinstall` 或 `install`（对已安装的 Cask 执行
 `brew install` 也是升级）时不注销 Widget，避免 App 在同一路径被替换期间

@@ -300,6 +300,12 @@ func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 	if correlation != "" && (identityChanged || correlation == s.baseline.correlation && keyID == s.baseline.keyID) {
 		evidence = 1
 	}
+	// A frame without an e-mail keeps the account proven for this generation,
+	// as a usage read does; samples still need evidence of their own.
+	windowEvidence := evidence
+	if correlation == "" && !s.signedOut() && s.identity == IdentityIdentified && s.baseline.correlation != "" && s.baseline.keyID != "" {
+		windowEvidence = 1
+	}
 	var sample *antigravitySampleObservation
 	if frame.conversationID != "" && parseErr == nil {
 		sample = &antigravitySampleObservation{
@@ -310,7 +316,7 @@ func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 			sample.accountDigest, sample.keyID = correlation, keyID
 		}
 	}
-	changed, err := writeAntigravityFrame(ctx, conn, s, at, frame.windows, parseErr, evidence, sample)
+	changed, err := writeAntigravityFrame(ctx, conn, s, at, frame.windows, parseErr, windowEvidence, sample)
 	return changed || identityChanged, gen, keyID, err
 }
 

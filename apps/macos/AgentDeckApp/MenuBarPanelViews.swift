@@ -1841,7 +1841,7 @@ struct QuotaPanelView: View {
 	private func truncatedWindowLabel(_ window: DesktopSubscriptionWindowV1, fullLabel: String, suffix: String, hintID: String) -> some View {
 		HStack(spacing: 0) {
 			if let name = window.label, !name.isEmpty {
-				Text(verbatim: name).lineLimit(1).truncationMode(.tail)
+				Text(verbatim: QuotaWindowName.ownLabels.contains(name) ? t(name) : name).lineLimit(1).truncationMode(.tail)
 				Text(verbatim: " · " + windowSpan(window) + suffix).fixedSize()
 			} else {
 				Text(verbatim: fullLabel).lineLimit(1)
