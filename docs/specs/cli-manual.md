@@ -533,8 +533,22 @@ Detail，并立即把高度归还给列表；
 `conversation_summaries.db`，主库与现存 `-wal`/`-shm` 同样准入，不创建侧车也不
 checkpoint，活跃库缺可信侧车时记为暂不可读。调用来自
 `<app-data-dir>/brain/<id>/.system_generated/logs/transcript.jsonl`，主日志不可用且
-形状可识别时才读同目录 `transcript_full.jsonl`。二进制 `conversations/<uuid>.db`、独立
-Gemini CLI 的顶层设置与凭据、T3 ACP 根都不是来源。
+形状可识别时才读同目录 `transcript_full.jsonl`。独立 Gemini CLI 的顶层设置与凭据、
+T3 ACP 根都不是来源。
+
+2026 年 11 月中旬之前的客户端写 `PLANNER_RESPONSE` 时不带模型名，更早的连 Token 数也
+不带。客户端在 `<app-data-dir>/conversations/<id>.db` 的 `gen_metadata` 表里为每次响应
+另存一条生成记录，含模型与三项 Token 数。日志里不完整的响应按步骤号从这条记录补全：
+
+- 日志带齐三项 Token 数的响应，只在生成记录的三项数值完全相同时才取其模型名。
+- 日志一项 Token 数都没有的响应，只有当同一日志里所有带数值的响应都与各自的生成记录
+  一致时，才取其 Token 数与模型名。
+- 只带部分数值的响应，或同一步骤有两条内容不同的生成记录时，保持原样。
+
+该库只在读取对应日志时按需读取：先以不跟随链接的方式复制出私有副本再打开，从不就地
+打开，也不在监听范围内；库缺失、过大、正在变化或形状不识别时不补全，也不报错。重新
+读取时只给原先没有模型名（或只有内部代号）的调用与工具调用补名字、给原先缺失的数值
+补数，不改已有的名字和数值。
 
 每个有效 `PLANNER_RESPONSE` 按 `conversation_id` 与 `step_index` 计一次，跨根副本、
 主备交接与重放不重复；`CHECKPOINT` 的汇总不进入用量。普通输入为 `input_tokens`、

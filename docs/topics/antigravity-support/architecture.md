@@ -36,7 +36,7 @@ created: 2026-12-01
 | 可选 `raw_summary` | 从 `agy` 1.5.21 的 `CascadeTrajectorySummary` 有界投影字段 22 的 `BRAIN_UPDATE`（16）。字段 17 内的 `root_conversation_id` 必须等于本行会话 ID，且父 ID 为空、深度为零或缺省。只保留类型判定，跳过其余 Protobuf 内容。 |
 | `title`、`preview` | 经用户可见来源验证后用作显示。无法确认可见时使用已获准的日志文本或现有标题回退。原始摘要预览不进入 FTS。 |
 
-日志限定 `<app-data-dir>/brain/<id>/.system_generated/logs/transcript.jsonl`。主日志确认不可用、且备用 `transcript_full.jsonl` 形状可识别时选备用。二进制 `conversations/<uuid>.db` 排除。FSEvents 和 `agentdeck watch` 共享路径谓词，监听三个根的摘要库、侧车与两种日志，另监听 CLI 根的 `settings.json`、`cache/onboarding.json` 触发本地额度重验。可监听最近已存在的合格祖先以检测创建，目录恢复事件只重新枚举白名单。文件监听不启动额度命令。[发现](../../../internal/ingest/ingest.go) · [FSEvents](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift)
+日志限定 `<app-data-dir>/brain/<id>/.system_generated/logs/transcript.jsonl`。主日志确认不可用、且备用 `transcript_full.jsonl` 形状可识别时选备用。二进制 `conversations/<uuid>.db` 不是独立来源、不在监听范围内，只在读取对应日志时按需补全旧响应缺失的模型名与 Token 数（2026-12-08 用户决定，规则见 `cli-design.md`）。FSEvents 和 `agentdeck watch` 共享路径谓词，监听三个根的摘要库、侧车与两种日志，另监听 CLI 根的 `settings.json`、`cache/onboarding.json` 触发本地额度重验。可监听最近已存在的合格祖先以检测创建，目录恢复事件只重新枚举白名单。文件监听不启动额度命令。[发现](../../../internal/ingest/ingest.go) · [FSEvents](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift)
 
 `internal/scanruntime` 复用共享发现、来源身份/代次、物理游标、前缀校验和事务发布。`internal/ingest` 提供摘要与日志解析，保留完整行边界。仅在同 inode、前缀一致且尾部完整时增量读；轮换、截断、权限恢复及 parser 版本变化从新快照重放。摘要、sidecar 或日志读期间代次变化时不推进游标，标为局部覆盖并重试。主/备切换及三个根的复制使用同一逻辑会话键。主日志优先于备用，同级按 CLI、App、IDE 再按规范路径稳定选源，保持已有已确认事件的所有权。同一步不一致的副本不合加，保留可验证的既有值并标部分覆盖。没有既有值时使用获准主来源，无法确定其值时保留缺口。游标和该源的规范化用量/信号在同一 core 事务中发布，索引以自己的事务替换该会话的可见快照。Serving 只将共同完成的清单批次发布为全覆盖。[扫描与发布](../../../internal/scanruntime/serving.go) · [用量 upsert](../../../internal/usage/usage.go) · [索引管线](../../../internal/session/source_pipeline.go)
 

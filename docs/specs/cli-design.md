@@ -1467,7 +1467,37 @@ the canonical path. `CHECKPOINT` totals are never usage events. A call keeps
 its raw model, UTC `created_at`, and verified non-negative tokens: plain input
 is `input_tokens`, cache read is `cache_read_tokens`, output is
 `output_tokens`, and cache write is zero; logical input and the context band
-are plain input plus cache read, and each component is priced once. Tool
+are plain input plus cache read, and each component is priced once.
+
+Clients before mid-November 2026 wrote a `PLANNER_RESPONSE` without its model,
+and the oldest without its token counts. The client keeps one generation record
+per response in `<app-data-dir>/conversations/<conversation_id>.db`, table
+`gen_metadata`, naming the model and the three counts. A response the
+transcript leaves incomplete is completed from the generation whose
+`last_step_index` is one less than its `step_index`:
+
+- A response that carries all three counts takes a model only from a generation
+  with the same three counts.
+- A response that carries no count takes the generation's counts and model only
+  when every response of the same log that does carry counts agrees with its
+  generation.
+- A response that carries some of the counts, or whose step two generations
+  describe differently, is left as written.
+
+The database is read on demand, for a log being read, through a private
+no-follow copy of the file and its existing SQLite sidecars; it is never opened
+in place, is not a watched path, and a missing, oversized, changing or
+unrecognized database completes nothing and fails nothing. A generation names
+its model by an internal enum, a gateway name and a display name. A known enum
+decides the name; otherwise a display name that starts with a model family and
+carries a version is used in transcript form (`Gemini 3.8 Flash (High)` is
+`gemini-3.8-flash-high`, Claude versions take a hyphen); otherwise the gateway
+name. A transcript that carries a known enum in place of a model name is read
+as that name; an unknown enum stays as written. Antigravity model names accept
+one reasoning suffix, `-low`, `-medium`, `-high`, `-xhigh`, `-max` or
+`-thinking`, after exact names and aliases have been tried. A replay names a
+stored call or tool call that had no model or an enum, and fills counts the
+stored call lacked; it never replaces a stored name or count. Tool
 calls map to the existing work-signal categories: `read_file`, `view_file`,
 `grep_search`, `list_dir`, and `find_by_name` are `read`; `write_file`,
 `edit_file`, `write_to_file`, `replace_file_content`, and
@@ -4081,7 +4111,8 @@ catalog has no price for. Usage whose client recorded no model name is not
 such a model: `--full` reports it apart as the informational check
 `model_not_recorded` with the event count, status `ok` and no recovery
 command, because nothing can recover a name the client never wrote.
-Antigravity logs before mid-November 2026 carry no model name. Neither mode accesses the network, prints credentials, or
+Antigravity responses before mid-November 2026 carry no model name in the
+transcript; the ones their conversation database cannot complete remain here. Neither mode accesses the network, prints credentials, or
 prints session text.
 Credential readiness checks enumerate every applicable named credential and
 client binding rather than stopping after the first credential.
