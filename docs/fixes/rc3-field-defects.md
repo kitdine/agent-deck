@@ -278,7 +278,7 @@ Verdict: FAIL。冷上下文独立评审，范围为 cask 卸载脚本在升级�
   代价是账号更换尚未被观测到时，下一帧 StatusLine 之前的读数会显示在旧账号名下。受影响的
   既有用例 `TestAntigravityIntegrationScansAndRestoresMixedClients` 的断言随之反转。新增
   `TestShippedAntigravityRegistryKeepsTheProvenAccountAcrossAUsageRead`。
-- `usage stats` 文本里没有模型名的未定价条目写成 `(model not recorded)`；JSON 仍是空字符串。
+- `usage stats` 文本里没有模型名的未定价条目写成 `(no model)`（最初为 `(model not recorded)`）；JSON 仍是空字符串。
 - R3-F2：新增 `TestShippedAntigravityRegistryClearsASignedOutFailureOfTheSameInstant`，删掉
   清除语句后该用例失败。“仅限人工读取”的条件仍没有用例，它被更早的门禁挡住。
 - R3-F7：`bundledHelperPath` 只跟随符号链接本身，直接调用的 helper 保留调用时的写法。
@@ -299,8 +299,7 @@ Verdict: PASS。冷上下文独立评审，范围为第四轮之后的全部改�
 - R5-F4 不带邮箱的 StatusLine 帧仍把窗口写成未确认，与 usage 读数相反。已改为同样沿用
   本代账号。这一处没有新增用例。
 - R5-F5 `ux/menubar.md` 与 `ux/cli.md` 仍写着旧规则。已改。
-- R5-F6 另外两处文本仍把没有模型名的条目印成空名。`unpricedModelText` 已统一写成
-  `(model not recorded)`。`usage_family_text.go` 的模型行未改，会话视图仍写 `unknown`。
+- R5-F6 另外两处文本仍把没有模型名的条目印成空名。`unpricedModelText` 曾加入同样的替换，后经核实该路径不会收到空名，已撤回。`usage_family_text.go` 的模型行未改，会话视图仍写 `unknown`。
 - R5-F9 菜单栏放不下时的截断标签没有翻译。已改。
 - R5-F12 手册段落位置与日期、规格变更表日期。已改。
 
@@ -322,6 +321,30 @@ Verdict: PASS。冷上下文独立评审，范围为第四轮之后的全部改�
   里放了一个名为 `upgrade` 的文件。把起点改成 `$$`、去掉 `set -f`、去掉 `instal` 三个
   变异都被发现。卸载脚本同时识别 Homebrew 的别名 `instal`。
 - R5-F6 余下部分：按模型族的文本行、App 的未定价标识与小组件的未定价提示，遇到没有模型名
-  的条目都写成文字。会话视图里的 `unknown` 是通用的缺值写法，不专指模型名，未改。
+  的条目都写成文字；命令行里写作 `(no model)`，以便在 80 列的名称栏内放得下。会话视图里的 `unknown` 是通用的缺值写法，不专指模型名，未改。
 
 仍未验证：Swift 改动只做了语法解析，没有在本机编译或运行。
+
+## Review — Round 6
+
+- Completion gate: NOT_VERIFIED
+
+Verdict: FAIL。冷上下文独立评审，范围为第五轮之后的两次提交。两项 P2 与 CI 在同一提交上
+的两处失败一致，另有 7 项 P3。全部处理：
+
+- R6-F1（P2）端到端用例仍按旧规则断言不带邮箱的帧为未确认。已改为已确认。归属确认后套餐
+  名随之显示，这是 2026-12-07 用户决定的结果，用例的保密清单不再包含套餐名。
+- R6-F2（P2）cask 测试在系统自带的 bash 3.2 下失败：子 shell 让脚本的父进程不同于记录值。
+  已改为不经子 shell 运行；在 bash 3.2 与 5.3 下都通过，起点改错、去掉 `set -f`、去掉
+  `instal` 三个变异在 bash 3.2 下都被发现。
+- R6-F3 补了“本机密钥文件不在时不沿用”的用例。
+- R6-F4 `TestAntigravityUsageReadEndpointNeverTakesTheCarriedAccount` 让 usage 读数经采样
+  路径结算端点；另一用例里的条件判断改为硬性要求。
+- R6-F5 改了注释，说明提交步骤已先行拒绝；补了“窗口全部不可用时不结束签出状态”。
+- R6-F6 补了链接成环与悬空链接的用例。
+- R6-F7 撤回走不到的分支，补了按模型族文本的用例。
+- R6-F8 手册、需求与界面文档补上密钥条件、不带可比较邮箱的帧与 `instal`。
+- R6-F9 文案常量登记进清单，补了 `UnpricedIdentifierName` 的用例。
+
+另外，契约金标 `gui-json-contract.json` 因新增的两条模型别名价格行多出一种 `price.list`
+条目形状，已重新生成。此前各次提交的 CI 都被后续推送取消，这是第一次跑完。

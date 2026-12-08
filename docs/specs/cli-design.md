@@ -3121,7 +3121,7 @@ or 30 minutes. AgentDeck provider selections play no part.
   for space. A usage response names no account. While the identity of the
   current generation is `identified` with a comparable baseline under the
   installation's current key, a usage
-  reading's windows, and those of a status-line frame without an e-mail,
+  reading's windows, and those of a status-line frame without a comparable e-mail,
   keep that account: a different account starts a new
   generation and clears them, so they would otherwise lose attribution and
   plan after every read and regain them at the next status-line frame. Until

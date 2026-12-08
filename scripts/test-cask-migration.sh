@@ -287,8 +287,14 @@ run_uninstall_script() {
   # that must unregister. The directory holds a file named like a command, so
   # a command line with a pattern in it fails them too unless the script turns
   # filename expansion off.
+  # No subshell here: a shell may run a subshell's last command in its place,
+  # which would give the script a different parent from the one recorded.
+  local script_status=0
+  pushd "$ps_directory" >/dev/null
   /bin/sh -c 'echo $PPID' >"$ps_parent"
-  (cd "$ps_directory" && "${argv[@]}")
+  "${argv[@]}" || script_status=$?
+  popd >/dev/null
+  return "$script_status"
 }
 
 # --- a stand-in for Homebrew's file handling ------------------------------

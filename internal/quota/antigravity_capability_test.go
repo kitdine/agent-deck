@@ -388,6 +388,15 @@ func TestShippedAntigravityRegistryKeepsTheProvenAccountAcrossAUsageRead(t *test
 		`SELECT credits_account_evidence FROM quota_envelopes_v2 WHERE client='antigravity'`).Scan(&credits); err != nil || credits != 0 {
 		t.Fatalf("Credits evidence = %d, %v; a usage read proves none", credits, err)
 	}
+	// With the installation's key gone the stored identity proves nothing.
+	if err := unix.Unlinkat(dir, antigravityIdentityKeyName, 0); err != nil {
+		t.Fatal(err)
+	}
+	*f.now = f.now.Add(time.Minute)
+	f.cycle(TriggerManual, "", "usage --json")
+	if count, got := confirmed(); count != 4 || got != 0 {
+		t.Fatalf("key gone: %d windows, %d confirmed", count, got)
+	}
 }
 
 // A signed-out failure is not older than a read made at the same instant, so
@@ -435,9 +444,9 @@ func TestAntigravityCarriesTheProvenAccountOnlyForACurrentIdentifiedIdentity(t *
 	}
 }
 
-// A planned read is not dispatched for a signed-out client, but the sign-out
-// can land between dispatch and commit. Such a result changes nothing: only a
-// manual read ends the signed-out state.
+// The commit step already denies a planned result for a signed-out client
+// before it reaches applyAntigravityProbe. This pins the inner guard: only a
+// manual reading with a usable window ends the signed-out state.
 func TestAntigravityPlannedReadingNeverEndsASignedOutState(t *testing.T) {
 	f := newAntigravityCommandFixture(t)
 	f.profiles = registeredAntigravityProfiles
@@ -455,18 +464,22 @@ func TestAntigravityPlannedReadingNeverEndsASignedOutState(t *testing.T) {
 	}
 	db := f.root.core.DB
 	for _, tc := range []struct {
-		trigger Trigger
-		want    bool
-	}{{TriggerBackground, false}, {TriggerManual, true}} {
+		trigger  Trigger
+		disabled bool
+		want     bool
+	}{{TriggerBackground, false, false}, {TriggerManual, true, false}, {TriggerManual, false, true}} {
 		state, err := readAntigravityCaptureState(t.Context(), db)
 		if err != nil || !state.signedOut() {
 			t.Fatalf("state = %+v, %v", state, err)
 		}
 		result := antigravityRefreshResult{trigger: tc.trigger, reading: reading, startedAt: at, at: at}
 		result.reading.Windows = slices.Clone(reading.Windows)
+		for i := range result.reading.Windows {
+			result.reading.Windows[i].Disabled = tc.disabled
+		}
 		changed, _, _, _, err := applyAntigravityProbe(t.Context(), db, -1, antigravityRefreshInput{state: state}, result, nil)
 		if err != nil || changed != tc.want {
-			t.Fatalf("trigger %d: changed = %v, %v; want %v", tc.trigger, changed, err, tc.want)
+			t.Fatalf("trigger %d, disabled %v: changed = %v, %v; want %v", tc.trigger, tc.disabled, changed, err, tc.want)
 		}
 	}
 }

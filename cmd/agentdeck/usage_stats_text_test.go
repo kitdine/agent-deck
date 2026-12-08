@@ -1630,7 +1630,7 @@ func TestUsageStatsNamesUnpricedUsageWithoutAModel(t *testing.T) {
 	if err := renderUsageStatsWithOptions(&output, report, usageTextRenderOptions{width: 100}); err != nil {
 		t.Fatal(err)
 	}
-	if text := output.String(); !strings.Contains(text, "Antigravity/(model not recorded) · output") {
+	if text := output.String(); !strings.Contains(text, "Antigravity/(no model) · output") {
 		t.Fatalf("unnamed model entry missing:\n%s", text)
 	}
 }

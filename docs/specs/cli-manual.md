@@ -1121,7 +1121,8 @@ Antigravity 额度需开启读取并选中 `antigravity`；默认读取关闭、
 Claude、间隔 5 分钟，`quota.interval` 只接受 5、15、30 分钟。日常只读已存投影、获准的
 静态配置和用户授权的 StatusLine 捕获，与 AgentDeck Provider 选择无关。
 
-Antigravity 的 usage 输出不带账号，不带邮箱的 StatusLine 帧同理。本代身份已识别且有可比较基线时，usage 读到的窗口沿用该账号，
+Antigravity 的 usage 输出不带账号，不带邮箱的 StatusLine 帧同理。本代身份已识别、有可比较基线且基线密钥就是本机当前密钥时，usage 读到的窗口以及不带可比较邮箱
+的 StatusLine 帧的窗口沿用该账号，
 归属与套餐不会在每次读取后消失；账号更换尚未被观测到时，下一帧 StatusLine 之前的读数会显示在
 旧账号名下。没有这样的身份或读数结束了签出状态时保持未确认。
 
@@ -1469,7 +1470,7 @@ Homebrew 的文件替换不受 AgentDeck 所有权锁约束，所以不保证替
 不区别同路径新旧二进制世代。PlugInKit 的退出 0 伴诊断或输出格式变化仍有歧义风险；
 条件注销不是所有真实 Widget 注册状态均已验证的保证。
 Homebrew 的升级与重装会先执行同一份卸载，且不告知脚本当前是哪一种；卸载脚本在父进程链里
-找到最近的 `brew.rb`，其命令为 `upgrade`、`reinstall` 或 `install`（对已安装的 Cask 执行
+找到最近的 `brew.rb`，其命令为 `upgrade`、`reinstall`、`install` 或其别名 `instal`（对已安装的 Cask 执行
 `brew install` 也是升级）时不注销 Widget，避免 App 在同一路径被替换期间
 桌面上已放置的小组件被移除；判断不出时照常注销。升级执行的是已安装版本保存的卸载定义，
 因此从带有该判断的版本起的下一次升级才生效。

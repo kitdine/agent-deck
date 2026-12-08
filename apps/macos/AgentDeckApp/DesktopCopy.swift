@@ -1016,7 +1016,7 @@ enum DesktopCopy {
 		settingsQuotaResetNotice, settingsQuotaWriteFailed,
 		settingsQuotaAlertsNotificationsDenied, settingsQuotaAlertsOpenNotificationSettings,
 		notificationQuotaTitle, notificationQuotaThresholdBody, notificationQuotaResetBody,
-		notificationQuotaWindowFallback, quotaWindowLabelClaudeAndGPT,
+		notificationQuotaWindowFallback, quotaWindowLabelClaudeAndGPT, unpricedModelNotRecorded,
 	]
 }
 

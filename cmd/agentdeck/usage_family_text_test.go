@@ -110,3 +110,19 @@ func TestUsageSummaryOmitsEmptyAttributionReasonsSection(t *testing.T) {
 		t.Fatalf("empty summary rendered an empty attribution-reasons section:\n%s", rendered.String())
 	}
 }
+
+// Usage a client wrote without a model name is named in words in the model
+// coverage list, and the name fits its column at 80 columns.
+func TestUsageSummaryTextNamesUsageWithoutAModel(t *testing.T) {
+	summary := usage.Summary{
+		Tokens: map[string]int64{"input_tokens": 10}, Counts: map[string]int64{"events": 1},
+		Models: []usage.ModelCoverage{{Client: "antigravity", Model: "", Events: 1, UnpricedEvents: 1}},
+	}
+	var rendered bytes.Buffer
+	if err := writeUsageEnvelope(&rendered, "text", "usage.summary", summary, false, nil, false, usageTextRenderOptions{width: 80}); err != nil {
+		t.Fatal(err)
+	}
+	if text := rendered.String(); !strings.Contains(text, "Antigravity / (no model) ") {
+		t.Fatalf("unnamed model row missing or truncated:\n%s", text)
+	}
+}

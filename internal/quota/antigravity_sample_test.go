@@ -485,14 +485,12 @@ func TestAntigravityCarriedAccountStaysOutOfSamplesAndCredits(t *testing.T) {
 		t.Fatalf("frame without an account: %d windows, %d confirmed", windows, confirmed)
 	}
 	row := f.sample(sampleActive)
-	if row == nil {
-		t.Fatal("sample slot missing")
+	if row == nil || !row.startJSON.Valid {
+		t.Fatalf("the frame without an account did not start the sample: %+v", row)
 	}
-	if row.startJSON.Valid {
-		endpoint, err := decodeValuationEndpoint(row.startJSON.String)
-		if err != nil || endpoint.AccountDigest != "" || endpoint.AccountKeyID != "" {
-			t.Fatalf("endpoint took the carried account: %+v, %v", endpoint, err)
-		}
+	endpoint, err := decodeValuationEndpoint(row.startJSON.String)
+	if err != nil || endpoint.AccountDigest != "" || endpoint.AccountKeyID != "" || len(endpoint.Windows) == 0 {
+		t.Fatalf("endpoint took the carried account: %+v, %v", endpoint, err)
 	}
 
 	f.probe.reading.Email = ""
@@ -500,5 +498,34 @@ func TestAntigravityCarriedAccountStaysOutOfSamplesAndCredits(t *testing.T) {
 	windows, confirmed, credits := evidence()
 	if windows == 0 || confirmed != windows || credits != 0 || !strings.Contains(strings.Join(f.probe.calls, " "), "/credits") {
 		t.Fatalf("usage read: %d windows, %d confirmed, Credits evidence %d, calls %v", windows, confirmed, credits, f.probe.calls)
+	}
+}
+
+// A usage read that settles a sample endpoint keeps the proven account on its
+// windows and still leaves the endpoint without one.
+func TestAntigravityUsageReadEndpointNeverTakesTheCarriedAccount(t *testing.T) {
+	f := newAntigravitySampleFixture(t)
+	f.refresh(time.Second)
+	var identified int
+	if err := f.root.Core().DB.QueryRowContext(t.Context(), `SELECT count(*) FROM quota_identities
+		WHERE client='antigravity' AND success_state='identified' AND baseline_correlation<>''`).Scan(&identified); err != nil || identified != 1 {
+		t.Fatalf("the read with an account proved none: %d, %v", identified, err)
+	}
+	f.probe.reading.Email = ""
+	f.command(SampleStart, "selected", MeasurementPendingStart, "")
+	f.exec(`UPDATE quota_antigravity_samples SET registered_boot='',registered_mono=0 WHERE slot='active'`)
+	f.refresh(time.Second)
+	started := f.sample(sampleActive)
+	if started == nil || started.status != MeasurementActive || !started.startJSON.Valid {
+		t.Fatalf("manual start did not settle: %+v", started)
+	}
+	endpoint, err := decodeValuationEndpoint(started.startJSON.String)
+	if err != nil || endpoint.AccountDigest != "" || endpoint.AccountKeyID != "" || len(endpoint.Windows) == 0 {
+		t.Fatalf("endpoint took the carried account: %+v, %v", endpoint, err)
+	}
+	var windows, confirmed int
+	if err := f.root.Core().DB.QueryRowContext(t.Context(), `SELECT count(*), COALESCE(sum(account_evidence),0)
+		FROM quota_windows_v2 WHERE client='antigravity'`).Scan(&windows, &confirmed); err != nil || windows == 0 || confirmed != windows {
+		t.Fatalf("%d windows, %d confirmed, %v", windows, confirmed, err)
 	}
 }

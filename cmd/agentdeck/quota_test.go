@@ -1434,7 +1434,11 @@ func TestBundledHelperPathResolvesOnlyLinksIntoAnAppBundle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for link, target := range map[string]string{aliasLink: viaAlias, relativeLink: relative, chainedLink: caskLink} {
+	loopA, loopB, dangling := filepath.Join(bin, "loop-a"), filepath.Join(bin, "loop-b"), filepath.Join(bin, "dangling")
+	for link, target := range map[string]string{
+		aliasLink: viaAlias, relativeLink: relative, chainedLink: caskLink, loopA: loopB, loopB: loopA,
+		dangling: filepath.Join(root, "Gone.app", "Contents", "Helpers", "agentdeck"),
+	} {
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatal(err)
 		}
@@ -1446,6 +1450,8 @@ func TestBundledHelperPathResolvesOnlyLinksIntoAnAppBundle(t *testing.T) {
 		{"link to a helper under a symlinked parent keeps the link's spelling", aliasLink, viaAlias},
 		{"relative link", relativeLink, helper},
 		{"chained link", chainedLink, helper},
+		{"looping link", loopA, loopA},
+		{"dangling link shaped like a bundle helper", dangling, dangling},
 		{"formula link stays as invoked", formulaLink, formulaLink},
 		{"missing", filepath.Join(root, "gone", "agentdeck"), filepath.Join(root, "gone", "agentdeck")},
 	} {

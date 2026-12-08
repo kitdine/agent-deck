@@ -439,6 +439,15 @@ final class WidgetTimelineTests: XCTestCase {
 		}
 	}
 
+	// Go sends "" in a client's scope and "client/" in the all-clients scope
+	// for usage without a model name.
+	func testUnpricedIdentifierWithoutAModelIsShownInWords() {
+		XCTAssertEqual(UnpricedIdentifierName.shown("", notRecorded: "none"), "none")
+		XCTAssertEqual(UnpricedIdentifierName.shown("antigravity/", notRecorded: "none"), "antigravity/none")
+		XCTAssertEqual(UnpricedIdentifierName.shown("antigravity/gemini", notRecorded: "none"), "antigravity/gemini")
+		XCTAssertEqual(UnpricedIdentifierName.shown("gemini", notRecorded: "none"), "gemini")
+	}
+
 	func testQuotaWindowNamesThatRoundAlikeStayApart() throws {
 		let bundle = try XCTUnwrap(Bundle(path: XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: "en", ofType: "lproj"))))
 		let windows = try [(nil, 90), (nil, 60), (nil, 120), ("Opus", 90), ("Fable", 120)].enumerated().map { index, sample in

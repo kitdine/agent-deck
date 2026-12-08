@@ -5724,6 +5724,72 @@
               }
             },
             "provider": "string",
+            "unit": "string",
+            "user_aliases": {
+              "gemini-pro-orchestrator-g1-pro": "string"
+            }
+          },
+          {
+            "model": "string",
+            "prices": {
+              "cache_read": "string",
+              "input": "string",
+              "output": "string",
+              "tier.standard.200000.cache_read": "string",
+              "tier.standard.200000.input": "string",
+              "tier.standard.200000.output": "string"
+            },
+            "provenance": {
+              "cache_read": {
+                "catalog_version": "string",
+                "commit_sha": "string",
+                "content_sha256": "string",
+                "effective_from": "string",
+                "source_kind": "string",
+                "source_url": "string"
+              },
+              "input": {
+                "catalog_version": "string",
+                "commit_sha": "string",
+                "content_sha256": "string",
+                "effective_from": "string",
+                "source_kind": "string",
+                "source_url": "string"
+              },
+              "output": {
+                "catalog_version": "string",
+                "commit_sha": "string",
+                "content_sha256": "string",
+                "effective_from": "string",
+                "source_kind": "string",
+                "source_url": "string"
+              },
+              "tier.standard.200000.cache_read": {
+                "catalog_version": "string",
+                "commit_sha": "string",
+                "content_sha256": "string",
+                "effective_from": "string",
+                "source_kind": "string",
+                "source_url": "string"
+              },
+              "tier.standard.200000.input": {
+                "catalog_version": "string",
+                "commit_sha": "string",
+                "content_sha256": "string",
+                "effective_from": "string",
+                "source_kind": "string",
+                "source_url": "string"
+              },
+              "tier.standard.200000.output": {
+                "catalog_version": "string",
+                "commit_sha": "string",
+                "content_sha256": "string",
+                "effective_from": "string",
+                "source_kind": "string",
+                "source_url": "string"
+              }
+            },
+            "provider": "string",
             "unit": "string"
           },
           {
@@ -5826,6 +5892,45 @@
             "unit": "string",
             "user_aliases": {
               "gemini-3.8-flash-n": "string"
+            }
+          },
+          {
+            "model": "string",
+            "prices": {
+              "cache_read": "string",
+              "input": "string",
+              "output": "string"
+            },
+            "provenance": {
+              "cache_read": {
+                "catalog_version": "string",
+                "commit_sha": "string",
+                "content_sha256": "string",
+                "effective_from": "string",
+                "source_kind": "string",
+                "source_url": "string"
+              },
+              "input": {
+                "catalog_version": "string",
+                "commit_sha": "string",
+                "content_sha256": "string",
+                "effective_from": "string",
+                "source_kind": "string",
+                "source_url": "string"
+              },
+              "output": {
+                "catalog_version": "string",
+                "commit_sha": "string",
+                "content_sha256": "string",
+                "effective_from": "string",
+                "source_kind": "string",
+                "source_url": "string"
+              }
+            },
+            "provider": "string",
+            "unit": "string",
+            "user_aliases": {
+              "gemini-flash-worker-agy": "string"
             }
           },
           {
