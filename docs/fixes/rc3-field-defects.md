@@ -267,3 +267,21 @@ Verdict: FAIL。冷上下文独立评审，范围为 cask 卸载脚本在升级�
   登记指向不存在的路径，下一次安装会重新登记。
 - R4-F5（P3）没有任何测试或实测证明保留登记能让已放置的小组件留在桌面。未处理，见验证
   一节的说明。
+
+## Round 4 之后的改动（2026-12-08，用户决定全部修）
+
+以下改动在 Round 4 之后做出，尚未经独立评审。
+
+- R3-F6：usage 读数的窗口沿用本代已证明的账号（`applyAntigravityProbe` 的 `windowEvidence`）。
+  条件是读数不带账号、没有失效、未签出、身份为 `identified` 且基线可比较。采样与 Credits
+  不使用沿用的证据。这取代了规格与需求里“不带可比较账号的读数不得借用旧证明”的规定，
+  代价是账号更换尚未被观测到时，下一帧 StatusLine 之前的读数会显示在旧账号名下。受影响的
+  既有用例 `TestAntigravityIntegrationScansAndRestoresMixedClients` 的断言随之反转。新增
+  `TestShippedAntigravityRegistryKeepsTheProvenAccountAcrossAUsageRead`。
+- `usage stats` 文本里没有模型名的未定价条目写成 `(model not recorded)`；JSON 仍是空字符串。
+- R3-F2：新增 `TestShippedAntigravityRegistryClearsASignedOutFailureOfTheSameInstant`，删掉
+  清除语句后该用例失败。“仅限人工读取”的条件仍没有用例，它被更早的门禁挡住。
+- R3-F7：`bundledHelperPath` 只跟随符号链接本身，直接调用的 helper 保留调用时的写法。
+- 窗口名 `Claude and GPT` 在界面、通知与小组件里按语言显示，中文为“Claude 与 GPT”；厂商给
+  的名称不翻译。命令行输出仍是英文。Swift 改动只做了语法解析，没有在本机编译或运行。
+- cask 卸载脚本关闭文件名匹配的那一行没有测试守着：把它去掉后现有用例仍通过。
