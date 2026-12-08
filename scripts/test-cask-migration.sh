@@ -90,22 +90,25 @@ EOF
 chmod 0755 "$pluginkit"
 printf 'no-matches\n' >"$pluginkit_mode"
 
-# A stand-in process table: whatever pid the script has, its parent is 600, a
-# shell, and 600's parent is 700, which runs the command line in the mode
-# file, as Homebrew's Ruby does.
+# A stand-in process table: whatever pid the script's parent has, its parent
+# is 600, a shell, and 600's parent is 700, which runs the command line in the
+# mode file, as Homebrew's Ruby does. 700's parent is 800, an outer command.
 ps_stub="$temporary/ps"
 ps_command="$temporary/ps.command"
+ps_outer="$temporary/ps.outer"
 cat >"$ps_stub" <<EOF
 #!/bin/sh
 # ps -o command=|ppid= -p <pid>
 case "\$4" in
-  700) if [ "\$2" = ppid= ]; then echo '    1'; else cat "$ps_command"; fi ;;
+  800) if [ "\$2" = ppid= ]; then echo '    1'; else cat "$ps_outer"; fi ;;
+  700) if [ "\$2" = ppid= ]; then echo '  800'; else cat "$ps_command"; fi ;;
   600) if [ "\$2" = ppid= ]; then echo '  700'; else echo '/bin/sh -c script agentdeck-widget-uninstall'; fi ;;
   *) if [ "\$2" = ppid= ]; then echo '  600'; else echo '/bin/sh -c script'; fi ;;
 esac
 EOF
 chmod 0755 "$ps_stub"
 homebrew_ruby='/opt/ruby/bin/ruby -W1 /opt/homebrew/Library/Homebrew/brew.rb'
+printf '%s\n' '/sbin/launchd' >"$ps_outer"
 printf '%s\n' "$homebrew_ruby uninstall --cask agentdeck-app" >"$ps_command"
 printf '0\n' >"$pluginkit_remove_status"
 
@@ -725,16 +728,25 @@ printf '0\n' >"$pluginkit_remove_status"
 uninstall_case registered registered 0 "$query"$'\n'"-r $extension"
 # An upgrade or a reinstall runs this same script. It must leave the extension
 # registered and ask PlugInKit nothing, whatever flags precede the command.
-for homebrew_command in 'upgrade' 'upgrade --cask agentdeck-app' 'reinstall --cask agentdeck-app' '--verbose upgrade' '-d -v reinstall agentdeck-app'; do
+for homebrew_command in 'upgrade' 'upgrade --cask agentdeck-app' 'reinstall --cask agentdeck-app' '--verbose upgrade' '-d -v reinstall agentdeck-app' 'install --cask agentdeck-app' 'install agentdeck-app'; do
   printf '%s\n' "$homebrew_ruby $homebrew_command" >"$ps_command"
   uninstall_case "during: $homebrew_command" registered 0 ""
 done
 # Anything else, including a cask that is merely named like a command, is a
 # real uninstall.
-for homebrew_command in 'uninstall --cask agentdeck-app' 'uninstall --cask upgrade' 'uninstall reinstall' 'bundle'; do
+for homebrew_command in 'uninstall --cask agentdeck-app' 'uninstall --zap --cask agentdeck-app' 'uninstall --cask upgrade' 'uninstall reinstall' 'uninstall install' 'bundle' '*'; do
   printf '%s\n' "$homebrew_ruby $homebrew_command" >"$ps_command"
   uninstall_case "real: $homebrew_command" registered 0 "$query"$'\n'"-r $extension"
 done
+# Only the nearest Homebrew command counts: an uninstall started from beneath
+# an upgrade is still an uninstall, and an upgrade beneath an uninstall is one.
+printf '%s\n' "$homebrew_ruby uninstall --cask agentdeck-app" >"$ps_command"
+printf '%s\n' "$homebrew_ruby upgrade" >"$ps_outer"
+uninstall_case uninstall_beneath_upgrade registered 0 "$query"$'\n'"-r $extension"
+printf '%s\n' "$homebrew_ruby upgrade --cask agentdeck-app" >"$ps_command"
+printf '%s\n' "$homebrew_ruby bundle" >"$ps_outer"
+uninstall_case upgrade_beneath_bundle registered 0 ""
+printf '%s\n' '/sbin/launchd' >"$ps_outer"
 printf '%s\n' '/sbin/launchd' >"$ps_command"
 uninstall_case no_homebrew_ancestor registered 0 "$query"$'\n'"-r $extension"
 printf '%s\n' "$homebrew_ruby uninstall --cask agentdeck-app" >"$ps_command"

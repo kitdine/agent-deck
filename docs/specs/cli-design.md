@@ -641,9 +641,10 @@ normal refusal applies. Successful locked registration writes a fresh ID/time.
 The Cask uninstaller quits the App, conditionally unregisters the exact Widget
 path and lets Homebrew remove the App and linked artifacts. Homebrew upgrades
 and reinstalls by running that same uninstall before installing and tells the
-script nothing about which it is, so the script looks for `brew.rb upgrade` or
-`brew.rb reinstall` among its ancestor processes and then leaves the Widget
-registered, so that placed widgets are not removed while the App is replaced
+script nothing about which it is, so the script finds the nearest `brew.rb`
+among its ancestor processes and, when that command is `upgrade`, `reinstall`
+or `install` (`brew install` upgrades a Cask that is already installed), leaves
+the Widget registered, so that placed widgets are not removed while the App is replaced
 at the same path. When it cannot tell, it unregisters. An upgrade runs the
 uninstall definition saved with the installed version, so this takes effect
 from the first upgrade that starts from a version carrying it. It does not

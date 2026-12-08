@@ -131,9 +131,8 @@ cask 的卸载脚本在其中执行 `pluginkit -r` 注销小组件扩展。当�
   用户在 2026-12-07 选定在 rc.4 放开。
 
 - `packaging/homebrew/agentdeck-app.rb.tmpl`：卸载脚本先沿父进程链查找
-  `brew.rb upgrade` 或 `brew.rb reinstall`（命令前可带选项），找到就不查询也不注销，直接
-  成功退出；判断不出时按原行为注销。真正的 `brew uninstall` 行为不变。这是 Round 3 之后
-  新增的改动，未经独立评审。
+  最近的 `brew.rb`，其命令为 `upgrade`、`reinstall` 或 `install`（命令前可带选项）时不查询
+  也不注销，直接成功退出；判断不出时按原行为注销。真正的 `brew uninstall` 行为不变。
 
 没有改动：`/quota` 与 `/credits` 形状仍未登记，早于 1.5.22 的 `agy` 不查询，Credits
 不查询。usage 响应不带账号与套餐，所以主动查询不写套餐。任一输出流出现
@@ -249,3 +248,22 @@ Verdict: PASS。冷上下文独立复评，范围为 Round 2 八项的处置与�
   效果。未处理。
 - R3-F7 `bundledHelperPath` 对直接调用的 helper 也返回完全解析后的路径；App 位于带符号
   链接的父目录下时，登记的字符串会与未解析的路径不同。`/Applications` 下无影响。未处理。
+
+## Review — Round 4
+
+- Completion gate: NOT_VERIFIED
+
+Verdict: FAIL。冷上下文独立评审，范围为 cask 卸载脚本在升级时保留 Widget 登记的改动。
+评审对照本机 Homebrew 源码确认：升级与重装确实执行已安装版本的卸载脚本，且没有官方方式
+区分；脚本的 shell 写法正确，判断不出时按原行为注销。
+
+- R4-F1（P2）对已安装的旧版本执行 `brew install` 也是升级，脚本没有识别。已把 `install`
+  加入；全新安装不会执行卸载步骤。
+- R4-F2（P3）没有在最近的 `brew.rb` 处停下，位于某个升级之下的卸载会被误判。已改为只看
+  最近的一个，并补两个方向的用例。
+- R4-F3（P3）第一跳是脚本自身的命令行，且展开时会做文件名匹配。已改为从父进程开始，并
+  关闭文件名匹配。
+- R4-F4（P3）`brew reinstall` 中途失败时，App 已被移除而登记仍在。未处理：此时没有 App，
+  登记指向不存在的路径，下一次安装会重新登记。
+- R4-F5（P3）没有任何测试或实测证明保留登记能让已放置的小组件留在桌面。未处理，见验证
+  一节的说明。
