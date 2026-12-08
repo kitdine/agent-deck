@@ -82,6 +82,13 @@ cask "@CASK_TOKEN@" do
   # registered is not an error: only a failed query fails the uninstall, and
   # only an exact path match is unregistered. The receipt is left in place; once
   # the App is gone it names nothing and any installation may take ownership.
+  #
+  # Homebrew upgrades and reinstalls by running this same uninstall and then
+  # installing, and gives the script no sign of which it is. Unregistering there
+  # removes the widgets the user placed, although the new App takes the same
+  # path a moment later. The script therefore looks for `brew.rb upgrade` or
+  # `brew.rb reinstall` among its ancestors and leaves the registration alone
+  # when it finds one. If it cannot tell, it unregisters as before.
   uninstall quit:   "com.kitdine.agentdeck",
             script: {
               executable: "/bin/sh",
@@ -89,6 +96,23 @@ cask "@CASK_TOKEN@" do
                 set -u
                 target=$1
                 identifier=$2
+                pid=$$
+                hops=0
+                while [ "${pid:-0}" -gt 1 ] && [ "$hops" -lt 16 ]; do
+                  ancestor=$(/bin/ps -o command= -p "$pid" 2>/dev/null) || break
+                  case "$ancestor" in
+                    *"/brew.rb "*)
+                      for word in ${ancestor#*"/brew.rb "}; do
+                        case "$word" in
+                          -*) continue ;;
+                          upgrade|reinstall) exit 0 ;;
+                          *) break ;;
+                        esac
+                      done ;;
+                  esac
+                  pid=$(/bin/ps -o ppid= -p "$pid" 2>/dev/null | /usr/bin/tr -d ' ') || break
+                  hops=$((hops + 1))
+                done
                 registered=$(/usr/bin/pluginkit -m -A -D -vv -i "$identifier") || exit $?
                 if printf '%s\n' "$registered" | /usr/bin/sed -n 's/^[[:space:]]*Path = //p' | /usr/bin/grep -Fqx -- "$target"; then
                   /usr/bin/pluginkit -r "$target"

@@ -89,6 +89,24 @@ esac
 EOF
 chmod 0755 "$pluginkit"
 printf 'no-matches\n' >"$pluginkit_mode"
+
+# A stand-in process table: whatever pid the script has, its parent is 600, a
+# shell, and 600's parent is 700, which runs the command line in the mode
+# file, as Homebrew's Ruby does.
+ps_stub="$temporary/ps"
+ps_command="$temporary/ps.command"
+cat >"$ps_stub" <<EOF
+#!/bin/sh
+# ps -o command=|ppid= -p <pid>
+case "\$4" in
+  700) if [ "\$2" = ppid= ]; then echo '    1'; else cat "$ps_command"; fi ;;
+  600) if [ "\$2" = ppid= ]; then echo '  700'; else echo '/bin/sh -c script agentdeck-widget-uninstall'; fi ;;
+  *) if [ "\$2" = ppid= ]; then echo '  600'; else echo '/bin/sh -c script'; fi ;;
+esac
+EOF
+chmod 0755 "$ps_stub"
+homebrew_ruby='/opt/ruby/bin/ruby -W1 /opt/homebrew/Library/Homebrew/brew.rb'
+printf '%s\n' "$homebrew_ruby uninstall --cask agentdeck-app" >"$ps_command"
 printf '0\n' >"$pluginkit_remove_status"
 
 helper_build="$temporary/helper/agentdeck"
@@ -250,7 +268,10 @@ run_uninstall_script() {
   local script=${argv[2]}
   [[ $(grep -c '/usr/bin/pluginkit' <<<"$script") == 2 ]] ||
     fail "the uninstall script must query once and unregister once"
-  argv[2]=${script//\/usr\/bin\/pluginkit/$pluginkit}
+  script=${script//\/usr\/bin\/pluginkit/$pluginkit}
+  [[ $(grep -c '/bin/ps ' <<<"$script") == 2 ]] ||
+    fail "the uninstall script must read one ancestor's command and parent per step"
+  argv[2]=${script//\/bin\/ps/$ps_stub}
   "${argv[@]}"
 }
 
@@ -702,6 +723,21 @@ printf '7\n' >"$pluginkit_remove_status"
 uninstall_case registered_remove_fails registered 7 "$query"$'\n'"-r $extension"
 printf '0\n' >"$pluginkit_remove_status"
 uninstall_case registered registered 0 "$query"$'\n'"-r $extension"
+# An upgrade or a reinstall runs this same script. It must leave the extension
+# registered and ask PlugInKit nothing, whatever flags precede the command.
+for homebrew_command in 'upgrade' 'upgrade --cask agentdeck-app' 'reinstall --cask agentdeck-app' '--verbose upgrade' '-d -v reinstall agentdeck-app'; do
+  printf '%s\n' "$homebrew_ruby $homebrew_command" >"$ps_command"
+  uninstall_case "during: $homebrew_command" registered 0 ""
+done
+# Anything else, including a cask that is merely named like a command, is a
+# real uninstall.
+for homebrew_command in 'uninstall --cask agentdeck-app' 'uninstall --cask upgrade' 'uninstall reinstall' 'bundle'; do
+  printf '%s\n' "$homebrew_ruby $homebrew_command" >"$ps_command"
+  uninstall_case "real: $homebrew_command" registered 0 "$query"$'\n'"-r $extension"
+done
+printf '%s\n' '/sbin/launchd' >"$ps_command"
+uninstall_case no_homebrew_ancestor registered 0 "$query"$'\n'"-r $extension"
+printf '%s\n' "$homebrew_ruby uninstall --cask agentdeck-app" >"$ps_command"
 printf 'no-matches\n' >"$pluginkit_mode"
 
 # The real Homebrew path owns the preflight control-flow contract. In
