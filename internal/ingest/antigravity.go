@@ -270,11 +270,17 @@ func observeAntigravitySource(path string, observation Source, native *Antigravi
 // the summary facts that affect interpretation of previously parsed records.
 // antigravityReaderVersion changes when the same log bytes yield different
 // records. It is part of the cursor key, so each source is read again once.
-const antigravityReaderVersion = 5
+const antigravityReaderVersion = 6
 
 func (a *AntigravitySource) SessionCursorKey(previous string) string {
 	key := a.cursorKey()
-	if _, _, failed := strings.Cut(previous, "."); failed {
+	logKey, _, failed := strings.Cut(previous, ".")
+	if _, _, recovered := strings.Cut(logKey, "~"); recovered {
+		if recovery := a.recovery(); recovery != nil {
+			key += "~" + recovery.key()
+		}
+	}
+	if failed {
 		key += "." + a.generationSnapshotKey()
 	}
 	return key
@@ -602,9 +608,10 @@ type AntigravityCapture struct {
 	Append   bool
 	Conflict bool
 	// A failed generation snapshot keeps a checkpoint tied to that observation.
-	RetryGenerations bool
-	CursorKey        string
-	PreservedPrefix  bool
+	RetryGenerations   bool
+	MissingGenerations bool
+	CursorKey          string
+	PreservedPrefix    bool
 	// Torn counts complete lines of this read that were not JSON.
 	Torn int
 	// Recovered counts the torn lines whose record was read from the full log.
@@ -648,11 +655,9 @@ func ResumeAntigravity(ctx context.Context, src Source, checkpoint AntigravityCh
 	if !strings.HasPrefix(checkpoint.Identity, "agy:"+a.observation.Identity+":") {
 		checkpoint.CommittedCursor, checkpoint.CommittedPrefix = 0, ""
 	}
-	completion := antigravityCompletion{ctx: ctx, source: a}
-	// The full log beside the primary can still hold a torn record.
-	if !a.fallback && filepath.Base(a.observation.Path) == platform.AntigravityPrimaryLog {
-		completion.recovery = &antigravityRecovery{paths: a.paths, path: filepath.Join(filepath.Dir(a.observation.Path), platform.AntigravityFullLog)}
-	}
+	completion := antigravityCompletion{ctx: ctx, source: a, recovery: a.recovery()}
+	priorLogKey, priorFailureKey, _ := strings.Cut(checkpoint.CursorKey, ".")
+	_, priorRecoveryKey, _ := strings.Cut(priorLogKey, "~")
 	if len(a.duplicates) > 0 {
 		if err := completion.compareDuplicates(); err != nil {
 			return AntigravityCapture{}, err
@@ -664,11 +669,18 @@ func ResumeAntigravity(ctx context.Context, src Source, checkpoint AntigravityCh
 	if err != nil {
 		return AntigravityCapture{}, err
 	}
+	var recoveryKey string
+	if recovery := completion.recovery; recovery != nil && (recovery.used || capture.Append && priorRecoveryKey != "") {
+		recoveryKey = recovery.key()
+		if capture.Append && priorRecoveryKey != "" && recoveryKey != priorRecoveryKey {
+			return AntigravityCapture{}, ErrSourceChanged
+		}
+	}
 	capture.Validate = func() error {
 		if err := a.validate(); err != nil {
 			return err
 		}
-		if completion.recovery != nil && completion.recovery.used {
+		if recoveryKey != "" {
 			return completion.recovery.validate()
 		}
 		return nil
@@ -676,13 +688,23 @@ func ResumeAntigravity(ctx context.Context, src Source, checkpoint AntigravityCh
 	if err := capture.Validate(); err != nil {
 		return AntigravityCapture{}, err
 	}
-	capture.Conflict, capture.RetryGenerations = completion.conflict, completion.retry
-	capture.CursorKey = checkpoint.CursorKey
-	if !capture.Append || completion.loaded || capture.CursorKey == "" {
-		capture.CursorKey = a.cursorKey()
-		if completion.retry {
-			capture.CursorKey += "." + completion.failureKey
+	capture.Conflict = completion.conflict
+	capture.RetryGenerations = completion.status.retry()
+	capture.MissingGenerations = completion.status == antigravityGenerationMissing
+	capture.PreservedPrefix = capture.PreservedPrefix && recoveryKey == priorRecoveryKey
+	capture.CursorKey = a.cursorKey()
+	if recoveryKey != "" {
+		capture.CursorKey += "~" + recoveryKey
+	}
+	if capture.RetryGenerations {
+		capture.CursorKey += "." + completion.failureKey
+		// An extra marker makes the next scan re-read even if the native
+		// database is unchanged. One such retry is enough per observation.
+		if completion.status == antigravityGenerationCopyFailed && strings.TrimSuffix(priorFailureKey, "!") != completion.failureKey {
+			capture.CursorKey += "!"
 		}
+	} else if capture.Append && !completion.loaded && priorFailureKey != "" {
+		capture.CursorKey += "." + priorFailureKey
 	}
 	return capture, nil
 }
@@ -753,6 +775,11 @@ func addAntigravityEvidence(steps map[int64]antigravityStepEvidence, r Antigravi
 
 func (c *antigravityCompletion) compareDuplicates() error {
 	a := c.source
+	if a.observation.Size > antigravityFullLogLimit {
+		// Replica agreement could not be established within the evidence limit.
+		c.conflict = true
+		return nil
+	}
 	c.replicas = make(map[int64]antigravityStepEvidence)
 	for _, source := range a.duplicates {
 		_, err := c.readEvidence(source, a.fallback, nil, func(r AntigravityRecord) {
@@ -774,6 +801,21 @@ type antigravityRecovery struct {
 	err      error
 	observed bool
 	used     bool
+}
+
+func (a *AntigravitySource) recovery() *antigravityRecovery {
+	if a.fallback || filepath.Base(a.observation.Path) != platform.AntigravityPrimaryLog {
+		return nil
+	}
+	return &antigravityRecovery{paths: a.paths, path: filepath.Join(filepath.Dir(a.observation.Path), platform.AntigravityFullLog)}
+}
+
+func (r *antigravityRecovery) key() string {
+	source, err := r.observe()
+	if err != nil || source.Path == "" {
+		return ""
+	}
+	return FingerprintSources([]Source{source})
 }
 
 func (r *antigravityRecovery) observe() (Source, error) {

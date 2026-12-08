@@ -15,6 +15,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/ingest"
 	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -827,11 +828,128 @@ func TestAntigravityRound10SparseReplayNamesStoredTools(t *testing.T) {
 	}
 }
 
-func antigravityRound10Usage(t *testing.T, id string) (*Service, string) {
+func TestAntigravityRound11UsedRecoverySiblingReplaysBothDomains(t *testing.T) {
+	const id, unusedID = "used-recovery", "unused-recovery"
+	const model = "claude-opus-4-6-thinking"
+	service, root := antigravityRound10Usage(t, id, unusedID)
+	unnamed := round11AntigravityPlanner(1, "")
+	checkpoint := `{"type":"CHECKPOINT","step_index":3}` + "\n"
+	prompt := `{"type":"USER_INPUT","step_index":2,"text":"Recovered prompt"}` + "\n"
+	primary := fixture.Log(t, root, id, platform.AntigravityPrimaryLog, unnamed+"torn}\n"+checkpoint)
+	unused := fixture.Log(t, root, unusedID, platform.AntigravityPrimaryLog, unnamed)
+	fixture.Log(t, root, id, platform.AntigravityFullLog, prompt+round11AntigravityPlanner(1, `,"model":"gemini-other"`))
+	fixture.Log(t, root, unusedID, platform.AntigravityFullLog, prompt)
+	fixture.Conversation(t, root, id, fixture.Generation(1, model, 11, 7, 3))
+	index := openRound11AntigravitySessions(t)
+	scan := func(wantProcessed int, wantModel string) {
+		t.Helper()
+		scanAntigravityRound10Usage(t, service)
+		result, err := session.Scan(t.Context(), index, service.Home)
+		if err != nil || result.Sources != wantProcessed {
+			t.Fatalf("session processed %d sources, want %d: %v", result.Sources, wantProcessed, err)
+		}
+		requireAntigravityRound10UsageModel(t, service, id, wantModel)
+		requireRound11AntigravitySessionModel(t, index, id, wantModel)
+	}
+	scan(2, "")
+
+	// An append which consumes no recovery record must keep the earlier key.
+	fixture.Append(t, primary, `{"type":"CHECKPOINT","step_index":4}`+"\n")
+	scan(1, "")
+	fixture.Log(t, root, id, platform.AntigravityFullLog, prompt)
+	fixture.Log(t, root, unusedID, platform.AntigravityFullLog, prompt+"\n")
+	inventory, err := service.Inventory(t.Context())
+	if err != nil || !slices.Contains(inventory.Mutated, primary) || slices.Contains(inventory.Mutated, unused) {
+		t.Fatalf("usage mutations = %v, want only the source with a used sibling: %v", inventory.Mutated, err)
+	}
+	scan(1, model)
+	inventory, err = service.Inventory(t.Context())
+	if err != nil || slices.Contains(inventory.Mutated, primary) || slices.Contains(inventory.Mutated, unused) {
+		t.Fatalf("usage mutations = %v after replay, want neither source: %v", inventory.Mutated, err)
+	}
+	scan(0, model)
+}
+
+func TestAntigravityRound11MissingDatabasePreservesReplayedSessionModel(t *testing.T) {
+	const id, model = "missing-db-replay", "claude-opus-4-6-thinking"
+	service, root := antigravityRound10Usage(t, id)
+	line := round11AntigravityPlanner(1, `,"model":"gemini-earlier"`) + round11AntigravityPlanner(2, "")
+	fixture.Log(t, root, id, platform.AntigravityPrimaryLog, line)
+	database := fixture.Conversation(t, root, id, fixture.Generation(2, model, 11, 7, 3))
+	index := openRound11AntigravitySessions(t)
+	scan := func() {
+		t.Helper()
+		scanAntigravityRound10Usage(t, service)
+		result, err := session.Scan(t.Context(), index, service.Home)
+		if err != nil || result.Sources != 1 {
+			t.Fatalf("session processed %d sources, want one: %v", result.Sources, err)
+		}
+		var got string
+		key := ingest.AntigravityEventKey(id, "2")
+		if err := service.Store.DB.QueryRow("SELECT model FROM usage_events WHERE event_key=?", key).Scan(&got); err != nil || got != model {
+			t.Fatalf("usage model = %q, want %q: %v", got, model, err)
+		}
+		requireRound11AntigravitySessionModel(t, index, id, got)
+	}
+	scan()
+	if err := os.Remove(database); err != nil {
+		t.Fatal(err)
+	}
+	app := fixture.Roots(t, service.Home)[1]
+	fixture.Row(t, fixture.Summary(t, app, false), id, "", "")
+	fixture.Log(t, app, id, platform.AntigravityPrimaryLog, line)
+	scan()
+}
+
+func TestAntigravityRound11SameScanNamesSparseTool(t *testing.T) {
+	const id, model = "same-scan-tool", "gemini-explicit"
+	service, root := antigravityRound10Usage(t, id)
+	tool := `,"tool_calls":[{"name":"read_file","id":"same-tool","status":"completed"}]`
+	fixture.Log(t, root, id, platform.AntigravityPrimaryLog,
+		round11AntigravityPlanner(1, tool)+round11AntigravityPlanner(2, tool)+round11AntigravityPlanner(1, `,"model":"`+model+`"`))
+	scanAntigravityRound10Usage(t, service)
+	requireAntigravityRound10UsageModel(t, service, id, model)
+	for step, want := range []string{model, ""} {
+		var got, status string
+		err := service.Store.DB.QueryRow(`SELECT model, status FROM usage_tool_calls
+WHERE client='antigravity' AND session_id=? AND turn_index=?`, id, step+2).Scan(&got, &status)
+		if err != nil || got != want || status != "completed" {
+			t.Errorf("step %d tool = (%q, %q), want (%q, completed): %v", step+1, got, status, want, err)
+		}
+	}
+}
+
+func round11AntigravityPlanner(step int, fields string) string {
+	return fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":%d,"created_at":%q,"input_tokens":11,"cache_read_tokens":7,"output_tokens":3%s}`+"\n", step, fixture.At, fields)
+}
+
+func openRound11AntigravitySessions(t *testing.T) *sql.DB {
+	t.Helper()
+	index, err := store.OpenSessions(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = index.Close() })
+	return index.DB
+}
+
+func requireRound11AntigravitySessionModel(t *testing.T, index *sql.DB, id, want string) {
+	t.Helper()
+	var model string
+	err := index.QueryRow("SELECT model FROM session_metadata WHERE session_id=?", id).Scan(&model)
+	if err != nil || model != want {
+		t.Fatalf("session model = %q, want %q: %v", model, want, err)
+	}
+}
+
+func antigravityRound10Usage(t *testing.T, ids ...string) (*Service, string) {
 	t.Helper()
 	home := t.TempDir()
 	root := fixture.Roots(t, home)[0]
-	fixture.Row(t, fixture.Summary(t, root, false), id, "", "")
+	summary := fixture.Summary(t, root, false)
+	for _, id := range ids {
+		fixture.Row(t, summary, id, "", "")
+	}
 	db, err := store.Open(t.Context(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)

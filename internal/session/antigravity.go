@@ -49,7 +49,7 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 	if sameIdentity && known && previous.size == src.size && previous.modifiedAt == src.modifiedAt && previous.changedAt == src.changedAt {
 		return update, false, ingest.SourceFailure(observation, ingest.Validate(observation))
 	}
-	checkpoint := ingest.AntigravityCheckpoint{Identity: previous.identity, CursorKey: current.CursorKey}
+	checkpoint := ingest.AntigravityCheckpoint{Identity: previous.identity, CursorKey: prior.CursorKey}
 	if !found {
 		checkpoint.Identity = src.rebuildPriorIdentity
 	} else {
@@ -75,7 +75,8 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 	current.TitleMatched = result.aiTitle != "" && result.aiTitle == cleanTitle(summary.Title)
 	update.sameGeneration = capture.Append || sameIdentity && (prior.CursorKey == "" || prior.CursorKey == current.CursorKey)
 	current.CursorKey = capture.CursorKey
-	if capture.RetryGenerations && !capture.Append && capture.PreservedPrefix &&
+	if (capture.RetryGenerations || capture.MissingGenerations) && !capture.Conflict &&
+		!capture.Append && capture.PreservedPrefix &&
 		!modelInSuffix {
 		var priorModel string
 		err := executor.QueryRowContext(ctx, `SELECT model FROM session_metadata

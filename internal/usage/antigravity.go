@@ -46,7 +46,7 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource) err
 		p.unchanged = true
 		return ingest.SourceFailure(src, ingest.Validate(src))
 	}
-	prior := ingest.AntigravityCheckpoint{Identity: checkpoint.identity, CursorKey: cursorKey}
+	prior := ingest.AntigravityCheckpoint{Identity: checkpoint.identity, CursorKey: priorKey}
 	if checkpoint.found {
 		prior.CommittedCursor, prior.CommittedPrefix = checkpoint.cursor, checkpoint.hash
 	}

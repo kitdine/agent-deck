@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
 	"github.com/kitdine/agent-deck/internal/platform"
@@ -119,9 +120,9 @@ func TestAntigravityGenerationDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, retry := antigravityGenerations(t.Context(), paths, root, id)
-	if len(got) != 2 || !got[2].disputed || got[3] != (antigravityGeneration{"claude-gateway", 11, 7, 3, false}) || retry {
-		t.Fatalf("generations = %v retry=%t, want disputed step 2 and usable step 3", got, retry)
+	got, status := antigravityGenerations(t.Context(), paths, root, id)
+	if len(got) != 2 || !got[2].disputed || got[3] != (antigravityGeneration{"claude-gateway", 11, 7, 3, false}) || status.retry() {
+		t.Fatalf("generations = %v retry=%t, want disputed step 2 and usable step 3", got, status.retry())
 	}
 	after, err := os.ReadFile(file)
 	if err != nil || !bytes.Equal(before, after) {
@@ -165,8 +166,8 @@ func TestAntigravityGenerationDatabase(t *testing.T) {
 					}
 				}
 			}
-			if got, retry := antigravityGenerations(t.Context(), paths, root, bad); len(got) != 0 || retry {
-				t.Fatalf("%s: got %v retry=%t, want a permanent miss", bad, got, retry)
+			if got, status := antigravityGenerations(t.Context(), paths, root, bad); len(got) != 0 || status.retry() {
+				t.Fatalf("%s: got %v retry=%t, want a permanent miss", bad, got, status.retry())
 			}
 		})
 	}
@@ -197,9 +198,9 @@ func TestAntigravityGenerationCommittedWAL(t *testing.T) {
 		}
 		before[suffix] = data
 	}
-	got, retry := antigravityGenerations(t.Context(), paths, root, "wal")
-	if len(got) != 1 || got[1] != (antigravityGeneration{"gemini-gateway", 11, 7, 3, false}) || retry {
-		t.Fatalf("committed WAL generations = %v retry=%t", got, retry)
+	got, status := antigravityGenerations(t.Context(), paths, root, "wal")
+	if len(got) != 1 || got[1] != (antigravityGeneration{"gemini-gateway", 11, 7, 3, false}) || status.retry() {
+		t.Fatalf("committed WAL generations = %v retry=%t", got, status.retry())
 	}
 	for suffix, want := range before {
 		got, err := os.ReadFile(path + suffix)
@@ -216,8 +217,8 @@ func TestAntigravityGenerationSnapshot(t *testing.T) {
 			path := fixture.Conversation(t, root, "snapshot", fixture.Generation(1, "gemini-gateway", 11, 7, 3))
 			if mode == "journal present" {
 				generationWrite(t, path+"-journal", nil)
-				if got, retry := antigravityGenerations(t.Context(), paths, root, "snapshot"); len(got) != 0 || !retry {
-					t.Fatalf("with rollback journal: %v retry=%t, want transient miss", got, retry)
+				if got, status := antigravityGenerations(t.Context(), paths, root, "snapshot"); len(got) != 0 || !status.retry() {
+					t.Fatalf("with rollback journal: %v retry=%t, want transient miss", got, status.retry())
 				}
 				return
 			}
@@ -255,8 +256,8 @@ func TestAntigravityGenerationSnapshot(t *testing.T) {
 				}
 			case "cancelled":
 				cancel()
-				if got, retry := antigravityGenerations(ctx, paths, root, "snapshot"); len(got) != 0 || !retry {
-					t.Fatalf("cancelled snapshot: %v retry=%t", got, retry)
+				if got, status := antigravityGenerations(ctx, paths, root, "snapshot"); len(got) != 0 || !status.retry() {
+					t.Fatalf("cancelled snapshot: %v retry=%t", got, status.retry())
 				}
 			case "copy error":
 				generationWrite(t, target, nil)
@@ -465,7 +466,7 @@ func TestAntigravityGenerationModelLookupIsLazy(t *testing.T) {
 	c := antigravityCompletion{ctx: t.Context(), source: source.Native}
 	r := antigravityRecord([]byte(generationPlanner(1, `,"model":"gemini-transcript"`+generationCounted)), 0)
 	requireGenerationRecord(t, c.complete(r), "gemini-transcript", 11, 7, 3, 18)
-	if c.loaded || c.retry {
+	if c.loaded || c.status.retry() {
 		t.Fatal("fully named and counted response opened the database")
 	}
 	if err := os.Remove(db + "-journal"); err != nil {
@@ -644,6 +645,77 @@ func TestAntigravityRound10UnusedRecoverySiblingDoesNotVeto(t *testing.T) {
 	requireGenerationRecord(t, records[1], generationName, 11, 7, 3, 18)
 }
 
+func TestAntigravityRound11PrivateCopyRetriesOnce(t *testing.T) {
+	for _, recoverHost := range []bool{true, false} {
+		t.Run(fmt.Sprintf("host_recovers_%t", recoverHost), func(t *testing.T) {
+			_, root, home := generationPaths(t)
+			generationLog(t, root, generationPlanner(1, generationCounted))
+			db := fixture.Conversation(t, root, generationLogID, fixture.Generation(1, generationName, 11, 7, 3))
+			src := generationSource(t, home)
+			temp := t.TempDir()
+			blocked := filepath.Join(temp, "file-instead-of-directory")
+			generationWrite(t, blocked, nil)
+			// Fail the private conversation copy after summary discovery,
+			// without changing the native database or transcript.
+			t.Setenv("TMPDIR", blocked)
+			records, first := generationRead(t, src, AntigravityCheckpoint{})
+			requireGenerationRecord(t, records[0], "", 11, 7, 3, 18)
+			if src.Native.SessionCursorKey(first.CursorKey) == first.CursorKey {
+				t.Fatal("private copy failure did not schedule the following scan")
+			}
+			if recoverHost {
+				t.Setenv("TMPDIR", temp)
+			}
+			records, retry := generationRead(t, src, AntigravityCheckpoint{
+				Identity: src.Identity, CursorKey: first.CursorKey, CommittedCursor: first.Cursor, CommittedPrefix: first.Prefix,
+			})
+			want := ""
+			if recoverHost {
+				want = generationName
+			}
+			requireGenerationRecord(t, records[0], want, 11, 7, 3, 18)
+			if src.Native.SessionCursorKey(retry.CursorKey) != retry.CursorKey {
+				t.Fatal("retry did not settle the unchanged database observation")
+			}
+			if !recoverHost {
+				stamp := time.Unix(1, 0)
+				if err := os.Chtimes(db, stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+				if src.Native.SessionCursorKey(retry.CursorKey) == retry.CursorKey {
+					t.Fatal("changed database did not become eligible for a new attempt")
+				}
+			}
+		})
+	}
+}
+
+func TestAntigravityRound11OversizedPrimaryReportsUnverifiedReplica(t *testing.T) {
+	paths, root, home := generationPaths(t)
+	log := generationLog(t, root, generationPlanner(1, `,"model":"gemini-primary"`+generationCounted)+generationPlanner(2, ""))
+	generationLog(t, paths.Roots()[1], generationPlanner(1, `,"model":"gemini-replica"`+generationCounted))
+	fixture.Conversation(t, root, generationLogID, fixture.Generation(2, generationName, 11, 7, 3))
+	file, err := os.OpenFile(log, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	line := []byte(`{"type":"CHECKPOINT","step_index":3}`)
+	line = append(line, bytes.Repeat([]byte(" "), (64<<10)-1-len(line))...)
+	line = append(line, '\n')
+	for written := 0; written <= antigravityFullLogLimit; written += len(line) {
+		if _, err = file.Write(line); err != nil {
+			t.Fatal(err)
+		}
+	}
+	records, capture := generationRead(t, generationSource(t, home), AntigravityCheckpoint{})
+	if !capture.Conflict {
+		t.Fatal("oversized primary silently reported replica agreement")
+	}
+	requireGenerationRecord(t, records[0], "gemini-primary", 11, 7, 3, 18)
+	requireGenerationRecord(t, records[1], "")
+}
+
 func TestAntigravityRound10SQLiteMetadataCannotBeShadowed(t *testing.T) {
 	paths, root, _ := generationPaths(t)
 	const table = "CREATE TABLE gen_metadata (data BLOB)"
@@ -671,9 +743,9 @@ func TestAntigravityRound10SQLiteMetadataCannotBeShadowed(t *testing.T) {
 			if _, err := db.Exec("INSERT INTO "+tc.destination+" VALUES (?)", fixture.Generation(1, generationName, 11, 7, 3)); err != nil {
 				t.Fatal(err)
 			}
-			got, retry := antigravityGenerations(t.Context(), paths, root, id)
-			if len(got) != tc.want || retry {
-				t.Fatalf("got %v retry=%t, want %d generations", got, retry, tc.want)
+			got, status := antigravityGenerations(t.Context(), paths, root, id)
+			if len(got) != tc.want || status.retry() {
+				t.Fatalf("got %v retry=%t, want %d generations", got, status.retry(), tc.want)
 			}
 		})
 	}

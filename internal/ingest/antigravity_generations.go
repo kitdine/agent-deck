@@ -288,37 +288,55 @@ func decodeAntigravityGeneration(data []byte) (step int64, g antigravityGenerati
 	return last + 1, g, true
 }
 
-// antigravityGenerations returns the usable generations and whether a transient
-// database failure warrants reading the same transcript again.
-func antigravityGenerations(ctx context.Context, paths platform.AntigravityPaths, root, id string) (map[int64]antigravityGeneration, bool) {
+type antigravityGenerationStatus uint8
+
+const (
+	antigravityGenerationDone antigravityGenerationStatus = iota
+	antigravityGenerationMissing
+	antigravityGenerationBlocked
+	antigravityGenerationCopyFailed
+)
+
+func (s antigravityGenerationStatus) retry() bool {
+	return s == antigravityGenerationBlocked || s == antigravityGenerationCopyFailed
+}
+
+var errAntigravityPrivateCopy = errors.New("Antigravity private copy failed")
+
+// antigravityGenerations returns usable generations and the state of the
+// native database or its private snapshot.
+func antigravityGenerations(ctx context.Context, paths platform.AntigravityPaths, root, id string) (map[int64]antigravityGeneration, antigravityGenerationStatus) {
 	if !platform.AntigravityConversationID(id) {
-		return nil, false
+		return nil, antigravityGenerationDone
 	}
 	file := platform.AntigravityConversationDB(root, id, "")
 	before, err := observeAntigravityConversation(paths, file)
 	if err != nil {
-		return nil, true
+		return nil, antigravityGenerationBlocked
 	}
 	if before[0] == nil {
-		return nil, false
+		return nil, antigravityGenerationMissing
 	}
 	if before[antigravityJournal] != nil || ctx.Err() != nil {
-		return nil, true
+		return nil, antigravityGenerationBlocked
 	}
 	for _, info := range before {
 		if info != nil && info.Size() > antigravityConversationLimit {
-			return nil, false
+			return nil, antigravityGenerationDone
 		}
 	}
 	temp, err := os.MkdirTemp("", "agentdeck-agy-conversation-")
 	if err != nil {
-		return nil, true
+		return nil, antigravityGenerationCopyFailed
 	}
 	defer os.RemoveAll(temp)
 	// SQLite opens only a private copy, as for the summary database.
 	private := filepath.Join(temp, "conversation.db")
 	if err := copyAntigravityConversationSnapshot(ctx, paths, file, private, before); err != nil {
-		return nil, true
+		if errors.Is(err, errAntigravityPrivateCopy) {
+			return nil, antigravityGenerationCopyFailed
+		}
+		return nil, antigravityGenerationBlocked
 	}
 	dsn := (&url.URL{Scheme: "file", Path: private, RawQuery: "mode=ro&_pragma=trusted_schema(OFF)"}).String()
 	db, err := sql.Open("sqlite", dsn)
@@ -361,7 +379,7 @@ WHERE typeof(data)='blob' AND length(data) BETWEEN 1 AND `+strconv.Itoa(antigrav
 	if err := rows.Err(); err != nil || ctx.Err() != nil {
 		return nil, transientAntigravitySQLite(ctx, err)
 	}
-	return generations, false
+	return generations, antigravityGenerationDone
 }
 
 // The PRAGMA statement cannot be shadowed by a native schema object.
@@ -385,18 +403,18 @@ func antigravityGenerationDataColumn(ctx context.Context, db *sql.DB) (bool, err
 	return false, rows.Err()
 }
 
-func transientAntigravitySQLite(ctx context.Context, err error) bool {
+func transientAntigravitySQLite(ctx context.Context, err error) antigravityGenerationStatus {
 	if ctx.Err() != nil {
-		return true
+		return antigravityGenerationBlocked
 	}
 	var sqliteErr *sqlite.Error
 	if errors.As(err, &sqliteErr) {
 		switch sqliteErr.Code() & 0xff {
 		case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_INTERRUPT:
-			return true
+			return antigravityGenerationBlocked
 		}
 	}
-	return false
+	return antigravityGenerationDone
 }
 
 const antigravityJournal = 3
@@ -472,13 +490,16 @@ func copyAntigravityConversation(paths platform.AntigravityPaths, path, target s
 	}
 	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return errors.Join(errAntigravityPrivateCopy, err)
 	}
 	_, err = io.CopyN(out, f, before.Size())
 	if closeErr := out.Close(); err == nil {
 		err = closeErr
 	}
-	return err
+	if err != nil {
+		return errors.Join(errAntigravityPrivateCopy, err)
+	}
+	return nil
 }
 
 // antigravityCompletion shares one evidence pass and one database lookup per read.
@@ -487,7 +508,8 @@ type antigravityCompletion struct {
 	source                    *AntigravitySource
 	recovery                  *antigravityRecovery
 	loaded, checked, verified bool
-	retry, conflict           bool
+	conflict                  bool
+	status                    antigravityGenerationStatus
 	failureKey                string
 	generations               map[int64]antigravityGeneration
 	primary, replicas         map[int64]antigravityStepEvidence
@@ -497,8 +519,8 @@ func (c *antigravityCompletion) load() {
 	if !c.loaded {
 		c.loaded = true
 		snapshot := c.source.generationSnapshotKey()
-		c.generations, c.retry = c.source.loadGenerations(c.ctx)
-		if c.retry {
+		c.generations, c.status = c.source.loadGenerations(c.ctx)
+		if c.status.retry() {
 			c.failureKey = snapshot
 		}
 	}
@@ -561,10 +583,10 @@ func (a *AntigravitySource) conversationDB() (root, id string, ok bool) {
 		platform.AntigravityLogPath(root, id, filepath.Base(a.observation.Path)) == a.observation.Path
 }
 
-func (a *AntigravitySource) loadGenerations(ctx context.Context) (map[int64]antigravityGeneration, bool) {
+func (a *AntigravitySource) loadGenerations(ctx context.Context) (map[int64]antigravityGeneration, antigravityGenerationStatus) {
 	root, id, ok := a.conversationDB()
 	if !ok {
-		return nil, false
+		return nil, antigravityGenerationDone
 	}
 	return antigravityGenerations(ctx, a.paths, root, id)
 }

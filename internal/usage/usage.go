@@ -2243,6 +2243,19 @@ func upsertToolActivityTx(ctx context.Context, tx ingestionExecutor, record acti
 	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
 		return lookupErr
 	}
+	// All request occurrences have already been merged. A later sparse
+	// occurrence may have named the request before its first tool is inserted.
+	if record.Client == ingest.Antigravity && ingest.AntigravityModelName(record.Model) == "" {
+		key := ingest.AntigravityEventKey(record.SessionID, strconv.Itoa(record.TurnIndex-1))
+		var model string
+		err := tx.QueryRowContext(ctx, lookupAntigravityToolRequestModelSQL, key, record.SessionID, record.TurnIndex, record.SourcePath, record.StartedAt).Scan(&model)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if name := ingest.AntigravityModelName(model); name != "" {
+			record.Model = name
+		}
+	}
 	if exists && record.Client == ingest.Antigravity {
 		if record.Model != "" && !strings.HasPrefix(record.Model, "MODEL_") {
 			if _, err := tx.ExecContext(ctx, nameAntigravityToolReplaySQL, record.Model, record.Key, record.Tool, record.StartedAt); err != nil {

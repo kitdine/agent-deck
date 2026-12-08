@@ -1447,8 +1447,12 @@ lines at the end of the log, a step already read, or a full log that is
 missing, unreadable, changing, or without the step recovers nothing. Recovery
 is best effort: the full log is a rolling window, so a session document
 recovered from it is not restored by a later full read of the log once the
-window has moved on, while the usage event already stored for it is kept. A
-read that resumes after torn lines counts only the lines of its own range, so
+window has moved on, while the usage event already stored for it is kept.
+When the sibling supplies a recovered record, its file observation becomes
+part of the cursor key for usage and session. A change to that sibling alone
+makes both re-read the primary. An unused sibling does not affect either cursor. A
+makes both re-read the primary. An unused sibling does not affect either cursor.
+A read that resumes after torn lines counts only the lines of its own range, so
 it can recover fewer steps than a full read would. A recovered step that the
 primary log later holds with a different time, model or token count is
 conflicting step evidence under the rule above. A full read of a log with such
@@ -1492,7 +1496,9 @@ transcript leaves incomplete is completed from the generation whose
   for a step. It compares all occurrences in the selected log and in a
   sibling used for recovery. Each admitted cross-root replica contributes
   one summary per step. Conflicting replica evidence withholds completion
-  for that step and is reported by the scan.
+  for that step and is reported by the scan. If the selected log exceeds
+  the 256 MiB evidence limit, completion is declined and any admitted
+  cross-root replica makes the scan report unverified agreement as a conflict.
 
 For a log being read, the completion reader opens a private no-follow copy of
 the database and any `-wal` and `-shm` sidecars. Before and after copying it
@@ -1503,9 +1509,13 @@ ordinary `gen_metadata` table with a stored `data` BLOB column. It skips
 malformed records, disagreeing repeated protobuf facts, and counts whose sum
 exceeds the supported range. The database is outside the watched paths. Usage
 and session retain the checkpoint for a failed snapshot and re-read the log
-when the failed snapshot changes. A proved transcript prefix keeps its
-previously indexed model during a replay with an unavailable database. A
-change to an admitted replica also replays the selected log in both domains.
+when the failed snapshot changes. A host-side failure creating or writing the
+private copy also schedules one retry on the next scan for that database
+observation. When the database is missing or temporarily unavailable during
+replay, a proved transcript prefix keeps its previously indexed model if the
+recovery evidence is unchanged, the scan reports no conflict, and the suffix
+supplies no recognized model. A change to an admitted replica also replays the
+selected log in both domains.
 A missing, oversized, or unrecognized database leaves the response incomplete
 and the log eligible for normal incremental scanning. A generation names
 its model by an internal enum, a gateway name and a display name. A known enum
@@ -1521,8 +1531,10 @@ a stored call or tool call and fill missing counts. A stored known enum
 establishes the same identity as its resolved name, so a different replayed
 name conflicts. An unknown enum leaves the replay eligible to supply a name.
 Replays preserve established names, counts, and compatible pricing selectors
-bound to the invocation. Naming a stored call also names its associated
-unnamed tools, including when the replay omits tool entries. Tool calls map to the existing work-signal categories: `read_file`, `view_file`,
+bound to the invocation. An accepted request name also names its associated
+unnamed tools, including when an occurrence without tool entries supplies the
+name in the same scan that first supplies the tool. Tool calls map to the
+existing work-signal categories: `read_file`, `view_file`,
 `grep_search`, `list_dir`, and `find_by_name` are `read`; `write_file`,
 `edit_file`, `write_to_file`, `replace_file_content`, and
 `multi_replace_file_content` are `edit`; `run_command` is `bash`;
