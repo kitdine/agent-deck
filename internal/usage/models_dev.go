@@ -54,6 +54,10 @@ var modelsDevID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,191}$`)
 // User-specified gateway mapping, not a vendor-published model alias.
 var modelsDevAliases = map[string]string{
 	"gemini-3.8-flash-n": "gemini-3.8-flash",
+	// Antigravity agent names without a published price. The user mapped them
+	// by name to the current Flash and Pro models on 2026-12-07.
+	"gemini-flash-worker-agy":        "gemini-flash-latest",
+	"gemini-pro-orchestrator-g1-pro": "gemini-pro-latest",
 }
 
 type modelsDevRates struct {

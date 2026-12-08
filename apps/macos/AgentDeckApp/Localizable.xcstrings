@@ -2888,6 +2888,22 @@
         }
       }
     },
+    "Usage without a model name": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usage without a model name"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "客户端未记录模型的用量"
+          }
+        }
+      }
+    },
     "Other health check": {
       "localizations": {
         "en": {

@@ -317,6 +317,7 @@ enum DesktopCopy {
 		"prices": "Price catalog",
 		"price_provenance": "Price provenance",
 		"unpriced_models": "Unpriced models",
+		"model_not_recorded": "Usage without a model name",
 		"telemetry": "Some usage is not recorded",
 		"launchservices": "App registration",
 	]
