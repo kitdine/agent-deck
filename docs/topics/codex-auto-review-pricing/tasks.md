@@ -16,8 +16,8 @@ updated: 2026-12-09
 | Document | Draft | Review |
 | --- | --- | --- |
 | requirements.md | [x] | [x] |
-| ux/cli.md | [x] | [ ] |
-| ux/menubar.md | [x] | [ ] |
+| ux/cli.md | [x] | [x] |
+| ux/menubar.md | [x] | [x] |
 | ux/widget.md | [x] | [x] |
 | architecture.md | [x] | [x] |
 | tasks.md | [x] | [x] |

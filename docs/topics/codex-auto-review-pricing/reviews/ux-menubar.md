@@ -87,3 +87,45 @@ Antigravity Gemini 4 Neon high，冷上下文请求 `v0100-pricing-user-contract
 主线 420pt 页头有红色重试图标和文字，280pt 窄宽只留图标。刷新失败提示条位于主面板；切换到健康页后核对时效卡及页头。订阅页签是否出现取决于 subscription.reading；两张参照图内的额度页签、固定旧金额、检查项排列不构成原生预期。#8 要从真实隔离宿主分别核对主面板和健康页并取得截图。#6/#9 还应验证同字节更新写确认时 revision 确有推进，以免沿用同一发布时继续读到旧结果。
 
 28/28 图像与清单匹配。独立复评直接检视两个新图，核对十三个场景的双语文案、Swift 的显示分支及 Go 的 v2 读取/发布路径；四组定向原型测试 58/58 通过。CEv1 已过框架、标本和 L0，final_alignment 待与已评准的投影、恢复和验收入口对齐。
+
+## Round 5 — 2026-12-09
+
+### 📋 独立评审
+
+📊 综合评分 8.4/10
+
+Verdict: FAIL
+
+Completion gate: FAILED
+
+请求 `v0100-pricing-ux-final-alignment-review-01`，终版对齐评审。Antigravity 在独立冷上下文只读评审，实际模型 Gemini 4 Neon，thought level 为 medium，作者为 Claude Code 的 Claude Opus 5.5。工作区 HEAD `9daf12e3f8a51608382d2fc150ab67fbccf3dc71`，对照定稿架构 `architecture.md` blob `8114fcd0ad04326ca7bbf13c004c56b198d72d17` 与 `requirements.md` blob `60e2c8de0da8bd25eda5912838abeb6bb4fac260`，评审开始与结束时文档 blob 相同。 文档 blob `5188f3f4bd78afd052da89a334d8c7bf05c283a6`，自第 4 轮后没有修订。
+
+### 🔴 待修复发现
+
+- **CAP-UXMB-FA-F1 · P2 · open**。位置：第 9 行。文档仍声明处于框架阶段。关闭条件：改为终版阶段并注明已与定稿架构对齐。
+- **CAP-UXMB-FA-F2 · P2 · open**。位置：第 186-192 行、第 274-279 行。与架构 §B4 定稿的「目录损坏时的桌面」有三处脱节。一是重投影的前提：架构要求旧发布含可用的健康部分与 `price_freshness` 行，且事实读取成功、当前目录存在并可辨认，才替换这一行，否则保留旧行、不新增；本文档写成只要有同日发布就重判。二是提示条的归属：架构与任务 #8 写明刷新失败的提示条只在主面板显示，健康页只有共用页头；本文档把页头与提示条并列叙述，没有区分。三是可见时机：架构与任务 #8 规定目录损坏下同内容的成功更新之后，运行中的 App 手动刷新时健康页不变，须退出并重启宿主才显示正常；本文档没有交代。关闭条件：修订规则 10 与验收条款，补全这三点，与架构 §B4 对齐。
+- **CAP-UXMB-FA-F3 · P3 · open**。位置：第 53-54 行、第 103-105 行。原型 `prototype/src/pricingBasis.js:89-94` 定义了全部缺价与部分计价的英文悬停组头，含 `missing other price components`，本文档规则正文只有中文模板。架构规定菜单栏的空模型名未计价标识沿用主线的 `UnpricedIdentifierName.shown`，`ux/cli.md` 与 `ux/widget.md` 都写了，本文档没有。关闭条件：补全英文模板并与原型逐字符一致；补一句说明未计价标识沿用主线的显示约定。
+
+### 已核对成立的部分
+
+引用的架构小节都存在且指向正确，`HealthCheck` 与 `PricingRow` 字段名与架构一致。13 个健康场景的中英文文案与原型输出零差异。登记的 28 张 PNG 的 SHA-256 全部吻合。任务矩阵对本文档的引用都指向正确内容。全文没有待定或待确认标记。三项 L0 检查退出 0。没有发现需要反改架构或任务矩阵的根因。没有逐张人工检视 PNG，没有做原生渲染验收。
+
+## Round 6 — 2026-12-09
+
+### 📋 独立复评
+
+📊 综合评分 9.2/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+请求 `v0100-pricing-ux-final-alignment-review-02`，终版对齐的差异复评。Claude Code 在全新冷上下文只读复评，实际模型 Claude Sonnet 5.5；派发时指定 effort 为 high，评审自报为低档。作者为 Claude Code 的 Claude Opus 5.5。评审与作者同属一个 harness：Antigravity 的周额度当时约剩 24%，按项目规则由不同模型的全新冷会话承担独立评审。工作区 HEAD `9daf12e3f8a51608382d2fc150ab67fbccf3dc71`，对照定稿架构 blob `8114fcd0ad04326ca7bbf13c004c56b198d72d17`，评审开始与结束时文档 blob 相同。 文档 blob `dff8dd72a12b28322917617f6e3a450630a975ae`，上一轮为 `5188f3f4bd78afd052da89a334d8c7bf05c283a6`。
+
+- **CAP-UXMB-FA-F1 · P2 · closed**。第 9 行声明终版阶段并注明已与定稿架构对齐。
+- **CAP-UXMB-FA-F2 · P2 · closed**。规则 10 写明重投影的四项前提：`UsageRevision` 不同、健康部分可用、发布已有这一行、时效事实读取成功且当前目录存在并可辨认；评审核对它与架构 §B4 是同一组条件，没有多写或少写。前提不全时保留旧行、不新增。提示条只在主面板，健康页只有共用页头。目录损坏下同内容的成功更新须重启宿主才在 App 可见，失败的更新不触发重判。规则 9 同步指向这四项前提，验收条款与任务 #8 一致。
+- **CAP-UXMB-FA-F3 · P3 · closed**。英文三种悬停组头与 `prototype/src/pricingBasis.js` 逐字符一致，含 `missing other price components` 与单数 `1 call`。未计价标识沿用主线 `UnpricedIdentifierName.shown` 的说明与架构一致，评审在基线 `782fbcbd` 上核对了对应符号与中英文案。
+
+本轮差异没有引入新发现，此前各轮没有未关闭的发现。三项 L0 检查退出 0。没有逐张查看 PNG，没有做原生渲染验收。
+
+CEv1 对三份 UX 文档的当前内容状态 `75ae7dd5e4e3a4251bec9992e9828de63ccb145815555df321f318f8076c8f1e` 返回 VERIFIED，四项准则全部通过。

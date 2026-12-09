@@ -161,3 +161,45 @@ Completion gate: NOT_VERIFIED
 - **原型改动范围 · 成立**。评审把两个原型文件各自还原本轮改动后，SHA-256 精确等于上一轮登记的值，说明改动只有「空数组不输出 `UNPRICED` 行」这一件事及其用例。原型测试 21 条全过，第 1727-1728 行登记的 SHA-256 与文件一致，标本文本与 PNG 未变。
 
 没有新发现。门禁待任务矩阵通过后与整套设计文档一并登记。
+
+## Round 8 — 2026-12-09
+
+### 📋 独立评审
+
+📊 综合评分 8.8/10
+
+Verdict: FAIL
+
+Completion gate: FAILED
+
+请求 `v0100-pricing-ux-final-alignment-review-01`，终版对齐评审。Antigravity 在独立冷上下文只读评审，实际模型 Gemini 4 Neon，thought level 为 medium，作者为 Claude Code 的 Claude Opus 5.5。工作区 HEAD `9daf12e3f8a51608382d2fc150ab67fbccf3dc71`，对照定稿架构 `architecture.md` blob `8114fcd0ad04326ca7bbf13c004c56b198d72d17` 与 `requirements.md` blob `60e2c8de0da8bd25eda5912838abeb6bb4fac260`，评审开始与结束时文档 blob 相同。 文档 blob `d78cb1933f847edba082c67c9e854e5e0bcd2a07`。
+
+### 🔴 待修复发现
+
+- **CAP-UXCLI-FA-F1 · P2 · open**。位置：第 9 行、第 1760 行。文档仍声明处于框架阶段，文末仍留着「在终版阶段把改动后标本替换为可复算的逐字符期望」的待办。`docs/documentation-workflow.md` 要求终版文档声明已与定稿架构对齐，不保留框架阶段标识与未关闭的终版待办。关闭条件：第 9 行改为终版阶段并注明已与定稿架构对齐；第 1760 行删除或改写，写明改动后标本已由共享原型复算并作为实现期的逐字符期望。
+- **CAP-UXCLI-FA-F2 · P3 · open**。位置：第 718-729 行。架构 §D 第 4 行与任务 #3 规定改写 `usage stats` 的 `--top` 帮助文本并给出了全文，本文档没有登记这处用户可见文案。关闭条件：在 `usage stats` 与 `usage summary` 一节补上变更说明与改后英文全文，与 `tasks.md` 任务 #3 逐字符一致。
+- **CAP-UXCLI-FA-F3 · P3 · open**。位置：第 1148-1151 行。架构规定 `price list <label> --format json` 的 `identities[]` 在信封顶层、`data` 仍为数组且在完整列表或非身份表标签过滤时省略，`price status --format json` 的 `model_identities` 在 `data` 对象内。本文档对成员 B 写明了这类位置，对成员 A 没有。关闭条件：在该处写明两者的 JSON 位置与省略条件，与架构一致。
+
+### 已核对成立的部分
+
+映射组结构、三分计数、排序、未映射原因在本文档、`ux/menubar.md` 与架构 §A3 之间一致。第 5 至 9 轮的架构改动已同步：调用明细入口、`price_catalog` 在信封顶层、`UNPRICED` 行规则。四层判断顺序、渠道词表、原因码、30 天阈值与时间格式与需求及其他 UX 文档一致。任务矩阵对本文档的引用都指向正确小节。登记的 4 张 PNG 与 5 个原型文件的 SHA-256 全部吻合，原型测试 44 条全过，`doctor` 英文文本与原型输出零差异。全文没有待定或待确认标记。三项 L0 检查退出 0。没有发现需要反改架构或任务矩阵的根因。
+
+## Round 9 — 2026-12-09
+
+### 📋 独立复评
+
+📊 综合评分 9.3/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+请求 `v0100-pricing-ux-final-alignment-review-02`，终版对齐的差异复评。Claude Code 在全新冷上下文只读复评，实际模型 Claude Sonnet 5.5；派发时指定 effort 为 high，评审自报为低档。作者为 Claude Code 的 Claude Opus 5.5。评审与作者同属一个 harness：Antigravity 的周额度当时约剩 24%，按项目规则由不同模型的全新冷会话承担独立评审。工作区 HEAD `9daf12e3f8a51608382d2fc150ab67fbccf3dc71`，对照定稿架构 blob `8114fcd0ad04326ca7bbf13c004c56b198d72d17`，评审开始与结束时文档 blob 相同。 文档 blob `83b80ca1f07f5555b0ff412e76a712751e9902ad`，上一轮为 `d78cb1933f847edba082c67c9e854e5e0bcd2a07`。
+
+- **CAP-UXCLI-FA-F1 · P2 · closed**。第 9 行声明终版阶段并注明已与第 10 轮通过的定稿架构对齐，符合 `docs/documentation-workflow.md` 对终版文档的要求。文末的终版待办改写为：改动后标本已由共享原型复算并作为实现期的逐字符期望。评审用脚本核对，映射类 23 个标本的文本与文档逐字相符，时效类 18 个标本的文本块都在文档里，三个原型文件的 SHA-256 与登记值一致；时效类标本的 JSON 只抽查了一部分。
+- **CAP-UXCLI-FA-F2 · P3 · closed**。`--top` 帮助文本的改后全文与 `tasks.md` 任务 #3 字符串完全相等，改前一行与基线 `782fbcbd` 的 `cmd/agentdeck/main.go:4344` 一致。
+- **CAP-UXCLI-FA-F3 · P3 · closed**。`identities[]` 在信封顶层、`data` 仍为数组、只在过滤条件等于身份表标签时出现；`model_identities` 在 `data` 对象内。与架构一致。
+
+本轮差异没有引入新发现，此前各轮没有未关闭的发现。三项 L0 检查退出 0，原型测试 36 条全过。没有逐张查看 PNG。
+
+CEv1 对三份 UX 文档的当前内容状态 `75ae7dd5e4e3a4251bec9992e9828de63ccb145815555df321f318f8076c8f1e` 返回 VERIFIED，四项准则全部通过。

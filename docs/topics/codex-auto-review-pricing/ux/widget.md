@@ -1,12 +1,13 @@
 ---
 status: active
 created: 2026-12-08
-updated: 2026-12-08
+updated: 2026-12-09
 ---
 
 # Widget：计价依据与部分计价的可见性
 
-本文处于**框架阶段**，需求见 [requirements.md](../requirements.md)。Widget 必须自己显示计价依据和未计价原因，
+本文处于**终版阶段**，已与第 10 轮评审通过的定稿 [architecture.md](../architecture.md) 对齐；需求见
+[requirements.md](../requirements.md)。Widget 必须自己显示计价依据和未计价原因，
 不能只把用户引到菜单栏或 CLI。依据放在现有的**可信度**视图里，主版面的层级与金额写法不变；价目表时效不进入 Widget
 （用户 2026-12-08 的决定只涉及 CLI 与菜单栏健康页）。
 
@@ -20,6 +21,7 @@ Round 1 的 CARP-WG-R1-F1 至 F3，以及框架复评 Round 2 的 CARP-WG-R2-F1�
 界面复评 Round 4 之后：已知模型只缺某个价格组件（主线原因码 `component_unmetered`）时，标识行与「其余」行都复用菜单栏的
 `partly_unpriced`「部分调用没有价格」，不再落入 `model_unresolved` 的「没有价格的模型」（CARP-WG-R4-F1，见原因短语表）；
 架构与原型中高度回退的旧编号已对齐为规则 9。标本不变。
+终版对齐（CAP-UXWG-FA-F1）：只把开头的阶段声明改为终版阶段，注明已与第 10 轮评审通过的定稿 architecture.md 对齐；正文、规则与标本不变。
 
 ## 现有呈现（已在代码中核对）
 

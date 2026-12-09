@@ -6,8 +6,8 @@ updated: 2026-12-09
 
 # CLI：计价依据与价目表时效
 
-设计阶段为**框架阶段**，见 [requirements.md](../requirements.md)。CLI 文案只有英文，与现有 `pricing_text.go` 一致。
-标本是逐字符的终端输出：
+设计阶段为**终版阶段**，已与第 10 轮评审通过的定稿 [architecture.md](../architecture.md) 对齐；需求见 [requirements.md](../requirements.md)。
+CLI 文案只有英文，与现有 `pricing_text.go` 一致。标本是逐字符的终端输出：
 
 - 「改动前」部分是实际命令的输出；
 - 「改动后」部分是设计稿，逐字符取自共享原型：映射与时效标本来自 `prototype/src/pricingCli.js`，
@@ -28,6 +28,8 @@ updated: 2026-12-09
 本轮按用户 2026-12-08 的决定「保留现有报错（推荐）。调整两项原生验收和截图，用单元测试覆盖单独的"时效未知"文案。」修订：
 目录损坏时写出 `price status` 文本与 JSON 的现有报错与退出码 1；只缺年龄依据的 `price status` 画面只是渲染器单元样板，
 原型「计价」页签不再给它们加命令提示符；`doctor` 的两个时刻缺失例子写出随后的现有错误行。其余标本不变。
+终版阶段按终版对齐评审 Round 8 的 CAP-UXCLI-FA-F1 至 F3 修订：声明终版阶段，文末写明「改动后」标本作为实现期的逐字符期望；
+登记 `usage stats` 的 `--top` 帮助文本改动；写明成员 A 两个 JSON 字段的位置与省略条件。标本与原型不变。
 
 ## 「改动前」标本的来源
 
@@ -727,6 +729,19 @@ INVOCATION #1
   - 没有 `Totals.Pricing`：目前只有测试中的合成报告走到。`COVERAGE` 标题、`PRICED`、`UNPRICED <N> events` 与
     `UNPRICED MODELS` 列表照旧，列表仍按默认 12 条和 `--top` 截断，页脚 `+N more unpriced models in JSON` 只计列表。
     `MAPPED` 行与新的 `UNPRICED` 行接在列表与页脚之后，位于区块末尾；被列表截掉的模型仍列在新的 `UNPRICED` 行里。
+- `usage stats` 的 `--top` 帮助文本随之改写（tasks.md 任务 #3）：只指 `UNPRICED MODELS` 列表，并写明 `UNPRICED` 行不受它影响；
+  其余标志的说明不变。帮助文本不是原型标本，改后全文以任务 #3 为准。主线 `782fbcbd` 的 `cmd/agentdeck/main.go:4344`：
+
+  ```text
+  Text-list cap for MODELS/PROVIDERS/UNPRICED/per-model CACHE/cache sessions: unset keeps each section's default cap, 0 shows every row, N overrides the cap to N. TREND and CLIENTS are unaffected; --format json always has every row.
+  ```
+
+  改后：
+
+  ```text
+  Text-list cap for MODELS/PROVIDERS/UNPRICED MODELS/per-model CACHE/cache sessions: unset keeps each section's default cap, 0 shows every row, N overrides the cap to N. TREND, CLIENTS and the UNPRICED line are unaffected; --format json always has every row.
+  ```
+
 - `MAPPED` 行：区间组写 `<model> → <resolved_model> · <N calls> · <scope route> · <from> to <until> · <rule_id>`，
   响应事实组写 `<model> → <resolved_model> · <N calls> · response fact, per response`。其后按组内计数追加：
   `rate_missing_calls` 等于 `calls` 时 `· no price for <resolved_model>`，介于 0 与 `calls` 之间时
@@ -1145,10 +1160,13 @@ model identities · 1 entry · 0 confirmed intervals · 0 targets without a pric
 - `confirmed_alias` 与 `response_fact` 带 `rate_missing`，为 `true` 时调用的 `reasons` 含 `model_unresolved`，顶层
   `priced_model` 是已证目标。
 
-`price list --format json` 的 `identities[]`：`id`、`client`、`label`、`state`、`used_for_pricing`、`intervals[]`（`id`、`resolves_to`、
-`target_priced`、`effective_from`、`effective_until`、`scope`、`sources`）、`public_statements[]`（`publisher`、`url`、`published_on`、
-`verified_on`、`quote`）。`price status --format json` 的 `model_identities`：`schema_version`、`sha256`、`entries`、`intervals`、
-`unpriced_targets`。
+`price list <label> --format json` 的 `identities[]` 在信封顶层，与 `data` 并列；`data` 仍是 `[]EffectivePrice` 数组，形状不变。
+只在过滤条件等于身份表标签时输出，完整列表与过滤条件不是身份表标签时都没有这个字段（architecture.md §A4、§B3「JSON 位置」）。
+每项：`id`、`client`、`label`、`state`、`used_for_pricing`、`intervals[]`（`id`、`resolves_to`、`target_priced`、`effective_from`、
+`effective_until`、`scope`、`sources`）、`public_statements[]`（`publisher`、`url`、`published_on`、`verified_on`、`quote`）。
+`price status --format json` 的 `model_identities` 是 `data` 对象内新增的键，与成员 B 的 `freshness` 并列：`schema_version`、`sha256`、
+`entries`、`intervals`、`unpriced_targets`。`price status` 成功时总有这个键；目录损坏时它按基线报错、不输出 `data`（成员 B）。
+上文的 JSON 示例只列出新增部分：两段 `identities` 示例是信封顶层的这个字段，`model_identities` 示例是 `data` 内的这个键。
 
 ## 成员 B：价目表时效（F-PRICING-2）
 
@@ -1757,4 +1775,6 @@ price_freshness: ok (count=18)
 `unavailable`、恰在阈值上，以及跨夏令时的时刻显示。费率目录真损坏（architecture.md §B2 情形 3、4）的 CLI 出口保持基线，上文写出两个时刻缺失场景的现有报错；
 `doctor` 头部的 `count` 按主线只在非零时写。
 
-框架评审通过、架构定稿之后，在终版阶段把「改动后」标本替换为用夹具按同样命令可以复算的逐字符期望。
+终版阶段：「改动后」标本已与定稿架构对齐，由共享原型从紧随其后的 JSON 复算（`src/pricingCli.test.js`、
+`src/priceFreshnessHealth.test.js`），作为实现期的逐字符期望，断言归 tasks.md 各任务的验证；其中只缺年龄依据的两个
+`price status` 画面是渲染器单元样板，由单元测试断言。

@@ -113,3 +113,21 @@ Antigravity，实际模型 Gemini 4 Neon high。冷上下文请求 `v0100-pricin
 CEv1 的框架、标本与 L0 三项已核实，final_alignment 等待已评准的 Widget 投影和 #5 独立宿主／时钟合同。当前 A3 投影、原因和 C2 宿主与此稿一致。损坏目录下 price status 的退出语义属于成员 B，单独改变该语义无需重开 Widget 文案或行数评审。
 
 终版对齐核对。独立架构复核 `v0100-pricing-reachability-r4-01` 确认 #5 的 Widget 隔离宿主和三条时钟命令可由成员 A 独立执行。与 R5 已核对的 A3 映射、原因及布局一起，Widget 设计的 final_alignment 准则已满足，精确候选 CEv1 返回 VERIFIED 4/4。上述 3/4 是该次对齐前的观察。原生字体、VoiceOver、真实宿主及截图仍在 #5 验收。
+
+## Round 6 — 2026-12-09
+
+### 📋 独立复评
+
+📊 综合评分 9.5/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+终版对齐的影响评估轮。请求 `v0100-pricing-ux-final-alignment-review-02` 的冷上下文评审 Claude Code Claude Sonnet 5.5 在复评 CLI 与菜单栏文档时指出本文第 9 行仍声明框架阶段，记为 **CAP-UXWG-FA-F1 · P2**，并裁定：Round 5 的内容评审与终版对齐核对仍然有效，修复只需核对改动限于阶段声明，不需要重做内容评审。作者 Claude Code Claude Opus 5.5 按请求 `v0100-pricing-ux-widget-stage-01` 修复，文档 blob 由 `c30e38de4d45d195484059fd59f0913f3998d1a2` 变为 `d32d8efa84fb18c0700dba2923d37f674c9e3730`，工作区 HEAD `9daf12e3f8a51608382d2fc150ab67fbccf3dc71`。
+
+- **CAP-UXWG-FA-F1 · P2 · closed**。主控逐行读了相对 HEAD 的差异：front matter 的 `updated` 改为 2026-12-09；开头的阶段声明改为终版阶段并注明已与第 10 轮评审通过的定稿 architecture.md 对齐，措辞与 ux/menubar.md 相同，原句后半部分原样折到下一行；修订记录末尾新增一行。共 3 行删除与新增对应、1 行新增，规则、原因短语表、标本登记与验收条款没有任何改动。
+
+影响评估：改动不触及 Round 5 核对过的任何规则、文案或标本，17 项登记清单与原型不变，Round 5 的框架、标本与终版对齐证据继续适用于新 blob。五项 L0 检查由作者运行，退出 0。本轮没有重新查看 PNG，没有做原生渲染验收；原生字体、VoiceOver、真实宿主及截图仍在任务 #5 验收。此前各轮没有未关闭的发现。
+
+CEv1 对三份 UX 文档的当前内容状态 `75ae7dd5e4e3a4251bec9992e9828de63ccb145815555df321f318f8076c8f1e` 返回 VERIFIED，四项准则全部通过。
