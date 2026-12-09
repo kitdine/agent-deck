@@ -211,3 +211,95 @@ VC-TASKS-R6-F1 至 F5 全部关闭：
 ### 证据与未审范围
 
 评审没有重新核对 ACP 的上限数字，没有读 Beads，没有运行文档检查与测试。作者在该 blob 上运行四项文档检查均退出 0。证据门禁针对内容状态 `ebdcf27fecacba00c69c863135102cb1ed18c651897b3cbb210531af8d3a3d88`，`scope`、`document_set`、`l0` 三项准则均有通过证据。提交时 `tasks.md` 只多一处 Review 勾选。
+
+## Round 8 — 2026-12-09
+
+### 📋 独立复评
+
+📊 综合评分 7/10
+
+Verdict: FAIL
+
+Completion gate: FAILED
+
+增量修订的独立评审，请求 `v0100-contract-serial-order-review-01`。Antigravity 在全新冷上下文只读评审，实际模型 Gemini 4 Neon high。修订作者是 Claude Code 的 Claude Sonnet 5.5，请求 `v0100-contract-serial-order-delta-01`。工作树 HEAD `277f6c50`，文档 blob `051049584277553cc02ce568d4e855cbb513eaac`，修订前为 `c9a962fc929a3c70783e9f3d73d1ca5c2a5686d6`，评审开始与结束时相同。修订写入三件事：用户 2026-12-09 决定会话树与计价串行，重叠表的三处事实更正，`ad-iw8e` 的缺陷修复线纳入本版。评审只看差异及其对全文一致性的影响。
+
+### 🔴 必须修复
+
+- **VC-SO-R1-F1 · P2 · open**。位置：重叠表更正 (b)。写会话树把事件键改为 `codex:response:<响应摘要>`、执行线程不进入响应键，与代码不符：`internal/usage/codex_response_ledger.go` 的 `codexLedgerKey` 生成 `codex:response:<响应摘要>:<scope>:<thread>`，归并范围与执行线程或发起线程进入事件键，只有物理路径不进入。计价 #5 以 `client` 与 `event_key` 的摘要为对账身份键，这处错误会影响后续核对。关闭条件：改正键格式，删去执行线程不进入响应键的说法，写明 `session_id` 在执行记录与仅父侧 Guardian、未定归属记录里的取值，以及只有响应账本事件使用该命名空间。
+- **VC-SO-R1-F2 · P2 · open**。位置：重叠表 #5、#7、#8 三行与「合入顺序与实现基线」的导语。仍写按性质分两类决定实施次序、以含会话树任务 1 至 3 的产品代码为基线，与串行决定矛盾。关闭条件：导语去掉分两类的说法，三行的实现基线统一为含会话树的 `main`。
+- **VC-SO-R1-F3 · P2 · open**。位置：成员表会话树与两个计价成员行、发布说明条目一段、时点声明一段、共享原型一句。修订引用了计价分支提交 `0b2bc702` 与会话树提交 `9245bb1c`，同文仍写计价设计文档尚未提交、发布说明条目尚未落地、任务矩阵尚未通过评审、`terminal-and-json` 是在途改动。关闭条件：这几处与两个提交的事实对齐，并注明计价 `tasks.md` 的开始条件仍待按串行决定对齐。
+
+### 🟡 待修复发现
+
+- **VC-SO-R1-F4 · P3 · open**。位置：`ad-iw8e` 成员行、Core Schema 一段、合入顺序、联合验收。来源列不应加「调查记录」的标注；分支 `t3/fix-scan-runtime-stale-round` 已建立，不是待建立；交集核对结果写入修复记录的意思要写清。Core Schema 一段漏列该成员；合入顺序没有它的规则；另两条 Lane A 都有联合验收条目，它没有。关闭条件：四处补齐，联合验收新增一条，指向修复记录而不复述缺陷内容。
+- **VC-SO-R1-F5 · P3 · open**。位置：文档矩阵。实质修订未通过复评前，`tasks.md` 的 Review 格不应保持勾选。关闭条件：取消勾选，复评通过后再勾。
+
+### 已核对成立的部分
+
+串行决定与「两个都纳入本版」的原话逐字准确，没有夹带用户未决定的内容，没有改动其他成员的验收边界。计价 #4、#9 降为文本层加验证依赖，评审逐项查证属实：会话树在 `presentation.go` 只追加一行，改了夹具生成器而没改三份夹具产物与 `gui-json-contract.json`，#9 只在 `doctor` 传入 `Now`。`ParserVersion` 由 10 升为 12、#5 的身份键、依赖单向、两个提交双向 `merge-tree` 0 冲突、未提交的 #1 改动与会话树改动行区间不相交，都属实。四项 L0 检查退出 0。
+
+### 未审范围
+
+没有重评差异之外的既有条款，没有通读缺陷修复工作树里的代码，没有运行测试。成员表 ACP 行只列 `b0d33b5d` 而该分支已有后续提交，本轮差异未引用，未列为发现。
+
+## Round 9 — 2026-12-09
+
+### 📋 独立复评
+
+📊 综合评分 8.8/10
+
+Verdict: FAIL
+
+Completion gate: FAILED
+
+差异复评，请求 `v0100-contract-serial-order-review-02`，由 Round 8 的评审 Antigravity Gemini 4 Neon high 在原评审线程进行；修复作者是 Claude Code 的 Claude Sonnet 5.5，请求 `v0100-contract-serial-order-delta-02`。HEAD `277f6c50`，文档 blob `279f012b0af94fc05fabb455e7e60e2f263504da`，评审开始与结束时相同。
+
+### 发现处置
+
+**VC-SO-R1-F1 至 F5 closed**。F1：评审逐句对照 `codex_response_ledger.go` 的 `codexLedgerKey` 与 `settleCodexResponse`、`usage.go` 的重置删除语句和会话树架构，键格式 `codex:response:<响应摘要>:<scope>:<thread>`、`scope` 只取 `execution` 与 `guardian`、四种记录的 `session_id` 与键锚点、只有响应账本事件使用该命名空间，均属实。F2：导语与 #5、#7、#8 三行统一为含会话树的 `main`。F3：成员表、发布说明条目、时点声明与共享原型一句已与两个分支的提交对齐。F4：`ad-iw8e` 在成员行、Core Schema、合入顺序、联合验收四处口径一致，新增的联合验收第 6 条与另两条 Lane A 写法一致，没有复述缺陷内容。F5：Review 格已取消勾选。ACP 行三个提交的含义、缺陷分支状态、计价 #1 与 #6 首轮 FAIL 且代码未提交，评审核实属实。
+
+### 🟡 待修复发现
+
+- **VC-SO-R2-F1 · P3 · open**。位置：两个计价成员行。把合并 `origin/main` 的提交 `9daf12e3` 归入了设计文档集与原型提交；成员 B 一行没有说明 #6 的未提交实现在独立分支 `t3/pricing-catalog-freshness`。关闭条件：把 `9daf12e3` 移出或单独注明是合并提交；注明 #6 实现所在分支。
+- **VC-SO-R2-F2 · P3 · open**。位置：会话树成员行。新写的「任务 4 在途，任务 5 未开始」是易过期的进度转述，与「成员状态指向各自矩阵」的原则不符，行末已有指向该专题 `tasks.md` 的句子。关闭条件：删去这句，保留提交列表与指向句。
+
+全文没有残留与串行决定矛盾的句子。四项 L0 检查退出 0。没有重评本轮未改动的条款，没有运行测试。
+
+## Round 10 — 2026-12-09
+
+### 📋 独立复评
+
+📊 综合评分 9.3/10
+
+Verdict: FAIL
+
+Completion gate: FAILED
+
+差异复评，请求 `v0100-contract-serial-order-review-03`，评审同 Round 8，Antigravity Gemini 4 Neon high；修复作者 Claude Code Claude Sonnet 5.5，请求 `v0100-contract-serial-order-delta-03`。HEAD `277f6c50`，文档 blob `411542d47412714dad98441d770dd42a1d6b9ab7`，评审开始与结束时相同。相对上一轮的改动只有版本成员表的三行。
+
+### 发现处置
+
+**VC-SO-R2-F1、VC-SO-R2-F2 closed**。`9daf12e3` 已移出设计文档提交并单独注明是合并 `origin/main` 的提交，成员 B 行写明 #6 的未提交实现在分支 `t3/pricing-catalog-freshness`；会话树行删去了任务 4、5 的进度转述。`ad-iw8e` 成员行的「尚无提交、实现在途；修复记录待落地」评审判定保留：该缺陷线没有可指向的成员矩阵，修复记录尚未落地，这句是交代为何没有提交与记录链接的基线说明，且可从仓库核实；修复记录提交后改为登记提交并指向记录。
+
+### 🟡 待修复发现
+
+- **VC-SO-R3-F1 · P3 · open**。位置：计价成员 B 行。写入了本机临时工作树的绝对路径，含用户名且随清理失效，正式文档不得引用；表内其余各行只写分支名与基线提交。关闭条件：删去该路径，只保留分支名与基线提交。该路径出自主控给修复作者的说明。
+
+四项 L0 检查退出 0。
+
+## Round 11 — 2026-12-09
+
+### 📋 独立复评
+
+📊 综合评分 9.6/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+差异复评，请求 `v0100-contract-serial-order-review-04`，评审同 Round 8，Antigravity Gemini 4 Neon high。HEAD `277f6c50`，文档 blob `2a0b17c2aed38ab3d2270ee9524e26042f78bc59`，评审开始与结束时相同。相对上一轮只删去计价成员 B 行里的本机工作树路径；这处删除由主控按 Round 10 的关闭条件直接完成。
+
+**VC-SO-R3-F1 closed**。全文不再含本机绝对路径。Round 8 至 10 的八项发现全部关闭，本轮没有新发现。四项 L0 检查退出 0。没有重评本轮未改动的章节，没有运行测试。
+
+CEv1 对内容状态 `13b992a00b57ab7ec8e40bf001c4dc97a7c1961f0a96308924967d96cb668a7b` 返回 VERIFIED，三项准则全部通过。评审通过后主控勾选文档矩阵的 Review 格，除此之外提交内容与评审的 blob 相同。
