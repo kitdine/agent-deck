@@ -25,7 +25,7 @@ updated: 2026-12-09
 | --- | --- | --- |
 | 1. `acp-root-admission` | [x] | [x] |
 | 2. `acp-source-discovery` | [ ] | [ ] |
-| 3. `acp-watch-refresh` | [ ] | [ ] |
+| 3. `acp-watch-refresh` | [x] | [x] |
 | 4. `acp-acceptance` | [ ] | [ ] |
 
 任务 1 先行，它交付的枚举结果是任务 2 和任务 3 共用的契约。任务 2 和任务 3 都只依赖任务 1，彼此文件不重叠，可以并行。任务 4 在前三项通过评审后进行。
