@@ -286,7 +286,12 @@ func TestServingSnapshotHonorsTheRequestedRecentLimit(t *testing.T) {
 	projected := make([]session.TelemetrySession, 0, 7)
 	for index := range 7 {
 		at := time.Date(2026, 10, 12, 10, index, 0, 0, time.UTC).Format(time.RFC3339)
-		projected = append(projected, session.TelemetrySession{Client: "codex", SessionID: fmt.Sprintf("bg-%d", index), FirstAt: at, LastAt: at})
+		id := fmt.Sprintf("bg-%d", index)
+		if _, err := core.Exec(ctx, `INSERT INTO telemetry_sessions(client,session_id,source_kind,model,first_at,last_at,support_entry,settled_at)
+VALUES('codex',?,?,'',?,?,'fixture',?)`, id, store.TelemetrySessionSourceKind, at, at, at); err != nil {
+			t.Fatal(err)
+		}
+		projected = append(projected, session.TelemetrySession{Client: "codex", SessionID: id, FirstAt: at, LastAt: at})
 	}
 	if err := session.ProjectTelemetrySessions(ctx, sessions.DB, projected); err != nil {
 		t.Fatal(err)

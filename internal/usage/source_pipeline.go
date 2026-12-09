@@ -313,7 +313,7 @@ func (s *Service) commitUnchangedCoverageTx(ctx context.Context, tx *sql.Tx, ent
 	var cursor int64
 	var parserVersion int
 	err := tx.QueryRowContext(ctx, `SELECT cursor,parser_version FROM usage_source_files WHERE path=? AND identity=? AND size=? AND modified_at=? AND changed_at=?`, entry.Path, entry.Identity, entry.Size, entry.ModifiedAt, entry.ChangedAt).Scan(&cursor, &parserVersion)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && usageParserOutdated(parserVersion) {
+	if errors.Is(err, sql.ErrNoRows) || err == nil && usageParserOutdated(entry.Client, parserVersion) {
 		return errUsageSourceChanged
 	}
 	if err != nil {

@@ -410,6 +410,7 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 
 	report := PresentationReport{Available: true, Scopes: make([]PresentationScope, 0, len(presentationClients)), ClientSubtotals: PresentationClientSubtotals{Available: true, Items: []PresentationClientSubtotal{}}, Summary: summary.finish()}
 	report.RequestPricing = buildPricingPresentation(scopes, periods, pricingWindow)
+	report.Summary.Warnings = append(report.Summary.Warnings, pricingWindow.treeWarnings...)
 	sort.Strings(report.Summary.Warnings)
 	for _, scopeName := range presentationClients {
 		report.Scopes = append(report.Scopes, buildPresentationScope(scopeName, scopes[scopeName], periods, start90, today, currentHour))

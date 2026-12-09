@@ -616,6 +616,32 @@ func TestModelsDevUpdateKeepsHistoryAndSelectsOneSnapshot(t *testing.T) {
 	}
 }
 
+func scanUsageWithSharedPlan(t *testing.T, s *Service) map[string]int {
+	t.Helper()
+	ctx := context.Background()
+	sources, err := s.Sources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true})
+	defer coord.Close()
+	if err := coord.AbandonPlan(ingest.ConsumerSession); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := s.PlanForCoordinator(ctx, coord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Coordinator = coord
+	defer func() { s.Coordinator = nil }()
+	coord.Start(ctx)
+	got, err := s.ScanInventory(ctx, plan)
+	if err != nil {
+		t.Fatalf("shared scan = %v, %v", got, err)
+	}
+	return got
+}
+
 func TestModelsDevCodexSettingsOnCompressedAndLazyBackfill(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -659,52 +685,42 @@ func TestModelsDevCodexSettingsOnCompressedAndLazyBackfill(t *testing.T) {
 		t.Fatalf("compressed guardian = %+v, %v", guardian, err)
 	}
 	checkPriceAmount(t, guardian.Invocations[0].APIEquivalent, pricingComplete, "0.000000000", "0.000000000")
-	if _, err := db.Exec(ctx, `UPDATE usage_source_files SET parser_version=9,turn_id=substr(turn_id,1,instr(turn_id,':'))||json_remove(substr(turn_id,instr(turn_id,':')+1),'$.pricing') WHERE path=?`, plain); err != nil {
+	if _, err := db.Exec(ctx, `UPDATE usage_source_files SET parser_version=9,turn_id=substr(turn_id,1,instr(turn_id,':'))||json_remove(substr(turn_id,instr(turn_id,':')+1),'$.pricing','$.rollout') WHERE path=?`, plain); err != nil {
 		t.Fatal(err)
 	}
 	execPricingSQL(t, db, `UPDATE usage_request_facts SET facts_json=json_remove(facts_json,'$.executed_tier','$.pricing_evidence')
 WHERE event_key IN (SELECT event_key FROM usage_events WHERE session_id='plain')`)
 	inventory, err := service.Inventory(ctx)
-	if err != nil || slices.Contains(inventory.Mutated, plain) {
-		t.Fatalf("stable v9 source scheduled for replay: %+v, %v", inventory, err)
+	// v9 could defer a pricing-only backfill. The attribution upgrade needs
+	// the whole source once, even when its bytes have not changed.
+	if err != nil || !slices.Equal(inventory.Mutated, []string{plain}) || !inventory.ParserVersionReread {
+		t.Fatalf("stable v9 source needs exactly one upgrade replay: %+v, %v", inventory, err)
 	}
-	f, err := os.OpenFile(plain, os.O_WRONLY|os.O_APPEND, 0600)
-	if err != nil {
-		t.Fatal(err)
+	if got := scanUsageWithSharedPlan(t, service); got["replaced"] != 1 || got["source_resets"] != 0 {
+		t.Fatalf("shared v9 upgrade should replay the same generation once: %v", got)
 	}
-	if _, err := f.WriteString(call(2) + settings("default") + call(3)); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	sharedScan := func() {
+	assertPlainPricing := func(wants ...string) {
 		t.Helper()
-		sources, err := service.Sources(ctx)
-		if err != nil {
-			t.Fatal(err)
+		result, err := service.PriceInvocations(ctx, InvocationPricingFilter{Client: "codex", SessionID: "plain"})
+		if err != nil || len(result.Invocations) != len(wants) {
+			t.Fatalf("replayed requests = %+v, %v", result, err)
 		}
-		coord := ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true})
-		defer coord.Close()
-		if err := coord.AbandonPlan(ingest.ConsumerSession); err != nil {
-			t.Fatal(err)
-		}
-		plan, err := service.PlanForCoordinator(ctx, coord)
-		if err != nil {
-			t.Fatal(err)
-		}
-		service.Coordinator = coord
-		defer func() { service.Coordinator = nil }()
-		coord.Start(ctx)
-		if got, err := service.ScanInventory(ctx, plan); err != nil || got["errors"] != 0 {
-			t.Fatalf("shared scan = %v, %v", got, err)
+		for i, want := range wants {
+			invocation := result.Invocations[i]
+			checkPriceAmount(t, invocation.APIEquivalent, pricingComplete, want, want)
+			if invocation.Subscription.Channel != "personal_subscription" {
+				t.Fatalf("subscription signal dropped on call %d: %+v", i, invocation.Subscription)
+			}
 		}
 	}
-	sharedScan()
-	result, err := service.PriceInvocations(ctx, InvocationPricingFilter{Client: "codex", SessionID: "plain"})
-	if err != nil || len(result.Invocations) != 3 {
-		t.Fatalf("backfilled requests = %+v, %v", result, err)
+	assertPlainPricing("0.005000000")
+	assertStableUsageScan(t, service)
+	// An inherited meta inside the same rollout cannot reset the verified
+	// owner's execution settings or move its next request.
+	laterMeta := `{"type":"session_meta","payload":{"id":"inherited"}}` + "\n"
+	appendSource(t, plain, strings.TrimSuffix(laterMeta+call(2)+settings("default")+call(3), "\n"))
+	if got := scanUsageWithSharedPlan(t, service); got["imported"] != 2 || got["replaced"] != 0 {
+		t.Fatalf("current checkpoint should import only the appended requests: %v", got)
 	}
 	var version int
 	var cursor string
@@ -712,13 +728,7 @@ WHERE event_key IN (SELECT event_key FROM usage_events WHERE session_id='plain')
 		version != ParserVersion || !strings.Contains(cursor, `"pricing":{"tier":"standard","chatgpt":true}`) {
 		t.Fatalf("shared scan checkpoint version=%d cursor=%q err=%v", version, cursor, err)
 	}
-	for i, want := range []string{"0.005000000", "0.005000000", "0.002500000"} {
-		invocation := result.Invocations[i]
-		checkPriceAmount(t, invocation.APIEquivalent, pricingComplete, want, want)
-		if invocation.Subscription.Channel != "personal_subscription" {
-			t.Fatalf("subscription signal dropped on call %d: %+v", i, invocation.Subscription)
-		}
-	}
+	assertPlainPricing("0.005000000", "0.005000000", "0.002500000")
 }
 
 func TestModelsDevPolicyBoundariesAndChannels(t *testing.T) {

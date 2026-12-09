@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/activity"
+	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
 	"modernc.org/sqlite"
 )
@@ -1506,9 +1507,10 @@ func TestPriceReadPathsKeepQueryCountConstantForLargeFixture(t *testing.T) {
 	if err != nil || len(sessions) != 2 || sessions[0].Tokens["input_tokens"] != 502 || sessions[1].Tokens["input_tokens"] != 501 {
 		t.Fatalf("Sessions = %#v, err:%v", sessions, err)
 	}
-	// Sessions adds one bounded query for session metadata to the shared read.
-	if got := queries.Load(); got != 9 {
-		t.Fatalf("Sessions SQL queries for 1003 events = %d, want 9 snapshot queries", got)
+	// The eight pricing reads also serve Sessions. Four core topology
+	// reads supply its coverage, independent of the number of events.
+	if got := queries.Load(); got != 12 {
+		t.Fatalf("Sessions SQL queries for 1003 events = %d, want 12 snapshot queries", got)
 	}
 }
 
@@ -3828,6 +3830,18 @@ INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,inp
 	if err = database.Close(); err != nil {
 		t.Fatal(err)
 	}
+	home := t.TempDir()
+	for _, id := range []string{"a", "b"} {
+		writeSource(t, filepath.Join(home, ".codex", "sessions", id+".jsonl"), treeMeta(t, id, id, nil))
+	}
+	index, err := store.OpenSessions(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	if _, err := session.Scan(ctx, index.DB, home); err != nil {
+		t.Fatal(err)
+	}
 	countedStore, queries := openQueryCountingStore(t, filepath.Join(state, "agentdeck.sqlite3"))
 	location, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {
@@ -3853,9 +3867,10 @@ INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,inp
 	if len(report.Providers) != 1 || report.Providers[0].Client != "codex" || report.Providers[0].Name != "unknown" || report.Providers[0].Tokens != 750 {
 		t.Fatalf("stats providers = %#v", report.Providers)
 	}
-	// Stats reads the same bounded token pricing snapshot plus tool activity.
-	if got := queries.Load(); got != 9 {
-		t.Fatalf("stats SQL queries for 3 events = %d, want 9", got)
+	// Four core topology reads supplement the existing indexed pricing
+	// snapshot and tool activity. Neither count grows with event volume.
+	if got := queries.Load(); got != 13 {
+		t.Fatalf("stats SQL queries for 3 events = %d, want 13", got)
 	}
 	queries.Store(0)
 	tx, err := countedStore.DB.BeginTx(ctx, nil)
@@ -3891,8 +3906,8 @@ INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,inp
 	if large.Totals.Events != 1003 {
 		t.Fatalf("large stats events = %d, want 1003", large.Totals.Events)
 	}
-	if got := queries.Load(); got != 9 {
-		t.Fatalf("stats SQL queries for 1003 events = %d, want 9", got)
+	if got := queries.Load(); got != 13 {
+		t.Fatalf("stats SQL queries for 1003 events = %d, want 13", got)
 	}
 	queries.Store(0)
 	today, err := service.Stats(ctx, StatsOptions{From: from, To: from.Add(24 * time.Hour), GroupBy: "hour", Metric: "cost", Location: location, Timezone: "Asia/Shanghai"})
@@ -3953,6 +3968,7 @@ INSERT INTO usage_tool_calls(activity_key,client,session_id,model,tool_name,star
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedVerifiedCodexRoots(t, database, "c", "u")
 	from := time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC)
 	report, err := New(database, "").Stats(ctx, StatsOptions{From: from, To: from.AddDate(0, 0, 1), GroupBy: "day", Metric: "tokens", Location: time.UTC, Timezone: "UTC"})
 	if err != nil {
@@ -4167,6 +4183,7 @@ INSERT INTO usage_sessions(client,session_id,first_at,last_at) VALUES
 ('codex','unpriced','2026-07-13T02:00:00Z','2026-07-13T02:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
+	seedVerifiedCodexRoots(t, database, "priced", "unpriced")
 	report, err := service.Stats(ctx, StatsOptions{From: time.Date(2026, 7, 13, 0, 0, 0, 0, time.UTC), To: time.Date(2026, 7, 14, 0, 0, 0, 0, time.UTC), GroupBy: "day", Metric: "cost", Location: time.UTC, Timezone: "UTC"})
 	if err != nil {
 		t.Fatal(err)
@@ -4262,6 +4279,7 @@ INSERT INTO usage_tool_calls(activity_key,client,session_id,model,tool_name,star
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedVerifiedCodexRoots(t, database, "unknown-session", "estimated-session", "exact-session")
 	report, err := New(database, "").Stats(ctx, StatsOptions{
 		From:    time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC),
 		To:      time.Date(2026, 7, 21, 0, 0, 0, 0, time.UTC),

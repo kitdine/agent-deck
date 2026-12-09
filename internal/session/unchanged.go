@@ -57,7 +57,7 @@ func unchangedSourceSet(ctx context.Context, db *sql.DB, paths []source, fullSet
 			continue
 		}
 		if !found || identity != src.identity || size != src.size || (!ingest.CompressedIdentity(identity) && cursor != size) ||
-			modified != src.modifiedAt || changed != src.changedAt || priority != int64(src.priority) || parser != ParserVersion {
+			modified != src.modifiedAt || changed != src.changedAt || priority != int64(src.priority) || parser != sourceParserVersion(src.client) {
 			return false, nil
 		}
 		if src.native != nil {

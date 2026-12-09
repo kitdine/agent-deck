@@ -470,8 +470,8 @@ func (s Service) sessionScopeView(ctx context.Context, core *store.Store, coreEr
 		return unavailableSessionScopeView(defaults, selection, sessionorigin.PublicationReasonGenerationUnavailable)
 	}
 	publication := sessionorigin.NewPublication(snapshot, now)
-	recent := make([]SessionScopeRecent, 0, min(request.RecentLimit, len(snapshot.Sessions)))
-	for _, value := range snapshot.Sessions[:min(request.RecentLimit, len(snapshot.Sessions))] {
+	recent := make([]SessionScopeRecent, 0, min(request.RecentLimit, len(snapshot.Roots)))
+	for _, value := range snapshot.Roots[:min(request.RecentLimit, len(snapshot.Roots))] {
 		recent = append(recent, SessionScopeRecent{
 			RecentSession: RecentSession{
 				Client: value.Client, SessionID: value.SessionID,
@@ -483,25 +483,25 @@ func (s Service) sessionScopeView(ctx context.Context, core *store.Store, coreEr
 		})
 	}
 	counts := SessionScopeCounts{
-		Sessions: snapshot.Counts.Sessions, Projects: snapshot.Counts.Projects,
-		MissingDurationCount: snapshot.Counts.MissingDurationCount,
+		Sessions: snapshot.RootCounts.Sessions, Projects: snapshot.RootCounts.Projects,
+		MissingDurationCount: snapshot.RootCounts.MissingDurationCount,
 	}
-	if snapshot.Counts.Sessions == 0 || snapshot.Counts.MissingDurationCount < snapshot.Counts.Sessions {
-		known := snapshot.Counts.KnownDurationMS
+	if snapshot.RootCounts.Sessions == 0 || snapshot.RootCounts.MissingDurationCount < snapshot.RootCounts.Sessions {
+		known := snapshot.RootCounts.KnownDurationMS
 		counts.KnownDurationMS = &known
 	}
-	projects := snapshot.Projects[:min(SessionScopeProjectLimit, len(snapshot.Projects))]
+	projects := snapshot.RootProjects[:min(SessionScopeProjectLimit, len(snapshot.RootProjects))]
 	var more SessionScopeProjectsMore
-	for _, project := range snapshot.Projects[len(projects):] {
+	for _, project := range snapshot.RootProjects[len(projects):] {
 		more.Projects++
 		more.Sessions += project.Sessions
 	}
-	reasons := make([]string, 0, len(snapshot.CoverageGaps))
-	for reason := range snapshot.CoverageGaps {
+	reasons := make([]string, 0, len(snapshot.RootCoverageGaps))
+	for reason := range snapshot.RootCoverageGaps {
 		reasons = append(reasons, reason)
 	}
 	sort.Strings(reasons)
-	unknown := snapshot.UnknownCount
+	unknown := snapshot.RootUnknownCount
 	id, generatedAt := publication.ID, publication.GeneratedAt
 	return SessionScopeView{
 		Available: true, Default: defaults, Selection: selection,

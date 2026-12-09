@@ -64,6 +64,8 @@ func (r *partialFacts) mergeTitles(custom, generated string) {
 type repairState struct {
 	Checkpoint    string                   `json:"checkpoint,omitempty"`
 	Current       string                   `json:"current,omitempty"`
+	TreeOwner     string                   `json:"codex_tree_owner,omitempty"`
+	TreeFromHead  bool                     `json:"codex_tree_from_head,omitempty"`
 	SourceProject string                   `json:"source_project,omitempty"`
 	ProjectID     string                   `json:"project_id,omitempty"`
 	ProjectRank   int                      `json:"project_rank,omitempty"`
@@ -204,7 +206,11 @@ func (s *repairSource) restart() {
 func (r *FactRepair) merge(read partialFacts) {
 	r.partialFacts.FirstAt = earliestTime(r.partialFacts.FirstAt, read.FirstAt)
 	r.Facts |= read.Facts
-	r.ParentID = first(r.ParentID, read.ParentID)
+	if read.Facts&FactCodexTreeParent != 0 {
+		r.ParentID = read.ParentID
+	} else {
+		r.ParentID = first(r.ParentID, read.ParentID)
+	}
 	r.mergeTitles(read.CustomTitle, read.AITitle)
 	if read.Project != "" && read.ProjectPriority > r.ProjectPriority {
 		r.Project, r.ProjectPriority = read.Project, read.ProjectPriority
@@ -363,6 +369,9 @@ func fileSignature(info fs.FileInfo) string {
 // read consumes whole records, or saves the bounded projection of a long
 // record so the next visit can continue where it stopped.
 func (s *repairSource) read(ctx context.Context, deadline time.Time, input io.Reader, file *os.File, size int64, plain bool) (bool, error) {
+	if s.offset == 0 {
+		s.state.TreeFromHead = true
+	}
 	if plain {
 		if _, err := input.(io.Seeker).Seek(s.offset, io.SeekStart); err != nil {
 			return false, err
@@ -458,6 +467,11 @@ func (s *repairSource) consumeRecord(v map[string]any) {
 	id, _, meta := extract(s.client, v, s.state.Current)
 	if id != "" {
 		s.state.Current = id
+	}
+	// An older interrupted repair did not retain the first-meta witness.
+	// Leave its relationship to the normal versioned source read.
+	if s.state.TreeFromHead {
+		observeTreeOwner(s.client, v, &s.state.TreeOwner, &meta)
 	}
 	if row := s.rows[s.state.Current]; row != nil {
 		row.merge(partialFacts{FirstAt: meta.FirstAt, Facts: meta.facts, Project: meta.Project, ProjectPriority: meta.projectPriority,

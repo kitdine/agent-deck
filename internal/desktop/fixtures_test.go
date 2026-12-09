@@ -16,6 +16,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/usage"
 )
 
 // fixtureNow is the instant every canonical fixture is generated at, so the
@@ -205,6 +206,19 @@ func buildCompleteFixture(t *testing.T) string {
 		{client: "claude", session: "claude-week", at: "2026-08-09T09:00:00Z", model: "claude-opus-5", input: 150, output: 30, activityKind: "conversation", activitySub: "exploration", toolKind: "read"},
 		{client: "claude", session: "claude-month", at: "2026-07-25T09:00:00Z", model: "claude-opus-5", input: 90, output: 18, activityKind: "delegation", activitySub: "workflow", toolKind: "other"},
 	})
+	// The monthly Codex request contributes usage while its conversation
+	// is outside the searchable index. Retain the usage cursor's verified
+	// root witness, as a normal source scan would.
+	core, err := store.Open(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = core.Exec(t.Context(), `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,turn_id,parser_version)
+VALUES('fixture-codex-month','fixture-codex-month',0,0,'','codex-month',
+'codex-signal-cursor:{"rollout":{"meta":{"owner":"codex-month","role":"root"}}}',?)`, usage.ParserVersion)
+	if closeErr := core.Close(); err != nil || closeErr != nil {
+		t.Fatalf("seed usage-only root: %v %v", err, closeErr)
+	}
 	seedSessions(t, root, []sessionSeed{
 		{client: "codex", id: "codex-today", project: "/Users/example/private/agent-deck", model: "gpt-5", first: "2026-08-13T08:00:00Z", last: "2026-08-13T09:00:00Z"},
 		{client: "codex", id: "codex-other", project: "/Users/example/private/other/agent-deck", model: "gpt-5", first: "2026-08-13T09:10:00Z", last: "2026-08-13T09:40:00Z"},
@@ -391,9 +405,13 @@ func seedSessions(t *testing.T, root string, seeds []sessionSeed) {
 		t.Fatalf("seed session source: %v", err)
 	}
 	for _, seed := range seeds {
+		var facts session.RecordFacts
+		if seed.client == "codex" {
+			facts = session.FactCodexTreeRoot
+		}
 		if _, err = index.DB.ExecContext(ctx,
-			`INSERT INTO session_metadata(source_path,client,session_id,project,model,parser_version,first_at,last_at) VALUES(?,?,?,?,?,?,?,?)`,
-			"/private/source.jsonl", seed.client, seed.id, seed.project, seed.model, session.ParserVersion, seed.first, seed.last,
+			`INSERT INTO session_metadata(source_path,client,session_id,project,model,parser_version,first_at,last_at,record_facts) VALUES(?,?,?,?,?,?,?,?,?)`,
+			"/private/source.jsonl", seed.client, seed.id, seed.project, seed.model, session.ParserVersion, seed.first, seed.last, facts,
 		); err != nil {
 			index.Close()
 			t.Fatalf("seed session metadata: %v", err)

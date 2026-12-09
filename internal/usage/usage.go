@@ -38,6 +38,8 @@ var bundledCatalog []byte
 const (
 	bundledCatalogSourceURL       = "bundled://agentdeck/model-prices.json"
 	legacyBundledCatalogSourceURL = "bundled://config/model-prices.json"
+	// ParserVersion 12 repairs Codex opening coverage and persists pairing tails.
+	// ParserVersion 11 rebuilds Codex sources with canonical rollout attribution.
 	// ParserVersion 10 records Codex service tier and Guardian facts on new or changed sources.
 	// ParserVersion 9 records the pricing facts of each request. Sources of both
 	// clients are read once so that requests stored by an earlier version gain
@@ -57,8 +59,9 @@ const (
 	// read-shaped shell flag used by workflow rework metrics. Version 5 sources
 	// must be re-read after schema v21 replaces the reserved signal table, or an
 	// upgraded store would expose empty signals until every source changed.
-	ParserVersion      = 10
-	usageParserVersion = ParserVersion
+	ParserVersion                = 12
+	usageParserVersion           = ParserVersion
+	codexRolloutOwnershipVersion = 11
 	// sessionStartLayout is RFC3339 with the fraction always written to nine
 	// digits. time.RFC3339Nano drops trailing zeros, which makes its lexical
 	// order disagree with time order inside a second — "…00Z" sorts after
@@ -115,6 +118,7 @@ type ModelCoverage struct {
 }
 
 type SessionSummary struct {
+	SessionTree          *SessionTreeProjection `json:"-"`
 	QuotaValuation       *quota.ValuationResult `json:"quota_valuation,omitempty"`
 	Pricing              *PricingReport         `json:"pricing,omitempty"`
 	Client               string                 `json:"client"`
@@ -141,6 +145,7 @@ type StatsOptions struct {
 	Timezone string
 	Location *time.Location
 	Activity bool
+	Sessions *SessionFilter
 }
 
 type StatsRange struct {
@@ -364,7 +369,9 @@ type Service struct {
 	// ClientProcesses is injectable so overlap handling has deterministic tests.
 	ClientProcesses         func(string) ([]int, error)
 	beforeSessionRouteWrite func()
-	eventsRangeReads        atomic.Int64 // stored-event range reads, for projection tests
+	beforeTreeVerify        func(attempt int) // tests interleave writes before a tree read is verified
+	afterTreeVerify         func(attempt int) // tests interleave writes after it is verified, before the rest of the read
+	eventsRangeReads        atomic.Int64      // stored-event range reads, for projection tests
 	Stat                    func(string) (os.FileInfo, error)
 	Open                    func(string) (SourceFile, error)
 	MachineIdentity         func(context.Context) (string, error)
@@ -900,7 +907,7 @@ func (s *Service) Inventory(ctx context.Context) (Inventory, error) {
 		case entry.readError != nil:
 			inventory.Mutated = append(inventory.Mutated, entry.Path)
 			inventory.hidden = append(inventory.hidden, entry.Path)
-		case usageParserOutdated(previous.parserVersion):
+		case usageParserOutdated(entry.Client, previous.parserVersion):
 			inventory.Mutated = append(inventory.Mutated, entry.Path)
 			if previous.parserVersion != replayParserVersion && entry.Stable && previous.identity == entry.Identity && previous.size == entry.Size && previous.modified == entry.ModifiedAt && previous.changedAt == entry.ChangedAt {
 				parserVersionRereads++
@@ -1003,7 +1010,7 @@ func (s *Service) plannedAppendStart(ctx context.Context, entry InventoryEntry) 
 	if err != nil {
 		return 0, err
 	}
-	if identity != entry.Identity || sourceNeedsPricingReplay(entry.Client, parserVersion, true) || cursor <= 0 || cursor >= entry.Size {
+	if identity != entry.Identity || usageParserOutdated(entry.Client, parserVersion) || cursor <= 0 || cursor >= entry.Size {
 		return 0, nil
 	}
 	file, err := s.open(entry.Path)
@@ -1109,7 +1116,7 @@ func (s *Service) scanFileMode(ctx context.Context, entry InventoryEntry, forceR
 		return prepared.r, err
 	}
 	defer release()
-	if entry.native.SummaryOnly() {
+	if entry.Client == "codex" || entry.native.SummaryOnly() {
 		current, err := s.checkpointCurrent(ctx, tx, prepared)
 		if err != nil {
 			return prepared.r, err
@@ -1149,6 +1156,8 @@ type preparedSource struct {
 	state                       parseState
 	priorStarted                string
 	events                      []Event
+	codexResponses              map[string][]codexResponseCandidate
+	codexTailPair               *codexTailPair
 	tools                       []activity.Record
 	// facts are the committed requests a backfill read again.
 	facts            []Event
@@ -1199,12 +1208,12 @@ func (p *preparedSource) close() {
 
 // rows is the writer's work estimate for transaction sizing.
 func (p *preparedSource) rows() int {
-	return len(p.facts) + len(p.events) + len(p.tools) + len(p.state.signals) + 1
+	return len(p.facts) + len(p.events) + len(p.codexResponses) + len(p.tools) + len(p.state.signals) + 1
 }
 
 // weight estimates the result's resident bytes for the admission budget.
 func (p *preparedSource) weight() int64 {
-	return int64(len(p.facts)+len(p.events)+len(p.tools)+len(p.state.signals))*512 + p.readBytes
+	return int64(p.rows())*512 + p.readBytes
 }
 
 // usageCheckpoint is the committed per-source state a reduce starts from. The
@@ -1270,7 +1279,12 @@ func standaloneRollout(entry InventoryEntry, previous usageCheckpoint) bool {
 		ingest.CompressedIdentity(previous.identity) || previous.changed < 0)
 }
 
-func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, forceRebuild bool, coordinator *ingest.Coordinator) (p *preparedSource, err error) {
+func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, forceRebuild bool, coordinator *ingest.Coordinator) (*preparedSource, error) {
+	return s.prepareSourceWithOpeningProofs(ctx, entry, forceRebuild, coordinator, nil)
+}
+
+func (s *Service) prepareSourceWithOpeningProofs(ctx context.Context, entry InventoryEntry, forceRebuild bool,
+	coordinator *ingest.Coordinator, openingProofs map[string]int64) (p *preparedSource, err error) {
 	finishPrepare := perftrace.Span(perftrace.UsagePrepare)
 	defer finishPrepare()
 	p = &preparedSource{entry: entry, forceRebuild: forceRebuild, r: newSourceStats()}
@@ -1339,10 +1353,7 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 	p.checkpoint = checkpoint
 	oldIdentity, oldSize, oldModified, oldChanged, oldHash := checkpoint.identity, checkpoint.size, checkpoint.modified, checkpoint.changed, checkpoint.hash
 	activityParser.SetMachineIdentity(s.activityMachineIdentity(ctx))
-	// Version 9 is safe for untouched sources. Enrich Codex facts lazily
-	// when a source already needs an append or a replay.
-	metadataChanged := oldIdentity != entry.Identity || oldSize != entry.Size || oldModified != entry.ModifiedAt || oldChanged != entry.ChangedAt || !entry.Stable
-	parserOutdated := found && sourceNeedsPricingReplay(client, checkpoint.parserVersion, metadataChanged)
+	parserOutdated := found && usageParserOutdated(client, checkpoint.parserVersion)
 	stableMetadata := found && !parserOutdated && entry.Stable && oldChanged != 0 && oldChanged == entry.ChangedAt && oldIdentity == entry.Identity && oldSize == entry.Size && oldModified == entry.ModifiedAt
 	if !forceRebuild && stableMetadata {
 		if coordinator != nil {
@@ -1359,21 +1370,8 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 	backfill := parserOutdated && !reparse && !forceRebuild
 	factsEnd, facts := int64(0), []Event(nil)
 	factsState := parseState{codexCumulative: map[string]map[string]int64{}}
-	consume := func(value map[string]any, malformed bool, recordOffset int64) {
-		if recordOffset < factsEnd {
-			if !malformed {
-				if ev, ok := parse(client, value, &factsState, path, recordOffset); ok && ev.Key != "" {
-					facts = append(facts, ev)
-				}
-				state.codexProducerVersion = factsState.codexProducerVersion
-				state.codexPricing = factsState.codexPricing
-			}
-			return
-		}
-		if malformed {
-			r["malformed"]++
-			return
-		}
+	codex := codexSourceReducer{state: &state, path: path, fromCursor: cursor > 0, openingProofs: openingProofs}
+	emit := func(value map[string]any, recordOffset int64) {
 		// Claude only: Codex encodes its session creation time in a UUIDv7 id and
 		// its branch of the judgement is unchanged, so nothing reads this for it.
 		if client == "claude" && state.startedAt == "" {
@@ -1384,7 +1382,16 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 			}
 		}
 		ev, ok := parse(client, value, &state, path, recordOffset)
-		toolActivities = append(toolActivities, activityParser.Parse(value, recordOffset)...)
+		if client == "codex" {
+			codex.observe(value, recordOffset, ev)
+			activityParser.SetContext(state.session, state.turn, state.model)
+			activityParser.SetTurnIndex(state.turnIndex)
+			if value["type"] != "session_meta" && value["type"] != "turn_context" {
+				toolActivities = append(toolActivities, activityParser.Parse(value, recordOffset)...)
+			}
+		} else {
+			toolActivities = append(toolActivities, activityParser.Parse(value, recordOffset)...)
+		}
 		if !ok {
 			if looksLikeUsage(client, value) {
 				r["unsupported_usage"]++
@@ -1392,9 +1399,35 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 			} else {
 				r["ignored_non_usage"]++
 			}
-		} else if ev.Key != "" {
+		} else if ev.Key != "" && client != "codex" {
 			events = append(events, ev)
 		}
+	}
+	consume := func(value map[string]any, malformed bool, recordOffset int64) {
+		if recordOffset < factsEnd {
+			if !malformed {
+				if ev, ok := parse(client, value, &factsState, path, recordOffset); ok && ev.Key != "" {
+					facts = append(facts, ev)
+				}
+			}
+			return
+		}
+		if malformed {
+			r["malformed"]++
+			if client == "codex" {
+				state.codexRollout.Ordinal++
+			}
+			return
+		}
+		if client == "codex" {
+			codex.accept(value, recordOffset, emit)
+		} else {
+			emit(value, recordOffset)
+		}
+	}
+	replayCodex := func() (*preparedSource, error) {
+		p.close()
+		return s.prepareSourceWithOpeningProofs(ctx, entry, true, nil, codex.openingProofs)
 	}
 	if standaloneRollout(entry, checkpoint) {
 		if coordinator != nil {
@@ -1416,7 +1449,7 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 		fullReplay := forceRebuild || reappeared || reparse
 		backfill = backfill && !reappeared
 		generationChanged := oldIdentity != entry.Identity || oldSize != entry.Size || oldChanged != entry.ChangedAt || oldModified != entry.ModifiedAt
-		tryPrefix := found && !reparse && (generationChanged || !forceRebuild && !backfill)
+		tryPrefix := found && (generationChanged || !reparse && !forceRebuild && !backfill)
 		if tryPrefix {
 			capture, err = read(cursor, func(proof ingest.PrefixProof) bool {
 				return ingest.MatchPrefix(oldHash, proof, false)
@@ -1433,6 +1466,7 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 			capture, err = read(0, nil, true)
 		case !tryPrefix || fullReplay || sourceMutated:
 			state = parseState{codexCumulative: map[string]map[string]int64{}}
+			codex = codexSourceReducer{state: &state, path: path, openingProofs: openingProofs}
 			activityParser = activity.NewParser(client, path)
 			activityParser.SetMachineIdentity(s.activityMachineIdentity(ctx))
 			capture, err = read(0, nil, true)
@@ -1446,6 +1480,14 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 		if err != nil {
 			return p, ingest.SourceFailure(entry.source(), err)
 		}
+		events, p.codexResponses = codex.reduce()
+		if codex.revisit {
+			if err = capture.Validate(); err != nil {
+				return p, err
+			}
+			return replayCodex()
+		}
+		p.codexTailPair = codex.tailPair
 		p.found, p.reset, p.sourceMutated = found, reset, sourceMutated
 		p.state, p.priorStarted, p.events, p.tools = state, priorStarted, events, toolActivities
 		p.facts, p.cursor = facts, capture.Cursor
@@ -1489,9 +1531,11 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 		oldAnchor, _, _ := ingest.UnpackPrefix(oldHash)
 		appendOnly = hash(previousAnchor) == oldAnchor
 	}
-	// A backfill derives facts from the whole prefix, so a recorded digest of
-	// it must still match.
-	if _, digest, _ := ingest.UnpackPrefix(oldHash); appendOnly && backfill && digest != "" {
+	// Anything rebuilding the committed prefix can check its full proof.
+	// Matching the trailing anchor alone would let an earlier rewrite keep
+	// the previous generation's run bindings during an upgrade.
+	checkFullPrefix := backfill || client == "codex" && (reparse || forceRebuild)
+	if _, digest, _ := ingest.UnpackPrefix(oldHash); appendOnly && checkFullPrefix && digest != "" {
 		observed, digestErr := ingest.ExtendPrefix(ctx, file, 0, cursor, "")
 		if digestErr != nil {
 			return p, digestErr
@@ -1503,6 +1547,7 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 	if reset {
 		cursor = 0
 		state = parseState{codexCumulative: map[string]map[string]int64{}}
+		codex = codexSourceReducer{state: &state, path: path, openingProofs: openingProofs}
 		activityParser = activity.NewParser(client, path)
 		activityParser.SetMachineIdentity(s.activityMachineIdentity(ctx))
 		if sourceMutated {
@@ -1576,6 +1621,13 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 	}
 	if err = p.validateCaptured(); err != nil {
 		return p, err
+	}
+	if client == "codex" {
+		events, p.codexResponses = codex.reduce()
+		if codex.revisit {
+			return replayCodex()
+		}
+		p.codexTailPair = codex.tailPair
 	}
 	// A cursor is always the end of a complete record.  The unfinished suffix is
 	// deliberately re-read next time, so an interrupted write cannot be skipped.
@@ -1769,9 +1821,12 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 		if err != nil {
 			return err
 		}
+		preservedBindings = slices.DeleteFunc(preservedBindings, func(binding eventRunBinding) bool {
+			return codexResponseDigest(binding.eventKey) != ""
+		})
 	}
 	if reset {
-		if _, err = tx.ExecContext(ctx, "DELETE FROM usage_events WHERE source_path=?", path); err != nil {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM usage_events WHERE source_path=? AND event_key NOT GLOB 'codex:response:*'", path); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, "DELETE FROM usage_tool_calls WHERE source_path=?", path); err != nil {
@@ -1801,6 +1856,11 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	rejectedOffsets, err := publishFacts(ctx, tx, path, p.sourceThreads(), !found && entry.native == nil, p.events, p.tools, r)
 	if err != nil {
 		return err
+	}
+	if client == "codex" {
+		if err = publishCodexResponses(ctx, tx, p, affected); err != nil {
+			return err
+		}
 	}
 	for _, signal := range state.signals {
 		if rejectedOffsets[signal.sourceOffset] {
@@ -1951,8 +2011,9 @@ type parseState struct {
 	// threadSeen and thread hold the source's own identity: the payload.id of
 	// the first session_meta this parse read. Later session_meta records, such
 	// as history a thread inherited, never replace it.
-	threadSeen bool
-	thread     string
+	threadSeen   bool
+	thread       string
+	codexRollout codexRolloutCursor
 	// signals accumulates the reduction of each turn-opening message seen in
 	// this scan. Only the reduction is kept, per Decision 2; the text does not
 	// leave the parse call that read it.
@@ -2073,27 +2134,19 @@ func parse(client string, v map[string]any, state *parseState, path string, offs
 		p, _ := v["payload"].(map[string]any)
 		typ, _ := v["type"].(string)
 		if typ == "session_meta" {
+			meta := ingest.ReadCodexRolloutMeta(p)
+			if meta.Owner == "" {
+				return Event{}, false
+			}
 			if !state.threadSeen {
-				id, _ := p["id"].(string)
 				state.threadSeen = true
-				state.thread, _ = store.NormalizeThreadID(id)
+				state.thread, _ = store.NormalizeThreadID(stringValue(p, "id"))
 			}
-			session, _ := p["session_id"].(string)
-			if session == "" {
-				session, _ = p["id"].(string)
-			}
-			if session != "" && session != state.session {
-				state.turn, state.turnIndex = "", 0
-				state.codexHasSignal, state.codexOutput, state.codexAwaitingContext = false, false, false
-				state.codexPricing = codexPricingCursor{}
-			}
-			state.session = session
+			state.session = meta.Owner
+			state.turn, state.turnIndex = "", 0
+			state.codexHasSignal, state.codexOutput, state.codexAwaitingContext = false, false, false
+			state.codexPricing = codexPricingCursor{Guardian: meta.Role == "guardian"}
 			state.codexProducerVersion = requestProducerVersion(stringValue(p, "cli_version"))
-			if stringValue(p, "thread_source") == "guardian_review" {
-				source, _ := p["source"].(map[string]any)
-				subagent, _ := source["subagent"].(map[string]any)
-				state.codexPricing.Guardian = stringValue(subagent, "other") == "guardian"
-			}
 			return Event{}, false
 		}
 		if typ == "event_msg" && p["type"] == "thread_settings_applied" && state.session != "" {
@@ -2101,7 +2154,7 @@ func parse(client string, v map[string]any, state *parseState, path string, offs
 			return Event{}, false
 		}
 		if typ == "turn_context" {
-			turn, _ := p["turn_id"].(string)
+			turn := ingest.CodexRecordID(p["turn_id"])
 			if turn != "" && turn != state.turn {
 				state.turnIndex++
 				state.codexOutput, state.codexAwaitingContext = false, false
@@ -2333,8 +2386,10 @@ func restoreEventRunBindingsForSourceRange(ctx context.Context, tx *sql.Tx, path
 		FROM usage_events e
 		JOIN usage_run_sources r ON r.path=e.source_path
 		JOIN usage_runs u ON u.id=r.run_id AND u.client=e.client
+		LEFT JOIN usage_request_facts f ON f.event_key=e.event_key
 		WHERE e.source_path=? AND r.end_offset IS NOT NULL AND e.source_offset>=r.start_offset AND e.source_offset<r.end_offset
 		AND (r.start_hash<>'' OR rtrim(e.event_at,'Z')>=rtrim(u.started_at,'Z'))
+		AND `+codexMeasuredSQL+` AND `+codexExecutionSQL+`
 		ORDER BY r.run_id,e.source_offset,e.event_key`, path)
 	return err
 }
@@ -2361,10 +2416,18 @@ func rebuildSessions(ctx context.Context, tx *sql.Tx, affected map[string][2]str
 ON CONFLICT(client,session_id) DO UPDATE SET first_at=excluded.first_at,last_at=excluded.last_at,started_at=excluded.started_at
 WHERE (usage_sessions.first_at,usage_sessions.last_at,usage_sessions.started_at) IS NOT (excluded.first_at,excluded.last_at,excluded.started_at)`
 	for _, pair := range affected {
-		// A session can span several transcripts — subagent files carry the same
-		// session id — and every one of them opens after the session did, so the
-		// earliest observation is the session's own start.
+		// The span follows the executing session, including when a stored
+		// requester anchor holds an independent Guardian subtotal.
+		own := ` FROM usage_events e WHERE e.client=? AND e.session_id=?`
 		query := `INSERT INTO usage_sessions(client,session_id,first_at,last_at,started_at) SELECT client,session_id,MIN(event_at),MAX(event_at),COALESCE((SELECT MIN(f.session_started_at) FROM usage_source_files f WHERE f.session_id=? AND f.session_started_at<>''),'') FROM usage_events WHERE client=? AND session_id=? GROUP BY client,session_id`
+		if pair[0] == "codex" {
+			own = ` FROM usage_events e LEFT JOIN usage_request_facts f USING(event_key)
+WHERE e.client=? AND e.session_id=? AND ` + codexMeasuredSQL + ` AND ` + codexExecutionSQL
+			query = `INSERT INTO usage_sessions(client,session_id,first_at,last_at,started_at)
+SELECT e.client,e.session_id,MIN(e.event_at),MAX(e.event_at),
+COALESCE((SELECT MIN(s.session_started_at) FROM usage_source_files s WHERE s.session_id=? AND s.session_started_at<>''),'')` +
+				own + ` GROUP BY e.client,e.session_id`
+		}
 		if pair[0] == ingest.Antigravity {
 			// The adapter writes canonical UTC. Remove the suffix for ordering
 			// so a whole second sorts before any fraction of that second.
@@ -2385,7 +2448,7 @@ FROM usage_events WHERE client=? AND session_id=? GROUP BY client,session_id`
 		// No aggregate row means either an unchanged session or no remaining
 		// events. Only the latter removes the prior row and invalidates views.
 		if changed == 0 {
-			if _, err = tx.ExecContext(ctx, `DELETE FROM usage_sessions WHERE client=? AND session_id=? AND NOT EXISTS(SELECT 1 FROM usage_events WHERE client=? AND session_id=?)`, pair[0], pair[1], pair[0], pair[1]); err != nil {
+			if _, err = tx.ExecContext(ctx, `DELETE FROM usage_sessions WHERE client=? AND session_id=? AND NOT EXISTS(SELECT 1`+own+`)`, pair[0], pair[1], pair[0], pair[1]); err != nil {
 				return err
 			}
 		}
@@ -2457,6 +2520,9 @@ func (s *Service) finishMissingSources(ctx context.Context, inventory Inventory)
 		if _, err = tx.ExecContext(ctx, `UPDATE usage_source_files SET parser_version=? WHERE path IN (SELECT value FROM json_each(?)) AND session_id IN (SELECT session_id FROM (`+missingSessionsSQL+`) WHERE client=?)`, replayParserVersion, string(encoded), "[]", client); err != nil {
 			return err
 		}
+	}
+	if err = retireMissingCodexRepresentations(ctx, tx); err != nil {
+		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE usage_source_files SET changed_at=-2 WHERE changed_at=-1`); err != nil {
 		return err
@@ -2890,7 +2956,13 @@ func (s *Service) EndRun(ctx context.Context, runID int64, client string, start 
 	if _, err = tx.ExecContext(ctx, `UPDATE usage_run_sources SET end_offset=(SELECT cursor FROM usage_source_files f WHERE f.path=usage_run_sources.path),end_hash=(SELECT prefix_hash FROM usage_source_files f WHERE f.path=usage_run_sources.path) WHERE run_id=?`, runID); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO usage_run_bindings(event_key,run_id) SELECT e.event_key,? FROM usage_events e JOIN usage_run_sources r ON r.run_id=? AND r.path=e.source_path WHERE e.client=? AND e.source_offset>=r.start_offset AND e.source_offset<r.end_offset AND (r.start_hash<>'' OR rtrim(e.event_at,'Z')>=rtrim(?,'Z'))`, runID, runID, client, start.UTC().Format(time.RFC3339Nano)); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO usage_run_bindings(event_key,run_id)
+		SELECT e.event_key,? FROM usage_events e
+		JOIN usage_run_sources r ON r.run_id=? AND r.path=e.source_path
+		LEFT JOIN usage_request_facts f ON f.event_key=e.event_key
+		WHERE e.client=? AND e.source_offset>=r.start_offset AND e.source_offset<r.end_offset
+		AND (r.start_hash<>'' OR rtrim(e.event_at,'Z')>=rtrim(?,'Z'))
+		AND `+codexMeasuredSQL+` AND `+codexExecutionSQL, runID, runID, client, start.UTC().Format(time.RFC3339Nano)); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE usage_runs SET ended_at=? WHERE id=? AND ended_at IS NULL", end.Format(time.RFC3339Nano), runID)
@@ -2990,6 +3062,9 @@ func processAlive(pid int) bool {
 
 type storedEvent struct {
 	Event
+	treeScope     string
+	treeRoot      string
+	treeCounted   bool
 	runID         sql.NullInt64
 	runExact      sql.NullInt64
 	runMultiplier sql.NullString
@@ -3145,7 +3220,11 @@ func (a *statsAccumulator) addWithParsedCosts(event storedEvent, result Result, 
 		a.cacheWrite1h += event.Tokens["cache_write_1h_tokens"]
 	}
 	a.events++
-	a.sessions[event.Client+"\x00"+event.SessionID] = struct{}{}
+	if !event.treeCounted {
+		a.sessions[event.Client+"\x00"+event.SessionID] = struct{}{}
+	} else if event.treeRoot != "" {
+		a.sessions[event.Client+"\x00"+event.treeRoot] = struct{}{}
+	}
 	for _, component := range result.Unpriced {
 		a.missing[component] = struct{}{}
 	}
@@ -3943,6 +4022,11 @@ func exactRunRoute(event storedEvent) (provider, multiplier string, err error) {
 }
 
 func (r readPriceResolver) priceForEvent(event storedEvent) (eventAttribution, error) {
+	if event.Facts != nil && event.Facts.codexResponse != nil && event.Facts.codexResponse.Scope != codexExecution {
+		// The identified requester anchors a subtotal. It does not identify
+		// the execution channel of a forwarded response.
+		return unattributedPricingRoute(), nil
+	}
 	attribution := unattributedPricingRoute()
 	if event.Client == ingest.Antigravity {
 		return attribution, nil
@@ -3979,7 +4063,19 @@ func (r readPriceResolver) priceForEvent(event storedEvent) (eventAttribution, e
 	return attribution, nil
 }
 
+// Stats follows a serving vector that moves under its tree capture, at most
+// MaxTreeReadRetries times; the scan of an attempt starts only once its
+// capture is verified.
 func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport, error) {
+	var report StatsReport
+	err := rereadTree(func(attempt int) (err error) {
+		report, err = s.readStats(ctx, options, attempt)
+		return err
+	})
+	return report, err
+}
+
+func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt int) (StatsReport, error) {
 	location := options.Location
 	if location == nil {
 		location = time.Local
@@ -3998,6 +4094,13 @@ func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport,
 		return StatsReport{}, err
 	}
 	defer read.tx.Rollback()
+	var graph usageTreeRead
+	if options.Client == "" || options.Client == "codex" {
+		graph, err = s.readVerifiedTree(ctx, read, attempt, nil)
+		if err != nil {
+			return StatsReport{}, err
+		}
+	}
 	ruleSet := read.rules.digest
 	timeline := read.resolver.timeline
 	total := newStatsAccumulator()
@@ -4009,7 +4112,20 @@ func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport,
 	sessions := map[string]*statsSessionAccumulator{}
 	modelActivity := map[string]*statsModelActivityAccumulator{}
 	activity := map[[2]int]*statsAccumulator{}
-	err = read.visit(ctx, InvocationPricingFilter{From: options.From, To: options.To, Client: options.Client, Model: options.Model}, func(event storedEvent, at time.Time) error {
+	err = read.visit(ctx, InvocationPricingFilter{From: options.From, To: options.To, Client: options.Client, occurrences: true}, func(event storedEvent, at time.Time) error {
+		if !options.Sessions.Allows(event.Client, event.SessionID) {
+			return nil
+		}
+		scope, measured, warning := codexEventScope(event)
+		if !measured {
+			if warning != "" {
+				warnings[warning] = true
+			}
+			return nil
+		}
+		if options.Model != "" && event.Model != options.Model {
+			return nil
+		}
 		attribution, err := read.resolver.priceForEvent(event)
 		if err != nil {
 			return err
@@ -4046,8 +4162,9 @@ func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport,
 		if attribution.viaWrapper {
 			providers[providerKey].wrapperEvents++
 		}
+		graph.countRoot(&event, warnings)
 		sessionKey := event.Client + "\x00" + event.SessionID
-		if sessions[sessionKey] == nil {
+		if scope == codexExecution && sessions[sessionKey] == nil {
 			sessions[sessionKey] = &statsSessionAccumulator{statsAccumulator: newStatsAccumulator(), models: map[string]struct{}{}}
 		}
 		if modelActivity[modelKey] == nil {
@@ -4062,21 +4179,28 @@ func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport,
 		if err != nil {
 			return err
 		}
-		for _, accumulator := range []*statsAccumulator{total, buckets[key], models[modelKey], clients[event.Client], providers[providerKey], activity[activityKey], sessions[sessionKey].statsAccumulator} {
+		for _, accumulator := range []*statsAccumulator{total, buckets[key], models[modelKey], clients[event.Client], providers[providerKey], activity[activityKey]} {
 			if err = accumulator.addWithParsedCosts(event, result, base, provider); err != nil {
 				return err
 			}
 			accumulator.pricing.add(projection)
 		}
-		sessions[sessionKey].models[event.Model] = struct{}{}
-		if sessions[sessionKey].firstAt == "" || event.EventAt < sessions[sessionKey].firstAt {
-			sessions[sessionKey].firstAt = event.EventAt
-		}
-		if event.EventAt > sessions[sessionKey].lastAt {
-			sessions[sessionKey].lastAt = event.EventAt
-		}
-		if err = modelActivity[modelKey].observe(event.Client, event.SessionID, event.EventAt, location); err != nil {
-			return err
+		if scope == codexExecution {
+			own := sessions[sessionKey]
+			if err = own.addWithParsedCosts(event, result, base, provider); err != nil {
+				return err
+			}
+			own.pricing.add(projection)
+			own.models[event.Model] = struct{}{}
+			if own.firstAt == "" || event.EventAt < own.firstAt {
+				own.firstAt = event.EventAt
+			}
+			if event.EventAt > own.lastAt {
+				own.lastAt = event.EventAt
+			}
+			if err = modelActivity[modelKey].observe(event.Client, event.SessionID, event.EventAt, location); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -4106,7 +4230,7 @@ func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport,
 			toolRows.Close()
 			return StatsReport{}, err
 		}
-		if model == "" {
+		if model == "" || !options.Sessions.Allows(client, sessionID) {
 			continue
 		}
 		if options.Provider != "" {
@@ -4316,71 +4440,12 @@ func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport,
 }
 
 func (s *Service) Sessions(ctx context.Context) ([]SessionSummary, error) {
-	read, err := s.openPricingRead(ctx, s.now())
-	if err != nil {
-		return nil, err
-	}
-	defer read.tx.Rollback()
-	rows, err := read.tx.QueryContext(ctx, `SELECT client,session_id,first_at,last_at FROM usage_sessions ORDER BY first_at DESC, client, session_id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []SessionSummary{}
-	type sessionTotals struct {
-		summary *usageSummaryBuilder
-		prices  pricingReportFold
-	}
-	bySession := map[[2]string]*sessionTotals{}
-	for rows.Next() {
-		var item SessionSummary
-		if err := rows.Scan(&item.Client, &item.SessionID, &item.FirstAt, &item.LastAt); err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-		bySession[[2]string{item.Client, item.SessionID}] = &sessionTotals{summary: newUsageSummaryBuilder()}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	err = read.visit(ctx, InvocationPricingFilter{}, func(event storedEvent, at time.Time) error {
-		total := bySession[[2]string{event.Client, event.SessionID}]
-		if total == nil {
-			return nil
-		}
-		a, priced, err := read.price(event, at)
-		if err != nil {
-			return err
-		}
-		if err := legacyPricingError(priced); err != nil {
-			return err
-		}
-		total.summary.add(event, a, priced.Legacy)
-		total.prices.add(pricingContribution(priced))
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	for index := range out {
-		item := &out[index]
-		total := bySession[[2]string{item.Client, item.SessionID}]
-		item.applyUsage(total.summary.finish())
-		item.Pricing = total.prices.result(read.rules.digest)
-	}
-	return out, read.tx.Commit()
+	report, err := s.ReadSessionRows(ctx, SessionRowsOptions{})
+	return report.Sessions, err
 }
 
-// requestEventQuery works against both migrated cores and legacy read-only
-// cores. All evidence comes from the same SQLite read snapshot as its event.
-func (s *Service) requestEventQuery(ctx context.Context) (string, error) {
-	supported, err := s.hasPricingFactsStorage(ctx)
-	if err != nil {
-		return "", err
-	}
-	return requestEventSelect(supported), nil
-}
-
+// All evidence comes from the same SQLite read snapshot as its event.
+// The base selection also works against legacy read-only cores.
 func requestEventSelect(supported bool) string {
 	facts, factsJoins := "NULL", ""
 	if supported {
@@ -4391,12 +4456,13 @@ func requestEventSelect(supported bool) string {
 }
 
 func (s *Service) events(ctx context.Context, client, session string) ([]storedEvent, error) {
-	q, err := s.requestEventQuery(ctx)
+	supported, err := s.hasPricingFactsStorage(ctx)
 	if err != nil {
 		return nil, err
 	}
+	q := requestEventSelect(supported)
 	args := []any{}
-	where := []string{}
+	where := invocationReadClauses(supported, session != "")
 	if client != "" {
 		where = append(where, "e.client=?")
 		args = append(args, client)
@@ -4424,11 +4490,13 @@ func (s *Service) eventsRange(ctx context.Context, from, to time.Time, client, m
 func (s *Service) eventsRangeFiltered(ctx context.Context, from, to time.Time, client, model string, exact bool) ([]storedEvent, error) {
 	defer perftrace.Span(perftrace.UsageEventsRange)()
 	s.eventsRangeReads.Add(1)
-	query, err := s.requestEventQuery(ctx)
+	supported, err := s.hasPricingFactsStorage(ctx)
 	if err != nil {
 		return nil, err
 	}
-	query += ` WHERE e.event_at>=? AND e.event_at<?`
+	query := requestEventSelect(supported)
+	where := append([]string{"e.event_at>=?", "e.event_at<?"}, invocationReadClauses(supported, false)...)
+	query += " WHERE " + strings.Join(where, " AND ")
 	args := []any{from.UTC().Format(time.RFC3339Nano), to.UTC().Format(time.RFC3339Nano)}
 	if client != "" || exact {
 		query += ` AND e.client=?`

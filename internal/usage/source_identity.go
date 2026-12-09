@@ -159,6 +159,8 @@ func firstSessionThread(head []byte, whole bool) (thread string, decided bool) {
 		}
 		records++
 		if record.Type == "session_meta" {
+			// The legacy accounting session_id cannot establish telemetry
+			// ownership. It can refer to a different thread.
 			id, _ := store.NormalizeThreadID(record.Payload.ID)
 			return id, true
 		}
