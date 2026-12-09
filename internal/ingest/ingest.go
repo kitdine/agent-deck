@@ -258,19 +258,29 @@ func PlanHidden(home string, sources []Source, known []string) ([]Source, []stri
 	for _, source := range sources {
 		observed[source.Path] = source.ReadError != nil
 	}
+	var agPaths platform.AntigravityPaths
+	var agOK, agRootRecorded bool
+	if len(known) > 0 {
+		if paths, err := platform.NewAntigravityPaths(home); err == nil {
+			agPaths, agOK = paths, true
+			agRootRecorded = antigravityRootRecorded(paths, observed)
+		}
+	}
 	for _, path := range known {
 		if _, seen := observed[path]; seen {
 			continue
 		}
-		if paths, id, ok := antigravityLogicalPath(home, path); ok {
-			gone := antigravitySourceGone(paths, id, observed)
-			if gone {
-				removals = append(removals, path)
-			} else {
-				sources = append(sources, antigravityUnreadable(path, errAntigravitySummary))
+		if agOK {
+			if id, ok := antigravityLogicalPath(agPaths, path); ok {
+				gone := antigravitySourceGone(agPaths, id, agRootRecorded)
+				if gone {
+					removals = append(removals, path)
+				} else {
+					sources = append(sources, antigravityHeld(agPaths, path, id, agRootRecorded))
+				}
+				observed[path] = !gone
+				continue
 			}
-			observed[path] = !gone
-			continue
 		}
 		root := sourceRoot(home, path)
 		if root.client == "" || unlisted(root.client, path, observed) {

@@ -24,7 +24,7 @@ updated: 2026-12-09
 | Task | Dev | Review |
 | --- | --- | --- |
 | 1. `acp-root-admission` | [x] | [x] |
-| 2. `acp-source-discovery` | [ ] | [ ] |
+| 2. `acp-source-discovery` | [x] | [x] |
 | 3. `acp-watch-refresh` | [x] | [x] |
 | 4. `acp-acceptance` | [ ] | [ ] |
 
