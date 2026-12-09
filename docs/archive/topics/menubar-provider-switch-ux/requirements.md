@@ -1,7 +1,8 @@
 ---
-status: draft
+status: historical
 created: 2026-12-03
 updated: 2026-12-03
+retired: 2026-12-09
 ---
 
 # 菜单栏 Provider 切换界面
@@ -23,6 +24,6 @@ updated: 2026-12-03
 
 ## 范围
 
-菜单栏顶部入口、同一 popover 中的切换页、页脚路由摘要、原位确认与反馈属于本主题。共享原型应能复现该流程及失败和刷新场景。设置、Widget、Provider 与凭据管理、Antigravity 切换、wire、CLI 和 helper 写入属于既有边界。切换仍是桌面端唯一写操作。 [稳定桌面契约](../../specs/cli-design.md#desktop-application)
+菜单栏顶部入口、同一 popover 中的切换页、页脚路由摘要、原位确认与反馈属于本主题。共享原型应能复现该流程及失败和刷新场景。设置、Widget、Provider 与凭据管理、Antigravity 切换、wire、CLI 和 helper 写入属于既有边界。切换仍是桌面端唯一写操作。 [稳定桌面契约](../../../specs/cli-design.md#desktop-application)
 
 现行 App 以 Provider 名保护当前组，候选中的同名其它凭据或接入方式也无法从菜单切换。本稿沿用这个入口资格；如果要开放同名切换，须单独确认产品范围。实现设计列出这个限制、获选稿与真实 App 的差异及验收安排。 [对照与待决问题](architecture.md#与获选稿的差异)

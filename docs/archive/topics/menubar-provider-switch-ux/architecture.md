@@ -1,7 +1,8 @@
 ---
-status: draft
+status: historical
 created: 2026-12-03
 updated: 2026-12-03
+retired: 2026-12-09
 ---
 
 # 菜单栏 Provider 切换 · 实现设计
@@ -18,11 +19,11 @@ updated: 2026-12-03
 | 确认与执行对象 | `DesktopProviderSwitchOptionV1.id` / `ProviderSwitchTarget` 以客户端、Provider、可选凭据和接入方式标识；`pendingConfirmation` 储存已选值 | 直接传所选 `ProviderSwitchTarget(option)`，文本、过滤、客户端切换或重排不重建 ID。重试仅用控制器保存的目标。 |
 | 异步与读回 | `SwitchController.state.target`、`SwitchPresentation.blocksSurface` 与刷新协调器；`publishSuccess` 接纳有效代际快照，`publishFailure` 保留原快照 | 呈现状态与读回各自独立。成功不能填充当前路由；刷新失败以既有失败通知和「上次读取」呈现旧值。待确认即使读回了相同的 Provider 和接入方式，也不能由此确定凭据或宣布成功。 |
 
-字段位置见 [DesktopWire.swift](../../../apps/macos/AgentDeckShared/DesktopWire.swift#L338-L433)、[MenuBarViewModel.swift](../../../apps/macos/AgentDeckApp/MenuBarViewModel.swift#L1494-L1606)、[desktop.go](../../../internal/desktop/desktop.go#L559-L613) 和 [刷新协调器](../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L3294-L3309)。
+字段位置见 [DesktopWire.swift](../../../../apps/macos/AgentDeckShared/DesktopWire.swift#L338-L433)、[MenuBarViewModel.swift](../../../../apps/macos/AgentDeckApp/MenuBarViewModel.swift#L1494-L1606)、[desktop.go](../../../../internal/desktop/desktop.go#L559-L613) 和 [刷新协调器](../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L3294-L3309)。
 
-写入沿用 `confirmSwitch` → `SwitchController.start` → `ProviderSwitching` → `EmbeddedHelperRunner.switchProvider`。helper 继续传递 `--quiet --format json provider use <name> --client <client> [--credential <name>] [--via] --no-shell-setup`。CLI 继续验证 Provider、凭据、客户端绑定和配置写入权限，沿用现有锁、备份和错误分类。选择页不接触凭据秘密，不自行写配置。 [现有命令构造](../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L1164-L1198) · [稳定 CLI 规格](../../specs/cli-design.md#provider-and-credential-management)
+写入沿用 `confirmSwitch` → `SwitchController.start` → `ProviderSwitching` → `EmbeddedHelperRunner.switchProvider`。helper 继续传递 `--quiet --format json provider use <name> --client <client> [--credential <name>] [--via] --no-shell-setup`。CLI 继续验证 Provider、凭据、客户端绑定和配置写入权限，沿用现有锁、备份和错误分类。选择页不接触凭据秘密，不自行写配置。 [现有命令构造](../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L1164-L1198) · [稳定 CLI 规格](../../../specs/cli-design.md#provider-and-credential-management)
 
-`SwitchControllerState` 保持 `idle`、`inFlight`、`succeeded`、`failed`、`indeterminate` 五态。确认是 `idle` 加 `pendingConfirmation` 的视图状态。只有 `idle` 可开始新切换，只有失败和待确认可重试。关闭 popover 不取消已启动的写入，重开根据控制器状态恢复切换页及该操作的客户端。进行中复用 `blocksSurface` 对原有和新加操作的全局阻塞。失败与待确认留在切换页，关闭结果后恢复返回和客户端选择。成功与待确认各请求一次 `.providerSwitch` 替换刷新，复用既有协调、跟随轮次与退避豁免。成功态沿用替换刷新返回或 10 秒的清除条件。确认提交 `pendingConfirmation` 中保存的原目标，helper 和 CLI 执行现有的最终资格和权限检查。 [现有控制器与触发器](../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L2414-L2540) · [宿主动作](../../../apps/macos/AgentDeckApp/MenuBarViewModel.swift#L1805-L1822)
+`SwitchControllerState` 保持 `idle`、`inFlight`、`succeeded`、`failed`、`indeterminate` 五态。确认是 `idle` 加 `pendingConfirmation` 的视图状态。只有 `idle` 可开始新切换，只有失败和待确认可重试。关闭 popover 不取消已启动的写入，重开根据控制器状态恢复切换页及该操作的客户端。进行中复用 `blocksSurface` 对原有和新加操作的全局阻塞。失败与待确认留在切换页，关闭结果后恢复返回和客户端选择。成功与待确认各请求一次 `.providerSwitch` 替换刷新，复用既有协调、跟随轮次与退避豁免。成功态沿用替换刷新返回或 10 秒的清除条件。确认提交 `pendingConfirmation` 中保存的原目标，helper 和 CLI 执行现有的最终资格和权限检查。 [现有控制器与触发器](../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L2414-L2540) · [宿主动作](../../../../apps/macos/AgentDeckApp/MenuBarViewModel.swift#L1805-L1822)
 
 ## 原生接入
 
@@ -34,12 +35,12 @@ updated: 2026-12-03
 | `DesktopCopy.swift`、`Localizable.xcstrings` | 加入 UX 新文案和现有 `allKeys` 清单。先复用资格原因、类型化失败和动作文案。 |
 | 新 `apps/macos/AgentDeckAppTests/ProviderSwitchPickerTests.swift`、`ProviderSwitchRenderingTests.swift`、`ProviderSwitchPopoverTests.swift` | 先以合成选项及 `WireFixture` 做模型与离屏渲染。接入后，Popover 用例以 `makeModel(host:transport:)` 注入现有测试传输，将模型交给实际 `MenuBarItemController` 走生产宿主的打开、关闭与重开。 |
 
-`MenuBarViewModel.snapshot`、`hasSchemaSignal`、`reasonCopy`、`MenuBarGeometry` 与 `t` 在 App target 内可访问。`targetChoiceLabel`、`MenuBarSurfaceView.header` 和 `dataSurface` 为文件内私有实现，独立文件使用完整目标字段和本地化组装，入口及正文切换由现有文件接入。当前 `MenuBarChromeTests` 直接离屏渲染 `ProviderMenuView` 两级。若移除该类型，同次接入须迁移对应断言至新选择视图。 [视图入口](../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L203-L352) · [旧渲染测试](../../../apps/macos/AgentDeckAppTests/MenuBarChromeTests.swift#L1127)
+`MenuBarViewModel.snapshot`、`hasSchemaSignal`、`reasonCopy`、`MenuBarGeometry` 与 `t` 在 App target 内可访问。`targetChoiceLabel`、`MenuBarSurfaceView.header` 和 `dataSurface` 为文件内私有实现，独立文件使用完整目标字段和本地化组装，入口及正文切换由现有文件接入。当前 `MenuBarChromeTests` 直接离屏渲染 `ProviderMenuView` 两级。若移除该类型，同次接入须迁移对应断言至新选择视图。 [视图入口](../../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L203-L352) · [旧渲染测试](../../../../apps/macos/AgentDeckAppTests/MenuBarChromeTests.swift#L1127)
 
 Xcode 项目使用显式文件引用与 Sources phase。独立组件在任务 1 中与新模型及渲染测试
 一起登记 `PBXFileReference`、`PBXBuildFile`、对应 group 和 App / AppTests
 的 `PBXSourcesBuildPhase`。先通过现有 scheme 证明新文件能编译并运行定向用例。
-任务 2 接入真实视图后登记 Popover 测试。 [项目 App 与 AppTests Sources](../../../apps/macos/AgentDeck.xcodeproj/project.pbxproj#L623-L705)
+任务 2 接入真实视图后登记 Popover 测试。 [项目 App 与 AppTests Sources](../../../../apps/macos/AgentDeck.xcodeproj/project.pbxproj#L623-L705)
 
 ## 共享原型接入
 
@@ -48,7 +49,7 @@ Xcode 项目使用显式文件引用与 Sources phase。独立组件在任务 1 
   投影和搜索从组件复用 `providerSwitchPicker.js`，定向调用同一逻辑跑
   `node --test prototype/src/providerSwitchPicker.test.js`。切换器样式局部导入。
 - `Popover` 现有摘要从 `quota(quotaVariant).routes ?? PROVIDER.routes` 派生。将模拟路由状态提升到可共享的位置，保持概览与切换页一致，同时保留额度样例自己的归因输入。用 `data.js` 的 `PROVIDER` 合成数据扩充长名、缺失、混合目标；`i18n.js` 补中英检索和反馈文案。
-- `App.jsx` 负责传递场景参数给 `Popover`，`menubarCases.js` 定义条件及查询串，`tools/menubar-specimens.mjs` 重放条件并输出 PNG。确定性进行中与终态由场景注入。原生离屏测试可用 `WireFixture` 构造等价快照，也可为 `MenuBarCaseRendering.swift` 提供同一条件下的 wire JSON。截图工具本身不输出 wire JSON。把标本加到共享原型 README 的裁决表。 [Popover.jsx](../../../prototype/src/Popover.jsx#L1542) · [原型标本入口](../../../prototype/README.md#菜单栏条件总览v080-菜单栏改版) · [Swift wire 读入](../../../apps/macos/AgentDeckAppTests/MenuBarCaseRendering.swift#L39)
+- `App.jsx` 负责传递场景参数给 `Popover`，`menubarCases.js` 定义条件及查询串，`tools/menubar-specimens.mjs` 重放条件并输出 PNG。确定性进行中与终态由场景注入。原生离屏测试可用 `WireFixture` 构造等价快照，也可为 `MenuBarCaseRendering.swift` 提供同一条件下的 wire JSON。截图工具本身不输出 wire JSON。把标本加到共享原型 README 的裁决表。 [Popover.jsx](../../../../prototype/src/Popover.jsx#L1542) · [原型标本入口](../../../../prototype/README.md#菜单栏条件总览v080-菜单栏改版) · [Swift wire 读入](../../../../apps/macos/AgentDeckAppTests/MenuBarCaseRendering.swift#L39)
 
 ## 与获选稿的差异
 
@@ -71,4 +72,4 @@ Xcode 项目使用显式文件引用与 Sources phase。独立组件在任务 1 
 任务 2 从最新 `origin/main` 先接入并按本主题独立验收。
 两条分支仍共用部分 App 和原型文件。后合入的分支更新基线时，复核头部、Esc、刷新、场景传递、夹具和文案键。
 
-实现后的定向 XCTest 经 `AgentDeck.xcodeproj` / `AgentDeck` scheme，按 [test-macos-app.sh](../../../scripts/test-macos-app.sh#L72-L99) 的临时 HOME、`AGENTDECK_TEST_HOME` 和 `TEST_RUNNER_AGENTDECK_TEST_HOME` 隔离。App 目标用 `xcodebuild test -only-testing:AgentDeckAppTests/<Class>`，检查新模型与布局类、`SwitchFlowTests`、`MenuBarViewModelTests` 的两项 Provider 分组用例、`DesktopCopyTests` 的双语及键唯一性和迁移后的 `MenuBarChromeTests.testApprovedDarkPopoverAndSettingsRenderingsAreAttached`。真实 Popover 结果覆盖用 `makeModel(host:transport:)` 组装已有协调器及可控传输，再按 `MenuBarChromeTests` 的可见锚点打开生产 `MenuBarItemController`。刷新协调专项用 `xcodebuild test -only-testing:AgentDeckSharedTests/DesktopRefreshCoordinatorTests/testProviderSwitchDuringFullRefreshCreatesExactlyOneFollowUp`。共享原型用 `npm run build:single` 加 `node tools/menubar-specimens.mjs --only '^provider-switch'`，用隔离浏览器验证键盘、对比度和布局。真实宿主与人工验收分工见 [菜单栏设计](ux/menubar.md#验收)。
+实现后的定向 XCTest 经 `AgentDeck.xcodeproj` / `AgentDeck` scheme，按 [test-macos-app.sh](../../../../scripts/test-macos-app.sh#L72-L99) 的临时 HOME、`AGENTDECK_TEST_HOME` 和 `TEST_RUNNER_AGENTDECK_TEST_HOME` 隔离。App 目标用 `xcodebuild test -only-testing:AgentDeckAppTests/<Class>`，检查新模型与布局类、`SwitchFlowTests`、`MenuBarViewModelTests` 的两项 Provider 分组用例、`DesktopCopyTests` 的双语及键唯一性和迁移后的 `MenuBarChromeTests.testApprovedDarkPopoverAndSettingsRenderingsAreAttached`。真实 Popover 结果覆盖用 `makeModel(host:transport:)` 组装已有协调器及可控传输，再按 `MenuBarChromeTests` 的可见锚点打开生产 `MenuBarItemController`。刷新协调专项用 `xcodebuild test -only-testing:AgentDeckSharedTests/DesktopRefreshCoordinatorTests/testProviderSwitchDuringFullRefreshCreatesExactlyOneFollowUp`。共享原型用 `npm run build:single` 加 `node tools/menubar-specimens.mjs --only '^provider-switch'`，用隔离浏览器验证键盘、对比度和布局。真实宿主与人工验收分工见 [菜单栏设计](ux/menubar.md#验收)。

@@ -1,7 +1,8 @@
 ---
-status: active
+status: historical
 topic: menubar-provider-switch-ux
 subject: provider-picker-components
+retired: 2026-12-09
 ---
 
 # Provider 切换独立组件评审
@@ -16,13 +17,13 @@ subject: provider-picker-components
 
 ### 🔴 需要修复的问题
 
-**PICK-R1-F1 · P2 · 候选行密度。** 获批稿将名称和详情并排放入至少 33 px 的主行。候选原生与共享原型均上下排列，固定高度内列表可见项变少。恢复单行排列，保留完整的悬停和无障碍文本。 [获批稿的仓库副本](../../../../prototype/experiments/provider-switch-redesign/search-first-portable.html#L58) · [SwiftUI](../../../../apps/macos/AgentDeckApp/ProviderSwitchPickerView.swift#L347) · [原型样式](../../../../prototype/src/providerSwitchPicker.css#L138)
+**PICK-R1-F1 · P2 · 候选行密度。** 获批稿将名称和详情并排放入至少 33 px 的主行。候选原生与共享原型均上下排列，固定高度内列表可见项变少。恢复单行排列，保留完整的悬停和无障碍文本。 [获批稿的仓库副本](../../../../../prototype/experiments/provider-switch-redesign/search-first-portable.html#L58) · [SwiftUI](../../../../../apps/macos/AgentDeckApp/ProviderSwitchPickerView.swift#L347) · [原型样式](../../../../../prototype/src/providerSwitchPicker.css#L138)
 
-**PICK-R1-F2 · P2 · 长字段的渲染断言。** 280/420 pt 测试查找无障碍标签并附加 PNG。即使目标名称被限制在一行，标签仍可能包含完整名称，布局回归可以通过现有断言。分别测量 Provider 名与凭据的实际多行布局，并用单行限制证明断言能检测截断。 [渲染用例](../../../../apps/macos/AgentDeckAppTests/ProviderSwitchRenderingTests.swift#L9) · [确认目标](../../../../apps/macos/AgentDeckApp/ProviderSwitchPickerView.swift#L442)
+**PICK-R1-F2 · P2 · 长字段的渲染断言。** 280/420 pt 测试查找无障碍标签并附加 PNG。即使目标名称被限制在一行，标签仍可能包含完整名称，布局回归可以通过现有断言。分别测量 Provider 名与凭据的实际多行布局，并用单行限制证明断言能检测截断。 [渲染用例](../../../../../apps/macos/AgentDeckAppTests/ProviderSwitchRenderingTests.swift#L9) · [确认目标](../../../../../apps/macos/AgentDeckApp/ProviderSwitchPickerView.swift#L442)
 
 ### 🟡 其他需要修复的问题
 
-**PICK-R1-F3 · P3 · 反馈一致性和覆盖。** 共享原型缺少 helper 限定的失败说明。schema 信号使重试不可用时，关闭按钮的 Return 行为与原生不同。成功呈现和另一个客户端的确认隔离缺少直接断言。Swift 测试名声称覆盖过滤交互，实际只调用模型的只读搜索。统一失败说明和关闭行为，补对应覆盖，按实际行为命名测试。 [组件](../../../../prototype/src/ProviderSwitchPicker.jsx#L95) · [模型用例](../../../../apps/macos/AgentDeckAppTests/ProviderSwitchPickerTests.swift#L89)
+**PICK-R1-F3 · P3 · 反馈一致性和覆盖。** 共享原型缺少 helper 限定的失败说明。schema 信号使重试不可用时，关闭按钮的 Return 行为与原生不同。成功呈现和另一个客户端的确认隔离缺少直接断言。Swift 测试名声称覆盖过滤交互，实际只调用模型的只读搜索。统一失败说明和关闭行为，补对应覆盖，按实际行为命名测试。 [组件](../../../../../prototype/src/ProviderSwitchPicker.jsx#L95) · [模型用例](../../../../../apps/macos/AgentDeckAppTests/ProviderSwitchPickerTests.swift#L89)
 
 ### 🟢 已核对行为
 

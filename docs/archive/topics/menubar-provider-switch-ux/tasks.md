@@ -1,12 +1,44 @@
 ---
-status: draft
+status: historical
 created: 2026-12-03
+retired: 2026-12-09
 ---
 
 # 菜单栏 Provider 切换任务
 
+## 退役说明（2026-12-09）
+
+本 topic 按用户 2026-12-09 的决定随 `v0.9.0` 收尾归档。功能已经交付并发布，但本 topic
+的记录没有走完流程，下面的矩阵保留交付时的原样，归档不补记任何评审通过。
+
+**交付事实**
+
+- 任务 1 `provider-picker-components`：独立复评 PASS，见
+  [评审记录](reviews/provider-picker-components.md)；CEv1 两项准则通过。
+- 任务 2 `provider-picker-integration`：经 PR #115 于 2026-12-04 合入 `main`，合并提交
+  `a7356fe733667a20e919a18ec60053a437d92bb7`，随 `v0.9.0-rc.1` 首次发布，随 `v0.9.0`
+  正式版发布。PR 头 `370858e7` 的 9 项 CI 通过，同一提交的 Codex 机器人评审无发现。
+  CEv1 的原生接入与原型接入两项准则通过，真实 VoiceOver 一项按用户既有授权记为未执行。
+  稳定交互已同步到 `docs/specs/cli-design.md`。
+- 用户 2026-12-09 报告全部人工验收在已安装的发布版本上通过。
+
+**记录上的缺口**
+
+- 设计文档的评审做过，但没有落成本 topic 的评审记录。设计框架冷审第一轮 FAIL
+  （PSW-FW-R1-F1 至 F6），复评关闭 F1、F2、F3、F5、F6，F4 由主控改文案后未再复评。
+  批准稿综合设计评审第一轮 FAIL（F1 至 F8），第二轮关闭 F1 至 F3、F5 至 F8，F4 余项由
+  主控核对实物后未再复评。这些结论只记在 Beads `ad-menubar-provider-switch-ux` 的评论
+  和 T3 线程里，`reviews/` 下没有对应文件，文档矩阵的 Review 列因此一直为空，头部状态
+  一直是 `draft`。
+- 任务 2 没有冷上下文的独立评审记录。合并依据是 PR CI、Codex 机器人评审和 CEv1 接入
+  证据，不等于本项目要求的独立评审。任务矩阵也没有在交付时更新。
+- `v0.9.0` 没有版本契约 topic，版本组装时没有核对成员 topic 的矩阵和评审记录。
+  `v0.9.0` 正式版发布与收尾时同样没有发现，直到用户指出。
+
+这些是流程缺口，不是已完成的评审。归档只为了让记录如实反映当前状态。
+
 本候选对应 `ad-menubar-provider-switch-ux`。现有行为和源码以 `origin/main`
-的 `fdca44bdacd311825845ab1056a6defd233dce29` 为对照。[获选交互稿](../../../prototype/experiments/provider-switch-redesign/search-first-portable.html)
+的 `fdca44bdacd311825845ab1056a6defd233dce29` 为对照。[获选交互稿](../../../../prototype/experiments/provider-switch-redesign/search-first-portable.html)
 绑定用户消息 `1472f0a7-e9b2-4d2d-9c7a-a92da6633a65`。源摘要见
 [菜单栏设计](ux/menubar.md#获选标本)。
 

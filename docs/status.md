@@ -25,8 +25,11 @@ v0.9.0 and still open are labelled `v0.10.0` in Beads.
 
 - `antigravity-support` is retired to the
   [archive](archive/topics/antigravity-support/tasks.md).
-- `menubar-provider-switch-ux` stays under `docs/topics/`: its design documents
-  were never reviewed and its task matrix does not record the delivery in PR #115.
+- `menubar-provider-switch-ux` is retired to the
+  [archive](archive/topics/menubar-provider-switch-ux/tasks.md) with its gaps stated:
+  its design reviews were run but recorded only in Beads, two F4 items closed
+  without re-review, Task 2 (PR #115) had no cold independent review record, and
+  its matrix was never updated at delivery.
 - The Lane A records [rc2-field-defects](archive/fixes/rc2-field-defects.md) and
   [rc3-field-defects](archive/fixes/rc3-field-defects.md) are retired. rc3 retired by
   operator decision on its last review, Round 12, which is FAIL: R12-F1 and R12-F2

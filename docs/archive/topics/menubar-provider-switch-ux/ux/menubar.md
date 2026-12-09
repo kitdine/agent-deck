@@ -1,14 +1,15 @@
 ---
-status: draft
+status: historical
 created: 2026-12-03
 updated: 2026-12-03
+retired: 2026-12-09
 ---
 
 # 菜单栏 · Provider 切换
 
 ## 获选标本
 
-用户消息 `1472f0a7-e9b2-4d2d-9c7a-a92da6633a65`「可以」对应 T3 attachment `e0eec4e4-844d-413a-b611-c95ce64354ff-e83ac259-2b88-4e7b-ab62-0d3b3b32f7b8-html`。获选源的 SHA-256 为 `3429910d3b85a46a9d94dbdfff9771b4443875b45dd98d13f7f4ade64e37e6a3`。该交互标本定义顶部入口、页面层次、列表与确认布局。它包含合成数据和宽度、外观演示控件。仓库副本以相对路径引用同一品牌图，副本 SHA-256 为 `39e0fc22c2805d830f4e8fe649f20020da9abe3fcdc5e1e1ea8523ba3876d363`。产品接入使用 App 及共享原型已有品牌资源。旧页脚、anchored/drilldown 和历史 `ux/prototype` 图保留其探索身份。 [获选交互稿的仓库副本](../../../../prototype/experiments/provider-switch-redesign/search-first-portable.html)
+用户消息 `1472f0a7-e9b2-4d2d-9c7a-a92da6633a65`「可以」对应 T3 attachment `e0eec4e4-844d-413a-b611-c95ce64354ff-e83ac259-2b88-4e7b-ab62-0d3b3b32f7b8-html`。获选源的 SHA-256 为 `3429910d3b85a46a9d94dbdfff9771b4443875b45dd98d13f7f4ade64e37e6a3`。该交互标本定义顶部入口、页面层次、列表与确认布局。它包含合成数据和宽度、外观演示控件。仓库副本以相对路径引用同一品牌图，副本 SHA-256 为 `39e0fc22c2805d830f4e8fe649f20020da9abe3fcdc5e1e1ea8523ba3876d363`。产品接入使用 App 及共享原型已有品牌资源。旧页脚、anchored/drilldown 和历史 `ux/prototype` 图保留其探索身份。 [获选交互稿的仓库副本](../../../../../prototype/experiments/provider-switch-redesign/search-first-portable.html)
 
 ## 页面与选择
 
@@ -71,7 +72,7 @@ AppTests 通过 `makeModel(host:transport:)` 注入 `StubDesktopHost`、`StubSwi
 `ProviderSwitchPopoverTests` 沿用 `MenuBarChromeTests` 的实际 `handleClick:` 可见锚点和
 `closePopover()` 路径，完成挂起关窗重开、回执、读回失败及重试。另用隔离验收脚本
 在真实菜单栏核对 420 pt 和 DEBUG 280 pt 的外观、导航、焦点及 VoiceOver。人机验收
-使用合成配置，提交与异常结果由 AppTests 的注入路径覆盖。 [AppTests 夹具](../../../../apps/macos/AgentDeckAppTests/AppTestFixtures.swift#L906) · [Popover 回归](../../../../apps/macos/AgentDeckAppTests/MenuBarChromeTests.swift#L483) · [隔离验收脚本](../../../../scripts/run-macos-acceptance-app.sh)
+使用合成配置，提交与异常结果由 AppTests 的注入路径覆盖。 [AppTests 夹具](../../../../../apps/macos/AgentDeckAppTests/AppTestFixtures.swift#L906) · [Popover 回归](../../../../../apps/macos/AgentDeckAppTests/MenuBarChromeTests.swift#L483) · [隔离验收脚本](../../../../../scripts/run-macos-acceptance-app.sh)
 
 - 两档宽度均走键盘检索、查看禁用原因、展开、取消、确认、Esc/返回与恢复焦点；用 VoiceOver 核对读序、状态及单次播报。
 - 窄宽核对原生焦点环、搜索框输入法组合键、较小屏幕下候选与确认按钮的滚动可达性，以及无空格长名和长凭据；分别取中英、浅深色代表性截帧。
