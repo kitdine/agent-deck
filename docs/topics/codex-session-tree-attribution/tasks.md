@@ -26,7 +26,7 @@ created: 2026-12-08
 | --- | --- | --- |
 | 1. `rollout-attribution` | [x] | [x] |
 | 2. `tree-projection` | [x] | [x] |
-| 3. `terminal-and-json` | [ ] | [ ] |
+| 3. `terminal-and-json` | [x] | [x] |
 | 4. `isolated-acceptance` | [ ] | [ ] |
 | 5. `contract-closure` | [ ] | [ ] |
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -47,6 +48,11 @@ type sessionViewerPage struct {
 	Warning string
 	Stale   bool
 	Partial bool
+
+	// TreeSummary marks a TOKENS summary of a session tree. Its coverage
+	// notice and usage groups take precedence over the invocation list when
+	// the terminal is short.
+	TreeSummary bool
 }
 
 type sessionViewerLoad func(context.Context, sessionViewerSection, int, int) (sessionViewerPage, error)
@@ -248,21 +254,42 @@ func renderSessionViewer(w io.Writer, width, height int, state *sessionViewerSta
 	if height >= 16 {
 		advisoryLimit = 2
 	}
+	treeSummary := state.current.TreeSummary && state.section == viewerTokens
+	if treeSummary {
+		// Only the title, tabs, position and keys are fixed. The legend, then
+		// the pricing warning, are the first lines to give way.
+		room := max(1, height-4)
+		for _, lowPriority := range []string{sessionViewerTokenLegend, "WARNING · "} {
+			if len(advisories) > room {
+				advisories = slices.DeleteFunc(slices.Clone(advisories), func(line string) bool {
+					return strings.Contains(line, lowPriority)
+				})
+			}
+		}
+		advisoryLimit = room
+	}
 	for _, advisory := range advisories[:min(len(advisories), advisoryLimit)] {
 		lines = append(lines, statsFit(advisory, canvasWidth))
 	}
 
 	// lines[0] is clear/home control with no visual row.
 	bodyBudget := max(1, height-(len(lines)-1)-2)
+	if treeSummary {
+		bodyBudget = max(0, height-(len(lines)-1)-2)
+	}
 	quotaLines := sessionViewerQuotaLines(state.current.Quota, canvasWidth, bodyBudget-1)
 	for _, line := range quotaLines {
 		lines = append(lines, p.style(line, usageColorInfo))
 	}
-	lines = append(lines, sessionViewerBody(state, canvasWidth, bodyBudget-len(quotaLines), p)...)
-	lines = append(lines,
-		sessionViewerStatus(state, canvasWidth, p),
-		statsFit("←/→ tab · ↑/↓ select · pgup/pgdn page · home/end · q/esc back", canvasWidth),
-	)
+	if bodyBudget-len(quotaLines) > 0 {
+		lines = append(lines, sessionViewerBody(state, canvasWidth, bodyBudget-len(quotaLines), p)...)
+	}
+	help := "←/→ tab · ↑/↓ select · pgup/pgdn page · home/end · q/esc back"
+	if canvasWidth < statsVisibleWidth(help) {
+		// The way out must stay readable on a narrow terminal.
+		help = "←/→ tab · ↑/↓ · pgup/pgdn page · q/esc back"
+	}
+	lines = append(lines, sessionViewerStatus(state, canvasWidth, p), statsFit(help, canvasWidth))
 	if len(lines) > height+1 {
 		lines = lines[:height+1]
 	}

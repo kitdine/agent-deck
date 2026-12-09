@@ -396,6 +396,9 @@ func sessionShowActivityTableRow(values []string, widths []int) string {
 }
 
 func sessionShowUsageLines(value usage.SessionSummary, hasInvocations bool, width int) []string {
+	if value.SessionTree != nil {
+		return sessionShowTreeUsageLines(value, width)
+	}
 	primary := fmt.Sprintf("input %s · cached input %s · output %s",
 		groupedInt(value.Tokens["input_tokens"]),
 		groupedInt(value.Tokens["cached_input_tokens"]),
