@@ -3,6 +3,7 @@ import { AUX_WIDGET_STATES, auxiliaryWidgetProjection } from "./auxiliaryWidget.
 import { ChartBar, ChartPieSlice, ClockCounterClockwise, Gauge, ShieldCheck, WarningCircle } from "@phosphor-icons/react";
 import { CLIENTS, meta, quota, quotaMeta, rhythm, specimenQuota, vendorLabel, widgetScope } from "./data.js";
 import { catalogs, formatCost, formatDate, formatHourRangeShort, formatShare, formatTokens, spokenMaskedEmail } from "./i18n.js";
+import { LARGE_BASIS_ROWS, MIN_BASIS_ROWS, WIDGET_PRICING, pricingBasisLines, pricingBasisVisible, widgetCoverageLabel } from "./widgetPricing.js";
 import { layoutStyle, lendQuotaBlockHeight, solveQuotaBlocks, solveQuotaLayout } from "./quotaLayout.js";
 import { identityIsCurrent, identityPillPlan, quotaAssociationConfirmed, quotaSidePlan } from "./quotaPlan.js";
 import { quotaPercent } from "./quotaPercent.js";
@@ -25,6 +26,33 @@ const KINDS = [
   { key: "rhythm", Icon: ClockCounterClockwise },
   { key: "quota", Icon: Gauge },
 ];
+
+function widgetPricingScenario() {
+  return typeof window === "undefined" ? null : WIDGET_PRICING[new URLSearchParams(window.location.search).get("widgetPricing")] ?? null;
+}
+
+// 完整时用信息底色（依据是说明，不是警告）；不完整时沿用现有警告底色。
+const NOTE_TONE = { info: { background: "color-mix(in srgb, var(--info) 13%, transparent)" }, warn: undefined };
+
+// 高度回退（ux/widget.md 与 widgetPricing.js 规则 9）：折行后放不下时用同一预算函数减一行重排，直到放得下或到 MIN_BASIS_ROWS。
+// 换语言时由调用处的 key 重新挂载，从 LARGE_BASIS_ROWS 重新开始。
+function PricingBasisNote({ pricing, dict }) {
+  const ref = useRef(null);
+  const [rows, setRows] = useState(LARGE_BASIS_ROWS);
+  useLayoutEffect(() => {
+    const body = ref.current?.closest(".widget-body");
+    if (body && rows > MIN_BASIS_ROWS && body.scrollHeight > body.clientHeight + 1) setRows(rows - 1);
+  });
+  const basis = pricingBasisLines(pricing, dict, rows);
+  return (
+    <div ref={ref} className="w-note" data-widget-pricing-basis={basis.tone} data-basis-rows={rows} style={NOTE_TONE[basis.tone]}>
+      <span style={basis.tone === "info" ? { color: "var(--info)" } : undefined}>{basis.title}</span>
+      {basis.lines.map((line) => <strong key={line.key} data-basis-line={line.kind} data-basis-key={line.key} aria-label={line.full} style={line.text === line.full ? undefined : { paddingLeft: 10 }}>{line.text}</strong>)}
+      {basis.more && <small>{basis.more}</small>}
+      {basis.note && <small>{basis.note}</small>}
+    </div>
+  );
+}
 
 const WidgetRefreshContext = createContext("fresh");
 const AuxiliaryWidgetContext = createContext(null);
@@ -371,7 +399,9 @@ function Composition({ size, lang, usageClient = "all" }) {
 
 function Trust({ size, lang, usageClient = "all" }) {
   const dict = catalogs[lang];
-  const view = widgetScope(usageClient, "today");
+  const base = widgetScope(usageClient, "today");
+  const scenario = widgetPricingScenario();
+  const view = scenario ? { ...base, pricing: scenario, pricingComplete: scenario.complete } : base;
   const header = usageHeader("trust", size, dict, usageClient);
   const [determinable, inferred, unattributed] = view.quality;
   const tones = { determinable: "good", inferred: "model-b", unattributed: "warn" };
@@ -409,7 +439,9 @@ function Trust({ size, lang, usageClient = "all" }) {
         </div>
         <div className="w-coverage">
           <div>
-            <span>{dict.attribution.coverage}</span>
+            <span data-widget-pricing-summary={view.pricing.mapped?.length > 0 ? "" : undefined}>
+              {widgetCoverageLabel(view.pricing, dict)}
+            </span>
             <strong className="tone-text-info">{formatShare(view.pricing.coverage, lang)}</strong>
           </div>
           <div className="w-track">
@@ -453,7 +485,8 @@ function Trust({ size, lang, usageClient = "all" }) {
           />
         ))}
       </div>}
-      {!view.pricingComplete && <div className="w-note">
+      {view.pricing.mapped && pricingBasisVisible(view.pricing) && <PricingBasisNote key={lang} pricing={view.pricing} dict={dict} />}
+      {!view.pricingComplete && !view.pricing.mapped && <div className="w-note">
         <span>{dict.attribution.unpriced}</span>
         <strong>{view.pricing.identifiers[0]}</strong>
         <small>{dict.attribution.incompleteNote}</small>
@@ -1065,7 +1098,7 @@ export function WidgetGallery() {
       <WidgetRefreshContext.Provider value={enabled&&['pending','stale'].includes(awState)&&!['missing','containerUnavailable','readFailed','unsupported'].includes(prefs.widgetRefresh)?'old':prefs.widgetRefresh}>
         <AuxiliaryWidgetContext.Provider value={enabled?{state:awState,scope:awScope}:null}>
         <div className="board-grid">
-          {(!agy&&enabled?KINDS.filter(x=>x.key==='magnitude'):KINDS).map(({ key, Icon }) => (
+          {(!agy&&enabled?KINDS.filter(x=>x.key==='magnitude'):params.has('widgetPricing')?KINDS.filter(x=>x.key==='trust'):KINDS).map(({ key, Icon }) => (
             <Group key={key} kind={key} Icon={Icon} lang={lang} quotaVariant={prefs.quota} widgetClient={prefs.widgetClient}
               widgetSecondClient={widgetSecondClient} agy={agy} usageClient={agy ? usageClient : undefined} />
           ))}

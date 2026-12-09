@@ -5,6 +5,7 @@ import { StageControls, useStagePrefs } from "./Stage.jsx";
 import { WORK_SIGNALS } from "./data.js";
 import { catalogs } from "./i18n.js";
 import { CLI_HEALTH_RECOVERY } from "./healthRecovery.js";
+import { PricingCli } from "./PricingCli.jsx";
 import { LAUNCHSERVICES } from "./launchservices.js";
 import { OWNERSHIP, OWNERSHIP_STATES } from "./ownership.js";
 import { AuxiliaryCli } from "./AuxiliaryCli.jsx";
@@ -222,7 +223,7 @@ export function CliSurface() {
   const initialActive = jsonRequested ? "quota-json" : new URLSearchParams(window.location.search).has("auxiliary") ? "auxiliary" : new URLSearchParams(window.location.search).has("ownership") ? "ownership" : new URLSearchParams(window.location.search).has("engine") ? "engine" : new URLSearchParams(window.location.search).has("launchservices") ? "launchservices" : new URLSearchParams(window.location.search).has("scan")
     ? "scan"
     : new URLSearchParams(window.location.search).has("health") ? "recovery" : openJson ? "quota-json" : quotaTab ? "quota" : SAMPLES[0].id;
-  const [active, setActive] = useState(initialActive);
+  const [active, setActive] = useState(cliParams.has("pricingCli") ? "pricing" : initialActive);
   const sample = SAMPLES.find((item) => item.id === active);
   const recoveryKey = stage.health === "baseline" ? "stateLive" : stage.health;
   const recovery = CLI_HEALTH_RECOVERY[recoveryKey];
@@ -239,6 +240,7 @@ export function CliSurface() {
         <nav className="cli-tabs">
           {quotaTab && <button type="button" data-cli-quota-tab className={active === "quota" ? "active" : ""} onClick={() => setActive("quota")}>quota</button>}
           {jsonTab && <button type="button" data-cli-quota-json-tab className={active === "quota-json" ? "active" : ""} onClick={() => setActive("quota-json")}>quota json</button>}
+          <button type="button" data-cli-pricing-tab className={active === "pricing" ? "active" : ""} onClick={() => setActive("pricing")}>pricing</button>
           <button type="button" className={active === "auxiliary" ? "active" : ""} onClick={() => setActive("auxiliary")}>auxiliary</button>
           <button type="button" className={active === "engine" ? "active" : ""} onClick={() => setActive("engine")}>engine</button>
           <button type="button" className={active === "launchservices" ? "active" : ""} onClick={() => setActive("launchservices")}>launchservices</button>
@@ -276,7 +278,7 @@ export function CliSurface() {
           <p className="cli-note">installed-state-ownership candidate character specimens. {ownership.proves} Exit {ownership.exit}. No runtime behavior is proven.</p>
           <div className="terminal" data-cli-ownership={ownershipState} data-cli-ownership-exit={ownership.exit}><div className="terminal-bar"><i /><i /><i /><span>text · stderr then stdout</span></div><pre tabIndex={0}><code><b>$ {ownership.command}</b>{"\n"}{ownership.stderr ? <em>{ownership.stderr}</em> : null}{ownership.stdout}</code></pre></div>
           <div className="terminal"><div className="terminal-bar"><i /><i /><i /><span>--format json · {ownership.exit === 0 ? "stdout" : "stderr"}</span></div><pre tabIndex={0}><code>{ownership.json}</code></pre></div>
-        </> : active === "engine" ? <EngineCli stage={stage} /> : active === "launchservices" ? <>
+        </> : active === "engine" ? <EngineCli stage={stage} /> : active === "pricing" ? <PricingCli lang={lang} /> : active === "launchservices" ? <>
           <label>Registration state <select value={registrationState} onChange={(event) => setRegistrationState(event.target.value)}>{Object.keys(LAUNCHSERVICES).map((state) => <option key={state}>{state}</option>)}</select></label>
           <p className="cli-note">Candidate character specimens. Existing checks abbreviated; no native health or recovery acceptance.</p>
           <div className="terminal" data-cli-launchservices={registrationState}><div className="terminal-bar"><i /><i /><i /><span>text</span></div><pre tabIndex={0}><code><b>$ agentdeck doctor</b>{"\n"}{registration.text}</code></pre></div>
