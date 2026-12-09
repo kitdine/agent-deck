@@ -25,7 +25,7 @@ created: 2026-12-08
 | Task | Dev | Review |
 | --- | --- | --- |
 | 1. `rollout-attribution` | [x] | [x] |
-| 2. `tree-projection` | [x] | [ ] |
+| 2. `tree-projection` | [x] | [x] |
 | 3. `terminal-and-json` | [ ] | [ ] |
 | 4. `isolated-acceptance` | [ ] | [ ] |
 | 5. `contract-closure` | [ ] | [ ] |
