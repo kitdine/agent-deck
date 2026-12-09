@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/platform"
@@ -65,7 +66,8 @@ func CheckHealth(ctx context.Context, stateRoot string, full bool) (Health, erro
 				rows.Close()
 				return Health{}, err
 			}
-			if ingest.IsAntigravitySourceIdentity(identity) {
+			// Telemetry sessions are projected from the Core database and name no file.
+			if ingest.IsAntigravitySourceIdentity(identity) || strings.HasPrefix(sourcePath, TelemetrySourcePrefix) {
 				continue
 			}
 			file, openErr := os.Open(ingest.RolloutPhysicalPath(sourcePath, identity))

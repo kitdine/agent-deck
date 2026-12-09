@@ -502,5 +502,9 @@ func EnsureStateRootWithFS(filesystem FileSystem, path string) error {
 	if err := filesystem.MkdirAll(path, DirectoryMode); err != nil {
 		return err
 	}
-	return filesystem.Chmod(path, DirectoryMode)
+	if err := filesystem.Chmod(path, DirectoryMode); err != nil {
+		return err
+	}
+	bindSourceDevice(path, true)
+	return nil
 }

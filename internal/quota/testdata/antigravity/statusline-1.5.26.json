@@ -1,0 +1,24 @@
+{
+  "agent_state": "idle",
+  "context_window": {"context_window_size": 1000000, "remaining_percentage": 100, "total_input_tokens": 0, "total_output_tokens": 0, "used_percentage": 0},
+  "conversation_id": "synthetic-conversation",
+  "cwd": "/synthetic/project",
+  "cycle_mode": "auto",
+  "email": "subject@example.invalid",
+  "model": {"display_name": "Synthetic Model", "effort": "medium", "id": "synthetic-model"},
+  "plan_tier": "Synthetic Tier",
+  "product": "antigravity",
+  "quota": {
+    "3p-5h": {"remaining_fraction": 1, "reset_in_seconds": 0, "reset_time": "1970-01-01T00:00:00Z"},
+    "3p-weekly": {"remaining_fraction": 1, "reset_in_seconds": 0, "reset_time": "1970-01-01T00:00:00Z"},
+    "gemini-5h": {"remaining_fraction": 1, "reset_in_seconds": 17999, "reset_time": "2026-12-08T10:54:49Z"},
+    "gemini-weekly": {"remaining_fraction": 0.934, "reset_in_seconds": 426400, "reset_time": "2026-12-13T04:22:30Z"}
+  },
+  "sandbox": {"enabled": false},
+  "session_id": "synthetic-session",
+  "terminal_width": 80,
+  "transcript_path": "/synthetic/transcript.jsonl",
+  "vcs": {"type": "git"},
+  "version": "1.5.26",
+  "workspace": {"current_dir": "/synthetic/project", "project_dir": "/synthetic/project"}
+}

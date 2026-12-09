@@ -384,3 +384,115 @@ func TestAntigravityOutputBoundsBothStreamsAndDetectsEveryPromptSplit(t *testing
 		}
 	}
 }
+
+// The 1.5.26 fixture keeps the field names and value types of a real
+// `agy usage --json` response; every value is synthetic.
+func TestDecodeAntigravityUsageJSONAdmitsByStructure(t *testing.T) {
+	data, err := os.ReadFile("testdata/antigravity/usage-1.5.26.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 8, 5, 54, 50, 0, time.UTC)
+	reading, ok := decodeAntigravityUsageJSON(data, at)
+	if !ok || len(reading.Windows) != 4 || reading.Email != "" || reading.PlanTier != "" || reading.CreditsApplicable != nil {
+		t.Fatalf("reading = %+v, ok=%v", reading, ok)
+	}
+	statusLine, err := os.ReadFile("testdata/antigravity/statusline-1.5.26.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := parseAntigravityStatusLineV1(statusLine, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	passive := map[string]Observation{}
+	for _, w := range frame.windows {
+		passive[w.WindowKey] = w
+	}
+	for i, want := range []struct {
+		label   string
+		minutes int
+		used    float64
+		reset   time.Time
+	}{
+		// Ordered by bucket name, as the status line lists them.
+		{"Claude and GPT", 300, 0, time.Time{}},
+		{"Claude and GPT", 10080, 0, time.Time{}},
+		{"Gemini", 300, 0, time.Date(2026, 12, 8, 10, 54, 49, 0, time.UTC)},
+		{"Gemini", 10080, 25, time.Date(2026, 12, 13, 4, 22, 30, 0, time.UTC)},
+	} {
+		w := reading.Windows[i]
+		if w.Label != want.label || w.WindowMinutes != want.minutes || w.UsedPercent != want.used || !w.UsedPercentKnown ||
+			!w.ResetsAt.Equal(want.reset) || w.VendorOrder != i || w.Source != SourceAntigravityQuota || w.ObservedAt != at {
+			t.Fatalf("window %d = %+v", i, w)
+		}
+		if same, ok := passive[w.WindowKey]; !ok || same.Label != w.Label || same.WindowMinutes != w.WindowMinutes || same.VendorOrder != w.VendorOrder {
+			t.Fatalf("window %d does not share its key with the status line: %+v", i, w)
+		}
+	}
+	edit := func(old, new string) []byte {
+		if !strings.Contains(string(data), old) {
+			t.Fatalf("fixture lacks %q", old)
+		}
+		return []byte(strings.Replace(string(data), old, new, 1))
+	}
+	for name, raw := range map[string][]byte{
+		"failed status":               edit(`"status": "SUCCESS"`, `"status": "ERROR"`),
+		"a turn was started":          edit(`"num_turns": 0`, `"num_turns": 1`),
+		"turn count missing":          edit(`"num_turns": 0,`, ``),
+		"another command":             edit(`"name": "usage"`, `"name": "quota"`),
+		"no groups":                   edit(`"groups": [`, `"other": [`),
+		"bucket without id":           edit(`"id": "gemini-5h", `, ``),
+		"duplicate bucket":            edit(`"id": "gemini-5h"`, `"id": "gemini-weekly"`),
+		"fraction missing":            edit(`"window": "5h", "remaining_fraction": 1, "reset_time": "2026-12-08T10:54:49Z"`, `"window": "5h"`),
+		"fraction above one":          edit(`"remaining_fraction": 0.75`, `"remaining_fraction": 1.5`),
+		"fraction as text":            edit(`"remaining_fraction": 0.75`, `"remaining_fraction": "0.75"`),
+		"duplicate key":               edit(`"status": "SUCCESS",`, `"status": "SUCCESS", "status": "SUCCESS",`),
+		"turn count shadowed by case": edit(`"num_turns": 0,`, `"num_turns": 7, "Num_Turns": 0,`),
+		"status shadowed by case":     edit(`"status": "SUCCESS",`, `"status": "ERROR", "STATUS": "SUCCESS",`),
+		"bucket id shadowed by case":  edit(`"id": "gemini-5h", `, `"id": "gemini-weekly", "ID": "gemini-5h", `),
+		"status shadowed by a fold":   edit(`"status": "SUCCESS",`, `"status": "ERROR", "ſtatus": "SUCCESS",`),
+		"turn count shadowed by fold": edit(`"num_turns": 0,`, `"num_turns": 7, "num_turnſ": 0,`),
+		"not an object":               []byte(`[]`),
+		"empty":                       nil,
+	} {
+		if reading, ok := decodeAntigravityUsageJSON(raw, at); ok || len(reading.Windows) != 0 {
+			t.Errorf("%s admitted: %+v", name, reading)
+		}
+	}
+	// An unknown bucket is kept under the generic name instead of refusing the reading.
+	reading, ok = decodeAntigravityUsageJSON(edit(`"id": "gemini-5h"`, `"id": "new-pool-5h"`), at)
+	if !ok || len(reading.Windows) != 4 || reading.Windows[3].Label != "Quota window" || reading.Windows[3].WindowMinutes != 0 {
+		t.Fatalf("unknown bucket: %+v, ok=%v", reading.Windows, ok)
+	}
+}
+
+func TestShippedAntigravityRegistryNeedsNoPerVersionEntry(t *testing.T) {
+	r := registeredAntigravityProfiles
+	for raw, want := range map[string]string{
+		"1.5.22\n": "1.5.22", "1.5.26\n": "1.5.26", "1.5.26": "1.5.26", "2.0.0\n": "2.0.0", "10.20.30\n": "10.20.30",
+	} {
+		version, capability := r.parseVersion([]byte(raw))
+		if version != want || capability != antigravityUsage || r.shapesFor(version).usage == nil || r.shapesFor(version).quota != nil {
+			t.Errorf("%q: version=%q capability=%s", raw, version, capability)
+		}
+	}
+	// An agy without the usage subcommand would read `usage` as a prompt.
+	for _, raw := range []string{"1.5.21\n", "1.4.0\n", "0.9.9\n"} {
+		version, capability := r.parseVersion([]byte(raw))
+		if capability != antigravityUnsupported || r.shapesFor(version).usage != nil {
+			t.Errorf("%q: version=%q capability=%s admitted", raw, version, capability)
+		}
+	}
+	for _, raw := range []string{"", "\n", "1.5\n", "1.5.26.1\n", "v1.5.26\n", "agy 1.5.26\n", "1.5.26\n\n", " 1.5.26\n", "1.05.26\n", "1.5.26-beta\n", "1.5.26\r\n"} {
+		if version, capability := r.parseVersion([]byte(raw)); version != "" || capability != antigravityUnknown {
+			t.Errorf("%q parsed as %q (%s)", raw, version, capability)
+		}
+	}
+	if !r.permitsDiscovery(TriggerBackground) || !r.permitsDiscovery(TriggerManual) {
+		t.Fatal("the shipped registry does not permit discovery")
+	}
+	if (antigravityProfileRegistry{}).permitsDiscovery(TriggerManual) || r.digest() == (antigravityProfileRegistry{versions: r.versions}).digest() {
+		t.Fatal("an empty registry permits discovery, or the digest ignores the usage decoder")
+	}
+}

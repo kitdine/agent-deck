@@ -141,3 +141,20 @@ func sanitizeIdentityPlan(raw string, forbidden identityForbiddenSet) planField 
 	}
 	return planField{value: raw}
 }
+
+// sanitizeAntigravityPlan applies the Antigravity plan-name rule. A name that
+// repeats part of the account address is rejected like any other plan value.
+func sanitizeAntigravityPlan(raw string, forbidden identityForbiddenSet) planField {
+	if raw == "" {
+		return planField{}
+	}
+	if !safePlanName(raw) || forbidden.rejects(raw) {
+		return planField{rejected: true}
+	}
+	for _, part := range strings.Split(raw, " ") {
+		if forbidden.rejects(part) {
+			return planField{rejected: true}
+		}
+	}
+	return planField{value: raw}
+}

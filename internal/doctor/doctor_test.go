@@ -1374,3 +1374,62 @@ func TestCheckExtensionsAggregateRow(t *testing.T) {
 		t.Fatalf("expected extension_inventory_unreadable check, got %#v", unreadableCheck)
 	}
 }
+
+// Usage whose client wrote no model name is reported apart, for information,
+// and does not count as a model the catalog has no price for.
+func TestFullCheckReportsUsageWithoutAModelNameApartFromUnpricedModels(t *testing.T) {
+	ctx := context.Background()
+	root := filepath.Join(t.TempDir(), "state")
+	database, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = database.Exec(ctx, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,cached_input_tokens,output_tokens,source_path,source_offset) VALUES
+		('one','antigravity','s','one','2026-01-01T00:00:00Z','',1,0,1,'fixture',0),
+		('two','antigravity','s','two','2026-01-01T00:00:00Z','',2,0,2,'fixture',1)`); err != nil {
+		database.Close()
+		t.Fatal(err)
+	}
+	if err = database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	service := Service{RegistrationProbe: deterministicRegistration, StateRoot: root,
+		Home: t.TempDir(), Workdir: t.TempDir(), Vault: doctorVault(root)}
+	report, err := service.Check(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unpriced, notRecorded *Check
+	for i := range report.Checks {
+		switch report.Checks[i].Name {
+		case "unpriced_models":
+			unpriced = &report.Checks[i]
+		case "model_not_recorded":
+			notRecorded = &report.Checks[i]
+		}
+	}
+	if unpriced == nil || unpriced.Status != "ok" || unpriced.Code != "" {
+		t.Fatalf("unpriced_models = %+v", unpriced)
+	}
+	if notRecorded == nil || notRecorded.Status != "ok" || notRecorded.Code != "model_not_recorded" || notRecorded.Count != 2 {
+		t.Fatalf("model_not_recorded = %+v", notRecorded)
+	}
+	// With every event naming its model the check is left out.
+	emptyRoot := filepath.Join(t.TempDir(), "state")
+	empty, err := store.Open(ctx, emptyRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = empty.Close(); err != nil {
+		t.Fatal(err)
+	}
+	service.StateRoot, service.Vault = emptyRoot, doctorVault(emptyRoot)
+	if report, err = service.Check(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range report.Checks {
+		if check.Name == "model_not_recorded" {
+			t.Fatalf("check reported without such usage: %+v", check)
+		}
+	}
+}

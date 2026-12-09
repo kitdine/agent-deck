@@ -308,7 +308,7 @@ func quotaAgentDeckCommand(opts *commandOptions) string {
 		// Direct-download installs do not create a global `agentdeck` symlink.
 		// The running embedded helper is nevertheless executable at this stable
 		// bundle path, so register that exact path with shell-safe quoting.
-		command = shellQuote(executable)
+		command = shellQuote(bundledHelperPath(executable))
 	}
 	if opts.stateDir != "" {
 		// Codex PR #5 fifth review, P2: this command is persisted into
@@ -327,6 +327,43 @@ func quotaAgentDeckCommand(opts *commandOptions) string {
 		command += " --state-dir " + shellQuote(stateDir)
 	}
 	return command
+}
+
+// bundledHelperPath maps a link to the helper inside an app bundle onto the
+// helper itself, so consent given through the Homebrew Cask link registers the
+// same command the app registers. Any other link is kept as invoked: a formula
+// link resolves into a versioned Cellar path that an upgrade removes.
+func bundledHelperPath(executable string) string {
+	// Only the link itself is followed, never a symlinked parent directory, so
+	// a helper reached through a link and one run by its own path are spelled
+	// the same way.
+	resolved := executable
+	for hops := 0; ; hops++ {
+		info, err := os.Lstat(resolved)
+		if err != nil {
+			return executable
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			break
+		}
+		target, err := os.Readlink(resolved)
+		if err != nil || hops == 8 {
+			return executable
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(resolved), target)
+		}
+		resolved = filepath.Clean(target)
+	}
+	if resolved == executable || !filepath.IsAbs(resolved) || filepath.Base(resolved) != "agentdeck" {
+		return executable
+	}
+	helpers := filepath.Dir(resolved)
+	contents := filepath.Dir(helpers)
+	if filepath.Base(helpers) != "Helpers" || filepath.Base(contents) != "Contents" || filepath.Ext(filepath.Dir(contents)) != ".app" {
+		return executable
+	}
+	return resolved
 }
 
 func quotaStatusLineManager(opts *commandOptions, stateRoot string) (*usagehook.Manager, error) {

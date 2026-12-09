@@ -76,6 +76,14 @@ var stateOwnership struct {
 // must use. Protected contents are resolved only after a shared session exists
 // and the receipt has been checked inside that session.
 func GuardStateRoot(root string) (string, error) {
+	physical, err := guardStateRoot(root)
+	if err == nil {
+		bindSourceDevice(physical, false)
+	}
+	return physical, err
+}
+
+func guardStateRoot(root string) (string, error) {
 	protected, err := ProtectedStatePaths()
 	if err != nil {
 		return "", stateRefused("real_root_unresolved")

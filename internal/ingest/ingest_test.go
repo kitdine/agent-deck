@@ -2,14 +2,20 @@ package ingest
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/platform"
+	"golang.org/x/sys/unix"
 )
 
 func TestDiscoverProvidesBothDomainOrdersFromOneInventory(t *testing.T) {
@@ -683,4 +689,48 @@ func consumePair(t *testing.T, coordinator *Coordinator, path string) (Snapshot,
 		}
 	}
 	return first.snapshot, second.snapshot
+}
+
+// A stored identity stays equal to its file when the volume reports another
+// device number after a restart.
+func TestFileIdentityUsesTheRecordedDeviceNumber(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "log.jsonl")
+	if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	if err := platform.EnsureStateRoot(root); err != nil {
+		t.Fatal(err)
+	}
+	stored, _, _ := FileGeneration(info)
+	if want := fmt.Sprintf("%d:%d", stat.Dev, stat.Ino); stored != want {
+		t.Fatalf("identity = %q, want %q", stored, want)
+	}
+	// The record says the volume had another number when the root was made.
+	earlier := uint64(stat.Dev) + 7
+	var value [8]byte
+	binary.BigEndian.PutUint64(value[:], earlier)
+	if err := unix.Setxattr(root, "user.agentdeck.source-device", value[:], unix.XATTR_REPLACE); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		binary.BigEndian.PutUint64(value[:], uint64(stat.Dev))
+		_ = unix.Setxattr(root, "user.agentdeck.source-device", value[:], unix.XATTR_REPLACE)
+		_, _ = platform.GuardStateRoot(root)
+	})
+	if _, err := platform.GuardStateRoot(root); err != nil {
+		t.Fatal(err)
+	}
+	identity, _, stable := FileGeneration(info)
+	if want := fmt.Sprintf("%d:%d", earlier, stat.Ino); identity != want || !stable {
+		t.Fatalf("identity = %q, %v, want %q", identity, stable, want)
+	}
 }

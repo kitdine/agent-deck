@@ -146,3 +146,50 @@ func TestAntigravityExtensionsUseAllowlistedNativeLayers(t *testing.T) {
 		t.Fatalf("invalid metadata changed retained inventory: %+v, %v", retained, err)
 	}
 }
+
+// Antigravity records a plugin both as an entry in its configuration and as a
+// directory, and can hold one MCP server in both user files. Those repeat one
+// definition; only entries that differ are duplicates.
+func TestAntigravityRepeatedDefinitionsAreNotDuplicates(t *testing.T) {
+	home := t.TempDir()
+	config := filepath.Join(home, ".gemini", "config")
+	write := func(path, contents string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(config, "config.json"), `{"plugins":{"installed":{"enabled":true},"two-configs":{"enabled":true}}}`)
+	write(filepath.Join(config, "plugins.json"), `{"plugins":{"two-configs":{"enabled":false}}}`)
+	write(filepath.Join(config, "plugins", "installed", "data"), "FauxPluginContent")
+	write(filepath.Join(config, "plugins", "directory-only", "data"), "FauxPluginContent")
+	write(filepath.Join(config, "mcp_config.json"), `{"mcpServers":{"same":{"command":"FauxCommand","args":["a"]},"different":{"command":"FauxCommand"}}}`)
+	write(filepath.Join(home, ".gemini", "antigravity", "mcp_config.json"), "{\n  \"mcpServers\": {\n    \"same\": {\"args\": [\"a\"], \"command\": \"FauxCommand\"},\n    \"different\": {\"command\": \"FauxOtherCommand\"}\n  }\n}")
+
+	discovered := scanAntigravityExtensions(home, "")
+	items, _ := discovered.inventory(nil)
+	for id, want := range map[string]struct {
+		enabled   string
+		duplicate bool
+	}{
+		"antigravity:plugin:user:installed":      {"enabled", false},
+		"antigravity:plugin:user:directory-only": {unknown, false},
+		"antigravity:plugin:user:two-configs":    {"disabled", true}, // plugins.json is read first
+		"antigravity:mcp:user:same":              {unknown, false},
+		"antigravity:mcp:user:different":         {unknown, true},
+	} {
+		item, ok := items[id]
+		if !ok {
+			t.Fatalf("%s was not discovered: %v", id, items)
+		}
+		if item.Enabled != want.enabled || slices.Contains(item.Diagnostics, antigravityDuplicateID) != want.duplicate {
+			t.Fatalf("%s = enabled %q diagnostics %v, want enabled %q duplicate %v", id, item.Enabled, item.Diagnostics, want.enabled, want.duplicate)
+		}
+	}
+	if len(items) != 5 {
+		t.Fatalf("discovered %d items, want 5: %v", len(items), items)
+	}
+}

@@ -49,7 +49,8 @@ func TestRegistrationClassification(t *testing.T) {
 		{"stale", "missing", "", "", "", "stale"},
 		{"malformed", "invalid_metadata", "", "", "", "unknown"},
 		{"unreadable", "unreadable_metadata", "", "", "", "unknown"},
-		{"unknown_wins", "matching_build", "2", "2", "timeout", "unknown"},
+		{"conflict_survives_other_source_timeout", "matching_build", "2", "2", "timeout", "conflict"},
+		{"unknown_without_conflict", "matching_build", "1", "1", "timeout", "unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := registrationFixture()
@@ -96,6 +97,41 @@ func TestRegistrationClassification(t *testing.T) {
 	}
 	if c := registrationCheck(d); c.Code != "launchservices_unknown" || c.RegistrationDetails.Host.Reason != "entry_limit" {
 		t.Fatal("exact entry cap healthy")
+	}
+}
+
+func TestRegistrationConflictSurvivesAnIncompleteSource(t *testing.T) {
+	for _, reason := range []string{"unknown_format", "timeout", "empty_result"} {
+		d := registrationFixture()
+		d.Host.Entries = append(d.Host.Entries, RegistrationEntry{Path: "/dev/AgentDeck.app", State: "different_build", Version: "0.5.0", Build: "2"})
+		if reason == "empty_result" {
+			d.Widget.Entries = nil
+		} else {
+			sourceFailure(&d.Widget, reason)
+		}
+		var r Report
+		r.add(registrationCheck(d))
+		c := r.Checks[0]
+		if c.Code != "launchservices_conflict" || c.Status != "warning" || r.Warnings != 1 {
+			t.Fatalf("%s: conflict hidden: %#v", reason, c)
+		}
+		if c.RegistrationDetails.Complete || c.RegistrationDetails.Widget.Complete {
+			t.Fatalf("%s: incomplete source reported complete", reason)
+		}
+	}
+	// The source holding the different build was itself read incompletely.
+	d := registrationFixture()
+	d.Host.Entries = append(d.Host.Entries, RegistrationEntry{Path: "/dev/AgentDeck.app", State: "different_build", Version: "0.5.0", Build: "2"})
+	sourceFailure(&d.Host, "timeout")
+	if c := registrationCheck(d); c.Code != "launchservices_unknown" || c.Status != "ok" {
+		t.Fatalf("conflict from an incomplete source: %#v", c)
+	}
+	// A stale entry is not proof of a conflict, so an incomplete probe stays unknown.
+	d = registrationFixture()
+	d.Host.Entries = append(d.Host.Entries, RegistrationEntry{Path: "/gone.app", State: "missing"})
+	sourceFailure(&d.Widget, "unknown_format")
+	if c := registrationCheck(d); c.Code != "launchservices_unknown" || c.Status != "ok" {
+		t.Fatalf("stale with incomplete source: %#v", c)
 	}
 }
 

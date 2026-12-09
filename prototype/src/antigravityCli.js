@@ -63,6 +63,14 @@ const quotaReasons = {
 };
 const quotaReason = (reason) => quotaReasons[reason] ?? reason ?? "unknown";
 
+function quotaSourceLabel(source) {
+  switch (source) {
+    case "antigravity_statusline": return "Antigravity status line";
+    case "antigravity_quota": return "Antigravity /quota";
+    default: return source;
+  }
+}
+
 function quotaText(entry) {
   if (!entry.applicable) return `Antigravity: not applicable, ${quotaReason(entry.applicable_reason)}\n`;
   if (entry.failure && entry.quota_context == null && entry.windows.length === 0) {
@@ -71,7 +79,7 @@ function quotaText(entry) {
   }
   const header = ["Antigravity"];
   if (entry.plan ?? entry.plan_reason) header.push(`plan ${entry.plan ?? quotaReason(entry.plan_reason)}`);
-  if (entry.source) header.push(`via ${entry.source}`);
+  if (entry.source) header.push(`via ${quotaSourceLabel(entry.source)}`);
   if (entry.observed_at != null) header.push(`observed ${utc(entry.observed_at)}`);
   if (entry.stale) header.push("stale");
   if (entry.failure) header.push(`last ${quotaReason(entry.failure)}`);
@@ -82,7 +90,7 @@ function quotaText(entry) {
     const reset = window.resets_at == null ? "reset time not reported" : `resets ${utc(window.resets_at)}`;
     const tightest = window.key === entry.tightest_window_key ? "  tightest" : "";
     const observed = window.observed_at == null ? "" : `  (observed ${utc(window.observed_at)})`;
-    const source = window.source == null ? "" : `  (via ${window.source})`;
+    const source = window.source == null ? "" : `  (via ${quotaSourceLabel(window.source)})`;
     rows.push(`  ${windowName(window).padEnd(32)} ${percent.padStart(percent.includes(".") ? 6 : 5)}  ${reset}${tightest}${observed}${source}`);
   }
   const allowance = entry.reset_allowance;
