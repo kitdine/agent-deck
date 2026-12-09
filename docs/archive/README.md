@@ -7,10 +7,11 @@ created: 2026-07-22
 
 Last updated: 2026-12-09
 
-## 2026-12-09 retirement: v0.9.0 delivered topic and fix record
+## 2026-12-09 retirement: v0.9.0 delivered topic and fix records
 
 - [antigravity-support](topics/antigravity-support/tasks.md): delivered through PRs #116, #118 and #120–#123 and published in `v0.9.0` from `72bf95eaf228271392bf61d181b409753831aeee`; the topic delivery criterion has passing CEv1 evidence, and the operator reported the G1–G4 checks passed on 2026-12-09.
 - Fix record [rc2-field-defects](fixes/rc2-field-defects.md): Round 8 PASS, merged at `3f5530da178557eeaa29b5d0dc737b2efd21a294`.
+- Fix record [rc3-field-defects](fixes/rc3-field-defects.md): retired by operator decision after Round 12 FAIL without a re-review; R12-F1 and R12-F2 are not fixed by operator decision and the completion gate stays NOT_VERIFIED. Delivered through PRs #122 and #123 in `v0.9.0`.
 
 All review history travels with the topic. Archival does not manufacture new
 review passes.
