@@ -86,3 +86,128 @@ Antigravity 的冷上下文复评使用 `gemini-4-neon-high`，请求 `v0100-con
 ### 📝 证据与结论
 
 本轮没有新增发现或待修复事项。评审在原件上运行 `bash scripts/check-topic-docs.sh v0-10-0-contract` 及 `python3 scripts/check-docs.py`，退出码均为 0，并直接核对 HEAD、Git blob 与 SHA-256。评分为前提、当前契约一致性、场景、决策、内部一致性、耦合、规则与实际各 9.5 分，假设依赖 9 分。通过范围限版本契约的验收设计。
+
+## Round 4 — 2026-12-09
+
+### 📋 独立评审
+
+📊 综合评分 7/10
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+请求 `v0100-contract-amend-review-r1`。Claude Code 在独立冷上下文只读评审，实际模型 Claude Sonnet 5.5，effort 为 high。本轮修订作者是 Antigravity 的 Gemini 4 Hydrogen。工作树 HEAD `08427e356b2f0919ebff364044f67f3fef37fbb0`，送审文档 blob `e667e5f50fd085ea7f32daca6a47e5dac930d7b1`。修订的起因是用户 2026-12-08 把 `codex-auto-review-pricing` 与 `antigravity-t3-acp-source` 纳入 v0.10.0，Round 3 的 PASS 针对旧内容。
+
+### 🔴 待修复发现
+
+- **VC-TASKS-R4-F1 · P2 · open**。位置：`tasks.md:36`。ACP 成员的来源写成 `ad-antigravity-t3-acp-source`，这个 ID 不存在，只是七个 bead 的公共前缀。正确的是 `ad-antigravity-t3-acp-root-as-source`。
+- **VC-TASKS-R4-F2 · P2 · open**。位置：`tasks.md:43`。契约把计价的发布说明载体写成其「主题收尾：稳定契约回写」一节，但该节只列 `docs/specs/` 的目标章节，计价的三份文档里没有任何发布说明内容。关闭条件：如实写明这是尚未落地的前置要求，待计价成员文档补入后以其为载体。
+- **VC-TASKS-R4-F3 · P2 · open**。位置：`tasks.md:56`，对照 `49`。契约称计价 #1、#2 不触及共享面、可先行开发，但它自己列出的共享文件含 `internal/usage/usage.go`、`request_pricing.go` 与 `cmd/agentdeck/main.go`，计价 #1、#2 都改前两个文件，#5、#6 改 `main.go`。会话树提交 `a6b73a8e` 改了 `readPriceResolver.priceForEvent`，计价 #2 的路由判定依赖它，属于语义交叉。关闭条件：按实际文件重叠重新分类，或写明已核对为只需文本层变基并给出依据。
+- **VC-TASKS-R4-F4 · P3 · open**。位置：`tasks.md:49-51`。漏列的重叠：`internal/usage/catalog_pricing_test.go`；`cmd/agentdeck/e2e_test.go` 与 `gui-json-contract.json` 上 ACP 任务 4 的停止规则和计价合法重生成金标之间的相互作用；`internal/desktop/serving_cache_test.go`；`docs/specs/cli-design.md` 版本历史表的同类条目。
+- **VC-TASKS-R4-F5 · P3 · open**。位置：`tasks.md:49`、`50`、`55`、`56`。指代不清与任务文件集合不准：会话树任务 3 的自指表述；计价 #4 不改 `main.go` 与 `usage.go`；`e2e_test.go` 的归属写错；会话树与 ACP 无重叠的陈述漏了任务 1、2；「共享面任务合入」与「按完整专题纳入」口径不一。
+- **VC-TASKS-R4-F6 · P3 · open**。位置：`tasks.md:11`、`34-36`、`49`、`50`。易过期内容：转述的成员进度、不带日期的 `main` 位置、未通过评审的计价架构里的函数与符号名、计价内部的再生顺序。关闭条件：成员状态指向各自矩阵，`main` 位置带日期，删去这些名字与内部顺序。
+- **VC-TASKS-R4-F7 · P3 · open**。位置：`tasks.md:34`、`35`。「界面文档已通过」比成员记录说得满。计价的 CLI 与菜单栏界面文档评审结论是 PASS，但门禁未核实，终版阶段在架构评审之后。
+- **VC-TASKS-R4-F8 · P3 · open**。位置：`tasks.md:61`、`65`、`66`。联合验收导语没覆盖 ACP 来源；第 4 条误搬了会话树的「树」；第 3 条没说明注入夹具身份表的核对走带 `pricingacceptance` 标签的构建，其证据不代表发布构建。
+- **VC-TASKS-R4-F9 · P3 · open**。位置：`tasks.md:33-36`。成员标识不一致：会话树缺分支与提交，计价缺分支名且设计文档尚未提交。
+
+### 已核对属实的部分
+
+两个 Lane A 修复的提交内容、文件清单与边界；计价与 ACP 成员的任务范围、内部依赖、非目标；会话树不改 Core Schema；`prototype/src/Cli.jsx` 三方合并无冲突；`main` 与各基线的祖先关系；契约 topic 的矩阵与文档结构。
+
+### 证据与未审范围
+
+评审用 `git show --stat` 核对四个修复提交，用脚本求三个成员任务矩阵与会话树实际改动的文件交集，并只读查询了 Beads。两项文档结构检查退出 0。没有通读计价架构全文，没有读会话树任务 3 的未提交实现细节，没有运行测试。
+
+## Round 5 — 2026-12-09
+
+### 📋 独立复评
+
+📊 综合评分 8.6/10
+
+Verdict: PASS
+
+Completion gate: NOT_VERIFIED
+
+请求 `v0100-contract-amend-review-r5`。Claude Code 在独立冷上下文只读复评，实际模型 Claude Sonnet 5.5，effort 为 high。本轮修订作者是 Antigravity 的 Gemini 4 Neon。工作树 HEAD `08427e356b2f0919ebff364044f67f3fef37fbb0`，送审文档 blob `12b02edad989fde04aac3b445ee41ba5812578b9`。门禁保持未核实，待下列 P3 关闭后对最终内容记录证据。
+
+### 上一轮发现的处置
+
+VC-TASKS-R4-F1 至 F9 全部关闭。评审用只读 Beads 查询确认了六个成员 ID，核对了各成员的分支与提交。对计价任务与会话树重叠的对照表，评审独立用计价任务矩阵的文件清单与 `a6b73a8e` 及会话树任务 3 在途改动求交集，逐行文件归属一致，没有漏行；标为语义交叉的 #2、#3、#7 与标为文本层的 #1、#6 经读 diff 核对属实。
+
+### 🟡 待修复发现
+
+- **VC-TASKS-R5-F1 · P3 · open**。位置：`tasks.md:49-61`。对照表没有说明依据与时点：计价一侧取自未通过评审的矩阵，会话树一侧含任务 3 的在途改动，矩阵未点名的测试文件不在交集内。`price_freshness` 这个字段名只出现在评审未结束的计价文档里。关闭条件：补依据与时点声明，写明各任务实现前在届时基线重算交集。
+- **VC-TASKS-R5-F2 · P3 · open**。三处性质刻画不准：`catalog_pricing_test.go` 里一条用例的行为期望被改写，不只是文本层；计价 #1、#4 与派生缓存头里会话树新增的 `TreeIndex` 有耦合；`fixtures_test.go` 改的是夹具生成器，夹具须由含该生成器的基线再生。
+- **VC-TASKS-R5-F3 · P3 · open**。位置：`tasks.md:9`、`71`、`86`。「性质」列不影响次序，纯文本层重叠的任务同样被推迟；会话树合入 `main` 需要另行的交付授权，契约没有交代授权前计价如何取得实现基线。
+- **VC-TASKS-R5-F4 · P3 · open**。会话树的隔离验收与计价 #5 共用 `scripts/check-macos-widget-registration.sh` 与本机 WidgetKit 宿主，未登记。
+- **VC-TASKS-R5-F5 · P3 · open**。位置：`tasks.md:76-81`。联合验收没有 statusline 成员的对应项；对照表识别出的两个语义交叉点没有落到验收条款。
+- **VC-TASKS-R5-F6 · P3 · open**。位置：`tasks.md:87`。发布说明收口只点名 ACP 与计价。会话树的解析版本由 10 升到 12 会整体重读 Codex 来源，空锁修复的人工确认后恢复是用户可见行为，契约没有说明这两项有无条目。
+- **VC-TASKS-R5-F7 · P3 · open**。两处措辞：会话树的「任务 3」未写任务名，容易与计价 #3 混淆；`cli-design.md` 版本历史表新增条目目前只有 ACP 明写。
+
+### 证据与未审范围
+
+评审读了 `a6b73a8e` 在八个相关文件上的 diff 与会话树任务 3 在途改动的四个文件，核对了 `main` 位置与四个 Lane A 提交的文件清单。两项文档结构检查退出 0。没有通读计价与 ACP 的架构全文，没有运行测试。计价文档正在第 9 轮修订，结论针对评审当时的内容。
+
+## Round 6 — 2026-12-09
+
+### 📋 独立复评
+
+📊 综合评分 8.8/10
+
+Verdict: PASS
+
+Completion gate: NOT_VERIFIED
+
+请求 `v0100-contract-amend-review-r6`。Claude Code 在独立冷上下文只读复评，实际模型 Claude Sonnet 5.5，effort 为 high。本轮修订作者是 Antigravity 的 Gemini 4 Neon。送审文档 blob `5bc56f89ffbd58c2056c8454ffc84c649b2b17e0`。上一轮 blob 不在对象库，评审通读全文并逐处对照成员事实来源。
+
+### 上一轮发现的处置
+
+VC-TASKS-R5-F1 至 F7 全部关闭。评审读了 `a6b73a8e` 对 `catalog_pricing_test.go`、`derived_cache.go`、`fixtures_test.go` 的 diff，三处改写与之相符。计价任务按性质分成两类的划分与计价内部依赖自洽，#6 先行可行。共用 Widget 注册脚本、会话树解析版本升级与空锁人工确认恢复在成员文档与修复记录里都有出处。
+
+### 🟡 待修复发现
+
+- **VC-TASKS-R6-F1 · P3 · open**。位置：`tasks.md:84`。联合验收第 2 条的 Guardian 交叉断言没有成员文档出处，在 CLI 与 JSON 层也观察不到：父侧独有的请求不进入调用页，路由只在逐笔调用明细里出现。生产身份表没有区间，「不命中区间」在发布构建下恒真。关闭条件：删去，或改成可观察的结果并指明归属任务。
+- **VC-TASKS-R6-F2 · P3 · open**。位置：`tasks.md:75`、`53`。第一类写「纯文本层重叠」，但 #1 行同时写有派生缓存头耦合。
+- **VC-TASKS-R6-F3 · P3 · open**。位置：`tasks.md:75`、`76`。「合入时」的对象不明；第二类基线写「含会话树全部任务的代码」，按字面要等验收与文档收尾任务结束，比代码重叠要求的更严。
+- **VC-TASKS-R6-F4 · P3 · open**。位置：`tasks.md:85`。「警告语义不变」有歧义，两个成员都会新增警告。
+- **VC-TASKS-R6-F5 · P3 · open**。位置：`tasks.md:34`、`43`。计价「不改」的两个版本符号名只出自未通过评审的架构文档，「Core Schema 40」的数字在计价文档里没有。
+
+### 证据与未审范围
+
+评审核对了六个成员的分支与提交、`main` 的位置。没有重新核对 ACP 的各项上限数字，没有读 Beads，没有运行文档检查与测试。计价文档仍在第 9 轮修订，结论针对评审当时的内容。
+
+## Round 7 — 2026-12-09
+
+### 📋 独立复评
+
+📊 综合评分 8.9/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+请求 `v0100-contract-amend-verify-r7`。Claude Code 在独立冷上下文只读复评，实际模型 Claude Sonnet 5.5，effort 为 high，范围限定为上一轮五项发现的关闭与本轮差异。本轮修订作者是 Antigravity 的 Gemini 4 Neon。送审文档 blob `92eaba501aed78f0db72e70f7a7f340e13fca05c`。
+
+### 上一轮发现的处置
+
+VC-TASKS-R6-F1 至 F5 全部关闭：
+
+- F1：联合验收第 2 条已删去 Guardian 与计价身份判定的交叉断言，重叠对照表 #2 行写明由计价 #2 在包级验证里于届时基线上核对。计价任务矩阵的开始条件已有对应核对项。
+- F2：第一类定义去掉「纯」，注明 #1 的派生缓存头耦合及其端到端回归后移到 #4。
+- F3：「合入时」改为并入计价专题分支或版本装配时；第二类基线门槛改为含会话树任务 1 至 3 通过评审的产品代码，任务 4、5 再引入代码修复由计价变基并重核。
+- F4：警告语义改为既有警告码与 `partial` 语义保持、两个成员新增的警告并存。
+- F5：计价「不改」承诺不再带版本符号名与数字。
+
+### 新发现
+
+无。全文没有未关闭的发现。
+
+### 遗留事项
+
+- 计价第二类任务实现基线的承载形式待用户决定后在契约登记。
+- 计价任务矩阵的开始条件目前比契约的两类划分更严，没有 #1、#6 先行的安排，待计价文档修订时对齐。这两项都不是评审发现。
+
+### 证据与未审范围
+
+评审没有重新核对 ACP 的上限数字，没有读 Beads，没有运行文档检查与测试。作者在该 blob 上运行四项文档检查均退出 0。证据门禁针对内容状态 `ebdcf27fecacba00c69c863135102cb1ed18c651897b3cbb210531af8d3a3d88`，`scope`、`document_set`、`l0` 三项准则均有通过证据。提交时 `tasks.md` 只多一处 Review 勾选。
