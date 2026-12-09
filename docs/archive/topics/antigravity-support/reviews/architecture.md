@@ -1,7 +1,8 @@
 ---
-status: active
+status: historical
 topic: antigravity-support
 subject: architecture.md
+retired: 2026-12-09
 ---
 
 # 评审记录：antigravity-support / architecture.md
@@ -18,31 +19,31 @@ subject: architecture.md
 
 - **ARCH-R1-F1** `[P1]` [architecture.md:153](../architecture.md#L153)（关联 [architecture.md:303](../architecture.md#L303)） — **`DesktopFullRefreshTrigger.providerSwitch` 与顶栏按钮 `keyEquivalent` 会突破 Option B ToS 硬边界并意外执行 `agy -p`**
   - **行为风险**：§4.4 仅分流顶栏按钮与 `⌘R`，遗漏现行 Swift 协调器中 `.providerSwitch` 也走 `--manual` 链路，且顶栏 `StableRefreshNSButton` 本身将 `keyEquivalent = "r"` 绑定在同一 action。实现后会造成切换 Codex/Claude Provider 时自动触发 `--manual` 并执行 `agy -p "/quota"`（及 `/credits`），直接违背 [requirements.md:75](../requirements.md#L75) 与 [ux/menubar.md:56-57](../ux/menubar.md#L56-L57)。
-  - **证据**：[EmbeddedHelperRunner.swift:2513-2538](../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L2513-L2538)（`quotaIsManual` 包含 `.providerSwitch`）、[EmbeddedHelperRunner.swift:1965-1966](../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L1965-L1966)、[EmbeddedHelperRunner.swift:2889-2920](../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L2889-L2920)、[EmbeddedHelperRunner.swift:3068-3193](../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L3068-L3193)；[MenuBarSurfaceView.swift:741-747](../../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L741-L747) 将 `button.keyEquivalent = "r"` 挂在同一 `#selector(Coordinator.activate)`。
+  - **证据**：[EmbeddedHelperRunner.swift:2513-2538](../../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L2513-L2538)（`quotaIsManual` 包含 `.providerSwitch`）、[EmbeddedHelperRunner.swift:1965-1966](../../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L1965-L1966)、[EmbeddedHelperRunner.swift:2889-2920](../../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L2889-L2920)、[EmbeddedHelperRunner.swift:3068-3193](../../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L3068-L3193)；[MenuBarSurfaceView.swift:741-747](../../../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L741-L747) 将 `button.keyEquivalent = "r"` 挂在同一 `#selector(Coordinator.activate)`。
   - 💡 **定向修复**：在 §4.4 与 §7.2 将 `QuotaRequestPriority` 与 `DesktopQuotaRefreshing` 细分为四级（`localOnly`、`periodic`、`legacyManual`、`explicitManual`），使 `⌘R`、`.providerSwitch` 及非按钮旧 `manual: true` 调用走 `legacyManual`（`--legacy-manual`，Antigravity 仅本地刷新且 `merged` 禁止自动升格为 `explicitManual`），仅顶栏按钮指针/VoiceOver 激活走 `explicitManual`（`--manual`）；从 `StableRefreshNSButton` 移除 `keyEquivalent = "r"` 并将 `⌘R` 独立绑定至 `.legacyManual`。
   - **处置**：`-> open`
 
 - **ARCH-R1-F2** `[P1]` [architecture.md:134](../architecture.md#L134)（关联 [architecture.md:147-149](../architecture.md#L147-L149)、[architecture.md:297](../architecture.md#L297)） — **Antigravity 通知投递守卫（Delivery Guard）缺少 xattr/pending 隔离、首次捕获未初始化死角与多端 `state_root_id` 证明缺失**
   - **行为风险**：(1) §7.1 遗漏 `.pending` 暂存文件与目录 xattr 名，复用 `user.agentdeck.quota-delivery-lock` 会与 Claude 冲突；(2) StatusLine 捕获先于首次刷新时若守卫未初始化，不初始化会持续丢弃换号/签出失效，无锁 `prepare()` 则引发竞态；(3) `desktopQuotaRefreshResult` 单一 `state_root_id` 与 `QuotaAlertNotifier` 仅守卫 Claude 会把 Claude 证明误授给 Antigravity 或绕过代次守卫发送过期账号通知。
-  - **证据**：[quota_delivery_file.go:15-17](../../../../internal/quota/quota_delivery_file.go#L15-L17)、[quota_delivery_guard.go:30-158](../../../../internal/quota/quota_delivery_guard.go#L30-L158)、[cmd/agentdeck/quota.go:310-371](../../../../cmd/agentdeck/quota.go#L310-L371)、[alerts.go:84-256](../../../../internal/quota/alerts.go#L84-L256)、[QuotaAlertNotifier.swift:70-149](../../../../apps/macos/AgentDeckApp/QuotaAlertNotifier.swift#L70-L149)、[EmbeddedHelperRunner.swift:1979-1983](../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L1979-L1983)。
+  - **证据**：[quota_delivery_file.go:15-17](../../../../../internal/quota/quota_delivery_file.go#L15-L17)、[quota_delivery_guard.go:30-158](../../../../../internal/quota/quota_delivery_guard.go#L30-L158)、[cmd/agentdeck/quota.go:310-371](../../../../../cmd/agentdeck/quota.go#L310-L371)、[alerts.go:84-256](../../../../../internal/quota/alerts.go#L84-L256)、[QuotaAlertNotifier.swift:70-149](../../../../../apps/macos/AgentDeckApp/QuotaAlertNotifier.swift#L70-L149)、[EmbeddedHelperRunner.swift:1979-1983](../../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L1979-L1983)。
   - 💡 **定向修复**：在 §7.1 显式声明 Antigravity 全套 4 个物理对象名（`quota-delivery-antigravity.lock`、`.quota-delivery-antigravity.lock.pending`、`user.agentdeck.quota-delivery-antigravity-lock`、`quota-delivery-antigravity.epoch`）；规定 `desktop quota-statusline enable --client antigravity` 与含 Antigravity 的 `desktop quota-refresh` 在 `quota-refresh.lock` 下初始化和校准守卫，捕获路径绝不无锁 `prepare()`；明确 `desktopQuotaAlertEnvelope`、`QuotaAlertNotifier` 与 `internal/quota/alerts.go` 按端独立校验（跳过 `used_percent_known=0` 或空 `resets_at` 窗口）。
   - **处置**：`-> open`
 
 - **ARCH-R1-F3** `[P1]` [architecture.md:94](../architecture.md#L94)（关联 [architecture.md:60](../architecture.md#L60)、[architecture.md:218](../architecture.md#L218)、[architecture.md:281](../architecture.md#L281)） — **便携备份恢复 `validateOriginState` 硬编码双端白名单，会直接拒绝含 Antigravity 会话覆盖的归档**
   - **行为风险**：用户对 Antigravity 会话执行 `session classify` 后，`backup create` 导出成功，但 `backup restore` 将因 `validateOriginState` 永久报错 `ErrInvalidArchive: origin override`；同时 `sessionorigin.Selection` 独立硬编码 `codex|claude`。
-  - **证据**：[backup.go:196-198](../../../../internal/backup/backup.go#L196-L198)（及第 361 行）检查 `client NOT IN ('codex','claude')`；[selection.go:50](../../../../internal/sessionorigin/selection.go#L50) 独立于 [sessionorigin.go:473](../../../../internal/sessionorigin/sessionorigin.go#L473) 的 `knownClients`。
+  - **证据**：[backup.go:196-198](../../../../../internal/backup/backup.go#L196-L198)（及第 361 行）检查 `client NOT IN ('codex','claude')`；[selection.go:50](../../../../../internal/sessionorigin/selection.go#L50) 独立于 [sessionorigin.go:473](../../../../../internal/sessionorigin/sessionorigin.go#L473) 的 `knownClients`。
   - 💡 **定向修复**：在 §3.2、§6 明确扩展 `validateOriginState` 接受 `('codex','claude','antigravity')` 并在 §9 补往返测试；在 §2.2 明确 `sessionorigin/selection.go` 与 `knownClients` 共享三端白名单。
   - **处置**：`-> open`
 
 - **ARCH-R1-F4** `[P1]` [architecture.md:121](../architecture.md#L121)（关联 [architecture.md:190-196](../architecture.md#L190-L196)、[architecture.md:220-277](../architecture.md#L220-L277)） — **Core Schema 40 持久化契约存在三处硬缺口（未知 `resets_at` 读写崩坏、`registered_boot<>''` 约束冲突、`disabled: true` 迟到复活与中途重置丢失）**
   - **行为风险**：(1) `quota_windows_v2.resets_at` 读写均无空串分支，零值会写入 `"0001-01-01T00:00:00Z"` 或解析报错，且 `used_percent_known=0` 的占位 0 会污染 `ApplyObservation` 触发假重置；(2) `CHECK (registered_boot<>'')` 在无法读取 boot ID 时触发 SQLite CHECK 失败；(3) `disabled: true` 直接删行会让同代较早非禁用迟到帧复活，且未向 `quota_antigravity_samples.start_json` 保留已观测中途重置。
-  - **证据**：[migrations.go:384-423](../../../../internal/store/migrations.go#L384-L423)、[internal/quota/store.go:166-341](../../../../internal/quota/store.go#L166-L341)、[state.go:84-99](../../../../internal/quota/state.go#L84-L99)、[refresh_stamp_other.go:5-6](../../../../internal/quota/refresh_stamp_other.go#L5-L6)、[capture_entry.go:18-27](../../../../internal/quota/capture_entry.go#L18-L27)、[sample_store.go:114-152](../../../../internal/quota/sample_store.go#L114-L152)。
+  - **证据**：[migrations.go:384-423](../../../../../internal/store/migrations.go#L384-L423)、[internal/quota/store.go:166-341](../../../../../internal/quota/store.go#L166-L341)、[state.go:84-99](../../../../../internal/quota/state.go#L84-L99)、[refresh_stamp_other.go:5-6](../../../../../internal/quota/refresh_stamp_other.go#L5-L6)、[capture_entry.go:18-27](../../../../../internal/quota/capture_entry.go#L18-L27)、[sample_store.go:114-152](../../../../../internal/quota/sample_store.go#L114-L152)。
   - 💡 **定向修复**：在 §6 明确未知 `resets_at` 存空串 `''` 且读写映射零值/`null`+`not_reported`，`used_percent_known=0` 不更新 `prior_*` 不参与差值重置判定；为 `quota_windows_v2` 增加 `disabled` 墓碑列（按 `observed_at` 覆写并保留中途重置，或同步执行 Antigravity `retainPrunedResets`，读投影/归属/采样/提醒统一过滤 `disabled=0`）；统一 `registered_boot` 允许 `''`（按跨开机可排序/fail-closed 规则）或明确 boot ID 缺失时的安全错误码。
   - **处置**：`-> open`
 
 - **ARCH-R1-F5** `[P1]` [architecture.md:82-89](../architecture.md#L82-L89)（关联 [architecture.md:287-299](../architecture.md#L287-L299)） — **Swift Wire/App Group 解码与隐私边界冲突（`remaining_amount` 直泄 App Group、严格枚举解码崩盘、Health 词表剥离恢复动作）**
   - **行为风险**：(1) `AppGroupQuotaClient.windows` 直接复用 `[DesktopSubscriptionWindowV1]`，新增 `remaining_amount` 会直接写入 `desktop-snapshot-v1.json` 违背 Epoch 7 决策 1；(2) `DesktopQuotaReasonV1` 为严格枚举且缺 4 个新值、`DesktopSubscriptionClientV1`/`AppGroupQuotaClient` 硬编码 `codex|claude`、`DesktopQuotaSourceV1`/`DesktopPlanDisplayV1.Source` 缺新来源，将致解码崩溃；(3) `DesktopHealthCheckV1.validReasons` 与 `health-vocabulary.json` 缺失 4 个含 `antigravity` 的 reason 组合，导致桌面端静默剥离 `recoveryCommand` 且词表一致性测试失败。
-  - **证据**：[AppGroupSnapshotBytes.swift:51-208](../../../../apps/macos/AgentDeckShared/AppGroupSnapshotBytes.swift#L51-L208)、[DesktopWire.swift:1661-1769](../../../../apps/macos/AgentDeckShared/DesktopWire.swift#L1661-L1769)、[DesktopWire.swift:2034-2209](../../../../apps/macos/AgentDeckShared/DesktopWire.swift#L2034-L2209)、[health-vocabulary.json:32-36](../../../../desktop/fixtures/v1/health-vocabulary.json#L32-L36)。
+  - **证据**：[AppGroupSnapshotBytes.swift:51-208](../../../../../apps/macos/AgentDeckShared/AppGroupSnapshotBytes.swift#L51-L208)、[DesktopWire.swift:1661-1769](../../../../../apps/macos/AgentDeckShared/DesktopWire.swift#L1661-L1769)、[DesktopWire.swift:2034-2209](../../../../../apps/macos/AgentDeckShared/DesktopWire.swift#L2034-L2209)、[health-vocabulary.json:32-36](../../../../../desktop/fixtures/v1/health-vocabulary.json#L32-L36)。
   - 💡 **定向修复**：拆出独立 `AppGroupQuotaWindow` 彻底排除 `remaining_amount`/原始 pool/precision/Credits，明确共享窗标识传递机制；扩展 `DesktopQuotaReasonV1` 为 `QuotaWireToken` 并补齐客户端与来源枚举；同步更新 `DesktopHealthCheckV1.validReasons`、`health-vocabulary.json` 与双语文案表。
   - **处置**：`-> open`
 
@@ -50,25 +51,25 @@ subject: architecture.md
 
 - **ARCH-R1-F6** `[P2]` [architecture.md:64-66](../architecture.md#L64-L66) — **Antigravity `personal_subscription` 调用 OpenAI 模型时会误套用 ChatGPT 订阅长上下文免加价与倍速政策**
   - **行为风险**：现行 `catalog_pricing.go` 仅按 `Channel == "personal_subscription"` 查询 OpenAI `chatgpt_subscription` 政策而未限 `event.Client == "codex"`，会导致 Antigravity 订阅调用 OpenAI 模型时错误免除长上下文加价并套用 ChatGPT `PolicyID`。
-  - **证据**：[catalog_pricing.go:325-338](../../../../internal/usage/catalog_pricing.go#L325-L338)、[price-rules-v2.json:632-642](../../../../internal/usage/price-rules-v2.json#L632-L642)、[session_quota.go:96](../../../../internal/usage/session_quota.go#L96)。
+  - **证据**：[catalog_pricing.go:325-338](../../../../../internal/usage/catalog_pricing.go#L325-L338)、[price-rules-v2.json:632-642](../../../../../internal/usage/price-rules-v2.json#L632-L642)、[session_quota.go:96](../../../../../internal/usage/session_quota.go#L96)。
   - 💡 **定向修复**：在 §2.3 明确将 `chatgpt_subscription` 政策查询限定于 `event.Client == "codex"`，并注明 `session_quota.go` 仅对版本登记已证共享池填充 Antigravity `call.Pool`。
   - **处置**：`-> open`
 
 - **ARCH-R1-F7** `[P2]` [architecture.md:140-145](../architecture.md#L140-L145)（关联 [architecture.md:305](../architecture.md#L305)） — **`desktop quota-settings` 控制面缺少按端 StatusLine 预览/多端恢复的 Additive Wire 契约，且未切断 Swift 直读原生配置文件路径**
   - **行为风险**：现行 `desktop quota-settings` 仅有 Claude 单端布尔 `settings.statusline` 与单对象 `statusline_restore`；Swift `QuotaSettingsController` 直读 `~/.claude/settings.json`；且 `runDesktopQuotaSettings`/`runDesktopQuotaStatusLine` 现未持 `quota-refresh.lock`。
-  - **证据**：[quota-settings 评审基线](https://github.com/kitdine/agent-deck/blob/73e6f01dd1747cac714884ef89af1e7a70349282/cmd/agentdeck/quota.go#L553)、[quota-statusline 评审基线](https://github.com/kitdine/agent-deck/blob/73e6f01dd1747cac714884ef89af1e7a70349282/cmd/agentdeck/quota.go#L742)、[EmbeddedHelperRunner.swift:1802-1895](../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L1802-L1895)、[QuotaSettingsController.swift:49-224](../../../../apps/macos/AgentDeckApp/QuotaSettingsController.swift#L49-L224)、[internal/quota/settings.go:34-99](../../../../internal/quota/settings.go#L34-L99)。
+  - **证据**：[quota-settings 评审基线](https://github.com/kitdine/agent-deck/blob/73e6f01dd1747cac714884ef89af1e7a70349282/cmd/agentdeck/quota.go#L553)、[quota-statusline 评审基线](https://github.com/kitdine/agent-deck/blob/73e6f01dd1747cac714884ef89af1e7a70349282/cmd/agentdeck/quota.go#L742)、[EmbeddedHelperRunner.swift:1802-1895](../../../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L1802-L1895)、[QuotaSettingsController.swift:49-224](../../../../../apps/macos/AgentDeckApp/QuotaSettingsController.swift#L49-L224)、[internal/quota/settings.go:34-99](../../../../../internal/quota/settings.go#L34-L99)。
   - 💡 **定向修复**：在 §4.3 与 §7.2 定义 `desktop.quota-settings` 的 additive v1 字段（`statusline_clients`、`statusline_restores`，同时保留旧单端字段兼容 Claude），明确禁止 Swift 直读 Antigravity `settings.json`，并指明控制面接入 `quota-refresh.lock` 与 `quota.Settings` 扩展。
   - **处置**：`-> open`
 
 - **ARCH-R1-F8** `[P2]` [architecture.md:307-313](../architecture.md#L307-L313) — **WidgetKit `WidgetDomain.swift` / `WidgetTimeline.swift` 既有逻辑与双槽位、失效槽保留、失效后新登录及未知百分比规则直接冲突**
   - **行为风险**：现行 `presentedQuotaClients` 会丢弃失效端与无窗端，`quotaLogin` 禁止失效后展示新登录，`AgentDeckWidgetEntry` 仅有单 `client`，且 `quotaScopeClient`/`quotaNeedsAttribution`/`quotaWindows`/`isShared`/`QuotaTone` 多处硬编码双端和非空 `Double`。
-  - **证据**：[WidgetDomain.swift:284-427](../../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L284-L427)（及 `689-700`）、[WidgetTimeline.swift:163-189](../../../../apps/macos/AgentDeckWidget/WidgetTimeline.swift#L163-L189)、[DesktopWire.swift:2144-2150](../../../../apps/macos/AgentDeckShared/DesktopWire.swift#L2144-L2150)。
+  - **证据**：[WidgetDomain.swift:284-427](../../../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L284-L427)（及 `689-700`）、[WidgetTimeline.swift:163-189](../../../../../apps/macos/AgentDeckWidget/WidgetTimeline.swift#L163-L189)、[DesktopWire.swift:2144-2150](../../../../../apps/macos/AgentDeckShared/DesktopWire.swift#L2144-L2150)。
   - 💡 **定向修复**：在 §7.3 显式列出上述 5 处 Swift 改造契约（双槽 Entry/Timeline、保留槽位态的 `presentedQuotaClients`、放宽 `quotaLogin`/`shownSignInDeadline`、Large 双块 `"Selected clients"` 标头、`quotaNeedsAttribution`/`QuotaTone(Double?)`/显式共享窗与 `Double?` 选窗求解）。
   - **处置**：`-> open`
 
 - **ARCH-R1-F9** `[P2]` [architecture.md:194-205](../architecture.md#L194-L205) — **采样估值中点观测与区间观测的 `ValuationEndpoint` 语义及异步 `pending_finish` 落定结算复核条件未完全闭合**
   - **行为风险**：`valuation.go` 从 `ProbeStartedAt`/`ProbeCompletedAt` 派生端点时间且 `fetched()` 硬编码匹配 `SourceClaudeLocalCache`（1ms 精度），笼统按 `observed_at` 描述会破坏区间覆盖判定；同时异步 `pending_finish` 落定缺 `lastCallAt.Before(endpointStart)` 复核条件。
-  - **证据**：[valuation.go:194-510](../../../../internal/quota/valuation.go#L194-L510)、[sample.go:230-555](../../../../internal/quota/sample.go#L230-L555)、[internal/usage/quota_sample.go:27-55](../../../../internal/usage/quota_sample.go#L27-L55)。
+  - **证据**：[valuation.go:194-510](../../../../../internal/quota/valuation.go#L194-L510)、[sample.go:230-555](../../../../../internal/quota/sample.go#L230-L555)、[internal/usage/quota_sample.go:27-55](../../../../../internal/usage/quota_sample.go#L27-L55)。
   - 💡 **定向修复**：在 §5.2–§5.3 精确区分 `SourceAntigravityStatusLine`（精确点观测，独立于 Claude 1ms `fetchPrecision`）与 `SourceAntigravityQuota`（区间观测）；明确 `validSample`/`digestsCompare`/`accountMissing` 规则；明确 `pending_finish` 落定事务内复核 `QuotaSampleUsagePending == false` 且 `lastCallAt.Before(endpointStart)`。
   - **处置**：`-> open`
 
@@ -76,7 +77,7 @@ subject: architecture.md
 
 - **ARCH-R1-F10** `[P3]` [architecture.md:147-149](../architecture.md#L147-L149) — **StatusLine 捕获的 200ms 共享预算与现行 `opts.openStore` 创建库及 `writeImmediate` 清理双倍预算不自洽**
   - **行为风险**：`quota_capture.go:79` 调用 `store.Open` 会在状态目录被删除后新建库，`identity_write.go:48` 在 `defer` 清理追加完整 200ms 超时（最坏 400ms），与 §4.3 承诺的单段 200ms 预算及不建库冲突。
-  - **证据**：[quota_capture.go:77-100](../../../../cmd/agentdeck/quota_capture.go#L77-L100)、[store.go:364-396](../../../../internal/store/store.go#L364-L396)、[identity_write.go:25-58](../../../../internal/quota/identity_write.go#L25-L58)。
+  - **证据**：[quota_capture.go:77-100](../../../../../cmd/agentdeck/quota_capture.go#L77-L100)、[store.go:364-396](../../../../../internal/store/store.go#L364-L396)、[identity_write.go:25-58](../../../../../internal/quota/identity_write.go#L25-L58)。
   - 💡 **定向修复**：在 §4.3 明确被动捕获路径改用 `store.OpenExisting`，并收紧 `writeImmediate` 清理超时不超出剩余总预算（预算耗尽直接 `driver.ErrBadConn` 丢弃连接）。
   - **处置**：`-> open`
 
@@ -120,7 +121,7 @@ subject: architecture.md
 #### 🟢 复核结论（含实现阶段衔接提示）
 
 - Round 1 全部 10 项发现均已闭环，无新增缺陷。
-- **Stage 6/7 实现衔接提示（非阻塞）**：(1) Desktop v1 `SubscriptionWindow` / `DesktopSubscriptionWindowV1` 同步携带 additive `shared` 布尔字段供 Swift 单向投影至 `AppGroupQuotaWindow`；(2) [QuotaAlertNotifier.swift:180-186](../../../../apps/macos/AgentDeckApp/QuotaAlertNotifier.swift#L180-L186) 显式映射 `"antigravity" -> "Antigravity"`；(3) 同步更新 [backup_test.go:1197-1208](../../../../internal/backup/backup_test.go#L1197-L1208) 旧导出断言。
+- **Stage 6/7 实现衔接提示（非阻塞）**：(1) Desktop v1 `SubscriptionWindow` / `DesktopSubscriptionWindowV1` 同步携带 additive `shared` 布尔字段供 Swift 单向投影至 `AppGroupQuotaWindow`；(2) [QuotaAlertNotifier.swift:180-186](../../../../../apps/macos/AgentDeckApp/QuotaAlertNotifier.swift#L180-L186) 显式映射 `"antigravity" -> "Antigravity"`；(3) 同步更新 [backup_test.go:1197-1208](../../../../../internal/backup/backup_test.go#L1197-L1208) 旧导出断言。
 
 #### 📝 总结
 

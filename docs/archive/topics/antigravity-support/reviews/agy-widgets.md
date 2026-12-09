@@ -1,7 +1,8 @@
 ---
-status: active
+status: historical
 topic: antigravity-support
 subject: agy-widgets
+retired: 2026-12-09
 ---
 
 # 评审记录：antigravity-support / agy-widgets
@@ -18,7 +19,7 @@ subject: agy-widgets
 
 #### 阻断发现
 
-- **T8-R1-F1 · P2 · 额度原因文案失去回归保护。** 签名 HEAD 的失效测试用逐原因预期检查页脚文字。候选保留了失效枚举、窗口、登录和观测时间断言，但删除了文字检查。路由不可用的文字测试只覆盖旧的四个无窗原因，无法区分当前路由不适用、非订阅登录和签出。将实际状态替换为通用文字或错误的失效短句，可以避开现有断言。此判断来自测试源码对照，未运行针对这些文字的变异。[时间线测试](../../../../apps/macos/AgentDeckWidgetTests/WidgetTimelineTests.swift) · [原因映射](../../../../apps/macos/AgentDeckWidget/WidgetDomain.swift) · [文案契约](../ux/widget.md#5-文案)
+- **T8-R1-F1 · P2 · 额度原因文案失去回归保护。** 签名 HEAD 的失效测试用逐原因预期检查页脚文字。候选保留了失效枚举、窗口、登录和观测时间断言，但删除了文字检查。路由不可用的文字测试只覆盖旧的四个无窗原因，无法区分当前路由不适用、非订阅登录和签出。将实际状态替换为通用文字或错误的失效短句，可以避开现有断言。此判断来自测试源码对照，未运行针对这些文字的变异。[时间线测试](../../../../../apps/macos/AgentDeckWidgetTests/WidgetTimelineTests.swift) · [原因映射](../../../../../apps/macos/AgentDeckWidget/WidgetDomain.swift) · [文案契约](../ux/widget.md#5-文案)
 - 修复范围为恢复原夹具的逐原因保护，以审定中英文断言覆盖失效、Small 和 Medium 页脚及路由不可用。保留原窗口、剩余账号、失效和恢复断言，产品源码按评审范围保持。
 
 #### 操作者跟进与非阻断观察
@@ -46,7 +47,7 @@ Xcode 26.4 在合成 HOME、App Group 与隔离 DerivedData 中编译并运行�
 
 复评前后均在 `feature/antigravity-support` 的 `f8eb9bd00d7b57c8e6cd246a18ce65ec45cd47ef`，基线树为 `a848c55ece083dff6e7a87243ff67df39980a92e`，暂存区为空。15 个产品路径的 SHA-256 为 `263b94033c09edcd062c3b78a2048db2a28029d5e88109c959b05220f11c891f`。Claude Code 达到用量上限后，由 Codex Standard GPT‑6.2 Astra `medium` 在新的只读工位复评，与 Sol 开发工位独立。交付证据继续绑定本候选。
 
-- **T8-R1-F1 已关闭。** 两个时间线测试用独立的中英文预期覆盖五种失效原因及四种不可用路由。Small 和 Medium 逐项核对主槽状态与失效页脚，Large 覆盖两种槽顺序。源码对照确认通用文案替换、签出和非订阅文案互换会使断言失败。既有窗口、登录、健康同伴及恢复断言仍有效。[时间线测试](../../../../apps/macos/AgentDeckWidgetTests/WidgetTimelineTests.swift)
+- **T8-R1-F1 已关闭。** 两个时间线测试用独立的中英文预期覆盖五种失效原因及四种不可用路由。Small 和 Medium 逐项核对主槽状态与失效页脚，Large 覆盖两种槽顺序。源码对照确认通用文案替换、签出和非订阅文案互换会使断言失败。既有窗口、登录、健康同伴及恢复断言仍有效。[时间线测试](../../../../../apps/macos/AgentDeckWidgetTests/WidgetTimelineTests.swift)
 - **T8-R1-F2 → open，Beads `ad-antigravity-support-t9` 的操作者 G3。** 实机核对 Small 中文脚注、较长路由文字与默认内容边距。该验收同样记录长状态和各客户端窗口标题的显示。[WidgetKit G3](../tasks.md#操作者门禁)
 
 复评直接读取 XCTest 结果束，`testContextInvalidationKeepsSelectionAndHealthyPeerAndClearsOnRecovery` 与 `testAntigravityInapplicableRoutesUseReviewedQuotaCopy` 均通过。`git diff --check HEAD -- apps/macos/AgentDeckWidgetTests/WidgetTimelineTests.swift` 退出 0，候选和单文件指纹与交接记录一致。评审范围内未发现新增阻断项。

@@ -1,17 +1,18 @@
 ---
-status: active
+status: historical
 created: 2026-12-01
+retired: 2026-12-09
 ---
 
 # Antigravity — 菜单栏
 
 Stage: final，2026-12-03 修订草案（未修订条款沿用 Stage 7a 与 [architecture.md](../architecture.md) §8 的对账及 Round 3 评审与原型证据。§3 标题行、§4 的刷新相关四行、§5「手动动作说明」和 §6 末行按官方 `agy usage` 修订，待重新评审，不沿用旧评审结论）
 
-在菜单栏查看 Antigravity 的用量、会话、原生额度和登录关联。沿用 v0.8.0 面板、[统一额度卡](../../claude-local-quota/ux/menubar.md#2-与-codex-的对齐)和[主题需求](../requirements.md)。Go 发布脱敏视图。面板看到的是当前投影和最近有效观测。
+在菜单栏查看 Antigravity 的用量、会话、原生额度和登录关联。沿用 v0.8.0 面板、[统一额度卡](../../../../topics/claude-local-quota/ux/menubar.md#2-与-codex-的对齐)和[主题需求](../requirements.md)。Go 发布脱敏视图。面板看到的是当前投影和最近有效观测。
 
 ## 1. 样例来源
 
-共享[产品原型](../../../../prototype/README.md#antigravity-框架标本)使用实际 Popover、筛选条、额度卡和页脚组件。所有值均为合成数据。入口参数中的 `lang=zh` 代表 zh-Hans。
+共享[产品原型](../../../../../prototype/README.md#antigravity-框架标本)使用实际 Popover、筛选条、额度卡和页脚组件。所有值均为合成数据。入口参数中的 `lang=zh` 代表 zh-Hans。
 
 | 场景 | 共享原型入口 | 渲染标本与证明点 |
 | --- | --- | --- |

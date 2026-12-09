@@ -1,7 +1,8 @@
 ---
-status: active
+status: historical
 topic: antigravity-support
 subject: agy-native-sources
+retired: 2026-12-09
 ---
 
 # 评审记录：antigravity-support / agy-native-sources
@@ -16,14 +17,14 @@ subject: agy-native-sources
 
 #### 🟠 重要问题（阻塞，必须修复）
 
-- **T2-R1-F1** `[P1]` [antigravity.go:179](../../../../internal/ingest/antigravity.go#L179) — **高优先级日志暂不可读时静默回退低优先级副本并覆盖已索引文本**
+- **T2-R1-F1** `[P1]` [antigravity.go:179](../../../../../internal/ingest/antigravity.go#L179) — **高优先级日志暂不可读时静默回退低优先级副本并覆盖已索引文本**
   - **行为风险**：同一 `conversation_id` 同时存在 CLI 与 App 摘要时，发现阶段记录了 CLI 日志读取/准入失败，却继续接纳较低优先级的 App 日志且不再向上传递错误。实测复现：首扫索引 CLI 文本 `FirstOwner` 后，将 CLI 主日志替换为符号链接再扫，扫描返回 `nil`，`FirstOwner` 降为 0 条而被 App 副本 `LowerCopy` 静默替换。
   - 💡 **定向修复**：严格区分“已确认不存在”与“准入失败/暂不可读”。当高优先级拥有者暂不可读时，禁止低优先级副本静默接管，须保留既有已索引快照并将该会话标记为不完整（incomplete/partial）；同时用第三次扫描回归验证高优先级常规文件恢复后的自动恢复。
   - **处置**：`-> open`
 
 #### 🟡 建议改进（阻塞，必须修复）
 
-- **T2-R1-F2** `[P2]` [antigravity.go:77](../../../../internal/session/antigravity.go#L77) — **RFC3339Nano 字符串字典序比较导致同秒内会话最近活跃时间回退**
+- **T2-R1-F2** `[P2]` [antigravity.go:77](../../../../../internal/session/antigravity.go#L77) — **RFC3339Nano 字符串字典序比较导致同秒内会话最近活跃时间回退**
   - **行为风险**：`laterAntigravityTime` 按字典序比较归一化后的 RFC3339Nano 字符串；整秒时间戳省略小数部分，ASCII `'Z'` 排在 `'.'` 之后，导致 `2026-11-20T12:00:00Z` 被误判晚于 `2026-11-20T12:00:00.1Z`（回退 100 ms），影响摘要时间择优与日志归约。
   - 💡 **定向修复**：改为解析 `time.Time` 瞬时值比较（保留空值为 unknown），同时审计切片 2 全范围（`ingest`/`usage`/`session`/`activity`）消除同类字典序时间戳比较，并补充正反参数顺序回归测试。
   - **处置**：`-> open`
@@ -55,14 +56,14 @@ subject: agy-native-sources
 
 #### 🟡 建议改进（必须关闭才能通过）
 
-- **T2-R1-F2** `[P2]` [session.go:1914](../../../../internal/session/session.go#L1914) — 会话搜索仍按 RFC3339Nano 字符串排列 FTS 命中。同一会话的两条回复分别位于 `08:00:00Z` 和 `08:00:00.100000001Z` 时，原生 `session.Scan` 入库后，`session.Search` 错误地先返回整秒命中。会话归约、用量边界和工具完成时间的定向回归通过。
+- **T2-R1-F2** `[P2]` [session.go:1914](../../../../../internal/session/session.go#L1914) — 会话搜索仍按 RFC3339Nano 字符串排列 FTS 命中。同一会话的两条回复分别位于 `08:00:00Z` 和 `08:00:00.100000001Z` 时，原生 `session.Scan` 入库后，`session.Search` 错误地先返回整秒命中。会话归约、用量边界和工具完成时间的定向回归通过。
   - **处置** `-> open`，由 `ad-antigravity-support-t2` 承接。按时间瞬间降序排序，保留未知时间置后和等时稳定次序。用 `session.Search` 入口覆盖同秒分数、纳秒精度及等值。
-- **T2-R2-F1** `[P2]` [usage.go:2203](../../../../internal/usage/usage.go#L2203) — 同一 Antigravity 步骤和工具 ID 在首次扫描记录为 `started`，随后补入 `completed` 和有效 `completed_at`，再次扫描后仍只有原进行中行。已存在的 Antigravity 活动键触发提前返回，阻止更新完成状态。
+- **T2-R2-F1** `[P2]` [usage.go:2203](../../../../../internal/usage/usage.go#L2203) — 同一 Antigravity 步骤和工具 ID 在首次扫描记录为 `started`，随后补入 `completed` 和有效 `completed_at`，再次扫描后仍只有原进行中行。已存在的 Antigravity 活动键触发提前返回，阻止更新完成状态。
   - **处置** `-> open`，由 `ad-antigravity-support-t2` 承接。允许已验证的同一工具调用补全终态及合法完成时间，保留稳定事件键的单行去重和终态，新增重放回归。
 
 #### 🟢 优点
 
-- **T2-R1-F1 已闭合。** 原生 serving 回归覆盖拒读、恢复和损坏日志。拒读或损坏时两个库的覆盖均为 `partial`，用量和 FTS 保留上次成功数据。恢复后两个库均为 `complete`。确认主日志缺失时可选择形状合格的备用日志。[扫描回归](../../../../internal/scanruntime/antigravity_test.go#L15) · [备用日志回归](../../../../internal/ingest/antigravity_test.go#L62)
+- **T2-R1-F1 已闭合。** 原生 serving 回归覆盖拒读、恢复和损坏日志。拒读或损坏时两个库的覆盖均为 `partial`，用量和 FTS 保留上次成功数据。恢复后两个库均为 `complete`。确认主日志缺失时可选择形状合格的备用日志。[扫描回归](../../../../../internal/scanruntime/antigravity_test.go#L15) · [备用日志回归](../../../../../internal/ingest/antigravity_test.go#L62)
 
 #### 📝 总结
 
@@ -89,15 +90,15 @@ subject: agy-native-sources
 
 #### 🟡 建议改进（必须关闭才能通过）
 
-- **T2-R3-F1** `[P2]` [antigravity.go:35](../../../../internal/session/antigravity.go#L35) — 重放同一步骤时，增量扫描会重复索引可见文本。隔离测试先发布步骤 4 的 `PLANNER_RESPONSE`，再追加同一工具调用的终态记录。首次搜索命中 1 条，增量搜索命中 2 条，同一完整日志在空索引上搜索命中 1 条。工具表仍只记录 1 行。
+- **T2-R3-F1** `[P2]` [antigravity.go:35](../../../../../internal/session/antigravity.go#L35) — 重放同一步骤时，增量扫描会重复索引可见文本。隔离测试先发布步骤 4 的 `PLANNER_RESPONSE`，再追加同一工具调用的终态记录。首次搜索命中 1 条，增量搜索命中 2 条，同一完整日志在空索引上搜索命中 1 条。工具表仍只记录 1 行。
   - 增量读取从已提交游标开始，步骤集合只覆盖本次读取。完整重建则会看到并合并两条记录，导致两条入口的搜索结果不同。
   - **处置** `-> open`，由 `ad-antigravity-support-t2` 承接。复用来源游标持久化已见步骤水位，发现可能跨游标重复时重建该来源。覆盖旧游标及低序号新步骤，断言同一日志的增量和全新搜索命中完整一致。
 
 #### 🟢 优点
 
-- **T2-R1-F1 已闭合。** 首选日志拒读或损坏时，用量和 FTS 均保留上次结果并报告 `partial`。常规文件恢复后覆盖回到 `complete`，确认主日志缺失时可选合法备用日志。[Serving 回归](../../../../internal/scanruntime/antigravity_test.go#L15) · [备用来源回归](../../../../internal/ingest/antigravity_test.go#L62)
-- **T2-R1-F2 已闭合。** 原生 `Scan → Search` 依次返回较晚纳秒、两个等时记录、整秒和未知时间。等时记录的源时区表示不同，次序仍稳定。[搜索回归](../../../../internal/session/antigravity_test.go#L148)
-- **T2-R2-F1 已闭合。** 工具行可补全终态和合法的完成时间。独立夹具确认重放后仍为单行，保留首次来源、偏移、开始时间、模型与文件摘要，拒绝不同工具名的同 ID 终态。[重放条件](../../../../internal/usage/ingestion_statements.go#L29) · [工具回归](../../../../internal/usage/antigravity_test.go#L43)
+- **T2-R1-F1 已闭合。** 首选日志拒读或损坏时，用量和 FTS 均保留上次结果并报告 `partial`。常规文件恢复后覆盖回到 `complete`，确认主日志缺失时可选合法备用日志。[Serving 回归](../../../../../internal/scanruntime/antigravity_test.go#L15) · [备用来源回归](../../../../../internal/ingest/antigravity_test.go#L62)
+- **T2-R1-F2 已闭合。** 原生 `Scan → Search` 依次返回较晚纳秒、两个等时记录、整秒和未知时间。等时记录的源时区表示不同，次序仍稳定。[搜索回归](../../../../../internal/session/antigravity_test.go#L148)
+- **T2-R2-F1 已闭合。** 工具行可补全终态和合法的完成时间。独立夹具确认重放后仍为单行，保留首次来源、偏移、开始时间、模型与文件摘要，拒绝不同工具名的同 ID 终态。[重放条件](../../../../../internal/usage/ingestion_statements.go#L29) · [工具回归](../../../../../internal/usage/antigravity_test.go#L43)
 
 #### 📝 总结
 
@@ -124,11 +125,11 @@ subject: agy-native-sources
 
 #### 🟡 建议改进（必须关闭才能通过）
 
-- **T2-R4-F1** `[P2]` [usage.go:1650](../../../../internal/usage/usage.go#L1650) — 同一步骤冲突使首次有效记录的工具活动依赖扫描顺序。合成日志先记录步骤 4 的 12 个 input token 加 `run_command`，再记录同一步的 91 个 input token 加 `manage_task`。增量扫描保留 `12 / [run_command]`，空库全扫同一日志保留 `12 / []`。两种扫描均报告冲突。
+- **T2-R4-F1** `[P2]` [usage.go:1650](../../../../../internal/usage/usage.go#L1650) — 同一步骤冲突使首次有效记录的工具活动依赖扫描顺序。合成日志先记录步骤 4 的 12 个 input token 加 `run_command`，再记录同一步的 91 个 input token 加 `manage_task`。增量扫描保留 `12 / [run_command]`，空库全扫同一日志保留 `12 / []`。两种扫描均报告冲突。
   - `rejectedSteps` 按 `TurnIndex` 过滤整步的工具，包括获准发布的首次有效记录。架构要求保留已验证事实，重放结果应收敛。
   - **处置** `-> open`，由 `ad-antigravity-support-t2` 承接。将拒绝范围限制在发生冲突的记录及其工具，保留首笔有效活动。回归应比较增量及空库全扫的事件、工具集合和冲突覆盖。
-- **T2-R4-F2** `[P2]` [antigravity.go:247](../../../../internal/ingest/antigravity.go#L247) — 同一 inode 健康追加时，常规摘要更新使会话索引重建整个来源。在追加下一步的同时更新摘要 `step_count` 与 `last_modified_time`，可搜索到两条记录与新摘要时间，但 `session_metadata` 审计触发器记录了一次整源删除。
-  - 摘要变化进入组合来源标识，当前会话游标复用要求该标识完全相等。现有追加回归监听 `session_sources` 的删除，而重建实际删除 `session_metadata` 和 `session_documents`。[游标判断](../../../../internal/session/antigravity.go#L38) · [重建入口](../../../../internal/session/session.go#L1090) · [旧回归](../../../../internal/session/antigravity_test.go#L232)
+- **T2-R4-F2** `[P2]` [antigravity.go:247](../../../../../internal/ingest/antigravity.go#L247) — 同一 inode 健康追加时，常规摘要更新使会话索引重建整个来源。在追加下一步的同时更新摘要 `step_count` 与 `last_modified_time`，可搜索到两条记录与新摘要时间，但 `session_metadata` 审计触发器记录了一次整源删除。
+  - 摘要变化进入组合来源标识，当前会话游标复用要求该标识完全相等。现有追加回归监听 `session_sources` 的删除，而重建实际删除 `session_metadata` 和 `session_documents`。[游标判断](../../../../../internal/session/antigravity.go#L38) · [重建入口](../../../../../internal/session/session.go#L1090) · [旧回归](../../../../../internal/session/antigravity_test.go#L232)
   - **处置** `-> open`，由 `ad-antigravity-support-t2` 承接。区分已验证物理日志的游标连续性与摘要发布代次，保留物理身份、前缀和发布时重验。覆盖正常追加伴随摘要变化，监听实际被重建的表。
 
 #### 🟢 优点
@@ -165,11 +166,11 @@ Slice 2 已完成三次自动修复及复评，下一次修复轮次待单独授
 
 #### 🟡 建议改进（必须关闭才能通过）
 
-- **T2-R5-F1** `[P2]` [antigravity.go:81](../../../../internal/usage/antigravity.go#L81) — 被拒绝的同一步记录仍覆盖 `usage_work_signals`。独立合成日志先发出 12 个 input token 和 `run_command`，同一记录的消息归类为 `fault`。次日重放 91 个 input token 和 `manage_task`。增量与全新扫描均报告 `partial`，保留偏移 59 的首次用量和工具，但信号时间被改为次日，分类被改为 `none`。
-  - 同一物理偏移的拒绝判定只传给工具流。信号在事实发布后独立遍历，按逻辑步骤覆盖时间和分类。[信号发布](../../../../internal/usage/usage.go#L1772) · [信号 UPSERT](../../../../internal/usage/signals.go#L50)
+- **T2-R5-F1** `[P2]` [antigravity.go:81](../../../../../internal/usage/antigravity.go#L81) — 被拒绝的同一步记录仍覆盖 `usage_work_signals`。独立合成日志先发出 12 个 input token 和 `run_command`，同一记录的消息归类为 `fault`。次日重放 91 个 input token 和 `manage_task`。增量与全新扫描均报告 `partial`，保留偏移 59 的首次用量和工具，但信号时间被改为次日，分类被改为 `none`。
+  - 同一物理偏移的拒绝判定只传给工具流。信号在事实发布后独立遍历，按逻辑步骤覆盖时间和分类。[信号发布](../../../../../internal/usage/usage.go#L1772) · [信号 UPSERT](../../../../../internal/usage/signals.go#L50)
   - **处置** `-> open`，由 `ad-antigravity-support-t2` 承接。让同一记录的接受结果管住事件、工具和原生信号，增加增量与全新扫描对已接受信号时间和分类的断言。
-- **T2-R5-F2** `[P2]` [antigravity.go:36](../../../../internal/usage/antigravity.go#L36) — 摘要正常推进时，用量扫描重新解析已提交日志前缀。在同一 inode 上由 168 字节追加 168 字节，WAL 摘要的计数和时间同时推进。本轮实际解析 336 字节并准备偏移为 `[0,168]` 的两条记录。未观察到重复计费。
-  - 用量通过包含摘要的组合身份判断游标可用性。摘要变化会把下一轮读入起点退回 0，违反健康追加的契约。[源身份计算](../../../../internal/ingest/antigravity.go#L245)
+- **T2-R5-F2** `[P2]` [antigravity.go:36](../../../../../internal/usage/antigravity.go#L36) — 摘要正常推进时，用量扫描重新解析已提交日志前缀。在同一 inode 上由 168 字节追加 168 字节，WAL 摘要的计数和时间同时推进。本轮实际解析 336 字节并准备偏移为 `[0,168]` 的两条记录。未观察到重复计费。
+  - 用量通过包含摘要的组合身份判断游标可用性。摘要变化会把下一轮读入起点退回 0，违反健康追加的契约。[源身份计算](../../../../../internal/ingest/antigravity.go#L245)
   - **处置** `-> open`，由 `ad-antigravity-support-t2` 承接。用独立的物理日志和归属连续性证明复用前缀，同时保持组合代次的发现及发布重验。回归断言只解析新增字节并准备新增偏移。
 
 #### 🟢 优点
@@ -208,11 +209,11 @@ Slice 2 已完成三次自动修复及复评，下一次修复轮次待单独授
 
 #### 🟡 建议改进（必须关闭才能通过）
 
-- **T2-R6-F1** `[P2]` [antigravity.go:88](../../../../internal/usage/antigravity.go#L88) — 工具终态重放覆盖已经验证的用户消息分类。步骤 4 的 12 个 input token 与 `read_file(tool-a, started)` 紧跟修复故障的用户输入，首扫分类为 `fault / debugging / investigation`。只追加同一步同一工具的 `completed` 记录后，增量和空库全扫的分类都变成 `none / conversation / exploration`。两种扫描均保留单一事件、工具和信号，工具终态正确。首次和终态记录的偏移分别为 60、316。
-  - 终态响应会产生缺少新用户消息证据的信号，按同一逻辑步骤更新时把原始消息分类替换为 `none`。[信号 UPSERT](../../../../internal/usage/signals.go#L50)
+- **T2-R6-F1** `[P2]` [antigravity.go:88](../../../../../internal/usage/antigravity.go#L88) — 工具终态重放覆盖已经验证的用户消息分类。步骤 4 的 12 个 input token 与 `read_file(tool-a, started)` 紧跟修复故障的用户输入，首扫分类为 `fault / debugging / investigation`。只追加同一步同一工具的 `completed` 记录后，增量和空库全扫的分类都变成 `none / conversation / exploration`。两种扫描均保留单一事件、工具和信号，工具终态正确。首次和终态记录的偏移分别为 60、316。
+  - 终态响应会产生缺少新用户消息证据的信号，按同一逻辑步骤更新时把原始消息分类替换为 `none`。[信号 UPSERT](../../../../../internal/usage/signals.go#L50)
   - **处置** `-> open`，由 `ad-antigravity-support-t2` 承接。已验证的消息分类在无新消息证据的重放中保留，工具终态仍可补入并驱动活动分类。增量和全扫回归均断言工具终态及分类结果。
-- **T2-R6-F2** `[P2]` [scanruntime.go:1289](../../../../internal/scanruntime/scanruntime.go#L1289) — Serving 已有可读快照时，原生冲突会在同一批次产生分域覆盖状态。首次读取步骤 4 的 `12 / run_command / fault` 正常。追加次日同一步的 `91 / manage_task` 并再次读取，core 和 sessions 对同一批次分别标为 `partial / complete`。空库读取完全相同的冲突日志时，两域均为 `partial`。
-  - 已有 `SessionPrepared` 快照时走按域收尾路径，会话域只读取本域结果。完整分支已有原生来源失败共享逻辑。[快照条件](../../../../internal/scanruntime/serving.go#L95) · [现有传播](../../../../internal/scanruntime/serving.go#L369)
+- **T2-R6-F2** `[P2]` [scanruntime.go:1289](../../../../../internal/scanruntime/scanruntime.go#L1289) — Serving 已有可读快照时，原生冲突会在同一批次产生分域覆盖状态。首次读取步骤 4 的 `12 / run_command / fault` 正常。追加次日同一步的 `91 / manage_task` 并再次读取，core 和 sessions 对同一批次分别标为 `partial / complete`。空库读取完全相同的冲突日志时，两域均为 `partial`。
+  - 已有 `SessionPrepared` 快照时走按域收尾路径，会话域只读取本域结果。完整分支已有原生来源失败共享逻辑。[快照条件](../../../../../internal/scanruntime/serving.go#L95) · [现有传播](../../../../../internal/scanruntime/serving.go#L369)
   - **处置** `-> open`，由 `ad-antigravity-support-t2` 承接。让已有快照的刷新也传播原生来源失败，保持同批原生双域覆盖一致。使用一次成功发布、追加冲突、恢复来源三个阶段的回归。
 
 #### 🟢 优点
@@ -253,7 +254,7 @@ Slice 2 已完成三次自动修复及复评，下一次修复轮次待单独授
 
 #### 🟡 建议改进（必须关闭才能通过）
 
-- **T2-R7-F1** `[P2]` [antigravity.go:640](../../../../internal/ingest/antigravity.go#L640) — 损坏的换行终止记录被收为已验证覆盖。正常发布两个原生来源后，将其中一个日志替换为有效 `CHECKPOINT` 与缺失 JSON 值和闭括号的 `PLANNER_RESPONSE`，两行均有换行。目标正文从 1 个命中变为 0，目标用量游标从 622 变为 72。两库与已发布 Serving 头仍对同一批次报 `complete`，历史用量和健康来源保留。
+- **T2-R7-F1** `[P2]` [antigravity.go:640](../../../../../internal/ingest/antigravity.go#L640) — 损坏的换行终止记录被收为已验证覆盖。正常发布两个原生来源后，将其中一个日志替换为有效 `CHECKPOINT` 与缺失 JSON 值和闭括号的 `PLANNER_RESPONSE`，两行均有换行。目标正文从 1 个命中变为 0，目标用量游标从 622 变为 72。两库与已发布 Serving 头仍对同一批次报 `complete`，历史用量和健康来源保留。
   - 首条已识别记录将 `recognized` 置真，后续未识别的完整行跳过语法检查并推进游标。主控对照了共享读取路径与完整行分支。
   - **处置** `-> open`，由 `ad-antigravity-support-t2` 承接。识别路径外的每条非空完整行须有效，坏行按来源读取失败重试。保留旧游标和正文，合法的未知记录与未完成尾行沿用原行为。回归覆盖目标损坏、健康来源和恢复后的双域覆盖。
 
@@ -291,8 +292,8 @@ Slice 2 已完成三次自动修复及复评，下一次修复轮次待单独授
 
 #### 🟡 建议改进（必须关闭才能通过）
 
-- **T2-R8-F1** `[P2]` [antigravity.go:153](../../../../internal/ingest/antigravity.go#L153) — 跨根交接时，仅有摘要的新来源过早清空已验证索引。隔离探针先通过 App 摘要和 195 字节 App 日志发布一个会话，再加入无 CLI 日志的同 ID 摘要。删除 App 摘要行后，App 日志内容仍在，FTS 命中由 1 变为 0、用量游标由 195 变为 0。历史用量保持一笔 12 input token，两库和 Serving 却对同一批次报告 `complete / complete`。
-  - 当前发现从有摘要的根选日志，只剩 CLI 摘要时返回无日志来源，读取成功发布空快照。该分支绕开架构要求的三个获准根缺失核验。[仅摘要分支](../../../../internal/ingest/antigravity.go#L204) · [空快照](../../../../internal/ingest/antigravity.go#L532) · [清理契约](../architecture.md#21-原生来源与增量收敛)
+- **T2-R8-F1** `[P2]` [antigravity.go:153](../../../../../internal/ingest/antigravity.go#L153) — 跨根交接时，仅有摘要的新来源过早清空已验证索引。隔离探针先通过 App 摘要和 195 字节 App 日志发布一个会话，再加入无 CLI 日志的同 ID 摘要。删除 App 摘要行后，App 日志内容仍在，FTS 命中由 1 变为 0、用量游标由 195 变为 0。历史用量保持一笔 12 input token，两库和 Serving 却对同一批次报告 `complete / complete`。
+  - 当前发现从有摘要的根选日志，只剩 CLI 摘要时返回无日志来源，读取成功发布空快照。该分支绕开架构要求的三个获准根缺失核验。[仅摘要分支](../../../../../internal/ingest/antigravity.go#L204) · [空快照](../../../../../internal/ingest/antigravity.go#L532) · [清理契约](../architecture.md#21-原生来源与增量收敛)
   - **处置** `-> open`，由 `ad-antigravity-support-t2` 承接。按同一缺失证明保护已验证的游标和 FTS。交接未完成或位置不可确认时保持旧结果和 `partial`，新日志通过准入或全部位置确认消失后再收敛。按现有契约保留首次仅有摘要的会话。
 
 #### 🟢 优点
@@ -329,8 +330,8 @@ Slice 2 已完成三次自动修复及复评，下一次修复轮次待单独授
 
 #### 🟡 建议改进（必须关闭才能通过）
 
-- **T2-R9-F1** `[P2]` [serving.go:217](../../../../internal/scanruntime/serving.go#L217) — 最后一条摘要消失后，仍在磁盘上的已验证日志从当轮覆盖分母中消失。隔离的两个原生会话首次发布双域 `complete 2/2`。只删除目标摘要后，两库和 Serving 同批报 `complete 1/1`，目标 FTS、双游标 192 和 12 input token 历史仍在。删除目标日志并损坏另一日志后，双域为 `partial 0/1`，目标游标及 FTS 清除，历史保留。
-  - 发现从当前摘要枚举会话。用量库存将未确认消失的旧来源记入 `hidden`，Serving 接受的共同来源却只取自发现列表。[枚举](../../../../internal/ingest/antigravity.go#L138) · [缺失判断](../../../../internal/usage/usage.go#L911)
+- **T2-R9-F1** `[P2]` [serving.go:217](../../../../../internal/scanruntime/serving.go#L217) — 最后一条摘要消失后，仍在磁盘上的已验证日志从当轮覆盖分母中消失。隔离的两个原生会话首次发布双域 `complete 2/2`。只删除目标摘要后，两库和 Serving 同批报 `complete 1/1`，目标 FTS、双游标 192 和 12 input token 历史仍在。删除目标日志并损坏另一日志后，双域为 `partial 0/1`，目标游标及 FTS 清除，历史保留。
+  - 发现从当前摘要枚举会话。用量库存将未确认消失的旧来源记入 `hidden`，Serving 接受的共同来源却只取自发现列表。[枚举](../../../../../internal/ingest/antigravity.go#L138) · [缺失判断](../../../../../internal/usage/usage.go#L911)
   - **处置** `-> open`，由 `ad-antigravity-support-t2` 承接。既有已验证来源缺摘要而三根日志尚未证实消失时，纳入共同待重试库存并保留旧结果。合法后继或确证删除后收敛。回归覆盖分母和分子、两个域的同批回执、游标与 FTS，以及存在其他失败来源时的合规清理。
 
 #### 🟢 优点
@@ -368,8 +369,8 @@ Slice 2 已完成三次自动修复及复评，下一次修复轮次待单独授
 
 #### 🟡 建议改进（必须关闭才能通过）
 
-- **T2-R10-F1** `[P2]` [usage.go:665](../../../../internal/usage/usage.go#L665) — 三根缺失判定与清理提交之间恢复原日志，造成两域当前状态分裂并高报完整覆盖。隔离探针先发布两个 App 会话。只删除目标最后一条摘要时得到 `partial 1/2`，双游标保留 191 字节及 1 个 FTS 命中。把目标日志暂移以进入清理计划，再在消费计划前恢复同 inode 同内容。两库和 Serving 对同批报 `complete 1/1`，用量游标被停用，会话游标和 FTS 仍在。历史 12 input token 保留，健康会话的第二个事件正常入库。当天和跨日分批子用例均复现。
-  - 共同库存以规划时缺失判断省略目标。用量直接消费 `Removed` 并停用游标，会话在实际删除前复核并保留目标，两域最后仍按只含健康来源的库存发布。[共同准入](../../../../internal/ingest/ingest.go#L210) · [用量停用](../../../../internal/usage/usage.go#L2386) · [会话重验](../../../../internal/session/session.go#L1137)
+- **T2-R10-F1** `[P2]` [usage.go:665](../../../../../internal/usage/usage.go#L665) — 三根缺失判定与清理提交之间恢复原日志，造成两域当前状态分裂并高报完整覆盖。隔离探针先发布两个 App 会话。只删除目标最后一条摘要时得到 `partial 1/2`，双游标保留 191 字节及 1 个 FTS 命中。把目标日志暂移以进入清理计划，再在消费计划前恢复同 inode 同内容。两库和 Serving 对同批报 `complete 1/1`，用量游标被停用，会话游标和 FTS 仍在。历史 12 input token 保留，健康会话的第二个事件正常入库。当天和跨日分批子用例均复现。
+  - 共同库存以规划时缺失判断省略目标。用量直接消费 `Removed` 并停用游标，会话在实际删除前复核并保留目标，两域最后仍按只含健康来源的库存发布。[共同准入](../../../../../internal/ingest/ingest.go#L210) · [用量停用](../../../../../internal/usage/usage.go#L2386) · [会话重验](../../../../../internal/session/session.go#L1137)
   - **处置** `-> open`，由 `ad-antigravity-support-t2` 承接。已验证原生来源的删除判定在两域共享，停用游标和发布前核对缺失证明。证明失效时保留两域已验证状态，纳入同批待重试分母或重新接受计划再发布。验收为 `partial 1/2`，健康来源追加仍可提交。
 
 #### 🟢 优点
@@ -418,13 +419,13 @@ Slice 2 已完成三次自动修复及复评，下一次修复轮次待单独授
 - **T2-R6-F1、T2-R6-F2 保持闭合。** 终态重放保留已验证的用户消息分类，已接受的原生来源失败在已有 Serving 快照时仍传播到同批双域。
 - **T2-R7-F1、T2-R8-F1 保持闭合。** 损坏完整行保留旧游标、FTS 和事实，健康同伴可推进。跨根纯摘要交接保护旧日志，合法后继接手。
 - **T2-R9-F1 保持闭合。** 最后摘要消失而原日志仍在时，已验证来源仍计入覆盖分母。
-- **T2-R10-F1 已闭合。** 已有快照与跨日分批均通过。两库写入后、提交前恢复原日志触发回滚，双游标、FTS 和 12 input token 保留，健康同伴仍可推进。重新接受的库存、回执和 Serving 头均为 `partial 1/2`。恢复有效摘要使当轮两域均为 `partial 0/2`，重新发现日志后恢复 `complete 2/2`。三个根确证缺失且同伴损坏时，两域清理目标当前数据并保留历史，结果为 `partial 0/1`。孤立备用不重新准入，有效 CLI 后继恢复索引和历史累计。[联合清理](../../../../internal/scanruntime/antigravity_cleanup.go#L33) · [提交前复核](../../../../internal/ingest/antigravity.go#L745)
+- **T2-R10-F1 已闭合。** 已有快照与跨日分批均通过。两库写入后、提交前恢复原日志触发回滚，双游标、FTS 和 12 input token 保留，健康同伴仍可推进。重新接受的库存、回执和 Serving 头均为 `partial 1/2`。恢复有效摘要使当轮两域均为 `partial 0/2`，重新发现日志后恢复 `complete 2/2`。三个根确证缺失且同伴损坏时，两域清理目标当前数据并保留历史，结果为 `partial 0/1`。孤立备用不重新准入，有效 CLI 后继恢复索引和历史累计。[联合清理](../../../../../internal/scanruntime/antigravity_cleanup.go#L33) · [提交前复核](../../../../../internal/ingest/antigravity.go#L745)
 
 #### 📝 总结
 
 - 独立复评绑定到 `HEAD=f54e90a73593ffb725d8cee5cff51698ee084017`，33 个产品文件 SHA-256 为 `a503227aa01574473a964bd1d0fd2c41e8430d6c6d34a965c88f622448fba36d`，起止及主控核对一致。冷启动 Codex `gpt-6.2-astra` 使用 `xhigh` 与 `priority`。
 - 八包指定过滤器命中 42 个顶层测试、含子测试共 68 项，退出 0。独立提交边界、生命周期、写锁和六项非原生对照均退出 0。实现候选的 57 个顶层、64 个子测试通过，`make vet`、隐私门禁、CLI 构建和差异检查通过。
-- 两库写入后取消可回滚。独立写锁探针设置 100 ms 截止时间，实际约 5.031 秒返回 `context deadline exceeded`，与 SQLite busy timeout 一致。解锁后重试成功，连接无遗留附加库。验收覆盖运行中回滚与重试。最后采样后外部文件仍可变化，两个 WAL 文件的主机崩溃恢复遵循 SQLite 的附加库边界。[连接配置](../../../../internal/store/store.go#L42) · [SQLite ATTACH](https://www.sqlite.org/lang_attach.html)
+- 两库写入后取消可回滚。独立写锁探针设置 100 ms 截止时间，实际约 5.031 秒返回 `context deadline exceeded`，与 SQLite busy timeout 一致。解锁后重试成功，连接无遗留附加库。验收覆盖运行中回滚与重试。最后采样后外部文件仍可变化，两个 WAL 文件的主机崩溃恢复遵循 SQLite 的附加库边界。[连接配置](../../../../../internal/store/store.go#L42) · [SQLite ATTACH](https://www.sqlite.org/lang_attach.html)
 - 裁决为 `PASS`。十四项发现均已闭合。全量 Go、race 和真实客户端验收按任务 9 与操作者门禁收口。
 - **Completion gate**: `VERIFIED 3/3`。Neo4j 标准门禁对上述产品候选返回合同、测试、独立复评均通过。按用户授权逐条回读 4 个节点和 6 条关系，内容、身份与端点一致。
 

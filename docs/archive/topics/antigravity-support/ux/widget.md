@@ -1,17 +1,18 @@
 ---
-status: active
+status: historical
 created: 2026-12-01
+retired: 2026-12-09
 ---
 
 # Antigravity — Widget
 
 Stage: final（已与审定的 [architecture.md](../architecture.md) §8 完成对账，无实质变更，复用 Round 2 评审与原型证据）
 
-把 Antigravity 加入 AgentDeck 的用量与额度 Widget。尺寸影响显示深度，选定的客户端决定范围。规则以[主题需求](../requirements.md)为准，现有视图与额度读法见[额度 Widget](../../subscription-quota/ux/widget-quota.md)和[统一额度 Widget](../../claude-local-quota/ux/widget.md)。读取 App Group 的脱敏快照，并沿用现有 WidgetKit 时间线。
+把 Antigravity 加入 AgentDeck 的用量与额度 Widget。尺寸影响显示深度，选定的客户端决定范围。规则以[主题需求](../requirements.md)为准，现有视图与额度读法见[额度 Widget](../../../../topics/subscription-quota/ux/widget-quota.md)和[统一额度 Widget](../../../../topics/claude-local-quota/ux/widget.md)。读取 App Group 的脱敏快照，并沿用现有 WidgetKit 时间线。
 
 ## 1. 样例来源
 
-共享[产品原型](../../../../prototype/README.md#antigravity-框架标本)采用 Widget 画框和生产方向的长度/字号约束。`widgetClient` 是额度主槽，`widgetSecondClient` 是 Large 第二槽，`agySelected` 模拟 Settings 启用读取的客户端，`agyUsage` 是用量配置。两个额度槽可在舞台下拉框中切换。以下示例均从 `?surface=widgets&agy=...` 开始。
+共享[产品原型](../../../../../prototype/README.md#antigravity-框架标本)采用 Widget 画框和生产方向的长度/字号约束。`widgetClient` 是额度主槽，`widgetSecondClient` 是 Large 第二槽，`agySelected` 模拟 Settings 启用读取的客户端，`agyUsage` 是用量配置。两个额度槽可在舞台下拉框中切换。以下示例均从 `?surface=widgets&agy=...` 开始。
 
 | 场景 | 参数 | 渲染标本与证明点 |
 | --- | --- | --- |
@@ -53,9 +54,9 @@ Small、Medium 标题显示主槽客户端。Large 的顺序由 `[client, second
 
 ## 3. Large 单块与双块布局
 
-1. 保留外框、页头、内边距和新鲜度脚注，复用 v0.8.0 的单块及[双块高度让渡](../../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L540-L542)。正文高约 264 pt，扣除双块之间 8 pt 后初始各约 128 pt。紧凑行放不下的端块可以借用另一端留足固定内容和紧凑行后的余量。共用求解器以最紧约束决定行字号和条粗，每块独立计算行距并将内容居中。单块复用已有大号布局，单窗口可用大号百分比。正文按实际固定边界求解，WidgetKit 真机复核缩放和边距。
+1. 保留外框、页头、内边距和新鲜度脚注，复用 v0.8.0 的单块及[双块高度让渡](../../../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L540-L542)。正文高约 264 pt，扣除双块之间 8 pt 后初始各约 128 pt。紧凑行放不下的端块可以借用另一端留足固定内容和紧凑行后的余量。共用求解器以最紧约束决定行字号和条粗，每块独立计算行距并将内容居中。单块复用已有大号布局，单窗口可用大号百分比。正文按实际固定边界求解，WidgetKit 真机复核缩放和边距。
 2. 每块读序为客户端名、窗口或可用性、归属/登录信息。预留客户端标题、首要行、归属短句和适用的登录行。紧凑首要行保留可读的窗口标签、百分比和重置。超长安全标签允许定点省略，完整名称留给读屏。非必需套餐标签先让位。
-3. Small 选最高已用占比，同值按原厂顺序。占比全部未知时选稳定首窗并显示 `—`。Medium 和 Large 依次尝试两行窗口样式和紧凑单行样式，完整容纳时保留与菜单栏一致的原厂顺序。容量不足才选保留子集。Antigravity 先保留 Small 的首要窗口，再按稳定原厂顺序保留其余共享窗口，剩余位置按有证据的已用占比降序补齐，未知占比排后，同值稳定。Codex 和 Claude 沿用其共享窗优先、其余按已用占比降序的既定选窗规则。归属和紧张度始终基于完整窗口集。[既有选窗契约](../../claude-local-quota/ux/widget.md)
+3. Small 选最高已用占比，同值按原厂顺序。占比全部未知时选稳定首窗并显示 `—`。Medium 和 Large 依次尝试两行窗口样式和紧凑单行样式，完整容纳时保留与菜单栏一致的原厂顺序。容量不足才选保留子集。Antigravity 先保留 Small 的首要窗口，再按稳定原厂顺序保留其余共享窗口，剩余位置按有证据的已用占比降序补齐，未知占比排后，同值稳定。Codex 和 Claude 沿用其共享窗优先、其余按已用占比降序的既定选窗规则。归属和紧张度始终基于完整窗口集。[既有选窗契约](../../../../topics/claude-local-quota/ux/widget.md)
    - Large 的端块裁减次要窗口时，在块头以 `+N` 标示实际省略窗口数，并为读屏提供完整说明。`remaining_amount` 只留在 JSON 投影。小组件省略原始余量行和单位，缺百分比时仍只在百分比位置显示 `—`。
 4. 无窗块以真实原因替代正文，区分「未读取」「未读到额度」「不可用」「非订阅登录」「已失效」。首次非订阅门禁使用 `applicable: false` 和空 `quota_context`，正文为「非订阅登录」。已有个人额度失效时用 `applicable: true`、`failure: null` 和有效 `quota_context`，正文为「已失效」并给出简短原因。Small 的状态和脚注各最多两行。普通失败保留配置范围及实际资格。有效窗口的脚注取本尺寸实际显示窗口中最早的观测时刻，过期可与其他端的空状态同屏。
 5. 仅 Large 可在 `identified`、`freshness=current`、`entry.date < current_until` 且已发布脱敏邮箱时显示「当前登录」行。归属未确认时仍明确标注，空间紧张先省略套餐。没有可显示身份时，已有未知归属窗口仍保留归属短句。到期、未知、明确退出、非订阅不显示旧邮件。失效且已识别了新而安全的登录，可以显示新登录并标未确认。缩短标签时仍需完整读出客户端及状态。

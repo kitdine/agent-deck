@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-01
+retired: 2026-12-09
 ---
 
 # Antigravity 本地支持 — 任务
@@ -38,10 +39,10 @@ created: 2026-12-01
 ## 开始条件与验证
 
 - 实现交接以 `51a1acfabf8375830c8dd9aa52364cc0366acfef`（Core Schema 39）及架构 Round 2 为基线。依赖项通过评审后交接，复用其已验证接口。共享文件以下文各切片所列符号划界。任务 6 和 7 可在其前置任务交接后并行，按 `internal/desktop` 中采样服务与订阅投影的不同文件工作。[架构复评](reviews/architecture.md)
-- 四份 UX 已在 Stage 7a 无实质变更升格为 `final`。各评审记录的 Stage 7a 条目已登记与架构 §8 的最终对账，以及框架评审、原型与门禁证据的复用。后续如有行为、文案、契约或标本的实质变化，须重新完成对应 UX 定稿与评审。[CLI](reviews/ux-cli.md) · [菜单栏](reviews/ux-menubar.md) · [Settings](reviews/ux-settings.md) · [Widget](reviews/ux-widget.md) · [文档工作流](../../documentation-workflow.md)
+- 四份 UX 已在 Stage 7a 无实质变更升格为 `final`。各评审记录的 Stage 7a 条目已登记与架构 §8 的最终对账，以及框架评审、原型与门禁证据的复用。后续如有行为、文案、契约或标本的实质变化，须重新完成对应 UX 定稿与评审。[CLI](reviews/ux-cli.md) · [菜单栏](reviews/ux-menubar.md) · [Settings](reviews/ux-settings.md) · [Widget](reviews/ux-widget.md) · [文档工作流](../../../documentation-workflow.md)
 - 2026-12-03 用户修订后，CLI、菜单栏、Settings 按官方 usage 方案重新完成受影响范围的定稿与评审。任务 5–8 记录各自已签名交付的范围，官方 usage 增量由任务 9 收口。
 - 隔离 home、XCTest 宿主、状态根、SQLite/JSONL 和版本化脱敏夹具，注入记录 argv、env、时钟及调用次数的执行器。代理验证和自动化测试统一使用模拟原生命令。真实 CLI 的版本、额度查询和身份验证由操作者按 G1–G4 分别登记。原始凭据和厂商账号接口沿用需求的隐私边界。[需求与验收](requirements.md)
-- Go 统一使用 `scripts/run-go-test.sh`。切片开发与评审用下列定向命令，`-run 'Antigravity'` 匹配相应新增顶层回归测试并核对实际命中。任务 1、7、8 各自完成受影响的 Swift 编译与定向 XCTest。完整 Go、涉及的 race、原生套件与构建按项目矩阵在最终相关候选 PASS 后合并执行一次，见任务 9。CLT verifier 证据仅覆盖合成 wire 契约。隐私检查使用 `bash scripts/check-privacy.sh`。证据绑定候选内容，精确提交上的等效 CI 可复用。[项目验证矩阵](../../../.agent-instructions/project-rules.md#testing-and-verification--测试与验证)
+- Go 统一使用 `scripts/run-go-test.sh`。切片开发与评审用下列定向命令，`-run 'Antigravity'` 匹配相应新增顶层回归测试并核对实际命中。任务 1、7、8 各自完成受影响的 Swift 编译与定向 XCTest。完整 Go、涉及的 race、原生套件与构建按项目矩阵在最终相关候选 PASS 后合并执行一次，见任务 9。CLT verifier 证据仅覆盖合成 wire 契约。隐私检查使用 `bash scripts/check-privacy.sh`。证据绑定候选内容，精确提交上的等效 CI 可复用。[项目验证矩阵](../../../../.agent-instructions/project-rules.md#testing-and-verification--测试与验证)
 
 ### 共用验证命令
 
@@ -201,7 +202,7 @@ agentdeck_slice_xctest() (
   - `scripts/run-go-test.sh -race -p 1 -timeout=30m ./internal/platform ./internal/store ./internal/ingest ./internal/scanruntime ./internal/watch ./internal/activity ./internal/usage ./internal/session ./internal/sessionorigin ./internal/extension ./internal/doctor ./internal/usagehook ./internal/quota ./internal/desktop ./internal/backup ./cmd/agentdeck`
   - `bash scripts/test-macos-app.sh` 和 `bash scripts/check-privacy.sh`，按架构 §9 补 `bash scripts/test-check-privacy.sh` 及 Widget sandbox 检查。
   - `make vet` 与 `make build-all check-arm64-size`，覆盖 Darwin arm64/amd64 生产构建及发布口径的 arm64 大小。
-- 收口前核对 `docs/specs/cli-design.md`、`docs/specs/cli-manual.md` 的客户端域、扫描/Watch、用量/计价、会话/来源、扩展/诊断、Schema/备份、Option B/触发和额度/采样、Desktop/Widget 兼容条目。最后一个实现评审 PASS 且适用证据门禁解决后，将本切片的对账落到两份稳定规格，用 `make check-whitespace`、`git diff --check`、`bash scripts/check-topic-docs.sh antigravity-support`、`python3 scripts/check-docs.py` 验证文档。集成状态由版本装配登记，专题收口不编辑 `docs/status.md`。[文档工作流](../../documentation-workflow.md#status)
+- 收口前核对 `docs/specs/cli-design.md`、`docs/specs/cli-manual.md` 的客户端域、扫描/Watch、用量/计价、会话/来源、扩展/诊断、Schema/备份、Option B/触发和额度/采样、Desktop/Widget 兼容条目。最后一个实现评审 PASS 且适用证据门禁解决后，将本切片的对账落到两份稳定规格，用 `make check-whitespace`、`git diff --check`、`bash scripts/check-topic-docs.sh antigravity-support`、`python3 scripts/check-docs.py` 验证文档。集成状态由版本装配登记，专题收口不编辑 `docs/status.md`。[文档工作流](../../../documentation-workflow.md#status)
 
 ## 操作者门禁
 

@@ -1,7 +1,8 @@
 ---
-status: active
+status: historical
 topic: antigravity-support
 subject: agy-quota-measurement
+retired: 2026-12-09
 ---
 
 # 评审记录：antigravity-support / agy-quota-measurement
@@ -16,7 +17,7 @@ subject: agy-quota-measurement
 
 - 证据门禁：FAILED
 
-- **T6-R1-F1** `[P2]` -> open `ad-antigravity-support-t6`。已知会话从未登记任何测量时，实际 CLI 在普通额度换号后误报 `The sampled account changed`，而换号前为 `Start a measurement first`。隔离 SQLite 中两次样本数均为 0，普通额度代次从 0 升至 1。text 和 JSON 均退出 1，stdout 为空，JSON 错误码均为 `measurement_missing`。原因是失效事务清除样本后，`finish` 使用全局额度失效原因推断测量归属。修复需保留仅供本机使用的受影响会话证据，与清空样本在同一事务生效，并覆盖受影响和从未采样两类结果。[架构 §5.1](../architecture.md#51-登记与重放) · [CLI 契约](../ux/cli.md#3-采样与估值状态) · [测量入口](../../../../internal/quota/antigravity_sample.go) · [失效事务](../../../../internal/quota/antigravity_capture.go)
+- **T6-R1-F1** `[P2]` -> open `ad-antigravity-support-t6`。已知会话从未登记任何测量时，实际 CLI 在普通额度换号后误报 `The sampled account changed`，而换号前为 `Start a measurement first`。隔离 SQLite 中两次样本数均为 0，普通额度代次从 0 升至 1。text 和 JSON 均退出 1，stdout 为空，JSON 错误码均为 `measurement_missing`。原因是失效事务清除样本后，`finish` 使用全局额度失效原因推断测量归属。修复需保留仅供本机使用的受影响会话证据，与清空样本在同一事务生效，并覆盖受影响和从未采样两类结果。[架构 §5.1](../architecture.md#51-登记与重放) · [CLI 契约](../ux/cli.md#3-采样与估值状态) · [测量入口](../../../../../internal/quota/antigravity_sample.go) · [失效事务](../../../../../internal/quota/antigravity_capture.go)
 
 复评候选绑定已核验 SSH 签名的 `HEAD=90cca0d4570e03e0765095e9faa5c5442db9841d`、29 个 Go 路径和 SHA-256 `d011e91e0cc1badbcf1439657f5eb150c9fb03f46a6a0b1176baf7d444d259f0`。Reviewer 使用 Codex `gpt-6.2-sol`、原生 `max`，冷启动且只读。派发指定 Standard，执行端未单独回传实际档位。
 
@@ -28,7 +29,7 @@ subject: agy-quota-measurement
 
 `T6-R1-F1` 的修复将清槽时最多两个受影响会话的摘要和目标代次保存为本机归属，随样本失效事务一并提交。旧端点内容清除，重新登记移除该会话的失效归属。实际 CLI 对照确认从未采样的已知会话在普通换号前后均报告 `Start a measurement first`，受影响会话报告 `The sampled account changed`。两类结果均为 `measurement_missing`、退出 1、stdout 为空。
 
-定向 6 项和 race 3 项通过，覆盖样本隔离、清槽回滚、完成后的读取、CLI 和备份导出／恢复清理。CLI 构建、vet、gofmt、差异检查和隐私检查通过。相较 Round 1 改 7 个 Go 文件，包含一项备份隐私回归。HEAD 仍为 `90cca0d4570e03e0765095e9faa5c5442db9841d`，30 路径候选 SHA-256 为 `35a657b8251a01cf3ab57c03186b0bcbe7d33401de4f1418b7c66a903adb32c7`。该候选进入独立复评，G1/G4 属操作者验收。[归属存储](../../../../internal/quota/antigravity_sample_store.go) · [CLI 回归](../../../../cmd/agentdeck/quota_sample_antigravity_test.go)
+定向 6 项和 race 3 项通过，覆盖样本隔离、清槽回滚、完成后的读取、CLI 和备份导出／恢复清理。CLI 构建、vet、gofmt、差异检查和隐私检查通过。相较 Round 1 改 7 个 Go 文件，包含一项备份隐私回归。HEAD 仍为 `90cca0d4570e03e0765095e9faa5c5442db9841d`，30 路径候选 SHA-256 为 `35a657b8251a01cf3ab57c03186b0bcbe7d33401de4f1418b7c66a903adb32c7`。该候选进入独立复评，G1/G4 属操作者验收。[归属存储](../../../../../internal/quota/antigravity_sample_store.go) · [CLI 回归](../../../../../cmd/agentdeck/quota_sample_antigravity_test.go)
 
 ## Round 2 — 2026-12-03
 
@@ -41,7 +42,7 @@ subject: agy-quota-measurement
 - 证据门禁：FAILED
 
 - **T6-R1-F1** 已关闭。隔离 CLI 验证受影响的活跃槽和最近完成槽所属会话返回换号提示，从未采样会话返回普通缺测量提示。text 与 JSON 均退出 1、stdout 为空，JSON 错误码为 `measurement_missing`。39 条 CLI 命令符合预期，22 条拒绝逐字匹配。
-- **T6-R2-F1** `[P2]` -> open `ad-antigravity-support-t6`。同一会话的第二次完成测量 M2 已替换 M1。M2 因换号清除前，延迟读取 M1 正确返回 `measurement_missing`。清除 M2 后，M1 的旧完成票据被误报 `account_changed`。当前读回只匹配会话摘要。归因需匹配被清除的采样 ID 和代次，普通缺少测量入口仍按会话判断。普通和 race 独立对照均复现，race 检测器无报告。[完成读回](../../../../internal/quota/sample_read.go) · [架构 §5.1](../architecture.md#51-登记与重放)
+- **T6-R2-F1** `[P2]` -> open `ad-antigravity-support-t6`。同一会话的第二次完成测量 M2 已替换 M1。M2 因换号清除前，延迟读取 M1 正确返回 `measurement_missing`。清除 M2 后，M1 的旧完成票据被误报 `account_changed`。当前读回只匹配会话摘要。归因需匹配被清除的采样 ID 和代次，普通缺少测量入口仍按会话判断。普通和 race 独立对照均复现，race 检测器无报告。[完成读回](../../../../../internal/quota/sample_read.go) · [架构 §5.1](../architecture.md#51-登记与重放)
 
 绑定 `feature/antigravity-support`、HEAD `90cca0d4570e03e0765095e9faa5c5442db9841d`、30 路径 SHA-256 `35a657b8251a01cf3ab57c03186b0bcbe7d33401de4f1418b7c66a903adb32c7`，起止一致，暂存区为空。Codex Sol `max` 冷启动只读复评，派发等级为 Standard。CLI 构建及进程验收通过，定向回归 6 项、备份／结算 2 项通过。手动换号及票据组和 race 组各 1 通过、1 失败。独立估值、旧版与超前 Schema、原生 App Group 和 PTY 矩阵留待下一轮收口。G1/G4 属操作者验收。
 
@@ -49,7 +50,7 @@ subject: agy-quota-measurement
 
 #### 修复候选
 
-本机失效记录保存对应槽的会话摘要和采样 ID 摘要，绑定失效后的代次。普通 `finish` 核对会话归属。完成票据读回还核对原代次和对应样本。新回归同时断言换号清除的 M2 为账号变更、已被替换的 M1 为缺测量。重新登记清理同会话的全部标记，现有备份规则清理标记与两类摘要。Go quota 与 backup 构建、gofmt 和差异检查通过。[归因](../../../../internal/quota/antigravity_sample_store.go) · [回归](../../../../internal/quota/antigravity_sample_test.go)
+本机失效记录保存对应槽的会话摘要和采样 ID 摘要，绑定失效后的代次。普通 `finish` 核对会话归属。完成票据读回还核对原代次和对应样本。新回归同时断言换号清除的 M2 为账号变更、已被替换的 M1 为缺测量。重新登记清理同会话的全部标记，现有备份规则清理标记与两类摘要。Go quota 与 backup 构建、gofmt 和差异检查通过。[归因](../../../../../internal/quota/antigravity_sample_store.go) · [回归](../../../../../internal/quota/antigravity_sample_test.go)
 
 修复候选为 `fab1abc8195f816e8150302dc18cc2c88f6cd91e4e713b0fa0fd365cb47967de`，30 个产品路径，相较 Round 2 改 5 个文件。行为回归和独立门禁留待 Round 3。
 
@@ -64,7 +65,7 @@ subject: agy-quota-measurement
 - 证据门禁：FAILED
 
 - **T6-R1-F1** 已关闭。从未采样会话在换号前后保持普通缺测量提示，实际受影响会话给换号提示。text 和 JSON 均退出 1、stdout 为空，JSON 错误码都为 `measurement_missing`。
-- **T6-R2-F1** 已关闭。独立复跑确认 M1 被替换后及换号后都为缺测量，实际被换号清除的 M2 返回内部 `account_changed`。同会话双槽、跨会话错配、连续换号、重新登记和失效回滚通过。无新增发现。[样本存储](../../../../internal/quota/antigravity_sample_store.go) · [完成读回](../../../../internal/quota/sample_read.go)
+- **T6-R2-F1** 已关闭。独立复跑确认 M1 被替换后及换号后都为缺测量，实际被换号清除的 M2 返回内部 `account_changed`。同会话双槽、跨会话错配、连续换号、重新登记和失效回滚通过。无新增发现。[样本存储](../../../../../internal/quota/antigravity_sample_store.go) · [完成读回](../../../../../internal/quota/sample_read.go)
 
 绑定 `feature/antigravity-support`、HEAD `90cca0d4570e03e0765095e9faa5c5442db9841d`、30 路径 SHA-256 `fab1abc8195f816e8150302dc18cc2c88f6cd91e4e713b0fa0fd365cb47967de`，起止一致，暂存区为空。Codex Sol `max` 冷启动只读复评，派发 Standard。定向测试 3 项、独立复现与备份清理 5 项、race 7 项、估值／Schema／Serving／PTY 13 个顶层和 32 个子用例均退出 0。无竞态报告。隔离 CLI 在三档 PTY 尺寸能渲染，缩放保留 Tokens，Esc 退出 0，屏幕和光标恢复。终端属性仅归一了系统 raw/restore 对照同样设置的 Darwin PENDIN。Desktop wire 排除 5 个注入私有值，App Group 边界覆盖 wire 与序列化源码。G1/G4 属操作者验收。
 
@@ -86,7 +87,7 @@ Round 3 独立 PASS 保留。初次核验的 CEv1 为 `NOT_VERIFIED 2/3`。其�
 
 #### 交付夹具修复
 
-交付修复候选 SHA-256 为 `98cff832b9eb10dd71581c86f55d7c3326e1afc698db85d76afd548dc209c483`，HEAD 同前。30 个产品路径仅 [CLI 采集测试夹具](../../../../cmd/agentdeck/quota_antigravity_test.go) 一处字节变化，暂存区为空。成功采集和路由转换通过真实 CLI 入口及 SQLite 写入器，200 ms 截止使用校准到夹具墙钟的虚拟时钟。真实子进程保留逐字节转发、写锁持有时零写入及缺库不重建的控制。
+交付修复候选 SHA-256 为 `98cff832b9eb10dd71581c86f55d7c3326e1afc698db85d76afd548dc209c483`，HEAD 同前。30 个产品路径仅 [CLI 采集测试夹具](../../../../../cmd/agentdeck/quota_antigravity_test.go) 一处字节变化，暂存区为空。成功采集和路由转换通过真实 CLI 入口及 SQLite 写入器，200 ms 截止使用校准到夹具墙钟的虚拟时钟。真实子进程保留逐字节转发、写锁持有时零写入及缺库不重建的控制。
 
 普通定向通过 4 个顶层和 2 个子用例。相同选择器三轮 race 通过 12 个顶层和 6 个子用例，无跳过、无数据竞态报告。独立 Round 4 针对新夹具与复用边界，完整 L3 与 G1/G4 仍待验收。
 

@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-08-25
-updated: 2026-12-02
+updated: 2026-12-09
 ---
 
 # AgentDeck Project Status
@@ -14,6 +14,23 @@ column below is its current execution-status projection. Later version direction
 is recorded on the Beads version-planning issues; the retired roadmap is
 provenance only.
 ## Current State
+
+`v0.9.0` was published as stable on 2026-12-09 from
+`72bf95eaf228271392bf61d181b409753831aeee`, the commit released as `v0.9.0-rc.4`.
+It ships the `v0.8.0` members below together with Antigravity support (PRs #116,
+#118, #120–#123) and menu-bar Provider switching (PR #115). v0.9.0 was planned on
+Beads `ad-v090-iteration` without a version-contract topic. The operator reported
+on 2026-12-09 that every manual acceptance check passed. Defects found during
+v0.9.0 and still open are labelled `v0.10.0` in Beads.
+
+- `antigravity-support` is retired to the
+  [archive](archive/topics/antigravity-support/tasks.md).
+- `menubar-provider-switch-ux` stays under `docs/topics/`: its design documents
+  were never reviewed and its task matrix does not record the delivery in PR #115.
+- The Lane A record [rc2-field-defects](archive/fixes/rc2-field-defects.md) is
+  retired. [rc3-field-defects](fixes/rc3-field-defects.md) stays active: its last
+  review, Round 12, is FAIL; R12-F1 and R12-F2 are not fixed by operator decision
+  and no re-review followed.
 
 `v0.8.0` ended on 2026-12-01 at `v0.8.0-rc.2` by operator decision: no stable
 release and no further repair in that version. Its members are integrated into
@@ -67,12 +84,23 @@ the owning review records and the
 
 ### Release
 
-- **Latest stable:** [`v0.7.5`](https://github.com/kitdine/agent-deck/releases/tag/v0.7.5),
+- **Latest stable:** [`v0.9.0`](https://github.com/kitdine/agent-deck/releases/tag/v0.9.0),
+  commit `72bf95eaf228271392bf61d181b409753831aeee`, published 2026-12-09, App/Widget
+  build `32`, the same commit and build as `v0.9.0-rc.4`. Same-SHA
+  [Preflight 48152454947](https://github.com/kitdine/agent-deck/actions/runs/48152454947)
+  and [Release run 48238043760](https://github.com/kitdine/agent-deck/actions/runs/48238043760).
+  Stable tap Formula PR #64 and Cask PR #65 are merged. CEv1 release unit `v0.9.0`
+  records isolated real state, preflight and distribution; local installation of
+  the stable Cask is recorded separately.
+- **Prereleases of v0.9.0:** `v0.9.0-rc.1` (`fa3031dc`, build 28), `rc.2`
+  (`3f5530da`, build 30), `rc.3` (`e3648492`, build 31) and `rc.4` (`72bf95ea`,
+  build 32), published 2026-12-06 to 2026-12-09.
+- **Previous stable:** [`v0.7.5`](https://github.com/kitdine/agent-deck/releases/tag/v0.7.5),
   commit `2408fc96f0fc575f3cb849f6842abbd2badf2ce8`, published 2026-11-28, App/Widget
   build `25`. [Preflight 46110644053](https://github.com/kitdine/agent-deck/actions/runs/46110644053)
   and [Release run 46115545421](https://github.com/kitdine/agent-deck/actions/runs/46115545421).
   `v0.7.0` was published 2026-11-17 from `4ac56db32e13c4e925b648c620ba76fc588a7781`.
-- **Latest prerelease, installed locally:** [`v0.8.0-rc.2`](https://github.com/kitdine/agent-deck/releases/tag/v0.8.0-rc.2),
+- **Last prerelease of v0.8.0:** [`v0.8.0-rc.2`](https://github.com/kitdine/agent-deck/releases/tag/v0.8.0-rc.2),
   commit `ba4252879b1c00f00cc36d21367e5919cfb10da2`, published 2026-12-01, App/Widget
   build `27`. [Preflight 46652088804](https://github.com/kitdine/agent-deck/actions/runs/46652088804)
   and [Release run 46674961789](https://github.com/kitdine/agent-deck/actions/runs/46674961789).

@@ -1,17 +1,18 @@
 ---
-status: active
+status: historical
 created: 2026-12-01
+retired: 2026-12-09
 ---
 
 # Antigravity — Settings
 
 Stage: final，2026-12-03 修订草案（未修订条款沿用 Stage 7a 与 [architecture.md](../architecture.md) §8 的对账及 Round 2 评审与原型证据。§2 第 2 项、§4「间隔辅助说明及查询策略」和 §5 的间隔与刷新模式两行按官方 `agy usage` 修订，待重新评审，不沿用旧评审结论）
 
-在现有 Settings 的「额度」页选择 Antigravity、单独授权原生状态栏通路并在停用时恢复原配置。「会话」页扩展现有客户端选择。沿用既有写入结果组件。[订阅额度设置](../../subscription-quota/ux/settings-quota.md) · [主题需求](../requirements.md)
+在现有 Settings 的「额度」页选择 Antigravity、单独授权原生状态栏通路并在停用时恢复原配置。「会话」页扩展现有客户端选择。沿用既有写入结果组件。[订阅额度设置](../../../../topics/subscription-quota/ux/settings-quota.md) · [主题需求](../requirements.md)
 
 ## 1. 样例来源
 
-共享[产品原型](../../../../prototype/README.md#antigravity-框架标本)用现有 Settings 窗口及 tabs。以下入口均可附加 `lang=zh|en` 和 `theme=light|dark`。
+共享[产品原型](../../../../../prototype/README.md#antigravity-框架标本)用现有 Settings 窗口及 tabs。以下入口均可附加 `lang=zh|en` 和 `theme=light|dark`。
 
 | 场景 | 原型入口 | 渲染标本与证明点 |
 | --- | --- | --- |

@@ -1,13 +1,14 @@
 ---
-status: active
+status: historical
 created: 2026-12-01
+retired: 2026-12-09
 ---
 
 # Antigravity — CLI
 
 Stage: final，2026-12-03 修订草案（未修订条款沿用 Stage 7a 与 [architecture.md](../architecture.md) §8 的对账及 Round 3 评审与原型证据。§1 的 `desktop quota-refresh` 两行、§2 第二项和 §6 的触发行按官方 `agy usage` 修订，待重新评审，不沿用旧评审结论）
 
-在终端选择 Antigravity 用量、会话与扩展，读取已观察到的额度，显式登记会话采样的起点和终点。主题范围见[已批准需求](../requirements.md)，已有参数、输出和交互保留[CLI 手册](../../../specs/cli-manual.md)及[会话额度估值](../../subscription-quota-conversion/ux/cli.md)的契约。
+在终端选择 Antigravity 用量、会话与扩展，读取已观察到的额度，显式登记会话采样的起点和终点。主题范围见[已批准需求](../requirements.md)，已有参数、输出和交互保留[CLI 手册](../../../../specs/cli-manual.md)及[会话额度估值](../../../../topics/subscription-quota-conversion/ux/cli.md)的契约。
 
 ## 1. 入口
 
@@ -87,7 +88,7 @@ Provider/Credential、运行包装、shell 集成及运行时 attribution Hook �
 
 ## 4. 逐字符样本和双语文案
 
-共享产品原型的 `?surface=cli&agyCli=<case>` 展示 text、JSON、stdout、stderr 和退出码。UTC 时间、会话和用量单位均为夹具。架构逐项审定新增原因值和缺值字段。[产品原型](../../../../prototype/README.md#antigravity-框架标本) · [完整终端转录](prototype/cli-transcripts.txt) · [标本 manifest](prototype/manifest.json)
+共享产品原型的 `?surface=cli&agyCli=<case>` 展示 text、JSON、stdout、stderr 和退出码。UTC 时间、会话和用量单位均为夹具。架构逐项审定新增原因值和缺值字段。[产品原型](../../../../../prototype/README.md#antigravity-框架标本) · [完整终端转录](prototype/cli-transcripts.txt) · [标本 manifest](prototype/manifest.json)
 
 | 原型 case | 入口及差异 |
 | --- | --- |

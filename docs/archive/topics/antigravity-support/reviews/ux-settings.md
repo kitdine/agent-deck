@@ -1,7 +1,8 @@
 ---
-status: active
+status: historical
 topic: antigravity-support
 subject: ux/settings.md
+retired: 2026-12-09
 ---
 
 # 评审记录：antigravity-support / ux/settings.md
@@ -16,13 +17,13 @@ subject: ux/settings.md
 
 #### 🔴 严重问题（必须修复）
 
-- **SET-R1-F1** `[P1]` [ux/settings.md:27](../ux/settings.md#L27)（关联 [ux/settings.md:54](../ux/settings.md#L54)、[Settings.jsx:359](../../../../prototype/src/Settings.jsx#L359)、[settings-confirmed-en-dark.png](../ux/prototype/settings-confirmed-en-dark.png)、[settings-reading_off-zh-light.png](../ux/prototype/settings-reading_off-zh-light.png)） — **原型把 Antigravity 策略说明错误替换到「读取额度」主开关，删掉「官方 provider + 不读取凭证」承诺且直接违背 `ux/settings.md` §2**
+- **SET-R1-F1** `[P1]` [ux/settings.md:27](../ux/settings.md#L27)（关联 [ux/settings.md:54](../ux/settings.md#L54)、[Settings.jsx:359](../../../../../prototype/src/Settings.jsx#L359)、[settings-confirmed-en-dark.png](../ux/prototype/settings-confirmed-en-dark.png)、[settings-reading_off-zh-light.png](../ux/prototype/settings-reading_off-zh-light.png)） — **原型把 Antigravity 策略说明错误替换到「读取额度」主开关，删掉「官方 provider + 不读取凭证」承诺且直接违背 `ux/settings.md` §2**
   - **行为风险**：删除了既有设置页不可删减的「不读取任何凭证」和「官方路由」信任边界说明，且实际渲染位置与文档 §2 规定完全错位。
-  - **证据**：`ux/settings.md:27` 明确规定：「**间隔辅助文案**说明 Antigravity 后台仅检查本地状态、被动观测及年龄。只有人员在菜单栏点「手动刷新」或亲自在终端执行显式 `--manual` 才可能触发主动查询。」已审定 [settings-quota.md:131-156](../../subscription-quota/ux/settings-quota.md#L131-L156) 要求 `读取额度` 主开关保留「只对 provider 为 official 的客户端读取；调用本机已登录的客户端命令，**不读取任何凭证**」。但在 `Settings.jsx:359` 及全部实拍截图中，`读取额度` 的辅助说明被整句替换成了 `Antigravity 平时读取本地状态和已授权的状态栏读数。只有手动刷新会查询额度。`，既丢失了 Codex/Claude 的官方路由与「不读取任何凭证」声明，又让下方的 `读取间隔` 仍停留在旧文案。
+  - **证据**：`ux/settings.md:27` 明确规定：「**间隔辅助文案**说明 Antigravity 后台仅检查本地状态、被动观测及年龄。只有人员在菜单栏点「手动刷新」或亲自在终端执行显式 `--manual` 才可能触发主动查询。」已审定 [settings-quota.md:131-156](../../../../topics/subscription-quota/ux/settings-quota.md#L131-L156) 要求 `读取额度` 主开关保留「只对 provider 为 official 的客户端读取；调用本机已登录的客户端命令，**不读取任何凭证**」。但在 `Settings.jsx:359` 及全部实拍截图中，`读取额度` 的辅助说明被整句替换成了 `Antigravity 平时读取本地状态和已授权的状态栏读数。只有手动刷新会查询额度。`，既丢失了 Codex/Claude 的官方路由与「不读取任何凭证」声明，又让下方的 `读取间隔` 仍停留在旧文案。
   - 💡 **定向修复**：恢复 `读取额度` 主开关的「不读取任何凭证」与适用路由说明（覆盖三端而不丢 Codex/Claude 契约），将 Antigravity 的后台只读本地+手动刷新策略文案放入 `读取间隔` 辅助文案中，并同步更新 `Settings.jsx`、§4 文案表与全部 Settings 标本。
   - **处置**：`-> open`
 
-- **SET-R1-F2** `[P1]` [settings-sessions-en-dark.png](../ux/prototype/settings-sessions-en-dark.png)（关联 [AuxiliarySettings.jsx:125](../../../../prototype/src/AuxiliarySettings.jsx#L125)） — **会话分类弹窗实拍标本存在可见文本裁切，且 `AuxiliarySettings.jsx` 存在 Antigravity 会话匹配逻辑缺陷**
+- **SET-R1-F2** `[P1]` [settings-sessions-en-dark.png](../ux/prototype/settings-sessions-en-dark.png)（关联 [AuxiliarySettings.jsx:125](../../../../../prototype/src/AuxiliarySettings.jsx#L125)） — **会话分类弹窗实拍标本存在可见文本裁切，且 `AuxiliarySettings.jsx` 存在 Antigravity 会话匹配逻辑缺陷**
   - **行为风险**：460 pt 弹窗一行硬塞三段客户端选择器 + 输入框 + 按钮导致可见裁切；且原型覆盖列表对 Antigravity 会话的命中校验写死只查旧 `SETTING_SESSIONS`，无法真实验证 Antigravity 会话手动分类交互。
   - **证据**：实拍截图 `settings-sessions-en-dark.png` 中，「Find a session」行将 `[Codex | Claude | Antigravity]` 分段控件、文本输入框和 `Find` 按钮排在同一行，输入框占位符 `Complete session ID` 被硬裁切为 `Complete session I`；`AuxiliarySettings.jsx:125` 仍使用 `SETTING_SESSIONS.some(...)`（仅含 Codex/Claude）而非合并 Antigravity 后的 `sessions.some(...)`，导致 Antigravity 会话手动覆盖条目会被错误标记为 `No matching session; not applied`。
   - 💡 **定向修复**：调整会话查找行布局（如三端分段控件与输入框分行或调整宽度分配，保证中英文 placeholder 与完整 UUID 输入不被裁切），修复 `AuxiliarySettings.jsx:125` 使用 `sessions`，重生成并目视复核 `settings-sessions-en-dark.png`。
@@ -32,17 +33,17 @@ subject: ux/settings.md
 
 - **SET-R1-F3** `[P2]` [ux/settings.md:28](../ux/settings.md#L28)（关联 [ux/settings.md:56-68](../ux/settings.md#L56-L68)、[settings-confirmed-en-dark.png](../ux/prototype/settings-confirmed-en-dark.png)、[settings-reading_off-zh-light.png](../ux/prototype/settings-reading_off-zh-light.png)） — **Antigravity StatusLine 同意前缺少已有自定义命令的安全预览**
   - **行为风险**：用户在开启 Antigravity 状态栏前无法知道现有 `settings.json` 中是否已配置 `statusLine`、启用后是否会被串接，违背知情同意契约。
-  - **证据**：`ux/settings.md:28` 规定：「诊断只提供既有命令是否存在及安全摘要……存在但无法安全概述时给出「将串接已有命令」。」既有 [settings-quota.md:98-103](../../subscription-quota/ux/settings-quota.md#L98-L103) 亦要求同意前展示 `Will chain: ...` 或 `No statusLine is currently configured`。但实拍截图 `settings-confirmed-en-dark.png` 中上方 Claude 行显示 `· Will chain: python3 ~/.claude/statusline.py`，而下方 Antigravity 行完全缺失安全存在性/串接预览；§4 文案表亦遗漏对应中英文预览文案。
+  - **证据**：`ux/settings.md:28` 规定：「诊断只提供既有命令是否存在及安全摘要……存在但无法安全概述时给出「将串接已有命令」。」既有 [settings-quota.md:98-103](../../../../topics/subscription-quota/ux/settings-quota.md#L98-L103) 亦要求同意前展示 `Will chain: ...` 或 `No statusLine is currently configured`。但实拍截图 `settings-confirmed-en-dark.png` 中上方 Claude 行显示 `· Will chain: python3 ~/.claude/statusline.py`，而下方 Antigravity 行完全缺失安全存在性/串接预览；§4 文案表亦遗漏对应中英文预览文案。
   - 💡 **定向修复**：在 `ux/settings.md` §4 补齐有/无已有命令的双语安全预览文案（严守不泄露命令原文/参数的脱敏边界），并在 `Settings.jsx` 与标本中呈现。
   - **处置**：`-> open`
 
-- **SET-R1-F4** `[P2]` [ux/settings.md:53-55](../ux/settings.md#L53-L55)（关联 [SettingsWindowView.swift:21-35](../../../../apps/macos/AgentDeckApp/SettingsWindowView.swift#L21-L35)、[DesktopCopy.swift:600](../../../../apps/macos/AgentDeckApp/DesktopCopy.swift#L600)） — **§4 文案表与现行 v0.8.0 原生设置页存在未经说明的术语漂移**
+- **SET-R1-F4** `[P2]` [ux/settings.md:53-55](../ux/settings.md#L53-L55)（关联 [SettingsWindowView.swift:21-35](../../../../../apps/macos/AgentDeckApp/SettingsWindowView.swift#L21-L35)、[DesktopCopy.swift:600](../../../../../apps/macos/AgentDeckApp/DesktopCopy.swift#L600)） — **§4 文案表与现行 v0.8.0 原生设置页存在未经说明的术语漂移**
   - **行为风险**：将已发货标签静默改名且与实拍页签不符，会在本地化与实现阶段引入无意文案回归或歧义。
   - **证据**：`ux/settings.md:53` 写 `组名 | 订阅额度 | Subscription quota`，但 v0.8.0 分页设置窗口（`SettingsWindowView.swift`、`Localizable.xcstrings` 及实拍 `settings-reading_off-zh-light.png`）实际页签名是 `额度` / `Quota` 且页内无「订阅额度」分组标题；`ux/settings.md:55` 及原型将已发货的 `客户端` / `Clients`（`DesktopCopy.swift:600`）静默改为 `读取客户端` / `Read for`，未作变更说明。
   - 💡 **定向修复**：将组名/页签名对齐为 `额度 / Quota`；恢复已发货的 `客户端 / Clients`（或若确有必要重命名，显式说明原因并将其列为既有文案变更）。
   - **处置**：`-> open`
 
-- **SET-R1-F5** `[P2]` [ux/settings.md:45](../ux/settings.md#L45)（关联 [ux/settings.md:63-67](../ux/settings.md#L63-L67)、[Settings.jsx:393](../../../../prototype/src/Settings.jsx#L393)） — **原型未覆盖「非个人/未知路线下仍允许安全停用已管理状态栏」及 `config_changed` / `disable_write_refused` 反馈态**
+- **SET-R1-F5** `[P2]` [ux/settings.md:45](../ux/settings.md#L45)（关联 [ux/settings.md:63-67](../ux/settings.md#L63-L67)、[Settings.jsx:393](../../../../../prototype/src/Settings.jsx#L393)） — **原型未覆盖「非个人/未知路线下仍允许安全停用已管理状态栏」及 `config_changed` / `disable_write_refused` 反馈态**
   - **行为风险**：当用户已托管 Antigravity 状态栏后切换到非个人/未知原生路由时，允许关闭以恢复原配置文件是核心安全逃生路径；若原型不验证，实现极易把停用通道和启用门禁一并锁死。
   - **证据**：`ux/settings.md:45` 明确规定「原生路由不适用或未知：捕获门禁阻断；既有可安全恢复的操作仍可停用」，§4 定义了 `停用写入被拒`、`配置发生变化`、`非个人或未知路线` 三个反馈状态；但 `Settings.jsx` 与 `antigravity-specimens.mjs` 未实现「已管理状态下非个人路线仍可安全停用」的交互验证，也无这三态的渲染标本。
   - 💡 **定向修复**：在 `Settings.jsx` 中区分禁用开启与保留安全停用通道，补齐 `config_changed` / `disable_write_refused` / 「非个人路线下安全停用」交互与标本验证。
@@ -75,11 +76,11 @@ subject: ux/settings.md
 
 | 编号 | 级别 | 复核结论 | 修复落点与独立核验证据 |
 | --- | --- | --- | --- |
-| **SET-R1-F1** | `P1` | **closed** | [ux/settings.md:28-29](../ux/settings.md#L28-L29)（及第 57、60 行）与 [Settings.jsx:355](../../../../prototype/src/Settings.jsx#L355)（及第 378–379 行）恢复主开关「官方路由 + 不读取任何凭证」说明并将 Antigravity 后台只读本地/手动查询策略放回读取间隔辅助说明；[settings-confirmed-en-dark.png](../ux/prototype/settings-confirmed-en-dark.png) 与 [settings-reading_off-zh-light.png](../ux/prototype/settings-reading_off-zh-light.png) 实拍吻合。 |
-| **SET-R1-F2** | `P1` | **closed** | [AuxiliarySettings.jsx:59-60](../../../../prototype/src/AuxiliarySettings.jsx#L59-L60)（及第 110、170、236 行）统一使用合并后的 `sessions` 并分行排布三端分段控件与输入框；[settings-sessions-en-dark.png](../ux/prototype/settings-sessions-en-dark.png) 与 [settings-sessions-zh-light.png](../ux/prototype/settings-sessions-zh-light.png) 双语零裁切。 |
-| **SET-R1-F3** | `P2` | **closed** | [ux/settings.md:63-64](../ux/settings.md#L63-L64) 与 [Settings.jsx:172](../../../../prototype/src/Settings.jsx#L172) 补齐布尔存在性驱动的双语安全预览，不泄露命令原文；[settings-confirmed-en-dark.png](../ux/prototype/settings-confirmed-en-dark.png) 与 [settings-no_existing_statusline-en-dark.png](../ux/prototype/settings-no_existing_statusline-en-dark.png) 验证通过。 |
-| **SET-R1-F4** | `P2` | **closed** | [ux/settings.md:55](../ux/settings.md#L55) 及原型对齐 v0.8.0 原生 [SettingsWindowView.swift:21](../../../../apps/macos/AgentDeckApp/SettingsWindowView.swift#L21) 与 [DesktopCopy.swift:600](../../../../apps/macos/AgentDeckApp/DesktopCopy.swift#L600) 的 `额度 / Quota` 与 `客户端 / Clients`。 |
-| **SET-R1-F5** | `P2` | **closed** | [Settings.jsx:167-200](../../../../prototype/src/Settings.jsx#L167-L200) 区分禁用开启与保留安全停用通道，[settings-safe_disable-en-dark.png](../ux/prototype/settings-safe_disable-en-dark.png)、[settings-safe_disable-after-en-dark.png](../ux/prototype/settings-safe_disable-after-en-dark.png)、[settings-route_unknown-en-dark.png](../ux/prototype/settings-route_unknown-en-dark.png)、[settings-config_changed-en-dark.png](../ux/prototype/settings-config_changed-en-dark.png)、[settings-disable_write_refused-en-dark.png](../ux/prototype/settings-disable_write_refused-en-dark.png) 及交互断言全部通过。 |
+| **SET-R1-F1** | `P1` | **closed** | [ux/settings.md:28-29](../ux/settings.md#L28-L29)（及第 57、60 行）与 [Settings.jsx:355](../../../../../prototype/src/Settings.jsx#L355)（及第 378–379 行）恢复主开关「官方路由 + 不读取任何凭证」说明并将 Antigravity 后台只读本地/手动查询策略放回读取间隔辅助说明；[settings-confirmed-en-dark.png](../ux/prototype/settings-confirmed-en-dark.png) 与 [settings-reading_off-zh-light.png](../ux/prototype/settings-reading_off-zh-light.png) 实拍吻合。 |
+| **SET-R1-F2** | `P1` | **closed** | [AuxiliarySettings.jsx:59-60](../../../../../prototype/src/AuxiliarySettings.jsx#L59-L60)（及第 110、170、236 行）统一使用合并后的 `sessions` 并分行排布三端分段控件与输入框；[settings-sessions-en-dark.png](../ux/prototype/settings-sessions-en-dark.png) 与 [settings-sessions-zh-light.png](../ux/prototype/settings-sessions-zh-light.png) 双语零裁切。 |
+| **SET-R1-F3** | `P2` | **closed** | [ux/settings.md:63-64](../ux/settings.md#L63-L64) 与 [Settings.jsx:172](../../../../../prototype/src/Settings.jsx#L172) 补齐布尔存在性驱动的双语安全预览，不泄露命令原文；[settings-confirmed-en-dark.png](../ux/prototype/settings-confirmed-en-dark.png) 与 [settings-no_existing_statusline-en-dark.png](../ux/prototype/settings-no_existing_statusline-en-dark.png) 验证通过。 |
+| **SET-R1-F4** | `P2` | **closed** | [ux/settings.md:55](../ux/settings.md#L55) 及原型对齐 v0.8.0 原生 [SettingsWindowView.swift:21](../../../../../apps/macos/AgentDeckApp/SettingsWindowView.swift#L21) 与 [DesktopCopy.swift:600](../../../../../apps/macos/AgentDeckApp/DesktopCopy.swift#L600) 的 `额度 / Quota` 与 `客户端 / Clients`。 |
+| **SET-R1-F5** | `P2` | **closed** | [Settings.jsx:167-200](../../../../../prototype/src/Settings.jsx#L167-L200) 区分禁用开启与保留安全停用通道，[settings-safe_disable-en-dark.png](../ux/prototype/settings-safe_disable-en-dark.png)、[settings-safe_disable-after-en-dark.png](../ux/prototype/settings-safe_disable-after-en-dark.png)、[settings-route_unknown-en-dark.png](../ux/prototype/settings-route_unknown-en-dark.png)、[settings-config_changed-en-dark.png](../ux/prototype/settings-config_changed-en-dark.png)、[settings-disable_write_refused-en-dark.png](../ux/prototype/settings-disable_write_refused-en-dark.png) 及交互断言全部通过。 |
 
 #### 🟢 复核结论
 
@@ -96,7 +97,7 @@ subject: ux/settings.md
 ## Stage 7a Finalization — 2026-12-01
 
 - **影响评估**：已审定的 [architecture.md](../architecture.md)（Round 2 PASS `96/100`，提交 `51a1acfabf8375830c8dd9aa52364cc0366acfef`）§8 对账矩阵完整供给本文 §5 全部数据与交互需求（含 `desktop.quota-settings` additive 按端预览与多端恢复契约、禁止 Swift 直读原生配置），零拒绝项；正文行为、文案、布局与 14 张 Settings PNG 均无实质变更，仅将阶段标记由 `framework` 升格为 `final`。
-- **证据复用**：依 [documentation-workflow.md](../../../documentation-workflow.md) Stage 7a 规则复用 Round 2 `PASS`（97/100）及 CEv1 门禁证据，无须重跑宽范围评审。
+- **证据复用**：依 [documentation-workflow.md](../../../../documentation-workflow.md) Stage 7a 规则复用 Round 2 `PASS`（97/100）及 CEv1 门禁证据，无须重跑宽范围评审。
 
 ## Round 3 — 2026-12-03
 

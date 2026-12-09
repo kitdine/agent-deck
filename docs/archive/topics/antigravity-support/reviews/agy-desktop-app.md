@@ -1,7 +1,8 @@
 ---
-status: active
+status: historical
 topic: antigravity-support
 subject: agy-desktop-app
+retired: 2026-12-09
 ---
 
 # 评审记录：antigravity-support / agy-desktop-app
@@ -16,8 +17,8 @@ subject: agy-desktop-app
 
 - 证据门禁：FAILED
 
-- **T7-R1-F1** `[P2]` -> open `ad-antigravity-support-t7`。恢复个人订阅路由后，Go 可发布当前代 Credits，同时保留旧窗口的失效说明。独立 App 断言期望 `[discarded, credits, signIn]`，实际为 `[discarded, signIn]`。菜单栏要在旧窗失效时仍展示获准的当前 Credits。[菜单栏行](../../../../apps/macos/AgentDeckApp/MenuBarPanelViews.swift) · [菜单栏约定](../ux/menubar.md)
-- **T7-R1-F2** `[P2]` -> open `ad-antigravity-support-t7`。英文状态下触发 Antigravity 撤回失败，再切换简体中文，独立测试读取的反馈仍为英文。控制器保存了已翻译文本，需要按原失败原因和严重度以当前语言呈现。[设置控制器](../../../../apps/macos/AgentDeckApp/QuotaSettingsController.swift) · [设置约定](../ux/settings.md)
+- **T7-R1-F1** `[P2]` -> open `ad-antigravity-support-t7`。恢复个人订阅路由后，Go 可发布当前代 Credits，同时保留旧窗口的失效说明。独立 App 断言期望 `[discarded, credits, signIn]`，实际为 `[discarded, signIn]`。菜单栏要在旧窗失效时仍展示获准的当前 Credits。[菜单栏行](../../../../../apps/macos/AgentDeckApp/MenuBarPanelViews.swift) · [菜单栏约定](../ux/menubar.md)
+- **T7-R1-F2** `[P2]` -> open `ad-antigravity-support-t7`。英文状态下触发 Antigravity 撤回失败，再切换简体中文，独立测试读取的反馈仍为英文。控制器保存了已翻译文本，需要按原失败原因和严重度以当前语言呈现。[设置控制器](../../../../../apps/macos/AgentDeckApp/QuotaSettingsController.swift) · [设置约定](../ux/settings.md)
 
 绑定 `feature/antigravity-support-slice7`、HEAD `90cca0d4570e03e0765095e9faa5c5442db9841d`、47 路径 SHA-256 `f56d8e51a7c73c14934c5d854ab2139054f6655d2eec1524b9986563b2ffe983`，起止一致，暂存区为空。Codex Standard Sol `max` 冷启动只读评审。定向 Go 生产者及跨端证明 3 项、原生焦点、AX press 与通知 5 项通过；两条独立验收断言复现上述失败，退出 65。原生候选焦点用例零属性图循环，旧同步启停对照超时。作者初轮原生 289 通过、6 失败、1 跳过，失败选择器均有通过复跑；295 通过、1 跳过是跨运行覆盖统计。清单 51/54，历史 XCTest 输入逐项绑定及 G1/G2/G4 操作者验收仍待确认。
 
@@ -25,7 +26,7 @@ subject: agy-desktop-app
 
 #### 修复候选
 
-菜单栏允许当前已获准 Credits 与旧窗口失效提示并列，继续核对 Antigravity 的报告标识和来源。额度设置行保存本地化键和严重度，渲染时读取当前语言。补充了当前代 Credits 与失效旧窗并存、英文拒绝切换简体中文的两个回归。按 Xcode 工程设置执行 Swift 6 语法检查和差异检查通过。[额度卡片](../../../../apps/macos/AgentDeckApp/MenuBarPanelViews.swift) · [设置状态](../../../../apps/macos/AgentDeckApp/QuotaSettingsController.swift)
+菜单栏允许当前已获准 Credits 与旧窗口失效提示并列，继续核对 Antigravity 的报告标识和来源。额度设置行保存本地化键和严重度，渲染时读取当前语言。补充了当前代 Credits 与失效旧窗并存、英文拒绝切换简体中文的两个回归。按 Xcode 工程设置执行 Swift 6 语法检查和差异检查通过。[额度卡片](../../../../../apps/macos/AgentDeckApp/MenuBarPanelViews.swift) · [设置状态](../../../../../apps/macos/AgentDeckApp/QuotaSettingsController.swift)
 
 修复候选为 `468b648d5418cf1cb61c840603be4d5293f5606ff02037fdd88a898fef53b58a`，47 个产品路径，相较 Round 1 改 4 个 Swift 文件。行为回归和独立门禁留待 Round 2。
 
@@ -41,7 +42,7 @@ subject: agy-desktop-app
 
 - **T7-R1-F1** 的生产行为已验证修复。独立诊断只补齐无窗口输入的最紧窗口键后，当前获准 Credits 与旧窗失效提示同时出现，移除来源时隐藏 Credits。仓库原样回归受 T7-R2-F1 阻断。
 - **T7-R1-F2** 已关闭。原样 XCTest 确认英文失败反馈在切换简体中文后重新生成，错误严重度保留，且无再次写入。安全撤回和成功清除反馈的对照通过。
-- **T7-R2-F1** `[P2]` -> open `ad-antigravity-support-t7`。新 Credits 回归清空了 `windows`，仍继承 `tightest_window_key=five_hour`。原样解码在进入行断言前拒绝两次，测试未能验证 Credits。无窗 Go 投影使用空最紧窗口键。在临时副本将该键设为 null 后，单用例原生诊断通过。[测试夹具](../../../../apps/macos/AgentDeckAppTests/MenuBarChromeTests.swift) · [线协议](../../../../apps/macos/AgentDeckShared/DesktopWire.swift)
+- **T7-R2-F1** `[P2]` -> open `ad-antigravity-support-t7`。新 Credits 回归清空了 `windows`，仍继承 `tightest_window_key=five_hour`。原样解码在进入行断言前拒绝两次，测试未能验证 Credits。无窗 Go 投影使用空最紧窗口键。在临时副本将该键设为 null 后，单用例原生诊断通过。[测试夹具](../../../../../apps/macos/AgentDeckAppTests/MenuBarChromeTests.swift) · [线协议](../../../../../apps/macos/AgentDeckShared/DesktopWire.swift)
 
 绑定 `feature/antigravity-support-slice7`、HEAD `90cca0d4570e03e0765095e9faa5c5442db9841d`、47 路径 SHA-256 `468b648d5418cf1cb61c840603be4d5293f5606ff02037fdd88a898fef53b58a`。起止核对一致，暂存区为空。Codex Standard Sol `max` 冷启动只读复评。11 个原生选择器退出 65，10 通过、1 失败、0 跳过；刷新控件和焦点对照通过，属性图循环 0 条。Go 定向 4 个顶层与 2 个子用例通过，隔离 helper 构建和差异检查通过。有效线协议输入的单原生诊断退出 0。清单 52/54，TRACE-4 与 VERIFY-5 受夹具阻断。G1/G2/G4 属操作者验收。
 
@@ -49,7 +50,7 @@ subject: agy-desktop-app
 
 #### 修复候选
 
-无窗口 Credits 回归明确写入 `tightest_window_key: null`。仅 [测试夹具](../../../../apps/macos/AgentDeckAppTests/MenuBarChromeTests.swift) 增加一行，与独立诊断中通过的输入差异一致。Swift 6 语法及差异检查通过。HEAD 同前，47 路径候选 SHA-256 为 `544426cc21a69cbb218ecae8db28ebbffe60c202edde1a0854c0247d43c99bf5`。仓库原样用例待 Round 3 独立执行。
+无窗口 Credits 回归明确写入 `tightest_window_key: null`。仅 [测试夹具](../../../../../apps/macos/AgentDeckAppTests/MenuBarChromeTests.swift) 增加一行，与独立诊断中通过的输入差异一致。Swift 6 语法及差异检查通过。HEAD 同前，47 路径候选 SHA-256 为 `544426cc21a69cbb218ecae8db28ebbffe60c202edde1a0854c0247d43c99bf5`。仓库原样用例待 Round 3 独立执行。
 
 ## Round 3 — 2026-12-03
 

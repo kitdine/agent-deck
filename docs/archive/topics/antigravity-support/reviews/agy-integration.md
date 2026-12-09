@@ -1,7 +1,8 @@
 ---
-status: active
+status: historical
 topic: antigravity-support
 subject: agy-integration
+retired: 2026-12-09
 ---
 
 # 评审记录：antigravity-support / agy-integration
@@ -18,9 +19,9 @@ subject: agy-integration
 
 #### 回归保护
 
-- 扫描、CLI、Desktop 和便携恢复共用三个 Antigravity 原生根。App 摘要行只在打开的 WAL 里，IDE 夹具仅提供备用日志。三端共享同一会话 ID，测试分别核对用量、索引、分类选择和修订，从恢复后的两个 SQLite 库排除敏感哨兵。[混合客户端集成测试](../../../../cmd/agentdeck/antigravity_integration_test.go)
-- 额度测试原先验证整卡归属随无账号证明的手动观测降级；自 2026-12-08 起改为验证这类观测沿用本代已证明的账号、整卡保持已确认。各窗口保留自己的时间和来源。正规额度金标由 Go 产出，菜单栏、App Group 和三尺寸 Widget 共用该输入。Credits 正向资格和账号证明由既有主动刷新用例补足。设置授权、旧 wire、迁移和采样失效沿用对应的既有用例。[金标生成测试](../../../../internal/desktop/fixtures_test.go) · [Widget 时间线测试](../../../../apps/macos/AgentDeckWidgetTests/WidgetTimelineTests.swift)
-- Darwin 真 PTY 核对三种尺寸、SIGWINCH、选中项、UTF-8 和可见宽度、禁色、非 TTY 退出及 Esc 后终端恢复。Ctrl-C 与 EOF 由既有用例覆盖。[终端测试](../../../../cmd/agentdeck/session_viewer_pty_darwin_test.go)
+- 扫描、CLI、Desktop 和便携恢复共用三个 Antigravity 原生根。App 摘要行只在打开的 WAL 里，IDE 夹具仅提供备用日志。三端共享同一会话 ID，测试分别核对用量、索引、分类选择和修订，从恢复后的两个 SQLite 库排除敏感哨兵。[混合客户端集成测试](../../../../../cmd/agentdeck/antigravity_integration_test.go)
+- 额度测试原先验证整卡归属随无账号证明的手动观测降级；自 2026-12-08 起改为验证这类观测沿用本代已证明的账号、整卡保持已确认。各窗口保留自己的时间和来源。正规额度金标由 Go 产出，菜单栏、App Group 和三尺寸 Widget 共用该输入。Credits 正向资格和账号证明由既有主动刷新用例补足。设置授权、旧 wire、迁移和采样失效沿用对应的既有用例。[金标生成测试](../../../../../internal/desktop/fixtures_test.go) · [Widget 时间线测试](../../../../../apps/macos/AgentDeckWidgetTests/WidgetTimelineTests.swift)
+- Darwin 真 PTY 核对三种尺寸、SIGWINCH、选中项、UTF-8 和可见宽度、禁色、非 TTY 退出及 Esc 后终端恢复。Ctrl-C 与 EOF 由既有用例覆盖。[终端测试](../../../../../cmd/agentdeck/session_viewer_pty_darwin_test.go)
 
 #### 定向证据与后续
 
@@ -61,8 +62,8 @@ subject: agy-integration
 
 Claude Code Opus 5.5 在新的只读工位复评，派发 `high`，Fast 和 Ultracode 关闭。专题 HEAD、空暂存区和 11 路径指纹在复评前后相同。原九路径内容保持一致，复用 Round 1 对这些路径的评审结论。
 
-- 共享测试用独立列明的十二个客户端和周期键验证生产顺序，只接纳辅助会话范围。两次冷启动保留完整内容和原时间。畸形标记仍限于原白名单；两个匹配相同选择但读数不同的 Codex 7d 条目都保留，仍形成歧义。[共享摘要测试](../../../../apps/macos/AgentDeckTests/DesktopRefreshCoordinatorTests.swift)
-- 告警测试先加载确认设置，分别观察启用、停用失败时的在途和结束状态。任何乐观覆盖确认值、消失的写入错误或额外通知权限请求都会使相应断言失败。[告警权限测试](../../../../apps/macos/AgentDeckAppTests/QuotaSettingsControllerTests.swift)
+- 共享测试用独立列明的十二个客户端和周期键验证生产顺序，只接纳辅助会话范围。两次冷启动保留完整内容和原时间。畸形标记仍限于原白名单；两个匹配相同选择但读数不同的 Codex 7d 条目都保留，仍形成歧义。[共享摘要测试](../../../../../apps/macos/AgentDeckTests/DesktopRefreshCoordinatorTests.swift)
+- 告警测试先加载确认设置，分别观察启用、停用失败时的在途和结束状态。任何乐观覆盖确认值、消失的写入错误或额外通知权限请求都会使相应断言失败。[告警权限测试](../../../../../apps/macos/AgentDeckAppTests/QuotaSettingsControllerTests.swift)
 
 复评读取隔离 XCTest 原始输出，Shared 两项和 App 一项均通过；`git diff --check` 退出 0。没有新增阻断发现。Go 全量、race 和修复后的完整原生验证仍待取得。
 
@@ -106,7 +107,7 @@ Claude Code Opus 5.5 在新的只读工位复评，派发 `high`，Fast 和 Ultr
 
 Codex GPT-6.2 Astra `high` 在独立只读工位检查候选 `99a2f06542f8a4da8eebc2ca636543a30b35fcb999e59b1852c2bcb5d052e08a`。核对了新副本生成、重试次数、取消、争用和超前库写前拒绝，复用已有 Store 和 CLI 定向测试。
 
-- **T9-R3-F1 · 重试回归未验证新副本。** 瞬态写入用例从原库读取新增记录。超前库用例在第一次复制前已使用超前版本。两处均无法区分误用第一份副本的行为。[Store 探针测试](../../../../internal/store/schema_probe_test.go)
+- **T9-R3-F1 · 重试回归未验证新副本。** 瞬态写入用例从原库读取新增记录。超前库用例在第一次复制前已使用超前版本。两处均无法区分误用第一份副本的行为。[Store 探针测试](../../../../../internal/store/schema_probe_test.go)
 
 ### 修复交接
 
@@ -134,7 +135,7 @@ T9-R3-F1 已关闭。隔离执行该选择器，Go 普通和 race 各通过一�
 
 Claude Code Opus 5.5 `xhigh` 以 HEAD `8a61cea54e0232f48f070dccd42d1d1c57380e6f` 和 30 路径摘要 `2748d9be31c2d14fcb367679d84f23f685cc4f892e58f815f77df2e17b378d6f` 完成独立源码核对。评审未发现 P0–P2，协调侧复核并保留一项本任务契约发现。已有 13 路径逐字节匹配，Store R4 证据仍适用。
 
-- **T9-R5-F1 · P3 · 计划读取遗漏活跃样本的重置保留。** 计划读取传入 `measure=false`，绕过了活跃样本的最早重置保留。连续两次重置时，后续合格端点可能只带入较晚的重置。修复须让已接纳的窗口走现有重置保留逻辑，计划读取继续使用空端点观测，回归用例须检查起点记录、待结算绑定和完成槽。 [架构 §5.2](../architecture.md#52-观测绑定竞争与失效) · [窗口写入](../../../../internal/quota/antigravity_capture.go)
+- **T9-R5-F1 · P3 · 计划读取遗漏活跃样本的重置保留。** 计划读取传入 `measure=false`，绕过了活跃样本的最早重置保留。连续两次重置时，后续合格端点可能只带入较晚的重置。修复须让已接纳的窗口走现有重置保留逻辑，计划读取继续使用空端点观测，回归用例须检查起点记录、待结算绑定和完成槽。 [架构 §5.2](../architecture.md#52-观测绑定竞争与失效) · [窗口写入](../../../../../internal/quota/antigravity_capture.go)
 
 独立评审记录定向 Go 额度 17 项、CLI 9 项、额度 race 11 项通过且无竞态报告。Go 格式、空白与 `go vet ./internal/quota` 检查通过。原生文案以中英文源码和已签名 UX 对照。本轮的证据适用于上述候选，完整 L3 及操作者 G1–G4 仍待各自验收。
 
@@ -148,7 +149,7 @@ Claude Code Opus 5.5 `xhigh` 以 HEAD `8a61cea54e0232f48f070dccd42d1d1c57380e6f`
 
 Claude Code Opus 5.5 `medium` 独立核对 HEAD `8a61cea54e0232f48f070dccd42d1d1c57380e6f` 与 30 路径摘要 `d2aff3c60473b2a8b684037c22ce09bdc9b29e928e79c513d5f02f4484c93689`。**T9-R5-F1 已修复。** 已接纳窗口通过现有逻辑保留最早重置，计划读取没有可落定的端点观测。
 
-- **T9-R6-F1 · P2 · 回归断言对空结束时间调用 `IsZero`。** 待结算记录的 `finishedAt` 类型是 `*time.Time`，此时值为 nil。定向普通和 race 均以 exit 1 结束，新增用例在检查重置前 panic。将断言改为检查指针是否为空，然后在实际候选重验。 [回归断言](../../../../internal/quota/antigravity_schedule_test.go#L210)
+- **T9-R6-F1 · P2 · 回归断言对空结束时间调用 `IsZero`。** 待结算记录的 `finishedAt` 类型是 `*time.Time`，此时值为 nil。定向普通和 race 均以 exit 1 结束，新增用例在检查重置前 panic。将断言改为检查指针是否为空，然后在实际候选重验。 [回归断言](../../../../../internal/quota/antigravity_schedule_test.go#L210)
 
 只调整该断言的临时 Go overlay 使普通和 race 两项均通过。在同一诊断中恢复旧的计划读取旁路，新用例到达最早重置断言并失败。正式证据以工作树实修后的候选复核为准。
 
@@ -213,7 +214,7 @@ Codex Sol `high` Standard 在 Go 1.27.1、`GOMAXPROCS=2`、UTC 和隔离宿主�
 
 - 证据门禁：FAILED
 
-Codex Sol `high` Standard 对照签名专题契约和实现，核对英文 blob `e767dec5929fad0e14ee4b46adcb98ab4366f102`、中文 blob `aa6e89d9075e7792e87c031897fee3267ef9ca3e`。两份均 FAIL。包含 35 个产品路径和两份规格的 37 路径摘要是 `5df200fef7fb1f8e2eb100ca2df244e4b4847962c5807c8987e81ebfbf0c7a8c`，产品范围仍是 R8 的 `df4af206`，其 L3 和三项完成证据继续适用。两个旧规格 blob 的格式与链接检查通过。 [CLI 设计](../../../specs/cli-design.md) · [CLI 手册](../../../specs/cli-manual.md)
+Codex Sol `high` Standard 对照签名专题契约和实现，核对英文 blob `e767dec5929fad0e14ee4b46adcb98ab4366f102`、中文 blob `aa6e89d9075e7792e87c031897fee3267ef9ca3e`。两份均 FAIL。包含 35 个产品路径和两份规格的 37 路径摘要是 `5df200fef7fb1f8e2eb100ca2df244e4b4847962c5807c8987e81ebfbf0c7a8c`，产品范围仍是 R8 的 `df4af206`，其 L3 和三项完成证据继续适用。两个旧规格 blob 的格式与链接检查通过。 [CLI 设计](../../../../specs/cli-design.md) · [CLI 手册](../../../../specs/cli-manual.md)
 
 - **T9-R9-F1 · P2**。会话与 Tokens 入口须统一为三端。任意两端的同一 ID 需指定 `--client`，Credential 保留两端。
 - **T9-R9-F2 · P2**。已证账号冲突拒绝采样端点。缺少可比账号证据的合格端点仍可落定，估值保留 `account_unverified`。
