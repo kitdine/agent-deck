@@ -278,30 +278,41 @@ cmd_clone() {
 
 # Prior AgentDeck state stores absolute source paths under the frozen home.
 # Left alone they would make acceptance open live files. In the disposable
-# clone only, every column named *path that starts with the frozen home is
-# rewritten to the clone's home; anything left over marks the clone partial.
+# clone only, every column named path or *_path that starts with the frozen
+# home is rewritten to the clone's home. Afterwards any absolute value outside
+# the clone's home, whatever its origin, marks the clone partial; values that
+# are not absolute paths (such as otel: identities) are not files and pass.
 # Project directories and document text are content, not sources, and stay.
 relocate_state() {
-  local s=$1 dest=$2 old new db t c left
+  local s=$1 dest=$2 old new db cols t c left sql
   old=$(jq -r '.source_home // empty' "$s/corpus.json")
   [[ -n "$old" ]] || old=$HOME
   new=$dest/home
   for db in "$dest/home/.agentdeck"/*.sqlite3; do
     [[ -s "$db" ]] || continue
-    local sql="BEGIN;"
+    if ! cols=$(sqlite3 "$db" "select m.name, p.name from sqlite_master m, pragma_table_info(m.name) p
+        where m.type='table' and m.name not like 'sqlite_%' and m.sql not like '%VIRTUAL TABLE%'
+          and (p.name = 'path' or p.name like '%\_path' escape '\')"); then
+      partial+="${db#"$dest"/}: schema could not be inspected for source paths"$'\n'
+      continue
+    fi
+    sql="BEGIN;"
     while IFS='|' read -r t c; do
+      [[ -n "$t" ]] || continue
       sql+="UPDATE \"$t\" SET \"$c\" = '$new' || substr(\"$c\", $(( ${#old} + 1 ))) WHERE substr(\"$c\", 1, $(( ${#old} + 1 ))) = '$old/';"
-    done < <(sqlite3 "$db" "select m.name, p.name from sqlite_master m, pragma_table_info(m.name) p
-      where m.type='table' and m.name not like 'sqlite_%' and m.sql not like '%VIRTUAL TABLE%'
-        and (p.name = 'path' or p.name like '%\_path' escape '\')")
+    done <<<"$cols"
     sql+="COMMIT;"
-    sqlite3 "$db" "$sql" || { partial+="${db#"$dest"/}: source path relocation failed"$'\n'; continue; }
+    if ! sqlite3 "$db" "$sql"; then
+      partial+="${db#"$dest"/}: source path relocation failed"$'\n'
+      continue
+    fi
     while IFS='|' read -r t c; do
-      left=$(sqlite3 "$db" "select count(*) from \"$t\" where substr(\"$c\", 1, $(( ${#old} + 1 ))) = '$old/'") || left=unknown
-      if [[ "$left" != 0 ]]; then partial+="${db#"$dest"/}: $t.$c still names the frozen home ($left)"$'\n'; fi
-    done < <(sqlite3 "$db" "select m.name, p.name from sqlite_master m, pragma_table_info(m.name) p
-      where m.type='table' and m.name not like 'sqlite_%' and m.sql not like '%VIRTUAL TABLE%'
-        and (p.name = 'path' or p.name like '%\_path' escape '\')")
+      [[ -n "$t" ]] || continue
+      if ! left=$(sqlite3 "$db" "select count(*) from \"$t\" where substr(\"$c\", 1, 1) = '/' and substr(\"$c\", 1, $(( ${#new} + 1 ))) <> '$new/'"); then
+        left=unknown
+      fi
+      if [[ "$left" != 0 ]]; then partial+="${db#"$dest"/}: $t.$c has file paths outside the clone ($left)"$'\n'; fi
+    done <<<"$cols"
   done
 }
 
