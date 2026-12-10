@@ -1,0 +1,3989 @@
+{
+  "kind": "macos-widget-readability-checks-v1",
+  "browser": "Chrome/158.0.8127.109",
+  "limits": "Chrome rendering of the shared web prototype on synthetic data. Not a macOS native canvas, real host, system widget editor or real upgrade; the extra-large canvas is an approximation.",
+  "runs": 11,
+  "problems": [],
+  "summary": [
+    {
+      "run": "case-compare-vs-large-en-dark",
+      "query": {
+        "surface": "widget-readability",
+        "lang": "en",
+        "theme": "dark",
+        "rdCase": "compare-vs-large"
+      },
+      "cards": 5,
+      "candidates": 3
+    },
+    {
+      "run": "case-compare-vs-large-zh-light",
+      "query": {
+        "surface": "widget-readability",
+        "lang": "zh",
+        "theme": "light",
+        "rdCase": "compare-vs-large"
+      },
+      "cards": 5,
+      "candidates": 3
+    },
+    {
+      "run": "case-usage-edge-en-dark",
+      "query": {
+        "surface": "widget-readability",
+        "lang": "en",
+        "theme": "dark",
+        "rdCase": "usage-edge"
+      },
+      "cards": 28,
+      "candidates": 14
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "query": {
+        "surface": "widget-readability",
+        "lang": "zh",
+        "theme": "light",
+        "rdCase": "usage-edge"
+      },
+      "cards": 28,
+      "candidates": 14
+    },
+    {
+      "run": "case-usage-edge-zh-light-mono",
+      "query": {
+        "surface": "widget-readability",
+        "lang": "zh",
+        "theme": "light",
+        "rdMono": "1",
+        "rdCase": "usage-edge"
+      },
+      "cards": 28,
+      "candidates": 14
+    },
+    {
+      "run": "case-usage-en-dark",
+      "query": {
+        "surface": "widget-readability",
+        "lang": "en",
+        "theme": "dark",
+        "rdCase": "usage"
+      },
+      "cards": 24,
+      "candidates": 12
+    },
+    {
+      "run": "case-usage-partial-en-light",
+      "query": {
+        "surface": "widget-readability",
+        "lang": "en",
+        "theme": "light",
+        "rdCase": "usage-partial"
+      },
+      "cards": 40,
+      "candidates": 20
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "query": {
+        "surface": "widget-readability",
+        "lang": "zh",
+        "theme": "light",
+        "rdCase": "usage-partial"
+      },
+      "cards": 40,
+      "candidates": 20
+    },
+    {
+      "run": "case-usage-zh-light",
+      "query": {
+        "surface": "widget-readability",
+        "lang": "zh",
+        "theme": "light",
+        "rdCase": "usage"
+      },
+      "cards": 24,
+      "candidates": 12
+    },
+    {
+      "run": "case-usage-zh-light-mono",
+      "query": {
+        "surface": "widget-readability",
+        "lang": "zh",
+        "theme": "light",
+        "rdMono": "1",
+        "rdCase": "usage"
+      },
+      "cards": 24,
+      "candidates": 12
+    },
+    {
+      "run": "compare-vs-large-legacy",
+      "query": {
+        "surface": "widget-readability",
+        "lang": "en",
+        "theme": "dark",
+        "agy": "legacy_usage",
+        "rdCase": "compare-vs-large"
+      },
+      "cards": 5,
+      "candidates": 3
+    }
+  ],
+  "regressions": [
+    {
+      "run": "case-compare-vs-large-en-dark",
+      "release": {
+        "tokens": 311311979,
+        "amount": "177.28",
+        "unpriced": 16,
+        "availableClients": [
+          "codex",
+          "claude",
+          "antigravity"
+        ]
+      }
+    },
+    {
+      "run": "case-compare-vs-large-zh-light",
+      "release": {
+        "tokens": 311311979,
+        "amount": "177.28",
+        "unpriced": 16,
+        "availableClients": [
+          "codex",
+          "claude",
+          "antigravity"
+        ]
+      }
+    },
+    {
+      "run": "case-usage-edge-en-dark",
+      "trends": [
+        {
+          "size": "small",
+          "buckets": 7,
+          "from": "2026-08-12",
+          "to": "2026-08-18",
+          "peak": "2026-08-13",
+          "tokens": 8000,
+          "label": "Token trend · Aug 12 – Aug 18 · Peak Aug 13, 8K"
+        },
+        {
+          "size": "medium",
+          "buckets": 20,
+          "from": "2026-07-30",
+          "to": "2026-08-18",
+          "peak": "2026-08-08",
+          "tokens": 10000,
+          "label": "Token trend · Jul 30 – Aug 18 · Peak Aug 8, 10K"
+        },
+        {
+          "size": "large",
+          "buckets": 90,
+          "from": "2026-05-21",
+          "to": "2026-08-18",
+          "peak": "2026-06-15",
+          "tokens": 12000,
+          "label": "Token trend · May 21 – Aug 18 · Peak Jun 15, 12K"
+        }
+      ],
+      "calendars": [
+        {
+          "variant": "oneDay",
+          "label": "90-day activity · Peak Aug 18",
+          "peaks": [
+            "2026-08-18"
+          ],
+          "lastTwo": [
+            {
+              "date": "2026-08-17",
+              "tokens": 0,
+              "cost": 0
+            },
+            {
+              "date": "2026-08-18",
+              "tokens": 13549913,
+              "cost": 7.534495910762269
+            }
+          ]
+        },
+        {
+          "variant": "tokenTie",
+          "label": "90-day activity · Peak Aug 17, Aug 18",
+          "peaks": [
+            "2026-08-17",
+            "2026-08-18"
+          ],
+          "lastTwo": [
+            {
+              "date": "2026-08-17",
+              "tokens": 18688214,
+              "cost": 9.974192745997518
+            },
+            {
+              "date": "2026-08-18",
+              "tokens": 18688214,
+              "cost": 7.534495910762269
+            }
+          ]
+        },
+        {
+          "variant": "costTie",
+          "label": "90-day activity · Peak Aug 17",
+          "peaks": [
+            "2026-08-17"
+          ],
+          "lastTwo": [
+            {
+              "date": "2026-08-17",
+              "tokens": 18688214,
+              "cost": 9.974192745997518
+            },
+            {
+              "date": "2026-08-18",
+              "tokens": 13549913,
+              "cost": 9.974192745997518
+            }
+          ]
+        }
+      ],
+      "stack": [
+        {
+          "component": "input",
+          "share": 0.04000008714615936,
+          "width": 0.09375,
+          "reading": "0.0%>0",
+          "marker": "Tiny share"
+        },
+        {
+          "component": "output",
+          "share": 0.19999997706680017,
+          "width": 0.515625,
+          "reading": "0.2%",
+          "marker": "Tiny share"
+        },
+        {
+          "component": "cacheRead",
+          "share": 0,
+          "width": 0,
+          "reading": "0.0%",
+          "marker": null
+        },
+        {
+          "component": "cacheWrite",
+          "share": 99.75999993578704,
+          "width": 258.390625,
+          "reading": "99.8%",
+          "marker": null
+        }
+      ],
+      "accessibleNames": [
+        "Token trend · Aug 12 – Aug 18 · Peak Aug 13, 8K",
+        "Token trend · Jul 30 – Aug 18 · Peak Aug 8, 10K",
+        "Token trend · May 21 – Aug 18 · Peak Jun 15, 12K",
+        "90-day activity · Peak Aug 18",
+        "90-day activity · Peak Aug 17, Aug 18",
+        "90-day activity · Peak Aug 17"
+      ]
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "trends": [
+        {
+          "size": "small",
+          "buckets": 7,
+          "from": "2026-08-12",
+          "to": "2026-08-18",
+          "peak": "2026-08-13",
+          "tokens": 8000,
+          "label": "Token 走势 · 8月12日 – 8月18日 · 峰值 8月13日, 8K"
+        },
+        {
+          "size": "medium",
+          "buckets": 20,
+          "from": "2026-07-30",
+          "to": "2026-08-18",
+          "peak": "2026-08-08",
+          "tokens": 10000,
+          "label": "Token 走势 · 7月30日 – 8月18日 · 峰值 8月8日, 10K"
+        },
+        {
+          "size": "large",
+          "buckets": 90,
+          "from": "2026-05-21",
+          "to": "2026-08-18",
+          "peak": "2026-06-15",
+          "tokens": 12000,
+          "label": "Token 走势 · 5月21日 – 8月18日 · 峰值 6月15日, 12K"
+        }
+      ],
+      "calendars": [
+        {
+          "variant": "oneDay",
+          "label": "90 天活动 · 峰值 8月18日",
+          "peaks": [
+            "2026-08-18"
+          ],
+          "lastTwo": [
+            {
+              "date": "2026-08-17",
+              "tokens": 0,
+              "cost": 0
+            },
+            {
+              "date": "2026-08-18",
+              "tokens": 13549913,
+              "cost": 7.534495910762269
+            }
+          ]
+        },
+        {
+          "variant": "tokenTie",
+          "label": "90 天活动 · 峰值 8月17日, 8月18日",
+          "peaks": [
+            "2026-08-17",
+            "2026-08-18"
+          ],
+          "lastTwo": [
+            {
+              "date": "2026-08-17",
+              "tokens": 18688214,
+              "cost": 9.974192745997518
+            },
+            {
+              "date": "2026-08-18",
+              "tokens": 18688214,
+              "cost": 7.534495910762269
+            }
+          ]
+        },
+        {
+          "variant": "costTie",
+          "label": "90 天活动 · 峰值 8月17日",
+          "peaks": [
+            "2026-08-17"
+          ],
+          "lastTwo": [
+            {
+              "date": "2026-08-17",
+              "tokens": 18688214,
+              "cost": 9.974192745997518
+            },
+            {
+              "date": "2026-08-18",
+              "tokens": 13549913,
+              "cost": 9.974192745997518
+            }
+          ]
+        }
+      ],
+      "stack": [
+        {
+          "component": "input",
+          "share": 0.04000008714615936,
+          "width": 0.09375,
+          "reading": "0.0%>0",
+          "marker": "微量"
+        },
+        {
+          "component": "output",
+          "share": 0.19999997706680017,
+          "width": 0.515625,
+          "reading": "0.2%",
+          "marker": "微量"
+        },
+        {
+          "component": "cacheRead",
+          "share": 0,
+          "width": 0,
+          "reading": "0.0%",
+          "marker": null
+        },
+        {
+          "component": "cacheWrite",
+          "share": 99.75999993578704,
+          "width": 258.390625,
+          "reading": "99.8%",
+          "marker": null
+        }
+      ],
+      "accessibleNames": [
+        "Token 走势 · 8月12日 – 8月18日 · 峰值 8月13日, 8K",
+        "Token 走势 · 7月30日 – 8月18日 · 峰值 8月8日, 10K",
+        "Token 走势 · 5月21日 – 8月18日 · 峰值 6月15日, 12K",
+        "90 天活动 · 峰值 8月18日",
+        "90 天活动 · 峰值 8月17日, 8月18日",
+        "90 天活动 · 峰值 8月17日"
+      ]
+    },
+    {
+      "run": "case-usage-edge-zh-light-mono",
+      "trends": [
+        {
+          "size": "small",
+          "buckets": 7,
+          "from": "2026-08-12",
+          "to": "2026-08-18",
+          "peak": "2026-08-13",
+          "tokens": 8000,
+          "label": "Token 走势 · 8月12日 – 8月18日 · 峰值 8月13日, 8K"
+        },
+        {
+          "size": "medium",
+          "buckets": 20,
+          "from": "2026-07-30",
+          "to": "2026-08-18",
+          "peak": "2026-08-08",
+          "tokens": 10000,
+          "label": "Token 走势 · 7月30日 – 8月18日 · 峰值 8月8日, 10K"
+        },
+        {
+          "size": "large",
+          "buckets": 90,
+          "from": "2026-05-21",
+          "to": "2026-08-18",
+          "peak": "2026-06-15",
+          "tokens": 12000,
+          "label": "Token 走势 · 5月21日 – 8月18日 · 峰值 6月15日, 12K"
+        }
+      ],
+      "calendars": [
+        {
+          "variant": "oneDay",
+          "label": "90 天活动 · 峰值 8月18日",
+          "peaks": [
+            "2026-08-18"
+          ],
+          "lastTwo": [
+            {
+              "date": "2026-08-17",
+              "tokens": 0,
+              "cost": 0
+            },
+            {
+              "date": "2026-08-18",
+              "tokens": 13549913,
+              "cost": 7.534495910762269
+            }
+          ]
+        },
+        {
+          "variant": "tokenTie",
+          "label": "90 天活动 · 峰值 8月17日, 8月18日",
+          "peaks": [
+            "2026-08-17",
+            "2026-08-18"
+          ],
+          "lastTwo": [
+            {
+              "date": "2026-08-17",
+              "tokens": 18688214,
+              "cost": 9.974192745997518
+            },
+            {
+              "date": "2026-08-18",
+              "tokens": 18688214,
+              "cost": 7.534495910762269
+            }
+          ]
+        },
+        {
+          "variant": "costTie",
+          "label": "90 天活动 · 峰值 8月17日",
+          "peaks": [
+            "2026-08-17"
+          ],
+          "lastTwo": [
+            {
+              "date": "2026-08-17",
+              "tokens": 18688214,
+              "cost": 9.974192745997518
+            },
+            {
+              "date": "2026-08-18",
+              "tokens": 13549913,
+              "cost": 9.974192745997518
+            }
+          ]
+        }
+      ],
+      "stack": [
+        {
+          "component": "input",
+          "share": 0.04000008714615936,
+          "width": 0.09375,
+          "reading": "0.0%>0",
+          "marker": "微量"
+        },
+        {
+          "component": "output",
+          "share": 0.19999997706680017,
+          "width": 0.515625,
+          "reading": "0.2%",
+          "marker": "微量"
+        },
+        {
+          "component": "cacheRead",
+          "share": 0,
+          "width": 0,
+          "reading": "0.0%",
+          "marker": null
+        },
+        {
+          "component": "cacheWrite",
+          "share": 99.75999993578704,
+          "width": 258.390625,
+          "reading": "99.8%",
+          "marker": null
+        }
+      ],
+      "accessibleNames": [
+        "Token 走势 · 8月12日 – 8月18日 · 峰值 8月13日, 8K",
+        "Token 走势 · 7月30日 – 8月18日 · 峰值 8月8日, 10K",
+        "Token 走势 · 5月21日 – 8月18日 · 峰值 6月15日, 12K",
+        "90 天活动 · 峰值 8月18日",
+        "90 天活动 · 峰值 8月17日, 8月18日",
+        "90 天活动 · 峰值 8月17日"
+      ]
+    },
+    {
+      "run": "compare-vs-large-legacy",
+      "release": {
+        "tokens": 265646476,
+        "amount": "151.52",
+        "unpriced": 14,
+        "availableClients": [
+          "codex",
+          "claude"
+        ]
+      }
+    }
+  ],
+  "belowTarget": [],
+  "truncated": [
+    {
+      "run": "case-compare-vs-large-zh-light",
+      "card": "compare-large-composition-large",
+      "text": "gemini-4-neon-xhigh"
+    },
+    {
+      "run": "case-usage-zh-light-mono",
+      "card": "usage-composition-large",
+      "text": "gemini-4-neon-xhigh"
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "partial-composition-small",
+      "text": "gemini-4-neon-xhigh"
+    }
+  ],
+  "conflicts": [],
+  "currentTracks": {
+    "count": 153,
+    "edgeVsBackdropMin": 1.18,
+    "fillVsFaceMin": 2.38,
+    "heightMin": 1.1
+  },
+  "candidateTracks": {
+    "count": 169,
+    "edgeVsBackdropMin": 3.22,
+    "fillVsFaceMin": 3.74,
+    "heightMin": 4
+  },
+  "pairs": [
+    {
+      "run": "case-compare-vs-large-zh-light",
+      "card": "compare-large-composition-large",
+      "current": {
+        "minFont": 8.33333,
+        "maxFont": 10,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": 5,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-compare-vs-large-zh-light",
+      "card": "compare-large-magnitude-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 16,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 16,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "idle-composition-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 16,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "idle-magnitude-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 16,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 16,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "idle-rhythm-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 11,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 13,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "micro-leader-composition-small",
+      "current": {
+        "minFont": 9,
+        "maxFont": 25,
+        "bar": 1.7,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 28,
+        "bar": 6,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "noestimate-magnitude-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 16,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 16,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "noestimate-magnitude-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 13,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 15,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "noestimate-magnitude-small",
+      "current": {
+        "minFont": 9,
+        "maxFont": 25,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 28,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "oneday-rhythm-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 11,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 13,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "oneday-rhythm-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 10,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 11,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "oneday-rhythm-small",
+      "current": {
+        "minFont": 9,
+        "maxFont": 25,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 28,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "tied-cost-rhythm-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 11,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 13,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "tied-rhythm-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 11,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 13,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "tiny-model-composition-large",
+      "current": {
+        "minFont": 8.33333,
+        "maxFont": 10,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": 5,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-edge-zh-light",
+      "card": "tiny-model-composition-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 10,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": 4,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "nodenominator-trust-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 27,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 32,
+        "bar": 5,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "nodenominator-trust-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 10,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": 4,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "partial-composition-large",
+      "current": {
+        "minFont": 8.33333,
+        "maxFont": 10,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": 5,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "partial-composition-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 10,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": 4,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "partial-composition-small",
+      "current": {
+        "minFont": 9,
+        "maxFont": 25,
+        "bar": 1.7,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 28,
+        "bar": 6,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "partial-magnitude-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 16,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 16,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "partial-magnitude-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 13,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 15,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "partial-magnitude-small",
+      "current": {
+        "minFont": 9,
+        "maxFont": 25,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 28,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "partial-rhythm-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 11,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 13,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "partial-rhythm-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 10,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 11,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "partial-rhythm-small",
+      "current": {
+        "minFont": 9,
+        "maxFont": 25,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 28,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "partial-trust-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 27,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 32,
+        "bar": 5,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "partial-trust-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 10,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": 4,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "partial-trust-small",
+      "current": {
+        "minFont": 9,
+        "maxFont": 25,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 28,
+        "bar": 7,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "roundedcoverage-trust-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 27,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 32,
+        "bar": 5,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "roundedcoverage-trust-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 10,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": 4,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "roundedcoverage-trust-small",
+      "current": {
+        "minFont": 9,
+        "maxFont": 25,
+        "bar": 1.1,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 28,
+        "bar": 7,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "subpixelcoverage-trust-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 10,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": 4,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "zerocoverage-trust-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 27,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 32,
+        "bar": 5,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-partial-zh-light",
+      "card": "zerocoverage-trust-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 10,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": 4,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-zh-light",
+      "card": "usage-composition-large",
+      "current": {
+        "minFont": 8.33333,
+        "maxFont": 10,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": 5,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-zh-light",
+      "card": "usage-composition-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 10,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": 4,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-zh-light",
+      "card": "usage-composition-small",
+      "current": {
+        "minFont": 9,
+        "maxFont": 25,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 28,
+        "bar": 6,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-zh-light",
+      "card": "usage-magnitude-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 16,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 16,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-zh-light",
+      "card": "usage-magnitude-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 13,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 15,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-zh-light",
+      "card": "usage-magnitude-small",
+      "current": {
+        "minFont": 9,
+        "maxFont": 25,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 28,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-zh-light",
+      "card": "usage-rhythm-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 11,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 13,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-zh-light",
+      "card": "usage-rhythm-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 10,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 11,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-zh-light",
+      "card": "usage-rhythm-small",
+      "current": {
+        "minFont": 9,
+        "maxFont": 25,
+        "bar": null,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 28,
+        "bar": null,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-zh-light",
+      "card": "usage-trust-large",
+      "current": {
+        "minFont": 9,
+        "maxFont": 27,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 32,
+        "bar": 5,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-zh-light",
+      "card": "usage-trust-medium",
+      "current": {
+        "minFont": 9,
+        "maxFont": 10,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 12,
+        "bar": 4,
+        "windows": 0
+      }
+    },
+    {
+      "run": "case-usage-zh-light",
+      "card": "usage-trust-small",
+      "current": {
+        "minFont": 9,
+        "maxFont": 25,
+        "bar": 3,
+        "windows": 0
+      },
+      "candidate": {
+        "minFont": 11,
+        "maxFont": 28,
+        "bar": 7,
+        "windows": 0
+      }
+    }
+  ],
+  "specimens": {
+    "regenerated": [
+      "usage-edge-en-dark.png",
+      "usage-en-dark.png",
+      "usage-partial-en-light.png",
+      "usage-zh-light.png"
+    ],
+    "renderedIdentically": "compare-vs-large-zh-light.png"
+  },
+  "prior": {
+    "manifestSHA256": "9d71416e1d9c2e3dff7d0565b14d236deb00ba2915c13413d242e2bcc1ca43b9",
+    "checksSHA256": "4370a5894ece8124db2df00468573d2315b562fdb74e6052570cffe884ce8217",
+    "reused": [
+      "quota identity and sizing",
+      "configuration and fallback",
+      "comparison availability",
+      "navigation round trips",
+      "historical Antigravity checks"
+    ],
+    "report": {
+      "kind": "macos-widget-readability-checks-v1",
+      "browser": "Chrome/158.0.8127.109",
+      "limits": "Chrome rendering of the shared web prototype on synthetic data. Not a macOS native canvas, real host, system widget editor or real upgrade; the extra-large canvas is an approximation.",
+      "runs": 82,
+      "problems": [],
+      "summary": [
+        {
+          "run": "all-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "all"
+          },
+          "cards": 184,
+          "candidates": 103
+        },
+        {
+          "run": "all-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "all"
+          },
+          "cards": 184,
+          "candidates": 103
+        },
+        {
+          "run": "all-zh-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "dark",
+            "rdCase": "all"
+          },
+          "cards": 184,
+          "candidates": 103
+        },
+        {
+          "run": "all-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "all"
+          },
+          "cards": 184,
+          "candidates": 103
+        },
+        {
+          "run": "all-zh-light-mono",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdMono": "1",
+            "rdCase": "all"
+          },
+          "cards": 184,
+          "candidates": 103
+        },
+        {
+          "run": "case-compare-vs-large-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "compare-vs-large"
+          },
+          "cards": 5,
+          "candidates": 3
+        },
+        {
+          "run": "case-compare-vs-large-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "compare-vs-large"
+          },
+          "cards": 5,
+          "candidates": 3
+        },
+        {
+          "run": "case-quota-counts-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "quota-counts"
+          },
+          "cards": 14,
+          "candidates": 7
+        },
+        {
+          "run": "case-quota-counts-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-counts"
+          },
+          "cards": 14,
+          "candidates": 7
+        },
+        {
+          "run": "case-quota-daily-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "quota-daily"
+          },
+          "cards": 8,
+          "candidates": 4
+        },
+        {
+          "run": "case-quota-daily-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-daily"
+          },
+          "cards": 8,
+          "candidates": 4
+        },
+        {
+          "run": "case-quota-daily-zh-light-mono",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdMono": "1",
+            "rdCase": "quota-daily"
+          },
+          "cards": 8,
+          "candidates": 4
+        },
+        {
+          "run": "case-quota-identity-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "quota-identity"
+          },
+          "cards": 21,
+          "candidates": 12
+        },
+        {
+          "run": "case-quota-identity-zh-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "dark",
+            "rdCase": "quota-identity"
+          },
+          "cards": 21,
+          "candidates": 12
+        },
+        {
+          "run": "case-quota-states-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "quota-states"
+          },
+          "cards": 20,
+          "candidates": 10
+        },
+        {
+          "run": "case-quota-states-zh-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "dark",
+            "rdCase": "quota-states"
+          },
+          "cards": 20,
+          "candidates": 10
+        },
+        {
+          "run": "case-quota-tiny-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "quota-tiny"
+          },
+          "cards": 6,
+          "candidates": 3
+        },
+        {
+          "run": "case-quota-tiny-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-tiny"
+          },
+          "cards": 6,
+          "candidates": 3
+        },
+        {
+          "run": "case-quota-tiny-zh-light-mono",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdMono": "1",
+            "rdCase": "quota-tiny"
+          },
+          "cards": 6,
+          "candidates": 3
+        },
+        {
+          "run": "case-usage-edge-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "usage-edge"
+          },
+          "cards": 26,
+          "candidates": 13
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "usage-edge"
+          },
+          "cards": 26,
+          "candidates": 13
+        },
+        {
+          "run": "case-usage-edge-zh-light-mono",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdMono": "1",
+            "rdCase": "usage-edge"
+          },
+          "cards": 26,
+          "candidates": 13
+        },
+        {
+          "run": "case-usage-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "usage"
+          },
+          "cards": 24,
+          "candidates": 12
+        },
+        {
+          "run": "case-usage-partial-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "usage-partial"
+          },
+          "cards": 40,
+          "candidates": 20
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "usage-partial"
+          },
+          "cards": 40,
+          "candidates": 20
+        },
+        {
+          "run": "case-usage-unavailable-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "usage-unavailable"
+          },
+          "cards": 12,
+          "candidates": 12
+        },
+        {
+          "run": "case-usage-unavailable-zh-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "dark",
+            "rdCase": "usage-unavailable"
+          },
+          "cards": 12,
+          "candidates": 12
+        },
+        {
+          "run": "case-usage-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "usage"
+          },
+          "cards": 24,
+          "candidates": 12
+        },
+        {
+          "run": "case-usage-zh-light-mono",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdMono": "1",
+            "rdCase": "usage"
+          },
+          "cards": 24,
+          "candidates": 12
+        },
+        {
+          "run": "compare-full-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "compare",
+            "rdCompare": "full"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-full-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "compare",
+            "rdCompare": "full"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-mixedToday-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "compare",
+            "rdCompare": "mixedToday"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-mixedToday-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "compare",
+            "rdCompare": "mixedToday"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-money-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "compare",
+            "rdCompare": "money"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-money-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "compare",
+            "rdCompare": "money"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-money-zh-light-mono",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdMono": "1",
+            "rdCase": "compare",
+            "rdCompare": "money"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-oldSnapshot-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "compare",
+            "rdCompare": "oldSnapshot"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-oldSnapshot-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "compare",
+            "rdCompare": "oldSnapshot"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-oneUnavailable-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "compare",
+            "rdCompare": "oneUnavailable"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-oneUnavailable-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "compare",
+            "rdCompare": "oneUnavailable"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-pricingUnavailable-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "compare",
+            "rdCompare": "pricingUnavailable"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-pricingUnavailable-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "compare",
+            "rdCompare": "pricingUnavailable"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-readFailed-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "compare",
+            "rdCompare": "readFailed"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-readFailed-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "compare",
+            "rdCompare": "readFailed"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-stale-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "compare",
+            "rdCompare": "stale"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-stale-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "compare",
+            "rdCompare": "stale"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-tinyCoverage-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "compare",
+            "rdCompare": "tinyCoverage"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-tinyCoverage-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "compare",
+            "rdCompare": "tinyCoverage"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-trueZero-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "compare",
+            "rdCompare": "trueZero"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-trueZero-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "compare",
+            "rdCompare": "trueZero"
+          },
+          "cards": 1,
+          "candidates": 1
+        },
+        {
+          "run": "compare-vs-large-legacy",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "agy": "legacy_usage",
+            "rdCase": "compare-vs-large"
+          },
+          "cards": 5,
+          "candidates": 3
+        },
+        {
+          "run": "config-duplicate-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "duplicate"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "config-duplicate-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "duplicate"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "config-fresh-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "fresh"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "config-fresh-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "fresh"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "config-legacyNone-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "legacyNone"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "config-legacyNone-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "legacyNone"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "config-nonePrimary-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "nonePrimary"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "config-nonePrimary-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "nonePrimary"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "config-unknownPrimary-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "unknownPrimary"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "config-unknownPrimary-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "unknownPrimary"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "config-unknownPrimaryClaude-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "unknownPrimaryClaude"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "config-unknownPrimaryClaude-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "unknownPrimaryClaude"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "config-unknownSecondary-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "unknownSecondary"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "config-unknownSecondary-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-config",
+            "rdPreset": "unknownSecondary"
+          },
+          "cards": 4,
+          "candidates": 4
+        },
+        {
+          "run": "xl-assoc-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "quota-xl",
+            "rdQuota": "assoc"
+          },
+          "cards": 3,
+          "candidates": 2
+        },
+        {
+          "run": "xl-assoc-zh-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "dark",
+            "rdCase": "quota-xl",
+            "rdQuota": "assoc"
+          },
+          "cards": 3,
+          "candidates": 2
+        },
+        {
+          "run": "xl-codexTwo-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "quota-xl",
+            "rdQuota": "codexTwo"
+          },
+          "cards": 3,
+          "candidates": 2
+        },
+        {
+          "run": "xl-daily-en-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "dark",
+            "rdCase": "quota-xl",
+            "rdQuota": "daily"
+          },
+          "cards": 3,
+          "candidates": 2
+        },
+        {
+          "run": "xl-daily-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-xl",
+            "rdQuota": "daily"
+          },
+          "cards": 3,
+          "candidates": 2
+        },
+        {
+          "run": "xl-daily-zh-light-mono",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdMono": "1",
+            "rdCase": "quota-xl",
+            "rdQuota": "daily"
+          },
+          "cards": 3,
+          "candidates": 2
+        },
+        {
+          "run": "xl-healthy-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "quota-xl",
+            "rdQuota": "healthy"
+          },
+          "cards": 3,
+          "candidates": 2
+        },
+        {
+          "run": "xl-mixed-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "quota-xl",
+            "rdQuota": "mixed"
+          },
+          "cards": 3,
+          "candidates": 2
+        },
+        {
+          "run": "xl-mixed-zh-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "dark",
+            "rdCase": "quota-xl",
+            "rdQuota": "mixed"
+          },
+          "cards": 3,
+          "candidates": 2
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-xl",
+            "rdQuota": "overflow"
+          },
+          "cards": 3,
+          "candidates": 2
+        },
+        {
+          "run": "xl-single-zh-dark",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "dark",
+            "rdCase": "quota-xl",
+            "rdQuota": "single"
+          },
+          "cards": 3,
+          "candidates": 2
+        },
+        {
+          "run": "xl-tiny-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-xl",
+            "rdQuota": "tiny"
+          },
+          "cards": 3,
+          "candidates": 2
+        },
+        {
+          "run": "xl-worst-en-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "en",
+            "theme": "light",
+            "rdCase": "quota-xl",
+            "rdQuota": "worst"
+          },
+          "cards": 3,
+          "candidates": 2
+        },
+        {
+          "run": "xl-worst-zh-light",
+          "query": {
+            "surface": "widget-readability",
+            "lang": "zh",
+            "theme": "light",
+            "rdCase": "quota-xl",
+            "rdQuota": "worst"
+          },
+          "cards": 3,
+          "candidates": 2
+        }
+      ],
+      "regressions": [
+        {
+          "run": "all-en-dark",
+          "release": {
+            "tokens": 311311979,
+            "amount": "177.28",
+            "unpriced": 16,
+            "availableClients": [
+              "codex",
+              "claude",
+              "antigravity"
+            ]
+          },
+          "checked": [
+            "identity",
+            "usage-states",
+            "tiny-readings",
+            "rhythm-peak-days"
+          ]
+        },
+        {
+          "run": "all-en-light",
+          "release": {
+            "tokens": 311311979,
+            "amount": "177.28",
+            "unpriced": 16,
+            "availableClients": [
+              "codex",
+              "claude",
+              "antigravity"
+            ]
+          },
+          "checked": [
+            "identity",
+            "usage-states",
+            "tiny-readings",
+            "rhythm-peak-days"
+          ]
+        },
+        {
+          "run": "all-zh-dark",
+          "release": {
+            "tokens": 311311979,
+            "amount": "177.28",
+            "unpriced": 16,
+            "availableClients": [
+              "codex",
+              "claude",
+              "antigravity"
+            ]
+          },
+          "checked": [
+            "identity",
+            "usage-states",
+            "tiny-readings",
+            "rhythm-peak-days"
+          ]
+        },
+        {
+          "run": "all-zh-light",
+          "release": {
+            "tokens": 311311979,
+            "amount": "177.28",
+            "unpriced": 16,
+            "availableClients": [
+              "codex",
+              "claude",
+              "antigravity"
+            ]
+          },
+          "checked": [
+            "identity",
+            "usage-states",
+            "tiny-readings",
+            "rhythm-peak-days"
+          ]
+        },
+        {
+          "run": "all-zh-light-mono",
+          "release": {
+            "tokens": 311311979,
+            "amount": "177.28",
+            "unpriced": 16,
+            "availableClients": [
+              "codex",
+              "claude",
+              "antigravity"
+            ]
+          },
+          "checked": [
+            "identity",
+            "usage-states",
+            "tiny-readings",
+            "rhythm-peak-days"
+          ]
+        },
+        {
+          "run": "compare-mixedToday-en-dark",
+          "accessibleNames": [
+            "Above zero, shown as 0%",
+            "Nothing to price"
+          ]
+        },
+        {
+          "run": "compare-mixedToday-zh-light",
+          "accessibleNames": [
+            "大于零，按精度显示为 0%",
+            "无需计价的调用"
+          ]
+        },
+        {
+          "run": "compare-vs-large-legacy",
+          "release": {
+            "tokens": 265646476,
+            "amount": "151.52",
+            "unpriced": 14,
+            "availableClients": [
+              "codex",
+              "claude"
+            ]
+          }
+        },
+        {
+          "run": "config-unknownPrimary-en-light",
+          "editedSecondary": [
+            "claude",
+            "codex",
+            "antigravity"
+          ],
+          "notice": "Oldest reading 5m agoAn unrecognized saved client choice was skipped"
+        },
+        {
+          "run": "config-unknownPrimary-zh-light",
+          "editedSecondary": [
+            "claude",
+            "codex",
+            "antigravity"
+          ],
+          "notice": "最旧读数 5m前已保存的客户端选择无法识别，未采用"
+        },
+        {
+          "run": "nav-default",
+          "ordinary": "lang=en&theme=dark",
+          "release": {
+            "tokens": 311311979,
+            "amount": "177.28",
+            "unpriced": 16,
+            "availableClients": [
+              "codex",
+              "claude",
+              "antigravity"
+            ]
+          },
+          "cardsCompared": 15
+        },
+        {
+          "run": "nav-legacy",
+          "ordinary": "agy=legacy_usage&agyUsage=antigravity&lang=en&theme=dark",
+          "release": {
+            "tokens": 265646476,
+            "amount": "151.52",
+            "unpriced": 14,
+            "availableClients": [
+              "codex",
+              "claude"
+            ]
+          },
+          "cardsCompared": 15
+        },
+        {
+          "run": "nav-selected",
+          "ordinary": "agy=confirmed&agyUsage=antigravity&lang=en&theme=dark&widgetClient=antigravity",
+          "release": {
+            "tokens": 311311979,
+            "amount": "177.28",
+            "unpriced": 16,
+            "availableClients": [
+              "codex",
+              "claude",
+              "antigravity"
+            ]
+          },
+          "cardsCompared": 15
+        }
+      ],
+      "belowTarget": [
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-l-for-xl-overflow",
+          "size": 10,
+          "texts": [
+            "模型 1 · 7 天窗",
+            "3d",
+            "8%",
+            "模型 2 · 7 天窗"
+          ]
+        },
+        {
+          "run": "case-quota-counts-en-dark",
+          "card": "quota-m-over",
+          "size": 10,
+          "texts": [
+            "Model 1 · 7d window",
+            "3d",
+            "8%",
+            "Model 2 · 7d window"
+          ]
+        },
+        {
+          "run": "case-quota-counts-zh-light",
+          "card": "quota-m-over",
+          "size": 10,
+          "texts": [
+            "模型 1 · 7 天窗",
+            "3d",
+            "8%",
+            "模型 2 · 7 天窗"
+          ]
+        }
+      ],
+      "truncated": [
+        {
+          "run": "case-compare-vs-large-zh-light",
+          "card": "compare-large-composition-large",
+          "text": "gemini-4-neon-xhigh"
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "partial-composition-small",
+          "text": "gemini-4-neon-xhigh"
+        },
+        {
+          "run": "case-quota-tiny-en-dark",
+          "card": "quota-m-tiny",
+          "text": "Rounds to zero · 5h wind"
+        },
+        {
+          "run": "case-usage-zh-light-mono",
+          "card": "usage-composition-large",
+          "text": "gemini-4-neon-xhigh"
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-xl-overflow",
+          "text": "模型 1 · 7 天窗"
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-xl-overflow",
+          "text": "模型 2 · 7 天窗"
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-xl-overflow",
+          "text": "模型 3 · 7 天窗"
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-xl-overflow",
+          "text": "模型 4 · 7 天窗"
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-xl-overflow",
+          "text": "模型 5 · 7 天窗"
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-xl-overflow",
+          "text": "模型 6 · 7 天窗"
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-xl-overflow",
+          "text": "模型 7 · 7 天窗"
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-xl-overflow",
+          "text": "模型 8 · 7 天窗"
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-xl-overflow",
+          "text": "模型 9 · 7 天窗"
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-xl-overflow",
+          "text": "模型 10 · 7 天窗"
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-xl-overflow",
+          "text": "模型 11 · 7 天窗"
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-xl-overflow",
+          "text": "模型 12 · 7 天窗"
+        }
+      ],
+      "conflicts": [
+        {
+          "run": "case-quota-counts-zh-light",
+          "card": "quota-m-over"
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-l-for-xl-overflow"
+        }
+      ],
+      "currentTracks": {
+        "count": 1154,
+        "edgeVsBackdropMin": 1.05,
+        "fillVsFaceMin": 2.38,
+        "heightMin": 1.1
+      },
+      "candidateTracks": {
+        "count": 1948,
+        "edgeVsBackdropMin": 3.22,
+        "fillVsFaceMin": 3.74,
+        "heightMin": 4
+      },
+      "pairs": [
+        {
+          "run": "case-compare-vs-large-zh-light",
+          "card": "compare-large-composition-large",
+          "current": {
+            "minFont": 8.33333,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": 5,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-compare-vs-large-zh-light",
+          "card": "compare-large-magnitude-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 16,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 16,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "identity-assoc-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 14,
+            "bar": 7.5,
+            "windows": 2
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": 8,
+            "windows": 2
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "identity-assoc-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 12,
+            "bar": 6.8,
+            "windows": 2
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": 7,
+            "windows": 2
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "identity-assoc-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 26,
+            "bar": 7,
+            "windows": 1
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "identity-both-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 14,
+            "bar": 7.5,
+            "windows": 2
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": 8,
+            "windows": 2
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "identity-both-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 12,
+            "bar": 4.9,
+            "windows": 2
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": 7,
+            "windows": 2
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "identity-both-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 26,
+            "bar": 7,
+            "windows": 1
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "identity-owner-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 14,
+            "bar": 7.5,
+            "windows": 2
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": 8,
+            "windows": 2
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "identity-owner-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 12,
+            "bar": 4.9,
+            "windows": 2
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": 7,
+            "windows": 2
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "identity-owner-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 26,
+            "bar": 7,
+            "windows": 1
+          }
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "card": "idle-composition-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 16,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "card": "idle-magnitude-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 16,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 16,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "card": "idle-rhythm-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 11,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 13,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "card": "micro-leader-composition-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": 1.7,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 28,
+            "bar": 6,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "nodenominator-trust-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 27,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 32,
+            "bar": 5,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "nodenominator-trust-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": 4,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "card": "noestimate-magnitude-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 16,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 16,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "card": "noestimate-magnitude-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 13,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "card": "noestimate-magnitude-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 28,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "card": "oneday-rhythm-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 11,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 13,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "card": "oneday-rhythm-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 11,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "card": "oneday-rhythm-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 28,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "partial-composition-large",
+          "current": {
+            "minFont": 8.33333,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": 5,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "partial-composition-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": 4,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "partial-composition-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": 1.7,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 28,
+            "bar": 6,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "partial-magnitude-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 16,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 16,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "partial-magnitude-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 13,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "partial-magnitude-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 28,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "partial-rhythm-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 11,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 13,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "partial-rhythm-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 11,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "partial-rhythm-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 28,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "partial-trust-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 27,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 32,
+            "bar": 5,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "partial-trust-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": 4,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "partial-trust-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 28,
+            "bar": 7,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-quota-daily-zh-light",
+          "card": "quota-l-1v3",
+          "current": {
+            "minFont": 9,
+            "maxFont": 13.22,
+            "bar": 4.6,
+            "windows": 4
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 36,
+            "bar": 7,
+            "windows": 4
+          }
+        },
+        {
+          "run": "case-quota-daily-zh-light",
+          "card": "quota-l-4v3",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10.57,
+            "bar": 3.4,
+            "windows": 7
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 13,
+            "bar": 5,
+            "windows": 7
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "quota-l-assoc",
+          "current": {
+            "minFont": 9,
+            "maxFont": 13.22,
+            "bar": 4.6,
+            "windows": 5
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": 6,
+            "windows": 5
+          }
+        },
+        {
+          "run": "xl-daily-zh-light",
+          "card": "quota-l-for-xl-daily",
+          "current": {
+            "minFont": 9,
+            "maxFont": 13.22,
+            "bar": 4.6,
+            "windows": 4
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 36,
+            "bar": 7,
+            "windows": 4
+          }
+        },
+        {
+          "run": "case-quota-tiny-zh-light",
+          "card": "quota-l-ladder",
+          "current": {
+            "minFont": 9,
+            "maxFont": 14,
+            "bar": 5,
+            "windows": 4
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": 8,
+            "windows": 4
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "quota-l-mixed",
+          "current": {
+            "minFont": 9,
+            "maxFont": 14,
+            "bar": 7.5,
+            "windows": 1
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 36,
+            "bar": 8,
+            "windows": 1
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "quota-l-route",
+          "current": {
+            "minFont": 9,
+            "maxFont": 14,
+            "bar": 7.5,
+            "windows": 1
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 36,
+            "bar": 8,
+            "windows": 1
+          }
+        },
+        {
+          "run": "case-quota-counts-zh-light",
+          "card": "quota-l-solo1",
+          "current": {
+            "minFont": 9,
+            "maxFont": 52,
+            "bar": 8,
+            "windows": 1
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 52,
+            "bar": 8,
+            "windows": 1
+          }
+        },
+        {
+          "run": "case-quota-counts-zh-light",
+          "card": "quota-l-solo4",
+          "current": {
+            "minFont": 9,
+            "maxFont": 14,
+            "bar": 5,
+            "windows": 4
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": 8,
+            "windows": 4
+          }
+        },
+        {
+          "run": "case-quota-tiny-zh-light",
+          "card": "quota-l-tiny",
+          "current": {
+            "minFont": 9,
+            "maxFont": 14,
+            "bar": 5,
+            "windows": 4
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": 8,
+            "windows": 4
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "quota-l-worst",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10.57,
+            "bar": 3.4,
+            "windows": 7
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 13,
+            "bar": 5,
+            "windows": 7
+          }
+        },
+        {
+          "run": "case-quota-daily-zh-light",
+          "card": "quota-m-agy4",
+          "current": {
+            "minFont": 8.5,
+            "maxFont": 10,
+            "bar": 2.5,
+            "windows": 4
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 13,
+            "bar": 5,
+            "windows": 4
+          }
+        },
+        {
+          "run": "case-quota-counts-zh-light",
+          "card": "quota-m-claude3",
+          "current": {
+            "minFont": 9,
+            "maxFont": 11.9,
+            "bar": 3.8,
+            "windows": 3
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 13,
+            "bar": 5,
+            "windows": 3
+          }
+        },
+        {
+          "run": "case-quota-counts-zh-light",
+          "card": "quota-m-codex1",
+          "current": {
+            "minFont": 9,
+            "maxFont": 52,
+            "bar": 8,
+            "windows": 1
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 52,
+            "bar": 8,
+            "windows": 1
+          }
+        },
+        {
+          "run": "case-quota-counts-zh-light",
+          "card": "quota-m-codex2",
+          "current": {
+            "minFont": 9,
+            "maxFont": 12,
+            "bar": 6.8,
+            "windows": 2
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": 7,
+            "windows": 2
+          }
+        },
+        {
+          "run": "case-quota-counts-zh-light",
+          "card": "quota-m-over",
+          "current": {
+            "minFont": 8.5,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 7
+          },
+          "candidate": {
+            "minFont": 10,
+            "maxFont": 11,
+            "bar": 5,
+            "windows": 12
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "quota-m-partial",
+          "current": {
+            "minFont": 9,
+            "maxFont": 52,
+            "bar": 8,
+            "windows": 1
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 52,
+            "bar": 8,
+            "windows": 1
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "quota-m-route",
+          "current": {
+            "minFont": 9,
+            "maxFont": 11,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-quota-tiny-zh-light",
+          "card": "quota-m-tiny",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10,
+            "bar": 2.9,
+            "windows": 4
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 11,
+            "bar": 5,
+            "windows": 4
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "quota-m-worst",
+          "current": {
+            "minFont": 8.5,
+            "maxFont": 10,
+            "bar": 2.5,
+            "windows": 4
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 13,
+            "bar": 5,
+            "windows": 4
+          }
+        },
+        {
+          "run": "case-quota-daily-zh-light",
+          "card": "quota-s-agy",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 26,
+            "bar": 7,
+            "windows": 1
+          }
+        },
+        {
+          "run": "case-quota-counts-zh-light",
+          "card": "quota-s-codex",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 26,
+            "bar": 7,
+            "windows": 1
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "quota-s-partial",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 26,
+            "bar": 7,
+            "windows": 1
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "quota-s-route",
+          "current": {
+            "minFont": 9,
+            "maxFont": 11,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "all-zh-light",
+          "card": "quota-s-worst",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": 2.3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 26,
+            "bar": 7,
+            "windows": 1
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "roundedcoverage-trust-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 27,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 32,
+            "bar": 5,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "roundedcoverage-trust-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": 4,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "roundedcoverage-trust-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": 1.1,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 28,
+            "bar": 7,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "subpixelcoverage-trust-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": 4,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "card": "tied-rhythm-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 11,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 13,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "card": "tiny-model-composition-large",
+          "current": {
+            "minFont": 8.33333,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": 5,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-edge-zh-light",
+          "card": "tiny-model-composition-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": 4,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-zh-light",
+          "card": "usage-composition-large",
+          "current": {
+            "minFont": 8.33333,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": 5,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-zh-light",
+          "card": "usage-composition-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": 4,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-zh-light",
+          "card": "usage-composition-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 28,
+            "bar": 6,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-zh-light",
+          "card": "usage-magnitude-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 16,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 16,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-zh-light",
+          "card": "usage-magnitude-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 13,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-zh-light",
+          "card": "usage-magnitude-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 28,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-zh-light",
+          "card": "usage-rhythm-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 11,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 13,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-zh-light",
+          "card": "usage-rhythm-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 11,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-zh-light",
+          "card": "usage-rhythm-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": null,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 28,
+            "bar": null,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-zh-light",
+          "card": "usage-trust-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 27,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 32,
+            "bar": 5,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-zh-light",
+          "card": "usage-trust-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": 4,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-zh-light",
+          "card": "usage-trust-small",
+          "current": {
+            "minFont": 9,
+            "maxFont": 25,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 28,
+            "bar": 7,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "zerocoverage-trust-large",
+          "current": {
+            "minFont": 9,
+            "maxFont": 27,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 32,
+            "bar": 5,
+            "windows": 0
+          }
+        },
+        {
+          "run": "case-usage-partial-zh-light",
+          "card": "zerocoverage-trust-medium",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10,
+            "bar": 3,
+            "windows": 0
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 12,
+            "bar": 4,
+            "windows": 0
+          }
+        },
+        {
+          "run": "xl-overflow-zh-light",
+          "card": "quota-l-for-xl-overflow",
+          "current": {
+            "minFont": 8.5,
+            "maxFont": 10,
+            "bar": 2.5,
+            "windows": 13
+          },
+          "candidate": {
+            "minFont": 10,
+            "maxFont": 15,
+            "bar": 5,
+            "windows": 13
+          }
+        },
+        {
+          "run": "xl-tiny-zh-light",
+          "card": "quota-l-for-xl-tiny",
+          "current": {
+            "minFont": 9,
+            "maxFont": 10.57,
+            "bar": 3.4,
+            "windows": 5
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": 6,
+            "windows": 5
+          }
+        },
+        {
+          "run": "xl-worst-zh-light",
+          "card": "quota-l-for-xl-worst",
+          "current": {
+            "minFont": 9,
+            "maxFont": 13.22,
+            "bar": 4.6,
+            "windows": 4
+          },
+          "candidate": {
+            "minFont": 11,
+            "maxFont": 15,
+            "bar": 7,
+            "windows": 4
+          }
+        }
+      ]
+    }
+  }
+}

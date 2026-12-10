@@ -13,9 +13,11 @@ updated: 2026-12-10
 | Document | Draft | Review |
 | --- | --- | --- |
 | requirements.md | [x] | [x] |
-| ux/widget.md | [ ] | [ ] |
+| ux/widget.md | [x] | [x] |
 | architecture.md | [ ] | [ ] |
 | tasks.md | [ ] | [ ] |
+
+界面 Review 当前对应 [Round 3 的框架评审](reviews/ux-widget.md)。架构答复后还须核对最终界面；字段、状态、文案或标本有实质变化时，重新评审受影响的内容。
 
 ## Tasks
 

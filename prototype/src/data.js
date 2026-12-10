@@ -17,7 +17,8 @@ import { agyScenario, QUOTA_CLIENT_ORDER } from "./antigravity.js";
 const TODAY = new Date(Date.UTC(2026, 7, 18)); // 2026-08-18，周二
 const DAYS = 90;
 const AGY_SCENARIO = agyScenario();
-const INCLUDE_AGY = AGY_SCENARIO !== null && AGY_SCENARIO !== "legacy_usage";
+const READABILITY_SURFACE = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("surface") === "widget-readability";
+const INCLUDE_AGY = AGY_SCENARIO !== "legacy_usage" && (AGY_SCENARIO !== null || READABILITY_SURFACE);
 const USAGE_CLIENTS = INCLUDE_AGY ? QUOTA_CLIENT_ORDER : ["codex", "claude"];
 
 // 确定性伪随机，保证每次刷新看到的是同一份数据

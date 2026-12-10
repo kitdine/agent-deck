@@ -631,3 +631,37 @@ CLI 页新增 `ownership` 页签，入口为 `?surface=cli&ownership=<state>`。
 - doctor 报告是否为部分报告，由 `state` 检查的短路原因决定：`state_missing`（现有的缺失目录短路）和 `state_ownership_refused` 两种是部分报告，各自以对应的 `checks_skipped:` 行结尾；其余是完整报告，不出现 `checks_skipped`。
 
 这些标本只证明文案、行序、字段、退出码以及输出位置（stdout 或 stderr），不证明守卫、所有权锁、回执或任何运行时行为。设计说明见 [`ux/cli.md`](../docs/archive/topics/installed-state-ownership/ux/cli.md)。
+
+## 小组件可读性对照（macos-widget-readability）
+
+`?surface=widget-readability`（导航里的「小组件对照 / Widget compare」）把现行与候选画法
+放在同一份合成发布、范围、时段与画布上逐对对照。左侧调用现行组件，候选样式在
+`.rd` 之内。超大号、模拟配置和独立状态标本标成「仅候选标本」。
+
+| 参数 | 取值 |
+| --- | --- |
+| `rdCase` | `all`（默认）、`quota-daily`、`quota-counts`、`quota-states`、`quota-identity`、`quota-tiny`、`quota-xl`、`quota-config`、`compare`、`compare-vs-large`、`usage`、`usage-partial`、`usage-edge`、`usage-unavailable` |
+| `rdMono=1` | 单色呈现的网页模拟（只去色相） |
+| `rdQuota` | 超大号额度卡用的样本：`daily`、`codexTwo`、`healthy`、`mixed`、`owner`、`assoc`、`both`、`worst`、`single`、`tiny`、`ladder`、`overflow` |
+| `rdPreset`、`rdPrimary`、`rdSecondary` | 向模拟编辑器注入已保存配置：`fresh`、`legacyNone`、`nonePrimary`、`duplicate`、`unknownPrimary`、`unknownPrimaryClaude`、`unknownSecondary`，或直接给两个参数的取值 |
+| `rdCompare` | 客户端对比的样本：`full`、`oneUnavailable`、`trueZero`、`money`、`pricingUnavailable`、`oldSnapshot`、`mixedToday`、`tinyCoverage`、`stale`、`readFailed` |
+| `rdAudit=1` | 页面底部输出量测结果（字号、出框、条的像素与对比度） |
+
+`lang`、`theme` 沿用舞台参数。对照页就地选择含 Antigravity 的三端发布，显式
+`agy=legacy_usage` 使用两端发布。离开对照页时，导航保留普通 Widgets 参数并移除
+`rd*` 实验参数。
+
+```sh
+npm run specimens:widget-readability   # 构建、出图、写 checks.json 与 manifest.json
+npm run check:widget-readability       # 构建、跑纯逻辑测试、只检查不写文件
+node tools/widget-readability.mjs --only '^xl-' --out /tmp/shots   # 只跑一部分，全部截图出到别处
+```
+
+版式的数字在 `src/readability.js` 的 `METRICS`，CSS 用同一组数，检查工具会核对端块的
+计划高度与实际渲染高度。设计、量测结论与样本索引见
+[`ux/widget.md`](../docs/topics/macos-widget-readability/ux/widget.md) 和
+[`widget/manifest.json`](../docs/topics/macos-widget-readability/ux/prototype/widget/manifest.json)。
+
+这是 Chrome 对网页原型的渲染。它不证明 macOS 原生字体度量、WidgetKit 画布与系统边距、
+真实系统编辑器、已放置小组件的升级、VoiceOver 或系统的单色与淡化呈现；超大号画布
+（584 × 330）是按两个中号加间距估出的近似值。
