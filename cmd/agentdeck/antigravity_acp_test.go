@@ -16,10 +16,12 @@ import (
 	"time"
 
 	"filippo.io/age"
+	"github.com/kitdine/agent-deck/internal/ingest"
 	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/scanruntime"
 	"github.com/kitdine/agent-deck/internal/session"
+	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/usage"
 	"github.com/kitdine/agent-deck/internal/watch"
 )
@@ -546,6 +548,131 @@ func (w *syncedLineWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+func TestAntigravityACPWatchReobservesRelocatedRoot(t *testing.T) {
+	const before, after = "faux-watch-root-before", "faux-watch-root-after"
+	const id, message = "faux-acp-watch-relocation", "FauxAcpWatchRelocation"
+	forbidden := []string{before, after, id}
+	seed := func(t *testing.T) (string, func() error) {
+		t.Helper()
+		home := t.TempDir()
+		root := fixture.ACPRoot(t, home, before)
+		fixture.Row(t, fixture.Summary(t, root, false), id, platform.AntigravityACPRootName, "")
+		fixture.Log(t, root, id, platform.AntigravityPrimaryLog,
+			fixture.Planner(1, 15, `,"text":"FauxAcpWatchRelocation"`))
+		moved := filepath.Join(fixture.ACPContainer(t, home), after)
+		return home, func() error { return os.Rename(filepath.Dir(root), moved) }
+	}
+
+	t.Run("session", func(t *testing.T) {
+		home, move := seed(t)
+		state := t.TempDir()
+		withTestHome(t, home)
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		discover := discoverSessionInventory
+		t.Cleanup(func() { discoverSessionInventory = discover })
+		calls := 0
+		discoverSessionInventory = func(home string) ([]ingest.Source, error) {
+			sources, err := discover(home)
+			if err != nil {
+				return nil, err
+			}
+			calls++
+			switch calls {
+			case 1:
+				// Move the root after the old inventory is available.
+				err = move()
+			case 5:
+				// Allow subsequent stable polls without a time-based assertion.
+				cancel()
+			}
+			return sources, err
+		}
+
+		var output bytes.Buffer
+		cmd := newRootCommand(bytes.NewReader(nil), &output)
+		cmd.SetContext(ctx)
+		cmd.SetArgs([]string{"--state-dir", state, "--format", "ndjson", "watch", "--domains", "session", "--interval", "1ms"})
+		if err := cmd.Execute(); err != nil || calls != 5 {
+			t.Fatalf("session watch stopped after %d observations: %v", calls, err)
+		}
+		assertNoACPForbiddenBytes(t, "session watch output", output.Bytes(), forbidden)
+		var event watch.Event
+		if err := json.Unmarshal(bytes.TrimSpace(output.Bytes()), &event); err != nil ||
+			event.Domain != "session" || event.Type != "scan_completed" || event.Reason != "" || event.Changes != 1 {
+			t.Errorf("expected one clean session scan in the first poll: %s", output.String())
+		}
+		index, err := store.OpenSessionsReadOnly(t.Context(), state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer index.Close()
+		if documents, err := session.Search(t.Context(), index.DB, message); err != nil || len(documents) != 1 {
+			t.Errorf("relocated session search found %d documents, want 1: %v", len(documents), err)
+		}
+	})
+
+	t.Run("usage", func(t *testing.T) {
+		home, move := seed(t)
+		ctx, state := t.Context(), t.TempDir()
+		core, err := store.Open(ctx, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer core.Close()
+		scanner := usage.New(core, home)
+		var inventory usage.Inventory
+		var firstFingerprint string
+		var result map[string]int
+		calls := 0
+		service := watch.Service{
+			StateRoot: state,
+			Lock: func(ctx context.Context) (func() error, error) {
+				return scanruntime.AcquireMaintenance(ctx, state, 0)
+			},
+			Sources: watch.SourceSet{{
+				Domain: "usage",
+				Snapshot: func(ctx context.Context) (string, error) {
+					return observeStableInventory(ctx, home, func() (string, error) {
+						next, err := scanner.Inventory(ctx)
+						if err != nil {
+							return "", err
+						}
+						inventory = next
+						calls++
+						if calls == 1 {
+							firstFingerprint = inventory.Fingerprint
+							err = move()
+						}
+						return inventory.Fingerprint, err
+					})
+				},
+				Scan: func(ctx context.Context) (int, error) {
+					var err error
+					result, err = scanner.ScanInventory(ctx, inventory)
+					return result["imported"] + result["updated"] + result["removed"], err
+				},
+			}},
+			PersistFingerprint: func(ctx context.Context, domain, value string) error {
+				assertNoACPForbiddenBytes(t, "usage watch fingerprint", []byte(value), forbidden)
+				return persistWatchFingerprint(ctx, core, domain, value)
+			},
+		}
+		events, err := service.Poll(ctx)
+		if err != nil || calls != 2 || result["imported"] != 1 || len(events) != 1 ||
+			events[0].Type != "scan_completed" || events[0].Reason != "" || events[0].Changes != 1 {
+			t.Errorf("first usage poll: observations=%d imported=%d events=%+v err=%v", calls, result["imported"], events, err)
+		}
+		if inventory.Fingerprint != firstFingerprint {
+			t.Error("a root rename changed the logical usage inventory fingerprint")
+		}
+		events, err = service.Poll(ctx)
+		if err != nil || calls != 3 || len(events) != 0 {
+			t.Errorf("stable usage poll: observations=%d events=%+v err=%v", calls, events, err)
+		}
+	})
 }
 
 func TestAntigravityACPWatchStableProblemBoundsRescans(t *testing.T) {

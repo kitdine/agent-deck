@@ -405,6 +405,11 @@ func AntigravityFingerprint(ctx context.Context, home string) (string, error) {
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
+			// Renaming an instance can preserve its identity and file
+			// generations. Hash its position within the fixed ACP layout
+			// so watch re-observes an inventory that still uses the old path.
+			instance := filepath.Base(filepath.Dir(root.Path))
+			_, _ = fmt.Fprintf(hash, "acp-location\x00%s\n", instance)
 			if f := observeACP(root.Path, root.RecordKey); f != nil {
 				_ = f.Close()
 			}
