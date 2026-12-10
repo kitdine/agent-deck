@@ -3531,12 +3531,11 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				if err := openCore(ctx); err != nil {
 					return "", err
 				}
-				usageInventory, err = usage.New(database, home).Inventory(ctx)
-				if err != nil {
-					return "", err
-				}
-				native, err := watch.AntigravityFingerprint(ctx, home)
-				return usageInventory.Fingerprint + native, err
+				return observeStableInventory(ctx, home, func() (string, error) {
+					var inventoryErr error
+					usageInventory, inventoryErr = usage.New(database, home).Inventory(ctx)
+					return usageInventory.Fingerprint, inventoryErr
+				})
 			}, Scan: func(ctx context.Context) (int, error) {
 				result, scanErr := usage.New(database, home).ScanInventory(ctx, usageInventory)
 				return result["imported"] + result["updated"] + result["removed"], scanErr
@@ -3546,16 +3545,19 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 			var sessionInventory []ingest.Source
 			var inventoryFingerprint string
 			filtered = append(filtered, watch.Source{Domain: "session", Snapshot: func(ctx context.Context) (string, error) {
-				sessionInventory, err = discoverSessionInventory(home)
-				if err != nil {
-					return "", err
+				var observeErr error
+				inventoryFingerprint, observeErr = observeStableInventory(ctx, home, func() (string, error) {
+					var discoverErr error
+					sessionInventory, discoverErr = discoverSessionInventory(home)
+					if discoverErr != nil {
+						return "", discoverErr
+					}
+					sessionInventory = ingest.WithHidden(home, sessionInventory, store.KnownSources(ctx, stateDir))
+					return session.InventoryFingerprint(home, sessionInventory), nil
+				})
+				if observeErr != nil {
+					return "", observeErr
 				}
-				sessionInventory = ingest.WithHidden(home, sessionInventory, store.KnownSources(ctx, stateDir))
-				native, err := watch.AntigravityFingerprint(ctx, home)
-				if err != nil {
-					return "", err
-				}
-				inventoryFingerprint = session.InventoryFingerprint(home, sessionInventory) + native
 				return sessionWatchFingerprintFromRaw(ctx, stateDir, inventoryFingerprint)
 			}, Scan: func(ctx context.Context) (int, error) {
 				if err := openSessions(ctx); err != nil {
@@ -3639,6 +3641,41 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 	command.Flags().DurationVar(&interval, "interval", time.Minute, "Polling interval")
 	command.Flags().StringVar(&domainsValue, "domains", "usage,session,extension", "Comma-separated domains to watch")
 	return command
+}
+
+// watchSnapshotAttempts bounds how often one poll re-observes its inventory
+// while the native sources keep changing underneath it.
+const watchSnapshotAttempts = 3
+
+// observeStableInventory returns the inventory fingerprint joined with the
+// native Antigravity fingerprint, both describing the sources as they were for
+// the inventory that observe left in the caller's variables. The native
+// fingerprint brackets observe: when it differs before and after, a source
+// changed during the observation, so the inventory is observed again rather
+// than scanned together with a fingerprint it does not match. After the last
+// attempt the last inventory is returned with the native fingerprint taken
+// before it was observed: that value no longer matches the sources, so the next
+// poll detects a difference and scans again instead of acknowledging native
+// state the inventory may not have seen.
+func observeStableInventory(ctx context.Context, home string, observe func() (string, error)) (string, error) {
+	var inventory, before string
+	for attempt := 0; attempt < watchSnapshotAttempts; attempt++ {
+		var err error
+		if before, err = watch.AntigravityFingerprint(ctx, home); err != nil {
+			return "", err
+		}
+		if inventory, err = observe(); err != nil {
+			return "", err
+		}
+		after, err := watch.AntigravityFingerprint(ctx, home)
+		if err != nil {
+			return "", err
+		}
+		if after == before {
+			break
+		}
+	}
+	return inventory + before, nil
 }
 
 func persistWatchFingerprint(ctx context.Context, database *store.Store, domain, value string) error {

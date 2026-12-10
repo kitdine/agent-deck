@@ -129,7 +129,7 @@ func (s Scheduler) RunRefreshWithGuards(ctx context.Context, root *RefreshCore, 
 	if runClaude {
 		if hasRefreshBudget(ctx, refreshReconcileBudget+refreshProbes) {
 			var e error
-			claudeGuard, e = s.Store.reconcileQuotaDelivery(ctx, cycle, root)
+			claudeGuard, e = s.reconcileDelivery(ctx, cycle, root, ClientClaude, trigger)
 			if errors.Is(e, ErrQuotaDeliveryUnavailable) || errors.Is(e, ErrQuotaDeliveryBusy) {
 				guardErr = e
 			}
@@ -157,11 +157,31 @@ func (s Scheduler) RunRefreshWithGuards(ctx context.Context, root *RefreshCore, 
 	return cycle, RefreshDeliveryGuards{ClientClaude: claudeGuard, ClientAntigravity: antigravityGuard}, outcome, errors.Join(guardErr, antigravityErr)
 }
 
+// reconcileDelivery reconciles client's delivery guard. A guard whose files no
+// longer match stays refused on every scheduled refresh; a refresh the person
+// asked for removes those files once and sets the guard up again, since
+// nothing else can. The caller holds the quota refresh lock.
+func (s Scheduler) reconcileDelivery(ctx context.Context, cycle RefreshCycle, root *RefreshCore, client Client, trigger Trigger) (*QuotaDeliveryGuard, error) {
+	guard, err := s.Store.reconcileClientQuotaDelivery(ctx, cycle, root, client)
+	if trigger != TriggerManual || root == nil || !errors.Is(err, ErrQuotaDeliveryUnavailable) {
+		return guard, err
+	}
+	// The files are removed only from the state root this cycle opened, and
+	// only while the cycle still holds the refresh lock.
+	if root.checkCore() != nil || s.Store.checkCycle(cycle) != nil {
+		return guard, err
+	}
+	if present, usable := DeliveryGuardUsable(root.root, client); !present || usable || resetDeliveryGuard(int(root.dir.Fd()), client) != nil {
+		return guard, err
+	}
+	return s.Store.reconcileClientQuotaDelivery(ctx, cycle, root, client)
+}
+
 func (s Scheduler) runScheduledAntigravity(ctx context.Context, cycle RefreshCycle, root *RefreshCore, trigger Trigger) (*QuotaDeliveryGuard, Reason, bool, error) {
 	if !hasRefreshBudget(ctx, refreshReconcileBudget+refreshGuardWait+refreshWriteAndCleanup) {
 		return nil, ReasonProbeFailed, false, ErrQuotaDeliveryBusy
 	}
-	guard, err := s.Store.reconcileClientQuotaDelivery(ctx, cycle, root, ClientAntigravity)
+	guard, err := s.reconcileDelivery(ctx, cycle, root, ClientAntigravity, trigger)
 	if err != nil {
 		return nil, ReasonProbeFailed, false, errors.Join(ErrQuotaDeliveryUnavailable, err)
 	}

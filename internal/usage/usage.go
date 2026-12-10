@@ -912,7 +912,7 @@ func (s *Service) Inventory(ctx context.Context) (Inventory, error) {
 			if previous.parserVersion != replayParserVersion && entry.Stable && previous.identity == entry.Identity && previous.size == entry.Size && previous.modified == entry.ModifiedAt && previous.changedAt == entry.ChangedAt {
 				parserVersionRereads++
 			}
-		case entry.native != nil && previous.nativeCursorKey != entry.native.SessionCursorKey():
+		case entry.native != nil && previous.nativeCursorKey != entry.native.SessionCursorKey(previous.nativeCursorKey):
 			// The selected log or its owner changed, or this source still has
 			// a legacy native checkpoint without a continuation proof.
 			inventory.Mutated = append(inventory.Mutated, entry.Path)
@@ -2279,6 +2279,11 @@ func upsertTx(ctx context.Context, tx ingestionExecutor, e Event) (inserted, cha
 			return false, false, err
 		}
 	}
+	if exists && e.Client == ingest.Antigravity && e.Model != existingModel && ingest.AntigravityModelName(e.Model) != "" {
+		if _, err = tx.ExecContext(ctx, nameAntigravityRequestToolsSQL, e.Model, e.SessionID, existingTurnIndex, existingPath, e.EventAt); err != nil {
+			return false, false, err
+		}
+	}
 	logicalChanged := !exists || factsChanged || existingEventAt != e.EventAt || existingModel != e.Model || existingTurnIndex != e.TurnIndex || existingInput != e.Tokens["input_tokens"] || existingCachedInput != e.Tokens["cached_input_tokens"] || existingOutput != e.Tokens["output_tokens"] || existingCacheRead != e.Tokens["cache_read_tokens"] || existingCacheCreation != e.Tokens["cache_creation_tokens"] || existingCacheWrite5m != e.Tokens["cache_write_5m_tokens"] || existingCacheWrite1h != e.Tokens["cache_write_1h_tokens"] || existingCacheWrite != e.Tokens["cache_write_tokens"]
 	return !exists, logicalChanged, nil
 }
@@ -2291,7 +2296,25 @@ func upsertToolActivityTx(ctx context.Context, tx ingestionExecutor, record acti
 	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
 		return lookupErr
 	}
+	// All request occurrences have already been merged. A later sparse
+	// occurrence may have named the request before its first tool is inserted.
+	if record.Client == ingest.Antigravity && ingest.AntigravityModelName(record.Model) == "" {
+		key := ingest.AntigravityEventKey(record.SessionID, strconv.Itoa(record.TurnIndex-1))
+		var model string
+		err := tx.QueryRowContext(ctx, lookupAntigravityToolRequestModelSQL, key, record.SessionID, record.TurnIndex, record.SourcePath, record.StartedAt).Scan(&model)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if name := ingest.AntigravityModelName(model); name != "" {
+			record.Model = name
+		}
+	}
 	if exists && record.Client == ingest.Antigravity {
+		if record.Model != "" && !strings.HasPrefix(record.Model, "MODEL_") {
+			if _, err := tx.ExecContext(ctx, nameAntigravityToolReplaySQL, record.Model, record.Key, record.Tool, record.StartedAt); err != nil {
+				return err
+			}
+		}
 		if record.Status == "completed" || record.Status == "failed" {
 			_, err := tx.ExecContext(ctx, completeAntigravityToolReplaySQL, record.Status, nullableString(record.CompletedAt), record.Key, record.Tool, record.StartedAt)
 			return err
@@ -2765,39 +2788,46 @@ func (s *Service) PriceList(ctx context.Context, providerFilter, modelFilter str
 	return s.reportPriceList(ctx, providerFilter, modelFilter, at, at)
 }
 
-// PriceDiagnostics returns only aggregate catalog health counts. It never
+// PriceDiagnostics returns only aggregate catalog health counts, and the number
+// of events whose client recorded no model name. It never
 // exposes catalog contents or contacts the network.
-func (s *Service) PriceDiagnostics(ctx context.Context) (invalidProvenance, unpricedModels int, err error) {
+func (s *Service) PriceDiagnostics(ctx context.Context) (invalidProvenance, unpricedModels, modelNotRecorded int, err error) {
 	read, err := s.openPricingRead(ctx, s.now())
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	defer read.tx.Rollback()
 	rows, err := read.tx.QueryContext(ctx, `SELECT source_kind,source_url,COALESCE(commit_sha,''),content_sha256,schema_version FROM price_catalogs`)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var kind, url, commit, content string
 		var schema int
 		if err = rows.Scan(&kind, &url, &commit, &content, &schema); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		if !validPriceProvenance(kind, url, commit, content, schema) {
 			invalidProvenance++
 		}
 	}
 	if err = rows.Err(); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	if err = rows.Close(); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	unpriced := make(map[string]bool)
 	err = read.visit(ctx, InvocationPricingFilter{}, func(event storedEvent, at time.Time) error {
 		if key := negativeBillingToken(event.Tokens); key != "" {
 			return fmt.Errorf("invalid token count: %s", key)
+		}
+		// A client that wrote no model name left nothing to look a price up by.
+		// That is a gap in the source, not in the catalog.
+		if event.Model == "" {
+			modelNotRecorded++
+			return nil
 		}
 		if unpriced[event.Model] {
 			return nil
@@ -2818,9 +2848,9 @@ func (s *Service) PriceDiagnostics(ctx context.Context) (invalidProvenance, unpr
 		return nil
 	})
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
-	return invalidProvenance, len(unpriced), read.tx.Commit()
+	return invalidProvenance, len(unpriced), modelNotRecorded, read.tx.Commit()
 }
 
 func validPriceProvenance(kind, url, commit, content string, schema int) bool {
@@ -4029,7 +4059,7 @@ func (r readPriceResolver) priceForEvent(event storedEvent) (eventAttribution, e
 	}
 	attribution := unattributedPricingRoute()
 	if event.Client == ingest.Antigravity {
-		return attribution, nil
+		return antigravityOfficialRoute(), nil
 	}
 	if event.runID.Valid && event.runExact.Valid && event.runExact.Int64 == 1 {
 		provider, multiplier, routeErr := exactRunRoute(event)

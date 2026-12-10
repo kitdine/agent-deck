@@ -121,7 +121,7 @@ func TestModelsDevBillingSampleAndAggregation(t *testing.T) {
 		t.Fatalf("wire cost = %+v, %v", decoded, err)
 	}
 	checkPriceAmount(t, decoded.Cost, pricingPartial, "", total)
-	if invalid, missing, err := service.PriceDiagnostics(ctx); err != nil || invalid != 0 || missing != 1 {
+	if invalid, missing, _, err := service.PriceDiagnostics(ctx); err != nil || invalid != 0 || missing != 1 {
 		t.Fatalf("price diagnostics provenance=%d missing=%d, %v", invalid, missing, err)
 	}
 }
@@ -139,8 +139,8 @@ func TestModelsDevBillingRates(t *testing.T) {
 	}
 	defer read.tx.Rollback()
 	for _, test := range []struct {
-		name, client, model, at, tier, channel, activity, want string
-		input, read, write, short, long, output                int64
+		name, client, model, at, tier, channel, activity, want, priced string
+		input, read, write, short, long, output                        int64
 	}{
 		{name: "272k inclusive", client: "codex", model: "gpt-6.2-sol", input: 272_000, want: "0.544000000"},
 		{name: "272k over", client: "codex", model: "gpt-6.2-sol", input: 272_001, want: "1.088004000"},
@@ -150,6 +150,8 @@ func TestModelsDevBillingRates(t *testing.T) {
 		{name: "luna via Claude", client: "claude", model: "gpt-6-luna", input: 1000, want: "0.000100000"},
 		{name: "hydrogen via Claude", client: "claude", model: "gemini-4-hydrogen", input: 1000, want: "0.001500000"},
 		{name: "flash alias via Claude", client: "claude", model: "gemini-3.8-flash-n", input: 1000, want: "0.000750000"},
+		{name: "flash worker alias", client: "antigravity", model: "gemini-flash-worker-agy", input: 1000, want: "0.000750000", priced: "gemini-flash-latest"},
+		{name: "pro orchestrator alias", client: "antigravity", model: "gemini-pro-orchestrator-g1-pro", input: 1000, want: "0.002000000", priced: "gemini-pro-latest"},
 		{name: "mixed cache ttl", client: "claude", model: "claude-opus-5-5", input: 1000, read: 1000, write: 3000, long: 2000, output: 500, want: "0.035200000"},
 		{name: "cache ttl defaults to 5m", client: "claude", model: "claude-opus-5-5", write: 1000, want: "0.005000000"},
 		{name: "cache ttl remainder defaults to 5m", client: "claude", model: "claude-opus-5-5", write: 300, short: 100, want: "0.001500000"},
@@ -176,11 +178,17 @@ func TestModelsDevBillingRates(t *testing.T) {
 			}
 			event := storedEvent{Event: Event{Client: test.client, Model: test.model, EventAt: at, Tokens: tokens,
 				Facts: &RequestFacts{InputTokens: &test.input, ExecutedTier: test.tier, Pricing: &RequestPricingEvidence{Channel: test.channel, Activity: test.activity}}}}
+			if test.client == "antigravity" {
+				event = antigravityPricingEvent(test.model, pricingTime(at), test.input, test.read, test.output, "")
+			}
 			for _, region := range []string{"", "us"} {
 				event.Facts.Pricing.Region = region
 				event.Facts.Pricing.APIEndpoint = "other"
 				priced := read.evaluate(event, pricingTime(at), eventAttribution{})
 				checkPriceAmount(t, priced.APIEquivalent, pricingComplete, test.want, test.want)
+				if test.priced != "" && priced.PricedModel != test.priced {
+					t.Fatalf("priced as %q, want %q", priced.PricedModel, test.priced)
+				}
 				if test.client == "claude" && test.write > test.short+test.long && len(priced.Legacy.Warnings) != 0 {
 					t.Fatalf("defaulted cache TTL added warnings: %v", priced.Legacy.Warnings)
 				}

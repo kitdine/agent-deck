@@ -25,8 +25,12 @@ const (
 	ServingWireVersion       = 2
 	servingFormatVersion     = 1
 	servingProjectionVersion = 1
-	servingFilename          = "desktop-serving-snapshot.json"
-	servingMaxBytes          = 8 << 20
+	// servingContentVersion changes when the same inputs project to different
+	// content. It is checked only when the stored document is read; the
+	// desktop validates the header's versions, which stay as they are.
+	servingContentVersion = 2
+	servingFilename       = "desktop-serving-snapshot.json"
+	servingMaxBytes       = 8 << 20
 )
 
 var (
@@ -76,6 +80,7 @@ type ServingSnapshot struct {
 type servingDocument struct {
 	CompiledPricing string `json:"compiled_pricing"`
 	FormatVersion   int    `json:"format_version"`
+	ContentVersion  int    `json:"content_version"`
 	Body            []byte `json:"body"`
 	Checksum        string `json:"checksum"`
 }
@@ -343,7 +348,7 @@ func encodeServingDocument(body []byte) ([]byte, error) {
 		return nil, err
 	}
 	sum := sha256.Sum256(body)
-	return json.Marshal(servingDocument{CompiledPricing: compiledPricing, FormatVersion: servingFormatVersion, Body: body, Checksum: hex.EncodeToString(sum[:])})
+	return json.Marshal(servingDocument{CompiledPricing: compiledPricing, FormatVersion: servingFormatVersion, ContentVersion: servingContentVersion, Body: body, Checksum: hex.EncodeToString(sum[:])})
 }
 
 func (s Service) ReadServingSnapshot(ctx context.Context) (ServingSnapshot, error) {
@@ -381,7 +386,7 @@ func (s Service) ReadServingSnapshot(ctx context.Context) (ServingSnapshot, erro
 		return ServingSnapshot{}, ErrServingInvalid
 	}
 	var document servingDocument
-	if err = json.Unmarshal(contents, &document); err != nil || document.FormatVersion != servingFormatVersion {
+	if err = json.Unmarshal(contents, &document); err != nil || document.FormatVersion != servingFormatVersion || document.ContentVersion != servingContentVersion {
 		return ServingSnapshot{}, ErrServingInvalid
 	}
 	compiledPricing, err := usage.CompiledPricingVersion()

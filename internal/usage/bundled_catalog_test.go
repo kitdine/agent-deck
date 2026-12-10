@@ -2,6 +2,7 @@ package usage
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -140,5 +141,42 @@ func TestBundledCatalogVersionDigestIgnoresFormattingButTracksContent(t *testing
 	}
 	if changedDigest == embeddedDigest {
 		t.Fatal("adding a model did not change the content digest")
+	}
+}
+
+// Every user-specified alias in modelsDevAliases is carried by the bundled
+// catalog under the same target, and the catalog carries no other alias for
+// those targets' user names. A catalog rebuilt from models.dev takes its
+// aliases from the map, so the two must not drift.
+func TestBundledCatalogCarriesEveryUserSpecifiedAlias(t *testing.T) {
+	var bundled struct {
+		Models map[string]struct {
+			Aliases []string `json:"aliases"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(bundledCatalog, &bundled); err != nil {
+		t.Fatal(err)
+	}
+	if len(modelsDevAliases) < 3 {
+		t.Fatalf("user-specified aliases = %v", modelsDevAliases)
+	}
+	for alias, target := range modelsDevAliases {
+		if !slices.Contains(bundled.Models[target].Aliases, alias) {
+			t.Errorf("bundled %s lacks alias %s: %v", target, alias, bundled.Models[target].Aliases)
+		}
+	}
+	for model, entry := range bundled.Models {
+		for _, alias := range entry.Aliases {
+			if target, user := modelsDevAliases[alias]; user && target != model {
+				t.Errorf("bundled %s carries alias %s, which the map sends to %s", model, alias, target)
+			}
+		}
+	}
+	for alias, want := range map[string]string{
+		"gemini-flash-worker-agy": "gemini-flash-latest", "gemini-pro-orchestrator-g1-pro": "gemini-pro-latest",
+	} {
+		if modelsDevAliases[alias] != want {
+			t.Errorf("alias %s -> %q, want %q", alias, modelsDevAliases[alias], want)
+		}
 	}
 }

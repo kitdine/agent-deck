@@ -1368,3 +1368,101 @@ func TestDesktopQuotaStatusLineMigrationSaveFailureKeepsOriginalRoute(t *testing
 		t.Fatalf("route=%q; want original enabled route %q", got, installed)
 	}
 }
+
+func TestBundledHelperPathResolvesOnlyLinksIntoAnAppBundle(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := filepath.Join(root, "AgentDeck.app", "Contents", "Helpers", "agentdeck")
+	cellar := filepath.Join(root, "Cellar", "agentdeck", "1.0.0", "bin", "agentdeck")
+	for _, file := range []string{helper, cellar} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	caskLink, formulaLink := filepath.Join(bin, "agentdeck"), filepath.Join(bin, "formula", "agentdeck")
+	if err := os.Mkdir(filepath.Dir(formulaLink), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(helper, caskLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cellar, formulaLink); err != nil {
+		t.Fatal(err)
+	}
+	// Each of these targets misses one part of <X>.app/Contents/Helpers/agentdeck.
+	for i, parts := range [][]string{
+		{"AgentDeck.app", "Contents", "MacOS", "agentdeck"},
+		{"AgentDeck.app", "Resources", "Helpers", "agentdeck"},
+		{"AgentDeck", "Contents", "Helpers", "agentdeck"},
+		{"AgentDeck.app", "Contents", "Helpers", "agentdeck-other"},
+	} {
+		target := filepath.Join(append([]string{root, fmt.Sprintf("other-%d", i)}, parts...)...)
+		link := filepath.Join(bin, fmt.Sprintf("other-%d", i))
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if got := bundledHelperPath(link); got != link {
+			t.Errorf("link to %s resolved to %s", strings.Join(parts, "/"), got)
+		}
+	}
+	// The same helper reached through a symlinked parent directory.
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(helper)))), alias); err != nil {
+		t.Fatal(err)
+	}
+	viaAlias := filepath.Join(alias, "AgentDeck.app", "Contents", "Helpers", "agentdeck")
+	if _, err := os.Stat(viaAlias); err != nil {
+		t.Fatal(err)
+	}
+	aliasLink, relativeLink, chainedLink := filepath.Join(bin, "via-alias"), filepath.Join(bin, "relative"), filepath.Join(bin, "chained")
+	relative, err := filepath.Rel(bin, helper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loopA, loopB, dangling := filepath.Join(bin, "loop-a"), filepath.Join(bin, "loop-b"), filepath.Join(bin, "dangling")
+	for link, target := range map[string]string{
+		aliasLink: viaAlias, relativeLink: relative, chainedLink: caskLink, loopA: loopB, loopB: loopA,
+		dangling: filepath.Join(root, "Gone.app", "Contents", "Helpers", "agentdeck"),
+	} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ name, in, want string }{
+		{"cask link", caskLink, helper},
+		{"helper itself", helper, helper},
+		{"helper under a symlinked parent stays as invoked", viaAlias, viaAlias},
+		{"link to a helper under a symlinked parent keeps the link's spelling", aliasLink, viaAlias},
+		{"relative link", relativeLink, helper},
+		{"chained link", chainedLink, helper},
+		{"looping link", loopA, loopA},
+		{"dangling link shaped like a bundle helper", dangling, dangling},
+		{"formula link stays as invoked", formulaLink, formulaLink},
+		{"missing", filepath.Join(root, "gone", "agentdeck"), filepath.Join(root, "gone", "agentdeck")},
+	} {
+		if got := bundledHelperPath(tc.in); got != tc.want {
+			t.Errorf("%s: %s -> %s, want %s", tc.name, tc.in, got, tc.want)
+		}
+	}
+	previous := quotaExecutable
+	quotaExecutable = func() (string, error) { return caskLink, nil }
+	t.Cleanup(func() { quotaExecutable = previous })
+	if got := quotaAgentDeckCommand(&commandOptions{}); got != shellQuote(helper) {
+		t.Fatalf("registered command = %s, want %s", got, shellQuote(helper))
+	}
+}

@@ -115,7 +115,7 @@ func TestAntigravityObservationCommandsUseIndexedSources(t *testing.T) {
 	}
 	pricing := show.Invocations[0].Pricing
 	if pricing == nil || pricing.ObservedModel != "gemini-4-carbon-high" || pricing.PricedModel != "gemini-4-carbon" ||
-		pricing.Subscription == nil || pricing.Subscription.Channel != "unknown" {
+		pricing.Subscription == nil || pricing.Subscription.Channel != "personal_subscription" || pricing.Attribution != "exact" {
 		t.Fatalf("native pricing = %+v", pricing)
 	}
 

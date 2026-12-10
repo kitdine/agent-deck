@@ -24,7 +24,7 @@ import (
 const (
 	derivedSnapshotCacheFilename         = "desktop-derived-cache.json"
 	derivedSnapshotCacheVersion          = 1
-	derivedSnapshotCacheAlgorithmVersion = 2
+	derivedSnapshotCacheAlgorithmVersion = 3
 	derivedSnapshotCacheMaxBytes         = 8 << 20
 	derivedSnapshotCacheLockWait         = time.Second
 )

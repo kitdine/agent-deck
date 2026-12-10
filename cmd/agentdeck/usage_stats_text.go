@@ -294,7 +294,7 @@ func (r statsTextRenderer) rankingLines(width int) []string {
 	barWidth := min(36, max(6, width-nameWidth-shareWidth-5))
 	for index := 0; index < limit; index++ {
 		model := shownModels[index]
-		name := statsFit(model.Name, nameWidth)
+		name := statsFit(shownModelName(model.Name), nameWidth)
 		identityColor := usageClientColor(model.Client)
 		line := statsPad(r.style(name, identityColor), nameWidth)
 		if shareLabels[index] != "unavailable" {
@@ -458,7 +458,7 @@ func (r statsTextRenderer) cachePresentationLines(width int) []string {
 		for index, model := range shownCacheModels {
 			rate, _ := strconv.ParseFloat(*model.CacheHitRate, 64)
 			barWidth := min(12, max(8, width/8))
-			label := fmt.Sprintf("MODEL %s/%s %s %s%%", statsTitle(model.Client), model.Name, r.barTrack(scaledBar(rate, 100, barWidth), barWidth, usageColorSuccess), *model.CacheHitRate)
+			label := fmt.Sprintf("MODEL %s/%s %s %s%%", statsTitle(model.Client), shownModelName(model.Name), r.barTrack(scaledBar(rate, 100, barWidth), barWidth, usageColorSuccess), *model.CacheHitRate)
 			modelLabels[index] = statsWrap(label, width)
 			modelDetails[index] = []usageAlignedColumn{
 				{label: r.style("READ", "2"), value: r.style(compactNumber(float64(model.CachedReadTokens)), usageColorSuccess), width: 6},
@@ -545,7 +545,7 @@ func (r statsTextRenderer) modelActivityLines(model usage.StatsDimension) []stri
 	if model.Activity != nil {
 		activity = *model.Activity
 	}
-	lines := []string{r.sectionTitle("MODEL ACTIVITY · "+model.Name, r.width, "1;33")}
+	lines := []string{r.sectionTitle("MODEL ACTIVITY · "+shownModelName(model.Name), r.width, "1;33")}
 	summary := fmt.Sprintf("%s sessions · %s active days · %s tools · %s completed · %s failed", groupedInt(activity.ActiveSessions), groupedInt(activity.ActiveDays), groupedInt(activity.ToolCalls), groupedInt(activity.CompletedCalls), groupedInt(activity.FailedCalls))
 	lines = append(lines, statsWrap(summary, r.width)...)
 	if activity.FirstAt != "" {

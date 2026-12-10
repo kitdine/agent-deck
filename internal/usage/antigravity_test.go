@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
 	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -602,5 +605,371 @@ func TestAntigravityUsageReadsATornMainLogAfterFallback(t *testing.T) {
 	err = db.DB.QueryRow("SELECT group_concat(turn_index) FROM (SELECT turn_index FROM usage_events WHERE client='antigravity' AND session_id='hand' ORDER BY turn_index)").Scan(&turns)
 	if err != nil || turns != "2,4" {
 		t.Fatalf("turns = %q, want 2,4: %v", turns, err)
+	}
+}
+
+func TestAntigravityMergeGenerationModelIdentity(t *testing.T) {
+	for _, tt := range []struct {
+		name, stored, incoming, want string
+		conflict                     bool
+	}{
+		{"unknown enum names on replay", "MODEL_UNKNOWN", "gemini-known", "gemini-known", false},
+		{"known enum agrees", "MODEL_PLACEHOLDER_M26", "claude-opus-4-6-thinking", "claude-opus-4-6-thinking", false},
+		{"known enum conflicts", "MODEL_PLACEHOLDER_M26", "gemini-other", "gemini-other", true},
+		{"two names conflict", "claude-original", "gemini-other", "gemini-other", true},
+		{"incoming unknown enum keeps stored name", "claude-original", "MODEL_UNKNOWN", "claude-original", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			event := Event{Model: tt.incoming, EventAt: fixture.At}
+			err := mergeAntigravityRequest(&event, fixture.At, tt.stored, sql.NullString{})
+			if (err == errAntigravityEventConflict) != tt.conflict || err != nil && err != errAntigravityEventConflict || event.Model != tt.want {
+				t.Fatalf("merged model = %q with %v, want %q conflict=%t", event.Model, err, tt.want, tt.conflict)
+			}
+		})
+	}
+}
+
+func TestAntigravityUsageGenerationReplay(t *testing.T) {
+	for _, mode := range []string{"database added after first scan", "transient snapshot retried"} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			const id = "generation-replay"
+			const model = "claude-opus-4-6-thinking"
+			root := fixture.Roots(t, home)[0]
+			fixture.Row(t, fixture.Summary(t, root, false), id, "", "")
+			log := fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":%q,"tool_calls":[{"name":"read_file","id":"unnamed-tool"}]}`+"\n"+
+				`{"type":"PLANNER_RESPONSE","step_index":2,"created_at":%q,"model":"MODEL_UNKNOWN","tool_calls":[{"name":"read_file","id":"enum-tool"}]}`+"\n", fixture.At, fixture.At)
+			path := fixture.Log(t, root, id, platform.AntigravityPrimaryLog, log)
+			create := func() string {
+				return fixture.Conversation(t, root, id,
+					fixture.Generation(1, model, 11, 7, 3), fixture.Generation(2, model, 22, 8, 4))
+			}
+			var journal string
+			if mode == "transient snapshot retried" {
+				journal = create() + "-journal"
+				if err := os.WriteFile(journal, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db, err := store.Open(t.Context(), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			service := New(db, home)
+			scan := func() {
+				t.Helper()
+				if _, err := service.Scan(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(names string, input, cache, output int) {
+				t.Helper()
+				var n, gotInput, gotCache, gotOutput int
+				var models, tools string
+				err := db.DB.QueryRow(`SELECT count(*),group_concat(model,'|'),sum(input_tokens),sum(cache_read_tokens),sum(output_tokens)
+					FROM (SELECT * FROM usage_events WHERE session_id=? ORDER BY event_id)`, id).Scan(&n, &models, &gotInput, &gotCache, &gotOutput)
+				if err != nil || n != 2 || models != names || gotInput != input || gotCache != cache || gotOutput != output {
+					t.Fatalf("events = (%d, %q, %d, %d, %d) err=%v, want (2, %q, %d, %d, %d)",
+						n, models, gotInput, gotCache, gotOutput, err, names, input, cache, output)
+				}
+				err = db.DB.QueryRow(`SELECT count(*),group_concat(model,'|')
+					FROM (SELECT model FROM usage_tool_calls WHERE session_id=? ORDER BY turn_index)`, id).Scan(&n, &tools)
+				if err != nil || n != 2 || tools != names {
+					t.Fatalf("tools = (%d, %q) err=%v, want (2, %q)", n, tools, err, names)
+				}
+			}
+			scan()
+			check("|MODEL_UNKNOWN", 0, 0, 0)
+			prior, err := loadUsageCheckpoint(t.Context(), db.DB, path)
+			if err != nil || !prior.found {
+				t.Fatalf("checkpoint missing: %v", err)
+			}
+			key, _, _ := decodeAntigravityCursor(prior.turn)
+			if journal != "" {
+				if err := os.Remove(journal); err != nil {
+					t.Fatal(err)
+				}
+				// The transcript bytes and mtime are identical to the first scan.
+				scan()
+			} else {
+				if key == "" {
+					t.Fatal("missing database should persist a reusable checkpoint")
+				}
+				create()
+				scan()
+				check("|MODEL_UNKNOWN", 0, 0, 0)
+				// An ordinary transcript rewrite replays stored events and tools.
+				fixture.Log(t, root, id, platform.AntigravityPrimaryLog, "\n"+log)
+				scan()
+			}
+			check(model+"|"+model, 33, 15, 7)
+			current, err := loadUsageCheckpoint(t.Context(), db.DB, path)
+			if key, _, _ := decodeAntigravityCursor(current.turn); err != nil || key == "" {
+				t.Fatalf("completed replay left an unusable checkpoint: %v", err)
+			}
+		})
+	}
+}
+
+func TestAntigravityRound10ReplayPreservesPricingEvidence(t *testing.T) {
+	const id = "pricing-replay"
+	service, root := antigravityRound10Usage(t, id)
+	line := fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":%q}`+"\n", fixture.At)
+	fixture.Log(t, root, id, platform.AntigravityPrimaryLog, line)
+	scanAntigravityRound10Usage(t, service)
+	eventKey := ingest.AntigravityEventKey(id, "1")
+	if _, err := service.Store.DB.Exec(`UPDATE usage_request_facts SET facts_json =
+		json_set(facts_json, '$.pricing_evidence', json('{"channel":"api_key","requested_tier":"standard"}'))
+		WHERE event_key=?`, eventKey); err != nil {
+		t.Fatal(err)
+	}
+	const model = "claude-opus-4-6-thinking"
+	fixture.Conversation(t, root, id, fixture.Generation(1, model, 11, 7, 3))
+	fixture.Log(t, root, id, platform.AntigravityPrimaryLog, "\n"+line)
+	scanAntigravityRound10Usage(t, service)
+	var encoded, gotModel string
+	var gotInput int
+	err := service.Store.DB.QueryRow(`SELECT e.model, e.input_tokens, p.facts_json
+		FROM usage_events e JOIN usage_request_facts p USING(event_key) WHERE e.event_key=?`, eventKey).
+		Scan(&gotModel, &gotInput, &encoded)
+	if err != nil || gotModel != model || gotInput != 11 {
+		t.Fatalf("completion stored (%q, %d), err=%v", gotModel, gotInput, err)
+	}
+	var facts RequestFacts
+	if err := json.Unmarshal([]byte(encoded), &facts); err != nil {
+		t.Fatal(err)
+	}
+	event := storedEvent{Event: Event{EventAt: fixture.At, Facts: &facts}}
+	if antigravityPricingEvidence(event).Channel != "api_key" || facts.Pricing.RequestedTier != "standard" {
+		t.Fatalf("replay changed invocation pricing selectors: %+v", facts.Pricing)
+	}
+}
+
+func TestAntigravityRound10ReplicaCorrectionReplaysUsage(t *testing.T) {
+	const id = "replica-replays-usage"
+	service, root := antigravityRound10Usage(t, id)
+	app := fixture.Roots(t, service.Home)[1]
+	fixture.Row(t, fixture.Summary(t, app, false), id, "", "")
+	line := fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":%q,"input_tokens":11,"cache_read_tokens":7,"output_tokens":3}`+"\n", fixture.At)
+	fixture.Log(t, root, id, platform.AntigravityPrimaryLog, line)
+	fixture.Log(t, app, id, platform.AntigravityPrimaryLog, fixture.Planner(1, 11, ""))
+	const model = "claude-opus-4-6-thinking"
+	fixture.Conversation(t, root, id, fixture.Generation(1, model, 11, 7, 3))
+	if _, err := service.Scan(t.Context()); !ingest.NeedsRetry(err) {
+		t.Fatalf("replica conflict was not reported: %v", err)
+	}
+	requireAntigravityRound10UsageModel(t, service, id, "")
+	fixture.Log(t, app, id, platform.AntigravityPrimaryLog, line)
+	scanAntigravityRound10Usage(t, service)
+	requireAntigravityRound10UsageModel(t, service, id, model)
+}
+
+func TestAntigravityRound10PersistentSnapshotUsage(t *testing.T) {
+	const id = "snapshot-replays-usage"
+	service, root := antigravityRound10Usage(t, id)
+	line := fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":1,"created_at":%q}`+"\n", fixture.At)
+	path := fixture.Log(t, root, id, platform.AntigravityPrimaryLog, line)
+	const model = "claude-opus-4-6-thinking"
+	journal := fixture.Conversation(t, root, id, fixture.Generation(1, model, 11, 7, 3)) + "-journal"
+	if err := os.WriteFile(journal, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	scanAntigravityRound10Usage(t, service)
+	requireAntigravityRound10UsageModel(t, service, id, "")
+	checkMutation := func(want bool) {
+		t.Helper()
+		inventory, err := service.Inventory(t.Context())
+		if err != nil || slices.Contains(inventory.Mutated, path) != want {
+			t.Fatalf("mutated paths = %v (want path present=%t), err=%v", inventory.Mutated, want, err)
+		}
+	}
+	checkMutation(false)
+	scanAntigravityRound10Usage(t, service)
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	checkMutation(true)
+	scanAntigravityRound10Usage(t, service)
+	requireAntigravityRound10UsageModel(t, service, id, model)
+	checkMutation(false)
+}
+
+func TestAntigravityRound10SparseReplayNamesStoredTools(t *testing.T) {
+	const id = "sparse-tool-replay"
+	service, root := antigravityRound10Usage(t, id)
+	line := func(step int, fields string) string {
+		return fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":%d,"created_at":%q%s}`+"\n", step, fixture.At, fields)
+	}
+	tool := `,"tool_calls":[{"name":"read_file","id":"same-tool","status":"completed"}]`
+	log := fixture.Log(t, root, id, platform.AntigravityPrimaryLog, line(1, tool)+line(2, tool))
+	scanAntigravityRound10Usage(t, service)
+	fixture.Append(t, log, line(1, `,"model":"gemini-explicit"`))
+	scanAntigravityRound10Usage(t, service)
+	requireAntigravityRound10UsageModel(t, service, id, "gemini-explicit")
+	rows, err := service.Store.DB.Query(`SELECT turn_index, model, status
+		FROM usage_tool_calls WHERE client='antigravity' AND session_id=? ORDER BY turn_index`, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for step, want := range []string{"gemini-explicit", ""} {
+		var turn int
+		var model, status string
+		if !rows.Next() {
+			t.Fatalf("missing stored tool for step %d: %v", step+1, rows.Err())
+		}
+		if err := rows.Scan(&turn, &model, &status); err != nil || turn != step+2 || model != want || status != "completed" {
+			t.Fatalf("tool = (%d, %q, %q), want (%d, %q, completed): %v", turn, model, status, step+2, want, err)
+		}
+	}
+	if rows.Next() || rows.Err() != nil {
+		t.Fatalf("unexpected additional tool rows: %v", rows.Err())
+	}
+}
+
+func TestAntigravityRound11UsedRecoverySiblingReplaysBothDomains(t *testing.T) {
+	const id, unusedID = "used-recovery", "unused-recovery"
+	const model = "claude-opus-4-6-thinking"
+	service, root := antigravityRound10Usage(t, id, unusedID)
+	unnamed := round11AntigravityPlanner(1, "")
+	checkpoint := `{"type":"CHECKPOINT","step_index":3}` + "\n"
+	prompt := `{"type":"USER_INPUT","step_index":2,"text":"Recovered prompt"}` + "\n"
+	primary := fixture.Log(t, root, id, platform.AntigravityPrimaryLog, unnamed+"torn}\n"+checkpoint)
+	unused := fixture.Log(t, root, unusedID, platform.AntigravityPrimaryLog, unnamed)
+	fixture.Log(t, root, id, platform.AntigravityFullLog, prompt+round11AntigravityPlanner(1, `,"model":"gemini-other"`))
+	fixture.Log(t, root, unusedID, platform.AntigravityFullLog, prompt)
+	fixture.Conversation(t, root, id, fixture.Generation(1, model, 11, 7, 3))
+	index := openRound11AntigravitySessions(t)
+	scan := func(wantProcessed int, wantModel string) {
+		t.Helper()
+		scanAntigravityRound10Usage(t, service)
+		result, err := session.Scan(t.Context(), index, service.Home)
+		if err != nil || result.Sources != wantProcessed {
+			t.Fatalf("session processed %d sources, want %d: %v", result.Sources, wantProcessed, err)
+		}
+		requireAntigravityRound10UsageModel(t, service, id, wantModel)
+		requireRound11AntigravitySessionModel(t, index, id, wantModel)
+	}
+	scan(2, "")
+
+	// An append which consumes no recovery record must keep the earlier key.
+	fixture.Append(t, primary, `{"type":"CHECKPOINT","step_index":4}`+"\n")
+	scan(1, "")
+	fixture.Log(t, root, id, platform.AntigravityFullLog, prompt)
+	fixture.Log(t, root, unusedID, platform.AntigravityFullLog, prompt+"\n")
+	inventory, err := service.Inventory(t.Context())
+	if err != nil || !slices.Contains(inventory.Mutated, primary) || slices.Contains(inventory.Mutated, unused) {
+		t.Fatalf("usage mutations = %v, want only the source with a used sibling: %v", inventory.Mutated, err)
+	}
+	scan(1, model)
+	inventory, err = service.Inventory(t.Context())
+	if err != nil || slices.Contains(inventory.Mutated, primary) || slices.Contains(inventory.Mutated, unused) {
+		t.Fatalf("usage mutations = %v after replay, want neither source: %v", inventory.Mutated, err)
+	}
+	scan(0, model)
+}
+
+func TestAntigravityRound11MissingDatabasePreservesReplayedSessionModel(t *testing.T) {
+	const id, model = "missing-db-replay", "claude-opus-4-6-thinking"
+	service, root := antigravityRound10Usage(t, id)
+	line := round11AntigravityPlanner(1, `,"model":"gemini-earlier"`) + round11AntigravityPlanner(2, "")
+	fixture.Log(t, root, id, platform.AntigravityPrimaryLog, line)
+	database := fixture.Conversation(t, root, id, fixture.Generation(2, model, 11, 7, 3))
+	index := openRound11AntigravitySessions(t)
+	scan := func() {
+		t.Helper()
+		scanAntigravityRound10Usage(t, service)
+		result, err := session.Scan(t.Context(), index, service.Home)
+		if err != nil || result.Sources != 1 {
+			t.Fatalf("session processed %d sources, want one: %v", result.Sources, err)
+		}
+		var got string
+		key := ingest.AntigravityEventKey(id, "2")
+		if err := service.Store.DB.QueryRow("SELECT model FROM usage_events WHERE event_key=?", key).Scan(&got); err != nil || got != model {
+			t.Fatalf("usage model = %q, want %q: %v", got, model, err)
+		}
+		requireRound11AntigravitySessionModel(t, index, id, got)
+	}
+	scan()
+	if err := os.Remove(database); err != nil {
+		t.Fatal(err)
+	}
+	app := fixture.Roots(t, service.Home)[1]
+	fixture.Row(t, fixture.Summary(t, app, false), id, "", "")
+	fixture.Log(t, app, id, platform.AntigravityPrimaryLog, line)
+	scan()
+}
+
+func TestAntigravityRound11SameScanNamesSparseTool(t *testing.T) {
+	const id, model = "same-scan-tool", "gemini-explicit"
+	service, root := antigravityRound10Usage(t, id)
+	tool := `,"tool_calls":[{"name":"read_file","id":"same-tool","status":"completed"}]`
+	fixture.Log(t, root, id, platform.AntigravityPrimaryLog,
+		round11AntigravityPlanner(1, tool)+round11AntigravityPlanner(2, tool)+round11AntigravityPlanner(1, `,"model":"`+model+`"`))
+	scanAntigravityRound10Usage(t, service)
+	requireAntigravityRound10UsageModel(t, service, id, model)
+	for step, want := range []string{model, ""} {
+		var got, status string
+		err := service.Store.DB.QueryRow(`SELECT model, status FROM usage_tool_calls
+WHERE client='antigravity' AND session_id=? AND turn_index=?`, id, step+2).Scan(&got, &status)
+		if err != nil || got != want || status != "completed" {
+			t.Errorf("step %d tool = (%q, %q), want (%q, completed): %v", step+1, got, status, want, err)
+		}
+	}
+}
+
+func round11AntigravityPlanner(step int, fields string) string {
+	return fmt.Sprintf(`{"type":"PLANNER_RESPONSE","step_index":%d,"created_at":%q,"input_tokens":11,"cache_read_tokens":7,"output_tokens":3%s}`+"\n", step, fixture.At, fields)
+}
+
+func openRound11AntigravitySessions(t *testing.T) *sql.DB {
+	t.Helper()
+	index, err := store.OpenSessions(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = index.Close() })
+	return index.DB
+}
+
+func requireRound11AntigravitySessionModel(t *testing.T, index *sql.DB, id, want string) {
+	t.Helper()
+	var model string
+	err := index.QueryRow("SELECT model FROM session_metadata WHERE session_id=?", id).Scan(&model)
+	if err != nil || model != want {
+		t.Fatalf("session model = %q, want %q: %v", model, want, err)
+	}
+}
+
+func antigravityRound10Usage(t *testing.T, ids ...string) (*Service, string) {
+	t.Helper()
+	home := t.TempDir()
+	root := fixture.Roots(t, home)[0]
+	summary := fixture.Summary(t, root, false)
+	for _, id := range ids {
+		fixture.Row(t, summary, id, "", "")
+	}
+	db, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return New(db, home), root
+}
+
+func scanAntigravityRound10Usage(t *testing.T, service *Service) {
+	t.Helper()
+	if _, err := service.Scan(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireAntigravityRound10UsageModel(t *testing.T, service *Service, id, want string) {
+	t.Helper()
+	var model string
+	key := ingest.AntigravityEventKey(id, "1")
+	if err := service.Store.DB.QueryRow("SELECT model FROM usage_events WHERE event_key=?", key).Scan(&model); err != nil || model != want {
+		t.Fatalf("request model = %q, want %q: %v", model, want, err)
 	}
 }

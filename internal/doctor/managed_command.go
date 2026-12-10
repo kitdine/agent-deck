@@ -1,11 +1,13 @@
 package doctor
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/usagehook"
 )
 
@@ -126,4 +128,56 @@ func sortClients(values []string) {
 	if len(values) == 2 && values[0] == "codex" {
 		values[0], values[1] = values[1], values[0]
 	}
+}
+
+// antigravityCaptureCheck reports a StatusLine capture that the person turned
+// on but that cannot record anything: Antigravity's settings no longer hold
+// the registration AgentDeck wrote, so each capture is dropped without a trace.
+// It reports nothing when capture is off or the switches cannot be read.
+func antigravityCaptureCheck(ctx context.Context, settings quota.SettingReader, home, stateRoot string) (Check, bool) {
+	current, err := quota.LoadSettings(ctx, settings)
+	if err != nil || !current.ProbeEnabled || !current.ClientEnabled(quota.ClientAntigravity) || !current.AntigravityStatusLineConsent {
+		return Check{}, false
+	}
+	check := Check{Name: "antigravity_capture", Status: "ok"}
+	if !usagehook.New(usagehook.Environment{Home: home, StateDir: stateRoot}).AntigravityCaptureRegistered() {
+		check.Status, check.Code, check.Recovery = "warning", "antigravity_capture_inactive", antigravityStatusLineRecovery
+	}
+	return check, true
+}
+
+// A refresh the person asks for sets an unusable guard up again.
+const quotaDeliveryRecovery = "agentdeck desktop quota-refresh --manual --format json"
+
+// quotaDeliveryChecks reports the quota delivery guard of each client whose
+// quota is being read, once it has been set up. One that can no longer be used
+// refuses every commit of that client's quota readings, so the stored readings
+// stop changing with no other sign. A client that is not read has no check:
+// its guard does nothing, and a manual refresh would not reach it.
+func quotaDeliveryChecks(ctx context.Context, settings quota.SettingReader, stateRoot string) []Check {
+	current, err := quota.LoadSettings(ctx, settings)
+	if err != nil || !current.ProbeEnabled {
+		return nil
+	}
+	var checks []Check
+	for _, check := range []struct {
+		client quota.Client
+		check  Check
+	}{
+		{quota.ClientClaude, Check{Name: "claude_quota_delivery", Status: "ok"}},
+		{quota.ClientAntigravity, Check{Name: "antigravity_quota_delivery", Status: "ok"}},
+	} {
+		if !current.ClientEnabled(check.client) {
+			continue
+		}
+		present, usable := quota.DeliveryGuardUsable(stateRoot, check.client)
+		if !present {
+			continue
+		}
+		if !usable {
+			check.check.Status, check.check.Code, check.check.Recovery = "warning", "quota_delivery_unavailable", quotaDeliveryRecovery
+		}
+		checks = append(checks, check.check)
+	}
+	return checks
 }

@@ -37,6 +37,7 @@ func (s PlanSources) localClaudeFields() [2]namedPlanField {
 func ProjectPlan(source PlanSource, sources PlanSources) PlanDisplay {
 	result := PlanDisplay{Source: source, State: PlanMissing, Reason: PlanNotReported, Raw: []PlanRaw{}}
 	fields := []namedPlanField{{"planType", sources.planType}}
+	safe := safePlanToken
 	switch source {
 	case PlanSourceClaudeAuthStatus:
 		fields = []namedPlanField{{"planTier", sources.planTier}, {"subscriptionType", sources.subscriptionType}}
@@ -45,9 +46,10 @@ func ProjectPlan(source PlanSource, sources PlanSources) PlanDisplay {
 		fields = local[:]
 	case PlanSourceAntigravityStatusLine, PlanSourceAntigravityQuota:
 		fields = []namedPlanField{{"plan_tier", sources.planTier}}
+		safe = safePlanName
 	}
 	for _, field := range fields {
-		if field.rejected || (field.value != "" && !safePlanToken(field.value)) {
+		if field.rejected || (field.value != "" && !safe(field.value)) {
 			result.Reason = PlanUnsafeValue
 			result.Raw = []PlanRaw{}
 			return result
