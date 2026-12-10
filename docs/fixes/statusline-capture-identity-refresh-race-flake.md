@@ -36,7 +36,7 @@ claude_local_commit_test.go:413: outcome=0 expected=1: context deadline exceeded
 - 仅修改 `internal/quota/claude_local_commit_test.go` 中的 `TestStatusLineCaptureContendsWithClaudeIdentityRefresh`：
   - 将用例主体包裹在 `synctest.Test` 虚拟时钟气泡内，使 `RecordStatusLineCapture` 的 200ms 写入预算与 `ApplyClaudeIdentity` 的 1s 刷新预算按虚拟时钟推进，不受 `-race` 插桩与宿主机 CPU/IO 抖动干扰。
   - 参照提交 `a472815e`，因 `store.Open` 会调用 `primeServingReadPool` 在气泡内预热全局 `processReadPools`，在进入气泡前及气泡退出前调用 `store.CloseReadPools()`，确保所有 `database/sql` 连接池及其后台 `connectionOpener` 协程在同一气泡边界内干净回收。
-- 保留全部原有断言与生产执行路径：首次采集在刷新事务持锁期间仍经由真实 200ms `quotaWrite` 截止超时并返回 `WriteUnresolved`；刷新提交后，旧身份的第二次 `RecordStatusLineCapture` 仍经由冷重建连接与生产门禁/基线比对返回 `WriteDropped`，且 `capture.Windows` 保持为空。
+- 首次采集与仍持锁的刷新事务争用，用例断言采集返回 `WriteUnresolved` 且错误非空。刷新返回 `WriteCommitted` 后，用例断言旧身份的第二次采集返回 `WriteDropped`，并核对 `capture.Windows` 为空。前述 200ms 截止时间耗尽和随后冷建连接是 Darwin 上的故障诊断；断言只检查这些可观察结果。
 - 不修改任何生产代码、`200ms` 生产默认值或其他测试文件。
 
 ## 验证
