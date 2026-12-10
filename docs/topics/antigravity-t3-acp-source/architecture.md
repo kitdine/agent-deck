@@ -132,7 +132,7 @@ updated: 2026-12-09
 
 **逻辑路径。** 每个会话的逻辑来源路径仍是 CLI 根下的 `brain/<id>/.system_generated/logs/transcript.jsonl`，即使数据只在 ACP 根。App 和 IDE 根的会话现在就是这样。两个库里的来源键、检查点和清理记录都按逻辑路径建立，保持它不变就不需要迁移，实例目录名也不会进入这些记录。
 
-**贡献家族。** 一个会话的贡献家族是：摘要里列出它的根所属的家族，加上在其下找到它的日志的根所属的家族。原生家族与现在相同：只要会话在任何一个原生根被列出或有日志，原生家族就是它的贡献家族。
+**贡献家族。** 一个会话的贡献家族是摘要里列出它的根所属的家族。原生家族与现在相同：只要会话在任何一个原生根被列出，原生家族就是它的贡献家族。
 
 **摘要观测的复核范围。** 现有代码把所有可读根的摘要库三个文件的观测合成一张表，每个会话在读取时都复核整张表。改为每个会话只复核其贡献家族的摘要观测：原生家族贡献时是三个原生根的全部摘要文件，与现在相同；ACP 家族贡献时是那个根的摘要文件。T3 运行时 ACP 摘要库的 WAL 持续变化，这样只有以该根为贡献家族的会话会在扫描途中因 `ErrSourceChanged` 被标为部分覆盖，原生会话和其他实例的会话不受影响。
 
@@ -308,12 +308,16 @@ updated: 2026-12-09
 7. 「Foreground Watch」一段：「the three Antigravity roots」改为全部已准入的根，并写明稳定的根级问题不使 `watch` 反复重扫。
 8. 扩展一段：保持「ACP paths are excluded」，补一句说明这条排除只针对扩展清点。
 9. 额度可执行文件查找和备份两段：不改。
-10. 版本历史新增一行，版本号取收尾时的下一个号。
+10. `usage rebuild` 一段之后新增一段，按现行代码定义 `usage scan` 与 `usage rebuild` 的计数 `replaced`、`removed`、`unsupported` 和 `native_conflicts`，并写明这四项不在 text 输出里：`replaced` 是被更新的已存在 event 加上从头重读的已有检查点的 Codex、Claude 来源；`removed` 恒为 0；`unsupported` 不是各分类的总和，对 Codex、Claude 与 `unsupported_usage` 同步增加，对 Antigravity 统计缺少有效 `created_at` 或 `step_index` 的 `PLANNER_RESPONSE`；`native_conflicts` 的两类计法，冲突时先入库的调用保留、后到的步骤被拒，以及有冲突的来源不写用量检查点、作为 `source_unreadable` 报告、每轮重读待重试。只描述已有行为，不改代码。
+11. 版本历史新增一行，版本号取收尾时的下一个号；第 10 条并入同一行。
 
-[使用手册](../../specs/cli-manual.md) 按同一口径修改两处：
+[使用手册](../../specs/cli-manual.md) 按同一口径修改五处：
 
 1. Antigravity 来源一段末尾「独立 Gemini CLI 的顶层设置与凭据、T3 ACP 根都不是来源」：改为 ACP 根白名单内的文件是来源，白名单外的内容和独立 Gemini CLI 的顶层设置与凭据仍不是来源。
 2. 菜单栏刷新一节「Antigravity 的 FSEvents 只监听三个原生根的摘要库与侧车、两个获准日志名，以及 CLI 根的 `settings.json`、`cache/onboarding.json`」：补上 ACP 根的同类文件，并写明 ACP 事件只请求来源变化，不触发直接的本地额度重检。
+3. Watch 扫描规则一节「Watch 以与扫描相同的原生发现和准入覆盖 Antigravity 三个根，从不启动额度命令」：改为覆盖全部已准入的 Antigravity 根（三个原生根与已枚举的 T3 ACP 实例根），并写明对稳定的根级问题做有界重试。
+4. `usage scan` 目标计数表：补 `replaced`、`unsupported`、`removed`、`native_conflicts` 四行，语义与上面契约清单第 10 条相同；表后加一句，写明这四项只出现在 JSON、text 输出不显示。
+5. JSON 兼容一节「旧 `unsupported` 可在一个过渡期作为总和保留，但不再用于 text 输出」：按现行代码改为 JSON 仍保留 `unsupported`、它不是各分类的总和、语义见计数表、text 输出不显示它。用户 2026-12-09 决定按现行代码改条文，不改代码。
 
 `README.md` 和 `README_zh.md` 当前没有描述 Antigravity 来源范围的条目，不需要修改。Antigravity 本地支持主题的文档不回改。
 

@@ -26,7 +26,7 @@ updated: 2026-12-09
 | 1. `acp-root-admission` | [x] | [x] |
 | 2. `acp-source-discovery` | [x] | [x] |
 | 3. `acp-watch-refresh` | [x] | [x] |
-| 4. `acp-acceptance` | [ ] | [ ] |
+| 4. `acp-acceptance` | [x] | [x] |
 
 任务 1 先行，它交付的枚举结果是任务 2 和任务 3 共用的契约。任务 2 和任务 3 都只依赖任务 1，彼此文件不重叠，可以并行。任务 4 在前三项通过评审后进行。
 
@@ -151,7 +151,7 @@ agentdeck_slice_swift test --filter 'DesktopRefreshSchedulerTests|DesktopRefresh
 
 端到端核对、真实副本对账、契约收口和发布说明条目。负责需求验收表的真实副本对账一栏、需求第 17 项、需求 2 中 `watch` 不反复重扫的端到端核对，以及架构第 12 节。
 
-- 范围内：`cmd/agentdeck/e2e_test.go` 的隔离流程增加 ACP 夹具，核对 `usage`、`session`、`doctor`、`backup`、`watch` 的输出；`cmd/agentdeck` 下新增 `TestAntigravityACP` 开头的用例；`docs/specs/cli-design.md` 按架构第 12 节的清单修改并新增版本行；`docs/specs/cli-manual.md` 按架构第 12 节的两处修改；本文件的 [发布说明条目](#发布说明条目) 专节。
+- 范围内：`cmd/agentdeck/e2e_test.go` 的隔离流程增加 ACP 夹具，核对 `usage`、`session`、`doctor`、`backup`、`watch` 的输出；`cmd/agentdeck` 下新增 `TestAntigravityACP` 开头的用例；`docs/specs/cli-design.md` 按架构第 12 节的清单修改并新增版本行；`docs/specs/cli-manual.md` 按架构第 12 节的清单修改；本文件的 [发布说明条目](#发布说明条目) 专节。
 - 范围外：JSON 契约夹具的字段。本主题不新增字段，`cmd/agentdeck/testdata/phase7/gui-json-contract.json` 的形状不应变化；若发生变化，说明这是设计外的改动，停下来报告。`README.md` 和 `README_zh.md` 当前没有描述 Antigravity 来源范围的条目，不修改。
 - 用例：
   - 隔离流程里，带标记和虚构实例目录名的 ACP 夹具经 `scan`、`usage scan`、`session scan`、`doctor`、`backup` 各命令的文本、JSON 和 NDJSON 输出，以及标准错误，都搜不到任何标记和实例目录名；归档文件的字节里也搜不到。根不可读时，扫描类命令的警告给出分类 `transcript`、名字 `antigravity-acp` 和原因码，`doctor` 的 JSON 里对应检查只有检查名 `source`、资源 `transcript`、原因码和计数，`watch` 事件只带原因码。
@@ -182,9 +182,17 @@ bash scripts/check-whitespace.sh
 
 1. 建一个权限 `0700` 的全新临时目录，作为隔离 home。按原相对路径只复制白名单内的文件：各 ACP 根的 `conversation_summaries.db` 及侧车、`brain/<id>/.system_generated/logs/` 下的两种日志。不复制 `settings.json`、`cache/`、`log/`、`conversations/` 和实例目录里的其他内容。需要对照原生根时，同样只复制三个原生根的白名单文件。复制命令不带显示路径的选项，复制完成后只按文件名统计每类文件的个数并显示个数。
 2. 复制时来源目录可能正在被写入。先复制摘要库三个文件，再复制日志，随后在副本上以只读方式打开摘要库，只运行 `PRAGMA quick_check` 和 `SELECT count(*)`，只显示结果；打不开就重新复制。副本一经确认即冻结，后续所有数字都以它为准，不再与活动目录比较。
-3. 用工作树里构建出的候选程序运行 `usage scan` 和 `session scan`，格式为 JSON，环境变量 `HOME` 指向隔离 home，状态目录随之落在隔离 home 之内。运行前用候选程序的诊断输出确认状态目录解析到隔离 home 内，只提取这一个字段核对。不运行已安装的 `agentdeck`，不读写真实的 AgentDeck 状态目录，不执行 `agy`。
+3. 用工作树里构建出的候选程序运行 `usage scan` 和 `session scan`，格式为 JSON，环境变量 `HOME` 指向隔离 home，状态目录随之落在隔离 home 之内。运行前用候选程序的诊断输出确认状态目录解析到隔离 home 内，只提取这一个字段核对。这项核对必须先于任何扫描，包括第 5 步的第二次扫描；执行脚本在核对结果不是位于隔离 home 之内、或取不到这个字段时立即退出，不运行任何后续命令。不运行已安装的 `agentdeck`，不读写真实的 AgentDeck 状态目录，不执行 `agy`。
 4. 独立统计副本。统计程序写在仓库之外，与产品代码无关，以 `python3 -I` 运行。它逐行解析日志，只取记录类型、步骤号、模型名和三项 Token 字段；会话 ID 只在内存里用于按步骤去重，不输出。日志选择与契约一致：有主日志用主日志，没有才用备用日志。输出只有汇总：`PLANNER_RESPONSE` 的条数、三项 Token 的合计、按模型分组的条数与合计、不可解析的行数、同一步给出不同数值的次数。它捕获所有异常并只计数，不打印异常内容、行内容或路径。
-5. 逐项比较：调用数、普通输入、缓存读取、输出、各模型的调用数与 Token、有日志的会话数。产品一侧只用聚合查询取得这些数字：扫描结果 JSON 里的计数字段、按模型分组的用量统计，以及对隔离状态库的 `count`、`sum` 加 `GROUP BY` 查询。再记录首次扫描的耗时与峰值内存、第二次扫描读取的字节数（应为零）、未定价模型及其 Token 占比、`malformed` 和 `native_conflicts` 的计数。
+5. 逐项比较：调用数、普通输入、缓存读取、输出、各模型的调用数与 Token、有日志的会话数。产品一侧只用聚合查询取得这些数字：扫描结果 JSON 里的计数字段、按模型分组的用量统计，以及对隔离状态库的 `count`、`sum` 加 `GROUP BY` 查询。有日志的会话数两侧的口径如下，只有摘要的会话也进会话索引，所以不拿会话索引的总数与它比较：
+   - 产品一侧：会话库 `session_sources` 里 `identity` 以 `agy:` 开头、但不以 `agy:summary:` 开头的行数，即从日志读取的 Antigravity 会话。以 `agy:summary:` 开头的行是只有摘要的会话，另记一个数；两者之和是会话索引里的 Antigravity 会话数。
+   - 独立统计一侧：冻结副本里被某个摘要库列出、且在按 `app_data_dir` 解析出的数据根下有主日志或备用日志的会话，按会话 ID 去重计数。摘要列出而没有日志的会话、有日志而没有任何摘要列出的会话各另记一个数；后者不是来源，不进入比较。会话 ID 只在内存里使用。
+
+   再记录首次扫描的耗时与峰值内存、未定价模型及其 Token 占比、`malformed` 和 `native_conflicts` 的计数。随后对同一隔离 home 再运行一次第 3 步的两条扫描，按下列各项核对第二次扫描：
+   - 第二次 `usage scan` 结果的 `imported`、`updated`、`replaced`、`source_resets` 均为 0。
+   - 两次扫描之后各对用量库 `usage_source_files` 求一次行数、`size` 合计与 `cursor` 合计，三个数不变。
+   - 有冲突的来源按契约不写用量检查点，每轮从头重读。记录这类来源的个数：产品一侧取会话库从日志读取的 Antigravity 会话数，减去 `usage_source_files` 里 `identity` 以 `agy:` 开头、但不以 `agy:summary:` 开头的行数；独立统计一侧取存在同一步给出不同数值的会话数，并给出这些会话在副本里的日志字节合计。产品一侧的差值把所有没有用量检查点的日志来源都算进去，第二次扫描还有其他不可读来源时会偏大，而它们与冲突来源的原因码同为 `source_unreadable`，无法区分；这时以独立统计的冲突会话数为准，并在评审记录里注明差值偏大及其原因。独立统计只读每个会话选中的那一份日志，只看得到同一日志内对同一步给出不同数值的分歧；另有两类来源级冲突也计入 `native_conflicts`，独立统计看不到：一是选中日志与另一个列出该会话的根下的同名日志（跨根副本）对同一步的时间、模型或三项 Token 不一致，包括任一方自身对这一步给出过不同数值；二是选中日志超过 256 MiB 证据上限而存在跨根副本，此时一致性无法核对，直接计为冲突。（副本与补全所用 generation 记录不一致也是来源级冲突，但副本不含会话库，对账中不会出现。）所以副本里有跨根副本或超过 256 MiB 的日志时，两侧的冲突来源个数不要求相等，上一句「以独立统计为准」也不适用；独立统计另输出同一日志内有分歧的会话数、有跨根副本的会话数和超过 256 MiB 且有跨根副本的选中日志数，差额按各类的数量解释并写进评审记录。
+   - 读取字节数：性能跟踪的 `read_bytes` 目前不计 Antigravity 读取器的字节，对 Antigravity 来源恒为 0，接入计量之前不作为指标。接入之后，第二次扫描的读取字节按有冲突来源的日志字节核对；有跨根副本时，选中日志会为比对证据再读一遍，副本也会被读取，核对口径以读取器接入性能跟踪的修复写明的为准。
 6. 通过条件是产品结果与第 4 步对冻结副本的独立统计逐项相等。差额必须能由契约里的规则解释，解释只依据两侧的聚合计数，例如不可解析的行数、按步骤去重的条数、冲突步骤数，并写明每一类的数量；不为解释差额去查看任何行或会话。需求文档里 2026-12-08 的读数不是期望值，来源目录此后一直在增长，不拿它们作比较。
 7. 评审记录只写合计数字、模型名和上述计数，以及实际运行的命令。对账结束后删除隔离 home 并确认已删除。
 
@@ -206,7 +214,21 @@ bash scripts/check-whitespace.sh
 条目文本（任务 4 写入）：
 
 ```text
+## Features
+
+- Read Antigravity sessions started by T3 Code from `~/.t3/userdata/providers/antigravity/<instance>/antigravity-acp` alongside the three native Antigravity roots, bringing their usage, API-equivalent cost, work signals, session search, diagnostics, and watch/Desktop refresh into AgentDeck under the existing `official` / `personal_subscription` attribution and bounded file allowlist. (<PR/commit reference to be filled during release preparation>)
+
+## Upgrade and Compatibility
+
+- After upgrading, Antigravity historical usage and API-equivalent cost increase in a single step once the first scan completes.
+- This increase occurs because Antigravity sessions dispatched through T3 Code were not read by earlier versions and are now included as sources.
+- The added totals reflect past calls that already happened and were previously uncounted, not duplicate counting or new consumption after the upgrade.
+- Each newly imported call is placed on its own historical timestamp, so every reporting period covering those dates grows while Codex and Claude totals remain unchanged.
+- There is no dedicated in-app notice for this import; the menu bar and Widgets update directly once the first scan publishes.
+- If you downgrade to an earlier version that does not recognize T3 ACP roots, those sessions are removed from the session list and search index while their recorded historical usage stays preserved.
 ```
+
+发版准备注记（面向发版者，不直接并入面向用户的发布说明正文）：首个包含本功能的版本在拼装发布说明时，删去 v0.9.0 与 v0.9.0-rc.4 `## Known Limitations` 中的 “Antigravity sessions started by T3 Code are not read.” 一条，并补填 `## Features` 条目末尾的 PR/提交标识。
 
 ## 设计中已作的常规决定
 
