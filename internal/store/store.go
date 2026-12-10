@@ -1170,34 +1170,69 @@ func acquireNamedLockWithProcessCheck(ctx context.Context, stateRoot, name strin
 type reclaimFileLock func(*os.File) (bool, error)
 
 // lockCreatedHook, when set by a test, runs after a lock entry has been
-// created and before its identity is recorded.
+// published and before its identity is recorded.
 var lockCreatedHook func(path string)
 
-// createLockEntry exclusively creates the lock entry at path holding token.
-// The directory is opened once; the entry is created relative to it and both
-// identities recorded for ownership come from that one resolution, so a
-// directory moved or replaced meanwhile cannot mix two resolutions. An
-// existing entry fails with an error matching fs.ErrExist.
-func createLockEntry(path, token string) (*Lock, error) {
+// statLockFile and writeLockToken can be paused or failed by a test at the
+// staging file boundaries.
+var (
+	statLockFile   = (*os.File).Stat
+	writeLockToken = (*os.File).WriteString
+)
+
+// createLockEntry exclusively publishes a complete token at path. Preparation,
+// publication and ownership all use the same directory descriptor. Only an
+// existing entry at the final name fails with an error matching fs.ErrExist.
+func createLockEntry(path, token string) (lock *Lock, err error) {
 	dir, dirInfo, err := openLockDir(path)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if lock == nil {
+			_ = dir.Close()
+		}
+	}()
+
 	name := filepath.Base(path)
-	fd, err := openLockEntryAt(dir, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, uint32(platform.FileMode.Perm()))
-	if err != nil {
-		_ = dir.Close()
+	// Avoid staging a token on every contention retry. Linkat still arbitrates
+	// publication if a contender creates the final entry after this check.
+	if _, err := statLockEntryAt(dir, name); !errors.Is(err, fs.ErrNotExist) {
+		if err == nil {
+			err = fs.ErrExist
+		}
 		return nil, &fs.PathError{Op: "open", Path: path, Err: err}
 	}
-	file := os.NewFile(uintptr(fd), path)
-	_, writeErr := file.WriteString(token)
-	info, statErr := file.Stat()
-	if err := errors.Join(writeErr, statErr, file.Close()); err != nil {
-		if info != nil {
-			_ = unlinkLockEntry(dir, name, info)
-		}
-		_ = dir.Close()
+
+	suffix, err := newLockNonce()
+	if err != nil {
 		return nil, err
+	}
+	pendingName := ".agentdeck-lock-" + suffix + ".pending"
+	fd, err := openLockEntryAt(dir, pendingName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, uint32(platform.FileMode.Perm()))
+	if errors.Is(err, fs.ErrExist) {
+		return nil, fmt.Errorf("prepare lock %s: staging entry already exists", path)
+	}
+	if err != nil {
+		return nil, &fs.PathError{Op: "prepare lock", Path: path, Err: err}
+	}
+	file := os.NewFile(uintptr(fd), path)
+	info, err := statLockFile(file)
+	if err != nil {
+		return nil, errors.Join(err, file.Close(), unlinkLockNameAt(dir, pendingName))
+	}
+	// A cleanup error after publication cannot turn a held final lock into a
+	// failed acquisition. Cleanup only targets the staging name and its inode.
+	defer func() { _ = unlinkLockEntry(dir, pendingName, info) }()
+	_, writeErr := writeLockToken(file, token)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return nil, err
+	}
+	// Publish without fsyncing: guarding against process crash suffices here,
+	// whereas fsync adds ~25 ms per lock acquisition on macOS (power-loss empty
+	// locks fall back to manual confirmation).
+	if err := linkLockEntryAt(dir, pendingName, name); err != nil {
+		return nil, &fs.PathError{Op: "publish lock", Path: path, Err: err}
 	}
 	if lockCreatedHook != nil {
 		lockCreatedHook(path)
@@ -1515,6 +1550,36 @@ func (l *Lock) releaseOnce() error {
 	return unlinkLockEntry(l.dir, filepath.Base(l.path), info)
 }
 
+// linkLockEntryAt creates a hard link from oldName to newName in dir, retrying
+// an interrupted link.
+func linkLockEntryAt(dir *os.File, oldName, newName string) error {
+	return atLockDir(dir, func(fd int) error {
+		for {
+			err := unix.Linkat(fd, oldName, fd, newName, 0)
+			if !errors.Is(err, unix.EINTR) {
+				return err
+			}
+		}
+	})
+}
+
+// unlinkLockNameAt removes name from dir, retrying an interrupted unlink and
+// treating a missing entry as already removed.
+func unlinkLockNameAt(dir *os.File, name string) error {
+	err := atLockDir(dir, func(fd int) error {
+		for {
+			err := unix.Unlinkat(fd, name, 0)
+			if !errors.Is(err, unix.EINTR) {
+				return err
+			}
+		}
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // Recheck the name against the opened file before unlinking it. Both lookups
 // stay relative to the acquisition directory even if its old path is reused.
 func unlinkLockEntry(dir *os.File, name string, info os.FileInfo) error {
@@ -1523,7 +1588,7 @@ func unlinkLockEntry(dir *os.File, name string, info os.FileInfo) error {
 		if !sameLockFile(st, info) {
 			return ErrLockLost
 		}
-		err = atLockDir(dir, func(fd int) error { return unix.Unlinkat(fd, name, 0) })
+		return unlinkLockNameAt(dir, name)
 	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -1531,12 +1596,20 @@ func unlinkLockEntry(dir *os.File, name string, info os.FileInfo) error {
 	return err
 }
 
-func newLockToken() (string, error) {
+func newLockNonce() (string, error) {
 	bytes := make([]byte, 16)
 	if _, err := rand.Read(bytes); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("v1:%d:%s", os.Getpid(), hex.EncodeToString(bytes)), nil
+	return hex.EncodeToString(bytes), nil
+}
+
+func newLockToken() (string, error) {
+	nonce, err := newLockNonce()
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("v1:%d:%s", os.Getpid(), nonce), nil
 }
 
 // LockOwnedByCurrentProcess reports whether path names the lock entry this
