@@ -271,6 +271,11 @@ func discoverAntigravity(home string) []Source {
 				}
 				log := platform.AntigravityLogPath(root.Path, id, name)
 				observed, err := observeAntigravity(paths, log)
+				if nativeProbe && err != nil && !families[platform.AntigravityNativeFamily] {
+					// A failed probe cannot establish a native copy for a
+					// conversation listed only in ACP summaries.
+					continue
+				}
 				if failedProbe {
 					// A failed ACP summary may list this conversation. Only a
 					// readable copy matters; an unknown result changes nothing.
