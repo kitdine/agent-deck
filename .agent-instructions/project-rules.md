@@ -280,6 +280,31 @@ labeled as examples.
   identities, synthetic session logs, fake credentials, and isolated encrypted
   credential stores. Real credentials, real key files, and real session sources
   are not used by automated tests.
+- Real acceptance corpus / 真实验收数据集: Acceptance that needs real data uses
+  a sealed snapshot made by `scripts/real-corpus.sh freeze`, not a freshly
+  prepared copy per task. A snapshot lives under `~/.agentdeck-corpus/<id>/`,
+  outside Git, and never enters CI, a PR, a review record, or any upload. It
+  holds whitelisted Codex and Claude session logs, native Antigravity roots, the
+  T3 Code ACP Antigravity instance roots under
+  `~/.t3/userdata/providers/antigravity/*/antigravity-acp` (T3 runs Antigravity
+  there, not under `~/.gemini`), the prior AgentDeck state for upgrade runs, and
+  T3 thread/turn projections as a cross-check reference only. Credentials,
+  binaries, caches and auth tables are excluded; the script refuses to seal a
+  snapshot containing credential-like files. The snapshot is read-only and
+  user-immutable; work on a disposable `real-corpus.sh clone` copy pointed to
+  by `HOME` and `--state-dir`, and delete the copy afterwards. The user's
+  approval to create the corpus (2026-12-10) covers reading clones of it for
+  acceptance and review; reading live client data still needs its own
+  approval. Its `baseline.json` holds raw facts computed without AgentDeck code;
+  a mismatch is a question to explain, not by itself a defect. Cite a run by
+  snapshot ID and the manifest digest, never by copying data. Refresh the
+  corpus with a new `freeze` at version-contract start or when a new source
+  shape appears; keep the last two or three snapshots, and delete one only with
+  user approval.
+- Synthetic-only findings / 仅合成数据成立的发现: A review finding demonstrated
+  only on synthetic or forged data is a defect only after it reproduces on a
+  real-corpus clone, or the reviewer shows the real sources can produce that
+  shape. Otherwise record it as not reproduced; do not repair it.
 - Deployment command / 部署命令: Not applicable; this repository produces a
   local binary, not a deployed service.
 - Rollback procedure / 回滚方式: Use the operation journal and redacted client
