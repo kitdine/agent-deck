@@ -330,7 +330,10 @@ AgentDeck 默认使用 `~/.agentdeck/` 作为持久化状态目录：
 └── client-backups/     # provider 切换产生的受管脱敏备份
 ```
 
-可以用 `--state-dir <path>` 创建隔离状态。AgentDeck 会保留调用时的当前目录作为
+可以用 `--state-dir <path>` 创建隔离状态。请选择支持在同一目录内创建硬链接的文件系统。
+如果文件系统不支持硬链接，需要获取状态锁或扫描锁的命令会报 `publish lock`。
+
+AgentDeck 会保留调用时的当前目录作为
 project-scope extension 发现上下文；运行时不会使用安装目录，也不会切换到
 `~/.agentdeck/`。
 
