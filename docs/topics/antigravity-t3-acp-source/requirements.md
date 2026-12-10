@@ -6,7 +6,7 @@ updated: 2026-12-09
 
 # Antigravity 的 T3 ACP 根纳入来源
 
-本主题承接 Beads `ad-antigravity-t3-acp-root-as-source`。用户 2026-12-08 在该记录上决定把此功能纳入 v0.10.0，并在主控线程下达 v0.10.0 的编排指令。用户 2026-12-09 在主控线程就三项产品选择作了决定，见[已决定的产品选择](#已决定的产品选择)。设计基线为 `main` 的 `72bf95eaf228271392bf61d181b409753831aeee`，即已发布的 v0.9.0 的标签提交（Core Schema 40，用量解析器 10，会话解析器 6，Antigravity 读取器 6）。设计工作区是 T3 创建的隔离工作树，分支 `t3/9380ae2b`。[现行产品契约](../../specs/cli-design.md) · [Antigravity 本地支持](../antigravity-support/requirements.md)
+本主题承接 Beads `ad-antigravity-t3-acp-root-as-source`。用户 2026-12-08 在该记录上决定把此功能纳入 v0.10.0，并在主控线程下达 v0.10.0 的编排指令。用户 2026-12-09 在主控线程就三项产品选择作了决定，见[已决定的产品选择](#已决定的产品选择)。设计基线为 `main` 的 `72bf95eaf228271392bf61d181b409753831aeee`，即已发布的 v0.9.0 的标签提交（Core Schema 40，用量解析器 10，会话解析器 6，Antigravity 读取器 6）。设计工作区是 T3 创建的隔离工作树，分支 `t3/9380ae2b`。[现行产品契约](../../specs/cli-design.md) · [Antigravity 本地支持](../../archive/topics/antigravity-support/requirements.md)
 
 ## 问题
 
@@ -88,7 +88,7 @@ Beads 记录里的 150 个会话、4,274 条响应、约 8.85 亿 Token 是 2026
 
 ## 界面
 
-本主题不新增界面、文案、状态或字段。用户 2026-12-09 决定本版不标示「经 T3 派发」，存量导入也不做应用内提示，所以没有任何界面元素需要设计。ACP 会话在 CLI、菜单栏、会话查看器和 Widget 里以现有的 Antigravity 形态出现，现有界面文档已覆盖这些状态。本主题因此没有界面文档，在文档矩阵里声明为不适用。[CLI 界面](../antigravity-support/ux/cli.md) · [菜单栏界面](../antigravity-support/ux/menubar.md)
+本主题不新增界面、文案、状态或字段。用户 2026-12-09 决定本版不标示「经 T3 派发」，存量导入也不做应用内提示，所以没有任何界面元素需要设计。ACP 会话在 CLI、菜单栏、会话查看器和 Widget 里以现有的 Antigravity 形态出现，现有界面文档已覆盖这些状态。本主题因此没有界面文档，在文档矩阵里声明为不适用。[CLI 界面](../../archive/topics/antigravity-support/ux/./cli.md) · [菜单栏界面](../../archive/topics/antigravity-support/ux/./menubar.md)
 
 ## 存量导入的影响
 
