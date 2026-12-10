@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-08
-updated: 2026-12-09
+updated: 2026-12-10
 ---
 
 # v0.10.0 版本契约（草案）
@@ -28,8 +28,11 @@ updated: 2026-12-09
 
 ## 版本成员
 
+2026-12-10，用户将 macOS 小组件的超大号布局、现有尺寸的字体和进度条可读性合并为一个功能，纳入本版，并明确超大号应覆盖额度以外的用途，可以新增小组件种类。下表包含十个成员。
+
 | 来源 | 所属专题或处置 | 独立验收边界 |
 | --- | --- | --- |
+| `ad-macos-widget-readability` | `macos-widget-readability`：改善现有五种卡片在小、中、大号下的文字和进度条。超大号同时覆盖三端额度和至少一个非额度信息场景。优先设计新增的「客户端用量对比」；同时评估项目与会话活动、按重置时间排列的额度日程、模型构成与用量节律等场景。 | 超大号额度卡始终保留 Codex、Claude、Antigravity 三端，主副选择只决定顺序。只展示已报告的窗口、已用百分比和重置时间，缺数、归属未确认、过期或失效均在该端原位说明。额度编辑选项只列实际客户端，旧配置中的 `none` 只作为迁移输入。中号重排后仍拥挤时允许缩字，保留全部窗口和状态提示。非额度超大号须支持普通大号难以清楚完成的对比或定位任务；新增种类与既有种类的具体布局在专题设计中评审。 |
 | `ad-bug-codex-subagent-rollout-attribution` | Lane B：`codex-session-tree-attribution`（分支 `t3/codex-session-tree-attribution`，已有提交 `fb9d152f`、`a6b73a8e`、`a107285f`、`9245bb1c`（任务 3 `terminal-and-json`，已通过评审并提交，分支 HEAD）；文档与任务进度见该专题 `tasks.md`） | 分别核对节点自身、通过引用聚合的全部后代和 Guardian 单独小计的用量及花费；树合计包含这三部分。发起者和响应 ID 均已确认、且仅在父侧观察到的 Guardian 请求，暂归发起会话所在树的 Guardian 小计，树和全局各计一次；不计入父自身，不创建虚构子会话，也不增加会话数。找到匹配子记录后，从 Guardian 小计移到子会话自身。普通 fork 独立归属，不计入父会话的后代。逐请求优先采用新格式 `token_usage_record`，仅该请求缺少新格式记录时回退旧格式；排除继承段，覆盖 19 个跨 turn 压缩对的去重，保持既有 schema 不变。 |
 | `ad-codex-auto-review-pricing` | `codex-auto-review-pricing` 成员 A（任务 #1–#5；分支 `t3/codex-auto-review-pricing-design`，设计文档集与原型已提交（`8f3e9e38`、`22713796`），`9daf12e3` 为合并 `origin/main` 的提交，#1 首轮评审记录于 `0b2bc702`，结论 FAIL；#1 实现代码未提交，按串行决定暂停；文档评审、界面终版阶段与任务进度见该专题 `tasks.md` 及 `reviews/`） | 建立分层模型身份判定（免费政策 → 身份 → 费率），依据可核验证据区分 `response_fact`、`client_named_model`、`scoped_vendor_identity`（须同时命中时刻、端点 `official/exact` 及逐响应明写的凭据渠道证据）、`display_name`、`experimental` 与未知。生产身份表当前仅收 `codex-auto-review` 为 `display_name`、不含已证实区间，无 `response_fact` 且免费政策不适用的调用记为 `model_mapping_unproven`；区间映射、切分与 `response_fact` 路径经注入夹具身份表核对，保持缺证部分可见且不把推断或推定渠道呈现为计价依据。CLI、菜单栏与 Widget 一致呈现映射依据、部分计价与未计价原因；编译期计价版本纳入身份表摘要触发缓存失效；在隔离原生宿主与 2,226 个历史来源文件副本上完成对账，不改核心 schema、请求计价版本与桌面计价呈现版本，以计价架构评审通过的内容为准。 |
 | `ad-price-catalog-staleness-hint` | `codex-auto-review-pricing` 成员 B（任务 #6–#9；分支 `t3/codex-auto-review-pricing-design`，设计文档集与原型已提交（`8f3e9e38`、`22713796`），`9daf12e3` 为合并 `origin/main` 的提交，#6 首轮评审记录于 `0b2bc702`，结论 FAIL；#6 的未提交实现在独立分支 `t3/pricing-catalog-freshness`（从 `fe82b2f9` 建立），按串行决定暂停；文档评审、界面终版阶段与任务进度见该专题 `tasks.md` 及 `reviews/`） | 在 `settings` 按 `content_sha256` 记录最近一次成功在线确认与最近一次更新尝试（文件导入永不算确认，内置快照沿用其 `retrieved_at`）。按 30 天（720 小时）界定 `current`、`stale`、`unverified`、`unknown`（区分 `time_missing` 与 `time_in_future`）、`unavailable`；`price status`、`usage summary|stats|sessions`（信封顶层价目表时效对象与 `stale` 时的 `price_catalog_stale` 警告）、`doctor` 与菜单栏健康页价目表时效检查项按统一时效规则判定（具体字段名与检查名以成员文档为准；`stale`/`unknown` 告警并点亮页脚点，正常带失败行仅展开不提示条）。目录损坏时 `price status` 与费用报告保留基线报错与退出码，桌面沿用现有恢复并在同日读取已有发布时按条件重投影；不自动联网，Widget 不显示时效，不改核心 schema，以计价架构评审通过的内容为准。 |
@@ -47,7 +50,7 @@ updated: 2026-12-09
 - `antigravity-t3-acp-source`：涵盖 4 个任务（1. `acp-root-admission`、2. `acp-source-discovery`、3. `acp-watch-refresh`、4. `acp-acceptance`）。非目标：本版不标示「经 T3 派发」；不做存量导入的应用内提示；不为经 T3 派发的会话另设辅助会话规则；不支持自定义 `T3CODE_HOME` 或其他 T3 提供方；不将 ACP 路径纳入扩展清点、额度门禁、StatusLine 或可执行文件查找；不修改 T3 文件；不提升 Core Schema 40 及任何解析器、读取器、wire 或 App Group 版本。发布说明载体为其 `tasks.md#发布说明条目`（英文，`## Features` 与 `## Upgrade and Compatibility`，覆盖需求第 17 项六点且不含具体 Token 或金额数字，并写明删去 v0.9.0 与 v0.9.0-rc.4 的已知局限条目）；稳定契约回写载体为其 `architecture.md#12-契约改动清单`。
 
 **成员间重叠、Schema 版本与合入顺序。**
-- **Core Schema 与版本常量**：除 `ad-0zhl` 尚无结论外，其余入选成员均保持 Core Schema 40 不变，无表结构或迁移号冲突（`empty-state-lock` 仅改锁发布；`statusline-capture-race-flake-fix` 仅改测试；`codex-session-tree-attribution` 沿用 Core Schema 40，仅调整解析游标版本与派生缓存头 `TreeIndex`；`codex-auto-review-pricing` 不改核心 schema、请求计价版本与桌面计价呈现版本，以计价架构评审通过的内容为准；`antigravity-t3-acp-source` 不改 schema、解析器、读取器、wire 与 App Group 版本；`ad-iw8e` 与 `ad-eu0w` 由各自修复记录确认不改 Core Schema、wire 协议与版本常量；`ad-0zhl` 在其修复记录落地并通过评审前不作结论）。
+- **Core Schema 与版本常量**：小组件成员加入前，已核对的成员沿用 Core Schema 40。`empty-state-lock` 仅改锁发布；`statusline-capture-race-flake-fix` 仅改测试；`codex-session-tree-attribution` 只调整解析游标版本与派生缓存头 `TreeIndex`；`codex-auto-review-pricing` 不改核心 schema、请求计价版本和桌面计价呈现版本；`antigravity-t3-acp-source` 不改 schema、解析器、读取器、wire 和 App Group 版本。`ad-iw8e`、`ad-eu0w` 和读取计量修复按各自评审的实际改动清单核对。新小组件所需的快照字段、Intent 选项及旧配置兼容性在其架构阶段逐项确认，装配时再核对版本影响。
 - **文件、接口与金标/夹具交叉**：
   1. `codex-auto-review-pricing`（9 个任务）与 `codex-session-tree-attribution` 的逐任务交集与性质如下（两成员各自文档与任务进度见各自 `tasks.md`）。**依据与时点声明**：下表文件集合取自 2026-12-09 的成员任务矩阵（`codex-auto-review-pricing` 任务矩阵已通过评审，其「开始条件」待按串行决定对齐）以及 `codex-session-tree-attribution` 已提交改动（`a6b73a8e` 与 `9245bb1c`，后者为 `terminal-and-json`（任务 3）在 `cmd/agentdeck` 的改动）；只覆盖任务矩阵明确点名的文件，矩阵未点名的测试文件不在交集统计内；各任务实现前须在届时基线重新计算交集。
 
@@ -70,14 +73,14 @@ updated: 2026-12-09
   3. `antigravity-t3-acp-source`（任务 1–4）与 `codex-session-tree-attribution`（任务 1–5，含 `a6b73a8e`）无生产代码文件重叠；ACP 任务 3 修改 `internal/watch/watch.go`（`AntigravityFingerprint`），与 `ad-eu0w`、`ad-iw8e` 的改动文件不同，三者的文件级与合并级结果见下文第 6 点；任务 4 修改 `cmd/agentdeck/e2e_test.go`（与 `codex-auto-review-pricing` #6、#7、#9 共用该文件）。ACP 任务 4 设有 `cmd/agentdeck/testdata/phase7/gui-json-contract.json` 形状不变的停止规则（变化即停下来报告）；当 `codex-auto-review-pricing`（#3/#4/#6/#7/#9）合法改变并重生成该金标时，ACP 任务 4 的停止规则以届时 `main` 上的该金标为基线（仅校验 ACP 自身改动不引入形状变化，而非要求金标停留在计价合入前的旧形状）。
   4. 原生验收脚本与宿主共用：`codex-session-tree-attribution` 的 `isolated-acceptance`（任务 4）与 `codex-auto-review-pricing` #5 共用 `scripts/check-macos-widget-registration.sh`（#5 扩展该脚本的注册前检查选项并保持默认调用行为不变）与本机 WidgetKit 宿主。会话树任务 4 使用当时已有的默认注册检查，完成本专题的原生验收。计价 #5 在会话树合入后扩展该脚本；届时在同一宿主串行核对原有默认调用和新增的注册前检查。
   5. 规范文档与版本历史交叉：`antigravity-t3-acp-source` 任务 4、`codex-session-tree-attribution` 的 `contract-closure`（任务 5）与 `codex-auto-review-pricing` 主题收尾均修改 `docs/specs/cli-design.md` 与 `docs/specs/cli-manual.md`。其中 `antigravity-t3-acp-source` 任务 4 已明确在 `docs/specs/cli-design.md` 末尾版本历史表新增版本行，其余成员是否新增版本行视各自收尾而定；凡同时修改该表的成员，后合入者须基于届时最新 `main` 顺延版本号。
-  6. `empty-state-lock-triage`（`internal/store/store.go`、`internal/store/lock_publication_test.go` 与修复记录）及 `statusline-capture-race-flake-fix`（`internal/quota/claude_local_commit_test.go` 与修复记录）与其他所有成员无文件或夹具重叠。
+  6. `empty-state-lock-triage`（`internal/store/store.go`、`internal/store/lock_publication_test.go` 与修复记录）及 `statusline-capture-race-flake-fix`（`internal/quota/claude_local_commit_test.go` 与修复记录）的无文件或夹具重叠结论，仅覆盖当时已比较的成员。新小组件专题需逐项核对 Widget 视图、展示模型、配置、共享原型及测试与会话树、计价等成员的交集。
      三条 Lane A 修复不适用上句的无重叠结论，按实际文件交集如下（只读核对：文件清单取自提交差异，合并结果取自 `git merge-tree --write-tree`；结论只覆盖这些提交，其后的新提交须重核）：
      - `ad-iw8e`（提交 `f2219bab`）改 `internal/scanruntime/scanruntime.go`、`serving.go`、`serving_test.go`、`stale_round_test.go` 与其修复记录。修复记录已落地，写明改动文件，并记录与会话树分支、ACP 分支没有同文件改动。会话树改的是同包另两个测试文件 `codex_rollout_attribution_test.go`、`source_path_test.go`，ACP 新增的是 `antigravity_acp_test.go`，均非同一文件。`f2219bab` 与 ACP `c0ffcb2c`、与会话树 `9245bb1c` 的合并均无冲突。
      - `ad-eu0w`（提交 `a0fbf606`）改 `cmd/agentdeck/main.go`、`cmd/agentdeck/antigravity_test.go` 与其修复记录。ACP 分支在 `git diff fe82b2f9...c0ffcb2c`（相对其与 `fe82b2f9` 的 merge-base `72bf95ea` 的自身改动）中未改这两个文件（它改 `internal/watch/watch.go` 的原生指纹函数及 `cmd/agentdeck/e2e_test.go`、`antigravity_acp_test.go`），故文件级无交集；会话树 `9245bb1c` 的改动含 `cmd/agentdeck/main.go`，计价 #3、#5、#6、#7、#9 同样改该文件，文件级有交集，计价各任务的交集待其在含会话树的 `main` 上开工时重核。`a0fbf606` 与 `c0ffcb2c`、与 `9245bb1c` 的合并均无冲突；`watch-stale-inventory-scan` 记录预告的快照构造冲突在这些提交上未出现，语义核对仍须做（见合入顺序）。
      - `ad-0zhl` 在 ACP 分支内实现，其交集随 ACP 成员计算；修复记录尚未落地，文件集合待记录写明，此处不作结论。
      - `a0fbf606` 与 `f2219bab` 互相合并无冲突；ACP `c0ffcb2c` 与会话树 `9245bb1c` 之间，两者各自相对其与 `fe82b2f9` 的 merge-base（ACP 为 `72bf95ea`，会话树为 `3f5530da`）的自身改动，即 `git diff fe82b2f9...<提交>`，没有同文件，合并无冲突。本节文件集合均按这一写法取得。
 - **合入顺序与实现基线**（区分「整个专题的合入」与「任务的实现基线」；计价任务按下述串行顺序在含会话树的 `main` 上实施，上表「性质」列只决定开工时的重核重点）：
-  - 两个独立 Lane A 修复（`empty-state-lock-triage` 提交 `990278b0`、`a4011f28`，`statusline-capture-race-flake-fix` 提交 `988a1743`、`0e99729e`）与其他成员无重叠，获交付授权后可优先合入 `main`。
+  - 两个独立 Lane A 修复（`empty-state-lock-triage` 提交 `990278b0`、`a4011f28`，`statusline-capture-race-flake-fix` 提交 `988a1743`、`0e99729e`）与当时已核对的成员无重叠（见文件与夹具交集第 6 点），获交付授权后可优先合入 `main`。
   - **合并注意（`ad-eu0w` 与 ACP）**：`watch-stale-inventory-scan` 修复记录的两轮评审小节与 Beads `ad-eu0w` 的评论预告：`t3/watch-stale-inventory-scan` 与 ACP 成员分支 `t3/9380ae2b` 都改了 watch 的快照构造那几行、装配时会冲突（`scan-runtime-stale-round` 记录的结论相反）；`ad-eu0w` 修复记录的「与其他分支的交集核对」一节已更正这条预告，该记录更正已通过独立文档评审并以提交 `68d4abbdb0d112f2a9ce68aa1078eda24bf41b2c` 提交、推送（只改修复记录，代码与测试仍是 `a0fbf606` 的内容），Beads `ad-eu0w` 已追加更正评论；只读合并在 `a0fbf606` 与 `c0ffcb2c` 上未出现文本冲突（ACP 改在 `internal/watch/watch.go`，`ad-eu0w` 改在 `cmd/agentdeck/main.go`）。无论是否冲突，合并后都必须核对 ACP 的根覆盖仍在原生指纹函数内。
   - `ad-iw8e`、`ad-eu0w`（Lane A）获交付授权后，合入 `main` 前须以届时 `main` 重核第 6 点的交集并写入各自修复记录：`ad-iw8e` 的记录已含对会话树与 ACP 的核对，基线变动后重核；`ad-eu0w` 的记录已含对 ACP `c0ffcb2c`、会话树 `9245bb1c`、扫描修复 `f2219bab` 的交集核对，基线变动后同样以届时 `main` 重核；装配后的语义核对（ACP 根覆盖仍在原生指纹函数内）尚未执行。文件交集若非空，后合入者基于届时最新 `main` 重核。
   - `antigravity-t3-acp-source`（任务 1–4）与 `codex-session-tree-attribution`（任务 1–5，含 `a6b73a8e`）无生产文件重叠，可并行实施并各自按整专题合入 `main`；两者仅在收尾阶段共用 `docs/specs/cli-design.md` 与 `docs/specs/cli-manual.md`，后合入者基于届时最新 `main` 文本叠加修改（若同时更新版本历史表则顺延版本号）。
@@ -88,6 +91,8 @@ updated: 2026-12-09
   - 各成员合入前均以届时 `main` 为基线并由各自任务核对（ACP 与计价在 `cmd/agentdeck/e2e_test.go`、`gui-json-contract.json` 与 `docs/specs/` 上的交叉按上文规则处理）；本契约草案与各成员设计基线暂不统一刷新。
 
 ## 联合验收
+
+小组件联合验收覆盖普通超大号在桌面和通知中心的实际呈现。用同一份数据核对五种卡片原有尺寸的窗口名、数值和轨道，包括中号四个额度窗口连同状态提示均可读；用一端缺数据而另两端正常的样例核对超大号额度卡。系统额度编辑器中不能出现「无」，已有配置应能正常打开，并在超大号补齐三端。非额度超大号须能在相同时段直接比较客户端或完成专题已评审的其他新增信息任务；核对缺数和部分计价，不把缺失值当零。验证中英文、长标签、明暗或单色呈现、辅助功能可读性及会话树和计价原有口径。专题收口时将最终种类、支持尺寸、配置迁移及显示语义同步到稳定产品契约与使用说明。
 
 对组合了入选改动的同一候选，用可重复输入贯通锁发布与恢复、扫描、会话树、计价投影、Antigravity T3 ACP 来源及 statusline 竞态回归与 `ad-iw8e` 的扫描运行时修复、`ad-eu0w` 的 watch 陈旧清单修复与 `ad-0zhl` 的 Antigravity 读取计量修复：
 
