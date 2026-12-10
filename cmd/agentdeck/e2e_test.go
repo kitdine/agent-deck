@@ -169,12 +169,13 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	}
 	runJSON("run.claude", "", "run", "claude", "--", "phase7")
 	seedAntigravityObservation(t, home, "phase7-native")
+	acpInstance, acpSentinels := seedAntigravityACPObservation(t, home, "phase7-acp")
 	noNativeExecution := stubAntigravityExecutable(t)
-	runJSON("scan", "", "scan")
-	runJSON("usage.scan", "", "usage", "scan")
-	runJSON("usage.summary", "", "usage", "summary")
-	runJSON("usage.stats", "", "usage", "stats", "--from", "2026-07-14", "--to", "2026-07-20")
-	runJSON("usage.signals", "", "usage", "signals", "--period", "all", "--sub")
+	scanOut := runJSON("scan", "", "scan")
+	usageScanOut := runJSON("usage.scan", "", "usage", "scan")
+	usageSummaryOut := runJSON("usage.summary", "", "usage", "summary")
+	usageStatsOut := runJSON("usage.stats", "", "usage", "stats", "--from", "2026-07-14", "--to", "2026-07-20")
+	usageSignalsOut := runJSON("usage.signals", "", "usage", "signals", "--period", "all", "--sub")
 	providerStats := runJSON("usage.stats", "", "usage", "stats", "--from", "2026-07-14", "--to", "2026-07-20", "--provider", "phase7")
 	var providerStatsEnvelope struct {
 		Data struct {
@@ -190,8 +191,11 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	if err := json.Unmarshal(providerStats, &providerStatsEnvelope); err != nil || providerStatsEnvelope.Data.Totals.Events == 0 || len(providerStatsEnvelope.Data.Providers) != 1 || providerStatsEnvelope.Data.Providers[0].Name != "phase7" || providerStatsEnvelope.Data.Providers[0].Client != "codex" {
 		t.Fatalf("provider-filtered stats = %#v, %v", providerStatsEnvelope.Data, err)
 	}
-	runJSON("usage.sessions", "", "usage", "sessions")
-	runJSON("usage.diagnose", "", "usage", "diagnose")
+	usageSessionsOut := runJSON("usage.sessions", "", "usage", "sessions")
+	if !bytes.Contains(usageSessionsOut, []byte("phase7-acp")) {
+		t.Fatalf("usage sessions omitted ACP session: %s", usageSessionsOut)
+	}
+	usageDiagnoseOut := runJSON("usage.diagnose", "", "usage", "diagnose")
 	usage.PriceHTTPClient = func() *http.Client {
 		return &http.Client{Transport: contractRoundTrip(func(request *http.Request) (*http.Response, error) {
 			if request.URL.String() != usage.ModelsDevURL {
@@ -212,8 +216,11 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	// The bundled tariffs have validity boundaries; freeze the projection date
 	// so the wire contract does not change as those tariffs expire.
 	runJSON("price.list", "", "price", "list", "--at", "2026-11-27T12:00:00Z")
-	runJSON("session.scan", "", "session", "scan")
-	runJSON("session.list", "", "session", "list")
+	sessionScanOut := runJSON("session.scan", "", "session", "scan")
+	sessionListOut := runJSON("session.list", "", "session", "list")
+	if !bytes.Contains(sessionListOut, []byte("phase7-acp")) {
+		t.Fatalf("session list omitted ACP session: %s", sessionListOut)
+	}
 	runJSON("session.show", "", "session", "show", "phase7-run")
 	search := runJSON("session.search", "", "session", "search", "phase7")
 	runJSON("session.classify", "", "session", "classify", "phase7-run")
@@ -259,16 +266,19 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	if !bytes.Contains(nativeInventory, []byte(nativeExtensionID)) {
 		t.Fatal("native extension missing from filtered inventory")
 	}
+	if bytes.Contains(nativeInventory, []byte("acp-ignored")) {
+		t.Fatalf("ACP extension was not excluded from inventory: %s", nativeInventory)
+	}
 	nativeExtension := runJSON("extension.show", "", "extension", "show", nativeExtensionID)
 	runJSON("extension.show", "", "extension", "show", extensionID)
 	runJSON("extension.doctor", "", "extension", "doctor")
 	runJSON("extension.adopt", "", "extension", "adopt", extensionID)
 	runJSON("extension.release", "", "extension", "release", extensionID)
 	archive := filepath.Join(state, "backups", "portable", "phase7.adb")
-	runJSON("backup.create", "passphrase\n", "backup", "create", archive)
-	runJSON("backup.list", "", "backup", "list")
-	runJSON("backup.inspect", "passphrase\n", "backup", "inspect", archive)
-	runJSON("doctor", "", "doctor", "--full")
+	backupCreateOut := runJSON("backup.create", "passphrase\n", "backup", "create", archive)
+	backupListOut := runJSON("backup.list", "", "backup", "list")
+	backupInspectOut := runJSON("backup.inspect", "passphrase\n", "backup", "inspect", archive)
+	doctorOut := runJSON("doctor", "", "doctor", "--full")
 	runJSON("version", "", "version")
 	var restoredOutput bytes.Buffer
 	if err := run([]string{"--state-dir", restoredState, "--format", "json", "backup", "restore", archive}, bytes.NewBufferString("passphrase\n"), &restoredOutput); err != nil {
@@ -318,9 +328,12 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	if err != nil || len(providers) != 2 || providers[0].Name != "phase7" || providers[1].Name != "phase7-claude" {
 		t.Fatalf("restored providers = %#v, %v", providers, err)
 	}
-	var restoredEvents int
+	var restoredEvents, restoredACPEvents int
 	if err = restored.DB.QueryRowContext(context.Background(), "SELECT count(*) FROM usage_events").Scan(&restoredEvents); err != nil || restoredEvents == 0 {
 		t.Fatalf("restored usage events = %d, %v", restoredEvents, err)
+	}
+	if err = restored.DB.QueryRowContext(context.Background(), "SELECT count(*) FROM usage_events WHERE client='antigravity' AND session_id='phase7-acp'").Scan(&restoredACPEvents); err != nil || restoredACPEvents != 1 {
+		t.Fatalf("restored ACP usage events = %d, %v", restoredACPEvents, err)
 	}
 	if _, err = os.Stat(filepath.Join(restoredState, "sessions.sqlite3")); !os.IsNotExist(err) {
 		t.Fatalf("default restore sessions database = %v", err)
@@ -328,7 +341,7 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	runJSON("session.exclude", "", "session", "exclude", "--kind", "session", "--value", "phase7-run")
 	runJSON("session.rebuild", "", "session", "rebuild")
 	runJSON("session.purge-index", "", "session", "purge-index")
-	watchSchema := runWatchCommandSchema(t, state)
+	watchSchema, watchLine := runWatchCommandSchema(t, state)
 	watchContract := observed["watch"]
 	watchContract.Success = watchSchema
 	observed["watch"] = watchContract
@@ -336,10 +349,22 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	captureQuotaSampleSuccessContracts(t, filepath.Join(root, "quota-sample-state"), runStateJSON)
 	captureAntigravityQuotaContracts(t, filepath.Join(root, "antigravity-quota-state"), home, runStateJSON)
 	noNativeExecution()
-	for _, contents := range [][]byte{snapshot, agyScope, nativeInventory, nativeExtension, search, restoredOutput.Bytes()} {
-		for _, private := range []string{"phase7-e2e-secret", "FauxPrivateThought", "FauxPrivateCommand", "FauxPrivateExtensionValue"} {
+	restoredCoreBytes, err := os.ReadFile(filepath.Join(restoredState, "agentdeck.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveForbidden := append([]string{"FauxPrivateThought", "FauxPrivateCommand", "FauxPrivateExtensionValue", acpInstance}, acpSentinels...)
+	assertACPArchiveClean(t, archive, "passphrase", false, archiveForbidden)
+	privateValues := append([]string{"phase7-e2e-secret"}, archiveForbidden...)
+	for _, contents := range [][]byte{
+		scanOut, usageScanOut, usageSummaryOut, usageStatsOut, usageSignalsOut, usageSessionsOut, usageDiagnoseOut,
+		sessionScanOut, sessionListOut, snapshot, agyScope, nativeInventory, nativeExtension, search,
+		backupCreateOut, backupListOut, backupInspectOut, doctorOut, restoredOutput.Bytes(), watchLine,
+		restoredCoreBytes,
+	} {
+		for _, private := range privateValues {
 			if bytes.Contains(contents, []byte(private)) {
-				t.Fatalf("end-to-end output exposed private fixture content")
+				t.Fatalf("end-to-end output exposed private fixture content %q", private)
 			}
 		}
 	}
@@ -569,7 +594,7 @@ func (w *cancelAfterLineWriter) Write(data []byte) (int, error) {
 	return written, err
 }
 
-func runWatchCommandSchema(t *testing.T, state string) any {
+func runWatchCommandSchema(t *testing.T, state string) (any, []byte) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -584,7 +609,7 @@ func runWatchCommandSchema(t *testing.T, state string) any {
 	if len(line) == 0 {
 		t.Fatal("watch command emitted no NDJSON")
 	}
-	return jsonSchema(t, line)
+	return jsonSchema(t, line), line
 }
 
 func captureCommandErrorContracts(t *testing.T, state string, observed map[string]guiCommandContract) {

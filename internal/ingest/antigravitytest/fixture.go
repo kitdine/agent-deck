@@ -31,6 +31,63 @@ func Roots(t testing.TB, home string) [3]string {
 	return paths.Roots()
 }
 
+// ACPContainer returns the physical T3 Antigravity ACP container of home.
+func ACPContainer(t testing.TB, home string) string {
+	t.Helper()
+	paths, err := platform.NewAntigravityPaths(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return paths.ACPContainer()
+}
+
+// ACPRoot creates the data root of one synthetic ACP instance and returns its
+// physical path. The instance name is fictional and appears only in the
+// directory name; callers must never write it into synthetic content.
+func ACPRoot(t testing.TB, home, instance string) string {
+	t.Helper()
+	root := filepath.Join(ACPContainer(t, home), instance, platform.AntigravityACPRootName)
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// RowAt inserts one summary row with explicit workspace and project fields.
+// An empty workspace stores NULL, so the row has no project of its own.
+func RowAt(t testing.TB, db *sql.DB, id, dataDir, workspace, projectID string) {
+	t.Helper()
+	var uris any
+	if workspace != "" {
+		uris = `["file://` + workspace + `"]`
+	}
+	_, err := db.Exec(`INSERT INTO conversation_summaries(conversation_id, workspace_uris, project_id, app_data_dir,
+last_modified_time, last_user_input_time, step_count, status, title, preview) VALUES(?,?,?,?,?,?,?,?,?,?)`, id,
+		uris, projectID, dataDir, At, At, 4, "idle", "", "FauxPreviewPrivate")
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// MarkBrainUpdate stores the dedicated BRAIN_UPDATE trajectory descriptor for
+// a root summary row, adding the raw_summary column when it is missing.
+func MarkBrainUpdate(t testing.TB, db *sql.DB, id string) {
+	t.Helper()
+	var present int
+	if err := db.QueryRow("SELECT count(*) FROM pragma_table_xinfo('conversation_summaries') WHERE name='raw_summary'").Scan(&present); err != nil {
+		t.Fatal(err)
+	}
+	if present == 0 {
+		if _, err := db.Exec("ALTER TABLE conversation_summaries ADD COLUMN raw_summary BLOB"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := append(ProtoBytes(17, ProtoBytes(6, []byte(id))), ProtoUint(22, 16)...)
+	if _, err := db.Exec("UPDATE conversation_summaries SET raw_summary=? WHERE conversation_id=?", raw, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func Summary(t testing.TB, root string, wal bool) *sql.DB {
 	t.Helper()
 	if err := os.MkdirAll(root, 0700); err != nil {
