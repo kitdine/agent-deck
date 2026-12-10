@@ -290,7 +290,10 @@ labeled as examples.
   there, not under `~/.gemini`), the prior AgentDeck state for upgrade runs, and
   T3 thread/turn projections as a cross-check reference only. Credentials,
   binaries, caches and auth tables are excluded; the script refuses to seal a
-  snapshot containing credential-like files. The snapshot is read-only and
+  snapshot containing credential-like files. That filter works on file names
+  only: it does not remove secrets embedded in retained transcripts or
+  database rows, so treat the snapshot and every clone as sensitive local data.
+  The snapshot is read-only and
   user-immutable; work on a disposable `real-corpus.sh clone` copy pointed to
   by `HOME` and `--state-dir`, and delete the copy afterwards. The user's
   approval to create the corpus (2026-12-10) covers reading clones of it for

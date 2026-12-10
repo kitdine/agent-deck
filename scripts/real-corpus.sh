@@ -151,13 +151,16 @@ cmd_freeze() {
   need jq; need sqlite3; need shasum
   local id
   id=$(date +%Y%m%dT%H%M%S)
+  mkdir -p "$root"; chmod 700 "$root"
+  # mkdir is the reservation: a concurrent freeze in the same second fails
+  # here, before it owns anything, and its cleanup never touches this path.
+  mkdir "$root/$id" || die "snapshot $id already exists; retry"
   snap=$root/$id
   work=$(mktemp -d "${TMPDIR:-/tmp}/real-corpus.XXXXXX")
   sealed=0
-  # An unsealed partial snapshot is removed: only sealed snapshots may exist.
+  # An unsealed partial snapshot this process reserved is removed: only
+  # sealed snapshots may exist.
   trap 'rm -rf "$work"; if [[ ${sealed:-1} == 0 && -n "${snap:-}" && -d "$snap" ]]; then chmod -R u+w "$snap"; rm -rf "$snap"; fi' EXIT
-  mkdir -p "$root"; chmod 700 "$root"
-  mkdir "$snap"
   local h=$snap/home started
   started=$(date -u +%FT%TZ)
 
@@ -222,6 +225,16 @@ cmd_clone() {
   fi
   chmod -R u+w "$dest"
   chmod 700 "$dest/home/.agentdeck" 2>/dev/null || true
+  # An Antigravity summary may name its root by absolute path (cli-design
+  # allows it). Such a value still points at the frozen home and AgentDeck
+  # rejects it under the clone's HOME. The data stays as frozen; say so.
+  local db abs
+  while IFS= read -r -d '' db; do
+    abs=$(sqlite3 "$db" "select count(*) from conversation_summaries where substr(app_data_dir,1,1)='/'" 2>/dev/null || echo 0)
+    if [[ "$abs" != 0 ]]; then
+      echo "warning: $abs absolute app_data_dir value(s) in ${db#"$dest"/}; that summary DB is unreadable under this clone's HOME" >&2
+    fi
+  done < <(find "$dest/home" -name conversation_summaries.db -print0)
   echo "corpus=$(basename "$s")"
   echo "HOME=$dest/home"
   echo "state-dir=$dest/home/.agentdeck"
@@ -234,8 +247,6 @@ cmd_baseline() {
   local s; s=$(resolve "${1:-}")
   local h=$s/home tmp
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/real-corpus-baseline.XXXXXX")
-  local was_sealed=0
-  if [[ ! -w "$s" ]]; then was_sealed=1; chflags nouchg "$s"; chmod u+w "$s"; fi
 
   # Codex: per rollout, sum last_token_usage over token_count events.
   local codex_files
@@ -289,10 +300,19 @@ cmd_baseline() {
       rules:{codex:"sum of payload.info.last_token_usage over event_msg/token_count, all rollouts incl. .zst",
              claude:"assistant message.usage, unique by message.id + requestId",
              antigravity:"conversation .db count, brain dir count, summary DB row counts per table"},
-      inventory:$inv, codex:$codex[0], claude:$claude[0], antigravity:$agy}' >"$s/baseline.json.new"
-  if [[ -e "$s/baseline.json" ]]; then chflags nouchg "$s/baseline.json"; chmod u+w "$s/baseline.json"; fi
-  mv "$s/baseline.json.new" "$s/baseline.json"
-  if [[ $was_sealed == 1 ]]; then seal "$s"; fi
+      inventory:$inv, codex:$codex[0], claude:$claude[0], antigravity:$agy}' >"$tmp/baseline.json"
+  # Everything fallible ran in scratch. Unseal only for the replacement and
+  # restore the seal on every exit path, failure included.
+  if [[ ! -w "$s" ]]; then
+    trap 'seal "$s"; chflags -R nouchg "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
+    chflags nouchg "$s"; chmod u+w "$s"
+    if [[ -e "$s/baseline.json" ]]; then chflags nouchg "$s/baseline.json"; chmod u+w "$s/baseline.json"; fi
+    mv "$tmp/baseline.json" "$s/baseline.json"
+    seal "$s"
+    trap - EXIT
+  else
+    mv "$tmp/baseline.json" "$s/baseline.json"
+  fi
   chflags -R nouchg "$tmp"; rm -rf "$tmp"
   echo "baseline $(basename "$s")"
 }
