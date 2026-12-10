@@ -774,13 +774,17 @@ func (s *server) selectRoundLocked(home string, scope Scope, servingRequest ...b
 	}
 	s.round.mu.Unlock()
 	if s.pending != nil {
-		if s.pending.home != home {
-			return nil, false, errors.New("incompatible scan worker configuration")
-		}
 		s.pending.mu.Lock()
-		s.pending.serving = s.pending.serving || serving
+		if !s.pending.pausing {
+			if s.pending.home != home {
+				s.pending.mu.Unlock()
+				return nil, false, errors.New("incompatible scan worker configuration")
+			}
+			s.pending.serving = s.pending.serving || serving
+			s.pending.mu.Unlock()
+			return s.pending, false, nil
+		}
 		s.pending.mu.Unlock()
-		return s.pending, false, nil
 	}
 	if s.round.completed() {
 		round := s.newRoundLocked(home, nil)
@@ -832,6 +836,13 @@ func (s *server) launchRoundLocked(round *round) {
 		if round.predecessor != nil {
 			<-round.predecessor.done
 		}
+		if err := workCtx.Err(); err != nil {
+			round.setResult(Result{RoundID: round.id})
+			round.setUsage(failedUsage(err, 0))
+			round.setSession(failedSession(err, 0))
+			round.complete()
+			return
+		}
 		round.executeWith(workCtx, s.stateRoot, true, s.run)
 	}()
 }
@@ -850,6 +861,7 @@ func (s *server) completeRound(round *round, result Result) error {
 		s.round = next
 	}
 	s.lastActivity = time.Now()
+	round.finishDone(journalErr)
 	return journalErr
 }
 
@@ -962,6 +974,7 @@ type round struct {
 	usageDone          chan struct{}
 	sessionDone        chan struct{}
 	once               sync.Once
+	doneOnce           sync.Once
 	usageOnce          sync.Once
 	sessionOnce        sync.Once
 	mu                 sync.RWMutex
@@ -977,6 +990,7 @@ type round struct {
 	afterDiscovery     func([]ingest.Source)
 	beforeImport       func()
 	beforeServingBatch func(int)
+	afterTerminal      func()
 	publishFullServing func(context.Context, string) (desktop.ServingSnapshot, error)
 	inventoryObserved  chan struct{}
 	inventoryOnce      sync.Once
@@ -1035,13 +1049,19 @@ func (r *round) execute(ctx context.Context, stateRoot string, lockHeld bool) {
 
 func (r *round) executeWith(ctx context.Context, stateRoot string, lockHeld bool, run roundRunner) {
 	r.once.Do(func() {
+		var releaseLock func() error
+		defer func() {
+			if releaseLock != nil {
+				_ = releaseLock()
+			}
+		}()
 		perftrace.Mark(perftrace.JobStart)
 		if perftrace.Enabled() {
 			r.metrics = &ingest.Metrics{}
 		}
 		resourcesBefore := currentProcessResources()
 		if run == nil {
-			r.executeProduction(ctx, stateRoot, lockHeld)
+			r.executeProductionWithLock(ctx, stateRoot, lockHeld, &releaseLock)
 		} else {
 			r.setResult(run(ctx, stateRoot, r.home, r.id, lockHeld))
 		}
@@ -1054,6 +1074,16 @@ func (r *round) executeWith(ctx context.Context, stateRoot string, lockHeld bool
 }
 
 func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHeld bool) {
+	var releaseLock func() error
+	defer func() {
+		if releaseLock != nil {
+			_ = releaseLock()
+		}
+	}()
+	r.executeProductionWithLock(ctx, stateRoot, lockHeld, &releaseLock)
+}
+
+func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string, lockHeld bool, releaseLock *func() error) {
 	started := time.Now().UTC()
 	r.setResult(Result{
 		RoundID: r.id, StartedAt: started,
@@ -1074,7 +1104,7 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 			r.setSession(failedSession(err, 0))
 			return
 		}
-		defer lock.Release()
+		*releaseLock = lock.Release
 	}
 	discoverStarted := time.Now()
 	if r.beforeDiscovery != nil {
@@ -1495,6 +1525,17 @@ func (r *round) markEnd() {
 	perftrace.Mark(perftrace.ScanEnd, counts...)
 }
 
+func (r *round) finishDone(err error) {
+	r.doneOnce.Do(func() {
+		if err != nil {
+			r.mu.Lock()
+			r.terminalErr = err
+			r.mu.Unlock()
+		}
+		close(r.done)
+	})
+}
+
 func (r *round) complete() {
 	r.usageOnce.Do(func() { close(r.usageDone) })
 	r.sessionOnce.Do(func() { close(r.sessionDone) })
@@ -1508,14 +1549,14 @@ func (r *round) complete() {
 	r.progressSeq++
 	r.progress.Sequence = r.progressSeq
 	r.mu.Unlock()
+	var terminalErr error
 	if r.onTerminal != nil {
-		if err := r.onTerminal(result); err != nil {
-			r.mu.Lock()
-			r.terminalErr = err
-			r.mu.Unlock()
-		}
+		terminalErr = r.onTerminal(result)
 	}
-	close(r.done)
+	if r.afterTerminal != nil {
+		r.afterTerminal()
+	}
+	r.finishDone(terminalErr)
 }
 
 func (r *round) snapshot() Result {
@@ -1712,32 +1753,116 @@ func AcquireMaintenance(ctx context.Context, stateRoot string, timeout time.Dura
 var localRounds = struct {
 	sync.Mutex
 	byState map[string]*round
-}{byState: map[string]*round{}}
+	pending map[string]*round
+}{
+	byState: map[string]*round{},
+	pending: map[string]*round{},
+}
+
+func selectLocalRoundLocked(stateRoot, home string, scope Scope, now func() time.Time, serving bool) (*round, bool, error) {
+	current := localRounds.byState[stateRoot]
+	if current == nil {
+		r := newRound(home)
+		r.serving = serving
+		r.cacheNow = now
+		localRounds.byState[stateRoot] = r
+		return r, true, nil
+	}
+	if !current.completed() && current.home != home {
+		return nil, false, errors.New("incompatible scan worker configuration")
+	}
+	current.mu.Lock()
+	if !current.pausing && !current.observedInventory() && current.covers(scope) {
+		current.serving = current.serving || serving
+		current.mu.Unlock()
+		return current, false, nil
+	}
+	current.mu.Unlock()
+	if pending := localRounds.pending[stateRoot]; pending != nil {
+		pending.mu.Lock()
+		if !pending.pausing {
+			if pending.home != home {
+				pending.mu.Unlock()
+				return nil, false, errors.New("incompatible scan worker configuration")
+			}
+			pending.serving = pending.serving || serving
+			pending.mu.Unlock()
+			return pending, false, nil
+		}
+		pending.mu.Unlock()
+	}
+	if current.completed() {
+		r := newRound(home)
+		r.serving = serving
+		r.cacheNow = now
+		localRounds.byState[stateRoot] = r
+		return r, true, nil
+	}
+	followUp := newRound(home)
+	followUp.predecessor = current
+	followUp.serving = serving
+	followUp.cacheNow = now
+	localRounds.pending[stateRoot] = followUp
+	return followUp, true, nil
+}
+
+func launchLocalRoundLocked(stateRoot string, r *round) {
+	r.launched = true
+	r.onTerminal = func(Result) error { return completeLocalRound(stateRoot, r) }
+	workCtx, cancel := context.WithCancel(context.Background())
+	r.mu.Lock()
+	r.cancelWork = cancel
+	r.mu.Unlock()
+	go func() {
+		defer cancel()
+		if r.predecessor != nil {
+			<-r.predecessor.done
+		}
+		if err := workCtx.Err(); err != nil {
+			r.setResult(Result{RoundID: r.id})
+			r.setUsage(failedUsage(err, 0))
+			r.setSession(failedSession(err, 0))
+			r.complete()
+			return
+		}
+		r.execute(workCtx, stateRoot, false)
+	}()
+}
+
+func completeLocalRound(stateRoot string, r *round) error {
+	localRounds.Lock()
+	defer localRounds.Unlock()
+	if localRounds.byState[stateRoot] == r {
+		if next := localRounds.pending[stateRoot]; next != nil {
+			delete(localRounds.pending, stateRoot)
+			localRounds.byState[stateRoot] = next
+		} else {
+			delete(localRounds.byState, stateRoot)
+		}
+	}
+	r.finishDone(nil)
+	return nil
+}
 
 func localRequest(ctx context.Context, stateRoot, home string, scope Scope, now func() time.Time, onProgress func(Progress)) (Result, error) {
 	localRounds.Lock()
-	round := localRounds.byState[stateRoot]
-	pausing := false
-	if round != nil {
-		round.mu.RLock()
-		pausing = round.pausing
-		round.mu.RUnlock()
+	r, start, err := selectLocalRoundLocked(stateRoot, home, scope, now, false)
+	if err != nil {
+		localRounds.Unlock()
+		return Result{}, err
 	}
-	if round == nil || round.completed() || pausing {
-		round = newRound(home)
-		round.cacheNow = now
-		localRounds.byState[stateRoot] = round
-		go round.execute(context.Background(), stateRoot, false)
+	r.registerOwner(newID(), false)
+	if start {
+		launchLocalRoundLocked(stateRoot, r)
 	}
-	round.registerOwner(newID(), false)
 	localRounds.Unlock()
 	if onProgress != nil {
-		return round.waitWithProgress(ctx, scope, func(progress Progress) error {
+		return r.waitWithProgress(ctx, scope, func(progress Progress) error {
 			onProgress(progress)
 			return nil
 		})
 	}
-	return round.wait(ctx, scope)
+	return r.wait(ctx, scope)
 }
 
 func prepareStateRoot(stateRoot string) (string, string, error) {
