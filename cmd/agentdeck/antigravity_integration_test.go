@@ -229,8 +229,8 @@ func TestAntigravityIntegrationScansAndRestoresMixedClients(t *testing.T) {
 	if exit != 0 || stderr.Len() != 0 || !present || "Antigravity,"+nativeText != wantText {
 		t.Fatalf("quota exit=%d stdout=%q stderr=%q; want native excerpt %q", exit, &stdout, &stderr, wantText)
 	}
-	// A valid prior email and a comparable StatusLine window cannot confirm
-	// attribution for an additional manual window that has no account proof.
+	// A manual window names no account. It keeps the account the StatusLine
+	// frame of this generation proved, so attribution survives the read.
 	probe.reading.Email = ""
 	probe.reading.CreditsApplicable = nil
 	probe.reading.Windows = probe.reading.Windows[:1]
@@ -242,13 +242,13 @@ func TestAntigravityIntegrationScansAndRestoresMixedClients(t *testing.T) {
 		t.Fatal("missing Antigravity card after synthetic manual refresh")
 	}
 	mixed := mixedQuota.Clients[i]
-	if !slices.Equal(probe.calls, []string{"/quota"}) || len(mixed.Windows) != 2 || mixed.AttributionConfirmed ||
+	if !slices.Equal(probe.calls, []string{"/quota"}) || len(mixed.Windows) != 2 || !mixed.AttributionConfirmed ||
 		mixed.TightestWindowKey == nil || *mixed.TightestWindowKey != probe.reading.Windows[0].WindowKey ||
-		mixed.Identity == nil || mixed.Identity.QuotaAssociation == nil || *mixed.Identity.QuotaAssociation != "unconfirmed" ||
+		mixed.Identity == nil || mixed.Identity.QuotaAssociation == nil || *mixed.Identity.QuotaAssociation != "confirmed" ||
 		!slices.ContainsFunc(mixed.Windows, func(retained desktop.SubscriptionWindow) bool {
 			return retained.Key == window.Key && reflect.DeepEqual(retained.ObservedAt, window.ObservedAt)
 		}) {
-		t.Fatalf("manual window lost the stored reading or used cached account evidence: calls=%v card=%+v", probe.calls, mixed)
+		t.Fatalf("manual window lost the stored reading or the generation's account: calls=%v card=%+v", probe.calls, mixed)
 	}
 
 	archive := filepath.Join(root, "portable.adb")

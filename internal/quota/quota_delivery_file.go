@@ -55,6 +55,14 @@ func (names deliveryLayout) binding(dir int) (id deliveryInode, present bool, er
 	if err != nil || n != len(id) {
 		return id, false, ErrQuotaDeliveryUnavailable
 	}
+	// The binding names an inode of this directory. A volume's device number
+	// can differ after a restart, so the recorded one is not compared: the
+	// directory the attribute is read from supplies the current number.
+	var st unix.Stat_t
+	if unix.Fstat(dir, &st) != nil {
+		return id, false, ErrQuotaDeliveryUnavailable
+	}
+	binary.BigEndian.PutUint64(id[:8], uint64(st.Dev))
 	return id, true, nil
 }
 
@@ -308,4 +316,61 @@ func (g *QuotaDeliveryGuard) verify(lock heldDeliveryGuard) error {
 		return err
 	}
 	return checkDeliveryFile(lock.dir, lock.file, names.lock, bound, 1)
+}
+
+// DeliveryGuardUsable reports, without changing anything, whether client's
+// delivery guard has been set up in root and whether its lock file, staged
+// file, generation file and binding still agree, by the rules its setup
+// applies. A guard whose files disagree refuses every commit of that client's
+// readings, and nothing else reports it. A setup that can still resume counts
+// as usable. Other reasons a guard can be refused are not examined here.
+func DeliveryGuardUsable(root string, client Client) (present, usable bool) {
+	dir, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false, false
+	}
+	defer unix.Close(dir)
+	names := (&QuotaDeliveryGuard{client: client}).layout()
+	official, live, liveErr := deliveryEntry(dir, names.lock)
+	stage, pending, pendingErr := deliveryEntry(dir, names.pending)
+	_, epoch, epochErr := deliveryEntry(dir, names.epoch)
+	id, bound, bindErr := names.binding(dir)
+	if liveErr == nil && pendingErr == nil && epochErr == nil && !live && !pending && !epoch && (bindErr != nil || !bound) {
+		return false, false
+	}
+	if bindErr != nil || liveErr != nil || pendingErr != nil || epochErr != nil {
+		return true, false
+	}
+	if live && (!bound || deliveryID(&official) != id) {
+		return true, false
+	}
+	if !pending {
+		return true, live && privateDeliveryInode(&official, 1)
+	}
+	links := 1
+	if live {
+		links = 2
+	}
+	return true, !epoch && privateDeliveryInode(&stage, links) && (!bound || deliveryID(&stage) == id)
+}
+
+// resetDeliveryGuard removes client's guard files and binding from the state
+// root open as dir so the next reconciliation sets the guard up again and
+// publishes the committed generation. Only names, never directories, are
+// removed. The caller holds the quota refresh lock, has verified dir, and has
+// found the guard unusable.
+func resetDeliveryGuard(dir int, client Client) error {
+	names := (&QuotaDeliveryGuard{client: client}).layout()
+	for _, name := range []string{names.lock, names.pending, names.epoch} {
+		if err := unix.Unlinkat(dir, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return ErrQuotaDeliveryUnavailable
+		}
+	}
+	if err := unix.Fremovexattr(dir, names.attr); err != nil && !errors.Is(err, unix.ENOATTR) {
+		return ErrQuotaDeliveryUnavailable
+	}
+	if unix.Fsync(dir) != nil {
+		return ErrQuotaDeliveryUnavailable
+	}
+	return nil
 }

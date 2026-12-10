@@ -413,7 +413,7 @@ func captureAntigravityQuotaContracts(t *testing.T, state, home string, runState
 	}
 	projected := observed.Data.Clients[0]
 	if len(projected.Windows) != 2 || projected.Identity == nil || projected.Identity.State != "identified" ||
-		projected.AttributionConfirmed || projected.TightestWindowKey == nil ||
+		!projected.AttributionConfirmed || projected.TightestWindowKey == nil ||
 		projected.Windows[0].Shared || projected.Windows[1].Shared ||
 		!bytes.Contains(read, []byte(`"shared":false`)) ||
 		!bytes.Contains(read, []byte(`"used_percent":null`)) || !bytes.Contains(read, []byte(`"remaining_amount":120`)) {
@@ -421,7 +421,7 @@ func captureAntigravityQuotaContracts(t *testing.T, state, home string, runState
 	}
 	var text bytes.Buffer
 	if err := run([]string{"--state-dir", state, "quota"}, bytes.NewReader(nil), &text); err != nil ||
-		!strings.Contains(text.String(), "Antigravity, plan not reported, via Antigravity status line") ||
+		!strings.Contains(text.String(), "Antigravity, plan faux_unverified_plan, via Antigravity status line") ||
 		!strings.Contains(text.String(), "—  reset time not reported") || strings.Contains(text.String(), "120") {
 		t.Fatalf("Antigravity quota text = %q, %v", text.String(), err)
 	}
@@ -444,8 +444,10 @@ func captureAntigravityQuotaContracts(t *testing.T, state, home string, runState
 		!bytes.Contains(ack, []byte(`"acknowledged":1`)) {
 		t.Fatal("synthetic manual quota or acknowledgement contract is missing")
 	}
+	// The plan name is shown once the frame's account is the confirmed one
+	// (user decision, 2026-12-07); it is no longer among the values withheld.
 	for _, body := range [][]byte{settings, enabled, read, text.Bytes(), disabled, restored, refresh, ack, manual} {
-		for _, secret := range []string{home, state, manualState, "faux.private.account@example.invalid", "faux-native-", "faux_unverified_plan", "faux-private-native-setting", probe.reading.Email, `"synthetic_balance"`, `"command":"cat"`} {
+		for _, secret := range []string{home, state, manualState, "faux.private.account@example.invalid", "faux-native-", "faux-private-native-setting", probe.reading.Email, `"synthetic_balance"`, `"command":"cat"`} {
 			if bytes.Contains(body, []byte(secret)) {
 				t.Fatal("Antigravity quota projection disclosed private fixture content")
 			}

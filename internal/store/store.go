@@ -515,12 +515,39 @@ func schemaAheadAtRest(ctx context.Context, stateRoot string, maxVersion int) *S
 // probeCoreSchema reads committed WAL frames on a private copy. Even a
 // read-only SQLite connection to the original could change its sidecars.
 func probeCoreSchema(ctx context.Context, stateRoot string, maxVersion int, verifyContent bool) error {
-	path, cleanup, err := schemaProbeSnapshot(ctx, stateRoot, verifyContent)
+	if verifyContent {
+		// The contention fallback treats any failure as an unknown version.
+		return probeCoreSchemaOnce(ctx, stateRoot, maxVersion, true)
+	}
+	return retrySchemaProbe(ctx, func() error {
+		return probeCoreSchemaOnce(ctx, stateRoot, maxVersion, false)
+	})
+}
+
+func probeCoreSchemaOnce(ctx context.Context, stateRoot string, maxVersion int, verifyContent bool) error {
+	probe, err := schemaProbeSnapshotAttempt(ctx, stateRoot, verifyContent, !verifyContent)
 	if err != nil {
 		return err
 	}
-	defer cleanup()
-	return readPrivateCoreSchema(ctx, path, maxVersion)
+	defer probe.cleanup()
+	if probe.settled == nil {
+		return readPrivateCoreSchema(ctx, probe.path, maxVersion)
+	}
+	version, ok := readLinkedSchemaVersion(ctx, probe.path)
+	schemaProbeLinkRead()
+	if err := probe.settled(); err != nil {
+		return err
+	}
+	if ok {
+		return checkSchemaAhead(version, maxVersion)
+	}
+	// Anything other than one version row is decided on a private copy.
+	private, err := schemaProbeSnapshotAttempt(ctx, stateRoot, false, false)
+	if err != nil {
+		return err
+	}
+	defer private.cleanup()
+	return readPrivateCoreSchema(ctx, private.path, maxVersion)
 }
 
 func readPrivateCoreSchema(ctx context.Context, path string, maxVersion int) error {

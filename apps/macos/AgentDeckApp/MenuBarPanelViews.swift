@@ -376,7 +376,7 @@ struct AttributionPanelView: View {
 			if !names.isEmpty {
 				ChipFlow(spacing: 5) {
 					ForEach(names.prefix(showsAllUnpriced ? names.count : Self.unpricedLimit), id: \.self) { name in
-						Text(verbatim: name)
+						Text(verbatim: UnpricedIdentifierName.shown(name, notRecorded: t(DesktopCopy.unpricedModelNotRecorded)))
 							.font(.system(size: 11))
 							.lineLimit(1)
 							.truncationMode(.middle)
@@ -1796,7 +1796,7 @@ struct QuotaPanelView: View {
 		// Show the position only when the full label is already duplicated or
 		// the model must be truncated beside the span.
 		let ordinal = windowOrdinal(windows, at: index)
-		let fullLabel = QuotaWindowName.distinct(windows, at: index, span: windowSpan)
+		let fullLabel = QuotaWindowName.distinct(windows, at: index, span: windowSpan, translate: { t($0) })
 		let countdown = windowResetLabel(window, now: now) ?? (client.client == "antigravity" ? "—" : nil)
 		let spoken = windowResetLabel(window, now: now, spoken: true)
 		let value = quotaPercentText(window.usedPercent)
@@ -1841,7 +1841,7 @@ struct QuotaPanelView: View {
 	private func truncatedWindowLabel(_ window: DesktopSubscriptionWindowV1, fullLabel: String, suffix: String, hintID: String) -> some View {
 		HStack(spacing: 0) {
 			if let name = window.label, !name.isEmpty {
-				Text(verbatim: name).lineLimit(1).truncationMode(.tail)
+				Text(verbatim: QuotaWindowName.ownLabels.contains(name) ? t(name) : name).lineLimit(1).truncationMode(.tail)
 				Text(verbatim: " · " + windowSpan(window) + suffix).fixedSize()
 			} else {
 				Text(verbatim: fullLabel).lineLimit(1)
@@ -1970,7 +1970,7 @@ struct QuotaPanelView: View {
 		}
 	}
 	func windowLabel(_ window: DesktopSubscriptionWindowV1) -> String {
-		QuotaWindowName.make(label: window.label, span: windowSpan(window))
+		QuotaWindowName.make(label: window.label, span: windowSpan(window), translate: { t($0) })
 	}
 
 	private func windowSpan(_ window: DesktopSubscriptionWindowV1) -> String {

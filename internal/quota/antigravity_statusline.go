@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -19,6 +20,8 @@ type antigravityStatusLineV1 struct {
 	conversationID string
 	email          string
 	maskedEmail    string
+	planTier       string
+	plan           planField
 }
 
 var errAntigravityStatusLineShape = errors.New("invalid Antigravity status-line shape")
@@ -40,6 +43,8 @@ func parseAntigravityStatusLineV1(raw []byte, at time.Time) (antigravityStatusLi
 			if email, _, masked, ok := maskedIdentityEmail(jsonString(field.value)); ok {
 				frame.email, frame.maskedEmail = email, masked
 			}
+		case "plan_tier":
+			frame.planTier = jsonString(field.value)
 		case "quota":
 			buckets, err := orderedAntigravityObject(field.value)
 			if err != nil {
@@ -51,6 +56,10 @@ func parseAntigravityStatusLineV1(raw []byte, at time.Time) (antigravityStatusLi
 				}
 			}
 		}
+	}
+	if frame.planTier != "" {
+		_, local, _, _ := maskedIdentityEmail(frame.email)
+		frame.plan = sanitizeAntigravityPlan(frame.planTier, newIdentityForbiddenSet(local, frame.email))
 	}
 	return frame, nil
 }
@@ -65,6 +74,9 @@ func antigravityBucketV1(bucket antigravityJSONField, at time.Time, order int) (
 		Client: ClientAntigravity, Source: SourceAntigravityStatusLine, ObservedAt: at,
 		WindowKey: "agy:" + hex.EncodeToString(sum[:]), VendorOrder: order, Label: "Quota window",
 		WindowMinutesReason: ReasonNotReported,
+	}
+	if label, minutes, ok := antigravityBucketName(bucket.name); ok {
+		w.Label, w.WindowMinutes, w.WindowMinutesReason = label, minutes, ""
 	}
 	if raw := fields["disabled"]; raw != nil {
 		var disabled *bool
@@ -82,17 +94,49 @@ func antigravityBucketV1(bucket antigravityJSONField, at time.Time, order int) (
 		w.UsedPercent, w.UsedPercentKnown = (1-*fraction)*100, true
 	}
 	w.RemainingAmount = antigravityNonnegativeInt(fields["remaining_amount"])
+	// agy reports a window nothing has drawn from yet as the Unix epoch with zero
+	// seconds remaining. That is an absent reset, not one that is due now.
 	if reset, err := time.Parse(time.RFC3339Nano, jsonString(fields["reset_time"])); err == nil &&
 		reset.UTC().Year() >= 1 && reset.UTC().Year() <= 9999 {
-		w.ResetsAt = reset.UTC()
+		if reset.Unix() > 0 {
+			w.ResetsAt = reset.UTC()
+		}
 	} else if seconds := antigravityNonnegativeInt(fields["reset_in_seconds"]); seconds != nil &&
-		*seconds <= math.MaxInt64/int64(time.Second) {
+		*seconds > 0 && *seconds <= math.MaxInt64/int64(time.Second) {
 		reset := at.Add(time.Duration(*seconds) * time.Second)
 		if reset.Year() <= 9999 {
 			w.ResetsAt = reset
 		}
 	}
 	return w, true
+}
+
+// antigravityBucketName reads the pool and span from the bucket names agy
+// 1.5.26 sends: gemini-5h, gemini-weekly, 3p-5h and 3p-weekly. The label is a
+// fixed name for a known pool, never the native key. Any other name keeps the
+// generic label and an unreported span.
+func antigravityBucketName(name string) (label string, minutes int, ok bool) {
+	cut := strings.LastIndexByte(name, '-')
+	if cut <= 0 {
+		return "", 0, false
+	}
+	switch name[:cut] {
+	case "gemini":
+		label = "Gemini"
+	case "3p":
+		label = "Claude and GPT"
+	default:
+		return "", 0, false
+	}
+	switch name[cut+1:] {
+	case "5h":
+		minutes = 5 * 60
+	case "weekly":
+		minutes = 7 * 24 * 60
+	default:
+		return "", 0, false
+	}
+	return label, minutes, true
 }
 
 func antigravityNonnegativeInt(raw json.RawMessage) *int64 {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -212,7 +213,7 @@ func testAntigravityPassiveCaptureGenerationsAndWatermarks(t *testing.T, home, r
 		}
 		return u
 	}
-	const accountA = `{"email":"first.owner@example.invalid","quota":{"slot":{"remaining_fraction":0.5},"keep":{"remaining_amount":10}}}`
+	const accountA = `{"email":"first.owner@example.invalid","plan_tier":"Tier One","quota":{"slot":{"remaining_fraction":0.5},"keep":{"remaining_amount":10}}}`
 	const accountB = `{"email":"second.owner@example.invalid","quota":{"slot":{"remaining_fraction":0.75}}}`
 	capture(paused, accountA, WriteDropped)
 	first := begin()
@@ -224,6 +225,27 @@ func testAntigravityPassiveCaptureGenerationsAndWatermarks(t *testing.T, home, r
 	windows, err := q.Windows(ctx, ClientAntigravity)
 	if err != nil || windows[0].AccountEvidence != 1 || windows[1].AccountEvidence != 1 {
 		t.Fatalf("initial evidence = %+v: %v", windows, err)
+	}
+	// The plan name arrives with the identity and is stored under the status line source.
+	var planSource, planJSON string
+	if err := core.DB.QueryRowContext(ctx, `SELECT identity_source,plan_sources_json FROM quota_identities WHERE client='antigravity'`).
+		Scan(&planSource, &planJSON); err != nil {
+		t.Fatal(err)
+	}
+	storedPlan, err := decodePlanSources(planJSON)
+	if shown := ProjectPlan(PlanSource(planSource), storedPlan); err != nil || planSource != string(PlanSourceAntigravityStatusLine) ||
+		shown.State != PlanRawOnly || shown.Name != "Tier One" {
+		t.Fatalf("stored plan = %q from %q, shown %+v: %v", planJSON, planSource, shown, err)
+	}
+	// A name that repeats the account address is stored as rejected, not as absent.
+	capture(begin(), `{"email":"first.owner@example.invalid","plan_tier":"first.owner","quota":{"slot":{"remaining_fraction":0.5},"keep":{"remaining_amount":10}}}`, WriteCommitted)
+	if err := core.DB.QueryRowContext(ctx, `SELECT plan_sources_json FROM quota_identities WHERE client='antigravity'`).Scan(&planJSON); err != nil {
+		t.Fatal(err)
+	}
+	storedPlan, err = decodePlanSources(planJSON)
+	if shown := ProjectPlan(PlanSourceAntigravityStatusLine, storedPlan); err != nil || strings.Contains(planJSON, "first") ||
+		shown.State != PlanMissing || shown.Reason != PlanUnsafeValue || len(shown.Raw) != 0 {
+		t.Fatalf("rejected plan = %q, shown %+v: %v", planJSON, shown, err)
 	}
 	capture(begin(), `{"quota":`, WriteCommitted)
 	if u := check(0, "", 2); u.Envelope.Failure != ReasonParseFailed || u.Detail != DetailShapeInvalid {
@@ -412,4 +434,164 @@ func TestAntigravityStatusLineMergesAcceptedWindowOrder(t *testing.T) {
 		WriteCommitted, reading{25, fourth}, reading{31, fifth}, reading{13, fifth})
 	check(first, `{"quota":{"new":{"remaining_amount":98},"second":{"remaining_amount":97}}}`,
 		WriteDropped, reading{25, fourth}, reading{31, fifth}, reading{13, fifth})
+}
+
+// The 1.5.26 fixture keeps the field names and value types of a real status
+// line; every value is synthetic.
+func TestAntigravityStatusLineNamesKnownBucketsAndDropsEpochResets(t *testing.T) {
+	data, err := os.ReadFile("testdata/antigravity/statusline-1.5.26.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 8, 5, 54, 50, 0, time.UTC)
+	frame, err := parseAntigravityStatusLineV1(data, at)
+	if err != nil || len(frame.windows) != 4 {
+		t.Fatalf("windows=%d, err=%v", len(frame.windows), err)
+	}
+	for i, want := range []struct {
+		native, label string
+		minutes       int
+		reset         time.Time
+	}{
+		{"3p-5h", "Claude and GPT", 300, time.Time{}},
+		{"3p-weekly", "Claude and GPT", 10080, time.Time{}},
+		{"gemini-5h", "Gemini", 300, time.Date(2026, 12, 8, 10, 54, 49, 0, time.UTC)},
+		{"gemini-weekly", "Gemini", 10080, time.Date(2026, 12, 13, 4, 22, 30, 0, time.UTC)},
+	} {
+		w := frame.windows[i]
+		if w.WindowKey != fmt.Sprintf("agy:%x", sha256.Sum256([]byte(want.native))) || w.Label != want.label ||
+			w.WindowMinutes != want.minutes || w.WindowMinutesReason != "" || !w.ResetsAt.Equal(want.reset) || !w.UsedPercentKnown {
+			t.Fatalf("%s = %+v", want.native, w)
+		}
+	}
+	for _, tc := range []struct {
+		bucket string
+		reset  time.Time
+	}{
+		// Zero seconds without a reset time is still an absent reset.
+		{`{"remaining_fraction":1,"reset_in_seconds":0}`, time.Time{}},
+		{`{"remaining_fraction":1,"reset_in_seconds":1}`, at.Add(time.Second)},
+		// An epoch reset time is not replaced by the seconds beside it.
+		{`{"remaining_fraction":1,"reset_in_seconds":90,"reset_time":"1970-01-01T00:00:00Z"}`, time.Time{}},
+		{`{"remaining_fraction":1,"reset_time":"1969-12-31T23:59:59Z"}`, time.Time{}},
+	} {
+		frame, err := parseAntigravityStatusLineV1([]byte(`{"quota":{"gemini-5h":`+tc.bucket+`}}`), at)
+		if err != nil || len(frame.windows) != 1 || !frame.windows[0].ResetsAt.Equal(tc.reset) {
+			t.Fatalf("%s: %+v, %v", tc.bucket, frame.windows, err)
+		}
+	}
+	for _, name := range []string{"gemini", "gemini-", "-5h", "gemini-1h", "other-5h", "GEMINI-5h", "gemini-5h-extra", "3p-monthly"} {
+		if label, minutes, ok := antigravityBucketName(name); ok || label != "" || minutes != 0 {
+			t.Fatalf("%q named as %q, %d", name, label, minutes)
+		}
+		frame, err := parseAntigravityStatusLineV1([]byte(`{"quota":{"`+name+`":{"remaining_fraction":1}}}`), at)
+		if err != nil || len(frame.windows) != 1 || frame.windows[0].Label != "Quota window" ||
+			frame.windows[0].WindowMinutes != 0 || frame.windows[0].WindowMinutesReason != ReasonNotReported {
+			t.Fatalf("%q: %+v, %v", name, frame.windows, err)
+		}
+	}
+}
+
+// Antigravity plan names carry spaces ("Synthetic Tier" stands in for the real
+// one). Only Antigravity sources accept them; every other source keeps the
+// single-token rule.
+func TestAntigravityStatusLinePlanNameAllowsSingleSpaces(t *testing.T) {
+	data, err := os.ReadFile("testdata/antigravity/statusline-1.5.26.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 8, 5, 54, 50, 0, time.UTC)
+	frame, err := parseAntigravityStatusLineV1(data, at)
+	if err != nil || frame.plan != (planField{value: "Synthetic Tier"}) {
+		t.Fatalf("plan = %+v, err=%v", frame.plan, err)
+	}
+	encoded, err := encodePlanSources(PlanSourceAntigravityStatusLine, PlanSources{planTier: frame.plan})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := decodePlanSources(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []PlanSource{PlanSourceAntigravityStatusLine, PlanSourceAntigravityQuota} {
+		shown := ProjectPlan(source, stored)
+		if shown.State != PlanRawOnly || shown.Name != "Synthetic Tier" || len(shown.Raw) != 1 || shown.Raw[0].Field != "plan_tier" {
+			t.Fatalf("%s: %+v", source, shown)
+		}
+	}
+	// The same stored value under another client's source is refused.
+	if shown := ProjectPlan(PlanSourceClaudeAuthStatus, stored); shown.Reason != PlanUnsafeValue || len(shown.Raw) != 0 {
+		t.Fatalf("Claude source showed a spaced plan: %+v", shown)
+	}
+	if sanitizeIdentityPlan("Synthetic Tier", nil) != (planField{rejected: true}) {
+		t.Fatal("the shared plan rule accepted a space")
+	}
+	for raw, want := range map[string]planField{
+		"":                                  {},
+		"Pro":                               {value: "Pro"},
+		"Google AI Pro":                     {value: "Google AI Pro"},
+		" Pro":                              {rejected: true},
+		"Pro ":                              {rejected: true},
+		"AI  Pro":                           {rejected: true},
+		"AI\tPro":                           {rejected: true},
+		"AI\nPro":                           {rejected: true},
+		"AI <b>":                            {rejected: true},
+		"AI .Pro":                           {rejected: true},
+		strings.Repeat("a", 33):             {rejected: true},
+		"aaaaaaaaaaaaaaaa aaaaaaaaaaaaaaaa": {rejected: true},
+	} {
+		if got := sanitizeAntigravityPlan(raw, nil); got != want {
+			t.Errorf("%q = %+v, want %+v", raw, got, want)
+		}
+	}
+	// A short local part is matched only as a whole word, so each word is checked.
+	short, err := parseAntigravityStatusLineV1([]byte(`{"email":"jo@example.invalid","plan_tier":"Jo Pro","quota":{}}`), at)
+	if err != nil || short.plan != (planField{rejected: true}) {
+		t.Fatalf("plan repeating a short local part = %+v, err=%v", short.plan, err)
+	}
+	if clean, err := parseAntigravityStatusLineV1([]byte(`{"email":"jo@example.invalid","plan_tier":"Join Pro","quota":{}}`), at); err != nil || clean.plan.value != "Join Pro" {
+		t.Fatalf("plan that only contains the short local part = %+v, err=%v", clean.plan, err)
+	}
+	// A plan name that repeats the account address is not stored.
+	leak, err := parseAntigravityStatusLineV1([]byte(`{"email":"subject@example.invalid","plan_tier":"Plan subject","quota":{}}`), at)
+	if err != nil || leak.plan != (planField{rejected: true}) {
+		t.Fatalf("plan repeating the address = %+v, err=%v", leak.plan, err)
+	}
+}
+
+// The pool label AgentDeck names itself is translated by the App and the
+// Widget. Renaming it here without their tables would silently show English.
+func TestAntigravityOwnWindowLabelIsKnownToTheDesktopTranslations(t *testing.T) {
+	label, _, ok := antigravityBucketName("3p-5h")
+	if !ok || label == "" {
+		t.Fatal("3p-5h has no label")
+	}
+	macos := filepath.Join("..", "..", "apps", "macos")
+	wire, err := os.ReadFile(filepath.Join(macos, "AgentDeckShared", "DesktopWire.swift"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wire), fmt.Sprintf("ownLabels: Set<String> = [%q]", label)) {
+		t.Errorf("QuotaWindowName.ownLabels does not list %q", label)
+	}
+	for _, catalog := range []string{"AgentDeckApp", "AgentDeckWidget"} {
+		raw, err := os.ReadFile(filepath.Join(macos, catalog, "Localizable.xcstrings"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var table struct {
+			Strings map[string]struct {
+				Localizations map[string]struct {
+					StringUnit struct{ Value string } `json:"stringUnit"`
+				} `json:"localizations"`
+			} `json:"strings"`
+		}
+		if err := json.Unmarshal(raw, &table); err != nil {
+			t.Fatal(err)
+		}
+		entry := table.Strings[label].Localizations
+		if entry["en"].StringUnit.Value != label || entry["zh-Hans"].StringUnit.Value == "" || entry["zh-Hans"].StringUnit.Value == label {
+			t.Errorf("%s: %q is not translated: %+v", catalog, label, entry)
+		}
+	}
 }

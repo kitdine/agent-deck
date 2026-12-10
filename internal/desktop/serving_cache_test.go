@@ -174,8 +174,24 @@ func TestServingSnapshotPrivacyCorruptionPermissionAndLimit(t *testing.T) {
 	if _, err = s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
 		t.Fatalf("corrupt cache accepted: %v", err)
 	}
+	// A document written before the projected content changed is not read.
+	older := document
+	older.ContentVersion--
+	stale, err := json.Marshal(older)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, stale, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
+		t.Fatalf("cache of an older projection accepted: %v", err)
+	}
 	if err = os.WriteFile(path, original, 0600); err != nil {
 		t.Fatal(err)
+	}
+	if _, err = s.ReadServingSnapshot(ctx); err != nil {
+		t.Fatalf("restored cache refused: %v", err)
 	}
 	prepared.Payload.Warnings = []string{strings.Repeat("x", servingMaxBytes)}
 	if _, err = encodeServingSnapshot(prepared); !errors.Is(err, ErrServingTooLarge) {

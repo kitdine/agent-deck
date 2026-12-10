@@ -31,11 +31,29 @@ SET status=?1,completed_at=COALESCE(completed_at,?2)
 WHERE activity_key=?3 AND client='antigravity' AND tool_name=?4 AND started_at=?5
 AND (status IN ('','started') OR (status=?1 AND completed_at IS NULL AND ?2 IS NOT NULL))`
 
+// A replay names the model of a call stored without one, or under the
+// internal enum a client wrote in place of a name. A stored name stays.
+const nameAntigravityToolReplaySQL = `UPDATE usage_tool_calls SET model=?1
+WHERE activity_key=?2 AND client='antigravity' AND tool_name=?3 AND started_at=?4
+AND (model='' OR substr(model,1,6)='MODEL_')`
+
+// A stored Antigravity turn is step_index + 1. Together with the accepted
+// request's source, session and instant it identifies the request's tools.
+const nameAntigravityRequestToolsSQL = `UPDATE usage_tool_calls SET model=?1
+WHERE (activity_key, tool_name) IN (
+  SELECT activity_key, tool_name FROM usage_tool_calls
+  WHERE client='antigravity' AND session_id=?2 AND turn_index=?3 AND source_path=?4 AND started_at=?5
+)
+AND client='antigravity' AND started_at=?5 AND (model='' OR substr(model,1,6)='MODEL_')`
+
+const lookupAntigravityToolRequestModelSQL = `SELECT model FROM usage_events
+WHERE event_key=? AND client='antigravity' AND session_id=? AND turn_index=? AND source_path=? AND event_at=?`
+
 type ingestionStatements struct{ statements map[string]*sql.Stmt }
 
 func prepareIngestion(ctx context.Context, tx *sql.Tx) (*ingestionStatements, error) {
 	p := &ingestionStatements{statements: make(map[string]*sql.Stmt)}
-	for _, q := range []string{lookupUsageEventSQL, upsertUsageEventSQL, upsertRequestFactsSQL, deleteRequestFactsSQL, lookupToolActivitySQL, startToolActivitySQL, deleteToolFilesSQL, upsertToolFileSQL, completeToolActivitySQL, completeAntigravityToolReplaySQL} {
+	for _, q := range []string{lookupUsageEventSQL, upsertUsageEventSQL, upsertRequestFactsSQL, deleteRequestFactsSQL, lookupToolActivitySQL, startToolActivitySQL, deleteToolFilesSQL, upsertToolFileSQL, completeToolActivitySQL, completeAntigravityToolReplaySQL, nameAntigravityToolReplaySQL, nameAntigravityRequestToolsSQL, lookupAntigravityToolRequestModelSQL} {
 		s, e := tx.PrepareContext(ctx, q)
 		if e != nil {
 			p.Close()

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -370,10 +371,16 @@ func trimStatsBlankLines(lines []string) []string {
 
 func (r statsTextRenderer) responsiveCoverageLines(width int) []string {
 	if pricing := r.report.Totals.Pricing; pricing != nil {
-		if len(pricing.UnpricedModels) == 0 {
+		// The pricing list names models only, so usage recorded without a
+		// model is taken from the per-client rows and named in words.
+		named := pricing.UnpricedModels
+		if slices.ContainsFunc(r.report.UnpricedModels, func(m usage.StatsUnpricedModel) bool { return m.Model == "" }) {
+			named = append([]string{modelNotRecordedText}, named...)
+		}
+		if len(named) == 0 {
 			return nil
 		}
-		names := unpricedModelText(pricing.UnpricedModels)
+		names := unpricedModelText(named)
 		lines := statsWrap("UNPRICED "+names, width)
 		for i := range lines {
 			lines[i] = r.style(lines[i], usageColorWarning)
@@ -390,7 +397,7 @@ func (r statsTextRenderer) responsiveCoverageLines(width int) []string {
 	}
 	lines = append(lines, "", r.style("UNPRICED MODELS", usageColorWarning))
 	for _, model := range shown {
-		entry := fmt.Sprintf("%s/%s · %s", statsTitle(model.Client), model.Model, strings.Join(model.Components, ", "))
+		entry := fmt.Sprintf("%s/%s · %s", statsTitle(model.Client), shownModelName(model.Model), strings.Join(model.Components, ", "))
 		lines = append(lines, statsWrap(entry, width)...)
 	}
 	return append(lines, r.topNFooterLine(len(r.report.UnpricedModels), len(shown), "unpriced models")...)

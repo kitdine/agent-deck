@@ -363,7 +363,7 @@ node tools/antigravity-specimens.mjs --check
 命令对共享组件做几何、文字对比度和状态检查，绑定所用源码和生成图的 SHA-256。
 手动动作、捕获、配置和身份均使用合成状态，不调用 `agy`、SQLite 或 App Group。
 入口、用例和导出文件逐项列于
-[标本 manifest](../docs/topics/antigravity-support/ux/prototype/manifest.json)。
+[标本 manifest](../docs/archive/topics/antigravity-support/ux/prototype/manifest.json)。
 菜单栏图可为展示状态而展开滚动内容，Widget 标本画布采用 155×155、338×155、338×354。
 
 ## 菜单栏条件总览（v0.8.0 菜单栏改版）
