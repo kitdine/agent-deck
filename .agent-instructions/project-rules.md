@@ -295,7 +295,11 @@ labeled as examples.
   database rows, so treat the snapshot and every clone as sensitive local data.
   The snapshot is read-only and
   user-immutable; work on a disposable `real-corpus.sh clone` copy pointed to
-  by `HOME` and `--state-dir`, and delete the copy afterwards. The user's
+  by `HOME` and `--state-dir`, and delete the copy afterwards. A
+  `--with-state` clone rewrites stored source paths from the frozen home to the
+  clone's home, so acceptance never opens live files; clone inodes differ, so
+  sources re-fingerprint. A clone that exits 3 with a `PARTIAL` file is not
+  full-coverage acceptance. The user's
   approval to create the corpus (2026-12-10) covers reading clones of it for
   acceptance and review; reading live client data still needs its own
   approval. Its `baseline.json` holds raw facts computed without AgentDeck code;

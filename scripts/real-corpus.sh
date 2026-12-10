@@ -206,7 +206,8 @@ cmd_freeze() {
   jq -n --arg id "$id" --arg started "$started" --arg sealed "$(date -u +%FT%TZ)" \
     --arg host "$(scutil --get LocalHostName 2>/dev/null || hostname -s)" \
     --rawfile absent <(cat "$snap/.absent" 2>/dev/null || true) \
-    '{id:$id, started:$started, sealed:$sealed, host:$host,
+    --arg source_home "$src_home" \
+    '{id:$id, started:$started, sealed:$sealed, host:$host, source_home:$source_home,
       layout:{home:"home/ — use as HOME", state:"state/.agentdeck — prior AgentDeck state for upgrade runs", reference:"reference/ — T3 projections, cross-check only"},
       absent:($absent|split("\n")|map(select(.!="")))}' >"$snap/corpus.json"
   rm -f "$snap/.absent"
@@ -226,29 +227,42 @@ cmd_verify() {
 }
 
 cmd_clone() {
-  local id=${1:-} dest=${2:-} with_state=${3:-}
-  if [[ "$id" == /* || "$id" == ./* ]]; then with_state=$dest; dest=$id; id=; fi
-  [[ -n "$dest" ]] || die "usage: clone [ID] DEST [--with-state]"
+  local with_state="" a
+  local -a pos=()
+  for a in "$@"; do
+    if [[ "$a" == --with-state ]]; then with_state=1; else pos+=("$a"); fi
+  done
+  local id dest
+  case ${#pos[@]} in
+    1) id=""; dest=${pos[0]} ;;
+    2) id=${pos[0]}; dest=${pos[1]} ;;
+    *) die "usage: clone [ID] DEST [--with-state]" ;;
+  esac
   [[ ! -e "$dest" ]] || die "destination exists: $dest"
-  local s; s=$(resolve "$id")
+  local s
+  s=$(resolve "$id") || exit 1
   mkdir -p "$dest"
+  dest=$(cd "$dest" && pwd -P)
   /bin/cp -c -R "$s/home" "$dest/home"
   chflags -R nouchg "$dest"; chmod -R u+w "$dest"
-  if [[ "$with_state" == --with-state && -d "$s/state/.agentdeck" ]]; then
+  local partial=""
+  if [[ -n "$with_state" && -d "$s/state/.agentdeck" ]]; then
     /bin/cp -c -R "$s/state/.agentdeck" "$dest/home/.agentdeck"
-    chflags -R nouchg "$dest/home/.agentdeck"
+    chflags -R nouchg "$dest/home/.agentdeck"; chmod -R u+w "$dest/home/.agentdeck"
+    chmod 700 "$dest/home/.agentdeck"
+    relocate_state "$s" "$dest"
   fi
-  chmod -R u+w "$dest"
-  chmod 700 "$dest/home/.agentdeck" 2>/dev/null || true
   # An Antigravity summary may name its root by absolute path (cli-design
   # allows it). Such a value still points at the frozen home and AgentDeck
-  # rejects that whole summary DB under the clone's HOME. The data stays as
+  # rejects that whole summary DB under the clone's HOME. A summary DB that
+  # cannot be inspected is not a confirmed zero either. The data stays as
   # frozen, so the clone is marked partial and the command fails: it must not
   # pass as full Antigravity acceptance.
-  local db abs partial=""
+  local db abs
   while IFS= read -r -d '' db; do
-    abs=$(sqlite3 "$db" "select count(*) from conversation_summaries where substr(app_data_dir,1,1)='/'" 2>/dev/null || echo 0)
-    if [[ "$abs" != 0 ]]; then
+    if ! abs=$(sqlite3 "$db" "select count(*) from conversation_summaries where substr(app_data_dir,1,1)='/'" 2>/dev/null) || [[ ! "$abs" =~ ^[0-9]+$ ]]; then
+      partial+="${db#"$dest"/}: summary DB could not be inspected"$'\n'
+    elif [[ "$abs" != 0 ]]; then
       partial+="${db#"$dest"/}: $abs absolute app_data_dir value(s); unreadable under this clone's HOME"$'\n'
     fi
   done < <(find "$dest/home" -name conversation_summaries.db -print0)
@@ -257,18 +271,53 @@ cmd_clone() {
   echo "state-dir=$dest/home/.agentdeck"
   if [[ -n "$partial" ]]; then
     printf '%s' "$partial" >"$dest/PARTIAL"
-    printf 'PARTIAL: Antigravity coverage is incomplete in this clone (see %s):\n%s' "$dest/PARTIAL" "$partial" >&2
+    printf 'PARTIAL: coverage is incomplete in this clone (see %s):\n%s' "$dest/PARTIAL" "$partial" >&2
     exit 3
   fi
 }
 
+# Prior AgentDeck state stores absolute source paths under the frozen home.
+# Left alone they would make acceptance open live files. In the disposable
+# clone only, every column named *path that starts with the frozen home is
+# rewritten to the clone's home; anything left over marks the clone partial.
+# Project directories and document text are content, not sources, and stay.
+relocate_state() {
+  local s=$1 dest=$2 old new db t c left
+  old=$(jq -r '.source_home // empty' "$s/corpus.json")
+  [[ -n "$old" ]] || old=$HOME
+  new=$dest/home
+  for db in "$dest/home/.agentdeck"/*.sqlite3; do
+    [[ -s "$db" ]] || continue
+    local sql="BEGIN;"
+    while IFS='|' read -r t c; do
+      sql+="UPDATE \"$t\" SET \"$c\" = '$new' || substr(\"$c\", $(( ${#old} + 1 ))) WHERE substr(\"$c\", 1, $(( ${#old} + 1 ))) = '$old/';"
+    done < <(sqlite3 "$db" "select m.name, p.name from sqlite_master m, pragma_table_info(m.name) p
+      where m.type='table' and m.name not like 'sqlite_%' and m.sql not like '%VIRTUAL TABLE%'
+        and (p.name = 'path' or p.name like '%\_path' escape '\')")
+    sql+="COMMIT;"
+    sqlite3 "$db" "$sql" || { partial+="${db#"$dest"/}: source path relocation failed"$'\n'; continue; }
+    while IFS='|' read -r t c; do
+      left=$(sqlite3 "$db" "select count(*) from \"$t\" where substr(\"$c\", 1, $(( ${#old} + 1 ))) = '$old/'") || left=unknown
+      if [[ "$left" != 0 ]]; then partial+="${db#"$dest"/}: $t.$c still names the frozen home ($left)"$'\n'; fi
+    done < <(sqlite3 "$db" "select m.name, p.name from sqlite_master m, pragma_table_info(m.name) p
+      where m.type='table' and m.name not like 'sqlite_%' and m.sql not like '%VIRTUAL TABLE%'
+        and (p.name = 'path' or p.name like '%\_path' escape '\')")
+  done
+}
+
 # Independent raw facts. Deliberately shares no code with AgentDeck: a mismatch
 # is a question to explain, not automatically an AgentDeck defect.
-cmd_baseline() { baseline_at "$(resolve "${1:-}")"; }
+cmd_baseline() {
+  local s
+  s=$(resolve "${1:-}") || exit 1
+  [[ -n "$s" ]] || die "no snapshot resolved"
+  baseline_at "$s"
+}
 
 baseline_at() {
   need jq; need sqlite3
   local s=$1
+  [[ -n "$s" && -d "$s/home" ]] || die "baseline: not a snapshot directory: ${s:-<empty>}"
   local h=$s/home tmp
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/real-corpus-baseline.XXXXXX")
 
