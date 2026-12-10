@@ -303,3 +303,66 @@ Completion gate: VERIFIED
 **VC-SO-R3-F1 closed**。全文不再含本机绝对路径。Round 8 至 10 的八项发现全部关闭，本轮没有新发现。四项 L0 检查退出 0。没有重评本轮未改动的章节，没有运行测试。
 
 CEv1 对内容状态 `13b992a00b57ab7ec8e40bf001c4dc97a7c1961f0a96308924967d96cb668a7b` 返回 VERIFIED，三项准则全部通过。评审通过后主控勾选文档矩阵的 Review 格，除此之外提交内容与评审的 blob 相同。
+
+## Round 12 — 2026-12-09
+
+### 📋 独立文档评审
+
+📊 综合评分 7/10
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+请求 `v0100-contract-amend-fix-lines-review-r1`，冷会话，Claude Code 的 Claude Opus 5.5，只读，评审自报档位 low。作者是 Claude Code 的 Claude Sonnet 5.5，请求 `v0100-contract-amend-fix-lines-02`。独立依据：评审与作者模型不同、会话不同，评审没有参与修订；Antigravity 的 Gemini 周额度只剩 2%，没有其他可用 harness。HEAD `22bca8d9`，候选未提交，只改本契约 `tasks.md`。修订内容：纳入 Lane A 修复线 `ad-eu0w` 与 `ad-0zhl`，补记 `ad-iw8e` 与 ACP 任务 4 的交付提交，按实际文件交集改写「无重叠」表述，联合验收新增第 7、8 点。
+
+### 发现
+
+- **VCA-R1-F1 · P2 · open**。`ad-iw8e` 成员行仍写修复记录待落地，与同文「已落地」矛盾。
+- **VCA-R1-F2 · P2 · open**。Core Schema 段落的全称句无据覆盖了尚未提交的 `ad-0zhl`，也没有收录 `ad-iw8e`、`ad-eu0w` 修复记录里已有的不变声明。
+- **VCA-R1-F3 · P3 · open**。「合并时会冲突」预告的出处写成两份修复记录，实际只出现在 `watch-stale-inventory-scan` 记录的两轮评审小节与 Beads `ad-eu0w` 的评论里。
+- **VCA-R1-F4 · P3 · open**。联合验收第 7 点比第 6 点少一句交集复核。
+- **VCA-R1-F5 · P3 · open**。两条新成员行复述了缺陷机制。
+- **VCA-R1-F6 · P3 · open**。一句话把提交 `c0ffcb2c` 的写入动作说成用户决定；`ad-0zhl` 的用户原话在 Beads 里只有转述。
+
+### 已核实
+
+各提交存在且与分支头一致；ACP 任务 1 至 4 与提交的对应、各修复的改动文件属实；六组 `git merge-tree --write-tree` 全部无冲突，文件级交集只有 `a0fbf606` 与会话树 `9245bb1c` 共用的 `cmd/agentdeck/main.go`。成员范围、串行顺序、用户原话与授权边界未被改动。三项文档检查退出 0。
+
+## Round 13 — 2026-12-09
+
+### 📋 独立复评
+
+📊 综合评分 9/10
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+同一评审线程与模型，只读，评审自报档位 low；独立依据同 Round 12。HEAD `22bca8d9`，候选 blob `940316c69a26404eda58fb6fa6e54a45185efa7b`。
+
+### 上一轮发现的处置
+
+VCA-R1-F1 至 F6 全部 closed：成员行与 Core Schema 段落按现状改写并逐成员给出依据，预告出处改正，第 7 点补上交集复核，成员行压缩为标题级标识。`ad-0zhl` 的用户原话「都纳入本版」与出处已由主控补记到 Beads。
+
+### 新发现
+
+- **VCA-R2-F1 · P3 · open**。差异区间写法前后不一致：一处仍是两点区间，另一处把三点差异说成相对 `fe82b2f9`，实际比较的是各自的 merge-base。结论成立，但按字面重核会得出并不存在的共同文件。
+
+评审另提醒：契约里 `ad-eu0w` 修复记录「尚未提交」是过渡状态，记录提交后要同步改写。
+
+## Round 14 — 2026-12-09
+
+### 📋 独立复评
+
+📊 综合评分 9.5/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+同一评审线程与模型，只读，评审自报档位 low；独立依据同 Round 12。HEAD `22bca8d9`，候选 blob `2351f2093cccc3c4a78c805db0fad9380974d47e`，评审开始与结束时相同，主控提交前复核一致。
+
+**VCA-R2-F1 closed**。两处差异区间统一为三点写法，并注明 ACP 与会话树的 merge-base 分别是 `72bf95ea`、`3f5530da`，评审用 `git merge-base` 核对一致。过渡句已换成事实：`ad-eu0w` 修复记录的交集核对一节以 `68d4abbd` 提交并推送，只改修复记录，代码与测试仍是 `a0fbf606` 的内容；评审逐行核对了该记录对 ACP、会话树与扫描修复的交集转述。装配后的语义核对仍写作未执行。本轮没有新发现，三项文档检查退出 0。
+
+`ad-0zhl` 的改动文件与 Core Schema 结论仍待其修复记录落地，契约如实写作不作结论。CEv1 对内容状态 `0f3d2b638f62e4914dc1c353f53db8fa8f45c32e09f37b557926786b6cc8d02a` 三项准则全部通过。
