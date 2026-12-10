@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -565,25 +564,71 @@ func TestServingAdmissionSealsCapabilityAndUpgradesPendingRound(t *testing.T) {
 	}
 }
 
-func TestLocalServingRejectsIncompatibleSealedRound(t *testing.T) {
-	root := t.TempDir()
-	r := newRound(root)
+func TestLocalServingQueuesFollowUpForSealedRound(t *testing.T) {
+	home := t.TempDir()
+	root, _, err := prepareStateRoot(filepath.Join(home, ".agentdeck"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newRound(home)
 	r.inventoryOnce.Do(func() { close(r.inventoryObserved) })
 	r.registerOwner("cli", false)
+	r.onTerminal = func(Result) error { return completeLocalRound(root, r) }
 	localRounds.Lock()
 	localRounds.byState[root] = r
 	localRounds.Unlock()
-	defer func() { localRounds.Lock(); delete(localRounds.byState, root); localRounds.Unlock() }()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer func() {
+		localRounds.Lock()
+		delete(localRounds.byState, root)
+		delete(localRounds.pending, root)
+		localRounds.Unlock()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	_, err := localServingRequest(ctx, root, root, ScopeBoth, nil, nil, true, func(desktop.ServingSnapshot) { t.Error("unexpected publication") })
-	if err == nil || errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected explicit capability rejection: %v", err)
+	type outcome struct {
+		result Result
+		err    error
+	}
+	queued := make(chan struct{})
+	var queuedOnce sync.Once
+	done := make(chan outcome, 1)
+	go func() {
+		res, reqErr := localServingRequest(ctx, root, home, ScopeBoth, nil, func(Progress) {
+			queuedOnce.Do(func() { close(queued) })
+		}, true, func(desktop.ServingSnapshot) {})
+		done <- outcome{result: res, err: reqErr}
+	}()
+	select {
+	case <-queued:
+	case <-ctx.Done():
+		r.complete()
+		t.Fatal("serving request was not admitted")
+	}
+	localRounds.Lock()
+	followUp := localRounds.pending[root]
+	localRounds.Unlock()
+	if followUp == nil || followUp == r {
+		r.complete()
+		t.Fatalf("expected serving follow-up round queued behind sealed round, got %v", followUp)
 	}
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if r.serving || !r.cliObligation || len(r.appOwners) != 0 {
-		t.Fatal("rejection changed accepted round")
+	sealedUntouched := !r.serving && r.cliObligation && len(r.appOwners) == 0
+	r.mu.RUnlock()
+	if !sealedUntouched {
+		r.complete()
+		t.Fatal("follow-up queueing changed sealed accepted round")
+	}
+	followUp.mu.RLock()
+	followUpServing := followUp.serving
+	followUp.mu.RUnlock()
+	if !followUpServing {
+		r.complete()
+		t.Fatal("queued follow-up round did not retain serving capability")
+	}
+	r.complete()
+	out := <-done
+	if out.err != nil || out.result.RoundID != followUp.id || out.result.Usage.State != "completed" || out.result.Session.State != "completed" {
+		t.Fatalf("serving follow-up outcome=%+v err=%v", out.result, out.err)
 	}
 }
 
