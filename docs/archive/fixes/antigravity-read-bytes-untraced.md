@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-09
+retired: 2026-12-10
 ---
 
 # 缺陷：性能跟踪 scan.end 的 read_bytes 对 Antigravity 来源恒为 0
