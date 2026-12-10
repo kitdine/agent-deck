@@ -24,13 +24,18 @@ need() { command -v "$1" >/dev/null || die "missing tool: $1"; }
 resolve() {
   local id=${1:-}
   if [[ -z "$id" || "$id" == latest ]]; then
-    id=$(find "$root" -mindepth 1 -maxdepth 1 -type d -name '20*' 2>/dev/null | sort | tail -1)
-    [[ -n "$id" ]] || die "no snapshot under $root"
+    id=$(find "$root" -mindepth 1 -maxdepth 1 -type d -name '20*' 2>/dev/null | sort |
+      while read -r d; do if is_sealed "$d"; then echo "$d"; fi; done | tail -1)
+    [[ -n "$id" ]] || die "no sealed snapshot under $root"
     id=$(basename "$id")
   fi
-  [[ -f "$root/$id/corpus.json" ]] || die "not a sealed snapshot: $root/$id"
+  is_sealed "$root/$id" || die "not a sealed snapshot: $root/$id"
   printf '%s\n' "$root/$id"
 }
+
+# A snapshot counts only once sealing finished: the top directory is flagged
+# last, after its contents, so an in-progress freeze is never accepted.
+is_sealed() { [[ -f "$1/corpus.json" ]] && [[ "$(stat -f %Sf "$1")" == *uchg* ]]; }
 
 # clone_path SRC DEST: copy-on-write clone of a file or directory tree, keeping
 # relative layout. Missing sources are recorded, not fatal.
@@ -140,7 +145,11 @@ clone_agentdeck_state() {
 
 # Read-only plus the user-immutable flag: even the owner cannot change, add or
 # delete files by accident. Removing a snapshot needs chflags -R nouchg first.
-seal() { chmod -R a-w "$1"; chflags -R uchg "$1"; }
+seal_contents() {
+  find "$1" -mindepth 1 -exec chmod a-w {} +
+  find "$1" -mindepth 1 -exec chflags uchg {} +
+}
+seal() { seal_contents "$1"; chmod a-w "$1"; chflags uchg "$1"; }
 
 write_manifest() {
   (cd "$snap" && find . -type f ! -name MANIFEST.sha256 ! -name corpus.json ! -name baseline.json -print0 |
@@ -154,13 +163,16 @@ cmd_freeze() {
   mkdir -p "$root"; chmod 700 "$root"
   # mkdir is the reservation: a concurrent freeze in the same second fails
   # here, before it owns anything, and its cleanup never touches this path.
-  mkdir "$root/$id" || die "snapshot $id already exists; retry"
-  snap=$root/$id
+  # Work happens in a hidden staging directory that discovery ignores; it is
+  # published under its ID only after its contents are sealed.
+  [[ ! -e "$root/$id" ]] || die "snapshot $id already exists; retry"
+  mkdir "$root/.staging-$id" || die "snapshot $id is already being frozen; retry"
+  snap=$root/.staging-$id
   work=$(mktemp -d "${TMPDIR:-/tmp}/real-corpus.XXXXXX")
   sealed=0
   # An unsealed partial snapshot this process reserved is removed: only
   # sealed snapshots may exist.
-  trap 'rm -rf "$work"; if [[ ${sealed:-1} == 0 && -n "${snap:-}" && -d "$snap" ]]; then chmod -R u+w "$snap"; rm -rf "$snap"; fi' EXIT
+  trap 'rm -rf "$work"; if [[ ${sealed:-1} == 0 && -n "${snap:-}" && -d "$snap" ]]; then chflags -R nouchg "$snap"; chmod -R u+w "$snap"; rm -rf "$snap"; fi' EXIT
   local h=$snap/home started
   started=$(date -u +%FT%TZ)
 
@@ -199,9 +211,12 @@ cmd_freeze() {
       absent:($absent|split("\n")|map(select(.!="")))}' >"$snap/corpus.json"
   rm -f "$snap/.absent"
   write_manifest
-  cmd_baseline "$id"
-  seal "$snap"
+  baseline_at "$snap"
+  seal_contents "$snap"
+  mv "$snap" "$root/$id" || die "could not publish snapshot $id"
+  snap=$root/$id
   sealed=1
+  chmod a-w "$snap"; chflags uchg "$snap"
   echo "sealed $snap"
 }
 
@@ -227,24 +242,33 @@ cmd_clone() {
   chmod 700 "$dest/home/.agentdeck" 2>/dev/null || true
   # An Antigravity summary may name its root by absolute path (cli-design
   # allows it). Such a value still points at the frozen home and AgentDeck
-  # rejects it under the clone's HOME. The data stays as frozen; say so.
-  local db abs
+  # rejects that whole summary DB under the clone's HOME. The data stays as
+  # frozen, so the clone is marked partial and the command fails: it must not
+  # pass as full Antigravity acceptance.
+  local db abs partial=""
   while IFS= read -r -d '' db; do
     abs=$(sqlite3 "$db" "select count(*) from conversation_summaries where substr(app_data_dir,1,1)='/'" 2>/dev/null || echo 0)
     if [[ "$abs" != 0 ]]; then
-      echo "warning: $abs absolute app_data_dir value(s) in ${db#"$dest"/}; that summary DB is unreadable under this clone's HOME" >&2
+      partial+="${db#"$dest"/}: $abs absolute app_data_dir value(s); unreadable under this clone's HOME"$'\n'
     fi
   done < <(find "$dest/home" -name conversation_summaries.db -print0)
   echo "corpus=$(basename "$s")"
   echo "HOME=$dest/home"
   echo "state-dir=$dest/home/.agentdeck"
+  if [[ -n "$partial" ]]; then
+    printf '%s' "$partial" >"$dest/PARTIAL"
+    printf 'PARTIAL: Antigravity coverage is incomplete in this clone (see %s):\n%s' "$dest/PARTIAL" "$partial" >&2
+    exit 3
+  fi
 }
 
 # Independent raw facts. Deliberately shares no code with AgentDeck: a mismatch
 # is a question to explain, not automatically an AgentDeck defect.
-cmd_baseline() {
+cmd_baseline() { baseline_at "$(resolve "${1:-}")"; }
+
+baseline_at() {
   need jq; need sqlite3
-  local s; s=$(resolve "${1:-}")
+  local s=$1
   local h=$s/home tmp
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/real-corpus-baseline.XXXXXX")
 
@@ -319,7 +343,7 @@ cmd_baseline() {
 
 cmd_list() {
   find "$root" -mindepth 1 -maxdepth 1 -type d -name '20*' 2>/dev/null | sort | while read -r d; do
-    printf '%s\t%s\n' "$(basename "$d")" "$(jq -r .sealed "$d/corpus.json" 2>/dev/null || echo unsealed)"
+    if is_sealed "$d"; then printf '%s\t%s\n' "$(basename "$d")" "$(jq -r .sealed "$d/corpus.json")"; fi
   done
 }
 
