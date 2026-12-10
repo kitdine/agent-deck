@@ -7,6 +7,28 @@ import (
 	"testing"
 )
 
+func TestAntigravityOpenConversationDBRejectsCombinedSidecarSuffix(t *testing.T) {
+	paths, err := NewAntigravityPaths(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(paths.Roots()[0], "conversations")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "sample.db-shm-wal")
+	if err := os.WriteFile(path, []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := paths.OpenConversationDB(path)
+	if file != nil {
+		_ = file.Close()
+	}
+	if !errors.Is(err, ErrAntigravityPath) {
+		t.Fatalf("OpenConversationDB(%q) = %v, want ErrAntigravityPath", filepath.Base(path), err)
+	}
+}
+
 func TestAntigravityPathAdmission(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("GEMINI_HOME", t.TempDir())
@@ -68,5 +90,87 @@ func TestAntigravityPathAdmission(t *testing.T) {
 	if f, err := paths.Open(roots[2]); err == nil {
 		_ = f.Close()
 		t.Fatal("opened linked root")
+	}
+}
+
+func TestAntigravityOpenConversationDBPaths(t *testing.T) {
+	paths, err := NewAntigravityPaths(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("synthetic"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(path string, admitted bool) {
+		t.Helper()
+		f, err := paths.OpenConversationDB(path)
+		if f != nil {
+			_ = f.Close()
+		}
+		if admitted && (f == nil || err != nil) || !admitted && (f != nil || err == nil) {
+			t.Errorf("OpenConversationDB(%q) admitted=%t, want %t (err=%v)", path, f != nil, admitted, err)
+		}
+	}
+	roots := paths.Roots()
+	for _, root := range roots {
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			path := AntigravityConversationDB(root, "valid", suffix)
+			create(path)
+			check(path, true)
+		}
+	}
+	dir := filepath.Join(roots[0], "conversations")
+	for _, path := range []string{
+		filepath.Join(t.TempDir(), ".gemini", "antigravity-cli", "conversations", "valid.db"),
+		filepath.Join(filepath.Dir(roots[0]), "unknown", "conversations", "valid.db"),
+		filepath.Join(roots[0], "other", "valid.db"),
+		filepath.Join(dir, "nested.db", "valid.db"),
+		filepath.Join(dir, "valid.sqlite"),
+		filepath.Join(dir, "...db"),
+		filepath.Join(dir, "invalid\\id.db"),
+		filepath.Join(dir, "valid.db-journal-wal"),
+	} {
+		create(path)
+		check(path, false)
+	}
+	check("conversations/valid.db", false)
+	check(dir+"/../conversations/valid.db", false)
+
+	target := filepath.Join(t.TempDir(), "outside.db")
+	create(target)
+	link := filepath.Join(dir, "linked.db")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	check(link, false)
+	hard := filepath.Join(dir, "hard.db")
+	if err := os.Link(target, hard); err != nil {
+		t.Fatal(err)
+	}
+	check(hard, false)
+
+	other, err := NewAntigravityPaths(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := other.Roots()[0]
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir, filepath.Join(root, "conversations")); err != nil {
+		t.Fatal(err)
+	}
+	f, err := other.OpenConversationDB(AntigravityConversationDB(root, "valid", ""))
+	if f != nil {
+		_ = f.Close()
+	}
+	if f != nil || err == nil {
+		t.Fatal("admitted a database through a symlinked parent")
 	}
 }

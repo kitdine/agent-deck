@@ -162,6 +162,14 @@ func (s antigravityCaptureState) signedOut() bool {
 	return s.identity == IdentitySignedOut || s.Invalidation == InvalidatedSignedOut || s.failure == ReasonSignedOut
 }
 
+// carriesProvenAccount reports whether windows read without an account keep
+// the one this generation's identity proved. The identity must be identified
+// under the installation's current key, and the client must not be signed out.
+func (s antigravityCaptureState) carriesProvenAccount(localKeyID string, signedOut bool) bool {
+	return !signedOut && s.identity == IdentityIdentified && s.baseline.correlation != "" &&
+		localKeyID != "" && s.baseline.keyID == localKeyID
+}
+
 func readAntigravityCaptureState(ctx context.Context, conn quotaSQL) (antigravityCaptureState, error) {
 	contextState, _, err := readClientQuotaContext(ctx, conn, ClientAntigravity)
 	s := antigravityCaptureState{ClaudeContext: contextState}
@@ -281,7 +289,15 @@ func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 	}
 	identityChanged := correlation != "" && at.After(s.identityAt)
 	if identityChanged {
-		if err := writeAntigravityIdentity(ctx, conn, at, frame.maskedEmail, correlation, keyID, PlanSourceAntigravityStatusLine, ""); err != nil {
+		// A rejected name is stored as rejected, as for the other clients.
+		plan := ""
+		if frame.plan != (planField{}) {
+			var err error
+			if plan, err = encodePlanSources(PlanSourceAntigravityStatusLine, PlanSources{planTier: frame.plan}); err != nil {
+				return false, gen, keyID, err
+			}
+		}
+		if err := writeAntigravityIdentity(ctx, conn, at, frame.maskedEmail, correlation, keyID, PlanSourceAntigravityStatusLine, plan); err != nil {
 			return false, gen, keyID, err
 		}
 	}
@@ -291,6 +307,12 @@ func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 	evidence := 0
 	if correlation != "" && (identityChanged || correlation == s.baseline.correlation && keyID == s.baseline.keyID) {
 		evidence = 1
+	}
+	// A frame without an e-mail keeps the account proven for this generation,
+	// as a usage read does; samples still need evidence of their own.
+	windowEvidence := evidence
+	if correlation == "" && s.carriesProvenAccount(keyID, s.signedOut()) {
+		windowEvidence = 1
 	}
 	var sample *antigravitySampleObservation
 	if frame.conversationID != "" && parseErr == nil {
@@ -302,7 +324,7 @@ func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 			sample.accountDigest, sample.keyID = correlation, keyID
 		}
 	}
-	changed, err := writeAntigravityFrame(ctx, conn, s, at, frame.windows, parseErr, evidence, sample)
+	changed, err := writeAntigravityFrame(ctx, conn, s, at, frame.windows, parseErr, windowEvidence, sample)
 	return changed || identityChanged, gen, keyID, err
 }
 

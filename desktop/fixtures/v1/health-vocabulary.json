@@ -1,5 +1,8 @@
 {
   "names": [
+    "antigravity_capture",
+    "antigravity_quota_delivery",
+    "claude_quota_delivery",
     "database",
     "database_integrity",
     "extensions",
@@ -7,6 +10,7 @@
     "installation",
     "launchservices",
     "managed_command_owner",
+    "model_not_recorded",
     "pending_operations",
     "price_provenance",
     "prices",

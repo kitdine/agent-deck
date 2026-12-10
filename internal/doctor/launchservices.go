@@ -88,9 +88,10 @@ func registrationCheck(d RegistrationDetails) Check {
 	if !d.Applicable {
 		code = "launchservices_not_applicable"
 	} else {
-		conflict, stale := false, false
+		provenConflict, stale := false, false
 		for _, src := range []*RegistrationSource{&d.Host, &d.Widget} {
 			var canonical *RegistrationEntry
+			sourceConflict := false
 			for _, entry := range src.Entries {
 				if entry.Canonical && entry.State == "canonical" {
 					copy := entry
@@ -124,20 +125,24 @@ func registrationCheck(d RegistrationDetails) Check {
 							e.State = "matching_build"
 						} else {
 							e.State = "different_build"
-							conflict = true
+							sourceConflict = true
 						}
 					}
 				default:
 					sourceFailure(src, "invalid_metadata")
 				}
 			}
+			provenConflict = provenConflict || sourceConflict && src.Complete
 		}
 		d.Complete = d.Host.Complete && d.Widget.Complete
+		// A source that was read completely and holds a different build beside its
+		// canonical bundle proves a conflict. An incomplete read of the other
+		// source must not hide it.
 		switch {
+		case provenConflict:
+			code = "launchservices_conflict"
 		case !d.Complete:
 			code = "launchservices_unknown"
-		case conflict:
-			code = "launchservices_conflict"
 		case stale:
 			code = "launchservices_stale"
 		}

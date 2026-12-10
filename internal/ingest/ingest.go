@@ -20,6 +20,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/platform"
 )
 
 const (
@@ -1173,7 +1175,10 @@ func fileGeneration(info os.FileInfo) (string, int64, bool) {
 	if !ok {
 		return info.Name(), 0, false
 	}
-	return fmt.Sprintf("%d:%d", stat.Dev, stat.Ino), statChangeTime(stat), true
+	// The device number is the one recorded for the state root's volume,
+	// which stays the same when the volume reports another after a restart.
+	// It is printed signed, as the platform's own type printed it before.
+	return fmt.Sprintf("%d:%d", int64(platform.SourceDevice(uint64(stat.Dev))), stat.Ino), statChangeTime(stat), true
 }
 
 func (c *Coordinator) Close() {

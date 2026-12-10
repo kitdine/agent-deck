@@ -948,7 +948,7 @@ private final class RecordingNotificationPoster: NotificationPosting, @unchecked
 }
 
 // Synthetic helper fixture. Production App code only opens and validates.
-private func createQuotaGuardFixture(_ root: URL, prefix: String = "quota-delivery") throws -> Int32 {
+private func createQuotaGuardFixture(_ root: URL, prefix: String = "quota-delivery", recordedDeviceOffset: UInt64 = 0, recordedInodeOffset: UInt64 = 0) throws -> Int32 {
 	let dir = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 	guard dir >= 0 else { throw POSIXError(.EIO) }
 	defer { close(dir) }
@@ -956,7 +956,7 @@ private func createQuotaGuardFixture(_ root: URL, prefix: String = "quota-delive
 	guard fd >= 0 else { throw POSIXError(.EIO) }
 	var info = stat()
 	guard fstat(fd, &info) == 0 else { close(fd); throw POSIXError(.EIO) }
-	let binding = [UInt64(bitPattern: Int64(info.st_dev)).bigEndian, UInt64(info.st_ino).bigEndian]
+	let binding = [(UInt64(bitPattern: Int64(info.st_dev)) &+ recordedDeviceOffset).bigEndian, (UInt64(info.st_ino) &+ recordedInodeOffset).bigEndian]
 	let rc = binding.withUnsafeBytes { fsetxattr(dir, "user.agentdeck." + prefix + "-lock", $0.baseAddress, $0.count, 0, XATTR_CREATE) }
 	guard rc == 0 else { close(fd); throw POSIXError(.EIO) }
 	return fd
@@ -1044,6 +1044,31 @@ final class QuotaAlertNotifierTests: XCTestCase {
 		XCTAssertEqual(delivered, [acceptedID])
 		let posted = poster.posted
 		XCTAssertEqual(posted.map(\.identifier), [acceptedID, failed.id])
+	}
+
+	// A volume's device number can differ after a restart. The binding names
+	// an inode of the state root, so a recorded device number that no longer
+	// matches must not stop delivery; a different inode still does.
+	func testGuardBindingSurvivesAnotherDeviceNumber() async throws {
+		let fm = FileManager.default
+		for (deviceOffset, inodeOffset, delivers) in [(UInt64(1), UInt64(0), true), (0, 1, false)] {
+			let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+			try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+			defer { try? fm.removeItem(at: root) }
+			var info = stat()
+			XCTAssertEqual(lstat(root.path, &info), 0)
+			XCTAssertEqual(close(try createQuotaGuardFixture(root, recordedDeviceOffset: deviceOffset, recordedInodeOffset: inodeOffset)), 0)
+			let image = root.appendingPathComponent("quota-delivery.epoch")
+			try (Data("AGENTDECK-QDG-1\n".utf8) + Data([0, 0, 0, 0, 0, 0, 1, 2])).write(to: image)
+			try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: image.path)
+			let poster = RecordingNotificationPoster()
+			let notifier = QuotaAlertNotifier(permission: StubNotificationPermission(granted: true), poster: poster,
+			                                  stateRoot: { root }, lockWait: .milliseconds(100), callbackWait: .seconds(2))
+			let alert = DesktopQuotaAlertV1(id: "ok", kind: .reset, client: "claude", usedPercent: 0, generation: 258,
+			                                stateRootID: "\(UInt64(bitPattern: Int64(info.st_dev))):\(info.st_ino)")
+			let ids = await notifier.deliver([alert])
+			XCTAssertEqual(ids, delivers ? ["ok"] : [])
+		}
 	}
 
 	func testGuardedSubmissionAndCallbackBoundary() async throws {

@@ -166,3 +166,33 @@ func TestFullCheckHealthCountsUnreadableSourcesWithoutLeakingSourceDetails(t *te
 		}
 	}
 }
+
+func TestFullCheckHealthSkipsTelemetrySessionsThatNameNoFile(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	s, err := store.OpenSessions(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ProjectTelemetrySessions(ctx, s.DB, []TelemetrySession{background}); err != nil {
+		t.Fatal(err)
+	}
+	var projected int
+	if err := s.DB.QueryRowContext(ctx, "SELECT count(*) FROM session_sources WHERE substr(source_path,1,5)=?", TelemetrySourcePrefix).Scan(&projected); err != nil || projected != 1 {
+		t.Fatalf("projected telemetry sources = %d, %v", projected, err)
+	}
+	missing := filepath.Join(t.TempDir(), "missing.jsonl")
+	if _, err := s.DB.ExecContext(ctx, "INSERT INTO session_sources(source_path,identity,cursor,size,modified_at,prefix_hash,priority,parser_version,scanned_at) VALUES(?,?,?,?,?,?,?,?,?)", missing, "synthetic", 0, 0, 0, "", 0, 1, "2026-01-01T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	health, err := CheckHealth(ctx, root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if health.UnreadableSources != 1 {
+		t.Fatalf("unreadable sources = %d, want only the missing file", health.UnreadableSources)
+	}
+}

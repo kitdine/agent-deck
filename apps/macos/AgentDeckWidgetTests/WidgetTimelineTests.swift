@@ -425,6 +425,29 @@ final class WidgetTimelineTests: XCTestCase {
 		}
 	}
 
+	// The pool AgentDeck names itself follows the language; a vendor's name does not.
+	func testOwnQuotaWindowLabelIsTranslatedAndVendorLabelsAreNot() throws {
+		for (language, own) in [("en", "Claude and GPT · 5h window"), ("zh-Hans", "Claude 与 GPT · 5 小时窗")] {
+			let bundle = try XCTUnwrap(Bundle(path: XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: language, ofType: "lproj"))))
+			let windows = try ["Claude and GPT", "Gemini"].enumerated().map { index, label in
+				try JSONDecoder().decode(AppGroupQuotaWindow.self, from: JSONSerialization.data(withJSONObject: [
+					"key": "w\(index)", "label": label, "window_minutes": 300, "used_percent": 5] as [String: Any]))
+			}
+			let names = windows.map { quotaWindowName($0, among: windows, bundle: bundle) }
+			XCTAssertEqual(names[0], own, language)
+			XCTAssertTrue(names[1].hasPrefix("Gemini · "), language)
+		}
+	}
+
+	// Go sends "" in a client's scope and "client/" in the all-clients scope
+	// for usage without a model name.
+	func testUnpricedIdentifierWithoutAModelIsShownInWords() {
+		XCTAssertEqual(UnpricedIdentifierName.shown("", notRecorded: "none"), "none")
+		XCTAssertEqual(UnpricedIdentifierName.shown("antigravity/", notRecorded: "none"), "antigravity/none")
+		XCTAssertEqual(UnpricedIdentifierName.shown("antigravity/gemini", notRecorded: "none"), "antigravity/gemini")
+		XCTAssertEqual(UnpricedIdentifierName.shown("gemini", notRecorded: "none"), "gemini")
+	}
+
 	func testQuotaWindowNamesThatRoundAlikeStayApart() throws {
 		let bundle = try XCTUnwrap(Bundle(path: XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: "en", ofType: "lproj"))))
 		let windows = try [(nil, 90), (nil, 60), (nil, 120), ("Opus", 90), ("Fable", 120)].enumerated().map { index, sample in

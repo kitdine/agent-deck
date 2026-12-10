@@ -89,6 +89,8 @@
     "partly hidden": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"partly hidden"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"部分隐藏"}}}},
     "No quota data": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"No quota data"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"无额度数据"}}}},
     "Quota window": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Quota window"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"额度窗口"}}}},
+    "Claude and GPT": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Claude and GPT"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"Claude 与 GPT"}}}},
+    "Usage without a model name": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Usage without a model name"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"客户端未记录模型的用量"}}}},
     "%lldd window": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lldd window"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 天窗"}}}},
     "%lldh window": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lldh window"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 小时窗"}}}},
     "resets in %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"resets in %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%@后重置"}}}},

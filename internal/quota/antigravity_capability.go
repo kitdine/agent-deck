@@ -40,10 +40,50 @@ type antigravityVersionFormat struct {
 type antigravityProfileRegistry struct {
 	versions []antigravityVersionFormat
 	shapes   map[string]antigravityShapes // normalized version -> registered response shapes
+	// usage decodes `agy usage --json` for every version that has the usage
+	// subcommand and no entry of its own. Admission rests on the response
+	// structure, so an agy update needs no new registration.
+	usage antigravityShapes
 }
 
-// No native version or response format has passed G1.
-var registeredAntigravityProfiles antigravityProfileRegistry
+// The version only says whether the usage subcommand exists: an older agy
+// would read `usage` as a prompt and start a session. The response is admitted
+// by its structure, checked against agy 1.5.25 and 1.5.26.
+var registeredAntigravityProfiles = antigravityProfileRegistry{
+	versions: []antigravityVersionFormat{{id: "plain-semver/v1", parse: parseAntigravityPlainVersion}},
+	usage:    antigravityShapes{id: "usage-json/v1", usage: decodeAntigravityUsageJSON},
+}
+
+// shapesFor returns the response contracts for a discovered version.
+func (r antigravityProfileRegistry) shapesFor(version string) antigravityShapes {
+	if shapes, ok := r.shapes[version]; ok {
+		return shapes
+	}
+	if r.capability(version) == antigravityUsage {
+		return r.usage
+	}
+	return antigravityShapes{}
+}
+
+// parseAntigravityPlainVersion accepts the whole output `MAJOR.MINOR.PATCH`
+// with one optional trailing newline, the form agy 1.5.25 and 1.5.26 print.
+func parseAntigravityPlainVersion(raw []byte) (string, bool) {
+	version := strings.TrimSuffix(string(raw), "\n")
+	if len(version) == 0 || len(version) > 32 {
+		return "", false
+	}
+	parts := strings.Split(version, ".")
+	if len(parts) != 3 {
+		return "", false
+	}
+	for _, part := range parts {
+		n, err := strconv.ParseUint(part, 10, 64)
+		if err != nil || strconv.FormatUint(n, 10) != part {
+			return "", false
+		}
+	}
+	return version, true
+}
 
 func (r antigravityProfileRegistry) permitsDiscovery(trigger Trigger) bool {
 	if len(r.versions) == 0 {
@@ -54,7 +94,7 @@ func (r antigravityProfileRegistry) permitsDiscovery(trigger Trigger) bool {
 			return true
 		}
 	}
-	return false
+	return r.usage.usage != nil
 }
 
 func (r antigravityProfileRegistry) digest() string {
@@ -65,6 +105,9 @@ func (r antigravityProfileRegistry) digest() string {
 	for version, shapes := range r.shapes {
 		parts = append(parts, fmt.Sprintf("response:%q:%q:%t:%t:%t",
 			version, shapes.id, shapes.usage != nil, shapes.quota != nil, shapes.credits != nil))
+	}
+	if r.usage.usage != nil || r.usage.credits != nil {
+		parts = append(parts, fmt.Sprintf("usage:%q:%t:%t", r.usage.id, r.usage.usage != nil, r.usage.credits != nil))
 	}
 	slices.Sort(parts)
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
@@ -254,7 +297,7 @@ func (p *antigravityExecutor) resolveCapability(ctx context.Context, s Scheduler
 		_ = dir.Close()
 		if record.matches(p.executable, registry, digest) {
 			if record.Capability != antigravityUnknown || s.now().Before(record.BackoffUntil) {
-				p.capability, p.shapes = record.Capability, registry.shapes[record.Version]
+				p.capability, p.shapes = record.Capability, registry.shapesFor(record.Version)
 				return
 			}
 			prior = record
@@ -290,5 +333,5 @@ func (p *antigravityExecutor) resolveCapability(ctx context.Context, s Scheduler
 		_ = writeAntigravityCapability(int(dir.Fd()), record)
 		_ = dir.Close()
 	}
-	p.capability, p.shapes = record.Capability, registry.shapes[record.Version]
+	p.capability, p.shapes = record.Capability, registry.shapesFor(record.Version)
 }

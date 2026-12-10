@@ -15,7 +15,7 @@ import { paletted } from "./paletted-png.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const repo = fileURLToPath(new URL("../../", import.meta.url));
-const output = join(repo, "docs/topics/antigravity-support/ux/prototype");
+const output = join(repo, "docs/archive/topics/antigravity-support/ux/prototype");
 const preview = join(root, "preview.html");
 const axe = readFileSync(createRequire(import.meta.url).resolve("axe-core/axe.min.js"), "utf8");
 assert(existsSync(preview), "Run npm run build:single first");

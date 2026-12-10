@@ -1,7 +1,7 @@
 ---
 status: active
-version: 44
-updated: 2026-12-06
+version: 46
+updated: 2026-12-07
 created: 2026-07-14
 ---
 
@@ -639,7 +639,16 @@ registration exits `0` without changing the receipt or its ID/time. Otherwise
 normal refusal applies. Successful locked registration writes a fresh ID/time.
 
 The Cask uninstaller quits the App, conditionally unregisters the exact Widget
-path and lets Homebrew remove the App and linked artifacts. It does not
+path and lets Homebrew remove the App and linked artifacts. Homebrew upgrades
+and reinstalls by running that same uninstall before installing and tells the
+script nothing about which it is, so the script finds the nearest `brew.rb`
+among its ancestor processes and, when that command is `upgrade`, `reinstall`
+or `install` or its alias `instal` (`brew install` upgrades a Cask that is
+already installed), leaves
+the Widget registered, so that placed widgets are not removed while the App is replaced
+at the same path. When it cannot tell, it unregisters. An upgrade runs the
+uninstall definition saved with the installed version, so this takes effect
+from the first upgrade that starts from a version carrying it. It does not
 unregister installation ownership or delete the receipt: the missing helper
 makes that receipt stale, so the next installation needs no takeover. Neither
 formula nor Cask uninstall removes AgentDeck user state.
@@ -834,9 +843,10 @@ and `provider status [name]` keeps its two-client matrix. `run <client>`,
 `hooks.json`, and `usage hook event` accepts only a concrete Codex or Claude
 client. `antigravity` in any of these positions is `invalid_argument` with
 exit `2` and the existing per-entry message, refused before any configuration,
-credential, or process side effect. AgentDeck creates no provider selection,
-run binding, or inferred provider row for Antigravity, and the menu-bar
-provider footer and switcher stay two-client.
+credential, or process side effect. AgentDeck creates no provider selection or
+run binding for Antigravity and stores no provider row for it; its usage is
+attributed to the built-in `official` provider (see Antigravity pricing). The
+menu-bar provider footer and switcher stay two-client.
 
 Authentication is decided by which provider is selected, not by a separate
 setting. A custom provider always writes its selected credential into client
@@ -1408,9 +1418,10 @@ walks each component from the home directory and rejects empty components,
 `..`, symbolic links, unexpected file types, out-of-bounds targets, and roots
 chosen through `GEMINI_HOME`, `ANTIGRAVITY_*`, or `AGY_*`; it rechecks on open.
 Only the named files are read. The standalone Gemini CLI's top-level settings,
-credentials, accounts, state, projects, and trusted-folder files, the binary
-`conversations/<uuid>.db`, and anything resolving into a T3 ACP root are never
-sources. Each root's `conversation_summaries.db` is read through a read-only
+credentials, accounts, state, projects, and trusted-folder files and anything
+resolving into a T3 ACP root are excluded. The conversation database is used
+only to complete transcript responses under the rules below. Each root's
+`conversation_summaries.db` is read through a read-only
 snapshot of explicit columns of `conversation_summaries`; the main file and
 existing `-wal`/`-shm` sidecars pass the same admission, no sidecar is created
 and no checkpoint runs, and an active database without a trusted sidecar is
@@ -1420,11 +1431,32 @@ may name a root by its absolute path or its fixed directory name, such as
 home. Calls come from
 `<app-data-dir>/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`;
 the sibling `transcript_full.jsonl` is used only when the main log is
-unavailable and its shape is recognized.
+unavailable and its shape is recognized, and to recover torn lines as described
+below. Visible text is a record's `text`, or else its `content`; a prompt's
+`content` contributes only the body of its leading `USER_REQUEST` element, not
+the metadata Antigravity appends after it, and nothing when that element or
+the metadata element appears in any other arrangement.
 A complete line that is not valid JSON, typically the remainder of a record
 Antigravity wrote without its head, is skipped. Whatever it carried is not
 counted, the records around it are kept, and `usage scan` counts the line as
-`malformed`. A full read of a log with such a line and no recognized record
+`malformed`. Step numbers identify what such lines held: when the steps missing
+between the numbered records before and after them are exactly as many as the
+lines, each of those steps that the sibling `transcript_full.jsonl` still holds
+is read from it and its line is not counted as `malformed`. Any other count,
+lines at the end of the log, a step already read, or a full log that is
+missing, unreadable, changing, or without the step recovers nothing. Recovery
+is best effort: the full log is a rolling window, so a session document
+recovered from it is not restored by a later full read of the log once the
+window has moved on, while the usage event already stored for it is kept.
+When the sibling supplies a recovered record, its file observation becomes
+part of the cursor key for usage and session. A change to that sibling alone
+makes both re-read the primary. An unused sibling does not affect either cursor. A
+makes both re-read the primary. An unused sibling does not affect either cursor.
+A read that resumes after torn lines counts only the lines of its own range, so
+it can recover fewer steps than a full read would. A recovered step that the
+primary log later holds with a different time, model or token count is
+conflicting step evidence under the rule above. A full read of a log with such
+a line and no recognized record
 makes the log unreadable. When a log file no longer begins with the content
 already published from that same file, such a line also makes it unreadable, so
 a log rewritten in place cannot replace published records with a damaged copy.
@@ -1440,8 +1472,69 @@ the canonical path. `CHECKPOINT` totals are never usage events. A call keeps
 its raw model, UTC `created_at`, and verified non-negative tokens: plain input
 is `input_tokens`, cache read is `cache_read_tokens`, output is
 `output_tokens`, and cache write is zero; logical input and the context band
-are plain input plus cache read, and each component is priced once. Tool
-calls map to the existing work-signal categories: `read_file`, `view_file`,
+are plain input plus cache read, and each component is priced once.
+
+Clients before mid-November 2026 wrote a `PLANNER_RESPONSE` without its model,
+and the oldest without its token counts. The client keeps one generation record
+per response in `<app-data-dir>/conversations/<conversation_id>.db`, table
+`gen_metadata`, naming the model and the three counts. A response the
+transcript leaves incomplete is completed from the generation whose
+`last_step_index` is one less than its `step_index`:
+
+- A response that carries all three usable counts and lacks a known model
+  takes a name only from a generation with the same three counts and an
+  agreed model across all occurrences of that step.
+- A response that omits all three count fields takes the generation's counts
+  and model only after a successful whole-log check. The check includes
+  repeated steps, the prefix before the cursor, and every occurrence in
+  `transcript_full.jsonl` when it supplies at least one recovered record.
+  Counted responses without a generation do not block completion. Partial,
+  invalid, overflowing, disputed, or mismatched counted evidence prevents
+  backfill. A verified log with no count fields qualifies. An unreadable,
+  oversized, changing, or cancelled check cannot establish agreement.
+- The reader checks explicit names before accepting any generation evidence
+  for a step. It compares all occurrences in the selected log and in a
+  sibling used for recovery. Each admitted cross-root replica contributes
+  one summary per step. Conflicting replica evidence withholds completion
+  for that step and is reported by the scan. If the selected log exceeds
+  the 256 MiB evidence limit, completion is declined and any admitted
+  cross-root replica makes the scan report unverified agreement as a conflict.
+
+For a log being read, the completion reader opens a private no-follow copy of
+the database and any `-wal` and `-shm` sidecars. Before and after copying it
+compares the device, inode, size, modification time, and file generation of
+all four paths, including `-journal` and absent files. A present rollback
+journal or a changed file set prevents completion. The reader queries only an
+ordinary `gen_metadata` table with a stored `data` BLOB column. It skips
+malformed records, disagreeing repeated protobuf facts, and counts whose sum
+exceeds the supported range. The database is outside the watched paths. Usage
+and session retain the checkpoint for a failed snapshot and re-read the log
+when the failed snapshot changes. A host-side failure creating or writing the
+private copy also schedules one retry on the next scan for that database
+observation. When the database is missing or temporarily unavailable during
+replay, a proved transcript prefix keeps its previously indexed model if the
+recovery evidence is unchanged, the scan reports no conflict, and the suffix
+supplies no recognized model. A change to an admitted replica also replays the
+selected log in both domains.
+A missing, oversized, or unrecognized database leaves the response incomplete
+and the log eligible for normal incremental scanning. A generation names
+its model by an internal enum, a gateway name and a display name. A known enum
+decides the name; otherwise a display name that starts with a model family and
+carries a version is used in transcript form (`Gemini 3.8 Flash (High)` is
+`gemini-3.8-flash-high`, Claude versions take a hyphen); otherwise the gateway
+name. A transcript that carries a known enum in place of a model name is read
+as that name. An unknown enum stays as written unless a generation that
+satisfies the completion rules supplies a name. Antigravity model names accept
+one reasoning suffix, `-low`, `-medium`, `-high`, `-xhigh`, `-max` or
+`-thinking`, after exact names and aliases have been tried. A replay can name
+a stored call or tool call and fill missing counts. A stored known enum
+establishes the same identity as its resolved name, so a different replayed
+name conflicts. An unknown enum leaves the replay eligible to supply a name.
+Replays preserve established names, counts, and compatible pricing selectors
+bound to the invocation. An accepted request name also names its associated
+unnamed tools, including when an occurrence without tool entries supplies the
+name in the same scan that first supplies the tool. Tool calls map to the
+existing work-signal categories: `read_file`, `view_file`,
 `grep_search`, `list_dir`, and `find_by_name` are `read`; `write_file`,
 `edit_file`, `write_to_file`, `replace_file_content`, and
 `multi_replace_file_content` are `edit`; `run_command` is `bash`;
@@ -1459,17 +1552,22 @@ wherever they accept a client, including `usage stats|signals --client`.
 
 **Antigravity pricing.** Pricing looks up the full raw slug and current
 explicit aliases first, then strips one recognized trailing reasoning tier
-(`-low`, `-medium`, `-high`, `-xhigh`, `-max`) and looks up once more; the tier
-never acts as a speed tier, and internal IDs such as `gemini-flash-worker-agy`
-are priced only through an exact ID or evidenced alias. A match must resolve to
+(`-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-thinking`) and looks up once more; the tier
+never acts as a speed tier, and internal IDs are priced only through an exact
+ID or an explicit alias. The user-specified aliases `gemini-flash-worker-agy`
+to `gemini-flash-latest` and `gemini-pro-orchestrator-g1-pro` to
+`gemini-pro-latest` map two Antigravity agent names by name; they are the
+user's decision of 2026-12-07, not vendor-published aliases. A match must resolve to
 one supported first-party vendor (`google`, `anthropic`, `openai`, and so on)
-with a rate valid at the call time. The billing channel comes only from native
-evidence bound to the call or to an interval proven to cover it: a personal
-subscription is `personal_subscription` and shows the API-equivalent amount,
-a proven `modelProvider == "gemini"` is `api_key`, and anything else is
-`unknown` while still showing the API equivalent. Current settings, file
-mtimes, current account digests, and AgentDeck provider selections are no
-historical evidence. The ChatGPT subscription policy applies only to Codex
+with a rate valid at the call time. Every Antigravity call, past ones
+included, is attributed to the built-in `official` provider with `exact`
+quality and the `effective_route` reason, as the native sign-in of the other
+clients is. Its billing channel is `personal_subscription`, which shows the
+API-equivalent amount, unless native evidence bound to the call proves an API
+key (`modelProvider == "gemini"`), which is `api_key`. Current settings, file
+mtimes, and current account digests are no evidence of an API key for a past
+call. AgentDeck does not switch Antigravity to an API key or another provider.
+The ChatGPT subscription policy applies only to Codex
 calls, so an Antigravity call to an OpenAI model uses the API-equivalent rate.
 Models without a trusted rate keep their usage and appear in
 `unpriced_models`, and a zero price requires an explicit rate or policy.
@@ -1679,6 +1777,8 @@ the position; both are `unattributed`.
 
 Every event carries exactly one reason: `exact_run`, `effective_route`,
 `ambiguous_route`, `timeline_snapshot`, `before_adoption`, or `coverage_gap`.
+Antigravity events do not use the timeline: they are `official`, `exact`, and
+`effective_route`.
 `usage summary` exposes all six initialized keys in JSON and the non-zero keys
 in text. Provider-cost fields are real-spend fields: non-spend-eligible and
 partially priced events do not enter `known_provider_cost`, any such event makes
@@ -2848,7 +2948,7 @@ write action; it holds no state of its own that matters.
   and Widget declare `N2FZ2FNRTU.group.com.kitdine.agentdeck`; automated build,
   sandbox, localization and render tests cover all five kinds and three sizes.
   The four usage kinds share `WidgetClient` `all|codex|claude|antigravity`
-  (default All; Antigravity has no provider row and a zero cache write). The
+  (default All; Antigravity has the `official` row only and a zero cache write). The
   quota kind keeps `com.kitdine.agentdeck.widget.quota` and its `client`
   parameter (Codex, Claude, Antigravity; default Codex); Small and Medium use
   only that slot, and Large adds `secondClient` (None, Codex, Claude,
@@ -3035,6 +3135,9 @@ or 30 minutes. AgentDeck provider selections play no part.
   keeping the previous raw value (or its absence), the default bar, and any
   chained command. Preview, write, compensation, and read-back hold the state
   root's `quota-refresh.lock`; busy and no-change calls return safe results.
+  The fingerprint compares the content of the `statusLine` value, not its
+  bytes: Antigravity rewrites its settings file with its own indentation and
+  key order, and a registration whose content is unchanged stays managed.
   Disabling checks ownership, fingerprint, and write permission independently
   of the route and restores the previous value or removes an absent key, with
   `write_refused`, `disable_write_refused`, `config_changed`,
@@ -3058,15 +3161,21 @@ or 30 minutes. AgentDeck provider selections play no part.
   feeds quota. A finite `remaining_fraction` in `[0, 1]` becomes
   `used_percent = (1 - fraction) × 100`, anything else is `null`. A valid
   non-negative `remaining_amount` is kept only as a unitless JSON value and
-  never drives percentages, tension, or valuation. A valid `reset_time` wins,
-  else the observation time plus a valid `reset_in_seconds`, else
-  `resets_at: null` with `not_reported`. A `disabled` bucket writes a
+  never drives percentages, tension, or valuation. A valid `reset_time` after
+  the Unix epoch wins; a `reset_time` at or before the epoch is an unreported
+  reset and the seconds beside it are not consulted. Without a valid
+  `reset_time`, the observation time plus a positive `reset_in_seconds` is
+  used, else `resets_at: null` with `not_reported`. A `disabled` bucket writes a
   same-generation tombstone that excludes the window from projection,
   attribution, sampling, and alerts and blocks earlier frames. Window keys are
-  version-registered keys or `agy:` plus the SHA-256 of the bucket ID; pool,
-  span, label, and precision come only from registered evidence. `plan_tier`
-  and `banked_resets` are published only after version-verified samples,
-  otherwise `not_reported`. Windows merge by
+  `agy:` plus the SHA-256 of the bucket ID. Span and label come from the four
+  known bucket IDs named under Current production profile; any other bucket
+  has the generic label and an unreported span. Pool and precision are not
+  reported. `plan_tier` is stored with the identity a StatusLine frame
+  confirms, or one that a reading carrying a comparable e-mail confirms. It may contain single spaces between tokens, for example
+  `Google AI Pro`; this wider rule applies to Antigravity sources only, and a
+  name that repeats part of the account address is rejected. `banked_resets`
+  is `not_reported`. Windows merge by
   `client + generation + window_key` and observation time, with
   `antigravity_quota` winning a tie; unknown and disabled windows take no part
   in deltas, ordering, or alerts, and a window with no known span is stale
@@ -3075,8 +3184,17 @@ or 30 minutes. AgentDeck provider selections play no part.
   `quota-identity-antigravity.key`; raw values are never stored.
   `attribution_confirmed` requires a fresh identified identity, at least one
   window, and same-account evidence on every window, including windows omitted
-  for space; a manual reading without a comparable account stays unconfirmed
-  and never borrows a cached e-mail. A confirmed account change, sign-out,
+  for space. A usage response names no account. While the identity of the
+  current generation is `identified` with a comparable baseline under the
+  installation's current key, a usage
+  reading's windows, and those of a status-line frame without a comparable e-mail,
+  keep that account: a different account starts a new
+  generation and clears them, so they would otherwise lose attribution and
+  plan after every read and regain them at the next status-line frame. Until
+  that next frame a usage reading taken after an unobserved account change is
+  shown under the earlier account. A reading with no such identity, or one
+  that ends a signed-out state, stays unconfirmed. Samples and Credits never
+  take this carried evidence. A confirmed account change, sign-out,
   non-personal route, or key change advances the client's generation in one
   transaction and clears windows, plan, Credits, alerts, identity links, and
   measurements; late or contradicting input is rejected.
@@ -3091,25 +3209,26 @@ or 30 minutes. AgentDeck provider selections play no part.
   executable in the state root's private `quota-capability-antigravity.json`
   (0600, written atomically under `quota-refresh.lock`, never in the core
   database, settings, or backups), keyed by real path, dev, inode, size,
-  mtime, ctime, mode, uid, and a digest of the build's registered version
-  formats and response shapes. `agy --version` runs at most once per cycle,
+  mtime, ctime, mode, uid, and a digest of the build's version formats and
+  response decoders. `agy --version` runs at most once per cycle,
   only when the cache is missing or invalid, the budget allows it, and the
-  build registers a version format plus a shape the trigger may use (any
-  usage shape; a manual cycle also any legacy `/quota` shape). A parsed
+  build has a version format plus a decoder the trigger may use (the usage
+  decoder; a manual cycle also any legacy `/quota` shape). A parsed
   version of 1.5.22 or later is `usage`; an earlier version is
   `legacy_quota` only when a `/quota` shape is registered for that exact
   version, else `unsupported`; a failed, timed-out, or unparsable query is
   `unknown` and backs off with the existing doubling from one interval up to
   one hour. `unknown` is reused only before its backoff ends; `unsupported` and
   the other results persist until the executable's identity or the registered
-  set changes. A command then runs only when a response shape is registered for
-  that exact version. If the executable changed before launch, the query is
+  set changes. `usage` needs no entry for the exact version: its response is
+  admitted by structure. A legacy `/quota` command still runs only when a
+  shape is registered for that exact version, and none is. If the executable changed before launch, the query is
   abandoned and the cache invalidated.
 - **Explicit manual read.** Only a person's `desktop quota-refresh --format json
   --manual`, or a pointer or VoiceOver activation of the menu-bar refresh
   button, may query. With the gate passing (a signed-out client may still be
-  read manually to confirm a new sign-in), a `usage` capability with a
-  registered usage shape runs `agy usage --json` once; a `legacy_quota`
+  read manually to confirm a new sign-in), a `usage` capability runs
+  `agy usage --json` once; a `legacy_quota`
   capability runs `agy -p "/quota" --output-format json` once; a failed
   `usage` never falls back to `/quota`. `agy -p "/credits" --output-format
   json` can run at most once more in the same deadline after the current quota
@@ -3118,9 +3237,13 @@ or 30 minutes. AgentDeck provider selections play no part.
   Credits apply. It publishes only `credits_reported` and
   `credits_source=antigravity_credits`. Without an admitted capability and
   shape no quota command runs and `gate_reasons.antigravity` is `probe_failed`;
-  an executed response outside the registered shapes is `parse_failed`
+  an executed response the decoder does not admit is `parse_failed`
   (`failure_detail=shape_invalid`). `Authentication required.` on either
-  stream cancels and reaps the process group and commits `signed_out`. A
+  stream cancels and reaps the process group and commits `signed_out`. The
+  usage response names no account, so while the client is signed out a manual
+  read that returns at least one usable window ends the signed-out state and
+  stores its figures as unconfirmed; a planned read does not query a
+  signed-out client. A
   manual request while another Antigravity query is in flight is busy.
 - **Shared periodic gating.** Only the flagless periodic `desktop
   quota-refresh` evaluates the planned read, and startup, wake, source-change,
@@ -3162,14 +3285,29 @@ or 30 minutes. AgentDeck provider selections play no part.
   proof is filtered, `qa2` alert IDs bind the Antigravity generation, and
   windows that are disabled, of unknown percentage, or without a reset raise no
   alert.
-- **Current production profile.** No `agy --version` output format and no
-  `usage`, `/quota`, or `/credits` response shape has passed operator gate G1,
-  so the shipped registry is empty. A shipped build therefore runs no `agy`
-  command at all: the planned read records a due attempt and starts nothing, an
-  explicit manual read returns `probe_failed` with zero commands, and Credits
-  are never queried. Antigravity figures come only from opted-in StatusLine
-  captures, and synthetic fixtures are never registered as native evidence.
-  Admission widens only by registering a G1-verified version format and shape.
+- **Current production profile.** A shipped build admits the official usage
+  read by response structure, the same way Codex and Claude readings are
+  admitted, and registers no response shape per `agy` version. `agy --version`
+  is read once per executable and cached: its whole output must be
+  `MAJOR.MINOR.PATCH`, and it only decides whether the `usage` subcommand
+  exists, because an `agy` older than 1.5.22 would read `usage` as a prompt and
+  start a session. From 1.5.22 on, the planned read and an explicit manual
+  read run `agy usage --json` and accept the response only when `status` is
+  `SUCCESS`, the command is `usage`, `num_turns` is `0`, bucket ids are unique
+  and every bucket carries a `remaining_fraction` between 0 and 1. Any other
+  response returns `parse_failed`; a failed command returns `probe_failed`. An `agy` update therefore needs no new
+  AgentDeck release. The buckets `gemini-5h`, `gemini-weekly`, `3p-5h` and
+  `3p-weekly` are named `Gemini` and `Claude and GPT` with spans of 300 and
+  10080 minutes in both the usage read and StatusLine captures; another bucket
+  keeps the generic name and an unreported span. Usage buckets are ordered by
+  bucket ID, the order StatusLine lists them in. Keys in the usage response
+  must be distinct under Unicode simple case folding. A reset time at or before the
+  Unix epoch, or zero seconds remaining, is an unreported reset. The usage
+  response carries no account and no plan, so it confirms no identity by
+  itself. No `/quota` or `/credits` shape is registered: an `agy` older than
+  1.5.22 is not queried and Credits are never queried. Structure was checked
+  against `agy` 1.5.25 and 1.5.26; synthetic fixtures are never registered as
+  native evidence. A test process that injects no registry runs no `agy`.
 - **Measurement.** `quota sample start|finish|cancel --client antigravity
   --session <id>` never runs a command and never consumes readings cached
   before registration. One active (`pending_start`, `active`, or
@@ -3206,8 +3344,10 @@ or 30 minutes. AgentDeck provider selections play no part.
   refusal stays Codex-only). Only the same generation's comparable window, a
   resolved pool, complete pricing, and a reliable positive change give a
   conditional API-equivalent estimate.
-- **Operator gates.** Real-client acceptance is recorded separately and each
-  open gate blocks only its own capability: G1 official queries (version
+- **Operator gates.** Real-client acceptance is recorded separately. G1 is
+  an acceptance check after installation and no longer withholds the usage
+  read, which ships admitted by structure; G2 to G4 each block only their own
+  capability while open. G1 official queries (version
   format and redacted usage JSON shape, no prompt or new session, one query per
   manual action plus conditional Credits, at most one usage per due interval
   over at least two intervals, stop on reading off or deselect, fast sign-out,
@@ -3263,7 +3403,11 @@ plugin, skill, and MCP sections of `~/.gemini/config/{plugins/,skills/,mcp_confi
 and `~/.gemini/antigravity/mcp_config.json`. The project scope checks
 `.agents/`, `.agent/`, `_agents/`, and `_agent/` in an admitted project root, in
 that order, with the same file set, deduplicating by the first matching layer
-and keeping conflict diagnostics. `GEMINI.md`, `AGENTS.md`, `.agents/rules/*`,
+and keeping conflict diagnostics. Within one layer, a plugin or skill directory
+and a configuration entry with the same ID are one item that takes its state
+from the entry, and entries with the same ID and the same content are one item;
+the two user MCP files are one layer. Entries of one layer that differ, and the
+same ID in different project layers, keep `duplicate_id`. `GEMINI.md`, `AGENTS.md`, `.agents/rules/*`,
 and `hooks.json` are native instructions or lifecycle configuration, not
 extension kinds, and the standalone Gemini CLI and ACP paths are excluded.
 Without a verified native toggle every item is `read-only`. `extension list
@@ -3422,6 +3566,17 @@ missing, malformed, changing or otherwise inconclusive source preserves the
 original lock error. The probe includes committed WAL data via a private copy
 without creating or modifying source database sidecars, honors cancellation,
 and is not added to successful opens.
+
+A core open that holds the state lock checks the stored version before it
+writes. For a store in WAL mode with no rollback journal content it reads the
+version through a hard link to the main file and a copy of the log, in a child
+process that takes no file locks and keeps the log index in memory, and does
+not copy the main file; this path is used on macOS only. The read is discarded and repeated when the main file
+changed meanwhile, the log was replaced, or the log restarted while it was
+copied, for about a second, and then fails closed. Commits by handles opened
+earlier that only extend the log do not fail the open. A
+rollback journal with content, a missing system SQLite shell, or any answer
+other than one version row is decided on a private copy of the files.
 
 Migrations are defined explicitly and applied in order. A normal writable
 core open automatically migrates known older schemas transactionally;
@@ -3708,6 +3863,48 @@ doctor cannot reproduce the client's runtime PATH, so this is not proof of
 which executable the client will run. Non-owner and short-circuit reports do
 not run this check.
 
+When quota reading, the Antigravity client, and its StatusLine consent are all
+on, `antigravity_capture` reports whether Antigravity's settings still hold the
+registration recorded for this state root. A missing or different registration
+drops every capture without a reading, and is `warning`,
+`antigravity_capture_inactive`, with the StatusLine re-enable command. The
+check is absent while capture is off.
+
+`claude_quota_delivery` and `antigravity_quota_delivery` are present while
+quota reading is on and that client is selected, once the client's quota
+delivery guard has been set up. A guard whose lock file or
+binding no longer matches refuses every commit of that client's readings, and
+is `warning`, `quota_delivery_unavailable`, with the manual refresh command.
+Scheduled refreshes keep refusing such a guard. A refresh the person asks for,
+`desktop quota-refresh --manual` or the App's explicit refresh control, removes
+that client's guard files and binding once, sets the guard up again and
+publishes the committed generation; a guard that is usable is left as it is,
+and nothing is removed unless the cycle still holds the refresh lock on the
+state root it opened. The guard is reached only when that client is refreshed
+in the cycle, so Claude's is not rebuilt while Claude is not on the `official`
+provider; its check and recovery command stay until Claude is back on
+`official` and refreshed manually. `--legacy-manual`, `--local-only` and scheduled refreshes do not
+rebuild.
+
+The quota delivery guard's binding and the Antigravity StatusLine record name
+the lock file and the state root by inode. A device number recorded with them
+is not compared, because the same volume can report another one after a
+restart; a different inode is refused as before.
+
+A source identity is `<device>:<inode>`. The state root carries the device
+number its volume had when the root was first prepared for writing, in the
+extended attribute `user.agentdeck.source-device`; the record is never
+replaced. While that volume reports another number, identities of files on it
+are written with the recorded one, so stored identities and everything derived
+from them stay equal to their files across a restart. A volume that then
+reports the recorded number is written with the state root volume's current
+one. Read-only commands use an existing record and do not create it. Files on
+other volumes keep the number their volume reports. A state root copied
+without the attribute records the current number again. A state root copied
+with the attribute to another volume, or a source volume that reports the
+recorded number while the state root's volume reports another, has its sources
+read again once.
+
 The check also covers the Antigravity StatusLine command, verified as the
 structured `quota capture --client antigravity` argv of this installation.
 `reason` lists the affected clients deduplicated in the fixed order
@@ -3811,12 +4008,14 @@ LaunchServices database scan or proof of which bundle the OS selected.
 | Code and reason | Check status | Meaning |
 | --- | --- | --- |
 | `launchservices_consistent` | `ok` | Both sources are complete, nonempty, include readable canonical bundles and contain only matching live copies. Consistency is limited to the returned-source scope. |
-| `launchservices_conflict` | `warning` | Complete evidence includes a live copy whose version or build differs from its source's canonical bundle. This is a possible registration conflict, not Widget failure causality. |
+| `launchservices_conflict` | `warning` | A completely read source includes a live copy whose version or build differs from that source's canonical bundle. An incomplete read of the other source does not hide it. This is a possible registration conflict, not Widget failure causality. |
 | `launchservices_stale` | `warning` | Complete evidence includes a returned path that is missing, without a differing live build. This is observed stale evidence, not an exhaustive inventory. |
-| `launchservices_unknown` | `ok` | A required source, control or metadata read is incomplete or inconclusive, including a timeout. This is not a problem and proves nothing. Positive observations remain visible. |
+| `launchservices_unknown` | `ok` | A required source, control or metadata read is incomplete or inconclusive, including a timeout, and no completely read source shows a conflict. This is not a problem and proves nothing. Positive observations remain visible. |
 | `launchservices_not_applicable` | `ok` | Unsupported platform or genuinely absent canonical host; this makes no OS-health claim. |
 
-Unknown takes precedence over conflict, then stale, then consistent. Empty
+A conflict in a completely read source is reported even when the other
+source is incomplete. Otherwise unknown takes precedence over conflict, then
+stale, then consistent. Empty
 Widget results, a missing canonical Widget, timeout, cancellation, failed
 control, unsupported enumeration, unrecognized output, denied reads, malformed
 metadata and reached limits cannot establish consistency. Only genuine
@@ -3943,7 +4142,13 @@ only copies classified commands or localized safety prose. A notice clears
 only after a later accepted snapshot proves the condition cleared.
 
 `--full` additionally performs full SQLite integrity checks and traverses all
-indexed sources. Neither mode accesses the network, prints credentials, or
+indexed sources. Its `unpriced_models` warning counts distinct models the
+catalog has no price for. Usage whose client recorded no model name is not
+such a model: `--full` reports it apart as the informational check
+`model_not_recorded` with the event count, status `ok` and no recovery
+command. Antigravity responses before mid-November 2026 carry no model name
+in the transcript. Responses whose conversation database cannot supply a
+name remain here. Neither mode accesses the network, prints credentials, or
 prints session text.
 Credential readiness checks enumerate every applicable named credential and
 client binding rather than stopping after the first credential.
@@ -4197,6 +4402,8 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 46 | 2026-12-08 | Antigravity's official usage read is admitted by response structure instead of a per-version shape registry: `agy --version` only decides whether the `usage` subcommand exists, a signed-out client recovers on a manual read that returns a usable window, the four known buckets carry names and spans, and an epoch reset is unreported. `plan_tier` is stored from StatusLine and may hold single spaces for Antigravity sources. A LaunchServices conflict in a completely read source is reported even when the other source is incomplete. `doctor --full` reports usage without a model name as the informational `model_not_recorded` instead of an unpriced model, and two user-specified aliases price Antigravity agent names. The Cask uninstall script no longer unregisters the Widget during a Homebrew upgrade, reinstall or install of an installed Cask. An Antigravity usage reading keeps the account proven for its generation instead of losing attribution after every read; this replaces the rule that a reading without a comparable account never borrows one. |
+| 45 | 2026-12-07 | A locked core open of a WAL-mode store reads the stored version through a hard link and a copy of the log in a lock-free child process instead of copying the main file, and log growth alone no longer fails it. The Antigravity StatusLine fingerprint compares content, not bytes. Antigravity usage is attributed to the built-in `official` provider on the `personal_subscription` channel unless a call proves an API key, replacing the unattributed route and the `unknown` channel. Antigravity records take visible text from `content` when `text` is absent, and a torn line whose step the full log still holds is recovered. Within one Antigravity extension layer a directory and its configuration entry, and entries with the same content, are one item. The quota delivery binding and the Antigravity StatusLine record identify their file and state root by inode alone, because a volume's device number can differ after a restart. `doctor` adds `antigravity_capture`, `claude_quota_delivery` and `antigravity_quota_delivery`. Source identities use the device number recorded on the state root, so a restart that changes the volume's number no longer makes every source look replaced. |
 | 44 | 2026-12-06 | An Antigravity log line that is complete but not valid JSON is skipped, typically a record written without its head; whatever it carried is not counted, the surrounding records are kept, and `usage scan` counts it as `malformed`. A full read of a log with such a line and no recognized record stays unreadable, as does a log file with such a line that no longer begins with the content published from that same file, and a log with a line over the per-record bound. Previously one such line made the whole log unreadable on every scan. |
 | 43 | 2026-12-04 | Reconciles antigravity-support (core schema 40): `antigravity` joins usage, pricing, sessions and origin classification, extensions, diagnostics, backup, quota, desktop wire v1, and the Widget, while provider, credential, run, shell, and attribution Hooks stay Codex and Claude. Adds the three admitted native roots and summary/log rules, step-keyed deduplication, tier-stripping price lookup and per-call billing evidence, `antigravity-brain-update-v1`, the Antigravity extension layers, per-client StatusLine consent, capture, and `managed_command_owner` recovery, the native route gate, version and profile admission for the explicit manual read and the shared periodic planned `agy usage --json` read, local-only legacy paths, persistent waiting measurements and their valuation states, schema 40 columns and `quota_antigravity_samples`, portable quota cleanup, twelve client-by-period scopes, nullable quota percentages, and the Large quota Widget's second client. The shipped profile registry is empty until G1, so shipped builds run no `agy` command. |
 | 42 | 2026-12-01 | Adds the session measurement and valuation contract delivered by subscription-quota-conversion (core schema 38), which the CLI manual already described and this document had omitted. No behavior change. |

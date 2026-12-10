@@ -290,6 +290,9 @@ enum DesktopCopy {
 	static let healthCheckNameKeys: [String: String] = [
 		"installation": "Installation",
 		"managed_command_owner": "Hook command owner",
+		"antigravity_capture": "Antigravity quota capture",
+		"claude_quota_delivery": "Claude quota updates",
+		"antigravity_quota_delivery": "Antigravity quota updates",
 		"state": "State",
 		"state_permissions": "State file permissions",
 		"state_lock": healthStateLock,
@@ -314,6 +317,7 @@ enum DesktopCopy {
 		"prices": "Price catalog",
 		"price_provenance": "Price provenance",
 		"unpriced_models": "Unpriced models",
+		"model_not_recorded": "Usage without a model name",
 		"telemetry": "Some usage is not recorded",
 		"launchservices": "App registration",
 	]
@@ -328,6 +332,8 @@ enum DesktopCopy {
 	static let healthCodeCauseKeys: [String: String] = [
 		"not_installed": "This copy is not installed; isolated state is in use.",
 		"managed_command_owner_mismatch": "The Hook command belongs to another AgentDeck installation.",
+		"quota_delivery_unavailable": "AgentDeck's quota lock file was replaced or damaged, so new quota readings are not saved.",
+		"antigravity_capture_inactive": "Antigravity's settings no longer hold AgentDeck's status-line command, so no quota is captured.",
 		"launchservices_conflict": "macOS also has another build of AgentDeck registered, usually a development or backup copy.",
 		"launchservices_stale": "macOS still has an AgentDeck copy registered that no longer exists.",
 		"launchservices_unknown": "The app registration could not be fully read.",
@@ -675,6 +681,11 @@ enum DesktopCopy {
 	static let notificationQuotaThresholdBody = "%1$@ at %2$lld%% (alert threshold %3$lld%%)"
 	static let notificationQuotaResetBody = "%1$@ has reset — now at %2$lld%%"
 	static let notificationQuotaWindowFallback = "Quota window"
+	/// Shown for an unpriced identifier that has no model name. The same key is
+	/// the `model_not_recorded` health name, which already puts it in `allKeys`.
+	static let unpricedModelNotRecorded = "Usage without a model name"
+	/// The Antigravity pool AgentDeck names; see `QuotaWindowName.ownLabels`.
+	static let quotaWindowLabelClaudeAndGPT = "Claude and GPT"
 	/// Not part of ux/settings-quota.md's own copy table: that document's two
 	/// named failures are specific to the status-line file write. A plain
 	/// settings write goes to AgentDeck's own core state and fails only on a
@@ -1006,7 +1017,7 @@ enum DesktopCopy {
 		settingsQuotaResetNotice, settingsQuotaWriteFailed,
 		settingsQuotaAlertsNotificationsDenied, settingsQuotaAlertsOpenNotificationSettings,
 		notificationQuotaTitle, notificationQuotaThresholdBody, notificationQuotaResetBody,
-		notificationQuotaWindowFallback,
+		notificationQuotaWindowFallback, quotaWindowLabelClaudeAndGPT,
 	]
 }
 

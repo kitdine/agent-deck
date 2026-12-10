@@ -116,7 +116,9 @@ type persistedPlanField struct {
 }
 
 func (f persistedPlanField) planField() planField {
-	if f.Rejected || (f.Value != "" && !safePlanToken(f.Value)) {
+	// Stored values pass the widest rule here. ProjectPlan applies the rule of
+	// the source that wrote them before anything is shown.
+	if f.Rejected || (f.Value != "" && !safePlanName(f.Value)) {
 		return planField{rejected: true}
 	}
 	return planField{value: f.Value}
@@ -187,6 +189,20 @@ func encodePlanSources(source PlanSource, sources PlanSources) (string, error) {
 	}
 	data, err := json.Marshal(fields)
 	return string(data), err
+}
+
+// safePlanName also accepts single spaces between the parts of a token, as in
+// the plan names Antigravity reports. Only Antigravity sources use it.
+func safePlanName(s string) bool {
+	if len(s) > 32 {
+		return false
+	}
+	for _, part := range strings.Split(s, " ") {
+		if !safePlanToken(part) {
+			return false
+		}
+	}
+	return true
 }
 
 func safePlanToken(s string) bool {

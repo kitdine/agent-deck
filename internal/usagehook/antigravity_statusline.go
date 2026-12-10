@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	"github.com/kitdine/agent-deck/internal/platform"
@@ -209,19 +210,19 @@ func (m *Manager) AntigravityStatusLinePreview() StatusLinePreview {
 	if err != nil {
 		return preview
 	}
-	if !exists || owner == "none" && record.Phase == antigravityRestoring && string(snapshot.raw) == record.Prior {
+	if !exists || owner == "none" && record.Phase == antigravityRestoring && sameStatusLine(snapshot.raw, record.Prior) {
 		if owner == "none" {
 			_, prior := priorAntigravityCommand(snapshot.raw)
 			preview.PriorCommandPresent = boolPointer(prior)
 		}
 		return preview
 	}
-	if record.RootID != id || record.Executable != exe {
+	if !sameAntigravityRoot(record.RootID, id) || record.Executable != exe {
 		preview.Owner = "other"
 		return preview
 	}
 	_, prior := priorAntigravityCommand(json.RawMessage(record.Prior))
-	matched := owner == "self" && string(snapshot.raw) == record.Installed
+	matched := owner == "self" && sameStatusLine(snapshot.raw, record.Installed)
 	preview.PriorCommandPresent = boolPointer(prior)
 	preview.FingerprintMatches = boolPointer(matched)
 	preview.CanRestore = matched && m.antigravityCanWrite(snapshot.path, snapshot.mode)
@@ -237,14 +238,27 @@ func (m *Manager) AntigravityCaptureManaged() bool {
 	}
 	root, id, exe := m.antigravityOwner()
 	rec, exists, err := m.antigravityRecord(root)
-	return err == nil && exists && rec.RootID == id && rec.Executable == exe &&
-		string(snapshot.raw) == rec.Installed && m.currentAntigravityOwner(snapshot.raw, root, exe) == "self"
+	return err == nil && exists && sameAntigravityRoot(rec.RootID, id) && rec.Executable == exe &&
+		sameStatusLine(snapshot.raw, rec.Installed) && m.currentAntigravityOwner(snapshot.raw, root, exe) == "self"
+}
+
+// AntigravityCaptureRegistered reports whether Antigravity's settings still
+// hold the registration recorded for this state root. It does not compare the
+// running program, which the managed-command check covers.
+func (m *Manager) AntigravityCaptureRegistered() bool {
+	snapshot, err := m.readAntigravityStatusLine()
+	if err != nil {
+		return false
+	}
+	root, id, _ := m.antigravityOwner()
+	rec, exists, err := m.antigravityRecord(root)
+	return err == nil && exists && sameAntigravityRoot(rec.RootID, id) && sameStatusLine(snapshot.raw, rec.Installed)
 }
 
 func (m *Manager) PriorAntigravityStatusLineCommand() (string, bool) {
 	root, id, exe := m.antigravityOwner()
 	rec, found, err := m.antigravityRecord(root)
-	if err != nil || !found || rec.RootID != id || rec.Executable != exe {
+	if err != nil || !found || !sameAntigravityRoot(rec.RootID, id) || rec.Executable != exe {
 		return "", false
 	}
 	return priorAntigravityCommand(json.RawMessage(rec.Prior))
@@ -294,14 +308,14 @@ func (m *Manager) PlanAntigravityStatusLine(enable, consent bool) (*AntigravityS
 		return failed(writeRefused)
 	}
 	record, exists, readErr := m.antigravityRecord(root)
-	if readErr == nil && exists && (record.RootID != id || record.Executable != exe) {
+	if readErr == nil && exists && (!sameAntigravityRoot(record.RootID, id) || record.Executable != exe) {
 		return failed("owner_mismatch")
 	}
 	owner := m.currentAntigravityOwner(snapshot.raw, root, exe)
 	if owner == "other" {
 		return failed("owner_mismatch")
 	}
-	matched := readErr == nil && exists && owner == "self" && string(snapshot.raw) == record.Installed
+	matched := readErr == nil && exists && owner == "self" && sameStatusLine(snapshot.raw, record.Installed)
 
 	var want string
 	if enable {
@@ -309,11 +323,11 @@ func (m *Manager) PlanAntigravityStatusLine(enable, consent bool) (*AntigravityS
 			result.Outcome, result.Configuration = OutcomeUnchanged, ConfigurationConfigured
 			return nil, result
 		}
-		if readErr != nil || owner != "none" || consent && (!exists || record.Phase != antigravityRestoring || string(snapshot.raw) != record.Prior) {
+		if readErr != nil || owner != "none" || consent && (!exists || record.Phase != antigravityRestoring || !sameStatusLine(snapshot.raw, record.Prior)) {
 			return failed("config_changed")
 		}
 		digest := antigravityConfigDigest(snapshot.doc)
-		if exists && record.Phase == antigravityInstalling && (string(snapshot.raw) != record.Prior || digest != record.BeforeDigest) {
+		if exists && record.Phase == antigravityInstalling && (!sameStatusLine(snapshot.raw, record.Prior) || digest != record.BeforeDigest) {
 			return failed("config_changed")
 		}
 		command := strings.TrimSpace(m.environment.AgentDeckCommand) + " " + strings.Join(antigravityCaptureArgv, " ")
@@ -327,7 +341,7 @@ func (m *Manager) PlanAntigravityStatusLine(enable, consent bool) (*AntigravityS
 	} else {
 		if !matched {
 			switch {
-			case readErr == nil && exists && record.Phase == antigravityRestoring && string(snapshot.raw) == record.Prior:
+			case readErr == nil && exists && record.Phase == antigravityRestoring && sameStatusLine(snapshot.raw, record.Prior):
 				result.Outcome = OutcomeRemoved
 			case exists && readErr == nil:
 				return failed("config_changed")
@@ -346,6 +360,37 @@ func (m *Manager) PlanAntigravityStatusLine(enable, consent bool) (*AntigravityS
 		return failed(writeRefused)
 	}
 	return &AntigravityStatusLineChange{manager: m, snapshot: snapshot, record: record, root: root, want: want, result: result}, result
+}
+
+// sameAntigravityRoot compares the state root a record was written for with
+// the current one by inode. Both are "device:inode"; a volume's device number
+// can differ after a restart, and the record is read from inside that root.
+func sameAntigravityRoot(recorded, current string) bool {
+	_, was, okWas := strings.Cut(recorded, ":")
+	_, is, okIs := strings.Cut(current, ":")
+	return okWas && okIs && was != "" && was == is
+}
+
+// sameStatusLine compares a native statusLine value with a recorded one by
+// content. Antigravity rewrites its settings file with its own indentation,
+// which changes the bytes of a value it did not change.
+func sameStatusLine(native json.RawMessage, recorded string) bool {
+	if string(native) == recorded {
+		return true
+	}
+	decode := func(raw []byte) (any, bool) {
+		// Numbers compare by their text, not as floating point.
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		var value any
+		if decoder.Decode(&value) != nil {
+			return nil, false
+		}
+		return value, decoder.Decode(new(any)) == io.EOF
+	}
+	left, leftOK := decode(native)
+	right, rightOK := decode([]byte(recorded))
+	return leftOK && rightOK && reflect.DeepEqual(left, right)
 }
 
 func commandStatusLine(command string) json.RawMessage {
@@ -373,7 +418,7 @@ func (c *AntigravityStatusLineChange) Apply() Result {
 	recordPath := filepath.Join(c.root, antigravityStatusLinePrior)
 	rootOK := func() bool {
 		root, id, exe := m.antigravityOwner()
-		return root == c.root && id == c.record.RootID && exe == c.record.Executable
+		return root == c.root && sameAntigravityRoot(c.record.RootID, id) && exe == c.record.Executable
 	}
 	writeRefused := "write_refused"
 	if c.record.Phase == antigravityRestoring {
@@ -413,7 +458,7 @@ func (c *AntigravityStatusLineChange) Compensate() error {
 		return nil
 	}
 	root, id, exe := c.manager.antigravityOwner()
-	if root != c.root || id != c.record.RootID || exe != c.record.Executable {
+	if root != c.root || !sameAntigravityRoot(c.record.RootID, id) || exe != c.record.Executable {
 		return errAntigravityConfigChanged
 	}
 	current, err := c.manager.readAntigravityStatusLine()

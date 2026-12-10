@@ -726,3 +726,19 @@ func TestUsageViewerTooSmallFrameFitsAndPreservesState(t *testing.T) {
 		t.Fatal("too-small render mutated viewer state")
 	}
 }
+
+func TestUsageViewerNamesAModelRowWithoutAModel(t *testing.T) {
+	report := usage.StatsReport{Metric: "tokens", Models: []usage.StatsDimension{
+		{Name: "", Client: "antigravity", KnownShare: "1", Tokens: 2},
+		{Name: "model-a", Client: "codex", KnownShare: "1", Tokens: 1},
+	}}
+	state := newUsageViewerState(report, nil, nil)
+	state.section = usageViewerModels
+	state.refresh()
+	if len(state.rows) != 2 || state.rows[0].label != modelNotRecordedText || state.rows[1].label != "model-a" {
+		t.Fatalf("model rows = %#v", state.rows)
+	}
+	if state.rows[0].identity != "antigravity\x00" {
+		t.Fatalf("the row identity must keep the recorded name: %q", state.rows[0].identity)
+	}
+}

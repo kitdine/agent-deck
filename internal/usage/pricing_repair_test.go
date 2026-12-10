@@ -449,7 +449,7 @@ func TestModelsDevDiagnosticsUsesPaidGuardianRoute(t *testing.T) {
 	seedReportEvent(t, s.Store, "paid", event)
 	execPricingSQL(t, s.Store, `INSERT INTO usage_runs(id,client,provider,multiplier,started_at,exact) VALUES(234,'codex','relay','1','2026-11-30T09:00:00Z',1);
 UPDATE usage_events SET run_id=234`)
-	bad, missing, err := s.PriceDiagnostics(ctx)
+	bad, missing, _, err := s.PriceDiagnostics(ctx)
 	if err != nil || bad != 0 || missing != 1 {
 		t.Fatalf("paid diagnostic bad=%d missing=%d: %v", bad, missing, err)
 	}
