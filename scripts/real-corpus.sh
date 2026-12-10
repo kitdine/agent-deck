@@ -246,6 +246,16 @@ cmd_clone() {
   /bin/cp -c -R "$s/home" "$dest/home"
   chflags -R nouchg "$dest"; chmod -R u+w "$dest"
   local partial=""
+  if [[ -n "$with_state" ]]; then
+    # An upgrade clone without its prior databases would silently become a
+    # clean install and skip the migration it is meant to exercise.
+    local need
+    for need in agentdeck.sqlite3 sessions.sqlite3; do
+      if [[ ! -s "$s/state/.agentdeck/$need" ]]; then
+        partial+="state/.agentdeck/$need: missing from the snapshot; not an upgrade starting state"$'\n'
+      fi
+    done
+  fi
   if [[ -n "$with_state" && -d "$s/state/.agentdeck" ]]; then
     /bin/cp -c -R "$s/state/.agentdeck" "$dest/home/.agentdeck"
     chflags -R nouchg "$dest/home/.agentdeck"; chmod -R u+w "$dest/home/.agentdeck"
@@ -279,7 +289,9 @@ cmd_clone() {
 # Prior AgentDeck state stores absolute source paths under the frozen home.
 # Left alone they would make acceptance open live files. In the disposable
 # clone only, every column named path or *_path that starts with the frozen
-# home is rewritten to the clone's home. Afterwards any absolute value outside
+# home is rewritten to the clone's home, in ordinary tables and in FTS5
+# tables (session_documents keys documents by source_path, so it must stay
+# in step with session_metadata). Afterwards any absolute value outside
 # the clone's home, whatever its origin, marks the clone partial; values that
 # are not absolute paths (such as otel: identities) are not files and pass.
 # Project directories and document text are content, not sources, and stay.
@@ -291,7 +303,8 @@ relocate_state() {
   for db in "$dest/home/.agentdeck"/*.sqlite3; do
     [[ -s "$db" ]] || continue
     if ! cols=$(sqlite3 "$db" "select m.name, p.name from sqlite_master m, pragma_table_info(m.name) p
-        where m.type='table' and m.name not like 'sqlite_%' and m.sql not like '%VIRTUAL TABLE%'
+        where m.type='table' and m.name not like 'sqlite_%'
+          and (m.sql not like '%VIRTUAL TABLE%' or m.sql like '%USING fts5%')
           and (p.name = 'path' or p.name like '%\_path' escape '\')"); then
       partial+="${db#"$dest"/}: schema could not be inspected for source paths"$'\n'
       continue
