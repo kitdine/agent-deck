@@ -38,6 +38,27 @@ test("quota distinguishes measured percentages, remaining amounts, and Credits",
   assert.match(AGY_CLI["quota-credits"].text.stdout, /\n  reset allowance: 2 remaining\n  Credits: reported  \(via antigravity_credits\)\n$/);
 });
 
+test("quota specimens display source labels without changing wire keys", () => {
+  const statusLine = "Antigravity status line";
+  const manual = "Antigravity /quota";
+  for (const [name, header, windows, wire] of [
+    ["quota-confirmed", statusLine, [statusLine, statusLine, statusLine], "antigravity_statusline"],
+    ["quota-manual", manual, [manual, statusLine, statusLine], "antigravity_quota"],
+    ["quota-unknown-percent", statusLine, [statusLine], "antigravity_statusline"],
+    ["quota-credits", manual, [manual, statusLine, statusLine], "antigravity_quota"],
+  ]) {
+    const lines = AGY_CLI[name].text.stdout.split("\n");
+    assert.ok(lines[0].includes(`via ${header},`), name);
+    assert.deepEqual(lines.filter(line => line.startsWith("  ") && !line.includes("Credits:"))
+      .map(line => line.match(/\(via (.+)\)$/)?.[1]).filter(Boolean), windows, name);
+    assert.doesNotMatch(AGY_CLI[name].text.stdout, /antigravity_(statusline|quota)/, name);
+    const record = quota(name);
+    assert.equal(record.source, wire, name);
+    assert.deepEqual(record.windows.map(window => window.source), windows.map(label =>
+      label === manual ? "antigravity_quota" : "antigravity_statusline"), name);
+  }
+});
+
 test("valuation labels keep their case and cross-source windows have no assumptions or estimate", () => {
   for (const name of ["complete", "tokens-pending-start", "tokens-pending-finish", "tokens-complete", "tokens-window-unverified"]) {
     const text = AGY_CLI[name].text.stdout;

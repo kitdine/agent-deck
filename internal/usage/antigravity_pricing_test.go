@@ -206,7 +206,7 @@ func TestAntigravityRound10PricingDocsIncludeReasoningSuffix(t *testing.T) {
 		path, list string
 	}{
 		{"../../docs/specs/cli-design.md", "(`-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-thinking`)"},
-		{"../../docs/topics/antigravity-support/architecture.md", "`-low`、`-medium`、`-high`、`-xhigh`、`-max`、`-thinking`"},
+		{"../../docs/archive/topics/antigravity-support/architecture.md", "`-low`、`-medium`、`-high`、`-xhigh`、`-max`、`-thinking`"},
 	} {
 		t.Run(filepath.Base(doc.path), func(t *testing.T) {
 			data, err := os.ReadFile(doc.path)
