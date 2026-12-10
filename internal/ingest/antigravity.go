@@ -813,6 +813,16 @@ func ReadAntigravity(ctx context.Context, src Source, checkpoint AntigravityChec
 // ResumeAntigravity restores parser state only after the selected log proves
 // the committed prefix, before delivering any records from the suffix.
 func ResumeAntigravity(ctx context.Context, src Source, checkpoint AntigravityCheckpoint, restore func(), consume func(AntigravityRecord)) (AntigravityCapture, error) {
+	return (*Coordinator)(nil).ResumeAntigravity(ctx, src, checkpoint, restore, consume)
+}
+
+// ResumeAntigravity accounts for native log reads in this coordinator. A nil
+// coordinator reads without measurement for standalone consumers.
+func (c *Coordinator) ResumeAntigravity(ctx context.Context, src Source, checkpoint AntigravityCheckpoint, restore func(), consume func(AntigravityRecord)) (AntigravityCapture, error) {
+	var metrics *Metrics
+	if c != nil {
+		metrics = c.antigravityMetrics
+	}
 	a := src.Native
 	validate := a.validate
 	if a.SummaryOnly() && IsAntigravitySourceIdentity(checkpoint.Identity) &&
@@ -830,7 +840,7 @@ func ResumeAntigravity(ctx context.Context, src Source, checkpoint AntigravityCh
 	if !strings.HasPrefix(checkpoint.Identity, "agy:"+a.observation.Identity+":") {
 		checkpoint.CommittedCursor, checkpoint.CommittedPrefix = 0, ""
 	}
-	completion := antigravityCompletion{ctx: ctx, source: a, recovery: a.recovery()}
+	completion := antigravityCompletion{ctx: ctx, source: a, recovery: a.recovery(), metrics: metrics}
 	priorLogKey, priorFailureKey, _ := strings.Cut(checkpoint.CursorKey, ".")
 	_, priorRecoveryKey, _ := strings.Cut(priorLogKey, "~")
 	if len(a.duplicates) > 0 {
@@ -840,7 +850,7 @@ func ResumeAntigravity(ctx context.Context, src Source, checkpoint AntigravityCh
 	}
 	capture, err := readAntigravityLog(ctx, a.paths, a.observation, checkpoint, a.fallback, restore, func(r AntigravityRecord) {
 		consume(completion.complete(r))
-	}, completion.recovery)
+	}, completion.recovery, metrics)
 	if err != nil {
 		return AntigravityCapture{}, err
 	}
@@ -1009,7 +1019,7 @@ func (r *antigravityRecovery) validate() error {
 	return nil
 }
 
-func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, src Source, checkpoint AntigravityCheckpoint, fallback bool, restore func(), consume func(AntigravityRecord), full *antigravityRecovery) (AntigravityCapture, error) {
+func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, src Source, checkpoint AntigravityCheckpoint, fallback bool, restore func(), consume func(AntigravityRecord), full *antigravityRecovery, metrics *Metrics) (AntigravityCapture, error) {
 	cursor, prefix := checkpoint.Cursor, checkpoint.Prefix
 	f, err := paths.Open(src.Path)
 	if err != nil {
@@ -1036,7 +1046,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	}
 	// Bound individual native records before decoding; the unresolved suffix
 	// is read again on the next observation without storing raw fragments.
-	reader := bufio.NewReaderSize(io.NewSectionReader(f, cursor, src.Size-cursor), 64<<10)
+	reader := bufio.NewReaderSize(measuredAntigravity(io.NewSectionReader(f, cursor, src.Size-cursor), metrics), 64<<10)
 	recognized := appendOnly
 	torn := 0
 	// Steps are numbered in order. When the lines torn between two numbered
@@ -1066,7 +1076,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 		if spare == nil {
 			spare = map[int64]AntigravityRecord{}
 			if observed, err := full.observe(); err == nil && observed.Path != "" {
-				spare = antigravityFullSteps(ctx, paths, observed)
+				spare = antigravityFullSteps(ctx, paths, observed, metrics)
 			}
 		}
 		for step := last + 1; step <= last+pending; step++ {
@@ -1144,6 +1154,17 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	return AntigravityCapture{Cursor: cursor, Prefix: digest.proof().Digest, Append: appendOnly, Torn: torn, Recovered: recovered, PreservedPrefix: committed && extends}, nil
 }
 
+// measuredAntigravity counts a record stream of a log in read_bytes through
+// the same measuredInput the Coordinator uses. Prefix proofs and the lookback
+// that finds the previous step are not record streams and stay uncounted, as
+// anchor and verification hashes are for Codex and Claude.
+func measuredAntigravity(r io.Reader, metrics *Metrics) io.Reader {
+	if metrics == nil {
+		return r
+	}
+	return measuredInput{Reader: r, metrics: metrics}
+}
+
 // antigravityLineStep returns the step number of a complete record of any type.
 func antigravityLineStep(line []byte) *int64 {
 	var value struct {
@@ -1192,7 +1213,7 @@ const antigravityFullLogLimit = 256 << 20
 // antigravityFullSteps reads the visible records of the full log by step. It
 // is best effort: a log that is missing, unreadable, too large, or changing
 // yields nothing, and the torn lines stay dropped.
-func antigravityFullSteps(ctx context.Context, paths platform.AntigravityPaths, source Source) map[int64]AntigravityRecord {
+func antigravityFullSteps(ctx context.Context, paths platform.AntigravityPaths, source Source, metrics *Metrics) map[int64]AntigravityRecord {
 	steps := map[int64]AntigravityRecord{}
 	f, err := paths.Open(source.Path)
 	if err != nil {
@@ -1203,7 +1224,7 @@ func antigravityFullSteps(ctx context.Context, paths platform.AntigravityPaths, 
 	if err != nil || !SameGeneration(source, before) || source.Size > antigravityFullLogLimit {
 		return steps
 	}
-	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, before.Size()), 64<<10)
+	reader := bufio.NewReaderSize(measuredAntigravity(io.NewSectionReader(f, 0, before.Size()), metrics), 64<<10)
 	for {
 		if ctx.Err() != nil {
 			return map[int64]AntigravityRecord{}

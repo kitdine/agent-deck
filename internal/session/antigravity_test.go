@@ -1,18 +1,121 @@
 package session
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
 	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/store"
 )
+
+func TestAntigravityReadBytesMeasureNativePublicationRetry(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	root := fixture.Roots(t, home)[0]
+	summary := fixture.Summary(t, root, false)
+	const retryID = "a-retry"
+	fixture.Row(t, summary, retryID, "", "")
+	log := strings.Replace(fixture.Planner(1, 7, ""), `,"model":"gemini-4-carbon-high"`, "", 1)
+	path := fixture.Log(t, root, retryID, platform.AntigravityPrimaryLog, log)
+	journal := fixture.Conversation(t, root, retryID) + "-journal"
+	if err := os.WriteFile(journal, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	index, err := store.OpenSessions(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	if _, err = Scan(ctx, index.DB, home); err != nil {
+		t.Fatal(err)
+	}
+
+	// The new source sends the scan through per-source publication while the
+	// first source still has an unchanged checkpoint from the blocked copy.
+	fixture.Row(t, summary, "z-new", "", "")
+	newLog := fixture.Planner(1, 8, "")
+	fixture.Log(t, root, "z-new", platform.AntigravityPrimaryLog, newLog)
+	sources, err := ingest.Discover(home)
+	if err != nil || len(sources) != 2 || sources[0].Path != path {
+		t.Fatalf("discover retry and new source in order: %v", err)
+	}
+	const inventoryID = "native-publication-retry"
+	var epoch int64
+	if err = index.DB.QueryRowContext(ctx, "SELECT epoch FROM session_index_generation WHERE singleton=1").Scan(&epoch); err != nil {
+		t.Fatal(err)
+	}
+	inventory := make([]store.InventorySource, 0, len(sources))
+	for _, src := range sources {
+		inventory = append(inventory, store.InventorySource{Path: src.Path, Identity: src.Identity, End: src.Size})
+	}
+	if err = index.AcceptInventory(ctx, inventoryID, epoch, inventory, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	metrics := &ingest.Metrics{}
+	coordinator := ingest.NewCoordinator(sources, ingest.Options{Metrics: metrics, RequirePlans: true})
+	defer coordinator.Close()
+	if err = coordinator.AbandonPlan(ingest.ConsumerUsage); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.ConsumerDone(ingest.ConsumerUsage)
+	if err = PlanForCoordinator(ctx, index.DB, home, sources, coordinator); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.Start(ctx)
+	defer coordinator.ConsumerDone(ingest.ConsumerSession)
+
+	// The selected log disappears during the publication check, then returns
+	// unchanged before the bounded rebuild. Ending the journal changes the
+	// generation key, so preparing again now reads the log.
+	visible := filepath.Dir(path)
+	hidden := visible + "-hidden"
+	original := beginSessionPublication
+	t.Cleanup(func() { beginSessionPublication = original })
+	displaced := false
+	beginSessionPublication = func(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
+		tx, release, err := original(ctx, db)
+		if err != nil || displaced {
+			return tx, release, err
+		}
+		if err = os.Rename(visible, hidden); err != nil {
+			_ = tx.Rollback()
+			release()
+			return nil, nil, err
+		}
+		displaced = true
+		return tx, func() {
+			release()
+			if err := os.Rename(hidden, visible); err != nil {
+				t.Error(err)
+				return
+			}
+			if err := os.Remove(journal); err != nil {
+				t.Error(err)
+			}
+		}, nil
+	}
+	if _, err = ScanWithOptions(ctx, index.DB, home, ScanOptions{PreparedSources: sources, Coordinator: coordinator, CoverageInventoryID: inventoryID}); err != nil {
+		t.Fatal(err)
+	}
+	for _, count := range metrics.Counts() {
+		if count.Key == "read_bytes" && count.Value != int64(len(log)+len(newLog)) {
+			t.Fatalf("publication retry read_bytes = %d, want %d including %d rebuilt bytes", count.Value, len(log)+len(newLog), len(log))
+		}
+		if count.Key == "read_calls" && count.Value != 4 {
+			t.Fatalf("publication retry read_calls = %d, want 4", count.Value)
+		}
+	}
+}
 
 func TestLaterAntigravityTime(t *testing.T) {
 	const whole = "2026-11-20T12:00:00Z"

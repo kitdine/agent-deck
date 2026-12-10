@@ -188,7 +188,7 @@ func (r *round) recordFailure(domain string, err error) {
 // locally when that range cannot be proven, and its suffix is left to the
 // next round instead of moving the cursor past the accepted inventory.
 func (r *round) closingSessionScan(ctx context.Context, sessions *store.Store, sources []ingest.Source, failures *ingest.FailureCache) error {
-	coordinator := ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true})
+	coordinator := ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true, AntigravityMetrics: r.metrics})
 	defer coordinator.Close()
 	// Usage finished its inventory before this scan and reads nothing here.
 	if err := coordinator.AbandonPlan(ingest.ConsumerUsage); err != nil {
