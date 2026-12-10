@@ -524,7 +524,11 @@ directory; a non-owner uses `~/.agentdeck-dev/` with the same layout:
 └── client-backups/     # managed redacted provider-switch backups
 ```
 
-Use `--state-dir <path>` for isolated state. AgentDeck keeps the caller's
+Use `--state-dir <path>` for isolated state. Choose a filesystem that supports
+hard links within a directory. Without that support, commands that need a state
+or scan lock fail with `publish lock`.
+
+AgentDeck keeps the caller's
 current directory as project context for extension discovery; it does not use
 the installation directory or change into `~/.agentdeck/` while running.
 The receipt and `ownership.lock` live separately under the system account's
