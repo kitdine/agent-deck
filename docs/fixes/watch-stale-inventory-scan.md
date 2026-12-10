@@ -133,6 +133,41 @@ antigravity_test.go:96: one source change must produce exactly one clean scan th
 - 清单构造期间改变、而不影响原生指纹的来源（例如只改 Codex 文件），不在这个函数的检测范围内；
   这类改变与扫描前后发生的改变等价，仍由下一轮发现。
 
+## 与其他分支的交集核对
+
+本修复相对 `fe82b2f9` 改动三个文件：`cmd/agentdeck/main.go`（`newWatchCommand` 的两个
+`Snapshot` 与新增的 `observeStableInventory`）、`cmd/agentdeck/antigravity_test.go`、本记录。
+下面的文件集合用 `git diff --name-only HEAD...<提交>`（对 merge-base 的差异）取得：ACP
+与会话树两个分支并非从 `fe82b2f9` 分出（merge-base 分别是 `72bf95ea`、`3f5530da`），
+直接对 `fe82b2f9` 做两点差异会把 main 上的其他变化算进来。合并结果用
+`git merge-tree --write-tree <本修复 HEAD> <提交>`，退出码 0 表示没有冲突。
+
+| 对方提交 | 文件级交集 | `merge-tree` |
+| --- | --- | --- |
+| ACP 成员分支 `c0ffcb2c`（相对 merge-base 改 30 个文件） | 无 | 退出 0，无冲突 |
+| 会话树 `9245bb1c`，分支 `t3/codex-session-tree-attribution`（相对 merge-base 改 75 个文件） | `cmd/agentdeck/main.go` | 退出 0，无冲突 |
+| 扫描修复 `f2219bab`（5 个文件，基于 `fe82b2f9`） | 无 | 退出 0，无冲突 |
+
+- **ACP**：它改的是 `internal/watch/watch.go` 的 `AntigravityFingerprint`（把 T3 ACP 来源
+  纳入原生指纹），不触碰 `cmd/agentdeck/main.go` 与 `cmd/agentdeck/antigravity_test.go`。
+  两处改动分处不同文件，只读合并无冲突。本记录下方 Round 1、Round 2 两个评审小节里
+  「两个分支都改了快照这几行、合并时会冲突」的预告，在上表这些提交上不成立；评审小节是
+  当时的评审记录，原文保留，以本节为准。
+- **会话树**：交集只有 `cmd/agentdeck/main.go`。它在该文件里的改动（`git diff -U0` 的 hunk）
+  落在 `sessionShowPage`、`newSessionCommand`、`newUsageCommand`、`writeResult` 与
+  `renderUsageTextWithOptions`，不在 `newWatchCommand`，与本修复在 `newWatchCommand` 的三处改动
+  不重叠，所以合并无冲突。无冲突不等于语义无关，合并后仍要核对该文件能编译、watch
+  相关用例通过。
+- **扫描修复**：改的是 `internal/scanruntime` 与它自己的修复记录，与本修复无共同文件。
+
+仍待装配后核对、**尚未执行**的语义问题：本修复的 `observeStableInventory` 在清单前后各调用
+`watch.AntigravityFingerprint`，ACP 的覆盖在该函数内部，所以合并后应当自然覆盖 ACP 根；
+这是读两边代码得出的推断。需要在合并后的代码上确认：快照没有在共享函数之外另行拼接原生
+指纹，且 ACP 来源在清单构造期间改变时，`observeStableInventory` 会重新观察。
+这一核对没有做，也没有合并后的运行验证。
+
+结论只覆盖上表三个提交；合入前以届时的 main 重新核对。
+
 ## Review — Round 1 — 2026-12-09
 
 ### 📋 独立代码评审
@@ -182,3 +217,45 @@ Completion gate: VERIFIED
 ### 证据与未审范围
 
 五项变异全部出现失败行、没有编译失败：上一轮存活的两项，加上不重试、把之前那次取指纹挪到清单之后、撤销修复三项。返回之前那次指纹之后，端到端用例不再能区分有没有重试，重试的作用由共享函数的单元用例覆盖，不重试的变异正是被它击杀。定向用例退出 0，三个新用例各连跑 20 次通过，文档检查退出 0，gofmt 无输出。作者在同一组 blob 上跑过定向 race 与 vet，退出 0。没有跑全量套件与全包 race，留给提交后同一提交上的 CI。合入 ACP 根所在分支后同样成立仍是推断；两个分支都改了快照这几行，合并时会冲突，届时核对 ACP 根的覆盖仍在原生指纹函数里、快照没有在共享函数之外另行拼接原生指纹。
+
+## Review — Round 3 — 2026-12-09
+
+### 📋 独立文档评审
+
+📊 综合评分 8.5/10
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+请求 `v0100-contract-amend-fix-lines-review-r1` 线程内的单独一项。Claude Code 的 Claude Opus 5.5，只读，评审自报档位 low；本节评审的对象是提交 `a0fbf6067b3f768626345ab99d9d1efc51fbfa89` 之后新增的「与其他分支的交集核对」一节，作者是 Claude Code 的 Claude Sonnet 5.5 的另一会话。独立依据：评审与作者模型不同，评审线程不是作者线程，也没有参与本修复的实现；Antigravity 的 Gemini 周额度只剩 2%，没有其他可用 harness。评审对象为本记录 blob `f7fabc2632317794f3d0ec697252b14920475bd1`，代码与测试相对该提交没有变化，Round 2 对代码的结论不受影响。
+
+### 发现
+
+- **WSI-R3-F1 · P3 · open**。新节描述会话树在 `cmd/agentdeck/main.go` 的改动位置时多写了 run 命令；实际改动落在 `sessionShowPage`、`newSessionCommand`、`newUsageCommand`、`writeResult` 与 `renderUsageTextWithOptions`。「不在 `newWatchCommand`、与本修复不重叠」的结论成立。
+- **WSI-R3-F2 · P3 · open**。新节更正了「合并时会冲突」的预告，但没有点明被更正的是 Round 1、Round 2 两个评审小节里的句子，从评审小节读起的人对不上。
+
+### 已核实
+
+评审重跑了新节的每条事实：本修复改动三个文件；以三点差异取各分支自身改动，与 ACP `c0ffcb2c`、扫描修复 `f2219bab` 没有同文件，与会话树 `9245bb1c` 只共用 `cmd/agentdeck/main.go`；三组 `git merge-tree --write-tree` 退出 0。装配后的语义核对在新节里如实写成未执行。文档检查退出 0。
+
+## Review — Round 4 — 2026-12-09
+
+### 📋 独立复评
+
+📊 综合评分 9.5/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+同一评审线程，Claude Code 的 Claude Opus 5.5，只读，评审自报档位 low；独立依据同 Round 3。评审对象为本记录在追加 Round 3、Round 4 两节之前的 blob `fa137690d5b9a1e97b67e43d6e17b68f42ae871c`，HEAD `a0fbf6067b3f768626345ab99d9d1efc51fbfa89`，相对该提交只新增「与其他分支的交集核对」一节，没有删除行，评审小节、代码与测试未动。本轮是纯文档修订，CEv1 边界 `fix:watch-stale-inventory-scan` 的四项准则沿用 Round 2 在代码候选上的通过证据，代码 blob 未变。
+
+### 上一轮发现的处置
+
+- **WSI-R3-F1 · closed**。改动位置按实际的五个符号改写，去掉了 run。
+- **WSI-R3-F2 · closed**。更正点明是 Round 1、Round 2 两个评审小节里的预告在所列提交上不成立，并写明评审原文保留、以该节为准。
+
+### 更正与未审范围
+
+Round 1、Round 2 末尾「两个分支都改了快照这几行，合并时会冲突」的预告不成立：ACP 分支改的是 `internal/watch/watch.go`，没有改本修复的两个代码文件，只读合并无冲突。那两节是历史记录，原文不改，以「与其他分支的交集核对」一节与本节为准。没有新发现。装配后核对合并结果里原生指纹函数仍覆盖 ACP 根、快照没有在共享函数之外另行拼接原生指纹，仍未执行，留到合并之后；全量套件与全包 race 仍留给提交后同一提交上的 CI。
