@@ -17,4 +17,33 @@ for bundle in "$1" "$1/Contents/PlugIns/AgentDeckWidget.appex"; do
     }
     [[ $identifier == "$intent" ]] || exit 1
   done
+  if ! /usr/bin/plutil -convert json -o - "$metadata" | jq -e '
+    def values:
+      ["codex", "claude", "antigravity"];
+    def titles:
+      ["Codex", "Claude", "Antigravity"];
+    def parameter_metadata($key):
+      .typeSpecificMetadata as $entries
+      | ($entries | index($key)) as $index
+      | if $index == null then null else $entries[$index + 1] end;
+    def quota_parameter($name; $enum; $default; $title):
+      [.actions.QuotaWidgetIntent.parameters[] | select(.name == $name)] as $parameters
+      | ($parameters | length == 1) and ($parameters[0] |
+        .valueType.linkEnumeration.wrapper.identifier == $enum and
+        .isOptional == true and .title.key == $title and
+        (parameter_metadata("LNValueTypeSpecificMetadataKeyDefaultValue").string.wrapper == $default) and
+        (parameter_metadata("LNValueTypeMetadataKeyLinkEnumerationSupportedValues")
+          | [.array.elements[].string.wrapper] == values));
+    def quota_enum($type):
+      [.enums[] | select(.identifier == $type)] as $enums
+      | ($enums | length > 0) and all($enums[];
+        [.cases[].identifier] == values and [.cases[].displayRepresentation.title.key] == titles);
+    quota_parameter("client"; "QuotaWidgetClient"; "codex"; "Client") and
+    quota_parameter("secondClient"; "QuotaWidgetSecondaryClient"; "claude"; "Second client") and
+    quota_enum("QuotaWidgetClient") and quota_enum("QuotaWidgetSecondaryClient")
+  ' >/dev/null; then
+    echo "unexpected Quota client options, parameter identities, or defaults in $bundle" >&2
+    exit 1
+  fi
+  printf '%s\n' "Quota metadata verified in $bundle (Codex, Claude, Antigravity for each slot)"
 done

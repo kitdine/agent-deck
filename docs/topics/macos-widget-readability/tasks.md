@@ -24,7 +24,7 @@ updated: 2026-12-10
 | Task | Dev | Review |
 | --- | --- | --- |
 | 1. `usage-readability` | [x] | [x] |
-| 2. `quota-cards` | [ ] | [ ] |
+| 2. `quota-cards` | [x] | [x] |
 | 3. `client-comparison` | [ ] | [ ] |
 | 4. `isolated-widget-acceptance` | [ ] | [ ] |
 | 5. `contract-closure` | [ ] | [ ] |

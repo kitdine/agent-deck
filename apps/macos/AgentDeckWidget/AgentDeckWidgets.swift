@@ -63,6 +63,6 @@ private struct QuotaWidget: Widget {
 		}
 		.configurationDisplayName("Quota")
 		.description("See subscription quota windows for Codex, Claude, or Antigravity.")
-		.supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+		.supportedFamilies(WidgetLayoutContract.quotaFamilies)
 	}
 }

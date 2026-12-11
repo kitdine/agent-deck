@@ -21,14 +21,17 @@ enum WidgetCopy {
 		"Measurement quality", "Determinate cost", "Unpriced identifiers", "Usage without a model name", "Cost remains visibly incomplete",
 		"Active days", "Busiest", "Busiest at", "Quietest", "Activity by hour", "Hour of week",
 		"Low", "High", "90-day context", "Updated now", "Updated %@", "Last updated %@", "unpriced",
-		"Not read", "Not applicable", "No quota window to show", "Account attribution unconfirmed", "Quota window", "Claude and GPT", QuotaWindowSpan.daysKey, QuotaWindowSpan.hoursKey,
-		"Reset not reported", "resets in %@", "resetting now", "Usage percentage unavailable",
-		"Selected clients", "Second client (Large)", "None", "Unavailable",
-		"Not selected in Settings", "Quota not observed yet", "Discarded", "account unconfirmed",
+		"Not read", "Not applicable", "No quota window to show", "Quota owner unclear", "Quota window", "Claude and GPT",
+		"Gemini", "5-hour", "7-day", QuotaWindowSpan.daysKey, QuotaWindowSpan.hoursKey,
+		"Reset not reported", "resets in %@", "resetting now", "now", "Usage percentage unavailable",
+		"Selected clients", "Second client", "Unavailable",
+		"Not selected in Settings", "Quota not observed yet", "Discarded",
 		"Not signed in to a subscription", "Not a subscription sign-in", "Personal subscription quota is unavailable for this route",
-		"%@ more quota window", "%@ more quota windows",
 		"Choose the clients shown by this widget.", "See subscription quota windows for Codex, Claude, or Antigravity.",
-		"Sign-in changed", "Prior quota unlinked", "Signed in %@", "quota unconfirmed", "partly hidden", "No quota data",
+		"Sign-in changed", "Prior quota unlinked", "Signed in %@", "Sign-in link unverified", "partly hidden", "No quota data",
+		"Unknown client", "The saved client choice was not recognized", "An unrecognized saved client choice was skipped",
+		"read %@", "Oldest reading %@", "Read time unknown", "Partial data", "Quota windows exceed available space",
+		"Choose a supported widget size",
 		"No Widget data yet", "Open AgentDeck to refresh",
 		"Widget storage unavailable", "Open AgentDeck to retry",
 		"Widget data could not be read", "Will retry on the next refresh",
@@ -52,19 +55,21 @@ enum WidgetCopy {
 		client.map { Self.client($0, bundle: bundle) } ?? text("Unavailable", bundle: bundle)
 	}
 
-	static func quotaAttribution(_ client: WidgetClient?, bundle: Bundle? = nil) -> String {
-		text(client == .antigravity ? "Account attribution unconfirmed" : "account unconfirmed", bundle: bundle)
-	}
-
-	static func moreQuotaWindows(_ count: Int, bundle: Bundle? = nil) -> String {
-		format(count == 1 ? "%@ more quota window" : "%@ more quota windows",
-			value: WidgetFormat.fullCount(count), bundle: bundle)
+	static func quotaReadTime(
+		_ stamp: String, now: Date, oldest: Bool = false, bundle: Bundle? = nil, locale: Locale = .current
+	) -> String? {
+		guard let observed = WidgetTimelinePolicy.date(stamp) else { return nil }
+		let formatter = RelativeDateTimeFormatter()
+		formatter.locale = locale
+		formatter.unitsStyle = .abbreviated
+		let relative = formatter.localizedString(for: min(observed, now), relativeTo: now)
+		return format(oldest ? "Oldest reading %@" : "read %@", value: relative, bundle: bundle)
 	}
 
 	static func spokenLogin(_ login: WidgetSurfaceModel.Login, bundle: Bundle? = nil) -> String {
 		let spoken = login.email.replacingOccurrences(of: "***", with: " \(text("partly hidden", bundle: bundle)) ")
 		let label = format("Signed in %@", value: spoken.split(whereSeparator: \.isWhitespace).joined(separator: " "), bundle: bundle)
-		return login.associationUnconfirmed ? label + ", " + text("quota unconfirmed", bundle: bundle) : label
+		return login.associationUnconfirmed ? label + ", " + text("Sign-in link unverified", bundle: bundle) : label
 	}
 
 	static func period(_ period: WidgetPeriod, bundle: Bundle? = nil) -> String {

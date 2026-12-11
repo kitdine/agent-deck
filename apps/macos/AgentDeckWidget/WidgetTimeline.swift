@@ -1,3 +1,4 @@
+import AppIntents
 import Foundation
 import WidgetKit
 
@@ -163,9 +164,33 @@ struct QuotaTimelineProvider: AppIntentTimelineProvider {
 	}
 
 	func entry(configuration: QuotaWidgetIntent = QuotaWidgetIntent(), placeholder: Bool = false) -> AgentDeckWidgetEntry {
-		let selection = QuotaWidgetSelection(primary: configuration.client, secondary: configuration.secondClient)
+		// The wrapped getter can supply a default for an unset parameter. Use
+		// the public storage state and honor real values the host already set.
+		entry(
+			primaryState: configuration.$client.valueState,
+			secondaryState: configuration.$secondClient.valueState,
+			placeholder: placeholder
+		)
+	}
+
+	func entry(
+		primaryState: IntentParameter<QuotaWidgetClient?>.ValueState,
+		secondaryState: IntentParameter<QuotaWidgetSecondaryClient?>.ValueState,
+		placeholder: Bool = false
+	) -> AgentDeckWidgetEntry {
+		let primary: QuotaWidgetClient? = switch primaryState {
+		case .unset: nil
+		case let .set(value): value
+		@unknown default: .unrecognized
+		}
+		let secondary: QuotaWidgetSecondaryClient? = switch secondaryState {
+		case .unset: nil
+		case let .set(value): value
+		@unknown default: .unrecognized
+		}
+		let selection = QuotaWidgetSelection(primary: primary, secondary: secondary)
 		return loader.entry(
-			kind: .quota, client: selection.primary.widgetClient ?? .all, period: .today, now: now(),
+			kind: .quota, client: selection.primaryClient ?? .all, period: .today, now: now(),
 			placeholder: placeholder, quotaSelection: selection
 		)
 	}
