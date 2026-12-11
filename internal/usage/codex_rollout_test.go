@@ -129,7 +129,7 @@ func rebuildTreeLedger(t *testing.T, s *Service) {
 }
 
 func TestCodexRolloutAttributionOneRequestPerRepresentation(t *testing.T) {
-	s := identityService(t)
+	s := codexTreeService(t)
 	path := treePath(s, "mixed")
 	one, two, three := treeTokens(100, 10, 10), treeTokens(200, 20, 20), treeTokens(300, 30, 30)
 	start := []string{treeMeta(t, treeChild, treeParent, nil), treeContext(t, "turn", "turn", "gpt-5.4"),
@@ -168,7 +168,7 @@ func TestCodexRolloutAttributionLegacyAccountingIsSeparateFromThreadProof(t *tes
 		{"session fallback", "session_id", treeChild},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := identityService(t)
+			s := codexTreeService(t)
 			path := treePath(s, "legacy")
 			writeSource(t, path, treeJSON(t, treeAt, "session_meta", map[string]any{tc.field: tc.owner}),
 				treeContext(t, "turn", "turn", "gpt-5.4"), treeLegacy(t, treeTokens(100, 10, 5), nil))
@@ -187,7 +187,7 @@ func TestCodexRolloutAttributionLegacyAccountingIsSeparateFromThreadProof(t *tes
 }
 
 func TestCodexRolloutAttributionOldFirstUsesCumulativeProof(t *testing.T) {
-	s := identityService(t)
+	s := codexTreeService(t)
 	path := treePath(s, "old-first")
 	whole := treeTokens(100, 10, 5)
 	writeSource(t, path, treeMeta(t, treeParent, treeParent, nil),
@@ -212,7 +212,7 @@ func TestCodexRolloutAttributionOldFirstUsesCumulativeProof(t *testing.T) {
 // reported as one updated event that replaced also counts. Appending is not a
 // reset, so no source is read again from its start.
 func TestCodexRolloutAttributionAppendedPairCountsOneReplacedEvent(t *testing.T) {
-	s := identityService(t)
+	s := codexTreeService(t)
 	path := treePath(s, "appended-pair")
 	u := treeTokens(100, 10, 5)
 	key := codexLedgerKey(codexDigest("paired"), codexExecution, treeParent)
@@ -366,7 +366,7 @@ func TestCodexRolloutAttributionLateTurnPricingEvidenceOrder(t *testing.T) {
 }
 
 func TestCodexRolloutAttributionPricingRereadsVersionThirteen(t *testing.T) {
-	s := identityService(t)
+	s := codexTreeService(t)
 	path := treePath(s, "upgrade")
 	u := treeTokens(100, 10, 1)
 	writeSource(t, path, treeMeta(t, treeParent, treeParent, nil), treeContext(t, "a", "a", "model-a"),
@@ -455,7 +455,7 @@ func TestCodexRolloutAttributionPendingContextsResolveInReverseOrder(t *testing.
 func TestCodexRolloutAttributionContextSuppliesMissingLocationOrModel(t *testing.T) {
 	for _, missing := range []string{"location", "location-after-overflow", "model", "model-after-overflow"} {
 		t.Run(missing, func(t *testing.T) {
-			s := identityService(t)
+			s := codexTreeService(t)
 			path := treePath(s, "incomplete-execution")
 			lines := []string{treeMeta(t, treeParent, treeParent, nil)}
 			model, position := "native-model", 0
@@ -504,7 +504,7 @@ func TestCodexRolloutAttributionContextSuppliesMissingLocationOrModel(t *testing
 func TestCodexRolloutAttributionOverflowIgnoresUnrelatedRepresentations(t *testing.T) {
 	for _, reason := range []string{"resolved", "other-source", "guardian-only"} {
 		t.Run(reason, func(t *testing.T) {
-			s := identityService(t)
+			s := codexTreeService(t)
 			path := treePath(s, "pending")
 			target := "target"
 			u := treeTokens(100, 10, 1)
@@ -541,7 +541,7 @@ func TestCodexRolloutAttributionOverflowIgnoresUnrelatedRepresentations(t *testi
 }
 
 func TestCodexRolloutAttributionPendingContextOverflow(t *testing.T) {
-	s := identityService(t)
+	s := codexTreeService(t)
 	// Include a character that the Go request-facts encoder escapes in JSON.
 	path := treePath(s, "overflow&context")
 	request := func(turn, response string) string {
@@ -601,7 +601,7 @@ func TestCodexRolloutAttributionPendingContextOverflow(t *testing.T) {
 }
 
 func TestCodexRolloutAttributionContextRereadsVersionFourteen(t *testing.T) {
-	s := identityService(t)
+	s := codexTreeService(t)
 	path := treePath(s, "old-context")
 	writeSource(t, path, treeMeta(t, treeParent, treeParent, nil),
 		treeUsage(t, treeParent, treeParent, "a", "a", "response-a", "", treeTokens(100, 10, 1), nil),
@@ -647,7 +647,7 @@ turn_id=substr(turn_id,1,20)||json_set(json_remove(substr(turn_id,21),'$.rollout
 func TestCodexRolloutAttributionTailReadBound(t *testing.T) {
 	for _, pairs := range []int64{850, 1700} {
 		t.Run(fmt.Sprint("pairs=", pairs), func(t *testing.T) {
-			s := identityService(t)
+			s := codexTreeService(t)
 			path := treePath(s, "many-in-one-turn")
 			last := treeTokens(100, 10, 5)
 			pair := func(turn string, n int64) (string, string) {
@@ -716,7 +716,7 @@ FROM usage_events WHERE client='codex'`).Scan(&count, &input, &cached, &output)
 func TestCodexRolloutAttributionSpawnOpeningCoverage(t *testing.T) {
 	for _, hasStartedAt := range []bool{true, false} {
 		t.Run(fmt.Sprint("started-at=", hasStartedAt), func(t *testing.T) {
-			s := identityService(t)
+			s := codexTreeService(t)
 			path := treePath(s, "spawn-legacy")
 			meta := map[string]any{"source": map[string]any{
 				"subagent": map[string]any{"thread_spawn": map[string]any{"parent_thread_id": treeParent}},
@@ -811,7 +811,7 @@ turn_id=substr(turn_id,1,20)||json_remove(json_set(substr(turn_id,21),
 }
 
 func TestCodexRolloutAttributionNineteenCrossTurnCompactions(t *testing.T) {
-	s := identityService(t)
+	s := codexTreeService(t)
 	path := treePath(s, "compact")
 	lines := []string{treeMeta(t, treeParent, treeParent, nil)}
 	var in, cached, out int64
@@ -853,7 +853,7 @@ func TestCodexRolloutAttributionNineteenCrossTurnCompactions(t *testing.T) {
 func TestCodexRolloutAttributionForkExcludesInheritedWithOrWithoutOriginal(t *testing.T) {
 	for _, secondMeta := range []bool{false, true} {
 		t.Run(fmt.Sprint("second-meta=", secondMeta), func(t *testing.T) {
-			s := identityService(t)
+			s := codexTreeService(t)
 			path := treePath(s, "fork")
 			local := treeTokens(70, 7, 2)
 			copied := treeTokens(10, 1, 1)
@@ -899,7 +899,7 @@ func TestCodexRolloutAttributionForkExcludesInheritedWithOrWithoutOriginal(t *te
 func TestCodexRolloutAttributionForkUsesExplicitBoundaryOrFreshStartup(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
 		t.Run(fmt.Sprint("explicit=", explicit), func(t *testing.T) {
-			s := identityService(t)
+			s := codexTreeService(t)
 			path := treePath(s, "fork")
 			old := treeTokens(59, 5, 1)
 			body := []string{
@@ -947,7 +947,7 @@ func guardianChildLines(t *testing.T, owner, parent, response, requesterTurn str
 func TestCodexRolloutAttributionGuardianTransferRewriteAndOrder(t *testing.T) {
 	for _, childFirst := range []bool{false, true} {
 		t.Run(fmt.Sprint("child-first=", childFirst), func(t *testing.T) {
-			s := identityService(t)
+			s := codexTreeService(t)
 			s.Now = func() time.Time { return time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC) }
 			parent, child := treePath(s, "requester"), treePath(s, "executor")
 			parentLines := []string{treeMeta(t, treeParent, treeParent, nil),
@@ -1013,7 +1013,7 @@ func TestCodexRolloutAttributionGuardianTransferRewriteAndOrder(t *testing.T) {
 func TestCodexRolloutAttributionConflictsRetainOccurrenceAndIndependentExecutions(t *testing.T) {
 	for _, reverse := range []bool{false, true} {
 		t.Run(fmt.Sprint("reverse=", reverse), func(t *testing.T) {
-			s := identityService(t)
+			s := codexTreeService(t)
 			path := treePath(s, "conflict")
 			newUse := func(n int64) string {
 				return treeUsage(t, treeParent, treeParent, "p-turn", "p-turn", "same", "gpt-5.4", treeTokens(n, 10, 1), nil)
@@ -1063,7 +1063,7 @@ func TestCodexRolloutAttributionConflictsRetainOccurrenceAndIndependentExecution
 }
 
 func TestCodexRolloutAttributionUnplacedResponseCountsOnce(t *testing.T) {
-	s := identityService(t)
+	s := codexTreeService(t)
 	const independent = "8199b283-4635-4e6a-acb0-be35e3af2604"
 	writeSource(t, treePath(s, "requester"), treeMeta(t, treeParent, treeParent, nil),
 		treeGuardian(t, "contested", "origin-turn", "gpt-5.4", 100))
@@ -1085,7 +1085,7 @@ func TestCodexRolloutAttributionUnplacedResponseCountsOnce(t *testing.T) {
 }
 
 func TestCodexRolloutAttributionCompressedAndInterruptedPublication(t *testing.T) {
-	s := identityService(t)
+	s := codexTreeService(t)
 	ctx := context.Background()
 	path := treePath(s, "replace")
 	first := treeUsage(t, treeParent, treeParent, "turn", "turn", "first", "gpt-5.4", treeTokens(900, 90, 9), nil)
@@ -1151,7 +1151,7 @@ func TestCodexRolloutAttributionCompressedAndInterruptedPublication(t *testing.T
 }
 
 func TestCodexRolloutAttributionLegacyExceptionsRemainHistorical(t *testing.T) {
-	s := identityService(t)
+	s := codexTreeService(t)
 	path := treePath(s, "legacy")
 	lines := []string{treeMeta(t, treeParent, treeParent, nil)}
 	for i := 0; i < 42; i++ {
@@ -1478,7 +1478,7 @@ func TestCodexRolloutAttributionRewrittenChildKeepsLocalRequests(t *testing.T) {
 				}
 				first = string(raw)
 			}
-			s := identityService(t)
+			s := codexTreeService(t)
 			path := treePath(s, "child")
 			writeSource(t, path, append([]string{first}, lines...)...)
 			scanFacts(t, s)
@@ -1486,7 +1486,7 @@ func TestCodexRolloutAttributionRewrittenChildKeepsLocalRequests(t *testing.T) {
 			rebuildTreeLedger(t, s)
 			// The same source captured one record at a time settles on the
 			// same requests.
-			s = identityService(t)
+			s = codexTreeService(t)
 			path = treePath(s, "child")
 			writeSource(t, path, first)
 			scanFacts(t, s)
@@ -1501,7 +1501,7 @@ func TestCodexRolloutAttributionRewrittenChildKeepsLocalRequests(t *testing.T) {
 }
 
 func TestCodexRolloutAttributionDualWriteWithSeparateCounters(t *testing.T) {
-	s := identityService(t)
+	s := codexTreeService(t)
 	path := treePath(s, "counters")
 	// The thread counter restarts with the thread. The legacy counter here
 	// carries 9000 from before, so the endpoints never agree.
@@ -1561,7 +1561,7 @@ func treeConverges(t *testing.T, name string, lines []string, checks ...func(*Se
 		}
 		return treeLedgerState(t, s)
 	}
-	s := identityService(t)
+	s := codexTreeService(t)
 	writeSource(t, treePath(s, name), lines...)
 	scanFacts(t, s)
 	rows, want := treeLedger(t, s), snapshot(s)
@@ -1570,7 +1570,7 @@ func treeConverges(t *testing.T, name string, lines []string, checks ...func(*Se
 		t.Fatalf("rebuild moved the ledger:\n got %v\nwant %v", got, want)
 	}
 	for split := 1; split <= len(lines); split++ {
-		s := identityService(t)
+		s := codexTreeService(t)
 		path := treePath(s, name)
 		if split == len(lines) {
 			writeSource(t, path, lines[0])
@@ -1615,7 +1615,7 @@ func TestCodexRolloutAttributionDualWritePairsFirstCompatibleAtEverySplit(t *tes
 		t.Fatalf("one response, two independent old requests and the next response: %+v", got)
 	}
 	offset := func(n int) int64 { return int64(len(strings.Join(lines[:n], "\n")) + 1) }
-	s := identityService(t)
+	s := codexTreeService(t)
 	writeSource(t, treePath(s, "pairing"), lines...)
 	scanFacts(t, s)
 	independent := tableRows(t, s, "SELECT source_offset FROM usage_events WHERE event_key NOT GLOB 'codex:response:*' ORDER BY source_offset")
@@ -1673,7 +1673,7 @@ func TestCodexRolloutAttributionRereadRetractsWithdrawnResponses(t *testing.T) {
 	own := []string{treeJSON(t, later, "event_msg", map[string]any{"type": "thread_settings_applied", "thread_id": treeChild}),
 		treeStart(t, later, "own", created.Unix()+5), treeJSON(t, later, "turn_context", map[string]any{"turn_id": "own", "model": "gpt-5.4"}),
 		treeLegacyAt(t, later, treeTokens(180, 0, 1), treeTokens(1180, 0, 11))}
-	whole := identityService(t)
+	whole := codexTreeService(t)
 	writeSource(t, treePath(whole, "child"), append(slices.Clone(prefix), own...)...)
 	scanFacts(t, whole)
 	want := treeLedgerState(t, whole)
@@ -1686,7 +1686,7 @@ func TestCodexRolloutAttributionRereadRetractsWithdrawnResponses(t *testing.T) {
 		upgrade bool
 	}{{name: "append reaches the ordinal"}, {name: "parser 12 store reread by 13", upgrade: true}} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := identityService(t)
+			s := codexTreeService(t)
 			path := treePath(s, "child")
 			writeSource(t, path, prefix...)
 			scanFacts(t, s)
@@ -1728,7 +1728,7 @@ func treeToolCalls(t *testing.T, s *Service) []string {
 func treeSplits(t *testing.T, name string, lines []string, check func(label string, s *Service, path string)) {
 	t.Helper()
 	for split := 0; split <= len(lines); split++ {
-		s := identityService(t)
+		s := codexTreeService(t)
 		path := treePath(s, name)
 		label := fmt.Sprintf("split at record %d", split)
 		switch split {
@@ -1841,7 +1841,7 @@ func TestCodexRolloutAttributionCreationOrdinalBoundsInheritedContext(t *testing
 	// Before the fork's own records arrive the ordinal equals the record
 	// count and cannot bind yet. The parent turn of the fork's own second
 	// reads as local until then, which the next scan corrects.
-	s := identityService(t)
+	s := codexTreeService(t)
 	writeSource(t, treePath(s, "created"), lines[:7]...)
 	scanFacts(t, s)
 	if got := treeToolCalls(t, s); !slices.Equal(got, []string{"call-parent-same-second"}) {
@@ -1869,7 +1869,7 @@ func TestCodexRolloutAttributionRereadRetractsFromAnotherSourcesRow(t *testing.T
 		treeStart(t, later, "own", created.Unix()+5), treeJSON(t, later, "turn_context", map[string]any{"turn_id": "own", "model": "gpt-5.4"}),
 		treeLegacyAt(t, later, treeTokens(180, 0, 1), treeTokens(180, 0, 1))}
 	executor := guardianChildLines(t, treeChild, treeOther, "shared-review", "copied-turn", 100)
-	whole := identityService(t)
+	whole := codexTreeService(t)
 	writeSource(t, treePath(whole, "requester"), append(slices.Clone(prefix), own...)...)
 	writeSource(t, treePath(whole, "executor"), executor...)
 	scanFacts(t, whole)
@@ -1877,7 +1877,7 @@ func TestCodexRolloutAttributionRereadRetractsFromAnotherSourcesRow(t *testing.T
 	if len(want) != 2 || strings.Contains(strings.Join(want, " "), "requester.jsonl\",\"Thread\":\""+treeOther+"\",\"Turn\":\"copied-turn") {
 		t.Fatalf("whole read keeps the inherited raw response: %v", want)
 	}
-	s := identityService(t)
+	s := codexTreeService(t)
 	requester := treePath(s, "requester")
 	writeSource(t, requester, prefix...)
 	writeSource(t, treePath(s, "executor"), executor...)
@@ -1903,7 +1903,7 @@ func TestCodexRolloutAttributionParserThirteenRereadsVersionTwelveStore(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := identityService(t)
+	s := codexTreeService(t)
 	path := treePath(s, "child")
 	spawn := map[string]any{"subagent": map[string]any{"thread_spawn": map[string]any{"parent_thread_id": treeParent}}}
 	writeSource(t, path, treeMeta(t, treeChild, treeParent, map[string]any{"source": spawn, "parent_thread_id": treeParent,
@@ -1938,7 +1938,7 @@ WHERE path=?`, path)
 }
 
 func TestCodexRolloutAttributionCompactionOldRecordBeforeCheckpoint(t *testing.T) {
-	s := identityService(t)
+	s := codexTreeService(t)
 	path := treePath(s, "compact-real-order")
 	lines := []string{treeMeta(t, treeParent, treeParent, nil), treeContext(t, "before", "before", "gpt-5.4")}
 	var in, cached, out int64
@@ -1998,7 +1998,7 @@ func TestCodexRolloutAttributionCompactionOldRecordBeforeCheckpoint(t *testing.T
 }
 
 func TestCodexRolloutAttributionEqualVectorsInTwoSessionsAreTwoRequests(t *testing.T) {
-	s := identityService(t)
+	s := codexTreeService(t)
 	usage := treeTokens(25000, 8000, 5)
 	for _, owner := range []string{treeParent, treeOther} {
 		writeSource(t, treePath(s, "main-"+owner), treeMeta(t, owner, owner, nil),

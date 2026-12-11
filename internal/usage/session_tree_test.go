@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +21,50 @@ const testTreeGrandchild = "8199b283-4635-4e6a-acb0-be35e3af2604"
 type treeFixture struct {
 	service *Service
 	index   *store.Store
+}
+
+// The Codex tree and rollout matrices exercise current-schema behavior. Run
+// the core migrations once, then give every case its own empty, writable store.
+var codexTreeCoreImage = sync.OnceValues(func() ([]byte, error) {
+	root, err := os.MkdirTemp("", "codex-tree-core-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(root)
+
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(root, "state"))
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+
+	image := filepath.Join(root, "template.sqlite3")
+	if err := db.Backup(ctx, image); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(image)
+})
+
+func codexTreeService(t *testing.T) *Service {
+	t.Helper()
+	image, err := codexTreeCoreImage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "agentdeck.sqlite3"), image, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := openIdentityService(t, root)
+	if err := s.Store.MintDerivedSnapshotEpoch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 
 // These report fixtures seed events directly. Supply the same root witness
@@ -40,7 +86,7 @@ VALUES(?,?,0,0,'',?,?,?)`, path, path, id, cursor, ParserVersion); err != nil {
 
 func newTreeFixture(t *testing.T, withIndex bool) treeFixture {
 	t.Helper()
-	s := identityService(t)
+	s := codexTreeService(t)
 	s.Now = func() time.Time { return time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC) }
 	f := treeFixture{service: s}
 	if withIndex {

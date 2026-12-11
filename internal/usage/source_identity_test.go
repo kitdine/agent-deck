@@ -20,7 +20,11 @@ const otherThread = "019a1234-abcd-7000-8000-000000000002"
 
 func identityService(t *testing.T) *Service {
 	t.Helper()
-	root := t.TempDir()
+	return openIdentityService(t, t.TempDir())
+}
+
+func openIdentityService(t *testing.T, root string) *Service {
+	t.Helper()
 	db, err := store.Open(context.Background(), filepath.Join(root, "state"))
 	if err != nil {
 		t.Fatal(err)
