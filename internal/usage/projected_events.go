@@ -18,7 +18,9 @@ import (
 // A partition retains pricing contributions, not transcript material. Reducers
 // still own their distinct sets, medians, peaks and top rankings; cached daily
 // averages or medians are never added together.
-const projectedEventAlgorithmVersion = 8
+// Version 9 retains tree warnings and unmeasured response occurrences, which
+// earlier payloads dropped, so those payloads are rebuilt.
+const projectedEventAlgorithmVersion = 9
 
 type projectedEvent struct {
 	Pricing       *PricingReport `json:"request_pricing"`
@@ -30,6 +32,10 @@ type projectedEvent struct {
 	Result        Result         `json:"result"`
 	PricingError  string         `json:"pricing_error,omitempty"`
 	TreeScope     string         `json:"tree_scope,omitempty"`
+	TreeWarning   string         `json:"tree_warning,omitempty"`
+	// Unmeasured marks a response occurrence without a confirmed
+	// measurement. It is not an event: it supplies only its tree warning.
+	Unmeasured bool `json:"unmeasured,omitempty"`
 }
 
 type projectedEventPartition struct {
@@ -77,7 +83,15 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 		}
 		s.eventsRangeReads.Add(1)
 		events := []storedEvent{}
-		err = read.visit(ctx, InvocationPricingFilter{From: from, To: to}, func(event storedEvent, _ time.Time) error {
+		// Occurrences include unmeasured responses, which add only their
+		// warning, as they do in usage stats.
+		err = read.visit(ctx, InvocationPricingFilter{From: from, To: to, occurrences: true}, func(event storedEvent, _ time.Time) error {
+			if _, measured, warning := codexEventScope(event); !measured {
+				if warning != "" {
+					treeWarnings[warning] = true
+				}
+				return nil
+			}
 			graph.countRoot(&event, treeWarnings)
 			events = append(events, event)
 			return nil
@@ -125,8 +139,18 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 			if value.Pricing != nil && value.Pricing.APIEquivalent.value == nil && value.Pricing.APIEquivalent.KnownAmount != nil {
 				value.Pricing.APIEquivalent.value = knownPricingAmount(&value.Pricing.APIEquivalent)
 			}
+			if value.Unmeasured {
+				if value.TreeWarning != "" {
+					treeWarnings[value.TreeWarning] = true
+				}
+				continue
+			}
 			byKey[value.Event.Key] = value
-			events = append(events, storedEvent{Event: value.Event, treeScope: value.TreeScope})
+			scope := value.TreeScope
+			if scope == "" && value.TreeWarning != "" {
+				scope = codexExecution
+			}
+			events = append(events, storedEvent{Event: value.Event, treeScope: scope, treeWarning: value.TreeWarning})
 		}
 		return nil
 	}
@@ -198,9 +222,18 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 		s.eventsRangeReads.Add(1)
 		values := []projectedEvent{}
 		hasCutoffEvent := false
-		filter := InvocationPricingFilter{From: start, To: start.AddDate(0, 0, 1), Client: p.Client, Model: p.Model}
+		filter := InvocationPricingFilter{From: start, To: start.AddDate(0, 0, 1), Client: p.Client, Model: p.Model, occurrences: true}
 		err = read.visitPage(ctx, filter, 0, 0, true, func(event storedEvent, at time.Time) error {
 			hasCutoffEvent = hasCutoffEvent || at.Equal(now)
+			scope, measured, warning := codexEventScope(event)
+			if !measured {
+				if warning != "" {
+					occurrence := event.Event
+					occurrence.SourcePath, occurrence.SourceOffset, occurrence.Facts, occurrence.Tokens = "", 0, nil, nil
+					values = append(values, projectedEvent{Event: occurrence, TreeWarning: warning, Unmeasured: true})
+				}
+				return nil
+			}
 			a, priced, err := read.price(event, at)
 			if err != nil {
 				return err
@@ -209,14 +242,13 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 			contribution.SourcePath, contribution.SourceOffset, contribution.Facts = "", 0, nil
 			legacy := priced.Legacy
 			legacy.Tokens = nil // reducers use the event's canonical token components
-			scope, _, _ := codexEventScope(event)
 			if scope == codexExecution {
 				scope = ""
 			}
 			values = append(values, projectedEvent{
 				Event: contribution, Quality: a.quality, Reason: a.reason, Provider: a.provider,
 				SpendEligible: a.spendEligible, Result: legacy, PricingError: priced.LegacyError, Pricing: pricingContribution(priced),
-				TreeScope: scope,
+				TreeScope: scope, TreeWarning: warning,
 			})
 			return nil
 		})
@@ -294,7 +326,7 @@ func validProjectedEvents(events []projectedEvent, p store.UsagePartition, now t
 			return false
 		}
 		at, err := time.Parse(time.RFC3339Nano, v.Event.EventAt)
-		if err != nil || at.Equal(now) || v.Pricing == nil {
+		if err != nil || at.Equal(now) || v.Pricing == nil && !v.Unmeasured {
 			return false
 		}
 		seen[v.Event.Key] = true

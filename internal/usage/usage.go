@@ -3123,6 +3123,7 @@ func processAlive(pid int) bool {
 type storedEvent struct {
 	Event
 	treeScope     string
+	treeWarning   string
 	treeRoot      string
 	treeCounted   bool
 	runID         sql.NullInt64

@@ -199,7 +199,7 @@ func sameTreeGeneration(a, b store.ServingGeneration) bool {
 
 func codexEventScope(event storedEvent) (string, bool, string) {
 	if event.treeScope != "" {
-		return event.treeScope, true, ""
+		return event.treeScope, true, event.treeWarning
 	}
 	if event.Client == "codex" && event.Facts != nil && event.Facts.codexResponse != nil {
 		proof := event.Facts.codexResponse

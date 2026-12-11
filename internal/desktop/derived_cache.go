@@ -22,9 +22,12 @@ import (
 )
 
 const (
-	derivedSnapshotCacheFilename         = "desktop-derived-cache.json"
-	derivedSnapshotCacheVersion          = 1
-	derivedSnapshotCacheAlgorithmVersion = 3
+	derivedSnapshotCacheFilename = "desktop-derived-cache.json"
+	derivedSnapshotCacheVersion  = 1
+	// derivedSnapshotCacheAlgorithmVersion changes when the same inputs
+	// produce a different payload. Version 4 carries the tree warnings that
+	// earlier payloads omitted, such as session_tree_response_conflict.
+	derivedSnapshotCacheAlgorithmVersion = 4
 	derivedSnapshotCacheMaxBytes         = 8 << 20
 	derivedSnapshotCacheLockWait         = time.Second
 )
