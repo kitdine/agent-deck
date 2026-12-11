@@ -1,7 +1,7 @@
 ---
 status: active
-version: 46
-updated: 2026-12-07
+version: 48
+updated: 2026-12-10
 created: 2026-07-14
 ---
 
@@ -1605,22 +1605,63 @@ response text, raw tool arguments or results, shell command text, directory
 structure or full target paths, attachments, environment data, reasoning, or
 credentials.
 
-Codex treats `total_token_usage` as a cumulative snapshot and imports the
-non-negative component-wise delta from the previous valid cumulative snapshot
-as one model-invocation usage event. Multiple invocations inside the same logical turn remain separate even
-when they share a timestamp; the stable event identity combines the session,
-turn, model, timestamp, and canonical last/total usage snapshots rather than
-collapsing the turn to one row. The retained `event_id` remains the logical turn
-ID so invocation events can still be grouped by turn. The previous cumulative
-input, cached-input, and output values are persisted per source/session in the
-source cursor, so append scans and process restarts continue the same delta.
-A missing/first/reset cumulative snapshot safely falls back to a valid
-`last_token_usage`; a missing total invalidates the baseline until a new valid
-total establishes it. An unchanged cumulative snapshot emits no usage event.
-Cached input is a subset of input and is subtracted
-before ordinary input pricing. Reasoning output is diagnostic and is not added
-to output twice. Current Codex `session_meta.payload.id` and the legacy
-`payload.session_id` are both accepted.
+**Codex rollout responses.** The first valid `session_meta` establishes the
+source's canonical owner from `payload.id`, with `payload.session_id` as the
+legacy fallback when `id` is absent or empty. The owner stays fixed across
+append scans. On a fork, the scanner uses owner-bound native records, a
+verified history boundary, and local launch and turn context to distinguish
+local requests from inherited history. Inherited copies are excluded even
+when the original source is unavailable.
+
+A local top-level `token_usage_record` supplies the preferred usage vector
+when its response ID, turn, time and tokens are valid and `thread_id` matches
+the owner. A verified legacy `event_msg/token_count` still supplies usage for
+a request without a paired native representation. Legacy usage is the
+non-negative component-wise delta of successive valid `total_token_usage`
+snapshots, with `last_token_usage` as the first, missing or reset fallback.
+A missing total clears the cumulative baseline and an unchanged total emits
+no usage event. The cursor persists the baseline across appends and restarts.
+Legacy event identity uses the session, turn, model, timestamp and canonical
+last/total snapshots to preserve separate invocations, even when they share
+a timestamp. The stored `event_id` still identifies the logical turn.
+
+Dual writes are paired one-to-one using the same owner, request boundary and
+token vector. When the legacy record precedes the native one, pairing also
+requires matching cumulative evidence. A `compaction_response_id` can link
+a native response to a unique compatible legacy candidate in the same local
+compaction segment, including across turn IDs. A verified pair contributes
+one response with native usage and time. Cached input is part of input and is
+subtracted before ordinary input pricing. Reasoning tokens are part of output.
+
+**Guardian response attribution.** A valid Guardian `raw_response_completed`
+in the requester's rollout can measure a response from a review, background
+compaction, or classifier. When only the requester is proven, the response
+contributes to the requester's subtree as a separate Guardian subtotal and
+to global usage. Own invocations and session counts come from independently
+verified execution and session evidence.
+
+The internal response key combines the response ID digest with the
+reconciliation scope and canonical thread ID. An execution is keyed by its
+own thread until a Guardian request match can be verified. For that match,
+the typed Guardian child must identify its direct root parent as the
+requester in the native record, and the child's `root_turn_id` must match the
+parent-side `guardian.parent_turn_id` for the same response ID. A verified
+pair settles on the requester's Guardian key in either arrival order. The
+source transaction moves a previously booked Guardian subtotal to the
+child's own usage. If execution was already booked, the parent record
+corroborates that response and the execution key is retired in the same
+transaction. The verified execution supplies the measured usage. With the
+same usage and pricing evidence, the move preserves token, amount and
+response totals. Later verified model, tier, route or policy evidence can
+reprice that same response. A pricing policy still requires its own evidence.
+
+Unverified links keep independently proven executions in their original
+threads. A measured response with ambiguous ownership can contribute once
+globally while its tree position remains unresolved. Conflicting vectors
+with no independently confirmed measurement keep only the occurrence and
+raise `session_tree_response_conflict`. Occurrence records supply coverage
+before aggregation and pagination. Raw response IDs, candidate vectors and
+source provenance stay internal.
 
 Claude retains these components independently:
 
@@ -1645,11 +1686,12 @@ cost is visible only in Claude Code's own in-process `/status` display. This
 is a completeness gap in the upstream transcript file, not an importer
 defect, and no local parsing change can recover it.
 
-Scanning is incremental per source: a stable per-file cursor plus append
-verification means unchanged content is never re-read. A full re-read happens
-only when a source is mutated, when a rebuild is forced, or when the stored
-parser version differs from the current one — the last of which makes the first
-scan after a parser-version release read as much as a first-ever scan.
+Scanning is incremental per source. A stable per-file cursor and append
+verification let normal scans reuse unchanged inputs. A mutation, forced
+rebuild or parser version change re-reads a source from its start. A Codex
+append can also require a re-read when later evidence changes the inherited
+boundary, response pairing or request context. A parser version change can
+make the first scan after upgrade read as much as a first-ever scan.
 Schema 25 stores the platform change-time component beside identity, size, and
 mtime. On supported filesystems an unchanged tuple avoids reopening every source
 for an anchor hash; migrated zero values and platforms without stable change time
@@ -1998,6 +2040,17 @@ multiplier, session attribution, provider snapshots, and price selection are
 resolved during the single in-memory aggregation without per-event SQL or
 credential-value access.
 
+The usage report folds tokens and amounts over measured responses. Each
+`usage stats` total, bucket and grouping counts distinct verified
+`(client, root_session_id)` pairs reached by its filtered execution events.
+A window with only a child's execution still counts the verified root once.
+Guardian subtotals contribute usage and cost without adding a session from
+the requester anchor. `average_tokens_per_session`,
+`average_cost_per_session` and `known_average_cost_per_session` use the
+corresponding root count, with the existing price completeness rules. Cache
+rankings continue to describe each execution node's own events. For clients
+without a Codex tree, each session retains its existing identity and count.
+
 Non-interactive `usage stats` includes `WORK KIND`, `WORKFLOW`, and `TOOLING`
 after `ACTIVITY BY WEEKDAY / HOUR` and before `COVERAGE`, with no enabling
 flag. `usage stats --interactive` remains unchanged and carries no work-signal
@@ -2338,11 +2391,14 @@ paged. Model-level activity remains available through
 `usage stats --model <model> --activity`.
 
 JSON without paging flags retains the complete existing data collections for
-compatibility. Explicit paging applies the same query limits as text and adds
-an optional top-level `pagination` object keyed by collection (`sessions`,
-`documents`, or `activity`). Each entry contains page, limit, total, shown,
-has-more, and next-page values. The additive pagination metadata never contains
-source paths or session content.
+compatibility. Explicit paging applies the same query limits as text.
+`data.pagination.sessions.total` in `session list` counts matching session
+rows, including selected children. `data.pagination.search.total` in
+`session search` counts matching documents. Show pages use their own
+`documents`, `activity`, or `invocations` keys under `data.pagination`.
+Each entry carries `page`, `limit`, `total`, `shown`, and `has_more`, plus
+`next_page` when another page is available. Pagination metadata contains
+only counts, positions and the continuation flag.
 
 ### Session Experience Contract
 
@@ -2396,6 +2452,70 @@ unavailable. A v0.5.0 desktop client can consume these bounded DTOs as its
 session dependency, but its later wire-contract task must still define the
 coherent desktop snapshot, wire version, and Go-owned redaction; it must not
 parse text or interactive rendering.
+
+### Codex Session Trees
+
+The tree uses canonical `(client, session_id)` identity and typed parent
+evidence from the same verified owner metadata. A normal user fork is its
+own root. A typed `spawn`, `guardian`, or `review` node joins its root through
+verified direct links. A legacy parent field, conflicting links, a missing
+parent or a cycle cannot establish a root. The tree is resolved before
+client, time, query and scope filters run, so a matching child can retain
+its root when the root itself is outside the filter.
+
+The interactive browser starts on collapsed roots. Right expands one level.
+Left collapses the selected branch or moves to its direct parent. Enter
+opens the selected node and Esc returns to its row and expansion state.
+Overview shows role, parent and root. Tokens loads that node's tree usage
+and pages through its own invocations. The browser counts selected roots.
+An indexed All selection with zero verified roots and a relationship gap
+uses `No session roots in this selection.` when no rescan is needed.
+
+`session show --tokens` adds `data.session_tree` for Codex. The existing
+`data.usage`, `data.usage.quota_valuation`, `data.invocations` and invocation
+pagination cover the selected execution node. `usage sessions` adds the
+same object to Codex elements of its existing flat `data` array. Row-level
+tokens, money and first/last event times retain the own-usage basis. A real node
+with usage only in its descendants or Guardian subtotal can appear with
+zero measured own calls and empty own usage times. Text groups linked rows
+and lists rows lacking a verified root under `UNLINKED SESSIONS · N`.
+
+The `session_tree` object carries `role`, `parent_session_id`,
+`root_session_id`, `depth`, `child_count`, `descendant_count`, `scope`,
+`coverage` and `warnings`. Unknown IDs, depths and counts use `null`. Coverage
+is `complete`, `partial` or `unavailable`. A known child with an unresolved
+root reports `session_tree_unresolved`. A row missing current role evidence
+from an old index reports `role: "unknown"` and
+`session_tree_reindex_required`. CLI node queries and independently proven
+usage remain available, while browser and desktop root sets use verified
+roots only. The reindex notice directs the user to `agentdeck session scan`.
+
+Tree usage has three disjoint parts. `self` is the selected node's measured
+executions, `descendants` is the own usage of its connected descendants, and
+`guardian` is the unresolved-executor Guardian subtotal across the subtree.
+`total` folds all three. Each available block carries `event_count`, integer
+`tokens`, coverage, `catalog_base_cost`, `provider_cost`,
+`known_catalog_base_cost`, `known_provider_cost` and `unpriced_components`.
+Its `pricing.cost` and `pricing.api_equivalent` agree and retain the existing
+decimal-string amount and completeness rules. Verified empty blocks report
+zero. A block with a coverage gap retains its measured subtotal and uses `null`
+when it cannot be measured. The optional `guardian` is omitted without an
+applicable subtotal or gap, and is explicitly `null` for a gap-only bucket.
+JSON consumers can use the server's `total` with or without this key.
+
+A response conflict degrades only the blocks that include its occurrence,
+plus the enclosing command's `partial` and `warnings`. Invocation paging
+counts measured own calls. An empty page may still carry a tree warning.
+The `usage.sessions` envelope preserves applicable coverage even when
+`data` is `[]`. Non-Codex rows omit `session_tree`; envelope, pagination and
+desktop wire versions retain their existing formats.
+
+The rollout and session parser versions trigger re-reads in the existing
+database layout. An older binary can read the same database with its former
+per-session semantics, including parent-anchored Guardian amounts in the
+requester's own usage. Older writes can republish that attribution. The
+current scanner replaces the affected projections when it re-reads the
+sources, with partial coverage for temporarily unreadable sources.
 
 ### Session Origin Classification
 
@@ -2558,7 +2678,10 @@ Historical receipt fields retain `not_queried` semantics.
 
 Scopes are `work` = work plus unknown, `auxiliary`, and `all`. Client,
 project, and time filters and the scope apply before ordering, pagination,
-top-N, and statistics; canonical identity and deduplication are unchanged.
+top-N, and statistics. For a connected Codex node, scope membership follows
+the effective classification of its root. Its own classification and
+override stay visible on the node. Without a verified root, tree scope is
+`unknown`. Other clients keep node-based scope membership.
 `--session-scope work|auxiliary|all` is accepted by `session list`,
 `session search`, `session --interactive`, and `usage signals`, and by
 `usage stats` for its session, Activity, Workflow, and Tooling analysis
@@ -2609,8 +2732,10 @@ receiver configuration make it `partial`; it exits 0 except for input errors.
 
 JSON additions are additive. Collections gain a top-level `session_selection`
 (requested and effective scope, default source, availability, unknown count,
-read vector, publication ID), elements may gain an `origin` object, and search
-pagination reports `selected_session_count` beside the document total.
+read vector, publication ID), and elements may gain an `origin` object.
+List and search count `session_selection.unknown_count` by the selected
+nodes' own effective classification before paging. Search reports the
+number of distinct matching nodes in `session_selection.selected_session_count`.
 Write errors are `origin_conflict`, `origin_identity_unavailable`,
 `origin_write_failed`, and `origin_write_unknown` (exit 1; the last keeps the
 request ID so the receipt can be read back). Desktop wire v1 gains an additive
@@ -2627,8 +2752,26 @@ never contain the configured data root, source paths, session content, or
 credentials; existing session list/search/show content remains governed by
 its own output contract.
 
-A bounded selection counts a session when its last activity is in
-`[start, end)` on the existing local calendar. Counts use the known
+The desktop scope view includes a verified root when any of its nodes passes
+the scope, client and last-activity window. `counts.sessions` counts those
+roots once. Each root takes its own canonical project and clipped duration
+into the project group, including if only a descendant matched. The
+displayed project counts plus `projects_more.sessions` add up to
+`counts.sessions`. The same root set supplies
+`origin_coverage.unknown_count` and `recent[]`. Recent entries carry the
+root's own metadata and are ordered by the root's own `last_at` descending.
+`--recent-limit` bounds the list independently of root and project counts.
+
+The same-generation App Group `session_scope_summary.items[]` entry copies
+`count` from `counts.sessions`. Work and All copy the unknown root count
+when it is available and coverage is complete, and encode an explicit
+`unknown_count: null` otherwise. An accepted Auxiliary entry encodes zero
+unknown roots. Widget uses this bounded summary for its session count.
+
+A session node matches a bounded time window when its own last activity
+falls in `[start, end)` on the local calendar. A matching descendant can
+therefore select a Codex root whose own last activity is outside the window.
+Root durations use the known
 milliseconds between `max(first, start)` and `min(last, end)`, and both
 the average and project durations use the same clipped spans. Projects
 sort by clipped duration. In the desktop legacy `sessions.periods` family,
@@ -4311,9 +4454,9 @@ import the legacy `providers.json`, usage database, or real client settings.
 42. Usage summary local-calendar shortcuts preserve the all-history default.
 43. Usage stats uses the event-time index, one event range scan, and one
     aggregation pass to produce the stable balanced report and JSON contract.
-44. Codex usage retains every invocation-level `token_count` event inside a
-    logical turn and deduplicates stable copies without using the source path as
-    event identity.
+44. Codex usage admits verified local responses under their execution
+    threads, reconciles native and legacy representations, and counts verified
+    requester-only Guardian responses once.
 45. Schema v11 parser-version invalidation automatically rebuilds legacy usage
     sources while preserving source-atomic rollback and exact byte-range run
     attribution.
@@ -4402,6 +4545,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 48 | 2026-12-10 | Counts Codex rollout responses by verified execution, reconciles native and legacy representations and Guardian requester subtotals, and publishes typed session trees with additive CLI JSON and explicit coverage. Scope follows the verified root for linked Codex nodes. Usage statistics, desktop project and recent selections, and the Widget summary use verified root counts where specified. |
 | 46 | 2026-12-08 | Antigravity's official usage read is admitted by response structure instead of a per-version shape registry: `agy --version` only decides whether the `usage` subcommand exists, a signed-out client recovers on a manual read that returns a usable window, the four known buckets carry names and spans, and an epoch reset is unreported. `plan_tier` is stored from StatusLine and may hold single spaces for Antigravity sources. A LaunchServices conflict in a completely read source is reported even when the other source is incomplete. `doctor --full` reports usage without a model name as the informational `model_not_recorded` instead of an unpriced model, and two user-specified aliases price Antigravity agent names. The Cask uninstall script no longer unregisters the Widget during a Homebrew upgrade, reinstall or install of an installed Cask. An Antigravity usage reading keeps the account proven for its generation instead of losing attribution after every read; this replaces the rule that a reading without a comparable account never borrows one. |
 | 45 | 2026-12-07 | A locked core open of a WAL-mode store reads the stored version through a hard link and a copy of the log in a lock-free child process instead of copying the main file, and log growth alone no longer fails it. The Antigravity StatusLine fingerprint compares content, not bytes. Antigravity usage is attributed to the built-in `official` provider on the `personal_subscription` channel unless a call proves an API key, replacing the unattributed route and the `unknown` channel. Antigravity records take visible text from `content` when `text` is absent, and a torn line whose step the full log still holds is recovered. Within one Antigravity extension layer a directory and its configuration entry, and entries with the same content, are one item. The quota delivery binding and the Antigravity StatusLine record identify their file and state root by inode alone, because a volume's device number can differ after a restart. `doctor` adds `antigravity_capture`, `claude_quota_delivery` and `antigravity_quota_delivery`. Source identities use the device number recorded on the state root, so a restart that changes the volume's number no longer makes every source look replaced. |
 | 44 | 2026-12-06 | An Antigravity log line that is complete but not valid JSON is skipped, typically a record written without its head; whatever it carried is not counted, the surrounding records are kept, and `usage scan` counts it as `malformed`. A full read of a log with such a line and no recognized record stays unreadable, as does a log file with such a line that no longer begins with the content published from that same file, and a log with a line over the per-record bound. Previously one such line made the whole log unreadable on every scan. |

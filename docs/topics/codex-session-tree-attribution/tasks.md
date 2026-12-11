@@ -28,7 +28,7 @@ created: 2026-12-08
 | 2. `tree-projection` | [x] | [x] |
 | 3. `terminal-and-json` | [x] | [x] |
 | 4. `isolated-acceptance` | [x] | [x] |
-| 5. `contract-closure` | [ ] | [ ] |
+| 5. `contract-closure` | [x] | [x] |
 
 ## 执行与验收
 

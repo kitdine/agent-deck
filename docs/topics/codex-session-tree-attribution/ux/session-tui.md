@@ -19,7 +19,7 @@ created: 2026-12-08
 | 浏览列表 | Up/Down/Home/End 移动，PgUp/PgDn 按当前可见行预算移动。Right 展开当前分支。Left 收起已展开分支，否则移至直接父行。叶节点 Right 和根上无法收起时 Left 保持当前选择。Enter 打开。 |
 | Scope 菜单、切换中 | `s` 和现有菜单按键保持原行为。成功切换时保留仍可见的 canonical 选择和展开集，否则选择首个根。失败时保留旧范围与选择。取消时丢弃迟到结果。 |
 | 浏览器打开详情 | Left/Right、Tab/Shift-Tab 仍切四页，Up/Down/Home/End 选择，PgUp/PgDn 只翻当前集合。Esc 回到原浏览行及展开状态。`q` 退出整个浏览器。直接打开的详情以 `q` 或 Esc 回到 shell。 |
-| 空、失败、部分 | 真空索引沿用 `No indexed sessions.` 与 `Run: agentdeck session scan`。可信的 Work 范围为空时沿用 `No work sessions in this selection.` 与 `Press s to choose All.`。首读失败沿用无可信数据页。角色待重读而已证根为零时用 `PARTIAL: Session tree index needs a rescan.`、`Run: agentdeck session scan` 和现有范围、退出键。缺父或角色证据局部不可用时用树覆盖提示。新小计的金额沿用 `USD …`、`≈USD …` 或 `Unavailable`。 |
+| 空、失败、部分 | 真空索引沿用 `No indexed sessions.` 与 `Run: agentdeck session scan`。可信的 Work 范围为空时沿用 `No work sessions in this selection.` 与 `Press s to choose All.`。首读失败沿用无可信数据页。角色待重读而已证根为零时用 `PARTIAL: Session tree index needs a rescan.`、`Run: agentdeck session scan` 和现有范围、退出键。索引非空、All 范围没有已证根且存在关系缺口、无需重扫时，显示树覆盖提示和 `No session roots in this selection.`。缺父或角色证据局部不可用时用树覆盖提示。新小计的金额沿用 `USD …`、`≈USD …` 或 `Unavailable`。 |
 
 [基线浏览态按键](https://github.com/kitdine/agent-deck/blob/e36484927f09d91987567da8dd989fb3c533852d/cmd/agentdeck/session_browser.go#L107-L154) 的 Left/Right 留给树。已有查看器的 Left/Right 和 Tab 继续切换页签；Scope 菜单打开时保持其既有键位。
 

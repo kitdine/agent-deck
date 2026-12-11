@@ -57,7 +57,7 @@ created: 2026-12-08
 | 字段和指标 | 计数单位 |
 | --- | --- |
 | `session list` 的 `data.pagination.sessions.total` | 符合筛选条件的会话行，根和入选子会话各有自己的行。 |
-| `session search` 的 `data.pagination.documents.total`、`session_selection.selected_session_count` | 前者为匹配文档总数，后者为这些文档所属的唯一会话节点数，均在分页之前计算。 |
+| `session search` 的 `data.pagination.search.total`、`session_selection.selected_session_count` | 前者为匹配文档总数，后者为这些文档所属的唯一会话节点数，均在分页之前计算。 |
 | 列表和搜索的 `session_selection.unknown_count` | 入选会话节点中自身 `origin.effective` 为 `unknown` 的节点数。先应用客户端、范围和搜索条件，再在整个分页集合上计数。树根的范围决定成员能否入选，节点的独立分类事实用于这项选集诊断。 |
 | `page`、`limit`、`total`、`shown`、`has_more`、`next_page` | 由各自分页集合决定。`session show` 的文档、安全活动和逐笔调用同样以所选集合的行计数。 |
 | `usage stats` 的 `totals.sessions` 及各分组的 `sessions` | 按统计窗口和过滤条件内已归属执行会话的事件所触达的 `(client, root_session_id)` 去重。独立 Guardian 小计进入用量分子，发起线程的存储锚点不额外生成一个会话计数项。`average_tokens_per_session`、`average_cost_per_session` 和 `known_average_cost_per_session` 均用对应的根数作分母，并沿用已有价格完整性语义。 |
