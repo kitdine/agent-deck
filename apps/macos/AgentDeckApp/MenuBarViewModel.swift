@@ -325,15 +325,18 @@ struct HealthCheckRow: Identifiable, Equatable, Sendable {
 	var effect: String? = nil
 	var actionLabel: String? = nil
 	var actionContent: String? = nil
+	var checkName: String? = nil
+	var failure: String? = nil
 
-	var hasDisclosure: Bool { cause != nil || recoveryProse != nil || effect != nil || actionContent != nil || !(recovery ?? "").isEmpty }
+	var hasDisclosure: Bool { cause != nil || failure != nil || recoveryProse != nil || effect != nil || actionContent != nil || !(recovery ?? "").isEmpty }
+	var opensInHealthList: Bool { severity != nil || (checkName == "price_freshness" && failure != nil) }
 	func accessibilityText(expanded: Bool) -> String {
 		var summary = [name]
 		if let count, count > 0, reasonLabel != nil {
 			summary.append(t(DesktopCopy.healthAffectedCount, Int64(count)))
 		}
 		summary.append(status)
-		return (summary + (expanded ? [reasonLabel, cause, recoveryProse, effect].compactMap { $0 } : [])).joined(separator: ", ")
+		return (summary + (expanded ? [reasonLabel, cause, failure, recoveryProse, effect].compactMap { $0 } : [])).joined(separator: ", ")
 	}
 }
 
@@ -343,6 +346,29 @@ struct HealthDetailModel: Equatable, Sendable {
 	/// Conditions of the snapshot itself that ask nothing of the user.
 	let notes: [String]
 	let source: String
+
+	/// The list uses these groups rather than changing a row's severity to keep
+	/// related pricing checks together.
+	var listSections: (visible: [HealthCheckRow], folded: [HealthCheckRow]) {
+		var visible = rows.filter(\.opensInHealthList)
+		var folded = rows.filter { !$0.opensInHealthList }
+		guard let catalog = rows.first(where: { $0.checkName == "prices" }),
+			let age = rows.first(where: { $0.checkName == "price_freshness" }) else { return (visible, folded) }
+		let pair = [catalog, age]
+		let ids = Set(pair.map(\.id))
+		func keepTogether(_ group: inout [HealthCheckRow]) {
+			guard let first = group.firstIndex(where: { ids.contains($0.id) }) else { return }
+			group.removeAll { ids.contains($0.id) }
+			group.insert(contentsOf: pair, at: first)
+		}
+		if catalog.opensInHealthList || age.opensInHealthList {
+			keepTogether(&visible)
+			folded.removeAll { ids.contains($0.id) }
+		} else {
+			keepTogether(&folded)
+		}
+		return (visible, folded)
+	}
 }
 
 /// One hold on the coordinator's publications, released exactly once by
@@ -700,7 +726,7 @@ final class MenuBarViewModel {
 		}
 		let health = envelope.data.health
 		if health.available {
-			let failing = health.checks.filter { healthSeverity($0) != nil }
+			let failing = health.checks.filter { $0.name != "price_freshness" && healthSeverity($0) != nil }
 			for (index, check) in failing.filter({ healthReasonCopy($0.reason) != nil && $0.reason != "lock_live" }).enumerated() {
 				result.append(MenuBarNotice(id: "health.recovery.\(index)", text: healthNoticeCopy(check),
 					severity: healthSeverity(check) ?? .warning, opensHealthDetail: true))
@@ -1627,24 +1653,30 @@ final class MenuBarViewModel {
 	// MARK: Health detail
 
 	var healthDetail: HealthDetailModel {
+		_ = dateRevision
 		let checks = snapshot?.health.checks ?? []
+		let now = now()
 		let rows = checks.enumerated().map { index, check in
 			let action = healthAction(check)
+			let ageCopy = PriceFreshnessHealthCopy(check: check, now: now)
+			let isPriceAge = check.name == "price_freshness"
 			return HealthCheckRow(
 				id: "check.\(index).\(check.name)",
 				name: healthName(check),
 				status: healthStatusLabel(isNotAProblem(check) ? "ok" : check.status),
 				severity: healthSeverity(check),
 				// A classified reason offers its own action instead.
-				recovery: healthReasonCopy(check.reason) == nil ? check.recoveryCommand : nil,
-				code: check.code, count: check.count, supportedCount: check.supportedCount,
-				cause: healthCause(check),
-				recoveryProse: check.code == "schema_ahead" ? t(DesktopCopy.schemaSignalRecovery) : healthNextCopy(check.reason),
+				recovery: !isPriceAge && healthReasonCopy(check.reason) == nil ? check.recoveryCommand : nil,
+				code: check.code, count: isPriceAge ? nil : check.count, supportedCount: check.supportedCount,
+				cause: ageCopy?.cause ?? healthCause(check),
+				recoveryProse: ageCopy?.next ?? (check.code == "schema_ahead" ? t(DesktopCopy.schemaSignalRecovery) : healthNextCopy(check.reason)),
 				reasonLabel: healthSourceLocation(check) ?? healthReasonCopy(check.reason)
 					?? check.reason.flatMap { DesktopCopy.healthManagedClientKeys[$0].map { t($0) } },
-				effect: healthEffectCopy(check.reason),
+				effect: ageCopy?.effect ?? healthEffectCopy(check.reason),
 				actionLabel: action?.label,
-				actionContent: action?.content
+				actionContent: action?.content,
+				checkName: check.name,
+				failure: ageCopy?.failure
 			)
 		}
 		return HealthDetailModel(rows: rows.filter { $0.severity != nil } + rows.filter { $0.severity == nil }, notes: healthNotes, source: t(DesktopCopy.healthSource))
@@ -1726,6 +1758,13 @@ final class MenuBarViewModel {
 	}
 
 	private func healthAction(_ check: DesktopHealthCheckV1) -> (label: String, content: String)? {
+		if check.actionKind == .updatePrices {
+			guard check.name == "price_freshness", check.resource == "price_catalog",
+				let command = check.recoveryCommand, command == "agentdeck price update",
+				let reason = check.reason, DesktopHealthCheckV1.validReasons.contains(reason),
+				reason.hasPrefix("price_") else { return nil }
+			return (t(DesktopCopy.priceHealthCopyUpdate), command)
+		}
 		guard check.status != "ok", let reason = check.reason, DesktopCopy.healthReasonKeys[reason] != nil else { return nil }
 		if reason.hasPrefix("lock_") {
 			guard (check.name == "state_lock" && check.resource == "state")
@@ -1749,7 +1788,7 @@ final class MenuBarViewModel {
 				DesktopCopy.healthPrerequisiteReasons[prerequisite]?.contains(reason) == true,
 				let key = DesktopCopy.healthPrerequisiteKeys[prerequisite] else { return nil }
 			return (t(DesktopCopy.healthCopySafety), t(key))
-		case .retry, .none: return nil
+		case .retry, .updatePrices, .none: return nil
 		}
 	}
 

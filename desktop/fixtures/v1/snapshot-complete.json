@@ -7908,8 +7908,8 @@
       "available": true,
       "status": "degraded",
       "healthy": false,
-      "problems": 3,
-      "warnings": 3,
+      "problems": 4,
+      "warnings": 4,
       "errors": 0,
       "checks": [
         {
@@ -7970,6 +7970,18 @@
         {
           "name": "prices",
           "status": "ok"
+        },
+        {
+          "name": "price_freshness",
+          "status": "warning",
+          "code": "price_catalog_age_unknown",
+          "recovery_command": "agentdeck price update",
+          "resource": "price_catalog",
+          "reason": "price_catalog_time_in_future",
+          "action_kind": "update_prices",
+          "basis_at": "2026-11-30T14:26:17Z",
+          "age_basis": "online_confirmation",
+          "last_update_outcome": "none"
         },
         {
           "name": "sessions",

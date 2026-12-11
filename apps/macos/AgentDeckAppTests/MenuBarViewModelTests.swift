@@ -1345,11 +1345,129 @@ final class MenuBarViewModelTests: XCTestCase {
 			if let previousLocale { setenv("AGENTDECK_TEST_LOCALE", previousLocale, 1) }
 			else { unsetenv("AGENTDECK_TEST_LOCALE") }
 		}
-		setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
+		let missingTranslation = "<missing health check translation>"
 		for name in names {
 			let key = try XCTUnwrap(DesktopCopy.healthCheckNameKeys[name], name)
-			XCTAssertNotEqual(t(key), key, name)
+			setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+			XCTAssertEqual(DesktopLocale.bundle.localizedString(forKey: key, value: missingTranslation, table: nil), key, name)
+			setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
+			let chinese = DesktopLocale.bundle.localizedString(forKey: key, value: missingTranslation, table: nil)
+			XCTAssertNotEqual(chinese, missingTranslation, name)
+			XCTAssertNotEqual(chinese, key, name)
 		}
+	}
+
+	func testPriceFreshnessHealthListKeepsPricingTogetherWithoutChangingSeverity() async throws {
+		let prices = ["name": "prices", "status": "ok"]
+		let fresh = ["name": "price_freshness", "status": "ok"]
+		let prior = ["name": "state", "status": "warning"]
+		let later = ["name": "sessions", "status": "error"]
+		let passed = ["name": "installation", "status": "ok"]
+		let warning: [String: Any] = [
+			"name": "price_freshness", "status": "warning", "code": "price_catalog_stale",
+			"reason": "price_catalog_stale", "count": 37, "age_basis": "online_confirmation",
+		]
+		let failure: [String: Any] = [
+			"name": "price_freshness", "status": "ok", "reason": "price_update_failed", "count": 18,
+			"age_basis": "online_confirmation", "last_update_outcome": "failed", "resource": "price_catalog",
+			"action_kind": "update_prices", "recovery_command": "agentdeck price update",
+		]
+		func model(_ checks: [[String: Any]]) async -> MenuBarViewModel {
+			let health: [String: Any] = ["available": true, "status": "healthy", "healthy": true,
+				"problems": 0, "warnings": 0, "errors": 0, "checks": checks]
+			return await readyModel(envelope: WireFixture.envelope(health: health))
+		}
+
+		let stale = await model([prior, prices, warning, later, passed])
+		let displayed = stale.healthDetail.listSections
+		XCTAssertEqual(displayed.visible.map(\.checkName), ["state", "prices", "price_freshness", "sessions"])
+		XCTAssertEqual(displayed.visible.map(\.severity), [.warning, nil, .warning, .error])
+		XCTAssertEqual(displayed.folded.map(\.checkName), ["installation"])
+		let staleAge = try XCTUnwrap(displayed.visible.first { $0.checkName == "price_freshness" })
+		XCTAssertNil(staleAge.count)
+		XCTAssertTrue(staleAge.cause?.contains("37") == true)
+		let staleOnly = await model([prices, warning])
+		XCTAssertEqual(staleOnly.healthAttention, .warning)
+		XCTAssertFalse(staleOnly.notices.contains { $0.id.hasPrefix("health") })
+
+		let failed = await model([prices, failure, passed])
+		let shown = failed.healthDetail.listSections.visible
+		XCTAssertEqual(shown.map(\.checkName), ["prices", "price_freshness"])
+		let row = try XCTUnwrap(shown.last)
+		XCTAssertTrue(row.opensInHealthList)
+		XCTAssertNil(row.severity)
+		XCTAssertNil(row.count)
+		XCTAssertTrue(row.cause?.contains("18") == true)
+		XCTAssertEqual(row.failure, t(DesktopCopy.priceHealthFailureNoTime))
+		XCTAssertEqual(row.actionLabel, t(DesktopCopy.priceHealthCopyUpdate))
+		XCTAssertEqual(row.actionContent, "agentdeck price update")
+		XCTAssertNil(failed.healthAttention)
+		XCTAssertFalse(failed.notices.contains { $0.id.hasPrefix("health") })
+
+		func fittedHeight<Content: View>(_ view: Content) -> CGFloat {
+			let hosting = NSHostingView(rootView: view.frame(width: 420))
+			hosting.layoutSubtreeIfNeeded()
+			return hosting.fittingSize.height
+		}
+		let foldedOnly = await model([passed])
+		let expandedPairAndFold = VStack(alignment: .leading, spacing: MenuBarGeometry.betweenRows) {
+			ForEach(shown) { HealthCheckRowView(row: $0, model: failed, initiallyExpanded: true) }
+			HealthCheckListView(model: foldedOnly)
+		}
+		var ageWithoutFailure = row
+		ageWithoutFailure.failure = nil
+		XCTAssertGreaterThan(
+			fittedHeight(HealthCheckRowView(row: row, model: failed)),
+			fittedHeight(HealthCheckRowView(row: ageWithoutFailure, model: failed))
+		)
+		XCTAssertEqual(
+			fittedHeight(HealthCheckListView(model: failed)),
+			fittedHeight(expandedPairAndFold),
+			accuracy: 1,
+			"The pricing rows and expanded failure details should be visible above the folded normal checks."
+		)
+
+		let normal = await model([prior, passed, prices, fresh, later])
+		XCTAssertEqual(normal.healthDetail.listSections.visible.map(\.checkName), ["state", "sessions"])
+		XCTAssertEqual(normal.healthDetail.listSections.folded.map(\.checkName), ["installation", "prices", "price_freshness"])
+		XCTAssertFalse(try XCTUnwrap(normal.healthDetail.listSections.folded.last).hasDisclosure)
+		let noPrices = await model([prior, warning, passed])
+		XCTAssertEqual(noPrices.healthDetail.listSections.visible.map(\.checkName), ["state", "price_freshness"])
+		let failedWithoutPrices = await model([failure, passed])
+		XCTAssertEqual(failedWithoutPrices.healthDetail.listSections.visible.map(\.checkName), ["price_freshness"])
+		XCTAssertNil(failedWithoutPrices.healthAttention)
+		let noAge = await model([prior, prices, passed])
+		XCTAssertEqual(noAge.healthDetail.listSections.folded.map(\.checkName), ["prices", "installation"])
+	}
+
+	func testPriceFreshnessHealthCopyUsesBilingualAgeAndLocalFailureTime() throws {
+		let previousLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let previousLocale { setenv("AGENTDECK_TEST_LOCALE", previousLocale, 1) }
+			else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2027-01-07T12:00:00Z"))
+		let utc = try XCTUnwrap(TimeZone(identifier: "UTC"))
+		let oneDay = DesktopHealthCheckV1(name: "price_freshness", status: "ok", count: 1,
+			reason: "price_update_failed", ageBasis: "online_confirmation", lastUpdateOutcome: "failed")
+		let unknown = DesktopHealthCheckV1(name: "price_freshness", status: "warning", code: "price_catalog_age_unknown",
+			reason: "price_catalog_time_missing", lastUpdateOutcome: "failed", lastUpdateAt: "2026-12-31T23:30:00Z")
+
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		let oneEN = try XCTUnwrap(PriceFreshnessHealthCopy(check: oneDay, now: now, timeZone: utc))
+		XCTAssertEqual(oneEN.cause, "The price catalog was last confirmed online 1 day ago, still within 30 days.")
+		XCTAssertEqual(oneEN.next, "Run agentdeck price update again in a terminal; this failure note goes away after it succeeds.")
+		let unknownEN = try XCTUnwrap(PriceFreshnessHealthCopy(check: unknown, now: now, timeZone: utc))
+		XCTAssertEqual(unknownEN.failure, "The last update failed on Dec 31, 2026, 23:30 UTC; the current catalog is unchanged.")
+
+		setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
+		let oneZH = try XCTUnwrap(PriceFreshnessHealthCopy(check: oneDay, now: now, timeZone: utc))
+		XCTAssertEqual(oneZH.cause, "价目表最近一次在线确认是 1 天前，仍在 30 天内。")
+		XCTAssertEqual(oneZH.failure, "最近一次更新失败，记录里没有失败时刻；现有价目表没有改动。")
+		let offset = try XCTUnwrap(TimeZone(secondsFromGMT: 8 * 3600))
+		let unknownZH = try XCTUnwrap(PriceFreshnessHealthCopy(check: unknown, now: now, timeZone: offset))
+		XCTAssertEqual(unknownZH.cause, "价目表缺少可用的时刻记录，无法计算时效。")
+		XCTAssertEqual(unknownZH.failure, "最近一次更新于 1月1日 07:30 GMT+8 失败，现有价目表没有改动。")
 	}
 
 	func testARecoveryCommandWithoutAClassifiedActionIsShown() async {

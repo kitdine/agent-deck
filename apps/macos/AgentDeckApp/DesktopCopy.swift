@@ -315,6 +315,7 @@ enum DesktopCopy {
 		"usage": "Usage index",
 		"usage_sources": "Usage sources",
 		"prices": "Price catalog",
+		"price_freshness": "Price catalog age",
 		"price_provenance": "Price provenance",
 		"unpriced_models": "Unpriced models",
 		"model_not_recorded": "Usage without a model name",
@@ -322,6 +323,27 @@ enum DesktopCopy {
 		"launchservices": "App registration",
 	]
 	static let healthNoticeStale = "Extension inventory is out of date"
+	static let priceHealthConfirmed = "The price catalog was last confirmed online %1$lld days ago"
+	static let priceHealthConfirmedOne = "The price catalog was last confirmed online 1 day ago"
+	static let priceHealthConfirmedToday = "The price catalog was confirmed online within the last 24 hours"
+	static let priceHealthUnconfirmed = "This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and is at least %1$lld days old"
+	static let priceHealthUnconfirmedOne = "This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and is at least 1 day old"
+	static let priceHealthUnconfirmedToday = "This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and was first seen here less than a day ago"
+	static let priceHealthStale = "%1$@, which is over 30 days."
+	static let priceHealthCurrent = "%1$@, still within 30 days."
+	static let priceHealthMissing = "The price catalog has no usable recorded time, so its age cannot be computed."
+	static let priceHealthFutureConfirmed = "The price catalog's last online confirmation is later than this Mac's clock, so its age cannot be computed."
+	static let priceHealthFutureUnconfirmed = "The time this catalog was first seen on this Mac is later than this Mac's clock, so its age cannot be computed."
+	static let priceHealthFailure = "The last update failed on %1$@; the current catalog is unchanged."
+	static let priceHealthFailureNoTime = "The last update failed, and the record has no time for it; the current catalog is unchanged."
+	static let priceHealthFailureDate = "MMM d, HH:mm"
+	static let priceHealthFailureDateWithYear = "MMM d, yyyy, HH:mm"
+	static let priceHealthRetryCurrent = "Run agentdeck price update again in a terminal; this failure note goes away after it succeeds."
+	static let priceHealthRetryWarning = "Run agentdeck price update again in a terminal; this check clears after it succeeds."
+	static let priceHealthCheckClock = "Check the system clock, then run agentdeck price update in a terminal to confirm the catalog again; this check clears after it succeeds."
+	static let priceHealthUpdate = "Run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this check clears after it succeeds."
+	static let priceHealthEffect = "Only that command contacts the network; health checks and the menu bar read local records only."
+	static let priceHealthCopyUpdate = "Copy update command"
 	static let healthNoticeIncomplete = "Inventory updated, but its scan fingerprint did not"
 	static let healthCauseStateLive = "Another AgentDeck state operation is still running."
 	static let healthCauseScanLive = "Another AgentDeck scan is still running."
@@ -948,6 +970,11 @@ enum DesktopCopy {
 		healthCopySync, healthCopyDiagnostic, healthCopySafety,
 		healthUnknownCheck, healthAffectedCount,
 		healthNoticeStale, healthNoticeIncomplete, healthCauseStateLive, healthCauseScanLive,
+		priceHealthConfirmed, priceHealthConfirmedOne, priceHealthConfirmedToday,
+		priceHealthUnconfirmed, priceHealthUnconfirmedOne, priceHealthUnconfirmedToday,
+		priceHealthStale, priceHealthCurrent, priceHealthMissing, priceHealthFutureConfirmed, priceHealthFutureUnconfirmed,
+		priceHealthFailure, priceHealthFailureNoTime, priceHealthFailureDate, priceHealthFailureDateWithYear,
+		priceHealthRetryCurrent, priceHealthRetryWarning, priceHealthCheckClock, priceHealthUpdate, priceHealthEffect, priceHealthCopyUpdate,
 		healthEffectStale, healthEffectIncomplete,
 		healthSourceLocation, healthSourceReason, healthAntigravityOwnerCause, healthMixedOwnerCause,
 	] + Array(healthSourceLocationKeys.values) + Array(healthSourceReasonKeys.values)
@@ -1066,6 +1093,64 @@ func t(_ key: String) -> String {
 
 func t(_ key: String, _ arguments: any CVarArg...) -> String {
 	String(format: t(key), locale: DesktopLocale.current, arguments: arguments)
+}
+
+struct PriceFreshnessHealthCopy {
+	let cause: String
+	let failure: String?
+	let next: String
+	let effect = t(DesktopCopy.priceHealthEffect)
+
+	init?(check: DesktopHealthCheckV1, now: Date, timeZone: TimeZone = .current) {
+		guard check.name == "price_freshness", let reason = check.reason else { return nil }
+		let failed = reason == "price_update_failed"
+			|| (check.code == "price_catalog_age_unknown" && check.lastUpdateOutcome == "failed")
+		let lowerBound = check.ageBasis == "content_lower_bound"
+		switch reason {
+		case "price_catalog_time_missing":
+			cause = t(DesktopCopy.priceHealthMissing)
+		case "price_catalog_time_in_future":
+			cause = t(lowerBound ? DesktopCopy.priceHealthFutureUnconfirmed : DesktopCopy.priceHealthFutureConfirmed)
+		case "price_catalog_stale", "price_catalog_unconfirmed", "price_update_failed":
+			let days = check.count ?? 0
+			let age: String
+			switch (lowerBound, days) {
+			case (true, 0): age = t(DesktopCopy.priceHealthUnconfirmedToday)
+			case (true, 1): age = t(DesktopCopy.priceHealthUnconfirmedOne)
+			case (true, _): age = t(DesktopCopy.priceHealthUnconfirmed, Int64(days))
+			case (false, 0): age = t(DesktopCopy.priceHealthConfirmedToday)
+			case (false, 1): age = t(DesktopCopy.priceHealthConfirmedOne)
+			case (false, _): age = t(DesktopCopy.priceHealthConfirmed, Int64(days))
+			}
+			cause = t(check.status == "warning" ? DesktopCopy.priceHealthStale : DesktopCopy.priceHealthCurrent, age)
+		default:
+			return nil
+		}
+		failure = failed ? Self.failureText(check.lastUpdateAt, now: now, timeZone: timeZone) : nil
+		if check.status == "ok" {
+			next = t(DesktopCopy.priceHealthRetryCurrent)
+		} else if reason == "price_catalog_time_in_future" {
+			next = t(DesktopCopy.priceHealthCheckClock)
+		} else {
+			next = t(failed ? DesktopCopy.priceHealthRetryWarning : DesktopCopy.priceHealthUpdate)
+		}
+	}
+
+	private static func failureText(_ timestamp: String?, now: Date, timeZone: TimeZone) -> String {
+		guard let timestamp, let at = DesktopTimestamp.date(from: timestamp) else {
+			return t(DesktopCopy.priceHealthFailureNoTime)
+		}
+		var calendar = Calendar(identifier: .gregorian)
+		calendar.timeZone = timeZone
+		let sameYear = calendar.isDate(at, equalTo: now, toGranularity: .year)
+		let formatter = DateFormatter()
+		formatter.locale = Locale(identifier: "en_US_POSIX")
+		formatter.calendar = calendar
+		formatter.timeZone = timeZone
+		formatter.dateFormat = t(sameYear ? DesktopCopy.priceHealthFailureDate : DesktopCopy.priceHealthFailureDateWithYear)
+		let zone = timeZone.identifier == "GMT" ? "UTC" : (timeZone.abbreviation(for: at) ?? timeZone.identifier)
+		return t(DesktopCopy.priceHealthFailure, "\(formatter.string(from: at)) \(zone)")
+	}
 }
 
 /// Locale-aware presentation of the decimal strings and counts the wire carries.

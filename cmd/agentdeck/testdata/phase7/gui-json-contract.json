@@ -802,6 +802,14 @@
             "available": "boolean",
             "checks": [
               {
+                "age_basis": "string",
+                "basis_at": "string",
+                "last_update_at": "string",
+                "last_update_outcome": "string",
+                "name": "string",
+                "status": "string"
+              },
+              {
                 "code": "string",
                 "count": "number",
                 "name": "string",
@@ -2519,6 +2527,14 @@
         "command": "string",
         "data": {
           "checks": [
+            {
+              "age_basis": "string",
+              "basis_at": "string",
+              "last_update_at": "string",
+              "last_update_outcome": "string",
+              "name": "string",
+              "status": "string"
+            },
             {
               "code": "string",
               "count": "number",

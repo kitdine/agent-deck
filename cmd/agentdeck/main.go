@@ -3831,7 +3831,7 @@ func newDoctorCommand(opts *commandOptions) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		report, err := (doctor.Service{StateRoot: stateDir, Home: home, Workdir: workdir, Vault: newCredentialVault(stateDir), RegistrationProbe: doctorRegistrationProbe}).Check(command.Context(), full)
+		report, err := (doctor.Service{StateRoot: stateDir, Home: home, Workdir: workdir, Vault: newCredentialVault(stateDir), RegistrationProbe: doctorRegistrationProbe, Now: commandNow}).Check(command.Context(), full)
 		if err != nil {
 			return err
 		}
@@ -5956,6 +5956,10 @@ func renderDoctorText(w io.Writer, report doctor.Report) error {
 					}
 				}
 			}
+		} else if check.Name == "price_freshness" {
+			if err := renderDoctorPriceFreshness(w, check); err != nil {
+				return err
+			}
 		} else if check.Name == "extensions" {
 			if check.Recovery != "" {
 				if _, err := fmt.Fprintf(w, "  recovery: %s\n", check.Recovery); err != nil {
@@ -5979,6 +5983,74 @@ func renderDoctorText(w io.Writer, report doctor.Report) error {
 		}
 	}
 	return nil
+}
+
+func renderDoctorPriceFreshness(w io.Writer, check doctor.Check) error {
+	if check.Reason == "" {
+		return nil
+	}
+	clear := "this check clears after it succeeds."
+	if check.Status == "ok" {
+		clear = "this failure note goes away after it succeeds."
+	}
+	next := "Run agentdeck price update to download and confirm the current models.dev catalog; "
+	showFailure := check.Reason == "price_update_failed" ||
+		(check.Code == "price_catalog_age_unknown" && check.LastUpdateOutcome == usage.UpdateOutcomeFailed)
+	if showFailure {
+		next = "Run agentdeck price update again; "
+	}
+	var cause string
+	switch check.Reason {
+	case "price_catalog_time_missing":
+		cause = "The price catalog has no usable recorded time, so its age cannot be computed."
+	case "price_catalog_time_in_future":
+		next = "Check the system clock, then run agentdeck price update to confirm the catalog again; "
+		cause = "The price catalog's last online confirmation is later than this Mac's clock, so its age cannot be computed."
+		if check.AgeBasis == usage.FreshnessBasisContentLowerBound {
+			cause = "The time this catalog was first seen on this Mac is later than this Mac's clock, so its age cannot be computed."
+		}
+	default:
+		cause = doctorPriceAgeCause(check)
+	}
+	if _, err := fmt.Fprintf(w, "  reason: %s\n  cause: %s\n", check.Reason, cause); err != nil {
+		return err
+	}
+	if showFailure {
+		failure := "The last update failed, and the record has no time for it; the current catalog is unchanged."
+		if at, err := time.Parse(time.RFC3339Nano, check.LastUpdateAt); err == nil && !at.IsZero() {
+			local := displayLocation()
+			at = at.In(local)
+			layout := "Jan 2, 15:04 MST"
+			if at.Year() != commandNow().In(local).Year() {
+				layout = "Jan 2, 2006, 15:04 MST"
+			}
+			failure = "The last update failed on " + at.Format(layout) + "; the current catalog is unchanged."
+		}
+		if _, err := fmt.Fprintf(w, "  failure: %s\n", failure); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintf(w, "  next: %s%s\n  recovery: %s\n  effect: Only that command contacts the network; doctor and the menu bar read local records only.\n",
+		next, clear, check.Recovery)
+	return err
+}
+
+func doctorPriceAgeCause(check doctor.Check) string {
+	threshold := ", still within 30 days."
+	if check.Code == "price_catalog_stale" {
+		threshold = ", which is over 30 days."
+	}
+	if check.AgeBasis == usage.FreshnessBasisContentLowerBound {
+		const unconfirmed = "This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and "
+		if check.Count == 0 {
+			return unconfirmed + "was first seen here less than a day ago" + threshold
+		}
+		return unconfirmed + "is at least " + priceDaysText(check.Count) + " old" + threshold
+	}
+	if check.Count == 0 {
+		return "The price catalog was confirmed online within the last 24 hours" + threshold
+	}
+	return "The price catalog was last confirmed online " + priceDaysText(check.Count) + " ago" + threshold
 }
 
 func renderExtensionDoctor(w io.Writer, value extension.DoctorReport) error {

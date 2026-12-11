@@ -1084,16 +1084,17 @@ struct HealthDetailView: View {
 	}
 }
 
-/// Checks that did not pass, then the rest behind one folded row.
+/// Checks needing attention or explanation, then the rest behind one folded row.
 struct HealthCheckListView: View {
 	let model: MenuBarViewModel
 	@State private var showsPassed = false
 
 	var body: some View {
-		let rows = model.healthDetail.rows
-		let passed = rows.filter { $0.severity == nil }
+		let (visible, passed) = model.healthDetail.listSections
 		VStack(alignment: .leading, spacing: MenuBarGeometry.betweenRows) {
-			ForEach(rows.filter { $0.severity != nil }) { HealthCheckRowView(row: $0, model: model) }
+			ForEach(visible) { row in
+				HealthCheckRowView(row: row, model: model, initiallyExpanded: row.opensInHealthList)
+			}
 			if !passed.isEmpty {
 				Button {
 					showsPassed.toggle()
@@ -1166,6 +1167,7 @@ struct HealthCheckRowView: View {
 						VStack(alignment: .leading, spacing: MenuBarGeometry.withinRow) {
 							if let reason = row.reasonLabel { proseRow(reason) }
 							if let cause = row.cause { proseRow(cause) }
+							if let failure = row.failure { proseRow(failure) }
 							if let recovery = row.recoveryProse { proseRow(recovery) }
 							if let effect = row.effect { proseRow(effect) }
 							if let content = row.actionContent, let label = row.actionLabel {

@@ -1048,6 +1048,31 @@ final class DesktopWireTests: XCTestCase {
         }
     }
 
+    func testPriceFreshnessInputsRoundTripAndFutureActionDisablesOnlyRecovery() throws {
+        let raw = Data(#"""
+        {"name":"price_freshness","status":"warning","code":"price_catalog_age_unknown",
+         "resource":"price_catalog","reason":"price_catalog_time_in_future","action_kind":"update_prices",
+         "recovery_command":"agentdeck price update","basis_at":"2027-02-01T00:00:00Z",
+         "age_basis":"content_lower_bound","last_update_outcome":"failed","last_update_at":"2027-01-07T11:30:05Z"}
+        """#.utf8)
+        let decoder = JSONDecoder()
+        let check = try decoder.decode(DesktopHealthCheckV1.self, from: raw)
+        XCTAssertEqual(check.actionKind, .updatePrices)
+        XCTAssertEqual(check.basisAt, "2027-02-01T00:00:00Z")
+        XCTAssertEqual(check.ageBasis, "content_lower_bound")
+        XCTAssertEqual(check.lastUpdateOutcome, "failed")
+        XCTAssertEqual(check.lastUpdateAt, "2027-01-07T11:30:05Z")
+        XCTAssertEqual(try decoder.decode(DesktopHealthCheckV1.self, from: JSONEncoder().encode(check)), check)
+
+        let future = Data(String(decoding: raw, as: UTF8.self).replacingOccurrences(of: "update_prices", with: "future_action").utf8)
+        let unknown = try decoder.decode(DesktopHealthCheckV1.self, from: future)
+        XCTAssertNil(unknown.actionKind)
+        XCTAssertNil(unknown.recoveryCommand)
+        XCTAssertEqual(unknown.status, check.status)
+        XCTAssertEqual(unknown.reason, check.reason)
+        XCTAssertEqual(unknown.lastUpdateAt, check.lastUpdateAt)
+    }
+
 	func testPresentationModelDisplayAnnotatesClientOnlyInAllScope() throws {
 		let json = Data(#"""
 		[

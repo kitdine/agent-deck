@@ -17,6 +17,7 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/credentialvault"
 	"github.com/kitdine/agent-deck/internal/desktop"
+	"github.com/kitdine/agent-deck/internal/doctor"
 	"github.com/kitdine/agent-deck/internal/installation"
 	"github.com/kitdine/agent-deck/internal/output"
 	"github.com/kitdine/agent-deck/internal/quota"
@@ -253,6 +254,24 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 		t.Fatalf("release scan maintenance boundary: %v", err)
 	}
 	snapshot := runJSON("desktop.snapshot", "", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "5")
+	var desktopEnvelope struct {
+		Data desktop.Snapshot `json:"data"`
+	}
+	if err := json.Unmarshal(snapshot, &desktopEnvelope); err != nil {
+		t.Fatal(err)
+	}
+	foundPriceAge := false
+	for _, check := range desktopEnvelope.Data.Health.Checks {
+		if check.Name == "price_freshness" {
+			foundPriceAge = true
+			if check.Status != "ok" || check.Reason != nil || check.BasisAt != "2026-12-02T13:00:00Z" {
+				t.Fatalf("v1 snapshot price freshness = %+v", check)
+			}
+		}
+	}
+	if !desktopEnvelope.Data.Health.Available || !foundPriceAge {
+		t.Fatal("v1 snapshot lacks the health freshness row")
+	}
 	if !bytes.Contains(snapshot, []byte(`"client":"antigravity"`)) {
 		t.Fatal("desktop contract omitted the Antigravity scope")
 	}
@@ -292,6 +311,24 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	backupListOut := runJSON("backup.list", "", "backup", "list")
 	backupInspectOut := runJSON("backup.inspect", "passphrase\n", "backup", "inspect", archive)
 	doctorOut := runJSON("doctor", "", "doctor", "--full")
+	var doctorEnvelope struct {
+		Data doctor.Report `json:"data"`
+	}
+	if err := json.Unmarshal(doctorOut, &doctorEnvelope); err != nil {
+		t.Fatal(err)
+	}
+	foundPriceAge = false
+	for _, check := range doctorEnvelope.Data.Checks {
+		if check.Name == "price_freshness" {
+			foundPriceAge = true
+			if check.Status != "ok" || check.Reason != "" || check.BasisAt != "2026-12-02T13:00:00Z" {
+				t.Fatalf("doctor price freshness = %+v", check)
+			}
+		}
+	}
+	if !foundPriceAge {
+		t.Fatal("doctor lacks the freshness row")
+	}
 	runJSON("version", "", "version")
 	var restoredOutput bytes.Buffer
 	if err := run([]string{"--state-dir", restoredState, "--format", "json", "backup", "restore", archive}, bytes.NewBufferString("passphrase\n"), &restoredOutput); err != nil {

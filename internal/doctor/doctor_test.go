@@ -135,7 +135,7 @@ func TestCheckReportsLockClassificationAndLifecycle(t *testing.T) {
 			}
 			assertDiagnosticReport(t, report,
 				test.wantCheck,
-				reportContract{Mode: "quick", Status: "degraded", Healthy: false, Problems: test.problems, Warnings: test.problems},
+				reportContract{Mode: "quick", Status: "degraded", Healthy: false, Problems: test.problems + 1, Warnings: test.problems + 1},
 			)
 			if test.writeToken == "" {
 				if _, err := os.Stat(targetFile); !os.IsNotExist(err) {
@@ -164,7 +164,7 @@ func TestCheckReportsInsecureStatePermissionsWithoutRepairingThem(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	report, err := (Service{RegistrationProbe: deterministicRegistration, StateRoot: state, Home: t.TempDir(), Workdir: t.TempDir()}).Check(ctx, false)
+	report, err := (Service{RegistrationProbe: deterministicRegistration, StateRoot: state, Home: t.TempDir(), Workdir: t.TempDir(), Now: doctorFixtureNow}).Check(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +317,7 @@ func TestCheckQuickAndFullPreserveExistingDatabasesAndEntries(t *testing.T) {
 		t.Run(map[bool]string{false: "quick", true: "full"}[full], func(t *testing.T) {
 			beforeCore, beforeSession := fileDigest(t, core), fileDigest(t, sessionDB)
 			beforeCoreMode, beforeSessionMode := fileMode(t, core), fileMode(t, sessionDB)
-			report, err := (Service{RegistrationProbe: deterministicRegistration, StateRoot: state, Home: t.TempDir(), Workdir: t.TempDir()}).Check(ctx, full)
+			report, err := (Service{RegistrationProbe: deterministicRegistration, StateRoot: state, Home: t.TempDir(), Workdir: t.TempDir(), Now: doctorFixtureNow}).Check(ctx, full)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -356,6 +356,18 @@ func TestCheckQuickAndFullPreserveExistingDatabasesAndEntries(t *testing.T) {
 	}
 	if sourceCount != 1 {
 		t.Fatalf("preserved session source count = %d, want 1", sourceCount)
+	}
+}
+
+func doctorFixtureNow() time.Time {
+	return time.Date(2026, time.December, 2, 13, 0, 0, 0, time.UTC)
+}
+
+func TestDoctorClockDefaultsToWallTime(t *testing.T) {
+	before := time.Now()
+	got := (Service{}).now()
+	if after := time.Now(); got.Before(before) || got.After(after) {
+		t.Fatalf("default doctor clock = %s, want [%s, %s]", got, before, after)
 	}
 }
 

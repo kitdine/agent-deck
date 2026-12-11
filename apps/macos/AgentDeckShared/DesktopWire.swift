@@ -1637,6 +1637,7 @@ public enum HealthActionKind: String, Codable, Equatable, Sendable {
     case retry
     case synchronizeInventory = "synchronize_inventory"
     case manualPrerequisite = "manual_prerequisite"
+    case updatePrices = "update_prices"
 }
 
 public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
@@ -1651,12 +1652,16 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
     public let actionKind: HealthActionKind?
     public let diagnosticCommand: String?
     public let manualPrerequisite: String?
+    public let basisAt: String?
+    public let ageBasis: String?
+    public let lastUpdateOutcome: String?
+    public let lastUpdateAt: String?
 
     /// Values doctor and the desktop projection emit; desktop/fixtures/v1/health-vocabulary.json is
     /// exported from Go and checked against these sets. An unknown value only disables actions.
     public static let validResources: Set<String> = [
         "claude_project", "codex_active", "codex_archive", "extension_inventory",
-        "launchservices_registration", "scan", "state", "transcript", "unknown"
+        "launchservices_registration", "price_catalog", "scan", "state", "transcript", "unknown"
     ]
 
     public static let validReasons: Set<String> = [
@@ -1668,7 +1673,8 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         "homebrew_cask", "homebrew_formula", "launchservices_conflict", "launchservices_consistent",
         "launchservices_not_applicable", "launchservices_stale", "launchservices_unknown", "local_app",
         "lock_legacy", "lock_live", "lock_owner_unknown", "lock_reclaimable", "make", "ownership_busy",
-        "path_resolved", "real_root_unresolved", "receipt_invalid", "receipt_missing",
+        "path_resolved", "price_catalog_stale", "price_catalog_unconfirmed", "price_catalog_time_missing",
+        "price_catalog_time_in_future", "price_update_failed", "real_root_unresolved", "receipt_invalid", "receipt_missing",
         "receipt_other_executable", "rollout_invalid", "rollout_limit_exceeded", "rollout_truncated_or_empty",
         "source_changed", "source_disappeared", "source_permission_denied", "source_unreadable",
         "state_path_unresolved"
@@ -1696,6 +1702,10 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         case actionKind = "action_kind"
         case diagnosticCommand = "diagnostic_command"
         case manualPrerequisite = "manual_prerequisite"
+        case basisAt = "basis_at"
+        case ageBasis = "age_basis"
+        case lastUpdateOutcome = "last_update_outcome"
+        case lastUpdateAt = "last_update_at"
     }
 
     public init(
@@ -1709,7 +1719,11 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         reason: String? = nil,
         actionKind: HealthActionKind? = nil,
         diagnosticCommand: String? = nil,
-        manualPrerequisite: String? = nil
+        manualPrerequisite: String? = nil,
+        basisAt: String? = nil,
+        ageBasis: String? = nil,
+        lastUpdateOutcome: String? = nil,
+        lastUpdateAt: String? = nil
     ) {
         self.name = name
         self.status = status
@@ -1722,6 +1736,10 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         self.actionKind = actionKind
         self.diagnosticCommand = diagnosticCommand
         self.manualPrerequisite = manualPrerequisite
+        self.basisAt = basisAt
+        self.ageBasis = ageBasis
+        self.lastUpdateOutcome = lastUpdateOutcome
+        self.lastUpdateAt = lastUpdateAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -1737,6 +1755,10 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         let decodedActionKindRaw = try container.decodeIfPresent(String.self, forKey: .actionKind)
         self.diagnosticCommand = try container.decodeIfPresent(String.self, forKey: .diagnosticCommand)
         let decodedManualPrereq = try container.decodeIfPresent(String.self, forKey: .manualPrerequisite)
+        self.basisAt = try container.decodeIfPresent(String.self, forKey: .basisAt)
+        self.ageBasis = try container.decodeIfPresent(String.self, forKey: .ageBasis)
+        self.lastUpdateOutcome = try container.decodeIfPresent(String.self, forKey: .lastUpdateOutcome)
+        self.lastUpdateAt = try container.decodeIfPresent(String.self, forKey: .lastUpdateAt)
 
         if let prereq = decodedManualPrereq, Self.validManualPrerequisites.contains(prereq) {
             self.manualPrerequisite = prereq
@@ -1785,6 +1807,10 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         try container.encodeIfPresent(actionKind?.rawValue, forKey: .actionKind)
         try container.encodeIfPresent(diagnosticCommand, forKey: .diagnosticCommand)
         try container.encodeIfPresent(manualPrerequisite, forKey: .manualPrerequisite)
+        try container.encodeIfPresent(basisAt, forKey: .basisAt)
+        try container.encodeIfPresent(ageBasis, forKey: .ageBasis)
+        try container.encodeIfPresent(lastUpdateOutcome, forKey: .lastUpdateOutcome)
+        try container.encodeIfPresent(lastUpdateAt, forKey: .lastUpdateAt)
     }
 }
 

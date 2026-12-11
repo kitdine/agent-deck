@@ -79,7 +79,7 @@ UX 文档的 Draft 对应框架阶段，终版阶段在架构评审之后进行�
 | 6. `catalog-freshness` | [x] | [x] |
 | 7. `freshness-reporting` | [ ] | [ ] |
 | 8. `freshness-acceptance` | [ ] | [ ] |
-| 9. `freshness-health` | [ ] | [ ] |
+| 9. `freshness-health` | [x] | [x] |
 
 ### 1. `identity-table`（成员 A）
 
@@ -647,6 +647,7 @@ UX 文档的 Draft 对应框架阶段，终版阶段在架构评审之后进行�
   - `internal/desktop/desktop.go`、`internal/desktop/serving_cache.go` 与对应测试
   - `apps/macos/AgentDeckShared/DesktopWire.swift`
   - `apps/macos/AgentDeckApp/DesktopCopy.swift`、`MenuBarViewModel.swift`、`Localizable.xcstrings`
+  - `apps/macos/AgentDeckApp/MenuBarSurfaceView.swift`（价目表两行相邻、带失败说明的正常时效行默认展开）
   - `cmd/agentdeck/e2e_test.go`（v1 健康部分与 `doctor --full` 的时效值断言）与金标
     `cmd/agentdeck/testdata/phase7/gui-json-contract.json`（`doctor`、`desktop.snapshot`）
   - `desktop/fixtures/v1/snapshot-complete.json`、`snapshot-empty-client.json`（`AGENTDECK_UPDATE_FIXTURES=1` 运行

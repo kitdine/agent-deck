@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,9 +12,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/doctor"
 	"github.com/kitdine/agent-deck/internal/perftrace"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/store"
@@ -436,17 +439,42 @@ func (s Service) ReadServingSnapshot(ctx context.Context) (ServingSnapshot, erro
 		snapshot.Header.Freshness = "stale"
 	}
 	// The cached subscription can predate an identity invalidation even at
-	// the same schema. Only this section is disposable on reprojection failure.
+	// the same schema. A failed subscription reprojection drops that section.
 	snapshot.Payload.Data.Subscription = unavailableSubscription()
 	if core, err := store.OpenReadOnly(ctx, s.StateRoot); err == nil {
 		defer core.Close()
 		if sub, err := s.BuildSubscription(ctx, core, time.Time{}); err == nil && (sub.Projection == nil || sub.Projection.CoreEpoch == final.CoreEpoch) {
 			snapshot.Payload.Data.Subscription = sub
 		}
+		if old.UsageRevision != final.UsageRevision {
+			s.reprojectPriceFreshness(ctx, core.DB, &snapshot.Payload.Data.Health, now)
+		}
 	}
 	// Revision differences retain readable, honestly dated data. Native consumers
 	// use the committed generation and coverage rather than treating it as fresh.
 	return snapshot, nil
+}
+
+func (s Service) reprojectPriceFreshness(ctx context.Context, db *sql.DB, health *HealthSnapshot, now time.Time) {
+	if !health.Available || !slices.ContainsFunc(health.Checks, func(check HealthCheck) bool {
+		return check.Name == "price_freshness"
+	}) {
+		return
+	}
+	read := s.readPriceFreshnessFacts
+	if read == nil {
+		read = func(ctx context.Context, db *sql.DB) (usage.PriceFreshnessFacts, error) {
+			return usage.ReadPriceFreshnessFacts(ctx, db)
+		}
+	}
+	facts, err := read(ctx, db)
+	if err != nil || !facts.Present || !facts.Recognizable {
+		return
+	}
+	fresh := doctor.PriceFreshnessCheck(facts.Inputs(), now)
+	replaceHealthRows(health, func(check HealthCheck) (doctor.Check, bool) {
+		return fresh, check.Name == fresh.Name
+	})
 }
 
 func openServingDirectory(root string) (int, error) {

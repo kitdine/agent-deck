@@ -37,6 +37,10 @@ type Check struct {
 	DiagnosticCommand   string               `json:"diagnostic_command,omitempty"`
 	ManualPrerequisite  string               `json:"manual_prerequisite,omitempty"`
 	RegistrationDetails *RegistrationDetails `json:"registration_details,omitempty"`
+	BasisAt             string               `json:"basis_at,omitempty"`
+	AgeBasis            usage.FreshnessBasis `json:"age_basis,omitempty"`
+	LastUpdateOutcome   string               `json:"last_update_outcome,omitempty"`
+	LastUpdateAt        string               `json:"last_update_at,omitempty"`
 }
 
 type ActionKind string
@@ -587,6 +591,7 @@ func databaseHasTable(ctx context.Context, database *store.Store, name string) (
 
 func (s Service) checkUsage(ctx context.Context, database *store.Store, report *Report, hasToolCalls bool) error {
 	service := usage.New(database, s.Home)
+	service.Now = s.now
 	var incomplete int
 	if err := database.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM usage_runs WHERE ended_at IS NULL").Scan(&incomplete); err != nil {
 		return err
@@ -622,15 +627,23 @@ func (s Service) checkUsage(ctx context.Context, database *store.Store, report *
 	for _, group := range groups {
 		report.add(Check{Name: "source", Status: "warning", Code: "source_unreadable", Resource: group.Category, Reason: group.Reason, Count: counts[group]})
 	}
-	prices, err := service.PriceStatus(ctx)
+	facts, err := usage.ReadPriceFreshnessFacts(ctx, database.DB)
 	if err != nil {
 		return err
 	}
-	available, _ := prices["available"].(bool)
-	if !available {
-		report.add(Check{Name: "prices", Status: "warning", Code: "price_catalog_missing", Recovery: "agentdeck price status"})
-	} else {
-		report.add(Check{Name: "prices", Status: "ok"})
+	prices, err := service.PriceStatus(ctx)
+	if err == nil {
+		if available, _ := prices["available"].(bool); available {
+			report.add(Check{Name: "prices", Status: "ok"})
+		} else {
+			report.add(Check{Name: "prices", Status: "warning", Code: "price_catalog_missing", Recovery: "agentdeck price status"})
+		}
+	}
+	if facts.Present && facts.Recognizable {
+		report.add(PriceFreshnessCheck(facts.Inputs(), s.now()))
+	}
+	if err != nil {
+		return err
 	}
 	if report.Mode != "full" {
 		return nil
@@ -655,6 +668,13 @@ func (s Service) checkUsage(ctx context.Context, database *store.Store, report *
 		report.add(Check{Name: "model_not_recorded", Status: "ok", Code: "model_not_recorded", Count: modelNotRecorded})
 	}
 	return nil
+}
+
+func (s Service) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
 }
 
 func databaseCode(err error) string {

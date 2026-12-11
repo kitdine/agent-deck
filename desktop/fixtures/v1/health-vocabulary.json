@@ -12,6 +12,7 @@
     "managed_command_owner",
     "model_not_recorded",
     "pending_operations",
+    "price_freshness",
     "price_provenance",
     "prices",
     "project_attribution_gate",
@@ -67,6 +68,11 @@
     "make",
     "ownership_busy",
     "path_resolved",
+    "price_catalog_stale",
+    "price_catalog_time_in_future",
+    "price_catalog_time_missing",
+    "price_catalog_unconfirmed",
+    "price_update_failed",
     "real_root_unresolved",
     "receipt_invalid",
     "receipt_missing",
@@ -86,6 +92,7 @@
     "codex_archive",
     "extension_inventory",
     "launchservices_registration",
+    "price_catalog",
     "scan",
     "state",
     "transcript"
@@ -94,7 +101,8 @@
     "diagnose",
     "manual_prerequisite",
     "retry",
-    "synchronize_inventory"
+    "synchronize_inventory",
+    "update_prices"
   ],
   "manual_prerequisites": [
     "prereq_extension_discovery_failed",
