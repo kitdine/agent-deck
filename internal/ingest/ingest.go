@@ -192,6 +192,9 @@ type Options struct {
 	Budget       int64
 	Open         func(string) (sourceFile, error)
 	RequirePlans bool
+
+	// AntigravityMetrics overrides Metrics for Antigravity record streams when set.
+	AntigravityMetrics *Metrics
 }
 
 // ReadRange is a validated byte interval needed by one domain. The coordinator
@@ -459,7 +462,9 @@ type streamEntry struct {
 }
 
 type Coordinator struct {
-	metrics *Metrics
+	metrics            *Metrics
+	antigravityMetrics *Metrics
+
 	mu      sync.RWMutex
 	sources []Source
 	entries map[string]*streamEntry
@@ -512,7 +517,18 @@ func NewCoordinator(sources []Source, options Options) *Coordinator {
 			skipped:  map[string]bool{}, planned: map[string]ReadRange{}, planningComplete: map[string]bool{}, allSkipped: make(chan struct{}), finished: make(chan struct{}),
 		}
 	}
-	return &Coordinator{metrics: options.Metrics, sources: ordered, entries: entries, active: map[string]bool{ConsumerUsage: true, ConsumerSession: true}, doneCh: map[string]chan struct{}{ConsumerUsage: make(chan struct{}), ConsumerSession: make(chan struct{})}, budget: budget, workers: workers, open: open, wake: make(chan struct{}, 1), done: make(chan struct{}), planning: options.RequirePlans, sealed: map[string]bool{}, planReady: make(chan struct{}), released: make(chan struct{})}
+	antigravityMetrics := options.AntigravityMetrics
+	if antigravityMetrics == nil {
+		antigravityMetrics = options.Metrics
+	}
+	return &Coordinator{
+		metrics: options.Metrics, antigravityMetrics: antigravityMetrics,
+		sources: ordered, entries: entries,
+		active: map[string]bool{ConsumerUsage: true, ConsumerSession: true},
+		doneCh: map[string]chan struct{}{ConsumerUsage: make(chan struct{}), ConsumerSession: make(chan struct{})},
+		budget: budget, workers: workers, open: open, wake: make(chan struct{}, 1), done: make(chan struct{}),
+		planning: options.RequirePlans, sealed: map[string]bool{}, planReady: make(chan struct{}), released: make(chan struct{}),
+	}
 }
 
 func (c *Coordinator) Start(parent context.Context) {

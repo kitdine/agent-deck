@@ -507,6 +507,7 @@ type antigravityCompletion struct {
 	ctx                       context.Context
 	source                    *AntigravitySource
 	recovery                  *antigravityRecovery
+	metrics                   *Metrics
 	loaded, checked, verified bool
 	conflict                  bool
 	status                    antigravityGenerationStatus
@@ -664,7 +665,7 @@ func (c *antigravityCompletion) checkEvidence() error {
 
 func (c *antigravityCompletion) readEvidence(source Source, fallback bool, recovery *antigravityRecovery, consume func(AntigravityRecord)) (AntigravityCapture, error) {
 	paths := c.source.paths
-	capture, err := readAntigravityLog(c.ctx, paths, source, AntigravityCheckpoint{}, fallback, nil, consume, recovery)
+	capture, err := readAntigravityLog(c.ctx, paths, source, AntigravityCheckpoint{}, fallback, nil, consume, recovery, c.metrics)
 	if err != nil {
 		return capture, err
 	}

@@ -19,6 +19,90 @@ import (
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
+func TestAntigravityReadBytesStayWithCoordinator(t *testing.T) {
+	home := t.TempDir()
+	root := fixture.Roots(t, home)[0]
+	fixture.Row(t, fixture.Summary(t, root, false), "coordinator-metrics", "", "")
+	log := fixture.Planner(1, 7, "")
+	fixture.Log(t, root, "coordinator-metrics", platform.AntigravityPrimaryLog, log)
+	sources, err := ingest.Discover(home)
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("discover sources: got %d, err = %v", len(sources), err)
+	}
+	service := acpUsageService(t, home)
+	entry := inventoryEntry(sources[0])
+	read := func(t *testing.T, coordinator *ingest.Coordinator) {
+		t.Helper()
+		p, err := service.prepareSource(t.Context(), entry, false, coordinator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.close()
+		if len(p.events) != 1 {
+			t.Fatalf("decoded %d usage events, want 1", len(p.events))
+		}
+	}
+	bytesRead := func(metrics *ingest.Metrics) int64 {
+		for _, count := range metrics.Counts() {
+			if count.Key == "read_bytes" {
+				return count.Value
+			}
+		}
+		return 0
+	}
+	want := int64(len(log))
+	for _, tc := range []struct {
+		name    string
+		measure bool
+	}{
+		{name: "unmeasured second coordinator"},
+		{name: "measured second coordinator", measure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var first, second ingest.Metrics
+			a := ingest.NewCoordinator(sources, ingest.Options{Metrics: &first})
+			defer a.Close()
+			options := ingest.Options{}
+			if tc.measure {
+				options.Metrics = &second
+			}
+			b := ingest.NewCoordinator(sources, options)
+			defer b.Close()
+
+			read(t, a)
+			if gotA, gotB := bytesRead(&first), bytesRead(&second); gotA != want || gotB != 0 {
+				t.Fatalf("after first read, bytes (A, B) = (%d, %d), want (%d, 0)", gotA, gotB, want)
+			}
+			read(t, b)
+			wantB := int64(0)
+			if tc.measure {
+				wantB = want
+			}
+			if gotA, gotB := bytesRead(&first), bytesRead(&second); gotA != want || gotB != wantB {
+				t.Fatalf("after second read, bytes (A, B) = (%d, %d), want (%d, %d)", gotA, gotB, want, wantB)
+			}
+		})
+	}
+	t.Run("construct while reading", func(t *testing.T) {
+		var first, second ingest.Metrics
+		a := ingest.NewCoordinator(sources, ingest.Options{Metrics: &first})
+		defer a.Close()
+		start, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			<-start
+			ingest.NewCoordinator(sources, ingest.Options{Metrics: &second}).Close()
+		}()
+		t.Cleanup(func() { <-done })
+		close(start)
+		read(t, a)
+		<-done
+		if gotA, gotB := bytesRead(&first), bytesRead(&second); gotA != want || gotB != 0 {
+			t.Fatalf("after concurrent construction, bytes (A, B) = (%d, %d), want (%d, 0)", gotA, gotB, want)
+		}
+	})
+}
+
 func TestAntigravityUsageSessionBoundsWithinASecond(t *testing.T) {
 	ctx := t.Context()
 	home, state := t.TempDir(), t.TempDir()

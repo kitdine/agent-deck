@@ -763,7 +763,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		return sourceUpdate{}, false, ingest.SourceFailure(src.observed(), src.readError)
 	}
 	if src.native != nil {
-		return prepareAntigravity(ctx, executor, src)
+		return prepareAntigravity(ctx, executor, src, coordinator)
 	}
 	state, found, err := loadSource(ctx, executor, path)
 	if err != nil {
