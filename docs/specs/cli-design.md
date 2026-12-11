@@ -1,7 +1,7 @@
 ---
 status: active
-version: 46
-updated: 2026-12-07
+version: 49
+updated: 2026-12-11
 created: 2026-07-14
 ---
 
@@ -2779,10 +2779,11 @@ write action; it holds no state of its own that matters.
   domain are distinct from Release/Perf. Real simultaneous Debug/installed-App
   operation was explicitly user-waived for this topic; native/helper and stand-in
   evidence is not a claim of a real dual-App run.
-- **Quota presentation.** Codex, Claude, and Antigravity use the same menu-bar
-  card and Widget layout; plan, sign-in, source and percentage rules are in
-  Subscription Quota. An unknown percentage keeps an empty track and `—`, never
-  0 %, and the raw `remaining_amount` is never shown. Client filters list All,
+- **Quota presentation.** Codex, Claude, and Antigravity share percentage and
+  identity rules across the menu bar and Widget. See [Subscription Quota](#subscription-quota)
+  and [macOS Widgets](#macos-widgets) for the size-specific Widget layouts.
+  An unknown percentage keeps an empty track and `—`, and the raw
+  `remaining_amount` is never shown. Client filters list All,
   Codex, Claude, Antigravity with full names at 280 and 420 points.
 - **Quota refresh triggers.** The helper's `desktop quota-refresh` has four
   priorities, lowest first: `--local-only`; no flag (periodic); hidden
@@ -2928,54 +2929,156 @@ write action; it holds no state of its own that matters.
   origin sheet lists the same three clients, clears the target on a client
   change, and keeps in-flight revision/request receipts on their original
   target.
-- **Widget.** A sandboxed WidgetKit extension offering five kinds — magnitude,
-  composition, trust, rhythm, and quota — at all three system sizes, fifteen
-  configurations in total. It reads only a redacted App Group projection through
-  the shared bounded 8 MiB reader; missing, container, unreadable and
-  unsupported version outcomes stay typed and local. Each provider emits an
-  entry at its actual invocation time, the quota Widget also one at each known
-  expiry of a shown sign-in or plan, whether before or after the next request,
-  and clamps the next request to 3–5 minutes, using four minutes for absent,
-  malformed or failed-load hints. The host publisher writes every accepted
-  projection, reloads only semantically affected kinds, reloads none for an
-  empty diff (with the sign-in exception below), and uses one all-kind recovery
-  after an unknown baseline. A sign-in expiry that only moves later is normally
-  an empty diff; the publisher still reloads the quota Widget when the new
-  expiry of a shown sign-in or plan has not passed and either that client has no
-  recorded delivery, or the new expiry is later than the delivered one, which
-  has passed or is about to. The Widget never runs the helper, reaches the
-  databases, probes host presence, or sees a source path. The signed application
-  and Widget declare `N2FZ2FNRTU.group.com.kitdine.agentdeck`; automated build,
-  sandbox, localization and render tests cover all five kinds and three sizes.
-  The four usage kinds share `WidgetClient` `all|codex|claude|antigravity`
-  (default All; Antigravity has the `official` row only and a zero cache write). The
-  quota kind keeps `com.kitdine.agentdeck.widget.quota` and its `client`
-  parameter (Codex, Claude, Antigravity; default Codex); Small and Medium use
-  only that slot, and Large adds `secondClient` (None, Codex, Claude,
-  Antigravity; default Claude, an absent value on older installs also Claude),
-  presenting one or two blocks in slot order after dropping None and
-  duplicates, under a separate "Selected clients" header when two remain. Each
-  slot keeps its own state for reading off, not selected (from an explicit
-  `selected_clients`, or from the client's own record on older snapshots),
-  invalidated, missing data, or an unrecognized value. Windows clipped for
-  space show `+N` on Large; ownership and tension use every window, and the
-  footnote uses the earliest observation among the shown windows. It marks the
-  data as partial when a shown client retains windows after a probe failure.
-  The App Group quota window carries only key, safe label, minutes and reason,
-  nullable `used_percent`, reset and reason, `observed_at`, safe source, and
-  `shared`, never `remaining_amount`, pool, precision, or Credits. Only Large
-  can show a published masked sign-in for a selected, applicable client with
-  reading on, an `identified` identity, and `freshness=current`. The sign-in
-  drops out at `current_until`. After invalidation and while windows are
-  absent, only an eligible sign-in from the new generation may appear, with
-  attribution marked unconfirmed.
-  Installed WidgetKit registration/container access, real callback timing,
-  representative intent configuration, and real-data rendering across all
-  fifteen configurations remain native acceptance gaps until performed under
-  explicit installation/GUI authority or covered by an explicit user waiver.
 - **Localization.** English and Simplified Chinese ship together.
 - **State.** The app creates no state root, applies no migration, and changes
   no committed SQLite contents. Uninstalling it leaves `~/.agentdeck` intact.
+
+### macOS Widgets
+
+The sandboxed WidgetKit extension registers six kinds and 17 kind/size
+combinations. See the [user manual](cli-manual.md#macos-小组件) for configuration.
+
+| Kind | System sizes | Configuration |
+| --- | --- | --- |
+| Magnitude, Composition | Small, Medium, Large | Client and period |
+| Trust | Small, Medium, Large | Client; fixed to Today |
+| Rhythm | Small, Medium, Large | Client; fixed to 30 days |
+| Quota | Small, Medium, Large, Extra Large | Primary client; Large and Extra Large also use the second client |
+| Client comparison (`com.kitdine.agentdeck.widget.clientComparison`) | Extra Large only | Today (`today`, default), 7 days (`7d`), or 30 days (`30d`); no client selector |
+
+The four original usage kinds share `WidgetClient` (`all|codex|claude|antigravity`,
+default All; Antigravity has only the `official` provider row where shown, and
+zero cache write).
+For an unsupported size, Quota prompts the user to choose a supported size.
+Client comparison prompts the user to choose Extra Large. The four original usage widgets retain their
+smaller-layout fallback at accessibility text sizes. Quota and Client comparison
+keep the requested size; Client comparison may replace the trend chart with its
+peak label at the largest accessibility text sizes.
+The information-text target is 11 pt. Widgets reflow first. In tight Medium,
+Large or Extra Large quota blocks, a 10 pt single-line tier is available when
+the full received window set requires it.
+The light and dark contrast target is 3:1 for fill against track and for the
+track outline against its background. Progress and share fills use the actual
+proportion. Exact zero shows `0%` with an empty outlined track; an unknown
+percentage shows `—` with a dashed track. A positive fill below one physical pixel
+gets a separate mark outside the track, and a positive percentage rounded to
+`0%` also gets a `>0` label and an accessible positive-value description.
+Quota retains its 75% and 90% color thresholds. Trust at Medium and Large
+uses Today's priced and unpriced event counts to distinguish true zero
+coverage from an empty denominator or unavailable pricing data.
+
+**Quota.** Small shows the primary client and its tightest window. Medium
+preserves every readable window the primary client actually reports, along with
+each window's reset and the client's states; it reflows before reducing type.
+Large stacks one or two blocks in slot order, with a "Selected clients"
+header for two. Extra Large always allocates three client columns for a
+readable snapshot, even when one client has no data. It puts the valid primary
+first and a distinct valid second client next, then fills the remaining places
+in Codex, Claude, Antigravity order. The selections only affect order.
+An unrecognized saved choice is marked unavailable in its slot on Small,
+Medium, or Large where used; Extra Large skips it and shows a warning. A
+missing slot or legacy `none` does not trigger that warning. Medium, Large
+and Extra Large lay out the full readable window set for each displayed
+client without `+N` truncation. If the tightest layout still overflows, the
+card clips the overflowing area and shows
+`Quota windows exceed available space`. The window reading is used
+percentage and the reset belongs to that window. The footer uses the
+earliest known observation
+among the displayed windows, falling back to the corresponding client's
+observation for a window without its own time. Per-client states distinguish
+reading off, not selected, invalidation, missing data, stale quota, unclear
+quota ownership and retained windows after a probe failure. The footer reports
+`Read time unknown` if a displayed window has neither observation time.
+A published masked sign-in may be shown at all four sizes for a selected,
+applicable client with reading on, an `identified` identity and
+`freshness=current`. It drops out at `current_until`. After invalidation with
+no readable windows, only a qualifying current sign-in from the new generation
+can appear, with its association marked unconfirmed. Large and Extra Large
+can also show the eligible plan.
+
+Quota retains `com.kitdine.agentdeck.widget.quota`, `QuotaWidgetIntent`,
+`client`, `secondClient`, and the real clients' saved raw values. New
+configurations default to Codex and Claude. Both parameters' compiled choice
+metadata advertises only Codex, Claude and Antigravity. If a placed legacy
+Large card actually returns an unset or nil second slot and the public
+configuration cannot identify the legacy source, the renderer keeps only the
+primary column until the user actively saves a different real second client.
+A missing primary still defaults to Codex on Small, Medium and Large; Extra
+Large orders only the real values it receives before filling the remaining
+places. A legacy `none` second slot also yields one column in Large, as does
+a duplicate client, but these are distinct from a missing slot. A real value
+already materialized by WidgetKit is honored as received; it is neither nil
+nor proof of a user edit. Failure to read the entire intent is not evidence
+of a nil slot.
+
+**Client comparison.** Codex, Claude and Antigravity have fixed rows, with
+token bars sharing the largest available total as their scale. Each row uses
+its own unique, available client scope and selected-period totals from one
+App Group publication. An absent or unavailable scope or period leaves that
+row unavailable; an all-zero placeholder in `client_subtotals` does not
+establish a real zero. A complete, valid `provider_cost` can show a genuine
+zero. Incomplete pricing shows an approximate amount marked incomplete only
+when `known_provider_cost` is credibly positive before formatting; otherwise
+it shows `—` and no estimate. Coverage uses the same client's own
+`priced_events / (priced_events + unpriced_events)` for the period: missing
+pricing data means pricing unavailable, zero total events means `—` and
+nothing to price, and zero priced with positive unpriced events means a true
+`0%`. Coverage and amount have independent availability.
+
+Today uses the publication day's hourly token buckets; 7 and 30 days use
+consecutive civil-day token buckets ending on that same day. The producer's
+local day in `usage.from` and `usage.to` anchors the series. Display after
+midnight or in a different time zone does not move those buckets. Missing
+series suppress only the trend and peak. Usage enters the aging band at 15
+minutes from `generated_at` and is stale after more than six hours. The
+comparison keeps its stale readings and last-update time. A file-read failure
+keeps the comparison kind and selected period, with a message specific to
+the failure and no reuse of old numbers.
+
+**Publication and refresh.** The signed App and extension use
+`N2FZ2FNRTU.group.com.kitdine.agentdeck`. The App atomically replaces the
+redacted `desktop-snapshot-v1.json`; a Widget load reads and decodes that file
+once through the shared 8 MiB bounded reader. The three comparison rows
+therefore use the usage section from the same bytes, whether the host published
+a full or startup snapshot or merged new quota into retained usage. A
+quota-only merge does not advance the usage generation time. The extension
+does not run the helper, access the databases, probe host presence or see
+source paths. The shared quota window carries only key, safe label, minutes
+and reason, nullable `used_percent`, reset and reason, `observed_at`, safe
+source, and `shared`; it carries no `remaining_amount`, pool, precision or
+Credits.
+
+After a successful atomic commit the publisher requests reloads only for kinds
+whose consumed semantics changed: for example, a session-summary-only change
+affects Magnitude, quota changes affect Quota, and a change in the comparison's
+client/period readouts can affect Client comparison. An unknown baseline
+requests one reload of all six kinds; an empty semantic diff requests none
+apart from delivery of a still-future eligible sign-in or plan deadline when
+that client has no recorded delivery, or when the new deadline is later and
+the previously delivered deadline has passed or is about to. Failed or
+superseded writes do not request a reload for the attempted publication.
+Timeline providers emit an entry at their invocation time and clamp the next
+request to 3–5 minutes (four minutes for an absent or malformed hint or a
+failed read). They add entries for comparison age transitions or expiries
+of displayed quota sign-ins and plans.
+WidgetKit controls actual callback timing.
+
+The file stays at schema v1. Its existing usage fields remain compatible with
+the earlier v1 usage field set. A current reader keeps available values in
+older files: a missing client remains unavailable, missing hourly data removes
+the Today trend, and missing day bounds can be recovered from a complete,
+consistent 90-day series. Missing `session_scope_summary` leaves only the
+session row unavailable.
+Without `selected_clients`, quota access is based on the same client's actual
+record. Missing files, unavailable containers, unreadable files and unsupported
+schemas remain distinct read failures.
+
+Pre-RC automation covers the projection, configuration inputs and rendering in
+isolation. Installed registration and container access, actual desktop and
+Notification Center cards, callback timing, system editor choices and writes,
+in-place upgrades, same-generation real readings, rendering in both languages
+and in monochrome and tinted appearances, native type and contrast
+measurements, and VoiceOver remain part of RC host acceptance.
 
 ## Subscription Quota
 
@@ -3021,9 +3124,10 @@ source unavailable.
   discarded, and one that cannot be compared is kept without evidence. Raw e-mail,
   names and account identifiers are never stored or logged.
 - **Plan.** `claude_max` with `default_claude_max_5x` maps to `Max 5x`; other safe
-  values are shown as they are and unsafe ones are not shown. A card or large Widget
-  block names the quota side's plan. When that side has none, without a conflict or
-  an unsafe value, an applicable client whose reading is on and which has at least
+  values are shown as they are and unsafe ones are not shown. A menu-bar card
+  or a Large or Extra Large Quota block names the quota side's plan. When that
+  side has none, without a conflict or an unsafe value, an applicable client
+  whose reading is on and which has at least
   one window borrows the plan of its sign-in, only while the identity is current,
   `identity.quota_association` is `confirmed`, and that plan is one displayable
   value. An expired sign-in's plan is not written to the App Group.
@@ -3353,10 +3457,12 @@ or 30 minutes. AgentDeck provider selections play no part.
   over at least two intervals, stop on reading off or deselect, fast sign-out,
   legacy manual fallback and periodic degradation); G2 native StatusLine
   (consent, default bar and original stdout, failure passthrough, version
-  fields, restore); G3 WidgetKit (three sizes, slot combinations, None and
-  duplicates, unselected or off, missing values, clipping, both languages, type
-  size, reading order); G4 sign-in isolation (account switch, sign-out, API-key
-  route, late observations, no App Group or timeline backfill). Gates record
+  fields, restore); G3 WidgetKit (the four Quota sizes, slot combinations,
+  legacy `none` and duplicates, unselected or off, missing values, clipping,
+  both languages, type size, reading order, and the
+  [Quota host acceptance](#macos-widgets) checks); G4 sign-in isolation
+  (account switch, sign-out, API-key route, late observations, no App Group
+  or timeline backfill). Gates record
   only versions, redacted structure, state, and reproducible conditions.
   Automated tests and agents never run a real `agy`, including `agy usage` and
   `agy --version`.
@@ -4402,6 +4508,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 49 | 2026-12-11 | Defines six macOS Widget kinds and 17 kind/size combinations: four Quota sizes with a three-client Extra Large, and an independent Extra Large Client comparison. Preserves readable quota windows and legacy settings, defines the missing-second-client Large fallback, and distinguishes zero, missing data, partial amounts and pricing coverage in a single v1 publication. Records the typography, progress tracks, age and per-kind reload rules; real WidgetKit host acceptance remains at RC. |
 | 46 | 2026-12-08 | Antigravity's official usage read is admitted by response structure instead of a per-version shape registry: `agy --version` only decides whether the `usage` subcommand exists, a signed-out client recovers on a manual read that returns a usable window, the four known buckets carry names and spans, and an epoch reset is unreported. `plan_tier` is stored from StatusLine and may hold single spaces for Antigravity sources. A LaunchServices conflict in a completely read source is reported even when the other source is incomplete. `doctor --full` reports usage without a model name as the informational `model_not_recorded` instead of an unpriced model, and two user-specified aliases price Antigravity agent names. The Cask uninstall script no longer unregisters the Widget during a Homebrew upgrade, reinstall or install of an installed Cask. An Antigravity usage reading keeps the account proven for its generation instead of losing attribution after every read; this replaces the rule that a reading without a comparable account never borrows one. |
 | 45 | 2026-12-07 | A locked core open of a WAL-mode store reads the stored version through a hard link and a copy of the log in a lock-free child process instead of copying the main file, and log growth alone no longer fails it. The Antigravity StatusLine fingerprint compares content, not bytes. Antigravity usage is attributed to the built-in `official` provider on the `personal_subscription` channel unless a call proves an API key, replacing the unattributed route and the `unknown` channel. Antigravity records take visible text from `content` when `text` is absent, and a torn line whose step the full log still holds is recovered. Within one Antigravity extension layer a directory and its configuration entry, and entries with the same content, are one item. The quota delivery binding and the Antigravity StatusLine record identify their file and state root by inode alone, because a volume's device number can differ after a restart. `doctor` adds `antigravity_capture`, `claude_quota_delivery` and `antigravity_quota_delivery`. Source identities use the device number recorded on the state root, so a restart that changes the volume's number no longer makes every source look replaced. |
 | 44 | 2026-12-06 | An Antigravity log line that is complete but not valid JSON is skipped, typically a record written without its head; whatever it carried is not counted, the surrounding records are kept, and `usage scan` counts it as `malformed`. A full read of a log with such a line and no recognized record stays unreadable, as does a log file with such a line that no longer begins with the content published from that same file, and a log with a line over the per-record bound. Previously one such line made the whole log unreadable on every scan. |

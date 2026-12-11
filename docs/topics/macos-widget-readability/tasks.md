@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-10
-updated: 2026-12-10
+updated: 2026-12-11
 ---
 
 # macOS 小组件可读性与超大号布局
@@ -82,6 +82,10 @@ updated: 2026-12-10
 ### contract-closure
 
 **L0，依赖任务 4 的适用评审与门禁。** 将支持的六个 kind/17 个组合、字号与微量标记、额度编辑/旧卡迁移、三端窗口、客户端对比的口径和时效更新到 [CLI 设计](../../specs/cli-design.md)与[使用说明](../../specs/cli-manual.md)。核对实际配置操作、真实零与缺数、读取失败和部分估价。验证入口为 `bash scripts/check-topic-docs.sh macos-widget-readability`、`python3 scripts/check-docs.py`、`make check-whitespace` 及 `git diff --check`。版本联合验收使用届时实际组合候选，分别记录默认构建与计价注入构建。
+
+RC 前，在任务 4 的适用自动化准则通过后，可先整理并评审已验证行为的文档。
+任务表中的第 5 项记录完整收口状态。任务 4 的 RC 实机验收完成后，按实测复核
+配置、迁移、同代读数和实际呈现，再更新第 5 项的完成状态。
 
 ## 调度与验证入口
 
