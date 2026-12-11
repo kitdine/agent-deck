@@ -63,6 +63,7 @@ enum WidgetQualifier: String, CaseIterable, Equatable, Sendable {
 	case old
 	case stale
 	case incompleteCost
+	case noEstimate
 	case empty
 
 	var titleKey: String {
@@ -72,6 +73,7 @@ enum WidgetQualifier: String, CaseIterable, Equatable, Sendable {
 		case .old: "Updated over 6 hours ago"
 		case .stale: "Stale"
 		case .incompleteCost: "Cost incomplete"
+		case .noEstimate: "No estimate"
 		case .empty: "No activity"
 		}
 	}
@@ -289,6 +291,15 @@ struct WidgetSurfaceModel {
 		item.display(inScope: entry.client.rawValue)
 	}
 
+	func modelShare(_ item: DesktopPresentationModelV1, period: DesktopUsagePeriodV1) -> WidgetShare {
+		let reported = WidgetShare(item.share)
+		let total = period.totals.tokens
+		// The producer rounds the reported share to two decimals. Keep nil
+		// as missing and use the original counts when the ratio is available.
+		guard reported.percent != nil, total > 0, (0 ... total).contains(item.value.tokens) else { return reported }
+		return WidgetShare(part: item.value.tokens, total: total)
+	}
+
 	/// The session row of this entry's actual client and period. Only an
 	/// accepted summary for exactly that client and period is shown; a legacy
 	/// file, an invalid or unavailable summary, a missing, duplicated or
@@ -336,7 +347,9 @@ struct WidgetSurfaceModel {
 				result.append(.aging)
 			}
 		}
-		if entry.kind == .magnitude, period?.totals.pricingComplete == false { result.append(.incompleteCost) }
+		if entry.kind == .magnitude, let totals = period?.totals, let qualifier = WidgetMagnitudePrice(totals).qualifier {
+			result.append(qualifier)
+		}
 		if entry.kind != .quota, isEmpty(family: family) {
 			result.append(.empty)
 		}
@@ -444,18 +457,17 @@ struct WidgetSurfaceModel {
 	}
 
 	func trendItems(family: WidgetFamily) -> [DesktopUsageDailyItemV1] {
-		Array((scope?.daily.items ?? []).suffix(WidgetLayoutContract.bucketCount(family)))
+		guard let daily = scope?.daily, daily.available else { return [] }
+		return Array(daily.items.suffix(WidgetLayoutContract.bucketCount(family)))
 	}
 
-	var chartValues: [Double] {
-		guard let scope else { return [] }
-		if entry.kind == .rhythm {
-			return scope.rhythm.intensities.map(Double.init)
-		}
-		let items = scope.daily.items
-		return WidgetFormat.trendValues(items, tokens: WidgetFormat.trendUsesTokens(items))
+	func magnitudeTrend(family: WidgetFamily) -> WidgetMagnitudeTrend {
+		WidgetMagnitudeTrend(items: trendItems(family: family))
 	}
 
+	var rhythmCalendar: WidgetRhythmCalendar {
+		WidgetRhythmCalendar(items: trendItems(family: .systemLarge))
+	}
 }
 
 /// One client block of a medium or large quota widget, as the layout sees it.
@@ -823,41 +835,31 @@ enum WidgetFormat {
 	}
 
 	static func share(_ value: String?) -> String {
-		guard let value else { return "—" }
-		let parsed = decimal(value)
-		if abs(parsed.rounded() - parsed) < 0.05 {
-			return String(format: "%.0f%%", parsed)
+		WidgetShare(value).text
+	}
+
+	static func share(percent: Double) -> String {
+		if abs(percent.rounded() - percent) < 0.05 {
+			return String(format: "%.0f%%", percent)
 		}
-		return String(format: "%.1f%%", parsed)
+		return String(format: "%.1f%%", percent)
 	}
 
-	static func percentage(_ value: Int64, total: Int64) -> String? {
-		guard total > 0 else { return nil }
-		return String(format: "%.2f", Double(value) * 100 / Double(total))
-	}
-
-	static func trendUsesTokens(_ items: [DesktopUsageDailyItemV1]) -> Bool {
-		items.contains(where: \.value.costIncomplete)
-	}
-
-	static func trendValues(_ items: [DesktopUsageDailyItemV1], tokens: Bool) -> [Double] {
-		items.map { tokens ? Double($0.value.tokens) : decimal($0.value.providerCost) }
-	}
-
-	static func date(_ value: String) -> String {
+	static func date(_ value: String, locale: Locale = .current) -> String {
 		let parser = DateFormatter()
 		parser.locale = Locale(identifier: "en_US_POSIX")
 		parser.calendar = Calendar(identifier: .gregorian)
 		parser.dateFormat = "yyyy-MM-dd"
 		guard let date = parser.date(from: value) else { return value }
 		let formatter = DateFormatter()
-		formatter.locale = .current
+		formatter.locale = locale
 		formatter.setLocalizedDateFormatFromTemplate("MMM d")
 		return formatter.string(from: date)
 	}
 
+	static let weekdays = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
 	static func weekday(_ canonical: String, short: Bool = false) -> String {
-		let weekdays = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 		guard let index = weekdays.firstIndex(of: canonical.lowercased()) else { return canonical.capitalized }
 		let formatter = DateFormatter()
 		formatter.locale = .current
@@ -872,6 +874,139 @@ enum WidgetFormat {
 	static func hourRange(start: Int, end: Int) -> String {
 		let suffix = Locale.current.language.languageCode?.identifier == "zh" ? "时" : "h"
 		return "\(start)–\(end)\(suffix)"
+	}
+}
+
+/// A formatted share, with a separate unrounded value for layout.
+struct WidgetShare: Equatable, Sendable {
+	let percent: Double?
+
+	init(_ wire: String?) {
+		self.init(percent: wire.flatMap(Double.init))
+	}
+
+	init(percent: Double?) {
+		self.percent = percent.flatMap { (0 ... 100).contains($0) ? $0 : nil }
+	}
+
+	init(part: Int64, total: Int64) {
+		self.init(percent: total > 0 ? Double(part) / Double(total) * 100 : nil)
+	}
+
+	var text: String { percent.map(WidgetFormat.share(percent:)) ?? "—" }
+	var fraction: Double? { percent.map { $0 / 100 } }
+	var roundsToZero: Bool { (percent ?? 0) > 0 && text == "0%" }
+	var outlineDash: [CGFloat] { percent == nil ? [2, 2] : [] }
+
+	func fillWidth(in width: CGFloat) -> CGFloat {
+		width * (fraction ?? 0)
+	}
+
+	func isSubpixel(width: CGFloat, scale: CGFloat) -> Bool {
+		(percent ?? 0) > 0 && fillWidth(in: width) * scale < 1
+	}
+
+	func accessibilityText(unknown: String? = nil, bundle: Bundle? = nil) -> String {
+		if percent == nil { return unknown ?? WidgetCopy.text("Share unavailable", bundle: bundle) }
+		return roundsToZero ? WidgetCopy.format("Above zero, displayed as %@", value: text, bundle: bundle) : text
+	}
+}
+
+/// Positions the nonempty token segments in the track's interior.
+struct WidgetTokenStackLayout {
+	struct Segment {
+		let offset: CGFloat
+		let width: CGFloat
+	}
+
+	let segments: [Segment]
+
+	init(shares: [WidgetShare], width: CGFloat) {
+		let gap: CGFloat = 1
+		let positiveCount = shares.count { ($0.percent ?? 0) > 0 }
+		let fillableWidth = max(0, width - CGFloat(max(0, positiveCount - 1)) * gap)
+		var offset: CGFloat = 0
+		segments = shares.map { share in
+			let width = share.fillWidth(in: fillableWidth)
+			let segment = Segment(offset: offset, width: width)
+			if width > 0 { offset += width + gap }
+			return segment
+		}
+	}
+
+	func isSubpixel(at index: Int, scale: CGFloat) -> Bool {
+		let width = segments[index].width
+		return width > 0 && width * scale < 1
+	}
+}
+
+struct WidgetMagnitudePrice {
+	let amount: String
+	let qualifier: WidgetQualifier?
+	let unpricedComponents: Int
+
+	init(_ totals: DesktopPresentationTotalsV1) {
+		amount = WidgetFormat.cost(
+			totals.providerCost, known: totals.knownProviderCost, incomplete: !totals.pricingComplete
+		)
+		if totals.pricingComplete {
+			qualifier = nil
+		} else {
+			qualifier = amount == "—" ? .noEstimate : .incompleteCost
+		}
+		unpricedComponents = totals.unpricedComponents
+	}
+}
+
+struct WidgetMagnitudeTrend {
+	let items: [DesktopUsageDailyItemV1]
+	let usesTokens: Bool
+	let values: [Double]
+	let peakIndex: Int?
+
+	init(items: [DesktopUsageDailyItemV1]) {
+		self.items = items
+		let usesTokens = items.contains(where: \.value.costIncomplete)
+		self.usesTokens = usesTokens
+		let values = items.map { item in
+			usesTokens ? Double(item.value.tokens) : WidgetFormat.decimal(item.value.providerCost)
+		}
+		self.values = values
+		peakIndex = values.max().flatMap { $0 > 0 ? values.firstIndex(of: $0) : nil }
+	}
+
+	var unitKey: String { usesTokens ? "Tokens" : "Cost (USD)" }
+}
+
+struct WidgetRhythmCalendar {
+	let items: [DesktopUsageDailyItemV1]
+	let maximum: Int64
+
+	init(items: [DesktopUsageDailyItemV1]) {
+		self.items = items
+		maximum = items.map(\.value.tokens).max() ?? 0
+	}
+
+	func isPeak(_ item: DesktopUsageDailyItemV1) -> Bool {
+		maximum > 0 && item.value.tokens == maximum
+	}
+
+	func level(_ item: DesktopUsageDailyItemV1) -> Int {
+		guard item.value.tokens > 0 else { return 0 }
+		return Int(ceil(Double(item.value.tokens) / Double(maximum) * 5))
+	}
+
+	var peakDates: [String] { items.filter(isPeak).map(\.date).sorted() }
+
+	func peakText(bundle: Bundle? = nil, locale: Locale = .current) -> String? {
+		let dates = peakDates
+		guard let last = dates.last else { return nil }
+		if dates.count <= 2 {
+			return dates.map { WidgetFormat.date($0, locale: locale) }.joined(separator: ", ")
+		}
+		let latest = WidgetFormat.date(last, locale: locale)
+		let count = WidgetCopy.format("%@ peak days", value: dates.count.formatted(.number.locale(locale)), bundle: bundle)
+		return "\(latest) · \(count)"
 	}
 }
 
@@ -904,14 +1039,40 @@ struct WidgetTrustProviderRow: Identifiable, Equatable, Sendable {
 }
 
 struct WidgetTrustPricing: Equatable, Sendable {
-	let coverage: String
-	let incomplete: Bool
+	let pricedEvents: Int64
+	let unpricedEvents: Int64
 	let unpricedIdentifiers: [String]
 
 	init(item: DesktopUsagePricingItemV1) {
-		coverage = item.coverage
-		incomplete = item.unpricedEvents > 0
+		pricedEvents = item.pricedEvents
+		unpricedEvents = item.unpricedEvents
 		unpricedIdentifiers = item.unpricedIdentifiers
+	}
+
+	var incomplete: Bool { unpricedEvents > 0 }
+}
+
+struct WidgetTrustCoverage {
+	let pricing: WidgetTrustPricing?
+
+	var share: WidgetShare {
+		guard let pricing, pricing.pricedEvents > 0 || pricing.unpricedEvents > 0 else {
+			return WidgetShare(percent: nil)
+		}
+		let priced = Double(pricing.pricedEvents)
+		return WidgetShare(percent: priced / (priced + Double(pricing.unpricedEvents)) * 100)
+	}
+
+	func unknownReason(bundle: Bundle? = nil) -> String? {
+		guard let pricing else { return WidgetCopy.text("Pricing unavailable", bundle: bundle) }
+		return pricing.pricedEvents == 0 && pricing.unpricedEvents == 0
+			? WidgetCopy.text("Nothing to price", bundle: bundle) : nil
+	}
+
+	func unpricedText(bundle: Bundle? = nil) -> String? {
+		guard let pricing, pricing.unpricedEvents > 0 else { return nil }
+		let key = pricing.unpricedEvents == 1 ? "%@ unpriced event" : "%@ unpriced events"
+		return WidgetCopy.format(key, value: pricing.unpricedEvents.formatted(), bundle: bundle)
 	}
 }
 
@@ -929,10 +1090,10 @@ extension WidgetSurfaceModel {
 	}
 
 	var trustProviders: [WidgetTrustProviderRow] {
-		guard entry.client != .antigravity else { return [] }
-		let items = scope?.quality.items.filter {
+		guard entry.client != .antigravity, let scope, scope.quality.available else { return [] }
+		let items = scope.quality.items.filter {
 			$0.period == WidgetPeriod.today.rawValue && $0.provider != nil
-		} ?? []
+		}
 		return items.compactMap { item in
 			guard let provider = item.provider else { return nil }
 			let tiers = item.tiers.map { WidgetTrustTier(tier: $0) }
@@ -945,9 +1106,14 @@ extension WidgetSurfaceModel {
 
 	var trustPricing: WidgetTrustPricing? {
 		guard let scope, scope.pricing.available else { return nil }
-		return scope.pricing.items
-			.first { $0.period == WidgetPeriod.today.rawValue }
-			.map(WidgetTrustPricing.init(item:))
+		let today = scope.pricing.items.filter { $0.period == WidgetPeriod.today.rawValue }
+		guard today.count == 1, let item = today.first, item.pricedEvents >= 0, item.unpricedEvents >= 0 else { return nil }
+		return WidgetTrustPricing(item: item)
+	}
+
+	func trustCoverage(family: WidgetFamily) -> WidgetTrustCoverage? {
+		guard family == .systemMedium || family == .systemLarge else { return nil }
+		return WidgetTrustCoverage(pricing: trustPricing)
 	}
 
 	/// True when today's attribution or pricing leaves a monetary figure unknown.

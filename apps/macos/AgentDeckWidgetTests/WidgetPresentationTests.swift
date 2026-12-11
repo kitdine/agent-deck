@@ -194,7 +194,7 @@ final class WidgetPresentationTests: XCTestCase {
 		XCTAssertEqual(WidgetFormat.share("100.00"), "100%")
 		XCTAssertEqual(WidgetFormat.share("59.24"), "59.2%")
 		XCTAssertEqual(WidgetFormat.share(nil), "—")
-		XCTAssertEqual(WidgetFormat.percentage(59, total: 100), "59.00")
+		XCTAssertEqual(WidgetShare(part: 59, total: 100).text, "59%")
 		let symbols = DateFormatter().standaloneWeekdaySymbols!
 		XCTAssertEqual(WidgetFormat.weekday("monday"), symbols[1])
 		XCTAssertEqual(WidgetFormat.weekday("sunday"), symbols[0])
@@ -714,19 +714,32 @@ final class WidgetPresentationTests: XCTestCase {
 	}
 
 	func testChartsAndDerivedFactsReadTheProjectionSeries() throws {
-		let snapshot = try widgetFixture("snapshot-complete")
-		let generated = try XCTUnwrap(WidgetTimelinePolicy.date(snapshot.generatedAt))
-		let entry = AgentDeckWidgetEntry(
-			date: generated, snapshot: snapshot, kind: .magnitude,
-			client: .all, period: .thirtyDays, isPlaceholder: false
-		)
-		let model = WidgetSurfaceModel(entry: entry, now: generated)
-		let items = try XCTUnwrap(model.scope).daily.items
-		let usesTokens = items.contains { $0.value.costIncomplete }
-		let expected = items.map { usesTokens ? Double($0.value.tokens) : WidgetFormat.decimal($0.value.providerCost) }
-
-		XCTAssertEqual(model.chartValues, expected)
-		XCTAssertEqual(model.period?.period, "30d")
+		let fixture = try widgetFixture("snapshot-complete")
+		let original = try readabilityModel(fixture, kind: .magnitude, period: .thirtyDays)
+		let dates = try XCTUnwrap(original.scope).daily.items.map(\.date)
+		XCTAssertEqual(dates.count, 90)
+		for incompleteIndex in [nil, 3, 72, 87] as [Int?] {
+			let snapshot = try snapshotEditingReadabilityScope(fixture) { scope in
+				let days = dates.enumerated().map { index, date in
+					readabilityDay(date, tokens: (index + 1) * 100, cost: String(90 - index), incomplete: index == incompleteIndex)
+				}
+				scope["daily"] = ["available": true, "items": days]
+			}
+			let model = try readabilityModel(snapshot, kind: .magnitude, period: .thirtyDays)
+			XCTAssertEqual(model.period?.period, "30d")
+			for (family, first) in [(WidgetFamily.systemSmall, 83), (.systemMedium, 70), (.systemLarge, 0)] {
+				let trend = model.magnitudeTrend(family: family)
+				let usesTokens = incompleteIndex.map { $0 >= first } ?? false
+				XCTAssertEqual(trend.items.map(\.date), Array(dates[first...]))
+				XCTAssertEqual(trend.unitKey, usesTokens ? "Tokens" : "Cost (USD)")
+				let expected: [Double] = (first ..< 90).map { index in
+					let value = usesTokens ? (index + 1) * 100 : 90 - index
+					return Double(value)
+				}
+				XCTAssertEqual(trend.values, expected)
+				XCTAssertEqual(trend.peakIndex, usesTokens ? 89 - first : 0)
+			}
+		}
 	}
 
 	func testAccessibilityDescriptorsNameMetricsAndSummarizeCharts() throws {
@@ -736,13 +749,20 @@ final class WidgetPresentationTests: XCTestCase {
 			date: generated, snapshot: snapshot, kind: .magnitude,
 			client: .all, period: .thirtyDays, isPlaceholder: false
 		)
-		let scope = try XCTUnwrap(WidgetSurfaceModel(entry: entry, now: generated).scope)
-		let trend = WidgetAccessibility.trend(items: scope.daily.items)
+		let model = WidgetSurfaceModel(entry: entry, now: generated)
+		let scope = try XCTUnwrap(model.scope)
+		let series = model.magnitudeTrend(family: .systemSmall)
+		let trend = WidgetAccessibility.trend(series)
 
 		XCTAssertEqual(trend.label, WidgetCopy.text("Usage trend"))
-		XCTAssertTrue(trend.value.contains(WidgetCopy.text("Date range")))
-		XCTAssertTrue(trend.value.contains(WidgetCopy.text("Peak")))
-		XCTAssertTrue(trend.value.contains(WidgetCopy.text("Trend")))
+		let first = try XCTUnwrap(series.items.first)
+		let last = try XCTUnwrap(series.items.last)
+		let peak = series.items[try XCTUnwrap(series.peakIndex)]
+		XCTAssertTrue(trend.value.contains("\(WidgetFormat.date(first.date)) – \(WidgetFormat.date(last.date))"))
+		XCTAssertTrue(trend.value.contains(WidgetCopy.text(series.unitKey)))
+		XCTAssertTrue(trend.value.contains("\(WidgetCopy.text("Peak")): \(WidgetFormat.date(peak.date))"))
+		let empty = WidgetAccessibility.trend(WidgetMagnitudeTrend(items: []))
+		XCTAssertEqual(empty.value, WidgetCopy.text("Data unavailable"))
 
 		let hourGrid = WidgetAccessibility.hourGrid(scope.rhythm)
 		XCTAssertEqual(hourGrid.label, WidgetCopy.text("Activity by hour"))
@@ -758,6 +778,285 @@ final class WidgetPresentationTests: XCTestCase {
 		XCTAssertEqual(WidgetAccessibility.trendDirection([1, 2]), WidgetCopy.text("Rising"))
 		XCTAssertEqual(WidgetAccessibility.trendDirection([2, 1]), WidgetCopy.text("Falling"))
 		XCTAssertEqual(WidgetAccessibility.trendDirection([2, 2]), WidgetCopy.text("Steady"))
+	}
+
+	@MainActor
+	func testMagnitudeLargePricingAgreesAcrossReadoutBadgeFooterAndAccessibility() throws {
+		let fixture = try widgetFixture("snapshot-complete")
+		let cases: [(knownCost: String, amount: String, qualifier: WidgetQualifier, en: String, zh: String)] = [
+			("0.00", "—", .noEstimate, "No estimate", "无估价"),
+			("3.25", "≈$3.25", .incompleteCost, "Cost incomplete", "成本不完整"),
+		]
+		for expected in cases {
+			let snapshot = try snapshotEditingReadabilityScope(fixture) { scope in
+				var periods = try XCTUnwrap(scope["periods"] as? [String: Any])
+				var items = try XCTUnwrap(periods["items"] as? [[String: Any]])
+				let index = try XCTUnwrap(items.firstIndex { $0["period"] as? String == "30d" })
+				var totals = try XCTUnwrap(items[index]["totals"] as? [String: Any])
+				totals["provider_cost"] = nil
+				totals["known_provider_cost"] = expected.knownCost
+				totals["pricing_complete"] = false
+				totals["unpriced_components"] = 3
+				items[index]["totals"] = totals
+				periods["items"] = items
+				scope["periods"] = periods
+			}
+			let model = try readabilityModel(snapshot, kind: .magnitude, period: .thirtyDays)
+			let period = try XCTUnwrap(model.period)
+			let price = WidgetMagnitudePrice(period.totals)
+			let qualifiers = model.qualifiers(family: .systemLarge)
+			XCTAssertEqual(price.amount, expected.amount)
+			XCTAssertEqual(qualifiers, [expected.qualifier])
+
+			for language in ["en", "zh-Hans"] {
+				let bundle = try readabilityBundle(language)
+				let isChinese = language == "zh-Hans"
+				let status = isChinese ? expected.zh : expected.en
+				let unpriced = isChinese ? "3 未定价" : "3 unpriced"
+				let volume = "\(WidgetFormat.tokens(period.totals.tokens)) \(WidgetCopy.text("Tokens", bundle: bundle))"
+				let headline = WidgetMagnitudeLargeHeadline(price: price, period: .thirtyDays, volume: volume, bundle: bundle)
+				let footer = WidgetFooterPresentation(qualifiers: qualifiers, relativeTime: nil, bundle: bundle)
+				XCTAssertEqual(headline.badgeText, "\(status) · \(unpriced)", language)
+				XCTAssertEqual(footer.qualifierText, status, language)
+				XCTAssertEqual(headline.accessibility, WidgetAccessibilityDescriptor(
+					label: isChinese ? "30 天" : "30 days", value: "\(expected.amount), \(volume), \(status)"
+				), language)
+
+				let content = headline
+					.environment(\.colorScheme, .dark)
+					.frame(width: WidgetLayoutContract.canvas(.systemLarge).width)
+					.padding(8)
+					.background(Color(red: 0.071, green: 0.082, blue: 0.110))
+				let renderer = ImageRenderer(content: content)
+				renderer.scale = 5
+				let image = try XCTUnwrap(renderer.cgImage)
+				let lines = try recognizedLines(image, languages: [isChinese ? "zh-Hans" : "en-US"])
+				let rendered = lines.joined().filter { !$0.isWhitespace }
+				let other = try XCTUnwrap(cases.first { $0.qualifier != expected.qualifier })
+				let otherStatus = isChinese ? other.zh : other.en
+				XCTAssertTrue(rendered.contains(status.filter { !$0.isWhitespace }), "\(language): \(lines)")
+				XCTAssertFalse(rendered.contains(otherStatus.filter { !$0.isWhitespace }), "\(language): \(lines)")
+				if expected.qualifier == .incompleteCost {
+					XCTAssertTrue(rendered.contains("3.25"), "\(language): \(lines)")
+				}
+			}
+		}
+	}
+
+	func testRhythmCalendarMarksExactTokenPeaksAndReadsEveryTiedDate() throws {
+		let fixture = try widgetFixture("snapshot-complete")
+		let dates = ["2026-08-10", "2026-08-11", "2026-08-12", "2026-08-13"]
+		let locale = Locale(identifier: "en_US")
+		let english = try readabilityBundle("en")
+		let chinese = try readabilityBundle("zh-Hans")
+		for (tokens, peaks, visible) in [
+			([0, 0, 0, 0], [], nil),
+			([0, 0, 0, 100], [3], "Aug 13"),
+			([100, 99, 0, 100], [0, 3], "Aug 10, Aug 13"),
+			([100, 100, 100, 99], [0, 1, 2], "Aug 12 · 3 peak days"),
+		] as [([Int], [Int], String?)] {
+			let snapshot = try snapshotEditingReadabilityScope(fixture) { scope in
+				let costs = ["7.00", "7.00", "1.00", "3.00"]
+				let days = dates.indices.map { readabilityDay(dates[$0], tokens: tokens[$0], cost: costs[$0]) }
+				scope["daily"] = ["available": true, "items": days]
+			}
+			let calendar = try readabilityModel(snapshot, kind: .rhythm).rhythmCalendar
+			XCTAssertEqual(calendar.peakDates, peaks.map { dates[$0] })
+			XCTAssertEqual(calendar.items.indices.filter { calendar.isPeak(calendar.items[$0]) }, peaks)
+			XCTAssertEqual(calendar.items.map(calendar.level), tokens.map { $0 == 0 ? 0 : 5 })
+			XCTAssertEqual(calendar.peakText(bundle: english, locale: locale), visible)
+			let englishValue = WidgetAccessibility.calendar(calendar, bundle: english, locale: locale).value
+			let chineseValue = WidgetAccessibility.calendar(calendar, bundle: chinese, locale: locale).value
+			if peaks.isEmpty {
+				XCTAssertTrue(englishValue.hasSuffix("No activity"))
+				XCTAssertTrue(chineseValue.hasSuffix("暂无活动"))
+			} else {
+				let peakDates = peaks.map { WidgetFormat.date(dates[$0], locale: locale) }.joined(separator: ", ")
+				XCTAssertTrue(englishValue.hasSuffix("Peak: \(peakDates), 100 Tokens"))
+				XCTAssertTrue(chineseValue.contains("峰值: \(peakDates), 100"))
+			}
+		}
+	}
+
+	func testTrustCoverageUsesScopedTodayCountsInMediumAndLarge() throws {
+		let fixture = try widgetFixture("snapshot-complete")
+		let english = try readabilityBundle("en")
+		let chinese = try readabilityBundle("zh-Hans")
+		let cases: [(Int?, Int, Bool, Double?, String, String, String)] = [
+			(1, 2, false, nil, "—", "Pricing unavailable", "计价不可用"),
+			(nil, 0, true, nil, "—", "Pricing unavailable", "计价不可用"),
+			(0, 0, true, nil, "—", "Nothing to price", "无需计价的调用"),
+			(0, 3, true, 0, "0%", "0%, 3 unpriced events", "0%, 3 次未计价调用"),
+			(1, 2499, true, 0.0004, "0%", "Above zero, displayed as 0%", "大于零，显示为 0%"),
+			(1, 499, true, 0.002, "0.2%", "0.2%", "0.2%"),
+			(1, 2, true, 1.0 / 3, "33.3%", "33.3%, 2 unpriced events", "33.3%, 2 次未计价调用"),
+		]
+		for (priced, unpriced, available, fraction, text, expectedEN, expectedZH) in cases {
+			for hasProviders in [true, false] {
+				let snapshot = try trustReadabilityFixture(
+					fixture, priced: priced, unpriced: unpriced, available: available, hasProviders: hasProviders
+				)
+				let model = try readabilityModel(snapshot, kind: .trust, client: .codex, period: .sevenDays)
+				XCTAssertNotNil(model.trustHeadline)
+				XCTAssertEqual(!model.trustProviders.isEmpty, hasProviders)
+				XCTAssertNil(model.trustCoverage(family: .systemSmall))
+				for family in [WidgetFamily.systemMedium, .systemLarge] {
+					let coverage = try XCTUnwrap(model.trustCoverage(family: family))
+					let share = coverage.share
+					XCTAssertEqual(share.text, text)
+					XCTAssertEqual(share.outlineDash.isEmpty, fraction != nil)
+					XCTAssertEqual(share.roundsToZero, unpriced == 2499)
+					XCTAssertEqual(share.fillWidth(in: 247), 247 * (fraction ?? 0), accuracy: 0.000001)
+					XCTAssertEqual(share.isSubpixel(width: 247, scale: 1), unpriced == 2499 || unpriced == 499)
+					let expectedSuffixEN = unpriced > 3 ? ", \(unpriced.formatted()) unpriced events" : ""
+					let expectedSuffixZH = unpriced > 3 ? ", \(unpriced.formatted()) 次未计价调用" : ""
+					XCTAssertEqual(WidgetAccessibility.pricingCoverage(coverage, bundle: english),
+						WidgetAccessibilityDescriptor(label: "Pricing coverage", value: expectedEN + expectedSuffixEN))
+					XCTAssertEqual(WidgetAccessibility.pricingCoverage(coverage, bundle: chinese),
+						WidgetAccessibilityDescriptor(label: "定价覆盖", value: expectedZH + expectedSuffixZH))
+				}
+			}
+		}
+	}
+
+	@MainActor
+	func testTrustLargeRendersZeroCoverageAndUnpricedSummaryWithoutProviders() throws {
+		let snapshot = try trustReadabilityFixture(
+			widgetFixture("snapshot-complete"), priced: 0, unpriced: 3, available: true, hasProviders: false
+		)
+		let model = try readabilityModel(snapshot, kind: .trust, client: .codex)
+		let lines = try ocrLines(entry: model.entry, family: .systemLarge)
+		XCTAssertTrue(lines.contains { $0.contains("Pricing coverage") }, "\(lines)")
+		XCTAssertTrue(lines.contains("0%"), "\(lines)")
+		XCTAssertTrue(lines.contains { $0.contains("3 unpriced events") }, "\(lines)")
+		XCTAssertTrue(lines.contains { $0.contains("usage-readability-model") }, "\(lines)")
+		XCTAssertFalse(lines.contains { $0.contains("By provider") }, "\(lines)")
+	}
+
+	func testCompositionStackProportionsExcludeGapsAndKeepTinySegments() throws {
+		let fixture = try widgetFixture("snapshot-complete")
+		let snapshot = try snapshotWithTokenParts(fixture, [
+			"claude": ["today": (10_000, 4, 20, 9976, 0)],
+		])
+		let items = try mixItems(snapshot, client: .claude, period: .today)
+		let shares = items.map(\.share)
+		XCTAssertEqual(shares.map(\.text), ["0%", "0.2%", "99.8%", "0%"])
+		XCTAssertEqual(shares.map(\.roundsToZero), [true, false, false, false])
+		let layout = WidgetTokenStackLayout(shares: shares, width: 247)
+		for (index, fraction) in [0.0004, 0.002, 0.9976, 0].enumerated() {
+			XCTAssertEqual(layout.segments[index].width, 245 * fraction, accuracy: 0.000001)
+		}
+		XCTAssertEqual(layout.segments[1].offset - layout.segments[0].width, 1, accuracy: 0.000001)
+		XCTAssertEqual(layout.segments[2].offset + layout.segments[2].width, 247, accuracy: 0.000001)
+		XCTAssertEqual(items.indices.filter { layout.isSubpixel(at: $0, scale: 1) }, [0, 1])
+		let single = WidgetTokenStackLayout(shares: [WidgetShare(nil), WidgetShare("100.00"), WidgetShare("0.00")], width: 247)
+		XCTAssertEqual(single.segments.map(\.width), [0, 247, 0])
+		XCTAssertEqual(single.segments[1].offset, 0)
+	}
+
+	func testCompositionSingleModelKeepsTinyAndMissingSharesDistinct() throws {
+		let english = try readabilityBundle("en")
+		let chinese = try readabilityBundle("zh-Hans")
+		let fixture = try widgetFixture("snapshot-complete")
+		let name = "gemini-4-neon-xhigh-with-a-long-model-suffix"
+		for reported in ["0.00", nil] as [String?] {
+			let snapshot = try snapshotEditingReadabilityScope(fixture) { scope in
+				var periods = try XCTUnwrap(scope["periods"] as? [String: Any])
+				var items = try XCTUnwrap(periods["items"] as? [[String: Any]])
+				let today = try XCTUnwrap(items.firstIndex { $0["period"] as? String == "today" })
+				var totals = try XCTUnwrap(items[today]["totals"] as? [String: Any])
+				totals["tokens"] = 1_000_000
+				items[today]["totals"] = totals
+				var row: [String: Any] = [
+					"client": "antigravity", "model": name,
+					"value": ["tokens": 5, "events": 1, "provider_cost": "0", "cost_incomplete": false],
+				]
+				row["share"] = reported
+				items[today]["models"] = [row]
+				periods["items"] = items
+				scope["periods"] = periods
+			}
+			let model = try readabilityModel(snapshot, kind: .composition)
+			let period = try XCTUnwrap(model.period)
+			XCTAssertEqual(period.models.count, 1)
+			let item = try XCTUnwrap(period.models.first)
+			let share = model.modelShare(item, period: period)
+			let display = model.modelDisplay(item)
+			let englishAX = WidgetAccessibility.topModel(period: period, top: item, display: display, share: share, bundle: english)
+			let chineseAX = WidgetAccessibility.topModel(period: period, top: item, display: display, share: share, bundle: chinese)
+			XCTAssertTrue(englishAX.label.hasSuffix("\(name) · Antigravity"))
+			XCTAssertTrue(chineseAX.label.hasSuffix("\(name) · Antigravity"))
+			if reported != nil {
+				XCTAssertEqual(share.fraction ?? -1, 0.000005, accuracy: 0.00000001)
+				XCTAssertEqual(share.text, "0%")
+				XCTAssertTrue(share.roundsToZero)
+				XCTAssertTrue(englishAX.value.hasPrefix("Above zero, displayed as 0%"))
+				XCTAssertTrue(chineseAX.value.hasPrefix("大于零，显示为 0%"))
+			} else {
+				XCTAssertNil(share.fraction)
+				XCTAssertEqual(share.text, "—")
+				XCTAssertFalse(share.roundsToZero)
+				XCTAssertTrue(englishAX.value.hasPrefix("Share unavailable"))
+				XCTAssertTrue(chineseAX.value.hasPrefix("占比不可用"))
+			}
+		}
+	}
+
+	private func readabilityModel(
+		_ snapshot: WidgetDesktopSnapshotV1, kind: AgentDeckWidgetKind, client: WidgetClient = .all,
+		period: WidgetPeriod = .today
+	) throws -> WidgetSurfaceModel {
+		let generated = try XCTUnwrap(WidgetTimelinePolicy.date(snapshot.generatedAt))
+		return WidgetSurfaceModel(entry: AgentDeckWidgetEntry(
+			date: generated, outcome: .loaded(snapshot), kind: kind, client: client, period: period
+		), now: generated)
+	}
+
+	private func readabilityBundle(_ language: String) throws -> Bundle {
+		let path = try XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: language, ofType: "lproj"))
+		return try XCTUnwrap(Bundle(path: path))
+	}
+
+	private func snapshotEditingReadabilityScope(
+		_ snapshot: WidgetDesktopSnapshotV1, client: String = "all", edit: (inout [String: Any]) throws -> Void
+	) throws -> WidgetDesktopSnapshotV1 {
+		var root = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any])
+		var usage = try XCTUnwrap(root["usage"] as? [String: Any])
+		var presentation = try XCTUnwrap(usage["presentation"] as? [String: Any])
+		var scopes = try XCTUnwrap(presentation["scopes"] as? [[String: Any]])
+		let index = try XCTUnwrap(scopes.firstIndex { $0["client"] as? String == client })
+		try edit(&scopes[index])
+		presentation["scopes"] = scopes
+		usage["presentation"] = presentation
+		root["usage"] = usage
+		return try JSONDecoder().decode(WidgetDesktopSnapshotV1.self, from: JSONSerialization.data(withJSONObject: root))
+	}
+
+	private func readabilityDay(_ date: String, tokens: Int, cost: String, incomplete: Bool = false) -> [String: Any] {
+		["date": date, "value": ["tokens": tokens, "events": tokens > 0 ? 1 : 0, "provider_cost": cost, "cost_incomplete": incomplete]]
+	}
+
+	private func trustReadabilityFixture(
+		_ fixture: WidgetDesktopSnapshotV1, priced: Int?, unpriced: Int, available: Bool, hasProviders: Bool
+	) throws -> WidgetDesktopSnapshotV1 {
+		try snapshotEditingReadabilityScope(fixture, client: "codex") { scope in
+			var prices: [[String: Any]] = [
+				["period": "7d", "priced_events": 10, "unpriced_events": 0, "coverage": "100.00", "unpriced_identifiers": []],
+			]
+			if let priced {
+				prices.append([
+					"period": "today", "priced_events": priced, "unpriced_events": unpriced,
+					"coverage": "0.00", "unpriced_identifiers": unpriced == 0 ? [] : ["codex/usage-readability-model"],
+				])
+			}
+			scope["pricing"] = ["available": available, "items": prices]
+			if !hasProviders {
+				var quality = try XCTUnwrap(scope["quality"] as? [String: Any])
+				let items = try XCTUnwrap(quality["items"] as? [[String: Any]])
+				quality["items"] = items.filter { $0["provider"] == nil }
+				scope["quality"] = quality
+			}
+		}
 	}
 
 	func testEmptyIsPerWidgetRatherThanProjectionWide() throws {
@@ -798,7 +1097,8 @@ final class WidgetPresentationTests: XCTestCase {
 
 		let pricing = try XCTUnwrap(model.trustPricing)
 		XCTAssertTrue(pricing.incomplete)
-		XCTAssertEqual(pricing.coverage, "0.00")
+		XCTAssertEqual(pricing.pricedEvents, 0)
+		XCTAssertEqual(model.trustCoverage(family: .systemMedium)?.share.text, "0%")
 		XCTAssertEqual(pricing.unpricedIdentifiers, ["claude/claude-sonnet-5", "codex/gpt-5"])
 		XCTAssertTrue(model.trustCostIncomplete, "every size must state that cost is incomplete")
 		XCTAssertFalse(model.qualifiers.contains(.empty), "1800 unattributed tokens are not an empty period")
@@ -819,7 +1119,7 @@ final class WidgetPresentationTests: XCTestCase {
 		XCTAssertFalse(headline.costIncomplete)
 		XCTAssertEqual(model.trustTiers.first { $0.quality == "unattributed" }?.amount, .cost("$0.25"))
 		XCTAssertFalse(model.trustCostIncomplete)
-		XCTAssertEqual(model.trustPricing?.coverage, "100.00")
+		XCTAssertEqual(model.trustCoverage(family: .systemLarge)?.share.text, "100%")
 
 		let unpriced = WidgetSurfaceModel(entry: AgentDeckWidgetEntry(
 			date: now, snapshot: try snapshotWithUnpricedToday(snapshot, client: "all"), kind: .trust,
@@ -1518,21 +1818,27 @@ extension WidgetPresentationTests {
 
 		let smallAll = AgentDeckWidgetEntry(date: generated, snapshot: snapshot, kind: .composition, client: .all, period: .today, isPlaceholder: false)
 		let smallAllModel = WidgetSurfaceModel(entry: smallAll, now: generated)
-		let smallTop = try XCTUnwrap(smallAllModel.period?.models.first)
+		let smallPeriod = try XCTUnwrap(smallAllModel.period)
+		let smallTop = try XCTUnwrap(smallPeriod.models.first)
 		let smallTopAX = WidgetAccessibility.topModel(
-			period: try XCTUnwrap(smallAllModel.period),
+			period: smallPeriod,
 			top: smallTop,
-			display: smallAllModel.modelDisplay(smallTop)
+			display: smallAllModel.modelDisplay(smallTop),
+			share: smallAllModel.modelShare(smallTop, period: smallPeriod)
 		)
 		XCTAssertEqual(smallTopAX.label, "\(WidgetCopy.text("Top model")): \(longModel) · Codex")
 		let smallAllLines = try ocrLines(entry: smallAll, family: .systemSmall)
-		XCTAssertTrue(smallAllLines.contains { matchesModelPrefix($0) && $0.contains("Codex") }, "small all must render client without truncating it away: \(smallAllLines)")
+		XCTAssertTrue(smallAllLines.contains { $0.contains("Top model") && $0.contains("Codex") }, "small all renders client in the top-model label: \(smallAllLines)")
+		XCTAssertTrue(smallAllLines.contains { matchesModelPrefix($0) && !$0.contains("Codex") }, "the small model name has its own line: \(smallAllLines)")
 
 		let mediumAll = AgentDeckWidgetEntry(date: generated, snapshot: snapshot, kind: .composition, client: .all, period: .today, isPlaceholder: false)
 		let mediumAllModel = WidgetSurfaceModel(entry: mediumAll, now: generated)
-		let mediumRows = try XCTUnwrap(mediumAllModel.period?.models)
+		let mediumPeriod = try XCTUnwrap(mediumAllModel.period)
+		let mediumRows = mediumPeriod.models
 		XCTAssertEqual(
-			mediumRows.map { WidgetAccessibility.modelRow(item: $0, display: mediumAllModel.modelDisplay($0)).label },
+			mediumRows.map { WidgetAccessibility.modelRow(
+				item: $0, display: mediumAllModel.modelDisplay($0), share: mediumAllModel.modelShare($0, period: mediumPeriod)
+			).label },
 			["\(longModel) · Codex", "\(longModel) · Claude"]
 		)
 		let mediumAllLines = try ocrLines(entry: mediumAll, family: .systemMedium)
@@ -1541,9 +1847,12 @@ extension WidgetPresentationTests {
 
 		let largeAll = AgentDeckWidgetEntry(date: generated, snapshot: snapshot, kind: .composition, client: .all, period: .thirtyDays, isPlaceholder: false)
 		let largeAllModel = WidgetSurfaceModel(entry: largeAll, now: generated)
-		let largeRows = try XCTUnwrap(largeAllModel.period?.models)
+		let largePeriod = try XCTUnwrap(largeAllModel.period)
+		let largeRows = largePeriod.models
 		XCTAssertEqual(
-			largeRows.map { WidgetAccessibility.modelRow(item: $0, display: largeAllModel.modelDisplay($0)).label },
+			largeRows.map { WidgetAccessibility.modelRow(
+				item: $0, display: largeAllModel.modelDisplay($0), share: largeAllModel.modelShare($0, period: largePeriod)
+			).label },
 			["gpt-6-luna · Claude", "gpt-6-luna · Codex"]
 		)
 		let largeAllLines = try ocrLines(entry: largeAll, family: .systemLarge)
@@ -1552,12 +1861,14 @@ extension WidgetPresentationTests {
 
 		let smallCodex = AgentDeckWidgetEntry(date: generated, snapshot: snapshot, kind: .composition, client: .codex, period: .today, isPlaceholder: false)
 		let smallCodexModel = WidgetSurfaceModel(entry: smallCodex, now: generated)
-		let smallCodexTop = try XCTUnwrap(smallCodexModel.period?.models.first)
+		let codexPeriod = try XCTUnwrap(smallCodexModel.period)
+		let smallCodexTop = try XCTUnwrap(codexPeriod.models.first)
 		XCTAssertEqual(
 			WidgetAccessibility.topModel(
-				period: try XCTUnwrap(smallCodexModel.period),
+				period: codexPeriod,
 				top: smallCodexTop,
-				display: smallCodexModel.modelDisplay(smallCodexTop)
+				display: smallCodexModel.modelDisplay(smallCodexTop),
+				share: smallCodexModel.modelShare(smallCodexTop, period: codexPeriod)
 			).label,
 			"\(WidgetCopy.text("Top model")): \(longModel)"
 		)
@@ -1566,9 +1877,13 @@ extension WidgetPresentationTests {
 
 		let mediumClaude = AgentDeckWidgetEntry(date: generated, snapshot: snapshot, kind: .composition, client: .claude, period: .today, isPlaceholder: false)
 		let mediumClaudeModel = WidgetSurfaceModel(entry: mediumClaude, now: generated)
-		let mediumClaudeTop = try XCTUnwrap(mediumClaudeModel.period?.models.first)
+		let claudePeriod = try XCTUnwrap(mediumClaudeModel.period)
+		let mediumClaudeTop = try XCTUnwrap(claudePeriod.models.first)
 		XCTAssertEqual(
-			WidgetAccessibility.modelRow(item: mediumClaudeTop, display: mediumClaudeModel.modelDisplay(mediumClaudeTop)).label,
+			WidgetAccessibility.modelRow(
+				item: mediumClaudeTop, display: mediumClaudeModel.modelDisplay(mediumClaudeTop),
+				share: mediumClaudeModel.modelShare(mediumClaudeTop, period: claudePeriod)
+			).label,
 			longModel
 		)
 		let mediumClaudeLines = try ocrLines(entry: mediumClaude, family: .systemMedium)
@@ -1601,9 +1916,10 @@ extension WidgetPresentationTests {
 		XCTAssertEqual(items.map(\.id), ["input", "output", "cache-read", "cache-write"], file: file, line: line)
 		XCTAssertEqual(items.map(\.value), expected, file: file, line: line)
 		let total = expected.reduce(0, +)
-		XCTAssertEqual(items.map { $0.share }, expected.map { WidgetFormat.percentage($0, total: total) }, file: file, line: line)
 		if total > 0 {
-			XCTAssertEqual(items.map { WidgetFormat.decimal($0.share) }.reduce(0, +), 100, accuracy: 0.05, file: file, line: line)
+			for (item, value) in zip(items, expected) {
+				XCTAssertEqual(item.share.fraction ?? -1, Double(value) / Double(total), accuracy: 0.000001, file: file, line: line)
+			}
 		}
 	}
 
@@ -1627,7 +1943,7 @@ extension WidgetPresentationTests {
 		])
 		let zeroItems = try mixItems(snapshot, client: .all, period: .today)
 		XCTAssertEqual(zeroItems.map(\.value), [0, 0, 0, 0])
-		XCTAssertEqual(zeroItems.map(\.share), [nil, nil, nil, nil])
+		XCTAssertEqual(zeroItems.map(\.share.percent), [nil, nil, nil, nil])
 		assertWidgetMix(try mixItems(snapshot, client: .all, period: .sevenDays), [0, 100, 9_000, 0])
 	}
 
@@ -2705,12 +3021,11 @@ extension WidgetPresentationTests {
 			XCTAssertEqual(model(original, .antigravity).surface, .data, "the published empty scope remains locally readable")
 			let header = WidgetHeaderPresentation(entry: current.entry, family: .systemLarge, bundle: english)
 			let scope = switch kind {
-			case .trust: "Today"
-			case .rhythm: "30 days"
+			case .trust: "Antigravity · Today"
+			case .rhythm: "Antigravity · 30 days"
 			default: "Antigravity · 7 days"
 			}
 			XCTAssertEqual(header.scope, scope)
-			if kind == .trust || kind == .rhythm { XCTAssertEqual(header.clientSubtitle, "Antigravity") }
 			if kind == .composition {
 				XCTAssertEqual(current.period?.models.first.map { current.modelDisplay($0).text }, "gemini-synthetic")
 				XCTAssertEqual(TokenComponent.items(for: current)?.first { $0.id == "cache-write" }?.value, 0)

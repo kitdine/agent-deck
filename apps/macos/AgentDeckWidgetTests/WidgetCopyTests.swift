@@ -1,3 +1,4 @@
+import WidgetKit
 import XCTest
 
 final class WidgetCopyTests: XCTestCase {
@@ -88,6 +89,41 @@ final class WidgetCopyTests: XCTestCase {
 			XCTAssertFalse(aging.isOld)
 		}
 	}
+
+	func testSmallUsageHeadersPreserveKindClientAndPeriodInBothLanguages() throws {
+		let cases: [(AgentDeckWidgetKind, String, String, String, String)] = [
+			(.magnitude, "Usage", "量级", "7 days", "7 天"),
+			(.composition, "Mix", "构成", "7 days", "7 天"),
+			(.trust, "Trust", "可信度", "Today", "今天"),
+			(.rhythm, "Rhythm", "节律", "30 days", "30 天"),
+		]
+		for language in ["en", "zh-Hans"] {
+			let path = try XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: language, ofType: "lproj"))
+			let bundle = try XCTUnwrap(Bundle(path: path))
+			for (kind, enTitle, zhTitle, enPeriod, zhPeriod) in cases {
+				let entry = AgentDeckWidgetEntry(
+					date: Date(timeIntervalSince1970: 42_000), outcome: .failed(.missing),
+					kind: kind, client: .antigravity, period: .sevenDays
+				)
+				let header = WidgetHeaderPresentation(entry: entry, family: .systemSmall, bundle: bundle)
+				let expectedTitle = language == "en" ? enTitle : zhTitle
+				let expectedPeriod = language == "en" ? enPeriod : zhPeriod
+				XCTAssertEqual(header.title, expectedTitle)
+				XCTAssertEqual(header.scope, "Antigravity")
+				XCTAssertEqual(header.footerPeriod, expectedPeriod)
+				XCTAssertEqual(header.accessibility, WidgetAccessibilityDescriptor(
+					label: expectedTitle, value: "Antigravity, \(expectedPeriod)"
+				))
+				let failure = WidgetFailureSurfaceSemantics(entry: entry, family: .systemSmall, failure: .missing, bundle: bundle)
+				XCTAssertEqual(failure.accessibilityNodes.first?.descriptor, header.accessibility)
+				if kind == .rhythm {
+					let regular = WidgetHeaderPresentation(entry: entry, family: .systemMedium, bundle: bundle)
+					XCTAssertEqual(regular.title, language == "en" ? "Activity" : "活动")
+				}
+			}
+		}
+	}
+
 	func testReviewedAntigravityQuotaAndUsageCopy() throws {
 		let expected = [
 			("Selected clients", "已选客户端"),
