@@ -3,6 +3,7 @@
 
 export const REAL_CLIENTS = ["codex", "claude", "antigravity"];
 export const isRealClient = (value) => REAL_CLIENTS.includes(value);
+export const DEFAULT_QUOTA_CONFIG = { primary: "codex", secondary: "claude" };
 
 /* ------------------------------------------------------------------ 读数与填充 */
 
@@ -28,8 +29,8 @@ export function barReading(value, format, trackPx = null) {
 /* ------------------------------------------------------------------ 客户端顺序 */
 
 // 超大号：始终三个真实客户端。有效主端第一，有效且未排过的副端随后，其余按固定顺序补齐。
-// ignored 列出未被采用的已保存取值（旧的 none 不算，不提示）。
-export function resolveExtraLargeClients(primary, secondary) {
+// undefined 是新卡默认，null 是已放置卡实际交付的空槽。空槽和旧 none 不触发提示。
+export function resolveExtraLargeClients(primary = DEFAULT_QUOTA_CONFIG.primary, secondary = DEFAULT_QUOTA_CONFIG.secondary) {
   const order = [];
   if (isRealClient(primary)) order.push(primary);
   if (isRealClient(secondary) && !order.includes(secondary)) order.push(secondary);
@@ -41,40 +42,52 @@ export function resolveExtraLargeClients(primary, secondary) {
   return { order, ignored };
 }
 
-// 大号：现行解读不变。副端为 none 或与主端相同时只有一端；不认识的取值留在原位置（null）。
-export function resolveLargeClients(primary, secondary) {
-  const first = isRealClient(primary) ? primary : null;
-  if (secondary === "none" || secondary == null) return [first];
+// 对旧来源不可区分的已放置大号，null 副槽保持单端。undefined 仍使用新卡默认。
+export function resolveLargeClients(primary, secondary = DEFAULT_QUOTA_CONFIG.secondary) {
+  const first = resolveSingleClient(primary);
+  if (secondary === "none" || secondary === null) return [first];
   const second = isRealClient(secondary) ? secondary : null;
   if (second !== null && second === first) return [first];
   return [first, second];
 }
 
-// 小、中号只读主端；不认识的取值留在原位置。
-export const resolveSingleClient = (primary) => (isRealClient(primary) ? primary : null);
+// 小、中号只读主端；真正空主槽沿用 Codex 回退，不认识的取值保留不可用槽。
+export function resolveSingleClient(primary = DEFAULT_QUOTA_CONFIG.primary) {
+  if (primary === null) return DEFAULT_QUOTA_CONFIG.primary;
+  return isRealClient(primary) ? primary : null;
+}
 
 // 模拟编辑器的可选项：主、副都只有三个真实客户端。
 export const editorOptions = () => [...REAL_CLIENTS];
 
 /* ------------------------------------------------------------------ 额度窗口分组与版式 */
 
-// 同一额度池（或同一额度名）的窗口成组；没有名字的通用窗口归一组。保持原有顺序。
+function antigravityPool(window) {
+  const knownSource = window.source === "antigravity_statusline" || window.source === "antigravity_quota";
+  const fixedLabel = window.label === "Gemini" || window.label === "Claude and GPT";
+  const knownDuration = window.window_minutes === 300 || window.window_minutes === 10080;
+  return knownSource && fixedLabel && knownDuration ? `${window.source}:${window.label}` : null;
+}
+
+// 共享快照没有 pool_key。只合并连续的、来源与固定标签一致的窗口，保持发布顺序。
 export function groupWindows(windows) {
   const groups = [];
   for (const window of windows) {
-    const key = window.pool_key ?? window.label ?? "";
-    let group = groups.find((item) => item.key === key);
-    if (!group) groups.push((group = { key, label: window.label ?? null, label_zh: window.label_zh ?? null, windows: [] }));
-    group.windows.push(window);
+    const pool = antigravityPool(window);
+    const group = groups.at(-1);
+    if (pool !== null && group?.key === pool) group.windows.push(window);
+    else groups.push({ key: pool ?? window.key, label: window.label ?? null, label_zh: window.label_zh ?? null, windows: [window] });
   }
   return groups;
 }
 
-// 成对分组成立的条件：至少四个窗口，每组不超过两个，且确有成对的组（各自成组时分组没有意义）。
+// 只在已知组的时长互异、组序可保留且确有配对时使用并列画法。
 export function pairable(windows) {
-  if (windows.length < 4) return false;
+  if (windows.length < 4 || windows.some((window) => antigravityPool(window) === null)) return false;
   const groups = groupWindows(windows);
-  return groups.every((group) => group.windows.length <= 2) && groups.some((group) => group.windows.length === 2);
+  return new Set(groups.map((group) => group.key)).size === groups.length
+    && groups.every(({ windows }) => windows.length <= 2 && new Set(windows.map((window) => window.window_minutes)).size === windows.length)
+    && groups.some((group) => group.windows.length === 2);
 }
 
 // 行高常量（px，原型里 1px = 1pt）。原生实现照这张表画，原型的 CSS 用同一组数。
@@ -210,37 +223,47 @@ function lower(left, right) {
 
 // sample.clients[client]：
 //   scope: false 表示快照里没有这一端的作用域
-//   periods: { available, item: { tokens, events, cost, knownCost, pricingComplete } | null }
-//   pricing: { available, item: { priced, unpriced } | null }
+//   periods: { available, item: { period, totals } | null }，金额字段沿用共享 DTO
+//   pricing: { available, item: { period, priced_events, unpriced_events } | null }
 //   series: { available, kind: "hour" | "day", items: [{ label, tokens }] } | undefined（旧快照没有按时序列）
 // 先查可用性，再显示零：只有数据族可用且所选时段有项时，零才是真实的零。
 export function comparisonRow(entry) {
   if (!entry || entry.scope === false) return { state: "unavailable", reason: "noScope" };
   if (!entry.periods?.available) return { state: "unavailable", reason: "familyUnavailable" };
-  const item = entry.periods.item;
-  if (!item) return { state: "unavailable", reason: "periodMissing" };
+  const period = entry.periods.item?.period;
+  const totals = entry.periods.item?.totals;
+  if (!totals) return { state: "unavailable", reason: "periodMissing" };
   return {
     state: "ok",
-    tokens: item.tokens,
-    events: item.events,
-    zero: item.tokens === 0 && item.events === 0,
-    amount: comparisonAmount(item),
-    coverage: comparisonCoverage(entry.pricing),
+    tokens: totals.tokens,
+    events: totals.events,
+    zero: totals.tokens === 0 && totals.events === 0,
+    amount: comparisonAmount(totals),
+    coverage: comparisonCoverage(entry.pricing, period),
     peak: comparisonPeak(entry.series),
   };
 }
 
-// 期间金额与事件计数是两个数据族；仅根据该期间的金额完整性与已知金额判读。
-export function comparisonAmount(item) {
-  if (item.pricingComplete && Number.isFinite(item.cost)) return { kind: "complete", value: item.cost };
-  if (Number.isFinite(item.knownCost)) return { kind: "partial", value: item.knownCost };
+const decimalCost = (value) => typeof value === "string" && /^-?\d+(\.\d+)?$/.test(value) ? Number(value) : NaN;
+
+// 已知累加器可以在完全没有估价时编码为零。只在金额完整时接受 provider_cost 的零。
+export function comparisonAmount(totals) {
+  if (totals.pricing_complete === true) {
+    const value = decimalCost(totals.provider_cost);
+    if (Number.isFinite(value)) return { kind: "complete", value };
+  }
+  if (totals.pricing_complete === false) {
+    const value = decimalCost(totals.known_provider_cost);
+    if (Number.isFinite(value) && value > 0) return { kind: "partial", value };
+  }
   return { kind: "none" };
 }
 
 // 覆盖的读法：分母 = 已计价 + 未计价事件数。分母为零写 —；大于零写百分比（可以是 0%）。
-export function comparisonCoverage(pricing) {
-  if (!pricing?.available || !pricing.item) return { kind: "unavailable" };
-  const { priced, unpriced } = pricing.item;
+export function comparisonCoverage(pricing, period) {
+  if (!pricing?.available || !pricing.item || (period !== undefined && pricing.item.period !== period)) return { kind: "unavailable" };
+  const { priced_events: priced, unpriced_events: unpriced } = pricing.item;
+  if (![priced, unpriced].every((count) => Number.isInteger(count) && count >= 0)) return { kind: "unavailable" };
   const total = priced + unpriced;
   if (total === 0) return { kind: "none", priced, total };
   return { kind: "percent", value: (priced / total) * 100, priced, total };

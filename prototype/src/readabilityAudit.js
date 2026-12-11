@@ -145,7 +145,8 @@ function auditCard(card, variant, id) {
     coverage: node.hasAttribute("data-coverage") || !!node.closest(".rd-c-coverage"),
   }));
   const order = card.querySelector("[data-rd-xl-order]");
-  const windows = card.querySelectorAll("[data-window-key]").length;
+  const footer = card.querySelector("footer");
+  const windowKeys = [...card.querySelectorAll("[data-window-key]")].map((node) => node.dataset.windowKey);
   const clients = [...card.querySelectorAll(".rd-q-block, .w-quota-client")].map((node) => node.dataset.client);
   const kindTitle = card.querySelector("[data-rd-kind-title]");
   const calendar = card.querySelector(".w-calendar");
@@ -157,11 +158,11 @@ function auditCard(card, variant, id) {
     minFont: sizes.length ? Math.min(...sizes) : null,
     maxFont: sizes.length ? Math.max(...sizes) : null,
     belowTarget: [...below.entries()].sort((left, right) => left[0] - right[0]).map(([size, texts]) => ({ size, texts })),
-    text: text(card), header: text(card.querySelector("header")),
+    text: text(card), header: text(card.querySelector("header")), label: card.getAttribute("aria-label"),
     caption: text(card.closest("figure").querySelector("figcaption")),
     kindTitle: kindTitle && { text: text(kindTitle), visible: visible(kindTitle) },
     candidateOnly: !card.closest(".rd-pair").querySelector('[data-rd-variant="current"]'),
-    outside, clipped, truncated, tracks, percents, windows, clients,
+    outside, clipped, truncated, tracks, percents, windows: windowKeys.length, windowKeys, clients,
     resets: [...card.querySelectorAll(".rd-q-reset")].map((node) => ({ text: text(node), visible: visible(node) })),
     markers: [...card.querySelectorAll("[data-marker]")].map((node) => ({
       key: node.dataset.marker, client: node.closest("[data-client]")?.dataset.client, text: text(node), visible: visible(node),
@@ -218,7 +219,8 @@ function auditCard(card, variant, id) {
       return round(body.getBoundingClientRect().height - used, 1);
     })(),
     belowTargetVariant: !!card.querySelector('[data-below-target="true"]'),
-    footer: card.querySelector("footer")?.textContent.trim() ?? "",
+    footer: footer?.textContent.trim() ?? "",
+    footerVisible: !!footer && visible(footer),
     failure: text(card.querySelector(".widget-load-failure")),
     statuses: [...card.querySelectorAll("[data-quota-status]")].map((node) => node.dataset.quotaStatus),
     compare: [...card.querySelectorAll(".rd-c-row")].map((row) => ({
@@ -227,6 +229,8 @@ function auditCard(card, variant, id) {
       tokens: row.querySelector("[data-tokens]")?.dataset.tokens ?? null,
       amount: row.querySelector("[data-amount]")?.dataset.amount ?? null,
       coverage: row.querySelector("[data-coverage]")?.dataset.coverage ?? null,
+      amountText: text(row.querySelector("[data-amount]")),
+      coverageText: text(row.querySelector("[data-coverage]")),
       peak: row.querySelector("[data-peak]")?.dataset.peak ?? null,
       text: text(row),
     })),
@@ -241,9 +245,12 @@ export function runReadabilityAudit() {
   }
   const editor = [...document.querySelectorAll("[data-rd-editor]")].map((select) => ({
     slot: select.dataset.rdEditor,
+    selected: select.value,
+    selectedLabel: select.selectedOptions[0]?.textContent ?? null,
     options: [...select.options].filter((option) => !option.disabled).map((option) => option.value),
     labels: [...select.options].filter((option) => !option.disabled).map((option) => option.textContent),
   }));
+  const config = document.querySelector("[data-rd-config]");
   return {
     theme: document.documentElement.getAttribute("data-theme"),
     lang: document.documentElement.getAttribute("lang"),
@@ -251,6 +258,7 @@ export function runReadabilityAudit() {
     target: TARGET,
     cards,
     editor,
+    savedConfig: config ? JSON.parse(config.dataset.rdConfig) : null,
   };
 }
 

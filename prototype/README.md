@@ -640,16 +640,20 @@ CLI 页新增 `ownership` 页签，入口为 `?surface=cli&ownership=<state>`。
 
 | 参数 | 取值 |
 | --- | --- |
-| `rdCase` | `all`（默认）、`quota-daily`、`quota-counts`、`quota-states`、`quota-identity`、`quota-tiny`、`quota-xl`、`quota-config`、`compare`、`compare-vs-large`、`usage`、`usage-partial`、`usage-edge`、`usage-unavailable` |
+| `rdCase` | `all`（默认）、`quota-daily`、`quota-counts`、`quota-states`、`quota-identity`、`quota-freshness`、`quota-tiny`、`quota-xl`、`quota-config`、`compare`、`compare-vs-large`、`usage`、`usage-partial`、`usage-edge`、`usage-unavailable` |
 | `rdMono=1` | 单色呈现的网页模拟（只去色相） |
-| `rdQuota` | 超大号额度卡用的样本：`daily`、`codexTwo`、`healthy`、`mixed`、`owner`、`assoc`、`both`、`worst`、`single`、`tiny`、`ladder`、`overflow` |
-| `rdPreset`、`rdPrimary`、`rdSecondary` | 向模拟编辑器注入已保存配置：`fresh`、`legacyNone`、`nonePrimary`、`duplicate`、`unknownPrimary`、`unknownPrimaryClaude`、`unknownSecondary`，或直接给两个参数的取值 |
-| `rdCompare` | 客户端对比的样本：`full`、`oneUnavailable`、`trueZero`、`money`、`pricingUnavailable`、`oldSnapshot`、`mixedToday`、`tinyCoverage`、`stale`、`readFailed` |
+| `rdQuota` | 超大号额度样本含 `daily`、`codexTwo`、`codexReported`、`claudeTwo`、`agyNoSource`、`readingTimes`、`readingTimeFallback`、`readingTimeUnknown`、`healthy`、`mixed`、`owner`、`assoc`、`both`、`worst`、`single`、`tiny`、`ladder` |
+| `rdPreset`、`rdPrimary`、`rdSecondary` | 模拟编辑器的起始配置含 `fresh`、`missingSecondary`、`xlMissingPrimary`、`xlMissingSecondary`、`savedPair`、`legacyNone`、`nonePrimary`、`duplicate`、`unknownPrimary`、`unknownPrimaryClaude`、`unknownSecondary`。可用后两个参数覆盖起始值 |
+| `rdCompare` | 客户端对比样本含 `full`、`oneUnavailable`、`trueZero`、`money`、`publishedAmounts`、`pricingUnavailable`、`oldSnapshot`、`mixedToday`、`tinyCoverage`、`stale`、`readFailed` |
 | `rdAudit=1` | 页面底部输出量测结果（字号、出框、条的像素与对比度） |
 
 `lang`、`theme` 沿用舞台参数。对照页就地选择含 Antigravity 的三端发布，显式
 `agy=legacy_usage` 使用两端发布。离开对照页时，导航保留普通 Widgets 参数并移除
 `rd*` 实验参数。
+
+`rdPreset=missingSecondary` 表示旧大号实返空副端。打开、关闭或重载时仍显示原主端。模拟编辑器点「保存」才将改选写入对照页地址，之后重载可复核。新卡 `fresh` 使用 Codex/Claude 默认值。
+
+在 `rdCase=quota-config` 下可用 `rdPreset=xlMissingPrimary` 或 `rdPreset=xlMissingSecondary` 分别观察 XL 的空主槽和空副槽。`fresh` 和 `savedPair` 显示新卡默认与明确保存的配置。各标本共用编辑器的打开、保存和重载方式。
 
 ```sh
 npm run specimens:widget-readability   # 构建、出图、写 checks.json 与 manifest.json

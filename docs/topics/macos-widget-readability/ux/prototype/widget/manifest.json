@@ -3,7 +3,7 @@
   "files": [
     {
       "path": "prototype/src/Readability.jsx",
-      "sha256": "6e80ee4217fac29256290f47a424811a9ca8e2179a05cbac555bd02a864369b0"
+      "sha256": "6a9c3e6a7f7c472d4f8dbac6c2c146d8394525f77d27f6896c652ec75b4febe7"
     },
     {
       "path": "prototype/src/ReadabilityTrack.jsx",
@@ -15,19 +15,19 @@
     },
     {
       "path": "prototype/src/readability.js",
-      "sha256": "80bfac43a8bd7aea6ea6a9aed28bbc5df12dcf60664e6d6f163d47d36154107f"
+      "sha256": "0b207c89f26229fe4746da4f8d52bbb11dfcc76a992445dc9848c73957dabb73"
     },
     {
       "path": "prototype/src/readability.test.js",
-      "sha256": "fb0b5262b2d4c7913dca1278c5e2f26c7489abf90069612502f8430d3bc92fb5"
+      "sha256": "ef7d7a79d4f48516a8863b152a8bddbe8a801d10939de5a75da72c0f215e0c18"
     },
     {
       "path": "prototype/src/readabilityAudit.js",
-      "sha256": "1f32486a316db8c77d8bb3dc6e823f41b369804b120cb21fc2de750c2b2d56f1"
+      "sha256": "26212f00f9471fe6ca04a61db9588e1f0a0d55194161a57fe0824c54987c9b62"
     },
     {
       "path": "prototype/src/readabilityData.js",
-      "sha256": "edf974891a749bc0909674a306a4ae8985656a1cb74e044f51122c2460c69fda"
+      "sha256": "9d137aee1e4fdde619ad1d78b8e25d7d9337e2afafa2a330918927d296e2f188"
     },
     {
       "path": "prototype/src/Widgets.jsx",
@@ -51,11 +51,11 @@
     },
     {
       "path": "prototype/tools/widget-readability.mjs",
-      "sha256": "2fadb90f8e46ebb883b4765bece6fec06106e32ca47801fa2991e7c01db29959"
+      "sha256": "aefc8001294b5f2d68be776f72652a95f7dec4aa87d9226923040c0939fef361"
     },
     {
       "path": "prototype/README.md",
-      "sha256": "8b409d941eb9828d5fad1e03cf2dda493a54cbc5ac47cbc1ea2cb2ff89594720"
+      "sha256": "f7d72aec2006d00489758c896a2b505b1c6cc7f58115efa0f2fecf51eb9fb7f2"
     },
     {
       "path": "prototype/package.json",
@@ -63,7 +63,7 @@
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/checks.json",
-      "sha256": "53e015868b7f1ac3bc21c2e0792fed723750381212fefeb1017185fa95315589"
+      "sha256": "26158e8edaf337e5a99238e4a647422062cd9f8dc81f9f4a6b77db3704d42b3c"
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/compare-full-zh-light.png",
@@ -71,11 +71,11 @@
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/compare-mixedToday-en-dark.png",
-      "sha256": "bb5d120f608933e9fb81d3a36b00d2a3927a388b3b5b988b032bc0839bb0e586"
+      "sha256": "9d16789d7c0c0bae330fbfabc1edb98a5f010728fb7cb6c87eaf9fec0d2b7637"
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/compare-money-zh-light-mono.png",
-      "sha256": "ce676de566d7774a4ab18d74b47a4b060865604a2e8fdb6790bdbe65a19a273f"
+      "sha256": "93f8bb464ab81550584a04fa9340154c9e00d930238b90a36b7fd51c321e7871"
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/compare-oldSnapshot-zh-light.png",
@@ -90,6 +90,10 @@
       "sha256": "15f747a65baa68f231decf48ce0f0e34edf5688e07c0f3410323d72a9121b5d5"
     },
     {
+      "path": "docs/topics/macos-widget-readability/ux/prototype/widget/compare-publishedAmounts-en-dark.png",
+      "sha256": "14e5a2d9552837008cbecf94b1de25c1e41864f21bc2063a4b6c40a6aa2f2d68"
+    },
+    {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/compare-readFailed-en-dark.png",
       "sha256": "5ad981baaed5d1ab959ef15d95c4f126c19c69d64a58754abb10d5c1fce6dc34"
     },
@@ -99,7 +103,7 @@
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/compare-tinyCoverage-zh-light.png",
-      "sha256": "b460c3ac2c3153d7ba2c1005e6db100bfbfe34aacd08cba4c9cf0bfe50e8af97"
+      "sha256": "0309bf6becf720cfa7e9adfa08f112d60a66d530bebaa0c94f6a67519b706bc5"
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/compare-trueZero-zh-light.png",
@@ -110,24 +114,40 @@
       "sha256": "08ca8da4044b293b4f6fca704c6a29b80fdb79de2340fa6ecdc30f56a898bc59"
     },
     {
+      "path": "docs/topics/macos-widget-readability/ux/prototype/widget/quota-config-missingSecondary-zh-light.png",
+      "sha256": "eb13e0ec4e496f2f786eb4ce91086a68a556c9b58a0c40bcca2fcc3354dddb85"
+    },
+    {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/quota-config-nonePrimary-zh-light.png",
-      "sha256": "157699fe87a7a67bac9bb489578ccf3e4e7454d5f2a328dfbd35983a76b8140f"
+      "sha256": "3b7b93808b25bf37abbd9d1e0921a190ec53723dc12438332248a4e660392cc1"
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/quota-config-unknownPrimaryClaude-zh-light.png",
-      "sha256": "0d2445d633efcc97b73eb2760722c34842d5ac73a53b49b77d41d4453f5199cc"
+      "sha256": "4b6d41b01cf31c9bcb81be4ded72e6eb6d06228073a6eb3748792f0a1708bb4b"
+    },
+    {
+      "path": "docs/topics/macos-widget-readability/ux/prototype/widget/quota-config-xlMissingPrimary-zh-light.png",
+      "sha256": "7fa3b570bc48d3e5b7a78d54c396641983d896880032c06acb71896cbc06ef49"
+    },
+    {
+      "path": "docs/topics/macos-widget-readability/ux/prototype/widget/quota-config-xlMissingSecondary-zh-light.png",
+      "sha256": "46da91f39f0183fbcfb34198a982393bedd978a1ceca793346ee146d10c511b6"
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/quota-counts-zh-light.png",
-      "sha256": "9a4403a31f8502d334dc73272f7107abc0b601e919549be22330c1b4473f7e7e"
+      "sha256": "0c31d06c966bab6b2f2c1b9769788cece294135d247b472a3b235d492c425b6e"
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/quota-daily-zh-light.png",
       "sha256": "20c7b05c3088ad3dc3fdb9b0800cb14db32fcb2d132c4935cd523e591e1d05cd"
     },
     {
+      "path": "docs/topics/macos-widget-readability/ux/prototype/widget/quota-freshness-zh-light.png",
+      "sha256": "b3f06fdec1e05be8d33681e7de110d6afbeb20a91df9e45de39e27ad5d8e0747"
+    },
+    {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/quota-identity-en-light.png",
-      "sha256": "15f45f43ab09f4721986047cc47564f8dc8e4ec2b193fbcb47b16b72b793f212"
+      "sha256": "0a9503b34a6f1a07089a58e608c776dec383f0784c4a1a9596c98287a5c53ff6"
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/quota-identity-zh-dark.png",
@@ -135,7 +155,7 @@
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/quota-states-en-light.png",
-      "sha256": "2a5b489272498328885ed1429b9526e0efc7f4cb105d1869e713b352f39fe3e9"
+      "sha256": "66261be1d64408c84d21deb16840bf693966755574be0131e744899d13db895e"
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/quota-tiny-zh-light-mono.png",
@@ -151,7 +171,7 @@
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/quota-xl-worst-en-light.png",
-      "sha256": "69198b0be6d75f30de941bac4f9ebbc92f864ae27e6b8af95ee199a6f8c12285"
+      "sha256": "a8333b137acf442955894c7aaee51db18fc09ab304b8e3b89aa3cb124c973cb2"
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/usage-edge-en-dark.png",

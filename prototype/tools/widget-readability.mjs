@@ -33,10 +33,13 @@ const REAL = ["codex", "claude", "antigravity"];
 const KEEP = new Set([
   "quota-daily-zh-light", "quota-counts-zh-light", "quota-states-en-light", "quota-tiny-zh-light-mono",
   "quota-identity-en-light", "quota-identity-zh-dark", "quota-config-nonePrimary-zh-light",
+  "quota-config-missingSecondary-zh-light",
+  "quota-freshness-zh-light", "quota-config-xlMissingPrimary-zh-light", "quota-config-xlMissingSecondary-zh-light",
   "quota-xl-daily-zh-light", "quota-xl-worst-en-light", "quota-xl-mixed-zh-dark", "quota-config-unknownPrimaryClaude-zh-light",
   "compare-full-zh-light", "compare-money-zh-light-mono", "compare-trueZero-zh-light", "compare-pricingUnavailable-en-dark",
   "compare-oldSnapshot-zh-light", "compare-oneUnavailable-en-dark", "compare-vs-large-zh-light",
   "compare-mixedToday-en-dark", "compare-tinyCoverage-zh-light", "compare-stale-zh-light", "compare-readFailed-en-dark",
+  "compare-publishedAmounts-en-dark",
   "usage-zh-light", "usage-en-dark", "usage-partial-en-light", "usage-edge-en-dark", "usage-unavailable-zh-dark",
 ]);
 const everyShot = !!option("--out");
@@ -57,6 +60,7 @@ const CASE_SHOTS = {
   "quota-counts": [["zh", "light"], ["en", "dark"]],
   "quota-states": [["en", "light"], ["zh", "dark"]],
   "quota-identity": [["en", "light"], ["zh", "dark"]],
+  "quota-freshness": [["zh", "light"], ["en", "dark"]],
   "quota-tiny": [["zh", "light"], ["en", "dark"], ["zh", "light", true]],
   usage: [["zh", "light"], ["en", "dark"], ["zh", "light", true]],
   "usage-partial": [["zh", "light"], ["en", "light"]],
@@ -74,24 +78,29 @@ for (const [name, looks] of Object.entries(CASE_SHOTS)) {
 for (const [sample, lang, theme, mono] of [
   ["daily", "zh", "light", false], ["daily", "en", "dark", false], ["daily", "zh", "light", true],
   ["healthy", "en", "light", false], ["mixed", "en", "light", false], ["mixed", "zh", "dark", false], ["single", "zh", "dark", false], ["tiny", "zh", "light", false],
-  ["worst", "en", "light", false], ["worst", "zh", "light", false], ["overflow", "zh", "light", false], ["codexTwo", "en", "dark", false], ["assoc", "en", "light", false], ["assoc", "zh", "dark", false],
+  ["worst", "en", "light", false], ["worst", "zh", "light", false], ["codexTwo", "en", "dark", false], ["assoc", "en", "light", false], ["assoc", "zh", "dark", false],
+  ["codexReported", "en", "dark", false], ["agyNoSource", "zh", "light", false],
 ]) {
   const q = look(lang, theme, mono);
   add(`xl-${sample}-${tag(q)}`, { ...q, rdCase: "quota-xl", rdQuota: sample }, [{ name: `quota-xl-${sample}-${tag(q)}`, selector: '[data-rd-case="quota-xl"] .rd-grid' }], { xl: sample });
 }
 const PRESET_ORDER = {
-  fresh: { order: ["codex", "claude", "antigravity"], ignored: [], large: ["codex", "claude"] },
-  legacyNone: { order: ["claude", "codex", "antigravity"], ignored: [], large: ["claude"] },
-  nonePrimary: { order: ["antigravity", "codex", "claude"], ignored: [], large: ["unrecognized", "antigravity"] },
-  duplicate: { order: ["claude", "codex", "antigravity"], ignored: [], large: ["claude"] },
-  unknownPrimary: { order: ["codex", "claude", "antigravity"], ignored: ["primary"], large: ["unrecognized"] },
-  unknownPrimaryClaude: { order: ["claude", "codex", "antigravity"], ignored: ["primary"], large: ["unrecognized", "claude"] },
-  unknownSecondary: { order: ["codex", "claude", "antigravity"], ignored: ["secondary"], large: ["codex", "unrecognized"] },
+  fresh: { order: REAL, ignored: [], large: ["codex", "claude"], saved: {} },
+  missingSecondary: { order: REAL, ignored: [], large: ["codex"], saved: { primary: "codex", secondary: null } },
+  xlMissingPrimary: { order: ["antigravity", "codex", "claude"], ignored: [], large: null, saved: { primary: null, secondary: "antigravity" } },
+  xlMissingSecondary: { order: ["antigravity", "codex", "claude"], ignored: [], large: null, saved: { primary: "antigravity", secondary: null } },
+  savedPair: { order: ["antigravity", "claude", "codex"], ignored: [], large: ["antigravity", "claude"], saved: { primary: "antigravity", secondary: "claude" } },
+  legacyNone: { order: ["claude", "codex", "antigravity"], ignored: [], large: ["claude"], saved: { primary: "claude", secondary: "none" } },
+  nonePrimary: { order: ["antigravity", "codex", "claude"], ignored: [], large: ["unrecognized", "antigravity"], saved: { primary: "none", secondary: "antigravity" } },
+  duplicate: { order: ["claude", "codex", "antigravity"], ignored: [], large: ["claude"], saved: { primary: "claude", secondary: "claude" } },
+  unknownPrimary: { order: REAL, ignored: ["primary"], large: ["unrecognized"], saved: { primary: "future-client", secondary: "none" } },
+  unknownPrimaryClaude: { order: ["claude", "codex", "antigravity"], ignored: ["primary"], large: ["unrecognized", "claude"], saved: { primary: "future-client", secondary: "claude" } },
+  unknownSecondary: { order: REAL, ignored: ["secondary"], large: ["codex", "unrecognized"], saved: { primary: "codex", secondary: "future-client" } },
 };
 for (const preset of Object.keys(PRESET_ORDER)) {
   for (const [lang, theme] of [["zh", "light"], ["en", "light"]]) {
     const q = look(lang, theme);
-    const keep = (lang === "zh" && ["unknownPrimaryClaude", "legacyNone", "nonePrimary"].includes(preset)) || (lang === "en" && ["fresh", "unknownSecondary"].includes(preset));
+    const keep = (lang === "zh" && ["unknownPrimaryClaude", "legacyNone", "nonePrimary", "missingSecondary", "xlMissingPrimary", "xlMissingSecondary"].includes(preset)) || (lang === "en" && ["fresh", "unknownSecondary"].includes(preset));
     add(`config-${preset}-${tag(q)}`, { ...q, rdCase: "quota-config", rdPreset: preset },
       keep ? [{ name: `quota-config-${preset}-${tag(q)}`, selector: '[data-rd-case="quota-config"]' }] : [], { preset });
   }
@@ -101,7 +110,7 @@ const COMPARE_EXCEPTIONS = {
   oldSnapshot: ["ok", "ok", "unavailable"],
   readFailed: [],
 };
-for (const sample of ["full", "oneUnavailable", "trueZero", "money", "pricingUnavailable", "oldSnapshot", "mixedToday", "tinyCoverage", "stale", "readFailed"]) {
+for (const sample of ["full", "oneUnavailable", "trueZero", "money", "publishedAmounts", "pricingUnavailable", "oldSnapshot", "mixedToday", "tinyCoverage", "stale", "readFailed"]) {
   for (const [lang, theme, mono] of [["zh", "light", false], ["en", "dark", false], ...(sample === "money" ? [["zh", "light", true]] : [])]) {
     const q = look(lang, theme, mono);
     add(`compare-${sample}-${tag(q)}`, { ...q, rdCase: "compare", rdCompare: sample },
@@ -171,6 +180,25 @@ function checkCard(run, card, twin) {
 
 const EXPECT_WINDOWS = { "quota-m-agy4": 4, "quota-l-1v3": 4, "quota-l-4v3": 7, "quota-m-claude3": 3, "quota-m-codex2": 2, "quota-m-codex1": 1, "quota-l-solo4": 4, "quota-m-tiny": 4, "quota-l-tiny": 4 };
 
+const AGY_KEYS = ["agy:cg:5h", "agy:cg:7d", "agy:gemini:5h", "agy:gemini:7d"];
+const OBSERVED_MEDIUM_KEYS = {
+  "quota-m-codex-reported": ["codex", "codex_bengalfox:5h", "codex_bengalfox:7d"],
+  "quota-m-claude2": ["five_hour", "seven_day"],
+  "quota-m-claude3": ["five_hour", "seven_day", "seven_day_model:fable"],
+  "quota-m-agy-no-source": AGY_KEYS,
+};
+
+function checkFourWindowMedium(card, fail, partial = false) {
+  if (!card || card.windowKeys.join() !== AGY_KEYS.join() || card.minFont < 11 || card.resets.length !== 4
+      || !card.resets.every((reset) => reset.visible && reset.text !== "—")
+      || !card.markers.some((marker) => marker.key === "attribution" && marker.visible)
+      || !card.markers.some((marker) => marker.key === "association" && marker.visible)
+      || !card.logins[0]?.visible || !/已过期|Stale/.test(card.footer)
+      || (partial && !/部分|Some data unavailable/.test(card.footer))) {
+    fail(`${card?.id ?? "Antigravity medium"} lost a window, reset, sign-in or status`);
+  }
+}
+
 function checkIdentityAndUsage(audit, byId, fail) {
   const zh = audit.lang === "zh-Hans";
   const ownership = zh ? "额度归属未确认" : "Quota owner unclear";
@@ -187,13 +215,6 @@ function checkIdentityAndUsage(audit, byId, fail) {
       if (!login?.visible || !login.text.includes("example.test")
         || (key !== "owner" && !/关联未确认|to quota unconfirmed/.test(login.label))) fail(`${key} ${size} missing readable or named sign-in`);
     }
-  }
-  const medium = byId("quota-m-worst");
-  if (medium?.windows !== 4 || medium.resets.length !== 4 || !medium.resets.every((reset) => reset.visible && reset.text !== "—")
-      || !medium.markers.some((marker) => marker.key === "attribution" && marker.visible)
-      || !medium.markers.some((marker) => marker.key === "association" && marker.visible)
-      || !medium.logins[0]?.visible || !/已过期|Stale/.test(medium.footer) || !/部分|Some data unavailable/.test(medium.footer)) {
-    fail(`medium lost a window, reset, sign-in or status: ${JSON.stringify({ windows: medium?.windows, resets: medium?.resets, markers: medium?.markers, login: medium?.logins, footer: medium?.footer })}`);
   }
   for (const id of ["quota-s-worst", "quota-m-worst", "quota-l-worst"]) {
     if (byId(id)?.minFont < 11) fail(`${id} shrank a supported combination below 11px`);
@@ -407,6 +428,38 @@ function checkUsageRepair(run, audit) {
   };
 }
 
+function checkReadingTimes(run, audit) {
+  const fail = (text) => problems.push(`${run.id}: ${text}`);
+  const recorded = [];
+  const select = (id, variant) => audit.cards.find((entry) => entry.id === id && entry.variant === variant);
+  const unknownText = audit.lang === "zh-Hans" ? "读取时间未知" : "Read time unknown";
+  const hasAge = (text, age) => new RegExp(`(?<!\\d)${age}`).test(text);
+  for (const [sample, expected] of [
+    ["readingTimes", { small: "5m", medium: "2h", large: "2h", xl: "2h" }],
+    ["readingTimeFallback", { small: "11m" }],
+    ["readingTimeUnknown", { small: null, medium: "2h", large: "2h", xl: "2h" }],
+  ]) {
+    for (const [size, age] of Object.entries(expected)) {
+      const id = `freshness-${sample}-${size}`;
+      const card = select(id, "candidate");
+      const shown = size === "small" ? 1 : size === "xl" ? 8 : 3;
+      if (!card || card.windows !== shown || !card.footerVisible || (size === "small" && card.windowKeys[0] !== "seven_day_model:fable")) {
+        fail(`${id} did not show the expected windows and reading-time footer`);
+        continue;
+      }
+      for (const text of [card.footer, card.label]) {
+        const ages = ["5m", "11m", "2h"].filter((item) => hasAge(text, item));
+        if (ages.join() !== (age ?? "") || text.includes(unknownText) !== (sample === "readingTimeUnknown")) fail(`${id} has the wrong time in ${text}`);
+      }
+      if (sample === "readingTimeUnknown" && ["large", "xl"].includes(size)
+        && !card.markers.some((marker) => marker.key === "time" && marker.client === "claude" && marker.visible)) fail(`${id} lost Claude's unknown reading time`);
+      if (sample === "readingTimes" && size !== "xl" && !hasAge(select(id, "current")?.footer ?? "", age)) fail(`${id} current card disagrees with the displayed-window age`);
+      recorded.push({ sample, size, windows: card.windowKeys, footer: card.footer, label: card.label });
+    }
+  }
+  return recorded;
+}
+
 function checkRun(run, audit) {
   const fail = (text) => problems.push(`${run.id}: ${text}`);
   const byId = (id, variant = "candidate") => audit.cards.find((card) => card.id === id && card.variant === variant);
@@ -418,14 +471,23 @@ function checkRun(run, audit) {
     if (card.variant !== "current") continue;
     for (const track of card.tracks) inventory.contrast.push({ run: run.id, card: card.id, kind: "current", edge: track.edgeVsBackdrop, fill: track.fillVsFace, height: track.height });
   }
-  if (run.expect === "matrix") {
+  const wholeBoard = run.expect === "matrix";
+  if (wholeBoard || run.query.rdCase === "quota-counts") {
+    for (const [id, keys] of Object.entries(OBSERVED_MEDIUM_KEYS)) {
+      const card = byId(id);
+      if (!card || card.windowKeys.join() !== keys.join() || card.minFont < 11 || card.resets.length !== keys.length
+        || card.resets.some((reset) => !reset.visible || reset.text === "—")) fail(`${id} missed a reported window or readable reset`);
+    }
+    checkFourWindowMedium(byId("quota-m-agy-no-source"), fail);
+  }
+  if (wholeBoard || run.query.rdCase === "quota-daily") checkFourWindowMedium(byId("quota-m-agy4"), fail);
+  if (wholeBoard || run.query.rdCase === "quota-states") checkFourWindowMedium(byId("quota-m-worst"), fail, true);
+  if (wholeBoard) {
     for (const [id, count] of Object.entries(EXPECT_WINDOWS)) {
       const card = byId(id);
       if (!card) fail(`missing ${id}`);
       else if (card.windows !== count) fail(`${id} shows ${card.windows} windows, expected ${count}`);
     }
-    const medium = byId("quota-m-agy4");
-    if (medium && !/已过期|Stale/.test(medium.footer)) fail("medium four-window card lost its stale mark");
     const tiny = byId("quota-l-tiny");
     if (tiny) {
       const texts = tiny.percents.map((percent) => percent.text);
@@ -433,8 +495,6 @@ function checkRun(run, audit) {
       const ticks = tiny.tracks.map((track) => track.tick);
       if (ticks.join() !== "false,true,true,false") fail(`tiny ticks are ${ticks.join()}`);
     }
-    const over = byId("quota-m-over");
-    if (over && !over.conflict) fail("twelve windows on medium did not report a conflict");
     const route = byId("quota-l-route");
     if (route && !route.statuses.includes("route_conflict")) fail("route conflict reason missing on large");
     if (!audit.cards.some((card) => card.id === "usage-trust-medium" && card.variant === "candidate")) fail("usage cards missing");
@@ -449,25 +509,35 @@ function checkRun(run, audit) {
       if (card.clients.length !== 3 || [...card.clients].sort().join() !== [...REAL].sort().join()) fail(`extra large shows ${card.clients.join()}`);
       if (card.xlOrder.join() !== "codex,claude,antigravity") fail(`order ${card.xlOrder.join()}`);
       if (run.expect.xl === "worst" && card.minFont < 11) fail("extra large shrank a supported combination below 11px");
+      if (run.expect.xl === "codexReported" && card.windowKeys.slice(0, 3).join() !== OBSERVED_MEDIUM_KEYS["quota-m-codex-reported"].join()) fail("XL lost a reported Codex window");
     }
   }
   if (run.expect?.preset) {
     const want = PRESET_ORDER[run.expect.preset];
+    if (JSON.stringify(audit.savedConfig) !== JSON.stringify(want.saved)) fail("the preset's actual saved inputs changed");
     const xl = byId("config-xl");
     const large = byId("config-l");
-    if (!xl || !large) fail("config cards missing");
+    if (!xl || (want.large === null ? !!large : !large)) fail("wrong families shown for the configuration sample");
     else {
       if (xl.xlOrder.join() !== want.order.join()) fail(`extra-large order ${xl.xlOrder.join()}, expected ${want.order.join()}`);
       if (xl.clients.join() !== want.order.join()) fail(`extra-large blocks ${xl.clients.join()}`);
       if (xl.xlIgnored.join() !== want.ignored.join()) fail(`ignored ${xl.xlIgnored.join()}, expected ${want.ignored.join()}`);
       const hinted = /未采用|was skipped/.test(xl.footer);
       if (hinted !== (want.ignored.length > 0) || /默认顺序|default order/.test(xl.footer)) fail(`fallback hint: ${xl.footer}`);
-      if (large.clients.join() !== want.large.join()) fail(`large blocks ${large.clients.join()}, expected ${want.large.join()}`);
+      if (large && large.clients.join() !== want.large.join()) fail(`large blocks ${large.clients.join()}, expected ${want.large.join()}`);
+    }
+    if (["fresh", "savedPair"].includes(run.expect.preset) && xl) {
+      regressions.push({ run: run.id, saved: audit.savedConfig, xl: xl.clients });
     }
     if (audit.editor.length !== 2) fail(`editor has ${audit.editor.length} selects`);
     for (const select of audit.editor) {
       if (select.options.join() !== REAL.join()) fail(`${select.slot} options are ${select.options.join()}`);
       if (select.labels.some((label) => /^\s*$|none|无/i.test(label))) fail(`${select.slot} lists a none or blank option`);
+      const value = want.saved[select.slot];
+      const expected = value === undefined ? (select.slot === "primary" ? "codex" : "claude") : REAL.includes(value) ? value : "__saved";
+      if (select.selected !== expected) fail(`${select.slot} selected ${select.selected}, expected ${expected}`);
+      if (value === null && !/未保存客户端|No client saved/.test(select.selectedLabel)) fail("missing slot has no distinct display");
+      if (value === "none" && !/旧值|Legacy none/.test(select.selectedLabel)) fail("literal none is not labelled as a legacy value");
     }
   }
   if (run.expect?.compare) {
@@ -485,9 +555,14 @@ function checkRun(run, audit) {
       const want = {
         oneUnavailable: () => rows.claude?.reason === "familyUnavailable",
         trueZero: () => rows.antigravity?.tokens === "0" && rows.antigravity.amount === "complete" && rows.antigravity.coverage === "none" && rows.antigravity.peak === "flat",
-        money: () => rows.codex?.amount === "complete" && /目录计价|Catalog rates/.test(rows.codex.text)
-          && rows.claude?.amount === "partial" && /匹配估价|Rate match/.test(rows.claude.text)
+        money: () => rows.codex?.amount === "complete" && /\$/.test(rows.codex.amountText)
+          && rows.claude?.amount === "partial" && /≈\$/.test(rows.claude.amountText)
           && rows.antigravity?.amount === "none" && rows.antigravity.coverage === "percent" && /(^|[^\d.])0%/.test(rows.antigravity.text),
+        publishedAmounts: () => rows.codex?.amount === "none" && rows.codex.amountText.includes("—")
+          && /无估价|no estimate/.test(rows.codex.amountText) && !/≈|\$/.test(rows.codex.amountText)
+          && rows.codex.coverageText.startsWith("100%")
+          && rows.claude?.amount === "partial" && rows.claude.amountText.includes("≈$3.25")
+          && rows.antigravity?.amount === "complete" && rows.antigravity.amountText === "$0.00",
         pricingUnavailable: () => rows.codex?.amount === "partial" && /≈\$/.test(rows.codex.text) && rows.codex.coverage === "unavailable"
           && rows.claude?.amount === "complete" && /\$[\d.]+/.test(rows.claude.text) && rows.claude.coverage === "unavailable"
           && Number(rows.claude.tokens) > 0 && rows.claude.peak === "peak",
@@ -500,6 +575,10 @@ function checkRun(run, audit) {
         full: () => card.compare.every((row) => row.peak === "peak"),
       }[key];
       if (!want()) fail(`readings do not match the sample: ${JSON.stringify(card.compare.map(({ text, ...rest }) => rest))}`);
+      if (card.compare.some((row) => /目录计价|匹配估价|Catalog rates|Rate match/.test(row.amountText))) fail("an amount claims an unsupported pricing source");
+      if (key === "publishedAmounts") {
+        regressions.push({ run: run.id, publishedAmounts: card.compare.map(({client, amountText, coverageText}) => ({client, amountText, coverageText})) });
+      }
       const scaled = card.tracks.filter((track) => track.height >= 8 && track.value != null);
       if (scaled.length && Math.max(...scaled.map((track) => track.value)) !== 100) fail("token bars do not share a scale that reaches the largest client");
     }
@@ -550,6 +629,121 @@ const ordinaryScope = (url) => [...new URL(url).searchParams]
   .sort().map(([key, value]) => `${key}=${value}`).join("&");
 const gallerySelector = '.widget-gallery article.widget, [data-widget-kind] article.widget';
 const snapshotGallery = 'JSON.stringify([...document.querySelectorAll("article.widget")].map((card)=>[card.innerText,card.getAttribute("aria-label")]))';
+
+const configState = `(() => {
+  const audit=window.__rdAudit();
+  const card=(id)=>audit.cards.find((entry)=>entry.id===id);
+  return {
+    search:location.search, saved:audit.savedConfig,
+    large:card("config-l")?.clients ?? null, xl:card("config-xl").clients, ignored:card("config-xl").xlIgnored, footer:card("config-xl").footer,
+    small:card("config-s")?.header ?? null, medium:card("config-m")?.header ?? null,
+    draft:Object.fromEntries(audit.editor.map((slot)=>[slot.slot,slot.selected])),
+  };
+})()`;
+
+const editButton = 'document.querySelector("[data-rd-edit]").click()';
+const saveButton = 'document.querySelector("[data-rd-save]").click()';
+const editorAction = (evaluate, code) => evaluate(`(()=>{${code};return new Promise((done)=>setTimeout(done,60,true))})()`);
+
+function chooseClient(evaluate, slot, choice) {
+  return editorAction(evaluate, `const select=document.querySelector('[data-rd-editor="${slot}"]');
+    select.value=${JSON.stringify(choice)};select.dispatchEvent(new Event("change",{bubbles:true}))`);
+}
+
+async function checkXLConfigEdits(run, start, evaluate, reload) {
+  const fail = (text) => problems.push(`${run.id}: ${text}`);
+  const { saved, order } = PRESET_ORDER[run.expect.preset];
+  const slot = saved.primary === null ? "primary" : "secondary";
+  const choice = slot === "primary" ? "codex" : "claude";
+  const changed = { ...saved, [slot]: choice };
+  const changedOrder = slot === "primary" ? ["codex", "antigravity", "claude"] : ["antigravity", "claude", "codex"];
+  const steps = [];
+  const check = async (step, expectedSlots, expectedOrder) => {
+    const state = await evaluate(configState);
+    if (JSON.stringify(state.saved) !== JSON.stringify(expectedSlots) || state.xl.join() !== expectedOrder.join() || state.ignored.length) {
+      fail(`${step} changed the saved slots or XL order: ${JSON.stringify(state)}`);
+    }
+    steps.push({ step, saved: state.saved, order: state.xl });
+    return state;
+  };
+  const opened = await check("opened", saved, order);
+  if (Object.keys(start.draft).length || opened.draft[slot] !== "__saved" || opened.search !== start.search
+    || !await evaluate('document.querySelector("[data-rd-save]").disabled')) fail("opening the editor materialized a default");
+  await editorAction(evaluate, editButton);
+  const closed = await check("closed without saving", saved, order);
+  if (Object.keys(closed.draft).length || closed.search !== start.search) fail("closing without changes wrote a selection");
+  await reload();
+  await check("reloaded without saving", saved, order);
+  await editorAction(evaluate, editButton);
+  await chooseClient(evaluate, slot, choice);
+  const draft = await check("selected a draft", saved, order);
+  if (draft.draft[slot] !== choice || draft.search !== start.search) fail("draft choice took effect before saving");
+  await editorAction(evaluate, saveButton);
+  const committed = await check("saved a real client", changed, changedOrder);
+  const slotParam = slot === "primary" ? "rdPrimary" : "rdSecondary";
+  if (new URLSearchParams(committed.search).get(slotParam) !== choice) fail("saving did not persist the choice");
+  await reload();
+  await check("reloaded the saved client", changed, changedOrder);
+  await editorAction(evaluate, editButton);
+  const reopened = await check("reopened the saved client", changed, changedOrder);
+  if (!Object.entries(changed).every(([field, value]) => reopened.draft[field] === value)) fail("the reopened editor disagrees with the saved values");
+  regressions.push({ run: run.id, xlMigration: steps });
+}
+
+async function checkConfigEdits(run, start, evaluate, reload) {
+  const fail = (text) => problems.push(`${run.id}: ${text}`);
+  if (run.expect.preset === "unknownPrimary") {
+    await chooseClient(evaluate, "secondary", "claude");
+    await editorAction(evaluate, saveButton);
+    const committed = await evaluate(configState);
+    if (committed.xl.join() !== "claude,codex,antigravity" || committed.ignored.join() !== "primary" || committed.saved.secondary !== "claude"
+      || !/未采用|was skipped/.test(committed.footer)) {
+      fail("saving Claude did not promote it or preserve the unknown-choice notice");
+    }
+    regressions.push({ run: run.id, editedSecondary: committed.xl, ignored: committed.ignored, notice: committed.footer });
+    return;
+  }
+
+  const observed = [];
+  const check = (stage, state, secondary, large, xl = REAL) => {
+    if (state.saved.primary !== "codex" || state.saved.secondary !== secondary || state.large.join() !== large.join()
+      || state.xl.join() !== xl.join() || state.ignored.length || state.small !== start.small || state.medium !== start.medium) {
+      fail(`${stage} changed saved slots or the rendered clients: ${JSON.stringify(state)}`);
+    }
+    observed.push({ stage, saved: state.saved, large: state.large, xl: state.xl });
+  };
+  const opened = await evaluate(configState);
+  check("opened without editing", opened, null, ["codex"]);
+  if (Object.keys(start.draft).length || opened.draft.secondary !== "__saved" || opened.search !== start.search
+    || !await evaluate('document.querySelector("[data-rd-save]").disabled')) fail("opening the editor changed the slot or enabled a write");
+  await editorAction(evaluate, editButton);
+  const closed = await evaluate(configState);
+  check("closed without saving", closed, null, ["codex"]);
+  if (closed.search !== start.search || Object.keys(closed.draft).length) fail("closing an untouched editor wrote a configuration");
+  await reload();
+  check("reloaded without editing", await evaluate(configState), null, ["codex"]);
+
+  await editorAction(evaluate, editButton);
+  await chooseClient(evaluate, "secondary", "antigravity");
+  const draft = await evaluate(configState);
+  check("selected a draft", draft, null, ["codex"]);
+  if (draft.draft.secondary !== "antigravity" || draft.search !== start.search) fail("selecting the draft applied before saving");
+  await editorAction(evaluate, saveButton);
+  const saved = await evaluate(configState);
+  check("saved a different client", saved, "antigravity", ["codex", "antigravity"], ["codex", "antigravity", "claude"]);
+  if (new URLSearchParams(saved.search).get("rdSecondary") !== "antigravity") fail("explicit save did not persist the second client");
+  await reload();
+  check("reloaded the saved different client", await evaluate(configState), "antigravity", ["codex", "antigravity"], ["codex", "antigravity", "claude"]);
+
+  await editorAction(evaluate, editButton);
+  if ((await evaluate(configState)).draft.secondary !== "antigravity") fail("the reopened editor lost the saved selection");
+  await chooseClient(evaluate, "secondary", "codex");
+  await editorAction(evaluate, saveButton);
+  check("saved a duplicate", await evaluate(configState), "codex", ["codex"]);
+  await reload();
+  check("reloaded the saved duplicate", await evaluate(configState), "codex", ["codex"]);
+  regressions.push({ run: run.id, migration: observed });
+}
 
 async function checkNavigation(run, evaluate, navigate, ready) {
   const fail = (text) => problems.push(`${run.id}: ${text}`);
@@ -602,6 +796,8 @@ async function visit(run) {
       return;
     }
     await ready('html[data-rd="ready"]');
+    const startConfig = run.expect?.preset ? await evaluate(configState) : null;
+    if (startConfig) await editorAction(evaluate, editButton);
     const pageHeight = await evaluate("Math.ceil(document.documentElement.scrollHeight)");
     if (run.shots.length && pageHeight > 2000) {
       await size(pageHeight + 40);
@@ -609,6 +805,13 @@ async function visit(run) {
     }
     const audit = await evaluate("window.__rdAudit()");
     checkRun(run, audit);
+    if (run.query.rdCase === "quota-freshness") {
+      const readings = checkReadingTimes(run, audit);
+      const tree = await call("Accessibility.getFullAXTree");
+      const articles = new Set(tree.nodes.filter((node) => !node.ignored && node.role?.value === "article").map((node) => node.name?.value));
+      if (!readings.every(({label}) => articles.has(label))) problems.push(`${run.id}: a reading time is missing from the accessible card name`);
+      regressions.push({ run: run.id, readings });
+    }
     if (run.query.rdCase === "usage-edge" || run.expect === "matrix") {
       const finding = checkUsageRepair(run, audit);
       if (run.query.rdCase === "usage-edge") {
@@ -620,18 +823,6 @@ async function visit(run) {
       }
       regressions.push(finding);
     }
-    if (run.expect?.preset === "unknownPrimary") {
-      const order = await evaluate(`new Promise((done)=>{
-        const select=document.querySelector('[data-rd-editor="secondary"]');
-        select.value="claude";
-        select.dispatchEvent(new Event("change",{bubbles:true}));
-        setTimeout(()=>done(window.__rdAudit().cards.find((card)=>card.id==="config-xl")),100);
-      })`);
-      if (order?.clients.join() !== "claude,codex,antigravity" || !/未采用|was skipped/.test(order.footer)) {
-        problems.push(`${run.id}: actively selecting Claude did not promote it or preserve the unknown-choice notice`);
-      }
-      regressions.push({ run: run.id, editedSecondary: order?.clients, notice: order?.footer });
-    }
     if (run.expect?.compare === "mixedToday") {
       const tree = await call("Accessibility.getFullAXTree");
       const names = tree.nodes.filter((node) => !node.ignored).map((node) => node.name?.value);
@@ -640,8 +831,7 @@ async function visit(run) {
       if (!expected.every((name) => names.includes(name))) problems.push(`${run.id}: XL accessible names are missing for a rounded positive or an empty denominator`);
       regressions.push({ run: run.id, accessibleNames: expected.filter((name) => names.includes(name)) });
     }
-    if (checkOnly) return;
-    for (const shot of run.shots) {
+    for (const shot of checkOnly ? [] : run.shots) {
       const clip = await evaluate(`(()=>{const n=document.querySelector(${JSON.stringify(shot.selector)});if(!n)return null;const r=n.getBoundingClientRect();return{x:Math.max(0,Math.floor(r.left+scrollX)-8),y:Math.max(0,Math.floor(r.top+scrollY)-8),width:Math.ceil(r.width)+16,height:Math.ceil(r.height)+16}})()`);
       if (!clip) throw new Error(`nothing matches ${shot.selector}`);
       let last = null;
@@ -658,6 +848,12 @@ async function visit(run) {
       }
       if (!saved) throw new Error(`screenshot ${shot.name} never settled`);
     }
+    const reload = async () => {
+      await call("Page.reload");
+      await ready('html[data-rd="ready"]');
+    };
+    if (["unknownPrimary", "missingSecondary"].includes(run.expect?.preset)) await checkConfigEdits(run, startConfig, evaluate, reload);
+    if (["xlMissingPrimary", "xlMissingSecondary"].includes(run.expect?.preset)) await checkXLConfigEdits(run, startConfig, evaluate, reload);
   } finally {
     await send("Target.closeTarget", { targetId }).catch(() => {});
   }

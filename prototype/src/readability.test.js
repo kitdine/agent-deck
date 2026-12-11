@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   barReading, bodyHeight, columnHeight, planColumn, comparisonAmount, comparisonCoverage, comparisonPeak, comparisonRow, comparisonScale, contrastRatio,
@@ -6,10 +7,11 @@ import {
   magnitudeTrend, rhythmCalendar, variantBelowTarget, variantsFor,
 } from "./readability.js";
 import { quotaPercent } from "./quotaPercent.js";
-import { compareSample, USAGE_CLIENTS, usageSpecimen, usageView } from "./readabilityData.js";
+import { compareSample, quotaSample, QUOTA_SAMPLE_KEYS, USAGE_CLIENTS, usageSpecimen, usageView } from "./readabilityData.js";
 
-const window_ = (key, pool, percent = 10) => ({ key, pool_key: pool, label: pool, used_percent: percent });
-const four = [window_("a5", "A"), window_("a7", "A"), window_("b5", "B"), window_("b7", "B")];
+const windowsOf = (sample, client) => quotaSample(sample).clients.find((item) => item.client === client).windows;
+const four = windowsOf("daily", "antigravity");
+// 通用布局压力输入，与客户端或可报窗口数无关。
 const plain = (count) => Array.from({ length: count }, (_, index) => ({ key: `w${index}`, label: index < 2 ? null : `M${index}`, used_percent: index }));
 
 test("exact zero, a positive that rounds to zero, a sub-pixel positive and unknown read differently", () => {
@@ -39,19 +41,28 @@ test("extra large always shows the three real clients", () => {
   assert.deepEqual(fallback.ignored, [{ slot: "primary", value: "future" }]);
   assert.deepEqual(resolveExtraLargeClients("claude", "none").ignored, []); // 旧的 none 不提示
   assert.deepEqual(resolveExtraLargeClients("none", "antigravity"), { order: ["antigravity", "codex", "claude"], ignored: [] });
-  assert.deepEqual(resolveExtraLargeClients(undefined, "claude"), { order: ["claude", "codex", "antigravity"], ignored: [] });
+  assert.deepEqual(resolveExtraLargeClients(null, "claude"), { order: ["claude", "codex", "antigravity"], ignored: [] });
+  assert.deepEqual(resolveExtraLargeClients(undefined, "antigravity"), { order: ["codex", "antigravity", "claude"], ignored: [] });
+  assert.deepEqual(resolveExtraLargeClients(null, "antigravity"), { order: ["antigravity", "codex", "claude"], ignored: [] });
   assert.deepEqual(resolveExtraLargeClients("codex", "future").ignored, [{ slot: "secondary", value: "future" }]);
-  for (const primary of ["codex", "claude", "antigravity", "future", undefined])
-    for (const secondary of ["codex", "claude", "antigravity", "none", "future", undefined])
+  for (const primary of ["codex", "claude", "antigravity", "future", undefined, null])
+    for (const secondary of ["codex", "claude", "antigravity", "none", "future", undefined, null])
       assert.deepEqual([...order(primary, secondary)].sort(), ["antigravity", "claude", "codex"]);
 });
 
-test("large keeps its current reading of the two parameters", () => {
+test("a missing legacy secondary is distinct from new defaults, none and unknown", () => {
+  assert.deepEqual(resolveLargeClients(), ["codex", "claude"]);
+  assert.deepEqual(resolveLargeClients("codex", null), ["codex"]);
+  assert.deepEqual(resolveLargeClients("antigravity", null), ["antigravity"]);
+  assert.deepEqual(resolveLargeClients("antigravity", undefined), ["antigravity", "claude"]);
   assert.deepEqual(resolveLargeClients("codex", "claude"), ["codex", "claude"]);
   assert.deepEqual(resolveLargeClients("codex", "none"), ["codex"]); // 旧单端大号仍是单端
   assert.deepEqual(resolveLargeClients("claude", "claude"), ["claude"]);
   assert.deepEqual(resolveLargeClients("future", "claude"), [null, "claude"]); // 不认识的取值留在原位置
   assert.deepEqual(resolveLargeClients("codex", "future"), ["codex", null]);
+  assert.deepEqual(resolveLargeClients("codex", "null"), ["codex", null]);
+  assert.deepEqual(resolveLargeClients(null, "antigravity"), ["codex", "antigravity"]);
+  assert.equal(resolveSingleClient(null), "codex");
   assert.equal(resolveSingleClient("future"), null);
   assert.equal(resolveSingleClient("antigravity"), "antigravity");
 });
@@ -61,15 +72,28 @@ test("the editor lists only the three real clients", () => {
   assert.ok(!editorOptions().includes("none") && !editorOptions().includes(""));
 });
 
-test("windows group by pool and pair only when every pool has at most two", () => {
+test("Antigravity pairs only identified windows with unique durations in observed order", () => {
   assert.deepEqual(groupWindows(four).map((group) => group.windows.length), [2, 2]);
   assert.equal(pairable(four), true);
   assert.equal(pairable(four.slice(0, 3)), false);
-  assert.equal(pairable([...four, window_("a30", "A")]), false);
-  assert.deepEqual(groupWindows(plain(3)).map((group) => group.key), ["", "M2"]);
+  assert.equal(pairable([four[0], { ...four[1], window_minutes: 300 }, ...four.slice(2)]), false);
+  const noSource = windowsOf("agyNoSource", "antigravity");
+  assert.equal(pairable(noSource), false);
+  assert.equal(planMedium(noSource, 73).variant, "dense");
+  assert.equal(pairable([four[0], four[2], four[1], four[3]]), false);
+  assert.equal(pairable(four.map((window) => ({ ...window, label: "Other", pool_key: window.label }))), false);
+  assert.deepEqual(groupWindows(plain(3)).map((group) => group.key), ["w0", "w1", "w2"]);
 });
 
-test("medium keeps every window: layout first, smaller type last, conflict reported", () => {
+test("the stage uses the observed Codex and Claude window shapes", () => {
+  assert.deepEqual(windowsOf("codexReported", "codex").map((window) => [window.label, window.window_minutes]),
+    [[null, 10080], ["codex_bengalfox", 300], ["codex_bengalfox", 10080]]);
+  assert.deepEqual(windowsOf("claudeTwo", "claude").map((window) => window.key), ["five_hour", "seven_day"]);
+  assert.deepEqual(windowsOf("healthy", "claude").map((window) => window.key), ["five_hour", "seven_day", "seven_day_model:fable"]);
+  assert.equal(QUOTA_SAMPLE_KEYS.includes("overflow"), false);
+});
+
+test("medium chooses a layout for arbitrary synthetic rows and reports a geometry conflict", () => {
   const body = 88;
   assert.equal(planMedium(plain(1), body).variant, "headline");
   assert.equal(planMedium(plain(2), body).variant, "rows");
@@ -99,32 +123,37 @@ test("large gives each block the height its content needs", () => {
   assert.ok(dense.total <= available);
   // 四窗加归属、过期的一端与三窗的一端：成对分组加紧凑行，都不低于目标，也不退回单行。
   assert.deepEqual(dense.blocks.map((block) => block.variant), ["pairs", "compact"]);
-  const over = planBlocks([{ windows: plain(12), login: true }, { windows: plain(12), login: true }], available);
+  const over = planBlocks([{ windows: plain(12), login: true }, { windows: plain(12), login: true }], available); // 纯合成，不代表供应方数量
   assert.equal(over.conflict, true);
   assert.deepEqual(variantsFor([]), ["status"]);
   assert.equal(bodyHeight("pairs", four), 71);
 });
 
 test("comparison checks availability before showing zero", () => {
-  const item = (tokens, events, extra = {}) => ({ tokens, events, cost: 0, knownCost: 0, pricingComplete: true, ...extra });
-  const pricing = (priced, unpriced) => ({ available: true, item: { priced, unpriced } });
   assert.equal(comparisonRow(undefined).state, "unavailable");
   assert.equal(comparisonRow({ scope: false }).reason, "noScope");
   assert.equal(comparisonRow({ periods: { available: false, item: null } }).reason, "familyUnavailable");
   // client_subtotals 的全零项不算真实的零：数据族可用而所选时段没有项，仍是不可用。
   assert.equal(comparisonRow({ periods: { available: true, item: null } }).reason, "periodMissing");
-  const zero = comparisonRow({ periods: { available: true, item: item(0, 0) }, pricing: pricing(0, 0), series: { available: true, kind: "day", items: [{ label: "a", tokens: 0 }] } });
+  const zero = comparisonRow({
+    periods: { available: true, item: { period: "7d", totals: { tokens: 0, events: 0, provider_cost: "0.000000000", known_provider_cost: "0.000000000", pricing_complete: true } } },
+    pricing: { available: true, item: { period: "7d", priced_events: 0, unpriced_events: 0 } },
+    series: { available: true, kind: "day", items: [{ label: "a", tokens: 0 }] },
+  });
   assert.deepEqual([zero.state, zero.zero, zero.amount.kind, zero.coverage.kind, zero.peak.kind], ["ok", true, "complete", "none", "flat"]);
 });
 
 test("amount has three readings and coverage separates no denominator from 0%", () => {
-  assert.deepEqual(comparisonAmount({ cost: 12, knownCost: 12, pricingComplete: true }), { kind: "complete", value: 12 });
-  assert.deepEqual(comparisonAmount({ cost: 0, knownCost: 9.5, pricingComplete: false }), { kind: "partial", value: 9.5 });
-  assert.deepEqual(comparisonAmount({ cost: 0, knownCost: null, pricingComplete: false }), { kind: "none" });
-  assert.equal(comparisonCoverage({ available: true, item: { priced: 0, unpriced: 0 } }).kind, "none");
-  const none = comparisonCoverage({ available: true, item: { priced: 0, unpriced: 3 } });
+  assert.deepEqual(comparisonAmount({ provider_cost: "0.000000000", known_provider_cost: "0.000000000", pricing_complete: true }), { kind: "complete", value: 0 });
+  assert.deepEqual(comparisonAmount({ provider_cost: null, known_provider_cost: "9.500000000", pricing_complete: false }), { kind: "partial", value: 9.5 });
+  assert.deepEqual(comparisonAmount({ provider_cost: null, known_provider_cost: "0.000000001", pricing_complete: false }), { kind: "partial", value: 1e-9 });
+  assert.deepEqual(comparisonAmount({ provider_cost: null, known_provider_cost: "0.000000000", pricing_complete: false }), { kind: "none" });
+  assert.deepEqual(comparisonAmount({ provider_cost: "invalid", known_provider_cost: "0.000000000", pricing_complete: true }), { kind: "none" });
+  assert.equal(comparisonCoverage({ available: true, item: { priced_events: 0, unpriced_events: 0 } }).kind, "none");
+  const none = comparisonCoverage({ available: true, item: { priced_events: 0, unpriced_events: 3 } });
   assert.deepEqual([none.kind, none.value], ["percent", 0]);
-  assert.equal(comparisonCoverage({ available: true, item: { priced: 87, unpriced: 13 } }).value, 87);
+  assert.equal(comparisonCoverage({ available: true, item: { priced_events: 87, unpriced_events: 13 } }).value, 87);
+  assert.equal(comparisonCoverage({ available: true, item: { priced_events: 87, unpriced_events: -1 } }).kind, "unavailable");
   assert.equal(comparisonCoverage(undefined).kind, "unavailable");
   for (const [client, kind] of [["codex", "partial"], ["claude", "complete"]]) {
     const row = comparisonRow(compareSample("pricingUnavailable").clients[client]);
@@ -135,12 +164,29 @@ test("amount has three readings and coverage separates no denominator from 0%", 
   }
 });
 
+test("the published Codex today fixture has no provider estimate and independently 100 percent coverage", () => {
+  const fixture = JSON.parse(readFileSync(new URL("../../desktop/fixtures/v1/snapshot-complete.json", import.meta.url)));
+  const codex = fixture.data.usage.presentation.scopes.find((scope) => scope.client === "codex");
+  const periods = { available: codex.periods.available, item: codex.periods.items.find((item) => item.period === "today") };
+  const pricing = { available: codex.pricing.available, item: codex.pricing.items.find((item) => item.period === "today") };
+  const displayed = compareSample("publishedAmounts").clients.codex;
+  for (const [key, value] of Object.entries(displayed.periods.item.totals)) assert.equal(periods.item.totals[key], value, key);
+  for (const [key, value] of Object.entries(displayed.pricing.item)) assert.equal(pricing.item[key], value, key);
+  const row = comparisonRow({ periods, pricing });
+  assert.deepEqual(row.amount, { kind: "none" });
+  assert.deepEqual(row.coverage, { kind: "percent", value: 100, priced: 1, total: 1 });
+  assert.equal(comparisonRow({ periods, pricing: { ...pricing, item: { ...pricing.item, period: "7d" } } }).coverage.kind, "unavailable");
+});
+
 test("peak needs a series; missing series keeps the totals", () => {
   assert.equal(comparisonPeak(undefined).kind, "missing");
   assert.equal(comparisonPeak({ available: false, items: [] }).kind, "missing");
   const peak = comparisonPeak({ available: true, kind: "day", items: [{ label: "a", tokens: 1 }, { label: "b", tokens: 9 }, { label: "c", tokens: 3 }] });
   assert.deepEqual([peak.kind, peak.index, peak.label], ["peak", 1, "b"]);
-  const row = comparisonRow({ periods: { available: true, item: { tokens: 5, events: 2, cost: 1, knownCost: 1, pricingComplete: true } }, pricing: { available: true, item: { priced: 2, unpriced: 0 } } });
+  const row = comparisonRow({
+    periods: { available: true, item: { period: "today", totals: { tokens: 5, events: 2, provider_cost: "1.0", pricing_complete: true } } },
+    pricing: { available: true, item: { period: "today", priced_events: 2, unpriced_events: 0 } },
+  });
   assert.deepEqual([row.state, row.tokens, row.peak.kind], ["ok", 5, "missing"]);
   assert.equal(comparisonScale([row, { state: "unavailable" }, { state: "ok", tokens: 40 }]), 40);
   assert.equal(comparisonPeak({ available: true, items: [] }).kind, "missing");
@@ -211,9 +257,8 @@ test("contrast ratio follows the WCAG formula", () => {
   assert.ok(Math.abs(contrastRatio([255, 255, 255], [118, 118, 118]) - 4.54) < 0.02);
 });
 
-test("extra-large columns stack windows and fall back before reporting a conflict", () => {
-  const plain = (count) => Array.from({ length: count }, (_, index) => ({ key: `w${index}`, label: `Model ${index}`, window_minutes: 10080 }));
-  const pooled = ["a", "a", "b", "b"].map((pool, index) => ({ key: `p${index}`, pool_key: pool, label: pool, window_minutes: index % 2 ? 10080 : 300 }));
+test("extra-large layout uses synthetic rows to exercise compact and conflict fallbacks", () => {
+  const pooled = four;
   assert.equal(pairable(plain(4)), false, "four windows with four different names are not pairs");
   assert.equal(columnHeight("stack", plain(3)), 3 * 43 + 2 * 7);
   assert.equal(columnHeight("stack", pooled), 2 * (14 + 2 * 37 + 4) + 5);

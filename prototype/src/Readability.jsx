@@ -8,7 +8,7 @@ import { vendorLabel, quotaMeta } from "./data.js";
 import { catalogs, formatCost, formatDate, formatTokens, spokenMaskedEmail } from "./i18n.js";
 import { quotaPercent } from "./quotaPercent.js";
 import {
-  METRICS, REAL_CLIENTS, barReading, comparisonRow, comparisonScale, editorOptions, groupWindows, pairable, planBlocks, planColumn, planMedium,
+  DEFAULT_QUOTA_CONFIG, METRICS, REAL_CLIENTS, barReading, comparisonRow, comparisonScale, editorOptions, groupWindows, pairable, planBlocks, planColumn, planMedium,
   resolveExtraLargeClients, resolveLargeClients, resolveSingleClient, variantBelowTarget,
 } from "./readability.js";
 import {
@@ -18,7 +18,7 @@ import { ReadPercent, ReadTrack } from "./ReadabilityTrack.jsx";
 import { StageControls, useStagePrefs } from "./Stage.jsx";
 import {
   Composition, Frame, Magnitude, QuotaWidget, Rhythm, Trust, WidgetLoadFailure, WidgetReadabilityContext,
-  agyQuotaStatus, quotaEta, quotaLogin, quotaWidgetTone, quotaWindowReset, refreshPresentation, usageHeader, widgetQuotaPlanLabel, widgetWindowLabel,
+  agyQuotaStatus, oldestDisplayedAt, quotaEta, quotaLogin, quotaWidgetTone, quotaWindowReset, refreshPresentation, usageHeader, widgetQuotaPlanLabel, widgetWindowLabel,
 } from "./Widgets.jsx";
 import { runReadabilityAudit } from "./readabilityAudit.js";
 import "./readability.css";
@@ -36,14 +36,16 @@ const COPY = {
     current: "现行", candidate: "候选", candidateOnly: "仅候选标本", sizes: { small: "小", medium: "中", large: "大", xl: "超大（近似画布）" },
     rendering: "呈现", full: "全彩", mono: "单色（模拟）", caseLabel: "对照", all: "全部",
     sharedPool: "通用额度", above: "大于零", unknown: "未知", unknownChoice: "已保存的客户端选择无法识别，未采用",
-    conflict: "放不下：设计冲突，须报告", oldest: (age) => `最旧读数 ${age}前`, unknownClient: "未知客户端", unknownDetail: "已保存的客户端选择无法识别",
+    conflict: "放不下：设计冲突，须报告", oldest: (age) => `最旧读数 ${age}前`, timeUnknown: "读取时间未知", unknownClient: "未知客户端", unknownDetail: "已保存的客户端选择无法识别",
     attribution: "额度归属未确认", attributionFull: "额度账号归属未确认",
     association: "登录关联未确认", associationFull: "登录与额度的关联未确认", login: (email) => `登录 ${email}`, partialShort: "部分缺失",
     span: (minutes) => (minutes % 1440 === 0 ? `${minutes / 1440} 天` : `${Math.round(minutes / 60)} 小时`), dueShort: "即将",
-    editorTitle: "模拟编辑器（舞台）", editorNote: "只演示可选项与排序规则；真实系统编辑器怎样呈现旧值、是否写回，待原生验收。",
-    saved: "已保存配置（注入）", primary: "客户端", secondary: "第二客户端", notListed: (value) => `已保存：${value}（不在列表中）`,
+    editorTitle: "模拟编辑器（舞台）", editorNote: "保存后可重载页面核对。系统编辑器的选中态与写回待原生验收。",
+    edit: "打开编辑器", close: "关闭", save: "保存", missingSlot: "未保存客户端", legacySlot: "旧值「无」",
+    saved: "起始配置（注入）", primary: "客户端", secondary: "第二客户端", notListed: (value) => `已保存：${value}（不在列表中）`,
     presets: {
-      fresh: "全新：Codex / Claude", legacyNone: "旧配置：Claude / 无", nonePrimary: "旧配置：无 / Antigravity", duplicate: "副端与主端相同",
+      fresh: "新卡默认 Codex / Claude", missingSecondary: "旧大号 Codex / 空副端", legacyNone: "旧配置：Claude / 无", nonePrimary: "旧配置：无 / Antigravity", duplicate: "副端与主端相同",
+      xlMissingPrimary: "超大号 空主端 / Antigravity", xlMissingSecondary: "超大号 Antigravity / 空副端", savedPair: "已保存 Antigravity / Claude",
       unknownPrimary: "主端无法识别 / 无", unknownPrimaryClaude: "主端无法识别 / Claude", unknownSecondary: "副端无法识别",
     },
     compare: {
@@ -53,9 +55,9 @@ const COPY = {
       noSeries: "无走势数据", noActivity: "无活动", unavailable: "该端用量数据不可用", stale: "已过期",
       reasons: { noScope: "快照未提供这一端", familyUnavailable: "数据未读到", periodMissing: "所选时段没有数据项" },
       hour: (hour) => `${hour}时`, updated: (minutes) => `${minutes} 分钟前更新`,
-      source: { catalog: "目录计价", matched: "匹配估价" },
       samples: {
         full: "三端齐全", oneUnavailable: "一端不可用", trueZero: "一端真实为零", money: "金额三种读法", pricingUnavailable: "仅计价不可用",
+        publishedAmounts: "发布字段中的缺价、部分金额与完整零",
         oldSnapshot: "旧快照", mixedToday: "今天 · 无分母、零和极小覆盖", tinyCoverage: "0.2% 覆盖", stale: "快照已过期", readFailed: "读取快照失败",
       },
     },
@@ -65,14 +67,16 @@ const COPY = {
     current: "Current", candidate: "Candidate", candidateOnly: "Candidate-only specimen", sizes: { small: "Small", medium: "Medium", large: "Large", xl: "Extra large (approximate canvas)" },
     rendering: "Rendering", full: "Full colour", mono: "Monochrome (simulated)", caseLabel: "Case", all: "All",
     sharedPool: "Shared limit", above: "above zero", unknown: "Unknown", unknownChoice: "An unrecognized saved client choice was skipped",
-    conflict: "Does not fit: design conflict, report it", oldest: (age) => `Oldest reading ${age} ago`, unknownClient: "Unknown client", unknownDetail: "The saved client choice was not recognized",
+    conflict: "Does not fit: design conflict, report it", oldest: (age) => `Oldest reading ${age} ago`, timeUnknown: "Read time unknown", unknownClient: "Unknown client", unknownDetail: "The saved client choice was not recognized",
     attribution: "Quota owner unclear", attributionFull: "Quota account ownership unconfirmed",
     association: "Sign-in link unverified", associationFull: "Sign-in link to quota unconfirmed", login: (email) => `Login ${email}`, partialShort: "Partial",
     span: (minutes) => (minutes % 1440 === 0 ? `${minutes / 1440}-day` : `${Math.round(minutes / 60)}-hour`), dueShort: "now",
-    editorTitle: "Mock editor (stage)", editorNote: "Shows the options and ordering rules only. How the real system editor shows an old value, or writes back, awaits native acceptance.",
-    saved: "Saved configuration (injected)", primary: "Client", secondary: "Second client", notListed: (value) => `Saved: ${value} (not in the list)`,
+    editorTitle: "Mock editor (stage)", editorNote: "Reload the page to check the saved selection. System editor selection and write-back await native acceptance.",
+    edit: "Open editor", close: "Close", save: "Save", missingSlot: "No client saved", legacySlot: "Legacy none",
+    saved: "Starting configuration (injected)", primary: "Client", secondary: "Second client", notListed: (value) => `Saved: ${value} (not in the list)`,
     presets: {
-      fresh: "Fresh: Codex / Claude", legacyNone: "Legacy: Claude / none", nonePrimary: "Legacy: none / Antigravity", duplicate: "Second equals first",
+      fresh: "New defaults: Codex / Claude", missingSecondary: "Old large: Codex / missing second client", legacyNone: "Legacy: Claude / none", nonePrimary: "Legacy: none / Antigravity", duplicate: "Second equals first",
+      xlMissingPrimary: "Extra large: missing client / Antigravity", xlMissingSecondary: "Extra large: Antigravity / missing second client", savedPair: "Saved: Antigravity / Claude",
       unknownPrimary: "Unknown first / none", unknownPrimaryClaude: "Unknown first / Claude", unknownSecondary: "Unknown second",
     },
     compare: {
@@ -82,9 +86,9 @@ const COPY = {
       noSeries: "No trend data", noActivity: "No activity", unavailable: "Usage data unavailable for this client", stale: "Stale",
       reasons: { noScope: "Not in this snapshot", familyUnavailable: "Data not read", periodMissing: "No entry for this period" },
       hour: (hour) => `${String(hour).padStart(2, "0")}:00`, updated: (minutes) => `Updated ${minutes}m ago`,
-      source: { catalog: "Catalog rates", matched: "Rate match" },
       samples: {
         full: "All three", oneUnavailable: "One unavailable", trueZero: "One true zero", money: "Three amount readings", pricingUnavailable: "Pricing only unavailable",
+        publishedAmounts: "Published amounts: missing, partial and complete zero",
         oldSnapshot: "Old snapshot", mixedToday: "Today · no denominator, zero and tiny coverage", tinyCoverage: "0.2% coverage", stale: "Stale snapshot", readFailed: "Snapshot read failed",
       },
     },
@@ -122,6 +126,15 @@ function ago(observedAt) {
   return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
 }
 
+function readingAge(shown, lang, shared = false) {
+  const oldest = oldestDisplayedAt(shown);
+  const missing = shown.some(({ entry, windows }) => windows.some((window) => (window.observed_at ?? entry.observed_at) == null));
+  const format = shared ? COPY[lang].oldest : catalogs[lang].quota.observedAt;
+  return { age: oldest == null ? "" : format(ago(oldest)), unknownAge: missing ? COPY[lang].timeUnknown : "" };
+}
+
+const readingTime = ({ age, unknownAge }) => [age, unknownAge].filter(Boolean).join(" · ");
+
 function clientView(client, payload, reading, dict, lang) {
   if (client == null) {
     // 小、中、大号：不认识的取值留在原位置并显示不可用（与现行相同），候选补一句原因。
@@ -138,14 +151,13 @@ function clientView(client, payload, reading, dict, lang) {
     // 没有读数时仍说明当前登录的是谁（与现行一致），只要载荷带着这一端的身份。
     return { client, name, windows: [], markers: [], status, login: entry && reading.includes(client) ? quotaLogin(entry, NOW) : null };
   }
-  const observed = Math.min(...entry.windows.map((window) => window.observed_at ?? entry.observed_at));
   const markers = [];
   if (entry.stale) markers.push({ key: "stale", text: dict.quota.stale });
   if (entry.failure != null) markers.push({ key: "partial", text: dict.status.partial });
   if (entry.attribution_confirmed === false) markers.push({ key: "attribution", text: COPY[lang].attribution, full: COPY[lang].attributionFull });
   return {
-    client, name, entry, windows: entry.windows, markers, status: null, observed,
-    age: dict.quota.observedAt(ago(observed)),
+    client, name, entry, windows: entry.windows, markers, status: null,
+    ...readingAge([{ entry, windows: entry.windows }], lang),
     plan: widgetQuotaPlanLabel(entry, NOW),
     login: quotaLogin(entry, NOW),
   };
@@ -256,19 +268,21 @@ function textWidth(text, weight, size = 11) {
 // 标记行放读数时间、已过期、部分不可用，放不下就折行。返回各处放什么，以及标记行的行数。
 function blockMarks(view, available = BLOCK_TEXT_WIDTH) {
   if (view.status) return { headerFlag: null, line: [], lines: 0, ageInHeader: false };
-  const attribution = view.markers.find((marker) => marker.key === "attribution") ?? null;
-  const others = view.markers.filter((marker) => marker.key !== "attribution");
+  const markers = view.unknownAge ? [...view.markers, { key: "time", text: view.unknownAge }] : view.markers;
+  const attribution = markers.find((marker) => marker.key === "attribution") ?? null;
+  const others = markers.filter((marker) => marker.key !== "attribution");
   const headerBase = textWidth(view.name, 650, 12) + (view.plan ? 6 + textWidth(view.plan, 400) : 0);
   const flagWidth = attribution ? 6 + textWidth(attribution.text, 600) : 0;
-  const ageWidth = 6 + textWidth(view.age, 400);
+  const ageWidth = view.age ? 6 + textWidth(view.age, 400) : 0;
   const inHeader = !!attribution && headerBase + flagWidth + (others.length === 0 ? ageWidth : 0) <= available;
-  const line = inHeader ? others : view.markers;
+  const line = inHeader ? others : markers;
   if (line.length === 0) return { headerFlag: inHeader ? attribution : null, line, lines: 0, ageInHeader: true };
   let lines = 1;
   let used = textWidth(view.age, 400);
   for (const marker of line) {
     const next = textWidth(marker.text, 600);
-    if (used + 8 + next > available) { lines += 1; used = next; } else used += 8 + next;
+    if (used === 0) used = next;
+    else if (used + 8 + next > available) { lines += 1; used = next; } else used += 8 + next;
   }
   return { headerFlag: inHeader ? attribution : null, line, lines, ageInHeader: false };
 }
@@ -322,7 +336,7 @@ function QuotaBlock({ view, variant, lang, height, textWidthAvailable = BLOCK_TE
       </header>
       {marks.lines > 0 && (
         <div className="rd-q-status">
-          <span>{view.age}</span>
+          {view.age && <span>{view.age}</span>}
           {marks.line.map((marker) => <em key={marker.key} data-marker={marker.key} title={marker.full ?? marker.text}>{marker.text}</em>)}
         </div>
       )}
@@ -332,15 +346,12 @@ function QuotaBlock({ view, variant, lang, height, textWidthAvailable = BLOCK_TE
   );
 }
 
-export function QuotaCandidate({ size, lang, payload, reading = REAL_CLIENTS, primary = "codex", secondary = "claude" }) {
+export function QuotaCandidate({ size, lang, payload, reading = REAL_CLIENTS, primary, secondary }) {
   const dict = catalogs[lang];
   const copy = COPY[lang];
   const title = dict.widgets.kinds.quota.title;
   const view = (client) => clientView(client, payload, reading, dict, lang);
-  const footerOf = (views) => {
-    const times = views.filter((item) => !item.status).map((item) => item.observed);
-    return times.length ? ago(Math.min(...times)) : "";
-  };
+  const footerOf = (views, shared) => readingTime(readingAge(views.filter((item) => !item.status), lang, shared));
 
   if (size === "small" || size === "medium") {
     const item = view(resolveSingleClient(primary));
@@ -356,16 +367,17 @@ export function QuotaCandidate({ size, lang, payload, reading = REAL_CLIENTS, pr
       );
     }
     const stateNotes = item.markers.filter((marker) => marker.key !== "attribution").map((marker) => marker.text);
-    const footer = [item.age, ...stateNotes].join(" · ");
     const attributionMarker = item.markers.find((marker) => marker.key === "attribution");
     if (size === "small") {
       const window = item.client === "antigravity"
         ? item.windows.reduce((best, each) => ((each.used_percent ?? -1) > (best.used_percent ?? -1) ? each : best))
         : item.windows.reduce((best, each) => (each.used_percent > best.used_percent ? each : best));
       const compact = !!(attributionMarker || login);
-      const smallFooter = [item.age, ...item.markers.filter((marker) => marker.key !== "attribution").map((marker) => marker.key === "partial" ? copy.partialShort : marker.text)].join(lang === "zh" ? "·" : " · ");
+      const age = readingTime(readingAge([{ entry: item.entry, windows: [window] }], lang));
+      const smallFooter = [age, ...item.markers.filter((marker) => marker.key !== "attribution").map((marker) => marker.key === "partial" ? copy.partialShort : marker.text)].join(lang === "zh" ? "·" : " · ");
+      const spokenFooter = [age, ...stateNotes].join(" · ");
       return (
-        <RdFrame {...frame} footer={smallFooter} label={`${title} · ${item.name} · ${spoken(window, dict, lang)}${attributionMarker ? ` · ${attributionMarker.full}` : ""} · ${footer}`}>
+        <RdFrame {...frame} footer={smallFooter} label={`${title} · ${item.name} · ${spoken(window, dict, lang)}${attributionMarker ? ` · ${attributionMarker.full}` : ""} · ${spokenFooter}`}>
           <div className={`rd-q-small${compact ? " has-note" : ""}`} data-window-key={window.key}>
             <span className="rd-q-name" title={widgetWindowLabel(window, dict)}>{widgetWindowLabel(window, dict)}</span>
             <div className="rd-q-line">
@@ -380,6 +392,7 @@ export function QuotaCandidate({ size, lang, payload, reading = REAL_CLIENTS, pr
         </RdFrame>
       );
     }
+    const footer = [readingTime(item), ...stateNotes].join(" · ");
     const plan = planMedium(item.windows, BODY.medium - (login ? 15 : 0));
     return (
       <RdFrame {...frame} scopeNote={attributionMarker} footer={footer} footerNote={plan.conflict ? copy.conflict : null}
@@ -394,12 +407,13 @@ export function QuotaCandidate({ size, lang, payload, reading = REAL_CLIENTS, pr
 
   if (size === "large") {
     const views = resolveLargeClients(primary, secondary).map(view);
+    const footer = footerOf(views, views.length > 1);
     const plan = planBlocks(views.map((item) => ({ windows: item.windows, status: statusLines(item), login: loginLayout(item, lang, BLOCK_TEXT_WIDTH).lines })), BODY.large);
     return (
       <RdFrame size={size} Icon={Gauge} title={title} kind="quota" scope={views.length === 1 ? views[0].name : ""}
-        footer={footerOf(views) && (views.length > 1 ? copy.oldest(footerOf(views)) : dict.quota.observedAt(footerOf(views)))}
+        footer={footer}
         footerNote={plan.conflict ? copy.conflict : null}
-        label={`${title} · ${views.map((item) => item.name).join(" · ")}`}>
+        label={[title, ...views.map((item) => item.name), footer].filter(Boolean).join(" · ")}>
         <div className="rd-q-blocks" data-conflict={plan.conflict ? "true" : undefined} data-solo={views.length === 1 ? "true" : undefined}>
           {views.map((item, index) => (
             <QuotaBlock key={item.client ?? `slot-${index}`} view={item} variant={plan.blocks[index].variant} lang={lang} height={plan.blocks[index].height} />
@@ -411,6 +425,7 @@ export function QuotaCandidate({ size, lang, payload, reading = REAL_CLIENTS, pr
 
   const resolved = resolveExtraLargeClients(primary, secondary);
   const views = resolved.order.map(view);
+  const footer = footerOf(views, true);
   // 每列各自规划：除去端名、标记行、登录行与内边距之后的高度留给窗口。
   const columns = views.map((item) => {
     const login = loginLayout(item, lang).lines;
@@ -421,9 +436,9 @@ export function QuotaCandidate({ size, lang, payload, reading = REAL_CLIENTS, pr
   const columnConflict = columns.some((column) => column.conflict);
   return (
     <RdFrame size="xl" Icon={Gauge} title={title} kind="quota" scope=""
-      footer={footerOf(views) && copy.oldest(footerOf(views))}
+      footer={footer}
       footerNote={[columnConflict && copy.conflict, resolved.ignored.length > 0 && copy.unknownChoice].filter(Boolean).join(" · ")}
-      label={`${title} · ${views.map((item) => item.name).join(" · ")}`}>
+      label={[title, ...views.map((item) => item.name), footer].filter(Boolean).join(" · ")}>
       <div className="rd-q-columns" data-rd-xl-order={resolved.order.join(",")} data-rd-ignored={resolved.ignored.map((item) => item.slot).join(",")} data-conflict={columnConflict ? "true" : undefined}>
         {views.map((item, index) => (
           <QuotaBlock key={item.client} view={item} lang={lang} variant={item.status ? "status" : columns[index].variant} textWidthAvailable={COLUMN_TEXT_WIDTH} />
@@ -444,7 +459,7 @@ export function CompareCard({ sampleKey, lang }) {
   const dict = catalogs[lang];
   const copy = COPY[lang].compare;
   const sample = compareSample(sampleKey);
-  const rows = REAL_CLIENTS.map((client) => ({ client, row: comparisonRow(sample.clients[client]), source: sample.clients[client].source }));
+  const rows = REAL_CLIENTS.map((client) => ({ client, row: comparisonRow(sample.clients[client]) }));
   const scale = comparisonScale(rows.map((item) => item.row));
   const period = sample.period === "today" ? dict.widgets.periodToday : dict.periods[sample.period];
   const refresh = refreshPresentation(sample.refresh, dict);
@@ -461,7 +476,7 @@ export function CompareCard({ sampleKey, lang }) {
           <span role="columnheader">{copy.coverage}</span>
           <span role="columnheader">{copy.trend}</span>
         </div>
-        {rows.map(({ client, row, source }) => (
+        {rows.map(({ client, row }) => (
           <div className="rd-c-row" role="row" key={client} data-client={client} data-state={row.state}>
             <strong className="rd-c-client" role="rowheader">{dict.clients[client]}</strong>
             {row.state !== "ok" ? (
@@ -479,7 +494,6 @@ export function CompareCard({ sampleKey, lang }) {
                   {row.amount.kind === "complete" && <b>{formatCost(row.amount.value, lang)}</b>}
                   {row.amount.kind === "partial" && <><b>≈{formatCost(row.amount.value, lang)}</b><small className="rd-warn">{copy.incomplete}</small></>}
                   {row.amount.kind === "none" && <><b>—</b><small>{copy.noEstimate}</small></>}
-                  {source && <small className="rd-c-source">{copy.source[source]}</small>}
                 </div>
                 <div className="rd-c-coverage" role="cell" data-coverage={row.coverage.kind}>
                   {row.coverage.kind === "percent" && (
@@ -542,12 +556,12 @@ function Pair({ id, caption, current, candidate, lang, note }) {
   );
 }
 
-function QuotaPair({ id, size, sampleKey, primary, secondary = "none", lang, caption, note, currentToo = true }) {
+function QuotaPair({ id, size, sampleKey, primary, secondary = "none", lang, caption, note }) {
   const sample = quotaSample(sampleKey);
   const reading = quotaReading(sample);
   return (
     <Pair id={id} lang={lang} caption={caption} note={note}
-      current={currentToo && size !== "xl" ? (
+      current={size !== "xl" ? (
         <QuotaWidget size={size} lang={lang} agy="default" payload={sample} reading={reading} widgetClient={primary} widgetSecondClient={secondary} />
       ) : null}
       candidate={<QuotaCandidate size={size} lang={lang} payload={sample} reading={reading} primary={primary} secondary={secondary} />} />
@@ -579,41 +593,52 @@ function UsagePairs({ lang, usageClient, variant, kinds = USAGE_KINDS, sizes = [
 
 const usageKinds = (...keys) => USAGE_KINDS.filter(({ key }) => keys.includes(key));
 
-function MockEditor({ lang, config, setConfig, preset, setPreset }) {
+const SLOT_PARAMS = { primary: "rdPrimary", secondary: "rdSecondary" };
+
+function MockEditor({ lang, config, saveConfig, preset, setPreset }) {
+  const [draft, setDraft] = useState(null);
   const dict = catalogs[lang];
   const copy = COPY[lang];
   const options = editorOptions();
   const select = (slot) => {
-    const value = config[slot];
+    const value = draft[slot] === undefined ? DEFAULT_QUOTA_CONFIG[slot] : draft[slot];
     const listed = options.includes(value);
+    const savedLabel = value === null ? copy.missingSlot : value === "none" ? copy.legacySlot : copy.notListed(value);
     return (
       <label>
         {copy[slot]}
-        <select data-rd-editor={slot} value={listed ? value : "__saved"} onChange={(event) => setConfig({ ...config, [slot]: event.target.value })}>
-          {!listed && <option value="__saved" disabled>{copy.notListed(String(value))}</option>}
+        <select data-rd-editor={slot} value={listed ? value : "__saved"} onChange={(event) => setDraft({ ...draft, [slot]: event.target.value })}>
+          {!listed && <option value="__saved" disabled>{savedLabel}</option>}
           {options.map((client) => <option key={client} value={client}>{dict.clients[client]}</option>)}
         </select>
       </label>
     );
   };
+  const dirty = draft !== null && Object.keys(SLOT_PARAMS).some((slot) => draft[slot] !== config[slot]);
   return (
     <div className="rd-editor" data-rd-editor-panel>
       <strong>{copy.editorTitle}</strong>
       <label>
         {copy.saved}
-        <select data-rd-preset value={preset} onChange={(event) => setPreset(event.target.value)}>
+        <select data-rd-preset value={preset} onChange={(event) => { setDraft(null); setPreset(event.target.value); }}>
           {CONFIG_PRESET_KEYS.map((key) => <option key={key} value={key}>{copy.presets[key]}</option>)}
         </select>
       </label>
-      {select("primary")}
-      {select("secondary")}
+      <button type="button" data-rd-edit aria-expanded={draft !== null} onClick={() => setDraft(draft === null ? config : null)}>
+        {draft === null ? copy.edit : copy.close}
+      </button>
+      {draft !== null && <>
+        {select("primary")}
+        {select("secondary")}
+        <button type="button" data-rd-save disabled={!dirty} onClick={() => { saveConfig(draft); setDraft(null); }}>{copy.save}</button>
+      </>}
       <p>{copy.editorNote}</p>
     </div>
   );
 }
 
 const CASES = [
-  "quota-daily", "quota-counts", "quota-states", "quota-identity", "quota-tiny", "quota-xl", "quota-config", "compare", "compare-vs-large", "usage", "usage-partial", "usage-edge", "usage-unavailable",
+  "quota-daily", "quota-counts", "quota-states", "quota-identity", "quota-freshness", "quota-tiny", "quota-xl", "quota-config", "compare", "compare-vs-large", "usage", "usage-partial", "usage-edge", "usage-unavailable",
 ];
 
 export function ReadabilityBoard() {
@@ -627,12 +652,28 @@ export function ReadabilityBoard() {
   const [only, setOnly] = useState(CASES.includes(params.get("rdCase")) ? params.get("rdCase") : "all");
   const [preset, setPresetKey] = useState(CONFIG_PRESET_KEYS.includes(params.get("rdPreset")) ? params.get("rdPreset") : "fresh");
   const [config, setConfig] = useState(() => {
-    const base = CONFIG_PRESETS[CONFIG_PRESET_KEYS.includes(params.get("rdPreset")) ? params.get("rdPreset") : "fresh"];
-    return { primary: params.get("rdPrimary") ?? base.primary, secondary: params.get("rdSecondary") ?? base.secondary };
+    const base = CONFIG_PRESETS[preset];
+    return Object.fromEntries(Object.entries(SLOT_PARAMS).map(([slot, key]) => [slot, params.get(key) ?? base[slot]]));
   });
-  const setPreset = (key) => { setPresetKey(key); setConfig(CONFIG_PRESETS[key]); };
+  const setPreset = (key) => {
+    const url = new URL(window.location.href);
+    for (const param of Object.values(SLOT_PARAMS)) url.searchParams.delete(param);
+    url.searchParams.set("rdPreset", key);
+    window.history.replaceState(null, "", url);
+    setPresetKey(key);
+    setConfig(CONFIG_PRESETS[key]);
+  };
+  const saveConfig = (next) => {
+    const url = new URL(window.location.href);
+    for (const [slot, key] of Object.entries(SLOT_PARAMS)) {
+      if (next[slot] !== config[slot]) url.searchParams.set(key, next[slot]);
+    }
+    window.history.replaceState(null, "", url);
+    setConfig(next);
+  };
   const [xlSample, setXlSample] = useState(QUOTA_SAMPLE_KEYS.includes(params.get("rdQuota")) ? params.get("rdQuota") : "daily");
   const [compareKey, setCompareKey] = useState(COMPARE_SAMPLE_KEYS.includes(params.get("rdCompare")) ? params.get("rdCompare") : "full");
+  const configSizes = preset === "xlMissingPrimary" || preset === "xlMissingSecondary" ? ["xl"] : ["small", "medium", "large", "xl"];
   const show = (id) => only === "all" || only === id;
 
   useEffect(() => {
@@ -681,15 +722,21 @@ export function ReadabilityBoard() {
 
       {show("quota-counts") && (
         <section className="rd-case" data-rd-case="quota-counts">
-          <h2>{dict.widgets.kinds.quota.name} · {lang === "zh" ? "窗口数" : "Window counts"}</h2>
+          <h2>{dict.widgets.kinds.quota.name} · {lang === "zh" ? "已知窗口组合" : "Reported window shapes"}</h2>
           <div className="rd-grid">
             <QuotaPair id="quota-s-codex" size="small" sampleKey="healthy" primary="codex" lang={lang} caption={`${sizeTag("small")} · Codex 1`} />
             <QuotaPair id="quota-m-codex1" size="medium" sampleKey="healthy" primary="codex" lang={lang} caption={`${sizeTag("medium")} · Codex 1`} />
             <QuotaPair id="quota-m-codex2" size="medium" sampleKey="codexTwo" primary="codex" lang={lang} caption={`${sizeTag("medium")} · Codex 2`} />
-            <QuotaPair id="quota-m-claude3" size="medium" sampleKey="healthy" primary="claude" lang={lang} caption={`${sizeTag("medium")} · Claude 3`} />
+            <QuotaPair id="quota-m-codex-reported" size="medium" sampleKey="codexReported" primary="codex" lang={lang}
+              caption={`${sizeTag("medium")} · ${lang === "zh" ? "Codex 主周窗与命名限额" : "Codex weekly and named limit"}`} />
+            <QuotaPair id="quota-m-claude2" size="medium" sampleKey="claudeTwo" primary="claude" lang={lang}
+              caption={`${sizeTag("medium")} · ${lang === "zh" ? "Claude 共享窗口" : "Claude shared windows"}`} />
+            <QuotaPair id="quota-m-claude3" size="medium" sampleKey="healthy" primary="claude" lang={lang}
+              caption={`${sizeTag("medium")} · ${lang === "zh" ? "Claude 有 Fable 周窗" : "Claude with Fable weekly"}`} />
+            <QuotaPair id="quota-m-agy-no-source" size="medium" sampleKey="agyNoSource" primary="antigravity" lang={lang}
+              caption={`${sizeTag("medium")} · ${lang === "zh" ? "Antigravity 缺窗口来源" : "Antigravity without window source"}`} />
             <QuotaPair id="quota-l-solo1" size="large" sampleKey="healthy" primary="codex" secondary="none" lang={lang} caption={`${sizeTag("large")} · Codex 1`} />
             <QuotaPair id="quota-l-solo4" size="large" sampleKey="healthy" primary="antigravity" secondary="none" lang={lang} caption={`${sizeTag("large")} · Antigravity 4`} />
-            <QuotaPair id="quota-m-over" size="medium" sampleKey="overflow" primary="claude" lang={lang} caption={`${sizeTag("medium")} · 12`} />
           </div>
         </section>
       )}
@@ -740,12 +787,28 @@ export function ReadabilityBoard() {
         </section>
       )}
 
+      {show("quota-freshness") && (
+        <section className="rd-case" data-rd-case="quota-freshness">
+          <h2>{lang === "zh" ? "实际显示窗口的读数时间" : "Reading times of displayed windows"}</h2>
+          <div className="rd-grid">
+            {[
+              ["readingTimes", lang === "zh" ? "Fable 5 分钟，其他窗口 2 小时" : "Fable 5 minutes, other windows 2 hours", ["small", "medium", "large", "xl"]],
+              ["readingTimeFallback", lang === "zh" ? "Fable 缺时间，沿用端级 11 分钟" : "Fable uses client reading of 11 minutes", ["small"]],
+              ["readingTimeUnknown", lang === "zh" ? "Fable 与端级均缺时间" : "No reading time for Fable or client", ["small", "medium", "large", "xl"]],
+            ].flatMap(([sampleKey, label, sizes]) => sizes.map((size) => (
+              <QuotaPair key={`${sampleKey}-${size}`} id={`freshness-${sampleKey}-${size}`} size={size} sampleKey={sampleKey} primary="claude"
+                lang={lang} caption={`${sizeTag(size)} · ${label}`} />
+            )))}
+          </div>
+        </section>
+      )}
+
       {show("quota-xl") && (
         <section className="rd-case" data-rd-case="quota-xl">
           <h2>{dict.widgets.kinds.quota.name} · {sizeTag("xl")}</h2>
           <div className="scan-stage-controls rd-stage">
             <label>{lang === "zh" ? "样本" : "Sample"} <select data-rd-quota value={xlSample} onChange={(event) => setXlSample(event.target.value)}>
-              {QUOTA_SAMPLE_KEYS.filter((key) => key !== "overflow").map((key) => <option key={key} value={key}>{key}</option>)}
+              {QUOTA_SAMPLE_KEYS.map((key) => <option key={key} value={key}>{key}</option>)}
             </select></label>
           </div>
           <div className="rd-grid">
@@ -759,12 +822,12 @@ export function ReadabilityBoard() {
       {show("quota-config") && (
         <section className="rd-case" data-rd-case="quota-config">
           <h2>{lang === "zh" ? "配置：只列真实客户端，旧取值不丢" : "Configuration: real clients only, old values kept"}</h2>
-          <MockEditor lang={lang} config={config} setConfig={setConfig} preset={preset} setPreset={setPreset} />
-          <div className="rd-grid" data-rd-config={`${config.primary}/${config.secondary}`}>
-            <QuotaPair id="config-s" size="small" sampleKey="healthy" primary={config.primary} lang={lang} caption={sizeTag("small")} currentToo={false} />
-            <QuotaPair id="config-m" size="medium" sampleKey="healthy" primary={config.primary} lang={lang} caption={sizeTag("medium")} currentToo={false} />
-            <QuotaPair id="config-l" size="large" sampleKey="healthy" primary={config.primary} secondary={config.secondary} lang={lang} caption={sizeTag("large")} currentToo={false} />
-            <QuotaPair id="config-xl" size="xl" sampleKey="healthy" primary={config.primary} secondary={config.secondary} lang={lang} caption={sizeTag("xl")} />
+          <MockEditor lang={lang} config={config} saveConfig={saveConfig} preset={preset} setPreset={setPreset} />
+          <div className="rd-grid" data-rd-config={JSON.stringify(config)}>
+            {configSizes.map((size) => (
+              <Pair key={size} id={`config-${size === "xl" ? size : size[0]}`} lang={lang} caption={sizeTag(size)}
+                candidate={<QuotaCandidate size={size} lang={lang} payload={quotaSample("healthy")} {...config} />} />
+            ))}
           </div>
         </section>
       )}

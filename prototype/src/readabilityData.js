@@ -11,7 +11,7 @@ const DAY = 86400;
 const [baseCodex, baseClaude] = quota("unifiedReal").clients;
 const baseAgy = agyQuotaEntry("default", NOW);
 
-const stamp = (windows, observedAt, source) => windows.map((window) => ({ ...window, observed_at: observedAt, source }));
+const stamp = (windows, observedAt, source) => windows.map((window) => ({ observed_at: observedAt, source, ...window }));
 
 function codex(windows, extra = {}) {
   const observedAt = extra.observed_at ?? NOW - 3 * 60;
@@ -29,17 +29,26 @@ const CODEX_TWO = [
   { key: "codex:5h", label: null, window_minutes: 300, used_percent: 41, resets_at: NOW + 2 * HOUR + 20 * 60 },
   { key: "codex", label: null, window_minutes: 10080, used_percent: 32, resets_at: NOW + 5 * DAY + 9 * HOUR },
 ];
-const CLAUDE_THREE = [
+// 脱敏实报的形状为一个主周窗，再加 codex_bengalfox 的两个窗口。
+const CODEX_REPORTED = [
+  ...CODEX_ONE,
+  { ...CODEX_TWO[0], key: "codex_bengalfox:5h", label: "codex_bengalfox" },
+  { ...CODEX_TWO[1], key: "codex_bengalfox:7d", label: "codex_bengalfox", used_percent: 43 },
+];
+const CLAUDE_TWO = [
   { key: "five_hour", label: null, window_minutes: 300, used_percent: 22, resets_at: NOW + 3 * HOUR + 10 * 60 },
   { key: "seven_day", label: null, window_minutes: 10080, used_percent: 64, resets_at: NOW + 3 * DAY + 4 * HOUR },
+];
+const CLAUDE_THREE = [
+  ...CLAUDE_TWO,
   { key: "seven_day_model:fable", label: "Fable", window_minutes: 10080, used_percent: 81, resets_at: NOW + 3 * DAY + 4 * HOUR },
 ];
-const pool = (key, label, labelZh) => ({ pool_key: key, label, label_zh: labelZh });
+// App Group 窗口提供真实标签与来源，不带 pool_key。
 const AGY_FOUR = [
-  { key: "agy:cg:5h", ...pool("claude_gpt", "Claude & GPT", "Claude 与 GPT"), window_minutes: 300, used_percent: 12.4, resets_at: NOW },
-  { key: "agy:cg:7d", ...pool("claude_gpt", "Claude & GPT", "Claude 与 GPT"), window_minutes: 10080, used_percent: 6.5, resets_at: NOW + 6 * DAY + 2 * HOUR },
-  { key: "agy:gemini:5h", ...pool("gemini", "Gemini", "Gemini"), window_minutes: 300, used_percent: 0, resets_at: NOW + 52 * 60 },
-  { key: "agy:gemini:7d", ...pool("gemini", "Gemini", "Gemini"), window_minutes: 10080, used_percent: 93.5, resets_at: NOW + 2 * DAY + 7 * HOUR },
+  { key: "agy:cg:5h", label: "Claude and GPT", label_zh: "Claude 与 GPT", window_minutes: 300, used_percent: 12.4, resets_at: NOW },
+  { key: "agy:cg:7d", label: "Claude and GPT", label_zh: "Claude 与 GPT", window_minutes: 10080, used_percent: 6.5, resets_at: NOW + 6 * DAY + 2 * HOUR },
+  { key: "agy:gemini:5h", label: "Gemini", label_zh: "Gemini", window_minutes: 300, used_percent: 0, resets_at: NOW + 52 * 60 },
+  { key: "agy:gemini:7d", label: "Gemini", label_zh: "Gemini", window_minutes: 10080, used_percent: 93.5, resets_at: NOW + 2 * DAY + 7 * HOUR },
 ];
 // 同一尺寸并列核对：精确零、按现行精度写成 0% 的 0.04%、读数非零但填充不足一个像素的 0.2%、未知。
 const TINY_FOUR = [
@@ -55,11 +64,30 @@ const LADDER = [50, 78, 93, 100].map((value) => ({
 const unconfirmedIdentity = { ...baseAgy.identity, quota_association: "unconfirmed" };
 const AGY_STALE_UNCONFIRMED = antigravity(AGY_FOUR, NOW - 4 * HOUR, { attribution_confirmed: false, stale: true, identity: unconfirmedIdentity });
 
+function claudeReadingTimes(fableObservedAt, observedAt = NOW - 11 * 60) {
+  return claude(CLAUDE_THREE.map((window) => ({
+    ...window, observed_at: window.label === "Fable" ? fableObservedAt : NOW - 2 * HOUR,
+  })), observedAt);
+}
+
 export const QUOTA_SAMPLES = {
   // 日常：Codex 一个窗口，Claude 三个，Antigravity 四个（归属未确认、已过期）。
   daily: { clients: [codex(CODEX_ONE), claude(CLAUDE_THREE), AGY_STALE_UNCONFIRMED] },
-  // Codex Plus 两个窗口。
+  // Codex 两窗排版对照。
   codexTwo: { clients: [codex(CODEX_TWO), claude(CLAUDE_THREE), antigravity(AGY_FOUR)] },
+  codexReported: { clients: [codex(CODEX_REPORTED), claude(CLAUDE_THREE), antigravity(AGY_FOUR)] },
+  claudeTwo: { clients: [codex(CODEX_ONE), claude(CLAUDE_TWO), antigravity(AGY_FOUR)] },
+  readingTimes: { clients: [codex(CODEX_ONE), claudeReadingTimes(NOW - 5 * 60), antigravity(AGY_FOUR)] },
+  readingTimeFallback: { clients: [codex(CODEX_ONE), claudeReadingTimes(null), antigravity(AGY_FOUR)] },
+  readingTimeUnknown: { clients: [codex(CODEX_ONE), claudeReadingTimes(null, null), antigravity(AGY_FOUR)] },
+  // 同样的四窗，不假设旧共享窗口一定带来源。
+  agyNoSource: {
+    clients: [
+      codex(CODEX_ONE),
+      claude(CLAUDE_THREE),
+      { ...AGY_STALE_UNCONFIRMED, windows: AGY_STALE_UNCONFIRMED.windows.map(({ source, ...window }) => window) },
+    ],
+  },
   // 三端都正常、都已确认。
   healthy: { clients: [codex(CODEX_ONE), claude(CLAUDE_THREE), antigravity(AGY_FOUR)] },
   // 三端各处于不同状态：Codex 读取失败但保留了窗口；Claude 登录变化后旧额度失效；Antigravity 此路由不适用。
@@ -112,16 +140,6 @@ export const QUOTA_SAMPLES = {
   // 零、很小的正值与未知。
   tiny: { clients: [codex(CODEX_ONE), claude(TINY_FOUR, NOW - 5 * 60), antigravity(AGY_FOUR)] },
   ladder: { clients: [codex(CODEX_ONE), claude(LADDER, NOW - 5 * 60), antigravity(AGY_FOUR)] },
-  // 支持输入之外：十二个窗口，用来演示「放不下要报告冲突」。
-  overflow: {
-    clients: [
-      codex(CODEX_ONE),
-      claude(Array.from({ length: 12 }, (_, index) => ({
-        key: `over:${index}`, label: `Model ${index + 1}`, label_zh: `模型 ${index + 1}`, window_minutes: 10080, used_percent: 8 + index * 7, resets_at: NOW + 3 * DAY,
-      }))),
-      antigravity(AGY_FOUR),
-    ],
-  },
 };
 export const QUOTA_SAMPLE_KEYS = Object.keys(QUOTA_SAMPLES);
 export const quotaSample = (key) => QUOTA_SAMPLES[key] ?? QUOTA_SAMPLES.daily;
@@ -131,7 +149,11 @@ export const quotaReading = (sample) => sample.reading ?? REAL_CLIENTS;
 
 // 这些是往原型里注入的取值，用来看版式规则；不是真实系统编辑器或真实升级的结果。
 export const CONFIG_PRESETS = {
-  fresh: { primary: "codex", secondary: "claude" },
+  fresh: {},
+  missingSecondary: { primary: "codex", secondary: null },
+  xlMissingPrimary: { primary: null, secondary: "antigravity" },
+  xlMissingSecondary: { primary: "antigravity", secondary: null },
+  savedPair: { primary: "antigravity", secondary: "claude" },
   legacyNone: { primary: "claude", secondary: "none" },
   nonePrimary: { primary: "none", secondary: "antigravity" },
   duplicate: { primary: "claude", secondary: "claude" },
@@ -276,15 +298,25 @@ export function usageSpecimen(client, variant) {
 
 /* ------------------------------------------------------------------ 客户端用量对比 */
 
+const wireCosts = (cost, complete) => ({
+  provider_cost: complete && cost != null ? String(cost) : null,
+  known_provider_cost: cost == null || cost === 0 ? "0.000000000" : String(cost),
+  pricing_complete: complete,
+});
+
+const wireCoverage = (period, priced, unpriced) => ({
+  available: true, item: { period, priced_events: priced, unpriced_events: unpriced },
+});
+
 function derived(client, period) {
   const view = usageView(client, period);
   const { pricedEvents: priced, unpricedEvents: unpriced } = view.pricing;
   return {
     periods: {
       available: true,
-      item: { tokens: view.totals.tokens, events: view.totals.events, cost: view.totals.cost, knownCost: view.totals.cost, pricingComplete: view.pricingComplete },
+      item: { period, totals: { tokens: view.totals.tokens, events: view.totals.events, ...wireCosts(view.totals.cost, view.pricingComplete) } },
     },
-    pricing: { available: true, item: { priced, unpriced } },
+    pricing: wireCoverage(period, priced, unpriced),
     series: {
       available: true,
       kind: period === "today" ? "hour" : "day",
@@ -294,16 +326,17 @@ function derived(client, period) {
 }
 
 const zero = (entry) => ({
-  periods: { available: true, item: { tokens: 0, events: 0, cost: 0, knownCost: 0, pricingComplete: true } },
-  pricing: { available: true, item: { priced: 0, unpriced: 0 } },
+  periods: { available: true, item: { period: entry.periods.item.period, totals: { tokens: 0, events: 0, ...wireCosts(0, true) } } },
+  pricing: wireCoverage(entry.periods.item.period, 0, 0),
   series: { ...entry.series, items: entry.series.items.map((item) => ({ ...item, tokens: 0 })) },
 });
 
-const withPricing = (entry, priced, { events = entry.periods.item.events, knownCost = entry.periods.item.cost, source, series = entry.series } = {}) => {
-  const item = { ...entry.periods.item, events, knownCost, pricingComplete: priced === events };
-  const pricing = { available: true, item: { priced, unpriced: events - priced } };
-  return { ...entry, periods: { ...entry.periods, item }, pricing, series, source };
-};
+function withPricing(entry, priced, options = {}) {
+  const { period, totals } = entry.periods.item;
+  const { events = totals.events, knownCost = Number(totals.known_provider_cost), complete = false, series = entry.series } = options;
+  const item = { period, totals: { ...totals, events, ...wireCosts(knownCost, complete) } };
+  return { ...entry, periods: { ...entry.periods, item }, pricing: wireCoverage(period, priced, events - priced), series };
+}
 
 function sample(period, build = (clients) => clients, refresh = "fresh") {
   const clients = Object.fromEntries(REAL_CLIENTS.map((client) => [client, derived(client, period)]));
@@ -327,11 +360,20 @@ const COMPARE_SAMPLES = {
     ...clients,
     antigravity: zero(clients.antigravity),
   })),
-  // 同一发布与时段：目录计价、部分匹配、无可匹配价格。
+  // 同一发布与时段：完整金额、可信部分、缺失金额。计价次数独立。
   money: sample("7d", (clients) => ({
-    codex: withPricing(clients.codex, clients.codex.periods.item.events, { source: "catalog" }),
-    claude: withPricing(clients.claude, Math.round(clients.claude.periods.item.events * 0.87), { knownCost: clients.claude.periods.item.cost * 0.87, source: "matched" }),
+    codex: withPricing(clients.codex, clients.codex.periods.item.totals.events, { complete: true }),
+    claude: withPricing(clients.claude, Math.round(clients.claude.periods.item.totals.events * 0.87), { knownCost: Number(clients.claude.periods.item.totals.known_provider_cost) * 0.87 }),
     antigravity: withPricing(clients.antigravity, 0, { knownCost: null }),
+  })),
+  // Codex today 取完整仓库夹具的金额与计数形状，另两端用相同字段对照完整零、正部分。
+  publishedAmounts: sample("today", (clients) => ({
+    codex: {
+      periods: { available: true, item: { period: "today", totals: { tokens: 1440, events: 1, ...wireCosts(null, false) } } },
+      pricing: wireCoverage("today", 1, 0),
+    },
+    claude: withPricing(clients.claude, 1, { knownCost: 3.25 }),
+    antigravity: zero(clients.antigravity),
   })),
   // 事件数缺失时仍可用各端已发布的完整或部分金额。
   pricingUnavailable: sample("7d", (clients) => ({
@@ -347,13 +389,13 @@ const COMPARE_SAMPLES = {
   })),
   // 同卡对照真实零覆盖、空分母与很小的正值；缺序列仍保留期间金额。
   mixedToday: sample("today", (clients) => ({
-    codex: withPricing(clients.codex, 1, { events: 2500, source: "matched", series: null }),
+    codex: withPricing(clients.codex, 1, { events: 2500, series: null }),
     claude: withPricing(clients.claude, 0, { knownCost: null }),
     antigravity: zero(clients.antigravity),
   })),
   tinyCoverage: sample("today", (clients) => ({
     ...clients,
-    codex: withPricing(clients.codex, 1, { events: 500, source: "matched" }),
+    codex: withPricing(clients.codex, 1, { events: 500 }),
   })),
   stale: sample("30d", undefined, "old"),
   readFailed: sample("30d", undefined, "readFailed"),
