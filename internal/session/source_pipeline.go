@@ -59,6 +59,7 @@ func (p preparedUpdate) weight() int64 {
 type sessionWriter struct {
 	ctx         context.Context
 	db          *sql.DB
+	coordinator *ingest.Coordinator
 	inventoryID string
 	tx          *sql.Tx
 	release     func()
@@ -209,7 +210,7 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 		if err = w.commit(); err != nil {
 			return err
 		}
-		update, changed, prepareErr := prepareSourceUpdate(w.ctx, w.db, p.src, nil)
+		update, changed, prepareErr := w.prepareAgain(p.src)
 		if prepareErr != nil {
 			return prepareErr
 		}
@@ -392,12 +393,22 @@ func (w *sessionWriter) confirmUnchanged(p *preparedUpdate) error {
 	return nil
 }
 
+// prepareAgain keeps Antigravity reads in the round's accounting. The
+// shared stream for other sources has already been consumed.
+func (w *sessionWriter) prepareAgain(src source) (sourceUpdate, bool, error) {
+	var coordinator *ingest.Coordinator
+	if src.native != nil {
+		coordinator = w.coordinator
+	}
+	return prepareSourceUpdate(w.ctx, w.db, src, coordinator)
+}
+
 // rebuildCaptured prepares a bounded source again, with the writer released,
 // when its checkpoint cannot prove the accepted bytes: the captured range is
 // read and published as a bounded update, never trusted unread. The
 // checkpoint it rebuilds from must still be current under the new writer.
 func (w *sessionWriter) rebuildCaptured(p *preparedUpdate) error {
-	update, changed, err := prepareSourceUpdate(w.ctx, w.db, p.src, nil)
+	update, changed, err := w.prepareAgain(p.src)
 	if err != nil {
 		return err
 	}
@@ -519,7 +530,7 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, coordinator *i
 		// would block on it while later reductions wait for that reader.
 		options.Abort = func() { coordinator.ConsumerDone(ingest.ConsumerSession) }
 	}
-	writer := &sessionWriter{ctx: ctx, db: db, inventoryID: inventoryID}
+	writer := &sessionWriter{ctx: ctx, db: db, coordinator: coordinator, inventoryID: inventoryID}
 	var sourceErrors error
 	options.Recover = func(err error) bool {
 		if ctx.Err() != nil || !ingest.IsSourceReadError(err) {

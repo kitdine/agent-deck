@@ -4,6 +4,8 @@
 
 Verdict: FAIL
 
+Completion gate: FAILED
+
 Claude Opus 5.5 独立冷评。起点 `69cd417a`，六个 Swift、文案与测试文件差异 SHA-256 `18c5e99b91ed6e03634a9458b374b136bec851d33046b90b6d8c8dee30110b2c`。定向 XCTest 28 个方法全部通过，评审复用此次结果和已有截图。原生宿主卡面、单色和实际 VoiceOver 排在 RC。
 
 - **MWR-USAGE-R1-F1 · P2**。Magnitude 大号缺少估价时，金额显示长横线、页脚显示“无估价”，主读数的徽标及朗读仍写“成本不完整”。两处应按同一金额状态生成。按中英文分别核对没有报价且已知额为零，以及已有可信正额但计价不完整的两组输入；交换输入后断言应失败。

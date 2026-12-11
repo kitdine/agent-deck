@@ -50,7 +50,7 @@ var projectionFields = map[string]bool{
 	"payload.id": true, "payload.session_id": true, "payload.timestamp": true,
 	"payload.cwd": true, "payload.project": true, "payload.model": true,
 	"payload.thread_source": true, "payload.parent_thread_id": true, "payload.forked_from_id": true,
-	"payload.source.subagent.other": true, "payload.source.subagent.thread_spawn.parent_thread_id": true,
+	"payload.source.subagent": true, "payload.source.subagent.other": true, "payload.source.subagent.thread_spawn.parent_thread_id": true,
 }
 
 func (p *repairProjection) feed(chunk []byte) {

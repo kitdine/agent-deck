@@ -1,3 +1,4 @@
+import CoreServices
 import XCTest
 @_spi(DesktopApp) @testable import AgentDeckShared
 
@@ -171,6 +172,320 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 			}
 		}
 		XCTAssertNil(DesktopSourceChangeMonitor.antigravityChange(home + "-other/.gemini/antigravity-cli/settings.json", home: home))
+	}
+
+	func testAntigravityACPRoutingMatchesGoPathShapes() {
+		let home = "/private/tmp/fixture-home"
+		let container = home + "/.t3/userdata/providers/antigravity"
+		let inst = container + "/fixture-inst_01.a"
+		let root = inst + "/antigravity-acp"
+
+		for dirPath in [
+			container,
+			inst,
+			root,
+			root + "/brain",
+			root + "/brain/session-1",
+			root + "/brain/session-1/.system_generated",
+			root + "/brain/session-1/.system_generated/logs",
+			container + "/" + String(repeating: "a", count: 128),
+		] {
+			XCTAssertEqual(
+				DesktopSourceChangeMonitor.antigravityACPChange(dirPath, home: home),
+				.directory,
+				"expected .directory for \(dirPath)"
+			)
+		}
+
+		for filePath in [
+			root + "/conversation_summaries.db",
+			root + "/conversation_summaries.db-wal",
+			root + "/conversation_summaries.db-shm",
+			root + "/brain/session-1/.system_generated/logs/transcript.jsonl",
+			root + "/brain/session-1/.system_generated/logs/transcript_full.jsonl",
+		] {
+			XCTAssertEqual(
+				DesktopSourceChangeMonitor.antigravityACPChange(filePath, home: home),
+				.source,
+				"expected .source for \(filePath)"
+			)
+		}
+
+		let tooLong = String(repeating: "a", count: 129)
+		for rejected in [
+			home + "/.t3",
+			home + "/.t3/userdata",
+			home + "/.t3/userdata/providers",
+			root + "/settings.json",
+			root + "/cache",
+			root + "/cache/onboarding.json",
+			root + "/conversations/session-1.db",
+			root + "/log/agent.log",
+			root + "/trace.jsonl",
+			root + "/conversation_summaries.db-journal",
+			root + "/brain/session-1/transcript.jsonl",
+			root + "/brain/a\\b/.system_generated/logs/transcript.jsonl",
+			inst + "/t3-runtime-modes.json",
+			inst + "/other-root/conversation_summaries.db",
+			container + "/.hidden/antigravity-acp/conversation_summaries.db",
+			container + "/.agentdeck-acp/antigravity-acp",
+			container + "/bad name/antigravity-acp/conversation_summaries.db",
+			container + "/fixture@inst/antigravity-acp/conversation_summaries.db",
+			container + "/fixture[inst/antigravity-acp/conversation_summaries.db",
+			container + "/fixture:inst/antigravity-acp/conversation_summaries.db",
+			container + "/fixture`inst/antigravity-acp/conversation_summaries.db",
+			container + "/fixture{inst/antigravity-acp/conversation_summaries.db",
+			container + "/fixture,inst/antigravity-acp/conversation_summaries.db",
+			container + "/fixtureéinst/antigravity-acp/conversation_summaries.db",
+			container + "/fixture/inst/antigravity-acp/conversation_summaries.db",
+			container + "/" + tooLong + "/antigravity-acp/conversation_summaries.db",
+			home + "-other/.t3/userdata/providers/antigravity/fixture-inst/antigravity-acp/conversation_summaries.db",
+		] {
+			XCTAssertNil(
+				DesktopSourceChangeMonitor.antigravityACPChange(rejected, home: home),
+				"expected nil for \(rejected)"
+			)
+		}
+
+		// Direct instance-name boundary checks paired with Go platform.AntigravityACPInstanceName
+		// (including 0x2F '/' directly as a name, which cannot appear inside a single path component).
+		XCTAssertTrue(DesktopSourceChangeMonitor.isAntigravityACPInstanceName(Substring(String(repeating: "a", count: 128))))
+		for badName in [
+			"",
+			".hidden",
+			"bad name",
+			"fixture@inst",
+			"fixture[inst",
+			"fixture:inst",
+			"fixture`inst",
+			"fixture{inst",
+			"fixture,inst",
+			"fixture/inst",
+			"/",
+			"fixtureéinst",
+			tooLong,
+		] {
+			XCTAssertFalse(
+				DesktopSourceChangeMonitor.isAntigravityACPInstanceName(Substring(badName)),
+				"expected false for instance name \(badName)"
+			)
+		}
+	}
+
+	func testAntigravityACPBatchEvaluationPreservesSourceChangeAcrossTrailingIgnoredEvents() {
+		let home = "/private/tmp/fixture-home"
+		let roots = DesktopSourceChangeMonitor.sourceRoots(home: home)
+		let root = home + "/.t3/userdata/providers/antigravity/fixture-inst-01/antigravity-acp"
+		let logPath = root + "/brain/s1/.system_generated/logs/transcript.jsonl"
+		let settingsPath = root + "/settings.json"
+		let nativeQuotaPath = home + "/.gemini/antigravity-cli/settings.json"
+		let fileFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile)
+
+		// Log write followed by ignored ACP settings.json rewrite must preserve sourceChanged == true.
+		let forward = DesktopSourceChangeMonitor.evaluateEvents(
+			paths: [logPath, settingsPath],
+			flags: [fileFlag, fileFlag],
+			roots: roots,
+			sourceHome: home,
+			configuration: false
+		)
+		XCTAssertEqual(forward, .init(sourceChanged: true, quotaChanged: false))
+
+		// Reverse order: ignored settings.json followed by log write.
+		let reverse = DesktopSourceChangeMonitor.evaluateEvents(
+			paths: [settingsPath, logPath],
+			flags: [fileFlag, fileFlag],
+			roots: roots,
+			sourceHome: home,
+			configuration: false
+		)
+		XCTAssertEqual(reverse, .init(sourceChanged: true, quotaChanged: false))
+
+		// Native quota event followed by ACP log write must preserve both flags.
+		let mixed = DesktopSourceChangeMonitor.evaluateEvents(
+			paths: [nativeQuotaPath, logPath],
+			flags: [fileFlag, fileFlag],
+			roots: roots,
+			sourceHome: home,
+			configuration: false
+		)
+		XCTAssertEqual(mixed, .init(sourceChanged: true, quotaChanged: true))
+	}
+
+	func testAntigravityACPEventDecisionIsolatesSourceAndNeverRequestsQuota() {
+		let home = "/private/tmp/fixture-home"
+		let roots = DesktopSourceChangeMonitor.sourceRoots(home: home)
+		let container = home + "/.t3/userdata/providers/antigravity"
+		let inst = container + "/fixture-inst-01"
+		let root = inst + "/antigravity-acp"
+		let fileFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile)
+		let dirFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir)
+		let linkFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsSymlink)
+		let lostFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs)
+		let rootChangedFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged)
+
+		func decide(_ path: String, _ flags: FSEventStreamEventFlags) -> DesktopSourceChangeMonitor.EventDecision {
+			DesktopSourceChangeMonitor.evaluateEvent(
+				path: path,
+				flags: flags,
+				roots: roots,
+				sourceHome: home,
+				configuration: false
+			)
+		}
+
+		// ACP source files request source only.
+		for file in [
+			root + "/conversation_summaries.db",
+			root + "/conversation_summaries.db-wal",
+			root + "/conversation_summaries.db-shm",
+			root + "/brain/s1/.system_generated/logs/transcript.jsonl",
+			root + "/brain/s1/.system_generated/logs/transcript_full.jsonl",
+		] {
+			XCTAssertEqual(decide(file, fileFlag), .init(sourceChanged: true, quotaChanged: false), file)
+			XCTAssertEqual(decide(file, dirFlag), .init(sourceChanged: false, quotaChanged: false), file)
+		}
+
+		// ACP directory events and lost events on ACP directory layers request source only.
+		for dir in [
+			container,
+			inst,
+			root,
+			root + "/brain",
+			root + "/brain/s1",
+			root + "/brain/s1/.system_generated",
+			root + "/brain/s1/.system_generated/logs",
+		] {
+			XCTAssertEqual(decide(dir, dirFlag), .init(sourceChanged: true, quotaChanged: false), "dir \(dir)")
+			XCTAssertEqual(decide(dir, lostFlag), .init(sourceChanged: true, quotaChanged: false), "lost \(dir)")
+			XCTAssertEqual(decide(dir, rootChangedFlag), .init(sourceChanged: true, quotaChanged: false), "rootChanged \(dir)")
+		}
+
+		// Lost events covering only the ACP container (or its ancestors under ~/.t3) request source only.
+		for ancestor in [
+			container,
+			home + "/.t3/userdata/providers",
+			home + "/.t3/userdata",
+			home + "/.t3",
+		] {
+			XCTAssertEqual(decide(ancestor, lostFlag), .init(sourceChanged: true, quotaChanged: false), "lost ancestor \(ancestor)")
+			XCTAssertEqual(decide(ancestor, rootChangedFlag), .init(sourceChanged: true, quotaChanged: false), "rootChanged ancestor \(ancestor)")
+		}
+
+		// ACP symlink events are ignored.
+		for symlinkPath in [
+			inst,
+			root,
+			root + "/brain",
+			root + "/conversation_summaries.db",
+			root + "/brain/s1/.system_generated/logs/transcript.jsonl",
+		] {
+			XCTAssertEqual(decide(symlinkPath, linkFlag), .init(sourceChanged: false, quotaChanged: false), "link \(symlinkPath)")
+			XCTAssertEqual(decide(symlinkPath, linkFlag | dirFlag), .init(sourceChanged: false, quotaChanged: false), "link+dir \(symlinkPath)")
+			XCTAssertEqual(decide(symlinkPath, linkFlag | fileFlag), .init(sourceChanged: false, quotaChanged: false), "link+file \(symlinkPath)")
+		}
+
+		// Unlisted ACP paths and lost events on them request neither source nor quota.
+		for unlisted in [
+			root + "/settings.json",
+			root + "/cache",
+			root + "/cache/onboarding.json",
+			root + "/conversations/s1.db",
+			root + "/log",
+			root + "/log/agent.log",
+			root + "/trace.jsonl",
+			inst + "/t3-runtime-modes.json",
+			container + "/.hidden/antigravity-acp/conversation_summaries.db",
+		] {
+			XCTAssertEqual(decide(unlisted, fileFlag), .init(sourceChanged: false, quotaChanged: false), "unlisted file \(unlisted)")
+			XCTAssertEqual(decide(unlisted, dirFlag), .init(sourceChanged: false, quotaChanged: false), "unlisted dir \(unlisted)")
+			XCTAssertEqual(decide(unlisted, lostFlag), .init(sourceChanged: false, quotaChanged: false), "unlisted lost \(unlisted)")
+		}
+
+		// Lost event covering home still requests both source and quota.
+		XCTAssertEqual(decide(home, lostFlag), .init(sourceChanged: true, quotaChanged: true))
+
+		// Native .gemini behavior remains unchanged.
+		XCTAssertEqual(decide(home + "/.gemini/antigravity-cli", dirFlag), .init(sourceChanged: true, quotaChanged: true))
+		XCTAssertEqual(decide(home + "/.gemini/antigravity-cli/settings.json", fileFlag), .init(sourceChanged: false, quotaChanged: true))
+		XCTAssertEqual(decide(home + "/.gemini/antigravity-cli/conversation_summaries.db", fileFlag), .init(sourceChanged: true, quotaChanged: false))
+	}
+
+	func testAntigravityACPRealFSEventsObserveWritesAndIgnoreSettings() async throws {
+		let home = FileManager.default.temporaryDirectory.appendingPathComponent("agentdeck-acp-fs-" + UUID().uuidString)
+		let acpRoot = home.appendingPathComponent(".t3/userdata/providers/antigravity/fixture-real-inst/antigravity-acp")
+		let logsDir = acpRoot.appendingPathComponent("brain/acp-real-01/.system_generated/logs")
+		try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: home) }
+
+		let primaryLog = logsDir.appendingPathComponent("transcript.jsonl")
+		try Data("{\"step\":0}\n".utf8).write(to: primaryLog)
+
+		var requestCount = 0
+		var quotaCount = 0
+		let monitor = DesktopSourceChangeMonitor(
+			home: home,
+			quotaRequest: { quotaCount += 1 },
+			request: { requestCount += 1 }
+		)
+		XCTAssertTrue(monitor.start())
+		defer { monitor.stop() }
+
+		func waitForQuiet(quietDuration: Duration = .milliseconds(250), timeout: Duration = .seconds(3)) async {
+			let deadline = ContinuousClock.now + timeout
+			var lastCount = requestCount
+			var quietSince = ContinuousClock.now
+			while ContinuousClock.now < deadline {
+				try? await Task.sleep(for: .milliseconds(20))
+				if requestCount != lastCount {
+					lastCount = requestCount
+					quietSince = ContinuousClock.now
+				} else if ContinuousClock.now - quietSince >= quietDuration {
+					return
+				}
+			}
+		}
+
+		// Allow FSEvents stream to settle before recording writes.
+		await waitForQuiet()
+		let baselineRequests = requestCount
+
+		// Append multiple times to the same ACP log.
+		let handle = try FileHandle(forWritingTo: primaryLog)
+		try handle.seekToEnd()
+		for step in 1...5 {
+			try handle.write(contentsOf: Data("{\"step\":\(step)}\n".utf8))
+			try await Task.sleep(for: .milliseconds(40))
+		}
+		try handle.close()
+
+		let appendDeadline = ContinuousClock.now + .seconds(3)
+		while requestCount == baselineRequests && ContinuousClock.now < appendDeadline {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+		XCTAssertGreaterThan(requestCount, baselineRequests, "log appends must invoke request")
+
+		// Wait for coalesced log events to go quiet, then create a new ACP session directory.
+		await waitForQuiet()
+		let beforeNewSession = requestCount
+		let newSessionLogs = acpRoot.appendingPathComponent("brain/acp-real-02/.system_generated/logs")
+		try FileManager.default.createDirectory(at: newSessionLogs, withIntermediateDirectories: true)
+
+		let dirDeadline = ContinuousClock.now + .seconds(3)
+		while requestCount == beforeNewSession && ContinuousClock.now < dirDeadline {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+		XCTAssertGreaterThan(requestCount, beforeNewSession, "new session directory must invoke request")
+
+		// Wait for trailing directory events to go quiet before testing settings.json exclusion.
+		await waitForQuiet()
+		let beforeSettings = requestCount
+		let settingsFile = acpRoot.appendingPathComponent("settings.json")
+		try Data("{\"auth\":\"ignored\"}\n".utf8).write(to: settingsFile, options: .atomic)
+		try await Task.sleep(for: .milliseconds(450))
+		XCTAssertEqual(requestCount, beforeSettings, "rewriting ACP settings.json must not invoke request")
+		XCTAssertEqual(quotaCount, 0, "ACP events must never invoke quotaRequest")
+		print("ACP_REAL_FSEVENT_REQUEST_COUNT=\(requestCount - baselineRequests) total=\(requestCount) quota=\(quotaCount)")
 	}
 
 	func testStopAppWorkCancelsQueuedQuotaRefresh() async {

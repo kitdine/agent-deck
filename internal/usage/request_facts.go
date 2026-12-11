@@ -29,6 +29,10 @@ type RequestFacts struct {
 	CacheWrite12h      *int64                  `json:"cache_write_12h_tokens,omitempty"`
 	ExecutedTier       string                  `json:"executed_tier,omitempty"`
 	Pricing            *RequestPricingEvidence `json:"pricing_evidence,omitempty"`
+
+	// Request facts are also marshalled for pricing and diagnostics. Keep
+	// rollout locators and response linkage private to the storage encoding.
+	codexResponse *codexResponseEvidence
 }
 
 var producerVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[-+](?:alpha|beta|rc|dev)(?:[.-]?[0-9]+)?)?$`)
@@ -155,7 +159,10 @@ func encodeRequestFacts(event Event) (sql.NullString, error) {
 		pricing.Region, pricing.APIEndpoint, pricing.ChannelEndpoint = "", "", ""
 		facts.Pricing = &pricing
 	}
-	raw, err := json.Marshal(facts)
+	raw, err := json.Marshal(struct {
+		RequestFacts
+		CodexRollout *codexResponseEvidence `json:"codex_rollout,omitempty"`
+	}{facts, facts.codexResponse})
 	return sql.NullString{String: string(raw), Valid: err == nil}, err
 }
 
@@ -168,9 +175,15 @@ func (f *RequestFacts) Scan(value any) error {
 	if err := raw.Scan(value); err != nil {
 		return err
 	}
-	if err := json.Unmarshal([]byte(raw.String), f); err != nil {
+	var stored struct {
+		RequestFacts
+		CodexRollout *codexResponseEvidence `json:"codex_rollout,omitempty"`
+	}
+	if err := json.Unmarshal([]byte(raw.String), &stored); err != nil {
 		return err
 	}
+	*f = stored.RequestFacts
+	f.codexResponse = stored.CodexRollout
 	f.ProducerVersion = requestProducerVersion(f.ProducerVersion)
 	return nil
 }

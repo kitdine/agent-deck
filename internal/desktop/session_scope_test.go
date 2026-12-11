@@ -234,7 +234,11 @@ func TestSessionScopeViewProjectsAddUpToTheCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, seed := range extra {
-		if _, err := index.DB.Exec(`INSERT INTO session_metadata(source_path,client,session_id,project,model,parser_version,first_at,last_at,custom_title) VALUES('/private/source.jsonl',?,?,?,'',?,?,?,'title of '||?)`, seed.client, seed.id, seed.project, session.ParserVersion, seed.first, seed.last, seed.id); err != nil {
+		var facts session.RecordFacts
+		if seed.client == "codex" {
+			facts = session.FactCodexTreeRoot
+		}
+		if _, err := index.DB.Exec(`INSERT INTO session_metadata(source_path,client,session_id,project,model,parser_version,first_at,last_at,custom_title,record_facts) VALUES('/private/source.jsonl',?,?,?,'',?,?,?,'title of '||?,?)`, seed.client, seed.id, seed.project, session.ParserVersion, seed.first, seed.last, seed.id, facts); err != nil {
 			t.Fatal(err)
 		}
 	}

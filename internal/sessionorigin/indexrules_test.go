@@ -110,18 +110,32 @@ func autoCohort(t *testing.T, home string) map[string]string {
 func (s stores) wantCohort(t *testing.T, want map[string]string) {
 	t.Helper()
 	auxiliary := 0
+	var unlinkedGuardian string
 	for key, rule := range want {
 		client, id, _ := strings.Cut(key, "/")
 		if rule == "" {
 			s.wantOrigin(t, client, id, ClassWork, ReasonDefaultWork, RuleDefaultWorkV1)
 			continue
 		}
-		auxiliary++
 		s.wantOrigin(t, client, id, ClassAuxiliary, ReasonMaintenanceOrigin, rule)
+		if rule == RuleCodexGuardianReviewV1 {
+			unlinkedGuardian = id
+		} else {
+			auxiliary++
+		}
 	}
 	work, aux, all := s.selectScope(t, Selection{Scope: ScopeWork}), s.selectScope(t, Selection{Scope: ScopeAuxiliary}), s.selectScope(t, Selection{Scope: ScopeAll})
 	if aux.Counts.Sessions != auxiliary || all.Counts.Sessions != len(want) || work.Counts.Sessions+aux.Counts.Sessions != all.Counts.Sessions {
 		t.Fatalf("work %d + auxiliary %d, all %d", work.Counts.Sessions, aux.Counts.Sessions, all.Counts.Sessions)
+	}
+	// The Guardian's own class is still Auxiliary. Without a verified
+	// parent, its tree scope is unknown and it supplies no root count.
+	guardian := all.Tree.Node(session.TreeKey{Client: "codex", ID: unlinkedGuardian})
+	if guardian.Role != "guardian" || guardian.Root != "" ||
+		all.TreeScope("codex", unlinkedGuardian) != ClassUnknown ||
+		!work.SessionFilter().Allows("codex", unlinkedGuardian) ||
+		aux.SessionFilter().Allows("codex", unlinkedGuardian) || all.RootCounts.Sessions != len(want)-2 {
+		t.Fatalf("unlinked Guardian %+v and root counts %+v", guardian, all.RootCounts)
 	}
 	if len(all.CoverageGaps) != 0 {
 		t.Fatalf("coverage gaps %v", all.CoverageGaps)

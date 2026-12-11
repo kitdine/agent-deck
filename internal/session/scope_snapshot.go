@@ -47,7 +47,8 @@ type IndexSnapshot struct {
 	Sessions []IndexedSession
 	// Documents are the search matches of every visible session, in Search
 	// order. It is nil when no query was given.
-	Documents []Document
+	Documents   []Document
+	treeSources []treeEvidence
 }
 
 // ErrIndexGenerationMissing reports an index without serving generation state.
@@ -80,20 +81,24 @@ func ReadIndexSnapshot(ctx context.Context, db *sql.DB, query string) (IndexSnap
 		index[[2]string{m.Client, m.SessionID}] = len(snapshot.Sessions)
 		snapshot.Sessions = append(snapshot.Sessions, IndexedSession{Metadata: m})
 	}
-	previous, err := optionalColumns(ctx, tx, "previous_first_at")
+	previous, err := optionalColumns(ctx, tx, "previous_first_at", "record_facts", "parent_id")
 	if err != nil {
 		return snapshot, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT m.client,m.session_id,s.identity,s.prefix_hash,m.parser_version,m.first_at,`+previous+` FROM session_metadata m JOIN session_sources s ON s.source_path=m.source_path ORDER BY m.client,m.session_id,s.identity,s.prefix_hash,m.parser_version,m.first_at`)
+	rows, err := tx.QueryContext(ctx, `SELECT m.client,m.session_id,m.source_path,s.identity,s.prefix_hash,m.parser_version,m.first_at,`+previous+` FROM session_metadata m JOIN session_sources s ON s.source_path=m.source_path ORDER BY m.client,m.session_id,s.identity,s.prefix_hash,m.parser_version,m.first_at`)
 	if err != nil {
 		return snapshot, err
 	}
 	for rows.Next() {
-		var client, id string
+		var client, id, path, parent string
+		var facts RecordFacts
 		var copy SourceCopy
-		if err = rows.Scan(&client, &id, &copy.Identity, &copy.PrefixHash, &copy.ParserVersion, &copy.FirstAt, &copy.BirthAliases); err != nil {
+		if err = rows.Scan(&client, &id, &path, &copy.Identity, &copy.PrefixHash, &copy.ParserVersion, &copy.FirstAt, &copy.BirthAliases, &facts, &parent); err != nil {
 			rows.Close()
 			return snapshot, err
+		}
+		if client == "codex" {
+			snapshot.treeSources = append(snapshot.treeSources, indexTreeEvidence(client, id, path, copy.Identity, copy.PrefixHash, facts, parent))
 		}
 		copy.Identity, copy.PrefixHash = ingest.SessionOriginGeneration(copy.Identity, copy.PrefixHash)
 		if position, ok := index[[2]string{client, id}]; ok {

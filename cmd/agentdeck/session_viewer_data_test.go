@@ -103,13 +103,15 @@ INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,inp
 VALUES('token-event','codex','token-session','event','2026-07-13T00:00:00Z','gpt-5.4',120,20,30,7,11,13,17,'fixture',0);`); err != nil {
 		t.Fatal(err)
 	}
+	// A current Codex scan commits the root witness beside the usage.
+	seedCodexTreeSource(t, database, "token-session", "root", "")
 
 	load := newSessionViewerLoad(ctx, database, session.Metadata{Client: "codex", SessionID: "token-session"}, service)
 	page, err := load(ctx, viewerTokens, 1, sessionViewerPageLimit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Rows) != 1 || !strings.Contains(strings.Join(page.Summary, " "), "INPUT 120") || !strings.Contains(strings.Join(page.Summary, " "), "OUTPUT 30") {
+	if len(page.Rows) != 1 || !strings.Contains(strings.Join(page.Summary, "\n"), "SELF         I 120  C 20  O 30  <$0.01") || !strings.Contains(strings.Join(page.Summary, "\n"), "TOTAL        I 120  C 20  O 30  <$0.01") {
 		t.Fatalf("token page summary = %#v rows = %#v", page.Summary, page.Rows)
 	}
 	if !strings.Contains(page.Warning, "unattributed attribution") || page.Warning == "none" {
@@ -133,9 +135,6 @@ VALUES('token-event','codex','token-session','event','2026-07-13T00:00:00Z','gpt
 	}
 	if field := fields["COST"]; field.value != "<$0.01" || field.role != terminalDetailRoleCost {
 		t.Fatalf("cost detail = %#v", field)
-	}
-	if !strings.Contains(strings.Join(page.Summary, " "), "COST <$0.01") {
-		t.Fatalf("summary did not use request pricing: %v", page.Summary)
 	}
 	detail := strings.Join(sessionViewerDetail(page.Rows[0], 120, usageTextPrimitives{}), " ")
 	if !strings.Contains(detail, "<$0.01") || strings.Contains(detail, "REFERENCE") || strings.Contains(detail, "PROVIDER ESTIMATE") {

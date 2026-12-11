@@ -289,9 +289,10 @@ func FingerprintRoots(roots ...string) (string, error) {
 	return hex.EncodeToString(digest[:]), nil
 }
 
-// AntigravityFingerprint observes only native files and the existence of
-// allowed directory ancestors. It detects a root created after watch starts
-// and excludes unrelated changes inside .gemini and the conversation trees.
+// AntigravityFingerprint observes native and T3 ACP source files and the
+// existence of allowed directory ancestors. It detects roots created after
+// watch starts and excludes unrelated changes inside .gemini, .t3, and the
+// conversation trees.
 func AntigravityFingerprint(ctx context.Context, home string) (string, error) {
 	paths, err := platform.NewAntigravityPaths(home)
 	if errors.Is(err, os.ErrNotExist) {
@@ -366,6 +367,92 @@ func AntigravityFingerprint(ctx context.Context, home string) (string, error) {
 	}
 	fileFingerprint(filepath.Join(roots[0], "settings.json"))
 	fileFingerprint(filepath.Join(roots[0], "cache", "onboarding.json"))
+
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	enum := paths.EnumerateRoots()
+	var acpRoots []platform.AntigravitySourceRoot
+	for _, root := range enum.Roots {
+		if root.ACP {
+			acpRoots = append(acpRoots, root)
+		}
+	}
+	if enum.ContainerPresent || len(enum.Issues) > 0 || len(acpRoots) > 0 {
+		sawPath = true
+		_, _ = fmt.Fprintf(hash, "acp-enum\x00%t\x00%t\x00%d\x00%s\n", enum.ContainerPresent, enum.Truncated, enum.EligibleEntries, enum.Digest)
+		observeACP := func(path, key string) *os.File {
+			file, openErr := paths.Open(path)
+			if !errors.Is(openErr, os.ErrNotExist) {
+				_, _ = fmt.Fprintf(hash, "acp\x00%s\x00%t\n", key, openErr == nil)
+			}
+			return file
+		}
+		fileFingerprintACP := func(path, key string) {
+			f := observeACP(path, key)
+			if f == nil {
+				return
+			}
+			defer f.Close()
+			if info, statErr := f.Stat(); statErr == nil {
+				identity, changed, _ := ingest.FileGeneration(info)
+				_, _ = fmt.Fprintf(hash, "%s\x00%d\x00%d\x00%d\n", identity, changed, info.Size(), info.ModTime().UnixNano())
+			} else {
+				_, _ = fmt.Fprintf(hash, "acp-stat-err\x00%s\n", key)
+			}
+		}
+		for _, root := range acpRoots {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			// Renaming an instance can preserve its identity and file
+			// generations. Hash its position within the fixed ACP layout
+			// so watch re-observes an inventory that still uses the old path.
+			instance := filepath.Base(filepath.Dir(root.Path))
+			_, _ = fmt.Fprintf(hash, "acp-location\x00%s\n", instance)
+			if f := observeACP(root.Path, root.RecordKey); f != nil {
+				_ = f.Close()
+			}
+			brain := filepath.Join(root.Path, "brain")
+			if f := observeACP(brain, root.RecordKey+"/brain"); f != nil {
+				ids, readErr := f.Readdirnames(-1)
+				_ = f.Close()
+				if readErr != nil {
+					_, _ = fmt.Fprintf(hash, "acp-brain-err\x00%s\x00%t\n", root.RecordKey, errors.Is(readErr, os.ErrPermission))
+				} else {
+					sort.Strings(ids)
+					for _, id := range ids {
+						if err := ctx.Err(); err != nil {
+							return "", err
+						}
+						if !platform.AntigravityConversationID(id) {
+							continue
+						}
+						logs := filepath.Join(brain, id, ".system_generated", "logs")
+						convKey := root.RecordKey + "/brain/" + id
+						for _, item := range []struct {
+							path string
+							key  string
+						}{
+							{filepath.Join(brain, id), convKey},
+							{filepath.Dir(logs), convKey + "/.system_generated"},
+							{logs, convKey + "/.system_generated/logs"},
+						} {
+							if df := observeACP(item.path, item.key); df != nil {
+								_ = df.Close()
+							}
+						}
+						fileFingerprintACP(filepath.Join(logs, platform.AntigravityPrimaryLog), convKey+"/.system_generated/logs/"+platform.AntigravityPrimaryLog)
+						fileFingerprintACP(filepath.Join(logs, platform.AntigravityFullLog), convKey+"/.system_generated/logs/"+platform.AntigravityFullLog)
+					}
+				}
+			}
+			for _, suffix := range []string{"", "-wal", "-shm"} {
+				fileFingerprintACP(filepath.Join(root.Path, platform.AntigravitySummaryDB+suffix), root.RecordKey+"/"+platform.AntigravitySummaryDB+suffix)
+			}
+		}
+	}
+
 	if !sawPath {
 		return "", nil
 	}

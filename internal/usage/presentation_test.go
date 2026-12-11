@@ -39,6 +39,7 @@ INSERT INTO usage_runs(id,client,provider,multiplier,started_at,ended_at,exact) 
 INSERT INTO usage_run_bindings(event_key,run_id) VALUES ('exact',1)`); err != nil {
 		t.Fatal(err)
 	}
+	seedVerifiedCodexRoots(t, database, "exact-session", "estimated-session")
 
 	now := time.Date(2026, 8, 13, 10, 0, 0, 0, time.UTC)
 	service := New(database, "")

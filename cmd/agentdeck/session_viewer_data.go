@@ -268,15 +268,21 @@ func sessionViewerTokensPage(summary usage.SessionSummary, invocations []usage.S
 	}
 	partial := pagination.Total > 0 && pricing != "complete"
 	summaryLines := sessionViewerTokenSummaryLines(summary, pagination.Total == 0)
+	treeSummary := summary.SessionTree != nil
+	if treeSummary {
+		summaryLines = sessionViewerTreeSummaryLines(summary.SessionTree)
+		partial = partial || len(summary.SessionTree.Warnings) > 0
+	}
 	return sessionViewerPage{
-		Rows:    rows,
-		Summary: summaryLines,
-		Quota:   quotaValuationFields(summary.QuotaValuation, quota.Client(summary.Client)),
-		Empty:   "No normalized token invocations are indexed for this session.",
-		Page:    max(1, pagination.Page),
-		Total:   pagination.Total,
-		Warning: warningText,
-		Partial: partial,
+		TreeSummary: treeSummary,
+		Rows:        rows,
+		Summary:     summaryLines,
+		Quota:       quotaValuationFields(summary.QuotaValuation, quota.Client(summary.Client)),
+		Empty:       "No normalized token invocations are indexed for this session.",
+		Page:        max(1, pagination.Page),
+		Total:       pagination.Total,
+		Warning:     warningText,
+		Partial:     partial,
 	}
 }
 
@@ -425,4 +431,31 @@ func sessionViewerExcerpt(value string, limit int) (string, bool) {
 func sessionViewerShellArg(value string) string {
 	value = terminaloutput.SanitizeTerminalCell(value)
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
+// sessionViewerTokenLegend explains the short field names of the tree summary.
+const sessionViewerTokenLegend = "I Input · C Cached · O Output"
+
+// sessionViewerTreeSummaryLines are the TOKENS summary of a node in a session
+// tree: the coverage notices, the legend and one line per usage group. A group
+// without a trustworthy value shows — and Unavailable.
+func sessionViewerTreeSummaryLines(tree *usage.SessionTreeProjection) []string {
+	lines := sessionTreePartialLines(tree.Warnings)
+	lines = append(lines, sessionViewerTokenLegend)
+	blocks := sessionTreeBlocks(tree)
+	widths := [3]int{}
+	keys := [3]string{"input_tokens", "cached_input_tokens", "output_tokens"}
+	for _, block := range blocks {
+		for index, key := range keys {
+			widths[index] = max(widths[index], len(sessionTreeTokenText(block.usage, key)))
+		}
+	}
+	for _, block := range blocks {
+		lines = append(lines, fmt.Sprintf("%-12s I %*s  C %*s  O %*s  %s", block.label,
+			widths[0], sessionTreeTokenText(block.usage, keys[0]),
+			widths[1], sessionTreeTokenText(block.usage, keys[1]),
+			widths[2], sessionTreeTokenText(block.usage, keys[2]),
+			sessionTreeCost(block.usage)))
+	}
+	return lines
 }
