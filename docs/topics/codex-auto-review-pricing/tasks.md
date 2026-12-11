@@ -298,6 +298,8 @@ UX 文档的 Draft 对应框架阶段，终版阶段在架构评审之后进行�
 
 ### 5. `identity-acceptance`（成员 A，依赖 3、4）
 
+运行宿主或注册前检查前，在版本主控的 `ad-v0-10-0-contract-assemble` 记录中确认本机、本轮时段已签发给自己。此时段与会话树任务 4、小组件任务 4 跨账户共用。须等主控确认前轮收尾并记录释放；中断时按原轮记录接手清理。计价实现仍在会话树合入后开始。
+
 - 范围：requirements 成员 A 验收第 3、4 条；architecture §C2、§C3。
 - 内容：
   - 实现 Widget 验收宿主 `scripts/run-macos-widget-acceptance.sh`（architecture §C2）：Debug 身份检查、团队签名并保留 entitlements、
