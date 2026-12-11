@@ -2884,8 +2884,9 @@ func (s *Service) PriceDiagnostics(ctx context.Context) (invalidProvenance, unpr
 			return nil
 		}
 		var route eventAttribution
-		if event.Client == "codex" && (event.Model == "codex-auto-review" || event.Facts != nil &&
-			(event.Facts.ExecutedTier != "" && event.Facts.ExecutedTier != "standard" || event.Facts.Pricing != nil && event.Facts.Pricing.Activity == "guardian_approval")) {
+		if read.resolver.billing.identityEntry(event.Client, event.Model) != nil ||
+			event.Client == "codex" && (event.Model == "codex-auto-review" || event.Facts != nil &&
+				(event.Facts.ExecutedTier != "" && event.Facts.ExecutedTier != "standard" || event.Facts.Pricing != nil && event.Facts.Pricing.Activity == "guardian_approval")) {
 			var err error
 			route, err = read.resolver.priceForEvent(event)
 			if err != nil {

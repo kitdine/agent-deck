@@ -24,7 +24,9 @@ const (
 )
 
 const (
-	reasonModel = "model_unresolved"
+	reasonModel           = "model_unresolved"
+	reasonMappingUnproven = "model_mapping_unproven"
+	reasonExperimental    = "model_experimental"
 
 	reasonUnmetered = "component_unmetered"
 	reasonCounts    = "conflicting_counts"
@@ -130,26 +132,51 @@ type PricingSubscription struct {
 	SpeedPolicy             *PricingPolicy `json:"speed_policy,omitempty"`
 }
 
+// ModelResolution explains a response-specific identity or a table entry.
+// Reporting owns the wire projection, including which fields are omitted.
+type ModelResolution struct {
+	State            string
+	EvidenceClass    string
+	ObservedModel    string
+	ResolvedModel    string
+	RateMissing      bool
+	RuleID           string
+	EffectiveFrom    string
+	EffectiveUntil   string
+	Route            ModelResolutionRoute
+	Scope            *ModelIdentityScope
+	UnprovenDetail   string
+	Sources          []ModelIdentitySource
+	PublicStatements []ModelIdentityStatement
+}
+
+type ModelResolutionRoute struct {
+	Endpoint    string
+	Channel     string
+	Attribution string
+}
+
 // InvocationPricing is the shared calculation result, including the identity
 // and evidence needed by quota consumers. Reporting owns its wire projection.
 type InvocationPricing struct {
-	Client        string
-	EventKey      string
-	SessionID     string
-	EventAt       string
-	Version       int
-	RuleSet       string
-	ObservedModel string
-	PricedModel   string
-	RequestedTier string
-	ExecutedTier  string
-	ContextTier   string
-	APIEquivalent PricingAmount
-	Components    []PricingComponent
-	Subscription  PricingSubscription
-	Reasons       []string
-	Legacy        Result
-	LegacyError   string
+	Client          string
+	EventKey        string
+	SessionID       string
+	EventAt         string
+	Version         int
+	RuleSet         string
+	ObservedModel   string
+	PricedModel     string
+	ModelResolution *ModelResolution
+	RequestedTier   string
+	ExecutedTier    string
+	ContextTier     string
+	APIEquivalent   PricingAmount
+	Components      []PricingComponent
+	Subscription    PricingSubscription
+	Reasons         []string
+	Legacy          Result
+	LegacyError     string
 }
 
 type InvocationPricingFilter struct {
@@ -396,6 +423,21 @@ func (r *pricingReasons) add(reason string) {
 
 func validThirdPartyRoute(a eventAttribution) bool {
 	return a.spendEligible && a.quality == "exact" && a.provider != "" && a.provider != "unknown" && a.provider != "official"
+}
+
+func provableRoute(attribution eventAttribution, evidence RequestPricingEvidence) ModelResolutionRoute {
+	route := ModelResolutionRoute{Attribution: attribution.quality}
+	switch {
+	case attribution.provider == "official" && attribution.quality == "exact":
+		route.Endpoint = ModelIdentityEndpointOfficial
+	case validThirdPartyRoute(attribution):
+		route.Endpoint = "third_party"
+	}
+	// Billing-channel inference is deliberately not credential evidence.
+	if slices.Contains(identityChannelOrder, evidence.Channel) {
+		route.Channel = evidence.Channel
+	}
+	return route
 }
 
 func evidencedQualifications(raw []string, tier string) []string {

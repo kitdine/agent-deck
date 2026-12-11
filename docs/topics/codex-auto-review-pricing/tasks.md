@@ -72,7 +72,7 @@ UX 文档的 Draft 对应框架阶段，终版阶段在架构评审之后进行�
 | Task | Dev | Review |
 | --- | --- | --- |
 | 1. `identity-table` | [x] | [x] |
-| 2. `identity-resolution` | [ ] | [ ] |
+| 2. `identity-resolution` | [x] | [x] |
 | 3. `identity-reporting` | [ ] | [ ] |
 | 4. `identity-desktop` | [ ] | [ ] |
 | 5. `identity-acceptance` | [ ] | [ ] |
