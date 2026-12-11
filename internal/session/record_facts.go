@@ -1,6 +1,10 @@
 package session
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/kitdine/agent-deck/internal/ingest"
+)
 
 // RecordFacts are content-free facts about the records of one indexed source
 // copy of a session. Zero is a row written before facts were collected.
@@ -31,7 +35,42 @@ const (
 	FactAntigravityBrainUpdate
 	// FactAntigravityUserInput preserves work when a maintenance trajectory also has prompts.
 	FactAntigravityUserInput
+	// These facts come from the source's first valid meta. The parent flag
+	// qualifies parent_id, which also serves legacy project inference.
+	FactCodexTreeRoot
+	FactCodexTreeSpawn
+	FactCodexTreeGuardian
+	FactCodexTreeReview
+	FactCodexTreeParent
 )
+
+const codexTreeRoles = FactCodexTreeRoot | FactCodexTreeSpawn | FactCodexTreeGuardian | FactCodexTreeReview
+
+func observeTreeOwner(client string, value map[string]any, owner *string, meta *Metadata) {
+	if client != "codex" || value["type"] != "session_meta" || *owner != "" {
+		return
+	}
+	payload, _ := value["payload"].(map[string]any)
+	proof := ingest.ReadCodexRolloutMeta(payload)
+	if proof.Owner == "" || proof.Owner != meta.SessionID {
+		return
+	}
+	*owner = proof.Owner
+	switch proof.Role {
+	case "root":
+		meta.facts |= FactCodexTreeRoot
+	case "spawn":
+		meta.facts |= FactCodexTreeSpawn
+	case "guardian":
+		meta.facts |= FactCodexTreeGuardian
+	case "review":
+		meta.facts |= FactCodexTreeReview
+	}
+	if proof.Parent != "" {
+		meta.facts |= FactCodexTreeParent
+		meta.parentID = proof.Parent
+	}
+}
 
 // LocalCommandsOnly reports a fully read copy that holds local commands and
 // neither a prompt nor a model call.

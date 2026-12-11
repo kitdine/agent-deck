@@ -27,14 +27,37 @@ type sessionBrowserPage struct {
 	coverageGaps []string
 	// indexEmpty distinguishes an empty index from an empty selection.
 	indexEmpty bool
+	// forest is the session tree of the selection; its roots are the browser's
+	// sessions. A page without one lists items as they are.
+	forest *sessionBrowserForest
+	// rootCount and unknown count the selected roots. treeGap marks missing
+	// relation evidence, and rescan an index that proves no root yet.
+	rootCount int
+	treeGap   bool
+	rescan    bool
 }
 
+// sessionTreeCoverageReasons are the relation gaps that make a tree partial.
+var sessionTreeCoverageReasons = []string{session.TreeReindexRequired, session.TreeUnresolved, session.TreeSourceUnreadable}
+
 func newSessionBrowserPage(scope string, snapshot sessionorigin.Snapshot) sessionBrowserPage {
-	page := sessionBrowserPage{scope: scope, unknown: snapshot.UnknownCount, coverageGaps: selectionCoverageGaps(snapshot)}
-	for _, value := range snapshot.Sessions {
-		page.items = append(page.items, value.Metadata)
-		page.classes = append(page.classes, value.Origin.Effective)
+	page := sessionBrowserPage{scope: scope, unknown: snapshot.RootUnknownCount, rootCount: snapshot.RootCounts.Sessions, coverageGaps: selectionCoverageGaps(snapshot)}
+	page.forest = newSessionBrowserForest(snapshot)
+	for _, reason := range sessionTreeCoverageReasons {
+		page.treeGap = page.treeGap || snapshot.RootCoverageGaps[reason] > 0
 	}
+	// Selected sessions without one proven root leave the tree empty. A rescan
+	// is asked for only when a selected row's role has to be read again; links
+	// that are merely unresolved are reported as unavailable, not as stale.
+	noRoot := len(page.forest.top) == 0 && len(snapshot.Sessions) > 0
+	for _, value := range snapshot.Sessions {
+		node := snapshot.Tree.Node(session.TreeKey{Client: value.Client, ID: value.SessionID})
+		page.rescan = page.rescan || noRoot && slices.Contains(node.Warnings, session.TreeReindexRequired)
+	}
+	page.treeGap = page.treeGap || noRoot
+	state := sessionBrowserState{forest: page.forest, expanded: map[session.TreeKey]bool{}}
+	state.rebuild()
+	page.items, page.classes = state.items, state.classes
 	return page
 }
 
@@ -62,6 +85,73 @@ type sessionBrowserState struct {
 	// unavailableScope instead of an invented empty list.
 	untrusted        bool
 	unavailableScope string
+	// forest, expanded and rows carry the session tree. rows is parallel to
+	// items, which then hold only the visible rows.
+	forest    *sessionBrowserForest
+	expanded  map[session.TreeKey]bool
+	rows      []sessionBrowserTreeRow
+	rootCount int
+	treeGap   bool
+	rescan    bool
+}
+
+// rebuild recomputes the visible rows from the forest and the opened branches.
+func (s *sessionBrowserState) rebuild() {
+	if s.forest == nil {
+		return
+	}
+	s.rows = s.forest.visible(s.expanded)
+	s.items, s.classes = make([]session.Metadata, 0, len(s.rows)), make([]string, 0, len(s.rows))
+	for _, row := range s.rows {
+		node := s.forest.nodes[row.key]
+		s.items = append(s.items, node.meta)
+		s.classes = append(s.classes, node.class)
+	}
+}
+
+func (s *sessionBrowserState) selectedKey() (session.TreeKey, bool) {
+	if s.forest == nil || s.selected >= len(s.rows) {
+		return session.TreeKey{}, false
+	}
+	return s.rows[s.selected].key, true
+}
+
+func (s *sessionBrowserState) selectKey(key session.TreeKey) {
+	for index, row := range s.rows {
+		if row.key == key {
+			s.selected = index
+			return
+		}
+	}
+}
+
+// expand opens the selected branch; collapse closes it, or, when it is closed
+// or a leaf, moves to its parent row. Neither changes a leaf or a root's
+// selection when there is nothing to open or close.
+func (s *sessionBrowserState) expand() {
+	key, ok := s.selectedKey()
+	if !ok || !s.rows[s.selected].hasChildren || s.expanded[key] {
+		return
+	}
+	s.expanded[key] = true
+	s.rebuild()
+	s.selectKey(key)
+}
+
+func (s *sessionBrowserState) collapse() {
+	key, ok := s.selectedKey()
+	if !ok {
+		return
+	}
+	if s.rows[s.selected].hasChildren && s.expanded[key] {
+		delete(s.expanded, key)
+		s.rebuild()
+		s.selectKey(key)
+		return
+	}
+	if parent := (session.TreeKey{Client: key.Client, ID: s.forest.tree.Node(key).Parent}); s.rows[s.selected].depth > 0 {
+		s.selectKey(parent)
+	}
 }
 
 func newSessionBrowserState(items []session.Metadata) *sessionBrowserState {
@@ -84,6 +174,15 @@ func (s *sessionBrowserState) replace(page sessionBrowserPage) {
 	}
 	s.items, s.classes, s.scope, s.unknown, s.indexEmpty = page.items, page.classes, page.scope, page.unknown, page.indexEmpty
 	s.coverageGaps = page.coverageGaps
+	s.forest, s.rootCount, s.treeGap, s.rescan = page.forest, page.rootCount, page.treeGap, page.rescan
+	if s.forest != nil {
+		// Opened branches stay opened across scopes; one that this scope does
+		// not contain is simply not drawn.
+		if s.expanded == nil {
+			s.expanded = map[session.TreeKey]bool{}
+		}
+		s.rebuild()
+	}
 	s.selected, s.failedScope = 0, ""
 	s.untrusted, s.unavailableScope = false, ""
 	if previous == nil {
@@ -138,6 +237,10 @@ func (s *sessionBrowserState) apply(key string, viewport int) (open, exit bool) 
 		}
 	case "enter":
 		return len(s.items) > 0, false
+	case "right":
+		s.expand()
+	case "left":
+		s.collapse()
 	case "up":
 		s.selected = max(0, s.selected-1)
 	case "down":
@@ -154,6 +257,11 @@ func (s *sessionBrowserState) apply(key string, viewport int) (open, exit bool) 
 	return false, false
 }
 
+// hasWarning reports whether the single coverage line is shown above the list.
+func (s *sessionBrowserState) hasWarning() bool {
+	return len(s.coverageGaps) > 0 || s.treeGap
+}
+
 func (s *sessionBrowserState) viewport(width, height int) (start, end, size int) {
 	compact := sessionBrowserLayoutFor(sessionBrowserCanvasWidth(width)).compact
 	fixedRows, recordRows := 6, 1
@@ -161,7 +269,7 @@ func (s *sessionBrowserState) viewport(width, height int) (start, end, size int)
 		// The compact header and every compact record use two complete lines.
 		fixedRows, recordRows = 7, 2
 	}
-	if len(s.coverageGaps) > 0 {
+	if s.hasWarning() {
 		// The coverage warning line sits above the list.
 		fixedRows++
 	}
@@ -373,7 +481,11 @@ func runSessionBrowserState(
 		if !open {
 			continue
 		}
-		exitKey, err := runSessionViewerScreen(ctx, input, output, frame, terminal.resized, detailLoad(state.items[state.selected]), p)
+		detail := detailLoad(state.items[state.selected])
+		if key, found := state.selectedKey(); found {
+			detail = withSessionTreeOverview(detail, state.forest.facts(key))
+		}
+		exitKey, err := runSessionViewerScreen(ctx, input, output, frame, terminal.resized, detail, p)
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -406,7 +518,7 @@ func renderSessionBrowser(w io.Writer, width, height int, state *sessionBrowserS
 		p.style("AGENTDECK · SESSIONS", usageColorBrand)+" · "+p.style("INTERACTIVE", usageColorSession)+" · "+p.style("READ ONLY", usageColorSuccess),
 		sessionBrowserSummary(state, p, sessionBrowserCanvasWidth(width)),
 	)
-	if warning := sessionBrowserCoverageWarning(state, p, sessionBrowserCanvasWidth(width)); warning != "" {
+	if warning := sessionBrowserWarningLine(state, p, sessionBrowserCanvasWidth(width)); warning != "" {
 		lines = append(lines, warning)
 	}
 	if state.menuOpen {
@@ -431,10 +543,24 @@ func renderSessionBrowser(w io.Writer, width, height int, state *sessionBrowserS
 		}
 		return sessionViewerWriteFrame(w, lines[:min(len(lines), height+1)], width)
 	}
+	if len(state.items) == 0 && state.rescan {
+		// Selected sessions exist, but no root is proven yet: the relation
+		// facts predate this index. The scope and exit keys stay available.
+		help := "q/esc quit"
+		if state.scope != "" {
+			help = "s scope · q/esc quit"
+		}
+		lines = append(lines, sessionTreeRescanCopy, help)
+		return sessionViewerWriteFrame(w, lines[:min(len(lines), height+1)], width)
+	}
 	if len(state.items) == 0 {
 		empty, recovery := "No indexed sessions.", "Run: agentdeck session scan"
 		if !state.indexEmpty && state.scope != "" && state.scope != sessionorigin.ScopeAll {
 			empty, recovery = fmt.Sprintf("No %s sessions in this selection.", state.scope), "Press s to choose All."
+		} else if !state.indexEmpty && state.treeGap {
+			// Sessions are indexed but none is linked to a root, and no row asks
+			// for a rescan: the notice above says why, and a rescan would not help.
+			empty, recovery = "No session roots in this selection.", ""
 		}
 		help := "q/esc quit"
 		if state.scope != "" {
@@ -443,11 +569,11 @@ func renderSessionBrowser(w io.Writer, width, height int, state *sessionBrowserS
 		if state.failedScope != "" {
 			lines = append(lines, p.style(fmt.Sprintf("Requested scope %s failed; showing %s.", state.failedScope, state.scope), usageColorWarning))
 		}
-		lines = append(lines,
-			p.style(empty, usageColorWarning),
-			recovery,
-			help,
-		)
+		lines = append(lines, p.style(empty, usageColorWarning))
+		if recovery != "" {
+			lines = append(lines, recovery)
+		}
+		lines = append(lines, help)
 		return sessionViewerWriteFrame(w, lines[:min(len(lines), height+1)], width)
 	}
 
@@ -455,16 +581,22 @@ func renderSessionBrowser(w io.Writer, width, height int, state *sessionBrowserS
 	lines = append(lines, sessionBrowserHeader(canvasWidth, p, state.scope != "")...)
 	start, end, _ := state.viewport(width, height)
 	for index := start; index < end; index++ {
-		lines = append(lines, sessionBrowserStyledRows(state.items[index], state.class(index), index == state.selected, canvasWidth, p)...)
+		lines = append(lines, sessionBrowserStyledRows(state.items[index], state.class(index), index == state.selected, canvasWidth, p, state.treeRowAt(index)...)...)
 	}
 	selected := state.items[state.selected]
-	status := sessionBrowserPreview(selected, canvasWidth, p)
+	status := sessionBrowserPreview(selected, canvasWidth, p, state.treeRowAt(state.selected)...)
 	if state.failedScope != "" {
 		status = statsFit(p.style(fmt.Sprintf("Requested scope %s failed; showing %s. esc dismiss · s retry", state.failedScope, state.scope), usageColorWarning), canvasWidth)
 	}
 	help := "↑/↓ select · pgup/pgdn page · home/end · enter open · q/esc quit"
 	if state.scope != "" {
 		help = "↑/↓ select · pgup/pgdn · enter open · s scope · q/esc quit"
+	}
+	if state.forest != nil {
+		help = "↑/↓ select · ←/→ tree · pgup/pgdn · enter open · s scope · q/esc quit"
+		if canvasWidth < 80 {
+			help = "←/→ tree · enter open · s scope · q/esc quit"
+		}
 	}
 	lines = append(lines,
 		status,
@@ -492,7 +624,11 @@ func sessionBrowserSummary(state *sessionBrowserState, p usageTextPrimitives, wi
 	if state.scope == "" {
 		return statsFit(p.style(fmt.Sprintf("%d INDEXED SESSIONS", len(state.items)), usageColorSession)+zone, width)
 	}
-	line := p.style(fmt.Sprintf("%d SESSIONS", len(state.items)), usageColorSession) + " · Scope: " + state.scope
+	count := len(state.items)
+	if state.forest != nil {
+		count = state.rootCount
+	}
+	line := p.style(fmt.Sprintf("%d SESSIONS", count), usageColorSession) + " · Scope: " + state.scope
 	if state.scope != sessionorigin.ScopeAuxiliary {
 		line += fmt.Sprintf(" · %d unknown", state.unknown)
 	}
@@ -524,6 +660,29 @@ func sessionBrowserCoverageWarning(state *sessionBrowserState, p usageTextPrimit
 		}
 	}
 	return p.style(statsFit("PARTIAL coverage: "+reasons, width), usageColorWarning)
+}
+
+// sessionBrowserWarningLine is the one coverage line of the browser. A tree
+// relation gap, a classification gap or both each take exactly one line.
+func sessionBrowserWarningLine(state *sessionBrowserState, p usageTextPrimitives, width int) string {
+	classification := len(state.coverageGaps) > 0
+	switch {
+	case classification && state.treeGap:
+		return p.style(statsFit("PARTIAL: classification and tree coverage", width), usageColorWarning)
+	case state.rescan:
+		return p.style(statsFit(sessionTreeReindexCopy, width), usageColorWarning)
+	case state.treeGap:
+		return p.style(statsFit(sessionTreeLinksCopy, width), usageColorWarning)
+	}
+	return sessionBrowserCoverageWarning(state, p, width)
+}
+
+// treeRowAt is the tree row of a visible item, or nothing for a flat list.
+func (s *sessionBrowserState) treeRowAt(index int) []sessionBrowserTreeRow {
+	if index < 0 || index >= len(s.rows) {
+		return nil
+	}
+	return s.rows[index : index+1]
 }
 
 // readSessionBrowserKeyWhileLoading reads one key while a scope loads. It
@@ -613,7 +772,7 @@ func sessionBrowserHeader(width int, p usageTextPrimitives, scoped ...bool) []st
 	)}
 }
 
-func sessionBrowserStyledRows(item session.Metadata, class string, selected bool, width int, p usageTextPrimitives) []string {
+func sessionBrowserStyledRows(item session.Metadata, class string, selected bool, width int, p usageTextPrimitives, tree ...sessionBrowserTreeRow) []string {
 	prefix := "  "
 	if selected {
 		prefix = p.style("> ", usageColorBrand)
@@ -631,6 +790,9 @@ func sessionBrowserStyledRows(item session.Metadata, class string, selected bool
 	}
 	if layout.compact {
 		available := max(1, width-2)
+		if len(tree) > 0 {
+			id = sessionBrowserCell(tree[0], id, max(1, available-statsVisibleWidth(client)-1))
+		}
 		identity := p.style(statsFit(client+"/"+id, available), sessionClientColor(item.Client))
 		second := sessionBrowserCompactMetadata(item.Client, model, project, last, available, p)
 		return []string{prefix + statsFit(identity, available), "  " + second}
@@ -638,6 +800,9 @@ func sessionBrowserStyledRows(item session.Metadata, class string, selected bool
 	if class != "" && !layout.compact {
 		layout.client += 10
 		layout.project = max(4, layout.project-10)
+	}
+	if len(tree) > 0 {
+		id = sessionBrowserCell(tree[0], id, layout.session)
 	}
 	return []string{prefix + sessionBrowserColumns(
 		[]string{client, id, model, project, last},
@@ -669,11 +834,29 @@ func sessionBrowserColumns(values []string, layout sessionBrowserLayout, colors 
 	return strings.TrimRight(strings.Join(columns, " "), " ")
 }
 
-func sessionBrowserPreview(item session.Metadata, width int, p usageTextPrimitives) string {
+func sessionBrowserPreview(item session.Metadata, width int, p usageTextPrimitives, tree ...sessionBrowserTreeRow) string {
 	client := sessionViewerKnown(item.Client)
 	model := sessionViewerKnown(item.Model)
 	project := sessionProjectLabel(item)
 	last := sessionViewerKnown(renderSessionDocumentTime(item.LastAt))
+	// The title is made safe before it decides the branch: one that is only
+	// whitespace or control characters is no title.
+	title := ""
+	if len(tree) > 0 {
+		title = strings.TrimSpace(terminaloutput.SanitizeTerminalCell(item.Title))
+	}
+	if len(tree) > 0 && (tree[0].depth > 3 || title != "") {
+		// A deep node keeps its depth where the cell had to shorten it, and a
+		// titled node shows the title, cut to the columns on a whole character.
+		parts := []string{p.style("SELECTED", usageColorBrand)}
+		if tree[0].depth > 3 {
+			parts = append(parts, fmt.Sprintf("depth %d", tree[0].depth))
+		}
+		if title != "" {
+			parts = append(parts, title)
+		}
+		return statsFit(strings.Join(parts, " · "), width)
+	}
 	if sessionBrowserLayoutFor(width).compact {
 		separator := " · "
 		fixed := statsVisibleWidth("MODEL ") + statsVisibleWidth(separator) + statsVisibleWidth("PROJECT ")
@@ -687,6 +870,9 @@ func sessionBrowserPreview(item session.Metadata, width int, p usageTextPrimitiv
 	line := p.style("SELECTED", usageColorBrand) + " · " +
 		p.style(client, sessionClientColor(client)) + " · MODEL " + p.style(model, sessionClientColor(client)) +
 		" · PROJECT " + p.style(project, usageColorSuccess) + " · LAST " + p.style(last, usageColorInfo)
+	if len(tree) > 0 && client == "codex" {
+		line += " · Enter then ← for TOKENS"
+	}
 	return statsFit(line, width)
 }
 

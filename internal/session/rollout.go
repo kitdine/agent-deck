@@ -19,7 +19,7 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 	}
 	if found && update.movedFrom == "" && state.identity == src.identity && src.stable && state.size == src.size &&
 		state.modifiedAt == src.modifiedAt && state.changedAt == src.changedAt &&
-		state.priority == int64(src.priority) && state.parserVersion == ParserVersion {
+		state.priority == int64(src.priority) && state.parserVersion == sourceParserVersion(src.client) {
 		if err := ingest.Validate(observation); err != nil {
 			return sourceUpdate{}, false, ingest.SourceFailure(observation, err)
 		}
@@ -43,7 +43,7 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 		}
 		return err
 	}
-	if found && state.parserVersion == ParserVersion {
+	if found && state.parserVersion == sourceParserVersion(src.client) {
 		update.appendOnly, err = canAppendSession(ctx, executor, state, src.client)
 		if err != nil {
 			return sourceUpdate{}, false, err
@@ -92,7 +92,7 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 			multi = multi || result.SessionID != priorID
 		}
 	}
-	encoded, err := json.Marshal(parserContext{Metadata: meta, ProjectPriority: meta.projectPriority, Multi: multi})
+	encoded, err := json.Marshal(parserContext{Metadata: meta, ProjectPriority: meta.projectPriority, Multi: multi, CodexTreeOwner: meta.codexTreeOwner})
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
@@ -103,7 +103,7 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 	}
 	cursor := capture.Cursor + int64(len(partial))
 	tail = packTail(cursor, tail)
-	if !update.sameGeneration && found && state.parserVersion != ParserVersion {
+	if !update.sameGeneration && found && state.parserVersion != sourceParserVersion(src.client) {
 		current := sourceState{identity: src.identity, cursor: cursor, size: src.size, prefixHash: head, tailHash: tail}
 		update.sameGeneration = src.size >= state.size && continues(ctx, src.path, state, current)
 	}
@@ -111,7 +111,7 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 	update.writeState = true
 	update.validateRollout = capture.Validate
 	update.state = sourceState{path: src.path, identity: src.identity, cursor: cursor, size: src.size,
-		modifiedAt: src.modifiedAt, changedAt: src.changedAt, priority: int64(src.priority), parserVersion: ParserVersion,
+		modifiedAt: src.modifiedAt, changedAt: src.changedAt, priority: int64(src.priority), parserVersion: sourceParserVersion(src.client),
 		prefixHash: ingest.PackSessionPrefix(ingest.PackPrefix(head, capture.Complete.Digest, capture.Incomplete),
 			src.identity, state.prefixHash, state.identity, update.appendOnly),
 		tailHash: tail, partial: partial, parserContext: string(encoded)}

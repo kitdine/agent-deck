@@ -461,23 +461,33 @@ func TestAntigravityACPUnreadableRootWarningsDoctorWatchAndPrivacy(t *testing.T)
 			execCmd(passphrase, "--format", "json", "backup", "inspect", archivePath)
 			assertACPArchiveClean(t, archivePath, passphrase, true, forbidden)
 
-			// Verify watch --format ndjson on a fresh state dir emits reason-only event.
+			// Migrate a separate empty store before timing the first watch poll.
+			// With no saved fingerprint, watch still scans the unreadable root.
 			watchState := filepath.Join(root, "watch-state")
+			watchStore, err := store.Open(t.Context(), watchState)
+			if err != nil {
+				t.Fatalf("initialize watch state: %v", err)
+			}
+			if err := watchStore.Close(); err != nil {
+				t.Fatalf("close initial watch state: %v", err)
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
 			writer := &cancelAfterLineWriter{cancel: cancel}
 			var watchErrBuf bytes.Buffer
 			cmd := newRootCommand(bytes.NewReader(nil), writer)
 			cmd.SetErr(&watchErrBuf)
 			cmd.SetContext(ctx)
 			cmd.SetArgs([]string{"--state-dir", watchState, "--format", "ndjson", "watch", "--domains", "usage", "--interval", "10ms"})
-			err := cmd.Execute()
-			cancel()
-			if err != nil {
+			if err := cmd.Execute(); err != nil {
 				t.Fatalf("watch unreadable: %v stderr=%q", err, watchErrBuf.String())
 			}
 			line := bytes.TrimSpace(writer.Bytes())
 			assertNoACPForbiddenBytes(t, "watch ndjson stdout", line, forbidden)
 			assertNoACPForbiddenBytes(t, "watch ndjson stderr", watchErrBuf.Bytes(), forbidden)
+			if len(line) == 0 {
+				t.Fatalf("watch emitted no NDJSON: context=%v stderr=%q", ctx.Err(), watchErrBuf.String())
+			}
 			if bytes.Contains(line, []byte(".agentdeck-acp")) || bytes.Contains(line, []byte(platform.AntigravityACPRootName)) {
 				t.Fatalf("watch event leaked path/record key: %s", line)
 			}

@@ -2750,6 +2750,7 @@ type sessionShowPage struct {
 	sessionShowResult
 	Usage             *usage.SessionSummary         `json:"usage,omitempty"`
 	Invocations       []usage.SessionInvocation     `json:"invocations,omitempty"`
+	SessionTree       *sessionTreeDTO               `json:"session_tree,omitempty"`
 	Pagination        map[string]session.Pagination `json:"pagination,omitempty"`
 	NextCommand       string                        `json:"-"`
 	ActivityRequested bool                          `json:"-"`
@@ -3033,7 +3034,19 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 			input := opts.stdin.(*os.File)
 			output := opts.stdout.(*os.File)
 			service, _ := sessionUsageFromContext(ctx)
-			if err := runSessionViewer(ctx, input, output, newSessionViewerLoad(ctx, s, metadata, service), opts.noColor); err != nil {
+			load := newSessionViewerLoad(ctx, s, metadata, service)
+			if metadata.Client == "codex" {
+				// The overview adds the node's role and relations from the
+				// same read-only selection the browser uses. When it cannot
+				// be read the overview simply omits them.
+				reader := openSessionSelectionReader(ctx, stateRoot, s)
+				snapshot, selectErr := reader.selectSessions(ctx, sessionorigin.Selection{Scope: sessionorigin.ScopeAll}, nil)
+				reader.Close()
+				if selectErr == nil {
+					load = withSessionTreeOverview(load, newSessionTreeFacts(snapshot.Tree, session.TreeKey{Client: metadata.Client, ID: metadata.SessionID}, snapshot.TreeScope(metadata.Client, metadata.SessionID)))
+				}
+			}
+			if err := runSessionViewer(ctx, input, output, load, opts.noColor); err != nil {
 				return nil, err
 			}
 			return sessionViewerCompleted{}, nil
@@ -3101,12 +3114,13 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				return nil, usageErr
 			}
 			invocations = pageInvocations
+			fillSessionTreeScope(summary.SessionTree, sessionTreeScopeOf(ctx, opts), client, args[0])
 			sessionUsage = &summary
 			invocationPagination = session.Pagination{Page: page.Page, Limit: page.Limit, Total: page.Total, Shown: page.Shown, HasMore: page.HasMore, NextPage: page.NextPage}
 		}
 		if opts.format == "json" && !pagingExplicit {
 			if showTokens || (showActivity && activityWarning != "") || sourceStale {
-				return sessionShowPage{sessionShowResult: newSessionShowResult(result), Usage: sessionUsage, Invocations: invocations, ActivityRequested: showActivity, ActivityWarning: activityWarning, SourceStale: sourceStale}, nil
+				return withSessionTreeCoverage(sessionShowPage{sessionShowResult: newSessionShowResult(result), Usage: sessionUsage, Invocations: invocations, ActivityRequested: showActivity, ActivityWarning: activityWarning, SourceStale: sourceStale}), nil
 			}
 			return newSessionShowResult(result), nil
 		}
@@ -3124,7 +3138,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				nextPagination = invocationPagination
 			}
 		}
-		return sessionShowPage{sessionShowResult: newSessionShowResult(result), Usage: sessionUsage, Invocations: invocations, Pagination: pagination, NextCommand: sessionNextCommand(opts.stateDir, "show", client, args[0], showActivity, showTokens, nextPagination), ActivityRequested: showActivity, ActivityWarning: activityWarning, SourceStale: sourceStale}, nil
+		return withSessionTreeCoverage(sessionShowPage{sessionShowResult: newSessionShowResult(result), Usage: sessionUsage, Invocations: invocations, Pagination: pagination, NextCommand: sessionNextCommand(opts.stateDir, "show", client, args[0], showActivity, showTokens, nextPagination), ActivityRequested: showActivity, ActivityWarning: activityWarning, SourceStale: sourceStale}), nil
 	})}
 	show.Flags().StringVar(&showClient, "client", "", "Session client")
 	show.Flags().BoolVar(&showActivity, "activity", false, "Show safe tool activity metadata from the source log")
@@ -4429,8 +4443,15 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		stats,
 		signals,
 		&cobra.Command{Use: "sessions", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
-			data, err := s.Sessions(ctx)
-			return data, false, nil, err
+			rows, err := s.ReadSessionRows(ctx, usage.SessionRowsOptions{})
+			if err != nil {
+				return nil, false, nil, err
+			}
+			scope := sessionTreeScopeOf(ctx, opts)
+			for index := range rows.Sessions {
+				fillSessionTreeScope(rows.Sessions[index].SessionTree, scope, rows.Sessions[index].Client, rows.Sessions[index].SessionID)
+			}
+			return newUsageSessionsReport(rows), rows.Partial, rows.Warnings, nil
 		})},
 		&cobra.Command{Use: "diagnose", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
 			data, err := s.Diagnose(ctx)
@@ -4823,10 +4844,12 @@ func newRunCommand(opts *commandOptions) *cobra.Command {
 }
 
 func writeResult(w io.Writer, format, command string, data any, quiet ...bool) error {
+	data, coverage := unwrapEnvelopeCoverage(data)
 	data, selection := unwrapSessionSelection(data)
 	data, resource := unwrapTextResource(data)
 	if format == "json" {
 		envelope := output.New(command, data, time.Now())
+		coverage.apply(&envelope)
 		if selection != nil {
 			envelope.SessionSelection = selection
 			envelope.Partial, envelope.Warnings = selection.withCoverage(envelope.Partial, envelope.Warnings)
@@ -5939,6 +5962,8 @@ func renderUsageTextWithOptions(w io.Writer, command string, data any, renderOpt
 		return renderUsageFamilySummary(w, v, renderOptions)
 	case []usage.SessionSummary:
 		return renderUsageFamilySessions(w, v, renderOptions)
+	case usageSessionsReport:
+		return renderUsageSessionsReport(w, v, renderOptions)
 	default:
 		return fmt.Errorf("no usage text renderer for %s (%T)", command, data)
 	}
