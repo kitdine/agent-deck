@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/store"
@@ -366,54 +367,69 @@ func TestStatusLineCaptureComparesCurrentSubscriptionBaseline(t *testing.T) {
 }
 
 func TestStatusLineCaptureContendsWithClaudeIdentityRefresh(t *testing.T) {
-	ctx, s, lock, root := newIdentityStore(t)
-	captureCore, err := store.Open(ctx, root)
-	if err != nil {
-		t.Fatal(err)
+	// Run under a virtual clock so -race and host CPU load cannot exhaust
+	// RecordStatusLineCapture's 200ms write budget (or ApplyClaudeIdentity's
+	// 1s refresh budget) during connection reopen or uncontended SQL work.
+	// Drain process-wide read pools at the bubble boundary because store.Open
+	// primes the serving read pool inside the bubble.
+	if err := store.CloseReadPools(); err != nil {
+		t.Fatalf("close previous read pools: %v", err)
 	}
-	defer captureCore.Close()
-	capture := NewStore(captureCore.DB)
-	at := time.Now().UTC()
-	first := startIdentityCycle(t, ctx, s, lock, at)
-	oldAccount := syntheticClaudeIdentity(1, 2)
-	identity, err := s.ApplyClaudeIdentity(ctx, first, oldAccount, time.Time{}, time.Time{}, func(context.Context, Generation) error { return nil })
-	requireQuotaOutcome(t, identity.Outcome, err, WriteCommitted)
-	second := startIdentityCycle(t, ctx, s, lock, at.Add(time.Second))
-	invalidating := make(chan struct{})
-	captureDone := make(chan struct{})
-	type result struct {
-		out WriteOutcome
-		err error
-	}
-	refreshed := make(chan result, 1)
-	go func() {
-		id, err := s.ApplyClaudeIdentity(ctx, second, syntheticClaudeIdentity(1, 3), time.Time{}, time.Time{}, func(context.Context, Generation) error {
-			close(invalidating)
-			// Hold the actual refresh transaction until the independently
-			// opened capture connection has reached its write deadline.
-			<-captureDone
-			return nil
-		})
-		refreshed <- result{id.Outcome, err}
-	}()
-	select {
-	case id := <-refreshed:
-		t.Fatalf("refresh finished without opening its invalidation transaction: %+v", id)
-	case <-invalidating:
-	}
-	windows := []Observation{{WindowKey: ClaudeWindowFiveHour, UsedPercent: 30}}
-	out, captureErr := capture.RecordStatusLineCapture(ctx, at, nil, windows, oldAccount.claude)
-	close(captureDone)
-	id := <-refreshed
-	requireQuotaOutcome(t, id.out, id.err, WriteCommitted)
-	if out != WriteUnresolved || captureErr == nil {
-		t.Fatalf("capture unexpectedly wrote through refresh transaction: %v, %v", out, captureErr)
-	}
-	out, err = capture.RecordStatusLineCapture(ctx, at, nil, windows, oldAccount.claude)
-	requireQuotaOutcome(t, out, err, WriteDropped)
-	if got, err := capture.Windows(ctx, ClientClaude); err != nil || len(got) != 0 {
-		t.Fatalf("old account crossed the generation boundary: %+v, %v", got, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		defer func() {
+			if err := store.CloseReadPools(); err != nil {
+				t.Errorf("close capture read pools: %v", err)
+			}
+		}()
+		ctx, s, lock, root := newIdentityStore(t)
+		captureCore, err := store.Open(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer captureCore.Close()
+		capture := NewStore(captureCore.DB)
+		at := time.Now().UTC()
+		first := startIdentityCycle(t, ctx, s, lock, at)
+		oldAccount := syntheticClaudeIdentity(1, 2)
+		identity, err := s.ApplyClaudeIdentity(ctx, first, oldAccount, time.Time{}, time.Time{}, func(context.Context, Generation) error { return nil })
+		requireQuotaOutcome(t, identity.Outcome, err, WriteCommitted)
+		second := startIdentityCycle(t, ctx, s, lock, at.Add(time.Second))
+		invalidating := make(chan struct{})
+		captureDone := make(chan struct{})
+		type result struct {
+			out WriteOutcome
+			err error
+		}
+		refreshed := make(chan result, 1)
+		go func() {
+			id, err := s.ApplyClaudeIdentity(ctx, second, syntheticClaudeIdentity(1, 3), time.Time{}, time.Time{}, func(context.Context, Generation) error {
+				close(invalidating)
+				// Hold the actual refresh transaction until the independently
+				// opened capture connection has reached its write deadline.
+				<-captureDone
+				return nil
+			})
+			refreshed <- result{id.Outcome, err}
+		}()
+		select {
+		case id := <-refreshed:
+			t.Fatalf("refresh finished without opening its invalidation transaction: %+v", id)
+		case <-invalidating:
+		}
+		windows := []Observation{{WindowKey: ClaudeWindowFiveHour, UsedPercent: 30}}
+		out, captureErr := capture.RecordStatusLineCapture(ctx, at, nil, windows, oldAccount.claude)
+		close(captureDone)
+		id := <-refreshed
+		requireQuotaOutcome(t, id.out, id.err, WriteCommitted)
+		if out != WriteUnresolved || captureErr == nil {
+			t.Fatalf("capture unexpectedly wrote through refresh transaction: %v, %v", out, captureErr)
+		}
+		out, err = capture.RecordStatusLineCapture(ctx, at, nil, windows, oldAccount.claude)
+		requireQuotaOutcome(t, out, err, WriteDropped)
+		if got, err := capture.Windows(ctx, ClientClaude); err != nil || len(got) != 0 {
+			t.Fatalf("old account crossed the generation boundary: %+v, %v", got, err)
+		}
+	})
 }
 
 // CLQ-T3-R1-F1: repeatedly reading an old cache must not rewind the envelope

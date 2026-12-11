@@ -1412,23 +1412,44 @@ health group these sources by category and reason, with a count and without
 transcript text.
 
 **Antigravity sources.** Antigravity usage and sessions come from three native
-roots under the confirmed physical home: `.gemini/antigravity-cli` (CLI),
-`.gemini/antigravity` (App 2.0), and `.gemini/antigravity-ide` (IDE). Admission
+roots under the confirmed physical home—`.gemini/antigravity-cli` (CLI),
+`.gemini/antigravity` (App 2.0), and `.gemini/antigravity-ide` (IDE)—plus each
+T3 ACP instance root at `.t3/userdata/providers/antigravity/<instance>/antigravity-acp`.
+ACP instances are enumerated afresh on every discovery, deletion check, and
+watch fingerprint by listing direct entries of
+`.t3/userdata/providers/antigravity` without following links; instance directory
+names must be 1–128 characters from `[A-Za-z0-9._-]` not starting with `.`,
+entries are capped at 256 (exceeding the cap reads no ACP root and marks partial
+coverage), and admitted ACP roots are capped at 64 in ascending name order
+(exceeding the cap reads the first 64 and marks partial coverage). Admission
 walks each component from the home directory and rejects empty components,
 `..`, symbolic links, unexpected file types, out-of-bounds targets, and roots
-chosen through `GEMINI_HOME`, `ANTIGRAVITY_*`, or `AGY_*`; it rechecks on open.
-Only the named files are read. The standalone Gemini CLI's top-level settings,
-credentials, accounts, state, projects, and trusted-folder files and anything
-resolving into a T3 ACP root are excluded. The conversation database is used
-only to complete transcript responses under the rules below. Each root's
-`conversation_summaries.db` is read through a read-only
-snapshot of explicit columns of `conversation_summaries`; the main file and
-existing `-wal`/`-shm` sidecars pass the same admission, no sidecar is created
-and no checkpoint runs, and an active database without a trusted sidecar is
-temporarily unreadable rather than opened `immutable`. An `app_data_dir` value
-may name a root by its absolute path or its fixed directory name, such as
-`antigravity-cli`. Both forms resolve to an admitted root under the physical
-home. Calls come from
+chosen through `GEMINI_HOME`, `ANTIGRAVITY_*`, `AGY_*`, or `T3CODE_HOME`; it
+rechecks on open. Only the named files are read: inside an ACP root only
+`conversation_summaries.db` (and existing `-wal`/`-shm` sidecars),
+`brain/<conversation_id>/.system_generated/logs/{transcript.jsonl,transcript_full.jsonl}`,
+and `conversations/<conversation_id>.db` (and sidecars) for completion are
+admitted. The standalone Gemini CLI's top-level settings, credentials, accounts,
+state, projects, and trusted-folder files, and all T3 or ACP content outside
+that allowlist (including ACP `settings.json`, `cache/`, `installation_id`,
+`daemon/`, `mcp/`, `log/`, and sibling T3 state), are excluded. Root-level
+unreadable records for ACP use a fixed container-level record key
+(`.agentdeck-acp/antigravity-acp` under the container) for container issues and
+an irreversible instance-level record key derived from the instance entry's
+normalized device and inode (without the instance directory name) for instance
+issues, so the instance directory name never enters derived storage,
+diagnostics, or backups.
+The conversation database is used only to complete transcript responses under
+the rules below. Each root's `conversation_summaries.db` is read through a
+read-only snapshot of explicit columns of `conversation_summaries`; the main
+file and existing `-wal`/`-shm` sidecars pass the same admission, no sidecar is
+created and no checkpoint runs, and an active database without a trusted sidecar
+is temporarily unreadable rather than opened `immutable`. An `app_data_dir`
+value in a native summary may be empty or name an admitted native root by its
+absolute path or its fixed directory name, such as `antigravity-cli`, and cannot
+target an ACP root; in an ACP summary it may be empty, `antigravity-acp`, or
+that root's own absolute path, resolving only to that root, and any other value
+makes that summary database unreadable. Calls come from
 `<app-data-dir>/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`;
 the sibling `transcript_full.jsonl` is used only when the main log is
 unavailable and its shape is recognized, and to recover torn lines as described
@@ -1468,7 +1489,8 @@ Each valid `PLANNER_RESPONSE` step is one call keyed by
 `antigravity\x00<conversation_id>\x00<step_index>`, independent of root, log
 file, offset, or mtime, so copies across roots, the main/fallback handover, and
 replays count once; among copies the main log wins, then CLI, App, IDE, then
-the canonical path. `CHECKPOINT` totals are never usage events. A call keeps
+admitted ACP instances in ascending instance-directory name order, then the
+canonical path. `CHECKPOINT` totals are never usage events. A call keeps
 its raw model, UTC `created_at`, and verified non-negative tokens: plain input
 is `input_tokens`, cache read is `cache_read_tokens`, output is
 `output_tokens`, and cache write is zero; logical input and the context band
@@ -1544,10 +1566,19 @@ existing work-signal categories: `read_file`, `view_file`,
 `other`. Raw arguments, commands, paths, and results are discarded after the
 salted file digest is derived. A change to a summary, sidecar, or log during a
 read does not advance the cursor and marks partial coverage. A source removed
-by `agy conversations clean|compact` or by hand leaves the session index only
-when every admitted location confirms the removal; confirmed historical usage
-and pricing evidence stay, and a temporarily unreadable source keeps its
-previous facts. Usage, session, and extension readers accept `antigravity`
+by `agy conversations clean|compact`, by hand, or by deleting an ACP instance
+leaves the session index only when the round has no Antigravity root-level
+unreadable record, a fresh root enumeration at removal time is complete without
+issues or truncation, every enumerated root confirms both logs and summary rows
+are absent, and the deletion proof re-enumerates with the same digest before
+commit; once confirmed, sessions present only in a removed ACP instance leave
+the session index while confirmed historical usage and pricing evidence stay,
+and a temporarily unreadable source keeps its previous facts. Failure isolation
+is scoped by root family: a failure in one ACP root affects only that root's own
+conversations and conversations with a readable log replica under that root,
+leaving native conversations and other ACP instances unchanged (except that any
+root-level failure defers removals and summary-only rewrites until a complete
+round). Usage, session, and extension readers accept `antigravity`
 wherever they accept a client, including `usage stats|signals --client`.
 
 **Antigravity pricing.** Pricing looks up the full raw slug and current
@@ -1559,14 +1590,15 @@ to `gemini-flash-latest` and `gemini-pro-orchestrator-g1-pro` to
 `gemini-pro-latest` map two Antigravity agent names by name; they are the
 user's decision of 2026-12-07, not vendor-published aliases. A match must resolve to
 one supported first-party vendor (`google`, `anthropic`, `openai`, and so on)
-with a rate valid at the call time. Every Antigravity call, past ones
-included, is attributed to the built-in `official` provider with `exact`
-quality and the `effective_route` reason, as the native sign-in of the other
-clients is. Its billing channel is `personal_subscription`, which shows the
-API-equivalent amount, unless native evidence bound to the call proves an API
-key (`modelProvider == "gemini"`), which is `api_key`. Current settings, file
-mtimes, and current account digests are no evidence of an API key for a past
-call. AgentDeck does not switch Antigravity to an API key or another provider.
+with a rate valid at the call time. Every Antigravity call, past ones and T3
+ACP calls included, is attributed to the built-in `official` provider with
+`exact` quality and the `effective_route` reason, as the native sign-in of the
+other clients is. Its billing channel is `personal_subscription`, which shows
+the API-equivalent amount, unless native evidence bound to the call proves an
+API key (`modelProvider == "gemini"`), which is `api_key`. Current settings, T3
+authentication configuration (`t3-runtime-modes.json` or ACP `settings.json`),
+file mtimes, and current account digests are no evidence of an API key for a
+past call. AgentDeck does not switch Antigravity to an API key or another provider.
 The ChatGPT subscription policy applies only to Codex
 calls, so an Antigravity call to an OpenAI model uses the API-equivalent rate.
 Models without a trusted rate keep their usage and appear in
@@ -2015,6 +2047,38 @@ does not increment `source_resets` and preserves valid event-to-run bindings and
 exact-run source ranges, while a detected mutation continues to invalidate
 bindings whose byte ranges can no longer be trusted. Text `--quiet` still emits
 partial rebuild warnings and suppresses only a complete warning-free success.
+
+The JSON counts of `usage scan` and `usage rebuild` also include `replaced`,
+`removed`, `unsupported`, and, when it is not zero, `native_conflicts`. Text
+output shows none of these four. `replaced` counts
+every stored event the scan changed, the same events `updated` counts, plus
+each already checkpointed Codex or Claude source that was read again from its
+start because its content was reset, its parser version changed, or a rebuild
+forced it; an Antigravity source adds to it only through updated events.
+`removed` is always zero: a source that disappears keeps its committed usage
+facts, and sessions leaving the session index are counted by the session
+scan's own `removed`. `unsupported` is not the sum of the other categories.
+For a Codex or Claude record it increases together with `unsupported_usage`,
+for a record that looks like usage but cannot be parsed into an event, so for
+these clients the two are equal; `ignored_non_usage` and `malformed` records
+never add to it. For Antigravity it counts each `PLANNER_RESPONSE` without a
+valid `created_at` or `step_index`, which is skipped and not counted as a call;
+Antigravity records never add to `unsupported_usage` or `ignored_non_usage`.
+`native_conflicts` counts Antigravity step evidence that
+cannot be reconciled: one for each source whose selected log disagrees with an
+admitted cross-root replica on a step's time, model, or token counts, whose
+replica disagrees with the generation record a step would be completed from,
+or whose agreement cannot be verified because the selected log exceeds the
+256 MiB evidence limit while a replica exists; and one
+for each step whose time, model, token counts, or pricing selectors differ from
+the call already stored under the same key. The stored call keeps its values,
+and the later step is rejected together with its tool calls and work signals;
+steps that do not conflict are still published. A source with any conflict
+keeps no usage checkpoint and no coverage for that generation, is reported as
+an unreadable `transcript` source with `source_unreadable`, and is read again
+from its start on every scan, so `watch` keeps retrying it on the next poll.
+`usage rebuild` reports such a source as `usage_source_rebuild_failed` and adds
+none of its counts.
 
 `usage summary` without an argument covers all history. The `daily`, `weekly`,
 and `monthly` shortcuts cover today, the current Monday-based week, and the
@@ -2938,11 +3002,16 @@ write action; it holds no state of its own that matters.
   Antigravity reads only local state. Only a person's pointer or VoiceOver
   activation of the header refresh button sends `--manual`, once per action;
   merging never upgrades a request to that priority, and the permission is
-  consumed by one manual cycle. FSEvents for Antigravity watch the three roots'
-  summary databases and sidecars, the two admitted log names, and the CLI
-  root's `settings.json` and `cache/onboarding.json`, plus the nearest existing
-  ancestor for creation. The event handler checks local sources and may queue
-  a source-change full refresh, which follows the shared periodic quota gate.
+  consumed by one manual cycle. FSEvents for Antigravity watch the three native
+  roots' summary databases and sidecars, the two admitted log names, and the CLI
+  root's `settings.json` and `cache/onboarding.json`, plus the T3 ACP container
+  and admitted ACP roots' summary databases, sidecars, two admitted log names,
+  and discovery directory hierarchy (plus the nearest existing ancestor for
+  creation). Native events check local sources and may trigger a local quota
+  re-check; ACP file events, directory events, and container-only dropped events
+  request source changes only and never trigger a direct local quota re-check,
+  and any queued source-change full refresh follows the shared periodic quota
+  gate.
 - **Menu-bar surface.** Quota, usage, breakdown, attribution, and sessions share
   one header, a notice strip, and a footer with the published Codex and Claude
   Provider summary and Health. The header's Provider button opens a search-first
@@ -3552,7 +3621,9 @@ from the entry, and entries with the same ID and the same content are one item;
 the two user MCP files are one layer. Entries of one layer that differ, and the
 same ID in different project layers, keep `duplicate_id`. `GEMINI.md`, `AGENTS.md`, `.agents/rules/*`,
 and `hooks.json` are native instructions or lifecycle configuration, not
-extension kinds, and the standalone Gemini CLI and ACP paths are excluded.
+extension kinds, and the standalone Gemini CLI and ACP paths are excluded (this
+ACP exclusion applies to extension inventory only, while usage and session
+sources admit the ACP allowlist).
 Without a verified native toggle every item is `read-only`. `extension list
 --client antigravity` filters, `scan` and `doctor` include every supported
 client, and `show` takes the full ID. Scanning starts no extension or MCP
@@ -3568,8 +3639,11 @@ that performs incremental usage, session, and extension scans at a configurable
 interval and exits when the process is stopped. With `--format ndjson`, it emits
 versioned change events for future GUI consumption. Events identify the changed
 domain and scan result but never include native configuration content or session
-text. Watch covers the three Antigravity roots through the same native source
-discovery and admission as scans and never starts a quota command.
+text. Watch covers all admitted Antigravity roots (the three native roots and
+enumerated T3 ACP instance roots) through the same native source discovery and
+admission as scans, never starts a quota command, and bounds retries for stable
+root-level problems so `watch` reports `source_unreadable` without rescanning
+until the problem state changes.
 
 Watch persists only source metadata fingerprints. On process restart it reads
 those fingerprints through the core database's read-only path and opens write
@@ -4546,6 +4620,7 @@ here changes; do not create a dated copy of this file.
 | Version | Date | Contract change |
 | --- | --- | --- |
 | 48 | 2026-12-10 | Counts Codex rollout responses by verified execution, reconciles native and legacy representations and Guardian requester subtotals, and publishes typed session trees with additive CLI JSON and explicit coverage. Scope follows the verified root for linked Codex nodes. Usage statistics, desktop project and recent selections, and the Widget summary use verified root counts where specified. |
+| 47 | 2026-12-09 | Admits T3 ACP Antigravity instance roots (`.t3/userdata/providers/antigravity/<instance>/antigravity-acp`) as usage and session sources under bounded enumeration (256 entries, 64 roots), the transcript/summary/completion allowlist, root-family `app_data_dir` and failure isolation, complete-enumeration deletion invariants, fixed container-level and irreversible instance-level root record keys that keep instance directory names out of derived storage and outputs, and bounded `watch` retries for stable root-level problems. ACP calls use the same `official` / `personal_subscription` pricing without reading T3 auth config; ACP FSEvents request source refreshes only and never direct local quota re-checks; extension inventory, quota probing, StatusLine, executable discovery, and portable backups remain unchanged. The `usage scan` and `usage rebuild` counts `replaced`, `removed`, `unsupported`, and `native_conflicts` are defined as the scan already counts them, including that a source with an Antigravity conflict keeps the call stored first, writes no usage checkpoint, and is read again on every scan; `unsupported` is no longer described as the sum of the usage categories. |
 | 46 | 2026-12-08 | Antigravity's official usage read is admitted by response structure instead of a per-version shape registry: `agy --version` only decides whether the `usage` subcommand exists, a signed-out client recovers on a manual read that returns a usable window, the four known buckets carry names and spans, and an epoch reset is unreported. `plan_tier` is stored from StatusLine and may hold single spaces for Antigravity sources. A LaunchServices conflict in a completely read source is reported even when the other source is incomplete. `doctor --full` reports usage without a model name as the informational `model_not_recorded` instead of an unpriced model, and two user-specified aliases price Antigravity agent names. The Cask uninstall script no longer unregisters the Widget during a Homebrew upgrade, reinstall or install of an installed Cask. An Antigravity usage reading keeps the account proven for its generation instead of losing attribution after every read; this replaces the rule that a reading without a comparable account never borrows one. |
 | 45 | 2026-12-07 | A locked core open of a WAL-mode store reads the stored version through a hard link and a copy of the log in a lock-free child process instead of copying the main file, and log growth alone no longer fails it. The Antigravity StatusLine fingerprint compares content, not bytes. Antigravity usage is attributed to the built-in `official` provider on the `personal_subscription` channel unless a call proves an API key, replacing the unattributed route and the `unknown` channel. Antigravity records take visible text from `content` when `text` is absent, and a torn line whose step the full log still holds is recovered. Within one Antigravity extension layer a directory and its configuration entry, and entries with the same content, are one item. The quota delivery binding and the Antigravity StatusLine record identify their file and state root by inode alone, because a volume's device number can differ after a restart. `doctor` adds `antigravity_capture`, `claude_quota_delivery` and `antigravity_quota_delivery`. Source identities use the device number recorded on the state root, so a restart that changes the volume's number no longer makes every source look replaced. |
 | 44 | 2026-12-06 | An Antigravity log line that is complete but not valid JSON is skipped, typically a record written without its head; whatever it carried is not counted, the surrounding records are kept, and `usage scan` counts it as `malformed`. A full read of a log with such a line and no recognized record stays unreadable, as does a log file with such a line that no longer begins with the content published from that same file, and a log with a line over the per-record bound. Previously one such line made the whole log unreadable on every scan. |

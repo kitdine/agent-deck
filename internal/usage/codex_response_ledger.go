@@ -427,6 +427,7 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 		}
 		p.r["imported"] += imported
 		p.r["updated"] += updated
+		p.r["replaced"] += updated
 		for _, e := range fresh {
 			affected["codex\x00"+e.SessionID] = [2]string{"codex", e.SessionID}
 		}
@@ -539,10 +540,11 @@ SET session_id=?,event_id=?,run_id=NULL WHERE event_key=?`, e.SessionID, e.Event
 		if !exists {
 			stats["imported"]++
 		} else if rowChanged || factsChanged || move {
+			// replaced counts every event updated counts, a change that only
+			// completes its facts included; whole-source rereads are added
+			// once per source where the reread is decided.
 			stats["updated"]++
-			if rowChanged || move {
-				stats["replaced"]++
-			}
+			stats["replaced"]++
 		}
 		if (!exists || move) && e.Facts.codexResponse.Measured && e.Facts.codexResponse.Scope == codexExecution {
 			if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO usage_run_bindings(event_key,run_id)

@@ -115,7 +115,8 @@ func readFailureReason(err error) string {
 }
 
 // NeedsRetry reports whether a partial scan should run again although no
-// source changes: some failure is not a remembered content failure.
+// source changes: some failure is neither a remembered content failure nor one
+// whose retry a stable Antigravity root problem bounds.
 func NeedsRetry(err error) bool {
 	for _, failure := range SourceFailures(err) {
 		if !failure.Remembered {
@@ -196,9 +197,12 @@ func (c *FailureCache) Remember(src Source, err error, home string, replay bool)
 	}
 	failure := SourceFailures(err)[0]
 	var content *rolloutContentError
-	failure.Remembered = failure.Remembered || errors.As(failure.Err, &content)
+	failure.Remembered = failure.Remembered || errors.As(failure.Err, &content) || antigravityRemembered(failure.Err)
+	// A deferred summary rewrite keeps the same source generation once the root
+	// recovers, so its entry must not short-circuit the next attempt.
+	retry := !failure.Remembered || errors.Is(failure.Err, errAntigravityRewriteDeferred)
 	c.mu.Lock()
-	c.byPath[src.Path] = FailedGeneration{Generation: failureGeneration(src), Issue: failure.Issue(home), Replay: replay || c.byPath[src.Path].Replay, Retry: !failure.Remembered}
+	c.byPath[src.Path] = FailedGeneration{Generation: failureGeneration(src), Issue: failure.Issue(home), Replay: replay || c.byPath[src.Path].Replay, Retry: retry}
 	c.mu.Unlock()
 }
 

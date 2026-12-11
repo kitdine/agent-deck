@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +50,9 @@ type AntigravitySource struct {
 	observation Source
 	fallback    bool
 	logsAbsent  bool
+	// rewriteDeferred marks logs absent from every enumerated root while
+	// another root failed: the rewrite waits for a round without failures.
+	rewriteDeferred bool
 }
 
 func observeAntigravity(paths platform.AntigravityPaths, path string) (Source, error) {
@@ -93,6 +97,86 @@ func (a *AntigravitySource) validate() error {
 type antigravityCandidate struct {
 	summary AntigravitySummary
 	root    string
+	family  string
+}
+
+// antigravityHeldIdentity marks a committed conversation kept only because a
+// root-level problem recorded in the same discovery blocks its removal.
+const antigravityHeldIdentity = "unreadable:held"
+
+type antigravityError struct {
+	text string
+	err  error
+}
+
+func (e *antigravityError) Error() string { return e.text }
+func (e *antigravityError) Unwrap() error { return e.err }
+
+// errAntigravityHeld is the read error of a held conversation. Its retry is
+// decided by the root-level record of the same round.
+var errAntigravityHeld error = &antigravityError{"Antigravity conversation held behind an unreadable root", errAntigravitySummary}
+
+// errAntigravityRewriteDeferred rejects a summary rewrite only because some
+// root failed this round; the logs were absent from every enumerated root.
+var errAntigravityRewriteDeferred error = &antigravityError{"Antigravity summary rewrite deferred by an unreadable root", ErrSourceChanged}
+
+// antigravityRootError is a root-level enumeration problem. It never carries a
+// filesystem path, and a stable problem is remembered until its state changes.
+type antigravityRootError struct {
+	err    error
+	stable bool
+}
+
+func (e *antigravityRootError) Error() string { return e.err.Error() }
+func (e *antigravityRootError) Unwrap() error { return e.err }
+
+// antigravityRemembered reports a failure whose retry is bounded by the state of
+// a root-level problem rather than repeated on every scan.
+func antigravityRemembered(err error) bool {
+	var root *antigravityRootError
+	return errors.As(err, &root) && root.stable || errors.Is(err, errAntigravityHeld) || errors.Is(err, errAntigravityRewriteDeferred)
+}
+
+// antigravityRootRecords reports enumeration problems by record key, one record
+// per key. The identity carries the categories, so the remembered generation
+// changes with the kind of problem.
+func antigravityRootRecords(enum platform.AntigravityRootEnumeration) []Source {
+	byKey := make(map[string][]platform.AntigravityRootIssue)
+	var keys []string
+	for _, issue := range enum.Issues {
+		if _, found := byKey[issue.RecordKey]; !found {
+			keys = append(keys, issue.RecordKey)
+		}
+		byKey[issue.RecordKey] = append(byKey[issue.RecordKey], issue)
+	}
+	sources := make([]Source, 0, len(keys))
+	for _, key := range keys {
+		issues := byKey[key]
+		stable, cause := true, issues[0].Err
+		var categories []string
+		for _, issue := range issues {
+			if !issue.Stable && stable {
+				stable, cause = false, issue.Err
+			}
+			if !slices.Contains(categories, issue.Category) {
+				categories = append(categories, issue.Category)
+			}
+		}
+		slices.Sort(categories)
+		sources = append(sources, Source{Client: Antigravity, Path: key, Identity: "unreadable:" + strings.Join(categories, ","),
+			ReadError: &antigravityRootError{err: cause, stable: stable}})
+	}
+	return sources
+}
+
+// antigravityRecordError removes the pathname that a file operation attached to
+// a summary failure. A root-level record must not carry the real root path.
+func antigravityRecordError(err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return pathErr.Err
+	}
+	return err
 }
 
 func discoverAntigravity(home string) []Source {
@@ -103,69 +187,119 @@ func discoverAntigravity(home string) []Source {
 		}
 		return []Source{antigravityUnreadable(filepath.Join(home, ".gemini"), err)}
 	}
-	roots := paths.Roots()
-	generations := make(map[string]Source)
+	enum := paths.EnumerateRoots()
+	roots := enum.Roots
+	nativeRoots := paths.Roots()
+	sources := antigravityRootRecords(enum)
+	// Any root problem keeps removals and summary rewrites for a later round.
+	failed := len(enum.Issues) > 0 || enum.Truncated
+	var nativeErr error
+	failedACP := make(map[string]bool)
+	observations := make(map[string]map[string]Source)
 	candidates := make(map[string][]antigravityCandidate)
-	var sources []Source
-	var summaryErr error
 	for _, root := range roots {
-		rows, observations, err := antigravitySummaries(paths, root)
+		rows, observed, err := antigravitySummaries(paths, root, nativeRoots)
 		if err != nil {
-			sources = append(sources, antigravityUnreadable(root, err))
-			summaryErr = err
+			failed = true
+			if root.ACP {
+				failedACP[root.Path] = true
+				sources = append(sources, antigravityUnreadable(root.RecordKey, antigravityRecordError(err)))
+			} else {
+				nativeErr = err
+				sources = append(sources, antigravityUnreadable(root.Path, err))
+			}
 			continue
 		}
-		for path, src := range observations {
-			generations[path] = src
+		if observations[root.Family] == nil {
+			observations[root.Family] = make(map[string]Source)
+		}
+		for path, src := range observed {
+			observations[root.Family][path] = src
 		}
 		for id, candidate := range rows {
 			candidates[id] = append(candidates[id], candidate)
 		}
 	}
-	projects := make(map[string]string)
+	// A summary row without a workspace borrows a project only within its family.
+	projects := make(map[string]map[string]string)
 	for _, rows := range candidates {
 		for _, row := range rows {
 			id, project := row.summary.ProjectID, row.summary.Project
 			if id == "" || project == "" {
 				continue
 			}
-			if known, found := projects[id]; found && known != project {
-				projects[id] = ""
+			if projects[row.family] == nil {
+				projects[row.family] = make(map[string]string)
+			}
+			if known, found := projects[row.family][id]; found && known != project {
+				projects[row.family][id] = ""
 			} else if !found {
-				projects[id] = project
+				projects[row.family][id] = project
 			}
 		}
 	}
 	for id, rows := range candidates {
-		logicalPath := platform.AntigravityLogPath(roots[0], id, platform.AntigravityPrimaryLog)
+		logicalPath := platform.AntigravityLogPath(nativeRoots[0], id, platform.AntigravityPrimaryLog)
 		native := &AntigravitySource{
-			paths: paths, summaries: generations,
+			paths: paths, summaries: make(map[string]Source),
 			logs: make(map[string]Source), rejected: make(map[string]bool),
 		}
 		byRoot := make(map[string]AntigravitySummary, len(rows))
+		families := make(map[string]bool)
 		for _, row := range rows {
+			families[row.family] = true
 			if _, found := byRoot[row.root]; !found {
 				byRoot[row.root] = row.summary
 			}
 		}
 		var readErr error
-		var unverifiedReplica bool
+		var unverifiedReplica, nativeLog bool
 	selection:
 		for _, name := range []string{platform.AntigravityPrimaryLog, platform.AntigravityFullLog} {
+			// A selected primary takes precedence over fallback logs, but an
+			// openable fallback in a failed ACP root still counts as a replica.
+			failedOnly := native.log != ""
+			if failedOnly && len(failedACP) == 0 {
+				break
+			}
 			for _, root := range roots {
-				summary, admitted := byRoot[root]
-				if !admitted && (summaryErr == nil || native.log != "") {
+				summary, admitted := byRoot[root.Path]
+				nativeProbe := !admitted && !root.ACP && nativeErr != nil && native.log == ""
+				failedProbe := !admitted && failedACP[root.Path]
+				if !failedProbe && (failedOnly || !admitted && !nativeProbe) {
 					continue
 				}
-				log := platform.AntigravityLogPath(root, id, name)
+				log := platform.AntigravityLogPath(root.Path, id, name)
 				observed, err := observeAntigravity(paths, log)
+				if nativeProbe && err != nil && !families[platform.AntigravityNativeFamily] {
+					// A failed probe cannot establish a native copy for a
+					// conversation listed only in ACP summaries.
+					continue
+				}
+				if failedProbe {
+					// A failed ACP summary may list this conversation. Only a
+					// readable copy matters; an unknown result changes nothing.
+					if err != nil || observed.Path == "" {
+						continue
+					}
+					native.logs[log], native.rejected[log] = observed, false
+					if native.log == "" {
+						readErr = errAntigravitySummary
+						break selection
+					}
+					unverifiedReplica = true
+					continue
+				}
 				native.logs[log] = observed
 				native.rejected[log] = err != nil
 				if err == nil && observed.Path != "" {
+					if !root.ACP {
+						nativeLog = true
+					}
 					switch {
 					case !admitted:
-						// An unreadable summary may refer to any admitted data root.
-						err = summaryErr
+						// An unreadable native summary may refer to any native root.
+						err = nativeErr
 					case name == platform.AntigravityFullLog:
 						var recognized bool
 						recognized, err = checkAntigravityFallback(paths, observed)
@@ -194,15 +328,32 @@ func discoverAntigravity(home string) []Source {
 					native.duplicates = append(native.duplicates, observed)
 				}
 			}
-			if native.log != "" {
-				break
+		}
+		// Each conversation rechecks and borrows only from its contributing families.
+		var borrowed map[string]string
+		for family := range families {
+			for path, src := range observations[family] {
+				native.summaries[path] = src
+			}
+			for projectID, project := range projects[family] {
+				if borrowed == nil {
+					borrowed = make(map[string]string)
+				}
+				if known, found := borrowed[projectID]; found && known != project {
+					borrowed[projectID] = ""
+				} else if !found {
+					borrowed[projectID] = project
+				}
 			}
 		}
 		if native.Summary.Project == "" {
-			native.Summary.Project = projects[native.Summary.ProjectID]
+			native.Summary.Project = borrowed[native.Summary.ProjectID]
 		}
+		// The conservative rule applies to the native family only when that
+		// family failed and contributes to this conversation.
+		conservative := nativeErr != nil && (families[platform.AntigravityNativeFamily] || nativeLog)
 		// A replica with no verified maintenance purpose keeps this conversation in Work.
-		native.Summary.BrainUpdate = native.Summary.BrainUpdate && summaryErr == nil && !unverifiedReplica && len(native.duplicates) == 0
+		native.Summary.BrainUpdate = native.Summary.BrainUpdate && !conservative && !unverifiedReplica && len(native.duplicates) == 0
 		for _, row := range rows {
 			native.Summary.BrainUpdate = native.Summary.BrainUpdate && row.summary.BrainUpdate
 		}
@@ -215,10 +366,16 @@ func discoverAntigravity(home string) []Source {
 			// A current summary may precede the first transcript.
 			native.Summary = rows[0].summary
 			if native.Summary.Project == "" {
-				native.Summary.Project = projects[native.Summary.ProjectID]
+				native.Summary.Project = borrowed[native.Summary.ProjectID]
 			}
-			// Check absence without admitting any additional root as a log owner.
-			native.logsAbsent = summaryErr == nil && antigravityLogsGone(paths, id)
+			// Check absence against this round's enumeration without admitting
+			// any additional root as a log owner; any failed root defers the rewrite.
+			absent := antigravityLogsAbsent(paths, roots, id)
+			if failed {
+				native.rewriteDeferred = absent
+			} else {
+				native.logsAbsent = absent
+			}
 			empty := Source{Client: Antigravity, Identity: antigravitySummaryIdentity, Stable: true}
 			sources = append(sources, observeAntigravitySource(logicalPath, empty, native))
 		}
@@ -304,6 +461,9 @@ func (a *AntigravitySource) SummaryOnly() bool { return a != nil && a.log == "" 
 
 func (a *AntigravitySource) validateSummaryReplacement() error {
 	if !a.logsAbsent {
+		if a.rewriteDeferred {
+			return errAntigravityRewriteDeferred
+		}
 		return ErrSourceChanged
 	}
 	if err := validateAntigravityFiles(a.paths, a.summaries); err != nil {
@@ -315,11 +475,23 @@ func (a *AntigravitySource) validateSummaryReplacement() error {
 	return nil
 }
 
+// antigravityHeld keeps a committed conversation that cannot be removed. Only a
+// conversation whose logs are absent from every root of a fresh enumeration,
+// and that a root-level record of this round blocks, is held under its own
+// identity; its retry follows that record. Any other hold retries as before.
+func antigravityHeld(paths platform.AntigravityPaths, path, id string, rootRecorded bool) Source {
+	if rootRecorded && antigravityLogsAbsent(paths, paths.EnumerateRoots().Roots, id) {
+		return Source{Client: Antigravity, Path: path, Identity: antigravityHeldIdentity, ReadError: errAntigravityHeld}
+	}
+	return antigravityUnreadable(path, errAntigravitySummary)
+}
+
 func antigravityUnreadable(path string, err error) Source {
 	return Source{Client: Antigravity, Path: path, Identity: "unreadable", ReadError: err}
 }
 
-func antigravitySummaries(paths platform.AntigravityPaths, root string) (map[string]antigravityCandidate, map[string]Source, error) {
+func antigravitySummaries(paths platform.AntigravityPaths, source platform.AntigravitySourceRoot, nativeRoots [3]string) (map[string]antigravityCandidate, map[string]Source, error) {
+	root := source.Path
 	file := filepath.Join(root, platform.AntigravitySummaryDB)
 	observed := make(map[string]Source, 3)
 	for _, suffix := range []string{"", "-wal", "-shm"} {
@@ -384,7 +556,6 @@ nesting_depth, agent_name, title, preview, ` + rawSummary + ` FROM main.conversa
 	}
 	defer rows.Close()
 	summaries := make(map[string]antigravityCandidate)
-	roots := paths.Roots()
 	for rows.Next() {
 		var values [14]any
 		dest := make([]any, len(values))
@@ -403,13 +574,7 @@ nesting_depth, agent_name, title, preview, ` + rawSummary + ` FROM main.conversa
 		}
 		dataRoot := root
 		if dir := summaryText(values[3], 4096); values[3] != nil && values[3] != "" {
-			dataRoot = ""
-			for _, allowedRoot := range roots {
-				if dir == allowedRoot || dir == filepath.Base(allowedRoot) {
-					dataRoot = allowedRoot
-					break
-				}
-			}
+			dataRoot = antigravityDataRoot(source, nativeRoots, dir)
 			if dataRoot == "" {
 				return nil, nil, errAntigravitySummary
 			}
@@ -421,7 +586,7 @@ nesting_depth, agent_name, title, preview, ` + rawSummary + ` FROM main.conversa
 			parent = ""
 		}
 		raw, _ := values[13].([]byte)
-		summaries[id] = antigravityCandidate{root: dataRoot, summary: AntigravitySummary{
+		summaries[id] = antigravityCandidate{root: dataRoot, family: source.Family, summary: AntigravitySummary{
 			ID: id, Project: antigravityProject(summaryText(values[1], 16384)), ProjectID: summaryText(values[2], 255),
 			ModifiedAt: AntigravityTime(summaryText(values[4], 64)), UserInputAt: AntigravityTime(summaryText(values[5], 64)),
 			StepCount: summaryCount(values[6]), Status: summaryText(values[7], 64), ParentID: parent,
@@ -437,6 +602,24 @@ nesting_depth, agent_name, title, preview, ` + rawSummary + ` FROM main.conversa
 		return nil, nil, err
 	}
 	return summaries, observed, nil
+}
+
+// antigravityDataRoot resolves app_data_dir within the family of the summary
+// database. A native row may name any native root; an ACP row only its own root,
+// whose directory name is shared by every instance. Anything else is unreadable.
+func antigravityDataRoot(source platform.AntigravitySourceRoot, nativeRoots [3]string, dir string) string {
+	if source.ACP {
+		if dir == platform.AntigravityACPRootName || dir == source.Path {
+			return source.Path
+		}
+		return ""
+	}
+	for _, allowed := range nativeRoots {
+		if dir == allowed || dir == filepath.Base(allowed) {
+			return allowed
+		}
+	}
+	return ""
 }
 
 func copyAntigravitySnapshot(paths platform.AntigravityPaths, src Source, target string) error {
@@ -1055,31 +1238,34 @@ func antigravityFullSteps(ctx context.Context, paths platform.AntigravityPaths, 
 }
 
 // AntigravityGone only accepts cleanup after the current inventory reports no
-// unreadable native roots and neither allowlisted log can still be opened.
+// unreadable root, a fresh enumeration is complete, and neither allowlisted log
+// can still be opened under any enumerated root.
 func AntigravityGone(home, path string, observed map[string]bool) bool {
 	paths, err := platform.NewAntigravityPaths(home)
 	if err != nil {
 		return errors.Is(err, os.ErrNotExist)
 	}
-	return antigravitySourceGone(paths, antigravityLogicalID(path), observed)
+	return antigravitySourceGone(paths, antigravityLogicalID(path), antigravityRootRecorded(paths, observed))
 }
 
 // A committed logical path establishes the conversation ID. A log without a
 // current summary can block deletion, but cannot supply records to either index.
-func antigravityLogicalPath(home, path string) (platform.AntigravityPaths, string, bool) {
+func antigravityLogicalPath(paths platform.AntigravityPaths, path string) (string, bool) {
 	if filepath.Base(path) != platform.AntigravityPrimaryLog {
-		return platform.AntigravityPaths{}, "", false
+		return "", false
 	}
-	paths, err := platform.NewAntigravityPaths(home)
 	id := antigravityLogicalID(path)
-	return paths, id, err == nil && platform.AntigravityConversationID(id) &&
+	return id, platform.AntigravityConversationID(id) &&
 		path == platform.AntigravityLogPath(paths.Roots()[0], id, platform.AntigravityPrimaryLog)
 }
 
 // AntigravityDeletionProof binds the absence of the candidate summaries to the
-// three snapshot generations. Log absence is checked again at each commit.
+// snapshot generations and to the enumeration of the roots that held them. Log
+// absence and the enumeration are checked again at each commit.
 type AntigravityDeletionProof struct {
 	paths     platform.AntigravityPaths
+	digest    string
+	roots     []platform.AntigravitySourceRoot
 	summaries map[string]Source
 	listed    map[string]bool
 }
@@ -1089,9 +1275,13 @@ func CaptureAntigravityDeletion(home string) *AntigravityDeletionProof {
 	if err != nil {
 		return nil
 	}
-	proof := &AntigravityDeletionProof{paths: paths, summaries: map[string]Source{}, listed: map[string]bool{}}
-	for _, root := range paths.Roots() {
-		rows, generations, err := antigravitySummaries(paths, root)
+	enum := paths.EnumerateRoots()
+	if len(enum.Issues) > 0 || enum.Truncated {
+		return nil
+	}
+	proof := &AntigravityDeletionProof{paths: paths, digest: enum.Digest, roots: enum.Roots, summaries: map[string]Source{}, listed: map[string]bool{}}
+	for _, root := range enum.Roots {
+		rows, generations, err := antigravitySummaries(paths, root, paths.Roots())
 		if err != nil {
 			return nil
 		}
@@ -1106,9 +1296,20 @@ func CaptureAntigravityDeletion(home string) *AntigravityDeletionProof {
 }
 
 func (p *AntigravityDeletionProof) Gone(path string) bool {
+	if p == nil {
+		return false
+	}
 	id := antigravityLogicalID(path)
-	return p != nil && platform.AntigravityConversationID(id) && path == platform.AntigravityLogPath(p.paths.Roots()[0], id, platform.AntigravityPrimaryLog) &&
-		!p.listed[id] && antigravityLogsGone(p.paths, id) && validateAntigravityFiles(p.paths, p.summaries) == nil
+	if !platform.AntigravityConversationID(id) || path != platform.AntigravityLogPath(p.paths.Roots()[0], id, platform.AntigravityPrimaryLog) || p.listed[id] {
+		return false
+	}
+	// A rename can preserve the logical roots and directory identities in the
+	// digest. The captured paths must also still cover the enumerated roots.
+	enum := p.paths.EnumerateRoots()
+	if len(enum.Issues) > 0 || enum.Truncated || enum.Digest != p.digest || !slices.Equal(enum.Roots, p.roots) {
+		return false
+	}
+	return antigravityLogsAbsent(p.paths, p.roots, id) && validateAntigravityFiles(p.paths, p.summaries) == nil
 }
 
 // Commit publishes a staged removal only while its summary and log absence
@@ -1156,23 +1357,50 @@ func antigravityLogicalID(path string) string {
 	return filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path))))
 }
 
-func antigravitySourceGone(paths platform.AntigravityPaths, id string, observed map[string]bool) bool {
+// antigravityRootRecorded reports a root-level unreadable record in the round's
+// sources: the native parent, a native root, or anything at or below the ACP
+// container, recognized by shape so that both record keys count.
+func antigravityRootRecorded(paths platform.AntigravityPaths, observed map[string]bool) bool {
 	roots := paths.Roots()
-	if observed[filepath.Dir(roots[0])] || !platform.AntigravityConversationID(id) {
-		return false
+	if observed[filepath.Dir(roots[0])] {
+		return true
 	}
 	for _, root := range roots {
 		if observed[root] {
-			return false
+			return true
 		}
+	}
+	container := paths.ACPContainer()
+	for path, unreadable := range observed {
+		if unreadable && (path == container || strings.HasPrefix(path, container+string(filepath.Separator))) {
+			return true
+		}
+	}
+	return false
+}
+
+// antigravitySourceGone requires a round without root-level failures and a
+// complete enumeration at the decision that finds neither log in any root.
+func antigravitySourceGone(paths platform.AntigravityPaths, id string, rootRecorded bool) bool {
+	if !platform.AntigravityConversationID(id) || rootRecorded {
+		return false
 	}
 	return antigravityLogsGone(paths, id)
 }
 
+// antigravityLogsGone enumerates the roots again. Only a complete enumeration
+// in which neither log of the conversation exists proves absence.
 func antigravityLogsGone(paths platform.AntigravityPaths, id string) bool {
-	for _, root := range paths.Roots() {
+	enum := paths.EnumerateRoots()
+	return len(enum.Issues) == 0 && !enum.Truncated && antigravityLogsAbsent(paths, enum.Roots, id)
+}
+
+// antigravityLogsAbsent reports that both logs are missing under every given
+// root. Any error other than absence leaves the answer unknown.
+func antigravityLogsAbsent(paths platform.AntigravityPaths, roots []platform.AntigravitySourceRoot, id string) bool {
+	for _, root := range roots {
 		for _, name := range []string{platform.AntigravityPrimaryLog, platform.AntigravityFullLog} {
-			src, err := observeAntigravity(paths, platform.AntigravityLogPath(root, id, name))
+			src, err := observeAntigravity(paths, platform.AntigravityLogPath(root.Path, id, name))
 			if err != nil || src.Path != "" {
 				return false
 			}
@@ -1182,11 +1410,19 @@ func antigravityLogsGone(paths platform.AntigravityPaths, id string) bool {
 }
 
 func AntigravitySourceClient(home, path string) bool {
-	if !strings.Contains(path, "/.gemini") {
+	gemini := strings.Contains(path, "/.gemini")
+	if !gemini && !strings.Contains(path, "/.t3/") {
 		return false
 	}
 	paths, err := platform.NewAntigravityPaths(home)
 	if err != nil {
+		return false
+	}
+	// The ACP container and everything below it, including both record keys.
+	if container := paths.ACPContainer(); path == container || strings.HasPrefix(path, container+string(filepath.Separator)) {
+		return true
+	}
+	if !gemini {
 		return false
 	}
 	roots := paths.Roots()

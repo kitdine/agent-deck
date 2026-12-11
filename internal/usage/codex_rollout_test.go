@@ -207,6 +207,46 @@ func TestCodexRolloutAttributionOldFirstUsesCumulativeProof(t *testing.T) {
 	rebuildTreeLedger(t, s)
 }
 
+// A legacy token_count appended after its committed native record completes
+// the same stored request: it gains dual evidence, keeps its tokens, and is
+// reported as one updated event that replaced also counts. Appending is not a
+// reset, so no source is read again from its start.
+func TestCodexRolloutAttributionAppendedPairCountsOneReplacedEvent(t *testing.T) {
+	s := identityService(t)
+	path := treePath(s, "appended-pair")
+	u := treeTokens(100, 10, 5)
+	key := codexLedgerKey(codexDigest("paired"), codexExecution, treeParent)
+	writeSource(t, path, treeMeta(t, treeParent, treeParent, nil), treeContext(t, "turn", "turn", "gpt-5.4"),
+		treeUsage(t, treeParent, treeParent, "turn", "turn", "paired", "", u, u))
+	counts := func(label string, got map[string]int, imported, updated, replaced int) {
+		t.Helper()
+		if got["imported"] != imported || got["updated"] != updated || got["replaced"] != replaced || got["source_resets"] != 0 {
+			t.Fatalf("%s: imported=%d updated=%d replaced=%d source_resets=%d, want %d/%d/%d/0 (%v)", label,
+				got["imported"], got["updated"], got["replaced"], got["source_resets"], imported, updated, replaced, got)
+		}
+	}
+	one := func(label, pair string) {
+		t.Helper()
+		got := treeLedger(t, s)
+		if len(got) != 1 || got[0].key != key || got[0].pair != pair || got[0].input != 100 || got[0].cached != 10 || got[0].output != 5 {
+			t.Fatalf("%s ledger=%+v, want one %q request of 100 input tokens", label, got, pair)
+		}
+	}
+	counts("native", scanFacts(t, s), 1, 0, 0)
+	one("native", "")
+	appendSource(t, path, treeLegacy(t, u, u))
+	counts("appended legacy", scanFacts(t, s), 0, 1, 1)
+	one("appended legacy", "dual")
+	counts("unchanged", scanFacts(t, s), 0, 0, 0)
+	// An independent request appended later is imported, not replaced.
+	appendSource(t, path, treeUsage(t, treeParent, treeParent, "turn", "turn", "later", "", u, treeTokens(200, 20, 10)))
+	counts("appended request", scanFacts(t, s), 1, 0, 0)
+	if got := treeLedger(t, s); len(got) != 2 {
+		t.Fatalf("appended request ledger=%+v", got)
+	}
+	rebuildTreeLedger(t, s)
+}
+
 func TestCodexRolloutAttributionNativePricingUsesSettingsAtResponse(t *testing.T) {
 	// The turn opens without a tier. Owner settings arrive during the turn,
 	// first before the dual-write and then before a second native request.
@@ -336,7 +376,9 @@ func TestCodexRolloutAttributionPricingRereadsVersionThirteen(t *testing.T) {
 '$.codex_rollout.representations[0].Facts.executed_tier','fast')`)
 	identityExec(t, s, `UPDATE usage_source_files SET parser_version=13 WHERE path=?`, path)
 	result := scanFacts(t, s)
-	if result["replaced"] != 1 {
+	// The reread source adds one to replaced beside the one event whose
+	// stale tier it corrects; content was not reset.
+	if result["updated"] != 1 || result["replaced"]-result["updated"] != 1 || result["source_resets"] != 0 {
 		t.Fatalf("stale version 13 facts require a source reread: %v", result)
 	}
 	checkTreePricing(t, s, "root", "dual", "")
@@ -635,15 +677,19 @@ func TestCodexRolloutAttributionTailReadBound(t *testing.T) {
 				}
 				return countingSourceFile{File: file, bytes: &read}, nil
 			}
-			step := func(label string, expected int64, lines ...string) {
+			// updated is the number of stored requests the append completes;
+			// replaced counts only those, as no source is read again from
+			// its start.
+			step := func(label string, expected int64, updated int, lines ...string) {
 				t.Helper()
 				read = 0
 				appendSource(t, path, lines...)
 				result := scanFacts(t, s)
 				suffix := int64(len(strings.Join(lines, "\n")) + 1)
-				t.Logf("%s source=%d suffix=%d read=%d replaced=%d", label, info.Size(), suffix, read, result["replaced"])
-				if read == 0 || read > 16<<10+3*suffix || result["replaced"] != 0 {
-					t.Errorf("%s read=%d replaced=%d, want a bounded append", label, read, result["replaced"])
+				t.Logf("%s source=%d suffix=%d read=%d updated=%d replaced=%d", label, info.Size(), suffix, read, result["updated"], result["replaced"])
+				if read == 0 || read > 16<<10+3*suffix || result["updated"] != updated || result["replaced"] != updated || result["source_resets"] != 0 {
+					t.Errorf("%s read=%d updated=%d replaced=%d source_resets=%d, want a bounded append updating %d", label, read,
+						result["updated"], result["replaced"], result["source_resets"], updated)
 				}
 				var count, input, cached, output int64
 				err := s.Store.DB.QueryRow(`SELECT COUNT(*),SUM(input_tokens),SUM(cached_input_tokens),SUM(output_tokens)
@@ -653,14 +699,14 @@ FROM usage_events WHERE client='codex'`).Scan(&count, &input, &cached, &output)
 				}
 			}
 			exact, old := pair("turn", pairs+1)
-			step("same_turn_pair", pairs+1, exact, old)
+			step("same_turn_pair", pairs+1, 0, exact, old)
 			exact, old = pair("turn", pairs+2)
-			step("split_exact", pairs+2, exact)
-			step("split_legacy", pairs+2, old)
+			step("split_exact", pairs+2, 0, exact)
+			step("split_legacy", pairs+2, 1, old)
 			exact, old = pair("next", pairs+3)
-			step("new_turn_pair", pairs+3, treeContext(t, "next", "next", "gpt-5.4"), exact, old)
+			step("new_turn_pair", pairs+3, 0, treeContext(t, "next", "next", "gpt-5.4"), exact, old)
 			exact, old = pair("next", pairs+4)
-			step("same_next_turn_pair", pairs+4, exact, old)
+			step("same_next_turn_pair", pairs+4, 0, exact, old)
 			s.Open = nil
 			rebuildTreeLedger(t, s)
 		})
