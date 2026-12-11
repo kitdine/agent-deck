@@ -1,10 +1,14 @@
 import Foundation
 import XCTest
 
-func widgetFixture(_ name: String) throws -> WidgetDesktopSnapshotV1 {
+func widgetEnvelopeFixture(_ name: String) throws -> DesktopWireEnvelopeV1 {
 	let bundle = Bundle(for: WidgetFixtureBundleMarker.self)
 	let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"))
-	let envelope = try decodeDesktopWireEnvelopeV1(Data(contentsOf: url))
+	return try decodeDesktopWireEnvelopeV1(Data(contentsOf: url))
+}
+
+func widgetFixture(_ name: String) throws -> WidgetDesktopSnapshotV1 {
+	let envelope = try widgetEnvelopeFixture(name)
 	return try JSONDecoder().decode(
 		WidgetDesktopSnapshotV1.self,
 		from: JSONEncoder().encode(AppGroupDesktopSnapshotV1(envelope: envelope))

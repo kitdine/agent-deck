@@ -52,6 +52,17 @@ struct ClientWidgetIntent: WidgetConfigurationIntent {
 	}
 }
 
+struct ClientComparisonWidgetIntent: WidgetConfigurationIntent {
+	static let title: LocalizedStringResource = "Client comparison"
+	static let description = IntentDescription("Compare usage across Codex, Claude, and Antigravity.")
+
+	@Parameter(title: "Period", default: .today) var period: WidgetPeriod
+
+	init() {
+		period = .today
+	}
+}
+
 enum QuotaWidgetClient: String, AppEnum, CaseIterable, Codable, Sendable {
 	case none
 	case codex

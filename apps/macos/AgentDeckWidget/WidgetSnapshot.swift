@@ -168,16 +168,21 @@ struct WidgetSessionScopeItemV1: Codable, Equatable, Sendable {
 
 struct WidgetUsageSnapshotV1: Codable, Equatable, Sendable {
 	let available: Bool
+	let from: String?
+	let to: String?
 	let presentation: DesktopUsagePresentationV1
 
 	enum CodingKeys: String, CodingKey {
 		case available
+		case from, to
 		case presentation
 	}
 
 	init(from decoder: Decoder) throws {
 		let container = try decoder.container(keyedBy: CodingKeys.self)
 		available = try container.decode(Bool.self, forKey: .available)
+		from = try container.decodeIfPresent(String.self, forKey: .from)
+		to = try container.decodeIfPresent(String.self, forKey: .to)
 		presentation = try container.decodeIfPresent(DesktopUsagePresentationV1.self, forKey: .presentation) ?? .unavailable
 	}
 }

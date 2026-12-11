@@ -9,6 +9,7 @@ enum AgentDeckWidgetKind: String, CaseIterable, Codable, Sendable {
 	case trust
 	case rhythm
 	case quota
+	case clientComparison
 
 	var titleKey: String {
 		switch self {
@@ -17,6 +18,7 @@ enum AgentDeckWidgetKind: String, CaseIterable, Codable, Sendable {
 		case .trust: "Trust"
 		case .rhythm: "Rhythm"
 		case .quota: "Quota"
+		case .clientComparison: "Client comparison"
 		}
 	}
 
@@ -27,6 +29,7 @@ enum AgentDeckWidgetKind: String, CaseIterable, Codable, Sendable {
 		case .trust: "No attribution data"
 		case .rhythm: "No activity in the last 30 days"
 		case .quota: "No quota window to show"
+		case .clientComparison: "Usage data unavailable for this client"
 		}
 	}
 }
@@ -302,6 +305,7 @@ struct WidgetSurfaceModel {
 		case .loaded: break
 		}
 		guard let snapshot = entry.snapshot else { return .unavailable }
+		if entry.kind == .clientComparison { return .data }
 		if entry.kind == .quota { return snapshot.subscription.available ? .data : .unavailable }
 		guard snapshot.usage.available, snapshot.usage.presentation.available, scope != nil else { return .unavailable }
 		return .data
@@ -363,6 +367,18 @@ struct WidgetSurfaceModel {
 		qualifiers(family: .systemLarge)
 	}
 
+	var usageAge: WidgetUsageAge {
+		WidgetUsageAge(generatedAt: entry.snapshot.flatMap { DesktopTimestamp.date(from: $0.generatedAt) }, now: now)
+	}
+
+	var comparison: WidgetClientComparison {
+		let usage = entry.snapshot?.usage
+		return WidgetClientComparison(
+			available: usage?.available ?? false, presentation: usage?.presentation ?? .unavailable,
+			from: usage?.from, to: usage?.to, period: WidgetClientComparison.Period(rawValue: entry.period.rawValue) ?? .today
+		)
+	}
+
 	func qualifiers(family: WidgetFamily) -> [WidgetQualifier] {
 		guard surface == .data, let snapshot = entry.snapshot else { return [] }
 		var result = [WidgetQualifier]()
@@ -374,12 +390,11 @@ struct WidgetSurfaceModel {
 			if quota.contains(where: { !$0.windows.isEmpty && $0.record?.stale == true }) {
 				result.append(.stale)
 			}
-		} else if let generated = WidgetTimelinePolicy.date(snapshot.generatedAt) {
-			let age = now.timeIntervalSince(generated)
-			if age > 6 * 60 * 60 {
-				result.append(.old)
-			} else if age >= 15 * 60 {
-				result.append(.aging)
+		} else {
+			switch usageAge {
+			case .old: result.append(.old)
+			case .aging: result.append(.aging)
+			case .current, .unknown: break
 			}
 		}
 		if entry.kind == .magnitude, let totals = period?.totals, let qualifier = WidgetMagnitudePrice(totals).qualifier {
@@ -406,7 +421,7 @@ struct WidgetSurfaceModel {
 			return scope.quality.available && (current.isEmpty || current.flatMap(\.tiers).allSatisfy { $0.value.tokens == 0 })
 		case .rhythm:
 			return scope.rhythm.available && (scope.rhythm.activeDays == 0 || scope.rhythm.intensities.allSatisfy { $0 == 0 })
-		case .quota:
+		case .quota, .clientComparison:
 			return false
 		}
 	}
@@ -776,8 +791,16 @@ enum QuotaWidgetFit {
 enum WidgetLayoutContract {
 	static let quotaFamilies: [WidgetFamily] = [.systemSmall, .systemMedium, .systemLarge, .systemExtraLarge]
 
+	static func supportedFamilies(_ kind: AgentDeckWidgetKind) -> [WidgetFamily] {
+		switch kind {
+		case .quota: quotaFamilies
+		case .clientComparison: [.systemExtraLarge]
+		case .magnitude, .composition, .trust, .rhythm: [.systemSmall, .systemMedium, .systemLarge]
+		}
+	}
+
 	static func presentationFamily(_ family: WidgetFamily, kind: AgentDeckWidgetKind, dynamicTypeSize: DynamicTypeSize) -> WidgetFamily {
-		kind == .quota ? family : presentationFamily(family, dynamicTypeSize: dynamicTypeSize)
+		kind == .quota || kind == .clientComparison ? family : presentationFamily(family, dynamicTypeSize: dynamicTypeSize)
 	}
 
 	static func presentationFamily(_ family: WidgetFamily, dynamicTypeSize: DynamicTypeSize) -> WidgetFamily {
@@ -819,6 +842,8 @@ enum WidgetLayoutContract {
 		case (.quota, .systemLarge): ["clients", "windows", "attribution", "login"]
 		case (.quota, .systemExtraLarge): ["clients", "windows", "attribution", "login"]
 		case (.quota, _): ["client", "tightest-window", "attribution"]
+		case (.clientComparison, .systemExtraLarge): ["clients", "tokens", "cost", "coverage", "trend"]
+		case (.clientComparison, _): []
 		}
 	}
 
@@ -848,6 +873,10 @@ enum WidgetFormat {
 	static func cost(_ current: String?, known: String, incomplete: Bool) -> String {
 		guard let value = Double(current ?? known), value.isFinite,
 			!incomplete || value > 0 else { return "—" }
+		return cost(value, incomplete: incomplete)
+	}
+
+	static func cost(_ value: Double, incomplete: Bool) -> String {
 		let prefix = incomplete ? "≈" : ""
 		if value >= 1_000 {
 			return String(format: "%@$%.1fk", prefix, value / 1_000)

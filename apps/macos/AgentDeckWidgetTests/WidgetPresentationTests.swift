@@ -5,12 +5,16 @@ import WidgetKit
 import XCTest
 
 final class WidgetPresentationTests: XCTestCase {
-	func testAllFifteenKindSizeConfigurationsUseThePrototypeComposition() throws {
+	func testSixKindsRegisterSeventeenSupportedSizeConfigurations() throws {
 		let snapshot = try widgetFixture("snapshot-complete")
-		let families: [WidgetFamily] = [.systemSmall, .systemMedium, .systemLarge]
+		let regular: [WidgetFamily] = [.systemSmall, .systemMedium, .systemLarge]
+		XCTAssertEqual(AgentDeckWidgetKind.allCases, [.magnitude, .composition, .trust, .rhythm, .quota, .clientComparison])
 		var configurations = 0
 
 		for kind in AgentDeckWidgetKind.allCases {
+			let families = WidgetLayoutContract.supportedFamilies(kind)
+			let expected = kind == .clientComparison ? [.systemExtraLarge] : kind == .quota ? regular + [.systemExtraLarge] : regular
+			XCTAssertEqual(families, expected)
 			for family in families {
 				XCTAssertEqual(
 					WidgetLayoutContract.sections(kind, family: family),
@@ -26,7 +30,8 @@ final class WidgetPresentationTests: XCTestCase {
 			}
 		}
 
-		XCTAssertEqual(configurations, 15)
+		XCTAssertEqual(configurations, 17)
+		XCTAssertEqual(WidgetLayoutContract.sections(.clientComparison, family: .systemLarge), [])
 		XCTAssertEqual(
 			[.systemSmall, .systemMedium, .systemLarge].map(WidgetLayoutContract.bucketCount),
 			[7, 20, 90]
@@ -590,7 +595,7 @@ final class WidgetPresentationTests: XCTestCase {
 		]
 		for failure in failures {
 			for kind in AgentDeckWidgetKind.allCases {
-				let families = kind == .quota ? WidgetLayoutContract.quotaFamilies : [.systemSmall, .systemMedium, .systemLarge]
+				let families = WidgetLayoutContract.supportedFamilies(kind)
 				for family in families {
 					for (scheme, dynamicType) in [
 						(ColorScheme.light, DynamicTypeSize.large),
@@ -657,7 +662,7 @@ final class WidgetPresentationTests: XCTestCase {
 			let localized = try XCTUnwrap(Bundle(path: path))
 			for failure in failures {
 				for kind in AgentDeckWidgetKind.allCases {
-					for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
+					for family in WidgetLayoutContract.supportedFamilies(kind) {
 						let entry = AgentDeckWidgetEntry(
 							date: Date(timeIntervalSince1970: 42_000),
 							outcome: .failed(failure),
@@ -1115,6 +1120,8 @@ final class WidgetPresentationTests: XCTestCase {
 		case (.quota, .systemSmall): ["client", "tightest-window", "attribution"]
 		case (.quota, .systemMedium): ["client", "windows", "attribution"]
 		case (.quota, .systemLarge): ["clients", "windows", "attribution", "login"]
+		case (.quota, .systemExtraLarge): ["clients", "windows", "attribution", "login"]
+		case (.clientComparison, .systemExtraLarge): ["clients", "tokens", "cost", "coverage", "trend"]
 		default: []
 		}
 	}
@@ -2754,4 +2761,378 @@ extension WidgetPresentationTests {
 		XCTAssertEqual(WidgetFormat.cost("0", known: "0", incomplete: false), "$0.00")
 	}
 
+}
+
+extension WidgetPresentationTests {
+	func testClientComparisonReadsOneV1PublicationFromWriterThroughReader() throws {
+		struct LegacyUsage: Decodable {
+			let available: Bool
+			let presentation: DesktopUsagePresentationV1
+		}
+		struct LegacyWidget: Decodable {
+			let schema_version: Int
+			let usage: LegacyUsage
+		}
+
+		let envelope = try widgetEnvelopeFixture("snapshot-complete")
+		let published = AppGroupDesktopSnapshotV1(envelope: envelope)
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		try AppGroupSnapshotStore(directoryURL: directory).write(published)
+		let reader = WidgetSnapshotReader(directoryURL: directory)
+		let decoded = try reader.read()
+		let bytes = try Data(contentsOf: directory.appendingPathComponent(WidgetSnapshotReader.fileName))
+		let legacyReader = try JSONDecoder().decode(LegacyWidget.self, from: bytes)
+		XCTAssertEqual(legacyReader.schema_version, 1)
+		XCTAssertEqual(legacyReader.usage.available, decoded.usage.available)
+		XCTAssertEqual(legacyReader.usage.presentation, decoded.usage.presentation)
+		XCTAssertEqual(decoded.generatedAt, published.generatedAt)
+		XCTAssertEqual(decoded.usage.from, published.usage.from)
+		XCTAssertEqual(decoded.usage.to, published.usage.to)
+
+		let comparison = try readabilityModel(decoded, kind: .clientComparison).comparison
+		XCTAssertEqual(comparison.rows.map(\.client), ["codex", "claude", "antigravity"])
+		let codex = try XCTUnwrap(comparison.rows[0].usage)
+		XCTAssertEqual(codex.tokens, 1_440)
+		XCTAssertEqual(codex.amount, .noEstimate)
+		XCTAssertEqual(codex.coverage, .events(priced: 1, unpriced: 0))
+		XCTAssertEqual(comparison.rows[1].usage?.tokens, 360)
+		XCTAssertEqual(comparison.rows[2].readout, .unavailable(.periodsUnavailable))
+
+		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? Object)
+		var usage = try XCTUnwrap(object["usage"] as? Object)
+		var presentation = try XCTUnwrap(usage["presentation"] as? Object)
+		var scopes = try XCTUnwrap(presentation["scopes"] as? [Object])
+		scopes.removeAll { $0["client"] as? String == "antigravity" }
+		for index in scopes.indices { scopes[index].removeValue(forKey: "hourly") }
+		presentation["scopes"] = scopes
+		usage["presentation"] = presentation
+		usage.removeValue(forKey: "from")
+		usage.removeValue(forKey: "to")
+		object["usage"] = usage
+		let snapshotURL = directory.appendingPathComponent(WidgetSnapshotReader.fileName)
+		try JSONSerialization.data(withJSONObject: object)
+			.write(to: snapshotURL, options: .atomic)
+		try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: snapshotURL.path)
+
+		let legacy = try reader.read()
+		XCTAssertNil(legacy.usage.from)
+		let today = try readabilityModel(legacy, kind: .clientComparison).comparison
+		XCTAssertEqual(today.rows[0].usage?.tokens, 1_440)
+		XCTAssertNil(today.rows[0].usage?.trend)
+		XCTAssertEqual(today.rows[2].readout, .unavailable(.missingClient))
+		let week = try readabilityModel(legacy, kind: .clientComparison, period: .sevenDays).comparison
+		XCTAssertEqual(week.rows[0].usage?.trend?.tokens.count, 7)
+		XCTAssertEqual(week.rows[0].usage?.trend?.lastDay, DesktopTimestamp.date(from: "2026-08-13T00:00:00Z"))
+	}
+
+	func testClientComparisonSeparatesAvailabilityAmountCoverageAndTrend() throws {
+		let snapshot = try mixedComparisonFixture()
+		let model = try readabilityModel(snapshot, kind: .clientComparison)
+		let comparison = model.comparison
+		XCTAssertEqual(comparison.maximumTokens, 2_800_000)
+		let codex = try XCTUnwrap(comparison.rows[0].usage)
+		let claude = try XCTUnwrap(comparison.rows[1].usage)
+		let antigravity = try XCTUnwrap(comparison.rows[2].usage)
+		XCTAssertEqual(codex.amount, .noEstimate)
+		XCTAssertEqual(codex.coverage, .events(priced: 1, unpriced: 2_499))
+		XCTAssertEqual(ClientComparisonText.coverage(codex.coverage).share.percent ?? -1, 0.04, accuracy: 0.000001)
+		XCTAssertTrue(ClientComparisonText.coverage(codex.coverage).share.roundsToZero)
+		XCTAssertEqual(claude.amount, .partial(3.25))
+		XCTAssertEqual(claude.coverage, .events(priced: 0, unpriced: 3))
+		XCTAssertEqual(ClientComparisonText.coverage(claude.coverage).share.percent, 0)
+		XCTAssertNil(claude.trend)
+		XCTAssertTrue(antigravity.hasNoActivity)
+		XCTAssertEqual(antigravity.amount, .complete(0))
+		XCTAssertEqual(antigravity.coverage, .noEvents)
+		XCTAssertEqual(antigravity.trend?.tokens, Array(repeating: 0, count: 11))
+		XCTAssertNil(antigravity.trend?.peakIndex)
+		XCTAssertNil(ClientComparisonText.coverage(antigravity.coverage).share.percent)
+
+		let noPricing = try snapshotEditingReadabilityScope(snapshot, client: "claude") { scope in
+			var pricing = try XCTUnwrap(scope["pricing"] as? Object)
+			pricing["available"] = false
+			scope["pricing"] = pricing
+		}
+		let independent = try XCTUnwrap(readabilityModel(noPricing, kind: .clientComparison).comparison.rows[1].usage)
+		XCTAssertEqual(independent.amount, .partial(3.25))
+		XCTAssertEqual(independent.tokens, 2_800_000)
+		XCTAssertEqual(independent.coverage, .unavailable)
+
+		let noEvents = try snapshotEditingReadabilityScope(snapshot, client: "antigravity") {
+			try editComparisonTodayTotals(&$0) { $0["events"] = 1 }
+		}
+		let zeroWithCalls = try XCTUnwrap(readabilityModel(noEvents, kind: .clientComparison).comparison.rows[2].usage)
+		XCTAssertFalse(zeroWithCalls.hasNoActivity)
+		XCTAssertEqual(ClientComparisonText.trend(zeroWithCalls, period: .today).summary, WidgetCopy.text("No token peak"))
+	}
+
+	func testClientComparisonRetainsSlotsForMissingAndNonuniqueInputs() throws {
+		let snapshot = try mixedComparisonFixture()
+		let duplicatePeriod = try snapshotEditingReadabilityScope(snapshot, client: "claude") { scope in
+			var periods = try XCTUnwrap(scope["periods"] as? Object)
+			var items = try XCTUnwrap(periods["items"] as? [Object])
+			items.append(try XCTUnwrap(items.first { $0["period"] as? String == "today" }))
+			periods["items"] = items
+			scope["periods"] = periods
+		}
+		let changed = try editComparisonUsage(duplicatePeriod) { usage in
+			var presentation = try XCTUnwrap(usage["presentation"] as? Object)
+			var scopes = try XCTUnwrap(presentation["scopes"] as? [Object])
+			scopes.append(try XCTUnwrap(scopes.first { $0["client"] as? String == "codex" }))
+			scopes.removeAll { $0["client"] as? String == "antigravity" }
+			presentation["scopes"] = Array(scopes.reversed())
+			usage["presentation"] = presentation
+		}
+		let comparison = try readabilityModel(changed, kind: .clientComparison).comparison
+		XCTAssertEqual(comparison.rows.map(\.client), ["codex", "claude", "antigravity"])
+		XCTAssertEqual(comparison.rows.map(\.readout), [
+			.unavailable(.ambiguousClient), .unavailable(.ambiguousPeriod), .unavailable(.missingClient),
+		])
+		let todayOnly = try snapshotEditingReadabilityScope(snapshot, client: "codex") { scope in
+			var periods = try XCTUnwrap(scope["periods"] as? Object)
+			let items = try XCTUnwrap(periods["items"] as? [Object])
+			periods["items"] = items.filter { $0["period"] as? String == "today" }
+			scope["periods"] = periods
+		}
+		XCTAssertEqual(try readabilityModel(todayOnly, kind: .clientComparison, period: .sevenDays).comparison.rows[0].readout,
+			.unavailable(.missingPeriod))
+		let unavailable = try editComparisonUsage(snapshot) { $0["available"] = false }
+		let unavailableModel = try readabilityModel(unavailable, kind: .clientComparison)
+		XCTAssertEqual(unavailableModel.surface, .data)
+		XCTAssertEqual(unavailableModel.comparison.rows.map(\.readout), Array(repeating: .unavailable(.usageUnavailable), count: 3))
+	}
+
+	func testClientComparisonTrendsUsePublishedCivilDatesAcrossDSTAndMidnight() throws {
+		let original = try widgetFixture("snapshot-complete")
+		for (from, to, day) in [
+			("2026-03-08T00:00:00-08:00", "2026-03-09T00:00:00-07:00", "2026-03-08"),
+			("2026-11-01T00:00:00-07:00", "2026-11-02T00:00:00-08:00", "2026-11-01"),
+		] {
+			let end = try XCTUnwrap(DesktopTimestamp.date(from: day + "T00:00:00Z"))
+			let template = try snapshotEditingReadabilityScope(original, client: "codex") { scope in
+				var daily = try XCTUnwrap(scope["daily"] as? Object)
+				var items = try XCTUnwrap(daily["items"] as? [Object])
+				let formatter = ISO8601DateFormatter()
+				formatter.formatOptions = [.withFullDate]
+				formatter.timeZone = TimeZone(secondsFromGMT: 0)
+				for index in items.indices {
+					let date = try XCTUnwrap(WidgetClientComparison.Trend.calendar.date(byAdding: .day, value: index - 89, to: end))
+					items[index] = readabilityDay(formatter.string(from: date),
+						tokens: index == 82 ? 999 : [85, 87].contains(index) ? 88 : 0, cost: index == 89 ? "100.00" : "0.00")
+				}
+				daily["items"] = items
+				scope["daily"] = daily
+				let hours: [Object] = (0 ..< 24).map { index in
+					["hour": index, "value": ["tokens": [4, 6].contains(index) ? 91 : 0,
+						"events": 0, "provider_cost": index == 23 ? "10.00" : "0.00", "cost_incomplete": false]]
+				}
+				scope["hourly"] = ["available": true, "through_hour": 23, "items": hours]
+			}
+			let snapshot = try editComparisonUsage(template) {
+				$0["from"] = from
+				$0["to"] = to
+			}
+			let late = try XCTUnwrap(DesktopTimestamp.date(from: to)).addingTimeInterval(60)
+			let periods: [(WidgetPeriod, Int, Int, Int)] = [(.today, 24, 4, 0), (.sevenDays, 7, 2, -6), (.thirtyDays, 30, 22, -29)]
+			for (period, count, peak, offset) in periods {
+				let entry = AgentDeckWidgetEntry(date: late, outcome: .loaded(snapshot), kind: .clientComparison, client: .all, period: period)
+				let model = WidgetSurfaceModel(entry: entry, now: late)
+				let usage = try XCTUnwrap(model.comparison.rows[0].usage)
+				let trend = try XCTUnwrap(usage.trend)
+				XCTAssertEqual(trend.tokens.count, count)
+				XCTAssertEqual(trend.peakIndex, peak)
+				XCTAssertEqual(trend.lastDay, end)
+				XCTAssertEqual(trend.firstDay, WidgetClientComparison.Trend.calendar.date(byAdding: .day, value: offset, to: end))
+			}
+		}
+	}
+
+	func testClientComparisonDoesNotFillBrokenOrUnanchoredSequences() throws {
+		let original = try widgetFixture("snapshot-complete")
+		let gaps = try snapshotEditingReadabilityScope(original, client: "codex") { scope in
+			var daily = try XCTUnwrap(scope["daily"] as? Object)
+			var items = try XCTUnwrap(daily["items"] as? [Object])
+			items[items.count - 2] = try XCTUnwrap(items.last)
+			daily["items"] = items
+			scope["daily"] = daily
+		}
+		XCTAssertNil(try readabilityModel(gaps, kind: .clientComparison, period: .sevenDays).comparison.rows[0].usage?.trend)
+		XCTAssertNotNil(try readabilityModel(gaps, kind: .clientComparison).comparison.rows[0].usage?.trend)
+
+		let unanchored = try editComparisonUsage(gaps) {
+			$0.removeValue(forKey: "from")
+			$0.removeValue(forKey: "to")
+		}
+		let row = try XCTUnwrap(readabilityModel(unanchored, kind: .clientComparison).comparison.rows[0].usage)
+		XCTAssertNil(row.trend)
+		XCTAssertEqual(row.tokens, 1_440)
+		let invalidBound = try editComparisonUsage(original) { $0["from"] = "2026-08-13T08:00:00Z" }
+		XCTAssertNil(try readabilityModel(invalidBound, kind: .clientComparison).comparison.rows[0].usage?.trend)
+		XCTAssertThrowsError(try snapshotEditingReadabilityScope(original, client: "codex") { scope in
+			var hourly = try XCTUnwrap(scope["hourly"] as? Object)
+			var items = try XCTUnwrap(hourly["items"] as? [Object])
+			items.removeLast()
+			hourly["items"] = items
+			scope["hourly"] = hourly
+		})
+	}
+
+	@MainActor
+	func testClientComparisonXLShowsThreeRowsAtDefaultAndLargestTypeAndRejectsOtherFamilies() throws {
+		let snapshot = try snapshotWithoutClient(mixedComparisonFixture(), client: "antigravity")
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.generatedAt)).addingTimeInterval(6 * 60 * 60 + 1)
+		let entry = AgentDeckWidgetEntry(date: now, outcome: .loaded(snapshot), kind: .clientComparison, client: .all, period: .today)
+		let canvas = WidgetLayoutContract.canvas(.systemExtraLarge)
+		let size = CGSize(width: canvas.width - 32, height: canvas.height - 32)
+		for language in ["en", "zh-Hans"] {
+			try withWidgetLanguage(language) {
+				for (theme, type) in [(ColorScheme.light, DynamicTypeSize.large), (.dark, .accessibility5)] {
+					let capture = ClientComparisonRenderCapture()
+					let view = AgentDeckWidgetView(entry: entry, familyOverride: .systemExtraLarge)
+						.environment(\.dynamicTypeSize, type)
+						.environment(\.colorScheme, theme)
+						.frame(width: size.width, height: size.height)
+						.background(theme == .dark ? Color.black : Color.white)
+						.onPreferenceChange(ClientComparisonRowPreferenceKey.self) { capture.rows = $0 }
+					let png = try renderedViewPNG(view, size: size)
+					XCTAssertEqual(capture.rows.map(\.accessibility.label), ["Codex", "Claude", "Antigravity"])
+					let canvas = CGRect(origin: .zero, size: size).insetBy(dx: -1, dy: -1)
+					for row in capture.rows { XCTAssertTrue(canvas.contains(row.frame), "\(language) \(type): \(row.frame)") }
+					for (upper, lower) in zip(capture.rows, capture.rows.dropFirst()) { XCTAssertLessThan(upper.frame.maxY, lower.frame.minY) }
+					let descriptors = capture.rows.map(\.accessibility.value)
+					XCTAssertTrue(descriptors[0].contains(WidgetCopy.text("No estimate")))
+					XCTAssertTrue(descriptors[0].contains(WidgetCopy.format("Above zero, displayed as %@", value: "0%")))
+					XCTAssertTrue(descriptors[0].contains(WidgetCopy.text("Stale")))
+					XCTAssertTrue(descriptors[1].contains("≈$3.25"))
+					XCTAssertTrue(descriptors[1].contains(WidgetCopy.text("No trend data")))
+					XCTAssertTrue(descriptors[2].contains(WidgetCopy.text("Snapshot has no entry for this client")))
+					let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+					attachment.name = "Client comparison · \(language) · \(type)"
+					attachment.lifetime = .keepAlways
+					add(attachment)
+				}
+			}
+		}
+		let unsupported = try ocrLines(entry: entry, family: .systemLarge, recognitionLanguages: ["en-US"])
+		XCTAssertTrue(unsupported.contains { $0.contains(WidgetCopy.text("Choose the extra large widget size")) }, "\(unsupported)")
+		XCTAssertFalse(unsupported.contains { $0.contains("≈$3.25") })
+		let failed = AgentDeckWidgetEntry(
+			date: now, outcome: .failed(.unreadable(category: .decode)),
+			kind: .clientComparison, client: .all, period: .sevenDays
+		)
+		let unsupportedFailure = try ocrLines(entry: failed, family: .systemLarge, recognitionLanguages: ["en-US"])
+		XCTAssertTrue(unsupportedFailure.contains { $0.contains(WidgetCopy.text("Choose the extra large widget size")) }, "\(unsupportedFailure)")
+		XCTAssertFalse(unsupportedFailure.contains { $0.contains(WidgetCopy.text("Widget data could not be read")) })
+	}
+
+	@MainActor
+	func testClientComparisonXLExplainsUnreadUsageInBothLanguages() throws {
+		let snapshot = try editComparisonUsage(widgetFixture("snapshot-complete")) { $0["available"] = false }
+		let date = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.generatedAt))
+		let entry = AgentDeckWidgetEntry(
+			date: date, outcome: .loaded(snapshot), kind: .clientComparison, client: .all, period: .today
+		)
+		let canvas = WidgetLayoutContract.canvas(.systemExtraLarge)
+		let size = CGSize(width: canvas.width - 32, height: canvas.height - 32)
+		let expected = [
+			(language: "en", title: "Usage unavailable for this client", reason: "Data not read"),
+			(language: "zh-Hans", title: "该端用量数据不可用", reason: "数据未读到"),
+		]
+
+		for (language, title, reason) in expected {
+			try withWidgetLanguage(language) {
+				let capture = ClientComparisonRenderCapture()
+				let view = AgentDeckWidgetView(entry: entry, familyOverride: .systemExtraLarge)
+					.frame(width: size.width, height: size.height)
+					.onPreferenceChange(ClientComparisonRowPreferenceKey.self) { capture.rows = $0 }
+				_ = try renderedViewPNG(view, size: size)
+				XCTAssertEqual(capture.rows.map(\.accessibility.label), ["Codex", "Claude", "Antigravity"], language)
+				for row in capture.rows {
+					let message = "\(language): \(row.accessibility.label) \(row.accessibility.value)"
+					XCTAssertTrue(row.accessibility.value.contains(title), message)
+					XCTAssertTrue(row.accessibility.value.contains(reason), message)
+				}
+			}
+		}
+	}
+
+	private func editComparisonUsage(_ snapshot: WidgetDesktopSnapshotV1, edit: (inout Object) throws -> Void) throws -> WidgetDesktopSnapshotV1 {
+		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? Object)
+		var usage = try XCTUnwrap(object["usage"] as? Object)
+		try edit(&usage)
+		object["usage"] = usage
+		return try JSONDecoder().decode(WidgetDesktopSnapshotV1.self, from: JSONSerialization.data(withJSONObject: object))
+	}
+
+	private func editComparisonTodayTotals(_ scope: inout Object, edit: (inout Object) -> Void) throws {
+		var periods = try XCTUnwrap(scope["periods"] as? Object)
+		var items = try XCTUnwrap(periods["items"] as? [Object])
+		let index = try XCTUnwrap(items.firstIndex { $0["period"] as? String == "today" })
+		var totals = try XCTUnwrap(items[index]["totals"] as? Object)
+		edit(&totals)
+		items[index]["totals"] = totals
+		periods["items"] = items
+		scope["periods"] = periods
+	}
+
+	private func editComparisonTodayPricing(_ scope: inout Object, priced: Int, unpriced: Int) throws {
+		var pricing = try XCTUnwrap(scope["pricing"] as? Object)
+		var items = try XCTUnwrap(pricing["items"] as? [Object])
+		let index = try XCTUnwrap(items.firstIndex { $0["period"] as? String == "today" })
+		items[index]["priced_events"] = priced
+		items[index]["unpriced_events"] = unpriced
+		pricing["items"] = items
+		scope["pricing"] = pricing
+	}
+
+	private func mixedComparisonFixture() throws -> WidgetDesktopSnapshotV1 {
+		let original = try widgetFixture("snapshot-complete")
+		let expanded = try editComparisonUsage(original) { usage in
+			var presentation = try XCTUnwrap(usage["presentation"] as? Object)
+			var scopes = try XCTUnwrap(presentation["scopes"] as? [Object])
+			var antigravity = try XCTUnwrap(scopes.first { $0["client"] as? String == "claude" })
+			antigravity["client"] = "antigravity"
+			let index = try XCTUnwrap(scopes.firstIndex { $0["client"] as? String == "antigravity" })
+			scopes[index] = antigravity
+			presentation["scopes"] = scopes
+			usage["presentation"] = presentation
+		}
+		let codex = try snapshotEditingReadabilityScope(expanded, client: "codex") {
+			try editComparisonTodayPricing(&$0, priced: 1, unpriced: 2_499)
+		}
+		let claude = try snapshotEditingReadabilityScope(codex, client: "claude") { scope in
+			try editComparisonTodayTotals(&scope) {
+				$0["tokens"] = 2_800_000
+				$0["provider_cost"] = nil
+				$0["pricing_complete"] = false
+				$0["known_provider_cost"] = "3.25"
+			}
+			try editComparisonTodayPricing(&scope, priced: 0, unpriced: 3)
+			scope.removeValue(forKey: "hourly")
+		}
+		return try snapshotEditingReadabilityScope(claude, client: "antigravity") { scope in
+			try editComparisonTodayTotals(&scope) {
+				$0["tokens"] = 0
+				$0["events"] = 0
+				$0["provider_cost"] = "0.00"
+				$0["pricing_complete"] = true
+			}
+			try editComparisonTodayPricing(&scope, priced: 0, unpriced: 0)
+			var hourly = try XCTUnwrap(scope["hourly"] as? Object)
+			var items = try XCTUnwrap(hourly["items"] as? [Object])
+			for index in items.indices {
+				var value = try XCTUnwrap(items[index]["value"] as? Object)
+				value["tokens"] = 0
+				items[index]["value"] = value
+			}
+			hourly["items"] = items
+			scope["hourly"] = hourly
+		}
+	}
+}
+
+@MainActor
+private final class ClientComparisonRenderCapture {
+	var rows: [ClientComparisonRenderedRow] = []
 }

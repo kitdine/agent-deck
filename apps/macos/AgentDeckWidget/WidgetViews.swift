@@ -255,6 +255,7 @@ struct WidgetHeaderPresentation {
 		case .trust: compact ? "Trust" : "Attribution"
 		case .rhythm: compact ? "Compact rhythm title" : "Activity"
 		case .quota: "Quota"
+		case .clientComparison: "Client comparison"
 		}
 		title = WidgetCopy.text(titleKey, bundle: bundle)
 		let client = WidgetCopy.client(entry.client, bundle: bundle)
@@ -270,6 +271,9 @@ struct WidgetHeaderPresentation {
 				scope = "\(client) · \(period)"
 				footerPeriod = nil
 			}
+		case .clientComparison:
+			scope = WidgetCopy.period(entry.period, bundle: bundle)
+			footerPeriod = nil
 		case .quota:
 			let slots = entry.quotaSelection.clients(family: family)
 			if family == .systemExtraLarge {
@@ -370,6 +374,10 @@ struct AgentDeckWidgetView: View {
 		)
 	}
 
+	private var supportsComparison: Bool {
+		WidgetLayoutContract.supportedFamilies(.clientComparison).contains(family)
+	}
+
 	var body: some View {
 		let model = WidgetSurfaceModel(entry: entry, now: entry.date)
 		Group {
@@ -377,7 +385,7 @@ struct AgentDeckWidgetView: View {
 			case .placeholder:
 				widgetContent(model).redacted(reason: .placeholder)
 			case .unavailable:
-				if let failure = model.loadFailure {
+				if let failure = model.loadFailure, entry.kind != .clientComparison || supportsComparison {
 					TypedUnavailableWidget(entry: entry, family: family, failure: failure)
 				} else {
 					widgetContent(model)
@@ -407,6 +415,12 @@ struct AgentDeckWidgetView: View {
 				} else {
 					Text(WidgetCopy.text("Choose a supported widget size")).font(.system(size: 11))
 				}
+			} else if entry.kind == .clientComparison {
+				if supportsComparison {
+					ClientComparisonWidgetView(model: model)
+				} else {
+					Text(WidgetCopy.text("Choose the extra large widget size")).font(.system(size: 11))
+				}
 			} else if model.surface == .unavailable {
 				let missingClient = entry.kind != .quota && entry.client != .all && model.scope == nil
 				UnavailableWidget(kind: entry.kind, missingClient: missingClient)
@@ -416,8 +430,310 @@ struct AgentDeckWidgetView: View {
 				case .composition: CompositionWidgetView(model: model, family: family)
 				case .trust: TrustWidgetView(model: model, family: family)
 				case .rhythm: RhythmWidgetView(model: model, family: family)
-				case .quota: EmptyView()
+				case .quota, .clientComparison: EmptyView()
 				}
+			}
+		}
+	}
+}
+
+enum ClientComparisonText {
+	static func reason(_ reason: WidgetClientComparison.Unavailability, bundle: Bundle? = nil) -> String {
+		let key = switch reason {
+		case .usageUnavailable: "Data not read"
+		case .missingClient: "Snapshot has no entry for this client"
+		case .ambiguousClient: "Snapshot has conflicting client entries"
+		case .periodsUnavailable: "Usage periods unavailable"
+		case .missingPeriod: "Selected period missing"
+		case .ambiguousPeriod: "Selected period has conflicting entries"
+		}
+		return WidgetCopy.text(key, bundle: bundle)
+	}
+
+	static func amount(_ amount: WidgetClientComparison.Amount, bundle: Bundle? = nil) -> (text: String, status: String?) {
+		switch amount {
+		case let .complete(value): (WidgetFormat.cost(value, incomplete: false), nil)
+		case let .partial(value): (WidgetFormat.cost(value, incomplete: true), WidgetCopy.text("Cost incomplete", bundle: bundle))
+		case .noEstimate: ("—", WidgetCopy.text("No estimate", bundle: bundle))
+		}
+	}
+
+	static func coverage(_ coverage: WidgetClientComparison.Coverage, bundle: Bundle? = nil) -> (share: WidgetShare, status: String) {
+		switch coverage {
+		case .unavailable: return (WidgetShare(percent: nil), WidgetCopy.text("Pricing unavailable", bundle: bundle))
+		case .noEvents: return (WidgetShare(percent: nil), WidgetCopy.text("Nothing to price", bundle: bundle))
+		case let .events(priced, unpriced):
+			let share = WidgetShare(percent: Double(priced) / (Double(priced) + Double(unpriced)) * 100)
+			if unpriced == 0 { return (share, WidgetCopy.text("All priced", bundle: bundle)) }
+			let key = unpriced == 1 ? "%@ unpriced event" : "%@ unpriced events"
+			return (share, WidgetCopy.format(key, value: unpriced.formatted(), bundle: bundle))
+		}
+	}
+
+	static func trend(
+		_ usage: WidgetClientComparison.Usage, period: WidgetPeriod, bundle: Bundle? = nil, locale: Locale = .current
+	) -> (summary: String, range: String?) {
+		guard let trend = usage.trend else { return (WidgetCopy.text("No trend data", bundle: bundle), nil) }
+		let formatter = DateFormatter()
+		formatter.locale = locale
+		formatter.calendar = WidgetClientComparison.Trend.calendar
+		formatter.timeZone = formatter.calendar.timeZone
+		formatter.setLocalizedDateFormatFromTemplate("MMM d")
+		let range: String
+		let peak: String?
+		if period == .today {
+			range = "\(formatter.string(from: trend.firstDay)) · 00:00–\(hour(trend.tokens.count - 1))"
+			peak = trend.peakIndex.map(hour)
+		} else {
+			range = "\(formatter.string(from: trend.firstDay))–\(formatter.string(from: trend.lastDay))"
+			peak = trend.peakIndex.flatMap { trend.day(at: $0) }.map(formatter.string(from:))
+		}
+		guard let peak else {
+			return (WidgetCopy.text(usage.hasNoActivity ? "No activity" : "No token peak", bundle: bundle), range)
+		}
+		return (WidgetCopy.format("Peak %@", value: peak, bundle: bundle), range)
+	}
+
+	private static func hour(_ index: Int) -> String { String(format: "%02d:00", index) }
+
+	static func age(_ age: WidgetUsageAge, bundle: Bundle? = nil) -> String? {
+		switch age {
+		case .unknown: WidgetCopy.text("Update time unknown", bundle: bundle)
+		case .current: nil
+		case .aging: WidgetCopy.text("Updated over 15 minutes ago", bundle: bundle)
+		case .old: WidgetCopy.text("Stale", bundle: bundle)
+		}
+	}
+}
+
+private struct ClientComparisonFooter: View {
+	let model: WidgetSurfaceModel
+
+	var body: some View {
+		let updated = updateText
+		let stale = model.usageAge == .old ? ClientComparisonText.age(.old) : nil
+		let partial = model.entry.snapshot?.partial == true ? WidgetCopy.text("Some data unavailable") : nil
+		let provenance = WidgetCopy.text("All three from one snapshot")
+		let descriptor = WidgetAccessibility.metric(label: updated, values: [stale, partial, provenance])
+		Text([updated, stale, partial, provenance].compactMap { $0 }.joined(separator: " · "))
+			.font(.system(size: 11))
+			.foregroundStyle(.secondary)
+			.fixedSize(horizontal: false, vertical: true)
+			.frame(maxWidth: .infinity, alignment: .leading)
+			.padding(.top, 3)
+			.widgetAccessibility(descriptor)
+	}
+
+	private var updateText: String {
+		guard let snapshot = model.entry.snapshot, let date = DesktopTimestamp.date(from: snapshot.generatedAt) else {
+			return WidgetCopy.text("Update time unknown")
+		}
+		guard model.now.timeIntervalSince(date) >= 60 else { return WidgetCopy.text("Updated now") }
+		let formatter = RelativeDateTimeFormatter()
+		formatter.unitsStyle = .abbreviated
+		let relative = formatter.localizedString(for: date, relativeTo: model.now)
+		return WidgetCopy.format(model.usageAge == .old ? "Last updated %@" : "Updated %@", value: relative)
+	}
+}
+
+struct ClientComparisonRenderedRow: Equatable {
+	let accessibility: WidgetAccessibilityDescriptor
+	let frame: CGRect
+}
+
+struct ClientComparisonRowPreferenceKey: PreferenceKey {
+	static let defaultValue = [ClientComparisonRenderedRow]()
+	static func reduce(value: inout [ClientComparisonRenderedRow], nextValue: () -> [ClientComparisonRenderedRow]) {
+		value += nextValue()
+	}
+}
+
+private struct ClientComparisonWidgetView: View {
+	@Environment(\.colorScheme) private var colorScheme
+	@Environment(\.dynamicTypeSize) private var typeSize
+	let model: WidgetSurfaceModel
+
+	private let margin: CGFloat = 10
+	private let gap: CGFloat = 9
+
+	var body: some View {
+		let comparison = model.comparison
+		GeometryReader { geometry in
+			let compact = typeSize == .accessibility5 || geometry.size.width < 550
+			let width = max(0, geometry.size.width - margin * 2 - gap * (compact ? 2 : 4))
+			let columns = (compact ? [0.58, 0.19, 0.23] : [0.16, 0.21, 0.17, 0.21, 0.25]).map { width * $0 }
+			VStack(alignment: .leading, spacing: 6) {
+				if !compact { headings(columns: columns) }
+				ForEach(Array(comparison.rows.enumerated()), id: \.element.id) { index, row in
+					let tint = index == 0 ? WidgetPalette.usageAccent(colorScheme) : WidgetPalette.usageModel(index, colorScheme)
+					rowView(row, maximumTokens: comparison.maximumTokens, columns: columns, compact: compact)
+						.padding(.horizontal, margin)
+						.padding(.vertical, 5)
+						.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+						.background {
+							HStack(spacing: 0) {
+								tint.frame(width: 3)
+								tint.opacity(0.08)
+							}
+							.clipShape(RoundedRectangle(cornerRadius: 7))
+						}
+				}
+			}
+			.font(.system(size: 11))
+		}
+	}
+
+	private func headings(columns: [CGFloat]) -> some View {
+		let keys = ["Client", "Tokens · same scale", "Amount", "Pricing coverage", "Token trend"]
+		return HStack(alignment: .top, spacing: gap) {
+			ForEach(Array(keys.enumerated()), id: \.offset) { index, key in
+				Text(WidgetCopy.text(key))
+					.fontWeight(.semibold)
+					.frame(width: columns[index], alignment: .leading)
+			}
+		}
+		.foregroundStyle(.secondary)
+		.padding(.horizontal, margin)
+		.accessibilityHidden(true)
+	}
+
+	@ViewBuilder
+	private func rowView(
+		_ row: WidgetClientComparison.Row, maximumTokens: Int64, columns: [CGFloat], compact: Bool
+	) -> some View {
+		let client = DesktopPresentationModelV1.clientDisplayLabel(row.client)
+		switch row.readout {
+		case let .unavailable(reason):
+			let title = WidgetCopy.text("Usage unavailable for this client")
+			let detail = ClientComparisonText.reason(reason)
+			HStack(alignment: .center, spacing: gap) {
+				clientTitle(client, age: nil).frame(width: compact ? columns[0] / 2 : columns[0], alignment: .leading)
+				VStack(alignment: .leading, spacing: 2) {
+					Text(title).font(.system(size: 13, weight: .semibold))
+					Text(detail).foregroundStyle(.secondary)
+				}
+			}
+			.comparisonAccessibility(WidgetAccessibility.metric(label: client, values: [title, detail]))
+		case let .usage(usage):
+			let amount = ClientComparisonText.amount(usage.amount)
+			let coverage = ClientComparisonText.coverage(usage.coverage)
+			let trend = ClientComparisonText.trend(usage, period: model.entry.period)
+			let age = ClientComparisonText.age(model.usageAge)
+			HStack(alignment: .center, spacing: gap) {
+				if compact {
+					VStack(alignment: .leading, spacing: 3) {
+						clientTitle(client, age: age)
+						HStack(alignment: .top, spacing: gap) {
+							VStack(alignment: .leading, spacing: 2) {
+								Text(WidgetCopy.text("Amount")).foregroundStyle(.secondary)
+								amountCell(amount)
+							}
+							.frame(maxWidth: .infinity, alignment: .leading)
+							VStack(alignment: .leading, spacing: 2) {
+								Text(WidgetCopy.text("Pricing coverage")).foregroundStyle(.secondary)
+								coverageCell(coverage)
+							}
+							.frame(maxWidth: .infinity, alignment: .leading)
+						}
+					}
+					.frame(width: columns[0], alignment: .leading)
+					VStack(alignment: .leading, spacing: 2) {
+						Text(WidgetCopy.text("Tokens · same scale")).foregroundStyle(.secondary)
+						tokenCell(usage, maximumTokens: maximumTokens)
+					}
+					.frame(width: columns[1], alignment: .leading)
+					trendCell(usage.trend, summary: trend, compact: true)
+						.frame(width: columns[2], alignment: .leading)
+				} else {
+					clientTitle(client, age: age).frame(width: columns[0], alignment: .leading)
+					tokenCell(usage, maximumTokens: maximumTokens).frame(width: columns[1], alignment: .leading)
+					amountCell(amount).frame(width: columns[2], alignment: .leading)
+					coverageCell(coverage).frame(width: columns[3], alignment: .leading)
+					trendCell(usage.trend, summary: trend, compact: false).frame(width: columns[4], alignment: .leading)
+				}
+			}
+			.comparisonAccessibility(WidgetAccessibility.metric(label: client, values: [
+				"\(usage.tokens.formatted()) \(WidgetCopy.text("Tokens"))",
+				"\(WidgetCopy.text("Amount")) \(amount.text)",
+				amount.status, WidgetCopy.text("Pricing coverage"),
+				coverage.share.accessibilityText(unknown: coverage.status),
+				coverage.share.percent == nil ? nil : coverage.status,
+				trend.range.map { "\(WidgetCopy.text("Date range")) \($0)" },
+				trend.summary, age,
+			]))
+		}
+	}
+
+	private func clientTitle(_ name: String, age: String?) -> some View {
+		VStack(alignment: .leading, spacing: 2) {
+			Text(name).font(.system(size: 13, weight: .semibold))
+			if let age { Text(age).foregroundStyle(.secondary) }
+		}
+	}
+
+	private func tokenCell(_ usage: WidgetClientComparison.Usage, maximumTokens: Int64) -> some View {
+		let share = maximumTokens == 0 ? WidgetShare(percent: 0) : WidgetShare(part: usage.tokens, total: maximumTokens)
+		return VStack(alignment: .leading, spacing: 3) {
+			Text(WidgetFormat.tokens(usage.tokens))
+				.font(.system(size: 17, weight: .semibold)).monospacedDigit().lineLimit(1)
+			ShareTrack(share: share, tone: WidgetPalette.usageModel(0, colorScheme)).frame(height: 8)
+		}
+	}
+
+	private func amountCell(_ amount: (text: String, status: String?)) -> some View {
+		VStack(alignment: .leading, spacing: 2) {
+			Text(amount.text).font(.system(size: 17, weight: .semibold)).monospacedDigit().lineLimit(1)
+			if let status = amount.status {
+				Text(status).foregroundStyle(amount.text == "—" ? Color.secondary : WidgetPalette.usageWarning(colorScheme))
+			}
+		}
+	}
+
+	private func coverageCell(_ coverage: (share: WidgetShare, status: String)) -> some View {
+		VStack(alignment: .leading, spacing: 2) {
+			ShareReadout(share: coverage.share).font(.system(size: 17, weight: .semibold))
+			ShareTrack(share: coverage.share, tone: WidgetPalette.usageModel(2, colorScheme)).frame(height: 6)
+			Text(coverage.status).foregroundStyle(.secondary)
+		}
+	}
+
+	private func trendCell(
+		_ trend: WidgetClientComparison.Trend?, summary: (summary: String, range: String?), compact: Bool
+	) -> some View {
+		VStack(alignment: .leading, spacing: 2) {
+			if let trend, !compact { trendBars(trend).frame(height: 30) }
+			Text(summary.summary)
+			if let range = summary.range { Text(range).foregroundStyle(.secondary) }
+		}
+	}
+
+	private func trendBars(_ trend: WidgetClientComparison.Trend) -> some View {
+		let peak = trend.peakIndex
+		let maximum = Double(peak.map { trend.tokens[$0] } ?? 1)
+		let tone = WidgetPalette.usageModel(0, colorScheme)
+		return GeometryReader { frame in
+			HStack(alignment: .bottom, spacing: 1) {
+				ForEach(Array(trend.tokens.enumerated()), id: \.offset) { index, value in
+					RoundedRectangle(cornerRadius: 1)
+						.fill(index == peak ? Color.primary : tone.opacity(0.7))
+						.frame(maxWidth: .infinity)
+						.frame(height: value > 0 ? max(1, frame.size.height * Double(value) / maximum) : 0)
+				}
+			}
+			.frame(maxHeight: .infinity, alignment: .bottom)
+			.background(alignment: .bottom) { Rectangle().fill(Color.secondary).frame(height: 1) }
+		}
+		.accessibilityHidden(true)
+	}
+}
+
+private extension View {
+	func comparisonAccessibility(_ descriptor: WidgetAccessibilityDescriptor) -> some View {
+		widgetAccessibility(descriptor).background {
+			GeometryReader { proxy in
+				Color.clear.preference(key: ClientComparisonRowPreferenceKey.self, value: [
+					ClientComparisonRenderedRow(accessibility: descriptor, frame: proxy.frame(in: .global)),
+				])
 			}
 		}
 	}
@@ -462,6 +778,8 @@ private struct WidgetFrame<Content: View>: View {
 				.widgetFailureGeometry(failureSemantics == nil ? nil : .body)
 			if let quotaFooter {
 				QuotaFooter(presentation: quotaFooter, family: family)
+			} else if entry.kind == .clientComparison, family == .systemExtraLarge, failureSemantics == nil {
+				ClientComparisonFooter(model: WidgetSurfaceModel(entry: entry, now: entry.date))
 			} else {
 				footer(period: header.footerPeriod)
 			}
@@ -520,6 +838,7 @@ private struct WidgetHeader: View {
 		case .trust: "checkmark.shield.fill"
 		case .rhythm: "clock.arrow.circlepath"
 		case .quota: "gauge.with.dots.needle.67percent"
+		case .clientComparison: "scalemass"
 		}
 	}
 }

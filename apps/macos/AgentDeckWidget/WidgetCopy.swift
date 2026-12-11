@@ -37,6 +37,12 @@ enum WidgetCopy {
 		"Widget data could not be read", "Will retry on the next refresh",
 		"Widget data is from a newer AgentDeck", "Upgrade AgentDeck to refresh",
 		"All usage", "Session scope", "Session scope unavailable", "Work", "Aux", "Auxiliary", "All", "sessions", "Unknown",
+		"Client comparison", "Compare usage across Codex, Claude, and Antigravity.",
+		"Tokens · same scale", "Amount", "Token trend", "All priced", "No trend data", "No token peak", "Peak %@",
+		"All three from one snapshot", "Update time unknown", "Choose the extra large widget size",
+		"Usage unavailable for this client", "Data not read",
+		"Snapshot has no entry for this client", "Snapshot has conflicting client entries",
+		"Usage periods unavailable", "Selected period missing", "Selected period has conflicting entries",
 	]
 
 	static func text(_ key: String, bundle: Bundle? = nil) -> String {

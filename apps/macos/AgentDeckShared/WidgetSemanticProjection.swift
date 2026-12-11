@@ -6,6 +6,7 @@ public enum AppGroupWidgetKind: String, CaseIterable, Codable, Hashable, Sendabl
 	case trust
 	case rhythm
 	case quota
+	case clientComparison
 
 	public var widgetKitKindIdentifier: String {
 		"com.kitdine.agentdeck.widget.\(rawValue)"
@@ -14,6 +15,8 @@ public enum AppGroupWidgetKind: String, CaseIterable, Codable, Hashable, Sendabl
 
 public struct WidgetSemanticProjection: Equatable, Sendable {
 	private let values: [AppGroupWidgetKind: Data]
+	private let generatedAt: Date?
+	private let showsUsage: Bool
 	/// Only deadlines for logins or identity plans a configured Large widget can show.
 	let shownSignInDeadlines: [String: Date]
 
@@ -29,6 +32,8 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 		}
 
 		let quota = Self.quotaSemantics(root["subscription"], access: snapshot.subscription)
+		generatedAt = DesktopTimestamp.date(from: snapshot.generatedAt)
+		showsUsage = snapshot.usage.available && snapshot.usage.presentation.available && !snapshot.usage.presentation.scopes.isEmpty
 		shownSignInDeadlines = Dictionary(uniqueKeysWithValues: DesktopSubscriptionClientV1.supportedClients.compactMap { client in
 			guard case let .record(record) = snapshot.subscription.quotaAccess(for: client),
 				let deadline = record.shownSignInDeadline else { return nil }
@@ -36,8 +41,8 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 		})
 
 		var projections = [AppGroupWidgetKind: Data]()
-		for kind in AppGroupWidgetKind.allCases {
-			let object = try Self.semanticObject(
+		for kind in AppGroupWidgetKind.allCases where kind != .clientComparison {
+			let object = Self.semanticObject(
 				kind: kind,
 				root: root,
 				subscription: quota,
@@ -46,11 +51,33 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 			)
 			projections[kind] = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
 		}
+		let comparison = ComparisonProjection(
+			partial: snapshot.partial,
+			periods: WidgetClientComparison.Period.allCases.map { period in
+				WidgetClientComparison(
+					available: snapshot.usage.available, presentation: snapshot.usage.presentation,
+					from: snapshot.usage.from, to: snapshot.usage.to, period: period
+				)
+			}
+		)
+		projections[.clientComparison] = try encoder.encode(comparison)
 		values = projections
+	}
+
+	private struct ComparisonProjection: Encodable {
+		let partial: Bool
+		let periods: [WidgetClientComparison]
 	}
 
 	public func affectedKinds(comparedTo previous: WidgetSemanticProjection, at publicationTime: Date) -> Set<AppGroupWidgetKind> {
 		var kinds = Set(AppGroupWidgetKind.allCases.filter { values[$0] != previous.values[$0] })
+		// Compare the two publications at the same time. An unchanged heartbeat
+		// within one age band needs no reload.
+		if WidgetUsageAge(generatedAt: generatedAt, now: publicationTime)
+			!= WidgetUsageAge(generatedAt: previous.generatedAt, now: publicationTime) {
+			kinds.insert(.clientComparison)
+			if showsUsage || previous.showsUsage { kinds.formUnion([.magnitude, .composition, .trust, .rhythm]) }
+		}
 		// A local read renews the deadline on every beat. A later deadline alone
 		// changes nothing on screen unless it brings an expired sign-in back.
 		let clients = Set(previous.shownSignInDeadlines.keys).union(shownSignInDeadlines.keys)
@@ -102,51 +129,95 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 		subscription: Any,
 		usage: [String: Any],
 		presentation: [String: Any]
-	) throws -> [String: Any] {
+	) -> [String: Any] {
+		if kind == .quota {
+			return ["schema_version": root["schema_version"] ?? NSNull(), "subscription": subscription]
+		}
 		let base: [String: Any] = [
 			"schema_version": root["schema_version"] ?? NSNull(),
 			"partial": root["partial"] ?? NSNull(),
 		]
-		if kind == .quota {
-			return base.merging(["subscription": subscription]) { _, new in new }
-		}
-
+		let usage = semanticUsage(kind: kind, usage: usage, presentation: presentation)
 		if kind == .magnitude {
 			// Magnitude alone shows session counts, so a new summary batch (or
 			// the same numbers turning stale) reloads only that kind.
 			return base.merging([
-				"usage": try semanticUsage(kind: kind, usage: usage, presentation: presentation),
+				"usage": usage,
 				"session_scope_summary": root["session_scope_summary"] ?? NSNull(),
 			]) { _, new in new }
 		}
-		return base.merging(["usage": try semanticUsage(kind: kind, usage: usage, presentation: presentation)]) { _, new in new }
+		return base.merging(["usage": usage]) { _, new in new }
 	}
 
 	private static func semanticUsage(
 		kind: AppGroupWidgetKind,
 		usage: [String: Any],
 		presentation: [String: Any]
-	) throws -> [String: Any] {
+	) -> [String: Any] {
 		let scopes = presentation["scopes"] as? [[String: Any]] ?? []
 		let semanticScopes: [[String: Any]]
 		switch kind {
 		case .magnitude:
 			semanticScopes = scopes.map { scope in
-				var result = selected(scope, keys: ["client", "daily"])
-				result["periods"] = periodView(scope["periods"], itemKeys: ["period", "totals", "average_per_day", "peak", "cache_hit_share"])
+				var result = selected(scope, keys: ["client"])
+				result["daily"] = familyView(scope["daily"]) {
+					valueView($0, itemKeys: ["date"], valueKeys: ["tokens", "provider_cost", "cost_incomplete"])
+				}
+				result["periods"] = familyView(scope["periods"]) { item in
+					let cost: Set<String> = ["provider_cost", "known_provider_cost", "pricing_complete"]
+					var period = selected(item, keys: ["period", "cache_hit_share"])
+					period["totals"] = selectedObject(item["totals"], keys: cost.union(["tokens", "sessions", "unpriced_components"]))
+					period["average_per_day"] = selectedObject(item["average_per_day"], keys: ["provider_cost", "known_provider_cost"])
+					if let rawPeak = item["peak"] as? [String: Any] {
+						var peak = selected(rawPeak, keys: ["date"])
+						peak["totals"] = selectedObject(rawPeak["totals"], keys: cost)
+						period["peak"] = peak
+					}
+					return period
+				}
 				return result
 			}
 		case .composition:
 			semanticScopes = scopes.map { scope in
 				var result = selected(scope, keys: ["client"])
-				result["periods"] = periodView(scope["periods"], itemKeys: ["period", "models", "totals"])
+				result["periods"] = familyView(scope["periods"]) { item in
+					var period = selected(item, keys: ["period"])
+					period["totals"] = selectedObject(item["totals"], keys: [
+						"tokens", "input_tokens", "output_tokens", "cached_read_tokens", "cache_write_tokens",
+					])
+					period["models"] = (item["models"] as? [[String: Any]] ?? []).map {
+						valueView($0, itemKeys: ["client", "model", "share"], valueKeys: ["tokens"])
+					}
+					return period
+				}
 				return result
 			}
 		case .trust:
-			semanticScopes = scopes.map { selected($0, keys: ["client", "quality", "pricing"]) }
+			semanticScopes = scopes.map { scope in
+				var result = selected(scope, keys: ["client"])
+				result["quality"] = familyView(scope["quality"], period: "today") { item in
+					var quality = selected(item, keys: ["period", "provider"])
+					quality["tiers"] = (item["tiers"] as? [[String: Any]] ?? []).map {
+						valueView($0, itemKeys: ["quality", "share"], valueKeys: ["tokens", "provider_cost", "cost_incomplete"])
+					}
+					return quality
+				}
+				result["pricing"] = familyView(scope["pricing"], period: "today") {
+					selected($0, keys: ["period", "priced_events", "unpriced_events", "unpriced_identifiers"])
+				}
+				return result
+			}
 		case .rhythm:
-			semanticScopes = scopes.map { selected($0, keys: ["client", "daily", "hourly", "rhythm"]) }
-		case .quota:
+			semanticScopes = scopes.map { scope in
+				// Preserve the hourly invalidation contract for the existing Rhythm card.
+				var result = selected(scope, keys: ["client", "hourly"])
+				result["daily"] = familyView(scope["daily"]) { valueView($0, itemKeys: ["date"], valueKeys: ["tokens"]) }
+				result["rhythm"] = selectedObject(scope["rhythm"], keys: [
+					"available", "intensities", "active_days", "busiest_day", "quietest_day",
+				])
+				return result
+			}
+		case .quota, .clientComparison:
 			semanticScopes = []
 		}
 
@@ -155,7 +226,9 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 			"scopes": semanticScopes,
 		]
 		if kind == .composition {
-			semanticPresentation["client_subtotals"] = presentation["client_subtotals"] ?? NSNull()
+			semanticPresentation["client_subtotals"] = familyView(presentation["client_subtotals"]) {
+				valueView($0, itemKeys: ["client", "period"], valueKeys: ["provider_cost", "cost_incomplete"])
+			}
 		}
 		return [
 			"available": usage["available"] ?? NSNull(),
@@ -169,12 +242,23 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 		})
 	}
 
-	private static func periodView(_ raw: Any?, itemKeys: Set<String>) -> [String: Any] {
-		guard let periods = raw as? [String: Any] else { return [:] }
-		var result = selected(periods, keys: ["available"])
-		result["items"] = (periods["items"] as? [[String: Any]] ?? []).map {
-			selected($0, keys: itemKeys)
-		}
+	private static func selectedObject(_ raw: Any?, keys: Set<String>) -> [String: Any] {
+		selected(raw as? [String: Any] ?? [:], keys: keys)
+	}
+
+	private static func valueView(_ item: [String: Any], itemKeys: Set<String>, valueKeys: Set<String>) -> [String: Any] {
+		var result = selected(item, keys: itemKeys)
+		result["value"] = selectedObject(item["value"], keys: valueKeys)
+		return result
+	}
+
+	private static func familyView(
+		_ raw: Any?, period: String? = nil, projectItem: ([String: Any]) -> [String: Any]
+	) -> [String: Any] {
+		guard let family = raw as? [String: Any] else { return [:] }
+		var result = selected(family, keys: ["available"])
+		let items = family["items"] as? [[String: Any]] ?? []
+		result["items"] = items.filter { period == nil || ($0["period"] as? String) == period }.map(projectItem)
 		return result
 	}
 }

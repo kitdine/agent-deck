@@ -149,6 +149,40 @@ struct ClientTimelineProvider: AppIntentTimelineProvider {
 	}
 }
 
+struct ClientComparisonTimelineProvider: AppIntentTimelineProvider {
+	private let loader: WidgetSnapshotLoader
+	private let now: @Sendable () -> Date
+
+	init(loader: WidgetSnapshotLoader = WidgetSnapshotLoader(), now: @escaping @Sendable () -> Date = Date.init) {
+		self.loader = loader
+		self.now = now
+	}
+
+	func entry(period: WidgetPeriod = .today, placeholder: Bool = false) -> AgentDeckWidgetEntry {
+		loader.entry(kind: .clientComparison, client: .all, period: period, now: now(), placeholder: placeholder)
+	}
+
+	func placeholder(in context: Context) -> AgentDeckWidgetEntry {
+		entry(placeholder: true)
+	}
+
+	func snapshot(for configuration: ClientComparisonWidgetIntent, in context: Context) async -> AgentDeckWidgetEntry {
+		entry(period: configuration.period)
+	}
+
+	func timeline(for configuration: ClientComparisonWidgetIntent, in context: Context) async -> Timeline<AgentDeckWidgetEntry> {
+		timeline(period: configuration.period)
+	}
+
+	func timeline(period: WidgetPeriod) -> Timeline<AgentDeckWidgetEntry> {
+		let entry = entry(period: period)
+		let refresh = WidgetTimelinePolicy.refreshDate(suggestedAt: entry.snapshot?.nextRefreshAt, now: entry.date)
+		let transitions = entry.snapshot.flatMap { DesktopTimestamp.date(from: $0.generatedAt) }
+			.map { WidgetUsageAge.transitions(generatedAt: $0).filter { $0 > entry.date } } ?? []
+		return Timeline(entries: [entry] + transitions.map(entry.at), policy: .after(refresh))
+	}
+}
+
 // Quota's own provider, distinct from ClientTimelineProvider because it takes
 // QuotaWidgetIntent (no .all case -- see that type's doc).
 struct QuotaTimelineProvider: AppIntentTimelineProvider {

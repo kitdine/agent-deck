@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import Synchronization
 import XCTest
 import WidgetKit
 
@@ -290,10 +291,71 @@ final class WidgetTimelineTests: XCTestCase {
 		let clientPeriod = ClientPeriodTimelineProvider(kind: .magnitude, loader: loader, now: { invocation })
 		let client = ClientTimelineProvider(kind: .trust, loader: loader, now: { invocation })
 		let quota = QuotaTimelineProvider(loader: loader, now: { invocation })
+		let comparison = ClientComparisonTimelineProvider(loader: loader, now: { invocation })
 
 		XCTAssertEqual(clientPeriod.entry(client: .all, period: .sevenDays).date, invocation)
 		XCTAssertEqual(client.entry(client: .claude).date, invocation)
 		XCTAssertEqual(quota.entry().date, invocation)
+		XCTAssertEqual(comparison.entry(period: .sevenDays).date, invocation)
+	}
+
+	func testClientComparisonTimelineReadsOnceAndAdvancesPublicationAgeWithoutMovingItsDay() async throws {
+		let publication = AppGroupDesktopSnapshotV1(envelope: try widgetEnvelopeFixture("snapshot-complete"))
+		let generated = try XCTUnwrap(DesktopTimestamp.date(from: publication.generatedAt))
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let publisher = WidgetSnapshotPublisher(store: AppGroupSnapshotStore(directoryURL: directory), now: { generated })
+		let result = await publisher.publish(publication, generation: 1)
+		XCTAssertEqual(result, .published(affectedKinds: [.magnitude, .composition, .trust, .rhythm, .quota, .clientComparison]))
+		let reader = WidgetSnapshotReader(directoryURL: directory)
+
+		let counter = ComparisonReadCounter()
+		let invocation = generated.addingTimeInterval(12 * 60)
+		let provider = ClientComparisonTimelineProvider(loader: .init(readSnapshot: {
+			counter.record()
+			return try reader.read()
+		}), now: { invocation })
+		XCTAssertEqual(ClientComparisonWidgetIntent().period, .today)
+		XCTAssertEqual(provider.entry(placeholder: true).outcome, .placeholder)
+		XCTAssertEqual(counter.count, 0)
+		let timeline = provider.timeline(period: .thirtyDays)
+		XCTAssertEqual(counter.count, 1)
+		XCTAssertEqual(timeline.entries.map(\.kind), Array(repeating: .clientComparison, count: 3))
+		XCTAssertEqual(timeline.entries.map(\.period), Array(repeating: .thirtyDays, count: 3))
+		let snapshot = try XCTUnwrap(timeline.entries.first?.snapshot)
+		XCTAssertEqual(snapshot.generatedAt, publication.generatedAt)
+		XCTAssertEqual(timeline.entries.map(\.snapshot), Array(repeating: snapshot, count: 3))
+		let models = timeline.entries.map { WidgetSurfaceModel(entry: $0, now: $0.date) }
+		XCTAssertEqual(models.map(\.usageAge), [.current, .aging, .old])
+		XCTAssertEqual(timeline.entries[1].date.timeIntervalSince(generated), 15 * 60)
+		XCTAssertGreaterThan(timeline.entries[2].date.timeIntervalSince(generated), 6 * 60 * 60)
+		let day = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T00:00:00Z"))
+		XCTAssertTrue(models.allSatisfy { $0.comparison.rows.first?.usage?.trend?.lastDay == day })
+		XCTAssertEqual(
+			models.first?.comparison.rows.map(\.readout),
+			models.last?.comparison.rows.map(\.readout),
+			"The scheduled transition must keep all three clients from the one file read."
+		)
+		XCTAssertEqual(WidgetUsageAge(generatedAt: generated, now: generated.addingTimeInterval(6 * 60 * 60)), .aging)
+		XCTAssertEqual(WidgetUsageAge(generatedAt: generated, now: generated.addingTimeInterval(24 * 60 * 60)), .old)
+		let refresh = WidgetTimelinePolicy.refreshDate(suggestedAt: snapshot.nextRefreshAt, now: invocation)
+		XCTAssertEqual(timeline.policy, .after(refresh))
+	}
+
+	func testClientComparisonReadFailureKeepsKindAndSelectedPeriod() {
+		let now = Date(timeIntervalSince1970: 42_000)
+		for failure in [WidgetLoadFailure.missing, .containerUnavailable, .unreadable(category: .decode), .unsupportedSchemaVersion(found: 2)] {
+			let provider = ClientComparisonTimelineProvider(loader: .init(loadOutcome: { .failed(failure) }), now: { now })
+			let timeline = provider.timeline(period: .sevenDays)
+			XCTAssertEqual(timeline.entries.count, 1)
+			guard let entry = timeline.entries.first else { continue }
+			XCTAssertEqual(entry.kind, .clientComparison)
+			XCTAssertEqual(entry.period, .sevenDays)
+			XCTAssertEqual(entry.outcome, .failed(failure))
+			let header = WidgetHeaderPresentation(entry: entry, family: .systemExtraLarge)
+			XCTAssertEqual(header.title, WidgetCopy.text("Client comparison"))
+			XCTAssertEqual(header.scope, WidgetCopy.period(.sevenDays))
+		}
 	}
 
 	func testFailurePresentationUsesReviewedCopyKeys() {
@@ -818,5 +880,15 @@ final class WidgetTimelineTests: XCTestCase {
 				}
 			}
 		}
+	}
+}
+
+private final class ComparisonReadCounter: Sendable {
+	private let value = Mutex(0)
+
+	var count: Int { value.withLock { $0 } }
+
+	func record() {
+		value.withLock { $0 += 1 }
 	}
 }
