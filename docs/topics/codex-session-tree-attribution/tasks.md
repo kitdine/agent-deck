@@ -75,6 +75,8 @@ AGENTDECK_TREE_REPLAY_MANIFEST="$TREE_REPLAY_MANIFEST" \
 
 这是归属任务提供的显式隔离对账入口。验收用清单指定的基线和候选执行首次扫描、增量、无变化重扫、重建以及旧版只读与回写后的新版重建。逐类对账响应数、input、cached input、output、已知金额、未计价差异和覆盖状态。对账包含旧/新单写、双写、继承排除、19 个压缩配对、仅父侧 Guardian、子侧、归位、计价补证和冲突，并记录 339、6、42 的边界。按只读公开摘要与合成覆盖分别出具结果。无可信隔离清单或测试未执行均不能满足验收。 [真实副本与合成源的要求](requirements.md#验收边界)
 
+启动隔离 App 或读取首次登记基线前，在版本主控的 `ad-v0-10-0-contract-assemble` 记录中确认本机、本轮时段已签发给自己。与小组件任务 4、计价任务 5 跨账户共用整机时段。须等主控确认前轮收尾并记录释放；中断时按原轮记录接手清理。
+
 原生验收使用已授权的签名隔离 App，其 bundle ID、App Group 与测试目录独立，保留隔离 Widget 扩展。`TREE_NATIVE_APP`、`TREE_TEST_HOME`、`TREE_NATIVE_CLI`、`TREE_NATIVE_STATE`、`TREE_AS_OF` 和 `TREE_APP_GROUP_SNAPSHOT` 由验收清单提供。App 启动和 Widget 注册查询面向同一个隔离 bundle，CLI 查询与 App Group 快照固定同一客户端、周期、范围和发布代。
 
 ```bash
