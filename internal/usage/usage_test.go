@@ -2802,6 +2802,12 @@ func capturePriceState(t *testing.T, service *Service) priceStateSnapshot {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A failed update records itself in last_update on purpose; everything else
+	// in the freshness (basis, confirmation, first seen) must stay as it was.
+	if freshness, ok := status["freshness"].(Freshness); ok {
+		freshness.LastUpdate = PriceUpdateAttempt{}
+		status["freshness"] = freshness
+	}
 	prices, err := service.PriceList(ctx, "openai", "gpt-existing")
 	if err != nil {
 		t.Fatal(err)

@@ -1,0 +1,18 @@
+{
+  "state": "unknown",
+  "unknown_reason": "time_in_future",
+  "basis": "online_confirmation",
+  "basis_at": "2027-02-01T00:00:00Z",
+  "confirmed_online_at": "2027-02-01T00:00:00Z",
+  "confirmation_source": "download",
+  "first_seen_at": "2027-02-01T00:00:00Z",
+  "stale_after_days": 30,
+  "age_days": null,
+  "age_is_lower_bound": false,
+  "stale_at": null,
+  "last_update": {
+    "outcome": "succeeded",
+    "at": "2027-02-01T00:00:00Z",
+    "acquisition": "download"
+  }
+}

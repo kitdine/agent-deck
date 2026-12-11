@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net/http"
 	"net/url"
@@ -32,7 +33,24 @@ func newPriceHTTPClient() *http.Client {
 
 // UpdateModelsDev validates the complete snapshot before opening a write
 // transaction. A failed download, validation or import leaves history intact.
+//
+// Every call leaves one record of itself in settings (architecture B1): a
+// success inside the import transaction, a failure in a small transaction of its
+// own after the catalog tables were left untouched.
 func (s *Service) UpdateModelsDev(ctx context.Context, path string, client *http.Client) (map[string]any, error) {
+	acquisition := priceAcquisitionDownload
+	if path != "" {
+		acquisition = priceAcquisitionFile
+	}
+	result, class, err := s.updateModelsDev(ctx, path, client, acquisition)
+	if err != nil {
+		s.recordFailedPriceUpdate(ctx, acquisition, class)
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *Service) updateModelsDev(ctx context.Context, path string, client *http.Client, acquisition string) (map[string]any, string, error) {
 	if client == nil {
 		client = newPriceHTTPClient()
 	}
@@ -40,35 +58,66 @@ func (s *Service) UpdateModelsDev(ctx context.Context, path string, client *http
 	var c catalog
 	var err error
 	var retrieved time.Time
+	class := priceErrorNetwork
 	for attempt := 1; ; attempt++ {
 		var retry bool
 		if path != "" {
+			class = priceErrorStorage
 			data, err = ReadModelsDevSnapshot(path)
+			if err != nil && !isPathError(err) {
+				class = priceErrorInvalidCatalog
+			}
 		} else {
 			data, retry, err = fetchPriceBody(ctx, client, ModelsDevURL, nil, priceCatalogMaxBytes)
+			class = classifyPriceFetchError(err)
 		}
 		if err == nil {
 			retrieved = s.now().UTC()
 			c, err = modelsDevCatalog(data, retrieved)
+			class = priceErrorInvalidCatalog
 			retry = path == "" && retryableTruncatedJSON(err)
 		}
 		if err == nil {
 			break
 		}
 		if !retry || attempt == priceHTTPAttempts {
-			return nil, fmt.Errorf("price update: %w", err)
+			return nil, class, fmt.Errorf("price update: %w", err)
 		}
 		if err = waitPriceRetry(ctx, attempt); err != nil {
-			return nil, fmt.Errorf("price update: %w", err)
+			return nil, priceErrorNetwork, fmt.Errorf("price update: %w", err)
 		}
 	}
 	digest := hash(data)
-	recorded, err := s.importParsedCatalog(ctx, c, modelsDevKind, ModelsDevURL, "", retrieved, digest)
+	recorded, err := s.importParsedCatalogWithRecord(ctx, c, modelsDevKind, ModelsDevURL, "", retrieved, digest,
+		&priceUpdateRecord{acquisition: acquisition, at: retrieved})
 	if err != nil {
-		return nil, err
+		return nil, priceErrorStorage, err
 	}
 	return map[string]any{"version": c.Version, "models": len(c.Models), "source_url": ModelsDevURL,
-		"retrieved_at": recorded, "content_sha256": digest, "skipped": c.Skipped}, nil
+		"retrieved_at": recorded, "content_sha256": digest, "skipped": c.Skipped}, "", nil
+}
+
+func isPathError(err error) bool {
+	var pathErr *fs.PathError
+	return errors.As(err, &pathErr)
+}
+
+// classifyPriceFetchError maps a failed download to its recorded class. Only the
+// class is stored, never the error text, which can carry paths or response
+// content.
+func classifyPriceFetchError(err error) string {
+	var status priceHTTPStatusError
+	var tooLarge priceResponseTooLargeError
+	switch {
+	case err == nil:
+		return priceErrorNetwork
+	case errors.As(err, &status):
+		return priceErrorHTTPStatus
+	case errors.As(err, &tooLarge):
+		return priceErrorInvalidCatalog
+	default:
+		return priceErrorNetwork
+	}
 }
 
 func validOverrideComponent(component string) bool {
@@ -119,6 +168,12 @@ func (s *Service) importCatalog(ctx context.Context, data []byte, kind, url, com
 }
 
 func (s *Service) importParsedCatalog(ctx context.Context, c catalog, kind, url, commit string, effective time.Time, contentHash string) (string, error) {
+	return s.importParsedCatalogWithRecord(ctx, c, kind, url, commit, effective, contentHash, nil)
+}
+
+// importParsedCatalogWithRecord imports like importParsedCatalog and, when the
+// import is a price update, records it in the same transaction.
+func (s *Service) importParsedCatalogWithRecord(ctx context.Context, c catalog, kind, url, commit string, effective time.Time, contentHash string, update *priceUpdateRecord) (string, error) {
 	if !validSHA256(contentHash) {
 		return "", errors.New("invalid catalog content SHA-256")
 	}
@@ -186,6 +241,15 @@ VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(version) DO NOTHING`, c.Version, kind, url
 		if err := activateModelsDevCatalog(ctx, tx, c.Version, s.now()); err != nil {
 			return "", err
 		}
+		if update != nil {
+			// After the activation function returns, never inside it: on the
+			// same-selection path it saves the serving revision, rewrites the
+			// activation time and writes the revision back, which would undo
+			// any settings change made in between (architecture B1).
+			if err := recordPriceUpdateSuccess(ctx, tx, contentHash, *update); err != nil {
+				return "", err
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return "", err
@@ -248,6 +312,73 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value!=excluded.value`
 	// compiled snapshot still supplies most of the models.
 	_, err = tx.ExecContext(ctx, `UPDATE price_catalogs SET imported_at=imported_at WHERE version=?`, version)
 	return err
+}
+
+// Recorded update facts (architecture B1). They live in settings, which keeps
+// the core schema unchanged.
+const (
+	priceConfirmedOnlineKeyPrefix = "price_catalog_confirmed_online:"
+	priceUpdateLastAttemptKey     = "price_update_last_attempt"
+
+	priceAcquisitionDownload = "download"
+	priceAcquisitionFile     = "file"
+	priceOutcomeSucceeded    = "succeeded"
+	priceOutcomeFailed       = "failed"
+
+	priceErrorNetwork        = "network"
+	priceErrorHTTPStatus     = "http_status"
+	priceErrorInvalidCatalog = "invalid_catalog"
+	priceErrorStorage        = "storage"
+)
+
+type priceUpdateRecord struct {
+	acquisition string
+	at          time.Time
+}
+
+// priceUpdateAttemptRecord is the stored JSON of price_update_last_attempt.
+type priceUpdateAttemptRecord struct {
+	At          string `json:"at"`
+	Acquisition string `json:"acquisition"`
+	Outcome     string `json:"outcome"`
+	ErrorClass  string `json:"error_class,omitempty"`
+}
+
+const upsertSettingSQL = `INSERT INTO settings(key,value) VALUES(?,?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value!=excluded.value`
+
+type settingExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func writePriceUpdateAttempt(ctx context.Context, db settingExecer, record priceUpdateAttemptRecord) error {
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, upsertSettingSQL, priceUpdateLastAttemptKey, string(encoded))
+	return err
+}
+
+// recordPriceUpdateSuccess runs inside the import transaction. A download
+// confirms the content online, also when the same content was downloaded again;
+// a file import records the attempt but never writes a confirmation.
+func recordPriceUpdateSuccess(ctx context.Context, tx *sql.Tx, contentHash string, update priceUpdateRecord) error {
+	at := update.at.UTC().Format(time.RFC3339Nano)
+	if update.acquisition == priceAcquisitionDownload {
+		if _, err := tx.ExecContext(ctx, upsertSettingSQL, priceConfirmedOnlineKeyPrefix+contentHash, at); err != nil {
+			return err
+		}
+	}
+	return writePriceUpdateAttempt(ctx, tx, priceUpdateAttemptRecord{At: at, Acquisition: update.acquisition, Outcome: priceOutcomeSucceeded})
+}
+
+// recordFailedPriceUpdate writes the failure in a transaction of its own that
+// touches only settings. When it cannot be written the record is lost and the
+// original error still reaches the caller.
+func (s *Service) recordFailedPriceUpdate(ctx context.Context, acquisition, class string) {
+	_ = writePriceUpdateAttempt(context.WithoutCancel(ctx), s.Store.DB, priceUpdateAttemptRecord{
+		At: s.now().UTC().Format(time.RFC3339Nano), Acquisition: acquisition, Outcome: priceOutcomeFailed, ErrorClass: class})
 }
 
 func storedCatalogModelsMatch(ctx context.Context, tx *sql.Tx, c catalog) (bool, error) {
@@ -371,12 +502,25 @@ func fetchPriceBody(ctx context.Context, client *http.Client, url string, header
 		return nil, true, closeErr
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, retryablePriceStatus(resp.StatusCode), errors.New(resp.Status)
+		return nil, retryablePriceStatus(resp.StatusCode), priceHTTPStatusError(resp.Status)
 	}
 	if len(data) > int(maxBytes) {
-		return nil, false, fmt.Errorf("response exceeds %d bytes", maxBytes)
+		return nil, false, priceResponseTooLargeError(maxBytes)
 	}
 	return data, false, nil
+}
+
+// priceHTTPStatusError is a non-200 response; its text is the response status.
+type priceHTTPStatusError string
+
+func (e priceHTTPStatusError) Error() string { return string(e) }
+
+// priceResponseTooLargeError keeps the original message text; the type only
+// lets the failure be recorded as an invalid catalog rather than a network fault.
+type priceResponseTooLargeError int64
+
+func (e priceResponseTooLargeError) Error() string {
+	return fmt.Sprintf("response exceeds %d bytes", int64(e))
 }
 
 func retryablePriceStatus(status int) bool {

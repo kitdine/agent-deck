@@ -1,0 +1,5 @@
+CATALOG AGE       at least 48 days · STALE (over 30 days) · NO ONLINE CONFIRMATION ON RECORD
+CONFIRMED ONLINE  none on record for this content
+FIRST SEEN        2026-11-20 07:00:00 UTC
+LAST UPDATE       succeeded 2027-01-07 08:00:00 UTC · file import (does not confirm)
+New models may be unpriced and recent price changes are not reflected. Run `agentdeck price update` to download and confirm the current models.dev catalog.

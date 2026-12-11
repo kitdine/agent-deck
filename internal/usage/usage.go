@@ -2792,6 +2792,13 @@ func (s *Service) PriceStatus(ctx context.Context) (map[string]any, error) {
 	}
 	defer tx.Rollback()
 	now := s.now()
+	// The freshness facts come first and from catalog-level fields only, so a
+	// catalog whose rates cannot be read fails below exactly as before and
+	// prints no freshness (architecture B3, "四种情形下的出口").
+	facts, err := readPriceFreshnessFacts(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 	prices, current, _, err := priceListAt(ctx, tx, "", "", now)
 	if err != nil {
 		return nil, err
@@ -2814,13 +2821,17 @@ func (s *Service) PriceStatus(ctx context.Context) (map[string]any, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	status := map[string]any{
 		"available": true, "version": current.Version, "source_kind": current.SourceKind,
 		"source_url": current.SourceURL, "commit_sha": current.CommitSHA,
 		"content_sha256": current.ContentSHA256, "effective_from": current.EffectiveFrom,
 		"aggregated_reference": false, "catalogs": history, "retrieved_at": current.EffectiveFrom,
 		"models": len(prices), "components": components,
-	}, nil
+	}
+	if facts.Recognizable {
+		status["freshness"] = CatalogFreshness(now, facts)
+	}
+	return status, nil
 }
 
 func (s *Service) PriceList(ctx context.Context, providerFilter, modelFilter string) ([]EffectivePrice, error) {

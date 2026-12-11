@@ -1,0 +1,5 @@
+CATALOG AGE       at least 2 days · NO ONLINE CONFIRMATION ON RECORD (file import, or recorded before AgentDeck kept confirmations)
+CONFIRMED ONLINE  none on record for this content
+FIRST SEEN        2027-01-04 18:00:41 UTC
+LAST UPDATE       failed 2027-01-07 11:30:05 UTC · download · network unavailable · catalog unchanged
+No online confirmation is on record for this content. Run `agentdeck price update` again when the network is available to confirm it online.

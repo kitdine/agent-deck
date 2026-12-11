@@ -1,0 +1,5 @@
+CATALOG AGE       18 days since last online confirmation · stale after 30 days
+CONFIRMED ONLINE  2026-12-20 09:10:02 UTC · price update download
+FIRST SEEN        2026-12-20 09:10:02 UTC
+LAST UPDATE       failed 2027-01-07 11:30:05 UTC · download · network unavailable · catalog unchanged
+The catalog is still within 30 days. Run `agentdeck price update` again when the network is available.

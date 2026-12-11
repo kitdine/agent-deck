@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-08
-updated: 2026-12-09
+updated: 2026-12-11
 ---
 
 # Codex Auto-review 计价与价目表时效任务
@@ -30,20 +30,12 @@ UX 文档的 Draft 对应框架阶段，终版阶段在架构评审之后进行�
 
 ## 开始条件
 
-本专题的 architecture 与 tasks（含「发布说明条目」）通过评审后，任务才开工。与 `codex-session-tree-attribution`（下称会话树）的
-关系按 v0.10.0 contract topic「合入顺序与实现基线」一节，把整专题的合入次序与任务的实现基线分开：
+本专题的 architecture 与 tasks（含「发布说明条目」）通过评审后，按 v0.10.0 版本契约的「合入顺序与实现基线」推进。
 
-- 整专题合入次序：会话树整个专题先于本专题合入 `main`。会话树合入 `main` 是需要用户另行授权的 Git 交付动作。
-- 实现基线按各任务与会话树重叠的性质分两类：
-  - #1、#6（文本层重叠，没有上游第二类依赖）：可在当前 `main` 上先行实现；并入本专题分支或版本装配时，由该任务变基并重核。
-    #1 改变计价编译版本，派生缓存头上的端到端缓存失效与复用回归由 #4 负责，在含会话树 `TreeIndex` 的基线上验证；#6 的
-    `cmd/agentdeck/e2e_test.go` 与 `gui-json-contract.json` 在基线合流时重核，按需重新生成。
-  - #2、#3、#4、#7、#9（语义交叉、派生缓存耦合或夹具生成器基线），以及依赖它们的 #5（依赖 #3、#4）与 #8（依赖 #7、#9）：以含
-    会话树任务 1 至 3（`rollout-attribution`、`tree-projection`、`terminal-and-json`）已评审产品代码的基线为实现基线，桌面与端到端
-    金标在这个基线上重新生成。这个基线是合入后的 `main`，还是会话树分支上评审通过的提交，以版本契约登记的用户决定为准。会话树
-    任务 4、5 若再引入代码修复，由本专题相应任务变基并重核。
-  - 两类实现基线都须含文首的 `782fbcbd`。会话树分支从 `3f5530da` 分出，`a6b73a8e`、`9245bb1c` 都不含 `782fbcbd`，以分支提交
-    承载时要一并带上它。
+- 会话树专题完整合入 `main` 后，任务 #1 至 #9 开始或恢复实现。统一基线为包含该合并及文首 `782fbcbd` 的 `main`。PR #134 已合入于 `6355a28`，各任务按届时主线重新核对交集。
+- #1 的计价编译版本与会话树 `TreeIndex` 在 #4 核对端到端缓存失效及复用。#6 在该基线上核对 `e2e_test.go` 与
+  `gui-json-contract.json`，按实际变化更新金标。
+- #2、#3、#4、#7、#9 逐项核对下列语义交叉和受影响的桌面及端到端金标。#5 依赖 #3、#4，#8 依赖 #7、#9。
 - 核对：各任务开工前以本任务的实现基线、合入前以届时的 `main`，核对 architecture 中与本任务有关的现状描述与行号，与描述不符时
   先报告，不按旧描述实现。文首以 `782fbcbd` 为行号基线的声明保持不变，现在不按会话树分支改写行号。会话树已提交的 `a6b73a8e`
   （任务 1、2）和 `9245bb1c`（任务 3，分支 `t3/codex-session-tree-attribution`）与本专题有以下交叉面，开工时逐项核对（文件与
@@ -84,7 +76,7 @@ UX 文档的 Draft 对应框架阶段，终版阶段在架构评审之后进行�
 | 3. `identity-reporting` | [ ] | [ ] |
 | 4. `identity-desktop` | [ ] | [ ] |
 | 5. `identity-acceptance` | [ ] | [ ] |
-| 6. `catalog-freshness` | [ ] | [ ] |
+| 6. `catalog-freshness` | [x] | [x] |
 | 7. `freshness-reporting` | [ ] | [ ] |
 | 8. `freshness-acceptance` | [ ] | [ ] |
 | 9. `freshness-health` | [ ] | [ ] |
@@ -415,6 +407,9 @@ UX 文档的 Draft 对应框架阶段，终版阶段在架构评审之后进行�
   - `internal/usage/catalog_rows.go`（只看目录级字段的目录选择函数）
   - `internal/usage/catalog_freshness.go`（新增）
   - `internal/usage/catalog_freshness_test.go`（新增）
+  - `internal/usage/usage_test.go`（既有更新测试核对时效设置）
+  - `internal/usage/pricing_repair_test.go`（文件重导入与 serving revision）
+  - `cmd/agentdeck/desktop.go`（`desktopNow` 默认使用 `commandNow`）
   - `cmd/agentdeck/main.go`（`renderPriceStatus`、`commandNow`、`newUsageService`）
   - `cmd/agentdeck/e2e_test.go`（`TestIsolatedEndToEndFlow` 固定 `commandNow`，断言 `price status` 的时效值）
   - 金标 `cmd/agentdeck/testdata/phase7/gui-json-contract.json`（`price.status` 的 `data.freshness`），以及 `price status` 文本与

@@ -1,0 +1,5 @@
+CATALOG AGE       less than a day since last online confirmation · stale after 30 days
+CONFIRMED ONLINE  2027-01-07 02:00:00 UTC · price update download (content unchanged)
+FIRST SEEN        2026-12-20 09:10:02 UTC
+LAST UPDATE       failed (time not recorded) · download · server returned an error · catalog unchanged
+The catalog is still within 30 days. Run `agentdeck price update` again.

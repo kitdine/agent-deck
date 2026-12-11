@@ -31,13 +31,21 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	// Keep the command contract's historical fixture while putting the
 	// synthetic selection, managed run and event on one UTC timeline.
 	useUTCDisplayClock(t)
-	previousProcesses, previousClock, previousDesktopClock := runClientProcesses, runClientNow, desktopNow
+	previousProcesses, previousClock, previousDesktopClock, previousCommandClock := runClientProcesses, runClientNow, desktopNow, commandNow
 	runClientProcesses = func(string) ([]int, error) { return nil, nil }
 	fixtureClock := time.Date(2026, 7, 14, 0, 0, 0, 0, time.UTC)
 	runClientNow = func() time.Time { return fixtureClock }
-	desktopNow = func() time.Time { return time.Date(2026, 12, 2, 13, 0, 0, 0, time.UTC) }
+	// commandNow and desktopNow share one instant: the commands that record or
+	// judge catalog age (price update, price status, doctor) and the desktop
+	// snapshot's health must agree, and neither may read the wall clock. It is
+	// after the bundled snapshot's retrieval and within 720 hours of it, so the
+	// bundled catalog is current before the update and the downloaded one is
+	// 0 days old after it (architecture B6, "端到端金标的时钟").
+	goldenClock := time.Date(2026, 12, 2, 13, 0, 0, 0, time.UTC)
+	desktopNow = func() time.Time { return goldenClock }
+	commandNow = func() time.Time { return goldenClock }
 	t.Cleanup(func() {
-		runClientProcesses, runClientNow, desktopNow = previousProcesses, previousClock, previousDesktopClock
+		runClientProcesses, runClientNow, desktopNow, commandNow = previousProcesses, previousClock, previousDesktopClock, previousCommandClock
 	})
 	fixture := loadGUIContract(t)
 	observed := make(map[string]guiCommandContract, len(fixture.Contracts))
@@ -212,7 +220,12 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	}
 	runJSON("price.override", "", "price", "override", "--file", overridePath)
 	runJSON("price.history", "", "price", "history")
-	runJSON("price.status", "", "price", "status")
+	assertPriceStatusFreshness(t, runJSON("price.status", "", "price", "status"), map[string]any{
+		"state": "current", "basis": "online_confirmation", "basis_at": "2026-12-02T13:00:00Z",
+		"confirmed_online_at": "2026-12-02T13:00:00Z", "confirmation_source": "download", "first_seen_at": "2026-12-02T13:00:00Z",
+		"stale_after_days": float64(30), "age_days": float64(0), "age_is_lower_bound": false, "stale_at": "2027-01-01T13:00:00Z",
+		"last_update": map[string]any{"outcome": "succeeded", "at": "2026-12-02T13:00:00Z", "acquisition": "download"},
+	})
 	// The bundled tariffs have validity boundaries; freeze the projection date
 	// so the wire contract does not change as those tariffs expire.
 	runJSON("price.list", "", "price", "list", "--at", "2026-11-27T12:00:00Z")
@@ -783,5 +796,653 @@ func assertNonNullJSONEnvelope(t *testing.T, encoded []byte, command string) {
 	}
 	if envelope["schema_version"] != float64(output.SchemaVersion) || envelope["command"] != command || envelope["data"] == nil {
 		t.Fatalf("%s envelope = %#v", command, envelope)
+	}
+}
+
+func assertPriceStatusFreshness(t *testing.T, encoded []byte, want map[string]any) {
+	t.Helper()
+	var envelope struct {
+		Data struct {
+			Freshness map[string]any `json:"freshness"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(encoded, &envelope); err != nil {
+		t.Fatalf("decode price status: %v", err)
+	}
+	if !reflect.DeepEqual(envelope.Data.Freshness, want) {
+		t.Fatalf("price status freshness = %#v, want %#v", envelope.Data.Freshness, want)
+	}
+}
+
+// ---------------------------------------------------------------- price status freshness
+
+func useCommandClock(t *testing.T, raw string) {
+	t.Helper()
+	at, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := commandNow
+	commandNow = func() time.Time { return at }
+	t.Cleanup(func() { commandNow = previous })
+}
+
+// refuseNetwork makes any HTTP attempt visible and fatal: it replaces both the
+// price command's client factory and the default transport, so a client built
+// anywhere else is caught too.
+func refuseNetwork(t *testing.T) *int {
+	t.Helper()
+	calls := new(int)
+	refuse := contractRoundTrip(func(request *http.Request) (*http.Response, error) {
+		*calls++
+		return nil, fmt.Errorf("unexpected network access to %s", request.URL)
+	})
+	previousClient, previousTransport := usage.PriceHTTPClient, http.DefaultTransport
+	usage.PriceHTTPClient = func() *http.Client { return &http.Client{Transport: refuse} }
+	http.DefaultTransport = refuse
+	t.Cleanup(func() { usage.PriceHTTPClient, http.DefaultTransport = previousClient, previousTransport })
+	return calls
+}
+
+// priceSeed drives the real update path on an isolated state at an injected
+// clock, then closes the store so a command can open it.
+type priceSeed struct {
+	t       *testing.T
+	state   string
+	db      *store.Store
+	service *usage.Service
+	now     time.Time
+}
+
+func newPriceSeed(t *testing.T) *priceSeed {
+	t.Helper()
+	state := filepath.Join(t.TempDir(), "state")
+	db, err := store.Open(context.Background(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := &priceSeed{t: t, state: state, db: db}
+	seed.service = usage.New(db, "")
+	seed.service.Now = func() time.Time { return seed.now }
+	t.Cleanup(func() { seed.close() })
+	return seed
+}
+
+func (s *priceSeed) close() {
+	if s.db != nil {
+		_ = s.db.Close()
+		s.db = nil
+	}
+}
+
+func (s *priceSeed) at(raw string) *priceSeed {
+	at, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	s.now = at
+	return s
+}
+
+func (s *priceSeed) body(model string) string {
+	return validModelsDevFixture(s.t, fmt.Sprintf(`{"openai":{"models":{%q:{"cost":{"input":2,"output":10}}}}}`, model))
+}
+
+func (s *priceSeed) download(model string) {
+	s.t.Helper()
+	body := s.body(model)
+	client := &http.Client{Transport: contractRoundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})}
+	if _, err := s.service.UpdateModelsDev(context.Background(), "", client); err != nil {
+		s.t.Fatalf("download %s at %s: %v", model, s.now, err)
+	}
+}
+
+func (s *priceSeed) importFile(model string) {
+	s.t.Helper()
+	path := filepath.Join(s.t.TempDir(), "models.dev.json")
+	if err := os.WriteFile(path, []byte(s.body(model)), 0600); err != nil {
+		s.t.Fatal(err)
+	}
+	client := &http.Client{Transport: contractRoundTrip(func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("a file import must not download")
+	})}
+	if _, err := s.service.UpdateModelsDev(context.Background(), path, client); err != nil {
+		s.t.Fatalf("import %s at %s: %v", model, s.now, err)
+	}
+}
+
+func (s *priceSeed) failNetwork() {
+	s.t.Helper()
+	client := &http.Client{Transport: contractRoundTrip(func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("dial tcp: no route to host")
+	})}
+	if _, err := s.service.UpdateModelsDev(context.Background(), "", client); err == nil {
+		s.t.Fatal("the update unexpectedly succeeded")
+	}
+}
+
+func (s *priceSeed) exec(query string, args ...any) {
+	s.t.Helper()
+	if _, err := s.db.DB.Exec(query, args...); err != nil {
+		s.t.Fatalf("%s: %v", query, err)
+	}
+}
+
+// runPriceStatus runs the command in-process against the seeded state.
+func (s *priceSeed) runPriceStatus(format string, args ...string) (stdout, stderr string, exit int) {
+	s.t.Helper()
+	return s.runPrice(format, append(args, "status")...)
+}
+
+func (s *priceSeed) runPrice(format string, words ...string) (stdout, stderr string, exit int) {
+	s.t.Helper()
+	s.close()
+	var out, errOut bytes.Buffer
+	command := []string{"--state-dir", s.state}
+	if format != "" {
+		command = append(command, "--format", format)
+	}
+	exit = execute(append(append(command, "price"), words...), bytes.NewReader(nil), &out, &errOut)
+	return out.String(), errOut.String(), exit
+}
+
+// priceFreshnessSpecimens are the F-PRICING-2 scenarios that the real update
+// path can produce. Their text and JSON are the prototype's, byte for byte
+// (testdata/price-status-freshness, checked against ux/cli.md).
+var priceFreshnessSpecimens = []struct {
+	id   string
+	seed func(s *priceSeed)
+}{
+	{"bundled-stale", func(s *priceSeed) {}},
+	{"download-current", func(s *priceSeed) { s.at("2026-12-20T09:10:02Z").download("alpha") }},
+	{"redownload-same", func(s *priceSeed) {
+		s.at("2026-11-01T08:00:00Z").download("alpha")
+		s.at("2027-01-07T11:00:00Z").download("alpha")
+	}},
+	{"current-one-day", func(s *priceSeed) { s.at("2027-01-06T10:00:00Z").download("alpha") }},
+	{"file-unverified", func(s *priceSeed) { s.at("2027-01-04T18:00:41Z").importFile("alpha") }},
+	{"file-of-confirmed", func(s *priceSeed) {
+		s.at("2026-12-20T09:10:02Z").download("alpha")
+		s.at("2027-01-06T10:00:00Z").importFile("alpha")
+	}},
+	{"file-reimported-stale", func(s *priceSeed) {
+		s.at("2026-11-20T07:00:00Z").importFile("alpha")
+		s.at("2027-01-07T08:00:00Z").importFile("alpha")
+	}},
+	{"update-failed", func(s *priceSeed) { s.at("2027-01-07T11:30:05Z").failNetwork() }},
+	{"current-failed", func(s *priceSeed) {
+		s.at("2026-12-20T09:10:02Z").download("alpha")
+		s.at("2027-01-07T11:30:05Z").failNetwork()
+	}},
+	{"lower-bound-then-failed", func(s *priceSeed) {
+		s.at("2027-01-04T18:00:41Z").importFile("alpha")
+		s.at("2027-01-07T11:30:05Z").failNetwork()
+	}},
+	{"failed-no-time", func(s *priceSeed) {
+		s.at("2026-12-20T09:10:02Z").download("alpha")
+		s.at("2027-01-07T02:00:00Z").download("alpha")
+		s.exec(`UPDATE settings SET value=? WHERE key='price_update_last_attempt'`, `{"acquisition":"download","outcome":"failed","error_class":"http_status"}`)
+	}},
+	{"legacy-unverified", func(s *priceSeed) {
+		s.at("2026-12-30T16:00:00Z").importFile("alpha")
+		s.exec(`DELETE FROM settings WHERE key='price_update_last_attempt' OR key LIKE 'price_catalog_confirmed_online:%'`)
+	}},
+	{"alternation-redownload", func(s *priceSeed) {
+		s.at("2026-12-20T09:10:02Z").download("alpha")
+		s.at("2027-01-05T12:00:00Z").importFile("beta")
+		s.at("2027-01-07T09:00:00Z").download("alpha")
+	}},
+	{"unknown", func(s *priceSeed) { s.at("2027-02-01T00:00:00Z").download("alpha") }},
+	{"future-first-seen-failed", func(s *priceSeed) {
+		s.at("2027-02-01T00:00:00Z").importFile("alpha")
+		s.at("2027-01-07T11:30:05Z").failNetwork()
+	}},
+}
+
+func readPriceGolden(t *testing.T, id, extension string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "price-status-freshness", id+"."+extension))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// The text and JSON of `price status` in every F-PRICING-2 source scenario,
+// from a state the real update path wrote, at the injected process clock and
+// with the network refused.
+func TestPriceStatusFreshnessSpecimensFromRealUpdates(t *testing.T) {
+	useUTCDisplayClock(t)
+	for _, specimen := range priceFreshnessSpecimens {
+		t.Run(specimen.id, func(t *testing.T) {
+			seed := newPriceSeed(t)
+			specimen.seed(seed)
+			useCommandClock(t, "2027-01-07T12:00:00Z")
+			calls := refuseNetwork(t)
+
+			text, stderr, exit := seed.runPriceStatus("")
+			if exit != 0 || stderr != "" {
+				t.Fatalf("price status exit=%d stderr=%q", exit, stderr)
+			}
+			// STATUS table, one blank line, the age rows (and hint), the baseline blank line, the catalog table.
+			lines := strings.Split(text, "\n")
+			start := slicesIndex(lines, func(line string) bool { return strings.HasPrefix(line, "CATALOG AGE") })
+			if start < 2 || lines[start-1] != "" || !strings.HasPrefix(lines[start-2], "+-") {
+				t.Fatalf("freshness rows are not set off by a blank line from the STATUS table:\n%s", text)
+			}
+			end := start
+			for end < len(lines) && lines[end] != "" {
+				end++
+			}
+			if end+1 >= len(lines) || strings.HasPrefix(lines[end+1], "CATALOG") {
+				t.Fatalf("no baseline blank line after the freshness rows:\n%s", text)
+			}
+			if got, want := strings.Join(lines[start:end], "\n")+"\n", readPriceGolden(t, specimen.id, "txt"); got != want {
+				t.Fatalf("text mismatch\n got:\n%s\nwant:\n%s", got, want)
+			}
+
+			jsonOut, stderr, exit := seed.runPriceStatus("json")
+			if exit != 0 || stderr != "" {
+				t.Fatalf("price status --format json exit=%d stderr=%q", exit, stderr)
+			}
+			var envelope struct {
+				GeneratedAt string `json:"generated_at"`
+				Data        struct {
+					Freshness json.RawMessage `json:"freshness"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal([]byte(jsonOut), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if envelope.GeneratedAt != "2027-01-07T12:00:00Z" {
+				t.Fatalf("generated_at = %q, the process clock did not reach the envelope", envelope.GeneratedAt)
+			}
+			var indented bytes.Buffer
+			if err := json.Indent(&indented, envelope.Data.Freshness, "", "  "); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := indented.String(), strings.TrimRight(readPriceGolden(t, specimen.id, "json"), "\n"); got != want {
+				t.Fatalf("freshness JSON mismatch\n got:\n%s\nwant:\n%s", got, want)
+			}
+			if *calls != 0 {
+				t.Fatalf("price status made %d HTTP calls", *calls)
+			}
+		})
+	}
+}
+
+func slicesIndex(lines []string, match func(string) bool) int {
+	for i, line := range lines {
+		if match(line) {
+			return i
+		}
+	}
+	return -1
+}
+
+// Every specimen of the prototype, the renderer-only ones included, from the
+// facts alone: the pure judgement and the renderer must reproduce text and JSON
+// byte for byte. The two "time-missing" specimens have no command that produces
+// them (architecture B2, case 1), so this is their only check.
+func TestPriceFreshnessRendererReproducesTheSpecimens(t *testing.T) {
+	useUTCDisplayClock(t)
+	entries, err := os.ReadDir(filepath.Join("testdata", "price-status-freshness"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, entry := range entries {
+		id, found := strings.CutSuffix(entry.Name(), ".json")
+		if !found {
+			continue
+		}
+		checked++
+		t.Run(id, func(t *testing.T) {
+			var golden struct {
+				ConfirmedOnlineAt  *time.Time `json:"confirmed_online_at"`
+				ConfirmationSource *string    `json:"confirmation_source"`
+				FirstSeenAt        *time.Time `json:"first_seen_at"`
+				LastUpdate         struct {
+					Outcome     string     `json:"outcome"`
+					At          *time.Time `json:"at"`
+					Acquisition string     `json:"acquisition"`
+					ErrorClass  string     `json:"error_class"`
+				} `json:"last_update"`
+			}
+			if err := json.Unmarshal([]byte(readPriceGolden(t, id, "json")), &golden); err != nil {
+				t.Fatal(err)
+			}
+			facts := usage.PriceFreshnessFacts{Present: true, Recognizable: true,
+				LastUpdate: usage.PriceUpdateAttempt{Outcome: golden.LastUpdate.Outcome, Acquisition: golden.LastUpdate.Acquisition, ErrorClass: golden.LastUpdate.ErrorClass}}
+			if golden.ConfirmedOnlineAt != nil {
+				facts.ConfirmedAt = *golden.ConfirmedOnlineAt
+			}
+			if golden.ConfirmationSource != nil {
+				facts.ConfirmationSource = *golden.ConfirmationSource
+			}
+			if golden.FirstSeenAt != nil {
+				facts.FirstSeenAt = *golden.FirstSeenAt
+			}
+			if golden.LastUpdate.At != nil {
+				facts.LastUpdate.At = *golden.LastUpdate.At
+			}
+			freshness := usage.CatalogFreshness(time.Date(2027, 1, 7, 12, 0, 0, 0, time.UTC), facts)
+
+			encoded, err := json.Marshal(freshness)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var indented bytes.Buffer
+			if err := json.Indent(&indented, encoded, "", "  "); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := indented.String(), strings.TrimRight(readPriceGolden(t, id, "json"), "\n"); got != want {
+				t.Fatalf("JSON mismatch\n got:\n%s\nwant:\n%s", got, want)
+			}
+			var text bytes.Buffer
+			if err := renderPriceFreshness(&text, freshness); err != nil {
+				t.Fatal(err)
+			}
+			// The renderer starts with the blank line that sets the rows off from the table.
+			if got, want := strings.TrimPrefix(text.String(), "\n"), readPriceGolden(t, id, "txt"); got != want || !strings.HasPrefix(text.String(), "\n") {
+				t.Fatalf("text mismatch\n got:\n%s\nwant:\n%s", text.String(), want)
+			}
+		})
+	}
+	if checked != 18 {
+		t.Fatalf("checked %d specimens, want the prototype's 18", checked)
+	}
+}
+
+func TestPriceFreshnessRendererEdgeCases(t *testing.T) {
+	useUTCDisplayClock(t)
+	now := time.Date(2027, 1, 7, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		facts usage.PriceFreshnessFacts
+		line  string
+	}{
+		{"lower bound under a day", usage.PriceFreshnessFacts{
+			Present: true, Recognizable: true, FirstSeenAt: now.Add(-23 * time.Hour),
+		}, "CATALOG AGE       less than a day on this Mac · NO ONLINE CONFIRMATION ON RECORD (file import, or recorded before AgentDeck kept confirmations)"},
+		{"unavailable omits all rows", usage.PriceFreshnessFacts{}, ""},
+		{"storage failure", usage.PriceFreshnessFacts{
+			Present: true, Recognizable: true, ConfirmedAt: now.Add(-time.Hour), ConfirmationSource: usage.ConfirmationBundledSnapshot,
+			LastUpdate: usage.PriceUpdateAttempt{Outcome: usage.UpdateOutcomeFailed, At: now, Acquisition: "file", ErrorClass: "storage"},
+		}, "LAST UPDATE       failed 2027-01-07 12:00:00 UTC · file import (does not confirm) · could not save · catalog unchanged"},
+		{"invalid catalog failure", usage.PriceFreshnessFacts{
+			Present: true, Recognizable: true, ConfirmedAt: now.Add(-time.Hour), ConfirmationSource: usage.ConfirmationBundledSnapshot,
+			LastUpdate: usage.PriceUpdateAttempt{Outcome: usage.UpdateOutcomeFailed, At: now, Acquisition: "download", ErrorClass: "invalid_catalog"},
+		}, "LAST UPDATE       failed 2027-01-07 12:00:00 UTC · download · invalid catalog · catalog unchanged"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := renderPriceFreshness(&out, usage.CatalogFreshness(now, tc.facts)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.line == "" {
+				if out.Len() != 0 {
+					t.Fatalf("unavailable freshness wrote %q, want no output", out.String())
+				}
+			} else if !strings.Contains(out.String(), "\n"+tc.line+"\n") {
+				t.Fatalf("rendered freshness is missing line %q:\n%s", tc.line, out.String())
+			}
+		})
+	}
+}
+
+func TestPriceStatusFreshnessAcrossLosAngelesFallBack(t *testing.T) {
+	zone, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	usePinnedDisplayZone(t, zone)
+	seed := newPriceSeed(t)
+	// The same local 01:30 occurs twice, an hour apart. A later file import
+	// makes these bytes current without changing either earlier timestamp.
+	seed.at("2026-11-01T08:30:00Z").importFile("alpha")
+	seed.at("2026-11-01T09:30:00Z").download("alpha")
+	seed.at("2026-11-30T16:00:00Z").importFile("alpha")
+	useCommandClock(t, "2026-12-01T09:30:00Z") // Exactly 720 hours after the confirmation.
+	calls := refuseNetwork(t)
+
+	stdout, stderr, exit := seed.runPriceStatus("")
+	if exit != 0 || stderr != "" {
+		t.Fatalf("text exit=%d stderr=%q", exit, stderr)
+	}
+	const rows = "CATALOG AGE       30 days since last online confirmation · stale after 30 days\n" +
+		"CONFIRMED ONLINE  2026-11-01 01:30:00 PST · price update download (content unchanged)\n" +
+		"FIRST SEEN        2026-11-01 01:30:00 PDT\n" +
+		"LAST UPDATE       succeeded 2026-11-30 08:00:00 PST · file import (does not confirm)\n"
+	if !strings.Contains(stdout, "\n"+rows) {
+		t.Fatalf("text is missing the Los Angeles freshness rows:\n%s\nwant:\n%s", stdout, rows)
+	}
+
+	stdout, stderr, exit = seed.runPriceStatus("json")
+	if exit != 0 || stderr != "" {
+		t.Fatalf("JSON exit=%d stderr=%q", exit, stderr)
+	}
+	assertPriceStatusFreshness(t, []byte(stdout), map[string]any{
+		"state": "current", "basis": "online_confirmation", "basis_at": "2026-11-01T09:30:00Z",
+		"confirmed_online_at": "2026-11-01T09:30:00Z", "confirmation_source": "download", "first_seen_at": "2026-11-01T08:30:00Z",
+		"stale_after_days": float64(30), "age_days": float64(30), "age_is_lower_bound": false, "stale_at": "2026-12-01T09:30:00Z",
+		"last_update": map[string]any{"outcome": "succeeded", "at": "2026-11-30T16:00:00Z", "acquisition": "file"},
+	})
+	if *calls != 0 {
+		t.Fatalf("price status made %d HTTP calls", *calls)
+	}
+}
+
+// Architecture B6: the process clock reaches the command. A fixed clock of
+// 2027-01-07T12:00:00Z judges a confirmation made at 2026-12-09T12:00:00Z as 29
+// days old, which the wall clock could never produce.
+func TestPriceStatusUsesTheProcessClock(t *testing.T) {
+	useUTCDisplayClock(t)
+	seed := newPriceSeed(t)
+	seed.at("2026-12-09T12:00:00Z").download("alpha")
+	useCommandClock(t, "2027-01-07T12:00:00Z")
+	calls := refuseNetwork(t)
+	stdout, stderr, exit := seed.runPriceStatus("json")
+	if exit != 0 || stderr != "" {
+		t.Fatalf("exit=%d stderr=%q", exit, stderr)
+	}
+	var envelope struct {
+		GeneratedAt string `json:"generated_at"`
+		Data        struct {
+			Freshness struct {
+				State   string `json:"state"`
+				AgeDays *int   `json:"age_days"`
+				StaleAt string `json:"stale_at"`
+				BasisAt string `json:"basis_at"`
+			} `json:"freshness"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	got := envelope.Data.Freshness
+	if envelope.GeneratedAt != "2027-01-07T12:00:00Z" || got.State != "current" || got.AgeDays == nil || *got.AgeDays != 29 ||
+		got.StaleAt != "2027-01-08T12:00:00Z" || got.BasisAt != "2026-12-09T12:00:00Z" {
+		t.Fatalf("envelope = %+v", envelope)
+	}
+	if *calls != 0 {
+		t.Fatalf("price status made %d HTTP calls", *calls)
+	}
+}
+
+// `price update` records at the process clock too, so the golden flow's update
+// and its status agree.
+func TestPriceUpdateRecordsAtTheProcessClock(t *testing.T) {
+	useUTCDisplayClock(t)
+	useCommandClock(t, "2027-01-07T12:00:00Z")
+	body := validModelsDevFixture(t, `{"openai":{"models":{"alpha":{"cost":{"input":2,"output":10}}}}}`)
+	previous := usage.PriceHTTPClient
+	usage.PriceHTTPClient = func() *http.Client {
+		return &http.Client{Transport: contractRoundTrip(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+		})}
+	}
+	t.Cleanup(func() { usage.PriceHTTPClient = previous })
+	state := filepath.Join(t.TempDir(), "state")
+	var out, errOut bytes.Buffer
+	if exit := execute([]string{"--state-dir", state, "--format", "json", "price", "update"}, bytes.NewReader(nil), &out, &errOut); exit != 0 {
+		t.Fatalf("price update exit=%d stderr=%q", exit, errOut.String())
+	}
+	out.Reset()
+	if exit := execute([]string{"--state-dir", state, "--format", "json", "price", "status"}, bytes.NewReader(nil), &out, &errOut); exit != 0 {
+		t.Fatalf("price status exit=%d stderr=%q", exit, errOut.String())
+	}
+	assertPriceStatusFreshness(t, out.Bytes(), map[string]any{
+		"state": "current", "basis": "online_confirmation", "basis_at": "2027-01-07T12:00:00Z",
+		"confirmed_online_at": "2027-01-07T12:00:00Z", "confirmation_source": "download", "first_seen_at": "2027-01-07T12:00:00Z",
+		"stale_after_days": float64(30), "age_days": float64(0), "age_is_lower_bound": false, "stale_at": "2027-02-06T12:00:00Z",
+		"last_update": map[string]any{"outcome": "succeeded", "at": "2027-01-07T12:00:00Z", "acquisition": "download"},
+	})
+}
+
+// User decision 2026-12-08 (architecture B3): a catalog whose rates cannot be
+// read keeps the baseline error. Standard output stays empty, standard error is
+// the original text or the baseline one-line error envelope, the exit code is 1,
+// and no freshness is printed in either format.
+func TestPriceStatusKeepsTheBaselineErrorWhenTheCatalogCannotBeRead(t *testing.T) {
+	useUTCDisplayClock(t)
+	const notATime = `parsing time "not-a-time" as "2006-01-02T15:04:05.999999999Z07:00": cannot parse "not-a-time" as "2006"`
+	for _, test := range []struct {
+		name   string
+		seed   func(s *priceSeed)
+		prefix string
+		// listLists is true when only the history step fails, so price list reads on.
+		listLists bool
+	}{
+		{"current catalog time, no confirmation, no failure", func(s *priceSeed) {
+			s.at("2026-12-20T09:10:02Z").download("alpha")
+			s.exec(`UPDATE price_catalogs SET effective_from='not-a-time' WHERE source_kind='models_dev'`)
+			s.exec(`DELETE FROM settings WHERE key LIKE 'price_catalog_confirmed_online:%' OR key='price_update_last_attempt'`)
+		}, notATime, false},
+		{"current catalog time, no confirmation, with a failure", func(s *priceSeed) {
+			s.at("2026-12-20T09:10:02Z").download("alpha")
+			s.exec(`UPDATE price_catalogs SET effective_from='not-a-time' WHERE source_kind='models_dev'`)
+			s.exec(`DELETE FROM settings WHERE key LIKE 'price_catalog_confirmed_online:%'`)
+			s.at("2026-12-31T23:30:00Z").failNetwork()
+		}, notATime, false},
+		{"current catalog time with a confirmation", func(s *priceSeed) {
+			s.at("2026-12-20T09:10:02Z").download("alpha")
+			s.exec(`UPDATE price_catalogs SET effective_from='not-a-time' WHERE source_kind='models_dev'`)
+		}, notATime, false},
+		{"unparsable activation time on a joinable catalog", func(s *priceSeed) {
+			s.at("2026-12-20T09:10:02Z").download("alpha")
+			s.exec(`UPDATE settings SET value='not-a-time' WHERE key='active_models_dev_activated_at'`)
+		}, notATime, false},
+		{"history catalog with a damaged model row time", func(s *priceSeed) {
+			s.at("2026-12-20T09:10:02Z").download("alpha")
+			s.at("2026-12-01T00:00:00Z")
+			s.exec(`INSERT INTO price_catalogs(version,source_kind,source_url,commit_sha,content_sha256,imported_at,effective_from,currency,schema_version)
+VALUES('models-dev-old','models_dev','https://models.dev/api.json','',?, '2026-12-01T00:00:00Z','2026-12-01T00:00:00Z','USD',1)`, strings.Repeat("c", 64))
+			s.exec(`INSERT INTO model_prices(catalog_version,model,provider,effective_from,prices_json,aliases_json) VALUES('models-dev-old','m','openai','not-a-time','{}','[]')`)
+		}, notATime, false},
+		{"damaged rate JSON", func(s *priceSeed) {
+			s.at("2026-12-20T09:10:02Z").download("alpha")
+			s.exec(`UPDATE model_prices SET prices_json='{' WHERE rowid=(SELECT MIN(rowid) FROM model_prices)`)
+		}, "unexpected end of JSON input", false},
+		{"orphan catalog whose own time is damaged", func(s *priceSeed) {
+			s.at("2026-12-20T09:10:02Z").download("alpha")
+			s.exec(`INSERT INTO price_catalogs(version,source_kind,source_url,commit_sha,content_sha256,imported_at,effective_from,currency,schema_version)
+VALUES('models-dev-orphan','models_dev','https://models.dev/api.json','',?, '2026-12-01T00:00:00Z','not-a-time','USD',1)`, strings.Repeat("d", 64))
+		}, "invalid price catalog time: ", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			seed := newPriceSeed(t)
+			test.seed(seed)
+			useCommandClock(t, "2027-01-07T12:00:00Z")
+			calls := refuseNetwork(t)
+
+			stdout, stderr, exit := seed.runPriceStatus("")
+			if exit != 1 || stdout != "" || !strings.HasPrefix(stderr, test.prefix) || strings.Count(stderr, "\n") != 1 || !strings.HasSuffix(stderr, "\n") {
+				t.Fatalf("text: exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
+			}
+			text := strings.TrimSuffix(stderr, "\n")
+			stdout, stderr, exit = seed.runPriceStatus("json")
+			var envelope map[string]any
+			if exit != 1 || stdout != "" || strings.Count(stderr, "\n") != 1 || json.Unmarshal([]byte(stderr), &envelope) != nil {
+				t.Fatalf("json: exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
+			}
+			failure, _ := envelope["error"].(map[string]any)
+			if envelope["command"] != "price.status" || envelope["data"] != nil || failure["code"] != "runtime_error" ||
+				failure["message"] != text || failure["details"] != nil {
+				t.Fatalf("error envelope = %#v, want the same message %q", envelope, text)
+			}
+			if strings.Contains(stderr, "freshness") || strings.Contains(text, "CATALOG AGE") {
+				t.Fatal("an unreadable catalog printed freshness")
+			}
+			if *calls != 0 {
+				t.Fatalf("price status made %d HTTP calls", *calls)
+			}
+
+			// price list reads the same rows: it fails with the same text, except
+			// where only the history step of price status failed.
+			listOut, listErr, listExit := seed.runPrice("", "list")
+			if test.listLists {
+				if listExit != 0 || listErr != "" {
+					t.Fatalf("price list: exit=%d stderr=%q", listExit, listErr)
+				}
+			} else if listExit != 1 || listOut != "" || listErr != text+"\n" {
+				t.Fatalf("price list: exit=%d stdout=%q stderr=%q, want the same error %q", listExit, listOut, listErr, text)
+			}
+		})
+	}
+}
+
+// `price list` is not touched by this task: a damaged orphan catalog still lists.
+func TestPriceListIsUnchangedByAnOrphanCatalogTimeDamage(t *testing.T) {
+	seed := newPriceSeed(t)
+	seed.at("2026-12-20T09:10:02Z").download("alpha")
+	seed.exec(`INSERT INTO price_catalogs(version,source_kind,source_url,commit_sha,content_sha256,imported_at,effective_from,currency,schema_version)
+VALUES('models-dev-orphan','models_dev','https://models.dev/api.json','',?, '2026-12-01T00:00:00Z','not-a-time','USD',1)`, strings.Repeat("d", 64))
+	seed.close()
+	var out, errOut bytes.Buffer
+	if exit := execute([]string{"--state-dir", seed.state, "price", "list", "alpha"}, bytes.NewReader(nil), &out, &errOut); exit != 0 {
+		t.Fatalf("price list exit=%d stderr=%q", exit, errOut.String())
+	}
+}
+
+// Requirements R9, case 2: a damaged confirmation is not a pricing problem.
+func TestPriceStatusFallsBackToTheLowerBoundWhenTheConfirmationIsDamaged(t *testing.T) {
+	useUTCDisplayClock(t)
+	seed := newPriceSeed(t)
+	seed.at("2026-12-20T09:10:02Z").download("alpha")
+	seed.exec(`UPDATE settings SET value='not-a-time' WHERE key LIKE 'price_catalog_confirmed_online:%'`)
+	useCommandClock(t, "2027-01-07T12:00:00Z")
+	stdout, stderr, exit := seed.runPriceStatus("json")
+	if exit != 0 || stderr != "" {
+		t.Fatalf("exit=%d stderr=%q", exit, stderr)
+	}
+	var envelope struct {
+		Data struct {
+			Freshness struct {
+				State string `json:"state"`
+				Basis string `json:"basis"`
+			} `json:"freshness"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &envelope); err != nil || envelope.Data.Freshness.Basis != "content_lower_bound" || envelope.Data.Freshness.State != "unverified" {
+		t.Fatalf("freshness = %+v, %v", envelope.Data.Freshness, err)
+	}
+}
+
+// Architecture B6: desktopNow and runClientNow follow the process clock unless a
+// test replaces them separately, so one clock reaches the desktop snapshot, the
+// managed run and the price and usage commands.
+func TestDesktopAndRunClientClocksFollowTheProcessClock(t *testing.T) {
+	want := time.Date(2027, 1, 7, 12, 0, 0, 0, time.UTC)
+	previous := commandNow
+	commandNow = func() time.Time { return want }
+	t.Cleanup(func() { commandNow = previous })
+	if got := desktopNow(); !got.Equal(want) {
+		t.Fatalf("desktopNow() = %s, want the process clock %s", got, want)
+	}
+	if got := runClientNow(); !got.Equal(want) {
+		t.Fatalf("runClientNow() = %s, want the process clock %s", got, want)
 	}
 }

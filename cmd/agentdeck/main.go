@@ -4669,7 +4669,7 @@ func newPriceCommand(opts *commandOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			data, partial, warnings, err := run(command.Context(), usage.New(database, home), database, args)
+			data, partial, warnings, err := run(command.Context(), newUsageService(database, home), database, args)
 			if err != nil {
 				return err
 			}
@@ -4762,7 +4762,22 @@ func newPriceCommand(opts *commandOptions) *cobra.Command {
 }
 
 var runClientProcesses func(string) ([]int, error)
-var runClientNow = time.Now
+
+// commandNow is the process clock of every command that reports or records time
+// through the usage service. Production reads the wall clock; tests and the
+// acceptance build replace this one variable so the clock reaches the command
+// instead of the machine's date (architecture B6). desktopNow and runClientNow
+// follow it unless a test replaces them separately.
+var commandNow = time.Now
+
+// newUsageService builds a usage service on the process clock.
+func newUsageService(database *store.Store, home string) *usage.Service {
+	service := usage.New(database, home)
+	service.Now = func() time.Time { return commandNow() }
+	return service
+}
+
+var runClientNow = func() time.Time { return commandNow() }
 
 func newRunCommand(opts *commandOptions) *cobra.Command {
 	return &cobra.Command{Use: "run <codex|claude> -- <client arguments>", Args: func(cmd *cobra.Command, args []string) error {
@@ -4969,7 +4984,7 @@ func writePriceEnvelope(w io.Writer, format, command string, data any, partial b
 		if warnings == nil {
 			warnings = []string{}
 		}
-		envelope := output.New(command, data, time.Now())
+		envelope := output.New(command, data, commandNow())
 		envelope.Partial, envelope.Warnings = partial, warnings
 		return json.NewEncoder(w).Encode(envelope)
 	}
@@ -5576,6 +5591,11 @@ func renderPriceStatus(w io.Writer, value map[string]any, verbose bool) error {
 	if err := output.WriteASCIITable(w, []string{"STATUS", "MODELS", "COMPONENTS"}, [][]string{{"available", fmt.Sprint(value["models"]), fmt.Sprint(value["components"])}}); err != nil {
 		return err
 	}
+	if freshness, ok := value["freshness"].(usage.Freshness); ok {
+		if err := renderPriceFreshness(w, freshness); err != nil {
+			return err
+		}
+	}
 	catalogs, _ := value["catalogs"].([]usage.PriceCatalog)
 	if len(catalogs) == 0 {
 		return nil
@@ -5584,6 +5604,153 @@ func renderPriceStatus(w io.Writer, value map[string]any, verbose bool) error {
 		return err
 	}
 	return renderPriceHistory(w, catalogs, verbose)
+}
+
+// renderPriceFreshness writes the catalog-age rows of `price status` and, when
+// the state calls for it, one hint. Everything comes from the freshness object
+// that the JSON carries, so the text and the JSON cannot disagree.
+func renderPriceFreshness(w io.Writer, f usage.Freshness) error {
+	if f.State == usage.FreshnessUnavailable {
+		return nil
+	}
+	// One blank line separates the rows from the STATUS table, as in the
+	// prototype's specimens; the blank line before the catalog table stays.
+	if _, err := fmt.Fprintln(w); err != nil {
+		return err
+	}
+	const labelFormat = "%-18s%s\n"
+	rows := [][2]string{{"CATALOG AGE", priceAgeText(f)}, {"CONFIRMED ONLINE", priceConfirmedText(f)}}
+	if !f.FirstSeenAt.IsZero() {
+		rows = append(rows, [2]string{"FIRST SEEN", priceInstantText(f.FirstSeenAt)})
+	}
+	rows = append(rows, [2]string{"LAST UPDATE", priceLastUpdateText(f.LastUpdate)})
+	for _, row := range rows {
+		if _, err := fmt.Fprintf(w, labelFormat, row[0], row[1]); err != nil {
+			return err
+		}
+	}
+	if hint := priceFreshnessHint(f); hint != "" {
+		_, err := fmt.Fprintln(w, hint)
+		return err
+	}
+	return nil
+}
+
+func priceInstantText(at time.Time) string {
+	return at.In(displayLocation()).Format("2006-01-02 15:04:05 MST")
+}
+
+func priceDaysText(days int) string {
+	if days == 1 {
+		return "1 day"
+	}
+	return fmt.Sprintf("%d days", days)
+}
+
+func priceAgeText(f usage.Freshness) string {
+	if f.State == usage.FreshnessUnknown {
+		if f.UnknownReason == usage.FreshnessUnknownTimeMissing {
+			return "unknown · the catalog has no usable recorded time"
+		}
+		which := "the last online confirmation"
+		if f.Basis == usage.FreshnessBasisContentLowerBound {
+			which = "the first-seen time"
+		}
+		return fmt.Sprintf("unknown · %s (%s) is later than this Mac's clock", which, priceInstantText(f.BasisAt))
+	}
+	stale := f.State == usage.FreshnessStale
+	if f.AgeIsLowerBound {
+		age := "less than a day on this Mac"
+		if f.AgeDays > 0 {
+			age = "at least " + priceDaysText(f.AgeDays)
+		}
+		if stale {
+			return age + " · STALE (over 30 days) · NO ONLINE CONFIRMATION ON RECORD"
+		}
+		return age + " · NO ONLINE CONFIRMATION ON RECORD (file import, or recorded before AgentDeck kept confirmations)"
+	}
+	age := "less than a day"
+	if f.AgeDays > 0 {
+		age = priceDaysText(f.AgeDays)
+	}
+	if stale {
+		return age + " since last online confirmation · STALE (over 30 days)"
+	}
+	return age + " since last online confirmation · stale after 30 days"
+}
+
+func priceConfirmedText(f usage.Freshness) string {
+	if f.ConfirmedOnlineAt.IsZero() {
+		return "none on record for this content"
+	}
+	source := "price update download"
+	switch {
+	case f.ConfirmationSource == usage.ConfirmationBundledSnapshot:
+		source = "bundled snapshot"
+	case !f.FirstSeenAt.IsZero() && f.FirstSeenAt.Before(f.ConfirmedOnlineAt):
+		source += " (content unchanged)"
+	}
+	return priceInstantText(f.ConfirmedOnlineAt) + " · " + source
+}
+
+func priceLastUpdateText(u usage.PriceUpdateAttempt) string {
+	if u.Outcome == "" || u.Outcome == usage.UpdateOutcomeNone {
+		return "none recorded"
+	}
+	how := "download"
+	if u.Acquisition == "file" {
+		how = "file import (does not confirm)"
+	}
+	when := "(time not recorded)"
+	if !u.At.IsZero() {
+		when = priceInstantText(u.At)
+	}
+	if u.Outcome != usage.UpdateOutcomeFailed {
+		return "succeeded " + when + " · " + how
+	}
+	reason := map[string]string{"network": "network unavailable", "http_status": "server returned an error",
+		"invalid_catalog": "invalid catalog", "storage": "could not save"}[u.ErrorClass]
+	if reason == "" {
+		reason = "update failed"
+	}
+	return "failed " + when + " · " + how + " · " + reason + " · catalog unchanged"
+}
+
+func priceFreshnessHint(f usage.Freshness) string {
+	const update = "Run `agentdeck price update`"
+	again := update + " again"
+	if f.LastUpdate.ErrorClass == "network" {
+		again += " when the network is available"
+	}
+	again += "."
+	confirmAll := update + " to download and confirm the current models.dev catalog."
+	switch f.State {
+	case usage.FreshnessUnknown:
+		switch {
+		case f.UnknownReason == usage.FreshnessUnknownTimeInFuture:
+			return "Check the system clock, then run `agentdeck price update`."
+		case f.FailureShown:
+			return again
+		}
+		return confirmAll
+	case usage.FreshnessStale:
+		const lead = "New models may be unpriced and recent price changes are not reflected. "
+		if f.FailureShown {
+			return lead + again
+		}
+		return lead + confirmAll
+	case usage.FreshnessUnverified:
+		const lead = "No online confirmation is on record for this content. "
+		if f.FailureShown {
+			return lead + strings.TrimSuffix(again, ".") + " to confirm it online."
+		}
+		return lead + update + " to confirm it online."
+	case usage.FreshnessCurrent:
+		if f.FailureShown {
+			return "The catalog is still within 30 days. " + again
+		}
+	}
+	return ""
 }
 
 func renderPriceList(w io.Writer, values []usage.EffectivePrice, verbose bool) error {

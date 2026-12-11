@@ -1,0 +1,4 @@
+CATALOG AGE       unknown · the catalog has no usable recorded time
+CONFIRMED ONLINE  none on record for this content
+LAST UPDATE       failed 2026-12-31 23:30:00 UTC · download · network unavailable · catalog unchanged
+Run `agentdeck price update` again when the network is available.

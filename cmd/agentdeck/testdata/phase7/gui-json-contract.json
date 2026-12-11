@@ -6309,6 +6309,23 @@
           "components": "number",
           "content_sha256": "string",
           "effective_from": "string",
+          "freshness": {
+            "age_days": "number",
+            "age_is_lower_bound": "boolean",
+            "basis": "string",
+            "basis_at": "string",
+            "confirmation_source": "string",
+            "confirmed_online_at": "string",
+            "first_seen_at": "string",
+            "last_update": {
+              "acquisition": "string",
+              "at": "string",
+              "outcome": "string"
+            },
+            "stale_after_days": "number",
+            "stale_at": "string",
+            "state": "string"
+          },
           "models": "number",
           "retrieved_at": "string",
           "source_kind": "string",

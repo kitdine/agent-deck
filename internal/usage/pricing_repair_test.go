@@ -140,7 +140,14 @@ func TestModelsDevActivationPrecedenceAndCompiledFallback(t *testing.T) {
 		beforeGen := readGenerations()
 		now = now.Add(time.Minute)
 		update(aBody)
-		if afterGen := readGenerations(); afterGen != beforeGen {
+		afterGen := readGenerations()
+		// The re-import changes price_update_last_attempt, advancing the serving
+		// revision (architecture B1); no other projection is invalidated.
+		if afterGen.serving <= beforeGen.serving {
+			t.Fatalf("recording the file re-import did not advance the serving revision: %+v -> %+v", beforeGen, afterGen)
+		}
+		afterGen.serving = beforeGen.serving
+		if afterGen != beforeGen {
 			t.Fatalf("unchanged precedence invalidated a projection: %+v -> %+v", beforeGen, afterGen)
 		}
 		if stamp := readStamp(); stamp != now.Format(time.RFC3339Nano) {
@@ -192,7 +199,14 @@ func TestModelsDevActivationPrecedenceAndCompiledFallback(t *testing.T) {
 	if stamp := readStamp(); stamp != activeTime.Format(time.RFC3339Nano) {
 		t.Fatalf("clock rollback moved activation to %s; want %s", stamp, activeTime)
 	}
-	if got := readGenerations(); got != activeGen {
+	// The earlier file attempt still changes price_update_last_attempt, so
+	// the serving revision moves without changing the pricing projections.
+	got := readGenerations()
+	if got.serving <= activeGen.serving {
+		t.Fatalf("recording the file re-import after clock rollback left the serving revision at %d", got.serving)
+	}
+	got.serving = activeGen.serving
+	if got != activeGen {
 		t.Fatalf("clock rollback invalidated projections: %+v -> %+v", activeGen, got)
 	}
 	now = activeTime

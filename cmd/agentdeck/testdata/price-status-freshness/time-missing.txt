@@ -1,0 +1,4 @@
+CATALOG AGE       unknown · the catalog has no usable recorded time
+CONFIRMED ONLINE  none on record for this content
+LAST UPDATE       none recorded
+Run `agentdeck price update` to download and confirm the current models.dev catalog.

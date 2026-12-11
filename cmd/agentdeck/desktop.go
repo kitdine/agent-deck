@@ -22,7 +22,7 @@ import (
 
 const desktopSnapshotChunkBytes = 48 * 1024
 
-var desktopNow = time.Now
+var desktopNow = func() time.Time { return commandNow() }
 var desktopIndexRefreshObserver func(desktopIndexRefreshResult)
 var desktopSnapshotObserver func(desktop.Result)
 

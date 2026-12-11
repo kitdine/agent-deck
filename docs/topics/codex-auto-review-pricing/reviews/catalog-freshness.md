@@ -40,3 +40,18 @@ Completion gate: FAILED
 ### 后续安排
 
 用户 2026-12-09 决定计价的实现任务在会话树主题完成并合入 `main` 之后才继续。四项发现的修复、设计文档回写与复评在那之后进行。
+
+## Round 2 — 2026-12-11
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+Claude Code Opus 5.5 high 独立复评。基线为已签名交付身份表的 `c0dde6e9da4e53417d104a2d7543e7838ce7410b`，包含会话树 main。最终候选 `9c45db313c242d9fe33d933ae96d3762b3115604`，49 路径差异 SHA-256 为 `ed8e0024fa8915a2f94582f8b9f50d472845b6c87d967f839a244409fbf2dc12`。代码与夹具子树 `618b10be33c6c35b19e0f0e68accd2c9d5a7e920`。相对原实现移植只改三份测试源码，另补架构产物清单、任务文件清单及已经批准的统一基线。
+
+- **PCF-R1-F1 · closed**。实际经过 25、47、720 小时、720 小时加 1 ns 和 721 小时均受断言。洛杉矶回拨后的重复本地时间区分 PDT/PST，JSON 输出对应 UTC，强制 UTC 或日历日阈值的变异报错。
+- **PCF-R1-F2 · closed**。不足一天、不可用、存储失败、目录不可用的渲染各有判别测试，对应变异出现断言失败。
+- **PCF-R1-F3 · closed**。较晚的内置确认优先，损坏或超限文件分类正确，取消后保留失败更新记录与原确认时刻。
+- **PCF-R1-F4 · closed**。文件重导入经 `price_update_last_attempt` 推进 serving revision，回归描述与实际入口一致。
+
+五个包定向共 89 顶层与 264 子测试通过；复评核对了对应固定代码的变异与调用证据。价目表状态零 HTTP，36 个既有标本原样，运行时金标仅增加 `price.status.data.freshness`。#1 的身份摘要、会话树与 ACP 既有字段保留，CI 口径文档检查通过。CEv1 确切候选 5/5 VERIFIED。全量、整包 race、Swift/原生实测及任务 #7/#9 属后续范围。
