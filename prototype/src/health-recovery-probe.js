@@ -1,4 +1,4 @@
-import { CLI_HEALTH_RECOVERY, HEALTH_RECOVERY, HEALTH_RECOVERY_STATES } from "./healthRecovery.js";
+import { CLI_HEALTH_RECOVERY, HEALTH_DOT_ONLY, HEALTH_RECOVERY, HEALTH_RECOVERY_STATES } from "./healthRecovery.js";
 import { catalogs } from "./i18n.js";
 
 const wait = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
@@ -27,7 +27,8 @@ export function runHealthRecoveryProbe() {
           const text = terminal?.textContent ?? "";
           check(`CLI ${state} 选择同一共享状态`, terminal?.dataset.cliHealthState === state);
           check(`CLI ${state} text 逐字符 specimen`, text.includes(CLI_HEALTH_RECOVERY[state].text));
-          check(`CLI ${state} JSON 含稳定 reason`, $$(".terminal").at(-1)?.textContent.includes(HEALTH_RECOVERY[state].checks.find((item) => item.reason)?.reason));
+          const reason = HEALTH_RECOVERY[state].checks.find((item) => item.reason)?.reason;
+          check(`CLI ${state} JSON 含稳定 reason`, !reason || $$(".terminal").at(-1)?.textContent.includes(reason));
         }
       } else {
         let copied = "";
@@ -40,7 +41,7 @@ export function runHealthRecoveryProbe() {
           await wait(60);
           check(`Popover ${state} 选择同一共享状态`, $(".popover")?.dataset.healthScenario === state);
           const notice = $("button.notice");
-          const transient = ["stateLive", "scanLive"].includes(state);
+          const transient = HEALTH_DOT_ONLY.includes(state);
           check(`Popover ${state} ${transient ? "会自己结束，不出提示条" : "有可进入 Health 的原因提示"}`, !!notice !== transient);
           click(notice ?? $(".health-entry"));
           await wait(60);

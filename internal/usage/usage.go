@@ -579,10 +579,20 @@ var bundledModelsDev = sync.OnceValues(func() (compiledBillingCatalog, error) {
 	return compiledBillingCatalog{catalog: c, origin: origin, retrieved: retrieved}, err
 })
 
-// CompiledPricingVersion identifies the embedded catalog and its pricing rules.
+// CompiledPricingVersion identifies the embedded catalog and its pricing rules,
+// followed by the digest of the model identity table in effect (built in, or
+// a fixture table a test installed). Derived and published caches compare this
+// string, so a change to either one invalidates them.
 func CompiledPricingVersion() (string, error) {
 	compiled, err := bundledModelsDev()
-	return compiled.Version, err
+	if err != nil {
+		return compiled.Version, err
+	}
+	identityDigest, err := ModelIdentitiesDigest()
+	if err != nil {
+		return "", err
+	}
+	return compiled.Version + ";identities=" + identityDigest, nil
 }
 
 // ImportBundledCatalog installs the fixed models.dev snapshot compiled into the binary.

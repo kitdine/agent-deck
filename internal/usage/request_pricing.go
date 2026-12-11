@@ -372,6 +372,11 @@ WHERE c.source_kind NOT IN ('bundled_models_dev','models_dev') ORDER BY c.versio
 		return out, err
 	}
 	fmt.Fprintln(digest, compiled.Version)
+	identityDigest, err := ModelIdentitiesDigest()
+	if err != nil {
+		return out, err
+	}
+	fmt.Fprintf(digest, "identities\t%s\n", identityDigest)
 	fmt.Fprintf(digest, "%q\t%t\n", layers.userVersion, layers.userFirst)
 	if set := compiled.PricingRules; set != nil && !loadedRules[set.Digest] {
 		out.add(*set)

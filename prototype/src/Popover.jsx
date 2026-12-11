@@ -64,7 +64,7 @@ import {
   relativeTime,
   spokenMaskedEmail,
 } from "./i18n.js";
-import { HEALTH_RECOVERY } from "./healthRecovery.js";
+import { HEALTH_DOT_ONLY, HEALTH_RECOVERY } from "./healthRecovery.js";
 
 // 额度排在第一位，并且是默认页：一个被排到首位却不是默认打开的 tab，等于
 // 用位置说它最重要、又用默认值说它不是。
@@ -1395,7 +1395,7 @@ function Legend({ dict }) {
 
 /* ------------------------------------------------------- 状态条 / 服务商 / 弹窗 */
 
-const TRANSIENT_HEALTH = ["stateLive", "scanLive"];
+const TRANSIENT_HEALTH = HEALTH_DOT_ONLY;
 
 // 提示条只在需要用户处理时出现；警告与正在进行的操作只在健康详情里，页脚图标带一个小点。
 // 提示条统一放在内容区顶部：它是内容的一部分，跟着内容滚，
@@ -1471,7 +1471,11 @@ function Notices({ lang, state, healthRecovery, refreshIssue, onOpenHealth }) {
 // 展开式的行内列表要么挡住内容，要么把 footer 顶变形，这里两个问题都不存在。
 function recoveryDetail(check, dict) {
   const key = check.code === "lock_live" ? `${check.resource}Live` : check.code;
-  return dict.status.healthRecoveryDetails[key] ?? null;
+  const named = dict.status.healthNamedDetails?.[check.name];
+  if (typeof named === "function") return named(check);
+  const details = dict.status.healthRecoveryDetails;
+  const detail = details[`${key}:${check.reason}`] ?? details[key] ?? null;
+  return typeof detail === "function" ? detail(check) : detail;
 }
 
 function HealthCopyAction({ check, detail, dict }) {
@@ -1483,7 +1487,9 @@ function HealthCopyAction({ check, detail, dict }) {
     ? dict.status.copySafetySteps
     : check.action_kind === "synchronize_inventory"
       ? dict.status.copySyncCommand
-      : dict.status.copyDiagnosticCommand;
+      : check.action_kind === "update_prices"
+        ? dict.status.copyUpdateCommand
+        : dict.status.copyDiagnosticCommand;
   const copy = async () => {
     await navigator.clipboard?.writeText(copyValue);
     setCopied(true);
@@ -1541,6 +1547,7 @@ function HealthDetail({ lang, state, healthRecovery, onBack }) {
             {detail && (
               <div className="row-detail health-recovery-detail">
                 <p>{detail.cause}</p>
+                {detail.failure && <p data-health-failure>{detail.failure}</p>}
                 <p>{detail.next}</p>
                 {detail.effect && <p>{detail.effect}</p>}
                 {detail.manual && <p><strong>{dict.status.manualPrerequisite}</strong> {detail.manual}</p>}

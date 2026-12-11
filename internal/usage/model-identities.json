@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "sha256": "ee3d1e64bef37d9159f01e2bec908a0dca4a5eb447b34ec7203807a05b9e8d52",
+  "entries": [
+    {
+      "id": "openai.codex.auto-review",
+      "client": "codex",
+      "label": "codex-auto-review",
+      "state": "display_name",
+      "note": "Server-routed Auto-review slug; the client log records only the slug, and the rollout persists no server-reported model.",
+      "sources": [
+        {"url": "https://github.com/openai/codex/commit/65cc12d72e25723aece48edd6ff93dd288b6c042", "revision": "65cc12d72e25723aece48edd6ff93dd288b6c042", "verified_on": "2026-12-08", "kind": "upstream_code"}
+      ],
+      "public_statements": [
+        {"publisher": "OpenAI", "url": "https://openai.com/safety-alignment/auto-review/", "published_on": "2026-04-30", "verified_on": "2026-12-08",
+         "quote": "Auto-review uses GPT-5.4 Thinking (low reasoning)."},
+        {"publisher": "OpenAI", "url": "https://x.com/OpenAI/status/2082878180478910571", "published_on": "2026-07-30", "verified_on": "2026-12-08",
+         "quote": "We’re also upgrading Auto-review in the ChatGPT app and Codex CLI from GPT-5.4 to GPT-5.6 Luna."}
+      ],
+      "intervals": []
+    }
+  ]
+}
