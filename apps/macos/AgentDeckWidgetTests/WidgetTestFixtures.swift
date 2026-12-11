@@ -1,10 +1,14 @@
 import Foundation
 import XCTest
 
-func widgetFixture(_ name: String) throws -> WidgetDesktopSnapshotV1 {
+func widgetEnvelopeFixture(_ name: String) throws -> DesktopWireEnvelopeV1 {
 	let bundle = Bundle(for: WidgetFixtureBundleMarker.self)
 	let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"))
-	let envelope = try decodeDesktopWireEnvelopeV1(Data(contentsOf: url))
+	return try decodeDesktopWireEnvelopeV1(Data(contentsOf: url))
+}
+
+func widgetFixture(_ name: String) throws -> WidgetDesktopSnapshotV1 {
+	let envelope = try widgetEnvelopeFixture(name)
 	return try JSONDecoder().decode(
 		WidgetDesktopSnapshotV1.self,
 		from: JSONEncoder().encode(AppGroupDesktopSnapshotV1(envelope: envelope))
@@ -62,7 +66,7 @@ func snapshotWithPartial(_ snapshot: WidgetDesktopSnapshotV1) throws -> WidgetDe
 /// Sets both the client-level observed_at and, matching the real wire
 /// (BuildSubscription stamps every window from the same probe cycle with the
 /// same instant in the ordinary case), each of that client's windows' own
-/// observed_at -- quotaFooterObservedAt reads from the windows actually
+/// observed_at -- quotaFooterReadingTime reads from the windows actually
 /// displayed, not the client-level aggregate.
 func snapshotWithQuotaObservedAt(_ snapshot: WidgetDesktopSnapshotV1, values: [String: String]) throws -> WidgetDesktopSnapshotV1 {
 	var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any])
@@ -314,7 +318,7 @@ func snapshotWithUnavailablePeriods(_ snapshot: WidgetDesktopSnapshotV1, client:
 }
 
 func quotaIntent(_ primary: QuotaWidgetClient? = nil, _ secondary: QuotaWidgetSecondaryClient? = nil) -> QuotaWidgetIntent {
-	var intent = QuotaWidgetIntent()
+	let intent = QuotaWidgetIntent()
 	intent.client = primary
 	intent.secondClient = secondary
 	return intent

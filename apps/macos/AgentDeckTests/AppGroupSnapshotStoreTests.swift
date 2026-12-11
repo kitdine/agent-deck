@@ -331,6 +331,7 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 	}
 
 	func testFirstPublicationReloadsEveryWidgetKindExactlyOnce() async throws {
+		let all: Set<AppGroupWidgetKind> = [.magnitude, .composition, .trust, .rhythm, .quota, .clientComparison]
 		let envelope = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
 		let temporaryDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 		defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
@@ -348,8 +349,8 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 
 		let result = await publisher.publish(AppGroupDesktopSnapshotV1(envelope: envelope), generation: 1)
 
-		XCTAssertEqual(result, .published(affectedKinds: Set(AppGroupWidgetKind.allCases)))
-		XCTAssertEqual(recorder.calls, [Set(AppGroupWidgetKind.allCases)])
+		XCTAssertEqual(result, .published(affectedKinds: all))
+		XCTAssertEqual(recorder.calls, [all])
 	}
 
 	func testGeneratedAndScheduleFieldsDoNotReloadWidgets() async throws {
@@ -744,6 +745,168 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 		try await assertAffectedKinds(original: original, changed: rhythm, expected: [.rhythm])
 	}
 
+	func testClientComparisonReloadsForConsumedFieldsAndIgnoresOtherScopesAndBuckets() async throws {
+		let original = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")))
+		typealias Object = [String: Any]
+
+		func editScope(_ client: String = "codex", _ edit: (inout Object) throws -> Void) throws -> AppGroupDesktopSnapshotV1 {
+			try snapshot(from: original) { root in
+				var usage = try XCTUnwrap(root["usage"] as? Object)
+				var presentation = try XCTUnwrap(usage["presentation"] as? Object)
+				var scopes = try XCTUnwrap(presentation["scopes"] as? [Object])
+				let index = try XCTUnwrap(scopes.firstIndex { $0["client"] as? String == client })
+				try edit(&scopes[index])
+				presentation["scopes"] = scopes
+				usage["presentation"] = presentation
+				root["usage"] = usage
+			}
+		}
+
+		func editItem(_ family: String, client: String = "codex", last: Bool = false,
+			_ edit: (inout Object) throws -> Void) throws -> AppGroupDesktopSnapshotV1 {
+			try editScope(client) { scope in
+				var group = try XCTUnwrap(scope[family] as? Object)
+				var items = try XCTUnwrap(group["items"] as? [Object])
+				let index = try XCTUnwrap(last ? items.indices.last : items.indices.first)
+				try edit(&items[index])
+				group["items"] = items
+				scope[family] = group
+			}
+		}
+
+		let cases: [(String, AppGroupDesktopSnapshotV1, Set<AppGroupWidgetKind>)] = [
+			("concrete period tokens", try editItem("periods") {
+				var totals = try XCTUnwrap($0["totals"] as? Object)
+				totals["tokens"] = 9_999
+				$0["totals"] = totals
+			}, [.magnitude, .composition, .clientComparison]),
+			("credible partial amount", try editItem("periods") {
+				var totals = try XCTUnwrap($0["totals"] as? Object)
+				totals["known_provider_cost"] = "3.25"
+				$0["totals"] = totals
+			}, [.magnitude, .clientComparison]),
+			("raw token slices", try editItem("periods") {
+				var totals = try XCTUnwrap($0["totals"] as? Object)
+				totals["input_tokens"] = 1_123
+				$0["totals"] = totals
+			}, [.composition]),
+			("period unavailable", try editScope {
+				var periods = try XCTUnwrap($0["periods"] as? Object)
+				periods["available"] = false
+				$0["periods"] = periods
+			}, [.magnitude, .composition, .clientComparison]),
+			("selected period missing", try editScope {
+				var periods = try XCTUnwrap($0["periods"] as? Object)
+				var items = try XCTUnwrap(periods["items"] as? [Object])
+				items.removeAll { $0["period"] as? String == "7d" }
+				periods["items"] = items
+				$0["periods"] = periods
+			}, [.magnitude, .composition, .clientComparison]),
+			("unpriced events", try editItem("pricing") { $0["unpriced_events"] = 3 }, [.trust, .clientComparison]),
+			("30-day priced events", try editItem("pricing", last: true) { $0["priced_events"] = 12 }, [.clientComparison]),
+			("aggregate pricing", try editItem("pricing", client: "all") { $0["unpriced_events"] = 3 }, [.trust]),
+			("precomputed coverage alone", try editItem("pricing") { $0["coverage"] = "0.00" }, []),
+			("pricing unavailable", try editScope {
+				var pricing = try XCTUnwrap($0["pricing"] as? Object)
+				pricing["available"] = false
+				$0["pricing"] = pricing
+			}, [.trust, .clientComparison]),
+			("visible daily tokens", try editItem("daily", last: true) {
+				var value = try XCTUnwrap($0["value"] as? Object)
+				value["tokens"] = 1_991
+				$0["value"] = value
+			}, [.magnitude, .rhythm, .clientComparison]),
+			("outside the comparison date range", try editItem("daily") {
+				var value = try XCTUnwrap($0["value"] as? Object)
+				value["tokens"] = 3_400
+				$0["value"] = value
+			}, [.magnitude, .rhythm]),
+			("daily monetary value", try editItem("daily", last: true) {
+				var value = try XCTUnwrap($0["value"] as? Object)
+				value["provider_cost"] = "1.14"
+				$0["value"] = value
+			}, [.magnitude]),
+			("hourly tokens", try editItem("hourly") {
+				var value = try XCTUnwrap($0["value"] as? Object)
+				value["tokens"] = 9_000
+				$0["value"] = value
+			}, [.rhythm, .clientComparison]),
+			("hourly monetary value", try editItem("hourly") {
+				var value = try XCTUnwrap($0["value"] as? Object)
+				value["provider_cost"] = "1.14"
+				$0["value"] = value
+			}, [.rhythm]),
+			("through hour", try editScope {
+				var hourly = try XCTUnwrap($0["hourly"] as? Object)
+				var items = try XCTUnwrap(hourly["items"] as? [Object])
+				var next = try XCTUnwrap(items.last)
+				next["hour"] = items.count
+				hourly["through_hour"] = items.count
+				items.append(next)
+				hourly["items"] = items
+				$0["hourly"] = hourly
+			}, [.rhythm, .clientComparison]),
+			("producer day labels", try snapshot(from: original) {
+				var usage = try XCTUnwrap($0["usage"] as? Object)
+				usage["from"] = "2026-08-14T00:00:00Z"
+				usage["to"] = "2026-08-15T00:00:00Z"
+				$0["usage"] = usage
+			}, [.clientComparison]),
+			("partial usage disclosure", try snapshot(from: original) { $0["partial"] = true },
+				[.magnitude, .composition, .trust, .rhythm, .clientComparison]),
+		]
+		for (context, changed, expected) in cases {
+			try await assertAffectedKinds(original: original, changed: changed, expected: expected, context: context)
+		}
+	}
+
+	func testClientComparisonReloadsAtUsageAgeBandsUsingOnePublicationClock() async throws {
+		let updated = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")))
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: updated.generatedAt))
+		let kinds: Set<AppGroupWidgetKind> = [.magnitude, .composition, .trust, .rhythm, .clientComparison]
+		for (stamp, expected) in [
+			("2026-08-13T09:46:00Z", Set<AppGroupWidgetKind>()),
+			("2026-08-13T09:45:00Z", kinds),
+			("2026-08-13T03:59:59Z", kinds),
+		] {
+			let previous = try snapshot(from: updated) { $0["generated_at"] = stamp }
+			try await assertAffectedKinds(original: previous, changed: updated, expected: expected, now: now, context: stamp)
+		}
+	}
+
+	func testWarmStartKeepsTodayPublicationQuietAndReloadsWhenHistoryArrives() async throws {
+		let full = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")))
+		let today = try snapshot(from: full) { root in
+			var usage = try XCTUnwrap(root["usage"] as? [String: Any])
+			var presentation = try XCTUnwrap(usage["presentation"] as? [String: Any])
+			var scopes = try XCTUnwrap(presentation["scopes"] as? [[String: Any]])
+			for index in scopes.indices {
+				var periods = try XCTUnwrap(scopes[index]["periods"] as? [String: Any])
+				let items = try XCTUnwrap(periods["items"] as? [[String: Any]])
+				periods["items"] = items.filter { $0["period"] as? String == "today" }
+				scopes[index]["periods"] = periods
+				scopes[index]["daily"] = ["available": false, "items": []]
+			}
+			presentation["scopes"] = scopes
+			usage["presentation"] = presentation
+			root["usage"] = usage
+		}
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: full.generatedAt))
+		try store.write(today, publicationTime: now)
+		let recorder = TimelineReloadRecorder()
+		let publisher = WidgetSnapshotPublisher(store: store, reloader: .init { recorder.record($0) }, now: { now })
+		let unchanged = await publisher.publish(today, generation: 1)
+		XCTAssertEqual(unchanged, .published(affectedKinds: []))
+		XCTAssertTrue(recorder.calls.isEmpty)
+		let recovered = await publisher.publish(full, generation: 2)
+		let expected: Set<AppGroupWidgetKind> = [.magnitude, .composition, .rhythm, .clientComparison]
+		XCTAssertEqual(recovered, .published(affectedKinds: expected))
+		XCTAssertEqual(recorder.calls, [expected])
+	}
+
 	func testRetainedIdentityPlanExpiresDuringRepublicationBeforeCommit() async throws {
 		let deadline = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:02:00Z"))
 		let before = deadline.addingTimeInterval(-1)
@@ -882,11 +1045,15 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 		defer { try? FileManager.default.removeItem(at: directory) }
 		let barrier = PublicationBarrier()
+		let recorder = TimelineReloadRecorder()
 		let store = AppGroupSnapshotStore(
 			directoryURL: directory,
 			atomicReplace: { _, _ in throw ReplacementError.failed }
 		)
-		let publisher = WidgetSnapshotPublisher(store: store, beforeCommit: { await barrier.waitOnce() })
+		let publisher = WidgetSnapshotPublisher(
+			store: store, reloader: WidgetTimelineReloader { recorder.record($0) },
+			beforeCommit: { await barrier.waitOnce() }
+		)
 
 		let olderTask = Task { await publisher.publish(snapshot, generation: 1) }
 		await barrier.waitUntilBlocked()
@@ -899,6 +1066,7 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 			.failedBeforeCommit(retainedVerifiedGeneration: nil, issue: .storageUnavailable)
 		)
 		XCTAssertEqual(olderResult, .superseded)
+		XCTAssertEqual(recorder.calls, [])
 	}
 
 	func testPostCommitDurabilityFailureIsIndeterminateAndReloadsNothing() async throws {
@@ -1173,17 +1341,22 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 	private func assertAffectedKinds(
 		original: AppGroupDesktopSnapshotV1,
 		changed: AppGroupDesktopSnapshotV1,
-		expected: Set<AppGroupWidgetKind>
+		expected: Set<AppGroupWidgetKind>,
+		now: Date = Date(),
+		context: String = ""
 	) async throws {
 		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 		defer { try? FileManager.default.removeItem(at: directory) }
+		let recorder = TimelineReloadRecorder()
 		let publisher = WidgetSnapshotPublisher(
 			store: AppGroupSnapshotStore(directoryURL: directory),
-			reloader: WidgetTimelineReloader { _ in }
+			reloader: WidgetTimelineReloader { recorder.record($0) }, now: { now }
 		)
 		_ = await publisher.publish(original, generation: 1)
 		let result = await publisher.publish(changed, generation: 2)
-		XCTAssertEqual(result, .published(affectedKinds: expected))
+		XCTAssertEqual(result, .published(affectedKinds: expected), context)
+		let first = Set(AppGroupWidgetKind.allCases)
+		XCTAssertEqual(recorder.calls, expected.isEmpty ? [first] : [first, expected], context)
 	}
 }
 

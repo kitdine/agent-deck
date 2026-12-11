@@ -29,15 +29,15 @@ rg -Fq 'static let defaultRefresh: TimeInterval = 4 * 60' "$widget/WidgetTimelin
 rg -Fq 'static let maximumRefresh: TimeInterval = 5 * 60' "$widget/WidgetTimeline.swift"
 rg -Fq 'AppGroupSnapshotBytes.readBounded' "$widget/WidgetSnapshot.swift"
 rg -Fq 'one-minute refresh interval' "$design"
-rg -Uq 'fifteen\n  configurations in total' "$design"
-rg -Fq '十五种配置' "$manual"
-rg -Fq 'native acceptance gaps' "$design"
-rg -Fq 'native acceptance' "$manual"
+rg -Uq '^The sandboxed WidgetKit extension registers six kinds and 17 kind/size\ncombinations\.' "$design"
+rg -Fq '扩展声明六种小组件、17 种卡片与尺寸组合' "$manual"
+rg -Fq 'VoiceOver remain part of RC host acceptance.' "$design"
+rg -Fq 'VoiceOver 仍留到 RC 实机验收。' "$manual"
 if rg -Fq 'macOS approves both host and Widget container access' "$design"; then
   echo "stable design overclaims installed Widget acceptance" >&2
   exit 1
 fi
-if rg -Fq '十五种配置均渲染真实数据' "$manual"; then
+if rg -q '(十五|十七|17[[:blank:]]*)种(配置|卡片与尺寸组合)均渲染真实数据' "$manual"; then
   echo "stable manual overclaims installed Widget rendering" >&2
   exit 1
 fi

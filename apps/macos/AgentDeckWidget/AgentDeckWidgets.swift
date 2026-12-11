@@ -9,6 +9,22 @@ struct AgentDeckWidgetBundle: WidgetBundle {
 		TrustWidget()
 		RhythmWidget()
 		QuotaWidget()
+		ClientComparisonWidget()
+	}
+}
+
+private struct ClientComparisonWidget: Widget {
+	var body: some WidgetConfiguration {
+		AppIntentConfiguration(
+			kind: "com.kitdine.agentdeck.widget.clientComparison",
+			intent: ClientComparisonWidgetIntent.self,
+			provider: ClientComparisonTimelineProvider()
+		) { entry in
+			AgentDeckWidgetView(entry: entry)
+		}
+		.configurationDisplayName("Client comparison")
+		.description("Compare usage across Codex, Claude, and Antigravity.")
+		.supportedFamilies(WidgetLayoutContract.supportedFamilies(.clientComparison))
 	}
 }
 
@@ -19,7 +35,7 @@ private struct MagnitudeWidget: Widget {
 		}
 		.configurationDisplayName("Magnitude")
 		.description("How much am I spending?")
-		.supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+		.supportedFamilies(WidgetLayoutContract.supportedFamilies(.magnitude))
 	}
 }
 
@@ -30,7 +46,7 @@ private struct CompositionWidget: Widget {
 		}
 		.configurationDisplayName("Composition")
 		.description("Where does it go?")
-		.supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+		.supportedFamilies(WidgetLayoutContract.supportedFamilies(.composition))
 	}
 }
 
@@ -41,7 +57,7 @@ private struct TrustWidget: Widget {
 		}
 		.configurationDisplayName("Trust")
 		.description("Is the number real?")
-		.supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+		.supportedFamilies(WidgetLayoutContract.supportedFamilies(.trust))
 	}
 }
 
@@ -52,7 +68,7 @@ private struct RhythmWidget: Widget {
 		}
 		.configurationDisplayName("Rhythm")
 		.description("When do I actually work?")
-		.supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+		.supportedFamilies(WidgetLayoutContract.supportedFamilies(.rhythm))
 	}
 }
 
@@ -63,6 +79,6 @@ private struct QuotaWidget: Widget {
 		}
 		.configurationDisplayName("Quota")
 		.description("See subscription quota windows for Codex, Claude, or Antigravity.")
-		.supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+		.supportedFamilies(WidgetLayoutContract.quotaFamilies)
 	}
 }

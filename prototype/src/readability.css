@@ -1,0 +1,336 @@
+/* macos-widget-readability：对照板与候选画法。候选都在 .rd 之内，既有标本不受影响。
+   数值（px = pt）与 readability.js 的 METRICS 一一对应。 */
+
+/* ------------------------------------------------------------------ 对照板 */
+
+.rd-board { padding-bottom: 60px; }
+.rd-stage { display: flex; flex-wrap: wrap; gap: 14px; padding: 8px 20px; color: var(--muted); font-size: 12px; }
+.rd-stage select, .rd-editor select { margin-left: 6px; }
+.rd-case { max-width: 1420px; margin: 26px auto 0; padding: 0 20px; }
+.rd-case > h2 { margin: 0 0 12px; font-size: 15px; font-weight: 620; }
+.rd-grid { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 22px 28px; }
+.rd-pair { display: flex; flex-direction: column; gap: 6px; }
+.rd-pair-caption { color: var(--muted); font-size: 12px; font-weight: 600; }
+.rd-pair-cards { display: flex; align-items: flex-start; gap: 14px; }
+.rd-pair-cards figure { display: flex; flex-direction: column; gap: 5px; margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: 14px; background: var(--bg); }
+.rd-pair-cards figcaption { color: var(--dim); font-size: 10px; font-weight: 600; letter-spacing: 0.04em; }
+.rd-pair-note { max-width: 620px; margin: 0; color: var(--dim); font-size: 11px; }
+.rd-editor { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; margin-bottom: 14px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 10px; color: var(--muted); font-size: 12px; }
+.rd-editor strong { color: var(--text); }
+.rd-editor p { flex-basis: 100%; margin: 0; color: var(--dim); font-size: 11px; }
+.rd-audit { max-width: 1420px; margin: 30px auto 0; padding: 0 20px; color: var(--dim); font-size: 10px; white-space: pre-wrap; }
+.rd-audit:empty { display: none; }
+/* 单色呈现的网页模拟：只去掉色相，用来检验读数与填充不靠颜色也读得出。 */
+.rd-mono .widget { filter: grayscale(1); }
+
+.widget-xl { width: 584px; height: 330px; }
+
+/* ------------------------------------------------------------------ 候选：色与条 */
+
+.rd {
+  --rd-track-edge: #7d8898;   /* 轨道描边：对卡片底色与端块淡底都不低于 3:1 */
+  --rd-track-face: #eef1f6;   /* 轨道内部：填充对它不低于 3:1 */
+  --rd-note: var(--warn);
+}
+[data-theme="light"] .rd {
+  --model-a: #4a6fd0;
+  --model-b: #8a4fc8;
+  --model-c: #2b8571;
+  --model-d: #b06a38;
+}
+[data-theme="dark"] .rd {
+  --rd-track-edge: #8792a3;
+  --rd-track-face: #1c2330;
+}
+
+.rd .rd-track { position: relative; height: var(--rd-bar, 6px); }
+.rd .rd-track-clip {
+  height: 100%;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--rd-track-face);
+  box-shadow: inset 0 0 0 1px var(--rd-track-edge);
+}
+.rd .rd-track-clip > i { display: block; height: 100%; border-radius: 999px 0 0 999px; }
+/* 未知：没有填充，轨道画成虚线框，与零区分。 */
+.rd .rd-track[data-known="false"] .rd-track-clip { background: transparent; box-shadow: none; border: 1px dashed var(--rd-track-edge); box-sizing: border-box; }
+/* 填充不足一个像素：轨道起点外侧的小刻点，不占比例。 */
+.rd .rd-tick { position: absolute; top: 50%; left: -6px; width: 4px; height: 4px; border-radius: 50%; transform: translateY(-50%); }
+.rd .rd-percent { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rd .rd-gt0 { margin-left: 3px; padding: 0 3px; border: 1px solid currentColor; border-radius: 4px; font-size: 11px; font-style: normal; font-weight: 600; line-height: 1.15; vertical-align: 1px; }
+
+/* ------------------------------------------------------------------ 候选：框 */
+
+.rd .widget { padding: 11px; }
+.rd .widget > header { height: 14px; margin-bottom: 5px; }
+.rd .widget > header > span { gap: 5px; font-size: 11px; line-height: 14px; }
+.rd .widget > header small { font-size: 11px; line-height: 14px; color: var(--muted); }
+.rd .widget > footer { display: flex; justify-content: space-between; gap: 8px; min-height: 14px; margin-top: 5px; color: var(--muted); font-size: 11px; line-height: 14px; }
+.rd .rd-flag { margin-left: 5px; color: var(--rd-note); font-style: normal; font-weight: 600; white-space: nowrap; }
+.rd .rd-scope { display: flex; min-width: 0; white-space: nowrap; }
+
+/* 限定到一个客户端的小号用量卡：框头留给种类与客户端，时段紧跟更新时间。 */
+.rd-board figure[data-rd-variant="current"] .widget > .w-header-scoped { display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; }
+.rd-board figure[data-rd-variant="current"] .widget > .w-header-scoped .w-scope-client { grid-column: 1 / -1; text-align: start; }
+.rd .widget > .w-header-scoped { justify-content: flex-start; gap: 4px; }
+.rd .widget > .w-header-scoped .w-scope-client { order: 1; margin-left: auto; }
+.rd .widget > .w-header-scoped small:not(.w-scope-client) { order: 2; }
+.rd .widget > .w-header-scoped small:not(.w-scope-client)::before { content: "· "; }
+.rd .widget-small > .rd-small-scope > span { gap: 4px; }
+.rd .widget-small > .rd-small-scope .w-scope-client { font-weight: 600; }
+.rd .widget-small > .rd-small-scope + .widget-body + footer { white-space: nowrap; }
+
+/* ------------------------------------------------------------------ 候选：额度 */
+
+.rd .rd-q-name { min-width: 0; overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
+.rd .rd-q-reset { flex: 0 0 auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rd .rd-q-line { display: flex; align-items: baseline; gap: 6px; }
+.rd .rd-q-line .rd-q-name { flex: 1 1 auto; }
+.rd .rd-q-line .rd-percent { flex: 0 0 auto; font-weight: 650; text-align: right; }
+.rd .rd-q-row { display: flex; flex-direction: column; min-width: 0; }
+
+/* 窗口行：名称在左，重置时间与百分比同行在右，整宽进度条在下。 */
+.rd .rd-q-rows { display: flex; flex-direction: column; }
+.rd .rd-q-rows.rd-q-rows { gap: 7px; }
+.rd .rd-q-rows .rd-q-line { height: 19px; line-height: 19px; font-size: 12px; }
+.rd .rd-q-rows .rd-q-reset { font-size: 11px; }
+.rd .rd-q-rows .rd-percent { font-size: 15px; }
+.rd .rd-q-rows .rd-track { --rd-bar: 7px; margin-top: 3px; }
+
+.rd .rd-q-rows.rd-q-cozy { gap: 6px; }
+.rd .rd-q-cozy .rd-q-line { height: 17px; line-height: 17px; }
+.rd .rd-q-cozy .rd-percent { font-size: 14px; }
+.rd .rd-q-cozy .rd-track { --rd-bar: 6px; margin-top: 2px; }
+
+.rd .rd-q-rows.rd-q-compact { gap: 4px; }
+.rd .rd-q-compact .rd-q-line { height: 14px; line-height: 14px; font-size: 11px; }
+.rd .rd-q-compact .rd-percent { font-size: 13px; }
+.rd .rd-q-compact .rd-track { --rd-bar: 5px; margin-top: 2px; }
+
+/* 单行：名称、条、重置、百分比同处一行。只在更宽松的画法都放不下时用。 */
+.rd .rd-q-rows.rd-q-dense { gap: 3px; }
+.rd .rd-q-rows.rd-q-dense10 { gap: 2px; }
+.rd .rd-q-oneline { display: grid; grid-template-columns: minmax(0, max-content) minmax(40px, 1fr) max-content max-content; align-items: center; gap: 9px; height: 15px; font-size: 11px; line-height: 15px; }
+.rd .rd-q-oneline .rd-percent { font-size: 11px; font-weight: 650; }
+.rd .rd-q-oneline .rd-track { --rd-bar: 5px; margin: 0; }
+.rd .rd-q-dense10 .rd-q-oneline { height: 13px; font-size: 10px; line-height: 13px; }
+.rd .rd-q-dense10 .rd-q-reset, .rd .rd-q-dense10 .rd-percent { font-size: 10px; }
+
+/* 按额度池成对：池名一行，两个窗口并排。 */
+.rd .rd-q-pools { display: flex; flex-direction: column; gap: 5px; }
+.rd .rd-q-pairs { gap: 3px; }
+.rd .rd-q-pool-title { height: 14px; overflow: hidden; color: var(--text); font-size: 11px; font-weight: 650; line-height: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.rd .rd-q-pairs .rd-q-cells { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
+.rd .rd-q-pairs .rd-q-line { height: 14px; gap: 4px; line-height: 14px; font-size: 11px; }
+.rd .rd-q-pairs .rd-q-name { flex: 0 0 auto; color: var(--muted); }
+.rd .rd-q-pairs .rd-q-reset { flex: 1 1 auto; min-width: 0; text-align: right; }
+.rd .rd-q-pairs .rd-percent { font-size: 13px; }
+.rd .rd-q-pairs .rd-track { --rd-bar: 5px; margin-top: 1px; }
+
+/* 大号读数：一个窗口时用。 */
+.rd .rd-q-headline { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; column-gap: 10px; height: 52px; }
+.rd .rd-q-hl-text { display: flex; flex-direction: column; min-width: 0; padding-bottom: 3px; }
+.rd .rd-q-hl-text .rd-q-name { font-size: 12px; font-weight: 600; line-height: 16px; }
+.rd .rd-q-hl-text .rd-q-reset { font-size: 11px; line-height: 15px; }
+.rd .rd-q-hl-pct { font-size: 36px; font-weight: 650; letter-spacing: -0.02em; line-height: 40px; }
+.rd .rd-q-headline .rd-track { grid-column: 1 / -1; --rd-bar: 8px; margin-top: 4px; }
+
+/* 小号：最紧的一个窗口。 */
+.rd .rd-q-small { display: flex; flex: 1; flex-direction: column; justify-content: center; min-height: 0; }
+.rd .rd-q-small .rd-q-line { align-items: baseline; justify-content: space-between; }
+.rd .rd-q-small .rd-q-line .rd-percent { flex: 0 0 auto; text-align: left; }
+.rd .rd-q-small .rd-q-name { font-size: 11px; font-weight: 600; line-height: 14px; }
+.rd .rd-q-small .rd-q-hl-pct { margin-top: 1px; font-size: 32px; line-height: 34px; }
+.rd .rd-q-small.has-note .rd-q-hl-pct { margin-top: 0; font-size: 26px; line-height: 26px; }
+.rd .rd-q-small .rd-track { --rd-bar: 7px; margin: 3px 0 4px; }
+.rd .rd-q-small.has-note .rd-track { margin: 1px 0; }
+.rd .rd-q-small .rd-q-reset { font-size: 11px; line-height: 14px; }
+.rd .rd-q-note { color: var(--rd-note); font-size: 11px; font-weight: 600; line-height: 12px; white-space: nowrap; }
+.rd .widget-small > footer { flex-wrap: wrap; }
+
+/* 中号：一个端的全部窗口，整组垂直居中。 */
+.rd .rd-q-medium { display: flex; flex: 1; flex-direction: column; justify-content: center; min-height: 0; }
+.rd .rd-q-medium[data-variant="headline"] .rd-q-headline, .rd .rd-q-blocks[data-solo] .rd-q-headline { height: 68px; }
+.rd .rd-q-medium[data-variant="headline"] .rd-q-hl-pct, .rd .rd-q-blocks[data-solo] .rd-q-hl-pct { font-size: 52px; line-height: 54px; }
+.rd .rd-q-medium[data-variant="headline"] .rd-q-hl-text, .rd .rd-q-blocks[data-solo] .rd-q-hl-text { padding-bottom: 8px; }
+/* 放不下：从顶部排起并截在卡片内，页脚标出冲突。这是待报告的设计冲突，不是产品状态。 */
+.rd .rd-q-medium[data-conflict], .rd .rd-q-blocks[data-conflict] { justify-content: flex-start; overflow: hidden; }
+
+/* 没有数据：原因写在该端的位置上。 */
+.rd .rd-q-none { display: flex; flex-direction: column; gap: 2px; margin: 0; color: var(--text); font-size: 12px; line-height: 16px; overflow-wrap: anywhere; }
+.rd .rd-q-none b { font-weight: 620; }
+.rd .rd-q-none small { color: var(--muted); font-size: 11px; line-height: 14px; }
+.rd .widget-body > .rd-q-none { flex: 1; justify-content: center; }
+
+/* 端块：大号上下排，超大号三列。 */
+.rd .rd-q-blocks { display: flex; flex: 1; flex-direction: column; justify-content: center; gap: 8px; min-height: 0; }
+.rd .rd-q-blocks[data-solo] [data-variant="rows"] .rd-track { --rd-bar: 8px; margin-top: 2px; }
+.rd .rd-q-columns { display: grid; flex: 1; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; min-height: 0; }
+.rd .rd-q-block {
+  --client-color: var(--model-b);
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  min-height: 0;
+  padding: 5px 6px 5px 8px;
+  border-left: 3px solid var(--client-color);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--client-color) 8%, transparent);
+}
+.rd .rd-q-block[data-client="codex"] { --client-color: var(--accent); }
+.rd .rd-q-block[data-client="claude"] { --client-color: var(--model-b); }
+.rd .rd-q-block[data-client="antigravity"] { --client-color: var(--model-c); }
+.rd .rd-q-block[data-client="unrecognized"] { --client-color: var(--dim); }
+.rd .rd-q-columns .rd-q-block { flex: 1 1 auto; justify-content: flex-start; padding-top: 7px; padding-bottom: 7px; }
+.rd .rd-q-block > header { display: flex; align-items: baseline; gap: 6px; height: 16px; margin-bottom: 4px; min-width: 0; }
+.rd .rd-q-block > header strong { flex: 0 0 auto; font-size: 12px; font-weight: 650; line-height: 16px; white-space: nowrap; }
+.rd .rd-q-plan { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.rd .rd-q-age { flex: 0 0 auto; margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.rd .rd-q-block > header .rd-flag { flex: 0 0 auto; margin-left: 0; font-size: 11px; }
+.rd .rd-q-status { display: flex; flex-wrap: wrap; gap: 0 8px; min-height: 15px; margin-bottom: 2px; color: var(--muted); font-size: 11px; line-height: 15px; }
+.rd .rd-q-status em { color: var(--rd-note); font-style: normal; font-weight: 600; white-space: nowrap; }
+.rd .rd-q-login { display: flex; flex-shrink: 0; gap: 4px; height: 15px; margin-top: 4px; color: var(--muted); font-size: 11px; line-height: 15px; white-space: nowrap; }
+.rd .rd-q-login span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rd .rd-q-login em { flex: 0 0 auto; color: var(--rd-note); font-style: normal; font-weight: 600; }
+.rd .rd-q-login.is-stacked { flex-direction: column; gap: 0; height: 30px; }
+.rd .rd-q-login-small { height: 12px; margin-top: 0; line-height: 12px; }
+.rd .rd-q-login-small.is-stacked { height: 24px; }
+.rd .rd-q-login-medium { justify-content: space-between; height: 14px; margin-top: 1px; line-height: 14px; }
+.rd .rd-q-columns .rd-q-login { margin-top: auto; padding-top: 4px; height: 19px; }
+.rd .rd-q-columns .rd-q-login.is-stacked { height: 34px; }
+.rd .rd-q-login em { white-space: nowrap; }
+
+/* 窄列里成对分组的紧凑画法。 */
+.rd .rd-q-pools.rd-q-poolrows .rd-q-cells { display: flex; flex-direction: column; gap: 4px; }
+.rd .rd-q-poolrows .rd-q-line { height: 14px; gap: 6px; line-height: 14px; font-size: 11px; }
+.rd .rd-q-poolrows .rd-q-name { flex: 1 1 auto; color: var(--muted); }
+.rd .rd-q-poolrows .rd-percent { font-size: 13px; }
+.rd .rd-q-poolrows .rd-track { --rd-bar: 5px; margin-top: 2px; }
+
+/* 超大号的窄列：名称与百分比一行，条，重置时间一行。 */
+.rd .rd-q-rows.rd-q-stack, .rd .rd-q-pools.rd-q-stack { display: flex; flex: 0 0 auto; flex-direction: column; gap: 7px; }
+.rd .rd-q-stack .rd-q-line { height: 19px; line-height: 19px; font-size: 12px; }
+.rd .rd-q-stack .rd-percent { font-size: 15px; }
+.rd .rd-q-stack .rd-track { --rd-bar: 7px; margin-top: 2px; }
+.rd .rd-q-stack .rd-q-row > .rd-q-reset { margin-top: 1px; font-size: 11px; line-height: 14px; }
+.rd .rd-q-pools.rd-q-stack { gap: 5px; }
+.rd .rd-q-pools.rd-q-stack .rd-q-cells { display: flex; flex-direction: column; gap: 4px; }
+.rd .rd-q-pools.rd-q-stack .rd-q-name { color: var(--muted); }
+.rd .rd-q-pools.rd-q-stack .rd-q-line { height: 17px; line-height: 17px; }
+.rd .rd-q-pools.rd-q-stack .rd-track { --rd-bar: 6px; margin-top: 1px; }
+.rd .rd-q-pools.rd-q-stack .rd-q-row > .rd-q-reset { margin-top: 0; line-height: 13px; }
+.rd .rd-q-columns .rd-q-headline { height: auto; grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
+.rd .rd-q-columns .rd-q-hl-pct { grid-row: 1; font-size: 40px; line-height: 44px; }
+.rd .rd-q-columns .rd-q-hl-text { grid-row: 3; padding: 4px 0 0; }
+
+/* ------------------------------------------------------------------ 候选：客户端用量对比 */
+
+.rd .rd-c { display: grid; flex: 1; grid-template-rows: 16px repeat(3, minmax(0, 1fr)); gap: 6px; min-height: 0; }
+.rd .rd-c-head, .rd .rd-c-row { display: grid; grid-template-columns: 76px minmax(0, 1.25fr) minmax(0, 0.95fr) minmax(0, 1.15fr) minmax(0, 1.1fr); gap: 0 12px; min-width: 0; }
+.rd .rd-c-head { align-items: baseline; color: var(--muted); font-size: 11px; font-weight: 600; line-height: 16px; white-space: nowrap; }
+.rd .rd-c-head em { margin-left: 6px; font-style: normal; font-weight: 500; }
+.rd .rd-c-row { align-items: center; padding: 6px 0 6px 8px; border-left: 3px solid var(--client-color, var(--dim)); border-radius: 6px; background: color-mix(in srgb, var(--client-color, var(--dim)) 8%, transparent); }
+.rd .rd-c-row[data-client="codex"] { --client-color: var(--accent); }
+.rd .rd-c-row[data-client="claude"] { --client-color: var(--model-b); }
+.rd .rd-c-row[data-client="antigravity"] { --client-color: var(--model-c); }
+.rd .rd-c-head { padding-left: 11px; }
+.rd .rd-c-client { font-size: 13px; font-weight: 650; white-space: nowrap; }
+.rd .rd-c-row > div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.rd .rd-c-row b { font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 20px; white-space: nowrap; }
+.rd .rd-c-row small { color: var(--muted); font-size: 11px; line-height: 14px; white-space: nowrap; }
+.rd .rd-c-row .rd-warn { color: var(--rd-note); font-weight: 600; }
+.rd .rd-c-row .rd-track { --rd-bar: 8px; }
+.rd .rd-c-coverage .rd-track { --rd-bar: 6px; }
+.rd .rd-c-unavailable { grid-column: 2 / -1; }
+.rd .rd-c-unavailable b { font-size: 13px; line-height: 17px; }
+.rd .rd-c-bars { display: flex; align-items: flex-end; gap: 1px; height: 30px; border-bottom: 1px solid var(--rd-track-edge); }
+.rd .rd-c-bars i { flex: 1; min-width: 1px; border-radius: 1px 1px 0 0; background: color-mix(in srgb, var(--info) 55%, var(--surface)); }
+.rd .rd-c-bars i[data-peak] { background: var(--text); }
+.rd .rd-c-bars.is-flat { height: 30px; }
+
+/* ------------------------------------------------------------------ 候选：用量类卡片 */
+/* 先重排：收紧行间与上下留白、把次要限定语挪到标签行、星期隔行标注；只有图表刻度仍用 10。 */
+
+.rd .w-eyebrow { font-size: 11px; line-height: 14px; letter-spacing: 0; color: var(--muted); }
+.rd .w-support { margin-top: 2px; color: var(--muted); font-size: 11px; line-height: 14px; }
+.rd .w-headline { font-size: 30px; }
+.rd .widget-large .w-headline { font-size: 32px; }
+.rd .w-model { font-size: 13px; line-height: 16px; margin-top: 1px; flex: 0 0 auto; }
+.rd .widget-small .w-headline { font-size: 28px; line-height: 30px; }
+.rd .widget-small .rd-track { --rd-bar: 7px; margin-top: 3px; }
+.rd .w-hero { flex-wrap: wrap; gap: 3px 8px; }
+.rd .w-flag { font-size: 11px; line-height: 14px; padding: 2px 6px; }
+
+/* 金额 */
+.rd .w-periods { margin-top: 0; }
+.rd .w-periods > div { gap: 0; }
+.rd .w-periods span { color: var(--muted); font-size: 11px; line-height: 14px; }
+.rd .w-periods strong { font-size: 15px; line-height: 18px; }
+.rd .w-periods small { color: var(--muted); font-size: 11px; line-height: 14px; }
+.rd .w-periods.tight { margin-top: 8px; }
+.rd .mini-bars { margin-top: 5px; border-bottom: 1px solid var(--rd-track-edge); }
+.rd .widget-small .mini-bars { margin-top: 6px; }
+.rd .mini-bars i { opacity: 1; }
+.rd .mini-bars i[data-zero] { min-height: 0; }
+.rd .w-axis { margin-top: 2px; color: var(--muted); font-size: 11px; line-height: 13px; }
+.rd .widget-large .area { height: 96px !important; }
+.rd .w-stats { gap: 4px; }
+.rd .w-stats > div { padding: 5px 4px 5px 6px; }
+.rd .w-stats span { color: var(--muted); font-size: 11px; line-height: 14px; white-space: nowrap; }
+.rd .w-stats strong { font-size: 13px; line-height: 16px; }
+.rd .w-stats strong .rd-percent, .rd .w-stats strong .rd-percent > span { color: inherit; font-size: inherit; line-height: inherit; }
+.rd .rd-usage-condition { margin-top: 6px; }
+
+/* 构成、归因：标签与数值一行，条在下。 */
+.rd .w-list { gap: 3px; margin-top: 0; }
+.rd .w-list.gap { gap: 3px; margin-top: 0; }
+.rd .widget-large .w-list { margin-top: 3px; }
+.rd .w-row > div:first-child { grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px; font-size: 11px; line-height: 14px; }
+.rd .w-row span { gap: 4px; }
+/* 行下的条已经带着同一颜色，行首的色点是重复的：去掉，把宽度还给名称。 */
+.rd .w-row .dot { display: none; }
+.rd .w-row b { color: var(--muted); }
+.rd .w-row .rd-percent { min-width: 0; font-size: 12px; font-weight: 650; text-align: right; }
+.rd .w-row .rd-percent > span { display: inline; }
+.rd .w-row .rd-track { --rd-bar: 4px; margin-top: 1px; }
+.rd .widget-large .w-row .rd-track { --rd-bar: 5px; margin-top: 2px; }
+.rd .w-coverage { padding-top: 3px; }
+.rd .w-coverage .rd-track { --rd-bar: 6px; }
+.rd .w-coverage > div:first-child { font-size: 11px; line-height: 14px; }
+.rd .w-coverage strong { font-size: 12px; }
+.rd .w-divider { margin-top: 7px; padding-top: 6px; }
+.rd .w-divider small { color: var(--muted); font-size: 11px; line-height: 14px; }
+.rd .w-stack { height: 8px; margin-top: 5px; box-shadow: 0 0 0 1px var(--rd-track-edge); }
+.rd .w-mix { margin-top: 3px; }
+.rd .w-mix > div { grid-template-columns: minmax(0, 1fr) auto minmax(38px, max-content); min-height: 16px; font-size: 11px; line-height: 16px; }
+.rd .rd-mix-tiny { flex: 0 0 auto; padding: 0 3px; border: 1px solid currentColor; border-radius: 4px; color: var(--text); font-size: 11px; font-style: normal; line-height: 12px; white-space: nowrap; }
+.rd .w-mix .rd-percent > span { display: inline; }
+.rd .w-mix small { color: var(--muted); font-size: 11px; }
+/* 客户端小计：标题一行，下面三列，每列端名在上、金额在下。 */
+.rd .w-inline { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 8px; padding: 4px 8px; color: var(--muted); font-size: 11px; line-height: 15px; }
+.rd .w-inline > span { grid-column: 1 / -1; white-space: nowrap; }
+.rd .w-inline strong:nth-of-type(1) { margin-left: 0; }
+.rd .w-inline strong { display: flex; flex-direction: column; min-width: 0; white-space: nowrap; }
+.rd .w-inline strong span { color: var(--muted); font-weight: 400; }
+.rd .w-inline strong b { color: var(--text); font-size: 12px; font-weight: 600; }
+.rd .w-note { padding: 7px 9px; }
+.rd .w-note span, .rd .w-note small { font-size: 11px; line-height: 14px; }
+.rd .w-note strong { font-size: 12px; line-height: 15px; }
+
+/* 节奏：格子按可用高度放大；中号星期隔行标注，大号七行都标。 */
+.rd .w-hour-axis, .rd .w-legend { color: var(--muted); font-size: 11px; line-height: 12px; }
+.rd .w-axis-row { margin-top: 0; }
+.rd .w-heat > div { grid-template-columns: 13px 1fr; }
+.rd .w-heat > div > span, .rd .w-heat.compact > div > span { height: 8px; overflow: visible; color: var(--muted); font-size: 11px; line-height: 8px; }
+.rd .w-heat.compact { gap: 2px; margin-top: 2px; }
+.rd .w-heat.compact i { height: 8px; }
+.rd .w-heat.compact > div:nth-child(even) > span { visibility: hidden; }
+.rd .w-heat:not(.compact) { gap: 2px; }
+.rd .w-heat:not(.compact) i { height: 10px; }
+.rd .w-heat:not(.compact) > div > span { height: 10px; line-height: 10px; }
+.rd .w-calendar i { height: 8px; }
+.rd .w-calendar i[data-rd-peak-day] { outline: 1px solid var(--text); outline-offset: -1px; }
+.rd .rd-calendar-peaks { display: flex; flex-wrap: wrap; gap: 0 6px; margin-top: 3px; color: var(--muted); font-size: 11px; line-height: 14px; }
+.rd .rd-calendar-peaks time { color: var(--text); font-weight: 650; }

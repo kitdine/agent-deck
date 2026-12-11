@@ -105,6 +105,9 @@ export function StageControls({ prefs, showState = true, showWidth = true, showQ
   const surface = new URLSearchParams(window.location.search).get("surface");
   const link = (target, text) => {
     const next = new URLSearchParams(window.location.search);
+    if (target !== "widget-readability") {
+      for (const key of [...next.keys()]) if (/^rd[A-Z]/.test(key)) next.delete(key);
+    }
     if (target) next.set("surface", target);
     else next.delete("surface");
     return (
@@ -119,6 +122,7 @@ export function StageControls({ prefs, showState = true, showWidth = true, showQ
       <nav className="stage-nav">
         {link(null, "Popover")}
         {link("widgets", lang === "zh" ? "小组件" : "Widgets")}
+        {link("widget-readability", lang === "zh" ? "小组件对照" : "Widget compare")}
         {link("cases", lang === "zh" ? "条件" : "Cases")}
         {link("states", lang === "zh" ? "状态" : "States")}
         {link("cli", "CLI")}

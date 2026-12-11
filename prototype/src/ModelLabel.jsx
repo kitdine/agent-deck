@@ -9,12 +9,12 @@ export function modelKey(model) {
 // The all-clients view names each row's client so same-named models stay
 // distinguishable; a single-client view keeps the plain model name. The model
 // name truncates first and the client suffix is kept visible.
-export function ModelLabel({ model, scopeClient, lang }) {
+export function ModelLabel({ model, scopeClient, lang, fullName = false }) {
   const raw = model.client?.trim();
   const client = scopeClient === "all" && raw && raw !== "all" ? catalogs[lang].clients[raw] ?? raw : null;
   return (
     <>
-      <span className="model-name">{model.model}</span>
+      <span className="model-name" title={fullName ? model.model : undefined}>{model.model}</span>
       {client && <span className="model-client">· {client}</span>}
     </>
   );
