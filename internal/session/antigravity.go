@@ -27,7 +27,7 @@ func antigravityContext(encoded string) (antigravityParserContext, bool) {
 	return state, valid
 }
 
-func prepareAntigravity(ctx context.Context, executor sessionExecutor, src source) (sourceUpdate, bool, error) {
+func prepareAntigravity(ctx context.Context, executor sessionExecutor, src source, coordinator *ingest.Coordinator) (sourceUpdate, bool, error) {
 	previous, found, err := loadSource(ctx, executor, src.path)
 	if err != nil {
 		return sourceUpdate{}, false, err
@@ -63,7 +63,7 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 		laterAntigravityTime(current.SummaryAt, prior.SummaryAt) == current.SummaryAt {
 		checkpoint.Cursor, checkpoint.Prefix, priorMax = previous.cursor, previous.prefixHash, *prior.MaxStep
 	}
-	result, capture, maxStep, modelInSuffix, err := readAntigravitySession(ctx, observation, checkpoint, priorMax)
+	result, capture, maxStep, modelInSuffix, err := readAntigravitySession(ctx, observation, checkpoint, priorMax, coordinator)
 	if err != nil {
 		return sourceUpdate{}, false, ingest.SourceFailure(observation, err)
 	}
@@ -104,7 +104,7 @@ WHERE source_path=? AND client=? AND session_id=?`, src.path, ingest.Antigravity
 	return update, true, nil
 }
 
-func readAntigravitySession(ctx context.Context, observation ingest.Source, checkpoint ingest.AntigravityCheckpoint, priorMax int64) (Result, ingest.AntigravityCapture, int64, bool, error) {
+func readAntigravitySession(ctx context.Context, observation ingest.Source, checkpoint ingest.AntigravityCheckpoint, priorMax int64, coordinator *ingest.Coordinator) (Result, ingest.AntigravityCapture, int64, bool, error) {
 	summary := observation.Native.Summary
 	result := Result{Metadata: Metadata{
 		Client: ingest.Antigravity, SessionID: summary.ID, SourcePath: observation.Path, Project: summary.Project,
@@ -114,7 +114,7 @@ func readAntigravitySession(ctx context.Context, observation ingest.Source, chec
 	modelStep, modelOffset := noAntigravityStep, int64(-1)
 	maxStep := noAntigravityStep
 	overlaps := false
-	capture, err := ingest.ReadAntigravity(ctx, observation, checkpoint, func(r ingest.AntigravityRecord) {
+	capture, err := coordinator.ResumeAntigravity(ctx, observation, checkpoint, nil, func(r ingest.AntigravityRecord) {
 		if summary.BrainUpdate && r.Kind == "USER_INPUT" {
 			result.facts |= FactAntigravityUserInput
 		}
@@ -161,7 +161,7 @@ func readAntigravitySession(ctx context.Context, observation ingest.Source, chec
 			// Only a full read can distinguish an earlier unseen step from a
 			// replay and preserve the first occurrence. Offset zero forces it.
 			checkpoint.Cursor, checkpoint.Prefix = 0, ""
-			return readAntigravitySession(ctx, observation, checkpoint, noAntigravityStep)
+			return readAntigravitySession(ctx, observation, checkpoint, noAntigravityStep, coordinator)
 		}
 		maxStep = max(maxStep, priorMax)
 	}

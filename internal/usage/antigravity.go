@@ -26,7 +26,7 @@ func decodeAntigravityCursor(turn string) (key, class, intent string) {
 	return key, class, intent
 }
 
-func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource) error {
+func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource, coordinator *ingest.Coordinator) error {
 	entry := p.entry
 	src := entry.source()
 	checkpoint, err := loadUsageCheckpoint(ctx, s.Store.DB, entry.Path)
@@ -56,7 +56,7 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource) err
 	var machine string
 	messageClass, intent := activity.MessageClassNone, ""
 	restore := func() { messageClass, intent = priorClass, priorIntent }
-	capture, err := ingest.ResumeAntigravity(ctx, src, prior, restore, func(r ingest.AntigravityRecord) {
+	capture, err := coordinator.ResumeAntigravity(ctx, src, prior, restore, func(r ingest.AntigravityRecord) {
 		if r.Kind == "USER_INPUT" {
 			messageClass, intent = activity.ScanMessage(r.Text)
 		}

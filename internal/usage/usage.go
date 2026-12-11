@@ -1289,7 +1289,7 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 		return p, ingest.SourceFailure(entry.source(), entry.readError)
 	}
 	if entry.native != nil {
-		return p, s.prepareAntigravity(ctx, p)
+		return p, s.prepareAntigravity(ctx, p, coordinator)
 	}
 	r := p.r
 	path, client := entry.Path, entry.Client
