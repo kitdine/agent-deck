@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -351,6 +352,75 @@ func TestAntigravityACPFailureLeavesOtherConversationsUntouched(t *testing.T) {
 				t.Errorf("Alpha's own conversation lost its facts: events %s, was %s", got, alphaEvents)
 			}
 		})
+	}
+}
+
+func TestAntigravityACPScansWithUnavailableNativeRoot(t *testing.T) {
+	home, stateRoot := t.TempDir(), acpStateRoot(t)
+	roots := fixture.Roots(t, home)
+	const retained, retainedText = "native-retained", "FauxNativeRetained"
+	fixture.Row(t, fixture.Summary(t, roots[0], false), retained, "", "")
+	fixture.Log(t, roots[0], retained, platform.AntigravityPrimaryLog, acpText(retained, retainedText, 1, 5))
+	acpRound(t, home, stateRoot)
+	before := acpOpen(t, stateRoot)
+	if before.events(t, retained) != "1 5" || !before.found(t, retainedText) {
+		t.Fatal("the native source must be published before its root becomes unavailable")
+	}
+
+	// A no-follow open fails at the native root, even for a log whose
+	// existence under that root has never been established.
+	moved := filepath.Join(t.TempDir(), "native")
+	if err := os.Rename(roots[0], moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, roots[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	const listed, replica = "native-listed", "native-replica"
+	fixture.Row(t, fixture.Summary(t, roots[1], false), listed, "", "")
+	fixture.Log(t, roots[2], replica, platform.AntigravityPrimaryLog, acpText(replica, "FauxUnverifiedNativeReplica", 1, 10))
+
+	acp := fixture.ACPRoot(t, home, acpAlpha)
+	summary := fixture.Summary(t, acp, false)
+	cases := []struct {
+		id, text, log string
+		imported      bool
+	}{
+		{"acp-primary", "FauxACPOnlyPrimary", platform.AntigravityPrimaryLog, true},
+		{"acp-fallback", "FauxACPOnlyFallback", platform.AntigravityFullLog, true},
+		{listed, "FauxACPNativeListed", platform.AntigravityPrimaryLog, false},
+		{replica, "FauxACPNativeReplica", platform.AntigravityPrimaryLog, false},
+	}
+	for _, tc := range cases {
+		fixture.Row(t, summary, tc.id, platform.AntigravityACPRootName, "")
+		fixture.Log(t, acp, tc.id, tc.log, acpText(tc.id, tc.text, 1, 7))
+	}
+
+	result := acpRound(t, home, stateRoot)
+	issue := ingest.SourceIssue{Path: filepath.Base(roots[0]), Category: "transcript", Reason: "source_unreadable"}
+	if !slices.Contains(result.Usage.Issues, issue) || !slices.Contains(result.Session.Issues, issue) {
+		t.Errorf("native root failure must remain visible in both domains: usage=%v session=%v", result.Usage.Issues, result.Session.Issues)
+	}
+	stores := acpOpen(t, stateRoot)
+	const coverageState = `SELECT i.state FROM inventory_runs i JOIN domain_coverage_heads h USING(inventory_id)`
+	if usage, session := acpRow(t, stores.core.DB, coverageState), acpRow(t, stores.sessions.DB, coverageState); usage != "partial" || session != "partial" {
+		t.Errorf("native root failure must keep both inventories partial: usage=%q session=%q", usage, session)
+	}
+	for _, tc := range cases {
+		wantEvents, wantCoverage := "0 0", [2]string{"failed", "failed"}
+		if tc.imported {
+			wantEvents, wantCoverage = "1 7", [2]string{"complete", "complete"}
+		}
+		events := stores.events(t, tc.id)
+		indexed := stores.found(t, tc.text)
+		coverage := stores.coverage(t, acpLogical(t, home, tc.id))
+		if events != wantEvents || indexed != tc.imported || coverage != wantCoverage {
+			t.Errorf("%s: usage=%q indexed=%v coverage=%v, want %q, %v, %v", tc.id, events, indexed, coverage, wantEvents, tc.imported, wantCoverage)
+		}
+	}
+	if stores.events(t, retained) != "1 5" || !stores.found(t, retainedText) {
+		t.Error("the unavailable native source lost previously committed usage or session facts")
 	}
 }
 

@@ -1,14 +1,78 @@
 package session
 
 import (
+	"database/sql"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
 	"github.com/kitdine/agent-deck/internal/platform"
 )
 
 // A fictional instance directory name; it appears only in directory names.
 const acpSessionInstance = "fixtureinstancealpha"
+
+func TestAntigravityACPIndexKeepsSessionAfterRootRelocation(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	native := fixture.Roots(t, home)[0]
+	summary := fixture.Summary(t, native, false)
+	const id, message = "moved-session", "FauxMovedSession"
+	data := fixture.Planner(1, 5, `,"text":"FauxMovedSession"`)
+	fixture.Row(t, summary, id, "", "")
+	logical := fixture.Log(t, native, id, platform.AntigravityPrimaryLog, data)
+	index := openAntigravityTestIndex(t)
+	if _, err := Scan(ctx, index, home); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := summary.Exec("DELETE FROM conversation_summaries WHERE conversation_id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(logical); err != nil {
+		t.Fatal(err)
+	}
+
+	// The ACP root has no summary to independently invalidate the proof.
+	alpha := fixture.ACPRoot(t, home, acpSessionInstance)
+	moved := filepath.Join(filepath.Dir(filepath.Dir(alpha)), "fixtureinstancebravo")
+	paths, err := platform.NewAntigravityPaths(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := paths.EnumerateRoots()
+	proof := ingest.CaptureAntigravityDeletion(home)
+	if proof == nil || !proof.Gone(logical) {
+		t.Fatal("expected a valid absence proof before the ACP log returned")
+	}
+
+	gone, err := proof.Commit(ctx, index, logical, func(tx *sql.Tx) error {
+		if _, _, err := DeleteAntigravitySource(ctx, tx, logical); err != nil {
+			return err
+		}
+		fixture.Log(t, alpha, id, platform.AntigravityPrimaryLog, data)
+		return os.Rename(filepath.Dir(alpha), moved)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := paths.EnumerateRoots()
+	if after.Digest != before.Digest || after.Roots[len(after.Roots)-1].Path != filepath.Join(moved, platform.AntigravityACPRootName) {
+		t.Fatal("fixture must move the ACP path while keeping the same enumeration digest")
+	}
+	if gone {
+		t.Error("committed removal after the indexed session's log returned in the relocated ACP root")
+	}
+	state, found, err := loadSource(ctx, index, logical)
+	if err != nil || !found || state.cursor != int64(len(data)) {
+		t.Errorf("index cursor = %d, want %d (found=%v): %v", state.cursor, len(data), found, err)
+	}
+	documents, err := Search(ctx, index, message)
+	if err != nil || len(documents) != 1 {
+		t.Errorf("indexed session has %d matching documents, want 1: %v", len(documents), err)
+	}
+}
 
 func TestAntigravityACPSessionsIndexLikeNativeSessions(t *testing.T) {
 	ctx := t.Context()

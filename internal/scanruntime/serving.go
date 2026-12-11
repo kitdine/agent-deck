@@ -555,33 +555,15 @@ func localServingRequest(ctx context.Context, stateRoot, home string, scope Scop
 		return localRequest(ctx, stateRoot, home, scope, now, progress)
 	}
 	localRounds.Lock()
-	r := localRounds.byState[stateRoot]
-	id := newID()
-	pausing := false
-	if r != nil {
-		r.mu.RLock()
-		pausing = r.pausing
-		r.mu.RUnlock()
+	r, start, err := selectLocalRoundLocked(stateRoot, home, scope, now, publication != nil)
+	if err != nil {
+		localRounds.Unlock()
+		return Result{}, err
 	}
-	if r == nil || r.completed() || pausing {
-		r = newRound(home)
-		r.serving = publication != nil
-		r.cacheNow = now
-		workCtx, cancel := context.WithCancel(context.Background())
-		r.cancelWork = cancel
-		r.registerOwner(id, app)
-		localRounds.byState[stateRoot] = r
-		go func() { defer cancel(); r.execute(workCtx, stateRoot, false) }()
-	} else {
-		r.mu.Lock()
-		if publication != nil && !r.serving && r.observedInventory() {
-			r.mu.Unlock()
-			localRounds.Unlock()
-			return Result{}, errors.New("active local scan cannot accept a serving request after inventory admission")
-		}
-		r.serving = r.serving || publication != nil
-		r.mu.Unlock()
-		r.registerOwner(id, app)
+	id := newID()
+	r.registerOwner(id, app)
+	if start {
+		launchLocalRoundLocked(stateRoot, r)
 	}
 	localRounds.Unlock()
 	defer func() { localRounds.Lock(); defer localRounds.Unlock(); r.releaseAppOwner(id) }()

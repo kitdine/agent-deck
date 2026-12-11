@@ -256,15 +256,26 @@ func discoverAntigravity(home string) []Source {
 		var unverifiedReplica, nativeLog bool
 	selection:
 		for _, name := range []string{platform.AntigravityPrimaryLog, platform.AntigravityFullLog} {
+			// A selected primary takes precedence over fallback logs, but an
+			// openable fallback in a failed ACP root still counts as a replica.
+			failedOnly := native.log != ""
+			if failedOnly && len(failedACP) == 0 {
+				break
+			}
 			for _, root := range roots {
 				summary, admitted := byRoot[root.Path]
 				nativeProbe := !admitted && !root.ACP && nativeErr != nil && native.log == ""
 				failedProbe := !admitted && failedACP[root.Path]
-				if !admitted && !nativeProbe && !failedProbe {
+				if !failedProbe && (failedOnly || !admitted && !nativeProbe) {
 					continue
 				}
 				log := platform.AntigravityLogPath(root.Path, id, name)
 				observed, err := observeAntigravity(paths, log)
+				if nativeProbe && err != nil && !families[platform.AntigravityNativeFamily] {
+					// A failed probe cannot establish a native copy for a
+					// conversation listed only in ACP summaries.
+					continue
+				}
 				if failedProbe {
 					// A failed ACP summary may list this conversation. Only a
 					// readable copy matters; an unknown result changes nothing.
@@ -316,9 +327,6 @@ func discoverAntigravity(home string) []Source {
 				} else {
 					native.duplicates = append(native.duplicates, observed)
 				}
-			}
-			if native.log != "" {
-				break
 			}
 		}
 		// Each conversation rechecks and borrows only from its contributing families.
@@ -1316,10 +1324,10 @@ func (p *AntigravityDeletionProof) Gone(path string) bool {
 	if !platform.AntigravityConversationID(id) || path != platform.AntigravityLogPath(p.paths.Roots()[0], id, platform.AntigravityPrimaryLog) || p.listed[id] {
 		return false
 	}
-	// An instance that appeared, returned or failed since the capture changes
-	// the enumeration, and the captured roots no longer cover every copy.
+	// A rename can preserve the logical roots and directory identities in the
+	// digest. The captured paths must also still cover the enumerated roots.
 	enum := p.paths.EnumerateRoots()
-	if len(enum.Issues) > 0 || enum.Truncated || enum.Digest != p.digest {
+	if len(enum.Issues) > 0 || enum.Truncated || enum.Digest != p.digest || !slices.Equal(enum.Roots, p.roots) {
 		return false
 	}
 	return antigravityLogsAbsent(p.paths, p.roots, id) && validateAntigravityFiles(p.paths, p.summaries) == nil

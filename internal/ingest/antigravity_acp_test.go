@@ -163,27 +163,33 @@ func TestAntigravityACPSummaryChangeBetweenObservations(t *testing.T) {
 }
 
 func TestAntigravityACPReplicaInFailedRoot(t *testing.T) {
-	t.Run("readable replica", func(t *testing.T) {
-		home, alpha, _ := acpIsolationHome(t)
-		cli := fixture.Roots(t, home)[0]
-		db, err := sql.Open("sqlite", filepath.Join(cli, platform.AntigravitySummaryDB))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-		fixture.RowAt(t, db, "replicated", "", "", "")
-		fixture.MarkBrainUpdate(t, db, "replicated")
-		fixture.Log(t, cli, "replicated", platform.AntigravityPrimaryLog, fixture.Planner(1, 5, ""))
-		fixture.Log(t, alpha, "replicated", platform.AntigravityPrimaryLog, fixture.Planner(1, 5, ""))
-		acpChmod(t, filepath.Join(alpha, platform.AntigravitySummaryDB), 0)
-		sources := nativeSources(t, home)
-		if v := viewACP(t, sources, acpLogical(t, home, "replicated")); !v.Present || v.Unreadable || v.Brain {
-			t.Errorf("a readable replica under a failed root must be unverified: %+v", v)
-		}
-		if v := viewACP(t, sources, acpLogical(t, home, "native-maint")); !v.Brain {
-			t.Errorf("a conversation without a replica in the failed root lost BRAIN_UPDATE: %+v", v)
-		}
-	})
+	for _, name := range []string{platform.AntigravityPrimaryLog, platform.AntigravityFullLog} {
+		t.Run(name, func(t *testing.T) {
+			home, alpha, _ := acpIsolationHome(t)
+			cli := fixture.Roots(t, home)[0]
+			db, err := sql.Open("sqlite", filepath.Join(cli, platform.AntigravitySummaryDB))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			fixture.RowAt(t, db, "replicated", "", "", "")
+			fixture.MarkBrainUpdate(t, db, "replicated")
+			log := fixture.Log(t, cli, "replicated", platform.AntigravityPrimaryLog, fixture.Planner(1, 5, ""))
+			fixture.Log(t, alpha, "replicated", name, fixture.Planner(1, 5, ""))
+			acpChmod(t, filepath.Join(alpha, platform.AntigravitySummaryDB), 0)
+			sources := nativeSources(t, home)
+			src, found := acpFind(t, sources, acpLogical(t, home, "replicated"))
+			if !found || src.ReadError != nil || src.Native == nil || src.Native.log != log {
+				t.Fatalf("the healthy native primary must remain selected: found=%v err=%v", found, src.ReadError)
+			}
+			if src.Native.Summary.BrainUpdate {
+				t.Error("a readable replica under a failed root must clear BRAIN_UPDATE")
+			}
+			if v := viewACP(t, sources, acpLogical(t, home, "native-maint")); !v.Brain {
+				t.Errorf("a conversation without a replica in the failed root lost BRAIN_UPDATE: %+v", v)
+			}
+		})
+	}
 	t.Run("probe error", func(t *testing.T) {
 		home, alpha, _ := acpIsolationHome(t)
 		fixture.Log(t, alpha, "alpha-own", platform.AntigravityFullLog, fixture.Planner(1, 6, ""))
