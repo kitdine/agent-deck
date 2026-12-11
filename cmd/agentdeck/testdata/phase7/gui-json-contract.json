@@ -8022,6 +8022,193 @@
             },
             "provider_cost": "string",
             "session_id": "string",
+            "session_tree": {
+              "child_count": "number",
+              "coverage": "string",
+              "depth": "number",
+              "descendant_count": "number",
+              "descendants": {
+                "catalog_base_cost": "string",
+                "coverage": "string",
+                "event_count": "number",
+                "known_catalog_base_cost": "string",
+                "known_provider_cost": "string",
+                "pricing": {
+                  "api_equivalent": {
+                    "amount": "string",
+                    "currency": "string",
+                    "known_amount": "string",
+                    "status": "string"
+                  },
+                  "cost": {
+                    "amount": "string",
+                    "currency": "string",
+                    "known_amount": "string",
+                    "status": "string"
+                  },
+                  "provider_estimate": null,
+                  "reasons": [],
+                  "reference": null,
+                  "rule_set": "string",
+                  "version": "number"
+                },
+                "provider_cost": "string",
+                "tokens": {
+                  "cache_creation_tokens": "number",
+                  "cache_read_tokens": "number",
+                  "cache_write_1h_tokens": "number",
+                  "cache_write_5m_tokens": "number",
+                  "cache_write_tokens": "number",
+                  "cached_input_tokens": "number",
+                  "input_tokens": "number",
+                  "output_tokens": "number"
+                },
+                "unpriced_components": [],
+                "warnings": []
+              },
+              "parent_session_id": null,
+              "role": "string",
+              "root_session_id": "string",
+              "scope": "string",
+              "self": {
+                "catalog_base_cost": "string",
+                "coverage": "string",
+                "event_count": "number",
+                "known_catalog_base_cost": "string",
+                "known_provider_cost": "string",
+                "pricing": {
+                  "api_equivalent": {
+                    "amount": "string",
+                    "currency": "string",
+                    "known_amount": "string",
+                    "status": "string"
+                  },
+                  "cost": {
+                    "amount": "string",
+                    "currency": "string",
+                    "known_amount": "string",
+                    "status": "string"
+                  },
+                  "provider_estimate": null,
+                  "reasons": [],
+                  "reference": null,
+                  "rule_set": "string",
+                  "sources": [
+                    {
+                      "rule_id": "string",
+                      "source_url": "string"
+                    }
+                  ],
+                  "version": "number"
+                },
+                "provider_cost": "string",
+                "tokens": {
+                  "cache_creation_tokens": "number",
+                  "cache_read_tokens": "number",
+                  "cache_write_1h_tokens": "number",
+                  "cache_write_5m_tokens": "number",
+                  "cache_write_tokens": "number",
+                  "cached_input_tokens": "number",
+                  "input_tokens": "number",
+                  "output_tokens": "number"
+                },
+                "unpriced_components": [],
+                "warnings": []
+              },
+              "total": {
+                "catalog_base_cost": "string",
+                "coverage": "string",
+                "event_count": "number",
+                "known_catalog_base_cost": "string",
+                "known_provider_cost": "string",
+                "pricing": {
+                  "api_equivalent": {
+                    "amount": "string",
+                    "currency": "string",
+                    "known_amount": "string",
+                    "status": "string"
+                  },
+                  "cost": {
+                    "amount": "string",
+                    "currency": "string",
+                    "known_amount": "string",
+                    "status": "string"
+                  },
+                  "provider_estimate": null,
+                  "reasons": [],
+                  "reference": null,
+                  "rule_set": "string",
+                  "sources": [
+                    {
+                      "rule_id": "string",
+                      "source_url": "string"
+                    }
+                  ],
+                  "version": "number"
+                },
+                "provider_cost": "string",
+                "tokens": {
+                  "cache_creation_tokens": "number",
+                  "cache_read_tokens": "number",
+                  "cache_write_1h_tokens": "number",
+                  "cache_write_5m_tokens": "number",
+                  "cache_write_tokens": "number",
+                  "cached_input_tokens": "number",
+                  "input_tokens": "number",
+                  "output_tokens": "number"
+                },
+                "unpriced_components": [],
+                "warnings": []
+              },
+              "warnings": []
+            },
+            "tokens": {
+              "cache_creation_tokens": "number",
+              "cache_read_tokens": "number",
+              "cache_write_1h_tokens": "number",
+              "cache_write_5m_tokens": "number",
+              "cache_write_tokens": "number",
+              "cached_input_tokens": "number",
+              "input_tokens": "number",
+              "output_tokens": "number"
+            },
+            "unpriced_components": [],
+            "warnings": []
+          },
+          {
+            "catalog_base_cost": "string",
+            "client": "string",
+            "first_at": "string",
+            "known_catalog_base_cost": "string",
+            "known_provider_cost": "string",
+            "last_at": "string",
+            "pricing": {
+              "api_equivalent": {
+                "amount": "string",
+                "currency": "string",
+                "known_amount": "string",
+                "status": "string"
+              },
+              "cost": {
+                "amount": "string",
+                "currency": "string",
+                "known_amount": "string",
+                "status": "string"
+              },
+              "provider_estimate": null,
+              "reasons": [],
+              "reference": null,
+              "rule_set": "string",
+              "sources": [
+                {
+                  "rule_id": "string",
+                  "source_url": "string"
+                }
+              ],
+              "version": "number"
+            },
+            "provider_cost": "string",
+            "session_id": "string",
             "tokens": {
               "cache_creation_tokens": "number",
               "cache_read_tokens": "number",

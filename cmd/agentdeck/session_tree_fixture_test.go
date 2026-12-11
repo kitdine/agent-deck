@@ -50,7 +50,6 @@ const (
 // treeLab is an isolated home and state directory the real commands run on.
 type treeLab struct {
 	home, state string
-	lastScan    time.Time
 	// outputs keeps what every command run through the lab printed, the
 	// stderr diagnostics of scans included.
 	outputs []string
@@ -157,7 +156,7 @@ func (n treeNode) lines(t *testing.T) []string {
 // write stores the rollout where Codex keeps live sessions.
 func (l *treeLab) write(t *testing.T, node treeNode) {
 	t.Helper()
-	l.settle()
+	l.drain(t)
 	day := node.started[:10]
 	path := filepath.Join(l.home, ".codex", "sessions", strings.ReplaceAll(day, "-", "/"),
 		"rollout-"+strings.ReplaceAll(node.started[:19], ":", "-")+"-"+node.id+".jsonl")
@@ -216,7 +215,6 @@ func (l *treeLab) scan(t *testing.T) {
 	l.json(t, "usage", "scan")
 	l.json(t, "session", "scan")
 	l.drain(t)
-	l.lastScan = time.Now()
 }
 
 // drain waits for the detached scan worker of this state to finish.
@@ -228,19 +226,6 @@ func (l *treeLab) drain(t *testing.T) {
 	}
 	if err := release(); err != nil {
 		t.Fatal(err)
-	}
-}
-
-// settle waits until a file written now lies at least two seconds past the
-// last scan's second. One second was measured to be too little: the next scan
-// then sometimes did not see the new file (3 of 8 runs), two seconds never
-// missed it (8 of 8). Draining the detached worker does not replace the wait:
-// with the wait removed and the worker drained, the Guardian-execution case
-// failed 3 of 3 runs. That is a property of the source inventory, outside
-// this task's scope; the wait only orders the file after the scan's second.
-func (l *treeLab) settle() {
-	if wait := time.Until(l.lastScan.Truncate(time.Second).Add(2*time.Second + 50*time.Millisecond)); wait > 0 {
-		time.Sleep(wait)
 	}
 }
 

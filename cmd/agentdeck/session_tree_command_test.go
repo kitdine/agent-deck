@@ -416,7 +416,7 @@ func guardianPair() (requester, executor treeNode) {
 // Guardian response: its own turn answers the requester's turn.
 func writeGuardianExecution(t *testing.T, lab *treeLab, executor treeNode) {
 	t.Helper()
-	lab.settle()
+	lab.drain(t)
 	meta := map[string]any{"id": executor.id, "session_id": executor.root, "timestamp": executor.started, "cli_version": "0.220.0",
 		"cwd": "/project", "parent_thread_id": executor.parent, "thread_source": "guardian_review",
 		"source": map[string]any{"subagent": map[string]any{"other": "guardian"}}}

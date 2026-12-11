@@ -38,6 +38,21 @@ var bundledCatalog []byte
 const (
 	bundledCatalogSourceURL       = "bundled://agentdeck/model-prices.json"
 	legacyBundledCatalogSourceURL = "bundled://config/model-prices.json"
+	// ParserVersion 15 restores late turn context on older native executions
+	// and initializes the separate pending-context checkpoint.
+	// ParserVersion 14 rereads Codex sources whose stored execution tier
+	// could come from a later legacy record or turn context, or be missing
+	// because the matching turn context was in an earlier capture.
+	// ParserVersion 13 rereads Codex sources for three corrections to version
+	// 12. A fork's turn is local when it started no earlier than the fork and
+	// has its own context, and a declared history ordinal decides the prefix
+	// only once the source holds that record and it has no evidence of an
+	// earlier local prefix; version 12 withheld the requests of children whose
+	// meta was rewritten after their own work. A dual-write
+	// pair no longer needs equal cumulative endpoints, which version 12 counted
+	// in both forms when the two counters started apart. A compaction's old
+	// form is searched from the response to the next other request. A native
+	// response in the active turn keeps the pricing settings at its record.
 	// ParserVersion 12 repairs Codex opening coverage and persists pairing tails.
 	// ParserVersion 11 rebuilds Codex sources with canonical rollout attribution.
 	// ParserVersion 10 records Codex service tier and Guardian facts on new or changed sources.
@@ -59,7 +74,7 @@ const (
 	// read-shaped shell flag used by workflow rework metrics. Version 5 sources
 	// must be re-read after schema v21 replaces the reserved signal table, or an
 	// upgraded store would expose empty signals until every source changed.
-	ParserVersion                = 12
+	ParserVersion                = 15
 	usageParserVersion           = ParserVersion
 	codexRolloutOwnershipVersion = 11
 	// sessionStartLayout is RFC3339 with the fraction always written to nine
@@ -1157,8 +1172,10 @@ type preparedSource struct {
 	priorStarted                string
 	events                      []Event
 	codexResponses              map[string][]codexResponseCandidate
-	codexTailPair               *codexTailPair
-	tools                       []activity.Record
+	// codexReread marks a whole read that reread evidence started.
+	codexReread   bool
+	codexTailPair *codexTailPair
+	tools         []activity.Record
 	// facts are the committed requests a backfill read again.
 	facts            []Event
 	cursor           int64
@@ -1280,14 +1297,14 @@ func standaloneRollout(entry InventoryEntry, previous usageCheckpoint) bool {
 }
 
 func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, forceRebuild bool, coordinator *ingest.Coordinator) (*preparedSource, error) {
-	return s.prepareSourceWithOpeningProofs(ctx, entry, forceRebuild, coordinator, nil)
+	return s.prepareSourceWithReplay(ctx, entry, forceRebuild, coordinator, codexReplayEvidence{})
 }
 
-func (s *Service) prepareSourceWithOpeningProofs(ctx context.Context, entry InventoryEntry, forceRebuild bool,
-	coordinator *ingest.Coordinator, openingProofs map[string]int64) (p *preparedSource, err error) {
+func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEntry, forceRebuild bool,
+	coordinator *ingest.Coordinator, replay codexReplayEvidence) (p *preparedSource, err error) {
 	finishPrepare := perftrace.Span(perftrace.UsagePrepare)
 	defer finishPrepare()
-	p = &preparedSource{entry: entry, forceRebuild: forceRebuild, r: newSourceStats()}
+	p = &preparedSource{entry: entry, forceRebuild: forceRebuild, codexReread: replay.reread, r: newSourceStats()}
 	defer func() {
 		if err != nil {
 			p.close()
@@ -1370,7 +1387,7 @@ func (s *Service) prepareSourceWithOpeningProofs(ctx context.Context, entry Inve
 	backfill := parserOutdated && !reparse && !forceRebuild
 	factsEnd, facts := int64(0), []Event(nil)
 	factsState := parseState{codexCumulative: map[string]map[string]int64{}}
-	codex := codexSourceReducer{state: &state, path: path, fromCursor: cursor > 0, openingProofs: openingProofs}
+	codex := codexSourceReducer{state: &state, path: path, fromCursor: cursor > 0, replay: replay}
 	emit := func(value map[string]any, recordOffset int64) {
 		// Claude only: Codex encodes its session creation time in a UUIDv7 id and
 		// its branch of the judgement is unchanged, so nothing reads this for it.
@@ -1427,7 +1444,16 @@ func (s *Service) prepareSourceWithOpeningProofs(ctx context.Context, entry Inve
 	}
 	replayCodex := func() (*preparedSource, error) {
 		p.close()
-		return s.prepareSourceWithOpeningProofs(ctx, entry, true, nil, codex.openingProofs)
+		evidence := codex.replay
+		evidence.reread = true
+		return s.prepareSourceWithReplay(ctx, entry, true, nil, evidence)
+	}
+	reduceCodex := func() error {
+		if err := codex.checkPendingContextOverflow(ctx, s.Store.DB, checkpoint.cursor); err != nil {
+			return err
+		}
+		events, p.codexResponses = codex.reduce()
+		return nil
 	}
 	if standaloneRollout(entry, checkpoint) {
 		if coordinator != nil {
@@ -1466,7 +1492,7 @@ func (s *Service) prepareSourceWithOpeningProofs(ctx context.Context, entry Inve
 			capture, err = read(0, nil, true)
 		case !tryPrefix || fullReplay || sourceMutated:
 			state = parseState{codexCumulative: map[string]map[string]int64{}}
-			codex = codexSourceReducer{state: &state, path: path, openingProofs: openingProofs}
+			codex = codexSourceReducer{state: &state, path: path, replay: replay}
 			activityParser = activity.NewParser(client, path)
 			activityParser.SetMachineIdentity(s.activityMachineIdentity(ctx))
 			capture, err = read(0, nil, true)
@@ -1480,7 +1506,9 @@ func (s *Service) prepareSourceWithOpeningProofs(ctx context.Context, entry Inve
 		if err != nil {
 			return p, ingest.SourceFailure(entry.source(), err)
 		}
-		events, p.codexResponses = codex.reduce()
+		if err = reduceCodex(); err != nil {
+			return p, err
+		}
 		if codex.revisit {
 			if err = capture.Validate(); err != nil {
 				return p, err
@@ -1547,7 +1575,7 @@ func (s *Service) prepareSourceWithOpeningProofs(ctx context.Context, entry Inve
 	if reset {
 		cursor = 0
 		state = parseState{codexCumulative: map[string]map[string]int64{}}
-		codex = codexSourceReducer{state: &state, path: path, openingProofs: openingProofs}
+		codex = codexSourceReducer{state: &state, path: path, replay: replay}
 		activityParser = activity.NewParser(client, path)
 		activityParser.SetMachineIdentity(s.activityMachineIdentity(ctx))
 		if sourceMutated {
@@ -1623,7 +1651,9 @@ func (s *Service) prepareSourceWithOpeningProofs(ctx context.Context, entry Inve
 		return p, err
 	}
 	if client == "codex" {
-		events, p.codexResponses = codex.reduce()
+		if err = reduceCodex(); err != nil {
+			return p, err
+		}
 		if codex.revisit {
 			return replayCodex()
 		}

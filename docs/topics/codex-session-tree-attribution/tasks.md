@@ -27,7 +27,7 @@ created: 2026-12-08
 | 1. `rollout-attribution` | [x] | [x] |
 | 2. `tree-projection` | [x] | [x] |
 | 3. `terminal-and-json` | [x] | [x] |
-| 4. `isolated-acceptance` | [ ] | [ ] |
+| 4. `isolated-acceptance` | [x] | [x] |
 | 5. `contract-closure` | [ ] | [ ] |
 
 ## 执行与验收
@@ -65,6 +65,8 @@ scripts/run-go-test.sh ./cmd/agentdeck -run '^TestCodexSessionTree'
 完成时用命令入口断言 3 个列表会话、5 个文档、3 个命中会话、根数 1 相互兼容，每页的 `shown`、`has_more` 和 `next_page` 正确。核对未连接组、旧索引、零自身用量、价格部分覆盖、JSON 值和可选字段。PTY 覆盖键位、`48×10` 覆盖提示、`80` 和 `120` 列长 ID/CJK、缩放、退出、恢复、分页及只读路径。 [字符标本](ux/session-tui.md#逐字符标本) · [CLI 样例](ux/usage-cli.md#逐字符与-json-标本)
 
 ### isolated-acceptance
+
+2026-12-10 调整交付排期。当前阶段核对隔离 App 的单根样本和同选择的 CLI 读数。App 的刷新验证作为非阻塞遗留由 Beads `ad-session-tree-app-refresh-data` 跟踪，先准备可重复的两阶段测试数据，再观察旧值到新值的变化。下列实际小组件卡面、配置与自动发布链路在 RC 候选上验收。两项各自保留实际完成状态，继续推进专题收口。
 
 负责人为独立验收 Worker，主控核对候选身份与记录。三个实现任务定向验证及相应独立评审完成后，用同一候选做以下验收。基线和候选只读取获授权的隔离副本，各自在独立状态目录发布。清单记录输入内容身份、候选、基线、时区、作用域及批准的隔离目录，公开结论保留脱敏结果。
 

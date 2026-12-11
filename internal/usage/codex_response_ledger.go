@@ -326,10 +326,46 @@ AND EXISTS(SELECT 1 FROM json_each(p.facts_json,'$.codex_rollout.representations
 	return out, rows.Err()
 }
 
+// Once the cursor has dropped pending turn digests, use committed execution
+// representations to confirm a match before replaying the source. A response
+// can be stored under another source's ledger row.
+func (c *codexSourceReducer) checkPendingContextOverflow(ctx context.Context, q usageQueryer, prefix int64) error {
+	if !c.fromCursor || c.revisit || !c.state.codexRollout.PendingContextOverflow || len(c.contexts) == 0 {
+		return nil
+	}
+	turns, err := json.Marshal(slices.Sorted(maps.Keys(c.contexts)))
+	if err != nil {
+		return err
+	}
+	source, err := json.Marshal(c.path)
+	if err != nil {
+		return err
+	}
+	return q.QueryRowContext(ctx, `SELECT EXISTS(
+SELECT 1 FROM usage_request_facts p
+CROSS JOIN json_each(p.facts_json,'$.codex_rollout.representations') r
+WHERE p.event_key GLOB 'codex:response:*' AND instr(p.facts_json,?)>0
+AND json_extract(r.value,'$.Source')=? AND json_extract(r.value,'$.Offset')<?
+AND json_extract(r.value,'$.Kind')='execution'
+AND json_extract(r.value,'$.Turn') IN (SELECT value FROM json_each(?))
+AND (json_extract(r.value,'$.Index')=0
+  OR (json_extract(r.value,'$.Model')='' AND NOT json_extract(r.value,'$.Compaction')))
+)`, string(source), c.path, prefix, string(turns)).Scan(&c.revisit)
+}
+
 func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, affected map[string][2]string) error {
 	responses := p.codexResponses
-	if p.sourceMutated && p.checkpoint.parserVersion >= codexRolloutOwnershipVersion {
-		digests, err := codexDigestsForSource(ctx, tx, p.entry.Path, true)
+	if p.reset && p.checkpoint.parserVersion >= codexRolloutOwnershipVersion {
+		// A whole reread replaces everything this source published. A response
+		// the reread no longer yields has to be settled again without it, for
+		// an in-place reread (a boundary found on append, a parser upgrade, a
+		// rebuild) as much as for a rewritten source. The rows this source
+		// owns are found by its path. A representation it lost to another
+		// source's row takes a scan of every response, done only where one
+		// source changes what it yields: a rewrite, or a reread its own
+		// records called for. A rebuild or a parser upgrade rereads every
+		// source and would pay that scan once per source.
+		digests, err := codexDigestsForSource(ctx, tx, p.entry.Path, p.sourceMutated || p.codexReread)
 		if err != nil {
 			return err
 		}
@@ -360,11 +396,6 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 						prior.Pair, prior.Corroborated = "dual", tailPair.Corroborated
 						if prior.Model == "" {
 							prior.Model = tailPair.Model
-						}
-						if prior.Facts != nil && prior.Facts.ExecutedTier == "" && tailPair.Tier != "" {
-							facts := *prior.Facts
-							facts.ExecutedTier = tailPair.Tier
-							prior.Facts = &facts
 						}
 						tailApplied = true
 					}

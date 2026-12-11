@@ -61,18 +61,25 @@ type codexRolloutCounts struct {
 }
 
 type codexRolloutCursor struct {
-	Meta          ingest.CodexRolloutMeta `json:"meta"`
-	Ordinal       int64                   `json:"ordinal"`
-	Opening       bool                    `json:"opening,omitempty"`
-	OpeningTurn   string                  `json:"opening_turn,omitempty"`
-	OpeningFresh  bool                    `json:"opening_fresh,omitempty"`
-	OpeningGap    *codexOpeningGap        `json:"opening_gap,omitempty"`
-	NativeTail    *codexNativeTail        `json:"native_tail,omitempty"`
-	LegacyTail    *codexLegacyTail        `json:"legacy_tail,omitempty"`
-	CompactTail   *codexTokenVector       `json:"compact_tail,omitempty"`
-	RawProofs     []string                `json:"raw_proof_digests,omitempty"`
-	ProofOverflow bool                    `json:"raw_proof_overflow,omitempty"`
-	Counts        codexRolloutCounts      `json:"counts"`
+	Meta         ingest.CodexRolloutMeta `json:"meta"`
+	Ordinal      int64                   `json:"ordinal"`
+	Opening      bool                    `json:"opening,omitempty"`
+	OpeningTurn  string                  `json:"opening_turn,omitempty"`
+	OpeningFresh bool                    `json:"opening_fresh,omitempty"`
+	OpeningGap   *codexOpeningGap        `json:"opening_gap,omitempty"`
+	NativeTail   *codexNativeTail        `json:"native_tail,omitempty"`
+	LegacyTail   *codexLegacyTail        `json:"legacy_tail,omitempty"`
+	// A context can arrive after any number of later native responses.
+	PendingContext         []string `json:"pending_context_digests,omitempty"`
+	PendingContextOverflow bool     `json:"pending_context_overflow,omitempty"`
+	// OrdinalPending marks a fork whose opening closed on a startup of its
+	// own second while the declared ordinal still lies ahead and nothing
+	// before it has shown the ordinal to be a later stamp.
+	OrdinalPending bool               `json:"ordinal_pending,omitempty"`
+	CompactTail    *codexTokenVector  `json:"compact_tail,omitempty"`
+	RawProofs      []string           `json:"raw_proof_digests,omitempty"`
+	ProofOverflow  bool               `json:"raw_proof_overflow,omitempty"`
+	Counts         codexRolloutCounts `json:"counts"`
 }
 
 // This source evidence keeps unverified legacy candidates recoverable without
@@ -97,7 +104,20 @@ type codexNativeTail struct {
 	Usage        codexTokenVector
 	Cumulative   *codexTokenVector
 	AwaitingOld  bool
-	AwaitingTurn bool
+}
+
+const maxCodexPendingContexts = 8
+
+func (c *codexRolloutCursor) rememberPendingContext(turn string) {
+	digest := hash([]byte(turn))
+	if slices.Contains(c.PendingContext, digest) {
+		return
+	}
+	if len(c.PendingContext) == maxCodexPendingContexts {
+		c.PendingContextOverflow = true
+		return
+	}
+	c.PendingContext = append(c.PendingContext, digest)
 }
 
 type codexLegacyTail struct {
@@ -107,9 +127,9 @@ type codexLegacyTail struct {
 }
 
 type codexTailPair struct {
-	Digest, Model, Tier string
-	Offset              int64
-	Corroborated        bool
+	Digest, Model string
+	Offset        int64
+	Corroborated  bool
 }
 
 type codexInputRecord struct {
@@ -121,25 +141,43 @@ type codexInputRecord struct {
 // signals can be emitted. It holds the possible local startup in memory;
 // the checkpoint contains only its unresolved status.
 type codexSourceReducer struct {
-	state         *parseState
-	path          string
-	fromCursor    bool
-	revisit       bool
-	batchAt       string
-	startTurn     string
-	startFresh    bool
-	historical    bool
-	leftReplay    bool
-	sameBatch     bool
-	seenContext   bool
-	lastContext   int64
-	opening       []codexInputRecord
-	exact         []codexExactObservation
-	legacy        []codexLegacyObservation
-	compactions   []codexCompaction
-	contexts      map[string]codexTurnEvidence
-	tailPair      *codexTailPair
+	state       *parseState
+	path        string
+	fromCursor  bool
+	revisit     bool
+	replay      codexReplayEvidence
+	batchAt     string
+	startTurn   string
+	startFresh  bool
+	startLocal  bool
+	startProved bool
+	historical  bool
+	counted     bool
+	leftReplay  bool
+	sameBatch   bool
+	seenContext bool
+	lastContext int64
+	opening     []codexInputRecord
+	exact       []codexExactObservation
+	legacy      []codexLegacyObservation
+	compactions []codexCompaction
+	contexts    map[string]codexTurnEvidence
+	tailPair    *codexTailPair
+}
+
+// A reread of the whole source starts from what the abandoned pass learned.
+// Neither fact can be known before the records that establish it are read.
+type codexReplayEvidence struct {
+	// openingProofs maps a turn of the withheld opening to the owner response
+	// that later proved it local.
 	openingProofs map[string]int64
+	// ordinalBinding is set once the source holds the record its meta declares
+	// as the start of own history and nothing before that record proves
+	// earlier own work. The declaration then decides the prefix.
+	ordinalBinding bool
+	// reread marks a pass started by such evidence, as opposed to a rebuild
+	// or a parser upgrade.
+	reread bool
 }
 
 type codexTurnEvidence struct {
@@ -199,8 +237,14 @@ func (c *codexSourceReducer) accept(v map[string]any, offset int64, emit func(ma
 					meta.CreatedAt = codexTime(stringValue(v, "timestamp"))
 				}
 				cursor.Meta = meta
-				cursor.Opening = !meta.HistoryBase && meta.OwnOrdinal == nil &&
-					(meta.ForkedFrom != "" || meta.Parent != "")
+				// The ordinal declares where this thread's own history starts.
+				// Codex writes it when it creates a child with inherited
+				// context, and its rollout migration stamps the record count
+				// on an older child whose own work is already in the file.
+				// The source has to hold the declared record, and show no
+				// sign of the stamp, before the ordinal decides the prefix.
+				cursor.Opening = !meta.HistoryBase && (meta.ForkedFrom != "" || meta.Parent != "" ||
+					meta.OwnOrdinal != nil && *meta.OwnOrdinal > 1)
 				emit(v, offset)
 			}
 		}
@@ -209,9 +253,26 @@ func (c *codexSourceReducer) accept(v map[string]any, offset int64, emit func(ma
 	if cursor.Meta.Owner == "" {
 		return
 	}
-	if cursor.Meta.OwnOrdinal != nil && ordinal < *cursor.Meta.OwnOrdinal {
-		c.inherited(cursor, v)
-		return
+	own := cursor.Meta.OwnOrdinal
+	ownedTurn := codexOwnedResponseTurn(v, p, cursor.Meta.Owner)
+	startup := codexEventType(v, "task_started")
+	counted := codexEventType(v, "token_count")
+	if counted && cursor.Opening {
+		c.counted = true
+	}
+	if cursor.OrdinalPending && own != nil {
+		// A fork's same-second startup closed the opening by shape, ahead of
+		// the declared ordinal. The ordinal is a later stamp when anything
+		// before it cannot be inherited context: a token count, which Codex
+		// strips from the context a paginated fork inherits, a startup after
+		// the fork's own second, or a request of the thread itself.
+		switch {
+		case ordinal >= *own:
+			c.replay.ordinalBinding, c.revisit = true, true
+			return
+		case counted || ownedTurn != "" || startup && codexFreshStartup(p, cursor.Meta.CreatedAt):
+			cursor.OrdinalPending = false
+		}
 	}
 	// Native thread IDs on copied requests and settings survive the copy.
 	// They are useful even when a fork no longer has its original rollout.
@@ -224,19 +285,46 @@ func (c *codexSourceReducer) accept(v map[string]any, offset int64, emit func(ma
 		emit(v, offset)
 		return
 	}
-	ownedTurn := codexOwnedResponseTurn(v, p, cursor.Meta.Owner)
+	forked := cursor.Meta.ForkedFrom != ""
+	if own != nil && ordinal >= *own {
+		// The declared start of own history closes whatever is still withheld.
+		if c.fromCursor {
+			c.revisit = true
+			return
+		}
+		if forked && c.counted {
+			// A stamped ordinal still means the thread wrote everything from
+			// here on. It settles nothing before it: the records withheld so
+			// far end as they would at the next startup, and an unresolved
+			// gap stays reported.
+			c.discardOpening(cursor, c.historical || c.startLocal && !c.startProved)
+		} else {
+			c.discardOpening(cursor, true)
+			if gap := cursor.OpeningGap; gap != nil {
+				cursor.Counts.InheritedLegacy += int(gap.Records)
+				cursor.OpeningGap = nil
+			}
+		}
+		cursor.Opening = false
+		cursor.OpeningTurn, cursor.OpeningFresh = "", false
+		emit(v, offset)
+		return
+	}
+	if c.replay.ordinalBinding && own != nil {
+		c.inherited(cursor, v)
+		return
+	}
+	turn := ingest.CodexRecordID(p["turn_id"])
 	if c.fromCursor {
 		// An ordinary spawn can keep accumulating uncertain records at the
 		// cursor. Only a newly evidenced boundary needs the withheld records
 		// again, along with their original turn and tool ordering.
-		startup := codexEventType(v, "task_started")
-		turn := ingest.CodexRecordID(p["turn_id"])
 		if ownedTurn != "" && ownedTurn != cursor.OpeningTurn {
 			c.noteOpeningProof(ownedTurn, offset)
 		}
-		if ownedTurn != "" || cursor.Meta.ForkedFrom != "" ||
-			startup && codexFreshStartup(p, cursor.Meta.CreatedAt) ||
-			v["type"] == "turn_context" && cursor.OpeningFresh && turn == cursor.OpeningTurn {
+		if ownedTurn != "" || forked ||
+			startup && codexLocalStartup(p, cursor.Meta.CreatedAt) ||
+			typ == "turn_context" && cursor.OpeningFresh && turn == cursor.OpeningTurn {
 			c.revisit = true
 		} else {
 			if startup {
@@ -257,15 +345,27 @@ func (c *codexSourceReducer) accept(v map[string]any, offset int64, emit func(ma
 		emit(v, offset)
 		return
 	}
-	if codexEventType(v, "task_started") {
-		// The old writer can copy several startup sequences in one batch.
-		c.leftReplay = cursor.Meta.ForkedFrom != "" && c.startTurn != "" && c.seenContext && c.sameBatch && at == c.batchAt
-		c.discardOpening(cursor, c.historical || c.leftReplay)
-		c.startTurn = ingest.CodexRecordID(p["turn_id"])
-		_, proved := c.openingProofs[c.startTurn]
-		c.startFresh = proved || codexFreshStartup(p, cursor.Meta.CreatedAt)
-		c.historical = cursor.Meta.ForkedFrom != "" && codexOlderStartup(p, cursor.Meta.CreatedAt)
+	if startup {
+		// The old fork writer wraps copied history in a startup of the fork's
+		// own second that never gets a context. Reaching the next startup
+		// without one settles the wrapped records as copies. A sequence that
+		// had its context and shares one instant with this startup was
+		// replayed in the same batch.
+		c.leftReplay = forked && c.startTurn != "" && c.seenContext && c.sameBatch && at == c.batchAt
+		c.discardOpening(cursor, c.historical || c.leftReplay || forked && c.startLocal && !c.startProved)
+		c.startTurn = turn
 		c.seenContext = false
+		_, c.startProved = c.replay.openingProofs[turn]
+		c.startLocal = codexLocalStartup(p, cursor.Meta.CreatedAt)
+		c.startFresh = codexFreshStartup(p, cursor.Meta.CreatedAt)
+		c.historical = forked && codexOlderStartup(p, cursor.Meta.CreatedAt)
+		if !forked && c.startLocal {
+			// Without a fork marker the rollout replays no lifecycle. A
+			// startup at or after the thread's creation is its own.
+			c.finishOpening(cursor, true, emit)
+			emit(v, offset)
+			return
+		}
 	}
 	if c.historical {
 		c.inherited(cursor, v)
@@ -275,15 +375,21 @@ func (c *codexSourceReducer) accept(v map[string]any, offset int64, emit func(ma
 		c.unresolvedOpening(v, offset, "")
 		return
 	}
-	if typ == "turn_context" && ingest.CodexRecordID(p["turn_id"]) == c.startTurn {
+	if typ == "turn_context" && turn == c.startTurn {
 		c.seenContext = true
 	}
-	// Legacy copies can replay lifecycle records. The matching startup and
-	// context must continue beyond the opening replay batch before it is
-	// accepted. A later startup in that batch supersedes the earlier one.
-	if c.seenContext && (c.startFresh || c.leftReplay && laterCodexTime(at, c.batchAt) &&
-		!laterCodexTime(cursor.Meta.CreatedAt, at)) {
+	// A fork can replay its parent's lifecycle records. A startup not older
+	// than the fork begins local work once its own context follows. Record
+	// timestamps take no part in that: the old writer restamps the whole file.
+	accepted := c.startProved || forked && c.startLocal
+	if forked && !c.startLocal {
+		// A startup without a start time cannot be dated. It is accepted after
+		// a replayed sequence once the records move past the batch instant.
+		accepted = accepted || c.leftReplay && laterCodexTime(at, c.batchAt) && !laterCodexTime(cursor.Meta.CreatedAt, at)
+	}
+	if c.seenContext && accepted {
 		c.finishOpening(cursor, true, emit)
+		cursor.OrdinalPending = forked && own != nil && !c.startProved && !c.startFresh && !c.counted
 		emit(v, offset)
 		return
 	}
@@ -315,6 +421,14 @@ func codexFreshStartup(p map[string]any, createdAt string) bool {
 	started := requestCount(p, "started_at")
 	created, err := time.Parse(time.RFC3339Nano, createdAt)
 	return err == nil && started != nil && *started > created.Unix()
+}
+
+// started_at has one-second resolution. A turn begun in the creation second
+// compares equal to it.
+func codexLocalStartup(p map[string]any, createdAt string) bool {
+	started := requestCount(p, "started_at")
+	created, err := time.Parse(time.RFC3339Nano, createdAt)
+	return err == nil && started != nil && *started >= created.Unix()
 }
 
 func codexOlderStartup(p map[string]any, createdAt string) bool {
@@ -416,7 +530,7 @@ func (c *codexSourceReducer) observe(v map[string]any, offset int64, e Event) {
 				c.contexts = make(map[string]codexTurnEvidence)
 			}
 			c.contexts[turn] = codexTurnEvidence{c.state.model, ingest.CodexRecordID(p["root_turn_id"]), c.state.turnIndex, c.state.codexPricing}
-			if tail := cursor.NativeTail; c.fromCursor && tail != nil && tail.AwaitingTurn && tail.Turn == turn {
+			if c.fromCursor && len(cursor.PendingContext) > 0 && slices.Contains(cursor.PendingContext, hash([]byte(turn))) {
 				c.revisit = true
 			}
 		}
@@ -515,9 +629,17 @@ func (c *codexSourceReducer) observeExact(v, p map[string]any, offset int64) {
 		if c.state.turn == r.Turn {
 			c.state.codexOutput = true
 			ctx = codexTurnEvidence{c.state.model, "", c.state.turnIndex, c.state.codexPricing}
-		} else if meta.Role == "guardian" {
-			r.Facts = codexPricingCursor{Guardian: true}.facts(r.Facts, at, c.state.codexProducerVersion)
+		} else if earlier, ok := c.contexts[r.Turn]; ok {
+			ctx = earlier
+		} else {
+			ctx.pricing.Guardian = meta.Role == "guardian"
+			// An inactive turn's context may be in the checkpointed prefix.
+			// A full read recovers whatever preceded this response.
+			if c.fromCursor && c.state.turnIndex > 0 {
+				c.revisit = true
+			}
 		}
+		r.Facts = ctx.pricing.facts(r.Facts, at, c.state.codexProducerVersion)
 	}
 	c.exact = append(c.exact, codexExactObservation{digest, r, cumulative, ctx})
 }
@@ -527,11 +649,11 @@ func (c *codexSourceReducer) noteOpeningProof(turn string, offset int64) {
 	if gap == nil || !slices.Contains(gap.Turns, hash([]byte(turn))) {
 		return
 	}
-	if _, known := c.openingProofs[turn]; !known {
-		if c.openingProofs == nil {
-			c.openingProofs = make(map[string]int64)
+	if _, known := c.replay.openingProofs[turn]; !known {
+		if c.replay.openingProofs == nil {
+			c.replay.openingProofs = make(map[string]int64)
 		}
-		c.openingProofs[turn] = offset
+		c.replay.openingProofs[turn] = offset
 		c.revisit = true
 	}
 }
@@ -542,7 +664,9 @@ func codexModel(raw any) string {
 	return ingest.CodexRecordID(raw)
 }
 
-func (c *codexSourceReducer) enrich(r *codexResponseCandidate, ctx codexTurnEvidence) {
+// A later turn context may supply location and model. Pricing was observed
+// in source order at the native response.
+func (ctx codexTurnEvidence) link(r *codexResponseCandidate) {
 	if r.Model == "" && !r.Compaction {
 		r.Model = ctx.model
 	}
@@ -552,13 +676,12 @@ func (c *codexSourceReducer) enrich(r *codexResponseCandidate, ctx codexTurnEvid
 	if ctx.rootTurn != "" && r.RootTurn != ctx.rootTurn {
 		r.Requester = ""
 	}
-	r.Facts = ctx.pricing.facts(r.Facts, r.At, c.state.codexProducerVersion)
 }
 
 func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandidate) {
 	cursor := &c.state.codexRollout
 	if cursor.Opening && !c.fromCursor {
-		cursor.OpeningTurn, cursor.OpeningFresh = c.startTurn, c.startFresh
+		cursor.OpeningTurn, cursor.OpeningFresh = c.startTurn, c.startProved
 		c.discardOpening(cursor, c.historical)
 	}
 	priorNative := cursor.NativeTail
@@ -566,7 +689,7 @@ func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandid
 	if readPriorNative {
 		pairable := codexResponseCandidate{
 			Turn: priorNative.Turn, Kind: codexExecution, Offset: priorNative.Offset,
-			Usage: &priorNative.Usage, Facts: &RequestFacts{},
+			Usage: &priorNative.Usage,
 		}
 		c.exact = slices.Insert(c.exact, 0, codexExactObservation{
 			digest: priorNative.Digest, candidate: pairable, cumulative: priorNative.Cumulative,
@@ -622,7 +745,7 @@ func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandid
 		r := &o.candidate
 		if readPriorNative && i == 0 {
 			if r.Pair == "dual" {
-				c.tailPair = &codexTailPair{o.digest, r.Model, r.Facts.ExecutedTier, r.Offset, r.Corroborated}
+				c.tailPair = &codexTailPair{o.digest, r.Model, r.Offset, r.Corroborated}
 				priorNative.AwaitingOld = false
 				responses[o.digest] = nil
 			}
@@ -649,7 +772,7 @@ func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandid
 		if observed, ok := c.contexts[r.Turn]; ok {
 			ctx = observed
 		}
-		c.enrich(r, ctx)
+		ctx.link(r)
 		if r.Offset == firstNewRequest && r.Pair == "" && !r.Compaction && o.cumulative != nil {
 			// The earlier fallback is already published. Replay only if this
 			// response proves that specific earlier candidate is another form
@@ -662,7 +785,10 @@ func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandid
 		}
 		cursor.NativeTail = &codexNativeTail{
 			Digest: o.digest, Turn: r.Turn, Offset: r.Offset, Usage: *r.Usage, Cumulative: o.cumulative,
-			AwaitingOld: r.Pair == "" && !r.Compaction, AwaitingTurn: r.Index == 0 || r.Model == "" && !r.Compaction,
+			AwaitingOld: r.Pair == "" && !r.Compaction,
+		}
+		if r.Index == 0 || r.Model == "" && !r.Compaction {
+			cursor.rememberPendingContext(r.Turn)
 		}
 		responses[o.digest] = append(responses[o.digest], *r)
 	}
@@ -699,7 +825,7 @@ func (c *codexSourceReducer) pairLateOpeningProofs(used []bool) {
 	for i := range c.exact {
 		o := &c.exact[i]
 		r := &o.candidate
-		offset, proved := c.openingProofs[r.Turn]
+		offset, proved := c.replay.openingProofs[r.Turn]
 		if !proved || offset != r.Offset || r.Kind != codexExecution || r.Compaction || r.Pair != "" || o.cumulative == nil {
 			continue
 		}
@@ -738,27 +864,32 @@ func (c *codexSourceReducer) pairTurnRequests(used []bool, start func(int64) int
 		_, compact := anchors[o.digest]
 		r.Compaction = compact
 		if !compact {
+			// The first old record with the same usage in the request's window
+			// is its other form. That choice depends on record order alone, so
+			// a capture that ends anywhere in the window pairs the same record
+			// a whole read does.
+			match := -1
 			for j := start(r.Offset + 1); j < len(c.legacy); j++ {
 				old := c.legacy[j]
 				if next != nil && old.event.SourceOffset > next.candidate.Offset || old.event.EventID != r.Turn {
 					break
 				}
-				if used[j] || !old.matches || old.usage != *r.Usage ||
-					o.cumulative != nil && old.total != nil && *o.cumulative != *old.total {
-					continue
+				if !used[j] && old.matches && old.usage == *r.Usage {
+					match = j
+					break
 				}
-				used[j] = true
+			}
+			if match >= 0 {
+				old := c.legacy[match]
+				used[match] = true
 				r.Pair = "dual"
-				// A matching cumulative endpoint is stronger than matching a
-				// last-usage notification. Preserve it as an independent vote.
-				r.Corroborated = o.cumulative != nil && old.total != nil
+				// The thread counter and the legacy counter can start from
+				// different baselines. An equal endpoint is an independent vote
+				// for the pair. An unequal one does not refute it.
+				r.Corroborated = o.cumulative != nil && old.total != nil && *o.cumulative == *old.total
 				if r.Model == "" {
 					r.Model = old.event.Model
 				}
-				if old.event.Facts != nil && r.Facts != nil && r.Facts.ExecutedTier == "" {
-					r.Facts.ExecutedTier = old.event.Facts.ExecutedTier
-				}
-				break
 			}
 		}
 		next = o
@@ -802,8 +933,11 @@ func (c *codexSourceReducer) pairCompaction(o *codexExactObservation, anchor, ex
 		end = start(c.compactions[anchor+1].offset)
 		closed = true
 	}
+	// The old form follows its response and can precede the checkpoint that
+	// names the response. Another request in between ends the search: an old
+	// record behind it belongs to that request or stands alone.
 	for _, following := range c.exact[exact+1:] {
-		if following.candidate.Kind == codexExecution && following.digest != o.digest && following.candidate.Offset > after {
+		if following.candidate.Kind == codexExecution && following.digest != o.digest {
 			end = min(end, start(following.candidate.Offset))
 			closed = true
 			break
@@ -813,7 +947,7 @@ func (c *codexSourceReducer) pairCompaction(o *codexExactObservation, anchor, ex
 		c.state.codexRollout.CompactTail = r.Usage
 	}
 	var matches []int
-	for j := start(after + 1); j < end; j++ {
+	for j := start(r.Offset + 1); j < end; j++ {
 		old := c.legacy[j]
 		if !used[j] && old.matches && old.usage == *r.Usage {
 			matches = append(matches, j)
