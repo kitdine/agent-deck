@@ -48,7 +48,13 @@ func (w *usageWriter) begin() error {
 		return err
 	}
 	if w.round != nil {
-		if err = w.round.checkHead(w.ctx, tx); err != nil {
+		// Check once under each new write lock, before a stale checkpoint
+		// can commit an external revision as part of this round. Later
+		// sources in this transaction see the writer's own changes.
+		if err = w.round.checkHead(w.ctx, tx); err == nil {
+			err = w.round.verifyRevision(w.ctx, tx)
+		}
+		if err != nil {
 			release()
 			return err
 		}
@@ -145,11 +151,6 @@ func (w *usageWriter) publish(p *preparedSource) error {
 	current, err := w.s.checkpointCurrent(w.ctx, w.tx, p)
 	if err != nil {
 		return err
-	}
-	if current && w.round != nil && len(w.pending) == 0 {
-		if err = w.round.verifyRevision(w.ctx, w.tx); err != nil {
-			return err
-		}
 	}
 	if !current {
 		if p.supplement != nil {

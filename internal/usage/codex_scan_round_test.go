@@ -1,13 +1,17 @@
 package usage
 
 import (
+	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/telemetry"
 )
 
 func guardianGroup(t *testing.T, s *Service, pending bool, votes int) {
@@ -193,6 +197,80 @@ func TestGuardianFinishLineOnLegacyPair(t *testing.T) {
 			t.Logf("cursor=%d size=%d after LF=%d next imported=%d resets=%d events=%d", before.cursor, before.size, after.cursor, changes["imported"], changes["source_resets"], events)
 		})
 	}
+}
+
+func TestGuardianRejectsTelemetryRevisionBeforeReprepare(t *testing.T) {
+	ctx, root := t.Context(), t.TempDir()
+	s, receiver := openIdentityService(t, root), openIdentityService(t, root)
+	lock, err := store.AcquireScanLock(ctx, filepath.Join(root, "state"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+
+	// An unfinished first session_meta leaves the thread unassessed.
+	path := treePath(s, "partial-head")
+	meta := rolloutMeta(childThread)
+	writeRolloutBytes(t, path, []byte(strings.TrimSuffix(meta, "\n")))
+	if _, err = s.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := proofCheckpoint(t, s, path)
+	if before.thread.Valid || before.cursor != 0 || before.size != int64(len(meta)-1) {
+		t.Fatalf("unexpected first checkpoint: thread=%v cursor=%d size=%d", before.thread, before.cursor, before.size)
+	}
+	usage := rolloutUsage(childThread, 1, 10, "x")
+	appendSource(t, path, "", strings.TrimSuffix(usage, "\n"))
+	inv, err := s.Inventory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.BeginGuardianRound(ctx, inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.prepareSourceForPlan(ctx, r.entries[path], false, nil, codexReplayEvidence{}, r.plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	if p.checkpoint.thread.Valid || p.cursor != int64(len(meta)+len(usage)) {
+		t.Fatalf("unexpected reduction: prior thread=%v cursor=%d", p.checkpoint.thread, p.cursor)
+	}
+
+	// Hand off between reduction and publication. Telemetry can assess
+	// the completed head on a separate connection while scan.lock is held.
+	start := r.revision
+	reconciler := telemetry.Reconciler{Store: receiver.Store, Now: receiver.now, PrepareSources: receiver.PrepareSourceIdentities}
+	if _, err = reconciler.Settle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assessed := proofCheckpoint(t, s, path)
+	revision, err := guardianRevision(ctx, s.Store.DB)
+	if err != nil || revision <= start || !assessed.thread.Valid || assessed.thread.String != childThread ||
+		assessed.cursor != before.cursor || assessed.size != before.size {
+		t.Fatalf("settle: revision=%d->%d thread=%v cursor=%d size=%d err=%v", start, revision, assessed.thread, assessed.cursor, assessed.size, err)
+	}
+	if err = r.checkHead(ctx, s.Store.DB); err != nil {
+		t.Fatal(err)
+	}
+	writer := usageWriter{s: s, ctx: ctx, round: r}
+	defer writer.abort()
+	committed, err := writer.write(p, false)
+	if writer.tx != nil || writer.release != nil || s.Store.DB.Stats().InUse != 0 {
+		t.Fatal("stale publication retained the write transaction or connection")
+	}
+	after := proofCheckpoint(t, s, path)
+	if !errors.Is(err, errUsageSourceChanged) || committed || len(r.accepted) != 0 || len(writer.pending) != 0 || r.revision != start || after != assessed {
+		t.Fatalf("stale publication: revision=%d->%d round=%d committed=%t receipts=%d cursor=%d/%d err=%v",
+			start, revision, r.revision, committed, len(r.accepted), after.cursor, after.size, err)
+	}
+	changes, err := s.scanGuardian(ctx)
+	fresh := proofCheckpoint(t, s, path)
+	if err != nil || changes["imported"] != 1 || fresh.cursor != int64(len(meta)+len(usage)) || fresh.size != fresh.cursor || fresh.thread != assessed.thread {
+		t.Fatalf("fresh scan: changes=%v cursor=%d/%d thread=%v err=%v", changes, fresh.cursor, fresh.size, fresh.thread, err)
+	}
+	t.Logf("revision=%d->%d rejected at %d/%d, fresh scan=%d/%d imported=%d", start, revision, after.cursor, after.size, fresh.cursor, fresh.size, changes["imported"])
 }
 
 func TestGuardianRoundCommitBoundaries(t *testing.T) {
