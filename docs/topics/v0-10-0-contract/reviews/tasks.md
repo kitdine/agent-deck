@@ -474,3 +474,30 @@ Completion gate: VERIFIED
 OpenCode 独立冷评基线 `b9e5290d` 的版本增量，送审文件 `44a2d294636f26c6d1d5da622238ac82db04b8c5`。无新增发现。复用第 21 轮未改动范围。用户选择的共享证明和 Core Schema 41、兼容快照复用、四条隔离升级路径、另行授权的规范安装核验与四项账本修复均已核对。同批和分批到达的争议副本采用相同接管条件，两项 CI 修复保留原计量及发布断言。
 
 勾选 Review 后的 `66662b60e8692f8d1e92e763f3f0435cc1d0296b` 仅差该格，逆转后与送审文件一致。两份文档的结构、专题及空白检查通过。CEv1 文档状态 `e9b2598a15c48009a71a7dc097e99156c9d22c648bace29a26bbe745f75d96d6` 三项准则通过。本轮只覆盖契约，未实施数据库迁移、版本装配或实机操作。
+
+## Round 23 — 2026-12-11
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+[PR #130](https://github.com/kitdine/agent-deck/pull/130) 上的 Dot 评审 `PRR_kwDOTe7lus8AAAABeCfrTw`，提交 `f4c4244d331cd3f5978ce7838bd2042fb96dc229`。本轮没有对 schema 41 或接管判据提出新问题。
+
+**V0100-CONTRACT-R23-F1 · P2 · open**。成员行、交集说明和联合验收第 8 项仍称 `ad-0zhl` 未落地。主控核实 `fc0eb426` 已随 PR #133 合入且记录已归档。须引用归档依据，区分当前基线验证与实际组合候选仍须执行的回归。
+
+## Round 24 — 2026-12-11
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+OpenCode 独立冷复评，基线 `f4c4244d331cd3f5978ce7838bd2042fb96dc229`，送审稿 `a3493e89383fca1528fac00ae7d79e96d9b86dc7`。**V0100-CONTRACT-R23-F1 · closed**。三处已按归档修复及真实交集修订。第 8 项仍须以届时完整组合候选重算交集并复跑。
+
+在含 #133、#134、#135 的中间基线上，用隔离 HOME 和合成夹具运行以下两组命令。
+
+```sh
+scripts/run-go-test.sh -p=1 ./internal/ingest ./internal/usage ./internal/session ./internal/scanruntime -run 'TestAntigravityReadBytes|TestServingClosingScanKeepsSharedReadsOutsideTrace'
+scripts/run-go-test.sh -p=1 ./internal/ingest -run '^TestAntigravity(Round11OversizedPrimaryReportsUnverifiedReplica|PrimaryFallbackRequiresConfirmedAbsence)$'
+```
+
+第一组通过 8 个顶层用例和 5 个子用例，ingest 无匹配。第二组补验 ingest 两项通过。无失败或跳过。文档结构、专题、链接和空白检查通过。勾选 Review 得到 `dc3ea370fce88c82b5f6ab2cea5ee61a34c193a7`，逆转后与送审稿一致。CEv1 状态 `a31fea84d84fff03abd946db4b06f491757fdb10b93c86e2eaac45e9439373a3` 三项通过。

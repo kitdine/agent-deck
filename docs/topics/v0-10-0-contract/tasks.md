@@ -41,7 +41,7 @@ updated: 2026-12-11
 | `ad-bug-statusline-capture-identity-refresh-race-flake` | Lane A，test-only 修复（分支 `t3/statusline-capture-race-flake-fix`，已有提交 `988a1743`、`0e99729e`；评审与状态见该分支修复记录） | 仅修改 `internal/quota/claude_local_commit_test.go` 与其修复记录，不修改生产代码及 `200ms` 生产期限。在虚拟时钟气泡内隔离竞态等待并按气泡边界回收全局读池，保留首次争用 `WriteUnresolved`、刷新提交后旧身份 `WriteDropped` 与空 `capture.Windows` 断言，通过竞态重复及变异核对。 |
 | `ad-iw8e` | Lane A，按 2026-12-09 用户决定纳入 `internal/scanruntime` 的两个缺陷（分支 `t3/fix-scan-runtime-stale-round`，从 `main` 的 `fe82b2f9` 建立，独立复评 PASS，已提交 `f2219bab1e95f03dabb8c258e7562ffa42e31535` 并推送到该分支，未开 PR；修复记录 `docs/fixes/scan-runtime-stale-round.md` 已随该提交落地） | 两个缺陷各自的复现、修复与验收标准以该修复记录为准，本契约不复述缺陷内容。修复完成后按其记录核对范围，不改变其他成员的验收；交付前须先在届时 `main` 上重核与其他成员的文件交集（见下文第 6 点）。改动文件清单以该修复记录为准。 |
 | `ad-eu0w` | Lane A，按 2026-12-09 用户决定纳入（原话「纳入本版修」）：watch 陈旧清单扫描（修复记录 slug `watch-stale-inventory-scan`，分支 `t3/watch-stale-inventory-scan`，从 `main` 的 `fe82b2f9` 建立；独立复评 PASS，修复提交 `a0fbf6067b3f768626345ab99d9d1efc51fbfa89` 与记录更正提交 `68d4abbdb0d112f2a9ce68aa1078eda24bf41b2c`，均已推送，未开 PR） | 复现、修复与验收标准以该修复记录为准，本契约不复述缺陷内容。修复完成后按其记录核对范围，不改变其他成员的验收；交付前须先在届时 `main` 上计算与其他成员的文件交集并写入该修复记录。改动文件清单以修复记录为准。 |
-| `ad-0zhl` | Lane A，按 2026-12-09 用户决定纳入（原话「都纳入本版」）：Antigravity 读取未计入 `read_bytes`（修复记录 slug `antigravity-read-bytes-untraced`，在 ACP 成员分支 `t3/9380ae2b` 上实现，基线 `c0ffcb2c`；实现中，未评审） | 复现、修复与验收标准以该修复记录为准，本契约不复述缺陷内容。该线随 ACP 成员分支交付，不单独合入；四个 usage-scan 计数器的定义已随 ACP 任务 4 提交 `c0ffcb2c` 写入稳定 specs。评审通过前不视为已就绪。 |
+| `ad-0zhl` | Lane A，按 2026-12-09 用户决定纳入（原话「都纳入本版」）。Antigravity 读取计量修复 `fc0eb426` 已随 ACP [PR #133](https://github.com/kitdine/agent-deck/pull/133) 合入 `1d5eb399`。 | [归档修复记录](../../archive/fixes/antigravity-read-bytes-untraced.md) 第 3 轮评审通过，修复证据已核验。四个 usage-scan 计数器的定义随 ACP 任务 4 提交 `c0ffcb2c` 写入稳定 specs。组合验收仍须执行第 8 项。 |
 | `ad-bug-claude-usage-progress-segment-parse` | Lane A，兼容 Claude CLI 2.1.340 `/usage` 的共享窗口进度段。 | 对照新旧及混合格式，核对会话、全模型周窗及按模型周窗的百分比和重置时间。陌生格式仍按原有错误分类处理。 |
 | `ad-bug-widget-intent-options-stale-after-upgrade` | Lane B，`widget-intent-diagnostics`。主动 `doctor --full` 的只读安装包诊断与手工指引。 | 核对同一发布的宿主与扩展的两组主副槽。区分声明差异、证据不足与实际编辑器表现。规范安装与隔离升级分别验收。 |
 | `ad-antigravity-torn-line-residual-cases` | Lane B，`antigravity-torn-proof`。双向共享经核验的取代证明、主备交接回归与菜单栏本轮汇总。 | 保留两个索引独立解析和提交，禁止用短前缀或互相背书放宽保护。由本专题引入 Core Schema 41。 |
@@ -93,7 +93,7 @@ updated: 2026-12-11
      三条 Lane A 修复不适用上句的无重叠结论，按实际文件交集如下（只读核对：文件清单取自提交差异，合并结果取自 `git merge-tree --write-tree`；结论只覆盖这些提交，其后的新提交须重核）：
      - `ad-iw8e`（提交 `f2219bab`）改 `internal/scanruntime/scanruntime.go`、`serving.go`、`serving_test.go`、`stale_round_test.go` 与其修复记录。修复记录已落地，写明改动文件，并记录与会话树分支、ACP 分支没有同文件改动。会话树改的是同包另两个测试文件 `codex_rollout_attribution_test.go`、`source_path_test.go`，ACP 新增的是 `antigravity_acp_test.go`，均非同一文件。`f2219bab` 与 ACP `c0ffcb2c`、与会话树 `9245bb1c` 的合并均无冲突。
      - `ad-eu0w`（提交 `a0fbf606`）改 `cmd/agentdeck/main.go`、`cmd/agentdeck/antigravity_test.go` 与其修复记录。ACP 分支在 `git diff fe82b2f9...c0ffcb2c`（相对其与 `fe82b2f9` 的 merge-base `72bf95ea` 的自身改动）中未改这两个文件（它改 `internal/watch/watch.go` 的原生指纹函数及 `cmd/agentdeck/e2e_test.go`、`antigravity_acp_test.go`），故文件级无交集；会话树 `9245bb1c` 的改动含 `cmd/agentdeck/main.go`，计价 #3、#5、#6、#7、#9 同样改该文件，文件级有交集，计价各任务的交集待其在含会话树的 `main` 上开工时重核。`a0fbf606` 与 `c0ffcb2c`、与 `9245bb1c` 的合并均无冲突；`watch-stale-inventory-scan` 记录预告的快照构造冲突在这些提交上未出现，语义核对仍须做（见合入顺序）。
-     - `ad-0zhl` 在 ACP 分支内实现，其交集随 ACP 成员计算；修复记录尚未落地，文件集合待记录写明，此处不作结论。
+     - `ad-0zhl` 的改动文件以 `fc0eb426` 相对其父提交的差异为准。与 `1d5eb399` 至 `159f1bda` 的后续主线改动相交的生产文件为 `internal/session/session.go` 和 `internal/usage/usage.go`。装配时还须按实际组合候选重算交集，核对两域读取、重试与残片证明对计量的影响。
      - `a0fbf606` 与 `f2219bab` 互相合并无冲突；ACP `c0ffcb2c` 与会话树 `9245bb1c` 之间，两者各自相对其与 `fe82b2f9` 的 merge-base（ACP 为 `72bf95ea`，会话树为 `3f5530da`）的自身改动，即 `git diff fe82b2f9...<提交>`，没有同文件，合并无冲突。本节文件集合均按这一写法取得。
 - **合入顺序与实现基线**（区分「整个专题的合入」与「任务的实现基线」；计价任务按下述串行顺序在含会话树的 `main` 上实施，上表「性质」列只决定开工时的重核重点）：
   - 两个独立 Lane A 修复（`empty-state-lock-triage` 提交 `990278b0`、`a4011f28`，`statusline-capture-race-flake-fix` 提交 `988a1743`、`0e99729e`）与当时已核对的成员无重叠（见文件与夹具交集第 6 点），获交付授权后可优先合入 `main`。
@@ -121,7 +121,7 @@ updated: 2026-12-11
 5. 核对 `statusline-capture-race-flake-fix` 在组合候选上的范围与稳定性：除 `internal/quota/claude_local_commit_test.go`（及其修复记录）外无该成员引入的生产代码差异，`200ms` 生产期限保持不变，并在组合候选上重复运行对应竞态用例全部通过。
 6. 核对 `ad-iw8e` 在组合候选上的范围与稳定性：以其修复记录登记的验收标准与改动文件为准，在组合候选上重跑该记录指定的回归并全部通过，确认实际改动文件与记录一致、无记录之外的生产代码差异，且修复记录中的交集核对结果在组合候选上仍成立。本条不复述缺陷内容。
 7. 核对 `ad-eu0w` 在组合候选上的范围与稳定性：以其修复记录（`watch-stale-inventory-scan`）登记的验收标准与改动文件为准，在组合候选上重跑该记录指定的回归并全部通过，确认实际改动文件与记录一致、无记录之外的生产代码差异，且修复记录中的交集核对结果在组合候选上仍成立，并确认 ACP 根覆盖仍在原生指纹函数内、快照没有在共享函数之外另行拼接原生指纹。本条不复述缺陷内容。
-8. 核对 `ad-0zhl` 在组合候选上的范围与稳定性：以其修复记录（`antigravity-read-bytes-untraced`）登记的验收标准与改动文件为准，写法同第 6 点。该修复记录尚未落地，落地并通过评审前本条不可执行，装配不得跳过。本条不复述缺陷内容。
+8. 在实际组合候选上按 [`ad-0zhl` 归档记录](../../archive/fixes/antigravity-read-bytes-untraced.md) 复跑两域读取、协调器隔离、追加、冲突副本、证据与备用日志恢复、服务收尾和发布重试的定向回归。核对实际记录流的读量、前缀校验的排除规则及未开启跟踪时的行为。记录候选提交、与 `fc0eb426` 的交集、命令和结果。原修复通过及中间基线复跑均不替代本项，装配不得跳过。
 9. 用已记录的 Claude CLI 2.1.340 共享窗口样本、旧格式与混排对照，验证进度段不改变百分比或重置时刻。分别验证共享行缺失、未知形状、时区异常及单模型异常的处理。历史菜单栏提示的成因依实际探测输出核实，单独的解析器用例只证明相应输入行为。
 10. 由 Widget 任务 4 在 RC 隔离时段核对四条原位升级路径。保留 v0.7.5 直升、经 v0.9.0 不编辑及只改主端三条路径。第四条直接从 `72bf95ea` 的隔离构建新建测试卡后升级。v0.9.0-rc.4 和 v0.9.0 同源，build 32 仅标识现场报告。各路径使用专属测试身份、位置与递增构建号。分别记录双包声明、原卡与新增对照卡的中英文选项、退出写回、保存 Antigravity、重载与重启后的回读。异常时先保存证据，沿用既有隔离及收尾要求。
 11. 按 AD134-RC-20261212 的回归输入先核对准确性和归属，后核对读取成本。每组分别记录真实可达依据、复现结果及未证情形。
