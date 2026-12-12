@@ -118,6 +118,72 @@ func TestServingSnapshotRetainsRevisionStaleDataAndRejectsEpoch(t *testing.T) {
 	}
 }
 
+// The existing stale-revision test describes the pre-cutover reader.
+// A bootstrap has no recent-session rows. Indexing a Claude transcript
+// cannot change its Codex tree, but a changed core must invalidate it.
+func TestGuardianServingRevisionAndPricing(t *testing.T) {
+	ctx := t.Context()
+	request := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
+	service, core, sessions := newServingFixture(t)
+	seedServingUsage(t, service, core)
+	s := checkedDesktop{service}
+	if _, err := s.prepareServing(ctx, request, true, true); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(s.Home, ".claude", "projects", "fixture")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "session.jsonl"), []byte(`{"type":"user","timestamp":"2026-10-12T11:00:00Z","sessionId":"session","message":{"role":"user","content":"go"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Scan(ctx, sessions.DB, s.Home); err != nil {
+		t.Fatal(err)
+	}
+	// The same home also contains a Codex rollout. Establish its index
+	// first, then change just the unrelated session.
+	if _, err := s.readServing(ctx); !errors.Is(err, ErrServingInvalid) {
+		t.Fatalf("accepted a changed Codex index: %v", err)
+	}
+	before, err := s.prepareServing(ctx, request, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "another.jsonl"), []byte(`{"type":"user","timestamp":"2026-10-12T11:10:00Z","sessionId":"another","message":{"role":"user","content":"go"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Scan(ctx, sessions.DB, s.Home); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := s.readServing(ctx)
+	if err != nil || stale.Header.PublicationID != before.Header.PublicationID || stale.Header.GeneratedAt != before.Header.GeneratedAt ||
+		stale.Header.Freshness != "stale" || stale.Payload.Data.Usage.Tokens["input_tokens"] != 21 {
+		t.Fatalf("unrelated session revision lost its dated publication: %+v %v", stale.Header, err)
+	}
+	if err := core.SetSetting(ctx, "changed", "yes"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.readServing(ctx); !errors.Is(err, ErrServingInvalid) {
+		t.Fatalf("accepted a changed usage generation: %v", err)
+	}
+	now := time.Date(2026, 10, 12, 23, 59, 30, 0, time.UTC)
+	s.Location = time.FixedZone("fixture", -4*60*60)
+	s.Now = func() time.Time { return now }
+	publication, err := s.prepareServing(ctx, request, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if _, err := s.readServing(ctx); !errors.Is(err, ErrServingInvalid) {
+		t.Fatalf("expired pricing retained as stale: %v", err)
+	}
+	next, err := s.readOrBootstrap(ctx, request)
+	if err != nil || next.Payload.Data.Pricing == nil || next.Payload.Data.Pricing.ValidUntil == publication.Payload.Data.Pricing.ValidUntil ||
+		next.Header.WindowStart != publication.Header.WindowStart || next.Header.PublicationID == publication.Header.PublicationID {
+		t.Fatalf("pricing refresh failed within one local day: %+v %v", next.Header, err)
+	}
+}
+
 func TestServingSnapshotDoesNotReplaceFullPublicationWithPartial(t *testing.T) {
 	s, core, _ := newServingFixture(t)
 	seedServingUsage(t, s, core)

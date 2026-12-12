@@ -273,6 +273,50 @@ func (s *Service) presentation(ctx context.Context, now time.Time, location *tim
 }
 
 func (s *Service) presentationProjected(ctx context.Context, now time.Time, location *time.Location, todayOnly, incremental bool) (PresentationReport, error) {
+	return buildPresentation(now, location, todayOnly, func(from, to time.Time) ([]storedEvent, projectedPricing, presentationPricingWindow, error) {
+		return s.presentationInputs(ctx, from, to, now, incremental)
+	})
+}
+
+// ReadPresentation keeps the overview, signals and source coverage on the
+// same projected report. As with ReadReport, publish only after success.
+// Only the derived-cache publisher requests incremental inputs.
+func (s *Service) ReadPresentation(ctx context.Context, now time.Time, location *time.Location, todayOnly, incremental bool, visit func(*ReportSnapshot, PresentationReport) error) error {
+	var plan *presentationPartitions
+	if incremental && !s.Store.ReadOnly() {
+		if location == nil {
+			location = time.Local
+		}
+		today := localDateStart(now, location)
+		from := today.AddDate(0, 0, -(presentationDailyLimit - 1))
+		if todayOnly {
+			from = today
+		}
+		var err error
+		plan, err = s.preparePresentationPartitions(ctx, from, today.AddDate(0, 0, 1))
+		if err != nil {
+			return err
+		}
+	}
+	err := s.ReadReport(ctx, now, &StatsOptions{}, func(r *ReportSnapshot) error {
+		report, err := buildPresentation(now, location, todayOnly, func(from, to time.Time) ([]storedEvent, projectedPricing, presentationPricingWindow, error) {
+			if plan != nil {
+				return s.partitionInputs(ctx, r.read, r.graph, plan, now)
+			}
+			return s.presentationFacts(ctx, r.read, r.graph, from, to)
+		})
+		if err != nil {
+			return err
+		}
+		return visit(r, report)
+	})
+	if err != nil || plan == nil {
+		return err
+	}
+	return plan.publish(ctx, s.Store)
+}
+
+func buildPresentation(now time.Time, location *time.Location, todayOnly bool, inputs func(time.Time, time.Time) ([]storedEvent, projectedPricing, presentationPricingWindow, error)) (PresentationReport, error) {
 	defer perftrace.Span(perftrace.UsagePresentation)()
 	if location == nil {
 		location = time.Local
@@ -291,7 +335,7 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 		periods = periods[:1]
 	}
 
-	events, pricing, pricingWindow, err := s.presentationInputs(ctx, start90, end, now, incremental)
+	events, pricing, pricingWindow, err := inputs(start90, end)
 	if err != nil {
 		return PresentationReport{}, err
 	}

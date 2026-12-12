@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -52,6 +53,89 @@ type presentationPricingWindow struct {
 	treeWarnings []string
 }
 
+// PresentationDependencies closes the gaps in the coalescing derived
+// revision. The serving revision covers events, sources (including hidden
+// carriers), request facts, runs, bindings, routes, prices and tree evidence.
+// Run intervals and the raw inventory state have no such trigger.
+type PresentationDependencies struct {
+	Generation     store.DerivedSnapshotGeneration
+	UsageRevision  int64
+	Coverage       store.SourceCoverage
+	InventoryState string
+	RunSources     string
+}
+
+func (r *ReportSnapshot) PresentationDependencies(ctx context.Context) (PresentationDependencies, error) {
+	return presentationDependencies(ctx, r.store, r.read.tx)
+}
+
+// ReadPresentationDependencies validates a file without opening a rollout
+// or materializing the report. A miss uses the report transaction instead.
+func ReadPresentationDependencies(ctx context.Context, core *store.Store) (PresentationDependencies, error) {
+	tx, err := core.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return PresentationDependencies{}, err
+	}
+	defer tx.Rollback()
+	d, err := presentationDependencies(ctx, core, tx)
+	if err != nil {
+		return PresentationDependencies{}, err
+	}
+	return d, tx.Commit()
+}
+
+func presentationDependencies(ctx context.Context, core *store.Store, tx *sql.Tx) (PresentationDependencies, error) {
+	var d PresentationDependencies
+	g := &d.Generation
+	err := tx.QueryRowContext(ctx, `SELECT d.epoch,d.revision,d.dirty,s.version,g.revision
+FROM derived_snapshot_generation d JOIN schema_metadata s USING(singleton)
+JOIN serving_generation g USING(singleton) WHERE d.singleton=1`).Scan(&g.Epoch, &g.Revision, &g.Dirty, &g.SchemaVersion, &d.UsageRevision)
+	if err != nil {
+		return d, err
+	}
+	d.Coverage, err = core.ReadSourceCoverageTx(ctx, tx)
+	if err != nil {
+		return d, err
+	}
+	if d.InventoryState, err = InventoryHeadState(ctx, tx, d.Coverage); err != nil {
+		return d, err
+	}
+	// Order and length-delimit the exact bytes. Paths and hashes never
+	// leave this read; only the digest enters private cache material.
+	rows, err := tx.QueryContext(ctx, `SELECT r.run_id,r.path,r.start_offset,r.end_offset,r.start_hash,r.end_hash
+FROM usage_run_sources r JOIN usage_runs u ON u.id=r.run_id
+WHERE u.client='codex' AND r.end_offset>r.start_offset ORDER BY r.run_id,r.path`)
+	if err != nil {
+		return d, err
+	}
+	defer rows.Close()
+	h := sha256.New()
+	for rows.Next() {
+		var id, start, end int64
+		var path, prefix string
+		var suffix sql.NullString
+		if err := rows.Scan(&id, &path, &start, &end, &prefix, &suffix); err != nil {
+			return d, err
+		}
+		fmt.Fprintf(h, "%d:%d:%d:%q:%q:%t:%q\n", id, start, end, path, prefix, suffix.Valid, suffix.String)
+	}
+	d.RunSources = hex.EncodeToString(h.Sum(nil))
+	return d, rows.Err()
+}
+
+// InventoryHeadState distinguishes terminal states which intentionally
+// share the same public coverage label, in either domain.
+func InventoryHeadState(ctx context.Context, tx *sql.Tx, coverage store.SourceCoverage) (string, error) {
+	// ReadSourceCoverageTx returns no ID for an absent table, absent head
+	// or a head from an earlier database epoch. None is a current inventory.
+	if coverage.InventoryID == "" {
+		return "", nil
+	}
+	var state string
+	err := tx.QueryRowContext(ctx, `SELECT state FROM inventory_runs WHERE inventory_id=?`, coverage.InventoryID).Scan(&state)
+	return state, err
+}
+
 // presentationInputs follows a serving vector that moves under its tree
 // capture, at most MaxTreeReadRetries times. The events, their pricing and
 // the root warnings of one result always come from the same attempt.
@@ -64,62 +148,150 @@ func (s *Service) presentationInputs(ctx context.Context, from, to, now time.Tim
 }
 
 func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time.Time, incremental bool, attempt int) ([]storedEvent, projectedPricing, presentationPricingWindow, error) {
+	var plan *presentationPartitions
 	if incremental && !s.Store.ReadOnly() {
-		if err := s.Store.FlushUsagePartitionInvalidations(ctx); err != nil {
+		var err error
+		if plan, err = s.preparePresentationPartitions(ctx, from, to); err != nil {
 			return nil, nil, presentationPricingWindow{}, err
 		}
 	}
-	read, err := s.openPricingRead(ctx, now.UTC())
+	read, graph, err := s.storedReader().openWithTree(ctx, now.UTC(), true, attempt, nil)
 	if err != nil {
 		return nil, nil, presentationPricingWindow{}, err
 	}
 	defer read.tx.Rollback()
+	var events []storedEvent
+	var pricing projectedPricing
+	var window presentationPricingWindow
+	if plan == nil {
+		events, pricing, window, err = s.presentationFacts(ctx, read, graph, from, to)
+	} else {
+		events, pricing, window, err = s.partitionInputs(ctx, read, graph, plan, now)
+	}
+	if err == nil {
+		err = read.tx.Commit()
+	}
+	if err == nil && plan != nil {
+		err = plan.publish(ctx, s.Store)
+	}
+	return events, pricing, window, err
+}
+
+func (s *Service) presentationFacts(ctx context.Context, read *pricingRead, graph usageTreeRead, from, to time.Time) ([]storedEvent, projectedPricing, presentationPricingWindow, error) {
 	window := read.rules.presentationWindow()
 	treeWarnings := map[string]bool{}
-	if !incremental || s.Store.ReadOnly() {
-		graph, err := s.readVerifiedTree(ctx, read, attempt, nil)
-		if err != nil {
-			return nil, nil, window, err
-		}
-		s.eventsRangeReads.Add(1)
-		events := []storedEvent{}
-		// Occurrences include unmeasured responses, which add only their
-		// warning, as they do in usage stats.
-		err = read.visit(ctx, InvocationPricingFilter{From: from, To: to, occurrences: true}, func(event storedEvent, _ time.Time) error {
-			if _, measured, warning := codexEventScope(event); !measured {
-				if warning != "" {
-					treeWarnings[warning] = true
-				}
-				return nil
+	s.eventsRangeReads.Add(1)
+	events := []storedEvent{}
+	// Occurrences include unmeasured responses, which add only their
+	// warning, as they do in usage stats.
+	err := read.visit(ctx, InvocationPricingFilter{From: from, To: to, occurrences: true}, func(event storedEvent, _ time.Time) error {
+		if _, measured, warning := codexEventScope(event); !measured {
+			if warning != "" {
+				treeWarnings[warning] = true
 			}
-			graph.countRoot(&event, treeWarnings)
-			events = append(events, event)
 			return nil
-		})
-		if err != nil {
-			return nil, nil, window, err
 		}
-		fullPricing := func(event storedEvent) (eventAttribution, Result, *PricingReport, error) {
-			at, err := time.Parse(time.RFC3339Nano, event.EventAt)
-			if err != nil {
-				return eventAttribution{}, Result{}, nil, err
-			}
-			a, p, err := read.price(event, at)
-			if err != nil {
-				return a, Result{}, nil, err
-			}
-			return a, p.Legacy, pricingContribution(p), legacyPricingError(p)
-		}
-		window.treeWarnings = treeReasons(treeWarnings)
-		return events, fullPricing, window, read.tx.Commit()
-	}
-	defer perftrace.Span(perftrace.UsageProjectedInputs)()
-	generation, err := s.Store.DerivedSnapshotGeneration(ctx)
+		graph.countRoot(&event, treeWarnings)
+		events = append(events, event)
+		return nil
+	})
 	if err != nil {
 		return nil, nil, window, err
 	}
+	window.treeWarnings = treeReasons(treeWarnings)
+	return events, read.signalPrice, window, nil
+}
+
+type presentationPartitions struct {
+	from, to   time.Time
+	partitions []store.UsagePartition
+	revision   int64
+	evidence   *PresentationDependencies
+	writes     []store.UsagePartition
+}
+
+// Dirty revisions coalesce. Clear them all before opening the report, then
+// check the entire key set and publish only after releasing its connection.
+func (s *Service) preparePresentationPartitions(ctx context.Context, from, to time.Time) (*presentationPartitions, error) {
+	if err := s.Store.FlushUsagePartitionInvalidations(ctx); err != nil {
+		return nil, err
+	}
 	partitions, err := s.Store.UsagePartitions(ctx, from, to)
 	if err != nil {
+		return nil, err
+	}
+	for i, p := range partitions {
+		if p.Dirty {
+			revision, err := s.Store.BeginUsagePartition(ctx, p)
+			if err != nil {
+				return nil, err
+			}
+			partitions[i].Revision = revision
+		}
+	}
+	return &presentationPartitions{from: from, to: to, partitions: partitions}, nil
+}
+
+func (plan *presentationPartitions) publish(ctx context.Context, db *store.Store) error {
+	if err := db.CheckUsagePartitions(ctx, plan.from, plan.to, plan.partitions); err != nil {
+		return err
+	}
+	if err := db.CheckUsageProjectionMetadata(ctx, plan.revision); err != nil {
+		return err
+	}
+	// A changed non-owner or run interval need not mark the partitions
+	// being published. Check it after leaving the report transaction. Each
+	// payload also carries that transaction's identity, never a newer one.
+	if plan.evidence != nil {
+		current, err := ReadPresentationDependencies(ctx, db)
+		if err != nil {
+			return err
+		}
+		if current != *plan.evidence {
+			return store.ErrUsagePartitionChanged
+		}
+	}
+	for _, p := range plan.writes {
+		if err := db.PublishUsagePartition(ctx, p, p.Revision, plan.revision, p.Version, p.Payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) partitionInputs(ctx context.Context, read *pricingRead, graph usageTreeRead, plan *presentationPartitions, now time.Time) ([]storedEvent, projectedPricing, presentationPricingWindow, error) {
+	defer perftrace.Span(perftrace.UsageProjectedInputs)()
+	window := read.rules.presentationWindow()
+	treeWarnings := map[string]bool{}
+	from, to, partitions := plan.from, plan.to, plan.partitions
+	plan.revision = read.revision
+	// Bind the key to the same snapshot as the event stream. Both the
+	// standalone and report readers must use the projected dependencies
+	// whenever they consume a projected stream.
+	var inputs PresentationDependencies
+	if read.codex != nil {
+		var err error
+		inputs, err = presentationDependencies(ctx, s.Store, read.tx)
+		if err != nil {
+			return nil, nil, window, err
+		}
+		plan.evidence = &inputs
+		// A new owner may have no physical day/model partition at all.
+		// In that case the physical key set is not an enumeration oracle.
+		keys := make(map[[3]string]bool, len(partitions))
+		for _, p := range partitions {
+			keys[[3]string{p.Client, p.Model, p.Day}] = true
+		}
+		for _, e := range read.codex.changes {
+			at, err := time.Parse(time.RFC3339Nano, e.EventAt)
+			if err != nil {
+				return nil, nil, window, err
+			}
+			if !at.Before(from) && at.Before(to) && !keys[[3]string{e.Client, e.Model, at.UTC().Format("2006-01-02")}] {
+				return s.presentationFacts(ctx, read, graph, from, to)
+			}
+		}
+	} else if err := read.tx.QueryRowContext(ctx, "SELECT epoch FROM derived_snapshot_generation WHERE singleton=1").Scan(&inputs.Generation.Epoch); err != nil {
 		return nil, nil, window, err
 	}
 	byKey := map[string]projectedEvent{}
@@ -169,7 +341,15 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 			Epoch             int64
 			RuleSet           string
 			WindowStart       time.Time
-		}{projectedEventAlgorithmVersion, ParserVersion, session.CodexTreeParserVersion, generation.Epoch, window.RuleSet, window.Start})
+		}{projectedEventAlgorithmVersion, ParserVersion, session.CodexTreeParserVersion, inputs.Generation.Epoch, window.RuleSet, window.Start})
+		if read.codex != nil {
+			// Physical markers alone miss a hidden carrier, and a changed
+			// span reprices ordinary rows even in another day/model.
+			identity = append(identity, "/evidence"...)
+			if p.Client == "codex" {
+				identity = fmt.Appendf(identity, "/%d/%s", inputs.UsageRevision, inputs.RunSources)
+			}
+		}
 		digest := sha256.Sum256(identity)
 		version := hex.EncodeToString(digest[:])
 		var values []projectedEvent
@@ -189,30 +369,9 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 			}
 			continue
 		}
-		revision, err := s.Store.BeginUsagePartition(ctx, p)
-		if err != nil {
-			return nil, nil, window, err
-		}
-		partitions[index].Revision = revision
 		rebuilds = append(rebuilds, partitionRebuild{index: index, version: version})
 	}
-	if len(rebuilds) > 0 {
-		// A dirty partition coalesces writes without bumping its revision.
-		// Open the event snapshot after every Begin has made its partition
-		// clean, so any later write invalidates this build's revision.
-		revision := read.revision
-		if err := read.tx.Rollback(); err != nil {
-			return nil, nil, window, err
-		}
-		read, err = s.openPricingRead(ctx, now.UTC())
-		if err != nil {
-			return nil, nil, window, err
-		}
-		defer read.tx.Rollback()
-		if read.revision != revision {
-			return nil, nil, window, store.ErrUsagePartitionChanged
-		}
-	}
+	pendingBytes := 0
 	for _, rebuild := range rebuilds {
 		p := partitions[rebuild.index]
 		start, err := time.Parse("2006-01-02", p.Day)
@@ -266,27 +425,14 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 		}
 		// Oversized partitions remain correct but uncached; their full oracle
 		// inputs never become a partially written active payload.
-		if !hasCutoffEvent && len(payload) <= 8<<20 {
-			if err := s.Store.PublishUsagePartition(ctx, p, p.Revision, read.revision, rebuild.version, payload); err != nil {
-				return nil, nil, window, err
-			}
+		if !hasCutoffEvent && pendingBytes+len(payload) <= 8<<20 {
+			p.Version, p.Payload = rebuild.version, payload
+			plan.writes = append(plan.writes, p)
+			pendingBytes += len(payload)
 		}
 		if err := collect(values); err != nil {
 			return nil, nil, window, err
 		}
-	}
-	if err := s.Store.CheckUsagePartitions(ctx, from, to, partitions); err != nil {
-		return nil, nil, window, err
-	}
-	if err := s.Store.CheckUsageProjectionMetadata(ctx, read.revision); err != nil {
-		return nil, nil, window, err
-	}
-	// Keep the cached events unbound to a topology until the final pricing
-	// snapshot is known. A write before a dirty partition begins can be
-	// included safely, with the tree of that same read.
-	graph, err := s.readVerifiedTree(ctx, read, attempt, nil)
-	if err != nil {
-		return nil, nil, window, err
 	}
 	for i := range events {
 		graph.countRoot(&events[i], treeWarnings)
@@ -313,7 +459,7 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 		return eventAttribution{quality: v.Quality, reason: v.Reason, provider: v.Provider, spendEligible: v.SpendEligible}, v.Result, v.Pricing, nil
 	}
 	window.treeWarnings = treeReasons(treeWarnings)
-	return events, pricing, window, read.tx.Commit()
+	return events, pricing, window, nil
 }
 
 func validProjectedEvents(events []projectedEvent, p store.UsagePartition, now time.Time) bool {

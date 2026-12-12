@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -37,22 +38,121 @@ var ErrDerivedSnapshotCacheTooLarge = errors.New("derived snapshot cache exceeds
 var beforeDerivedSnapshotCacheGenerationRecheck = func(*store.Store) {}
 
 type derivedSnapshotCacheHeader struct {
-	Version              int    `json:"version"`
-	AlgorithmVersion     int    `json:"algorithm_version"`
-	WireVersion          int    `json:"wire_version"`
-	DatabaseIdentity     string `json:"database_identity"`
-	SchemaVersion        int    `json:"schema_version"`
-	UsageParserVersion   int    `json:"usage_parser_version"`
-	CompiledPricing      string `json:"compiled_pricing"`
-	SessionParserVersion int    `json:"session_parser_version"`
-	TreeIndex            string `json:"tree_index"`
-	Epoch                int64  `json:"epoch"`
-	Revision             int64  `json:"revision"`
-	Timezone             string `json:"timezone"`
-	WindowStart          string `json:"window_start"`
-	WindowEnd            string `json:"window_end"`
-	CreatedAt            string `json:"created_at"`
-	ValidUntil           string `json:"valid_until"`
+	Inputs               *desktopInputs `json:"inputs,omitempty"`
+	Version              int            `json:"version"`
+	AlgorithmVersion     int            `json:"algorithm_version"`
+	WireVersion          int            `json:"wire_version"`
+	DatabaseIdentity     string         `json:"database_identity"`
+	SchemaVersion        int            `json:"schema_version"`
+	UsageParserVersion   int            `json:"usage_parser_version"`
+	CompiledPricing      string         `json:"compiled_pricing"`
+	SessionParserVersion int            `json:"session_parser_version"`
+	TreeIndex            string         `json:"tree_index"`
+	Epoch                int64          `json:"epoch"`
+	Revision             int64          `json:"revision"`
+	Timezone             string         `json:"timezone"`
+	WindowStart          string         `json:"window_start"`
+	WindowEnd            string         `json:"window_end"`
+	CreatedAt            string         `json:"created_at"`
+	ValidUntil           string         `json:"valid_until"`
+}
+
+// desktopInputs never enters a public snapshot. Capture each domain's
+// coverage with its generation, including inventory changes which do not
+// touch a serving trigger. The tree digest permits an unrelated session
+// update to leave a today-only publication readable.
+type desktopInputs struct {
+	Generation      store.ServingGeneration
+	Usage           usage.PresentationDependencies
+	SessionCoverage store.SourceCoverage
+	SessionState    string
+	SessionTree     string
+	SessionParser   int
+	TreeParser      int
+}
+
+func (s Service) desktopInputs(ctx context.Context, core *store.Store) (*desktopInputs, error) {
+	u, err := usage.ReadPresentationDependencies(ctx, core)
+	if err != nil {
+		return nil, err
+	}
+	d := &desktopInputs{Usage: u, SessionParser: session.ParserVersion, TreeParser: session.CodexTreeParserVersion}
+	sessions, err := store.OpenSessionsReadOnly(ctx, s.StateRoot)
+	if err != nil {
+		if _, statErr := os.Lstat(filepath.Join(s.StateRoot, "sessions.sqlite3")); errors.Is(statErr, os.ErrNotExist) {
+			d.Generation = store.ServingGeneration{CoreEpoch: u.Generation.Epoch, CoreSchema: u.Generation.SchemaVersion, UsageRevision: u.UsageRevision}
+			d.SessionCoverage.State = "unknown"
+			return d, nil
+		}
+		return nil, err
+	}
+	defer sessions.Close()
+	tx, err := sessions.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var epoch, revision int64
+	var schema int
+	if err = tx.QueryRowContext(ctx, `SELECT e.epoch,g.revision,g.schema_version FROM session_index_generation e
+JOIN serving_generation g USING(singleton) WHERE e.singleton=1`).Scan(&epoch, &revision, &schema); err != nil {
+		return nil, err
+	}
+	if d.SessionCoverage, err = sessions.ReadSourceCoverageTx(ctx, tx); err != nil {
+		return nil, err
+	}
+	if d.SessionState, err = usage.InventoryHeadState(ctx, tx, d.SessionCoverage); err != nil {
+		return nil, err
+	}
+	if d.SessionTree, err = sessionTreeDigest(ctx, tx); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	g, err := store.VerifyServingGeneration(ctx, s.StateRoot)
+	if err != nil {
+		return nil, err
+	}
+	if g.CoreEpoch != u.Generation.Epoch || g.CoreSchema != u.Generation.SchemaVersion || g.UsageRevision != u.UsageRevision ||
+		g.SessionEpoch != epoch || g.SessionRevision != revision || g.SessionSchema != schema {
+		return nil, ErrServingChanged
+	}
+	d.Generation = g
+	return d, nil
+}
+
+func sessionTreeDigest(ctx context.Context, tx *sql.Tx) (string, error) {
+	// ReadIndexSnapshot supports old indexes without one or both tree
+	// columns. Their revision must match exactly: no digest means we
+	// cannot prove a later session update left the tree unchanged.
+	var haveTree bool
+	if err := tx.QueryRowContext(ctx, `SELECT count(*)=2 FROM pragma_table_info('session_metadata')
+WHERE name IN ('record_facts','parent_id')`).Scan(&haveTree); err != nil || !haveTree {
+		return "", err
+	}
+	// These are the Codex indexTreeEvidence inputs of ReadIndexSnapshot.
+	rows, err := tx.QueryContext(ctx, `SELECT m.session_id,m.source_path,s.identity,s.prefix_hash,m.record_facts,m.parent_id
+FROM session_metadata m JOIN session_sources s USING(source_path)
+WHERE m.client='codex' ORDER BY m.session_id,m.source_path`)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	h := sha256.New()
+	for rows.Next() {
+		var id, path, identity, prefix, parent string
+		var facts int64
+		if err := rows.Scan(&id, &path, &identity, &prefix, &facts, &parent); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%q:%q:%q:%q:%d:%q\n", id, path, identity, prefix, facts, parent)
+	}
+	return hex.EncodeToString(h.Sum(nil)), rows.Err()
+}
+
+func sameDesktopInputs(a, b *desktopInputs) bool {
+	return a == b || a != nil && b != nil && *a == *b
 }
 
 type derivedSnapshotPriceAvailability struct {
@@ -68,6 +168,7 @@ type derivedSnapshotCachePayload struct {
 	Presentation      usage.PresentationReport         `json:"presentation"`
 	Summary           usage.Summary                    `json:"summary"`
 	WorkSignals       WorkSignalsSnapshot              `json:"work_signals"`
+	ScopedSignals     *selectedWorkSignals             `json:"scoped_signals,omitempty"`
 	PriceAvailability derivedSnapshotPriceAvailability `json:"price_availability"`
 }
 
@@ -97,6 +198,10 @@ func (s Service) derivedSnapshotPayload(ctx context.Context, core *store.Store, 
 	if err != nil {
 		return derivedSnapshotCachePayload{}, err
 	}
+	return derivedPayload(presentation, workSignals), nil
+}
+
+func derivedPayload(presentation usage.PresentationReport, workSignals WorkSignalsSnapshot) derivedSnapshotCachePayload {
 	return derivedSnapshotCachePayload{
 		Presentation: presentation,
 		Pricing:      presentation.RequestPricing,
@@ -107,7 +212,7 @@ func (s Service) derivedSnapshotPayload(ctx context.Context, core *store.Store, 
 			PricingComplete:    len(presentation.Summary.Unpriced) == 0,
 			UnpricedComponents: len(presentation.Summary.Unpriced),
 		},
-	}, nil
+	}
 }
 
 func (s Service) applyDerivedSnapshotPayload(now time.Time, result *Result, payload derivedSnapshotCachePayload) {
@@ -229,6 +334,10 @@ func parseDerivedSnapshotPriceBoundary(raw string) (time.Time, error) {
 }
 
 func (s Service) loadDerivedSnapshotCache(ctx context.Context, core *store.Store, now time.Time, wireVersion int) (derivedSnapshotCachePayload, bool) {
+	return s.loadDerivedSnapshotFor(ctx, core, now, wireVersion, nil)
+}
+
+func (s Service) loadDerivedSnapshotFor(ctx context.Context, core *store.Store, now time.Time, wireVersion int, inputs *desktopInputs) (derivedSnapshotCachePayload, bool) {
 	document, err := readDerivedSnapshotCache(s.derivedSnapshotCachePath())
 	if err != nil {
 		return derivedSnapshotCachePayload{}, false
@@ -238,6 +347,7 @@ func (s Service) loadDerivedSnapshotCache(ctx context.Context, core *store.Store
 		return derivedSnapshotCachePayload{}, false
 	}
 	header, err := s.derivedSnapshotCacheHeader(ctx, core, generation, now, wireVersion)
+	header.Inputs = inputs
 	if err != nil || !derivedSnapshotCacheHeaderMatches(document.Header, header, now) || !validDerivedSnapshotCachePayload(document.Payload) {
 		return derivedSnapshotCachePayload{}, false
 	}
@@ -257,7 +367,7 @@ func (s Service) loadDerivedSnapshotCache(ctx context.Context, core *store.Store
 }
 
 func derivedSnapshotCacheHeaderMatches(actual, expected derivedSnapshotCacheHeader, now time.Time) bool {
-	if actual.TreeIndex != expected.TreeIndex {
+	if actual.TreeIndex != expected.TreeIndex || !sameDesktopInputs(actual.Inputs, expected.Inputs) {
 		return false
 	}
 	if actual.Version != expected.Version || actual.AlgorithmVersion != expected.AlgorithmVersion || actual.WireVersion != expected.WireVersion || actual.DatabaseIdentity != expected.DatabaseIdentity || actual.SchemaVersion != expected.SchemaVersion || actual.UsageParserVersion != expected.UsageParserVersion || actual.CompiledPricing != expected.CompiledPricing || actual.SessionParserVersion != expected.SessionParserVersion || actual.Epoch != expected.Epoch || actual.Revision != expected.Revision || actual.Timezone != expected.Timezone || actual.WindowStart != expected.WindowStart || actual.WindowEnd != expected.WindowEnd {
@@ -417,6 +527,22 @@ func cleanupDerivedSnapshotCacheTemps(directory string) error {
 // PublishDerivedSnapshotCache is the worker-only publisher. It never runs from
 // the read-only snapshot path and deliberately does not include session data.
 func (s Service) PublishDerivedSnapshotCache(ctx context.Context, wireVersion int) error {
+	return s.publishDerivedSnapshotCache(ctx, wireVersion, nil)
+}
+
+func (s checkedDesktop) publishDerived(ctx context.Context, wireVersion int) error {
+	for attempt := 0; ; attempt++ {
+		err := s.publishDerivedSnapshotCache(ctx, wireVersion, s.desktopInputs)
+		if attempt == usage.MaxTreeReadRetries || (!errors.Is(err, ErrDerivedSnapshotCacheChanged) &&
+			!errors.Is(err, ErrServingChanged) && !errors.Is(err, store.ErrUsagePartitionChanged)) {
+			return err
+		}
+	}
+}
+
+type captureInputs func(context.Context, *store.Store) (*desktopInputs, error)
+
+func (s Service) publishDerivedSnapshotCache(ctx context.Context, wireVersion int, capture captureInputs) error {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
 		return err
@@ -440,9 +566,22 @@ func (s Service) PublishDerivedSnapshotCache(ctx context.Context, wireVersion in
 	if err != nil {
 		return err
 	}
+	observe := func() (*desktopInputs, error) {
+		if capture == nil {
+			return nil, nil
+		}
+		return capture(ctx, core)
+	}
 	if !current.Dirty {
-		if _, found := s.loadDerivedSnapshotCache(ctx, core, now, wireVersion); found {
-			return nil
+		inputs, err := observe()
+		if err != nil {
+			return err
+		}
+		if payload, found := s.loadDerivedSnapshotFor(ctx, core, now, wireVersion, inputs); found {
+			if final, err := observe(); err == nil && sameDesktopInputs(inputs, final) && (inputs == nil || s.validSnapshotTime(now, payload.Pricing)) {
+				return nil
+			}
+			return ErrDerivedSnapshotCacheChanged
 		}
 	}
 	before, err := core.BeginDerivedSnapshotGenerationBuild(ctx)
@@ -453,7 +592,21 @@ func (s Service) PublishDerivedSnapshotCache(ctx context.Context, wireVersion in
 	if err != nil {
 		return err
 	}
-	payload, err := s.derivedSnapshotPayload(ctx, core, now)
+	beforeHeader.Inputs, err = observe()
+	if err != nil {
+		return err
+	}
+	var payload derivedSnapshotCachePayload
+	if beforeHeader.Inputs != nil {
+		var read checkedUsage
+		read, err = s.readCheckedUsage(ctx, core, now, false, true, beforeHeader.Inputs)
+		if err == nil {
+			err = read.signalErr
+		}
+		payload = read.payload
+	} else {
+		payload, err = s.derivedSnapshotPayload(ctx, core, now)
+	}
 	if err != nil {
 		return err
 	}
@@ -470,8 +623,17 @@ func (s Service) PublishDerivedSnapshotCache(ctx context.Context, wireVersion in
 	if err != nil {
 		return err
 	}
+	header.Inputs, err = observe()
+	if err != nil {
+		return err
+	}
 	if beforeHeader.TreeIndex != header.TreeIndex || beforeHeader.Timezone != header.Timezone || beforeHeader.WindowStart != header.WindowStart || beforeHeader.WindowEnd != header.WindowEnd || !now.Before(parseDerivedSnapshotCacheValidUntil(beforeHeader)) {
 		return ErrDerivedSnapshotCacheChanged
+	}
+	if capture != nil {
+		if !derivedSnapshotCacheHeaderMatches(beforeHeader, header, now) || !s.validSnapshotTime(now, payload.Pricing) {
+			return ErrDerivedSnapshotCacheChanged
+		}
 	}
 	contents, err := encodeDerivedSnapshotCache(header, payload)
 	if err != nil {
@@ -489,6 +651,10 @@ func (s Service) PublishDerivedSnapshotCache(ctx context.Context, wireVersion in
 		return ErrDerivedSnapshotCacheChanged
 	}
 	if actual, err := s.derivedSnapshotTreeIndex(ctx); err != nil || actual != header.TreeIndex {
+		_ = os.Remove(s.derivedSnapshotCachePath())
+		return ErrDerivedSnapshotCacheChanged
+	}
+	if finalInputs, err := observe(); err != nil || !sameDesktopInputs(header.Inputs, finalInputs) || capture != nil && !s.validSnapshotTime(now, payload.Pricing) {
 		_ = os.Remove(s.derivedSnapshotCachePath())
 		return ErrDerivedSnapshotCacheChanged
 	}

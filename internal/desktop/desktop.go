@@ -263,10 +263,276 @@ type Service struct {
 
 type Result struct {
 	usageErr        error
+	inputs          *desktopInputs
+	coverage        store.SourceCoverage
 	Snapshot        Snapshot
 	Partial         bool
 	Warnings        []string
 	DerivedCacheHit bool
+}
+
+// checkedDesktop is the evidence reader used by the coordinated cutover.
+// It has no runtime selector and cannot publish legacy cache contents.
+type checkedDesktop struct{ Service }
+
+type checkedUsage struct {
+	payload   derivedSnapshotCachePayload
+	coverage  store.SourceCoverage
+	signalErr error
+}
+
+// Only the signal families are reusable. Match the selection, rules,
+// window and committed vector of the live view before attaching them.
+type selectedWorkSignals struct {
+	PublicationID string              `json:"publication_id"`
+	Signals       WorkSignalsSnapshot `json:"signals"`
+}
+
+// Select outside the report transaction: the origin reader needs its
+// own connection to the core. The enclosing desktop read verifies both
+// databases again after consuming the result.
+func (s Service) defaultSignalSelection(ctx context.Context, core *store.Store, now time.Time) *sessionorigin.Snapshot {
+	request, ok := defaultSessionScopeRequest(readSessionScopeDefault(ctx, core, nil), DefaultRecentLimit)
+	if !ok {
+		return nil
+	}
+	index, err := store.OpenSessionsReadOnly(ctx, s.StateRoot)
+	if err != nil {
+		return nil
+	}
+	defer index.Close()
+	from, to := localDay(now, s.location())
+	reader := sessionorigin.Reader{Core: core, Sessions: index, StateRoot: s.StateRoot, Home: s.Home}
+	selected, err := reader.Select(ctx, sessionorigin.Selection{Scope: request.Scope, Period: request.Period, From: from, To: to}, nil)
+	if err != nil {
+		return nil
+	}
+	return &selected
+}
+
+func selectedSignals(ctx context.Context, r *usage.ReportSnapshot, selected *sessionorigin.Snapshot, now time.Time) *selectedWorkSignals {
+	if selected == nil {
+		return nil
+	}
+	sel := selected.Selection
+	window := desktopPeriodRange{name: sel.Period, start: sel.From, end: sel.To}
+	signals, err := reportScopeSignals(ctx, r, window, "all", selected.SessionFilter())
+	if err != nil {
+		return nil
+	}
+	return &selectedWorkSignals{PublicationID: sessionorigin.NewPublication(*selected, now).ID, Signals: signals}
+}
+
+// readScopeSignals is the standalone selection adapter. Reader.Select
+// verifies the selection vector around this callback. A full snapshot
+// already has a report and uses reportScopeSignals directly.
+func (s checkedDesktop) readScopeSignals(ctx context.Context, core *store.Store, now time.Time, window desktopPeriodRange, client string, filter *usage.SessionFilter) WorkSignalsSnapshot {
+	var signals WorkSignalsSnapshot
+	err := usage.New(core, s.Home).ReadReport(ctx, now, nil, func(r *usage.ReportSnapshot) error {
+		var err error
+		signals, err = reportScopeSignals(ctx, r, window, client, filter)
+		return err
+	})
+	if err != nil {
+		return emptyWorkSignalsSnapshot()
+	}
+	return signals
+}
+
+func reportScopeSignals(ctx context.Context, r *usage.ReportSnapshot, window desktopPeriodRange, client string, filter *usage.SessionFilter) (WorkSignalsSnapshot, error) {
+	clientFilter := client
+	if client == "all" {
+		clientFilter = ""
+	}
+	reports, err := r.SignalsBatch(ctx, []usage.SignalOptions{{
+		Period: window.name, From: window.start, To: window.end, Client: clientFilter, IncludeSub: true, Sessions: filter,
+	}})
+	if err != nil {
+		return WorkSignalsSnapshot{}, err
+	}
+	if len(reports) != 1 {
+		return WorkSignalsSnapshot{}, errors.New("missing session scope signal report")
+	}
+	report := reports[0]
+	signals := emptyWorkSignalsSnapshot()
+	signals.Activity.Available = report.Activity != nil && report.Activity.Available
+	signals.Workflow.Available = report.Workflow != nil && report.Workflow.Available
+	signals.Tooling.Available = report.Tooling != nil && report.Tooling.Available
+	if err := appendWorkSignalReport(&signals, window.name, client, report); err != nil {
+		return WorkSignalsSnapshot{}, err
+	}
+	return signals, nil
+}
+
+func (s Service) readCheckedUsage(ctx context.Context, core *store.Store, now time.Time, todayOnly, incremental bool, expected *desktopInputs) (checkedUsage, error) {
+	service := usage.New(core, s.Home)
+	var selected *sessionorigin.Snapshot
+	if !todayOnly {
+		selected = s.defaultSignalSelection(ctx, core, now)
+	}
+	var out checkedUsage
+	err := service.ReadPresentation(ctx, now, s.location(), todayOnly, incremental, func(r *usage.ReportSnapshot, report usage.PresentationReport) error {
+		if expected != nil {
+			inputs, err := r.PresentationDependencies(ctx)
+			if err != nil {
+				return err
+			}
+			if inputs != expected.Usage {
+				return ErrServingChanged
+			}
+			out.coverage = inputs.Coverage
+		} else {
+			coverage, err := r.SourceCoverage(ctx)
+			if err != nil {
+				return err
+			}
+			out.coverage = coverage
+		}
+		signals := emptyWorkSignalsSnapshot()
+		if !todayOnly {
+			signals, out.signalErr = s.readWorkSignals(ctx, now, r.SignalsBatch)
+			if out.signalErr != nil {
+				signals = emptyWorkSignalsSnapshot()
+			}
+		}
+		out.payload = derivedPayload(report, signals)
+		out.payload.ScopedSignals = selectedSignals(ctx, r, selected, now)
+		return nil
+	})
+	return out, err
+}
+
+func (s checkedDesktop) build(ctx context.Context, request Request, todayOnly bool) (Result, error) {
+	root, err := platform.GuardStateRoot(s.StateRoot)
+	if err != nil {
+		return Result{}, err
+	}
+	s.StateRoot = root
+	if err := request.Validate(); err != nil {
+		return Result{}, err
+	}
+	for attempt := 0; attempt <= usage.MaxTreeReadRetries; attempt++ {
+		result, err := s.buildOnce(ctx, request, todayOnly)
+		if !errors.Is(err, ErrServingChanged) {
+			return result, err
+		}
+	}
+	return Result{}, ErrServingChanged
+}
+
+func (s checkedDesktop) buildOnce(ctx context.Context, request Request, todayOnly bool) (Result, error) {
+	now := s.now().UTC()
+	core, err := store.OpenReadOnly(ctx, s.StateRoot)
+	if err != nil {
+		if todayOnly {
+			return Result{}, err
+		}
+		result := s.initialResult(now, request.WireVersion)
+		result.usageErr = err
+		result.warn("provider_unavailable")
+		result.warn("usage_unavailable")
+		result.warn("subscription_unavailable")
+		err = s.finishCheckedSnapshot(ctx, request, now, &result, nil)
+		return result, err
+	}
+	defer core.Close()
+	inputs, err := s.desktopInputs(ctx, core)
+	if errors.Is(err, ErrServingChanged) || errors.Is(err, store.ErrSchemaAhead) {
+		return Result{}, err
+	}
+	// Missing legacy validation material cannot authorize cache reuse.
+	// ReadReport can still answer from that core's own supported schema.
+	result := s.initialResult(now, request.WireVersion)
+	result.inputs = inputs
+	var scoped *selectedWorkSignals
+	if !todayOnly && inputs != nil {
+		if payload, hit := s.loadDerivedSnapshotFor(ctx, core, now, request.WireVersion, inputs); hit {
+			s.applyDerivedSnapshotPayload(now, &result, payload)
+			scoped = payload.ScopedSignals
+			result.coverage = inputs.Usage.Coverage
+			result.DerivedCacheHit = true
+		}
+	}
+	if !result.DerivedCacheHit {
+		read, err := s.readCheckedUsage(ctx, core, now, todayOnly, false, inputs)
+		if err != nil {
+			if todayOnly || errors.Is(err, ErrServingChanged) {
+				return Result{}, err
+			}
+			result.usageErr = err
+			result.warn("usage_unavailable")
+			result.warn("work_signals_unavailable")
+		} else {
+			s.applyDerivedSnapshotPayload(now, &result, read.payload)
+			scoped = read.payload.ScopedSignals
+			result.coverage = read.coverage
+			if read.signalErr != nil {
+				result.warn("work_signals_unavailable")
+			}
+		}
+	}
+	if result.usageErr == nil {
+		coverage := result.coverage
+		from, _ := localDay(now, s.location())
+		observed, parseErr := time.Parse(time.RFC3339Nano, coverage.ObservedAt)
+		if coverage.State == "complete" && (parseErr != nil || observed.Before(from)) {
+			coverage.State = "unknown"
+		}
+		if coverage.State != "complete" {
+			result.warn(coverageWarning(coverage.State))
+			withholdUnprovenZero(&result, true)
+		}
+	}
+	if inputs != nil && inputs.SessionCoverage.State != "complete" {
+		result.warn(coverageWarning(inputs.SessionCoverage.State))
+	}
+	s.loadProvider(ctx, core, &result)
+	s.loadSubscription(ctx, core, now, &result)
+	if todayOnly {
+		result.Snapshot.SessionScopeView = todaySessionScopeView(ctx, core)
+		result.warn("sessions_unavailable")
+		result.warn("work_signals_unavailable")
+		result.warn("health_unavailable")
+		sort.Strings(result.Warnings)
+	} else if err := s.finishCheckedSnapshot(ctx, request, now, &result, scoped); err != nil {
+		return Result{}, err
+	}
+	if inputs != nil {
+		after, err := s.desktopInputs(ctx, core)
+		if err != nil || !sameDesktopInputs(inputs, after) {
+			return Result{}, ErrServingChanged
+		}
+	}
+	if !s.validSnapshotTime(now, result.Snapshot.Pricing) {
+		return Result{}, ErrServingChanged
+	}
+	return result, nil
+}
+
+func (s checkedDesktop) finishCheckedSnapshot(ctx context.Context, request Request, now time.Time, result *Result, scoped *selectedWorkSignals) error {
+	s.finishSnapshot(ctx, request, now, result)
+	view := result.Snapshot.SessionScopeView
+	if view == nil || !view.Available {
+		return nil
+	}
+	// The pre-cutover adapter reads legacy signals. Discard them even on
+	// degraded paths where the report could not supply a replacement.
+	view.WorkSignals = emptyWorkSignalsSnapshot()
+	if scoped != nil {
+		if view.PublicationID == nil || *view.PublicationID != scoped.PublicationID {
+			return ErrServingChanged
+		}
+		view.WorkSignals = scoped.Signals
+	}
+	return nil
+}
+
+func (s Service) validSnapshotTime(created time.Time, pricing *usage.PricingPresentation) bool {
+	now := s.now()
+	valid, err := pricing.ValidAt(now)
+	start, end := localDay(now, s.location())
+	return err == nil && valid && !now.Before(created) && !created.Before(start) && created.Before(end) &&
+		now.In(s.location()).Hour() == created.In(s.location()).Hour()
 }
 
 func (s Service) Build(ctx context.Context, request Request) (Result, error) {
@@ -279,16 +545,7 @@ func (s Service) Build(ctx context.Context, request Request) (Result, error) {
 		return Result{}, err
 	}
 	now := s.now().UTC()
-	result := Result{Snapshot: Snapshot{
-		WireVersion:   request.WireVersion,
-		GeneratedAt:   now.Format(time.RFC3339Nano),
-		NextRefreshAt: now.Add(RefreshInterval).Format(time.RFC3339Nano),
-		Provider:      ProviderSnapshot{Routes: []ProviderRoute{}, Candidates: []ProviderCandidate{}},
-		Usage:         emptyUsageSnapshot(now, s.location()),
-		Sessions:      emptySessionsSnapshot(),
-		Health:        HealthSnapshot{Checks: []HealthCheck{}},
-		Subscription:  unavailableSubscription(),
-	}}
+	result := s.initialResult(now, request.WireVersion)
 
 	core, err := store.OpenReadOnly(ctx, s.StateRoot)
 	if err != nil {
@@ -309,11 +566,28 @@ func (s Service) Build(ctx context.Context, request Request) (Result, error) {
 			result.warn("state_close_failed")
 		}
 	}
-	s.loadSessions(ctx, request.RecentLimit, now, &result)
-	s.loadSessionScopeView(ctx, request.RecentLimit, now, &result)
-	s.loadHealth(ctx, &result)
-	sort.Strings(result.Warnings)
+	s.finishSnapshot(ctx, request, now, &result)
 	return result, nil
+}
+
+func (s Service) initialResult(now time.Time, wireVersion int) Result {
+	return Result{Snapshot: Snapshot{
+		WireVersion:   wireVersion,
+		GeneratedAt:   now.Format(time.RFC3339Nano),
+		NextRefreshAt: now.Add(RefreshInterval).Format(time.RFC3339Nano),
+		Provider:      ProviderSnapshot{Routes: []ProviderRoute{}, Candidates: []ProviderCandidate{}},
+		Usage:         emptyUsageSnapshot(now, s.location()),
+		Sessions:      emptySessionsSnapshot(),
+		Health:        HealthSnapshot{Checks: []HealthCheck{}},
+		Subscription:  unavailableSubscription(),
+	}}
+}
+
+func (s Service) finishSnapshot(ctx context.Context, request Request, now time.Time, result *Result) {
+	s.loadSessions(ctx, request.RecentLimit, now, result)
+	s.loadSessionScopeView(ctx, request.RecentLimit, now, result)
+	s.loadHealth(ctx, result)
+	sort.Strings(result.Warnings)
 }
 
 // RefreshQuota runs architecture.md subscription-quota/C9's probe schedule
@@ -755,6 +1029,14 @@ func (s Service) workSignalsSnapshot(ctx context.Context, core *store.Store, now
 func (s Service) workSignalsSnapshotWithProjection(ctx context.Context, core *store.Store, now time.Time, projected bool) (WorkSignalsSnapshot, error) {
 	service := usage.New(core, s.Home)
 	service.Now = func() time.Time { return now }
+	loadReports := service.SignalsBatch
+	if projected {
+		loadReports = service.ProjectedSignalsBatch
+	}
+	return s.readWorkSignals(ctx, now, loadReports)
+}
+
+func (s Service) readWorkSignals(ctx context.Context, now time.Time, loadReports func(context.Context, []usage.SignalOptions) ([]usage.SignalReport, error)) (WorkSignalsSnapshot, error) {
 	var options []usage.SignalOptions
 	for _, period := range desktopPeriodRanges(now, s.location()) {
 		for _, scope := range SessionScopeBatchClients {
@@ -764,10 +1046,6 @@ func (s Service) workSignalsSnapshotWithProjection(ctx context.Context, core *st
 			}
 			options = append(options, usage.SignalOptions{Period: period.name, From: period.start, To: period.end, Client: client, IncludeSub: true})
 		}
-	}
-	loadReports := service.SignalsBatch
-	if projected {
-		loadReports = service.ProjectedSignalsBatch
 	}
 	reports, err := loadReports(ctx, options)
 	if err != nil {
