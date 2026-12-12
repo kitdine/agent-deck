@@ -4,7 +4,7 @@ import SwiftUI
 import Observation
 import Vision
 @testable import AgentDeck
-@testable import AgentDeckShared
+@_spi(DesktopApp) @testable import AgentDeckShared
 
 private final class DateSurfacePixelView: NSView {
 	var value = ""
@@ -20,6 +20,27 @@ private final class DateSurfacePixelView: NSView {
 // Each image owns a completed immutable bitmap; recognition does not access
 // AppKit objects or mutable view state off the main actor.
 private struct DateSurfaceFrame: @unchecked Sendable { let image: CGImage }
+
+/// Drive the hosted App through its actual coordinator and paired bootstrap decoder.
+private struct MenuBarRoundProcess: EmbeddedHelperProcess {
+	let replies: AsyncStream<HelperProcessLinesOutput>
+
+	func run(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration) async throws -> HelperProcessOutput {
+		guard arguments == ["desktop", "state-location", "--format", "json"], let home = environment["HOME"]
+		else { throw HelperExecutionError.launchFailed }
+		let location: [String: Any] = ["installed": false, "state_root": home + "/.agentdeck-dev"]
+		return HelperProcessOutput(exitStatus: 0, stdout: try JSONSerialization.data(withJSONObject: [
+			"schema_version": 1, "command": "desktop.state-location", "partial": false, "data": location, "warnings": [],
+		]))
+	}
+
+	func runLines(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration,
+		maximumLineBytes: Int, maximumLines: Int) async throws -> HelperProcessLinesOutput {
+		guard arguments == ["--format", "ndjson", "desktop", "bootstrap"] else { throw HelperExecutionError.launchFailed }
+		for await reply in replies { return reply }
+		throw HelperExecutionError.launchFailed
+	}
+}
 
 private enum DateSurfaceCaptureError: Error { case captureUnavailable, imageUnavailable }
 
@@ -538,6 +559,139 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertEqual(firstFailure.refreshActionState, .failed)
 		XCTAssertEqual(firstFailure.errorCopy, t(DesktopCopy.firstRefreshFailed))
 		XCTAssertEqual(firstFailure.errorBodyCopy, t(DesktopCopy.firstRefreshEmpty))
+	}
+
+	private func roundModel() throws -> (MenuBarViewModel, AsyncStream<HelperProcessLinesOutput>.Continuation) {
+		let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+		addTeardownBlock { try? FileManager.default.removeItem(at: home) }
+		let (replies, sender) = AsyncStream<HelperProcessLinesOutput>.makeStream()
+		let runner = EmbeddedHelperRunner(appBundleURL: Bundle.main.bundleURL, process: MenuBarRoundProcess(replies: replies),
+			environment: ["HOME": home.path], ownershipSession: NativeOwnershipSession(accountHome: { home }),
+			pairedUsageHelper: true)
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:05:00Z"))
+		let coordinator = DesktopRefreshCoordinator(host: DesktopHost(runner: runner), snapshotStore: nil, wallNow: { now })
+		let model = MenuBarViewModel(coordinator: coordinator,
+			switchController: SwitchController(transport: StubSwitchTransport(), refreshCoordinator: coordinator),
+			preferences: DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar()), now: { now })
+		return (model, sender)
+	}
+
+	private func roundReply(_ id: String, count: Int64 = 3, partial: Bool = false, sessionFailed: Bool = false,
+		generatedAt: String? = nil) throws -> HelperProcessLinesOutput {
+		func event(_ type: String, _ data: [String: Any]) throws -> Data {
+			try JSONSerialization.data(withJSONObject: ["schema_version": 2, "command": "desktop.bootstrap",
+				"type": type, "data": data])
+		}
+		var lines = [Data]()
+		if let generatedAt {
+			let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(WireFixture.envelope(generatedAt: generatedAt)))
+			let coverage: [String: Any] = ["state": "complete", "inventory_id": "fixture", "observed_at": generatedAt,
+				"sources": 2, "committed": 2]
+			let header: [String: Any] = [
+				"format_version": 1, "wire_version": 2, "publication_id": id, "projection_version": 1,
+				"usage_parser_version": 1, "session_prepared": true, "timezone": "UTC",
+				"window_start": "2026-08-13T00:00:00Z", "window_end": "2026-08-14T00:00:00Z",
+				"generated_at": generatedAt, "active_generation": "1:3/2:4", "pricing_revision": 3,
+				"data_observed_through": generatedAt, "freshness": "current",
+				"usage_coverage": coverage, "session_coverage": coverage,
+				"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
+					"core_schema": 41, "session_schema": 1, "usage_revision": 3, "session_revision": 4],
+			]
+			lines.append(try event("publication", ["payload": payload, "header": header]))
+		}
+		var usage: [String: Any] = ["state": "completed", "changes": ["malformed": count]]
+		if partial {
+			usage["source_issues"] = [["path": "synthetic-source", "category": "transcript", "reason": "unreadable"]]
+		}
+		let session = sessionFailed ? ["state": "failed", "error_code": "scan_failed"] : ["state": "completed"]
+		lines.append(try event("terminal", ["round_id": id, "usage": usage, "session": session]))
+		let error = Data(#"{"schema_version":1,"command":"desktop.bootstrap","error":{"code":"runtime_error"}}"#.utf8)
+		return HelperProcessLinesOutput(exitStatus: sessionFailed ? 1 : 0, stdoutLines: lines,
+			stdoutBytes: lines.reduce(0) { $0 + $1.count + 1 }, stderr: sessionFailed ? error : Data())
+	}
+
+	func testUsageRoundSurvivesFiltersAndReopenAndAnnouncesOncePerCompletion() async throws {
+		let (model, sender) = try roundModel()
+		defer { sender.finish() }
+		let date = "2026-08-13T10:00:00Z"
+		model.beginProviderPickerPresentation()
+		XCTAssertNil(model.usageRoundNotice)
+		for id in ["first", "reread"] {
+			sender.yield(try roundReply(id, generatedAt: date))
+			await model.coordinator.requestExplicitManualRefresh()
+			let notice = try XCTUnwrap(model.usageRoundNotice)
+			XCTAssertEqual(notice, DesktopCopy.UsageRoundNotice(malformed: 3, hasSourceIssues: false))
+			XCTAssertNil(model.pinnedRefreshFailure)
+			XCTAssertEqual(model.takeRefreshAnnouncement(), [t(DesktopCopy.updatedAction), notice.scope, notice.result].joined(separator: "\n"))
+			model.selectClient("codex")
+			model.selectPeriod("7d")
+			model.selectPanel(.sessions)
+			model.invalidateDate()
+			XCTAssertNil(model.takeRefreshAnnouncement())
+			model.endProviderPickerPresentation()
+			model.beginProviderPickerPresentation()
+			XCTAssertEqual(model.usageRoundNotice, notice)
+			XCTAssertNil(model.takeRefreshAnnouncement())
+		}
+		model.endProviderPickerPresentation()
+		sender.yield(try roundReply("closed", count: 1, generatedAt: date))
+		await model.coordinator.requestExplicitManualRefresh()
+		model.beginProviderPickerPresentation()
+		XCTAssertEqual(model.usageRoundNotice, DesktopCopy.UsageRoundNotice(malformed: 1, hasSourceIssues: false))
+		XCTAssertNil(model.takeRefreshAnnouncement())
+
+		sender.yield(try roundReply("zero", count: 0, partial: true, generatedAt: date))
+		await model.coordinator.requestExplicitManualRefresh()
+		XCTAssertNil(model.usageRoundNotice)
+		XCTAssertEqual(model.takeRefreshAnnouncement(), t(DesktopCopy.updatedAction))
+	}
+
+	func testUsageRoundSessionFailureKeepsIndependentDatesRetryAndOneQualifiedAnnouncement() async throws {
+		let old = "2026-08-13T09:00:00Z", fresh = "2026-08-13T10:00:00Z"
+		for expectedDate in [nil, old, fresh] {
+			let (model, sender) = try roundModel()
+			defer { sender.finish() }
+			model.beginProviderPickerPresentation()
+			if expectedDate == old {
+				sender.yield(try roundReply("saved", count: 0, generatedAt: old))
+				await model.coordinator.requestExplicitManualRefresh()
+				XCTAssertNil(model.usageRoundNotice)
+			}
+			sender.yield(try roundReply("failed", count: .max, partial: true, sessionFailed: true,
+				generatedAt: expectedDate == fresh ? fresh : nil))
+			await model.coordinator.requestExplicitManualRefresh()
+			let deadline = ContinuousClock.now + .seconds(3)
+			while model.snapshot?.generatedAt != expectedDate, ContinuousClock.now < deadline { await Task.yield() }
+			XCTAssertEqual(model.snapshot?.generatedAt, expectedDate)
+			XCTAssertEqual(model.freshnessText, expectedDate.map { DesktopFormat.age($0, now: model.currentDate) })
+			XCTAssertEqual(model.surface, expectedDate == nil ? .errorSurface : .dataSurface)
+			XCTAssertEqual(model.coordinator.servingHeader?.usageCoverage.state, expectedDate == nil ? nil : "complete")
+			XCTAssertEqual(model.refreshActionState, .failed)
+			XCTAssertEqual(model.refreshActionText, t(DesktopCopy.retry))
+			XCTAssertEqual(model.refreshActionAccessibilityLabel, t(DesktopCopy.refreshFailedAction))
+			let failure = t(expectedDate == nil ? DesktopCopy.firstRefreshFailed : DesktopCopy.refreshFailedShowingPrevious)
+			XCTAssertEqual(model.pinnedRefreshFailure, failure)
+			XCTAssertFalse(model.notices.contains { $0.id.hasPrefix("refresh.") })
+			let notice = try XCTUnwrap(model.usageRoundNotice)
+			XCTAssertEqual(notice, DesktopCopy.UsageRoundNotice(malformed: .max, hasSourceIssues: true))
+			let announcement = try XCTUnwrap(model.takeRefreshAnnouncement())
+			XCTAssertEqual(announcement, [failure, notice.scope, notice.result, try XCTUnwrap(notice.detail)].joined(separator: "\n"))
+			XCTAssertFalse(announcement.contains(t(DesktopCopy.retry)))
+			XCTAssertNil(model.takeRefreshAnnouncement())
+
+			model.refreshFromButton()
+			let retryDeadline = ContinuousClock.now + .seconds(3)
+			while !model.isRefreshing, ContinuousClock.now < retryDeadline { await Task.yield() }
+			XCTAssertTrue(model.isRefreshing)
+			XCTAssertNil(model.usageRoundNotice)
+			XCTAssertNil(model.pinnedRefreshFailure)
+			XCTAssertNil(model.takeRefreshAnnouncement())
+			sender.yield(try roundReply("retry", count: 1, generatedAt: fresh))
+			while model.isRefreshing, ContinuousClock.now < retryDeadline { await Task.yield() }
+			XCTAssertEqual(model.refreshActionState, .succeeded)
+			XCTAssertEqual(model.usageRoundNotice, DesktopCopy.UsageRoundNotice(malformed: 1, hasSourceIssues: false))
+		}
 	}
 
 	func testUnavailableContainerUsesExistingWidgetNoticeForFreshMenuData() async {
@@ -1120,8 +1274,10 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertNil(rows[3].recovery)
 		XCTAssertEqual(model.notices.filter(\.opensHealthDetail).count, 3)
 		let original = model.healthDetail
-		model.copyHealthAction(rows[1])
-		XCTAssertEqual(NSPasteboard.general.string(forType: .string), "agentdeck extension scan")
+		let pasteboard = NSPasteboard.withUniqueName()
+		defer { pasteboard.releaseGlobally() }
+		model.copyHealthAction(rows[1], to: pasteboard)
+		XCTAssertEqual(pasteboard.string(forType: .string), "agentdeck extension scan")
 		XCTAssertEqual(model.copiedHealthRowID, rows[1].id)
 		XCTAssertEqual(model.healthDetail, original)
 		// The copied state clears 1.6s after the copy. Poll with a bounded

@@ -21,6 +21,30 @@ enum DesktopCopy {
 	static let scanImporting = "Importing"
 	static let scanStatistics = "Calculating statistics"
 	static let scanFinished = "Scan finished"
+
+	struct UsageRoundNotice: Equatable {
+		let scope: String
+		let result: String
+		let detail: String?
+
+		init?(malformed: Int64, hasSourceIssues: Bool) {
+			guard malformed > 0 else { return nil }
+			// Use the App's display language even when the regional format differs.
+			let language = DesktopLocale.override ?? Bundle.main.preferredLocalizations.first
+			let chinese = language?.hasPrefix("zh") == true
+			let count = malformed.formatted(.number.locale(Locale(identifier: chinese ? "zh-Hans" : "en-US")))
+			if chinese {
+				scope = "本轮用量扫描 · 所有客户端合计"
+				result = "跳过了 \(count) 条格式损坏的记录"
+				detail = hasSourceIssues ? "部分来源未能读取，仅统计本轮已返回的记录。" : nil
+			} else {
+				scope = "This usage scan · All clients combined"
+				result = malformed == 1 ? "Skipped \(count) malformed record" : "Skipped \(count) malformed records"
+				detail = hasSourceIssues ? "Some sources couldn’t be read. Only reported counts are included." : nil
+			}
+		}
+	}
+
 	static let offline = "Cannot reach the AgentDeck helper"
 	static let failing = "Data could not be read"
 	static let partial = "Some data unavailable"
