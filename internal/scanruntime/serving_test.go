@@ -47,8 +47,13 @@ func TestServingFirstBatchPublishesBeforeHistoryAndRetainsFullInventory(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
-	writeServingSource(t, home, now.UTC().Format("2006/01/02"), now.Add(-time.Minute), 27)
+	// Keep the priority event and file mtime on the sampled local day.
+	priorityAt := time.Date(2026, time.October, 20, 12, 0, 0, 0, time.Local)
+	now := priorityAt.Add(30 * time.Second)
+	priority := writeServingSource(t, home, priorityAt.UTC().Format("2006/01/02"), priorityAt, 27)
+	if err := os.Chtimes(priority, priorityAt, priorityAt); err != nil {
+		t.Fatal(err)
+	}
 	history := writeServingSource(t, home, "2000/01/01", now.AddDate(0, 0, -20), 99)
 	old := now.AddDate(-1, 0, 0)
 	if err := os.Chtimes(history, old, old); err != nil {
@@ -100,7 +105,19 @@ func TestServingFirstBatchPublishesBeforeHistoryAndRetainsFullInventory(t *testi
 		close(release)
 		t.Fatalf("priority hints dropped or completed history: %+v", prepared.Header.UsageCoverage)
 	}
-	today := prepared.Payload.Data.Usage.Presentation.Scopes[0].Periods.Items[0]
+	usage := prepared.Payload.Data.Usage
+	scopes := usage.Presentation.Scopes
+	if !usage.Available || len(scopes) == 0 {
+		close(release)
+		t.Fatalf("first batch usage: available=%t scopes=%d, want available usage with scopes; coverage=%+v warnings=%v",
+			usage.Available, len(scopes), prepared.Header.UsageCoverage, prepared.Payload.Warnings)
+	}
+	items := scopes[0].Periods.Items
+	if len(items) == 0 {
+		close(release)
+		t.Fatalf("first batch usage scope %q has no period items; warnings=%v", scopes[0].Client, prepared.Payload.Warnings)
+	}
+	today := items[0]
 	if today.Totals.Tokens != 28 || prepared.Payload.Data.Sessions.Available {
 		close(release)
 		t.Fatalf("wrong first batch: %+v", today.Totals)
