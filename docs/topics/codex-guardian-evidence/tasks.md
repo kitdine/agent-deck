@@ -25,7 +25,7 @@ updated: 2026-12-12
 | --- | --- | --- |
 | 1. `evidence-codec` | [x] | [x] |
 | 2. `source-proof` | [x] | [x] |
-| 3. `settlement` | [ ] | [ ] |
+| 3. `settlement` | [x] | [x] |
 | 4. `proof-plan` | [ ] | [ ] |
 | 5. `ledger-swap` | [ ] | [ ] |
 | 6. `scan-round` | [ ] | [ ] |
