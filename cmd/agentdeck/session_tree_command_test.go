@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // jsonAt walks decoded JSON by object keys and array indexes (as strings).
@@ -72,6 +73,16 @@ func treeInput(t *testing.T, block any) float64 {
 	return jsonAt(t, block, "tokens", "input_tokens").(float64)
 }
 
+func statsAtTreeFixtureTime(t *testing.T, lab *treeLab) map[string]any {
+	t.Helper()
+	// The tree rollouts are dated November 12. Scope the fixed clock to
+	// the relative window so later commands still use their own clocks.
+	previous := commandNow
+	commandNow = func() time.Time { return time.Date(2026, 12, 2, 13, 0, 0, 0, time.UTC) }
+	defer func() { commandNow = previous }()
+	return lab.json(t, "usage", "stats", "--period", "30d")
+}
+
 // The command entries agree on one root with two visible descendants: three
 // list rows, five documents of three sessions, and one root everywhere that
 // counts sessions of work.
@@ -122,7 +133,7 @@ func TestCodexSessionTreeListSearchStatsAndDesktopAgree(t *testing.T) {
 	}
 
 	// The same single root is what the session average and the desktop count.
-	stats := lab.json(t, "usage", "stats", "--period", "30d")
+	stats := statsAtTreeFixtureTime(t, lab)
 	totals := jsonAt(t, stats, "data", "totals").(map[string]any)
 	if totals["sessions"] != float64(1) || totals["tokens"] != float64(208) || totals["average_tokens_per_session"] != "208.00" {
 		t.Fatalf("stats totals = %v", totals)
@@ -469,7 +480,7 @@ func TestCodexSessionTreeGuardianSubtotalLeavesTheRequesterWhenTheChildProvesIt(
 	if treeInput(t, jsonAt(t, show, "data", "session_tree", "guardian")) != 100 || len(jsonAt(t, show, "data", "invocations").([]any)) != 1 {
 		t.Fatalf("show: %v", jsonAt(t, show, "data"))
 	}
-	if stats := lab.json(t, "usage", "stats", "--period", "30d"); jsonAt(t, stats, "data", "totals", "sessions") != float64(1) || jsonAt(t, stats, "data", "totals", "input_tokens") != float64(200) {
+	if stats := statsAtTreeFixtureTime(t, lab); jsonAt(t, stats, "data", "totals", "sessions") != float64(1) || jsonAt(t, stats, "data", "totals", "input_tokens") != float64(200) {
 		t.Fatalf("the Guardian response must count once in tokens and add no session: %v", jsonAt(t, stats, "data", "totals"))
 	}
 
@@ -527,7 +538,7 @@ func TestCodexSessionTreeUnlinkedChildStaysQueryableAndOutOfTheRoots(t *testing.
 	if show["partial"] != true || jsonAt(t, show, "data", "session_tree", "root_session_id") != nil || treeInput(t, jsonAt(t, show, "data", "session_tree", "self")) != 30 {
 		t.Fatalf("show of an unlinked node: %v", show)
 	}
-	stats := lab.json(t, "usage", "stats", "--period", "30d")
+	stats := statsAtTreeFixtureTime(t, lab)
 	if jsonAt(t, stats, "data", "totals", "sessions") != float64(1) || jsonAt(t, stats, "data", "totals", "input_tokens") != float64(90) {
 		t.Fatalf("the unlinked node counts in tokens, not as a root: %v", jsonAt(t, stats, "data", "totals"))
 	}
@@ -557,7 +568,7 @@ func TestCodexSessionTreeLegacyRowAsksForARescanAndKeepsItsStoredNumbers(t *test
 		t.Fatalf("legacy text:\n%s", text)
 	}
 	// Only the proven root is a root.
-	if stats := lab.json(t, "usage", "stats", "--period", "30d"); jsonAt(t, stats, "data", "totals", "sessions") != float64(1) {
+	if stats := statsAtTreeFixtureTime(t, lab); jsonAt(t, stats, "data", "totals", "sessions") != float64(1) {
 		t.Fatalf("legacy row was counted as a root: %v", jsonAt(t, stats, "data", "totals"))
 	}
 }

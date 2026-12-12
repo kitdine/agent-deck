@@ -4344,7 +4344,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		if !statsNoScan {
 			_, scanErr = runUsageScanRound(ctx, opts, s.Progress)
 		}
-		now := time.Now()
+		now := commandNow()
 		location := displayLocation()
 		from, to, err := resolveUsageRange(ctx, s, statsPeriod, statsFrom, statsTo, now, location)
 		if err != nil {
@@ -4762,6 +4762,9 @@ func newPriceCommand(opts *commandOptions) *cobra.Command {
 }
 
 var runClientProcesses func(string) ([]int, error)
+
+var commandNow = time.Now
+
 var runClientNow = time.Now
 
 func newRunCommand(opts *commandOptions) *cobra.Command {
