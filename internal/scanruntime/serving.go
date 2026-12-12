@@ -200,7 +200,10 @@ func (r *round) closingSessionScan(ctx context.Context, sessions *store.Store, s
 	}
 	coordinator.Start(ctx)
 	defer coordinator.ConsumerDone(ingest.ConsumerSession)
-	_, err := session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{PreparedSources: sources, Coordinator: coordinator, CoverageInventoryID: r.inventoryID, Failures: failures})
+	_, err := session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{
+		PreparedSources: sources, Coordinator: coordinator, CoverageInventoryID: r.inventoryID,
+		Failures: failures, ProofRound: r.proofs,
+	})
 	return err
 }
 
@@ -241,18 +244,8 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			return
 		}
 	}
-	usageFailures, err := core.LoadSourceFailures(ctx, ingest.ConsumerUsage)
-	if err != nil {
-		fail(withStage("load_usage_failures", err))
-		return
-	}
-	sessionFailures, err := core.LoadSourceFailures(ctx, ingest.ConsumerSession)
-	if err != nil {
-		fail(withStage("load_session_failures", err))
-		return
-	}
 	service := usage.New(core, r.home)
-	service.Failures = usageFailures
+	service.Failures, service.ProofRound = r.usageFailures, r.proofs
 	service.PreparedSources = sources
 	fullInventory, err := service.Inventory(ctx)
 	if err != nil {
@@ -286,7 +279,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	if nativeBoundary && len(batches) > 0 && r.beforeServingBatch != nil && ctx.Err() == nil {
 		r.beforeServingBatch(0)
 	}
-	if err := cleanup.resolve(ctx, r.home, stateRoot, sessions, &fullInventory); err != nil {
+	if err := cleanup.resolve(ctx, r.home, core, sessions, r.proofs, &fullInventory); err != nil {
 		fail(withStage("native_cleanup", err))
 		return
 	}
@@ -319,15 +312,17 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		batchService := usage.New(core, r.home)
 		batchService.PreparedSources = batch
 		batchService.Coordinator = coordinator
-		batchService.Failures = usageFailures
+		batchService.Failures, batchService.ProofRound = r.usageFailures, r.proofs
 		batchService.CoverageInventoryID = r.inventoryID
 		batchService.CoverageBatch = true
 		// Planning discovers differences using the full accepted set. Only this
 		// batch's plans must be sealed before its shared reader can start.
-		_, err = batchService.PlanForCoordinator(ctx, coordinator, fullInventory.Removed...)
-		err = withStage(batchStage("plan_usage"), err)
+		batchPlan, planErr := batchService.PlanForCoordinator(ctx, coordinator, fullInventory.Removed...)
+		err = withStage(batchStage("plan_usage"), planErr)
+		var sessionCurrent bool
 		if err == nil {
-			err = withStage(batchStage("plan_session"), session.PlanForCoordinator(ctx, sessions.DB, r.home, batch, coordinator))
+			sessionCurrent, err = planSessionScan(ctx, sessions, r.home, batch, coordinator)
+			err = withStage(batchStage("plan_session"), err)
 		}
 		if err != nil {
 			coordinator.Close()
@@ -343,6 +338,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			inventory.Removed = nil
 		}
 		coordinator.Start(ctx)
+		catchup := r.planNativeCatchup(batch, batchPlan, sessionCurrent)
 		var usageErr, sessionErr error
 		var batchChanges map[string]int
 		var batchScan session.ScanResult
@@ -352,13 +348,17 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			defer wait.Done()
 			defer coordinator.ConsumerDone(ingest.ConsumerUsage)
 			defer perftrace.Span(perftrace.ScanUsage)()
-			batchChanges, usageErr = batchService.ScanInventory(ctx, inventory)
+			batchChanges, usageErr = catchup.scanUsage(ctx, batchService, inventory)
 		}()
 		go func() {
 			defer wait.Done()
 			defer coordinator.ConsumerDone(ingest.ConsumerSession)
 			defer perftrace.Span(perftrace.ScanSession)()
-			batchScan, sessionErr = session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{PreparedSources: batch, Coordinator: coordinator, CoverageInventoryID: r.inventoryID, Batch: true, Failures: sessionFailures})
+			batchScan, sessionErr = session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{
+				PreparedSources: batch, Coordinator: coordinator, CoverageInventoryID: r.inventoryID,
+				Batch: true, Failures: r.sessionFailures, ProofRound: r.proofs,
+			})
+			catchup.sessionFinished()
 		}()
 		wait.Wait()
 		coordinator.Close()
@@ -420,12 +420,12 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	if err == nil {
 		finishSession := perftrace.Span(perftrace.ScanSession)
 		if sessionIssues == nil {
-			err = r.closingSessionScan(ctx, sessions, sources, sessionFailures)
+			err = r.closingSessionScan(ctx, sessions, sources, r.sessionFailures)
 			if ingest.IsSourceReadError(err) {
 				sessionIssues, err = err, nil
 			}
 		} else {
-			err = session.FinalizeInventory(ctx, sessions.DB, r.home, sources)
+			err = session.FinalizeInventoryWithRound(ctx, sessions.DB, r.home, sources, r.proofs)
 		}
 		err = withStage("full_session_scan", err)
 		finishSession()
@@ -438,8 +438,8 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		cache    *ingest.FailureCache
 		issues   error
 	}{
-		{core, ingest.ConsumerUsage, usageFailures, errors.Join(usageIssues, sessionNative)},
-		{sessions, ingest.ConsumerSession, sessionFailures, errors.Join(sessionIssues, usageNative)},
+		{core, ingest.ConsumerUsage, r.usageFailures, errors.Join(usageIssues, sessionNative)},
+		{sessions, ingest.ConsumerSession, r.sessionFailures, errors.Join(sessionIssues, usageNative)},
 	} {
 		if err == nil {
 			err = withStage("save_source_failures", core.SaveSourceFailures(ctx, domain.consumer, domain.cache, sources))
