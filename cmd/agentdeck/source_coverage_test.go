@@ -50,7 +50,7 @@ func TestStoredOnlyCoverageWarningsAndNoMigration(t *testing.T) {
 					}
 				}
 				// A stored-only query must not execute even the pending migration.
-				if _, err = core.DB.ExecContext(ctx, `UPDATE schema_metadata SET version=30`); err != nil {
+				if _, err = core.DB.ExecContext(ctx, `ALTER TABLE usage_source_files DROP COLUMN antigravity_proof; UPDATE schema_metadata SET version=30`); err != nil {
 					t.Fatal(err)
 				}
 				before, err := core.ReadSourceCoverage(ctx)

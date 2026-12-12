@@ -359,6 +359,9 @@ var migrations = []migration{
 		`CREATE INDEX IF NOT EXISTS usage_tool_calls_turn ON usage_tool_calls(client,session_id,turn_index)`,
 	}},
 	{version: AntigravitySchemaVersion, statements: []string{antigravityQuotaSQL}},
+	{version: AntigravityProofSchemaVersion, statements: []string{
+		`ALTER TABLE usage_source_files ADD COLUMN antigravity_proof BLOB`,
+	}},
 }
 
 const createQuotaAlertNotices = `CREATE TABLE quota_alert_notices (
@@ -759,11 +762,8 @@ func migrate(ctx context.Context, db *sql.DB, ordered []migration) error {
 	if fresh {
 		return bootstrapAndMigrate(ctx, db, ordered)
 	}
-	version, err := schemaVersion(ctx, db)
+	version, err := coreProofSchema(ctx, db)
 	if err != nil {
-		return err
-	}
-	if err := checkSchemaAhead(version, CurrentSchemaVersion); err != nil {
 		return err
 	}
 	for _, migration := range ordered {

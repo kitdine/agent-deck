@@ -31,8 +31,8 @@ func TestClaudeLocalQuotaMigrationPreservesQuotaRows(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer core.Close()
-			if version, err := core.SchemaVersion(ctx); err != nil || version != AntigravitySchemaVersion {
-				t.Fatalf("upgraded schema=%d, want %d: %v", version, AntigravitySchemaVersion, err)
+			if version, err := core.SchemaVersion(ctx); err != nil || version != CurrentSchemaVersion {
+				t.Fatalf("upgraded schema=%d, want %d: %v", version, CurrentSchemaVersion, err)
 			}
 			for _, query := range []string{
 				`SELECT count(*) FROM quota_windows_v2 WHERE client='claude' AND window_key='five_hour'

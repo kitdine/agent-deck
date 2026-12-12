@@ -267,7 +267,8 @@ func TestQuotaIdentityReadOnlySchemaMatrix(t *testing.T) {
 			_, s, _, root := newIdentityStore(t)
 			// Roll back just the table names and relevant column shape in
 			// this read-only fixture. Upgrade tests use the original migrations.
-			if _, err := s.db.Exec(`ALTER TABLE quota_windows_v2 RENAME TO quota_windows;
+			if _, err := s.db.Exec(`ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
+				ALTER TABLE quota_windows_v2 RENAME TO quota_windows;
 				ALTER TABLE quota_envelopes_v2 RENAME TO quota_envelopes;
 				ALTER TABLE quota_alert_notices_v2 RENAME TO quota_alert_notices`); err != nil {
 				t.Fatal(err)

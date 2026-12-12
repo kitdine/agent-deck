@@ -440,6 +440,7 @@ func TestQuotaSessionReportLegacySchemaIsReadOnly(t *testing.T) {
 			if schema < store.PricingFactsSchemaVersion {
 				f.exec(`DROP TABLE usage_request_facts; DROP TABLE price_rule_sets`)
 			}
+			f.exec(`ALTER TABLE usage_source_files DROP COLUMN antigravity_proof`)
 			f.exec(`UPDATE schema_metadata SET version=?`, schema)
 			if schema < 32 {
 				// Schema 32 introduced the projection revision. The legacy

@@ -190,6 +190,7 @@ func TestRequestFactsLegacyReadOnlyLeavesEvidenceAbsent(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	db := openPricingTestStore(t, root)
+	execPricingSQL(t, db, `ALTER TABLE usage_source_files DROP COLUMN antigravity_proof`)
 	execPricingSQL(t, db, `DROP TABLE usage_request_facts; DROP TABLE price_rule_sets; UPDATE schema_metadata SET version=35;
 INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,source_path,source_offset)
 VALUES('legacy','codex','s','turn','2026-11-18T00:00:00Z','gpt-5',12,'fixture',0)`)

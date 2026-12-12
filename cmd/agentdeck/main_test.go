@@ -1624,6 +1624,12 @@ func TestDoctorCLIReportsExactSchemaMatrixWithoutSQLLeakage(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if test.version == 12 {
+					if _, err = database.Exec(ctx, "ALTER TABLE usage_source_files DROP COLUMN antigravity_proof"); err != nil {
+						database.Close()
+						t.Fatal(err)
+					}
+				}
 				if test.drop {
 					if _, err = database.Exec(ctx, "DROP TABLE usage_tool_calls"); err != nil {
 						database.Close()
@@ -1716,6 +1722,7 @@ func TestStateMigrateTextAndJSONUpgradeSchema12(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err = database.Exec(ctx, `
+		ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
 		DROP TRIGGER quota_samples_on_session_delete;
 		DROP TRIGGER quota_samples_on_provider_selection;
 		DROP TRIGGER quota_samples_on_observed_provider;

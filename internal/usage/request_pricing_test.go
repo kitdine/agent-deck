@@ -202,6 +202,7 @@ func TestRequestPricingReadOnlyCatalogWithoutFactsTables(t *testing.T) {
 	if _, _, err := upsertTx(ctx, db.DB, event.Event); err != nil {
 		t.Fatal(err)
 	}
+	execPricingSQL(t, db, `ALTER TABLE usage_source_files DROP COLUMN antigravity_proof`)
 	execPricingSQL(t, db, `DROP TABLE usage_request_facts; DROP TABLE price_rule_sets; UPDATE schema_metadata SET version=35`)
 	readOnly, err := store.OpenReadOnly(ctx, dir)
 	if err != nil {

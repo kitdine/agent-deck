@@ -22,7 +22,7 @@ updated: 2026-12-11
 | Task | Dev | Review |
 | --- | --- | --- |
 | 1. `proof-record` | [x] | [x] |
-| 2. `schema-41` | [ ] | [ ] |
+| 2. `schema-41` | [x] | [x] |
 | 3. `serving-compatibility` | [ ] | [ ] |
 | 4. `portable-proof-removal` | [ ] | [ ] |
 | 5. `prefix-validation` | [ ] | [ ] |
@@ -89,7 +89,8 @@ agentdeck_torn_swift() (
 无任务前置，L3。§4 专列和版本迁移、§7 升级，支撑 R3、R7。限 `internal/store/{store,migrations,schema_probe}.go`、相关建表和列校验、`internal/doctor/doctor_test.go`、`cmd/agentdeck/main_test.go`。不在这里启用共享读写。
 
 - 新库和升级库均为 `usage_source_files` 与 `session_sources` 增加可空 `antigravity_proof BLOB`。状态锁下将核心 40→41 增列和版本同事务提交，`CurrentSchemaVersion=41`。会话经 `OpenSessions` 独立、可重入增列。存量及非目标行 NULL，不扫历史、不回填、不改事实、检查点或桌面 epoch。旧库只读缺列按 NULL 投影，不查询缺列、不迁移。拒绝核心 40 私加同名列或值、41 缺列、同名列类型或可空性错误，不删库。
-- `scripts/run-go-test.sh ./internal/store ./internal/doctor ./cmd/agentdeck -run 'Test(AntigravityProofSchema|ConcurrentOpenersAddTheSessionColumnsOnce|StateMigrateTextAndJSONUpgradeSchema12|DoctorCLIReportsExactSchemaMatrixWithoutSQLLeakage)'`。将新库模拟为 schema 12 的夹具须先移除新增的 antigravity_proof 列，再按既有降版准备步骤验证完整迁移；保留真实核心 40 上私加同名列的拒绝对照。检查新建、旧库只读无写、并发打开、事务中断回滚与重试、异常列、已存/支持版本和升级指引。用隔离旧 40 程序实际拒开 41，新程序拒开 42，均报 `schema_ahead`。旧独立会话入口没有这道核心门禁，不支持新旧写者混用。3 负责同步 Swift 上限，4 负责归档路径。
+- `scripts/run-go-test.sh ./internal/store ./internal/doctor ./cmd/agentdeck -run 'Test(AntigravityProofSchema|ConcurrentOpenersAddTheSessionColumnsOnce|StateMigrateTextAndJSONUpgradeSchema12|DoctorCLIReportsExactSchemaMatrixWithoutSQLLeakage|CheckOlderAndFutureSchemasAreSafeAndReadable|CheckUsageSchemaMatrixNeverLeaksSQL)'`。将新库模拟为 schema 12 的夹具须先移除新增的 antigravity_proof 列，再按既有降版准备步骤验证完整迁移；保留真实核心 40 上私加同名列的拒绝对照。检查新建、旧库只读无写、并发打开、事务中断回滚与重试、异常列、已存/支持版本和升级指引。用隔离旧 40 程序实际拒开 41，新程序拒开 42，均报 `schema_ahead`。旧独立会话入口没有这道核心门禁，不支持新旧写者混用。3 负责同步 Swift 上限，4 负责归档路径。
+- 第 2 项同时维护以下旧库合成夹具。降版前先删除新增证明列，备份清单与未来版本拒绝对照分别取当前版本和当前版本加一。执行 `scripts/run-go-test.sh ./internal/usage ./internal/sessionorigin ./internal/quota ./internal/desktop ./internal/backup -run '^Test(RequestFactsLegacyReadOnlyLeavesEvidenceAbsent|RequestPricingReadOnlyCatalogWithoutFactsTables|Schema34ReadOnlyKeepsLegacyOriginUntilNormalUpgrade|QuotaIdentityReadOnlySchemaMatrix|SubscriptionLegacyProjection|ServingClaudeLocalQuotaSchemaRetainsCompatiblePredecessors|AntigravityBackupScrubsAndRestoresSchema39|RestoreQuotaIdentityCompactsExternalEmptyTable|AntigravityBackupRoundTripPreservesPortableOriginsAndHistory)$'`。保留旧版本的原行为断言，第 3 项另验兼容矩阵和金标，第 4 项另验备份中的证明清除。
 
 ### 3. serving-compatibility
 

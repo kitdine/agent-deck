@@ -31,7 +31,8 @@ func TestServingClaudeLocalQuotaSchemaRetainsCompatiblePredecessors(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := core.DB.ExecContext(ctx, `UPDATE schema_metadata SET version=?`, store.ClaudeLocalQuotaSchemaVersion); err != nil {
+	if _, err := core.DB.ExecContext(ctx, `ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
+		UPDATE schema_metadata SET version=?`, store.ClaudeLocalQuotaSchemaVersion); err != nil {
 		t.Fatal(err)
 	}
 	unsafePlan := "legacy-unsafe@example.test"

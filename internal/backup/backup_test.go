@@ -1303,7 +1303,7 @@ func TestAntigravityBackupRoundTripPreservesPortableOriginsAndHistory(t *testing
 	before := captureSource(t, source.core.DB)
 	archive := source.archive(t, true)
 	manifest, entries, err := readEncrypted(archive, "passphrase")
-	if err != nil || manifest.DatabaseSchemas[coreName] != 40 || manifest.DatabaseSchemas[sessionsName] != 1 {
+	if err != nil || manifest.DatabaseSchemas[coreName] != store.CurrentSchemaVersion || manifest.DatabaseSchemas[sessionsName] != 1 {
 		t.Fatalf("backup schema manifest = %v: %v", manifest.DatabaseSchemas, err)
 	}
 	exported := openCoreBytes(t, entries[coreName])
@@ -1356,7 +1356,7 @@ func TestAntigravityBackupRoundTripPreservesPortableOriginsAndHistory(t *testing
 		ahead        bool
 	}{
 		{"unknown_client", `UPDATE origin_overrides SET client='unsupported' WHERE client='antigravity'`, false},
-		{"schema_ahead", `UPDATE schema_metadata SET version=41`, true},
+		{"schema_ahead", fmt.Sprintf(`UPDATE schema_metadata SET version=%d`, store.CurrentSchemaVersion+1), true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			invalid := tamperCore(t, archive, func(db *sql.DB) { execAll(t, db, test.update) })
@@ -1365,8 +1365,8 @@ func TestAntigravityBackupRoundTripPreservesPortableOriginsAndHistory(t *testing
 				t.Fatalf("restore returned %v, want invalid archive", err)
 			} else if test.ahead {
 				var ahead *store.SchemaAhead
-				if !errors.As(err, &ahead) || ahead.Stored != 41 || ahead.Supported != 40 {
-					t.Fatalf("restore returned %v, want schema_ahead (41 > 40)", err)
+				if !errors.As(err, &ahead) || ahead.Stored != store.CurrentSchemaVersion+1 || ahead.Supported != store.CurrentSchemaVersion {
+					t.Fatalf("restore returned %v, want schema_ahead (%d > %d)", err, store.CurrentSchemaVersion+1, store.CurrentSchemaVersion)
 				}
 			}
 			if _, err := os.Stat(target); !errors.Is(err, fs.ErrNotExist) {
@@ -1378,7 +1378,8 @@ func TestAntigravityBackupRoundTripPreservesPortableOriginsAndHistory(t *testing
 
 func makeBackupSchema39Fixture(t *testing.T, db *sql.DB) {
 	t.Helper()
-	execAll(t, db, `DROP TRIGGER quota_antigravity_samples_on_session_delete;
+	execAll(t, db, `ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
+		DROP TRIGGER quota_antigravity_samples_on_session_delete;
 		DROP TABLE quota_antigravity_samples;
 		ALTER TABLE quota_windows_v2 DROP COLUMN used_percent_known;
 		ALTER TABLE quota_windows_v2 DROP COLUMN remaining_amount;
@@ -1425,8 +1426,8 @@ func TestAntigravityBackupScrubsAndRestoresSchema39(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restored.Close()
-	if version, err := restored.SchemaVersion(ctx); err != nil || version != 40 {
-		t.Fatalf("restored schema %d, want 40: %v", version, err)
+	if version, err := restored.SchemaVersion(ctx); err != nil || version != store.CurrentSchemaVersion {
+		t.Fatalf("restored schema %d, want %d: %v", version, store.CurrentSchemaVersion, err)
 	}
 	if rowCount(t, restored.DB, "quota_windows_v2") != 0 || rowCount(t, restored.DB, "quota_antigravity_samples") != 0 || rowCount(t, restored.DB, "settings") != 0 {
 		t.Fatal("schema 39 restore retained local quota data")
