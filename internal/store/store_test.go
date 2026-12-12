@@ -346,6 +346,69 @@ func TestBackupSQLiteFileCopiesWALCommittedDataAndCanReopen(t *testing.T) {
 	assertMode(t, filepath.Join(state, "snapshot.sqlite3"), platform.FileMode)
 }
 
+func TestBackupSQLiteFileLiteralSourceWithWAL(t *testing.T) {
+	ctx := t.Context()
+	root := filepath.Join(t.TempDir(), "run%41 ?#")
+	if err := os.Mkdir(root, platform.DirectoryMode); err != nil {
+		t.Fatal(err)
+	}
+	// Seed by basename so the driver's DSN parser never sees the reserved characters.
+	t.Chdir(root)
+	db, err := sql.Open("sqlite", "agentdeck.sqlite3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, query := range []string{
+		"PRAGMA journal_mode=WAL",
+		"CREATE TABLE records(value TEXT)",
+		"PRAGMA wal_checkpoint(TRUNCATE)",
+		"INSERT INTO records VALUES ('committed')",
+	} {
+		if _, err := db.ExecContext(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := probeSourceFiles(t, root)
+	if len(before["agentdeck.sqlite3-wal"]) == 0 {
+		t.Fatal("fixture lacks committed WAL")
+	}
+	t.Chdir(filepath.Dir(root))
+	source := filepath.Join(filepath.Base(root), "agentdeck.sqlite3")
+	destination := filepath.Join(t.TempDir(), "snapshot.sqlite3")
+	if err := BackupSQLiteFile(ctx, source, destination); err != nil {
+		t.Fatal(err)
+	}
+	after := probeSourceFiles(t, root)
+	for _, file := range []string{"agentdeck.sqlite3", "agentdeck.sqlite3-wal"} {
+		if before[file] != after[file] {
+			t.Fatalf("backup changed source %s", file)
+		}
+	}
+	snapshot, err := sql.Open("sqlite", destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	var value string
+	if err := snapshot.QueryRowContext(ctx, "SELECT value FROM records").Scan(&value); err != nil || value != "committed" {
+		t.Fatalf("snapshot value = %q, err = %v", value, err)
+	}
+}
+
+func TestBackupSQLiteFileDoesNotCreateMissingSource(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"missing.sqlite3", "missing?mode=rwc#literal"} {
+		destination := filepath.Join(t.TempDir(), "snapshot.sqlite3")
+		if err := BackupSQLiteFile(t.Context(), filepath.Join(root, name), destination); err == nil {
+			t.Errorf("backup of missing %q succeeded", name)
+		}
+	}
+	if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
+		t.Fatalf("missing source directory contents = %v, err = %v", files, err)
+	}
+}
+
 func TestIntegrityCheckForHealthyAndCorruptDatabases(t *testing.T) {
 	ctx := context.Background()
 	state := filepath.Join(t.TempDir(), "state")
