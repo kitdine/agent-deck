@@ -8549,7 +8549,12 @@
                 "first_at": "string",
                 "last_at": "string",
                 "tool_calls": "number",
-                "tools": [],
+                "tools": [
+                  {
+                    "calls": "number",
+                    "name": "string"
+                  }
+                ],
                 "total_duration_ms": "number"
               },
               "api_share": "string",

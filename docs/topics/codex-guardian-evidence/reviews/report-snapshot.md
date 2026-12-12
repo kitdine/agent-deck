@@ -109,3 +109,67 @@ Completion gate: VERIFIED
 两轮候选在同秒窗口的一致性上仍有遗漏，修订由 Codex 6.3 Astra max 提升至 ultra。OpenCode 使用独立上下文复评，派发 GPT-6.3 Astra max，核对精确候选及执行依据。作者在隔离归档使用离线 vendor 和 `scripts/run-go-test.sh`。普通定向 42 个顶层共 90 项，竞态 20 个顶层共 58 项，含未变存储包的已有结果，零跳过。CLI 构建、三包 vet、格式、差异空白和严格回放通过。
 
 同秒记录有现有 Antigravity 格式及正常扫描入口依据，未认定用户现场发生该组合。受控双连接提交验证快照契约，未测自然并发频率。未执行全套、生产账本切换或桌面缓存验收。
+
+## Round 4 — 2026-12-12
+
+### 📋 端到端契约中的起始秒工具调用
+
+📊 综合评分 8/10
+
+✅ CI 复核未通过
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+### 🔴 必须修复
+
+**CGE-RS-R4-F1 · P2 · open**。[PR #138 的 Go 检查](https://github.com/kitdine/agent-deck/actions/runs/49027376542/job/150803218366)在 `TestIsolatedEndToEndFlow` 比较 `usage.stats` 时失败。现有样本将 `data.models[0].activity.tools` 记录为空数组。修正时间筛选后，该数组包含一个已有的工具计数对象，字段为 `name` 和 `calls`。
+
+原夹具通过真实扫描写入一次发生在 UTC 2026 年 7 月 14 日零时后 0.5 秒的 MCP 工具调用 `explore`。查询包含当日，父提交按时间字符串比较时漏掉了该调用。两次查询分别为普通统计与按 `phase7` 筛选的统计，后者覆盖前者的契约采样。两次都应保留一次工具调用，活动从零时后 0.5 秒开始，在零时后 1 秒结束。
+
+💡 保留当前时间比较、原有日期和筛选条件，按生成流程刷新唯一变化的工具数组元素形状。分别断言两次查询的工具名称、次数和活动时间。保持全部命令契约比较和隐私断言。
+
+### 🟢 已核实的行为
+
+两份数据库均有同一条状态为 `started` 的工具记录。每次统计仍有一笔事件、12 个 token 和一个会话，完成与失败工具数均为零。82 个命令契约和叶命令清单中未发现其他形状差异。没有新增公开字段。
+
+### 📝 证据与边界
+
+失败头 `7ea3d3fc0132313654b162c6d585779f91793591`，父提交 `6d804191871f62938bd58ccd0a87c9c62bccb293`。独立 OpenCode 诊断使用 Go 1.27.4、darwin/amd64、私有归档及离线 vendor，在两个提交分别执行 `scripts/run-go-test.sh ./cmd/agentdeck -run '^TestIsolatedEndToEndFlow$'`。父提交通过，失败头原样运行和仅观察字段的运行均在同一契约处失败。主控核对作业日志、原夹具和金标。汇总任务 `verify` 因 Go 检查失败及竞态任务跳过而失败。
+
+原提交的定向证据仍适用于已测范围，没有覆盖本次端到端样本差异。更新主线至 `e7cff5ae` 后，16 笔补丁逐一核对一致，修订基线为 `476de2990cf0a359a923e4b109feb944da25afd3`。本轮仅核对仓库现有隔离输入，未使用用户数据。
+
+### 后续安排
+
+修复：codex-guardian-evidence / report-snapshot / CGE-RS-R4-F1
+
+## Round 5 — 2026-12-12
+
+### 📋 工具数组样本和实际调用断言
+
+📊 综合评分 10/10
+
+✅ 复评通过
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+### 🔴 必须修复
+
+无。**CGE-RS-R4-F1 · P2 · closed**。两个同秒窗口问题保持关闭。
+
+### 🟢 已核实的行为
+
+保留原始扫描输入、日期范围和 Provider 筛选。普通统计及 `--provider phase7` 各自核对一笔事件、12 个 token、一个会话和正确的模型。两次活动均从 UTC 零时后 0.5 秒到零时后 1 秒，只有一次 `explore` 调用，完成数与失败数均为零。筛选结果也纳入隐私检查。
+
+82 个命令契约和 81 个叶命令中，只有 `usage.stats.success_schema.data.models[0].activity.tools` 从空数组变为包含已有 `calls` 数字和 `name` 字符串的对象数组。完整契约比较保留。没有修改生产代码。
+
+### 📝 证据与边界
+
+基线 `476de2990cf0a359a923e4b109feb944da25afd3`，两文件树 `44ac20961cb588a77a1a56bace5aecd198a59cca`，八位对象缩写二进制差异 SHA-256 为 `5742226948858ef29b969532525f195d6016dffd2062ca8bab0ed2abb9b925e6`。独立 Codex 6.3 Astra xhigh 冷复评核对原始输入、断言和全部样本差异。主控核对两文件和主线交集，CEv1 五项通过。
+
+作者在隔离归档复现失败后执行 `UPDATE_AGENTDECK_GOLDEN=1 scripts/run-go-test.sh ./cmd/agentdeck -run '^TestIsolatedEndToEndFlow$'`。清除更新变量后执行 `scripts/run-go-test.sh ./cmd/agentdeck -run '^Test(IsolatedEndToEndFlow|GUIJSONContractFixture)$'`，两项均通过，零跳过。定向 vet、格式、差异及空白检查通过。
+
+变基前后 16 笔提交的累计正向差异 SHA-256 均为 `024627c44d09312adae2cad05d6507606afb15fcac34781c6c016b4bd199feb8`，逆向均为 `b5417951bdad2f16d790da77db18d12bf9b5d77d82f08782832e74c26708d5ec`。#141 仅影响 Widget CI 脚本与测试。#142 的可选会话备份路径没有被本例调用。原报告实现、窗口及快照证据在对应范围内继续适用。检查排除第 9 项及 R9，未代替新提交的远端 CI 或最终组合验收。

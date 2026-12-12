@@ -175,21 +175,12 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	usageScanOut := runJSON("usage.scan", "", "usage", "scan")
 	usageSummaryOut := runJSON("usage.summary", "", "usage", "summary")
 	usageStatsOut := runJSON("usage.stats", "", "usage", "stats", "--from", "2026-07-14", "--to", "2026-07-20")
+	assertPhase7Stats(t, "unfiltered", usageStatsOut)
 	usageSignalsOut := runJSON("usage.signals", "", "usage", "signals", "--period", "all", "--sub")
 	providerStats := runJSON("usage.stats", "", "usage", "stats", "--from", "2026-07-14", "--to", "2026-07-20", "--provider", "phase7")
-	var providerStatsEnvelope struct {
-		Data struct {
-			Totals struct {
-				Events int64 `json:"events"`
-			} `json:"totals"`
-			Providers []struct {
-				Name   string `json:"name"`
-				Client string `json:"client"`
-			} `json:"providers"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(providerStats, &providerStatsEnvelope); err != nil || providerStatsEnvelope.Data.Totals.Events == 0 || len(providerStatsEnvelope.Data.Providers) != 1 || providerStatsEnvelope.Data.Providers[0].Name != "phase7" || providerStatsEnvelope.Data.Providers[0].Client != "codex" {
-		t.Fatalf("provider-filtered stats = %#v, %v", providerStatsEnvelope.Data, err)
+	filtered := assertPhase7Stats(t, "--provider phase7", providerStats)
+	if len(filtered.Providers) != 1 || filtered.Providers[0].Name != "phase7" || filtered.Providers[0].Client != "codex" {
+		t.Fatalf("provider-filtered stats providers = %+v", filtered.Providers)
 	}
 	usageSessionsOut := runJSON("usage.sessions", "", "usage", "sessions")
 	if !bytes.Contains(usageSessionsOut, []byte("phase7-acp")) {
@@ -357,7 +348,7 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	assertACPArchiveClean(t, archive, "passphrase", false, archiveForbidden)
 	privateValues := append([]string{"phase7-e2e-secret"}, archiveForbidden...)
 	for _, contents := range [][]byte{
-		scanOut, usageScanOut, usageSummaryOut, usageStatsOut, usageSignalsOut, usageSessionsOut, usageDiagnoseOut,
+		scanOut, usageScanOut, usageSummaryOut, usageStatsOut, providerStats, usageSignalsOut, usageSessionsOut, usageDiagnoseOut,
 		sessionScanOut, sessionListOut, snapshot, agyScope, nativeInventory, nativeExtension, search,
 		backupCreateOut, backupListOut, backupInspectOut, doctorOut, restoredOutput.Bytes(), watchLine,
 		restoredCoreBytes,
@@ -381,6 +372,32 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 		return
 	}
 	assertCommandContracts(t, fixture.Contracts, observed)
+}
+
+// Both invocations share one schema entry. Check each response independently
+// so the provider-filtered sample cannot hide a missing call in the first.
+func assertPhase7Stats(t *testing.T, scope string, encoded []byte) usage.StatsReport {
+	t.Helper()
+	var envelope struct {
+		Data usage.StatsReport `json:"data"`
+	}
+	if err := json.Unmarshal(encoded, &envelope); err != nil {
+		t.Fatalf("usage.stats %s: %v", scope, err)
+	}
+	stats := envelope.Data
+	if totals := stats.Totals; totals.Events != 1 || totals.Tokens != 12 || totals.Sessions != 1 {
+		t.Fatalf("usage.stats %s: events=%d tokens=%d sessions=%d", scope, totals.Events, totals.Tokens, totals.Sessions)
+	}
+	if len(stats.Models) != 1 || stats.Models[0].Client != "codex" || stats.Models[0].Name != "gpt-5.4" {
+		t.Fatalf("usage.stats %s: models=%+v", scope, stats.Models)
+	}
+	activity := stats.Models[0].Activity
+	if activity == nil || activity.FirstAt != "2026-07-14T00:00:00.5Z" || activity.LastAt != "2026-07-14T00:00:01Z" ||
+		activity.ToolCalls != 1 || activity.CompletedCalls != 0 || activity.FailedCalls != 0 ||
+		!reflect.DeepEqual(activity.Tools, []usage.StatsToolCount{{Name: "explore", Calls: 1}}) {
+		t.Fatalf("usage.stats %s: model activity=%+v", scope, activity)
+	}
+	return stats
 }
 
 func captureAntigravityQuotaContracts(t *testing.T, state, home string, runStateJSON func(string, string, string, ...string) []byte) {
