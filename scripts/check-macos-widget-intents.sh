@@ -10,14 +10,21 @@ fi
 # executable bundles must advertise the same configuration intent identifiers.
 widget="$1/Contents/PlugIns/AgentDeckWidget.appex"
 actions=Contents/Resources/Metadata.appintents/extract.actionsdata
-for bundle in "$1" "$widget"; do
+for role in host widget; do
+  bundle=$1
+  if [[ $role == widget ]]; then
+    bundle=$widget
+  fi
   metadata="$bundle/$actions"
   for intent in ClientPeriodWidgetIntent ClientWidgetIntent QuotaWidgetIntent ClientComparisonWidgetIntent; do
     identifier=$(/usr/bin/plutil -extract "actions.$intent.identifier" raw -o - "$metadata" 2>/dev/null) || {
-      echo "missing Widget configuration intent $intent" >&2
+      echo "$role: missing Widget configuration intent $intent" >&2
       exit 1
     }
-    [[ $identifier == "$intent" ]] || exit 1
+    if [[ $identifier != "$intent" ]]; then
+      echo "$role: unexpected Widget configuration identifier for $intent" >&2
+      exit 1
+    fi
   done
   if ! /usr/bin/plutil -convert json -o - "$metadata" 2>/dev/null | jq -e '
     def values:
@@ -57,7 +64,7 @@ for bundle in "$1" "$widget"; do
         [.cases[].identifier] == ["today", "7d", "30d"] and
         [.cases[].displayRepresentation.title.key] == ["Today", "7 days", "30 days"]))
   ' >/dev/null 2>&1; then
-    echo "unexpected Quota or client comparison configuration metadata" >&2
+    echo "$role: unexpected Quota or client comparison configuration metadata" >&2
     exit 1
   fi
 done
