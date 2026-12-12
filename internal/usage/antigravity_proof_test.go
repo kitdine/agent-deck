@@ -1,0 +1,1052 @@
+package usage
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/kitdine/agent-deck/internal/ingest"
+	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
+	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/session"
+	"github.com/kitdine/agent-deck/internal/store"
+)
+
+type usageProofLog struct {
+	antigravityUsageLog
+	round        *store.AntigravityProofRound
+	peer         *store.Store
+	peerFailures *ingest.FailureCache
+}
+
+func newUsageProofLog(t *testing.T, data string) usageProofLog {
+	t.Helper()
+	ctx, state, home := t.Context(), t.TempDir(), t.TempDir()
+	lock, err := store.AcquireScanLock(ctx, state, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lock.Release() })
+	core, err := store.Open(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = core.Close() })
+	peer, err := store.OpenSessions(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	s := New(core, home)
+	s.MachineIdentity = func(context.Context) (string, error) { return "synthetic", nil }
+	s.Failures = ingest.NewFailureCache(nil)
+	failures := ingest.NewFailureCache(nil)
+	round := store.NewAntigravityProofRound(ctx, state, store.AntigravityProofAccess{
+		Usage: core, Session: peer, UsageFailures: s.Failures, SessionFailures: failures, AllWriters: true,
+	})
+	if round == nil {
+		t.Fatal("missing publication round")
+	}
+	t.Cleanup(round.Close)
+	s.ProofRound = round
+	root := fixture.Roots(t, home)[0]
+	summary := fixture.Summary(t, root, true)
+	fixture.Row(t, summary, "cursor", "", "")
+	path := fixture.Log(t, root, "cursor", platform.AntigravityPrimaryLog, data)
+	return usageProofLog{antigravityUsageLog{s, summary, root, path}, round, peer, failures}
+}
+
+func (l usageProofLog) source(t *testing.T) ingest.Source {
+	t.Helper()
+	inv, err := l.s.Inventory(t.Context())
+	if err != nil || len(inv.Entries) != 1 {
+		t.Fatalf("inventory %d: %v", len(inv.Entries), err)
+	}
+	return inv.Entries[0].source()
+}
+
+func (l usageProofLog) raw(t *testing.T) []byte {
+	t.Helper()
+	var b []byte
+	if err := l.s.Store.DB.QueryRow("SELECT antigravity_proof FROM usage_source_files WHERE path=?", l.path).Scan(&b); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func (l usageProofLog) turns(t *testing.T, want string) {
+	t.Helper()
+	var got sql.NullString
+	if err := l.s.Store.DB.QueryRow("SELECT group_concat(turn_index) FROM (SELECT turn_index FROM usage_events ORDER BY turn_index)").Scan(&got); err != nil || got.String != want {
+		t.Fatalf("turns = %q want %q: %v", got.String, want, err)
+	}
+}
+
+func TestAntigravityProofUsageConflict(t *testing.T) {
+	l := newUsageProofLog(t, fixture.Planner(1, 11, ""))
+	l.scan(t)
+	before := l.checkpoint(t)
+	if len(l.raw(t)) != 159 {
+		t.Fatal("missing first publication")
+	}
+	fixture.Log(t, l.root, "cursor", platform.AntigravityPrimaryLog, fixture.Planner(1, 22, "")+fixture.Planner(3, 33, ""))
+	stats, err := l.s.Scan(t.Context())
+	if !ingest.NeedsRetry(err) || stats["native_conflicts"] == 0 {
+		t.Fatalf("conflict %v: %v", stats, err)
+	}
+	l.turns(t, "2,4")
+	after := l.checkpoint(t)
+	if after.cursor != before.cursor || after.hash != before.hash || l.raw(t) != nil {
+		t.Fatal("conflict must retain local prefix and revoke the old proof")
+	}
+}
+
+func (l usageProofLog) rewrite(t *testing.T, data string) {
+	t.Helper()
+	fixture.Log(t, l.root, "cursor", platform.AntigravityPrimaryLog, data)
+}
+
+func (l usageProofLog) publication(t *testing.T) *ingest.AntigravityProofRecord {
+	t.Helper()
+	record := l.round.Prepare(t.Context(), ingest.AntigravityProofSession, l.source(t)).Target()
+	if record == nil {
+		t.Fatal("missing usage publication")
+	}
+	return record
+}
+
+// Exercise the actual session scan for its metadata and local checkpoint.
+// Supply just the peer proof column using the native reader and codec so
+// these tests do not depend on session's production wiring.
+func (l usageProofLog) publishPeer(t *testing.T) *ingest.AntigravityProofRecord {
+	t.Helper()
+	ctx, src := t.Context(), l.source(t)
+	previous := l.round.Prepare(ctx, ingest.AntigravityProofUsage, src).Target()
+	var prior ingest.AntigravityCheckpoint
+	if previous != nil {
+		if err := l.peer.DB.QueryRow("SELECT identity,cursor,prefix_hash FROM session_sources WHERE source_path=?", l.path).Scan(&prior.Identity, &prior.CommittedCursor, &prior.CommittedPrefix); err != nil {
+			t.Fatal(err)
+		}
+		prior.Proof = &ingest.AntigravityProofInput{Local: previous, LookupPeer: func(context.Context) *ingest.AntigravityProofRecord { return l.publication(t) }}
+	}
+	capture, err := ingest.ReadAntigravity(ctx, src, prior, func(ingest.AntigravityRecord) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = session.Scan(ctx, l.peer.DB, l.s.Home); err != nil {
+		t.Fatal(err)
+	}
+	row, ok := l.round.Store(ingest.AntigravityProofSession).Row(src, src.Identity, src.Size, capture.Cursor, capture.Prefix)
+	if !ok {
+		t.Fatal("unbound peer")
+	}
+	record, err := capture.ProofChange.Apply(row, previous, capture.ProofPeer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := record.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := l.peer.DB.Exec("UPDATE session_sources SET antigravity_proof=? WHERE source_path=? AND identity=? AND cursor=? AND prefix_hash=?", raw, l.path, src.Identity, capture.Cursor, capture.Prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("peer rows %d: %v", n, err)
+	}
+	return record
+}
+
+func (l usageProofLog) rebuild(t *testing.T, wantMalformed int) {
+	t.Helper()
+	stats, warnings, err := l.s.Rebuild(t.Context())
+	if err != nil || len(warnings) != 0 || stats["malformed"] != wantMalformed {
+		t.Fatalf("rebuild %v %v: %v", stats, warnings, err)
+	}
+}
+
+func (l usageProofLog) refused(t *testing.T, before usageCheckpoint) {
+	t.Helper()
+	stats, err := l.s.Scan(t.Context())
+	issues := ingest.SourceIssues(err, l.s.Home)
+	if len(issues) != 1 || issues[0].Reason != "source_unreadable" || !ingest.NeedsRetry(err) || stats["malformed"] != 0 || l.checkpoint(t) != before {
+		t.Fatalf("expected retry with old checkpoint, got %v %v: %v", stats, issues, err)
+	}
+}
+
+func TestAntigravityProofUsageIssueAndExtend(t *testing.T) {
+	ctx := t.Context()
+	a, b := fixture.Planner(1, 11, ""), fixture.Planner(2, 12, "")
+	const k = `{"type":"CHECKPOINT","step_index":0}` + "\n"
+	for _, rebuild := range []bool{false, true} {
+		name := "scan"
+		if rebuild {
+			name = "rebuild"
+		}
+		t.Run(name, func(t *testing.T) {
+			l := newUsageProofLog(t, a)
+			l.scan(t)
+			first := l.raw(t)
+			if len(first) != 159 {
+				t.Fatal("first read should have P only")
+			}
+			target := l.publishPeer(t)
+			l.rebuild(t, 0)
+			if !bytes.Equal(first, l.raw(t)) {
+				t.Fatal("same content rotated P")
+			}
+			// A failed peer may still be the target of an independent rewrite.
+			src := l.source(t)
+			l.round.RememberFailure(l.peerFailures, src, ingest.SourceFailure(src, errors.New("synthetic failure")), l.s.Home, true)
+			l.rewrite(t, k+a)
+			if rebuild {
+				l.rebuild(t, 0)
+			} else {
+				l.scan(t)
+			}
+			replaced := l.publication(t)
+			clean, ok := replaced.Replaces(target)
+			if !ok || clean != replaced.Current() || clean.Cursor != int64(len(k+a)) {
+				t.Fatal("missing E for failed target")
+			}
+			issued := l.raw(t)
+			l.rebuild(t, 0)
+			if !bytes.Equal(issued, l.raw(t)) {
+				t.Fatal("same-content replay changed P/E")
+			}
+			if _, err := l.s.Store.DB.Exec("UPDATE usage_source_files SET parser_version=?", ParserVersion-1); err != nil {
+				t.Fatal(err)
+			}
+			l.scan(t)
+			if !bytes.Equal(issued, l.raw(t)) {
+				t.Fatal("unrelated parser replay changed P/E")
+			}
+			fixture.Append(t, l.path, b[len(b)/2:])
+			stats, err := l.s.Scan(ctx)
+			if err != nil || stats["malformed"] != 1 {
+				t.Fatalf("torn append: %v %v", stats, err)
+			}
+			extended := l.raw(t)
+			if got, ok := l.publication(t).Replaces(target); !ok || got != clean || len(extended) != 288 || !bytes.Equal(issued[159:], extended[159:]) || bytes.Equal(issued[103:119], extended[103:119]) {
+				t.Fatal("append must rotate P and retain the original E")
+			}
+			stats, err = l.s.Scan(ctx)
+			if err != nil || stats["malformed"] != 0 || !bytes.Equal(extended, l.raw(t)) {
+				t.Fatal("unchanged scan republished")
+			}
+			fixture.Append(t, l.path, "unfinished")
+			l.scan(t)
+			if !bytes.Equal(extended, l.raw(t)) {
+				t.Fatal("unclosed tail changed P/E")
+			}
+			l.turns(t, "2")
+		})
+	}
+}
+
+func TestAntigravityProofUsageBorrow(t *testing.T) {
+	for _, mode := range []string{"scan", "direct", "rebuild"} {
+		t.Run(mode, func(t *testing.T) {
+			a, b, c := fixture.Planner(1, 11, ""), fixture.Planner(4, 14, ""), fixture.Planner(6, 16, "")
+			l := newUsageProofLog(t, a)
+			l.scan(t)
+			l.publishPeer(t)
+			before, local := l.checkpoint(t), l.publication(t)
+			l.rewrite(t, b)
+			peer := l.publishPeer(t)
+			if _, ok := peer.Replaces(local); !ok {
+				t.Fatal("missing loan fixture")
+			}
+			fixture.Append(t, l.path, "torn\n"+c)
+			src := l.source(t)
+			l.round.RememberFailure(l.peerFailures, src, ingest.SourceFailure(src, errors.New("failed generation")), l.s.Home, false)
+			l.refused(t, before)
+			l.turns(t, "2")
+			l.peerFailures.Clear(l.path)
+			var stats map[string]int
+			var err error
+			switch mode {
+			case "scan":
+				stats, err = l.s.Scan(t.Context())
+			case "direct":
+				stats, err = l.s.scanFileMode(t.Context(), inventoryEntry(src), false)
+			case "rebuild":
+				l.rebuild(t, 1)
+			}
+			if mode != "rebuild" && (err != nil || stats["malformed"] != 1) {
+				t.Fatalf("borrow: %v %v", stats, err)
+			}
+			if got := l.checkpoint(t); got.cursor != src.Size || len(l.raw(t)) != 159 || got.proofBytes == before.proofBytes {
+				t.Fatal("borrow must commit a new P without E")
+			}
+			l.turns(t, "2,5,7")
+			l.rebuild(t, 1)
+			l.turns(t, "2,5,7")
+		})
+	}
+}
+
+func TestAntigravityProofUsageLocalProtection(t *testing.T) {
+	l := newUsageProofLog(t, fixture.Planner(1, 11, ""))
+	l.scan(t)
+	if _, err := l.s.Store.DB.Exec("UPDATE usage_source_files SET antigravity_proof=NULL"); err != nil {
+		t.Fatal(err)
+	}
+	l.scan(t)
+	if l.raw(t) != nil {
+		t.Fatal("skip must not backfill legacy proof")
+	}
+	fixture.Append(t, l.path, fixture.Planner(2, 12, ""))
+	l.scan(t)
+	l.turns(t, "2,3")
+	before := l.checkpoint(t)
+	if len(l.raw(t)) != 159 {
+		t.Fatal("legacy append should issue P")
+	}
+	l.rewrite(t, fixture.Planner(4, 14, "")+"torn\n")
+	l.refused(t, before)
+	stats, warnings, err := l.s.Rebuild(t.Context())
+	if err != nil || !slices.Equal(warnings, []string{"usage_source_rebuild_failed"}) || stats["malformed"] != 0 || l.checkpoint(t) != before {
+		t.Fatalf("rebuild should refuse: %v %v %v", stats, warnings, err)
+	}
+	fixture.Append(t, l.path, fixture.Planner(6, 16, ""))
+	l.refused(t, before)
+	l.turns(t, "2,3")
+	l.rewrite(t, fixture.Planner(4, 14, "")+fixture.Planner(6, 16, ""))
+	l.scan(t)
+	l.turns(t, "2,3,5,7")
+	if err := os.Remove(l.path); err != nil {
+		t.Fatal(err)
+	}
+	l.scan(t)
+	if c := l.checkpoint(t); c.cursor != 0 || l.raw(t) != nil {
+		t.Fatal("summary retained a log proof")
+	}
+	l.turns(t, "2,3,5,7")
+}
+
+func TestAntigravityProofUsagePublicationRaces(t *testing.T) {
+	for _, mode := range []string{"expired issue", "expired loan", "failed loan", "closed peer", "closed round", "revoked local", "changed log", "rollback", "busy", "cancel loan"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			a, b := fixture.Planner(1, 11, ""), fixture.Planner(4, 14, "")
+			l := newUsageProofLog(t, a)
+			l.scan(t)
+			l.publishPeer(t)
+			before := l.checkpoint(t)
+			l.rewrite(t, b)
+			borrow := mode == "expired loan" || mode == "failed loan" || mode == "revoked local" || mode == "rollback" || mode == "busy" || mode == "cancel loan"
+			if borrow {
+				l.publishPeer(t)
+				fixture.Append(t, l.path, "torn\n")
+			}
+			src := l.source(t)
+			p, err := l.s.prepareSource(ctx, inventoryEntry(src), false, nil)
+			if err != nil || p.proof.candidate == nil {
+				t.Fatalf("no candidate: %v", err)
+			}
+			w := usageWriter{s: l.s, ctx: ctx}
+			defer w.abort()
+			applied := 0
+			w.applied = func(usagePublication) { applied++ }
+			switch mode {
+			case "expired issue", "expired loan":
+				_, err = l.peer.DB.Exec("UPDATE session_sources SET antigravity_proof=NULL")
+			case "failed loan":
+				l.round.RememberFailure(l.peerFailures, src, ingest.SourceFailure(src, errors.New("new failure")), l.s.Home, true)
+			case "closed round":
+				l.round.Close()
+			case "revoked local":
+				_, err = l.s.Store.DB.Exec("UPDATE usage_source_files SET antigravity_proof=NULL")
+				before = l.checkpoint(t)
+			case "closed peer", "changed log", "cancel loan":
+				// Change the observation after staging SQL, just before COMMIT.
+				writeCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				w.ctx = writeCtx
+				validate := p.validateCaptured
+				validations := 0
+				p.validateCaptured = func() error {
+					validations++
+					if validations == 2 {
+						if mode == "cancel loan" {
+							cancel()
+						} else if mode == "closed peer" {
+							if err := l.peer.Close(); err != nil {
+								t.Fatal(err)
+							}
+						} else {
+							fixture.Append(t, l.path, "changed\n")
+						}
+					}
+					return validate()
+				}
+			case "rollback":
+				_, err = l.s.Store.DB.Exec(`CREATE TRIGGER deny_proof AFTER UPDATE OF antigravity_proof ON usage_source_files BEGIN SELECT RAISE(ABORT,'synthetic'); END`)
+			case "busy":
+				peerWrite, e := l.round.Begin(ctx, ingest.AntigravityProofSession, l.peer.DB, func(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
+					conn, e := db.Conn(ctx)
+					if e != nil {
+						return nil, nil, e
+					}
+					tx, e := conn.BeginTx(ctx, nil)
+					return tx, func() { _ = conn.Close() }, e
+				})
+				if e != nil {
+					t.Fatal(e)
+				}
+				defer peerWrite.Rollback()
+				err = peerWrite.Mark(l.path)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = w.write(p, true)
+			if mode == "expired issue" || mode == "closed peer" {
+				if err != nil || applied != 1 || len(l.raw(t)) != 159 || l.checkpoint(t).hash == before.hash {
+					t.Fatalf("independent P not committed alone: applied=%d err=%v", applied, err)
+				}
+				l.turns(t, "2,5")
+				return
+			}
+			if err == nil || applied != 0 || l.checkpoint(t) != before {
+				t.Fatalf("invalid publication escaped: applied=%d err=%v", applied, err)
+			}
+			l.turns(t, "2")
+			if mode == "cancel loan" {
+				if w.tx != nil || l.s.Store.DB.Stats().InUse != 0 {
+					t.Fatal("cancelled loan retained a transaction or connection")
+				}
+				l.scan(t)
+				l.turns(t, "2,5")
+			}
+			if mode == "rollback" {
+				if _, err := l.s.Store.DB.Exec("DROP TRIGGER deny_proof"); err != nil {
+					t.Fatal(err)
+				}
+				l.scan(t)
+				l.turns(t, "2,5")
+			}
+		})
+	}
+}
+
+func TestAntigravityProofUsageBatchRollback(t *testing.T) {
+	l := newUsageProofLog(t, fixture.Planner(1, 11, ""))
+	l.scan(t)
+	before := l.checkpoint(t)
+	fixture.Append(t, l.path, "torn\n"+fixture.Planner(2, 12, ""))
+	src := l.source(t)
+	p, err := l.s.prepareSource(t.Context(), inventoryEntry(src), false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var applied int
+	w := usageWriter{s: l.s, ctx: t.Context(), applied: func(usagePublication) { applied++ }}
+	defer w.abort()
+	// Keep the ordinary batch open deterministically even on slow builders.
+	if err := w.begin(); err != nil {
+		t.Fatal(err)
+	}
+	w.started = w.started.Add(time.Hour)
+	if committed, err := w.write(p, true); err != nil || committed || applied != 0 {
+		t.Fatalf("ordinary batch committed early %t %v", committed, err)
+	}
+	fixture.Append(t, l.path, "changed\n")
+	if err := w.commit(); !ingest.IsSourceReadError(err) || applied != 0 || l.checkpoint(t) != before {
+		t.Fatalf("commit validation failed to roll back: %v", err)
+	}
+	l.turns(t, "2")
+	stats, err := l.s.Scan(t.Context())
+	if err != nil || stats["malformed"] != 2 {
+		t.Fatalf("retry %v: %v", stats, err)
+	}
+	l.turns(t, "2,3")
+}
+
+func TestAntigravityProofUsageRemovalAndReplay(t *testing.T) {
+	ctx := t.Context()
+	l := newUsageProofLog(t, fixture.Planner(1, 11, ""))
+	l.scan(t)
+	before := l.checkpoint(t)
+	if err := l.s.retainMissingSource(ctx, l.path); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.checkpoint(t); got.changed != -1 || got.hash != before.hash || got.proofType != "null" {
+		t.Fatal("pending removal should revoke P only")
+	}
+	if err := l.s.finishMissingSources(ctx, Inventory{PendingMissing: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.checkpoint(t); got.changed != -2 || got.proofType != "null" {
+		t.Fatal("retired checkpoint should stay revoked")
+	}
+	l.scan(t)
+	reissued := l.checkpoint(t)
+	if reissued.proofBytes == before.proofBytes || len(reissued.proofBytes) != 159 {
+		t.Fatal("restored source reused revoked P")
+	}
+	// Synthetic missing owner for this session makes its hidden copy due for replay.
+	if _, err := l.s.Store.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,changed_at) VALUES('missing','old',0,0,'',-1);
+	UPDATE usage_events SET source_path='missing' WHERE session_id='cursor'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.s.finishMissingSources(ctx, Inventory{hidden: []string{l.path}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.checkpoint(t); got.parserVersion != replayParserVersion || got.proofType != "null" || got.hash != before.hash {
+		t.Fatal("pending replay retained proof or lost local prefix")
+	}
+	l.scan(t)
+	l.turns(t, "2")
+	if got := l.checkpoint(t); got.proofBytes == reissued.proofBytes || len(got.proofBytes) != 159 {
+		t.Fatal("replay must publish new P")
+	}
+}
+
+func TestAntigravityProofUsageFailedPublicationCannotLend(t *testing.T) {
+	l := newUsageProofLog(t, fixture.Planner(1, 11, ""))
+	l.scan(t)
+	l.publishPeer(t)
+	l.rewrite(t, fixture.Planner(2, 12, ""))
+	l.scan(t)
+	before := l.checkpoint(t)
+	if len(before.proofBytes) != 288 {
+		t.Fatal("expected E before failure")
+	}
+	fixture.Append(t, l.path, "torn\n"+fixture.Planner(3, 13, ""))
+	src := l.source(t)
+	if _, err := l.s.Store.DB.Exec(`CREATE TRIGGER deny_proof AFTER UPDATE OF antigravity_proof ON usage_source_files BEGIN SELECT RAISE(ABORT,'synthetic'); END`); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := l.s.Scan(t.Context())
+	if err == nil || stats["malformed"] != 0 || l.checkpoint(t) != before {
+		t.Fatalf("rollback: %v %v", stats, err)
+	}
+	l.turns(t, "2,3")
+	candidate := l.round.Prepare(t.Context(), ingest.AntigravityProofSession, src)
+	if candidate.Target() == nil || candidate.Lender() != nil {
+		t.Fatal("rolled back source must be a target only")
+	}
+	if _, err := l.s.Store.DB.Exec("DROP TRIGGER deny_proof"); err != nil {
+		t.Fatal(err)
+	}
+	stats, err = l.s.Scan(t.Context())
+	if err != nil || stats["malformed"] != 1 || l.round.Prepare(t.Context(), ingest.AntigravityProofSession, src).Lender() == nil {
+		t.Fatalf("retry failed to requalify: %v %v", stats, err)
+	}
+	l.turns(t, "2,3,4")
+}
+
+func TestAntigravityProofUsageHeldByRoot(t *testing.T) {
+	for _, mode := range []string{"held", "deferred summary"} {
+		t.Run(mode, func(t *testing.T) {
+			l := newUsageProofLog(t, fixture.Planner(1, 11, ""))
+			l.scan(t)
+			before := l.checkpoint(t)
+			if err := os.Remove(l.path); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "held" {
+				if _, err := l.summary.Exec("DELETE FROM conversation_summaries"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			container := fixture.ACPContainer(t, l.s.Home)
+			if err := os.MkdirAll(filepath.Dir(container), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(container, []byte("synthetic non-directory"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := l.s.Scan(t.Context())
+			var held bool
+			for _, failure := range ingest.SourceFailures(err) {
+				if failure.Path == l.path && failure.Remembered {
+					held = true
+				}
+			}
+			if !held {
+				t.Fatalf("expected held transcript: %v", err)
+			}
+			got := l.checkpoint(t)
+			if got.hash != before.hash || got.cursor != before.cursor || got.proofType != "null" {
+				t.Fatal("restricted retention must revoke proof only")
+			}
+			l.turns(t, "2")
+		})
+	}
+}
+
+func TestAntigravityProofUsageReplacementAndZeroCursor(t *testing.T) {
+	l := newUsageProofLog(t, "unfinished")
+	l.scan(t)
+	if got := l.checkpoint(t); got.cursor != 0 || got.proofType != "null" {
+		t.Fatal("zero cursor issued a proof")
+	}
+	a := fixture.Planner(1, 11, "")
+	l.rewrite(t, a)
+	l.scan(t)
+	before := l.checkpoint(t)
+	l.publishPeer(t)
+	// Hold the first file open under another name to exclude inode reuse.
+	if err := os.Rename(l.path, filepath.Join(filepath.Dir(l.path), "held")); err != nil {
+		t.Fatal(err)
+	}
+	l.rewrite(t, fixture.Planner(4, 14, "")+"torn\n"+fixture.Planner(6, 16, ""))
+	src := l.source(t)
+	key, ok := src.AntigravityProofSource()
+	if !ok || key.Matches(before.identity) {
+		t.Fatal("expected a different physical file")
+	}
+	stats, err := l.s.Scan(t.Context())
+	if err != nil || stats["malformed"] != 1 || len(l.raw(t)) != 159 {
+		t.Fatalf("first observation of replacement: %v %v", stats, err)
+	}
+	l.turns(t, "2,5,7")
+	l.rebuild(t, 1)
+	l.turns(t, "2,5,7")
+}
+
+func TestAntigravityProofUsageUnboundOrWrongStore(t *testing.T) {
+	ctx := t.Context()
+	l := newUsageProofLog(t, fixture.Planner(1, 11, ""))
+	l.scan(t)
+	l.publishPeer(t)
+	before := l.checkpoint(t)
+	l.rewrite(t, fixture.Planner(4, 14, ""))
+	l.publishPeer(t)
+	fixture.Append(t, l.path, "torn\n")
+	l.s.ProofRound = nil
+	l.refused(t, before)
+	l.s.ProofRound = l.round
+	l.scan(t)
+	l.turns(t, "2,5")
+	other, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	unbound := New(other, l.s.Home)
+	unbound.ProofRound = l.round
+	unbound.Failures = ingest.NewFailureCache(nil)
+	if _, err = unbound.scanFileMode(ctx, inventoryEntry(l.source(t)), false); !errors.Is(err, store.ErrAntigravityProofUnavailable) {
+		t.Fatalf("wrong store accepted: %v", err)
+	}
+	if got, err := loadUsageCheckpoint(ctx, other.DB, l.path); err != nil || got.found {
+		t.Fatal("wrong store received a checkpoint")
+	}
+	l.turns(t, "2,5")
+}
+
+// A committed WAL append between staging the checkpoint and COMMIT invalidates
+// the capture only when the reader actually used the completion database.
+func TestAntigravityProofUsageGenerationWAL(t *testing.T) {
+	for _, name := range []string{"self-contained", "completed"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			first, second := fixture.Planner(1, 11, ""), fixture.Planner(2, 12, "")
+			if name == "completed" {
+				second = `{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"` + fixture.At + `"}` + "\n"
+			}
+			l := newUsageProofLog(t, first)
+			l.scan(t)
+			before := l.checkpoint(t)
+			path := fixture.Conversation(t, l.root, "cursor")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			const model = "gemini-4-carbon-high"
+			if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("INSERT INTO gen_metadata(data) VALUES (?)", fixture.Generation(2, model, 12, 7, 3)); err != nil {
+				t.Fatal(err)
+			}
+			walSize := func() int64 {
+				t.Helper()
+				info, err := os.Stat(path + "-wal")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return info.Size()
+			}
+			fixture.Append(t, l.path, second)
+			p := l.prepare(t, len(second), len(first))
+			if got := p.events[0].Tokens["input_tokens"]; got != 12 {
+				t.Fatalf("prepared input = %d, want 12", got)
+			}
+			w := usageWriter{s: l.s, ctx: ctx}
+			defer w.abort()
+			if err := w.begin(); err != nil {
+				t.Fatal(err)
+			}
+			w.started = w.started.Add(time.Hour)
+			if committed, err := w.write(p, true); err != nil || committed {
+				t.Fatalf("staging: committed=%t err=%v", committed, err)
+			}
+			size := walSize()
+			if _, err := db.Exec("UPDATE gen_metadata SET data=?", fixture.Generation(2, model, 19, 7, 3)); err != nil {
+				t.Fatal(err)
+			}
+			if walSize() <= size {
+				t.Fatal("expected a committed WAL append")
+			}
+			err = w.commit()
+			want := 12
+			if name == "completed" {
+				if !errors.Is(err, ingest.ErrSourceChanged) || !ingest.NeedsRetry(err) || l.checkpoint(t) != before {
+					t.Fatalf("used completion changed: expected rollback and retry, got %v", err)
+				}
+				l.turns(t, "2")
+				l.scan(t)
+				want = 19
+			} else if err != nil {
+				t.Fatalf("unused WAL append rejected: cursor %d -> %d -> %d: %v", before.cursor, p.cursor, l.checkpoint(t).cursor, err)
+			}
+			after := l.checkpoint(t)
+			if after.cursor != int64(len(first)+len(second)) || len(after.proofBytes) != 159 || after.proofBytes == before.proofBytes {
+				t.Fatal("expected the advanced checkpoint and a fresh P")
+			}
+			l.turns(t, "2,3")
+			var input int
+			if err := l.s.Store.DB.QueryRow("SELECT input_tokens FROM usage_events WHERE turn_index=3").Scan(&input); err != nil || input != want {
+				t.Fatalf("published input=%d want %d: %v", input, want, err)
+			}
+			t.Logf("WAL append: cursor %d -> %d, published input %d", before.cursor, after.cursor, input)
+		})
+	}
+}
+
+func TestAntigravityProofUsageLocalPrepared(t *testing.T) {
+	ctx, state, home := t.Context(), t.TempDir(), t.TempDir()
+	lock, err := store.AcquireScanLock(ctx, state, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	core, err := store.Open(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	round := store.ReserveLocalAntigravityProofRound(ctx, state, ingest.AntigravityProofUsage)
+	if round == nil {
+		t.Fatal("cannot reserve local usage round")
+	}
+	defer round.Close()
+	if !round.BindLocal(ctx, core) || round.Store(ingest.AntigravityProofSession) != nil {
+		t.Fatal("expected a local usage binding only")
+	}
+	s := New(core, home)
+	s.ProofRound, s.Failures = round, ingest.NewFailureCache(nil)
+	s.MachineIdentity = func(context.Context) (string, error) { return "synthetic", nil }
+	root := fixture.Roots(t, home)[0]
+	fixture.Row(t, fixture.Summary(t, root, false), "cursor", "", "")
+	// The entry point supplies the authorized inventory, including on rebuild.
+	publish := func(data string) usageCheckpoint {
+		t.Helper()
+		path := fixture.Log(t, root, "cursor", platform.AntigravityPrimaryLog, data)
+		sources, err := ingest.Discover(home)
+		if err != nil || len(sources) != 1 || sources[0].Path != path {
+			t.Fatalf("discover: %d sources, %v", len(sources), err)
+		}
+		s.PreparedSources = sources
+		if _, err := s.Scan(ctx); err != nil {
+			t.Fatal(err)
+		}
+		c := (antigravityUsageLog{s: s, path: path}).checkpoint(t)
+		row, ok := round.Store(ingest.AntigravityProofUsage).Row(sources[0], c.identity, c.size, c.cursor, c.hash)
+		record, err := ingest.DecodeAntigravityProofRecord([]byte(c.proofBytes), row)
+		if !ok || err != nil || record == nil || len(c.proofBytes) != 159 || c.cursor != int64(len(data)) {
+			t.Fatalf("local publication cursor=%d proof=%d: %v", c.cursor, len(c.proofBytes), err)
+		}
+		return c
+	}
+	first := publish(fixture.Planner(1, 11, ""))
+	next := publish(fixture.Planner(3, 13, ""))
+	if first.proofBytes == next.proofBytes {
+		t.Fatal("local rewrite retained old P")
+	}
+	if _, warnings, err := s.Rebuild(ctx); err != nil || len(warnings) != 0 {
+		t.Fatalf("local rebuild: %v %v", warnings, err)
+	}
+	l := usageProofLog{antigravityUsageLog: antigravityUsageLog{s: s, path: s.PreparedSources[0].Path}}
+	if l.checkpoint(t).proofBytes != next.proofBytes {
+		t.Fatal("same-content local rebuild rotated P")
+	}
+	l.turns(t, "2,4")
+	files, err := os.ReadDir(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		switch file.Name() {
+		case "sessions.sqlite3", "sessions.sqlite3-wal", "sessions.sqlite3-shm", "sessions.sqlite3-journal":
+			t.Fatalf("created peer file %s", file.Name())
+		}
+	}
+}
+
+func TestAntigravityProofUsageBatchAttribution(t *testing.T) {
+	for _, mode := range []string{"last", "next", "flush"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			first := fixture.Planner(1, 11, "")
+			l := newUsageProofLog(t, first)
+			l.scan(t)
+			// The third source can trigger an exclusive publication, but
+			// must not be touched if settling the preceding batch fails.
+			if mode == "next" {
+				l.publishPeer(t)
+			}
+			for _, id := range []string{"a", "b"} {
+				fixture.Row(t, l.summary, id, "", "")
+				fixture.Log(t, l.root, id, platform.AntigravityPrimaryLog, first)
+			}
+			l.scan(t)
+			for _, id := range []string{"a", "b"} {
+				fixture.Append(t, platform.AntigravityLogPath(l.root, id, platform.AntigravityPrimaryLog), "torn\n"+fixture.Planner(3, 13, ""))
+			}
+			if mode == "next" {
+				l.rewrite(t, fixture.Planner(3, 13, ""))
+			}
+			inv, err := l.s.Inventory(ctx)
+			if err != nil || len(inv.Entries) != 3 {
+				t.Fatalf("inventory: %v, %d sources", err, len(inv.Entries))
+			}
+			var prepared []*preparedSource
+			for _, e := range inv.Entries {
+				p, err := l.s.prepareSource(ctx, e, false, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer p.close()
+				prepared = append(prepared, p)
+			}
+			a, b, next := prepared[0], prepared[1], prepared[2]
+			if a.checkpoint.session != "a" || b.checkpoint.session != "b" || next.entry.Path != l.path ||
+				mode == "next" && next.proof.candidate == nil {
+				t.Fatal("unexpected batch order or missing exclusive candidate")
+			}
+			var applied, malformed int
+			w := usageWriter{s: l.s, ctx: ctx, failures: l.s.Failures, applied: func(result usagePublication) {
+				applied++
+				malformed += result.stats["malformed"]
+			}}
+			if err := w.begin(); err != nil {
+				t.Fatal(err)
+			}
+			defer w.abort()
+			w.started = w.started.Add(time.Hour) // keep the batch open even under -race
+			validate := a.validateCaptured
+			a.validateCaptured = func() error {
+				if len(w.pending) == 2 {
+					var cursor int64
+					if err := w.tx.QueryRow("SELECT cursor FROM usage_source_files WHERE path=?", b.entry.Path).Scan(&cursor); err != nil || cursor != b.cursor {
+						t.Fatalf("B not staged: %d %v", cursor, err)
+					}
+					fixture.Append(t, a.entry.Path, fixture.Planner(4, 14, ""))
+				}
+				return validate()
+			}
+			if done, err := w.writeReduced(0, a, true); err != nil || done {
+				t.Fatalf("staging A: %t %v", done, err)
+			}
+			_, err = w.writeReduced(1, b, mode != "last")
+			if err == nil {
+				switch mode {
+				case "next":
+					_, err = w.writeReduced(2, next, false)
+				case "flush":
+					err = w.commit()
+				}
+			}
+			issues := ingest.SourceFailures(err)
+			if len(issues) != 1 || issues[0].Path != a.entry.Path || !errors.Is(err, ingest.ErrSourceChanged) || !ingest.NeedsRetry(err) ||
+				w.tx != nil || applied != 0 || malformed != 0 {
+				t.Fatalf("rollback: applied=%d malformed=%d error=%v", applied, malformed, err)
+			}
+			l.turns(t, "2,2,2")
+			failed := l.s.Failures.Snapshot(inv.sources())
+			for _, p := range prepared {
+				path := p.entry.Path
+				after, err := loadUsageCheckpoint(ctx, l.s.Store.DB, path)
+				if err != nil || after != p.checkpoint || len(after.proofBytes) != 159 {
+					t.Fatalf("%s changed after rollback: %v", p.checkpoint.session, err)
+				}
+				candidate := l.round.Prepare(ctx, ingest.AntigravityProofSession, p.entry.source())
+				if candidate.Target() == nil || (candidate.Lender() != nil) != (p == next) {
+					t.Errorf("incorrect lending eligibility for %s", p.checkpoint.session)
+				}
+				if p != next && (!failed[path].Replay || !failed[path].Retry) {
+					t.Errorf("%s not due for replay", p.checkpoint.session)
+				}
+			}
+			if len(failed) != 2 || failed[a.entry.Path].Issue.Reason != "source_changed" || failed[b.entry.Path].Issue.Reason != "source_unreadable" {
+				t.Errorf("attribution: A=%q B=%q next=%q", failed[a.entry.Path].Issue.Reason, failed[b.entry.Path].Issue.Reason, failed[next.entry.Path].Issue.Reason)
+			}
+			stats, err := l.s.Scan(ctx)
+			if err != nil || stats["malformed"] != 2 || l.s.Failures.NeedsRetry() {
+				t.Fatalf("retry: %v %v", stats, err)
+			}
+			want := "2,2,2,4,4,5"
+			if mode == "next" {
+				want = "2,2,2,4,4,4,5"
+			}
+			l.turns(t, want)
+			for _, p := range []*preparedSource{a, b} {
+				if l.s.Failures.NeedsReplay(p.entry.Path) || l.round.Prepare(ctx, ingest.AntigravityProofSession, p.entry.source()).Lender() == nil {
+					t.Fatalf("retry did not requalify %s", p.checkpoint.session)
+				}
+			}
+		})
+	}
+}
+
+func TestAntigravityProofUsageLoanFailureBeforeCommit(t *testing.T) {
+	ctx := t.Context()
+	l := newUsageProofLog(t, fixture.Planner(1, 11, `,"text":"Alpha"`))
+	l.scan(t)
+	l.publishPeer(t)
+	before := l.checkpoint(t)
+	l.rewrite(t, fixture.Planner(4, 14, `,"text":"Delta"`))
+	l.publishPeer(t)
+	fixture.Append(t, l.path, "bad\n"+fixture.Planner(6, 16, `,"text":"Omega"`))
+	src := l.source(t)
+	p, err := l.s.prepareSource(ctx, inventoryEntry(src), false, nil)
+	if err != nil || p.proof.change.Action != ingest.AntigravityProofBorrow || p.r["malformed"] != 1 {
+		t.Fatalf("missing loan fixture: %v", err)
+	}
+	var applied, malformed int
+	w := usageWriter{s: l.s, ctx: ctx, failures: l.s.Failures, applied: func(result usagePublication) {
+		applied++
+		malformed += result.stats["malformed"]
+	}}
+	defer w.abort()
+	validate := p.validateCaptured
+	checks := 0
+	p.validateCaptured = func() error {
+		checks++
+		if checks == 2 {
+			var staged int64
+			if err := w.tx.QueryRow("SELECT cursor FROM usage_source_files WHERE path=?", l.path).Scan(&staged); err != nil || staged != src.Size {
+				t.Fatalf("loan not staged: %d %v", staged, err)
+			}
+			// Model the peer reporting contention without a session transaction.
+			l.round.RememberFailure(l.peerFailures, src, ingest.SourceFailure(src, store.ErrAntigravityProofBusy), l.s.Home, true)
+			if p.proof.candidate.Target() == nil || p.proof.candidate.Lender() != nil {
+				t.Fatal("expected a valid target that can no longer lend")
+			}
+		}
+		return validate()
+	}
+	_, err = w.writeReduced(0, p, false)
+	issues := ingest.SourceIssues(err, l.s.Home)
+	after := l.checkpoint(t)
+	if checks != 2 || !ingest.NeedsRetry(err) || !errors.Is(err, store.ErrAntigravityProofUnavailable) ||
+		len(issues) != 1 || issues[0].Reason != "source_unreadable" || w.tx != nil || applied != 0 || malformed != 0 || after != before {
+		t.Fatalf("loan cursor %d -> %d, applied=%d malformed=%d checks=%d: %v", before.cursor, after.cursor, applied, malformed, checks, err)
+	}
+	l.turns(t, "2")
+	if !l.s.Failures.NeedsReplay(l.path) || l.round.Prepare(ctx, ingest.AntigravityProofSession, src).Lender() != nil {
+		t.Fatal("failed borrower must replay before lending")
+	}
+	l.peerFailures.Clear(l.path)
+	stats, err := l.s.Scan(ctx)
+	retried := l.checkpoint(t)
+	if err != nil || stats["malformed"] != 1 || retried.cursor != src.Size || len(retried.proofBytes) != 159 ||
+		retried.proofBytes == before.proofBytes || l.s.Failures.NeedsReplay(l.path) || l.round.Prepare(ctx, ingest.AntigravityProofSession, src).Lender() == nil {
+		t.Fatalf("healthy retry: cursor=%d stats=%v err=%v", retried.cursor, stats, err)
+	}
+	l.turns(t, "2,5,7")
+	t.Logf("loan rollback %d -> %d; retry %d, malformed=%d", before.cursor, after.cursor, retried.cursor, stats["malformed"])
+}
+
+func TestAntigravityProofUsageSavepointFailure(t *testing.T) {
+	for _, mode := range []string{"validation", "sql"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			first := fixture.Planner(1, 11, "")
+			l := newUsageProofLog(t, first)
+			fixture.Row(t, l.summary, "a", "", "")
+			a := fixture.Log(t, l.root, "a", platform.AntigravityPrimaryLog, first)
+			l.scan(t)
+			before := l.checkpoint(t)
+			for _, path := range []string{a, l.path} {
+				fixture.Append(t, path, fixture.Planner(3, 13, ""))
+			}
+			inv, err := l.s.Inventory(ctx)
+			if err != nil || len(inv.Entries) != 2 || inv.Entries[1].Path != l.path {
+				t.Fatalf("inventory: %v", err)
+			}
+			prepare := func(i int) *preparedSource {
+				t.Helper()
+				p, err := l.s.prepareSource(ctx, inv.Entries[i], false, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(p.close)
+				return p
+			}
+			prior, bad := prepare(0), prepare(1)
+			if mode == "validation" {
+				fixture.Append(t, l.path, fixture.Planner(4, 14, ""))
+			} else if _, err := l.s.Store.DB.Exec(`CREATE TRIGGER fail_second AFTER UPDATE OF antigravity_proof ON usage_source_files
+				WHEN NEW.session_id='cursor' BEGIN SELECT RAISE(ABORT,'synthetic'); END`); err != nil {
+				t.Fatal(err)
+			}
+			var applied []string
+			w := usageWriter{s: l.s, ctx: ctx, failures: l.s.Failures, applied: func(result usagePublication) {
+				applied = append(applied, result.entry.Path)
+			}}
+			if err := w.begin(); err != nil {
+				t.Fatal(err)
+			}
+			defer w.abort()
+			w.started = w.started.Add(time.Hour)
+			if done, err := w.writeReduced(0, prior, true); err != nil || done {
+				t.Fatalf("first staging: %t %v", done, err)
+			}
+			if _, err := w.writeReduced(1, bad, false); err == nil || w.tx == nil || len(applied) != 0 ||
+				!l.s.Failures.CanLendAntigravity(l.path) || (mode == "validation") != errors.Is(err, ingest.ErrSourceChanged) {
+				t.Fatalf("failure registered before ending the batch or wrong failure: %v", err)
+			}
+			if err := w.commit(); err != nil || w.tx != nil || !slices.Equal(applied, []string{a}) || l.checkpoint(t) != before {
+				t.Fatalf("earlier source did not commit alone: %v %v", applied, err)
+			}
+			failed := l.s.Failures.Snapshot(inv.sources())
+			if len(failed) != 1 || !failed[l.path].Retry || l.round.Prepare(ctx, ingest.AntigravityProofSession, bad.entry.source()).Lender() != nil {
+				t.Fatalf("missing failure after ending the transaction: %+v", failed)
+			}
+			l.turns(t, "2,2,4")
+		})
+	}
+}
+
+func TestAntigravityProofUsageRoundCache(t *testing.T) {
+	l := newUsageProofLog(t, fixture.Planner(1, 11, ""))
+	ctx := t.Context()
+	entry := inventoryEntry(l.source(t))
+	if err := l.s.scanSources(ctx, []InventoryEntry{entry}, ingest.NewFailureCache(nil), func(InventoryEntry) bool { return false }, func(map[string]int) { t.Fatal("wrong cache published") }); !errors.Is(err, store.ErrAntigravityProofUnavailable) {
+		t.Fatalf("accepted independent batch cache: %v", err)
+	}
+	l.s.Failures = nil
+	if _, err := l.s.Scan(ctx); !errors.Is(err, store.ErrAntigravityProofUnavailable) {
+		t.Fatalf("silently loaded another cache: %v", err)
+	}
+	if _, err := l.s.scanFileMode(ctx, entry, false); !errors.Is(err, store.ErrAntigravityProofUnavailable) {
+		t.Fatalf("direct write without dual-round cache: %v", err)
+	}
+	l.turns(t, "")
+}

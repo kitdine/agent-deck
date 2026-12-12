@@ -27,7 +27,7 @@ updated: 2026-12-12
 | 4. `portable-proof-removal` | [x] | [x] |
 | 5. `prefix-validation` | [x] | [x] |
 | 6. `publication-coordination` | [x] | [x] |
-| 7. `usage-publication` | [ ] | [ ] |
+| 7. `usage-publication` | [x] | [x] |
 | 8. `session-publication` | [x] | [x] |
 | 9. `scan-entrypoints` | [ ] | [ ] |
 | 10. `proof-acceptance` | [ ] | [ ] |
