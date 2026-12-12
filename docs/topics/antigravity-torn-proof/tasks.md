@@ -13,8 +13,8 @@ updated: 2026-12-11
 | Document | Draft | Review |
 | --- | --- | --- |
 | requirements.md | [x] | [x] |
-| ux/menubar.md | [ ] | [ ] |
-| architecture.md | [ ] | [ ] |
+| ux/menubar.md | [x] | [x] |
+| architecture.md | [x] | [x] |
 | tasks.md | [ ] | [ ] |
 
 ## Tasks

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { CheckCircle, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
 import { Hint } from "./Hint.jsx";
+import { UsageRoundControls, UsageRoundNotice, useUsageRound } from "./UsageRound.jsx";
 
 // Design-only synthetic data. No real engine, telemetry, cache or native timings.
 export const SERVING_STATES = ["memory", "disk", "rebuilding", "partial", "mixed", "first", "failed", "midnight", "invalid"];
@@ -32,20 +33,24 @@ const copy = {
 };
 
 export function useServingScenario() {
-  const requested = new URLSearchParams(window.location.search).get("serving");
-  const enabled = SERVING_STATES.includes(requested);
-  const [phase, setPhase] = useState(enabled ? requested : "memory");
+  const params = new URLSearchParams(window.location.search);
+  const requested = params.get("serving");
+  const round = useUsageRound(params);
+  const enabled = !!round || SERVING_STATES.includes(requested);
+  const [selected, setPhase] = useState(enabled ? requested : "memory");
+  const phase = round?.phase ?? selected;
   const [publication, setPublication] = useState(1);
   const hasSnapshot = !["first", "invalid"].includes(phase);
   const active = ["disk", "rebuilding", "partial", "mixed", "first", "midnight", "invalid"].includes(phase);
-  return { enabled, phase, hasSnapshot, active, publication,
+  return { enabled, phase, hasSnapshot, active, publication, round,
     ageMinutes: ["disk", "rebuilding", "failed", "midnight"].includes(phase) ? 15 : 0,
-    select: setPhase, requestRefresh: () => setPhase(hasSnapshot ? "rebuilding" : "first"),
+    select: setPhase, requestRefresh: round?.start ?? (() => setPhase(hasSnapshot ? "rebuilding" : "first")),
     publish: () => { setPublication((n) => n + 1); setPhase("memory"); },
   };
 }
 
 export function ServingStageControls({ serving, lang }) {
+  if (serving.round) return <UsageRoundControls model={serving.round} lang={lang} />;
   const t = copy[lang];
   return <section className="scan-stage-controls" aria-label={t.stage}>
     <label>{t.stage}<select data-serving-state value={serving.phase} onChange={(event) => serving.select(event.target.value)}>
@@ -59,6 +64,20 @@ export function ServingStageControls({ serving, lang }) {
 export function ServingStatus({ serving, lang, period = "today", quiet = false }) {
   const t = copy[lang];
   const failed = ["failed", "invalid"].includes(serving.phase);
+  if (serving.round) {
+    const lines = t[serving.phase];
+    return <section className="usage-round-status" data-serving-status data-phase={serving.phase}>
+      <div role="status" aria-live="polite" aria-atomic="true">
+        {failed ? <div className="serving-status serving-error">
+          <div><WarningCircle size={16} aria-hidden="true" /><strong>{lines[0]}</strong></div>
+          <p>{lines[1]}</p>
+          <button type="button" data-serving-retry onClick={serving.requestRefresh}>{t.retry}</button>
+        </div> : <span className="visually-hidden">{lines.join(" · ")}</span>}
+        <UsageRoundNotice notice={serving.round.notice} lang={lang} />
+      </div>
+      {serving.active && <div className="scan-line"><Hint id="serving" lines={lines} titled className="scan-line-track"><i className="is-indeterminate" /></Hint></div>}
+    </section>;
+  }
   if (quiet && !failed) {
     const lines = [...t[serving.phase]];
     if (serving.phase === "midnight" && period !== "today") lines.push(lang === "zh" ? "此时段显示已保存数据，保持原范围" : "This period shows saved data with its original range");
