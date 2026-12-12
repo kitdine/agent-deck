@@ -200,7 +200,8 @@ type AntigravityProofAccess struct {
 type AntigravityProofRound struct {
 	usage, session *AntigravityProofStore
 	access         AntigravityProofAccess
-	token          string
+	root, token    string
+	localDomain    ingest.AntigravityProofDomain // zero for a dual round
 	mu             sync.Mutex
 	closed         bool
 	active         [3]bool        // one batch writer per domain
@@ -209,25 +210,71 @@ type AntigravityProofRound struct {
 
 var antigravityRounds sync.Map // one coordinator per owned scan.lock token
 
-// NewAntigravityProofRound never acquires a lock. Bind after scan.lock and
-// before taking state.lock. Close after all writers and before releasing scan.lock.
-func NewAntigravityProofRound(ctx context.Context, root string, a AntigravityProofAccess) *AntigravityProofRound {
-	if !a.AllWriters || a.Usage == nil || a.Session == nil || ctx.Err() != nil ||
-		a.UsageFailures == nil || a.SessionFailures == nil || a.UsageFailures == a.SessionFailures ||
-		!filepath.IsAbs(root) || filepath.Dir(a.Usage.path) != root || filepath.Dir(a.Session.path) != root {
+func reserveProofRound(ctx context.Context, root string, local ingest.AntigravityProofDomain) *AntigravityProofRound {
+	if ctx.Err() != nil || !filepath.IsAbs(root) {
 		return nil
 	}
 	entry, state, err := readLockFile(filepath.Join(root, "scan.lock"))
 	if err != nil || state != lockFileOK || !entry.owned || LockOwnedByCurrentProcess(filepath.Join(root, "state.lock")) {
 		return nil
 	}
-	r := &AntigravityProofRound{access: a, token: entry.token, writers: make(map[string]int)}
-	r.usage = a.Usage.BindAntigravityProof(ctx, root, ingest.AntigravityProofUsage)
-	r.session = a.Session.BindAntigravityProof(ctx, root, ingest.AntigravityProofSession)
-	if !r.valid() {
+	r := &AntigravityProofRound{root: root, token: entry.token, localDomain: local, writers: make(map[string]int)}
+	if _, loaded := antigravityRounds.LoadOrStore(r.token, r); loaded {
 		return nil
 	}
-	if _, loaded := antigravityRounds.LoadOrStore(r.token, r); loaded {
+	return r
+}
+
+// ReserveLocalAntigravityProofRound claims the scan token before state.lock.
+// BindLocal may then use a preopened Store or one opened under state.lock.
+// Close even an unbound round before releasing scan.lock.
+func ReserveLocalAntigravityProofRound(ctx context.Context, root string, domain ingest.AntigravityProofDomain) *AntigravityProofRound {
+	if domain != ingest.AntigravityProofUsage && domain != ingest.AntigravityProofSession {
+		return nil
+	}
+	return reserveProofRound(ctx, root, domain)
+}
+
+// BindLocal admits one writable Store for ordinary publication only. A local
+// round never acquires a peer, failure caches or permission to exchange proofs.
+func (r *AntigravityProofRound) BindLocal(ctx context.Context, s *Store) bool {
+	if r == nil || r.localDomain == 0 || s == nil || s.readOnly {
+		return false
+	}
+	local := s.BindAntigravityProof(ctx, r.root, r.localDomain)
+	if local == nil || !r.held() {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.usage != nil || r.session != nil {
+		return false
+	}
+	if r.localDomain == ingest.AntigravityProofUsage {
+		r.usage = local
+	} else {
+		r.session = local
+	}
+	return true
+}
+
+// NewAntigravityProofRound never acquires a lock. Bind after scan.lock and
+// before taking state.lock. Close after all writers and before releasing scan.lock.
+func NewAntigravityProofRound(ctx context.Context, root string, a AntigravityProofAccess) *AntigravityProofRound {
+	if !a.AllWriters || a.Usage == nil || a.Session == nil ||
+		a.UsageFailures == nil || a.SessionFailures == nil || a.UsageFailures == a.SessionFailures ||
+		filepath.Dir(a.Usage.path) != root || filepath.Dir(a.Session.path) != root {
+		return nil
+	}
+	r := reserveProofRound(ctx, root, 0)
+	if r == nil {
+		return nil
+	}
+	r.access = a
+	r.usage = a.Usage.BindAntigravityProof(ctx, root, ingest.AntigravityProofUsage)
+	r.session = a.Session.BindAntigravityProof(ctx, root, ingest.AntigravityProofSession)
+	if !r.canExchange() {
+		r.Close()
 		return nil
 	}
 	return r
@@ -245,15 +292,15 @@ func (r *AntigravityProofRound) Close() {
 	}
 }
 
-func (r *AntigravityProofRound) valid() bool {
-	return r != nil && r.usage.current() && r.session.current() && r.held()
+func (r *AntigravityProofRound) canExchange() bool {
+	return r != nil && r.access.AllWriters && r.usage.current() && r.session.current() && r.held()
 }
 
 func (r *AntigravityProofRound) held() bool {
-	if r == nil || r.usage == nil {
+	if r == nil || r.root == "" {
 		return false
 	}
-	entry, state, err := readLockFile(filepath.Join(r.usage.root, "scan.lock"))
+	entry, state, err := readLockFile(filepath.Join(r.root, "scan.lock"))
 	if err != nil || state != lockFileOK || !entry.owned || entry.token != r.token {
 		return false
 	}
@@ -264,6 +311,10 @@ func (r *AntigravityProofRound) held() bool {
 
 func (r *AntigravityProofRound) Store(domain ingest.AntigravityProofDomain) *AntigravityProofStore {
 	if r != nil {
+		if r.localDomain != 0 {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+		}
 		switch domain {
 		case ingest.AntigravityProofUsage:
 			return r.usage
@@ -300,7 +351,7 @@ func (r *AntigravityProofRound) lookup(ctx context.Context, local *AntigravityPr
 	var size, cursor int64
 	if !peer.connection(ctx, func(conn *sql.Conn) error {
 		return peer.selectRow(ctx, conn, key).Scan(&id, &size, &cursor, &prefix, &o.modified, &o.changed, &raw)
-	}) || !key.Matches(id) || !r.valid() {
+	}) || !key.Matches(id) || !r.canExchange() {
 		return proofObservation{}, nil
 	}
 	o.row = peer.row(key, id, size, cursor, prefix)
@@ -329,7 +380,7 @@ type AntigravityProofCandidate struct {
 func (r *AntigravityProofRound) Prepare(ctx context.Context, domain ingest.AntigravityProofDomain, src ingest.Source) *AntigravityProofCandidate {
 	local := r.Store(domain)
 	key, ok := src.AntigravityProofSource()
-	if !ok || local == nil || local.store.readOnly || !r.valid() {
+	if !ok || local == nil || local.store.readOnly || !r.canExchange() {
 		return nil
 	}
 	o, record := r.lookup(ctx, local, key)
@@ -341,7 +392,7 @@ func (r *AntigravityProofRound) Prepare(ctx context.Context, domain ingest.Antig
 
 // Target is the peer P that an independent clean rewrite may supersede.
 func (c *AntigravityProofCandidate) Target() *ingest.AntigravityProofRecord {
-	if c == nil || c.record == nil || !c.round.valid() {
+	if c == nil || c.record == nil || !c.round.canExchange() {
 		return nil
 	}
 	copy := *c.record
@@ -513,7 +564,7 @@ func (c *AntigravityProofCandidate) Begin(ctx context.Context, db *sql.DB, begin
 // A peer becoming unavailable must not undo an independent publication.
 func (r *AntigravityProofRound) canWrite(local *AntigravityProofStore, exclusive bool) bool {
 	if exclusive {
-		return r.valid()
+		return r.canExchange()
 	}
 	return local.current() && r.held()
 }

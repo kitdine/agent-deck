@@ -45,6 +45,18 @@ func newCoordinationFixture(t *testing.T) *coordinationFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.sessions.Close() })
+	f.src = coordinationSource(t)
+	f.access = AntigravityProofAccess{Usage: f.core, Session: f.sessions, UsageFailures: ingest.NewFailureCache(nil), SessionFailures: ingest.NewFailureCache(nil), AllWriters: true}
+	f.round = NewAntigravityProofRound(ctx, f.root, f.access)
+	if f.round == nil {
+		t.Fatal("valid round refused")
+	}
+	t.Cleanup(f.round.Close)
+	return f
+}
+
+func coordinationSource(t *testing.T) ingest.Source {
+	t.Helper()
 	home := t.TempDir()
 	root := antigravitytest.Roots(t, home)[0]
 	antigravitytest.Row(t, antigravitytest.Summary(t, root, false), "coord", root, "synthetic")
@@ -54,20 +66,12 @@ func newCoordinationFixture(t *testing.T) *coordinationFixture {
 		t.Fatal(err)
 	}
 	for _, src := range sources {
-		if src.Native != nil && src.Native.Summary.ID == "coord" {
-			f.src = src
+		if src.Native != nil && src.Native.Summary.ID == "coord" && !src.Native.SummaryOnly() {
+			return src
 		}
 	}
-	if f.src.Native == nil || f.src.Native.SummaryOnly() {
-		t.Fatal("missing discovered transcript")
-	}
-	f.access = AntigravityProofAccess{Usage: f.core, Session: f.sessions, UsageFailures: ingest.NewFailureCache(nil), SessionFailures: ingest.NewFailureCache(nil), AllWriters: true}
-	f.round = NewAntigravityProofRound(ctx, f.root, f.access)
-	if f.round == nil {
-		t.Fatal("valid round refused")
-	}
-	t.Cleanup(f.round.Close)
-	return f
+	t.Fatal("missing discovered transcript")
+	return ingest.Source{}
 }
 
 // Like the batch writers, keep the pinned connection until the transaction ends.
@@ -88,12 +92,18 @@ func beginCoordinationTx(ctx context.Context, db *sql.DB) (*sql.Tx, func(), erro
 // actual reader and codec. Domain scan reachability belongs to the integration tests.
 func (f *coordinationFixture) seed(t *testing.T, domain ingest.AntigravityProofDomain) {
 	t.Helper()
+	local := f.round.Store(domain)
+	writeCoordinationProof(t, local, f.src, local.db.Exec)
+}
+
+func writeCoordinationProof(t *testing.T, local *AntigravityProofStore, src ingest.Source, exec func(string, ...any) (sql.Result, error)) ingest.AntigravityProofRow {
+	t.Helper()
 	ctx := t.Context()
-	capture, err := ingest.ReadAntigravity(ctx, f.src, ingest.AntigravityCheckpoint{}, func(ingest.AntigravityRecord) {})
+	capture, err := ingest.ReadAntigravity(ctx, src, ingest.AntigravityCheckpoint{}, func(ingest.AntigravityRecord) {})
 	if err != nil {
 		t.Fatal(err)
 	}
-	row, ok := f.round.Store(domain).Row(f.src, f.src.Identity, f.src.Size, capture.Cursor, capture.Prefix)
+	row, ok := local.Row(src, src.Identity, src.Size, capture.Cursor, capture.Prefix)
 	if !ok {
 		t.Fatal("cannot bind selected log")
 	}
@@ -105,19 +115,20 @@ func (f *coordinationFixture) seed(t *testing.T, domain ingest.AntigravityProofD
 	if err != nil {
 		t.Fatal(err)
 	}
-	if domain == ingest.AntigravityProofUsage {
-		_, err = f.core.DB.Exec(`INSERT OR REPLACE INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,antigravity_proof)
+	if local.domain == ingest.AntigravityProofUsage {
+		_, err = exec(`INSERT OR REPLACE INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,antigravity_proof)
     VALUES(?,?,?,?,?,?,?)`, row.SourceKey, row.Identity, row.Size, row.Cursor, row.Prefix, row.SessionID, raw)
 	} else {
-		_, err = f.sessions.DB.Exec(`INSERT OR REPLACE INTO session_sources(source_path,identity,size,cursor,prefix_hash,priority,modified_at,parser_version,scanned_at,antigravity_proof)
+		_, err = exec(`INSERT OR REPLACE INTO session_sources(source_path,identity,size,cursor,prefix_hash,priority,modified_at,parser_version,scanned_at,antigravity_proof)
     VALUES(?,?,?,?,?,0,0,1,'',?)`, row.SourceKey, row.Identity, row.Size, row.Cursor, row.Prefix, raw)
 		if err == nil {
-			_, err = f.sessions.DB.Exec(`INSERT INTO session_metadata(source_path,client,session_id,parser_version,first_at,last_at) VALUES(?,?,?,1,'','')`, row.SourceKey, ingest.Antigravity, row.SessionID)
+			_, err = exec(`INSERT INTO session_metadata(source_path,client,session_id,parser_version,first_at,last_at) VALUES(?,?,?,1,'','')`, row.SourceKey, ingest.Antigravity, row.SessionID)
 		}
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
+	return row
 }
 
 func TestAntigravityProofCoordinationCommitted(t *testing.T) {
@@ -671,12 +682,12 @@ func TestAntigravityProofCoordinationOrdinaryRevocation(t *testing.T) {
 }
 
 func TestAntigravityProofCoordinationOrdinaryCommit(t *testing.T) {
-	t.Run("commit", func(t *testing.T) { testOrdinaryCommit(t, false) })
-	t.Run("veto", func(t *testing.T) { testOrdinaryCommit(t, true) })
+	t.Run("commit", func(t *testing.T) { testOrdinaryCommit(t, newCoordinationFixture(t), false) })
+	t.Run("veto", func(t *testing.T) { testOrdinaryCommit(t, newCoordinationFixture(t), true) })
 }
 
-func testOrdinaryCommit(t *testing.T, veto bool) {
-	f := newCoordinationFixture(t)
+func testOrdinaryCommit(t *testing.T, f *coordinationFixture, veto bool) {
+	t.Helper()
 	f.seed(t, ingest.AntigravityProofSession)
 	ctx := t.Context()
 	local := f.sessions

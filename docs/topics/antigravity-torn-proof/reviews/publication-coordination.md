@@ -209,3 +209,67 @@ Completion gate: VERIFIED
 基线 `2885d3f3f3d1fdbfbba857f9b34c53d5e8187298`，九文件树 `73751bb3ee1d48115ec035e32833688a48d57dbe`。`git diff --binary --no-ext-diff` 的 SHA-256 为 `6523a7acb75b0f77005279e18e84e252f9a030eda71d5ef125e2d3bdb8691eeb`。主控核对九个文件与送审树一致，CEv1 五项准则全部通过，无缺项、失效证据或待定影响。
 
 OpenCode 在 `deb21bac` 的隔离副本应用两文件修订，`scripts/run-go-test.sh -race ./internal/store -run '^TestAntigravityProofCoordination'` 通过 20 个顶层用例和 24 个子项，定向 build、vet、格式及空白检查通过。独立 Codex 6.3 Astra max 冷复评在精确送审树的私有副本用 Go 1.27.4 和离线 vendor 执行 `scripts/run-go-test.sh -race ./internal/store -cpu=1 -run '^TestAntigravityProofCoordination(OrdinaryRevocation|OrdinaryCommit|TransactionEnd|WALRotation)$'`。4 个顶层用例、9 个子项全部通过，耗时 37.669 秒，无跳过或竞态报告。未运行全套、原生验收或额外路径置换实验。
+
+## Round 7 — 2026-12-12
+
+### 📋 已授权单库起步时的事务保护复核
+
+📊 综合评分 7/10
+
+✅ 复评未通过
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+### 🔴 必须修复
+
+**ATP-PC-R7-F1 · P2 · open**。架构 §2.1、§3 要求合格的独立发布建立本端 P，显式会话重建成功须换新 P。用量独占监视又不得访问会话库。`internal/store/antigravity_proof.go` 的 `BindAntigravityProof` 可绑定单库，但 `NewAntigravityProofRound` 强制两库、两份失败缓存，`held` 依赖用量端的根。仅持已授权本库时没有等价的受保护事务入口。空轮次退回原事务不能完成本端 P 发布。
+
+💡 补充明确授权的单库轮次，复用普通事务连接核对、提交保护和来源协调。验证扫描锁先于状态锁、令牌唯一、提交期间关闭的顺序及两种单库起步。不得默认寻找对端、借证或向对端签发 E，不放宽双库准入。第 9 项另行验证入口锁序和用量监视的清单发现路径。
+
+### 🟡 建议改进
+
+无。
+
+### 🟢 已核实的行为
+
+既有双库轮次中只调用一端，以及建立轮次后对端失效时的独立提交，均有可复用机制。保留 R1–R6 的关闭依据和受管目录稳定前提。裸服务不自动取得授权。
+
+### 📝 证据与边界
+
+基线 `82f0a3dd45d00bb9741ffe7281a80ac347f21e34`。独立 Codex 6.3 Astra xhigh 静态核对共享接口，主控核实并裁定。检查 `antigravity_proof.go:66–111,214–263,417–460,514–554`、会话候选树 `4888fa9e2adbc80c9a43267a3ebdb1736a642385` 的轮次注入和事务分支，以及 `cmd/agentdeck/main.go:3186–3205,3529–3542` 的锁序及清单入口。双库服务联调不覆盖单库起步。未运行单库实验。基线提交的 CEv1 未覆盖该条件，前轮验证过的双库结论仍保留。
+
+### 后续安排
+
+修复：antigravity-torn-proof / publication-coordination / ATP-PC-R7-F1
+
+## Round 8 — 2026-12-12
+
+### 📋 本端轮次与独立发布复评
+
+📊 综合评分 10/10
+
+✅ 复评通过
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+### 🔴 必须修复
+
+无。**ATP-PC-R7-F1 · P2 · closed**。在扫描锁内、状态锁之前预留本端轮次，再绑定已授权且可写的本库。两种轮次共用令牌唯一性约束，单库只允许一次有效绑定，沿用普通事务的实际连接校验和提交保护。绑定失败不得绕过保护写入。本端轮次不能取得对端候选或发借 E。
+
+### 🟡 建议改进
+
+用量服务未传入已发现来源时，两轮各探测一次缺失的会话库，来自 `Service.Sources` 调用 `KnownSources` 的清单发现路径。第 9 项 `ad-antigravity-torn-proof-scan-entrypoints` 已登记，必须核对用量独占监视的未变轮询、空清单、重试及跨轮复用。此轮未验证整个监视入口。
+
+### 🟢 已核实的行为
+
+仅持用量库且传入已发现来源时，首次发布与干净改写均为 159 字节 P，改写更换 ID。仅持会话库时，首次发布与同内容显式重建都仅有 P，重建更换发布 ID，文档可检索。两端对照均无对端打开或文件探测，无占用连接残留。保留既有双库准入、普通写并行、提交保护及受管目录稳定前提。
+
+### 📝 证据与边界
+
+独立 Codex 6.3 Astra max 冷复评。基线 `82f0a3dd`，送审树 `03a881ae4ae7accbb41fcaf7eae51c26a138008d`。交付基线 `5176971cfbe30c721fd369251eb84e9f43bc8964` 只增加第 5 项变更，代码候选 `3b30e74801c83975c0b0d23699eb2c61fc10d610` 与原稿的三文件二进制差异 SHA-256 均为 `8976a52765b74194afe83f670ce616c57257b85518f17d2f3644a0645589f708`。主控核对采集和存储两包与实际服务对照树 `1461dabfaf7f63acebfbdd0f822e3294cb3df4a9` 一致，CEv1 六项通过。
+
+离线合成库执行 `scripts/run-go-test.sh ./internal/store -run '^TestR8LocalPublication$' -timeout=60s` 和用量子项，用 Go 文件操作日志和驱动打开计数核对访问。复用作者 7 组竞态验证，25 个顶层、含子项共 51 项通过，无跳过。定向 build、vet、格式和空白检查通过。第 7、8 项仍须各自评审。
