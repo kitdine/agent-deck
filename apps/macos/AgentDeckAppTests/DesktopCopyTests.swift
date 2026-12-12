@@ -250,3 +250,47 @@ final class DesktopCopyTests: XCTestCase {
 		}
 	}
 }
+
+extension DesktopCopyTests {
+	func testPricingMappingHoverLocalizesInstantsCountsScopesAndTheGroupLimit() throws {
+		let previous = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let previous { setenv("AGENTDECK_TEST_LOCALE", previous, 1) }
+			else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		let rows: [[String: Any]] = [
+			["evidence_class": "scoped_vendor_identity", "resolved_model": "late-model", "rule_id": "later",
+			 "effective_from": "2027-01-02T09:00:00Z", "scope": ["endpoint": "official", "include_channels": ["personal_subscription", "api_key"]],
+			 "from_date": "2027-01-02", "until_date": "2027-01-08", "calls": 2, "priced_calls": 1, "rate_missing_calls": 1],
+			["evidence_class": "response_fact", "resolved_model": "z-other",
+			 "calls": 1, "priced_calls": 1, "rate_missing_calls": 0],
+			["evidence_class": "response_fact", "resolved_model": "missing-rate",
+			 "calls": 1, "priced_calls": 0, "rate_missing_calls": 1],
+			["evidence_class": "scoped_vendor_identity", "resolved_model": "gpt-5.4", "rule_id": "earlier",
+			 "effective_from": "2027-01-02T10:00:00+10:00", "scope": ["endpoint": "official", "include_channels": ["api_key"]],
+			 "from_date": "2026-12-28", "until_date": "2027-01-02", "calls": 1, "priced_calls": 1, "rate_missing_calls": 0],
+		]
+		let groups = try JSONDecoder().decode([DesktopPricingMappingV1].self, from: JSONSerialization.data(withJSONObject: rows))
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2027-01-02T12:00:00Z"))
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		XCTAssertEqual(PricingMappingHoverCopy.lines(groups, now: now), [
+			"1 call priced as gpt-5.4",
+			"Basis: vendor-confirmed model on the official API key route, Dec 28, 2026 – Jan 2, 2027",
+			"2 calls confirmed as late-model: 1 priced, 1 without a catalog price",
+			"Basis: vendor-confirmed model on the official API key, personal subscription routes, Jan 2 – Jan 8",
+			"1 call confirmed as missing-rate, which has no catalog price",
+			"Basis: the model each response reported, for those responses only",
+			"1 more mapping",
+		])
+		setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
+		XCTAssertEqual(PricingMappingHoverCopy.lines(groups, now: now), [
+			"1 次按 gpt-5.4 计价",
+			"依据：厂商确认 2026年12月28日–2027年1月2日 官方 API key 路由的实际模型",
+			"2 次确认为 late-model：1 次已计价，1 次目录中没有它的价格",
+			"依据：厂商确认 1月2日–1月8日 官方 API key、个人订阅路由的实际模型",
+			"1 次确认为 missing-rate，目录中没有它的价格",
+			"依据：响应自身记录的实际模型，只作用于这些响应",
+			"另有 1 段映射",
+		])
+	}
+}

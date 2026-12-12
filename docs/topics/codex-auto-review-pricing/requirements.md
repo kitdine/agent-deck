@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-08
-updated: 2026-12-08
+updated: 2026-12-11
 ---
 
 # Codex Auto-review 计价依据与价目表时效
@@ -216,10 +216,10 @@ updated: 2026-12-08
   | CLI 文本 | 调用明细的 `MODEL MAPPING`（目标、适用路由、区间）与 `PRICE RULE`；`usage stats` 与 `usage summary` 的 `MAPPED` 行 | `MODEL MAPPING` 说明句；`UNPRICED` 行中的原因短语 | `≈`、`PARTIAL` |
   | CLI JSON | `model_resolution`（含 `route`、`scope`、`unproven_detail`）；`usage stats` 与 `usage summary` 共用的 `mapped_models` | `missing_components`、`reasons`、`unpriced_models` | `status: partial` |
   | 菜单栏 | 归因页「按模型」悬停：每个区间的目标模型、适用渠道、日期与次数 | 同一悬停的原因行；主金额 `≈` 说明 | `≈$`、计价覆盖 |
-  | Widget | 可信度大号「计价依据 · 按日期映射」：`标签 → 目标 · 适用渠道 · N 次` | 同一处：同一标签的其余调用写 `其余 N 次 · 原因`，其他标签写 `标签 · 原因`；中号「计价覆盖 · 映射 N · 未计价 M」 | `≈`、覆盖率、「成本仍然可见地不完整」 |
+  | Widget | 可信度大号「计价依据 · 按日期映射」：`标签 → 目标 · 适用渠道 · N 次` | 同一处：同一标签的其余调用写 `其余 N 次 · 原因`，其他标签写 `标签 · 原因`；中号「定价覆盖 · 映射 N · 未计价 M」 | `≈`、覆盖率、「成本仍明确标记为不完整」 |
 
   Widget 的依据放在现有可信度视图里，主版面的层级与金额写法不变，小号尺寸不显示依据（没有空间）。
-  全部经映射且计价完整时，大号仍显示依据，用信息底色，不写「成本仍然可见地不完整」；中号省略「未计价 0」。
+  全部经映射且计价完整时，大号仍显示依据，用信息底色，不写「成本仍明确标记为不完整」；中号省略「未计价 0」。
   适用渠道在三端用同一词表与次序：API key、个人订阅、Enterprise USD。
 - **R5 部分计价照常可见：** 沿用 `$`、`≈$`、`—` 三种写法和现有未计价标识列表，不新增金额写法。
 - **R6 可复算：** 计价在读取时完成，不改写已存储的事件。身份表摘要参与计价规则摘要，表格更新后，
@@ -426,10 +426,10 @@ updated: 2026-12-08
   - `mapped_models` 有 3 项（`relay-pool-alias` 两段、`steady-alias` 一段），按标签、区间起点排列；
     `unpriced_models` 为 `codex-auto-review`、`fixture-mystery-model`、`relay-pool-alias`；
   - 菜单栏悬停：`relay-pool-alias` 两段按起点日期排列，日期跨年时写出年份；
-  - Widget：中号「计价覆盖 · 映射 2 · 未计价 3」（标签只算一次）；大号在 4 行预算内整组显示 `relay-pool-alias` 的第一个目标
-    与它的其余 1 次，另起一行「另有 2 条映射依据、2 项未计价」，以「成本仍然可见地不完整」结尾。
-- **完整变体：** 去掉 P7、P8、P10，7 笔全部有价，覆盖 100%，状态 complete。Widget 中号「计价覆盖 · 映射 2」，
-  大号用信息底色列出三条映射（`relay-pool-alias` 两个目标各自成行、`steady-alias` 一行），不写「成本仍然可见地不完整」。
+  - Widget：中号「定价覆盖 · 映射 2 · 未计价 3」（标签只算一次）；大号在 4 行预算内整组显示 `relay-pool-alias` 的第一个目标
+    与它的其余 1 次，另起一行「另有 2 条映射依据、2 项未计价」，以「成本仍明确标记为不完整」结尾。
+- **完整变体：** 去掉 P7、P8、P10，7 笔全部有价，覆盖 100%，状态 complete。Widget 中号「定价覆盖 · 映射 2」，
+  大号用信息底色列出三条映射（`relay-pool-alias` 两个目标各自成行、`steady-alias` 一行），不写「成本仍明确标记为不完整」。
 
 ### F-PRICING-2（成员 B）
 

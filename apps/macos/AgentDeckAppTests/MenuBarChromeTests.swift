@@ -84,6 +84,64 @@ final class MenuBarChromeTests: XCTestCase {
 		}
 	}
 
+	func testPricingIdentityHoverRetainsAmountAndExplainsGroupsAndOnlyTheirRemainder() async throws {
+		let previous = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let previous { setenv("AGENTDECK_TEST_LOCALE", previous, 1) }
+			else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+			.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("desktop/fixtures/v1")
+		let base = try Data(contentsOf: fixtures.appendingPathComponent("snapshot-complete.json"))
+		let pricing = try Data(contentsOf: fixtures.appendingPathComponent("pricing-display.json"))
+		var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: base) as? [String: Any])
+		var snapshot = try XCTUnwrap(envelope["data"] as? [String: Any])
+		var projection = try XCTUnwrap(JSONSerialization.jsonObject(with: pricing) as? [String: Any])
+		var scopes = try XCTUnwrap(projection["scopes"] as? [[String: Any]])
+		let all = try XCTUnwrap(scopes.firstIndex { $0["client"] as? String == "all" })
+		var periods = try XCTUnwrap(scopes[all]["periods"] as? [[String: Any]])
+		let index = try XCTUnwrap(periods.firstIndex { $0["period"] as? String == "7d" })
+		let pricingTemplate = try XCTUnwrap(periods[index]["pricing"] as? [String: Any])
+		periods[index]["models"] = [[
+			"key": "split-alias", "client": "codex", "tokens": 42000, "calls": 4, "pricing": pricingTemplate,
+			"unpriced_reasons": ["model_mapping_unproven", "model_unresolved"],
+			"mappings": [
+				["evidence_class": "scoped_vendor_identity", "resolved_model": "late-model", "rule_id": "later",
+				 "effective_from": "2027-01-02T09:00:00Z", "scope": ["endpoint": "official", "include_channels": ["api_key"]],
+				 "from_date": "2027-01-02", "until_date": "2027-01-08", "calls": 2, "priced_calls": 1, "rate_missing_calls": 1],
+				["evidence_class": "scoped_vendor_identity", "resolved_model": "gpt-5.4", "rule_id": "earlier",
+				 "effective_from": "2027-01-02T00:00:00Z", "scope": ["endpoint": "official", "include_channels": ["api_key"]],
+				 "from_date": "2027-01-02", "until_date": "2027-01-02", "calls": 1, "priced_calls": 1, "rate_missing_calls": 0],
+			],
+			"unmapped_unpriced_calls": 1, "unmapped_reasons": ["model_mapping_unproven"],
+		]]
+		periods[index]["pricing"] = pricingTemplate.merging(["reasons": ["model_mapping_unproven", "model_experimental"]]) { _, new in new }
+		scopes[all]["periods"] = periods
+		projection["scopes"] = scopes
+		snapshot["pricing"] = projection
+		envelope["data"] = snapshot
+		let update = try decodeDesktopWireEnvelopeV1(JSONSerialization.data(withJSONObject: envelope))
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(update)))
+		await model.coordinator.refresh()
+		model.selectedClient = "all"
+		model.selectedPeriod = "7d"
+		for language in ["en", "zh-Hans"] {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			let row = try XCTUnwrap(model.attributionPanel.models.first { $0.name.contains("split-alias") })
+			XCTAssertEqual(row.value, "≈$1.66")
+			// PanelRowModel includes the row title before the amount and explanations.
+			XCTAssertEqual(row.hint.count, 7)
+			let english = language == "en"
+			XCTAssertEqual(row.hint.dropFirst().first, english ? "Amount ≈$1.66 · 100%" : "金额 ≈$1.66 · 100%")
+			XCTAssertEqual(row.hint.dropFirst(2).first, english ? "1 call priced as gpt-5.4" : "1 次按 gpt-5.4 计价")
+			XCTAssertEqual(row.hint.dropFirst(4).first, english ? "2 calls confirmed as late-model: 1 priced, 1 without a catalog price"
+				: "2 次确认为 late-model：1 次已计价，1 次目录中没有它的价格")
+			XCTAssertEqual(row.hint.last, english ? "No source confirms the model for the other calls" : "其余调用的实际模型没有来源确认")
+			XCTAssertTrue(model.hero.hint.contains(english ? "Model not confirmed" : "实际模型未经确认"))
+			XCTAssertTrue(model.hero.hint.contains(english ? "Experimental model" : "实验模型"))
+		}
+	}
+
 	func testEmptyRequestPricingPeriodShowsZeroInMenuBar() async throws {
 		let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
 			.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("desktop/fixtures/v1")

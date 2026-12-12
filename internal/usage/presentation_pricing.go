@@ -34,16 +34,79 @@ type PricingPeriod struct {
 }
 
 type PricingRow struct {
-	Model           string         `json:"model,omitempty"`
-	Cost            *PricingAmount `json:"cost"`
-	Calls           int            `json:"calls"`
-	UnpricedReasons []string       `json:"unpriced_reasons,omitempty"`
-	Key             string         `json:"key"`
-	Client          string         `json:"client,omitempty"`
-	Provider        string         `json:"provider,omitempty"`
-	Tokens          int64          `json:"tokens"`
-	Share           *string        `json:"share"`
-	Pricing         *PricingReport `json:"pricing"`
+	Model                 string              `json:"model,omitempty"`
+	Cost                  *PricingAmount      `json:"cost"`
+	Calls                 int                 `json:"calls"`
+	UnpricedReasons       []string            `json:"unpriced_reasons,omitempty"`
+	Mappings              []PricingRowMapping `json:"mappings,omitempty"`
+	UnmappedUnpricedCalls int64               `json:"unmapped_unpriced_calls,omitempty"`
+	UnmappedReasons       []string            `json:"unmapped_reasons,omitempty"`
+	Key                   string              `json:"key"`
+	Client                string              `json:"client,omitempty"`
+	Provider              string              `json:"provider,omitempty"`
+	Tokens                int64               `json:"tokens"`
+	Share                 *string             `json:"share"`
+	Pricing               *PricingReport      `json:"pricing"`
+}
+
+// PresentationMappingGroup is the common mapping projection for a model
+// hover and a Widget pricing note. These fields are already resolved in Go.
+type PresentationMappingGroup struct {
+	EvidenceClass    string              `json:"evidence_class"`
+	ResolvedModel    string              `json:"resolved_model"`
+	RuleID           *string             `json:"rule_id"`
+	EffectiveFrom    *string             `json:"effective_from"`
+	Scope            *ModelIdentityScope `json:"scope"`
+	Calls            int64               `json:"calls"`
+	PricedCalls      int64               `json:"priced_calls"`
+	RateMissingCalls int64               `json:"rate_missing_calls"`
+}
+
+type PricingRowMapping struct {
+	PresentationMappingGroup
+	FromDate  *string `json:"from_date"`
+	UntilDate *string `json:"until_date"`
+}
+
+func mappingProjection(group MappedModel) PresentationMappingGroup {
+	return PresentationMappingGroup{EvidenceClass: group.EvidenceClass, ResolvedModel: group.ResolvedModel,
+		RuleID: group.RuleID, EffectiveFrom: group.EffectiveFrom, Scope: group.Scope,
+		Calls: group.Calls, PricedCalls: group.PricedCalls, RateMissingCalls: group.RateMissingCalls}
+}
+
+func mappingDay(instant *string, adjustment time.Duration) *string {
+	if instant == nil {
+		return nil
+	}
+	at, err := time.Parse(time.RFC3339Nano, *instant)
+	if err != nil {
+		return nil
+	}
+	day := at.UTC().Add(adjustment).Format(time.DateOnly)
+	return &day
+}
+
+type presentationModelIdentity struct {
+	groups   []MappedModel
+	unpriced StatsUnpricedModel
+}
+
+func presentationModelIdentities(fold *identityReportFold) map[reportModelKey]presentationModelIdentity {
+	mapped, unpriced := fold.result()
+	rows := make(map[reportModelKey]presentationModelIdentity)
+	for _, group := range mapped {
+		key := reportModelKey{group.Client, group.Model}
+		row := rows[key]
+		row.groups = append(row.groups, group)
+		rows[key] = row
+	}
+	for _, unpricedRow := range unpriced {
+		key := reportModelKey{unpricedRow.Client, unpricedRow.Model}
+		row := rows[key]
+		row.unpriced = unpricedRow
+		rows[key] = row
+	}
+	return rows
 }
 
 type PricingTimeBucket struct {
@@ -88,10 +151,17 @@ func buildPricingPeriod(value *presentationScopeAccumulator, scope PricingScope,
 	p := value.periods[period.name]
 	total := &p.total.stats.pricing
 	out := PricingPeriod{Period: period.name, Pricing: total.result(ruleSet), Models: []PricingRow{}, Tiers: []PricingRow{}, Providers: []PricingRow{}, Quality: []PricingRow{}}
+	identities := presentationModelIdentities(&p.identities)
 	for key, model := range p.models {
 		client, name, _ := strings.Cut(key, "\x00")
 		row := pricingRow(name, client, "", model.stats, total, ruleSet)
 		row.Model = name
+		identity := identities[reportModelKey{client, name}]
+		row.UnmappedUnpricedCalls, row.UnmappedReasons = identity.unpriced.UnmappedUnpricedCalls, identity.unpriced.UnmappedReasons
+		for _, group := range identity.groups {
+			row.Mappings = append(row.Mappings, PricingRowMapping{PresentationMappingGroup: mappingProjection(group),
+				FromDate: mappingDay(group.EffectiveFrom, 0), UntilDate: mappingDay(group.EffectiveUntil, -time.Nanosecond)})
+		}
 		out.Models = append(out.Models, row)
 	}
 	for key, tier := range p.tiers {

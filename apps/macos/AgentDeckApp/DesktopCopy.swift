@@ -81,8 +81,10 @@ enum DesktopCopy {
 	static let moneyAbout = "About this amount"
 	static let moneyPartial = "%lld calls are not in this amount"
 	static let moneyNone = "No amount is available yet"
-	static let moneyModelWithoutPrice = "Model without a price"
-	static let moneyPartlyUnpriced = "Some calls have no price"
+	static let moneyModelWithoutPrice = DesktopPricingReason.unresolved.shortKey
+	static let moneyPartlyUnpriced = DesktopPricingReason.component.shortKey
+	static let moneyModelNotConfirmed = DesktopPricingReason.unconfirmed.shortKey
+	static let moneyExperimentalModel = DesktopPricingReason.experimental.shortKey
 	static let moneyModelNoPrice = "No price for this model"
 	static let trendTitle = "Trend"
 	static let trendCalls = "%lld calls"
@@ -880,7 +882,7 @@ enum DesktopCopy {
 		trendCalls,
 		trendTitle,
 		moneyModelNoPrice,
-		moneyPartlyUnpriced,
+		moneyPartlyUnpriced, moneyModelNotConfirmed, moneyExperimentalModel,
 		moneyModelWithoutPrice,
 		moneyNone,
 		moneyPartial,
@@ -977,7 +979,7 @@ enum DesktopCopy {
 		priceHealthRetryCurrent, priceHealthRetryWarning, priceHealthCheckClock, priceHealthUpdate, priceHealthEffect, priceHealthCopyUpdate,
 		healthEffectStale, healthEffectIncomplete,
 		healthSourceLocation, healthSourceReason, healthAntigravityOwnerCause, healthMixedOwnerCause,
-	] + Array(healthSourceLocationKeys.values) + Array(healthSourceReasonKeys.values)
+	] + PricingMappingHoverCopy.keys + Array(healthSourceLocationKeys.values) + Array(healthSourceReasonKeys.values)
 		+ sessionProjectLabels + Array(healthCheckNameKeys.values) + Array(healthCodeCauseKeys.values) + Array(healthManagedClientKeys.values) + Array(healthReasonKeys.values) + Array(healthCauseKeys.values) + Array(healthNextKeys.values) + Array(healthPrerequisiteKeys.values) + [
 		noticeMore,
 		warningProviderUnavailable, warningProviderCandidatesUnavailable,
@@ -1093,6 +1095,74 @@ func t(_ key: String) -> String {
 
 func t(_ key: String, _ arguments: any CVarArg...) -> String {
 	String(format: t(key), locale: DesktopLocale.current, arguments: arguments)
+}
+
+enum PricingMappingHoverCopy {
+	static let unconfirmed = "No source confirms the model; these calls are unpriced"
+	static let unconfirmedRemainder = "No source confirms the model for the other calls"
+	static let experimental = "Experimental model, no published price"
+
+	static let keys = [
+		unconfirmed, unconfirmedRemainder, experimental,
+		"%lld call priced as %@", "%lld calls priced as %@",
+		"%lld call confirmed as %@, which has no catalog price", "%lld calls confirmed as %@, which has no catalog price",
+		"%lld call confirmed as %@: %@", "%lld calls confirmed as %@: %@",
+		"%lld priced", "%lld without a catalog price", "%lld missing other price components", ", ",
+		"Basis: vendor-confirmed model on the %@, %@", "Basis: the model each response reported, for those responses only",
+		"%lld more mapping", "%lld more mappings", "MMM d", "MMM d, yyyy", "%@ – %@",
+		DesktopPricingMappingScopeV1.channelSeparator, "official %@", "personal subscription", "route", "routes",
+	]
+
+	static func lines(_ groups: [DesktopPricingMappingV1], now: Date) -> [String] {
+		let ordered = DesktopPricingMappingV1.ordered(groups)
+		var lines = ordered.prefix(3).flatMap { group -> [String] in
+			let headline = head(group)
+			if group.isResponseFact {
+				return [headline, t("Basis: the model each response reported, for those responses only")]
+			}
+			guard let scope = group.scope, let range = dateRange(group, now: now) else { return [headline] }
+			return [headline, t("Basis: vendor-confirmed model on the %@, %@", scope.label(localized: t, route: true), range)]
+		}
+		let more = ordered.count - 3
+		if more > 0 {
+			lines.append(t(more == 1 ? "%lld more mapping" : "%lld more mappings", Int64(more)))
+		}
+		return lines
+	}
+
+	private static func head(_ group: DesktopPricingMappingV1) -> String {
+		let n = group.calls
+		if group.pricedCalls == n {
+			return t(n == 1 ? "%lld call priced as %@" : "%lld calls priced as %@", n, group.resolvedModel)
+		}
+		if group.rateMissingCalls == n {
+			return t(n == 1 ? "%lld call confirmed as %@, which has no catalog price" : "%lld calls confirmed as %@, which has no catalog price",
+				n, group.resolvedModel)
+		}
+		let counts = [
+			(group.pricedCalls, "%lld priced"), (group.rateMissingCalls, "%lld without a catalog price"),
+			(group.otherUnpricedCalls, "%lld missing other price components"),
+		].compactMap { count, key in count > 0 ? t(key, count) : nil }
+		return t(n == 1 ? "%lld call confirmed as %@: %@" : "%lld calls confirmed as %@: %@",
+			n, group.resolvedModel, counts.joined(separator: t(", ")))
+	}
+
+	private static func dateRange(_ group: DesktopPricingMappingV1, now: Date) -> String? {
+		guard let from = group.fromDate, let until = group.untilDate else { return nil }
+		var calendar = Calendar(identifier: .gregorian)
+		calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+		let formatter = DateFormatter()
+		formatter.locale = Locale(identifier: "en_US_POSIX")
+		formatter.calendar = calendar
+		formatter.timeZone = calendar.timeZone
+		formatter.dateFormat = "yyyy-MM-dd"
+		guard let start = formatter.date(from: from), let end = formatter.date(from: until) else { return nil }
+		let year = calendar.component(.year, from: now)
+		let withYear = calendar.component(.year, from: start) != year || calendar.component(.year, from: end) != year
+		formatter.dateFormat = t(withYear ? "MMM d, yyyy" : "MMM d")
+		let first = formatter.string(from: start)
+		return from == until ? first : t("%@ – %@", first, formatter.string(from: end))
+	}
 }
 
 struct PriceFreshnessHealthCopy {

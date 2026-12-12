@@ -602,6 +602,17 @@ final class MenuBarPanelTests: XCTestCase {
 
 	// MARK: Pages
 
+	func testLegacyMenuBarCasesDecodeWithoutPricingIdentityFields() throws {
+		for name in ["usage-all-today", "breakdown-hover-write", "attribution-models-statuses", "sessions-all-tags", "reset-right"] {
+			let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url(name))) as? [String: Any])
+			let envelope = try XCTUnwrap(fixture["envelope"] as? [String: Any])
+			let decoded = try decodeDesktopWireEnvelopeV1(JSONSerialization.data(withJSONObject: envelope))
+			XCTAssertEqual(decoded.data.wireVersion, 1, name)
+			let models = decoded.data.pricing?.scopes.flatMap { $0.periods.flatMap(\.models) } ?? []
+			XCTAssertTrue(models.allSatisfy { $0.mappings == nil && $0.unmappedReasons == nil }, name)
+		}
+	}
+
 	func testEveryPageShowsItsTextUnclippedInEveryLanguageAppearanceAndWidth() async throws {
 		let pages: [(String, (MenuBarViewModel) -> [String])] = [
 			("usage-all-today", { $0.usagePanel.chips.flatMap { [$0.label, $0.value] } }),

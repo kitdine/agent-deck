@@ -174,7 +174,7 @@ enum WidgetAccessibility {
 	}
 
 	static func pricingCoverage(_ coverage: WidgetTrustCoverage, bundle: Bundle? = nil) -> WidgetAccessibilityDescriptor {
-		metric(label: WidgetCopy.text("Pricing coverage", bundle: bundle), values: [
+		metric(label: coverage.label(bundle: bundle), values: [
 			coverage.share.accessibilityText(unknown: coverage.unknownReason(bundle: bundle), bundle: bundle),
 			coverage.unpricedText(bundle: bundle),
 		])
@@ -2003,15 +2003,22 @@ private struct TrustWidgetView: View {
 	}
 
 	private func medium(_ coverage: WidgetTrustCoverage) -> some View {
-		VStack(alignment: .leading, spacing: 3) {
-			if model.trustTiers.isEmpty { qualityUnavailable }
-			ForEach(model.trustTiers) { tier in
-				qualityRow(tier, label: quality(tier.quality), trackHeight: 4)
+		let hasMappings = coverage.pricing?.mappedIdentifiers.isEmpty == false
+		// A mapped label can move the track below its readout. Let the
+		// spacer absorb that height before compressing surrounding text.
+		return VStack(alignment: .leading, spacing: hasMappings ? 0 : 3) {
+			VStack(alignment: .leading, spacing: 3) {
+				if model.trustTiers.isEmpty { qualityUnavailable }
+				ForEach(model.trustTiers) { tier in
+					qualityRow(tier, label: quality(tier.quality), trackHeight: 4)
+				}
 			}
 			Spacer(minLength: 0)
-			PricingCoverage(coverage: coverage)
-			if model.trustCostIncomplete {
-				incompleteCost
+			VStack(alignment: .leading, spacing: 3) {
+				PricingCoverage(coverage: coverage)
+				if model.trustCostIncomplete {
+					incompleteCost
+				}
 			}
 		}
 	}
@@ -2053,11 +2060,16 @@ private struct TrustWidgetView: View {
 			}
 			Spacer(minLength: 0)
 			VStack(alignment: .leading, spacing: 3) {
-				PricingCoverage(coverage: coverage)
-				if let pricing = coverage.pricing, pricing.incomplete {
-					UnpricedNote(identifiers: pricing.unpricedIdentifiers, countText: coverage.unpricedText())
-				} else if model.trustCostIncomplete {
-					incompleteCost
+				if let pricing = coverage.pricing, !pricing.mappedIdentifiers.isEmpty {
+					PricingBasisNote(pricing: pricing, coverage: coverage, showsCoverage: model.trustProviders.isEmpty)
+					if !pricing.incomplete, model.trustCostIncomplete { incompleteCost }
+				} else {
+					PricingCoverage(coverage: coverage)
+					if let pricing = coverage.pricing, pricing.incomplete {
+						UnpricedNote(pricing: pricing, countText: coverage.unpricedText())
+					} else if model.trustCostIncomplete {
+						incompleteCost
+					}
 				}
 			}
 			.padding(.top, 5)
@@ -2542,13 +2554,26 @@ private struct PricingCoverage: View {
 
 	var body: some View {
 		let tone = WidgetPalette.usageModel(0, colorScheme)
-		HStack(spacing: 5) {
-			Text(WidgetCopy.text("Pricing coverage"))
-			Spacer(minLength: 3)
-			ShareReadout(share: coverage.share)
-				.font(.system(size: 12, weight: .semibold))
-				.foregroundStyle(tone)
-			ShareTrack(share: coverage.share, tone: tone).frame(width: 56, height: 6)
+		let label = Text(coverage.label())
+		let percent = ShareReadout(share: coverage.share)
+			.font(.system(size: 12, weight: .semibold))
+			.foregroundStyle(tone)
+		let track = ShareTrack(share: coverage.share, tone: tone).frame(width: 56, height: 6)
+		ViewThatFits(in: .horizontal) {
+			HStack(spacing: 5) {
+				label.fixedSize(horizontal: true, vertical: false)
+				Spacer(minLength: 3)
+				percent
+				track
+			}
+			HStack(alignment: .firstTextBaseline, spacing: 5) {
+				label.fixedSize(horizontal: false, vertical: true)
+				Spacer(minLength: 3)
+				VStack(alignment: .trailing, spacing: 0) {
+					percent
+					track
+				}
+			}
 		}
 		.font(.system(size: 11))
 		.widgetAccessibility(WidgetAccessibility.pricingCoverage(coverage))
@@ -2717,12 +2742,57 @@ private struct ClientSubtotals: View {
 	}
 }
 
+private struct PricingBasisNote: View {
+	@Environment(\.colorScheme) private var colorScheme
+	let pricing: WidgetTrustPricing
+	let coverage: WidgetTrustCoverage
+	let showsCoverage: Bool
+
+	var body: some View {
+		ViewThatFits(in: .vertical) {
+			note(4)
+			note(3)
+			note(2)
+		}
+	}
+
+	private func note(_ rows: Int) -> some View {
+		let basis = pricing.basis(rows: rows)
+		let tone = basis.incomplete ? WidgetPalette.usageWarning(colorScheme) : WidgetPalette.usageModel(0, colorScheme)
+		return VStack(alignment: .leading, spacing: 1) {
+			HStack(alignment: .firstTextBaseline) {
+				Text(basis.title).foregroundStyle(tone)
+				Spacer(minLength: 3)
+				if showsCoverage {
+					ShareReadout(share: coverage.share).font(.system(size: 12, weight: .semibold)).foregroundStyle(tone)
+				}
+			}
+			.widgetAccessibility(WidgetAccessibility.metric(label: basis.title, values: [
+				showsCoverage ? coverage.share.accessibilityText(unknown: coverage.unknownReason()) : nil,
+				coverage.unpricedText(),
+			]))
+			ForEach(basis.lines) { line in
+				Text(line.text).padding(.leading, line.continuation ? 8 : 0)
+					.accessibilityLabel(Text(line.full))
+			}
+			if let more = basis.more { Text(more).foregroundStyle(.secondary) }
+			if let closing = basis.note { Text(closing).foregroundStyle(.secondary) }
+		}
+		.font(.system(size: 11))
+		.padding(.horizontal, 7)
+		.padding(.vertical, 4)
+		.frame(maxWidth: .infinity, alignment: .leading)
+		.fixedSize(horizontal: false, vertical: true)
+		.background(tone.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
+	}
+}
+
 private struct UnpricedNote: View {
 	@Environment(\.colorScheme) private var colorScheme
-	let identifiers: [String]
+	let pricing: WidgetTrustPricing
 	let countText: String?
 	private var first: String {
-		identifiers.first.map { UnpricedIdentifierName.shown($0, notRecorded: WidgetCopy.text("Usage without a model name")) } ?? "—"
+		pricing.unpricedIdentifiers.first.map { pricing.unpricedLabel($0) } ?? "—"
 	}
 	var body: some View {
 		VStack(alignment: .leading, spacing: 1) {
@@ -2731,7 +2801,7 @@ private struct UnpricedNote: View {
 				Spacer(minLength: 3)
 				if let countText { Text(countText).foregroundStyle(.secondary) }
 			}
-			Text(first).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+			Text(first).font(.system(size: 12, weight: .semibold)).lineLimit(pricing.unpricedReasons.isEmpty ? 1 : nil)
 			Text(WidgetCopy.text("Cost remains visibly incomplete")).foregroundStyle(.secondary)
 		}
 		.font(.system(size: 11))

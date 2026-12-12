@@ -903,11 +903,18 @@ final class MenuBarViewModel {
 
 	private var periodMoney: PanelMoney { money(client: selectedClient, period: selectedPeriod) }
 
-	private func reasonCopies(_ reasons: [String], unresolved: String) -> [String] {
-		[
-			reasons.contains("model_unresolved") ? t(unresolved) : nil,
-			reasons.contains { $0 != "model_unresolved" } ? t(DesktopCopy.moneyPartlyUnpriced) : nil,
-		].compactMap { $0 }
+	private func reasonCopies(
+		_ reasons: [String], unresolved: String,
+		unconfirmed: String = DesktopCopy.moneyModelNotConfirmed, experimental: String = DesktopCopy.moneyExperimentalModel
+	) -> [String] {
+		DesktopPricingReason.ordered(reasons).map { reason in
+			switch reason {
+			case .experimental: t(experimental)
+			case .unconfirmed: t(unconfirmed)
+			case .unresolved: t(unresolved)
+			case .component: t(DesktopCopy.moneyPartlyUnpriced)
+			}
+		}
 	}
 
 	var hero: MenuBarHero {
@@ -1027,13 +1034,26 @@ final class MenuBarViewModel {
 		let calls: Int64?
 		let money: PanelMoney
 		let reasons: [String]
+		let mappings: [DesktopPricingMappingV1]
+		let unmappedReasons: [String]
+	}
+
+	private func modelPricingHints(_ item: ModelUsage) -> [String] {
+		guard !item.mappings.isEmpty else {
+			return item.money.status == .exact ? [] : reasonCopies(item.reasons, unresolved: DesktopCopy.moneyModelNoPrice,
+				unconfirmed: PricingMappingHoverCopy.unconfirmed, experimental: PricingMappingHoverCopy.experimental)
+		}
+		return PricingMappingHoverCopy.lines(item.mappings, now: now()) + reasonCopies(item.unmappedReasons,
+			unresolved: DesktopCopy.moneyModelNoPrice, unconfirmed: PricingMappingHoverCopy.unconfirmedRemainder,
+			experimental: PricingMappingHoverCopy.experimental)
 	}
 
 	private func modelUsage(scope: DesktopUsageScopeV1, period: DesktopUsagePeriodV1) -> [ModelUsage] {
 		if let pricing = requestPricingPeriod {
 			return pricing.models.map { row in
 				ModelUsage(id: "\(row.client ?? "")/\(row.key)", model: row.key, client: row.client ?? scope.client, tokens: row.tokens,
-					calls: row.calls, money: PanelMoney(row.pricing.apiEquivalent), reasons: row.unpricedReasons ?? row.pricing.reasons)
+					calls: row.calls, money: PanelMoney(row.pricing.apiEquivalent), reasons: row.unpricedReasons ?? row.pricing.reasons,
+					mappings: row.mappings ?? [], unmappedReasons: row.unmappedReasons ?? [])
 			}
 		}
 		var seen = [String: Int]()
@@ -1042,7 +1062,8 @@ final class MenuBarViewModel {
 			let occurrence = seen[model.id, default: 0]
 			seen[model.id] = occurrence + 1
 			return ModelUsage(id: occurrence == 0 ? model.id : "\(model.id)#\(occurrence)", model: display.model, client: model.client ?? scope.client,
-				tokens: model.value.tokens, calls: model.value.events, money: PanelMoney(model.value), reasons: [])
+				tokens: model.value.tokens, calls: model.value.events, money: PanelMoney(model.value), reasons: [],
+				mappings: [], unmappedReasons: [])
 		}
 	}
 
@@ -1166,7 +1187,7 @@ final class MenuBarViewModel {
 			let fraction = share(amount)
 			return modelRow(item, index: index, scope: scope.client, value: amount.text, share: fraction, hint: [
 				fraction.map { t(DesktopCopy.listHintAmountShare, amount.text, DesktopFormat.share($0)) } ?? t(DesktopCopy.listHintAmount, amount.text),
-			] + (amount.status == .exact ? [] : reasonCopies(item.reasons, unresolved: DesktopCopy.moneyModelNoPrice)))
+			] + modelPricingHints(item))
 		}
 		let executed = pricing?.tiers ?? []
 		let coverage = scope.pricing.available ? scope.pricing.items.first { $0.period == selectedPeriod } : nil

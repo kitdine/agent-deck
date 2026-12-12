@@ -19,6 +19,11 @@ enum WidgetCopy {
 		"Share unavailable", "Above zero, displayed as %@", "Tiny share", "Pricing unavailable", "Nothing to price",
 		"%@ unpriced event", "%@ unpriced events",
 		"Measurement quality", "Determinate cost", "Unpriced identifiers", "Usage without a model name", "Cost remains visibly incomplete",
+		"Pricing coverage · %lld mapped", "Pricing coverage · %lld mapped · %lld unpriced", "Pricing basis", "Pricing basis · dated mappings",
+		"response record", "Pricing channel separator", "official %@", "personal subscription",
+		"%lld call", "%lld calls", "%@ confirmed, target has no price", "%lld without a target price", "%lld missing other prices",
+		"Other %@", ", ", "%@, %@", "%lld more mapping", "%lld more mappings", "%lld more unpriced", "Other %lld unpriced identifiers",
+		"Experimental model", "Model not confirmed", "Model without a price", "Some calls have no price",
 		"Active days", "Busiest", "Busiest at", "Quietest", "Activity by hour", "Hour of week",
 		"Low", "High", "90-day context", "Updated now", "Updated %@", "Last updated %@", "unpriced",
 		"Not read", "Not applicable", "No quota window to show", "Quota owner unclear", "Quota window", "Claude and GPT",
@@ -51,6 +56,10 @@ enum WidgetCopy {
 
 	static func format(_ key: String, value: String, bundle: Bundle? = nil) -> String {
 		String(format: text(key, bundle: bundle), value)
+	}
+
+	static func format(_ key: String, _ arguments: [any CVarArg], bundle: Bundle? = nil) -> String {
+		String(format: text(key, bundle: bundle), arguments: arguments)
 	}
 
 	static func client(_ client: WidgetClient, bundle: Bundle? = nil) -> String {

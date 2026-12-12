@@ -2194,6 +2194,7 @@
                     "items": [
                       {
                         "coverage": "string",
+                        "mapped_identifiers": [],
                         "period": "string",
                         "priced_events": "number",
                         "unpriced_events": "number",
@@ -2411,6 +2412,7 @@
                     "items": [
                       {
                         "coverage": "string",
+                        "mapped_identifiers": [],
                         "period": "string",
                         "priced_events": "number",
                         "unpriced_events": "number",

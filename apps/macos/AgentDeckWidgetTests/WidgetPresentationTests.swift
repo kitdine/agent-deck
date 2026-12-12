@@ -80,8 +80,10 @@ final class WidgetPresentationTests: XCTestCase {
 
 
 	@MainActor
-	private func ocrLines(entry: AgentDeckWidgetEntry, family: WidgetFamily, recognitionLanguages: [String]? = nil) throws -> [String] {
-		let size = WidgetLayoutContract.canvas(family)
+	private func ocrLines(
+		entry: AgentDeckWidgetEntry, family: WidgetFamily, recognitionLanguages: [String]? = nil, size override: CGSize? = nil
+	) throws -> [String] {
+		let size = override ?? WidgetLayoutContract.canvas(family)
 		let content = AgentDeckWidgetView(entry: entry, familyOverride: family, reduceMotionOverride: true)
 			.environment(\.colorScheme, .dark)
 			.frame(width: size.width, height: size.height)
@@ -3135,4 +3137,253 @@ extension WidgetPresentationTests {
 @MainActor
 private final class ClientComparisonRenderCapture {
 	var rows: [ClientComparisonRenderedRow] = []
+}
+
+extension WidgetPresentationTests {
+	func testTrustPricingBasisUsesScopedCountsAndBilingualResponseCopy() throws {
+		let english = try readabilityBundle("en")
+		let chinese = try readabilityBundle("zh-Hans")
+		let alias = "acme-route-alias"
+		let fixture = try identityPricing(
+			priced: 3, unpriced: 2, identifiers: [alias, "codex-auto-review"],
+			mapped: [identityGroups(alias, [identityGroup("gpt-5.4", rule: "acme", calls: 2, priced: 2)],
+				rest: 1, reasons: ["model_mapping_unproven"])],
+			reasons: ["codex-auto-review": "model_mapping_unproven"]
+		)
+		XCTAssertEqual(fixture.coverageLabel(bundle: english), "Pricing coverage · 1 mapped · 2 unpriced")
+		XCTAssertEqual(fixture.coverageLabel(bundle: chinese), "定价覆盖 · 映射 1 · 未计价 2")
+		let en = fixture.basis(rows: 4, bundle: english)
+		let zh = fixture.basis(rows: 4, bundle: chinese)
+		XCTAssertEqual(en.title, "Pricing basis · dated mappings")
+		XCTAssertEqual(zh.title, "计价依据 · 按日期映射")
+		XCTAssertEqual(en.lines.map(\.text), [
+			"acme-route-alias → gpt-5.4 · official API key · 2 calls",
+			"Other 1 call · Model not confirmed",
+			"codex-auto-review · Model not confirmed",
+		])
+		XCTAssertEqual(zh.lines.map(\.text), [
+			"acme-route-alias → gpt-5.4 · 官方 API key · 2 次",
+			"其余 1 次 · 实际模型未经确认",
+			"codex-auto-review · 实际模型未经确认",
+		])
+		XCTAssertEqual(en.lines.map(\.id), [.interval(alias, "acme"), .remainder(alias), .unpriced("codex-auto-review")])
+		XCTAssertEqual(en.lines.map(\.continuation), [false, true, false])
+		XCTAssertEqual(en.lines[1].full, "acme-route-alias, Other 1 call · Model not confirmed")
+		XCTAssertNil(en.more)
+		XCTAssertEqual(en.note, "Cost remains visibly incomplete")
+		XCTAssertEqual(zh.note, "成本仍明确标记为不完整")
+		let unmapped = try identityPricing(priced: 3, unpriced: 1, identifiers: ["codex-auto-review"])
+		for bundle in [english, chinese] {
+			let prefix = unmapped.coverageLabel(bundle: bundle) + " · "
+			XCTAssertTrue(fixture.coverageLabel(bundle: bundle).hasPrefix(prefix))
+			XCTAssertEqual(fixture.basis(rows: 4, bundle: bundle).note, unmapped.basis(rows: 4, bundle: bundle).note)
+		}
+
+		let response = try identityPricing(priced: 0, unpriced: 1, identifiers: [alias],
+			mapped: [identityGroups(alias, [identityGroup("fixture-unlisted-model", calls: 1, priced: 0, missing: 1)])])
+		let fact = response.basis(rows: 4, bundle: english)
+		XCTAssertEqual(fact.title, "Pricing basis")
+		XCTAssertEqual(fact.lines.first?.id, .response(alias, "fixture-unlisted-model"))
+		XCTAssertEqual(fact.lines.first?.text,
+			"acme-route-alias → fixture-unlisted-model · response record · 1 call confirmed, target has no price")
+		XCTAssertEqual(response.basis(rows: 4, bundle: chinese).lines.first?.text,
+			"acme-route-alias → fixture-unlisted-model · 响应记录 · 1 次已确认，目标没有价格")
+		XCTAssertNil(fact.more)
+	}
+
+	func testTrustPricingBasisFoldsWholeGroupsAtFourThreeAndTwoLines() throws {
+		let english = try readabilityBundle("en")
+		let chinese = try readabilityBundle("zh-Hans")
+		let split = "split-alias"
+		let s1 = identityGroup("gpt-5.4", rule: "S1", start: "2027-01-02T10:00:00+10:00", calls: 1, priced: 1)
+		let s2 = identityGroup("late", rule: "S2", start: "2027-01-02T09:00:00Z", calls: 2, priced: 1, missing: 1)
+		let fixture = try identityPricing(priced: 2, unpriced: 2, identifiers: [split],
+			mapped: [identityGroups(split, [s2, s1], rest: 1, reasons: ["model_mapping_unproven"])])
+		let full = fixture.basis(rows: 4, bundle: english)
+		XCTAssertEqual(full.lines.map(\.id), [.interval(split, "S1"), .interval(split, "S2"), .remainder(split)])
+		XCTAssertEqual(full.lines[1].text, "→ late · official API key · 2 calls, 1 without a target price")
+		XCTAssertEqual(full.lines[2].text, "Other 1 call · Model not confirmed")
+		XCTAssertNil(full.more)
+		let medium = fixture.basis(rows: 3, bundle: english)
+		XCTAssertEqual(medium.lines.map(\.id), [.interval(split, "S1")])
+		XCTAssertEqual(medium.more, "1 more mapping · 1 more unpriced")
+		let short = fixture.basis(rows: 2, bundle: english)
+		XCTAssertTrue(short.lines.isEmpty)
+		XCTAssertEqual(short.more, "2 more mappings · 1 more unpriced")
+		XCTAssertEqual(short.note, full.note)
+
+		for bundle in [english, chinese] {
+			for rows in [4, 3, 2] {
+				let names = (0..<(rows - 1)).map { "partial-\($0)" }
+				let mapped = names.map { identityGroups($0, [identityGroup("gpt-5.4", rule: $0, calls: 2, priced: 1)]) }
+				let partial = try identityPricing(priced: rows - 1, unpriced: rows - 1, identifiers: names, mapped: mapped)
+				let basis = partial.basis(rows: rows, bundle: bundle)
+				XCTAssertEqual(basis.lines.count, rows - 1)
+				XCTAssertTrue(basis.lines.allSatisfy(\.explainsUnpriced))
+				XCTAssertNil(basis.more, "visible groups already explain every unpriced identifier")
+				XCTAssertNotNil(basis.note)
+				if rows == 4 {
+					let folded = partial.basis(rows: 3, bundle: bundle)
+					XCTAssertEqual(folded.lines.count, 1)
+					XCTAssertEqual(folded.more, bundle == english ? "2 more mappings · 2 more unpriced" : "另有 2 条映射依据、2 项未计价")
+				}
+			}
+		}
+
+		let relay = "relay-pool-alias"
+		let dual = identityGroup("gpt-5.6-luna", rule: "relay-B", start: "2027-01-02T09:00:00Z", calls: 1, priced: 1,
+			channels: ["personal_subscription", "api_key"])
+		let steady = identityGroups("steady-alias", [identityGroup("gpt-5.4", rule: "steady", calls: 2, priced: 2)])
+		let multi = try identityPricing(priced: 7, unpriced: 3, identifiers: [relay, "codex-auto-review", "fixture-mystery-model"],
+			mapped: [steady, identityGroups(relay, [dual, identityGroup("gpt-5.4", rule: "relay-A", calls: 2, priced: 2)],
+				rest: 1, reasons: ["model_mapping_unproven"])])
+		let trimmed = multi.basis(rows: 4, bundle: english)
+		XCTAssertEqual(multi.coverageLabel(bundle: english), "Pricing coverage · 2 mapped · 3 unpriced")
+		XCTAssertEqual(trimmed.lines.map(\.id), [.interval(relay, "relay-A"), .remainder(relay)])
+		XCTAssertEqual(trimmed.more, "2 more mappings · 2 more unpriced")
+
+		let complete = try identityPricing(priced: 7, unpriced: 0,
+			mapped: [steady, identityGroups(relay, [dual, identityGroup("gpt-5.4", rule: "relay-A", calls: 2, priced: 2)])])
+		let completeBasis = complete.basis(rows: 4, bundle: english)
+		XCTAssertEqual(complete.coverageLabel(bundle: english), "Pricing coverage · 2 mapped")
+		XCTAssertEqual(complete.coverageLabel(bundle: chinese), "定价覆盖 · 映射 2")
+		let legacyComplete = try identityPricing(priced: 7, unpriced: 0)
+		for bundle in [english, chinese] {
+			XCTAssertTrue(complete.coverageLabel(bundle: bundle).hasPrefix(legacyComplete.coverageLabel(bundle: bundle) + " · "))
+			for rows in [4, 3, 2] {
+				XCTAssertNil(complete.basis(rows: rows, bundle: bundle).note)
+			}
+		}
+		XCTAssertEqual(completeBasis.lines[1].text, "→ gpt-5.6-luna · official API key, personal subscription · 1 call")
+		XCTAssertEqual(completeBasis.lines.count, 3)
+		XCTAssertFalse(completeBasis.incomplete)
+		XCTAssertNil(completeBasis.note)
+		XCTAssertNil(completeBasis.more)
+	}
+
+	func testTrustPricingBasisRetainsUnpricedComponentAndUnnamedFallbacks() throws {
+		let english = try readabilityBundle("en")
+		let chinese = try readabilityBundle("zh-Hans")
+		let mapping = identityGroups("my-alias", [identityGroup("gpt-5.4", rule: "group", calls: 1, priced: 1)],
+			rest: 1, reasons: ["component_unmetered"])
+		let component = try identityPricing(priced: 1, unpriced: 2, identifiers: ["gpt-5.4", "my-alias"], mapped: [mapping],
+			reasons: ["gpt-5.4": "component_unmetered"])
+		let englishLines = component.basis(rows: 4, bundle: english).lines.map(\.text)
+		let chineseLines = component.basis(rows: 4, bundle: chinese).lines.map(\.text)
+		XCTAssertEqual(Array(englishLines.suffix(2)), ["Other 1 call · Some calls have no price", "gpt-5.4 · Some calls have no price"])
+		XCTAssertEqual(Array(chineseLines.suffix(2)), ["其余 1 次 · 部分调用没有价格", "gpt-5.4 · 部分调用没有价格"])
+
+		for identifier in ["", "antigravity/"] {
+			let pricing = try identityPricing(priced: 3, unpriced: 1, identifiers: [identifier], reasons: [identifier: "model_unresolved"])
+			XCTAssertEqual(pricing.basis(rows: 4, bundle: english).lines.first?.text, identifier + "Usage without a model name")
+			XCTAssertEqual(pricing.basis(rows: 4, bundle: chinese).lines.first?.text, identifier + "客户端未记录模型的用量")
+			let withMapping = try identityPricing(priced: 1, unpriced: 2, identifiers: [identifier, "other"], mapped: [mapping])
+			XCTAssertEqual(withMapping.basis(rows: 2, bundle: english).more, "1 more mapping · 3 more unpriced")
+		}
+	}
+
+	@MainActor
+	func testTrustMappedLargeShowsCoverageWithAndWithoutProviderHeading() throws {
+		let fixture = try widgetFixture("snapshot-complete")
+		let mapping = identityGroups("alias", [identityGroup("gpt-5.4", rule: "a", calls: 2, priced: 2)])
+		for providers in [true, false] {
+			let base = try trustReadabilityFixture(fixture, priced: 2, unpriced: 0, available: true, hasProviders: providers)
+			let snapshot = try snapshotEditingReadabilityScope(base, client: "codex") { scope in
+				scope["pricing"] = ["available": true, "items": [identityPricingItem(priced: 2, unpriced: 0, mapped: [mapping])]]
+			}
+			let model = try readabilityModel(snapshot, kind: .trust, client: .codex)
+			let lines = try ocrLines(entry: model.entry, family: .systemLarge)
+			XCTAssertTrue(lines.contains { $0.contains("Pricing basis") }, "\(lines)")
+			XCTAssertTrue(lines.contains("100%"), "\(lines)")
+			XCTAssertEqual(lines.contains { $0.contains("By provider") }, providers, "\(lines)")
+			XCTAssertFalse(lines.contains { $0.contains("visibly incomplete") }, "\(lines)")
+		}
+	}
+
+	@MainActor
+	func testTrustMediumCoverageSurvivesWidgetContentInsets() throws {
+		let fixture = try widgetFixture("snapshot-complete")
+		let chinese = WidgetCopy.resourceBundle.preferredLocalizations.first?.hasPrefix("zh") == true
+		let languages = chinese ? ["zh-Hans", "en-US"] : ["en-US"]
+		let sizes = [CGSize(width: 338, height: 155), CGSize(width: 316, height: 133), CGSize(width: 306, height: 123)]
+
+		let acme = identityGroups("acme-route-alias", [identityGroup("gpt-5.4", rule: "acme", calls: 2, priced: 2)],
+			rest: 1, reasons: ["model_mapping_unproven"])
+		let relayGroup = [
+			identityGroup("gpt-5.4", rule: "relay-A", calls: 2, priced: 2),
+			identityGroup("gpt-5.6-luna", rule: "relay-B", start: "2027-01-02T09:00:00Z", calls: 1, priced: 1),
+		]
+		let relayPartial = identityGroups("relay-pool-alias", relayGroup, rest: 1, reasons: ["model_mapping_unproven"])
+		let steady = identityGroups("steady-alias", [identityGroup("gpt-5.4", rule: "steady", calls: 2, priced: 2)])
+		let cases: [(name: String, priced: Int, unpriced: Int, identifiers: [String], mapped: [[String: Any]], captions: [String])] = [
+			("F-PRICING-1", 3, 2, ["acme-route-alias", "codex-auto-review"], [acme], chinese ? ["映射 1", "未计价 2"] : ["1 mapped", "2 unpriced"]),
+			("F-PRICING-3", 7, 3, ["relay-pool-alias", "codex-auto-review", "fixture-mystery-model"], [relayPartial, steady],
+			 chinese ? ["映射 2", "未计价 3"] : ["2 mapped", "3 unpriced"]),
+			("complete", 7, 0, [], [identityGroups("relay-pool-alias", relayGroup), steady], chinese ? ["映射 2"] : ["2 mapped"]),
+		]
+
+		func normalized(_ text: String) -> String {
+			text.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "%" }
+		}
+		let contextLabels = ["Attribution", "Determinable", "Inferred", "Unattributed", "Cost incomplete", "Updated now", "Today"]
+			.map { WidgetCopy.text($0) } + [WidgetCopy.client(.codex)]
+		print("Medium Trust content widths and heights (\(languages[0])): 338×155, 316×133, 306×123")
+		for sample in cases {
+			let legacy = try trustReadabilityFixture(fixture, priced: sample.priced, unpriced: sample.unpriced, available: true, hasProviders: true)
+			let updated = try snapshotEditingReadabilityScope(legacy, client: "codex") { scope in
+				scope["pricing"] = ["available": true, "items": [identityPricingItem(
+					priced: sample.priced, unpriced: sample.unpriced, identifiers: sample.identifiers, mapped: sample.mapped
+				)]]
+			}
+			let legacyModel = try readabilityModel(legacy, kind: .trust, client: .codex)
+			let model = try readabilityModel(updated, kind: .trust, client: .codex)
+			let prefix = chinese ? "定价覆盖" : "Pricing coverage"
+			let percent = try XCTUnwrap(model.trustCoverage(family: .systemMedium)).share.text
+			for size in sizes {
+				let legacyLines = try ocrLines(entry: legacyModel.entry, family: .systemMedium, recognitionLanguages: languages, size: size)
+				let lines = try ocrLines(entry: model.entry, family: .systemMedium, recognitionLanguages: languages, size: size)
+				let before = normalized(legacyLines.joined(separator: " "))
+				let after = normalized(lines.joined(separator: " "))
+				let context = "\(sample.name), \(languages[0]), \(Int(size.width))×\(Int(size.height)): \(lines)"
+				for text in [prefix] + sample.captions + [percent] {
+					XCTAssertTrue(after.contains(normalized(text)), "\(context) missing \(text)")
+				}
+				for text in contextLabels where before.contains(normalized(text)) {
+					XCTAssertTrue(after.contains(normalized(text)), "\(context) lost \(text) from \(legacyLines)")
+				}
+			}
+		}
+	}
+
+	private func identityPricing(
+		priced: Int, unpriced: Int, identifiers: [String] = [], mapped: [[String: Any]] = [], reasons: [String: String] = [:]
+	) throws -> WidgetTrustPricing {
+		let item = identityPricingItem(priced: priced, unpriced: unpriced, identifiers: identifiers, mapped: mapped, reasons: reasons)
+		return WidgetTrustPricing(item: try JSONDecoder().decode(DesktopUsagePricingItemV1.self, from: JSONSerialization.data(withJSONObject: item)))
+	}
+
+	private func identityPricingItem(
+		priced: Int, unpriced: Int, identifiers: [String] = [], mapped: [[String: Any]] = [], reasons: [String: String] = [:]
+	) -> [String: Any] {
+		["period": "today", "priced_events": priced, "unpriced_events": unpriced, "coverage": "0",
+			"unpriced_identifiers": identifiers, "mapped_identifiers": mapped, "unpriced_reasons": reasons]
+	}
+
+	private func identityGroups(_ identifier: String, _ groups: [[String: Any]], rest: Int = 0, reasons: [String] = []) -> [String: Any] {
+		["identifier": identifier, "groups": groups, "unmapped_unpriced_calls": rest, "unmapped_reasons": reasons]
+	}
+
+	private func identityGroup(
+		_ target: String, rule: String? = nil, start: String = "2027-01-02T00:00:00Z",
+		calls: Int, priced: Int, missing: Int = 0, channels: [String] = ["api_key"]
+	) -> [String: Any] {
+		var object: [String: Any] = ["evidence_class": rule == nil ? "response_fact" : "scoped_vendor_identity",
+			"resolved_model": target, "calls": calls, "priced_calls": priced, "rate_missing_calls": missing]
+		if let rule {
+			object["rule_id"] = rule
+			object["effective_from"] = start
+			object["scope"] = ["endpoint": "official", "include_channels": channels]
+		}
+		return object
+	}
 }

@@ -1113,18 +1113,171 @@ struct WidgetTrustPricing: Equatable, Sendable {
 	let pricedEvents: Int64
 	let unpricedEvents: Int64
 	let unpricedIdentifiers: [String]
+	let mappedIdentifiers: [DesktopMappedPricingIdentifierV1]
+	let unpricedReasons: [String: String]
 
 	init(item: DesktopUsagePricingItemV1) {
 		pricedEvents = item.pricedEvents
 		unpricedEvents = item.unpricedEvents
 		unpricedIdentifiers = item.unpricedIdentifiers
+		mappedIdentifiers = (item.mappedIdentifiers ?? []).filter { !$0.groups.isEmpty }.sorted { $0.identifier < $1.identifier }
+		unpricedReasons = item.unpricedReasons ?? [:]
 	}
 
 	var incomplete: Bool { unpricedEvents > 0 }
+
+	private var allUnpricedIdentifiers: Set<String> {
+		Set(unpricedIdentifiers).union(mappedIdentifiers.filter { item in
+			item.unmappedUnpricedCalls > 0 || item.groups.contains { $0.calls > $0.pricedCalls }
+		}.map(\.identifier))
+	}
+
+	func coverageLabel(bundle: Bundle? = nil) -> String {
+		let mappedCount = Int64(Set(mappedIdentifiers.map(\.identifier)).count)
+		guard mappedCount > 0 else { return WidgetCopy.text("Pricing coverage", bundle: bundle) }
+		let unpricedCount = Int64(allUnpricedIdentifiers.count)
+		return unpricedCount == 0
+			? WidgetCopy.format("Pricing coverage · %lld mapped", [mappedCount], bundle: bundle)
+			: WidgetCopy.format("Pricing coverage · %lld mapped · %lld unpriced", [mappedCount, unpricedCount], bundle: bundle)
+	}
+
+	func unpricedLabel(_ identifier: String, bundle: Bundle? = nil) -> String {
+		let name = UnpricedIdentifierName.shown(identifier, notRecorded: WidgetCopy.text("Usage without a model name", bundle: bundle))
+		guard !identifier.isEmpty, !identifier.hasSuffix("/"), let code = unpricedReasons[identifier] else { return name }
+		return name + " · " + WidgetCopy.text(DesktopPricingReason(code: code).shortKey, bundle: bundle)
+	}
+
+	func basis(rows: Int, bundle: Bundle? = nil) -> WidgetPricingBasis {
+		let mappedNames = Set(mappedIdentifiers.map(\.identifier))
+		let unmapped = Set(unpricedIdentifiers).subtracting(mappedNames).sorted()
+		var groups = mappedIdentifiers.map { mappingLines($0, bundle: bundle) }
+		if let first = unmapped.first {
+			let text = unpricedLabel(first, bundle: bundle)
+			groups.append([WidgetPricingBasisLine(id: .unpriced(first), identifier: first, text: text, full: text,
+				continuation: false, explainsUnpriced: true)])
+		}
+
+		let note = incomplete ? WidgetCopy.text("Cost remains visibly incomplete", bundle: bundle) : nil
+		let room = rows - (note == nil ? 0 : 1)
+		let total = groups.reduce(0) { $0 + $1.count }
+		// Further unmapped identifiers always need the summary line. Otherwise,
+		// reserve its space only if the visible groups would exceed the budget.
+		let budget = unmapped.count <= 1 && total <= room ? room : room - 1
+		var lines: [WidgetPricingBasisLine] = []
+		for group in groups {
+			if lines.count + group.count <= budget {
+				lines.append(contentsOf: group)
+				continue
+			}
+			if lines.isEmpty, budget > 0 {
+				// A first group too big for the budget keeps its head and, if
+				// there is room, the explanation for the remaining calls.
+				let rest = budget >= 2 ? group.filter { $0.id.isRemainder } : []
+				lines.append(contentsOf: group.filter { !$0.id.isRemainder }.prefix(budget - rest.count))
+				lines.append(contentsOf: rest)
+			}
+			break
+		}
+
+		let shown = Set(lines.map(\.id))
+		let hiddenMappings = groups.joined().filter { $0.id.isMapping && !shown.contains($0.id) }.count
+		let explained = Set(lines.filter(\.explainsUnpriced).map(\.identifier))
+		let hiddenUnpriced = allUnpricedIdentifiers.subtracting(explained).count
+		let more = [
+			hiddenMappings > 0 ? WidgetCopy.format(hiddenMappings == 1 ? "%lld more mapping" : "%lld more mappings",
+				[Int64(hiddenMappings)], bundle: bundle) : nil,
+			hiddenUnpriced > 0 ? WidgetCopy.format(hiddenMappings == 0 ? "Other %lld unpriced identifiers" : "%lld more unpriced",
+				[Int64(hiddenUnpriced)], bundle: bundle) : nil,
+		].compactMap { $0 }
+		let dated = mappedIdentifiers.contains { $0.groups.contains { !$0.isResponseFact } }
+		let title = mappedIdentifiers.isEmpty ? "Unpriced identifiers" : dated ? "Pricing basis · dated mappings" : "Pricing basis"
+		let separator = WidgetCopy.text(DesktopPricingMappingScopeV1.channelSeparator, bundle: bundle) == "、" ? "、" : " · "
+		return WidgetPricingBasis(title: WidgetCopy.text(title, bundle: bundle), incomplete: incomplete,
+			lines: lines, more: more.isEmpty ? nil : more.joined(separator: separator), note: note)
+	}
+
+	private func mappingLines(_ item: DesktopMappedPricingIdentifierV1, bundle: Bundle?) -> [WidgetPricingBasisLine] {
+		var result = DesktopPricingMappingV1.ordered(item.groups).enumerated().map { index, group in
+			let id: WidgetPricingBasisLine.Key = group.ruleID.map { .interval(item.identifier, $0) }
+				?? .response(item.identifier, group.resolvedModel)
+			let scope = group.isResponseFact ? WidgetCopy.text("response record", bundle: bundle)
+				: group.scope?.label(localized: { WidgetCopy.text($0, bundle: bundle) })
+			let arrow = "→ " + group.resolvedModel
+			let suffix = [scope, mappingCount(group, bundle: bundle)].compactMap { $0 }.joined(separator: " · ")
+			let continuationText = arrow + " · " + suffix
+			let full = item.identifier + " " + continuationText
+			return WidgetPricingBasisLine(id: id, identifier: item.identifier, text: index == 0 ? full : continuationText,
+				full: full, continuation: index > 0, explainsUnpriced: group.calls > group.pricedCalls)
+		}
+		if item.unmappedUnpricedCalls > 0 {
+			let reason = DesktopPricingReason.ordered(item.unmappedReasons).first ?? .component
+			let count = callCount(item.unmappedUnpricedCalls, bundle: bundle)
+			let text = WidgetCopy.format("Other %@", [count], bundle: bundle) + " · " + WidgetCopy.text(reason.shortKey, bundle: bundle)
+			let full = WidgetCopy.format("%@, %@", [item.identifier, text], bundle: bundle)
+			result.append(WidgetPricingBasisLine(id: .remainder(item.identifier), identifier: item.identifier, text: text, full: full,
+				continuation: true, explainsUnpriced: true))
+		}
+		return result
+	}
+
+	private func mappingCount(_ group: DesktopPricingMappingV1, bundle: Bundle?) -> String {
+		let count = callCount(group.calls, bundle: bundle)
+		if group.pricedCalls == group.calls { return count }
+		if group.rateMissingCalls == group.calls {
+			return WidgetCopy.format("%@ confirmed, target has no price", [count], bundle: bundle)
+		}
+		let missing = [(group.rateMissingCalls, "%lld without a target price"), (group.otherUnpricedCalls, "%lld missing other prices")]
+			.compactMap { number, key in number > 0 ? WidgetCopy.format(key, [number], bundle: bundle) : nil }
+		return ([count] + missing).joined(separator: WidgetCopy.text(", ", bundle: bundle))
+	}
+
+	private func callCount(_ count: Int64, bundle: Bundle?) -> String {
+		WidgetCopy.format(count == 1 ? "%lld call" : "%lld calls", [count], bundle: bundle)
+	}
+}
+
+struct WidgetPricingBasis: Equatable {
+	let title: String
+	let incomplete: Bool
+	let lines: [WidgetPricingBasisLine]
+	let more: String?
+	let note: String?
+}
+
+struct WidgetPricingBasisLine: Equatable, Identifiable {
+	enum Key: Hashable {
+		case interval(String, String)
+		case response(String, String)
+		case remainder(String)
+		case unpriced(String)
+
+		var isMapping: Bool {
+			switch self {
+			case .interval, .response: true
+			case .remainder, .unpriced: false
+			}
+		}
+
+		var isRemainder: Bool {
+			if case .remainder = self { return true }
+			return false
+		}
+	}
+
+	let id: Key
+	let identifier: String
+	let text: String
+	let full: String
+	let continuation: Bool
+	let explainsUnpriced: Bool
 }
 
 struct WidgetTrustCoverage {
 	let pricing: WidgetTrustPricing?
+
+	func label(bundle: Bundle? = nil) -> String {
+		pricing?.coverageLabel(bundle: bundle) ?? WidgetCopy.text("Pricing coverage", bundle: bundle)
+	}
 
 	var share: WidgetShare {
 		guard let pricing, pricing.pricedEvents > 0 || pricing.unpricedEvents > 0 else {

@@ -169,14 +169,32 @@ type identityReportFold struct {
 }
 
 func (f *identityReportFold) add(p InvocationPricing) {
-	key := reportModelKey{p.Client, p.ObservedModel}
-	complete := p.APIEquivalent.Status == pricingComplete
+	f.addProjection(reportModelKey{p.Client, p.ObservedModel}, mappedInvocation(p), p.Legacy.Unpriced, p.Reasons)
+}
+
+// mappedInvocation retains only the group and count data needed to aggregate
+// an invocation. The projected event cache needs neither its route nor sources.
+func mappedInvocation(p InvocationPricing) *MappedModel {
 	m := p.ModelResolution
-	mapped := m != nil && (m.State == resolutionConfirmedAlias || m.State == resolutionResponseFact)
-	if mapped {
-		f.addMapping(key, m, complete)
+	if m == nil || (m.State != resolutionConfirmedAlias && m.State != resolutionResponseFact) {
+		return nil
 	}
-	if len(p.Legacy.Unpriced) == 0 {
+	group := &MappedModel{Client: p.Client, Model: p.ObservedModel, EvidenceClass: m.EvidenceClass, ResolvedModel: m.ResolvedModel,
+		RuleID: identityOptionalText(m.RuleID), EffectiveFrom: identityOptionalText(m.EffectiveFrom),
+		EffectiveUntil: identityOptionalText(m.EffectiveUntil), Scope: m.Scope, Calls: 1}
+	if p.APIEquivalent.Status == pricingComplete {
+		group.PricedCalls = 1
+	} else if m.RateMissing {
+		group.RateMissingCalls = 1
+	}
+	return group
+}
+
+func (f *identityReportFold) addProjection(key reportModelKey, mapping *MappedModel, components, reasons []string) {
+	if mapping != nil {
+		f.addMapping(key, *mapping)
+	}
+	if len(components) == 0 {
 		return
 	}
 	if f.unpriced == nil {
@@ -186,15 +204,15 @@ func (f *identityReportFold) add(p InvocationPricing) {
 	if !exists {
 		row = StatsUnpricedModel{Client: key.client, Model: key.model, UnmappedReasons: []string{}}
 	}
-	for _, reason := range p.Legacy.Unpriced {
-		if !slices.Contains(row.Components, reason) {
-			row.Components = append(row.Components, reason)
+	for _, component := range components {
+		if !slices.Contains(row.Components, component) {
+			row.Components = append(row.Components, component)
 		}
 	}
-	if !mapped {
+	if mapping == nil {
 		row.UnmappedUnpricedCalls++
 		if key.model != "" {
-			for _, reason := range p.Reasons {
+			for _, reason := range reasons {
 				if !slices.Contains(row.UnmappedReasons, reason) {
 					row.UnmappedReasons = append(row.UnmappedReasons, reason)
 				}
@@ -204,27 +222,22 @@ func (f *identityReportFold) add(p InvocationPricing) {
 	f.unpriced[key] = row
 }
 
-func (f *identityReportFold) addMapping(model reportModelKey, m *ModelResolution, complete bool) {
+func (f *identityReportFold) addMapping(model reportModelKey, mapping MappedModel) {
 	if f.groups == nil {
 		f.groups = make(map[mappingGroupKey]MappedModel)
 	}
-	key := mappingGroupKey{reportModelKey: model, ruleID: m.RuleID}
-	if m.State == resolutionResponseFact {
-		key.responseModel = m.ResolvedModel
+	key := mappingGroupKey{reportModelKey: model}
+	if mapping.RuleID != nil {
+		key.ruleID = *mapping.RuleID
+	} else {
+		key.responseModel = mapping.ResolvedModel
 	}
-	group, exists := f.groups[key]
-	if !exists {
-		group = MappedModel{Client: model.client, Model: model.model, EvidenceClass: m.EvidenceClass, ResolvedModel: m.ResolvedModel,
-			RuleID: identityOptionalText(m.RuleID), EffectiveFrom: identityOptionalText(m.EffectiveFrom),
-			EffectiveUntil: identityOptionalText(m.EffectiveUntil), Scope: m.Scope}
+	if existing, found := f.groups[key]; found {
+		mapping.Calls += existing.Calls
+		mapping.PricedCalls += existing.PricedCalls
+		mapping.RateMissingCalls += existing.RateMissingCalls
 	}
-	group.Calls++
-	if complete {
-		group.PricedCalls++
-	} else if m.RateMissing {
-		group.RateMissingCalls++
-	}
-	f.groups[key] = group
+	f.groups[key] = mapping
 }
 
 func (f *identityReportFold) result() ([]MappedModel, []StatsUnpricedModel) {

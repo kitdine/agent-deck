@@ -1443,21 +1443,24 @@
                   "priced_events": 1,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 },
                 {
                   "period": "7d",
                   "priced_events": 2,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 },
                 {
                   "period": "30d",
                   "priced_events": 2,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 }
               ]
             },
@@ -3466,21 +3469,24 @@
                   "priced_events": 1,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 },
                 {
                   "period": "7d",
                   "priced_events": 1,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 },
                 {
                   "period": "30d",
                   "priced_events": 1,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 }
               ]
             },
@@ -5442,21 +5448,24 @@
                   "priced_events": 0,
                   "unpriced_events": 0,
                   "coverage": "0.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 },
                 {
                   "period": "7d",
                   "priced_events": 1,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 },
                 {
                   "period": "30d",
                   "priced_events": 1,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 }
               ]
             },
