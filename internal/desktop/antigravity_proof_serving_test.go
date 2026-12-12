@@ -16,8 +16,6 @@ import (
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
 	"golang.org/x/sys/unix"
-	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // Start with scanned facts, then restore the pre-proof table shapes in the
@@ -119,20 +117,36 @@ func TestAntigravityProofServingRetainsFullPublication(t *testing.T) {
 	}
 }
 
-// Limit only the fixture's pooled read-only connection. The session list
-// selects twelve columns, while the independent coverage query needs five.
-func limitSessionProjection(t *testing.T, index *store.Store, columns int) int {
+// Hide one required list column on the fixture's pooled read-only connection.
+// The main index, its generation and the coverage tables stay intact.
+func withSessionProjectionFailure(t *testing.T, ctx context.Context, root string, publish func()) {
 	t.Helper()
-	conn, err := index.DB.Conn(t.Context())
+	index, err := store.OpenSessionsReadOnly(ctx, root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	previous, err := sqlite.Limit(conn, sqlite3.SQLITE_LIMIT_COLUMN, columns)
-	if err != nil {
+	defer index.Close()
+	if _, err := index.DB.ExecContext(ctx, `CREATE TEMP TABLE session_metadata AS SELECT * FROM main.session_metadata`); err != nil {
 		t.Fatal(err)
 	}
-	return previous
+	defer func() {
+		if _, err := index.DB.ExecContext(ctx, `DROP TABLE temp.session_metadata`); err != nil {
+			t.Fatal(err)
+		}
+		if rows, err := session.List(ctx, index.DB); err != nil || len(rows) != 1 {
+			t.Fatalf("session query did not recover: count=%d, %v", len(rows), err)
+		}
+	}()
+	if _, err := index.DB.ExecContext(ctx, `ALTER TABLE temp.session_metadata DROP COLUMN last_at`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.List(ctx, index.DB); err == nil || !strings.Contains(err.Error(), "no such column: m.last_at") {
+		t.Fatalf("session query failure not exercised: %v", err)
+	}
+	if _, err := index.ReadSourceCoverage(ctx); err != nil {
+		t.Fatalf("coverage should remain readable: %v", err)
+	}
+	publish()
 }
 
 func TestAntigravityProofServingSessionProjectionFailure(t *testing.T) {
@@ -159,23 +173,11 @@ func TestAntigravityProofServingSessionProjectionFailure(t *testing.T) {
 				full = current
 			}
 
-			index, err := store.OpenSessionsReadOnly(ctx, s.StateRoot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer index.Close()
 			later := s.now().Add(time.Minute)
 			s.Now = func() time.Time { return later }
 			var partial ServingSnapshot
-			func() {
-				previous := limitSessionProjection(t, index, 11)
-				defer limitSessionProjection(t, index, previous)
-				if _, err := session.List(ctx, index.DB); err == nil || !strings.Contains(err.Error(), "too many columns") {
-					t.Fatalf("session query failure not exercised: %v", err)
-				}
-				if _, err := index.ReadSourceCoverage(ctx); err != nil {
-					t.Fatalf("coverage should remain readable: %v", err)
-				}
+			withSessionProjectionFailure(t, ctx, s.StateRoot, func() {
+				var err error
 				partial, err = s.PublishServingSnapshot(ctx, req, false)
 				if err != nil || partial.Header.SessionPrepared || partial.Payload.Data.Sessions.Available ||
 					!partial.Payload.Partial || !slices.Contains(partial.Payload.Warnings, "sessions_unavailable") ||
@@ -194,7 +196,7 @@ func TestAntigravityProofServingSessionProjectionFailure(t *testing.T) {
 				} else if err != nil || got.Header != partial.Header {
 					t.Fatalf("unexpected change to partial publication for %s: %+v, %v", prior, got.Header, err)
 				}
-			}()
+			})
 			retry, err := s.PublishServingSnapshot(ctx, req, false)
 			if err != nil || !retry.Header.SessionPrepared || !retry.Payload.Data.Sessions.Available ||
 				retry.Header.Generation.CoreSchema != 41 || retry.Header.Freshness != "current" ||
@@ -227,16 +229,7 @@ func TestAntigravityProofServingUncertainPredecessor(t *testing.T) {
 			later := s.now().Add(time.Minute)
 			s.Now = func() time.Time { return later }
 			var partial ServingSnapshot
-			func() {
-				if !tc.todayOnly {
-					index, err := store.OpenSessionsReadOnly(ctx, s.StateRoot)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer index.Close()
-					previous := limitSessionProjection(t, index, 11)
-					defer limitSessionProjection(t, index, previous)
-				}
+			publish := func() {
 				// Measure the identical preparation without persistence. The next
 				// clock read checks the cached day between its two identity reads.
 				probe := s
@@ -275,7 +268,12 @@ func TestAntigravityProofServingUncertainPredecessor(t *testing.T) {
 					!slices.Contains(partial.Payload.Warnings, "sessions_unavailable") {
 					t.Fatalf("expected the real partial 41: %+v, %v", partial.Header, err)
 				}
-			}()
+			}
+			if tc.todayOnly {
+				publish()
+			} else {
+				withSessionProjectionFailure(t, ctx, s.StateRoot, publish)
+			}
 
 			want := full.Header
 			want.Freshness = "stale"
