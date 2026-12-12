@@ -1875,6 +1875,18 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 			if _, err = tx.ExecContext(ctx, "DELETE FROM usage_run_sources WHERE path=?", path); err != nil {
 				return err
 			}
+			// Native responses survive the reset for reconciliation. Even an
+			// unchanged key and offset no longer prove the run that wrote it.
+			if client == "codex" {
+				if _, err = tx.ExecContext(ctx, `DELETE FROM usage_run_bindings WHERE event_key IN
+					(SELECT event_key FROM usage_events WHERE source_path=? AND event_key GLOB 'codex:response:*')`, path); err != nil {
+					return err
+				}
+				if _, err = tx.ExecContext(ctx, `UPDATE usage_events SET run_id=NULL
+					WHERE source_path=? AND event_key GLOB 'codex:response:*' AND run_id IS NOT NULL`, path); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	if err = publishRequestFacts(ctx, tx, path, p.facts, r); err != nil {
