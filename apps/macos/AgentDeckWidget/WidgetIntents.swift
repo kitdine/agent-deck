@@ -52,7 +52,19 @@ struct ClientWidgetIntent: WidgetConfigurationIntent {
 	}
 }
 
+struct ClientComparisonWidgetIntent: WidgetConfigurationIntent {
+	static let title: LocalizedStringResource = "Client comparison"
+	static let description = IntentDescription("Compare usage across Codex, Claude, and Antigravity.")
+
+	@Parameter(title: "Period", default: .today) var period: WidgetPeriod
+
+	init() {
+		period = .today
+	}
+}
+
 enum QuotaWidgetClient: String, AppEnum, CaseIterable, Codable, Sendable {
+	case none
 	case codex
 	case claude
 	case antigravity
@@ -62,6 +74,7 @@ enum QuotaWidgetClient: String, AppEnum, CaseIterable, Codable, Sendable {
 	// Keep that slot distinct from a missing parameter on an older install.
 	init?(rawValue: String) {
 		self = switch rawValue {
+		case "none": .none
 		case "codex": .codex
 		case "claude": .claude
 		case "antigravity": .antigravity
@@ -97,22 +110,25 @@ enum QuotaWidgetSecondaryClient: String, AppEnum, CaseIterable, Codable, Sendabl
 		}
 	}
 
-	static let allCases: [Self] = [.none, .codex, .claude, .antigravity]
-	static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Second client (Large)")
+	static let allCases: [Self] = [.codex, .claude, .antigravity]
+	static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Second client")
 	static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
-		.none: "None",
 		.codex: "Codex",
 		.claude: "Claude",
 		.antigravity: "Antigravity",
 	]
+
+	var widgetClient: WidgetClient? { WidgetClient(rawValue: rawValue) }
 }
 
 struct QuotaWidgetIntent: WidgetConfigurationIntent {
 	static let title: LocalizedStringResource = "AgentDeck quota"
 	static let description = IntentDescription("Choose the clients shown by this widget.")
 
-	@Parameter(title: "Client", default: .codex) var client: QuotaWidgetClient?
-	@Parameter(title: "Second client (Large)", default: .claude) var secondClient: QuotaWidgetSecondaryClient?
+	@Parameter(title: "Client", default: .codex, supportedValues: [.codex, .claude, .antigravity])
+	var client: QuotaWidgetClient?
+	@Parameter(title: "Second client", default: .claude, supportedValues: [.codex, .claude, .antigravity])
+	var secondClient: QuotaWidgetSecondaryClient?
 
 	init() {
 		client = .codex

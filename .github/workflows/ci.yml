@@ -148,7 +148,30 @@ jobs:
           set -o pipefail
           export GOCACHE="$(go env GOCACHE)"
           packages=$(go list -mod=vendor ./... | python3 scripts/ci/go_race_packages.py "$SHARD")
-          make test-race GO_RACE_PACKAGES="$packages"
+          test -n "$packages"
+          usage_package=github.com/kitdine/agent-deck/internal/usage
+          other_packages=()
+          run_usage=false
+          for package in $packages; do
+            if [[ "$package" == "$usage_package" ]]; then
+              run_usage=true
+            else
+              other_packages+=("$package")
+            fi
+          done
+          status=0
+          if ((${#other_packages[@]})); then
+            make test-race GO_RACE_PACKAGES="${other_packages[*]}" || status=$?
+          fi
+          # PR #134 twice exhausted 30m while still advancing through usage
+          # tests. Reserve extra time for that package without raising the
+          # timeout Go applies to every package in a single invocation.
+          if [[ "$run_usage" == true ]]; then
+            make test-race GO_RACE_PACKAGES="$usage_package" GO_RACE_TIMEOUT=45m || status=$?
+          fi
+          if ((status)); then
+            exit "$status"
+          fi
           printf 'shard_%s=success\n' "$SHARD" >> "$GITHUB_OUTPUT"
 
   verify:

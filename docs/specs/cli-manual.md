@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-07-16
-updated: 2026-12-08
+updated: 2026-12-11
 ---
 
 # AgentDeck CLI 目标命令手册
@@ -522,12 +522,12 @@ Detail，并立即把高度归还给列表；
 | `usage summary [daily\|weekly\|monthly]` | 默认扫描后汇总全部历史，或按本机时区快捷查看今天、本周（周一开始）、本月 | 可选周期位置参数、`--no-scan` | 否；`--no-scan` 直接使用已存聚合 | `agentdeck usage summary weekly --no-scan` |
 | `usage stats` | 默认扫描后输出 KPI、趋势、封顶模型列表、cache hit、client/provider 占比、均值、峰值、计价覆盖和 activity，并在非交互 text 中加入 Work Kind、Workflow、Tooling；`--interactive` 显式打开不含 work signals 的只读 TTY viewer；`--activity` 的 `MODEL ACTIVITY` range 在 text 中使用本机时区并在值后标出 | `--period`、`--from/--to`、`--group-by`、`--metric`、`--client`、`--model`、`--provider`、`--activity`、`--no-scan`、`--top`、`--interactive` | 默认 `7d/auto/tokens`；日期必须成对；`--provider` 接受精确 runtime provider 名称且不做枚举校验；`--activity` 必须与 `--model` 同用；`--no-scan` 直接使用已存聚合；`--top` 必须为非负整数，不传使用各区块默认封顶，`0` 还原未封顶完整文本列表，正整数 N 统一覆盖该次输出的封顶值；`--interactive` 仅允许 text、TTY stdin/stdout、非 dumb TERM 且至少 48x10 | `agentdeck usage stats --provider official --no-scan` |
 | `usage signals` | 默认同步扫描后读取持久化 Work Signals 派生，按同一 scope 展示 Activity、Workflow、Tooling；扫描失败时返回上次已提交数据并标记 `partial: true` / `scan_incomplete` | 复用 `--period`、`--client`、`--format`、`--no-color`；新增可重复 `--kind`，以及 `--sub`、`--activity`；没有 `--top` 或 `--no-scan` | 每次报告前都尝试扫描，没有 stored-only 模式；`--kind` 选择模块；`--activity` 接受 category 或 subcategory、隐含 `--sub`、让三组模块使用同一批 turns，并在过滤 scope 内重算 share 而不改变绝对 cost/event | `agentdeck usage signals --period 7d --client codex --kind activity --sub` |
-| `usage sessions` | 按 session 分列展示各类 token、成本和计价状态；使用共享响应式列原语，窄终端将次要 token 放到 continuation 行；`FIRST`/`LAST` 在 text 中使用本机时区并在列名标出 | 无 | 无 | `agentdeck usage sessions` |
+| `usage sessions` | 展示各会话的自身 token、成本和计价状态。Codex 文本按已验证的树展示分项，JSON 保留平面会话行；窄终端将次要 token 放到续行，`FIRST`/`LAST` 使用列名标出的本机时区 | 无 | 无 | `agentdeck usage sessions` |
 | `usage diagnose` | 展示 source、event、session、run、价格覆盖和 attribution 诊断 | 无 | 无 | `agentdeck usage diagnose` |
 | `usage rebuild` | 逐 source 原子重建 usage metadata；缺失源保留已入库用量，失败源保留旧数据并返回 partial warning，缺失源的归位留给下一次扫描 | 无 | 无 | `agentdeck usage rebuild` |
 
 `usage stats|signals --client` 接受 `codex`、`claude`、`antigravity`。Antigravity
-只读物理 home 下 `.gemini/antigravity-cli`（CLI）、`.gemini/antigravity`（App 2.0）、
+读取物理 home 下 `.gemini/antigravity-cli`（CLI）、`.gemini/antigravity`（App 2.0）、
 `.gemini/antigravity-ide`（IDE）三个原生根，逐级拒绝链接、越界、错误类型以及由
 `GEMINI_HOME`、`ANTIGRAVITY_*`、`AGY_*` 改道的根。每个根以只读快照显式列读取
 `conversation_summaries.db`，主库与现存 `-wal`/`-shm` 同样准入，不创建侧车也不
@@ -535,8 +535,10 @@ checkpoint，活跃库缺可信侧车时记为暂不可读。调用来自
 `<app-data-dir>/brain/<id>/.system_generated/logs/transcript.jsonl`，主日志不可用且
 形状可识别时使用同目录 `transcript_full.jsonl`，也可从它恢复主日志的破损行。
 实际提供恢复记录的备用日志参与用量和会话游标，仅修改该备用日志也会触发两端重读。
-独立 Gemini CLI 的顶层设置与凭据、
-T3 ACP 根都不是来源。
+物理 home 下 `.t3/userdata/providers/antigravity/<实例目录>/antigravity-acp` 的
+T3 ACP 根内白名单文件（`conversation_summaries.db` 及侧车、两种获准日志和补全所需
+会话库）同样是来源（不读 `T3CODE_HOME` 改道位置，不将实例目录名写入派生记录或输出）；
+白名单外的内容与独立 Gemini CLI 的顶层设置与凭据仍不是来源。
 
 2026 年 11 月中旬之前的客户端写 `PLANNER_RESPONSE` 时不带模型名，更早的连 Token 数也
 不带。客户端在 `<app-data-dir>/conversations/<id>.db` 的 `gen_metadata` 表里为每次响应
@@ -583,6 +585,18 @@ T3 ACP 根都不是来源。
 Provider 选择不是历史证据。ChatGPT 订阅政策只用于 Codex 调用，无可信费率的模型保留
 用量并列入 `unpriced_models`。
 
+#### Codex 响应归属
+
+扫描根据 rollout 的首条有效 `session_meta` 确定执行线程，优先用 `payload.id`，
+旧记录缺少该字段时用 `payload.session_id`。fork 中可验证的本地请求各计一次，
+继承段从归属前排除。逐个响应优先用可验证的 `token_usage_record`，只有旧
+`token_count` 时沿用可验证的累计差分或单次用量。已配对的双写和压缩记录只入账一次。
+
+只有发起方有证据的 Guardian 响应计入该子树的 `GUARDIAN` 和全局用量。补齐同一响应、
+发起线程和发起轮次的关联证据后，账本按发起线程键保留一笔，把小计归到实际执行的
+子会话。仅归位时请求数和 token 不变，新增计价依据可改变这笔请求的已知金额和覆盖状态。
+查看全局总用量时使用 `usage summary`，其中也计入已测的 Guardian 开销。
+
 #### 用量成本
 
 `usage summary`、`usage stats`、`usage sessions` 和 `session show --tokens`
@@ -607,6 +621,12 @@ JSON 的 `pricing.cost` 以十进制字符串返回金额，`status` 为 `comple
 | `unsupported_usage` | 看似 usage 记录但缺少必要 ID、model、session 或 token 字段 |
 | `malformed` | 无法解析的完整 JSON 行 |
 | `source_resets` | 截断或内容替换引发的源重扫次数。同内容压缩、解压以及内容未变化的显式 rebuild 不计入 |
+| `replaced` | 本次改动过的已存在 event 数（即 `updated` 计入的那些），加上因内容重置、解析器版本变化或强制重建而从头重读的、已有检查点的 Codex 与 Claude 来源数；Antigravity 来源只经被更新的 event 计入 |
+| `unsupported` | 不是各分类的总和。Codex 与 Claude 的记录只在 `unsupported_usage` 增加时同步加一，两者对这两个客户端相等；`ignored_non_usage` 和 `malformed` 的记录不计入。Antigravity 每遇到一条缺少有效 `created_at` 或 `step_index` 的 `PLANNER_RESPONSE` 加一，这条记录被跳过、不计为调用；Antigravity 的记录不计入 `unsupported_usage` 和 `ignored_non_usage` |
+| `removed` | 恒为 0。来源消失时已入库的 usage 保留；离开会话索引的会话由会话扫描自己的 `removed` 计数 |
+| `native_conflicts` | 仅在非零时出现，统计无法调和的 Antigravity 步骤证据：选中日志与已准入的跨根副本对某一步的时间、模型或 Token 不一致，副本与补全所用的 generation 记录不一致，或选中日志超过 256 MiB 证据上限而无法核对副本时，每个来源计 1；某一步的时间、模型、Token 或计价选择器与同一键下已入库的调用不同时，每步计 1。先入库的调用保持原值，后到的步骤连同其工具调用和 work signal 被拒；不冲突的步骤照常发布。有冲突的来源不写 usage 检查点和覆盖，作为不可读的 `transcript` 来源以 `source_unreadable` 报告，每次扫描从头重读，`watch` 下一轮照常重试；`usage rebuild` 把它记为 `usage_source_rebuild_failed`，不计入它的任何计数 |
+
+`replaced`、`unsupported`、`removed`、`native_conflicts` 四项只出现在 JSON 里，text 输出不显示它们；text 输出只显示表中其余各项。
 
 #### Usage Hook 生命周期
 
@@ -674,6 +694,10 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
   share 和 peak 只在范围内每个 event 都完整计价且 spend-eligible 时提供；已完整
   计价但不可归属的 event 仍保留 catalog 覆盖，却不能让 provider real-spend 数字
   看起来完整。
+- `usage stats` 的 `totals.sessions` 和各分组的 `sessions` 按窗口和筛选后的执行事件
+  所触达的已证根去重。区间里只有子会话发生调用时也计其根。每会话 token、完整成本与
+  已知成本平均值均使用对应根数。Guardian 独立小计计入用量和金额，发起会话的存储锚点
+  不增加根数。缓存排行仍展示逐执行会话的自身用量。
 - `usage sessions` 将 input、cached input、output、cache read、cache creation、5m
   write 和 1h write token 分成独立列。无法形成完整成本时，已知小计显示为
   `(partial)`，status 列列出 warning 和 unpriced component。
@@ -983,6 +1007,41 @@ selected activity 只展开 safe metadata，selected invocation 展开全部 tok
 named pagination、warnings 和 partial state。后续 desktop wire contract 仍必须负责
 一个 coherent snapshot、wire version 和 Go-owned redaction，而不是解析 CLI text。
 
+### Codex 会话树
+
+浏览器从折叠的根开始。Right 展开一层，Left 收起分支或返回直接父行。打开详情后按
+Esc 回到原选中行和展开状态。普通 fork 是新根。已连的 Spawn、Guardian、Review 随
+所在根的有效分类进入 Work、Auxiliary 或 All，节点自身的分类仍可查看。
+
+拿到会话 ID 后，可以直接查看该节点的请求与树用量，子会话也适用。
+
+```bash
+agentdeck --format json session show "$SESSION_ID" --client codex --tokens --page 1 --limit 20
+agentdeck --format json usage sessions
+```
+
+`session show --tokens` 与查看器的 Tokens 页依次呈现 `SELF`、`DESCENDANTS`、
+适用的 `GUARDIAN`、`TOTAL`。后代项汇总已连后代的自身执行，Guardian 项汇总子树内
+执行者待证的已入账 Guardian 响应。总计合计这三个分项。逐笔调用、分页和额度估值
+都按所选节点的自身执行计算。
+
+JSON 中树位于 `data.session_tree` 或 `usage sessions` 的 Codex 会话行
+`data[].session_tree`。按 `parent_session_id`、`root_session_id` 和 `role` 读取关系，
+按 `coverage` 和 `warnings` 判断完整性。用量块 `self`、`descendants`、`guardian`、
+`total` 提供各自的实测 token 和计价。无 Guardian 小计或缺口时可省略 `guardian`，
+仅有缺口时为 `null`。已知小计可在部分覆盖时保留，未知用量块用 `null`，已证为空用零。
+`usage sessions` 的平面顺序和行内自身字段沿用，非 Codex 行省略树对象。
+
+父关系缺失或冲突时，读数可以带 `session_tree_unresolved` 和 `root_session_id: null`。
+节点仍可按 ID 查看，`usage sessions` 文本把这些行列在 `UNLINKED SESSIONS` 中。
+旧索引缺角色证据时显示 `session_tree_reindex_required`，可用 `agentdeck session scan`
+补全可读来源。同键用量冲突会报告 `session_tree_response_conflict`，分页只数可计量调用，
+空页或空数组仍可带命令级 `partial` 与 `warnings`。
+
+新旧版本可打开同一库。旧版本按旧归属读取，可能把 Guardian 金额显示在发起会话自身。
+切回新版后，`agentdeck session scan` 和 `agentdeck usage scan` 会重读需要更新且可读的
+来源，以当前归属替换旧投影。暂不可读的来源保留已提交结果和覆盖提示。
+
 ### 会话分类与范围
 
 会话分为 `work`、`auxiliary`、`unknown`，用于把后台维护会话从工作视图中隔离；所有用量、
@@ -1042,9 +1101,14 @@ reason_code，claude-mem 另有 last_run_at，Codex 另有 receiver 与 backgrou
 有窗口时，无法解析最后活动时间的会话不入选。已入选的会话若起止时间不可读或结束早于开始，仍计入会话数，时长记为缺失，不计入平均值或中位数。
 无时间窗口的汇总、单会话详情和 `SESSION SPAN` 使用完整跨度。
 
-JSON 不指定范围时保留原有 data 形状。新增顶层 `session_selection`（requested_scope、effective_scope、
-source_default、availability、unknown_count、read_vector、publication_id），数组元素可加 `origin`，
-搜索分页另有 `selected_session_count`，与匹配文档数分开。`usage stats` 文本在范围行中分别标注
+不指定分页参数的 JSON 保留完整数据数组。显式分页时，列表的
+`data.pagination.sessions.total` 数匹配会话行，搜索的 `data.pagination.search.total`
+数匹配文档，两者都保留入选的子会话或其文档。`shown` 为当前页条数，`has_more` 为
+true 时提供 `next_page`。顶层 `session_selection` 提供 `requested_scope`、`effective_scope`、
+`source_default`、`availability`、`unknown_count`、`read_vector` 和 `publication_id`。
+`unknown_count` 在分页前数自身分类为 `unknown` 的入选节点，搜索的
+`session_selection.selected_session_count` 数命中文档所属的唯一节点。数组元素的 `origin`
+继续提供节点自身的分类。`usage stats` 文本在范围行中分别标注
 分析块的 `Scope:` 与消耗块的 `Usage scope: all`，并说明 `All usage and costs remain unchanged.`。会话、分类与范围命令不隐式扫描；`usage stats` 与
 `usage signals` 保持原扫描行为，范围参数不增加扫描。
 
@@ -1062,9 +1126,20 @@ source_default、availability、unknown_count、read_vector、publication_id）�
 返回显式范围的视图，`--client all|codex|claude|antigravity` 默认 all，`--period today|7d|30d` 默认 today。
 `--batch` 返回受支持 client/period 组合（4 × 3 共 12 项同代视图）的整批视图，不能与显式 `--client` 或 `--period` 同用。
 `--generation-id` 限定已提交代次，`--as-of` 接受 RFC 3339 时间，`--recent-limit` 为 1–20。
+
+```bash
+agentdeck --format json desktop session-scope --scope work --client codex --period today --recent-limit 5
+```
+
+`counts.sessions` 数有入选节点的已验证根。仅有后代在所选日期活动也会计入其根。
+每个根用自己的项目归组，可见组的 `sessions` 加 `projects_more.sessions` 等于根总数。
+`recent[]` 按根自身的 `last_at` 倒序返回根及其元数据，`--recent-limit` 只截断最近列表。
+`origin_coverage.unknown_count` 数根集内分类未知的根。
+
 宿主优先复用 bootstrap 携带的批次，
-必要时才调用批量回退；Widget 只读取 App Group 快照。缺少 `session_scope_summary` 时只将
-Widget 的会话行标为不可用，不把未知数显示为 0，也不影响全量费用显示。
+必要时才调用批量回退。Widget 从同代 App Group 的 `session_scope_summary` 读取根数。
+Work 和 All 在覆盖完整时传递可用未知根数，其余编码为显式 `null`；Auxiliary 的已接受条目
+为零未知根。缺少此摘要时会话行显示不可用，费用行继续读取全量用量摘要。
 
 可移植备份只保留默认范围与用户覆盖（`codex`、`claude`、`antigravity` 三端），不含自动分类、适配器运行摘要、回执或本机数据根；
 恢复后覆盖为 unmatched，待当前来源身份精确重新绑定后才生效。`session purge-index`
@@ -1401,8 +1476,8 @@ provider 切换和配额/提醒设置。
   到期判断；⌘R（独立键盘命令，刷新按钮不再绑定快捷键）、provider switch 及其他非按钮
   旧手动请求使用 `--legacy-manual`，对 Antigravity 只读本地；只有指针或 VoiceOver 激活
   顶栏「手动刷新」按钮才发送 `--manual`，每次动作一次，请求合并不能升级权限。
-  Antigravity 的 FSEvents 只监听三个原生根的摘要库与侧车、两个获准日志名，以及 CLI 根的
-  `settings.json`、`cache/onboarding.json`。文件事件本身处理本地来源，可排入一次完整刷新，
+  Antigravity 的 FSEvents 监听三个原生根和已准入 T3 ACP 根的摘要库与侧车、两个获准日志名，以及 CLI 根的
+  `settings.json`、`cache/onboarding.json`（含发现 ACP 新实例与新会话所需的目录层级）。其中 ACP 的文件、目录和丢事件只请求来源变化，不触发直接的本地额度重检；文件事件本身处理本地来源，可排入一次完整刷新，
   后者按共享周期门禁判断额度是否到期。
 - **退出**：App 退出停止自身 watcher、接收端与 App-owned 工作，在 checkpoint
   暂停历史补齐；已经接受的有限 CLI 工作仍完成其范围。关闭 popover 不等于退出 App。
@@ -1417,33 +1492,77 @@ provider 切换和配额/提醒设置。
   `statusline_clients`/`statusline_restores`，App 不直接读取
   `~/.gemini/antigravity-cli/settings.json`，开关在读回确认后才显示成功。读取间隔说明
   Antigravity 计划读取需要受支持的 `agy`，否则只读本地。会话来源弹窗使用同一三端列表。
-- **Widget**：沙箱化的 WidgetKit 扩展，提供 magnitude、composition、trust、
-  rhythm、quota 五种 kind，每种三种系统尺寸，共十五种配置。它只通过共享的
-  8 MiB bounded reader 读取应用写出的脱敏 App Group 投影；missing、container、
-  unreadable 与 unsupported version 保持 typed local outcome。每次 provider 调用
-  产生一个实际时间 entry，额度 Widget 另为可见登录或套餐的每个已知到期时刻产生 entry，把下次请求限制在 3–5 分钟；hint 缺失、损坏或读取失败时
-  使用 4 分钟。宿主只 reload 语义变化的 kinds，空 diff 通常不 reload；可见登录或套餐的新期限
-  尚未到期，且该客户端没有交付记录，或新期限晚于已交付期限且后者已到期或即将到期时，仍 reload
-  额度 Widget。未知 baseline
-  的下一次成功恢复会 all-kind reload 一次。Widget 从不运行 helper、访问数据库、
-  探测 host presence 或看到 source path。签名应用与 Widget 声明同一个
-  `N2FZ2FNRTU.group.com.kitdine.agentdeck`；自动 build、sandbox、本地化与 render
-  测试覆盖五种 kind 和三种尺寸。安装态 WidgetKit 注册/容器访问、真实 callback
-  timing、代表性 intent 配置，以及十五种配置的真实数据渲染仍是 native acceptance
-  缺口；只有在获得明确安装/GUI 授权后实际执行，或用户明确 waiver，才能关闭。
-  四个用量 kind 共用 `WidgetClient`（`all|codex|claude|antigravity`，默认 All，
-  Antigravity 无 provider 行）。额度 kind 保留 `com.kitdine.agentdeck.widget.quota` 和
-  `client`（Codex、Claude、Antigravity，默认 Codex）；Small/Medium 只用该槽，Large 另有
-  `secondClient`（None、Codex、Claude、Antigravity，默认 Claude，旧安装缺该值也按 Claude），
-  去掉 None 与重复后按槽序呈现 1–2 块，两块时使用独立的「已选客户端」标头。每槽各自保留
-  读取关闭、未选（显式 `selected_clients`，旧快照按该端实际记录）、失效、缺数据或未识别配置
-  的状态；Large 用 `+N` 标出裁减的窗口，归属与紧张度用全部窗口计算。新鲜度脚注取本尺寸
-  实际显示窗口中最早的观测。未知百分比显示空轨道与 `—`，不显示 0% 或原始余量。只有 Large 可为读取开启、
-  已选且适用的客户端显示已发布的当前脱敏登录，要求 `identified` 和 `freshness=current`，
-  到 `current_until` 撤下。失效且无窗时，只可显示已准入的新代当前脱敏登录，并标注归属未确认。
 - **本地化**：英文与简体中文同时提供。
 - **状态**：应用不创建 state root、不执行迁移、不修改已提交的 SQLite 内容。
   卸载它不会影响 `~/.agentdeck`。
+
+### macOS 小组件
+
+在 macOS 的「编辑小组件」中搜索 AgentDeck，选择卡片和尺寸；用卡片的「编辑小组件」
+调整它的客户端或时段。扩展声明六种小组件、17 种卡片与尺寸组合：
+
+| 小组件 | 尺寸 | 可设置内容 |
+| --- | --- | --- |
+| 金额（Magnitude）、构成（Composition） | 小、中、大 | 客户端和时段 |
+| 可信度（Trust） | 小、中、大 | 客户端；固定看今天 |
+| 节奏（Rhythm） | 小、中、大 | 客户端；固定看 30 天 |
+| 额度（Quota） | 小、中、大、超大 | 客户端；大号、超大号还使用第二客户端 |
+| 客户端用量对比（Client comparison） | 仅超大 | 今天（默认）、7 天、30 天；无需选客户端 |
+
+前四种用量卡可选全部客户端（默认），或单选 Codex、Claude、Antigravity。
+信息文字以 11 pt 为设计目标，空间紧时先重排；浅色和深色下，填充与轨道、轨道描边
+与底色的对比度目标均为 3:1。百分比条按实际比例填充：真零显示 `0%` 和实线空轨道，
+未知显示 `—` 和虚线轨道。正值的填充不足一个物理像素时，轨道外有独立提示；正值按
+原有精度舍入成 `0%` 时，读数旁会标 `>0`，供辅助功能读取的名称也会说明实际大于零。
+中号和大号可信度卡会区分实际的 `0%` 计价覆盖、没有需要计价的调用和计价数据不可用。
+
+**额度卡怎么选。** 小号看一个客户端最紧的一窗；中号保留该客户端实际报告的全部可读
+窗口、每窗重置时间和状态（例如 Antigravity 的四窗），先重排，必要时才缩字。大号按
+选择显示一个端块或上下排列两个端块。超大号固定给 Codex、Claude、Antigravity 各留
+一列：有效主端先排，有效且不重复的第二客户端接着排，空位按 Codex、Claude、
+Antigravity 的顺序补齐。
+超大号的两个选项只改变顺序，一端没数据仍保留该列并说明原因。中、大、超大号不以
+`+N` 省略可读窗口。最紧凑的布局仍放不下时，卡片会裁切溢出的区域，并提示
+「当前尺寸无法容纳全部额度窗口」。
+进度表示**已用**额度，75% 和 90% 仍是变色阈值；每端的已过期、
+未确认或保留窗口的部分缺失可分别识别。读取开启、已选且适用的客户端，身份为
+`identified` 且 `freshness=current` 时，各尺寸可显示已发布的脱敏登录，到
+`current_until` 撤下。失效且无可读窗口时，只可显示符合条件的新一代当前登录，
+并标注登录关联未确认。套餐在大号和超大号按其资格显示。
+
+**已有大号额度卡。** 新卡的主端、第二客户端默认是 Codex、Claude。编译出的两个选择
+列表只声明三个真实客户端，旧 `none` 只用于兼容。已放置的旧大号，如果系统实际交付
+空的第二客户端且公开配置无法区分旧来源，保留主端单列；要增加第二个端块，主动选一个
+不同的真实客户端并保存。重复选择或旧 `none` 仍是一列；未知值保留其不可用位置，
+在超大号则跳过该选择并提示。系统如果已经返回具体的第二客户端（例如 Claude），卡片
+按该值显示；它不等于空值，也不证明用户编辑过。整份配置读不出来也不表示第二客户端
+为空。
+
+**怎么看客户端用量对比。** 新增时选择独立的超大号「客户端用量对比」，不是把额度卡
+或金额卡调大。三行按 Codex、Claude、Antigravity 排列，取自同一份快照的同一时段；
+token 条以可用端中的最大值为共同刻度。缺客户端或缺所选时段时，该行说明不可用。
+真实的零只来自可用的时段汇总。完整金额照常显示，包括 `$0.00`。金额不完整但有可信
+的正额小计时，显示约数并标明「成本不完整」；没有可信金额则显示 `—` 和「无估价」。
+计价覆盖单独按该端该时段已计价次数除以已计价与未计价次数之和：有未计价调用而没有
+已计价调用是真正的 `0%`；两项都为零则显示 `—` 和「无需计价的调用」。缺计价数据
+只影响覆盖，不会抹掉可用的金额或 token。
+
+今天的走势用发布当天的小时桶，7 天与 30 天用截至发布当天的日桶。跨过午夜也不会把
+旧快照的日期挪到今天。旧快照缺客户端时保留其不可用行，缺逐时数据时只少今天的走势
+和高峰；其他可用读数保留。只有今天的启动发布也可能暂时没有 7 天或 30 天读数。
+自发布数据的生成时间满 15 分钟进入变旧状态，超过 6 小时显示「已过期」和最后更新时间，
+仍保留读数。共享文件读取失败时保留「客户端用量对比」的标题和已选时段，不以旧读数
+代替这次读取。文件缺失或容器不可用时可打开 App 重试；文件不可读时等待下次刷新，
+快照版本过新时按提示升级 App。
+
+**刷新与验收。** App 原子写入脱敏的 App Group v1 快照，小组件只读这份文件；只更新
+额度时可沿用上次的用量和生成时间。成功写入后，App 按各类卡片实际消费的数据请求
+刷新；仅会话摘要变化只影响金额卡，额度变化影响额度卡。时间线请求系统在
+3–5 分钟后再读取，没有有效提示时用 4 分钟，实际何时刷新由 WidgetKit 决定。
+旧文件的额度选择、会话行等兼容规则见 [CLI 设计](cli-design.md#macos-widgets)。
+上述配置说明以应用声明及隔离自动化为依据。安装注册与容器访问、实际刷新时机、真实
+桌面和通知中心卡面、系统编辑器的选项与保存、旧卡原位升级、同代真实读数、中英文呈现、
+单色和淡化显示、字号与对比度及 VoiceOver 仍留到 RC 实机验收。
 
 ### 桌面安装
 
@@ -1692,7 +1811,7 @@ daemon 重启、真实数据库重建或可执行的 OS `recovery_command`。
   scanner；单个 changed path 不能触发全域内容读取。
 - Standalone scan 与 watch 必须共用同一个 inventory、checkpoint 和 incremental scanner
   实现，不能维护两套变化判定逻辑。
-- Watch 以与扫描相同的原生发现和准入覆盖 Antigravity 三个根，从不启动额度命令。
+- Watch 以与扫描相同的原生发现和准入覆盖全部已准入的 Antigravity 根（三个原生根与已枚举的 T3 ACP 实例根），从不启动额度命令，并对稳定的根级问题做有界重试（持续报告 `source_unreadable`，状况变化前不反复重扫）。
 
 ## 默认 Text 输出
 
@@ -1735,8 +1854,8 @@ passphrase 输入本身失败仍属于未分类 CLI 输入层故障，继续返�
 - Provider definition JSON 只显示 aggregate `clients` 和 `credential_count`，不包含
   endpoint、multiplier、reference 或嵌套 credentials；readiness 和 credential metadata
   只由 `provider status` 的复数 `credentials`、`credential ...` 或 doctor 检查。
-- Usage 新分类采用 additive JSON 字段；旧 `unsupported` 可在一个过渡期作为总和保留，
-  但不再用于 text 输出。
+- Usage 新分类采用 additive JSON 字段；JSON 仍保留 `unsupported`，它不是各分类的总和，
+  语义见 `usage scan` 目标计数表，text 输出不显示它。
 - Work Signals 使用 additive `usage.signals` 与 `sessions.work_signals` 字段；输出只含
   category、aggregate、bounded base name 和 tool/MCP reductions，不含原始 message、
   argument、result、command、directory、完整目标 path 或 machine identity。

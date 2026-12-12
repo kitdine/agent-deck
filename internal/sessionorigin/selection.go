@@ -2,6 +2,7 @@ package sessionorigin
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -14,8 +15,10 @@ import (
 )
 
 // MaxSelectionRetries bounds how often a selection is re-read when the
-// serving vector moves between capture and verification.
-const MaxSelectionRetries = 2
+// serving vector moves between capture and verification. Usage reads follow
+// the same vector under the same bound; this package imports usage, so the
+// value is defined there.
+const MaxSelectionRetries = usage.MaxTreeReadRetries
 
 var (
 	// ErrSelectionStale reports a vector that kept moving through every retry.
@@ -139,7 +142,34 @@ type Snapshot struct {
 	// unknown sessions, such as auxiliary, is incomplete exactly when this is
 	// not empty, even though none of those sessions is in its own set.
 	CoverageGaps map[string]int
-	auxiliary    []usage.SessionKey
+	// The root projection shares the vector and selection with the node
+	// rows, but has its own denominator and coverage.
+	Tree             session.Tree
+	Roots            []SelectedSession
+	RootCounts       Counts
+	RootProjects     []ProjectCount
+	RootUnknownCount int
+	RootCoverageGaps map[string]int
+	treeScopes       map[session.TreeKey]string
+	auxiliary        []usage.SessionKey
+}
+
+func (s Snapshot) TreeScope(client, id string) string {
+	if classified := s.treeScopes[session.TreeKey{Client: client, ID: id}]; classified != "" {
+		return classified
+	}
+	return ClassUnknown
+}
+
+func (s Snapshot) UsageSessionRowsOptions() usage.SessionRowsOptions {
+	return usage.SessionRowsOptions{
+		Client: s.Selection.Client, From: s.Selection.From, To: s.Selection.To,
+		Filter: s.SessionFilter(), Scopes: s.treeScopes,
+		Generation: &store.ServingGeneration{
+			CoreEpoch: s.Vector.CoreEpoch, UsageRevision: s.Vector.UsageRevision,
+			SessionEpoch: s.Vector.SessionEpoch, SessionRevision: s.Vector.SessionRevision,
+		},
+	}
 }
 
 // CoverageGapReasons are the diagnostic reasons that mean classification input
@@ -206,6 +236,9 @@ func (r Reader) Select(ctx context.Context, selection Selection, attach func(con
 	observerDir := ObserverDataDir(r.StateRoot)
 	for attempt := 0; attempt <= MaxSelectionRetries; attempt++ {
 		snapshot, err := r.read(ctx, selection, observerDir)
+		if errors.Is(err, ErrSelectionStale) {
+			continue
+		}
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -242,7 +275,7 @@ func (r Reader) SelectAbsentCore(ctx context.Context, selection Selection) (Snap
 		return Snapshot{}, fmt.Errorf("%w: %v", ErrSessionsUnavailable, err)
 	}
 	snapshot := Snapshot{Selection: selection, Vector: Vector{SessionEpoch: index.Epoch, SessionRevision: index.Revision}}
-	return assemble(snapshot, index, store.OriginSelectionState{}, r.Home, ObserverDataDir(r.StateRoot)), nil
+	return assemble(snapshot, index, store.OriginSelectionState{}, session.CoreTreeSnapshot{}, r.Home, ObserverDataDir(r.StateRoot)), nil
 }
 
 func (r Reader) read(ctx context.Context, selection Selection, observerDir string) (Snapshot, error) {
@@ -254,15 +287,30 @@ func (r Reader) read(ctx context.Context, selection Selection, observerDir strin
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("%w: %v", ErrClassificationUnavailable, err)
 	}
+	tx, err := r.Core.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("%w: %v", ErrClassificationUnavailable, err)
+	}
+	defer tx.Rollback()
+	tree, err := session.ReadCoreTree(ctx, tx, r.Home)
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("%w: %v", ErrClassificationUnavailable, err)
+	}
+	if tree.Epoch != state.Epoch || tree.Revision != state.Revision {
+		return Snapshot{}, ErrSelectionStale
+	}
+	if err := tx.Commit(); err != nil {
+		return Snapshot{}, err
+	}
 	snapshot := Snapshot{Selection: selection, Vector: Vector{CoreEpoch: state.Epoch, UsageRevision: state.Revision, SessionEpoch: index.Epoch, SessionRevision: index.Revision}}
-	return assemble(snapshot, index, state, r.Home, observerDir), nil
+	return assemble(snapshot, index, state, tree, r.Home, observerDir), nil
 }
 
 type sessionKey struct{ client, sessionID string }
 
 // assemble applies canonical identity (already resolved by the index read),
 // then classification, then client, time and scope, and only then counts.
-func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.OriginSelectionState, home, observerDir string) Snapshot {
+func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.OriginSelectionState, core session.CoreTreeSnapshot, home, observerDir string) Snapshot {
 	selection := snapshot.Selection
 	origins := make(map[sessionKey]store.SessionOrigin, len(state.Origins))
 	for _, item := range state.Origins {
@@ -278,6 +326,17 @@ func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.Origin
 		var origin *store.SessionOrigin
 		if item, ok := origins[key]; ok {
 			origin = &item
+			if indexed.Client == "codex" && !core.TelemetryOwns(session.TreeKey{Client: indexed.Client, ID: indexed.SessionID}) {
+				switch item.RuleVersion {
+				case RuleCodexOTelBackgroundV1, RuleCodexOTelTUIBackgroundV1, RuleCodexOTelExecWorkV1:
+					projected := session.TelemetrySourcePath(indexed.Client, indexed.SessionID)
+					if slices.ContainsFunc(indexed.Copies, func(copy session.SourceCopy) bool { return copy.Identity == projected }) {
+						// Ownership may move before the synthetic copy is
+						// removed. Its stored class has lost its input proof.
+						origin.InputToken = ""
+					}
+				}
+			}
 		}
 		var override *store.OriginOverride
 		if item, ok := overrides[key]; ok {
@@ -287,12 +346,34 @@ func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.Origin
 		index.Sessions[i].SetBackground(classes[i].Effective == ClassAuxiliary)
 	}
 	index.ResolveProjects(home, observerDir)
+	snapshot.Tree = session.BuildTree(index, core)
+	indexedPositions := make(map[session.TreeKey]int, len(index.Sessions))
+	for position, row := range index.Sessions {
+		indexedPositions[session.TreeKey{Client: row.Client, ID: row.SessionID}] = position
+	}
+	snapshot.treeScopes = make(map[session.TreeKey]string, len(index.Sessions))
+	snapshot.RootCoverageGaps = map[string]int{}
+	seenRootCoverage := map[session.TreeKey]bool{}
 	selected := map[sessionKey]bool{}
 	snapshot.Sessions = []SelectedSession{}
 	snapshot.CoverageGaps = map[string]int{}
 	for i, indexed := range index.Sessions {
 		key, classified := sessionKey{indexed.Client, indexed.SessionID}, classes[i]
-		if classified.Effective == ClassAuxiliary {
+		treeKey := session.TreeKey{Client: indexed.Client, ID: indexed.SessionID}
+		node := snapshot.Tree.Node(treeKey)
+		rootKey := session.TreeKey{Client: indexed.Client, ID: node.Root}
+		rootIndex, hasRoot := indexedPositions[rootKey]
+		effective := ClassUnknown
+		if hasRoot {
+			effective = classes[rootIndex].Effective
+		} else if core.TelemetryOwns(treeKey) && slices.Contains(node.Warnings, session.TreeReindexRequired) {
+			// An archive copy can be indexed before it takes usage ownership.
+			// Keep the current telemetry classification for selection. The
+			// unproved file still supplies neither a root nor a tree edge.
+			effective = classified.Effective
+		}
+		snapshot.treeScopes[treeKey] = effective
+		if effective == ClassAuxiliary {
 			snapshot.auxiliary = append(snapshot.auxiliary, usage.SessionKey{Client: indexed.Client, SessionID: indexed.SessionID})
 		}
 		if !selection.inWindow(indexed.Metadata) {
@@ -301,11 +382,36 @@ func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.Origin
 		if (classified.Override == nil || !classified.Override.Applied) && isCoverageGap(classified.ReasonCode) {
 			snapshot.CoverageGaps[classified.ReasonCode]++
 		}
-		if !InScope(selection.Scope, classified.Effective) {
+		for _, reason := range node.Warnings {
+			snapshot.RootCoverageGaps[reason]++
+		}
+		if hasRoot && !seenRootCoverage[rootKey] {
+			rootOrigin := classes[rootIndex]
+			if (rootOrigin.Override == nil || !rootOrigin.Override.Applied) && isCoverageGap(rootOrigin.ReasonCode) {
+				snapshot.RootCoverageGaps[rootOrigin.ReasonCode]++
+			}
+			seenRootCoverage[rootKey] = true
+		}
+		if !InScope(selection.Scope, effective) {
 			continue
 		}
 		selected[key] = true
 		snapshot.Sessions = append(snapshot.Sessions, SelectedSession{Metadata: indexed.Metadata, Origin: classified})
+	}
+	// A published execution can precede its searchable index row. An
+	// already verified link still takes the indexed root's scope.
+	for _, key := range snapshot.Tree.Postorder() {
+		if _, indexed := indexedPositions[key]; indexed {
+			continue
+		}
+		node := snapshot.Tree.Node(key)
+		if root, found := indexedPositions[session.TreeKey{Client: key.Client, ID: node.Root}]; found {
+			class := classes[root].Effective
+			snapshot.treeScopes[key] = class
+			if class == ClassAuxiliary {
+				snapshot.auxiliary = append(snapshot.auxiliary, usage.SessionKey{Client: key.Client, SessionID: key.ID})
+			}
+		}
 	}
 	if selection.Query != "" {
 		snapshot.Documents = []session.Document{}
@@ -328,6 +434,22 @@ func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.Origin
 	}
 	snapshot.Counts, snapshot.UnknownCount = countSessions(snapshot.Sessions, selection.From, selection.To)
 	snapshot.Projects = countProjects(snapshot.Sessions, selection.From, selection.To)
+	roots := map[session.TreeKey]bool{}
+	for _, item := range snapshot.Sessions {
+		node := snapshot.Tree.Node(session.TreeKey{Client: item.Client, ID: item.SessionID})
+		if node.Root != "" {
+			roots[session.TreeKey{Client: item.Client, ID: node.Root}] = true
+		}
+	}
+	snapshot.Roots = []SelectedSession{}
+	// ReadIndexSnapshot already sorted the originals by their own LastAt.
+	for i, row := range index.Sessions {
+		if roots[session.TreeKey{Client: row.Client, ID: row.SessionID}] {
+			snapshot.Roots = append(snapshot.Roots, SelectedSession{Metadata: row.Metadata, Origin: classes[i]})
+		}
+	}
+	snapshot.RootCounts, snapshot.RootUnknownCount = countSessions(snapshot.Roots, selection.From, selection.To)
+	snapshot.RootProjects = countProjects(snapshot.Roots, selection.From, selection.To)
 	return snapshot
 }
 

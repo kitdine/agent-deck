@@ -28,7 +28,9 @@ const (
 	// servingContentVersion changes when the same inputs project to different
 	// content. It is checked only when the stored document is read; the
 	// desktop validates the header's versions, which stay as they are.
-	servingContentVersion = 2
+	// Version 3 carries the tree warnings that earlier content omitted, such
+	// as session_tree_response_conflict.
+	servingContentVersion = 3
 	servingFilename       = "desktop-serving-snapshot.json"
 	servingMaxBytes       = 8 << 20
 )

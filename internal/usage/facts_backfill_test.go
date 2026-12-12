@@ -88,6 +88,22 @@ func scanFacts(t *testing.T, s *Service) map[string]int {
 	return changes
 }
 
+func assertStableUsageScan(t *testing.T, s *Service) {
+	t.Helper()
+	open := s.Open
+	defer func() { s.Open = open }()
+	s.Open = func(path string) (SourceFile, error) {
+		t.Errorf("stable source reopened: %s", path)
+		return nil, errors.New("unexpected stable source read")
+	}
+	changes := scanFacts(t, s)
+	for _, counter := range []string{"imported", "updated", "replaced", "source_resets"} {
+		if changes[counter] != 0 {
+			t.Fatalf("stable scan changed usage: %v", changes)
+		}
+	}
+}
+
 func summaryJSON(t *testing.T, s *Service) string {
 	t.Helper()
 	summary, err := s.Summary(context.Background())
@@ -223,19 +239,88 @@ func TestUpgradeBackfillDoesNotChangeStandardCost(t *testing.T) {
 	}
 }
 
-// A request stored with other values than its source proves keeps no facts,
-// and one another source owns is left to that source.
 func TestUpgradeBackfillKeepsUnprovenRequests(t *testing.T) {
-	s := identityService(t)
-	path := filepath.Join(s.Home, ".codex", "sessions", "a.jsonl")
-	writeRolloutBytes(t, path, []byte(factsMeta("a", "a")+rolloutUsage("a", 1, 10, "x")+rolloutUsage("a", 2, 20, "y")+rolloutUsage("a", 3, 30, "z")))
-	scanFacts(t, s)
-	identityExec(t, s, `UPDATE usage_events SET input_tokens=11 WHERE input_tokens=10; UPDATE usage_events SET source_path='/elsewhere' WHERE input_tokens=20`)
-	forgetFacts(t, s, 8)
-	before := storedUsage(t, s)
-	scanFacts(t, s)
-	if facts := storedFacts(t, s); len(facts) != 1 || !strings.Contains(facts[0], `"input_tokens":30`) || !reflect.DeepEqual(storedUsage(t, s), before) {
-		t.Fatalf("facts=%v", facts)
+	t.Run("codex reclassification", func(t *testing.T) {
+		s := identityService(t)
+		path := filepath.Join(s.Home, ".codex", "archived_sessions", "a.jsonl")
+		owner := filepath.Join(s.Home, ".codex", "sessions", "a.jsonl")
+		meta, duplicate := factsMeta("a", "a"), rolloutUsage("a", 2, 20, "duplicate")
+		measured := strings.Replace(rolloutUsage("a", 3, 30, "measured"),
+			`"last_token_usage":{"input_tokens":30,"output_tokens":1}`,
+			`"last_token_usage":{"input_tokens":30,"output_tokens":1},"total_token_usage":{"input_tokens":30,"output_tokens":1}`, 1)
+		// Cumulative evidence proves a 40-token delta, but supplies no
+		// per-request last-usage facts.
+		cumulative := `{"type":"event_msg","timestamp":"2026-10-01T00:04:03Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":70,"output_tokens":2}}}}
+`
+		writeRolloutBytes(t, path, []byte(meta+rolloutUsage("a", 1, 10, "corrected")+duplicate+measured+cumulative))
+		writeRolloutBytes(t, owner, []byte(meta+duplicate))
+		scanFacts(t, s)
+		const duplicateRow = `SELECT e.*,f.facts_json FROM usage_events e JOIN usage_request_facts f USING(event_key) WHERE event_id='turn-2'`
+		beforeCopy := tableRows(t, s, duplicateRow)
+		if len(beforeCopy) != 1 || !strings.Contains(beforeCopy[0], owner) {
+			t.Fatalf("live duplicate did not own the request: %v", beforeCopy)
+		}
+		beforeMeasured := tableRows(t, s, `SELECT * FROM usage_events WHERE input_tokens=30`)
+		identityExec(t, s, `UPDATE usage_events SET input_tokens=11 WHERE event_id='turn-1';
+DELETE FROM usage_request_facts WHERE event_key IN (SELECT event_key FROM usage_events WHERE source_path=?)`, path)
+		identityExec(t, s, `UPDATE usage_source_files SET parser_version=8 WHERE path=?`, path)
+		changes := scanFacts(t, s)
+		if changes["replaced"] != 1 || changes["source_resets"] != 0 {
+			t.Fatalf("expected one parser replay of the same generation: %v", changes)
+		}
+		if after := tableRows(t, s, duplicateRow); !reflect.DeepEqual(after, beforeCopy) {
+			t.Fatalf("replay changed the other source's owned row or evidence: %v -> %v", beforeCopy, after)
+		}
+		if after := tableRows(t, s, `SELECT * FROM usage_events WHERE input_tokens=30`); len(beforeMeasured) != 1 || !reflect.DeepEqual(after, beforeMeasured) {
+			t.Fatalf("replay changed the unchanged owner's measured row: %v -> %v", beforeMeasured, after)
+		}
+		for query, want := range map[string]int{
+			`SELECT count(*) FROM usage_events`: 4,
+			`SELECT count(*) FROM usage_events e JOIN usage_request_facts f USING(event_key)
+WHERE event_id='turn-1' AND e.input_tokens=10 AND json_extract(f.facts_json,'$.input_tokens')=10`: 1,
+			`SELECT count(*) FROM usage_events e LEFT JOIN usage_request_facts f USING(event_key)
+WHERE e.input_tokens=40 AND f.event_key IS NULL`: 1,
+		} {
+			if got := identityCount(t, s, query); got != want {
+				t.Errorf("%s = %d, want %d", query, got, want)
+			}
+		}
+		assertStableUsageScan(t, s)
+	})
+
+	for _, oldVersion := range []int{7, 8} {
+		t.Run(fmt.Sprintf("claude v%d facts only", oldVersion), func(t *testing.T) {
+			s := identityService(t)
+			path := filepath.Join(s.Home, ".claude", "projects", "a.jsonl")
+			owner := filepath.Join(s.Home, ".claude", "projects", "z.jsonl")
+			call := func(id string, tokens int) string {
+				return fmt.Sprintf(`{"type":"assistant","timestamp":"2026-10-01T00:00:00Z","sessionId":"s","message":{"id":%q,"model":"claude-sonnet-4-5","usage":{"input_tokens":%d,"output_tokens":1}}}
+`, id, tokens)
+			}
+			duplicate := call("other", 20)
+			writeRolloutBytes(t, path, []byte(call("unproven", 10)+duplicate+call("proven", 30)))
+			writeRolloutBytes(t, owner, []byte(duplicate))
+			scanFacts(t, s)
+			const otherFact = `SELECT source_path,f.facts_json FROM usage_events JOIN usage_request_facts f USING(event_key) WHERE event_id='other'`
+			beforeCopy := tableRows(t, s, otherFact)
+			if len(beforeCopy) != 1 || !strings.Contains(beforeCopy[0], owner) {
+				t.Fatalf("invalid live Claude owner fixture: %v", beforeCopy)
+			}
+			identityExec(t, s, `UPDATE usage_events SET input_tokens=11 WHERE event_id='unproven';
+DELETE FROM usage_request_facts WHERE event_key IN (SELECT event_key FROM usage_events WHERE source_path=?)`, path)
+			identityExec(t, s, `UPDATE usage_source_files SET parser_version=? WHERE path=?`, oldVersion, path)
+			before := storedUsage(t, s)
+			changes := scanFacts(t, s)
+			if changes["imported"] != 0 || changes["updated"] != 1 || changes["source_resets"] != 0 ||
+				!reflect.DeepEqual(storedUsage(t, s), before) || !reflect.DeepEqual(tableRows(t, s, otherFact), beforeCopy) {
+				t.Fatalf("facts-only backfill did not preserve existing usage, checkpoint and owner: %v", changes)
+			}
+			const facts = `SELECT event_id FROM usage_events JOIN usage_request_facts USING(event_key) ORDER BY event_id`
+			if got := tableRows(t, s, facts); !slices.Equal(got, []string{"other", "proven"}) {
+				t.Fatalf("facts-only backfill attached unproven facts: %v", got)
+			}
+			assertStableUsageScan(t, s)
+		})
 	}
 }
 
@@ -302,18 +387,29 @@ func TestUpgradeBackfillRejectsRewrittenPrefix(t *testing.T) {
 			writeRolloutBytes(t, path, []byte(body))
 			scanFacts(t, s)
 			identityExec(t, s, `DELETE FROM usage_request_facts; UPDATE usage_source_files SET parser_version=8`)
-			resets := 0
+			identityExec(t, s, `INSERT INTO usage_runs(id,client,provider,multiplier,started_at,ended_at,exact,ambiguity_reason)
+VALUES(80,'codex','official','1','2026-10-01T00:00:00Z','2026-10-01T00:09:00Z',1,'');
+INSERT INTO usage_run_bindings(event_key,run_id) SELECT event_key,80 FROM usage_events;
+INSERT INTO usage_run_sources(run_id,path,start_offset,end_offset,start_hash,end_hash)
+SELECT 80,path,0,cursor,'',prefix_hash FROM usage_source_files`)
+			resets, bindings, version := 0, 1, "0.169.0"
 			if rewritten {
-				resets = 1
+				resets, bindings, version = 1, 0, "0.170.0"
 				body = strings.Replace(body, "0.169.0", "0.170.0", 1)
 			}
 			writeRolloutBytes(t, path, []byte(body+rolloutUsage(childThread, 2, 20, "y")))
 			if changes := scanFacts(t, s); changes["source_resets"] != resets {
 				t.Fatalf("changes=%v want resets %d", changes, resets)
 			}
-			if facts := storedFacts(t, s); len(facts) != 2 || identityCount(t, s, `SELECT count(*) FROM usage_events`) != 2 {
+			if facts := storedFacts(t, s); len(facts) != 2 || identityCount(t, s, `SELECT count(*) FROM usage_events`) != 2 ||
+				identityCount(t, s, `SELECT COUNT(*) FROM usage_request_facts WHERE json_extract(facts_json,'$.producer_version')=?`, version) != 2 {
 				t.Fatalf("facts=%v", facts)
 			}
+			if got := identityCount(t, s, `SELECT count(*) FROM usage_run_bindings WHERE run_id=80`); got != bindings ||
+				identityCount(t, s, `SELECT count(*) FROM usage_run_sources WHERE run_id=80`) != bindings {
+				t.Fatalf("run proof count=%d, want %d", got, bindings)
+			}
+			assertStableUsageScan(t, s)
 		})
 	}
 }

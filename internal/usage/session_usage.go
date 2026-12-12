@@ -3,9 +3,11 @@ package usage
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/quota"
+	"github.com/kitdine/agent-deck/internal/session"
 )
 
 const maxSessionInvocationPageLimit = 1000
@@ -66,7 +68,18 @@ func validateInvocationPage(page, limit int) error {
 	return nil
 }
 
-func (s *Service) readSessionUsage(ctx context.Context, client, sessionID string, page, limit int, all, includeSummary, includeQuota bool) (SessionSummary, []SessionInvocation, InvocationPagination, error) {
+// readSessionUsage follows a serving vector that moves under a tree capture,
+// at most MaxTreeReadRetries times. The summary, tree, quota and page of one
+// result always come from the same attempt, read after its capture verified.
+func (s *Service) readSessionUsage(ctx context.Context, client, sessionID string, page, limit int, all, includeSummary, includeQuota bool) (summary SessionSummary, invocations []SessionInvocation, pagination InvocationPagination, err error) {
+	err = rereadTree(func(attempt int) (err error) {
+		summary, invocations, pagination, err = s.readSessionUsageOnce(ctx, client, sessionID, page, limit, all, includeSummary, includeQuota, attempt)
+		return err
+	})
+	return summary, invocations, pagination, err
+}
+
+func (s *Service) readSessionUsageOnce(ctx context.Context, client, sessionID string, page, limit int, all, includeSummary, includeQuota bool, attempt int) (SessionSummary, []SessionInvocation, InvocationPagination, error) {
 	read, err := s.openPricingRead(ctx, s.now())
 	if err != nil {
 		return SessionSummary{}, nil, InvocationPagination{}, err
@@ -82,7 +95,12 @@ func (s *Service) readSessionUsage(ctx context.Context, client, sessionID string
 	summary := SessionSummary{Client: client, SessionID: sessionID, Tokens: sessionUsageTokens(), Unpriced: []string{}, Warnings: []string{}}
 	invocations := []SessionInvocation{}
 	pagination := InvocationPagination{Page: page, Limit: limit}
-	err = read.tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_events WHERE client=? AND session_id=?`, client, sessionID).Scan(&pagination.Total)
+	count := `SELECT COUNT(*) FROM usage_events e`
+	if read.supported {
+		count += ` LEFT JOIN usage_request_facts f ON f.event_key=e.event_key`
+	}
+	clauses := append([]string{"e.client=?", "e.session_id=?"}, invocationReadClauses(read.supported, true)...)
+	err = read.tx.QueryRowContext(ctx, count+" WHERE "+strings.Join(clauses, " AND "), client, sessionID).Scan(&pagination.Total)
 	if err != nil {
 		return SessionSummary{}, nil, InvocationPagination{}, err
 	}
@@ -95,11 +113,41 @@ func (s *Service) readSessionUsage(ctx context.Context, client, sessionID string
 	}
 	builder := newUsageSummaryBuilder()
 	var prices pricingReportFold
+	var tree *treeLedgerRead
+	var subtree map[session.TreeKey]bool
+	key := session.TreeKey{Client: client, ID: sessionID}
+	if includeSummary && client == "codex" {
+		view, err := s.readVerifiedTree(ctx, read, attempt, nil)
+		if err != nil {
+			return SessionSummary{}, nil, InvocationPagination{}, err
+		}
+		tree = newTreeLedgerRead(view)
+		subtree = make(map[session.TreeKey]bool)
+		for _, node := range view.tree.Subtree(key) {
+			subtree[node] = true
+		}
+	}
 	sequence := 0
 	if !includeSummary {
 		sequence = offset
 	}
 	visit := func(event storedEvent, at time.Time) error {
+		if tree != nil {
+			scope, measured, _ := codexEventScope(event)
+			eventKey := session.TreeKey{Client: event.Client, ID: event.SessionID}
+			if !measured {
+				tree.add(eventKey, event, eventAttribution{}, InvocationPricing{})
+				return nil
+			}
+			if scope != codexExecution || eventKey != key {
+				attribution, priced, err := read.price(event, at)
+				if err != nil {
+					return err
+				}
+				tree.add(eventKey, event, attribution, priced)
+				return legacyPricingError(priced)
+			}
+		}
 		sequence++
 		attribution, priced, err := read.priceDetailed(event, at)
 		if err != nil {
@@ -107,6 +155,9 @@ func (s *Service) readSessionUsage(ctx context.Context, client, sessionID string
 		}
 		if err := legacyPricingError(priced); err != nil {
 			return err
+		}
+		if tree != nil {
+			tree.add(key, event, attribution, priced)
 		}
 		if includeSummary {
 			if summary.FirstAt == "" {
@@ -125,8 +176,15 @@ func (s *Service) readSessionUsage(ctx context.Context, client, sessionID string
 		return nil
 	}
 	// Keep invocation-only reads bounded to the requested page.
-	if pagination.Total > 0 && (includeSummary || pageLimit > 0) {
+	if tree != nil || pagination.Total > 0 && (includeSummary || pageLimit > 0) {
 		filter := InvocationPricingFilter{Client: client, SessionID: sessionID}
+		if tree != nil {
+			filter.SessionID = ""
+			filter.occurrences = true
+			for node := range subtree {
+				filter.treeIDs = append(filter.treeIDs, node.ID)
+			}
+		}
 		if includeSummary {
 			err = read.visit(ctx, filter, visit)
 		} else {
@@ -141,6 +199,13 @@ func (s *Service) readSessionUsage(ctx context.Context, client, sessionID string
 			summary.applyUsage(builder.finish())
 		}
 		summary.Pricing = prices.result(read.rules.digest)
+	}
+	if tree != nil {
+		tree.fold(func(key session.TreeKey) bool { return subtree[key] })
+		summary.SessionTree = tree.projection(key, read.rules.digest, "")
+		if gaps := tree.at(key).self.gaps; len(gaps) != 0 {
+			degradeSessionSelf(&summary, gaps, prices.events)
+		}
 	}
 	if includeQuota {
 		summary.QuotaValuation, err = read.sessionQuotaValuation(ctx, measurement)

@@ -1772,7 +1772,17 @@ class CIWorkflowPathTest(unittest.TestCase):
         }
         self.assertEqual(verify_env, expected_verify_env)
 
-        # Run the actual race step script with stubbed go/make to confirm step outputs per shard.
+        # Exercise the workflow, Makefile and test runner together, without running Go tests.
+        module = 'github.com/kitdine/agent-deck'
+        cli = f'{module}/cmd/agentdeck'
+        backup = f'{module}/internal/backup'
+        store = f'{module}/internal/store'
+        usage = f'{module}/internal/usage'
+        race_args = 'test -mod=vendor -count=1 -v -race -p 1'
+        expected_calls = {
+            '0': [f'{race_args} -timeout=75m {cli} {store}'],
+            '1': [f'{race_args} -timeout=30m {backup}', f'{race_args} -timeout=45m {usage}'],
+        }
         step_outputs_by_shard = {}
         with tempfile.TemporaryDirectory() as temp, interfering_host_bash_env(temp):
             bin_dir = Path(temp) / 'bin'
@@ -1785,31 +1795,50 @@ class CIWorkflowPathTest(unittest.TestCase):
                 '  exit 0\n'
                 'fi\n'
                 'if [[ "$1" == "list" ]]; then\n'
-                '  printf "%s\\n" example.test/agentdeck/cmd/agentdeck example.test/agentdeck/internal/backup example.test/agentdeck/internal/store\n'
+                f'  printf "%s\\n" {cli} {backup} {store} {usage}\n'
+                '  exit 0\n'
+                'fi\n'
+                'if [[ "$1" == "test" ]]; then\n'
+                '  printf "%s\\n" "$*" >> "$GO_CALLS"\n'
+                '  for arg in "$@"; do\n'
+                '    if [[ "$arg" == "$FAIL_PACKAGE" ]]; then exit 7; fi\n'
+                '  done\n'
                 '  exit 0\n'
                 'fi\n'
                 'exit 1\n'
             )
             go_stub.chmod(0o755)
-            make_stub = bin_dir / 'make'
-            make_stub.write_text(
-                '#!/usr/bin/env bash\n'
-                '[[ "$1" == "test-race" ]] || exit 1\n'
-                '[[ "$2" == GO_RACE_PACKAGES=* && -n "${2#GO_RACE_PACKAGES=}" ]] || exit 1\n'
-                'exit 0\n'
-            )
-            make_stub.chmod(0o755)
-            for shard in shards:
-                out_file = Path(temp) / f'github_output_{shard}'
+            calls_file = Path(temp) / 'go_calls'
+            out_file = Path(temp) / 'github_output'
+
+            def run_shard(shard, fail_package=''):
+                calls_file.write_text('')
                 out_file.write_text('')
-                settings = workflow_run_settings('race', 'Race test package shard', contexts={'matrix': {'shard': shard}})
-                runner_env = {'PATH': str(bin_dir) + os.pathsep + os.environ.get('PATH', os.defpath),
-                              'GITHUB_OUTPUT': str(out_file)}
+                settings = workflow_run_settings(
+                    'race', 'Race test package shard', contexts={'matrix': {'shard': shard}},
+                )
+                runner_env = {
+                    'PATH': str(bin_dir) + os.pathsep + os.environ.get('PATH', os.defpath),
+                    'GITHUB_OUTPUT': str(out_file),
+                    'GO_CALLS': str(calls_file),
+                    'FAIL_PACKAGE': fail_package,
+                }
                 completed = run_workflow_script(settings, workspace=ROOT, runner_env=runner_env)
+                self.assertEqual(calls_file.read_text().splitlines(), expected_calls[shard])
+                return completed
+
+            for shard in shards:
+                completed = run_shard(shard)
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 parsed = dict(line.split('=', 1) for line in out_file.read_text().splitlines() if '=' in line)
                 self.assertEqual(parsed, {f'shard_{shard}': 'success'})
                 step_outputs_by_shard[shard] = parsed
+
+            for failed_package in (backup, usage):
+                with self.subTest(failed_package=failed_package):
+                    completed = run_shard('1', failed_package)
+                    self.assertNotEqual(completed.returncode, 0)
+                    self.assertEqual(out_file.read_text(), '')
 
         def evaluate_with_completed_shards(completed_shards):
             merged_step_outputs = {}

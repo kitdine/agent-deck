@@ -181,6 +181,41 @@ func (f *pricingReportFold) add(priced *PricingReport) {
 	}
 }
 
+func (f *pricingReportFold) merge(other *pricingReportFold) {
+	f.events += other.events
+	f.api.conflict = f.api.conflict || other.api.conflict
+	f.api.complete += other.api.complete
+	if other.api.known > 0 {
+		if f.api.currency == "" {
+			f.api.currency = other.api.currency
+		}
+		if f.api.currency != other.api.currency {
+			f.api.conflict = true
+		} else {
+			f.api.known += other.api.known
+			f.api.sum.Add(&f.api.sum, &other.api.sum)
+		}
+	}
+	for name := range other.unpricedModels {
+		if f.unpricedModels == nil {
+			f.unpricedModels = map[string]struct{}{}
+		}
+		f.unpricedModels[name] = struct{}{}
+	}
+	for reason := range other.reasons {
+		if f.reasons == nil {
+			f.reasons = map[string]struct{}{}
+		}
+		f.reasons[reason] = struct{}{}
+	}
+	for key, source := range other.sources {
+		if f.sources == nil {
+			f.sources = map[string]PricingRuleSource{}
+		}
+		f.sources[key] = source
+	}
+}
+
 func (f *pricingReportFold) result(ruleSet string) *PricingReport {
 	out := &PricingReport{Version: RequestPricingVersion, RuleSet: ruleSet, APIEquivalent: f.api.result(f.events), Reasons: []string{}}
 	out.Cost = &out.APIEquivalent

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"slices"
@@ -157,6 +158,9 @@ type InvocationPricingFilter struct {
 	Model     string
 	From      time.Time
 	To        time.Time
+	// Tree accounting reads the occurrence before selecting its subtotal.
+	treeIDs     []string
+	occurrences bool
 }
 
 type InvocationPricingRead struct {
@@ -267,6 +271,9 @@ func (r *pricingRead) visit(ctx context.Context, filter InvocationPricingFilter,
 func (r *pricingRead) visitPage(ctx context.Context, filter InvocationPricingFilter, limit, offset int, exactPartition bool, visit func(storedEvent, time.Time) error) error {
 	query := requestEventSelect(r.supported)
 	var clauses []string
+	if !filter.occurrences {
+		clauses = invocationReadClauses(r.supported, filter.SessionID != "")
+	}
 	var args []any
 	add := func(clause string, value any) {
 		clauses, args = append(clauses, clause), append(args, value)
@@ -276,6 +283,13 @@ func (r *pricingRead) visitPage(ctx context.Context, filter InvocationPricingFil
 	}
 	if filter.SessionID != "" {
 		add("e.session_id=?", filter.SessionID)
+	}
+	if len(filter.treeIDs) != 0 {
+		ids, err := json.Marshal(filter.treeIDs)
+		if err != nil {
+			return err
+		}
+		add("e.session_id IN (SELECT value FROM json_each(?))", string(ids))
 	}
 	if filter.Model != "" || exactPartition {
 		add("e.model=?", filter.Model)

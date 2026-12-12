@@ -8,6 +8,7 @@ import { CLI_HEALTH_RECOVERY } from "./healthRecovery.js";
 import { LAUNCHSERVICES } from "./launchservices.js";
 import { OWNERSHIP, OWNERSHIP_STATES } from "./ownership.js";
 import { AuxiliaryCli } from "./AuxiliaryCli.jsx";
+import { SessionTreeCli } from "./SessionTreeCli.jsx";
 import { CLI_FILE_IDENTITY_CASE, CLI_JSON_STATES, CLI_QUOTA_STATES, CLI_TEXT_ON_JSON_PAGE, quotaCliJson, quotaCliText } from "./quotaCli.js";
 
 // CLI 原型。终端里没有布局可调，能被设计的只有三件事：分节、对齐列、以及
@@ -219,7 +220,7 @@ export function CliSurface() {
   // 显式且有效的 cliTab=json 压过其他查询参数；没有它时，既有链接的落点不变。
   const jsonRequested = jsonTab && cliParams.get("cliTab") === "json";
   const openJson = jsonTab && !quotaTab;
-  const initialActive = jsonRequested ? "quota-json" : new URLSearchParams(window.location.search).has("auxiliary") ? "auxiliary" : new URLSearchParams(window.location.search).has("ownership") ? "ownership" : new URLSearchParams(window.location.search).has("engine") ? "engine" : new URLSearchParams(window.location.search).has("launchservices") ? "launchservices" : new URLSearchParams(window.location.search).has("scan")
+  const initialActive = jsonRequested ? "quota-json" : cliParams.has("sessionTree") ? "session-tree" : new URLSearchParams(window.location.search).has("auxiliary") ? "auxiliary" : new URLSearchParams(window.location.search).has("ownership") ? "ownership" : new URLSearchParams(window.location.search).has("engine") ? "engine" : new URLSearchParams(window.location.search).has("launchservices") ? "launchservices" : new URLSearchParams(window.location.search).has("scan")
     ? "scan"
     : new URLSearchParams(window.location.search).has("health") ? "recovery" : openJson ? "quota-json" : quotaTab ? "quota" : SAMPLES[0].id;
   const [active, setActive] = useState(initialActive);
@@ -240,6 +241,7 @@ export function CliSurface() {
           {quotaTab && <button type="button" data-cli-quota-tab className={active === "quota" ? "active" : ""} onClick={() => setActive("quota")}>quota</button>}
           {jsonTab && <button type="button" data-cli-quota-json-tab className={active === "quota-json" ? "active" : ""} onClick={() => setActive("quota-json")}>quota json</button>}
           <button type="button" className={active === "auxiliary" ? "active" : ""} onClick={() => setActive("auxiliary")}>auxiliary</button>
+          <button type="button" className={active === "session-tree" ? "active" : ""} onClick={() => setActive("session-tree")}>session tree</button>
           <button type="button" className={active === "engine" ? "active" : ""} onClick={() => setActive("engine")}>engine</button>
           <button type="button" className={active === "launchservices" ? "active" : ""} onClick={() => setActive("launchservices")}>launchservices</button>
           <button type="button" data-cli-ownership-tab className={active === "ownership" ? "active" : ""} onClick={() => setActive("ownership")}>ownership</button>
@@ -271,7 +273,7 @@ export function CliSurface() {
               <pre tabIndex={0}><code><b>$ agentdeck quota</b>{"\n"}{quotaCliText(variant)}</code></pre>
             </div>
           ))}
-        </> : active === "auxiliary" ? <AuxiliaryCli /> : active === "ownership" ? <>
+        </> : active === "auxiliary" ? <AuxiliaryCli /> : active === "session-tree" ? <SessionTreeCli /> : active === "ownership" ? <>
           <label>Ownership state <select value={ownershipState} onChange={(event) => setOwnershipState(event.target.value)}>{OWNERSHIP_STATES.map((state) => <option key={state}>{state}</option>)}</select></label>
           <p className="cli-note">installed-state-ownership candidate character specimens. {ownership.proves} Exit {ownership.exit}. No runtime behavior is proven.</p>
           <div className="terminal" data-cli-ownership={ownershipState} data-cli-ownership-exit={ownership.exit}><div className="terminal-bar"><i /><i /><i /><span>text · stderr then stdout</span></div><pre tabIndex={0}><code><b>$ {ownership.command}</b>{"\n"}{ownership.stderr ? <em>{ownership.stderr}</em> : null}{ownership.stdout}</code></pre></div>

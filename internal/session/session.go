@@ -27,10 +27,18 @@ import (
 
 const (
 	ParserVersion                  = 6
+	CodexTreeParserVersion         = 7
 	CodeSessionNotFound            = "session_not_found"
 	replaceDocumentsSourcePath     = "agentdeck://replace-documents"
 	replaceDocumentsSourceIdentity = "synthetic:replace-documents"
 )
+
+func sourceParserVersion(client string) int64 {
+	if client == "codex" {
+		return CodexTreeParserVersion
+	}
+	return ParserVersion
+}
 
 const MaxPageLimit = 1000
 
@@ -68,6 +76,7 @@ type Metadata struct {
 	parentID        string
 	customTitle     string
 	aiTitle         string
+	codexTreeOwner  string
 }
 type Result struct {
 	Metadata
@@ -347,7 +356,7 @@ func scanMode(ctx context.Context, executor sessionExecutor, paths []source, pro
 		}
 		registeredIdentities[identity] = append(registeredIdentities[identity], path)
 		p, found := observed[path]
-		if (!found && fullSet) || (found && (!p.stable || p.identity != identity || p.size != size || p.modifiedAt != modified || p.changedAt != changed || int64(p.priority) != priority || parser != ParserVersion)) {
+		if (!found && fullSet) || (found && (!p.stable || p.identity != identity || p.size != size || p.modifiedAt != modified || p.changedAt != changed || int64(p.priority) != priority || parser != sourceParserVersion(p.client))) {
 			changedPaths[path] = true
 		}
 	}
@@ -534,7 +543,7 @@ func PlanForCoordinator(ctx context.Context, db *sql.DB, home string, prepared [
 // observedUnchanged reports whether src's captured observation matches the
 // committed checkpoint; planning skips exactly these sources.
 func observedUnchanged(src source, state sourceState, path string) bool {
-	return state.path == path && src.stable && state.identity == src.identity && state.parserVersion == ParserVersion && src.size == state.size && state.modifiedAt == src.modifiedAt && state.changedAt == src.changedAt && state.priority == int64(src.priority)
+	return state.path == path && src.stable && state.identity == src.identity && state.parserVersion == sourceParserVersion(src.client) && src.size == state.size && state.modifiedAt == src.modifiedAt && state.changedAt == src.changedAt && state.priority == int64(src.priority)
 }
 
 func plannedReadRange(ctx context.Context, executor sessionExecutor, src source) (ingest.ReadRange, bool, error) {
@@ -568,7 +577,7 @@ func plannedReadRange(ctx context.Context, executor sessionExecutor, src source)
 			return ingest.ReadRange{End: src.size}, true, nil
 		}
 	}
-	appendOnly := found && state.identity == src.identity && state.parserVersion == ParserVersion && src.size > state.cursor && oldPrefix == anchor && tailMatches(path, state)
+	appendOnly := found && state.identity == src.identity && state.parserVersion == sourceParserVersion(src.client) && src.size > state.cursor && oldPrefix == anchor && tailMatches(path, state)
 	if appendOnly {
 		appendOnly, err = canAppendSession(ctx, executor, state, src.client)
 		if err != nil {
@@ -703,7 +712,7 @@ func commitUnchangedSessionCoverageTx(ctx context.Context, tx *sql.Tx, sources [
 			}
 		}
 		var cursor int64
-		if err = lookup.QueryRowContext(ctx, src.path, src.identity, src.size, ParserVersion, src.modifiedAt, src.changedAt).Scan(&cursor); errors.Is(err, sql.ErrNoRows) {
+		if err = lookup.QueryRowContext(ctx, src.path, src.identity, src.size, sourceParserVersion(src.client), src.modifiedAt, src.changedAt).Scan(&cursor); errors.Is(err, sql.ErrNoRows) {
 			// The checkpoint no longer matches the observation it covers.
 			return errUnchangedSetChanged
 		} else if err != nil {
@@ -754,7 +763,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		return sourceUpdate{}, false, ingest.SourceFailure(src.observed(), src.readError)
 	}
 	if src.native != nil {
-		return prepareAntigravity(ctx, executor, src)
+		return prepareAntigravity(ctx, executor, src, coordinator)
 	}
 	state, found, err := loadSource(ctx, executor, path)
 	if err != nil {
@@ -815,7 +824,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 			state.path = path
 		}
 	}
-	unchangedMetadata := found && update.movedFrom == "" && stable && state.identity == identity && state.parserVersion == ParserVersion && info.Size() == state.size && state.modifiedAt == info.ModTime().UnixNano() && state.changedAt == changedAt && state.priority == int64(src.priority)
+	unchangedMetadata := found && update.movedFrom == "" && stable && state.identity == identity && state.parserVersion == sourceParserVersion(src.client) && info.Size() == state.size && state.modifiedAt == info.ModTime().UnixNano() && state.changedAt == changedAt && state.priority == int64(src.priority)
 	if unchangedMetadata {
 		if coordinator != nil {
 			coordinator.Discard(path, ingest.ConsumerSession)
@@ -897,7 +906,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	}
 	oldAnchor, _, _ := ingest.UnpackPrefix(state.prefixHash)
 	update.sameGeneration = found && state.identity == identity && limit >= state.cursor && oldPrefix == oldAnchor && tailMatches(path, state)
-	update.appendOnly = !rebuildCaptured && update.sameGeneration && state.parserVersion == ParserVersion &&
+	update.appendOnly = !rebuildCaptured && update.sameGeneration && state.parserVersion == sourceParserVersion(src.client) &&
 		(limit > state.cursor || (update.movedFrom != "" && limit == state.cursor))
 	// An append may omit both session ID and cwd. Recover the established
 	// session from this source, never from another source or a filename.
@@ -1018,11 +1027,11 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	}
 	update.writeState = true
 	if sharedSource != nil {
-		update.state = sourceState{path: path, identity: identity, cursor: sharedSource.Size, size: sharedSource.Size, modifiedAt: sharedSource.ModifiedAt, changedAt: sharedSource.ChangedAt, prefixHash: prefix, priority: int64(src.priority), parserVersion: ParserVersion, partial: partial}
+		update.state = sourceState{path: path, identity: identity, cursor: sharedSource.Size, size: sharedSource.Size, modifiedAt: sharedSource.ModifiedAt, changedAt: sharedSource.ChangedAt, prefixHash: prefix, priority: int64(src.priority), parserVersion: sourceParserVersion(src.client), partial: partial}
 	} else if captured {
-		update.state = sourceState{path: path, identity: identity, cursor: src.size, size: src.size, modifiedAt: src.modifiedAt, changedAt: src.changedAt, prefixHash: prefix, priority: int64(src.priority), parserVersion: ParserVersion, partial: partial}
+		update.state = sourceState{path: path, identity: identity, cursor: src.size, size: src.size, modifiedAt: src.modifiedAt, changedAt: src.changedAt, prefixHash: prefix, priority: int64(src.priority), parserVersion: sourceParserVersion(src.client), partial: partial}
 	} else {
-		update.state = sourceState{path: path, identity: identity, cursor: info.Size(), size: info.Size(), modifiedAt: info.ModTime().UnixNano(), changedAt: changedAt, prefixHash: prefix, priority: int64(src.priority), parserVersion: ParserVersion, partial: partial}
+		update.state = sourceState{path: path, identity: identity, cursor: info.Size(), size: info.Size(), modifiedAt: info.ModTime().UnixNano(), changedAt: changedAt, prefixHash: prefix, priority: int64(src.priority), parserVersion: sourceParserVersion(src.client), partial: partial}
 	}
 	tail, err := fileTailHash(path, update.state.cursor)
 	if err != nil {
@@ -1046,7 +1055,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		current := ingest.PackPrefix(prefix, digest, len(partial) > 0)
 		update.state.prefixHash = ingest.PackSessionPrefix(current, update.state.identity, state.prefixHash, state.identity, update.appendOnly)
 	}
-	encoded, err := json.Marshal(parserContext{Metadata: previousMeta, ProjectPriority: previousMeta.projectPriority, Multi: multi})
+	encoded, err := json.Marshal(parserContext{Metadata: previousMeta, ProjectPriority: previousMeta.projectPriority, Multi: multi, CodexTreeOwner: previousMeta.codexTreeOwner})
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
@@ -1514,7 +1523,8 @@ type parserContext struct {
 	// Multi records that the source holds more than one session. Its context
 	// is the tail session's, which an append may extend only while it stays in
 	// that session: an earlier session reappearing needs its earlier metadata.
-	Multi bool `json:"multi,omitempty"`
+	Multi          bool   `json:"multi,omitempty"`
+	CodexTreeOwner string `json:"codex_tree_owner,omitempty"`
 }
 
 func parserContextMulti(encoded string) bool {
@@ -1528,6 +1538,7 @@ func decodeParserContext(encoded string) Metadata {
 		return Metadata{}
 	}
 	value.Metadata.projectPriority = value.ProjectPriority
+	value.Metadata.codexTreeOwner = value.CodexTreeOwner
 	return value.Metadata
 }
 
@@ -1573,10 +1584,11 @@ type sourceReducer struct {
 	byID         map[string]*Result
 	seed         Metadata
 	currentID    string
+	treeOwner    string
 }
 
 func newSourceReducer(client, path string, seed Metadata) *sourceReducer {
-	return &sourceReducer{client: client, path: path, seed: seed, currentID: seed.SessionID, byID: map[string]*Result{}}
+	return &sourceReducer{client: client, path: path, seed: seed, currentID: seed.SessionID, treeOwner: seed.codexTreeOwner, byID: map[string]*Result{}}
 }
 
 func (r *sourceReducer) consume(record ingest.Record) {
@@ -1599,6 +1611,7 @@ func (r *sourceReducer) consume(record ingest.Record) {
 		doc.SessionID = id
 	}
 	meta.SessionID = id
+	observeTreeOwner(r.client, record.Value, &r.treeOwner, &meta)
 	result := r.byID[id]
 	if result == nil {
 		result = &Result{Metadata: Metadata{Client: r.client, SessionID: id, SourcePath: r.path}}
@@ -1616,6 +1629,7 @@ func (r *sourceReducer) consume(record ingest.Record) {
 func (r *sourceReducer) results(contextMeta *Metadata) []Result {
 	if last := r.byID[r.currentID]; last != nil {
 		*contextMeta = last.Metadata
+		contextMeta.codexTreeOwner = r.treeOwner
 	}
 	fillProjects(r.client, r.path, r.byID)
 	out := make([]Result, 0, len(r.byID))
@@ -1670,56 +1684,21 @@ func parseContents(client, path string, contents, previous []byte, initial ...*M
 		return nil, data, nil
 	}
 	complete, partial := data[:last+1], append([]byte(nil), data[last+1:]...)
-	byID := map[string]*Result{}
 	var seed Metadata
 	if len(initial) > 0 {
 		seed = *initial[0]
 	}
-	currentID := seed.SessionID
+	reducer := newSourceReducer(client, filepath.Clean(path), seed)
 	for _, line := range bytes.Split(complete, []byte{'\n'}) {
-		var v map[string]any
-		if len(line) == 0 || json.Unmarshal(line, &v) != nil {
-			continue
-		}
-		id, doc, meta := extract(client, v, currentID)
-		if id != "" {
-			currentID = id
-		}
-		if id == "" {
-			id = currentID
-		}
-		if id == "" {
-			continue
-		}
-		if doc.Kind == "" {
-			doc = fixtureDocument(client, id, v)
-		}
-		if doc.SessionID == "" && doc.Kind != "" {
-			doc.SessionID = id
-		}
-		meta.SessionID = id
-		r := byID[id]
-		if r == nil {
-			r = &Result{Metadata: Metadata{Client: client, SessionID: id, SourcePath: filepath.Clean(path)}}
-			if id == seed.SessionID {
-				mergeMeta(&r.Metadata, seed)
-			}
-			byID[id] = r
-		}
-		mergeMeta(&r.Metadata, meta)
-		if doc.Kind != "" {
-			r.Documents = append(r.Documents, doc)
+		var value map[string]any
+		if len(line) != 0 && json.Unmarshal(line, &value) == nil {
+			reducer.consume(ingest.Record{Value: value})
 		}
 	}
-	if last := byID[currentID]; last != nil && len(initial) > 0 {
-		*initial[0] = last.Metadata
+	if len(initial) > 0 {
+		return reducer.results(initial[0]), partial, nil
 	}
-	fillProjects(client, path, byID)
-	out := make([]Result, 0, len(byID))
-	for _, r := range byID {
-		out = append(out, *r)
-	}
-	return out, partial, nil
+	return reducer.results(&seed), partial, nil
 }
 
 func parseFile(client, path string) ([]Result, error) {
@@ -1815,6 +1794,9 @@ func extractCodex(v map[string]any, fallback ...string) (string, Document, Metad
 	}
 	if id == "" && len(fallback) > 0 {
 		id = fallback[0]
+	}
+	if canonical := ingest.CodexThreadID(id); canonical != "" {
+		id = canonical
 	}
 	m := meta("codex", id, p, v)
 	m.facts = codexFacts(typ, p)
@@ -1972,7 +1954,11 @@ func mergeMeta(dst *Metadata, src Metadata) {
 	}
 	dst.FirstAt = earliestTime(dst.FirstAt, src.FirstAt)
 	dst.facts |= src.facts
-	dst.parentID = first(dst.parentID, src.parentID)
+	if src.facts&FactCodexTreeParent != 0 {
+		dst.parentID = src.parentID
+	} else {
+		dst.parentID = first(dst.parentID, src.parentID)
+	}
 	dst.customTitle, dst.aiTitle = first(src.customTitle, dst.customTitle), first(src.aiTitle, dst.aiTitle)
 	if src.LastAt > dst.LastAt {
 		dst.LastAt = src.LastAt
@@ -2025,11 +2011,11 @@ last_at=CASE WHEN
 	ELSE excluded.last_at>session_metadata.last_at END THEN excluded.last_at ELSE session_metadata.last_at END,
 record_facts=(session_metadata.record_facts|(excluded.record_facts&~1)) &
 	CASE WHEN excluded.project IN ('',session_metadata.project) THEN -1 ELSE ~? END,
-parent_id=CASE WHEN session_metadata.parent_id='' THEN excluded.parent_id ELSE session_metadata.parent_id END,
+parent_id=CASE WHEN (excluded.record_facts&?)<>0 OR session_metadata.parent_id='' THEN excluded.parent_id ELSE session_metadata.parent_id END,
 custom_title=CASE WHEN excluded.custom_title='' THEN session_metadata.custom_title ELSE excluded.custom_title END,
 ai_title=CASE WHEN excluded.ai_title='' THEN session_metadata.ai_title ELSE excluded.ai_title END`,
-		r.SourcePath, r.Client, r.SessionID, r.Project, r.Model, ParserVersion, r.FirstAt, r.LastAt,
-		int64(r.facts|FactsComplete), r.parentID, r.customTitle, r.aiTitle, int64(FactProjectWorktree))
+		r.SourcePath, r.Client, r.SessionID, r.Project, r.Model, sourceParserVersion(r.Client), r.FirstAt, r.LastAt,
+		int64(r.facts|FactsComplete), r.parentID, r.customTitle, r.aiTitle, int64(FactProjectWorktree), int64(FactCodexTreeParent))
 	return err
 }
 

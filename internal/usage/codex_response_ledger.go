@@ -1,0 +1,587 @@
+package usage
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/kitdine/agent-deck/internal/ingest"
+)
+
+const codexResponsePrefix = "codex:response:"
+const codexResponseConflict = "session_tree_response_conflict"
+
+const codexMeasuredSQL = `(e.event_key NOT GLOB 'codex:response:*' OR
+	COALESCE(json_extract(f.facts_json,'$.codex_rollout.measured'),1)=1)`
+const codexExecutionSQL = `(e.event_key NOT GLOB 'codex:response:*' OR
+	COALESCE(json_extract(f.facts_json,'$.codex_rollout.scope'),'execution')='execution')`
+
+func invocationReadClauses(supported, own bool) []string {
+	if !supported {
+		return nil
+	}
+	if own {
+		return []string{codexMeasuredSQL, codexExecutionSQL}
+	}
+	return []string{codexMeasuredSQL}
+}
+
+// Only allowlisted facts from a captured source generation enter this
+// evidence. The response digest is part of the event key. Source and
+// location are needed to retract just the superseded representation.
+type codexResponseCandidate struct {
+	Source, Thread, Turn, At, Role, Kind string
+	Requester, RootTurn, Model, Pair     string
+	Offset                               int64
+	Index                                int
+	Usage                                *codexTokenVector
+	Facts                                *RequestFacts
+	Compaction, Corroborated             bool
+}
+
+type codexResponseEvidence struct {
+	Scope           string                   `json:"scope"`
+	Measured        bool                     `json:"measured"`
+	Warning         string                   `json:"warning,omitempty"`
+	Representations []codexResponseCandidate `json:"representations"`
+}
+
+type codexLedgerRow struct {
+	key, session, turn, path, at string
+	offset                       int64
+	evidence                     codexResponseEvidence
+}
+
+func codexResponseDigest(key string) string {
+	s, ok := strings.CutPrefix(key, codexResponsePrefix)
+	if !ok {
+		return ""
+	}
+	digest, _, _ := strings.Cut(s, ":")
+	return digest
+}
+
+// Keep the digest first so all its independently scoped representations can
+// be looked up in the event_key index. A verified Guardian transfer uses the
+// requester key in either arrival order.
+func codexLedgerKey(digest, scope, thread string) string {
+	return codexResponsePrefix + digest + ":" + scope + ":" + thread
+}
+
+func codexCandidateOrder(a, b codexResponseCandidate) int {
+	if a.Source != b.Source {
+		return strings.Compare(b.Source, a.Source)
+	}
+	if a.Offset < b.Offset {
+		return -1
+	}
+	if a.Offset > b.Offset {
+		return 1
+	}
+	return strings.Compare(a.Kind, b.Kind)
+}
+
+func compactCodexCandidates(rows []codexResponseCandidate) []codexResponseCandidate {
+	slices.SortFunc(rows, codexCandidateOrder)
+	return slices.CompactFunc(rows, func(a, b codexResponseCandidate) bool {
+		return a.Source == b.Source && a.Offset == b.Offset && a.Kind == b.Kind
+	})
+}
+
+func codexMatchingRequester(execution, guardian codexResponseCandidate) bool {
+	return execution.Requester != "" && execution.Requester == guardian.Thread &&
+		execution.RootTurn != "" && execution.RootTurn == guardian.Turn
+}
+
+// chooseCodexMeasurement distinguishes evidence of occurrence from evidence
+// of an exact vector. Conflicting primary records need an independently
+// associated vote for a unique vector. Source and order never select tokens.
+func chooseCodexMeasurement(primary, proof []codexResponseCandidate) (codexResponseCandidate, bool) {
+	vectors, votes := map[codexTokenVector]bool{}, map[codexTokenVector]bool{}
+	for _, r := range primary {
+		if r.Usage != nil {
+			vectors[*r.Usage] = true
+			if r.Corroborated {
+				votes[*r.Usage] = true
+			}
+		}
+	}
+	if len(vectors) != 1 {
+		for _, vote := range proof {
+			if vote.Usage == nil || !vectors[*vote.Usage] {
+				continue
+			}
+			for _, r := range primary {
+				if r.Usage != nil && *r.Usage == *vote.Usage &&
+					(vote.Kind == codexGuardian && codexMatchingRequester(r, vote) ||
+						vote.Kind == codexRawProof && r.Source == vote.Source && r.Turn == vote.Turn) {
+					votes[*vote.Usage] = true
+				}
+			}
+		}
+		if len(votes) != 1 {
+			return primary[0], false
+		}
+		vectors = votes
+	}
+	var chosen codexResponseCandidate
+	for _, r := range primary {
+		if r.Usage != nil && vectors[*r.Usage] && (chosen.Usage == nil || chosen.Model == "" && r.Model != "") {
+			chosen = r
+		}
+	}
+	return chosen, chosen.Usage != nil
+}
+
+func codexLedgerEvent(key, scope string, r codexResponseCandidate, measured, warn bool, all []codexResponseCandidate) Event {
+	facts := RequestFacts{Source: "codex_jsonl", Association: "rollout_response", ObservedAt: r.At}
+	if measured && r.Facts != nil {
+		facts = *r.Facts
+	}
+	e := Event{Key: key, Client: "codex", SessionID: r.Thread, EventID: r.Turn, EventAt: r.At,
+		SourcePath: r.Source, SourceOffset: r.Offset, TurnIndex: r.Index, Facts: &facts}
+	if measured {
+		e.Model, e.Tokens = r.Model, r.Usage.tokens()
+	}
+	facts.codexResponse = &codexResponseEvidence{Scope: scope, Measured: measured, Representations: all}
+	if warn {
+		facts.codexResponse.Warning = codexResponseConflict
+	}
+	return e
+}
+
+func settleCodexResponse(digest string, candidates []codexResponseCandidate) []Event {
+	candidates = compactCodexCandidates(candidates)
+	executions := make(map[string][]codexResponseCandidate)
+	guardians := make(map[string][]codexResponseCandidate)
+	var proof []codexResponseCandidate
+	for _, r := range candidates {
+		switch r.Kind {
+		case codexExecution:
+			executions[r.Thread] = append(executions[r.Thread], r)
+		case codexGuardian:
+			guardians[r.Thread] = append(guardians[r.Thread], r)
+			proof = append(proof, r)
+		case codexRawProof:
+			proof = append(proof, r)
+		}
+	}
+
+	// An unlinked parent representation cannot stand for a second request
+	// when an execution of that response ID is already independently proven.
+	matches := make(map[string]string)
+	contested := make(map[string]bool)
+	for requester, parent := range guardians {
+		for thread, child := range executions {
+			for _, r := range child {
+				if !slices.ContainsFunc(parent, func(g codexResponseCandidate) bool { return codexMatchingRequester(r, g) }) {
+					continue
+				}
+				if prior := matches[requester]; prior != "" && prior != thread {
+					contested[requester] = true
+				}
+				matches[requester] = thread
+			}
+		}
+	}
+	var out []Event
+	reconciled := make(map[string]bool)
+	withoutOwner := make(map[string]bool)
+	for _, requester := range slices.Sorted(maps.Keys(guardians)) {
+		if !contested[requester] {
+			continue
+		}
+		var possible []codexResponseCandidate
+		var owners []string
+		for thread, child := range executions {
+			if withoutOwner[thread] {
+				continue
+			}
+			if !slices.ContainsFunc(child, func(r codexResponseCandidate) bool {
+				return slices.ContainsFunc(guardians[requester], func(g codexResponseCandidate) bool { return codexMatchingRequester(r, g) })
+			}) {
+				continue
+			}
+			owners = append(owners, thread)
+			possible = append(possible, child...)
+		}
+		if len(owners) < 2 {
+			continue
+		}
+		slices.SortFunc(possible, codexCandidateOrder)
+		r, measured := chooseCodexMeasurement(possible, nil)
+		// The requester is just a storage anchor. The scope tells readers
+		// this occurrence has no verified tree position.
+		anchor := guardians[requester][0]
+		anchor.Usage, anchor.Facts, anchor.Model = r.Usage, nil, ""
+		if measured && !slices.ContainsFunc(possible, func(other codexResponseCandidate) bool {
+			return other.Model != r.Model
+		}) {
+			anchor.Model = r.Model
+		}
+		out = append(out, codexLedgerEvent(codexLedgerKey(digest, codexGuardian, requester),
+			"unplaced", anchor, measured, true, candidates))
+		reconciled[requester] = true
+		for _, owner := range owners {
+			withoutOwner[owner] = true
+		}
+	}
+	for thread, rows := range executions {
+		if withoutOwner[thread] {
+			continue
+		}
+		r, measured := chooseCodexMeasurement(rows, proof)
+		scope, anchor := codexExecution, thread
+		for requester, matched := range matches {
+			if !contested[requester] && matched == thread && r.Requester == requester &&
+				slices.ContainsFunc(guardians[requester], func(g codexResponseCandidate) bool { return codexMatchingRequester(r, g) }) {
+				scope, anchor = codexGuardian, requester
+				reconciled[requester] = true
+				break
+			}
+		}
+		out = append(out, codexLedgerEvent(codexLedgerKey(digest, scope, anchor), codexExecution, r,
+			measured, !measured || r.Pair == "compaction_partial", candidates))
+	}
+	for requester, rows := range guardians {
+		if reconciled[requester] {
+			continue
+		}
+		r, measured := chooseCodexMeasurement(rows, nil)
+		measured = measured && len(executions) == 0 && len(guardians) == 1
+		out = append(out, codexLedgerEvent(codexLedgerKey(digest, codexGuardian, requester), codexGuardian, r,
+			measured, !measured, candidates))
+	}
+	slices.SortFunc(out, func(a, b Event) int { return strings.Compare(a.Key, b.Key) })
+	return out
+}
+
+// codexLedgerGroups uses the event_key index for each touched digest, without
+// querying separately for every response written to a busy rollout.
+func codexLedgerGroups(ctx context.Context, tx *sql.Tx, digests []string) (map[string][]codexLedgerRow, error) {
+	encoded, err := json.Marshal(digests)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT e.event_key,e.session_id,e.event_id,e.source_path,e.event_at,e.source_offset,p.facts_json
+FROM json_each(?) d
+CROSS JOIN usage_events e ON e.event_key >= 'codex:response:'||d.value||':' AND e.event_key < 'codex:response:'||d.value||':~'
+JOIN usage_request_facts p ON p.event_key=e.event_key
+ORDER BY e.event_key`, string(encoded))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	existing := make(map[string][]codexLedgerRow)
+	for rows.Next() {
+		var r codexLedgerRow
+		var raw string
+		if err = rows.Scan(&r.key, &r.session, &r.turn, &r.path, &r.at, &r.offset, &raw); err != nil {
+			return nil, err
+		}
+		var facts RequestFacts
+		if err = facts.Scan(raw); err != nil {
+			return nil, err
+		}
+		if facts.codexResponse == nil {
+			continue
+		}
+		r.evidence = *facts.codexResponse
+		digest := codexResponseDigest(r.key)
+		existing[digest] = append(existing[digest], r)
+	}
+	return existing, rows.Err()
+}
+
+func codexDigestsForSource(ctx context.Context, tx *sql.Tx, path string, alternatives bool) ([]string, error) {
+	// The usual ownership lookup uses the source index. In a replacement a
+	// losing representation can live in the surviving winner's facts.
+	query := `SELECT event_key FROM usage_events WHERE source_path=? AND event_key GLOB 'codex:response:*'`
+	args := []any{path}
+	if alternatives {
+		query += `
+UNION SELECT p.event_key FROM usage_request_facts p
+WHERE p.event_key GLOB 'codex:response:*'
+AND EXISTS(SELECT 1 FROM json_each(p.facts_json,'$.codex_rollout.representations')
+		WHERE json_extract(value,'$.Source')=?)`
+		args = append(args, path)
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var key string
+		if err = rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		out = append(out, codexResponseDigest(key))
+	}
+	return out, rows.Err()
+}
+
+// Once the cursor has dropped pending turn digests, use committed execution
+// representations to confirm a match before replaying the source. A response
+// can be stored under another source's ledger row.
+func (c *codexSourceReducer) checkPendingContextOverflow(ctx context.Context, q usageQueryer, prefix int64) error {
+	if !c.fromCursor || c.revisit || !c.state.codexRollout.PendingContextOverflow || len(c.contexts) == 0 {
+		return nil
+	}
+	turns, err := json.Marshal(slices.Sorted(maps.Keys(c.contexts)))
+	if err != nil {
+		return err
+	}
+	source, err := json.Marshal(c.path)
+	if err != nil {
+		return err
+	}
+	return q.QueryRowContext(ctx, `SELECT EXISTS(
+SELECT 1 FROM usage_request_facts p
+CROSS JOIN json_each(p.facts_json,'$.codex_rollout.representations') r
+WHERE p.event_key GLOB 'codex:response:*' AND instr(p.facts_json,?)>0
+AND json_extract(r.value,'$.Source')=? AND json_extract(r.value,'$.Offset')<?
+AND json_extract(r.value,'$.Kind')='execution'
+AND json_extract(r.value,'$.Turn') IN (SELECT value FROM json_each(?))
+AND (json_extract(r.value,'$.Index')=0
+  OR (json_extract(r.value,'$.Model')='' AND NOT json_extract(r.value,'$.Compaction')))
+)`, string(source), c.path, prefix, string(turns)).Scan(&c.revisit)
+}
+
+func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, affected map[string][2]string) error {
+	responses := p.codexResponses
+	if p.reset && p.checkpoint.parserVersion >= codexRolloutOwnershipVersion {
+		// A whole reread replaces everything this source published. A response
+		// the reread no longer yields has to be settled again without it, for
+		// an in-place reread (a boundary found on append, a parser upgrade, a
+		// rebuild) as much as for a rewritten source. The rows this source
+		// owns are found by its path. A representation it lost to another
+		// source's row takes a scan of every response, done only where one
+		// source changes what it yields: a rewrite, or a reread its own
+		// records called for. A rebuild or a parser upgrade rereads every
+		// source and would pay that scan once per source.
+		digests, err := codexDigestsForSource(ctx, tx, p.entry.Path, p.sourceMutated || p.codexReread)
+		if err != nil {
+			return err
+		}
+		for _, digest := range digests {
+			if _, present := responses[digest]; !present {
+				responses[digest] = nil
+			}
+		}
+	}
+	if len(responses) == 0 {
+		return nil
+	}
+	digests := slices.Sorted(maps.Keys(responses))
+	groups, err := codexLedgerGroups(ctx, tx, digests)
+	if err != nil {
+		return err
+	}
+	var fresh []Event
+	for _, digest := range digests {
+		existing, pending := groups[digest], responses[digest]
+		tailPair := p.codexTailPair
+		tailApplied := false
+		for _, row := range existing {
+			for _, prior := range row.evidence.Representations {
+				if !p.reset || prior.Source != p.entry.Path {
+					if tailPair != nil && tailPair.Digest == digest && prior.Source == p.entry.Path &&
+						prior.Offset == tailPair.Offset && prior.Kind == codexExecution {
+						prior.Pair, prior.Corroborated = "dual", tailPair.Corroborated
+						if prior.Model == "" {
+							prior.Model = tailPair.Model
+						}
+						tailApplied = true
+					}
+					pending = append(pending, prior)
+				}
+			}
+		}
+		if tailPair != nil && tailPair.Digest == digest && !tailApplied {
+			// Never suppress a legacy measurement if its committed companion
+			// disappeared since that source checkpoint was published.
+			return ingest.SourceFailure(p.entry.source(), errUsageSourceChanged)
+		}
+		settled := settleCodexResponse(digest, pending)
+		if !p.found && len(existing) == 0 {
+			fresh = append(fresh, settled...)
+			continue
+		}
+		if err = publishCodexLedger(ctx, tx, existing, settled, affected, p.r); err != nil {
+			return err
+		}
+	}
+	if len(fresh) > 0 {
+		handled, imported, updated, err := publishColdSource(ctx, tx, p.entry.Path, fresh, nil)
+		if err != nil {
+			return err
+		}
+		if !handled {
+			return publishCodexLedger(ctx, tx, nil, fresh, affected, p.r)
+		}
+		p.r["imported"] += imported
+		p.r["updated"] += updated
+		p.r["replaced"] += updated
+		for _, e := range fresh {
+			affected["codex\x00"+e.SessionID] = [2]string{"codex", e.SessionID}
+		}
+	}
+	return nil
+}
+
+// Once discovery confirms a missing source, use a surviving representation
+// if it can independently carry the same response. Keep already collected
+// history when no alternative exists, as for other rollout records.
+func retireMissingCodexRepresentations(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT substr(p.event_key,?,64)
+FROM usage_source_files s CROSS JOIN usage_request_facts p
+WHERE s.changed_at=-1 AND p.event_key GLOB 'codex:response:*'
+AND json_array_length(p.facts_json,'$.codex_rollout.representations')>1
+AND EXISTS (SELECT 1 FROM json_each(p.facts_json,'$.codex_rollout.representations')
+	WHERE json_extract(value,'$.Source')=s.path)`, len(codexResponsePrefix)+1)
+	if err != nil {
+		return err
+	}
+	var digests []string
+	for rows.Next() {
+		var digest string
+		if err = rows.Scan(&digest); err != nil {
+			rows.Close()
+			return err
+		}
+		digests = append(digests, digest)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(digests) == 0 {
+		return nil
+	}
+	groups, err := codexLedgerGroups(ctx, tx, digests)
+	if err != nil {
+		return err
+	}
+	affected := map[string][2]string{}
+	sourceLive := map[string]bool{}
+	for _, digest := range digests {
+		existing := groups[digest]
+		var candidates []codexResponseCandidate
+		for _, old := range existing {
+			candidates = append(candidates, old.evidence.Representations...)
+		}
+		candidates = compactCodexCandidates(candidates)
+		for _, r := range candidates {
+			if _, known := sourceLive[r.Source]; !known {
+				var live bool
+				if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_source_files WHERE path=? AND changed_at>=0)`, r.Source).Scan(&live); err != nil {
+					return err
+				}
+				sourceLive[r.Source] = live
+			}
+		}
+		keep := make([]codexResponseCandidate, 0, len(candidates))
+		for _, r := range candidates {
+			if sourceLive[r.Source] || !slices.ContainsFunc(candidates, func(other codexResponseCandidate) bool {
+				return sourceLive[other.Source] && other.Usage != nil &&
+					(other.Kind == r.Kind && other.Thread == r.Thread ||
+						other.Kind == codexGuardian && r.Kind == codexExecution && codexMatchingRequester(r, other) ||
+						r.Kind == codexGuardian && other.Kind == codexExecution && codexMatchingRequester(other, r))
+			}) {
+				keep = append(keep, r)
+			}
+		}
+		if len(keep) < len(candidates) {
+			if err = publishCodexLedger(ctx, tx, existing, settleCodexResponse(digest, keep), affected, map[string]int{}); err != nil {
+				return err
+			}
+		}
+	}
+	return rebuildSessions(ctx, tx, affected)
+}
+
+func publishCodexLedger(ctx context.Context, tx *sql.Tx, existing []codexLedgerRow, events []Event, affected map[string][2]string, stats map[string]int) error {
+	old := make(map[string]codexLedgerRow, len(existing))
+	for _, row := range existing {
+		old[row.key] = row
+		affected["codex\x00"+row.session] = [2]string{"codex", row.session}
+		if !slices.ContainsFunc(events, func(e Event) bool { return e.Key == row.key }) {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM usage_events WHERE event_key=?", row.key); err != nil {
+				return err
+			}
+		}
+	}
+	for _, e := range events {
+		prior, exists := old[e.Key]
+		move := exists && (prior.path != e.SourcePath || prior.session != e.SessionID || prior.turn != e.EventID ||
+			prior.at != e.EventAt || prior.offset != e.SourceOffset || prior.evidence.Scope != e.Facts.codexResponse.Scope ||
+			prior.evidence.Measured != e.Facts.codexResponse.Measured)
+		if move {
+			// A source/owner move must not carry the old run's channel.
+			if _, err := tx.ExecContext(ctx, "DELETE FROM usage_run_bindings WHERE event_key=?", e.Key); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE usage_events
+SET session_id=?,event_id=?,run_id=NULL WHERE event_key=?`, e.SessionID, e.EventID, e.Key); err != nil {
+				return err
+			}
+		}
+		rowChanged, factsChanged, err := upsertCodexLedgerEvent(ctx, tx, e)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			stats["imported"]++
+		} else if rowChanged || factsChanged || move {
+			// replaced counts every event updated counts, a change that only
+			// completes its facts included; whole-source rereads are added
+			// once per source where the reread is decided.
+			stats["updated"]++
+			stats["replaced"]++
+		}
+		if (!exists || move) && e.Facts.codexResponse.Measured && e.Facts.codexResponse.Scope == codexExecution {
+			if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO usage_run_bindings(event_key,run_id)
+SELECT ?,s.run_id FROM usage_run_sources s JOIN usage_runs r ON r.id=s.run_id AND r.client='codex'
+WHERE s.path=? AND ? >= s.start_offset AND ? < s.end_offset
+AND (s.start_hash<>'' OR rtrim(?,'Z')>=rtrim(r.started_at,'Z'))
+ORDER BY s.run_id LIMIT 1`, e.Key, e.SourcePath, e.SourceOffset, e.SourceOffset, e.EventAt); err != nil {
+				return err
+			}
+		}
+		affected["codex\x00"+e.SessionID] = [2]string{"codex", e.SessionID}
+	}
+	return nil
+}
+
+// The digest already has a settled owner. Generic upsert's physical-path
+// priority applies to duplicate legacy files, not to response attribution.
+func upsertCodexLedgerEvent(ctx context.Context, tx *sql.Tx, e Event) (rowChanged, factsChanged bool, err error) {
+	raw, err := encodeRequestFacts(e)
+	if err != nil {
+		return false, false, err
+	}
+	result, err := tx.ExecContext(ctx, upsertUsageEventSQL, usageEventValues(e)...)
+	if err != nil {
+		return false, false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, false, err
+	}
+	prior := sql.NullString{}
+	err = tx.QueryRowContext(ctx, "SELECT facts_json FROM usage_request_facts WHERE event_key=?", e.Key).Scan(&prior)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, false, err
+	}
+	if prior != raw {
+		_, err = tx.ExecContext(ctx, upsertRequestFactsSQL, e.Key, raw.String)
+	}
+	return n > 0, prior != raw, err
+}

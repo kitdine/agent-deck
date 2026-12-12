@@ -12,17 +12,12 @@ const codexSignalCursorPrefix = "codex-signal-cursor:"
 // is next seen.
 const replayParserVersion = -1
 
-func usageParserOutdated(version int) bool {
-	return version != ParserVersion && version != 9
-}
-
-// The v9-to-v10 change affects only Codex pricing facts.
-func sourceNeedsPricingReplay(client string, version int, changed bool) bool {
-	return usageParserOutdated(version) || client == "codex" && version == 9 && changed
+func usageParserOutdated(client string, version int) bool {
+	return version != ParserVersion && (client == "codex" || version < 9 || version >= ParserVersion)
 }
 
 func factsOnlyUpgrade(client string, version int) bool {
-	return version == 8 || client == "claude" && version == 7 || client == "codex" && version == 9
+	return client != "codex" && (version == 8 || client == "claude" && version == 7)
 }
 
 // Like the Claude pending marker, this is private source-cursor metadata, not
@@ -35,6 +30,7 @@ type codexSignalCursor struct {
 	AwaitingContext bool                `json:"awaiting_context"`
 	ProducerVersion string              `json:"producer_version,omitempty"`
 	Pricing         *codexPricingCursor `json:"pricing,omitempty"`
+	Rollout         *codexRolloutCursor `json:"rollout,omitempty"`
 }
 
 func restoreCodexSignalCursor(state *parseState) (bool, error) {
@@ -53,6 +49,9 @@ func restoreCodexSignalCursor(state *parseState) (bool, error) {
 	if cursor.Pricing != nil {
 		state.codexPricing = *cursor.Pricing
 	}
+	if cursor.Rollout != nil {
+		state.codexRollout = *cursor.Rollout
+	}
 	state.codexOutput, state.codexAwaitingContext, state.codexHasSignal = cursor.Output, cursor.AwaitingContext, true
 	return true, nil
 }
@@ -60,7 +59,8 @@ func restoreCodexSignalCursor(state *parseState) (bool, error) {
 func storedCodexTurn(state parseState) string {
 	// A context may be captured in a scan before its first user message. Its
 	// index must survive even when no pending/classified signal exists yet.
-	if !state.codexHasSignal && state.turn == "" && state.codexProducerVersion == "" && state.codexPricing == (codexPricingCursor{}) {
+	if !state.codexHasSignal && state.turn == "" && state.codexProducerVersion == "" && state.codexPricing == (codexPricingCursor{}) &&
+		state.codexRollout.Meta.Owner == "" {
 		return state.turn
 	}
 	// All fields are supported JSON primitives; the message reduction remains
@@ -71,6 +71,9 @@ func storedCodexTurn(state parseState) string {
 	}
 	if state.codexPricing != (codexPricingCursor{}) {
 		cursor.Pricing = &state.codexPricing
+	}
+	if state.codexRollout.Meta.Owner != "" {
+		cursor.Rollout = &state.codexRollout
 	}
 	data, _ := json.Marshal(cursor)
 	return codexSignalCursorPrefix + string(data)

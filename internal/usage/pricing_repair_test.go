@@ -390,18 +390,14 @@ func TestModelsDevSharedPlanRequiresCoveredPrefix(t *testing.T) {
 	if _, err := s.Scan(ctx); err != nil {
 		t.Fatal(err)
 	}
+	assertStableUsageScan(t, s)
 	if _, err := s.Store.Exec(ctx, `UPDATE usage_source_files SET parser_version=9 WHERE path=?`, path); err != nil {
 		t.Fatal(err)
 	}
 	stable, err := s.Inventory(ctx)
-	if err != nil || len(stable.Entries) != 1 {
-		t.Fatalf("stable inventory: %+v %v", stable, err)
+	if err != nil || !slices.Equal(stable.Mutated, []string{path}) || !stable.ParserVersionReread {
+		t.Fatalf("v9 source needs a full shared plan for its attribution upgrade: %+v %v", stable, err)
 	}
-	prepared, err := s.prepareSource(ctx, stable.Entries[0], false, nil)
-	if err != nil || !prepared.unchanged {
-		t.Fatalf("unchanged v9 source reopened: %+v %v", prepared, err)
-	}
-	prepared.close()
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		t.Fatal(err)
@@ -432,13 +428,23 @@ func TestModelsDevSharedPlanRequiresCoveredPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	coord.Start(ctx)
-	prepared, err = s.prepareSource(ctx, inventory.Entries[0], false, coord)
+	prepared, err := s.prepareSource(ctx, inventory.Entries[0], false, coord)
 	if prepared != nil {
-		defer prepared.close()
+		prepared.close()
 	}
 	if !errors.Is(err, errUsageSourceChanged) {
 		t.Fatalf("short plan accepted: %+v %v", prepared, err)
 	}
+	if still, err := loadUsageCheckpoint(ctx, s.Store.DB, path); err != nil || still != checkpoint {
+		t.Fatalf("rejected range changed the committed checkpoint: %v", err)
+	}
+	if got := scanUsageWithSharedPlan(t, s); got["replaced"] != 1 || got["source_resets"] != 0 {
+		t.Fatalf("covered upgrade did not replay the source exactly once: %v", got)
+	}
+	if current, err := loadUsageCheckpoint(ctx, s.Store.DB, path); err != nil || current.parserVersion != ParserVersion || current.cursor != source.Size {
+		t.Fatalf("covered upgrade did not publish the final cursor: %+v %v", current, err)
+	}
+	assertStableUsageScan(t, s)
 }
 
 func TestModelsDevDiagnosticsUsesPaidGuardianRoute(t *testing.T) {

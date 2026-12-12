@@ -38,6 +38,7 @@ INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,inp
 ('b','codex','shared','b','2026-11-01T04:30:00Z','gpt-5',17,2,'f',1),
 ('c','codex','shared','c','2026-11-01T06:30:00Z','gpt-5',23,3,'f',2),
 ('d','claude','shared','d','2026-11-01T07:30:00Z','unknown',31,4,'g',0)`)
+	seedVerifiedCodexRoots(t, db, "shared")
 	check := func(name string, wantReads int64) PresentationReport {
 		t.Helper()
 		full, err := s.Presentation(ctx, now, location)

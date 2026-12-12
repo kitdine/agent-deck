@@ -22,9 +22,12 @@ import (
 )
 
 const (
-	derivedSnapshotCacheFilename         = "desktop-derived-cache.json"
-	derivedSnapshotCacheVersion          = 1
-	derivedSnapshotCacheAlgorithmVersion = 3
+	derivedSnapshotCacheFilename = "desktop-derived-cache.json"
+	derivedSnapshotCacheVersion  = 1
+	// derivedSnapshotCacheAlgorithmVersion changes when the same inputs
+	// produce a different payload. Version 4 carries the tree warnings that
+	// earlier payloads omitted, such as session_tree_response_conflict.
+	derivedSnapshotCacheAlgorithmVersion = 4
 	derivedSnapshotCacheMaxBytes         = 8 << 20
 	derivedSnapshotCacheLockWait         = time.Second
 )
@@ -42,6 +45,7 @@ type derivedSnapshotCacheHeader struct {
 	UsageParserVersion   int    `json:"usage_parser_version"`
 	CompiledPricing      string `json:"compiled_pricing"`
 	SessionParserVersion int    `json:"session_parser_version"`
+	TreeIndex            string `json:"tree_index"`
 	Epoch                int64  `json:"epoch"`
 	Revision             int64  `json:"revision"`
 	Timezone             string `json:"timezone"`
@@ -133,6 +137,10 @@ func (s Service) derivedSnapshotCacheHeader(ctx context.Context, core *store.Sto
 	if err != nil {
 		return derivedSnapshotCacheHeader{}, err
 	}
+	treeIndex, err := s.derivedSnapshotTreeIndex(ctx)
+	if err != nil {
+		return derivedSnapshotCacheHeader{}, err
+	}
 	return derivedSnapshotCacheHeader{
 		CompiledPricing:      compiledPricing,
 		Version:              derivedSnapshotCacheVersion,
@@ -142,6 +150,7 @@ func (s Service) derivedSnapshotCacheHeader(ctx context.Context, core *store.Sto
 		SchemaVersion:        generation.SchemaVersion,
 		UsageParserVersion:   usage.ParserVersion,
 		SessionParserVersion: session.ParserVersion,
+		TreeIndex:            treeIndex,
 		Epoch:                generation.Epoch,
 		Revision:             generation.Revision,
 		Timezone:             location.String(),
@@ -150,6 +159,24 @@ func (s Service) derivedSnapshotCacheHeader(ctx context.Context, core *store.Sto
 		CreatedAt:            now.UTC().Format(time.RFC3339Nano),
 		ValidUntil:           validUntil.UTC().Format(time.RFC3339Nano),
 	}, nil
+}
+
+// Root counts in the existing usage presentation also depend on the index.
+// An absent index has a deliberate core-only value. An unreadable index
+// cannot validate a reusable cache entry.
+func (s Service) derivedSnapshotTreeIndex(ctx context.Context) (string, error) {
+	_, err := os.Lstat(filepath.Join(s.StateRoot, "sessions.sqlite3"))
+	if errors.Is(err, os.ErrNotExist) {
+		return "absent", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	generation, err := store.VerifyServingGeneration(ctx, s.StateRoot)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d:%d", generation.SessionEpoch, generation.SessionRevision), nil
 }
 
 func derivedSnapshotDatabaseIdentity(path string) (string, error) {
@@ -223,10 +250,16 @@ func (s Service) loadDerivedSnapshotCache(ctx context.Context, core *store.Store
 	if err != nil || after.Dirty || after.Epoch != generation.Epoch || after.Revision != generation.Revision {
 		return derivedSnapshotCachePayload{}, false
 	}
+	if actual, err := s.derivedSnapshotTreeIndex(ctx); err != nil || actual != header.TreeIndex {
+		return derivedSnapshotCachePayload{}, false
+	}
 	return document.Payload, true
 }
 
 func derivedSnapshotCacheHeaderMatches(actual, expected derivedSnapshotCacheHeader, now time.Time) bool {
+	if actual.TreeIndex != expected.TreeIndex {
+		return false
+	}
 	if actual.Version != expected.Version || actual.AlgorithmVersion != expected.AlgorithmVersion || actual.WireVersion != expected.WireVersion || actual.DatabaseIdentity != expected.DatabaseIdentity || actual.SchemaVersion != expected.SchemaVersion || actual.UsageParserVersion != expected.UsageParserVersion || actual.CompiledPricing != expected.CompiledPricing || actual.SessionParserVersion != expected.SessionParserVersion || actual.Epoch != expected.Epoch || actual.Revision != expected.Revision || actual.Timezone != expected.Timezone || actual.WindowStart != expected.WindowStart || actual.WindowEnd != expected.WindowEnd {
 		return false
 	}
@@ -437,7 +470,7 @@ func (s Service) PublishDerivedSnapshotCache(ctx context.Context, wireVersion in
 	if err != nil {
 		return err
 	}
-	if beforeHeader.Timezone != header.Timezone || beforeHeader.WindowStart != header.WindowStart || beforeHeader.WindowEnd != header.WindowEnd || !now.Before(parseDerivedSnapshotCacheValidUntil(beforeHeader)) {
+	if beforeHeader.TreeIndex != header.TreeIndex || beforeHeader.Timezone != header.Timezone || beforeHeader.WindowStart != header.WindowStart || beforeHeader.WindowEnd != header.WindowEnd || !now.Before(parseDerivedSnapshotCacheValidUntil(beforeHeader)) {
 		return ErrDerivedSnapshotCacheChanged
 	}
 	contents, err := encodeDerivedSnapshotCache(header, payload)
@@ -453,6 +486,10 @@ func (s Service) PublishDerivedSnapshotCache(ctx context.Context, wireVersion in
 		if err != nil {
 			return err
 		}
+		return ErrDerivedSnapshotCacheChanged
+	}
+	if actual, err := s.derivedSnapshotTreeIndex(ctx); err != nil || actual != header.TreeIndex {
+		_ = os.Remove(s.derivedSnapshotCachePath())
 		return ErrDerivedSnapshotCacheChanged
 	}
 	return nil

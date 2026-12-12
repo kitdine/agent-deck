@@ -192,6 +192,9 @@ type Options struct {
 	Budget       int64
 	Open         func(string) (sourceFile, error)
 	RequirePlans bool
+
+	// AntigravityMetrics overrides Metrics for Antigravity record streams when set.
+	AntigravityMetrics *Metrics
 }
 
 // ReadRange is a validated byte interval needed by one domain. The coordinator
@@ -258,19 +261,29 @@ func PlanHidden(home string, sources []Source, known []string) ([]Source, []stri
 	for _, source := range sources {
 		observed[source.Path] = source.ReadError != nil
 	}
+	var agPaths platform.AntigravityPaths
+	var agOK, agRootRecorded bool
+	if len(known) > 0 {
+		if paths, err := platform.NewAntigravityPaths(home); err == nil {
+			agPaths, agOK = paths, true
+			agRootRecorded = antigravityRootRecorded(paths, observed)
+		}
+	}
 	for _, path := range known {
 		if _, seen := observed[path]; seen {
 			continue
 		}
-		if paths, id, ok := antigravityLogicalPath(home, path); ok {
-			gone := antigravitySourceGone(paths, id, observed)
-			if gone {
-				removals = append(removals, path)
-			} else {
-				sources = append(sources, antigravityUnreadable(path, errAntigravitySummary))
+		if agOK {
+			if id, ok := antigravityLogicalPath(agPaths, path); ok {
+				gone := antigravitySourceGone(agPaths, id, agRootRecorded)
+				if gone {
+					removals = append(removals, path)
+				} else {
+					sources = append(sources, antigravityHeld(agPaths, path, id, agRootRecorded))
+				}
+				observed[path] = !gone
+				continue
 			}
-			observed[path] = !gone
-			continue
 		}
 		root := sourceRoot(home, path)
 		if root.client == "" || unlisted(root.client, path, observed) {
@@ -449,7 +462,9 @@ type streamEntry struct {
 }
 
 type Coordinator struct {
-	metrics *Metrics
+	metrics            *Metrics
+	antigravityMetrics *Metrics
+
 	mu      sync.RWMutex
 	sources []Source
 	entries map[string]*streamEntry
@@ -502,7 +517,18 @@ func NewCoordinator(sources []Source, options Options) *Coordinator {
 			skipped:  map[string]bool{}, planned: map[string]ReadRange{}, planningComplete: map[string]bool{}, allSkipped: make(chan struct{}), finished: make(chan struct{}),
 		}
 	}
-	return &Coordinator{metrics: options.Metrics, sources: ordered, entries: entries, active: map[string]bool{ConsumerUsage: true, ConsumerSession: true}, doneCh: map[string]chan struct{}{ConsumerUsage: make(chan struct{}), ConsumerSession: make(chan struct{})}, budget: budget, workers: workers, open: open, wake: make(chan struct{}, 1), done: make(chan struct{}), planning: options.RequirePlans, sealed: map[string]bool{}, planReady: make(chan struct{}), released: make(chan struct{})}
+	antigravityMetrics := options.AntigravityMetrics
+	if antigravityMetrics == nil {
+		antigravityMetrics = options.Metrics
+	}
+	return &Coordinator{
+		metrics: options.Metrics, antigravityMetrics: antigravityMetrics,
+		sources: ordered, entries: entries,
+		active: map[string]bool{ConsumerUsage: true, ConsumerSession: true},
+		doneCh: map[string]chan struct{}{ConsumerUsage: make(chan struct{}), ConsumerSession: make(chan struct{})},
+		budget: budget, workers: workers, open: open, wake: make(chan struct{}, 1), done: make(chan struct{}),
+		planning: options.RequirePlans, sealed: map[string]bool{}, planReady: make(chan struct{}), released: make(chan struct{}),
+	}
 }
 
 func (c *Coordinator) Start(parent context.Context) {

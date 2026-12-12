@@ -68,6 +68,7 @@ enum AgentDeckMain {
 		"com.kitdine.agentdeck.widget.trust",
 		"com.kitdine.agentdeck.widget.rhythm",
 		"com.kitdine.agentdeck.widget.quota",
+		"com.kitdine.agentdeck.widget.clientComparison",
 	]
 
 	static func main() {

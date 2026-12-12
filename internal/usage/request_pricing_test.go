@@ -171,6 +171,8 @@ VALUES('codex','s','2026-11-20T23:59:00Z','official','1',0,'SessionStart','fixtu
 	}
 	legacyAfter, err := s.SessionUsageSummary(ctx, "codex", "s")
 	legacyAfter.Pricing, legacyBefore.Pricing = nil, nil
+	// The v1 representation excludes the internal tree and its generation.
+	legacyAfter.SessionTree, legacyBefore.SessionTree = nil, nil
 	if err != nil || !reflect.DeepEqual(legacyAfter, legacyBefore) {
 		t.Fatalf("v1 session output changed: %+v (%v)", legacyAfter, err)
 	}

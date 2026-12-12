@@ -1,7 +1,7 @@
 ---
 status: active
-version: 46
-updated: 2026-12-07
+version: 49
+updated: 2026-12-11
 created: 2026-07-14
 ---
 
@@ -1412,23 +1412,44 @@ health group these sources by category and reason, with a count and without
 transcript text.
 
 **Antigravity sources.** Antigravity usage and sessions come from three native
-roots under the confirmed physical home: `.gemini/antigravity-cli` (CLI),
-`.gemini/antigravity` (App 2.0), and `.gemini/antigravity-ide` (IDE). Admission
+roots under the confirmed physical home—`.gemini/antigravity-cli` (CLI),
+`.gemini/antigravity` (App 2.0), and `.gemini/antigravity-ide` (IDE)—plus each
+T3 ACP instance root at `.t3/userdata/providers/antigravity/<instance>/antigravity-acp`.
+ACP instances are enumerated afresh on every discovery, deletion check, and
+watch fingerprint by listing direct entries of
+`.t3/userdata/providers/antigravity` without following links; instance directory
+names must be 1–128 characters from `[A-Za-z0-9._-]` not starting with `.`,
+entries are capped at 256 (exceeding the cap reads no ACP root and marks partial
+coverage), and admitted ACP roots are capped at 64 in ascending name order
+(exceeding the cap reads the first 64 and marks partial coverage). Admission
 walks each component from the home directory and rejects empty components,
 `..`, symbolic links, unexpected file types, out-of-bounds targets, and roots
-chosen through `GEMINI_HOME`, `ANTIGRAVITY_*`, or `AGY_*`; it rechecks on open.
-Only the named files are read. The standalone Gemini CLI's top-level settings,
-credentials, accounts, state, projects, and trusted-folder files and anything
-resolving into a T3 ACP root are excluded. The conversation database is used
-only to complete transcript responses under the rules below. Each root's
-`conversation_summaries.db` is read through a read-only
-snapshot of explicit columns of `conversation_summaries`; the main file and
-existing `-wal`/`-shm` sidecars pass the same admission, no sidecar is created
-and no checkpoint runs, and an active database without a trusted sidecar is
-temporarily unreadable rather than opened `immutable`. An `app_data_dir` value
-may name a root by its absolute path or its fixed directory name, such as
-`antigravity-cli`. Both forms resolve to an admitted root under the physical
-home. Calls come from
+chosen through `GEMINI_HOME`, `ANTIGRAVITY_*`, `AGY_*`, or `T3CODE_HOME`; it
+rechecks on open. Only the named files are read: inside an ACP root only
+`conversation_summaries.db` (and existing `-wal`/`-shm` sidecars),
+`brain/<conversation_id>/.system_generated/logs/{transcript.jsonl,transcript_full.jsonl}`,
+and `conversations/<conversation_id>.db` (and sidecars) for completion are
+admitted. The standalone Gemini CLI's top-level settings, credentials, accounts,
+state, projects, and trusted-folder files, and all T3 or ACP content outside
+that allowlist (including ACP `settings.json`, `cache/`, `installation_id`,
+`daemon/`, `mcp/`, `log/`, and sibling T3 state), are excluded. Root-level
+unreadable records for ACP use a fixed container-level record key
+(`.agentdeck-acp/antigravity-acp` under the container) for container issues and
+an irreversible instance-level record key derived from the instance entry's
+normalized device and inode (without the instance directory name) for instance
+issues, so the instance directory name never enters derived storage,
+diagnostics, or backups.
+The conversation database is used only to complete transcript responses under
+the rules below. Each root's `conversation_summaries.db` is read through a
+read-only snapshot of explicit columns of `conversation_summaries`; the main
+file and existing `-wal`/`-shm` sidecars pass the same admission, no sidecar is
+created and no checkpoint runs, and an active database without a trusted sidecar
+is temporarily unreadable rather than opened `immutable`. An `app_data_dir`
+value in a native summary may be empty or name an admitted native root by its
+absolute path or its fixed directory name, such as `antigravity-cli`, and cannot
+target an ACP root; in an ACP summary it may be empty, `antigravity-acp`, or
+that root's own absolute path, resolving only to that root, and any other value
+makes that summary database unreadable. Calls come from
 `<app-data-dir>/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`;
 the sibling `transcript_full.jsonl` is used only when the main log is
 unavailable and its shape is recognized, and to recover torn lines as described
@@ -1468,7 +1489,8 @@ Each valid `PLANNER_RESPONSE` step is one call keyed by
 `antigravity\x00<conversation_id>\x00<step_index>`, independent of root, log
 file, offset, or mtime, so copies across roots, the main/fallback handover, and
 replays count once; among copies the main log wins, then CLI, App, IDE, then
-the canonical path. `CHECKPOINT` totals are never usage events. A call keeps
+admitted ACP instances in ascending instance-directory name order, then the
+canonical path. `CHECKPOINT` totals are never usage events. A call keeps
 its raw model, UTC `created_at`, and verified non-negative tokens: plain input
 is `input_tokens`, cache read is `cache_read_tokens`, output is
 `output_tokens`, and cache write is zero; logical input and the context band
@@ -1544,10 +1566,19 @@ existing work-signal categories: `read_file`, `view_file`,
 `other`. Raw arguments, commands, paths, and results are discarded after the
 salted file digest is derived. A change to a summary, sidecar, or log during a
 read does not advance the cursor and marks partial coverage. A source removed
-by `agy conversations clean|compact` or by hand leaves the session index only
-when every admitted location confirms the removal; confirmed historical usage
-and pricing evidence stay, and a temporarily unreadable source keeps its
-previous facts. Usage, session, and extension readers accept `antigravity`
+by `agy conversations clean|compact`, by hand, or by deleting an ACP instance
+leaves the session index only when the round has no Antigravity root-level
+unreadable record, a fresh root enumeration at removal time is complete without
+issues or truncation, every enumerated root confirms both logs and summary rows
+are absent, and the deletion proof re-enumerates with the same digest before
+commit; once confirmed, sessions present only in a removed ACP instance leave
+the session index while confirmed historical usage and pricing evidence stay,
+and a temporarily unreadable source keeps its previous facts. Failure isolation
+is scoped by root family: a failure in one ACP root affects only that root's own
+conversations and conversations with a readable log replica under that root,
+leaving native conversations and other ACP instances unchanged (except that any
+root-level failure defers removals and summary-only rewrites until a complete
+round). Usage, session, and extension readers accept `antigravity`
 wherever they accept a client, including `usage stats|signals --client`.
 
 **Antigravity pricing.** Pricing looks up the full raw slug and current
@@ -1559,14 +1590,15 @@ to `gemini-flash-latest` and `gemini-pro-orchestrator-g1-pro` to
 `gemini-pro-latest` map two Antigravity agent names by name; they are the
 user's decision of 2026-12-07, not vendor-published aliases. A match must resolve to
 one supported first-party vendor (`google`, `anthropic`, `openai`, and so on)
-with a rate valid at the call time. Every Antigravity call, past ones
-included, is attributed to the built-in `official` provider with `exact`
-quality and the `effective_route` reason, as the native sign-in of the other
-clients is. Its billing channel is `personal_subscription`, which shows the
-API-equivalent amount, unless native evidence bound to the call proves an API
-key (`modelProvider == "gemini"`), which is `api_key`. Current settings, file
-mtimes, and current account digests are no evidence of an API key for a past
-call. AgentDeck does not switch Antigravity to an API key or another provider.
+with a rate valid at the call time. Every Antigravity call, past ones and T3
+ACP calls included, is attributed to the built-in `official` provider with
+`exact` quality and the `effective_route` reason, as the native sign-in of the
+other clients is. Its billing channel is `personal_subscription`, which shows
+the API-equivalent amount, unless native evidence bound to the call proves an
+API key (`modelProvider == "gemini"`), which is `api_key`. Current settings, T3
+authentication configuration (`t3-runtime-modes.json` or ACP `settings.json`),
+file mtimes, and current account digests are no evidence of an API key for a
+past call. AgentDeck does not switch Antigravity to an API key or another provider.
 The ChatGPT subscription policy applies only to Codex
 calls, so an Antigravity call to an OpenAI model uses the API-equivalent rate.
 Models without a trusted rate keep their usage and appear in
@@ -1605,22 +1637,63 @@ response text, raw tool arguments or results, shell command text, directory
 structure or full target paths, attachments, environment data, reasoning, or
 credentials.
 
-Codex treats `total_token_usage` as a cumulative snapshot and imports the
-non-negative component-wise delta from the previous valid cumulative snapshot
-as one model-invocation usage event. Multiple invocations inside the same logical turn remain separate even
-when they share a timestamp; the stable event identity combines the session,
-turn, model, timestamp, and canonical last/total usage snapshots rather than
-collapsing the turn to one row. The retained `event_id` remains the logical turn
-ID so invocation events can still be grouped by turn. The previous cumulative
-input, cached-input, and output values are persisted per source/session in the
-source cursor, so append scans and process restarts continue the same delta.
-A missing/first/reset cumulative snapshot safely falls back to a valid
-`last_token_usage`; a missing total invalidates the baseline until a new valid
-total establishes it. An unchanged cumulative snapshot emits no usage event.
-Cached input is a subset of input and is subtracted
-before ordinary input pricing. Reasoning output is diagnostic and is not added
-to output twice. Current Codex `session_meta.payload.id` and the legacy
-`payload.session_id` are both accepted.
+**Codex rollout responses.** The first valid `session_meta` establishes the
+source's canonical owner from `payload.id`, with `payload.session_id` as the
+legacy fallback when `id` is absent or empty. The owner stays fixed across
+append scans. On a fork, the scanner uses owner-bound native records, a
+verified history boundary, and local launch and turn context to distinguish
+local requests from inherited history. Inherited copies are excluded even
+when the original source is unavailable.
+
+A local top-level `token_usage_record` supplies the preferred usage vector
+when its response ID, turn, time and tokens are valid and `thread_id` matches
+the owner. A verified legacy `event_msg/token_count` still supplies usage for
+a request without a paired native representation. Legacy usage is the
+non-negative component-wise delta of successive valid `total_token_usage`
+snapshots, with `last_token_usage` as the first, missing or reset fallback.
+A missing total clears the cumulative baseline and an unchanged total emits
+no usage event. The cursor persists the baseline across appends and restarts.
+Legacy event identity uses the session, turn, model, timestamp and canonical
+last/total snapshots to preserve separate invocations, even when they share
+a timestamp. The stored `event_id` still identifies the logical turn.
+
+Dual writes are paired one-to-one using the same owner, request boundary and
+token vector. When the legacy record precedes the native one, pairing also
+requires matching cumulative evidence. A `compaction_response_id` can link
+a native response to a unique compatible legacy candidate in the same local
+compaction segment, including across turn IDs. A verified pair contributes
+one response with native usage and time. Cached input is part of input and is
+subtracted before ordinary input pricing. Reasoning tokens are part of output.
+
+**Guardian response attribution.** A valid Guardian `raw_response_completed`
+in the requester's rollout can measure a response from a review, background
+compaction, or classifier. When only the requester is proven, the response
+contributes to the requester's subtree as a separate Guardian subtotal and
+to global usage. Own invocations and session counts come from independently
+verified execution and session evidence.
+
+The internal response key combines the response ID digest with the
+reconciliation scope and canonical thread ID. An execution is keyed by its
+own thread until a Guardian request match can be verified. For that match,
+the typed Guardian child must identify its direct root parent as the
+requester in the native record, and the child's `root_turn_id` must match the
+parent-side `guardian.parent_turn_id` for the same response ID. A verified
+pair settles on the requester's Guardian key in either arrival order. The
+source transaction moves a previously booked Guardian subtotal to the
+child's own usage. If execution was already booked, the parent record
+corroborates that response and the execution key is retired in the same
+transaction. The verified execution supplies the measured usage. With the
+same usage and pricing evidence, the move preserves token, amount and
+response totals. Later verified model, tier, route or policy evidence can
+reprice that same response. A pricing policy still requires its own evidence.
+
+Unverified links keep independently proven executions in their original
+threads. A measured response with ambiguous ownership can contribute once
+globally while its tree position remains unresolved. Conflicting vectors
+with no independently confirmed measurement keep only the occurrence and
+raise `session_tree_response_conflict`. Occurrence records supply coverage
+before aggregation and pagination. Raw response IDs, candidate vectors and
+source provenance stay internal.
 
 Claude retains these components independently:
 
@@ -1645,11 +1718,12 @@ cost is visible only in Claude Code's own in-process `/status` display. This
 is a completeness gap in the upstream transcript file, not an importer
 defect, and no local parsing change can recover it.
 
-Scanning is incremental per source: a stable per-file cursor plus append
-verification means unchanged content is never re-read. A full re-read happens
-only when a source is mutated, when a rebuild is forced, or when the stored
-parser version differs from the current one — the last of which makes the first
-scan after a parser-version release read as much as a first-ever scan.
+Scanning is incremental per source. A stable per-file cursor and append
+verification let normal scans reuse unchanged inputs. A mutation, forced
+rebuild or parser version change re-reads a source from its start. A Codex
+append can also require a re-read when later evidence changes the inherited
+boundary, response pairing or request context. A parser version change can
+make the first scan after upgrade read as much as a first-ever scan.
 Schema 25 stores the platform change-time component beside identity, size, and
 mtime. On supported filesystems an unchanged tuple avoids reopening every source
 for an anchor hash; migrated zero values and platforms without stable change time
@@ -1974,6 +2048,38 @@ exact-run source ranges, while a detected mutation continues to invalidate
 bindings whose byte ranges can no longer be trusted. Text `--quiet` still emits
 partial rebuild warnings and suppresses only a complete warning-free success.
 
+The JSON counts of `usage scan` and `usage rebuild` also include `replaced`,
+`removed`, `unsupported`, and, when it is not zero, `native_conflicts`. Text
+output shows none of these four. `replaced` counts
+every stored event the scan changed, the same events `updated` counts, plus
+each already checkpointed Codex or Claude source that was read again from its
+start because its content was reset, its parser version changed, or a rebuild
+forced it; an Antigravity source adds to it only through updated events.
+`removed` is always zero: a source that disappears keeps its committed usage
+facts, and sessions leaving the session index are counted by the session
+scan's own `removed`. `unsupported` is not the sum of the other categories.
+For a Codex or Claude record it increases together with `unsupported_usage`,
+for a record that looks like usage but cannot be parsed into an event, so for
+these clients the two are equal; `ignored_non_usage` and `malformed` records
+never add to it. For Antigravity it counts each `PLANNER_RESPONSE` without a
+valid `created_at` or `step_index`, which is skipped and not counted as a call;
+Antigravity records never add to `unsupported_usage` or `ignored_non_usage`.
+`native_conflicts` counts Antigravity step evidence that
+cannot be reconciled: one for each source whose selected log disagrees with an
+admitted cross-root replica on a step's time, model, or token counts, whose
+replica disagrees with the generation record a step would be completed from,
+or whose agreement cannot be verified because the selected log exceeds the
+256 MiB evidence limit while a replica exists; and one
+for each step whose time, model, token counts, or pricing selectors differ from
+the call already stored under the same key. The stored call keeps its values,
+and the later step is rejected together with its tool calls and work signals;
+steps that do not conflict are still published. A source with any conflict
+keeps no usage checkpoint and no coverage for that generation, is reported as
+an unreadable `transcript` source with `source_unreadable`, and is read again
+from its start on every scan, so `watch` keeps retrying it on the next poll.
+`usage rebuild` reports such a source as `usage_source_rebuild_failed` and adds
+none of its counts.
+
 `usage summary` without an argument covers all history. The `daily`, `weekly`,
 and `monthly` shortcuts cover today, the current Monday-based week, and the
 current month in the machine timezone.
@@ -1997,6 +2103,17 @@ one effective-price load, and one metadata-only provider-timeline load; run
 multiplier, session attribution, provider snapshots, and price selection are
 resolved during the single in-memory aggregation without per-event SQL or
 credential-value access.
+
+The usage report folds tokens and amounts over measured responses. Each
+`usage stats` total, bucket and grouping counts distinct verified
+`(client, root_session_id)` pairs reached by its filtered execution events.
+A window with only a child's execution still counts the verified root once.
+Guardian subtotals contribute usage and cost without adding a session from
+the requester anchor. `average_tokens_per_session`,
+`average_cost_per_session` and `known_average_cost_per_session` use the
+corresponding root count, with the existing price completeness rules. Cache
+rankings continue to describe each execution node's own events. For clients
+without a Codex tree, each session retains its existing identity and count.
 
 Non-interactive `usage stats` includes `WORK KIND`, `WORKFLOW`, and `TOOLING`
 after `ACTIVITY BY WEEKDAY / HOUR` and before `COVERAGE`, with no enabling
@@ -2338,11 +2455,14 @@ paged. Model-level activity remains available through
 `usage stats --model <model> --activity`.
 
 JSON without paging flags retains the complete existing data collections for
-compatibility. Explicit paging applies the same query limits as text and adds
-an optional top-level `pagination` object keyed by collection (`sessions`,
-`documents`, or `activity`). Each entry contains page, limit, total, shown,
-has-more, and next-page values. The additive pagination metadata never contains
-source paths or session content.
+compatibility. Explicit paging applies the same query limits as text.
+`data.pagination.sessions.total` in `session list` counts matching session
+rows, including selected children. `data.pagination.search.total` in
+`session search` counts matching documents. Show pages use their own
+`documents`, `activity`, or `invocations` keys under `data.pagination`.
+Each entry carries `page`, `limit`, `total`, `shown`, and `has_more`, plus
+`next_page` when another page is available. Pagination metadata contains
+only counts, positions and the continuation flag.
 
 ### Session Experience Contract
 
@@ -2396,6 +2516,70 @@ unavailable. A v0.5.0 desktop client can consume these bounded DTOs as its
 session dependency, but its later wire-contract task must still define the
 coherent desktop snapshot, wire version, and Go-owned redaction; it must not
 parse text or interactive rendering.
+
+### Codex Session Trees
+
+The tree uses canonical `(client, session_id)` identity and typed parent
+evidence from the same verified owner metadata. A normal user fork is its
+own root. A typed `spawn`, `guardian`, or `review` node joins its root through
+verified direct links. A legacy parent field, conflicting links, a missing
+parent or a cycle cannot establish a root. The tree is resolved before
+client, time, query and scope filters run, so a matching child can retain
+its root when the root itself is outside the filter.
+
+The interactive browser starts on collapsed roots. Right expands one level.
+Left collapses the selected branch or moves to its direct parent. Enter
+opens the selected node and Esc returns to its row and expansion state.
+Overview shows role, parent and root. Tokens loads that node's tree usage
+and pages through its own invocations. The browser counts selected roots.
+An indexed All selection with zero verified roots and a relationship gap
+uses `No session roots in this selection.` when no rescan is needed.
+
+`session show --tokens` adds `data.session_tree` for Codex. The existing
+`data.usage`, `data.usage.quota_valuation`, `data.invocations` and invocation
+pagination cover the selected execution node. `usage sessions` adds the
+same object to Codex elements of its existing flat `data` array. Row-level
+tokens, money and first/last event times retain the own-usage basis. A real node
+with usage only in its descendants or Guardian subtotal can appear with
+zero measured own calls and empty own usage times. Text groups linked rows
+and lists rows lacking a verified root under `UNLINKED SESSIONS · N`.
+
+The `session_tree` object carries `role`, `parent_session_id`,
+`root_session_id`, `depth`, `child_count`, `descendant_count`, `scope`,
+`coverage` and `warnings`. Unknown IDs, depths and counts use `null`. Coverage
+is `complete`, `partial` or `unavailable`. A known child with an unresolved
+root reports `session_tree_unresolved`. A row missing current role evidence
+from an old index reports `role: "unknown"` and
+`session_tree_reindex_required`. CLI node queries and independently proven
+usage remain available, while browser and desktop root sets use verified
+roots only. The reindex notice directs the user to `agentdeck session scan`.
+
+Tree usage has three disjoint parts. `self` is the selected node's measured
+executions, `descendants` is the own usage of its connected descendants, and
+`guardian` is the unresolved-executor Guardian subtotal across the subtree.
+`total` folds all three. Each available block carries `event_count`, integer
+`tokens`, coverage, `catalog_base_cost`, `provider_cost`,
+`known_catalog_base_cost`, `known_provider_cost` and `unpriced_components`.
+Its `pricing.cost` and `pricing.api_equivalent` agree and retain the existing
+decimal-string amount and completeness rules. Verified empty blocks report
+zero. A block with a coverage gap retains its measured subtotal and uses `null`
+when it cannot be measured. The optional `guardian` is omitted without an
+applicable subtotal or gap, and is explicitly `null` for a gap-only bucket.
+JSON consumers can use the server's `total` with or without this key.
+
+A response conflict degrades only the blocks that include its occurrence,
+plus the enclosing command's `partial` and `warnings`. Invocation paging
+counts measured own calls. An empty page may still carry a tree warning.
+The `usage.sessions` envelope preserves applicable coverage even when
+`data` is `[]`. Non-Codex rows omit `session_tree`; envelope, pagination and
+desktop wire versions retain their existing formats.
+
+The rollout and session parser versions trigger re-reads in the existing
+database layout. An older binary can read the same database with its former
+per-session semantics, including parent-anchored Guardian amounts in the
+requester's own usage. Older writes can republish that attribution. The
+current scanner replaces the affected projections when it re-reads the
+sources, with partial coverage for temporarily unreadable sources.
 
 ### Session Origin Classification
 
@@ -2558,7 +2742,10 @@ Historical receipt fields retain `not_queried` semantics.
 
 Scopes are `work` = work plus unknown, `auxiliary`, and `all`. Client,
 project, and time filters and the scope apply before ordering, pagination,
-top-N, and statistics; canonical identity and deduplication are unchanged.
+top-N, and statistics. For a connected Codex node, scope membership follows
+the effective classification of its root. Its own classification and
+override stay visible on the node. Without a verified root, tree scope is
+`unknown`. Other clients keep node-based scope membership.
 `--session-scope work|auxiliary|all` is accepted by `session list`,
 `session search`, `session --interactive`, and `usage signals`, and by
 `usage stats` for its session, Activity, Workflow, and Tooling analysis
@@ -2609,8 +2796,10 @@ receiver configuration make it `partial`; it exits 0 except for input errors.
 
 JSON additions are additive. Collections gain a top-level `session_selection`
 (requested and effective scope, default source, availability, unknown count,
-read vector, publication ID), elements may gain an `origin` object, and search
-pagination reports `selected_session_count` beside the document total.
+read vector, publication ID), and elements may gain an `origin` object.
+List and search count `session_selection.unknown_count` by the selected
+nodes' own effective classification before paging. Search reports the
+number of distinct matching nodes in `session_selection.selected_session_count`.
 Write errors are `origin_conflict`, `origin_identity_unavailable`,
 `origin_write_failed`, and `origin_write_unknown` (exit 1; the last keeps the
 request ID so the receipt can be read back). Desktop wire v1 gains an additive
@@ -2627,8 +2816,26 @@ never contain the configured data root, source paths, session content, or
 credentials; existing session list/search/show content remains governed by
 its own output contract.
 
-A bounded selection counts a session when its last activity is in
-`[start, end)` on the existing local calendar. Counts use the known
+The desktop scope view includes a verified root when any of its nodes passes
+the scope, client and last-activity window. `counts.sessions` counts those
+roots once. Each root takes its own canonical project and clipped duration
+into the project group, including if only a descendant matched. The
+displayed project counts plus `projects_more.sessions` add up to
+`counts.sessions`. The same root set supplies
+`origin_coverage.unknown_count` and `recent[]`. Recent entries carry the
+root's own metadata and are ordered by the root's own `last_at` descending.
+`--recent-limit` bounds the list independently of root and project counts.
+
+The same-generation App Group `session_scope_summary.items[]` entry copies
+`count` from `counts.sessions`. Work and All copy the unknown root count
+when it is available and coverage is complete, and encode an explicit
+`unknown_count: null` otherwise. An accepted Auxiliary entry encodes zero
+unknown roots. Widget uses this bounded summary for its session count.
+
+A session node matches a bounded time window when its own last activity
+falls in `[start, end)` on the local calendar. A matching descendant can
+therefore select a Codex root whose own last activity is outside the window.
+Root durations use the known
 milliseconds between `max(first, start)` and `min(last, end)`, and both
 the average and project durations use the same clipped spans. Projects
 sort by clipped duration. In the desktop legacy `sessions.periods` family,
@@ -2779,10 +2986,11 @@ write action; it holds no state of its own that matters.
   domain are distinct from Release/Perf. Real simultaneous Debug/installed-App
   operation was explicitly user-waived for this topic; native/helper and stand-in
   evidence is not a claim of a real dual-App run.
-- **Quota presentation.** Codex, Claude, and Antigravity use the same menu-bar
-  card and Widget layout; plan, sign-in, source and percentage rules are in
-  Subscription Quota. An unknown percentage keeps an empty track and `—`, never
-  0 %, and the raw `remaining_amount` is never shown. Client filters list All,
+- **Quota presentation.** Codex, Claude, and Antigravity share percentage and
+  identity rules across the menu bar and Widget. See [Subscription Quota](#subscription-quota)
+  and [macOS Widgets](#macos-widgets) for the size-specific Widget layouts.
+  An unknown percentage keeps an empty track and `—`, and the raw
+  `remaining_amount` is never shown. Client filters list All,
   Codex, Claude, Antigravity with full names at 280 and 420 points.
 - **Quota refresh triggers.** The helper's `desktop quota-refresh` has four
   priorities, lowest first: `--local-only`; no flag (periodic); hidden
@@ -2795,11 +3003,16 @@ write action; it holds no state of its own that matters.
   Antigravity reads only local state. Only a person's pointer or VoiceOver
   activation of the header refresh button sends `--manual`, once per action;
   merging never upgrades a request to that priority, and the permission is
-  consumed by one manual cycle. FSEvents for Antigravity watch the three roots'
-  summary databases and sidecars, the two admitted log names, and the CLI
-  root's `settings.json` and `cache/onboarding.json`, plus the nearest existing
-  ancestor for creation. The event handler checks local sources and may queue
-  a source-change full refresh, which follows the shared periodic quota gate.
+  consumed by one manual cycle. FSEvents for Antigravity watch the three native
+  roots' summary databases and sidecars, the two admitted log names, and the CLI
+  root's `settings.json` and `cache/onboarding.json`, plus the T3 ACP container
+  and admitted ACP roots' summary databases, sidecars, two admitted log names,
+  and discovery directory hierarchy (plus the nearest existing ancestor for
+  creation). Native events check local sources and may trigger a local quota
+  re-check; ACP file events, directory events, and container-only dropped events
+  request source changes only and never trigger a direct local quota re-check,
+  and any queued source-change full refresh follows the shared periodic quota
+  gate.
 - **Menu-bar surface.** Quota, usage, breakdown, attribution, and sessions share
   one header, a notice strip, and a footer with the published Codex and Claude
   Provider summary and Health. The header's Provider button opens a search-first
@@ -2928,54 +3141,156 @@ write action; it holds no state of its own that matters.
   origin sheet lists the same three clients, clears the target on a client
   change, and keeps in-flight revision/request receipts on their original
   target.
-- **Widget.** A sandboxed WidgetKit extension offering five kinds — magnitude,
-  composition, trust, rhythm, and quota — at all three system sizes, fifteen
-  configurations in total. It reads only a redacted App Group projection through
-  the shared bounded 8 MiB reader; missing, container, unreadable and
-  unsupported version outcomes stay typed and local. Each provider emits an
-  entry at its actual invocation time, the quota Widget also one at each known
-  expiry of a shown sign-in or plan, whether before or after the next request,
-  and clamps the next request to 3–5 minutes, using four minutes for absent,
-  malformed or failed-load hints. The host publisher writes every accepted
-  projection, reloads only semantically affected kinds, reloads none for an
-  empty diff (with the sign-in exception below), and uses one all-kind recovery
-  after an unknown baseline. A sign-in expiry that only moves later is normally
-  an empty diff; the publisher still reloads the quota Widget when the new
-  expiry of a shown sign-in or plan has not passed and either that client has no
-  recorded delivery, or the new expiry is later than the delivered one, which
-  has passed or is about to. The Widget never runs the helper, reaches the
-  databases, probes host presence, or sees a source path. The signed application
-  and Widget declare `N2FZ2FNRTU.group.com.kitdine.agentdeck`; automated build,
-  sandbox, localization and render tests cover all five kinds and three sizes.
-  The four usage kinds share `WidgetClient` `all|codex|claude|antigravity`
-  (default All; Antigravity has the `official` row only and a zero cache write). The
-  quota kind keeps `com.kitdine.agentdeck.widget.quota` and its `client`
-  parameter (Codex, Claude, Antigravity; default Codex); Small and Medium use
-  only that slot, and Large adds `secondClient` (None, Codex, Claude,
-  Antigravity; default Claude, an absent value on older installs also Claude),
-  presenting one or two blocks in slot order after dropping None and
-  duplicates, under a separate "Selected clients" header when two remain. Each
-  slot keeps its own state for reading off, not selected (from an explicit
-  `selected_clients`, or from the client's own record on older snapshots),
-  invalidated, missing data, or an unrecognized value. Windows clipped for
-  space show `+N` on Large; ownership and tension use every window, and the
-  footnote uses the earliest observation among the shown windows. It marks the
-  data as partial when a shown client retains windows after a probe failure.
-  The App Group quota window carries only key, safe label, minutes and reason,
-  nullable `used_percent`, reset and reason, `observed_at`, safe source, and
-  `shared`, never `remaining_amount`, pool, precision, or Credits. Only Large
-  can show a published masked sign-in for a selected, applicable client with
-  reading on, an `identified` identity, and `freshness=current`. The sign-in
-  drops out at `current_until`. After invalidation and while windows are
-  absent, only an eligible sign-in from the new generation may appear, with
-  attribution marked unconfirmed.
-  Installed WidgetKit registration/container access, real callback timing,
-  representative intent configuration, and real-data rendering across all
-  fifteen configurations remain native acceptance gaps until performed under
-  explicit installation/GUI authority or covered by an explicit user waiver.
 - **Localization.** English and Simplified Chinese ship together.
 - **State.** The app creates no state root, applies no migration, and changes
   no committed SQLite contents. Uninstalling it leaves `~/.agentdeck` intact.
+
+### macOS Widgets
+
+The sandboxed WidgetKit extension registers six kinds and 17 kind/size
+combinations. See the [user manual](cli-manual.md#macos-小组件) for configuration.
+
+| Kind | System sizes | Configuration |
+| --- | --- | --- |
+| Magnitude, Composition | Small, Medium, Large | Client and period |
+| Trust | Small, Medium, Large | Client; fixed to Today |
+| Rhythm | Small, Medium, Large | Client; fixed to 30 days |
+| Quota | Small, Medium, Large, Extra Large | Primary client; Large and Extra Large also use the second client |
+| Client comparison (`com.kitdine.agentdeck.widget.clientComparison`) | Extra Large only | Today (`today`, default), 7 days (`7d`), or 30 days (`30d`); no client selector |
+
+The four original usage kinds share `WidgetClient` (`all|codex|claude|antigravity`,
+default All; Antigravity has only the `official` provider row where shown, and
+zero cache write).
+For an unsupported size, Quota prompts the user to choose a supported size.
+Client comparison prompts the user to choose Extra Large. The four original usage widgets retain their
+smaller-layout fallback at accessibility text sizes. Quota and Client comparison
+keep the requested size; Client comparison may replace the trend chart with its
+peak label at the largest accessibility text sizes.
+The information-text target is 11 pt. Widgets reflow first. In tight Medium,
+Large or Extra Large quota blocks, a 10 pt single-line tier is available when
+the full received window set requires it.
+The light and dark contrast target is 3:1 for fill against track and for the
+track outline against its background. Progress and share fills use the actual
+proportion. Exact zero shows `0%` with an empty outlined track; an unknown
+percentage shows `—` with a dashed track. A positive fill below one physical pixel
+gets a separate mark outside the track, and a positive percentage rounded to
+`0%` also gets a `>0` label and an accessible positive-value description.
+Quota retains its 75% and 90% color thresholds. Trust at Medium and Large
+uses Today's priced and unpriced event counts to distinguish true zero
+coverage from an empty denominator or unavailable pricing data.
+
+**Quota.** Small shows the primary client and its tightest window. Medium
+preserves every readable window the primary client actually reports, along with
+each window's reset and the client's states; it reflows before reducing type.
+Large stacks one or two blocks in slot order, with a "Selected clients"
+header for two. Extra Large always allocates three client columns for a
+readable snapshot, even when one client has no data. It puts the valid primary
+first and a distinct valid second client next, then fills the remaining places
+in Codex, Claude, Antigravity order. The selections only affect order.
+An unrecognized saved choice is marked unavailable in its slot on Small,
+Medium, or Large where used; Extra Large skips it and shows a warning. A
+missing slot or legacy `none` does not trigger that warning. Medium, Large
+and Extra Large lay out the full readable window set for each displayed
+client without `+N` truncation. If the tightest layout still overflows, the
+card clips the overflowing area and shows
+`Quota windows exceed available space`. The window reading is used
+percentage and the reset belongs to that window. The footer uses the
+earliest known observation
+among the displayed windows, falling back to the corresponding client's
+observation for a window without its own time. Per-client states distinguish
+reading off, not selected, invalidation, missing data, stale quota, unclear
+quota ownership and retained windows after a probe failure. The footer reports
+`Read time unknown` if a displayed window has neither observation time.
+A published masked sign-in may be shown at all four sizes for a selected,
+applicable client with reading on, an `identified` identity and
+`freshness=current`. It drops out at `current_until`. After invalidation with
+no readable windows, only a qualifying current sign-in from the new generation
+can appear, with its association marked unconfirmed. Large and Extra Large
+can also show the eligible plan.
+
+Quota retains `com.kitdine.agentdeck.widget.quota`, `QuotaWidgetIntent`,
+`client`, `secondClient`, and the real clients' saved raw values. New
+configurations default to Codex and Claude. Both parameters' compiled choice
+metadata advertises only Codex, Claude and Antigravity. If a placed legacy
+Large card actually returns an unset or nil second slot and the public
+configuration cannot identify the legacy source, the renderer keeps only the
+primary column until the user actively saves a different real second client.
+A missing primary still defaults to Codex on Small, Medium and Large; Extra
+Large orders only the real values it receives before filling the remaining
+places. A legacy `none` second slot also yields one column in Large, as does
+a duplicate client, but these are distinct from a missing slot. A real value
+already materialized by WidgetKit is honored as received; it is neither nil
+nor proof of a user edit. Failure to read the entire intent is not evidence
+of a nil slot.
+
+**Client comparison.** Codex, Claude and Antigravity have fixed rows, with
+token bars sharing the largest available total as their scale. Each row uses
+its own unique, available client scope and selected-period totals from one
+App Group publication. An absent or unavailable scope or period leaves that
+row unavailable; an all-zero placeholder in `client_subtotals` does not
+establish a real zero. A complete, valid `provider_cost` can show a genuine
+zero. Incomplete pricing shows an approximate amount marked incomplete only
+when `known_provider_cost` is credibly positive before formatting; otherwise
+it shows `—` and no estimate. Coverage uses the same client's own
+`priced_events / (priced_events + unpriced_events)` for the period: missing
+pricing data means pricing unavailable, zero total events means `—` and
+nothing to price, and zero priced with positive unpriced events means a true
+`0%`. Coverage and amount have independent availability.
+
+Today uses the publication day's hourly token buckets; 7 and 30 days use
+consecutive civil-day token buckets ending on that same day. The producer's
+local day in `usage.from` and `usage.to` anchors the series. Display after
+midnight or in a different time zone does not move those buckets. Missing
+series suppress only the trend and peak. Usage enters the aging band at 15
+minutes from `generated_at` and is stale after more than six hours. The
+comparison keeps its stale readings and last-update time. A file-read failure
+keeps the comparison kind and selected period, with a message specific to
+the failure and no reuse of old numbers.
+
+**Publication and refresh.** The signed App and extension use
+`N2FZ2FNRTU.group.com.kitdine.agentdeck`. The App atomically replaces the
+redacted `desktop-snapshot-v1.json`; a Widget load reads and decodes that file
+once through the shared 8 MiB bounded reader. The three comparison rows
+therefore use the usage section from the same bytes, whether the host published
+a full or startup snapshot or merged new quota into retained usage. A
+quota-only merge does not advance the usage generation time. The extension
+does not run the helper, access the databases, probe host presence or see
+source paths. The shared quota window carries only key, safe label, minutes
+and reason, nullable `used_percent`, reset and reason, `observed_at`, safe
+source, and `shared`; it carries no `remaining_amount`, pool, precision or
+Credits.
+
+After a successful atomic commit the publisher requests reloads only for kinds
+whose consumed semantics changed: for example, a session-summary-only change
+affects Magnitude, quota changes affect Quota, and a change in the comparison's
+client/period readouts can affect Client comparison. An unknown baseline
+requests one reload of all six kinds; an empty semantic diff requests none
+apart from delivery of a still-future eligible sign-in or plan deadline when
+that client has no recorded delivery, or when the new deadline is later and
+the previously delivered deadline has passed or is about to. Failed or
+superseded writes do not request a reload for the attempted publication.
+Timeline providers emit an entry at their invocation time and clamp the next
+request to 3–5 minutes (four minutes for an absent or malformed hint or a
+failed read). They add entries for comparison age transitions or expiries
+of displayed quota sign-ins and plans.
+WidgetKit controls actual callback timing.
+
+The file stays at schema v1. Its existing usage fields remain compatible with
+the earlier v1 usage field set. A current reader keeps available values in
+older files: a missing client remains unavailable, missing hourly data removes
+the Today trend, and missing day bounds can be recovered from a complete,
+consistent 90-day series. Missing `session_scope_summary` leaves only the
+session row unavailable.
+Without `selected_clients`, quota access is based on the same client's actual
+record. Missing files, unavailable containers, unreadable files and unsupported
+schemas remain distinct read failures.
+
+Pre-RC automation covers the projection, configuration inputs and rendering in
+isolation. Installed registration and container access, actual desktop and
+Notification Center cards, callback timing, system editor choices and writes,
+in-place upgrades, same-generation real readings, rendering in both languages
+and in monochrome and tinted appearances, native type and contrast
+measurements, and VoiceOver remain part of RC host acceptance.
 
 ## Subscription Quota
 
@@ -3021,9 +3336,10 @@ source unavailable.
   discarded, and one that cannot be compared is kept without evidence. Raw e-mail,
   names and account identifiers are never stored or logged.
 - **Plan.** `claude_max` with `default_claude_max_5x` maps to `Max 5x`; other safe
-  values are shown as they are and unsafe ones are not shown. A card or large Widget
-  block names the quota side's plan. When that side has none, without a conflict or
-  an unsafe value, an applicable client whose reading is on and which has at least
+  values are shown as they are and unsafe ones are not shown. A menu-bar card
+  or a Large or Extra Large Quota block names the quota side's plan. When that
+  side has none, without a conflict or an unsafe value, an applicable client
+  whose reading is on and which has at least
   one window borrows the plan of its sign-in, only while the identity is current,
   `identity.quota_association` is `confirmed`, and that plan is one displayable
   value. An expired sign-in's plan is not written to the App Group.
@@ -3353,10 +3669,12 @@ or 30 minutes. AgentDeck provider selections play no part.
   over at least two intervals, stop on reading off or deselect, fast sign-out,
   legacy manual fallback and periodic degradation); G2 native StatusLine
   (consent, default bar and original stdout, failure passthrough, version
-  fields, restore); G3 WidgetKit (three sizes, slot combinations, None and
-  duplicates, unselected or off, missing values, clipping, both languages, type
-  size, reading order); G4 sign-in isolation (account switch, sign-out, API-key
-  route, late observations, no App Group or timeline backfill). Gates record
+  fields, restore); G3 WidgetKit (the four Quota sizes, slot combinations,
+  legacy `none` and duplicates, unselected or off, missing values, clipping,
+  both languages, type size, reading order, and the
+  [Quota host acceptance](#macos-widgets) checks); G4 sign-in isolation
+  (account switch, sign-out, API-key route, late observations, no App Group
+  or timeline backfill). Gates record
   only versions, redacted structure, state, and reproducible conditions.
   Automated tests and agents never run a real `agy`, including `agy usage` and
   `agy --version`.
@@ -3409,7 +3727,9 @@ from the entry, and entries with the same ID and the same content are one item;
 the two user MCP files are one layer. Entries of one layer that differ, and the
 same ID in different project layers, keep `duplicate_id`. `GEMINI.md`, `AGENTS.md`, `.agents/rules/*`,
 and `hooks.json` are native instructions or lifecycle configuration, not
-extension kinds, and the standalone Gemini CLI and ACP paths are excluded.
+extension kinds, and the standalone Gemini CLI and ACP paths are excluded (this
+ACP exclusion applies to extension inventory only, while usage and session
+sources admit the ACP allowlist).
 Without a verified native toggle every item is `read-only`. `extension list
 --client antigravity` filters, `scan` and `doctor` include every supported
 client, and `show` takes the full ID. Scanning starts no extension or MCP
@@ -3425,8 +3745,11 @@ that performs incremental usage, session, and extension scans at a configurable
 interval and exits when the process is stopped. With `--format ndjson`, it emits
 versioned change events for future GUI consumption. Events identify the changed
 domain and scan result but never include native configuration content or session
-text. Watch covers the three Antigravity roots through the same native source
-discovery and admission as scans and never starts a quota command.
+text. Watch covers all admitted Antigravity roots (the three native roots and
+enumerated T3 ACP instance roots) through the same native source discovery and
+admission as scans, never starts a quota command, and bounds retries for stable
+root-level problems so `watch` reports `source_unreadable` without rescanning
+until the problem state changes.
 
 Watch persists only source metadata fingerprints. On process restart it reads
 those fingerprints through the core database's read-only path and opens write
@@ -4311,9 +4634,9 @@ import the legacy `providers.json`, usage database, or real client settings.
 42. Usage summary local-calendar shortcuts preserve the all-history default.
 43. Usage stats uses the event-time index, one event range scan, and one
     aggregation pass to produce the stable balanced report and JSON contract.
-44. Codex usage retains every invocation-level `token_count` event inside a
-    logical turn and deduplicates stable copies without using the source path as
-    event identity.
+44. Codex usage admits verified local responses under their execution
+    threads, reconciles native and legacy representations, and counts verified
+    requester-only Guardian responses once.
 45. Schema v11 parser-version invalidation automatically rebuilds legacy usage
     sources while preserving source-atomic rollback and exact byte-range run
     attribution.
@@ -4402,6 +4725,9 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 49 | 2026-12-11 | Defines six macOS Widget kinds and 17 kind/size combinations: four Quota sizes with a three-client Extra Large, and an independent Extra Large Client comparison. Preserves readable quota windows and legacy settings, defines the missing-second-client Large fallback, and distinguishes zero, missing data, partial amounts and pricing coverage in a single v1 publication. Records the typography, progress tracks, age and per-kind reload rules; real WidgetKit host acceptance remains at RC. |
+| 48 | 2026-12-10 | Counts Codex rollout responses by verified execution, reconciles native and legacy representations and Guardian requester subtotals, and publishes typed session trees with additive CLI JSON and explicit coverage. Scope follows the verified root for linked Codex nodes. Usage statistics, desktop project and recent selections, and the Widget summary use verified root counts where specified. |
+| 47 | 2026-12-09 | Admits T3 ACP Antigravity instance roots (`.t3/userdata/providers/antigravity/<instance>/antigravity-acp`) as usage and session sources under bounded enumeration (256 entries, 64 roots), the transcript/summary/completion allowlist, root-family `app_data_dir` and failure isolation, complete-enumeration deletion invariants, fixed container-level and irreversible instance-level root record keys that keep instance directory names out of derived storage and outputs, and bounded `watch` retries for stable root-level problems. ACP calls use the same `official` / `personal_subscription` pricing without reading T3 auth config; ACP FSEvents request source refreshes only and never direct local quota re-checks; extension inventory, quota probing, StatusLine, executable discovery, and portable backups remain unchanged. The `usage scan` and `usage rebuild` counts `replaced`, `removed`, `unsupported`, and `native_conflicts` are defined as the scan already counts them, including that a source with an Antigravity conflict keeps the call stored first, writes no usage checkpoint, and is read again on every scan; `unsupported` is no longer described as the sum of the usage categories. |
 | 46 | 2026-12-08 | Antigravity's official usage read is admitted by response structure instead of a per-version shape registry: `agy --version` only decides whether the `usage` subcommand exists, a signed-out client recovers on a manual read that returns a usable window, the four known buckets carry names and spans, and an epoch reset is unreported. `plan_tier` is stored from StatusLine and may hold single spaces for Antigravity sources. A LaunchServices conflict in a completely read source is reported even when the other source is incomplete. `doctor --full` reports usage without a model name as the informational `model_not_recorded` instead of an unpriced model, and two user-specified aliases price Antigravity agent names. The Cask uninstall script no longer unregisters the Widget during a Homebrew upgrade, reinstall or install of an installed Cask. An Antigravity usage reading keeps the account proven for its generation instead of losing attribution after every read; this replaces the rule that a reading without a comparable account never borrows one. |
 | 45 | 2026-12-07 | A locked core open of a WAL-mode store reads the stored version through a hard link and a copy of the log in a lock-free child process instead of copying the main file, and log growth alone no longer fails it. The Antigravity StatusLine fingerprint compares content, not bytes. Antigravity usage is attributed to the built-in `official` provider on the `personal_subscription` channel unless a call proves an API key, replacing the unattributed route and the `unknown` channel. Antigravity records take visible text from `content` when `text` is absent, and a torn line whose step the full log still holds is recovered. Within one Antigravity extension layer a directory and its configuration entry, and entries with the same content, are one item. The quota delivery binding and the Antigravity StatusLine record identify their file and state root by inode alone, because a volume's device number can differ after a restart. `doctor` adds `antigravity_capture`, `claude_quota_delivery` and `antigravity_quota_delivery`. Source identities use the device number recorded on the state root, so a restart that changes the volume's number no longer makes every source look replaced. |
 | 44 | 2026-12-06 | An Antigravity log line that is complete but not valid JSON is skipped, typically a record written without its head; whatever it carried is not counted, the surrounding records are kept, and `usage scan` counts it as `malformed`. A full read of a log with such a line and no recognized record stays unreadable, as does a log file with such a line that no longer begins with the content published from that same file, and a log with a line over the per-record bound. Previously one such line made the whole log unreadable on every scan. |
