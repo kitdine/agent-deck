@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"net/url"
 	"runtime"
 	"strings"
 	"sync"
@@ -18,32 +19,47 @@ import (
 // the Commit or Rollback return: explicit transactions, transactions opened by
 // a BEGIN statement, and autocommit Exec statements alike. The label is the
 // calling function's code identifier, so it never carries SQL or data. With
-// recording off this is a plain sql.Open.
+// recording off the connector only binds the database file at physical open.
 func openWritableSQL(dsn, domain string) (*sql.DB, error) {
 	if !perftrace.Enabled() {
-		return sql.Open("sqlite", dsn)
+		domain = ""
 	}
+	return openStoreSQL(dsn, domain)
+}
+
+// Preserve the registered driver's hooks. This probe never opens a physical
+// connection and is shared by all connectors, including short-lived readers.
+var registeredSQLiteDriver = sync.OnceValues(func() (driver.Driver, error) {
 	probe, err := sql.Open("sqlite", "")
 	if err != nil {
 		return nil, err
 	}
-	base := probe.Driver()
-	if err := probe.Close(); err != nil {
+	return probe.Driver(), probe.Close()
+})
+
+func openStoreSQL(dsn, domain string) (*sql.DB, error) {
+	u, err := url.Parse(dsn)
+	if err != nil || u.Scheme != "file" || u.Path == "" {
+		return sql.Open("sqlite", dsn)
+	}
+	base, err := registeredSQLiteDriver()
+	if err != nil {
 		return nil, err
 	}
-	return sql.OpenDB(tracedConnector{dsn: dsn, base: base, domain: domain}), nil
+	return sql.OpenDB(storeConnector{dsn: dsn, path: u.Path, base: base, domain: domain}), nil
 }
 
-type tracedConnector struct {
+type storeConnector struct {
 	dsn    string
+	path   string
 	base   driver.Driver
 	domain string
 }
 
-func (c tracedConnector) Connect(context.Context) (driver.Conn, error) {
-	conn, err := c.base.Open(c.dsn)
-	if err != nil {
-		return nil, err
+func (c storeConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := openProofConn(c.base, c.dsn, c.path)
+	if err != nil || c.domain == "" {
+		return conn, err
 	}
 	traced := &tracedConn{Conn: conn, domain: c.domain}
 	if hooks, ok := conn.(sqlite.HookRegisterer); ok {
@@ -52,7 +68,7 @@ func (c tracedConnector) Connect(context.Context) (driver.Conn, error) {
 	return traced, nil
 }
 
-func (c tracedConnector) Driver() driver.Driver { return c.base }
+func (c storeConnector) Driver() driver.Driver { return c.base }
 
 type tracedHookConn struct {
 	*tracedConn

@@ -26,7 +26,7 @@ updated: 2026-12-12
 | 3. `serving-compatibility` | [x] | [x] |
 | 4. `portable-proof-removal` | [x] | [x] |
 | 5. `prefix-validation` | [x] | [x] |
-| 6. `publication-coordination` | [ ] | [ ] |
+| 6. `publication-coordination` | [x] | [x] |
 | 7. `usage-publication` | [ ] | [ ] |
 | 8. `session-publication` | [ ] | [ ] |
 | 9. `scan-entrypoints` | [ ] | [ ] |

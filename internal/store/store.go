@@ -43,6 +43,14 @@ const (
 // pure-Go allocator maps and unmaps again for every multi-row write statement.
 const writablePragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=temp_store(2)"
 
+// The database file has already been prepared. Encode the path even for
+// normal opens: SQLite decodes percent escapes in file: URIs and the driver
+// splits plain names at the first question mark.
+func sqliteFileURI(path, options string) string {
+	u := url.URL{Scheme: "file", Path: path, RawQuery: options}
+	return u.String()
+}
+
 // OpenSessions opens the separately purgeable session-search database. It is
 // deliberately not part of the core schema so deleting the index can never
 // delete providers, credentials, or usage data.
@@ -58,10 +66,11 @@ func OpenSessions(ctx context.Context, stateRoot string) (*Store, error) {
 	if err := preparePrivateSQLiteFiles(path); err != nil {
 		return nil, err
 	}
-	db, err := openWritableSQL(path+"?"+writablePragmas, "session")
+	db, err := openWritableSQL(sqliteFileURI(path, "mode=rw&"+writablePragmas), "session")
 	if err != nil {
 		return nil, err
 	}
+	proof := newProofLease(ctx, db, path, db)
 	if _, err = db.ExecContext(ctx, "PRAGMA journal_mode=WAL"); err != nil {
 		db.Close()
 		return nil, err
@@ -100,7 +109,7 @@ func OpenSessions(ctx context.Context, stateRoot string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	s := &Store{DB: db, path: path}
+	s := &Store{DB: db, path: path, proof: proof}
 	if err = s.secureFiles(); err != nil {
 		db.Close()
 		return nil, err
@@ -124,9 +133,15 @@ func OpenSessionsReadOnly(ctx context.Context, stateRoot string) (*Store, error)
 	if err != nil {
 		return nil, err
 	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		_ = release()
+		return nil, err
+	}
+	defer conn.Close()
 	for _, table := range []string{"session_sources", "session_metadata"} {
 		var present int
-		if err = db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&present); err != nil {
+		if err = conn.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&present); err != nil {
 			_ = release()
 			return nil, err
 		}
@@ -135,12 +150,12 @@ func OpenSessionsReadOnly(ctx context.Context, stateRoot string) (*Store, error)
 			return nil, fmt.Errorf("session index missing table %s", table)
 		}
 	}
-	present, err := sessionProofColumn(ctx, db)
+	present, err := sessionProofColumn(ctx, conn)
 	if err != nil {
 		_ = release()
 		return nil, err
 	}
-	return &Store{DB: db, path: path, readOnly: true, releaseReadPool: release, missingProofColumn: !present}, nil
+	return &Store{DB: db, path: path, readOnly: true, releaseReadPool: release, missingProofColumn: !present, proof: newProofLease(ctx, db, path, conn)}, nil
 }
 
 // A scalar subquery returns NULL for a legacy table. Include hidden columns
@@ -149,7 +164,7 @@ const proofColumnSQL = `SELECT type = 'BLOB' COLLATE NOCASE AND [notnull] = 0 AN
 	AND (dflt_value IS NULL OR upper(dflt_value) = 'NULL')
 	FROM pragma_table_xinfo(?) WHERE name = 'antigravity_proof' COLLATE NOCASE`
 
-func sessionProofColumn(ctx context.Context, db *sql.DB) (bool, error) {
+func sessionProofColumn(ctx context.Context, db sqliteRowQueryer) (bool, error) {
 	var valid sql.NullBool
 	if err := db.QueryRowContext(ctx, "SELECT ("+proofColumnSQL+")", "session_sources").Scan(&valid); err != nil {
 		return false, err
@@ -162,7 +177,7 @@ func sessionProofColumn(ctx context.Context, db *sql.DB) (bool, error) {
 
 // Read the version and column in the same SQLite snapshot. A read-only
 // opener can race the transaction that adds the column and advances to 41.
-func coreProofSchema(ctx context.Context, db *sql.DB) (int, error) {
+func coreProofSchema(ctx context.Context, db sqliteRowQueryer) (int, error) {
 	var version, count int
 	var valid sql.NullBool
 	err := db.QueryRowContext(ctx, "SELECT version, (SELECT count(*) FROM schema_metadata), ("+proofColumnSQL+") FROM schema_metadata", "usage_source_files").Scan(&version, &count, &valid)
@@ -403,6 +418,7 @@ type Store struct {
 	closeOnce          sync.Once
 	closeErr           error
 	existingFile       fs.FileInfo
+	proof              *proofLease
 }
 
 // AntigravityProofProjection returns a SELECT expression for source reads.
@@ -479,12 +495,12 @@ func openCurrentExistingCore(ctx context.Context, root, path string, file fs.Fil
 		return nil, err
 	}
 	defer lock.Release()
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_pragma=busy_timeout(0)&_pragma=foreign_keys(1)&_pragma=temp_store(2)"}
-	db, err := openWritableSQL(dsn.String(), "core")
+	dsn := sqliteFileURI(path, "mode=rw&_pragma=busy_timeout(0)&_pragma=foreign_keys(1)&_pragma=temp_store(2)")
+	db, err := openWritableSQL(dsn, "core")
 	if err != nil {
 		return nil, err
 	}
-	result := &Store{DB: db, path: path, existingFile: file}
+	result := &Store{DB: db, path: path, existingFile: file, proof: newProofLease(ctx, db, path, db)}
 	var journal string
 	version, err := coreProofSchema(ctx, db)
 	if err != nil {
@@ -544,12 +560,18 @@ func OpenReadOnly(ctx context.Context, stateRoot string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	version, err := coreProofSchema(ctx, db)
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		_ = release()
 		return nil, err
 	}
-	return &Store{DB: db, path: path, readOnly: true, releaseReadPool: release, missingProofColumn: version < AntigravityProofSchemaVersion}, nil
+	defer conn.Close()
+	version, err := coreProofSchema(ctx, conn)
+	if err != nil {
+		_ = release()
+		return nil, err
+	}
+	return &Store{DB: db, path: path, readOnly: true, releaseReadPool: release, missingProofColumn: version < AntigravityProofSchemaVersion, proof: newProofLease(ctx, db, path, conn)}, nil
 }
 
 // schemaAheadAtRest preserves the lock contention error when a stable version
@@ -684,14 +706,12 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 	if err != nil {
 		return nil, err
 	}
-	databasePath := path + "?" + writablePragmas
-	if !create {
-		databasePath = "file:" + path + "?mode=rw&" + writablePragmas
-	}
+	databasePath := sqliteFileURI(path, "mode=rw&"+writablePragmas)
 	db, err := openWritableSQL(databasePath, "core")
 	if err != nil {
 		return nil, err
 	}
+	proof := newProofLease(ctx, db, path, db)
 	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL"); err != nil {
 		db.Close()
 		return nil, err
@@ -700,7 +720,7 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 		db.Close()
 		return nil, err
 	}
-	store = &Store{DB: db, path: path}
+	store = &Store{DB: db, path: path, proof: proof}
 	if err := store.secureFiles(); err != nil {
 		db.Close()
 		return nil, err
@@ -710,6 +730,9 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
+		if s.proof != nil {
+			s.proof.revoke()
+		}
 		if s.existingFile != nil {
 			s.closeErr = s.DB.Close()
 			return
