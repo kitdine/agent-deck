@@ -327,6 +327,31 @@ func ReadRollout(ctx context.Context, src Source, open func(string) (io.ReadClos
 
 func readRollout(ctx context.Context, src Source, open func(string) (io.ReadCloser, error), prior int64,
 	partial []byte, verify func(PrefixProof) bool, consume func(Record), decodedLimit int64) (RolloutCapture, error) {
+	return readRolloutRecords(ctx, src, open, prior, partial, verify, consume, decodedLimit, nil)
+}
+
+// ReadRolloutWithPrefix visits complete records on both sides of a committed
+// record boundary in one decode. Prefix observations are speculative. Only a
+// matching byte proof releases the suffix, and neither may be published until
+// successful EOF and capture validation. The byte count includes any partial
+// tail and buffered reads, even if the prefix fails and a reset is needed.
+func ReadRolloutWithPrefix(ctx context.Context, src Source, open func(string) (io.ReadCloser, error), prior int64,
+	verify func(PrefixProof) bool, prefix, suffix func(Record)) (RolloutCapture, int64, error) {
+	if prior <= 0 || verify == nil || prefix == nil {
+		return RolloutCapture{}, 0, ErrRolloutPrefix
+	}
+	visit := &rolloutPrefixVisit{consume: prefix}
+	capture, err := readRolloutRecords(ctx, src, open, prior, nil, verify, suffix, rolloutLimit, visit)
+	return capture, visit.decoded, err
+}
+
+type rolloutPrefixVisit struct {
+	consume func(Record)
+	decoded int64
+}
+
+func readRolloutRecords(ctx context.Context, src Source, open func(string) (io.ReadCloser, error), prior int64,
+	partial []byte, verify func(PrefixProof) bool, consume func(Record), decodedLimit int64, visit *rolloutPrefixVisit) (RolloutCapture, error) {
 	if err := validateRolloutObservation(src); err != nil {
 		return RolloutCapture{}, err
 	}
@@ -362,9 +387,14 @@ func readRollout(ctx context.Context, src Source, open func(string) (io.ReadClos
 	} else if readerAt, ok := file.(io.ReaderAt); ok {
 		input = io.NewSectionReader(readerAt, 0, src.Size)
 	}
-	reader := bufio.NewReaderSize(&rolloutInput{ctx: ctx, src: input, left: limit}, 64<<10)
+	decoded := &rolloutInput{ctx: ctx, src: input, left: limit}
+	reader := bufio.NewReaderSize(decoded, 64<<10)
 	digest := newPrefixDigest()
-	if verify != nil {
+	offset := prior - int64(len(partial))
+	if visit != nil {
+		offset = 0
+		defer func() { visit.decoded = limit - decoded.left }()
+	} else if verify != nil {
 		if _, err := io.CopyN(digest, reader, prior); err != nil {
 			if errors.Is(err, io.EOF) {
 				return RolloutCapture{}, ErrRolloutPrefix
@@ -375,7 +405,6 @@ func readRollout(ctx context.Context, src Source, open func(string) (io.ReadClos
 			return RolloutCapture{}, ErrRolloutPrefix
 		}
 	}
-	offset := prior - int64(len(partial))
 	for {
 		line, err := readRecordLine(reader)
 		if err != nil && !errors.Is(err, io.EOF) {
@@ -388,10 +417,17 @@ func readRollout(ctx context.Context, src Source, open func(string) (io.ReadClos
 				partial = nil
 			}
 			end := offset + int64(len(line))
-			if consume != nil {
+			handle := consume
+			if visit != nil && offset < prior {
+				if end > prior || end == prior && !verify(digest.proof()) {
+					return RolloutCapture{}, ErrRolloutPrefix
+				}
+				handle = visit.consume
+			}
+			if handle != nil {
 				var value map[string]any
 				malformed := json.Unmarshal(line[:len(line)-1], &value) != nil
-				consume(Record{Offset: offset, End: end, Kind: classify(value), Value: value, Malformed: malformed})
+				handle(Record{Offset: offset, End: end, Kind: classify(value), Value: value, Malformed: malformed})
 			}
 			offset = end
 		}
@@ -405,6 +441,9 @@ func readRollout(ctx context.Context, src Source, open func(string) (io.ReadClos
 			}
 			if !src.Compressed() && end != src.Size {
 				return RolloutCapture{}, ErrSourceChanged
+			}
+			if visit != nil && offset < prior {
+				return RolloutCapture{}, ErrRolloutPrefix
 			}
 			validate := func() error { return validateRolloutCapture(ctx, src, whole.Digest) }
 			if err = validate(); err != nil {

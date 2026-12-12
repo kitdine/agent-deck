@@ -704,17 +704,12 @@ func (s *Service) scanInventory(ctx context.Context, inventory Inventory, progre
 	if err != nil {
 		return nil, err
 	}
-	changed := make(map[string]bool, len(inventory.Added)+len(inventory.Appended)+len(inventory.Mutated))
-	for _, paths := range [][]string{inventory.Added, inventory.Appended, inventory.Mutated} {
-		for _, path := range paths {
-			changed[path] = true
-		}
-	}
+	plan := classifyUsageSources(inventory, recoveryCandidates, failures, nil)
 	forceRebuild := func(entry InventoryEntry) bool {
-		return recoveryCandidates[entry.Path] || failures.NeedsReplay(entry.Path)
+		return plan[entry.Path].replay
 	}
 	unchanged := func(entry InventoryEntry) bool {
-		return !forceRebuild(entry) && !changed[entry.Path] && failures.Known(entry.source()) == nil
+		return plan[entry.Path].reuse
 	}
 	unchangedEntries := []InventoryEntry{}
 	for _, entry := range inventory.Entries {
@@ -967,23 +962,20 @@ func (s *Service) PlanForCoordinator(ctx context.Context, coordinator *ingest.Co
 	if err != nil {
 		return Inventory{}, err
 	}
+	return s.planUsageInventory(ctx, coordinator, inventory, nil, removed...)
+}
+
+// A shared round supplies its batch of the original inventory and the same
+// proof plan used by the scan classifier. No second discovery is needed.
+func (s *Service) planUsageInventory(ctx context.Context, coordinator *ingest.Coordinator, inventory Inventory, proofs *codexProofPlan, removed ...string) (Inventory, error) {
 	_, recoveryCandidates, err := s.orphanRecoveryCandidates(ctx, inventory.Entries, append(removed, inventory.Removed...), inventory.PendingMissing)
 	if err != nil {
 		return Inventory{}, err
 	}
-	changed := make(map[string]bool, len(inventory.Added)+len(inventory.Appended)+len(inventory.Mutated))
-	appended := make(map[string]bool, len(inventory.Appended))
-	for _, paths := range [][]string{inventory.Added, inventory.Appended, inventory.Mutated} {
-		for _, path := range paths {
-			changed[path] = true
-		}
-	}
-	for _, path := range inventory.Appended {
-		appended[path] = true
-	}
+	plan := classifyUsageSources(inventory, recoveryCandidates, s.Failures, proofs)
 	for _, entry := range inventory.Entries {
-		replay := recoveryCandidates[entry.Path] || s.Failures.NeedsReplay(entry.Path)
-		if !replay && !changed[entry.Path] {
+		decision := plan[entry.Path]
+		if !decision.body {
 			coordinator.Skip(entry.Path, ingest.ConsumerUsage)
 			continue
 		}
@@ -1000,7 +992,7 @@ func (s *Service) PlanForCoordinator(ctx context.Context, coordinator *ingest.Co
 			continue
 		}
 		start := int64(0)
-		if appended[entry.Path] && !replay {
+		if decision.appendOnly && !decision.replay {
 			start, err = s.plannedAppendStart(ctx, entry)
 			if err != nil {
 				return Inventory{}, err
@@ -1177,7 +1169,13 @@ type preparedSource struct {
 	// codexReread marks a whole read that reread evidence started.
 	codexReread   bool
 	codexTailPair *codexTailPair
-	tools         []activity.Record
+	// The proof-aware preparation path supplies a cursor and observations
+	// for the round writer. A supplement must never publish source events.
+	proof      *codexSourceProof
+	proofTurn  string
+	proofBytes int64
+	supplement *codexProofSupplement
+	tools      []activity.Record
 	// facts are the committed requests a backfill read again.
 	facts            []Event
 	cursor           int64
@@ -1227,12 +1225,16 @@ func (p *preparedSource) close() {
 
 // rows is the writer's work estimate for transaction sizing.
 func (p *preparedSource) rows() int {
-	return len(p.facts) + len(p.events) + len(p.codexResponses) + len(p.tools) + len(p.state.signals) + 1
+	rows := len(p.facts) + len(p.events) + len(p.codexResponses) + len(p.tools) + len(p.state.signals) + 1
+	if p.proof != nil {
+		rows += len(p.proof.Members)
+	}
+	return rows
 }
 
 // weight estimates the result's resident bytes for the admission budget.
 func (p *preparedSource) weight() int64 {
-	return int64(p.rows())*512 + p.readBytes
+	return int64(p.rows())*512 + p.readBytes + p.proofBytes
 }
 
 // usageCheckpoint is the committed per-source state a reduce starts from. The
@@ -1304,6 +1306,11 @@ func (s *Service) prepareSource(ctx context.Context, entry InventoryEntry, force
 
 func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEntry, forceRebuild bool,
 	coordinator *ingest.Coordinator, replay codexReplayEvidence) (p *preparedSource, err error) {
+	return s.prepareSourceForPlan(ctx, entry, forceRebuild, coordinator, replay, nil)
+}
+
+func (s *Service) prepareSourceForPlan(ctx context.Context, entry InventoryEntry, forceRebuild bool,
+	coordinator *ingest.Coordinator, replay codexReplayEvidence, plan *codexProofPlan) (p *preparedSource, err error) {
 	finishPrepare := perftrace.Span(perftrace.UsagePrepare)
 	defer finishPrepare()
 	p = &preparedSource{entry: entry, forceRebuild: forceRebuild, codexReread: replay.reread, r: newSourceStats()}
@@ -1344,9 +1351,14 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		}
 	}
 	restoredCodexCursor := false
+	var prior codexCursorEvidence
 	if found && client == "codex" {
 		var cursorErr error
-		restoredCodexCursor, cursorErr = restoreCodexSignalCursor(&state)
+		if plan != nil {
+			restoredCodexCursor, prior, cursorErr = restoreCodexSignalWithEvidence(&state)
+		} else {
+			restoredCodexCursor, cursorErr = restoreCodexSignalCursor(&state)
+		}
 		if cursorErr != nil {
 			return p, cursorErr
 		}
@@ -1390,6 +1402,28 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 	factsEnd, facts := int64(0), []Event(nil)
 	factsState := parseState{codexCumulative: map[string]map[string]int64{}}
 	codex := codexSourceReducer{state: &state, path: path, fromCursor: cursor > 0, replay: replay}
+	startProof := func(prefix int64, mutated bool) error {
+		if plan == nil || client != "codex" {
+			return nil
+		}
+		generation := prior.Generation
+		if mutated || generation == "" {
+			generation = newCodexGeneration()
+		}
+		// A legacy rewrite can leave the tail but remove its carrier. Let
+		// the reducer request replay only if this append needs that member.
+		if prefix > 0 && prior.Vectors.NativeID != "" && state.codexRollout.NativeTail != nil {
+			if _, err := plan.tailLookup(path)(state.codexRollout.NativeTail.Digest, prior.Vectors.NativeID); err != nil {
+				prior.Vectors.NativeID = ""
+			}
+		}
+		reducer, err := newCodexProofReducer(&state, path, prefix, replay, generation, prior)
+		if err != nil {
+			return err
+		}
+		codex = *reducer
+		return nil
+	}
 	emit := func(value map[string]any, recordOffset int64) {
 		// Claude only: Codex encodes its session creation time in a UUIDv7 id and
 		// its branch of the judgement is unchanged, so nothing reads this for it.
@@ -1449,40 +1483,74 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		p.close()
 		evidence := codex.replay
 		evidence.reread = true
-		return s.prepareSourceWithReplay(ctx, entry, true, nil, evidence)
+		retried, err := s.prepareSourceForPlan(ctx, entry, true, nil, evidence, plan)
+		if err == nil && plan != nil {
+			retried.readBytes += p.readBytes
+		}
+		return retried, err
 	}
 	reduceCodex := func() error {
+		if plan != nil {
+			proof, err := codex.reduceWithProof(ctx, s.Store.DB, plan.tailLookup(path))
+			if err != nil || codex.revisit {
+				return err
+			}
+			events, p.proof = proof.Events, proof
+			return p.encodeProof(ctx, state, plan.limit)
+		}
 		if err := codex.checkPendingContextOverflow(ctx, s.Store.DB, checkpoint.cursor); err != nil {
 			return err
 		}
 		events, p.codexResponses = codex.reduce()
 		return nil
 	}
-	if standaloneRollout(entry, checkpoint) {
+	// A standalone proof replay can validate the entire captured prefix
+	// while decoding it, even for an unchanged plain file.
+	proofReplay := plan != nil && client == "codex" && coordinator == nil && forceRebuild && stableMetadata
+	if standaloneRollout(entry, checkpoint) || proofReplay {
 		if coordinator != nil {
 			coordinator.Skip(path, ingest.ConsumerUsage)
+		}
+		consumeSuffix := func(record ingest.Record) {
+			consume(record.Value, record.Malformed, record.Offset)
 		}
 		read := func(prior int64, verify func(ingest.PrefixProof) bool, reduce bool) (ingest.RolloutCapture, error) {
 			var consumeRecord func(ingest.Record)
 			if reduce {
-				consumeRecord = func(record ingest.Record) {
-					consume(record.Value, record.Malformed, record.Offset)
-				}
+				consumeRecord = consumeSuffix
 			}
-			return ingest.ReadRollout(ctx, entry.source(), func(path string) (io.ReadCloser, error) {
+			capture, err := ingest.ReadRollout(ctx, entry.source(), func(path string) (io.ReadCloser, error) {
 				return s.open(path)
 			}, prior, nil, verify, consumeRecord)
+			if plan != nil {
+				p.readBytes += capture.Cursor
+			}
+			return capture, err
 		}
 		var capture ingest.RolloutCapture
+		var captured *codexPrefixEvidence
 		reappeared := found && checkpoint.changed < 0
 		fullReplay := forceRebuild || reappeared || reparse
 		backfill = backfill && !reappeared
 		generationChanged := oldIdentity != entry.Identity || oldSize != entry.Size || oldChanged != entry.ChangedAt || oldModified != entry.ModifiedAt
 		tryPrefix := found && (generationChanged || !reparse && !forceRebuild && !backfill)
 		if tryPrefix {
-			capture, err = read(cursor, func(proof ingest.PrefixProof) bool {
-				return ingest.MatchPrefix(oldHash, proof, false)
-			}, !fullReplay && !backfill)
+			if !fullReplay && !backfill {
+				if err = startProof(cursor, false); err != nil {
+					return p, err
+				}
+				if plan != nil {
+					src := plan.sources[path]
+					if src != nil && src.converting && src.entry == entry && src.checkpoint == checkpoint {
+						capture, captured, p.readBytes, err = src.capturePrefix(ctx, s, state, codex.proof, consumeSuffix)
+					}
+				}
+			}
+			if err == nil && capture.Validate == nil {
+				capture, err = read(cursor, func(proof ingest.PrefixProof) bool {
+					return ingest.MatchPrefix(oldHash, proof, false)
+				}, !fullReplay && !backfill)
+			}
 		}
 		sourceMutated := found && (errors.Is(err, ingest.ErrRolloutPrefix) || (!tryPrefix && generationChanged))
 		if err != nil && !errors.Is(err, ingest.ErrRolloutPrefix) {
@@ -1496,6 +1564,9 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		case !tryPrefix || fullReplay || sourceMutated:
 			state = parseState{codexCumulative: map[string]map[string]int64{}}
 			codex = codexSourceReducer{state: &state, path: path, replay: replay}
+			if err = startProof(0, sourceMutated); err != nil {
+				return p, err
+			}
 			activityParser = activity.NewParser(client, path)
 			activityParser.SetMachineIdentity(s.activityMachineIdentity(ctx))
 			capture, err = read(0, nil, true)
@@ -1508,6 +1579,9 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		}
 		if err != nil {
 			return p, ingest.SourceFailure(entry.source(), err)
+		}
+		if proofReplay && (checkpoint.cursor != capture.Cursor || !ingest.MatchPrefix(oldHash, capture.Complete, false)) {
+			return p, ingest.SourceFailure(entry.source(), ingest.ErrSourceChanged)
 		}
 		if err = reduceCodex(); err != nil {
 			return p, err
@@ -1537,6 +1611,11 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			p.thread = sql.NullString{String: state.thread, Valid: true}
 		case !found || reset:
 			p.thread = sql.NullString{Valid: true}
+		}
+		if captured != nil {
+			if err := p.retainPrefix(ctx, plan, captured); err != nil {
+				return p, err
+			}
 		}
 		return p, nil
 	}
@@ -1587,6 +1666,9 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		r["replaced"]++
 	} else if backfill {
 		factsEnd, cursor = cursor, 0
+	}
+	if err = startProof(cursor, sourceMutated); err != nil {
+		return p, err
 	}
 	var data []byte
 	var sharedStream *ingest.Stream

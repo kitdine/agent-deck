@@ -1,0 +1,682 @@
+package usage
+
+import (
+	"errors"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/kitdine/agent-deck/internal/ingest"
+)
+
+type proofReadCount struct {
+	opens int
+	bytes int64
+}
+
+func countProofReads(s *Service) map[string]*proofReadCount {
+	reads := make(map[string]*proofReadCount)
+	s.Open = func(path string) (SourceFile, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		if reads[path] == nil {
+			reads[path] = &proofReadCount{}
+		}
+		reads[path].opens++
+		return countingSourceFile{File: f, bytes: &reads[path].bytes}, nil
+	}
+	return reads
+}
+
+func proofInventory(t *testing.T, s *Service) (Inventory, *codexProofPlan) {
+	t.Helper()
+	inv, err := s.Inventory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := s.planCodexProof(t.Context(), inv, s.Failures, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return inv, plan
+}
+
+func proofCheckpoint(t *testing.T, s *Service, path string) usageCheckpoint {
+	t.Helper()
+	cp, err := loadUsageCheckpoint(t.Context(), s.Store.DB, path)
+	if err != nil || !cp.found {
+		t.Fatalf("checkpoint %s: %v", path, err)
+	}
+	return cp
+}
+
+func checkProofSupplement(t *testing.T, s *Service, item *preparedSource) {
+	t.Helper()
+	ctx := t.Context()
+	tx, err := s.Store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err = item.validateSupplement(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	cp := item.checkpoint
+	if item.cursor != cp.cursor || item.anchorHash != cp.hash || item.reset || item.sourceMutated ||
+		item.r["source_resets"] != 0 || item.r["replaced"] != 0 || len(item.events)+len(item.tools)+len(item.facts) != 0 ||
+		item.proofBytes <= int64(len(item.proofTurn)) || item.weight() <= item.readBytes+int64(item.rows())*512 {
+		t.Fatal("proof-only read advanced source state, emitted events or hid admission cost")
+	}
+	state := parseState{turn: item.proofTurn}
+	ok, decoded, err := restoreCodexSignalWithEvidence(&state)
+	if !ok || err != nil || decoded.Generation == "" || decoded.Generation != item.proof.generation ||
+		storedCodexTurn(state) != storedCodexTurn(item.state) {
+		t.Fatalf("lost original signal or generation: %v", err)
+	}
+}
+
+func proofPair(t *testing.T, s *Service) (string, string) {
+	t.Helper()
+	parent, child := treePath(s, "parent"), treePath(s, "child")
+	writeSource(t, parent, treeMeta(t, treeParent, treeParent, nil), treeGuardian(t, "response", "root", "gpt-5.4", 100))
+	writeSource(t, child, guardianChildLines(t, treeChild, treeParent, "response", "root", 100)...)
+	return parent, child
+}
+
+func TestGuardianProofReadBudget(t *testing.T) {
+	ctx := t.Context()
+	for _, kind := range []string{"plain", "compressed"} {
+		t.Run(kind, func(t *testing.T) {
+			s := codexTreeService(t)
+			parent, child := proofPair(t, s)
+			other := treePath(s, "unrelated")
+			writeSource(t, other, treeMeta(t, treeParent, treeParent, nil), treeGuardian(t, "alone", "root", "", 42))
+			padding := strings.Repeat("{\"type\":\"world_state\"}\n", 600)
+			appendSource(t, parent, treeGuardian(t, "retry", "root", "gpt-5.4", 200), padding)
+			appendSource(t, child, treeUsage(t, treeChild, treeParent, "execution-turn", "root", "retry", "gpt-5.4", treeTokens(200, 10, 10), nil), padding)
+			if kind == "compressed" {
+				encoder := rolloutEncoder(t)
+				for _, path := range []string{child, parent} {
+					raw, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					writeRolloutBytes(t, path+".zst", encoder.EncodeAll(raw, nil))
+					removeRollout(t, path)
+				}
+			}
+			scanFacts(t, s)
+			before := treeLedger(t, s)
+			reads := countProofReads(s)
+			inv, p := proofInventory(t, s)
+			if len(inv.Added)+len(inv.Mutated)+len(inv.Appended) != 0 || len(reads) != 0 || len(before) != 3 {
+				t.Fatalf("expected three legacy rows and no file reads: %d %v", len(before), reads)
+			}
+			coordinator := ingest.NewCoordinator(inv.sources(), ingest.Options{RequirePlans: true})
+			defer coordinator.Close()
+			if _, err := s.planUsageInventory(ctx, coordinator, inv, p); err != nil {
+				t.Fatal(err)
+			}
+			decisions := classifyUsageSources(inv, nil, s.Failures, p)
+			for _, entry := range inv.Entries {
+				skipped, err := coordinator.SkippedSource(entry.Path, ingest.ConsumerUsage)
+				d := decisions[entry.Path]
+				if err != nil || !skipped || d.body || d.reuse != (entry.Path == other) || d.supplement == d.reuse {
+					t.Fatalf("shared plan %s: %+v skipped=%v err=%v", entry.Path, d, skipped, err)
+				}
+			}
+			if len(p.byPath[child]) != 2 || len(p.byPath[parent]) != 2 || !p.pending[codexDigest("alone")] {
+				t.Fatal("missed a non-winner or a single representation")
+			}
+			coordinator.ConsumerDone(ingest.ConsumerUsage)
+			var calls int
+			err := p.prepareSupplements(ctx, s, nil, s.Failures, func(item *preparedSource) error {
+				calls++
+				checkProofSupplement(t, s, item)
+				if len(item.proof.Members) != 2 {
+					t.Fatalf("got %d responses", len(item.proof.Members))
+				}
+				for _, ms := range item.proof.Members {
+					if len(ms) != 1 || !ms[0].Usage.complete() || !codexIdentified(ms[0]) {
+						t.Fatalf("missing explicit zeros: %+v", ms)
+					}
+				}
+				physical := item.entry.source().PhysicalPath()
+				count := reads[physical]
+				if count == nil || count.opens != 1 || count.bytes <= 0 || kind == "plain" && (count.bytes >= item.cursor/2 || count.bytes != item.readBytes) ||
+					kind == "compressed" && (count.bytes != item.entry.Size || item.readBytes != item.cursor) {
+					t.Fatalf("%s count=%+v cursor=%d size=%d charged=%d", kind, count, item.cursor, item.entry.Size, item.readBytes)
+				}
+				t.Logf("%s %s opens=%d physical=%d logical charge=%d", kind, item.proof.Members[codexDigest("response")][0].Candidate.Kind, count.opens, count.bytes, item.readBytes)
+				return nil
+			})
+			if err != nil || calls != 2 || len(reads) != 2 || !slices.Equal(treeLedger(t, s), before) {
+				t.Fatalf("calls=%d reads=%v err=%v", calls, reads, err)
+			}
+		})
+	}
+
+	t.Run("known complete with native cumulative", func(t *testing.T) {
+		// Nonzero fields survive the old encoding, including a cumulative
+		// tail. Tagging that tail must not require either body.
+		s := codexTreeService(t)
+		parent, child := treePath(s, "parent"), treePath(s, "child")
+		v := chunkUsage(100)
+		writeSource(t, parent, treeMeta(t, treeParent, treeParent, nil), treeJSON(t, treeAt, "event_msg", map[string]any{
+			"type": "raw_response_completed", "response_id": "response",
+			"guardian": map[string]any{"parent_turn_id": "root"}, "token_usage": v}))
+		lines := guardianChildLines(t, treeChild, treeParent, "response", "root", 100)
+		lines[3] = treeUsage(t, treeChild, treeParent, "execution-turn", "root", "response", "gpt-5.4", v, v)
+		writeSource(t, child, lines...)
+		scanFacts(t, s)
+		reads := countProofReads(s)
+		_, plan := proofInventory(t, s)
+		checkpointProofPair(t, s, plan)
+		if len(reads) != 0 {
+			t.Fatal("read complete original fields")
+		}
+		appendSource(t, child, treeLegacy(t, v, v))
+		_, next := proofInventory(t, s)
+		p, err := s.prepareSourceForPlan(ctx, next.sources[child].entry, false, nil, codexReplayEvidence{}, next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.close()
+		d := codexDigest("response")
+		if p.codexReread || p.sourceMutated || p.proof.prefix == 0 || len(codexLocalEligibility(d, p.proof.Members[d])) != 1 {
+			t.Fatal("failed to reuse the verified native tail")
+		}
+	})
+	t.Run("missing reasoning", func(t *testing.T) {
+		s := codexTreeService(t)
+		parent, _ := proofPair(t, s)
+		g := treeTokens(100, 10, 10)
+		delete(g, "reasoning_output_tokens")
+		writeSource(t, parent, treeMeta(t, treeParent, treeParent, nil), treeJSON(t, treeAt, "event_msg", map[string]any{
+			"type": "raw_response_completed", "response_id": "response", "guardian": map[string]any{"parent_turn_id": "root"}, "token_usage": g}))
+		scanFacts(t, s)
+		_, plan := proofInventory(t, s)
+		item, err := plan.prepareSupplement(t.Context(), s, plan.sources[parent])
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer item.close()
+		checkProofSupplement(t, s, item)
+		m := item.proof.Members[codexDigest("response")][0]
+		if m.Usage.Known != codexAllBits || m.Usage.possible() {
+			t.Fatal("omitted reasoning was treated as an explicit zero")
+		}
+	})
+
+	t.Run("ineligible", func(t *testing.T) {
+		for _, reason := range []string{"unequal", "other-turn", "known-omission", "joint-null"} {
+			t.Run(reason, func(t *testing.T) {
+				s := codexTreeService(t)
+				parent, child := proofPair(t, s)
+				g, b := treeTokens(100, 10, 10), treeTokens(100, 10, 10)
+				turn := "root"
+				switch reason {
+				case "unequal":
+					g = treeTokens(200, 10, 10)
+				case "other-turn":
+					turn = "other"
+				case "known-omission":
+					delete(g, "cache_write_input_tokens")
+				case "joint-null":
+					g["cached_input_tokens"] = nil
+					b["cached_input_tokens"] = 0
+				}
+				writeSource(t, parent, treeMeta(t, treeParent, treeParent, nil), treeJSON(t, treeAt, "event_msg", map[string]any{
+					"type": "raw_response_completed", "response_id": "response", "guardian": map[string]any{"parent_turn_id": turn}, "token_usage": g}))
+				lines := guardianChildLines(t, treeChild, treeParent, "response", "root", 100)
+				lines[3] = treeUsage(t, treeChild, treeParent, "execution-turn", "root", "response", "gpt-5.4", b, nil)
+				writeSource(t, child, lines...)
+				scanFacts(t, s)
+				reads := countProofReads(s)
+				_, p := proofInventory(t, s)
+				if len(p.byPath[child]) != 1 || len(p.byPath[parent]) != 1 {
+					t.Fatal("missing committed candidates")
+				}
+				err := p.prepareSupplements(ctx, s, nil, nil, func(*preparedSource) error { return errors.New("ineligible pair") })
+				if err != nil || len(reads) != 0 {
+					t.Fatalf("reads=%v err=%v", reads, err)
+				}
+			})
+		}
+	})
+
+	t.Run("late requester", func(t *testing.T) {
+		s := codexTreeService(t)
+		child, parent := treePath(s, "child"), treePath(s, "parent")
+		writeSource(t, child, guardianChildLines(t, treeChild, treeParent, "response", "root", 100)...)
+		scanFacts(t, s)
+		writeSource(t, parent, treeMeta(t, treeParent, treeParent, nil), treeGuardian(t, "response", "root", "", 100))
+		inv, p := proofInventory(t, s)
+		decisions := classifyUsageSources(inv, nil, nil, p)
+		if !decisions[child].reuse || !decisions[parent].body {
+			t.Fatalf("early plan: %+v", decisions)
+		}
+		// Let the normal writer commit the late source. Its legacy output
+		// needs both masks. No new shared stream is available at this point.
+		scanFacts(t, s)
+		reads := countProofReads(s)
+		commit := codexProofCommit{path: parent, checkpoint: proofCheckpoint(t, s, parent), digests: []string{codexDigest("response")}}
+		err := p.prepareSupplements(ctx, s, []codexProofCommit{commit}, nil, func(item *preparedSource) error {
+			checkProofSupplement(t, s, item)
+			return nil
+		})
+		if err != nil || len(reads) != 2 || reads[child].opens != 1 || reads[parent].opens != 1 {
+			t.Fatalf("late plan: reads=%v err=%v", reads, err)
+		}
+	})
+
+	t.Run("unknown until retry", func(t *testing.T) {
+		s := codexTreeService(t)
+		parent, child := proofPair(t, s)
+		scanFacts(t, s)
+		checkpoint := proofCheckpoint(t, s, parent)
+		s.Failures = ingest.NewFailureCache(nil)
+		_, p := proofInventory(t, s)
+		removeRollout(t, parent)
+		err := p.prepareSupplements(ctx, s, nil, s.Failures, func(item *preparedSource) error {
+			if item.entry.Path != child {
+				t.Fatal("a vanished source was accepted")
+			}
+			return nil
+		})
+		if !ingest.NeedsRetry(err) || !s.Failures.NeedsRetry() || checkpoint != proofCheckpoint(t, s, parent) {
+			t.Fatalf("read failure did not remain retryable: %v", err)
+		}
+		removeRollout(t, child)
+		scanFacts(t, s)
+		reads := countProofReads(s)
+		inv, empty := proofInventory(t, s)
+		if len(inv.Entries) != 0 || len(empty.byPath[parent]) == 0 || len(empty.byPath[child]) == 0 || !empty.pending[codexDigest("response")] || len(reads) != 0 {
+			t.Fatal("lost retained digest with no active source")
+		}
+	})
+
+	t.Run("old writer appends an independent response", func(t *testing.T) {
+		s := codexTreeService(t)
+		_, child := proofPair(t, s)
+		scanFacts(t, s)
+		_, plan := proofInventory(t, s)
+		before := checkpointProofPair(t, s, plan)
+		// The production writer at this baseline knows parser 16 but does
+		// not write evidence_v1. Its append drops just this cursor binding.
+		appendSource(t, child, treeUsage(t, treeChild, treeParent, "execution-turn", "root", "other", "gpt-5.4", treeTokens(200, 10, 10), nil))
+		scanFacts(t, s)
+		_, mixed := proofInventory(t, s)
+		if !mixed.pending[codexDigest("response")] || mixed.sources[child].cursor.Generation != "" {
+			t.Fatal("missed a same-version legacy rewrite")
+		}
+		var verified bool
+		err := mixed.prepareSupplements(ctx, s, nil, nil, func(item *preparedSource) error {
+			checkProofSupplement(t, s, item)
+			if item.entry.Path == child {
+				ms := item.proof.Members[codexDigest("response")]
+				verified = len(ms) == 1 && codexIdentified(ms[0]) && ms[0].Generation != before[child]
+			}
+			return nil
+		})
+		if err != nil || !verified {
+			t.Fatalf("mixed writer verification=%v err=%v", verified, err)
+		}
+	})
+
+	t.Run("old dual requires local replay", func(t *testing.T) {
+		s := scannedProofDual(t)
+		path := treePath(s, "dual")
+		reads := countProofReads(s)
+		_, p := proofInventory(t, s)
+		var calls int
+		err := p.prepareSupplements(ctx, s, nil, nil, func(item *preparedSource) error {
+			checkProofSupplement(t, s, item)
+			calls++
+			d := codexDigest("response")
+			if got := codexLocalEligibility(d, item.proof.Members[d]); len(got) != 1 || got[0].Kind != codexDualVote {
+				t.Fatalf("dual endpoints: %+v", got)
+			}
+			return nil
+		})
+		if err != nil || calls != 1 || reads[path].opens != 1 || reads[path].bytes != p.sources[path].entry.Size {
+			t.Fatalf("calls=%d reads=%v err=%v", calls, reads, err)
+		}
+	})
+	t.Run("old dual equivalent compression", func(t *testing.T) {
+		checkProofDualCompression(t, scannedProofDual(t))
+	})
+	t.Run("old dual compressed with appended request", checkProofDualCompressedAppend)
+}
+
+func checkProofDualCompressedAppend(t *testing.T) {
+	ctx := t.Context()
+	s := openIdentityService(t, t.TempDir())
+	path := treePath(s, "dual")
+	// The same native, legacy and independent request sequence as
+	// TestCodexRolloutAttributionAppendedPairCountsOneReplacedEvent.
+	u := treeTokens(100, 10, 5)
+	writeSource(t, path, treeMeta(t, treeParent, treeParent, nil), treeContext(t, "turn", "turn", "gpt-5.4"),
+		treeUsage(t, treeParent, treeParent, "turn", "turn", "paired", "", u, u))
+	scanFacts(t, s)
+	appendSource(t, path, treeLegacy(t, u, u))
+	scanFacts(t, s)
+	before := proofCheckpoint(t, s, path)
+	ledger := treeLedger(t, s)
+	if len(ledger) != 1 || ledger[0].pair != "dual" || ledger[0].input != 100 {
+		t.Fatalf("expected one dual request: %+v", ledger)
+	}
+	appendSource(t, path, treeUsage(t, treeParent, treeParent, "turn", "turn", "later", "", u, treeTokens(200, 20, 10)))
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := rolloutEncoder(t).EncodeAll(raw, nil)
+	writeRolloutBytes(t, path+".zst", frame)
+	removeRollout(t, path)
+	reads := countProofReads(s)
+	inv, plan := proofInventory(t, s)
+	decision := classifyUsageSources(inv, nil, s.Failures, plan)[path]
+	if !decision.body || decision.reuse || decision.replay || len(reads) != 0 {
+		t.Fatalf("unexpected initial plan: %+v reads=%v", decision, reads)
+	}
+	item, err := s.prepareSourceForPlan(ctx, plan.sources[path].entry, decision.replay, nil, codexReplayEvidence{}, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer item.close()
+	if item.checkpointOnly || item.codexReread || item.sourceMutated || item.reset || item.r["source_resets"] != 0 ||
+		item.proof == nil || item.proof.prefix != before.cursor || item.cursor != int64(len(raw)) || item.readBytes != item.cursor {
+		t.Fatalf("expected append from %d to %d, got cursor=%d charge=%d stats=%v", before.cursor, len(raw), item.cursor, item.readBytes, item.r)
+	}
+	later := codexDigest("later")
+	added := item.proof.Members[later]
+	if len(item.proof.Members) != 1 || len(added) != 1 || added[0].Candidate.Offset != before.cursor ||
+		added[0].Usage.Value.Input != 100 || added[0].Cumulative == nil || added[0].Cumulative.Value.Input != 200 {
+		t.Fatalf("expected only the appended request: %+v", item.proof.Members)
+	}
+	if !ingest.MatchPrefix(before.hash, ingest.PrefixProof{Digest: hash(raw[:before.cursor])}, false) ||
+		!ingest.MatchPrefix(item.anchorHash, ingest.PrefixProof{Digest: hash(raw)}, false) {
+		t.Fatal("checkpoint does not cover the exact raw prefix and appended bytes")
+	}
+	count := reads[path+".zst"]
+	if len(reads) != 1 || count == nil || count.opens != 1 || count.bytes != int64(len(frame)) {
+		t.Fatalf("prefix=%d decoded=%d charge=%d frame=%d reads=%+v", before.cursor, len(raw), item.readBytes, len(frame), count)
+	}
+	suffix := preparedSource{proof: item.proof}
+	if err := suffix.encodeProof(ctx, item.state, plan.limit); err != nil {
+		t.Fatal(err)
+	}
+	if item.proofBytes <= suffix.proofBytes || item.weight() < item.readBytes+item.proofBytes {
+		t.Fatalf("uncharged prefix evidence: proof=%d suffix=%d weight=%d", item.proofBytes, suffix.proofBytes, item.weight())
+	}
+	// Hand the actual suffix candidate to the existing writer, which
+	// still publishes the pre-evidence representation.
+	item.codexResponses = map[string][]codexResponseCandidate{later: {added[0].Candidate}}
+	writer := usageWriter{s: s, ctx: ctx}
+	defer writer.abort()
+	if committed, err := writer.write(item, false); err != nil || !committed {
+		t.Fatalf("append committed=%v err=%v", committed, err)
+	}
+	after := proofCheckpoint(t, s, path)
+	got := treeLedger(t, s)
+	if !ingest.CompressedIdentity(after.identity) || after.cursor != item.cursor || after.hash != item.anchorHash ||
+		len(got) != 2 || !slices.Contains(got, ledger[0]) || item.r["imported"] != 1 || item.r["replaced"] != 0 {
+		t.Fatalf("expected one new request: ledger=%+v stats=%v", got, item.r)
+	}
+	calls := 0
+	commit := codexProofCommit{path: path, checkpoint: after, digests: []string{later}}
+	err = plan.prepareSupplements(ctx, s, []codexProofCommit{commit}, s.Failures, func(supplement *preparedSource) error {
+		checkProofSupplement(t, s, supplement)
+		calls++
+		d := codexDigest("paired")
+		votes := codexLocalEligibility(d, supplement.proof.Members[d])
+		if supplement.readBytes != 0 || supplement.proof.generation != item.proof.generation ||
+			len(votes) != 1 || votes[0].Kind != codexDualVote || votes[0].Value.Input != 100 {
+			t.Fatalf("prefix supplement charge=%d votes=%+v", supplement.readBytes, votes)
+		}
+		return nil
+	})
+	if err != nil || calls != 1 || len(reads) != 1 || count.opens != 1 || count.bytes != int64(len(frame)) ||
+		proofCheckpoint(t, s, path) != after || !slices.Equal(treeLedger(t, s), got) {
+		t.Fatalf("supplements=%d reads=%+v err=%v", calls, count, err)
+	}
+	t.Logf("prefix=%d opens=%d physical=%d decoded=%d proof=%d suffixProof=%d new=1 dual=100",
+		before.cursor, count.opens, count.bytes, item.readBytes, item.proofBytes, suffix.proofBytes)
+}
+
+func scannedProofDual(t *testing.T) *Service {
+	t.Helper()
+	s := openIdentityService(t, t.TempDir())
+	path := treePath(s, "dual")
+	v := treeTokens(100, 10, 10)
+	writeSource(t, path, treeMeta(t, treeParent, treeParent, nil), treeContext(t, "root", "root", "gpt-5.4"),
+		treeUsage(t, treeParent, treeParent, "root", "root", "response", "gpt-5.4", v, v), treeLegacy(t, v, v))
+	scanFacts(t, s)
+	return s
+}
+
+func checkProofDualCompression(t *testing.T, s *Service) {
+	t.Helper()
+	ctx := t.Context()
+	path := treePath(s, "dual")
+	before := proofCheckpoint(t, s, path)
+	ledger := treeLedger(t, s)
+	if len(ledger) != 1 || ledger[0].pair != "dual" || ledger[0].input != 100 {
+		t.Fatalf("expected one dual request: %+v", ledger)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := rolloutEncoder(t).EncodeAll(raw, nil)
+	writeRolloutBytes(t, path+".zst", frame)
+	removeRollout(t, path)
+	reads := countProofReads(s)
+	inv, plan := proofInventory(t, s)
+	decision := classifyUsageSources(inv, nil, s.Failures, plan)[path]
+	if !decision.body || decision.reuse || decision.replay || len(reads) != 0 {
+		t.Fatalf("unexpected initial plan: %+v reads=%v", decision, reads)
+	}
+	item, err := s.prepareSourceForPlan(ctx, plan.sources[path].entry, decision.replay, nil, codexReplayEvidence{}, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer item.close()
+	if !item.checkpointOnly || item.sourceMutated || item.reset || item.r["source_resets"] != 0 ||
+		item.proof == nil || len(item.proof.Members) != 0 || item.readBytes != int64(len(raw)) {
+		t.Fatal("physical conversion must only update checkpoint metadata")
+	}
+	writer := usageWriter{s: s, ctx: ctx}
+	defer writer.abort()
+	if committed, err := writer.write(item, false); err != nil || !committed {
+		t.Fatalf("checkpoint committed=%v err=%v", committed, err)
+	}
+	after := proofCheckpoint(t, s, path)
+	if !ingest.CompressedIdentity(after.identity) || after.cursor != before.cursor || after.hash != before.hash ||
+		after.turn != before.turn || after.cumulative != before.cumulative || !slices.Equal(treeLedger(t, s), ledger) {
+		t.Fatal("metadata commit changed the logical checkpoint or request")
+	}
+	var calls int
+	commit := codexProofCommit{path: path, checkpoint: after}
+	err = plan.prepareSupplements(ctx, s, []codexProofCommit{commit}, s.Failures, func(supplement *preparedSource) error {
+		checkProofSupplement(t, s, supplement)
+		calls++
+		if supplement.readBytes != 0 {
+			t.Errorf("charged %d decoded bytes again after checkpoint commit", supplement.readBytes)
+		}
+		d := codexDigest("response")
+		got := codexLocalEligibility(d, supplement.proof.Members[d])
+		if len(got) != 1 || got[0].Kind != codexDualVote || got[0].Value.Input != 100 {
+			t.Fatalf("lost dual evidence: %+v", got)
+		}
+		return nil
+	})
+	if err != nil || calls != 1 {
+		t.Fatalf("supplements=%d err=%v", calls, err)
+	}
+	count := reads[path+".zst"]
+	if len(reads) != 1 || count == nil || count.opens != 1 || count.bytes != int64(len(frame)) {
+		t.Fatalf("compressed reads=%+v, want one open and %d bytes", count, len(frame))
+	}
+	t.Logf("opens=%d physical=%d decoded=%d dual=100", count.opens, count.bytes, item.readBytes)
+}
+
+// Use the real signal codec, settlement and row encoder. Until the round
+// writer lands, persist only their outputs in the original, unchanged slots
+// of a normally scanned pair. No fabricated checkpoint or relationship.
+func checkpointProofPair(t *testing.T, s *Service, inv *codexProofPlan) map[string]string {
+	t.Helper()
+	ctx := t.Context()
+	d := codexDigest("response")
+	var members []codexEvidenceMember
+	turns := make(map[string]string)
+	generations := make(map[string]string)
+	err := inv.prepareSupplements(ctx, s, nil, nil, func(item *preparedSource) error {
+		checkProofSupplement(t, s, item)
+		turns[item.entry.Path] = item.proofTurn
+		generations[item.entry.Path] = item.proof.generation
+		members = append(members, item.proof.Members[d]...)
+		return nil
+	})
+	if err != nil || len(members) != 2 {
+		t.Fatalf("supplemented members=%d err=%v", len(members), err)
+	}
+	got := settlementRun(t, settlementInput(codexSettlement{}, members))
+	rows, err := encodeCodexEvidence(d, got.Events, got.Groups)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("encode rows=%d err=%v", len(rows), err)
+	}
+	tx, err := s.Store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	update := func(query string, value, key string) {
+		t.Helper()
+		r, err := tx.ExecContext(ctx, query, value, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := r.RowsAffected(); err != nil || n != 1 {
+			t.Fatalf("updated %d rows: %v", n, err)
+		}
+	}
+	for path, turn := range turns {
+		update("UPDATE usage_source_files SET turn_id=? WHERE path=?", turn, path)
+	}
+	update("UPDATE usage_request_facts SET facts_json=? WHERE event_key=?", string(rows[0].Raw), rows[0].Key)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return generations
+}
+
+func TestGuardianGenerationContinuity(t *testing.T) {
+	for _, change := range []string{"rebuild", "append", "compress", "truncate", "missing then same", "missing then reused"} {
+		t.Run(change, func(t *testing.T) {
+			s := codexTreeService(t)
+			_, child := proofPair(t, s)
+			scanFacts(t, s)
+			_, prior := proofInventory(t, s)
+			generations := checkpointProofPair(t, s, prior)
+			reads := countProofReads(s)
+			_, stable := proofInventory(t, s)
+			err := stable.prepareSupplements(t.Context(), s, nil, nil, func(*preparedSource) error { return errors.New("reopened verified pair") })
+			if err != nil || len(reads) != 0 {
+				t.Fatalf("unchanged pair reads=%v err=%v", reads, err)
+			}
+			s.Open = nil
+			raw, err := os.ReadFile(child)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch change {
+			case "append":
+				appendSource(t, child, treeUsage(t, treeChild, treeParent, "execution-turn", "root", "next", "gpt-5.4", treeTokens(200, 10, 10), nil))
+			case "compress":
+				writeRolloutBytes(t, child+".zst", rolloutEncoder(t).EncodeAll(raw, nil))
+				removeRollout(t, child)
+			case "truncate":
+				lines := guardianChildLines(t, treeChild, treeParent, "response", "root", 100)
+				writeSource(t, child, lines[:3]...)
+			case "missing then same", "missing then reused":
+				removeRollout(t, child)
+				scanFacts(t, s)
+				if cp := proofCheckpoint(t, s, child); cp.changed >= 0 {
+					t.Fatal("missing source still active")
+				}
+				if change == "missing then same" {
+					writeRolloutBytes(t, child, raw)
+				} else {
+					writeSource(t, child, guardianChildLines(t, treeChild, treeParent, "response", "root", 200)...)
+				}
+			}
+			_, next := proofInventory(t, s)
+			src := next.sources[child]
+			p, err := s.prepareSourceForPlan(t.Context(), src.entry, change == "rebuild", nil, codexReplayEvidence{}, next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.close()
+			if err := p.validate(); err != nil {
+				t.Fatal(err)
+			}
+			reset := change == "truncate" || change == "missing then reused"
+			if p.proof == nil || p.proof.generation == "" || (p.proof.generation != generations[child]) != reset ||
+				p.sourceMutated != reset || (p.r["source_resets"] != 0) != reset {
+				t.Fatalf("generation after %s: old=%s new=%+v mutated=%v stats=%v", change, generations[child], p.proof, p.sourceMutated, p.r)
+			}
+			if change == "append" && (p.proof.prefix != src.checkpoint.cursor || len(p.proof.Members) != 1 || len(p.proof.Members[codexDigest("next")]) != 1) {
+				t.Fatal("append did not reuse verified prefix")
+			}
+			if change == "compress" && (p.cursor != int64(len(raw)) || len(p.proof.Members) != 0) {
+				t.Fatal("equivalent compression replayed prior records")
+			}
+			if reset && len(p.proof.Members[codexDigest("response")]) != 0 && change == "truncate" {
+				t.Fatal("truncated request survived replay")
+			}
+		})
+	}
+
+	t.Run("validate after a subsequent scan", func(t *testing.T) {
+		s := codexTreeService(t)
+		_, child := proofPair(t, s)
+		scanFacts(t, s)
+		_, p := proofInventory(t, s)
+		item, err := p.prepareSupplement(t.Context(), s, p.sources[child])
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer item.close()
+		appendSource(t, child, treeContext(t, "another", "root", "gpt-5.4"))
+		scanFacts(t, s)
+		tx, err := s.Store.DB.BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if err := item.validateSupplement(t.Context(), tx); !ingest.NeedsRetry(err) {
+			t.Fatalf("stale checkpoint accepted: %v", err)
+		}
+	})
+
+	t.Run("legacy tail and covered interval", func(t *testing.T) {
+		s := codexTreeService(t)
+		path := treePath(s, "review")
+		lines := chunkReview(t)
+		writeSource(t, path, lines...)
+		_, p := proofInventory(t, s)
+		item, err := s.prepareSourceForPlan(t.Context(), p.sources[path].entry, false, nil, codexReplayEvidence{}, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer item.close()
+		if ParserVersion != 16 || item.proof == nil || len(item.proof.Covered) != 1 || len(item.proof.Members) != 2 || len(item.events) != 1 {
+			t.Fatalf("lost cumulative interval: %+v events=%d", item.proof, len(item.events))
+		}
+	})
+}
