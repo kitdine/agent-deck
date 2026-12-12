@@ -59,11 +59,8 @@ func renderUsageFamilySummary(w io.Writer, value usage.Summary, options usageTex
 	modelCoverageLabel := "MODEL COVERAGE"
 	if value.Pricing != nil {
 		modelCoverageLabel = "MODELS"
-		pricingRows := make([][]usageAlignedColumn, 0, 3)
-		for _, field := range requestPricingFields(value.Pricing, false) {
-			pricingRows = append(pricingRows, []usageAlignedColumn{{label: field.label, value: field.value}})
-		}
-		metricRows = append(pricingRows, metricRows...)
+		cost, _ := apiReportText(value.Pricing)
+		metricRows = append([][]usageAlignedColumn{{{label: "COST", value: cost}}}, metricRows...)
 	} else {
 		metricRows = append(metricRows,
 			[]usageAlignedColumn{{label: "PRICED EVENTS", value: strconv.FormatInt(value.Counts["priced"], 10)}},
@@ -79,8 +76,15 @@ func renderUsageFamilySummary(w io.Writer, value usage.Summary, options usageTex
 	metricRows = append(metricRows, []usageAlignedColumn{{label: "WARNINGS", value: textList(value.Warnings)}})
 	usageAlignColumnRows(metricRows)
 	lines := []string{renderer.section("📊 USAGE SUMMARY", "1;32")}
-	for _, row := range metricRows {
+	for index, row := range metricRows {
 		lines = append(lines, usageAlignedColumns(renderer.width, row...)...)
+		if index == 0 && value.Pricing != nil {
+			for _, field := range mappingSummaryFields(value.MappedModels, value.UnpricedModels) {
+				for _, line := range statsWrap(fmt.Sprintf("%-24s %s", field.label, field.value), renderer.width) {
+					lines = append(lines, usageHardWrap(line, renderer.width)...)
+				}
+			}
+		}
 	}
 	reasonRows := [][]usageAlignedColumn{}
 	for _, reason := range []string{"exact_run", "effective_route", "ambiguous_route", "timeline_snapshot", "before_adoption", "coverage_gap"} {

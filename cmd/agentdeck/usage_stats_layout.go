@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -12,10 +11,11 @@ import (
 const statsResponsiveColumnGap = 4
 
 type statsResponsiveLayout struct {
-	columns  [][]string
-	widths   []int
-	tallest  int
-	shortest int
+	columns        [][]string
+	widths         []int
+	tallest        int
+	shortest       int
+	coverageColumn int
 }
 
 func (r statsTextRenderer) renderResponsive() string {
@@ -31,6 +31,12 @@ func (r statsTextRenderer) renderResponsive() string {
 	out.WriteByte('\n')
 
 	layout := r.responsiveLayout()
+	if r.report.Signals == nil && r.report.Totals.Pricing == nil {
+		// Keep the legacy coverage panel in the ranking layout. Its
+		// uncapped identity notes extend the chosen panel after placement.
+		column := layout.coverageColumn
+		layout.columns[column] = append(layout.columns[column], r.responsiveMappingLines(layout.widths[column])...)
+	}
 	writeStatsLines(&out, joinStatsColumns(layout.columns, layout.widths, statsResponsiveColumnGap))
 
 	if r.report.ShowModelActivity && len(r.report.Models) == 1 {
@@ -43,7 +49,10 @@ func (r statsTextRenderer) renderResponsive() string {
 		out.WriteByte('\n')
 		writeStatsLines(&out, usageSignalLines(*r.report.Signals, usageTextRenderOptions{width: r.width, color: r.color}, "🧭 WORK KIND"))
 		out.WriteByte('\n')
-		writeStatsLines(&out, r.responsiveCoverageLines(r.width))
+		if r.report.Totals.Pricing == nil {
+			writeStatsLines(&out, r.responsiveLegacyCoverageLines(r.width))
+		}
+		writeStatsLines(&out, r.responsiveMappingLines(r.width))
 	}
 	if detail := r.responsiveDetailCommandLines(r.width); len(detail) > 0 {
 		out.WriteByte('\n')
@@ -175,8 +184,12 @@ func (r statsTextRenderer) responsiveLayoutFor(count int) statsResponsiveLayout 
 	}
 	assignment := balancedStatsPanelAssignment(panelMaps, count)
 	columns := make([][]string, count)
+	coverageColumn := 0
 	for panelIndex, key := range statsPanelOrder() {
 		column := assignment[panelIndex]
+		if key == "coverage" {
+			coverageColumn = column
+		}
 		panel := trimStatsBlankLines(panelMaps[column][key])
 		if len(panel) == 0 {
 			continue
@@ -187,7 +200,7 @@ func (r statsTextRenderer) responsiveLayoutFor(count int) statsResponsiveLayout 
 		columns[column] = append(columns[column], panel...)
 	}
 	shortest, tallest := statsColumnHeightRange(columns)
-	return statsResponsiveLayout{columns: columns, widths: widths, tallest: tallest, shortest: shortest}
+	return statsResponsiveLayout{columns: columns, widths: widths, tallest: tallest, shortest: shortest, coverageColumn: coverageColumn}
 }
 
 func statsPanelOrder() []string {
@@ -317,7 +330,11 @@ func (r statsTextRenderer) responsivePanelMap(width int) map[string][]string {
 	panels := splitStatsRankingPanels(r.rankingLines(width))
 	panels["trend"] = r.responsiveTrendLines(width)
 	if r.report.Signals == nil {
-		panels["coverage"] = r.responsiveCoverageLines(width)
+		if r.report.Totals.Pricing == nil {
+			panels["coverage"] = r.responsiveLegacyCoverageLines(width)
+		} else {
+			panels["coverage"] = r.responsiveMappingLines(width)
+		}
 	}
 	if len(panels["cache"]) == 0 {
 		panels["cache"] = []string{r.sectionTitle("CACHE HIT RATE", width, "1;33"), r.style("No cache data in this range.", "2")}
@@ -369,24 +386,22 @@ func trimStatsBlankLines(lines []string) []string {
 	return lines
 }
 
-func (r statsTextRenderer) responsiveCoverageLines(width int) []string {
-	if pricing := r.report.Totals.Pricing; pricing != nil {
-		// The pricing list names models only, so usage recorded without a
-		// model is taken from the per-client rows and named in words.
-		named := pricing.UnpricedModels
-		if slices.ContainsFunc(r.report.UnpricedModels, func(m usage.StatsUnpricedModel) bool { return m.Model == "" }) {
-			named = append([]string{modelNotRecordedText}, named...)
+func (r statsTextRenderer) responsiveMappingLines(width int) []string {
+	var mappingLines []string
+	for _, field := range mappingSummaryFields(r.report.MappedModels, r.report.UnpricedModels) {
+		for _, line := range statsWrap(fmt.Sprintf("%-8s %s", field.label, field.value), width) {
+			for _, segment := range usageHardWrap(line, width) {
+				if field.label == "UNPRICED" {
+					segment = r.style(segment, usageColorWarning)
+				}
+				mappingLines = append(mappingLines, segment)
+			}
 		}
-		if len(named) == 0 {
-			return nil
-		}
-		names := unpricedModelText(named)
-		lines := statsWrap("UNPRICED "+names, width)
-		for i := range lines {
-			lines[i] = r.style(lines[i], usageColorWarning)
-		}
-		return lines
 	}
+	return mappingLines
+}
+
+func (r statsTextRenderer) responsiveLegacyCoverageLines(width int) []string {
 	lines := []string{r.sectionTitle("COVERAGE", width, usageCoverageColor(r.report.Coverage.Percent))}
 	priced := fmt.Sprintf("PRICED %s%% · %s/%s events", r.report.Coverage.Percent, groupedInt(r.report.Coverage.PricedEvents), groupedInt(r.report.Coverage.TotalEvents))
 	lines = append(lines, statsWrap(priced, width)...)

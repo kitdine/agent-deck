@@ -110,18 +110,20 @@ type Result struct {
 	Warnings             []string         `json:"warnings,omitempty"`
 }
 type Summary struct {
-	Pricing                     *PricingReport   `json:"pricing,omitempty"`
-	Tokens                      map[string]int64 `json:"tokens"`
-	Counts                      map[string]int64 `json:"counts"`
-	AttributionReasons          map[string]int64 `json:"attribution_reasons"`
-	CatalogBaseCost             *string          `json:"catalog_base_cost"`
-	ProviderCost                *string          `json:"provider_cost"`
-	KnownCatalogBaseCost        *string          `json:"known_catalog_base_cost"`
-	KnownProviderCost           *string          `json:"known_provider_cost"`
-	UnattributedCatalogBaseCost *string          `json:"unattributed_catalog_base_cost"`
-	Models                      []ModelCoverage  `json:"model_coverage"`
-	Unpriced                    []string         `json:"unpriced_components"`
-	Warnings                    []string         `json:"warnings"`
+	Pricing                     *PricingReport       `json:"pricing,omitempty"`
+	MappedModels                []MappedModel        `json:"mapped_models"`
+	UnpricedModels              []StatsUnpricedModel `json:"unpriced_models"`
+	Tokens                      map[string]int64     `json:"tokens"`
+	Counts                      map[string]int64     `json:"counts"`
+	AttributionReasons          map[string]int64     `json:"attribution_reasons"`
+	CatalogBaseCost             *string              `json:"catalog_base_cost"`
+	ProviderCost                *string              `json:"provider_cost"`
+	KnownCatalogBaseCost        *string              `json:"known_catalog_base_cost"`
+	KnownProviderCost           *string              `json:"known_provider_cost"`
+	UnattributedCatalogBaseCost *string              `json:"unattributed_catalog_base_cost"`
+	Models                      []ModelCoverage      `json:"model_coverage"`
+	Unpriced                    []string             `json:"unpriced_components"`
+	Warnings                    []string             `json:"warnings"`
 }
 
 type ModelCoverage struct {
@@ -313,15 +315,18 @@ type StatsReport struct {
 	Activity          []StatsActivity      `json:"activity"`
 	Peak              StatsPeak            `json:"peak"`
 	Coverage          StatsCoverage        `json:"coverage"`
+	MappedModels      []MappedModel        `json:"mapped_models"`
 	UnpricedModels    []StatsUnpricedModel `json:"unpriced_models"`
 	Signals           *SignalReport        `json:"-"`
 	ShowModelActivity bool                 `json:"-"`
 }
 
 type StatsUnpricedModel struct {
-	Client     string   `json:"client"`
-	Model      string   `json:"model"`
-	Components []string `json:"missing_components"`
+	Client                string   `json:"client"`
+	Model                 string   `json:"model"`
+	Components            []string `json:"missing_components"`
+	UnmappedUnpricedCalls int64    `json:"unmapped_unpriced_calls"`
+	UnmappedReasons       []string `json:"unmapped_reasons"`
 }
 type SourceFile interface {
 	io.Reader
@@ -2818,6 +2823,10 @@ func (s *Service) PriceStatus(ctx context.Context) (map[string]any, error) {
 	for _, price := range prices {
 		components += len(price.Prices)
 	}
+	identities, err := priceIdentitySummary(ctx, tx, now, prices)
+	if err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -2826,7 +2835,7 @@ func (s *Service) PriceStatus(ctx context.Context) (map[string]any, error) {
 		"source_url": current.SourceURL, "commit_sha": current.CommitSHA,
 		"content_sha256": current.ContentSHA256, "effective_from": current.EffectiveFrom,
 		"aggregated_reference": false, "catalogs": history, "retrieved_at": current.EffectiveFrom,
-		"models": len(prices), "components": components,
+		"models": len(prices), "components": components, "model_identities": identities,
 	}
 	if facts.Recognizable {
 		status["freshness"] = CatalogFreshness(now, facts)
@@ -2836,7 +2845,8 @@ func (s *Service) PriceStatus(ctx context.Context) (map[string]any, error) {
 
 func (s *Service) PriceList(ctx context.Context, providerFilter, modelFilter string) ([]EffectivePrice, error) {
 	at := s.now()
-	return s.reportPriceList(ctx, providerFilter, modelFilter, at, at)
+	prices, _, err := s.reportPriceList(ctx, providerFilter, modelFilter, at, at)
+	return prices, err
 }
 
 // PriceDiagnostics returns only aggregate catalog health counts, and the number
@@ -3176,6 +3186,7 @@ func (s *Service) SummaryRange(ctx context.Context, from, to time.Time) (Summary
 	defer read.tx.Rollback()
 	summary := newUsageSummaryBuilder()
 	var prices pricingReportFold
+	var identities identityReportFold
 	err = read.visit(ctx, InvocationPricingFilter{From: from, To: to}, func(event storedEvent, at time.Time) error {
 		a, priced, err := read.price(event, at)
 		if err != nil {
@@ -3186,6 +3197,7 @@ func (s *Service) SummaryRange(ctx context.Context, from, to time.Time) (Summary
 		}
 		summary.add(event, a, priced.Legacy)
 		prices.add(pricingContribution(priced))
+		identities.add(priced)
 		return nil
 	})
 	if err != nil {
@@ -3193,6 +3205,7 @@ func (s *Service) SummaryRange(ctx context.Context, from, to time.Time) (Summary
 	}
 	out := summary.finish()
 	out.Pricing = prices.result(read.rules.digest)
+	out.MappedModels, out.UnpricedModels = identities.result()
 	return out, read.tx.Commit()
 }
 
@@ -4187,6 +4200,7 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 	ruleSet := read.rules.digest
 	timeline := read.resolver.timeline
 	total := newStatsAccumulator()
+	var identities identityReportFold
 	warnings := map[string]bool{}
 	buckets := map[string]*statsAccumulator{}
 	models := map[string]*statsAccumulator{}
@@ -4222,6 +4236,7 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 			return err
 		}
 		projection := pricingContribution(priced)
+		identities.add(priced)
 		result := aggregateAttributedResult(priced.Legacy, attribution)
 		for _, warning := range result.Warnings {
 			warnings[warning] = true
@@ -4366,9 +4381,10 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 	report := StatsReport{
 		Range:    StatsRange{From: options.From.In(location).Format(time.RFC3339Nano), To: options.To.In(location).Format(time.RFC3339Nano)},
 		Timezone: timezone, GroupBy: options.GroupBy, Metric: options.Metric,
-		Warnings: []string{}, Buckets: []StatsBucket{}, Models: []StatsDimension{}, Clients: []StatsDimension{}, Providers: []StatsDimension{}, CacheSessions: []StatsCacheSession{}, Activity: []StatsActivity{}, UnpricedModels: []StatsUnpricedModel{}, ShowModelActivity: options.Activity,
+		Warnings: []string{}, Buckets: []StatsBucket{}, Models: []StatsDimension{}, Clients: []StatsDimension{}, Providers: []StatsDimension{}, CacheSessions: []StatsCacheSession{}, Activity: []StatsActivity{}, ShowModelActivity: options.Activity,
 		Coverage: StatsCoverage{PricedEvents: total.priced, UnpricedEvents: total.unpriced, TotalEvents: total.events, Percent: statsCoverage(total.priced, total.unpriced)},
 	}
+	report.MappedModels, report.UnpricedModels = identities.result()
 	completeProvider, _ := statsCost(total)
 	knownBase := money(total.base)
 	var completeBase *string
@@ -4434,14 +4450,6 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 			dimension.Activity = &summary
 		}
 		report.Models = append(report.Models, dimension)
-		if len(value.missing) > 0 {
-			missing := make([]string, 0, len(value.missing))
-			for component := range value.missing {
-				missing = append(missing, component)
-			}
-			sort.Strings(missing)
-			report.UnpricedModels = append(report.UnpricedModels, StatsUnpricedModel{Client: parts[0], Model: parts[1], Components: missing})
-		}
 	}
 	for name, value := range clients {
 		report.Clients = append(report.Clients, dimensionFor(name, "", value))
@@ -4498,12 +4506,6 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 			return report.CacheSessions[i].Client < report.CacheSessions[j].Client
 		}
 		return report.CacheSessions[i].SessionID < report.CacheSessions[j].SessionID
-	})
-	sort.Slice(report.UnpricedModels, func(i, j int) bool {
-		if report.UnpricedModels[i].Client == report.UnpricedModels[j].Client {
-			return report.UnpricedModels[i].Model < report.UnpricedModels[j].Model
-		}
-		return report.UnpricedModels[i].Client < report.UnpricedModels[j].Client
 	})
 	for weekday := 0; weekday < 7; weekday++ {
 		for hour := 0; hour < 24; hour++ {

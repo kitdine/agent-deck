@@ -224,21 +224,34 @@ func TestUsageStatsUnpricedModelsAreCappedOnlyInText(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := output.String()
-	if strings.Count(text, "unpriced-") != 12 || !strings.Contains(text, "+1 more unpriced models in JSON") || len(report.UnpricedModels) != 13 {
+	if strings.Count(text, "Codex/unpriced-") != 12 || !strings.Contains(text, "+1 more unpriced models in JSON") || len(report.UnpricedModels) != 13 {
 		t.Fatalf("unpriced models text cap =\n%s", text)
 	}
 	for index := 0; index < 12; index++ {
-		if name := fmt.Sprintf("unpriced-%02d", index); !strings.Contains(text, name) {
+		if name := fmt.Sprintf("Codex/unpriced-%02d", index); !strings.Contains(text, name) {
 			t.Fatalf("unpriced models text missing retained-order row %q:\n%s", name, text)
 		}
 	}
-	if strings.Contains(text, "unpriced-12") {
+	if strings.Contains(text, "Codex/unpriced-12") {
 		t.Fatalf("unpriced models text retained the row past the cap boundary:\n%s", text)
 	}
+	assertUncappedUnpricedLine(t, text)
 	assertUsageStatsWidth(t, text, 100)
 	jsonReport := usageStatsJSONReport(t, report)
 	if len(jsonReport.UnpricedModels) != 13 || jsonReport.UnpricedModels[12].Model != "unpriced-12" {
 		t.Fatalf("unpriced models JSON incomplete: %d rows, want 13 including text-omitted tail\n%#v", len(jsonReport.UnpricedModels), jsonReport.UnpricedModels)
+	}
+}
+
+func assertUncappedUnpricedLine(t *testing.T, text string) {
+	t.Helper()
+	var names []string
+	for i := 0; i < 13; i++ {
+		names = append(names, fmt.Sprintf("unpriced-%02d", i))
+	}
+	normalized := strings.Join(strings.Fields(text), " ")
+	if want := "UNPRICED " + strings.Join(names, ", "); !strings.Contains(normalized, want) {
+		t.Fatalf("coverage is missing the uncapped UNPRICED line %q:\n%s", want, text)
 	}
 }
 
@@ -441,9 +454,10 @@ func TestUsageStatsTopFlagOmittedKeepsSharedTopNDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := output.String()
-	if strings.Count(text, "model-") != 8 || strings.Count(text, "prov-") != 8 || strings.Count(text, "unpriced-") != 12 || strings.Count(text, "SESSION Codex/") != 10 {
+	if strings.Count(text, "model-") != 8 || strings.Count(text, "prov-") != 8 || strings.Count(text, "Codex/unpriced-") != 12 || strings.Count(text, "SESSION Codex/") != 10 {
 		t.Fatalf("unset --top did not keep shared-topn defaults:\n%s", text)
 	}
+	assertUncappedUnpricedLine(t, text)
 	assertUsageStatsWidth(t, text, 100)
 
 	cacheReport := topFlagModelCacheFixture()
@@ -471,9 +485,10 @@ func TestUsageStatsTopFlagPositiveOverridesAllListedCaps(t *testing.T) {
 	if strings.Count(text, "prov-") != 3 || !strings.Contains(text, "+6 more providers in JSON") {
 		t.Fatalf("--top 3 providers cap =\n%s", text)
 	}
-	if strings.Count(text, "unpriced-") != 3 || !strings.Contains(text, "+10 more unpriced models in JSON") {
+	if strings.Count(text, "Codex/unpriced-") != 3 || !strings.Contains(text, "+10 more unpriced models in JSON") {
 		t.Fatalf("--top 3 unpriced cap =\n%s", text)
 	}
+	assertUncappedUnpricedLine(t, text)
 	if strings.Count(text, "SESSION Codex/") != 3 || !strings.Contains(text, "+8 more cache sessions in JSON") {
 		t.Fatalf("--top 3 cache sessions cap =\n%s", text)
 	}
@@ -512,9 +527,10 @@ func TestUsageStatsTopFlagExplicitZeroRestoresFullText(t *testing.T) {
 	if strings.Count(text, "prov-") != 9 || strings.Contains(text, "more providers in JSON") {
 		t.Fatalf("--top 0 providers cap =\n%s", text)
 	}
-	if strings.Count(text, "unpriced-") != 13 || strings.Contains(text, "more unpriced models in JSON") {
+	if strings.Count(text, "Codex/unpriced-") != 13 || strings.Contains(text, "more unpriced models in JSON") {
 		t.Fatalf("--top 0 unpriced cap =\n%s", text)
 	}
+	assertUncappedUnpricedLine(t, text)
 	if strings.Count(text, "SESSION Codex/") != 11 || strings.Contains(text, "more cache sessions in JSON") {
 		t.Fatalf("--top 0 cache sessions cap =\n%s", text)
 	}
@@ -1067,16 +1083,16 @@ func TestUsageStatsBalancedBaselinesAtFixtureWidths(t *testing.T) {
 	// These hashes lock the approved responsive layout at every documented
 	// fixture width, including balanced panel placement and full-width details.
 	baselines := map[int]string{
-		48:  "62eda4581e51223401f889838c282016955cde62ebae73948a026e8fea7e008d",
-		60:  "18a97d0295e041c938f4003b449b6db10e4a37e3daa7a03adb808182c190e043",
-		100: "14153c2bcb4398fc0e5470fb159f26b986fc7ab997ec622106acc23844356798",
-		120: "4705c32a1ed867438af4e67ebeba29a21648fbb98878cde98ea1a27d03150ecb",
-		140: "3eb9ebcc8f21dde9283128b8f772efdc102fa0f18b6dc1a95e5c8bfde21bf585",
-		160: "655823c8a8d3d20ea70e1df7e7e965e4f6574cdd9299a03c9cd16ecaa82f40e2",
-		180: "b18e6fb6752b48c7a7c2b3fe5b94cc500d3252414da6c6c68eeb55361be22e02",
-		239: "e44f62260ac21f8b392c4b3b8db27b614dee4c10c659032cfd84d07e1d236335",
-		240: "12a94cdbd7609dca7fae9bc833489c10f4d75e09708e89d77358eeb705f7b7dd",
-		260: "e65de19c75ba9e0b82d5a5d7849835199c431df250835ff1194ce3b881342ae7",
+		48:  "dac2185b5a7ff1c1806f678fdbe1b187bf9a4f1c517ee089f08cdd3e616f4262",
+		60:  "2a53307c04543e2211cca18f59ec823c8b2e284910edeba981eb5cf58b3baf8f",
+		100: "f2a6977915f1eeee7519663598fed25161a25d89dd9e710d72121b589288358c",
+		120: "7005228bab4e6110cf5f90bae76e6d3eebe1dac10f3d8108ade724d0a728f963",
+		140: "c25139ac7d7525a04a846e08780e3320685c576ef102c564ec58ab22f2c63f78",
+		160: "51310e67de43d7ade162b434974c12512f042b191162e02fe99c07a1c91ece15",
+		180: "d8a3b1fda68f5cdedc72a693ce906614f7695b67303aa49c9ab61f44a6e85f9c",
+		239: "a152a6355bfb5363f374a8ad6507fa35bd2ca243f31c8a910124d0c83f74c3f2",
+		240: "eb19665c6f1c12859c7b480146034bf19fb111a2480b184c4610e6d04b300e1b",
+		260: "3249118fbd2aae72e4f083b07ae87b988444285688a17eb62a90d568487307e0",
 	}
 	for _, width := range []int{48, 60, 100, 120, 140, 160, 180, 239, 240, 260} {
 		t.Run(fmt.Sprintf("%d columns", width), func(t *testing.T) {

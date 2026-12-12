@@ -702,9 +702,9 @@ func TestModelsDevCLIUsesSingleFormattedCost(t *testing.T) {
 	stats := usageStatsTextFixture()
 	amount := "12.134"
 	stats.Totals.Pricing = &usage.PricingReport{
-		APIEquivalent:  usage.PricingAmount{Currency: "USD", Status: "partial", KnownAmount: &amount},
-		UnpricedModels: []string{"fixture-alpha\x1b[31m", "fixture-beta"},
+		APIEquivalent: usage.PricingAmount{Currency: "USD", Status: "partial", KnownAmount: &amount},
 	}
+	stats.UnpricedModels = []usage.StatsUnpricedModel{{Model: "fixture-alpha\x1b[31m"}, {Model: "fixture-beta"}}
 	var rendered bytes.Buffer
 	if err := renderUsageStatsWithOptions(&rendered, stats, usageTextRenderOptions{width: 100}); err != nil {
 		t.Fatal(err)

@@ -14,8 +14,10 @@ type Envelope struct {
 	Partial       bool      `json:"partial"`
 	// SessionSelection is the additive session-scope metadata of scoped
 	// session and usage reads; it never changes the shape of Data.
-	SessionSelection any    `json:"session_selection,omitempty"`
-	Error            *Error `json:"error,omitempty"`
+	SessionSelection any `json:"session_selection,omitempty"`
+	// Identities adds notes for a filtered price list without changing Data.
+	Identities any    `json:"identities,omitempty"`
+	Error      *Error `json:"error,omitempty"`
 }
 
 type Error struct {

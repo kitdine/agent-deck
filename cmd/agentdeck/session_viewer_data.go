@@ -228,7 +228,9 @@ func sessionViewerTokensPage(summary usage.SessionSummary, invocations []usage.S
 		}
 		if invocation.Pricing != nil {
 			for _, field := range requestPricingFields(invocation.Pricing, true) {
-				detail.fields = append(detail.fields, terminalDetailField{label: field.label, value: field.value, role: sessionViewerPricingDetailRole(status), priority: terminalDetailPriorityPrimary})
+				value, continuation := field.valueAndContinuation()
+				detail.fields = append(detail.fields, terminalDetailField{label: field.label, value: value,
+					continuation: continuation, role: sessionViewerPricingDetailRole(status), priority: terminalDetailPriorityPrimary})
 			}
 		} else if catalogCost := sessionViewerInvocationCatalogCost(invocation); catalogCost != "unpriced" {
 			detail.fields = append(detail.fields, terminalDetailField{label: "CATALOG BASE COST", value: catalogCost, role: sessionViewerPricingDetailRole(status), priority: terminalDetailPriorityPrimary})

@@ -6342,6 +6342,13 @@
             "stale_at": "string",
             "state": "string"
           },
+          "model_identities": {
+            "entries": "number",
+            "intervals": "number",
+            "schema_version": "number",
+            "sha256": "string",
+            "unpriced_targets": "number"
+          },
           "models": "number",
           "retrieved_at": "string",
           "source_kind": "string",
@@ -8570,6 +8577,7 @@
             "unpriced_events": "number"
           },
           "group_by": "string",
+          "mapped_models": [],
           "metric": "string",
           "models": [
             {
@@ -8793,6 +8801,7 @@
           },
           "known_catalog_base_cost": "string",
           "known_provider_cost": "string",
+          "mapped_models": [],
           "model_coverage": [
             {
               "client": "string",
@@ -8840,6 +8849,7 @@
           },
           "unattributed_catalog_base_cost": "string",
           "unpriced_components": [],
+          "unpriced_models": [],
           "warnings": []
         },
         "generated_at": "string",

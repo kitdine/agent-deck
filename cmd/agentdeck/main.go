@@ -4392,7 +4392,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 	stats.Flags().BoolVar(&statsActivity, "activity", false, "Show safe activity and tool summaries for the selected model")
 	stats.Flags().BoolVar(&statsNoScan, "no-scan", false, "Use stored aggregate without scanning sources")
 	stats.Flags().BoolVar(&statsInteractive, "interactive", false, "Open a read-only terminal usage viewer")
-	stats.Flags().IntVar(&statsTop, "top", 0, "Text-list cap for MODELS/PROVIDERS/UNPRICED/per-model CACHE/cache sessions: unset keeps each section's default cap, 0 shows every row, N overrides the cap to N. TREND and CLIENTS are unaffected; --format json always has every row.")
+	stats.Flags().IntVar(&statsTop, "top", 0, "Text-list cap for MODELS/PROVIDERS/UNPRICED MODELS/per-model CACHE/cache sessions: unset keeps each section's default cap, 0 shows every row, N overrides the cap to N. TREND, CLIENTS and the UNPRICED line are unaffected; --format json always has every row.")
 	var signalsPeriod, signalsClient, signalsActivity string
 	var signalsKinds []string
 	var signalsSub bool
@@ -4687,21 +4687,19 @@ func newPriceCommand(opts *commandOptions) *cobra.Command {
 		if len(args) == 1 {
 			model = args[0]
 		}
-		var data []usage.EffectivePrice
-		var err error
-		if listAt == "" {
-			data, err = s.PriceList(ctx, listProvider, model)
-		} else {
-			at, parseErr := time.Parse(time.RFC3339Nano, listAt)
+		var at *time.Time
+		if listAt != "" {
+			parsed, parseErr := time.Parse(time.RFC3339Nano, listAt)
 			if parseErr != nil {
-				at, parseErr = time.Parse(time.DateOnly, listAt)
+				parsed, parseErr = time.Parse(time.DateOnly, listAt)
 			}
 			if parseErr != nil {
 				return nil, false, nil, &inputError{err: fmt.Errorf("price --at must be a UTC date or RFC 3339 timestamp")}
 			}
-			data, err = s.PriceListAt(ctx, listProvider, model, at)
+			at = &parsed
 		}
-		return data, false, nil, err
+		prices, identities, err := s.PriceListWithIdentities(ctx, listProvider, model, at)
+		return priceListResult{prices: prices, identities: identities}, false, nil, err
 	})}
 	list.Flags().StringVar(&listProvider, "provider", "", "Filter by first-party model provider")
 	list.Flags().StringVar(&listAt, "at", "", "Tariff query date (UTC) or RFC 3339 timestamp")
@@ -4979,12 +4977,24 @@ func writeUsageEnvelope(w io.Writer, format, command string, data any, partial b
 	return nil
 }
 
+type priceListResult struct {
+	prices     []usage.EffectivePrice
+	identities []usage.IdentityNotes
+}
+
 func writePriceEnvelope(w io.Writer, format, command string, data any, partial bool, warnings []string, quiet, verbose bool) error {
 	if format == "json" {
 		if warnings == nil {
 			warnings = []string{}
 		}
+		var identities []usage.IdentityNotes
+		if list, ok := data.(priceListResult); ok {
+			data, identities = list.prices, list.identities
+		}
 		envelope := output.New(command, data, commandNow())
+		if len(identities) > 0 {
+			envelope.Identities = identities
+		}
 		envelope.Partial, envelope.Warnings = partial, warnings
 		return json.NewEncoder(w).Encode(envelope)
 	}
@@ -5019,6 +5029,14 @@ func renderPriceText(w io.Writer, command string, data any, verbose bool) error 
 		}
 		return renderPriceStatus(w, value, verbose)
 	case "price.list":
+		if list, ok := data.(priceListResult); ok {
+			if len(list.prices) > 0 || len(list.identities) == 0 {
+				if err := renderPriceList(w, list.prices, verbose); err != nil {
+					return err
+				}
+			}
+			return renderIdentityNotes(w, list.identities, list.prices)
+		}
 		values, ok := data.([]usage.EffectivePrice)
 		if !ok {
 			return fmt.Errorf("unexpected price.list result %T", data)
@@ -5555,6 +5573,10 @@ func renderBackupCreateText(w io.Writer, data any, resource string) error {
 }
 
 func renderPriceHistory(w io.Writer, values []usage.PriceCatalog, verbose bool) error {
+	return renderPriceHistoryWithIdentities(w, values, verbose, nil)
+}
+
+func renderPriceHistoryWithIdentities(w io.Writer, values []usage.PriceCatalog, verbose bool, identities *usage.ModelIdentitySummary) error {
 	if len(values) == 0 {
 		_, err := fmt.Fprintln(w, "No price catalogs.")
 		return err
@@ -5579,6 +5601,11 @@ func renderPriceHistory(w io.Writer, values []usage.PriceCatalog, verbose bool) 
 			return err
 		}
 	}
+	if identities != nil {
+		if err := renderPriceIdentitySummary(w, *identities); err != nil {
+			return err
+		}
+	}
 	return output.WriteASCIITable(w, headers, rows)
 }
 
@@ -5597,13 +5624,75 @@ func renderPriceStatus(w io.Writer, value map[string]any, verbose bool) error {
 		}
 	}
 	catalogs, _ := value["catalogs"].([]usage.PriceCatalog)
+	identities, hasIdentities := value["model_identities"].(usage.ModelIdentitySummary)
 	if len(catalogs) == 0 {
+		if hasIdentities {
+			return renderPriceIdentitySummary(w, identities)
+		}
 		return nil
 	}
 	if _, err := fmt.Fprintln(w); err != nil {
 		return err
 	}
+	if hasIdentities {
+		return renderPriceHistoryWithIdentities(w, catalogs, verbose, &identities)
+	}
 	return renderPriceHistory(w, catalogs, verbose)
+}
+
+func renderPriceIdentitySummary(w io.Writer, summary usage.ModelIdentitySummary) error {
+	_, err := fmt.Fprintf(w, "model identities · %s · %s · %s · %s\n",
+		pricingCount(int64(summary.Entries), "entry", "entries"),
+		pricingCount(int64(summary.Intervals), "confirmed interval", "confirmed intervals"),
+		pricingCount(int64(summary.UnpricedTargets), "target without a price", "targets without a price"), summary.Digest)
+	return err
+}
+
+func renderIdentityNotes(w io.Writer, notes []usage.IdentityNotes, prices []usage.EffectivePrice) error {
+	for _, note := range notes {
+		label := output.SanitizeTerminalCell(note.Label)
+		state := "Display name"
+		if note.State == usage.ModelIdentityStateExperimental {
+			state = "Experimental ID"
+		}
+		detail := "no confirmed model, not priced"
+		switch {
+		case len(note.Intervals) > 0:
+			detail = pricingCount(int64(len(note.Intervals)), "confirmed interval", "confirmed intervals")
+		case len(prices) > 0:
+			detail = "no confirmed mapping; rates listed for the label"
+		}
+		if _, err := fmt.Fprintf(w, "%s · %s · %s\n", label, state, detail); err != nil {
+			return err
+		}
+		for _, interval := range note.Intervals {
+			line := "  → " + interval.ResolvesTo + " · " + mappingScopeText(&interval.Scope) + " · " +
+				mappingUTC(interval.EffectiveFrom, interval.EffectiveUntil) + " · " + mappingEvidenceText(interval.ID, interval.Sources)
+			if !interval.TargetPriced {
+				line += " · no price for " + interval.ResolvesTo
+			}
+			if _, err := fmt.Fprintln(w, output.SanitizeTerminalCell(line)); err != nil {
+				return err
+			}
+		}
+		if len(note.PublicStatements) > 0 {
+			if _, err := fmt.Fprintln(w, "  Public statements (not used for pricing):"); err != nil {
+				return err
+			}
+			for _, statement := range note.PublicStatements {
+				line := fmt.Sprintf("    %s %s · \"%s\" · %s", statement.Publisher, statement.PublishedOn, statement.Quote, statement.URL)
+				if _, err := fmt.Fprintln(w, output.SanitizeTerminalCell(line)); err != nil {
+					return err
+				}
+			}
+		}
+		if len(prices) == 0 {
+			if _, err := fmt.Fprintf(w, "  No price rows match %s.\n", label); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // renderPriceFreshness writes the catalog-age rows of `price status` and, when
