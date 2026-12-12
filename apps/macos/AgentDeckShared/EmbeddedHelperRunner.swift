@@ -656,14 +656,38 @@ public struct EmbeddedHelperRunner: Sendable {
         self.appBundleURL = appBundleURL
         self.process = process
         self.environment = resolvedEnvironment
-		// The App build embeds the matching Go producer. A caller supplying
-		// a different bundle or process has no such capability guarantee.
-		pairedUsageHelper = appBundleURL == Bundle.main.bundleURL && appBundleURL.pathExtension == "app"
-			&& ["com.kitdine.agentdeck", "com.kitdine.agentdeck.debug", "com.kitdine.agentdeck.perf"].contains(Bundle.main.bundleIdentifier ?? "")
-			&& process is FoundationEmbeddedHelperProcess
+		pairedUsageHelper = Self.isPairedUsageHelper(
+			appBundleURL: appBundleURL, process: process, runnerHome: resolvedEnvironment["HOME"],
+			mainBundleURL: Bundle.main.bundleURL, bundleIdentifier: Bundle.main.bundleIdentifier,
+			appGroupIdentifier: AppGroupSnapshotStore.appGroupIdentifier,
+			testHome: ProcessInfo.processInfo.environment["AGENTDECK_TEST_HOME"])
         ownershipSession = NativeOwnershipSession()
         self.timeout = timeout
     }
+
+	// The App build embeds the matching Go producer. A caller supplying
+	// a different bundle or process has no such capability guarantee.
+	static func isPairedUsageHelper(
+		appBundleURL: URL, process: any EmbeddedHelperProcess, runnerHome: String?,
+		mainBundleURL: URL, bundleIdentifier: String?, appGroupIdentifier: String, testHome: String?
+	) -> Bool {
+		guard appBundleURL == mainBundleURL, appBundleURL.pathExtension == "app",
+			process is FoundationEmbeddedHelperProcess, let bundleIdentifier else { return false }
+		switch bundleIdentifier {
+		case "com.kitdine.agentdeck", "com.kitdine.agentdeck.debug", "com.kitdine.agentdeck.perf":
+			return true
+		default:
+			// run-macos-acceptance-app.sh renames the Debug copy and retains
+			// its App Group in Info.plist. DEBUG is set on the App, not here.
+			guard let match = bundleIdentifier.wholeMatch(of: /com\.kitdine\.agentdeck\.acceptance\.([a-z0-9]+)/),
+				appBundleURL.lastPathComponent == "AgentDeckAcceptance-\(match.1).app",
+				appGroupIdentifier == "N2FZ2FNRTU.group.com.kitdine.agentdeck.debug",
+				let testHome,
+				testHome.wholeMatch(of: #//private/tmp/agentdeck-menubar-acceptance\.[A-Za-z0-9]{6}/home/#) != nil
+			else { return false }
+			return runnerHome == URL(fileURLWithPath: testHome, isDirectory: true).standardizedFileURL.path
+		}
+	}
 
     public init(
         bundle: Bundle = .main,

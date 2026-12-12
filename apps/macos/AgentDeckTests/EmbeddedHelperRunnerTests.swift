@@ -1101,6 +1101,45 @@ func usageRoundPublication(_ snapshot: DesktopServingSnapshotV2) throws -> Data 
 }
 
 extension EmbeddedHelperRunnerTests {
+	func testUsageRoundAcceptanceHelperPairing() {
+		let home = "/private/tmp/agentdeck-menubar-acceptance.Abc123/home"
+		let hostedHome = "/private/tmp/agentdeck-macos-xctest.Abc123/home"
+		let debugGroup = "N2FZ2FNRTU.group.com.kitdine.agentdeck.debug"
+		func paired(_ suffix: String, name: String? = nil, group: String = debugGroup,
+			testHome: String? = home, runnerHome: String = home) -> Bool {
+			let app = URL(fileURLWithPath: "/apps/macos/build/acceptance/AgentDeckAcceptance-\(name ?? suffix).app")
+			return EmbeddedHelperRunner.isPairedUsageHelper(
+				appBundleURL: app, process: FoundationEmbeddedHelperProcess(), runnerHome: runnerHome,
+				mainBundleURL: app, bundleIdentifier: "com.kitdine.agentdeck.acceptance.\(suffix)",
+				appGroupIdentifier: group, testHome: testHome)
+		}
+
+		XCTAssertTrue(paired("quotaalerts"))
+		XCTAssertTrue(paired("atp13"))
+		XCTAssertFalse(paired("atp13", name: "quotaalerts"))
+		XCTAssertFalse(paired("atp13", group: "N2FZ2FNRTU.group.com.kitdine.agentdeck"))
+		XCTAssertFalse(paired("atp13", testHome: nil))
+		XCTAssertFalse(paired("atp13", testHome: hostedHome, runnerHome: hostedHome))
+		XCTAssertFalse(paired("atp13", runnerHome: hostedHome))
+	}
+
+	func testUsageRoundMainAppHelperPairing() {
+		let app = URL(fileURLWithPath: "/Applications/AgentDeck.app")
+		func paired(_ id: String, bundle: URL = app,
+			process: any EmbeddedHelperProcess = FoundationEmbeddedHelperProcess()) -> Bool {
+			EmbeddedHelperRunner.isPairedUsageHelper(
+				appBundleURL: bundle, process: process, runnerHome: nil, mainBundleURL: app,
+				bundleIdentifier: id, appGroupIdentifier: "", testHome: nil)
+		}
+
+		for id in ["com.kitdine.agentdeck", "com.kitdine.agentdeck.debug", "com.kitdine.agentdeck.perf"] {
+			XCTAssertTrue(paired(id))
+		}
+		XCTAssertFalse(paired("com.kitdine.agentdeck.shared"))
+		XCTAssertFalse(paired("com.kitdine.agentdeck.debug", bundle: URL(fileURLWithPath: "/tmp/AgentDeck.app")))
+		XCTAssertFalse(paired("com.kitdine.agentdeck.debug", process: UsageRoundProcess([])))
+	}
+
 	@MainActor private func usageResult(_ output: HelperProcessOutput, scan: Bool, paired: Bool = true,
 		publication: Bool = true) async throws -> DesktopRefreshCoordinator {
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:00:00Z"))

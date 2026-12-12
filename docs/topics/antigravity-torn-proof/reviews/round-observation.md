@@ -109,3 +109,63 @@ Completion gate: VERIFIED
 ### 任务检查点
 
 四项准则通过。建议单独签名提交本项七个文件、评审记录及矩阵行，核对提交后推送专题分支。界面和辅助功能按第 12、13 项继续核验。
+
+## Round 4 — 2026-12-12
+
+### 📋 隔离验收副本的配套 helper 判定
+
+📊 综合评分 7/10
+
+✅ 交互复核未通过
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+### 🔴 必须修复
+
+**ATP-RO-R4-F1 · P2 · open**。`scripts/run-macos-acceptance-app.sh` 为当前 Debug 构建创建 `AgentDeckAcceptance-<suffix>.app`，将主包标识改为 `com.kitdine.agentdeck.acceptance.<suffix>`，重新签名并校验。隔离 App 以主包 URL、临时 HOME 和默认进程创建 `EmbeddedHelperRunner`。
+
+`apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift:659–663` 只接纳正式、Debug 和 Perf 三个精确标识。脚本允许的任何后缀都无法命中。第 3871–3875 行会在领取调用时丢弃未配套的观察。因此即使成功取得快照，合法验收副本也无法用真实刷新验证正数提示。
+
+💡 在第 11 项现有配套判定内，限定识别经过核实的隔离 Debug 验收构建。保留主包和真实进程条件，核对脚本生成的完整标识、同后缀包名、构建身份及隔离来源根。不得仅凭标识前缀、路径或环境变量接纳未知生产者。保留原三类构建和两种事件流的原判据。
+
+### 🟢 已核实的行为
+
+现有测试可通过内部构造器注入配套能力，能核对解码和轮次处理。其结果不能证明脚本重签后的 App 会通过公开构造器的配套判定。前两项已关闭发现不变。
+
+### 📝 证据与边界
+
+独立 Codex 6.3 Astra xhigh 静态核查提交 `5367a70f609669fbd1df6f42f8109204990b4538`、树 `9c6abdd7a05a428e405fca2b8f28a265e52e9a12`。主控核对实际脚本的命名与签名步骤、App 初始化、共享框架构建条件及观察入口。当前提交未通过本项 CEv1 门禁。未运行原生副本，未读用户数据。结论限定于隔离验收身份，未观察到正式 App 有相同问题。偏好隔离、签名实测及交互验收仍由第 13 项分别核对。
+
+### 后续安排
+
+修复：antigravity-torn-proof / round-observation / ATP-RO-R4-F1
+
+## Round 5 — 2026-12-12
+
+### 📋 隔离副本与原有配套身份
+
+📊 综合评分 9/10
+
+✅ 复评通过
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+### 🔴 必须修复
+
+无。**ATP-RO-R4-F1 · P2 · closed**。前两项已关闭发现保持关闭。
+
+### 🟢 已核实的行为
+
+公开初始化和测试共用 `isPairedUsageHelper`。主包 URL、应用扩展名和默认真实进程仍为必要条件。原有正式、Debug、Perf 三种精确标识继续有效。新增的隔离验收路径同时检查完整标识、带相同后缀的包名、项目当前 Debug App Group、脚本创建的临时 HOME 格式和传给 helper 的标准化 HOME。未更改两个事件流的领取、丢弃和结算逻辑。
+
+对照 `scripts/run-macos-acceptance-app.sh` 和项目构建配置，脚本改名、重签时保留主包内的 Debug App Group 字段。检查使用当前团队配置 `N2FZ2FNRTU`。团队或命名规则变化时须同步核对。原判据拒绝的两个合法后缀现已通过。非配套组、包名不符、错误或缺失的测试根、替代进程和外部包仍被拒绝。
+
+### 📝 证据与边界
+
+基线 `5367a70f609669fbd1df6f42f8109204990b4538`，两文件树 `1ff1cf531bc9447a026137af4cfec1945fbb5076`，八位对象缩写二进制差异 SHA-256 为 `840c625607301d8d1c57cb9b00fb4fc1562e101cbb4db92f61fd000ff96e288d`。主控核对源码、构建配置及验收脚本，排除第 13 项草稿。CEv1 四项通过。
+
+独立 Codex 6.3 Astra max 冷复评核对精确树、真实初始化及对应断言。复用作者无宿主 Swift 15 项、Go 定向 5 项和两流回放通过的证据。本次未签名或启动验收 App。偏好隔离、真实刷新显示正数、焦点及 VoiceOver 仍须在第 13 项验证。
