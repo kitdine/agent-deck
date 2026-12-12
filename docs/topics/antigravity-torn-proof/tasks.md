@@ -30,7 +30,7 @@ updated: 2026-12-12
 | 7. `usage-publication` | [x] | [x] |
 | 8. `session-publication` | [x] | [x] |
 | 9. `scan-entrypoints` | [x] | [x] |
-| 10. `proof-acceptance` | [ ] | [ ] |
+| 10. `proof-acceptance` | [x] | [x] |
 | 11. `round-observation` | [x] | [x] |
 | 12. `menubar-notice` | [x] | [x] |
 | 13. `native-acceptance` | [ ] | [ ] |
