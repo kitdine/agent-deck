@@ -800,6 +800,18 @@ type AntigravityCapture struct {
 	// Recovered counts the torn lines whose record was read from the full log.
 	Recovered int
 	Validate  func() error
+	// ProofChange is provisional until the caller revalidates the source and
+	// the exact ProofPeer observation at commit. It never restores parse state.
+	ProofChange AntigravityProofChange
+	ProofPeer   *AntigravityProofRecord
+}
+
+// AntigravityProofInput is scoped to one source and one preparation attempt.
+// Local must be decoded against the committed row. LookupPeer returns only
+// an eligible, independently committed peer, or nil if unavailable.
+type AntigravityProofInput struct {
+	Local      *AntigravityProofRecord
+	LookupPeer func(context.Context) *AntigravityProofRecord
 }
 
 type AntigravityCheckpoint struct {
@@ -812,6 +824,7 @@ type AntigravityCheckpoint struct {
 	// for this source. They stay set when Cursor is cleared for a full replay.
 	CommittedCursor int64
 	CommittedPrefix string
+	Proof           *AntigravityProofInput
 }
 
 func ReadAntigravity(ctx context.Context, src Source, checkpoint AntigravityCheckpoint, consume func(AntigravityRecord)) (AntigravityCapture, error) {
@@ -841,12 +854,30 @@ func (c *Coordinator) ResumeAntigravity(ctx context.Context, src Source, checkpo
 		return AntigravityCapture{}, err
 	}
 	if a.SummaryOnly() {
-		return AntigravityCapture{Validate: validate, CursorKey: a.cursorKey()}, nil
+		return AntigravityCapture{Validate: validate, CursorKey: a.cursorKey(),
+			ProofChange: AntigravityProofChange{Action: AntigravityProofClear}}, nil
 	}
 	// The proof describes the log file that was selected when it was stored.
 	// Another file selected since then is read as a first observation.
 	if !strings.HasPrefix(checkpoint.Identity, "agy:"+a.observation.Identity+":") {
 		checkpoint.CommittedCursor, checkpoint.CommittedPrefix = 0, ""
+		// An identical prefix in another file cannot restore the old parser.
+		checkpoint.Cursor, checkpoint.Prefix = 0, ""
+	}
+	if checkpoint.Proof != nil {
+		// The resume position is a local optimization, never a second way
+		// to override the committed boundary.
+		if checkpoint.Cursor != checkpoint.CommittedCursor || checkpoint.Prefix != checkpoint.CommittedPrefix {
+			checkpoint.Cursor, checkpoint.Prefix = 0, ""
+		}
+		local := checkpoint.Proof.Local
+		if !local.valid() || local.Current().Cursor != checkpoint.CommittedCursor ||
+			local.header.Log != proofBinding("log", a.observation.Identity) ||
+			local.header.Source != proofBinding("source", src.Path, a.Summary.ID) {
+			checkpoint.Proof = nil
+		} else if sum, ok := proofRowDigest(checkpoint.CommittedPrefix, checkpoint.CommittedCursor); !ok || sum != local.Current().Digest {
+			checkpoint.Proof = nil
+		}
 	}
 	completion := antigravityCompletion{ctx: ctx, source: a, recovery: a.recovery(), metrics: metrics}
 	priorLogKey, priorFailureKey, _ := strings.Cut(checkpoint.CursorKey, ".")
@@ -884,6 +915,13 @@ func (c *Coordinator) ResumeAntigravity(ctx context.Context, src Source, checkpo
 	capture.Conflict = completion.conflict
 	capture.RetryGenerations = completion.status.retry()
 	capture.MissingGenerations = completion.status == antigravityGenerationMissing
+	if capture.Conflict || capture.RetryGenerations {
+		if capture.ProofChange.Action == AntigravityProofBorrow {
+			return AntigravityCapture{}, errAntigravityTranscript
+		}
+		capture.ProofChange.Action = AntigravityProofClear
+		capture.ProofPeer = nil
+	}
 	capture.PreservedPrefix = capture.PreservedPrefix && recoveryKey == priorRecoveryKey
 	capture.CursorKey = a.cursorKey()
 	if recoveryKey != "" {
@@ -1046,9 +1084,20 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 		}
 		appendOnly = digest.proof().Digest == prefix
 	}
+	var peer *AntigravityProofRecord
+	var tip, clean AntigravityProofPrefix
 	if !appendOnly {
 		cursor = 0
 		digest = newPrefixDigest()
+		// Fetch at most once, before consuming the first record. An ordinary
+		// verified append and a read without an eligible local P do no lookup.
+		if input := checkpoint.Proof; input != nil && input.LookupPeer != nil {
+			if candidate := input.LookupPeer(ctx); candidate.peerOf(input.Local) {
+				peer = candidate
+				tip = peer.Current()
+				clean, _ = peer.Replaces(input.Local)
+			}
+		}
 	} else if restore != nil {
 		restore()
 	}
@@ -1100,10 +1149,12 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 			}
 		}
 	}
-	// A torn line must not replace published content. The log may drop one
-	// only while it still begins with the bytes that were published.
+	// A missing boundary (past EOF, inside a record, or in the unfinished
+	// suffix) never matches. Only complete lines advance the digest.
 	committed := checkpoint.CommittedCursor > 0 && checkpoint.CommittedPrefix != ""
 	extends := appendOnly
+	var tipMatches, cleanMatches bool
+	var finalPrefix string
 	for {
 		if err = ctx.Err(); err != nil {
 			return AntigravityCapture{}, err
@@ -1147,8 +1198,26 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 			}
 			_, _ = digest.Write(line)
 			cursor += int64(len(line))
-			if committed && !extends && cursor == checkpoint.CommittedCursor {
-				extends = digest.proof().Digest == checkpoint.CommittedPrefix
+			finalPrefix = ""
+			atLocal := committed && !extends && cursor == checkpoint.CommittedCursor
+			if atLocal || cursor == tip.Cursor || cursor == clean.Cursor {
+				finalPrefix = digest.proof().Digest
+				if atLocal {
+					extends = finalPrefix == checkpoint.CommittedPrefix
+				}
+				// The local checkpoint includes the hash state. The two peer
+				// boundaries contain only the raw SHA-256, never that state.
+				sum, _, _ := strings.Cut(finalPrefix, ".")
+				if cursor == tip.Cursor {
+					tipMatches = sum == hex.EncodeToString(tip.Digest[:])
+				}
+				if cursor == clean.Cursor {
+					if clean.Cursor == tip.Cursor {
+						cleanMatches = tipMatches // validated E requires equal digests
+					} else {
+						cleanMatches = sum == hex.EncodeToString(clean.Digest[:])
+					}
+				}
 			}
 		}
 		if errors.Is(err, io.EOF) {
@@ -1156,10 +1225,36 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 		}
 	}
 	// A full read with torn lines and no recognized record is not a transcript.
-	if (fallback || torn > 0) && !recognized || torn > 0 && committed && !extends {
+	if (fallback || torn > 0) && !recognized {
 		return AntigravityCapture{}, errAntigravityTranscript
 	}
-	return AntigravityCapture{Cursor: cursor, Prefix: digest.proof().Digest, Append: appendOnly, Torn: torn, Recovered: recovered, PreservedPrefix: committed && extends}, nil
+	change := AntigravityProofChange{Action: AntigravityProofPublish, FullRead: !appendOnly, Recognized: recognized, Torn: torn}
+	if committed {
+		change.Local = AntigravityProofReplaced
+		if extends {
+			change.Local = AntigravityProofContinues
+		}
+	}
+	if peer != nil {
+		change.Peer = AntigravityProofReplaced
+		if tipMatches {
+			change.Peer = AntigravityProofContinues
+		}
+	}
+	if torn > 0 && committed && !extends {
+		if !cleanMatches || !tipMatches {
+			return AntigravityCapture{}, errAntigravityTranscript
+		}
+		change.Action = AntigravityProofBorrow
+	} else if extends || tipMatches || !recognized || torn > 0 {
+		// No new E is possible. Do not ask the writer to recheck a peer.
+		peer = nil
+	}
+	if finalPrefix == "" {
+		finalPrefix = digest.proof().Digest
+	}
+	return AntigravityCapture{Cursor: cursor, Prefix: finalPrefix, Append: appendOnly, Torn: torn,
+		Recovered: recovered, PreservedPrefix: committed && extends, ProofChange: change, ProofPeer: peer}, nil
 }
 
 // measuredAntigravity counts a record stream of a log in read_bytes through

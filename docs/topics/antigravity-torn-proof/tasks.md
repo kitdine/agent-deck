@@ -25,7 +25,7 @@ updated: 2026-12-11
 | 2. `schema-41` | [x] | [x] |
 | 3. `serving-compatibility` | [ ] | [ ] |
 | 4. `portable-proof-removal` | [ ] | [ ] |
-| 5. `prefix-validation` | [ ] | [ ] |
+| 5. `prefix-validation` | [x] | [x] |
 | 6. `publication-coordination` | [ ] | [ ] |
 | 7. `usage-publication` | [ ] | [ ] |
 | 8. `session-publication` | [ ] | [ ] |
