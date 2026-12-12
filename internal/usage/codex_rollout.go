@@ -54,6 +54,21 @@ func (v codexTokenVector) matchesAdmitted(t map[string]int64) bool {
 		v.Output == t["output_tokens"] && v.CacheWrite == t["cache_write_tokens"]
 }
 
+// A multi-response proof cannot infer missing components from a total.
+func (v codexTokenVector) complete(raw map[string]any) bool {
+	return raw["input_tokens"] != nil && raw["cached_input_tokens"] != nil &&
+		raw["output_tokens"] != nil && raw["cache_write_input_tokens"] != nil &&
+		raw["reasoning_output_tokens"] != nil && raw["total_tokens"] != nil &&
+		v.Cached <= v.Input && v.Reasoning <= v.Output && v.Total == v.Input+v.Output
+}
+
+func (v codexTokenVector) plus(u codexTokenVector) codexTokenVector {
+	return codexTokenVector{
+		Input: v.Input + u.Input, Cached: v.Cached + u.Cached, Output: v.Output + u.Output,
+		CacheWrite: v.CacheWrite + u.CacheWrite, Reasoning: v.Reasoning + u.Reasoning, Total: v.Total + u.Total,
+	}
+}
+
 // These values are kept in the private source cursor for a replay report.
 // They count source records and are never used as invocation counts.
 type codexRolloutCounts struct {
@@ -163,6 +178,11 @@ type codexSourceReducer struct {
 	compactions []codexCompaction
 	contexts    map[string]codexTurnEvidence
 	tailPair    *codexTailPair
+
+	// These proofs are local to a capture, never an unbounded cursor tail.
+	seenExecutions map[string]bool
+	intervalBase   *codexTokenVector
+	intervalStart  int
 }
 
 // A reread of the whole source starts from what the abandoned pass learned.
@@ -187,10 +207,11 @@ type codexTurnEvidence struct {
 }
 
 type codexExactObservation struct {
-	digest     string
-	candidate  codexResponseCandidate
-	cumulative *codexTokenVector
-	context    codexTurnEvidence
+	digest      string
+	candidate   codexResponseCandidate
+	cumulative  *codexTokenVector
+	context     codexTurnEvidence
+	intervalEnd bool
 }
 
 type codexLegacyObservation struct {
@@ -228,6 +249,10 @@ func (c *codexSourceReducer) accept(v map[string]any, offset int64, emit func(ma
 	cursor.Ordinal++
 	p := codexPayload(v)
 	typ := stringValue(v, "type")
+	if typ == "session_meta" || typ == "turn_context" || typ == "compacted" ||
+		codexEventType(v, "task_started") || codexEventType(v, "task_complete") || codexEventType(v, "turn_aborted") {
+		c.intervalBase = nil
+	}
 	if typ == "session_meta" {
 		if cursor.Meta.Owner == "" {
 			meta := ingest.ReadCodexRolloutMeta(p)
@@ -278,6 +303,7 @@ func (c *codexSourceReducer) accept(v map[string]any, offset int64, emit func(ma
 	// They are useful even when a fork no longer has its original rollout.
 	if id := ingest.CodexThreadID(p["thread_id"]); id != "" && id != cursor.Meta.Owner &&
 		(typ == "token_usage_record" || codexEventType(v, "thread_settings_applied") || cursor.Opening) {
+		c.intervalBase = nil
 		c.inherited(cursor, v)
 		return
 	}
@@ -518,7 +544,9 @@ func codexDigest(raw any) string {
 	return hash([]byte(id))
 }
 
-func (c *codexSourceReducer) observe(v map[string]any, offset int64, e Event) {
+// observe reports whether the native parser accepted a usage record that
+// the legacy parser does not recognize.
+func (c *codexSourceReducer) observe(v map[string]any, offset int64, e Event) bool {
 	p := codexPayload(v)
 	cursor := &c.state.codexRollout
 	switch {
@@ -535,7 +563,13 @@ func (c *codexSourceReducer) observe(v map[string]any, offset int64, e Event) {
 			}
 		}
 	case v["type"] == "token_usage_record", codexEventType(v, "raw_response_completed"):
-		c.observeExact(v, p, offset)
+		admitted := c.observeExact(v, p, offset)
+		// A parent's Guardian record is usage, but it cannot extend the
+		// execution thread's cumulative interval.
+		if !admitted || v["type"] != "token_usage_record" {
+			c.intervalBase = nil
+		}
+		return admitted
 	case v["type"] == "compacted":
 		if digest := codexDigest(p["compaction_response_id"]); digest != "" {
 			c.compactions = append(c.compactions, codexCompaction{digest, offset})
@@ -548,29 +582,89 @@ func (c *codexSourceReducer) observe(v map[string]any, offset int64, e Event) {
 			}
 		}
 	case codexEventType(v, "token_count"):
+		info, _ := p["info"].(map[string]any)
+		last, _ := info["last_token_usage"].(map[string]any)
+		total, _ := info["total_token_usage"].(map[string]any)
+		counts, hasTotal := readCodexVector(total, false)
+		var base *codexTokenVector
+		if hasTotal && counts.complete(total) && c.state.turn != "" && c.state.model != "" {
+			base = &counts
+		}
+		previous, start := c.intervalBase, c.intervalStart
+		c.intervalBase, c.intervalStart = base, len(c.exact)
 		if e.Key == "" {
 			if c.state.turn == "" && p["info"] != nil {
 				cursor.Counts.LegacyWithoutTurn++
 			}
-			return
+			return false
 		}
-		info, _ := p["info"].(map[string]any)
-		last, _ := info["last_token_usage"].(map[string]any)
-		total, _ := info["total_token_usage"].(map[string]any)
 		vec, valid := readCodexVector(last, false)
 		o := codexLegacyObservation{event: e, usage: vec, matches: valid && vec.matchesAdmitted(e.Tokens)}
-		if counts, ok := readCodexVector(total, false); ok {
+		if hasTotal {
 			o.total = &counts
+		}
+		if !o.matches && valid && base != nil && vec.complete(last) && c.coveredInterval(previous, start, o) {
+			break
 		}
 		c.legacy = append(c.legacy, o)
 	}
+	return false
 }
 
-func (c *codexSourceReducer) observeExact(v, p map[string]any, offset int64) {
+// Guardian can reconsider a denial inside the sampling loop. Each response
+// is recorded immediately, but only the final one emits a legacy snapshot.
+// Require an unbroken chain from the preceding legacy endpoint through every
+// native endpoint. Never subtract a partial overlap from a legacy delta.
+func (c *codexSourceReducer) coveredInterval(base *codexTokenVector, start int, old codexLegacyObservation) bool {
+	turn := old.event.EventID
+	delta := old.event.Tokens
+	if delta["input_tokens"] < old.usage.Input || delta["cached_input_tokens"] < old.usage.Cached ||
+		delta["output_tokens"] < old.usage.Output || delta["cache_write_tokens"] < old.usage.CacheWrite {
+		return false
+	}
+	if len(c.exact) == 0 {
+		tail := c.state.codexRollout.NativeTail
+		if c.fromCursor && tail != nil && tail.AwaitingOld && tail.Turn == turn &&
+			tail.Usage == old.usage && tail.Cumulative != nil && *tail.Cumulative == *old.total {
+			c.revisit = true
+		}
+		return false
+	}
+	last := &c.exact[len(c.exact)-1]
+	if last.candidate.Kind != codexExecution || last.candidate.Turn != turn ||
+		*last.candidate.Usage != old.usage || last.cumulative == nil || *last.cumulative != *old.total {
+		return false
+	}
+	if c.fromCursor {
+		// Recover earlier identities and all six baseline components before
+		// dropping anything. The checkpoint retains only the last execution.
+		c.revisit = true
+		return false
+	}
+	if base == nil || len(c.exact)-start < 2 {
+		return false
+	}
+	var sum codexTokenVector
+	for _, o := range c.exact[start:] {
+		r := o.candidate
+		sum = sum.plus(*r.Usage)
+		if r.Kind != codexExecution || r.Turn != turn || r.Usage.Total == 0 ||
+			o.cumulative == nil || base.plus(sum) != *o.cumulative {
+			return false
+		}
+	}
+	if !sum.matchesAdmitted(delta) {
+		return false
+	}
+	last.intervalEnd = true
+	return true
+}
+
+func (c *codexSourceReducer) observeExact(v, p map[string]any, offset int64) bool {
 	digest := codexDigest(p["response_id"])
 	at := codexTime(stringValue(v, "timestamp"))
 	if digest == "" || at == "" {
-		return
+		return false
 	}
 	meta := c.state.codexRollout.Meta
 	r := codexResponseCandidate{
@@ -581,7 +675,7 @@ func (c *codexSourceReducer) observeExact(v, p map[string]any, offset int64) {
 	var cumulative *codexTokenVector
 	if v["type"] == "token_usage_record" {
 		if ingest.CodexThreadID(p["thread_id"]) != meta.Owner {
-			return
+			return false
 		}
 		r.Turn = ingest.CodexRecordID(p["turn_id"])
 		r.RootTurn = ingest.CodexRecordID(p["root_turn_id"])
@@ -612,16 +706,29 @@ func (c *codexSourceReducer) observeExact(v, p map[string]any, offset int64) {
 		}
 	}
 	if r.Turn == "" {
-		return
+		return false
 	}
 	if vec, ok := readCodexVector(raw, true); ok {
 		r.Usage = &vec
 		r.Facts = codexRequestFacts(raw, vec.tokens(), at, c.state.codexProducerVersion)
 	}
 	if r.Usage == nil {
-		return
+		return false
 	}
 	if r.Kind == codexExecution {
+		if c.seenExecutions == nil {
+			c.seenExecutions = make(map[string]bool)
+		}
+		if c.intervalBase != nil {
+			threadUsage, _ := p["thread_token_usage"].(map[string]any)
+			if c.seenExecutions[digest] || meta.RootThread == "" ||
+				r.Turn != c.state.turn || r.RootTurn == "" || r.RootTurn != c.contexts[r.Turn].rootTurn ||
+				ingest.CodexThreadID(p["session_id"]) != meta.RootThread || !r.Usage.complete(raw) ||
+				cumulative == nil || !cumulative.complete(threadUsage) {
+				c.intervalBase = nil
+			}
+		}
+		c.seenExecutions[digest] = true
 		c.noteOpeningProof(r.Turn, offset)
 	}
 	var ctx codexTurnEvidence
@@ -641,7 +748,8 @@ func (c *codexSourceReducer) observeExact(v, p map[string]any, offset int64) {
 		}
 		r.Facts = ctx.pricing.facts(r.Facts, at, c.state.codexProducerVersion)
 	}
-	c.exact = append(c.exact, codexExactObservation{digest, r, cumulative, ctx})
+	c.exact = append(c.exact, codexExactObservation{digest: digest, candidate: r, cumulative: cumulative, context: ctx})
+	return r.Kind == codexExecution || r.Kind == codexGuardian
 }
 
 func (c *codexSourceReducer) noteOpeningProof(turn string, offset int64) {
@@ -711,16 +819,15 @@ func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandid
 		return i
 	}
 	anchors := make(map[string]int, len(c.compactions))
-	seenExecutions := make(map[string]bool, len(c.exact))
 	for i, anchor := range c.compactions {
 		anchors[anchor.digest] = i
 	}
 	firstNewRequest := int64(-1)
 	for i, o := range c.exact {
 		if o.candidate.Kind == codexExecution {
-			seenExecutions[o.digest] = true
 			if firstNewRequest < 0 && (!readPriorNative || i > 0) {
 				firstNewRequest = o.candidate.Offset
+				break
 			}
 		}
 	}
@@ -752,7 +859,7 @@ func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandid
 			continue
 		}
 		if r.Kind != codexExecution {
-			if r.Kind == codexRawProof && !seenExecutions[o.digest] {
+			if r.Kind == codexRawProof && !c.seenExecutions[o.digest] && (!readPriorNative || priorNative.Digest != o.digest) {
 				const maxProofs = 8
 				if !slices.Contains(cursor.RawProofs, o.digest) {
 					if len(cursor.RawProofs) == maxProofs {
@@ -785,7 +892,7 @@ func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandid
 		}
 		cursor.NativeTail = &codexNativeTail{
 			Digest: o.digest, Turn: r.Turn, Offset: r.Offset, Usage: *r.Usage, Cumulative: o.cumulative,
-			AwaitingOld: r.Pair == "" && !r.Compaction,
+			AwaitingOld: r.Pair == "" && !r.Compaction && !o.intervalEnd,
 		}
 		if r.Index == 0 || r.Model == "" && !r.Compaction {
 			cursor.rememberPendingContext(r.Turn)
@@ -863,7 +970,7 @@ func (c *codexSourceReducer) pairTurnRequests(used []bool, start func(int64) int
 		}
 		_, compact := anchors[o.digest]
 		r.Compaction = compact
-		if !compact {
+		if !compact && !o.intervalEnd {
 			// The first old record with the same usage in the request's window
 			// is its other form. That choice depends on record order alone, so
 			// a capture that ends anywhere in the window pairs the same record

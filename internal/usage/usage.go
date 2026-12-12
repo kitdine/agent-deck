@@ -38,6 +38,8 @@ var bundledCatalog []byte
 const (
 	bundledCatalogSourceURL       = "bundled://agentdeck/model-prices.json"
 	legacyBundledCatalogSourceURL = "bundled://config/model-prices.json"
+	// ParserVersion 16 rechecks overlapping legacy deltas on readable Codex
+	// sources. Frozen events at missing paths retain their recorded amounts.
 	// ParserVersion 15 restores late turn context on older native executions
 	// and initializes the separate pending-context checkpoint.
 	// ParserVersion 14 rereads Codex sources whose stored execution tier
@@ -74,7 +76,7 @@ const (
 	// read-shaped shell flag used by workflow rework metrics. Version 5 sources
 	// must be re-read after schema v21 replaces the reserved signal table, or an
 	// upgraded store would expose empty signals until every source changed.
-	ParserVersion                = 15
+	ParserVersion                = 16
 	usageParserVersion           = ParserVersion
 	codexRolloutOwnershipVersion = 11
 	// sessionStartLayout is RFC3339 with the fraction always written to nine
@@ -1400,7 +1402,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		}
 		ev, ok := parse(client, value, &state, path, recordOffset)
 		if client == "codex" {
-			codex.observe(value, recordOffset, ev)
+			ok = codex.observe(value, recordOffset, ev) || ok
 			activityParser.SetContext(state.session, state.turn, state.model)
 			activityParser.SetTurnIndex(state.turnIndex)
 			if value["type"] != "session_meta" && value["type"] != "turn_context" {
@@ -1433,6 +1435,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			r["malformed"]++
 			if client == "codex" {
 				state.codexRollout.Ordinal++
+				codex.intervalBase = nil
 			}
 			return
 		}
