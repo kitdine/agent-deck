@@ -29,6 +29,30 @@ func (r usageFamilyRenderer) section(label, color string) string {
 	return r.primitives.sectionTitle(label, r.width, color)
 }
 
+func usagePriceCatalogNotice(catalog usage.UsagePriceCatalog) string {
+	if catalog.State != usage.FreshnessStale || catalog.AgeDays == nil {
+		return ""
+	}
+	age := priceDaysText(*catalog.AgeDays)
+	const action = " New models may be unpriced. Run `agentdeck price update`."
+	if catalog.Basis != nil && *catalog.Basis == usage.FreshnessBasisContentLowerBound {
+		return "Price catalog has no online confirmation on record and is at least " + age + " old." + action
+	}
+	source := "price update download"
+	if catalog.ConfirmationSource != nil && *catalog.ConfirmationSource == usage.ConfirmationBundledSnapshot {
+		source = "bundled snapshot"
+	}
+	return "Price catalog was last confirmed online " + age + " ago (" + source + ")." + action
+}
+
+func (r usageFamilyRenderer) sessionHeading(notice string) []string {
+	lines := []string{r.section("📚 USAGE SESSIONS", "1;36")}
+	if notice != "" {
+		lines = append(lines, statsWrap(notice, r.width)...)
+	}
+	return lines
+}
+
 func writeUsageFamilyLines(w io.Writer, lines []string) error {
 	_, err := io.WriteString(w, strings.Join(lines, "\n")+"\n")
 	return err
@@ -77,6 +101,16 @@ func renderUsageFamilySummary(w io.Writer, value usage.Summary, options usageTex
 	usageAlignColumnRows(metricRows)
 	lines := []string{renderer.section("📊 USAGE SUMMARY", "1;32")}
 	for index, row := range metricRows {
+		if index == len(metricRows)-1 && options.priceCatalogNotice != "" {
+			notice := options.priceCatalogNotice
+			if len(value.Warnings) > 0 {
+				notice = row[0].value + " · " + notice
+			}
+			for _, line := range statsWrap(row[0].label+" "+notice, renderer.width) {
+				lines = append(lines, usageHardWrap(line, renderer.width)...)
+			}
+			continue
+		}
 		lines = append(lines, usageAlignedColumns(renderer.width, row...)...)
 		if index == 0 && value.Pricing != nil {
 			for _, field := range mappingSummaryFields(value.MappedModels, value.UnpricedModels) {
@@ -147,7 +181,7 @@ func renderUsageFamilySummary(w io.Writer, value usage.Summary, options usageTex
 
 func renderUsageFamilySessions(w io.Writer, values []usage.SessionSummary, options usageTextRenderOptions) error {
 	renderer := newUsageFamilyRenderer(w, options)
-	lines := []string{renderer.section("📚 USAGE SESSIONS", "1;36")}
+	lines := renderer.sessionHeading(options.priceCatalogNotice)
 	if len(values) == 0 {
 		return writeUsageFamilyLines(w, append(lines, renderer.primitives.style("No usage sessions.", "2")))
 	}
@@ -178,7 +212,7 @@ func renderUsageFamilySessions(w io.Writer, values []usage.SessionSummary, optio
 }
 
 func usageSessionPrimaryColumns(value usage.SessionSummary) []usageAlignedColumn {
-	zone := displayZoneName()
+	zone := displayTimezoneName(displayLocation(), commandNow())
 	columns := []usageAlignedColumn{
 		{label: "CLIENT", value: value.Client},
 		{label: "SESSION", value: value.SessionID},

@@ -3179,7 +3179,20 @@ func (s *Service) Summary(ctx context.Context) (Summary, error) {
 }
 
 func (s *Service) SummaryRange(ctx context.Context, from, to time.Time) (Summary, error) {
-	read, err := s.openPricingRead(ctx, s.now())
+	return s.summaryRange(ctx, from, to, nil)
+}
+
+// SummaryRangeWithPriceCatalog returns summary data and its catalog freshness
+// from one pricing read.
+func (s *Service) SummaryRangeWithPriceCatalog(ctx context.Context, from, to time.Time) (Summary, UsagePriceCatalog, error) {
+	var catalog UsagePriceCatalog
+	report, err := s.summaryRange(ctx, from, to, &catalog)
+	return report, catalog, err
+}
+
+func (s *Service) summaryRange(ctx context.Context, from, to time.Time, catalog *UsagePriceCatalog) (Summary, error) {
+	now := s.now()
+	read, err := s.openPricingRead(ctx, now)
 	if err != nil {
 		return Summary{}, err
 	}
@@ -3206,7 +3219,7 @@ func (s *Service) SummaryRange(ctx context.Context, from, to time.Time) (Summary
 	out := summary.finish()
 	out.Pricing = prices.result(read.rules.digest)
 	out.MappedModels, out.UnpricedModels = identities.result()
-	return out, read.tx.Commit()
+	return out, read.commitUsageReport(ctx, now, catalog)
 }
 
 func (s *Service) EarliestEventAt(ctx context.Context) (*time.Time, error) {
@@ -4163,15 +4176,27 @@ func (r readPriceResolver) priceForEvent(event storedEvent) (eventAttribution, e
 // MaxTreeReadRetries times; the scan of an attempt starts only once its
 // capture is verified.
 func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport, error) {
+	return s.stats(ctx, options, nil)
+}
+
+// StatsWithPriceCatalog includes freshness from the same successful pricing
+// snapshot as the report, including when the tree read needs to be retried.
+func (s *Service) StatsWithPriceCatalog(ctx context.Context, options StatsOptions) (StatsReport, UsagePriceCatalog, error) {
+	var catalog UsagePriceCatalog
+	report, err := s.stats(ctx, options, &catalog)
+	return report, catalog, err
+}
+
+func (s *Service) stats(ctx context.Context, options StatsOptions, catalog *UsagePriceCatalog) (StatsReport, error) {
 	var report StatsReport
 	err := rereadTree(func(attempt int) (err error) {
-		report, err = s.readStats(ctx, options, attempt)
+		report, err = s.readStats(ctx, options, attempt, catalog)
 		return err
 	})
 	return report, err
 }
 
-func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt int) (StatsReport, error) {
+func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt int, catalog *UsagePriceCatalog) (StatsReport, error) {
 	location := options.Location
 	if location == nil {
 		location = time.Local
@@ -4185,7 +4210,8 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 	if options.Metric != "tokens" && options.Metric != "cost" && options.Metric != "sessions" {
 		return StatsReport{}, fmt.Errorf("invalid usage stats metric %q", options.Metric)
 	}
-	read, err := s.openPricingRead(ctx, s.now())
+	now := s.now()
+	read, err := s.openPricingRead(ctx, now)
 	if err != nil {
 		return StatsReport{}, err
 	}
@@ -4521,7 +4547,7 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 		report.Warnings = append(report.Warnings, warning)
 	}
 	sort.Strings(report.Warnings)
-	return report, read.tx.Commit()
+	return report, read.commitUsageReport(ctx, now, catalog)
 }
 
 func (s *Service) Sessions(ctx context.Context) ([]SessionSummary, error) {

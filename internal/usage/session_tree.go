@@ -492,16 +492,29 @@ func (l *treeLedgerRead) projection(key session.TreeKey, rules, scope string) *S
 // vector moves before it is verified, fails at once, so a pinned read is
 // answered for that generation or not at all.
 func (s *Service) ReadSessionRows(ctx context.Context, options SessionRowsOptions) (SessionRows, error) {
+	return s.sessionRows(ctx, options, nil)
+}
+
+// ReadSessionRowsWithPriceCatalog includes freshness from the pricing snapshot
+// that supplied the flat session rows and their tree projections.
+func (s *Service) ReadSessionRowsWithPriceCatalog(ctx context.Context, options SessionRowsOptions) (SessionRows, UsagePriceCatalog, error) {
+	var catalog UsagePriceCatalog
+	rows, err := s.sessionRows(ctx, options, &catalog)
+	return rows, catalog, err
+}
+
+func (s *Service) sessionRows(ctx context.Context, options SessionRowsOptions, catalog *UsagePriceCatalog) (SessionRows, error) {
 	var rows SessionRows
 	err := rereadTree(func(attempt int) (err error) {
-		rows, err = s.readSessionRows(ctx, options, attempt)
+		rows, err = s.readSessionRows(ctx, options, attempt, catalog)
 		return err
 	})
 	return rows, err
 }
 
-func (s *Service) readSessionRows(ctx context.Context, options SessionRowsOptions, attempt int) (SessionRows, error) {
-	read, err := s.openPricingRead(ctx, s.now())
+func (s *Service) readSessionRows(ctx context.Context, options SessionRowsOptions, attempt int, catalog *UsagePriceCatalog) (SessionRows, error) {
+	now := s.now()
+	read, err := s.openPricingRead(ctx, now)
 	if err != nil {
 		return SessionRows{}, err
 	}
@@ -602,5 +615,5 @@ func (s *Service) readSessionRows(ctx context.Context, options SessionRowsOption
 	})
 	report.Warnings = treeReasons(ledger.reasons)
 	report.Partial = len(report.Warnings) != 0
-	return report, read.tx.Commit()
+	return report, read.commitUsageReport(ctx, now, catalog)
 }

@@ -23,6 +23,10 @@ func (r statsTextRenderer) renderResponsive() string {
 	out.WriteString(r.style("📊 USAGE STATS · "+r.rangeLabel(), usageColorBrand))
 	out.WriteByte('\n')
 	out.WriteString(r.metaLine())
+	if r.priceCatalogNotice != "" {
+		out.WriteByte('\n')
+		out.WriteString(strings.Join(statsWrap(r.priceCatalogNotice, r.width), "\n"))
+	}
 	out.WriteString("\n\n")
 	if r.report.Totals.Pricing != nil && r.report.Metric == "cost" && !statsAPIComparable(r.report) {
 		writeStatsLines(&out, statsWrap("Cost unavailable · trend and ranking use tokens", r.width))

@@ -217,7 +217,7 @@ func sessionTreeTokenText(block *usage.SessionTreeUsage, key string) string {
 
 func renderUsageSessionsReport(w io.Writer, report usageSessionsReport, options usageTextRenderOptions) error {
 	renderer := newUsageFamilyRenderer(w, options)
-	lines := []string{renderer.section("📚 USAGE SESSIONS", "1;36")}
+	lines := renderer.sessionHeading(options.priceCatalogNotice)
 	lines = append(lines, sessionTreePartialLines(report.warnings)...)
 	if len(report.rows) == 0 {
 		empty := "No usage sessions."

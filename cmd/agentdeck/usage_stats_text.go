@@ -120,7 +120,8 @@ type usageTextRenderOptions struct {
 	// (matching JSON), a positive value uses that as the cap for all of them.
 	// nil (the default) keeps each section's own default cap. TREND and
 	// CLIENTS are never affected.
-	top *int
+	top                *int
+	priceCatalogNotice string
 }
 
 func newUsageTextRenderOptions(w io.Writer, noColor bool) usageTextRenderOptions {
@@ -137,16 +138,18 @@ func renderUsageStatsWithOptions(w io.Writer, report usage.StatsReport, options 
 		options.width = statsDefaultWidth
 	}
 	options.width = min(max(options.width, statsMinWidth), statsMaxWidth)
-	renderer := statsTextRenderer{report: report, width: options.width, color: options.color, top: options.top}
+	renderer := statsTextRenderer{report: report, width: options.width, color: options.color, top: options.top,
+		priceCatalogNotice: options.priceCatalogNotice}
 	_, err := io.WriteString(w, renderer.renderResponsive())
 	return err
 }
 
 type statsTextRenderer struct {
-	report usage.StatsReport
-	width  int
-	color  bool
-	top    *int
+	report             usage.StatsReport
+	width              int
+	color              bool
+	top                *int
+	priceCatalogNotice string
 }
 
 // capFor resolves a shared-topn section's effective cap: the section's own

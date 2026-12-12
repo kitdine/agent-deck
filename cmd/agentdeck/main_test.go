@@ -992,6 +992,7 @@ func TestUsageCommandsUseProgressForExplicitAndImplicitScans(t *testing.T) {
 }
 
 func TestUsageNoScanUsesStoredAggregateUntilDefaultScan(t *testing.T) {
+	useCommandClock(t, "2026-12-02T13:00:00Z")
 	initial := []byte(`{"type":"session_meta","payload":{"session_id":"no-scan"}}` + "\n" +
 		`{"type":"turn_context","payload":{"turn_id":"first","model":"gpt-5.4"}}` + "\n" +
 		`{"type":"event_msg","timestamp":"2026-07-20T00:00:00Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10}}}}` + "\n")
@@ -3178,6 +3179,7 @@ func waitForDetachedScanCleanup(t *testing.T, state string) {
 }
 
 func TestUsageStatsUsesFiveMinutePriceForMissingCacheTTL(t *testing.T) {
+	useCommandClock(t, "2026-12-02T13:00:00Z")
 	useUTCDisplayClock(t)
 	ctx := context.Background()
 	state := filepath.Join(t.TempDir(), "state")

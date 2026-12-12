@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -17,6 +18,55 @@ import (
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
+
+func TestUsageReportFreshnessInteractiveKeepsTheViewer(t *testing.T) {
+	seed := newPriceSeed(t)
+	addFreshnessReportEvent(seed, "today", freshnessReportEvent, "gpt-5.4", 100_000)
+	h := startFreshnessReportHarness(t, seed)
+	master, slave := openUsageStatsViewerPTY(t)
+	defer master.Close()
+	defer slave.Close()
+	if err := unix.IoctlSetWinsize(int(slave.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Col: 80, Row: 24}); err != nil {
+		t.Fatal(err)
+	}
+	if err := master.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- execute([]string{"--state-dir", seed.state, "--no-color", "--quiet", "usage", "stats",
+			"--period", "today", "--interactive", "--no-scan"}, slave, slave, &stderr)
+	}()
+	var frame strings.Builder
+	var buffer [4096]byte
+	for !strings.Contains(frame.String(), "[OVERVIEW]") {
+		n, err := master.Read(buffer[:])
+		frame.Write(buffer[:n])
+		if err != nil {
+			select {
+			case exit := <-done:
+				t.Fatalf("interactive stats exited %d before opening the viewer: %s", exit, stderr.String())
+			default:
+				t.Fatalf("read the interactive stats frame: %v (%q)", err, frame.String())
+			}
+		}
+	}
+	if _, err := master.WriteString("q"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case exit := <-done:
+		if exit != 0 || *h.calls != 0 {
+			t.Fatalf("interactive stats exit=%d HTTP calls=%d stderr=%q", exit, *h.calls, stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("interactive stats did not exit after q")
+	}
+	if text := frame.String(); strings.Contains(text, "New models may be unpriced.") || strings.Contains(text, usageWarningPriceCatalogStale) {
+		t.Fatalf("the report freshness warning entered the viewer: %s", text)
+	}
+}
 
 func TestRunUsageStatsViewerPTYExitRestoresScreen(t *testing.T) {
 	master, slave := openUsageStatsViewerPTY(t)

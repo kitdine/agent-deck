@@ -1185,3 +1185,45 @@ func TestPriceStatusAndFreshnessUnderDamagedCatalogs(t *testing.T) {
 		}
 	})
 }
+
+func TestUsagePriceCatalogWithoutAgeBasis(t *testing.T) {
+	facts := PriceFreshnessFacts{Present: true, Recognizable: true,
+		LastUpdate: PriceUpdateAttempt{Outcome: UpdateOutcomeFailed, At: freshnessNow, Acquisition: "download", ErrorClass: "network"}}
+	catalog := usagePriceCatalog(CatalogFreshness(freshnessNow, facts))
+	encoded, err := json.Marshal(catalog)
+	const want = `{"state":"unknown","unknown_reason":"time_missing","basis":"none","basis_at":null,"confirmed_online_at":null,` +
+		`"confirmation_source":null,"age_days":null,"age_is_lower_bound":false,"stale_after_days":30,"stale_at":null}`
+	if err != nil || string(encoded) != want {
+		t.Fatalf("report catalog = %s (%v), want %s", encoded, err, want)
+	}
+}
+
+func TestUsageReportCatalogFollowsItsPricingSnapshot(t *testing.T) {
+	rig := newFreshnessRig(t)
+	rig.at("2026-12-20T09:10:02Z").download(freshnessBody(t, "alpha"))
+	ctx := context.Background()
+	read, err := rig.service.openPricingRead(ctx, freshnessNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.tx.Rollback()
+	// Publish a different catalog on the writer while the pricing snapshot
+	// remains open. A freshness read outside that snapshot would select beta.
+	rig.at("2027-01-04T18:00:41Z").importFile(freshnessBody(t, "beta"))
+	var old UsagePriceCatalog
+	if err := read.commitUsageReport(ctx, freshnessNow, &old); err != nil {
+		t.Fatal(err)
+	}
+	if old.State != FreshnessCurrent || old.BasisAt == nil || *old.BasisAt != "2026-12-20T09:10:02Z" ||
+		old.ConfirmationSource == nil || *old.ConfirmationSource != ConfirmationDownload {
+		t.Fatalf("the earlier pricing read carried different catalog facts: %+v", old)
+	}
+	rig.now = freshnessNow
+	_, latest, err := rig.service.SummaryRangeWithPriceCatalog(ctx, time.Time{}, time.Time{})
+	if err != nil || latest.State != FreshnessUnverified || latest.BasisAt == nil || *latest.BasisAt != "2027-01-04T18:00:41Z" {
+		t.Fatalf("new pricing read did not see the later catalog: %+v, %v", latest, err)
+	}
+	if rig.requests != 1 {
+		t.Fatalf("only the seeded download should use the injected HTTP transport: %d calls", rig.requests)
+	}
+}

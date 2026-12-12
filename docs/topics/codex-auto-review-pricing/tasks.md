@@ -77,7 +77,7 @@ UX 文档的 Draft 对应框架阶段，终版阶段在架构评审之后进行�
 | 4. `identity-desktop` | [ ] | [ ] |
 | 5. `identity-acceptance` | [ ] | [ ] |
 | 6. `catalog-freshness` | [x] | [x] |
-| 7. `freshness-reporting` | [ ] | [ ] |
+| 7. `freshness-reporting` | [x] | [x] |
 | 8. `freshness-acceptance` | [ ] | [ ] |
 | 9. `freshness-health` | [x] | [x] |
 

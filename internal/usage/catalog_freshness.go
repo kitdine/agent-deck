@@ -193,6 +193,52 @@ func CatalogFreshness(now time.Time, facts PriceFreshnessFacts) Freshness {
 		FailureShown: judgement.FailureShown}
 }
 
+// UsagePriceCatalog is the catalog freshness subset shared by usage reports.
+// It describes catalog age independently of the totals computed for a range.
+type UsagePriceCatalog struct {
+	State              FreshnessState  `json:"state"`
+	UnknownReason      string          `json:"unknown_reason,omitempty"`
+	Basis              *FreshnessBasis `json:"basis"`
+	BasisAt            *string         `json:"basis_at"`
+	ConfirmedOnlineAt  *string         `json:"confirmed_online_at"`
+	ConfirmationSource *string         `json:"confirmation_source"`
+	AgeDays            *int            `json:"age_days"`
+	AgeIsLowerBound    *bool           `json:"age_is_lower_bound"`
+	StaleAfterDays     int             `json:"stale_after_days"`
+	StaleAt            *string         `json:"stale_at"`
+}
+
+func usagePriceCatalog(f Freshness) UsagePriceCatalog {
+	catalog := UsagePriceCatalog{State: f.State, UnknownReason: f.UnknownReason, StaleAfterDays: f.StaleAfterDays}
+	if f.State == FreshnessUnavailable {
+		return catalog
+	}
+	catalog.Basis = &f.Basis
+	catalog.BasisAt = freshnessTime(f.BasisAt)
+	catalog.ConfirmedOnlineAt = freshnessTime(f.ConfirmedOnlineAt)
+	catalog.ConfirmationSource = emptyToNil(f.ConfirmationSource)
+	catalog.AgeIsLowerBound = &f.AgeIsLowerBound
+	catalog.StaleAt = freshnessTime(f.StaleAt)
+	if f.AgeKnown {
+		catalog.AgeDays = &f.AgeDays
+	}
+	return catalog
+}
+
+// commitUsageReport obtains optional freshness from the pricing snapshot that
+// supplied the report's amounts. A caller with no metadata keeps the same
+// transaction work as a data-only read.
+func (r *pricingRead) commitUsageReport(ctx context.Context, now time.Time, catalog *UsagePriceCatalog) error {
+	if catalog != nil {
+		facts, err := readPriceFreshnessFacts(ctx, r.tx)
+		if err != nil {
+			return err
+		}
+		*catalog = usagePriceCatalog(CatalogFreshness(now, facts))
+	}
+	return r.tx.Commit()
+}
+
 func freshnessTime(t time.Time) *string {
 	if t.IsZero() {
 		return nil

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -203,6 +204,27 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	usageSessionsOut := runJSON("usage.sessions", "", "usage", "sessions")
 	if !bytes.Contains(usageSessionsOut, []byte("phase7-acp")) {
 		t.Fatalf("usage sessions omitted ACP session: %s", usageSessionsOut)
+	}
+	for _, report := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"usage.summary", usageSummaryOut},
+		{"usage.stats", usageStatsOut},
+		{"usage.stats with provider filter", providerStats},
+		{"usage.sessions", usageSessionsOut},
+	} {
+		var envelope struct {
+			GeneratedAt  time.Time               `json:"generated_at"`
+			PriceCatalog usage.UsagePriceCatalog `json:"price_catalog"`
+			Warnings     []string                `json:"warnings"`
+		}
+		err := json.Unmarshal(report.raw, &envelope)
+		if err != nil || !envelope.GeneratedAt.Equal(goldenClock) ||
+			envelope.PriceCatalog.State != usage.FreshnessCurrent || slices.Contains(envelope.Warnings, usageWarningPriceCatalogStale) {
+			t.Fatalf("%s before price update: generated_at=%s price_catalog=%+v warnings=%v error=%v",
+				report.name, envelope.GeneratedAt, envelope.PriceCatalog, envelope.Warnings, err)
+		}
 	}
 	usageDiagnoseOut := runJSON("usage.diagnose", "", "usage", "diagnose")
 	usage.PriceHTTPClient = func() *http.Client {

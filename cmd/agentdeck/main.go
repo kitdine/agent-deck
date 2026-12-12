@@ -4255,7 +4255,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			service := usage.New(database, home)
+			service := newUsageService(database, home)
 			service.Progress = newUsageProgress(opts.stderr, opts.quiet)
 			data, partial, warnings, err := run(command.Context(), service, database, args)
 			if err != nil {
@@ -4307,20 +4307,20 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		if !summaryNoScan {
 			_, scanErr = runUsageScanRound(ctx, opts, s.Progress)
 		}
-		if len(args) == 0 {
-			data, err := s.Summary(ctx)
-			return data, scanErr != nil, map[bool][]string{true: {"scan_incomplete"}}[scanErr != nil], err
+		var from, to time.Time
+		if len(args) > 0 {
+			period := map[string]string{"daily": "today", "weekly": "week", "monthly": "month"}[args[0]]
+			if period == "" {
+				return nil, false, nil, &inputError{err: fmt.Errorf("usage summary period must be daily, weekly, or monthly")}
+			}
+			var err error
+			from, to, err = resolveUsageRange(ctx, s, period, "", "", commandNow(), displayLocation())
+			if err != nil {
+				return nil, false, nil, err
+			}
 		}
-		period := map[string]string{"daily": "today", "weekly": "week", "monthly": "month"}[args[0]]
-		if period == "" {
-			return nil, false, nil, &inputError{err: fmt.Errorf("usage summary period must be daily, weekly, or monthly")}
-		}
-		from, to, err := resolveUsageRange(ctx, s, period, "", "", time.Now(), displayLocation())
-		if err != nil {
-			return nil, false, nil, err
-		}
-		data, err := s.SummaryRange(ctx, from, to)
-		return data, scanErr != nil, map[bool][]string{true: {"scan_incomplete"}}[scanErr != nil], err
+		data, catalog, err := s.SummaryRangeWithPriceCatalog(ctx, from, to)
+		return usageReportWithPriceCatalog{data: data, catalog: catalog}, scanErr != nil, map[bool][]string{true: {"scan_incomplete"}}[scanErr != nil], err
 	})}
 	summary.Flags().BoolVar(&summaryNoScan, "no-scan", false, "Use stored aggregate without scanning sources")
 	var statsPeriod, statsFrom, statsTo, statsGroup, statsMetric, statsClient, statsModel, statsProvider string
@@ -4344,7 +4344,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		if !statsNoScan {
 			_, scanErr = runUsageScanRound(ctx, opts, s.Progress)
 		}
-		now := time.Now()
+		now := commandNow()
 		location := displayLocation()
 		from, to, err := resolveUsageRange(ctx, s, statsPeriod, statsFrom, statsTo, now, location)
 		if err != nil {
@@ -4357,28 +4357,30 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		if group != "hour" && group != "day" && group != "week" && group != "month" {
 			return nil, false, nil, &inputError{err: fmt.Errorf("usage stats group-by must be auto, hour, day, week, or month")}
 		}
-		data, err := s.Stats(ctx, usage.StatsOptions{From: from, To: to, GroupBy: group, Metric: statsMetric, Client: statsClient, Model: statsModel, Provider: statsProvider, Timezone: displayTimezoneName(location, now), Location: location, Activity: statsActivity})
-		var meta *sessionSelectionMeta
-		if err == nil && !statsInteractive {
-			// The scope selects only the work-analysis signals; totals,
-			// tokens and costs stay all and are labeled separately.
-			scope, source, requested := statsScope.resolve(opts.format)
-			meta = newSessionSelectionMeta(scope, source, requested)
-			meta.usageScope = sessionorigin.ScopeAll
-			signals, signalErr := scopedSignals(ctx, opts, database, scope, statsClient, usageSelectionWindow(statsPeriod, statsFrom, from, to), meta, func(ctx context.Context, sessions *usage.SessionFilter) (usage.SignalReport, error) {
-				return s.Signals(ctx, usage.SignalOptions{Period: statsPeriod, From: from, To: to, Client: statsClient, Sessions: sessions})
-			})
-			if signalErr != nil {
-				return nil, false, nil, signalErr
-			}
-			data.Signals = &signals
-		}
+		options := usage.StatsOptions{From: from, To: to, GroupBy: group, Metric: statsMetric, Client: statsClient, Model: statsModel, Provider: statsProvider, Timezone: displayTimezoneName(location, now), Location: location, Activity: statsActivity}
 		warnings := map[bool][]string{true: {"scan_incomplete"}}[scanErr != nil]
-		warnings = append(warnings, data.Warnings...)
-		if err != nil || meta == nil {
-			return data, scanErr != nil, warnings, err
+		if statsInteractive {
+			data, err := s.Stats(ctx, options)
+			return data, scanErr != nil, append(warnings, data.Warnings...), err
 		}
-		return withSessionSelection{data: data, meta: meta}, scanErr != nil, warnings, nil
+		data, catalog, err := s.StatsWithPriceCatalog(ctx, options)
+		if err != nil {
+			return nil, false, nil, err
+		}
+		// The scope selects only the work-analysis signals; totals,
+		// tokens and costs stay all and are labeled separately.
+		scope, source, requested := statsScope.resolve(opts.format)
+		meta := newSessionSelectionMeta(scope, source, requested)
+		meta.usageScope = sessionorigin.ScopeAll
+		signals, err := scopedSignals(ctx, opts, database, scope, statsClient, usageSelectionWindow(statsPeriod, statsFrom, from, to), meta, func(ctx context.Context, sessions *usage.SessionFilter) (usage.SignalReport, error) {
+			return s.Signals(ctx, usage.SignalOptions{Period: statsPeriod, From: from, To: to, Client: statsClient, Sessions: sessions})
+		})
+		if err != nil {
+			return nil, false, nil, err
+		}
+		data.Signals = &signals
+		result := usageReportWithPriceCatalog{data: withSessionSelection{data: data, meta: meta}, catalog: catalog}
+		return result, scanErr != nil, append(warnings, data.Warnings...), nil
 	})}
 	addSessionScopeFlag(stats, &statsScope)
 	stats.Flags().StringVar(&statsPeriod, "period", "7d", "Range: today, 7d, 30d, week, month, 6m, or all")
@@ -4443,7 +4445,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		stats,
 		signals,
 		&cobra.Command{Use: "sessions", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
-			rows, err := s.ReadSessionRows(ctx, usage.SessionRowsOptions{})
+			rows, catalog, err := s.ReadSessionRowsWithPriceCatalog(ctx, usage.SessionRowsOptions{})
 			if err != nil {
 				return nil, false, nil, err
 			}
@@ -4451,7 +4453,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 			for index := range rows.Sessions {
 				fillSessionTreeScope(rows.Sessions[index].SessionTree, scope, rows.Sessions[index].Client, rows.Sessions[index].SessionID)
 			}
-			return newUsageSessionsReport(rows), rows.Partial, rows.Warnings, nil
+			return usageReportWithPriceCatalog{data: newUsageSessionsReport(rows), catalog: catalog}, rows.Partial, rows.Warnings, nil
 		})},
 		&cobra.Command{Use: "diagnose", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
 			data, err := s.Diagnose(ctx)
@@ -4931,16 +4933,34 @@ func usageScanIncomplete(command string, partial bool, warnings []string) bool {
 	return partial && (command == "usage.signals" || command == "usage.stats") && slices.Contains(warnings, usageWarningScanIncomplete)
 }
 
+const usageWarningPriceCatalogStale = "price_catalog_stale"
+
+type usageReportWithPriceCatalog struct {
+	data    any
+	catalog usage.UsagePriceCatalog
+}
+
 func writeUsageEnvelope(w io.Writer, format, command string, data any, partial bool, warnings []string, quiet bool, renderOptions usageTextRenderOptions) error {
+	var catalog *usage.UsagePriceCatalog
+	if report, ok := data.(usageReportWithPriceCatalog); ok {
+		data, catalog = report.data, &report.catalog
+	}
 	data, selection := unwrapSessionSelection(data)
 	data, resource := unwrapTextResource(data)
 	partial, warnings = selection.withCoverage(partial, warnings)
+	if catalog != nil && catalog.State == usage.FreshnessStale {
+		warnings = append(warnings, usageWarningPriceCatalogStale)
+		renderOptions.priceCatalogNotice = usagePriceCatalogNotice(*catalog)
+	}
 	if format == "json" {
 		if warnings == nil {
 			warnings = []string{}
 		}
-		envelope := output.New(command, data, time.Now())
+		envelope := output.New(command, data, commandNow())
 		envelope.Partial, envelope.Warnings = partial, warnings
+		if catalog != nil {
+			envelope.PriceCatalog = catalog
+		}
 		if selection != nil {
 			envelope.SessionSelection = selection
 		}

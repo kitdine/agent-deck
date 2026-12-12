@@ -8265,6 +8265,17 @@
         ],
         "generated_at": "string",
         "partial": "boolean",
+        "price_catalog": {
+          "age_days": "number",
+          "age_is_lower_bound": "boolean",
+          "basis": "string",
+          "basis_at": "string",
+          "confirmation_source": "string",
+          "confirmed_online_at": "string",
+          "stale_after_days": "number",
+          "stale_at": "string",
+          "state": "string"
+        },
         "schema_version": "number",
         "warnings": []
       },
@@ -8746,6 +8757,17 @@
         },
         "generated_at": "string",
         "partial": "boolean",
+        "price_catalog": {
+          "age_days": "number",
+          "age_is_lower_bound": "boolean",
+          "basis": "string",
+          "basis_at": "string",
+          "confirmation_source": "string",
+          "confirmed_online_at": "string",
+          "stale_after_days": "number",
+          "stale_at": "string",
+          "state": "string"
+        },
         "schema_version": "number",
         "session_selection": {
           "availability": "string",
@@ -8854,6 +8876,17 @@
         },
         "generated_at": "string",
         "partial": "boolean",
+        "price_catalog": {
+          "age_days": "number",
+          "age_is_lower_bound": "boolean",
+          "basis": "string",
+          "basis_at": "string",
+          "confirmation_source": "string",
+          "confirmed_online_at": "string",
+          "stale_after_days": "number",
+          "stale_at": "string",
+          "state": "string"
+        },
         "schema_version": "number",
         "warnings": []
       },
