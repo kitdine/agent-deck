@@ -434,3 +434,33 @@ Completion gate: VERIFIED
 送审 blob `2d398e5ea72bf0ae86432448c57411122feb8e09`，CEv1 文件状态 `175808c65cffaefb777a67ffa57ef372d9204b5b020df90b7abe6caee5b24996` 的三项准则通过。
 
 OpenCode（openai/gpt-6.2-sol，xhigh）独立静态复核。四个专题结构、34 条本地链接及锚点、四份任务文档差异空白检查通过。未操作真实 WidgetKit 或运行原生构建。
+
+## Round 20 — 2026-12-11
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+Claude Code Opus 5.5 high 冷评八单增量，基线 `b18824813a8649036e5c39c8b6f68c137fa5abae`，文档 blob `df2eaae6d39bf8bab0078b20f225565477518a6f`。已选 Claude 修复、Widget RC、Antigravity 六项与已交付的标本范围可追溯。结构检查通过，三处要求待补。
+
+- **V0100-CONTRACT-R20-F1 · P2 · open**。联合验收第 11 点需明确拒绝冲突绑定、迟到证据完整恢复以及无关追加的增量读量和归属预期。
+- **V0100-CONTRACT-R20-F2 · P3 · open**。引导句未覆盖新增的 Claude 和账本验收，也未区分 RC 升级实测。
+- **V0100-CONTRACT-R20-F3 · P3 · open**。补链接至 Antigravity CLI 标本修复记录的归档地址。
+
+独立核对归档修复记录 `f60e440e157d68e62db24b1412d3aba1bb8ef8aa` 通过。原 R1 内容原样保留，39 个标本、38 个 JSON、34 个文本区块的更正与产物清单一致。该记录本身的验收由独立的 fix 工作单承载。
+
+**R21 送审。** 文档 `ff77e264f3e974a9854108a341940665027476de` 已补齐逐场景结果和归档链接；对溢出重读保留探针预期与已发布准则的边界，针对生产可达性另立证据。
+
+## Round 21 — 2026-12-11
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+Claude Code Opus 5.5 high 独立冷复评，基线 `b18824813a8649036e5c39c8b6f68c137fa5abae`，送审稿 `ff77e264f3e974a9854108a341940665027476de`。无新增发现。
+
+- **V0100-CONTRACT-R20-F1 · closed**。第 11 点要求全读与续读都拒绝冲突绑定，完整恢复迟到的轮次归属，并明确无关追加的增量读取、计量及归属预期。溢出回退的既有规则与探针的期望分开核证。
+- **V0100-CONTRACT-R20-F2 · closed**。第 1 至 8 项保留，补入 Claude 新旧格式对照，单列 RC 升级实测及账本回归。
+- **V0100-CONTRACT-R20-F3 · closed**。归档链接可解析，修复记录与 PR #124 的合入和产物证据相符。
+
+仅勾选 Documents 表的 Review 后，文件为 `fd3840b3a8f78aa7ad64dcb4273bc3b04e84a518`。送审稿与勾选副本的文档结构、专题结构及差异空白检查均通过。最终文档状态 `914e6af056875ebf819f872645b5648bef7afc6951425ea1632c4ba2a6c5b529` 的 CEv1 三项准则均通过。本轮只核对版本契约，装配与 RC 实测仍待执行。
