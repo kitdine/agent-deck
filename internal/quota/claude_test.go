@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -69,6 +70,72 @@ func TestParseClaudeProseFullMapping(t *testing.T) {
 	if !week.ResetsAt.Equal(wantWeekReset) {
 		t.Fatalf("week.ResetsAt = %v, want %v", week.ResetsAt, wantWeekReset)
 	}
+}
+
+func TestClaudeUsageProgressSegments(t *testing.T) {
+	// Claude 2.1.340 shared lines with a synthetic reset for the legacy model line.
+	const session = "Current session: 32% used · 1h 3m of 5h · resets Dec 9 at 11:40am (America/Los_Angeles)\n"
+	const week = "Current week (all models): 44% used · day 4 of 7 · resets Dec 12 at 7pm (America/Los_Angeles)\n"
+	const model = "Current week (Fable): 29% used · resets Dec 12 at 7pm (America/Los_Angeles)\n"
+	observedAt := time.Date(2026, 12, 9, 16, 0, 0, 0, time.UTC)
+	oldSession := strings.Replace(session, "1h 3m of 5h · ", "", 1)
+	oldWeek := strings.Replace(week, "day 4 of 7 · ", "", 1)
+	want, err := parseClaudeUsage(oldSession+oldWeek+model, observedAt)
+	if err != nil || len(want.Windows) != 3 || want.Windows[2].WindowKey != "seven_day_model:fable" {
+		t.Fatalf("legacy windows = %+v, err = %v", want, err)
+	}
+	for name, input := range map[string]string{
+		"both":         session + week + model,
+		"session only": session + oldWeek + model,
+		"week only":    oldSession + week + model,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := parseClaudeUsage(input, observedAt)
+			if err != nil {
+				t.Fatalf("parseClaudeUsage: %v, detail = %v", err, errors.Unwrap(err))
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("progress changed windows: got %+v, want %+v", got, want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, input string
+		detail      FailureDetail
+	}{
+		{"missing week", session + model, DetailMissingLine},
+		{"missing session", week + model, DetailMissingLine},
+		{"bad percent", strings.Replace(session, "32%", "abc%", 1) + week, DetailShapeInvalid},
+		{"bad zone", session + strings.Replace(week, "America/Los_Angeles", "Nowhere/Fictional", 1), DetailTimezoneUnresolved},
+		{"unknown text", strings.Replace(session, "1h 3m of 5h", "other", 1) + week, DetailShapeInvalid},
+		{"wrong minutes", strings.Replace(session, "3m", "60m", 1) + week, DetailShapeInvalid},
+		{"hours beyond window", strings.Replace(session, "1h 3m", "6h 0m", 1) + week, DetailShapeInvalid},
+		{"minute past window", strings.Replace(session, "1h 3m", "5h 1m", 1) + week, DetailShapeInvalid},
+		{"minutes without hours", strings.Replace(session, "1h 3m", "45m", 1) + week, DetailShapeInvalid},
+		{"wrong duration", strings.Replace(session, "of 5h", "of 6h", 1) + week, DetailShapeInvalid},
+		{"wrong day", session + strings.Replace(week, "day 4", "day 8", 1), DetailShapeInvalid},
+		{"week on session", strings.Replace(session, "1h 3m of 5h", "day 4 of 7", 1) + week, DetailShapeInvalid},
+		{"session on week", session + strings.Replace(week, "day 4 of 7", "1h 3m of 5h", 1), DetailShapeInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseClaudeUsage(tc.input, observedAt)
+			var failure *ClaudeFailureError
+			var detail *ProseParseError
+			if len(got.Windows) != 0 || !errors.As(err, &failure) || failure.Kind != ClaudeFailureParse ||
+				!errors.As(err, &detail) || detail.Detail != tc.detail {
+				t.Fatalf("windows = %+v, err = %v, detail = %v, want no windows and %s", got.Windows, err, detail, tc.detail)
+			}
+		})
+	}
+
+	t.Run("unrecognized model progress", func(t *testing.T) {
+		got, err := parseClaudeUsage(oldSession+oldWeek+strings.Replace(model, "resets", "day 4 of 7 · resets", 1), observedAt)
+		if err != nil || !reflect.DeepEqual(got.Windows, want.Windows[:2]) ||
+			!reflect.DeepEqual(got.unparsedModelKeys, []string{"seven_day_model:fable"}) {
+			t.Fatalf("malformed model must remain reported without a value: %+v, %v", got, err)
+		}
+	})
 }
 
 const claudeSonnetWeekLine = "Current week (Sonnet): 99% used · resets Sep 18 at 6pm (UTC)\n"
