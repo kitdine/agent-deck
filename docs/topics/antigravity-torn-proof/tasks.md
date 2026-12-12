@@ -28,7 +28,7 @@ updated: 2026-12-12
 | 5. `prefix-validation` | [x] | [x] |
 | 6. `publication-coordination` | [x] | [x] |
 | 7. `usage-publication` | [ ] | [ ] |
-| 8. `session-publication` | [ ] | [ ] |
+| 8. `session-publication` | [x] | [x] |
 | 9. `scan-entrypoints` | [ ] | [ ] |
 | 10. `proof-acceptance` | [ ] | [ ] |
 | 11. `round-observation` | [x] | [x] |
