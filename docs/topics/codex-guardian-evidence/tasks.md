@@ -27,7 +27,7 @@ updated: 2026-12-12
 | 2. `source-proof` | [x] | [x] |
 | 3. `settlement` | [x] | [x] |
 | 4. `proof-plan` | [ ] | [ ] |
-| 5. `ledger-swap` | [ ] | [ ] |
+| 5. `ledger-swap` | [x] | [x] |
 | 6. `scan-round` | [ ] | [ ] |
 | 7. `read-view` | [x] | [x] |
 | 8. `report-snapshot` | [ ] | [ ] |
