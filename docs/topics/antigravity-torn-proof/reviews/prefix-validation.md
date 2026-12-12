@@ -71,3 +71,71 @@ Completion gate: VERIFIED
 ### 任务检查点
 
 三项证据通过。建议单独签名提交本项两个 ingest 文件、矩阵行与本记录，核对提交树后推送专题分支。
+
+## Round 3 — 2026-12-12
+
+### 📋 完成证据从读取到发布的有效期复核
+
+📊 综合评分 7/10
+
+✅ 复评未通过
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+### 🔴 必须修复
+
+**ATP-PV-R3-F1 · P2 · open**。架构 §3 要求发布前复核实际使用的完成证据。`internal/ingest/antigravity_generations.go` 在复制会话数据库及其侧文件前后核对观察，但 `antigravityCompletion.load` 未将成功快照的校验依据交给 `internal/ingest/antigravity.go` 的 `capture.Validate`。闭包只验证来源与实际补回日志。重试键不能证明快照持续有效。
+
+例如完整计数的步骤从该库补齐模型。私有快照读取后、事务提交前，同一步的模型发生变化，日志及摘要未变。此时调用方即使再次执行原闭包，仍可能提交过时的模型及证明。
+
+💡 在现有读取边界内保留本次实际使用的有界观察，供提交前复核。覆盖模型、计数及一致性判断，不能因补回日志校验成功而省略完成证据。变化走已有来源变化处理。自足来源不得新增数据库访问，保留原失败和重试语义。
+
+### 🟡 建议改进
+
+无。
+
+### 🟢 已核实的行为
+
+主备交接和前缀验证原结论仍适用。私有复制前后的稳定性校验已有实现，问题在快照读取完成后的时间窗口。
+
+### 📝 证据与边界
+
+基线 `82f0a3dd45d00bb9741ffe7281a80ac347f21e34`。独立 Codex 6.3 Astra xhigh 静态核对共享接口，主控核实并裁定。核对 `antigravity_generations.go:306–382,519–565,618–663`、`antigravity.go:882–940` 与会话候选树 `4888fa9e2adbc80c9a43267a3ebdb1736a642385` 的提交前回调。未动态复现该交错。基线提交的 CEv1 未覆盖本次发现，不撤销前轮对旧提交已验证部分的历史记录。
+
+### 后续安排
+
+修复：antigravity-torn-proof / prefix-validation / ATP-PV-R3-F1
+
+## Round 4 — 2026-12-12
+
+### 📋 完成证据快照与提交前复核
+
+📊 综合评分 10/10
+
+✅ 复评通过
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+### 🔴 必须修复
+
+无。**ATP-PV-R3-F1 · P2 · closed**。实际读取成功后保留主库、WAL、SHM 和 journal 的有界观察。`capture.Validate` 依次验证来源、实际补回日志和完成证据，任一已用观察变化时拒绝旧发布。未捕获逐步骤映射。
+
+### 🟡 建议改进
+
+第 7 项另有 **ATP-UP-DEV-F1 · P2 · tracked**，已交 `ad-antigravity-torn-proof-usage-publication` 修复。自足的用量日志不依赖外部完成证据。组合对照中采集层校验通过，但用量端无条件比较 `SessionCursorKey(".")`，仍因无关 WAL 追加回滚。该依赖位于第 7 项候选的 `internal/usage/antigravity.go`，须在第 7 项放行前消除。
+
+### 🟢 已核实的行为
+
+补模型、补计数、重复及副本一致性判断共享同一观察。缺库、超限及失败重试处理保留。补回校验成功后仍检查完成证据。未使用完成数据库的自足日志在采集层不受其变化影响。
+
+### 📝 证据与边界
+
+基线 `82f0a3dd45d00bb9741ffe7281a80ac347f21e34`，三文件候选树 `2af1c061d11e7d529356db7f8382059a9b48752c`，标准二进制差异 SHA-256 为 `6ec30cf9f39e8860a447eca8280ce3121c2127002f26ede1ad4e15ef4225ebef`。作者六个变化场景在修订前漏检，修订后通过。`scripts/run-go-test.sh ./internal/ingest -run '^TestAntigravity(ProofPrefix|Torn|PrimaryFallback|SummaryHandoff)'` 通过 15 个顶层用例，关联选择器通过 23 个顶层用例。定向 build、vet、格式及空白检查通过。
+
+独立 Codex 6.3 Astra max 冷复评。Go 1.27.4 离线私有组合树 `54bbde37979c12c95587c130449ed10283ec79c9` 的采集层与候选一致。`scripts/run-go-test.sh ./internal/usage ./internal/session -run '^TestR4(Usage|Session)GenerationsCommit$'` 执行两个顶层测试、三个场景，无跳过。实际事务暂存后追加合成 WAL，大小从 4152 变为 8272。用量补计数、会话补模型均返回 `ErrSourceChanged`，游标分别从 272、334 回到 168、183，保留旧数据、完整检查点与 P。重试读取 19 和 `gemini-gateway`。自足对照读到 12，消费端的独立问题见上。
+
+主控核对 CEv1 四项通过。保证止于最后一次有效观察。未运行全套或原生测试，未实测内存峰值，未对第 7、8 项进行整项放行。

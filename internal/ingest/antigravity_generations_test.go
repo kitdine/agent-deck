@@ -120,7 +120,7 @@ func TestAntigravityGenerationDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, status := antigravityGenerations(t.Context(), paths, root, id)
+	got, status, _ := antigravityGenerations(t.Context(), paths, root, id)
 	if len(got) != 2 || !got[2].disputed || got[3] != (antigravityGeneration{"claude-gateway", 11, 7, 3, false}) || status.retry() {
 		t.Fatalf("generations = %v retry=%t, want disputed step 2 and usable step 3", got, status.retry())
 	}
@@ -133,11 +133,16 @@ func TestAntigravityGenerationDatabase(t *testing.T) {
 			t.Fatalf("native sidecar %s appeared: %v", suffix, err)
 		}
 	}
-	for _, bad := range []string{"missing", "non-SQLite", "no-table", "wrong-column", "view", "virtual-column", "stored-generated-column"} {
+	for _, bad := range []string{"missing", "oversized", "non-SQLite", "no-table", "wrong-column", "view", "virtual-column", "stored-generated-column"} {
 		t.Run(bad, func(t *testing.T) {
 			dbPath := platform.AntigravityConversationDB(root, bad, "")
 			switch bad {
 			case "missing":
+			case "oversized":
+				generationWrite(t, dbPath, nil)
+				if err := os.Truncate(dbPath, antigravityConversationLimit+1); err != nil {
+					t.Fatal(err)
+				}
 			case "non-SQLite":
 				generationWrite(t, dbPath, []byte("not SQLite"))
 			default:
@@ -166,26 +171,34 @@ func TestAntigravityGenerationDatabase(t *testing.T) {
 					}
 				}
 			}
-			if got, status := antigravityGenerations(t.Context(), paths, root, bad); len(got) != 0 || status.retry() {
-				t.Fatalf("%s: got %v retry=%t, want a permanent miss", bad, got, status.retry())
+			got, status, validate := antigravityGenerations(t.Context(), paths, root, bad)
+			if len(got) != 0 || status.retry() || validate != nil || (status == antigravityGenerationMissing) != (bad == "missing") {
+				t.Fatalf("%s: got %v status=%d validator=%t, want a permanent miss", bad, got, status, validate != nil)
 			}
 		})
 	}
 }
 
-func TestAntigravityGenerationCommittedWAL(t *testing.T) {
-	paths, root, _ := generationPaths(t)
-	path := fixture.Conversation(t, root, "wal")
+func generationWALWriter(t *testing.T, path string) *sql.DB {
+	t.Helper()
 	writer, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer writer.Close()
+	t.Cleanup(func() { writer.Close() })
+	writer.SetMaxOpenConns(1)
 	for _, q := range []string{"PRAGMA journal_mode=WAL", "PRAGMA wal_autocheckpoint=0"} {
 		if _, err := writer.Exec(q); err != nil {
 			t.Fatal(err)
 		}
 	}
+	return writer
+}
+
+func TestAntigravityGenerationCommittedWAL(t *testing.T) {
+	paths, root, _ := generationPaths(t)
+	path := fixture.Conversation(t, root, "wal")
+	writer := generationWALWriter(t, path)
 	record := fixture.Generation(1, "gemini-gateway", 11, 7, 3)
 	if _, err := writer.Exec("INSERT INTO gen_metadata(data) VALUES (?)", record); err != nil {
 		t.Fatal(err)
@@ -198,7 +211,7 @@ func TestAntigravityGenerationCommittedWAL(t *testing.T) {
 		}
 		before[suffix] = data
 	}
-	got, status := antigravityGenerations(t.Context(), paths, root, "wal")
+	got, status, _ := antigravityGenerations(t.Context(), paths, root, "wal")
 	if len(got) != 1 || got[1] != (antigravityGeneration{"gemini-gateway", 11, 7, 3, false}) || status.retry() {
 		t.Fatalf("committed WAL generations = %v retry=%t", got, status.retry())
 	}
@@ -217,8 +230,9 @@ func TestAntigravityGenerationSnapshot(t *testing.T) {
 			path := fixture.Conversation(t, root, "snapshot", fixture.Generation(1, "gemini-gateway", 11, 7, 3))
 			if mode == "journal present" {
 				generationWrite(t, path+"-journal", nil)
-				if got, status := antigravityGenerations(t.Context(), paths, root, "snapshot"); len(got) != 0 || !status.retry() {
-					t.Fatalf("with rollback journal: %v retry=%t, want transient miss", got, status.retry())
+				got, status, validate := antigravityGenerations(t.Context(), paths, root, "snapshot")
+				if len(got) != 0 || !status.retry() || validate != nil {
+					t.Fatalf("with rollback journal: %v retry=%t validator=%t, want transient miss", got, status.retry(), validate != nil)
 				}
 				return
 			}
@@ -256,7 +270,7 @@ func TestAntigravityGenerationSnapshot(t *testing.T) {
 				}
 			case "cancelled":
 				cancel()
-				if got, status := antigravityGenerations(ctx, paths, root, "snapshot"); len(got) != 0 || !status.retry() {
+				if got, status, _ := antigravityGenerations(ctx, paths, root, "snapshot"); len(got) != 0 || !status.retry() {
 					t.Fatalf("cancelled snapshot: %v retry=%t", got, status.retry())
 				}
 			case "copy error":
@@ -330,6 +344,121 @@ func requireGenerationRecord(t *testing.T, r AntigravityRecord, model string, co
 
 const generationCounted = `,"input_tokens":11,"cache_read_tokens":7,"output_tokens":3`
 const generationName = "claude-gateway"
+
+func TestAntigravityGenerationPublication(t *testing.T) {
+	const named = `,"model":"claude-gateway"`
+	const other = "gemini-gateway"
+	counts := []int64{11, 7, 3, 18}
+	for _, tt := range []struct {
+		name, fields, replica     string
+		recover, conflict, unused bool
+		model                     string
+		counts                    []int64
+	}{
+		{name: "model", fields: generationCounted, model: generationName, counts: counts},
+		{name: "counts", fields: named, model: generationName, counts: counts},
+		{name: "recovered", recover: true, model: generationName, counts: counts},
+		{name: "disagreement", fields: `,"model":"gemini-gateway"`, model: other},
+		{name: "replica conflict", replica: `,"model":"gemini-gateway"` + generationCounted, conflict: true},
+		{name: "self sufficient", fields: named + generationCounted, unused: true, model: generationName, counts: counts},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			paths, root, home := generationPaths(t)
+			line := generationPlanner(1, tt.fields)
+			index := 0
+			if tt.recover {
+				fixture.Log(t, root, generationLogID, platform.AntigravityFullLog, line)
+				line = generationPlanner(0, named+generationCounted) + "torn}\n" + generationPlanner(2, named+generationCounted)
+				index = 1
+			}
+			generationLog(t, root, line)
+			if tt.replica != "" {
+				generationLog(t, paths.Roots()[1], generationPlanner(1, tt.replica))
+			}
+			path := fixture.Conversation(t, root, generationLogID, fixture.Generation(1, generationName, 11, 7, 3))
+			records, capture := generationRead(t, generationSource(t, home), AntigravityCheckpoint{})
+			if len(records) <= index || *records[index].Step != 1 || (capture.Recovered == 1) != tt.recover ||
+				capture.Conflict != tt.conflict || capture.RetryGenerations || capture.MissingGenerations {
+				t.Fatalf("unexpected capture: %+v, records: %+v", capture, records)
+			}
+			requireGenerationRecord(t, records[index], tt.model, tt.counts...)
+			// A different conversation in this root cannot invalidate the capture.
+			fixture.Conversation(t, root, "other", fixture.Generation(1, other, 11, 7, 3))
+			if err := capture.Validate(); err != nil {
+				t.Fatalf("unrelated write: %v", err)
+			}
+			writer, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer writer.Close()
+			if _, err := writer.Exec("UPDATE gen_metadata SET data = ?", fixture.Generation(1, other, 11, 7, 3)); err != nil {
+				t.Fatal(err)
+			}
+			err = capture.Validate()
+			if tt.unused {
+				if err != nil {
+					t.Fatalf("unused database affected a self-sufficient log: %v", err)
+				}
+			} else if !errors.Is(err, ErrSourceChanged) {
+				t.Fatalf("changed generation before publication: got %v, want ErrSourceChanged", err)
+			}
+		})
+	}
+}
+
+func TestAntigravityGenerationPublicationDuringDelivery(t *testing.T) {
+	_, root, home := generationPaths(t)
+	generationLog(t, root, generationPlanner(1, generationCounted))
+	path := fixture.Conversation(t, root, generationLogID, fixture.Generation(1, generationName, 11, 7, 3))
+	writer, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	// The observation must come from the copy, before the consumer runs.
+	delivered := false
+	_, err = ReadAntigravity(t.Context(), generationSource(t, home), AntigravityCheckpoint{}, func(r AntigravityRecord) {
+		requireGenerationRecord(t, r, generationName, 11, 7, 3, 18)
+		if _, err := writer.Exec("UPDATE gen_metadata SET data = ?", fixture.Generation(1, "gemini-gateway", 11, 7, 3)); err != nil {
+			t.Fatal(err)
+		}
+		delivered = true
+	})
+	if !delivered || !errors.Is(err, ErrSourceChanged) {
+		t.Fatalf("delivered=%t, read error=%v, want source change after delivery", delivered, err)
+	}
+}
+
+func TestAntigravityGenerationPublicationWAL(t *testing.T) {
+	_, root, home := generationPaths(t)
+	generationLog(t, root, generationPlanner(1, `,"model":"claude-gateway"`))
+	path := fixture.Conversation(t, root, generationLogID)
+	writer := generationWALWriter(t, path)
+	if _, err := writer.Exec("INSERT INTO gen_metadata(data) VALUES (?)", fixture.Generation(1, generationName, 11, 7, 3)); err != nil {
+		t.Fatal(err)
+	}
+	stat := func(suffix string) os.FileInfo {
+		t.Helper()
+		info, err := os.Stat(path + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+	records, capture := generationRead(t, generationSource(t, home), AntigravityCheckpoint{})
+	requireGenerationRecord(t, records[0], generationName, 11, 7, 3, 18)
+	main, wal := stat(""), stat("-wal")
+	if _, err := writer.Exec("UPDATE gen_metadata SET data = ?", fixture.Generation(1, generationName, 19, 7, 3)); err != nil {
+		t.Fatal(err)
+	}
+	if !sameAntigravityConversationFile(main, stat("")) || stat("-wal").Size() <= wal.Size() {
+		t.Fatal("expected a committed WAL append without a main database change")
+	}
+	if err := capture.Validate(); !errors.Is(err, ErrSourceChanged) {
+		t.Fatalf("changed WAL before publication: got %v, want ErrSourceChanged", err)
+	}
+}
 
 func TestAntigravityGenerationCompletion(t *testing.T) {
 	for _, tt := range []struct {
@@ -743,7 +872,7 @@ func TestAntigravityRound10SQLiteMetadataCannotBeShadowed(t *testing.T) {
 			if _, err := db.Exec("INSERT INTO "+tc.destination+" VALUES (?)", fixture.Generation(1, generationName, 11, 7, 3)); err != nil {
 				t.Fatal(err)
 			}
-			got, status := antigravityGenerations(t.Context(), paths, root, id)
+			got, status, _ := antigravityGenerations(t.Context(), paths, root, id)
 			if len(got) != tc.want || status.retry() {
 				t.Fatalf("got %v retry=%t, want %d generations", got, status.retry(), tc.want)
 			}

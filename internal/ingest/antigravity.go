@@ -894,18 +894,26 @@ func (c *Coordinator) ResumeAntigravity(ctx context.Context, src Source, checkpo
 		return AntigravityCapture{}, err
 	}
 	var recoveryKey string
-	if recovery := completion.recovery; recovery != nil && (recovery.used || capture.Append && priorRecoveryKey != "") {
+	recovery := completion.recovery
+	if recovery != nil && (recovery.used || capture.Append && priorRecoveryKey != "") {
 		recoveryKey = recovery.key()
 		if capture.Append && priorRecoveryKey != "" && recoveryKey != priorRecoveryKey {
 			return AntigravityCapture{}, ErrSourceChanged
 		}
 	}
+	// Keep the file observations without retaining the per-step evidence maps.
+	validateGenerations := completion.validateGenerations
 	capture.Validate = func() error {
 		if err := a.validate(); err != nil {
 			return err
 		}
 		if recoveryKey != "" {
-			return completion.recovery.validate()
+			if err := recovery.validate(); err != nil {
+				return err
+			}
+		}
+		if validateGenerations != nil {
+			return validateGenerations()
 		}
 		return nil
 	}
