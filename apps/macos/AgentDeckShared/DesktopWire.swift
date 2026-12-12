@@ -1806,7 +1806,7 @@ public struct DesktopSourceCoverageV2: Codable, Equatable, Sendable {
 }
 
 public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
-	public static let maximumSupportedCoreSchema = 40
+	public static let maximumSupportedCoreSchema = 41
 
 	// Schema 32 adds derived caches; 33 adds telemetry observations; 34 adds
 	// session-origin storage; 35 adds a source thread identity column and
@@ -1817,6 +1817,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 	// Schema 38 adds local quota samples and can retain a schema-37 publication.
 	// Schema 39 adds local quota attribution and scheduling and can retain schemas 37 and 38.
 	// Schema 40 adds a client scope and needs a same-version publication of both domains.
+	// Schema 41 only adds checkpoint proof, absent from the projection.
 	// Keep these exceptions aligned with Go.
 	public static func compatibleCoreSchema(stored: Int, current: Int) -> Bool {
 		guard stored > 0, current <= maximumSupportedCoreSchema else { return false }
@@ -1827,6 +1828,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 			|| ((31...35).contains(stored) && current == 36)
 			|| (stored == 37 && current == 38)
 			|| ((37...38).contains(stored) && current == 39)
+			|| (stored == 40 && current == 41)
 	}
 	public let stateIdentity: String
 	public let coreEpoch: Int64
@@ -1892,7 +1894,7 @@ public struct DesktopServingSnapshotV2: Codable, Equatable, Sendable {
 			(1...DesktopServingGenerationV2.maximumSupportedCoreSchema).contains(generation.coreSchema), generation.sessionSchema == 1,
 			generation.usageRevision >= 0, generation.sessionRevision >= 0,
 			!header.activeGeneration.isEmpty, header.pricingRevision >= 0, ["current", "stale"].contains(header.freshness),
-			header.generatedAt == payload.data.generatedAt,
+			header.generatedAt == payload.generatedAt, header.generatedAt == payload.data.generatedAt,
 			isRFC3339Timestamp(header.generatedAt), isRFC3339Timestamp(header.windowStart), isRFC3339Timestamp(header.windowEnd)
 		else { throw DesktopWireError.invalidEnvelope }
 		guard let start = DesktopTimestamp.date(from: header.windowStart), let end = DesktopTimestamp.date(from: header.windowEnd),

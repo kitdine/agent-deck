@@ -9,12 +9,13 @@ import (
 )
 
 func TestServingCoreSchemaCompatibility(t *testing.T) {
-	for current := 30; current <= 41; current++ {
-		for stored := 30; stored <= 41; stored++ {
-			want := (stored == current && current <= 40) ||
-				(current >= 32 && current <= store.QuotaIdentitySchemaVersion && stored >= 31 && stored < current) ||
+	for current := 0; current <= 42; current++ {
+		for stored := 0; stored <= 42; stored++ {
+			want := (stored == current && current > 0 && current <= 41) ||
+				(current >= 32 && current <= 36 && stored >= 31 && stored < current) ||
 				(stored == 37 && current == 38) ||
-				((stored == 37 || stored == 38) && current == 39)
+				((stored == 37 || stored == 38) && current == 39) ||
+				(stored == 40 && current == 41)
 			if got := compatibleServingCoreSchema(stored, current); got != want {
 				t.Errorf("stored %d, current %d: compatible=%v, want %v", stored, current, got, want)
 			}
@@ -87,8 +88,7 @@ func TestServingClaudeLocalQuotaSchemaRetainsCompatiblePredecessors(t *testing.T
 }
 
 func TestServingAntigravitySchemaRequiresSameVersionPublication(t *testing.T) {
-	s, core, _ := newServingFixture(t)
-	seedServingUsage(t, s, core)
+	s, core, _ := servingSchema40Fixture(t)
 	ctx := context.Background()
 	request := Request{WireVersion: 1, RecentLimit: DefaultRecentLimit}
 	full, err := s.PublishServingSnapshot(ctx, request, false)
@@ -101,7 +101,7 @@ func TestServingAntigravitySchemaRequiresSameVersionPublication(t *testing.T) {
 		!read.Payload.Data.Usage.Available || !read.Payload.Data.Sessions.Available {
 		t.Fatalf("schema 40 publication did not serve both domains: %+v, %v", read.Header, err)
 	}
-	for _, schema := range []int{41, 37, 38, 39} {
+	for _, schema := range []int{42, 41, 37, 38, 39} {
 		full.Header.Generation.CoreSchema = schema
 		data, err := encodeServingSnapshot(full)
 		if err != nil {
@@ -118,10 +118,13 @@ func TestServingAntigravitySchemaRequiresSameVersionPublication(t *testing.T) {
 	if err != nil || bootstrap.Header.Generation.CoreSchema != 40 || bootstrap.Header.PublicationID == full.Header.PublicationID {
 		t.Fatalf("bootstrap kept the schema 39 publication: %+v, %v", bootstrap.Header, err)
 	}
-	if _, err := core.DB.ExecContext(ctx, `UPDATE schema_metadata SET version=41`); err != nil {
+	if _, err := core.DB.ExecContext(ctx, `UPDATE schema_metadata SET version=42`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, store.ErrSchemaAhead) {
 		t.Fatalf("live schema ahead: %v", err)
+	}
+	if _, err := s.ReadOrBootstrapServingSnapshot(ctx, request); !errors.Is(err, store.ErrSchemaAhead) {
+		t.Fatalf("bootstrap masked schema ahead: %v", err)
 	}
 }

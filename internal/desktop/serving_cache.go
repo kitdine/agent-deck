@@ -307,11 +307,28 @@ func (s Service) prepareServingSnapshot(ctx context.Context, request Request, to
 		return ServingSnapshot{}, err
 	}
 	if persist {
-		if todayOnly {
-			// Do not replace the last full, identity-valid publication with a
-			// narrower bootstrap while it remains readable. Empty/no-cache
-			// startups still persist each first usable partial publication.
-			if previous, err := s.ReadServingSnapshot(ctx); err == nil && previous.Header.SessionPrepared {
+		if !prepared.Header.SessionPrepared {
+			// A full build can also be narrow when the session query fails.
+			// Report that partial result, but keep a valid 40 until a full 41
+			// can replace it. Today's bootstrap retains any valid full view.
+			previous, state, readErr := s.readServingSnapshot(ctx, &after)
+			if err := ctx.Err(); err != nil {
+				return ServingSnapshot{}, err
+			}
+			if errors.Is(readErr, store.ErrSchemaAhead) {
+				return ServingSnapshot{}, readErr
+			}
+			switch state {
+			case servingMissing, servingRejected:
+				// No valid publication to protect.
+			case servingVerified:
+				upgrade := after.CoreSchema == store.AntigravityProofSchemaVersion &&
+					previous.Header.Generation.CoreSchema == store.AntigravitySchemaVersion
+				if previous.Header.SessionPrepared && (todayOnly || upgrade) {
+					return prepared, nil
+				}
+			default:
+				// An inconclusive read grants neither reuse nor replacement.
 				return prepared, nil
 			}
 		}
@@ -353,81 +370,117 @@ func encodeServingDocument(body []byte) ([]byte, error) {
 	return json.Marshal(servingDocument{CompiledPricing: compiledPricing, FormatVersion: servingFormatVersion, ContentVersion: servingContentVersion, Body: body, Checksum: hex.EncodeToString(sum[:])})
 }
 
+func validServingFile(stat unix.Stat_t) bool {
+	return stat.Mode&unix.S_IFMT == unix.S_IFREG && stat.Mode&07777 == 0600 &&
+		stat.Uid == uint32(os.Getuid()) && stat.Size <= servingMaxBytes
+}
+
 func (s Service) ReadServingSnapshot(ctx context.Context) (ServingSnapshot, error) {
+	snapshot, _, err := s.readServingSnapshot(ctx, nil)
+	return snapshot, err
+}
+
+// Public errors can describe several stages of a read. Only the failing
+// operation can say whether a partial publication may replace the file.
+type servingReadState uint8
+
+const (
+	servingUnconfirmed servingReadState = iota
+	servingMissing
+	servingRejected
+	servingVerified
+)
+
+func (s Service) readServingSnapshot(ctx context.Context, expected *store.ServingGeneration) (ServingSnapshot, servingReadState, error) {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, servingUnconfirmed, err
 	}
 	s.StateRoot = root
 	reader, err := store.OpenServingGenerationReader(ctx, s.StateRoot)
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, servingUnconfirmed, err
 	}
 	defer reader.Close()
 	identity, err := reader.Read()
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, servingUnconfirmed, err
+	}
+	if expected != nil && identity != *expected {
+		return ServingSnapshot{}, servingUnconfirmed, ErrServingChanged
 	}
 	directory, err := openServingDirectory(s.StateRoot)
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, servingUnconfirmed, err
 	}
 	defer unix.Close(directory)
 	fd, err := unix.Openat(directory, servingFilename, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return ServingSnapshot{}, err
+		switch err {
+		case unix.ENOENT:
+			return ServingSnapshot{}, servingMissing, err
+		case unix.ELOOP: // O_NOFOLLOW rejected a symlink at the cache name.
+			return ServingSnapshot{}, servingRejected, err
+		}
+		return ServingSnapshot{}, servingUnconfirmed, err
 	}
 	file := os.NewFile(uintptr(fd), servingFilename)
 	defer file.Close()
 	var stat unix.Stat_t
-	if err = unix.Fstat(fd, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&07777 != 0600 || stat.Uid != uint32(os.Getuid()) || stat.Size > servingMaxBytes {
-		return ServingSnapshot{}, ErrServingInvalid
+	if err = unix.Fstat(fd, &stat); err != nil {
+		return ServingSnapshot{}, servingUnconfirmed, ErrServingInvalid
+	}
+	if !validServingFile(stat) {
+		return ServingSnapshot{}, servingRejected, ErrServingInvalid
 	}
 	contents, err := io.ReadAll(io.LimitReader(file, servingMaxBytes+1))
-	if err != nil || len(contents) > servingMaxBytes {
-		return ServingSnapshot{}, ErrServingInvalid
+	if err != nil || int64(len(contents)) != stat.Size {
+		return ServingSnapshot{}, servingUnconfirmed, ErrServingInvalid
 	}
 	var document servingDocument
 	if err = json.Unmarshal(contents, &document); err != nil || document.FormatVersion != servingFormatVersion || document.ContentVersion != servingContentVersion {
-		return ServingSnapshot{}, ErrServingInvalid
+		return ServingSnapshot{}, servingRejected, ErrServingInvalid
 	}
 	compiledPricing, err := usage.CompiledPricingVersion()
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, servingUnconfirmed, err
 	}
 	if document.CompiledPricing != compiledPricing {
-		return ServingSnapshot{}, ErrServingInvalid
+		return ServingSnapshot{}, servingRejected, ErrServingInvalid
 	}
 	sum := sha256.Sum256(document.Body)
 	if document.Checksum != hex.EncodeToString(sum[:]) {
-		return ServingSnapshot{}, ErrServingInvalid
+		return ServingSnapshot{}, servingRejected, ErrServingInvalid
 	}
 	var snapshot ServingSnapshot
 	if err = json.Unmarshal(document.Body, &snapshot); err != nil {
-		return ServingSnapshot{}, ErrServingInvalid
+		return ServingSnapshot{}, servingRejected, ErrServingInvalid
 	}
 	header := snapshot.Header
 	old := header.Generation
 	if header.FormatVersion != servingFormatVersion || header.WireVersion != ServingWireVersion || header.ProjectionVersion != servingProjectionVersion || header.PublicationID == "" ||
 		old.StateIdentity != identity.StateIdentity || old.CoreEpoch != identity.CoreEpoch || old.SessionEpoch != identity.SessionEpoch || !compatibleServingCoreSchema(old.CoreSchema, identity.CoreSchema) || old.SessionSchema != identity.SessionSchema ||
 		snapshot.Payload.SchemaVersion != 1 || snapshot.Payload.Command != "desktop.snapshot" || snapshot.Payload.Data.WireVersion != WireVersion || snapshot.Payload.Data.GeneratedAt != header.GeneratedAt {
-		return ServingSnapshot{}, ErrServingInvalid
+		return ServingSnapshot{}, servingRejected, ErrServingInvalid
 	}
 	now := s.now()
 	start, end := localDay(now, s.location())
 	if header.Timezone != s.location().String() || header.WindowStart != start.UTC().Format(time.RFC3339Nano) || header.WindowEnd != end.UTC().Format(time.RFC3339Nano) {
-		return ServingSnapshot{}, ErrServingInvalid
+		return ServingSnapshot{}, servingRejected, ErrServingInvalid
 	}
 	generatedAt, err := time.Parse(time.RFC3339Nano, header.GeneratedAt)
 	if err != nil || generatedAt.Before(start) || !generatedAt.Before(end) || snapshot.Payload.GeneratedAt != header.GeneratedAt || (header.Freshness != "current" && header.Freshness != "stale") {
-		return ServingSnapshot{}, ErrServingInvalid
+		return ServingSnapshot{}, servingRejected, ErrServingInvalid
 	}
 	final, err := reader.Read()
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, servingUnconfirmed, err
 	}
 	if final.StateIdentity != identity.StateIdentity || final.CoreEpoch != identity.CoreEpoch || final.SessionEpoch != identity.SessionEpoch || final.CoreSchema != identity.CoreSchema || final.SessionSchema != identity.SessionSchema {
-		return ServingSnapshot{}, ErrServingInvalid
+		return ServingSnapshot{}, servingUnconfirmed, ErrServingInvalid
+	}
+	if expected != nil && final != *expected {
+		return ServingSnapshot{}, servingUnconfirmed, ErrServingChanged
 	}
 	if old.UsageRevision != final.UsageRevision || old.SessionRevision != final.SessionRevision || old.CoreSchema != final.CoreSchema {
 		snapshot.Header.Freshness = "stale"
@@ -446,7 +499,7 @@ func (s Service) ReadServingSnapshot(ctx context.Context) (ServingSnapshot, erro
 	}
 	// Revision differences retain readable, honestly dated data. Native consumers
 	// use the committed generation and coverage rather than treating it as fresh.
-	return snapshot, nil
+	return snapshot, servingVerified, nil
 }
 
 func openServingDirectory(root string) (int, error) {

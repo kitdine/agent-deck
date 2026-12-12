@@ -15,6 +15,7 @@ import "github.com/kitdine/agent-deck/internal/store"
 // local quota attribution and scheduling fields; schemas 37 and 38 can still
 // be retained with live subscription reprojection. Migration 40 adds a
 // client scope, so it requires a same-version publication of both domains.
+// Migration 41 only adds checkpoint proof, absent from the projection.
 func compatibleServingCoreSchema(stored, current int) bool {
 	if stored <= 0 || current > store.CurrentSchemaVersion {
 		return false
@@ -37,6 +38,8 @@ func compatibleServingCoreSchema(stored, current int) bool {
 		return stored == store.PricingFactsSchemaVersion
 	case store.ClaudeLocalQuotaSchemaVersion:
 		return stored == store.PricingFactsSchemaVersion || stored == store.QuotaSessionSamplesSchemaVersion
+	case store.AntigravityProofSchemaVersion:
+		return stored == store.AntigravitySchemaVersion
 	}
 	return false
 }

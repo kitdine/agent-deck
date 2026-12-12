@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-11
-updated: 2026-12-11
+updated: 2026-12-12
 ---
 
 # Antigravity 残片证明与本轮扫描提示
@@ -23,7 +23,7 @@ updated: 2026-12-11
 | --- | --- | --- |
 | 1. `proof-record` | [x] | [x] |
 | 2. `schema-41` | [x] | [x] |
-| 3. `serving-compatibility` | [ ] | [ ] |
+| 3. `serving-compatibility` | [x] | [x] |
 | 4. `portable-proof-removal` | [x] | [x] |
 | 5. `prefix-validation` | [x] | [x] |
 | 6. `publication-coordination` | [ ] | [ ] |

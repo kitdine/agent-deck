@@ -2802,12 +2802,19 @@ public final class DesktopRefreshCoordinator {
 			activeRestore = Task { [weak self] in
 				guard let self else { return }
 				if let prepared = try? await bootstrap.readServingSnapshot(), !Task.isCancelled {
-					let current = self.servingHeader
-					let prefersFullRestore = prepared.header.sessionPrepared && current?.sessionPrepared == false
-						&& current?.generation.stateIdentity == prepared.header.generation.stateIdentity
-						&& current?.generation.coreEpoch == prepared.header.generation.coreEpoch
-						&& current?.generation.sessionEpoch == prepared.header.generation.sessionEpoch
-					if self.latestSnapshot == nil || prefersFullRestore { self.installServingPublication(prepared) }
+					if self.latestSnapshot != nil {
+						// After the startup fallback a partial publication can already
+						// be visible. A late restore must never roll its schema back.
+						let restored = prepared.header.generation
+						guard let current = self.servingHeader, !current.sessionPrepared, prepared.header.sessionPrepared,
+							current.generation.stateIdentity == restored.stateIdentity,
+							current.generation.coreEpoch == restored.coreEpoch,
+							current.generation.sessionEpoch == restored.sessionEpoch,
+							current.generation.sessionSchema == restored.sessionSchema,
+							DesktopServingGenerationV2.compatibleCoreSchema(stored: current.generation.coreSchema, current: restored.coreSchema)
+						else { return }
+					}
+					self.installServingPublication(prepared)
 				}
 			}
 		}
@@ -2933,9 +2940,13 @@ public final class DesktopRefreshCoordinator {
 		let installed = installSubscription(prepared.payload.data.subscription, into: prepared.payload)
 		let subscriptionChanged = latestSnapshot?.data.subscription != installed.data.subscription
 		update(\.latestSnapshot, installed)
-		if case .running = fullAttempt {
+		switch fullAttempt {
+		case .running:
 			update(\.state, .refreshing(previous: installed))
-		} else {
+		case let .failed(_, issue, _):
+			// A late restore supplies display data, not a successful refresh.
+			update(\.state, .degraded(previous: installed, issue: issue))
+		case .idle, .succeeded:
 			update(\.state, .ready(installed))
 		}
 		let publishFull: Bool
@@ -3176,12 +3187,14 @@ public final class DesktopRefreshCoordinator {
 				guard currentGeneration == generation, !Task.isCancelled else { quotaTask.cancel(); return }
 				guard let prepared else { throw HelperExecutionError.malformedOutput }
 				installServingPublication(prepared)
-					if let envelope = latestSnapshot {
-						await publishSuccess(envelope, generation: currentGeneration)
-					} else {
-						update(\.scanProgress, nil)
-						publishFailure(.unavailable, generation: currentGeneration)
-					}
+				// A narrower result may leave a compatible older full snapshot
+				// visible. It cannot stand in for a new-schema terminal result.
+				if let envelope = latestSnapshot, servingHeader?.generation.coreSchema == prepared.header.generation.coreSchema {
+					await publishSuccess(envelope, generation: currentGeneration)
+				} else {
+					update(\.scanProgress, nil)
+					publishFailure(.unavailable, generation: currentGeneration)
+				}
 			} catch {
 				if !Task.isCancelled, !(error is CancellationError), (error as? HelperExecutionError) != .cancelled {
 					publishFailure(.helper((error as? HelperExecutionError) ?? .malformedOutput), generation: currentGeneration)
