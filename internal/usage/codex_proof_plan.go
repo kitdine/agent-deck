@@ -3,6 +3,7 @@ package usage
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -66,6 +67,9 @@ type codexPlanSource struct {
 	native     *codexEvidenceMember
 	targets    map[int64]codexProofTarget
 	current    bool
+	// Only the serial writer updates the accepted capture. A supplement
+	// works on a copy until its own transaction commits.
+	ranges []ingest.RangeProof
 	// A conversion can expose old endpoints while validating the prefix.
 	// The captured members do not make this source current.
 	converting bool
@@ -660,9 +664,10 @@ func (p *codexProofPlan) prepareSupplement(ctx context.Context, s *Service, src 
 	}
 	item := &preparedSource{entry: entry, checkpoint: c, found: true, cursor: c.cursor, anchorHash: c.hash,
 		state: state, thread: c.thread, priorStarted: c.started, r: newSourceStats(), proof: proof,
-		supplement: &codexProofSupplement{targets: src.targets, limit: p.limit, priorGeneration: prior.Generation}}
+		capturedRanges: slices.Clone(src.ranges),
+		supplement:     &codexProofSupplement{targets: src.targets, limit: p.limit, priorGeneration: prior.Generation}}
 	item.validateCaptured = func() error {
-		return ingest.SourceFailure(entry.source(), ingest.Validate(entry.source()))
+		return ingest.SourceFailure(entry.source(), s.validateGuardianCapture(ctx, entry, c, &item.capturedRanges))
 	}
 	if err := item.validate(); err != nil {
 		return nil, err
@@ -708,6 +713,9 @@ func (p *codexProofPlan) prepareSupplement(ctx context.Context, s *Service, src 
 				return nil, changed()
 			}
 			item.readBytes = full.readBytes
+			// Replay recovered request boundaries from the entire bounded
+			// capture. Keep that proof through the writer and final settlement.
+			item.capturedRanges = append(item.capturedRanges, full.capturedRanges...)
 			replayed = full.proof
 		}
 		// Unrelated tails have not been upgraded in the ledger. Preserve
@@ -887,13 +895,36 @@ func (item *preparedSource) readProofLines(ctx context.Context, s *Service, offs
 		return err
 	}
 	defer f.Close()
+	generation := src
 	if handle, ok := f.(interface{ Stat() (os.FileInfo, error) }); ok {
 		info, err := handle.Stat()
 		if err != nil {
 			return err
 		}
 		if !ingest.SameGeneration(src, info) {
-			return ingest.ErrSourceChanged
+			if !guardianGrowth(src, info) {
+				return ingest.ErrSourceChanged
+			}
+			generation = ingest.ObserveSource(src.Client, src.Path, 0, info)
+		}
+	}
+	// A metadata-only receipt may still be at its original generation.
+	// Keep its cursor anchor even when the selected lines are far earlier.
+	if len(item.capturedRanges) == 0 {
+		anchor, err := guardianAnchor(item.entry, cp)
+		if err != nil {
+			return err
+		}
+		item.capturedRanges = append(item.capturedRanges, anchor)
+	}
+	// Bind each contiguous run, including its leading delimiter, to the
+	// bytes actually parsed. Growth after this read must prove them again.
+	digest := sha256.New()
+	var span ingest.RangeProof
+	flush := func() {
+		if span.End > span.Start {
+			copy(span.Digest[:], digest.Sum(nil))
+			item.capturedRanges = append(item.capturedRanges, span)
 		}
 	}
 	// Position is the next unread byte. The previous complete line
@@ -909,6 +940,9 @@ func (item *preparedSource) readProofLines(ctx context.Context, s *Service, offs
 		}
 		if off != position {
 			start := max(int64(0), off-1)
+			flush()
+			span = ingest.RangeProof{Generation: generation, Start: start}
+			digest.Reset()
 			if position < 0 || start-position >= int64(reader.Buffered()) {
 				item.readBytes += int64(reader.Buffered())
 				reader.Reset(io.NewSectionReader(f, start, cp.cursor-start))
@@ -924,6 +958,7 @@ func (item *preparedSource) readProofLines(ctx context.Context, s *Service, offs
 				if err != nil || b != '\n' {
 					return ingest.ErrSourceChanged
 				}
+				digest.Write([]byte{b})
 				item.readBytes++
 			}
 		}
@@ -946,6 +981,8 @@ func (item *preparedSource) readProofLines(ctx context.Context, s *Service, offs
 			}
 		}
 		position = off + int64(len(line))
+		digest.Write(line)
+		span.End = position
 		var v map[string]any
 		if json.Unmarshal(line, &v) != nil {
 			return ingest.ErrSourceChanged
@@ -954,6 +991,7 @@ func (item *preparedSource) readProofLines(ctx context.Context, s *Service, offs
 			return err
 		}
 	}
+	flush()
 	item.readBytes += int64(reader.Buffered())
 	return nil
 }

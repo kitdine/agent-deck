@@ -28,7 +28,7 @@ updated: 2026-12-12
 | 3. `settlement` | [x] | [x] |
 | 4. `proof-plan` | [x] | [x] |
 | 5. `ledger-swap` | [x] | [x] |
-| 6. `scan-round` | [ ] | [ ] |
+| 6. `scan-round` | [x] | [x] |
 | 7. `read-view` | [x] | [x] |
 | 8. `report-snapshot` | [ ] | [ ] |
 | 9. `cache-guard` | [ ] | [ ] |

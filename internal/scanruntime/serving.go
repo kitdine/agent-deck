@@ -217,6 +217,18 @@ func (r *round) failSession(err error, duration int64) {
 // The caller owns the scan lock and both stores, and has sealed the accepted
 // inventory.
 func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, started time.Time, sources []ingest.Source, core, sessions *store.Store, cleanup *nativeCleanup) {
+	r.executeServingInventory(ctx, stateRoot, started, sources, core, sessions, cleanup, nil)
+}
+
+// An observation is allocated by the outer owner, never by individual
+// batch services. Production entry points keep the original writer until
+// the read and write adapters are switched together.
+type usageObservation func(*usage.Service, context.Context, usage.Inventory) (*usage.GuardianRound, error)
+
+func (r *round) executeServingInventory(ctx context.Context, stateRoot string, started time.Time, sources []ingest.Source, core, sessions *store.Store, cleanup *nativeCleanup, begin usageObservation) {
+	if begin != nil && sources == nil {
+		sources = []ingest.Source{}
+	}
 	fail := func(err error) {
 		r.recordFailure("usage,session", err)
 		r.setUsage(failedUsage(err, time.Since(started).Milliseconds()))
@@ -294,7 +306,17 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		return
 	}
 	changes := map[string]int{"files": len(sources)}
-	if len(batches) == 0 {
+	var observation *usage.GuardianRound
+	if begin != nil {
+		service.CoverageInventoryID = r.inventoryID
+		observation, err = begin(service, ctx, fullInventory)
+		if err != nil {
+			finishDomainInventory(core, r.inventoryID, err)
+			finishDomainInventory(sessions, r.inventoryID, err)
+			fail(withStage("start_usage_observation", err))
+			return
+		}
+	} else if len(batches) == 0 {
 		// No batch will call ScanInventory, but removed sources still require
 		// detach/reconciliation before coverage can become complete 0/0.
 		changes, err = service.ScanInventory(ctx, fullInventory)
@@ -324,15 +346,6 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		batchService.CoverageBatch = true
 		// Planning discovers differences using the full accepted set. Only this
 		// batch's plans must be sealed before its shared reader can start.
-		_, err = batchService.PlanForCoordinator(ctx, coordinator, fullInventory.Removed...)
-		err = withStage(batchStage("plan_usage"), err)
-		if err == nil {
-			err = withStage(batchStage("plan_session"), session.PlanForCoordinator(ctx, sessions.DB, r.home, batch, coordinator))
-		}
-		if err != nil {
-			coordinator.Close()
-			break
-		}
 		inventory := fullInventory
 		inventory.Entries = make([]usage.InventoryEntry, 0, len(batch))
 		for _, source := range batch {
@@ -341,6 +354,19 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		if index != 0 {
 			inventory.PendingMissing = inventory.PendingMissing || len(inventory.Removed) != 0
 			inventory.Removed = nil
+		}
+		if observation != nil {
+			err = observation.PlanForCoordinator(ctx, batchService, inventory)
+		} else {
+			_, err = batchService.PlanForCoordinator(ctx, coordinator, fullInventory.Removed...)
+		}
+		err = withStage(batchStage("plan_usage"), err)
+		if err == nil {
+			err = withStage(batchStage("plan_session"), session.PlanForCoordinator(ctx, sessions.DB, r.home, batch, coordinator))
+		}
+		if err != nil {
+			coordinator.Close()
+			break
 		}
 		coordinator.Start(ctx)
 		var usageErr, sessionErr error
@@ -352,7 +378,11 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			defer wait.Done()
 			defer coordinator.ConsumerDone(ingest.ConsumerUsage)
 			defer perftrace.Span(perftrace.ScanUsage)()
-			batchChanges, usageErr = batchService.ScanInventory(ctx, inventory)
+			if observation != nil {
+				usageErr = observation.ScanBatch(ctx, batchService, inventory)
+			} else {
+				batchChanges, usageErr = batchService.ScanInventory(ctx, inventory)
+			}
 		}()
 		go func() {
 			defer wait.Done()
@@ -392,6 +422,11 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		scan.Documents += batchScan.Documents
 		scan.Skipped += batchScan.Skipped
 		metadataOnly = metadataOnly && usageIssues == nil && sessionIssues == nil
+		if observation != nil && index+1 == len(batches) {
+			// No subsequent history read needs an intermediate snapshot.
+			// Even a metadata-only final batch may have pending proof work.
+			continue
+		}
 		if metadataOnly {
 			if err = withStage(batchStage("finish_usage_inventory"), finishUsageInventory(ctx, core, service, r.inventoryID, false)); err == nil {
 				err = withStage(batchStage("finish_session_inventory"), finishAcceptedInventory(ctx, sessions, r.inventoryID, false))
@@ -414,7 +449,15 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	}
 	if err == nil {
 		finishFinalize := perftrace.Span(perftrace.ScanUsage)
-		err = withStage("finalize_usage", service.FinalizeInventory(ctx, fullInventory, usageIssues))
+		if observation != nil {
+			changes, err = observation.FinalizeInventory(ctx)
+			if ingest.IsSourceReadError(err) {
+				usageIssues, err = err, nil
+			}
+			err = withStage("finalize_usage", err)
+		} else {
+			err = withStage("finalize_usage", service.FinalizeInventory(ctx, fullInventory, usageIssues))
+		}
 		finishFinalize()
 	}
 	if err == nil {
@@ -448,7 +491,18 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			err = withStage("mark_source_failures", domain.db.MarkInventorySourceFailures(ctx, r.inventoryID, domain.issues))
 		}
 	}
-	if err == nil && !metadataOnly {
+	if err == nil && observation != nil {
+		err = errors.Join(
+			withStage("finish_usage_inventory", finishObservedInventory(ctx, core, r.inventoryID, false, usageIssues != nil || sessionNative != nil || observation.Pending())),
+			withStage("finish_session_inventory", finishObservedInventory(ctx, sessions, r.inventoryID, true, sessionIssues != nil || usageNative != nil)),
+		)
+		if err == nil {
+			publication, publishErr := r.desktopService(stateRoot).PublishServingSnapshot(ctx, desktop.Request{WireVersion: desktop.WireVersion, RecentLimit: desktop.DefaultRecentLimit}, true)
+			if publishErr == nil {
+				r.setServingPublication(publication)
+			}
+		}
+	} else if err == nil && !metadataOnly {
 		if usageNative != nil || sessionNative != nil {
 			err = withStage("finish_native_inventory", errors.Join(
 				core.FinishInventory(ctx, r.inventoryID, "partial"),
@@ -467,8 +521,13 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		err = errors.Join(err, withStage("settle_and_classify", r.settleAndClassify(ctx, stateRoot, core, sessions, service)))
 	}
 	if err != nil {
-		finishDomainInventory(core, r.inventoryID, err)
-		finishDomainInventory(sessions, r.inventoryID, err)
+		if observation != nil {
+			finishPendingObservation(core, r.inventoryID, err)
+			finishPendingObservation(sessions, r.inventoryID, err)
+		} else {
+			finishDomainInventory(core, r.inventoryID, err)
+			finishDomainInventory(sessions, r.inventoryID, err)
+		}
 		fail(err)
 		return
 	}
@@ -479,6 +538,50 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	r.publishFinalServing(ctx, stateRoot)
 	finishDerive()
 	perftrace.Mark(perftrace.ProjectionDone)
+}
+
+// ReadSourceCoverage resolves only the current head in the current epoch.
+// FinishInventory checks committed ends again under its reserved writer.
+func finishObservedInventory(ctx context.Context, db *store.Store, id string, sessions, partial bool) error {
+	head, err := db.ReadSourceCoverage(ctx)
+	if err != nil {
+		return err
+	}
+	if head.InventoryID != id {
+		return store.ErrCoverageIncomplete
+	}
+	if !sessions {
+		ready, err := db.TelemetrySourceIdentityReady(ctx)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			return store.ErrTelemetrySourceIdentityPending
+		}
+	}
+	state := "complete"
+	if partial || head.Committed != head.Sources {
+		state = "partial"
+	}
+	if err = db.FinishInventory(ctx, id, state); err != nil {
+		return err
+	}
+	current, err := db.ReadSourceCoverage(ctx)
+	if err == nil && (current.InventoryID != id || current.State != state) {
+		return store.ErrCoverageIncomplete
+	}
+	return err
+}
+
+// A later failure in the other domain or in derivation cannot finish a
+// terminal head a second time, even if a subsequent write invalidated it.
+func finishPendingObservation(db *store.Store, id string, cause error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var pending bool
+	if err := db.DB.QueryRowContext(ctx, `SELECT state='pending' FROM inventory_runs WHERE inventory_id=?`, id).Scan(&pending); err == nil && pending {
+		finishDomainInventory(db, id, cause)
+	}
 }
 
 // settleAndClassify is shared by regular and bootstrap scan completion.

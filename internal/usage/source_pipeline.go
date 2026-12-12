@@ -26,6 +26,8 @@ const (
 // source runs under its own savepoint so a failing source rolls back alone and
 // everything before it stays committed, as in the serial loop.
 type usageWriter struct {
+	round   *GuardianRound
+	pending []guardianCommit
 	s       *Service
 	ctx     context.Context
 	tx      *sql.Tx
@@ -45,6 +47,12 @@ func (w *usageWriter) begin() error {
 	if err != nil {
 		return err
 	}
+	if w.round != nil {
+		if err = w.round.checkHead(w.ctx, tx); err != nil {
+			release()
+			return err
+		}
+	}
 	w.tx, w.release, w.rows = tx, release, 0
 	w.finish = perftrace.Span(perftrace.IngestWrite)
 	w.started = time.Now()
@@ -57,7 +65,18 @@ func (w *usageWriter) commit() error {
 		return nil
 	}
 	finishCommit := perftrace.Span(perftrace.UsageCommit)
-	err := w.tx.Commit()
+	var err error
+	if w.round != nil {
+		err = w.round.commit(w.ctx, w.tx)
+	} else {
+		err = w.tx.Commit()
+	}
+	if err == nil {
+		for _, receipt := range w.pending {
+			w.round.committed(receipt)
+		}
+	}
+	w.pending = nil
 	finishCommit()
 	w.release()
 	w.finish(perftrace.Count{Key: "rows", Value: int64(w.rows)})
@@ -67,6 +86,7 @@ func (w *usageWriter) commit() error {
 
 // abort rolls back the open transaction, if any.
 func (w *usageWriter) abort() {
+	w.pending = nil
 	if w.tx == nil {
 		return
 	}
@@ -92,6 +112,10 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 		return false, err
 	}
 	err := w.publish(p)
+	var receipt guardianCommit
+	if err == nil && w.round != nil {
+		receipt, err = w.round.receipt(w.ctx, w.tx, p)
+	}
 	if err != nil && w.tx != nil {
 		if rollbackErr := w.savepoint("ROLLBACK TO usage_source"); rollbackErr != nil {
 			w.abort()
@@ -107,6 +131,9 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if w.round != nil {
+		w.pending = append(w.pending, receipt)
+	}
 	w.rows += p.rows()
 	if w.rows < writeTxRows && nextReady && time.Since(w.started) < writeTxTime {
 		return false, nil
@@ -119,7 +146,15 @@ func (w *usageWriter) publish(p *preparedSource) error {
 	if err != nil {
 		return err
 	}
+	if current && w.round != nil && len(w.pending) == 0 {
+		if err = w.round.verifyRevision(w.ctx, w.tx); err != nil {
+			return err
+		}
+	}
 	if !current {
+		if p.supplement != nil {
+			return ingest.SourceFailure(p.entry.source(), ingest.ErrSourceChanged)
+		}
 		// An earlier source in this round published state this reduce read.
 		// Recompute from the committed state; the shared stream is consumed,
 		// so the source is read directly, once.
@@ -127,7 +162,7 @@ func (w *usageWriter) publish(p *preparedSource) error {
 			return err
 		}
 		p.close()
-		retry, prepareErr := w.s.prepareSource(w.ctx, p.entry, p.forceRebuild, nil)
+		retry, prepareErr := w.s.prepareSourceForPlan(w.ctx, p.entry, p.forceRebuild, nil, codexReplayEvidence{}, w.round.proofs())
 		if prepareErr != nil {
 			return prepareErr
 		}
@@ -153,10 +188,16 @@ func (w *usageWriter) publish(p *preparedSource) error {
 	if err = p.validate(); err != nil {
 		return err
 	}
+	if p.supplement != nil {
+		if w.round == nil {
+			return errCodexEvidence
+		}
+		return w.round.publishSupplement(w.ctx, w.tx, p)
+	}
 	if err = w.publishPrefix(p); err != nil {
 		return err
 	}
-	return w.s.publishPrepared(w.ctx, w.tx, p)
+	return w.s.publishPreparedInRound(w.ctx, w.tx, p, w.round)
 }
 
 // publishPrefix commits the facts of a large first import in transactions of
@@ -167,6 +208,11 @@ func (w *usageWriter) publish(p *preparedSource) error {
 // imports the source again over the committed prefix. A rewritten or reset
 // source is never split: its replacement must not become visible in parts.
 func (w *usageWriter) publishPrefix(p *preparedSource) error {
+	// The proof reducer may suppress a legacy event anywhere in this
+	// source. No block can precede the atomic native ledger swap.
+	if p.proof != nil {
+		return nil
+	}
 	if p.found || p.reset || p.entry.native != nil || ingest.CompressedIdentity(p.entry.Identity) || len(p.events)+len(p.tools) <= writeTxRows {
 		return nil
 	}
@@ -235,6 +281,11 @@ func (w *usageWriter) validatePrefix(p *preparedSource) error {
 // scanSources reduces entries in parallel and publishes them in order. stats
 // receives each source's counts after its publication.
 func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, failures *ingest.FailureCache, forceRebuild func(InventoryEntry) bool, stats func(map[string]int)) error {
+	return s.scanSourcesInRound(ctx, entries, failures, forceRebuild, stats, nil)
+}
+
+func (s *Service) scanSourcesInRound(ctx context.Context, entries []InventoryEntry, failures *ingest.FailureCache,
+	forceRebuild func(InventoryEntry) bool, stats func(map[string]int), round *GuardianRound) error {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -249,7 +300,8 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 		// would block on it while later reductions wait for that reader.
 		options.Abort = func() { s.Coordinator.ConsumerDone(ingest.ConsumerUsage) }
 	}
-	writer := &usageWriter{s: s, ctx: ctx}
+	writer := &usageWriter{s: s, ctx: ctx, round: round}
+	defer writer.abort()
 	var sourceErrors error
 	options.Recover = func(err error) bool {
 		if ctx.Err() != nil || !ingest.IsSourceReadError(err) {
@@ -268,7 +320,7 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 				return ingest.Reduced[*preparedSource]{Err: err}
 			}
 			finish := perftrace.Span(perftrace.IngestReduce)
-			p, err := s.prepareSource(ctx, entry, forceRebuild(entry), s.Coordinator)
+			p, err := s.prepareSourceForPlan(ctx, entry, forceRebuild(entry), s.Coordinator, codexReplayEvidence{}, round.proofs())
 			finish()
 			if err != nil {
 				failures.Remember(entry.source(), err, s.Home, forceRebuild(entry))
@@ -280,8 +332,10 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 		func(_ int, p *preparedSource, nextReady bool) (bool, error) {
 			committed, err := writer.write(p, nextReady)
 			if err == nil {
-				failures.Clear(p.entry.Path)
-				stats(p.r)
+				if round == nil {
+					failures.Clear(p.entry.Path)
+					stats(p.r)
+				}
 				if p.r["native_conflicts"] > 0 {
 					sourceErrors = errors.Join(sourceErrors, ingest.SourceFailure(p.entry.source(), errAntigravityEventConflict))
 				}

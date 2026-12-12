@@ -1171,18 +1171,22 @@ type preparedSource struct {
 	codexTailPair *codexTailPair
 	// The proof-aware preparation path supplies a cursor and observations
 	// for the round writer. A supplement must never publish source events.
-	proof      *codexSourceProof
-	proofTurn  string
-	proofBytes int64
-	supplement *codexProofSupplement
-	tools      []activity.Record
+	proof       *codexSourceProof
+	proofTurn   string
+	proofBytes  int64
+	supplement  *codexProofSupplement
+	proofBefore map[string]map[string]string
+	tools       []activity.Record
 	// facts are the committed requests a backfill read again.
 	facts            []Event
 	cursor           int64
 	anchorHash       string
 	file             SourceFile
 	validateCaptured func() error
-	readBytes        int64
+	// The round outlives the descriptor and the shared stream. Retain
+	// only the proofs of the original ranges, never their contents.
+	capturedRanges []ingest.RangeProof
+	readBytes      int64
 	// thread is the source thread identity this publication stores: carried
 	// from the checkpoint on an append, read from the source when the parse
 	// started at its beginning, and invalid while it is not yet assessed.
@@ -1598,6 +1602,14 @@ func (s *Service) prepareSourceForPlan(ctx context.Context, entry InventoryEntry
 		p.facts, p.cursor = facts, capture.Cursor
 		p.anchorHash = ingest.PackPrefix(capture.Complete.Anchor, capture.Complete.Digest, capture.Incomplete)
 		p.checkpointOnly = found && !fullReplay && !reset && !backfill && cursor == capture.Cursor
+		if plan != nil && !ingest.CompressedIdentity(entry.Identity) {
+			digest, _, _ := strings.Cut(capture.Whole.Digest, ".")
+			proof, err := guardianRange(entry, 0, entry.Size, digest)
+			if err != nil {
+				return p, err
+			}
+			p.capturedRanges = []ingest.RangeProof{proof}
+		}
 		p.validateCaptured = func() error {
 			if err := capture.Validate(); err != nil {
 				return ingest.SourceFailure(entry.source(), err)
@@ -1723,14 +1735,42 @@ func (s *Service) prepareSourceForPlan(ctx context.Context, entry InventoryEntry
 		}
 	}
 	capturedCursor := cursor
+	var direct *ingest.RangeProof
+	if plan != nil && client == "codex" && sharedStream == nil {
+		// validateSnapshot checks both adjacent intervals against this
+		// descriptor. A single digest makes any later recheck bounded.
+		h := sha256.New()
+		start := cursor
+		if cursor > 0 {
+			start = previousAnchorStart
+			h.Write(previousAnchor)
+		}
+		h.Write(data)
+		p.capturedRanges = []ingest.RangeProof{{Start: start, End: entry.Size}}
+		direct = &p.capturedRanges[0]
+		copy(direct.Digest[:], h.Sum(nil))
+	}
 	p.validateCaptured = func() error {
 		if sharedStream != nil {
-			if err := sharedStream.ValidateCapturedRange(); err != nil {
+			if plan == nil || client != "codex" {
+				if err := sharedStream.ValidateCapturedRange(); err != nil {
+					return errUsageSourceChanged
+				}
+				return nil
+			}
+			proof, err := sharedStream.CapturedRangeProof(ctx)
+			if err != nil {
 				return errUsageSourceChanged
+			}
+			p.capturedRanges = []ingest.RangeProof{proof}
+			if capturedCursor > 0 && proof.Start > previousAnchorStart {
+				p.capturedRanges = append(p.capturedRanges, ingest.RangeProof{
+					Generation: entry.source(), Start: previousAnchorStart, End: capturedCursor, Digest: sha256.Sum256(previousAnchor),
+				})
 			}
 			return nil
 		}
-		return ingest.SourceFailure(entry.source(), s.validateSnapshot(path, file, entry, capturedCursor, data, previousAnchorStart, previousAnchor))
+		return ingest.SourceFailure(entry.source(), s.validateSnapshotRange(path, file, entry, capturedCursor, data, previousAnchorStart, previousAnchor, direct))
 	}
 	if err = p.validateCaptured(); err != nil {
 		return p, err
@@ -1916,6 +1956,10 @@ func publishRequestFacts(ctx context.Context, tx *sql.Tx, path string, events []
 // publishPrepared writes one reduced source and its checkpoint in tx. The
 // caller has validated the captured range and owns the commit.
 func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSource) error {
+	return s.publishPreparedInRound(ctx, tx, p, nil)
+}
+
+func (s *Service) publishPreparedInRound(ctx context.Context, tx *sql.Tx, p *preparedSource, round *GuardianRound) error {
 	defer perftrace.Span(perftrace.UsagePublication)()
 	r, path, client, entry, state := p.r, p.entry.Path, p.entry.Client, p.entry, p.state
 	reset, sourceMutated, found, cursor := p.reset, p.sourceMutated, p.found, p.cursor
@@ -1956,7 +2000,11 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 		if _, err = tx.ExecContext(ctx, "DELETE FROM usage_work_signals WHERE source_path=?", path); err != nil {
 			return err
 		}
-		if sourceMutated {
+		if sourceMutated && round != nil && p.proof != nil {
+			if err = revokeCodexSourceRuns(ctx, tx, path); err != nil {
+				return err
+			}
+		} else if sourceMutated {
 			if _, err = tx.ExecContext(ctx, "DELETE FROM usage_run_sources WHERE path=?", path); err != nil {
 				return err
 			}
@@ -1984,7 +2032,11 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	if err != nil {
 		return err
 	}
-	if client == "codex" {
+	if round != nil && p.proof != nil {
+		if err = round.publishProof(ctx, tx, p); err != nil {
+			return err
+		}
+	} else if client == "codex" {
 		if err = publishCodexResponses(ctx, tx, p, affected); err != nil {
 			return err
 		}
@@ -2022,7 +2074,9 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	// later and widen its span into a segment the process never ran in.
 	startedAt := earlierSessionStart(p.priorStarted, state.startedAt)
 	storedTurn := state.turn
-	if client == "codex" {
+	if round != nil && p.proof != nil {
+		storedTurn = p.proofTurn
+	} else if client == "codex" {
 		storedTurn = storedCodexTurn(state)
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,turn_id,model,session_started_at,parser_version,codex_cumulative_json,imported,replaced,malformed,unsupported,modified_at,changed_at,thread_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET thread_id=excluded.thread_id, identity=excluded.identity,size=excluded.size,cursor=excluded.cursor,prefix_hash=excluded.prefix_hash,session_id=excluded.session_id,turn_id=excluded.turn_id,model=excluded.model,session_started_at=excluded.session_started_at,parser_version=excluded.parser_version,codex_cumulative_json=excluded.codex_cumulative_json,imported=usage_source_files.imported+excluded.imported,replaced=usage_source_files.replaced+excluded.replaced,malformed=usage_source_files.malformed+excluded.malformed,unsupported=usage_source_files.unsupported+excluded.unsupported,modified_at=excluded.modified_at,changed_at=excluded.changed_at`, path, entry.Identity, entry.Size, cursor, p.anchorHash, state.session, storedTurn, state.model, startedAt, ParserVersion, string(cumulativeBytes), r["imported"], r["replaced"], r["malformed"], r["unsupported"], entry.ModifiedAt, entry.ChangedAt, p.thread)
@@ -2073,6 +2127,10 @@ func (s *Service) commitUnchangedCoverageBlock(ctx context.Context, entries []In
 }
 
 func (s *Service) validateSnapshot(path string, file SourceFile, entry InventoryEntry, cursor int64, data []byte, previousAnchorStart int64, previousAnchor []byte) error {
+	return s.validateSnapshotRange(path, file, entry, cursor, data, previousAnchorStart, previousAnchor, nil)
+}
+
+func (s *Service) validateSnapshotRange(path string, file SourceFile, entry InventoryEntry, cursor int64, data []byte, previousAnchorStart int64, previousAnchor []byte, proof *ingest.RangeProof) error {
 	latest, err := s.stat(path)
 	if err != nil {
 		return err
@@ -2101,6 +2159,12 @@ func (s *Service) validateSnapshot(path string, file SourceFile, entry Inventory
 	identity, changedAt, stable := ingest.FileGeneration(latest)
 	if identity != entry.Identity || latest.Size() < entry.Size || (latest.Size() == entry.Size && (latest.ModTime().UnixNano() != entry.ModifiedAt || (entry.Stable && (!stable || changedAt != entry.ChangedAt)))) {
 		return errUsageSourceChanged
+	}
+	if proof != nil {
+		if int64(len(data)) != entry.Size-cursor {
+			return errUsageSourceChanged
+		}
+		proof.Generation = ingest.ObserveSource(entry.Client, path, 0, latest)
 	}
 	return nil
 }
@@ -2651,6 +2715,10 @@ UNION SELECT w.client,w.session_id FROM missing m CROSS JOIN usage_work_signals 
 // copies. A hidden source of the same session may be such a copy: it is read
 // in full once it is seen again.
 func (s *Service) finishMissingSources(ctx context.Context, inventory Inventory) error {
+	return s.finishMissingTransfers(ctx, inventory, retireMissingCodexRepresentations)
+}
+
+func (s *Service) finishMissingTransfers(ctx context.Context, inventory Inventory, retire func(context.Context, *sql.Tx) error) error {
 	defer perftrace.Span(perftrace.UsageOrphanCleanup)()
 	hidden := map[string][]string{}
 	for _, path := range inventory.hidden {
@@ -2671,8 +2739,10 @@ func (s *Service) finishMissingSources(ctx context.Context, inventory Inventory)
 			return err
 		}
 	}
-	if err = retireMissingCodexRepresentations(ctx, tx); err != nil {
-		return err
+	if retire != nil {
+		if err = retire(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE usage_source_files SET changed_at=-2 WHERE changed_at=-1`); err != nil {
 		return err

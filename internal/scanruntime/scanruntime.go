@@ -1174,6 +1174,13 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 }
 
 func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started time.Time, sources []ingest.Source, core, sessions *store.Store, coreErr, sessionsErr error, cleanup *nativeCleanup) {
+	r.executeSharedInventory(ctx, stateRoot, started, sources, core, sessions, coreErr, sessionsErr, cleanup, nil)
+}
+
+func (r *round) executeSharedInventory(ctx context.Context, stateRoot string, started time.Time, sources []ingest.Source, core, sessions *store.Store, coreErr, sessionsErr error, cleanup *nativeCleanup, begin usageObservation) {
+	if begin != nil && sources == nil {
+		sources = []ingest.Source{}
+	}
 	inventoryFingerprint := session.InventoryFingerprint(r.home, sources)
 	var coreAccepted, sessionsAccepted bool
 	if coreErr == nil {
@@ -1196,6 +1203,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 	defer coordinator.Close()
 	var usageService *usage.Service
 	var usageInventory usage.Inventory
+	var observation *usage.GuardianRound
 	var sessionFailures *ingest.FailureCache
 	if coreErr == nil {
 		sessionFailures, coreErr = core.LoadSourceFailures(ctx, ingest.ConsumerSession)
@@ -1208,7 +1216,15 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 		usageService.PreparedSources = sources
 		usageService.Coordinator = coordinator
 		usageService.Failures, usagePlanErr = core.LoadSourceFailures(ctx, ingest.ConsumerUsage)
-		if usagePlanErr == nil {
+		if usagePlanErr == nil && begin != nil {
+			usageInventory, usagePlanErr = usageService.Inventory(ctx)
+			if usagePlanErr == nil {
+				observation, usagePlanErr = begin(usageService, ctx, usageInventory)
+			}
+			if usagePlanErr == nil {
+				usagePlanErr = observation.PlanForCoordinator(ctx, usageService, usageInventory)
+			}
+		} else if usagePlanErr == nil {
 			usageInventory, usagePlanErr = usageService.PlanForCoordinator(ctx, coordinator)
 		}
 		usagePlanErr = withStage("plan_usage", usagePlanErr)
@@ -1293,9 +1309,18 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 			defer wait.Done()
 			defer perftrace.Span(perftrace.ScanUsage)()
 			started := time.Now()
-			changes, scanErr := usageService.ScanInventory(ctx, usageInventory)
-			duration := time.Since(started).Milliseconds()
+			var changes map[string]int
+			var scanErr error
+			if observation != nil {
+				scanErr = observation.ScanBatch(ctx, usageService, usageInventory)
+			} else {
+				changes, scanErr = usageService.ScanInventory(ctx, usageInventory)
+			}
 			coordinator.ConsumerDone(ingest.ConsumerUsage)
+			if observation != nil && (scanErr == nil || ingest.IsSourceReadError(scanErr)) {
+				changes, scanErr = observation.FinalizeInventory(ctx)
+			}
+			duration := time.Since(started).Milliseconds()
 			issues, nativePartial := coverageIssues(scanErr, usageNative, sessionNative)
 			if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
 				finishDomainInventory(core, r.inventoryID, scanErr)
@@ -1310,7 +1335,16 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				r.failUsage(withStage("mark_usage_failures", err), duration)
 				return
 			}
-			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID, nativePartial); err != nil {
+			var finishErr error
+			if observation != nil {
+				finishErr = finishObservedInventory(ctx, core, r.inventoryID, false, nativePartial || issues != nil || observation.Pending())
+				if finishErr != nil {
+					finishPendingObservation(core, r.inventoryID, finishErr)
+				}
+			} else {
+				finishErr = finishUsageInventory(ctx, core, usageService, r.inventoryID, nativePartial)
+			}
+			if err := finishErr; err != nil {
 				r.failUsage(withStage("finish_usage_inventory", err), duration)
 				return
 			}
@@ -1367,7 +1401,16 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				r.failSession(withStage("mark_session_failures", err), time.Since(started).Milliseconds())
 				return
 			}
-			if err := finishAcceptedInventory(ctx, sessions, r.inventoryID, nativePartial); err != nil {
+			var finishErr error
+			if begin != nil {
+				finishErr = finishObservedInventory(ctx, sessions, r.inventoryID, true, nativePartial || issues != nil)
+				if finishErr != nil {
+					finishPendingObservation(sessions, r.inventoryID, finishErr)
+				}
+			} else {
+				finishErr = finishAcceptedInventory(ctx, sessions, r.inventoryID, nativePartial)
+			}
+			if err := finishErr; err != nil {
 				r.failSession(withStage("finish_session_inventory", err), time.Since(started).Milliseconds())
 				return
 			}
