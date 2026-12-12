@@ -240,6 +240,9 @@ func (f *coordinationFixture) idle(t *testing.T) {
 	if !coordinationLeaseFree(f.core) || !coordinationLeaseFree(f.sessions) {
 		t.Error("leaked commit guard")
 	}
+	if len(r.failures) != 0 {
+		t.Errorf("leaked %d failure guards", len(r.failures))
+	}
 	if len(r.writers) != 0 || r.active[ingest.AntigravityProofSession] || r.active[ingest.AntigravityProofUsage] ||
 		f.sessions.DB.Stats().InUse != 0 || f.core.DB.Stats().InUse != 0 {
 		t.Fatalf("leaked claims %v active=%v, in use %d/%d", r.writers, r.active, f.core.DB.Stats().InUse, f.sessions.DB.Stats().InUse)

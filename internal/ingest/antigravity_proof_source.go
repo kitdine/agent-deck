@@ -41,3 +41,15 @@ func (s AntigravityProofSource) Failed(c *FailureCache) bool {
 	_, ok := c.byPath[s.Path]
 	return ok
 }
+
+// CanLendAntigravity is a non-waiting snapshot for callers that may already
+// hold a write transaction. The round orders failure registration against the
+// actual commit for this path. Never hold the cache mutex across SQLite work.
+func (c *FailureCache) CanLendAntigravity(path string) bool {
+	if c == nil || !c.mu.TryLock() {
+		return false
+	}
+	defer c.mu.Unlock()
+	_, failed := c.byPath[path]
+	return !failed
+}

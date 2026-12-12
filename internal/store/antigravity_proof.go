@@ -190,7 +190,8 @@ func (b *AntigravityProofStore) row(key ingest.AntigravityProofSource, identity 
 
 // AntigravityProofAccess must describe the entire scan, including all batches,
 // retries, deletions, revocations and changes to the two live failure caches.
-// The owner must retain both Store leases for the round.
+// AllWriters includes routing failures through RememberFailure, even when
+// publication was refused before a writer started. Retain both Store leases.
 type AntigravityProofAccess struct {
 	Usage, Session                 *Store
 	UsageFailures, SessionFailures *ingest.FailureCache
@@ -206,6 +207,62 @@ type AntigravityProofRound struct {
 	closed         bool
 	active         [3]bool        // one batch writer per domain
 	writers        map[string]int // -1 exclusive, positive count of ordinary batches
+	failures       map[proofFailureKey]*proofFailureGuard
+}
+
+// A loan depends on the lender's logical path, including failures of other
+// generations. Do not serialize unrelated paths or the opposite cache.
+type proofFailureKey struct {
+	cache *ingest.FailureCache
+	path  string
+}
+
+type proofFailureGuard struct {
+	proofFailureKey
+	commit sync.Mutex
+	users  int // protected by the round mutex
+}
+
+func (r *AntigravityProofRound) retainFailureGuard(cache *ingest.FailureCache, path string) *proofFailureGuard {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failures == nil {
+		r.failures = make(map[proofFailureKey]*proofFailureGuard)
+	}
+	key := proofFailureKey{cache, path}
+	guard := r.failures[key]
+	if guard == nil {
+		guard = &proofFailureGuard{proofFailureKey: key}
+		r.failures[key] = guard
+	}
+	guard.users++
+	return guard
+}
+
+// Called with r.mu held. A registering writer may still be using the guard
+// after the previous loan ended and before the next attempt starts.
+func (r *AntigravityProofRound) releaseFailureGuard(guard *proofFailureGuard) {
+	guard.users--
+	if guard.users == 0 {
+		delete(r.failures, guard.proofFailureKey)
+	}
+}
+
+// RememberFailure replaces FailureCache.Remember for all writers in a dual
+// round. Call outside a write transaction: registration waits only if the
+// same source is already committing a loan or recording a failure.
+func (r *AntigravityProofRound) RememberFailure(cache *ingest.FailureCache, src ingest.Source, err error, home string, replay bool) {
+	if r != nil && r.access.AllWriters && cache != nil && ingest.IsSourceReadError(err) {
+		guard := r.retainFailureGuard(cache, src.Path)
+		guard.commit.Lock()
+		defer func() {
+			guard.commit.Unlock()
+			r.mu.Lock()
+			r.releaseFailureGuard(guard)
+			r.mu.Unlock()
+		}()
+	}
+	cache.Remember(src, err, home, replay)
 }
 
 var antigravityRounds sync.Map // one coordinator per owned scan.lock token
@@ -340,11 +397,15 @@ const sessionProofLookup = `SELECT identity,size,cursor,prefix_hash,modified_at,
 const proofBounds = ` AND typeof(antigravity_proof)='blob' AND length(antigravity_proof)<=288
  AND length(CAST(identity AS BLOB))<=128 AND length(CAST(prefix_hash AS BLOB))<=512`
 
-func (r *AntigravityProofRound) lookup(ctx context.Context, local *AntigravityProofStore, key ingest.AntigravityProofSource) (proofObservation, *ingest.AntigravityProofRecord) {
-	peer, failures := r.usage, r.access.UsageFailures
+func (r *AntigravityProofRound) peer(local *AntigravityProofStore) (*AntigravityProofStore, *ingest.FailureCache) {
 	if local == r.usage {
-		peer, failures = r.session, r.access.SessionFailures
+		return r.session, r.access.SessionFailures
 	}
+	return r.usage, r.access.UsageFailures
+}
+
+func (r *AntigravityProofRound) lookup(ctx context.Context, local *AntigravityProofStore, key ingest.AntigravityProofSource) (proofObservation, *ingest.AntigravityProofRecord) {
+	peer, failures := r.peer(local)
 	var o proofObservation
 	var raw any
 	var id, prefix string
@@ -399,9 +460,14 @@ func (c *AntigravityProofCandidate) Target() *ingest.AntigravityProofRecord {
 	return &copy
 }
 
-// Lender additionally requires the peer to have no unresolved source failure.
+// Lender checks both the preparation and the live cache. A read that depends
+// on this proof must use BeginBorrow to protect the actual commit.
 func (c *AntigravityProofCandidate) Lender() *ingest.AntigravityProofRecord {
-	if c == nil || c.observed.failed {
+	if c == nil || c.record == nil || c.observed.failed {
+		return nil
+	}
+	_, failures := c.round.peer(c.local)
+	if !failures.CanLendAntigravity(c.key.Path) {
 		return nil
 	}
 	return c.Target()
@@ -421,6 +487,7 @@ type AntigravityPublication struct {
 	release   func()
 	paths     map[string]bool
 	exclusive bool
+	loan      *proofFailureGuard
 }
 
 func (r *AntigravityProofRound) reserve(local *AntigravityProofStore, db *sql.DB, path string) (*AntigravityPublication, error) {
@@ -452,6 +519,10 @@ func (p *AntigravityPublication) finish() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.active[p.domain] = false
+	if p.loan != nil {
+		r.releaseFailureGuard(p.loan)
+		p.loan = nil
+	}
 	for path := range p.paths {
 		if r.writers[path] > 1 {
 			r.writers[path]--
@@ -535,11 +606,23 @@ func (p *AntigravityPublication) Mark(path string) error {
 	return nil
 }
 
-// Begin consumes the candidate even on contention. Finish any ordinary batch
-// first. The second autocommit SELECT has released its connection before begin
-// runs. Recheck the local checkpoint, source observations and completion
-// evidence inside this single-source transaction and again before committing.
+// Begin is for an independent rewrite using only Target. A failed peer may
+// still be the target of a replacement.
 func (c *AntigravityProofCandidate) Begin(ctx context.Context, db *sql.DB, begin AntigravityBegin) (*AntigravityPublication, error) {
+	return c.begin(ctx, db, begin, false)
+}
+
+// BeginBorrow is required for AntigravityProofBorrow in either domain.
+// Failure of the lender invalidates the loan, never retry it as a local write.
+func (c *AntigravityProofCandidate) BeginBorrow(ctx context.Context, db *sql.DB, begin AntigravityBegin) (*AntigravityPublication, error) {
+	return c.begin(ctx, db, begin, true)
+}
+
+// Both paths consume the candidate even on contention. Finish any ordinary
+// batch first. The second autocommit SELECT releases its connection before
+// begin runs. Recheck the local checkpoint, source observations and completion
+// evidence inside the transaction and again before committing.
+func (c *AntigravityProofCandidate) begin(ctx context.Context, db *sql.DB, begin AntigravityBegin, borrow bool) (*AntigravityPublication, error) {
 	if c == nil || c.used == nil || c.used.Swap(true) {
 		return nil, ErrAntigravityProofUnavailable
 	}
@@ -551,12 +634,16 @@ func (c *AntigravityProofCandidate) Begin(ctx context.Context, db *sql.DB, begin
 		return nil, err
 	}
 	now, record := c.round.lookup(ctx, c.local, c.key)
-	if record == nil || now != c.observed {
+	if record == nil || now != c.observed || borrow && now.failed {
 		p.finish()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, ErrAntigravityProofUnavailable
+	}
+	if borrow {
+		_, failures := c.round.peer(c.local)
+		p.loan = c.round.retainFailureGuard(failures, c.key.Path)
 	}
 	return p.start(ctx, db, begin)
 }
@@ -596,6 +683,19 @@ func (p *AntigravityPublication) Commit() error {
 	if !p.round.canWrite(p.round.Store(p.domain), p.exclusive) {
 		_ = p.Tx.Rollback()
 		return ErrAntigravityProofUnavailable
+	}
+	if loan := p.loan; loan != nil {
+		// Registration wins if already active. Otherwise keep this source
+		// protected from the final cache check through the SQLite commit.
+		if !loan.commit.TryLock() {
+			_ = p.Tx.Rollback()
+			return ErrAntigravityProofUnavailable
+		}
+		defer loan.commit.Unlock()
+		if !loan.cache.CanLendAntigravity(loan.path) {
+			_ = p.Tx.Rollback()
+			return ErrAntigravityProofUnavailable
+		}
 	}
 	err := p.Tx.Commit()
 	if err != nil {
