@@ -149,6 +149,12 @@ func claudeRequestFacts(usage, creation map[string]any, at, version string) *Req
 }
 
 func encodeRequestFacts(event Event) (sql.NullString, error) {
+	return encodeRequestFactsWithEvidence(event, nil)
+}
+
+// Only the group encoder may attach a validated reference. Keep this block
+// out of RequestFacts and its public pricing/diagnostic JSON.
+func encodeRequestFactsWithEvidence(event Event, evidence *codexEvidenceRef) (sql.NullString, error) {
 	if event.Facts == nil {
 		return sql.NullString{}, nil
 	}
@@ -162,7 +168,8 @@ func encodeRequestFacts(event Event) (sql.NullString, error) {
 	raw, err := json.Marshal(struct {
 		RequestFacts
 		CodexRollout *codexResponseEvidence `json:"codex_rollout,omitempty"`
-	}{facts, facts.codexResponse})
+		Evidence     *codexEvidenceRef      `json:"evidence_v1,omitempty"`
+	}{facts, facts.codexResponse, evidence})
 	return sql.NullString{String: string(raw), Valid: err == nil}, err
 }
 

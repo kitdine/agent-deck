@@ -23,7 +23,7 @@ updated: 2026-12-12
 
 | Task | Dev | Review |
 | --- | --- | --- |
-| 1. `evidence-codec` | [ ] | [ ] |
+| 1. `evidence-codec` | [x] | [x] |
 | 2. `source-proof` | [ ] | [ ] |
 | 3. `settlement` | [ ] | [ ] |
 | 4. `proof-plan` | [ ] | [ ] |
