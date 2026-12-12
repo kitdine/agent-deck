@@ -4233,6 +4233,10 @@ func openUsageReportStore(ctx context.Context, opts *commandOptions, storedOnly 
 }
 
 func newUsageCommand(opts *commandOptions) *cobra.Command {
+	return newUsageCommandWithReports(opts, readStoredUsageReport)
+}
+
+func newUsageCommandWithReports(opts *commandOptions, reports usageReportReader) *cobra.Command {
 	cmd := &cobra.Command{Use: "usage", Short: "Inspect usage and pricing"}
 	var statsInteractive bool
 	withUsage := func(run func(context.Context, *usage.Service, *store.Store, []string) (any, bool, []string, error)) func(*cobra.Command, []string) error {
@@ -4261,16 +4265,22 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			report, isReport := data.(usageCommandReport)
+			if isReport {
+				data = report.data
+			}
 			if opts.format == "text" && !statsInteractive && usageScanIncomplete(commandOutputName(command), partial, warnings) {
 				if _, err = fmt.Fprintln(opts.stderr, "Warning: "+usageWarningScanIncomplete); err != nil {
 					return err
 				}
 			}
-			if storedOnly {
-				coverage, err := database.ReadSourceCoverage(command.Context())
-				if err != nil {
+			if report.conflict && opts.format == "text" && !statsInteractive {
+				if _, err := fmt.Fprintln(opts.stderr, sessionTreeConflictCopy); err != nil {
 					return err
 				}
+			}
+			if storedOnly {
+				coverage := report.coverage
 				if code := sourceCoverageWarning(coverage.State); code != "" {
 					partial = true
 					warnings = append(warnings, code)
@@ -4298,7 +4308,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 				}
 				return runUsageStatsViewer(command.Context(), input, output, report, warnings, opts.noColor, renderOptions.top)
 			}
-			return writeUsageEnvelope(opts.stdout, opts.format, commandOutputName(command), data, partial, warnings, opts.quiet, renderOptions)
+			return writeUsageEnvelopeAt(opts.stdout, opts.format, commandOutputName(command), data, partial, warnings, opts.quiet, renderOptions, report.asOf)
 		}
 	}
 	var summaryNoScan bool
@@ -4307,27 +4317,21 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		if !summaryNoScan {
 			_, scanErr = runUsageScanRound(ctx, opts, s.Progress)
 		}
-		if len(args) == 0 {
-			data, err := s.Summary(ctx)
-			return data, scanErr != nil, map[bool][]string{true: {"scan_incomplete"}}[scanErr != nil], err
+		var period string
+		if len(args) != 0 {
+			period = map[string]string{"daily": "today", "weekly": "week", "monthly": "month"}[args[0]]
+			if period == "" {
+				return nil, false, nil, &inputError{err: fmt.Errorf("usage summary period must be daily, weekly, or monthly")}
+			}
 		}
-		period := map[string]string{"daily": "today", "weekly": "week", "monthly": "month"}[args[0]]
-		if period == "" {
-			return nil, false, nil, &inputError{err: fmt.Errorf("usage summary period must be daily, weekly, or monthly")}
-		}
-		from, to, err := resolveUsageRange(ctx, s, period, "", "", time.Now(), displayLocation())
-		if err != nil {
-			return nil, false, nil, err
-		}
-		data, err := s.SummaryRange(ctx, from, to)
-		return data, scanErr != nil, map[bool][]string{true: {"scan_incomplete"}}[scanErr != nil], err
+		return reports.run(ctx, usageReportQuery{service: s, period: period, now: commandNow(), location: displayLocation(), storedOnly: summaryNoScan}, scanErr)
 	})}
 	summary.Flags().BoolVar(&summaryNoScan, "no-scan", false, "Use stored aggregate without scanning sources")
 	var statsPeriod, statsFrom, statsTo, statsGroup, statsMetric, statsClient, statsModel, statsProvider string
 	var statsActivity, statsNoScan bool
 	var statsTop int
 	var statsScope sessionScopeFlag
-	stats := &cobra.Command{Use: "stats", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, database *store.Store, _ []string) (any, bool, []string, error) {
+	stats := &cobra.Command{Use: "stats", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
 		if statsClient != "" && !sessionorigin.KnownClient(statsClient) {
 			return nil, false, nil, &inputError{err: fmt.Errorf("usage stats client must be codex, claude or antigravity")}
 		}
@@ -4346,39 +4350,18 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		}
 		now := commandNow()
 		location := displayLocation()
-		from, to, err := resolveUsageRange(ctx, s, statsPeriod, statsFrom, statsTo, now, location)
-		if err != nil {
-			return nil, false, nil, err
-		}
-		group := statsGroup
-		if group == "auto" {
-			group = automaticUsageGroup(from, to)
-		}
-		if group != "hour" && group != "day" && group != "week" && group != "month" {
-			return nil, false, nil, &inputError{err: fmt.Errorf("usage stats group-by must be auto, hour, day, week, or month")}
-		}
-		data, err := s.Stats(ctx, usage.StatsOptions{From: from, To: to, GroupBy: group, Metric: statsMetric, Client: statsClient, Model: statsModel, Provider: statsProvider, Timezone: displayTimezoneName(location, now), Location: location, Activity: statsActivity})
+		query := usageReportQuery{service: s, opts: opts, period: statsPeriod, from: statsFrom, to: statsTo, now: now, location: location, storedOnly: statsNoScan,
+			stats: &usage.StatsOptions{GroupBy: statsGroup, Metric: statsMetric, Client: statsClient, Model: statsModel, Provider: statsProvider, Timezone: displayTimezoneName(location, now), Location: location, Activity: statsActivity}}
 		var meta *sessionSelectionMeta
-		if err == nil && !statsInteractive {
+		if !statsInteractive {
 			// The scope selects only the work-analysis signals; totals,
 			// tokens and costs stay all and are labeled separately.
 			scope, source, requested := statsScope.resolve(opts.format)
 			meta = newSessionSelectionMeta(scope, source, requested)
 			meta.usageScope = sessionorigin.ScopeAll
-			signals, signalErr := scopedSignals(ctx, opts, database, scope, statsClient, usageSelectionWindow(statsPeriod, statsFrom, from, to), meta, func(ctx context.Context, sessions *usage.SessionFilter) (usage.SignalReport, error) {
-				return s.Signals(ctx, usage.SignalOptions{Period: statsPeriod, From: from, To: to, Client: statsClient, Sessions: sessions})
-			})
-			if signalErr != nil {
-				return nil, false, nil, signalErr
-			}
-			data.Signals = &signals
+			query.meta = meta
 		}
-		warnings := map[bool][]string{true: {"scan_incomplete"}}[scanErr != nil]
-		warnings = append(warnings, data.Warnings...)
-		if err != nil || meta == nil {
-			return data, scanErr != nil, warnings, err
-		}
-		return withSessionSelection{data: data, meta: meta}, scanErr != nil, warnings, nil
+		return reports.run(ctx, query, scanErr)
 	})}
 	addSessionScopeFlag(stats, &statsScope)
 	stats.Flags().StringVar(&statsPeriod, "period", "7d", "Range: today, 7d, 30d, week, month, 6m, or all")
@@ -4498,7 +4481,7 @@ func usageSelectionWindow(period, explicitFrom string, from, to time.Time) sessi
 	return sessionorigin.Selection{Period: period, From: from, To: to}
 }
 
-func resolveUsageRange(ctx context.Context, service *usage.Service, period, fromText, toText string, now time.Time, location *time.Location) (time.Time, time.Time, error) {
+func resolveUsageRange(ctx context.Context, service usageRangeReader, period, fromText, toText string, now time.Time, location *time.Location) (time.Time, time.Time, error) {
 	if location == nil {
 		location = displayLocation()
 	}
@@ -4922,6 +4905,10 @@ func usageScanIncomplete(command string, partial bool, warnings []string) bool {
 }
 
 func writeUsageEnvelope(w io.Writer, format, command string, data any, partial bool, warnings []string, quiet bool, renderOptions usageTextRenderOptions) error {
+	return writeUsageEnvelopeAt(w, format, command, data, partial, warnings, quiet, renderOptions, time.Time{})
+}
+
+func writeUsageEnvelopeAt(w io.Writer, format, command string, data any, partial bool, warnings []string, quiet bool, renderOptions usageTextRenderOptions, asOf time.Time) error {
 	data, selection := unwrapSessionSelection(data)
 	data, resource := unwrapTextResource(data)
 	partial, warnings = selection.withCoverage(partial, warnings)
@@ -4929,7 +4916,10 @@ func writeUsageEnvelope(w io.Writer, format, command string, data any, partial b
 		if warnings == nil {
 			warnings = []string{}
 		}
-		envelope := output.New(command, data, time.Now())
+		if asOf.IsZero() {
+			asOf = time.Now()
+		}
+		envelope := output.New(command, data, asOf)
 		envelope.Partial, envelope.Warnings = partial, warnings
 		if selection != nil {
 			envelope.SessionSelection = selection

@@ -2,7 +2,6 @@ package usage
 
 import (
 	"context"
-	"database/sql"
 	"math/big"
 	"strconv"
 	"time"
@@ -91,11 +90,15 @@ func (s *Service) ActivityCostRange(ctx context.Context, from, to time.Time, cli
 // are therefore renormalized while cost and event counts remain the selected
 // turns' real values.
 func (s *Service) ActivityCostForScope(ctx context.Context, scope SignalScope) (ActivityCost, error) {
+	return s.signalReader().activityCostForScope(ctx, scope)
+}
+
+func (s signalRead) activityCostForScope(ctx context.Context, scope SignalScope) (ActivityCost, error) {
 	events, err := s.eventsRange(ctx, scope.From, scope.To, scope.Client, scope.Session)
 	if err != nil {
 		return ActivityCost{}, err
 	}
-	turns, err := classifiedTurns(ctx, s.Store.DB, scope.Client, scope.Session)
+	turns, err := classifiedTurns(ctx, s.db, scope.Client, scope.Session)
 	if err != nil {
 		return ActivityCost{}, err
 	}
@@ -141,11 +144,15 @@ func (s *Service) ActivityCostForScope(ctx context.Context, scope SignalScope) (
 // one-sentence conversation turns and three long coding turns is a coding
 // session, and counting turns would call it a conversation.
 func (s *Service) SessionActivityCategory(ctx context.Context, client, sessionID string) (SessionCategory, error) {
+	return s.signalReader().sessionActivityCategory(ctx, client, sessionID)
+}
+
+func (s signalRead) sessionActivityCategory(ctx context.Context, client, sessionID string) (SessionCategory, error) {
 	events, err := s.events(ctx, client, sessionID)
 	if err != nil {
 		return SessionCategory{}, err
 	}
-	turns, err := classifiedTurns(ctx, s.Store.DB, client, sessionID)
+	turns, err := classifiedTurns(ctx, s.db, client, sessionID)
 	if err != nil {
 		return SessionCategory{}, err
 	}
@@ -173,7 +180,7 @@ type turnCategory struct{ kind, sub string }
 // here rather than at each call site: counting one would inflate turn counts,
 // and attributing cost to one would attribute it to a classification nobody has
 // made.
-func classifiedTurns(ctx context.Context, db *sql.DB, client, session string) (map[turnKey]turnCategory, error) {
+func classifiedTurns(ctx context.Context, db priceRowsQueryer, client, session string) (map[turnKey]turnCategory, error) {
 	query := `SELECT client,session_id,turn_index,activity_kind,activity_sub FROM usage_work_signals WHERE state=?`
 	args := []any{signalStateClassified}
 	if client != "" {
@@ -239,16 +246,23 @@ func newActivityCostFold() activityCostFold {
 // Activity uses the same amount as the usage panel. An unattributed route
 // keeps the catalog amount; a confirmed route carries its recorded multiplier.
 func (s *Service) foldActivityCost(ctx context.Context, events []storedEvent, turns map[turnKey]turnCategory) (activityCostFold, error) {
-	fold := newActivityCostFold()
 	if len(events) == 0 {
-		return fold, nil
+		return newActivityCostFold(), nil
 	}
 	read, err := s.openPricingRead(ctx, s.now())
 	if err != nil {
-		return fold, err
+		return activityCostFold{}, err
 	}
 	defer read.tx.Rollback()
+	return read.foldActivityCost(ctx, events, turns)
+}
+
+func (read *pricingRead) foldActivityCost(ctx context.Context, events []storedEvent, turns map[turnKey]turnCategory) (activityCostFold, error) {
+	fold := newActivityCostFold()
 	for _, event := range events {
+		if err := ctx.Err(); err != nil {
+			return fold, err
+		}
 		key := turnKey{client: event.Client, session: event.SessionID, index: event.TurnIndex}
 		category, covered := turns[key]
 		if event.TurnIndex <= 0 || !covered {

@@ -1653,11 +1653,26 @@ func scopedSessionSearch(ctx context.Context, opts *commandOptions, sessions *st
 // sessions active in that window. The auxiliary filter handed to read does
 // not depend on the window, because the report applies the range itself.
 func scopedSignals(ctx context.Context, opts *commandOptions, core *store.Store, scope, client string, window sessionorigin.Selection, meta *sessionSelectionMeta, read func(context.Context, *usage.SessionFilter) (usage.SignalReport, error)) (usage.SignalReport, error) {
-	stateRoot, err := opts.stateRoot()
+	var report usage.SignalReport
+	err := scopedSignalReport(ctx, opts, core, scope, client, meta, func() (sessionorigin.Selection, error) { return window, nil }, func(ctx context.Context, filter *usage.SessionFilter) (sessionorigin.Selection, error) {
+		var err error
+		report, err = read(ctx, filter)
+		return window, err
+	})
 	if err != nil {
 		return usage.SignalReport{}, err
 	}
-	var report usage.SignalReport
+	return report, nil
+}
+
+// The index selects sessions outside the core report transaction. Each
+// attachment returns the actual report window. If "all" moved, repeat the
+// selection and the entire attached report within the same retry bound.
+func scopedSignalReport(ctx context.Context, opts *commandOptions, core *store.Store, scope, client string, meta *sessionSelectionMeta, propose func() (sessionorigin.Selection, error), read func(context.Context, *usage.SessionFilter) (sessionorigin.Selection, error)) error {
+	stateRoot, err := opts.stateRoot()
+	if err != nil {
+		return err
+	}
 	if stateDatabaseAbsent(stateRoot, sessionDatabaseName) {
 		// No session index was ever created: no session can be auxiliary,
 		// so Work and All select everything and Auxiliary selects nothing.
@@ -1665,39 +1680,66 @@ func scopedSignals(ctx context.Context, opts *commandOptions, core *store.Store,
 		if scope == sessionorigin.ScopeAuxiliary {
 			filter = usage.IncludeSessions(nil)
 		}
-		report, err = read(ctx, filter)
+		_, err = read(ctx, filter)
 		if err != nil {
-			return usage.SignalReport{}, err
+			return err
 		}
 		zero := 0
 		meta.Availability, meta.UnknownCount = selectionAvailable, &zero
-		return report, nil
+		return nil
 	}
 	sessions, openErr := store.OpenSessionsReadOnly(ctx, stateRoot)
 	if openErr == nil {
 		defer sessions.Close()
 		reader := sessionorigin.Reader{Core: core, Sessions: sessions, StateRoot: stateRoot}
-		snapshot, selectErr := reader.Select(ctx, sessionorigin.Selection{Scope: scope, Client: client, Period: window.Period, From: window.From, To: window.To}, func(ctx context.Context, snapshot *sessionorigin.Snapshot) error {
-			var readErr error
-			report, readErr = read(ctx, snapshot.SessionFilter())
-			return readErr
-		})
-		if selectErr == nil {
-			meta.fill(snapshot)
-			return report, nil
+		window, windowErr := propose()
+		if windowErr != nil {
+			return windowErr
 		}
-		err = selectErr
+		moved := errors.New("usage report window changed")
+		attempts := 0
+		for {
+			window.Scope, window.Client = scope, client
+			snapshot, selectErr := reader.Select(ctx, window, func(ctx context.Context, snapshot *sessionorigin.Snapshot) error {
+				if attempts > sessionorigin.MaxSelectionRetries {
+					return sessionorigin.ErrSelectionStale
+				}
+				attempts++
+				actual, readErr := read(ctx, snapshot.SessionFilter())
+				if readErr != nil {
+					return readErr
+				}
+				if !actual.From.Equal(window.From) || !actual.To.Equal(window.To) || actual.Period != window.Period {
+					window = actual
+					return moved
+				}
+				return nil
+			})
+			if selectErr == nil {
+				meta.fill(snapshot)
+				return nil
+			}
+			if selectErr != moved {
+				err = selectErr
+				break
+			}
+			if attempts > sessionorigin.MaxSelectionRetries {
+				err = sessionorigin.ErrSelectionStale
+				break
+			}
+		}
 	} else {
 		err = fmt.Errorf("%w: %v", sessionorigin.ErrSessionsUnavailable, openErr)
 	}
 	if !isSelectionUnavailable(err) {
-		return usage.SignalReport{}, err
+		return err
 	}
 	if scope != sessionorigin.ScopeAll {
-		return usage.SignalReport{}, &errSessionSelectionUnavailable{scope: scope, err: err}
+		return &errSessionSelectionUnavailable{scope: scope, err: err}
 	}
 	meta.unavailable(err)
-	return read(ctx, nil)
+	_, err = read(ctx, nil)
+	return err
 }
 
 // isSelectionUnavailable reports a selection failure that is a state

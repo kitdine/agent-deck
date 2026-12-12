@@ -332,8 +332,23 @@ func (s *Store) reclaimSupersededInventories(ctx context.Context) error {
 // ReadSourceCoverage is stored-only. Legacy absence is unknown; SQL failures
 // are errors, never manufactured complete coverage.
 func (s *Store) ReadSourceCoverage(ctx context.Context) (SourceCoverage, error) {
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return SourceCoverage{}, err
+	}
+	defer tx.Rollback()
+	coverage, err := s.ReadSourceCoverageTx(ctx, tx)
+	if err != nil {
+		return SourceCoverage{}, err
+	}
+	return coverage, tx.Commit()
+}
+
+// ReadSourceCoverageTx shares this store's caller-owned read snapshot.
+// A head can finish without changing the events or their serving revision.
+func (s *Store) ReadSourceCoverageTx(ctx context.Context, tx *sql.Tx) (SourceCoverage, error) {
 	var present int
-	if err := s.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='domain_coverage_heads'`).Scan(&present); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='domain_coverage_heads'`).Scan(&present); err != nil {
 		return SourceCoverage{}, err
 	}
 	if present == 0 {
@@ -346,7 +361,7 @@ func (s *Store) ReadSourceCoverage(ctx context.Context) (SourceCoverage, error) 
 		epochTable = "session_index_generation"
 	}
 	query := fmt.Sprintf(`SELECT i.inventory_id,i.captured_at,i.source_count,i.state,(SELECT count(*) FROM source_domain_checkpoints c WHERE c.inventory_id=i.inventory_id AND c.state='complete' AND c.committed_end=c.captured_end) FROM domain_coverage_heads h JOIN inventory_runs i ON i.inventory_id=h.inventory_id JOIN %s g ON g.singleton=h.singleton AND g.epoch=i.epoch WHERE h.singleton=1`, epochTable)
-	err := s.DB.QueryRowContext(ctx, query).Scan(&coverage.InventoryID, &coverage.ObservedAt, &coverage.Sources, &runState, &coverage.Committed)
+	err := tx.QueryRowContext(ctx, query).Scan(&coverage.InventoryID, &coverage.ObservedAt, &coverage.Sources, &runState, &coverage.Committed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SourceCoverage{State: "unknown"}, nil
 	}

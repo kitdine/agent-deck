@@ -96,11 +96,39 @@ func validSignalClient(client string) bool {
 	return client == "" || client == "codex" || client == "claude" || client == "antigravity"
 }
 
-func (s *Service) Signals(ctx context.Context, options SignalOptions) (SignalReport, error) {
-	return s.signalsWithCost(ctx, options, nil)
+// A signal read binds its event source, pricing and turn queries together.
+// In a report none of them can acquire a second core connection.
+type signalQueries interface {
+	priceRowsQueryer
+	usageQueryer
 }
 
-func (s *Service) signalsWithCost(ctx context.Context, options SignalOptions, precomputed *ActivityCost) (SignalReport, error) {
+type signalRead struct {
+	db               signalQueries
+	events           func(context.Context, string, string) ([]storedEvent, error)
+	eventsRange      func(context.Context, time.Time, time.Time, string, string) ([]storedEvent, error)
+	foldActivityCost func(context.Context, []storedEvent, map[turnKey]turnCategory) (activityCostFold, error)
+}
+
+func (s *Service) signalReader() signalRead {
+	return signalRead{db: s.Store.DB, events: s.events, eventsRange: s.eventsRange, foldActivityCost: s.foldActivityCost}
+}
+
+func (r *ReportSnapshot) signalReader() signalRead {
+	return signalRead{db: r.read.tx, events: r.read.events, foldActivityCost: r.read.foldActivityCost, eventsRange: func(ctx context.Context, from, to time.Time, client, model string) ([]storedEvent, error) {
+		return r.read.eventsRangeFiltered(ctx, from, to, client, model, false)
+	}}
+}
+
+func (r *ReportSnapshot) Signals(ctx context.Context, options SignalOptions) (SignalReport, error) {
+	return r.signalReader().signalsWithCost(ctx, options, nil)
+}
+
+func (s *Service) Signals(ctx context.Context, options SignalOptions) (SignalReport, error) {
+	return s.signalReader().signalsWithCost(ctx, options, nil)
+}
+
+func (s signalRead) signalsWithCost(ctx context.Context, options SignalOptions, precomputed *ActivityCost) (SignalReport, error) {
 	if !options.From.Before(options.To) {
 		return SignalReport{}, fmt.Errorf("usage signals range must have from before to")
 	}
@@ -126,7 +154,7 @@ func (s *Service) signalsWithCost(ctx context.Context, options SignalOptions, pr
 			cost = *precomputed
 		} else {
 			var costErr error
-			cost, costErr = s.ActivityCostForScope(ctx, scope)
+			cost, costErr = s.activityCostForScope(ctx, scope)
 			if costErr != nil {
 				return SignalReport{}, costErr
 			}
@@ -138,7 +166,7 @@ func (s *Service) signalsWithCost(ctx context.Context, options SignalOptions, pr
 		report.Activity = &activity
 	}
 	if selected["workflow"] {
-		metrics, metricsErr := s.WorkflowMetrics(ctx, scope)
+		metrics, metricsErr := workflowMetrics(ctx, s.db, scope)
 		if metricsErr != nil {
 			return SignalReport{}, metricsErr
 		}
@@ -153,7 +181,7 @@ func (s *Service) signalsWithCost(ctx context.Context, options SignalOptions, pr
 		}
 	}
 	if selected["tooling"] {
-		tooling, toolingErr := s.ToolingSummary(ctx, scope)
+		tooling, toolingErr := toolingSummary(ctx, s.db, scope)
 		if toolingErr != nil {
 			return SignalReport{}, toolingErr
 		}
@@ -166,14 +194,31 @@ func (s *Service) signalsWithCost(ctx context.Context, options SignalOptions, pr
 // Usage events begin at the assistant response, while workflow and tooling are
 // scoped by the earlier user-message turn boundary.
 func (s *Service) EarliestSignalAt(ctx context.Context) (*time.Time, error) {
-	var raw sql.NullString
-	if err := s.Store.DB.QueryRowContext(ctx, `SELECT MIN(started_at) FROM usage_work_signals WHERE state=?`, signalStateClassified).Scan(&raw); err != nil {
+	return earliestSignalAt(ctx, s.Store.DB)
+}
+
+func (r *ReportSnapshot) EarliestSignalAt(ctx context.Context) (*time.Time, error) {
+	return earliestSignalAt(ctx, r.read.tx)
+}
+
+func earliestSignalAt(ctx context.Context, db usageQueryer) (*time.Time, error) {
+	// As in EarliestEventAt, use the index to bound the sort. A pending
+	// turn must not supply either the first second or the first instant.
+	const query = `WITH first_second(t) AS (
+		SELECT substr(MIN(started_at),1,19) FROM usage_work_signals WHERE state=?1
+	)
+	SELECT started_at FROM first_second JOIN usage_work_signals ON started_at BETWEEN t AND t||'Z'
+	WHERE state=?1 ORDER BY rtrim(started_at,'Z') LIMIT 1`
+	var raw string
+	if err := db.QueryRowContext(ctx, query, signalStateClassified).Scan(&raw); err == sql.ErrNoRows {
+		return nil, nil
+	} else if err != nil {
 		return nil, err
 	}
-	if !raw.Valid || raw.String == "" {
+	if raw == "" {
 		return nil, nil
 	}
-	at, err := time.Parse(time.RFC3339Nano, raw.String)
+	at, err := time.Parse(time.RFC3339Nano, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -257,11 +302,16 @@ func signalActivity(cost ActivityCost, includeSub bool, filter string) (SignalAc
 }
 
 func (s *Service) ToolingSummary(ctx context.Context, scope SignalScope) (SignalTooling, error) {
+	return toolingSummary(ctx, s.Store.DB, scope)
+}
+
+func toolingSummary(ctx context.Context, db priceRowsQueryer, scope SignalScope) (SignalTooling, error) {
+	window, bounds := usageTimeWindow("w.started_at", scope.From, scope.To)
 	query := `SELECT c.tool_kind,c.mcp_server,COUNT(*)
 FROM usage_tool_calls c
 JOIN usage_work_signals w ON w.client=c.client AND w.session_id=c.session_id AND w.turn_index=c.turn_index
-WHERE w.state=? AND w.started_at>=? AND w.started_at<?`
-	args := []any{signalStateClassified, scope.From.UTC().Format(time.RFC3339Nano), scope.To.UTC().Format(time.RFC3339Nano)}
+WHERE w.state=? AND ` + window
+	args := append([]any{signalStateClassified}, bounds...)
 	if scope.Client != "" {
 		query += ` AND w.client=?`
 		args = append(args, scope.Client)
@@ -282,7 +332,7 @@ WHERE w.state=? AND w.started_at>=? AND w.started_at<?`
 	} else {
 		query += ` GROUP BY c.tool_kind,c.mcp_server`
 	}
-	rows, err := s.Store.DB.QueryContext(ctx, query, args...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return SignalTooling{}, err
 	}
@@ -345,14 +395,22 @@ func knownSignalToolKind(value string) bool {
 }
 
 func (s *Service) SessionSignals(ctx context.Context, client, sessionID string) (SessionSignalSummary, bool, error) {
+	return s.signalReader().sessionSignals(ctx, client, sessionID)
+}
+
+func (r *ReportSnapshot) SessionSignals(ctx context.Context, client, sessionID string) (SessionSignalSummary, bool, error) {
+	return r.signalReader().sessionSignals(ctx, client, sessionID)
+}
+
+func (s signalRead) sessionSignals(ctx context.Context, client, sessionID string) (SessionSignalSummary, bool, error) {
 	var turns int
-	if err := s.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_work_signals WHERE state=? AND client=? AND session_id=?`, signalStateClassified, client, sessionID).Scan(&turns); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_work_signals WHERE state=? AND client=? AND session_id=?`, signalStateClassified, client, sessionID).Scan(&turns); err != nil {
 		return SessionSignalSummary{}, false, err
 	}
 	if turns == 0 {
 		return SessionSignalSummary{}, false, nil
 	}
-	category, err := s.SessionActivityCategory(ctx, client, sessionID)
+	category, err := s.sessionActivityCategory(ctx, client, sessionID)
 	if err != nil {
 		return SessionSignalSummary{}, false, err
 	}
@@ -362,11 +420,11 @@ func (s *Service) SessionSignals(ctx context.Context, client, sessionID string) 
 		Client:  client,
 		Session: sessionID,
 	}
-	metrics, err := s.WorkflowMetrics(ctx, scope)
+	metrics, err := workflowMetrics(ctx, s.db, scope)
 	if err != nil {
 		return SessionSignalSummary{}, false, err
 	}
-	tooling, err := s.ToolingSummary(ctx, scope)
+	tooling, err := toolingSummary(ctx, s.db, scope)
 	if err != nil {
 		return SessionSignalSummary{}, false, err
 	}

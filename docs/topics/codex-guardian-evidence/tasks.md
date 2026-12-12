@@ -30,7 +30,7 @@ updated: 2026-12-12
 | 5. `ledger-swap` | [x] | [x] |
 | 6. `scan-round` | [x] | [x] |
 | 7. `read-view` | [x] | [x] |
-| 8. `report-snapshot` | [ ] | [ ] |
+| 8. `report-snapshot` | [x] | [x] |
 | 9. `cache-guard` | [ ] | [ ] |
 | 10. `integration` | [ ] | [ ] |
 | 11. `compatibility` | [ ] | [ ] |

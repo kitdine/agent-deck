@@ -18,6 +18,48 @@ func (s *Service) ProjectedSignalsBatch(ctx context.Context, options []SignalOpt
 }
 
 func (s *Service) signalsBatch(ctx context.Context, options []SignalOptions, projected bool) ([]SignalReport, error) {
+	return s.signalReader().batch(ctx, options, func(from, to time.Time) ([]storedEvent, projectedPricing, error) {
+		if projected {
+			events, pricing, _, err := s.presentationInputs(ctx, from, to, s.now(), true)
+			return events, pricing, err
+		}
+		events, err := s.eventsRange(ctx, from, to, "", "")
+		if err != nil || len(events) == 0 {
+			return events, nil, err
+		}
+		read, err := s.openPricingRead(ctx, s.now())
+		if err != nil {
+			return nil, nil, err
+		}
+		// signalPrice uses the captured resolver and rules only. Release
+		// the connection before the standalone DB-backed signal queries.
+		defer read.tx.Rollback()
+		return events, read.signalPrice, nil
+	})
+}
+
+// SignalsBatch uses the report's projected calls, not a partition cache
+// whose coverage and generation might belong to a different snapshot.
+func (r *ReportSnapshot) SignalsBatch(ctx context.Context, options []SignalOptions) ([]SignalReport, error) {
+	return r.signalReader().batch(ctx, options, func(from, to time.Time) ([]storedEvent, projectedPricing, error) {
+		events, err := r.read.eventsRangeFiltered(ctx, from, to, "", "", false)
+		return events, r.read.signalPrice, err
+	})
+}
+
+func (read *pricingRead) signalPrice(event storedEvent) (eventAttribution, Result, *PricingReport, error) {
+	at, err := time.Parse(time.RFC3339Nano, event.EventAt)
+	if err != nil {
+		return eventAttribution{}, Result{}, nil, err
+	}
+	a, priced, err := read.price(event, at)
+	if err != nil {
+		return a, Result{}, nil, err
+	}
+	return a, priced.Legacy, pricingContribution(priced), legacyPricingError(priced)
+}
+
+func (s signalRead) batch(ctx context.Context, options []SignalOptions, load func(time.Time, time.Time) ([]storedEvent, projectedPricing, error)) ([]SignalReport, error) {
 	if len(options) == 0 {
 		return []SignalReport{}, nil
 	}
@@ -59,7 +101,7 @@ func (s *Service) signalsBatch(ctx context.Context, options []SignalOptions, pro
 	if !coveredUnion {
 		reports := make([]SignalReport, 0, len(options))
 		for _, o := range options {
-			report, err := s.Signals(ctx, o)
+			report, err := s.signalsWithCost(ctx, o, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -71,45 +113,20 @@ func (s *Service) signalsBatch(ctx context.Context, options []SignalOptions, pro
 	starts, ends := make([]string, len(options)), make([]string, len(options))
 	for i, o := range options {
 		folds[i] = newActivityCostFold()
-		starts[i] = o.From.UTC().Format(time.RFC3339Nano)
-		ends[i] = o.To.UTC().Format(time.RFC3339Nano)
+		starts[i] = usageTimeKey(o.From.UTC().Format(time.RFC3339Nano))
+		ends[i] = usageTimeKey(o.To.UTC().Format(time.RFC3339Nano))
 	}
 	if hasActivity {
-		var events []storedEvent
-		var pricing projectedPricing
-		var err error
-		if projected {
-			events, pricing, _, err = s.presentationInputs(ctx, from, to, s.now(), true)
-		} else {
-			events, err = s.eventsRange(ctx, from, to, "", "")
-		}
+		events, pricing, err := load(from, to)
 		if err != nil {
 			return nil, err
 		}
-		turns, err := classifiedTurns(ctx, s.Store.DB, "", "")
+		turns, err := classifiedTurns(ctx, s.db, "", "")
 		if err != nil {
 			return nil, err
 		}
 		// Preserve the existing empty-event path: no price access is required.
 		if len(events) > 0 {
-			if pricing == nil {
-				read, err := s.openPricingRead(ctx, s.now())
-				if err != nil {
-					return nil, err
-				}
-				defer read.tx.Rollback()
-				pricing = func(event storedEvent) (eventAttribution, Result, *PricingReport, error) {
-					at, err := time.Parse(time.RFC3339Nano, event.EventAt)
-					if err != nil {
-						return eventAttribution{}, Result{}, nil, err
-					}
-					a, priced, err := read.price(event, at)
-					if err != nil {
-						return a, Result{}, nil, err
-					}
-					return a, priced.Legacy, pricingContribution(priced), legacyPricingError(priced)
-				}
-			}
 			for _, event := range events {
 				if err := ctx.Err(); err != nil {
 					return nil, err
@@ -118,12 +135,12 @@ func (s *Service) signalsBatch(ctx context.Context, options []SignalOptions, pro
 				category, covered := turns[key]
 				covered = covered && event.TurnIndex > 0
 				selected := make([]int, 0, len(options))
+				at := usageTimeKey(event.EventAt)
 				for i, o := range options {
 					if !activityEnabled[i] {
 						continue
 					}
-					// Match eventsRange's SQL string comparisons and half-open boundaries.
-					if event.EventAt < starts[i] || event.EventAt >= ends[i] || (o.Client != "" && event.Client != o.Client) || !o.Sessions.Allows(event.Client, event.SessionID) {
+					if at < starts[i] || at >= ends[i] || (o.Client != "" && event.Client != o.Client) || !o.Sessions.Allows(event.Client, event.SessionID) {
 						continue
 					}
 					if o.Activity != "" && (!covered || (category.kind != o.Activity && category.sub != o.Activity)) {

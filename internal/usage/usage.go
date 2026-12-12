@@ -3309,6 +3309,44 @@ type storedEvent struct {
 	sessionEnd   sql.NullString
 }
 
+// ReportSnapshot is valid only during ReadReport's callback. All report
+// queries, including the independent signal families, use read.tx.
+type ReportSnapshot struct {
+	store *store.Store
+	read  *pricingRead
+	graph usageTreeRead
+}
+
+// ReadReport fixes one knowledge cutoff across tree retries. For a stats
+// report, pass its client selection so tree verification precedes projection.
+// Only publish the callback's result after this method returns successfully.
+func (s *Service) ReadReport(ctx context.Context, cutoff time.Time, stats *StatsOptions, visit func(*ReportSnapshot) error) error {
+	tree := stats != nil && (stats.Client == "" || stats.Client == "codex")
+	return rereadTree(func(attempt int) error {
+		read, graph, err := s.projectedReader().openWithTree(ctx, cutoff.UTC(), tree, attempt, nil)
+		if err != nil {
+			return err
+		}
+		defer read.tx.Rollback()
+		if err := visit(&ReportSnapshot{store: s.Store, read: read, graph: graph}); err != nil {
+			return err
+		}
+		return read.tx.Commit()
+	})
+}
+
+func (r *ReportSnapshot) SourceCoverage(ctx context.Context) (store.SourceCoverage, error) {
+	return r.store.ReadSourceCoverageTx(ctx, r.read.tx)
+}
+
+func (r *ReportSnapshot) EarliestEventAt(ctx context.Context) (*time.Time, error) {
+	return r.read.earliestOccurrence(ctx)
+}
+
+func (r *ReportSnapshot) SummaryRange(ctx context.Context, from, to time.Time) (Summary, error) {
+	return r.read.summaryRange(ctx, InvocationPricingFilter{From: from, To: to, occurrences: true})
+}
+
 func (s *Service) Summary(ctx context.Context) (Summary, error) {
 	return s.SummaryRange(ctx, time.Time{}, time.Time{})
 }
@@ -3319,9 +3357,27 @@ func (s *Service) SummaryRange(ctx context.Context, from, to time.Time) (Summary
 		return Summary{}, err
 	}
 	defer read.tx.Rollback()
+	out, err := read.summaryRange(ctx, InvocationPricingFilter{From: from, To: to})
+	if err != nil {
+		return Summary{}, err
+	}
+	return out, read.tx.Commit()
+}
+
+func (read *pricingRead) summaryRange(ctx context.Context, filter InvocationPricingFilter) (Summary, error) {
 	summary := newUsageSummaryBuilder()
 	var prices pricingReportFold
-	err = read.visit(ctx, InvocationPricingFilter{From: from, To: to}, func(event storedEvent, at time.Time) error {
+	err := read.visit(ctx, filter, func(event storedEvent, at time.Time) error {
+		if filter.occurrences {
+			_, measured, warning := codexEventScope(event)
+			if warning != "" && !summary.warned[warning] {
+				summary.warned[warning] = true
+				summary.summary.Warnings = append(summary.summary.Warnings, warning)
+			}
+			if !measured {
+				return nil
+			}
+		}
 		a, priced, err := read.price(event, at)
 		if err != nil {
 			return err
@@ -3338,18 +3394,24 @@ func (s *Service) SummaryRange(ctx context.Context, from, to time.Time) (Summary
 	}
 	out := summary.finish()
 	out.Pricing = prices.result(read.rules.digest)
-	return out, read.tx.Commit()
+	return out, nil
 }
 
 func (s *Service) EarliestEventAt(ctx context.Context) (*time.Time, error) {
-	var raw sql.NullString
-	if err := s.Store.DB.QueryRowContext(ctx, `SELECT MIN(event_at) FROM usage_events`).Scan(&raw); err != nil {
+	// The indexed MIN identifies the first second only. Within that second
+	// compare the full time keys and return the original timestamp.
+	const query = `WITH first_second(t) AS (
+		SELECT substr(MIN(event_at),1,19) FROM usage_events
+	)
+	SELECT event_at FROM first_second JOIN usage_events ON event_at BETWEEN t AND t||'Z'
+	ORDER BY rtrim(event_at,'Z') LIMIT 1`
+	var raw string
+	if err := s.Store.DB.QueryRowContext(ctx, query).Scan(&raw); err == sql.ErrNoRows {
+		return nil, nil
+	} else if err != nil {
 		return nil, err
 	}
-	if !raw.Valid {
-		return nil, nil
-	}
-	at, err := time.Parse(time.RFC3339Nano, raw.String)
+	at, err := time.Parse(time.RFC3339Nano, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -3375,6 +3437,27 @@ type statsSessionAccumulator struct {
 	firstAt, lastAt string
 }
 
+// Stored UTC RFC3339Nano timestamps are sortable after removing the final
+// Z: a whole second (or a shorter fraction) must precede its extensions.
+func usageTimeKey(at string) string {
+	return strings.TrimSuffix(at, "Z")
+}
+
+// Keep the indexed range on the original column. A whole-second bound
+// without Z already includes/excludes every instant of that second. At
+// fractional bounds compare the full keys as well, without SQLite date
+// conversion (which would lose nanoseconds). Column names are SQL literals.
+func usageTimeWindow(column string, from, to time.Time) (string, []any) {
+	start, end := usageTimeKey(from.UTC().Format(time.RFC3339Nano)), usageTimeKey(to.UTC().Format(time.RFC3339Nano))
+	const seconds = len("2006-01-02T15:04:05")
+	if from.Nanosecond() == 0 && to.Nanosecond() == 0 {
+		return column + ">=? AND " + column + "<?", []any{start, end}
+	}
+	key := "rtrim(" + column + ",'Z')"
+	return column + ">=? AND " + column + "<=? AND " + key + ">=? AND " + key + "<?",
+		[]any{start[:seconds], end[:seconds] + "Z", start, end}
+}
+
 type statsModelActivityAccumulator struct {
 	sessions                                  map[string]struct{}
 	days                                      map[string]struct{}
@@ -3395,10 +3478,10 @@ func (a *statsModelActivityAccumulator) observe(client, sessionID, at string, lo
 	canonical := parsed.UTC().Format(time.RFC3339Nano)
 	a.sessions[client+"\x00"+sessionID] = struct{}{}
 	a.days[parsed.In(location).Format("2006-01-02")] = struct{}{}
-	if a.firstAt == "" || canonical < a.firstAt {
+	if a.firstAt == "" || usageTimeKey(canonical) < usageTimeKey(a.firstAt) {
 		a.firstAt = canonical
 	}
-	if canonical > a.lastAt {
+	if usageTimeKey(canonical) > usageTimeKey(a.lastAt) {
 		a.lastAt = canonical
 	}
 	return nil
@@ -4303,31 +4386,46 @@ func (s *Service) Stats(ctx context.Context, options StatsOptions) (StatsReport,
 	return report, err
 }
 
-func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt int) (StatsReport, error) {
-	location := options.Location
-	if location == nil {
-		location = time.Local
-	}
+func validateStatsOptions(options StatsOptions) error {
 	if !options.From.Before(options.To) {
-		return StatsReport{}, errors.New("usage stats range must have from before to")
+		return errors.New("usage stats range must have from before to")
 	}
 	if options.GroupBy != "hour" && options.GroupBy != "day" && options.GroupBy != "week" && options.GroupBy != "month" {
-		return StatsReport{}, fmt.Errorf("invalid usage stats group-by %q", options.GroupBy)
+		return fmt.Errorf("invalid usage stats group-by %q", options.GroupBy)
 	}
 	if options.Metric != "tokens" && options.Metric != "cost" && options.Metric != "sessions" {
-		return StatsReport{}, fmt.Errorf("invalid usage stats metric %q", options.Metric)
+		return fmt.Errorf("invalid usage stats metric %q", options.Metric)
 	}
-	read, err := s.openPricingRead(ctx, s.now())
+	return nil
+}
+
+func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt int) (StatsReport, error) {
+	if err := validateStatsOptions(options); err != nil {
+		return StatsReport{}, err
+	}
+	read, graph, err := s.storedReader().openWithTree(ctx, s.now(), options.Client == "" || options.Client == "codex", attempt, nil)
 	if err != nil {
 		return StatsReport{}, err
 	}
 	defer read.tx.Rollback()
-	var graph usageTreeRead
-	if options.Client == "" || options.Client == "codex" {
-		graph, err = s.readVerifiedTree(ctx, read, attempt, nil)
-		if err != nil {
-			return StatsReport{}, err
-		}
+	report, err := read.stats(ctx, options, graph)
+	if err != nil {
+		return StatsReport{}, err
+	}
+	return report, read.tx.Commit()
+}
+
+func (r *ReportSnapshot) Stats(ctx context.Context, options StatsOptions) (StatsReport, error) {
+	if err := validateStatsOptions(options); err != nil {
+		return StatsReport{}, err
+	}
+	return r.read.stats(ctx, options, r.graph)
+}
+
+func (read *pricingRead) stats(ctx context.Context, options StatsOptions, graph usageTreeRead) (StatsReport, error) {
+	location := options.Location
+	if location == nil {
+		location = time.Local
 	}
 	ruleSet := read.rules.digest
 	timeline := read.resolver.timeline
@@ -4340,7 +4438,7 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 	sessions := map[string]*statsSessionAccumulator{}
 	modelActivity := map[string]*statsModelActivityAccumulator{}
 	activity := map[[2]int]*statsAccumulator{}
-	err = read.visit(ctx, InvocationPricingFilter{From: options.From, To: options.To, Client: options.Client, occurrences: true}, func(event storedEvent, at time.Time) error {
+	err := read.visit(ctx, InvocationPricingFilter{From: options.From, To: options.To, Client: options.Client, occurrences: true}, func(event storedEvent, at time.Time) error {
 		if !options.Sessions.Allows(event.Client, event.SessionID) {
 			return nil
 		}
@@ -4420,10 +4518,10 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 			}
 			own.pricing.add(projection)
 			own.models[event.Model] = struct{}{}
-			if own.firstAt == "" || event.EventAt < own.firstAt {
+			if own.firstAt == "" || usageTimeKey(event.EventAt) < usageTimeKey(own.firstAt) {
 				own.firstAt = event.EventAt
 			}
-			if event.EventAt > own.lastAt {
+			if usageTimeKey(event.EventAt) > usageTimeKey(own.lastAt) {
 				own.lastAt = event.EventAt
 			}
 			if err = modelActivity[modelKey].observe(event.Client, event.SessionID, event.EventAt, location); err != nil {
@@ -4435,8 +4533,8 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 	if err != nil {
 		return StatsReport{}, err
 	}
-	toolQuery := `SELECT t.client,t.session_id,t.model,t.tool_name,t.started_at,t.status,t.duration_ms,us.first_at FROM usage_tool_calls t LEFT JOIN usage_sessions us ON us.client=t.client AND us.session_id=t.session_id WHERE t.started_at>=? AND t.started_at<?`
-	toolArgs := []any{options.From.UTC().Format(time.RFC3339Nano), options.To.UTC().Format(time.RFC3339Nano)}
+	window, toolArgs := usageTimeWindow("t.started_at", options.From, options.To)
+	toolQuery := `SELECT t.client,t.session_id,t.model,t.tool_name,t.started_at,t.status,t.duration_ms,us.first_at FROM usage_tool_calls t LEFT JOIN usage_sessions us ON us.client=t.client AND us.session_id=t.session_id WHERE ` + window
 	if options.Client != "" {
 		toolQuery += ` AND t.client=?`
 		toolArgs = append(toolArgs, options.Client)
@@ -4445,7 +4543,7 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 		toolQuery += ` AND t.model=?`
 		toolArgs = append(toolArgs, options.Model)
 	}
-	toolQuery += ` ORDER BY t.started_at,t.activity_key`
+	toolQuery += ` ORDER BY rtrim(t.started_at,'Z'),t.activity_key`
 	toolRows, err := read.tx.QueryContext(ctx, toolQuery, toolArgs...)
 	if err != nil {
 		return StatsReport{}, err
@@ -4463,7 +4561,7 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 		}
 		if options.Provider != "" {
 			// Unlike token events, tool calls have no run binding; use the session-start snapshot as a session-level approximation.
-			provider, providerErr := runtimeProviderAt(timeline, client, sessionStart)
+			provider, providerErr := runtimeProviderAt(timeline, client, read.toolSessionStart(client, sessionID, sessionStart))
 			if providerErr != nil {
 				toolRows.Close()
 				return StatsReport{}, providerErr
@@ -4664,7 +4762,7 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 		report.Warnings = append(report.Warnings, warning)
 	}
 	sort.Strings(report.Warnings)
-	return report, read.tx.Commit()
+	return report, nil
 }
 
 func (s *Service) Sessions(ctx context.Context) ([]SessionSummary, error) {
@@ -4723,9 +4821,9 @@ func (s *Service) eventsRangeFiltered(ctx context.Context, from, to time.Time, c
 		return nil, err
 	}
 	query := requestEventSelect(supported)
-	where := append([]string{"e.event_at>=?", "e.event_at<?"}, invocationReadClauses(supported, false)...)
+	window, args := usageTimeWindow("e.event_at", from, to)
+	where := append([]string{window}, invocationReadClauses(supported, false)...)
 	query += " WHERE " + strings.Join(where, " AND ")
-	args := []any{from.UTC().Format(time.RFC3339Nano), to.UTC().Format(time.RFC3339Nano)}
 	if client != "" || exact {
 		query += ` AND e.client=?`
 		args = append(args, client)

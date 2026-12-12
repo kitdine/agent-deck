@@ -69,11 +69,15 @@ type workflowFile struct {
 
 // WorkflowMetrics computes Decision 6's five metrics over one scope.
 func (s *Service) WorkflowMetrics(ctx context.Context, scope SignalScope) (WorkflowMetrics, error) {
-	sessionStarts, err := s.workflowSessionStarts(ctx, scope)
+	return workflowMetrics(ctx, s.Store.DB, scope)
+}
+
+func workflowMetrics(ctx context.Context, db priceRowsQueryer, scope SignalScope) (WorkflowMetrics, error) {
+	sessionStarts, err := workflowSessionStarts(ctx, db, scope)
 	if err != nil {
 		return WorkflowMetrics{}, err
 	}
-	calls, err := s.workflowCalls(ctx, scope)
+	calls, err := workflowCalls(ctx, db, scope)
 	if err != nil {
 		return WorkflowMetrics{}, err
 	}
@@ -87,7 +91,7 @@ func (s *Service) WorkflowMetrics(ctx context.Context, scope SignalScope) (Workf
 
 	for _, call := range calls {
 		if call.toolKind == toolKindEdit || len(call.files) > 0 {
-			if at, seen := firstEdit[call.sessionKey]; !seen || call.startedAt < at {
+			if at, seen := firstEdit[call.sessionKey]; !seen || usageTimeKey(call.startedAt) < usageTimeKey(at) {
 				firstEdit[call.sessionKey] = call.startedAt
 			}
 		}
@@ -251,9 +255,12 @@ func workflowSessionKey(client, session string) string {
 // workflowSessionStarts returns each in-scope session's first classified turn
 // time, keyed by client and session. It is both the denominator of
 // `edits_per_session` and the origin `first_edit_seconds` measures from.
-func (s *Service) workflowSessionStarts(ctx context.Context, scope SignalScope) (map[string]string, error) {
-	query := `SELECT client,session_id,MIN(started_at) FROM usage_work_signals WHERE state=? AND started_at>=? AND started_at<?`
-	args := []any{signalStateClassified, scope.From.UTC().Format(time.RFC3339Nano), scope.To.UTC().Format(time.RFC3339Nano)}
+func workflowSessionStarts(ctx context.Context, db priceRowsQueryer, scope SignalScope) (map[string]string, error) {
+	window, bounds := usageTimeWindow("started_at", scope.From, scope.To)
+	// With a single MIN, SQLite returns the original started_at of its
+	// minimum row. Keep that value intact for medianFirstEditSeconds.
+	query := `SELECT client,session_id,started_at FROM (SELECT client,session_id,started_at,MIN(rtrim(started_at,'Z')) FROM usage_work_signals WHERE state=? AND ` + window
+	args := append([]any{signalStateClassified}, bounds...)
 	if scope.Client != "" {
 		query += ` AND client=?`
 		args = append(args, scope.Client)
@@ -266,8 +273,8 @@ func (s *Service) workflowSessionStarts(ctx context.Context, scope SignalScope) 
 		query += ` AND (activity_kind=? OR activity_sub=?)`
 		args = append(args, scope.Activity, scope.Activity)
 	}
-	query += ` GROUP BY client,session_id`
-	rows, err := s.Store.DB.QueryContext(ctx, query, args...)
+	query += ` GROUP BY client,session_id)`
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -293,13 +300,14 @@ func (s *Service) workflowSessionStarts(ctx context.Context, scope SignalScope) 
 // turn with no classified row contributes no call, however many tool rows it
 // already has. The left join to `usage_tool_files` keeps calls that wrote
 // nothing in the stream, because they can still be the barrier a rework needs.
-func (s *Service) workflowCalls(ctx context.Context, scope SignalScope) ([]workflowCall, error) {
+func workflowCalls(ctx context.Context, db priceRowsQueryer, scope SignalScope) ([]workflowCall, error) {
+	window, bounds := usageTimeWindow("w.started_at", scope.From, scope.To)
 	query := `SELECT c.client,c.session_id,c.activity_key,c.tool_name,c.tool_kind,c.started_at,c.command_read,f.path_digest,f.base_name
 FROM usage_tool_calls c
 JOIN usage_work_signals w ON w.client=c.client AND w.session_id=c.session_id AND w.turn_index=c.turn_index
 LEFT JOIN usage_tool_files f ON f.activity_key=c.activity_key AND f.wrote=1
-WHERE w.state=? AND w.started_at>=? AND w.started_at<?`
-	args := []any{signalStateClassified, scope.From.UTC().Format(time.RFC3339Nano), scope.To.UTC().Format(time.RFC3339Nano)}
+WHERE w.state=? AND ` + window
+	args := append([]any{signalStateClassified}, bounds...)
 	if scope.Client != "" {
 		query += ` AND w.client=?`
 		args = append(args, scope.Client)
@@ -312,8 +320,8 @@ WHERE w.state=? AND w.started_at>=? AND w.started_at<?`
 		query += ` AND (w.activity_kind=? OR w.activity_sub=?)`
 		args = append(args, scope.Activity, scope.Activity)
 	}
-	query += ` ORDER BY c.started_at,c.source_offset,c.activity_key,f.path_digest`
-	rows, err := s.Store.DB.QueryContext(ctx, query, args...)
+	query += ` ORDER BY rtrim(c.started_at,'Z'),c.source_offset,c.activity_key,f.path_digest`
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
