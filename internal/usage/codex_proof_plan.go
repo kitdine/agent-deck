@@ -866,7 +866,7 @@ func (item *preparedSource) readProofLines(ctx context.Context, s *Service, offs
 	if src.Compressed() {
 		var readErr error
 		next := 0
-		capture, err := ingest.ReadRollout(ctx, src, func(path string) (io.ReadCloser, error) { return s.open(path) }, 0, nil, nil, func(r ingest.Record) {
+		capture, decoded, err := ingest.ReadRolloutCounted(ctx, src, func(path string) (io.ReadCloser, error) { return s.open(path) }, 0, nil, nil, func(r ingest.Record) {
 			if readErr != nil || next == len(offsets) || r.Offset < offsets[next] {
 				return
 			}
@@ -877,6 +877,7 @@ func (item *preparedSource) readProofLines(ctx context.Context, s *Service, offs
 			readErr = item.addProofLine(item.supplement.targets[r.Offset], r.Value)
 			next++
 		})
+		item.readBytes += decoded
 		if err != nil {
 			return err
 		}
@@ -886,7 +887,6 @@ func (item *preparedSource) readProofLines(ctx context.Context, s *Service, offs
 		if next != len(offsets) || capture.Cursor != cp.cursor || !ingest.MatchPrefix(cp.hash, capture.Complete, false) {
 			return ingest.ErrSourceChanged
 		}
-		item.readBytes = capture.Cursor
 		item.validateCaptured = func() error { return ingest.SourceFailure(src, capture.Validate()) }
 		return nil
 	}

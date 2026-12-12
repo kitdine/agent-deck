@@ -327,7 +327,17 @@ func ReadRollout(ctx context.Context, src Source, open func(string) (io.ReadClos
 
 func readRollout(ctx context.Context, src Source, open func(string) (io.ReadCloser, error), prior int64,
 	partial []byte, verify func(PrefixProof) bool, consume func(Record), decodedLimit int64) (RolloutCapture, error) {
-	return readRolloutRecords(ctx, src, open, prior, partial, verify, consume, decodedLimit, nil)
+	return readRolloutRecords(ctx, src, open, prior, partial, verify, consume, decodedLimit, nil, nil)
+}
+
+// ReadRolloutCounted also reports bytes delivered to the buffered reader,
+// including read-ahead and incomplete records. A rejected prefix can cost
+// bytes even though it returns no usable capture.
+func ReadRolloutCounted(ctx context.Context, src Source, open func(string) (io.ReadCloser, error), prior int64,
+	partial []byte, verify func(PrefixProof) bool, consume func(Record)) (RolloutCapture, int64, error) {
+	var decoded int64
+	capture, err := readRolloutRecords(ctx, src, open, prior, partial, verify, consume, rolloutLimit, nil, &decoded)
+	return capture, decoded, err
 }
 
 // ReadRolloutWithPrefix visits complete records on both sides of a committed
@@ -340,18 +350,13 @@ func ReadRolloutWithPrefix(ctx context.Context, src Source, open func(string) (i
 	if prior <= 0 || verify == nil || prefix == nil {
 		return RolloutCapture{}, 0, ErrRolloutPrefix
 	}
-	visit := &rolloutPrefixVisit{consume: prefix}
-	capture, err := readRolloutRecords(ctx, src, open, prior, nil, verify, suffix, rolloutLimit, visit)
-	return capture, visit.decoded, err
-}
-
-type rolloutPrefixVisit struct {
-	consume func(Record)
-	decoded int64
+	var decoded int64
+	capture, err := readRolloutRecords(ctx, src, open, prior, nil, verify, suffix, rolloutLimit, prefix, &decoded)
+	return capture, decoded, err
 }
 
 func readRolloutRecords(ctx context.Context, src Source, open func(string) (io.ReadCloser, error), prior int64,
-	partial []byte, verify func(PrefixProof) bool, consume func(Record), decodedLimit int64, visit *rolloutPrefixVisit) (RolloutCapture, error) {
+	partial []byte, verify func(PrefixProof) bool, consume func(Record), decodedLimit int64, prefix func(Record), delivered *int64) (RolloutCapture, error) {
 	if err := validateRolloutObservation(src); err != nil {
 		return RolloutCapture{}, err
 	}
@@ -388,12 +393,14 @@ func readRolloutRecords(ctx context.Context, src Source, open func(string) (io.R
 		input = io.NewSectionReader(readerAt, 0, src.Size)
 	}
 	decoded := &rolloutInput{ctx: ctx, src: input, left: limit}
+	if delivered != nil {
+		defer func() { *delivered = limit - decoded.left }()
+	}
 	reader := bufio.NewReaderSize(decoded, 64<<10)
 	digest := newPrefixDigest()
 	offset := prior - int64(len(partial))
-	if visit != nil {
+	if prefix != nil {
 		offset = 0
-		defer func() { visit.decoded = limit - decoded.left }()
 	} else if verify != nil {
 		if _, err := io.CopyN(digest, reader, prior); err != nil {
 			if errors.Is(err, io.EOF) {
@@ -418,11 +425,11 @@ func readRolloutRecords(ctx context.Context, src Source, open func(string) (io.R
 			}
 			end := offset + int64(len(line))
 			handle := consume
-			if visit != nil && offset < prior {
+			if prefix != nil && offset < prior {
 				if end > prior || end == prior && !verify(digest.proof()) {
 					return RolloutCapture{}, ErrRolloutPrefix
 				}
-				handle = visit.consume
+				handle = prefix
 			}
 			if handle != nil {
 				var value map[string]any
@@ -442,7 +449,7 @@ func readRolloutRecords(ctx context.Context, src Source, open func(string) (io.R
 			if !src.Compressed() && end != src.Size {
 				return RolloutCapture{}, ErrSourceChanged
 			}
-			if visit != nil && offset < prior {
+			if prefix != nil && offset < prior {
 				return RolloutCapture{}, ErrRolloutPrefix
 			}
 			validate := func() error { return validateRolloutCapture(ctx, src, whole.Digest) }

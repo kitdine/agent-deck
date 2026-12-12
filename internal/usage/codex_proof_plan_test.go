@@ -88,6 +88,41 @@ func proofPair(t *testing.T, s *Service) (string, string) {
 
 func TestGuardianProofReadBudget(t *testing.T) {
 	ctx := t.Context()
+	t.Run("compressed reset with partial tail", func(t *testing.T) {
+		s := identityService(t)
+		path := treePath(s, "mutated")
+		original := rolloutMeta(childThread) + rolloutUsage(childThread, 1, 10, "obsoleteprompt")
+		writeRolloutBytes(t, path, []byte(original))
+		scanFacts(t, s)
+		prior := proofCheckpoint(t, s, path).cursor
+
+		// As in the compressed rollout reset and partial-record tests,
+		// change the old usage and stop partway through the next message.
+		replacement := rolloutMeta(childThread) + rolloutUsage(childThread, 1, 25, "currentpromptx")
+		next := rolloutUsage(childThread, 2, 20, "nextprompt")
+		raw := replacement + next[:strings.IndexByte(next, '\n')+5]
+		frame := rolloutEncoder(t).EncodeAll([]byte(raw), nil)
+		writeRolloutBytes(t, path+".zst", frame)
+		removeRollout(t, path)
+		reads := countProofReads(s)
+		_, plan := proofInventory(t, s)
+		item, err := s.prepareSourceForPlan(ctx, plan.sources[path].entry, false, nil, codexReplayEvidence{}, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer item.close()
+		count := reads[path+".zst"]
+		cursor := int64(strings.LastIndexByte(raw, '\n') + 1)
+		if !item.sourceMutated || item.r["source_resets"] != 1 || item.cursor != cursor || len(item.events) != 1 || item.events[0].Tokens["input_tokens"] != 25 {
+			t.Fatalf("reset: cursor=%d events=%d stats=%v", item.cursor, len(item.events), item.r)
+		}
+		// This small frame fits in a single buffered read. The failed
+		// prefix check already received the tail before the reset replay.
+		if count == nil || count.opens != 2 || count.bytes != 2*int64(len(frame)) || item.readBytes != 2*int64(len(raw)) {
+			t.Fatalf("prior=%d cursor=%d decoded per pass=%d charged=%d reads=%+v", prior, cursor, len(raw), item.readBytes, count)
+		}
+		t.Logf("prior=%d cursor=%d decoded per pass=%d charged=%d opens=%d physical=%d", prior, cursor, len(raw), item.readBytes, count.opens, count.bytes)
+	})
 	for _, kind := range []string{"plain", "compressed"} {
 		t.Run(kind, func(t *testing.T) {
 			s := codexTreeService(t)
@@ -97,13 +132,18 @@ func TestGuardianProofReadBudget(t *testing.T) {
 			padding := strings.Repeat("{\"type\":\"world_state\"}\n", 600)
 			appendSource(t, parent, treeGuardian(t, "retry", "root", "gpt-5.4", 200), padding)
 			appendSource(t, child, treeUsage(t, treeChild, treeParent, "execution-turn", "root", "retry", "gpt-5.4", treeTokens(200, 10, 10), nil), padding)
+			var tail string
 			if kind == "compressed" {
+				tail = treeGuardian(t, "later", "root", "gpt-5.4", 100)
 				encoder := rolloutEncoder(t)
 				for _, path := range []string{child, parent} {
 					raw, err := os.ReadFile(path)
 					if err != nil {
 						t.Fatal(err)
 					}
+					if path == parent {
+						raw = append(raw, tail...)
+					} // No newline, so no additional endpoint.
 					writeRolloutBytes(t, path+".zst", encoder.EncodeAll(raw, nil))
 					removeRollout(t, path)
 				}
@@ -146,11 +186,15 @@ func TestGuardianProofReadBudget(t *testing.T) {
 				}
 				physical := item.entry.source().PhysicalPath()
 				count := reads[physical]
-				if count == nil || count.opens != 1 || count.bytes <= 0 || kind == "plain" && (count.bytes >= item.cursor/2 || count.bytes != item.readBytes) ||
-					kind == "compressed" && (count.bytes != item.entry.Size || item.readBytes != item.cursor) {
-					t.Fatalf("%s count=%+v cursor=%d size=%d charged=%d", kind, count, item.cursor, item.entry.Size, item.readBytes)
+				decoded := item.cursor
+				if item.entry.Path == parent {
+					decoded += int64(len(tail))
 				}
-				t.Logf("%s %s opens=%d physical=%d logical charge=%d", kind, item.proof.Members[codexDigest("response")][0].Candidate.Kind, count.opens, count.bytes, item.readBytes)
+				if count == nil || count.opens != 1 || count.bytes <= 0 || kind == "plain" && (count.bytes >= item.cursor/2 || count.bytes != item.readBytes) ||
+					kind == "compressed" && (count.bytes != item.entry.Size || item.readBytes != decoded) {
+					t.Fatalf("%s count=%+v cursor=%d size=%d decoded=%d charged=%d", kind, count, item.cursor, item.entry.Size, decoded, item.readBytes)
+				}
+				t.Logf("%s %s opens=%d physical=%d cursor=%d logical charge=%d", kind, item.proof.Members[codexDigest("response")][0].Candidate.Kind, count.opens, count.bytes, item.cursor, item.readBytes)
 				return nil
 			})
 			if err != nil || calls != 2 || len(reads) != 2 || !slices.Equal(treeLedger(t, s), before) {

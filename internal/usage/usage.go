@@ -1523,12 +1523,12 @@ func (s *Service) prepareSourceForPlan(ctx context.Context, entry InventoryEntry
 			if reduce {
 				consumeRecord = consumeSuffix
 			}
-			capture, err := ingest.ReadRollout(ctx, entry.source(), func(path string) (io.ReadCloser, error) {
-				return s.open(path)
-			}, prior, nil, verify, consumeRecord)
-			if plan != nil {
-				p.readBytes += capture.Cursor
+			open := func(path string) (io.ReadCloser, error) { return s.open(path) }
+			if plan == nil {
+				return ingest.ReadRollout(ctx, entry.source(), open, prior, nil, verify, consumeRecord)
 			}
+			capture, decoded, err := ingest.ReadRolloutCounted(ctx, entry.source(), open, prior, nil, verify, consumeRecord)
+			p.readBytes += decoded
 			return capture, err
 		}
 		var capture ingest.RolloutCapture
