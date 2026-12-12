@@ -2,6 +2,7 @@ package usage
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +13,45 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/store"
 )
+
+func TestProjectedPresentationRejectsSupersededPlan(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	f := newTreeFixture(t, true)
+	s := f.service
+	writeTreeUsageOwner(t, s, "parent", treeParent, "", "turn", 42)
+	f.scan(t)
+	s.Store.DB.SetMaxOpenConns(1)
+	at := pricingTime(treeAt)
+	now := at.Add(time.Minute)
+	if _, err := s.ProjectedPresentation(ctx, now, time.UTC); err != nil {
+		t.Fatal(err)
+	}
+	day := localDateStart(now, time.UTC)
+	plan, err := s.preparePresentationPartitions(ctx, day, day.AddDate(0, 0, 1))
+	if err != nil || len(plan.partitions) != 1 || plan.partitions[0].Dirty ||
+		plan.partitions[0].ActiveRevision != plan.partitions[0].Revision {
+		t.Fatalf("expected a warm partition: %v", err)
+	}
+
+	// A provider selection invalidates pricing before the next flush
+	// changes any physical partition. The old plan must not be relabelled
+	// with the new pricing snapshot's metadata.
+	if err := s.Store.RecordSelection(ctx, store.Selection{Client: "codex", ProviderName: "official", MultiplierSnapshot: "1", SelectedAt: at.Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store.CheckUsagePartitions(ctx, plan.from, plan.to, plan.partitions); err != nil {
+		t.Fatalf("the partition alone should still match: %v", err)
+	}
+	read, graph, err := s.storedReader().openWithTree(ctx, now, true, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.tx.Rollback()
+	if _, _, _, err := s.partitionInputs(ctx, read, graph, plan, now); !errors.Is(err, store.ErrUsagePartitionChanged) {
+		t.Fatalf("superseded plan accepted by a newer pricing snapshot: %v", err)
+	}
+}
 
 func TestGuardianPartitionDependencies(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)

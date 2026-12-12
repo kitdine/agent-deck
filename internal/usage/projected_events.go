@@ -171,7 +171,9 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 	if err == nil {
 		err = read.tx.Commit()
 	}
-	if err == nil && plan != nil {
+	// A standalone read with nothing to publish is complete at the
+	// verified snapshot. Later commits belong to the next read.
+	if err == nil && plan != nil && len(plan.writes) != 0 {
 		err = plan.publish(ctx, s.Store)
 	}
 	return events, pricing, window, err
@@ -210,10 +212,14 @@ type presentationPartitions struct {
 	writes     []store.UsagePartition
 }
 
-// Dirty revisions coalesce. Clear them all before opening the report, then
-// check the entire key set and publish only after releasing its connection.
+// Dirty revisions coalesce. Clear them all before opening the report,
+// retaining the metadata revision that preceded the partition listing.
 func (s *Service) preparePresentationPartitions(ctx context.Context, from, to time.Time) (*presentationPartitions, error) {
 	if err := s.Store.FlushUsagePartitionInvalidations(ctx); err != nil {
+		return nil, err
+	}
+	metadata, err := s.Store.UsageProjectionMetadataRevision(ctx)
+	if err != nil {
 		return nil, err
 	}
 	partitions, err := s.Store.UsagePartitions(ctx, from, to)
@@ -229,7 +235,45 @@ func (s *Service) preparePresentationPartitions(ctx context.Context, from, to ti
 			partitions[i].Revision = revision
 		}
 	}
-	return &presentationPartitions{from: from, to: to, partitions: partitions}, nil
+	return &presentationPartitions{from: from, to: to, partitions: partitions, revision: metadata}, nil
+}
+
+// The payloads were fetched before the pricing transaction. Validate the
+// whole ordered key set against that transaction, including new days and
+// unflushed invalidations. The Store publication checks use a live connection.
+func (plan *presentationPartitions) checkSnapshot(ctx context.Context, read *pricingRead) error {
+	var pending bool
+	if err := read.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_derived_invalidations)`).Scan(&pending); err != nil {
+		return err
+	}
+	if pending || read.revision != plan.revision {
+		return store.ErrUsagePartitionChanged
+	}
+	rows, err := read.tx.QueryContext(ctx, `SELECT client,model,day,revision,dirty FROM usage_derived_partitions
+WHERE day>=? AND day<=? ORDER BY day,client,model`, plan.from.UTC().Format(time.DateOnly), plan.to.UTC().Format(time.DateOnly))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	expected := plan.partitions
+	for rows.Next() {
+		var p store.UsagePartition
+		if err := rows.Scan(&p.Client, &p.Model, &p.Day, &p.Revision, &p.Dirty); err != nil {
+			return err
+		}
+		if p.Dirty || len(expected) == 0 || p.Client != expected[0].Client || p.Model != expected[0].Model ||
+			p.Day != expected[0].Day || p.Revision != expected[0].Revision {
+			return store.ErrUsagePartitionChanged
+		}
+		expected = expected[1:]
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(expected) != 0 {
+		return store.ErrUsagePartitionChanged
+	}
+	return nil
 }
 
 func (plan *presentationPartitions) publish(ctx context.Context, db *store.Store) error {
@@ -264,7 +308,9 @@ func (s *Service) partitionInputs(ctx context.Context, read *pricingRead, graph 
 	window := read.rules.presentationWindow()
 	treeWarnings := map[string]bool{}
 	from, to, partitions := plan.from, plan.to, plan.partitions
-	plan.revision = read.revision
+	if err := plan.checkSnapshot(ctx, read); err != nil {
+		return nil, nil, window, err
+	}
 	// Bind the key to the same snapshot as the event stream. Both the
 	// standalone and report readers must use the projected dependencies
 	// whenever they consume a projected stream.
