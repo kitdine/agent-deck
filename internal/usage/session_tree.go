@@ -492,28 +492,25 @@ func (l *treeLedgerRead) projection(key session.TreeKey, rules, scope string) *S
 // vector moves before it is verified, fails at once, so a pinned read is
 // answered for that generation or not at all.
 func (s *Service) ReadSessionRows(ctx context.Context, options SessionRowsOptions) (SessionRows, error) {
+	return s.storedReader().readSessionRows(ctx, options)
+}
+
+func (s usageReader) readSessionRows(ctx context.Context, options SessionRowsOptions) (SessionRows, error) {
 	var rows SessionRows
 	err := rereadTree(func(attempt int) (err error) {
-		rows, err = s.readSessionRows(ctx, options, attempt)
+		rows, err = s.readSessionRowsOnce(ctx, options, attempt)
 		return err
 	})
 	return rows, err
 }
 
-func (s *Service) readSessionRows(ctx context.Context, options SessionRowsOptions, attempt int) (SessionRows, error) {
-	read, err := s.openPricingRead(ctx, s.now())
+func (s usageReader) readSessionRowsOnce(ctx context.Context, options SessionRowsOptions, attempt int) (SessionRows, error) {
+	hasCodex := options.Client == "" || options.Client == "codex"
+	read, view, err := s.openWithTree(ctx, s.now(), hasCodex, attempt, options.Generation)
 	if err != nil {
 		return SessionRows{}, err
 	}
 	defer read.tx.Rollback()
-	var view usageTreeRead
-	hasCodex := options.Client == "" || options.Client == "codex"
-	if hasCodex {
-		view, err = s.readVerifiedTree(ctx, read, attempt, options.Generation)
-		if err != nil {
-			return SessionRows{}, err
-		}
-	}
 	ledger := newTreeLedgerRead(view)
 	allows := func(key session.TreeKey) bool {
 		return (options.Client == "" || key.Client == options.Client) && options.Filter.Allows(key.Client, key.ID)

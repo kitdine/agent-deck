@@ -29,7 +29,7 @@ updated: 2026-12-12
 | 4. `proof-plan` | [ ] | [ ] |
 | 5. `ledger-swap` | [ ] | [ ] |
 | 6. `scan-round` | [ ] | [ ] |
-| 7. `read-view` | [ ] | [ ] |
+| 7. `read-view` | [x] | [x] |
 | 8. `report-snapshot` | [ ] | [ ] |
 | 9. `cache-guard` | [ ] | [ ] |
 | 10. `integration` | [ ] | [ ] |

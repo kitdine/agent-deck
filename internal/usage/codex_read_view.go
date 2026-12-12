@@ -1,0 +1,610 @@
+package usage
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/kitdine/agent-deck/internal/ingest"
+)
+
+// A view belongs to one pricing transaction. Keep only the changes to the
+// ordered event stream, plus the session aggregates needed by ordinary calls.
+type codexReadView struct {
+	removed map[string]bool
+	changes []storedEvent
+	spans   map[string]codexReadSpan
+}
+
+type codexReadSpan struct {
+	first, last, started sql.NullString
+	calls                int // projected native executions only
+}
+
+func (s *Service) projectedReader() usageReader {
+	return usageReader{Service: s, prepare: prepareCodexReadView}
+}
+
+func (s *Service) openProjectedPricingRead(ctx context.Context, cutoff time.Time) (*pricingRead, error) {
+	return s.projectedReader().open(ctx, cutoff)
+}
+
+func prepareCodexReadView(ctx context.Context, r *pricingRead) error {
+	v := &codexReadView{removed: map[string]bool{}, spans: map[string]codexReadSpan{}}
+	var native bool
+	if err := r.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_events WHERE event_key GLOB 'codex:response:*')`).Scan(&native); err != nil {
+		return err
+	}
+	if native {
+		if !r.supported {
+			return errCodexEvidence
+		}
+		if err := v.load(ctx, r.tx); err != nil {
+			return err
+		}
+	}
+	r.codex = v
+	return nil
+}
+
+type codexReadSource struct {
+	cursor     int64
+	missing    bool
+	generation string
+	meta       ingest.CodexRolloutMeta
+}
+
+type codexReadRun struct {
+	id, exact                     sql.NullInt64
+	multiplier, provider, started sql.NullString
+}
+
+type codexRunRange struct {
+	start, end int64
+	anchored   bool
+	run        codexReadRun
+}
+
+type codexReadInputs struct {
+	sources map[string]codexReadSource
+	ranges  map[string][]codexRunRange
+	// Old raw responses have no request-boundary ID. Look for an
+	// intervening execution even when another row carries it.
+	executions   map[string][]int64
+	local        []codexReadGroup
+	pendingBytes int64
+}
+
+type codexReadGroup struct {
+	input codexSettlementInput
+	old   map[string]*codexPhysicalResponse
+}
+
+func (in *codexReadInputs) loadSources(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT path,cursor,changed_at,COALESCE(turn_id,''),parser_version
+FROM usage_source_files WHERE changed_at<0 OR turn_id GLOB 'codex-signal-cursor:*'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	in.sources = make(map[string]codexReadSource)
+	for rows.Next() {
+		var path string
+		var changed int64
+		var version int
+		var src codexReadSource
+		var state parseState
+		if err := rows.Scan(&path, &src.cursor, &changed, &state.turn, &version); err != nil {
+			return err
+		}
+		src.missing = changed < 0
+		if version >= codexRolloutOwnershipVersion || version == replayParserVersion {
+			if ok, evidence, err := restoreCodexSignalWithEvidence(&state); err == nil && ok {
+				src.generation = evidence.Generation
+				src.meta = state.codexRollout.Meta
+			}
+		}
+		in.sources[path] = src
+	}
+	return rows.Err()
+}
+
+func (in *codexReadInputs) origin(c codexResponseCandidate) codexEvidenceOrigin {
+	src, ok := in.sources[c.Source]
+	if !ok {
+		return codexEvidenceOrigin{}
+	}
+	meta := src.meta
+	// Losing a generation marker alone is not a rewrite. A different owner
+	// or a record beyond the surviving prefix does disprove the locator.
+	invalid := meta.Owner != "" && (c.Offset >= src.cursor || meta.Owner != c.Thread || meta.Role != c.Role ||
+		c.Kind == codexExecution && c.Requester != "" && (meta.Parent != c.Requester || meta.RootThread != c.Requester))
+	return codexEvidenceOrigin{Original: !invalid && meta.Owner == c.Thread, Generation: src.generation, Revoked: invalid}
+}
+
+// Match restoreEventRunBindingsForSourceRange, including its first-run
+// ordering and the time boundary for sources first seen during a run.
+func (in *codexReadInputs) loadRuns(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT r.path,r.start_offset,r.end_offset,r.start_hash<>'',u.id,u.exact,u.multiplier,u.provider,u.started_at
+FROM usage_run_sources r JOIN usage_runs u ON u.id=r.run_id
+WHERE u.client='codex' AND r.end_offset IS NOT NULL AND r.end_offset>r.start_offset ORDER BY r.run_id`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	in.ranges = make(map[string][]codexRunRange)
+	for rows.Next() {
+		var path string
+		var interval codexRunRange
+		u := &interval.run
+		if err := rows.Scan(&path, &interval.start, &interval.end, &interval.anchored, &u.id, &u.exact, &u.multiplier, &u.provider, &u.started); err != nil {
+			return err
+		}
+		in.ranges[path] = append(in.ranges[path], interval)
+	}
+	return rows.Err()
+}
+
+type codexPhysicalResponse struct {
+	codexLedgerRow
+	raw                          []byte
+	model                        string
+	index                        int
+	input, cached, output, write int64
+	run                          codexReadRun
+	facts                        RequestFacts
+}
+
+func (old *codexPhysicalResponse) sameExecution(e Event) bool {
+	return old.path == e.SourcePath && old.offset == e.SourceOffset && old.session == e.SessionID &&
+		old.turn == e.EventID && old.at == e.EventAt && old.input == e.Tokens["input_tokens"] &&
+		old.cached == e.Tokens["cached_input_tokens"] && old.output == e.Tokens["output_tokens"] &&
+		old.write == e.Tokens["cache_write_tokens"]
+}
+
+func (old *codexPhysicalResponse) unchanged(e Event, run codexReadRun) bool {
+	c := e.Facts.codexResponse
+	if old.model != e.Model || old.index != e.TurnIndex || !old.sameExecution(e) || old.run != run ||
+		old.evidence.Scope != c.Scope || old.evidence.Measured != c.Measured || old.evidence.Warning != c.Warning {
+		return false
+	}
+	// The full representation list is needed for settlement only. Compare
+	// the evidence consumed by pricing independently of its storage envelope.
+	facts := *e.Facts
+	facts.codexResponse = nil
+	return reflect.DeepEqual(old.facts, facts)
+}
+
+func (in *codexReadInputs) runFor(e Event, out codexSettlement, old map[string]*codexPhysicalResponse) codexReadRun {
+	c := e.Facts.codexResponse
+	if !c.Measured || c.Scope != codexExecution || out.Carrier[e.Key] == "" {
+		return codexReadRun{}
+	}
+	if prior := old[out.Previous[e.Key]]; prior != nil && prior.sameExecution(e) && prior.run.id.Valid {
+		return prior.run
+	}
+	for _, span := range in.ranges[e.SourcePath] {
+		if e.SourceOffset >= span.start && e.SourceOffset < span.end &&
+			(span.anchored || strings.TrimSuffix(e.EventAt, "Z") >= strings.TrimSuffix(span.run.started.String, "Z")) {
+			return span.run
+		}
+	}
+	return codexReadRun{}
+}
+
+func (v *codexReadView) load(ctx context.Context, tx *sql.Tx) error {
+	in := codexReadInputs{executions: make(map[string][]int64)}
+	if err := in.loadSources(ctx, tx); err != nil {
+		return err
+	}
+	if err := in.loadRuns(ctx, tx); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT e.event_key,e.session_id,e.event_id,e.source_path,e.source_offset,e.event_at,
+e.model,COALESCE(e.turn_index,0),e.input_tokens,e.cached_input_tokens,e.output_tokens,e.cache_write_tokens,
+r.id,r.exact,r.multiplier,r.provider,r.started_at,f.facts_json
+FROM usage_events e LEFT JOIN usage_request_facts f ON f.event_key=e.event_key
+LEFT JOIN usage_run_bindings b ON b.event_key=e.event_key
+LEFT JOIN usage_runs r ON r.id=COALESCE(b.run_id,e.run_id) AND r.client=e.client
+WHERE e.event_key GLOB 'codex:response:*' ORDER BY e.event_key`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var digest string
+	var group []codexPhysicalResponse
+	var size int64
+	for rows.Next() {
+		var row codexPhysicalResponse
+		u := &row.run
+		if err := rows.Scan(&row.key, &row.session, &row.turn, &row.path, &row.offset, &row.at, &row.model, &row.index,
+			&row.input, &row.cached, &row.output, &row.write, &u.id, &u.exact, &u.multiplier, &u.provider, &u.started, &row.raw); err != nil {
+			return err
+		}
+		d := codexResponseDigest(row.key)
+		if len(group) > 0 && d != digest {
+			if err := v.readGroup(ctx, &in, digest, group, size); err != nil {
+				return err
+			}
+			group = nil
+			size = 0
+		}
+		digest = d
+		size += int64(len(row.raw) + len(row.key) + len(row.path) + len(row.session) + len(row.turn) + len(row.at) + len(row.model))
+		if size >= ingest.DefaultBudget {
+			return errCodexSettlementLimit
+		}
+		group = append(group, row)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(group) > 0 {
+		if err := v.readGroup(ctx, &in, digest, group, size); err != nil {
+			return err
+		}
+	}
+	if len(in.local) > 0 {
+		for _, offsets := range in.executions {
+			slices.Sort(offsets)
+		}
+		for _, group := range in.local {
+			if err := group.localWitnesses(ctx, in.executions); err != nil {
+				return err
+			}
+			if err := v.settle(ctx, &in, group); err != nil {
+				return err
+			}
+		}
+	}
+	slices.SortFunc(v.changes, compareReadEvents)
+	return v.completeSpans(ctx, tx)
+}
+
+func (v *codexReadView) readGroup(ctx context.Context, in *codexReadInputs, digest string, rows []codexPhysicalResponse, size int64) error {
+	raw := make([]codexEvidenceRow, 0, len(rows))
+	for _, row := range rows {
+		if len(row.raw) > 0 {
+			raw = append(raw, codexEvidenceRow{Key: row.key, Raw: row.raw})
+		}
+	}
+	// Without any readable compatibility material, fail the read instead
+	// of admitting an invocation through the legacy SQL defaults.
+	snapshot, err := decodeCodexEvidence(digest, raw, in.origin)
+	if err != nil {
+		return err
+	}
+	args := codexSettlementInput{Digest: digest, Mode: codexSnapshotRead, Snapshot: snapshot,
+		State: make(map[string]codexObservationState), ByteLimit: ingest.DefaultBudget - size, StepLimit: ingest.DefaultBudget}
+	// A checkpoint can prove absence, never a fresh meeting.
+	var amounts codexAmounts
+	record := func(members []codexEvidenceMember) {
+		for _, m := range members {
+			if !m.GroupOnly && m.Candidate.Kind != codexRawProof {
+				amounts.add(m.Usage.Value)
+			}
+			if in.sources[m.Candidate.Source].missing {
+				args.State[m.ID] = codexMissing
+			}
+			if c := m.Candidate; c.Kind == codexExecution {
+				in.executions[c.Source] = append(in.executions[c.Source], c.Offset)
+			}
+		}
+	}
+	for _, g := range snapshot.Groups {
+		record(g.Members)
+	}
+	record(snapshot.Unassigned)
+	for _, copies := range snapshot.Conflicts {
+		for _, c := range copies {
+			if c.Kind == codexExecution {
+				in.executions[c.Source] = append(in.executions[c.Source], c.Offset)
+			}
+		}
+	}
+	old := make(map[string]*codexPhysicalResponse, len(rows))
+	var missing []codexLedgerRow
+	for i := range rows {
+		row := &rows[i]
+		old[row.key] = row
+		if _, ok := v.spans[row.session]; !ok {
+			v.spans[row.session] = codexReadSpan{}
+		}
+		if len(row.raw) > 0 {
+			if err := row.facts.Scan(row.raw); err != nil {
+				return err
+			}
+			row.evidence = *row.facts.codexResponse
+			row.facts.codexResponse = nil
+			row.raw = nil
+			args.Before = append(args.Before, row.codexLedgerRow)
+		} else {
+			missing = append(missing, row.codexLedgerRow)
+		}
+	}
+	// A peer can still carry the missing row's representations. Without
+	// even a matching locator we cannot decide which occurrence was lost.
+	for _, row := range missing {
+		if !slices.ContainsFunc(args.Before, func(peer codexLedgerRow) bool {
+			return slices.ContainsFunc(peer.evidence.Representations, func(c codexResponseCandidate) bool {
+				return c.Kind != codexRawProof && c.Source == row.path && c.Offset == row.offset && c.Thread == row.session && c.Turn == row.turn && c.At == row.at
+			})
+		}) {
+			return errCodexEvidence
+		}
+	}
+	group := codexReadGroup{input: args, old: old}
+	for _, m := range snapshot.Unassigned {
+		if amounts.conflict && m.Candidate.Kind == codexRawProof && !m.Unverified && m.Usage.complete() {
+			in.pendingBytes += size
+			if in.pendingBytes > ingest.DefaultBudget {
+				return errCodexSettlementLimit
+			}
+			in.local = append(in.local, group)
+			return nil
+		}
+	}
+	return v.settle(ctx, in, group)
+}
+
+// An intact legacy execution and local raw with all six counters can
+// themselves witness an amount. Match the source reducer's adjacent request
+// rule. The witness constrains the read only; it does not create a receipt.
+func (g *codexReadGroup) localWitnesses(ctx context.Context, executions map[string][]int64) error {
+	members := g.input.Snapshot.Unassigned
+	slices.SortFunc(members, func(a, b codexEvidenceMember) int { return codexCandidateOrder(a.Candidate, b.Candidate) })
+	type position struct {
+		source, turn string
+		rank         int
+	}
+	type localKey struct {
+		request      position
+		thread, role string
+		usage        codexTokenVector
+	}
+	// The gaps immediately before and after each execution belong to the
+	// same request. Consecutive copies share a gap. A different digest or
+	// turn breaks the chain, even if this row was not its physical owner.
+	gaps := make(map[position]position)
+	native := make(map[localKey]string)
+	for _, m := range members {
+		c := m.Candidate
+		if c.Kind != codexExecution {
+			continue
+		}
+		i, _ := slices.BinarySearch(executions[c.Source], c.Offset)
+		before := position{c.Source, c.Turn, i}
+		start, ok := gaps[before]
+		if !ok {
+			start = before
+			gaps[before] = start
+		}
+		gaps[position{c.Source, c.Turn, i + 1}] = start
+		if !m.Unverified && m.Usage.complete() {
+			native[localKey{start, c.Thread, c.Role, m.Usage.Value}] = m.ID
+		}
+	}
+	for _, raw := range members {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c := raw.Candidate
+		if c.Kind != codexRawProof || raw.Unverified || !raw.Usage.complete() {
+			continue
+		}
+		at, _ := slices.BinarySearch(executions[c.Source], c.Offset)
+		start := gaps[position{c.Source, c.Turn, at}]
+		if id := native[localKey{start, c.Thread, c.Role, raw.Usage.Value}]; id != "" {
+			g.input.Witnesses = append(g.input.Witnesses, []codexEvidenceRelation{{Kind: codexRawVote, From: id, To: raw.ID, State: codexUnknown}})
+		}
+	}
+	return nil
+}
+
+func (v *codexReadView) settle(ctx context.Context, in *codexReadInputs, group codexReadGroup) error {
+	old := group.old
+	out, err := settleCodexEvidence(ctx, group.input)
+	if err != nil {
+		return err
+	}
+	for key := range old {
+		v.removed[key] = true
+	}
+	for _, e := range out.Events {
+		scope := e.Facts.codexResponse
+		span := v.spans[e.SessionID]
+		if scope.Measured && scope.Scope == codexExecution {
+			span.add(e.EventAt, e.EventAt)
+			span.calls++
+		}
+		v.spans[e.SessionID] = span
+		run := in.runFor(e, out, old)
+		if prev := old[e.Key]; prev != nil && prev.unchanged(e, run) {
+			delete(v.removed, e.Key)
+			continue
+		}
+		scope.Representations = nil
+		v.changes = append(v.changes, storedEvent{Event: e, runID: run.id, runExact: run.exact,
+			runProvider: run.provider, runMultiplier: run.multiplier, runStart: run.started})
+	}
+	return nil
+}
+
+// Codex rebuildSessions uses SQLite MIN/MAX on the stored text. This is
+// deliberately distinct from invocation ordering within a second.
+func (s *codexReadSpan) add(first, last string) {
+	if !s.first.Valid || first < s.first.String {
+		s.first = sql.NullString{String: first, Valid: true}
+	}
+	if !s.last.Valid || last > s.last.String {
+		s.last = sql.NullString{String: last, Valid: true}
+	}
+}
+
+func (v *codexReadView) completeSpans(ctx context.Context, tx *sql.Tx) error {
+	if len(v.spans) == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT session_id,MIN(event_at),MAX(event_at) FROM usage_events
+WHERE client='codex' AND event_key NOT GLOB 'codex:response:*' GROUP BY session_id`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, first, last string
+		if err := rows.Scan(&id, &first, &last); err != nil {
+			return err
+		}
+		if span, ok := v.spans[id]; ok {
+			span.add(first, last)
+			v.spans[id] = span
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	starts, err := tx.QueryContext(ctx, `SELECT session_id,MIN(session_started_at) FROM usage_source_files
+WHERE session_id IS NOT NULL AND session_started_at<>'' GROUP BY session_id`)
+	if err != nil {
+		return err
+	}
+	defer starts.Close()
+	for starts.Next() {
+		var id, started string
+		if err := starts.Scan(&id, &started); err != nil {
+			return err
+		}
+		if span, ok := v.spans[id]; ok && span.first.Valid {
+			span.started.String = started
+			v.spans[id] = span
+		}
+	}
+	return starts.Err()
+}
+
+func (r *pricingRead) toolSessionStart(client, id string, physical sql.NullString) sql.NullString {
+	if r.codex != nil && client == "codex" {
+		if span, ok := r.codex.spans[id]; ok {
+			return span.first
+		}
+	}
+	return physical
+}
+
+// An unresolved occurrence can be the only reason a report needs the
+// earliest day. Its measurement is irrelevant to period selection.
+func (r *pricingRead) earliestOccurrence(ctx context.Context) (*time.Time, error) {
+	var first *time.Time
+	err := r.visitPage(ctx, InvocationPricingFilter{occurrences: true}, 1, 0, false, func(_ storedEvent, at time.Time) error {
+		first = &at
+		return nil
+	})
+	return first, err
+}
+
+func compareReadEvents(a, b storedEvent) int {
+	if cmp := strings.Compare(strings.TrimSuffix(a.EventAt, "Z"), strings.TrimSuffix(b.EventAt, "Z")); cmp != 0 {
+		return cmp
+	}
+	return strings.Compare(a.Key, b.Key)
+}
+
+func (r *pricingRead) visitProjectedPage(ctx context.Context, filter InvocationPricingFilter, limit, offset int, exact bool, visit func(storedEvent, time.Time) error) error {
+	v := r.codex
+	done := errors.New("end of invocation page")
+	emit := func(e storedEvent, at time.Time) error {
+		scope, measured, _ := codexEventScope(e)
+		if !filter.occurrences && (!measured || filter.SessionID != "" && scope != codexExecution) {
+			return nil
+		}
+		if offset > 0 {
+			offset--
+			return nil
+		}
+		if span, ok := v.spans[e.SessionID]; e.Client == "codex" && ok {
+			e.sessionStart, e.processStart, e.sessionEnd = span.first, span.started, span.last
+			e.processStart.Valid = span.first.Valid
+		}
+		if err := visit(e, at); err != nil {
+			return err
+		}
+		if limit > 0 {
+			limit--
+			if limit == 0 {
+				return done
+			}
+		}
+		return nil
+	}
+	changes := v.changes
+	drain := func(before *storedEvent) error {
+		for len(changes) > 0 && (before == nil || compareReadEvents(changes[0], *before) < 0) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			e := changes[0]
+			changes = changes[1:]
+			if (filter.Client != "" || exact) && filter.Client != e.Client ||
+				(filter.Model != "" || exact) && filter.Model != e.Model ||
+				filter.SessionID != "" && filter.SessionID != e.SessionID ||
+				len(filter.treeIDs) > 0 && !slices.Contains(filter.treeIDs, e.SessionID) {
+				continue
+			}
+			at, err := time.Parse(time.RFC3339Nano, e.EventAt)
+			if err != nil {
+				return err
+			}
+			if !filter.From.IsZero() && at.Before(filter.From) || !filter.To.IsZero() && !at.Before(filter.To) {
+				continue
+			}
+			if err := emit(e, at); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// The SQL stream is safe to narrow only now. Replaced keys are
+	// suppressed even if their new carrier falls outside the selection.
+	physical := filter
+	physical.occurrences = true
+	err := r.visitStoredPage(ctx, physical, 0, 0, exact, func(e storedEvent, at time.Time) error {
+		if v.removed[e.Key] {
+			return nil
+		}
+		if err := drain(&e); err != nil {
+			return err
+		}
+		return emit(e, at)
+	})
+	if err == nil {
+		err = drain(nil)
+	}
+	if err == done {
+		return nil
+	}
+	return err
+}
+
+// Direct readers and partition consumers can share an already open report
+// snapshot without checking capabilities through Store.DB a second time.
+func (r *pricingRead) events(ctx context.Context, client, session string) ([]storedEvent, error) {
+	return r.filteredEvents(ctx, InvocationPricingFilter{Client: client, SessionID: session}, false)
+}
+
+func (r *pricingRead) eventsRangeFiltered(ctx context.Context, from, to time.Time, client, model string, exact bool) ([]storedEvent, error) {
+	return r.filteredEvents(ctx, InvocationPricingFilter{Client: client, Model: model, From: from, To: to}, exact)
+}
+
+func (r *pricingRead) filteredEvents(ctx context.Context, f InvocationPricingFilter, exact bool) ([]storedEvent, error) {
+	out := []storedEvent{}
+	err := r.visitPage(ctx, f, 0, 0, exact, func(e storedEvent, _ time.Time) error {
+		out = append(out, e)
+		return nil
+	})
+	return out, err
+}

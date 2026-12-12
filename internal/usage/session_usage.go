@@ -40,7 +40,7 @@ type InvocationPagination struct {
 
 // SessionUsageSummary returns complete aggregate usage for one logical session.
 func (s *Service) SessionUsageSummary(ctx context.Context, client, sessionID string) (SessionSummary, error) {
-	summary, _, _, err := s.readSessionUsage(ctx, client, sessionID, 1, 0, false, true, false)
+	summary, _, _, err := s.storedReader().readSessionUsage(ctx, client, sessionID, 1, 0, false, true, false)
 	return summary, err
 }
 
@@ -50,14 +50,14 @@ func (s *Service) SessionUsagePage(ctx context.Context, client, sessionID string
 	if err := validateInvocationPage(page, limit); err != nil {
 		return SessionSummary{}, nil, InvocationPagination{}, err
 	}
-	return s.readSessionUsage(ctx, client, sessionID, page, limit, all, true, true)
+	return s.storedReader().readSessionUsage(ctx, client, sessionID, page, limit, all, true, true)
 }
 
 func (s *Service) SessionInvocations(ctx context.Context, client, sessionID string, page, limit int, all bool) ([]SessionInvocation, InvocationPagination, error) {
 	if err := validateInvocationPage(page, limit); err != nil {
 		return nil, InvocationPagination{}, err
 	}
-	_, rows, pagination, err := s.readSessionUsage(ctx, client, sessionID, page, limit, all, false, false)
+	_, rows, pagination, err := s.storedReader().readSessionUsage(ctx, client, sessionID, page, limit, all, false, false)
 	return rows, pagination, err
 }
 
@@ -71,7 +71,7 @@ func validateInvocationPage(page, limit int) error {
 // readSessionUsage follows a serving vector that moves under a tree capture,
 // at most MaxTreeReadRetries times. The summary, tree, quota and page of one
 // result always come from the same attempt, read after its capture verified.
-func (s *Service) readSessionUsage(ctx context.Context, client, sessionID string, page, limit int, all, includeSummary, includeQuota bool) (summary SessionSummary, invocations []SessionInvocation, pagination InvocationPagination, err error) {
+func (s usageReader) readSessionUsage(ctx context.Context, client, sessionID string, page, limit int, all, includeSummary, includeQuota bool) (summary SessionSummary, invocations []SessionInvocation, pagination InvocationPagination, err error) {
 	err = rereadTree(func(attempt int) (err error) {
 		summary, invocations, pagination, err = s.readSessionUsageOnce(ctx, client, sessionID, page, limit, all, includeSummary, includeQuota, attempt)
 		return err
@@ -79,8 +79,9 @@ func (s *Service) readSessionUsage(ctx context.Context, client, sessionID string
 	return summary, invocations, pagination, err
 }
 
-func (s *Service) readSessionUsageOnce(ctx context.Context, client, sessionID string, page, limit int, all, includeSummary, includeQuota bool, attempt int) (SessionSummary, []SessionInvocation, InvocationPagination, error) {
-	read, err := s.openPricingRead(ctx, s.now())
+func (s usageReader) readSessionUsageOnce(ctx context.Context, client, sessionID string, page, limit int, all, includeSummary, includeQuota bool, attempt int) (SessionSummary, []SessionInvocation, InvocationPagination, error) {
+	withTree := includeSummary && client == "codex"
+	read, view, err := s.openWithTree(ctx, s.now(), withTree, attempt, nil)
 	if err != nil {
 		return SessionSummary{}, nil, InvocationPagination{}, err
 	}
@@ -95,12 +96,7 @@ func (s *Service) readSessionUsageOnce(ctx context.Context, client, sessionID st
 	summary := SessionSummary{Client: client, SessionID: sessionID, Tokens: sessionUsageTokens(), Unpriced: []string{}, Warnings: []string{}}
 	invocations := []SessionInvocation{}
 	pagination := InvocationPagination{Page: page, Limit: limit}
-	count := `SELECT COUNT(*) FROM usage_events e`
-	if read.supported {
-		count += ` LEFT JOIN usage_request_facts f ON f.event_key=e.event_key`
-	}
-	clauses := append([]string{"e.client=?", "e.session_id=?"}, invocationReadClauses(read.supported, true)...)
-	err = read.tx.QueryRowContext(ctx, count+" WHERE "+strings.Join(clauses, " AND "), client, sessionID).Scan(&pagination.Total)
+	pagination.Total, err = read.invocationCount(ctx, client, sessionID)
 	if err != nil {
 		return SessionSummary{}, nil, InvocationPagination{}, err
 	}
@@ -116,11 +112,7 @@ func (s *Service) readSessionUsageOnce(ctx context.Context, client, sessionID st
 	var tree *treeLedgerRead
 	var subtree map[session.TreeKey]bool
 	key := session.TreeKey{Client: client, ID: sessionID}
-	if includeSummary && client == "codex" {
-		view, err := s.readVerifiedTree(ctx, read, attempt, nil)
-		if err != nil {
-			return SessionSummary{}, nil, InvocationPagination{}, err
-		}
+	if withTree {
 		tree = newTreeLedgerRead(view)
 		subtree = make(map[session.TreeKey]bool)
 		for _, node := range view.tree.Subtree(key) {
@@ -219,6 +211,22 @@ func (s *Service) readSessionUsageOnce(ctx context.Context, client, sessionID st
 		pagination.NextPage = page + 1
 	}
 	return summary, invocations, pagination, read.tx.Commit()
+}
+
+func (r *pricingRead) invocationCount(ctx context.Context, client, sessionID string) (int, error) {
+	var n int
+	if r.codex != nil && client == "codex" {
+		err := r.tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_events
+WHERE client=? AND session_id=? AND event_key NOT GLOB 'codex:response:*'`, client, sessionID).Scan(&n)
+		return n + r.codex.spans[sessionID].calls, err
+	}
+	count := `SELECT COUNT(*) FROM usage_events e`
+	if r.supported {
+		count += ` LEFT JOIN usage_request_facts f ON f.event_key=e.event_key`
+	}
+	clauses := append([]string{"e.client=?", "e.session_id=?"}, invocationReadClauses(r.supported, true)...)
+	err := r.tx.QueryRowContext(ctx, count+" WHERE "+strings.Join(clauses, " AND "), client, sessionID).Scan(&n)
+	return n, err
 }
 
 func (s *SessionSummary) applyUsage(summary Summary) {

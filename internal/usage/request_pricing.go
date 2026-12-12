@@ -173,7 +173,48 @@ type InvocationPricingRead struct {
 // PriceInvocations evaluates precisely the admitted events and returns the
 // quota handoff. Reporting uses the same reader inside its reducers.
 func (s *Service) PriceInvocations(ctx context.Context, filter InvocationPricingFilter) (InvocationPricingRead, error) {
-	read, err := s.openPricingRead(ctx, s.now())
+	return s.storedReader().priceInvocations(ctx, filter)
+}
+
+// Keep each consumer on a single snapshot, including a retry that recaptures
+// the tree. The entry point chooses the opener, never a persisted setting.
+type usageReader struct {
+	*Service
+	prepare func(context.Context, *pricingRead) error
+}
+
+func (s *Service) storedReader() usageReader {
+	return usageReader{Service: s}
+}
+
+func (s usageReader) open(ctx context.Context, cutoff time.Time) (*pricingRead, error) {
+	read, _, err := s.openWithTree(ctx, cutoff, false, 0, nil)
+	return read, err
+}
+
+// Verify the two-database vector before scanning the evidence. A moved tree
+// discards this attempt's transaction without paying for a full projection.
+func (s usageReader) openWithTree(ctx context.Context, cutoff time.Time, tree bool, attempt int, pinned *store.ServingGeneration) (*pricingRead, usageTreeRead, error) {
+	read, err := s.openPricingRead(ctx, cutoff)
+	if err != nil {
+		return nil, usageTreeRead{}, err
+	}
+	var view usageTreeRead
+	if tree {
+		view, err = s.readVerifiedTree(ctx, read, attempt, pinned)
+	}
+	if err == nil && s.prepare != nil {
+		err = s.prepare(ctx, read)
+	}
+	if err != nil {
+		read.tx.Rollback()
+		return nil, usageTreeRead{}, err
+	}
+	return read, view, nil
+}
+
+func (s usageReader) priceInvocations(ctx context.Context, filter InvocationPricingFilter) (InvocationPricingRead, error) {
+	read, err := s.open(ctx, s.now())
 	if err != nil {
 		return InvocationPricingRead{}, err
 	}
@@ -198,6 +239,7 @@ func (s *Service) PriceInvocations(ctx context.Context, filter InvocationPricing
 
 type pricingRead struct {
 	tx        *sql.Tx
+	codex     *codexReadView
 	resolver  readPriceResolver
 	rules     invocationRules
 	supported bool
@@ -269,6 +311,13 @@ func (r *pricingRead) visit(ctx context.Context, filter InvocationPricingFilter,
 }
 
 func (r *pricingRead) visitPage(ctx context.Context, filter InvocationPricingFilter, limit, offset int, exactPartition bool, visit func(storedEvent, time.Time) error) error {
+	if r.codex != nil {
+		return r.visitProjectedPage(ctx, filter, limit, offset, exactPartition, visit)
+	}
+	return r.visitStoredPage(ctx, filter, limit, offset, exactPartition, visit)
+}
+
+func (r *pricingRead) visitStoredPage(ctx context.Context, filter InvocationPricingFilter, limit, offset int, exactPartition bool, visit func(storedEvent, time.Time) error) error {
 	query := requestEventSelect(r.supported)
 	var clauses []string
 	if !filter.occurrences {
