@@ -97,6 +97,13 @@ func codexMatchingRequester(execution, guardian codexResponseCandidate) bool {
 		execution.RootTurn != "" && execution.RootTurn == guardian.Turn
 }
 
+func canReplaceCodexRepresentation(old, other codexResponseCandidate) bool {
+	return other.Usage != nil &&
+		(other.Kind == old.Kind && other.Thread == old.Thread ||
+			other.Kind == codexGuardian && old.Kind == codexExecution && codexMatchingRequester(old, other) ||
+			old.Kind == codexGuardian && other.Kind == codexExecution && codexMatchingRequester(other, old))
+}
+
 // chooseCodexMeasurement distinguishes evidence of occurrence from evidence
 // of an exact vector. Conflicting primary records need an independently
 // associated vote for a unique vector. Source and order never select tokens.
@@ -383,13 +390,31 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 	if err != nil {
 		return err
 	}
+	retired := map[string]bool{}
 	var fresh []Event
 	for _, digest := range digests {
-		existing, pending := groups[digest], responses[digest]
+		existing, incoming := groups[digest], responses[digest]
+		pending := incoming
 		tailPair := p.codexTailPair
 		tailApplied := false
 		for _, row := range existing {
 			for _, prior := range row.evidence.Representations {
+				// A copy may arrive after the missing source's transfer ended
+				// (-2). Only this source's new evidence can retire that history.
+				if prior.Source != p.entry.Path && slices.ContainsFunc(incoming, func(other codexResponseCandidate) bool {
+					return canReplaceCodexRepresentation(prior, other)
+				}) {
+					if _, known := retired[prior.Source]; !known {
+						var missing bool
+						if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_source_files WHERE path=? AND changed_at=-2)`, prior.Source).Scan(&missing); err != nil {
+							return err
+						}
+						retired[prior.Source] = missing
+					}
+					if retired[prior.Source] {
+						continue
+					}
+				}
 				if !p.reset || prior.Source != p.entry.Path {
 					if tailPair != nil && tailPair.Digest == digest && prior.Source == p.entry.Path &&
 						prior.Offset == tailPair.Offset && prior.Kind == codexExecution {
@@ -490,10 +515,7 @@ AND EXISTS (SELECT 1 FROM json_each(p.facts_json,'$.codex_rollout.representation
 		keep := make([]codexResponseCandidate, 0, len(candidates))
 		for _, r := range candidates {
 			if sourceLive[r.Source] || !slices.ContainsFunc(candidates, func(other codexResponseCandidate) bool {
-				return sourceLive[other.Source] && other.Usage != nil &&
-					(other.Kind == r.Kind && other.Thread == r.Thread ||
-						other.Kind == codexGuardian && r.Kind == codexExecution && codexMatchingRequester(r, other) ||
-						r.Kind == codexGuardian && other.Kind == codexExecution && codexMatchingRequester(other, r))
+				return sourceLive[other.Source] && canReplaceCodexRepresentation(r, other)
 			}) {
 				keep = append(keep, r)
 			}
