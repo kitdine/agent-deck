@@ -777,7 +777,9 @@ func (s *Store) Backup(ctx context.Context, destination string) error {
 // BackupSQLiteFile snapshots an existing SQLite database through the online
 // backup API. It never copies a live database or its WAL sidecars directly.
 func BackupSQLiteFile(ctx context.Context, source, destination string) error {
-	db, err := sql.Open("sqlite", "file:"+source+"?mode=ro")
+	// Escape the literal path and keep relative names out of the URI authority.
+	dsn := url.URL{Scheme: "file", OmitHost: true, Path: source, RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return err
 	}
