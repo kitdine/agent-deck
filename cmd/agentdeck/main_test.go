@@ -4373,3 +4373,155 @@ func TestDoctorTextExtensionsRow(t *testing.T) {
 		t.Fatalf("unexpected recovery: in doctor output:\n%s", out)
 	}
 }
+
+// A private opt-in directory lets the Swift adapter tests consume the actual
+// producer output. Ordinary Go tests never write outside their temporary home.
+func saveUsageRoundStream(t *testing.T, name string, data []byte) {
+	t.Helper()
+	dir := os.Getenv("AGENTDECK_USAGE_ROUND_TEST_DIR")
+	if dir == "" {
+		return
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		t.Fatal("expected a private stream directory")
+	}
+	f, err := os.OpenFile(filepath.Join(dir, name+".ndjson"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUsageRoundStreamsScan(t *testing.T) {
+	checkUsageRoundStream(t, "scan", 1, "result")
+}
+
+func usageRoundHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for path, malformed := range map[string]int{".codex/sessions/a.jsonl": 1, ".claude/projects/p/b.jsonl": 2} {
+		path = filepath.Join(home, path)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(strings.Repeat("{bad\n", malformed)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return home
+}
+
+// Inject an unsupported column in an isolated session index. This exercises
+// the real command and failure mapping, without assuming field incidence.
+func TestUsageRoundStreamsUnknownSessionSchema(t *testing.T) {
+	for _, name := range []string{"scan", "desktop.bootstrap"} {
+		t.Run(name, func(t *testing.T) {
+			root := filepath.Join(usageRoundHome(t), ".agentdeck")
+			index, err := store.OpenSessions(t.Context(), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = index.DB.Exec(`ALTER TABLE session_sources DROP COLUMN antigravity_proof;
+				ALTER TABLE session_sources ADD COLUMN antigravity_proof TEXT`)
+			if closeErr := index.Close(); err != nil || closeErr != nil {
+				t.Fatalf("prepare unsupported session column: %v, close: %v", err, closeErr)
+			}
+			var stdout, stderr bytes.Buffer
+			args := []string{"--state-dir", root, "--format", "ndjson"}
+			exit := execute(append(args, strings.Split(name, ".")...), bytes.NewReader(nil), &stdout, &stderr)
+			var failure output.Envelope
+			if err := json.Unmarshal(stderr.Bytes(), &failure); err != nil || exit != 1 ||
+				failure.SchemaVersion != 1 || failure.Command != name || failure.Error == nil || failure.Error.Code != "runtime_error" {
+				t.Fatalf("exit=%d stderr=%s error=%v", exit, stderr.String(), err)
+			}
+			lines := bytes.Split(bytes.TrimSpace(stdout.Bytes()), []byte("\n"))
+			var last struct {
+				Schema        int `json:"schema_version"`
+				Command, Type string
+				Partial       bool
+				Data          scanruntime.Result
+			}
+			if err := json.Unmarshal(lines[len(lines)-1], &last); err != nil || last.Command != name ||
+				(name == "scan" && (last.Schema != 1 || last.Type != "result" || !last.Partial)) ||
+				(name == "desktop.bootstrap" && (last.Schema != 2 || last.Type != "terminal" || last.Data.RoundID == "")) ||
+				last.Data.Usage.State != "completed" || last.Data.Usage.Changes["malformed"] != 3 || len(last.Data.Usage.Issues) != 0 ||
+				last.Data.Session.State != "failed" || last.Data.Session.ErrorCode != "unknown_schema" {
+				t.Fatalf("unexpected terminal: %+v (%v)", last, err)
+			}
+			saveUsageRoundStream(t, name+"-unknown-schema", stdout.Bytes())
+			saveUsageRoundStream(t, name+"-unknown-schema-stderr", stderr.Bytes())
+		})
+	}
+}
+
+func checkUsageRoundStream(t *testing.T, name string, version int, terminal string) {
+	t.Helper()
+	home := usageRoundHome(t)
+	var stdout, stderr bytes.Buffer
+	args := []string{"--state-dir", filepath.Join(home, ".agentdeck"), "--format", "ndjson"}
+	exit := execute(append(args, strings.Split(name, ".")...), bytes.NewReader(nil), &stdout, &stderr)
+	if exit != 0 || stderr.Len() != 0 {
+		t.Fatalf("exit=%d stderr=%s", exit, stderr.String())
+	}
+	lines := bytes.Split(bytes.TrimSpace(stdout.Bytes()), []byte("\n"))
+	terminals, publications := 0, 0
+	for i, line := range lines {
+		var event struct {
+			Schema               int `json:"schema_version"`
+			Command, Type, Scope string
+			Partial              bool
+			Data                 json.RawMessage
+		}
+		if err := json.Unmarshal(line, &event); err != nil || event.Schema != version || event.Command != name || event.Partial {
+			t.Fatalf("bad envelope %d: %v", i, err)
+		}
+		switch event.Type {
+		case "progress":
+			if terminals != 0 {
+				t.Fatal("progress after terminal")
+			}
+		case "publication":
+			if version != 2 || terminals != 0 {
+				t.Fatal("unexpected publication")
+			}
+			publications++
+		case "session_scope_batch":
+			if version != 2 || terminals != 1 {
+				t.Fatal("unexpected batch")
+			}
+		case terminal:
+			terminals++
+			var data struct {
+				RoundID        string `json:"round_id"`
+				Scope          string
+				Usage, Session map[string]json.RawMessage
+			}
+			if err := json.Unmarshal(event.Data, &data); err != nil {
+				t.Fatal(err)
+			}
+			var changes map[string]int
+			if err := json.Unmarshal(data.Usage["changes"], &changes); err != nil || changes["malformed"] != 3 ||
+				string(data.Usage["state"]) != `"completed"` || string(data.Session["state"]) != `"completed"` ||
+				data.Usage["source_issues"] != nil || data.Session["source_issues"] != nil {
+				t.Fatalf("terminal does not contain the clean 1+2 aggregate: %s", event.Data)
+			}
+			if version == 1 && (i != len(lines)-1 || data.Scope != "both" || event.Scope != "both" || data.RoundID != "") ||
+				version == 2 && data.RoundID == "" {
+				t.Fatalf("wrong invocation boundary: %s", event.Data)
+			}
+		default:
+			t.Fatalf("unexpected event %s", event.Type)
+		}
+	}
+	if terminals != 1 || (version == 2 && publications == 0) {
+		t.Fatalf("terminals=%d publications=%d", terminals, publications)
+	}
+	saveUsageRoundStream(t, name, stdout.Bytes())
+}

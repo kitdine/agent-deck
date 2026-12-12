@@ -31,7 +31,7 @@ updated: 2026-12-12
 | 8. `session-publication` | [ ] | [ ] |
 | 9. `scan-entrypoints` | [ ] | [ ] |
 | 10. `proof-acceptance` | [ ] | [ ] |
-| 11. `round-observation` | [ ] | [ ] |
+| 11. `round-observation` | [x] | [x] |
 | 12. `menubar-notice` | [ ] | [ ] |
 | 13. `native-acceptance` | [ ] | [ ] |
 

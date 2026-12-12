@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import XCTest
-@testable import AgentDeckShared
+@_spi(DesktopApp) @testable import AgentDeckShared
 
 final class EmbeddedHelperRunnerTests: XCTestCase {
 	func testHelperErrorLoggingKeepsOnlyAValidatedClassificationCode() {
@@ -1065,6 +1065,238 @@ extension EmbeddedHelperRunnerTests {
 			XCTFail("a null health.checks restored a snapshot")
 		} catch DecodingError.valueNotFound(_, let context) {
 			XCTAssertEqual(context.codingPath.last?.stringValue, "checks")
+		}
+	}
+}
+
+private let usageRoundIssue = #"[{"path":"fixture","category":"transcript","reason":"unreadable"}]"#
+
+// Keep the raw count token: JSONSerialization would normalize 3.0 and 3e0.
+func usageRoundStream(scan: Bool, count: String? = "3", usage: String = "completed",
+	session: String = "completed", usageIssues: String? = nil, sessionIssues: String? = nil,
+	partial: Bool = false, round: String = "round-a", failure: String = "scan_failed") -> Data {
+	let changes = count.map { #","changes":{"malformed":\#($0)}"# } ?? ""
+	let issues = usageIssues.map { #","source_issues":\#($0)"# } ?? ""
+	let other = sessionIssues.map { #","source_issues":\#($0)"# } ?? ""
+	let error = session == "failed" ? #","error_code":"\#(failure)""# : ""
+	let domains = #""usage":{"state":"\#(usage)"\#(changes)\#(issues)},"session":{"state":"\#(session)"\#(error)\#(other)}"#
+	let header = scan ? #""schema_version":1,"command":"scan","scope":"both","generated_at":"2026-08-13T10:00:00Z""#
+		: #""schema_version":2,"command":"desktop.bootstrap""#
+	let progress = #""sequence":2,"stage":"completed","usage":{"state":"\#(usage)","committed":2,"skipped":0},"session":{"state":"\#(session)","committed":2,"skipped":0}"#
+	let first = #"{\#(header),"type":"progress","data":{\#(progress)}\#(scan ? ",\"partial\":false" : "")}"#
+	let last = scan ? #"{\#(header),"type":"result","data":{"scope":"both",\#(domains)},"partial":\#(partial)}"#
+		: #"{\#(header),"type":"terminal","data":{"round_id":"\#(round)",\#(domains)}}"#
+	return Data((first + "\n" + last + "\n").utf8)
+}
+
+func usageRoundFailure(scan: Bool) -> Data {
+	Data(#"{"schema_version":1,"command":"\#(scan ? "scan" : "desktop.bootstrap")","error":{"code":"runtime_error","message":"synthetic"}}"#.utf8)
+}
+
+func usageRoundPublication(_ snapshot: DesktopServingSnapshotV2) throws -> Data {
+	var data = try JSONSerialization.data(withJSONObject: ["schema_version": 2, "command": "desktop.bootstrap",
+		"type": "publication", "data": JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot))])
+	data.append(10)
+	return data
+}
+
+extension EmbeddedHelperRunnerTests {
+	@MainActor private func usageResult(_ output: HelperProcessOutput, scan: Bool, paired: Bool = true,
+		publication: Bool = true) async throws -> DesktopRefreshCoordinator {
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:00:00Z"))
+		let full = try servingCoordinatorFixture(id: "fixture", full: true)
+		let prefix = !scan && publication ? try usageRoundPublication(full) : Data()
+		let result = HelperProcessOutput(exitStatus: output.exitStatus, stdout: prefix + output.stdout, stderr: output.stderr,
+			stdoutTruncated: output.stdoutTruncated, stderrTruncated: output.stderrTruncated)
+		let process = UsageRoundProcess([.output(result), .output(.init(exitStatus: 0, stdout: try JSONEncoder().encode(full.payload)))])
+		let runner = try usageRoundRunner(process, paired: paired)
+		let host: any DesktopSnapshotRefreshing = scan ? UsageRoundScanHost(runner) : DesktopHost(runner: runner)
+		let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: nil, wallNow: { now })
+		await coordinator.requestFullRefresh(trigger: .manual)
+		return coordinator
+	}
+
+	@MainActor func testUsageRoundOnlyStrictPositiveInt64AndKnownCoverage() async throws {
+		for scan in [false, true] {
+			for count in [nil, "null", "0", "-1", "true", "\"3\"", "3.5", "3.0", "3e0", "9223372036854775808", "1,\"malformed\":3"] {
+				let result = try await usageResult(.init(exitStatus: 0, stdout: usageRoundStream(scan: scan, count: count)), scan: scan)
+				XCTAssertNil(result.usageRoundObservation, count ?? "absent")
+				guard case .succeeded = result.fullAttempt else { return XCTFail("invalid statistic damaged the snapshot") }
+			}
+			for issues in ["null", "true", "{}", "[1]", "[{}]", "\"bad\""] {
+				let result = try await usageResult(.init(exitStatus: 0, stdout: usageRoundStream(scan: scan, usageIssues: issues)), scan: scan)
+				XCTAssertNil(result.usageRoundObservation)
+				guard case .succeeded = result.fullAttempt else { return XCTFail("unknown coverage damaged the snapshot") }
+			}
+			let max = usageRoundStream(scan: scan, count: String(Int64.max), usageIssues: "[]")
+			let result = try await usageResult(.init(exitStatus: 0, stdout: max), scan: scan)
+			XCTAssertEqual(result.usageRoundObservation?.malformed, Int64.max)
+			XCTAssertEqual(result.usageRoundObservation?.hasSourceIssues, false)
+			let legacy = try await usageResult(.init(exitStatus: 0, stdout: usageRoundStream(scan: scan)), scan: scan, paired: false)
+			XCTAssertNil(legacy.usageRoundObservation)
+			guard case .succeeded = legacy.fullAttempt else { return XCTFail("legacy success changed") }
+		}
+	}
+
+	@MainActor func testUsageRoundIndependentDomainsAndGoOmissionRules() async throws {
+		for scan in [true, false] {
+			for (name, partial, other, usageFailed, sessionFailed) in [
+				("partial", true, false, false, false), ("session-issue", false, true, false, false),
+				("session-failed", false, false, false, true), ("partial-session-failed", true, false, false, true),
+				("usage-failed", false, false, true, false), ("both-failed", false, false, true, true),
+			] {
+				let stream: Data
+				if let dir = ProcessInfo.processInfo.environment["AGENTDECK_USAGE_ROUND_TEST_DIR"] {
+					let file = (scan ? "scan-" : "desktop.bootstrap-") + name + ".ndjson"
+					stream = try Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent(file))
+				} else {
+					stream = usageRoundStream(scan: scan, usage: usageFailed ? "failed" : "completed",
+						session: sessionFailed ? "failed" : "completed", usageIssues: partial ? usageRoundIssue : nil,
+						sessionIssues: other ? usageRoundIssue : nil, partial: true)
+				}
+				let failed = usageFailed || sessionFailed
+				let result = try await usageResult(.init(exitStatus: failed ? 1 : 0, stdout: stream,
+					stderr: failed ? usageRoundFailure(scan: scan) : Data()), scan: scan)
+				XCTAssertEqual(result.usageRoundObservation?.malformed, usageFailed ? nil : 3, name)
+				XCTAssertEqual(result.usageRoundObservation?.hasSourceIssues, usageFailed ? nil : partial, name)
+				if failed || scan {
+					guard case let .failed(_, issue, _) = result.fullAttempt else { return XCTFail("failure changed: " + name) }
+					XCTAssertEqual(issue, .helper(failed ? .nonZeroExit(1) : .malformedOutput))
+				} else if case .succeeded = result.fullAttempt {} else { XCTFail("bootstrap lost valid publication") }
+			}
+		}
+	}
+
+	@MainActor func testUsageRoundUnknownSessionSchemaRetainsCountAndRetry() async throws {
+		for scan in [true, false] {
+			let name = scan ? "scan" : "desktop.bootstrap"
+			let stdout, stderr: Data
+			if let dir = ProcessInfo.processInfo.environment["AGENTDECK_USAGE_ROUND_TEST_DIR"] {
+				let root = URL(fileURLWithPath: dir)
+				stdout = try Data(contentsOf: root.appendingPathComponent(name + "-unknown-schema.ndjson"))
+				stderr = try Data(contentsOf: root.appendingPathComponent(name + "-unknown-schema-stderr.ndjson"))
+			} else {
+				stdout = usageRoundStream(scan: scan, session: "failed", partial: true, failure: "unknown_schema")
+				stderr = usageRoundFailure(scan: scan)
+			}
+			let snapshot = try servingCoordinatorFixture(id: "retry", full: true, generationChanges: ["core_schema": 41])
+			let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
+			let prefix = scan ? Data() : try usageRoundPublication(snapshot)
+			let retry = prefix + usageRoundStream(scan: scan, count: "0", round: "retry")
+			let process = UsageRoundProcess([
+				.output(.init(exitStatus: 1, stdout: stdout, stderr: stderr)),
+				.output(.init(exitStatus: 0, stdout: retry)),
+				.output(.init(exitStatus: 0, stdout: try JSONEncoder().encode(snapshot.payload))),
+			])
+			let runner = try usageRoundRunner(process)
+			let host: any DesktopSnapshotRefreshing = scan ? UsageRoundScanHost(runner) : DesktopHost(runner: runner)
+			let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: nil, wallNow: { now })
+			await coordinator.requestExplicitManualRefresh()
+			XCTAssertEqual(coordinator.usageRoundObservation, .init(malformed: 3, hasSourceIssues: false), name)
+			guard case let .failed(_, issue, _) = coordinator.fullAttempt else { return XCTFail(name + " unexpectedly succeeded") }
+			XCTAssertEqual(issue, .helper(.nonZeroExit(1)))
+			XCTAssertEqual(coordinator.state, .degraded(previous: coordinator.latestSnapshot, issue: issue))
+			await coordinator.requestExplicitManualRefresh()
+			XCTAssertNil(coordinator.usageRoundObservation)
+			XCTAssertEqual(coordinator.state, .ready(snapshot.payload))
+			guard case .succeeded = coordinator.fullAttempt else { return XCTFail("retry failed: " + name) }
+		}
+	}
+
+	func testUsageRoundSessionFailureRequiresMatchingCommandError() throws {
+		for scan in [true, false] {
+			for code in ["scan_failed", "source_identity_pending", "unknown_schema", "state_busy", "schema_ahead",
+				"lock_lost", "unrecognized", "cancelled", "deadline_exceeded", "state_ownership_refused"] {
+				let bytes = usageRoundStream(scan: scan, session: "failed", partial: true, failure: code)
+				let last = try XCTUnwrap(bytes.split(separator: 10).last)
+				let terminal = DesktopUsageRoundTerminal.decode(Data(last), bootstrap: !scan)
+				if ["lock_lost", "unrecognized", "cancelled", "deadline_exceeded", "state_ownership_refused"].contains(code) {
+					XCTAssertNil(terminal, code)
+					continue
+				}
+				let value = try XCTUnwrap(terminal, code)
+				let expected = scan && ["state_busy", "schema_ahead"].contains(code) ? code : "runtime_error"
+				for outer in ["runtime_error", "state_busy", "schema_ahead", "state_ownership_refused", "unrecognized"] {
+					let message = String(decoding: usageRoundFailure(scan: scan), as: UTF8.self)
+						.replacingOccurrences(of: "runtime_error", with: outer)
+					let stderr = Data(message.utf8)
+					XCTAssertEqual(value.matchesExit(1, stderr: stderr), outer == expected, "\(scan) \(code) \(outer)")
+					let conflicting = message.replacingOccurrences(of: #""code":"#, with: #""code":"state_ownership_refused","code":"#)
+					XCTAssertFalse(value.matchesExit(1, stderr: Data(conflicting.utf8)))
+					XCTAssertFalse(value.matchesExit(0, stderr: stderr))
+					XCTAssertFalse(value.matchesExit(2, stderr: stderr))
+				}
+				XCTAssertFalse(value.matchesExit(1, stderr: usageRoundFailure(scan: !scan)))
+				XCTAssertFalse(value.matchesExit(1, stderr: Data()))
+			}
+		}
+	}
+
+	@MainActor func testUsageRoundMissingOrInvalidSnapshotDoesNotNegateValidScan() async throws {
+		let scan = usageRoundStream(scan: true)
+		let process = UsageRoundProcess([.output(.init(exitStatus: 0, stdout: scan)),
+			.output(.init(exitStatus: 0, stdout: Data("{}".utf8)))])
+		let host = try UsageRoundScanHost(usageRoundRunner(process))
+		let legacy = DesktopRefreshCoordinator(host: host, snapshotStore: nil)
+		await legacy.requestExplicitManualRefresh()
+		let bootstrap = try await usageResult(.init(exitStatus: 0, stdout: usageRoundStream(scan: false)),
+			scan: false, publication: false)
+		for coordinator in [legacy, bootstrap] {
+			XCTAssertEqual(coordinator.usageRoundObservation?.malformed, 3)
+			XCTAssertNil(coordinator.latestSnapshot)
+			guard case .failed = coordinator.fullAttempt else { return XCTFail("count created a successful refresh") }
+		}
+	}
+
+	@MainActor func testUsageRoundTransportLimitsAndCancellation() async throws {
+		for scan in [true, false] {
+			let good = usageRoundStream(scan: scan)
+			let limit = scan ? EmbeddedHelperRunner.maximumStreamLineBytes : 8 * 1024 * 1024
+			let oversized = Data(repeating: 32, count: limit) + good
+			let stream = try await usageResult(.init(exitStatus: 0, stdout: oversized), scan: scan)
+			XCTAssertNil(stream.usageRoundObservation)
+			for failure in [TestHelperBehavior.cancellation, .helperError(.timedOut), .helperError(.outputLimitExceeded)] {
+				let runner = try usageRoundRunner(UsageRoundProcess([failure]))
+				let host: any DesktopSnapshotRefreshing = scan ? UsageRoundScanHost(runner) : DesktopHost(runner: runner)
+				let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: nil)
+				await coordinator.requestFullRefresh(trigger: .startup)
+				XCTAssertNil(coordinator.usageRoundObservation)
+			}
+		}
+	}
+
+	@MainActor func testUsageRoundUntrustedStreams() async throws {
+		for scan in [true, false] {
+			let good = usageRoundStream(scan: scan)
+			let rows = good.split(separator: 10).map { Data($0) + Data([10]) }
+			let failed = usageRoundStream(scan: scan, session: "failed", partial: true)
+			let error = usageRoundFailure(scan: scan)
+			let invalid: [HelperProcessOutput] = [
+				.init(exitStatus: 0, stdout: rows[0]), .init(exitStatus: 0, stdout: rows[0] + good),
+				.init(exitStatus: 0, stdout: failed), .init(exitStatus: 1, stdout: good, stderr: error),
+				.init(exitStatus: 2, stdout: failed, stderr: error),
+				.init(exitStatus: 1, stdout: failed + rows[1], stderr: error),
+				.init(exitStatus: 1, stdout: failed + failed, stderr: error),
+				.init(exitStatus: 1, stdout: failed, stderr: error, stdoutTruncated: true),
+				.init(exitStatus: 1, stdout: failed, stderr: error, stderrTruncated: true),
+				.init(exitStatus: 1, stdout: failed, stderr: Data(#"{"error":{"code":"state_ownership_refused"}}"#.utf8)),
+				.init(exitStatus: 1, stdout: usageRoundStream(scan: scan, session: "failed", partial: true, failure: "cancelled"), stderr: error),
+				.init(exitStatus: 1, stdout: usageRoundStream(scan: scan, session: "failed", partial: true, failure: "deadline_exceeded"), stderr: error),
+				.init(exitStatus: 1, stdout: usageRoundStream(scan: scan, session: "failed", partial: true, failure: "state_ownership_refused"), stderr: error),
+				.init(exitStatus: 0, stdout: usageRoundStream(scan: scan, usage: "pending")),
+				.init(exitStatus: 0, stdout: usageRoundStream(scan: scan, partial: true, round: "")),
+			]
+			for (i, output) in invalid.enumerated() {
+				let result = try await usageResult(output, scan: scan, publication: false)
+				XCTAssertNil(result.usageRoundObservation, "scan=\(scan) case=\(i)")
+			}
+			let text = String(decoding: good, as: UTF8.self)
+			for (from, to) in [("schema_version", "other_version"), (scan ? "scan" : "desktop.bootstrap", "watch"),
+				(scan ? "both" : "round_id", scan ? "session" : "missing_id")] {
+				let changed = Data(text.replacingOccurrences(of: from, with: to).utf8)
+				let result = try await usageResult(.init(exitStatus: 0, stdout: changed), scan: scan)
+				XCTAssertNil(result.usageRoundObservation)
+			}
 		}
 	}
 }

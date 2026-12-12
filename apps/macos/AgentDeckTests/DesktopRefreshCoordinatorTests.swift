@@ -2963,3 +2963,260 @@ final class BootstrapSessionScopeDeliveryTests: XCTestCase {
 		}
 	}
 }
+
+// Only the state-location probe and the selected in-memory responses are
+// available. No executable is launched by the round tests.
+actor UsageRoundProcess: EmbeddedHelperProcess {
+	var outputs: [TestHelperBehavior]
+	var calls = [[String]]()
+	private var pause = false
+	private var gate: CheckedContinuation<Void, Never>?
+
+	init(_ outputs: [TestHelperBehavior]) { self.outputs = outputs }
+
+	func holdNext() { pause = true }
+	func waitForHold() async {
+		let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+		while gate == nil && ContinuousClock.now < deadline { await Task.yield() }
+		XCTAssertNotNil(gate)
+	}
+	func release() { gate?.resume(); gate = nil }
+
+	func run(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration) async throws -> HelperProcessOutput {
+		if arguments == ["desktop", "state-location", "--format", "json"] {
+			return try fixtureStateLocation(root: try XCTUnwrap(environment["HOME"]) + "/.agentdeck-dev")
+		}
+		calls.append(arguments)
+		if pause {
+			pause = false
+			await withCheckedContinuation { gate = $0 }
+		}
+		guard !outputs.isEmpty else { throw HelperExecutionError.launchFailed }
+		switch outputs.removeFirst() {
+		case let .output(value): return value
+		case let .helperError(error): throw error
+		case .cancellation: throw CancellationError()
+		}
+	}
+
+	func runLines(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration,
+		maximumLineBytes: Int, maximumLines: Int, onLine: @escaping @Sendable (Data) -> Void) async throws -> HelperProcessLinesOutput {
+		let output = try await run(executableURL: executableURL, arguments: arguments, environment: environment, timeout: timeout)
+		let lines = output.stdout.split(separator: 10).map { Data($0) }
+		lines.forEach(onLine)
+		return HelperProcessLinesOutput(exitStatus: output.exitStatus, stdoutLines: maximumLines == 0 ? [] : lines,
+			stdoutBytes: output.stdout.count, stderr: output.stderr, stdoutLineTruncated: output.stdoutTruncated,
+			stderrTruncated: output.stderrTruncated)
+	}
+}
+
+@MainActor
+final class UsageRoundScanHost: DesktopSnapshotRefreshing {
+	let runner: EmbeddedHelperRunner
+	init(_ runner: EmbeddedHelperRunner) { self.runner = runner }
+	func refresh(recentLimit: Int) async throws -> DesktopWireEnvelopeV1 { try await runner.snapshot(recentLimit: recentLimit) }
+}
+
+extension XCTestCase {
+	@MainActor func usageRoundRunner(_ process: any EmbeddedHelperProcess, paired: Bool = true) throws -> EmbeddedHelperRunner {
+		let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+		return EmbeddedHelperRunner(appBundleURL: try makeEmbeddedHelperBundle(in: dir), process: process,
+			environment: ["HOME": dir.path], ownershipSession: NativeOwnershipSession(accountHome: { dir }),
+			pairedUsageHelper: paired)
+	}
+}
+
+extension DesktopRefreshCoordinatorTests {
+	func testUsageRoundFailureDoesNotCreateOrRedateSnapshots() async throws {
+		let saved = try servingCoordinatorFixture(id: "restored", full: true,
+			generationChanges: ["core_schema": 40], time: "09:00:00")
+		let fresh = try servingCoordinatorFixture(id: "fresh", full: true, generationChanges: ["core_schema": 41],
+			freshness: "current")
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: fresh.header.generatedAt))
+		for scenario in ["empty", "old", "new"] {
+			let failure = usageRoundStream(scan: false, session: "failed", round: "failure")
+			let lines = try (scenario == "new" ? usageRoundPublication(fresh) : Data()) + failure
+			var outputs: [TestHelperBehavior] = []
+			if scenario == "old" {
+				outputs.append(.output(.init(exitStatus: 0, stdout: try usageRoundPublication(saved) + usageRoundStream(scan: false))))
+			}
+			outputs.append(.output(.init(exitStatus: 1, stdout: lines, stderr: usageRoundFailure(scan: false))))
+			let runner = try usageRoundRunner(UsageRoundProcess(outputs))
+			let coordinator = DesktopRefreshCoordinator(host: DesktopHost(runner: runner), snapshotStore: nil, wallNow: { now })
+			if scenario == "old" { await coordinator.requestExplicitManualRefresh() }
+			await coordinator.requestExplicitManualRefresh()
+			let expected = scenario == "empty" ? nil : (scenario == "old" ? saved : fresh)
+			for _ in 0..<100 where coordinator.servingHeader != expected?.header { await Task.yield() }
+			XCTAssertEqual(coordinator.usageRoundObservation?.malformed, 3)
+			XCTAssertEqual(coordinator.latestSnapshot, expected?.payload)
+			XCTAssertEqual(coordinator.servingHeader, expected?.header)
+			XCTAssertEqual(coordinator.state, .degraded(previous: expected?.payload, issue: .helper(.nonZeroExit(1))))
+		}
+	}
+
+	func testUsageRoundSupersededBootstrapCannotReplay() async throws {
+		let a = try servingCoordinatorFixture(id: "first", full: true, time: "09:00:00")
+		let b = try servingCoordinatorFixture(id: "second", full: true)
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: b.header.generatedAt))
+		let first = try usageRoundPublication(a) + usageRoundStream(scan: false, round: "A")
+		let second = try usageRoundPublication(b) + usageRoundStream(scan: false, count: "1", round: "B")
+		func terminal(_ id: String) throws -> Data {
+			let stream = usageRoundStream(scan: false, round: id)
+			return try Data(XCTUnwrap(stream.split(separator: 10).last)) + Data([10])
+		}
+		// Inject delayed delivery independently of the Go request receipt.
+		// A normal App invocation allocates a fresh request ID.
+		for (name, replay, expected) in [
+			("full A", first, nil as Int64?),
+			("terminal A", try terminal("A"), nil),
+			("terminal C", try terminal("C"), 3),
+		] {
+			let process = UsageRoundProcess([first, second, replay].map { .output(.init(exitStatus: 0, stdout: $0)) })
+			let runner = try usageRoundRunner(process)
+			let coordinator = DesktopRefreshCoordinator(host: DesktopHost(runner: runner), snapshotStore: nil, wallNow: { now })
+			await coordinator.requestExplicitManualRefresh()
+			XCTAssertEqual(coordinator.usageRoundObservation?.malformed, 3)
+			await coordinator.requestExplicitManualRefresh()
+			XCTAssertEqual(coordinator.usageRoundObservation?.malformed, 1)
+			await coordinator.requestExplicitManualRefresh()
+			XCTAssertEqual(coordinator.usageRoundObservation?.malformed, expected, name)
+			if replay == first {
+				XCTAssertEqual(coordinator.servingHeader, a.header)
+				XCTAssertEqual(coordinator.state, .ready(a.payload))
+			} else {
+				XCTAssertEqual(coordinator.servingHeader, b.header)
+				XCTAssertEqual(coordinator.state, .degraded(previous: b.payload, issue: .helper(.malformedOutput)))
+			}
+			coordinator.stopAppWork()
+			XCTAssertNil(coordinator.usageRoundObservation)
+		}
+	}
+
+	func testUsageRoundInterveningScansDoNotForgetBootstrapIdentity() async throws {
+		// Exercise both private adapters on the same coordinator. A given App
+		// normally uses one host mode throughout its lifetime.
+		@MainActor final class MixedHost: DesktopSnapshotRefreshing {
+			let runner: EmbeddedHelperRunner
+			var useScan = false
+			init(_ runner: EmbeddedHelperRunner) { self.runner = runner }
+			func refresh(recentLimit: Int) async throws -> DesktopWireEnvelopeV1 {
+				if useScan { return try await runner.snapshot(recentLimit: recentLimit) }
+				let full = try await runner.bootstrapServingSnapshot(progress: { _ in }, publication: { _ in })
+				guard let full else { throw HelperExecutionError.malformedOutput }
+				return full.payload
+			}
+		}
+		let snapshot = try servingCoordinatorFixture(id: "retained", full: true)
+		let prefix = try usageRoundPublication(snapshot)
+		func bootstrap(_ id: String, _ count: String?) -> TestHelperBehavior {
+			.output(.init(exitStatus: 0, stdout: prefix + usageRoundStream(scan: false, count: count, round: id)))
+		}
+		let a = bootstrap("opaque-z", "3")
+		let scan = TestHelperBehavior.output(.init(exitStatus: 0, stdout: usageRoundStream(scan: true, count: "2")))
+		let response = TestHelperBehavior.output(.init(exitStatus: 0, stdout: try JSONEncoder().encode(snapshot.payload)))
+		let process = UsageRoundProcess([a, scan, response, scan, response, bootstrap("zero", "0"),
+			bootstrap("absent", nil), .helperError(.timedOut), a, bootstrap("opaque-a", "3")])
+		let host = try MixedHost(usageRoundRunner(process))
+		let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: nil)
+		let expected: [Int64?] = [3, 2, 2, nil, nil, nil, nil, 3]
+		for (index, count) in expected.enumerated() {
+			host.useScan = index == 1 || index == 2
+			await coordinator.requestExplicitManualRefresh()
+			XCTAssertEqual(coordinator.usageRoundObservation?.malformed, count, "call \(index)")
+		}
+	}
+
+	func testUsageRoundClearsAtActualStartAndNeverReplays() async throws {
+		let snapshot = try servingCoordinatorFixture(id: "current", full: true, generationChanges: ["core_schema": 41])
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
+		let prefix = try usageRoundPublication(snapshot)
+		func success(_ count: String, _ round: String) -> TestHelperBehavior {
+			.output(.init(exitStatus: 0, stdout: prefix + usageRoundStream(scan: false, count: count, round: round)))
+		}
+		let process = UsageRoundProcess([success("3", "one"), success("1", "two"), success("4", "two"),
+			success("3", "three"), success("0", "four"), success("1", "five")])
+		let runner = try usageRoundRunner(process)
+		let coordinator = DesktopRefreshCoordinator(host: DesktopHost(runner: runner), snapshotStore: nil, wallNow: { now })
+		await coordinator.requestFullRefresh(trigger: .startup)
+		XCTAssertEqual(coordinator.usageRoundObservation?.malformed, 3)
+		await coordinator.requestLocalQuotaRefresh()
+		XCTAssertEqual(coordinator.usageRoundObservation?.malformed, 3)
+		await process.holdNext()
+		let refresh = Task { await coordinator.requestExplicitManualRefresh() }
+		await process.waitForHold()
+		XCTAssertNil(coordinator.usageRoundObservation)
+		XCTAssertEqual(coordinator.latestSnapshot, snapshot.payload)
+		await process.release()
+		await refresh.value
+		XCTAssertEqual(coordinator.usageRoundObservation?.malformed, 1)
+		await coordinator.requestExplicitManualRefresh()
+		XCTAssertNil(coordinator.usageRoundObservation, "replayed round ID")
+		await coordinator.requestSettingsRefresh(requiresFollowUp: false)
+		XCTAssertEqual(coordinator.usageRoundObservation?.malformed, 3)
+		await coordinator.requestExplicitManualRefresh()
+		XCTAssertNil(coordinator.usageRoundObservation)
+		await process.holdNext()
+		let stopped = Task { await coordinator.requestExplicitManualRefresh() }
+		await process.waitForHold()
+		coordinator.stopAppWork()
+		await process.release()
+		await stopped.value
+		XCTAssertNil(coordinator.usageRoundObservation)
+	}
+
+	func testUsageRoundEarlyDeliveryIgnoresLateTerminalAndBatch() async throws {
+		let snapshot = try servingCoordinatorFixture(id: "settled", full: true)
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
+		let head = try usageRoundPublication(snapshot) + usageRoundStream(scan: false)
+		let batch = Data(#"{"schema_version":2,"command":"desktop.bootstrap","type":"session_scope_batch","data":{}}"#.utf8)
+		let process = HeldBootstrapProcess(head: head.split(separator: 10).map { Data($0) },
+			tail: usageRoundStream(scan: false, count: "9", round: "late").split(separator: 10).map { Data($0) } + [batch])
+		let runner = try usageRoundRunner(process)
+		let coordinator = DesktopRefreshCoordinator(host: DesktopHost(runner: runner), snapshotStore: nil, wallNow: { now })
+		await coordinator.requestExplicitManualRefresh()
+		XCTAssertEqual(coordinator.usageRoundObservation?.malformed, 3)
+		process.release()
+		let batchResult = await runner.widgetSessionScopeDelivered(publication: snapshot.header.publicationID)
+		XCTAssertNil(batchResult)
+		XCTAssertEqual(coordinator.usageRoundObservation?.malformed, 3)
+		XCTAssertEqual(coordinator.state, .ready(snapshot.payload))
+	}
+
+	func testUsageRoundPairedGoStreams() async throws {
+		// The paired run replays byte-for-byte output from TestUsageRoundStreams.
+		// Standalone XCTest also covers both adapters without a Go toolchain.
+		let directory = ProcessInfo.processInfo.environment["AGENTDECK_USAGE_ROUND_TEST_DIR"]
+		for scan in [false, true] {
+			let name = scan ? "scan" : "desktop.bootstrap"
+			let data: Data
+			if let directory {
+				data = try Data(contentsOf: URL(fileURLWithPath: directory).appendingPathComponent(name + ".ndjson"))
+			} else if scan {
+				data = Data(#"""
+				{"schema_version":1,"command":"scan","generated_at":"2026-08-13T10:00:00Z","type":"progress","scope":"both","data":{"sequence":2,"stage":"completed","usage":{"state":"completed","committed":2,"skipped":0},"session":{"state":"completed","committed":2,"skipped":0}},"partial":false}
+				{"schema_version":1,"command":"scan","generated_at":"2026-08-13T10:00:00Z","type":"result","scope":"both","data":{"scope":"both","usage":{"state":"completed","changes":{"malformed":3}},"session":{"state":"completed"}},"partial":false}
+				"""#.utf8)
+			} else {
+				var bytes = try JSONSerialization.data(withJSONObject: ["schema_version": 2, "command": name, "type": "publication",
+					"data": JSONSerialization.jsonObject(with: JSONEncoder().encode(servingCoordinatorFixture(id: "full", full: true)))])
+				bytes.append(10)
+				bytes.append(Data(#"{"schema_version":2,"command":"desktop.bootstrap","type":"terminal","data":{"round_id":"a","usage":{"state":"completed","changes":{"malformed":3}},"session":{"state":"completed"}}}"#.utf8))
+				data = bytes
+			}
+			let snapshot = try JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: desktopFixtureData("snapshot-complete.json")))
+			let process = UsageRoundProcess([.output(.init(exitStatus: 0, stdout: data)), .output(.init(exitStatus: 0, stdout: snapshot))])
+			let runner = try usageRoundRunner(process)
+			let host: any DesktopSnapshotRefreshing = scan ? UsageRoundScanHost(runner) : DesktopHost(runner: runner)
+			let now = directory == nil ? try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:00:00Z")) : Date()
+			let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: nil, wallNow: { now })
+			await coordinator.requestFullRefresh(trigger: .manual)
+			XCTAssertEqual(coordinator.usageRoundObservation?.malformed, 3, name)
+			XCTAssertEqual(coordinator.usageRoundObservation?.hasSourceIssues, false, name)
+			if case .ready = coordinator.state {} else { XCTFail("unchanged success path: " + name) }
+			let calls = await process.calls
+			XCTAssertEqual(calls.count, scan ? 2 : 1)
+			XCTAssertEqual(calls.first, ["--format", "ndjson"] + name.components(separatedBy: "."))
+		}
+	}
+}

@@ -637,6 +637,7 @@ public struct EmbeddedHelperRunner: Sendable {
 	/// Shared by every copy of this runner: the bootstrap stream fills it and
 	/// the Widget collector reads it.
 	private let deliveredSessionScope = DeliveredSessionScopeBatches()
+	private var pairedUsageHelper = false
 
     public init(
         appBundleURL: URL,
@@ -655,6 +656,11 @@ public struct EmbeddedHelperRunner: Sendable {
         self.appBundleURL = appBundleURL
         self.process = process
         self.environment = resolvedEnvironment
+		// The App build embeds the matching Go producer. A caller supplying
+		// a different bundle or process has no such capability guarantee.
+		pairedUsageHelper = appBundleURL == Bundle.main.bundleURL && appBundleURL.pathExtension == "app"
+			&& ["com.kitdine.agentdeck", "com.kitdine.agentdeck.debug", "com.kitdine.agentdeck.perf"].contains(Bundle.main.bundleIdentifier ?? "")
+			&& process is FoundationEmbeddedHelperProcess
         ownershipSession = NativeOwnershipSession()
         self.timeout = timeout
     }
@@ -669,7 +675,8 @@ public struct EmbeddedHelperRunner: Sendable {
 
     init(appBundleURL: URL, process: any EmbeddedHelperProcess,
          environment: [String: String], timeout: Duration = Self.defaultTimeout,
-         ownershipSession: NativeOwnershipSession) {
+         ownershipSession: NativeOwnershipSession, pairedUsageHelper: Bool = false) {
+        self.pairedUsageHelper = pairedUsageHelper
         self.appBundleURL = appBundleURL
         self.process = process
         self.environment = environment
@@ -720,7 +727,8 @@ public struct EmbeddedHelperRunner: Sendable {
 		}
 		let stateRoot = try await resolveStateRoot()
 		let scanStarted = PerfTrace.begin()
-		try await scanIndexes(executableURL: executableURL, refreshID: refreshID, progress: progress)
+		let round = DesktopUsageRoundCall.claim(paired: pairedUsageHelper)
+		let terminal = try await scanIndexes(executableURL: executableURL, refreshID: refreshID, progress: progress, round: round)
 		PerfTrace.end(.scanRequest, since: scanStarted)
 		let drainStarted = PerfTrace.begin()
 		try await waitForCompletedScanWorkerToReleaseLock(stateRoot: stateRoot)
@@ -787,6 +795,9 @@ public struct EmbeddedHelperRunner: Sendable {
             throw HelperExecutionError.nonZeroExit(output.exitStatus)
         }
 
+		// The managed scan has finished. Decoding a separate snapshot cannot
+		// change its count, even when that snapshot proves unusable.
+		round?.settle(terminal)
 		do {
 			let decodeStarted = PerfTrace.begin()
 			let payload = try decodeDesktopSnapshotStream(output.stdoutLines)
@@ -991,7 +1002,8 @@ public struct EmbeddedHelperRunner: Sendable {
 	) async throws -> DesktopServingSnapshotV2? {
 		_ = try await resolveStateRoot()
 		let capture = DesktopBootstrapCapture()
-		let settlement = DesktopBootstrapSettlement()
+		let round = DesktopUsageRoundCall.claim(paired: pairedUsageHelper)
+		let settlement = DesktopBootstrapSettlement(round: round)
 		let delivered = deliveredSessionScope
 		let token = delivered.begin()
 		let process = self.process
@@ -1010,6 +1022,7 @@ public struct EmbeddedHelperRunner: Sendable {
 					timeout: .seconds(24 * 60 * 60),
 					maximumLineBytes: 8 * 1024 * 1024, maximumLines: 0,
 					onLine: { line in
+						if line.count > 8 * 1024 * 1024 { round?.discard() }
 						do {
 							let probe = try JSONDecoder().decode(DesktopBootstrapProbe.self, from: line)
 							guard probe.schemaVersion == 2, probe.command == "desktop.bootstrap" else {
@@ -1023,17 +1036,20 @@ public struct EmbeddedHelperRunner: Sendable {
 								publication(event.data)
 							case "progress":
 								let event = try JSONDecoder().decode(DesktopBootstrapProgress.self, from: line)
+								capture.noteProgress(event.data)
 								progress(event.data)
 							case "terminal":
+								if round != nil { capture.noteTerminal(DesktopUsageRoundTerminal.decode(line, bootstrap: true)) }
 								guard let event = try? JSONDecoder().decode(DesktopBootstrapTerminal.self, from: line),
 									event.data.usage.state == "completed", event.data.session.state == "completed"
 								else { break }
 								capture.finish()
 								if capture.isComplete, let latest = capture.latest {
 									delivered.expect(token, publication: latest.header.publicationID)
-									settlement.resume(.success(latest))
+									settlement.resume(.success(latest), observation: capture.observation(exitStatus: 0, stderr: Data()))
 								}
 							case "session_scope_batch":
+								capture.noteBatch()
 								// After the terminal line: a batch that cannot be read is
 								// only a missing delivery, never a failed round.
 								if let event = try? JSONDecoder().decode(DesktopBootstrapSessionScopeBatch.self, from: line) {
@@ -1047,17 +1063,19 @@ public struct EmbeddedHelperRunner: Sendable {
 						} catch { capture.fail() }
 					}
 				)
+				let observation = output.stdoutLineTruncated || output.stderrTruncated || Task.isCancelled ? nil
+					: capture.observation(exitStatus: output.exitStatus, stderr: output.stderr)
 				guard output.exitStatus == 0 else {
-					settlement.resume(.failure(HelperExecutionError.nonZeroExit(output.exitStatus)))
+					settlement.resume(.failure(HelperExecutionError.nonZeroExit(output.exitStatus)), observation: observation)
 					return
 				}
 				guard !output.stdoutLineTruncated, !output.stderrTruncated, capture.isComplete,
 					let latest = capture.latest
 				else {
-					settlement.resume(.failure(HelperExecutionError.malformedOutput))
+					settlement.resume(.failure(HelperExecutionError.malformedOutput), observation: observation)
 					return
 				}
-				settlement.resume(.success(latest))
+				settlement.resume(.success(latest), observation: observation)
 			} catch {
 				settlement.resume(.failure(error))
 			}
@@ -1072,8 +1090,9 @@ public struct EmbeddedHelperRunner: Sendable {
 	private func scanIndexes(
 		executableURL: URL,
 		refreshID: String,
-		progress: @escaping @Sendable (DesktopScanProgress) -> Void
-	) async throws {
+		progress: @escaping @Sendable (DesktopScanProgress) -> Void,
+		round: DesktopUsageRoundCall?
+	) async throws -> DesktopUsageRoundTerminal? {
 		let stage = "global_scan_stream"
 		let startedAt = Date()
 		do {
@@ -1105,16 +1124,25 @@ public struct EmbeddedHelperRunner: Sendable {
 			guard !output.stdoutLineTruncated, !output.stderrTruncated else {
 				throw HelperExecutionError.outputLimitExceeded
 			}
+			let observation = round == nil ? nil : usageRoundScanTerminal(output)
 			guard output.exitStatus == 0 else {
+				round?.settle(observation)
 				// Only counts enter the trace; raw helper output stays private.
 				PerfTrace.mark(.helperExit, PerfCount("exit_status", Int64(output.exitStatus)),
 					PerfCount("stdout_bytes", Int64(output.stdoutBytes)), PerfCount("stderr_bytes", Int64(output.stderr.count)))
 				throw HelperExecutionError.nonZeroExit(output.exitStatus)
 			}
-			_ = try decodeDesktopScanEventStream(output.stdoutLines)
+			do {
+				_ = try decodeDesktopScanEventStream(output.stdoutLines)
+			} catch {
+				// A valid partial result is still a failure for the snapshot.
+				round?.settle(observation)
+				throw error
+			}
 			if Task.isCancelled {
 				throw HelperExecutionError.cancelled
 			}
+			return observation
 		} catch is CancellationError {
 			throw HelperExecutionError.cancelled
 		} catch let error as HelperExecutionError where error == .cancelled {
@@ -1370,7 +1398,20 @@ func decodeDesktopScanEventStream(_ lines: [Data]) throws -> [DesktopScanProgres
 	}
 }
 
-private func decodeDesktopScanEventStreamUnchecked(_ lines: [Data]) throws -> [DesktopScanProgress] {
+private func usageRoundScanTerminal(_ output: HelperProcessLinesOutput) -> DesktopUsageRoundTerminal? {
+	let lines = output.stdoutLines
+	guard lines.count <= EmbeddedHelperRunner.maximumStreamLines,
+		lines.allSatisfy({ $0.count <= EmbeddedHelperRunner.maximumStreamLineBytes }),
+		let last = lines.last, let terminal = DesktopUsageRoundTerminal.decode(last, bootstrap: false),
+		terminal.matchesExit(output.exitStatus, stderr: output.stderr),
+		let progress = try? decodeDesktopScanEventStreamUnchecked(lines, observing: true),
+		progress.last?.usage.state == "completed",
+		progress.last?.session.state == (terminal.sessionFailure == nil ? "completed" : "failed")
+	else { return nil }
+	return terminal
+}
+
+private func decodeDesktopScanEventStreamUnchecked(_ lines: [Data], observing: Bool = false) throws -> [DesktopScanProgress] {
 	guard !lines.isEmpty else {
 		throw HelperExecutionError.malformedOutput
 	}
@@ -1387,7 +1428,7 @@ private func decodeDesktopScanEventStreamUnchecked(_ lines: [Data]) throws -> [D
 		}
 		switch probe.type {
 		case "progress":
-			guard resultCount == 0 else {
+			guard resultCount == 0, !observing || (!probe.partial && progress.last?.stage != .completed) else {
 				throw HelperExecutionError.malformedOutput
 			}
 			let value = try decodeDesktopScanProgress(line)
@@ -1399,14 +1440,14 @@ private func decodeDesktopScanEventStreamUnchecked(_ lines: [Data]) throws -> [D
 		case "result":
 			let result = try JSONDecoder().decode(DesktopScanResultEnvelope.self, from: line)
 			guard index == lines.count - 1,
-				!probe.partial,
+				(observing || !probe.partial),
 				result.schemaVersion == DesktopWireEnvelopeV1.schemaVersion,
 				result.command == "scan",
 				result.type == "result",
 				result.scope == "both",
 				result.data.scope == "both",
 				result.data.usage.state == "completed",
-				result.data.session.state == "completed"
+				(result.data.session.state == "completed" || (observing && result.data.session.state == "failed"))
 			else {
 				throw HelperExecutionError.malformedOutput
 			}
@@ -1562,6 +1603,8 @@ private struct DesktopBootstrapSessionScopeBatch: Decodable {
 /// when the helper has exited.
 private final class DesktopBootstrapSettlement: @unchecked Sendable {
 	private let lock = NSLock()
+	private let round: DesktopUsageRoundCall?
+	init(round: DesktopUsageRoundCall?) { self.round = round }
 	private var continuation: CheckedContinuation<DesktopServingSnapshotV2?, Error>?
 	private var result: Result<DesktopServingSnapshotV2?, Error>?
 	private var settled = false
@@ -1577,10 +1620,11 @@ private final class DesktopBootstrapSettlement: @unchecked Sendable {
 		lock.unlock()
 	}
 
-	func resume(_ result: Result<DesktopServingSnapshotV2?, Error>) {
+	func resume(_ result: Result<DesktopServingSnapshotV2?, Error>, observation: DesktopUsageRoundTerminal? = nil) {
 		lock.lock()
 		guard !settled else { lock.unlock(); return }
 		settled = true
+		round?.settle(observation)
 		let continuation = self.continuation
 		self.continuation = nil
 		if continuation == nil { self.result = result }
@@ -1689,7 +1733,52 @@ private final class DesktopBootstrapCapture: @unchecked Sendable {
 	private var value: DesktopServingSnapshotV2?
 	private var terminal = false
 	private var failed = false
-	func install(_ value: DesktopServingSnapshotV2) { lock.lock(); defer { lock.unlock() }; self.value = value }
+	private var pending: DesktopUsageRoundTerminal?
+	private var lastProgress: DesktopScanProgress?
+	private var sawTerminal = false
+	private var invalidObservation = false
+
+	func install(_ value: DesktopServingSnapshotV2) {
+		lock.withLock {
+			if sawTerminal { invalidObservation = true }
+			self.value = value
+		}
+	}
+
+	func noteProgress(_ progress: DesktopScanProgress) {
+		lock.withLock {
+			if sawTerminal || lastProgress?.stage == .completed || lastProgress.map({ $0.sequence >= progress.sequence }) == true {
+				invalidObservation = true
+			}
+			lastProgress = progress
+		}
+	}
+
+	func noteTerminal(_ candidate: DesktopUsageRoundTerminal?) {
+		lock.withLock {
+			if sawTerminal { invalidObservation = true }
+			sawTerminal = true
+			pending = candidate
+		}
+	}
+
+	func noteBatch() {
+		lock.withLock {
+			if !terminal { invalidObservation = true }
+		}
+	}
+
+	func observation(exitStatus: Int32, stderr: Data) -> DesktopUsageRoundTerminal? {
+		lock.withLock {
+			guard !failed, !invalidObservation, let pending, pending.matchesExit(exitStatus, stderr: stderr) else { return nil }
+			if let progress = lastProgress {
+				guard progress.stage == .completed, progress.usage.state == "completed",
+					progress.session.state == (pending.sessionFailure == nil ? "completed" : "failed")
+				else { return nil }
+			}
+			return pending
+		}
+	}
 	func finish() { lock.lock(); defer { lock.unlock() }; terminal = true }
 	func fail() { lock.lock(); defer { lock.unlock() }; failed = true }
 	var latest: DesktopServingSnapshotV2? { lock.lock(); defer { lock.unlock() }; return value }
@@ -2714,6 +2803,8 @@ public final class DesktopRefreshCoordinator {
 	public private(set) var latestSnapshot: DesktopWireEnvelopeV1?
 	public private(set) var servingHeader: DesktopServingHeaderV2?
 	public private(set) var scanProgress: DesktopScanProgress?
+	private var observedUsageRound: DesktopUsageRoundObservation?
+	@_spi(DesktopApp) public var usageRoundObservation: DesktopUsageRoundObservation? { observedUsageRound }
 	public private(set) var fullAttempt: DesktopFullAttemptState = .idle
 	public private(set) var widgetPublication: DesktopWidgetPublicationState = .neverPublished
 	/// The complete default-scope views of the last accepted Widget batch and
@@ -2758,6 +2849,9 @@ public final class DesktopRefreshCoordinator {
 	@ObservationIgnored private var activeFullGeneration: Int?
 	@ObservationIgnored private var fullQuotaPhaseCompleted = false
 	@ObservationIgnored private var generation = 0
+	// A receipt can outlive intervening rounds. Keep only the opaque IDs
+	// of accepted v2 observations, O(distinct IDs) until stop or deinit.
+	@ObservationIgnored private var observedBootstrapRoundIDs = Set<String>()
 	@ObservationIgnored private var quotaOperationSequence: UInt64 = 0
 	@ObservationIgnored private var widgetPublicationGeneration: UInt64 = 0
 	@ObservationIgnored private var successResetToken: UInt64 = 0
@@ -2860,6 +2954,8 @@ public final class DesktopRefreshCoordinator {
 
 	public func stopAppWork() {
 		appWorkStopped = true
+		observedUsageRound = nil
+		observedBootstrapRoundIDs.removeAll()
 		activeRestore?.cancel()
 		activeRefresh?.cancel()
 		activeQuotaOperation?.precedingLocal?.cancel()
@@ -3158,10 +3254,28 @@ public final class DesktopRefreshCoordinator {
 		await drainPendingQuotaIfPossible()
 	}
 
+	private func installUsageObservation(_ terminal: DesktopUsageRoundTerminal) {
+		// v1 has only the managed invocation's identity and cannot retire v2 IDs.
+		if let id = terminal.roundID, !observedBootstrapRoundIDs.insert(id).inserted { return }
+		observedUsageRound = terminal.observation
+	}
+
+	private func observingUsageRound<T: Sendable>(_ call: DesktopUsageRoundCall, generation: Int,
+		operation: @MainActor () async throws -> T) async rethrows -> T {
+		defer {
+			if let terminal = call.take(), generation == self.generation, !Task.isCancelled, !appWorkStopped {
+				installUsageObservation(terminal)
+			}
+		}
+		return try await DesktopUsageRoundCall.$current.withValue(call, operation: operation)
+	}
+
 	private func performFullRefresh(trigger: DesktopFullRefreshTrigger, recentLimit: Int, explicitQuota: Bool) async {
 		if trigger == .sourceChange { PerfTrace.mark(.sourceProcessing) }
 		generation &+= 1
 		let currentGeneration = generation
+		let usageRound = DesktopUsageRoundCall()
+		update(\.observedUsageRound, nil)
 		activeFullGeneration = currentGeneration
 		fullQuotaPhaseCompleted = false
 		successResetToken &+= 1
@@ -3177,13 +3291,15 @@ public final class DesktopRefreshCoordinator {
 				await self?.runQuotaOperation(priority: priority, mode: .standalone)
 			}
 			do {
-				let prepared = try await bootstrap.bootstrapServingSnapshot(
-					progress: { [weak self] progress in Task { @MainActor in self?.publishProgress(progress, generation: currentGeneration) } },
-					publication: { [weak self] prepared in Task { @MainActor in
-						guard let self, self.generation == currentGeneration else { return }
-						self.installServingPublication(prepared)
-					} }
-				)
+				let prepared = try await observingUsageRound(usageRound, generation: currentGeneration) {
+					try await bootstrap.bootstrapServingSnapshot(
+						progress: { [weak self] progress in Task { @MainActor in self?.publishProgress(progress, generation: currentGeneration) } },
+						publication: { [weak self] prepared in Task { @MainActor in
+							guard let self, self.generation == currentGeneration else { return }
+							self.installServingPublication(prepared)
+						} }
+					)
+				}
 				guard currentGeneration == generation, !Task.isCancelled else { quotaTask.cancel(); return }
 				guard let prepared else { throw HelperExecutionError.malformedOutput }
 				installServingPublication(prepared)
@@ -3224,9 +3340,11 @@ public final class DesktopRefreshCoordinator {
 		guard currentGeneration == generation, !Task.isCancelled else { return }
 
 		do {
-			let envelope = try await host.refresh(recentLimit: recentLimit) { [weak self] progress in
-				Task { @MainActor in
-					self?.publishProgress(progress, generation: currentGeneration)
+			let envelope = try await observingUsageRound(usageRound, generation: currentGeneration) {
+				try await host.refresh(recentLimit: recentLimit) { [weak self] progress in
+					Task { @MainActor in
+						self?.publishProgress(progress, generation: currentGeneration)
+					}
 				}
 			}
 			guard currentGeneration == generation, !Task.isCancelled else { return }
@@ -3617,6 +3735,7 @@ private final class RunningProcess: @unchecked Sendable {
 }
 
 private final class BoundedData: @unchecked Sendable {
+	private let round = DesktopUsageRoundCall.current
     private let maximumBytes: Int
     private let lock = NSLock()
     private var storage = Data()
@@ -3636,6 +3755,7 @@ private final class BoundedData: @unchecked Sendable {
         }
         if data.count > remaining {
             truncated = true
+			round?.discard()
         }
     }
 
@@ -3653,6 +3773,8 @@ private final class BoundedData: @unchecked Sendable {
 }
 
 private final class BoundedLines: @unchecked Sendable {
+	// Bootstrap may settle before the process returns its truncation flags.
+	private let round = DesktopUsageRoundCall.current
 	private let maximumLineBytes: Int
 	private let maximumLines: Int
 	private let lock = NSLock()
@@ -3681,6 +3803,7 @@ private final class BoundedLines: @unchecked Sendable {
 			guard !discardingLine else { continue }
 			guard current.count < maximumLineBytes else {
 				truncated = true
+				round?.discard()
 				discardingLine = true
 				current.removeAll(keepingCapacity: false)
 				continue
@@ -3693,6 +3816,7 @@ private final class BoundedLines: @unchecked Sendable {
 		lock.lock()
 		defer { lock.unlock() }
 		if !current.isEmpty || discardingLine {
+			round?.discard()
 			finishCurrentLine()
 		}
 	}
@@ -3730,5 +3854,46 @@ private final class BoundedLines: @unchecked Sendable {
 		lock.lock()
 		defer { lock.unlock() }
 		return truncated
+	}
+}
+
+/// One actual main refresh owns exactly one managed scan. Task-local scope
+/// carries the invocation through existing host protocols without changing
+/// callers or starting a second helper. Only its owner consumes the result.
+private final class DesktopUsageRoundCall: @unchecked Sendable {
+	@TaskLocal static var current: DesktopUsageRoundCall?
+	private let lock = NSLock()
+	private var claimed = false
+	private var settled = false
+	private var discarded = false
+	private var terminal: DesktopUsageRoundTerminal?
+
+	static func claim(paired: Bool) -> DesktopUsageRoundCall? {
+		guard let call = current else { return nil }
+		return call.lock.withLock {
+			guard paired, !call.claimed, !call.settled else { call.discarded = true; return nil }
+			call.claimed = true
+			return call
+		}
+	}
+
+	func discard() {
+		lock.withLock { if !settled { discarded = true } }
+	}
+
+	func settle(_ value: DesktopUsageRoundTerminal?) {
+		lock.withLock {
+			guard !settled else { return }
+			settled = true
+			if !discarded { terminal = value }
+		}
+	}
+
+	func take() -> DesktopUsageRoundTerminal? {
+		lock.withLock {
+			settled = true
+			defer { terminal = nil }
+			return discarded ? nil : terminal
+		}
 	}
 }
