@@ -178,6 +178,7 @@ type codexSourceReducer struct {
 	compactions []codexCompaction
 	contexts    map[string]codexTurnEvidence
 	tailPair    *codexTailPair
+	proof       *codexProofCapture
 
 	// These proofs are local to a capture, never an unbounded cursor tail.
 	seenExecutions map[string]bool
@@ -598,12 +599,18 @@ func (c *codexSourceReducer) observe(v map[string]any, offset int64, e Event) bo
 			}
 			return false
 		}
+		if c.proof != nil {
+			c.proof.observe(offset, last, total, false)
+		}
 		vec, valid := readCodexVector(last, false)
 		o := codexLegacyObservation{event: e, usage: vec, matches: valid && vec.matchesAdmitted(e.Tokens)}
 		if hasTotal {
 			o.total = &counts
 		}
 		if !o.matches && valid && base != nil && vec.complete(last) && c.coveredInterval(previous, start, o) {
+			if c.proof != nil {
+				c.proof.covered = append(c.proof.covered, c.proof.legacyProof(c.path, e))
+			}
 			break
 		}
 		c.legacy = append(c.legacy, o)
@@ -707,6 +714,13 @@ func (c *codexSourceReducer) observeExact(v, p map[string]any, offset int64) boo
 	}
 	if r.Turn == "" {
 		return false
+	}
+	if c.proof != nil {
+		var thread map[string]any
+		if r.Kind == codexExecution {
+			thread, _ = p["thread_token_usage"].(map[string]any)
+		}
+		c.proof.observe(offset, raw, thread, true)
 	}
 	if vec, ok := readCodexVector(raw, true); ok {
 		r.Usage = &vec
@@ -952,6 +966,7 @@ func (c *codexSourceReducer) pairLateOpeningProofs(used []bool) {
 		}
 		if match >= 0 {
 			used[match] = true
+			c.proof.pair(r.Offset, match)
 			r.Pair, r.Corroborated = "dual", true
 			if r.Model == "" {
 				r.Model = c.legacy[match].event.Model
@@ -989,6 +1004,7 @@ func (c *codexSourceReducer) pairTurnRequests(used []bool, start func(int64) int
 			if match >= 0 {
 				old := c.legacy[match]
 				used[match] = true
+				c.proof.pair(r.Offset, match)
 				r.Pair = "dual"
 				// The thread counter and the legacy counter can start from
 				// different baselines. An equal endpoint is an independent vote
@@ -1017,6 +1033,7 @@ func (c *codexSourceReducer) pairTurnRequests(used []bool, start func(int64) int
 				if !used[j] && old.event.SourceOffset >= lowerBound && old.event.EventID == r.Turn &&
 					old.matches && old.usage == *r.Usage && old.total != nil && *old.total == *o.cumulative {
 					used[j] = true
+					c.proof.pair(r.Offset, j)
 					r.Pair, r.Corroborated = "dual", true
 					if r.Model == "" {
 						r.Model = old.event.Model
@@ -1065,6 +1082,7 @@ func (c *codexSourceReducer) pairCompaction(o *codexExactObservation, anchor, ex
 	}
 	switch len(matches) {
 	case 1:
+		c.proof.pair(r.Offset, matches[0])
 		r.Pair = "compaction"
 	case 0:
 	default:
