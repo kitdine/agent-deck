@@ -21,7 +21,7 @@ updated: 2026-12-11
 
 | Task | Dev | Review |
 | --- | --- | --- |
-| 1. `proof-record` | [ ] | [ ] |
+| 1. `proof-record` | [x] | [x] |
 | 2. `schema-41` | [ ] | [ ] |
 | 3. `serving-compatibility` | [ ] | [ ] |
 | 4. `portable-proof-removal` | [ ] | [ ] |
