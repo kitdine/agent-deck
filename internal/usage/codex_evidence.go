@@ -3,6 +3,7 @@ package usage
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -739,6 +740,11 @@ func codexEvidenceRowID(key, scope string) string {
 	return codexEvidenceHash("row", key, scope)
 }
 
+func codexGuardianTurnKey(digest, thread, turn string) string {
+	enc := base64.RawURLEncoding.EncodeToString
+	return codexLedgerKey(digest, "guardian-turn-v1", enc([]byte(thread))+":"+enc([]byte(turn)))
+}
+
 func codexEvidenceRowMatches(key, digest string, r *codexResponseEvidence) bool {
 	if r == nil || len(r.Representations) == 0 || codexResponseDigest(key) != digest ||
 		r.Warning != "" && r.Warning != codexResponseConflict {
@@ -752,8 +758,9 @@ func codexEvidenceRowMatches(key, digest string, r *codexResponseEvidence) bool 
 			return true
 		}
 		if c.Kind == codexGuardian && (r.Scope == codexGuardian || r.Scope == "unplaced" || r.Scope == codexExecution) {
-			k := codexLedgerKey(digest, codexGuardian, c.Thread)
-			if key == k || strings.HasPrefix(key, k+":") {
+			// Match the entire identifier. A colon can belong to a short
+			// key's thread, and the turn format has its own scope segment.
+			if key == codexLedgerKey(digest, codexGuardian, c.Thread) || key == codexGuardianTurnKey(digest, c.Thread, c.Turn) {
 				if r.Scope != codexExecution || slices.ContainsFunc(r.Representations, func(x codexResponseCandidate) bool { return x.Kind == codexExecution && codexMatchingRequester(x, c) }) {
 					return true
 				}
@@ -882,9 +889,10 @@ type codexMemberCopy struct {
 }
 
 type codexDecodedRow struct {
-	key string
-	id  string
-	ref codexEvidenceRef
+	key   string
+	id    string
+	scope string
+	ref   codexEvidenceRef
 }
 
 func readCodexEvidenceRow(digest string, row codexEvidenceRow, copies map[string]*codexMemberCopy) (codexDecodedRow, error) {
@@ -909,6 +917,7 @@ func readCodexEvidenceRow(digest string, row codexEvidenceRow, copies map[string
 		return result, errCodexEvidence
 	}
 	result.id = codexEvidenceRowID(row.Key, r.Scope)
+	result.scope = r.Scope
 	block, versioned := obj["evidence_v1"]
 	if versioned {
 		var ref codexEvidenceRef
@@ -987,6 +996,23 @@ func (r codexDecodedRow) carrier(rows map[string]codexDecodedRow) (codexEvidence
 	return g, true
 }
 
+// Every compatibility list covers the whole digest. As on write, check each
+// row against its own group's originals, before applying current revocations.
+func (g codexEvidenceGroup) matchesRows(rows map[string]codexDecodedRow, members map[string]codexEvidenceMember) bool {
+	local := codexResponseEvidence{Representations: make([]codexResponseCandidate, 0, len(members))}
+	for _, m := range members {
+		local.Representations = append(local.Representations, m.Candidate)
+	}
+	for _, id := range g.Rows {
+		row := rows[id]
+		local.Scope = row.scope
+		if !codexEvidenceRowMatches(row.key, row.ref.Digest, &local) {
+			return false
+		}
+	}
+	return true
+}
+
 // Resolve a complete digest before any key change. The callback supplies
 // independent checkpoint/locator evidence; nil means no such evidence.
 // Invalid new blocks never turn into old originals merely by losing fields.
@@ -1044,7 +1070,6 @@ func decodeCodexEvidence(digest string, input []codexEvidenceRow, verify func(co
 	assigned := make(map[string]bool)
 	for _, g := range groups {
 		byID := make(map[string]codexEvidenceMember, len(g.Members))
-		revoked := make(map[string]bool)
 		for _, m := range g.Members {
 			copy := copies[m.Slot]
 			if copy == nil || copy.alternatives != nil || claims[m.Slot] != 1 || !copy.intact || copy.rows != len(rows) {
@@ -1059,6 +1084,14 @@ func decodeCodexEvidence(digest string, input []codexEvidenceRow, verify func(co
 				out.Incomplete = true
 				continue
 			}
+			byID[m.ID] = m
+		}
+		if !g.matchesRows(rows, byID) {
+			out.Incomplete = true
+			continue
+		}
+		revoked := make(map[string]bool)
+		for _, m := range byID {
 			assigned[m.Slot] = true
 			origin := origins[m.Slot]
 			if origin.Revoked || origin.Generation != "" && m.Generation != "" && origin.Generation != m.Generation ||
@@ -1067,12 +1100,12 @@ func decodeCodexEvidence(digest string, input []codexEvidenceRow, verify func(co
 				out.Revoked = append(out.Revoked, m.ID)
 			} else if m.Generation != "" && origin.Generation == "" {
 				m.Unverified = true
+				byID[m.ID] = m
 			}
 			if m.Unverified || m.Generation == "" || m.Boundary == "" {
 				g.Closed = false
 				out.Incomplete = true
 			}
-			byID[m.ID] = m
 		}
 		// A successor revoked now can still prove a past retirement. Check
 		// the stored endpoints before pruning, without promoting an unknown

@@ -2,7 +2,9 @@ package usage
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -347,6 +349,7 @@ func TestGuardianLegacyMemberConstraints(t *testing.T) {
 }
 
 func TestGuardianEvidenceCodec(t *testing.T) {
+	t.Run("parent turn keys", testGuardianParentTurnRows)
 	t.Run("replacement retirement", testGuardianReplacementRetirement)
 	digest := codexDigest("private-response-id")
 	generation, second := newCodexGeneration(), newCodexGeneration()
@@ -735,6 +738,95 @@ func TestGuardianEvidenceCodec(t *testing.T) {
 		group.Members[0].Legacy.Total = &incomplete
 		if group.normalize(digest) == nil {
 			t.Fatal("tail pair alone certified legacy endpoint")
+		}
+	})
+}
+
+// Use the two independent parent turns from TestGuardianParentTurnKeys.
+// The codec gets the partition as input. Keys alone must not create votes.
+func testGuardianParentTurnRows(t *testing.T) {
+	digest := codexDigest("response")
+	dir := t.TempDir()
+	generations := make(map[string]string)
+	read := func(name string, lines ...string) codexEvidenceMember {
+		t.Helper()
+		f := proofRollout{path: filepath.Join(dir, name+".jsonl"), generation: newCodexGeneration()}
+		writeSource(t, f.path, lines...)
+		members := f.read(t).Members[digest]
+		if len(members) != 1 {
+			t.Fatalf("%s: got %d representations", name, len(members))
+		}
+		generations[f.path] = f.generation
+		return members[0]
+	}
+	verify := func(c codexResponseCandidate) codexEvidenceOrigin {
+		return codexEvidenceOrigin{Generation: generations[c.Source]}
+	}
+	b := read("B", guardianChildLines(t, treeChild, treeParent, "response", "t1", 200)...)
+	c := read("C", guardianChildLines(t, treeOther, treeParent, "response", "t2", 42)...)
+	meta := treeMeta(t, treeParent, treeParent, nil)
+	first := read("G1", meta, treeGuardian(t, "response", "t1", "gpt-5.4", 200))
+	second := read("G2", meta, treeGuardian(t, "response", "t2", "gpt-5.4", 42))
+	all := []codexResponseCandidate{b.Candidate, c.Candidate, first.Candidate, second.Candidate}
+	enc := base64.RawURLEncoding.EncodeToString
+	prefix := codexResponsePrefix + digest + ":guardian-turn-v1:" + enc([]byte(treeParent)) + ":"
+	k1, k2 := prefix+enc([]byte("t1")), prefix+enc([]byte("t2"))
+	short := codexLedgerKey(digest, codexGuardian, treeParent)
+	events := []Event{
+		codexLedgerEvent(k1, codexExecution, b.Candidate, true, false, all),
+		codexLedgerEvent(k2, codexExecution, c.Candidate, true, false, all),
+	}
+	groups := []codexEvidenceGroup{
+		{Keys: []string{k1}, Members: []codexEvidenceMember{b, first}},
+		{Keys: []string{k2}, Members: []codexEvidenceMember{c, second}},
+	}
+	wrongParent := codexResponsePrefix + digest + ":guardian-turn-v1:" + enc([]byte(treeChild)) + ":" + enc([]byte("t1"))
+	for _, key := range []string{wrongParent, k1 + "=", short + ":t1"} {
+		if codexEvidenceRowMatches(key, digest, events[0].Facts.codexResponse) {
+			t.Fatalf("accepted mismatched or noncanonical Guardian key %q", key)
+		}
+	}
+	for _, tc := range []struct{ name, key string }{{"both", k1}, {"mixed", short}} {
+		t.Run(tc.name, func(t *testing.T) {
+			es, gs := slices.Clone(events), slices.Clone(groups)
+			es[0].Key, gs[0].Keys = tc.key, []string{tc.key}
+			rows, err := encodeCodexEvidence(digest, es, gs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := decodeCodexEvidence(digest, rows, verify)
+			if err != nil || got.Incomplete || len(got.Groups) != 2 || len(got.Unassigned) != 0 {
+				t.Fatalf("lost parent turn: %v, %d groups", err, len(got.Groups))
+			}
+			replay, err := encodeCodexEvidence(digest, es, got.Groups)
+			if err != nil || !reflect.DeepEqual(replay, rows) {
+				t.Fatal("parent turn round trip changed evidence", err)
+			}
+		})
+	}
+	t.Run("group binding", func(t *testing.T) {
+		// Every row lists both turns. Keep those originals intact and check
+		// that a reference to the other partition cannot validate this key.
+		swapped := slices.Clone(groups)
+		swapped[0].Keys, swapped[1].Keys = groups[1].Keys, groups[0].Keys
+		if _, err := encodeCodexEvidence(digest, events, swapped); err != errCodexEvidence {
+			t.Fatal("encoded the other group's parent turn")
+		}
+		var rows []codexEvidenceRow
+		for i, e := range events {
+			g := groups[1-i]
+			g.Rows = []string{codexEvidenceRowID(e.Key, codexExecution)}
+			ref := g.reference(digest)
+			ref.Group = &g
+			raw, err := encodeRequestFactsWithEvidence(e, &ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows = append(rows, codexEvidenceRow{Key: e.Key, Raw: []byte(raw.String)})
+		}
+		got, err := decodeCodexEvidence(digest, rows, verify)
+		if err != nil || !got.Incomplete || len(got.Groups) != 0 || len(got.Unassigned) != len(all) {
+			t.Fatalf("misbound parents: %v, %d groups, %d originals", err, len(got.Groups), len(got.Unassigned))
 		}
 	})
 }
