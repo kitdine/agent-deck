@@ -101,7 +101,7 @@ class WidgetIntentMetricsTest(unittest.TestCase):
         if not success:
             self.assertEqual(result.returncode, 1)
             self.assertFalse(result.stdout)
-            return
+            return result.stderr
         self.assertEqual(result.returncode, 0)
         self.assertFalse(result.stderr)
         if not expect_metrics:
@@ -154,11 +154,19 @@ class WidgetIntentMetricsTest(unittest.TestCase):
                                           "bytes": len(data), "format": "binary_plist"})
 
     def test_failures_are_private_and_never_partial(self):
-        for suffix in (".missing", ".wrong", ".error"):
-            marker = Path(str(self.widget / ACTIONS) + suffix)
-            marker.touch()
-            self.check(success=False)
-            marker.unlink()
+        for role, bundle in (("host", self.host), ("widget", self.widget)):
+            for suffix, message in (
+                (".missing", "missing Widget configuration intent ClientPeriodWidgetIntent"),
+                (".wrong", "unexpected Widget configuration identifier for ClientPeriodWidgetIntent"),
+                (".error", "unexpected Quota or client comparison configuration metadata"),
+            ):
+                with self.subTest(role=role, failure=suffix):
+                    marker = Path(str(bundle / ACTIONS) + suffix)
+                    marker.touch()
+                    try:
+                        self.assertEqual(self.check(success=False), f"{role}: {message}\n".encode())
+                    finally:
+                        marker.unlink()
         converted = Path(str(self.widget / ACTIONS) + ".json")
         invalid = verified_metadata()
         invalid["enums"][0]["cases"].reverse()
