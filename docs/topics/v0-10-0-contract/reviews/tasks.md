@@ -501,3 +501,17 @@ scripts/run-go-test.sh -p=1 ./internal/ingest -run '^TestAntigravity(Round11Over
 ```
 
 第一组通过 8 个顶层用例和 5 个子用例，ingest 无匹配。第二组补验 ingest 两项通过。无失败或跳过。文档结构、专题、链接和空白检查通过。勾选 Review 得到 `dc3ea370fce88c82b5f6ab2cea5ee61a34c193a7`，逆转后与送审稿一致。CEv1 状态 `a31fea84d84fff03abd946db4b06f491757fdb10b93c86e2eaac45e9439373a3` 三项通过。
+
+## Round 25 — 2026-12-12
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+Claude Code 与 OpenCode 额度受限，按用户指定的接续方式，由新的 Codex 6.3 Astra high 冷会话独立复评。基线 `c00a52f5127e478f9d2272ff782fa8583b7cfa85`，送审稿 `2943e631d5a58b7b740ad0a9da82ea46656d797f`。只复核两项用户决定及直接交互，沿用此前未失效的结论。无新增发现。
+
+- 保留全部原工单。Guardian 互证转入 Lane B，新增独立的会话备份路径修复，成员表由 15 行增至 16 行。核心 41 仍仅由 Antigravity 双库证明专题承担。
+- 第 11 项覆盖真实互证、缺证歧义处理与防止同一请求重复计量。核对会话树已进入基线，以及累计区间变更、解析版本 16 和计价 C3 的同集合前提。未以早期对账代替组合验证。
+- 第 14 项与第 13 项共同覆盖双根及单根、已提交的 WAL、无会话对照、隔离恢复、证明清除和检查点保留。后合入者须按实际内容重新检查路径编码与备份链路。
+
+隔离副本的文档结构、专题、相对链接及空白检查通过。仅勾选文档 Review 后得到 `efa7e4deac969d0788f20d67eefcc62d368fee5d`，反向还原与送审稿逐字节相同。状态 `adfebac7e1773b33f9b6353cc6bdf81ba47a307fcd1c4d4a47a70e79c39ef8d2` 三项准则通过。本轮没有执行产品或版本组合验收，没有纳入组装评审草稿。
