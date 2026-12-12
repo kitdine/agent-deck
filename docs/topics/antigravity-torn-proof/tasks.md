@@ -37,7 +37,7 @@ updated: 2026-12-12
 
 ## 执行边界
 
-分解依据为 `8f68e493` 的需求 `cb4d368c`、架构 `646846a3`、终版 `7e948681`。以下 R1–R9 指[需求验收](requirements.md#验收)的九组，§ 指[架构](architecture.md)章节。每项须在文档集及所列前置任务通过相应评审和门禁后开始。1 与 2 可各自起步，3、4 分别承接 2。7、8 共用 5、6 的约定，9 才向生产入口提供能力。11 在 3 后串行修改同一 Swift 协调器，12 承接 11。10 汇合存储、采集与运行时，13 汇合 10 和 12。实际基线变更时先核对文件交集、版本常量、测试前提和已审语义。相同文件串行落地，不用中间提交独立安装、升级或发布。
+分解依据为需求 `cb4d368c`、菜单栏终版 `7e948681` 和 `7306e17c` 修订的架构 `c25bd471`。以下 R1–R9 指[需求验收](requirements.md#验收)的九组，§ 指[架构](architecture.md)章节。每项须在文档集及所列前置任务通过相应评审和门禁后开始。1 与 2 可各自起步，3、4 分别承接 2。7、8 共用 5、6 的约定，9 才向生产入口提供能力。11 在 3 后串行修改同一 Swift 协调器，12 承接 11。10 汇合存储、采集与运行时，13 汇合 10 和 12。实际基线变更时先核对文件交集、版本常量、测试前提和已审语义。相同文件串行落地，不用中间提交独立安装、升级或发布。
 
 - 版本基准为 `40f9d528:docs/topics/v0-10-0-contract/tasks.md`，联合验收第 8、11、13 项的交集由 10、13 交给版本主控复核。仅本专题占用 Core Schema 41。其他成员的 40 是各自基线。遇版本冲突交回裁定，不自行顺延。保持会话 schema 1、Antigravity 读取规则 6、现有解析版本归属、计价、wire、清单和 App Group 协议。不得把支持 schema 41 等同于信任所有旧发布。
 - 每项限列出的文件、同包直接对应测试及必要的合成夹具。新增文件名为建议落点。共享代码由对应项负责，验收项仅补验收测试和合成样例，发现偏差回到责任项。禁止改源日志、猜测缺失调用和金额、扩展枚举或访问权限、增加共享账本、修改客户端配置、改价格或会话检索规则、处理另案的五类损坏证据。保持命令、公共字段、警告、退出码及双域独立结果。没有新设置、Widget、通知、下钻或后台任务。未声明的契约或界面变化先回到设计评审。
@@ -126,8 +126,9 @@ agentdeck_torn_swift() (
 
 ### 6. publication-coordination
 
-前置 1、2，L3。§1 身份、§3 全节，R2–3、R6–8。限 `internal/store/antigravity_proof.go` 的已有句柄校验、点查与事务协调，`internal/ingest` 中与 1 对接的值类型及定向测试。只定义两域可共用的访问边界，生产装配归 9。
+前置 1、2，L3。§1 身份、§3 全节，R2–3、R6–8。限 `internal/store/antigravity_proof.go`、`antigravity_proof_conn.go` 的已有句柄校验、点查与事务协调，`internal/store/{store,read_pool,perf_tx}.go` 中必要的开库、逐连接身份与租约处理，`internal/ingest/antigravity_proof_source.go` 的来源绑定及同包定向测试。只定义两域可共用的访问边界，生产装配归 9。
 
+- 按 §1 和 §3 核验每条物理连接从首次路径解析、打开、池内空闲与跨轮复用到实际关闭和清理结束的身份。受管根、各级上级目录及主库的解析须保持稳定。正常写入、WAL 首读与轮转、检查点、侧文件重建及日志更替仍应可用。用共享池耗尽、同池其他租户仍在时本租约关闭、`run%41` 与 `runA` 两根和换根期间打开连接再恢复原路径的对照，核对私有读、普通批次与独占事务。已观察的错绑不能因路径复原而放行。写入被拒时两库不变，释放错绑连接后健康连接仍能提交。
 - 每轮复核受管状态根与已授权的真实库文件。绑定逻辑来源、摘要归属、会话、所选物理文件，拒绝别名、换根、失效句柄、跨根同字节副本或裸 DB 推断。不能确认排他边界和全部写者遵约时禁用发借证。不找库、不建库、不迁对端、不修权限、不改共享超时。独立非等待读，缺库、缺列、锁忙、无连接即退回本端。
 - 扫描锁在状态锁之前。全轮各批共用按逻辑来源的协调对象。普通两端写可并行，从修改前标记至实际提交或回滚，覆盖删除及撤销。准备时点查对端已提交 P/E 及有效性，立即释放。可能发借证先结束本端批事务，在无写者时独占来源，以新读视图复核同一行和失败状态，关闭后才开本端单来源事务，保护到实际结束。不得跨库保留事务、使用 ATTACH、持事务等待、在重试事务内回查对端或以保存点释放代替提交。竞争时先结束或回滚，事务外按原限额重备。
 - `scripts/run-go-test.sh -race ./internal/store -run '^TestAntigravityProofCoordination'`。确定性屏障覆盖未提交、两次观察间换代或删除、普通批在写与双端争用、取消、忙锁、提交失败。断言无脏读、等待环、泄露或跨端回滚。每候选每次准备最多两次主键点查，禁止轮询或按步骤查询。记录峰值与释放，新增内存每在途来源常数。
@@ -150,12 +151,13 @@ agentdeck_torn_swift() (
 
 前置 7、8，L3。§3、§7 并发及监视，R1–3、R6–8。限 `internal/scanruntime/{scanruntime,serving,antigravity_cleanup}.go`、`cmd/agentdeck/{main,desktop}.go` 的调用装配、同包测试。覆盖常规全局、App 启动、`executeServingDiscovered` 全批次、重试、收尾核对和双域监视。只在原权限内且两库已验证时传递 6 的能力。用量重建仅在维护锁和授权下用已开或允许的既有库只读入口。会话重建、清除、恢复不借。裸服务、查询和无能力调用不自动寻找对端。
 
+- 按 §3 跨轮重新绑定，核对分批、重试及降级路径。仅对端失效时保留独立合格的本端提交。本端写入身份不明则拒绝，回滚并释放已取得的保护，不能沿降级路径绕过写入资格。
 - `newWatchCommand` 的 `watch --domains usage` 从入口不给会话能力，不取 E、不观察会话旧 P 发新 E。无库、已有库持新证和禁止访问分别监测会话库、WAL、SHM、journal 的打开与创建尝试，包括只读、预热、重试及跨轮复用，均为零且无库仍缺失。合法追加可用，无法取证时拒收损坏改写、保留旧发布。恢复权限后正常扫描核验已有证据收敛。独占监视漏见的改写不保证事后补证。
 - `scripts/run-go-test.sh -race ./internal/scanruntime ./cmd/agentdeck -run '^TestAntigravityProof(Round|Watch|Race)'`。以屏障逐项覆盖 §7 并发组，含准备后换代、提交前删源或换主备、同时追加、读中又追加、双端分别提交失败与取消。验证 `SameGeneration` 和集合校验，最后通过观察后追加留待下一轮。对端稍晚提交允许本轮拒收，日志不变下轮可重试，`FailureCache` 不永久跳过且根级重试仍有界。核对失败域不撤销成功域，观测与单域降级无隐式扫描。
 
 ### 10. proof-acceptance
 
-前置 3、4、9，L3。R1–4、R6–8 全组，§7 前八组。限 `internal/{scanruntime,usage,session,backup,desktop}`、`cmd/agentdeck` 的 `antigravity_proof*_test.go`、既有合成夹具与配套 Swift 测试。复用 2–9 未失效证据。新增跨路径断言用 `scripts/run-go-test.sh ./internal/scanruntime ./internal/usage ./internal/session ./internal/backup ./internal/desktop ./cmd/agentdeck -run '^TestAntigravityProofAcceptance'`。逐组保留以下可核对的观察。
+前置 3、4、9，L3。R1–4、R6–8 全组，§7 前八组。限 `internal/{scanruntime,usage,session,backup,desktop}`、`cmd/agentdeck` 的 `antigravity_proof*_test.go`、既有合成夹具与配套 Swift 测试。复用 2–9 未失效证据。新增跨路径断言用 `scripts/run-go-test.sh ./internal/scanruntime ./internal/usage ./internal/session ./internal/backup ./internal/desktop ./cmd/agentdeck -run '^TestAntigravityProofAcceptance'`。逐组保留以下可核对的观察。并按 §7 联合核对双向收敛、普通双域并行、外部日志更替及 §3 成本上限。可观察错配须有拒绝证据。两次观察间无痕切换只核对保证边界和风险披露，不据可见错配的测试声称能检测所有切换。
 
 1. R1 严格用需求 A、K、B 与调用顺序。双方 A 183/183，K+A 220 仅用量、仅会话、用量后会话三组，初始及干净轮均计 0。追加半 B 到 311，先行端先读，前两组另一端未调用。用量先行与双端组追加计 1、收敛计 0，会话先行组追加未调用量、收敛计 1。收敛与原样复扫均先用量后会话，已读端跳过，复扫均计 0。验干净边界 220 没有随 P 推进，接收方从头读；311/311 前缀一致，Alpha 一次用量且可查、Beta 不可查。另用新库按基线顺序追加后直接双端成功计 1。各组完整重写至 402/402，计 0，Beta 可查、总共两次用量。
 2. R2、R6、R7 双向替换可见内容、不同步骤并追加残片和正常尾部，核对领先端再扫后仍不漏步、旧用量保留、文档更新。对照双方未见干净改写、仅共同 A 而本端 A+B 被截回、仅对端首见 K+A、仅会话重建、跨根、同字节重发新 ID、提供方尾部丢失及借证后反向引用。对端再接受残片也不能背书。原样和仅追加正常记录均拒收，旧数据、B 和受保护证明保留。恢复自身前缀或完整干净重写 K+A+B 后恢复，Beta 无重复。
@@ -193,7 +195,7 @@ agentdeck_torn_swift() (
 
 ## 稳定契约回写
 
-13 核对全表、汇集 §6 差异与发布说明。最后任务通过评审且相关证据门禁满足后，由主控在专题收口边界据最终实现回写以下权威并做 L0、语义核对和受影响内容的评审与证据核验。不得用最后任务提前宣告专题或版本完成。
+13 核对全表、汇集 §6 差异与发布说明。核对 CLI 设计契约、使用手册和英文升级说明均写明受管根与上级目录稳定前提、移动或替换前关闭全部连接（含池中空闲连接）、无痕切换可能无法识别，以及 SQLite 正常侧文件轮转和外部日志更替仍受支持。最后任务通过评审且相关证据门禁满足后，由主控在专题收口边界据最终实现回写以下权威并做 L0、语义核对和受影响内容的评审与证据核验。不得用最后任务提前宣告专题或版本完成。
 
 - [CLI 设计契约](../../specs/cli-design.md) 的用量采集、会话检索、全局扫描、桌面快照、桌面应用、备份与设备迁移和 schema 历史。覆盖双方资格、重建差异、拒收与恢复、主备及补回、usage-only 边界、读取计量、M1–M4 与日期、41 和独立会话增列、快照方向矩阵、不可携带证明及旧写者限制。按届时最新历史顺延文档版本。
 - [使用手册](../../specs/cli-manual.md) 对齐中英文界面与共享原型，说明首次升级无证、何时重试有效、部分来源、统计范围、数据日期、备份、升级、旧版拒绝及退回风险。与其他成员叠加，保留各自的计价和读取语义。不得承诺识别所有 inode 复用或补齐缺失调用。
@@ -207,6 +209,8 @@ agentdeck_torn_swift() (
 - The menu bar reports malformed records skipped by the current usage scan across all clients. It labels partial source coverage and keeps session failures, retry actions and the date of the displayed data visible. Counts are neither saved nor replayed.
 
 ### Upgrade and Compatibility
+
+- Keep the state directory, its parent directories and database locations stable while database connections are open. Close all connections, including idle pooled connections, before moving or replacing these paths. A temporary path change that is reversed between checks can go undetected. Normal SQLite side-file rotation and changes to external logs remain supported.
 
 - Back up your state before upgrading to Core Schema 41. Existing checkpoints keep their local protection. Both indexes need eligible publications before a later clean rewrite can establish shared proof. A first read or session rebuild alone cannot do so. Usage-only watch never opens the session index.
 - A compatible Schema 40 desktop snapshot may remain visible as stale data until a new publication is ready. Incompatible snapshots must be rebuilt. Portable backups retain indexed facts and omit local proof.
