@@ -9,7 +9,9 @@
     "build:single": "SINGLE_FILE=1 vite build && node tools/build-single-file.mjs",
     "preview": "vite preview",
     "specimens:menubar": "npm run build:single && node tools/menubar-specimens.mjs",
-    "check:menubar": "npm run build:single && node tools/menubar-specimens.mjs --check"
+    "check:menubar": "npm run build:single && node tools/menubar-specimens.mjs --check",
+    "specimens:widget-readability": "npm run build:single && node tools/widget-readability.mjs",
+    "check:widget-readability": "npm run build:single && node --test src/readability.test.js && node tools/widget-readability.mjs --check"
   },
   "dependencies": {
     "@phosphor-icons/react": "^2.1.10",

@@ -9,6 +9,7 @@ enum AgentDeckWidgetKind: String, CaseIterable, Codable, Sendable {
 	case trust
 	case rhythm
 	case quota
+	case clientComparison
 
 	var titleKey: String {
 		switch self {
@@ -17,6 +18,7 @@ enum AgentDeckWidgetKind: String, CaseIterable, Codable, Sendable {
 		case .trust: "Trust"
 		case .rhythm: "Rhythm"
 		case .quota: "Quota"
+		case .clientComparison: "Client comparison"
 		}
 	}
 
@@ -27,6 +29,7 @@ enum AgentDeckWidgetKind: String, CaseIterable, Codable, Sendable {
 		case .trust: "No attribution data"
 		case .rhythm: "No activity in the last 30 days"
 		case .quota: "No quota window to show"
+		case .clientComparison: "Usage data unavailable for this client"
 		}
 	}
 }
@@ -63,6 +66,7 @@ enum WidgetQualifier: String, CaseIterable, Equatable, Sendable {
 	case old
 	case stale
 	case incompleteCost
+	case noEstimate
 	case empty
 
 	var titleKey: String {
@@ -72,6 +76,7 @@ enum WidgetQualifier: String, CaseIterable, Equatable, Sendable {
 		case .old: "Updated over 6 hours ago"
 		case .stale: "Stale"
 		case .incompleteCost: "Cost incomplete"
+		case .noEstimate: "No estimate"
 		case .empty: "No activity"
 		}
 	}
@@ -103,20 +108,35 @@ struct WidgetFooterPresentation: Equatable {
 }
 
 struct QuotaWidgetSelection: Equatable {
-	let primary: QuotaWidgetClient
-	let secondary: QuotaWidgetSecondaryClient
+	let primary: QuotaWidgetClient?
+	let secondary: QuotaWidgetSecondaryClient?
 
-	init(primary: QuotaWidgetClient? = nil, secondary: QuotaWidgetSecondaryClient? = nil) {
-		self.primary = primary ?? .codex
-		self.secondary = secondary ?? .claude
+	init(primary: QuotaWidgetClient? = .codex, secondary: QuotaWidgetSecondaryClient? = .claude) {
+		self.primary = primary
+		self.secondary = secondary
 	}
 
-	/// A nil client here is an unknown configuration, in its original slot.
+	var primaryClient: WidgetClient? { (primary ?? .codex).widgetClient }
+	var containsUnrecognizedChoice: Bool { primary == .unrecognized || secondary == .unrecognized }
+
+	/// A nil client in S/M/L keeps an invalid choice in its original slot.
 	func clients(family: WidgetFamily) -> [WidgetClient?] {
-		let first = primary.widgetClient
-		guard family == .systemLarge, secondary != .none else { return [first] }
-		let second = WidgetClient(rawValue: secondary.rawValue)
-		return second != nil && first == second ? [first] : [first, second]
+		switch family {
+		case .systemSmall, .systemMedium:
+			return [primaryClient]
+		case .systemLarge:
+			// A public nil does not identify an earlier editor or a saved default.
+			guard let secondary, secondary != .none else { return [primaryClient] }
+			let second = secondary.widgetClient
+			return second != nil && primaryClient == second ? [primaryClient] : [primaryClient, second]
+		case .systemExtraLarge:
+			let ordered = [primary?.widgetClient, secondary?.widgetClient].compactMap { $0 }
+			return (ordered + QuotaWidgetClient.allCases.compactMap(\.widgetClient)).reduce(into: []) { result, client in
+				if !result.contains(client) { result.append(client) }
+			}
+		default:
+			return []
+		}
 	}
 }
 
@@ -124,6 +144,7 @@ struct PresentedQuotaClient: Identifiable {
 	let id: String
 	let client: WidgetClient?
 	let access: AppGroupQuotaAccess
+	var unrecognizedChoice = false
 
 	var record: AppGroupQuotaClient? {
 		guard case let .record(record) = access else { return nil }
@@ -132,19 +153,25 @@ struct PresentedQuotaClient: Identifiable {
 
 	var windows: [AppGroupQuotaWindow] { record?.readableWindows ?? [] }
 
+	func displayName(bundle: Bundle? = nil) -> String {
+		unrecognizedChoice ? WidgetCopy.text("Unknown client", bundle: bundle) : WidgetCopy.quotaClient(client, bundle: bundle)
+	}
+
 	var status: WidgetQuotaStatus? {
+		if unrecognizedChoice { return .unrecognizedChoice }
 		switch access {
-		case .unavailable: .unavailable
-		case .notRead: .notRead
-		case .notSelected: .notSelected
+		case .unavailable: return .unavailable
+		case .notRead: return .notRead
+		case .notSelected: return .notSelected
 		case let .record(record):
-			if let context = record.quotaContext.value { .discarded(context.reason) }
-			else { windows.isEmpty ? .missing(quotaClientReason(record)) : nil }
+			if let context = record.quotaContext.value { return .discarded(context.reason) }
+			return windows.isEmpty ? .missing(quotaClientReason(record)) : nil
 		}
 	}
 }
 
 enum WidgetQuotaStatus: Equatable {
+	case unrecognizedChoice
 	case unavailable
 	case notRead
 	case notSelected
@@ -153,6 +180,7 @@ enum WidgetQuotaStatus: Equatable {
 
 	var titleKey: String {
 		switch self {
+		case .unrecognizedChoice: "The saved client choice was not recognized"
 		case .unavailable: "Unavailable"
 		case .notRead: "Not read"
 		case .notSelected: "Not selected in Settings"
@@ -170,6 +198,18 @@ enum WidgetQuotaStatus: Equatable {
 		case .nonSubscription: "Not a subscription sign-in"
 		case .unrecognized: "Data unavailable"
 		}
+	}
+}
+
+struct WidgetQuotaReadingTime: Equatable {
+	let observedAt: String?
+	let hasUnknownTime: Bool
+
+	static func oldest(_ readings: [Self]) -> Self {
+		let oldest = readings.compactMap { reading in
+			reading.observedAt.flatMap { stamp in WidgetTimelinePolicy.date(stamp).map { (stamp, $0) } }
+		}.min { $0.1 < $1.1 }
+		return Self(observedAt: oldest?.0, hasUnknownTime: readings.contains(where: \.hasUnknownTime))
 	}
 }
 
@@ -265,6 +305,7 @@ struct WidgetSurfaceModel {
 		case .loaded: break
 		}
 		guard let snapshot = entry.snapshot else { return .unavailable }
+		if entry.kind == .clientComparison { return .data }
 		if entry.kind == .quota { return snapshot.subscription.available ? .data : .unavailable }
 		guard snapshot.usage.available, snapshot.usage.presentation.available, scope != nil else { return .unavailable }
 		return .data
@@ -287,6 +328,15 @@ struct WidgetSurfaceModel {
 
 	func modelDisplay(_ item: DesktopPresentationModelV1) -> DesktopPresentationModelDisplay {
 		item.display(inScope: entry.client.rawValue)
+	}
+
+	func modelShare(_ item: DesktopPresentationModelV1, period: DesktopUsagePeriodV1) -> WidgetShare {
+		let reported = WidgetShare(item.share)
+		let total = period.totals.tokens
+		// The producer rounds the reported share to two decimals. Keep nil
+		// as missing and use the original counts when the ratio is available.
+		guard reported.percent != nil, total > 0, (0 ... total).contains(item.value.tokens) else { return reported }
+		return WidgetShare(part: item.value.tokens, total: total)
 	}
 
 	/// The session row of this entry's actual client and period. Only an
@@ -317,6 +367,18 @@ struct WidgetSurfaceModel {
 		qualifiers(family: .systemLarge)
 	}
 
+	var usageAge: WidgetUsageAge {
+		WidgetUsageAge(generatedAt: entry.snapshot.flatMap { DesktopTimestamp.date(from: $0.generatedAt) }, now: now)
+	}
+
+	var comparison: WidgetClientComparison {
+		let usage = entry.snapshot?.usage
+		return WidgetClientComparison(
+			available: usage?.available ?? false, presentation: usage?.presentation ?? .unavailable,
+			from: usage?.from, to: usage?.to, period: WidgetClientComparison.Period(rawValue: entry.period.rawValue) ?? .today
+		)
+	}
+
 	func qualifiers(family: WidgetFamily) -> [WidgetQualifier] {
 		guard surface == .data, let snapshot = entry.snapshot else { return [] }
 		var result = [WidgetQualifier]()
@@ -328,15 +390,16 @@ struct WidgetSurfaceModel {
 			if quota.contains(where: { !$0.windows.isEmpty && $0.record?.stale == true }) {
 				result.append(.stale)
 			}
-		} else if let generated = WidgetTimelinePolicy.date(snapshot.generatedAt) {
-			let age = now.timeIntervalSince(generated)
-			if age > 6 * 60 * 60 {
-				result.append(.old)
-			} else if age >= 15 * 60 {
-				result.append(.aging)
+		} else {
+			switch usageAge {
+			case .old: result.append(.old)
+			case .aging: result.append(.aging)
+			case .current, .unknown: break
 			}
 		}
-		if entry.kind == .magnitude, period?.totals.pricingComplete == false { result.append(.incompleteCost) }
+		if entry.kind == .magnitude, let totals = period?.totals, let qualifier = WidgetMagnitudePrice(totals).qualifier {
+			result.append(qualifier)
+		}
 		if entry.kind != .quota, isEmpty(family: family) {
 			result.append(.empty)
 		}
@@ -358,15 +421,19 @@ struct WidgetSurfaceModel {
 			return scope.quality.available && (current.isEmpty || current.flatMap(\.tiers).allSatisfy { $0.value.tokens == 0 })
 		case .rhythm:
 			return scope.rhythm.available && (scope.rhythm.activeDays == 0 || scope.rhythm.intensities.allSatisfy { $0 == 0 })
-		case .quota:
+		case .quota, .clientComparison:
 			return false
 		}
 	}
 
 	func presentedQuotaClients(family: WidgetFamily) -> [PresentedQuotaClient] {
-		entry.quotaSelection.clients(family: family).enumerated().map { index, client in
+		let selection = entry.quotaSelection
+		return selection.clients(family: family).enumerated().map { index, client in
 			let access = client.flatMap { entry.snapshot?.subscription.quotaAccess(for: $0.rawValue) } ?? .unavailable
-			return PresentedQuotaClient(id: client?.rawValue ?? "unavailable.\(index)", client: client, access: access)
+			let unrecognized = client == nil && (index == 0 ? selection.primary == .unrecognized : selection.secondary == .unrecognized)
+			return PresentedQuotaClient(
+				id: client?.rawValue ?? "unavailable.\(index)", client: client, access: access, unrecognizedChoice: unrecognized
+			)
 		}
 	}
 
@@ -381,7 +448,8 @@ struct WidgetSurfaceModel {
 	/// while there is quota for it to be confirmed against.
 	/// The sign-in's stops being true at `expires`.
 	func quotaPlan(_ slot: PresentedQuotaClient, family: WidgetFamily) -> (name: String, expires: Date?)? {
-		guard family == .systemLarge, !slot.windows.isEmpty, let client = slot.record else { return nil }
+		guard family == .systemLarge || family == .systemExtraLarge,
+			!slot.windows.isEmpty, let client = slot.record else { return nil }
 		switch client.planDisplay {
 		case .absent:
 			if let plan = client.plan { return (plan, nil) }
@@ -403,7 +471,7 @@ struct WidgetSurfaceModel {
 	}
 
 	func quotaLogin(_ slot: PresentedQuotaClient, family: WidgetFamily) -> Login? {
-		guard family == .systemLarge, let client = slot.record,
+		guard WidgetLayoutContract.quotaFamilies.contains(family), let client = slot.record,
 			let expires = client.shownLoginDeadline, entry.date < expires,
 			let id = client.identity.value, let email = id.emailMasked.value
 		else { return nil }
@@ -416,319 +484,325 @@ struct WidgetSurfaceModel {
 			associationUnconfirmed: client.quotaContext.value != nil || unconfirmed)
 	}
 
-	/// Each displayed window's own observation, with the older wire's
-	/// client-level timestamp as fallback.
-	func quotaFooterObservedAt(family: WidgetFamily, shown: [String: [String]]? = nil) -> String? {
-		presentedQuotaClients(family: family)
-			.flatMap { slot in
-				quotaWindows(for: slot, family: family)
-					.filter { shown == nil || shown?[slot.id]?.contains($0.key) == true }
-					.compactMap { $0.observedAt ?? slot.record?.observedAt }
-			}
-			.compactMap { value in WidgetTimelinePolicy.date(value).map { (value, $0) } }
-			.min { $0.1 < $1.1 }?.0
+	func quotaReadingTime(for slot: PresentedQuotaClient, family: WidgetFamily) -> WidgetQuotaReadingTime {
+		let fallback = slot.record?.observedAt.flatMap { WidgetTimelinePolicy.date($0) == nil ? nil : $0 }
+		let readings = quotaWindows(for: slot, family: family).map { window in
+			let observed = window.observedAt.flatMap { WidgetTimelinePolicy.date($0) == nil ? nil : $0 } ?? fallback
+			return WidgetQuotaReadingTime(observedAt: observed, hasUnknownTime: observed == nil)
+		}
+		return WidgetQuotaReadingTime.oldest(readings)
+	}
+
+	func quotaFooterReadingTime(family: WidgetFamily) -> WidgetQuotaReadingTime {
+		WidgetQuotaReadingTime.oldest(presentedQuotaClients(family: family).map { quotaReadingTime(for: $0, family: family) })
 	}
 
 	func quotaWindows(for slot: PresentedQuotaClient, family: WidgetFamily) -> [AppGroupQuotaWindow] {
 		guard family == .systemSmall else { return slot.windows }
+		guard let tightest = QuotaWidgetFit.primary(slot.windows) else { return [] }
 		if slot.client != .antigravity, let key = slot.record?.tightestWindowKey,
-			let selected = slot.windows.first(where: { $0.key == key }) {
+			let selected = slot.windows.first(where: { $0.key == key && $0.usedPercent == tightest.usedPercent }) {
 			return [selected]
 		}
-		return QuotaWidgetFit.primary(slot.windows).map { [$0] } ?? []
+		return [tightest]
 	}
 
 	func quotaNeedsAttribution(_ slot: PresentedQuotaClient) -> Bool {
-		guard slot.client == .claude || slot.client == .antigravity else { return false }
 		return !slot.windows.isEmpty && slot.record?.attributionConfirmed == false
 	}
 
 	func trendItems(family: WidgetFamily) -> [DesktopUsageDailyItemV1] {
-		Array((scope?.daily.items ?? []).suffix(WidgetLayoutContract.bucketCount(family)))
+		guard let daily = scope?.daily, daily.available else { return [] }
+		return Array(daily.items.suffix(WidgetLayoutContract.bucketCount(family)))
 	}
 
-	var chartValues: [Double] {
-		guard let scope else { return [] }
-		if entry.kind == .rhythm {
-			return scope.rhythm.intensities.map(Double.init)
-		}
-		let items = scope.daily.items
-		return WidgetFormat.trendValues(items, tokens: WidgetFormat.trendUsesTokens(items))
+	func magnitudeTrend(family: WidgetFamily) -> WidgetMagnitudeTrend {
+		WidgetMagnitudeTrend(items: trendItems(family: family))
 	}
 
+	var rhythmCalendar: WidgetRhythmCalendar {
+		WidgetRhythmCalendar(items: trendItems(family: .systemLarge))
+	}
 }
 
 /// One client block of a medium or large quota widget, as the layout sees it.
-struct QuotaBlockContent: Equatable {
-	let names: [String]
-	let resets: [String?]
-	let percents: [String]
-	/// Large names its client in the block; medium names it in the frame header.
-	var title = false
-	/// One line in place of the rows when the client has no window.
-	var reason = false
-	var detail = false
-	/// The attribution line below the rows (medium; large has it in the title).
-	var notice = false
-	var login = false
-	/// The only window of a medium widget, or of large's only block: a large
-	/// percentage beside the window's name and its whole reset sentence.
-	var headline = false
+struct QuotaWindowReadout: Identifiable {
+	let window: AppGroupQuotaWindow
+	let name: String
+	let span: String
+	let reset: String
+	let resetSentence: String
 
-	var rows: Int { names.count }
+	var id: String { window.key }
+	var share: WidgetShare { WidgetShare(percent: window.usedPercent) }
+
+	func accessibility(bundle: Bundle? = nil) -> WidgetAccessibilityDescriptor {
+		let percent = share.accessibilityText(unknown: WidgetCopy.text("Usage percentage unavailable", bundle: bundle), bundle: bundle)
+		return WidgetAccessibility.metric(label: name, values: [percent, resetSentence])
+	}
 }
 
-/// The sizes one block is drawn with. claude-local-quota ux/widget.md §3: they
-/// vary continuously with the height the block gets, so its content fills the
-/// body, is centered, and every gap inside it is equal.
-struct QuotaBlockMetrics: Equatable {
-	let singleLine: Bool
-	/// How many windows the canvas can hold; all of them unless even the
-	/// tightest single-line rows do not fit.
-	let rows: Int
-	let font: CGFloat
-	let percentFont: CGFloat
-	let noteFont: CGFloat
-	let titleFont: CGFloat
-	let bar: CGFloat
-	let inner: CGFloat
-	var gap: CGFloat
-	/// The size of a headline percentage; nil for window rows.
-	var headline: CGFloat?
-	/// Blank between the content and the edge of its tinted block.
-	var padding: CGFloat
-	let nameWidth: CGFloat
-	let resetWidth: CGFloat
-	let percentWidth: CGFloat
+struct QuotaWindowGroup: Identifiable {
+	let pool: String?
+	let windows: [QuotaWindowReadout]
 
-	var resetFont: CGFloat { Self.resetFont(font) }
+	var id: String { windows[0].id }
+
+	static func groups(_ windows: [QuotaWindowReadout], client: WidgetClient?, bundle: Bundle? = nil) -> [Self] {
+		guard client == .antigravity, windows.count >= 4 else {
+			return windows.map { Self(pool: nil, windows: [$0]) }
+		}
+		func pool(_ readout: QuotaWindowReadout) -> String? {
+			let window = readout.window
+			guard window.source == .antigravityStatusLine || window.source == .antigravityQuota,
+				window.windowMinutesReason == nil,
+				window.windowMinutes == 300 || window.windowMinutes == 10080,
+				let label = window.label, label == "Gemini" || label == "Claude and GPT"
+			else { return nil }
+			return label
+		}
+		let poolNames = windows.map(pool)
+		// Even an ambiguous third row with the same label rules out pairing.
+		let labelCounts = Dictionary(grouping: windows.compactMap(\.window.label), by: { $0 }).mapValues(\.count)
+		var result: [Self] = []
+		var index = 0
+		while index < windows.count {
+			let next = index + 1
+			let current = windows[index]
+			if let name = poolNames[index], labelCounts[name] == 2,
+				next < windows.count, poolNames[next] == name,
+				current.window.source == windows[next].window.source,
+				current.window.windowMinutes != windows[next].window.windowMinutes
+			{
+				result.append(Self(pool: WidgetCopy.text(name, bundle: bundle), windows: [current, windows[next]]))
+				index += 2
+			} else {
+				result.append(Self(pool: nil, windows: [current]))
+				index += 1
+			}
+		}
+		return result
+	}
+}
+
+struct QuotaBlockContent {
+	let windows: [QuotaWindowReadout]
+	let groups: [QuotaWindowGroup]
+	let title: String?
+	let plan: String?
+	let notes: String?
+	let reason: String?
+	let detail: String?
+	let login: String?
+	let loginNotice: String?
+	let spokenLogin: String?
+
+	var hasPairs: Bool { groups.contains { $0.pool != nil } }
+}
+
+enum QuotaRowStyle: Int {
+	case headline, row, comfortable, vertical, paired, compact, groupedCompact, singleLine, smallSingleLine
+
+	var groupsWindows: Bool { self == .paired || self == .vertical || self == .groupedCompact }
+	var singleLine: Bool { self == .singleLine || self == .smallSingleLine }
+	var font: CGFloat {
+		switch self {
+		case .headline, .row, .comfortable, .vertical: 12
+		case .smallSingleLine: 10
+		default: 11
+		}
+	}
+	var percentageFont: CGFloat {
+		switch self {
+		case .row, .vertical: 15
+		case .comfortable: 14
+		case .singleLine, .smallSingleLine: 11
+		default: 13
+		}
+	}
+	var bar: CGFloat {
+		switch self {
+		case .headline: 8
+		case .row, .vertical: 7
+		case .comfortable: 6
+		default: 5
+		}
+	}
 	var rowHeight: CGFloat {
-		if let headline { return max(Self.lineBox(headline), Self.line(font) + Self.line(resetFont)) + inner + bar }
-		return singleLine ? textLine : textLine + inner + bar
+		switch self {
+		case .row: 29
+		case .comfortable: 25
+		case .vertical: 40
+		case .paired: 20
+		case .compact: 21
+		case .singleLine, .smallSingleLine: 15
+		default: 22
+		}
 	}
-	/// The line a row's name, countdown and percentage share.
-	var textLine: CGFloat { Self.line(percentFont) }
-	var titleHeight: CGFloat { Self.line(titleFont) }
-	var noteHeight: CGFloat { Self.line(noteFont) }
-
-	static let minimumFont: CGFloat = 8.5
-	static let maximumFont: CGFloat = 12
-	static let columnSpacing: CGFloat = 6
-	static let minimumBarWidth: CGFloat = 40
-	static let loginRule: CGFloat = 5
-
-	static func line(_ font: CGFloat) -> CGFloat { half(font * 1.25) }
-	/// The whole line a headline percentage occupies, ascent to descent.
-	static func lineBox(_ size: CGFloat) -> CGFloat {
-		let font = NSFont.systemFont(ofSize: size, weight: .semibold)
-		return ceil(font.ascender - font.descender + font.leading)
+	var poolTitleHeight: CGFloat { self == .paired ? 13 : QuotaWidgetFit.lineHeight(11) }
+	var spacing: CGFloat {
+		switch self {
+		case .row: 7
+		case .comfortable: 6
+		case .vertical, .compact: 4
+		case .smallSingleLine: 2
+		default: 3
+		}
 	}
-	/// Half points land on whole Retina pixels, so equal bars are drawn equal.
-	static func half(_ value: CGFloat) -> CGFloat { (value * 2).rounded(.down) / 2 }
-	static let headlineSizes: ClosedRange<CGFloat> = 30 ... 52
-	static let headlineSplit: CGFloat = 10
-	static func resetFont(_ font: CGFloat) -> CGFloat { max(minimumFont, font - 1) }
+}
+
+struct QuotaBlockMetrics {
+	let style: QuotaRowStyle
+	let height: CGFloat
+	let headline: CGFloat
+	let inlinePlan: Bool
+	let inlineLoginNotice: Bool
 }
 
 enum QuotaWidgetFit {
-	struct Plan: Equatable {
-		let slots: [CGFloat]
+	struct Plan {
 		let blocks: [QuotaBlockMetrics]
+		let fits: [Bool]
+		let width: CGFloat
 	}
 
-	/// Large's block frame: a 3 pt rule, then the tint's own insets.
 	static let ruleWidth: CGFloat = 3
 	static let blockInsets = EdgeInsets(top: 5, leading: 8, bottom: 5, trailing: 6)
 	static let blockSpacing: CGFloat = 8
+	static let sectionSpacing: CGFloat = 3
 
 	static func contentWidth(_ width: CGFloat, family: WidgetFamily) -> CGFloat {
-		family == .systemLarge ? width - ruleWidth - blockInsets.leading - blockInsets.trailing : width
+		guard family == .systemLarge || family == .systemExtraLarge else { return width }
+		return max(0, width - ruleWidth - blockInsets.leading - blockInsets.trailing)
 	}
 
-	/// Lays `blocks` out in `size`, the body the view was really given between
-	/// the header and the footer.
 	static func plan(_ blocks: [QuotaBlockContent], size: CGSize, family: WidgetFamily) -> Plan {
-		let large = family == .systemLarge
-		let width = contentWidth(size.width, family: family)
-		let height = max(0, size.height - blockSpacing * CGFloat(max(0, blocks.count - 1)))
-		func shape(_ content: QuotaBlockContent, singleLine: Bool) -> Shape {
-			Shape(content: content, rows: content.rows, singleLine: singleLine, padding: large ? blockInsets.top : 0,
-				marginShare: large ? 0.11 : 0.06, percentExtra: large ? 2 : 0, width: width, maximumFont: maximumFont(content, width: width, singleLine: singleLine, percentExtra: large ? 2 : 0))
-		}
-		// Large splits into equal halves whatever the window counts; only a block
-		// that cannot hold its tightest rows in its half borrows from the other.
-		let tightest = blocks.map { shape($0, singleLine: true).total(0) }
-		var slots = blocks.map { _ in height / CGFloat(max(1, blocks.count)) }
-		if blocks.count == 2, let index = [0, 1].first(where: { tightest[$0] > slots[$0] }) {
-			slots[index] = max(slots[index], min(tightest[index], height - tightest[1 - index]))
-			slots[1 - index] = height - slots[index]
-		}
-		if blocks.count == 1, let headline = headlineMetrics(blocks[0], size: CGSize(width: width, height: slots[0]), padding: large ? blockInsets.top : 0) {
-			return Plan(slots: slots, blocks: [headline])
-		}
-		// Two lines a row while they fit, then one; then fewer rows.
-		var shapes = zip(blocks, slots).map { content, slot in
-			let twoLine = shape(content, singleLine: false)
-			if twoLine.total(0) <= slot { return twoLine }
-			var dense = shape(content, singleLine: true)
-			while dense.total(0) > slot, dense.rows > 1 { dense.rows -= 1 }
-			return dense
-		}
-		// Both blocks of a large widget are drawn with one set of sizes; each
-		// only solves its own gaps. Bars thicken when no block exceeds two rows.
-		let font = shapes.map(\.maximumFont).min() ?? QuotaBlockMetrics.maximumFont
-		let few = shapes.allSatisfy { $0.rows <= 2 }
-		for index in shapes.indices { shapes[index].maximumFont = font; shapes[index].few = few }
-		let scale = zip(shapes, slots).map { $0.scale(height: $1) }.min() ?? 1
-		return Plan(slots: slots, blocks: zip(shapes, slots).map { $0.metrics(height: $1, scale: scale) })
-	}
-
-	/// The largest headline that fits; nil falls back to the window row.
-	private static func headlineMetrics(_ content: QuotaBlockContent, size: CGSize, padding: CGFloat) -> QuotaBlockMetrics? {
-		guard content.headline else { return nil }
-		let sizes = QuotaBlockMetrics.headlineSizes
-		let font = QuotaBlockMetrics.maximumFont
-		let gaps = CGFloat([content.title, content.notice, content.login].filter { $0 }.count)
-		return stride(from: sizes.upperBound, through: sizes.lowerBound, by: -0.5).lazy.map { headline in
-			var metrics = QuotaBlockMetrics(
-				singleLine: false, rows: 1, font: font, percentFont: headline, noteFont: 10, titleFont: 11.5,
-				bar: QuotaBlockMetrics.half(min(max(headline * 0.17, 5), 8)), inner: QuotaBlockMetrics.half(min(max(headline * 0.13, 3), 7)),
-				gap: 0, headline: headline, padding: padding,
-				nameWidth: width(content.names, font: font),
-				resetWidth: width(content.resets.compactMap { $0 }, font: QuotaBlockMetrics.resetFont(font)),
-				percentWidth: width(content.percents, font: headline, bold: true)
-			)
-			let elements = (content.title ? metrics.titleHeight : 0) + metrics.rowHeight
-				+ (content.notice ? metrics.noteHeight : 0) + (content.login ? metrics.noteHeight + QuotaBlockMetrics.loginRule : 0)
-			let free = size.height - elements
-			metrics.gap = gaps > 0 ? QuotaBlockMetrics.half(min(free / (gaps + 2), 28)) : 0
-			metrics.padding = min(max(padding, metrics.gap), 16, max(padding, (free - gaps * metrics.gap) / 2))
-			return (metrics, free - gaps * max(metrics.gap, 6) >= 2 * padding)
-		}.first { metrics, fits in
-			fits && max(metrics.nameWidth, metrics.resetWidth) + QuotaBlockMetrics.headlineSplit + metrics.percentWidth <= size.width
-		}?.0
-	}
-
-	private struct Shape {
-		let content: QuotaBlockContent
-		var rows: Int
-		let singleLine: Bool
-		/// The least blank above and below the content.
-		let padding: CGFloat
-		/// The most blank above and below it, as a share of the height.
-		let marginShare: CGFloat
-		/// How much larger than the name large draws its percentage.
-		let percentExtra: CGFloat
-		let width: CGFloat
-		var maximumFont: CGFloat
-		/// No block exceeds two rows: bars and spacing open up.
-		var few = false
-
-		private func lerp(_ low: CGFloat, _ high: CGFloat, _ scale: CGFloat) -> CGFloat { low + (high - low) * scale }
-		private func font(_ scale: CGFloat) -> CGFloat { lerp(QuotaBlockMetrics.minimumFont, maximumFont, scale) }
-		private func percentFont(_ scale: CGFloat) -> CGFloat { font(scale) + percentExtra * scale }
-		private func titleFont(_ scale: CGFloat) -> CGFloat { lerp(10, 11.5, scale) }
-		private func noteFont(_ scale: CGFloat) -> CGFloat { lerp(QuotaBlockMetrics.minimumFont, 10, scale) }
-		private func bar(_ scale: CGFloat) -> CGFloat { QuotaBlockMetrics.half(lerp(2.5, few ? (percentExtra > 0 ? 7.5 : 7) : 5, scale)) }
-		private func inner(_ scale: CGFloat) -> CGFloat { singleLine ? 0 : QuotaBlockMetrics.half(lerp(1, few ? 7 : 5, scale)) }
-		private func gap(_ scale: CGFloat) -> CGFloat { singleLine ? lerp(1.5, 14, scale) : lerp(3, 22, scale) }
-
-		private var gaps: CGFloat {
-			CGFloat(max(0, rows + [content.title, content.reason, content.notice, content.login].filter { $0 }.count - 1))
-		}
-
-		private func elements(_ scale: CGFloat) -> CGFloat {
-			let row = QuotaBlockMetrics.line(percentFont(scale)) + (singleLine ? 0 : inner(scale) + bar(scale))
-			let note = QuotaBlockMetrics.line(noteFont(scale))
-			return (content.title ? QuotaBlockMetrics.line(titleFont(scale)) : 0) + CGFloat(rows) * row
-				+ (content.reason ? note : 0) + (content.detail ? note : 0) + (content.notice ? note : 0) + (content.login ? note + QuotaBlockMetrics.loginRule : 0)
-		}
-
-		private func group(_ scale: CGFloat) -> CGFloat { elements(scale) + gaps * gap(scale) }
-
-		/// The block with the least blank it needs above and below.
-		func total(_ scale: CGFloat) -> CGFloat { group(scale) + 2 * max(padding, gap(scale)) }
-
-		private func limit(_ height: CGFloat) -> CGFloat { max(padding, height * marginShare) }
-
-		/// The largest scale in 0...1 whose content and blank fit `height`.
-		func scale(height: CGFloat) -> CGFloat {
-			func needed(_ scale: CGFloat) -> CGFloat { group(scale) + 2 * min(max(padding, gap(scale)), limit(height)) }
-			if needed(1) <= height { return 1 }
-			var low: CGFloat = 0, high: CGFloat = 1
-			for _ in 0 ..< 40 {
-				let middle = (low + high) / 2
-				if needed(middle) <= height { low = middle } else { high = middle }
+		let isXL = family == .systemExtraLarge
+		let gaps = CGFloat(max(0, blocks.count - 1)) * blockSpacing
+		let columnWidth = isXL ? max(0, size.width - gaps) / CGFloat(max(1, blocks.count)) : size.width
+		let width = contentWidth(columnWidth, family: family)
+		let height = max(0, size.height - (isXL ? 0 : gaps))
+		let choices = blocks.map { block -> [QuotaBlockMetrics] in
+			var styles: [QuotaRowStyle] = []
+			if isXL {
+				styles += [.vertical, block.hasPairs ? .groupedCompact : .compact]
+			} else {
+				styles += [.row, .comfortable]
+				styles += block.hasPairs ? [.paired, .compact] : [.compact]
 			}
-			return low
+			styles += [.singleLine, .smallSingleLine]
+			let headlineSizes: [CGFloat] = isXL ? [40, 36, 32] : blocks.count == 1 ? [52, 48, 44, 40, 36] : [36, 32]
+			let headlines = block.windows.count == 1 ? headlineSizes.map {
+				metrics(block, style: .headline, width: width, family: family, headline: $0)
+			} : []
+			return headlines + styles.map { metrics(block, style: $0, width: width, family: family) }
+		}
+		let tightest = choices.compactMap(\.last)
+		if isXL {
+			let selected = zip(choices, tightest).map { options, fallback in options.first { $0.height <= height } ?? fallback }
+			return Plan(blocks: selected, fits: selected.map { $0.height <= height }, width: columnWidth)
 		}
 
-		func metrics(height: CGFloat, scale: CGFloat) -> QuotaBlockMetrics {
-			// What the sizes leave is blank, shared evenly by the gaps and the two
-			// margins. One or two rows stay together rather than drift apart.
-			let free = max(0, height - elements(scale))
-			var spacing = gaps > 0 ? (free - 2 * min(max(padding, free / (gaps + 2)), limit(height))) / gaps : 0
-			spacing = QuotaBlockMetrics.half(max(0, rows <= 2 ? min(spacing, singleLine ? 14 : 28) : spacing))
-			let margin = (free - gaps * spacing) / 2
-			let size = font(scale), percent = percentFont(scale)
-			let resetWidth = QuotaWidgetFit.width(content.resets.compactMap { $0 }, font: QuotaBlockMetrics.resetFont(size))
-			let percentWidth = QuotaWidgetFit.width(content.percents, font: percent, bold: true)
-			// A name may be too long at any size: it gives way, never the
-			// countdown, the percentage or the bar.
-			let nameLimit = max(0, width - resetWidth - percentWidth - 3 * QuotaBlockMetrics.columnSpacing - QuotaBlockMetrics.minimumBarWidth)
-			return QuotaBlockMetrics(
-				singleLine: singleLine, rows: rows, font: size, percentFont: percent, noteFont: noteFont(scale), titleFont: titleFont(scale),
-				bar: bar(scale), inner: inner(scale), gap: spacing,
-				padding: min(max(padding, spacing), 16, max(padding, margin)),
-				nameWidth: min(QuotaWidgetFit.width(content.names, font: size), nameLimit),
-				resetWidth: resetWidth, percentWidth: percentWidth
-			)
+		let combinations = choices.reduce([[]] as [[QuotaBlockMetrics]]) { partial, options in
+			partial.flatMap { prefix in options.map { prefix + [$0] } }
 		}
+		if let selected = combinations.filter({ $0.reduce(0) { $0 + $1.height } <= height })
+			.min(by: { score($0) < score($1) })
+		{
+			return Plan(blocks: selected, fits: selected.map { _ in true }, width: columnWidth)
+		}
+		// Preserve the input and expose a capacity conflict if the tightest
+		// plan cannot fit the reported windows.
+		return Plan(blocks: tightest, fits: tightest.map { _ in false }, width: columnWidth)
 	}
 
-	/// The largest name font at which the widest row keeps its whole name,
-	/// countdown and percentage (and a bar, on a single line). A row too wide
-	/// even at the smallest font truncates its name and does not shrink the rest.
-	private static func maximumFont(_ content: QuotaBlockContent, width: CGFloat, singleLine: Bool, percentExtra: CGFloat) -> CGFloat {
-		func fits(_ row: Int, _ font: CGFloat) -> Bool {
-			let percent = self.width(content.percents, font: font + percentExtra, bold: true)
-			let resets = content.resets.map { self.width([$0].compactMap { $0 }, font: QuotaBlockMetrics.resetFont(font)) }
-			return self.width([content.names[row]], font: font) + (singleLine ? resets.max() ?? 0 : resets[row]) + percent
-				+ (singleLine ? 3 : 2) * QuotaBlockMetrics.columnSpacing + (singleLine ? QuotaBlockMetrics.minimumBarWidth : 0) <= width
-		}
-		let sized = content.names.indices.filter { fits($0, QuotaBlockMetrics.minimumFont) }
-		return stride(from: QuotaBlockMetrics.maximumFont, to: QuotaBlockMetrics.minimumFont, by: -0.25)
-			.first { font in sized.allSatisfy { fits($0, font) } } ?? QuotaBlockMetrics.minimumFont
+	private static func score(_ blocks: [QuotaBlockMetrics]) -> (Int, Int, Int, Int) {
+		let styles = blocks.map(\.style)
+		let ranks = styles.map(\.rawValue)
+		return (styles.count { $0 == .smallSingleLine }, styles.count(where: \.singleLine), ranks.max() ?? 0, ranks.reduce(0, +))
 	}
 
-	static func width(_ texts: [String], font: CGFloat, bold: Bool = false) -> CGFloat {
-		let face = bold ? NSFont.monospacedDigitSystemFont(ofSize: font, weight: .semibold) : NSFont.systemFont(ofSize: font)
-		return texts.map { ceil(($0 as NSString).size(withAttributes: [.font: face]).width) + 1 }.max() ?? 0
+	private static func metrics(
+		_ block: QuotaBlockContent, style: QuotaRowStyle, width: CGFloat, family: WidgetFamily, headline: CGFloat = 0
+	) -> QuotaBlockMetrics {
+		let titled = block.title != nil
+		let planWidth = measureWidth(block.title, font: 12, weight: .semibold) + measureWidth(block.plan, font: 11) + 4
+		let inlinePlan = family != .systemExtraLarge || planWidth <= width
+		let inlineLogin = measureWidth(block.login, font: 11) + measureWidth(block.loginNotice, font: 11) + 6 <= width
+		var components: [CGFloat] = []
+		if let title = block.title {
+			let line = measureLines(title, width: width, font: 12, weight: .semibold)
+			let plan = inlinePlan || block.plan == nil ? 0 : lineHeight(11)
+			components.append(line + plan)
+		}
+		if let notes = block.notes { components.append(measureLines(notes, width: width, font: 11)) }
+		if let reason = block.reason {
+			components.append(measureLines(reason, width: width, font: 12, weight: .semibold)
+				+ measureLines(block.detail, width: width, font: 11))
+		} else if !block.windows.isEmpty {
+			let rowHeight = style == .headline ? lineHeight(headline) + style.bar + 4 : style.rowHeight
+			if style.groupsWindows {
+				let heights = block.groups.map { group in
+					let rows = style == .paired ? 1 : group.windows.count
+					let barRows = CGFloat(rows) * rowHeight + CGFloat(rows - 1) * 2
+					return barRows + (group.pool == nil ? 0 : style.poolTitleHeight + 1)
+				}
+				components.append(heights.reduce(0, +) + CGFloat(max(0, heights.count - 1)) * style.spacing)
+			} else {
+				components.append(CGFloat(block.windows.count) * rowHeight + CGFloat(block.windows.count - 1) * style.spacing)
+			}
+		}
+		if block.login != nil {
+			let notice = inlineLogin ? 0 : measureLines(block.loginNotice, width: width, font: 11)
+			components.append(lineHeight(11) + notice + 1)
+		}
+		// SwiftUI rounds the title, notes and login text independently.
+		let inset = titled ? blockInsets.top + blockInsets.bottom + 3 : 0
+		let height = components.reduce(inset, +) + CGFloat(max(0, components.count - 1)) * sectionSpacing
+		return QuotaBlockMetrics(style: style, height: height, headline: headline, inlinePlan: inlinePlan, inlineLoginNotice: inlineLogin)
+	}
+
+	static func lineHeight(_ size: CGFloat) -> CGFloat {
+		let font = NSFont.systemFont(ofSize: size)
+		return ceil(font.ascender - font.descender + font.leading)
+	}
+
+	static func measureWidth(_ value: String?, font: CGFloat, weight: NSFont.Weight = .regular) -> CGFloat {
+		guard let value else { return 0 }
+		let attributes = [NSAttributedString.Key.font: NSFont.systemFont(ofSize: font, weight: weight)]
+		return ceil((value as NSString).size(withAttributes: attributes).width) + 1
+	}
+
+	private static func measureLines(_ value: String?, width: CGFloat, font: CGFloat, weight: NSFont.Weight = .regular) -> CGFloat {
+		guard let value else { return 0 }
+		let bounds = (value as NSString).boundingRect(
+			with: CGSize(width: max(1, width), height: .greatestFiniteMagnitude),
+			options: [.usesLineFragmentOrigin, .usesFontLeading],
+			attributes: [.font: NSFont.systemFont(ofSize: font, weight: weight)]
+		)
+		return ceil(bounds.height)
 	}
 
 	static func primary(_ windows: [AppGroupQuotaWindow]) -> AppGroupQuotaWindow? {
-		// max(by:) keeps the first element when the percentages tie.
 		windows.max { ($0.usedPercent ?? -1) < ($1.usedPercent ?? -1) }
-	}
-
-	/// Complete sets retain the vendor order. Antigravity keeps its primary
-	/// window through cropping, then shares the other clients' stable priorities.
-	static func visible(_ windows: [AppGroupQuotaWindow], client: String, rows: Int) -> [AppGroupQuotaWindow] {
-		guard windows.count > rows else { return windows }
-		guard rows > 0 else { return [] }
-		let first = client == "antigravity" ? primary(windows) : nil
-		let rest = windows.filter { $0.key != first?.key }
-		let shared = rest.filter { $0.isShared(for: client) }
-		let others = rest.enumerated().filter { !$0.element.isShared(for: client) }.sorted {
-			let left = $0.element.usedPercent ?? -1
-			let right = $1.element.usedPercent ?? -1
-			return left == right ? $0.offset < $1.offset : left > right
-		}.map(\.element)
-		return Array(((first.map { [$0] } ?? []) + shared + others).prefix(rows))
 	}
 }
 
 enum WidgetLayoutContract {
+	static let quotaFamilies: [WidgetFamily] = [.systemSmall, .systemMedium, .systemLarge, .systemExtraLarge]
+
+	static func supportedFamilies(_ kind: AgentDeckWidgetKind) -> [WidgetFamily] {
+		switch kind {
+		case .quota: quotaFamilies
+		case .clientComparison: [.systemExtraLarge]
+		case .magnitude, .composition, .trust, .rhythm: [.systemSmall, .systemMedium, .systemLarge]
+		}
+	}
+
+	static func presentationFamily(_ family: WidgetFamily, kind: AgentDeckWidgetKind, dynamicTypeSize: DynamicTypeSize) -> WidgetFamily {
+		kind == .quota || kind == .clientComparison ? family : presentationFamily(family, dynamicTypeSize: dynamicTypeSize)
+	}
+
 	static func presentationFamily(_ family: WidgetFamily, dynamicTypeSize: DynamicTypeSize) -> WidgetFamily {
 		guard dynamicTypeSize == .accessibility5 else { return family }
 		switch family {
@@ -742,6 +816,8 @@ enum WidgetLayoutContract {
 		switch family {
 		case .systemMedium: CGSize(width: 338, height: 155)
 		case .systemLarge: CGSize(width: 338, height: 354)
+		// Synthetic canvas used only by the native view tests.
+		case .systemExtraLarge: CGSize(width: 720, height: 354)
 		default: CGSize(width: 155, height: 155)
 		}
 	}
@@ -764,7 +840,10 @@ enum WidgetLayoutContract {
 		case (.rhythm, _): ["eyebrow", "active-days", "busiest"]
 		case (.quota, .systemMedium): ["client", "windows", "attribution"]
 		case (.quota, .systemLarge): ["clients", "windows", "attribution", "login"]
+		case (.quota, .systemExtraLarge): ["clients", "windows", "attribution", "login"]
 		case (.quota, _): ["client", "tightest-window", "attribution"]
+		case (.clientComparison, .systemExtraLarge): ["clients", "tokens", "cost", "coverage", "trend"]
+		case (.clientComparison, _): []
 		}
 	}
 
@@ -794,6 +873,10 @@ enum WidgetFormat {
 	static func cost(_ current: String?, known: String, incomplete: Bool) -> String {
 		guard let value = Double(current ?? known), value.isFinite,
 			!incomplete || value > 0 else { return "—" }
+		return cost(value, incomplete: incomplete)
+	}
+
+	static func cost(_ value: Double, incomplete: Bool) -> String {
 		let prefix = incomplete ? "≈" : ""
 		if value >= 1_000 {
 			return String(format: "%@$%.1fk", prefix, value / 1_000)
@@ -823,41 +906,31 @@ enum WidgetFormat {
 	}
 
 	static func share(_ value: String?) -> String {
-		guard let value else { return "—" }
-		let parsed = decimal(value)
-		if abs(parsed.rounded() - parsed) < 0.05 {
-			return String(format: "%.0f%%", parsed)
+		WidgetShare(value).text
+	}
+
+	static func share(percent: Double) -> String {
+		if abs(percent.rounded() - percent) < 0.05 {
+			return String(format: "%.0f%%", percent)
 		}
-		return String(format: "%.1f%%", parsed)
+		return String(format: "%.1f%%", percent)
 	}
 
-	static func percentage(_ value: Int64, total: Int64) -> String? {
-		guard total > 0 else { return nil }
-		return String(format: "%.2f", Double(value) * 100 / Double(total))
-	}
-
-	static func trendUsesTokens(_ items: [DesktopUsageDailyItemV1]) -> Bool {
-		items.contains(where: \.value.costIncomplete)
-	}
-
-	static func trendValues(_ items: [DesktopUsageDailyItemV1], tokens: Bool) -> [Double] {
-		items.map { tokens ? Double($0.value.tokens) : decimal($0.value.providerCost) }
-	}
-
-	static func date(_ value: String) -> String {
+	static func date(_ value: String, locale: Locale = .current) -> String {
 		let parser = DateFormatter()
 		parser.locale = Locale(identifier: "en_US_POSIX")
 		parser.calendar = Calendar(identifier: .gregorian)
 		parser.dateFormat = "yyyy-MM-dd"
 		guard let date = parser.date(from: value) else { return value }
 		let formatter = DateFormatter()
-		formatter.locale = .current
+		formatter.locale = locale
 		formatter.setLocalizedDateFormatFromTemplate("MMM d")
 		return formatter.string(from: date)
 	}
 
+	static let weekdays = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
 	static func weekday(_ canonical: String, short: Bool = false) -> String {
-		let weekdays = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 		guard let index = weekdays.firstIndex(of: canonical.lowercased()) else { return canonical.capitalized }
 		let formatter = DateFormatter()
 		formatter.locale = .current
@@ -872,6 +945,139 @@ enum WidgetFormat {
 	static func hourRange(start: Int, end: Int) -> String {
 		let suffix = Locale.current.language.languageCode?.identifier == "zh" ? "时" : "h"
 		return "\(start)–\(end)\(suffix)"
+	}
+}
+
+/// A formatted share, with a separate unrounded value for layout.
+struct WidgetShare: Equatable, Sendable {
+	let percent: Double?
+
+	init(_ wire: String?) {
+		self.init(percent: wire.flatMap(Double.init))
+	}
+
+	init(percent: Double?) {
+		self.percent = percent.flatMap { (0 ... 100).contains($0) ? $0 : nil }
+	}
+
+	init(part: Int64, total: Int64) {
+		self.init(percent: total > 0 ? Double(part) / Double(total) * 100 : nil)
+	}
+
+	var text: String { percent.map(WidgetFormat.share(percent:)) ?? "—" }
+	var fraction: Double? { percent.map { $0 / 100 } }
+	var roundsToZero: Bool { (percent ?? 0) > 0 && text == "0%" }
+	var outlineDash: [CGFloat] { percent == nil ? [2, 2] : [] }
+
+	func fillWidth(in width: CGFloat) -> CGFloat {
+		width * (fraction ?? 0)
+	}
+
+	func isSubpixel(width: CGFloat, scale: CGFloat) -> Bool {
+		(percent ?? 0) > 0 && fillWidth(in: width) * scale < 1
+	}
+
+	func accessibilityText(unknown: String? = nil, bundle: Bundle? = nil) -> String {
+		if percent == nil { return unknown ?? WidgetCopy.text("Share unavailable", bundle: bundle) }
+		return roundsToZero ? WidgetCopy.format("Above zero, displayed as %@", value: text, bundle: bundle) : text
+	}
+}
+
+/// Positions the nonempty token segments in the track's interior.
+struct WidgetTokenStackLayout {
+	struct Segment {
+		let offset: CGFloat
+		let width: CGFloat
+	}
+
+	let segments: [Segment]
+
+	init(shares: [WidgetShare], width: CGFloat) {
+		let gap: CGFloat = 1
+		let positiveCount = shares.count { ($0.percent ?? 0) > 0 }
+		let fillableWidth = max(0, width - CGFloat(max(0, positiveCount - 1)) * gap)
+		var offset: CGFloat = 0
+		segments = shares.map { share in
+			let width = share.fillWidth(in: fillableWidth)
+			let segment = Segment(offset: offset, width: width)
+			if width > 0 { offset += width + gap }
+			return segment
+		}
+	}
+
+	func isSubpixel(at index: Int, scale: CGFloat) -> Bool {
+		let width = segments[index].width
+		return width > 0 && width * scale < 1
+	}
+}
+
+struct WidgetMagnitudePrice {
+	let amount: String
+	let qualifier: WidgetQualifier?
+	let unpricedComponents: Int
+
+	init(_ totals: DesktopPresentationTotalsV1) {
+		amount = WidgetFormat.cost(
+			totals.providerCost, known: totals.knownProviderCost, incomplete: !totals.pricingComplete
+		)
+		if totals.pricingComplete {
+			qualifier = nil
+		} else {
+			qualifier = amount == "—" ? .noEstimate : .incompleteCost
+		}
+		unpricedComponents = totals.unpricedComponents
+	}
+}
+
+struct WidgetMagnitudeTrend {
+	let items: [DesktopUsageDailyItemV1]
+	let usesTokens: Bool
+	let values: [Double]
+	let peakIndex: Int?
+
+	init(items: [DesktopUsageDailyItemV1]) {
+		self.items = items
+		let usesTokens = items.contains(where: \.value.costIncomplete)
+		self.usesTokens = usesTokens
+		let values = items.map { item in
+			usesTokens ? Double(item.value.tokens) : WidgetFormat.decimal(item.value.providerCost)
+		}
+		self.values = values
+		peakIndex = values.max().flatMap { $0 > 0 ? values.firstIndex(of: $0) : nil }
+	}
+
+	var unitKey: String { usesTokens ? "Tokens" : "Cost (USD)" }
+}
+
+struct WidgetRhythmCalendar {
+	let items: [DesktopUsageDailyItemV1]
+	let maximum: Int64
+
+	init(items: [DesktopUsageDailyItemV1]) {
+		self.items = items
+		maximum = items.map(\.value.tokens).max() ?? 0
+	}
+
+	func isPeak(_ item: DesktopUsageDailyItemV1) -> Bool {
+		maximum > 0 && item.value.tokens == maximum
+	}
+
+	func level(_ item: DesktopUsageDailyItemV1) -> Int {
+		guard item.value.tokens > 0 else { return 0 }
+		return Int(ceil(Double(item.value.tokens) / Double(maximum) * 5))
+	}
+
+	var peakDates: [String] { items.filter(isPeak).map(\.date).sorted() }
+
+	func peakText(bundle: Bundle? = nil, locale: Locale = .current) -> String? {
+		let dates = peakDates
+		guard let last = dates.last else { return nil }
+		if dates.count <= 2 {
+			return dates.map { WidgetFormat.date($0, locale: locale) }.joined(separator: ", ")
+		}
+		let latest = WidgetFormat.date(last, locale: locale)
+		let count = WidgetCopy.format("%@ peak days", value: dates.count.formatted(.number.locale(locale)), bundle: bundle)
+		return "\(latest) · \(count)"
 	}
 }
 
@@ -904,14 +1110,40 @@ struct WidgetTrustProviderRow: Identifiable, Equatable, Sendable {
 }
 
 struct WidgetTrustPricing: Equatable, Sendable {
-	let coverage: String
-	let incomplete: Bool
+	let pricedEvents: Int64
+	let unpricedEvents: Int64
 	let unpricedIdentifiers: [String]
 
 	init(item: DesktopUsagePricingItemV1) {
-		coverage = item.coverage
-		incomplete = item.unpricedEvents > 0
+		pricedEvents = item.pricedEvents
+		unpricedEvents = item.unpricedEvents
 		unpricedIdentifiers = item.unpricedIdentifiers
+	}
+
+	var incomplete: Bool { unpricedEvents > 0 }
+}
+
+struct WidgetTrustCoverage {
+	let pricing: WidgetTrustPricing?
+
+	var share: WidgetShare {
+		guard let pricing, pricing.pricedEvents > 0 || pricing.unpricedEvents > 0 else {
+			return WidgetShare(percent: nil)
+		}
+		let priced = Double(pricing.pricedEvents)
+		return WidgetShare(percent: priced / (priced + Double(pricing.unpricedEvents)) * 100)
+	}
+
+	func unknownReason(bundle: Bundle? = nil) -> String? {
+		guard let pricing else { return WidgetCopy.text("Pricing unavailable", bundle: bundle) }
+		return pricing.pricedEvents == 0 && pricing.unpricedEvents == 0
+			? WidgetCopy.text("Nothing to price", bundle: bundle) : nil
+	}
+
+	func unpricedText(bundle: Bundle? = nil) -> String? {
+		guard let pricing, pricing.unpricedEvents > 0 else { return nil }
+		let key = pricing.unpricedEvents == 1 ? "%@ unpriced event" : "%@ unpriced events"
+		return WidgetCopy.format(key, value: pricing.unpricedEvents.formatted(), bundle: bundle)
 	}
 }
 
@@ -929,10 +1161,10 @@ extension WidgetSurfaceModel {
 	}
 
 	var trustProviders: [WidgetTrustProviderRow] {
-		guard entry.client != .antigravity else { return [] }
-		let items = scope?.quality.items.filter {
+		guard entry.client != .antigravity, let scope, scope.quality.available else { return [] }
+		let items = scope.quality.items.filter {
 			$0.period == WidgetPeriod.today.rawValue && $0.provider != nil
-		} ?? []
+		}
 		return items.compactMap { item in
 			guard let provider = item.provider else { return nil }
 			let tiers = item.tiers.map { WidgetTrustTier(tier: $0) }
@@ -945,9 +1177,14 @@ extension WidgetSurfaceModel {
 
 	var trustPricing: WidgetTrustPricing? {
 		guard let scope, scope.pricing.available else { return nil }
-		return scope.pricing.items
-			.first { $0.period == WidgetPeriod.today.rawValue }
-			.map(WidgetTrustPricing.init(item:))
+		let today = scope.pricing.items.filter { $0.period == WidgetPeriod.today.rawValue }
+		guard today.count == 1, let item = today.first, item.pricedEvents >= 0, item.unpricedEvents >= 0 else { return nil }
+		return WidgetTrustPricing(item: item)
+	}
+
+	func trustCoverage(family: WidgetFamily) -> WidgetTrustCoverage? {
+		guard family == .systemMedium || family == .systemLarge else { return nil }
+		return WidgetTrustCoverage(pricing: trustPricing)
 	}
 
 	/// True when today's attribution or pricing leaves a monetary figure unknown.
