@@ -388,6 +388,7 @@ type Service struct {
 	beforeSessionRouteWrite func()
 	beforeTreeVerify        func(attempt int) // tests interleave writes before a tree read is verified
 	afterTreeVerify         func(attempt int) // tests interleave writes after it is verified, before the rest of the read
+	afterSourceReduced      func(path string) // tests observe a source reduced and waiting for publication
 	eventsRangeReads        atomic.Int64      // stored-event range reads, for projection tests
 	Stat                    func(string) (os.FileInfo, error)
 	Open                    func(string) (SourceFile, error)
@@ -1643,8 +1644,10 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 	capturedCursor := cursor
 	p.validateCaptured = func() error {
 		if sharedStream != nil {
+			// Found during publication this ends only this source, as it does
+			// while the source is prepared.
 			if err := sharedStream.ValidateCapturedRange(); err != nil {
-				return errUsageSourceChanged
+				return ingest.SourceFailure(entry.source(), errUsageSourceChanged)
 			}
 			return nil
 		}
@@ -1710,7 +1713,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 				if err := validateBody(); err != nil {
 					return err
 				}
-				return s.validateSnapshot(path, file, entry, 0, head, 0, nil)
+				return ingest.SourceFailure(entry.source(), s.validateSnapshot(path, file, entry, 0, head, 0, nil))
 			}
 			if err := p.validateCaptured(); err != nil {
 				return p, err

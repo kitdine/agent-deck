@@ -223,7 +223,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 func (w *usageWriter) validatePrefix(p *preparedSource) error {
 	info, err := w.s.stat(p.entry.Path)
 	if err != nil {
-		return err
+		return ingest.SourceFailure(p.entry.source(), err)
 	}
 	identity, changed, stable := ingest.FileGeneration(info)
 	if p.entry.Stable && stable && identity == p.entry.Identity && changed == p.entry.ChangedAt && info.Size() == p.entry.Size && info.ModTime().UnixNano() == p.entry.ModifiedAt {
@@ -275,6 +275,9 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 				return ingest.Reduced[*preparedSource]{Err: err}
 			}
 			p.forceRebuild = forceRebuild(entry)
+			if s.afterSourceReduced != nil {
+				s.afterSourceReduced(entry.Path)
+			}
 			return ingest.Reduced[*preparedSource]{Value: p, Weight: p.weight(), Discard: p.close}
 		},
 		func(_ int, p *preparedSource, nextReady bool) (bool, error) {
