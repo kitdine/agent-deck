@@ -74,7 +74,7 @@ type codexReadInputs struct {
 	ranges  map[string][]codexRunRange
 	// Old raw responses have no request-boundary ID. Look for an
 	// intervening execution even when another row carries it.
-	executions   map[string][]int64
+	executions   map[string]*codexExecutionOffsets
 	local        []codexReadGroup
 	pendingBytes int64
 }
@@ -82,6 +82,7 @@ type codexReadInputs struct {
 type codexReadGroup struct {
 	input codexSettlementInput
 	old   map[string]*codexPhysicalResponse
+	local []*codexEvidenceMember
 }
 
 func (in *codexReadInputs) loadSources(ctx context.Context, tx *sql.Tx) error {
@@ -197,7 +198,7 @@ func (in *codexReadInputs) runFor(e Event, out codexSettlement, old map[string]*
 }
 
 func (v *codexReadView) load(ctx context.Context, tx *sql.Tx) error {
-	in := codexReadInputs{executions: make(map[string][]int64)}
+	in := codexReadInputs{executions: make(map[string]*codexExecutionOffsets)}
 	if err := in.loadSources(ctx, tx); err != nil {
 		return err
 	}
@@ -250,10 +251,10 @@ WHERE e.event_key GLOB 'codex:response:*' ORDER BY e.event_key`)
 	}
 	if len(in.local) > 0 {
 		for _, offsets := range in.executions {
-			slices.Sort(offsets)
+			offsets.sort()
 		}
 		for _, group := range in.local {
-			if err := group.localWitnesses(ctx, in.executions); err != nil {
+			if err := group.input.localWitnesses(ctx, group.local, in.executions); err != nil {
 				return err
 			}
 			if err := v.settle(ctx, &in, group); err != nil {
@@ -281,31 +282,17 @@ func (v *codexReadView) readGroup(ctx context.Context, in *codexReadInputs, dige
 	args := codexSettlementInput{Digest: digest, Mode: codexSnapshotRead, Snapshot: snapshot,
 		State: make(map[string]codexObservationState), ByteLimit: ingest.DefaultBudget - size, StepLimit: ingest.DefaultBudget}
 	// A checkpoint can prove absence, never a fresh meeting.
-	var amounts codexAmounts
-	record := func(members []codexEvidenceMember) {
-		for _, m := range members {
-			if !m.GroupOnly && m.Candidate.Kind != codexRawProof {
-				amounts.add(m.Usage.Value)
-			}
-			if in.sources[m.Candidate.Source].missing {
-				args.State[m.ID] = codexMissing
-			}
-			if c := m.Candidate; c.Kind == codexExecution {
-				in.executions[c.Source] = append(in.executions[c.Source], c.Offset)
-			}
+	snapshot.eachMember(func(m *codexEvidenceMember) {
+		if in.sources[m.Candidate.Source].missing {
+			args.State[m.ID] = codexMissing
 		}
-	}
-	for _, g := range snapshot.Groups {
-		record(g.Members)
-	}
-	record(snapshot.Unassigned)
-	for _, copies := range snapshot.Conflicts {
-		for _, c := range copies {
-			if c.Kind == codexExecution {
-				in.executions[c.Source] = append(in.executions[c.Source], c.Offset)
-			}
+	})
+	snapshot.executionOffsets(in.origin, func(c codexResponseCandidate, verified bool) {
+		if in.executions[c.Source] == nil {
+			in.executions[c.Source] = &codexExecutionOffsets{}
 		}
-	}
+		in.executions[c.Source].add(c.Offset, verified && len(raw) == len(rows))
+	})
 	old := make(map[string]*codexPhysicalResponse, len(rows))
 	var missing []codexLedgerRow
 	for i := range rows {
@@ -337,69 +324,195 @@ func (v *codexReadView) readGroup(ctx context.Context, in *codexReadInputs, dige
 			return errCodexEvidence
 		}
 	}
-	group := codexReadGroup{input: args, old: old}
-	for _, m := range snapshot.Unassigned {
-		if amounts.conflict && m.Candidate.Kind == codexRawProof && !m.Unverified && m.Usage.complete() {
-			in.pendingBytes += size
-			if in.pendingBytes > ingest.DefaultBudget {
-				return errCodexSettlementLimit
-			}
-			in.local = append(in.local, group)
-			return nil
+	group := codexReadGroup{input: args, old: old, local: args.localOriginals(in.origin)}
+	if len(group.local) != 0 {
+		in.pendingBytes += size
+		if in.pendingBytes > ingest.DefaultBudget {
+			return errCodexSettlementLimit
 		}
+		in.local = append(in.local, group)
+		return nil
 	}
 	return v.settle(ctx, in, group)
 }
 
+func (s codexEvidenceSnapshot) eachMember(visit func(*codexEvidenceMember)) {
+	for i := range s.Unassigned {
+		visit(&s.Unassigned[i])
+	}
+	for _, g := range s.Groups {
+		for i := range g.Members {
+			visit(&g.Members[i])
+		}
+	}
+}
+
+// An uncertain locator blocks a mandatory witness, but cannot rule out a
+// possible vote. Index both kinds of position without trusting a disputed one.
+type codexExecutionOffsets struct {
+	verified, uncertain []int64
+}
+
+func (o *codexExecutionOffsets) add(offset int64, verified bool) int64 {
+	dst := &o.uncertain
+	if verified {
+		dst = &o.verified
+	}
+	before := cap(*dst)
+	*dst = append(*dst, offset)
+	return int64(cap(*dst)-before) * 8
+}
+
+func (o *codexExecutionOffsets) sort() {
+	slices.Sort(o.verified)
+	slices.Sort(o.uncertain)
+	o.verified = slices.Compact(o.verified)
+	o.uncertain = slices.Compact(o.uncertain)
+}
+
+func (s codexEvidenceSnapshot) revokedIDs() map[string]bool {
+	revoked := make(map[string]bool, len(s.Revoked))
+	for _, id := range s.Revoked {
+		revoked[id] = true
+	}
+	return revoked
+}
+
+func (s codexEvidenceSnapshot) executionOffsets(origin func(codexResponseCandidate) codexEvidenceOrigin, visit func(codexResponseCandidate, bool)) {
+	revoked := s.revokedIDs()
+	s.eachMember(func(m *codexEvidenceMember) {
+		if m.Candidate.Kind == codexExecution {
+			if !revoked[m.ID] && !revoked[m.Slot] {
+				visit(m.Candidate, !m.Unverified && !m.GroupOnly && origin(m.Candidate).Original)
+			}
+		}
+	})
+	for _, copies := range s.Conflicts {
+		for _, c := range copies {
+			if c.Kind == codexExecution {
+				visit(c, false)
+			}
+		}
+	}
+}
+
+// Re-encoding legacy originals in a group neither supplies a request ID
+// nor erases their independently verifiable counts. Only those originals
+// need inferred boundaries. Identified endpoints use their stored relations.
+func (in *codexSettlementInput) localOriginals(origin func(codexResponseCandidate) codexEvidenceOrigin) []*codexEvidenceMember {
+	var amounts codexAmounts
+	var raw bool
+	observe := func(m *codexEvidenceMember) {
+		if !m.GroupOnly && m.Candidate.Kind != codexRawProof {
+			amounts.add(m.Usage.Value)
+		}
+	}
+	in.Snapshot.eachMember(func(m *codexEvidenceMember) {
+		observe(m)
+		raw = raw || m.Candidate.Kind == codexRawProof && !m.Unverified && !m.GroupOnly && m.Generation == "" && m.Boundary == "" && m.Usage.possible()
+	})
+	for i := range in.Added {
+		observe(&in.Added[i])
+	}
+	if !raw || !amounts.conflict {
+		return nil
+	}
+	revoked := in.Snapshot.revokedIDs()
+	var local []*codexEvidenceMember
+	in.Snapshot.eachMember(func(m *codexEvidenceMember) {
+		if m.GroupOnly || m.Unverified || revoked[m.ID] || revoked[m.Slot] {
+			return
+		}
+		// Include identified executions when counting copies of this
+		// digest, but keep their own stored boundaries authoritative.
+		if c := m.Candidate; (c.Kind == codexExecution || c.Kind == codexRawProof && m.Generation == "" && m.Boundary == "") && origin(c).Original {
+			local = append(local, m)
+		}
+	})
+	return local
+}
+
 // An intact legacy execution and local raw with all six counters can
 // themselves witness an amount. Match the source reducer's adjacent request
-// rule. The witness constrains the read only; it does not create a receipt.
-func (g *codexReadGroup) localWitnesses(ctx context.Context, executions map[string][]int64) error {
-	members := g.input.Snapshot.Unassigned
-	slices.SortFunc(members, func(a, b codexEvidenceMember) int { return codexCandidateOrder(a.Candidate, b.Candidate) })
-	type position struct {
-		source, turn string
-		rank         int
+// rule. The witness constrains settlement without creating a receipt.
+func (in *codexSettlementInput) localWitnesses(ctx context.Context, members []*codexEvidenceMember, executions map[string]*codexExecutionOffsets) error {
+	slices.SortFunc(members, func(a, b *codexEvidenceMember) int { return codexCandidateOrder(a.Candidate, b.Candidate) })
+	denied := make(map[string]bool)
+	for _, g := range in.Snapshot.Groups {
+		for _, r := range g.Relations {
+			if r.Kind == codexRawVote && r.State == codexRevoked {
+				denied[r.key()] = true
+			}
+		}
 	}
+	type scope struct{ source, turn string }
 	type localKey struct {
-		request      position
-		thread, role string
-		usage        codexTokenVector
+		scope              scope
+		request, uncertain int
+		thread, role       string
+		usage              codexTokenVector
 	}
-	// The gaps immediately before and after each execution belong to the
-	// same request. Consecutive copies share a gap. A different digest or
-	// turn breaks the chain, even if this row was not its physical owner.
-	gaps := make(map[position]position)
-	native := make(map[localKey]string)
+	// Count earlier verified executions except copies of this digest and
+	// turn. Consecutive copies and the gaps on either side share a rank.
+	// Only another verified request changes it. An uncertain intervening
+	// position prevents forcing a match without excluding that history.
+	copies := make(map[scope]int)
+	in.localRequest = make(map[string]int)
+	native := make(map[localKey][]string)
+	raws := make(map[string]localKey)
 	for _, m := range members {
-		c := m.Candidate
-		if c.Kind != codexExecution {
-			continue
-		}
-		i, _ := slices.BinarySearch(executions[c.Source], c.Offset)
-		before := position{c.Source, c.Turn, i}
-		start, ok := gaps[before]
-		if !ok {
-			start = before
-			gaps[before] = start
-		}
-		gaps[position{c.Source, c.Turn, i + 1}] = start
-		if !m.Unverified && m.Usage.complete() {
-			native[localKey{start, c.Thread, c.Role, m.Usage.Value}] = m.ID
-		}
-	}
-	for _, raw := range members {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		c := raw.Candidate
-		if c.Kind != codexRawProof || raw.Unverified || !raw.Usage.complete() {
+		c := m.Candidate
+		offsets := executions[c.Source]
+		if offsets == nil {
 			continue
 		}
-		at, _ := slices.BinarySearch(executions[c.Source], c.Offset)
-		start := gaps[position{c.Source, c.Turn, at}]
-		if id := native[localKey{start, c.Thread, c.Role, raw.Usage.Value}]; id != "" {
-			g.input.Witnesses = append(g.input.Witnesses, []codexEvidenceRelation{{Kind: codexRawVote, From: id, To: raw.ID, State: codexUnknown}})
+		i, found := slices.BinarySearch(offsets.verified, c.Offset)
+		u, disputed := slices.BinarySearch(offsets.uncertain, c.Offset)
+		if disputed || found != (c.Kind == codexExecution) {
+			continue
+		}
+		s := scope{c.Source, c.Turn}
+		rank := i - copies[s]
+		if c.Kind == codexExecution {
+			copies[s]++
+		}
+		if m.Generation != "" || m.Boundary != "" {
+			continue
+		}
+		in.localRequest[m.ID] = rank
+		if !m.Usage.complete() {
+			continue
+		}
+		key := localKey{s, rank, u, c.Thread, c.Role, m.Usage.Value}
+		if c.Kind == codexExecution {
+			native[key] = append(native[key], m.ID)
+		} else {
+			raws[m.ID] = key
+		}
+	}
+	// Bound the candidate product before allocating witness sets. The
+	// settlement pass still charges the actual encoded sets and edges.
+	budget := codexSettlementWork{ctx: ctx, in: *in}
+	for _, raw := range members {
+		key, ok := raws[raw.ID]
+		if !ok {
+			continue
+		}
+		var matches []codexEvidenceRelation
+		for _, id := range native[key] {
+			if err := budget.charge(int64(len(id) + len(raw.ID))); err != nil {
+				return err
+			}
+			r := codexEvidenceRelation{Kind: codexRawVote, From: id, To: raw.ID, State: codexUnknown}
+			if !denied[r.key()] {
+				matches = append(matches, r)
+			}
+		}
+		if len(matches) != 0 {
+			in.Witnesses = append(in.Witnesses, matches)
 		}
 	}
 	return nil

@@ -31,6 +31,8 @@ type GuardianRound struct {
 	unreadable                     map[string]bool
 	before                         map[string]map[string]string
 	pending                        map[string]bool
+	executions                     map[string]*codexExecutionOffsets
+	executionBytes                 int64
 	results                        map[string]int
 	issues                         error
 	head                           guardianHead
@@ -463,6 +465,63 @@ func reconcileGuardianProof(in *codexSettlementInput, proof *codexSourceProof) {
 	}
 }
 
+// A legacy raw must not borrow an execution across a different digest.
+// Load only the census ranges for the affected sources, once per source.
+// A surviving old pair lies within the original checkpoint: later appends
+// cannot insert an intervening request, and a reset revokes the old pair.
+func (r *GuardianRound) localWitnesses(ctx context.Context, tx *sql.Tx, in *codexSettlementInput, local []*codexEvidenceMember) error {
+	if r.executions == nil {
+		r.executions = make(map[string]*codexExecutionOffsets)
+	}
+	paths, digests := make(map[string]bool), make(map[string]bool)
+	for _, m := range local {
+		path := m.Candidate.Source
+		if _, loaded := r.executions[path]; loaded || m.Candidate.Kind != codexRawProof || !m.Usage.possible() {
+			continue
+		}
+		paths[path] = true
+		r.executions[path] = &codexExecutionOffsets{}
+		r.executionBytes += int64(len(path))
+		maps.Copy(digests, r.plan.byPath[path])
+	}
+	if len(paths) != 0 {
+		delete(digests, in.Digest)
+		add := func(c codexResponseCandidate, verified bool) {
+			if paths[c.Source] {
+				r.executionBytes += r.executions[c.Source].add(c.Offset, verified)
+			}
+		}
+		in.Snapshot.executionOffsets(r.plan.origin, add)
+		err := walkCodexProofRows(ctx, tx, digests, r.plan.limit, func(d string, rows []codexEvidenceRow, owners []string) error {
+			if len(rows) == 0 {
+				return errCodexEvidence
+			}
+			snapshot, err := decodeCodexEvidence(d, rows, r.plan.origin)
+			if err != nil {
+				return err
+			}
+			snapshot.executionOffsets(r.plan.origin, func(c codexResponseCandidate, verified bool) {
+				add(c, verified && len(rows) == len(owners))
+			})
+			if r.executionBytes >= r.plan.limit {
+				return errCodexProofLimit
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		for path := range paths {
+			r.executions[path].sort()
+		}
+	}
+	if r.executionBytes >= in.ByteLimit {
+		return errCodexProofLimit
+	}
+	in.ByteLimit -= r.executionBytes
+	return in.localWitnesses(ctx, local, r.executions)
+}
+
 func (r *GuardianRound) settle(ctx context.Context, tx *sql.Tx, d string, p *preparedSource, delta *guardianDelta) error {
 	limit := r.plan.limit
 	prefix := codexResponsePrefix + d + ":"
@@ -576,6 +635,14 @@ func (r *GuardianRound) settle(ctx context.Context, tx *sql.Tx, d string, p *pre
 	}
 	if err = check(in.Added); err != nil {
 		return err
+	}
+	local := in.localOriginals(func(c codexResponseCandidate) codexEvidenceOrigin {
+		return codexEvidenceOrigin{Original: sources[c.Source].owns(c)}
+	})
+	if len(local) != 0 {
+		if err = r.localWitnesses(ctx, tx, &in, local); err != nil {
+			return err
+		}
 	}
 	out, err := settleCodexEvidence(ctx, in)
 	if err != nil {

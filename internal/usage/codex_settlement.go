@@ -46,6 +46,9 @@ type codexSettlementInput struct {
 	// Each set identifies a witnessed vote with ambiguous endpoints.
 	// Without such evidence, no meeting is always a possible history.
 	Witnesses [][]codexEvidenceRelation
+	// Transient request ranks for intact legacy endpoints. No rank means
+	// the original cannot rule out a meeting. Never persist these as IDs.
+	localRequest map[string]int
 
 	// The caller supplies the remaining per-digest admission and search
 	// budgets. Decoding and the SQL transaction have separate costs.
@@ -601,8 +604,12 @@ func (p *codexSettlementPart) localProofs(m codexEvidenceMember) error {
 			p.votes = append(p.votes, codexEvidenceRelation{Kind: codexDualVote, From: m.ID, State: codexUnknown})
 		}
 	}
+	x, haveExecution := p.in.localRequest[m.ID]
 	for _, b := range p.raw[codexRawKey{c.Source, c.Thread, c.Turn, c.Role, m.Generation, m.Boundary, m.Usage.Value}] {
-		if err := p.relate(codexRawVote, m, b, true); err != nil {
+		// Keep the historical edge, but only admit it as a possible vote
+		// if no verified intervening execution separates its endpoints.
+		y, haveRaw := p.in.localRequest[b.ID]
+		if err := p.relate(codexRawVote, m, b, !haveExecution || !haveRaw || x == y); err != nil {
 			return err
 		}
 	}

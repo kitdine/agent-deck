@@ -14,7 +14,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/telemetry"
 )
 
-func guardianGroup(t *testing.T, s *Service, pending bool, votes int) {
+func guardianSnapshot(t *testing.T, s *Service) codexEvidenceSnapshot {
 	t.Helper()
 	snap, err := s.planCodexProof(t.Context(), Inventory{}, nil, 0)
 	if err != nil {
@@ -29,7 +29,12 @@ func guardianGroup(t *testing.T, s *Service, pending bool, votes int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	groups := sw.Snapshot.Groups
+	return sw.Snapshot
+}
+
+func guardianGroup(t *testing.T, s *Service, pending bool, votes int) {
+	t.Helper()
+	groups := guardianSnapshot(t, s).Groups
 	if len(groups) != 1 || groups[0].Pending != pending || settlementVotes(codexSettlement{Groups: groups}, codexGuardianVote, codexConfirmed) != votes {
 		t.Fatalf("want pending=%t confirmed=%d, got %+v", pending, votes, groups)
 	}
@@ -271,6 +276,132 @@ func TestGuardianRejectsTelemetryRevisionBeforeReprepare(t *testing.T) {
 		t.Fatalf("fresh scan: changes=%v cursor=%d/%d thread=%v err=%v", changes, fresh.cursor, fresh.size, fresh.thread, err)
 	}
 	t.Logf("revision=%d->%d rejected at %d/%d, fresh scan=%d/%d imported=%d", start, revision, after.cursor, after.size, fresh.cursor, fresh.size, changes["imported"])
+}
+
+// Deleting both files must preserve the same admissible histories the
+// snapshot reader saw, regardless of which writer produced the ledger.
+func TestGuardianMissingLocalProof(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		write         any
+		order         string
+		guardian      bool
+		zeroReasoning bool
+		want          []int64
+	}{
+		{name: "incomplete requester", want: []int64{100}},
+		{name: "competing requester", write: 0},
+		{name: "different request before raw", order: "42 first", want: []int64{42}},
+		{name: "legacy adjacent", order: "200 before 42", want: []int64{42}},
+		{name: "legacy separated", order: "200 after 42", want: []int64{42, 100}},
+		{name: "guardian separated", order: "200 after 42", guardian: true, want: []int64{42, 100}},
+		{name: "raw before next copy", order: "200 before copy", want: []int64{42}},
+		{name: "repeated execution", order: "100 twice", want: []int64{42, 100}},
+		{name: "possible same request", order: "200 before 42", zeroReasoning: true, want: []int64{42}},
+		{name: "possible but separated", order: "200 after 42", zeroReasoning: true, want: []int64{42, 100}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s := codexTreeService(t)
+			parent, child := treePath(s, "requester"), treePath(s, "executor")
+			a, b := treeTokens(100, 10, 20), treeTokens(200, 10, 20)
+			a["cache_write_input_tokens"] = 1
+			a["reasoning_output_tokens"], b["reasoning_output_tokens"] = 2, 2
+			if tc.zeroReasoning {
+				// The old representation cannot establish the presence of
+				// this zero. It still preserves the execution's location.
+				b["reasoning_output_tokens"] = 0
+			}
+			lines := guardianChildLines(t, treeChild, treeParent, "response", "origin", 200)[:3]
+			for _, counts := range []map[string]any{b, a} {
+				lines = append(lines, treeUsage(t, treeChild, treeParent, "execution-turn", "origin", "response", "gpt-5.4", counts, nil))
+			}
+			raw := func(counts map[string]any) string {
+				return treeJSON(t, treeAt, "event_msg", map[string]any{"type": "raw_response_completed", "response_id": "response", "token_usage": counts})
+			}
+			other := treeUsage(t, treeChild, treeParent, "execution-turn", "origin", "another", "gpt-5.4", treeTokens(42, 1, 1), nil)
+			switch tc.order {
+			case "42 first":
+				lines = append(lines, other, raw(a))
+			case "200 before 42":
+				lines = append(lines, raw(a), raw(b), other)
+			case "200 after 42":
+				lines = append(lines, raw(a), other, raw(b))
+			case "200 before copy":
+				lines = append(lines, raw(a), other, raw(b), lines[3])
+			case "100 twice":
+				lines = append(lines, lines[4], raw(a), other, raw(b))
+			default:
+				lines = append(lines, raw(a))
+			}
+			writeSource(t, child, lines...)
+			b["cache_write_input_tokens"] = tc.write
+			writeSource(t, parent, treeMeta(t, treeParent, treeParent, nil), treeJSON(t, treeAt, "event_msg", map[string]any{
+				"type": "raw_response_completed", "response_id": "response", "guardian": map[string]any{"parent_turn_id": "origin", "model": "gpt-5.4"}, "token_usage": b}))
+			if tc.guardian {
+				if _, err := s.scanGuardian(ctx); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				scanFacts(t, s)
+			}
+			removeRollout(t, child)
+			removeRollout(t, parent)
+			// Grouping may change, but disappearance cannot create a vote
+			// or erase an original, including the separated raw.
+			history := func() []string {
+				t.Helper()
+				snapshot := guardianSnapshot(t, s)
+				var ids []string
+				snapshot.eachMember(func(m *codexEvidenceMember) { ids = append(ids, m.ID) })
+				for _, g := range snapshot.Groups {
+					for _, r := range g.Relations {
+						if (r.Kind == codexRawVote || r.Kind == codexGuardianVote) && r.State == codexConfirmed {
+							ids = append(ids, r.key())
+						}
+					}
+				}
+				slices.Sort(ids)
+				return ids
+			}
+			before := history()
+			check := func(stage string) {
+				t.Helper()
+				got, err := s.projectedReader().priceInvocations(ctx, InvocationPricingFilter{Client: "codex"})
+				var inputs []int64
+				for _, call := range got.Invocations {
+					inputs = append(inputs, call.Legacy.Tokens["input_tokens"])
+				}
+				slices.Sort(inputs)
+				if err != nil || !slices.Equal(inputs, tc.want) {
+					t.Errorf("%s: want input=%v, projected=%v err=%v", stage, tc.want, inputs, err)
+				}
+				if stage != "before" {
+					if !slices.Equal(before, history()) {
+						t.Errorf("%s: changed original members or confirmed votes after removal", stage)
+					}
+					rows := treeLedger(t, s)
+					i := slices.IndexFunc(rows, func(row treeReadRow) bool {
+						return row.turn == "execution-turn" && row.key == codexLedgerKey(codexDigest("response"), codexGuardian, treeParent)
+					})
+					measured := slices.Contains(tc.want, 100)
+					if i < 0 || rows[i].measured != measured || (rows[i].warning == codexResponseConflict) == measured ||
+						measured && rows[i].input != 100 || !measured && rows[i].input != 0 {
+						t.Errorf("%s: ledger=%+v", stage, rows)
+					}
+				}
+			}
+			check("before")
+			if _, err := s.scanGuardian(ctx); err != nil {
+				t.Fatal(err)
+			}
+			check("scan")
+			if _, warnings, err := s.rebuildGuardian(ctx); err != nil || len(warnings) != 0 {
+				t.Fatalf("rebuild: %v %v", warnings, err)
+			}
+			check("rebuild")
+		})
+	}
 }
 
 func TestGuardianRoundCommitBoundaries(t *testing.T) {
