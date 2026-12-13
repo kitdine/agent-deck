@@ -344,8 +344,20 @@ final class MenuBarChromeTests: XCTestCase {
 				// SwiftUI's elements answer AXSelected through `isAccessibilitySelected`
 				// alone (not `accessibilityAttributeValue`), and are not visible to
 				// Swift as `NSAccessibilityProtocol`, so read the getter by key.
-				let value = object.value(forKey: "accessibilitySelected") as? NSNumber
-				found[label, default: []].append(value?.boolValue ?? false)
+				// The ObjC getter selector is `isAccessibilitySelected` (the property
+				// is declared `getter=isAccessibilitySelected`); KVC key
+				// `accessibilitySelected` resolves to it through the `is<Key>` pattern.
+				// Check the selector first so a bridge change fails this test with a
+				// targeted message instead of an undefined-key exception from KVC.
+				if object.responds(to: Selector(("isAccessibilitySelected"))) {
+					if let value = object.value(forKey: "accessibilitySelected") as? NSNumber {
+						found[label, default: []].append(value.boolValue)
+					} else {
+						XCTFail("the accessibility button labelled \(label) returned a non-NSNumber isAccessibilitySelected value")
+					}
+				} else {
+					XCTFail("the accessibility button labelled \(label) does not respond to isAccessibilitySelected")
+				}
 			}
 			if object.responds(to: #selector(NSAccessibilityProtocol.accessibilityChildren)),
 				let children = object.perform(#selector(NSAccessibilityProtocol.accessibilityChildren))?.takeUnretainedValue() as? [Any] {

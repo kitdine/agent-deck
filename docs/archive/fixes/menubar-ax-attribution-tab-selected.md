@@ -263,3 +263,32 @@ Round 2 re-review of the Round 1 finding A1-F1 (P3): the fix record named no car
 
 Verdict: PASS, 10/10.
 ```
+
+## Review — Round 3 — 2026-12-13
+
+- Verdict: PASS
+- Score: 9.5 / 10
+- Completion gate: VERIFIED（主控按精确内容状态记录并复查：工作单元 `fix:menubar-ax-attribution-tab-selected`，内容状态为 `503287ae` 上测试加固的差异摘要 `5f95f68986bec343bf08e8da4ac218784a8f20195ffd38c448ed314d43f59c6d`，三项必需条件均 pass）
+- Reviewer: 独立冷会话复评，Claude Opus；作者为 Claude Sonnet（只读；未改作者工作树，未做 Git 写）
+- Reviewed state: HEAD `503287ae51496b3802fd4e4d389389c5958a090e` + 未提交改动 `MenuBarChromeTests.swift` blob `22a09698772f0defc2c371c60d427ea043f18328`（+14/−2）
+- Scope: PR 自动评审的非阻塞建议：读取页签 `AXSelected` 前先确认节点响应 getter
+
+### 结论
+
+`panelTabAccessibilitySelection` 现在先检查节点是否响应 `isAccessibilitySelected`，再用 KVC 读取；缺少 getter 或返回值不是 `NSNumber` 时都 `XCTFail`，不再用 `?? false` 静默当成未选中。选择子与 SDK 声明 `getter = isAccessibilitySelected` 一致，守卫成立时 KVC 必然命中 `is<Key>`，不会再抛出未定义键异常。产品代码未变。
+
+### 复跑
+
+冷评审在 `git archive` 导出的私有副本上，用只加了 `-only-testing` 的隔离脚本复跑：
+
+| 运行 | 改动 | 结果 |
+| --- | --- | --- |
+| 基线 | 被评审版本 | 定向用例通过 |
+| M1 | 选择子改错 | 80 条定向 XCTest 失败，没有崩溃或未定义键异常 |
+| M2 | M1 基础上删掉两条 `XCTFail` | 仍有 30 条失败，来自“每个页签都是按钮”、字典相等、“恰好一个选中”三条断言 |
+
+整类 `MenuBarChromeTests` 回归（85 项、1 项已知基准失败，载体 `ad-bug-quota-identity-card-ocr-zh-420-light`）和回退产品修复的变异（16 处失败）依据作者自报。没有 LaunchServices 登记残留。
+
+### 新发现
+
+无（P1 0 / P2 0 / P3 0）。观察：返回值不是 `NSNumber` 的分支在当前 SDK 下走不到，留作防御。
