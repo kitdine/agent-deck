@@ -419,7 +419,11 @@ func (r *round) executeServingInventory(ctx context.Context, stateRoot string, s
 			withStage("finish_session_inventory", finishObservedInventory(ctx, sessions, r.inventoryID, true, sessionIssues != nil || usageNative != nil)),
 		)
 		if err == nil {
+			// The last batch publishes here, after both domains finalized. It
+			// is still that batch's derive stage, as for the earlier batches.
+			finishBatchDerive := perftrace.Span(perftrace.ScanDerive)
 			publication, publishErr := r.desktopService(stateRoot).PublishServingSnapshot(ctx, desktop.Request{WireVersion: desktop.WireVersion, RecentLimit: desktop.DefaultRecentLimit}, true)
+			finishBatchDerive()
 			if publishErr == nil {
 				r.setServingPublication(publication)
 			}

@@ -250,20 +250,29 @@ func TestIdentityMetadataAppendRewriteAndAtomicPublications(t *testing.T) {
 				if err == nil {
 					t.Fatal("expected checkpoint failure")
 				}
-				if got := identityCount(t, s, `SELECT count(*) FROM usage_events WHERE source_path=?`, path); got != 512 {
+				// A legacy record anywhere in a Codex rollout may still pair with a
+				// native response, so no early block is provably unrelated and the
+				// large first import publishes in one source transaction. The
+				// failed checkpoint leaves neither a prefix nor a checkpoint.
+				if got := identityCount(t, s, `SELECT (SELECT count(*) FROM usage_events WHERE source_path=?)+(SELECT count(*) FROM usage_source_files WHERE path=?)`, path, path); got != 0 {
 					t.Fatalf("prefix %d (scan error: %v)", got, err)
 				}
 				identityObservation(t, s, "after-prefix", childThread)
 				identityObservation(t, s, "unrelated", otherThread)
-				if _, err := identitySettle(s); !errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
+				if _, err := identitySettle(s); err != nil {
 					t.Fatalf("prefix settle %v", err)
 				}
-				if got := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE thread_id=? AND state='jsonl_owned'`, childThread); got != 2 {
-					t.Fatalf("sticky %d", got)
+				// Nothing committed claims the thread yet; the no_duplicate trigger
+				// then requires the retry to retract both in its own transaction.
+				if got := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE thread_id=? AND state='jsonl_owned'`, childThread); got != 0 {
+					t.Fatalf("claimed before publication %d", got)
 				}
 				identityExec(t, s, `DROP TRIGGER reject_identity`)
 				if _, err = s.Scan(context.Background()); err != nil {
 					t.Fatal(err)
+				}
+				if got := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE thread_id=? AND state='jsonl_owned'`, childThread); got != 2 {
+					t.Fatalf("sticky %d", got)
 				}
 			} else if err != nil {
 				t.Fatal(err)

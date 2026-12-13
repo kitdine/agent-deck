@@ -109,6 +109,17 @@ type codexProofSupplement struct {
 
 var errCodexProofLimit = errors.New("Codex proof budget exhausted")
 
+// beginCodexProofRead opens the snapshot the proof plan reads in. It must not
+// request sql.TxOptions{ReadOnly: true}: the SQLite driver maps that only to the
+// deferred BEGIN it already issues when no _txlock is configured, so the hint
+// buys nothing, while database/sql rejects it outright on any connection that
+// does not forward driver.ConnBeginTx. Scan begins every Guardian round here,
+// so such a rejection would fail the scan before it reaches publication. A
+// deferred transaction takes no write lock, and these reads issue no write.
+func beginCodexProofRead(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	return db.BeginTx(ctx, nil)
+}
+
 func (s *Service) planCodexProof(ctx context.Context, inv Inventory, failures *ingest.FailureCache, limit int64) (*codexProofPlan, error) {
 	if limit <= 0 {
 		limit = ingest.DefaultBudget
@@ -122,7 +133,7 @@ func (s *Service) planCodexProof(ctx context.Context, inv Inventory, failures *i
 			p.sources[entry.Path] = &codexPlanSource{entry: entry}
 		}
 	}
-	tx, err := s.Store.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := beginCodexProofRead(ctx, s.Store.DB)
 	if err != nil {
 		return nil, err
 	}
@@ -774,7 +785,7 @@ func (p *codexProofPlan) prepareSupplements(ctx context.Context, s *Service, com
 		for _, src := range p.sources {
 			maps.DeleteFunc(src.targets, func(_ int64, t codexProofTarget) bool { return touched[t.digest] })
 		}
-		tx, err := s.Store.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		tx, err := beginCodexProofRead(ctx, s.Store.DB)
 		if err != nil {
 			return err
 		}

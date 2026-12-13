@@ -940,14 +940,18 @@ func (r *GuardianRound) finish(ctx context.Context, rebuildFailed bool) (map[str
 			return r.results, err
 		}
 	}
-	if !rebuildFailed && !ingest.NeedsRetry(r.issues) {
-		if r.inventory.PendingMissing || len(r.inventory.Removed) > 0 {
-			// Native replacements have been settled by digest. Only the ordinary
-			// hidden-source retry and tombstone transfer remain.
-			if err := s.finishMissingTransfers(ctx, r.inventory); err != nil {
-				return r.results, err
-			}
+	retry := ingest.NeedsRetry(r.issues)
+	// Native replacements have been settled by digest. Only the ordinary
+	// hidden-source retry and tombstone transfer remain. A scan hands them
+	// off even while a source needs a retry: an unreadable copy holds back
+	// only its own session, so visible copies are not reopened every round.
+	// Rebuild keeps its rule of finishing only after every source succeeded.
+	if !rebuildFailed && (r.rebuildWarnings == nil || !retry) && (r.inventory.PendingMissing || len(r.inventory.Removed) > 0) {
+		if err := s.finishMissingTransfers(ctx, r.inventory); err != nil {
+			return r.results, err
 		}
+	}
+	if !rebuildFailed && !retry {
 		if !r.incomplete || r.issues != nil {
 			if err := s.Store.SetSetting(ctx, "watch.fingerprint.usage", r.inventory.Fingerprint); err != nil {
 				return r.results, err

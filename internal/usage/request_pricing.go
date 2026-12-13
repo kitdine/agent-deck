@@ -235,6 +235,7 @@ type pricingRead struct {
 	resolver  readPriceResolver
 	rules     invocationRules
 	supported bool
+	native    bool // the snapshot holds a native Codex response
 	revision  int64
 }
 
@@ -265,7 +266,10 @@ func (s *Service) openEventRead(ctx context.Context) (*pricingRead, error) {
 		}
 	}()
 	var schema int
-	if err := tx.QueryRowContext(ctx, "SELECT version FROM schema_metadata").Scan(&schema); err != nil {
+	var native bool
+	// The projection asks whether any native response exists. Answer it in
+	// the snapshot's first statement so each read keeps its query count.
+	if err := tx.QueryRowContext(ctx, `SELECT version,EXISTS(SELECT 1 FROM usage_events WHERE event_key GLOB 'codex:response:*') FROM schema_metadata`).Scan(&schema, &native); err != nil {
 		return nil, err
 	}
 	// Schema 32 added the revision used by the derived publication cache.
@@ -276,7 +280,7 @@ func (s *Service) openEventRead(ctx context.Context) (*pricingRead, error) {
 		}
 	}
 	success = true
-	return &pricingRead{tx: tx, supported: schema >= store.PricingFactsSchemaVersion, revision: revision}, nil
+	return &pricingRead{tx: tx, supported: schema >= store.PricingFactsSchemaVersion, native: native, revision: revision}, nil
 }
 
 func (r *pricingRead) loadPricing(ctx context.Context, cutoff time.Time) error {

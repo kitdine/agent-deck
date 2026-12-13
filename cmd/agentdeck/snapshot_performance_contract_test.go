@@ -41,7 +41,10 @@ func TestUnifiedScanRuntimeMatchesLegacyAcrossSourceMutations(t *testing.T) {
 	corpus := writeSnapshotPerformanceCorpus(t)
 	legacyState := newSnapshotPerformanceState(t)
 	sharedState := newSnapshotPerformanceState(t)
-	assertEquivalent := func(stage string) {
+	// Each root keeps its generation names across stages: appends keep the
+	// accepted generation, while a rewrite and each new path mint a new one.
+	legacyNames, sharedNames := map[string]string{}, map[string]string{}
+	assertEquivalent := func(stage string, generations map[string]string) {
 		t.Helper()
 		if err := scanSnapshotPerformanceDomains(context.Background(), legacyState, corpus.Home, false); err != nil {
 			t.Fatalf("%s legacy scan: %v", stage, err)
@@ -49,14 +52,16 @@ func TestUnifiedScanRuntimeMatchesLegacyAcrossSourceMutations(t *testing.T) {
 		if err := scanSnapshotPerformanceDomains(context.Background(), sharedState, corpus.Home, true); err != nil {
 			t.Fatalf("%s shared scan: %v", stage, err)
 		}
-		legacy := captureSnapshotPerformanceRows(t, legacyState)
-		shared := captureSnapshotPerformanceRows(t, sharedState)
+		legacy := withoutCodexGenerations(t, captureSnapshotPerformanceRows(t, legacyState), legacyNames)
+		shared := withoutCodexGenerations(t, captureSnapshotPerformanceRows(t, sharedState), sharedNames)
 		if !reflect.DeepEqual(shared, legacy) {
 			t.Fatalf("%s shared rows differ from legacy\nshared=%#v\nlegacy=%#v", stage, shared, legacy)
 		}
+		assertCodexGenerations(t, stage+" legacy", legacy, generations)
+		assertCodexGenerations(t, stage+" shared", shared, generations)
 	}
 
-	assertEquivalent("initial")
+	assertEquivalent("initial", map[string]string{"contract.jsonl": "generation-1"})
 	file, err := os.OpenFile(corpus.Codex, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +70,7 @@ func TestUnifiedScanRuntimeMatchesLegacyAcrossSourceMutations(t *testing.T) {
 		t.Fatal(err)
 	}
 	file.Close()
-	assertEquivalent("partial append")
+	assertEquivalent("partial append", map[string]string{"contract.jsonl": "generation-1"})
 	file, err = os.OpenFile(corpus.Codex, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +79,7 @@ func TestUnifiedScanRuntimeMatchesLegacyAcrossSourceMutations(t *testing.T) {
 		t.Fatal(err)
 	}
 	file.Close()
-	assertEquivalent("completed append")
+	assertEquivalent("completed append", map[string]string{"contract.jsonl": "generation-1"})
 
 	contents, err := os.ReadFile(corpus.Codex)
 	if err != nil {
@@ -87,14 +92,14 @@ func TestUnifiedScanRuntimeMatchesLegacyAcrossSourceMutations(t *testing.T) {
 	if err = os.WriteFile(corpus.Codex, rewritten, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	assertEquivalent("same-size rewrite")
+	assertEquivalent("same-size rewrite", map[string]string{"contract.jsonl": "generation-2"})
 
 	renamed := filepath.Join(filepath.Dir(corpus.Codex), "renamed.jsonl")
 	if err = os.Rename(corpus.Codex, renamed); err != nil {
 		t.Fatal(err)
 	}
 	corpus.Codex = renamed
-	assertEquivalent("rename")
+	assertEquivalent("rename", map[string]string{"contract.jsonl": "generation-2", "renamed.jsonl": "generation-3"})
 
 	duplicate := filepath.Join(corpus.Home, ".codex", "archived_sessions", "duplicate.jsonl")
 	if err = os.MkdirAll(filepath.Dir(duplicate), 0o700); err != nil {
@@ -103,7 +108,7 @@ func TestUnifiedScanRuntimeMatchesLegacyAcrossSourceMutations(t *testing.T) {
 	if err = os.WriteFile(duplicate, rewritten, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	assertEquivalent("duplicate")
+	assertEquivalent("duplicate", map[string]string{"contract.jsonl": "generation-2", "renamed.jsonl": "generation-3", "duplicate.jsonl": "generation-4"})
 
 	before := captureSnapshotPerformanceRows(t, sharedState)
 	cancelled, cancel := context.WithCancel(context.Background())
@@ -141,6 +146,14 @@ func TestUnifiedScanRuntimeReleasesBudgetForChangedSourceAfterUnchangedSource(t 
 			t.Fatalf("%s initial scan: %v", name, err)
 		}
 	}
+	legacyNames, sharedNames := map[string]string{}, map[string]string{}
+	initialLegacy := withoutCodexGenerations(t, captureSnapshotPerformanceRows(t, legacyState), legacyNames)
+	initialShared := withoutCodexGenerations(t, captureSnapshotPerformanceRows(t, sharedState), sharedNames)
+	if !reflect.DeepEqual(initialShared, initialLegacy) {
+		t.Fatalf("shared initial rows differ from legacy\nshared=%#v\nlegacy=%#v", initialShared, initialLegacy)
+	}
+	assertCodexGenerations(t, "initial legacy", initialLegacy, map[string]string{"contract.jsonl": "generation-1"})
+	assertCodexGenerations(t, "initial shared", initialShared, map[string]string{"contract.jsonl": "generation-1"})
 	appendSnapshotPerformanceChange(t, corpus)
 	if err = scanSnapshotPerformanceDomains(context.Background(), legacyState, corpus.Home, false); err != nil {
 		t.Fatalf("legacy incremental scan: %v", err)
@@ -150,11 +163,14 @@ func TestUnifiedScanRuntimeReleasesBudgetForChangedSourceAfterUnchangedSource(t 
 	if err = scanSnapshotPerformanceDomains(ctx, sharedState, corpus.Home, true); err != nil {
 		t.Fatalf("shared incremental scan with an unchanged leading source: %v", err)
 	}
-	legacy := captureSnapshotPerformanceRows(t, legacyState)
-	shared := captureSnapshotPerformanceRows(t, sharedState)
+	legacy := withoutCodexGenerations(t, captureSnapshotPerformanceRows(t, legacyState), legacyNames)
+	shared := withoutCodexGenerations(t, captureSnapshotPerformanceRows(t, sharedState), sharedNames)
 	if !reflect.DeepEqual(shared, legacy) {
 		t.Fatalf("shared incremental rows differ from legacy\nshared=%#v\nlegacy=%#v", shared, legacy)
 	}
+	// The append continues the generation the initial scan accepted.
+	assertCodexGenerations(t, "append legacy", legacy, map[string]string{"contract.jsonl": "generation-1"})
+	assertCodexGenerations(t, "append shared", shared, map[string]string{"contract.jsonl": "generation-1"})
 
 	beforeCancellation := captureSnapshotPerformanceRows(t, sharedState)
 	cancelled, cancelImmediately := context.WithCancel(context.Background())
@@ -378,7 +394,12 @@ func TestSnapshotPerformanceContractSyntheticCorpus(t *testing.T) {
 	}
 	gotResult := got.Result
 	gotResult.DerivedCacheHit = false
-	if !reflect.DeepEqual(gotResult, reference.Result) {
+	// The unexported read bookkeeping names the generation the snapshot was
+	// read from: the usage coverage head with its inventory ID and observation
+	// time, and the serving vector. An unchanged refresh records a new
+	// inventory and advances revisions, as noted for the publication ID, so
+	// compare the content. A failed usage read still surfaces in Warnings.
+	if !reflect.DeepEqual(snapshotPerformanceResultContent(gotResult), snapshotPerformanceResultContent(reference.Result)) {
 		t.Fatal("unchanged snapshot differs in internal fields omitted from JSON")
 	}
 	if !reflect.DeepEqual(got.Rows, reference.Rows) {
@@ -1274,6 +1295,75 @@ func snapshotPerformanceRowsDigest(ctx context.Context, state string) (string, e
 	digest := sha256.Sum256(encoded)
 	return hex.EncodeToString(digest[:]), nil
 }
+
+// snapshotPerformanceResultContent keeps the exported snapshot content,
+// including its fields omitted from JSON, and drops the read bookkeeping.
+func snapshotPerformanceResultContent(result desktop.Result) desktop.Result {
+	return desktop.Result{Snapshot: result.Snapshot, Partial: result.Partial, Warnings: result.Warnings, DerivedCacheHit: result.DerivedCacheHit}
+}
+
+// codexGenerationPattern matches the private Codex cursor evidence. Each state
+// root mints a random generation the first time it accepts a source, and the
+// content digest covers that generation along with the rest of the cursor.
+var codexGenerationPattern = regexp.MustCompile(`"evidence_v1":\{"version":1,"generation":"([0-9a-f]{32})","vectors":(\{[^\x00]*\}),"content":"[0-9a-f]{64}"\}\}$`)
+
+// withoutCodexGenerations compares two state roots, which never share a
+// generation. It checks each identity, then names generations in order of
+// first appearance in names, which the caller keeps for one root across
+// stages, so a continued generation keeps its name and a new one gets the next.
+// Comparisons within one root keep the stored bytes and so still detect a
+// generation change.
+func withoutCodexGenerations(t *testing.T, rows map[string][]string, names map[string]string) map[string][]string {
+	t.Helper()
+	out := make(map[string][]string, len(rows))
+	for table, values := range rows {
+		out[table] = values
+	}
+	sources := make([]string, len(rows["usage_sources"]))
+	for i, row := range rows["usage_sources"] {
+		columns := strings.Split(row, "\x00")
+		if turn := columns[6]; strings.HasPrefix(turn, "codex-signal-cursor:") && strings.Contains(turn, `"evidence_v1"`) {
+			match := codexGenerationPattern.FindStringSubmatchIndex(turn)
+			if match == nil {
+				t.Fatalf("malformed Codex cursor evidence: %s", turn)
+			}
+			generation := turn[match[2]:match[3]]
+			if names[generation] == "" {
+				names[generation] = fmt.Sprintf("generation-%d", len(names)+1)
+			}
+			columns[6] = turn[:match[0]] + `"evidence_v1":{"version":1,"generation":"` + names[generation] + `","vectors":` + turn[match[4]:match[5]] + `,"content":"normalized"}}`
+		}
+		sources[i] = strings.Join(columns, "\x00")
+	}
+	sort.Strings(sources)
+	if rows["usage_sources"] != nil {
+		out["usage_sources"] = sources
+	}
+	return out
+}
+
+// assertCodexGenerations checks the generation name of each normalized Codex
+// cursor, keyed by the source's base name. The names come from one root's map
+// kept across stages, so a silent new generation or a missing one shows here
+// even when both roots change the same way.
+func assertCodexGenerations(t *testing.T, stage string, rows map[string][]string, want map[string]string) {
+	t.Helper()
+	got := map[string]string{}
+	for _, row := range rows["usage_sources"] {
+		columns := strings.Split(row, "\x00")
+		if match := normalizedCodexGenerationPattern.FindStringSubmatch(columns[6]); match != nil {
+			if _, ok := got[filepath.Base(columns[0])]; ok {
+				t.Fatalf("%s: two Codex cursors share the base name %s", stage, filepath.Base(columns[0]))
+			}
+			got[filepath.Base(columns[0])] = match[1]
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s Codex generations=%v, want %v", stage, got, want)
+	}
+}
+
+var normalizedCodexGenerationPattern = regexp.MustCompile(`"evidence_v1":\{"version":1,"generation":"(generation-[0-9]+)",`)
 
 // snapshotScopePublicationPattern matches a real session-scope publication ID,
 // a SHA-256 digest; captureSnapshotPerformanceReference replaces it with the

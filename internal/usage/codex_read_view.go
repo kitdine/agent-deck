@@ -35,11 +35,7 @@ func (s *Service) openProjectedPricingRead(ctx context.Context, cutoff time.Time
 
 func prepareCodexReadView(ctx context.Context, r *pricingRead) error {
 	v := &codexReadView{removed: map[string]bool{}, spans: map[string]codexReadSpan{}}
-	var native bool
-	if err := r.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_events WHERE event_key GLOB 'codex:response:*')`).Scan(&native); err != nil {
-		return err
-	}
-	if native {
+	if r.native {
 		if !r.supported {
 			return errCodexEvidence
 		}
