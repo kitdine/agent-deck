@@ -103,8 +103,8 @@ func TestGuardianReadProjection(t *testing.T) {
 		if err := read.tx.QueryRowContext(ctx, `SELECT first_at FROM usage_sessions WHERE client='codex' AND session_id=?`, treeChild).Scan(&oldStart); err != nil || !oldStart.Valid {
 			t.Fatalf("stored session: %v %v", oldStart, err)
 		}
-		if read.toolSessionStart("codex", treeChild, oldStart).Valid {
-			t.Fatal("tool kept first_at after the only execution became unresolved")
+		if start, err := read.toolSessionStart(ctx, "codex", treeChild, oldStart); err != nil || start.Valid {
+			t.Fatalf("tool kept first_at after the only execution became unresolved: %v %v", start, err)
 		}
 	})
 	t.Run("requester then one execution then unplaced and independent", func(t *testing.T) {
@@ -282,8 +282,8 @@ func TestGuardianProjectedSessionSpan(t *testing.T) {
 				if e.Key != old[0].Key || e.sessionStart.String != e.EventAt || e.sessionEnd.String != e.EventAt || e.runID.Valid != tc.exact || e.runID.Int64 != run {
 					t.Fatalf("execution span or binding: %+v", e)
 				}
-				if r.toolSessionStart("codex", treeChild, old[0].sessionStart) != e.sessionStart && projected {
-					t.Fatal("tool and invocation have different first_at")
+				if start, err := r.toolSessionStart(ctx, "codex", treeChild, old[0].sessionStart); err != nil || start != e.sessionStart && projected {
+					t.Fatalf("tool and invocation have different first_at: %v %v", start, err)
 				}
 				route, price, err := r.priceDetailed(e, later)
 				if err != nil || route.provider != "second" || route.multiplier != "3" || (route.reason == attributionReasonExactRun) != tc.exact || price.APIEquivalent.Amount == nil {

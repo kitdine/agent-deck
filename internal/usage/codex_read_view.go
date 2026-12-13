@@ -47,6 +47,29 @@ func prepareCodexReadView(ctx context.Context, r *pricingRead) error {
 	return nil
 }
 
+// requireCodex builds the deferred projection at most once per read. A
+// failure stays the answer for every later Codex read in the transaction.
+func (r *pricingRead) requireCodex(ctx context.Context) error {
+	if r.codex == nil && r.codexLazy && r.codexErr == nil {
+		r.codexErr = prepareCodexReadView(ctx, r)
+	}
+	return r.codexErr
+}
+
+// codexFor returns the view for a read selecting client. The projection
+// only replaces, removes and respans Codex rows, so a read restricted to
+// another client sees exactly the empty view, whatever the Codex ledger
+// holds. An unrestricted or Codex read still requires the full projection.
+func (r *pricingRead) codexFor(ctx context.Context, client string) (*codexReadView, error) {
+	if r.codex == nil && r.codexLazy && client != "" && client != "codex" {
+		return &codexReadView{}, nil
+	}
+	if err := r.requireCodex(ctx); err != nil {
+		return nil, err
+	}
+	return r.codex, nil
+}
+
 type codexReadSource struct {
 	cursor     int64
 	missing    bool
@@ -596,13 +619,19 @@ WHERE session_id IS NOT NULL AND session_started_at<>'' GROUP BY session_id`)
 	return starts.Err()
 }
 
-func (r *pricingRead) toolSessionStart(client, id string, physical sql.NullString) sql.NullString {
-	if r.codex != nil && client == "codex" {
+func (r *pricingRead) toolSessionStart(ctx context.Context, client, id string, physical sql.NullString) (sql.NullString, error) {
+	if client != "codex" {
+		return physical, nil
+	}
+	if err := r.requireCodex(ctx); err != nil {
+		return sql.NullString{}, err
+	}
+	if r.codex != nil {
 		if span, ok := r.codex.spans[id]; ok {
-			return span.first
+			return span.first, nil
 		}
 	}
-	return physical
+	return physical, nil
 }
 
 // An unresolved occurrence can be the only reason a report needs the
@@ -623,8 +652,7 @@ func compareReadEvents(a, b storedEvent) int {
 	return strings.Compare(a.Key, b.Key)
 }
 
-func (r *pricingRead) visitProjectedPage(ctx context.Context, filter InvocationPricingFilter, limit, offset int, exact bool, visit func(storedEvent, time.Time) error) error {
-	v := r.codex
+func (r *pricingRead) visitProjectedPage(ctx context.Context, v *codexReadView, filter InvocationPricingFilter, limit, offset int, exact bool, visit func(storedEvent, time.Time) error) error {
 	done := errors.New("end of invocation page")
 	emit := func(e storedEvent, at time.Time) error {
 		scope, measured, _ := codexEventScope(e)

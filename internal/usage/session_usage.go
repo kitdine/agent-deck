@@ -215,6 +215,11 @@ func (s usageReader) readSessionUsageOnce(ctx context.Context, client, sessionID
 
 func (r *pricingRead) invocationCount(ctx context.Context, client, sessionID string) (int, error) {
 	var n int
+	if client == "codex" {
+		if err := r.requireCodex(ctx); err != nil {
+			return 0, err
+		}
+	}
 	if r.codex != nil && client == "codex" {
 		err := r.tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_events
 WHERE client=? AND session_id=? AND event_key NOT GLOB 'codex:response:*'`, client, sessionID).Scan(&n)

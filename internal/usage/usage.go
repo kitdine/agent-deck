@@ -4232,7 +4232,12 @@ func (read *pricingRead) stats(ctx context.Context, options StatsOptions, graph 
 		}
 		if options.Provider != "" {
 			// Unlike token events, tool calls have no run binding; use the session-start snapshot as a session-level approximation.
-			provider, providerErr := runtimeProviderAt(timeline, client, read.toolSessionStart(client, sessionID, sessionStart))
+			start, startErr := read.toolSessionStart(ctx, client, sessionID, sessionStart)
+			if startErr != nil {
+				toolRows.Close()
+				return StatsReport{}, startErr
+			}
+			provider, providerErr := runtimeProviderAt(timeline, client, start)
 			if providerErr != nil {
 				toolRows.Close()
 				return StatsReport{}, providerErr

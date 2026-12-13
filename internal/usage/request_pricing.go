@@ -195,13 +195,14 @@ func (s usageReader) openWithTree(ctx context.Context, cutoff time.Time, tree bo
 	if tree {
 		view, err = s.readVerifiedTree(ctx, read, attempt, pinned)
 	}
-	if err == nil {
-		err = prepareCodexReadView(ctx, read)
-	}
 	if err != nil {
 		read.tx.Rollback()
 		return nil, usageTreeRead{}, err
 	}
+	// The Codex projection is built in this transaction the first time a
+	// read can observe a Codex row. A selection of another client does
+	// not depend on Codex evidence and never pays for or fails on it.
+	read.codexLazy = true
 	return read, view, nil
 }
 
@@ -230,8 +231,12 @@ func (s usageReader) priceInvocations(ctx context.Context, filter InvocationPric
 }
 
 type pricingRead struct {
-	tx        *sql.Tx
-	codex     *codexReadView
+	tx    *sql.Tx
+	codex *codexReadView
+	// codexLazy defers codex to the first read that can observe Codex.
+	// codexErr keeps that read's failure for every later Codex read.
+	codexLazy bool
+	codexErr  error
 	resolver  readPriceResolver
 	rules     invocationRules
 	supported bool
@@ -301,10 +306,7 @@ func (s *Service) openProjectedEvents(ctx context.Context) (*pricingRead, error)
 	if err != nil {
 		return nil, err
 	}
-	if err := prepareCodexReadView(ctx, r); err != nil {
-		r.tx.Rollback()
-		return nil, err
-	}
+	r.codexLazy = true
 	return r, nil
 }
 
@@ -333,10 +335,14 @@ func (r *pricingRead) visit(ctx context.Context, filter InvocationPricingFilter,
 }
 
 func (r *pricingRead) visitPage(ctx context.Context, filter InvocationPricingFilter, limit, offset int, exactPartition bool, visit func(storedEvent, time.Time) error) error {
-	if r.codex != nil {
-		return r.visitProjectedPage(ctx, filter, limit, offset, exactPartition, visit)
+	if r.codex == nil && !r.codexLazy {
+		return r.visitStoredPage(ctx, filter, limit, offset, exactPartition, visit)
 	}
-	return r.visitStoredPage(ctx, filter, limit, offset, exactPartition, visit)
+	v, err := r.codexFor(ctx, filter.Client)
+	if err != nil {
+		return err
+	}
+	return r.visitProjectedPage(ctx, v, filter, limit, offset, exactPartition, visit)
 }
 
 func (r *pricingRead) visitStoredPage(ctx context.Context, filter InvocationPricingFilter, limit, offset int, exactPartition bool, visit func(storedEvent, time.Time) error) error {

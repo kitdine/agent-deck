@@ -311,6 +311,10 @@ func (s *Service) partitionInputs(ctx context.Context, read *pricingRead, graph 
 	if err := plan.checkSnapshot(ctx, read); err != nil {
 		return nil, nil, window, err
 	}
+	// Partitions cover every client, so they consume the full projection.
+	if err := read.requireCodex(ctx); err != nil {
+		return nil, nil, window, err
+	}
 	// Bind the key to the same snapshot as the event stream. Both the
 	// standalone and report readers must use the projected dependencies
 	// whenever they consume a projected stream.
