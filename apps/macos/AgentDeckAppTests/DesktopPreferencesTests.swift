@@ -57,6 +57,99 @@ final class DesktopPreferencesTests: XCTestCase {
 		XCTAssertEqual(resolveDebugHome(environment: [:]), .real)
 	}
 
+	func testDebugAcceptancePreferencesFollowTheCopyAcrossRelaunches() throws {
+		let firstHome = try acceptanceHome()
+		let secondHome = try acceptanceHome()
+		let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+		let firstID = "com.kitdine.agentdeck.acceptance.\(suffix)a"
+		let secondID = "com.kitdine.agentdeck.acceptance.\(suffix)b"
+		let first = try domain(firstID, firstHome)
+		let second = try domain(secondID, secondHome)
+		XCTAssertEqual(Set([first, second, try domain(firstID, secondHome), try domain(secondID, firstHome)]).count, 4)
+		XCTAssertEqual(try domain(firstID, String(firstHome.dropFirst("/private".count))), first)
+
+		// Only open the new domains of our own fresh mktemp roots. A regression
+		// to the fixed suite or the application's domain must fail before I/O.
+		defer {
+			for name in [first, second] {
+				UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
+			}
+		}
+		func launch(_ name: String) throws -> DesktopPreferences {
+			let defaults = try XCTUnwrap(
+				debugIsolatedDefaults(acceptanceDomain: name) { requested in
+					guard requested == first || requested == second else { return nil }
+					return UserDefaults(suiteName: requested)
+				})
+			return DesktopPreferences(defaults: defaults, registrar: StubLoginItemRegistrar())
+		}
+		let original = try launch(first)
+		original.menuBarValue = .tokens
+		original.automaticUpdateEnabled = false
+		let other = try launch(second)
+		XCTAssertEqual(other.menuBarValue, .cost)
+		XCTAssertTrue(other.automaticUpdateEnabled)
+		other.menuBarValue = .icon
+
+		let restarted = try launch(domain(firstID, firstHome))
+		XCTAssertEqual(restarted.menuBarValue, .tokens)
+		XCTAssertFalse(restarted.automaticUpdateEnabled)
+		XCTAssertEqual(try launch(domain(secondID, secondHome)).menuBarValue, .icon)
+	}
+
+	func testDebugAcceptanceFailsClosedBeforeOpeningPreferences() throws {
+		let home = try acceptanceHome()
+		let identifier = "com.kitdine.agentdeck.acceptance.quotaalerts.r7"
+		let suite = try domain(identifier, home)
+		var attempts: [String] = []
+		XCTAssertNil(
+			debugIsolatedDefaults(acceptanceDomain: suite) { name in
+				attempts.append(name)
+				return nil
+			})
+		XCTAssertEqual(attempts, [suite])
+		XCTAssertEqual(resolveDebugHome(environment: [:], bundleIdentifier: identifier), .unsafeHome)
+		XCTAssertEqual(resolveDebugHome(environment: ["AGENTDECK_TEST_WINDOW": "1"]), .unsafeHome)
+		for path in [
+			"", "/tmp", "/private/tmp/agentdeck-macos-xctest.fixture/home",
+			"/private/tmp/agentdeck-perf.fixture/home", home + "/missing",
+		] {
+			XCTAssertEqual(resolveDebugHome(environment: ["AGENTDECK_TEST_HOME": path], bundleIdentifier: identifier), .unsafeHome)
+		}
+		for invalid in [
+			nil, "com.kitdine.agentdeck", "com.kitdine.agentdeck.acceptance",
+			"com.kitdine.agentdeck.acceptance.", "com.kitdine.agentdeck.acceptance.a/b",
+		] {
+			XCTAssertEqual(resolveDebugHome(environment: ["AGENTDECK_TEST_HOME": home], bundleIdentifier: invalid), .unsafeHome)
+		}
+		let alias = home + "/redirect"
+		try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: acceptanceHome())
+		// Standardizing a path containing ".." can resolve the link before validation.
+		for path in [alias, home + "/../home/redirect"] {
+			XCTAssertEqual(resolveDebugHome(environment: ["AGENTDECK_TEST_HOME": path], bundleIdentifier: identifier), .unsafeHome)
+		}
+		XCTAssertNotEqual(try domain("com.kitdine.agentdeck.debug", home), suite)
+	}
+
+	private func acceptanceHome() throws -> String {
+		var template = Array("/private/tmp/agentdeck-menubar-acceptance.XXXXXX".utf8CString)
+		let root = try template.withUnsafeMutableBufferPointer { bytes in
+			try String(cString: XCTUnwrap(mkdtemp(XCTUnwrap(bytes.baseAddress))))
+		}
+		addTeardownBlock { try FileManager.default.removeItem(atPath: root) }
+		let home = root + "/home"
+		try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+		return home
+	}
+
+	private func domain(_ identifier: String, _ home: String) throws -> String {
+		let launch = resolveDebugHome(environment: ["AGENTDECK_TEST_HOME": home], bundleIdentifier: identifier)
+		guard case .isolated(_, let name?) = launch, name.hasPrefix("com.kitdine.agentdeck.acceptance-prefs.") else {
+			throw DebugTestIsolationError.unsafeHome
+		}
+		return name
+	}
+
 	func testDefaultsOnACleanDomainAreTheQuietChoice() {
 		let preferences = DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar())
 
