@@ -1176,6 +1176,7 @@ type preparedSource struct {
 	proofBytes  int64
 	supplement  *codexProofSupplement
 	proofBefore map[string]map[string]string
+	rawTail     *codexRawTail
 	tools       []activity.Record
 	// facts are the committed requests a backfill read again.
 	facts            []Event
@@ -1499,6 +1500,14 @@ func (s *Service) prepareSourceForPlan(ctx context.Context, entry InventoryEntry
 			if err != nil || codex.revisit {
 				return err
 			}
+			if plan.drained && forceRebuild && stableMetadata {
+				if src := plan.sources[path]; src != nil && src.checkpoint == checkpoint && src.entry == entry {
+					p.rawTail, err = src.recoverRaw(ctx, &codex, proof)
+					if err != nil {
+						return ingest.SourceFailure(entry.source(), err)
+					}
+				}
+			}
 			events, p.proof = proof.Events, proof
 			return p.encodeProof(ctx, state, plan.limit)
 		}
@@ -1546,7 +1555,7 @@ func (s *Service) prepareSourceForPlan(ctx context.Context, entry InventoryEntry
 				if plan != nil {
 					src := plan.sources[path]
 					if src != nil && src.converting && src.entry == entry && src.checkpoint == checkpoint {
-						capture, captured, p.readBytes, err = src.capturePrefix(ctx, s, state, codex.proof, consumeSuffix)
+						capture, captured, p.readBytes, err = src.capturePrefix(ctx, s, &codex, consumeSuffix)
 					}
 				}
 			}

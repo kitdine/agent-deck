@@ -6,8 +6,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 type proofReadCount struct {
@@ -84,6 +86,361 @@ func proofPair(t *testing.T, s *Service) (string, string) {
 	writeSource(t, parent, treeMeta(t, treeParent, treeParent, nil), treeGuardian(t, "response", "root", "gpt-5.4", 100))
 	writeSource(t, child, guardianChildLines(t, treeChild, treeParent, "response", "root", 100)...)
 	return parent, child
+}
+
+func writeLegacyRawRequests(t *testing.T, s *Service) string {
+	t.Helper()
+	a, b := treeTokens(100, 10, 20), treeTokens(200, 10, 20)
+	a["cache_write_input_tokens"] = 1
+	a["reasoning_output_tokens"], b["reasoning_output_tokens"] = 2, 2
+	native := func(id string, counts map[string]any) string {
+		return treeUsage(t, treeChild, treeParent, "execution-turn", "origin", id, "gpt-5.4", counts, nil)
+	}
+	raw := func(counts map[string]any) string {
+		return treeJSON(t, treeAt, "event_msg", map[string]any{"type": "raw_response_completed", "response_id": "response", "token_usage": counts})
+	}
+	copy200 := native("response", b)
+	lines := guardianChildLines(t, treeChild, treeParent, "response", "origin", 200)[:3]
+	lines = append(lines, copy200, native("response", a), raw(a), native("another", treeTokens(42, 1, 1)), raw(b))
+	writeSource(t, treePath(s, "executor"), lines...)
+	b["cache_write_input_tokens"] = nil
+	request := treeJSON(t, treeAt, "event_msg", map[string]any{"type": "raw_response_completed", "response_id": "response",
+		"guardian": map[string]any{"parent_turn_id": "origin", "model": "gpt-5.4"}, "token_usage": b})
+	writeSource(t, treePath(s, "requester"), treeMeta(t, treeParent, treeParent, nil), request)
+	return copy200
+}
+
+func scanLegacyRawRun(t *testing.T, s *Service) int64 {
+	t.Helper()
+	ctx := t.Context()
+	at, err := time.Parse(time.RFC3339, treeAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Now = func() time.Time { return at }
+	s.ClientProcesses = func(string) ([]int, error) { return nil, nil }
+	provider, err := s.Store.CreateProvider(ctx, store.Provider{Name: "test", Endpoint: "https://fixture.invalid", CredentialRef: "ref", Multiplier: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Store.RecordSelection(ctx, store.Selection{ProviderID: provider.ID, Client: "codex", SelectedAt: at, MultiplierSnapshot: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	id, start, err := s.StartRun(ctx, "codex", os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.EndRun(ctx, id, "codex", start); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// Use the same record order as TestGuardianRawBeforeNextCopyAcrossAppend,
+// but let the ordinary writer commit the legacy ledger before the upgrade.
+func TestGuardianUnchangedLegacyRawUpgrade(t *testing.T) {
+	root := t.TempDir()
+	s := openIdentityService(t, root)
+	copy200 := writeLegacyRawRequests(t, s)
+	run := scanLegacyRawRun(t, s)
+	if err := s.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkLegacyRawUpgrade(t, root, copy200, run)
+}
+
+func TestGuardianLegacyRawCompression(t *testing.T) {
+	s := identityService(t)
+	writeLegacyRawRequests(t, s)
+	scanFacts(t, s)
+	path := treePath(s, "executor")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := rolloutEncoder(t).EncodeAll(raw, nil)
+	writeRolloutBytes(t, path+".zst", frame)
+	removeRollout(t, path)
+	reads := countProofReads(s)
+	if _, err = s.scanGuardian(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got := reads[path+".zst"]
+	if got == nil || got.opens != 1 || got.bytes != int64(len(frame)) {
+		t.Fatalf("compressed replay=%+v want one frame of %d", got, len(frame))
+	}
+	t.Logf("opens=%d physical=%d decoded=%d", got.opens, got.bytes, len(raw))
+}
+
+func TestGuardianLegacyRawCompressedGrowth(t *testing.T) {
+	for _, mode := range []string{"other execution", "matching execution", "other then copy", "copy then new raw"} {
+		t.Run(mode, func(t *testing.T) {
+			s := identityService(t)
+			copy200 := writeLegacyRawRequests(t, s)
+			scanFacts(t, s)
+			same := mode == "matching execution" || mode == "copy then new raw"
+			next := treeUsage(t, treeChild, treeParent, "execution-turn", "origin", "later", "gpt-5.4", treeTokens(73, 1, 1), nil)
+			if same {
+				next = copy200
+			}
+			var pending []string
+			if mode == "other then copy" {
+				next += "\n" + copy200
+			}
+			if mode == "copy then new raw" {
+				next += "\n" + treeJSON(t, treeAt, "event_msg", map[string]any{"type": "raw_response_completed", "response_id": "later", "token_usage": treeTokens(73, 1, 1)})
+				pending = []string{codexDigest("later")}
+			}
+			checkRawCompressedGrowth(t, s, next, same, pending...)
+		})
+	}
+}
+
+// The first execution in the suffix determines whether raw200 can bind.
+func checkRawCompressedGrowth(t *testing.T, s *Service, appendLine string, same bool, pending ...string) {
+	t.Helper()
+	ctx := t.Context()
+	child := treePath(s, "executor")
+	before := proofCheckpoint(t, s, child)
+	appendSource(t, child, appendLine)
+	raw, err := os.ReadFile(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := rolloutEncoder(t).EncodeAll(raw, nil)
+	writeRolloutBytes(t, child+".zst", frame)
+	removeRollout(t, child)
+	reads := countProofReads(s)
+	inv, err := s.Inventory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	round, err := s.BeginGuardianRound(ctx, inv)
+	if err != nil || len(reads) != 0 {
+		t.Fatalf("census reads=%v err=%v", reads, err)
+	}
+	src := round.plan.sources[child]
+	if len(src.targets) != 4 {
+		t.Fatalf("targets=%d", len(src.targets))
+	}
+	if err = round.ScanBatch(ctx, s, inv); err != nil {
+		t.Fatal(err)
+	}
+	count := reads[child+".zst"]
+	if count == nil {
+		t.Fatal("compressed source never opened")
+	}
+	batch := *count
+	cached := src.captured.Load()
+	covers := cached != nil && cached.covers(src.targets)
+	var selected []int64
+	if cached != nil {
+		for _, ms := range cached.proof.Members {
+			for _, m := range ms {
+				selected = append(selected, m.Candidate.Offset)
+			}
+		}
+		slices.Sort(selected)
+	}
+	t.Logf("batch=%+v selected=%v covers=%t rawTail=%t", batch, selected, covers, cached != nil && cached.rawTail != nil)
+	changes, err := round.FinalizeInventory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := proofCheckpoint(t, s, child)
+	state := parseState{turn: cp.turn}
+	ok, signal, err := restoreCodexSignalWithEvidence(&state)
+	if err != nil || !ok {
+		t.Fatal("lost signal")
+	}
+	d := codexDigest("response")
+	plan, err := s.planCodexProof(ctx, Inventory{}, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.Store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw, err := loadCodexLedgerSwap(ctx, tx, d, plan.origin)
+	tx.Rollback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	offsets := map[string]int64{}
+	var raws []int64
+	for _, g := range sw.Snapshot.Groups {
+		for _, m := range g.Members {
+			offsets[m.ID] = m.Candidate.Offset
+			if m.Candidate.Kind == codexRawProof {
+				raws = append(raws, m.Candidate.Offset)
+				if m.Generation != signal.Generation || m.Unverified || (m.Boundary == "") != (m.Usage.Value.Input == 200 && !same) {
+					t.Errorf("unexpected raw boundary offset=%d", m.Candidate.Offset)
+				}
+			}
+		}
+	}
+	slices.Sort(raws)
+	votes := map[int64]int64{}
+	for _, g := range sw.Snapshot.Groups {
+		for _, edge := range g.Relations {
+			if edge.State == codexConfirmed && edge.Kind == codexRawVote {
+				if (edge.Value.Input == 100 && offsets[edge.To] != 1516) || (edge.Value.Input == 200 && offsets[edge.To] != 2240) {
+					t.Fatal("wrong raw partner")
+				}
+				votes[edge.Value.Input] = offsets[edge.From]
+			}
+		}
+	}
+	out := codexSettlement{Groups: sw.Snapshot.Groups}
+	projected, err := s.projectedReader().priceInvocations(ctx, InvocationPricingFilter{Client: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inputs []int64
+	for _, call := range projected.Invocations {
+		inputs = append(inputs, call.Legacy.Tokens["input_tokens"])
+	}
+	slices.Sort(inputs)
+	want, n := []int64{42, 73, 100}, 1
+	if same {
+		want, n = []int64{42}, 2
+	}
+	t.Logf("before=%d cursor=%d decoded per frame=%d final=%+v pending=%v overflow=%t resets=%d raw=%v votes=%v projected=%v", before.cursor, cp.cursor, len(raw), count, state.codexRollout.RawProofs, state.codexRollout.ProofOverflow, changes["source_resets"], raws, votes, inputs)
+	if cp.cursor != int64(len(raw)) || changes["source_resets"] != 0 || !slices.Equal(state.codexRollout.RawProofs, pending) || state.codexRollout.ProofOverflow ||
+		!slices.Equal(raws, []int64{1516, 2240}) || votes[100] != 1067 || same && votes[200] != before.cursor || settlementVotes(out, codexRawVote, codexConfirmed) != n ||
+		settlementVotes(out, codexGuardianVote, codexConfirmed) != 0 || !slices.Equal(inputs, want) {
+		t.Error("incorrect settlement")
+	}
+	if !covers || cached.rawTail != nil || batch.opens != 1 || batch.bytes != int64(len(frame)) || *count != batch {
+		t.Errorf("want one capture, frame=%d batch=%+v total=%+v", len(frame), batch, count)
+	}
+}
+
+func checkLegacyRawUpgrade(t *testing.T, root, copy200 string, run int64) {
+	t.Helper()
+	ctx := t.Context()
+	s := openIdentityService(t, root)
+	child := treePath(s, "executor")
+	d := codexDigest("response")
+	before := proofCheckpoint(t, s, child)
+	inv, err := s.Inventory(ctx)
+	if err != nil || len(inv.Mutated)+len(inv.Added)+len(inv.Removed)+len(inv.Appended) != 0 {
+		t.Fatalf("expected unchanged inventory: %v %v", inv, err)
+	}
+	r, err := s.BeginGuardianRound(ctx, inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.ScanBatch(ctx, s, inv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.FinalizeInventory(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check := func(stage string, appended bool) {
+		t.Helper()
+		cp := proofCheckpoint(t, s, child)
+		state := parseState{turn: cp.turn}
+		ok, signal, err := restoreCodexSignalWithEvidence(&state)
+		if err != nil || !ok || signal.Generation == "" {
+			t.Fatal("lost signal cursor")
+		}
+		pending := slices.Contains(state.codexRollout.RawProofs, d)
+		plan, err := s.planCodexProof(ctx, Inventory{}, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := s.Store.DB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sw, err := loadCodexLedgerSwap(ctx, tx, d, plan.origin)
+		tx.Rollback()
+		if err != nil {
+			t.Fatal(err)
+		}
+		offsets := map[string]int64{}
+		raw := map[int64]int64{}
+		for _, g := range sw.Snapshot.Groups {
+			for _, m := range g.Members {
+				offsets[m.ID] = m.Candidate.Offset
+				if m.Candidate.Kind == codexRawProof {
+					if m.Candidate.Source != child || m.Generation != signal.Generation || m.Unverified ||
+						(m.Boundary == "") != (m.Usage.Value.Input == 200 && !appended) {
+						t.Fatalf("%s: invalid raw identity or boundary at %d", stage, m.Candidate.Offset)
+					}
+					raw[m.Usage.Value.Input] = m.Candidate.Offset
+				}
+			}
+		}
+		votes := map[int64]int64{}
+		for _, g := range sw.Snapshot.Groups {
+			for _, edge := range g.Relations {
+				if edge.State == codexConfirmed && edge.Kind == codexRawVote {
+					if offsets[edge.To] != raw[edge.Value.Input] {
+						t.Fatal("raw endpoint changed")
+					}
+					votes[edge.Value.Input] = offsets[edge.From]
+				}
+			}
+		}
+		out := codexSettlement{Groups: sw.Snapshot.Groups}
+		projected, err := s.projectedReader().priceInvocations(ctx, InvocationPricingFilter{Client: "codex"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var inputs []int64
+		for _, call := range projected.Invocations {
+			inputs = append(inputs, call.Legacy.Tokens["input_tokens"])
+		}
+		slices.Sort(inputs)
+		rows := treeLedger(t, s)
+		index := slices.IndexFunc(rows, func(row treeReadRow) bool { return row.key == codexLedgerKey(d, codexGuardian, treeParent) })
+		wantCursor, wantInputs, wantVotes := before.cursor, []int64{42, 100}, 1
+		if appended {
+			wantCursor += int64(len(copy200) + 1)
+			wantInputs = []int64{42}
+			wantVotes = 2
+		}
+		bound := identityCount(t, s, `SELECT count(*) FROM usage_run_bindings b JOIN usage_events e USING(event_key)
+WHERE b.run_id=? AND e.source_path=? AND e.source_offset<? AND e.input_tokens IN (42,100)`, run, child, before.cursor)
+		t.Logf("%s cursor=%d pending=%t raw=%v votes=%v projected=%v original run bindings=%d", stage, cp.cursor, pending, raw, votes, inputs, bound)
+		if cp.cursor != wantCursor || cp.size != cp.cursor || pending == appended || state.codexRollout.ProofOverflow ||
+			len(raw) != 2 || raw[100] != 1516 || raw[200] != 2240 || votes[100] != 1067 || appended && votes[200] != before.cursor ||
+			settlementVotes(out, codexRawVote, codexConfirmed) != wantVotes || settlementVotes(out, codexGuardianVote, codexConfirmed) != 0 ||
+			!slices.Equal(wantInputs, inputs) || bound != len(wantInputs) || len(rows) != 2 || index < 0 || rows[index].measured == appended || (rows[index].warning == codexResponseConflict) != appended {
+			t.Fatalf("%s inconsistent upgrade: %+v", stage, rows)
+		}
+	}
+	check("upgrade", false)
+	reads := countProofReads(s)
+	if _, err = s.scanGuardian(ctx); err != nil || len(reads) != 0 {
+		t.Fatalf("unchanged scan: reads=%v err=%v", reads, err)
+	}
+	check("stable", false)
+	if err := s.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openIdentityService(t, root)
+	reads = countProofReads(s)
+	if _, err = s.scanGuardian(ctx); err != nil || len(reads) != 0 {
+		t.Fatalf("unchanged reopen: reads=%v err=%v", reads, err)
+	}
+	check("reopen", false)
+	s.Open = nil
+	appendSource(t, child, copy200)
+	if changes, err := s.scanGuardian(ctx); err != nil || changes["source_resets"] != 0 {
+		t.Fatalf("append: %v err=%v", changes, err)
+	}
+	check("append", true)
+	if _, warnings, err := s.rebuildGuardian(ctx); err != nil || len(warnings) != 0 {
+		t.Fatalf("rebuild: %v %v", warnings, err)
+	}
+	check("rebuild", true)
 }
 
 func TestGuardianProofReadBudget(t *testing.T) {

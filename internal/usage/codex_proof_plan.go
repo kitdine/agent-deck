@@ -77,6 +77,8 @@ type codexPlanSource struct {
 }
 
 type codexPrefixEvidence struct {
+	rawTail   *codexRawTail
+	join      *codexRawJoin
 	expected  usageCheckpoint
 	proofTurn string
 	proof     *codexSourceProof
@@ -370,6 +372,12 @@ func (p *codexProofPlan) schedule(ctx context.Context, digest string, members []
 			key := pairKey{thread: c.Thread, turn: c.Turn, value: m.Usage.Value}
 			peers[key] = append(peers[key], m)
 		case codexRawProof:
+			// A verified original with a generation but no boundary was
+			// replayed and had no adjacent execution. Only an append can
+			// give it a partner. The cursor handles that next request.
+			if !m.Unverified && m.Generation != "" && m.Generation == src.cursor.Generation && m.Boundary == "" && src.owns(c) {
+				continue
+			}
 			key := pairKey{c.Source, c.Thread, c.Turn, c.Role, m.Usage.Value}
 			peers[key] = append(peers[key], m)
 		}
@@ -437,10 +445,171 @@ func (p *codexProofPlan) target(digest string, m codexEvidenceMember, replay boo
 	p.pending[digest] = true
 }
 
+type codexRawTail struct {
+	digests  []string
+	overflow bool
+}
+
+// The first admitted execution closes the old wait, even if a later
+// execution has the same digest. Only the suffix reducer can supply the
+// actual request boundary for that execution.
+type codexRawJoin struct {
+	digest    string
+	execution int64
+	slots     map[int64]bool
+}
+
+func (c *codexPrefixEvidence) resumeRaw(ctx context.Context, prefix, suffix *codexSourceReducer) error {
+	cursor := &suffix.state.codexRollout
+	cursor.RawProofs, cursor.ProofOverflow = c.rawTail.digests, c.rawTail.overflow
+	// The suffix reduction now owns the cursor, including new waits.
+	c.rawTail = nil
+	for _, o := range suffix.exact {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if o.candidate.Kind != codexExecution {
+			continue
+		}
+		if !cursor.ProofOverflow && !slices.Contains(cursor.RawProofs, o.digest) {
+			return nil
+		}
+		join := &codexRawJoin{digest: o.digest, execution: o.candidate.Offset, slots: map[int64]bool{}}
+		last := prefix.state.codexRollout.NativeTail
+		for _, m := range c.proof.Members[o.digest] {
+			r := m.Candidate
+			if r.Kind == codexRawProof && m.Boundary == "" && r.Turn == o.candidate.Turn && (last == nil || r.Offset > last.Offset) {
+				join.slots[r.Offset] = true
+			}
+		}
+		for i := len(prefix.exact) - 1; i >= 0; i-- {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			old := prefix.exact[i]
+			if last != nil && old.candidate.Offset <= last.Offset {
+				break
+			}
+			if old.candidate.Kind == codexRawProof && old.digest == o.digest && old.candidate.Turn == o.candidate.Turn && !join.slots[old.candidate.Offset] {
+				// An unselected original still needs the ordinary revisit.
+				return nil
+			}
+		}
+		// Every matching raw in the live tail was verified in this decode.
+		// Leave all other reasons to revisit to the ordinary reducer.
+		cursor.RawProofs, cursor.ProofOverflow = nil, false
+		if len(join.slots) != 0 {
+			c.join = join
+		}
+		return nil
+	}
+	return nil
+}
+
+func (c *codexPrefixEvidence) finishRaw(suffix *codexSourceProof) error {
+	if c.join == nil {
+		return nil
+	}
+	j := c.join
+	for _, m := range suffix.Members[j.digest] {
+		if m.Candidate.Offset != j.execution || m.Candidate.Kind != codexExecution {
+			continue
+		}
+		if !codexIdentified(m) || m.Generation != c.proof.generation {
+			return ingest.ErrSourceChanged
+		}
+		ms := c.proof.Members[j.digest]
+		for i, raw := range ms {
+			if j.slots[raw.Candidate.Offset] {
+				ms[i] = newCodexMember(j.digest, raw.Candidate, m.Generation, m.Boundary, raw.Usage)
+			}
+		}
+		c.join = nil
+		return nil
+	}
+	return ingest.ErrSourceChanged
+}
+
+// The ordinary writer could retain an exact raw in the ledger without
+// retaining its wait in the signal. The proof reducer emits only bound
+// members. Recover an unbound original only from that same full replay,
+// never from a digest match or the absence of a reduced member alone.
+func (src *codexPlanSource) recoverRaw(ctx context.Context, c *codexSourceReducer, proof *codexSourceProof) (*codexRawTail, error) {
+	if c.fromCursor || c.revisit || c.path != src.entry.Path || proof.prefix != 0 || len(src.targets) == 0 {
+		return nil, nil
+	}
+	// Limit the extra index to the selected legacy raw slots. Bound
+	// records already have the reducer's authoritative request ID.
+	missing := make(map[int64]codexProofTarget)
+	for offset, t := range src.targets {
+		if t.replay && t.member.Candidate.Kind == codexRawProof && t.member.Boundary == "" {
+			missing[offset] = t
+		}
+	}
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	for _, members := range proof.Members {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for _, m := range members {
+			delete(missing, m.Candidate.Offset)
+		}
+	}
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	var tail *codexRawTail
+	for _, o := range c.exact {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		raw := o.candidate
+		t, ok := missing[raw.Offset]
+		if raw.Kind != codexRawProof || !ok || t.digest != o.digest {
+			continue
+		}
+		v := c.proof.observed[raw.Offset].usage
+		if v == nil || !src.owns(raw) || raw.Source != src.entry.Path || codexEvidenceHash("candidate", raw) != codexEvidenceHash("candidate", t.member.Candidate) {
+			return nil, ingest.ErrSourceChanged
+		}
+		m := newCodexMember(o.digest, raw, proof.generation, "", *v)
+		if !t.accepts(m) {
+			return nil, ingest.ErrSourceChanged
+		}
+		if tail == nil {
+			prior := parseState{turn: src.checkpoint.turn}
+			if ok, err := restoreCodexSignalCursor(&prior); err != nil || !ok {
+				return nil, ingest.ErrSourceChanged
+			}
+			cursor := c.state.codexRollout
+			prior.codexRollout.RawProofs, prior.codexRollout.ProofOverflow = cursor.RawProofs, cursor.ProofOverflow
+			if storedCodexTurn(prior) != storedCodexTurn(*c.state) {
+				return nil, ingest.ErrSourceChanged
+			}
+			tail = &codexRawTail{digests: cursor.RawProofs, overflow: cursor.ProofOverflow}
+		}
+		// A raw after the last execution must still have its wait in
+		// this replay. A later intervening execution closes that window.
+		if last := c.state.codexRollout.NativeTail; last == nil || raw.Offset > last.Offset {
+			if !tail.overflow && !slices.Contains(tail.digests, o.digest) {
+				return nil, ingest.ErrSourceChanged
+			}
+		}
+		proof.Members[o.digest] = append(proof.Members[o.digest], m)
+		delete(missing, raw.Offset)
+	}
+	if len(missing) != 0 {
+		return nil, ingest.ErrSourceChanged
+	}
+	return tail, nil
+}
+
 // ReadRollout normally consumes the old prefix without parsing it. For a
 // planned conversion, collect the selected lines in that same bounded
 // decode. Only missing local request boundaries justify a full reduction.
-func (src *codexPlanSource) capturePrefix(ctx context.Context, s *Service, state parseState, priorProof *codexProofCapture,
+func (src *codexPlanSource) capturePrefix(ctx context.Context, s *Service, next *codexSourceReducer,
 	suffix func(ingest.Record)) (ingest.RolloutCapture, *codexPrefixEvidence, int64, error) {
 	var read, replay bool
 	for _, t := range src.targets {
@@ -450,6 +619,7 @@ func (src *codexPlanSource) capturePrefix(ctx context.Context, s *Service, state
 		return ingest.RolloutCapture{}, nil, 0, nil
 	}
 	entry, prior := src.entry, src.checkpoint
+	state, priorProof := *next.state, next.proof
 	selected := &codexSourceProof{generation: priorProof.generation, Members: make(map[string][]codexEvidenceMember), Vectors: priorProof.prior}
 	lines := preparedSource{state: state, proof: selected}
 	var reducer *codexSourceReducer
@@ -491,9 +661,14 @@ func (src *codexPlanSource) capturePrefix(ctx context.Context, s *Service, state
 	if lineErr != nil {
 		return capture, nil, decoded, lineErr
 	}
+	var rawTail *codexRawTail
 	if replay {
 		full, err := reducer.reduceWithProof(ctx, s.Store.DB, nil)
 		if err != nil || reducer.revisit {
+			return capture, nil, decoded, err
+		}
+		rawTail, err = src.recoverRaw(ctx, reducer, full)
+		if err != nil {
 			return capture, nil, decoded, err
 		}
 		for digest, members := range full.Members {
@@ -504,15 +679,39 @@ func (src *codexPlanSource) capturePrefix(ctx context.Context, s *Service, state
 			}
 		}
 	}
-	return capture, &codexPrefixEvidence{proof: selected, validate: capture.Validate, replayed: replay}, decoded, nil
+	captured := &codexPrefixEvidence{proof: selected, validate: capture.Validate, replayed: replay, rawTail: rawTail}
+	if capture.Cursor > prior.cursor && rawTail != nil {
+		if err := captured.resumeRaw(ctx, reducer, next); err != nil {
+			return capture, nil, decoded, err
+		}
+	}
+	return capture, captured, decoded, nil
 }
 
 // Bind the speculative prefix to the exact checkpoint the writer can publish.
 // A metadata-only conversion retains the old cursor. An append can publish
 // the ordinary signal or the same signal with this capture's evidence.
 func (item *preparedSource) retainPrefix(ctx context.Context, plan *codexProofPlan, captured *codexPrefixEvidence) error {
+	if err := captured.finishRaw(item.proof); err != nil {
+		return ingest.SourceFailure(item.entry.source(), err)
+	}
 	if err := item.chargeProof(ctx, captured.proof, plan.limit); err != nil {
 		return err
+	}
+	// A post-commit census can target later copies in the same digest.
+	// Reuse their actual suffix boundaries without pairing them to the
+	// prefix. encodeProof already charged these members in this capture.
+	if captured.replayed && !item.checkpointOnly {
+		for digest := range captured.proof.Members {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			for _, m := range item.proof.Members[digest] {
+				if m.Candidate.Offset >= item.checkpoint.cursor {
+					captured.proof.Members[digest] = append(captured.proof.Members[digest], m)
+				}
+			}
+		}
 	}
 	expected, entry := item.checkpoint, item.entry
 	expected.identity, expected.size = entry.Identity, entry.Size
@@ -687,6 +886,7 @@ func (p *codexProofPlan) prepareSupplement(ctx context.Context, s *Service, src 
 	}
 	if replay || cached != nil {
 		var replayed *codexSourceProof
+		var rawTail *codexRawTail
 		if cached != nil {
 			expected := cached.expected
 			if cached.proofTurn != "" && cached.proofTurn == c.turn {
@@ -697,6 +897,7 @@ func (p *codexProofPlan) prepareSupplement(ctx context.Context, s *Service, src 
 			}
 			item.validateCaptured = func() error { return ingest.SourceFailure(entry.source(), cached.validate()) }
 			replayed = cached.proof
+			rawTail = cached.rawTail
 		} else {
 			// Only the original owner/interval reducer can recover a
 			// missing request or partner locator.
@@ -717,6 +918,11 @@ func (p *codexProofPlan) prepareSupplement(ctx context.Context, s *Service, src 
 			// capture. Keep that proof through the writer and final settlement.
 			item.capturedRanges = append(item.capturedRanges, full.capturedRanges...)
 			replayed = full.proof
+			rawTail = full.rawTail
+		}
+		if rawTail != nil {
+			state.codexRollout.RawProofs, state.codexRollout.ProofOverflow = rawTail.digests, rawTail.overflow
+			item.state = state
 		}
 		// Unrelated tails have not been upgraded in the ledger. Preserve
 		// their prior references rather than importing identifiers from
