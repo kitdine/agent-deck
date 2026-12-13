@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
@@ -102,6 +103,131 @@ func (f *proofRollout) read(t *testing.T) *codexSourceProof {
 			}
 		}
 		return result
+	}
+}
+
+// The second raw can only match a later copy. The intervening execution
+// closes the first request even though the same digest has already occurred.
+func TestGuardianRawBeforeNextCopyAcrossAppend(t *testing.T) {
+	ctx := t.Context()
+	const response = "response"
+	digest := codexDigest(response)
+	a, b := treeTokens(100, 10, 20), treeTokens(200, 10, 20)
+	a["cache_write_input_tokens"] = 1
+	a["reasoning_output_tokens"], b["reasoning_output_tokens"] = 2, 2
+	native := func(id string, counts map[string]any) string {
+		return treeUsage(t, treeChild, treeParent, "execution-turn", "origin", id, "gpt-5.4", counts, nil)
+	}
+	raw := func(counts map[string]any) string {
+		return treeJSON(t, treeAt, "event_msg", map[string]any{"type": "raw_response_completed", "response_id": response, "token_usage": counts})
+	}
+	copy200 := native(response, b)
+	lines := guardianChildLines(t, treeChild, treeParent, response, "origin", 200)[:3]
+	lines = append(lines, copy200, native(response, a), raw(a), native("another", treeTokens(42, 1, 1)), raw(b))
+	b["cache_write_input_tokens"] = nil
+	request := treeJSON(t, treeAt, "event_msg", map[string]any{"type": "raw_response_completed", "response_id": response,
+		"guardian": map[string]any{"parent_turn_id": "origin", "model": "gpt-5.4"}, "token_usage": b})
+	prefix := int64(len(strings.Join(lines, "\n")) + 1)
+	for _, mode := range []string{"append", "one capture"} {
+		t.Run(mode, func(t *testing.T) {
+			s := codexTreeService(t)
+			child := treePath(s, "executor")
+			writeSource(t, treePath(s, "requester"), treeMeta(t, treeParent, treeParent, nil), request)
+			check := func(stage string, complete bool) {
+				t.Helper()
+				cp := proofCheckpoint(t, s, child)
+				state := parseState{turn: cp.turn}
+				if ok, _, err := restoreCodexSignalWithEvidence(&state); err != nil || !ok {
+					t.Fatalf("restore: %v", err)
+				}
+				pending := slices.Contains(state.codexRollout.RawProofs, digest)
+				plan, err := s.planCodexProof(ctx, Inventory{}, nil, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tx, err := s.Store.DB.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sw, err := loadCodexLedgerSwap(ctx, tx, digest, plan.origin)
+				tx.Rollback()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var executions, raws []int64
+				var nextID string
+				for _, g := range sw.Snapshot.Groups {
+					for _, m := range g.Members {
+						switch m.Candidate.Kind {
+						case codexExecution:
+							executions = append(executions, m.Usage.Value.Input)
+							if m.Candidate.Offset == prefix {
+								nextID = m.ID
+							}
+						case codexRawProof:
+							raws = append(raws, m.Usage.Value.Input)
+						}
+					}
+				}
+				for _, g := range sw.Snapshot.Groups {
+					for _, r := range g.Relations {
+						if r.Kind == codexRawVote && r.State == codexConfirmed && r.Value.Input == 200 && r.From != nextID {
+							t.Fatal("raw200 crossed the intervening execution")
+						}
+					}
+				}
+				slices.Sort(executions)
+				slices.Sort(raws)
+				out := codexSettlement{Groups: sw.Snapshot.Groups}
+				votes := settlementVotes(out, codexRawVote, codexConfirmed)
+				got, err := s.projectedReader().priceInvocations(ctx, InvocationPricingFilter{Client: "codex"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var inputs []int64
+				for _, call := range got.Invocations {
+					inputs = append(inputs, call.Legacy.Tokens["input_tokens"])
+				}
+				slices.Sort(inputs)
+				rows := treeLedger(t, s)
+				i := slices.IndexFunc(rows, func(row treeReadRow) bool {
+					return row.key == codexLedgerKey(digest, codexGuardian, treeParent)
+				})
+				wantCursor := prefix
+				wantExec, wantRaw, wantInputs := []int64{100, 200}, []int64{100}, []int64{42, 100}
+				wantAmount := int64(100)
+				if complete {
+					wantCursor += int64(len(copy200) + 1)
+					wantExec, wantRaw, wantInputs = append(wantExec, 200), append(wantRaw, 200), []int64{42}
+					wantAmount = 0
+				}
+				t.Logf("%s cursor=%d pending=%t overflow=%t executions=%v raw=%v votes=%d inputs=%v", stage, cp.cursor, pending, state.codexRollout.ProofOverflow, executions, raws, votes, inputs)
+				if cp.cursor != wantCursor || cp.size != cp.cursor || pending == complete || state.codexRollout.ProofOverflow ||
+					!slices.Equal(executions, wantExec) || !slices.Equal(raws, wantRaw) || votes != len(wantRaw) ||
+					settlementVotes(out, codexGuardianVote, codexConfirmed) != 0 || !slices.Equal(inputs, wantInputs) ||
+					len(rows) != 2 || i < 0 || rows[i].measured == complete || rows[i].input != wantAmount || (rows[i].warning == codexResponseConflict) != complete {
+					t.Errorf("%s: inconsistent cursor, proof or measurement: %+v", stage, rows)
+				}
+			}
+			if mode == "append" {
+				writeSource(t, child, lines...)
+				if _, err := s.scanGuardian(ctx); err != nil {
+					t.Fatal(err)
+				}
+				check("prefix", false)
+				appendSource(t, child, copy200)
+			} else {
+				writeSource(t, child, append(slices.Clone(lines), copy200)...)
+			}
+			if changes, err := s.scanGuardian(ctx); err != nil || changes["source_resets"] != 0 {
+				t.Fatalf("scan=%v err=%v", changes, err)
+			}
+			check("scan", true)
+			if _, warnings, err := s.rebuildGuardian(ctx); err != nil || len(warnings) != 0 {
+				t.Fatalf("rebuild warnings=%v err=%v", warnings, err)
+			}
+			check("rebuild", true)
+		})
 	}
 }
 

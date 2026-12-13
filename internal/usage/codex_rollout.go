@@ -692,9 +692,6 @@ func (c *codexSourceReducer) observeExact(v, p map[string]any, offset int64) boo
 			ingest.CodexThreadID(p["session_id"]) == meta.Parent {
 			r.Requester = meta.Parent
 		}
-		if cursor := c.state.codexRollout; c.fromCursor && (cursor.ProofOverflow || slices.Contains(cursor.RawProofs, digest)) {
-			c.revisit = true
-		}
 		r.Model = codexModel(p["model"])
 		threadUsage, _ := p["thread_token_usage"].(map[string]any)
 		if total, ok := readCodexVector(threadUsage, false); ok {
@@ -841,6 +838,11 @@ func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandid
 		if o.candidate.Kind == codexExecution {
 			if firstNewRequest < 0 && (!readPriorNative || i > 0) {
 				firstNewRequest = o.candidate.Offset
+				// Only the first admitted execution can consume an ordinary
+				// raw left pending by the previous capture.
+				if c.fromCursor && (cursor.ProofOverflow || slices.Contains(cursor.RawProofs, o.digest)) {
+					c.revisit = true
+				}
 				break
 			}
 		}
@@ -873,7 +875,11 @@ func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandid
 			continue
 		}
 		if r.Kind != codexExecution {
-			if r.Kind == codexRawProof && !c.seenExecutions[o.digest] && (!readPriorNative || priorNative.Digest != o.digest) {
+			// Match collectMembers: a raw belongs to the adjacent native
+			// request or waits for the next one. An earlier occurrence of
+			// the digest across another execution cannot claim it.
+			tail := cursor.NativeTail
+			if r.Kind == codexRawProof && (tail == nil || tail.Digest != o.digest || tail.Turn != r.Turn) {
 				const maxProofs = 8
 				if !slices.Contains(cursor.RawProofs, o.digest) {
 					if len(cursor.RawProofs) == maxProofs {
@@ -904,6 +910,7 @@ func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandid
 				c.revisit = true
 			}
 		}
+		cursor.RawProofs, cursor.ProofOverflow = nil, false
 		cursor.NativeTail = &codexNativeTail{
 			Digest: o.digest, Turn: r.Turn, Offset: r.Offset, Usage: *r.Usage, Cumulative: o.cumulative,
 			AwaitingOld: r.Pair == "" && !r.Compaction && !o.intervalEnd,
