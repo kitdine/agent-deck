@@ -1734,7 +1734,7 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 		return err
 	}
 	if p.proof != nil {
-		if err = round.publishProof(ctx, tx, p); err != nil {
+		if err = round.publishProof(ctx, tx, p, affected); err != nil {
 			return err
 		}
 	}

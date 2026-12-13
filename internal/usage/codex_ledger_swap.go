@@ -54,6 +54,117 @@ type codexLedgerSwap struct {
 	Snapshot codexEvidenceSnapshot
 	old      map[string]codexLedgerImage
 	held     map[string]string // verified execution member ID -> prior physical key
+	// spans, when set, receives the sessions of every released swap instead
+	// of a rebuild inside the swap savepoint. Its owner rebuilds the due ones
+	// once in the same transaction, after its last swap and before any commit.
+	// One rebuild per digest would scan the session once per response.
+	spans *codexSessionSpans
+}
+
+// codexSessionSpans collects the sessions of the swaps of one transaction.
+// The stored row of a fresh session matched its inputs when the transaction
+// began. Changed marks a fresh session whose span inputs a swap changed: it
+// removed or added an event, or a rewritten fact changed whether a kept event
+// counts in the span. A kept event row itself is never rewritten.
+//
+// The transaction rebuilds each due session once before it commits, however
+// many swaps touched it. Price charges that rebuild to the transaction's row
+// budget as soon as a session becomes due, so the rebuild is not left outside
+// the 512-row target the swaps are bounded by.
+type codexSessionSpans struct {
+	fresh    map[string]bool
+	touched  map[string][2]string
+	changed  map[string]bool
+	queued   map[string]bool // due sessions already queued for pricing
+	unpriced []string
+	rows     int // events the due sessions scan when rebuilt
+}
+
+func newCodexSessionSpans(fresh map[string]bool) *codexSessionSpans {
+	return &codexSessionSpans{fresh: fresh, touched: make(map[string][2]string), changed: make(map[string]bool), queued: make(map[string]bool)}
+}
+
+// record adds the sessions of one released swap and the ones among them whose
+// span inputs it changed.
+func (s *codexSessionSpans) record(affected map[string][2]string, changed map[string]bool) {
+	for key, pair := range affected {
+		s.touched[key] = pair
+		if !s.fresh[key] {
+			s.queue(key)
+		}
+	}
+	for key, flipped := range changed {
+		if flipped {
+			s.changed[key] = true
+			s.queue(key)
+		}
+	}
+}
+
+func (s *codexSessionSpans) queue(key string) {
+	if !s.queued[key] {
+		s.queued[key] = true
+		s.unpriced = append(s.unpriced, key)
+	}
+}
+
+// price returns the events the rebuild of the due sessions scans, counting
+// each session once when it first becomes due. A later swap can add events
+// to it; the caller charges those as written rows.
+func (s *codexSessionSpans) price(ctx context.Context, tx *sql.Tx) (int, error) {
+	for _, key := range s.unpriced {
+		pair := s.touched[key]
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM usage_events WHERE client=? AND session_id=?`, pair[0], pair[1]).Scan(&n); err != nil {
+			return 0, err
+		}
+		s.rows += n
+	}
+	s.unpriced = s.unpriced[:0]
+	return s.rows, nil
+}
+
+// due lists the touched sessions whose stored row may no longer match.
+func (s *codexSessionSpans) due() map[string][2]string {
+	out := make(map[string][2]string, len(s.touched))
+	for key, pair := range s.touched {
+		if !s.fresh[key] || s.changed[key] {
+			out[key] = pair
+		}
+	}
+	return out
+}
+
+// codexSpanStatusChangedSQL evaluates the rebuildSessions predicate for one
+// event key on its old and its new facts document.
+const codexSpanStatusChangedSQL = `SELECT EXISTS(SELECT 1 FROM (SELECT ?1 AS event_key) e, (SELECT ?2 AS facts_json) f WHERE ` +
+	codexMeasuredSQL + ` AND ` + codexExecutionSQL + `) IS NOT EXISTS(SELECT 1 FROM (SELECT ?1 AS event_key) e, (SELECT ?3 AS facts_json) f WHERE ` +
+	codexMeasuredSQL + ` AND ` + codexExecutionSQL + `)`
+
+// spanChanges names the sessions whose span inputs this swap changes. A
+// session that is not fresh is rebuilt anyway and needs no fact comparison.
+func (sw *codexLedgerSwap) spanChanges(ctx context.Context, remove []string, next []codexLedgerImage, keep map[string]bool) (map[string]bool, error) {
+	changed := make(map[string]bool)
+	for _, key := range remove {
+		changed["codex\x00"+sw.old[key].SessionID] = true
+	}
+	for _, r := range next {
+		id := "codex\x00" + r.SessionID
+		if !keep[r.Key] {
+			changed[id] = true
+			continue
+		}
+		// An earlier swap of this transaction already made the session due.
+		if changed[id] || sw.spans.changed[id] || !sw.spans.fresh[id] || r.raw == sw.old[r.Key].raw {
+			continue
+		}
+		var flipped bool
+		if err := sw.tx.QueryRowContext(ctx, codexSpanStatusChangedSQL, r.Key, sw.old[r.Key].raw, r.raw).Scan(&flipped); err != nil {
+			return nil, err
+		}
+		changed[id] = flipped
+	}
+	return changed, nil
 }
 
 type codexLedgerChanges struct {
@@ -320,12 +431,21 @@ func (sw *codexLedgerSwap) apply(ctx context.Context, out codexSettlement) (code
 	if len(remove) == 0 && delta.Imported+delta.Updated == 0 {
 		return delta, nil
 	}
+	var changed map[string]bool
+	if sw.spans != nil {
+		if changed, err = sw.spanChanges(ctx, remove, next, keep); err != nil {
+			return codexLedgerChanges{}, err
+		}
+	}
 	if _, err := sw.tx.ExecContext(ctx, "SAVEPOINT codex_ledger_swap"); err != nil {
 		return codexLedgerChanges{}, err
 	}
 	err = sw.replace(ctx, remove, next, keep, delta.Affected)
 	if err == nil {
 		_, err = sw.tx.ExecContext(ctx, "RELEASE codex_ledger_swap")
+	}
+	if err == nil && sw.spans != nil {
+		sw.spans.record(delta.Affected, changed)
 	}
 	if err != nil {
 		_, rollback := sw.tx.ExecContext(context.WithoutCancel(ctx), "ROLLBACK TO codex_ledger_swap")
@@ -371,6 +491,9 @@ func (sw *codexLedgerSwap) replace(ctx context.Context, remove []string, next []
 				return err
 			}
 		}
+	}
+	if sw.spans != nil {
+		return nil
 	}
 	return rebuildSessions(ctx, sw.tx, affected)
 }

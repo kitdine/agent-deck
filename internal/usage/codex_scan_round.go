@@ -57,6 +57,9 @@ type guardianCommit struct {
 type guardianDelta struct {
 	imported, updated int
 	pending           bool
+	// spans collects the sessions of every swap in the transaction. The
+	// caller rebuilds them once before it commits.
+	spans *codexSessionSpans
 }
 
 // The dirty bit can already be set. The serving revision advances for
@@ -392,7 +395,13 @@ func (r *GuardianRound) ScanBatch(ctx context.Context, s *Service, inv Inventory
 // Publish only this source's changes against the transaction's current
 // digest, including rows owned by another source. The final pass alone
 // supplies observations for other paths.
-func (r *GuardianRound) publishProof(ctx context.Context, tx *sql.Tx, p *preparedSource) error {
+//
+// The caller rebuilds the sessions in rebuilt itself, after this call and in
+// the same transaction, so they are left out of this call's aggregate. A
+// rebuild is a function of the session's events, their facts and the stored
+// session starts alone, and nothing between the two calls reads the row, so
+// the later aggregate leaves the same rows as one after each swap would.
+func (r *GuardianRound) publishProof(ctx context.Context, tx *sql.Tx, p *preparedSource, rebuilt map[string][2]string) error {
 	digests := make(map[string]bool)
 	for d := range p.proof.Members {
 		digests[d] = true
@@ -401,19 +410,24 @@ func (r *GuardianRound) publishProof(ctx context.Context, tx *sql.Tx, p *prepare
 		maps.Copy(digests, r.plan.byPath[p.entry.Path])
 	}
 	p.proofBefore = make(map[string]map[string]string, len(digests))
+	// Only the swaps write between here and the rebuild, so one aggregate
+	// per session leaves the state a rebuild after every digest would.
+	delta := guardianDelta{spans: newCodexSessionSpans(nil)}
 	for _, d := range slices.Sorted(maps.Keys(digests)) {
-		if err := r.settle(ctx, tx, d, p, nil); err != nil {
+		if err := r.settle(ctx, tx, d, p, &delta); err != nil {
 			return err
 		}
 	}
-	return nil
+	due := delta.spans.due()
+	maps.DeleteFunc(due, func(key string, _ [2]string) bool { _, ok := rebuilt[key]; return ok })
+	return rebuildSessions(ctx, tx, due)
 }
 
 func (r *GuardianRound) publishSupplement(ctx context.Context, tx *sql.Tx, p *preparedSource) error {
 	if err := p.validateSupplement(ctx, tx); err != nil {
 		return err
 	}
-	if err := r.publishProof(ctx, tx, p); err != nil {
+	if err := r.publishProof(ctx, tx, p, nil); err != nil {
 		return err
 	}
 	if p.proofTurn != p.checkpoint.turn {
@@ -584,6 +598,9 @@ func (r *GuardianRound) settle(ctx context.Context, tx *sql.Tx, d string, p *pre
 	if err != nil {
 		return err
 	}
+	if delta != nil {
+		sw.spans = delta.spans
+	}
 	in := codexSettlementInput{Digest: d, Mode: codexFinalObservation, Snapshot: sw.Snapshot, Before: sw.Before,
 		State: map[string]codexObservationState{}, ByteLimit: limit - size, StepLimit: limit}
 	if p != nil {
@@ -692,11 +709,29 @@ func (r *GuardianRound) settle(ctx context.Context, tx *sql.Tx, d string, p *pre
 	})
 }
 
+// finishTxRows is the row target of one final settlement transaction. Tests
+// lower it to split the settlement into transactions whatever the clock does.
+var finishTxRows = writeTxRows
+
 // Digest swaps have their own savepoints and cannot be split across
 // commits. Charge the terminal changes only once the transaction commits.
+//
+// A session is rebuilt at most once per transaction, however many digests
+// touch it, and only if it was not already left matching its inputs by an
+// earlier commit of this loop and no swap changed them since. A session whose
+// span a later transaction changes again is rebuilt there once more: every
+// commit must carry the aggregate of the keys it commits (architecture 3.3),
+// so that rebuild cannot wait for a later transaction.
 func (r *GuardianRound) finishDigests(ctx context.Context) error {
 	s := r.service
 	digests := slices.Sorted(maps.Keys(r.pending))
+	// Sessions an earlier commit of this loop left matching their inputs.
+	// Every transaction first verifies that the serving revision, which
+	// advances on any event, fact, source file or session change, is still
+	// the one this loop committed. Such a session therefore still matches
+	// until a swap here changes its span inputs; a facts-only rewrite that
+	// keeps whether each event counts does not.
+	fresh := make(map[string]bool)
 	for len(digests) > 0 {
 		tx, release, err := beginSourcePublication(ctx, s.Store.DB)
 		if err != nil {
@@ -706,9 +741,9 @@ func (r *GuardianRound) finishDigests(ctx context.Context) error {
 		if err == nil {
 			err = r.verifyRevision(ctx, tx)
 		}
-		var delta guardianDelta
+		delta := guardianDelta{spans: newCodexSessionSpans(fresh)}
 		started := time.Now()
-		for n := 0; err == nil && len(digests) > 0 && n < writeTxRows; n++ {
+		for n := 0; err == nil && len(digests) > 0 && n < finishTxRows; n++ {
 			err = r.settle(ctx, tx, digests[0], nil, &delta)
 			digests = digests[1:]
 			if ingest.IsSourceReadError(err) {
@@ -716,9 +751,21 @@ func (r *GuardianRound) finishDigests(ctx context.Context) error {
 				delta.pending = true
 				err = nil
 			}
-			if delta.imported+delta.updated >= writeTxRows || time.Since(started) >= writeTxTime {
+			// The rebuild below scans every event of each due session, so it
+			// counts as rows against the same target. A digest's keys never
+			// split across commits, so the transaction that first settles a
+			// large session ends with it and carries its rebuild alone.
+			var rebuild int
+			if err == nil {
+				rebuild, err = delta.spans.price(ctx, tx)
+			}
+			if delta.imported+delta.updated+rebuild >= finishTxRows || time.Since(started) >= writeTxTime {
 				break
 			}
+		}
+		if err == nil {
+			// The digests' summaries commit with them, once per session.
+			err = rebuildSessions(ctx, tx, delta.spans.due())
 		}
 		if err == nil {
 			err = r.commit(ctx, tx)
@@ -726,6 +773,9 @@ func (r *GuardianRound) finishDigests(ctx context.Context) error {
 		release()
 		if err != nil {
 			return err
+		}
+		for key := range delta.spans.touched {
+			fresh[key] = true
 		}
 		r.results["imported"] += delta.imported
 		r.results["updated"] += delta.updated
