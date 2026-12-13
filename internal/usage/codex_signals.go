@@ -165,8 +165,7 @@ func codexInjectedContext(text string) bool {
 	return false
 }
 
-// Evidence-aware entry points are separate until the source reader and writer
-// switch together. A bare turn or old signal never acquires a generation here.
+// A bare turn or old signal never acquires a generation while decoding.
 type codexCursorVectors struct {
 	NativeUsage      *codexVectorEvidence `json:"native_usage,omitempty"`
 	NativeCumulative *codexVectorEvidence `json:"native_cumulative,omitempty"`

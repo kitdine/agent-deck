@@ -4581,8 +4581,8 @@ func TestScanFileReadFailurePreservesPriorState(t *testing.T) {
 		}
 		return syntheticReadFailingSourceFile{File: base}, nil
 	}
-	if _, err = service.scanFile(ctx, entry); err == nil || !strings.Contains(err.Error(), "synthetic scan read failure") {
-		t.Fatalf("scanFile error = %v", err)
+	if _, err = service.ScanInventory(ctx, inventory); err == nil || !strings.Contains(err.Error(), "synthetic scan read failure") {
+		t.Fatalf("ScanInventory error = %v", err)
 	}
 	var afterEvents, afterBindings, afterSourceRows, afterRunSources int
 	var afterBindingsByRun int

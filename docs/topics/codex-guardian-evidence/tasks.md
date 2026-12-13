@@ -32,7 +32,7 @@ updated: 2026-12-12
 | 7. `read-view` | [x] | [x] |
 | 8. `report-snapshot` | [x] | [x] |
 | 9. `cache-guard` | [x] | [x] |
-| 10. `integration` | [ ] | [ ] |
+| 10. `integration` | [x] | [x] |
 | 11. `compatibility` | [ ] | [ ] |
 | 12. `recovery-cost` | [ ] | [ ] |
 

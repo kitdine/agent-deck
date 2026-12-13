@@ -51,7 +51,7 @@ func TestGuardianReadProjection(t *testing.T) {
 		f := newTreeFixture(t, true)
 		s := f.service
 		writeGuardianDispute(t, s)
-		f.scan(t)
+		f.legacyFixture(t)
 		db, err := store.OpenReadOnly(ctx, filepath.Join(filepath.Dir(s.Home), "state"))
 		if err != nil {
 			t.Fatal(err)
@@ -227,7 +227,7 @@ func TestGuardianProjectedSessionSpan(t *testing.T) {
 			}
 			selectProvider("first", "2", at.Add(-time.Hour))
 			writeGuardianDispute(t, s)
-			scanFacts(t, s)
+			legacyFixture(t, s)
 			selectProvider("second", "3", at.Add(time.Hour))
 			now = later.Add(-time.Minute)
 			var run int64
@@ -241,7 +241,7 @@ func TestGuardianProjectedSessionSpan(t *testing.T) {
 			}
 			count := treeTokens(42, 0, 1)
 			appendSource(t, treePath(s, "executor"), treeContext(t, "following", "origin", "gpt-5.4"), strings.ReplaceAll(treeLegacy(t, count, count), treeAt, later.Format(time.RFC3339Nano)))
-			scanFacts(t, s)
+			legacyFixture(t, s)
 			now = later.Add(time.Minute)
 			if tc.exact {
 				if err := s.EndRun(ctx, run, "codex", start); err != nil {
@@ -249,7 +249,12 @@ func TestGuardianProjectedSessionSpan(t *testing.T) {
 				}
 			}
 			s.Store.DB.SetMaxOpenConns(1)
-			old, err := s.eventsRangeFiltered(ctx, later, later.Add(time.Hour), "codex", "gpt-5.4", true)
+			physical, err := s.openPricingRead(ctx, s.now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := physical.eventsRangeFiltered(ctx, later, later.Add(time.Hour), "codex", "gpt-5.4", true)
+			physical.tx.Rollback()
 			if err != nil || len(old) != 1 || old[0].sessionStart.String != treeAt || old[0].Tokens["input_tokens"] != 42 || strings.HasPrefix(old[0].Key, codexResponsePrefix) {
 				t.Fatalf("old span and ordinary event: %+v %v", old, err)
 			}
@@ -355,7 +360,7 @@ func testGuardianReadLocalProof(t *testing.T) {
 		other["cache_write_input_tokens"] = write
 		writeSource(t, treePath(s, "requester"), treeMeta(t, treeParent, treeParent, nil),
 			treeJSON(t, treeAt, "event_msg", map[string]any{"type": "raw_response_completed", "response_id": "response", "guardian": map[string]any{"parent_turn_id": "origin", "model": "gpt-5.4"}, "token_usage": other}))
-		scanFacts(t, s)
+		legacyFixture(t, s)
 	}
 	now = at.Add(time.Minute)
 	request(nil)
@@ -476,7 +481,7 @@ func testGuardianReadQuota(t *testing.T) {
 	appendSource(t, path, response(100), response(200), timed(treeContext(t, "following", "origin", "gpt-5.4"), 3), timed(treeLegacy(t, plain, plain), 3))
 	writeSource(t, treePath(s, "requester"), treeMeta(t, treeParent, treeParent, nil), timed(treeGuardian(t, "response", "origin", "gpt-5.4", 200), 2))
 	now = start.Add(4 * time.Minute)
-	scanFacts(t, s)
+	legacyFixture(t, s)
 	result, err := sampler.Run(ctx, quota.SampleFinish, quota.ClientCodex, treeChild)
 	if err != nil || result.Completion() == nil {
 		t.Fatalf("sample finish: %v", err)

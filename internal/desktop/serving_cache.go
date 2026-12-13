@@ -28,9 +28,8 @@ const (
 	// servingContentVersion changes when the same inputs project to different
 	// content. It is checked only when the stored document is read; the
 	// desktop validates the header's versions, which stay as they are.
-	// Version 3 carries the tree warnings that earlier content omitted, such
-	// as session_tree_response_conflict.
-	servingContentVersion = 3
+	// Version 4 binds the committed usage and session inputs to the body.
+	servingContentVersion = 4
 	servingFilename       = "desktop-serving-snapshot.json"
 	servingMaxBytes       = 8 << 20
 )
@@ -89,73 +88,18 @@ type servingDocument struct {
 	InputChecksum   string         `json:"input_checksum,omitempty"`
 }
 
-func (s checkedDesktop) buildToday(ctx context.Context) (Result, error) {
-	return s.build(ctx, Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}, true)
-}
-
 func (s Service) BuildToday(ctx context.Context) (Result, error) {
-	root, err := platform.GuardStateRoot(s.StateRoot)
-	if err != nil {
-		return Result{}, err
-	}
-	s.StateRoot = root
-	now := s.now().UTC()
-	result := Result{Snapshot: Snapshot{
-		WireVersion: WireVersion, GeneratedAt: now.Format(time.RFC3339Nano), NextRefreshAt: now.Add(RefreshInterval).Format(time.RFC3339Nano),
-		Provider: ProviderSnapshot{Routes: []ProviderRoute{}, Candidates: []ProviderCandidate{}},
-		Usage:    emptyUsageSnapshot(now, s.location()), Sessions: emptySessionsSnapshot(),
-		Health: HealthSnapshot{Checks: []HealthCheck{}}, Subscription: unavailableSubscription(),
-	}}
-	core, err := store.OpenReadOnly(ctx, s.StateRoot)
-	if err != nil {
-		return Result{}, err
-	}
-	defer core.Close()
-	coverage, err := core.ReadSourceCoverage(ctx)
-	if err != nil {
-		return Result{}, err
-	}
-	service := usage.New(core, s.Home)
-	service.Now = func() time.Time { return now }
-	presentation, err := service.TodayPresentation(ctx, now, s.location())
-	if err != nil {
-		return Result{}, err
-	}
-	from, to := localDay(now, s.location())
-	result.Snapshot.Usage = usageSnapshot(presentation.Summary, from, to)
-	result.Snapshot.Usage.Presentation = presentation
-	result.Snapshot.Pricing = presentation.RequestPricing
-	observed, observedErr := time.Parse(time.RFC3339Nano, coverage.ObservedAt)
-	if coverage.State == "complete" && (observedErr != nil || observed.Before(from)) {
-		coverage.State = "unknown"
-	}
-	if coverage.State != "complete" {
-		result.warn(coverageWarning(coverage.State))
-		withholdUnprovenZero(&result, false)
-	}
-	s.loadProvider(ctx, core, &result)
-	s.loadSubscription(ctx, core, now, &result)
-	result.Snapshot.SessionScopeView = todaySessionScopeView(ctx, core)
-	result.warn("sessions_unavailable")
-	result.warn("work_signals_unavailable")
-	result.warn("health_unavailable")
-	sort.Strings(result.Warnings)
-	return result, nil
+	return s.build(ctx, Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}, true)
 }
 
 // withholdUnprovenZero keeps an empty partial source set from reading as a
 // measured zero. Only a complete inventory proves one.
-func withholdUnprovenZero(result *Result, verifiedDaily bool) {
+func withholdUnprovenZero(result *Result) {
 	for _, scope := range result.Snapshot.Usage.Presentation.Scopes {
 		for _, period := range scope.Periods.Items {
 			if period.Totals.Events != 0 {
 				return
 			}
-		}
-		// Until the reader cutover, a stored daily bucket can still
-		// include an unverified winner outside the short periods.
-		if !verifiedDaily {
-			continue
 		}
 		// The 90-day series also contains empty calendar slots.
 		for _, day := range scope.Daily.Items {
@@ -187,14 +131,6 @@ func (s Service) PublishServingSnapshot(ctx context.Context, request Request, to
 // ReadOrBootstrapServingSnapshot never starts ingestion or creates state. A
 // damaged/missing serving file falls back only to committed today's facts.
 func (s Service) ReadOrBootstrapServingSnapshot(ctx context.Context, request Request) (ServingSnapshot, error) {
-	return s.bootstrap(ctx, request, s.ReadServingSnapshot, s.prepareServingSnapshot)
-}
-
-func (s checkedDesktop) readOrBootstrap(ctx context.Context, request Request) (ServingSnapshot, error) {
-	return s.bootstrap(ctx, request, s.readServing, s.prepareServing)
-}
-
-func (s Service) bootstrap(ctx context.Context, request Request, read func(context.Context) (ServingSnapshot, error), prepare func(context.Context, Request, bool, bool) (ServingSnapshot, error)) (ServingSnapshot, error) {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
 		return ServingSnapshot{}, err
@@ -203,7 +139,7 @@ func (s Service) bootstrap(ctx context.Context, request Request, read func(conte
 	if err := request.Validate(); err != nil {
 		return ServingSnapshot{}, err
 	}
-	if snapshot, err := read(ctx); err == nil {
+	if snapshot, err := s.ReadServingSnapshot(ctx); err == nil {
 		s.refreshLockHealth(&snapshot.Payload.Data.Health)
 		// A persisted publication may carry null or absent checks; native
 		// readers decode them as a required array. Serve [] without
@@ -221,22 +157,18 @@ func (s Service) bootstrap(ctx context.Context, request Request, read func(conte
 			// The publication holds fewer rows than this request can see, and
 			// only the session index has them. Serve them without persisting,
 			// so one caller's limit never narrows or widens the shared snapshot.
-			return prepare(ctx, request, false, false)
+			return s.prepareServingSnapshot(ctx, request, false, false)
 		}
 		return snapshot, nil
 	} else if errors.Is(err, store.ErrSchemaAhead) {
 		return ServingSnapshot{}, err
 	}
-	return prepare(ctx, request, true, false)
+	return s.prepareServingSnapshot(ctx, request, true, false)
 }
 
 func (s Service) prepareServingSnapshot(ctx context.Context, request Request, todayOnly, persist bool) (ServingSnapshot, error) {
-	return s.preparePublication(ctx, request, todayOnly, persist, nil)
-}
-
-func (s checkedDesktop) prepareServing(ctx context.Context, request Request, todayOnly, persist bool) (ServingSnapshot, error) {
 	for attempt := 0; attempt <= usage.MaxTreeReadRetries; attempt++ {
-		snapshot, err := s.preparePublication(ctx, request, todayOnly, persist, &s)
+		snapshot, err := s.preparePublication(ctx, request, todayOnly, persist)
 		if !errors.Is(err, ErrServingChanged) {
 			return snapshot, err
 		}
@@ -244,7 +176,7 @@ func (s checkedDesktop) prepareServing(ctx context.Context, request Request, tod
 	return ServingSnapshot{}, ErrServingChanged
 }
 
-func (s Service) preparePublication(ctx context.Context, request Request, todayOnly, persist bool, checked *checkedDesktop) (ServingSnapshot, error) {
+func (s Service) preparePublication(ctx context.Context, request Request, todayOnly, persist bool) (ServingSnapshot, error) {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
 		return ServingSnapshot{}, err
@@ -264,55 +196,17 @@ func (s Service) preparePublication(ctx context.Context, request Request, todayO
 	if err != nil {
 		return ServingSnapshot{}, err
 	}
-	var result Result
-	if checked != nil {
-		checked.StateRoot = root
-		result, err = checked.buildOnce(ctx, request, todayOnly)
-	} else if todayOnly {
-		result, err = s.BuildToday(ctx)
-	} else {
-		result, err = s.Build(ctx, request)
-	}
+	result, err := s.buildOnce(ctx, request, todayOnly)
 	if err != nil {
 		return ServingSnapshot{}, err
 	}
 	if result.usageErr != nil {
 		return ServingSnapshot{}, fmt.Errorf("prepare desktop usage and pricing: %w", result.usageErr)
 	}
-	var usageCoverage, sessionCoverage store.SourceCoverage
-	if checked != nil {
-		if result.inputs == nil || before != result.inputs.Generation {
-			return ServingSnapshot{}, ErrServingChanged
-		}
-		usageCoverage, sessionCoverage = result.coverage, result.inputs.SessionCoverage
-	} else {
-		core, err := store.OpenReadOnly(ctx, s.StateRoot)
-		if err != nil {
-			return ServingSnapshot{}, err
-		}
-		usageCoverage, err = core.ReadSourceCoverage(ctx)
-		core.Close()
-		if err != nil {
-			return ServingSnapshot{}, err
-		}
-		sessions, err := store.OpenSessionsReadOnly(ctx, s.StateRoot)
-		if err != nil {
-			return ServingSnapshot{}, err
-		}
-		sessionCoverage, err = sessions.ReadSourceCoverage(ctx)
-		sessions.Close()
-		if err != nil {
-			return ServingSnapshot{}, err
-		}
+	if result.inputs == nil || before != result.inputs.Generation {
+		return ServingSnapshot{}, ErrServingChanged
 	}
-	for _, coverage := range []store.SourceCoverage{usageCoverage, sessionCoverage} {
-		if coverage.State != "complete" {
-			result.warn(coverageWarning(coverage.State))
-		}
-	}
-	if usageCoverage.State != "complete" {
-		withholdUnprovenZero(&result, checked != nil)
-	}
+	usageCoverage, sessionCoverage := result.coverage, result.inputs.SessionCoverage
 	after, err := store.ReadServingGeneration(ctx, s.StateRoot)
 	if err != nil {
 		return ServingSnapshot{}, err
@@ -356,11 +250,8 @@ func (s Service) preparePublication(ctx context.Context, request Request, todayO
 	if err != nil {
 		return ServingSnapshot{}, err
 	}
-	var current func() bool
-	if checked != nil {
-		current = func() bool { return checked.currentPublication(ctx, prepared, result.inputs) }
-	}
-	if !persist && current != nil && !current() {
+	current := func() bool { return s.currentPublication(ctx, prepared, result.inputs) }
+	if !persist && !current() {
 		return ServingSnapshot{}, ErrServingChanged
 	}
 	if persist {
@@ -368,12 +259,8 @@ func (s Service) preparePublication(ctx context.Context, request Request, todayO
 			// Do not replace the last full, identity-valid publication with a
 			// narrower bootstrap while it remains readable. Empty/no-cache
 			// startups still persist each first usable partial publication.
-			read := s.ReadServingSnapshot
-			if checked != nil {
-				read = checked.readServing
-			}
-			if previous, err := read(ctx); err == nil && previous.Header.SessionPrepared {
-				if current != nil && !current() {
+			if previous, err := s.ReadServingSnapshot(ctx); err == nil && previous.Header.SessionPrepared {
+				if !current() {
 					return ServingSnapshot{}, ErrServingChanged
 				}
 				return prepared, nil
@@ -412,10 +299,6 @@ func encodePublication(snapshot ServingSnapshot, inputs *desktopInputs) ([]byte,
 	return contents, nil
 }
 
-func encodeServingDocument(body []byte) ([]byte, error) {
-	return encodePublicationBody(body, nil)
-}
-
 func encodePublicationBody(body []byte, inputs *desktopInputs) ([]byte, error) {
 	compiledPricing, err := usage.CompiledPricingVersion()
 	if err != nil {
@@ -437,7 +320,7 @@ func (d servingDocument) inputsChecksum() string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s checkedDesktop) publicationInputs(ctx context.Context) (*desktopInputs, error) {
+func (s Service) publicationInputs(ctx context.Context) (*desktopInputs, error) {
 	core, err := store.OpenReadOnly(ctx, s.StateRoot)
 	if err != nil {
 		return nil, err
@@ -446,7 +329,7 @@ func (s checkedDesktop) publicationInputs(ctx context.Context) (*desktopInputs, 
 	return s.desktopInputs(ctx, core)
 }
 
-func (s checkedDesktop) currentPublication(ctx context.Context, snapshot ServingSnapshot, expected *desktopInputs) bool {
+func (s Service) currentPublication(ctx context.Context, snapshot ServingSnapshot, expected *desktopInputs) bool {
 	inputs, err := s.publicationInputs(ctx)
 	if err != nil || !sameDesktopInputs(expected, inputs) {
 		return false
@@ -455,26 +338,15 @@ func (s checkedDesktop) currentPublication(ctx context.Context, snapshot Serving
 	return err == nil && s.validSnapshotTime(created, snapshot.Payload.Data.Pricing)
 }
 
-func (s checkedDesktop) readServing(ctx context.Context) (ServingSnapshot, error) {
-	return s.readPublication(ctx, s.publicationInputs)
-}
-
 func (s Service) ReadServingSnapshot(ctx context.Context) (ServingSnapshot, error) {
-	return s.readPublication(ctx, nil)
-}
-
-func (s Service) readPublication(ctx context.Context, capture func(context.Context) (*desktopInputs, error)) (ServingSnapshot, error) {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
 		return ServingSnapshot{}, err
 	}
 	s.StateRoot = root
-	var inputs *desktopInputs
-	if capture != nil {
-		inputs, err = capture(ctx)
-		if err != nil {
-			return ServingSnapshot{}, err
-		}
+	inputs, err := s.publicationInputs(ctx)
+	if err != nil {
+		return ServingSnapshot{}, err
 	}
 	reader, err := store.OpenServingGenerationReader(ctx, s.StateRoot)
 	if err != nil {
@@ -515,7 +387,7 @@ func (s Service) readPublication(ctx context.Context, capture func(context.Conte
 	if document.CompiledPricing != compiledPricing {
 		return ServingSnapshot{}, ErrServingInvalid
 	}
-	if (document.Inputs == nil) != (inputs == nil) || inputs != nil && document.InputChecksum != document.inputsChecksum() {
+	if document.Inputs == nil || document.InputChecksum != document.inputsChecksum() {
 		return ServingSnapshot{}, ErrServingInvalid
 	}
 	sum := sha256.Sum256(document.Body)
@@ -549,30 +421,25 @@ func (s Service) readPublication(ctx context.Context, capture func(context.Conte
 	if final.StateIdentity != identity.StateIdentity || final.CoreEpoch != identity.CoreEpoch || final.SessionEpoch != identity.SessionEpoch || final.CoreSchema != identity.CoreSchema || final.SessionSchema != identity.SessionSchema {
 		return ServingSnapshot{}, ErrServingInvalid
 	}
-	if old.UsageRevision != final.UsageRevision || old.SessionRevision != final.SessionRevision || old.CoreSchema != final.CoreSchema {
-		snapshot.Header.Freshness = "stale"
+	if identity != inputs.Generation || final != identity || header.UsageParserVersion != usage.ParserVersion ||
+		header.PricingRevision != old.UsageRevision || document.Inputs.Generation != old ||
+		header.DataObservedThrough != inputs.Usage.Coverage.ObservedAt ||
+		header.UsageCoverage != inputs.Usage.Coverage || header.SessionCoverage != inputs.SessionCoverage ||
+		!s.validSnapshotTime(generatedAt, snapshot.Payload.Data.Pricing) {
+		return ServingSnapshot{}, ErrServingInvalid
 	}
-	if valid, err := snapshot.Payload.Data.Pricing.ValidAt(now); err != nil || !valid {
-		snapshot.Header.Freshness = "stale"
+	expected := *document.Inputs
+	// Only the session revision may move. An identical index tree
+	// and coverage prove that today's usage and warnings still apply.
+	view := snapshot.Payload.Data.SessionScopeView
+	if inputs.SessionTree != "" && !header.SessionPrepared && !snapshot.Payload.Data.Sessions.Available && (view == nil || !view.Available) {
+		expected.Generation.SessionRevision = final.SessionRevision
 	}
-	if inputs != nil {
-		if identity != inputs.Generation || final != identity || header.UsageParserVersion != usage.ParserVersion ||
-			header.PricingRevision != old.UsageRevision || document.Inputs.Generation != old ||
-			header.DataObservedThrough != inputs.Usage.Coverage.ObservedAt ||
-			header.UsageCoverage != inputs.Usage.Coverage || header.SessionCoverage != inputs.SessionCoverage ||
-			!s.validSnapshotTime(generatedAt, snapshot.Payload.Data.Pricing) {
-			return ServingSnapshot{}, ErrServingInvalid
-		}
-		expected := *document.Inputs
-		// Only the session revision may move. An identical index tree
-		// and coverage prove that today's usage and warnings still apply.
-		view := snapshot.Payload.Data.SessionScopeView
-		if inputs.SessionTree != "" && !header.SessionPrepared && !snapshot.Payload.Data.Sessions.Available && (view == nil || !view.Available) {
-			expected.Generation.SessionRevision = final.SessionRevision
-		}
-		if expected != *inputs {
-			return ServingSnapshot{}, ErrServingInvalid
-		}
+	if expected != *inputs {
+		return ServingSnapshot{}, ErrServingInvalid
+	}
+	if old.SessionRevision != final.SessionRevision {
+		snapshot.Header.Freshness = "stale"
 	}
 	// The cached subscription can predate an identity invalidation even at
 	// the same schema. Only this section is disposable on reprojection failure.
@@ -583,14 +450,10 @@ func (s Service) readPublication(ctx context.Context, capture func(context.Conte
 			snapshot.Payload.Data.Subscription = sub
 		}
 	}
-	if inputs != nil {
-		after, err := capture(ctx)
-		if err != nil || !sameDesktopInputs(inputs, after) || !s.validSnapshotTime(generatedAt, snapshot.Payload.Data.Pricing) {
-			return ServingSnapshot{}, ErrServingInvalid
-		}
+	after, err := s.publicationInputs(ctx)
+	if err != nil || !sameDesktopInputs(inputs, after) || !s.validSnapshotTime(generatedAt, snapshot.Payload.Data.Pricing) {
+		return ServingSnapshot{}, ErrServingInvalid
 	}
-	// Revision differences retain readable, honestly dated data. Native consumers
-	// use the committed generation and coverage rather than treating it as fresh.
 	return snapshot, nil
 }
 

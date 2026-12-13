@@ -19,6 +19,8 @@ import (
 // Reductions share only the immutable planning snapshot. The serial writer
 // transfers receipts to the round after COMMIT, never on SAVEPOINT release.
 type GuardianRound struct {
+	rebuildWarnings                map[string]bool // non-nil only during explicit Rebuild
+	progress                       ScanProgress
 	service                        *Service
 	inventory                      Inventory
 	plan                           *codexProofPlan
@@ -86,13 +88,6 @@ func (r *GuardianRound) commit(ctx context.Context, tx *sql.Tx) error {
 	}
 	r.revision = next
 	return nil
-}
-
-func (r *GuardianRound) proofs() *codexProofPlan {
-	if r == nil {
-		return nil
-	}
-	return r.plan
 }
 
 func readGuardianHead(ctx context.Context, q usageQueryer) (guardianHead, error) {
@@ -266,6 +261,19 @@ func (r *GuardianRound) receipt(ctx context.Context, tx *sql.Tx, p *preparedSour
 }
 
 func (r *GuardianRound) committed(c guardianCommit) {
+	// Native conflicts commit independent steps without advancing the
+	// checkpoint. Rebuild must retry the source and exclude all its counts.
+	if r.rebuildWarnings != nil && c.stats["native_conflicts"] > 0 {
+		r.failRebuildSource(r.entries[c.path], errAntigravityEventConflict)
+		return
+	}
+	if _, seen := r.accepted[c.path]; !seen && r.service.Progress != nil {
+		r.progress.Processed++
+		if c.stats == nil {
+			r.progress.Skipped++
+		}
+		r.service.Progress.Update(r.progress)
+	}
 	r.accepted[c.path] = c.codexProofCommit
 	if len(c.ranges) > 0 {
 		r.plan.sources[c.path].ranges = c.ranges
@@ -334,6 +342,13 @@ func (r *GuardianRound) ScanBatch(ctx context.Context, s *Service, inv Inventory
 	if err != nil {
 		return err
 	}
+	if len(r.visited) == 0 && r.service.Progress != nil {
+		r.progress.Total = len(r.entries)
+		if r.inventory.ParserVersionReread {
+			r.progress.Reason = ParserVersionRereadReason
+		}
+		r.service.Progress.Update(r.progress)
+	}
 	if err = r.retainRemoved(ctx, inv.Removed); err != nil {
 		return err
 	}
@@ -364,19 +379,12 @@ func (r *GuardianRound) ScanBatch(ctx context.Context, s *Service, inv Inventory
 	if err = r.reuse(ctx, s, reuse); err != nil {
 		return err
 	}
-	err = s.scanSourcesInRound(ctx, work, r.failures, func(e InventoryEntry) bool { return decisions[e.Path].replay }, nil, r)
+	err = s.scanSourcesInRound(ctx, work, r.failures, func(e InventoryEntry) bool { return decisions[e.Path].replay }, r)
 	if err != nil {
 		if !ingest.IsSourceReadError(err) {
 			return err
 		}
 		r.issue(err)
-	}
-	if s.Progress != nil {
-		reason := ""
-		if batch.ParserVersionReread {
-			reason = ParserVersionRereadReason
-		}
-		s.Progress.Update(ScanProgress{Processed: len(batch.Entries), Skipped: len(reuse), Total: len(batch.Entries), Reason: reason})
 	}
 	return err
 }
@@ -936,7 +944,7 @@ func (r *GuardianRound) finish(ctx context.Context, rebuildFailed bool) (map[str
 		if r.inventory.PendingMissing || len(r.inventory.Removed) > 0 {
 			// Native replacements have been settled by digest. Only the ordinary
 			// hidden-source retry and tombstone transfer remain.
-			if err := s.finishMissingTransfers(ctx, r.inventory, nil); err != nil {
+			if err := s.finishMissingTransfers(ctx, r.inventory); err != nil {
 				return r.results, err
 			}
 		}
@@ -949,7 +957,7 @@ func (r *GuardianRound) finish(ctx context.Context, rebuildFailed bool) (map[str
 	return r.results, r.issues
 }
 
-func (s *Service) scanGuardian(ctx context.Context) (map[string]int, error) {
+func (s *Service) Scan(ctx context.Context) (map[string]int, error) {
 	if s.Progress != nil {
 		s.Progress.Start()
 		defer s.Progress.Stop()
@@ -958,10 +966,10 @@ func (s *Service) scanGuardian(ctx context.Context) (map[string]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.scanGuardianInventory(ctx, inv)
+	return s.ScanInventory(ctx, inv)
 }
 
-func (s *Service) scanGuardianInventory(ctx context.Context, inv Inventory) (map[string]int, error) {
+func (s *Service) ScanInventory(ctx context.Context, inv Inventory) (map[string]int, error) {
 	r, err := s.BeginGuardianRound(ctx, inv)
 	if err != nil {
 		return nil, err
@@ -972,9 +980,21 @@ func (s *Service) scanGuardianInventory(ctx context.Context, inv Inventory) (map
 	return r.FinalizeInventory(ctx)
 }
 
-// As in Rebuild, visit higher-priority paths first and keep a failed
+func (r *GuardianRound) failRebuildSource(e InventoryEntry, cause error) {
+	src := e.source()
+	issue := ingest.SourceFailure(src, cause)
+	r.failures.Remember(src, issue, r.service.Home, true)
+	r.issue(issue)
+	warning := "usage_source_rebuild_failed"
+	if errors.Is(cause, errUsageSourceChanged) || errors.Is(cause, ingest.ErrSourceChanged) {
+		warning = "usage_source_unstable"
+	}
+	r.rebuildWarnings[warning] = true
+}
+
+// Rebuild visits higher-priority paths first and keeps a failed
 // owner's committed row. The next ordinary scan must retry a failed replay.
-func (s *Service) rebuildGuardian(ctx context.Context) (map[string]int, []string, error) {
+func (s *Service) Rebuild(ctx context.Context) (map[string]int, []string, error) {
 	if s.Progress != nil {
 		s.Progress.Start()
 		defer s.Progress.Stop()
@@ -990,9 +1010,13 @@ func (s *Service) rebuildGuardian(ctx context.Context) (map[string]int, []string
 	if err = r.retainRemoved(ctx, inv.Removed); err != nil {
 		return nil, nil, err
 	}
-	warnings := map[string]bool{}
+	r.rebuildWarnings = map[string]bool{}
 	if r.issues != nil {
-		warnings["usage_source_rebuild_failed"] = true
+		r.rebuildWarnings["usage_source_rebuild_failed"] = true
+	}
+	if s.Progress != nil {
+		r.progress.Total = len(inv.Entries)
+		s.Progress.Update(r.progress)
 	}
 	writer := usageWriter{s: s, ctx: ctx, round: r}
 	defer writer.abort()
@@ -1007,24 +1031,15 @@ func (s *Service) rebuildGuardian(ctx context.Context) (map[string]int, []string
 		}
 		if readErr != nil {
 			writer.abort()
-			issue := ingest.SourceFailure(e.source(), readErr)
-			r.failures.Remember(e.source(), issue, s.Home, true)
-			r.issue(issue)
-			warning := "usage_source_rebuild_failed"
-			if errors.Is(readErr, errUsageSourceChanged) || errors.Is(readErr, ingest.ErrSourceChanged) {
-				warning = "usage_source_unstable"
-			}
-			warnings[warning] = true
-		} else if s.Progress != nil {
-			s.Progress.Update(ScanProgress{Processed: len(r.accepted), Total: len(inv.Entries)})
+			r.failRebuildSource(e, readErr)
 		}
 	}
-	out, err := r.finish(ctx, len(warnings) > 0)
+	out, err := r.finish(ctx, len(r.rebuildWarnings) > 0)
 	if ingest.IsSourceReadError(err) {
-		if len(warnings) == 0 {
-			warnings["usage_source_rebuild_failed"] = true
+		if len(r.rebuildWarnings) == 0 {
+			r.rebuildWarnings["usage_source_rebuild_failed"] = true
 		}
 		err = nil
 	}
-	return out, slices.Sorted(maps.Keys(warnings)), err
+	return out, slices.Sorted(maps.Keys(r.rebuildWarnings)), err
 }

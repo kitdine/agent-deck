@@ -112,17 +112,12 @@ func TestCodexLedgerMissingSourceReplacement(t *testing.T) {
 						rows[0].input != 100 || rows[0].cached != 10 || rows[0].output != 10 || rows[0].warning != "" {
 						t.Errorf("want one measured %s response for %s, got %+v", scope, owner, rows)
 					}
-					var owned, represented bool
-					var count int
-					if err := s.Store.DB.QueryRow(`SELECT e.source_path=?,
-json_array_length(f.facts_json,'$.codex_rollout.representations'),
-json_extract(f.facts_json,'$.codex_rollout.representations[0].Source')=?
-FROM usage_events e JOIN usage_request_facts f USING(event_key)`, path, path).Scan(&owned, &count, &represented); err != nil {
-						t.Fatal(err)
+					key := codexLedgerKey(codexDigest("response"), scope, owner)
+					if len(rows) != 1 || rows[0].key != key ||
+						identityCount(t, s, "SELECT COUNT(*) FROM usage_events WHERE event_key=? AND source_path=?", key, path) != 1 {
+						t.Fatalf("expected %s held by %s, got %+v", key, filepath.Base(path), rows)
 					}
-					if !owned || !represented || count != 1 {
-						t.Errorf("expected %s as sole source: owner matches=%t, representations=%d, first matches=%t", filepath.Base(path), owned, count, represented)
-					}
+					guardianGroup(t, s, false, 0)
 				}
 				if arrival == "later" {
 					scanFacts(t, s)
@@ -178,8 +173,7 @@ func TestCodexLedgerMismatchedGuardianKeepsHistory(t *testing.T) {
 				for _, path := range []string{old, requester} {
 					if got := identityCount(t, s, `SELECT count(*) FROM usage_request_facts f,
 json_each(f.facts_json,'$.codex_rollout.representations') r
-WHERE f.event_key=? AND json_array_length(f.facts_json,'$.codex_rollout.representations')=2
-AND json_extract(r.value,'$.Source')=?`, key, path); got != 1 {
+WHERE f.event_key=? AND json_extract(r.value,'$.Source')=?`, key, path); got != 1 {
 						t.Errorf("event %s: want both sources with exactly one %s representation", key, filepath.Base(path))
 					}
 				}

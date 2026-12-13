@@ -26,7 +26,7 @@ type codexReadSpan struct {
 }
 
 func (s *Service) projectedReader() usageReader {
-	return usageReader{Service: s, prepare: prepareCodexReadView}
+	return usageReader{Service: s}
 }
 
 func (s *Service) openProjectedPricingRead(ctx context.Context, cutoff time.Time) (*pricingRead, error) {

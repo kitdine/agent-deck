@@ -4233,7 +4233,7 @@ func openUsageReportStore(ctx context.Context, opts *commandOptions, storedOnly 
 }
 
 func newUsageCommand(opts *commandOptions) *cobra.Command {
-	return newUsageCommandWithReports(opts, readStoredUsageReport)
+	return newUsageCommandWithReports(opts, readProjectedUsageReport)
 }
 
 func newUsageCommandWithReports(opts *commandOptions, reports usageReportReader) *cobra.Command {

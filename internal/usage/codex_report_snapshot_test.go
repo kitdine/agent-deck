@@ -34,7 +34,7 @@ func TestGuardianReportReadCut(t *testing.T) {
 		}
 		selectRoute("first", at.Add(-time.Hour))
 		writeGuardianDispute(t, writer)
-		scanFacts(t, writer)
+		legacyFixture(t, writer)
 		selectRoute("second", at.Add(time.Hour))
 		later := at.AddDate(0, 0, 1)
 		plain := treeTokens(42, 0, 1)
@@ -42,7 +42,7 @@ func TestGuardianReportReadCut(t *testing.T) {
 			treeJSON(t, later.Format(time.RFC3339Nano), "event_msg", map[string]any{"type": "user_message", "message": "implement the cache"}),
 			codexPatch("edit", later.Add(time.Second).Format(time.RFC3339Nano), "/project/cache.go"),
 			strings.ReplaceAll(treeLegacy(t, plain, plain), treeAt, later.Add(2*time.Second).Format(time.RFC3339Nano)))
-		scanFacts(t, writer)
+		legacyFixture(t, writer)
 		db, err := store.OpenReadOnly(ctx, filepath.Join(filepath.Dir(writer.Home), "state"))
 		if err != nil {
 			t.Fatal(err)
@@ -55,10 +55,10 @@ func TestGuardianReportReadCut(t *testing.T) {
 			return nil, errors.New("unexpected rollout read")
 		}
 		options := StatsOptions{GroupBy: "day", Metric: "tokens", Location: time.UTC, Client: "codex", From: at, To: end}
-		// The normal pre-integration writer selects 200 and spans the switch.
+		// Standalone summary must match the same projected report.
 		prior, err := reader.Summary(ctx)
-		if err != nil || prior.Tokens["input_tokens"] != 242 {
-			t.Fatalf("physical control: %+v %v", prior, err)
+		if err != nil || prior.Tokens["input_tokens"] != 42 || !slices.Contains(prior.Warnings, codexResponseConflict) {
+			t.Fatalf("standalone projection: %+v %v", prior, err)
 		}
 		err = reader.ReadReport(ctx, end, &options, func(r *ReportSnapshot) error {
 			first, err := r.EarliestEventAt(ctx)

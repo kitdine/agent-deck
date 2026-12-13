@@ -12,7 +12,7 @@ import (
 // CompletedSampleValuation uses the same read as Tokens, pinned to the
 // generation returned by finish, even if a new measurement has started.
 func (s *Service) CompletedSampleValuation(ctx context.Context, client quota.Client, sessionID string, completion *quota.SampleCompletion) (*quota.ValuationResult, error) {
-	return s.storedReader().completedSampleValuation(ctx, client, sessionID, completion)
+	return s.projectedReader().completedSampleValuation(ctx, client, sessionID, completion)
 }
 
 func (s usageReader) completedSampleValuation(ctx context.Context, client quota.Client, sessionID string, completion *quota.SampleCompletion) (*quota.ValuationResult, error) {

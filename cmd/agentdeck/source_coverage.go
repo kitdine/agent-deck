@@ -79,39 +79,6 @@ func (q usageReportQuery) signals(window sessionorigin.Selection, sessions *usag
 	return usage.SignalOptions{Period: q.period, From: window.From, To: window.To, Client: q.stats.Client, Sessions: sessions}
 }
 
-// The current CLI retains its stored ledger and standalone reads until
-// all writers, readers and cache versions switch together.
-func readStoredUsageReport(ctx context.Context, q usageReportQuery) (usageCommandReport, error) {
-	s := q.service
-	window, err := q.window(ctx, s)
-	if err != nil {
-		return usageCommandReport{}, err
-	}
-	var result usageCommandReport
-	if q.stats == nil {
-		result.data, err = s.SummaryRange(ctx, window.From, window.To)
-	} else {
-		options, optionErr := q.options(window)
-		if optionErr != nil {
-			return usageCommandReport{}, optionErr
-		}
-		var report usage.StatsReport
-		report, err = s.Stats(ctx, options)
-		if err == nil && q.meta != nil {
-			var signals usage.SignalReport
-			signals, err = scopedSignals(ctx, q.opts, s.Store, q.meta.EffectiveScope, options.Client, window, q.meta, func(ctx context.Context, sessions *usage.SessionFilter) (usage.SignalReport, error) {
-				return s.Signals(ctx, q.signals(window, sessions))
-			})
-			report.Signals = &signals
-		}
-		result.data, result.warnings = report, report.Warnings
-	}
-	if err == nil && q.storedOnly {
-		result.coverage, err = s.Store.ReadSourceCoverage(ctx)
-	}
-	return result, err
-}
-
 // A session selection may retry its attachment. Each attempt owns a new
 // report, including the range, totals and coverage. No command output or
 // selection metadata is published by the transaction callback.

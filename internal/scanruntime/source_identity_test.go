@@ -99,14 +99,14 @@ func TestIdentityIncompleteInventoryCannotReportCompleted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err = db.AcceptInventory(ctx, "identity", 1, nil, time.Now()); err != nil {
+	if err = acceptDomainInventory(ctx, db, "identity", nil, false, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	err = finishUsageInventory(ctx, db, usage.New(db, home), "identity", false)
+	err = finishObservedInventory(ctx, db, "identity", false, false)
 	if !errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
 		t.Fatalf("inventory %v", err)
 	}
-	finishDomainInventory(db, "identity", err)
+	finishPendingObservation(db, "identity", err)
 	var state string
 	if err = db.DB.QueryRow(`SELECT state FROM inventory_runs WHERE inventory_id='identity'`).Scan(&state); err != nil || state != "partial" {
 		t.Fatalf("inventory state %q %v", state, err)
@@ -118,10 +118,10 @@ func TestIdentityIncompleteInventoryCannotReportCompleted(t *testing.T) {
 	if _, err = db.DB.Exec(`DELETE FROM usage_events; DELETE FROM usage_source_files`); err != nil {
 		t.Fatal(err)
 	}
-	if err = db.AcceptInventory(ctx, "recovery", 1, nil, time.Now()); err != nil {
+	if err = acceptDomainInventory(ctx, db, "recovery", nil, false, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err = finishUsageInventory(ctx, db, usage.New(db, home), "recovery", false); err != nil {
+	if err = finishObservedInventory(ctx, db, "recovery", false, false); err != nil {
 		t.Fatal(err)
 	}
 	if err = db.DB.QueryRow(`SELECT state FROM inventory_runs WHERE inventory_id='recovery'`).Scan(&state); err != nil || state != "complete" {

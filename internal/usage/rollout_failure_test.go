@@ -95,7 +95,12 @@ func TestFinalizedInventorySettlesOnlyWithoutRetries(t *testing.T) {
 		err     error
 		settled bool
 	}{{&ingest.SourceReadError{Err: syscall.EIO}, false}, {&ingest.SourceReadError{Reason: "rollout_invalid", Remembered: true}, true}} {
-		if err := s.FinalizeInventory(ctx, Inventory{Fingerprint: "next"}, row.err); err != nil {
+		r, err := s.BeginGuardianRound(ctx, Inventory{Fingerprint: "next"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.issue(row.err)
+		if _, err := r.FinalizeInventory(ctx); !errors.Is(err, row.err) {
 			t.Fatal(err)
 		}
 		if _, found, err := s.Store.Setting(ctx, "watch.fingerprint.usage"); err != nil || found != row.settled {
@@ -495,7 +500,15 @@ func TestScanReadsUnchangedSourceRebuildCouldNotOpen(t *testing.T) {
 					if round.Failures, err = s.Store.LoadSourceFailures(ctx, ingest.ConsumerUsage); err != nil {
 						t.Fatal(err)
 					}
-					inventory, err := round.PlanForCoordinator(ctx, coordinator)
+					inventory, err := round.Inventory(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					observation, err := round.BeginGuardianRound(ctx, inventory)
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = observation.PlanForCoordinator(ctx, round, inventory)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -506,7 +519,11 @@ func TestScanReadsUnchangedSourceRebuildCouldNotOpen(t *testing.T) {
 						t.Fatal(err)
 					}
 					coordinator.Start(ctx)
-					if _, err := round.ScanInventory(ctx, inventory); err != nil {
+					if err := observation.ScanBatch(ctx, round, inventory); err != nil {
+						t.Fatal(err)
+					}
+					coordinator.ConsumerDone(ingest.ConsumerUsage)
+					if _, err := observation.FinalizeInventory(ctx); err != nil {
 						t.Fatal(err)
 					}
 					if err := s.Store.SaveSourceFailures(ctx, ingest.ConsumerUsage, round.Failures, sources); err != nil {
@@ -644,13 +661,8 @@ func TestHiddenCopyTakesOverWhenSeenAgain(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, path := range inventory.Removed {
-					if err := s.retainMissingSource(ctx, path); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if err := s.FinalizeInventory(ctx, inventory, nil); err != nil {
-					t.Fatal(err)
+				if _, err := s.ScanInventory(ctx, inventory); ingest.NeedsRetry(err) == linked || err != nil && !ingest.IsSourceReadError(err) {
+					t.Fatalf("%v finalize err=%v", steps, err)
 				}
 			}
 		}
@@ -873,7 +885,11 @@ func TestMissingSourcesFinishWithoutHiddenSources(t *testing.T) {
 	if n := identityCount(t, s, `SELECT count(*) FROM usage_source_files WHERE changed_at=-1`); n != 1 {
 		t.Fatal("an unstable source ended the transfer")
 	}
-	if err := s.FinalizeInventory(ctx, Inventory{Removed: []string{path}}, nil); err != nil {
+	r, err := s.BeginGuardianRound(ctx, Inventory{Removed: []string{path}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.FinalizeInventory(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if n := identityCount(t, s, `SELECT count(*) FROM usage_source_files WHERE changed_at=-2`); n != 1 {

@@ -404,8 +404,7 @@ func checkGuardianNativeActivityWindow(t *testing.T, fractionTool, wholeTool str
 	})
 }
 
-// Old JSONL publication has a measured 200. The same checked-in scanner
-// stores no historical receipt proving that the requester met that execution.
+// Keep the execution disputed until a real source rewrite resolves it.
 func testGuardianCommandCoverage(t *testing.T) {
 	f := newGuardianCommandFixture(t, false)
 	requester, executor := guardianPair()
@@ -422,7 +421,7 @@ func testGuardianCommandCoverage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	put(parent, requester.lines(t))
+	put(parent, requester.lines(t)[:1])
 	writeChild := func(values ...int64) {
 		lines := executor.lines(t)[:1]
 		turn := "turn-" + executor.parent
@@ -440,8 +439,8 @@ func testGuardianCommandCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	physical, err := f.writer.Summary(ctx)
-	if err != nil || physical.Tokens["input_tokens"] != 200 {
-		t.Fatalf("old writer: %+v %v", physical, err)
+	if err != nil || physical.Counts["events"] != 0 || !slices.Contains(physical.Warnings, sessionTreeResponseConflict) {
+		t.Fatalf("unresolved execution: %+v %v", physical, err)
 	}
 	check := func(input int64, warning string, before func(string)) {
 		t.Helper()

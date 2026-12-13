@@ -3,9 +3,11 @@ package desktop
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -264,21 +266,22 @@ func TestSubscriptionServingOverlay(t *testing.T) {
 	projectionSQL(t, core, `DELETE FROM quota_windows_v2 WHERE client='claude';
 	INSERT INTO quota_envelopes_v2(client,context_generation,invalidated_at,invalidated_reason,capture_gate,failure,failure_detail,failure_observed_at)
 	VALUES('claude',2,'2026-10-12T12:00:00Z','context_changed','blocked','parse_failed','shape_invalid','2026-10-12T12:01:00Z')`)
-	for _, read := range []func() (ServingSnapshot, error){func() (ServingSnapshot, error) { return s.ReadServingSnapshot(ctx) }, func() (ServingSnapshot, error) { return s.ReadOrBootstrapServingSnapshot(ctx, req) }} {
-		recovered, err := read()
-		if err != nil {
-			t.Fatal(err)
-		}
-		c := subscriptionFor(t, recovered.Payload.Data.Subscription, "claude")
-		if recovered.Header.PublicationID != pub.Header.PublicationID || recovered.Header.Freshness != "stale" ||
-			c.QuotaContext == nil || c.QuotaContext.Reason != "context_changed" || c.Failure != nil || c.FailureDetail != nil ||
-			!reasonIs(c.ResetAllowanceReason, quota.ReasonNotReported) || len(c.Windows) != 0 {
-			t.Fatal("returned cached subscription", c)
-		}
+	if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
+		t.Fatalf("obsolete usage revision accepted: %v", err)
+	}
+	recovered, err := s.ReadOrBootstrapServingSnapshot(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := subscriptionFor(t, recovered.Payload.Data.Subscription, "claude")
+	if recovered.Header.PublicationID == pub.Header.PublicationID || recovered.Header.Freshness != "current" ||
+		changed.QuotaContext == nil || changed.QuotaContext.Reason != "context_changed" || changed.Failure != nil || changed.FailureDetail != nil ||
+		!reasonIs(changed.ResetAllowanceReason, quota.ReasonNotReported) || len(changed.Windows) != 0 {
+		t.Fatal("returned cached subscription", changed)
 	}
 	projectionSQL(t, core, `UPDATE quota_envelopes_v2 SET confirmed_generation=context_generation,invalidated_at='',invalidated_reason='',capture_gate='open',failure='',failure_detail='',source='claude_prose',observed_at='2026-10-12T12:03:00Z' WHERE client='claude';
 	INSERT INTO quota_windows_v2(client,window_key,source,observed_at,used_percent,resets_at,context_generation) VALUES('claude','five_hour','claude_prose','2026-10-12T12:03:00Z',11,'2026-10-12T13:00:00Z',2)`)
-	reconfirmed, err := s.ReadServingSnapshot(ctx)
+	reconfirmed, err := s.ReadOrBootstrapServingSnapshot(ctx, req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,12 +298,17 @@ func TestSubscriptionServingOverlay(t *testing.T) {
 	if invalid.Payload.Data.Subscription.Available || len(invalid.Payload.Data.Subscription.Clients) != 0 || invalid.Payload.Data.Subscription.Projection != nil {
 		t.Fatal("reused cached proof on read failure")
 	}
-	// All other payload fields retain their cached values.
+	// A fresh read reports the subscription failure. All other sections
+	// and warnings still belong to the same clock and inputs.
+	if !slices.Contains(invalid.Payload.Warnings, "subscription_unavailable") {
+		t.Fatal("missing subscription warning")
+	}
+	invalid.Payload.Warnings = slices.DeleteFunc(invalid.Payload.Warnings, func(w string) bool { return w == "subscription_unavailable" })
 	invalid.Payload.Data.Subscription = pub.Payload.Data.Subscription
-	a, _ := json.Marshal(invalid.Payload)
-	b, _ := json.Marshal(pub.Payload)
+	a, _ := json.MarshalIndent(invalid.Payload, "", "  ")
+	b, _ := json.MarshalIndent(pub.Payload, "", "  ")
 	if !reflect.DeepEqual(a, b) {
-		t.Fatal("failed projection changed the rest of the envelope")
+		t.Fatal("failed projection changed the rest of the envelope", firstDifference(string(b), string(a)))
 	}
 }
 

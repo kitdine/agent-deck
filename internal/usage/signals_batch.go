@@ -6,43 +6,25 @@ import (
 	"time"
 )
 
-// SignalsBatch shares event reads and pricing across a request's overlapping
-// ranges. It retains no state after the call and does not change ordinary
-// Signals callers. Workflow/tooling still use their existing scoped readers.
+// SignalsBatch shares one projected read across the requested ranges.
 func (s *Service) SignalsBatch(ctx context.Context, options []SignalOptions) ([]SignalReport, error) {
-	return s.signalsBatch(ctx, options, false)
+	var reports []SignalReport
+	err := s.readSignalReport(ctx, func(r *ReportSnapshot) (err error) {
+		reports, err = r.SignalsBatch(ctx, options)
+		return err
+	})
+	return reports, err
 }
 
 func (s *Service) ProjectedSignalsBatch(ctx context.Context, options []SignalOptions) ([]SignalReport, error) {
-	return s.signalsBatch(ctx, options, true)
-}
-
-func (s *Service) signalsBatch(ctx context.Context, options []SignalOptions, projected bool) ([]SignalReport, error) {
-	return s.signalReader().batch(ctx, options, func(from, to time.Time) ([]storedEvent, projectedPricing, error) {
-		if projected {
-			events, pricing, _, err := s.presentationInputs(ctx, from, to, s.now(), true)
-			return events, pricing, err
-		}
-		events, err := s.eventsRange(ctx, from, to, "", "")
-		if err != nil || len(events) == 0 {
-			return events, nil, err
-		}
-		read, err := s.openPricingRead(ctx, s.now())
-		if err != nil {
-			return nil, nil, err
-		}
-		// signalPrice uses the captured resolver and rules only. Release
-		// the connection before the standalone DB-backed signal queries.
-		defer read.tx.Rollback()
-		return events, read.signalPrice, nil
-	})
+	return s.SignalsBatch(ctx, options)
 }
 
 // SignalsBatch uses the report's projected calls, not a partition cache
 // whose coverage and generation might belong to a different snapshot.
 func (r *ReportSnapshot) SignalsBatch(ctx context.Context, options []SignalOptions) ([]SignalReport, error) {
 	return r.signalReader().batch(ctx, options, func(from, to time.Time) ([]storedEvent, projectedPricing, error) {
-		events, err := r.read.eventsRangeFiltered(ctx, from, to, "", "", false)
+		events, err := r.signalEvents(r.read.eventsRangeFiltered(ctx, from, to, "", "", false))
 		return events, r.read.signalPrice, err
 	})
 }

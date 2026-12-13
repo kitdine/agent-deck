@@ -2,12 +2,15 @@ package usage
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/store"
@@ -186,5 +189,144 @@ func TestAntigravityACPUsageCountsEachStepOnce(t *testing.T) {
 	changes, err := s.Scan(t.Context())
 	if changes["native_conflicts"] == 0 || totals() != "shared=2/30 pair=1/30" {
 		t.Errorf("conflicting replica: changes %v totals %s err %v", changes, totals(), err)
+	}
+}
+
+// Two ACP roots can report the same logical conversation. Rebuild must keep
+// independently verified steps, but cannot count or checkpoint a partial source.
+func TestAntigravityACPRebuildRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		rebuild, extraStep bool
+	}{
+		{name: "scan"},
+		{name: "rebuild", rebuild: true},
+		{name: "rebuild with independent step", rebuild: true, extraStep: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, home, state := t.Context(), t.TempDir(), t.TempDir()
+			var roots []string
+			first := fixture.Planner(1, 30, "")
+			second := fixture.Planner(2, 7, "")
+			for _, instance := range []string{acpUsageInstance, "fixtureinstancebravo"} {
+				root := fixture.ACPRoot(t, home, instance)
+				fixture.Row(t, fixture.Summary(t, root, false), "pair", "", "")
+				fixture.Log(t, root, "pair", platform.AntigravityPrimaryLog, first)
+				roots = append(roots, root)
+			}
+			open := func() *Service {
+				t.Helper()
+				db, err := store.Open(ctx, state)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { db.Close() })
+				return New(db, home)
+			}
+			s := open()
+			for range 2 {
+				scanFacts(t, s)
+			}
+			inventory := func() Inventory {
+				t.Helper()
+				inv, err := s.Inventory(ctx)
+				if err != nil || len(inv.Entries) != 1 {
+					t.Fatalf("inventory size=%d err=%v", len(inv.Entries), err)
+				}
+				return inv
+			}
+			prior := inventory()
+			path := prior.Entries[0].Path
+			watch := func() string {
+				t.Helper()
+				value, ok, err := s.Store.Setting(ctx, "watch.fingerprint.usage")
+				if err != nil || !ok {
+					t.Fatalf("watch fingerprint found=%t err=%v", ok, err)
+				}
+				return value
+			}
+			checkpoint := func() usageCheckpoint {
+				t.Helper()
+				cp, err := loadUsageCheckpoint(ctx, s.Store.DB, path)
+				if err != nil || !cp.found {
+					t.Fatalf("checkpoint found=%t err=%v", cp.found, err)
+				}
+				return cp
+			}
+			checkSteps := func(wantSecond bool) {
+				t.Helper()
+				var count, one, two int
+				err := s.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*),COUNT(CASE WHEN event_id='1' AND input_tokens=30 THEN 1 END),
+COUNT(CASE WHEN event_id='2' AND input_tokens=7 THEN 1 END) FROM usage_events WHERE client='antigravity' AND session_id='pair'`).Scan(&count, &one, &two)
+				if err != nil || one != 1 || count != one+two || two > 1 || (two == 1) != wantSecond {
+					t.Fatalf("steps=%d first30=%d second7=%d wantSecond=%t err=%v", count, one, two, wantSecond, err)
+				}
+			}
+			before := checkpoint()
+			checkSteps(false)
+			if watch() != prior.Fingerprint {
+				t.Fatal("initial scan did not settle")
+			}
+			conflict := fixture.Planner(1, 99, "")
+			if tc.extraStep {
+				fixture.Log(t, roots[0], "pair", platform.AntigravityPrimaryLog, first+second)
+				conflict += second
+			}
+			fixture.Log(t, roots[1], "pair", platform.AntigravityPrimaryLog, conflict)
+			if dirty := inventory(); dirty.Fingerprint == prior.Fingerprint || dirty.Entries[0].Path != path {
+				t.Fatal("expected a new generation of the same source")
+			}
+			retry := func() (bool, bool) {
+				t.Helper()
+				failures, err := s.Store.LoadSourceFailures(ctx, ingest.ConsumerUsage)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return failures.NeedsReplay(path), failures.NeedsRetry()
+			}
+			if tc.rebuild {
+				progress := &scanProgressRecorder{}
+				s.Progress = progress
+				stats, warnings, err := s.Rebuild(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				s = open()
+				replay, again := retry()
+				t.Logf("rebuild warnings=%v stats=%v progress=%v old_checkpoint=%t old_watch=%t replay=%t retry=%t", warnings, stats, progress.updates, checkpoint() == before, watch() == prior.Fingerprint, replay, again)
+				if len(warnings) != 1 || warnings[0] != "usage_source_rebuild_failed" || !replay || !again {
+					t.Errorf("expected partial rebuild with a persisted replay")
+				}
+				if !maps.Equal(stats, newScanResult(1)) || len(progress.updates) != 1 || progress.updates[0] != (ScanProgress{Total: 1}) {
+					t.Errorf("failed source counted as successful")
+				}
+			} else {
+				stats, err := s.Scan(ctx)
+				t.Logf("scan native_conflicts=%d retry=%t old_checkpoint=%t old_watch=%t", stats["native_conflicts"], ingest.NeedsRetry(err), checkpoint() == before, watch() == prior.Fingerprint)
+				if !errors.Is(err, errAntigravityEventConflict) || !ingest.NeedsRetry(err) || stats["native_conflicts"] != 1 {
+					t.Errorf("scan=%v err=%v", stats, err)
+				}
+			}
+			if checkpoint() != before || watch() != prior.Fingerprint {
+				t.Error("conflict settled a new generation")
+			}
+			checkSteps(tc.extraStep)
+			// Once both replicas agree the next ordinary scan must cover the
+			// source, clear its retry and avoid importing the same step twice.
+			for _, root := range roots {
+				fixture.Log(t, root, "pair", platform.AntigravityPrimaryLog, first+second)
+			}
+			recovered := inventory()
+			stats := scanFacts(t, s)
+			replay, again := retry()
+			checkSteps(true)
+			t.Logf("recovery imported=%d new_checkpoint=%t current_watch=%t replay=%t retry=%t", stats["imported"], checkpoint() != before, watch() == recovered.Fingerprint, replay, again)
+			if replay || again || checkpoint() == before || watch() != recovered.Fingerprint || stats["native_conflicts"] != 0 || tc.extraStep && stats["imported"] != 0 {
+				t.Fatal("source did not recover cleanly")
+			}
+		})
 	}
 }

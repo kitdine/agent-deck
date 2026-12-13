@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,7 +34,7 @@ func TestAntigravityReadBytesStayWithCoordinator(t *testing.T) {
 	entry := inventoryEntry(sources[0])
 	read := func(t *testing.T, coordinator *ingest.Coordinator) {
 		t.Helper()
-		p, err := service.prepareSource(t.Context(), entry, false, coordinator)
+		p, err := service.prepareSourceForPlan(t.Context(), entry, false, coordinator, codexReplayEvidence{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -446,17 +447,43 @@ func (log antigravityUsageLog) append(t *testing.T, physicalPath, suffix string)
 	}
 }
 
-func (log antigravityUsageLog) prepare(t *testing.T, wantBytes int, offsets ...int) *preparedSource {
+func (log antigravityUsageLog) inventory(t *testing.T) Inventory {
 	t.Helper()
 	inv, err := log.s.Inventory(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
+	return inv
+}
+
+func (log antigravityUsageLog) prepare(t *testing.T, wantBytes int, offsets ...int) *preparedSource {
+	t.Helper()
+	return log.prepareFrom(t, log.inventory(t), nil, wantBytes, offsets...)
+}
+
+// Freeze the observation before the fixture changes, and prepare the
+// publication against the same inventory and proof plan as the writer.
+func (log antigravityUsageLog) preparePublication(t *testing.T, wantBytes int, offsets ...int) (*preparedSource, *usageWriter) {
+	t.Helper()
+	inv := log.inventory(t)
+	round, err := log.s.BeginGuardianRound(t.Context(), inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := log.prepareFrom(t, inv, round.plan, wantBytes, offsets...)
+	if err := p.validate(); err != nil {
+		t.Fatalf("source invalid before fixture change: %v", err)
+	}
+	return p, &usageWriter{ctx: t.Context(), s: log.s, round: round}
+}
+
+func (log antigravityUsageLog) prepareFrom(t *testing.T, inv Inventory, plan *codexProofPlan, wantBytes int, offsets ...int) *preparedSource {
+	t.Helper()
 	for _, entry := range inv.Entries {
 		if entry.Path != log.path {
 			continue
 		}
-		p, err := log.s.prepareSource(t.Context(), entry, false, nil)
+		p, err := log.s.prepareSourceForPlan(t.Context(), entry, false, nil, codexReplayEvidence{}, plan)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -475,22 +502,29 @@ func (log antigravityUsageLog) prepare(t *testing.T, wantBytes int, offsets ...i
 	return nil
 }
 
+func (log antigravityUsageLog) checkRejectedPublication(t *testing.T, w *usageWriter, p *preparedSource) {
+	t.Helper()
+	committed, err := w.write(p, false)
+	failures := ingest.SourceFailures(err)
+	if committed || len(w.pending) != 0 || !ingest.IsSourceReadError(err) || !ingest.NeedsRetry(err) ||
+		len(failures) != 1 || failures[0].Client != ingest.Antigravity || failures[0].Path != log.path ||
+		!errors.Is(failures[0], ingest.ErrSourceChanged) {
+		t.Fatalf("expected retryable source change, got committed=%t pending=%d err=%v", committed, len(w.pending), err)
+	}
+}
+
 func TestAntigravityUsageRechecksLogAbsenceAtPublication(t *testing.T) {
-	ctx := t.Context()
 	data := fixture.Planner(1, 12, "")
 	log := newAntigravityUsageLog(t, data)
 	before := log.checkpoint(t)
 	if err := os.Remove(log.path); err != nil {
 		t.Fatal(err)
 	}
-	prepared := log.prepare(t, 0)
+	prepared, writer := log.preparePublication(t, 0)
+	defer writer.abort()
 	app := fixture.Roots(t, log.s.Home)[1]
 	orphan := fixture.Log(t, app, "cursor", platform.AntigravityPrimaryLog, fixture.Planner(2, 40, ""))
-	writer := usageWriter{s: log.s, ctx: ctx}
-	defer writer.abort()
-	if _, err := writer.write(prepared, false); !ingest.NeedsRetry(err) {
-		t.Fatalf("publication should retry after a log appears in another root: %v", err)
-	}
+	log.checkRejectedPublication(t, writer, prepared)
 	if err := writer.commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -599,19 +633,19 @@ func TestAntigravityUsageCursor(t *testing.T) {
 		log := newAntigravityUsageLog(t, first)
 		before := log.checkpoint(t)
 		log.append(t, log.path, suffix)
-		p := log.prepare(t, len(suffix), len(first))
+		p, w := log.preparePublication(t, len(suffix), len(first))
+		defer w.abort()
 		if _, err := log.summary.Exec("UPDATE conversation_summaries SET step_count=6"); err != nil {
 			t.Fatal(err)
 		}
-		w := &usageWriter{ctx: t.Context(), s: log.s}
-		_, err := w.write(p, false)
+		log.checkRejectedPublication(t, w, p)
 		w.abort()
-		if !ingest.IsSourceReadError(err) || log.checkpoint(t) != before {
-			t.Fatalf("expected a scoped failure preserving the committed checkpoint: %v", err)
+		if log.checkpoint(t) != before {
+			t.Fatal("stale publication changed the committed checkpoint")
 		}
-		var events int
-		if err := log.s.Store.DB.QueryRow("SELECT count(*) FROM usage_events").Scan(&events); err != nil || events != 1 {
-			t.Fatalf("stale publication left %d events: %v", events, err)
+		var events, original int
+		if err := log.s.Store.DB.QueryRow(`SELECT count(*), count(CASE WHEN session_id='cursor' AND event_id='1' AND input_tokens=12 THEN 1 END) FROM usage_events`).Scan(&events, &original); err != nil || events != 1 || original != 1 {
+			t.Fatalf("stale publication left %d events, %d original: %v", events, original, err)
 		}
 	})
 }

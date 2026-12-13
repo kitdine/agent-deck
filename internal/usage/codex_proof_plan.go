@@ -77,13 +77,12 @@ type codexPlanSource struct {
 }
 
 type codexPrefixEvidence struct {
-	rawTail   *codexRawTail
-	join      *codexRawJoin
-	expected  usageCheckpoint
-	proofTurn string
-	proof     *codexSourceProof
-	validate  func() error
-	replayed  bool
+	rawTail  *codexRawTail
+	join     *codexRawJoin
+	expected usageCheckpoint
+	proof    *codexSourceProof
+	validate func() error
+	replayed bool
 }
 
 type codexProofTarget struct {
@@ -689,8 +688,8 @@ func (src *codexPlanSource) capturePrefix(ctx context.Context, s *Service, next 
 }
 
 // Bind the speculative prefix to the exact checkpoint the writer can publish.
-// A metadata-only conversion retains the old cursor. An append can publish
-// the ordinary signal or the same signal with this capture's evidence.
+// A metadata-only conversion retains the old cursor. An append must match
+// the evidence-bearing signal actually published by this capture.
 func (item *preparedSource) retainPrefix(ctx context.Context, plan *codexProofPlan, captured *codexPrefixEvidence) error {
 	if err := captured.finishRaw(item.proof); err != nil {
 		return ingest.SourceFailure(item.entry.source(), err)
@@ -724,10 +723,9 @@ func (item *preparedSource) retainPrefix(ctx context.Context, plan *codexProofPl
 			return err
 		}
 		expected.cursor, expected.thread = item.cursor, item.thread
-		expected.session, expected.turn, expected.model = state.session, storedCodexTurn(state), state.model
+		expected.session, expected.turn, expected.model = state.session, item.proofTurn, state.model
 		expected.started = earlierSessionStart(item.priorStarted, state.startedAt)
 		expected.cumulative, expected.parserVersion = string(cumulative), ParserVersion
-		captured.proofTurn = item.proofTurn
 	}
 	captured.expected = expected
 	plan.sources[entry.Path].captured.Store(captured)
@@ -888,11 +886,7 @@ func (p *codexProofPlan) prepareSupplement(ctx context.Context, s *Service, src 
 		var replayed *codexSourceProof
 		var rawTail *codexRawTail
 		if cached != nil {
-			expected := cached.expected
-			if cached.proofTurn != "" && cached.proofTurn == c.turn {
-				expected.turn = cached.proofTurn
-			}
-			if expected != c {
+			if cached.expected != c {
 				return nil, changed()
 			}
 			item.validateCaptured = func() error { return ingest.SourceFailure(entry.source(), cached.validate()) }

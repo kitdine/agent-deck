@@ -173,19 +173,11 @@ type InvocationPricingRead struct {
 // PriceInvocations evaluates precisely the admitted events and returns the
 // quota handoff. Reporting uses the same reader inside its reducers.
 func (s *Service) PriceInvocations(ctx context.Context, filter InvocationPricingFilter) (InvocationPricingRead, error) {
-	return s.storedReader().priceInvocations(ctx, filter)
+	return s.projectedReader().priceInvocations(ctx, filter)
 }
 
-// Keep each consumer on a single snapshot, including a retry that recaptures
-// the tree. The entry point chooses the opener, never a persisted setting.
-type usageReader struct {
-	*Service
-	prepare func(context.Context, *pricingRead) error
-}
-
-func (s *Service) storedReader() usageReader {
-	return usageReader{Service: s}
-}
+// A retry that recaptures the tree also rebuilds the request projection.
+type usageReader struct{ *Service }
 
 func (s usageReader) open(ctx context.Context, cutoff time.Time) (*pricingRead, error) {
 	read, _, err := s.openWithTree(ctx, cutoff, false, 0, nil)
@@ -203,8 +195,8 @@ func (s usageReader) openWithTree(ctx context.Context, cutoff time.Time, tree bo
 	if tree {
 		view, err = s.readVerifiedTree(ctx, read, attempt, pinned)
 	}
-	if err == nil && s.prepare != nil {
-		err = s.prepare(ctx, read)
+	if err == nil {
+		err = prepareCodexReadView(ctx, read)
 	}
 	if err != nil {
 		read.tx.Rollback()
@@ -248,6 +240,20 @@ type pricingRead struct {
 
 // Provider history, request facts, and the catalog come from one read snapshot.
 func (s *Service) openPricingRead(ctx context.Context, cutoff time.Time) (*pricingRead, error) {
+	r, err := s.openEventRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.loadPricing(ctx, cutoff); err != nil {
+		r.tx.Rollback()
+		return nil, err
+	}
+	return r, nil
+}
+
+// Standalone signal queries may need only the projected occurrences.
+// Keep pricing on this same transaction when a selected call needs it.
+func (s *Service) openEventRead(ctx context.Context) (*pricingRead, error) {
 	tx, err := s.Store.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -269,21 +275,33 @@ func (s *Service) openPricingRead(ctx context.Context, cutoff time.Time) (*prici
 			return nil, err
 		}
 	}
-	timeline, err := store.ReadProviderTimeline(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	supported := schema >= store.PricingFactsSchemaVersion
-	resolver, err := loadReadPriceRows(ctx, tx, timeline)
-	if err != nil {
-		return nil, err
-	}
-	rules, err := loadInvocationRules(ctx, tx, cutoff, supported, resolver.billing.layers)
-	if err != nil {
-		return nil, err
-	}
 	success = true
-	return &pricingRead{tx: tx, resolver: resolver, rules: rules, supported: supported, revision: revision}, nil
+	return &pricingRead{tx: tx, supported: schema >= store.PricingFactsSchemaVersion, revision: revision}, nil
+}
+
+func (r *pricingRead) loadPricing(ctx context.Context, cutoff time.Time) error {
+	timeline, err := store.ReadProviderTimeline(ctx, r.tx)
+	if err != nil {
+		return err
+	}
+	r.resolver, err = loadReadPriceRows(ctx, r.tx, timeline)
+	if err != nil {
+		return err
+	}
+	r.rules, err = loadInvocationRules(ctx, r.tx, cutoff, r.supported, r.resolver.billing.layers)
+	return err
+}
+
+func (s *Service) openProjectedEvents(ctx context.Context) (*pricingRead, error) {
+	r, err := s.openEventRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := prepareCodexReadView(ctx, r); err != nil {
+		r.tx.Rollback()
+		return nil, err
+	}
+	return r, nil
 }
 
 func (r *pricingRead) price(event storedEvent, at time.Time) (eventAttribution, InvocationPricing, error) {

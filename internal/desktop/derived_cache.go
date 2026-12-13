@@ -26,9 +26,9 @@ const (
 	derivedSnapshotCacheFilename = "desktop-derived-cache.json"
 	derivedSnapshotCacheVersion  = 1
 	// derivedSnapshotCacheAlgorithmVersion changes when the same inputs
-	// produce a different payload. Version 4 carries the tree warnings that
-	// earlier payloads omitted, such as session_tree_response_conflict.
-	derivedSnapshotCacheAlgorithmVersion = 4
+	// produce a different payload. Version 5 includes the inputs of the
+	// projected usage report and its selected signals.
+	derivedSnapshotCacheAlgorithmVersion = 5
 	derivedSnapshotCacheMaxBytes         = 8 << 20
 	derivedSnapshotCacheLockWait         = time.Second
 )
@@ -187,20 +187,6 @@ func (s Service) derivedSnapshotCachePath() string {
 	return filepath.Join(s.StateRoot, derivedSnapshotCacheFilename)
 }
 
-func (s Service) derivedSnapshotPayload(ctx context.Context, core *store.Store, now time.Time) (derivedSnapshotCachePayload, error) {
-	service := usage.New(core, s.Home)
-	service.Now = func() time.Time { return now }
-	presentation, err := service.ProjectedPresentation(ctx, now, s.location())
-	if err != nil {
-		return derivedSnapshotCachePayload{}, err
-	}
-	workSignals, err := s.workSignalsSnapshotWithProjection(ctx, core, now, true)
-	if err != nil {
-		return derivedSnapshotCachePayload{}, err
-	}
-	return derivedPayload(presentation, workSignals), nil
-}
-
 func derivedPayload(presentation usage.PresentationReport, workSignals WorkSignalsSnapshot) derivedSnapshotCachePayload {
 	return derivedSnapshotCachePayload{
 		Presentation: presentation,
@@ -334,7 +320,11 @@ func parseDerivedSnapshotPriceBoundary(raw string) (time.Time, error) {
 }
 
 func (s Service) loadDerivedSnapshotCache(ctx context.Context, core *store.Store, now time.Time, wireVersion int) (derivedSnapshotCachePayload, bool) {
-	return s.loadDerivedSnapshotFor(ctx, core, now, wireVersion, nil)
+	inputs, err := s.desktopInputs(ctx, core)
+	if err != nil {
+		return derivedSnapshotCachePayload{}, false
+	}
+	return s.loadDerivedSnapshotFor(ctx, core, now, wireVersion, inputs)
 }
 
 func (s Service) loadDerivedSnapshotFor(ctx context.Context, core *store.Store, now time.Time, wireVersion int, inputs *desktopInputs) (derivedSnapshotCachePayload, bool) {
@@ -527,12 +517,8 @@ func cleanupDerivedSnapshotCacheTemps(directory string) error {
 // PublishDerivedSnapshotCache is the worker-only publisher. It never runs from
 // the read-only snapshot path and deliberately does not include session data.
 func (s Service) PublishDerivedSnapshotCache(ctx context.Context, wireVersion int) error {
-	return s.publishDerivedSnapshotCache(ctx, wireVersion, nil)
-}
-
-func (s checkedDesktop) publishDerived(ctx context.Context, wireVersion int) error {
 	for attempt := 0; ; attempt++ {
-		err := s.publishDerivedSnapshotCache(ctx, wireVersion, s.desktopInputs)
+		err := s.publishDerivedSnapshotCache(ctx, wireVersion)
 		if attempt == usage.MaxTreeReadRetries || (!errors.Is(err, ErrDerivedSnapshotCacheChanged) &&
 			!errors.Is(err, ErrServingChanged) && !errors.Is(err, store.ErrUsagePartitionChanged)) {
 			return err
@@ -540,9 +526,7 @@ func (s checkedDesktop) publishDerived(ctx context.Context, wireVersion int) err
 	}
 }
 
-type captureInputs func(context.Context, *store.Store) (*desktopInputs, error)
-
-func (s Service) publishDerivedSnapshotCache(ctx context.Context, wireVersion int, capture captureInputs) error {
+func (s Service) publishDerivedSnapshotCache(ctx context.Context, wireVersion int) error {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
 		return err
@@ -566,19 +550,13 @@ func (s Service) publishDerivedSnapshotCache(ctx context.Context, wireVersion in
 	if err != nil {
 		return err
 	}
-	observe := func() (*desktopInputs, error) {
-		if capture == nil {
-			return nil, nil
-		}
-		return capture(ctx, core)
-	}
 	if !current.Dirty {
-		inputs, err := observe()
+		inputs, err := s.desktopInputs(ctx, core)
 		if err != nil {
 			return err
 		}
 		if payload, found := s.loadDerivedSnapshotFor(ctx, core, now, wireVersion, inputs); found {
-			if final, err := observe(); err == nil && sameDesktopInputs(inputs, final) && (inputs == nil || s.validSnapshotTime(now, payload.Pricing)) {
+			if final, err := s.desktopInputs(ctx, core); err == nil && sameDesktopInputs(inputs, final) && s.validSnapshotTime(now, payload.Pricing) {
 				return nil
 			}
 			return ErrDerivedSnapshotCacheChanged
@@ -592,24 +570,18 @@ func (s Service) publishDerivedSnapshotCache(ctx context.Context, wireVersion in
 	if err != nil {
 		return err
 	}
-	beforeHeader.Inputs, err = observe()
+	beforeHeader.Inputs, err = s.desktopInputs(ctx, core)
 	if err != nil {
 		return err
 	}
-	var payload derivedSnapshotCachePayload
-	if beforeHeader.Inputs != nil {
-		var read checkedUsage
-		read, err = s.readCheckedUsage(ctx, core, now, false, true, beforeHeader.Inputs)
-		if err == nil {
-			err = read.signalErr
-		}
-		payload = read.payload
-	} else {
-		payload, err = s.derivedSnapshotPayload(ctx, core, now)
-	}
+	read, err := s.readCheckedUsage(ctx, core, now, false, true, beforeHeader.Inputs)
 	if err != nil {
 		return err
 	}
+	if read.signalErr != nil {
+		return read.signalErr
+	}
+	payload := read.payload
 	beforeDerivedSnapshotCacheGenerationRecheck(core)
 	after, err := core.DerivedSnapshotGeneration(ctx)
 	if err != nil {
@@ -623,17 +595,12 @@ func (s Service) publishDerivedSnapshotCache(ctx context.Context, wireVersion in
 	if err != nil {
 		return err
 	}
-	header.Inputs, err = observe()
+	header.Inputs, err = s.desktopInputs(ctx, core)
 	if err != nil {
 		return err
 	}
-	if beforeHeader.TreeIndex != header.TreeIndex || beforeHeader.Timezone != header.Timezone || beforeHeader.WindowStart != header.WindowStart || beforeHeader.WindowEnd != header.WindowEnd || !now.Before(parseDerivedSnapshotCacheValidUntil(beforeHeader)) {
+	if !derivedSnapshotCacheHeaderMatches(beforeHeader, header, now) || !s.validSnapshotTime(now, payload.Pricing) {
 		return ErrDerivedSnapshotCacheChanged
-	}
-	if capture != nil {
-		if !derivedSnapshotCacheHeaderMatches(beforeHeader, header, now) || !s.validSnapshotTime(now, payload.Pricing) {
-			return ErrDerivedSnapshotCacheChanged
-		}
 	}
 	contents, err := encodeDerivedSnapshotCache(header, payload)
 	if err != nil {
@@ -654,7 +621,7 @@ func (s Service) publishDerivedSnapshotCache(ctx context.Context, wireVersion in
 		_ = os.Remove(s.derivedSnapshotCachePath())
 		return ErrDerivedSnapshotCacheChanged
 	}
-	if finalInputs, err := observe(); err != nil || !sameDesktopInputs(header.Inputs, finalInputs) || capture != nil && !s.validSnapshotTime(now, payload.Pricing) {
+	if finalInputs, err := s.desktopInputs(ctx, core); err != nil || !sameDesktopInputs(header.Inputs, finalInputs) || !s.validSnapshotTime(now, payload.Pricing) {
 		_ = os.Remove(s.derivedSnapshotCachePath())
 		return ErrDerivedSnapshotCacheChanged
 	}

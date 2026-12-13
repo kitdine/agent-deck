@@ -177,6 +177,39 @@ func fixtureStateRoot(t *testing.T) string {
 	return root
 }
 
+// The deterministic complete fixtures have no external files to scan.
+// Their stored rows are final only after both domains close their inventory.
+func completeFixtureInventory(t *testing.T, root string) {
+	t.Helper()
+	ctx := t.Context()
+	core, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	index, err := store.OpenSessions(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	g, err := core.DerivedSnapshotGeneration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch, err := index.SessionIndexEpoch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for db, id := range map[*store.Store]int64{core: g.Epoch, index: epoch} {
+		if err := db.AcceptInventory(ctx, "complete", id, nil, fixtureNow); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.FinishInventory(ctx, "complete", "complete"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func buildFixtureResult(t *testing.T, root string) Result {
 	t.Helper()
 	result, err := (Service{RegistrationProbe: func(context.Context, bool) doctor.RegistrationDetails {
@@ -227,6 +260,7 @@ VALUES('fixture-codex-month','fixture-codex-month',0,0,'','codex-month',
 		{client: "claude", id: "claude-month", project: "/Users/example/private/notes", model: "claude-opus-5", first: "2026-07-25T09:00:00Z", last: "2026-07-25T10:00:00Z"},
 	})
 	seedQuota(t, root)
+	completeFixtureInventory(t, root)
 	if err := os.WriteFile(filepath.Join(root, "state.lock"), []byte("legacy-lock"), 0o600); err != nil {
 		t.Fatalf("WriteFile legacy state lock: %v", err)
 	}
@@ -279,6 +313,7 @@ func buildEmptyClientFixture(t *testing.T) string {
 	seedSessions(t, root, []sessionSeed{
 		{client: "codex", id: "codex-today", project: "/Users/example/private/agent-deck", model: "gpt-5", first: "2026-08-13T08:00:00Z", last: "2026-08-13T09:00:00Z"},
 	})
+	completeFixtureInventory(t, root)
 	return encodeFixture(t, buildFixtureResult(t, root))
 }
 

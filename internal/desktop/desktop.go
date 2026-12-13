@@ -271,10 +271,6 @@ type Result struct {
 	DerivedCacheHit bool
 }
 
-// checkedDesktop is the evidence reader used by the coordinated cutover.
-// It has no runtime selector and cannot publish legacy cache contents.
-type checkedDesktop struct{ Service }
-
 type checkedUsage struct {
 	payload   derivedSnapshotCachePayload
 	coverage  store.SourceCoverage
@@ -326,7 +322,7 @@ func selectedSignals(ctx context.Context, r *usage.ReportSnapshot, selected *ses
 // readScopeSignals is the standalone selection adapter. Reader.Select
 // verifies the selection vector around this callback. A full snapshot
 // already has a report and uses reportScopeSignals directly.
-func (s checkedDesktop) readScopeSignals(ctx context.Context, core *store.Store, now time.Time, window desktopPeriodRange, client string, filter *usage.SessionFilter) WorkSignalsSnapshot {
+func (s Service) readScopeSignals(ctx context.Context, core *store.Store, now time.Time, window desktopPeriodRange, client string, filter *usage.SessionFilter) WorkSignalsSnapshot {
 	var signals WorkSignalsSnapshot
 	err := usage.New(core, s.Home).ReadReport(ctx, now, nil, func(r *usage.ReportSnapshot) error {
 		var err error
@@ -402,7 +398,7 @@ func (s Service) readCheckedUsage(ctx context.Context, core *store.Store, now ti
 	return out, err
 }
 
-func (s checkedDesktop) build(ctx context.Context, request Request, todayOnly bool) (Result, error) {
+func (s Service) build(ctx context.Context, request Request, todayOnly bool) (Result, error) {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
 		return Result{}, err
@@ -420,7 +416,7 @@ func (s checkedDesktop) build(ctx context.Context, request Request, todayOnly bo
 	return Result{}, ErrServingChanged
 }
 
-func (s checkedDesktop) buildOnce(ctx context.Context, request Request, todayOnly bool) (Result, error) {
+func (s Service) buildOnce(ctx context.Context, request Request, todayOnly bool) (Result, error) {
 	now := s.now().UTC()
 	core, err := store.OpenReadOnly(ctx, s.StateRoot)
 	if err != nil {
@@ -480,7 +476,7 @@ func (s checkedDesktop) buildOnce(ctx context.Context, request Request, todayOnl
 		}
 		if coverage.State != "complete" {
 			result.warn(coverageWarning(coverage.State))
-			withholdUnprovenZero(&result, true)
+			withholdUnprovenZero(&result)
 		}
 	}
 	if inputs != nil && inputs.SessionCoverage.State != "complete" {
@@ -509,15 +505,16 @@ func (s checkedDesktop) buildOnce(ctx context.Context, request Request, todayOnl
 	return result, nil
 }
 
-func (s checkedDesktop) finishCheckedSnapshot(ctx context.Context, request Request, now time.Time, result *Result, scoped *selectedWorkSignals) error {
-	s.finishSnapshot(ctx, request, now, result)
+func (s Service) finishCheckedSnapshot(ctx context.Context, request Request, now time.Time, result *Result, scoped *selectedWorkSignals) error {
+	s.loadSessions(ctx, request.RecentLimit, now, result)
+	s.loadSessionScopeView(ctx, request.RecentLimit, now, result)
+	s.loadHealth(ctx, result)
+	sort.Strings(result.Warnings)
 	view := result.Snapshot.SessionScopeView
 	if view == nil || !view.Available {
 		return nil
 	}
-	// The pre-cutover adapter reads legacy signals. Discard them even on
-	// degraded paths where the report could not supply a replacement.
-	view.WorkSignals = emptyWorkSignalsSnapshot()
+	// Attach only signals read in the report transaction for this selection.
 	if scoped != nil {
 		if view.PublicationID == nil || *view.PublicationID != scoped.PublicationID {
 			return ErrServingChanged
@@ -536,38 +533,7 @@ func (s Service) validSnapshotTime(created time.Time, pricing *usage.PricingPres
 }
 
 func (s Service) Build(ctx context.Context, request Request) (Result, error) {
-	root, err := platform.GuardStateRoot(s.StateRoot)
-	if err != nil {
-		return Result{}, err
-	}
-	s.StateRoot = root
-	if err := request.Validate(); err != nil {
-		return Result{}, err
-	}
-	now := s.now().UTC()
-	result := s.initialResult(now, request.WireVersion)
-
-	core, err := store.OpenReadOnly(ctx, s.StateRoot)
-	if err != nil {
-		result.warn("provider_unavailable")
-		result.warn("usage_unavailable")
-		result.warn("subscription_unavailable")
-	} else {
-		s.loadProvider(ctx, core, &result)
-		if payload, cached := s.loadDerivedSnapshotCache(ctx, core, now, request.WireVersion); cached {
-			s.applyDerivedSnapshotPayload(now, &result, payload)
-			result.DerivedCacheHit = true
-		} else {
-			s.loadUsage(ctx, core, now, &result)
-			s.loadWorkSignals(ctx, core, now, &result)
-		}
-		s.loadSubscription(ctx, core, now, &result)
-		if closeErr := core.Close(); closeErr != nil {
-			result.warn("state_close_failed")
-		}
-	}
-	s.finishSnapshot(ctx, request, now, &result)
-	return result, nil
+	return s.build(ctx, request, false)
 }
 
 func (s Service) initialResult(now time.Time, wireVersion int) Result {
@@ -581,13 +547,6 @@ func (s Service) initialResult(now time.Time, wireVersion int) Result {
 		Health:        HealthSnapshot{Checks: []HealthCheck{}},
 		Subscription:  unavailableSubscription(),
 	}}
-}
-
-func (s Service) finishSnapshot(ctx context.Context, request Request, now time.Time, result *Result) {
-	s.loadSessions(ctx, request.RecentLimit, now, result)
-	s.loadSessionScopeView(ctx, request.RecentLimit, now, result)
-	s.loadHealth(ctx, result)
-	sort.Strings(result.Warnings)
 }
 
 // RefreshQuota runs architecture.md subscription-quota/C9's probe schedule
@@ -1014,26 +973,14 @@ func desktopPeriodRanges(now time.Time, location *time.Location) []desktopPeriod
 }
 
 func (s Service) loadWorkSignals(ctx context.Context, core *store.Store, now time.Time, result *Result) {
-	snapshot, err := s.workSignalsSnapshot(ctx, core, now)
+	service := usage.New(core, s.Home)
+	service.Now = func() time.Time { return now }
+	snapshot, err := s.readWorkSignals(ctx, now, service.SignalsBatch)
 	if err != nil {
 		result.warn("work_signals_unavailable")
 		return
 	}
 	result.Snapshot.Sessions.WorkSignals = snapshot
-}
-
-func (s Service) workSignalsSnapshot(ctx context.Context, core *store.Store, now time.Time) (WorkSignalsSnapshot, error) {
-	return s.workSignalsSnapshotWithProjection(ctx, core, now, false)
-}
-
-func (s Service) workSignalsSnapshotWithProjection(ctx context.Context, core *store.Store, now time.Time, projected bool) (WorkSignalsSnapshot, error) {
-	service := usage.New(core, s.Home)
-	service.Now = func() time.Time { return now }
-	loadReports := service.SignalsBatch
-	if projected {
-		loadReports = service.ProjectedSignalsBatch
-	}
-	return s.readWorkSignals(ctx, now, loadReports)
 }
 
 func (s Service) readWorkSignals(ctx context.Context, now time.Time, loadReports func(context.Context, []usage.SignalOptions) ([]usage.SignalReport, error)) (WorkSignalsSnapshot, error) {

@@ -22,7 +22,7 @@ func TestServingCoreSchemaCompatibility(t *testing.T) {
 	}
 }
 
-func TestServingClaudeLocalQuotaSchemaRetainsCompatiblePredecessors(t *testing.T) {
+func TestServingClaudeLocalQuotaSchemaRequiresEvidenceOnCompatiblePredecessors(t *testing.T) {
 	s, core, _ := newServingFixture(t)
 	seedServingUsage(t, s, core)
 	ctx := context.Background()
@@ -47,14 +47,10 @@ func TestServingClaudeLocalQuotaSchemaRetainsCompatiblePredecessors(t *testing.T
 		if err := writeServingSnapshot(s.StateRoot, retained); err != nil {
 			t.Fatal(err)
 		}
-		old, err := s.ReadServingSnapshot(ctx)
-		if err != nil || old.Header.PublicationID != full.Header.PublicationID || old.Header.Freshness != "stale" {
-			t.Fatalf("schema %d publication should remain readable and stale: %v", schema, err)
-		}
-		for _, client := range old.Payload.Data.Subscription.Clients {
-			if client.Plan != nil && *client.Plan == unsafePlan {
-				t.Fatalf("schema %d retained cached plan instead of reprojecting subscription", schema)
-			}
+		// Schema compatibility does not establish the usage inputs of
+		// earlier publications or authorize their subscription payload.
+		if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
+			t.Fatalf("schema %d without usage evidence was accepted: %v", schema, err)
 		}
 	}
 	// End at 36 so the bootstrap below must rebuild that publication.

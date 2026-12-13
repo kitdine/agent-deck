@@ -64,11 +64,13 @@ INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,inp
 		t.Fatal("All double counted a cross-day session or merged clients")
 	}
 	exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,source_path,source_offset) VALUES ('late','codex','shared','late','2026-10-31T22:30:00Z','gpt-5',7,'f',3)`)
-	check("late", 1)
+	// A serving revision can reprice any Codex partition, including
+	// ordinary calls outside the changed day. Claude remains independent.
+	check("late", 2)
 	exec(`UPDATE usage_events SET event_at='2026-11-01T05:30:00Z',model='unknown-new',input_tokens=101 WHERE event_key='a'`)
-	check("cross-day model rewrite", 2)
+	check("cross-day model rewrite", 3)
 	exec(`DELETE FROM usage_events WHERE source_path='g'`)
-	check("source removal", 1)
+	check("source removal", 4)
 	exec(`UPDATE usage_sessions SET started_at='2026-10-31T21:00:00Z' WHERE client='codex' AND session_id='shared'`)
 	check("session span", 3)
 	exec(`UPDATE model_prices SET prices_json=prices_json WHERE model='gpt-5'`)

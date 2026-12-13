@@ -370,6 +370,7 @@ func TestBuildReadsCompleteIsolatedSnapshot(t *testing.T) {
 		index.Close()
 		t.Fatalf("seed session metadata: %v", err)
 	}
+	completeFixtureInventory(t, root)
 	// The baseline below is a fully closed process state. Store.Close returns
 	// a lease. Drain idle readers before the final writable connections close
 	// so SQLite can remove its now-unused WAL sidecars itself.

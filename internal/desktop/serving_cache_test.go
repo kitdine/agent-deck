@@ -95,7 +95,7 @@ func TestServingSnapshotReadOnlyBootstrapAndTodayOracle(t *testing.T) {
 	}
 }
 
-func TestServingSnapshotRetainsRevisionStaleDataAndRejectsEpoch(t *testing.T) {
+func TestServingSnapshotRejectsUsageRevisionAndEpoch(t *testing.T) {
 	s, core, sessions := newServingFixture(t)
 	seedServingUsage(t, s, core)
 	ctx := context.Background()
@@ -106,9 +106,12 @@ func TestServingSnapshotRetainsRevisionStaleDataAndRejectsEpoch(t *testing.T) {
 	if err = core.SetSetting(ctx, "changed", "yes"); err != nil {
 		t.Fatal(err)
 	}
-	stale, err := s.ReadServingSnapshot(ctx)
-	if err != nil || stale.Header.PublicationID != before.Header.PublicationID || stale.Header.GeneratedAt != before.Header.GeneratedAt || stale.Header.Freshness != "stale" {
-		t.Fatalf("dirty revision discarded or redated valid data: %+v %v", stale.Header, err)
+	if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
+		t.Fatalf("obsolete usage revision was accepted: %v", err)
+	}
+	fresh, err := s.PublishServingSnapshot(ctx, Request{WireVersion: 1, RecentLimit: DefaultRecentLimit}, true)
+	if err != nil || fresh.Header.PublicationID == before.Header.PublicationID {
+		t.Fatalf("new usage generation not published: %v", err)
 	}
 	if _, err = store.MintSessionIndexEpoch(ctx, sessions.DB); err != nil {
 		t.Fatal(err)
@@ -118,7 +121,6 @@ func TestServingSnapshotRetainsRevisionStaleDataAndRejectsEpoch(t *testing.T) {
 	}
 }
 
-// The existing stale-revision test describes the pre-cutover reader.
 // A bootstrap has no recent-session rows. Indexing a Claude transcript
 // cannot change its Codex tree, but a changed core must invalidate it.
 func TestGuardianServingRevisionAndPricing(t *testing.T) {
@@ -126,8 +128,8 @@ func TestGuardianServingRevisionAndPricing(t *testing.T) {
 	request := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
 	service, core, sessions := newServingFixture(t)
 	seedServingUsage(t, service, core)
-	s := checkedDesktop{service}
-	if _, err := s.prepareServing(ctx, request, true, true); err != nil {
+	s := service
+	if _, err := s.PublishServingSnapshot(ctx, request, true); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(s.Home, ".claude", "projects", "fixture")
@@ -142,10 +144,10 @@ func TestGuardianServingRevisionAndPricing(t *testing.T) {
 	}
 	// The same home also contains a Codex rollout. Establish its index
 	// first, then change just the unrelated session.
-	if _, err := s.readServing(ctx); !errors.Is(err, ErrServingInvalid) {
+	if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
 		t.Fatalf("accepted a changed Codex index: %v", err)
 	}
-	before, err := s.prepareServing(ctx, request, true, true)
+	before, err := s.PublishServingSnapshot(ctx, request, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +157,7 @@ func TestGuardianServingRevisionAndPricing(t *testing.T) {
 	if _, err := session.Scan(ctx, sessions.DB, s.Home); err != nil {
 		t.Fatal(err)
 	}
-	stale, err := s.readServing(ctx)
+	stale, err := s.ReadServingSnapshot(ctx)
 	if err != nil || stale.Header.PublicationID != before.Header.PublicationID || stale.Header.GeneratedAt != before.Header.GeneratedAt ||
 		stale.Header.Freshness != "stale" || stale.Payload.Data.Usage.Tokens["input_tokens"] != 21 {
 		t.Fatalf("unrelated session revision lost its dated publication: %+v %v", stale.Header, err)
@@ -163,21 +165,21 @@ func TestGuardianServingRevisionAndPricing(t *testing.T) {
 	if err := core.SetSetting(ctx, "changed", "yes"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.readServing(ctx); !errors.Is(err, ErrServingInvalid) {
+	if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
 		t.Fatalf("accepted a changed usage generation: %v", err)
 	}
 	now := time.Date(2026, 10, 12, 23, 59, 30, 0, time.UTC)
 	s.Location = time.FixedZone("fixture", -4*60*60)
 	s.Now = func() time.Time { return now }
-	publication, err := s.prepareServing(ctx, request, true, true)
+	publication, err := s.PublishServingSnapshot(ctx, request, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Minute)
-	if _, err := s.readServing(ctx); !errors.Is(err, ErrServingInvalid) {
+	if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
 		t.Fatalf("expired pricing retained as stale: %v", err)
 	}
-	next, err := s.readOrBootstrap(ctx, request)
+	next, err := s.ReadOrBootstrapServingSnapshot(ctx, request)
 	if err != nil || next.Payload.Data.Pricing == nil || next.Payload.Data.Pricing.ValidUntil == publication.Payload.Data.Pricing.ValidUntil ||
 		next.Header.WindowStart != publication.Header.WindowStart || next.Header.PublicationID == publication.Header.PublicationID {
 		t.Fatalf("pricing refresh failed within one local day: %+v %v", next.Header, err)
@@ -438,6 +440,10 @@ func TestServingRequestPricingRefreshRetainsPreviousPublicationOnReadFailure(t *
 	if pricing == nil || pricing.RuleSet == "" || len(first.Payload.Data.Usage.Presentation.Scopes) != 4 {
 		t.Fatalf("pricing/legacy usage unavailable: %+v", first.Payload.Data.Pricing)
 	}
+	saved, err := os.ReadFile(filepath.Join(s.StateRoot, servingFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
 	dbErr := func() error {
 		_, err := core.DB.ExecContext(ctx, `INSERT INTO usage_request_facts(event_key,facts_json)
 SELECT event_key,'{malformed' FROM usage_events LIMIT 1
@@ -450,10 +456,11 @@ ON CONFLICT(event_key) DO UPDATE SET facts_json=excluded.facts_json`)
 	if _, err := s.PublishServingSnapshot(ctx, request, false); err == nil {
 		t.Fatal("failed pricing read replaced a usable publication")
 	}
-	retained, err := s.ReadServingSnapshot(ctx)
-	if err != nil || retained.Header.PublicationID != first.Header.PublicationID || retained.Header.Freshness != "stale" ||
-		!reflect.DeepEqual(retained.Payload.Data.Pricing, first.Payload.Data.Pricing) {
-		t.Fatalf("retained pricing publication was lost or relabeled: %+v (%v)", retained.Header, err)
+	if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
+		t.Fatalf("returned obsolete pricing after read failure: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(s.StateRoot, servingFilename)); err != nil || !reflect.DeepEqual(data, saved) {
+		t.Fatalf("failed refresh overwrote the publication: %v", err)
 	}
 	if _, err := core.DB.ExecContext(ctx, "DELETE FROM usage_request_facts"); err != nil {
 		t.Fatal(err)
@@ -465,7 +472,7 @@ ON CONFLICT(event_key) DO UPDATE SET facts_json=excluded.facts_json`)
 	}
 }
 
-func TestServingRequestPricingCutoffBecomesStaleWithoutChangingLocalDay(t *testing.T) {
+func TestServingRequestPricingCutoffInvalidatesWithinLocalDay(t *testing.T) {
 	s, core, _ := newServingFixture(t)
 	seedServingUsage(t, s, core)
 	ctx := context.Background()
@@ -478,9 +485,8 @@ func TestServingRequestPricingCutoffBecomesStaleWithoutChangingLocalDay(t *testi
 		t.Fatalf("initial publication = %+v (%v)", initial.Header, err)
 	}
 	now = now.Add(time.Minute)
-	retained, err := s.ReadServingSnapshot(ctx)
-	if err != nil || retained.Header.PublicationID != initial.Header.PublicationID || retained.Header.Freshness != "stale" {
-		t.Fatalf("cutoff expired but did not retain stale data: %+v (%v)", retained.Header, err)
+	if _, err = s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
+		t.Fatalf("obsolete pricing after cutoff: %v", err)
 	}
 	next, err := s.PublishServingSnapshot(ctx, request, true)
 	if err != nil || next.Payload.Data.Pricing == nil || next.Header.Freshness != "current" ||

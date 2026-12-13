@@ -90,7 +90,12 @@ func (s *Service) ActivityCostRange(ctx context.Context, from, to time.Time, cli
 // are therefore renormalized while cost and event counts remain the selected
 // turns' real values.
 func (s *Service) ActivityCostForScope(ctx context.Context, scope SignalScope) (ActivityCost, error) {
-	return s.signalReader().activityCostForScope(ctx, scope)
+	var result ActivityCost
+	err := s.readSignalReport(ctx, func(r *ReportSnapshot) (err error) {
+		result, err = r.signalReader().activityCostForScope(ctx, scope)
+		return err
+	})
+	return result, err
 }
 
 func (s signalRead) activityCostForScope(ctx context.Context, scope SignalScope) (ActivityCost, error) {
@@ -144,7 +149,12 @@ func (s signalRead) activityCostForScope(ctx context.Context, scope SignalScope)
 // one-sentence conversation turns and three long coding turns is a coding
 // session, and counting turns would call it a conversation.
 func (s *Service) SessionActivityCategory(ctx context.Context, client, sessionID string) (SessionCategory, error) {
-	return s.signalReader().sessionActivityCategory(ctx, client, sessionID)
+	var result SessionCategory
+	err := s.readSignalReport(ctx, func(r *ReportSnapshot) (err error) {
+		result, err = r.signalReader().sessionActivityCategory(ctx, client, sessionID)
+		return err
+	})
+	return result, err
 }
 
 func (s signalRead) sessionActivityCategory(ctx context.Context, client, sessionID string) (SessionCategory, error) {
@@ -245,18 +255,6 @@ func newActivityCostFold() activityCostFold {
 
 // Activity uses the same amount as the usage panel. An unattributed route
 // keeps the catalog amount; a confirmed route carries its recorded multiplier.
-func (s *Service) foldActivityCost(ctx context.Context, events []storedEvent, turns map[turnKey]turnCategory) (activityCostFold, error) {
-	if len(events) == 0 {
-		return newActivityCostFold(), nil
-	}
-	read, err := s.openPricingRead(ctx, s.now())
-	if err != nil {
-		return activityCostFold{}, err
-	}
-	defer read.tx.Rollback()
-	return read.foldActivityCost(ctx, events, turns)
-}
-
 func (read *pricingRead) foldActivityCost(ctx context.Context, events []storedEvent, turns map[turnKey]turnCategory) (activityCostFold, error) {
 	fold := newActivityCostFold()
 	for _, event := range events {

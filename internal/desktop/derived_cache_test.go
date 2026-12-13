@@ -6,11 +6,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/doctor"
 	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/usage"
 )
 
 func derivedCacheFixtureService(t *testing.T) (Service, string) {
@@ -62,7 +64,7 @@ func TestDerivedSnapshotCachePublishesAndReadOnlySnapshotReusesIt(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Partial || !result.DerivedCacheHit || !result.Snapshot.Usage.Available || len(result.Snapshot.Sessions.WorkSignals.Activity.Items) == 0 {
+	if !result.Partial || !slices.Contains(result.Warnings, "source_coverage_unknown") || !result.DerivedCacheHit || !result.Snapshot.Usage.Available || len(result.Snapshot.Sessions.WorkSignals.Activity.Items) == 0 {
 		t.Fatalf("cached snapshot=%#v", result)
 	}
 	if after := snapshotFileDigest(t, path); after != before {
@@ -149,8 +151,10 @@ func TestDerivedSnapshotCachePublisherRejectsConcurrentGenerationChange(t *testi
 	service, _ := derivedCacheFixtureService(t)
 	original := beforeDerivedSnapshotCacheGenerationRecheck
 	var writeErr error
+	var attempts int
 	beforeDerivedSnapshotCacheGenerationRecheck = func(core *store.Store) {
-		_, writeErr = core.DB.ExecContext(ctx, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash) VALUES('concurrent-source','concurrent',0,0,'')`)
+		attempts++
+		writeErr = core.MintDerivedSnapshotEpoch(ctx)
 	}
 	t.Cleanup(func() { beforeDerivedSnapshotCacheGenerationRecheck = original })
 
@@ -158,8 +162,8 @@ func TestDerivedSnapshotCachePublisherRejectsConcurrentGenerationChange(t *testi
 	if writeErr != nil {
 		t.Fatal(writeErr)
 	}
-	if !errors.Is(err, ErrDerivedSnapshotCacheChanged) {
-		t.Fatalf("concurrent publication error=%v", err)
+	if !errors.Is(err, ErrDerivedSnapshotCacheChanged) || attempts != usage.MaxTreeReadRetries+1 {
+		t.Fatalf("concurrent publication attempts=%d error=%v", attempts, err)
 	}
 	if _, statErr := os.Stat(service.derivedSnapshotCachePath()); !os.IsNotExist(statErr) {
 		t.Fatalf("concurrent publication left cache: %v", statErr)

@@ -43,7 +43,7 @@ func TestProjectedPresentationRejectsSupersededPlan(t *testing.T) {
 	if err := s.Store.CheckUsagePartitions(ctx, plan.from, plan.to, plan.partitions); err != nil {
 		t.Fatalf("the partition alone should still match: %v", err)
 	}
-	read, graph, err := s.storedReader().openWithTree(ctx, now, true, 0, nil)
+	read, graph, err := s.projectedReader().openWithTree(ctx, now, true, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,15 +75,15 @@ func TestGuardianPartitionDependencies(t *testing.T) {
 		}
 		selectProvider("first", "2", at.Add(-time.Hour))
 		writeGuardianDispute(t, s)
-		f.scan(t)
+		f.legacyFixture(t)
 		selectProvider("second", "3", at.Add(time.Hour))
 		count := treeTokens(42, 0, 1)
 		appendSource(t, treePath(s, "executor"), treeContext(t, "following", "origin", "gpt-5.4"),
 			strings.ReplaceAll(treeLegacy(t, count, count), treeAt, later.Format(time.RFC3339Nano)))
-		f.scan(t)
+		f.legacyFixture(t)
 		old, err := s.ProjectedPresentation(ctx, now, time.UTC)
-		if err != nil || old.Scopes[0].Periods.Items[1].Totals.InputTokens != 242 {
-			t.Fatalf("pre-evidence writer and partition: %v", err)
+		if err != nil || old.Scopes[0].Periods.Items[1].Totals.InputTokens != 42 || !slices.Contains(old.Summary.Warnings, codexResponseConflict) {
+			t.Fatalf("unproved stored winner leaked through the partition: %v", err)
 		}
 		s.Store.DB.SetMaxOpenConns(1)
 		read := func(reader *Service, incremental bool) PresentationReport {
@@ -130,8 +130,8 @@ func TestGuardianPartitionDependencies(t *testing.T) {
 			return full
 		}
 		gap := check(42, true)
-		if gap.Summary.ProviderCost == nil || valueString(gap.Summary.ProviderCost) == valueString(old.Summary.ProviderCost) {
-			t.Fatal("the old cross-provider span still priced the ordinary 42")
+		if gap.Summary.ProviderCost == nil || !reflect.DeepEqual(gap, old) {
+			t.Fatal("standalone partition and full projection differ")
 		}
 		oldFacts := storedFacts(t, s)
 		oldRows := treeLedger(t, s)
@@ -141,7 +141,7 @@ func TestGuardianPartitionDependencies(t *testing.T) {
 		}
 		// The same sources are revisited by the actual evidence writer.
 		// The physical winner and its counts were already 200.
-		if _, err := s.scanGuardian(ctx); err != nil {
+		if _, err := s.Scan(ctx); err != nil {
 			t.Fatal(err)
 		}
 		after, err := ReadPresentationDependencies(ctx, s.Store)
@@ -150,12 +150,12 @@ func TestGuardianPartitionDependencies(t *testing.T) {
 			t.Fatalf("expected changed evidence behind the same dirty winner: %+v -> %+v (%v)", before, after, err)
 		}
 		restored := check(242, false)
-		if valueString(restored.Summary.ProviderCost) != valueString(old.Summary.ProviderCost) {
-			t.Fatal("proof did not restore the original pricing of the next day's 42")
+		if valueString(restored.Summary.ProviderCost) == valueString(gap.Summary.ProviderCost) {
+			t.Fatal("proof did not reprice the next day's 42")
 		}
 		// A rewrite of the requester (not the carrier) withdraws the vote.
 		writeSource(t, treePath(s, "requester"), treeMeta(t, treeParent, treeParent, nil))
-		if _, err := s.scanGuardian(ctx); err != nil {
+		if _, err := s.Scan(ctx); err != nil {
 			t.Fatal(err)
 		}
 		withdrawn := check(42, true)
@@ -181,7 +181,7 @@ func TestGuardianPartitionDependencies(t *testing.T) {
 			}
 			return values
 		}
-		if _, err := s.scanGuardian(ctx); err != nil {
+		if _, err := s.Scan(ctx); err != nil {
 			t.Fatal(err)
 		}
 		prior := partitions()
@@ -223,7 +223,7 @@ func TestGuardianPartitionDependencies(t *testing.T) {
 			treeJSON(t, at.Format(time.RFC3339Nano), "event_msg", map[string]any{"type": "raw_response_completed", "response_id": "response",
 				"guardian": map[string]any{"parent_turn_id": "origin", "model": "gpt-5.4"}, "token_usage": token(200, nil)}))
 		now = moved.Add(time.Minute)
-		scanFacts(t, s)
+		legacyFixture(t, s)
 		if identityCount(t, s, `SELECT COUNT(*) FROM usage_events WHERE event_at=? AND input_tokens=0`, at.Format(time.RFC3339Nano)) != 1 ||
 			identityCount(t, s, `SELECT COUNT(*) FROM usage_events`) != 1 {
 			t.Fatalf("expected only the earlier physical conflict; rows=%v partitions=%v",

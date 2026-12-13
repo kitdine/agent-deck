@@ -21,7 +21,7 @@ import (
 // averages or medians are never added together.
 // Version 9 retains tree warnings and unmeasured response occurrences, which
 // earlier payloads dropped, so those payloads are rebuilt.
-const projectedEventAlgorithmVersion = 9
+const projectedEventAlgorithmVersion = 10
 
 type projectedEvent struct {
 	Pricing       *PricingReport `json:"request_pricing"`
@@ -155,7 +155,7 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 			return nil, nil, presentationPricingWindow{}, err
 		}
 	}
-	read, graph, err := s.storedReader().openWithTree(ctx, now.UTC(), true, attempt, nil)
+	read, graph, err := s.projectedReader().openWithTree(ctx, now.UTC(), true, attempt, nil)
 	if err != nil {
 		return nil, nil, presentationPricingWindow{}, err
 	}

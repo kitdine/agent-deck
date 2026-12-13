@@ -180,7 +180,7 @@ func TestGuardianRawBeforeNextCopyAcrossAppend(t *testing.T) {
 				slices.Sort(raws)
 				out := codexSettlement{Groups: sw.Snapshot.Groups}
 				votes := settlementVotes(out, codexRawVote, codexConfirmed)
-				got, err := s.projectedReader().priceInvocations(ctx, InvocationPricingFilter{Client: "codex"})
+				got, err := s.PriceInvocations(ctx, InvocationPricingFilter{Client: "codex"})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -211,7 +211,7 @@ func TestGuardianRawBeforeNextCopyAcrossAppend(t *testing.T) {
 			}
 			if mode == "append" {
 				writeSource(t, child, lines...)
-				if _, err := s.scanGuardian(ctx); err != nil {
+				if _, err := s.Scan(ctx); err != nil {
 					t.Fatal(err)
 				}
 				check("prefix", false)
@@ -219,11 +219,11 @@ func TestGuardianRawBeforeNextCopyAcrossAppend(t *testing.T) {
 			} else {
 				writeSource(t, child, append(slices.Clone(lines), copy200)...)
 			}
-			if changes, err := s.scanGuardian(ctx); err != nil || changes["source_resets"] != 0 {
+			if changes, err := s.Scan(ctx); err != nil || changes["source_resets"] != 0 {
 				t.Fatalf("scan=%v err=%v", changes, err)
 			}
 			check("scan", true)
-			if _, warnings, err := s.rebuildGuardian(ctx); err != nil || len(warnings) != 0 {
+			if _, warnings, err := s.Rebuild(ctx); err != nil || len(warnings) != 0 {
 				t.Fatalf("rebuild warnings=%v err=%v", warnings, err)
 			}
 			check("rebuild", true)

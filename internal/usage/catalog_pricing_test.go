@@ -636,14 +636,26 @@ func scanUsageWithSharedPlan(t *testing.T, s *Service) map[string]int {
 	if err := coord.AbandonPlan(ingest.ConsumerSession); err != nil {
 		t.Fatal(err)
 	}
-	plan, err := s.PlanForCoordinator(ctx, coord)
+	inv, err := s.Inventory(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Coordinator = coord
-	defer func() { s.Coordinator = nil }()
+	observation, err := s.BeginGuardianRound(ctx, inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := New(s.Store, s.Home)
+	batch.Coordinator, batch.Failures = coord, observation.failures
+	if err := observation.PlanForCoordinator(ctx, batch, inv); err != nil {
+		t.Fatal(err)
+	}
 	coord.Start(ctx)
-	got, err := s.ScanInventory(ctx, plan)
+	err = observation.ScanBatch(ctx, batch, inv)
+	coord.ConsumerDone(ingest.ConsumerUsage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := observation.FinalizeInventory(ctx)
 	if err != nil {
 		t.Fatalf("shared scan = %v, %v", got, err)
 	}

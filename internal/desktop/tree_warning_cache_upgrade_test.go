@@ -10,11 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/doctor"
 	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/usage"
 )
 
 // The desktop caches written before tree warnings reached the usage overview
@@ -102,6 +104,7 @@ func treeWarninglessServing(t *testing.T, path string, content int) {
 	document.Body = withoutTreeConflict(t, document.Body)
 	sum := sha256.Sum256(document.Body)
 	document.Checksum, document.ContentVersion = hex.EncodeToString(sum[:]), content
+	document.InputChecksum = document.inputsChecksum()
 	if raw, err = json.Marshal(document); err != nil {
 		t.Fatal(err)
 	}
@@ -137,12 +140,24 @@ func TestDesktopCachesWithoutTreeWarningsAreRebuilt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// The settled ledger keeps a conflicting response as an
-			// unmeasured occurrence that carries only its warning.
-			_, err = core.DB.ExecContext(ctx, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,source_path,source_offset)
-VALUES('codex:response:fixture','codex','conflict','turn','2026-08-13T09:00:00Z','','fixture',10);
-INSERT INTO usage_request_facts(event_key,facts_json) VALUES('codex:response:fixture',
-'{"source":"codex_jsonl","association":"rollout_response","codex_rollout":{"scope":"execution","measured":false,"warning":"session_tree_response_conflict"}}');`)
+			// Publish the unmeasured occurrence through the actual scanner.
+			dir := filepath.Join(filepath.Dir(root), ".codex", "sessions")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			const id = "8199b283-4635-4e6a-acb0-be35e3af2602"
+			const at = "2026-08-13T09:00:00Z"
+			lines := []string{
+				`{"timestamp":"` + at + `","type":"session_meta","payload":{"id":"` + id + `","session_id":"` + id + `"}}`,
+				`{"timestamp":"` + at + `","type":"turn_context","payload":{"turn_id":"turn","model":"gpt-5"}}`,
+			}
+			for _, input := range []string{"100", "200"} {
+				lines = append(lines, `{"timestamp":"`+at+`","type":"token_usage_record","payload":{"thread_id":"`+id+`","session_id":"`+id+`","turn_id":"turn","root_turn_id":"turn","response_id":"same","model":"gpt-5","usage":{"input_tokens":`+input+`,"output_tokens":10}}}`)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "conflict.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err = usage.New(core, filepath.Dir(root)).Scan(ctx)
 			if closeErr := core.Close(); err == nil {
 				err = closeErr
 			}

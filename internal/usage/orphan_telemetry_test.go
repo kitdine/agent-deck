@@ -20,7 +20,7 @@ func TestFinalizingMissingSourcesKeepsUnregisteredJSONLAndTelemetryFacts(t *test
 			t.Fatal(err)
 		}
 	}
-	if err := New(database, t.TempDir()).finishMissingSources(ctx, Inventory{}); err != nil {
+	if err := New(database, t.TempDir()).finishMissingTransfers(ctx, Inventory{}); err != nil {
 		t.Fatal(err)
 	}
 	var kept []string

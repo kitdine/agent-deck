@@ -478,7 +478,7 @@ func TestGuardianRunBindingMigration(t *testing.T) {
 		f := newLedgerSwapFixture(t)
 		run := f.start(t, 1, "first", "2")
 		b := f.write(t, "child", guardianChildLines(t, treeChild, treeParent, "response", "origin", 100)...)
-		scanFacts(t, f.s)
+		legacyFixture(t, f.s)
 		f.end(t, run)
 		identityExec(t, f.s, "UPDATE usage_events SET run_id=? WHERE event_key=?", run, execution)
 		// Start at the real pre-evidence writer with its source still
@@ -499,8 +499,17 @@ func TestGuardianRunBindingMigration(t *testing.T) {
 				t.Fatalf("dispute counted or bound: %+v", rows)
 			}
 			f.checkSessions(t)
-			got, err := f.s.PriceInvocations(t.Context(), InvocationPricingFilter{Client: "codex"})
-			if err != nil || len(got.Invocations) != 0 {
+			// This swap fixture supplies members outside a source transaction.
+			// Its cursor still describes the prefix before the append, so check
+			// the transaction's physical invocation set here. The integrated
+			// lifecycle covers pricing after the actual checkpoint commits.
+			read, err := f.s.openPricingRead(t.Context(), f.s.now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer read.tx.Rollback()
+			got, err := read.events(t.Context(), "codex", "")
+			if err != nil || len(got) != 0 {
 				t.Fatalf("dispute charged: %+v %v", got, err)
 			}
 		}
@@ -631,7 +640,8 @@ func TestGuardianLedgerRevokedRunBinding(t *testing.T) {
 	if err != nil || len(inv.Entries) != 1 {
 		t.Fatalf("rewrite inventory: %v %v", inv, err)
 	}
-	p, err := f.s.prepareSource(ctx, inv.Entries[0], false, nil)
+	_, plan := proofInventory(t, f.s)
+	p, err := f.s.prepareSourceForPlan(ctx, inv.Entries[0], false, nil, codexReplayEvidence{}, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -643,7 +653,12 @@ func TestGuardianLedgerRevokedRunBinding(t *testing.T) {
 	if _, err := tx.ExecContext(ctx, "DELETE FROM usage_run_sources WHERE path=?", b); err != nil {
 		t.Fatal(err)
 	}
-	if err := publishCodexResponses(ctx, tx, p, map[string][2]string{}); err != nil {
+	before, err := codexLedgerGroups(ctx, tx, []string{f.digest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := p.proof.Members[f.digest][0].Candidate
+	if err := publishCodexLedger(ctx, tx, before[f.digest], settleCodexResponse(f.digest, []codexResponseCandidate{event}), map[string][2]string{}, p.r); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {

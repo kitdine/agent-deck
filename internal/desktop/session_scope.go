@@ -159,7 +159,7 @@ func (s Service) SessionScopeView(ctx context.Context, request SessionScopeReque
 	if coreErr == nil {
 		defer core.Close()
 	}
-	return s.sessionScopeView(ctx, core, coreErr, readSessionScopeDefault(ctx, core, coreErr), request, now, nil), nil
+	return s.sessionScopeView(ctx, core, coreErr, readSessionScopeDefault(ctx, core, coreErr), request, now, nil, s.readScopeSignals), nil
 }
 
 // SessionScopeBatchClients and SessionScopeBatchPeriods are every client and
@@ -264,7 +264,7 @@ func (s Service) sessionScopeBatch(ctx context.Context, request SessionScopeRequ
 				sessionScopeBatchObserver(len(batch.Views))
 			}
 			request.Client, request.Period = client, period
-			view := s.sessionScopeView(ctx, core, coreErr, readSessionScopeDefault(ctx, core, coreErr), request, now, verify)
+			view := s.sessionScopeView(ctx, core, coreErr, readSessionScopeDefault(ctx, core, coreErr), request, now, verify, s.readScopeSignals)
 			if request.GenerationID == "" && view.Available && view.GenerationID != nil {
 				request.GenerationID = *view.GenerationID
 			}
@@ -382,7 +382,7 @@ func (s Service) loadSessionScopeView(ctx context.Context, limit int, now time.T
 			view = unavailableSessionScopeView(defaults, nil, SessionScopeReasonDefaultUnconfirmed)
 			break
 		}
-		view = s.sessionScopeView(ctx, core, coreErr, defaults, request, now, nil)
+		view = s.sessionScopeView(ctx, core, coreErr, defaults, request, now, nil, nil)
 		if !view.Available || sameDefaultScope(view.Default, defaults) {
 			break
 		}
@@ -414,7 +414,9 @@ func (r SessionScopeRequest) selection() *SessionScopeSelection {
 
 // sessionScopeView reads one view. verify, when non-nil, replaces the
 // selection's default verification; a single view leaves it nil.
-func (s Service) sessionScopeView(ctx context.Context, core *store.Store, coreErr error, defaults sessionorigin.DefaultScope, request SessionScopeRequest, now time.Time, verify func(context.Context) (store.ServingGeneration, error)) SessionScopeView {
+type scopeSignalReader func(context.Context, *store.Store, time.Time, desktopPeriodRange, string, *usage.SessionFilter) WorkSignalsSnapshot
+
+func (s Service) sessionScopeView(ctx context.Context, core *store.Store, coreErr error, defaults sessionorigin.DefaultScope, request SessionScopeRequest, now time.Time, verify func(context.Context) (store.ServingGeneration, error), readSignals scopeSignalReader) SessionScopeView {
 	selection := request.selection()
 	var window desktopPeriodRange
 	for _, candidate := range desktopPeriodRanges(now, s.location()) {
@@ -445,7 +447,9 @@ func (s Service) sessionScopeView(ctx context.Context, core *store.Store, coreEr
 			if !defaults.Confirmed {
 				return fmt.Errorf("%w: default scope unavailable", sessionorigin.ErrClassificationUnavailable)
 			}
-			signals = s.scopedWorkSignals(ctx, core, now, window, request.Client, selected.SessionFilter())
+			if readSignals != nil {
+				signals = readSignals(ctx, core, now, window, request.Client, selected.SessionFilter())
+			}
 			return nil
 		})
 	case coreDatabaseAbsent(s.StateRoot):
@@ -511,35 +515,6 @@ func (s Service) sessionScopeView(ctx context.Context, core *store.Store, coreEr
 	}
 }
 
-// scopedWorkSignals reads the selection's three signal families restricted to
-// its sessions. Each family is available exactly when its own report is; a
-// read failure leaves all three unavailable rather than reporting zeros.
-func (s Service) scopedWorkSignals(ctx context.Context, core *store.Store, now time.Time, window desktopPeriodRange, client string, filter *usage.SessionFilter) WorkSignalsSnapshot {
-	service := usage.New(core, s.Home)
-	service.Now = func() time.Time { return now }
-	clientFilter := client
-	if client == "all" {
-		clientFilter = ""
-	}
-	reports, err := service.SignalsBatch(ctx, []usage.SignalOptions{{
-		Period: window.name, From: window.start, To: window.end, Client: clientFilter, IncludeSub: true, Sessions: filter,
-	}})
-	if err != nil || len(reports) != 1 {
-		return emptyWorkSignalsSnapshot()
-	}
-	snapshot := emptyWorkSignalsSnapshot()
-	report := reports[0]
-	snapshot.Activity.Available = report.Activity != nil && report.Activity.Available
-	snapshot.Workflow.Available = report.Workflow != nil && report.Workflow.Available
-	snapshot.Tooling.Available = report.Tooling != nil && report.Tooling.Available
-	if err := appendWorkSignalReport(&snapshot, window.name, client, report); err != nil {
-		return emptyWorkSignalsSnapshot()
-	}
-	return snapshot
-}
-
-// coreDatabaseAbsent reports a core file that was never created, which is a
-// confirmed empty classification state rather than a read failure.
 func coreDatabaseAbsent(stateRoot string) bool {
 	_, err := os.Lstat(filepath.Join(stateRoot, "agentdeck.sqlite3"))
 	return errors.Is(err, os.ErrNotExist)

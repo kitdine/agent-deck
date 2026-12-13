@@ -43,7 +43,7 @@ func guardianGroup(t *testing.T, s *Service, pending bool, votes int) {
 // As in TestScanAcceptsContinuousAppendAfterInventorySnapshot, the
 // inventory is finite even though the same rollout keeps growing.
 func TestGuardianCapturedAppend(t *testing.T) {
-	for _, mode := range []string{"ordinary", "round", "round reuse"} {
+	for _, mode := range []string{"ordinary", "round reuse"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			s := identityService(t)
@@ -54,7 +54,7 @@ func TestGuardianCapturedAppend(t *testing.T) {
 			if mode == "round reuse" {
 				// TestStableInventoryCheckpointDoesNotSwallowConcurrentAppend
 				// also captures an already indexed, unchanged source.
-				if _, err := s.scanGuardian(ctx); err != nil {
+				if _, err := s.Scan(ctx); err != nil {
 					t.Fatal(err)
 				}
 				wantImported = 0
@@ -64,11 +64,7 @@ func TestGuardianCapturedAppend(t *testing.T) {
 				t.Fatal(err)
 			}
 			appendSource(t, path, strings.TrimSuffix(rolloutUsage(childThread, 2, 20, "y"), "\n"))
-			scan, again := s.ScanInventory, s.Scan
-			if mode != "ordinary" {
-				scan, again = s.scanGuardianInventory, s.scanGuardian
-			}
-			changes, scanErr := scan(ctx, inv)
+			changes, scanErr := s.ScanInventory(ctx, inv)
 			cp := proofCheckpoint(t, s, path)
 			fingerprint, found, err := s.Store.Setting(ctx, "watch.fingerprint.usage")
 			issues, issueErr := s.Store.SourceIssues(ctx)
@@ -76,7 +72,7 @@ func TestGuardianCapturedAppend(t *testing.T) {
 				err != nil || !found || fingerprint != inv.Fingerprint || issueErr != nil || len(issues) != 0 {
 				t.Fatalf("first scan: cursor=%d changes=%v err=%v retry=%t fingerprint=%t (%v) issues=%v (%v)", cp.cursor, changes, scanErr, ingest.NeedsRetry(scanErr), found && fingerprint == inv.Fingerprint, err, issues, issueErr)
 			}
-			changes, err = again(ctx)
+			changes, err = s.Scan(ctx)
 			if err != nil || changes["imported"] != 1 || changes["source_resets"] != 0 || identityCount(t, s, "SELECT count(*) FROM usage_events") != 2 {
 				t.Fatalf("next scan: %v %v", changes, err)
 			}
@@ -91,14 +87,14 @@ func TestGuardianCapturedAppend(t *testing.T) {
 			t.Fatal(err)
 		}
 		appendSource(t, child, treeUsage(t, treeChild, treeParent, "execution-turn", "root", "later", "gpt-5.4", treeTokens(200, 10, 10), nil))
-		if _, err = s.scanGuardianInventory(t.Context(), inv); err != nil {
+		if _, err = s.ScanInventory(t.Context(), inv); err != nil {
 			t.Fatal(err)
 		}
 		guardianGroup(t, s, false, 1)
 		if got := treeLedger(t, s); len(got) != 1 || got[0].input != 100 {
 			t.Fatalf("uncaptured endpoint admitted: %+v", got)
 		}
-		if changes, err := s.scanGuardian(t.Context()); err != nil || changes["imported"] != 1 || len(treeLedger(t, s)) != 2 {
+		if changes, err := s.Scan(t.Context()); err != nil || changes["imported"] != 1 || len(treeLedger(t, s)) != 2 {
 			t.Fatalf("suffix=%v err=%v", changes, err)
 		}
 	})
@@ -107,51 +103,43 @@ func TestGuardianCapturedAppend(t *testing.T) {
 // A producer can finish the last token_count after the unchanged file
 // has entered the inventory. Only the next snapshot includes its newline.
 func TestGuardianFinishLineAfterInventory(t *testing.T) {
-	for _, mode := range []string{"ordinary", "round"} {
-		t.Run(mode, func(t *testing.T) {
-			ctx := t.Context()
-			s := identityService(t)
-			path := treePath(s, "continuous")
-			body := rolloutMeta(childThread) + rolloutUsage(childThread, 1, 10, "x") + strings.TrimSuffix(rolloutUsage(childThread, 2, 20, "y"), "\n")
-			writeRolloutBytes(t, path, []byte(body))
-			if changes, err := s.Scan(ctx); err != nil || changes["imported"] != 1 {
-				t.Fatalf("seed=%v err=%v", changes, err)
-			}
-			before := proofCheckpoint(t, s, path)
-			if before.size != int64(len(body)) || before.cursor != int64(strings.LastIndexByte(body, '\n')+1) || before.cursor >= before.size {
-				t.Fatalf("expected unfinished line: cursor=%d size=%d", before.cursor, before.size)
-			}
-			inv, err := s.Inventory(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			appendSource(t, path, "") // O_APPEND, one LF
-			scan, again := s.ScanInventory, s.Scan
-			if mode == "round" {
-				scan, again = s.scanGuardianInventory, s.scanGuardian
-			}
-			changes, scanErr := scan(ctx, inv)
-			issues, issueErr := s.Store.SourceIssues(ctx)
-			fingerprint, found, err := s.Store.Setting(ctx, "watch.fingerprint.usage")
-			if scanErr != nil || ingest.NeedsRetry(scanErr) || changes["imported"] != 0 || changes["source_resets"] != 0 ||
-				issueErr != nil || len(issues) != 0 || err != nil || !found || fingerprint != inv.Fingerprint || proofCheckpoint(t, s, path) != before {
-				t.Errorf("reuse=%v err=%v retry=%t issues=%v (%v) fingerprint matches=%t (%v)", changes, scanErr, ingest.NeedsRetry(scanErr), issues, issueErr, found && fingerprint == inv.Fingerprint, err)
-			}
-			changes, err = again(ctx)
-			after := proofCheckpoint(t, s, path)
-			events := identityCount(t, s, "SELECT count(*) FROM usage_events")
-			if err != nil || changes["imported"] != 1 || changes["source_resets"] != 0 || events != 2 || after.cursor != before.size+1 {
-				t.Fatalf("next scan=%v events=%d cursor=%d err=%v", changes, events, after.cursor, err)
-			}
-			t.Logf("cursor=%d size=%d after LF=%d next imported=%d resets=%d events=%d", before.cursor, before.size, after.cursor, changes["imported"], changes["source_resets"], events)
-		})
+	ctx := t.Context()
+	s := identityService(t)
+	path := treePath(s, "continuous")
+	body := rolloutMeta(childThread) + rolloutUsage(childThread, 1, 10, "x") + strings.TrimSuffix(rolloutUsage(childThread, 2, 20, "y"), "\n")
+	writeRolloutBytes(t, path, []byte(body))
+	if changes, err := s.Scan(ctx); err != nil || changes["imported"] != 1 {
+		t.Fatalf("seed=%v err=%v", changes, err)
 	}
+	before := proofCheckpoint(t, s, path)
+	if before.size != int64(len(body)) || before.cursor != int64(strings.LastIndexByte(body, '\n')+1) || before.cursor >= before.size {
+		t.Fatalf("expected unfinished line: cursor=%d size=%d", before.cursor, before.size)
+	}
+	inv, err := s.Inventory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendSource(t, path, "") // O_APPEND, one LF
+	changes, scanErr := s.ScanInventory(ctx, inv)
+	issues, issueErr := s.Store.SourceIssues(ctx)
+	fingerprint, found, err := s.Store.Setting(ctx, "watch.fingerprint.usage")
+	if scanErr != nil || ingest.NeedsRetry(scanErr) || changes["imported"] != 0 || changes["source_resets"] != 0 ||
+		issueErr != nil || len(issues) != 0 || err != nil || !found || fingerprint != inv.Fingerprint || proofCheckpoint(t, s, path) != before {
+		t.Errorf("reuse=%v err=%v retry=%t issues=%v (%v) fingerprint matches=%t (%v)", changes, scanErr, ingest.NeedsRetry(scanErr), issues, issueErr, found && fingerprint == inv.Fingerprint, err)
+	}
+	changes, err = s.Scan(ctx)
+	after := proofCheckpoint(t, s, path)
+	events := identityCount(t, s, "SELECT count(*) FROM usage_events")
+	if err != nil || changes["imported"] != 1 || changes["source_resets"] != 0 || events != 2 || after.cursor != before.size+1 {
+		t.Fatalf("next scan=%v events=%d cursor=%d err=%v", changes, events, after.cursor, err)
+	}
+	t.Logf("cursor=%d size=%d after LF=%d next imported=%d resets=%d events=%d", before.cursor, before.size, after.cursor, changes["imported"], changes["source_resets"], events)
 }
 
-// The ordinary writer has both endpoints but no Guardian evidence yet.
+// A pre-evidence pair has both endpoints but no Guardian evidence yet.
 // Completing the next record must not prevent upgrading the committed pair.
 func TestGuardianFinishLineOnLegacyPair(t *testing.T) {
-	for _, mode := range []string{"ordinary", "round unchanged", "round append"} {
+	for _, mode := range []string{"round unchanged", "round append"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			s := codexTreeService(t)
@@ -160,9 +148,7 @@ func TestGuardianFinishLineOnLegacyPair(t *testing.T) {
 			prefix := strings.Join(guardianChildLines(t, treeChild, treeParent, "response", "root", 100), "\n") + "\n"
 			tail := treeUsage(t, treeChild, treeParent, "execution-turn", "root", "later", "gpt-5.4", treeTokens(200, 10, 10), nil)
 			writeRolloutBytes(t, child, []byte(prefix+tail))
-			if _, err := s.Scan(ctx); err != nil {
-				t.Fatal(err)
-			}
+			legacyFixture(t, s)
 			before := proofCheckpoint(t, s, child)
 			if _, _, partial := ingest.UnpackPrefix(before.hash); !partial || before.cursor != int64(len(prefix)) || before.size != int64(len(prefix)+len(tail)) {
 				t.Fatalf("want incomplete tail: cursor=%d size=%d partial=%t", before.cursor, before.size, partial)
@@ -174,11 +160,7 @@ func TestGuardianFinishLineOnLegacyPair(t *testing.T) {
 			if mode != "round unchanged" {
 				appendSource(t, child, "") // O_APPEND, just the missing LF
 			}
-			scan, again := s.scanGuardianInventory, s.scanGuardian
-			if mode == "ordinary" {
-				scan, again = s.ScanInventory, s.Scan
-			}
-			changes, scanErr := scan(ctx, inv)
+			changes, scanErr := s.ScanInventory(ctx, inv)
 			issues, issueErr := s.Store.SourceIssues(ctx)
 			cp := proofCheckpoint(t, s, child)
 			// Only the proof embedded in the signal cursor may change.
@@ -187,13 +169,13 @@ func TestGuardianFinishLineOnLegacyPair(t *testing.T) {
 				changes["source_resets"] != 0 || cp != before || len(treeLedger(t, s)) != 1 {
 				t.Errorf("supplement=%v err=%v retry=%t issues=%v (%v) cursor=%d size=%d", changes, scanErr, ingest.NeedsRetry(scanErr), issues, issueErr, cp.cursor, cp.size)
 			}
-			if mode != "ordinary" && scanErr == nil {
+			if scanErr == nil {
 				guardianGroup(t, s, false, 1)
 			}
 			if mode == "round unchanged" {
 				appendSource(t, child, "")
 			}
-			changes, err = again(ctx)
+			changes, err = s.Scan(ctx)
 			after := proofCheckpoint(t, s, child)
 			events := len(treeLedger(t, s))
 			if err != nil || changes["imported"] != 1 || changes["source_resets"] != 0 || events != 2 || after.cursor != before.size+1 {
@@ -270,7 +252,7 @@ func TestGuardianRejectsTelemetryRevisionBeforeReprepare(t *testing.T) {
 		t.Fatalf("stale publication: revision=%d->%d round=%d committed=%t receipts=%d cursor=%d/%d err=%v",
 			start, revision, r.revision, committed, len(r.accepted), after.cursor, after.size, err)
 	}
-	changes, err := s.scanGuardian(ctx)
+	changes, err := s.Scan(ctx)
 	fresh := proofCheckpoint(t, s, path)
 	if err != nil || changes["imported"] != 1 || fresh.cursor != int64(len(meta)+len(usage)) || fresh.size != fresh.cursor || fresh.thread != assessed.thread {
 		t.Fatalf("fresh scan: changes=%v cursor=%d/%d thread=%v err=%v", changes, fresh.cursor, fresh.size, fresh.thread, err)
@@ -339,11 +321,16 @@ func TestGuardianMissingLocalProof(t *testing.T) {
 			writeSource(t, parent, treeMeta(t, treeParent, treeParent, nil), treeJSON(t, treeAt, "event_msg", map[string]any{
 				"type": "raw_response_completed", "response_id": "response", "guardian": map[string]any{"parent_turn_id": "origin", "model": "gpt-5.4"}, "token_usage": b}))
 			if tc.guardian {
-				if _, err := s.scanGuardian(ctx); err != nil {
+				if _, err := s.Scan(ctx); err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				scanFacts(t, s)
+				legacyFixture(t, s)
+			}
+			old := proofCheckpoint(t, s, child)
+			cursor := parseState{turn: old.turn}
+			if ok, signal, err := restoreCodexSignalWithEvidence(&cursor); err != nil || !ok || (signal.Generation != "") != tc.guardian {
+				t.Fatalf("incorrect writer at removal: evidence=%t err=%v", signal.Generation != "", err)
 			}
 			removeRollout(t, child)
 			removeRollout(t, parent)
@@ -367,7 +354,7 @@ func TestGuardianMissingLocalProof(t *testing.T) {
 			before := history()
 			check := func(stage string) {
 				t.Helper()
-				got, err := s.projectedReader().priceInvocations(ctx, InvocationPricingFilter{Client: "codex"})
+				got, err := s.PriceInvocations(ctx, InvocationPricingFilter{Client: "codex"})
 				var inputs []int64
 				for _, call := range got.Invocations {
 					inputs = append(inputs, call.Legacy.Tokens["input_tokens"])
@@ -392,11 +379,11 @@ func TestGuardianMissingLocalProof(t *testing.T) {
 				}
 			}
 			check("before")
-			if _, err := s.scanGuardian(ctx); err != nil {
+			if _, err := s.Scan(ctx); err != nil {
 				t.Fatal(err)
 			}
 			check("scan")
-			if _, warnings, err := s.rebuildGuardian(ctx); err != nil || len(warnings) != 0 {
+			if _, warnings, err := s.Rebuild(ctx); err != nil || len(warnings) != 0 {
 				t.Fatalf("rebuild: %v %v", warnings, err)
 			}
 			check("rebuild")
@@ -411,11 +398,11 @@ func TestGuardianRoundCommitBoundaries(t *testing.T) {
 		path := treePath(s, "review")
 		lines := chunkReview(t)
 		writeSource(t, path, lines[:5]...)
-		if _, err := s.scanGuardian(ctx); err != nil {
+		if _, err := s.Scan(ctx); err != nil {
 			t.Fatal(err)
 		}
 		appendSource(t, path, lines[5:]...)
-		if _, err := s.scanGuardian(ctx); err != nil {
+		if _, err := s.Scan(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if got := treeInputs(treeLedger(t, s)); !slices.Equal(got, []int64{100, 200, 300}) {
@@ -432,7 +419,7 @@ func TestGuardianRoundCommitBoundaries(t *testing.T) {
 			}
 			return os.Open(path)
 		}
-		changes, err := s.scanGuardian(ctx)
+		changes, err := s.Scan(ctx)
 		if !ingest.IsSourceReadError(err) || !ingest.NeedsRetry(err) || changes["imported"] != 1 {
 			t.Fatalf("missing partial result or retry: %v %v", changes, err)
 		}
@@ -443,7 +430,7 @@ func TestGuardianRoundCommitBoundaries(t *testing.T) {
 			t.Fatalf("independent execution lost: %+v", got)
 		}
 		s.Open = nil
-		if _, err = s.scanGuardian(ctx); err != nil {
+		if _, err = s.Scan(ctx); err != nil {
 			t.Fatal(err)
 		}
 		guardianGroup(t, s, false, 1)
@@ -451,7 +438,7 @@ func TestGuardianRoundCommitBoundaries(t *testing.T) {
 	t.Run("replacement revokes before finalization", func(t *testing.T) {
 		s := codexTreeService(t)
 		_, child := proofPair(t, s)
-		if _, err := s.scanGuardian(ctx); err != nil {
+		if _, err := s.Scan(ctx); err != nil {
 			t.Fatal(err)
 		}
 		guardianGroup(t, s, false, 1)
@@ -477,15 +464,15 @@ func TestGuardianRoundCommitBoundaries(t *testing.T) {
 		s := codexTreeService(t)
 		child := treePath(s, "executor")
 		writeSource(t, child, guardianChildLines(t, treeChild, treeParent, "response", "origin", 100)...)
-		if _, err := s.scanGuardian(ctx); err != nil {
+		if _, err := s.Scan(ctx); err != nil {
 			t.Fatal(err)
 		}
 		removeRollout(t, child)
-		if _, err := s.scanGuardian(ctx); err != nil {
+		if _, err := s.Scan(ctx); err != nil {
 			t.Fatal(err)
 		}
 		writeSource(t, treePath(s, "requester"), treeMeta(t, treeParent, treeParent, nil), treeGuardian(t, "response", "origin", "gpt-5.4", 100))
-		if _, err := s.scanGuardian(ctx); err != nil {
+		if _, err := s.Scan(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if got := treeLedger(t, s); len(got) != 1 || got[0].owner != treeParent || got[0].scope != codexGuardian || got[0].input != 100 {
@@ -531,7 +518,7 @@ func TestGuardianRoundCommitBoundaries(t *testing.T) {
 		// Abandon this observation after its last source commit. A new ordinary
 		// scan must close the pending group without rereading either transcript.
 		reads := countProofReads(s)
-		if _, err = s.scanGuardian(ctx); err != nil {
+		if _, err = s.Scan(ctx); err != nil {
 			t.Fatal(err)
 		}
 		guardianGroup(t, s, false, 1)
@@ -539,16 +526,16 @@ func TestGuardianRoundCommitBoundaries(t *testing.T) {
 		if len(treeLedger(t, s)) != 1 {
 			t.Fatal("double billing after restart")
 		}
-		if changes, err := s.scanGuardian(ctx); err != nil || len(reads) != 0 || changes["updated"]+changes["imported"] != 0 || !slices.Equal(first, treeLedgerState(t, s)) {
+		if changes, err := s.Scan(ctx); err != nil || len(reads) != 0 || changes["updated"]+changes["imported"] != 0 || !slices.Equal(first, treeLedgerState(t, s)) {
 			t.Fatalf("stable scan: %v reads=%v err=%v", changes, reads, err)
 		}
-		if out, warnings, err := s.rebuildGuardian(ctx); err != nil || len(warnings) != 0 || out["source_resets"] != 0 {
+		if out, warnings, err := s.Rebuild(ctx); err != nil || len(warnings) != 0 || out["source_resets"] != 0 {
 			t.Fatalf("rebuild: %v %v %v", out, warnings, err)
 		}
 		guardianGroup(t, s, false, 1)
 		removeRollout(t, parent)
 		removeRollout(t, child)
-		if _, err = s.scanGuardian(ctx); err != nil {
+		if _, err = s.Scan(ctx); err != nil {
 			t.Fatal(err)
 		}
 		guardianGroup(t, s, false, 1)
@@ -569,7 +556,7 @@ func TestGuardianRoundCommitBoundaries(t *testing.T) {
 		writeRolloutBytes(t, path+".zst", frame)
 		removeRollout(t, path)
 		reads := countProofReads(s)
-		changes, err := s.scanGuardian(ctx)
+		changes, err := s.Scan(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -586,8 +573,8 @@ func TestGuardianRoundCommitBoundaries(t *testing.T) {
 	t.Run("same version legacy pair", func(t *testing.T) {
 		s := codexTreeService(t)
 		proofPair(t, s)
-		scanFacts(t, s)
-		if changes, err := s.scanGuardian(ctx); err != nil || changes["source_resets"] != 0 {
+		legacyFixture(t, s)
+		if changes, err := s.Scan(ctx); err != nil || changes["source_resets"] != 0 {
 			t.Fatalf("upgrade %v: %v", changes, err)
 		}
 		guardianGroup(t, s, false, 1)

@@ -130,9 +130,7 @@ func scanLegacyRawRun(t *testing.T, s *Service) int64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.Scan(ctx); err != nil {
-		t.Fatal(err)
-	}
+	legacyFixture(t, s)
 	if err = s.EndRun(ctx, id, "codex", start); err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +138,7 @@ func scanLegacyRawRun(t *testing.T, s *Service) int64 {
 }
 
 // Use the same record order as TestGuardianRawBeforeNextCopyAcrossAppend,
-// but let the ordinary writer commit the legacy ledger before the upgrade.
+// with the pre-evidence unit fixture. The historical process is tested separately.
 func TestGuardianUnchangedLegacyRawUpgrade(t *testing.T) {
 	root := t.TempDir()
 	s := openIdentityService(t, root)
@@ -152,11 +150,21 @@ func TestGuardianUnchangedLegacyRawUpgrade(t *testing.T) {
 	checkLegacyRawUpgrade(t, root, copy200, run)
 }
 
+func checkPreEvidenceRaw(t *testing.T, cp usageCheckpoint) {
+	t.Helper()
+	state := parseState{turn: cp.turn}
+	ok, signal, err := restoreCodexSignalWithEvidence(&state)
+	if err != nil || !ok || signal.Generation != "" || cp.parserVersion != 16 || cp.cursor != 2520 || len(state.codexRollout.RawProofs) != 0 || state.codexRollout.ProofOverflow {
+		t.Fatalf("expected the parser 16 checkpoint before evidence and raw wait recovery: %v", err)
+	}
+}
+
 func TestGuardianLegacyRawCompression(t *testing.T) {
 	s := identityService(t)
 	writeLegacyRawRequests(t, s)
-	scanFacts(t, s)
+	legacyFixture(t, s)
 	path := treePath(s, "executor")
+	checkPreEvidenceRaw(t, proofCheckpoint(t, s, path))
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -165,7 +173,7 @@ func TestGuardianLegacyRawCompression(t *testing.T) {
 	writeRolloutBytes(t, path+".zst", frame)
 	removeRollout(t, path)
 	reads := countProofReads(s)
-	if _, err = s.scanGuardian(t.Context()); err != nil {
+	if _, err = s.Scan(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	got := reads[path+".zst"]
@@ -180,7 +188,7 @@ func TestGuardianLegacyRawCompressedGrowth(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s := identityService(t)
 			copy200 := writeLegacyRawRequests(t, s)
-			scanFacts(t, s)
+			legacyFixture(t, s)
 			same := mode == "matching execution" || mode == "copy then new raw"
 			next := treeUsage(t, treeChild, treeParent, "execution-turn", "origin", "later", "gpt-5.4", treeTokens(73, 1, 1), nil)
 			if same {
@@ -205,6 +213,7 @@ func checkRawCompressedGrowth(t *testing.T, s *Service, appendLine string, same 
 	ctx := t.Context()
 	child := treePath(s, "executor")
 	before := proofCheckpoint(t, s, child)
+	checkPreEvidenceRaw(t, before)
 	appendSource(t, child, appendLine)
 	raw, err := os.ReadFile(child)
 	if err != nil {
@@ -218,37 +227,13 @@ func checkRawCompressedGrowth(t *testing.T, s *Service, appendLine string, same 
 	if err != nil {
 		t.Fatal(err)
 	}
-	round, err := s.BeginGuardianRound(ctx, inv)
-	if err != nil || len(reads) != 0 {
-		t.Fatalf("census reads=%v err=%v", reads, err)
-	}
-	src := round.plan.sources[child]
-	if len(src.targets) != 4 {
-		t.Fatalf("targets=%d", len(src.targets))
-	}
-	if err = round.ScanBatch(ctx, s, inv); err != nil {
+	changes, err := s.ScanInventory(ctx, inv)
+	if err != nil {
 		t.Fatal(err)
 	}
 	count := reads[child+".zst"]
-	if count == nil {
-		t.Fatal("compressed source never opened")
-	}
-	batch := *count
-	cached := src.captured.Load()
-	covers := cached != nil && cached.covers(src.targets)
-	var selected []int64
-	if cached != nil {
-		for _, ms := range cached.proof.Members {
-			for _, m := range ms {
-				selected = append(selected, m.Candidate.Offset)
-			}
-		}
-		slices.Sort(selected)
-	}
-	t.Logf("batch=%+v selected=%v covers=%t rawTail=%t", batch, selected, covers, cached != nil && cached.rawTail != nil)
-	changes, err := round.FinalizeInventory(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if count == nil || count.opens != 1 || count.bytes != int64(len(frame)) {
+		t.Fatalf("want one capture of %d bytes, got %+v", len(frame), count)
 	}
 	cp := proofCheckpoint(t, s, child)
 	state := parseState{turn: cp.turn}
@@ -296,7 +281,7 @@ func checkRawCompressedGrowth(t *testing.T, s *Service, appendLine string, same 
 		}
 	}
 	out := codexSettlement{Groups: sw.Snapshot.Groups}
-	projected, err := s.projectedReader().priceInvocations(ctx, InvocationPricingFilter{Client: "codex"})
+	projected, err := s.PriceInvocations(ctx, InvocationPricingFilter{Client: "codex"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,8 +300,71 @@ func checkRawCompressedGrowth(t *testing.T, s *Service, appendLine string, same 
 		settlementVotes(out, codexGuardianVote, codexConfirmed) != 0 || !slices.Equal(inputs, want) {
 		t.Error("incorrect settlement")
 	}
-	if !covers || cached.rawTail != nil || batch.opens != 1 || batch.bytes != int64(len(frame)) || *count != batch {
-		t.Errorf("want one capture, frame=%d batch=%+v total=%+v", len(frame), batch, count)
+
+}
+
+// Inspect the internal capture separately so that the lifecycle cases
+// above exercise the same entry point as ordinary inventory ingestion.
+func TestGuardianRawPrefixCapture(t *testing.T) {
+	for _, same := range []bool{false, true} {
+		t.Run(map[bool]string{true: "matching", false: "other"}[same], func(t *testing.T) {
+			ctx := t.Context()
+			s := identityService(t)
+			line := writeLegacyRawRequests(t, s)
+			legacyFixture(t, s)
+			child := treePath(s, "executor")
+			if !same {
+				line = treeUsage(t, treeChild, treeParent, "execution-turn", "origin", "later", "gpt-5.4", treeTokens(73, 1, 1), nil)
+			}
+			appendSource(t, child, line)
+			raw, err := os.ReadFile(child)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frame := rolloutEncoder(t).EncodeAll(raw, nil)
+			writeRolloutBytes(t, child+".zst", frame)
+			removeRollout(t, child)
+			reads := countProofReads(s)
+			inv, err := s.Inventory(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			round, err := s.BeginGuardianRound(ctx, inv)
+			if err != nil || len(reads) != 0 {
+				t.Fatalf("census reads=%v err=%v", reads, err)
+			}
+			src := round.plan.sources[child]
+			if len(src.targets) != 4 {
+				t.Fatalf("targets=%d", len(src.targets))
+			}
+			if err = round.ScanBatch(ctx, s, inv); err != nil {
+				t.Fatal(err)
+			}
+			count := reads[child+".zst"]
+			if count == nil {
+				t.Fatal("compressed source never opened")
+			}
+			batch := *count
+			cached := src.captured.Load()
+			covers := cached != nil && cached.covers(src.targets)
+			var selected []int64
+			if cached != nil {
+				for _, ms := range cached.proof.Members {
+					for _, m := range ms {
+						selected = append(selected, m.Candidate.Offset)
+					}
+				}
+				slices.Sort(selected)
+			}
+			t.Logf("batch=%+v selected=%v covers=%t rawTail=%t", batch, selected, covers, cached != nil && cached.rawTail != nil)
+			_, err = round.FinalizeInventory(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !covers || cached.rawTail != nil || batch.opens != 1 || batch.bytes != int64(len(frame)) || *count != batch {
+				t.Errorf("want one capture, frame=%d batch=%+v total=%+v", len(frame), batch, count)
+			}
+		})
 	}
 }
 
@@ -331,14 +379,8 @@ func checkLegacyRawUpgrade(t *testing.T, root, copy200 string, run int64) {
 	if err != nil || len(inv.Mutated)+len(inv.Added)+len(inv.Removed)+len(inv.Appended) != 0 {
 		t.Fatalf("expected unchanged inventory: %v %v", inv, err)
 	}
-	r, err := s.BeginGuardianRound(ctx, inv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = r.ScanBatch(ctx, s, inv); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = r.FinalizeInventory(ctx); err != nil {
+	checkPreEvidenceRaw(t, before)
+	if _, err = s.Scan(ctx); err != nil {
 		t.Fatal(err)
 	}
 	check := func(stage string, appended bool) {
@@ -389,7 +431,7 @@ func checkLegacyRawUpgrade(t *testing.T, root, copy200 string, run int64) {
 			}
 		}
 		out := codexSettlement{Groups: sw.Snapshot.Groups}
-		projected, err := s.projectedReader().priceInvocations(ctx, InvocationPricingFilter{Client: "codex"})
+		projected, err := s.PriceInvocations(ctx, InvocationPricingFilter{Client: "codex"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -418,7 +460,7 @@ WHERE b.run_id=? AND e.source_path=? AND e.source_offset<? AND e.input_tokens IN
 	}
 	check("upgrade", false)
 	reads := countProofReads(s)
-	if _, err = s.scanGuardian(ctx); err != nil || len(reads) != 0 {
+	if _, err = s.Scan(ctx); err != nil || len(reads) != 0 {
 		t.Fatalf("unchanged scan: reads=%v err=%v", reads, err)
 	}
 	check("stable", false)
@@ -427,17 +469,17 @@ WHERE b.run_id=? AND e.source_path=? AND e.source_offset<? AND e.input_tokens IN
 	}
 	s = openIdentityService(t, root)
 	reads = countProofReads(s)
-	if _, err = s.scanGuardian(ctx); err != nil || len(reads) != 0 {
+	if _, err = s.Scan(ctx); err != nil || len(reads) != 0 {
 		t.Fatalf("unchanged reopen: reads=%v err=%v", reads, err)
 	}
 	check("reopen", false)
 	s.Open = nil
 	appendSource(t, child, copy200)
-	if changes, err := s.scanGuardian(ctx); err != nil || changes["source_resets"] != 0 {
+	if changes, err := s.Scan(ctx); err != nil || changes["source_resets"] != 0 {
 		t.Fatalf("append: %v err=%v", changes, err)
 	}
 	check("append", true)
-	if _, warnings, err := s.rebuildGuardian(ctx); err != nil || len(warnings) != 0 {
+	if _, warnings, err := s.Rebuild(ctx); err != nil || len(warnings) != 0 {
 		t.Fatalf("rebuild: %v %v", warnings, err)
 	}
 	check("rebuild", true)
@@ -505,7 +547,7 @@ func TestGuardianProofReadBudget(t *testing.T) {
 					removeRollout(t, path)
 				}
 			}
-			scanFacts(t, s)
+			legacyFixture(t, s)
 			before := treeLedger(t, s)
 			reads := countProofReads(s)
 			inv, p := proofInventory(t, s)
@@ -572,10 +614,10 @@ func TestGuardianProofReadBudget(t *testing.T) {
 		lines := guardianChildLines(t, treeChild, treeParent, "response", "root", 100)
 		lines[3] = treeUsage(t, treeChild, treeParent, "execution-turn", "root", "response", "gpt-5.4", v, v)
 		writeSource(t, child, lines...)
-		scanFacts(t, s)
+		legacyFixture(t, s)
 		reads := countProofReads(s)
-		_, plan := proofInventory(t, s)
-		checkpointProofPair(t, s, plan)
+		scanFacts(t, s)
+		guardianGroup(t, s, false, 1)
 		if len(reads) != 0 {
 			t.Fatal("read complete original fields")
 		}
@@ -598,7 +640,7 @@ func TestGuardianProofReadBudget(t *testing.T) {
 		delete(g, "reasoning_output_tokens")
 		writeSource(t, parent, treeMeta(t, treeParent, treeParent, nil), treeJSON(t, treeAt, "event_msg", map[string]any{
 			"type": "raw_response_completed", "response_id": "response", "guardian": map[string]any{"parent_turn_id": "root"}, "token_usage": g}))
-		scanFacts(t, s)
+		legacyFixture(t, s)
 		_, plan := proofInventory(t, s)
 		item, err := plan.prepareSupplement(t.Context(), s, plan.sources[parent])
 		if err != nil {
@@ -635,7 +677,7 @@ func TestGuardianProofReadBudget(t *testing.T) {
 				lines := guardianChildLines(t, treeChild, treeParent, "response", "root", 100)
 				lines[3] = treeUsage(t, treeChild, treeParent, "execution-turn", "root", "response", "gpt-5.4", b, nil)
 				writeSource(t, child, lines...)
-				scanFacts(t, s)
+				legacyFixture(t, s)
 				reads := countProofReads(s)
 				_, p := proofInventory(t, s)
 				if len(p.byPath[child]) != 1 || len(p.byPath[parent]) != 1 {
@@ -653,16 +695,16 @@ func TestGuardianProofReadBudget(t *testing.T) {
 		s := codexTreeService(t)
 		child, parent := treePath(s, "child"), treePath(s, "parent")
 		writeSource(t, child, guardianChildLines(t, treeChild, treeParent, "response", "root", 100)...)
-		scanFacts(t, s)
+		legacyFixture(t, s)
 		writeSource(t, parent, treeMeta(t, treeParent, treeParent, nil), treeGuardian(t, "response", "root", "", 100))
 		inv, p := proofInventory(t, s)
 		decisions := classifyUsageSources(inv, nil, nil, p)
 		if !decisions[child].reuse || !decisions[parent].body {
 			t.Fatalf("early plan: %+v", decisions)
 		}
-		// Let the normal writer commit the late source. Its legacy output
-		// needs both masks. No new shared stream is available at this point.
-		scanFacts(t, s)
+		// A late pre-evidence source needs both masks. No new shared
+		// stream is available at this point.
+		legacyFixture(t, s)
 		reads := countProofReads(s)
 		commit := codexProofCommit{path: parent, checkpoint: proofCheckpoint(t, s, parent), digests: []string{codexDigest("response")}}
 		err := p.prepareSupplements(ctx, s, []codexProofCommit{commit}, nil, func(item *preparedSource) error {
@@ -677,7 +719,7 @@ func TestGuardianProofReadBudget(t *testing.T) {
 	t.Run("unknown until retry", func(t *testing.T) {
 		s := codexTreeService(t)
 		parent, child := proofPair(t, s)
-		scanFacts(t, s)
+		legacyFixture(t, s)
 		checkpoint := proofCheckpoint(t, s, parent)
 		s.Failures = ingest.NewFailureCache(nil)
 		_, p := proofInventory(t, s)
@@ -703,13 +745,16 @@ func TestGuardianProofReadBudget(t *testing.T) {
 	t.Run("old writer appends an independent response", func(t *testing.T) {
 		s := codexTreeService(t)
 		_, child := proofPair(t, s)
+		legacyFixture(t, s)
 		scanFacts(t, s)
 		_, plan := proofInventory(t, s)
-		before := checkpointProofPair(t, s, plan)
-		// The production writer at this baseline knows parser 16 but does
-		// not write evidence_v1. Its append drops just this cursor binding.
+		before := plan.sources[child].cursor.Generation
+		if before == "" {
+			t.Fatal("missing original generation")
+		}
+		// The pre-evidence parser 16 format drops just this cursor binding.
 		appendSource(t, child, treeUsage(t, treeChild, treeParent, "execution-turn", "root", "other", "gpt-5.4", treeTokens(200, 10, 10), nil))
-		scanFacts(t, s)
+		legacyFixture(t, s)
 		_, mixed := proofInventory(t, s)
 		if !mixed.pending[codexDigest("response")] || mixed.sources[child].cursor.Generation != "" {
 			t.Fatal("missed a same-version legacy rewrite")
@@ -719,7 +764,7 @@ func TestGuardianProofReadBudget(t *testing.T) {
 			checkProofSupplement(t, s, item)
 			if item.entry.Path == child {
 				ms := item.proof.Members[codexDigest("response")]
-				verified = len(ms) == 1 && codexIdentified(ms[0]) && ms[0].Generation != before[child]
+				verified = len(ms) == 1 && codexIdentified(ms[0]) && ms[0].Generation != before
 			}
 			return nil
 		})
@@ -762,9 +807,9 @@ func checkProofDualCompressedAppend(t *testing.T) {
 	u := treeTokens(100, 10, 5)
 	writeSource(t, path, treeMeta(t, treeParent, treeParent, nil), treeContext(t, "turn", "turn", "gpt-5.4"),
 		treeUsage(t, treeParent, treeParent, "turn", "turn", "paired", "", u, u))
-	scanFacts(t, s)
+	legacyFixture(t, s)
 	appendSource(t, path, treeLegacy(t, u, u))
-	scanFacts(t, s)
+	legacyFixture(t, s)
 	before := proofCheckpoint(t, s, path)
 	ledger := treeLedger(t, s)
 	if len(ledger) != 1 || ledger[0].pair != "dual" || ledger[0].input != 100 {
@@ -814,10 +859,12 @@ func checkProofDualCompressedAppend(t *testing.T) {
 	if item.proofBytes <= suffix.proofBytes || item.weight() < item.readBytes+item.proofBytes {
 		t.Fatalf("uncharged prefix evidence: proof=%d suffix=%d weight=%d", item.proofBytes, suffix.proofBytes, item.weight())
 	}
-	// Hand the actual suffix candidate to the existing writer, which
-	// still publishes the pre-evidence representation.
-	item.codexResponses = map[string][]codexResponseCandidate{later: {added[0].Candidate}}
-	writer := usageWriter{s: s, ctx: ctx}
+	round, err := s.BeginGuardianRound(ctx, inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	round.plan = plan
+	writer := usageWriter{s: s, ctx: ctx, round: round}
 	defer writer.abort()
 	if committed, err := writer.write(item, false); err != nil || !committed {
 		t.Fatalf("append committed=%v err=%v", committed, err)
@@ -825,7 +872,7 @@ func checkProofDualCompressedAppend(t *testing.T) {
 	after := proofCheckpoint(t, s, path)
 	got := treeLedger(t, s)
 	if !ingest.CompressedIdentity(after.identity) || after.cursor != item.cursor || after.hash != item.anchorHash ||
-		len(got) != 2 || !slices.Contains(got, ledger[0]) || item.r["imported"] != 1 || item.r["replaced"] != 0 {
+		len(got) != 2 || !slices.Contains(got, ledger[0]) || item.r["imported"] != 0 || item.r["replaced"] != 0 || len(round.before) != 1 {
 		t.Fatalf("expected one new request: ledger=%+v stats=%v", got, item.r)
 	}
 	calls := 0
@@ -845,6 +892,8 @@ func checkProofDualCompressedAppend(t *testing.T) {
 		proofCheckpoint(t, s, path) != after || !slices.Equal(treeLedger(t, s), got) {
 		t.Fatalf("supplements=%d reads=%+v err=%v", calls, count, err)
 	}
+	// This unit consumes the prefix supplement above. Whole-round
+	// publication and final counts are covered by TestGuardianRoundCommitBoundaries.
 	t.Logf("prefix=%d opens=%d physical=%d decoded=%d proof=%d suffixProof=%d new=1 dual=100",
 		before.cursor, count.opens, count.bytes, item.readBytes, item.proofBytes, suffix.proofBytes)
 }
@@ -856,7 +905,7 @@ func scannedProofDual(t *testing.T) *Service {
 	v := treeTokens(100, 10, 10)
 	writeSource(t, path, treeMeta(t, treeParent, treeParent, nil), treeContext(t, "root", "root", "gpt-5.4"),
 		treeUsage(t, treeParent, treeParent, "root", "root", "response", "gpt-5.4", v, v), treeLegacy(t, v, v))
-	scanFacts(t, s)
+	legacyFixture(t, s)
 	return s
 }
 
@@ -891,7 +940,12 @@ func checkProofDualCompression(t *testing.T, s *Service) {
 		item.proof == nil || len(item.proof.Members) != 0 || item.readBytes != int64(len(raw)) {
 		t.Fatal("physical conversion must only update checkpoint metadata")
 	}
-	writer := usageWriter{s: s, ctx: ctx}
+	round, err := s.BeginGuardianRound(ctx, inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	round.plan = plan
+	writer := usageWriter{s: s, ctx: ctx, round: round}
 	defer writer.abort()
 	if committed, err := writer.write(item, false); err != nil || !committed {
 		t.Fatalf("checkpoint committed=%v err=%v", committed, err)
@@ -926,56 +980,6 @@ func checkProofDualCompression(t *testing.T, s *Service) {
 	t.Logf("opens=%d physical=%d decoded=%d dual=100", count.opens, count.bytes, item.readBytes)
 }
 
-// Use the real signal codec, settlement and row encoder. Until the round
-// writer lands, persist only their outputs in the original, unchanged slots
-// of a normally scanned pair. No fabricated checkpoint or relationship.
-func checkpointProofPair(t *testing.T, s *Service, inv *codexProofPlan) map[string]string {
-	t.Helper()
-	ctx := t.Context()
-	d := codexDigest("response")
-	var members []codexEvidenceMember
-	turns := make(map[string]string)
-	generations := make(map[string]string)
-	err := inv.prepareSupplements(ctx, s, nil, nil, func(item *preparedSource) error {
-		checkProofSupplement(t, s, item)
-		turns[item.entry.Path] = item.proofTurn
-		generations[item.entry.Path] = item.proof.generation
-		members = append(members, item.proof.Members[d]...)
-		return nil
-	})
-	if err != nil || len(members) != 2 {
-		t.Fatalf("supplemented members=%d err=%v", len(members), err)
-	}
-	got := settlementRun(t, settlementInput(codexSettlement{}, members))
-	rows, err := encodeCodexEvidence(d, got.Events, got.Groups)
-	if err != nil || len(rows) != 1 {
-		t.Fatalf("encode rows=%d err=%v", len(rows), err)
-	}
-	tx, err := s.Store.DB.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	update := func(query string, value, key string) {
-		t.Helper()
-		r, err := tx.ExecContext(ctx, query, value, key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n, err := r.RowsAffected(); err != nil || n != 1 {
-			t.Fatalf("updated %d rows: %v", n, err)
-		}
-	}
-	for path, turn := range turns {
-		update("UPDATE usage_source_files SET turn_id=? WHERE path=?", turn, path)
-	}
-	update("UPDATE usage_request_facts SET facts_json=? WHERE event_key=?", string(rows[0].Raw), rows[0].Key)
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	return generations
-}
-
 func TestGuardianGenerationContinuity(t *testing.T) {
 	for _, change := range []string{"rebuild", "append", "compress", "truncate", "missing then same", "missing then reused"} {
 		t.Run(change, func(t *testing.T) {
@@ -983,7 +987,10 @@ func TestGuardianGenerationContinuity(t *testing.T) {
 			_, child := proofPair(t, s)
 			scanFacts(t, s)
 			_, prior := proofInventory(t, s)
-			generations := checkpointProofPair(t, s, prior)
+			generation := prior.sources[child].cursor.Generation
+			if generation == "" {
+				t.Fatal("scan did not bind the source generation")
+			}
 			reads := countProofReads(s)
 			_, stable := proofInventory(t, s)
 			err := stable.prepareSupplements(t.Context(), s, nil, nil, func(*preparedSource) error { return errors.New("reopened verified pair") })
@@ -1027,9 +1034,9 @@ func TestGuardianGenerationContinuity(t *testing.T) {
 				t.Fatal(err)
 			}
 			reset := change == "truncate" || change == "missing then reused"
-			if p.proof == nil || p.proof.generation == "" || (p.proof.generation != generations[child]) != reset ||
+			if p.proof == nil || p.proof.generation == "" || (p.proof.generation != generation) != reset ||
 				p.sourceMutated != reset || (p.r["source_resets"] != 0) != reset {
-				t.Fatalf("generation after %s: old=%s new=%+v mutated=%v stats=%v", change, generations[child], p.proof, p.sourceMutated, p.r)
+				t.Fatalf("generation after %s: old=%s new=%+v mutated=%v stats=%v", change, generation, p.proof, p.sourceMutated, p.r)
 			}
 			if change == "append" && (p.proof.prefix != src.checkpoint.cursor || len(p.proof.Members) != 1 || len(p.proof.Members[codexDigest("next")]) != 1) {
 				t.Fatal("append did not reuse verified prefix")
@@ -1046,7 +1053,7 @@ func TestGuardianGenerationContinuity(t *testing.T) {
 	t.Run("validate after a subsequent scan", func(t *testing.T) {
 		s := codexTreeService(t)
 		_, child := proofPair(t, s)
-		scanFacts(t, s)
+		legacyFixture(t, s)
 		_, p := proofInventory(t, s)
 		item, err := p.prepareSupplement(t.Context(), s, p.sources[child])
 		if err != nil {

@@ -110,13 +110,35 @@ type signalRead struct {
 	foldActivityCost func(context.Context, []storedEvent, map[turnKey]turnCategory) (activityCostFold, error)
 }
 
-func (s *Service) signalReader() signalRead {
-	return signalRead{db: s.Store.DB, events: s.events, eventsRange: s.eventsRange, foldActivityCost: s.foldActivityCost}
+// An empty activity selection does not consult unrelated catalog rows.
+func (s *Service) readSignalReport(ctx context.Context, visit func(*ReportSnapshot) error) error {
+	cutoff := s.now()
+	read, err := s.openProjectedEvents(ctx)
+	if err != nil {
+		return err
+	}
+	defer read.tx.Rollback()
+	r := ReportSnapshot{store: s.Store, read: read}
+	r.prepareSignalCost = func() error { return read.loadPricing(ctx, cutoff) }
+	if err := visit(&r); err != nil {
+		return err
+	}
+	return read.tx.Commit()
+}
+
+func (r *ReportSnapshot) signalEvents(events []storedEvent, err error) ([]storedEvent, error) {
+	if err == nil && len(events) > 0 && r.prepareSignalCost != nil {
+		err = r.prepareSignalCost()
+		r.prepareSignalCost = nil
+	}
+	return events, err
 }
 
 func (r *ReportSnapshot) signalReader() signalRead {
-	return signalRead{db: r.read.tx, events: r.read.events, foldActivityCost: r.read.foldActivityCost, eventsRange: func(ctx context.Context, from, to time.Time, client, model string) ([]storedEvent, error) {
-		return r.read.eventsRangeFiltered(ctx, from, to, client, model, false)
+	return signalRead{db: r.read.tx, events: func(ctx context.Context, client, session string) ([]storedEvent, error) {
+		return r.signalEvents(r.read.events(ctx, client, session))
+	}, foldActivityCost: r.read.foldActivityCost, eventsRange: func(ctx context.Context, from, to time.Time, client, model string) ([]storedEvent, error) {
+		return r.signalEvents(r.read.eventsRangeFiltered(ctx, from, to, client, model, false))
 	}}
 }
 
@@ -125,7 +147,12 @@ func (r *ReportSnapshot) Signals(ctx context.Context, options SignalOptions) (Si
 }
 
 func (s *Service) Signals(ctx context.Context, options SignalOptions) (SignalReport, error) {
-	return s.signalReader().signalsWithCost(ctx, options, nil)
+	var report SignalReport
+	err := s.readSignalReport(ctx, func(r *ReportSnapshot) (err error) {
+		report, err = r.Signals(ctx, options)
+		return err
+	})
+	return report, err
 }
 
 func (s signalRead) signalsWithCost(ctx context.Context, options SignalOptions, precomputed *ActivityCost) (SignalReport, error) {
@@ -395,7 +422,13 @@ func knownSignalToolKind(value string) bool {
 }
 
 func (s *Service) SessionSignals(ctx context.Context, client, sessionID string) (SessionSignalSummary, bool, error) {
-	return s.signalReader().sessionSignals(ctx, client, sessionID)
+	var summary SessionSignalSummary
+	var found bool
+	err := s.readSignalReport(ctx, func(r *ReportSnapshot) (err error) {
+		summary, found, err = r.SessionSignals(ctx, client, sessionID)
+		return err
+	})
+	return summary, found, err
 }
 
 func (r *ReportSnapshot) SessionSignals(ctx context.Context, client, sessionID string) (SessionSignalSummary, bool, error) {

@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -107,6 +108,28 @@ func usageRows(t *testing.T, db *sql.DB) map[string][]string {
 				if bytes, ok := value.([]byte); ok {
 					value = string(bytes)
 				}
+				// Independent imports choose different random source generations.
+				// Validate their checksums before comparing the cursor payloads.
+				if turn, ok := value.(string); ok && table == "usage_source_files" && columns[i] == "turn_id" && strings.HasPrefix(turn, codexSignalCursorPrefix) {
+					var cursor codexEvidenceSignal
+					state := parseState{turn: turn}
+					ok, ev, err := restoreCodexSignalWithEvidence(&state)
+					if !ok || err != nil || ev.Generation == "" {
+						t.Fatalf("invalid evidence cursor: %v", err)
+					}
+					if err := json.Unmarshal([]byte(strings.TrimPrefix(turn, codexSignalCursorPrefix)), &cursor); err != nil {
+						t.Fatal(err)
+					}
+					cursor.Evidence.Generation, cursor.Evidence.Content = "", ""
+					if cursor.Evidence.Vectors.LegacyID != "" {
+						cursor.Evidence.Vectors.LegacyID = "present"
+					}
+					raw, err := json.Marshal(cursor)
+					if err != nil {
+						t.Fatal(err)
+					}
+					value = string(raw)
+				}
 				fields[i] = fmt.Sprintf("%s=%v", columns[i], value)
 			}
 			lines = append(lines, strings.Join(fields, "|"))
@@ -165,10 +188,8 @@ func TestParallelReduceMatchesSerialPublication(t *testing.T) {
 	}
 }
 
-// A first import larger than one write transaction commits its facts in
-// blocks; the published rows equal the serial single-transaction import,
-// including duplicate events and tool calls whose start and completion fall
-// in different blocks.
+// A Codex import whose legacy events can still be superseded by native
+// observations must roll back even the first block on checkpoint failure.
 func TestLargeFirstImportBlocksMatchSingleTransaction(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -210,8 +231,6 @@ func TestLargeFirstImportBlocksMatchSingleTransaction(t *testing.T) {
 		return service
 	}
 	blocked, single := open("blocked"), open("single")
-	// A failure in the last block leaves the committed prefix without a
-	// checkpoint; the next scan imports the whole source again over it.
 	if _, err := blocked.Store.DB.Exec(`CREATE TRIGGER reject_checkpoint BEFORE INSERT ON usage_source_files BEGIN SELECT RAISE(ABORT,'synthetic crash'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +238,7 @@ func TestLargeFirstImportBlocksMatchSingleTransaction(t *testing.T) {
 		t.Fatal("scan succeeded without its checkpoint")
 	}
 	var prefix, checkpoints int
-	if err := blocked.Store.DB.QueryRow(`SELECT (SELECT count(*) FROM usage_events),(SELECT count(*) FROM usage_source_files)`).Scan(&prefix, &checkpoints); err != nil || prefix < writeTxRows || checkpoints != 0 {
+	if err := blocked.Store.DB.QueryRow(`SELECT (SELECT count(*) FROM usage_events),(SELECT count(*) FROM usage_source_files)`).Scan(&prefix, &checkpoints); err != nil || prefix != 0 || checkpoints != 0 {
 		t.Fatalf("prefix events=%d checkpoints=%d err=%v", prefix, checkpoints, err)
 	}
 	if _, err := blocked.Store.DB.Exec(`DROP TRIGGER reject_checkpoint`); err != nil {
@@ -240,7 +259,7 @@ func TestLargeFirstImportBlocksMatchSingleTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	singleChanges, err := single.scanFileMode(ctx, inventory.Entries[0], false)
+	singleChanges, err := single.ScanInventory(ctx, inventory)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,10 +270,6 @@ func TestLargeFirstImportBlocksMatchSingleTransaction(t *testing.T) {
 	for name, service := range map[string]*Service{"blocked": fresh, "recovered": blocked} {
 		got := usageRows(t, service.Store.DB)
 		for table, rows := range want {
-			if table == "usage_source_files" && name == "recovered" {
-				// Its counters also count the replay over the prefix.
-				continue
-			}
 			if !reflect.DeepEqual(got[table], rows) {
 				t.Fatalf("%s table %s differs from the single-transaction import:\ngot  %v\nwant %v", name, table, got[table], rows)
 			}
@@ -381,6 +396,94 @@ func TestFailedSourceEndsScanAndClosesDiscardedSources(t *testing.T) {
 			}
 			if opened.Load() != 3 || closed.Load() != 3 {
 				t.Fatalf("opened=%d closed=%d", opened.Load(), closed.Load())
+			}
+		})
+	}
+}
+
+// Observe the actual publication validation through a separate reader. A
+// rebuild must replace the common first call, publish the remaining calls,
+// update the session span and checkpoint the new source in one transaction.
+func TestClaudeFirstImportPublication(t *testing.T) {
+	for _, mode := range []string{"rebuild", "scan"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, root := t.Context(), t.TempDir()
+			s, writer, home := newSignalService(t, root)
+			dir := filepath.Join(home, ".claude", "projects", "example")
+			path := filepath.Join(dir, "z.jsonl")
+			start := time.Date(2026, 10, 8, 13, 0, 0, 0, time.UTC)
+			timestamp := func(i int) string { return start.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano) }
+			lines := make([]string, writeTxRows+1)
+			for i := range lines {
+				lines[i] = claudeAssistant("shared", fmt.Sprintf("msg-%d", i), timestamp(i), "")
+			}
+			writeSource(t, filepath.Join(dir, "a.jsonl"), lines[0])
+			scanFacts(t, s)
+			writeSource(t, path, lines...)
+			reader, err := store.OpenReadOnly(ctx, filepath.Join(root, "state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			reports := New(reader, home)
+			type snapshot struct {
+				calls, input               int64
+				stored, owned, checkpoints int
+				latest, last               string
+			}
+			read := func() (snapshot, error) {
+				sum, err := reports.Summary(ctx)
+				if err != nil {
+					return snapshot{}, err
+				}
+				got := snapshot{calls: sum.Counts["events"], input: sum.Tokens["input_tokens"]}
+				err = reader.DB.QueryRowContext(ctx, `SELECT count(*),count(CASE WHEN source_path=? THEN 1 END),
+ (SELECT count(*) FROM usage_source_files WHERE path=?),max(event_at),
+ (SELECT last_at FROM usage_sessions WHERE client='claude' AND session_id='shared')
+FROM usage_events WHERE client='claude' AND session_id='shared'`, path, path).Scan(&got.stored, &got.owned, &got.checkpoints, &got.latest, &got.last)
+				return got, err
+			}
+			old := snapshot{calls: 1, input: 10, stored: 1, latest: timestamp(0), last: timestamp(0)}
+			var observed, chunked atomic.Bool
+			s.Stat = func(name string) (os.FileInfo, error) {
+				info, err := os.Stat(name)
+				// Ignore discovery and reduction. The isolated writer holds its
+				// connection while revalidating the source before publication.
+				if err == nil && name == path && writer.DB.Stats().InUse != 0 {
+					got, readErr := read()
+					t.Logf("before checkpoint: %+v", got)
+					switch {
+					case readErr != nil:
+						t.Errorf("read during publication: %v", readErr)
+					case got == old:
+						observed.Store(true)
+					case mode == "scan" && got.calls == writeTxRows && got.owned == writeTxRows && got.checkpoints == 0:
+						chunked.Store(true)
+					default:
+						t.Errorf("partial publication: %+v", got)
+					}
+				}
+				return info, err
+			}
+			if mode == "rebuild" {
+				if _, warnings, err := s.Rebuild(ctx); err != nil || len(warnings) != 0 {
+					t.Fatalf("rebuild warnings=%v err=%v", warnings, err)
+				}
+			} else {
+				scanFacts(t, s)
+			}
+			if !observed.Load() {
+				t.Error("did not observe the old state during publication")
+			}
+			if mode == "scan" && !chunked.Load() {
+				t.Error("ordinary scan did not publish the first block")
+			}
+			got, err := read()
+			n := len(lines)
+			want := snapshot{calls: int64(n), input: 10 * int64(n), stored: n, owned: n, checkpoints: 1, latest: timestamp(n - 1), last: timestamp(n - 1)}
+			t.Logf("complete: %+v", got)
+			if err != nil || got != want {
+				t.Fatalf("complete source: got %+v want %+v err=%v", got, want, err)
 			}
 		})
 	}

@@ -1098,8 +1098,11 @@ func TestUsageNoScanUsesStoredAggregateUntilDefaultScan(t *testing.T) {
 				events, tokens, partial, warnings := runJSON(label == "no-scan")
 				wantPartial := label == "no-scan"
 				wantWarnings := []string{}
+				if test.name == "summary" {
+					wantWarnings = append(wantWarnings, "unattributed attribution")
+				}
 				if wantPartial {
-					wantWarnings = []string{"source_coverage_unknown"}
+					wantWarnings = append(wantWarnings, "source_coverage_unknown")
 				}
 				if events != wantEvents || tokens != wantTokens || partial != wantPartial || !reflect.DeepEqual(warnings, wantWarnings) {
 					t.Fatalf("%s events=%d tokens=%d partial=%t warnings=%#v; want events=%d tokens=%d partial=%t warnings=%#v", label, events, tokens, partial, warnings, wantEvents, wantTokens, wantPartial, wantWarnings)

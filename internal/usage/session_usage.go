@@ -40,7 +40,7 @@ type InvocationPagination struct {
 
 // SessionUsageSummary returns complete aggregate usage for one logical session.
 func (s *Service) SessionUsageSummary(ctx context.Context, client, sessionID string) (SessionSummary, error) {
-	summary, _, _, err := s.storedReader().readSessionUsage(ctx, client, sessionID, 1, 0, false, true, false)
+	summary, _, _, err := s.projectedReader().readSessionUsage(ctx, client, sessionID, 1, 0, false, true, false)
 	return summary, err
 }
 
@@ -50,14 +50,14 @@ func (s *Service) SessionUsagePage(ctx context.Context, client, sessionID string
 	if err := validateInvocationPage(page, limit); err != nil {
 		return SessionSummary{}, nil, InvocationPagination{}, err
 	}
-	return s.storedReader().readSessionUsage(ctx, client, sessionID, page, limit, all, true, true)
+	return s.projectedReader().readSessionUsage(ctx, client, sessionID, page, limit, all, true, true)
 }
 
 func (s *Service) SessionInvocations(ctx context.Context, client, sessionID string, page, limit int, all bool) ([]SessionInvocation, InvocationPagination, error) {
 	if err := validateInvocationPage(page, limit); err != nil {
 		return nil, InvocationPagination{}, err
 	}
-	_, rows, pagination, err := s.storedReader().readSessionUsage(ctx, client, sessionID, page, limit, all, false, false)
+	_, rows, pagination, err := s.projectedReader().readSessionUsage(ctx, client, sessionID, page, limit, all, false, false)
 	return rows, pagination, err
 }
 

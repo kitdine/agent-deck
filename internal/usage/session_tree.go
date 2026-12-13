@@ -492,7 +492,7 @@ func (l *treeLedgerRead) projection(key session.TreeKey, rules, scope string) *S
 // vector moves before it is verified, fails at once, so a pinned read is
 // answered for that generation or not at all.
 func (s *Service) ReadSessionRows(ctx context.Context, options SessionRowsOptions) (SessionRows, error) {
-	return s.storedReader().readSessionRows(ctx, options)
+	return s.projectedReader().readSessionRows(ctx, options)
 }
 
 func (s usageReader) readSessionRows(ctx context.Context, options SessionRowsOptions) (SessionRows, error) {

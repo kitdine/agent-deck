@@ -428,7 +428,8 @@ func TestModelsDevSharedPlanRequiresCoveredPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	coord.Start(ctx)
-	prepared, err := s.prepareSource(ctx, inventory.Entries[0], false, coord)
+	_, plan := proofInventory(t, s)
+	prepared, err := s.prepareSourceForPlan(ctx, inventory.Entries[0], false, coord, codexReplayEvidence{}, plan)
 	if prepared != nil {
 		prepared.close()
 	}

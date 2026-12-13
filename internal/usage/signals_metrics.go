@@ -69,7 +69,12 @@ type workflowFile struct {
 
 // WorkflowMetrics computes Decision 6's five metrics over one scope.
 func (s *Service) WorkflowMetrics(ctx context.Context, scope SignalScope) (WorkflowMetrics, error) {
-	return workflowMetrics(ctx, s.Store.DB, scope)
+	var metrics WorkflowMetrics
+	err := s.readSignalReport(ctx, func(r *ReportSnapshot) (err error) {
+		metrics, err = workflowMetrics(ctx, r.read.tx, scope)
+		return err
+	})
+	return metrics, err
 }
 
 func workflowMetrics(ctx context.Context, db priceRowsQueryer, scope SignalScope) (WorkflowMetrics, error) {

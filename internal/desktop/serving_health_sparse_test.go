@@ -14,7 +14,11 @@ import (
 // checksum, exactly as an older or sparse publisher could have left it.
 func persistServingBody(t *testing.T, root string, body []byte) {
 	t.Helper()
-	contents, err := encodeServingDocument(body)
+	inputs, err := (Service{StateRoot: root}).publicationInputs(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents, err := encodePublicationBody(body, inputs)
 	if err != nil {
 		t.Fatal(err)
 	}

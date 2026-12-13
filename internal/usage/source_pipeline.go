@@ -47,17 +47,14 @@ func (w *usageWriter) begin() error {
 	if err != nil {
 		return err
 	}
-	if w.round != nil {
-		// Check once under each new write lock, before a stale checkpoint
-		// can commit an external revision as part of this round. Later
-		// sources in this transaction see the writer's own changes.
-		if err = w.round.checkHead(w.ctx, tx); err == nil {
-			err = w.round.verifyRevision(w.ctx, tx)
-		}
-		if err != nil {
-			release()
-			return err
-		}
+	// Check under each new write lock, before a stale checkpoint can
+	// commit an external revision as part of this round.
+	if err = w.round.checkHead(w.ctx, tx); err == nil {
+		err = w.round.verifyRevision(w.ctx, tx)
+	}
+	if err != nil {
+		release()
+		return err
 	}
 	w.tx, w.release, w.rows = tx, release, 0
 	w.finish = perftrace.Span(perftrace.IngestWrite)
@@ -71,12 +68,7 @@ func (w *usageWriter) commit() error {
 		return nil
 	}
 	finishCommit := perftrace.Span(perftrace.UsageCommit)
-	var err error
-	if w.round != nil {
-		err = w.round.commit(w.ctx, w.tx)
-	} else {
-		err = w.tx.Commit()
-	}
+	err := w.round.commit(w.ctx, w.tx)
 	if err == nil {
 		for _, receipt := range w.pending {
 			w.round.committed(receipt)
@@ -119,7 +111,7 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 	}
 	err := w.publish(p)
 	var receipt guardianCommit
-	if err == nil && w.round != nil {
+	if err == nil {
 		receipt, err = w.round.receipt(w.ctx, w.tx, p)
 	}
 	if err != nil && w.tx != nil {
@@ -137,9 +129,7 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if w.round != nil {
-		w.pending = append(w.pending, receipt)
-	}
+	w.pending = append(w.pending, receipt)
 	w.rows += p.rows()
 	if w.rows < writeTxRows && nextReady && time.Since(w.started) < writeTxTime {
 		return false, nil
@@ -163,7 +153,7 @@ func (w *usageWriter) publish(p *preparedSource) error {
 			return err
 		}
 		p.close()
-		retry, prepareErr := w.s.prepareSourceForPlan(w.ctx, p.entry, p.forceRebuild, nil, codexReplayEvidence{}, w.round.proofs())
+		retry, prepareErr := w.s.prepareSourceForPlan(w.ctx, p.entry, p.forceRebuild, nil, codexReplayEvidence{}, w.round.plan)
 		if prepareErr != nil {
 			return prepareErr
 		}
@@ -190,15 +180,12 @@ func (w *usageWriter) publish(p *preparedSource) error {
 		return err
 	}
 	if p.supplement != nil {
-		if w.round == nil {
-			return errCodexEvidence
-		}
 		return w.round.publishSupplement(w.ctx, w.tx, p)
 	}
 	if err = w.publishPrefix(p); err != nil {
 		return err
 	}
-	return w.s.publishPreparedInRound(w.ctx, w.tx, p, w.round)
+	return w.s.publishPrepared(w.ctx, w.tx, p, w.round)
 }
 
 // publishPrefix commits the facts of a large first import in transactions of
@@ -209,6 +196,11 @@ func (w *usageWriter) publish(p *preparedSource) error {
 // imports the source again over the committed prefix. A rewritten or reset
 // source is never split: its replacement must not become visible in parts.
 func (w *usageWriter) publishPrefix(p *preparedSource) error {
+	// Explicit rebuilds publish even a newly discovered source atomically.
+	// An ordinary scan can also force a replay of an individual source.
+	if w.round.rebuildWarnings != nil {
+		return nil
+	}
 	// The proof reducer may suppress a legacy event anywhere in this
 	// source. No block can precede the atomic native ledger swap.
 	if p.proof != nil {
@@ -279,14 +271,9 @@ func (w *usageWriter) validatePrefix(p *preparedSource) error {
 	return p.validate()
 }
 
-// scanSources reduces entries in parallel and publishes them in order. stats
-// receives each source's counts after its publication.
-func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, failures *ingest.FailureCache, forceRebuild func(InventoryEntry) bool, stats func(map[string]int)) error {
-	return s.scanSourcesInRound(ctx, entries, failures, forceRebuild, stats, nil)
-}
-
+// scanSourcesInRound reduces entries in parallel and publishes them in order.
 func (s *Service) scanSourcesInRound(ctx context.Context, entries []InventoryEntry, failures *ingest.FailureCache,
-	forceRebuild func(InventoryEntry) bool, stats func(map[string]int), round *GuardianRound) error {
+	forceRebuild func(InventoryEntry) bool, round *GuardianRound) error {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -321,7 +308,7 @@ func (s *Service) scanSourcesInRound(ctx context.Context, entries []InventoryEnt
 				return ingest.Reduced[*preparedSource]{Err: err}
 			}
 			finish := perftrace.Span(perftrace.IngestReduce)
-			p, err := s.prepareSourceForPlan(ctx, entry, forceRebuild(entry), s.Coordinator, codexReplayEvidence{}, round.proofs())
+			p, err := s.prepareSourceForPlan(ctx, entry, forceRebuild(entry), s.Coordinator, codexReplayEvidence{}, round.plan)
 			finish()
 			if err != nil {
 				failures.Remember(entry.source(), err, s.Home, forceRebuild(entry))
@@ -333,10 +320,6 @@ func (s *Service) scanSourcesInRound(ctx context.Context, entries []InventoryEnt
 		func(_ int, p *preparedSource, nextReady bool) (bool, error) {
 			committed, err := writer.write(p, nextReady)
 			if err == nil {
-				if round == nil {
-					failures.Clear(p.entry.Path)
-					stats(p.r)
-				}
 				if p.r["native_conflicts"] > 0 {
 					sourceErrors = errors.Join(sourceErrors, ingest.SourceFailure(p.entry.source(), errAntigravityEventConflict))
 				}
