@@ -184,12 +184,7 @@ func (p *spanReplay) publish(t *testing.T, rewritten ...string) spanPublication 
 	if err != nil {
 		t.Fatal(err)
 	}
-	out.kept = true
-	for _, r := range next {
-		if old, ok := sw.old[r.Key]; !ok || !r.sameEvent(old) {
-			out.kept = false
-		}
-	}
+	out.kept = keptLedgerRows(next, sw.old, len(sw.Before))
 	if _, err := sw.apply(ctx, settled); err != nil {
 		t.Fatal(err)
 	}
@@ -280,6 +275,69 @@ func TestGuardianSessionSpanKeptRowFactsFlip(t *testing.T) {
 	}
 	if n := identityCount(t, f.s, "SELECT COUNT(*) FROM usage_sessions WHERE client='codex' AND session_id=?", treeChild); n != 1 {
 		t.Fatalf("%d spans of the child, want its restored one", n)
+	}
+}
+
+// Two copies of one execution hold two rows. Rewriting one copy to a bare
+// header removes its row and leaves the other row exactly as it was, so the
+// swap must not read as kept: the count of rows is part of what stays.
+func TestGuardianSessionSpanRemovedRowIsNotKept(t *testing.T) {
+	f := newLedgerSwapFixture(t)
+	b := f.write(t, "child", guardianChildLines(t, treeChild, treeParent, "response", "origin", 200)...)
+	scanFacts(t, f.s)
+	f.write(t, "other", guardianChildLines(t, treeOther, treeParent, "response", "origin", 200)...)
+	scanFacts(t, f.s)
+	replay := newSpanReplay(t, f)
+	if got := replay.publish(t); !got.kept || len(got.due) != 0 {
+		t.Fatalf("an unchanged settlement left due %v, kept %v", got.due, got.kept)
+	}
+	f.write(t, "child", treeMeta(t, treeChild, treeParent, nil))
+	got := replay.publish(t, b)
+	if got.kept {
+		t.Fatal("a swap that removed a row reads as kept while the remaining row stayed as it was")
+	}
+	if _, ok := got.due[codexSessionKey(treeChild)]; !ok {
+		t.Fatalf("due %v: the session that lost its row was not rebuilt", got.due)
+	}
+	f.checkSessions(t, treeOther)
+}
+
+// keptLedgerRows reports whether a swap leaves exactly the prior rows of its
+// digest: as many rows as before, each the same event as the row it keeps.
+// A removed row is as much a change as a rewritten one.
+func keptLedgerRows(next []codexLedgerImage, old map[string]codexLedgerImage, before int) bool {
+	if len(next) != before {
+		return false
+	}
+	for _, r := range next {
+		if prior, ok := old[r.Key]; !ok || !r.sameEvent(prior) {
+			return false
+		}
+	}
+	return true
+}
+
+// The replay's kept flag must not survive a swap that removes a row while
+// every remaining row stays as it was.
+func TestSpanReplayKeptRowsCountsRemovedRows(t *testing.T) {
+	image := func(key string, input int64) codexLedgerImage {
+		return codexLedgerImage{Event: Event{Key: key, Client: "codex", SessionID: "s", EventID: key, Tokens: map[string]int64{"input_tokens": input}}}
+	}
+	old := map[string]codexLedgerImage{"a": image("a", 1), "b": image("b", 2)}
+	for _, c := range []struct {
+		name string
+		next []codexLedgerImage
+		want bool
+	}{
+		{name: "both rows kept", next: []codexLedgerImage{image("a", 1), image("b", 2)}, want: true},
+		{name: "one row removed", next: []codexLedgerImage{image("a", 1)}},
+		{name: "every row removed"},
+		{name: "one row rewritten", next: []codexLedgerImage{image("a", 1), image("b", 3)}},
+		{name: "one row replaced", next: []codexLedgerImage{image("a", 1), image("c", 2)}},
+	} {
+		if got := keptLedgerRows(c.next, old, len(old)); got != c.want {
+			t.Errorf("%s: kept %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 

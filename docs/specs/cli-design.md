@@ -2086,7 +2086,17 @@ current month in the machine timezone.
 
 `usage stats` defaults to `period=7d`, `group-by=auto`, and `metric=tokens`.
 It accepts `today`, `7d`, `30d`, `week`, `month`, `6m`, and `all`, or an
-inclusive local-date `--from/--to` pair. Explicit grouping supports hour, day,
+inclusive local-date `--from/--to` pair. `all` runs from the earlier of the
+first usage occurrence and the first classified work-signal turn across all
+clients, whatever `--client` selects, to now; with neither it falls back to
+today. A report that can include Codex rows (no `--client`, or
+`--client codex`) takes that first occurrence from the verified Codex
+projection and fails with `invalid Codex response evidence` when stored Codex
+response evidence cannot be proven. A report restricted to another client
+reads the same all-client start from the stored events without the
+projection: none of its own rows can precede that start, and unrelated Codex
+evidence never fails it. Every other read restricted to another client is
+likewise independent of Codex evidence. Explicit grouping supports hour, day,
 Monday-based week, and month; `period=week` is the current local Monday 00:00
 through now and remains distinct from rolling `7d`. Filters accept client,
 exact model, and exact runtime provider name. One indexed
@@ -2123,7 +2133,17 @@ sections.
 `usage signals` reads the same persisted derivation directly. It reuses the
 usage family's `--period`, `--client`, `--format`, and `--no-color` semantics;
 adds repeatable `--kind` plus `--sub` and `--activity`; and deliberately has no
-`--top`. `--kind` selects Activity, Workflow, or Tooling families. `--activity`
+`--top`. `--kind` selects Activity, Workflow, or Tooling families. Workflow
+and Tooling read only persisted work signals and tool calls, so the report
+itself never depends on Codex response evidence for any client. Only a
+`--period all` start can, as in `usage stats`: with `--client codex` or no
+client it comes from the projected first occurrence, so those selections
+refuse unprovable Codex response evidence even for Workflow or Tooling alone,
+while a selection restricted to another client reads its start from the
+stored rows and does not. Activity prices responses: a
+Codex or all-client Activity selection fails like the usage report on
+unprovable Codex response evidence, and a selection restricted to another
+client does not. `--activity`
 accepts a category or subcategory, restricts every family to the same turns,
 implies `--sub`, renormalizes displayed shares inside that filtered scope, and
 leaves absolute cost and event counts unchanged. Text distinguishes measured zero from an

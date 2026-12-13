@@ -12,7 +12,7 @@ import (
 )
 
 type usageRangeReader interface {
-	EarliestEventAt(context.Context) (*time.Time, error)
+	EarliestEventAtFor(context.Context, string) (*time.Time, error)
 	EarliestSignalAt(context.Context) (*time.Time, error)
 }
 
@@ -57,7 +57,11 @@ func (q usageReportQuery) window(ctx context.Context, reader usageRangeReader) (
 	if q.stats == nil && q.period == "" {
 		return sessionorigin.Selection{}, nil
 	}
-	from, to, err := resolveUsageRange(ctx, reader, q.period, q.from, q.to, q.now, q.location)
+	client := ""
+	if q.stats != nil {
+		client = q.stats.Client
+	}
+	from, to, err := resolveUsageRange(ctx, reader, q.period, client, q.from, q.to, q.now, q.location)
 	return usageSelectionWindow(q.period, q.from, from, to), err
 }
 

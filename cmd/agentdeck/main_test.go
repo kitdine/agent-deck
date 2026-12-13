@@ -3337,7 +3337,7 @@ func TestResolveUsageRangeWeekIsCurrentLocalWeekAcrossBoundaries(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			from, to, rangeErr := resolveUsageRange(context.Background(), nil, "week", "", "", test.now, location)
+			from, to, rangeErr := resolveUsageRange(context.Background(), nil, "week", "", "", "", test.now, location)
 			if rangeErr != nil {
 				t.Fatal(rangeErr)
 			}

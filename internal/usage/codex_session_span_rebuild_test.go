@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -206,11 +207,50 @@ func assertSessionSpansMatchInputs(t *testing.T, s *Service) {
 
 // withFinishTxRows lowers the row target of the final settlement for one
 // test, so that its split into transactions does not depend on the clock.
-func withFinishTxRows(t *testing.T, rows int) {
+// The target is package state: a test that sets it must not call
+// t.Parallel, and no test running beside it may scan. A target below one
+// would never consume a digest, so the settlement loop would not end.
+func withFinishTxRows(t testing.TB, rows int) {
 	t.Helper()
+	if rows <= 0 {
+		t.Fatalf("finishTxRows must be positive, got %d", rows)
+	}
 	prior := finishTxRows
 	finishTxRows = rows
 	t.Cleanup(func() { finishTxRows = prior })
+}
+
+// fatalRecorder stands in for a test whose helper must stop it. Fatalf
+// records the message and ends only the goroutine running the helper.
+type fatalRecorder struct {
+	testing.TB
+	fatal string
+}
+
+func (r *fatalRecorder) Helper() {}
+
+func (r *fatalRecorder) Fatalf(format string, args ...any) {
+	r.fatal = fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+
+// A target below one would never consume a digest. The helper refuses it
+// before it changes the package target.
+func TestWithFinishTxRowsRejectsNonPositiveTargets(t *testing.T) {
+	prior := finishTxRows
+	for _, rows := range []int{0, -1} {
+		recorder := &fatalRecorder{TB: t}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			withFinishTxRows(recorder, rows)
+		}()
+		<-done
+		if recorder.fatal == "" || finishTxRows != prior {
+			t.Errorf("target %d: fatal %q, finishTxRows %d (was %d)", rows, recorder.fatal, finishTxRows, prior)
+		}
+	}
+	finishTxRows = prior
 }
 
 // historyRollout writes one rollout of a session with the given owner and

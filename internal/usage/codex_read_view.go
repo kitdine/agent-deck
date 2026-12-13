@@ -47,6 +47,12 @@ func prepareCodexReadView(ctx context.Context, r *pricingRead) error {
 	return nil
 }
 
+// codexIndependent reports whether a read selecting client can observe no
+// Codex row: it names a client and that client is not Codex.
+func codexIndependent(client string) bool {
+	return client != "" && client != "codex"
+}
+
 // requireCodex builds the deferred projection at most once per read. A
 // failure stays the answer for every later Codex read in the transaction.
 func (r *pricingRead) requireCodex(ctx context.Context) error {
@@ -61,7 +67,7 @@ func (r *pricingRead) requireCodex(ctx context.Context) error {
 // another client sees exactly the empty view, whatever the Codex ledger
 // holds. An unrestricted or Codex read still requires the full projection.
 func (r *pricingRead) codexFor(ctx context.Context, client string) (*codexReadView, error) {
-	if r.codex == nil && r.codexLazy && client != "" && client != "codex" {
+	if r.codex == nil && r.codexLazy && codexIndependent(client) {
 		return &codexReadView{}, nil
 	}
 	if err := r.requireCodex(ctx); err != nil {
@@ -643,6 +649,30 @@ func (r *pricingRead) earliestOccurrence(ctx context.Context) (*time.Time, error
 		return nil
 	})
 	return first, err
+}
+
+// earliestPhysicalOccurrence is the first stored event of any client,
+// without the Codex projection. A report restricted to another client takes
+// its `all` start from here: the start stays global, so none of the selected
+// rows can fall before it, and unrelated Codex evidence cannot refuse it.
+// As in earliestSignalAt, the index bounds the sort to the first second.
+func earliestPhysicalOccurrence(ctx context.Context, db usageQueryer) (*time.Time, error) {
+	const query = `WITH first_second(t) AS (
+		SELECT substr(MIN(event_at),1,19) FROM usage_events
+	)
+	SELECT event_at FROM first_second JOIN usage_events ON event_at BETWEEN t AND t||'Z'
+	ORDER BY rtrim(event_at,'Z') LIMIT 1`
+	var raw string
+	if err := db.QueryRowContext(ctx, query).Scan(&raw); errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	at, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return nil, err
+	}
+	return &at, nil
 }
 
 func compareReadEvents(a, b storedEvent) int {

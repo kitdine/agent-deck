@@ -312,6 +312,8 @@ func (s *Service) partitionInputs(ctx context.Context, read *pricingRead, graph 
 		return nil, nil, window, err
 	}
 	// Partitions cover every client, so they consume the full projection.
+	// A window without a Codex partition still refuses evidence it cannot
+	// prove: the projection could move a Codex response into the window.
 	if err := read.requireCodex(ctx); err != nil {
 		return nil, nil, window, err
 	}

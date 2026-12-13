@@ -4389,7 +4389,7 @@ func newUsageCommandWithReports(opts *commandOptions, reports usageReportReader)
 		}
 		_, scanErr := runUsageScanRound(ctx, opts, s.Progress)
 		now := time.Now()
-		from, to, err := resolveUsageRange(ctx, s, signalsPeriod, "", "", now, displayLocation())
+		from, to, err := resolveUsageRange(ctx, s, signalsPeriod, signalsClient, "", "", now, displayLocation())
 		if err != nil {
 			return nil, false, nil, err
 		}
@@ -4481,7 +4481,9 @@ func usageSelectionWindow(period, explicitFrom string, from, to time.Time) sessi
 	return sessionorigin.Selection{Period: period, From: from, To: to}
 }
 
-func resolveUsageRange(ctx context.Context, service usageRangeReader, period, fromText, toText string, now time.Time, location *time.Location) (time.Time, time.Time, error) {
+// resolveUsageRange resolves a report window. The `all` start is global for
+// every client filter; only its read differs: see EarliestEventAtFor.
+func resolveUsageRange(ctx context.Context, service usageRangeReader, period, client, fromText, toText string, now time.Time, location *time.Location) (time.Time, time.Time, error) {
 	if location == nil {
 		location = displayLocation()
 	}
@@ -4520,7 +4522,7 @@ func resolveUsageRange(ctx context.Context, service usageRangeReader, period, fr
 	case "6m":
 		from = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, location).AddDate(0, -5, 0)
 	case "all":
-		earliest, err := service.EarliestEventAt(ctx)
+		earliest, err := service.EarliestEventAtFor(ctx, client)
 		if err != nil {
 			return time.Time{}, time.Time{}, err
 		}

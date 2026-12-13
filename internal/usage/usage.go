@@ -3030,6 +3030,18 @@ func (r *ReportSnapshot) EarliestEventAt(ctx context.Context) (*time.Time, error
 	return r.read.earliestOccurrence(ctx)
 }
 
+// EarliestEventAtFor is the `all` start of a report selecting client. A
+// Codex or unrestricted report starts at the projected first occurrence and
+// refuses evidence it cannot prove. A report restricted to another client
+// keeps the same all-client start, read from the stored rows, so it neither
+// builds nor depends on the Codex projection.
+func (r *ReportSnapshot) EarliestEventAtFor(ctx context.Context, client string) (*time.Time, error) {
+	if codexIndependent(client) {
+		return earliestPhysicalOccurrence(ctx, r.read.tx)
+	}
+	return r.read.earliestOccurrence(ctx)
+}
+
 func (r *ReportSnapshot) SummaryRange(ctx context.Context, from, to time.Time) (Summary, error) {
 	return r.read.summaryRange(ctx, InvocationPricingFilter{From: from, To: to, occurrences: true})
 }
@@ -3084,6 +3096,15 @@ func (s *Service) EarliestEventAt(ctx context.Context) (*time.Time, error) {
 	var first *time.Time
 	err := s.ReadReport(ctx, s.now(), nil, func(r *ReportSnapshot) (err error) {
 		first, err = r.EarliestEventAt(ctx)
+		return err
+	})
+	return first, err
+}
+
+func (s *Service) EarliestEventAtFor(ctx context.Context, client string) (*time.Time, error) {
+	var first *time.Time
+	err := s.ReadReport(ctx, s.now(), nil, func(r *ReportSnapshot) (err error) {
+		first, err = r.EarliestEventAtFor(ctx, client)
 		return err
 	})
 	return first, err

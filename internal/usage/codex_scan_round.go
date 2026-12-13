@@ -710,7 +710,9 @@ func (r *GuardianRound) settle(ctx context.Context, tx *sql.Tx, d string, p *pre
 }
 
 // finishTxRows is the row target of one final settlement transaction. Tests
-// lower it to split the settlement into transactions whatever the clock does.
+// lower it through withFinishTxRows to split the settlement into
+// transactions whatever the clock does. It is package state, so those tests
+// must not run in parallel with any scan. It must stay positive.
 var finishTxRows = writeTxRows
 
 // Digest swaps have their own savepoints and cannot be split across
