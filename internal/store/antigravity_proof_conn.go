@@ -36,10 +36,36 @@ func (m sqliteMain) same(other sqliteMain) bool {
 // Also reject observed changes during Open itself, including a rename back
 // to the original name. Later writes to the same file are expected.
 func unchangedDuringOpen(before, after os.FileInfo) bool {
-	_, a, ok := ingest.FileGeneration(before)
-	_, b, stable := ingest.FileGeneration(after)
-	return ok && stable && a != 0 && a == b
+	a, ok := changeTime(before)
+	b, stable := changeTime(after)
+	return ok && stable && a == b
 }
+
+func changeTime(info os.FileInfo) (int64, bool) {
+	_, at, ok := ingest.FileGeneration(info)
+	return at, ok && at != 0
+}
+
+// changedDuringOpen reports an Open that kept the same root and file but whose
+// change times moved, so it cannot be verified. Any create, rename or delete in
+// the root and any checkpoint of the file does that; so would a rename away and
+// back. None of these makes the database itself unusable.
+func changedDuringOpen(before, after sqliteMain) bool {
+	if !before.same(after) {
+		return false
+	}
+	for _, info := range []os.FileInfo{before.dir, after.dir, before.file, after.file} {
+		if _, ok := changeTime(info); !ok {
+			return false
+		}
+	}
+	return !unchangedDuringOpen(before.dir, after.dir) || !unchangedDuringOpen(before.file, after.file)
+}
+
+// proofOpenAttempts bounds the physical opens one Connect may spend on Opens
+// that cannot be verified. The last such connection is still returned, without
+// a proof identity, exactly as before.
+const proofOpenAttempts = 4
 
 // Preserve the driver's database/sql interfaces and the raw connection
 // methods used by hooks and online backup. An unknown driver gets no proof.
@@ -64,22 +90,35 @@ type proofConn struct {
 	discard bool
 }
 
+// A change time only says whether this Open can be verified. Normal writes in
+// the root and checkpoints move it, so close an unverifiable connection before
+// any use and open a fresh one, which must pass the same check on its own. An
+// observed replacement, a missing or unknown identity, or the last attempt
+// yields a connection without proof identity, never a retried pass.
 func openProofConn(base driver.Driver, dsn, path string) (driver.Conn, error) {
-	before := observeSQLiteMain(path)
-	raw, err := base.Open(dsn)
-	if err != nil {
-		return nil, err
+	for attempt := 1; ; attempt++ {
+		before := observeSQLiteMain(path)
+		raw, err := base.Open(dsn)
+		if err != nil {
+			return nil, err
+		}
+		conn, ok := raw.(sqliteDriverConn)
+		if !ok {
+			return raw, nil
+		}
+		after := observeSQLiteMain(path)
+		c := &proofConn{sqliteDriverConn: conn}
+		if before.same(after) && unchangedDuringOpen(before.dir, after.dir) && unchangedDuringOpen(before.file, after.file) {
+			c.main = before
+			return c, nil
+		}
+		if attempt >= proofOpenAttempts || !changedDuringOpen(before, after) {
+			return c, nil
+		}
+		if err := conn.Close(); err != nil {
+			return nil, err
+		}
 	}
-	conn, ok := raw.(sqliteDriverConn)
-	if !ok {
-		return raw, nil
-	}
-	after := observeSQLiteMain(path)
-	c := &proofConn{sqliteDriverConn: conn}
-	if before.same(after) && unchangedDuringOpen(before.dir, after.dir) && unchangedDuringOpen(before.file, after.file) {
-		c.main = before
-	}
-	return c, nil
 }
 
 // database/sql checks this option on the very connection executing the

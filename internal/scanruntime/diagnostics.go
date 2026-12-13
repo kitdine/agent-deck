@@ -310,6 +310,7 @@ var diagnosticSentinels = []struct {
 	{"store.ErrTelemetrySourceIdentityPending", store.ErrTelemetrySourceIdentityPending},
 	{"store.ErrCoverageIncomplete", store.ErrCoverageIncomplete},
 	{"store.ErrUsagePartitionChanged", store.ErrUsagePartitionChanged},
+	{"store.ErrAntigravityProofUnavailable", store.ErrAntigravityProofUnavailable},
 	{"desktop.ErrServingChanged", desktop.ErrServingChanged},
 	{"desktop.ErrDerivedSnapshotCacheChanged", desktop.ErrDerivedSnapshotCacheChanged},
 }

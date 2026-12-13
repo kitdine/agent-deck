@@ -260,6 +260,7 @@ func TestDiagnosticEntryLocatesLikelyFieldFailures(t *testing.T) {
 		{"unreadable source", withStage("discovery", denied), diagnosticEntry{Stage: "discovery", ErrorCode: "scan_failed", ErrorTypes: []string{"*scanruntime.stageError", "*fs.PathError", "syscall.Errno"}, Sentinels: []string{"fs.ErrPermission"}, SystemErrors: []diagnosticSyscall{{Type: "*fs.PathError", Op: "open", Errno: "EACCES"}}}},
 		{"cancelled", withStage("batch 2 of 5 start", cancelled.Err()), diagnosticEntry{Stage: "batch 2 of 5 start", ErrorCode: "cancelled", ErrorTypes: []string{"*scanruntime.stageError", "*errors.errorString"}, Sentinels: []string{"context.Canceled"}}},
 		{"deadline", withStage("settle_and_classify", expired.Err()), diagnosticEntry{Stage: "settle_and_classify", ErrorCode: "deadline_exceeded", ErrorTypes: []string{"*scanruntime.stageError", "context.deadlineExceededError"}, Sentinels: []string{"context.DeadlineExceeded"}}},
+		{"proof unavailable", withStage("bind_usage", store.ErrAntigravityProofUnavailable), diagnosticEntry{Stage: "bind_usage", ErrorCode: "scan_failed", ErrorTypes: []string{"*scanruntime.stageError", "*errors.errorString"}, Sentinels: []string{"store.ErrAntigravityProofUnavailable"}}},
 	}
 	log := newDiagnosticLog(root)
 	log.now = func() time.Time { return diagnosticTestClock }

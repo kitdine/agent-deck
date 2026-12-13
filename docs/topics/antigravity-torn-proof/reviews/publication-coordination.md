@@ -337,3 +337,57 @@ Completion gate: VERIFIED
 独立 Codex 6.3 Astra max 冷复评。基线 `f01a0a9f5f95c897ead5dfbd111d4a27c07908f3`，五文件树 `8cddc315611e6f56a00b218c3bbcfcc9087938fd`，标准二进制差异 SHA-256 为 `065b11999e267b63614a576cc2ed2e8f22754a9bfd6cac05c30afdc67781cead`。主控核实五个文件及差异，CEv1 包含出借资格在内的七项全部通过，旧基线的失败观察保留。
 
 作者在 Go 1.27.4、darwin/amd64 离线隔离环境下通过 `scripts/run-go-test.sh` 执行定向竞态测试。修订前两个方向均在先登记失败后写入标记 71，修订后保持原值 0。新增 3 个顶层及 11 个关联用例，含子项共 31 项通过，零跳过。定向 build、vet、格式及差异检查通过。独立复评核对实现、SQLite 交错和断言，复用未变测试结果。合成树 `f81d61924c404921b1b53af1d9a9ce399dec403c` 仅用于定位接入点，未用作服务级通过证据。
+
+## Round 11 — 2026-12-13
+
+### 📋 状态根或主库 ctime 变化时的证明连接身份
+
+📊 综合评分 8/10
+
+✅ 复评未通过
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+### 🔴 必须修复
+
+**ATP-PC-R11-F1 · P3 · open**。第 13 项原生验收测量发现，状态根内任何条目的创建或删除、一次 WAL 检查点都会推进根目录或主库的 ctime。`openProofConn` 要求打开前后两次观察的 ctime 不变，否则连接不带证明身份。随后 `bind_usage` 或 `bind_session` 以 `ErrAntigravityProofUnavailable` 失败，日志里没有登记的哨兵错误；在零来源变动的隔离测量中，50 轮里用量失败 13 次、会话失败 7 次，下一轮自愈。修订在打开前后观察 dev/ino 一致、只有 ctime 变化时关闭这条物理连接并重开，至多 4 次；替换、符号链接、观察缺失和次数用尽都不重试，并把该错误登记为诊断哨兵。被丢弃连接的 `Close` 没有测试保护，去掉它的变异存活，每次重试会漏一个句柄。
+
+💡 由测试驱动统计被丢弃连接的关闭次数，按重试成功、次数用尽、移走又改回和不重试四类路径断言。
+
+### 🟢 已核实的行为
+
+重开的是新连接，须重新通过同样的前后核对，被丢弃的连接从未用于读写，所以「移走又改回」不会因此放行，残余面与修订前相同。没有遗漏同类的严格 ctime 核对：证明租约续期、读池比对和桌面缓存只比 dev/ino，其余 ctime 比较针对来源文件或外部 Antigravity 来源。`store.Open` 在证明不可用时不报错，符合设计。
+
+### 📝 证据与边界
+
+独立 Claude Sonnet 冷评审，作者为 Claude Opus。基线 `d8c2075479ca1a5fcacb96167209ec923c3b667f`，四文件树 `9b48cdc7`。后台每 2 毫秒在状态根创建并删除临时文件时，基线的用量与会话绑定各失败 83/150，修订后 0/150。重试多开一次、重试沿用旧观察、次数用尽仍发证明、只看主库 ctime 四个变异被杀死。基线与修订两棵树共有的七个既有失败与本修订无关，分别记入 Beads `ad-bug-proof-round-fixture-scan-lock`、`ad-bug-serving-round-double-publication`、`ad-bug-antigravity-catchup-unrecognized-transcript`；未解析 `t.TempDir()` 造成的 26 个 store 失败记入 `ad-bug-store-tests-unresolved-tempdir`。未做端到端 `D-state-dir-ctime` 复测，以 store 层同款扰动代替。
+
+### 后续安排
+
+修复：antigravity-torn-proof / publication-coordination / ATP-PC-R11-F1
+
+## Round 12 — 2026-12-13
+
+### 📋 被丢弃证明连接的关闭
+
+📊 综合评分 9.5/10
+
+✅ 复评通过
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+### 🔴 必须修复
+
+无。**ATP-PC-R11-F1 · P3 · closed**。测试驱动为每条物理连接加计数包装，各路径的关闭次数均被断言：重试成功打开 2 次、关闭 1 次；次数用尽关闭 `proofOpenAttempts-1` 次，最后一条交给调用方；移走又改回的文件与根目录两例关闭数为打开数减 1；替换和符号链接打开 1 次、关闭 0 次。
+
+### 🟢 已核实的行为
+
+本轮只改 `internal/store/antigravity_proof_conn_test.go`，生产代码与第 11 轮评审版本逐字相同。计数包装仍满足 `sqliteDriverConn`，只在锁内计数后转调，不改变被测行为。`SetMaxOpenConns(1)` 下只有一条物理连接，读数时序可靠。
+
+### 📝 证据与边界
+
+独立 Claude Sonnet 冷复评，作者为 Claude Opus。基线 `d8c2075479ca1a5fcacb96167209ec923c3b667f`，四文件树 `0d51d09a06ce4900f14072282c5274e69c5fb6bf`，八位对象缩写二进制差异 SHA-256 为 `f2d69421bb0db6ea0bbabef3379d8a696d1c718f90fe3077ea5cbec9ec738a33`。去掉丢弃连接 `Close` 的变异现被 5 个子项杀死，前四个变异及丢弃时关闭两次的变异仍被杀死。`-race -count=3` 30 项、`-count=20` 180 项通过，`go vet` 与格式检查通过。生产代码未变，第 11 轮的 store 全包与 usage、session Antigravity 用例结论沿用。主控核对四个文件及差异，CEv1 七项全部通过。
