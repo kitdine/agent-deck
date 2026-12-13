@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-13
+retired: 2026-12-13
 ---
 
 # 缺陷：菜单栏页签条的「归因」页签在任何页签选中时都报告 AXSelected
