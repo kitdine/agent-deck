@@ -263,4 +263,3 @@ Round 2 re-review of the Round 1 finding A1-F1 (P3): the fix record named no car
 
 Verdict: PASS, 10/10.
 ```
-
