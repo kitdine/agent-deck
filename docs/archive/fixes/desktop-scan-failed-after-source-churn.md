@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-13
+retired: 2026-12-13
 ---
 
 # 缺陷：协调扫描进行中某个会话源被替换、移走或压缩，整轮用量以 `scan_failed` 失败
