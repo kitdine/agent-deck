@@ -579,6 +579,9 @@ struct MenuBarSurfaceView: View {
 							.scaledToFit()
 							.frame(width: 14, height: 12)
 							.foregroundStyle(selected ? DesktopVisualTheme.accent : DesktopVisualTheme.muted)
+							// SwiftUI gives a `checkmark…` symbol the selected trait, and
+							// the button merges it: only `selected` below may set it.
+							.accessibilityRemoveTraits(.isSelected)
 						if !MenuBarGeometry.isNarrow {
 							Text(tab.title)
 								.font(.system(size: 11))
