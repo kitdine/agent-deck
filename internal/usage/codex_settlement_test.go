@@ -532,6 +532,302 @@ func TestGuardianSettlementUnplacedPricing(t *testing.T) {
 	}
 }
 
+// Every order of the stored alternatives of one slot.
+func candidateOrders(alternatives []codexResponseCandidate) [][]codexResponseCandidate {
+	var orders [][]codexResponseCandidate
+	var permute func([]codexResponseCandidate, int)
+	permute = func(s []codexResponseCandidate, k int) {
+		if k == len(s) {
+			orders = append(orders, slices.Clone(s))
+			return
+		}
+		for i := k; i < len(s); i++ {
+			s[k], s[i] = s[i], s[k]
+			permute(s, k+1)
+			s[k], s[i] = s[i], s[k]
+		}
+	}
+	permute(slices.Clone(alternatives), 0)
+	return orders
+}
+
+// An execution response is written before its turn context can supply the
+// model and turn index, an old serializer may drop the request facts, and a
+// later proof may add pairing or pricing evidence. None of these fields is
+// part of the member identity, so stored copies of one slot can agree on
+// position, amount, owner and carrier while disagreeing on them alone. The
+// decoder orders such alternatives by fingerprint; settlement must not.
+//
+// A copy that lacks a model, a turn or a fact says nothing against a copy
+// that has it, so the known value stands. Only two present, different values
+// are a conflict, and then no pricing basis is confirmed: the model is
+// dropped and the request facts reset, which leaves the price missing rather
+// than the price of one alternative. A turn conflict clears only the turn.
+func TestGuardianSettlementConflictingCopiesPricingBasis(t *testing.T) {
+	g := settlementParent(t, "G", "origin", 100)
+	b := settlementChild(t, "B", treeChild, "origin", 100)
+	c := settlementChild(t, "C", treeOther, "origin", 100)
+	exec := b[0].Candidate
+	if len(b) != 1 || exec.Kind != codexExecution || exec.Model != "gpt-5.4" || exec.Index != 1 || exec.Pair != "" ||
+		exec.Facts == nil || exec.Facts.ExecutedTier != "" || exec.Facts.Pricing == nil || exec.Facts.Pricing.ActualModel != "" ||
+		exec.Facts.ContextInputTokens != nil || exec.Facts.InputTokens == nil {
+		t.Fatal("fixture lacks a priced, indexed execution")
+	}
+	// The request facts of exec with some fields changed. A nil count or an
+	// empty string is an absent field.
+	factsWith := func(changes ...func(*RequestFacts)) *RequestFacts {
+		f := *exec.Facts
+		pricing := *f.Pricing
+		f.Pricing = &pricing
+		for _, change := range changes {
+			change(&f)
+		}
+		return &f
+	}
+	count := func(n int64) *int64 { return &n }
+	actualModel := func(m string) func(*RequestFacts) { return func(f *RequestFacts) { f.Pricing.ActualModel = m } }
+	tier := func(v string) func(*RequestFacts) { return func(f *RequestFacts) { f.ExecutedTier = v } }
+	contextTokens := func(n int64) func(*RequestFacts) { return func(f *RequestFacts) { f.ContextInputTokens = count(n) } }
+	inputTokens := func(n int64) func(*RequestFacts) { return func(f *RequestFacts) { f.InputTokens = count(n) } }
+	alternative := func(change func(*codexResponseCandidate)) codexResponseCandidate {
+		alt := exec
+		change(&alt)
+		return alt
+	}
+	withFacts := func(f *RequestFacts) codexResponseCandidate {
+		return alternative(func(alt *codexResponseCandidate) { alt.Facts = f })
+	}
+	noModel := alternative(func(alt *codexResponseCandidate) { alt.Model = "" })
+	otherModel := alternative(func(alt *codexResponseCandidate) { alt.Model = "gpt-5.5" })
+	early := alternative(func(alt *codexResponseCandidate) { alt.Model, alt.Index = "", 0 })
+	noFacts := withFacts(nil)
+	// Each of these has just one of the model, the turn and the facts.
+	onlyModel := alternative(func(alt *codexResponseCandidate) { alt.Facts, alt.Index = nil, 0 })
+	onlyTurn := alternative(func(alt *codexResponseCandidate) { alt.Model, alt.Facts = "", nil })
+	onlyFacts := alternative(func(alt *codexResponseCandidate) { alt.Model, alt.Index = "", 0 })
+	unindexed := alternative(func(alt *codexResponseCandidate) { alt.Index = 0 })
+	// A second real turn. Zero is the "no turn" value, covered by unindexed.
+	reindexed := alternative(func(alt *codexResponseCandidate) { alt.Index = exec.Index + 1 })
+	paired := alternative(func(alt *codexResponseCandidate) { alt.Pair, alt.Corroborated = "dual", true })
+	pairedReindexed := alternative(func(alt *codexResponseCandidate) {
+		alt.Pair, alt.Corroborated, alt.Index = "dual", true, exec.Index+1
+	})
+	actual, otherActual := withFacts(factsWith(actualModel("gpt-5.5"))), withFacts(factsWith(actualModel("gpt-5.6")))
+	fast, slow := withFacts(factsWith(tier("priority"))), withFacts(factsWith(tier("flex")))
+	// Codex selects the long-context price from these two counts alone
+	// (catalog_pricing.go billingTokens), so each is a pricing input.
+	longContext, longerContext := withFacts(factsWith(contextTokens(300000))), withFacts(factsWith(contextTokens(400000)))
+	moreInput := withFacts(factsWith(inputTokens(*exec.Facts.InputTokens + 1)))
+	// The other pricing evidence: a list that is empty or absent is missing,
+	// and a flag has no missing value.
+	eligibility := func(v ...string) func(*RequestFacts) { return func(f *RequestFacts) { f.Pricing.Eligibility = v } }
+	chatgpt := func(f *RequestFacts) { f.Pricing.ChatGPT = true }
+	eligible, otherEligible := withFacts(factsWith(eligibility("plus"))), withFacts(factsWith(eligibility("pro")))
+	subscribed := withFacts(factsWith(chatgpt))
+	// Independent of the helper under test: the request facts minus the
+	// private settlement envelope.
+	plain := func(f *RequestFacts) RequestFacts {
+		v := *f
+		v.codexResponse = nil
+		return v
+	}
+	digest := codexDigest("response")
+	// facts is the expected request facts, nil for the reset base facts.
+	type want struct {
+		scope, path, model string
+		index              int
+		facts              *RequestFacts
+	}
+	known := func(model string, index int, facts *RequestFacts) want {
+		return want{codexExecution, "B", model, index, facts}
+	}
+	conflict := known("", exec.Index, nil)
+	one := [][]codexEvidenceMember{g}
+	for _, tc := range []struct {
+		name         string
+		others       [][]codexEvidenceMember
+		alternatives []codexResponseCandidate
+		want         want
+	}{
+		// A missing model, turn or fact takes the value of the other copy.
+		{"execution model", one, []codexResponseCandidate{exec, noModel}, known("gpt-5.4", 1, exec.Facts)},
+		{"execution before turn context", one, []codexResponseCandidate{exec, early}, known("gpt-5.4", 1, exec.Facts)},
+		{"execution facts", one, []codexResponseCandidate{exec, noFacts}, known("gpt-5.4", 1, exec.Facts)},
+		{"execution turn index", one, []codexResponseCandidate{exec, unindexed}, known("gpt-5.4", 1, exec.Facts)},
+		{"execution pricing content", one, []codexResponseCandidate{exec, actual}, known("gpt-5.4", 1, factsWith(actualModel("gpt-5.5")))},
+		{"execution tier", one, []codexResponseCandidate{exec, fast}, known("gpt-5.4", 1, factsWith(tier("priority")))},
+		{"execution context input", one, []codexResponseCandidate{exec, longContext}, known("gpt-5.4", 1, factsWith(contextTokens(300000)))},
+		{"execution eligibility", one, []codexResponseCandidate{exec, eligible}, known("gpt-5.4", 1, factsWith(eligibility("plus")))},
+		{"control pairing only", one, []codexResponseCandidate{exec, paired}, known("gpt-5.4", 1, exec.Facts)},
+		{"three agreeing on price", one, []codexResponseCandidate{exec, paired, unindexed}, known("gpt-5.4", 1, exec.Facts)},
+		{"three copies with one field each", one, []codexResponseCandidate{onlyModel, onlyTurn, onlyFacts}, known("gpt-5.4", 1, exec.Facts)},
+		{"three facts on different fields", one, []codexResponseCandidate{exec, fast, longContext},
+			known("gpt-5.4", 1, factsWith(tier("priority"), contextTokens(300000)))},
+		{"three missing and one value", one, []codexResponseCandidate{noModel, exec, paired}, known("gpt-5.4", 1, exec.Facts)},
+		// Two present, different values.
+		{"model conflict", one, []codexResponseCandidate{exec, otherModel}, conflict},
+		{"model conflict beside a missing model", one, []codexResponseCandidate{noModel, exec, otherModel}, conflict},
+		{"model conflict is final", one, []codexResponseCandidate{exec, otherModel, paired}, conflict},
+		{"execution input tokens", one, []codexResponseCandidate{exec, moreInput}, conflict},
+		{"input tokens conflict is final", one, []codexResponseCandidate{exec, moreInput, paired}, conflict},
+		{"pricing content conflict", one, []codexResponseCandidate{actual, otherActual}, conflict},
+		{"tier conflict", one, []codexResponseCandidate{fast, slow}, conflict},
+		{"context input conflict", one, []codexResponseCandidate{longContext, longerContext}, conflict},
+		{"eligibility conflict", one, []codexResponseCandidate{eligible, otherEligible}, conflict},
+		{"channel flag conflict", one, []codexResponseCandidate{exec, subscribed}, conflict},
+		// The turn is its own field. Two different turns confirm none and
+		// leave the pricing basis alone.
+		{"execution turn index distinct", one, []codexResponseCandidate{exec, reindexed}, known("gpt-5.4", 0, exec.Facts)},
+		{"three turns, one missing", one, []codexResponseCandidate{unindexed, exec, reindexed}, known("gpt-5.4", 0, exec.Facts)},
+		{"turn conflict is final", one, []codexResponseCandidate{exec, reindexed, pairedReindexed}, known("gpt-5.4", 0, exec.Facts)},
+		// An unplaced response takes the model that all possible executions
+		// share. An execution whose copy lacks it adds no counterexample,
+		// while two executions with different models do.
+		{"unplaced model", [][]codexEvidenceMember{g, c}, []codexResponseCandidate{exec, noModel}, want{"unplaced", "G", "gpt-5.4", 0, nil}},
+		{"unplaced model conflict", [][]codexEvidenceMember{g, c}, []codexResponseCandidate{exec, otherModel}, want{"unplaced", "G", "", 0, nil}},
+		{"unplaced model conflict beside a missing model", [][]codexEvidenceMember{g, c}, []codexResponseCandidate{noModel, exec, otherModel}, want{"unplaced", "G", "", 0, nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, alt := range tc.alternatives {
+				if newCodexMember(digest, alt, "", "", b[0].Usage).ID != newCodexMember(digest, exec, "", "", b[0].Usage).ID {
+					t.Fatal("alternatives no longer share one member")
+				}
+			}
+			// The compatibility list is a settlement envelope. The read view
+			// drops it before projecting, so compare what pricing consumes.
+			priced := func(out codexSettlement) []Event {
+				events := slices.Clone(out.Events)
+				for i, e := range events {
+					facts, r := *e.Facts, *e.Facts.codexResponse
+					r.Representations = nil
+					facts.codexResponse = &r
+					events[i].Facts = &facts
+				}
+				return events
+			}
+			orders := candidateOrders(tc.alternatives)
+			var first codexSettlement
+			for i, alternatives := range orders {
+				in := codexSettlementInput{Digest: digest, Mode: codexSnapshotRead, ByteLimit: 8 << 20, StepLimit: 100000}
+				for _, source := range tc.others {
+					in.Snapshot.Unassigned = append(in.Snapshot.Unassigned, source...)
+				}
+				in.Snapshot.Conflicts = map[string][]codexResponseCandidate{codexEvidenceSlot(digest, exec): alternatives}
+				out := settlementRun(t, in)
+				if len(out.Events) != 1 {
+					t.Fatalf("order %d: want one occurrence, got %+v", i, out.Events)
+				}
+				e := out.Events[0]
+				r := e.Facts.codexResponse
+				if r.Scope != tc.want.scope || e.SourcePath != tc.want.path || !r.Measured || r.Warning != "" && tc.want.scope == codexExecution ||
+					e.Tokens["input_tokens"] != 100 || out.Values[e.Key].Input != 100 || out.Carrier[e.Key] == "" {
+					t.Fatalf("order %d: lost the agreed amount, position or carrier: %+v (%+v)", i, e, r)
+				}
+				if e.TurnIndex != tc.want.index {
+					t.Fatalf("order %d: turn index %d, want %d", i, e.TurnIndex, tc.want.index)
+				}
+				wantFacts := RequestFacts{Source: "codex_jsonl", ObservedAt: e.EventAt, Association: "rollout_response"}
+				if tc.want.facts != nil {
+					wantFacts = plain(tc.want.facts)
+				}
+				if e.Model != tc.want.model || !reflect.DeepEqual(plain(e.Facts), wantFacts) {
+					t.Fatalf("order %d: wrong pricing basis: model %q, facts %+v; want model %q, facts %+v", i, e.Model, plain(e.Facts), tc.want.model, wantFacts)
+				}
+				if i == 0 {
+					first = out
+				} else if !reflect.DeepEqual(priced(out), priced(first)) || !reflect.DeepEqual(out.Carrier, first.Carrier) || !reflect.DeepEqual(out.Values, first.Values) {
+					t.Fatalf("order %d changed the projection", i)
+				}
+			}
+			if len(orders) < 2 {
+				t.Fatal("no alternative order was tried")
+			}
+		})
+	}
+}
+
+// The turn index is reconciled for every pair of copies, not only when the
+// copies agree on the amount, the owner and the carrier. A conflict in the
+// amount or in the owner leaves the response without a confirmed price, but
+// the turn is a separate result field: a copy without a turn takes the turn
+// of the other, and copies that name different turns give no confirmed turn,
+// whichever copy was read first.
+func TestGuardianSettlementConflictingCopiesTurnIndexAcrossBranches(t *testing.T) {
+	g := settlementParent(t, "G", "origin", 100)
+	b := settlementChild(t, "B", treeChild, "origin", 100)
+	exec := b[0].Candidate
+	if len(b) != 1 || exec.Kind != codexExecution || exec.Index != 1 || exec.Usage == nil {
+		t.Fatal("fixture lacks an indexed execution")
+	}
+	// Same slot and event key, but a different amount.
+	moreTokens := func(index int) codexResponseCandidate {
+		alt, usage := exec, *exec.Usage
+		usage.Input++
+		alt.Usage, alt.Index = &usage, index
+		return alt
+	}
+	// Same slot and event key, but another owning thread, so the response is
+	// no longer placed.
+	otherOwner := func(index int) codexResponseCandidate {
+		alt := exec
+		alt.Thread, alt.Index = treeOther, index
+		return alt
+	}
+	digest := codexDigest("response")
+	for _, tc := range []struct {
+		name         string
+		alternatives []codexResponseCandidate
+		scope        string
+		measured     bool
+		index        int
+	}{
+		{"amount conflict, different turns", []codexResponseCandidate{exec, moreTokens(exec.Index + 1)}, codexExecution, false, 0},
+		{"amount conflict, no turn on one copy", []codexResponseCandidate{exec, moreTokens(0)}, codexExecution, false, exec.Index},
+		{"amount conflict, same turn", []codexResponseCandidate{exec, moreTokens(exec.Index)}, codexExecution, false, exec.Index},
+		{"owner conflict, different turns", []codexResponseCandidate{exec, otherOwner(exec.Index + 1)}, "unplaced", true, 0},
+		{"owner conflict, no turn on one copy", []codexResponseCandidate{exec, otherOwner(0)}, "unplaced", true, exec.Index},
+		{"owner conflict, same turn", []codexResponseCandidate{exec, otherOwner(exec.Index)}, "unplaced", true, exec.Index},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			orders := candidateOrders(tc.alternatives)
+			if len(orders) < 2 {
+				t.Fatal("no alternative order was tried")
+			}
+			var first codexSettlement
+			for i, alternatives := range orders {
+				in := codexSettlementInput{Digest: digest, Mode: codexSnapshotRead, ByteLimit: 8 << 20, StepLimit: 100000}
+				in.Snapshot.Unassigned = slices.Clone(g)
+				in.Snapshot.Conflicts = map[string][]codexResponseCandidate{codexEvidenceSlot(digest, exec): alternatives}
+				out := settlementRun(t, in)
+				if len(out.Events) != 1 {
+					t.Fatalf("order %d: want one occurrence, got %+v", i, out.Events)
+				}
+				e := out.Events[0]
+				r := e.Facts.codexResponse
+				if r.Scope != tc.scope || r.Warning != codexResponseConflict || r.Measured != tc.measured || e.Model != "" {
+					t.Fatalf("order %d: wrong conflict result: scope %q warning %q measured %v model %q", i, r.Scope, r.Warning, r.Measured, e.Model)
+				}
+				// The amount conflict removes the tokens, the owner conflict
+				// keeps the agreed amount. Neither depends on the turn.
+				if tc.measured && (e.Tokens["input_tokens"] != 100 || out.Values[e.Key].Input != 100) ||
+					!tc.measured && (len(e.Tokens) != 0 || len(out.Values) != 0) {
+					t.Fatalf("order %d: tokens %v values %v, want measured %v", i, e.Tokens, out.Values, tc.measured)
+				}
+				if e.TurnIndex != tc.index {
+					t.Fatalf("order %d: turn index %d, want %d", i, e.TurnIndex, tc.index)
+				}
+				if i == 0 {
+					first = out
+				} else if !reflect.DeepEqual(out.Values, first.Values) || !reflect.DeepEqual(out.Carrier, first.Carrier) {
+					// SessionID is not compared: an owner conflict keeps the
+					// owner of the first copy read, which is a separate matter.
+					t.Fatalf("order %d changed the projection", i)
+				}
+			}
+		})
+	}
+}
+
 func TestGuardianParentTurnKeys(t *testing.T) {
 	b, c := settlementChild(t, "B", treeChild, "t1", 200), settlementChild(t, "C", treeOther, "t2", 42)
 	first, second := settlementParent(t, "G1", "t1", 200), settlementParent(t, "G2", "t2", 42)

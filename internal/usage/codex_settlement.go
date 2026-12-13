@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -56,12 +57,15 @@ type codexSettlementInput struct {
 }
 
 type codexSettlement struct {
-	Events       []Event
-	Groups       []codexEvidenceGroup
-	Values       map[string]codexTokenVector // includes reasoning and total. Absent for unresolved usage.
-	Carrier      map[string]string           // new key -> actual member, including unmeasured anchors
-	Previous     map[string]string           // new key -> old key, only for the same measured execution
-	Bytes, Steps int64
+	Events   []Event
+	Groups   []codexEvidenceGroup
+	Values   map[string]codexTokenVector // includes reasoning and total. Absent for unresolved usage.
+	Carrier  map[string]string           // new key -> actual member, including unmeasured anchors
+	Previous map[string]string           // new key -> old key, only for the same measured execution
+	// Unplaced key -> the possible executions name different models. An
+	// empty model alone only says that one of them is unknown.
+	ModelConflict map[string]bool
+	Bytes, Steps  int64
 }
 
 var errCodexSettlementLimit = errors.New("Codex settlement budget exhausted")
@@ -627,6 +631,7 @@ type codexSettlementRow struct {
 	scope          string
 	carrier        string
 	executionModel string
+	modelConflict  bool
 	measured       bool
 	value          codexTokenVector
 	warn           bool
@@ -716,6 +721,8 @@ func (p *codexSettlementPart) allocate() error {
 				if !row.measured || row.value != c.row.value {
 					c.row.disagree()
 				}
+				c.row.modelConflict = c.row.modelConflict || row.modelConflict ||
+					row.executionModel != "" && c.row.executionModel != "" && row.executionModel != c.row.executionModel
 				if row.executionModel != c.row.executionModel {
 					c.row.executionModel = ""
 				}
@@ -838,7 +845,7 @@ func (p *codexSettlementPart) measure(parent *codexSettlementBucket, children []
 	if !row.measured {
 		row.disagree()
 	} else if len(children) > 0 {
-		row.executionModel = o.commonExecutionModel()
+		row.executionModel, row.modelConflict = o.commonExecutionModel()
 	}
 	if len(children) > 1 {
 		// The parent supplies only a physical anchor, never a price,
@@ -870,19 +877,27 @@ func (p *codexSettlementPart) measure(parent *codexSettlementBucket, children []
 
 // The model can be known even when the execution thread is not. Only
 // execution candidates for this allocation contribute to that agreement.
-func (o *codexOccurrence) commonExecutionModel() string {
+// Without a common model the second result tells two different models from
+// a candidate whose model is not known.
+func (o *codexOccurrence) commonExecutionModel() (string, bool) {
 	var model string
+	unknown, disagree := false, false
 	for _, id := range o.primary {
 		m := o.members[id]
-		if m.GroupOnly {
-			continue
+		switch {
+		case m.GroupOnly:
+		case m.Candidate.Model == "":
+			unknown = true
+		case model != "" && model != m.Candidate.Model:
+			disagree = true
+		default:
+			model = m.Candidate.Model
 		}
-		if m.Candidate.Model == "" || model != "" && model != m.Candidate.Model {
-			return ""
-		}
-		model = m.Candidate.Model
 	}
-	return model
+	if unknown || disagree {
+		return "", disagree
+	}
+	return model, false
 }
 
 func (o *codexOccurrence) live(r codexEvidenceRelation) bool {
@@ -1134,6 +1149,12 @@ func (w *codexSettlementWork) publish() error {
 			c.Model, c.Facts, c.Usage = r.executionModel, nil, &r.value
 		}
 		e := codexLedgerEvent(key, r.scope, c, r.measured, r.warn || c.Pair == "compaction_partial", w.candidates)
+		if r.scope == "unplaced" && r.modelConflict {
+			if w.out.ModelConflict == nil {
+				w.out.ModelConflict = make(map[string]bool)
+			}
+			w.out.ModelConflict[key] = true
+		}
 		if err := w.charge(listBytes); err != nil {
 			return err
 		}
@@ -1162,6 +1183,76 @@ func (w *codexSettlementWork) publish() error {
 	return w.ctx.Err()
 }
 
+// A missing value is unknown, not a counterexample. Join the facts of two
+// copies of one response field by field: an absent field takes the value of
+// the other copy, and only two present, different values conflict. The
+// result does not depend on the order of the copies. After a conflict the
+// caller must discard the result.
+func joinCodexFacts(dst, a, b reflect.Value) bool {
+	switch a.Kind() {
+	case reflect.Pointer:
+		switch {
+		case a.IsNil():
+			dst.Set(b)
+			return true
+		case b.IsNil():
+			dst.Set(a)
+			return true
+		case a.Type().Elem().Kind() == reflect.Struct:
+			joined := reflect.New(a.Type().Elem())
+			ok := joinCodexFacts(joined.Elem(), a.Elem(), b.Elem())
+			dst.Set(joined)
+			return ok
+		}
+		dst.Set(a)
+		return reflect.DeepEqual(a.Interface(), b.Interface())
+	case reflect.Struct:
+		ok := true
+		for i := range a.NumField() {
+			if a.Type().Field(i).IsExported() {
+				ok = joinCodexFacts(dst.Field(i), a.Field(i), b.Field(i)) && ok
+			}
+		}
+		return ok
+	case reflect.String, reflect.Slice:
+		// The zero value is the absent one. A flag has no absent value
+		// and so compares like a number.
+		if a.IsZero() || a.Kind() == reflect.Slice && a.Len() == 0 {
+			dst.Set(b)
+			return true
+		}
+		dst.Set(a)
+		return b.IsZero() || b.Kind() == reflect.Slice && b.Len() == 0 || reflect.DeepEqual(a.Interface(), b.Interface())
+	}
+	dst.Set(a)
+	return reflect.DeepEqual(a.Interface(), b.Interface())
+}
+
+// A copy that carries no request facts is stored as the base facts of its
+// response. They state nothing about the request, so they are absent facts.
+func joinCodexRequestFacts(a, b *RequestFacts, aAt, bAt string) (*RequestFacts, bool) {
+	absent := func(f *RequestFacts, at string) bool {
+		plain := *f
+		plain.codexResponse = nil
+		return reflect.DeepEqual(plain, RequestFacts{Source: "codex_jsonl", ObservedAt: at, Association: "rollout_response"})
+	}
+	switch {
+	case absent(a, aAt):
+		joined := *b
+		return &joined, true
+	case absent(b, bAt):
+		joined := *a
+		return &joined, true
+	}
+	joined := *a
+	ok := joinCodexFacts(reflect.ValueOf(&joined).Elem(), reflect.ValueOf(*a), reflect.ValueOf(*b))
+	return &joined, ok
+}
+
+// What the copies of one event have already been found to disagree on. A
+// conflict is final: a later copy cannot supply a value for it.
+type codexCopyConflict struct{ pricing, turn bool }
+
 // Conflicting copies at one immutable slot are alternatives. Only a
 // read-only projection can use them until the source has been reconciled:
 // the codec cannot write either alternative as the sole original.
@@ -1174,6 +1265,7 @@ func (w *codexSettlementWork) conflictingCopies() error {
 	in.Snapshot.Conflicts = nil
 	in.Snapshot.Unassigned = slices.Clone(in.Snapshot.Unassigned)
 	first := true
+	conflicts := map[string]*codexCopyConflict{}
 	var visit func(int) error
 	visit = func(i int) error {
 		if err := w.charge(0); err != nil {
@@ -1211,6 +1303,7 @@ func (w *codexSettlementWork) conflictingCopies() error {
 			w.out.Events = out.Events
 			w.out.Carrier = out.Carrier
 			w.out.Values = out.Values
+			w.out.ModelConflict = out.ModelConflict
 			first = false
 			return nil
 		}
@@ -1221,6 +1314,28 @@ func (w *codexSettlementWork) conflictingCopies() error {
 		for i, e := range w.out.Events {
 			b, ok := other[e.Key]
 			c := e.Facts.codexResponse
+			if conflicts[e.Key] == nil {
+				conflicts[e.Key] = &codexCopyConflict{}
+			}
+			conflict := conflicts[e.Key]
+			// The turn index is supplied with the model, also outside the
+			// member identity. Zero is the existing "no turn" value, so a
+			// copy without a turn adopts the turn of the other; two
+			// different turns confirm none.
+			if ok && !conflict.turn {
+				switch {
+				case e.TurnIndex == 0:
+					w.out.Events[i].TurnIndex = b.TurnIndex
+				case b.TurnIndex != 0 && b.TurnIndex != e.TurnIndex:
+					w.out.Events[i].TurnIndex = 0
+					conflict.turn = true
+				}
+			}
+			reset := func() {
+				conflict.pricing = true
+				w.out.Events[i].Model = ""
+				w.out.Events[i].Facts = &RequestFacts{Source: "codex_jsonl", ObservedAt: e.EventAt, Association: "rollout_response", codexResponse: c}
+			}
 			if !ok || !b.Facts.codexResponse.Measured || !c.Measured || w.out.Values[e.Key] != out.Values[e.Key] {
 				c.Measured, c.Warning = false, codexResponseConflict
 				w.out.Events[i].Tokens = nil
@@ -1228,10 +1343,31 @@ func (w *codexSettlementWork) conflictingCopies() error {
 			} else if b.Facts.codexResponse.Scope != c.Scope || b.SessionID != e.SessionID {
 				c.Scope, c.Warning = "unplaced", codexResponseConflict
 			} else if w.out.Carrier[e.Key] == out.Carrier[e.Key] {
+				// Model and request facts are late pricing evidence outside
+				// the member identity. Copies may disagree on them alone.
+				// Keep the agreed amount, scope and carrier. A copy that
+				// lacks a model or a fact adds nothing against the other,
+				// so the known value stands. Two different values leave no
+				// agreed pricing basis: confirm no amount rather than
+				// default to either alternative.
+				if w.out.ModelConflict[e.Key] || out.ModelConflict[e.Key] {
+					reset()
+				} else if !conflict.pricing {
+					model := e.Model
+					if model == "" {
+						model = b.Model
+					}
+					joined, factsAgreed := joinCodexRequestFacts(e.Facts, b.Facts, e.EventAt, b.EventAt)
+					if factsAgreed && (b.Model == "" || e.Model == "" || b.Model == e.Model) {
+						joined.codexResponse = c
+						w.out.Events[i].Model, w.out.Events[i].Facts = model, joined
+					} else {
+						reset()
+					}
+				}
 				continue
 			}
-			w.out.Events[i].Model = ""
-			w.out.Events[i].Facts = &RequestFacts{Source: "codex_jsonl", ObservedAt: e.EventAt, Association: "rollout_response", codexResponse: c}
+			reset()
 			delete(w.out.Carrier, e.Key)
 		}
 		return nil
