@@ -481,6 +481,15 @@ re-review, commit, or push check.
 
 - Do not commit provider credentials, generated local configuration, or backups.
 - Do not alter unrelated Codex or Claude settings while switching providers.
+- Never test, verify, or accept anything through a system assistive feature.
+  Do not enable, toggle, or drive VoiceOver, Voice Control, Switch Control,
+  Full Keyboard Access, Zoom, display accommodations, or any other macOS
+  Accessibility feature, and do not change Accessibility settings or grant
+  Accessibility permissions. An earlier attempt corrupted the local machine
+  configuration. The rule is permanent and needs no confirmation: record such
+  a step as not executed under this rule, do not ask about it, and do not list
+  it as remaining work. In-process assertions on a view's accessibility tree
+  that change no system setting remain ordinary tests.
 
 ### Completion Evidence and Project Memory / 验收证据与项目记忆
 
