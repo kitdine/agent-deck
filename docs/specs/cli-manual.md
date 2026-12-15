@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-07-16
-updated: 2026-12-11
+updated: 2026-12-15
 ---
 
 # AgentDeck CLI 目标命令手册
@@ -619,12 +619,30 @@ JSON 的 `pricing.cost` 以十进制字符串返回金额，`status` 为 `comple
 | `updated` | 已存在 event snapshot 被更新的数量 |
 | `ignored_non_usage` | 合法且正常、但本来就不是 usage 的消息、工具和元数据事件 |
 | `unsupported_usage` | 看似 usage 记录但缺少必要 ID、model、session 或 token 字段 |
-| `malformed` | 无法解析的完整 JSON 行 |
+| `malformed` | 本次用量扫描跳过的无效完整 JSON 行。Antigravity 从备用日志补回的行不计入 |
 | `source_resets` | 截断或内容替换引发的源重扫次数。同内容压缩、解压以及内容未变化的显式 rebuild 不计入 |
 | `replaced` | 本次改动过的已存在 event 数（即 `updated` 计入的那些），加上因内容重置、解析器版本变化或强制重建而从头重读的、已有检查点的 Codex 与 Claude 来源数；Antigravity 来源只经被更新的 event 计入 |
 | `unsupported` | 不是各分类的总和。Codex 与 Claude 的记录只在 `unsupported_usage` 增加时同步加一，两者对这两个客户端相等；`ignored_non_usage` 和 `malformed` 的记录不计入。Antigravity 每遇到一条缺少有效 `created_at` 或 `step_index` 的 `PLANNER_RESPONSE` 加一，这条记录被跳过、不计为调用；Antigravity 的记录不计入 `unsupported_usage` 和 `ignored_non_usage` |
 | `removed` | 恒为 0。来源消失时已入库的 usage 保留；离开会话索引的会话由会话扫描自己的 `removed` 计数 |
 | `native_conflicts` | 仅在非零时出现，统计无法调和的 Antigravity 步骤证据：选中日志与已准入的跨根副本对某一步的时间、模型或 Token 不一致，副本与补全所用的 generation 记录不一致，或选中日志超过 256 MiB 证据上限而无法核对副本时，每个来源计 1；某一步的时间、模型、Token 或计价选择器与同一键下已入库的调用不同时，每步计 1。先入库的调用保持原值，后到的步骤连同其工具调用和 work signal 被拒；不冲突的步骤照常发布。有冲突的来源不写 usage 检查点和覆盖，作为不可读的 `transcript` 来源以 `source_unreadable` 报告，每次扫描从头重读，`watch` 下一轮照常重试；`usage rebuild` 把它记为 `usage_source_rebuild_failed`，不计入它的任何计数 |
+
+Antigravity 优先读取主日志。主日志不可用时才以可识别的备用日志为主，符合条件时也
+可用备用日志补回缺步。选中的物理日志换成另一份文件时按首次读取。同一文件原地改写
+后，若旧前缀不再匹配又含破损行，普通扫描在没有可用证明时会保留先前结果。此时要
+用改写取代原有发布，须核对对端独立提交的合格证明，并通过本端正常的发布校验。
+升级到核心 Schema 41 不会为过去的改写生成证明，两端都须先有合格的发布。
+`usage rebuild` 仍检查用量的旧前缀。没有可用证明时，原样重试或只追加完整记录通常
+仍会拒收。恢复受保护的旧前缀、完整干净地重写，或让已有的合格证明重新可核实后再试。
+这项保护不补造丢失的调用、Token 或金额，也无法识别所有 inode 复用。
+
+发现连接指向错误数据库时，回滚该次尝试并释放该连接。普通扫描的写入批次可以换连接
+重试，用尽尝试时若仍指向错误数据库，整批失败。独占事务不走这条连接重试路径。
+普通批次用尽核验尝试后若连接身份仍未知，受影响的 Antigravity 来源会呈现
+`source_proof_unverifiable`，与日志本身不可读的 `source_unreadable` 区分。
+原有结果保留，后续扫描会自动重试这些来源。
+
+只监视用量的 `watch --domains usage` 不会打开或创建会话库及其侧文件，也不会借用
+会话侧证明。
 
 `replaced`、`unsupported`、`removed`、`native_conflicts` 四项只出现在 JSON 里，text 输出不显示它们；text 输出只显示表中其余各项。
 
@@ -807,8 +825,8 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
   `scan`、`session scan` 和 `usage scan` 在 text 与 JSON 中报告 partial，并逐个列出源的
   类别、相对用户目录的逻辑路径和原因。`doctor` 与桌面健康页按类别和原因合并计数。
 - 压缩文件内容无效、截断、为空或超出解码上限时，扫描会记住这一文件代际，等文件、解码器或
-  上限变化后再解码。打开、读取和权限错误不记住，每次扫描都重试。`usage rebuild` 与
-  `session rebuild` 会重新读取全部源。失败记录损坏时忽略并重建。
+  上限变化后再解码。打开、读取和权限错误会记录供诊断，后续扫描会重试，不能据此跳过同一代际。
+  `usage rebuild` 与 `session rebuild` 会重新读取全部源。失败记录损坏时忽略并重建。
 - Codex 源的 `.jsonl` 与 `.jsonl.zst` 都不存在时才判定源已移除，Claude 源只看 `.jsonl`。
   父级不是目录的路径视为不存在，文件名处是目录时也没有源。根目录本身可以是符号链接，路径沿用原拼写；
   根或其上级链接悬空或成环时按无法列出的目录处理。源文件自身是这种链接，或已入库的源位于根以下的
@@ -818,9 +836,9 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
 - `watch` 在需要重试时输出 `scan_pending`（`reason=source_unreadable`）。只剩已记住的不可读源时，
   输出带相同 reason 的 `scan_completed`，并等待源文件变化后再扫描。已入库的源被这种目录链接遮住或恢复
   也算变化。`scan_pending` 之后的下一次轮询，以及启动时仍有待重试记录的 `watch`，都会扫描。
-- Inventory 明确输出 `added`、`appended`、`mutated` 和 `removed` paths；scanner 只读取
-  这些 changed paths。Standalone scan 处理与 checkpoint 必须使用同一次稳定 inventory。
-- Unchanged file 只比较 metadata/checkpoint，不能打开或读取文件内容，也不能写数据库。
+- 清单列出新增、追加、变更和移除的路径。常规扫描复用仍有效的检查点，跳过未变化来源的正文解析。
+  需要重放时会重新读取。扫描仍可核验来源、提交覆盖状态和更新失败记录。
+  独立扫描使用与本轮清单一致的检查点。
 - 普通 JSONL 的 append-only file 从持久化 cursor 附近的校验 anchor 开始，只读取必要 overlap 与新增
   suffix。Codex 切换文件格式时会流式校验解码后的旧前缀，仅解析新增完整记录。
 - 如果活跃日志在 inventory 之后继续纯追加，scanner 会验证已读取快照范围和 cursor
@@ -923,6 +941,9 @@ Antigravity 会话以 `(antigravity, conversation_id)` 为键，只把 `USER_INP
 临时消息、工具参数、结果和命令都不进入索引，会话正文不进入核心库。项目取摘要中的本机
 `file://` `workspace_uris` 与 `project_id`，标题和预览经确认用户可见后才显示。
 `session exclude --kind client --value antigravity` 只改变索引，不删除原生文件或历史用量。
+普通会话扫描与用量各自验证日志、分别提交。`session rebuild` 按首次读取处理选中的日志，
+有可识别记录时可由带破损行的改写重建会话。只有残片而没有可识别记录时，保留旧文档并
+报告来源失败。重建不会替用量解除拒收，会话扫描也不计入用量的 `malformed`。
 
 `session purge-index` 仅清除 session watch checkpoint，不影响 usage/extension checkpoint；
 下次 session watch 会 bootstrap 重建索引。Codex、Claude、Antigravity 任意两端有同一 ID
@@ -1163,8 +1184,14 @@ Text/JSON 的 progress 使用英文 stderr，最多每秒五次：等待当前�
 `schema_version=1`、`command=scan`、UTC `generated_at`、`type`、`scope`、`data`
 与 `partial`。progress 的 `sequence` 单调递增，`stage` 为
 `waiting|checking|importing|statistics|completed`；最后恰有一行 `type=result`。
-未知、乱序、损坏、截断或超限事件视为失败。事件仅含 aggregate state/count，绝不
-包含 source path、session 文本、credential 或猜测百分比。
+未知、乱序、损坏、截断或超限事件视为失败。进度只含聚合状态与计数，不含来源路径、
+会话正文、凭据或猜测百分比。用量和会话各在自己的 `source_issues` 报告本轮遇到的
+全部来源失败，既保留此前收集的失败，也纳入提交校验才发现的失败。单个来源在提交前
+发生可恢复的变化时，只拒收该来源，其他合格来源仍能在本轮提交。问题列表只列实际失败
+的来源。公开列表沿用文件名标签，按路径、类别和原因相同的条目去重。
+用量的 `changes.malformed` 只汇总本轮已提交的用量结果中各客户端跳过的无效行。
+会话的 `scan.skipped` 也包括未变化的来源。域已完成时仍可有来源问题，整轮 `partial` 也可能由
+会话域引起。判断用量扫描的来源覆盖时查看用量域自己的来源问题。
 
 ## Quota
 
@@ -1351,7 +1378,7 @@ Antigravity 的 usage 输出不带账号，不带邮箱的 StatusLine 帧同理�
 
 ## Desktop
 
-`desktop snapshot` 是 macOS host 每次刷新调用的稳定 JSON-only helper
+`desktop snapshot` 是 macOS host 可调用的稳定 JSON-only helper
 入口。它不扫描源日志、不创建或迁移数据库、不修改权限，也不联网：
 
 ```bash
@@ -1448,13 +1475,33 @@ provider 切换和配额/提醒设置。
   保持 unavailable，不补零。打开与切换面板只读内存 publication，不等待扫描或额度探测。
   既有 version-1 `scan` NDJSON 与 `desktop snapshot` wire-v1 保持兼容，内部发布通知
   不混入公共 v1 事件流。helper 运行期间显示等待、检查、已提交
-  导入计数和统计阶段；已有 snapshot 保持可见，只有完整新 envelope 校验通过后才
-  原子替换。scan/event/snapshot 失败保留旧数据与 retry；关闭 popover 只分离显示，
+  导入计数和统计阶段。通过校验的发布可在刷新进行中交付；失败时保留最新可展示的
+  快照和重试入口。关闭 popover 只分离显示，
   worker 继续，重开后读取当前 coordinator state。它不解析 text 输出、不直接读
   数据库，也不直接发起 HTTP 或读取凭据。显式启用的 OTel 接收由受管 helper
   监听本机端口。可选的配额刷新会让
   Go helper 启动已认证客户端探测，可能产生客户端的厂商网络流量。Go helper
   与既有 AgentDeck 状态始终是权威，应用持有的一切都是它们的可丢弃投影。
+- **升级后恢复旧快照**：核心 Schema 41 可在首次刷新前恢复符合条件的 Schema 40
+  桌面发布，仍显示为旧数据并保留该快照自己的日期和覆盖范围。同一状态根、两库身份、
+  会话 schema、本地日期、时区、内容格式及编译计价指纹都须符合要求。新结果未准备好
+  会话区时，只有两种构建保留同日有效且已有会话区的磁盘缓存，一种是只构建当天数据，
+  另一种是核心 41 替换旧的 40 发布。本次仍返回新生成的部分结果，下次启动时可读取
+  保留且仍通过校验的缓存。普通同版本全量构建可用部分结果替换磁盘缓存，App 当前
+  仍可继续显示内存里已通过校验的数据。缓存不可用时，启动可先显示当天已提交的数据，
+  并由后续正常发布重建缓存。恢复快照不会显示上一轮的跳过计数。
+- **本轮用量扫描提示**：启动扫描、手动刷新或后台更新完成后，若 App 能核对本轮的
+  用量结果已完成、计数为正且来源覆盖明确，客户端切换上方会显示「本轮用量扫描 ·
+  所有客户端合计」和「跳过了 3 条格式损坏的记录」。英文为
+  `This usage scan · All clients combined` 与 `Skipped 3 malformed records`。
+  有计数提示且用量域报告来源问题时，另显示「部分来源未能读取，仅统计本轮已返回的记录。」
+  英文为 `Some sources couldn’t be read. Only reported counts are included.`。
+  数字不随客户端或时段切换而变，也不能用来推断丢失了多少调用或金额。
+- **提示何时消失**：App 实际开始下一次完整刷新时撤下旧数。计数为零、缺失或不合法，
+  用量未完成或失败，来源范围未知，或没有可信的本轮终态时均隐藏。App 未收到的 CLI
+  扫描、只刷新额度和重开面板不会改变本轮提示。退出后不会补显旧数。会话单独失败且进程退出与终态一致时，
+  有效用量提示仍可显示，保留失败说明和重试。有可展示的快照时沿用它自己的日期，
+  没有数据的首次失败不生成日期。参见[菜单栏中英文标本](../../prototype/README.md#菜单栏本轮用量汇总)。
 - **菜单栏表面**：quota、usage、breakdown、attribution、sessions 五个面板，加上
   不受筛选的 rhythm 区块、承载刷新、Widget 发布、schema 与 health 详情的通知条，
   以及 provider 页脚。成功数据时间、完整刷新尝试与 Widget 发布状态相互独立：
@@ -1674,6 +1721,63 @@ namespace, and watch fingerprints never recursively follow link cycles.
 Portable backup 只导出 `provider_credentials` 与 `credential_secrets` 当前 join 到的
 credential，并只在内存和 age 加密 stream 中处理明文。`credential.key` 永不进入 archive；
 restore 为目标机器创建新 key，并在一个 transaction 中替换 snapshot ciphertext。
+
+### 升级前备份与退回
+
+在新版 App、CLI 或后台进程第一次打开状态库之前完成备份。新版 CLI 执行
+`backup create` 时可能先迁移源库。
+
+以下命令请逐条执行。创建时输入非空备份口令，检查和恢复时各输入一次同一口令。
+每次输入后按回车。终端没有口令提示，输入也不回显。请妥善保管口令。
+
+1. **创建备份。** 用平时打开待升级数据的旧版 CLI。平时指定状态目录的，创建时带同一个
+   `--state-dir`。先决定是否需要已有的会话索引及其检查点，需要就加
+   `--include-sessions`。创建命令不会覆盖同名归档，重做时另选文件名。
+
+   平时使用默认状态目录的，执行这一条。
+
+   ```bash
+   agentdeck backup create ./pre-upgrade.adb
+   ```
+
+   平时指定状态目录的，改用下面的命令。将 `./daily-state` 换成你平时指定的目录。
+   此例同时备份已有的会话索引。
+
+   ```bash
+   agentdeck --state-dir ./daily-state backup create ./pre-upgrade.adb --include-sessions
+   ```
+
+2. **检查归档。**
+
+   ```bash
+   agentdeck --format json backup inspect ./pre-upgrade.adb
+   ```
+
+   从核心 Schema 40 升到 41 时，确认 `data.database_schemas["agentdeck.sqlite3"]`
+   为 `40`。该字段只确认数据库格式。备份源由创建命令的状态目录决定。若要保留会话索引，
+   确认 `data.database_schemas` 中也有 `sessions.sqlite3`。
+
+3. **确需退回时，先恢复到空目录。** 优先使用仍支持核心 Schema 41 的构建。需要旧版时，
+   用匹配的旧版将所选升级前备份恢复到另一个空状态目录。
+
+   ```bash
+   agentdeck --state-dir ./restore-check backup restore ./pre-upgrade.adb
+   ```
+
+   保留当前状态。切换前，把恢复出的数据与当前状态逐项对比，核对备份执行期间及之后
+   新增、修改和删除的内容。清单的创建时间只作参考。
+
+备份保留所含数据库的便携索引事实和检查点。清除 Antigravity 本机发布证明只作用于
+私有副本。恢复时也会在目标可供扫描前去除证明，目标机须有新的合格发布才能借证。
+
+只支持核心 Schema 40 的旧版会拒绝 41 库和 41 归档。独立会话库仍显示 Schema 1，
+因此这个版本号无法防止旧写者破坏新证明。避免在同一个状态根混用新旧 App 或 CLI。
+手工改低 schema 数字不能完成降级。
+
+从第一次解析状态路径到数据库连接全部关闭且清理完成前，保持状态目录、上级目录和
+数据库文件的位置不变。移动或替换这些路径前先结束 App、监视进程及其他读写者，
+包括仍持有空闲连接的进程。路径在两次检查之间被换走再换回时可能无法察觉。
+SQLite 正常轮转侧文件与客户端替换外部日志仍受支持。
 安装回执、ownership.lock、安装方式私有清理清单与 helper 副本不属于便携状态，
 不进入备份；恢复数据不会为目标机器或新路径认领安装身份。
 
@@ -1703,11 +1807,14 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
 release/support identity，不是运行时领域 instant，因此保持固定 UTC 格式，并在字段名中
 明确标出 UTC。
 
-Doctor quick/full 使用同一 Core Schema 契约。当前最大支持版本为 40。只读路径读取
-Schema 39 时为新增的 Antigravity 字段补默认值或空值。39→40 在状态根锁内用单个事务
-迁移，失败回滚。已记录版本 40 时跳过该迁移。超前版本在原库可写打开或创建原库侧车文件之前
-被拒绝。例如 Schema 99 报告 `database` check、`schema_ahead`、`count=99` 和
-`supported_count=40`，缺省 `recovery_command`，文本提示升级 AgentDeck。
+Doctor quick/full 使用同一 Core Schema 契约。当前最大支持版本为 41。只读路径读取
+Schema 39 时为原生 Antigravity 字段补默认值或空值，读取缺少证明列的旧库时按无证明
+处理。39→40 和 40→41 各自在状态根锁内以单个事务迁移，失败回滚，已达到的版本跳过。
+40→41 为用量检查点增列并更新版本。旧检查点
+继续保护既有前缀，不回填证明，也不重扫历史。会话库按自己的列迁移处理，版本仍为 1。
+超前版本在原库可写打开或创建原库侧车文件之前被拒绝。例如 Schema 99 报告
+`database` check、`schema_ahead`、`count=99` 和 `supported_count=41`，缺省
+`recovery_command`，文本提示升级 AgentDeck。
 
 v0.7.0 的历史支持版本是 35。当时旧 Schema 12 报告 `schema_outdated`、`count=12`、
 `supported_count=35` 和可复制的 `agentdeck state migrate`。完整 Schema 35 报告 `ok`

@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-11
-updated: 2026-12-14
+updated: 2026-12-15
 ---
 
 # Antigravity 残片证明与本轮扫描提示
@@ -111,10 +111,10 @@ agentdeck_torn_swift() (
 
 ### 4. portable-proof-removal
 
-前置 2，L3。§4 备份与退回、§7 升级，支撑 R3、R6。限 `internal/backup/backup.go`、`backup_test.go` 与同包定向测试。备份在隔离快照清除两库新列并折叠清理结果，源库不写。恢复校验清单实际核心版本及完整性，目标可扫描前再次清空，保留事实和本端前缀，沿原规则更新 epoch。
+前置 2，L3。§4 备份与退回、§7 升级，支撑 R3、R6。限 `internal/backup/backup.go`、`backup_test.go` 与同包定向测试。清除两库新列中的证明值并折叠清理结果只作用于备份的私有副本。新版 CLI 打开核心源库时仍可能先迁移。恢复校验清单实际核心版本及完整性，目标可扫描前再次清空，保留事实和本端前缀，沿原规则更新 epoch。
 
 - `scripts/run-go-test.sh ./internal/backup -run 'Test(AntigravityProofPortable|RestoreRejectsUnsupportedSessionSchema)'`。对照仅核心、双库、旧归档缺列、版本不符、损坏和中断。检查源库前后、解包库、空闲页与 WAL，无可恢复证明。本项以隔离副本的非空哨兵验证物理清除，哨兵不作取证输入。10 再以真实扫描正例验证备份和恢复独立清除，不能靠全 NULL 输入通过。隔离 40 程序拒绝 41 归档。
-- 退回优先选理解 41 且停用发借证的构建，写入清理失效授权，保留本端保护。旧程序路线只在隔离副本演练升级前备份配匹配程序、空目标恢复及升级后差额评估。禁止降低版本号、覆盖或自动降级。无法保证识别外部原身份逐字节回滚。
+- 退回优先选理解 41 且停用发借证的构建，写入清理失效授权，保留本端保护。旧程序路线只在隔离副本演练。用匹配的旧版将所选升级前备份恢复到单独的空目标，再把归档内容与当前状态对比。比对覆盖备份执行期间及之后的新增、修改和删除，不能只按清单创建时间筛选。禁止降低版本号、覆盖或自动降级。无法保证识别外部原身份逐字节回滚。
 
 ### 5. prefix-validation
 
@@ -135,7 +135,7 @@ agentdeck_torn_swift() (
 
 ### 7. usage-publication
 
-前置 4、5、6，L3。§1–4，R1–4、R6–8。限 `internal/usage/{antigravity,usage,source_pipeline,source_identity}.go`、对应测试。覆盖批量、`scanFileMode`、强制重建、清理与重放。保持 `turn_id`、`codex_cumulative_json` 与原前缀格式。历史事件保留、按步骤去重和冲突处理不变。仅成功读取按 `Torn - Recovered` 汇总。
+前置 4、5、6，L3。§1–4，R1–4、R6–8。限 `internal/usage/{antigravity,usage,source_pipeline,source_identity}.go`、对应测试。覆盖普通来源分批、需发布用量的原生 Antigravity 来源独立提交、复用检查点的覆盖确认可分批、`scanFileMode`、强制重建、清理与重放。保持 `turn_id`、`codex_cumulative_json` 与原前缀格式。历史事件保留、按步骤去重和冲突处理不变。仅成功读取按 `Torn - Recovered` 汇总。
 
 - 7、8 各自在本域落实本段。检查点读取、相等比较、upsert、复制和失效路径显式处理证明，事务内 `checkpointCurrent` 包含原字节。复核准备观察、根、来源代、主备、副本、摘要、用过的补回日志和完成证据，提交前再验。P/E 与本端数据同事务。借证失效放弃借证写，只有发证条件消失时可独立提交且不发 E。跳过不改 ID、不补空列。首发仅 P，无物理日志、仅摘要或零游标不发。完整验证后同边界同摘要同资格留 ID，推进换 ID，两者只可原样沿用仍有效的 E，不延长干净边界或改绑。真实改写、换源、撤销后再发、读取规则换代均换 ID。仅独立干净改写可新发 E。借证仅新 P，不转签。
 - 清除、删除、移源、冲突、受限保留和待重放删除行或清空列，保留应受保护的本端前缀。用量冲突保留已核验事件却无新检查点时同事务撤旧授权。完全回滚无新发布，旧 P 可作恢复目标，失败未解除禁借出。用量重建仍保护旧前缀，可按同一资格借证或发证。
@@ -151,7 +151,7 @@ agentdeck_torn_swift() (
 
 前置 7、8，L3。§3、§7 并发及监视，R1–3、R6–8。限 `internal/scanruntime/{scanruntime,serving,antigravity_cleanup}.go`、`cmd/agentdeck/{main,desktop}.go` 的调用装配、同包测试。覆盖常规全局、App 启动、`executeServingDiscovered` 全批次、重试、收尾核对和双域监视。只在原权限内且两库已验证时传递 6 的能力。用量重建仅在维护锁和授权下用已开或允许的既有库只读入口。会话重建、清除、恢复不借。裸服务、查询和无能力调用不自动寻找对端。
 
-- 按 §3 跨轮重新绑定，核对分批、重试及降级路径。仅对端失效时保留独立合格的本端提交。本端写入身份不明则拒绝，回滚并释放已取得的保护，不能沿降级路径绕过写入资格。连接身份按架构 §3 以实际打开的主库文件判定：普通批有界换连接重开；身份始终未知时只拒收 Antigravity 来源，与证明无关的来源照常处理。核对两域返回可重试的 `source_proof_unverifiable`，同名 `source_unreadable` 另列，连接恢复后自动补入。
+- 按 §3 跨轮重新绑定，核对分批、重试及降级路径。仅对端失效时保留独立合格的本端提交。本端写入身份不明则拒绝，回滚并释放已取得的保护，不能沿降级路径绕过写入资格。连接身份按架构 §3 以实际打开的主库文件判定：普通批有界换连接重开。最后一次核验仍无法判明身份时只拒收 Antigravity 来源，与证明无关的来源照常处理。核对两域返回可重试的 `source_proof_unverifiable`，同名 `source_unreadable` 另列，连接恢复后自动补入。
 - `newWatchCommand` 的 `watch --domains usage` 从入口不给会话能力，不取 E、不观察会话旧 P 发新 E。无库、已有库持新证和禁止访问分别监测会话库、WAL、SHM、journal 的打开与创建尝试，包括只读、预热、重试及跨轮复用，均为零且无库仍缺失。合法追加可用，无法取证时拒收损坏改写、保留旧发布。恢复权限后正常扫描核验已有证据收敛。独占监视漏见的改写不保证事后补证。
 - `scripts/run-go-test.sh -race ./internal/scanruntime ./cmd/agentdeck -run '^TestAntigravityProof(Round|Watch|Race)'`。以屏障逐项覆盖 §7 并发组，含准备后换代、提交前删源或换主备、同时追加、读中又追加、双端分别提交失败与取消。验证 `SameGeneration` 和集合校验，最后通过观察后追加留待下一轮。对端稍晚提交允许本轮拒收，日志不变下轮可重试，`FailureCache` 不永久跳过且根级重试仍有界。核对失败域不撤销成功域，观测与单域降级无隐式扫描。
 
@@ -170,7 +170,7 @@ agentdeck_torn_swift() (
 
 前置 3，L3。R5、R9，§5.1–5.4、§7 M1–M4 与终版供数。限 `apps/macos/AgentDeckShared/{EmbeddedHelperRunner,DesktopWire}.swift` 的私有适配和协调器、`AgentDeckTests/{EmbeddedHelperRunner,DesktopRefreshCoordinator}Tests.swift`、`cmd/agentdeck/desktop_test.go`、`main_test.go` 与 `internal/scanruntime` 对应测试。使用实际 Go 编码器生成受控流，核对配套构建、命令、版本、事件形态与省略语义，不扩展 wire。
 
-- M1 实际主刷新开始分配本地代与调用标识。v2 `desktop.bootstrap` 核对同次 `terminal.data.round_id`，只判相等。v1 双域 `scan` 以同一受管进程、当前代和唯一末尾 `result` 关联，不要求远端轮号。M2 仅同一终态 `data.usage.state=completed`。M3 只取该对象 `changes.malformed` 正 Int64，缺失、null、字符串、布尔、小数、溢出、零、负数隐藏。只用 Go 合计，不叠加批次、会话、重试、进度或历史。
+- M1 实际主刷新开始分配本地代与调用标识。v2 `desktop.bootstrap` 校验同次终态的 `terminal.data.round_id` 格式，并据该 ID 去重。v1 双域 `scan` 以同一受管进程、当前代和唯一末尾 `result` 关联，不要求远端轮号。M2 仅同一终态 `data.usage.state=completed`。M3 只取该对象 `changes.malformed` 正 Int64，缺失、null、字符串、布尔、小数、溢出、零、负数隐藏。App 只取 Go 终态合计，不另加批次、会话、重试、进度或历史计数。
 - M4 已证实当前语义的配套 helper 中，`usage.source_issues` 非空数组为部分，空数组或确定按 `omitempty` 省略为无已报告问题。只传有无问题。旧版能力不明、类型错、部分标志无法解释或范围未知隐藏。不能只看 schema、顶层 partial、健康状态或会话问题。用量失败、未参与、未完成或分批共同失败即使带 3 也隐藏。
 - 关联、行数与大小、顺序、完整性、归属和域状态一并核验。v1 在退出码和严格成功解码前提取观察，v2 在快照成功判定前提取。合法的会话单独失败含相符非零退出仍可带有效统计，保留原失败、警告、退出码和重试。无 publication 不凭计数构造成功。取消、超时、归属拒绝、截断、乱序、无终态和结算前重复冲突不采信。统计独坏不破坏合法快照；v2 一次结算后不因重复终态、进度或后续会话批次重结算，批次失败独立处理。
 - 主执行器同代一次交付可选观察与原快照结果。实际新轮立即撤旧，无最短展示时间；仅收到可信新终态直接替换或清空。旧代迟到无效。合并、等待、排队未执行、只刷额度、旧快照和 CLI 独自消费都不启动新轮。无额外进程或查询。仅当前观察和去重标识留内存，退出丢弃。
@@ -180,7 +180,7 @@ agentdeck_torn_swift() (
 
 前置 11，L2，局部展示按 L1 定向核对。R5、R9，§5.4 及[终版文案](ux/menubar.md#文案)、布局和操作。限 `apps/macos/AgentDeckApp/{MenuBarViewModel,MenuBarSurfaceView,DesktopCopy}.swift`、`AgentDeckAppTests/{MenuBarViewModel,DesktopCopy}Tests.swift`。原型与标本只作对照。
 
-- 扫描状态末尾、切换客户端之前、滚动区外显示。保留进度、失败和重试在前。用终版间距、次级底色、图标、字号及等宽数字，范围与结果同时出现，部分时第三行完整显示。按语言分组、英文仅 1 用单数，不缩写、不截断、不限单行。隐藏时连间距撤下，无徽章、悬停、关闭或下钻。换客户端、时段、项目、页签及收起重开均不改数。完全重读按本轮结果显示。
+- 扫描状态末尾、切换客户端之前、滚动区外显示。保留进度、失败和重试在前。用终版间距、次级底色、图标、字号及等宽数字，范围与结果同时出现，部分时第三行完整显示。按语言分组、英文仅 1 用单数，不缩写、不截断、不限单行。隐藏时连间距撤下，无徽章、悬停、关闭或下钻。换客户端、时段、页签、展开项目汇总及收起重开均不改数。完全重读按本轮结果显示。
 - 会话失败时分别验本轮独立有效快照用自身日期、仅旧快照留旧日期、无快照留首次失败和重试。计数不能更新日期、范围、金额、覆盖或成功状态。沿用 `refreshAnnouncement` 一次礼貌播报原状态、范围、完整数字与单位及必要限定；不拼重试标题。静态顺序可读、图标隐藏、重试独立可聚焦，撤下不念零、重绘不补播。
 - 在 `scripts/test-macos-app.sh` 的隔离环境、构建锁、测试宿主与清理条件下执行定向 `xcodebuild -project apps/macos/AgentDeck.xcodeproj -scheme AgentDeck -configuration Debug -derivedDataPath "$derived_data" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= test -only-testing:AgentDeckAppTests/MenuBarViewModelTests -only-testing:AgentDeckAppTests/DesktopCopyTests`。断言中英文、1、3、长数、Int64 上界、部分与失败并存、隐藏和一次播报。空选择或仅共享层验证不能判定 App 通过。
 
@@ -192,6 +192,18 @@ agentdeck_torn_swift() (
 2. 仅在获准的可交互隔离 macOS 时段核验候选 Debug App、配套 helper、签名、独有标识、临时测试 HOME/状态根、隔离偏好及无 Widget 插件。按 `scripts/run-macos-acceptance-app.sh` 的隔离约束用独有未占用后缀启动，例如 `bash scripts/run-macos-acceptance-app.sh "$suffix"`，只用合成日志，不启用额度通知或网络。不能确认隔离、构建身份、桌面解锁或辅助功能条件时报告未验项目，不操作已安装实例或改系统权限。结束只退出本次进程，按 `bash scripts/run-macos-acceptance-app.sh --cleanup "$suffix"` 与脚本提示核对、清理本次副本、注册和私有根。
 3. 实际启动恢复含兼容 40 快照无提示；启动扫描、手动点击、⌘R、后台文件变更分别取当前有效终态。两客户端 1+2 仅显 3，部分仍 3 带限定语，单会话失败或并存部分时复核 12 的三种日期与重试。失败重试立即撤旧。用量失败带 3、零、无可信终态都隐藏。换筛选、重复交付、重开无增量。另一客户端立即触发新轮撤 3，迟到旧终态不能恢复，新轮 0 隐藏。仅收到新终态可直接换 1。CLI 独自消费对有无提示均无影响，退出重启不补播。分别记录真实刷新路径与受控 v1/v2 注入路径，不能把模拟故障写成真实发生。
 4. 中英文、明暗、280/420 宽度检验长数与部分说明完整换行、动态字号、下方滚动与重试可达性。实际键盘、焦点恢复和 VoiceOver 检验 12 的完整一次播报与独立重试。检查界面、日志、偏好、缓存、快照、通知和 Widget，新增统计不持久化，无来源问题明细、路径、账号、提示词、正文、证明或轮次明细泄露。按候选和场景分列原型、自动化、隔离原生和实际辅助功能证据。缺失的观察保持未验证，不以截图或编译补足。
+
+**2026-12-15 裁决。** 上述第 2、4 条关于实际辅助功能、键盘导航与激活、焦点恢复及动态字号的验收取消，以 App 发出的只读 AX 通知核对播报内容与次数，保留鼠标重试验收；小组件动态隐私转入 RC 验收。
+
+**验收结论。** 共享原型与 12 张标本、受控 v1/v2 事件、定向宿主测试及隔离 Debug App 分开核对。
+
+- 产品树 `2161a19de054ea36012718224db76034a3ef0752` 标识最终原生候选的产品源码，也是隔离运行构建和宿主补测的共同基线。
+- 隔离运行树 `03b067588578f67741b129965f5be1eb0507d6a4` 在产品树上加入验收环境补丁。该构建的正式原生复验通过此前待验证的 11 条，覆盖原生启动与由旧 helper 生成的兼容 Schema 40 快照、手动鼠标刷新零轮、⌘R 与后台正数轮、CLI 独自消费、真退出后换进程重启、首轮无快照时注入的会话库失败及重试入口，以及冷启动恰一次 AX 通知。鼠标零轮见旧提示撤下且只发更新状态，⌘R 零轮单独核对无计数播报。最终候选另在 4.07、4.08 补验英文暗色 420 宽度的长数 123,456,789 和完整的部分来源限定。隔离运行使用合成数据，抽查了 App 界面、偏好、缓存和发布快照，清理了副本、私有根和注册。既有 helper 收据和内部诊断照常保留。
+- 宿主补测树 `f76adc4331be6d25828a481d206ed216e51df90f` 在产品树上加入定向 XCTest，实跑覆盖 Schema 40 启动恢复无旧计数重播及提示占高时的宿主内真实滚动（4.10）。
+
+沿用旧树 `79de1633` 的静态界面证据另计 11 条。3.19、3.20、3.22、3.24 分别为客户端筛选、时段筛选、页签切换、收起重开不增加计数。4.01–4.06 为中文暗色 420、中文浅色 280、英文浅色 280 各自的长数及部分来源限定排版。4.17 为重绘、重开及切换筛选时不补播。
+
+**覆盖边界。** 项目只有汇总和展开，无项目筛选，3.21 不适用。鼠标重试通过。动态字号、键盘导航及系统辅助功能按裁决未执行。4.10 在宿主内以四种语言和宽度组合驱动真实 `NSScrollView`，验证末项可滚达并点击；原指定 XCUITest 的跨进程手势和实际状态栏弹出层未验证，主控已告知此替代方式，用户未提出异议。仅有旧快照时的会话失败日期、部分来源与会话失败并存的三种快照状态和联合播报，以及失败终态带正数、重复或迟到终态、仅凭可信新终态换数，均有受控自动化覆盖，对应形态未做最终原生复验。原型十位数与 Int64 上界未做原生扫描，小组件动态可见输出待 RC，失败页头截断专项取消，面板重定位转独立工作。
 
 ## 稳定契约回写
 
@@ -205,18 +217,20 @@ agentdeck_torn_swift() (
 
 ### Bug Fixes
 
-- The usage and session indexes can now verify a clean rewrite of the same Antigravity log before accepting a later torn append. Each index still reads and commits its own results. This does not reconstruct missing calls or costs.
-- The menu bar reports malformed records skipped by the current usage scan across all clients. It labels partial source coverage and keeps session failures, retry actions and the date of the displayed data visible. Counts are neither saved nor replayed.
+- The usage and session indexes can verify an eligible clean rewrite of the same Antigravity log before accepting a later torn append. Each index reads the log and commits its results independently. Calls and costs missing from the source remain missing.
+- The menu bar shows a positive count of malformed records skipped across all clients when it can verify the current usage scan's completed result and source coverage. If a notice is shown and the usage result reports source issues, the notice explains its limited coverage. A verified usage count can appear alongside an independent session failure and its retry control. Any available data keeps its own snapshot date. The notice clears when the app starts its next full refresh. The app keeps the count for the current round and never saves or replays it. A scan seen only by the CLI leaves the notice as it was.
+- Usage and session scan warnings now distinguish `source_proof_unverifiable` from an unreadable log. If verification identifies the wrong database, the writer rolls back that attempt and releases the connection. An ordinary batch can retry on a fresh connection and fails if it exhausts those attempts and still identifies the wrong database. An exclusive transaction does not use this retry path. If an ordinary batch exhausts verification attempts and the connection's identity remains unknown, that scan skips the affected Antigravity sources, keeps their prior results, and retries them automatically on a later scan.
 
 ### Upgrade and Compatibility
 
-- Keep the state directory, its parent directories and database locations stable while database connections are open. Close all connections, including idle pooled connections, before moving or replacing these paths. A temporary path change that is reversed between checks can go undetected. Normal SQLite side-file rotation and changes to external logs remain supported.
-
-- Back up your state before upgrading to Core Schema 41. Existing checkpoints keep their local protection. Both indexes need eligible publications before a later clean rewrite can establish shared proof. A first read or session rebuild alone cannot do so. Usage-only watch never opens the session index.
-- A compatible Schema 40 desktop snapshot may remain visible as stale data until a new publication is ready. Incompatible snapshots must be rebuilt. Portable backups retain indexed facts and omit local proof.
-- Older builds reject Schema 41 databases and backups. Do not mix old and new writers. Prefer a build that still understands Schema 41. To return to an older version, assess changes since the backup and restore a matching pre-upgrade backup into an empty destination with the matching build. Never lower the schema number manually.
+- Back up before any new-version App, CLI, or background process first opens the state database. Use the older CLI that normally opens the data you plan to upgrade. Run `agentdeck backup create ./pre-upgrade.adb` for the default state directory. For a custom directory, pass the same `--state-dir` you normally use, as in `agentdeck --state-dir ./daily-state backup create ./pre-upgrade.adb`. Decide before creating the archive whether to add `--include-sessions` for the existing session index and its checkpoints. The command leaves any existing archive with the same filename intact. A newer CLI can migrate the core database before taking a backup. Run `agentdeck --format json backup inspect ./pre-upgrade.adb` and confirm that `data.database_schemas["agentdeck.sqlite3"]` is 40 for a pre-upgrade Schema 40 backup. That field checks the database format. The create command selects the source directory. Existing checkpoints keep their local protection. Both indexes need eligible prior publications before a later clean rewrite can establish shared proof. A first read or session rebuild alone cannot establish that proof. A session rebuild starts with a fresh read, while a usage rebuild still checks the protected prefix.
+- Keep the state directory, its parent directories, and the database files in place from the first path lookup until every connection, including idle pooled connections, has closed and cleanup has finished. A temporary path change reversed between checks can go undetected. Normal SQLite side-file rotation and external log replacement remain supported.
+- `watch --domains usage` never opens or creates the session database or its side files and cannot borrow a session proof. A clean rewrite missed during usage-only monitoring may be impossible to verify later.
+- Under Core Schema 41, a compatible Schema 40 desktop snapshot can remain visible as stale data until a qualifying new publication is ready. Identity, date, format and pricing checks still apply. Portable backups keep portable indexed facts and protected-prefix checkpoints for included databases and omit local publication proof.
+- Builds supporting only Core Schema 40 reject Schema 41 core databases and archives. The separate session database remains at schema 1 and lacks that version check. Use compatible App and CLI writers for the same state directory. Prefer a build that still supports Core Schema 41. If you need to downgrade, restore the selected pre-upgrade backup into a separate empty state directory with the matching older build. Compare the restored data with your current state before switching. Check what was added, changed, or deleted while the backup was running and afterward. The manifest creation time alone is insufficient. Editing the schema number does not downgrade the database.
 
 ### Known Limitations
 
 - Repeating a rejected scan or appending valid records alone cannot prove a rewrite. Restore the protected prefix, complete a clean rewrite, or retry when existing proof becomes accessible. File identity checks cannot detect every instance of inode reuse.
+- If you start AgentDeck using two different paths to the same home directory, such as a symlink and its target, the first scan under the new path can count malformed lines that were already counted earlier. Duplicate source and session registrations remain in the database after routine scans. In the tested Codex and Claude samples, usage events, token totals, costs, and the number of sessions listed stayed the same.
 - The separate Codex parser upgrade can correct proven duplicate deltas in sources still readable in place. Frozen deltas from sources deleted or moved before the first upgraded scan may remain in totals.
