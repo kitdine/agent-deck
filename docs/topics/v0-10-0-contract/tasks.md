@@ -14,7 +14,7 @@ updated: 2026-12-14
 
 | Document | Draft | Review |
 | --- | --- | --- |
-| tasks.md | [x] | [ ] |
+| tasks.md | [x] | [x] |
 | requirements.md | n/a | n/a |
 | architecture.md | n/a | n/a |
 | `ux/` | n/a | n/a |
