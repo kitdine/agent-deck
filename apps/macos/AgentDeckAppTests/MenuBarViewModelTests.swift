@@ -578,14 +578,15 @@ final class MenuBarViewModelTests: XCTestCase {
 	}
 
 	private func roundReply(_ id: String, count: Int64 = 3, partial: Bool = false, sessionFailed: Bool = false,
-		generatedAt: String? = nil) throws -> HelperProcessLinesOutput {
+		generatedAt: String? = nil, envelope: DesktopWireEnvelopeV1? = nil) throws -> HelperProcessLinesOutput {
 		func event(_ type: String, _ data: [String: Any]) throws -> Data {
 			try JSONSerialization.data(withJSONObject: ["schema_version": 2, "command": "desktop.bootstrap",
 				"type": type, "data": data])
 		}
 		var lines = [Data]()
 		if let generatedAt {
-			let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(WireFixture.envelope(generatedAt: generatedAt)))
+			let snapshot = envelope ?? WireFixture.envelope(generatedAt: generatedAt)
+			let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot))
 			let coverage: [String: Any] = ["state": "complete", "inventory_id": "fixture", "observed_at": generatedAt,
 				"sources": 2, "committed": 2]
 			let header: [String: Any] = [
@@ -645,6 +646,153 @@ final class MenuBarViewModelTests: XCTestCase {
 		await model.coordinator.requestExplicitManualRefresh()
 		XCTAssertNil(model.usageRoundNotice)
 		XCTAssertEqual(model.takeRefreshAnnouncement(), t(DesktopCopy.updatedAction))
+	}
+
+	func testUsageRoundTallFailureNoticeLeavesLastSessionReachableByScrolling() async throws {
+		let lastTitle = "Bottom Session Fixture"
+		let date = "2026-08-13T10:00:00Z"
+		let recent = (1...6).map { index -> [String: Any] in
+			var session = WireFixture.scopeRecent(id: "scroll-session-\(index)")
+			session["title"] = index == 6 ? lastTitle : "Scroll session \(index)"
+			return session
+		}
+		let scope = WireFixture.sessionScopeView(sessions: recent.count, recent: recent, publicationID: "failed")
+		let envelope = WireFixture.envelope(sessionScope: .custom(scope),
+			scopes: ["all", "codex", "claude"].map { WireFixture.scope(client: $0, rhythmAvailable: false) },
+			generatedAt: date)
+		for locale in ["en", "zh-Hans"] {
+			for width in [280, 420] {
+				try await withUsageRoundWindow(width: width, locale: locale) { model, sender, host, window in
+					model.selectPanel(.sessions)
+					sender.yield(try roundReply("failed", count: .max, partial: true, sessionFailed: true,
+						generatedAt: date, envelope: envelope))
+					await model.coordinator.requestExplicitManualRefresh()
+					try await settleUsageRoundWindow(host)
+					let name = "\(locale) \(width)pt"
+					XCTAssertEqual(model.sessionsPanel.scope.rows.last?.title, lastTitle, name)
+					XCTAssertEqual(host.bounds.width, CGFloat(width), name)
+					let notice = try XCTUnwrap(model.usageRoundNotice, name)
+					XCTAssertEqual(notice, DesktopCopy.UsageRoundNotice(malformed: .max, hasSourceIssues: true), name)
+					let detail = try XCTUnwrap(notice.detail, name)
+					let failure = try XCTUnwrap(model.pinnedRefreshFailure, name)
+					XCTAssertEqual(try usageRoundRefreshButton(in: host).accessibilityLabel(),
+						t(DesktopCopy.refreshFailedAction), name)
+					let status = try XCTUnwrap(usageRoundElement(in: host) {
+						$0.contains(notice.scope) && $0.contains(notice.result) && $0.contains(detail)
+					}, name)
+					_ = try XCTUnwrap(usageRoundElement(in: host) { $0.contains(failure) }, name)
+					let scroll = try XCTUnwrap(hostedSubview(in: host, matching: { $0 is NSScrollView }) as? NSScrollView, name)
+					let clip = scroll.contentView
+					let document = try XCTUnwrap(scroll.documentView, name)
+					let bottom = document.frame.maxY - clip.bounds.height
+					XCTAssertGreaterThan(bottom, clip.bounds.minY + 20, name)
+					let viewport = window.convertToScreen(clip.convert(clip.bounds, to: nil))
+					let rowMatch: (String) -> Bool = { $0.hasPrefix(lastTitle + ",") }
+					if let before = usageRoundElement(in: host, matching: rowMatch) {
+						XCTAssertFalse(viewport.contains(before.frame), name)
+					}
+					XCTAssertGreaterThanOrEqual(status.frame.minY, viewport.maxY, name)
+
+					let origin = clip.bounds.minY
+					clip.scroll(to: CGPoint(x: clip.bounds.minX, y: bottom))
+					scroll.reflectScrolledClipView(clip)
+					try await settleUsageRoundWindow(host)
+					XCTAssertGreaterThan(clip.bounds.minY, origin, name)
+					XCTAssertEqual(clip.bounds.minY, bottom, accuracy: 1, name)
+					let row = try XCTUnwrap(usageRoundElement(in: host, matching: rowMatch), name)
+					XCTAssertFalse(row.frame.isEmpty, name)
+					XCTAssertTrue(viewport.insetBy(dx: -1, dy: -1).contains(row.frame), name)
+					let pinned = try XCTUnwrap(usageRoundElement(in: host) { $0.contains(notice.result) }, name)
+					XCTAssertEqual(pinned.frame, status.frame, name)
+
+					let center = window.convertPoint(fromScreen: CGPoint(x: row.frame.midX, y: row.frame.midY))
+					for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+						let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: center, modifierFlags: [],
+							timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+							context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+						NSApp.sendEvent(event)
+					}
+					try await settleUsageRoundWindow(host)
+					_ = try XCTUnwrap(usageRoundElement(in: host) { $0 == t(DesktopCopy.sessionOriginBack) },
+						"clicking the visible last session opens its detail at \(name)")
+				}
+			}
+		}
+	}
+
+	private func withUsageRoundWindow(width: Int, locale: String,
+		test: (MenuBarViewModel, AsyncStream<HelperProcessLinesOutput>.Continuation, NSView, NSWindow) async throws -> Void
+	) async throws {
+		let env = ["AGENTDECK_TEST_WIDTH": String(width), "AGENTDECK_TEST_LOCALE": locale]
+		let original = ProcessInfo.processInfo.environment
+		for (key, value) in env { setenv(key, value, 1) }
+		defer {
+			for key in env.keys {
+				if let value = original[key] { setenv(key, value, 1) } else { unsetenv(key) }
+			}
+		}
+		let (model, sender) = try roundModel()
+		defer { sender.finish(); model.coordinator.stopAppWork() }
+		let height: CGFloat = 560
+		let host = NSHostingView(rootView: MenuBarSurfaceView(model: model, height: height)
+			.environment(\.locale, DesktopLocale.current))
+		let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: CGFloat(width), height: height),
+			styleMask: [.titled], backing: .buffered, defer: false)
+		window.isReleasedWhenClosed = false
+		window.title = "AgentDeck Round XCTest"
+		window.contentView = host
+		window.center()
+		let policy = NSApp.activationPolicy()
+		NSApp.setActivationPolicy(.regular)
+		defer { window.close(); NSApp.setActivationPolicy(policy) }
+		NSApp.activate(ignoringOtherApps: true)
+		window.makeKeyAndOrderFront(nil)
+		try await settleUsageRoundWindow(host)
+		XCTAssertTrue(window.isKeyWindow, "the test sends events only to its own keyboard window")
+		try await test(model, sender, host, window)
+	}
+
+	private func settleUsageRoundWindow(_ host: NSView) async throws {
+		for _ in 0..<6 {
+			host.layoutSubtreeIfNeeded()
+			host.displayIfNeeded()
+			try await Task.sleep(for: .milliseconds(25))
+		}
+	}
+
+	private func hostedSubview(in view: NSView, matching matches: (NSView) -> Bool) -> NSView? {
+		if matches(view) { return view }
+		for child in view.subviews {
+			if let match = hostedSubview(in: child, matching: matches) { return match }
+		}
+		return nil
+	}
+
+	private func usageRoundRefreshButton(in host: NSView) throws -> NSButton {
+		try XCTUnwrap(hostedSubview(in: host) { $0.identifier?.rawValue.hasPrefix("menubar.refresh.") == true } as? NSButton)
+	}
+
+	/// Read the local SwiftUI accessibility representation for identity and
+	/// geometry. This does not enable any system assistive technology.
+	private func usageRoundElement(in node: NSObject, matching matches: (String) -> Bool, depth: Int = 0)
+		-> (frame: CGRect, node: NSObject)? {
+		guard depth < 40 else { return nil }
+		func value(_ selector: Selector) -> Any? {
+			node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+		}
+		let text = [#selector(NSAccessibilityProtocol.accessibilityLabel), #selector(NSAccessibilityProtocol.accessibilityValue),
+			#selector(NSAccessibilityProtocol.accessibilityValueDescription)].compactMap { selector -> String? in
+			let raw = value(selector)
+			return raw as? String ?? (raw as? NSAttributedString)?.string
+		}.filter { !$0.isEmpty }.joined(separator: " ")
+		if matches(text), let frame = (node.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue {
+			return (frame, node)
+		}
+		let children = value(#selector(NSAccessibilityProtocol.accessibilityChildren)) as? [NSObject] ?? []
+		for child in children {
+			if let match = usageRoundElement(in: child, matching: matches, depth: depth + 1) { return match }
+		}
+		return nil
 	}
 
 	func testUsageRoundSessionFailureKeepsIndependentDatesRetryAndOneQualifiedAnnouncement() async throws {
