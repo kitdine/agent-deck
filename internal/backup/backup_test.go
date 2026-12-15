@@ -447,6 +447,74 @@ func TestBackupIncludesSessionsOnlyWhenRequested(t *testing.T) {
 	}
 }
 
+func TestBackupSessionSnapshotUsesLiteralStateRoot(t *testing.T) {
+	const selected, neighbor = "selected-session-marker", "neighbor-session-marker"
+	for _, tc := range []struct {
+		name                              string
+		hasSelected, hasNeighbor, include bool
+	}{
+		{"two-roots", true, true, true},
+		{"single-root", true, false, true},
+		{"sessions-excluded", true, true, false},
+		{"sessions-absent", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			parent := t.TempDir()
+			root := filepath.Join(parent, "run%41")
+			core, err := store.Open(ctx, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer core.Close()
+			seed := func(dir, marker string) {
+				t.Helper()
+				sessions, err := store.OpenSessions(ctx, dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer sessions.Close()
+				if err := session.ReplaceDocuments(ctx, sessions.DB, "claude", marker, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.hasSelected {
+				seed(root, selected)
+			}
+			if tc.hasNeighbor {
+				seed(filepath.Join(parent, "runA"), neighbor)
+			}
+
+			service := Service{Core: core, StateRoot: root, Vault: testBackupVault(t, "source-machine")}
+			archive := filepath.Join(t.TempDir(), "backup.adb")
+			if _, err := service.Create(ctx, archive, "passphrase", tc.include); err != nil {
+				t.Fatal(err)
+			}
+			manifest, entries, err := readEncrypted(archive, "passphrase")
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, included := entries[sessionsName]
+			want := tc.hasSelected && tc.include
+			if included != want || contains(manifest.Included, sessionsName) != want {
+				t.Fatalf("session entry = %v, manifest = %v, want included = %v", included, manifest.Included, want)
+			}
+			if !tc.hasSelected {
+				if _, err := os.Stat(filepath.Join(root, sessionsName)); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("missing session database was created: %v", err)
+				}
+			}
+			if want {
+				gotSelected := bytes.Contains(data, []byte(selected))
+				gotNeighbor := bytes.Contains(data, []byte(neighbor))
+				if !gotSelected || gotNeighbor {
+					t.Fatalf("decrypted session markers: run%%41 = %v, runA = %v", gotSelected, gotNeighbor)
+				}
+			}
+		})
+	}
+}
+
 func TestBackupDoesNotChangeExistingDestinationParentMode(t *testing.T) {
 	ctx := context.Background()
 	stateRoot := filepath.Join(t.TempDir(), "state")
