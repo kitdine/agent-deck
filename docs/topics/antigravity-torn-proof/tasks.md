@@ -33,7 +33,7 @@ updated: 2026-12-15
 | 10. `proof-acceptance` | [x] | [x] |
 | 11. `round-observation` | [x] | [x] |
 | 12. `menubar-notice` | [x] | [x] |
-| 13. `native-acceptance` | [ ] | [ ] |
+| 13. `native-acceptance` | [x] | [x] |
 
 ## 执行边界
 
