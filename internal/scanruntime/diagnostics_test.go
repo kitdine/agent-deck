@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -434,8 +435,27 @@ func diagnosticRefresh(t *testing.T, worker *server, journal *receiptJournal, ho
 	return receipt
 }
 
+// holdScanLock takes scan.lock as Serve does for its worker's whole life: a
+// worker's rounds run with lockHeld and bind proof stores only while the lock
+// is really held. The caller may release early; cleanup releases otherwise.
+func holdScanLock(t *testing.T, root string) func() {
+	t.Helper()
+	lock, err := store.AcquireScanLock(context.Background(), root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := sync.OnceFunc(func() {
+		if err := lock.Release(); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(release)
+	return release
+}
+
 func newDiagnosticWorker(t *testing.T, root string) (*server, *receiptJournal) {
 	t.Helper()
+	holdScanLock(t, root)
 	journal, err := openReceiptJournal(root)
 	if err != nil {
 		t.Fatal(err)
@@ -613,6 +633,7 @@ func TestRecoveredReceiptWithForeignRoundIDLogsPlaceholder(t *testing.T) {
 		diagnostics: newDiagnosticLog(root),
 		rounds:      map[string]*round{},
 	}
+	holdScanLock(t, root)
 	if err = worker.recoverReceipts(); err != nil {
 		t.Fatal(err)
 	}

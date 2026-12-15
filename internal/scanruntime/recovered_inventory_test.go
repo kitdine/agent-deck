@@ -107,7 +107,9 @@ func recoverAcceptedRound(t *testing.T, home, root, roundID string) scanReceipt 
 		t.Fatal(err)
 	}
 	// A new worker reopens the journal and replans the persisted round with
-	// the production runner; it holds the state root's scan lock.
+	// the production runner; it holds the state root's scan lock. Later
+	// rounds in the test take the lock themselves, so release it on return.
+	defer holdScanLock(t, root)()
 	reopened, err := openReceiptJournal(root)
 	if err != nil {
 		t.Fatal(err)

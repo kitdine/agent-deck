@@ -1456,11 +1456,12 @@ func planSessionScan(ctx context.Context, sessions *store.Store, home string, so
 	return current, sealSkippedSources(coordinator, sources, ingest.ConsumerSession)
 }
 
-// When the session checkpoint is already current, even just committing its
-// coverage can occupy its last idle connection. Give a lagging usage source
-// one opportunity to read the committed peer after that work. A previously
-// refused generation can also be retried after session has consumed its tail.
-// This is scheduling only: the reducer still has to prove the replacement.
+// Schedule a lagging usage source after the session domain has finished its
+// work, so that its peer lookup and reservation meet no session writer. This
+// applies when the session checkpoint is already current, and to a previously
+// refused generation that can be retried once session has consumed its tail.
+// It only saves a wait or a refusal: a writer waits briefly for a holder, and
+// the reducer still has to prove the replacement.
 type nativeCatchup struct {
 	paths map[string]bool
 	done  chan struct{}
@@ -1489,7 +1490,8 @@ func (r *round) planNativeCatchup(sources []ingest.Source, inventory usage.Inven
 			continue
 		}
 		f := failed[src.Path]
-		if !sessionCurrent && !(f.Retry && f.Issue.Reason == "source_unreadable") {
+		retry := f.Retry && (f.Issue.Reason == "source_unreadable" || f.Issue.Reason == ingest.ReasonSourceProofUnverifiable)
+		if !sessionCurrent && !retry {
 			continue
 		}
 		if plan.done == nil {

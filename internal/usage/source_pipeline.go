@@ -11,6 +11,12 @@ import (
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
+// awaitProof waits for the other domain to release a source.
+var awaitProof = (*store.AntigravityProofRound).Await
+
+// unverifiedBatch reports a batch that may not touch Antigravity sources.
+var unverifiedBatch = (*store.AntigravityPublication).Unverified
+
 // writeTxRows and writeTxTime bound the work grouped into one write
 // transaction: a group commits once it holds writeTxRows rows or has been open
 // writeTxTime, since a source's fixed publication cost is not proportional to
@@ -262,6 +268,7 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 				return false, err
 			}
 		}
+		busy := errors.Is(err, store.ErrAntigravityProofBusy)
 		if err := w.commit(); err != nil {
 			return false, err
 		}
@@ -272,6 +279,9 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 			return false, errUsageSourceChanged
 		}
 		p.close()
+		if busy {
+			awaitProof(w.s.ProofRound, w.ctx, p.entry.Path)
+		}
 		var coordinator *ingest.Coordinator
 		if p.entry.native != nil {
 			coordinator = w.s.Coordinator // native metrics only, never a shared stream
@@ -323,7 +333,14 @@ func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed
 	return true, w.commit()
 }
 
+// unverified reports a batch whose connection proves nothing about which
+// database it writes. It may carry only what has no part in proofs.
+func (w *usageWriter) unverified() bool { return unverifiedBatch(w.guard) }
+
 func (w *usageWriter) publish(p *preparedSource) error {
+	if p.entry.native != nil && w.unverified() {
+		return ingest.SourceProofFailure(p.entry.source(), store.ErrAntigravityProofUnavailable)
+	}
 	if p.unchanged {
 		return w.s.commitUnchangedCoverageTx(w.ctx, w.tx, p.entry)
 	}

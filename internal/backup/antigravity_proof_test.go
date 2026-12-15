@@ -23,6 +23,18 @@ type proofSource struct {
 	sessions *store.Store
 }
 
+// physicalTempDir is t.TempDir without symlinked ancestors, such as macOS
+// /var. A proof lease accepts only the physical state root that production
+// callers pass.
+func physicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func newProofSource(t *testing.T) proofSource {
 	t.Helper()
 	root := t.TempDir()

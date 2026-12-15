@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -13,28 +14,13 @@ import (
 	"github.com/kitdine/agent-deck/internal/ingest"
 )
 
-// openHookDriver runs around each physical Open, between openProofConn's two
+// openHookDriver runs around each physical Open, between openProofConn's
 // observations, to change the state root while SQLite opens the file.
-// Every physical connection it returns counts its own Close, so a test can
-// tell a discarded connection from a leaked one.
 type openHookDriver struct {
 	base   driver.Driver
 	mu     sync.Mutex
 	opens  int
-	closes int
 	around func(attempt int, open func() (driver.Conn, error)) (driver.Conn, error)
-}
-
-type closeCountingConn struct {
-	sqliteDriverConn
-	d *openHookDriver
-}
-
-func (c *closeCountingConn) Close() error {
-	c.d.mu.Lock()
-	c.d.closes++
-	c.d.mu.Unlock()
-	return c.sqliteDriverConn.Close()
 }
 
 func (d *openHookDriver) Open(dsn string) (driver.Conn, error) {
@@ -42,13 +28,7 @@ func (d *openHookDriver) Open(dsn string) (driver.Conn, error) {
 	d.opens++
 	attempt, around := d.opens, d.around
 	d.mu.Unlock()
-	open := func() (driver.Conn, error) {
-		raw, err := d.base.Open(dsn)
-		if conn, ok := raw.(sqliteDriverConn); ok && err == nil {
-			return &closeCountingConn{conn, d}, nil
-		}
-		return raw, err
-	}
+	open := func() (driver.Conn, error) { return d.base.Open(dsn) }
 	if around == nil {
 		return open()
 	}
@@ -58,19 +38,13 @@ func (d *openHookDriver) Open(dsn string) (driver.Conn, error) {
 func (d *openHookDriver) set(around func(int, func() (driver.Conn, error)) (driver.Conn, error)) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.opens, d.closes, d.around = 0, 0, around
+	d.opens, d.around = 0, around
 }
 
 func (d *openHookDriver) count() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.opens
-}
-
-func (d *openHookDriver) closed() int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.closes
 }
 
 func newOpenHookDriver(t *testing.T) *openHookDriver {
@@ -146,9 +120,8 @@ func (c proofConnector) Connect(context.Context) (driver.Conn, error) {
 func (c proofConnector) Driver() driver.Driver { return c.d }
 
 // openedThroughHook opens one physical connection and reports its proof
-// identity, the marker of the file SQLite really opened, and how many physical
-// connections Connect closed before handing this one over.
-func openedThroughHook(t *testing.T, d *openHookDriver, path string) (sqliteMain, string, int) {
+// identity and the marker of the file SQLite really opened.
+func openedThroughHook(t *testing.T, d *openHookDriver, path string) (sqliteMain, string) {
 	t.Helper()
 	db := sql.OpenDB(proofConnector{d, path})
 	defer db.Close()
@@ -173,22 +146,31 @@ func openedThroughHook(t *testing.T, d *openHookDriver, path string) (sqliteMain
 	if err := conn.QueryRowContext(t.Context(), "SELECT value FROM main.coordination_marker").Scan(&marker); err != nil {
 		t.Fatal(err)
 	}
-	return main, marker, d.closed()
+	if d.count() != 1 {
+		t.Fatalf("one connection took %d opens", d.count())
+	}
+	return main, marker
 }
 
+// An import keeps writing the root and the database, so change times move
+// during nearly every Open. None of that says anything about which file the
+// connection holds.
 func TestProofConnSurvivesNormalChangesDuringOpen(t *testing.T) {
-	t.Run("unrelated state write", func(t *testing.T) {
+	t.Run("state write on every open", func(t *testing.T) {
 		root := t.TempDir()
 		path := filepath.Join(root, "agentdeck.sqlite3")
 		markedDatabase(t, path, "A")
 		d := newOpenHookDriver(t)
-		d.set(churnOnce(1, unrelatedStateWrite(t, root)))
-		main, marker, closed := openedThroughHook(t, d, path)
+		write := unrelatedStateWrite(t, root)
+		d.set(func(_ int, open func() (driver.Conn, error)) (driver.Conn, error) {
+			write()
+			conn, err := open()
+			write()
+			return conn, err
+		})
+		main, marker := openedThroughHook(t, d, path)
 		if !main.same(observeSQLiteMain(path)) || marker != "A" {
-			t.Fatalf("an unrelated write in the root left no proof identity: main=%q marker=%s opens=%d", main.path, marker, d.count())
-		}
-		if d.count() != 2 || closed != 1 {
-			t.Fatalf("opens=%d closed=%d, want the unverifiable Open closed and replaced once", d.count(), closed)
+			t.Fatalf("writes in the root left no proof identity: main=%q marker=%s", main.path, marker)
 		}
 	})
 	t.Run("wal checkpoint", func(t *testing.T) {
@@ -203,34 +185,34 @@ func TestProofConnSurvivesNormalChangesDuringOpen(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		var checkpointed sqliteMain
 		d := newOpenHookDriver(t)
 		d.set(churnOnce(1, func() {
-			before := observeSQLiteMain(s.path)
+			before := changedAt(t, s.path)
 			if _, err := s.DB.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
 				t.Error(err)
 			}
-			checkpointed = observeSQLiteMain(s.path)
-			if !before.same(checkpointed) || unchangedDuringOpen(before.file, checkpointed.file) {
+			if changedAt(t, s.path) == before {
 				t.Error("the checkpoint did not change the database file in place")
 			}
 		}))
-		main, marker, closed := openedThroughHook(t, d, s.path)
-		if !main.same(observeSQLiteMain(s.path)) || marker != "A" || d.count() != 2 || closed != 1 {
-			t.Fatalf("a WAL checkpoint left no proof identity: main=%q marker=%s opens=%d closed=%d", main.path, marker, d.count(), closed)
+		main, marker := openedThroughHook(t, d, s.path)
+		if !main.same(observeSQLiteMain(s.path)) || marker != "A" {
+			t.Fatalf("a WAL checkpoint left no proof identity: main=%q marker=%s", main.path, marker)
 		}
 	})
-	t.Run("bounded", func(t *testing.T) {
-		root := t.TempDir()
-		path := filepath.Join(root, "agentdeck.sqlite3")
-		markedDatabase(t, path, "A")
-		d := newOpenHookDriver(t)
-		d.set(churnOnce(proofOpenAttempts+10, unrelatedStateWrite(t, root)))
-		main, marker, closed := openedThroughHook(t, d, path)
-		if main.path != "" || marker != "A" || d.count() != proofOpenAttempts || closed != proofOpenAttempts-1 {
-			t.Fatalf("persistent churn: main=%q marker=%s opens=%d closed=%d, want no identity after %d opens and every discarded one closed", main.path, marker, d.count(), closed, proofOpenAttempts)
-		}
-	})
+}
+
+func changedAt(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, at, ok := ingest.FileGeneration(info)
+	if !ok {
+		t.Fatal("no change time")
+	}
+	return at
 }
 
 // A connection with a proof identity must have opened that very file. Each
@@ -249,11 +231,9 @@ func TestProofConnRefusesSwitchedFilesDuringOpen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	swapDuringFirstOpen := func(t *testing.T, a, b string) func(int, func() (driver.Conn, error)) (driver.Conn, error) {
-		return func(attempt int, open func() (driver.Conn, error)) (driver.Conn, error) {
-			if attempt != 1 {
-				return open()
-			}
+	// Every observation sees A at its name; only the Open sees B.
+	swapDuringOpen := func(t *testing.T, a, b string) func(int, func() (driver.Conn, error)) (driver.Conn, error) {
+		return func(_ int, open func() (driver.Conn, error)) (driver.Conn, error) {
 			aside := a + ".aside"
 			move(t, a, aside)
 			move(t, b, a)
@@ -262,42 +242,30 @@ func TestProofConnRefusesSwitchedFilesDuringOpen(t *testing.T) {
 			return open()
 		}
 	}
-	t.Run("file renamed away and back", func(t *testing.T) {
-		pathA, pathB := setup(t)
-		d := newOpenHookDriver(t)
-		d.set(swapDuringFirstOpen(t, pathA, pathB))
-		main, marker, closed := openedThroughHook(t, d, pathA)
-		if main.path != "" && marker != "A" {
-			t.Fatalf("proof identity of A on a connection to %s", marker)
-		}
-		if closed != d.count()-1 {
-			t.Fatalf("opens=%d closed=%d, want every discarded connection closed", d.count(), closed)
-		}
-	})
-	t.Run("root renamed away and back", func(t *testing.T) {
-		pathA, pathB := setup(t)
-		d := newOpenHookDriver(t)
-		d.set(swapDuringFirstOpen(t, filepath.Dir(pathA), filepath.Dir(pathB)))
-		main, marker, closed := openedThroughHook(t, d, pathA)
-		if main.path != "" && marker != "A" {
-			t.Fatalf("proof identity of A on a connection to %s", marker)
-		}
-		if closed != d.count()-1 {
-			t.Fatalf("opens=%d closed=%d, want every discarded connection closed", d.count(), closed)
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		at   func(string) string
+	}{
+		{"file renamed away and back", func(path string) string { return path }},
+		{"root renamed away and back", filepath.Dir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pathA, pathB := setup(t)
+			d := newOpenHookDriver(t)
+			d.set(swapDuringOpen(t, tc.at(pathA), tc.at(pathB)))
+			main, marker := openedThroughHook(t, d, pathA)
+			if main.path != "" || marker != "B" {
+				t.Fatalf("switched database: main=%q marker=%s, want B without identity", main.path, marker)
+			}
+		})
+	}
 	t.Run("file replaced", func(t *testing.T) {
 		pathA, pathB := setup(t)
 		d := newOpenHookDriver(t)
-		d.set(func(attempt int, open func() (driver.Conn, error)) (driver.Conn, error) {
-			if attempt == 1 {
-				move(t, pathB, pathA)
-			}
-			return open()
-		})
-		main, marker, closed := openedThroughHook(t, d, pathA)
-		if main.path != "" || marker != "B" || d.count() != 1 || closed != 0 {
-			t.Fatalf("observed replacement: main=%q marker=%s opens=%d closed=%d, want no identity and no retry", main.path, marker, d.count(), closed)
+		d.set(churnOnce(1, func() { move(t, pathB, pathA) }))
+		main, marker := openedThroughHook(t, d, pathA)
+		if main.path != "" || marker != "B" {
+			t.Fatalf("observed replacement: main=%q marker=%s, want no identity", main.path, marker)
 		}
 	})
 	t.Run("file replaced by symlink", func(t *testing.T) {
@@ -309,21 +277,39 @@ func TestProofConnRefusesSwitchedFilesDuringOpen(t *testing.T) {
 			t.Fatal(err)
 		}
 		d := newOpenHookDriver(t)
-		main, marker, closed := openedThroughHook(t, d, pathA)
-		if main.path != "" || marker != "B" || d.count() != 1 || closed != 0 {
-			t.Fatalf("symlinked database: main=%q marker=%s opens=%d closed=%d", main.path, marker, d.count(), closed)
+		main, marker := openedThroughHook(t, d, pathA)
+		if main.path != "" || marker != "B" {
+			t.Fatalf("symlinked database: main=%q marker=%s", main.path, marker)
 		}
 	})
 }
 
-// Store-level shape of the measured failure: the lease connection and a later
-// pool connection open while the root changes, and usage still binds.
-func TestAntigravityProofBindsDespiteStateWritesDuringOpen(t *testing.T) {
-	ctx := t.Context()
-	root, err := filepath.EvalSymlinks(t.TempDir())
+// The descriptor read from the driver is the database file's own. A driver
+// upgrade that moves those handles fails here.
+func TestProofConnReadsOpenedDescriptor(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agentdeck.sqlite3")
+	markedDatabase(t, path, "A")
+	d := newOpenHookDriver(t)
+	raw, err := d.Open(sqliteFileURI(path, "mode=rw&"+writablePragmas))
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer raw.Close()
+	dev, ino, ok := openedMain(raw)
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || !(sqliteMain{path: path, file: info}).holds(dev, ino) {
+		t.Fatalf("opened main = %d:%d ok=%v, not %s", dev, ino, ok, path)
+	}
+}
+
+// Store-level shape of the measured failure: the lease connection and later
+// pool connections open while the root changes, and usage binds and writes.
+func TestAntigravityProofBindsDespiteStateWritesDuringOpen(t *testing.T) {
+	ctx := t.Context()
+	root := physicalTempDir(t)
 	seed, err := Open(ctx, root)
 	if err != nil {
 		t.Fatal(err)
@@ -332,63 +318,204 @@ func TestAntigravityProofBindsDespiteStateWritesDuringOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := installOpenHook(t)
-	core := filepath.Join(root, "agentdeck.sqlite3")
-	var armed atomic.Bool
-	armed.Store(true)
-	d.set(func(attempt int, open func() (driver.Conn, error)) (driver.Conn, error) {
-		if armed.CompareAndSwap(true, false) {
-			unrelatedStateWrite(t, root)()
-		}
-		return open()
-	})
+	write := unrelatedStateWrite(t, root)
+	churn := func(_ int, open func() (driver.Conn, error)) (driver.Conn, error) {
+		write()
+		conn, err := open()
+		write()
+		return conn, err
+	}
+	d.set(churn)
 	lock, err := AcquireScanLock(ctx, root, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer lock.Release()
-	s, err := Open(ctx, root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s, sessions, round := boundRound(t, root)
 	defer s.Close()
-	if armed.Load() || s.path != core {
-		t.Fatalf("no physical Open of the core database changed the root (opens=%d)", d.count())
-	}
-	sessions, err := OpenSessions(ctx, root)
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer sessions.Close()
-	access := AntigravityProofAccess{Usage: s, Session: sessions, UsageFailures: ingest.NewFailureCache(nil), SessionFailures: ingest.NewFailureCache(nil), AllWriters: true}
-	round := NewAntigravityProofRound(ctx, root, access)
-	if round == nil || round.Store(ingest.AntigravityProofUsage) == nil {
-		t.Fatal("bind_usage refused after an unrelated write during the lease Open")
-	}
 	defer round.Close()
 
 	// Pin every idle connection so the batch needs a new physical one, opened
 	// while the root changes again.
-	var pinned []*sql.Conn
-	for s.DB.Stats().Idle > 0 {
-		c, err := s.DB.Conn(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pinned = append(pinned, c)
-	}
-	defer func() {
-		for _, c := range pinned {
-			_ = c.Close()
-		}
-	}()
+	defer pinIdle(t, s.DB)()
 	opened := s.DB.Stats().OpenConnections
-	d.set(churnOnce(1, unrelatedStateWrite(t, root)))
+	d.set(churn)
 	p, err := round.Begin(ctx, ingest.AntigravityProofUsage, s.DB, beginCoordinationTx)
 	if err != nil {
 		t.Fatalf("batch on a connection opened during a state write: %v (opens=%d)", err, d.count())
 	}
 	defer p.Rollback()
-	if d.count() == 0 || s.DB.Stats().OpenConnections <= opened {
-		t.Fatal("the batch did not open a new physical connection")
+	if p.Unverified() || d.count() != 1 || s.DB.Stats().OpenConnections <= opened {
+		t.Fatalf("unverified=%v opens=%d, want one new proven connection", p.Unverified(), d.count())
+	}
+}
+
+func boundRound(t *testing.T, root string) (*Store, *Store, *AntigravityProofRound) {
+	t.Helper()
+	ctx := t.Context()
+	s, err := Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := OpenSessions(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	access := AntigravityProofAccess{Usage: s, Session: sessions, UsageFailures: ingest.NewFailureCache(nil), SessionFailures: ingest.NewFailureCache(nil), AllWriters: true}
+	round := NewAntigravityProofRound(ctx, root, access)
+	if round == nil || round.Store(ingest.AntigravityProofUsage) == nil || round.Store(ingest.AntigravityProofSession) == nil {
+		t.Fatal("binding refused")
+	}
+	return s, sessions, round
+}
+
+func pinIdle(t *testing.T, db *sql.DB) func() {
+	t.Helper()
+	var pinned []*sql.Conn
+	for db.Stats().Idle > 0 {
+		c, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pinned = append(pinned, c)
+	}
+	return func() {
+		for _, c := range pinned {
+			_ = c.Close()
+		}
+	}
+}
+
+// probe replaces what the driver reports for the next n opened connections.
+func probe(t *testing.T, n int, answer func() (uint64, uint64, bool)) {
+	t.Helper()
+	original := mainOpened
+	t.Cleanup(func() { mainOpened = original })
+	calls := new(atomic.Int64)
+	mainOpened = func(conn driver.Conn) (uint64, uint64, bool) {
+		if calls.Add(1) <= int64(n) {
+			return answer()
+		}
+		return original(conn)
+	}
+}
+
+// A batch on a connection that does not prove the leased database retires it
+// and tries another. A connection to another file is refused to the end. One
+// that cannot be told apart leaves a batch that may write only what has no
+// part in proofs, and never an exclusive one.
+func TestAntigravityProofBatchReplacesUnprovenConnection(t *testing.T) {
+	other := func() (uint64, uint64, bool) { return 0, 0, true }
+	unknown := func() (uint64, uint64, bool) { return 0, 0, false }
+	for _, tc := range []struct {
+		name       string
+		bad        int
+		answer     func() (uint64, uint64, bool)
+		wantErr    bool
+		unverified bool
+		tries      int64
+	}{
+		{"one other file", 1, other, false, false, 2},
+		{"one unknown", 1, unknown, false, false, 2},
+		{"always another file", 1 << 20, other, true, false, proofAttempts},
+		{"always unknown", 1 << 20, unknown, false, true, proofAttempts + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, root := t.Context(), physicalTempDir(t)
+			lock, err := AcquireScanLock(ctx, root, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Release()
+			s, sessions, round := boundRound(t, root)
+			defer s.Close()
+			defer sessions.Close()
+			defer round.Close()
+			// One proven connection stays in use and none is kept idle, so every
+			// try of the batch opens its own and nothing else opens any.
+			held, err := s.DB.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer held.Close()
+			s.DB.SetMaxIdleConns(0)
+			probe(t, tc.bad, tc.answer)
+			var tries int64
+			begin := func(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
+				tries++
+				return beginCoordinationTx(ctx, db)
+			}
+			p, err := round.Begin(ctx, ingest.AntigravityProofUsage, s.DB, begin)
+			if tc.wantErr {
+				if !errors.Is(err, ErrAntigravityProofUnavailable) || tries != tc.tries {
+					t.Fatalf("other database: %v after %d tries", err, tries)
+				}
+				// The refused batch left nothing reserved.
+				mainOpened = openedMain
+				p, err = round.Begin(ctx, ingest.AntigravityProofUsage, s.DB, beginCoordinationTx)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.Unverified() != tc.unverified || !tc.wantErr && tries != tc.tries {
+				t.Fatalf("unverified=%v after %d tries", p.Unverified(), tries)
+			}
+			if _, err := p.Tx.ExecContext(ctx, "CREATE TABLE unrelated(value TEXT)"); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			// Retiring connections never loses the binding for later batches.
+			mainOpened = openedMain
+			next, err := round.Begin(ctx, ingest.AntigravityProofUsage, s.DB, beginCoordinationTx)
+			if err != nil || next.Unverified() {
+				t.Fatalf("next batch: %v", err)
+			}
+			if err := next.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			// A pool emptied by retiring connections is still bound.
+			if err := held.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if open := s.DB.Stats().OpenConnections; open != 0 {
+				t.Fatalf("%d connections remain", open)
+			}
+			last, err := round.Begin(ctx, ingest.AntigravityProofUsage, s.DB, beginCoordinationTx)
+			if err != nil {
+				t.Fatalf("batch from an empty pool: %v", err)
+			}
+			if err := last.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A driver that cannot say what it opened still binds, so domains run, but
+// grants no peer read and no exclusive publication.
+func TestAntigravityProofUnknownConnectionsGrantNothing(t *testing.T) {
+	ctx, root := t.Context(), physicalTempDir(t)
+	lock, err := AcquireScanLock(ctx, root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	probe(t, 1<<20, func() (uint64, uint64, bool) { return 0, 0, false })
+	s, sessions, round := boundRound(t, root)
+	defer s.Close()
+	defer sessions.Close()
+	defer round.Close()
+	if round.Store(ingest.AntigravityProofUsage).connection(ctx, func(*sql.Conn) error { return nil }) {
+		t.Fatal("read through an unknown connection")
+	}
+	p, err := round.reserve(round.Store(ingest.AntigravityProofUsage), s.DB, coordinationSource(t).Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = p.start(ctx, s.DB, beginCoordinationTx); !errors.Is(err, ErrAntigravityProofUnavailable) {
+		t.Fatalf("exclusive publication on an unknown connection: %v", err)
 	}
 }

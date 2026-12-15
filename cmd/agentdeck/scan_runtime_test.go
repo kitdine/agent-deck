@@ -7,12 +7,59 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/perftrace"
 	"github.com/kitdine/agent-deck/internal/scanruntime"
 	"github.com/kitdine/agent-deck/internal/store"
 )
+
+func TestScanReportsUnverifiableAntigravityConnection(t *testing.T) {
+	issues := []ingest.SourceIssue{
+		{Path: "transcript.jsonl", Category: "transcript", Reason: "source_unreadable"},
+		{Path: "transcript.jsonl", Category: "transcript", Reason: "source_proof_unverifiable"},
+	}
+	result := scanruntime.Result{
+		Usage:   scanruntime.UsageResult{State: "completed", Issues: issues},
+		Session: scanruntime.SessionResult{State: "completed", Issues: issues},
+	}
+	warnings := sourceIssueWarnings(result.Usage.Issues, result.Session.Issues)
+	var buffer bytes.Buffer
+	if err := writeScanResult(&buffer, "json", scanruntime.ScopeBoth, result, false, warnings); err != nil {
+		t.Fatal(err)
+	}
+	var envelope struct {
+		Partial  bool
+		Warnings []string
+		Data     scanCommandData
+	}
+	if err := json.Unmarshal(buffer.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{`transcript "transcript.jsonl": source_unreadable`, `transcript "transcript.jsonl": source_proof_unverifiable`}
+	if !envelope.Partial || !slices.Equal(envelope.Warnings, want) ||
+		!slices.Equal(envelope.Data.Usage.Issues, issues) || !slices.Equal(envelope.Data.Session.Issues, issues) {
+		t.Fatalf("scan JSON = %s", buffer.String())
+	}
+	const explanation = "AgentDeck could not verify the database connection. Affected Antigravity sources were skipped this scan and will be retried automatically."
+	buffer.Reset()
+	if err := writeScanResult(&buffer, "text", scanruntime.ScopeBoth, result, false, warnings); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(buffer.String(), explanation) != 1 {
+		t.Fatalf("scan text = %s", buffer.String())
+	}
+	buffer.Reset()
+	if err := writeScanResult(&buffer, "text", scanruntime.ScopeBoth, result, false, warnings[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buffer.String(), explanation) {
+		t.Fatalf("ordinary unreadable source reported a database connection problem: %s", buffer.String())
+	}
+}
 
 func TestScanTracingPreservesStdoutAndRedactsSources(t *testing.T) {
 	home := t.TempDir()

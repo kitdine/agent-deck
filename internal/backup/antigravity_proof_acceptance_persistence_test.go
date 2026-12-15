@@ -48,7 +48,7 @@ type persistenceFixture struct {
 func newPersistenceFixture(t *testing.T, oldCLI string) *persistenceFixture {
 	t.Helper()
 	ctx := t.Context()
-	f := &persistenceFixture{home: t.TempDir(), root: t.TempDir()}
+	f := &persistenceFixture{home: t.TempDir(), root: physicalTempDir(t)}
 	native := fixture.Roots(t, f.home)[0]
 	fixture.Row(t, fixture.Summary(t, native, true), "persist", "", "")
 	f.path = fixture.Log(t, native, "persist", platform.AntigravityPrimaryLog, persistA)

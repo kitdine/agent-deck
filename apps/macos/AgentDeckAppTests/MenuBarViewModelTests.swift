@@ -1364,6 +1364,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		let checks: [[String: Any]] = [
 			["name": "source", "status": "warning", "code": "source_unreadable", "resource": "codex_archive", "reason": "rollout_truncated_or_empty", "count": 3],
 			["name": "source", "status": "warning", "code": "source_unreadable", "resource": "claude_project", "reason": "source_permission_denied", "count": 1],
+			["name": "source", "status": "warning", "code": "source_unreadable", "resource": "transcript", "reason": "source_proof_unverifiable", "count": 1],
 			["name": "source", "status": "warning", "code": "source_unreadable", "resource": "future_location", "reason": "future_reason", "count": 1],
 		]
 		let health: [String: Any] = [
@@ -1379,11 +1380,13 @@ final class MenuBarViewModelTests: XCTestCase {
 			("en", "Unreadable session files", [
 				("Codex archived sessions folder", "The file is incomplete or empty."),
 				("Claude projects folder", "AgentDeck has no permission to read it."),
+				("Other session folder", "AgentDeck couldn’t verify the database connection. Antigravity sources were skipped this scan and will be retried automatically."),
 				("Other session folder", "The file could not be read."),
 			]),
 			("zh-Hans", "无法读取的会话文件", [
 				("Codex 归档会话目录", "文件不完整或为空。"),
 				("Claude 项目目录", "AgentDeck 没有读取权限。"),
+				("其他会话目录", "AgentDeck 无法核验数据库连接。本轮未导入这些 Antigravity 来源，后续将自动重试。"),
 				("其他会话目录", "文件无法读取。"),
 			]),
 		] {

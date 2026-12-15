@@ -23,7 +23,7 @@ func TestAntigravityProofCoordinationLocalPublication(t *testing.T) {
 		{"session", session, usage, "agentdeck.sqlite3", "SELECT antigravity_proof FROM session_sources WHERE source_path=?"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, root, src := t.Context(), t.TempDir(), coordinationSource(t)
+			ctx, root, src := t.Context(), physicalTempDir(t), coordinationSource(t)
 			if ReserveLocalAntigravityProofRound(ctx, root, tc.domain) != nil {
 				t.Fatal("reserved without scan.lock")
 			}
@@ -173,7 +173,7 @@ func TestAntigravityProofCoordinationLocalAuthority(t *testing.T) {
 }
 
 func TestAntigravityProofCoordinationLocalReservation(t *testing.T) {
-	ctx, root := t.Context(), t.TempDir()
+	ctx, root := t.Context(), physicalTempDir(t)
 	const session = ingest.AntigravityProofSession
 	first, err := AcquireScanLock(ctx, root, 0)
 	if err != nil {

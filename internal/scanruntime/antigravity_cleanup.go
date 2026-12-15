@@ -57,6 +57,9 @@ func (c *nativeCleanup) resolve(ctx context.Context, home string, core, sessions
 	return nil
 }
 
+// unverifiedBatch reports a batch that may not touch Antigravity sources.
+var unverifiedBatch = (*store.AntigravityPublication).Unverified
+
 // All copies share one logical key. Settle the tombstone without transferring
 // historical usage to another copy, and revoke the proof in the same write.
 func retireNativeUsage(ctx context.Context, db *sql.DB, path string, proof *ingest.AntigravityDeletionProof, round *store.AntigravityProofRound) (bool, error) {
@@ -75,6 +78,9 @@ func retireNativeUsage(ctx context.Context, db *sql.DB, path string, proof *inge
 		return false, err
 	}
 	defer p.Rollback()
+	if unverifiedBatch(p) {
+		return false, nil
+	}
 	if err := p.Mark(path); err != nil {
 		return false, err
 	}

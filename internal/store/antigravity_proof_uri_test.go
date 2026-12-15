@@ -36,7 +36,7 @@ func coordinationFile(t *testing.T, path string) os.FileInfo {
 
 func TestAntigravityProofCoordinationActualDatabase(t *testing.T) {
 	ctx := t.Context()
-	base := t.TempDir()
+	base := physicalTempDir(t)
 	root, other := filepath.Join(base, "run%41"), filepath.Join(base, "runA")
 	for _, dir := range []string{root, other} {
 		s, err := Open(ctx, dir)
@@ -91,7 +91,7 @@ func TestAntigravityProofCoordinationActualDatabase(t *testing.T) {
 
 func TestAntigravityProofCoordinationReservedNames(t *testing.T) {
 	ctx := t.Context()
-	base := t.TempDir()
+	base := physicalTempDir(t)
 	root := filepath.Join(base, "run%3F #+?mode=memory&cache=shared")
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)
@@ -147,7 +147,7 @@ func TestAntigravityProofCoordinationTransactionIdentity(t *testing.T) {
 	f := newCoordinationFixture(t)
 	ctx := t.Context()
 	f.seed(t, ingest.AntigravityProofSession)
-	other, err := OpenSessions(ctx, t.TempDir())
+	other, err := OpenSessions(ctx, physicalTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

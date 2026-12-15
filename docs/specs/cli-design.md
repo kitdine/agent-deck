@@ -2080,6 +2080,13 @@ from its start on every scan, so `watch` keeps retrying it on the next poll.
 `usage rebuild` reports such a source as `usage_source_rebuild_failed` and adds
 none of its counts.
 
+When an ordinary batch cannot verify the database connection, affected
+Antigravity sources are skipped and retried automatically on a later scan.
+Usage and session scan results report these as `transcript` source issues with
+reason `source_proof_unverifiable`. Scan warnings and the existing doctor
+source check distinguish this reason from `source_unreadable`, including for
+logs with the same display name.
+
 `usage summary` without an argument covers all history. The `daily`, `weekly`,
 and `monthly` shortcuts cover today, the current Monday-based week, and the
 current month in the machine timezone.

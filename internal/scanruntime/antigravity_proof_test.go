@@ -15,6 +15,25 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+func TestAntigravityProofCatchUpSchedulesUnverifiableSource(t *testing.T) {
+	home := t.TempDir()
+	root := fixture.Roots(t, home)[0]
+	fixture.Row(t, fixture.Summary(t, root, true), "proof", "", "")
+	path := fixture.Log(t, root, "proof", platform.AntigravityPrimaryLog, fixture.Planner(1, 11, ""))
+	sources, err := ingest.Discover(home)
+	if err != nil || len(sources) != 1 || sources[0].Path != path {
+		t.Fatalf("discover: %+v, %v", sources, err)
+	}
+	r := newRound(home)
+	r.usageFailures, r.sessionFailures = ingest.NewFailureCache(nil), ingest.NewFailureCache(nil)
+	failure := ingest.SourceProofFailure(sources[0], store.ErrAntigravityProofUnavailable)
+	r.usageFailures.Remember(sources[0], failure, home, false)
+	plan := r.planNativeCatchup(sources, usage.Inventory{Appended: []string{path}}, false)
+	if !plan.paths[path] {
+		t.Fatal("retryable Antigravity source was not scheduled after the session scan")
+	}
+}
+
 // The two indexes need not have observed the same clean rewrite. Give the
 // leader an actual scan of the rewrite and a later append before the worker
 // has to catch up. No checkpoint or proof is supplied by the fixture.

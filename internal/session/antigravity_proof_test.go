@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -29,10 +30,22 @@ func proofStep(step int, text string) string {
 	return fixture.Planner(step, step+10, `,"text":"`+text+`"`)
 }
 
+// physicalTempDir is t.TempDir without symlinked ancestors, such as macOS
+// /var. A proof lease accepts only the physical state root that production
+// callers pass.
+func physicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func newSessionProofFixture(t *testing.T, name string) *sessionProofFixture {
 	t.Helper()
 	ctx := t.Context()
-	dir := t.TempDir()
+	dir := physicalTempDir(t)
 	lock, err := store.AcquireScanLock(ctx, dir, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -371,7 +384,7 @@ func TestAntigravityProofSessionAdmission(t *testing.T) {
 	before := f.proof(t)
 	fixture.Append(t, f.path, proofStep(2, "Beta"))
 	ctx := t.Context()
-	other, err := store.OpenSessions(ctx, t.TempDir())
+	other, err := store.OpenSessions(ctx, physicalTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1018,6 +1031,13 @@ func TestAntigravityProofSessionLoanCommit(t *testing.T) {
 				success != 0 || docs != 0 || !sameSourceState(before, after) || !f.options.Failures.NeedsRetry() {
 				t.Fatalf("revoked loan: err=%v success=%d docs=%d cursor=%d -> %d", err, success, docs, before.cursor, after.cursor)
 			}
+			assertBorrowReason := func(err error) {
+				t.Helper()
+				if issues := ingest.SourceIssues(err, f.home); len(issues) != 1 || issues[0].Reason != "source_unreadable" {
+					t.Fatalf("unavailable session loan: issues=%+v, want one source_unreadable issue", issues)
+				}
+			}
+			assertBorrowReason(err)
 			f.search(t, "Alpha", 1)
 			f.search(t, "Fourth", 0)
 			f.search(t, "Sixth", 0)
@@ -1027,6 +1047,7 @@ func TestAntigravityProofSessionLoanCommit(t *testing.T) {
 			if !ingest.NeedsRetry(err) || rejected != (ScanResult{Skipped: 1}) || !sameSourceState(before, state()) {
 				t.Fatalf("reused failed lender: result=%+v err=%v", rejected, err)
 			}
+			assertBorrowReason(err)
 			f.usageFailures.Clear(src.Path)
 			retry := f.scan(t, false)
 			if retry.Sources != 1 || retry.Documents != 2 || retry.Skipped != 0 || f.options.Failures.NeedsRetry() ||
@@ -1122,4 +1143,211 @@ func TestAntigravityProofSessionFailureCacheBinding(t *testing.T) {
 		t.Fatalf("local append without peer caches: %+v", got)
 	}
 	f.search(t, "Beta", 1)
+}
+
+// onProofAwait stands in for the wait: the holder's progress during it is fn.
+func onProofAwait(t *testing.T, fn func(path string)) {
+	t.Helper()
+	original := awaitProof
+	t.Cleanup(func() { awaitProof = original })
+	awaitProof = func(_ *store.AntigravityProofRound, _ context.Context, path string) bool {
+		fn(path)
+		return true
+	}
+}
+
+// A source the other domain still holds is waited for with nothing held, and
+// the reduction is prepared again once it is released.
+func TestAntigravityProofSessionAwaitsHolder(t *testing.T) {
+	for _, mode := range []string{"borrow", "append", "direct deletion", "finalize deletion"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSessionProofFixture(t, platform.AntigravityPrimaryLog)
+			src := f.source(t)
+			var holder *store.AntigravityPublication
+			switch mode {
+			case "borrow":
+				// The peer published the replacement this torn rewrite needs,
+				// and its batch still marks the source.
+				published := f.publishUsageProof(t, src, ingest.AntigravityCheckpoint{})
+				fixture.Log(t, f.root, "proof", platform.AntigravityPrimaryLog, proofStep(4, "Fourth"))
+				f.publishUsageProof(t, f.source(t), published)
+				fixture.Append(t, f.path, "torn\n"+proofStep(6, "Sixth"))
+				var err error
+				holder, err = f.options.ProofRound.Begin(t.Context(), ingest.AntigravityProofUsage, f.core.DB, beginProofUsageTest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = holder.Rollback() })
+				if err = holder.Mark(src.Path); err != nil {
+					t.Fatal(err)
+				}
+			case "append":
+				holder = f.reserve(t)
+				fixture.Append(t, f.path, proofStep(2, "Beta"))
+			default:
+				holder = f.reserve(t)
+				if _, err := f.summary.Exec("DELETE FROM conversation_summaries"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(f.path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waits := 0
+			onProofAwait(t, func(path string) {
+				waits++
+				if path != src.Path {
+					t.Errorf("waited for %q", path)
+				}
+				if err := holder.Rollback(); err != nil {
+					t.Error(err)
+				}
+			})
+			switch mode {
+			case "borrow":
+				f.scan(t, false)
+				f.search(t, "Sixth", 1)
+				f.search(t, "Alpha", 0)
+			case "append":
+				f.scan(t, false)
+				f.search(t, "Beta", 1)
+			case "direct deletion":
+				_, removed, gone, err := DeleteAntigravitySourceWithRound(t.Context(), f.index.DB, src.Path, ingest.CaptureAntigravityDeletion(f.home), f.options.ProofRound)
+				if err != nil || !gone || removed != 1 {
+					t.Fatalf("deletion gone=%v removed=%d: %v", gone, removed, err)
+				}
+				f.search(t, "Alpha", 0)
+			case "finalize deletion":
+				if err := FinalizeInventoryWithRound(t.Context(), f.index.DB, f.home, nil, f.options.ProofRound); err != nil {
+					t.Fatal(err)
+				}
+				f.search(t, "Alpha", 0)
+			}
+			if waits != 1 {
+				t.Fatalf("waited %d times", waits)
+			}
+		})
+	}
+}
+
+// A holder outlasting the wait refuses this source alone, as a source failure
+// the next scan reads again.
+func TestAntigravityProofSessionHeldSourceRefusedAlone(t *testing.T) {
+	// With a published peer the rewrite first seeks the source exclusively to
+	// issue its replacement, then retries as an ordinary write.
+	for _, peer := range []bool{false, true} {
+		t.Run(map[bool]string{false: "ordinary write", true: "after exclusive"}[peer], func(t *testing.T) {
+			testHeldSessionSource(t, peer)
+		})
+	}
+}
+
+func testHeldSessionSource(t *testing.T, peer bool) {
+	f := newSessionProofFixture(t, platform.AntigravityPrimaryLog)
+	if peer {
+		f.publishUsageProof(t, f.source(t), ingest.AntigravityCheckpoint{})
+	}
+	fixture.Log(t, f.root, "proof", platform.AntigravityPrimaryLog, proofStep(4, "Fourth"))
+	holder := f.reserve(t)
+	fixture.Row(t, f.summary, "other", f.root, "")
+	fixture.Log(t, f.root, "other", platform.AntigravityPrimaryLog, proofStep(1, "Other"))
+	waits := 0
+	onProofAwait(t, func(string) { waits++ })
+	_, err := ScanWithOptions(t.Context(), f.index.DB, f.home, f.options)
+	if !errors.Is(err, store.ErrAntigravityProofBusy) || !ingest.IsSourceReadError(err) || len(ingest.SourceFailures(err)) != 1 {
+		t.Fatalf("held source: %v", err)
+	}
+	if want := map[bool]int{false: 1, true: 2}[peer]; waits < 1 || waits > want {
+		t.Fatalf("waited %d times", waits)
+	}
+	f.search(t, "Alpha", 1)
+	f.search(t, "Fourth", 0)
+	f.search(t, "Other", 1)
+	if err = holder.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	f.scan(t, false)
+	f.search(t, "Fourth", 1)
+	f.search(t, "Alpha", 0)
+}
+
+// unverifiedBatches makes every batch one whose connection proves nothing.
+func unverifiedBatches(t *testing.T) (restore func()) {
+	t.Helper()
+	original := unverifiedBatch
+	restore = func() { unverifiedBatch = original }
+	t.Cleanup(restore)
+	unverifiedBatch = func(*store.AntigravityPublication) bool { return true }
+	return restore
+}
+
+// Such a batch refuses Antigravity sources one by one, leaves their rows, and
+// writes and removes everything else.
+func TestAntigravityProofSessionUnverifiedBatch(t *testing.T) {
+	f := newSessionProofFixture(t, platform.AntigravityPrimaryLog)
+	src := f.source(t)
+	row := func() (checkpoint string) {
+		t.Helper()
+		if err := f.index.DB.QueryRow("SELECT cursor||' '||prefix_hash||' '||coalesce(hex(antigravity_proof),'') FROM session_sources WHERE source_path=?", src.Path).Scan(&checkpoint); err != nil {
+			t.Fatal(err)
+		}
+		return checkpoint
+	}
+	before := row()
+	codex := filepath.Join(f.home, ".codex", "sessions", "plain.jsonl")
+	writeSessionSource(t, codex, `{"type":"session_meta","payload":{"session_id":"plain"}}`,
+		`{"type":"visible_user_prompt","timestamp":"2026-02-01T10:00:00Z","payload":{"text":"Unrelated"}}`)
+	fixture.Row(t, f.summary, "unreadable", f.root, "")
+	unreadable := fixture.Log(t, f.root, "unreadable", platform.AntigravityPrimaryLog, "not a transcript\n")
+	fixture.Append(t, f.path, proofStep(2, "Beta"))
+	restore := unverifiedBatches(t)
+	_, err := ScanWithOptions(t.Context(), f.index.DB, f.home, f.options)
+	if !errors.Is(err, store.ErrAntigravityProofUnavailable) {
+		t.Fatalf("unverified batch: %v", err)
+	}
+	want := []ingest.SourceIssue{
+		{Path: "transcript.jsonl", Category: "transcript", Reason: "source_proof_unverifiable"},
+		{Path: "transcript.jsonl", Category: "transcript", Reason: "source_unreadable"},
+	}
+	if issues := ingest.SourceIssues(err, f.home); !reflect.DeepEqual(issues, want) {
+		t.Fatalf("source issues = %+v, want %+v", issues, want)
+	}
+	f.search(t, "Unrelated", 1)
+	f.search(t, "Beta", 0)
+	if got := row(); got != before {
+		t.Fatalf("refused source changed its row: %s -> %s", before, got)
+	}
+	if _, err = f.summary.Exec("DELETE FROM conversation_summaries WHERE conversation_id='unreadable'"); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(unreadable); err != nil {
+		t.Fatal(err)
+	}
+	restore()
+	f.scan(t, false)
+	f.search(t, "Beta", 1)
+
+	if _, err = f.summary.Exec("DELETE FROM conversation_summaries"); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{f.path, codex} {
+		if err = os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restore = unverifiedBatches(t)
+	_, removed, gone, err := DeleteAntigravitySourceWithRound(t.Context(), f.index.DB, src.Path, ingest.CaptureAntigravityDeletion(f.home), f.options.ProofRound)
+	if err != nil || gone || removed != 0 {
+		t.Fatalf("unverified deletion: gone=%v removed=%d: %v", gone, removed, err)
+	}
+	if err = FinalizeInventoryWithRound(t.Context(), f.index.DB, f.home, nil, f.options.ProofRound); err != nil {
+		t.Fatal(err)
+	}
+	f.search(t, "Alpha", 1)
+	f.search(t, "Unrelated", 0)
+	restore()
+	if err = FinalizeInventoryWithRound(t.Context(), f.index.DB, f.home, nil, f.options.ProofRound); err != nil {
+		t.Fatal(err)
+	}
+	f.search(t, "Alpha", 0)
 }

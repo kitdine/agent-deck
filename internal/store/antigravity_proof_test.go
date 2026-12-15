@@ -25,10 +25,22 @@ type coordinationFixture struct {
 	src            ingest.Source
 }
 
+// physicalTempDir is t.TempDir without symlinked ancestors, such as macOS
+// /var. A proof lease accepts only the physical state root that production
+// callers pass.
+func physicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func newCoordinationFixture(t *testing.T) *coordinationFixture {
 	t.Helper()
 	ctx := t.Context()
-	f := &coordinationFixture{root: t.TempDir()}
+	f := &coordinationFixture{root: physicalTempDir(t)}
 	lock, err := AcquireScanLock(ctx, f.root, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -568,7 +580,7 @@ func TestAntigravityProofCoordinationAuthority(t *testing.T) {
 func TestAntigravityProofCoordinationBusy(t *testing.T) {
 	// Use rollback journaling to force a deterministic SQLITE_BUSY for a reader.
 	ctx := t.Context()
-	root := t.TempDir()
+	root := physicalTempDir(t)
 	path := filepath.Join(root, "sessions.sqlite3")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
@@ -998,6 +1010,44 @@ func TestAntigravityProofCoordinationAdmission(t *testing.T) {
 				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("database recreated: %v", err)
 				}
+			}
+		})
+	}
+}
+
+// Both consumers of a scan run at once, so the peer's pooled connection is
+// often in use when the other one needs its proof. That refuses the read only
+// when the pool has no room left.
+func TestAntigravityProofCoordinationBusyPeerPool(t *testing.T) {
+	f := newCoordinationFixture(t)
+	f.seed(t, ingest.AntigravityProofSession)
+	db := f.sessions.DB
+	db.SetMaxIdleConns(1)
+	for _, test := range []struct {
+		name  string
+		limit int
+		lends bool
+	}{
+		{"unlimited", 0, true}, {"room left", 2, true}, {"exhausted", 1, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db.SetMaxOpenConns(test.limit)
+			held, err := db.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer held.Close()
+			before := db.Stats()
+			if before.Idle != 0 || before.InUse != 1 {
+				t.Fatalf("need one busy and no idle connection, got %+v", before)
+			}
+			lender := f.round.Prepare(t.Context(), ingest.AntigravityProofUsage, f.src).Lender()
+			if (lender != nil) != test.lends {
+				t.Errorf("lender present=%t, want %t", lender != nil, test.lends)
+			}
+			after := db.Stats()
+			if after.OpenConnections != before.OpenConnections || after.WaitCount != before.WaitCount {
+				t.Errorf("shared pool open %d -> %d, waits %d -> %d", before.OpenConnections, after.OpenConnections, before.WaitCount, after.WaitCount)
 			}
 		})
 	}

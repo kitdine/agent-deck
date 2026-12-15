@@ -2592,6 +2592,10 @@ func (s *Service) revokeHeldProofs(ctx context.Context, scanErr error) error {
 		if err := w.begin(); err != nil {
 			return err
 		}
+		if w.unverified() {
+			// The failure cache still keeps this source from lending.
+			continue
+		}
 		if err := w.mark(failure.Path); err != nil {
 			return err
 		}
@@ -2619,6 +2623,9 @@ func (s *Service) retainMissing(ctx context.Context, path string, validate func(
 		return err
 	}
 	defer w.abort()
+	if w.unverified() && ingest.SourceClient(s.Home, path) == ingest.Antigravity {
+		return nil
+	}
 	if err := w.mark(path); err != nil {
 		return err
 	}
@@ -2678,8 +2685,15 @@ func (s *Service) finishMissingSources(ctx context.Context, inventory Inventory)
 	}
 	defer w.abort()
 	tx := w.tx
-	if w.guard != nil {
-		rows, err := tx.QueryContext(ctx, "SELECT path FROM usage_source_files WHERE changed_at=-1 AND (identity GLOB 'agy:*' OR antigravity_proof IS NOT NULL)")
+	// Rows that carry or could carry a proof stay pending on a connection that
+	// proves nothing.
+	const proofRows = "(identity GLOB 'agy:*' OR antigravity_proof IS NOT NULL)"
+	retire := `UPDATE usage_source_files SET changed_at=-2,antigravity_proof=NULL WHERE changed_at=-1`
+	if w.unverified() {
+		retire += " AND NOT " + proofRows
+		delete(hidden, ingest.Antigravity)
+	} else if w.guard != nil {
+		rows, err := tx.QueryContext(ctx, "SELECT path FROM usage_source_files WHERE changed_at=-1 AND "+proofRows)
 		if err != nil {
 			return err
 		}
@@ -2715,7 +2729,7 @@ func (s *Service) finishMissingSources(ctx context.Context, inventory Inventory)
 	if err := retireMissingCodexRepresentations(ctx, tx); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE usage_source_files SET changed_at=-2,antigravity_proof=NULL WHERE changed_at=-1`); err != nil {
+	if _, err := tx.ExecContext(ctx, retire); err != nil {
 		return err
 	}
 	return w.commit()

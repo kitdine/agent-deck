@@ -15,6 +15,12 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
+// awaitProof waits for the other domain to release a source.
+var awaitProof = (*store.AntigravityProofRound).Await
+
+// unverifiedBatch reports a batch that may not touch Antigravity sources.
+var unverifiedBatch = (*store.AntigravityPublication).Unverified
+
 // writeTxRows and writeTxTime bound the work grouped into one write
 // transaction: a group commits once it holds writeTxRows rows or has been open
 // writeTxTime, since a source's fixed publication cost is not proportional to
@@ -383,7 +389,8 @@ func (w *sessionWriter) write(p *preparedUpdate, nextReady bool) (bool, error) {
 		}
 	}
 	// A reservation never waits behind another domain's writer. Release the
-	// batch and reprepare at most once, just as for a stale checkpoint.
+	// batch, then wait with nothing held and reprepare at most once, just as
+	// for a stale checkpoint.
 	for attempt := 0; ; attempt++ {
 		committed, err := w.writeAttempt(p, nextReady)
 		if err == nil || p.src.native == nil || w.round == nil {
@@ -399,6 +406,7 @@ func (w *sessionWriter) write(p *preparedUpdate, nextReady bool) (bool, error) {
 			}
 		}
 		if busy && attempt == 0 {
+			awaitProof(w.round, w.ctx, p.src.path)
 			p.update, p.changed, err = w.prepareAgain(p.src)
 			if err != nil {
 				return false, err
@@ -416,7 +424,18 @@ func (w *sessionWriter) write(p *preparedUpdate, nextReady bool) (bool, error) {
 			// Losing the target cannot undo an independent clean read. Start
 			// a new guarded local transaction, rechecking without issuing E.
 			proof.candidate = nil
-			return w.writeAttempt(p, nextReady)
+			committed, err = w.writeAttempt(p, nextReady)
+			if errors.Is(err, store.ErrAntigravityProofBusy) {
+				// The other domain still holds the source. Refuse this source
+				// alone and keep the rest of the round.
+				if w.tx != nil {
+					if commitErr := w.commit(); commitErr != nil {
+						return false, commitErr
+					}
+				}
+				return false, ingest.SourceFailure(p.src.observed(), err)
+			}
+			return committed, err
 		}
 		if busy {
 			return false, ingest.SourceFailure(p.src.observed(), err)
@@ -493,6 +512,9 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 			return ingest.ErrSourceChanged
 		}
 	}
+	if err = w.refuseUnverified(p.src); err != nil {
+		return err
+	}
 	if !p.changed && p.update.movedFrom == "" {
 		if p.update.precondition.bounded {
 			// A replayed projection is confirmed by its range proof.
@@ -508,6 +530,10 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 		if err != nil {
 			return err
 		}
+	}
+	// The confirmations above may have released the writer and begun again.
+	if err = w.refuseUnverified(p.src); err != nil {
+		return err
 	}
 	if !p.changed && p.update.movedFrom == "" {
 		err = commitUnchangedSessionCoverageTx(w.ctx, w.tx, []source{p.src}, w.inventoryID)
@@ -544,6 +570,18 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 	partial := int64(len(p.update.state.partial))
 	cursor := ingest.CoverageOffset(p.src.identity, p.src.size, p.update.state.cursor-partial)
 	return store.CommitSourceCoverage(w.ctx, w.tx, w.inventoryID, p.src.path, p.src.identity, p.src.size, cursor)
+}
+
+// unverified reports a batch whose connection proves nothing about which
+// database it writes. It may carry only what has no part in proofs.
+func (w *sessionWriter) unverified() bool { return unverifiedBatch(w.publication) }
+
+// refuseUnverified fails an Antigravity source alone in such a batch.
+func (w *sessionWriter) refuseUnverified(src source) error {
+	if src.native == nil || !w.unverified() {
+		return nil
+	}
+	return ingest.SourceProofFailure(src.observed(), store.ErrAntigravityProofUnavailable)
 }
 
 // publishPrefix commits the documents of a large new source in transactions

@@ -25,9 +25,21 @@ type usageProofLog struct {
 	peerFailures *ingest.FailureCache
 }
 
+// physicalTempDir is t.TempDir without symlinked ancestors, such as macOS
+// /var. A proof lease accepts only the physical state root that production
+// callers pass.
+func physicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func newUsageProofLog(t *testing.T, data string) usageProofLog {
 	t.Helper()
-	ctx, state, home := t.Context(), t.TempDir(), t.TempDir()
+	ctx, state, home := t.Context(), physicalTempDir(t), t.TempDir()
 	lock, err := store.AcquireScanLock(ctx, state, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -629,7 +641,7 @@ func TestAntigravityProofUsageUnboundOrWrongStore(t *testing.T) {
 	l.s.ProofRound = l.round
 	l.scan(t)
 	l.turns(t, "2,5")
-	other, err := store.Open(ctx, t.TempDir())
+	other, err := store.Open(ctx, physicalTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -729,7 +741,7 @@ func TestAntigravityProofUsageGenerationWAL(t *testing.T) {
 }
 
 func TestAntigravityProofUsageLocalPrepared(t *testing.T) {
-	ctx, state, home := t.Context(), t.TempDir(), t.TempDir()
+	ctx, state, home := t.Context(), physicalTempDir(t), t.TempDir()
 	lock, err := store.AcquireScanLock(ctx, state, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -1049,4 +1061,154 @@ func TestAntigravityProofUsageRoundCache(t *testing.T) {
 		t.Fatalf("direct write without dual-round cache: %v", err)
 	}
 	l.turns(t, "")
+}
+
+// A source the other domain still holds is waited for with nothing held, and
+// then prepared again, so the loan it needs is read.
+func TestAntigravityProofUsageAwaitsHolder(t *testing.T) {
+	a, b, c := fixture.Planner(1, 11, ""), fixture.Planner(4, 14, ""), fixture.Planner(6, 16, "")
+	l := newUsageProofLog(t, a)
+	l.scan(t)
+	l.publishPeer(t)
+	l.rewrite(t, b)
+	l.publishPeer(t)
+	fixture.Append(t, l.path, "torn\n"+c)
+	holder, err := l.round.Begin(t.Context(), ingest.AntigravityProofSession, l.peer.DB, func(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
+		tx, err := db.BeginTx(ctx, nil)
+		return tx, func() {}, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = holder.Rollback() })
+	if err = holder.Mark(l.path); err != nil {
+		t.Fatal(err)
+	}
+	original := awaitProof
+	t.Cleanup(func() { awaitProof = original })
+	waits := 0
+	awaitProof = func(_ *store.AntigravityProofRound, _ context.Context, path string) bool {
+		waits++
+		if path != l.path {
+			t.Errorf("waited for %q", path)
+		}
+		if err := holder.Rollback(); err != nil {
+			t.Error(err)
+		}
+		return true
+	}
+	stats, err := l.s.Scan(t.Context())
+	if err != nil || stats["malformed"] != 1 || waits != 1 {
+		t.Fatalf("waited %d times: %v %v", waits, stats, err)
+	}
+	l.turns(t, "2,5,7")
+}
+
+// A batch whose connection proves nothing refuses Antigravity sources one by
+// one, leaves their rows, and writes and removes everything else.
+func TestAntigravityProofUsageUnverifiedBatch(t *testing.T) {
+	l := newUsageProofLog(t, fixture.Planner(1, 11, ""))
+	l.scan(t)
+	before, raw := l.checkpoint(t), l.raw(t)
+	codex := filepath.Join(l.s.Home, ".codex", "sessions", "plain.jsonl")
+	if err := os.MkdirAll(filepath.Dir(codex), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codex, []byte(`{"type":"session_meta","payload":{"session_id":"plain"}}`+"\n"+
+		`{"type":"turn_context","payload":{"turn_id":"turn","model":"gpt-5.4"}}`+"\n"+
+		`{"type":"event_msg","timestamp":"2026-07-20T00:00:01Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":1},"total_token_usage":{"input_tokens":10,"output_tokens":1}}}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.Row(t, l.summary, "unreadable", "", "")
+	unreadable := fixture.Log(t, l.root, "unreadable", platform.AntigravityPrimaryLog, "not a transcript\n")
+	fixture.Append(t, l.path, fixture.Planner(2, 12, ""))
+	count := func(query string) (n int) {
+		t.Helper()
+		if err := l.s.Store.DB.QueryRow(query).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	const events = "SELECT count(*) FROM usage_events WHERE client="
+	original := unverifiedBatch
+	t.Cleanup(func() { unverifiedBatch = original })
+	unverified := func(*store.AntigravityPublication) bool { return true }
+	unverifiedBatch = unverified
+	native := count(events + "'antigravity'")
+	_, err := l.s.Scan(t.Context())
+	if !errors.Is(err, store.ErrAntigravityProofUnavailable) {
+		t.Fatalf("unverified batch: %v", err)
+	}
+	want := []ingest.SourceIssue{
+		{Path: "transcript.jsonl", Category: "transcript", Reason: "source_proof_unverifiable"},
+		{Path: "transcript.jsonl", Category: "transcript", Reason: "source_unreadable"},
+	}
+	if issues := ingest.SourceIssues(err, l.s.Home); !slices.Equal(issues, want) {
+		t.Fatalf("source issues = %+v, want %+v", issues, want)
+	}
+	if count(events+"'codex'") != 1 || count(events+"'antigravity'") != native || l.checkpoint(t) != before || !bytes.Equal(l.raw(t), raw) {
+		t.Fatal("refused source changed, or the unrelated one was lost")
+	}
+	if _, err = l.summary.Exec("DELETE FROM conversation_summaries WHERE conversation_id='unreadable'"); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(unreadable); err != nil {
+		t.Fatal(err)
+	}
+	unverifiedBatch = original
+	l.scan(t)
+	if count(events+"'antigravity'") != native+1 {
+		t.Fatal("refused source was not read again")
+	}
+
+	if _, err = l.summary.Exec("DELETE FROM conversation_summaries"); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{l.path, codex} {
+		if err = os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retired := func(path string) bool {
+		return count("SELECT count(*) FROM usage_source_files WHERE changed_at=-2 AND path='"+path+"'") == 1
+	}
+	unverifiedBatch = unverified
+	l.scan(t)
+	untouched := count("SELECT count(*) FROM usage_source_files WHERE changed_at>=0 AND path='"+l.path+"'") == 1
+	if !untouched || !retired(codex) || l.raw(t) == nil {
+		t.Fatalf("unverified removal: native untouched=%v codex=%v", untouched, retired(codex))
+	}
+	// An interrupted round left the native row pending: finishing it on an
+	// unverified batch leaves it pending.
+	if _, err = l.s.Store.DB.Exec("UPDATE usage_source_files SET changed_at=-1 WHERE path=?", l.path); err != nil {
+		t.Fatal(err)
+	}
+	if err = l.s.finishMissingSources(t.Context(), Inventory{}); err != nil {
+		t.Fatal(err)
+	}
+	if count("SELECT count(*) FROM usage_source_files WHERE changed_at=-1 AND path='"+l.path+"'") != 1 || l.raw(t) == nil {
+		t.Fatal("pending native row retired on an unverified batch")
+	}
+	unverifiedBatch = original
+	l.scan(t)
+	if !retired(l.path) || l.raw(t) != nil {
+		t.Fatal("native source was not retired once its batch is proven")
+	}
+}
+
+// Revoking a held proof writes a proof row, so it waits for a proven batch.
+func TestAntigravityProofUsageUnverifiedRevocation(t *testing.T) {
+	l := newUsageProofLog(t, fixture.Planner(1, 11, ""))
+	l.scan(t)
+	held := &ingest.SourceReadError{Client: ingest.Antigravity, Path: l.path, Remembered: true, Err: ingest.ErrSourceChanged}
+	original := unverifiedBatch
+	t.Cleanup(func() { unverifiedBatch = original })
+	unverifiedBatch = func(*store.AntigravityPublication) bool { return true }
+	if err := l.s.revokeHeldProofs(t.Context(), held); err != nil || l.raw(t) == nil {
+		t.Fatalf("revoked on an unverified batch: %v", err)
+	}
+	unverifiedBatch = original
+	if err := l.s.revokeHeldProofs(t.Context(), held); err != nil || l.raw(t) != nil {
+		t.Fatalf("held proof kept: %v", err)
+	}
 }

@@ -44,7 +44,7 @@ func restoredPool(t *testing.T, f *coordinationFixture, db *sql.DB) (*sql.Conn, 
 	if err := f.scan.Release(); err != nil {
 		t.Fatal(err)
 	}
-	rootB := t.TempDir()
+	rootB := physicalTempDir(t)
 	b, err := Open(ctx, rootB)
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +122,25 @@ func TestAntigravityProofCoordinationRestoredPool(t *testing.T) {
 				return c.Begin(ctx, db, beginCoordinationTx)
 			}
 			p, err := begin()
-			if p != nil {
+			if mode == "ordinary" {
+				// The displaced connection is retired and the batch takes a
+				// new one, which writes A and leaves B alone.
+				if err != nil || p.Unverified() || poolMarker(t, p.Tx) != "A" {
+					t.Fatalf("batch after retiring the displaced connection: %v", err)
+				}
+				if _, err := p.Tx.Exec("UPDATE main.coordination_marker SET value='next'"); err != nil {
+					t.Fatal(err)
+				}
+				if err := p.Commit(); err != nil {
+					t.Fatal(err)
+				}
+				if aValue, bValue := poolMarker(t, first), poolMarker(t, b.DB); aValue != "next" || bValue != "B" {
+					t.Fatalf("after the new connection A=%s B=%s", aValue, bValue)
+				}
+				if stats := db.Stats(); stats.InUse != 1 {
+					t.Fatalf("expected only the original pinned connection in use, got %+v", stats)
+				}
+			} else if p != nil {
 				defer p.Rollback()
 				actual, value := coordinationMain(t, p.Tx), poolMarker(t, p.Tx)
 				if err := p.Mark(f.src.Path); err != nil {
@@ -135,11 +153,13 @@ func TestAntigravityProofCoordinationRestoredPool(t *testing.T) {
 			} else if !errors.Is(err, ErrAntigravityProofUnavailable) {
 				t.Fatalf("unexpected refusal: %v", err)
 			}
-			if aValue, bValue := poolMarker(t, first), poolMarker(t, b.DB); aValue != "A" || bValue != "B" {
-				t.Fatalf("after rejection A=%s B=%s", aValue, bValue)
-			}
-			if stats := db.Stats(); stats.InUse != 1 || stats.Idle != 0 {
-				t.Fatalf("expected only the original pinned connection, got %+v", stats)
+			if mode == "exclusive" {
+				if aValue, bValue := poolMarker(t, first), poolMarker(t, b.DB); aValue != "A" || bValue != "B" {
+					t.Fatalf("after rejection A=%s B=%s", aValue, bValue)
+				}
+				if stats := db.Stats(); stats.InUse != 1 || stats.Idle != 0 {
+					t.Fatalf("expected only the original pinned connection, got %+v", stats)
+				}
 			}
 			if err := first.Close(); err != nil {
 				t.Fatal(err)
@@ -203,7 +223,7 @@ func TestAntigravityProofCoordinationRestoredReadLease(t *testing.T) {
 
 func TestAntigravityProofCoordinationPrivateIdentity(t *testing.T) {
 	ctx := t.Context()
-	a, b := t.TempDir(), t.TempDir()
+	a, b := physicalTempDir(t), physicalTempDir(t)
 	owner, err := OpenSessions(ctx, a)
 	if err != nil {
 		t.Fatal(err)

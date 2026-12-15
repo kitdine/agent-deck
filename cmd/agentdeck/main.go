@@ -2084,8 +2084,16 @@ func renderSourceWarnings(w io.Writer, warnings []string) error {
 	if len(warnings) == 0 {
 		return nil
 	}
-	_, err := fmt.Fprintf(w, "warnings: %s\n", textList(warnings))
-	return err
+	if _, err := fmt.Fprintf(w, "warnings: %s\n", textList(warnings)); err != nil {
+		return err
+	}
+	if slices.ContainsFunc(warnings, func(warning string) bool {
+		return strings.HasSuffix(warning, ": "+ingest.ReasonSourceProofUnverifiable)
+	}) {
+		_, err := fmt.Fprintln(w, "AgentDeck could not verify the database connection. Affected Antigravity sources were skipped this scan and will be retried automatically.")
+		return err
+	}
+	return nil
 }
 
 func newScanWorkerCommand(opts *commandOptions) *cobra.Command {

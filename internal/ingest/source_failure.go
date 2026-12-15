@@ -16,6 +16,8 @@ import (
 
 var ErrDecodedRolloutLimit = errors.New("decoded rollout exceeds size limit")
 
+const ReasonSourceProofUnverifiable = "source_proof_unverifiable"
+
 type SourceIssue struct {
 	Path     string `json:"path"`
 	Category string `json:"category"`
@@ -84,6 +86,12 @@ func SourceFailure(src Source, err error) error {
 		return err
 	}
 	return &SourceReadError{Client: src.Client, Path: src.Path, Err: err}
+}
+
+// SourceProofFailure records a source refused by a batch whose database
+// connection could not be verified. The failure remains retryable.
+func SourceProofFailure(src Source, cause error) error {
+	return &SourceReadError{Client: src.Client, Path: src.Path, Err: cause, Reason: ReasonSourceProofUnverifiable}
 }
 
 func IsFileReadFailure(err error) bool {

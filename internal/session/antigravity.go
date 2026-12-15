@@ -289,9 +289,14 @@ func DeleteAntigravitySourceWithRound(ctx context.Context, db *sql.DB, path stri
 		if err = w.begin(); err != nil {
 			return 0, 0, false, err
 		}
+		if w.unverified() {
+			// Left for a round that can prove its connection.
+			return 0, 0, false, nil
+		}
 		err = w.mark(path)
 		if attempt == 0 && errors.Is(err, store.ErrAntigravityProofBusy) {
 			w.abort()
+			awaitProof(round, ctx, path)
 			continue
 		}
 		if err != nil {

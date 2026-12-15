@@ -1676,7 +1676,7 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         "lock_legacy", "lock_live", "lock_owner_unknown", "lock_reclaimable", "make", "ownership_busy",
         "path_resolved", "real_root_unresolved", "receipt_invalid", "receipt_missing",
         "receipt_other_executable", "rollout_invalid", "rollout_limit_exceeded", "rollout_truncated_or_empty",
-        "source_changed", "source_disappeared", "source_permission_denied", "source_unreadable",
+        "source_changed", "source_disappeared", "source_permission_denied", "source_proof_unverifiable", "source_unreadable",
         "state_path_unresolved"
     ]
 

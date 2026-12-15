@@ -8,13 +8,15 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/platform"
 )
 
 var (
-	// ErrAntigravityProofBusy means finish the batch before preparing again.
+	// ErrAntigravityProofBusy means finish the batch, Await the source, then
+	// prepare again.
 	ErrAntigravityProofBusy = errors.New("Antigravity publication in progress")
 	// ErrAntigravityProofUnavailable invalidates a borrow. An independently
 	// readable source may still publish locally without issuing a replacement.
@@ -38,23 +40,46 @@ type sqliteRowQueryer interface {
 // reported filename and the current directory entry. A bare driver without
 // proofConn cannot consume the sqliteMain option.
 func (l *proofLease) matchesMain(ctx context.Context, q sqliteRowQueryer, path string) bool {
+	return l.verifyMain(ctx, q, path) == nil
+}
+
+func (l *proofLease) verifyMain(ctx context.Context, q sqliteRowQueryer, path string) error {
 	var seq int
 	var schema, actual string
-	if err := q.QueryRowContext(ctx, "PRAGMA database_list", l.sqliteMain).Scan(&seq, &schema, &actual); err != nil ||
-		seq != 0 || schema != "main" || actual != path {
-		return false
+	if err := q.QueryRowContext(ctx, "PRAGMA database_list", l.sqliteMain).Scan(&seq, &schema, &actual); err != nil {
+		if errors.Is(err, errProofUnverifiable) {
+			return errProofUnverifiable
+		}
+		return ErrAntigravityProofUnavailable
 	}
-	return l.same(observeSQLiteMain(actual)) && !l.closed.Load()
+	if seq != 0 || schema != "main" || actual != path || !l.same(observeSQLiteMain(actual)) || l.closed.Load() {
+		return ErrAntigravityProofUnavailable
+	}
+	return nil
 }
+
+// proofAttempts bounds the connections tried when one does not prove the
+// leased database. A failed connection is retired, so each try is a new one.
+const proofAttempts = 3
 
 // Only the authorized opener records a lease. Read-only opens check main
 // on the same connection used for schema validation, with no extra checkout.
+// A connection nothing can be said about does not deny the lease: every use
+// of it checks its own connection again, so it grants nothing there either.
 func newProofLease(ctx context.Context, db *sql.DB, path string, q sqliteRowQueryer) *proofLease {
 	l := &proofLease{db: db, sqliteMain: observeSQLiteMain(path)}
-	if l.path == "" || !l.matchesMain(ctx, q, path) {
+	if l.path == "" {
 		return nil
 	}
-	return l
+	for attempt := 1; ; attempt++ {
+		err := l.verifyMain(ctx, q, path)
+		if err == nil || errors.Is(err, errProofUnverifiable) {
+			return l
+		}
+		if attempt >= proofAttempts || ctx.Err() != nil {
+			return nil
+		}
+	}
 }
 
 func (l *proofLease) revoke() {
@@ -111,7 +136,12 @@ func (s *Store) BindAntigravityProof(ctx context.Context, root string, domain in
 }
 
 func (b *AntigravityProofStore) current() bool {
-	if b == nil || b.store == nil || b.store.proof.closed.Load() || b.store.DB != b.db || b.db.Stats().OpenConnections == 0 {
+	if b == nil || b.store == nil || b.store.proof.closed.Load() || b.store.DB != b.db {
+		return false
+	}
+	// Retiring connections can empty a live pool; only a closed one cannot
+	// open another.
+	if b.db.Stats().OpenConnections == 0 && b.db.Ping() != nil {
 		return false
 	}
 	root, err := filepath.EvalSymlinks(b.root)
@@ -152,7 +182,11 @@ func (b *AntigravityProofStore) connection(ctx context.Context, read func(*sql.C
 	}
 	defer b.reading.Unlock()
 	// An exhausted owner opts out. This observation grants no connection.
-	if !b.current() || b.db.Stats().Idle == 0 || ctx.Err() != nil {
+	// A busy pool that may still grow is not exhausted: the read below opens
+	// its own connection and takes nothing from the pool.
+	pool := b.db.Stats()
+	exhausted := pool.MaxOpenConnections > 0 && pool.InUse >= pool.MaxOpenConnections
+	if !b.current() || exhausted || ctx.Err() != nil {
 		return false
 	}
 	db, err := openProofReader(b.store.path)
@@ -198,6 +232,12 @@ type AntigravityProofAccess struct {
 	AllWriters                     bool
 }
 
+// antigravityProofWait bounds how long one round waits, in all, for the other
+// domain to release a source. A small source is held for tens of milliseconds
+// even on a loaded machine. A source that takes longer to publish is refused
+// for this round and read again by the next one.
+const antigravityProofWait = 2 * time.Second
+
 type AntigravityProofRound struct {
 	usage, session *AntigravityProofStore
 	access         AntigravityProofAccess
@@ -208,6 +248,8 @@ type AntigravityProofRound struct {
 	active         [3]bool        // one batch writer per domain
 	writers        map[string]int // -1 exclusive, positive count of ordinary batches
 	failures       map[proofFailureKey]*proofFailureGuard
+	released       chan struct{} // closed by the next release; nil while nobody waits
+	waited         time.Duration // of antigravityProofWait
 }
 
 // A loan depends on the lender's logical path, including failures of other
@@ -344,8 +386,51 @@ func (r *AntigravityProofRound) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
+	r.notify()
 	if !r.active[ingest.AntigravityProofUsage] && !r.active[ingest.AntigravityProofSession] {
 		antigravityRounds.CompareAndDelete(r.token, r)
+	}
+}
+
+// Await blocks until no publication holds path, or until ctx, the round or
+// its waiting allowance ends, and reports whether path is free. It reserves
+// nothing: prepare and reserve again. Call it only while holding no
+// transaction and no publication, so that no holder can be waiting for the
+// caller.
+func (r *AntigravityProofRound) Await(ctx context.Context, path string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for !r.closed && r.writers[path] != 0 {
+		remaining := antigravityProofWait - r.waited
+		if remaining <= 0 || ctx.Err() != nil {
+			return false
+		}
+		if r.released == nil {
+			r.released = make(chan struct{})
+		}
+		released, started := r.released, time.Now()
+		r.mu.Unlock()
+		timer := time.NewTimer(remaining)
+		select {
+		case <-released:
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		timer.Stop()
+		r.mu.Lock()
+		r.waited += time.Since(started)
+	}
+	return !r.closed
+}
+
+// Called with r.mu held.
+func (r *AntigravityProofRound) notify() {
+	if r.released != nil {
+		close(r.released)
+		r.released = nil
 	}
 }
 
@@ -481,14 +566,20 @@ type AntigravityBegin func(context.Context, *sql.DB) (*sql.Tx, func(), error)
 // AntigravityPublication belongs to a single writer. Use Tx for statements
 // and savepoints only. Always finish through Commit or Rollback here.
 type AntigravityPublication struct {
-	Tx        *sql.Tx
-	round     *AntigravityProofRound
-	domain    ingest.AntigravityProofDomain
-	release   func()
-	paths     map[string]bool
-	exclusive bool
-	loan      *proofFailureGuard
+	Tx         *sql.Tx
+	round      *AntigravityProofRound
+	domain     ingest.AntigravityProofDomain
+	release    func()
+	paths      map[string]bool
+	exclusive  bool
+	loan       *proofFailureGuard
+	unverified bool
 }
+
+// Unverified is an ordinary batch whose connections could not be told apart.
+// It may write what has no part in proofs; its caller must refuse Antigravity
+// sources and leave their rows as they are.
+func (p *AntigravityPublication) Unverified() bool { return p != nil && p.unverified }
 
 func (r *AntigravityProofRound) reserve(local *AntigravityProofStore, db *sql.DB, path string) (*AntigravityPublication, error) {
 	if local == nil || local.db != db || local.store.readOnly || !r.canWrite(local, path != "") {
@@ -530,6 +621,7 @@ func (p *AntigravityPublication) finish() {
 			delete(r.writers, path)
 		}
 	}
+	r.notify()
 	if r.closed && !r.active[ingest.AntigravityProofUsage] && !r.active[ingest.AntigravityProofSession] {
 		antigravityRounds.CompareAndDelete(r.token, r)
 	}
@@ -541,26 +633,46 @@ func (p *AntigravityPublication) start(ctx context.Context, db *sql.DB, begin An
 		p.finish()
 		return nil, ErrAntigravityProofUnavailable
 	}
-	if ctx.Err() != nil {
-		p.finish()
-		return nil, ctx.Err()
-	}
-	tx, release, err := begin(ctx, db)
-	if err == nil && tx != nil {
-		local := p.round.Store(p.domain)
-		if !local.current() || !local.store.proof.matchesMain(ctx, tx, local.store.path) {
-			err = ErrAntigravityProofUnavailable
-			if ctx.Err() != nil {
+	for attempt := 1; ; attempt++ {
+		if ctx.Err() != nil {
+			p.finish()
+			return nil, ctx.Err()
+		}
+		tx, release, err := begin(ctx, db)
+		mismatch := false
+		if err == nil && tx != nil && !p.unverified {
+			local := p.round.Store(p.domain)
+			if !local.current() {
+				err = ErrAntigravityProofUnavailable
+			} else if err = local.store.proof.verifyMain(ctx, tx, local.store.path); err != nil {
+				mismatch = true
+			}
+			if err != nil && ctx.Err() != nil {
 				err = ctx.Err()
 			}
 		}
-	}
-	if err != nil || tx == nil || release == nil {
+		if err == nil && tx != nil && release != nil {
+			p.Tx, p.release = tx, release
+			return p, nil
+		}
 		if tx != nil {
 			_ = tx.Rollback()
 		}
 		if release != nil {
 			release()
+		}
+		if mismatch && !p.exclusive && ctx.Err() == nil {
+			// The connection is retired; an ordinary batch may take a new one,
+			// which must pass on its own. A batch that only cannot be told
+			// apart then runs unverified, so that sources with no part in
+			// proofs are not held back. One on another file never does.
+			if attempt < proofAttempts {
+				continue
+			}
+			if errors.Is(err, errProofUnverifiable) {
+				p.unverified = true
+				continue
+			}
 		}
 		p.finish()
 		if err == nil {
@@ -568,8 +680,6 @@ func (p *AntigravityPublication) start(ctx context.Context, db *sql.DB, begin An
 		}
 		return nil, err
 	}
-	p.Tx, p.release = tx, release
-	return p, nil
 }
 
 // Begin starts an ordinary local batch. Mark every logical path before its

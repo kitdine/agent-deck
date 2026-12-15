@@ -200,7 +200,7 @@ var budgetProofV15 = flag.Bool("antigravity-v15-fixture", false, "exchange synth
 
 func budgetProofService(t *testing.T, format string, upgrade bool) usageProofLog {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), "fixture")
+	dir := filepath.Join(physicalTempDir(t), "fixture")
 	if *budgetProofV15 {
 		tmp := os.TempDir()
 		if info, err := os.Stat(tmp); err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {

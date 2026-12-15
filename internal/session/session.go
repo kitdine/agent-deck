@@ -1324,13 +1324,22 @@ func removeMissingSources(ctx context.Context, db *sql.DB, home string, seen map
 func removeMissingWithRound(ctx context.Context, db *sql.DB, home string, seen map[string]bool, round *store.AntigravityProofRound) error {
 	w := sessionWriter{ctx: ctx, db: db, round: round}
 	defer w.abort()
+	held := ""
+	mark := func(path string) error {
+		if w.unverified() {
+			return errRemovalUnverified
+		}
+		held = path
+		return w.mark(path)
+	}
 	for attempt := 0; ; attempt++ {
 		if err := w.begin(); err != nil {
 			return err
 		}
-		err := removeMissingGuarded(ctx, w.tx, home, seen, w.mark)
+		err := removeMissingGuarded(ctx, w.tx, home, seen, mark)
 		if attempt == 0 && errors.Is(err, store.ErrAntigravityProofBusy) {
 			w.abort()
+			awaitProof(round, ctx, held)
 			continue
 		}
 		if err != nil {
@@ -1362,6 +1371,9 @@ func removeMissingSourcesExec(ctx context.Context, executor sessionExecutor, hom
 	return removeMissingGuarded(ctx, executor, home, seen, nil)
 }
 
+// errRemovalUnverified keeps one missing native source for a later round.
+var errRemovalUnverified = errors.New("removal needs a proven connection")
+
 func removeMissingGuarded(ctx context.Context, executor sessionExecutor, home string, seen map[string]bool, mark func(string) error) error {
 	missing, err := fileSourcePaths(ctx, executor, func(path string) bool {
 		return !seen[path] && ingest.DiscoveredSourceGone(home, path, seen, os.Stat)
@@ -1370,16 +1382,21 @@ func removeMissingGuarded(ctx context.Context, executor sessionExecutor, home st
 		return err
 	}
 	var native []string
+	removable := missing[:0]
 	for _, path := range missing {
 		if ingest.SourceClient(home, path) == ingest.Antigravity {
 			if mark != nil {
-				if err := mark(path); err != nil {
+				if err := mark(path); errors.Is(err, errRemovalUnverified) {
+					continue
+				} else if err != nil {
 					return err
 				}
 			}
 			native = append(native, path)
 		}
+		removable = append(removable, path)
 	}
+	missing = removable
 	var proof *ingest.AntigravityDeletionProof
 	if len(native) > 0 {
 		proof = ingest.CaptureAntigravityDeletion(home)

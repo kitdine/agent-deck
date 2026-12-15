@@ -135,7 +135,7 @@ func TestServingSourcePriorityHintsNeverDropUnknownArchivedOrOldActiveSources(t 
 }
 
 func TestServingMetadataOnlyNoopProvesTodayZeroBeforeGlobalDerivation(t *testing.T) {
-	home := t.TempDir()
+	home := physicalTempDir(t)
 	root := filepath.Join(home, ".agentdeck")
 	now := time.Now()
 	oldSource := writeServingSource(t, home, "2000/01/01", now.AddDate(0, 0, -20), 99)
