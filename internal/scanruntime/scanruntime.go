@@ -1182,7 +1182,9 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 	// Keep provisional native deletions separate from the frozen source list.
 	// A stale proof supersedes this acceptance before either consumer starts.
 	sources, missing := ingest.PlanHidden(r.home, sources, store.KnownSources(ctx, stateRoot))
-	cleanup := nativeCleanup{paths: missing}
+	cleanup := nativeCleanup{
+		paths: missing, usageFailures: r.usageFailures, sessionFailures: r.sessionFailures,
+	}
 	if coreErr != nil || sessionsErr != nil {
 		cleanup.withhold()
 		sources = ingest.WithPendingAntigravityRemovals(sources, cleanup.retry)

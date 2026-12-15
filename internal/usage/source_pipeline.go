@@ -174,6 +174,9 @@ func (w *usageWriter) commit() error {
 		if result.validate != nil {
 			if err := result.validate(); err != nil {
 				w.rollback(err)
+				if canceled := w.ctx.Err(); canceled != nil {
+					return canceled
+				}
 				return err
 			}
 		}
@@ -225,7 +228,10 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 		if !exclusive && p.proof.change.Action == ingest.AntigravityProofBorrow {
 			return false, ingest.SourceFailure(p.entry.source(), store.ErrAntigravityProofUnavailable)
 		}
-		if exclusive {
+		// Native sources revalidate at commit. Keep that rollback scoped
+		// to a single source, including when no peer proof is involved.
+		isolate := exclusive || p.entry.native != nil
+		if isolate {
 			if err := w.commit(); err != nil {
 				return false, err
 			}
@@ -239,7 +245,7 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 			current, err = w.s.checkpointCurrent(w.ctx, w.tx, p)
 		}
 		if err == nil && current {
-			committed, writeErr := w.writeCurrent(p, nextReady && !exclusive && attempt == 0)
+			committed, writeErr := w.writeCurrent(p, nextReady && !isolate && attempt == 0)
 			if writeErr == nil || !exclusive {
 				return committed, writeErr
 			}
@@ -248,11 +254,11 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 			// an independent read may retry after that rollback. Prepare it
 			// anew so rolled-back fact merges and counters cannot escape.
 			if !errors.Is(writeErr, store.ErrAntigravityProofUnavailable) {
-				return false, writeErr
+				return committed, writeErr
 			}
 			if p.proof.change.Action == ingest.AntigravityProofBorrow {
 				// A newly failed lender can still have a valid target P.
-				return false, ingest.SourceFailure(p.entry.source(), writeErr)
+				return committed, ingest.SourceFailure(p.entry.source(), writeErr)
 			}
 			if p.proof.candidate == nil || p.proof.candidate.Target() != nil {
 				return false, writeErr
@@ -430,7 +436,8 @@ func (w *usageWriter) writeReduced(_ int, p *preparedSource, nextReady bool) (bo
 	committed, err := w.write(p, nextReady)
 	// write may have flushed a different source's pending transaction.
 	var failure *ingest.SourceReadError
-	if errors.As(err, &failure) && failure.Path == p.entry.Path {
+	// A settled publication already registered its rollback.
+	if !committed && errors.As(err, &failure) && failure.Path == p.entry.Path {
 		w.rememberFailure(p.entry, failure, p.forceRebuild)
 	}
 	return committed, err
@@ -466,6 +473,8 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 			sourceErrors = errors.Join(sourceErrors, conflict)
 		} else if !result.unchanged {
 			failures.Clear(result.entry.Path)
+		} else if result.validate != nil {
+			failures.ClearConfirmed(result.entry.source())
 		}
 	}
 	options.Recover = func(err error) bool {

@@ -169,8 +169,9 @@ type FailedGeneration struct {
 }
 
 type FailureCache struct {
-	mu     sync.Mutex
-	byPath map[string]FailedGeneration
+	mu                  sync.Mutex
+	byPath              map[string]FailedGeneration
+	unconfirmedRemovals map[string]bool
 }
 
 func NewFailureCache(entries map[string]FailedGeneration) *FailureCache {
@@ -203,6 +204,10 @@ func (c *FailureCache) Remember(src Source, err error, home string, replay bool)
 	if c == nil || !IsSourceReadError(err) {
 		return
 	}
+	if src.ReadError == errUnconfirmedAntigravityRemoval {
+		c.PreserveUnconfirmedRemoval(src.Path)
+		return
+	}
 	failure := SourceFailures(err)[0]
 	var content *rolloutContentError
 	failure.Remembered = failure.Remembered || errors.As(failure.Err, &content) || antigravityRemembered(failure.Err)
@@ -211,6 +216,7 @@ func (c *FailureCache) Remember(src Source, err error, home string, replay bool)
 	retry := !failure.Remembered || errors.Is(failure.Err, errAntigravityRewriteDeferred)
 	c.mu.Lock()
 	c.byPath[src.Path] = FailedGeneration{Generation: failureGeneration(src), Issue: failure.Issue(home), Replay: replay || c.byPath[src.Path].Replay, Retry: retry}
+	delete(c.unconfirmedRemovals, src.Path)
 	c.mu.Unlock()
 }
 
@@ -239,13 +245,69 @@ func (c *FailureCache) Clear(path string) {
 	if c != nil {
 		c.mu.Lock()
 		delete(c.byPath, path)
+		delete(c.unconfirmedRemovals, path)
 		c.mu.Unlock()
+	}
+}
+
+// ClearConfirmed drops the retryable failure recorded for src's own
+// generation after the caller verified that observation again and settled
+// it. A remembered or replayed failure, or one of another generation, stays:
+// only reading the source can resolve it.
+func (c *FailureCache) ClearConfirmed(src Source) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if failure, ok := c.byPath[src.Path]; ok && failure.Retry && !failure.Replay && failure.Generation == failureGeneration(src) {
+		delete(c.byPath, src.Path)
+		delete(c.unconfirmedRemovals, src.Path)
+	}
+}
+
+// PreserveUnconfirmedRemoval keeps an existing failure eligible for saving even
+// when the inventory omitted the source because it appeared to be gone.
+func (c *FailureCache) PreserveUnconfirmedRemoval(path string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry := c.byPath[path]; entry.Generation != "" {
+		if c.unconfirmedRemovals == nil {
+			c.unconfirmedRemovals = make(map[string]bool)
+		}
+		c.unconfirmedRemovals[path] = true
 	}
 }
 
 func (c *FailureCache) Snapshot(sources []Source) map[string]FailedGeneration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.snapshot(sources)
+}
+
+// SnapshotForSave includes unconfirmed removals without treating them as
+// observations of the retained generation.
+func (c *FailureCache) SnapshotForSave(sources []Source) map[string]FailedGeneration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.snapshot(sources)
+	for path := range c.unconfirmedRemovals {
+		out[path] = c.byPath[path]
+	}
+	return out
+}
+
+// SourceFailuresSaved ends the removal settlement after the domain's save.
+func (c *FailureCache) SourceFailuresSaved() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unconfirmedRemovals = nil
+}
+
+func (c *FailureCache) snapshot(sources []Source) map[string]FailedGeneration {
 	out := make(map[string]FailedGeneration)
 	for _, src := range sources {
 		if entry, ok := c.byPath[src.Path]; ok && entry.Generation == failureGeneration(src) {

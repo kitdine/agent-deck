@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -283,13 +284,24 @@ func ScanWithOptions(ctx context.Context, db *sql.DB, home string, options ScanO
 	}
 	if unchanged {
 		err = commitUnchangedCoverage(ctx, db, paths, options.CoverageInventoryID, options.ProofRound)
-		unchanged = !errors.Is(err, errUnchangedSetChanged)
-		if unchanged && err != nil {
-			return ScanResult{}, err
+		if err != nil {
+			if !errors.Is(err, errUnchangedSetChanged) && !ingest.IsSourceReadError(err) {
+				return ScanResult{}, err
+			}
+			if canceled := ctx.Err(); canceled != nil {
+				return ScanResult{}, canceled
+			}
+			// A source may change during the second validation, after the
+			// unchanged set has been rechecked. The per-source scan records
+			// that failure and still confirms the other checkpoints.
+			unchanged = false
 		}
 	}
 	if unchanged {
 		for _, src := range paths {
+			// The set proof observed every source again in this scan, and any
+			// coverage it confirms has committed.
+			options.Failures.ClearConfirmed(src.observed())
 			if options.Coordinator != nil {
 				// Release this consumer even if its read was already sealed.
 				options.Coordinator.Discard(src.path, ingest.ConsumerSession)
@@ -308,7 +320,7 @@ func ScanWithOptions(ctx context.Context, db *sql.DB, home string, options ScanO
 			if options.Batch {
 				return nil
 			}
-			return removeMissingWithRound(ctx, db, home, seen, options.ProofRound)
+			return removeMissingWithRound(ctx, db, home, seen, options.ProofRound, options.Failures)
 		},
 		true, !options.Batch,
 	)
@@ -475,7 +487,10 @@ func scanMode(ctx context.Context, executor sessionExecutor, paths []source, pro
 		}
 	}
 	if err = removeMissing(seen); err != nil {
-		return result, err
+		if !ingest.IsSourceReadError(err) {
+			return result, err
+		}
+		scanErr = errors.Join(scanErr, err)
 	}
 	if scoped {
 		result.Documents, result.Removed, err = affectedViewChanges(ctx, executor, changedPaths, oldKeys, before)
@@ -1318,10 +1333,10 @@ func saveSource(ctx context.Context, executor sessionExecutor, s sourceState) er
 	return err
 }
 func removeMissingSources(ctx context.Context, db *sql.DB, home string, seen map[string]bool) error {
-	return removeMissingWithRound(ctx, db, home, seen, nil)
+	return removeMissingWithRound(ctx, db, home, seen, nil, nil)
 }
 
-func removeMissingWithRound(ctx context.Context, db *sql.DB, home string, seen map[string]bool, round *store.AntigravityProofRound) error {
+func removeMissingWithRound(ctx context.Context, db *sql.DB, home string, seen map[string]bool, round *store.AntigravityProofRound, failures *ingest.FailureCache) error {
 	w := sessionWriter{ctx: ctx, db: db, round: round}
 	defer w.abort()
 	held := ""
@@ -1332,54 +1347,86 @@ func removeMissingWithRound(ctx context.Context, db *sql.DB, home string, seen m
 		held = path
 		return w.mark(path)
 	}
-	for attempt := 0; ; attempt++ {
+	var issues error
+	waited := false
+	for {
 		if err := w.begin(); err != nil {
 			return err
 		}
-		err := removeMissingGuarded(ctx, w.tx, home, seen, mark)
-		if attempt == 0 && errors.Is(err, store.ErrAntigravityProofBusy) {
-			w.abort()
+		removed, err := removeMissingGuarded(ctx, w.tx, home, seen, mark, failures)
+		if err == nil {
+			if err := w.commit(); err != nil {
+				return err
+			}
+			for _, path := range removed {
+				failures.Clear(path)
+			}
+			return issues
+		}
+		w.abort()
+		if !waited && errors.Is(err, store.ErrAntigravityProofBusy) {
+			waited = true
 			awaitProof(round, ctx, held)
 			continue
 		}
-		if err != nil {
+		if !ingest.IsSourceReadError(err) {
 			return err
 		}
-		return w.commit()
+		if canceled := ctx.Err(); canceled != nil {
+			return canceled
+		}
+		if issues == nil {
+			prior := seen
+			seen = make(map[string]bool, len(prior)+1)
+			maps.Copy(seen, prior)
+		}
+		// The staged deletion was rolled back. Exclude the sources that
+		// failed validation and settle the other removals in a fresh batch.
+		for _, failure := range ingest.SourceFailures(err) {
+			seen[failure.Path] = true
+		}
+		issues = errors.Join(issues, err)
 	}
 }
 
 // FinalizeInventory removes missing text projections after all accepted
 // batches have run, including paths that were present but unreadable.
 func FinalizeInventory(ctx context.Context, db *sql.DB, home string, sources []ingest.Source) error {
-	return FinalizeInventoryWithRound(ctx, db, home, sources, nil)
+	return FinalizeInventoryWithRound(ctx, db, home, sources, nil, nil)
 }
 
 // FinalizeInventoryWithRound shares the batches' scan-lock coordinator.
-func FinalizeInventoryWithRound(ctx context.Context, db *sql.DB, home string, sources []ingest.Source, round *store.AntigravityProofRound) error {
+func FinalizeInventoryWithRound(ctx context.Context, db *sql.DB, home string, sources []ingest.Source, round *store.AntigravityProofRound, failures *ingest.FailureCache) error {
 	seen := make(map[string]bool, len(sources))
 	for _, source := range sources {
 		seen[source.Path] = true
 	}
-	return removeMissingWithRound(ctx, db, home, seen, round)
+	return removeMissingWithRound(ctx, db, home, seen, round, failures)
 }
 
 // removeMissingSourcesExec removes the text of sources the inventory did not
 // see. Discovery can miss a source that switches names while its directory is
 // read, so each path is checked again before its text goes.
 func removeMissingSourcesExec(ctx context.Context, executor sessionExecutor, home string, seen map[string]bool) error {
-	return removeMissingGuarded(ctx, executor, home, seen, nil)
+	_, err := removeMissingGuarded(ctx, executor, home, seen, nil, nil)
+	return err
 }
 
 // errRemovalUnverified keeps one missing native source for a later round.
 var errRemovalUnverified = errors.New("removal needs a proven connection")
 
-func removeMissingGuarded(ctx context.Context, executor sessionExecutor, home string, seen map[string]bool, mark func(string) error) error {
+func removeMissingGuarded(ctx context.Context, executor sessionExecutor, home string, seen map[string]bool, mark func(string) error, failures *ingest.FailureCache) ([]string, error) {
 	missing, err := fileSourcePaths(ctx, executor, func(path string) bool {
-		return !seen[path] && ingest.DiscoveredSourceGone(home, path, seen, os.Stat)
+		if seen[path] {
+			return false
+		}
+		if failures != nil && ingest.SourceClient(home, path) == ingest.Antigravity {
+			failures.PreserveUnconfirmedRemoval(path)
+		}
+		return ingest.DiscoveredSourceGone(home, path, seen, os.Stat)
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var native []string
 	removable := missing[:0]
@@ -1389,7 +1436,7 @@ func removeMissingGuarded(ctx context.Context, executor sessionExecutor, home st
 				if err := mark(path); errors.Is(err, errRemovalUnverified) {
 					continue
 				} else if err != nil {
-					return err
+					return nil, err
 				}
 			}
 			native = append(native, path)
@@ -1402,9 +1449,13 @@ func removeMissingGuarded(ctx context.Context, executor sessionExecutor, home st
 		proof = ingest.CaptureAntigravityDeletion(home)
 	}
 	if err := deleteSources(ctx, executor, missing); err != nil {
-		return err
+		return nil, err
 	}
-	return proof.Validate(native)
+	var issues error
+	for _, path := range native {
+		issues = errors.Join(issues, proof.Validate([]string{path}))
+	}
+	return missing, issues
 }
 
 // fileSourcePaths lists the selected registered sources that are files.
@@ -2450,11 +2501,15 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 		return result, err
 	}
 	// The index before this transaction still holds the sources to keep.
-	var nativeRemovals []string
+	var nativeRemovals, unconfirmedRemovals []string
 	kept, err := fileSourcePaths(ctx, db, func(path string) bool {
 		keep := unread[path] || !rebuilt[path] && !ingest.DiscoveredSourceGone(home, path, unread, os.Stat)
-		if !keep && !rebuilt[path] && ingest.SourceClient(home, path) == ingest.Antigravity {
-			nativeRemovals = append(nativeRemovals, path)
+		if !unread[path] && !rebuilt[path] && ingest.SourceClient(home, path) == ingest.Antigravity {
+			if keep {
+				unconfirmedRemovals = append(unconfirmedRemovals, path)
+			} else {
+				nativeRemovals = append(nativeRemovals, path)
+			}
 		}
 		return keep
 	})
@@ -2477,11 +2532,23 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 	if _, err = store.MintSessionIndexEpoch(ctx, tx); err != nil {
 		return ScanResult{}, err
 	}
-	if err = proof.Validate(nativeRemovals); err != nil {
+	if err = proof.Validate(nativeRemovals); err == nil {
+		err = w.commit()
+	}
+	if err != nil {
+		w.abort()
+		if ingest.IsSourceReadError(err) {
+			for _, path := range append(unconfirmedRemovals, nativeRemovals...) {
+				options.Failures.PreserveUnconfirmedRemoval(path)
+			}
+		}
 		return ScanResult{}, err
 	}
-	if err = w.commit(); err != nil {
-		return ScanResult{}, err
+	for _, path := range unconfirmedRemovals {
+		options.Failures.PreserveUnconfirmedRemoval(path)
+	}
+	for _, path := range nativeRemovals {
+		options.Failures.Clear(path)
 	}
 	for path := range rebuilt {
 		options.Failures.Clear(path)

@@ -425,7 +425,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 				sessionIssues, err = err, nil
 			}
 		} else {
-			err = session.FinalizeInventoryWithRound(ctx, sessions.DB, r.home, sources, r.proofs)
+			err = session.FinalizeInventoryWithRound(ctx, sessions.DB, r.home, sources, r.proofs, r.sessionFailures)
 		}
 		err = withStage("full_session_scan", err)
 		finishSession()

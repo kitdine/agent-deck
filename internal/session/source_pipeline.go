@@ -305,7 +305,8 @@ func (w *sessionWriter) recoverBatch(failed int, failure error) error {
 }
 
 // An unchanged source contributed no publication to roll back. Its existing
-// failure, if any, can only be resolved by a successful reread.
+// failure, if any, is resolved by a successful reread, or for a retryable
+// failure of the same generation, by a committed confirmation.
 func (w *sessionWriter) rememberRollback(item pendingSource) {
 	if item.failure != nil {
 		w.remember(item.source, item.failure)
@@ -357,6 +358,9 @@ func (w *sessionWriter) finishTransaction(rows int, committed bool) {
 			p := pending.prepared
 			if p == nil || p.src.native == nil || p.changed {
 				w.failures.Clear(pending.source.Path)
+			} else {
+				// Preparation validated this same observation again.
+				w.failures.ClearConfirmed(pending.source)
 			}
 		} else {
 			w.rememberRollback(pending)

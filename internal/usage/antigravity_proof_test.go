@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -463,17 +464,20 @@ func TestAntigravityProofUsageBatchRollback(t *testing.T) {
 	var applied int
 	w := usageWriter{s: l.s, ctx: t.Context(), applied: func(usagePublication) { applied++ }}
 	defer w.abort()
-	// Keep the ordinary batch open deterministically even on slow builders.
-	if err := w.begin(); err != nil {
-		t.Fatal(err)
+	validate := p.validateCaptured
+	p.validateCaptured = func() error {
+		if len(w.pending) == 1 {
+			fixture.Append(t, l.path, "changed\n")
+		} else {
+			// Force the time side of the batch condition to remain open
+			// even on slow or instrumented builders.
+			w.started = w.started.Add(time.Hour)
+		}
+		return validate()
 	}
-	w.started = w.started.Add(time.Hour)
-	if committed, err := w.write(p, true); err != nil || committed || applied != 0 {
-		t.Fatalf("ordinary batch committed early %t %v", committed, err)
-	}
-	fixture.Append(t, l.path, "changed\n")
-	if err := w.commit(); !ingest.IsSourceReadError(err) || applied != 0 || l.checkpoint(t) != before {
-		t.Fatalf("commit validation failed to roll back: %v", err)
+	committed, err := w.write(p, true)
+	if !committed || !ingest.IsSourceReadError(err) || applied != 0 || w.tx != nil || l.checkpoint(t) != before {
+		t.Fatalf("inline commit validation failed to roll back: settled=%t %v", committed, err)
 	}
 	l.turns(t, "2")
 	stats, err := l.s.Scan(t.Context())
@@ -700,21 +704,23 @@ func TestAntigravityProofUsageGenerationWAL(t *testing.T) {
 			}
 			w := usageWriter{s: l.s, ctx: ctx}
 			defer w.abort()
-			if err := w.begin(); err != nil {
-				t.Fatal(err)
+			validate := p.validateCaptured
+			p.validateCaptured = func() error {
+				if len(w.pending) == 1 {
+					size := walSize()
+					if _, err := db.Exec("UPDATE gen_metadata SET data=?", fixture.Generation(2, model, 19, 7, 3)); err != nil {
+						t.Fatal(err)
+					}
+					if walSize() <= size {
+						t.Fatal("expected a committed WAL append")
+					}
+				}
+				return validate()
 			}
-			w.started = w.started.Add(time.Hour)
-			if committed, err := w.write(p, true); err != nil || committed {
-				t.Fatalf("staging: committed=%t err=%v", committed, err)
+			done, err := w.write(p, true)
+			if !done || w.tx != nil {
+				t.Fatalf("native publication did not settle inline: %t %v", done, err)
 			}
-			size := walSize()
-			if _, err := db.Exec("UPDATE gen_metadata SET data=?", fixture.Generation(2, model, 19, 7, 3)); err != nil {
-				t.Fatal(err)
-			}
-			if walSize() <= size {
-				t.Fatal("expected a committed WAL append")
-			}
-			err = w.commit()
 			want := 12
 			if name == "completed" {
 				if !errors.Is(err, ingest.ErrSourceChanged) || !ingest.NeedsRetry(err) || l.checkpoint(t) != before {
@@ -811,116 +817,90 @@ func TestAntigravityProofUsageLocalPrepared(t *testing.T) {
 }
 
 func TestAntigravityProofUsageBatchAttribution(t *testing.T) {
-	for _, mode := range []string{"last", "next", "flush"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, exclusive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exclusive_successor=%t", exclusive), func(t *testing.T) {
 			ctx := t.Context()
 			first := fixture.Planner(1, 11, "")
 			l := newUsageProofLog(t, first)
-			l.scan(t)
-			// The third source can trigger an exclusive publication, but
-			// must not be touched if settling the preceding batch fails.
-			if mode == "next" {
+			if exclusive {
+				l.scan(t)
 				l.publishPeer(t)
 			}
-			for _, id := range []string{"a", "b"} {
-				fixture.Row(t, l.summary, id, "", "")
-				fixture.Log(t, l.root, id, platform.AntigravityPrimaryLog, first)
-			}
+			fixture.Row(t, l.summary, "a", "", "")
+			path := fixture.Log(t, l.root, "a", platform.AntigravityPrimaryLog, first)
 			l.scan(t)
-			for _, id := range []string{"a", "b"} {
-				fixture.Append(t, platform.AntigravityLogPath(l.root, id, platform.AntigravityPrimaryLog), "torn\n"+fixture.Planner(3, 13, ""))
-			}
-			if mode == "next" {
+			if exclusive {
 				l.rewrite(t, fixture.Planner(3, 13, ""))
+			} else {
+				fixture.Append(t, l.path, "torn\n"+fixture.Planner(3, 13, ""))
 			}
+			fixture.Append(t, path, "torn\n"+fixture.Planner(3, 13, ""))
 			inv, err := l.s.Inventory(ctx)
-			if err != nil || len(inv.Entries) != 3 {
-				t.Fatalf("inventory: %v, %d sources", err, len(inv.Entries))
+			if err != nil || len(inv.Entries) != 2 {
+				t.Fatalf("inventory: %v", err)
 			}
-			var prepared []*preparedSource
-			for _, e := range inv.Entries {
-				p, err := l.s.prepareSource(ctx, e, false, nil)
+			prepare := func(entry InventoryEntry) *preparedSource {
+				t.Helper()
+				result, err := l.s.prepareSource(ctx, entry, false, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer p.close()
-				prepared = append(prepared, p)
+				t.Cleanup(result.close)
+				return result
 			}
-			a, b, next := prepared[0], prepared[1], prepared[2]
-			if a.checkpoint.session != "a" || b.checkpoint.session != "b" || next.entry.Path != l.path ||
-				mode == "next" && next.proof.candidate == nil {
-				t.Fatal("unexpected batch order or missing exclusive candidate")
+			firstEntry, nextEntry := inv.Entries[0], inv.Entries[1]
+			if firstEntry.Path != path {
+				firstEntry, nextEntry = nextEntry, firstEntry
 			}
-			var applied, malformed int
+			if firstEntry.Path != path || nextEntry.Path != l.path {
+				t.Fatalf("unexpected inventory paths: %v", inv.Entries)
+			}
+			a, next := prepare(firstEntry), prepare(nextEntry)
+			if exclusive != (next.proof.candidate != nil) {
+				t.Fatal("unexpected successor proof candidate")
+			}
+			var applied []string
 			w := usageWriter{s: l.s, ctx: ctx, failures: l.s.Failures, applied: func(result usagePublication) {
-				applied++
-				malformed += result.stats["malformed"]
+				applied = append(applied, result.entry.Path)
 			}}
-			if err := w.begin(); err != nil {
-				t.Fatal(err)
-			}
 			defer w.abort()
-			w.started = w.started.Add(time.Hour) // keep the batch open even under -race
 			validate := a.validateCaptured
 			a.validateCaptured = func() error {
-				if len(w.pending) == 2 {
-					var cursor int64
-					if err := w.tx.QueryRow("SELECT cursor FROM usage_source_files WHERE path=?", b.entry.Path).Scan(&cursor); err != nil || cursor != b.cursor {
-						t.Fatalf("B not staged: %d %v", cursor, err)
-					}
-					fixture.Append(t, a.entry.Path, fixture.Planner(4, 14, ""))
+				if len(w.pending) == 1 {
+					fixture.Append(t, path, fixture.Planner(4, 14, ""))
+				} else {
+					w.started = w.started.Add(time.Hour)
 				}
 				return validate()
 			}
-			if done, err := w.writeReduced(0, a, true); err != nil || done {
-				t.Fatalf("staging A: %t %v", done, err)
-			}
-			_, err = w.writeReduced(1, b, mode != "last")
-			if err == nil {
-				switch mode {
-				case "next":
-					_, err = w.writeReduced(2, next, false)
-				case "flush":
-					err = w.commit()
-				}
-			}
+			done, err := w.writeReduced(0, a, true)
 			issues := ingest.SourceFailures(err)
-			if len(issues) != 1 || issues[0].Path != a.entry.Path || !errors.Is(err, ingest.ErrSourceChanged) || !ingest.NeedsRetry(err) ||
-				w.tx != nil || applied != 0 || malformed != 0 {
-				t.Fatalf("rollback: applied=%d malformed=%d error=%v", applied, malformed, err)
+			if !done || len(issues) != 1 || issues[0].Path != path || !errors.Is(err, ingest.ErrSourceChanged) ||
+				w.tx != nil || len(applied) != 0 || !l.s.Failures.NeedsReplay(path) {
+				t.Fatalf("A did not settle alone: done=%t applied=%v err=%v", done, applied, err)
 			}
-			l.turns(t, "2,2,2")
+			if done, err = w.writeReduced(1, next, true); !done || err != nil || !slices.Equal(applied, []string{l.path}) {
+				t.Fatalf("successor did not settle separately: done=%t applied=%v err=%v", done, applied, err)
+			}
+			rejected, err := loadUsageCheckpoint(ctx, l.s.Store.DB, path)
+			stored := l.checkpoint(t)
+			wantProofLen := 159
+			if exclusive {
+				wantProofLen = 288
+			}
+			if err != nil || rejected != a.checkpoint || stored == next.checkpoint || len(stored.proofBytes) != wantProofLen ||
+				l.round.Prepare(ctx, ingest.AntigravityProofSession, a.entry.source()).Lender() != nil ||
+				l.round.Prepare(ctx, ingest.AntigravityProofSession, next.entry.source()).Lender() == nil {
+				t.Fatalf("wrong checkpoint or lending eligibility after independent publication: %v", err)
+			}
 			failed := l.s.Failures.Snapshot(inv.sources())
-			for _, p := range prepared {
-				path := p.entry.Path
-				after, err := loadUsageCheckpoint(ctx, l.s.Store.DB, path)
-				if err != nil || after != p.checkpoint || len(after.proofBytes) != 159 {
-					t.Fatalf("%s changed after rollback: %v", p.checkpoint.session, err)
-				}
-				candidate := l.round.Prepare(ctx, ingest.AntigravityProofSession, p.entry.source())
-				if candidate.Target() == nil || (candidate.Lender() != nil) != (p == next) {
-					t.Errorf("incorrect lending eligibility for %s", p.checkpoint.session)
-				}
-				if p != next && (!failed[path].Replay || !failed[path].Retry) {
-					t.Errorf("%s not due for replay", p.checkpoint.session)
-				}
-			}
-			if len(failed) != 2 || failed[a.entry.Path].Issue.Reason != "source_changed" || failed[b.entry.Path].Issue.Reason != "source_unreadable" {
-				t.Errorf("attribution: A=%q B=%q next=%q", failed[a.entry.Path].Issue.Reason, failed[b.entry.Path].Issue.Reason, failed[next.entry.Path].Issue.Reason)
+			if len(failed) != 1 || failed[path].Issue.Reason != "source_changed" {
+				t.Fatalf("unexpected failures: %v", failed)
 			}
 			stats, err := l.s.Scan(ctx)
-			if err != nil || stats["malformed"] != 2 || l.s.Failures.NeedsRetry() {
-				t.Fatalf("retry: %v %v", stats, err)
-			}
-			want := "2,2,2,4,4,5"
-			if mode == "next" {
-				want = "2,2,2,4,4,4,5"
-			}
-			l.turns(t, want)
-			for _, p := range []*preparedSource{a, b} {
-				if l.s.Failures.NeedsReplay(p.entry.Path) || l.round.Prepare(ctx, ingest.AntigravityProofSession, p.entry.source()).Lender() == nil {
-					t.Fatalf("retry did not requalify %s", p.checkpoint.session)
-				}
+			if err != nil || stats["malformed"] != 1 || l.s.Failures.NeedsRetry() ||
+				l.round.Prepare(ctx, ingest.AntigravityProofSession, a.entry.source()).Lender() == nil {
+				t.Fatalf("next round failed to requalify A: %v %v", stats, err)
 			}
 		})
 	}
@@ -1022,15 +1002,12 @@ func TestAntigravityProofUsageSavepointFailure(t *testing.T) {
 			w := usageWriter{s: l.s, ctx: ctx, failures: l.s.Failures, applied: func(result usagePublication) {
 				applied = append(applied, result.entry.Path)
 			}}
-			if err := w.begin(); err != nil {
-				t.Fatal(err)
-			}
 			defer w.abort()
-			w.started = w.started.Add(time.Hour)
-			if done, err := w.writeReduced(0, prior, true); err != nil || done {
-				t.Fatalf("first staging: %t %v", done, err)
+			if done, err := w.writeReduced(0, prior, true); err != nil || !done || w.tx != nil ||
+				!slices.Equal(applied, []string{a}) {
+				t.Fatalf("first source did not commit independently: %t %v", done, err)
 			}
-			if _, err := w.writeReduced(1, bad, false); err == nil || w.tx == nil || len(applied) != 0 ||
+			if _, err := w.writeReduced(1, bad, false); err == nil || w.tx == nil || !slices.Equal(applied, []string{a}) ||
 				!l.s.Failures.CanLendAntigravity(l.path) || (mode == "validation") != errors.Is(err, ingest.ErrSourceChanged) {
 				t.Fatalf("failure registered before ending the batch or wrong failure: %v", err)
 			}

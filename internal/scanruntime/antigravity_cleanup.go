@@ -18,6 +18,8 @@ type nativeCleanup struct {
 	paths              []string
 	retry              []string
 	documents, removed int
+	usageFailures      *ingest.FailureCache
+	sessionFailures    *ingest.FailureCache
 }
 
 func (c *nativeCleanup) withhold() {
@@ -38,6 +40,7 @@ func (c *nativeCleanup) resolve(ctx context.Context, home string, core, sessions
 			return err
 		}
 		if gone {
+			c.usageFailures.Clear(path)
 			var documents, removed int
 			documents, removed, gone, err = session.DeleteAntigravitySourceWithRound(ctx, sessions.DB, path, proof, round)
 			if err != nil {
@@ -49,6 +52,7 @@ func (c *nativeCleanup) resolve(ctx context.Context, home string, core, sessions
 		if !gone {
 			retry = append(retry, path)
 		} else {
+			c.sessionFailures.Clear(path)
 			resolved[path] = true
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/url"
@@ -1469,9 +1470,12 @@ func (p *AntigravityDeletionProof) Validate(paths []string) error {
 	return nil
 }
 
+// These placeholders report a retry without recording a synthetic generation.
+var errUnconfirmedAntigravityRemoval = fmt.Errorf("%w", ErrSourceChanged)
+
 func WithPendingAntigravityRemovals(sources []Source, paths []string) []Source {
 	for _, path := range paths {
-		sources = append(sources, antigravityUnreadable(path, ErrSourceChanged))
+		sources = append(sources, antigravityUnreadable(path, errUnconfirmedAntigravityRemoval))
 	}
 	sortSources(sources)
 	return sources

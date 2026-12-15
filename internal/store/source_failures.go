@@ -38,8 +38,13 @@ func (s *Store) sourceFailures(ctx context.Context, consumer string) (map[string
 	return failures, nil
 }
 
-func (s *Store) SaveSourceFailures(ctx context.Context, consumer string, cache *ingest.FailureCache, sources []ingest.Source) error {
-	failures := cache.Snapshot(sources)
+func (s *Store) SaveSourceFailures(ctx context.Context, consumer string, cache *ingest.FailureCache, sources []ingest.Source) (err error) {
+	failures := cache.SnapshotForSave(sources)
+	defer func() {
+		if err == nil {
+			cache.SourceFailuresSaved()
+		}
+	}()
 	key := scanFailureSetting + consumer
 	if len(failures) == 0 {
 		return s.DeleteSetting(ctx, key)

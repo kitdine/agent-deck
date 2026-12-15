@@ -3216,7 +3216,15 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				}
 				sources = ingest.WithHidden(home, sources, store.KnownSources(ctx, stateRoot))
 				inventory := session.InventoryFingerprint(home, sources)
-				failures := ingest.NewFailureCache(nil)
+				core, err := store.OpenWithLockHeld(ctx, stateRoot)
+				if err != nil {
+					return err
+				}
+				defer core.Close()
+				failures, err := core.LoadSourceFailures(ctx, ingest.ConsumerSession)
+				if err != nil {
+					return err
+				}
 				var scanErr error
 				data, scanErr = session.RebuildWithOptions(ctx, sessions.DB, home, session.ScanOptions{
 					PreparedSources: sources, Failures: failures, ProofRound: proofs, Progress: newSessionProgress(opts.stderr, opts.quiet),
@@ -3229,11 +3237,6 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				core, err := store.OpenWithLockHeld(ctx, stateRoot)
-				if err != nil {
-					return err
-				}
-				defer core.Close()
 				// The rebuild cleared the index; regenerate the OTel projection.
 				if err := telemetry.ProjectSessionIndex(ctx, core, sessions); err != nil {
 					return err

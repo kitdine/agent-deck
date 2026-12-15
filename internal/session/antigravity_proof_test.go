@@ -348,7 +348,7 @@ func TestAntigravityProofSessionDeletion(t *testing.T) {
 				ctx, db, round := t.Context(), f.index.DB, f.options.ProofRound
 				switch mode {
 				case "finalize":
-					return FinalizeInventoryWithRound(ctx, db, f.home, nil, round)
+					return FinalizeInventoryWithRound(ctx, db, f.home, nil, round, nil)
 				case "direct":
 					_, removed, gone, err := DeleteAntigravitySourceWithRound(ctx, db, src.Path, ingest.CaptureAntigravityDeletion(f.home), round)
 					if err == nil && (!gone || removed != 1) {
@@ -1218,7 +1218,7 @@ func TestAntigravityProofSessionAwaitsHolder(t *testing.T) {
 				}
 				f.search(t, "Alpha", 0)
 			case "finalize deletion":
-				if err := FinalizeInventoryWithRound(t.Context(), f.index.DB, f.home, nil, f.options.ProofRound); err != nil {
+				if err := FinalizeInventoryWithRound(t.Context(), f.index.DB, f.home, nil, f.options.ProofRound, f.options.Failures); err != nil {
 					t.Fatal(err)
 				}
 				f.search(t, "Alpha", 0)
@@ -1340,13 +1340,13 @@ func TestAntigravityProofSessionUnverifiedBatch(t *testing.T) {
 	if err != nil || gone || removed != 0 {
 		t.Fatalf("unverified deletion: gone=%v removed=%d: %v", gone, removed, err)
 	}
-	if err = FinalizeInventoryWithRound(t.Context(), f.index.DB, f.home, nil, f.options.ProofRound); err != nil {
+	if err = FinalizeInventoryWithRound(t.Context(), f.index.DB, f.home, nil, f.options.ProofRound, f.options.Failures); err != nil {
 		t.Fatal(err)
 	}
 	f.search(t, "Alpha", 1)
 	f.search(t, "Unrelated", 0)
 	restore()
-	if err = FinalizeInventoryWithRound(t.Context(), f.index.DB, f.home, nil, f.options.ProofRound); err != nil {
+	if err = FinalizeInventoryWithRound(t.Context(), f.index.DB, f.home, nil, f.options.ProofRound, f.options.Failures); err != nil {
 		t.Fatal(err)
 	}
 	f.search(t, "Alpha", 0)
