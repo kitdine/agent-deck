@@ -281,7 +281,7 @@ struct WidgetHeaderPresentation {
 			} else if slots.count == 2 {
 				scope = WidgetCopy.text("Selected clients", bundle: bundle)
 			} else {
-				let model = WidgetSurfaceModel(entry: entry, now: entry.date)
+				let model = entry.surfaceModel
 				let client = WidgetCopy.quotaClient(slots.first ?? nil, bundle: bundle)
 				if family == .systemMedium, let slot = model.presentedQuotaClients(family: family).first,
 					model.quotaNeedsAttribution(slot) {
@@ -379,7 +379,7 @@ struct AgentDeckWidgetView: View {
 	}
 
 	var body: some View {
-		let model = WidgetSurfaceModel(entry: entry, now: entry.date)
+		let model = entry.surfaceModel
 		Group {
 			switch model.surface {
 			case .placeholder:
@@ -779,7 +779,7 @@ private struct WidgetFrame<Content: View>: View {
 			if let quotaFooter {
 				QuotaFooter(presentation: quotaFooter, family: family)
 			} else if entry.kind == .clientComparison, family == .systemExtraLarge, failureSemantics == nil {
-				ClientComparisonFooter(model: WidgetSurfaceModel(entry: entry, now: entry.date))
+				ClientComparisonFooter(model: entry.surfaceModel)
 			} else {
 				footer(period: header.footerPeriod)
 			}
@@ -1574,13 +1574,13 @@ private struct WidgetFooter: View {
 		let source = entry.kind == .quota ? nil : entry.snapshot?.generatedAt
 		guard let generatedAt = source,
 			let generated = WidgetTimelinePolicy.date(generatedAt),
-			entry.date.timeIntervalSince(generated) >= 60
+			entry.presentationDate.timeIntervalSince(generated) >= 60
 		else {
 			return nil
 		}
 		let formatter = RelativeDateTimeFormatter()
 		formatter.unitsStyle = style
-		return formatter.localizedString(for: generated, relativeTo: entry.date)
+		return formatter.localizedString(for: generated, relativeTo: entry.presentationDate)
 	}
 }
 
@@ -1732,7 +1732,7 @@ private struct MagnitudeWidgetView: View {
 				label: WidgetCopy.period(WidgetPeriod(rawValue: selected.period) ?? .today),
 				values: [cost(selected), volume(selected)]
 			))
-			SessionScopeLine(row: model.sessionScopeRow, period: model.entry.period, now: model.entry.date)
+			SessionScopeLine(row: model.sessionScopeRow, period: model.entry.period, now: model.now)
 				.padding(.top, 2)
 			HStack(alignment: .bottom, spacing: 5) {
 				Text(trend.items.isEmpty ? "—" : WidgetCopy.text(trend.unitKey))
@@ -1769,7 +1769,7 @@ private struct MagnitudeWidgetView: View {
 				period: WidgetPeriod(rawValue: selected.period) ?? .thirtyDays,
 				volume: volume(selected)
 			)
-			SessionScopeLine(row: model.sessionScopeRow, period: model.entry.period, now: model.entry.date)
+			SessionScopeLine(row: model.sessionScopeRow, period: model.entry.period, now: model.now)
 				.padding(.top, 2)
 			PeriodColumns(items: referencePeriods, showsTokens: false)
 				.frame(maxWidth: 168, alignment: .leading)

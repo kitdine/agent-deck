@@ -239,6 +239,19 @@ struct AgentDeckWidgetEntry: TimelineEntry {
 	let period: WidgetPeriod
 	let quotaSelection: QuotaWidgetSelection
 
+	#if DEBUG
+	var acceptanceInstant: Date?
+	#endif
+
+	var presentationDate: Date {
+		#if DEBUG
+		if let acceptanceInstant { return acceptanceInstant }
+		#endif
+		return date
+	}
+
+	var surfaceModel: WidgetSurfaceModel { WidgetSurfaceModel(entry: self, now: presentationDate) }
+
 	var snapshot: WidgetDesktopSnapshotV1? {
 		guard case let .loaded(snapshot) = outcome else { return nil }
 		return snapshot
@@ -261,8 +274,21 @@ struct AgentDeckWidgetEntry: TimelineEntry {
 	}
 
 	func at(_ date: Date) -> Self {
-		Self(date: date, outcome: outcome, kind: kind, client: client, period: period, quotaSelection: quotaSelection)
+		let entry = Self(date: date, outcome: outcome, kind: kind, client: client, period: period, quotaSelection: quotaSelection)
+		#if DEBUG
+		return entry.withClock(acceptanceInstant)
+		#else
+		return entry
+		#endif
 	}
+
+	#if DEBUG
+	func withClock(_ instant: Date?) -> Self {
+		var copy = self
+		copy.acceptanceInstant = instant
+		return copy
+	}
+	#endif
 
 	init(
 		date: Date,

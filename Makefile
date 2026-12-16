@@ -30,7 +30,7 @@ BIN_LINK ?= /usr/local/bin/agentdeck
 COMPLETION_SHELL ?= auto
 COMPLETION_RC ?=
 
-.PHONY: build build-all release-tag release-archive check-arm64-size check-go-test-runner check-install check-ownership-acceptance check-privacy check-release-distribution check-whitespace install uninstall install-macos-app uninstall-macos-app release-verify clean test test-race vet verify prices-regen check-prices-reproducible test-macos-app build-macos-app build-macos-release package-macos-app check-widget-sandbox check-desktop-refresh-integration check-macos-distribution
+.PHONY: build build-all release-tag release-archive check-arm64-size check-go-test-runner check-install check-ownership-acceptance check-privacy check-release-distribution check-whitespace install uninstall install-macos-app uninstall-macos-app release-verify clean test test-race vet verify prices-regen check-prices-reproducible test-macos-app build-macos-app build-macos-release package-macos-app check-widget-sandbox check-desktop-refresh-integration check-macos-distribution check-macos-widget-acceptance
 
 .PHONY: release-artifact-verify
 
@@ -164,6 +164,15 @@ check-widget-sandbox:
 check-desktop-refresh-integration:
 	@bash scripts/check-desktop-refresh-integration.sh
 
+# Offline stand-ins for the Debug-only Widget acceptance host and its
+# registration check. A stub pluginkit and an in-memory host replace every
+# native service: no desktop session, signing identity, bundle registration or
+# real container is used. The real host (scripts/run-macos-widget-acceptance.sh)
+# is never run here.
+check-macos-widget-acceptance:
+	bash scripts/test-macos-widget-registration.sh
+	python3 -I -B scripts/test-macos-widget-acceptance.py
+
 # Scans tracked and untracked content, not a diff, so a violation already
 # committed stays visible instead of only surfacing in diffs that touch it.
 check-whitespace:
@@ -191,7 +200,7 @@ check-macos-distribution:
 	bash scripts/test-macos-distribution.sh
 	bash scripts/test-cask-migration.sh
 
-release-verify: verify build-all check-arm64-size check-install check-privacy check-widget-sandbox check-release-distribution check-macos-distribution
+release-verify: verify build-all check-arm64-size check-install check-privacy check-widget-sandbox check-macos-widget-acceptance check-release-distribution check-macos-distribution
 
 clean:
 	rm -rf $(DIST_DIR)

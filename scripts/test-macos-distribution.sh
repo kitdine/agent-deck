@@ -708,6 +708,8 @@ gate_plan="$temporary/release-verify-plan.txt"
 make -n -C "$root" release-verify >"$gate_plan" 2>/dev/null
 for expected in \
   scripts/check-widget-sandbox.sh \
+  scripts/test-macos-widget-registration.sh \
+  scripts/test-macos-widget-acceptance.py \
   scripts/test-macos-distribution.sh \
   scripts/test-cask-migration.sh; do
   if ! grep -F "$expected" "$gate_plan" >/dev/null; then

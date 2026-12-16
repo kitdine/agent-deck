@@ -133,7 +133,12 @@ func addPricingAcceptanceCommands(root *cobra.Command, opts *commandOptions) {
 			return nil
 		},
 	}
-	command.AddCommand(newAcceptanceSeedFreshnessCommand(opts), newAcceptancePriceUpdateCommand(opts), newAcceptanceSetClockCommand(opts))
+	command.AddCommand(
+		newAcceptanceSeedFreshnessCommand(opts),
+		newAcceptancePriceUpdateCommand(opts),
+		newAcceptanceSetClockCommand(opts),
+		newAcceptanceSeedPricingCommand(opts),
+	)
 	root.AddCommand(command)
 }
 

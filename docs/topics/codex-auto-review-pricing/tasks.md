@@ -371,8 +371,11 @@ UX 文档的 Draft 对应框架阶段，终版阶段在架构评审之后进行�
     - Swift 下读到时钟文件时 `WidgetSurfaceModel` 用固定时刻而条目日期不变
   - 验收记录
   - 本文「发布说明条目」专节的成员 A 代码块
-- 验证：定向测试（L2）；其余为人工验收，现阶段不执行。执行时遇到系统授权提示、容器已被占用或自动化完成不了的步骤，按
-  architecture §C2 处理。全量测试在评审 PASS 后跑一次，
+- 验证：定向测试（L2）；Widget 验收宿主与注册检查的离线替身测试（L1）用 `make check-macos-widget-acceptance`，即
+  `bash scripts/test-macos-widget-registration.sh` 与 `python3 -I -B scripts/test-macos-widget-acceptance.py`：只用替身
+  `pluginkit` 与内存宿主，不需要桌面会话、签名身份，不注册真实 bundle，也不碰真实状态，CI 的 `desktop` 任务与 `release-verify`
+  都会运行；真实宿主 `scripts/run-macos-widget-acceptance.sh` 只在原生时段运行，不接入 CI。其余为人工验收，现阶段不执行。
+  执行时遇到系统授权提示、容器已被占用或自动化完成不了的步骤，按 architecture §C2 处理。全量测试在评审 PASS 后跑一次，
   或由 CI 代替。发布说明条目为 L0，按专节列出的步骤评审。
 
 ### 6. `catalog-freshness`（成员 B）
@@ -791,6 +794,36 @@ UX 文档的 Draft 对应框架阶段，终版阶段在架构评审之后进行�
 成员 A 条目文本（#5 写入）：
 
 ```text
+## Improvements
+
+- Price a Codex log label as a target model only when the vendor has confirmed that mapping for an interval, the call falls inside that interval, and the call's endpoint and credential are both proven to be within the interval's scope. The model identity table is built in and works offline; AgentDeck does not infer a mapping from public statements, context-window size or the number of local calls.
+- `codex-auto-review` is the only entry in the table and its identity is not confirmed (`display_name`), with no confirmed interval. Calls with this label that the Guardian free rule does not cover, that is calls before 2026-10-06 07:13 UTC or on an API key or third-party route, stay unpriced, but their reason changes from "no price for this model" to "model not confirmed" (`model_mapping_unproven`). The Guardian free rule, which prices other Codex Guardian calls from 2026-10-06 07:13 UTC at $0, the quota-sample exclusion and the route judgment are unchanged.
+- Show the pricing basis and the reason a call is unpriced on every surface:
+  - Invocation detail in `session show <id> --tokens` and in the interactive session viewer adds a `MODEL MAPPING` field whenever the identity table was used to judge the call or a per-response model record differs from the logged label; calls priced at $0 by the Guardian free rule do not show it. When a confirmed mapping applies, `PRICE RULE` also lists the confirmed interval ID and its source.
+  - `usage stats` and `usage summary` show a `MAPPED` line for each mapping group and an `UNPRICED` line that lists every unpriced model, with a reason phrase where the reason is known. The `UNPRICED` line is not affected by `usage stats --top`.
+  - `price list <label>` explains the identity-table entry for that label, and `price status` shows a `model identities` line.
+  - The menu-bar attribution page shows the mapping basis and the unpriced reasons in the "by model" hover.
+  - When mappings exist, the medium Widget's coverage label shows the mapped count and, when any call is unpriced, the unpriced count, and the large Widget shows a pricing-basis note that lists each mapping and the reason for unpriced calls. Without mappings, the large Widget's unpriced-identifier note adds the reason after the identifier name. The small Widget is unchanged.
+- New JSON fields:
+  - `model_resolution` in the invocation pricing of `session show <id> --tokens`.
+  - `mapped_models` on `usage stats` and `usage summary`, and `unpriced_models` on `usage summary`. The `unpriced_models` entries of both reports gain `unmapped_unpriced_calls` and `unmapped_reasons`.
+  - `data.model_identities` on `price status`, and top-level `identities` in the `price list <label>` envelope.
+  - In the desktop snapshot, model pricing rows gain `mappings`, `unmapped_unpriced_calls` and `unmapped_reasons`, and the Widget pricing items gain `mapped_identifiers` and `unpriced_reasons`.
+- Existing reason fields, such as `reasons`, `missing_components` and the model pricing rows' `unpriced_reasons`, can carry two new codes: `model_mapping_unproven` and `model_experimental`.
+
+## Upgrade and Compatibility
+
+- Pricing is computed when a report is read. Stored events are not rewritten, and neither the schema nor the usage parser version changes. The identity table's digest is part of the compiled pricing version, so desktop caches and derived reports are recomputed after the upgrade.
+- JSON and desktop fields are only added. Older apps and Widgets ignore the new fields, and the menu bar of an older app shows the new reason codes as "Some calls have no price".
+- Apart from the reason change above, amounts, pricing status and quota eligibility are expected to stay the same. This is confirmed by measurement on an isolated copy of real data, not assumed.
+- Going back to an older version needs no extra step: no new data is persisted, and the older version recomputes caches written under a different compiled pricing version.
+
+## Known Limitations
+
+- Until the vendor confirms an interval, `codex-auto-review` calls that the Guardian free rule does not cover remain unpriced.
+- The identity table is built into the program and changes only with a release. AgentDeck does not read it from a user directory.
+- Codex logs record no credential bound to an individual response, so even after a confirmed interval exists, a Codex call needs that evidence to match it.
+- Codex transcripts record neither service tier, endpoint nor region, so Codex API-equivalent cost shows a reference amount or stays unavailable.
 ```
 
 成员 B 条目文本（#8 写入）：

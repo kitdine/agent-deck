@@ -252,6 +252,9 @@ jobs:
       - name: Check the widget sandbox boundary
         if: ${{ needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true' }}
         run: make check-widget-sandbox
+      - name: Check the Widget acceptance host offline
+        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true' }}
+        run: make check-macos-widget-acceptance
       - name: Check desktop refresh integration contract
         if: ${{ needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true' }}
         env:

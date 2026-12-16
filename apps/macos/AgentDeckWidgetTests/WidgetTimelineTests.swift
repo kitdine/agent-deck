@@ -5,6 +5,37 @@ import XCTest
 import WidgetKit
 
 final class WidgetTimelineTests: XCTestCase {
+	#if DEBUG
+	func testAcceptanceClockOnlyMovesPresentation() throws {
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+		let original = NSTimeZone.default
+		defer {
+			NSTimeZone.default = original
+			try? FileManager.default.removeItem(at: directory)
+		}
+		let loader = WidgetSnapshotLoader(reader: WidgetSnapshotReader(directoryURL: directory))
+		let wall = Date(timeIntervalSince1970: 1_700_000_000)
+		func load() -> AgentDeckWidgetEntry {
+			loader.entry(kind: .trust, client: .all, period: .today, now: wall)
+		}
+		XCTAssertEqual(load().surfaceModel.now, wall)
+		let path = directory.appendingPathComponent("acceptance-clock.json")
+		let payload = #"{"schema_version":1,"now":"2027-01-02T12:00:00Z","time_zone":"UTC"}"#
+		try Data(payload.utf8).write(to: path)
+		let entry = load()
+		let fixed = try XCTUnwrap(WidgetTimelinePolicy.date("2027-01-02T12:00:00Z"))
+		XCTAssertEqual(entry.date, wall)
+		XCTAssertEqual(entry.surfaceModel.now, fixed)
+		XCTAssertEqual(entry.at(wall.addingTimeInterval(60)).surfaceModel.now, fixed)
+		XCTAssertEqual(NSTimeZone.default.secondsFromGMT(for: fixed), 0)
+		try Data("{}".utf8).write(to: path)
+		XCTAssertEqual(load().outcome, .failed(.unreadable(category: .decode)))
+		try FileManager.default.removeItem(at: path)
+		XCTAssertEqual(load().surfaceModel.now, wall)
+	}
+	#endif
+
 	func testLargeCodexPlanFallbackAndScopedAssociation() throws {
 		let now = try XCTUnwrap(WidgetTimelinePolicy.date("2026-08-13T10:00:00Z"))
 		let plans: [(Any?, String?)] = [

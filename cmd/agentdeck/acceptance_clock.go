@@ -43,6 +43,9 @@ func init() {
 	}
 	home := root.Name()
 	clock, location, err := readAcceptanceClock(root)
+	if err == nil {
+		_, err = loadPricingAcceptanceIdentities(root)
+	}
 	_ = root.Close()
 	if err == nil && clock != nil {
 		// An explicit executable lets the scan client carry CacheNow to a

@@ -97,6 +97,7 @@ type codexPricingCursor struct {
 	Tier     string `json:"tier,omitempty"`
 	Guardian bool   `json:"guardian,omitempty"`
 	ChatGPT  bool   `json:"chatgpt,omitempty"`
+	acceptanceCredentialCursor
 }
 
 func (c *codexPricingCursor) observeSettings(payload map[string]any) {
@@ -109,6 +110,7 @@ func (c *codexPricingCursor) observeSettings(payload map[string]any) {
 	provider := stringValue(settings, "model_provider_id")
 	c.ChatGPT = stringValue(settings, "auth_mode") == "chatgpt" ||
 		requiresAuth && (provider == "" || provider == "openai" || provider == "official")
+	c.observeAcceptanceCredential(settings)
 }
 
 func (c codexPricingCursor) facts(facts *RequestFacts, at, version string) *RequestFacts {
@@ -119,8 +121,9 @@ func (c codexPricingCursor) facts(facts *RequestFacts, at, version string) *Requ
 		facts = &RequestFacts{Source: "codex_jsonl", ProducerVersion: version, ObservedAt: at, Association: "rollout_settings"}
 	}
 	facts.ExecutedTier = c.Tier
-	if c.Guardian || c.ChatGPT {
-		facts.Pricing = &RequestPricingEvidence{ChatGPT: c.ChatGPT}
+	channel := c.acceptanceChannel()
+	if c.Guardian || c.ChatGPT || channel != "" {
+		facts.Pricing = &RequestPricingEvidence{ChatGPT: c.ChatGPT, Channel: channel}
 		if c.Guardian {
 			facts.Pricing.Activity = "guardian_approval"
 		}
