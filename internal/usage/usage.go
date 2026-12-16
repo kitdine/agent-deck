@@ -1166,7 +1166,7 @@ func (s *Service) scanFileWithFailures(ctx context.Context, entry InventoryEntry
 	if err != nil {
 		return prepared.r, err
 	}
-	if entry.native != nil || ingest.IsAntigravitySourceIdentity(prepared.checkpoint.identity) {
+	if prepared.touchesAntigravity() {
 		writer := usageWriter{s: s, ctx: ctx, failures: failures}
 		defer writer.abort()
 		settled, writeErr := writer.write(prepared, false)
@@ -1270,6 +1270,14 @@ func (p *preparedSource) sourceThreads() []string {
 
 func newSourceStats() map[string]int {
 	return map[string]int{"imported": 0, "updated": 0, "ignored_non_usage": 0, "unsupported_usage": 0, "malformed": 0, "source_resets": 0, "replaced": 0, "unsupported": 0}
+}
+
+// Discovery can report a different client for a path from an earlier home.
+// Protect a native checkpoint even when the current source looks unrelated.
+func (p *preparedSource) touchesAntigravity() bool {
+	checkpoint := p.checkpoint
+	return p.entry.native != nil || ingest.IsAntigravitySourceIdentity(checkpoint.identity) ||
+		(checkpoint.found && checkpoint.proofType != "null")
 }
 
 func (p *preparedSource) validate() error {
@@ -2666,6 +2674,8 @@ func (s *Service) retainMissingSource(ctx context.Context, path string) error {
 	return err
 }
 
+const nativeUsageCheckpointSQL = "(identity GLOB 'agy:*' OR antigravity_proof IS NOT NULL)"
+
 const retainMissingSQL = `UPDATE usage_source_files SET changed_at=-1,antigravity_proof=NULL WHERE path=? AND changed_at>=0`
 
 // A native conversation held behind a root issue (including a deferred
@@ -2712,8 +2722,16 @@ func (s *Service) retainMissing(ctx context.Context, path string, validate func(
 		return false, err
 	}
 	defer w.abort()
-	if w.unverified() && ingest.SourceClient(s.Home, path) == ingest.Antigravity {
-		return false, nil
+	if w.unverified() {
+		if ingest.SourceClient(s.Home, path) == ingest.Antigravity {
+			return false, nil
+		}
+		// The current inventory may not recognize a checkpoint from a previous home.
+		var native bool
+		err := w.tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM usage_source_files WHERE path=? AND "+nativeUsageCheckpointSQL+")", path).Scan(&native)
+		if err != nil || native {
+			return false, err
+		}
 	}
 	if err := w.mark(path); err != nil {
 		return false, err
@@ -2784,13 +2802,12 @@ func (s *Service) finishMissingSources(ctx context.Context, inventory Inventory)
 	tx := w.tx
 	// Rows that carry or could carry a proof stay pending on a connection that
 	// proves nothing.
-	const proofRows = "(identity GLOB 'agy:*' OR antigravity_proof IS NOT NULL)"
 	retire := `UPDATE usage_source_files SET changed_at=-2,antigravity_proof=NULL WHERE changed_at=-1`
 	if w.unverified() {
-		retire += " AND NOT " + proofRows
+		retire += " AND NOT " + nativeUsageCheckpointSQL
 		delete(hidden, ingest.Antigravity)
 	} else if w.guard != nil {
-		rows, err := tx.QueryContext(ctx, "SELECT path FROM usage_source_files WHERE changed_at=-1 AND "+proofRows)
+		rows, err := tx.QueryContext(ctx, "SELECT path FROM usage_source_files WHERE changed_at=-1 AND "+nativeUsageCheckpointSQL)
 		if err != nil {
 			return err
 		}

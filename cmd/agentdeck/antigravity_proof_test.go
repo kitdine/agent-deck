@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
+	"github.com/kitdine/agent-deck/internal/output"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
@@ -299,5 +303,222 @@ func TestAntigravityProofWatchCommittedSession(t *testing.T) {
 			}
 			checkProofUsage(t, state, 311, 1)
 		})
+	}
+}
+
+func TestAntigravityProofExcludeWaitsForBorrow(t *testing.T) {
+	const childState = "AGENTDECK_TEST_PROOF_EXCLUDE_STATE"
+	excludeArgs := func(state string) []string {
+		return []string{"--state-dir", state, "--format", "json", "session", "exclude", "--kind", "client", "--value", "antigravity"}
+	}
+	if state := os.Getenv(childState); state != "" {
+		start := time.Now()
+		err := run(excludeArgs(state), nil, &bytes.Buffer{})
+		var busy *store.ErrLockContention
+		if !errors.Is(err, store.ErrStateBusy) || !errors.As(err, &busy) || busy.Resource != "scan" || busy.Reason != string(store.LockReasonLive) {
+			t.Fatalf("exclude must time out on the borrower's scan lock, got %v", err)
+		}
+		if time.Since(start) < 5*time.Second {
+			t.Fatal("exclude failed without waiting for the scan lock")
+		}
+		cmd := newRootCommand(nil, &bytes.Buffer{})
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		cmd.SetContext(ctx)
+		cmd.SetArgs(excludeArgs(state))
+		if err := cmd.Execute(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled exclude did not return context cancellation: %v", err)
+		}
+		return
+	}
+
+	ctx := t.Context()
+	home, state := t.TempDir(), t.TempDir()
+	withTestHome(t, home)
+	state, err := filepath.EvalSymlinks(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	native := fixture.Roots(t, home)[0]
+	fixture.Row(t, fixture.Summary(t, native, true), "proof", "", "")
+	fixture.Log(t, native, "proof", platform.AntigravityPrimaryLog, fixture.Planner(1, 11, `,"text":"Lender"`))
+	proofWatch(t, state, "usage,session", 2, nil)
+	sources, err := ingest.Discover(home)
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("discover lending source: count=%d err=%v", len(sources), err)
+	}
+	lock, err := store.AcquireScanLock(ctx, state, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	core, err := store.Open(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	index, err := store.OpenSessions(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	round := store.NewAntigravityProofRound(ctx, state, store.AntigravityProofAccess{
+		Usage: core, Session: index, AllWriters: true,
+		UsageFailures: ingest.NewFailureCache(nil), SessionFailures: ingest.NewFailureCache(nil),
+	})
+	if round == nil {
+		t.Fatal("borrower's proof round refused")
+	}
+	defer round.Close()
+	lenderProof := func() []byte {
+		t.Helper()
+		var proof []byte
+		if err := index.DB.QueryRowContext(ctx, "SELECT antigravity_proof FROM session_sources WHERE source_path=?", sources[0].Path).Scan(&proof); err != nil {
+			t.Fatal(err)
+		}
+		return proof
+	}
+	before := lenderProof()
+	candidate := round.Prepare(ctx, ingest.AntigravityProofUsage, sources[0])
+	if len(before) == 0 || candidate.Lender() == nil {
+		t.Fatal("session proof is not eligible to lend")
+	}
+	publication, err := candidate.BeginBorrow(ctx, core.DB, func(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		tx, err := conn.BeginTx(ctx, nil)
+		return tx, func() { _ = conn.Close() }, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer publication.Rollback()
+	if _, err := publication.Tx.ExecContext(ctx, "UPDATE usage_source_files SET modified_at=71 WHERE path=?", sources[0].Path); err != nil {
+		t.Fatal(err)
+	}
+
+	// BeginBorrow has finished its final lender SELECT. Hold this real usage
+	// transaction and scan lock open until the competing CLI process returns.
+	childCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	child := exec.CommandContext(childCtx, os.Args[0], "-test.run=^TestAntigravityProofExcludeWaitsForBorrow$")
+	child.Env = append(os.Environ(), childState+"="+state)
+	out, childErr := child.CombinedOutput()
+	if !bytes.Equal(lenderProof(), before) {
+		t.Error("exclude revoked the lender while its borrower was paused before commit")
+	}
+	if childErr != nil {
+		t.Fatalf("competing exclude: %v: %s", childErr, out)
+	}
+	if err := publication.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var modified int
+	if err := core.DB.QueryRowContext(ctx, "SELECT modified_at FROM usage_source_files WHERE path=?", sources[0].Path).Scan(&modified); err != nil || modified != 71 {
+		t.Fatalf("borrowed usage transaction did not commit: %d, %v", modified, err)
+	}
+	round.Close()
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(excludeArgs(state), nil, &bytes.Buffer{}); err != nil {
+		t.Fatalf("exclude after borrowing finished: %v", err)
+	}
+	if len(lenderProof()) != 0 {
+		t.Fatal("successful exclude did not revoke the session proof")
+	}
+}
+
+func TestAntigravityProofRebuildRefusalSkipsCLIFinalization(t *testing.T) {
+	ctx := t.Context()
+	home, state := t.TempDir(), t.TempDir()
+	withTestHome(t, home)
+	native := fixture.Roots(t, home)[0]
+	fixture.Row(t, fixture.Summary(t, native, true), "proof", "", "")
+	path := fixture.Log(t, native, "proof", platform.AntigravityPrimaryLog, fixture.Planner(1, 11, `,"text":"Native"`))
+
+	core, err := store.Open(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	index, err := store.OpenSessions(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+
+	const checkpointKey = "watch.fingerprint.session"
+	const failureKey = "scan.source_failures.session"
+	const checkpoint = "prior-session-checkpoint"
+	if err := core.SetSetting(ctx, checkpointKey, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	// Normal finalization would drop a failure for a source absent from this inventory.
+	missing := ingest.Source{Client: ingest.Antigravity, Path: filepath.Join(home, "removed", platform.AntigravityPrimaryLog), Identity: "prior-generation"}
+	failures := ingest.NewFailureCache(nil)
+	failures.Remember(missing, ingest.SourceFailure(missing, ingest.ErrSourceChanged), home, true)
+	if err := core.SaveSourceFailures(ctx, ingest.ConsumerSession, failures, []ingest.Source{missing}); err != nil {
+		t.Fatal(err)
+	}
+	expectedFailure, found, err := core.Setting(ctx, failureKey)
+	if err != nil || !found || expectedFailure == "" {
+		t.Fatalf("seed failure setting: found=%t err=%v", found, err)
+	}
+
+	// Normal projection would remove this stale OTel row. Normal classification
+	// would add a derived origin for the unrelated, still indexed session.
+	const retained = "retained-codex"
+	if err := session.ReplaceDocuments(ctx, index.DB, "codex", retained, []session.Document{
+		{Client: "codex", SessionID: retained, EventAt: fixture.At, Kind: "user_prompt", Text: "Retained"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const stale = "stale-otel"
+	if err := session.ProjectTelemetrySessions(ctx, index.DB, []session.TelemetrySession{
+		{Client: "codex", SessionID: stale, FirstAt: fixture.At, LastAt: fixture.At},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rebuild := rebuildSessionIndex
+	t.Cleanup(func() { rebuildSessionIndex = rebuild })
+	rebuildSessionIndex = func(_ context.Context, _ *sql.DB, _ string, options session.ScanOptions) (session.ScanResult, error) {
+		for _, source := range options.PreparedSources {
+			if source.Path == path && source.Client == ingest.Antigravity {
+				return session.ScanResult{}, fmt.Errorf("%w: %w", session.ErrRebuildUnverified,
+					ingest.SourceProofFailure(source, store.ErrAntigravityProofUnavailable))
+			}
+		}
+		t.Fatalf("CLI did not discover the synthetic Antigravity source")
+		return session.ScanResult{}, nil
+	}
+
+	var out, stderr bytes.Buffer
+	if code := execute([]string{"--state-dir", state, "--format", "json", "session", "rebuild"}, nil, &out, &stderr); code != 0 {
+		t.Fatalf("session rebuild: exit=%d stdout=%q stderr=%q", code, &out, &stderr)
+	}
+	var envelope output.Envelope
+	const warning = `transcript "transcript.jsonl": source_proof_unverifiable`
+	if err := json.Unmarshal(out.Bytes(), &envelope); err != nil || !envelope.Partial || envelope.Error != nil ||
+		len(envelope.Warnings) != 1 || envelope.Warnings[0] != warning {
+		t.Fatalf("session rebuild refusal: %s (%v)", &out, err)
+	}
+	for key, expected := range map[string]string{checkpointKey: checkpoint, failureKey: expectedFailure} {
+		got, found, err := core.Setting(ctx, key)
+		if err != nil || !found || got != expected {
+			t.Errorf("refused rebuild changed %s: found=%t value=%q err=%v", key, found, got, err)
+		}
+	}
+	var projected, classified bool
+	if err := index.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM session_sources WHERE source_path=?)",
+		session.TelemetrySourcePath("codex", stale)).Scan(&projected); err != nil || !projected {
+		t.Errorf("refused rebuild ran telemetry projection: stale row retained=%t err=%v", projected, err)
+	}
+	if err := core.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM session_origins WHERE client='codex' AND session_id=?)",
+		retained).Scan(&classified); err != nil || classified {
+		t.Errorf("refused rebuild ran source classification: derived row present=%t err=%v", classified, err)
 	}
 }

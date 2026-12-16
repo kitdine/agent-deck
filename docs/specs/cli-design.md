@@ -2421,8 +2421,13 @@ Routine session scans use the same independent
 Explicit `session rebuild` reads the selected log as a first observation. It
 can rebuild from a torn rewrite with recognizable records and leaves the
 prior documents and cursor for a source it cannot read. Restoring such a
-failed source clears its exchangeable proof. Neither the rebuild nor recovery
-of a sibling log's missing steps can establish a clean rewrite for the usage
+failed source clears its exchangeable proof. If the rebuild transaction cannot
+verify its connection, any discovered Antigravity source or stored Antigravity
+checkpoint, proof, or projection blocks the entire rebuild before deletion.
+The command retains the previous index and failure records and reports
+`source_proof_unverifiable`. An index with no such sources or rows can still
+rebuild. Neither the rebuild nor recovery of a sibling log's missing steps
+can establish a clean rewrite for the usage
 index. Session scanning contributes no lines to the usage count.
 
 Codex session identity accepts canonical `session_meta.payload.id` before legacy
@@ -4044,8 +4049,11 @@ because native client configuration is still external filesystem state.
 
 The database uses WAL. One state root permits only one migration, provider
 switch, extension mutation, restore, or rebuild at a time. Reads may run while
-short scan transactions commit. Locks time out with `state_busy`; processes are
-never killed to acquire a lock. After a core open fails to acquire its state
+short scan transactions commit. `session exclude` and `session purge-index`
+wait for the scan lock before taking the state lock, so exclusion cannot
+revoke a proof while a concurrent scan borrows it. Each lock wait is bounded
+to five seconds and is cancellable. Locks time out with `state_busy`; processes
+are never killed to acquire a lock. After a core open fails to acquire its state
 lock, a bounded, source-read-only schema probe may establish a committed future
 version. That definite condition takes precedence as `schema_ahead`; a supported,
 missing, malformed, changing or otherwise inconclusive source preserves the

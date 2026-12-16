@@ -941,9 +941,14 @@ Antigravity 会话以 `(antigravity, conversation_id)` 为键，只把 `USER_INP
 临时消息、工具参数、结果和命令都不进入索引，会话正文不进入核心库。项目取摘要中的本机
 `file://` `workspace_uris` 与 `project_id`，标题和预览经确认用户可见后才显示。
 `session exclude --kind client --value antigravity` 只改变索引，不删除原生文件或历史用量。
+`session exclude` 与 `session purge-index` 都先取扫描锁，再取状态锁。每把锁最多等五秒，
+超时返回 `state_busy`，并指出占用的资源是 `scan` 或 `state`。取消命令会中止等待。
 普通会话扫描与用量各自验证日志、分别提交。`session rebuild` 按首次读取处理选中的日志，
 有可识别记录时可由带破损行的改写重建会话。只有残片而没有可识别记录时，保留旧文档并
-报告来源失败。重建不会替用量解除拒收，会话扫描也不计入用量的 `malformed`。
+报告来源失败。连接身份无法核验且有 Antigravity 来源或已存索引行时，整个会话重建在清理前
+中止，保留原索引和失败记录，并报告 `source_proof_unverifiable`。请重试 `session rebuild`。
+没有 Antigravity 来源和已存行的索引仍可重建。重建不会替用量解除拒收，会话扫描也不计入
+用量的 `malformed`。
 
 `session purge-index` 仅清除 session watch checkpoint，不影响 usage/extension checkpoint；
 下次 session watch 会 bootstrap 重建索引。Codex、Claude、Antigravity 任意两端有同一 ID

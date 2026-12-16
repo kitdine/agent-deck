@@ -59,6 +59,13 @@ func TestScanReportsUnverifiableAntigravityConnection(t *testing.T) {
 	if strings.Contains(buffer.String(), explanation) {
 		t.Fatalf("ordinary unreadable source reported a database connection problem: %s", buffer.String())
 	}
+	buffer.Reset()
+	if err := writeEnvelope(&buffer, "text", "session.rebuild", nil, true, warnings); err != nil {
+		t.Fatal(err)
+	}
+	if text := buffer.String(); !strings.Contains(text, "The session index was preserved. Retry session rebuild.") || strings.Contains(text, explanation) {
+		t.Fatalf("unexpected refused rebuild text: %s", text)
+	}
 }
 
 func TestScanTracingPreservesStdoutAndRedactsSources(t *testing.T) {

@@ -17,7 +17,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1341,9 +1340,6 @@ func removeMissingWithRound(ctx context.Context, db *sql.DB, home string, seen m
 	defer w.abort()
 	held := ""
 	mark := func(path string) error {
-		if w.unverified() {
-			return errRemovalUnverified
-		}
 		held = path
 		return w.mark(path)
 	}
@@ -1353,7 +1349,7 @@ func removeMissingWithRound(ctx context.Context, db *sql.DB, home string, seen m
 		if err := w.begin(); err != nil {
 			return err
 		}
-		removed, err := removeMissingGuarded(ctx, w.tx, home, seen, mark, failures)
+		removed, err := removeMissingGuarded(ctx, w.tx, home, seen, w.unverified(), mark, failures)
 		if err == nil {
 			if err := w.commit(); err != nil {
 				return err
@@ -1408,20 +1404,22 @@ func FinalizeInventoryWithRound(ctx context.Context, db *sql.DB, home string, so
 // see. Discovery can miss a source that switches names while its directory is
 // read, so each path is checked again before its text goes.
 func removeMissingSourcesExec(ctx context.Context, executor sessionExecutor, home string, seen map[string]bool) error {
-	_, err := removeMissingGuarded(ctx, executor, home, seen, nil, nil)
+	_, err := removeMissingGuarded(ctx, executor, home, seen, false, nil, nil)
 	return err
 }
 
-// errRemovalUnverified keeps one missing native source for a later round.
-var errRemovalUnverified = errors.New("removal needs a proven connection")
-
-func removeMissingGuarded(ctx context.Context, executor sessionExecutor, home string, seen map[string]bool, mark func(string) error, failures *ingest.FailureCache) ([]string, error) {
-	missing, err := fileSourcePaths(ctx, executor, func(path string) bool {
+func removeMissingGuarded(ctx context.Context, executor sessionExecutor, home string, seen map[string]bool, unverified bool, mark func(string) error, failures *ingest.FailureCache) ([]string, error) {
+	missing, err := fileSourcePaths(ctx, executor, func(path string, nativeCheckpoint bool) bool {
 		if seen[path] {
 			return false
 		}
-		if failures != nil && ingest.SourceClient(home, path) == ingest.Antigravity {
+		// A checkpoint from a previous home may have no client in this inventory.
+		native := ingest.SourceClient(home, path) == ingest.Antigravity
+		if native || unverified && nativeCheckpoint {
 			failures.PreserveUnconfirmedRemoval(path)
+			if unverified {
+				return false
+			}
 		}
 		return ingest.DiscoveredSourceGone(home, path, seen, os.Stat)
 	})
@@ -1429,21 +1427,16 @@ func removeMissingGuarded(ctx context.Context, executor sessionExecutor, home st
 		return nil, err
 	}
 	var native []string
-	removable := missing[:0]
 	for _, path := range missing {
 		if ingest.SourceClient(home, path) == ingest.Antigravity {
 			if mark != nil {
-				if err := mark(path); errors.Is(err, errRemovalUnverified) {
-					continue
-				} else if err != nil {
+				if err := mark(path); err != nil {
 					return nil, err
 				}
 			}
 			native = append(native, path)
 		}
-		removable = append(removable, path)
 	}
-	missing = removable
 	var proof *ingest.AntigravityDeletionProof
 	if len(native) > 0 {
 		proof = ingest.CaptureAntigravityDeletion(home)
@@ -1458,25 +1451,38 @@ func removeMissingGuarded(ctx context.Context, executor sessionExecutor, home st
 	return missing, issues
 }
 
+const nativeSessionCheckpointSQL = "(identity GLOB 'agy:*' OR antigravity_proof IS NOT NULL)"
+
 // fileSourcePaths lists the selected registered sources that are files.
-func fileSourcePaths(ctx context.Context, executor sessionExecutor, selected func(string) bool) ([]string, error) {
-	rows, err := executor.QueryContext(ctx, "SELECT source_path FROM session_sources WHERE identity != ? AND substr(source_path,1,5) != 'otel:'", replaceDocumentsSourceIdentity)
+func fileSourcePaths(ctx context.Context, executor sessionExecutor, selected func(string, bool) bool) ([]string, error) {
+	rows, err := executor.QueryContext(ctx, "SELECT source_path,"+nativeSessionCheckpointSQL+
+		" FROM session_sources WHERE identity != ? AND substr(source_path,1,5) != 'otel:'", replaceDocumentsSourceIdentity)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var paths []string
+	type checkpoint struct {
+		path   string
+		native bool
+	}
+	var checkpoints []checkpoint
 	for rows.Next() {
-		var path string
-		if err = rows.Scan(&path); err != nil {
+		var row checkpoint
+		if err = rows.Scan(&row.path, &row.native); err != nil {
 			return nil, err
 		}
-		paths = append(paths, path)
+		checkpoints = append(checkpoints, row)
 	}
 	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, err
 	}
-	return slices.DeleteFunc(paths, func(path string) bool { return !selected(path) }), nil
+	var paths []string
+	for _, row := range checkpoints {
+		if selected(row.path, row.native) {
+			paths = append(paths, row.path)
+		}
+	}
+	return paths, nil
 }
 
 // deleteSources removes every document, metadata row and registry entry of
@@ -2411,6 +2417,10 @@ func excluded(ctx context.Context, executor sessionExecutor, m Metadata) (bool, 
 	}
 	return false, rows.Err()
 }
+
+// ErrRebuildUnverified means the entire rebuild stopped before changing the index.
+var ErrRebuildUnverified = errors.New("session rebuild requires a verified connection for Antigravity")
+
 func Rebuild(ctx context.Context, db *sql.DB, home string) (ScanResult, error) {
 	return RebuildWithOptions(ctx, db, home, ScanOptions{})
 }
@@ -2433,9 +2443,18 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 	}
 	defer w.abort()
 	tx := w.tx
+	paths, err := sessionSources(home, options.PreparedSources)
+	if err != nil {
+		return ScanResult{}, err
+	}
+	if w.unverified() {
+		if err := refuseUnverifiedRebuild(ctx, tx, paths); err != nil {
+			return ScanResult{}, err
+		}
+	}
 	if w.publication != nil {
 		// DELETE also revokes checkpoints for no-longer-discovered sources.
-		rows, err := tx.QueryContext(ctx, "SELECT source_path FROM session_sources WHERE substr(identity,1,4)='agy:' OR antigravity_proof IS NOT NULL")
+		rows, err := tx.QueryContext(ctx, "SELECT source_path FROM session_sources WHERE "+nativeSessionCheckpointSQL)
 		if err != nil {
 			return ScanResult{}, err
 		}
@@ -2454,10 +2473,6 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 		}
 	}
 	if _, err := tx.ExecContext(ctx, searchTextChanged+"DELETE FROM session_documents; DELETE FROM session_metadata; DELETE FROM session_sources; DELETE FROM session_fact_progress"); err != nil {
-		return ScanResult{}, err
-	}
-	paths, err := sessionSources(home, options.PreparedSources)
-	if err != nil {
 		return ScanResult{}, err
 	}
 	var sourceErrors error
@@ -2502,7 +2517,7 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 	}
 	// The index before this transaction still holds the sources to keep.
 	var nativeRemovals, unconfirmedRemovals []string
-	kept, err := fileSourcePaths(ctx, db, func(path string) bool {
+	kept, err := fileSourcePaths(ctx, db, func(path string, _ bool) bool {
 		keep := unread[path] || !rebuilt[path] && !ingest.DiscoveredSourceGone(home, path, unread, os.Stat)
 		if !unread[path] && !rebuilt[path] && ingest.SourceClient(home, path) == ingest.Antigravity {
 			if keep {
@@ -2554,6 +2569,31 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 		options.Failures.Clear(path)
 	}
 	return result, sourceErrors
+}
+
+// Rebuild clears the whole index, so a native checkpoint or projection that
+// discovery missed requires verification just as much as an incoming source.
+func refuseUnverifiedRebuild(ctx context.Context, tx *sql.Tx, paths []source) error {
+	refuse := func(src ingest.Source) error {
+		return fmt.Errorf("%w: %w", ErrRebuildUnverified, ingest.SourceProofFailure(src, store.ErrAntigravityProofUnavailable))
+	}
+	for _, src := range paths {
+		if src.client == ingest.Antigravity {
+			return refuse(src.observed())
+		}
+	}
+	var path string
+	err := tx.QueryRowContext(ctx, `SELECT source_path FROM session_sources WHERE `+nativeSessionCheckpointSQL+`
+UNION ALL SELECT source_path FROM session_metadata WHERE client=?
+UNION ALL SELECT source_path FROM session_documents WHERE client=?
+LIMIT 1`, ingest.Antigravity, ingest.Antigravity).Scan(&path)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return refuse(ingest.Source{Path: path, Client: ingest.Antigravity})
 }
 
 // restoreSources copies the committed rows of paths into tx, which deleted them.

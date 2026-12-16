@@ -237,7 +237,7 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 			}
 		}
 		err := w.beginSource(p)
-		if err == nil && (p.entry.native != nil || ingest.IsAntigravitySourceIdentity(p.checkpoint.identity)) {
+		if err == nil && p.touchesAntigravity() {
 			err = w.mark(p.entry.Path)
 		}
 		current := true
@@ -344,7 +344,7 @@ func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed
 func (w *usageWriter) unverified() bool { return unverifiedBatch(w.guard) }
 
 func (w *usageWriter) publish(p *preparedSource) error {
-	if p.entry.native != nil && w.unverified() {
+	if w.unverified() && p.touchesAntigravity() {
 		return ingest.SourceProofFailure(p.entry.source(), store.ErrAntigravityProofUnavailable)
 	}
 	if p.unchanged {

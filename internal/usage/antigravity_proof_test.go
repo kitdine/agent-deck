@@ -40,7 +40,12 @@ func physicalTempDir(t *testing.T) string {
 
 func newUsageProofLog(t *testing.T, data string) usageProofLog {
 	t.Helper()
-	ctx, state, home := t.Context(), physicalTempDir(t), t.TempDir()
+	return newUsageProofLogInHome(t, data, t.TempDir())
+}
+
+func newUsageProofLogInHome(t *testing.T, data, home string) usageProofLog {
+	t.Helper()
+	ctx, state := t.Context(), physicalTempDir(t)
 	lock, err := store.AcquireScanLock(ctx, state, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -1188,4 +1193,56 @@ func TestAntigravityProofUsageUnverifiedRevocation(t *testing.T) {
 	if err := l.s.revokeHeldProofs(t.Context(), held); err != nil || l.raw(t) != nil {
 		t.Fatalf("held proof kept: %v", err)
 	}
+}
+
+func TestAntigravityProofUsageUnverifiedRemovalFromOtherHome(t *testing.T) {
+	l := newUsageProofLog(t, fixture.Planner(1, 11, ""))
+	l.scan(t)
+	l.turns(t, "2")
+	before, raw := l.checkpoint(t), l.raw(t)
+	if err := os.Remove(l.path); err != nil {
+		t.Fatal(err)
+	}
+	l.s.Home = t.TempDir()
+	if ingest.SourceClient(l.s.Home, l.path) != "" {
+		t.Fatal("fixture path must be outside the current home")
+	}
+	original := unverifiedBatch
+	t.Cleanup(func() { unverifiedBatch = original })
+	unverifiedBatch = func(*store.AntigravityPublication) bool { return true }
+	l.scan(t)
+	if l.checkpoint(t) != before || !bytes.Equal(l.raw(t), raw) {
+		t.Fatal("unverified removal changed a native checkpoint from another home")
+	}
+	l.turns(t, "2")
+}
+
+func TestAntigravityProofUsageUnverifiedReclassifiedSource(t *testing.T) {
+	home := physicalTempDir(t)
+	oldHome := filepath.Join(home, ".codex", "sessions", "previous-home")
+	if err := os.MkdirAll(oldHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l := newUsageProofLogInHome(t, fixture.Planner(1, 11, ""), oldHome)
+	l.scan(t)
+	before, raw := l.checkpoint(t), l.raw(t)
+	if err := os.WriteFile(l.path, []byte(`{"type":"session_meta","payload":{"session_id":"plain"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l.s.Home = home
+	sources, err := l.s.Inventory(t.Context())
+	if err != nil || len(sources.Entries) != 1 || sources.Entries[0].Client != "codex" || sources.Entries[0].Path != l.path {
+		t.Fatalf("existing Antigravity path not rediscovered as Codex: %v", err)
+	}
+	original := unverifiedBatch
+	t.Cleanup(func() { unverifiedBatch = original })
+	unverifiedBatch = func(*store.AntigravityPublication) bool { return true }
+	_, err = l.s.Scan(t.Context())
+	if issues := ingest.SourceIssues(err, home); len(issues) != 1 || issues[0].Reason != ingest.ReasonSourceProofUnverifiable {
+		t.Errorf("unverified reclassified source was not refused: %v", err)
+	}
+	if l.checkpoint(t) != before || !bytes.Equal(l.raw(t), raw) {
+		t.Fatal("unverified reclassified source changed its usage checkpoint or proof")
+	}
+	l.turns(t, "2")
 }

@@ -95,6 +95,8 @@ var newScanProgress = func(stderr io.Writer, quiet bool, scope scanruntime.Scope
 	return &scanProgressOutput{stderr: stderr, quiet: quiet, terminal: usageProgressIsTerminal(stderr), scope: scope, now: time.Now}
 }
 
+var rebuildSessionIndex = session.RebuildWithOptions
+
 var scanRuntimeExecutable = func() string { return "" }
 var scanRuntimeForceLocal = scanRuntimeLocalTestMode
 
@@ -2065,13 +2067,13 @@ func writeScanResult(w io.Writer, format string, scope scanruntime.Scope, result
 			if _, err := fmt.Fprintf(w, "Scan incomplete: %s failed.\n", label); err != nil {
 				return err
 			}
-			return renderSourceWarnings(w, warnings)
+			return renderSourceWarnings(w, "scan", warnings)
 		}
 		if partial {
 			if _, err := fmt.Fprintf(w, "Scan partial: %s. Some sources could not be read.\n", label); err != nil {
 				return err
 			}
-			return renderSourceWarnings(w, warnings)
+			return renderSourceWarnings(w, "scan", warnings)
 		}
 		_, err := fmt.Fprintf(w, "Scan complete: %s.\n", label)
 		return err
@@ -2080,7 +2082,7 @@ func writeScanResult(w io.Writer, format string, scope scanruntime.Scope, result
 	}
 }
 
-func renderSourceWarnings(w io.Writer, warnings []string) error {
+func renderSourceWarnings(w io.Writer, command string, warnings []string) error {
 	if len(warnings) == 0 {
 		return nil
 	}
@@ -2090,6 +2092,10 @@ func renderSourceWarnings(w io.Writer, warnings []string) error {
 	if slices.ContainsFunc(warnings, func(warning string) bool {
 		return strings.HasSuffix(warning, ": "+ingest.ReasonSourceProofUnverifiable)
 	}) {
+		if command == "session.rebuild" {
+			_, err := fmt.Fprintln(w, "AgentDeck could not verify the database connection. The session index was preserved. Retry session rebuild.")
+			return err
+		}
 		_, err := fmt.Fprintln(w, "AgentDeck could not verify the database connection. Affected Antigravity sources were skipped this scan and will be retried automatically.")
 		return err
 	}
@@ -3162,10 +3168,20 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 	show.MarkFlagsMutuallyExclusive("interactive", "all")
 	show.MarkFlagsMutuallyExclusive("interactive", "activity")
 	show.MarkFlagsMutuallyExclusive("interactive", "tokens")
-	exclude := &cobra.Command{Use: "exclude", Args: cobra.NoArgs, RunE: withSessions(func(ctx context.Context, s *store.Store, _ string, _ []string) (any, error) {
+	excludeSessions := withSessions(func(ctx context.Context, s *store.Store, _ string, _ []string) (any, error) {
 		err := session.Exclude(ctx, s.DB, excludeKind, excludeValue)
 		return withTextResource(map[string]any{"excluded": err == nil}, excludeKind+":"+excludeValue), err
-	})}
+	})
+	exclude := &cobra.Command{Use: "exclude", Args: cobra.NoArgs, RunE: func(command *cobra.Command, args []string) error {
+		stateRoot, err := opts.stateRoot()
+		if err != nil {
+			return err
+		}
+		// Exclusion can revoke a proof in use by a scan in another process.
+		return scanruntime.WithMaintenance(command.Context(), stateRoot, 5*time.Second, func(context.Context) error {
+			return excludeSessions(command, args)
+		})
+	}}
 	exclude.Flags().StringVar(&excludeKind, "kind", "", "Exclusion kind")
 	exclude.Flags().StringVar(&excludeValue, "value", "", "Exact exclusion value")
 	_ = exclude.MarkFlagRequired("kind")
@@ -3226,13 +3242,16 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 					return err
 				}
 				var scanErr error
-				data, scanErr = session.RebuildWithOptions(ctx, sessions.DB, home, session.ScanOptions{
+				data, scanErr = rebuildSessionIndex(ctx, sessions.DB, home, session.ScanOptions{
 					PreparedSources: sources, Failures: failures, ProofRound: proofs, Progress: newSessionProgress(opts.stderr, opts.quiet),
 				})
 				if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
 					return scanErr
 				}
 				issues = ingest.SourceIssues(scanErr, home)
+				if errors.Is(scanErr, session.ErrRebuildUnverified) {
+					return nil
+				}
 				fingerprint, err := sessionCheckpointFingerprintFromRaw(ctx, sessions, inventory)
 				if err != nil {
 					return err
@@ -5115,7 +5134,7 @@ func writeUsageEnvelope(w io.Writer, format, command string, data any, partial b
 		return err
 	}
 	if partial && isMutationCommand(command) {
-		return renderSourceWarnings(w, warnings)
+		return renderSourceWarnings(w, command, warnings)
 	}
 	return nil
 }

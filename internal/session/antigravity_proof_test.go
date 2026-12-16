@@ -44,6 +44,11 @@ func physicalTempDir(t *testing.T) string {
 
 func newSessionProofFixture(t *testing.T, name string) *sessionProofFixture {
 	t.Helper()
+	return newSessionProofFixtureInHome(t, name, t.TempDir())
+}
+
+func newSessionProofFixtureInHome(t *testing.T, name, home string) *sessionProofFixture {
+	t.Helper()
 	ctx := t.Context()
 	dir := physicalTempDir(t)
 	lock, err := store.AcquireScanLock(ctx, dir, 0)
@@ -70,7 +75,6 @@ func newSessionProofFixture(t *testing.T, name string) *sessionProofFixture {
 		t.Fatal("round refused")
 	}
 	t.Cleanup(round.Close)
-	home := t.TempDir()
 	root := fixture.Roots(t, home)[0]
 	summary := fixture.Summary(t, root, false)
 	fixture.Row(t, summary, "proof", root, "")
@@ -1350,4 +1354,136 @@ func TestAntigravityProofSessionUnverifiedBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.search(t, "Alpha", 0)
+}
+
+func TestAntigravityProofSessionUnverifiedRebuild(t *testing.T) {
+	f := newSessionProofFixture(t, platform.AntigravityPrimaryLog)
+	initial := f.proof(t)
+	fixture.Log(t, f.root, "proof", platform.AntigravityPrimaryLog, proofStep(2, "Replacement"))
+	src := f.source(t)
+	failures := f.options.Failures
+	failures.Remember(src, ingest.SourceFailure(src, ingest.ErrSourceChanged), f.home, true)
+	beforeFailures := failures.SnapshotForSave([]ingest.Source{src})
+	snapshot := func() [][]string {
+		return [][]string{
+			snapshotSessionRows(t, f.index.DB, "SELECT * FROM session_sources ORDER BY source_path"),
+			snapshotSessionRows(t, f.index.DB, "SELECT * FROM session_documents ORDER BY rowid"),
+			snapshotSessionRows(t, f.index.DB, "SELECT * FROM session_metadata ORDER BY source_path,client,session_id"),
+		}
+	}
+	before := snapshot()
+	restore := unverifiedBatches(t)
+	_, err := RebuildWithOptions(t.Context(), f.index.DB, f.home, f.options)
+	if issues := ingest.SourceIssues(err, f.home); !errors.Is(err, store.ErrAntigravityProofUnavailable) ||
+		len(issues) != 1 || issues[0].Reason != ingest.ReasonSourceProofUnverifiable {
+		t.Errorf("unverified rebuild did not report source_proof_unverifiable: %v", err)
+	}
+	if got := snapshot(); !reflect.DeepEqual(before, got) {
+		t.Error("unverified rebuild changed committed checkpoint, proof bytes, or projections")
+	}
+	if got := failures.SnapshotForSave([]ingest.Source{src}); len(beforeFailures) != 1 || !reflect.DeepEqual(beforeFailures, got) {
+		t.Errorf("unverified rebuild changed failure records: before=%v after=%v", beforeFailures, got)
+	}
+	restore()
+	f.scan(t, true)
+	f.search(t, "Alpha", 0)
+	f.search(t, "Replacement", 1)
+	if bytes.Equal(initial, f.proof(t)) || len(failures.SnapshotForSave([]ingest.Source{src})) != 0 {
+		t.Fatal("verified retry did not publish a fresh proof and settle the failure")
+	}
+}
+
+func TestAntigravityProofSessionUnverifiedRebuildBoundaries(t *testing.T) {
+	t.Run("undiscovered native checkpoint", func(t *testing.T) {
+		f := newSessionProofFixture(t, platform.AntigravityPrimaryLog)
+		if _, err := f.index.DB.Exec(`UPDATE session_sources SET antigravity_proof=NULL;
+			CREATE TRIGGER block_checkpoint_delete BEFORE DELETE ON session_sources
+			BEGIN SELECT RAISE(ABORT, 'rebuild attempted DELETE'); END`); err != nil {
+			t.Fatal(err)
+		}
+		f.options.PreparedSources = []ingest.Source{}
+		unverifiedBatches(t)
+		_, err := RebuildWithOptions(t.Context(), f.index.DB, f.home, f.options)
+		if issues := ingest.SourceIssues(err, f.home); len(issues) != 1 || issues[0].Reason != ingest.ReasonSourceProofUnverifiable {
+			t.Fatalf("undiscovered native checkpoint must refuse rebuild before DELETE: %v", err)
+		}
+	})
+	t.Run("new native source", func(t *testing.T) {
+		f := newSessionProofFixture(t, platform.AntigravityPrimaryLog)
+		if _, err := f.index.DB.Exec("DELETE FROM session_documents; DELETE FROM session_metadata; DELETE FROM session_sources"); err != nil {
+			t.Fatal(err)
+		}
+		unverifiedBatches(t)
+		_, err := RebuildWithOptions(t.Context(), f.index.DB, f.home, f.options)
+		if issues := ingest.SourceIssues(err, f.home); len(issues) != 1 || issues[0].Reason != ingest.ReasonSourceProofUnverifiable {
+			t.Fatalf("new native source must refuse rebuild: %v", err)
+		}
+		f.search(t, "Alpha", 0)
+	})
+	t.Run("codex only", func(t *testing.T) {
+		f := newSessionProofFixture(t, platform.AntigravityPrimaryLog)
+		if _, err := f.index.DB.Exec("DELETE FROM session_documents; DELETE FROM session_metadata; DELETE FROM session_sources"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.summary.Exec("DELETE FROM conversation_summaries"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(f.path); err != nil {
+			t.Fatal(err)
+		}
+		codex := filepath.Join(f.home, ".codex", "sessions", "plain.jsonl")
+		writeSessionSource(t, codex, `{"type":"session_meta","payload":{"session_id":"plain"}}`,
+			`{"type":"visible_user_prompt","timestamp":"2026-02-01T10:00:00Z","payload":{"text":"Independent"}}`)
+		unverifiedBatches(t)
+		f.scan(t, true)
+		f.search(t, "Independent", 1)
+	})
+}
+
+func TestAntigravityProofSessionUnverifiedRemovalFromOtherHome(t *testing.T) {
+	f := newSessionProofFixture(t, platform.AntigravityPrimaryLog)
+	src, before := f.source(t), f.proof(t)
+	if err := os.Remove(f.path); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	if ingest.SourceClient(home, src.Path) != "" {
+		t.Fatal("fixture path must be outside the current home")
+	}
+	unverifiedBatches(t)
+	if err := FinalizeInventoryWithRound(t.Context(), f.index.DB, home, nil, f.options.ProofRound, f.options.Failures); err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	if err := f.index.DB.QueryRow("SELECT antigravity_proof FROM session_sources WHERE source_path=?", src.Path).Scan(&got); err != nil || !bytes.Equal(got, before) {
+		t.Fatalf("unverified removal changed a native checkpoint from another home: %v", err)
+	}
+	f.search(t, "Alpha", 1)
+}
+
+func TestAntigravityProofSessionUnverifiedReclassifiedSource(t *testing.T) {
+	home := physicalTempDir(t)
+	oldHome := filepath.Join(home, ".codex", "sessions", "previous-home")
+	if err := os.MkdirAll(oldHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := newSessionProofFixtureInHome(t, platform.AntigravityPrimaryLog, oldHome)
+	before := f.proof(t)
+	writeSessionSource(t, f.path, `{"type":"session_meta","payload":{"session_id":"plain"}}`,
+		`{"type":"visible_user_prompt","timestamp":"2026-02-01T10:00:00Z","payload":{"text":"Replacement"}}`)
+	sources, err := ingest.Discover(home)
+	if err != nil || len(sources) != 1 || sources[0].Client != "codex" || sources[0].Path != f.path {
+		t.Fatalf("existing Antigravity path not rediscovered as Codex: %v", err)
+	}
+	unverifiedBatches(t)
+	_, err = ScanWithOptions(t.Context(), f.index.DB, home, f.options)
+	if issues := ingest.SourceIssues(err, home); len(issues) != 1 || issues[0].Reason != ingest.ReasonSourceProofUnverifiable {
+		t.Errorf("unverified reclassified source was not refused: %v", err)
+	}
+	var got []byte
+	if err := f.index.DB.QueryRow("SELECT antigravity_proof FROM session_sources WHERE source_path=?", f.path).Scan(&got); err != nil || !bytes.Equal(got, before) {
+		t.Fatalf("unverified reclassified source changed its session proof: %v", err)
+	}
+	f.search(t, "Alpha", 1)
+	f.search(t, "Replacement", 0)
 }

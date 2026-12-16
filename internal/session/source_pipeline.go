@@ -516,7 +516,7 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 			return ingest.ErrSourceChanged
 		}
 	}
-	if err = w.refuseUnverified(p.src); err != nil {
+	if err = w.refuseUnverified(p); err != nil {
 		return err
 	}
 	if !p.changed && p.update.movedFrom == "" {
@@ -536,7 +536,7 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 		}
 	}
 	// The confirmations above may have released the writer and begun again.
-	if err = w.refuseUnverified(p.src); err != nil {
+	if err = w.refuseUnverified(p); err != nil {
 		return err
 	}
 	if !p.changed && p.update.movedFrom == "" {
@@ -580,12 +580,17 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 // database it writes. It may carry only what has no part in proofs.
 func (w *sessionWriter) unverified() bool { return unverifiedBatch(w.publication) }
 
-// refuseUnverified fails an Antigravity source alone in such a batch.
-func (w *sessionWriter) refuseUnverified(src source) error {
-	if src.native == nil || !w.unverified() {
+// refuseUnverified protects the checkpoint even if discovery classifies its
+// path as a different client after a home change.
+func (w *sessionWriter) refuseUnverified(p *preparedUpdate) error {
+	if !w.unverified() {
 		return nil
 	}
-	return ingest.SourceProofFailure(src.observed(), store.ErrAntigravityProofUnavailable)
+	prior := p.update.precondition.state
+	if p.src.native == nil && !ingest.IsAntigravitySourceIdentity(prior.identity) && prior.antigravityProof == nil {
+		return nil
+	}
+	return ingest.SourceProofFailure(p.src.observed(), store.ErrAntigravityProofUnavailable)
 }
 
 // publishPrefix commits the documents of a large new source in transactions
