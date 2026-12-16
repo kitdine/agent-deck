@@ -4141,8 +4141,10 @@ at the literal path under the selected state directory. A name containing
 `%41` cannot redirect that read to a directory containing `A` instead.
 An absent session database is left absent.
 
-A build that supports only core schema 40 refuses a core schema 41 database
-or backup. The separate session database retains its own schema version 1,
+A build limited to core schema 40 cannot open a schema 41 core database
+or restore an archive containing one. `backup inspect` can still succeed.
+Check `data.database_schemas` before restoring.
+The separate session database retains its own schema version 1,
 which cannot protect a schema 41 state root from an older session writer.
 Before any new-version App, CLI, or background process first opens the state
 database, run `agentdeck backup create ./pre-upgrade.adb` with the current
@@ -4151,8 +4153,14 @@ older CLI. Check the archive with
 upgrade, confirm that `data.database_schemas["agentdeck.sqlite3"]` is 40.
 Follow the [manual's backup steps](cli-manual.md#升级前备份与退回) with the
 older CLI that normally opens the data and the same `--state-dir` if you
-specify one, choosing any `--include-sessions` before creating the archive
-because the schema check confirms the database format alone.
+specify one. If the state path contains `%`, omit `--include-sessions` when
+backing up the core with v0.9.0. It can read sessions from `runA` instead
+of `run%41`, which the core schema check cannot detect.
+
+After upgrading, run `agentdeck session rebuild` against the same state
+directory to reindex the original logs. A core-only restore lacks the old
+session checkpoints and any indexed content no longer available in the logs.
+Reapply any `session exclude` rules before rebuilding a restored index.
 
 Use compatible writers for the same state root. Prefer a build that still
 supports core schema 41. If an older build is required, restore the selected

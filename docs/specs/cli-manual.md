@@ -1803,8 +1803,13 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
 每次输入后按回车。终端没有口令提示，输入也不回显。请妥善保管口令。
 
 1. **创建备份。** 用平时打开待升级数据的旧版 CLI。平时指定状态目录的，创建时带同一个
-   `--state-dir`。先决定是否需要已有的会话索引及其检查点，需要就加
-   `--include-sessions`。创建命令不会覆盖同名归档，重做时另选文件名。
+   `--state-dir`。创建命令不会覆盖同名归档，重做时另选文件名。
+
+   **状态目录路径含 `%` 时，先用 v0.9.0 备份核心库，不要加 `--include-sessions`。**
+   旧版可能把 `run%41` 当成 `runA`，误读相邻目录的会话库，检查核心 Schema 也发现不了。
+   升级后在同一状态目录执行 `agentdeck session rebuild`，从原始日志重建索引。
+   如果从仅含核心库的备份恢复，旧会话检查点和仅存于索引的内容无法从日志还原，
+   重建前还需重新设置原有的 `session exclude` 排除规则。
 
    平时使用默认状态目录的，执行这一条。
 
@@ -1813,10 +1818,10 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
    ```
 
    平时指定状态目录的，改用下面的命令。将 `./daily-state` 换成你平时指定的目录。
-   此例同时备份已有的会话索引。
+   仅当路径不含 `%` 且需要备份会话索引和检查点时，才在创建命令末尾加 `--include-sessions`。
 
    ```bash
-   agentdeck --state-dir ./daily-state backup create ./pre-upgrade.adb --include-sessions
+   agentdeck --state-dir ./daily-state backup create ./pre-upgrade.adb
    ```
 
 2. **检查归档。**
@@ -1826,7 +1831,7 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
    ```
 
    从核心 Schema 40 升到 41 时，确认 `data.database_schemas["agentdeck.sqlite3"]`
-   为 `40`。该字段只确认数据库格式。备份源由创建命令的状态目录决定。若要保留会话索引，
+   为 `40`。该字段只确认数据库格式。备份源由创建命令的状态目录决定。若创建时指定了 `--include-sessions`，
    确认 `data.database_schemas` 中也有 `sessions.sqlite3`。
 
 3. **确需退回时，先恢复到空目录。** 优先使用仍支持核心 Schema 41 的构建。需要旧版时，
@@ -1845,7 +1850,8 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
 本版使用 `--include-sessions` 时，只读打开所选状态目录下的会话库，目录名中的 `%41`
 按原文处理，不会改读名字中对应位置为 `A` 的目录。会话库不存在时不会创建它。
 
-只支持核心 Schema 40 的旧版会拒绝 41 库和 41 归档。独立会话库仍显示 Schema 1，
+只支持核心 Schema 40 的旧版无法打开 Schema 41 核心库，也无法恢复含该库的归档。
+`backup inspect` 仍可能成功，恢复前请核对 `data.database_schemas`。独立会话库仍显示 Schema 1，
 因此这个版本号无法防止旧写者破坏新证明。避免在同一个状态根混用新旧 App 或 CLI。
 手工改低 schema 数字不能完成降级。
 
