@@ -578,14 +578,26 @@ func TestSnapshotPerformanceFailuresAreBoundedAndReportable(t *testing.T) {
 	}
 	assertCompleteDesktopRefresh(t, "failure fixture setup", result, partial, warnings)
 
+	// The fixture is already refreshed. Both faults belong to the snapshot
+	// helper; an earlier refresh must not consume the deadline or leave a lock
+	// behind when the timeout kills its process.
+	measure := func(index int, deadline time.Duration) snapshotPerformanceSample {
+		return runSnapshotPerformanceSampleWithHelper("unchanged_refresh", index, corpus.Home, state, deadline,
+			func(ctx context.Context, action, corpus, state string) snapshotPerformanceProcessResult {
+				if action == "refresh-indexes" {
+					return snapshotPerformanceProcessResult{Outcome: "complete"}
+				}
+				return runSnapshotPerformanceHelper(ctx, action, corpus, state)
+			})
+	}
 	t.Setenv("AGENTDECK_SNAPSHOT_PERFORMANCE_TEST_BEHAVIOR", "hang_snapshot")
-	timedOut := runSnapshotPerformanceSample("unchanged_refresh", 1, corpus.Home, state, 500*time.Millisecond)
+	timedOut := measure(1, 500*time.Millisecond)
 	if timedOut.Complete || timedOut.Outcome != "measurement_deadline" || timedOut.WallMS > 2000 {
 		t.Fatalf("timeout sample = %#v", timedOut)
 	}
 
 	t.Setenv("AGENTDECK_SNAPSHOT_PERFORMANCE_TEST_BEHAVIOR", "missing_snapshot")
-	missing := runSnapshotPerformanceSample("unchanged_refresh", 2, corpus.Home, state, 5*time.Second)
+	missing := measure(2, 5*time.Second)
 	if missing.Complete || missing.Outcome != "missing_result" {
 		t.Fatalf("missing-result sample = %#v", missing)
 	}
@@ -707,6 +719,10 @@ func runSnapshotPerformanceWorker(t *testing.T) {
 }
 
 func runSnapshotPerformanceSample(scenario string, index int, corpus, state string, deadline time.Duration) snapshotPerformanceSample {
+	return runSnapshotPerformanceSampleWithHelper(scenario, index, corpus, state, deadline, runSnapshotPerformanceHelper)
+}
+
+func runSnapshotPerformanceSampleWithHelper(scenario string, index int, corpus, state string, deadline time.Duration, helper func(context.Context, string, string, string) snapshotPerformanceProcessResult) snapshotPerformanceSample {
 	sample := snapshotPerformanceSample{Scenario: scenario, Index: index, Outcome: "complete", OSCacheState: "uncontrolled", ExternalLoad: "uncontrolled"}
 	if scenario == "unchanged_refresh" {
 		sample.TargetMS = 1000
@@ -716,7 +732,7 @@ func runSnapshotPerformanceSample(scenario string, index int, corpus, state stri
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
 	cycleStarted := time.Now()
-	refresh := runSnapshotPerformanceHelper(ctx, "refresh-indexes", corpus, state)
+	refresh := helper(ctx, "refresh-indexes", corpus, state)
 	mergeSnapshotPerformanceProcess(&sample, refresh)
 	if refresh.Outcome != "complete" || refresh.Helper.ExitCode != 0 {
 		sample.Outcome = refresh.Outcome
@@ -748,7 +764,7 @@ func runSnapshotPerformanceSample(scenario string, index int, corpus, state stri
 		applySnapshotPerformanceTarget(&sample)
 		return sample
 	}
-	snapshot := runSnapshotPerformanceHelper(ctx, "snapshot", corpus, state)
+	snapshot := helper(ctx, "snapshot", corpus, state)
 	mergeSnapshotPerformanceProcess(&sample, snapshot)
 	if snapshot.Outcome != "complete" || snapshot.Helper.ExitCode != 0 {
 		sample.Outcome = snapshot.Outcome

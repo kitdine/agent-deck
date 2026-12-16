@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -52,6 +53,13 @@ func foreignScanLock(t *testing.T, root string) func() {
 	return drain
 }
 
+func foreignLockHealthReason() string {
+	if runtime.GOOS == "darwin" {
+		return string(store.LockReasonLive)
+	}
+	return string(store.LockReasonOwnerUnknown)
+}
+
 func servingFileDigest(t *testing.T, root string) [32]byte {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(root, servingFilename))
@@ -61,10 +69,9 @@ func servingFileDigest(t *testing.T, root string) [32]byte {
 	return sha256.Sum256(raw)
 }
 
-// A scan worker publishes while it holds scan.lock. Its own lock is not
-// contention with any other owner, so the publication must not tell the App
-// to wait for a scan to finish: that warning would persist after the worker
-// exits, because no later data change replaces the publication.
+// A scan worker publishes while it holds scan.lock. Darwin recognizes its
+// ownership. Where liveness is unknown, the publication carries no retry
+// action and a read clears the warning after release without republishing.
 func TestServingPublicationIgnoresItsPublishersOwnScanLock(t *testing.T) {
 	s, core, _ := newServingFixture(t)
 	seedServingUsage(t, s, core)
@@ -83,6 +90,20 @@ func TestServingPublicationIgnoresItsPublishersOwnScanLock(t *testing.T) {
 	}
 	if err != nil {
 		t.Fatal(err)
+	}
+	if runtime.GOOS != "darwin" {
+		check := scanLockCheck(t, published.Payload.Data.Health)
+		if check.Status != "warning" || check.Code != string(store.LockReasonOwnerUnknown) || check.ActionKind != nil {
+			t.Fatalf("publisher's unclassified lock = %+v, want unknown owner without a retry action", check)
+		}
+		read, err := s.ReadOrBootstrapServingSnapshot(ctx, Request{WireVersion: 1, RecentLimit: DefaultRecentLimit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if read.Header.PublicationID != published.Header.PublicationID || !reflect.DeepEqual(read.Payload.Data.Health, baseline.Payload.Data.Health) {
+			t.Fatalf("reading the same publication after releasing its lock = %+v, want unlocked health %+v", read.Payload.Data.Health, baseline.Payload.Data.Health)
+		}
+		return
 	}
 	if check := scanLockCheck(t, published.Payload.Data.Health); check.Status != "ok" || check.Code != "" || check.Reason != nil {
 		t.Fatalf("publisher reported its own scan lock: %+v", check)
@@ -108,14 +129,15 @@ func TestServingReadReEvaluatesLockRowsOfAPersistedPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if check := scanLockCheck(t, published.Payload.Data.Health); check.Status != "warning" || check.Code != string(store.LockReasonLive) {
+	wantReason := foreignLockHealthReason()
+	if check := scanLockCheck(t, published.Payload.Data.Health); check.Status != "warning" || check.Code != wantReason {
 		t.Fatalf("a running foreign worker was not reported: %+v", check)
 	}
 	live, err := s.ReadOrBootstrapServingSnapshot(ctx, request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if check := scanLockCheck(t, live.Payload.Data.Health); check.Status != "warning" || check.Code != string(store.LockReasonLive) {
+	if check := scanLockCheck(t, live.Payload.Data.Health); check.Status != "warning" || check.Code != wantReason {
 		t.Fatalf("an active foreign lock disappeared on read: %+v", check)
 	}
 
@@ -145,7 +167,7 @@ func TestServingReadReEvaluatesLockRowsOfAPersistedPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	check := scanLockCheck(t, started.Payload.Data.Health)
-	if check.Status != "warning" || check.Code != string(store.LockReasonLive) || started.Payload.Data.Health.Healthy ||
+	if check.Status != "warning" || check.Code != wantReason || started.Payload.Data.Health.Healthy ||
 		started.Payload.Data.Health.Problems != fresh.Snapshot.Health.Problems+1 || started.Payload.Data.Health.Warnings != fresh.Snapshot.Health.Warnings+1 {
 		t.Fatalf("a newly started owner is not reported with consistent counts: %+v / %+v", check, started.Payload.Data.Health)
 	}
@@ -217,8 +239,8 @@ func TestRefreshLockHealthPreservesUnrepresentedAndNonLockHealth(t *testing.T) {
 		nonLockAndLock.Problems != 2 || nonLockAndLock.Warnings != 1 || nonLockAndLock.Errors != 1 {
 		t.Fatalf("foreign lock alongside non-lock error = %+v, want unhealthy/2/1/1", nonLockAndLock)
 	}
-	if nonLockAndLock.Checks[1].Status != "warning" || nonLockAndLock.Checks[1].Code != reason {
-		t.Fatalf("foreign scan_lock row = %+v, want warning/%s", nonLockAndLock.Checks[1], reason)
+	if want := foreignLockHealthReason(); nonLockAndLock.Checks[1].Status != "warning" || nonLockAndLock.Checks[1].Code != want {
+		t.Fatalf("foreign scan_lock row = %+v, want warning/%s", nonLockAndLock.Checks[1], want)
 	}
 	drain()
 

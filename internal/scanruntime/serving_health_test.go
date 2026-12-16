@@ -3,8 +3,12 @@ package scanruntime
 import (
 	"context"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/desktop"
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 // The production round publishes while it holds the state root's scan lock.
@@ -33,10 +37,36 @@ func TestRoundPublicationDoesNotReportItsOwnScanLock(t *testing.T) {
 		if publication == nil {
 			t.Fatalf("serving=%t round published nothing", serving)
 		}
-		for _, check := range publication.Payload.Data.Health.Checks {
-			if check.Name == "scan_lock" && (check.Status != "ok" || check.Code != "") {
+		check := publicationScanLockCheck(t, publication.Payload.Data.Health)
+		if runtime.GOOS == "darwin" {
+			if check.Status != "ok" || check.Code != "" {
 				t.Fatalf("serving=%t round publication reports its own scan lock: %+v", serving, check)
 			}
+			continue
+		}
+		if check.Status != "warning" || check.Code != string(store.LockReasonOwnerUnknown) || check.ActionKind != nil {
+			t.Fatalf("serving=%t unclassified scan lock = %+v, want unknown owner without a retry action", serving, check)
+		}
+		read, err := r.desktopService(root).ReadOrBootstrapServingSnapshot(ctx, desktop.Request{WireVersion: desktop.WireVersion, RecentLimit: desktop.DefaultRecentLimit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if read.Header.PublicationID != publication.Header.PublicationID {
+			t.Fatalf("serving=%t read replaced publication %s with %s", serving, publication.Header.PublicationID, read.Header.PublicationID)
+		}
+		if check := publicationScanLockCheck(t, read.Payload.Data.Health); check.Status != "ok" || check.Code != "" {
+			t.Fatalf("serving=%t read retained the released scan lock: %+v", serving, check)
 		}
 	}
+}
+
+func publicationScanLockCheck(t *testing.T, health desktop.HealthSnapshot) desktop.HealthCheck {
+	t.Helper()
+	for _, check := range health.Checks {
+		if check.Name == "scan_lock" {
+			return check
+		}
+	}
+	t.Fatal("publication has no scan_lock row")
+	return desktop.HealthCheck{}
 }

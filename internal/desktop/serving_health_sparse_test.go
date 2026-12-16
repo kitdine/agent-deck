@@ -129,8 +129,8 @@ func TestServingReadAccountsARepeatedLockRowOnce(t *testing.T) {
 			t.Fatalf("read %d: live repeated lock row = %s %d/%d/%d, want degraded 2/2/0",
 				read, health.Status, health.Problems, health.Warnings, health.Errors)
 		}
-		if rows := scanLockRows(health); len(rows) != 1 || rows[0].Status != "warning" || rows[0].Code != string(store.LockReasonLive) {
-			t.Fatalf("read %d: scan_lock rows = %+v, want one lock_live row", read, rows)
+		if rows := scanLockRows(health); len(rows) != 1 || rows[0].Status != "warning" || rows[0].Code != foreignLockHealthReason() {
+			t.Fatalf("read %d: scan_lock rows = %+v, want one %s row", read, rows, foreignLockHealthReason())
 		}
 	}
 	if servingFileDigest(t, s.StateRoot) != persisted {
@@ -266,8 +266,8 @@ func TestServingReadSaturatesSummaryCountsNearTheIntLimit(t *testing.T) {
 		t.Fatalf("summary = %s healthy=%v %d/%d/%d, want unhealthy and saturated at MaxInt",
 			health.Status, health.Healthy, health.Problems, health.Warnings, health.Errors)
 	}
-	if rows := scanLockRows(health); len(rows) != 1 || rows[0].Code != string(store.LockReasonLive) {
-		t.Fatalf("scan_lock rows = %+v, want one lock_live row", rows)
+	if rows := scanLockRows(health); len(rows) != 1 || rows[0].Code != foreignLockHealthReason() {
+		t.Fatalf("scan_lock rows = %+v, want one %s row", rows, foreignLockHealthReason())
 	}
 }
 
