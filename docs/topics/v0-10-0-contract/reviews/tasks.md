@@ -557,3 +557,13 @@ Completion gate: NOT_VERIFIED
 由新的 Codex 6.1 Terra high 冷会话复评第 27 轮修复，对象 `93055af8473595fcfc6d4324c6885a6514351897`，结论 FAIL，8/10。第 27 轮六条全部关闭：V0100-CONTRACT-R27-F1 closed，V0100-CONTRACT-R27-F2 closed（已撤下勾选，待通过后更新），V0100-CONTRACT-R27-F3 closed，V0100-CONTRACT-R27-F4 closed，V0100-CONTRACT-R27-F5 closed，V0100-CONTRACT-R27-F6 closed。移出两张 Codex 账本工单后，成员表与联合验收第 11 项一致，没有误删仍有效的要求。
 
 - **V0100-CONTRACT-R28-F1 · P2**：修复 F1 时要求用户升级后原地执行 `session rebuild`，会丢失原始日志已不存在的索引内容。已改为说明原地升级保留索引、无需重建，重建只用于恢复仅含核心库的备份之后。
+
+## Round 29 — 2026-12-16
+
+Verdict: PASS
+
+Completion gate: NOT_VERIFIED
+
+由新的 Codex 6.3 Astra medium 冷会话复评，对象 `86154cef24a0023f34fbe96aac9579c5e819837b`，结论 PASS，10/10，无新发现。V0100-CONTRACT-R28-F1 closed：CLI 设计与手册写明原地升级保留会话索引，只有恢复仅含核心库的备份后才需要重建。同轮核对了计价专题归档后的链接，以及联合验收第 3 项保留的真实 WidgetKit 计价说明待 RC 验收。文档检查通过。
+
+本轮通过后勾选文档 Review。完成证据在交付提交上登记。

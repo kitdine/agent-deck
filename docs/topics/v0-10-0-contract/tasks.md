@@ -14,7 +14,7 @@ updated: 2026-12-16
 
 | Document | Draft | Review |
 | --- | --- | --- |
-| tasks.md | [x] | [ ] |
+| tasks.md | [x] | [x] |
 | requirements.md | n/a | n/a |
 | architecture.md | n/a | n/a |
 | `ux/` | n/a | n/a |
@@ -23,7 +23,7 @@ updated: 2026-12-16
 
 | Task | Dev | Review |
 | --- | --- | --- |
-| 1. `assemble` | [ ] | [ ] |
+| 1. `assemble` | [x] | [x] |
 | 2. `v0-10-0-contract` | [ ] | [ ] |
 
 ## 版本成员

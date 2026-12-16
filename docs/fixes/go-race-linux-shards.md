@@ -293,3 +293,25 @@ CI、Linux 夹具与升级说明通过。
 - **B8-F1 · P2**：会话索引的移动判断没有核对旧路径的客户端，跨客户端复用 inode 时
   仍会误迁或误删。B8-F1 closed: 先确认旧路径的客户端，不同或未知时跳过。
 - **B8-F2 · P3**：本记录对成功批次输出的描述前后矛盾。B8-F2 closed: 已统一。
+
+## Review — Round 9 — 2026-12-16
+
+- Verdict: PASS
+- Score: 9 / 10
+- Completion gate: NOT_VERIFIED（提交后按该提交记录证据）
+- Reviewer: 独立冷会话，Codex gpt-6.3-astra，未参与此前各轮
+- Reviewed state: `86154cef24a0023f34fbe96aac9579c5e819837b`，差量起点 `5885ea5e`
+- Scope: 第八轮两项修复、命令行测试环境隔离、实测数据与专题归档
+- Method: 撤销客户端判断后两个方向的回归均失败；恢复旧版 `TestMain` 并预设
+  `XDG_CONFIG_HOME` 后两项用例均失败；`internal/session` 与 `internal/ingest`
+  整包通过；用作业元数据核对两轮共 16 个分片的耗时与结果
+
+### 结论
+
+B8-F1 与 B8-F2 均已关闭。同客户端的改名、归档移动和压缩日志替换沿用原有判断，
+被跳过的旧记录由普通扫描的清理步骤删除，没有残留。
+
+### 发现与处置
+
+- **B9-F1 · P3**：一个原型夹具的注释仍指向归档前的文档路径。B9-F1 closed:
+  已改为归档路径。
