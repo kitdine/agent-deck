@@ -2234,7 +2234,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Provider 凭据密钥"
+            "value": "服务商凭据密钥"
           }
         }
       }
@@ -2250,7 +2250,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Provider 凭据解密"
+            "value": "服务商凭据解密"
           }
         }
       }

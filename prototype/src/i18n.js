@@ -318,7 +318,6 @@ const zh = {
     collapse: "收起",
     checks: {
       state_root_permissions: "状态目录权限",
-      credential_key: "凭据密钥",
       usage_index: "用量索引",
       price_catalog: "价格目录",
       session_index: "会话索引",
@@ -336,6 +335,8 @@ const zh = {
       provider_operation_state: "服务商操作状态",
       provider_configuration: "服务商配置",
       provider_credentials: "服务商凭据",
+      provider_credential_key: "服务商凭据密钥",
+      provider_credential_authentication: "服务商凭据解密",
       project_attribution_gate: "项目归因门禁",
       sessions: "会话索引",
       session_sources: "会话来源",
@@ -904,7 +905,6 @@ const en = {
     collapse: "Hide",
     checks: {
       state_root_permissions: "State directory permissions",
-      credential_key: "Credential key",
       usage_index: "Usage index",
       price_catalog: "Price catalog",
       session_index: "Session index",
@@ -922,6 +922,8 @@ const en = {
       provider_operation_state: "Provider operation state",
       provider_configuration: "Provider configuration",
       provider_credentials: "Provider credentials",
+      provider_credential_key: "Provider credential key",
+      provider_credential_authentication: "Provider credential decryption",
       project_attribution_gate: "Project attribution gate",
       sessions: "Session index",
       session_sources: "Session sources",

@@ -31,6 +31,10 @@ contains that helper:
 make build-macos-app
 ```
 
+For Debug development with real state, use Run in the shared Xcode scheme or
+explicitly set `AGENTDECK_ALLOW_DEBUG_REAL_STATE=1` when launching the Debug binary.
+XCTest and acceptance launches use an isolated `AGENTDECK_TEST_HOME`.
+
 The shared types decode the canonical synthetic fixtures in
 `desktop/fixtures/v1`; the App Group projection deliberately omits session IDs,
 project names, models, timestamps, recovery commands, and all credentials.

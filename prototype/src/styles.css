@@ -969,6 +969,10 @@ button.hint-icon {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.popover:not(.narrow) .stat-grid[data-fit-last] {
+  grid-template-columns: repeat(3, minmax(0, 1fr)) max-content;
+}
+
 .stat-grid > div {
   display: flex;
   flex-direction: column;

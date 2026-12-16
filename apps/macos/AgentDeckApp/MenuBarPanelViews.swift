@@ -1509,7 +1509,9 @@ struct RhythmBlockView: View {
 					.hint("rhythm", [t(DesktopCopy.rhythmScope)])
 			}
 			.padding(.bottom, 4)
-			StatGrid(chips: block.figures)
+			// The wide row shares its remaining width after the English time range fits.
+			let fitPeak = !MenuBarGeometry.isNarrow && !QuotaIdentityPunctuation.isChinese
+			StatGrid(chips: block.figures, fixedWidthChip: fitPeak ? "peak-window" : nil)
 			card("rhythm.hour-of-week", title: t(DesktopCopy.rhythmHourOfWeek), note: hoveredHourReadout) {
 				hourAxis
 				grid

@@ -1354,6 +1354,12 @@ final class MenuBarViewModelTests: XCTestCase {
 			let chinese = DesktopLocale.bundle.localizedString(forKey: key, value: missingTranslation, table: nil)
 			XCTAssertNotEqual(chinese, missingTranslation, name)
 			XCTAssertNotEqual(chinese, key, name)
+			if name == "provider_credential_key" {
+				XCTAssertEqual(chinese, "服务商凭据密钥")
+			}
+			if name == "provider_credential_authentication" {
+				XCTAssertEqual(chinese, "服务商凭据解密")
+			}
 		}
 	}
 

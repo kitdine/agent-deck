@@ -245,11 +245,12 @@ function ScaledStatText({ as: Tag, children, size, minimumScale, className, line
   return <Tag ref={ref} data-stat-line={lineKind} className={className} style={{ fontSize: size }}>{children}</Tag>;
 }
 
-export function StatGrid({ items, testId }) {
+export function StatGrid({ items, testId, fitLast }) {
   return (
     <div
       className="stat-grid"
       data-testid={testId}
+      data-fit-last={fitLast || undefined}
       data-dense={items.length > 3 ? "1" : undefined}
       style={{ "--columns": items.length }}
     >
@@ -1301,6 +1302,7 @@ function RhythmBlock({ lang, state, money }) {
       </div>
       <StatGrid
         testId="rhythm-summary"
+        fitLast={lang === "en"}
         items={[
           { id: "active", label: dict.rhythm.active, value: `${data.activeDays} / 30`, tone: "accent", hint: [dict.rhythm.activeHint(data.activeDays)] },
           { id: "busiest", label: dict.rhythm.busiest, value: dict.rhythm.weekdays[data.busiestDay], hint: [dict.rhythm.mostTokens(dict.rhythm.weekdays[data.busiestDay])] },

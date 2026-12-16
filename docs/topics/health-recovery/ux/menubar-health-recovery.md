@@ -186,6 +186,8 @@ Visible Health check labels are localized independently from stable wire names:
 | `provider_operation_state` | `Provider operation state` | `服务商操作状态` |
 | `provider_configuration` | `Provider configuration` | `服务商配置` |
 | `provider_credentials` | `Provider credentials` | `服务商凭据` |
+| `provider_credential_key` | `Provider credential key` | `服务商凭据密钥` |
+| `provider_credential_authentication` | `Provider credential decryption` | `服务商凭据解密` |
 | `project_attribution_gate` | `Project attribution gate` | `项目归因门禁` |
 | `sessions` | `Session index` | `会话索引` |
 | `session_sources` | `Session sources` | `会话来源` |

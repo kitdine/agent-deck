@@ -55,26 +55,44 @@ func debugTestHome(environment: [String: String]) throws -> URL? {
 	return nil
 }
 
-func debugAutomaticRefreshEnabled(environment: [String: String]) -> Bool {
-	environment["XCTestConfigurationFilePath"] == nil
+func debugAutomaticRefreshEnabled(environment: [String: String], resolution: DebugHomeResolution) -> Bool {
+	guard environment["XCTestConfigurationFilePath"] == nil else { return false }
+	#if DEBUG && !AGENTDECK_PERF
+	switch resolution {
+	case .real:
+		return true
+	case .isolated(let testHome):
+		return hasValidScopedPrefix(testHome.path, prefix: "/private/tmp/agentdeck-menubar-acceptance.")
+	default:
+		return false
+	}
+	#else
+	return true
+	#endif
 }
 
 /// What `AgentDeckApplicationDelegate.init()` builds its real-HOME-touching
 /// objects (the embedded helper runner and its snapshot store/defaults) from,
 /// resolved once as a pure function so a hosted
 /// test's fail-closed behavior is directly testable without constructing the
-/// real delegate. `.real` is reachable only when `XCTestConfigurationFilePath`
-/// is absent (docs/archive/fixes/xctest-state-isolation.md); a hosted run that never
-/// resolves an isolated home must not silently fall through to it merely
-/// because automatic refresh is separately disabled.
+/// real delegate. Debug developer state requires explicit opt-in, and hosted
+/// XCTest requires an isolated home independently of automatic refresh.
 enum DebugHomeResolution: Equatable {
 	case real
 	case isolated(URL)
 	case unsafeHome
 	case missingForHostedTest
+	#if DEBUG && !AGENTDECK_PERF
+	case missingRealStateOptIn
+	#endif
 }
 
 func resolveDebugHome(environment: [String: String]) -> DebugHomeResolution {
+	let isHostedTest = environment["XCTestConfigurationFilePath"] != nil
+	#if DEBUG && !AGENTDECK_PERF
+	let allowsRealState = environment["AGENTDECK_ALLOW_DEBUG_REAL_STATE"] == "1"
+	if isHostedTest && allowsRealState { return .missingForHostedTest }
+	#endif
 	do {
 		if let testHome = try debugTestHome(environment: environment) {
 			return .isolated(testHome)
@@ -82,7 +100,12 @@ func resolveDebugHome(environment: [String: String]) -> DebugHomeResolution {
 	} catch {
 		return .unsafeHome
 	}
-	return debugAutomaticRefreshEnabled(environment: environment) ? .real : .missingForHostedTest
+	if isHostedTest { return .missingForHostedTest }
+	#if DEBUG && !AGENTDECK_PERF
+	return allowsRealState ? .real : .missingRealStateOptIn
+	#else
+	return .real
+	#endif
 }
 #endif
 
@@ -216,11 +239,17 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 	#endif
 
 	override init() {
+		#if DEBUG && !AGENTDECK_PERF
+		let runner: EmbeddedHelperRunner
+		let defaults: UserDefaults
+		let sourceHome: URL
+		#else
 		var runner = EmbeddedHelperRunner()
-		let snapshotStore: AppGroupSnapshotStore?
 		var defaults: UserDefaults = .standard
-		var automaticRefreshEnabled = true
 		var sourceHome = FileManager.default.homeDirectoryForCurrentUser
+		#endif
+		let snapshotStore: AppGroupSnapshotStore?
+		var automaticRefreshEnabled = true
 		var acceptanceInstant: Date?
 		#if DEBUG || AGENTDECK_PERF
 		// AgentDeckAppTests is a hosted XCTest target: starting the test bundle
@@ -234,13 +263,18 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		// strips TEST_RUNNER_ for the launched test host), or supplied an
 		// unsafe prefix -- must fail before the delegate can read or reason
 		// about real state.
-		automaticRefreshEnabled = debugAutomaticRefreshEnabled(environment: ProcessInfo.processInfo.environment)
-		switch resolveDebugHome(environment: ProcessInfo.processInfo.environment) {
+		let environment = ProcessInfo.processInfo.environment
+		let resolution = resolveDebugHome(environment: environment)
+		automaticRefreshEnabled = debugAutomaticRefreshEnabled(environment: environment, resolution: resolution)
+		switch resolution {
 		case .real:
 			#if AGENTDECK_PERF
 			// A measurement build never reads or writes real AgentDeck state.
 			preconditionFailure("Perf builds require an isolated AGENTDECK_TEST_HOME")
 			#else
+			runner = EmbeddedHelperRunner()
+			sourceHome = FileManager.default.homeDirectoryForCurrentUser
+			defaults = .standard
 			snapshotStore = AppGroupSnapshotStore()
 			#endif
 		case .isolated(let testHome):
@@ -274,8 +308,17 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			)
 			defaults = UserDefaults(suiteName: "com.kitdine.agentdeck.acceptance") ?? .standard
 			defaults.setVolatileDomain([:], forName: "com.kitdine.agentdeck.acceptance")
+		#if DEBUG && !AGENTDECK_PERF
+		case .missingRealStateOptIn:
+			FileHandle.standardError.write(Data("AgentDeck Debug requires an isolated AGENTDECK_TEST_HOME or AGENTDECK_ALLOW_DEBUG_REAL_STATE=1.\n".utf8))
+			exit(EXIT_FAILURE)
+		#endif
 		case .missingForHostedTest:
+			#if DEBUG && !AGENTDECK_PERF
+			preconditionFailure("Hosted AgentDeck tests require an isolated AGENTDECK_TEST_HOME with AGENTDECK_ALLOW_DEBUG_REAL_STATE unset")
+			#else
 			preconditionFailure("Hosted AgentDeck tests require an isolated AGENTDECK_TEST_HOME")
+			#endif
 		case .unsafeHome:
 			preconditionFailure("AgentDeck test harness requires a safe temporary home")
 		}

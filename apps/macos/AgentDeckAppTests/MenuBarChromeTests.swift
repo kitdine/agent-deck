@@ -540,6 +540,846 @@ final class MenuBarChromeTests: XCTestCase {
 		XCTAssertEqual(controller.presentationPreparationCount, 1)
 	}
 
+	// Window frames measured on a 1792x1120 display while a full-screen space hid
+	// the menu bar: the item's window waits 32 pt above the screen, and before the
+	// item is placed it is parked just below the screen.
+	func testRevealedItemFrameIsTheItemsPlaceInTheMenuBar() {
+		typealias Screen = MenuBarItemController.ItemScreen
+		let frame = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let lower = Screen(id: 1, frame: frame, visibleFrame: frame)
+		let upperFrame = NSRect(x: -200, y: 1120, width: 2560, height: 1440)
+		let upper = Screen(id: 2, frame: upperFrame, visibleFrame: upperFrame)
+		let sideFrame = NSRect(x: 1792, y: 75.5, width: 1280, height: 800)
+		let side = Screen(id: 3, frame: sideFrame, visibleFrame: sideFrame)
+		let hidden = NSRect(x: 635, y: 1152, width: 68, height: 30)
+		let expected = NSRect(x: 635, y: 1090, width: 68, height: 30)
+		let visible = MenuBarItemController.itemPlacement(expected, isVisible: true, screens: [lower, upper])
+		XCTAssertEqual(visible?.isRevealed, true)
+		XCTAssertEqual(visible?.frame, expected)
+		for lastRevealed in [nil, visible] {
+			let placement = MenuBarItemController.itemPlacement(hidden, isVisible: true, screenID: upper.id,
+				screens: [upper, lower], lastRevealed: lastRevealed)
+			XCTAssertEqual(placement?.isRevealed, false, "the hidden rectangle is inside the upper display")
+			XCTAssertEqual(placement?.screen.id, lower.id)
+			XCTAssertEqual(placement?.frame, expected)
+		}
+		let realUpper = NSRect(x: 635, y: 2536, width: 68, height: 24)
+		let upperPlacement = MenuBarItemController.itemPlacement(realUpper, isVisible: true, screenID: upper.id,
+			screens: [lower, upper], lastRevealed: visible)
+		XCTAssertEqual(upperPlacement?.isRevealed, true)
+		XCTAssertEqual(upperPlacement?.screen.id, upper.id, "the item can really move to the upper display")
+		let realSide = NSRect(x: 1820.5, y: 851, width: 40, height: 24)
+		let sidePlacement = MenuBarItemController.itemPlacement(realSide, isVisible: true, screens: [lower, side])
+		XCTAssertEqual(sidePlacement?.isRevealed, true, "logical-point rounding across different display scales")
+		XCTAssertEqual(sidePlacement?.screen.id, side.id)
+		let boundary = NSRect(x: 1785.5, y: 907.5, width: 32, height: 24)
+		let sideHidden = MenuBarItemController.itemPlacement(boundary, isVisible: false, screens: [lower, side])
+		XCTAssertEqual(sideHidden?.frame, NSRect(x: 1792, y: 851.5, width: 32, height: 24))
+		let pastRightEdge = NSRect(x: sideFrame.maxX - 5, y: lower.frame.maxY + 32, width: 32, height: 24)
+		let outside = MenuBarItemController.itemPlacement(pastRightEdge, isVisible: false, screens: [lower, side])
+		XCTAssertEqual(outside?.screen.id, side.id, "the nearest menu bar also accounts for horizontal distance")
+		XCTAssertEqual(outside?.frame.maxX, sideFrame.maxX)
+		let parked = NSRect(x: 0, y: -30, width: 27, height: 30)
+		XCTAssertEqual(MenuBarItemController.itemPlacement(parked, isVisible: false, screens: [lower])?.frame,
+			NSRect(x: 0, y: 1090, width: 27, height: 30))
+		XCTAssertEqual(MenuBarItemController.itemPlacement(parked, isVisible: false, screens: [lower],
+			lastRevealed: visible)?.frame, expected, "the parking frame preserves the last revealed placement")
+	}
+
+	/// Only replace AppKit's registration endpoints. Exercise the production
+	/// masks, handlers, observer tokens and monitor removal on every open.
+	@MainActor
+	private final class EventRecorder {
+		let center = NotificationCenter()
+		let workspace = NotificationCenter()
+		var current: NSEvent?
+		var pressed = false
+		var local: [NSObject: (NSEvent.EventTypeMask, (NSEvent) -> NSEvent?)] = [:]
+		var global: [NSObject: (NSEvent.EventTypeMask, (NSEvent) -> Void)] = [:]
+		var removals = 0
+		var events: MenuBarItemController.PopoverEvents {
+			var result = MenuBarItemController.PopoverEvents()
+			result.center = center
+			result.workspace = workspace
+			result.local = { mask, handler in
+				let token = NSObject()
+				self.local[token] = (mask, handler)
+				return token
+			}
+			result.global = { mask, handler in
+				let token = NSObject()
+				self.global[token] = (mask, handler)
+				return token
+			}
+			result.remove = { value in
+				guard let token = value as? NSObject else { return XCTFail("unknown monitor") }
+				let local = self.local.removeValue(forKey: token)
+				let global = self.global.removeValue(forKey: token)
+				XCTAssertNotEqual(local == nil, global == nil, "each monitor is removed exactly once")
+				self.removals += 1
+			}
+			result.current = { self.current }
+			result.leftPressed = { self.pressed }
+			return result
+		}
+	}
+
+	/// Stand in for AppKit presentation only. No system item, ordered window,
+	/// application event queue or real global event monitor is needed.
+	private final class HiddenPopover: NSPopover {
+		var open = false
+		var closes = 0
+		override var isShown: Bool { open }
+		override var contentSize: NSSize {
+			get { size }
+			set { size = newValue }
+		}
+		private var size = NSSize(width: MenuBarGeometry.width, height: MenuBarGeometry.maximumHeight)
+		override func performClose(_ sender: Any?) {
+			closes += 1
+			guard open else { return }
+			delegate?.popoverWillClose?(Notification(name: NSPopover.willCloseNotification, object: self))
+			open = false
+			delegate?.popoverDidClose?(Notification(name: NSPopover.didCloseNotification, object: self))
+		}
+	}
+
+	private func hiddenWindow(_ rect: NSRect = NSRect(x: 50, y: 1090, width: 80, height: 30)) -> NSWindow {
+		let window = StatusItemTestWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+		window.isReleasedWhenClosed = false
+		window.setFrame(rect, display: false)
+		return window
+	}
+
+	private func mouse(_ type: NSEvent.EventType, in window: NSWindow, time: TimeInterval = 1) throws -> NSEvent {
+		let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: 8, y: 8),
+			modifierFlags: [], timestamp: time, windowNumber: window.windowNumber, context: nil,
+			eventNumber: 17, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+		XCTAssertTrue(event.window === window)
+		return event
+	}
+
+	/// Scoped to the synchronous call in this serial XCTest host. No system
+	/// input, status item or window ordering is required to exercise the getters.
+	private final class EventFixture: NSObject {
+		@objc class func heldButtons() -> UInt { 1 }
+		@objc class func releasedButtons() -> UInt { 0 }
+		@MainActor static var queuedExpiry: (@Sendable (Timer) -> Void)?
+		@objc class func recordTimer(_ interval: TimeInterval, repeats: Bool,
+			block: @escaping @Sendable (Timer) -> Void) -> Timer {
+			if Thread.isMainThread, interval == 0.2, !repeats {
+				MainActor.assumeIsolated { EventFixture.queuedExpiry = block }
+			}
+			let timer = Timer(timeInterval: interval, repeats: repeats, block: block)
+			RunLoop.current.add(timer, forMode: .default)
+			return timer
+		}
+	}
+
+	private func withClassMethod(_ type: AnyClass, _ selector: Selector, replacedBy fixture: Selector,
+		perform: () throws -> Void) throws {
+		let original = try XCTUnwrap(class_getClassMethod(type, selector))
+		let replacement = try XCTUnwrap(class_getClassMethod(EventFixture.self, fixture))
+		let previous = method_setImplementation(original, method_getImplementation(replacement))
+		defer { method_setImplementation(original, previous) }
+		try perform()
+	}
+
+	func testDefaultPopoverEventEndpoints() throws {
+		let events = MenuBarItemController.PopoverEvents()
+		let downs: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+		weak var retained: NSObject?
+		autoreleasepool {
+			let marker = NSObject()
+			retained = marker
+			let global = events.global(downs) { _ in _ = marker }
+			let local = events.local(downs) { event in _ = marker; return event }
+			XCTAssertNotNil(global)
+			XCTAssertNotNil(local)
+			if let global { events.remove(global) }
+			if let local { events.remove(local) }
+		}
+		XCTAssertNil(retained, "removing both registrations releases their captured objects")
+
+		// The event belongs only to this test process and is dequeued, never sent.
+		let event = try XCTUnwrap(NSEvent.otherEvent(with: .applicationDefined, location: .zero,
+			modifierFlags: [], timestamp: 1, windowNumber: 0, context: nil, subtype: 0, data1: 93, data2: 0))
+		NSApp.postEvent(event, atStart: true)
+		let current = try XCTUnwrap(NSApp.nextEvent(matching: .applicationDefined,
+			until: Date(timeIntervalSinceNow: 0.2), inMode: .default, dequeue: true))
+		XCTAssertEqual(current.data1, 93)
+		XCTAssertTrue(events.current() === current)
+		try withClassMethod(NSEvent.self, #selector(getter: NSEvent.pressedMouseButtons),
+			replacedBy: #selector(EventFixture.heldButtons)) {
+			XCTAssertTrue(events.leftPressed(), "the default reader must consult AppKit's left button bit")
+		}
+		try withClassMethod(NSEvent.self, #selector(getter: NSEvent.pressedMouseButtons),
+			replacedBy: #selector(EventFixture.releasedButtons)) {
+			XCTAssertFalse(events.leftPressed(), "the default reader must report release")
+		}
+	}
+
+	func testPopoverToggleAndOpenRegistration() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		let events = EventRecorder(), popover = HiddenPopover()
+		let frame = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let screen = MenuBarItemController.ItemScreen(id: 1, frame: frame, visibleFrame: frame)
+		let controller = MenuBarItemController(model: model, openSettings: {}, popover: popover,
+			events: events.events, itemScreens: { [screen] })
+		let item = hiddenWindow(), other = hiddenWindow()
+		defer { item.close(); other.close() }
+		let sender = try XCTUnwrap(item.contentView)
+		var clicks: [Bool] = []
+		for event in [try mouse(.leftMouseUp, in: item), try mouse(.leftMouseUp, in: other),
+			try mouse(.leftMouseDown, in: item), nil] {
+			MenuBarItemController.routeToggle(sender, event: event) { view, clicked in
+				XCTAssertTrue(view === sender)
+				clicks.append(clicked)
+			}
+		}
+		XCTAssertEqual(clicks, [true, false, false, false])
+		controller.trackShownPopover(from: sender)
+		XCTAssertTrue(events.local.isEmpty && events.global.isEmpty)
+		popover.open = true
+		// Seed the same anchor that showAnchoredPopover records, using a
+		// different window so skipping the real registration cannot pass.
+		controller.trackPopover(item: other, anchoredTo: screen)
+		controller.trackShownPopover(from: sender)
+		XCTAssertEqual(events.removals, 2)
+		XCTAssertEqual(events.local.count, 1)
+		XCTAssertEqual(events.global.count, 1)
+		let down = try mouse(.leftMouseDown, in: item)
+		let local = try XCTUnwrap(events.local.values.first)
+		XCTAssertTrue(local.1(down) === down)
+		XCTAssertTrue(popover.isShown, "registration must use the sender's window and retain the anchor")
+		controller.closePopover()
+		popover.open = true
+		controller.trackShownPopover(from: sender)
+		XCTAssertTrue(events.local.isEmpty && events.global.isEmpty, "native opening keeps transient dismissal")
+		controller.closePopover()
+		XCTAssertFalse(item.isVisible || other.isVisible)
+	}
+
+	func testClearedClosingTimerRejectsQueuedExpiry() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		let events = EventRecorder(), popover = HiddenPopover()
+		let frame = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let screen = MenuBarItemController.ItemScreen(id: 1, frame: frame, visibleFrame: frame)
+		let controller = MenuBarItemController(model: model, openSettings: {}, popover: popover,
+			events: events.events, itemScreens: { [screen] })
+		let item = hiddenWindow()
+		defer { item.close(); EventFixture.queuedExpiry = nil }
+		popover.open = true
+		controller.trackPopover(item: item, anchoredTo: screen)
+		events.current = try mouse(.leftMouseDown, in: item)
+		events.pressed = true
+		try withClassMethod(Timer.self, NSSelectorFromString("scheduledTimerWithTimeInterval:repeats:block:"),
+			replacedBy: #selector(EventFixture.recordTimer(_:repeats:block:))) {
+			controller.closePopover()
+		}
+		let queued = try XCTUnwrap(EventFixture.queuedExpiry)
+		XCTAssertTrue(controller.closingClickExpiryIsPending)
+		XCTAssertTrue(controller.consumeClosingClick(try mouse(.leftMouseUp, in: item, time: 2)))
+		XCTAssertFalse(controller.closingClickExpiryIsPending, "clear must invalidate the outstanding timer")
+		// Re-deliver the captured callback after cancellation. Even if another
+		// press is now down, the expired gesture cannot start a new timer.
+		queued(Timer(timeInterval: 1, repeats: false) { _ in })
+		XCTAssertFalse(controller.closingClickExpiryIsPending, "a stale callback must not renew")
+		XCTAssertTrue(events.local.isEmpty && events.global.isEmpty)
+	}
+
+	func testPopoverTrackingLifetimeAndDismissal() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		let events = EventRecorder(), popover = HiddenPopover()
+		let frame = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let screen = MenuBarItemController.ItemScreen(id: 1, frame: frame, visibleFrame: frame)
+		let controller = MenuBarItemController(model: model, openSettings: {}, popover: popover,
+			events: events.events, itemScreens: { [screen] })
+		let item = hiddenWindow(), panel = hiddenWindow(), other = hiddenWindow(), child = hiddenWindow()
+		panel.addChildWindow(child, ordered: .above)
+		defer { panel.removeChildWindow(child); child.close(); item.close(); panel.close(); other.close() }
+		XCTAssertTrue(child.parent === panel)
+		XCTAssertFalse(child.isVisible)
+		panel.contentView?.addSubview(try XCTUnwrap(popover.contentViewController?.view))
+		let downs: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+		for round in 1...3 {
+			popover.open = true
+			controller.trackPopover(item: item, anchoredTo: screen)
+			XCTAssertEqual(events.local.count, 1)
+			XCTAssertEqual(events.global.count, 1)
+			let local = try XCTUnwrap(events.local.values.first)
+			let global = try XCTUnwrap(events.global.values.first)
+			XCTAssertEqual(local.0, downs)
+			XCTAssertEqual(global.0, downs)
+			for inside in [item, panel, child] {
+				let down = try mouse(.leftMouseDown, in: inside)
+				XCTAssertTrue(local.1(down) === down)
+			}
+			XCTAssertTrue(popover.isShown)
+			switch round {
+			case 1:
+				global.1(try mouse(.otherMouseDown, in: other))
+			case 2:
+				let down = try mouse(.rightMouseDown, in: other)
+				XCTAssertTrue(local.1(down) === down, "an outside click must reach its target")
+			default:
+				events.center.post(name: NSApplication.didResignActiveNotification, object: nil)
+			}
+			XCTAssertEqual(popover.closes, round)
+			XCTAssertFalse(popover.isShown)
+			XCTAssertEqual(events.local.count, 0)
+			XCTAssertEqual(events.global.count, 0)
+			XCTAssertEqual(events.removals, round * 2)
+			events.center.post(name: NSApplication.didResignActiveNotification, object: nil)
+			XCTAssertEqual(popover.closes, round, "the closed presentation must release its observers")
+		}
+		XCTAssertFalse(item.isVisible || panel.isVisible || other.isVisible)
+	}
+
+	/// Wait for a real default-mode run-loop deadline. A common-mode 30 Hz
+	/// timer would get several opportunities to run even with no input.
+	private func idleRunLoop(for duration: TimeInterval) async {
+		await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+			let deadline = Timer(fire: Date(timeIntervalSinceNow: duration), interval: 0, repeats: false) { _ in continuation.resume() }
+			RunLoop.main.add(deadline, forMode: .default)
+		}
+	}
+
+	func testNativeFollowPreservesOpeningOffsetAcrossLayouts() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		let events = EventRecorder(), popover = HiddenPopover()
+		let tall = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let short = NSRect(x: -1280, y: -180, width: 1280, height: 720)
+		let controller = MenuBarItemController(model: model, openSettings: {}, popover: popover,
+			events: events.events, itemScreens: {
+				[.init(id: 1, frame: tall, visibleFrame: tall), .init(id: 2, frame: short, visibleFrame: short)]
+			})
+		let item = hiddenWindow(), panel = hiddenWindow()
+		defer { item.close(); panel.close() }
+		panel.contentView?.addSubview(try XCTUnwrap(popover.contentViewController?.view))
+		let initial = NSRect(x: 660, y: 1090, width: 68, height: 30)
+		for offset: CGFloat in [4, -3, 1] {
+			item.setFrame(initial, display: false)
+			panel.setFrame(NSRect(x: 471, y: 304 + offset, width: 446, height: 786), display: false)
+			popover.open = true
+			controller.trackShownPopover(from: try XCTUnwrap(item.contentView))
+			func follow(_ rect: NSRect, _ name: Notification.Name) {
+				item.setFrame(rect, display: false)
+				events.center.post(name: name, object: item)
+				XCTAssertTrue(controller.shownPopoverWindow === panel)
+			}
+			let wider = NSRect(x: 660, y: 1090, width: 82, height: 30)
+			follow(wider, NSWindow.didResizeNotification)
+			XCTAssertEqual(panel.frame.midX, 701)
+			XCTAssertEqual(panel.frame.maxY, 1090 + offset, "a wider amount must only change x")
+			for _ in 0..<3 {
+				let shifted = wider.offsetBy(dx: -14, dy: 0)
+				follow(shifted.offsetBy(dx: 0, dy: 62), NSWindow.didMoveNotification)
+				XCTAssertEqual(panel.frame.maxY, 1090 + offset, "ignore the offscreen status window")
+				follow(shifted, NSWindow.didMoveNotification)
+				XCTAssertEqual(panel.frame.midX, 687)
+				XCTAssertEqual(panel.frame.maxY, 1090 + offset, "reveal must not accumulate an offset")
+			}
+			follow(NSRect(x: -840, y: 510, width: 82, height: 30), NSWindow.didChangeScreenNotification)
+			XCTAssertEqual(panel.frame.height, 674)
+			XCTAssertEqual(panel.frame.maxY, 510 + offset)
+			XCTAssertGreaterThanOrEqual(panel.frame.minY, short.minY)
+			// A taller menu consumes more than the standard margin together
+			// with the frame decoration. The actual top limits content height.
+			follow(NSRect(x: -840, y: 480, width: 82, height: 60), NSWindow.didResizeNotification)
+			XCTAssertEqual(panel.frame.maxY, 480 + offset)
+			XCTAssertEqual(panel.frame.minY, short.minY)
+			XCTAssertEqual(popover.contentSize.height, 634 + offset)
+			follow(initial, NSWindow.didChangeScreenNotification)
+			XCTAssertEqual(panel.frame.height, 786)
+			XCTAssertEqual(panel.frame.maxY, 1090 + offset)
+			controller.closePopover()
+		}
+	}
+
+	func testNativePopoverFollowsNotificationsAndResizesWithoutPolling() async throws {
+		typealias Controller = MenuBarItemController
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		let events = EventRecorder(), popover = HiddenPopover()
+		let tall = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let short = NSRect(x: -1280, y: -180, width: 1280, height: 720)
+		@MainActor final class DisplayState {
+			var reads = 0
+			var verticalInset: CGFloat = 0
+		}
+		let displays = DisplayState()
+		let controller = Controller(model: model, openSettings: {}, popover: popover, events: events.events,
+			itemScreens: {
+				displays.reads += 1
+				let visible = short.insetBy(dx: 0, dy: displays.verticalInset)
+				return [.init(id: 1, frame: tall, visibleFrame: tall), .init(id: 2, frame: short, visibleFrame: visible)]
+			})
+		let item = hiddenWindow(), other = hiddenWindow()
+		let panel = hiddenWindow(NSRect(x: 0, y: 304, width: 446, height: 786))
+		defer { item.close(); panel.close(); other.close() }
+		let hosting = try XCTUnwrap(popover.contentViewController as? NSHostingController<MenuBarSurfaceView>)
+		panel.contentView?.addSubview(hosting.view)
+		popover.open = true
+		controller.trackPopover(item: item, anchoredTo: nil)
+		XCTAssertTrue(events.local.isEmpty && events.global.isEmpty, "native transient dismissal stays with AppKit")
+		events.center.post(name: NSWindow.didMoveNotification, object: other)
+		events.center.post(name: NSApplication.didResignActiveNotification, object: nil)
+		await idleRunLoop(for: 0.16)
+		XCTAssertEqual(displays.reads, 0, "no idle positioning or unrelated window updates")
+		XCTAssertEqual(popover.closes, 0)
+
+		item.setFrame(NSRect(x: -140, y: 510, width: 80, height: 30), display: false)
+		events.center.post(name: NSWindow.didChangeScreenNotification, object: item)
+		XCTAssertEqual(displays.reads, 1)
+		XCTAssertEqual(popover.contentSize.height, 648)
+		XCTAssertEqual(hosting.rootView.height, 648)
+		XCTAssertEqual(panel.frame, NSRect(x: -446, y: -164, width: 446, height: 674))
+		XCTAssertGreaterThanOrEqual(panel.frame.minY, short.minY)
+		XCTAssertEqual(panel.frame.maxY, item.frame.minY)
+
+		displays.verticalInset = 60
+		events.center.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+		XCTAssertEqual(popover.contentSize.height, 528)
+		XCTAssertEqual(panel.frame.height, 554)
+		XCTAssertEqual(panel.frame.maxY, 510)
+		item.setFrameOrigin(NSPoint(x: -900, y: 572))
+		events.center.post(name: NSWindow.didMoveNotification, object: item)
+		XCTAssertEqual(panel.frame.midX, -860)
+		XCTAssertEqual(panel.frame.maxY, 510, "a hidden native item stays on its own screen")
+		item.setFrame(NSRect(x: -900, y: 572, width: 120, height: 30), display: false)
+		events.center.post(name: NSWindow.didResizeNotification, object: item)
+		XCTAssertEqual(panel.frame.midX, -840)
+		item.setFrameOrigin(NSPoint(x: 800, y: 1090))
+		events.workspace.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+		XCTAssertEqual(displays.reads, 5)
+		XCTAssertEqual(popover.contentSize.height, 760)
+		XCTAssertEqual(hosting.rootView.height, 760)
+		XCTAssertEqual(panel.frame, NSRect(x: 637, y: 304, width: 446, height: 786))
+		XCTAssertTrue(controller.shownPopoverWindow === panel)
+		XCTAssertFalse(panel.isVisible || item.isVisible)
+		controller.closePopover()
+		popover.open = true
+		controller.trackPopover(item: item, anchoredTo: nil)
+		events.center.post(name: NSWindow.didMoveNotification, object: item)
+		XCTAssertEqual(displays.reads, 6, "reopening must not accumulate observers")
+		controller.closePopover()
+	}
+
+	func testClosingClickExpiresAfterTrackingAndPreservesLongPress() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		let events = EventRecorder(), popover = HiddenPopover()
+		let frame = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let screen = MenuBarItemController.ItemScreen(id: 1, frame: frame, visibleFrame: frame)
+		let controller = MenuBarItemController(model: model, openSettings: {}, popover: popover,
+			events: events.events, itemScreens: { [screen] })
+		let item = hiddenWindow(), other = hiddenWindow()
+		defer { item.close(); other.close() }
+		func closeOnDown() throws -> (NSEvent) -> NSEvent? {
+			popover.open = true
+			controller.trackPopover(item: item, anchoredTo: screen)
+			let down = try mouse(.leftMouseDown, in: item)
+			events.current = down
+			events.pressed = true
+			controller.closePopover()
+			XCTAssertTrue(events.global.isEmpty)
+			XCTAssertEqual(events.local.count, 1)
+			let monitor = try XCTUnwrap(events.local.values.first)
+			XCTAssertEqual(monitor.0, [.leftMouseDown, .leftMouseUp, .keyDown])
+			XCTAssertTrue(monitor.1(down) === down)
+			return monitor.1
+		}
+
+		_ = try closeOnDown()
+		events.pressed = false // AppKit consumed mouse-up, no following event.
+		await idleRunLoop(for: 0.35)
+		XCTAssertTrue(events.local.isEmpty)
+		XCTAssertFalse(controller.consumeClosingClick(try mouse(.leftMouseUp, in: item, time: 2)))
+
+		let held = try closeOnDown()
+		await idleRunLoop(for: 0.35)
+		XCTAssertEqual(events.local.count, 1)
+		events.pressed = false
+		XCTAssertNil(held(try mouse(.leftMouseUp, in: item, time: 15)))
+		XCTAssertTrue(events.local.isEmpty)
+		_ = try closeOnDown()
+		XCTAssertTrue(controller.consumeClosingClick(try mouse(.leftMouseUp, in: item, time: 3)),
+			"button tracking may deliver the up directly to the action")
+		XCTAssertTrue(events.local.isEmpty)
+
+		let drag = try closeOnDown()
+		let outside = try mouse(.leftMouseUp, in: other, time: 2)
+		XCTAssertTrue(drag(outside) === outside)
+		XCTAssertTrue(events.local.isEmpty)
+
+		let cancel = try closeOnDown()
+		let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+			timestamp: 2, windowNumber: item.windowNumber, context: nil, characters: "\u{1b}",
+			charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+		XCTAssertTrue(cancel(escape) === escape)
+		XCTAssertTrue(events.local.isEmpty)
+
+		let next = try closeOnDown()
+		let newDown = try mouse(.leftMouseDown, in: item, time: 2)
+		XCTAssertTrue(next(newDown) === newDown)
+		XCTAssertTrue(events.local.isEmpty)
+		XCTAssertFalse(controller.consumeClosingClick(try mouse(.leftMouseUp, in: item, time: 3)))
+		popover.open = true
+		controller.trackPopover(item: item, anchoredTo: nil)
+		controller.closePopover()
+		XCTAssertTrue(events.local.isEmpty && events.global.isEmpty)
+	}
+
+	func testOrderedParkingOnStackedSeamNeedsIndependentEvidence() throws {
+		typealias Controller = MenuBarItemController
+		let top = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let bottom = NSRect(x: 0, y: -900, width: 1440, height: 900)
+		let screens: [Controller.ItemScreen] = [.init(id: 1, frame: top, visibleFrame: top),
+			.init(id: 2, frame: bottom, visibleFrame: bottom)]
+		let initial = NSRect(x: 1765, y: 1090, width: 27, height: 30)
+		let last = try XCTUnwrap(Controller.itemPlacement(initial, isVisible: true, screens: screens))
+		let parked = NSRect(x: 0, y: -30, width: 27, height: 30)
+		var history = Controller.ItemHistory()
+		_ = history.resolve(initial, isVisible: true, screenID: 1, screens: screens)
+		let held = try XCTUnwrap(history.resolve(parked, isVisible: true, screenID: 2, screens: screens))
+		XCTAssertEqual(held.screen.id, 1)
+		XCTAssertEqual(held.frame, initial)
+		XCTAssertFalse(held.isRevealed)
+		XCTAssertEqual(history.resolve(parked, isVisible: true, screenID: 2, screens: screens)?.screen.id, 1,
+			"re-reading the same ambiguous position does not confirm a move")
+		var clicked = history
+		XCTAssertEqual(clicked.resolve(parked, isVisible: true, screenID: 2, screens: screens, clicked: true)?.screen.id, 2)
+		let hidden = NSRect(x: 0, y: 32, width: 27, height: 30)
+		XCTAssertEqual(history.resolve(hidden, isVisible: false, screenID: 1, screens: screens)?.screen.id, 2)
+		let confirmed = try XCTUnwrap(history.resolve(parked, isVisible: true, screenID: 2, screens: screens))
+		XCTAssertTrue(confirmed.isRevealed)
+		XCTAssertEqual(confirmed.screen.id, 2)
+		for prior in [nil, confirmed] {
+			let left = try XCTUnwrap(Controller.itemPlacement(parked, isVisible: true, screenID: 2,
+				screens: screens, lastRevealed: prior))
+			XCTAssertTrue(left.isRevealed)
+			XCTAssertEqual(left.screen.id, 2)
+		}
+		let moved = try XCTUnwrap(Controller.itemPlacement(parked.offsetBy(dx: 340, dy: 0),
+			isVisible: true, screenID: 2, screens: screens, lastRevealed: last))
+		XCTAssertEqual(moved.screen.id, 2)
+		XCTAssertTrue(moved.isRevealed)
+	}
+
+	func testPopoverParkingOverlapAndIndependentDisplays() throws {
+		typealias Controller = MenuBarItemController
+		func screen(_ id: CGDirectDisplayID, _ frame: NSRect) -> Controller.ItemScreen {
+			.init(id: id, frame: frame, visibleFrame: frame)
+		}
+		let main = screen(1, NSRect(x: 0, y: 0, width: 3360, height: 1890))
+		let left = screen(2, NSRect(x: -1200, y: -30, width: 1200, height: 1920))
+		let lower = screen(3, NSRect(x: 0, y: -1120, width: 1792, height: 1120))
+		let screens = [left, lower, main]
+		let initial = NSRect(x: 3320, y: 1860, width: 40, height: 30)
+		let last = try XCTUnwrap(Controller.itemPlacement(initial, isVisible: true, screens: screens))
+		let panel = NSRect(x: 0, y: 0, width: 446, height: 786)
+		for y in [-30, -26] {
+			let parked = NSRect(x: 0, y: y, width: 27, height: 30)
+			let held = try XCTUnwrap(Controller.itemPlacement(parked, isVisible: y == -26,
+				screenID: lower.id, screens: screens, lastRevealed: last))
+			XCTAssertFalse(held.isRevealed)
+			XCTAssertEqual(held.screen.id, main.id)
+			XCTAssertEqual(held.frame, initial)
+			XCTAssertEqual(Controller.nativeOrigin(for: panel, at: held, anchored: false), NSPoint(x: 2914, y: 1074))
+		}
+		let hidden = NSRect(x: -900, y: 1922, width: 120, height: 30)
+		let moved = try XCTUnwrap(Controller.itemPlacement(hidden, isVisible: false, screens: screens, lastRevealed: last))
+		XCTAssertEqual(moved.screen.id, left.id)
+		XCTAssertEqual(Controller.nativeOrigin(for: panel, at: moved, anchored: false), NSPoint(x: -1063, y: 1074))
+		XCTAssertNil(Controller.nativeOrigin(for: panel, at: moved, anchored: true))
+		let lowerHidden = NSRect(x: 600, y: 32, width: 40, height: 30)
+		XCTAssertEqual(Controller.itemPlacement(lowerHidden, isVisible: false, screens: screens,
+			lastRevealed: last)?.screen.id, lower.id)
+	}
+
+	/// The item's button in a borderless window AppKit does not constrain, so it
+	/// can stand where a hidden menu bar keeps the item.
+	private final class StatusItemTestWindow: NSWindow {
+		override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+
+		// The test dispatches mouse boundaries locally without starting AppKit's
+		// nested button tracking loop or sending clicks to the WindowServer.
+		override func sendEvent(_ event: NSEvent) {}
+	}
+
+	private func itemHost(for button: NSStatusBarButton, at frame: NSRect) -> NSWindow {
+		let window = StatusItemTestWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+		window.isReleasedWhenClosed = false
+		window.contentView = button
+		window.setFrame(frame, display: false)
+		window.orderFrontRegardless()
+		return window
+	}
+
+	func testPopoverOpensUnderAnItemWhoseWindowIsAboveTheScreen() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		let controller = MenuBarItemController(model: model, openSettings: {})
+		defer { controller.closePopover() }
+		let screen = try XCTUnwrap(NSScreen.screens.first?.frame)
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let hidden = NSRect(x: screen.midX - 40, y: screen.maxY + 32, width: 80, height: 30)
+		let host = itemHost(for: button, at: hidden)
+		defer { host.close() }
+		XCTAssertEqual(host.frame, hidden, "the fixture item must stay above the screen")
+		button.performClick(nil)
+		let shown = try XCTUnwrap(controller.shownPopoverWindow)
+		XCTAssertEqual(shown.frame.midX, hidden.midX, accuracy: 2, "the popover is centred under the item, not at a screen corner")
+		XCTAssertEqual(shown.frame.maxY, screen.maxY - hidden.height, accuracy: 2, "the popover hangs from the menu bar")
+		let anchorFrame = NSRect(x: hidden.minX, y: screen.maxY - hidden.height, width: hidden.width, height: hidden.height)
+		let anchor = try XCTUnwrap(NSApp.windows.first { $0 !== host && $0.isVisible && $0.frame == anchorFrame })
+		XCTAssertTrue(anchor.ignoresMouseEvents, "the anchor must let clicks reach the menu bar")
+		controller.closePopover()
+		XCTAssertNil(controller.shownPopoverWindow)
+		XCTAssertFalse(anchor.isVisible, "the anchor leaves with the popover")
+	}
+
+	func testHiddenItemKeepsItsWidthUntilThePopoverCloses() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		model.preferences.menuBarValue = .icon
+		let controller = MenuBarItemController(model: model, openSettings: {})
+		defer { controller.closePopover() }
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let clock = ContinuousClock()
+		var deadline = clock.now.advanced(by: .seconds(2))
+		while !button.title.isEmpty, clock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+		XCTAssertEqual(button.title, "")
+		let screen = try XCTUnwrap(NSScreen.screens.first?.frame)
+		let visible = NSRect(x: screen.midX - 40, y: screen.maxY - 30, width: 80, height: 30)
+		let host = itemHost(for: button, at: visible)
+		defer { host.close() }
+		XCTAssertEqual(host.frame, visible)
+		XCTAssertTrue(host.isVisible)
+		button.performClick(nil)
+		XCTAssertNotNil(controller.shownPopoverWindow)
+		// In the menu bar the item follows its data while the popover is open.
+		model.preferences.menuBarValue = .tokens
+		let tokens = try XCTUnwrap(model.menuBarText)
+		XCTAssertNotEqual(tokens, "")
+		deadline = clock.now.advanced(by: .seconds(2))
+		while button.title != tokens, clock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+		XCTAssertEqual(button.title, tokens)
+		// The pointer leaves the menu bar for the popover and the menu bar hides;
+		// then new usage changes the item's text. Only the status bar resizes its
+		// window to a new title, so a fixture cannot show the popover's jump
+		// itself; what prevents it is that the title waits.
+		host.setFrame(NSRect(x: visible.minX, y: screen.maxY + 32, width: visible.width, height: visible.height), display: false)
+		model.preferences.menuBarValue = .cost
+		let expected = try XCTUnwrap(model.menuBarText)
+		XCTAssertNotEqual(expected, tokens)
+		try await Task.sleep(for: .milliseconds(300))
+		XCTAssertEqual(button.title, tokens, "a new width would re-anchor the popover to the item above the screen")
+		controller.closePopover()
+		deadline = clock.now.advanced(by: .seconds(2))
+		while button.title != expected, clock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+		XCTAssertEqual(button.title, expected, "the item catches up once the popover closes")
+	}
+
+	func testAnchoredPopoverFollowsRevealedItemAndFlushesDeferredTitle() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		model.preferences.menuBarValue = .tokens
+		let controller = MenuBarItemController(model: model, openSettings: {})
+		defer { controller.closePopover() }
+		let screen = try XCTUnwrap(NSScreen.screens.first?.frame)
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let hidden = NSRect(x: screen.midX - 40, y: screen.maxY + 32, width: 80, height: 30)
+		let host = itemHost(for: button, at: hidden)
+		defer { host.close() }
+		let oldTitle = button.title
+		button.performClick(nil)
+		let window = try XCTUnwrap(controller.shownPopoverWindow)
+		XCTAssertEqual(window.frame.midX, hidden.midX, accuracy: 2)
+		model.preferences.menuBarValue = .cost
+		let latestTitle = try XCTUnwrap(model.menuBarText)
+		XCTAssertNotEqual(oldTitle, latestTitle)
+		try await Task.sleep(for: .milliseconds(100))
+		XCTAssertEqual(button.title, oldTitle)
+
+		let revealed = NSRect(x: hidden.minX - 80, y: screen.maxY - hidden.height, width: 160, height: hidden.height)
+		host.setFrame(revealed, display: false)
+		XCTAssertEqual(host.frame, revealed, "the test window must reach the menu bar")
+		XCTAssertTrue(host.isVisible, "the simulated menu bar is ordered in")
+		let deadline = ContinuousClock.now + .seconds(2)
+		while (abs(window.frame.midX - revealed.midX) > 2 || button.title != latestTitle),
+			ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+		XCTAssertTrue(controller.shownPopoverWindow === window, "the same popover stays open")
+		XCTAssertEqual(window.frame.midX, revealed.midX, accuracy: 2, "the panel follows the 40 pt move")
+		XCTAssertEqual(button.title, latestTitle, "revealing the item flushes pending data without a second model update")
+
+		host.setFrameOrigin(NSPoint(x: revealed.minX, y: hidden.minY))
+		try await Task.sleep(for: .milliseconds(100))
+		XCTAssertEqual(window.frame.midX, revealed.midX, accuracy: 2)
+		XCTAssertEqual(window.frame.maxY, revealed.minY, accuracy: 2, "hiding again keeps the popover below the menu bar")
+	}
+
+	func testHiddenPopoverUsesTheSelectedDisplaysVisibleHeight() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		let frame = try XCTUnwrap(NSScreen.screens.first?.frame)
+		let shortVisibleFrame = frame.divided(atDistance: 600, from: .maxYEdge).slice
+		let selected = MenuBarItemController.ItemScreen(id: 1, frame: frame, visibleFrame: shortVisibleFrame)
+		let otherFrame = frame.offsetBy(dx: 0, dy: frame.height)
+		let above = MenuBarItemController.ItemScreen(id: 2, frame: otherFrame, visibleFrame: otherFrame)
+		let controller = MenuBarItemController(model: model, openSettings: {}, itemScreens: { [above, selected] })
+		defer { controller.closePopover() }
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let host = itemHost(for: button, at: NSRect(x: frame.midX - 40, y: frame.maxY + 32, width: 80, height: 30))
+		defer { host.close() }
+		button.performClick(nil)
+		let window = try XCTUnwrap(controller.shownPopoverWindow)
+		XCTAssertEqual(window.frame.maxY, frame.maxY - 30, accuracy: 2)
+		XCTAssertGreaterThanOrEqual(window.frame.height, 528)
+		XCTAssertLessThan(window.frame.height, 560, "528 pt of content plus the native popover chrome")
+	}
+
+	/// Exercise the registered action itself. Use the real display ID for
+	/// the lower half so window.screen corroborates the click at the seam.
+	func testStatusButtonActionConfirmsLowerScreenAtSeam() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		let display = try XCTUnwrap(NSScreen.screens.first)
+		let number = try XCTUnwrap(display.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+		let (upper, lower) = display.frame.divided(atDistance: floor(display.frame.height / 2), from: .maxYEdge)
+		let lowerID = number.uint32Value
+		let controller = MenuBarItemController(model: model, openSettings: {}, itemScreens: {
+			[.init(id: lowerID &+ 1, frame: upper, visibleFrame: upper),
+			 .init(id: lowerID, frame: lower, visibleFrame: lower)]
+		})
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let action = try XCTUnwrap(button.action)
+		let host = itemHost(for: button, at: NSRect(x: upper.maxX - 160, y: upper.maxY - 30, width: 80, height: 30))
+		defer { controller.closePopover(); host.close() }
+		func click() throws -> NSWindow {
+			let event = try mouse(.leftMouseUp, in: host, time: ProcessInfo.processInfo.systemUptime)
+			NSApp.postEvent(event, atStart: true)
+			_ = try XCTUnwrap(NSApp.nextEvent(matching: .leftMouseUp,
+				until: Date(timeIntervalSinceNow: 0.2), inMode: .default, dequeue: true))
+			XCTAssertTrue(NSApp.currentEvent?.window === host)
+			XCTAssertTrue(NSApp.sendAction(action, to: button.target, from: button))
+			return try XCTUnwrap(controller.shownPopoverWindow)
+		}
+		let first = try click()
+		XCTAssertGreaterThan(first.frame.midX, upper.midX)
+		controller.closePopover()
+		XCTAssertFalse(controller.popoverIsShown)
+		host.setFrameOrigin(NSPoint(x: lower.minX, y: lower.maxY - 30))
+		XCTAssertEqual(host.frame.maxY, lower.maxY)
+		XCTAssertTrue(host.screen === display)
+		let second = try click()
+		XCTAssertLessThan(second.frame.midX, lower.midX,
+			"handleClick must forward the button release or the old upper-right anchor wins")
+	}
+
+	func testEarlyPopoverFollowsInitialMenuBarPlacement() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		let controller = MenuBarItemController(model: model, openSettings: {})
+		defer { controller.closePopover() }
+		let screen = try XCTUnwrap(NSScreen.screens.first?.frame)
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let initial = NSRect(x: screen.maxX - 40, y: screen.maxY - 30, width: 40, height: 30)
+		let host = itemHost(for: button, at: initial)
+		defer { host.close() }
+		button.performClick(nil)
+		let window = try XCTUnwrap(controller.shownPopoverWindow)
+		let openingOffset = window.frame.maxY - initial.minY
+		XCTAssertGreaterThan(window.frame.midX, screen.midX + 40, "the panel starts at the right side")
+		host.setFrameOrigin(NSPoint(x: screen.minX, y: screen.minY - initial.height))
+		try await Task.sleep(for: .milliseconds(100))
+		host.setFrameOrigin(NSPoint(x: screen.minX, y: screen.minY - 26))
+		try await Task.sleep(for: .milliseconds(100))
+		XCTAssertGreaterThan(window.frame.midX, screen.midX, "partial overlap must not flash at the left edge")
+		let settled = NSRect(x: screen.midX - 40, y: screen.maxY + 32, width: 80, height: 30)
+		host.setFrame(settled, display: false)
+		let deadline = ContinuousClock.now + .seconds(2)
+		while abs(window.frame.midX - settled.midX) > 2, ContinuousClock.now < deadline {
+			try await Task.sleep(for: .milliseconds(10))
+		}
+		XCTAssertTrue(controller.shownPopoverWindow === window)
+		XCTAssertEqual(window.frame.midX, settled.midX, accuracy: 2, "the early-open popover follows the settled item")
+		XCTAssertEqual(window.frame.maxY, screen.maxY - settled.height + openingOffset, accuracy: 1)
+		host.setFrame(initial, display: false)
+		try await Task.sleep(for: .milliseconds(100))
+		XCTAssertEqual(window.frame.maxY - initial.minY, openingOffset, accuracy: 1)
+	}
+
+	func testAnchoredCloseSuppressesOnlyItsOwnMouseUp() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		let controller = MenuBarItemController(model: model, openSettings: {})
+		defer { controller.closePopover() }
+		let screen = try XCTUnwrap(NSScreen.screens.first?.frame)
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let hidden = NSRect(x: screen.midX - 40, y: screen.maxY + 32, width: 80, height: 30)
+		let revealed = hidden.offsetBy(dx: 0, dy: -62)
+		let host = itemHost(for: button, at: hidden)
+		defer { host.close() }
+		let action = try XCTUnwrap(button.action)
+		var time = ProcessInfo.processInfo.systemUptime
+		func current(_ type: NSEvent.EventType, number: Int = 0) throws -> NSEvent {
+			time += 0.05
+			let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: 12, y: 12),
+				modifierFlags: [], timestamp: time, windowNumber: host.windowNumber,
+				context: nil, eventNumber: number, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+			NSApp.postEvent(event, atStart: true)
+			let mask: NSEvent.EventTypeMask = type == .leftMouseDown ? .leftMouseDown : .leftMouseUp
+			let queued = try XCTUnwrap(NSApp.nextEvent(matching: mask, until: Date(timeIntervalSinceNow: 0.2),
+				inMode: .default, dequeue: true))
+			let active = try XCTUnwrap(NSApp.currentEvent)
+			XCTAssertTrue(active.window === host)
+			XCTAssertEqual(active.type, type)
+			XCTAssertEqual(active.eventNumber, number)
+			XCTAssertEqual(active.timestamp, event.timestamp, accuracy: 1e-9)
+			return queued
+		}
+		func openAnchored() throws {
+			host.setFrame(hidden, display: false)
+			_ = try current(.leftMouseUp, number: 17)
+			XCTAssertTrue(NSApp.sendAction(action, to: controller, from: button))
+			XCTAssertTrue(controller.popoverIsShown)
+			host.setFrame(revealed, display: false)
+		}
+		try openAnchored()
+		let closingDown = try current(.leftMouseDown)
+		controller.closePopover()
+		XCTAssertFalse(controller.popoverIsShown)
+		NSApp.sendEvent(closingDown) // AppKit can dispatch the current down after willClose.
+		_ = try current(.leftMouseUp)
+		XCTAssertTrue(NSApp.sendAction(action, to: controller, from: button))
+		XCTAssertFalse(controller.popoverIsShown, "the closing press cannot reopen the popover")
+		if controller.popoverIsShown { controller.closePopover() }
+
+		try openAnchored()
+		_ = try current(.leftMouseDown)
+		controller.closePopover()
+		_ = try current(.leftMouseUp) // AppKit consumes the up; no action or monitor callback.
+		NSApp.sendEvent(try current(.leftMouseDown))
+		_ = try current(.leftMouseUp)
+		XCTAssertTrue(NSApp.sendAction(action, to: controller, from: button))
+		XCTAssertTrue(controller.popoverIsShown, "a new press may reuse the previous press's event number")
+
+		controller.closePopover()
+		XCTAssertFalse(controller.popoverIsShown)
+		// With the menu bar revealed, the next open uses the native button.
+		NSApp.sendEvent(try current(.leftMouseDown))
+		_ = try current(.leftMouseUp)
+		XCTAssertTrue(NSApp.sendAction(action, to: controller, from: button))
+		XCTAssertTrue(controller.popoverIsShown, "programmatic close leaves the next click available")
+		_ = try current(.leftMouseDown)
+		controller.closePopover()
+		_ = try current(.leftMouseUp) // The native path handles its own release.
+		NSApp.sendEvent(try current(.leftMouseDown))
+		_ = try current(.leftMouseUp)
+		XCTAssertTrue(NSApp.sendAction(action, to: controller, from: button))
+		XCTAssertTrue(controller.popoverIsShown, "native close leaves the next click available")
+	}
+
 	// The status item adds its own bar window on each extra display once it has
 	// content; only content windows tell whether the warm-up showed something.
 	private static func visibleContentWindowNumbers() -> Set<Int> {
@@ -911,6 +1751,53 @@ final class MenuBarChromeTests: XCTestCase {
 			width: 280
 		)
 		XCTAssertTrue(codexLines.contains { $0.contains("gpt-6-luna") && !$0.contains("Codex") }, "single-client should omit suffix: \(codexLines)")
+	}
+
+	func testRhythmPeakWindowRendersBothEndpoints() throws {
+		let environment = ProcessInfo.processInfo.environment
+		defer {
+			for key in ["AGENTDECK_TEST_LOCALE", "AGENTDECK_TEST_WIDTH"] {
+				if let value = environment[key] { setenv(key, value, 1) } else { unsetenv(key) }
+			}
+		}
+		let cases = [
+			("en", 10, "10:00\u{202F}AM–11:00\u{202F}AM"),
+			("en", 11, "11:00\u{202F}AM–12:00\u{202F}PM"),
+			("en", 22, "10:00\u{202F}PM–11:00\u{202F}PM"),
+			("zh-Hans", 11, "11:00–12:00"),
+			("zh-Hans", 22, "22:00–23:00"),
+		]
+		// Vision may insert spaces and recognize the range dash as a hyphen.
+		func normalized(_ text: String) -> String {
+			text.filter { !$0.isWhitespace }.replacingOccurrences(of: "–", with: "-")
+		}
+		for (language, hour, expected) in cases {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			let value = DesktopFormat.hourWindow(hour)
+			XCTAssertEqual(value, expected)
+			let figures = [
+				StatChip(id: "active", label: t(DesktopCopy.rhythmActive), value: t(DesktopCopy.rhythmActiveValue, Int64(30), Int64(30)), accented: true),
+				StatChip(id: "busiest", label: t(DesktopCopy.rhythmBusiest), value: DesktopFormat.weekdayName("wednesday")),
+				StatChip(id: "quietest", label: t(DesktopCopy.rhythmQuietest), value: DesktopFormat.weekdayName("thursday")),
+				StatChip(id: "peak-window", label: t(DesktopCopy.rhythmPeakWindow), value: value),
+			]
+			for width in [420, 280] {
+				setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
+				let content = RhythmBlockView(block: RhythmBlockModel(available: true, figures: figures), expansion: { _ in .constant(false) })
+					.padding(.horizontal, MenuBarGeometry.padding)
+					.frame(width: CGFloat(width), height: 220, alignment: .topLeading)
+					.background(DesktopVisualTheme.background)
+					.environment(\.colorScheme, .dark)
+				let hosting = NSHostingView(rootView: content)
+				hosting.frame = NSRect(x: 0, y: 0, width: width, height: 220)
+				let png = try renderedViewPNG(hosting)
+				let context = "Rhythm \(language) \(width) \(hour)"
+				add(renderingAttachment(png, named: context))
+				let text = try renderedQuotaObservations(hosting, language: language)
+					.compactMap { $0.topCandidates(1).first?.string }
+				XCTAssertTrue(text.map(normalized).contains(normalized(expected)), "\(context): \(text)")
+			}
+		}
 	}
 
 	func testRhythmHoverClearsOnlyTheCellThatActuallyExited() {

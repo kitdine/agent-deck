@@ -6,12 +6,12 @@ import XCTest
 @MainActor
 final class DesktopPreferencesTests: XCTestCase {
 	func testDebugXCTestHostDisablesAutomaticRefreshAndRejectsUnsafeAcceptanceHome() throws {
-		XCTAssertFalse(debugAutomaticRefreshEnabled(environment: [
-			"XCTestConfigurationFilePath": "/private/tmp/test.xctestconfiguration",
-		]))
-		XCTAssertTrue(debugAutomaticRefreshEnabled(environment: [:]))
+		XCTAssertFalse(debugAutomaticRefreshEnabled(
+			environment: ["XCTestConfigurationFilePath": "/private/tmp/test.xctestconfiguration"],
+			resolution: .isolated(URL(fileURLWithPath: "/private/tmp/agentdeck-macos-xctest.fixture/home"))
+		))
 		XCTAssertThrowsError(try debugTestHome(environment: [
-			"AGENTDECK_TEST_HOME": NSHomeDirectory(),
+			"AGENTDECK_TEST_HOME": "/unsafe/agentdeck-fixture",
 		])) { error in
 			XCTAssertEqual(error as? DebugTestIsolationError, .unsafeHome)
 		}
@@ -43,7 +43,7 @@ final class DesktopPreferencesTests: XCTestCase {
 		XCTAssertEqual(
 			resolveDebugHome(environment: [
 				"XCTestConfigurationFilePath": "/private/tmp/test.xctestconfiguration",
-				"AGENTDECK_TEST_HOME": NSHomeDirectory(),
+				"AGENTDECK_TEST_HOME": "/unsafe/agentdeck-fixture",
 			]),
 			.unsafeHome
 		)
@@ -55,7 +55,45 @@ final class DesktopPreferencesTests: XCTestCase {
 			]),
 			.isolated(isolatedHome)
 		)
-		XCTAssertEqual(resolveDebugHome(environment: [:]), .real)
+	}
+
+	func testDebugRealStateRequiresExplicitOptIn() {
+		XCTAssertEqual(resolveDebugHome(environment: [:]), .missingRealStateOptIn)
+		XCTAssertEqual(resolveDebugHome(environment: ["AGENTDECK_ALLOW_DEBUG_REAL_STATE": "0"]), .missingRealStateOptIn)
+		let optedIn = ["AGENTDECK_ALLOW_DEBUG_REAL_STATE": "1"]
+		let resolution = resolveDebugHome(environment: optedIn)
+		XCTAssertEqual(resolution, .real)
+		XCTAssertTrue(debugAutomaticRefreshEnabled(environment: optedIn, resolution: resolution))
+		var withUnsafeHome = optedIn
+		withUnsafeHome["AGENTDECK_TEST_HOME"] = "/unsafe/agentdeck-fixture"
+		XCTAssertEqual(resolveDebugHome(environment: withUnsafeHome), .unsafeHome)
+	}
+
+	func testHostedXCTestRejectsDebugRealStateOptIn() {
+		let environment = [
+			"XCTestConfigurationFilePath": "/private/tmp/test.xctestconfiguration",
+			"AGENTDECK_ALLOW_DEBUG_REAL_STATE": "1",
+		]
+		XCTAssertEqual(resolveDebugHome(environment: environment), .missingForHostedTest)
+		var withHome = environment
+		withHome["AGENTDECK_TEST_HOME"] = "/private/tmp/agentdeck-macos-xctest.fixture/home"
+		XCTAssertEqual(resolveDebugHome(environment: withHome), .missingForHostedTest)
+	}
+
+	func testDebugIsolatedTestHomeDisablesAutomaticRefreshWithoutXCTestMarker() {
+		let path = "/private/tmp/agentdeck-macos-xctest.fixture/home"
+		let environment = ["AGENTDECK_TEST_HOME": path]
+		let resolution = resolveDebugHome(environment: environment)
+		XCTAssertEqual(resolution, .isolated(URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL))
+		XCTAssertFalse(debugAutomaticRefreshEnabled(environment: environment, resolution: resolution))
+	}
+
+	func testDebugAcceptanceHomeKeepsAutomaticRefreshEnabled() throws {
+		let home = try makeHome()
+		let environment = ["AGENTDECK_TEST_HOME": home.path]
+		let resolution = resolveDebugHome(environment: environment)
+		XCTAssertEqual(resolution, .isolated(home))
+		XCTAssertTrue(debugAutomaticRefreshEnabled(environment: environment, resolution: resolution))
 	}
 
 	// MARK: Acceptance clock home (pricing #8 freshness)
