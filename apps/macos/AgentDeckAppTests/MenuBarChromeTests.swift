@@ -84,6 +84,64 @@ final class MenuBarChromeTests: XCTestCase {
 		}
 	}
 
+	func testPricingIdentityHoverRetainsAmountAndExplainsGroupsAndOnlyTheirRemainder() async throws {
+		let previous = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let previous { setenv("AGENTDECK_TEST_LOCALE", previous, 1) }
+			else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+			.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("desktop/fixtures/v1")
+		let base = try Data(contentsOf: fixtures.appendingPathComponent("snapshot-complete.json"))
+		let pricing = try Data(contentsOf: fixtures.appendingPathComponent("pricing-display.json"))
+		var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: base) as? [String: Any])
+		var snapshot = try XCTUnwrap(envelope["data"] as? [String: Any])
+		var projection = try XCTUnwrap(JSONSerialization.jsonObject(with: pricing) as? [String: Any])
+		var scopes = try XCTUnwrap(projection["scopes"] as? [[String: Any]])
+		let all = try XCTUnwrap(scopes.firstIndex { $0["client"] as? String == "all" })
+		var periods = try XCTUnwrap(scopes[all]["periods"] as? [[String: Any]])
+		let index = try XCTUnwrap(periods.firstIndex { $0["period"] as? String == "7d" })
+		let pricingTemplate = try XCTUnwrap(periods[index]["pricing"] as? [String: Any])
+		periods[index]["models"] = [[
+			"key": "split-alias", "client": "codex", "tokens": 42000, "calls": 4, "pricing": pricingTemplate,
+			"unpriced_reasons": ["model_mapping_unproven", "model_unresolved"],
+			"mappings": [
+				["evidence_class": "scoped_vendor_identity", "resolved_model": "late-model", "rule_id": "later",
+				 "effective_from": "2027-01-02T09:00:00Z", "scope": ["endpoint": "official", "include_channels": ["api_key"]],
+				 "from_date": "2027-01-02", "until_date": "2027-01-08", "calls": 2, "priced_calls": 1, "rate_missing_calls": 1],
+				["evidence_class": "scoped_vendor_identity", "resolved_model": "gpt-5.4", "rule_id": "earlier",
+				 "effective_from": "2027-01-02T00:00:00Z", "scope": ["endpoint": "official", "include_channels": ["api_key"]],
+				 "from_date": "2027-01-02", "until_date": "2027-01-02", "calls": 1, "priced_calls": 1, "rate_missing_calls": 0],
+			],
+			"unmapped_unpriced_calls": 1, "unmapped_reasons": ["model_mapping_unproven"],
+		]]
+		periods[index]["pricing"] = pricingTemplate.merging(["reasons": ["model_mapping_unproven", "model_experimental"]]) { _, new in new }
+		scopes[all]["periods"] = periods
+		projection["scopes"] = scopes
+		snapshot["pricing"] = projection
+		envelope["data"] = snapshot
+		let update = try decodeDesktopWireEnvelopeV1(JSONSerialization.data(withJSONObject: envelope))
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(update)))
+		await model.coordinator.refresh()
+		model.selectedClient = "all"
+		model.selectedPeriod = "7d"
+		for language in ["en", "zh-Hans"] {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			let row = try XCTUnwrap(model.attributionPanel.models.first { $0.name.contains("split-alias") })
+			XCTAssertEqual(row.value, "≈$1.66")
+			// PanelRowModel includes the row title before the amount and explanations.
+			XCTAssertEqual(row.hint.count, 7)
+			let english = language == "en"
+			XCTAssertEqual(row.hint.dropFirst().first, english ? "Amount ≈$1.66 · 100%" : "金额 ≈$1.66 · 100%")
+			XCTAssertEqual(row.hint.dropFirst(2).first, english ? "1 call priced as gpt-5.4" : "1 次按 gpt-5.4 计价")
+			XCTAssertEqual(row.hint.dropFirst(4).first, english ? "2 calls confirmed as late-model: 1 priced, 1 without a catalog price"
+				: "2 次确认为 late-model：1 次已计价，1 次目录中没有它的价格")
+			XCTAssertEqual(row.hint.last, english ? "No source confirms the model for the other calls" : "其余调用的实际模型没有来源确认")
+			XCTAssertTrue(model.hero.hint.contains(english ? "Model not confirmed" : "实际模型未经确认"))
+			XCTAssertTrue(model.hero.hint.contains(english ? "Experimental model" : "实验模型"))
+		}
+	}
+
 	func testEmptyRequestPricingPeriodShowsZeroInMenuBar() async throws {
 		let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
 			.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("desktop/fixtures/v1")
@@ -293,6 +351,79 @@ final class MenuBarChromeTests: XCTestCase {
 		XCTAssertTrue(window.firstResponder === button, "focus must remain on Retry after failure")
 	}
 
+	/// The panel tab bar is a tab list: at any moment exactly the presented tab
+	/// reports AXSelected, whatever its symbol or position. Read from the
+	/// accessibility elements the hosting view actually exposes, not from model
+	/// state, because the defect lived in how SwiftUI bridged the button.
+	func testPanelTabsReportExactlyThePresentedTabAsAccessibilitySelected() async throws {
+		let oldWidth = ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"]
+		defer { if let oldWidth { setenv("AGENTDECK_TEST_WIDTH", oldWidth, 1) } else { unsetenv("AGENTDECK_TEST_WIDTH") } }
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		let tabs = model.panelTabs
+		XCTAssertTrue(tabs.map(\.id).contains(.attribution), "the fixture must offer the attribution tab")
+		XCTAssertGreaterThanOrEqual(tabs.count, 4)
+		for width in [420, 280] {
+			setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
+			for presented in tabs.map(\.id) {
+				model.selectPanel(presented)
+				XCTAssertEqual(model.presentedPanel, presented)
+				let hosting = NSHostingView(rootView: MenuBarSurfaceView(model: model, height: MenuBarGeometry.maximumHeight))
+				hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: MenuBarGeometry.maximumHeight)
+				hosting.layoutSubtreeIfNeeded()
+				hosting.displayIfNeeded()
+				let selected = panelTabAccessibilitySelection(hosting, labels: model.panelTabs.map(\.accessibilityLabel))
+				let expected = Dictionary(uniqueKeysWithValues: model.panelTabs.map { ($0.accessibilityLabel, $0.id == presented) })
+				XCTAssertEqual(selected, expected, "width \(width), presented \(presented)")
+				XCTAssertEqual(selected.values.filter { $0 }.count, 1, "width \(width), presented \(presented)")
+			}
+		}
+	}
+
+	/// AXSelected of every button whose label is a panel tab's, keyed by label.
+	/// A label that matches more than one button is reported as a failure.
+	private func panelTabAccessibilitySelection(_ view: NSView, labels: [String]) -> [String: Bool] {
+		TestAccessibilityTree.acquire()
+		defer { TestAccessibilityTree.release() }
+		var found: [String: [Bool]] = [:]
+		func walk(_ element: Any, depth: Int) {
+			guard depth < 40, let object = element as? NSObject else { return }
+			let role = object.responds(to: #selector(NSAccessibilityProtocol.accessibilityRole))
+				? object.perform(#selector(NSAccessibilityProtocol.accessibilityRole))?.takeUnretainedValue() as? String : nil
+			let label = object.responds(to: #selector(NSAccessibilityProtocol.accessibilityLabel))
+				? object.perform(#selector(NSAccessibilityProtocol.accessibilityLabel))?.takeUnretainedValue() as? String : nil
+			if role == NSAccessibility.Role.button.rawValue, let label, labels.contains(label) {
+				// SwiftUI's elements answer AXSelected through `isAccessibilitySelected`
+				// alone (not `accessibilityAttributeValue`), and are not visible to
+				// Swift as `NSAccessibilityProtocol`, so read the getter by key.
+				// The ObjC getter selector is `isAccessibilitySelected` (the property
+				// is declared `getter=isAccessibilitySelected`); KVC key
+				// `accessibilitySelected` resolves to it through the `is<Key>` pattern.
+				// Check the selector first so a bridge change fails this test with a
+				// targeted message instead of an undefined-key exception from KVC.
+				if object.responds(to: Selector(("isAccessibilitySelected"))) {
+					if let value = object.value(forKey: "accessibilitySelected") as? NSNumber {
+						found[label, default: []].append(value.boolValue)
+					} else {
+						XCTFail("the accessibility button labelled \(label) returned a non-NSNumber isAccessibilitySelected value")
+					}
+				} else {
+					XCTFail("the accessibility button labelled \(label) does not respond to isAccessibilitySelected")
+				}
+			}
+			if object.responds(to: #selector(NSAccessibilityProtocol.accessibilityChildren)),
+				let children = object.perform(#selector(NSAccessibilityProtocol.accessibilityChildren))?.takeUnretainedValue() as? [Any] {
+				for child in children { walk(child, depth: depth + 1) }
+			}
+		}
+		walk(view, depth: 0)
+		XCTAssertEqual(Set(found.keys), Set(labels), "every panel tab must be exposed as an accessibility button")
+		for (label, values) in found where values.count != 1 {
+			XCTFail("\(values.count) accessibility buttons are labelled \(label)")
+		}
+		return found.compactMapValues(\.first)
+	}
+
 	private func findRefreshButton(in view: NSView) -> NSButton? {
 		if let button = view as? NSButton,
 			button.identifier?.rawValue.hasPrefix("menubar.refresh.") == true
@@ -480,6 +611,846 @@ final class MenuBarChromeTests: XCTestCase {
 		XCTAssertTrue(window.firstResponder === sentinel)
 		XCTAssertEqual(Self.visibleContentWindowNumbers(), visibleWindowNumbers)
 		XCTAssertEqual(controller.presentationPreparationCount, 1)
+	}
+
+	// Window frames measured on a 1792x1120 display while a full-screen space hid
+	// the menu bar: the item's window waits 32 pt above the screen, and before the
+	// item is placed it is parked just below the screen.
+	func testRevealedItemFrameIsTheItemsPlaceInTheMenuBar() {
+		typealias Screen = MenuBarItemController.ItemScreen
+		let frame = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let lower = Screen(id: 1, frame: frame, visibleFrame: frame)
+		let upperFrame = NSRect(x: -200, y: 1120, width: 2560, height: 1440)
+		let upper = Screen(id: 2, frame: upperFrame, visibleFrame: upperFrame)
+		let sideFrame = NSRect(x: 1792, y: 75.5, width: 1280, height: 800)
+		let side = Screen(id: 3, frame: sideFrame, visibleFrame: sideFrame)
+		let hidden = NSRect(x: 635, y: 1152, width: 68, height: 30)
+		let expected = NSRect(x: 635, y: 1090, width: 68, height: 30)
+		let visible = MenuBarItemController.itemPlacement(expected, isVisible: true, screens: [lower, upper])
+		XCTAssertEqual(visible?.isRevealed, true)
+		XCTAssertEqual(visible?.frame, expected)
+		for lastRevealed in [nil, visible] {
+			let placement = MenuBarItemController.itemPlacement(hidden, isVisible: true, screenID: upper.id,
+				screens: [upper, lower], lastRevealed: lastRevealed)
+			XCTAssertEqual(placement?.isRevealed, false, "the hidden rectangle is inside the upper display")
+			XCTAssertEqual(placement?.screen.id, lower.id)
+			XCTAssertEqual(placement?.frame, expected)
+		}
+		let realUpper = NSRect(x: 635, y: 2536, width: 68, height: 24)
+		let upperPlacement = MenuBarItemController.itemPlacement(realUpper, isVisible: true, screenID: upper.id,
+			screens: [lower, upper], lastRevealed: visible)
+		XCTAssertEqual(upperPlacement?.isRevealed, true)
+		XCTAssertEqual(upperPlacement?.screen.id, upper.id, "the item can really move to the upper display")
+		let realSide = NSRect(x: 1820.5, y: 851, width: 40, height: 24)
+		let sidePlacement = MenuBarItemController.itemPlacement(realSide, isVisible: true, screens: [lower, side])
+		XCTAssertEqual(sidePlacement?.isRevealed, true, "logical-point rounding across different display scales")
+		XCTAssertEqual(sidePlacement?.screen.id, side.id)
+		let boundary = NSRect(x: 1785.5, y: 907.5, width: 32, height: 24)
+		let sideHidden = MenuBarItemController.itemPlacement(boundary, isVisible: false, screens: [lower, side])
+		XCTAssertEqual(sideHidden?.frame, NSRect(x: 1792, y: 851.5, width: 32, height: 24))
+		let pastRightEdge = NSRect(x: sideFrame.maxX - 5, y: lower.frame.maxY + 32, width: 32, height: 24)
+		let outside = MenuBarItemController.itemPlacement(pastRightEdge, isVisible: false, screens: [lower, side])
+		XCTAssertEqual(outside?.screen.id, side.id, "the nearest menu bar also accounts for horizontal distance")
+		XCTAssertEqual(outside?.frame.maxX, sideFrame.maxX)
+		let parked = NSRect(x: 0, y: -30, width: 27, height: 30)
+		XCTAssertEqual(MenuBarItemController.itemPlacement(parked, isVisible: false, screens: [lower])?.frame,
+			NSRect(x: 0, y: 1090, width: 27, height: 30))
+		XCTAssertEqual(MenuBarItemController.itemPlacement(parked, isVisible: false, screens: [lower],
+			lastRevealed: visible)?.frame, expected, "the parking frame preserves the last revealed placement")
+	}
+
+	/// Only replace AppKit's registration endpoints. Exercise the production
+	/// masks, handlers, observer tokens and monitor removal on every open.
+	@MainActor
+	private final class EventRecorder {
+		let center = NotificationCenter()
+		let workspace = NotificationCenter()
+		var current: NSEvent?
+		var pressed = false
+		var local: [NSObject: (NSEvent.EventTypeMask, (NSEvent) -> NSEvent?)] = [:]
+		var global: [NSObject: (NSEvent.EventTypeMask, (NSEvent) -> Void)] = [:]
+		var removals = 0
+		var events: MenuBarItemController.PopoverEvents {
+			var result = MenuBarItemController.PopoverEvents()
+			result.center = center
+			result.workspace = workspace
+			result.local = { mask, handler in
+				let token = NSObject()
+				self.local[token] = (mask, handler)
+				return token
+			}
+			result.global = { mask, handler in
+				let token = NSObject()
+				self.global[token] = (mask, handler)
+				return token
+			}
+			result.remove = { value in
+				guard let token = value as? NSObject else { return XCTFail("unknown monitor") }
+				let local = self.local.removeValue(forKey: token)
+				let global = self.global.removeValue(forKey: token)
+				XCTAssertNotEqual(local == nil, global == nil, "each monitor is removed exactly once")
+				self.removals += 1
+			}
+			result.current = { self.current }
+			result.leftPressed = { self.pressed }
+			return result
+		}
+	}
+
+	/// Stand in for AppKit presentation only. No system item, ordered window,
+	/// application event queue or real global event monitor is needed.
+	private final class HiddenPopover: NSPopover {
+		var open = false
+		var closes = 0
+		override var isShown: Bool { open }
+		override var contentSize: NSSize {
+			get { size }
+			set { size = newValue }
+		}
+		private var size = NSSize(width: MenuBarGeometry.width, height: MenuBarGeometry.maximumHeight)
+		override func performClose(_ sender: Any?) {
+			closes += 1
+			guard open else { return }
+			delegate?.popoverWillClose?(Notification(name: NSPopover.willCloseNotification, object: self))
+			open = false
+			delegate?.popoverDidClose?(Notification(name: NSPopover.didCloseNotification, object: self))
+		}
+	}
+
+	private func hiddenWindow(_ rect: NSRect = NSRect(x: 50, y: 1090, width: 80, height: 30)) -> NSWindow {
+		let window = StatusItemTestWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+		window.isReleasedWhenClosed = false
+		window.setFrame(rect, display: false)
+		return window
+	}
+
+	private func mouse(_ type: NSEvent.EventType, in window: NSWindow, time: TimeInterval = 1) throws -> NSEvent {
+		let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: 8, y: 8),
+			modifierFlags: [], timestamp: time, windowNumber: window.windowNumber, context: nil,
+			eventNumber: 17, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+		XCTAssertTrue(event.window === window)
+		return event
+	}
+
+	/// Scoped to the synchronous call in this serial XCTest host. No system
+	/// input, status item or window ordering is required to exercise the getters.
+	private final class EventFixture: NSObject {
+		@objc class func heldButtons() -> UInt { 1 }
+		@objc class func releasedButtons() -> UInt { 0 }
+		@MainActor static var queuedExpiry: (@Sendable (Timer) -> Void)?
+		@objc class func recordTimer(_ interval: TimeInterval, repeats: Bool,
+			block: @escaping @Sendable (Timer) -> Void) -> Timer {
+			if Thread.isMainThread, interval == 0.2, !repeats {
+				MainActor.assumeIsolated { EventFixture.queuedExpiry = block }
+			}
+			let timer = Timer(timeInterval: interval, repeats: repeats, block: block)
+			RunLoop.current.add(timer, forMode: .default)
+			return timer
+		}
+	}
+
+	private func withClassMethod(_ type: AnyClass, _ selector: Selector, replacedBy fixture: Selector,
+		perform: () throws -> Void) throws {
+		let original = try XCTUnwrap(class_getClassMethod(type, selector))
+		let replacement = try XCTUnwrap(class_getClassMethod(EventFixture.self, fixture))
+		let previous = method_setImplementation(original, method_getImplementation(replacement))
+		defer { method_setImplementation(original, previous) }
+		try perform()
+	}
+
+	func testDefaultPopoverEventEndpoints() throws {
+		let events = MenuBarItemController.PopoverEvents()
+		let downs: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+		weak var retained: NSObject?
+		autoreleasepool {
+			let marker = NSObject()
+			retained = marker
+			let global = events.global(downs) { _ in _ = marker }
+			let local = events.local(downs) { event in _ = marker; return event }
+			XCTAssertNotNil(global)
+			XCTAssertNotNil(local)
+			if let global { events.remove(global) }
+			if let local { events.remove(local) }
+		}
+		XCTAssertNil(retained, "removing both registrations releases their captured objects")
+
+		// The event belongs only to this test process and is dequeued, never sent.
+		let event = try XCTUnwrap(NSEvent.otherEvent(with: .applicationDefined, location: .zero,
+			modifierFlags: [], timestamp: 1, windowNumber: 0, context: nil, subtype: 0, data1: 93, data2: 0))
+		NSApp.postEvent(event, atStart: true)
+		let current = try XCTUnwrap(NSApp.nextEvent(matching: .applicationDefined,
+			until: Date(timeIntervalSinceNow: 0.2), inMode: .default, dequeue: true))
+		XCTAssertEqual(current.data1, 93)
+		XCTAssertTrue(events.current() === current)
+		try withClassMethod(NSEvent.self, #selector(getter: NSEvent.pressedMouseButtons),
+			replacedBy: #selector(EventFixture.heldButtons)) {
+			XCTAssertTrue(events.leftPressed(), "the default reader must consult AppKit's left button bit")
+		}
+		try withClassMethod(NSEvent.self, #selector(getter: NSEvent.pressedMouseButtons),
+			replacedBy: #selector(EventFixture.releasedButtons)) {
+			XCTAssertFalse(events.leftPressed(), "the default reader must report release")
+		}
+	}
+
+	func testPopoverToggleAndOpenRegistration() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		let events = EventRecorder(), popover = HiddenPopover()
+		let frame = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let screen = MenuBarItemController.ItemScreen(id: 1, frame: frame, visibleFrame: frame)
+		let controller = MenuBarItemController(model: model, openSettings: {}, popover: popover,
+			events: events.events, itemScreens: { [screen] })
+		let item = hiddenWindow(), other = hiddenWindow()
+		defer { item.close(); other.close() }
+		let sender = try XCTUnwrap(item.contentView)
+		var clicks: [Bool] = []
+		for event in [try mouse(.leftMouseUp, in: item), try mouse(.leftMouseUp, in: other),
+			try mouse(.leftMouseDown, in: item), nil] {
+			MenuBarItemController.routeToggle(sender, event: event) { view, clicked in
+				XCTAssertTrue(view === sender)
+				clicks.append(clicked)
+			}
+		}
+		XCTAssertEqual(clicks, [true, false, false, false])
+		controller.trackShownPopover(from: sender)
+		XCTAssertTrue(events.local.isEmpty && events.global.isEmpty)
+		popover.open = true
+		// Seed the same anchor that showAnchoredPopover records, using a
+		// different window so skipping the real registration cannot pass.
+		controller.trackPopover(item: other, anchoredTo: screen)
+		controller.trackShownPopover(from: sender)
+		XCTAssertEqual(events.removals, 2)
+		XCTAssertEqual(events.local.count, 1)
+		XCTAssertEqual(events.global.count, 1)
+		let down = try mouse(.leftMouseDown, in: item)
+		let local = try XCTUnwrap(events.local.values.first)
+		XCTAssertTrue(local.1(down) === down)
+		XCTAssertTrue(popover.isShown, "registration must use the sender's window and retain the anchor")
+		controller.closePopover()
+		popover.open = true
+		controller.trackShownPopover(from: sender)
+		XCTAssertTrue(events.local.isEmpty && events.global.isEmpty, "native opening keeps transient dismissal")
+		controller.closePopover()
+		XCTAssertFalse(item.isVisible || other.isVisible)
+	}
+
+	func testClearedClosingTimerRejectsQueuedExpiry() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		let events = EventRecorder(), popover = HiddenPopover()
+		let frame = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let screen = MenuBarItemController.ItemScreen(id: 1, frame: frame, visibleFrame: frame)
+		let controller = MenuBarItemController(model: model, openSettings: {}, popover: popover,
+			events: events.events, itemScreens: { [screen] })
+		let item = hiddenWindow()
+		defer { item.close(); EventFixture.queuedExpiry = nil }
+		popover.open = true
+		controller.trackPopover(item: item, anchoredTo: screen)
+		events.current = try mouse(.leftMouseDown, in: item)
+		events.pressed = true
+		try withClassMethod(Timer.self, NSSelectorFromString("scheduledTimerWithTimeInterval:repeats:block:"),
+			replacedBy: #selector(EventFixture.recordTimer(_:repeats:block:))) {
+			controller.closePopover()
+		}
+		let queued = try XCTUnwrap(EventFixture.queuedExpiry)
+		XCTAssertTrue(controller.closingClickExpiryIsPending)
+		XCTAssertTrue(controller.consumeClosingClick(try mouse(.leftMouseUp, in: item, time: 2)))
+		XCTAssertFalse(controller.closingClickExpiryIsPending, "clear must invalidate the outstanding timer")
+		// Re-deliver the captured callback after cancellation. Even if another
+		// press is now down, the expired gesture cannot start a new timer.
+		queued(Timer(timeInterval: 1, repeats: false) { _ in })
+		XCTAssertFalse(controller.closingClickExpiryIsPending, "a stale callback must not renew")
+		XCTAssertTrue(events.local.isEmpty && events.global.isEmpty)
+	}
+
+	func testPopoverTrackingLifetimeAndDismissal() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		let events = EventRecorder(), popover = HiddenPopover()
+		let frame = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let screen = MenuBarItemController.ItemScreen(id: 1, frame: frame, visibleFrame: frame)
+		let controller = MenuBarItemController(model: model, openSettings: {}, popover: popover,
+			events: events.events, itemScreens: { [screen] })
+		let item = hiddenWindow(), panel = hiddenWindow(), other = hiddenWindow(), child = hiddenWindow()
+		panel.addChildWindow(child, ordered: .above)
+		defer { panel.removeChildWindow(child); child.close(); item.close(); panel.close(); other.close() }
+		XCTAssertTrue(child.parent === panel)
+		XCTAssertFalse(child.isVisible)
+		panel.contentView?.addSubview(try XCTUnwrap(popover.contentViewController?.view))
+		let downs: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+		for round in 1...3 {
+			popover.open = true
+			controller.trackPopover(item: item, anchoredTo: screen)
+			XCTAssertEqual(events.local.count, 1)
+			XCTAssertEqual(events.global.count, 1)
+			let local = try XCTUnwrap(events.local.values.first)
+			let global = try XCTUnwrap(events.global.values.first)
+			XCTAssertEqual(local.0, downs)
+			XCTAssertEqual(global.0, downs)
+			for inside in [item, panel, child] {
+				let down = try mouse(.leftMouseDown, in: inside)
+				XCTAssertTrue(local.1(down) === down)
+			}
+			XCTAssertTrue(popover.isShown)
+			switch round {
+			case 1:
+				global.1(try mouse(.otherMouseDown, in: other))
+			case 2:
+				let down = try mouse(.rightMouseDown, in: other)
+				XCTAssertTrue(local.1(down) === down, "an outside click must reach its target")
+			default:
+				events.center.post(name: NSApplication.didResignActiveNotification, object: nil)
+			}
+			XCTAssertEqual(popover.closes, round)
+			XCTAssertFalse(popover.isShown)
+			XCTAssertEqual(events.local.count, 0)
+			XCTAssertEqual(events.global.count, 0)
+			XCTAssertEqual(events.removals, round * 2)
+			events.center.post(name: NSApplication.didResignActiveNotification, object: nil)
+			XCTAssertEqual(popover.closes, round, "the closed presentation must release its observers")
+		}
+		XCTAssertFalse(item.isVisible || panel.isVisible || other.isVisible)
+	}
+
+	/// Wait for a real default-mode run-loop deadline. A common-mode 30 Hz
+	/// timer would get several opportunities to run even with no input.
+	private func idleRunLoop(for duration: TimeInterval) async {
+		await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+			let deadline = Timer(fire: Date(timeIntervalSinceNow: duration), interval: 0, repeats: false) { _ in continuation.resume() }
+			RunLoop.main.add(deadline, forMode: .default)
+		}
+	}
+
+	func testNativeFollowPreservesOpeningOffsetAcrossLayouts() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		let events = EventRecorder(), popover = HiddenPopover()
+		let tall = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let short = NSRect(x: -1280, y: -180, width: 1280, height: 720)
+		let controller = MenuBarItemController(model: model, openSettings: {}, popover: popover,
+			events: events.events, itemScreens: {
+				[.init(id: 1, frame: tall, visibleFrame: tall), .init(id: 2, frame: short, visibleFrame: short)]
+			})
+		let item = hiddenWindow(), panel = hiddenWindow()
+		defer { item.close(); panel.close() }
+		panel.contentView?.addSubview(try XCTUnwrap(popover.contentViewController?.view))
+		let initial = NSRect(x: 660, y: 1090, width: 68, height: 30)
+		for offset: CGFloat in [4, -3, 1] {
+			item.setFrame(initial, display: false)
+			panel.setFrame(NSRect(x: 471, y: 304 + offset, width: 446, height: 786), display: false)
+			popover.open = true
+			controller.trackShownPopover(from: try XCTUnwrap(item.contentView))
+			func follow(_ rect: NSRect, _ name: Notification.Name) {
+				item.setFrame(rect, display: false)
+				events.center.post(name: name, object: item)
+				XCTAssertTrue(controller.shownPopoverWindow === panel)
+			}
+			let wider = NSRect(x: 660, y: 1090, width: 82, height: 30)
+			follow(wider, NSWindow.didResizeNotification)
+			XCTAssertEqual(panel.frame.midX, 701)
+			XCTAssertEqual(panel.frame.maxY, 1090 + offset, "a wider amount must only change x")
+			for _ in 0..<3 {
+				let shifted = wider.offsetBy(dx: -14, dy: 0)
+				follow(shifted.offsetBy(dx: 0, dy: 62), NSWindow.didMoveNotification)
+				XCTAssertEqual(panel.frame.maxY, 1090 + offset, "ignore the offscreen status window")
+				follow(shifted, NSWindow.didMoveNotification)
+				XCTAssertEqual(panel.frame.midX, 687)
+				XCTAssertEqual(panel.frame.maxY, 1090 + offset, "reveal must not accumulate an offset")
+			}
+			follow(NSRect(x: -840, y: 510, width: 82, height: 30), NSWindow.didChangeScreenNotification)
+			XCTAssertEqual(panel.frame.height, 674)
+			XCTAssertEqual(panel.frame.maxY, 510 + offset)
+			XCTAssertGreaterThanOrEqual(panel.frame.minY, short.minY)
+			// A taller menu consumes more than the standard margin together
+			// with the frame decoration. The actual top limits content height.
+			follow(NSRect(x: -840, y: 480, width: 82, height: 60), NSWindow.didResizeNotification)
+			XCTAssertEqual(panel.frame.maxY, 480 + offset)
+			XCTAssertEqual(panel.frame.minY, short.minY)
+			XCTAssertEqual(popover.contentSize.height, 634 + offset)
+			follow(initial, NSWindow.didChangeScreenNotification)
+			XCTAssertEqual(panel.frame.height, 786)
+			XCTAssertEqual(panel.frame.maxY, 1090 + offset)
+			controller.closePopover()
+		}
+	}
+
+	func testNativePopoverFollowsNotificationsAndResizesWithoutPolling() async throws {
+		typealias Controller = MenuBarItemController
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		let events = EventRecorder(), popover = HiddenPopover()
+		let tall = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let short = NSRect(x: -1280, y: -180, width: 1280, height: 720)
+		@MainActor final class DisplayState {
+			var reads = 0
+			var verticalInset: CGFloat = 0
+		}
+		let displays = DisplayState()
+		let controller = Controller(model: model, openSettings: {}, popover: popover, events: events.events,
+			itemScreens: {
+				displays.reads += 1
+				let visible = short.insetBy(dx: 0, dy: displays.verticalInset)
+				return [.init(id: 1, frame: tall, visibleFrame: tall), .init(id: 2, frame: short, visibleFrame: visible)]
+			})
+		let item = hiddenWindow(), other = hiddenWindow()
+		let panel = hiddenWindow(NSRect(x: 0, y: 304, width: 446, height: 786))
+		defer { item.close(); panel.close(); other.close() }
+		let hosting = try XCTUnwrap(popover.contentViewController as? NSHostingController<MenuBarSurfaceView>)
+		panel.contentView?.addSubview(hosting.view)
+		popover.open = true
+		controller.trackPopover(item: item, anchoredTo: nil)
+		XCTAssertTrue(events.local.isEmpty && events.global.isEmpty, "native transient dismissal stays with AppKit")
+		events.center.post(name: NSWindow.didMoveNotification, object: other)
+		events.center.post(name: NSApplication.didResignActiveNotification, object: nil)
+		await idleRunLoop(for: 0.16)
+		XCTAssertEqual(displays.reads, 0, "no idle positioning or unrelated window updates")
+		XCTAssertEqual(popover.closes, 0)
+
+		item.setFrame(NSRect(x: -140, y: 510, width: 80, height: 30), display: false)
+		events.center.post(name: NSWindow.didChangeScreenNotification, object: item)
+		XCTAssertEqual(displays.reads, 1)
+		XCTAssertEqual(popover.contentSize.height, 648)
+		XCTAssertEqual(hosting.rootView.height, 648)
+		XCTAssertEqual(panel.frame, NSRect(x: -446, y: -164, width: 446, height: 674))
+		XCTAssertGreaterThanOrEqual(panel.frame.minY, short.minY)
+		XCTAssertEqual(panel.frame.maxY, item.frame.minY)
+
+		displays.verticalInset = 60
+		events.center.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+		XCTAssertEqual(popover.contentSize.height, 528)
+		XCTAssertEqual(panel.frame.height, 554)
+		XCTAssertEqual(panel.frame.maxY, 510)
+		item.setFrameOrigin(NSPoint(x: -900, y: 572))
+		events.center.post(name: NSWindow.didMoveNotification, object: item)
+		XCTAssertEqual(panel.frame.midX, -860)
+		XCTAssertEqual(panel.frame.maxY, 510, "a hidden native item stays on its own screen")
+		item.setFrame(NSRect(x: -900, y: 572, width: 120, height: 30), display: false)
+		events.center.post(name: NSWindow.didResizeNotification, object: item)
+		XCTAssertEqual(panel.frame.midX, -840)
+		item.setFrameOrigin(NSPoint(x: 800, y: 1090))
+		events.workspace.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+		XCTAssertEqual(displays.reads, 5)
+		XCTAssertEqual(popover.contentSize.height, 760)
+		XCTAssertEqual(hosting.rootView.height, 760)
+		XCTAssertEqual(panel.frame, NSRect(x: 637, y: 304, width: 446, height: 786))
+		XCTAssertTrue(controller.shownPopoverWindow === panel)
+		XCTAssertFalse(panel.isVisible || item.isVisible)
+		controller.closePopover()
+		popover.open = true
+		controller.trackPopover(item: item, anchoredTo: nil)
+		events.center.post(name: NSWindow.didMoveNotification, object: item)
+		XCTAssertEqual(displays.reads, 6, "reopening must not accumulate observers")
+		controller.closePopover()
+	}
+
+	func testClosingClickExpiresAfterTrackingAndPreservesLongPress() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		let events = EventRecorder(), popover = HiddenPopover()
+		let frame = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let screen = MenuBarItemController.ItemScreen(id: 1, frame: frame, visibleFrame: frame)
+		let controller = MenuBarItemController(model: model, openSettings: {}, popover: popover,
+			events: events.events, itemScreens: { [screen] })
+		let item = hiddenWindow(), other = hiddenWindow()
+		defer { item.close(); other.close() }
+		func closeOnDown() throws -> (NSEvent) -> NSEvent? {
+			popover.open = true
+			controller.trackPopover(item: item, anchoredTo: screen)
+			let down = try mouse(.leftMouseDown, in: item)
+			events.current = down
+			events.pressed = true
+			controller.closePopover()
+			XCTAssertTrue(events.global.isEmpty)
+			XCTAssertEqual(events.local.count, 1)
+			let monitor = try XCTUnwrap(events.local.values.first)
+			XCTAssertEqual(monitor.0, [.leftMouseDown, .leftMouseUp, .keyDown])
+			XCTAssertTrue(monitor.1(down) === down)
+			return monitor.1
+		}
+
+		_ = try closeOnDown()
+		events.pressed = false // AppKit consumed mouse-up, no following event.
+		await idleRunLoop(for: 0.35)
+		XCTAssertTrue(events.local.isEmpty)
+		XCTAssertFalse(controller.consumeClosingClick(try mouse(.leftMouseUp, in: item, time: 2)))
+
+		let held = try closeOnDown()
+		await idleRunLoop(for: 0.35)
+		XCTAssertEqual(events.local.count, 1)
+		events.pressed = false
+		XCTAssertNil(held(try mouse(.leftMouseUp, in: item, time: 15)))
+		XCTAssertTrue(events.local.isEmpty)
+		_ = try closeOnDown()
+		XCTAssertTrue(controller.consumeClosingClick(try mouse(.leftMouseUp, in: item, time: 3)),
+			"button tracking may deliver the up directly to the action")
+		XCTAssertTrue(events.local.isEmpty)
+
+		let drag = try closeOnDown()
+		let outside = try mouse(.leftMouseUp, in: other, time: 2)
+		XCTAssertTrue(drag(outside) === outside)
+		XCTAssertTrue(events.local.isEmpty)
+
+		let cancel = try closeOnDown()
+		let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+			timestamp: 2, windowNumber: item.windowNumber, context: nil, characters: "\u{1b}",
+			charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+		XCTAssertTrue(cancel(escape) === escape)
+		XCTAssertTrue(events.local.isEmpty)
+
+		let next = try closeOnDown()
+		let newDown = try mouse(.leftMouseDown, in: item, time: 2)
+		XCTAssertTrue(next(newDown) === newDown)
+		XCTAssertTrue(events.local.isEmpty)
+		XCTAssertFalse(controller.consumeClosingClick(try mouse(.leftMouseUp, in: item, time: 3)))
+		popover.open = true
+		controller.trackPopover(item: item, anchoredTo: nil)
+		controller.closePopover()
+		XCTAssertTrue(events.local.isEmpty && events.global.isEmpty)
+	}
+
+	func testOrderedParkingOnStackedSeamNeedsIndependentEvidence() throws {
+		typealias Controller = MenuBarItemController
+		let top = NSRect(x: 0, y: 0, width: 1792, height: 1120)
+		let bottom = NSRect(x: 0, y: -900, width: 1440, height: 900)
+		let screens: [Controller.ItemScreen] = [.init(id: 1, frame: top, visibleFrame: top),
+			.init(id: 2, frame: bottom, visibleFrame: bottom)]
+		let initial = NSRect(x: 1765, y: 1090, width: 27, height: 30)
+		let last = try XCTUnwrap(Controller.itemPlacement(initial, isVisible: true, screens: screens))
+		let parked = NSRect(x: 0, y: -30, width: 27, height: 30)
+		var history = Controller.ItemHistory()
+		_ = history.resolve(initial, isVisible: true, screenID: 1, screens: screens)
+		let held = try XCTUnwrap(history.resolve(parked, isVisible: true, screenID: 2, screens: screens))
+		XCTAssertEqual(held.screen.id, 1)
+		XCTAssertEqual(held.frame, initial)
+		XCTAssertFalse(held.isRevealed)
+		XCTAssertEqual(history.resolve(parked, isVisible: true, screenID: 2, screens: screens)?.screen.id, 1,
+			"re-reading the same ambiguous position does not confirm a move")
+		var clicked = history
+		XCTAssertEqual(clicked.resolve(parked, isVisible: true, screenID: 2, screens: screens, clicked: true)?.screen.id, 2)
+		let hidden = NSRect(x: 0, y: 32, width: 27, height: 30)
+		XCTAssertEqual(history.resolve(hidden, isVisible: false, screenID: 1, screens: screens)?.screen.id, 2)
+		let confirmed = try XCTUnwrap(history.resolve(parked, isVisible: true, screenID: 2, screens: screens))
+		XCTAssertTrue(confirmed.isRevealed)
+		XCTAssertEqual(confirmed.screen.id, 2)
+		for prior in [nil, confirmed] {
+			let left = try XCTUnwrap(Controller.itemPlacement(parked, isVisible: true, screenID: 2,
+				screens: screens, lastRevealed: prior))
+			XCTAssertTrue(left.isRevealed)
+			XCTAssertEqual(left.screen.id, 2)
+		}
+		let moved = try XCTUnwrap(Controller.itemPlacement(parked.offsetBy(dx: 340, dy: 0),
+			isVisible: true, screenID: 2, screens: screens, lastRevealed: last))
+		XCTAssertEqual(moved.screen.id, 2)
+		XCTAssertTrue(moved.isRevealed)
+	}
+
+	func testPopoverParkingOverlapAndIndependentDisplays() throws {
+		typealias Controller = MenuBarItemController
+		func screen(_ id: CGDirectDisplayID, _ frame: NSRect) -> Controller.ItemScreen {
+			.init(id: id, frame: frame, visibleFrame: frame)
+		}
+		let main = screen(1, NSRect(x: 0, y: 0, width: 3360, height: 1890))
+		let left = screen(2, NSRect(x: -1200, y: -30, width: 1200, height: 1920))
+		let lower = screen(3, NSRect(x: 0, y: -1120, width: 1792, height: 1120))
+		let screens = [left, lower, main]
+		let initial = NSRect(x: 3320, y: 1860, width: 40, height: 30)
+		let last = try XCTUnwrap(Controller.itemPlacement(initial, isVisible: true, screens: screens))
+		let panel = NSRect(x: 0, y: 0, width: 446, height: 786)
+		for y in [-30, -26] {
+			let parked = NSRect(x: 0, y: y, width: 27, height: 30)
+			let held = try XCTUnwrap(Controller.itemPlacement(parked, isVisible: y == -26,
+				screenID: lower.id, screens: screens, lastRevealed: last))
+			XCTAssertFalse(held.isRevealed)
+			XCTAssertEqual(held.screen.id, main.id)
+			XCTAssertEqual(held.frame, initial)
+			XCTAssertEqual(Controller.nativeOrigin(for: panel, at: held, anchored: false), NSPoint(x: 2914, y: 1074))
+		}
+		let hidden = NSRect(x: -900, y: 1922, width: 120, height: 30)
+		let moved = try XCTUnwrap(Controller.itemPlacement(hidden, isVisible: false, screens: screens, lastRevealed: last))
+		XCTAssertEqual(moved.screen.id, left.id)
+		XCTAssertEqual(Controller.nativeOrigin(for: panel, at: moved, anchored: false), NSPoint(x: -1063, y: 1074))
+		XCTAssertNil(Controller.nativeOrigin(for: panel, at: moved, anchored: true))
+		let lowerHidden = NSRect(x: 600, y: 32, width: 40, height: 30)
+		XCTAssertEqual(Controller.itemPlacement(lowerHidden, isVisible: false, screens: screens,
+			lastRevealed: last)?.screen.id, lower.id)
+	}
+
+	/// The item's button in a borderless window AppKit does not constrain, so it
+	/// can stand where a hidden menu bar keeps the item.
+	private final class StatusItemTestWindow: NSWindow {
+		override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+
+		// The test dispatches mouse boundaries locally without starting AppKit's
+		// nested button tracking loop or sending clicks to the WindowServer.
+		override func sendEvent(_ event: NSEvent) {}
+	}
+
+	private func itemHost(for button: NSStatusBarButton, at frame: NSRect) -> NSWindow {
+		let window = StatusItemTestWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+		window.isReleasedWhenClosed = false
+		window.contentView = button
+		window.setFrame(frame, display: false)
+		window.orderFrontRegardless()
+		return window
+	}
+
+	func testPopoverOpensUnderAnItemWhoseWindowIsAboveTheScreen() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		let controller = MenuBarItemController(model: model, openSettings: {})
+		defer { controller.closePopover() }
+		let screen = try XCTUnwrap(NSScreen.screens.first?.frame)
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let hidden = NSRect(x: screen.midX - 40, y: screen.maxY + 32, width: 80, height: 30)
+		let host = itemHost(for: button, at: hidden)
+		defer { host.close() }
+		XCTAssertEqual(host.frame, hidden, "the fixture item must stay above the screen")
+		button.performClick(nil)
+		let shown = try XCTUnwrap(controller.shownPopoverWindow)
+		XCTAssertEqual(shown.frame.midX, hidden.midX, accuracy: 2, "the popover is centred under the item, not at a screen corner")
+		XCTAssertEqual(shown.frame.maxY, screen.maxY - hidden.height, accuracy: 2, "the popover hangs from the menu bar")
+		let anchorFrame = NSRect(x: hidden.minX, y: screen.maxY - hidden.height, width: hidden.width, height: hidden.height)
+		let anchor = try XCTUnwrap(NSApp.windows.first { $0 !== host && $0.isVisible && $0.frame == anchorFrame })
+		XCTAssertTrue(anchor.ignoresMouseEvents, "the anchor must let clicks reach the menu bar")
+		controller.closePopover()
+		XCTAssertNil(controller.shownPopoverWindow)
+		XCTAssertFalse(anchor.isVisible, "the anchor leaves with the popover")
+	}
+
+	func testHiddenItemKeepsItsWidthUntilThePopoverCloses() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		model.preferences.menuBarValue = .icon
+		let controller = MenuBarItemController(model: model, openSettings: {})
+		defer { controller.closePopover() }
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let clock = ContinuousClock()
+		var deadline = clock.now.advanced(by: .seconds(2))
+		while !button.title.isEmpty, clock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+		XCTAssertEqual(button.title, "")
+		let screen = try XCTUnwrap(NSScreen.screens.first?.frame)
+		let visible = NSRect(x: screen.midX - 40, y: screen.maxY - 30, width: 80, height: 30)
+		let host = itemHost(for: button, at: visible)
+		defer { host.close() }
+		XCTAssertEqual(host.frame, visible)
+		XCTAssertTrue(host.isVisible)
+		button.performClick(nil)
+		XCTAssertNotNil(controller.shownPopoverWindow)
+		// In the menu bar the item follows its data while the popover is open.
+		model.preferences.menuBarValue = .tokens
+		let tokens = try XCTUnwrap(model.menuBarText)
+		XCTAssertNotEqual(tokens, "")
+		deadline = clock.now.advanced(by: .seconds(2))
+		while button.title != tokens, clock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+		XCTAssertEqual(button.title, tokens)
+		// The pointer leaves the menu bar for the popover and the menu bar hides;
+		// then new usage changes the item's text. Only the status bar resizes its
+		// window to a new title, so a fixture cannot show the popover's jump
+		// itself; what prevents it is that the title waits.
+		host.setFrame(NSRect(x: visible.minX, y: screen.maxY + 32, width: visible.width, height: visible.height), display: false)
+		model.preferences.menuBarValue = .cost
+		let expected = try XCTUnwrap(model.menuBarText)
+		XCTAssertNotEqual(expected, tokens)
+		try await Task.sleep(for: .milliseconds(300))
+		XCTAssertEqual(button.title, tokens, "a new width would re-anchor the popover to the item above the screen")
+		controller.closePopover()
+		deadline = clock.now.advanced(by: .seconds(2))
+		while button.title != expected, clock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+		XCTAssertEqual(button.title, expected, "the item catches up once the popover closes")
+	}
+
+	func testAnchoredPopoverFollowsRevealedItemAndFlushesDeferredTitle() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		model.preferences.menuBarValue = .tokens
+		let controller = MenuBarItemController(model: model, openSettings: {})
+		defer { controller.closePopover() }
+		let screen = try XCTUnwrap(NSScreen.screens.first?.frame)
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let hidden = NSRect(x: screen.midX - 40, y: screen.maxY + 32, width: 80, height: 30)
+		let host = itemHost(for: button, at: hidden)
+		defer { host.close() }
+		let oldTitle = button.title
+		button.performClick(nil)
+		let window = try XCTUnwrap(controller.shownPopoverWindow)
+		XCTAssertEqual(window.frame.midX, hidden.midX, accuracy: 2)
+		model.preferences.menuBarValue = .cost
+		let latestTitle = try XCTUnwrap(model.menuBarText)
+		XCTAssertNotEqual(oldTitle, latestTitle)
+		try await Task.sleep(for: .milliseconds(100))
+		XCTAssertEqual(button.title, oldTitle)
+
+		let revealed = NSRect(x: hidden.minX - 80, y: screen.maxY - hidden.height, width: 160, height: hidden.height)
+		host.setFrame(revealed, display: false)
+		XCTAssertEqual(host.frame, revealed, "the test window must reach the menu bar")
+		XCTAssertTrue(host.isVisible, "the simulated menu bar is ordered in")
+		let deadline = ContinuousClock.now + .seconds(2)
+		while (abs(window.frame.midX - revealed.midX) > 2 || button.title != latestTitle),
+			ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+		XCTAssertTrue(controller.shownPopoverWindow === window, "the same popover stays open")
+		XCTAssertEqual(window.frame.midX, revealed.midX, accuracy: 2, "the panel follows the 40 pt move")
+		XCTAssertEqual(button.title, latestTitle, "revealing the item flushes pending data without a second model update")
+
+		host.setFrameOrigin(NSPoint(x: revealed.minX, y: hidden.minY))
+		try await Task.sleep(for: .milliseconds(100))
+		XCTAssertEqual(window.frame.midX, revealed.midX, accuracy: 2)
+		XCTAssertEqual(window.frame.maxY, revealed.minY, accuracy: 2, "hiding again keeps the popover below the menu bar")
+	}
+
+	func testHiddenPopoverUsesTheSelectedDisplaysVisibleHeight() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		let frame = try XCTUnwrap(NSScreen.screens.first?.frame)
+		let shortVisibleFrame = frame.divided(atDistance: 600, from: .maxYEdge).slice
+		let selected = MenuBarItemController.ItemScreen(id: 1, frame: frame, visibleFrame: shortVisibleFrame)
+		let otherFrame = frame.offsetBy(dx: 0, dy: frame.height)
+		let above = MenuBarItemController.ItemScreen(id: 2, frame: otherFrame, visibleFrame: otherFrame)
+		let controller = MenuBarItemController(model: model, openSettings: {}, itemScreens: { [above, selected] })
+		defer { controller.closePopover() }
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let host = itemHost(for: button, at: NSRect(x: frame.midX - 40, y: frame.maxY + 32, width: 80, height: 30))
+		defer { host.close() }
+		button.performClick(nil)
+		let window = try XCTUnwrap(controller.shownPopoverWindow)
+		XCTAssertEqual(window.frame.maxY, frame.maxY - 30, accuracy: 2)
+		XCTAssertGreaterThanOrEqual(window.frame.height, 528)
+		XCTAssertLessThan(window.frame.height, 560, "528 pt of content plus the native popover chrome")
+	}
+
+	/// Exercise the registered action itself. Use the real display ID for
+	/// the lower half so window.screen corroborates the click at the seam.
+	func testStatusButtonActionConfirmsLowerScreenAtSeam() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		let display = try XCTUnwrap(NSScreen.screens.first)
+		let number = try XCTUnwrap(display.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+		let (upper, lower) = display.frame.divided(atDistance: floor(display.frame.height / 2), from: .maxYEdge)
+		let lowerID = number.uint32Value
+		let controller = MenuBarItemController(model: model, openSettings: {}, itemScreens: {
+			[.init(id: lowerID &+ 1, frame: upper, visibleFrame: upper),
+			 .init(id: lowerID, frame: lower, visibleFrame: lower)]
+		})
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let action = try XCTUnwrap(button.action)
+		let host = itemHost(for: button, at: NSRect(x: upper.maxX - 160, y: upper.maxY - 30, width: 80, height: 30))
+		defer { controller.closePopover(); host.close() }
+		func click() throws -> NSWindow {
+			let event = try mouse(.leftMouseUp, in: host, time: ProcessInfo.processInfo.systemUptime)
+			NSApp.postEvent(event, atStart: true)
+			_ = try XCTUnwrap(NSApp.nextEvent(matching: .leftMouseUp,
+				until: Date(timeIntervalSinceNow: 0.2), inMode: .default, dequeue: true))
+			XCTAssertTrue(NSApp.currentEvent?.window === host)
+			XCTAssertTrue(NSApp.sendAction(action, to: button.target, from: button))
+			return try XCTUnwrap(controller.shownPopoverWindow)
+		}
+		let first = try click()
+		XCTAssertGreaterThan(first.frame.midX, upper.midX)
+		controller.closePopover()
+		XCTAssertFalse(controller.popoverIsShown)
+		host.setFrameOrigin(NSPoint(x: lower.minX, y: lower.maxY - 30))
+		XCTAssertEqual(host.frame.maxY, lower.maxY)
+		XCTAssertTrue(host.screen === display)
+		let second = try click()
+		XCTAssertLessThan(second.frame.midX, lower.midX,
+			"handleClick must forward the button release or the old upper-right anchor wins")
+	}
+
+	func testEarlyPopoverFollowsInitialMenuBarPlacement() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		let controller = MenuBarItemController(model: model, openSettings: {})
+		defer { controller.closePopover() }
+		let screen = try XCTUnwrap(NSScreen.screens.first?.frame)
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let initial = NSRect(x: screen.maxX - 40, y: screen.maxY - 30, width: 40, height: 30)
+		let host = itemHost(for: button, at: initial)
+		defer { host.close() }
+		button.performClick(nil)
+		let window = try XCTUnwrap(controller.shownPopoverWindow)
+		let openingOffset = window.frame.maxY - initial.minY
+		XCTAssertGreaterThan(window.frame.midX, screen.midX + 40, "the panel starts at the right side")
+		host.setFrameOrigin(NSPoint(x: screen.minX, y: screen.minY - initial.height))
+		try await Task.sleep(for: .milliseconds(100))
+		host.setFrameOrigin(NSPoint(x: screen.minX, y: screen.minY - 26))
+		try await Task.sleep(for: .milliseconds(100))
+		XCTAssertGreaterThan(window.frame.midX, screen.midX, "partial overlap must not flash at the left edge")
+		let settled = NSRect(x: screen.midX - 40, y: screen.maxY + 32, width: 80, height: 30)
+		host.setFrame(settled, display: false)
+		let deadline = ContinuousClock.now + .seconds(2)
+		while abs(window.frame.midX - settled.midX) > 2, ContinuousClock.now < deadline {
+			try await Task.sleep(for: .milliseconds(10))
+		}
+		XCTAssertTrue(controller.shownPopoverWindow === window)
+		XCTAssertEqual(window.frame.midX, settled.midX, accuracy: 2, "the early-open popover follows the settled item")
+		XCTAssertEqual(window.frame.maxY, screen.maxY - settled.height + openingOffset, accuracy: 1)
+		host.setFrame(initial, display: false)
+		try await Task.sleep(for: .milliseconds(100))
+		XCTAssertEqual(window.frame.maxY - initial.minY, openingOffset, accuracy: 1)
+	}
+
+	func testAnchoredCloseSuppressesOnlyItsOwnMouseUp() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		let controller = MenuBarItemController(model: model, openSettings: {})
+		defer { controller.closePopover() }
+		let screen = try XCTUnwrap(NSScreen.screens.first?.frame)
+		let button = try XCTUnwrap(controller.statusItem.button)
+		let hidden = NSRect(x: screen.midX - 40, y: screen.maxY + 32, width: 80, height: 30)
+		let revealed = hidden.offsetBy(dx: 0, dy: -62)
+		let host = itemHost(for: button, at: hidden)
+		defer { host.close() }
+		let action = try XCTUnwrap(button.action)
+		var time = ProcessInfo.processInfo.systemUptime
+		func current(_ type: NSEvent.EventType, number: Int = 0) throws -> NSEvent {
+			time += 0.05
+			let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: 12, y: 12),
+				modifierFlags: [], timestamp: time, windowNumber: host.windowNumber,
+				context: nil, eventNumber: number, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+			NSApp.postEvent(event, atStart: true)
+			let mask: NSEvent.EventTypeMask = type == .leftMouseDown ? .leftMouseDown : .leftMouseUp
+			let queued = try XCTUnwrap(NSApp.nextEvent(matching: mask, until: Date(timeIntervalSinceNow: 0.2),
+				inMode: .default, dequeue: true))
+			let active = try XCTUnwrap(NSApp.currentEvent)
+			XCTAssertTrue(active.window === host)
+			XCTAssertEqual(active.type, type)
+			XCTAssertEqual(active.eventNumber, number)
+			XCTAssertEqual(active.timestamp, event.timestamp, accuracy: 1e-9)
+			return queued
+		}
+		func openAnchored() throws {
+			host.setFrame(hidden, display: false)
+			_ = try current(.leftMouseUp, number: 17)
+			XCTAssertTrue(NSApp.sendAction(action, to: controller, from: button))
+			XCTAssertTrue(controller.popoverIsShown)
+			host.setFrame(revealed, display: false)
+		}
+		try openAnchored()
+		let closingDown = try current(.leftMouseDown)
+		controller.closePopover()
+		XCTAssertFalse(controller.popoverIsShown)
+		NSApp.sendEvent(closingDown) // AppKit can dispatch the current down after willClose.
+		_ = try current(.leftMouseUp)
+		XCTAssertTrue(NSApp.sendAction(action, to: controller, from: button))
+		XCTAssertFalse(controller.popoverIsShown, "the closing press cannot reopen the popover")
+		if controller.popoverIsShown { controller.closePopover() }
+
+		try openAnchored()
+		_ = try current(.leftMouseDown)
+		controller.closePopover()
+		_ = try current(.leftMouseUp) // AppKit consumes the up; no action or monitor callback.
+		NSApp.sendEvent(try current(.leftMouseDown))
+		_ = try current(.leftMouseUp)
+		XCTAssertTrue(NSApp.sendAction(action, to: controller, from: button))
+		XCTAssertTrue(controller.popoverIsShown, "a new press may reuse the previous press's event number")
+
+		controller.closePopover()
+		XCTAssertFalse(controller.popoverIsShown)
+		// With the menu bar revealed, the next open uses the native button.
+		NSApp.sendEvent(try current(.leftMouseDown))
+		_ = try current(.leftMouseUp)
+		XCTAssertTrue(NSApp.sendAction(action, to: controller, from: button))
+		XCTAssertTrue(controller.popoverIsShown, "programmatic close leaves the next click available")
+		_ = try current(.leftMouseDown)
+		controller.closePopover()
+		_ = try current(.leftMouseUp) // The native path handles its own release.
+		NSApp.sendEvent(try current(.leftMouseDown))
+		_ = try current(.leftMouseUp)
+		XCTAssertTrue(NSApp.sendAction(action, to: controller, from: button))
+		XCTAssertTrue(controller.popoverIsShown, "native close leaves the next click available")
 	}
 
 	// The status item adds its own bar window on each extra display once it has
@@ -853,6 +1824,53 @@ final class MenuBarChromeTests: XCTestCase {
 			width: 280
 		)
 		XCTAssertTrue(codexLines.contains { $0.contains("gpt-6-luna") && !$0.contains("Codex") }, "single-client should omit suffix: \(codexLines)")
+	}
+
+	func testRhythmPeakWindowRendersBothEndpoints() throws {
+		let environment = ProcessInfo.processInfo.environment
+		defer {
+			for key in ["AGENTDECK_TEST_LOCALE", "AGENTDECK_TEST_WIDTH"] {
+				if let value = environment[key] { setenv(key, value, 1) } else { unsetenv(key) }
+			}
+		}
+		let cases = [
+			("en", 10, "10:00\u{202F}AM–11:00\u{202F}AM"),
+			("en", 11, "11:00\u{202F}AM–12:00\u{202F}PM"),
+			("en", 22, "10:00\u{202F}PM–11:00\u{202F}PM"),
+			("zh-Hans", 11, "11:00–12:00"),
+			("zh-Hans", 22, "22:00–23:00"),
+		]
+		// Vision may insert spaces and recognize the range dash as a hyphen.
+		func normalized(_ text: String) -> String {
+			text.filter { !$0.isWhitespace }.replacingOccurrences(of: "–", with: "-")
+		}
+		for (language, hour, expected) in cases {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			let value = DesktopFormat.hourWindow(hour)
+			XCTAssertEqual(value, expected)
+			let figures = [
+				StatChip(id: "active", label: t(DesktopCopy.rhythmActive), value: t(DesktopCopy.rhythmActiveValue, Int64(30), Int64(30)), accented: true),
+				StatChip(id: "busiest", label: t(DesktopCopy.rhythmBusiest), value: DesktopFormat.weekdayName("wednesday")),
+				StatChip(id: "quietest", label: t(DesktopCopy.rhythmQuietest), value: DesktopFormat.weekdayName("thursday")),
+				StatChip(id: "peak-window", label: t(DesktopCopy.rhythmPeakWindow), value: value),
+			]
+			for width in [420, 280] {
+				setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
+				let content = RhythmBlockView(block: RhythmBlockModel(available: true, figures: figures), expansion: { _ in .constant(false) })
+					.padding(.horizontal, MenuBarGeometry.padding)
+					.frame(width: CGFloat(width), height: 220, alignment: .topLeading)
+					.background(DesktopVisualTheme.background)
+					.environment(\.colorScheme, .dark)
+				let hosting = NSHostingView(rootView: content)
+				hosting.frame = NSRect(x: 0, y: 0, width: width, height: 220)
+				let png = try renderedViewPNG(hosting)
+				let context = "Rhythm \(language) \(width) \(hour)"
+				add(renderingAttachment(png, named: context))
+				let text = try renderedQuotaObservations(hosting, language: language)
+					.compactMap { $0.topCandidates(1).first?.string }
+				XCTAssertTrue(text.map(normalized).contains(normalized(expected)), "\(context): \(text)")
+			}
+		}
 	}
 
 	func testRhythmHoverClearsOnlyTheCellThatActuallyExited() {
@@ -1261,6 +2279,341 @@ final class MenuBarChromeTests: XCTestCase {
 		XCTAssertGreaterThan(sessionsPNG.count, 10_000)
 		add(renderingAttachment(attributionPNG, named: "AgentDeck attribution — light visual-contract candidate @2x"))
 		add(renderingAttachment(sessionsPNG, named: "AgentDeck sessions — light visual-contract candidate @2x"))
+	}
+
+	/// Health follows the prototype's `HealthDetail`: a warning glyph before the
+	/// title, the checks inside one card, a bordered copy button and the
+	/// prototype's footer sentence. Set AGENTDECK_HEALTH_RENDER_DIR to keep the
+	/// pictures for comparison with `prototype/specimens/v080-menubar/health-*`.
+	func testHealthDetailFollowsThePrototypeChrome() async throws {
+		let directory = ProcessInfo.processInfo.environment["AGENTDECK_HEALTH_RENDER_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+		if let directory { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+		let previousLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer { if let previousLocale { setenv("AGENTDECK_TEST_LOCALE", previousLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") } }
+
+		// The prototype's `priceTimeMissing` state: two passed checks and the catalog-time warning.
+		let health: [String: Any] = ["available": true, "status": "degraded", "healthy": false, "problems": 1, "warnings": 1, "errors": 0, "checks": [
+			["name": "state_permissions", "status": "ok"],
+			["name": "database", "status": "ok"],
+			["name": "price_freshness", "status": "warning", "code": "price_catalog_age_unknown", "reason": "price_catalog_time_missing",
+			 "resource": "price_catalog", "action_kind": "update_prices", "recovery_command": "agentdeck price update",
+			 "last_update_outcome": "none"],
+		]]
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope(health: health))))
+		await model.coordinator.refresh()
+		model.showsHealthDetail = true
+
+		// The footer is the prototype's own sentence in both languages.
+		let prototype = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+			.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("prototype/src/i18n.js")
+		let source = try String(contentsOf: prototype, encoding: .utf8)
+		let pattern = try NSRegularExpression(pattern: #"healthNote: "([^"]*)","#)
+		let notes = pattern.matches(in: source, range: NSRange(source.startIndex..., in: source)).compactMap {
+			Range($0.range(at: 1), in: source).map { String(source[$0]) }
+		}
+		XCTAssertEqual(notes.count, 2, "the prototype keeps one Chinese and one English footer")
+
+		for (language, width, note) in [("zh-Hans", CGFloat(420), notes.first), ("en", 280, notes.last)] {
+			for palette in [HealthPalette.dark, .light] {
+				setenv("AGENTDECK_TEST_LOCALE", language, 1)
+				let context = "\(language) \(palette.name)"
+				XCTAssertEqual(model.healthDetail.source, note, language)
+				let hosting = NSHostingView(rootView: HealthDetailView(model: model)
+					.frame(width: width, height: 460)
+					.background(DesktopVisualTheme.background)
+					.environment(\.colorScheme, palette.scheme))
+				hosting.appearance = NSAppearance(named: palette.appearance)
+				hosting.frame = NSRect(x: 0, y: 0, width: width, height: 460)
+				let png = try renderedViewPNG(hosting)
+				if let directory {
+					try png.write(to: directory.appendingPathComponent("health-detail-\(language)-\(palette.name)-\(Int(width)).png"), options: .atomic)
+				}
+				add(renderingAttachment(png, named: "Health detail \(context) \(Int(width)) @2x"))
+
+				let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png))
+				XCTAssertGreaterThan(headerPixels(of: bitmap, width: width, near: palette.warning), 10, "\(context): the title carries the warning glyph")
+				// The card's surface differs from the page behind it.
+				XCTAssertGreaterThan(pixels(of: bitmap, near: palette.surface, tolerance: 2), bitmap.pixelsWide * bitmap.pixelsHigh / 4 / 10,
+					"\(context): the checks sit in one card")
+
+				let button = try XCTUnwrap(healthCopyButtons(hosting).first, context)
+				XCTAssertEqual(button.title, language == "en" ? "Copy update command" : "复制更新命令")
+				XCTAssertEqual(button.layer?.borderWidth, 1, "\(context): the copy button has the prototype's 1 pt border")
+				XCTAssertEqual(button.layer?.cornerRadius, 6, context)
+				XCTAssertEqual(hex(button.layer?.backgroundColor), palette.raisedHex, "\(context): the copy button sits on the raised surface")
+				XCTAssertEqual(hex(button.layer?.borderColor), palette.lineHex, "\(context): the border is the line color")
+			}
+		}
+
+		// One mounted button follows the appearance it is in, both ways.
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		let hosting = NSHostingView(rootView: HealthDetailView(model: model).frame(width: 420, height: 460))
+		hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 460)
+		hosting.appearance = NSAppearance(named: .aqua)
+		hosting.layoutSubtreeIfNeeded()
+		hosting.displayIfNeeded()
+		let mounted = try XCTUnwrap(healthCopyButtons(hosting).first)
+		for palette in [HealthPalette.light, .dark, .light] {
+			hosting.appearance = NSAppearance(named: palette.appearance)
+			hosting.layoutSubtreeIfNeeded()
+			hosting.displayIfNeeded()
+			XCTAssertTrue(healthCopyButtons(hosting).first === mounted, "switching appearance keeps the control")
+			XCTAssertEqual(hex(mounted.layer?.backgroundColor), palette.raisedHex, "switched to \(palette.name)")
+			XCTAssertEqual(hex(mounted.layer?.borderColor), palette.lineHex, "switched to \(palette.name)")
+		}
+	}
+
+	/// Copying the session ID turns the button's symbol into a `checkmark`,
+	/// which SwiftUI marks selected; the button must not report itself selected.
+	func testSessionCopyButtonNeverReportsItselfSelected() async throws {
+		let oldLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer { if let oldLocale { setenv("AGENTDECK_TEST_LOCALE", oldLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") } }
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		model.selectPanel(.sessions)
+		let row = try XCTUnwrap(model.sessionsPanel.scope.rows.first)
+		let label = t(DesktopCopy.sessionCopyID)
+		for (name, copied) in [("idle", nil), ("succeeded", true), ("failed", false)] as [(String, Bool?)] {
+			var preset = PanelPreset()
+			preset.sessionDetail = row.id
+			preset.sessionCopy = copied.map { SessionCopyResult(target: .sessionID, succeeded: $0) }
+			let host = HostedWindow(rootView: AnyView(MenuBarSurfaceView(model: model, preset: preset)),
+				size: NSSize(width: 420, height: MenuBarGeometry.maximumHeight), title: "CopyID-\(name)")
+			defer { host.close() }
+			try await host.settle()
+			let button = try XCTUnwrap(host.nodes.first { $0.role == "AXButton" && $0.label == label }, name)
+			XCTAssertEqual(button.selected, false, name)
+		}
+	}
+
+	/// A failed refresh puts Retry in the header. The age of the data still on
+	/// screen must be read in full beside it, however old it has become.
+	func testHeaderKeepsTheWholeDataAgeWhenTheRefreshFails() async throws {
+		let oldWidth = ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"]
+		let oldLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let oldWidth { setenv("AGENTDECK_TEST_WIDTH", oldWidth, 1) } else { unsetenv("AGENTDECK_TEST_WIDTH") }
+			if let oldLocale { setenv("AGENTDECK_TEST_LOCALE", oldLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		setenv("AGENTDECK_TEST_WIDTH", "420", 1)
+		// The fixtures' `generated_at`, then two minutes, two hours and two days later.
+		let generated: TimeInterval = 1_786_615_200
+		for language in ["zh-Hans", "en"] {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			for (age, fails) in [(120.0, false), (2 * 86_400.0, false), (120.0, true), (2 * 3600.0, true), (2 * 86_400.0, true)] {
+				let context = "\(language) \(Int(age)) failed=\(fails)"
+				let stub = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
+				let model = await makeModel(host: stub, now: { Date(timeIntervalSince1970: generated + age) })
+				await model.coordinator.refresh()
+				if fails {
+					stub.behavior = .failure(HelperExecutionError.timedOut)
+					await model.coordinator.refresh()
+					XCTAssertEqual(model.refreshActionState, .failed, context)
+				}
+				let text = try XCTUnwrap(model.freshnessText)
+
+				let host = HostedWindow(rootView: AnyView(MenuBarSurfaceView(model: model, height: 760)),
+					size: NSSize(width: 420, height: 760), title: "HeaderAge-\(language)-\(Int(age))-\(fails)")
+				defer { host.close() }
+				try await host.settle()
+				// The header's own value overrides each child's, so the words are the label.
+				let node = try XCTUnwrap(host.nodes.first { $0.role == "AXStaticText" && $0.label == text }, "\(context): \(text)")
+				let ideal = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
+				XCTAssertGreaterThanOrEqual(node.frame.width, ideal - 1, "\(context): “\(text)” is cut off")
+
+				// The header says the name in every state, drawn or not.
+				let name = t(DesktopCopy.appName)
+				XCTAssertEqual(host.nodes.filter { $0.label == name }.count, 1, "\(context): one element names the app")
+				// Drawn whole, or not at all: only the English age of two days
+				// beside Retry leaves no room for it.
+				let brand = host.nodes.first { $0.role == "AXStaticText" && $0.label == name }
+				if language == "en", age == 2 * 86_400, fails {
+					XCTAssertNil(brand, "\(context): the mark stands alone")
+					XCTAssertEqual(host.nodes.first { $0.label == name }?.role, "AXImage", context)
+				} else {
+					let whole = (name as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 15, weight: .semibold)]).width
+					XCTAssertGreaterThanOrEqual(brand?.frame.width ?? 0, whole - 4, "\(context): the name is shown whole")
+				}
+			}
+		}
+	}
+
+	/// The title icon says some check did not pass; a running scan and a note of
+	/// the snapshot's own are not that.
+	func testHealthDetailTitleCarriesTheWarningIconOnlyWhileACheckFails() async throws {
+		let ok: [String: Any] = ["name": "database", "status": "ok"]
+		let failing: [String: Any] = ["name": "installation", "status": "warning", "code": "not_installed", "recovery_command": "agentdeck install"]
+		let scanning: [String: Any] = ["name": "scan_lock", "status": "warning", "resource": "scan", "reason": "lock_live"]
+		let cases: [(name: String, checks: [[String: Any]], warnings: [String], icon: Bool)] = [
+			("a failing check", [ok, failing], [], true),
+			("all checks pass", [ok], [], false),
+			("all pass with a snapshot note", [ok], ["unclassified_note"], false),
+			("a running scan", [ok, scanning], [], false),
+		]
+		for item in cases {
+			let status = item.icon ? "degraded" : "healthy"
+			let health: [String: Any] = ["available": true, "status": status, "healthy": !item.icon,
+				"problems": item.icon ? 1 : 0, "warnings": item.icon ? 1 : 0, "errors": 0, "checks": item.checks]
+			let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope(health: health, warnings: item.warnings))))
+			await model.coordinator.refresh()
+			model.showsHealthDetail = true
+			if !item.warnings.isEmpty { XCTAssertFalse(model.healthDetail.notes.isEmpty, "the note reaches the page") }
+			for palette in [HealthPalette.dark, .light] {
+				let hosting = NSHostingView(rootView: HealthDetailView(model: model)
+					.frame(width: 420, height: 460)
+					.background(DesktopVisualTheme.background)
+					.environment(\.colorScheme, palette.scheme))
+				hosting.appearance = NSAppearance(named: palette.appearance)
+				hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 460)
+				let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try renderedViewPNG(hosting)))
+				let warm = headerPixels(of: bitmap, width: 420, near: palette.warning)
+				if item.icon { XCTAssertGreaterThan(warm, 10, "\(item.name) \(palette.name)") }
+				else { XCTAssertEqual(warm, 0, "\(item.name) \(palette.name): no warning glyph beside the title") }
+			}
+		}
+	}
+
+	private struct HealthPalette {
+		let name: String
+		let appearance: NSAppearance.Name
+		let scheme: ColorScheme
+		let surface: (Double, Double, Double)
+		let warning: (Double, Double, Double)
+		let raisedHex: String
+		let lineHex: String
+
+		static let light = HealthPalette(name: "light", appearance: .aqua, scheme: .light, surface: (255, 255, 255),
+			warning: (116, 80, 14), raisedHex: "#F2F5F9", lineHex: "#DDE3EC")
+		static let dark = HealthPalette(name: "dark", appearance: .darkAqua, scheme: .dark, surface: (20, 25, 34),
+			warning: (217, 151, 26), raisedHex: "#1A202A", lineHex: "#262E3A")
+	}
+
+	private func pixels(of bitmap: NSBitmapImageRep, near target: (Double, Double, Double), tolerance: Double, below limit: Int? = nil) -> Int {
+		var count = 0
+		for y in stride(from: 0, to: min(limit ?? bitmap.pixelsHigh, bitmap.pixelsHigh), by: 2) {
+			for x in stride(from: 0, to: bitmap.pixelsWide, by: 2) {
+				guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+				if abs(Double(color.redComponent) * 255 - target.0) <= tolerance,
+					abs(Double(color.greenComponent) * 255 - target.1) <= tolerance,
+					abs(Double(color.blueComponent) * 255 - target.2) <= tolerance { count += 1 }
+			}
+		}
+		return count
+	}
+
+	/// One health row or list on white in the light appearance.
+	private func lightBitmap<Content: View>(_ view: Content, width: CGFloat = 300, height: CGFloat) throws -> NSBitmapImageRep {
+		let hosting = NSHostingView(rootView: view.frame(width: width, height: height, alignment: .top)
+			.background(Color.white).environment(\.colorScheme, .light))
+		hosting.appearance = NSAppearance(named: .aqua)
+		hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)
+		return try XCTUnwrap(NSBitmapImageRep(data: try renderedViewPNG(hosting)))
+	}
+
+	/// 0–255 sRGB of every pixel between two fractions of the width.
+	private func rgb(_ bitmap: NSBitmapImageRep, from: Double = 0, to: Double = 1) -> [(r: Double, g: Double, b: Double)] {
+		var result = [(r: Double, g: Double, b: Double)]()
+		for y in 0..<bitmap.pixelsHigh {
+			for x in Int(Double(bitmap.pixelsWide) * from)..<Int(Double(bitmap.pixelsWide) * to) {
+				guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+				result.append((Double(color.redComponent) * 255, Double(color.greenComponent) * 255, Double(color.blueComponent) * 255))
+			}
+		}
+		return result
+	}
+
+	private func inked(_ pixels: [(r: Double, g: Double, b: Double)]) -> Int {
+		pixels.filter { min($0.r, $0.g, $0.b) < 245 }.count
+	}
+
+	private func healthRow(name: String = "", status: String = "", severity: NoticeSeverity?, cause: String? = nil) -> HealthCheckRow {
+		HealthCheckRow(id: "row", name: name, status: status, severity: severity, recovery: nil, code: nil,
+			count: nil, supportedCount: nil, cause: cause, recoveryProse: nil)
+	}
+
+	/// The prototype's `.list-row`: no leading icon, the status word in its tone.
+	func testHealthStatusWordCarriesTheToneWithoutARowIcon() throws {
+		let tones: [(NoticeSeverity?, (Double, Double, Double))] = [
+			(nil, (35, 120, 67)), (.warning, (116, 80, 14)), (.error, (165, 57, 55)),
+		]
+		for (severity, tone) in tones {
+			let bitmap = try lightBitmap(HealthCheckRowView(row: healthRow(status: "MMMM", severity: severity)), height: 32)
+			XCTAssertGreaterThan(pixels(of: bitmap, near: tone, tolerance: 12), 5, "status tone for \(String(describing: severity))")
+			XCTAssertEqual(inked(rgb(bitmap, to: 0.5)), 0, "nothing leads an unnamed row")
+			XCTAssertGreaterThan(inked(rgb(bitmap, from: 0.5)), 0, "the status word is drawn")
+		}
+	}
+
+	/// The prototype badges no row whose own prose states the number. Other rows
+	/// keep the badge, the only place their count is shown.
+	func testHealthRowBadgesOnlyACountItsProseDoesNotState() throws {
+		for (code, badged) in [("schema_ahead", false), ("hook_deliveries_dropped", false), ("extension_stale_inventory", true)] {
+			let row = HealthCheckRow(id: "row", name: "", status: "", severity: .warning, recovery: nil, code: code,
+				count: 99, supportedCount: nil, cause: nil, recoveryProse: nil)
+			let bitmap = try lightBitmap(HealthCheckRowView(row: row), height: 32)
+			XCTAssertEqual(inked(rgb(bitmap, to: 0.5)) > 0, badged, code)
+		}
+	}
+
+	/// An expandable row draws no chevron beside its status word, and its prose is dim.
+	func testHealthExpandableRowHasNoChevronAndDimProse() throws {
+		let row = healthRow(severity: .warning, cause: "MMMM MMMM")
+		let closed = try lightBitmap(HealthCheckRowView(row: row, initiallyExpanded: false), height: 80)
+		XCTAssertEqual(inked(rgb(closed)), 0, "a closed row without a name or status draws nothing")
+		let open = try lightBitmap(HealthCheckRowView(row: row, initiallyExpanded: true), height: 80)
+		XCTAssertGreaterThan(pixels(of: open, near: (103, 111, 123), tolerance: 10), 5, "prose is --dim")
+		XCTAssertTrue(rgb(open).allSatisfy { max($0.r, $0.g, $0.b) > 90 }, "prose is not the primary text color")
+	}
+
+	/// The fold is muted text and a chevron, divided from the row above by a rule.
+	func testHealthFoldIsMutedTextUnderARule() async throws {
+		let passed: [[String: Any]] = [["name": "database", "status": "ok"], ["name": "state_permissions", "status": "ok"]]
+		func model(_ checks: [[String: Any]]) async -> MenuBarViewModel {
+			let failing = checks.filter { $0["status"] as? String != "ok" }.count
+			let health: [String: Any] = ["available": true, "status": failing == 0 ? "healthy" : "warning", "healthy": failing == 0,
+				"problems": failing, "warnings": failing, "errors": 0, "checks": checks]
+			let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope(health: health))))
+			await model.coordinator.refresh()
+			return model
+		}
+		let fold = try lightBitmap(HealthCheckListView(model: await model(passed)), height: 32)
+		// The darkest ink of the label itself: --muted is 93, --dim 103 and the
+		// primary text color far darker. The chevron beyond it is --dim.
+		let darkest = try XCTUnwrap(rgb(fold, to: 0.9).map(\.r).min())
+		XCTAssertEqual(darkest, 93, accuracy: 4, "fold text is --muted")
+		// A secondary-gray row icon is neutral; the muted text and dim chevron are not.
+		XCTAssertEqual(rgb(fold).filter { $0.r < 170 && abs($0.b - $0.r) < 6 }.count, 0, "no icon leads the fold")
+		XCTAssertGreaterThan(inked(rgb(fold, from: 0.9)), 0, "the fold keeps its chevron")
+		XCTAssertEqual(pixels(of: fold, near: (232, 237, 244), tolerance: 2), 0, "a closed fold that stands alone draws no rule")
+
+		let both = try lightBitmap(HealthCheckListView(model: await model([["name": "launchservices", "status": "warning"]] + passed)), height: 80)
+		XCTAssertGreaterThan(pixels(of: both, near: (232, 237, 244), tolerance: 2), both.pixelsWide / 3, "a rule divides the fold from the check above")
+	}
+
+	/// The prototype's `.detail-head button` is the accent blue.
+	func testHealthBackButtonIsTheAccentBlue() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		model.showsHealthDetail = true
+		let bitmap = try lightBitmap(HealthDetailView(model: model), width: 420, height: 200)
+		XCTAssertGreaterThan(pixels(of: bitmap, near: (47, 103, 196), tolerance: 12, below: 44 * bitmap.pixelsWide / 420), 5)
+	}
+
+	/// Pixels of the warning color in the 44 pt header band, where the title is.
+	private func headerPixels(of bitmap: NSBitmapImageRep, width: CGFloat, near target: (Double, Double, Double)) -> Int {
+		pixels(of: bitmap, near: target, tolerance: 30, below: Int(44 * CGFloat(bitmap.pixelsWide) / width))
+	}
+
+	private func healthCopyButtons(_ view: NSView) -> [NSButton] {
+		((view as? NSButton).map { $0.identifier?.rawValue.hasPrefix("health.copy.") == true ? [$0] : [] } ?? [])
+			+ view.subviews.flatMap(healthCopyButtons)
+	}
+
+	private func hex(_ color: CGColor?) -> String? {
+		guard let color, let resolved = NSColor(cgColor: color)?.usingColorSpace(.sRGB) else { return nil }
+		return String(format: "#%02X%02X%02X", Int((resolved.redComponent * 255).rounded()),
+			Int((resolved.greenComponent * 255).rounded()), Int((resolved.blueComponent * 255).rounded()))
 	}
 
 	private func renderedViewPNG<Content: View>(_ content: Content, size: NSSize) throws -> Data {
@@ -1769,25 +3122,8 @@ extension MenuBarChromeTests {
 	}
 
 	private func quotaAccessibilityLabels(_ element: Any) -> [String] {
-		// SwiftUI does not build an NSHostingView's accessibility tree until an
-		// accessibility query triggers it, and in some test hosts (observed on
-		// CI) a direct traversal returns no children. Enabling
-		// AXEnhancedUserInterface on NSApp forces the tree to be built.
-		let getter = Selector(("accessibilityEnhancedUserInterfaceAttribute"))
-		let setter = Selector(("accessibilitySetEnhancedUserInterfaceAttribute:"))
-		let app = NSApplication.shared
-		XCTAssertTrue(app.responds(to: setter), "AXEnhancedUserInterface setter is missing; the accessibility tree may not be built")
-		let wasEnhanced = (app.responds(to: getter)
-			? (app.perform(getter)?.takeUnretainedValue() as? NSNumber)?.boolValue
-			: nil) ?? false
-		if !wasEnhanced, app.responds(to: setter) {
-			app.perform(setter, with: NSNumber(value: true))
-		}
-		defer {
-			if !wasEnhanced, app.responds(to: setter) {
-				app.perform(setter, with: NSNumber(value: false))
-			}
-		}
+		TestAccessibilityTree.acquire()
+		defer { TestAccessibilityTree.release() }
 		return collectQuotaAccessibilityLabels(element, depth: 0)
 	}
 

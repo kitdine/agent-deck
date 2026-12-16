@@ -141,7 +141,7 @@ func TestAntigravityManagedCommandOwnerCombinations(t *testing.T) {
 				expected = tc.prefix + " managed commands point to another AgentDeck program and are ignored. " +
 					nextAgy + " For Antigravity, use " + antigravityStatusLineRecovery + "."
 			}
-			if got := ManagedCommandOwnerNext(check.Reason); got != expected || strings.Contains(got, other) {
+			if got := ManagedCommandOwnerNext(check.Reason, true); got != expected || strings.Contains(got, other) {
 				t.Fatalf("next = %q, want %q", got, expected)
 			}
 			writeClientFile(t, cfg, `{"statusLine":{"type":"command","command":`+

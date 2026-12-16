@@ -3,24 +3,59 @@ import AppKit
 import Observation
 import SwiftUI
 import WidgetKit
+#if DEBUG
+import Darwin
+#endif
+
+#if DEBUG && !AGENTDECK_PERF
+import CryptoKit
+#endif
 
 #if DEBUG || AGENTDECK_PERF
 enum DebugTestIsolationError: Error, Equatable {
 	case unsafeHome
 }
 
+private let acceptanceHomePrefixes = [
+	"/tmp/agentdeck-menubar-acceptance.",
+	"/private/tmp/agentdeck-menubar-acceptance.",
+]
+
+/// Requires a non-empty suffix that does not start with `/`, matching Go's
+/// `openAcceptanceHome` and `scripts/run-macos-acceptance-app.sh` (rejecting
+/// both bare `<prefix>` and `<prefix>/...`).
+private func hasValidScopedPrefix(_ path: String, prefix: String) -> Bool {
+	guard path.hasPrefix(prefix) else { return false }
+	let suffix = path.dropFirst(prefix.count)
+	guard let first = suffix.first, first != "/" else { return false }
+	return true
+}
+
+/// `standardizedFileURL` rewrites an *existing* `/private/tmp/...` path to
+/// `/tmp/...` (a missing leaf keeps `/private/tmp`, which is why fixtures that
+/// never touch disk cannot reveal it). A menu-bar acceptance HOME is validated
+/// and handed to the helper by its physical spelling: the acceptance clock
+/// reader here and the Go helper both require `/private/tmp/agentdeck-menubar-acceptance.*`
+/// to equal its own realpath. Restore only that spelling. Nothing is trusted
+/// from it -- `debugAcceptanceClock` still demands `realpath == path`, so a
+/// symlink behind either spelling fails there.
+private func physicalAcceptanceSpelling(_ url: URL) -> URL {
+	guard hasValidScopedPrefix(url.path, prefix: "/tmp/agentdeck-menubar-acceptance.") else { return url }
+	return URL(fileURLWithPath: "/private" + url.path, isDirectory: true)
+}
+
 func debugTestHome(environment: [String: String]) throws -> URL? {
 	if let rawTestHome = environment["AGENTDECK_TEST_HOME"] {
-		let testHome = URL(fileURLWithPath: rawTestHome, isDirectory: true).standardizedFileURL
-		let acceptedPrefixes = [
-			"/tmp/agentdeck-menubar-acceptance.",
-			"/private/tmp/agentdeck-menubar-acceptance.",
+		let testHome = physicalAcceptanceSpelling(
+			URL(fileURLWithPath: rawTestHome, isDirectory: true).standardizedFileURL
+		)
+		let otherPrefixes = [
 			"/tmp/agentdeck-macos-xctest.",
 			"/private/tmp/agentdeck-macos-xctest.",
 			"/tmp/agentdeck-perf.",
 			"/private/tmp/agentdeck-perf.",
 		]
-		guard acceptedPrefixes.contains(where: testHome.path.hasPrefix) else {
+		guard (acceptanceHomePrefixes + otherPrefixes).contains(where: { hasValidScopedPrefix(testHome.path, prefix: $0) }) else {
 			throw DebugTestIsolationError.unsafeHome
 		}
 		return testHome
@@ -28,34 +63,184 @@ func debugTestHome(environment: [String: String]) throws -> URL? {
 	return nil
 }
 
-func debugAutomaticRefreshEnabled(environment: [String: String]) -> Bool {
-	environment["XCTestConfigurationFilePath"] == nil
+func debugAutomaticRefreshEnabled(environment: [String: String], resolution: DebugHomeResolution) -> Bool {
+	guard environment["XCTestConfigurationFilePath"] == nil else { return false }
+	#if DEBUG && !AGENTDECK_PERF
+	switch resolution {
+	case .real:
+		return true
+	case .isolated(_, let acceptanceDomain):
+		return acceptanceDomain != nil
+	default:
+		return false
+	}
+	#else
+	return true
+	#endif
 }
 
 /// What `AgentDeckApplicationDelegate.init()` builds its real-HOME-touching
 /// objects (the embedded helper runner and its snapshot store/defaults) from,
-/// resolved once as a pure function so a hosted
-/// test's fail-closed behavior is directly testable without constructing the
-/// real delegate. `.real` is reachable only when `XCTestConfigurationFilePath`
-/// is absent (docs/archive/fixes/xctest-state-isolation.md); a hosted run that never
-/// resolves an isolated home must not silently fall through to it merely
-/// because automatic refresh is separately disabled.
+/// resolved before constructing them. Neither a hosted test nor an acceptance
+/// copy may fall through to `.real` when its home is missing, independently
+/// of automatic refresh (docs/archive/fixes/xctest-state-isolation.md).
 enum DebugHomeResolution: Equatable {
 	case real
-	case isolated(URL)
+	case isolated(URL, acceptanceDomain: String? = nil)
 	case unsafeHome
 	case missingForHostedTest
+	#if DEBUG && !AGENTDECK_PERF
+	case missingRealStateOptIn
+	#endif
 }
 
-func resolveDebugHome(environment: [String: String]) -> DebugHomeResolution {
+#if DEBUG && !AGENTDECK_PERF
+private func acceptanceDomain(bundleIdentifier: String, home: URL, rawHome: String) -> String? {
+	// Direct Debug window acceptance and signed copies (including older
+	// multi-part suffixes) share the menu-bar harness, never a Perf/XCTest root.
+	guard
+		bundleIdentifier == "com.kitdine.agentdeck.debug"
+			|| bundleIdentifier.wholeMatch(of: /com\.kitdine\.agentdeck\.acceptance(?:\.[a-z0-9]+)+/) != nil,
+		acceptanceHomePrefixes.contains(where: home.path.hasPrefix),
+		let physical = realpath(home.path, nil)
+	else { return nil }
+	defer { free(physical) }
+	let path = String(cString: physical)
+	// Standardization can follow symlinks when collapsing "..". Check the
+	// launcher's original path, allowing only the system /tmp alias.
+	let requested = rawHome.hasSuffix("/") ? String(rawHome.dropLast()) : rawHome
+	guard path.wholeMatch(of: #//private/tmp/agentdeck-menubar-acceptance\.[^/]+(?:/.*)?/#) != nil,
+		path == requested || path == "/private" + requested,
+		(try? home.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+	else { return nil }
+
+	// The launcher can reuse a bundle ID with a fresh home. Never use the
+	// bundle ID itself as a suite: it already names the app's standard domain.
+	let identity = Data("\(bundleIdentifier)\n\(path)".utf8)
+	let digest = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
+	return "com.kitdine.agentdeck.acceptance-prefs.\(digest)"
+}
+#endif
+
+func resolveDebugHome(
+	environment: [String: String], bundleIdentifier: String? = Bundle.main.bundleIdentifier
+) -> DebugHomeResolution {
+	let isHostedTest = environment["XCTestConfigurationFilePath"] != nil
+	#if DEBUG && !AGENTDECK_PERF
+	let allowsRealState = environment["AGENTDECK_ALLOW_DEBUG_REAL_STATE"] == "1"
+	if isHostedTest && allowsRealState { return .missingForHostedTest }
+	#endif
 	do {
-		if let testHome = try debugTestHome(environment: environment) {
-			return .isolated(testHome)
+		let testHome = try debugTestHome(environment: environment)
+		#if DEBUG && !AGENTDECK_PERF
+		let rawHome = environment["AGENTDECK_TEST_HOME"] ?? ""
+		let menuHome = acceptanceHomePrefixes.contains { rawHome.hasPrefix($0) || testHome?.path.hasPrefix($0) == true }
+		if bundleIdentifier?.hasPrefix("com.kitdine.agentdeck.acceptance") == true
+			|| menuHome || environment["AGENTDECK_TEST_WINDOW"] == "1"
+		{
+			guard let testHome, let bundleIdentifier,
+				let domain = acceptanceDomain(bundleIdentifier: bundleIdentifier, home: testHome, rawHome: rawHome)
+			else {
+				return .unsafeHome
+			}
+			return .isolated(testHome, acceptanceDomain: domain)
 		}
+		#endif
+		if let testHome { return .isolated(testHome) }
 	} catch {
 		return .unsafeHome
 	}
-	return debugAutomaticRefreshEnabled(environment: environment) ? .real : .missingForHostedTest
+	if isHostedTest { return .missingForHostedTest }
+	#if DEBUG && !AGENTDECK_PERF
+	return allowsRealState ? .real : .missingRealStateOptIn
+	#else
+	return .real
+	#endif
+}
+
+func debugIsolatedDefaults(
+	acceptanceDomain: String?, openSuite: (String) -> UserDefaults? = { UserDefaults(suiteName: $0) }
+) -> UserDefaults? {
+	if let acceptanceDomain { return openSuite(acceptanceDomain) }
+	// Perf (including P06) and the ordinary XCTest host retain their shared suite.
+	let shared = "com.kitdine.agentdeck.acceptance"
+	let defaults = openSuite(shared) ?? .standard
+	defaults.setVolatileDomain([:], forName: shared)
+	return defaults
+}
+#endif
+
+#if DEBUG
+private struct AcceptanceClockPayload: Decodable {
+	let schemaVersion: Int
+	let now: String
+	let timeZone: String?
+
+	enum CodingKeys: String, CodingKey {
+		case schemaVersion = "schema_version"
+		case now
+		case timeZone = "time_zone"
+	}
+}
+
+private enum AcceptanceClockError: Error {
+	case invalidFile
+	case invalidInstantOrTimeZone
+}
+
+private func acceptanceAttributes(_ url: URL) throws -> [FileAttributeKey: Any]? {
+	do {
+		return try FileManager.default.attributesOfItem(atPath: url.path)
+	} catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+		return nil
+	}
+}
+
+/// Internal (DEBUG only) so the acceptance-home contract is directly testable.
+/// Returns nil (wall clock) when `home` has no `.agentdeck-acceptance/clock.json`;
+/// otherwise `home` must be the physical, owner-private
+/// `/private/tmp/agentdeck-menubar-acceptance.*` directory -- any other spelling
+/// (including `/tmp/...`) or symlink on the way is rejected, never normalized here.
+func debugAcceptanceClock(home: URL) throws -> (instant: Date, timeZone: TimeZone?)? {
+	let directory = home.appendingPathComponent(".agentdeck-acceptance", isDirectory: true)
+	guard let directoryAttributes = try acceptanceAttributes(directory) else { return nil }
+	guard directoryAttributes[.type] as? FileAttributeType == .typeDirectory else {
+		throw AcceptanceClockError.invalidFile
+	}
+	let file = directory.appendingPathComponent("clock.json")
+	guard let attributes = try acceptanceAttributes(file) else { return nil }
+	let prefix = "/private/tmp/agentdeck-menubar-acceptance."
+	guard hasValidScopedPrefix(home.path, prefix: prefix),
+	      let physicalHome = home.path.withCString({ realpath($0, nil) }) else {
+		throw AcceptanceClockError.invalidFile
+	}
+	defer { free(physicalHome) }
+	let homeAttributes = try acceptanceAttributes(home)
+	guard String(cString: physicalHome) == home.path,
+	      (homeAttributes?[.ownerAccountID] as? NSNumber)?.uint32Value == geteuid(),
+	      (homeAttributes?[.posixPermissions] as? NSNumber)?.intValue == 0o700,
+	      attributes[.type] as? FileAttributeType == .typeRegular,
+	      (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == geteuid(),
+	      (attributes[.referenceCount] as? NSNumber)?.intValue == 1,
+	      let size = (attributes[.size] as? NSNumber)?.intValue, size <= 4096 else {
+		throw AcceptanceClockError.invalidFile
+	}
+	let payload = try JSONDecoder().decode(AcceptanceClockPayload.self, from: Data(contentsOf: file))
+	let formatter = ISO8601DateFormatter()
+	formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+	let fractional = formatter.date(from: payload.now)
+	formatter.formatOptions = [.withInternetDateTime]
+	guard payload.schemaVersion == 1, let instant = fractional ?? formatter.date(from: payload.now) else {
+		throw AcceptanceClockError.invalidInstantOrTimeZone
+	}
+	var timeZone: TimeZone?
+	if let identifier = payload.timeZone {
+		guard identifier != "Local", let zone = TimeZone(identifier: identifier) else {
+			throw AcceptanceClockError.invalidInstantOrTimeZone
+		}
+		timeZone = zone
+	}
+	return (instant, timeZone)
 }
 #endif
 
@@ -115,11 +300,12 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 	#endif
 
 	override init() {
-		var runner = EmbeddedHelperRunner()
+		let runner: EmbeddedHelperRunner
 		let snapshotStore: AppGroupSnapshotStore?
-		var defaults: UserDefaults = .standard
+		let defaults: UserDefaults
 		var automaticRefreshEnabled = true
-		var sourceHome = FileManager.default.homeDirectoryForCurrentUser
+		let sourceHome: URL
+		var acceptanceInstant: Date?
 		#if DEBUG || AGENTDECK_PERF
 		// AgentDeckAppTests is a hosted XCTest target: starting the test bundle
 		// starts this application delegate, including its initial helper refresh.
@@ -132,17 +318,38 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		// strips TEST_RUNNER_ for the launched test host), or supplied an
 		// unsafe prefix -- must fail before the delegate can read or reason
 		// about real state.
-		automaticRefreshEnabled = debugAutomaticRefreshEnabled(environment: ProcessInfo.processInfo.environment)
-		switch resolveDebugHome(environment: ProcessInfo.processInfo.environment) {
+		let environment = ProcessInfo.processInfo.environment
+		let resolution = resolveDebugHome(environment: environment)
+		automaticRefreshEnabled = debugAutomaticRefreshEnabled(environment: environment, resolution: resolution)
+		switch resolution {
 		case .real:
 			#if AGENTDECK_PERF
 			// A measurement build never reads or writes real AgentDeck state.
 			preconditionFailure("Perf builds require an isolated AGENTDECK_TEST_HOME")
 			#else
+			runner = EmbeddedHelperRunner()
+			sourceHome = FileManager.default.homeDirectoryForCurrentUser
+			defaults = .standard
 			snapshotStore = AppGroupSnapshotStore()
 			#endif
-		case .isolated(let testHome):
+		case .isolated(let testHome, let domain):
+			guard let isolated = debugIsolatedDefaults(acceptanceDomain: domain) else {
+				preconditionFailure("AgentDeck acceptance requires isolated preferences")
+			}
+			defaults = isolated
 			sourceHome = testHome
+			#if DEBUG
+			do {
+				if let clock = try debugAcceptanceClock(home: testHome) {
+					acceptanceInstant = clock.instant
+					if let timeZone = clock.timeZone {
+						NSTimeZone.default = timeZone
+					}
+				}
+			} catch {
+				preconditionFailure("Invalid AgentDeck acceptance clock: \(error)")
+			}
+			#endif
 			var isolatedEnvironment = [
 				"HOME": testHome.path, "LANG": "en_US_POSIX", "LC_ALL": "en_US_POSIX", "PATH": "/usr/bin:/bin",
 			]
@@ -158,25 +365,37 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			snapshotStore = AppGroupSnapshotStore(
 				directoryURL: testHome.appendingPathComponent("app-group", isDirectory: true)
 			)
-			defaults = UserDefaults(suiteName: "com.kitdine.agentdeck.acceptance") ?? .standard
-			defaults.setVolatileDomain([:], forName: "com.kitdine.agentdeck.acceptance")
+		#if DEBUG && !AGENTDECK_PERF
+		case .missingRealStateOptIn:
+			FileHandle.standardError.write(Data("AgentDeck Debug requires an isolated AGENTDECK_TEST_HOME or AGENTDECK_ALLOW_DEBUG_REAL_STATE=1.\n".utf8))
+			exit(EXIT_FAILURE)
+		#endif
 		case .missingForHostedTest:
+			#if DEBUG && !AGENTDECK_PERF
+			preconditionFailure("Hosted AgentDeck tests require an isolated AGENTDECK_TEST_HOME with AGENTDECK_ALLOW_DEBUG_REAL_STATE unset")
+			#else
 			preconditionFailure("Hosted AgentDeck tests require an isolated AGENTDECK_TEST_HOME")
+			#endif
 		case .unsafeHome:
 			preconditionFailure("AgentDeck test harness requires a safe temporary home")
 		}
 		#else
+		runner = EmbeddedHelperRunner()
+		sourceHome = FileManager.default.homeDirectoryForCurrentUser
+		defaults = .standard
 		snapshotStore = AppGroupSnapshotStore()
 		#endif
 		let preferences = DesktopPreferences(defaults: defaults)
 		let notifications = SystemUserNotifications()
+		let now: @Sendable () -> Date = { [acceptanceInstant] in acceptanceInstant ?? Date() }
 		let coordinator = DesktopRefreshCoordinator(
 			host: DesktopHost(runner: runner),
 			quotaRefresher: runner,
 			alertDeliverer: QuotaAlertNotifier(permission: notifications, poster: notifications,
 			                                  stateRoot: { [runner] in try await runner.resolveStateRoot() }),
 			snapshotStore: snapshotStore,
-			widgetSessionScopeCollector: WidgetSessionScopeBatchCollector(reader: runner)
+			widgetSessionScopeCollector: WidgetSessionScopeBatchCollector(reader: runner),
+			wallNow: now
 		)
 		let periodicDriver = DesktopRefreshPeriodicDriver { [weak coordinator] in
 			await coordinator?.requestQuotaRefresh(manual: false)
@@ -217,7 +436,8 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			coordinator: coordinator,
 			switchController: switchController,
 			preferences: preferences,
-			sessionScopeReader: runner
+			sessionScopeReader: runner,
+			now: now
 		)
 		let sessionOrigin = SessionOriginSettingsController(
 			transport: runner,

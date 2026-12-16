@@ -4,6 +4,7 @@ package desktop
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -225,23 +226,29 @@ type HealthSnapshot struct {
 }
 
 type HealthCheck struct {
-	Name               string  `json:"name"`
-	Status             string  `json:"status"`
-	Code               string  `json:"code,omitempty"`
-	Count              int     `json:"count,omitempty"`
-	SupportedCount     int     `json:"supported_count,omitempty"`
-	Recovery           string  `json:"recovery_command,omitempty"`
-	Resource           *string `json:"resource,omitempty"`
-	Reason             *string `json:"reason,omitempty"`
-	ActionKind         *string `json:"action_kind,omitempty"`
-	DiagnosticCommand  *string `json:"diagnostic_command,omitempty"`
-	ManualPrerequisite *string `json:"manual_prerequisite,omitempty"`
+	Name               string               `json:"name"`
+	Status             string               `json:"status"`
+	Code               string               `json:"code,omitempty"`
+	Count              int                  `json:"count,omitempty"`
+	SupportedCount     int                  `json:"supported_count,omitempty"`
+	Recovery           string               `json:"recovery_command,omitempty"`
+	Resource           *string              `json:"resource,omitempty"`
+	Reason             *string              `json:"reason,omitempty"`
+	ActionKind         *string              `json:"action_kind,omitempty"`
+	DiagnosticCommand  *string              `json:"diagnostic_command,omitempty"`
+	ManualPrerequisite *string              `json:"manual_prerequisite,omitempty"`
+	BasisAt            string               `json:"basis_at,omitempty"`
+	AgeBasis           usage.FreshnessBasis `json:"age_basis,omitempty"`
+	LastUpdateOutcome  string               `json:"last_update_outcome,omitempty"`
+	LastUpdateAt       string               `json:"last_update_at,omitempty"`
 }
 
 type Service struct {
 	// RegistrationProbe keeps deterministic fixture generation separate from native acceptance.
 	// Nil uses the production read-only probe.
 	RegistrationProbe func(context.Context, bool) doctor.RegistrationDetails
+	// Nil uses usage.ReadPriceFreshnessFacts on the serving read's core handle.
+	readPriceFreshnessFacts func(context.Context, *sql.DB) (usage.PriceFreshnessFacts, error)
 
 	StateRoot string
 	Home      string
@@ -924,6 +931,7 @@ func medianDuration(values []int64) int64 {
 func (s Service) loadHealth(ctx context.Context, result *Result) {
 	report, err := (doctor.Service{
 		StateRoot: s.StateRoot, Home: s.Home, Workdir: s.Workdir, Vault: s.Vault, RegistrationProbe: s.RegistrationProbe,
+		Now: s.Now,
 	}).Check(ctx, false)
 	if err != nil {
 		result.warn("health_unavailable")
@@ -944,54 +952,69 @@ func healthSnapshot(report doctor.Report) HealthSnapshot {
 	}
 }
 
-// refreshLockHealth re-evaluates the lock and installation rows of persisted
-// health. Who holds a lock and which executable is installed change without
-// any data change, so a publication's past observation, such as one made by a
-// running executable during its own upgrade, would otherwise outlive its
-// cause. The installation row is accounted like a lock. Other rows, unrepresented
-// counts, and empty/sparse snapshots keep their publication-time values; only
-// represented lock rows adjust the summary by their status delta.
+// refreshLockHealth re-evaluates rows whose answers can change without a
+// database commit: locks, installation and the age of the price catalog.
+func (s Service) refreshLockHealth(health *HealthSnapshot) {
+	checker := doctor.Service{StateRoot: s.StateRoot}
+	replaceHealthRows(health, func(old HealthCheck) (doctor.Check, bool) {
+		switch old.Name {
+		case "installation":
+			return doctor.InstallationCheck(), true
+		case "price_freshness":
+			basisAt, err := time.Parse(time.RFC3339Nano, old.BasisAt)
+			if err != nil || basisAt.IsZero() || old.AgeBasis == "" {
+				return doctor.Check{}, false
+			}
+			lastUpdateAt, _ := time.Parse(time.RFC3339Nano, old.LastUpdateAt)
+			return doctor.PriceFreshnessCheck(usage.PriceFreshnessInputs{
+				BasisAt: basisAt, AgeBasis: old.AgeBasis,
+				LastUpdateOutcome: old.LastUpdateOutcome, LastUpdateAt: lastUpdateAt,
+			}, s.now()), true
+		default:
+			return checker.LockCheck(old.Name)
+		}
+	})
+}
+
+// replaceHealthRows adjusts the summary by the status delta of replaced rows,
+// preserving unrepresented counts and empty/sparse snapshots.
 //
-// Each lock is observed and accounted once, however many rows name it. Doctor
-// writes one row per lock, so repeated rows in a sparse or older publication
+// Each replaced check is accounted once, however many rows name it. Doctor
+// writes one row per check here, so repeated rows in a sparse or older publication
 // cannot all be attributed to the summary: only the smallest contribution
-// among them is removed, the rest stays as unattributed counts, and the lock
+// among them is removed, the rest stays as unattributed counts, and the check
 // is served as a single fresh row.
 //
 // Every row still served is visible, so its known contribution is a floor of
-// the summary: a stale lock row is deducted only from what the summary holds
-// beyond the retained rows, never from a visible non-lock warning or error.
+// the summary: an old row is deducted only from what the summary holds
+// beyond the retained rows, never from another visible warning or error.
 // Persisted counts are accepted as non-negative and adjusted without
 // wrapping near the int limit.
-func (s Service) refreshLockHealth(health *HealthSnapshot) {
+func replaceHealthRows(health *HealthSnapshot, replacement func(HealthCheck) (doctor.Check, bool)) {
 	if !health.Available || len(health.Checks) == 0 {
 		return
 	}
-	type lockAccount struct {
+	type rowAccount struct {
 		oldP, oldW, oldE int
 		oldKnown         bool
 		newP, newW, newE int
 		newKnown         bool
 	}
-	checker := doctor.Service{StateRoot: s.StateRoot}
 	checks := make([]HealthCheck, 0, len(health.Checks))
-	accounts := map[string]*lockAccount{}
+	accounts := map[string]*rowAccount{}
 	var order []string
 	// Known contribution of the rows served unchanged.
 	var keptP, keptW, keptE int
 	for _, oldCheck := range health.Checks {
 		oldP, oldW, oldE, oldKnown := healthCheckSummaryDelta(oldCheck.Status)
 		if account, seen := accounts[oldCheck.Name]; seen {
-			// A repeated row of an already observed lock: keep only what
+			// A repeated row of an already replaced check: keep only what
 			// every copy certainly contributed.
 			account.oldKnown = account.oldKnown && oldKnown
 			account.oldP, account.oldW, account.oldE = min(account.oldP, oldP), min(account.oldW, oldW), min(account.oldE, oldE)
 			continue
 		}
-		fresh, ok := checker.LockCheck(oldCheck.Name)
-		if oldCheck.Name == "installation" {
-			fresh, ok = doctor.InstallationCheck(), true
-		}
+		fresh, ok := replacement(oldCheck)
 		if !ok {
 			checks = append(checks, oldCheck)
 			keptP, keptW, keptE = keptP+oldP, keptW+oldW, keptE+oldE
@@ -999,7 +1022,7 @@ func (s Service) refreshLockHealth(health *HealthSnapshot) {
 		}
 		newCheck := healthCheck(fresh)
 		newP, newW, newE, newKnown := healthCheckSummaryDelta(newCheck.Status)
-		accounts[oldCheck.Name] = &lockAccount{
+		accounts[oldCheck.Name] = &rowAccount{
 			oldP: oldP, oldW: oldW, oldE: oldE, oldKnown: oldKnown,
 			newP: newP, newW: newW, newE: newE, newKnown: newKnown,
 		}
@@ -1013,7 +1036,7 @@ func (s Service) refreshLockHealth(health *HealthSnapshot) {
 	for _, name := range order {
 		account := accounts[name]
 		if account.newKnown {
-			// Fresh lock rows are visible too and join the floor.
+			// Replacement rows are visible too and join the floor.
 			keptP, keptW, keptE = keptP+account.newP, keptW+account.newW, keptE+account.newE
 		}
 		if account.oldKnown && account.newKnown {
@@ -1022,7 +1045,7 @@ func (s Service) refreshLockHealth(health *HealthSnapshot) {
 			deltaErrors += account.newE - account.oldE
 		} else if account.newKnown && !account.oldKnown && account.newP > 0 {
 			// Unknown prior row status cannot justify decrementing counts,
-			// but a newly observed lock problem must still surface.
+			// but a newly observed problem must still surface.
 			deltaProblems += account.newP
 			deltaWarnings += account.newW
 			deltaErrors += account.newE
@@ -1087,6 +1110,8 @@ func healthCheck(check doctor.Check) HealthCheck {
 	hc := HealthCheck{
 		Name: check.Name, Status: check.Status, Code: check.Code,
 		Count: check.Count, SupportedCount: check.SupportedCount, Recovery: check.Recovery,
+		BasisAt: check.BasisAt, AgeBasis: check.AgeBasis,
+		LastUpdateOutcome: check.LastUpdateOutcome, LastUpdateAt: check.LastUpdateAt,
 	}
 	if check.Resource != "" {
 		res := check.Resource

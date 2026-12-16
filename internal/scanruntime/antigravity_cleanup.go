@@ -3,10 +3,6 @@ package scanruntime
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
-	"errors"
-	"net/url"
-	"path/filepath"
 	"slices"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
@@ -15,14 +11,15 @@ import (
 	"github.com/kitdine/agent-deck/internal/usage"
 )
 
-// Both stores are open under the scan lock. Stage the index deletion and the
-// usage tombstone on one SQLite connection, then validate the native evidence
-// immediately before commit. A restored file rolls both writes back.
+// Resolve provisional removals before either consumer starts. Each domain
+// rechecks the same absence proof before its own guarded commit.
 type nativeCleanup struct {
 	superseded         bool
 	paths              []string
 	retry              []string
 	documents, removed int
+	usageFailures      *ingest.FailureCache
+	sessionFailures    *ingest.FailureCache
 }
 
 func (c *nativeCleanup) withhold() {
@@ -30,54 +27,73 @@ func (c *nativeCleanup) withhold() {
 	c.paths = nil
 }
 
-func (c *nativeCleanup) resolve(ctx context.Context, home, stateRoot string, sessions *store.Store, inventory *usage.Inventory) (err error) {
+func (c *nativeCleanup) resolve(ctx context.Context, home string, core, sessions *store.Store, round *store.AntigravityProofRound, inventory *usage.Inventory) error {
 	if len(c.paths) == 0 {
 		return nil
 	}
 	proof := ingest.CaptureAntigravityDeletion(home)
-	conn, err := sessions.DB.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	core := url.URL{Scheme: "file", Path: filepath.Join(stateRoot, "agentdeck.sqlite3"), RawQuery: "mode=rw"}
-	if _, err = conn.ExecContext(ctx, "ATTACH DATABASE ? AS removal_core", core.String()); err != nil {
-		return err
-	}
-	defer func() {
-		if _, detachErr := conn.ExecContext(context.WithoutCancel(ctx), "DETACH DATABASE removal_core"); detachErr != nil {
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-			err = errors.Join(err, detachErr)
-		}
-		if err != nil {
-			c.retry = nil
-		}
-	}()
 	resolved := make(map[string]bool, len(c.paths))
+	var retry []string
 	for _, path := range c.paths {
-		var documents, removed int
-		gone, err := proof.Commit(ctx, conn, path, func(tx *sql.Tx) error {
-			var err error
-			documents, removed, err = session.DeleteAntigravitySource(ctx, tx, path)
-			if err == nil {
-				// All native copies share this logical key. Retain its usage
-				// history as a settled tombstone, with no transfer to a peer.
-				_, err = tx.ExecContext(ctx, "UPDATE removal_core.usage_source_files SET changed_at=-2 WHERE path=? AND changed_at>=0", path)
-			}
-			return err
-		})
+		gone, err := retireNativeUsage(ctx, core.DB, path, proof, round)
 		if err != nil {
 			return err
 		}
-		if !gone {
-			c.retry = append(c.retry, path)
-		} else {
-			resolved[path] = true
+		if gone {
+			c.usageFailures.Clear(path)
+			var documents, removed int
+			documents, removed, gone, err = session.DeleteAntigravitySourceWithRound(ctx, sessions.DB, path, proof, round)
+			if err != nil {
+				return err
+			}
 			c.documents += documents
 			c.removed += removed
 		}
+		if !gone {
+			retry = append(retry, path)
+		} else {
+			c.sessionFailures.Clear(path)
+			resolved[path] = true
+		}
 	}
 	inventory.Removed = slices.DeleteFunc(inventory.Removed, func(path string) bool { return resolved[path] })
-	c.paths = nil
+	c.paths, c.retry = nil, retry
 	return nil
+}
+
+// unverifiedBatch reports a batch that may not touch Antigravity sources.
+var unverifiedBatch = (*store.AntigravityPublication).Unverified
+
+// All copies share one logical key. Settle the tombstone without transferring
+// historical usage to another copy, and revoke the proof in the same write.
+func retireNativeUsage(ctx context.Context, db *sql.DB, path string, proof *ingest.AntigravityDeletionProof, round *store.AntigravityProofRound) (bool, error) {
+	if !proof.Gone(path) {
+		return false, ctx.Err()
+	}
+	p, err := round.Begin(ctx, ingest.AntigravityProofUsage, db, func(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		tx, err := conn.BeginTx(ctx, nil)
+		return tx, func() { _ = conn.Close() }, err
+	})
+	if err != nil {
+		return false, err
+	}
+	defer p.Rollback()
+	if unverifiedBatch(p) {
+		return false, nil
+	}
+	if err := p.Mark(path); err != nil {
+		return false, err
+	}
+	if _, err := p.Tx.ExecContext(ctx, "UPDATE usage_source_files SET changed_at=-2,antigravity_proof=NULL WHERE path=? AND changed_at>=0", path); err != nil {
+		return false, err
+	}
+	if !proof.Gone(path) {
+		return false, ctx.Err()
+	}
+	err = p.Commit()
+	return err == nil, err
 }

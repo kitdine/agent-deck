@@ -30,9 +30,22 @@ final class FirstRefreshTarget: NSObject {
 /// rather than in the popover, so the item is managed directly.
 @MainActor
 final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
+	struct ItemScreen: Equatable {
+		let id: CGDirectDisplayID
+		let frame: NSRect
+		let visibleFrame: NSRect
+	}
+
+	struct ItemPlacement {
+		let screen: ItemScreen
+		let frame: NSRect
+		let isRevealed: Bool
+	}
+
 	private let model: MenuBarViewModel
-	let statusItem: NSStatusItem
-	private let popover = NSPopover()
+	private(set) lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+	private let popover: NSPopover
+	private let events: PopoverEvents
 	private let openSettings: () -> Void
 	private var preparedHeight = MenuBarGeometry.maximumHeight
 	private var hasPresentedPopover = false
@@ -57,6 +70,21 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 	private let wakeNotificationCenter: NotificationCenter
 	private var dateObservers = [NSObjectProtocol]()
 	private var wakeObserver: NSObjectProtocol?
+	/// Clear and click-through; ordered in while it anchors the open popover.
+	private var popoverAnchorWindow: NSWindow?
+	private let itemScreens: @MainActor () -> [ItemScreen]
+	private var itemHistory = ItemHistory()
+	private var tracking: PopoverTracking?
+	private var anchoredScreen: ItemScreen?
+	/// The mouse-down that closed the popover; its mouse-up must not reopen it.
+	private var closingMouseDown: NSEvent?
+	private var closingClickMonitor: Any?
+	private var closingClickExpiry: Timer?
+	var closingClickExpiryIsPending: Bool { closingClickExpiry?.isValid == true }
+	/// The item's image and title wait until the item is revealed or the popover closes.
+	private var isItemRenderDeferred = false
+	/// The popover's window while it is shown.
+	var shownPopoverWindow: NSWindow? { popover.isShown ? popover.contentViewController?.view.window : nil }
 
 	isolated deinit {
 		dateInvalidationTimer?.invalidate()
@@ -64,28 +92,17 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 		if let wakeObserver { wakeNotificationCenter.removeObserver(wakeObserver) }
 		presentationPreparationDisplayLink?.invalidate()
 		presentationPreparationWindow?.close()
+		clearClosingClick()
+		popoverAnchorWindow?.close()
 	}
 
-	init(model: MenuBarViewModel, openSettings: @escaping () -> Void,
+	convenience init(model: MenuBarViewModel, openSettings: @escaping () -> Void,
 		dateNotificationCenter: NotificationCenter = .default,
-		wakeNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter) {
-		self.model = model
-		self.openSettings = openSettings
-		self.dateNotificationCenter = dateNotificationCenter
-		self.wakeNotificationCenter = wakeNotificationCenter
-		statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-		super.init()
-
-		popover.behavior = .transient
-		popover.animates = false
-		popover.delegate = self
-		let hosting = NSHostingController(rootView: MenuBarSurfaceView(model: model))
-		// The popover's size is set explicitly (configurePopoverGeometry). Without
-		// sizing options the controller no longer re-measures the whole surface
-		// for its constraints and preferred size on every update.
-		hosting.sizingOptions = []
-		popover.contentViewController = hosting
-
+		wakeNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+		itemScreens: @escaping @MainActor () -> [ItemScreen] = MenuBarItemController.currentItemScreens) {
+		self.init(model: model, openSettings: openSettings, popover: NSPopover(), events: PopoverEvents(),
+			dateNotificationCenter: dateNotificationCenter, wakeNotificationCenter: wakeNotificationCenter,
+			itemScreens: itemScreens)
 		if let button = statusItem.button {
 			button.target = self
 			button.action = #selector(handleClick(_:))
@@ -96,6 +113,29 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 		render()
 		observe()
 		prepareInitialPresentationIfReady()
+	}
+
+	/// A presentation can be driven without publishing a system status item.
+	init(model: MenuBarViewModel, openSettings: @escaping () -> Void, popover: NSPopover, events: PopoverEvents,
+		dateNotificationCenter: NotificationCenter = .default,
+		wakeNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+		itemScreens: @escaping @MainActor () -> [ItemScreen]) {
+		self.model = model
+		self.openSettings = openSettings
+		self.popover = popover
+		self.events = events
+		self.dateNotificationCenter = dateNotificationCenter
+		self.wakeNotificationCenter = wakeNotificationCenter
+		self.itemScreens = itemScreens
+		super.init()
+
+		popover.behavior = .transient
+		popover.animates = false
+		popover.delegate = self
+		let hosting = NSHostingController(rootView: MenuBarSurfaceView(model: model))
+		// Explicit sizing avoids re-measuring the surface on each update.
+		hosting.sizingOptions = []
+		popover.contentViewController = hosting
 	}
 
 	/// Re-renders on any change the item reads. There is no animation, ever,
@@ -119,10 +159,116 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 	private func render() {
 		scheduleDateInvalidation()
 		guard let button = statusItem.button else { return }
+		button.setAccessibilityLabel(model.menuBarAccessibilityLabel)
+		// A new width re-anchors the open popover to the item. While the item is
+		// off screen (the menu bar hidden in a full-screen space) AppKit then
+		// moves the popover to the screen's corner.
+		let placement = itemPlacement(for: button)
+		if popover.isShown, placement?.isRevealed == false {
+			isItemRenderDeferred = true
+			return
+		}
+		renderItem(button)
+	}
+
+	private func renderItem(_ button: NSStatusBarButton) {
+		isItemRenderDeferred = false
 		button.image = MenuBarItemController.glyph(badged: model.menuBarBadged)
 		button.image?.isTemplate = true
 		button.title = model.menuBarText ?? ""
-		button.setAccessibilityLabel(model.menuBarAccessibilityLabel)
+	}
+
+	private static func screenID(_ screen: NSScreen?) -> CGDirectDisplayID? {
+		(screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+	}
+
+	private static func currentItemScreens() -> [ItemScreen] {
+		NSScreen.screens.compactMap { screen in
+			guard let id = screenID(screen) else { return nil }
+			return ItemScreen(id: id, frame: screen.frame, visibleFrame: screen.visibleFrame)
+		}
+	}
+
+	private func itemPlacement(for button: NSStatusBarButton, clicked: Bool = false) -> ItemPlacement? {
+		guard let window = button.window else { return nil }
+		return itemPlacement(in: window, clicked: clicked)
+	}
+
+	private func itemPlacement(in window: NSWindow, clicked: Bool = false) -> ItemPlacement? {
+		itemHistory.resolve(window.frame, isVisible: window.isVisible, screenID: Self.screenID(window.screen),
+			screens: itemScreens(), clicked: clicked)
+	}
+
+	@MainActor
+	struct ItemHistory {
+		private var lastRevealed: ItemPlacement?
+		private var hiddenMenuScreen: ItemScreen?
+
+		mutating func resolve(_ frame: NSRect, isVisible: Bool, screenID: CGDirectDisplayID?,
+			screens: [ItemScreen], clicked: Bool = false) -> ItemPlacement? {
+			let confirmed = screens.first { $0.id == hiddenMenuScreen?.id && $0.frame == hiddenMenuScreen?.frame }
+			let placement = MenuBarItemController.itemPlacement(frame, isVisible: isVisible, screenID: screenID,
+				screens: screens, lastRevealed: lastRevealed, confirmedScreenID: clicked ? screenID : confirmed?.id)
+			hiddenMenuScreen = nil
+			if let placement {
+				if placement.isRevealed {
+					lastRevealed = placement
+				} else {
+					// A hidden menu bar slides above its display. A parked frame
+					// held at the prior position cannot supply this evidence.
+					let gap = frame.minY - placement.screen.frame.maxY
+					if gap >= 0, gap <= frame.height * 2 { hiddenMenuScreen = placement.screen }
+				}
+			}
+			return placement
+		}
+	}
+
+	static func itemPlacement(_ frame: NSRect, isVisible: Bool, screenID: CGDirectDisplayID? = nil,
+		screens: [ItemScreen], lastRevealed: ItemPlacement? = nil,
+		confirmedScreenID: CGDirectDisplayID? = nil) -> ItemPlacement? {
+		// A status window parked above one display can be entirely inside the
+		// display above it. A revealed menu bar belongs at the top of its screen.
+		// Compare in points with one point of tolerance for pixel rounding.
+		let spanning = screens.filter { $0.frame.minX <= frame.midX && frame.midX < $0.frame.maxX }
+		let previous = screens.first { $0.id == lastRevealed?.screen.id }
+		let revealed = spanning.filter {
+			isVisible && abs(frame.maxY - $0.frame.maxY) <= 1 &&
+			frame.minX >= $0.frame.minX - 1 && frame.maxX <= $0.frame.maxX + 1
+		}
+		let menuScreen = revealed.first(where: { $0.id == screenID }) ?? revealed.first
+
+		// The startup frame can overlap the bottom by a few points, even
+		// when another display occupies the space immediately below it.
+		if let previous, let lastRevealed, frame.minY < previous.frame.minY,
+			frame.maxY <= previous.frame.minY + frame.height / 2,
+			frame.minY >= previous.frame.minY - frame.height - 1,
+			abs(frame.minX - previous.frame.minX) <= 1,
+			// At a stacked seam the ordered parking window can exactly
+			// coincide with a lower menu item, including its window.screen.
+			menuScreen == nil || menuScreen?.id != confirmedScreenID {
+			let old = lastRevealed.frame
+			let width = min(old.width, previous.frame.width)
+			let offset = min(max(0, old.minX - lastRevealed.screen.frame.minX), previous.frame.width - width)
+			let held = NSRect(x: previous.frame.minX + offset, y: previous.frame.maxY - old.height,
+				width: width, height: old.height)
+			return ItemPlacement(screen: previous, frame: held, isRevealed: false)
+		}
+		if let menuScreen { return ItemPlacement(screen: menuScreen, frame: frame, isRevealed: true) }
+		let candidates = spanning.isEmpty ? screens : spanning
+		func distanceToMenuBar(_ screen: ItemScreen) -> CGFloat {
+			let horizontalGap = max(screen.frame.minX - frame.midX, frame.midX - screen.frame.maxX, 0)
+			return hypot(horizontalGap, frame.minY - screen.frame.maxY)
+		}
+		guard let nearest = candidates.min(by: { distanceToMenuBar($0) < distanceToMenuBar($1) }) else { return nil }
+		// Near a seam prefer known ownership when it agrees with the geometry.
+		let screen = candidates.first {
+			$0.id == previous?.id && distanceToMenuBar($0) <= distanceToMenuBar(nearest) + frame.height
+		} ?? nearest
+		let width = min(frame.width, screen.frame.width)
+		let x = max(screen.frame.minX, min(frame.minX, screen.frame.maxX - width))
+		let anchor = NSRect(x: x, y: screen.frame.maxY - frame.height, width: width, height: frame.height)
+		return ItemPlacement(screen: screen, frame: anchor, isRevealed: false)
 	}
 
 	private func observeDateChanges() {
@@ -197,12 +343,16 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 	}
 
 	@objc private func handleClick(_ sender: NSStatusBarButton) {
-		let event = NSApp.currentEvent
+		let event = events.current()
 		// clickCount raises for a non-mouse event, which is current when the
 		// action arrives without a click (an accessibility press, or the perf
 		// driver's action stimulus).
 		let isMouseUp = event?.type == .leftMouseUp || event?.type == .rightMouseUp
 		let wantsMenu = event?.type == .rightMouseUp || (isMouseUp && (event?.clickCount ?? 1) >= 2)
+		// Button tracking can receive the up event without dispatching it
+		// through the application's local event monitor.
+		if let event, consumeClosingClick(event) { return }
+		clearClosingClick()
 		if PerfTrace.isEnabled {
 			// Which branch the click takes, as integers only.
 			PerfTrace.mark(.inputAction, PerfCount("menu", wantsMenu ? 1 : 0), PerfCount("shown", popover.isShown ? 1 : 0),
@@ -214,10 +364,14 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 			presentMenu()
 			return
 		}
-		togglePopover(sender)
+		Self.routeToggle(sender, event: event, toggle: togglePopover)
 	}
 
-	private func togglePopover(_ sender: NSStatusBarButton) {
+	static func routeToggle<Sender: NSView>(_ sender: Sender, event: NSEvent?, toggle: (Sender, Bool) -> Void) {
+		toggle(sender, event?.type == .leftMouseUp && event?.window === sender.window)
+	}
+
+	private func togglePopover(_ sender: NSStatusBarButton, clicked: Bool) {
 		finishWarm?()
 		if popover.isShown {
 			closePopover()
@@ -229,9 +383,18 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 			model.beginProviderPickerPresentation()
 			PerfTrace.mark(.popoverShowBegin)
 			if PerfTrace.isEnabled { PerfFrameProbe.shared.rearm() }
-			configurePopoverGeometry(for: sender)
+			let placement = itemPlacement(for: sender, clicked: clicked)
+			if placement?.isRevealed != false {
+				configurePopoverGeometry(visibleFrameHeight: placement?.screen.visibleFrame.height
+					?? sender.window?.screen?.visibleFrame.height)
+			}
 			holdPublicationsUntilFirstFrame()
-			popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+			if let placement, !placement.isRevealed {
+				showAnchoredPopover(at: placement, from: sender)
+			} else if sender.window != nil {
+				popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+			}
+			trackShownPopover(from: sender, placement: placement)
 			retirePreparationWindow()
 			let window = popover.contentViewController?.view.window
 			if model.providerPickerClient != nil {
@@ -242,6 +405,186 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 			// Show/activation only; the open ends at the data frame's frame.vsync.
 			PerfTrace.mark(.popoverShowEnd)
 		}
+	}
+
+	func trackShownPopover(from sender: NSView, placement: ItemPlacement? = nil) {
+		if popover.isShown, let itemWindow = sender.window {
+			trackPopover(item: itemWindow, anchoredTo: anchoredScreen, openingFrame: placement?.frame)
+		}
+	}
+
+	@MainActor
+	struct PopoverEvents {
+		var center = NotificationCenter.default
+		var workspace = NSWorkspace.shared.notificationCenter
+		var global: (NSEvent.EventTypeMask, @escaping (NSEvent) -> Void) -> Any? = {
+			NSEvent.addGlobalMonitorForEvents(matching: $0, handler: $1)
+		}
+		var local: (NSEvent.EventTypeMask, @escaping (NSEvent) -> NSEvent?) -> Any? = {
+			NSEvent.addLocalMonitorForEvents(matching: $0, handler: $1)
+		}
+		var remove: (Any) -> Void = { NSEvent.removeMonitor($0) }
+		var current: () -> NSEvent? = { NSApp.currentEvent }
+		var leftPressed: () -> Bool = { NSEvent.pressedMouseButtons & 1 != 0 }
+	}
+
+	func trackPopover(item: NSWindow, anchoredTo screen: ItemScreen?, openingFrame: NSRect? = nil) {
+		// AppKit can overlap the menu bar by a few points. Measure once per
+		// presentation, before the item hides or a resize changes the frame.
+		let openingY = (openingFrame ?? item.frame).minY
+		let topOffset = screen == nil ? (shownPopoverWindow?.frame.maxY ?? openingY) - openingY : 0
+		anchoredScreen = screen
+		tracking = PopoverTracking(item: item, anchored: screen != nil, events: events,
+			update: { [weak self, weak item] in
+				if let item { self?.updatePopoverPosition(item: item, topOffset: topOffset) }
+			},
+			panel: { [weak self] in self?.shownPopoverWindow },
+			close: { [weak self] in self?.closePopover() })
+	}
+
+	/// Owned for exactly one presentation. The native transient path keeps
+	/// its own dismissal handling even when the menu bar slides away.
+	@MainActor
+	private final class PopoverTracking {
+		private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+		private var monitors: [Any] = []
+		weak var item: NSWindow?
+		private let events: PopoverEvents
+
+		init(item: NSWindow, anchored: Bool, events: PopoverEvents,
+			update: @escaping @MainActor () -> Void, panel: @escaping @MainActor () -> NSWindow?,
+			close: @escaping @MainActor () -> Void) {
+			self.item = item
+			self.events = events
+			let center = events.center
+			let workspace = events.workspace
+			func observe(_ source: NotificationCenter, _ name: Notification.Name, object: AnyObject? = nil,
+				action: @escaping @MainActor () -> Void) {
+				let token = source.addObserver(forName: name, object: object, queue: .main) { _ in
+					MainActor.assumeIsolated { action() }
+				}
+				observers.append((source, token))
+			}
+			for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification, NSWindow.didChangeScreenNotification] {
+				observe(center, name, object: item, action: update)
+			}
+			observe(center, NSApplication.didChangeScreenParametersNotification, action: update)
+			observe(workspace, NSWorkspace.activeSpaceDidChangeNotification, action: update)
+			guard anchored else { return }
+			observe(center, NSApplication.didResignActiveNotification, action: close)
+			monitors = Self.installMonitors(events) { [weak item] target in
+				if Self.isOutside(target, item: item, panel: panel()) { close() }
+			}
+		}
+
+		private static func installMonitors(_ events: PopoverEvents, _ down: @escaping @MainActor (NSWindow?) -> Void) -> [Any] {
+			let downs: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+			let global = events.global(downs) { _ in
+				MainActor.assumeIsolated { down(nil) }
+			}
+			let local = events.local(downs) { event in
+				MainActor.assumeIsolated { down(event.window) }
+				return event
+			}
+			return [global, local].compactMap { $0 }
+		}
+
+		static func isOutside(_ window: NSWindow?, item: NSWindow?, panel: NSWindow?) -> Bool {
+			var target = window
+			while let current = target {
+				if current === item || current === panel { return false }
+				target = current.parent
+			}
+			return true
+		}
+
+		isolated deinit {
+			for (center, token) in observers { center.removeObserver(token) }
+			for monitor in monitors { events.remove(monitor) }
+		}
+	}
+
+	private static func nativeTop(at placement: ItemPlacement, offset: CGFloat) -> CGFloat {
+		min(placement.screen.frame.maxY, placement.frame.minY + offset)
+	}
+
+	/// Moving the existing native window preserves AppKit's transient owner.
+	/// In particular, never ask AppKit to show again from an offscreen button.
+	static func nativeOrigin(for panel: NSRect, at placement: ItemPlacement, anchored: Bool,
+		topOffset: CGFloat = 0) -> NSPoint? {
+		guard !anchored else { return nil }
+		let screen = placement.screen.frame
+		let x = max(screen.minX, min(placement.frame.midX - panel.width / 2, screen.maxX - panel.width))
+		let top = nativeTop(at: placement, offset: topOffset)
+		return NSPoint(x: x, y: max(screen.minY, top - panel.height))
+	}
+
+	private func updatePopoverPosition(item: NSWindow, topOffset: CGFloat) {
+		guard popover.isShown, var placement = itemPlacement(in: item) else { return }
+		if placement.isRevealed, isItemRenderDeferred, let button = statusItem.button {
+			renderItem(button)
+			placement = itemPlacement(for: button) ?? placement
+		}
+		guard let window = shownPopoverWindow else { return }
+		if anchoredScreen == nil {
+			// Measure the existing frame decoration before updating the hosting
+			// view. AppKit need not resize the transient window synchronously.
+			let chrome = max(0, window.frame.height - preparedHeight)
+			let top = Self.nativeTop(at: placement, offset: topOffset)
+			let bottom = max(placement.screen.frame.minY, placement.screen.visibleFrame.minY)
+			let belowItem = max(0, top - bottom - chrome)
+			let height = min(belowItem, MenuBarGeometry.height(visibleFrameHeight: placement.screen.visibleFrame.height))
+			if height != preparedHeight {
+				configurePopoverGeometry(height: height)
+				var frame = window.frame
+				frame.size.height = preparedHeight + chrome
+				if frame != window.frame { window.setFrame(frame, display: false) }
+			}
+		}
+		if let origin = Self.nativeOrigin(for: window.frame, at: placement,
+			anchored: anchoredScreen != nil, topOffset: topOffset) {
+			if abs(window.frame.minX - origin.x) > 1 || window.frame.minY != origin.y {
+				window.setFrameOrigin(origin)
+			}
+		} else if let button = statusItem.button {
+			showAnchoredPopover(at: placement, from: button)
+		}
+	}
+
+	private func showAnchoredPopover(at placement: ItemPlacement, from button: NSStatusBarButton) {
+		let anchor = popoverAnchorWindow ?? Self.makePopoverAnchorWindow()
+		popoverAnchorWindow = anchor
+		guard let anchorView = anchor.contentView else { return }
+		let buttonRect = button.convert(button.bounds, to: nil)
+		let rect = buttonRect.intersection(NSRect(origin: .zero, size: placement.frame.size))
+		let positioningRect = rect.isEmpty ? NSRect(origin: .zero, size: placement.frame.size) : rect
+		guard anchoredScreen != placement.screen || anchor.frame != placement.frame ||
+			popover.positioningRect != positioningRect else { return }
+		anchor.setFrame(placement.frame, display: false)
+		// A popover is not shown from a window that is not ordered in.
+		if !anchor.isVisible { anchor.orderFrontRegardless() }
+		if anchoredScreen?.visibleFrame.height != placement.screen.visibleFrame.height {
+			configurePopoverGeometry(visibleFrameHeight: placement.screen.visibleFrame.height)
+		}
+		// On an open popover, show updates its positioning view and rect in place.
+		popover.show(relativeTo: positioningRect, of: anchorView, preferredEdge: .minY)
+		if popover.isShown {
+			anchoredScreen = placement.screen
+		} else {
+			anchor.orderOut(nil)
+		}
+	}
+
+	private static func makePopoverAnchorWindow() -> NSWindow {
+		let window = NSWindow(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: true)
+		window.isReleasedWhenClosed = false
+		window.isOpaque = false
+		window.backgroundColor = .clear
+		window.hasShadow = false
+		window.ignoresMouseEvents = true
+		window.level = .statusBar
+		window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+		return window
 	}
 
 	/// A publication arriving while the popover opens would lay the whole
@@ -346,9 +689,16 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 	}
 
 	private func configurePopoverGeometry(for button: NSStatusBarButton) {
-		let visibleFrameHeight = button.window?.screen?.visibleFrame.height
-			?? MenuBarGeometry.maximumHeight + MenuBarGeometry.screenMargin
-		let height = MenuBarGeometry.height(visibleFrameHeight: visibleFrameHeight)
+		configurePopoverGeometry(visibleFrameHeight: button.window?.screen?.visibleFrame.height)
+	}
+
+	private func configurePopoverGeometry(visibleFrameHeight: CGFloat?) {
+		let height = MenuBarGeometry.height(visibleFrameHeight: visibleFrameHeight
+			?? MenuBarGeometry.maximumHeight + MenuBarGeometry.screenMargin)
+		configurePopoverGeometry(height: height)
+	}
+
+	private func configurePopoverGeometry(height: CGFloat) {
 		// Keep the same hosting hierarchy and native control identity. Geometry
 		// changes update its root, not the controller or focus ownership.
 		if height != preparedHeight,
@@ -405,7 +755,63 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 		popover.performClose(nil)
 	}
 
+	func popoverWillClose(_ notification: Notification) {
+		clearClosingClick()
+		// The real button belongs to the transient popover's positioning view
+		// only on the direct path. With an anchor, its down can close the panel
+		// before the button's up action arrives.
+		guard anchoredScreen != nil, let event = events.current(),
+			event.type == .leftMouseDown, let window = event.window,
+			window === tracking?.item else { return }
+		closingMouseDown = event
+		closingClickMonitor = events.local([.leftMouseDown, .leftMouseUp, .keyDown]) { [weak self] event in
+			if event.type == .keyDown, event.keyCode != 53 { return event } // Only Escape cancels tracking.
+			let suppress = MainActor.assumeIsolated { self?.consumeClosingClick(event) == true }
+			return suppress ? nil : event
+		}
+		scheduleClosingClickExpiry()
+	}
+
+	// A control's nested tracking loop can consume the release without
+	// dispatching an event or an action. Check only while a press is pending,
+	// in default mode so the tracking loop can complete a long press first.
+	private func scheduleClosingClickExpiry() {
+		closingClickExpiry = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in
+			MainActor.assumeIsolated {
+				guard let self, self.closingMouseDown != nil else { return }
+				if self.events.leftPressed() {
+					self.scheduleClosingClickExpiry()
+				} else {
+					self.clearClosingClick()
+				}
+			}
+		}
+	}
+
+	func consumeClosingClick(_ event: NSEvent) -> Bool {
+		guard let down = closingMouseDown else { return false }
+		// AppKit can close before the originating down reaches local monitors.
+		if event.type == .leftMouseDown, abs(event.timestamp - down.timestamp) <= 1e-9,
+			event.eventNumber == down.eventNumber, event.window === down.window { return false }
+		let suppress = event.type == .leftMouseUp && event.eventNumber == down.eventNumber &&
+			event.timestamp >= down.timestamp && event.window === down.window
+		clearClosingClick()
+		return suppress
+	}
+
+	private func clearClosingClick() {
+		closingMouseDown = nil
+		closingClickExpiry?.invalidate()
+		closingClickExpiry = nil
+		if let closingClickMonitor { events.remove(closingClickMonitor) }
+		closingClickMonitor = nil
+	}
+
 	func popoverDidClose(_ notification: Notification) {
+		tracking = nil
+		anchoredScreen = nil
+		popoverAnchorWindow?.orderOut(nil)
+		if isItemRenderDeferred { render() }
 		model.endProviderPickerPresentation()
 	}
 

@@ -138,11 +138,20 @@ type PresentationPricing struct {
 }
 
 type PresentationPricingItem struct {
-	Period              string   `json:"period"`
-	PricedEvents        int64    `json:"priced_events"`
-	UnpricedEvents      int64    `json:"unpriced_events"`
-	Coverage            string   `json:"coverage"`
-	UnpricedIdentifiers []string `json:"unpriced_identifiers"`
+	Period              string                         `json:"period"`
+	PricedEvents        int64                          `json:"priced_events"`
+	UnpricedEvents      int64                          `json:"unpriced_events"`
+	Coverage            string                         `json:"coverage"`
+	UnpricedIdentifiers []string                       `json:"unpriced_identifiers"`
+	MappedIdentifiers   []PresentationMappedIdentifier `json:"mapped_identifiers"`
+	UnpricedReasons     map[string]string              `json:"unpriced_reasons,omitempty"`
+}
+
+type PresentationMappedIdentifier struct {
+	Identifier            string                     `json:"identifier"`
+	UnmappedUnpricedCalls int64                      `json:"unmapped_unpriced_calls"`
+	UnmappedReasons       []string                   `json:"unmapped_reasons"`
+	Groups                []PresentationMappingGroup `json:"groups"`
 }
 
 type PresentationRhythm struct {
@@ -206,10 +215,11 @@ func (a *presentationAccumulator) add(event storedEvent, result Result, costs ..
 var presentationClients = [...]string{"all", "codex", "claude", ingest.Antigravity}
 
 type presentationPeriodAccumulator struct {
-	total     *presentationAccumulator
-	models    map[string]*presentationAccumulator
-	tiers     map[string]*statsAccumulator
-	providers map[string]*statsAccumulator
+	total      *presentationAccumulator
+	models     map[string]*presentationAccumulator
+	tiers      map[string]*statsAccumulator
+	providers  map[string]*statsAccumulator
+	identities identityReportFold
 }
 
 func newPresentationPeriodAccumulator() *presentationPeriodAccumulator {
@@ -220,27 +230,25 @@ type presentationScopeAccumulator struct {
 	periods map[string]*presentationPeriodAccumulator
 	daily   map[string]*presentationAccumulator
 	hourly  map[int]*presentationAccumulator
-	// quality, pricing and unpriced are keyed by period first: the contract
+	// quality and pricing are keyed by period first: the contract
 	// moves both families from client scope to the Client x Period product, so
 	// a filtered panel reads one record rather than the current period only.
-	quality  map[string]map[string]map[string]*presentationAccumulator
-	pricing  map[string]*presentationAccumulator
-	unpriced map[string]map[string]struct{}
-	rhythm   map[[2]int]*presentationAccumulator
+	quality map[string]map[string]map[string]*presentationAccumulator
+	pricing map[string]*presentationAccumulator
+	rhythm  map[[2]int]*presentationAccumulator
 }
 
 func newPresentationScopeAccumulator(periods []presentationPeriodDefinition) *presentationScopeAccumulator {
 	value := &presentationScopeAccumulator{
 		periods: map[string]*presentationPeriodAccumulator{}, daily: map[string]*presentationAccumulator{}, hourly: map[int]*presentationAccumulator{},
 		quality: map[string]map[string]map[string]*presentationAccumulator{},
-		pricing: map[string]*presentationAccumulator{}, unpriced: map[string]map[string]struct{}{},
-		rhythm: map[[2]int]*presentationAccumulator{},
+		pricing: map[string]*presentationAccumulator{},
+		rhythm:  map[[2]int]*presentationAccumulator{},
 	}
 	for _, period := range periods {
 		value.periods[period.name] = newPresentationPeriodAccumulator()
 		value.quality[period.name] = map[string]map[string]*presentationAccumulator{}
 		value.pricing[period.name] = newPresentationAccumulator()
-		value.unpriced[period.name] = map[string]struct{}{}
 	}
 	return value
 }
@@ -307,7 +315,7 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 			return PresentationReport{}, parseErr
 		}
 		at = at.In(location)
-		attribution, calculated, requestedPrice, calculateErr := pricing(event)
+		attribution, calculated, requestedPrice, mapping, calculateErr := pricing(event)
 		if calculateErr != nil {
 			return PresentationReport{}, calculateErr
 		}
@@ -370,14 +378,8 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 				if err = scope.pricing[period.name].add(event, aggregated, baseCost, providerCost); err != nil {
 					return PresentationReport{}, err
 				}
-				if len(calculated.Unpriced) > 0 {
-					identifier := event.Model
-					if scopeName == "all" {
-						identifier = event.Client + "/" + event.Model
-					}
-					scope.unpriced[period.name][identifier] = struct{}{}
-				}
 				periodValue := scope.periods[period.name]
+				periodValue.identities.addProjection(reportModelKey{event.Client, event.Model}, mapping, calculated.Unpriced, requestedPrice.Reasons)
 				periodValue.total.stats.pricing.add(requestedPrice)
 				tier := periodValue.tiers[requestedPrice.ExecutedTier]
 				if tier == nil {
@@ -504,7 +506,7 @@ func buildPresentationScope(name string, value *presentationScopeAccumulator, pe
 		Daily:   PresentationDaily{Available: true, Items: []PresentationDailyItem{}},
 		Hourly:  PresentationHourly{Available: true, ThroughHour: currentHour, Items: []PresentationHourlyItem{}},
 		Quality: PresentationQuality{Available: true, Items: []PresentationQualityItem{}},
-		Pricing: presentationPricing(value, periods),
+		Pricing: presentationPricing(name, value, periods),
 		Rhythm:  unavailablePresentationScope(name, currentHour).Rhythm,
 	}
 	if len(periods) >= 3 {
@@ -694,26 +696,54 @@ func presentationPeriodQuality(period string, byProvider map[string]map[string]*
 
 // presentationPricing emits one record per supported period under the same
 // { available, items } family shape the other collections use.
-func presentationPricing(value *presentationScopeAccumulator, periods []presentationPeriodDefinition) PresentationPricing {
+func presentationPricing(scope string, value *presentationScopeAccumulator, periods []presentationPeriodDefinition) PresentationPricing {
 	items := make([]PresentationPricingItem, 0, len(periods))
 	for _, period := range periods {
-		unpriced := value.unpriced[period.name]
-		identifiers := make([]string, 0, len(unpriced))
-		for identifier := range unpriced {
-			identifiers = append(identifiers, identifier)
-		}
-		sort.Strings(identifiers)
-		if len(identifiers) > presentationUnpricedLimit {
-			identifiers = identifiers[:presentationUnpricedLimit]
-		}
 		stats := value.pricing[period.name]
-		if stats == nil {
-			stats = newPresentationAccumulator()
-		}
-		items = append(items, PresentationPricingItem{
+		item := PresentationPricingItem{
 			Period: period.name, PricedEvents: stats.stats.priced, UnpricedEvents: stats.stats.unpriced,
-			Coverage: statsCoverage(stats.stats.priced, stats.stats.unpriced), UnpricedIdentifiers: identifiers,
+			Coverage: statsCoverage(stats.stats.priced, stats.stats.unpriced), UnpricedIdentifiers: []string{},
+			MappedIdentifiers: []PresentationMappedIdentifier{},
+		}
+		unmappedReasons := make(map[string]string)
+		for key, identity := range presentationModelIdentities(&value.periods[period.name].identities) {
+			identifier := key.model
+			if scope == "all" {
+				identifier = key.client + "/" + key.model
+			}
+			if len(identity.unpriced.Components) > 0 {
+				item.UnpricedIdentifiers = append(item.UnpricedIdentifiers, identifier)
+			}
+			if len(identity.groups) == 0 {
+				if reasons := identity.unpriced.UnmappedReasons; len(reasons) > 0 {
+					unmappedReasons[identifier] = reasons[0]
+				}
+				continue
+			}
+			mapped := PresentationMappedIdentifier{Identifier: identifier, UnmappedUnpricedCalls: identity.unpriced.UnmappedUnpricedCalls,
+				UnmappedReasons: append([]string{}, identity.unpriced.UnmappedReasons...),
+				Groups:          make([]PresentationMappingGroup, 0, len(identity.groups))}
+			for _, group := range identity.groups {
+				mapped.Groups = append(mapped.Groups, mappingProjection(group))
+			}
+			item.MappedIdentifiers = append(item.MappedIdentifiers, mapped)
+		}
+		sort.Slice(item.MappedIdentifiers, func(i, j int) bool {
+			return item.MappedIdentifiers[i].Identifier < item.MappedIdentifiers[j].Identifier
 		})
+		sort.Strings(item.UnpricedIdentifiers)
+		if len(item.UnpricedIdentifiers) > presentationUnpricedLimit {
+			item.UnpricedIdentifiers = item.UnpricedIdentifiers[:presentationUnpricedLimit]
+		}
+		for _, identifier := range item.UnpricedIdentifiers {
+			if reason, ok := unmappedReasons[identifier]; ok {
+				if item.UnpricedReasons == nil {
+					item.UnpricedReasons = make(map[string]string)
+				}
+				item.UnpricedReasons[identifier] = reason
+			}
+		}
+		items = append(items, item)
 	}
 	return PresentationPricing{Available: true, Items: items}
 }

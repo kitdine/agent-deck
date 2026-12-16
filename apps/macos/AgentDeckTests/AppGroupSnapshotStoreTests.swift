@@ -745,6 +745,51 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 		try await assertAffectedKinds(original: original, changed: rhythm, expected: [.rhythm])
 	}
 
+	func testTrustReloadsForPricingIdentityChangesWithTheSameAmountsAndCoverage() async throws {
+		let original = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")))
+
+		func editPricing(_ period: String = "today", _ edit: (inout [String: Any]) -> Void) throws -> AppGroupDesktopSnapshotV1 {
+			try snapshot(from: original) { object in
+				var usage = try XCTUnwrap(object["usage"] as? [String: Any])
+				var presentation = try XCTUnwrap(usage["presentation"] as? [String: Any])
+				var scopes = try XCTUnwrap(presentation["scopes"] as? [[String: Any]])
+				var pricing = try XCTUnwrap(scopes[0]["pricing"] as? [String: Any])
+				var items = try XCTUnwrap(pricing["items"] as? [[String: Any]])
+				let index = try XCTUnwrap(items.firstIndex { $0["period"] as? String == period })
+				edit(&items[index])
+				pricing["items"] = items
+				scopes[0]["pricing"] = pricing
+				presentation["scopes"] = scopes
+				usage["presentation"] = presentation
+				object["usage"] = usage
+			}
+		}
+
+		func withMapping(_ target: String, reason: String = "model_unresolved", period: String = "today") throws -> AppGroupDesktopSnapshotV1 {
+			try editPricing(period) { item in
+				item["priced_events"] = 2
+				item["unpriced_events"] = 1
+				item["unpriced_identifiers"] = ["codex/unknown-label"]
+				item["unpriced_reasons"] = ["codex/unknown-label": reason]
+				item["mapped_identifiers"] = [[
+					"identifier": "codex/alias", "unmapped_unpriced_calls": 0, "unmapped_reasons": [],
+					"groups": [["evidence_class": "response_fact", "resolved_model": target, "calls": 2, "priced_calls": 2, "rate_missing_calls": 0]],
+				]]
+			}
+		}
+
+		let legacy = try editPricing { $0["mapped_identifiers"] = nil }
+		try await assertAffectedKinds(original: legacy, changed: original, expected: [],
+			context: "an empty current mapping list means the same thing as the old omitted key")
+		let a = try withMapping("gpt-5.4")
+		let b = try withMapping("gpt-5.6-luna")
+		try await assertAffectedKinds(original: a, changed: b, expected: [.trust], context: "target-only change")
+		try await assertAffectedKinds(original: a, changed: withMapping("gpt-5.4", reason: "component_unmetered"),
+			expected: [.trust], context: "reason-only change")
+		try await assertAffectedKinds(original: original, changed: withMapping("gpt-5.4", period: "7d"),
+			expected: [], context: "Trust only displays today's pricing")
+	}
+
 	func testClientComparisonReloadsForConsumedFieldsAndIgnoresOtherScopesAndBuckets() async throws {
 		let original = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")))
 		typealias Object = [String: Any]

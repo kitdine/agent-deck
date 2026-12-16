@@ -133,6 +133,20 @@ func (c modelsDevCost) addTo(prices map[string]string, mode string) error {
 
 // modelsDevCatalog only imports first-party token prices. The existing
 // prices_json map holds mode and context rate keys without a schema change.
+// ModelsDevCoverageError reports the counts in a snapshot rejected for
+// insufficient first-party coverage. Error preserves the CLI wire message.
+type ModelsDevCoverageError struct {
+	Models      int
+	OpenAI      int
+	Anthropic   int
+	InvalidRows int
+}
+
+func (e *ModelsDevCoverageError) Error() string {
+	return fmt.Sprintf("models.dev catalog has insufficient first-party coverage (%d models, %d OpenAI, %d Anthropic, %d invalid rows)",
+		e.Models, e.OpenAI, e.Anthropic, e.InvalidRows)
+}
+
 func modelsDevCatalog(data []byte, retrieved time.Time) (catalog, error) {
 	type providerSnapshot struct {
 		Models map[string]json.RawMessage `json:"models"`
@@ -205,8 +219,9 @@ func modelsDevCatalog(data []byte, retrieved time.Time) (catalog, error) {
 		}
 	}
 	if len(out.Models) < 100 || accepted["openai"] < 10 || accepted["anthropic"] < 10 {
-		return catalog{}, fmt.Errorf("models.dev catalog has insufficient first-party coverage (%d models, %d OpenAI, %d Anthropic, %d invalid rows)",
-			len(out.Models), accepted["openai"], accepted["anthropic"], out.Skipped)
+		return catalog{}, &ModelsDevCoverageError{
+			Models: len(out.Models), OpenAI: accepted["openai"], Anthropic: accepted["anthropic"], InvalidRows: out.Skipped,
+		}
 	}
 	for alias, id := range modelsDevAliases {
 		if _, exists := out.Models[alias]; exists {

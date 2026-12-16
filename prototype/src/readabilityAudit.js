@@ -231,6 +231,7 @@ function auditCard(card, variant, id) {
       coverage: row.querySelector("[data-coverage]")?.dataset.coverage ?? null,
       amountText: text(row.querySelector("[data-amount]")),
       coverageText: text(row.querySelector("[data-coverage]")),
+      coverageTitle: row.querySelector("[data-coverage] small[title]")?.title ?? "",
       peak: row.querySelector("[data-peak]")?.dataset.peak ?? null,
       text: text(row),
     })),

@@ -497,7 +497,7 @@ func newTelemetryImportCommand(opts *commandOptions) *cobra.Command {
 			if applied.Inserted == 0 {
 				fmt.Fprintf(&b, "No new observations (%d already imported).\n", applied.Duplicate)
 			} else {
-				fmt.Fprintf(&b, "Imported %d observations (%d already present).\n", applied.Inserted, applied.Duplicate)
+				fmt.Fprintf(&b, "Imported %d %s (%d already present).\n", applied.Inserted, countNoun(int64(applied.Inserted), "observation", "observations"), applied.Duplicate)
 			}
 			fmt.Fprintf(&b, "Pending: %d, capture only: %d, conflicting: %d, invalid: %d, not usage: %d\n", applied.Pending, applied.CaptureOnly, applied.Conflict, applied.Invalid, applied.Unmetered)
 			if partial {
@@ -582,7 +582,11 @@ func newTelemetryServeCommand(opts *commandOptions) *cobra.Command {
 					return err
 				},
 				Inventory: func(ctx context.Context) error {
-					result, err := (scanruntime.Client{StateRoot: stateRoot, Home: home, AppOwned: owner == "app", Background: true}).Request(ctx, scanruntime.ScopeBoth)
+					client := scanruntime.Client{
+						StateRoot: stateRoot, Home: home, Executable: scanRuntimeExecutable(), Now: commandNow,
+						AppOwned: owner == "app", Background: true,
+					}
+					result, err := client.Request(ctx, scanruntime.ScopeBoth)
 					if err == nil && (result.Usage.State != "completed" || result.Session.State != "completed") {
 						err = errors.New("telemetry inventory reconciliation incomplete")
 					}

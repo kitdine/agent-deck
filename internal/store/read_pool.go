@@ -219,7 +219,11 @@ func acquireReadOnlySQL(ctx context.Context, path, profile string) (*sql.DB, fun
 		pragmas = "busy_timeout(20)"
 	}
 	return processReadPools.acquire(ctx, path, profile, func() (*sql.DB, error) {
-		return sql.Open("sqlite", u.String()+"?mode=ro&_pragma="+pragmas)
+		dsn := u.String() + "?mode=ro&_pragma=" + pragmas
+		if profile == "read-only" {
+			return openStoreSQL(dsn, "")
+		}
+		return sql.Open("sqlite", dsn)
 	})
 }
 

@@ -285,18 +285,41 @@ export function runProbe() {
     // 健康提示：在内容区顶部，点进去是二级页面而不是就地展开
     const healthState = (name) => click($(`[data-stage-axis="health"] button[data-value="${name}"]`));
     check("只有警告时不出提示条，页脚图标带小点", !$(".notice") && !!$(".health-entry.has-warn i"));
-    check("footer 只剩服务商一行", $$(".popover > footer > *").length === 1);
+    // 页脚外面还有一层随扫描状态切换的 div，`.popover > footer` 匹配不到任何元素。
+    check("footer 只剩服务商一行", $$(".popover footer > *").length === 1);
     check("更新时间在右上角", !!$(".header-right .freshness"));
     click($(".health-entry"));
     await wait(60);
     check("健康图标进入健康详情", $$(".list-row").length >= 5 && !!$(".detail-head"));
+    check("有检查未通过时标题带警告图标", !!$(".detail-head > span svg"));
+    const fold = $(".health-fold");
+    check(
+      "正常检查收进「N 项检查正常」折叠行，默认收起",
+      !!fold && fold.getAttribute("aria-expanded") === "false" && fold.textContent.includes(dict().status.healthPassed(5)) &&
+        !!$("#health-folded-checks")?.hidden && $$(".card > [data-health-code]").length === 1,
+    );
+    click(fold);
+    await wait(60);
+    check(
+      "折叠行展开后列出全部正常检查",
+      fold?.getAttribute("aria-expanded") === "true" && $("#health-folded-checks")?.hidden === false && $$("#health-folded-checks > [data-health-code]").length === 5,
+    );
     click($(".detail-head button"));
     await wait(60);
-    for (const name of ["scanLive", "stateLive"]) {
-      healthState(name);
-      await wait(60);
-      check(`${name} 不出提示条，图标也不带点`, !$(".notice") && !$(".health-entry i"));
-    }
+    // 正在扫描算通过；状态锁是一条警告：页脚点小点，不出提示条。
+    healthState("scanLive");
+    await wait(60);
+    check("scanLive 不出提示条，图标也不带点", !$(".notice") && !$(".health-entry i"));
+    healthState("stateLive");
+    await wait(60);
+    check("stateLive 不出提示条，页脚图标带小点", !$(".notice") && !!$(".health-entry.has-warn i"));
+    healthState("priceCurrent");
+    await wait(60);
+    click($(".health-entry"));
+    await wait(60);
+    check("全部检查通过时标题不显示警告图标", !!$(".detail-head > span") && !$(".detail-head > span svg"));
+    click($(".detail-head button"));
+    await wait(60);
     healthState("extensionStale");
     await wait(60);
     const notice = $("button.notice");
@@ -305,7 +328,7 @@ export function runProbe() {
     click(notice);
     await wait(60);
     check("健康详情是二级页面", !!$(".detail-head"));
-    check("健康详情不挤占 footer", !$(".popover > footer .notices"));
+    check("健康详情不挤占 footer", !!$(".popover footer") && !$(".popover footer .notices"));
     click($(".detail-head button"));
     await wait(60);
     check("能从健康详情返回", !$(".detail-head"));
@@ -435,25 +458,29 @@ export function runProbe() {
     check("带解释文字的偏好控件不止一个", described.length >= 4);
     check(
       "每项解释文字都是控件的 description",
-      described.every((node) => {
-        const target = document.getElementById(node.getAttribute("aria-describedby") ?? "");
-        return !!target?.textContent.trim();
-      }),
+      // aria-describedby 可以同时指向几个元素，逐个核对。
+      described.every((node) =>
+        (node.getAttribute("aria-describedby") ?? "").split(/\s+/).every((id) => !!document.getElementById(id)?.textContent.trim()),
+      ),
     );
 
     // 登录项被拒：SMAppService 会拒绝注册，契约要求开关留在真实状态、失败行出现并被宣布、
     // 其余控件不禁用、也不弹 modal，且失败行在下一次成功修改时清除而不是定时消失。
     const loginError = () => $(".settings-window .settings-error");
     check("失败行的 live region 在失败前就已存在且为空", !!loginError() && !loginError().textContent.trim());
+    // 一次失败只让一个 live region 说话：按「发生变化的」计数，常驻的状态行
+    // （遥测状态）不是第二次播报。
+    const statusRegions = () => $$(".settings-window [role=status]");
+    const spokenBefore = () => new Map(statusRegions().map((node) => [node, node.textContent.trim()]));
+    const newlySpoken = (before) =>
+      statusRegions().filter((node) => node.textContent.trim() && node.textContent.trim() !== (before.get(node) ?? "")).length;
+    const beforeLogin = spokenBefore();
     click(switches[0]);
     await wait(60);
     check("登录项被拒后开关留在关闭", !switches[0].classList.contains("on"));
     check("登录项被拒后出现失败行", !!loginError().textContent.trim());
     check("失败行带图标而不是只靠颜色", !!loginError().querySelector("svg"));
-    check(
-      "一次失败只落在一个 live region 里",
-      $$(".settings-window [role=status]").filter((node) => node.textContent.trim()).length === 1,
-    );
+    check("一次失败只落在一个 live region 里", newlySpoken(beforeLogin) === 1);
     // 原文是"其余控件都没被禁用"。额度分组里的依赖控件本来就该在父开关关闭时
     // 置灰，那是 ux/settings-quota.md 的设计，不是这次拒绝造成的。断言要问的是
     // "这次拒绝有没有波及无关控件"，所以范围收到与它无关的那一组。
@@ -499,6 +526,7 @@ export function runProbe() {
     const disabledSet = () =>
       [...group("quota").querySelectorAll("button")].map((node) => (node.disabled ? "1" : "0")).join("");
     const disabledBefore = disabledSet();
+    const beforeRefused = spokenBefore();
 
     click(quotaSwitch(1));
     await wait(60);
@@ -514,10 +542,7 @@ export function runProbe() {
       paintedColor(statusRow().querySelector("small")) !== rgb(token("--dim")),
     );
     const refusedColor = paintedColor(statusRow().querySelector("small"));
-    check(
-      "写入被拒时只有一个 live region 有内容",
-      $$(".settings-window [role=status]").filter((node) => node.textContent.trim()).length === 1,
-    );
+    check("写入被拒时只有一个 live region 有新内容", newlySpoken(beforeRefused) === 1);
     check("写入被拒没有额外禁用任何控件", disabledSet() === disabledBefore);
 
     click(quotaSwitch(1));

@@ -327,6 +327,7 @@ enum HealthActionKind: String, Codable, Sendable {
     case retry
     case synchronizeInventory = "synchronize_inventory"
     case manualPrerequisite = "manual_prerequisite"
+    case updatePrices = "update_prices"
 }
 
 struct DesktopHealthCheckV1: Codable, Sendable {
@@ -428,7 +429,7 @@ func verifyFixture(at path: String) throws -> DesktopWireEnvelopeV1 {
               !envelope.data.provider.available, !envelope.data.usage.available,
               !envelope.data.sessions.available, envelope.data.health.available,
               envelope.warnings.contains("sessions_unavailable"),
-              schema?.count == 99, schema?.supportedCount == 40,
+              schema?.count == 99, schema?.supportedCount == 41,
               schema?.recoveryCommand == nil, hook?.count == 2,
               hook?.supportedCount == nil, hook?.recoveryCommand == nil
         else { throw DesktopWireError.invalidEnvelope("invalid schema-ahead fixture") }

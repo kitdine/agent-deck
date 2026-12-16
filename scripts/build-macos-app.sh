@@ -19,6 +19,7 @@ build_root=${AGENTDECK_MACOS_BUILD_DIR:-"$repo_root/apps/macos/build"}
 helper="$repo_root/apps/macos/build/agentdeck"
 derived_data="$build_root/DerivedData"
 configuration=${AGENTDECK_APP_CONFIGURATION:-Debug}
+go_tags=${AGENTDECK_GO_TAGS:-}
 dist_dir=${AGENTDECK_DIST_DIR:-"$repo_root/dist"}
 build_number=${AGENTDECK_APP_BUILD_NUMBER:-}
 
@@ -31,6 +32,10 @@ Debug | Release | Perf) ;;
   exit 2
   ;;
 esac
+if [[ -n $go_tags && $configuration != Debug ]]; then
+  echo "AGENTDECK_GO_TAGS requires a Debug app build" >&2
+  exit 2
+fi
 
 if [[ -n $build_number && ! $build_number =~ ^[1-9][0-9]*$ ]]; then
   echo "AGENTDECK_APP_BUILD_NUMBER must be a positive integer: $build_number" >&2
@@ -98,9 +103,13 @@ else
   # debug executable. Build at a fresh same-directory path, then atomically
   # replace the generated helper so Release -> Debug verification is repeatable.
   debug_staging=$(mktemp -d "$(dirname "$helper")/.agentdeck-debug.XXXXXX")
+  go_build_arguments=(-mod=vendor -trimpath)
+  if [[ -n $go_tags ]]; then
+    go_build_arguments+=(-tags "$go_tags")
+  fi
   macos_child env GOCACHE="${GOCACHE:-/private/tmp/agent-deck-go-build}" \
     GOMODCACHE="${GOMODCACHE:-/private/tmp/agent-deck-go-mod}" \
-    go build -mod=vendor -trimpath -o "$debug_staging/agentdeck" "$repo_root/cmd/agentdeck"
+    go build "${go_build_arguments[@]}" -o "$debug_staging/agentdeck" "$repo_root/cmd/agentdeck"
   mv -f "$debug_staging/agentdeck" "$helper"
   rmdir "$debug_staging"
 fi

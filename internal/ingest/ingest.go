@@ -627,15 +627,24 @@ func (c *Coordinator) Plan(path, consumer string, read ReadRange) error {
 		return nil
 	}
 	if read.Start > 0 && read.AnchorHash == "" {
+		// The anchor can disappear or become unreadable after the planner
+		// chose a range. Deliver that failure with this source's stream.
+		anchorFailure := func(err error) error {
+			if !IsFileReadFailure(err) {
+				return err
+			}
+			failure := SourceFailure(entry.source, err)
+			if !IsSourceReadError(failure) {
+				return failure
+			}
+			entry.planErr = failure
+			entry.planningComplete[consumer] = true
+			return nil
+		}
 		read.AnchorStart = max(int64(0), read.Start-4096)
 		file, err := c.open(entry.source.Path)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				entry.planErr = SourceFailure(entry.source, err)
-				entry.planningComplete[consumer] = true
-				return nil
-			}
-			return err
+			return anchorFailure(err)
 		}
 		readerAt, ok := file.(io.ReaderAt)
 		if !ok {
@@ -646,10 +655,10 @@ func (c *Coordinator) Plan(path, consumer string, read ReadRange) error {
 		_, err = io.ReadFull(io.NewSectionReader(readerAt, read.AnchorStart, int64(len(anchor))), anchor)
 		closeErr := file.Close()
 		if err != nil {
-			return err
+			return anchorFailure(err)
 		}
 		if closeErr != nil {
-			return closeErr
+			return anchorFailure(closeErr)
 		}
 		digest := sha256.Sum256(anchor)
 		read.AnchorHash = hex.EncodeToString(digest[:])

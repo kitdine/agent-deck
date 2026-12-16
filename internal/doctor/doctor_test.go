@@ -135,7 +135,7 @@ func TestCheckReportsLockClassificationAndLifecycle(t *testing.T) {
 			}
 			assertDiagnosticReport(t, report,
 				test.wantCheck,
-				reportContract{Mode: "quick", Status: "degraded", Healthy: false, Problems: test.problems, Warnings: test.problems},
+				reportContract{Mode: "quick", Status: "degraded", Healthy: false, Problems: test.problems + 1, Warnings: test.problems + 1},
 			)
 			if test.writeToken == "" {
 				if _, err := os.Stat(targetFile); !os.IsNotExist(err) {
@@ -164,7 +164,7 @@ func TestCheckReportsInsecureStatePermissionsWithoutRepairingThem(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	report, err := (Service{RegistrationProbe: deterministicRegistration, StateRoot: state, Home: t.TempDir(), Workdir: t.TempDir()}).Check(ctx, false)
+	report, err := (Service{RegistrationProbe: deterministicRegistration, StateRoot: state, Home: t.TempDir(), Workdir: t.TempDir(), Now: doctorFixtureNow}).Check(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +317,7 @@ func TestCheckQuickAndFullPreserveExistingDatabasesAndEntries(t *testing.T) {
 		t.Run(map[bool]string{false: "quick", true: "full"}[full], func(t *testing.T) {
 			beforeCore, beforeSession := fileDigest(t, core), fileDigest(t, sessionDB)
 			beforeCoreMode, beforeSessionMode := fileMode(t, core), fileMode(t, sessionDB)
-			report, err := (Service{RegistrationProbe: deterministicRegistration, StateRoot: state, Home: t.TempDir(), Workdir: t.TempDir()}).Check(ctx, full)
+			report, err := (Service{RegistrationProbe: deterministicRegistration, StateRoot: state, Home: t.TempDir(), Workdir: t.TempDir(), Now: doctorFixtureNow}).Check(ctx, full)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -359,6 +359,18 @@ func TestCheckQuickAndFullPreserveExistingDatabasesAndEntries(t *testing.T) {
 	}
 }
 
+func doctorFixtureNow() time.Time {
+	return time.Date(2026, time.December, 2, 13, 0, 0, 0, time.UTC)
+}
+
+func TestDoctorClockDefaultsToWallTime(t *testing.T) {
+	before := time.Now()
+	got := (Service{}).now()
+	if after := time.Now(); got.Before(before) || got.After(after) {
+		t.Fatalf("default doctor clock = %s, want [%s, %s]", got, before, after)
+	}
+}
+
 func TestCheckOlderAndFutureSchemasAreSafeAndReadable(t *testing.T) {
 	ctx := context.Background()
 	state := filepath.Join(t.TempDir(), "state")
@@ -366,7 +378,7 @@ func TestCheckOlderAndFutureSchemasAreSafeAndReadable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = database.Exec(ctx, "DROP TABLE usage_tool_calls; DROP INDEX usage_events_client_session; UPDATE schema_metadata SET version=12"); err != nil {
+	if _, err = database.Exec(ctx, "ALTER TABLE usage_source_files DROP COLUMN antigravity_proof; DROP TABLE usage_tool_calls; DROP INDEX usage_events_client_session; UPDATE schema_metadata SET version=12"); err != nil {
 		database.Close()
 		t.Fatal(err)
 	}
@@ -415,6 +427,12 @@ func TestCheckUsageSchemaMatrixNeverLeaksSQL(t *testing.T) {
 				database, err := store.Open(ctx, state)
 				if err != nil {
 					t.Fatal(err)
+				}
+				if test.version == 12 {
+					if _, err = database.Exec(ctx, "ALTER TABLE usage_source_files DROP COLUMN antigravity_proof"); err != nil {
+						database.Close()
+						t.Fatal(err)
+					}
 				}
 				if test.drop {
 					if _, err = database.Exec(ctx, "DROP TABLE usage_tool_calls"); err != nil {
@@ -595,9 +613,10 @@ func TestProviderCheckAcceptsOfficialAfterBearer(t *testing.T) {
 func TestProjectAttributionGateDiagnostics(t *testing.T) {
 	ctx := context.Background()
 	for _, test := range []struct {
-		name  string
-		setup func(*testing.T, string, *store.Store)
-		code  string
+		name    string
+		setup   func(*testing.T, string, *store.Store)
+		code    string
+		command string
 	}{
 		{
 			name: "eligible route missing marker",
@@ -627,7 +646,10 @@ func TestProjectAttributionGateDiagnostics(t *testing.T) {
 				); err != nil {
 					t.Fatal(err)
 				}
-				config := filepath.Join(home, "config.toml")
+				config := filepath.Join(filepath.Dir(state), "home", ".codex", "config.toml")
+				if err := os.MkdirAll(filepath.Dir(config), 0o700); err != nil {
+					t.Fatal(err)
+				}
 				if err := os.WriteFile(config, []byte("model = 'keep'\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -646,7 +668,8 @@ func TestProjectAttributionGateDiagnostics(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			code: "project_attribution_gate_missing",
+			code:    "project_attribution_gate_missing",
+			command: "agentdeck provider use headroom --client codex --credential default --via",
 		},
 		{
 			name: "marker remains without eligible route",
@@ -683,10 +706,11 @@ func TestProjectAttributionGateDiagnostics(t *testing.T) {
 			test.setup(t, state, database)
 
 			report := Report{}
-			(Service{RegistrationProbe: deterministicRegistration, StateRoot: state}).checkProjectAttributionGate(ctx, database, &report)
+			(Service{RegistrationProbe: deterministicRegistration, StateRoot: state, Home: filepath.Join(filepath.Dir(state), "home"), Vault: doctorVault(state)}).checkProjectAttributionGate(ctx, database, &report)
 			check := findCheck(report, "project_attribution_gate", test.code)
-			if check == nil || check.Status != "warning" ||
-				check.Recovery != "rerun the intended agentdeck provider use command" {
+			// Only the missing gate has a selection here; a command doctor
+			// cannot name is left out rather than described.
+			if check == nil || check.Status != "warning" || check.Recovery != test.command {
 				t.Fatalf("project attribution gate diagnostic = %#v, want warning %q", report, test.code)
 			}
 		})
@@ -722,7 +746,7 @@ func TestProviderCheckValidatesEveryNamedCredential(t *testing.T) {
 	}
 	for _, check := range report.Checks {
 		if check.Name == "provider_credentials" {
-			if check.Code != "credential_missing" || check.Count != 1 {
+			if check.Code != "credential_missing" || check.Count != 1 || check.Recovery != "agentdeck credential update multi --credential missing --rotate" {
 				t.Fatalf("credential check = %#v", check)
 			}
 			return
@@ -753,7 +777,7 @@ func TestProviderCheckTreatsZeroNamedCredentialsAsMissing(t *testing.T) {
 	}
 	for _, check := range report.Checks {
 		if check.Name == "provider_credentials" {
-			if check.Code != "credential_missing" || check.Count != 1 {
+			if check.Code != "credential_missing" || check.Count != 1 || check.Recovery != "" {
 				t.Fatalf("credential check = %#v", check)
 			}
 			return

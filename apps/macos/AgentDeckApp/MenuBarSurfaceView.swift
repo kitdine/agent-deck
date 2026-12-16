@@ -325,6 +325,10 @@ struct MenuBarSurfaceView: View {
 
 	private var dataSurface: some View {
 		VStack(spacing: 0) {
+			if let notice = model.usageRoundNotice {
+				usageRoundStatus(notice)
+					.transition(.identity)
+			}
 			Group {
 				clientTabs.padding(.top, 8)
 				hero
@@ -348,16 +352,70 @@ struct MenuBarSurfaceView: View {
 		.perfDataFrame(model.perfDataFrame)
 	}
 
+	private func usageRoundStatus(_ notice: DesktopCopy.UsageRoundNotice) -> some View {
+		VStack(alignment: .leading, spacing: 8) {
+			if MenuBarGeometry.isNarrow, let freshness = model.freshnessText {
+				Text(verbatim: freshness)
+					.font(.system(size: 11))
+					.foregroundStyle(DesktopVisualTheme.dim)
+			}
+			if let failure = model.pinnedRefreshFailure {
+				NoticeRow(text: failure, severity: .error)
+			}
+			HStack(alignment: .top, spacing: 7) {
+				Image(systemName: "info.circle")
+					.font(.system(size: 16, weight: .semibold))
+					.frame(width: 16, height: 16)
+					.padding(.top, 1)
+					.accessibilityHidden(true)
+				VStack(alignment: .leading, spacing: 0) {
+					Text(verbatim: notice.scope)
+					Text(verbatim: notice.result)
+						.font(.system(size: 12, weight: .semibold))
+						.monospacedDigit()
+						.foregroundStyle(DesktopVisualTheme.text)
+						.padding(.top, 2)
+					if let detail = notice.detail {
+						Text(verbatim: detail).padding(.top, 3)
+					}
+				}
+				.frame(maxWidth: .infinity, alignment: .leading)
+			}
+			.font(.system(size: 11))
+			.foregroundStyle(DesktopVisualTheme.muted)
+			.lineSpacing(3)
+			.padding(.horizontal, 10)
+			.padding(.vertical, 8)
+			.background(DesktopVisualTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+			.accessibilityElement(children: .combine)
+		}
+		.fixedSize(horizontal: false, vertical: true)
+		.padding(.horizontal, MenuBarGeometry.padding)
+		.padding(.top, 8)
+	}
+
 	private var header: some View {
 		let narrow = MenuBarGeometry.isNarrow
 		return HStack(spacing: narrow ? 4 : 8) {
-			HStack(spacing: narrow ? 4 : 8) {
+			// The name goes whole or not at all, never as an ellipsis.
+			ViewThatFits(in: .horizontal) {
+				HStack(spacing: narrow ? 4 : 8) {
+					brandIcon
+					Text(t(DesktopCopy.appName))
+						.font(.system(size: narrow ? 13 : 15, weight: .semibold))
+						.tracking(-0.15)
+						.lineLimit(1)
+				}
+				// The name is not drawn, but the header still says it.
 				brandIcon
-				Text(t(DesktopCopy.appName))
-					.font(.system(size: narrow ? 13 : 15, weight: .semibold))
-					.tracking(-0.15)
+					.accessibilityElement(children: .ignore)
+					.accessibilityLabel(t(DesktopCopy.appName))
+					.accessibilityAddTraits(.isImage)
 			}
 			Spacer(minLength: 0)
+			// The trailing group takes its width first: an even split cut the
+			// data's age short beside Retry while space stood empty, and the age
+			// of what is still on screen matters more than the name.
 			HStack(spacing: narrow ? 4 : 8) {
 				if !narrow, let freshnessText = model.freshnessText {
 					Text(freshnessText)
@@ -371,17 +429,15 @@ struct MenuBarSurfaceView: View {
 					.opacity(model.surface == .loadingSurface ? 0 : 1)
 					.accessibilityHidden(model.surface == .loadingSurface)
 			}
+			.layoutPriority(1)
 		}
 		.padding(.horizontal, narrow ? 9 : 12)
 		.frame(height: 46)
 		.accessibilityValue(model.qualifierSummary ?? "")
-		.overlay(alignment: .topLeading) {
-			if let announcement = model.refreshAnnouncement {
-				Text(announcement)
-					.frame(width: 1, height: 1)
-					.opacity(0.001)
-					.accessibilityAddTraits(.updatesFrequently)
-			}
+		.onChange(of: model.completedRefreshGeneration) {
+			guard let announcement = model.takeRefreshAnnouncement() else { return }
+			NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+				userInfo: [.announcement: announcement, .priority: NSAccessibilityPriorityLevel.low.rawValue])
 		}
 		.overlay(alignment: .bottom) {
 			if model.surface == .dataSurface, model.showsScanLine {
@@ -579,6 +635,9 @@ struct MenuBarSurfaceView: View {
 							.scaledToFit()
 							.frame(width: 14, height: 12)
 							.foregroundStyle(selected ? DesktopVisualTheme.accent : DesktopVisualTheme.muted)
+							// SwiftUI gives a `checkmark…` symbol the selected trait, and
+							// the button merges it: only `selected` below may set it.
+							.accessibilityRemoveTraits(.isSelected)
 						if !MenuBarGeometry.isNarrow {
 							Text(tab.title)
 								.font(.system(size: 11))
@@ -1050,11 +1109,22 @@ struct HealthDetailView: View {
 					model.showsHealthDetail = false
 				} label: {
 					Label(t(DesktopCopy.healthBack), systemImage: "chevron.left")
+						.font(.system(size: 12))
+						.foregroundStyle(DesktopVisualTheme.info)
 				}
 				.buttonStyle(.borderless)
 				.keyboardShortcut(.cancelAction)
 				Spacer()
-				Text(t(DesktopCopy.healthTitle)).font(.headline)
+				// The prototype's `HealthDetail` title: the warning icon only while
+				// some check does not pass.
+				HStack(spacing: 6) {
+					if model.healthDetail.hasProblem {
+						Image(systemName: "exclamationmark.triangle.fill")
+							.foregroundStyle(DesktopVisualTheme.warning)
+							.accessibilityHidden(true)
+					}
+					Text(t(DesktopCopy.healthTitle)).font(.system(size: 13, weight: .semibold))
+				}
 			}
 			.padding(.horizontal, MenuBarGeometry.padding)
 			.padding(.vertical, MenuBarGeometry.betweenRows)
@@ -1063,6 +1133,8 @@ struct HealthDetailView: View {
 				ScrollView(.vertical) {
 					VStack(alignment: .leading, spacing: MenuBarGeometry.betweenRows) {
 						HealthCheckListView(model: model)
+							.frame(maxWidth: .infinity, alignment: .leading)
+							.desktopCard()
 						ForEach(model.healthDetail.notes, id: \.self) { note in
 							Label(note, systemImage: NoticeSeverity.warning.symbol)
 								.font(.caption)
@@ -1070,9 +1142,11 @@ struct HealthDetailView: View {
 								.fixedSize(horizontal: false, vertical: true)
 						}
 					Text(model.healthDetail.source)
-						.font(.caption)
-						.foregroundStyle(.secondary)
+						.font(.system(size: 11))
+						.lineSpacing(HealthRowMetrics.proseLineSpacing)
+						.foregroundStyle(DesktopVisualTheme.dim)
 						.fixedSize(horizontal: false, vertical: true)
+						.padding(.horizontal, 2)
 				}
 				.padding(MenuBarGeometry.padding)
 				.frame(maxWidth: .infinity, alignment: .leading)
@@ -1084,43 +1158,95 @@ struct HealthDetailView: View {
 	}
 }
 
-/// Checks that did not pass, then the rest behind one folded row.
+/// The prototype's health `.list-row` geometry.
+private enum HealthRowMetrics {
+	static let minimumHeight: CGFloat = 32
+	/// The centered 32 pt header sets the space below the preceding rule.
+	/// The first detail line starts directly after the header's bottom inset.
+	static let disclosureContentSpacing: CGFloat = 0
+	static let detailIndent: CGFloat = 12
+	static let detailSpacing: CGFloat = 4
+	static let detailBottom: CGFloat = 6
+	/// `.health-copy-action { margin-top: 7px }`, less the detail spacing.
+	static let actionTop: CGFloat = 3
+	static let proseLineSpacing: CGFloat = 2
+}
+
+extension View {
+	/// The 1 pt `--line-soft` rule between health rows.
+	func healthRowSeparator(_ shown: Bool = true, edge: VerticalEdge = .bottom) -> some View {
+		padding(edge == .top ? .top : .bottom, shown ? 1 : 0)
+			.overlay(alignment: edge == .top ? .top : .bottom) {
+				if shown {
+					Rectangle().fill(DesktopVisualTheme.lineSoft).frame(height: 1).accessibilityHidden(true)
+				}
+			}
+	}
+}
+
+/// The health page's disclosures: the whole row is a plain button, the content
+/// follows below. Only the folded-checks row draws a chevron. Built as a style of the system
+/// `DisclosureGroup` (not a button wrapped in an accessibility representation)
+/// so VoiceOver gets one `AXDisclosureTriangle` that carries `AXPress`.
+private struct HealthDisclosureStyle: DisclosureGroupStyle {
+	let contentSpacing: CGFloat
+	let showsChevron: Bool
+
+	func makeBody(configuration: Configuration) -> some View {
+		VStack(alignment: .leading, spacing: contentSpacing) {
+			Button {
+				configuration.isExpanded.toggle()
+			} label: {
+				HStack(spacing: MenuBarGeometry.betweenRows) {
+					configuration.label
+					if showsChevron {
+						Image(systemName: configuration.isExpanded ? "chevron.down" : "chevron.right")
+							.font(.system(size: 9))
+							.foregroundStyle(DesktopVisualTheme.dim)
+							.accessibilityHidden(true)
+					}
+				}
+				.frame(maxWidth: .infinity, minHeight: HealthRowMetrics.minimumHeight)
+				.contentShape(Rectangle())
+			}
+			.buttonStyle(.plain)
+			if configuration.isExpanded { configuration.content }
+		}
+	}
+}
+
+/// Checks needing attention or explanation, then the rest behind one folded row.
 struct HealthCheckListView: View {
 	let model: MenuBarViewModel
 	@State private var showsPassed = false
 
 	var body: some View {
-		let rows = model.healthDetail.rows
-		let passed = rows.filter { $0.severity == nil }
-		VStack(alignment: .leading, spacing: MenuBarGeometry.betweenRows) {
-			ForEach(rows.filter { $0.severity != nil }) { HealthCheckRowView(row: $0, model: model) }
+		let (visible, passed) = model.healthDetail.listSections
+		VStack(alignment: .leading, spacing: 0) {
+			ForEach(visible) { row in
+				HealthCheckRowView(row: row, model: model, initiallyExpanded: row.opensInHealthList)
+					.healthRowSeparator(row.id != visible.last?.id || !passed.isEmpty)
+			}
 			if !passed.isEmpty {
-				Button {
-					showsPassed.toggle()
+				// A native disclosure, not a button standing in for one: the system
+				// then exposes a single `AXDisclosureTriangle` that takes `AXPress`.
+				DisclosureGroup(isExpanded: $showsPassed) {
+					VStack(alignment: .leading, spacing: 0) {
+						ForEach(passed) { row in
+							HealthCheckRowView(row: row, model: model, initiallyExpanded: false)
+								.healthRowSeparator(row.id != passed.last?.id)
+						}
+					}
+					.healthRowSeparator(edge: .top)
 				} label: {
 					HStack(spacing: MenuBarGeometry.betweenRows) {
-						Image(systemName: "checkmark.circle").foregroundStyle(.secondary)
-						Text(t(DesktopCopy.healthPassed, Int64(passed.count))).font(.body)
+						Text(t(passed.count == 1 ? DesktopCopy.healthPassedOne : DesktopCopy.healthPassed, Int64(passed.count)))
+							.font(.system(size: 12))
+							.foregroundStyle(DesktopVisualTheme.muted)
 						Spacer()
-						Image(systemName: showsPassed ? "chevron.down" : "chevron.right")
-							.font(.caption.weight(.semibold))
-							.foregroundStyle(DesktopVisualTheme.dim)
-							.accessibilityHidden(true)
-					}
-					.frame(maxWidth: .infinity, minHeight: MenuBarGeometry.rowMinimumHeight)
-					.contentShape(Rectangle())
-				}
-				.buttonStyle(.plain)
-				.accessibilityRepresentation {
-					DisclosureGroup(isExpanded: $showsPassed) {
-						Text("").accessibilityHidden(true)
-					} label: {
-						Text(t(DesktopCopy.healthPassed, Int64(passed.count)))
 					}
 				}
-				if showsPassed {
-					ForEach(passed) { HealthCheckRowView(row: $0, model: model, initiallyExpanded: false) }
-				}
+				.disclosureGroupStyle(HealthDisclosureStyle(contentSpacing: 0, showsChevron: true))
 			}
 		}
 		.transaction { $0.animation = nil }
@@ -1140,89 +1266,71 @@ struct HealthCheckRowView: View {
 
 	var body: some View {
 		if row.hasDisclosure {
-			VStack(alignment: .leading, spacing: 0) {
-				Button {
-					isExpanded.toggle()
-				} label: {
-					HStack(spacing: MenuBarGeometry.betweenRows) {
-						statusRow
-						Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-							.font(.caption.weight(.semibold))
-							.foregroundStyle(DesktopVisualTheme.dim)
-							.accessibilityHidden(true)
+			DisclosureGroup(isExpanded: $isExpanded) {
+				VStack(alignment: .leading, spacing: HealthRowMetrics.detailSpacing) {
+					if let reason = row.reasonLabel { proseRow(reason) }
+					if let cause = row.cause { proseRow(cause) }
+					if let failure = row.failure { proseRow(failure) }
+					if let recovery = row.recoveryProse { proseRow(recovery) }
+					if let effect = row.effect { proseRow(effect) }
+					if let content = row.actionContent, let label = row.actionLabel {
+						actionRow(content: content, label: label).padding(.top, HealthRowMetrics.actionTop)
 					}
-					.frame(maxWidth: .infinity, minHeight: MenuBarGeometry.rowMinimumHeight)
-					.contentShape(Rectangle())
-				}
-				.buttonStyle(.plain)
-				.accessibilityRepresentation {
-					DisclosureGroup(isExpanded: $isExpanded) {
-						Text("").accessibilityHidden(true)
-					} label: {
-						Text(row.accessibilityText(expanded: isExpanded))
+					if let command = row.recovery, !command.isEmpty {
+						recoveryRow(command).padding(.top, HealthRowMetrics.actionTop)
 					}
 				}
-				if isExpanded {
-						VStack(alignment: .leading, spacing: MenuBarGeometry.withinRow) {
-							if let reason = row.reasonLabel { proseRow(reason) }
-							if let cause = row.cause { proseRow(cause) }
-							if let recovery = row.recoveryProse { proseRow(recovery) }
-							if let effect = row.effect { proseRow(effect) }
-							if let content = row.actionContent, let label = row.actionLabel {
-								actionRow(content: content, label: label)
-							}
-							if let command = row.recovery, !command.isEmpty { recoveryRow(command) }
-					}
-					.padding(.leading, MenuBarGeometry.rowMinimumHeight)
-					.padding(.bottom, MenuBarGeometry.withinRow)
-				}
+				.padding(.leading, HealthRowMetrics.detailIndent)
+				.padding(.bottom, HealthRowMetrics.detailBottom)
+			} label: {
+				statusRow.accessibilityLabel(row.accessibilityText(expanded: isExpanded))
 			}
+			.disclosureGroupStyle(HealthDisclosureStyle(contentSpacing: HealthRowMetrics.disclosureContentSpacing, showsChevron: false))
 			.transaction { $0.animation = nil }
 		} else {
 			statusRow
 		}
 	}
 
+	/// The status word carries the state: its text for every reader, its tone
+	/// (the prototype's `tone-text-*`) for sight.
 	private var statusRow: some View {
 		HStack {
-			if let severity = row.severity {
-				Image(systemName: severity.symbol).foregroundStyle(severity.tint)
-			} else {
-				Image(systemName: "checkmark.circle").foregroundStyle(.secondary)
+			Text(row.name).font(.system(size: 12, weight: .medium))
+			// A number the row's own prose states is not repeated as a badge.
+			if let count = row.count, count > 0, row.code != "schema_ahead", row.code != "hook_deliveries_dropped" {
+				Text(String(count)).font(.caption.weight(.semibold))
+					.padding(.horizontal, 5).background(DesktopVisualTheme.surfaceRaised, in: Capsule())
 			}
-				Text(row.name).font(.body)
-				if let count = row.count, count > 0 {
-					Text(String(count)).font(.caption.weight(.semibold))
-						.padding(.horizontal, 5).background(DesktopVisualTheme.surfaceRaised, in: Capsule())
-				}
 			Spacer()
-			Text(row.status).font(.body).foregroundStyle(.secondary)
+			Text(row.status).font(.system(size: 12, weight: .semibold))
+				.foregroundStyle(row.severity?.tint ?? DesktopVisualTheme.good)
 		}
-		.frame(minHeight: MenuBarGeometry.rowMinimumHeight)
+		.frame(minHeight: HealthRowMetrics.minimumHeight)
 		.accessibilityElement(children: .combine)
 	}
 
 	private func proseRow(_ text: String) -> some View {
 		Text(text)
-			.font(.caption)
+			.font(.system(size: 11))
+			.lineSpacing(HealthRowMetrics.proseLineSpacing)
+			.foregroundStyle(DesktopVisualTheme.dim)
 			.fixedSize(horizontal: false, vertical: true)
 			.accessibilityHidden(true) // The operable disclosure label speaks it once.
 	}
 
+	/// A command with no classified action: the same bordered button and layout.
 	private func recoveryRow(_ recovery: String) -> some View {
-		HStack {
+		HealthActionLayout {
 			Text(recovery)
 				.font(.caption)
 				.monospaced()
 				.textSelection(.enabled)
 				.fixedSize(horizontal: false, vertical: true)
-			Spacer()
-			Button(t(DesktopCopy.healthCopyRecovery)) {
+			HealthCopyButton(rowID: "recovery.\(row.id)", label: t(DesktopCopy.healthCopyRecovery), copied: false) {
 				NSPasteboard.general.clearContents()
 				NSPasteboard.general.setString(recovery, forType: .string)
 			}
-			.buttonStyle(.borderless)
-			.font(.caption)
 		}
 	}
 
@@ -1278,11 +1386,14 @@ private struct HealthActionLayout: Layout {
 				proposal: ProposedViewSize(width: bounds.width, height: 28)
 			)
 		} else {
+			// Side by side, the command and the button share a centre line, as
+			// the prototype's `align-items: center` does.
 			let button = subviews[1].sizeThatFits(.unspecified)
 			let contentWidth = bounds.width - button.width - spacing
-			subviews[0].place(at: bounds.origin, proposal: ProposedViewSize(width: contentWidth, height: bounds.height))
+			subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading,
+				proposal: ProposedViewSize(width: contentWidth, height: bounds.height))
 			subviews[1].place(
-				at: CGPoint(x: bounds.maxX - button.width, y: bounds.minY),
+				at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing,
 				proposal: ProposedViewSize(width: button.width, height: 28)
 			)
 		}
@@ -1291,6 +1402,8 @@ private struct HealthActionLayout: Layout {
 
 /// AppKit keeps one focusable control while SwiftUI updates its feedback text.
 private struct HealthCopyButton: NSViewRepresentable {
+	/// `.health-copy-action button { font-size: 10px }`.
+	private static let fontSize: CGFloat = 10
 	let rowID: String
 	let label: String
 	let copied: Bool
@@ -1305,12 +1418,33 @@ private struct HealthCopyButton: NSViewRepresentable {
 	func makeCoordinator() -> Coordinator { Coordinator(action: action) }
 
 	func makeNSView(context: Context) -> NSButton {
-		let button = NSButton(title: label, target: context.coordinator, action: #selector(Coordinator.performCopy(_:)))
+		let button = BorderedCopyButton(title: label, target: context.coordinator, action: #selector(Coordinator.performCopy(_:)))
 		button.identifier = NSUserInterfaceItemIdentifier("health.copy.\(rowID)")
 		button.isBordered = false
 		button.focusRingType = .default
-		button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+		button.font = .systemFont(ofSize: HealthCopyButton.fontSize)
+		button.applyChrome()
 		return button
+	}
+
+	/// The prototype's copy button: a 1 pt line border on the raised surface,
+	/// redrawn in the colors of each appearance.
+	final class BorderedCopyButton: NSButton {
+		override func viewDidChangeEffectiveAppearance() {
+			super.viewDidChangeEffectiveAppearance()
+			applyChrome()
+		}
+
+		func applyChrome() {
+			wantsLayer = true
+			guard let layer else { return }
+			layer.cornerRadius = 6
+			layer.borderWidth = 1
+			effectiveAppearance.performAsCurrentDrawingAppearance {
+				layer.borderColor = NSColor(DesktopVisualTheme.line).cgColor
+				layer.backgroundColor = NSColor(DesktopVisualTheme.surfaceRaised).cgColor
+			}
+		}
 	}
 
 	func updateNSView(_ button: NSButton, context: Context) {
@@ -1321,7 +1455,7 @@ private struct HealthCopyButton: NSViewRepresentable {
 	}
 
 	func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSButton, context: Context) -> CGSize? {
-		let font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+		let font = NSFont.systemFont(ofSize: Self.fontSize)
 		let labelWidth = (label as NSString).size(withAttributes: [.font: font]).width + 20
 		return CGSize(width: proposal.width ?? labelWidth, height: 28)
 	}

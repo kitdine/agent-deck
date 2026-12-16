@@ -26,10 +26,55 @@ enum WidgetTimelinePolicy {
 	}
 }
 
+#if DEBUG
+private struct WidgetAcceptanceClock: Decodable {
+	private static let originalZone = NSTimeZone.default
+	let schemaVersion: Int
+	let now: String
+	let timeZone: String?
+
+	enum CodingKeys: String, CodingKey {
+		case schemaVersion = "schema_version"
+		case now
+		case timeZone = "time_zone"
+	}
+
+	static func read(in directory: URL) throws -> Date? {
+		let data: Data
+		do {
+			data = try AppGroupSnapshotBytes.readBounded(at: directory.appendingPathComponent("acceptance-clock.json"))
+		} catch AppGroupSnapshotByteReadError.missing {
+			NSTimeZone.default = originalZone
+			return nil
+		}
+		guard data.count <= 4096 else { throw WidgetLoadFailure.unreadable(category: .oversized) }
+		let clock = try JSONDecoder().decode(Self.self, from: data)
+		guard clock.schemaVersion == 1, let instant = WidgetTimelinePolicy.date(clock.now) else {
+			throw WidgetLoadFailure.unreadable(category: .decode)
+		}
+		var zone = originalZone
+		if let identifier = clock.timeZone {
+			guard identifier != "Local", let requested = TimeZone(identifier: identifier) else {
+				throw WidgetLoadFailure.unreadable(category: .decode)
+			}
+			zone = requested
+		}
+		NSTimeZone.default = zone
+		return instant
+	}
+}
+#endif
+
 struct WidgetSnapshotLoader: Sendable {
 	private let loadOutcome: @Sendable () -> WidgetLoadOutcome
+	#if DEBUG
+	private var clockDirectory: URL?
+	#endif
 
 	init(reader: WidgetSnapshotReader? = WidgetSnapshotReader()) {
+		#if DEBUG
+		clockDirectory = reader?.directoryURL
+		#endif
 		loadOutcome = {
 			guard let reader else { return .failed(.containerUnavailable) }
 			do {
@@ -66,7 +111,22 @@ struct WidgetSnapshotLoader: Sendable {
 		placeholder: Bool = false,
 		quotaSelection: QuotaWidgetSelection? = nil
 	) -> AgentDeckWidgetEntry {
-		AgentDeckWidgetEntry(
+		// Read once per entry so views never consult the container during rendering.
+		// WidgetKit must still receive the actual wall time for scheduling.
+		#if DEBUG
+		var instant: Date?
+		do {
+			if !placeholder, let clockDirectory {
+				instant = try WidgetAcceptanceClock.read(in: clockDirectory)
+			}
+		} catch {
+			return AgentDeckWidgetEntry(
+				date: now, outcome: .failed(.unreadable(category: .decode)), kind: kind, client: client,
+				period: period, quotaSelection: quotaSelection
+			)
+		}
+		#endif
+		let entry = AgentDeckWidgetEntry(
 			date: now,
 			outcome: placeholder ? .placeholder : loadOutcome(),
 			kind: kind,
@@ -74,6 +134,11 @@ struct WidgetSnapshotLoader: Sendable {
 			period: period,
 			quotaSelection: quotaSelection
 		)
+		#if DEBUG
+		return entry.withClock(instant)
+		#else
+		return entry
+		#endif
 	}
 }
 
@@ -244,7 +309,7 @@ struct QuotaTimelineProvider: AppIntentTimelineProvider {
 	func timeline(configuration: QuotaWidgetIntent = QuotaWidgetIntent(), family: WidgetFamily) -> Timeline<AgentDeckWidgetEntry> {
 		let entry = entry(configuration: configuration)
 		let refresh = WidgetTimelinePolicy.refreshDate(suggestedAt: entry.snapshot?.nextRefreshAt, now: entry.date)
-		let model = WidgetSurfaceModel(entry: entry, now: entry.date)
+		let model = entry.surfaceModel
 		let expiries = Set(model.presentedQuotaClients(family: family).flatMap { slot in
 			[model.quotaLogin(slot, family: family)?.expires, model.quotaPlan(slot, family: family)?.expires].compactMap { $0 }
 		})

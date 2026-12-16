@@ -33,33 +33,56 @@ func (r *recordingSessionProgress) Stop() {
 }
 
 func TestSessionProgressOutputUsesTTYAndNonTTYContracts(t *testing.T) {
-	nonTTYClock := newManualUsageProgressClock()
-	nonTTYWriter := newSynchronizedProgressWriter()
-	nonTTY := newSessionProgressOutputWithClock(nonTTYWriter, false, false, nonTTYClock)
-	nonTTY.Start()
-	nonTTY.Update(session.ScanProgress{Processed: 1, Total: 2, Documents: 1})
-	nonTTYClock.fireTimer(t)
-	nonTTYWriter.waitForWrite(t)
-	nonTTYClock.waitForTicker(t)
-	nonTTY.Update(session.ScanProgress{Processed: 2, Total: 2, Documents: 3})
-	nonTTYClock.fireTicker(t)
-	nonTTYWriter.waitForWrite(t)
-	nonTTY.Stop()
-	if got, want := nonTTYWriter.String(), "session scan: 1/2 source files, 1 documents, 0 skipped\nsession scan: 2/2 source files, 3 documents, 0 skipped\nsession scan: 2/2 source files, 3 documents, 0 skipped\n"; got != want || strings.Contains(got, "\x1b[") {
-		t.Fatalf("non-TTY progress=%q want=%q", got, want)
-	}
-
-	ttyClock := newManualUsageProgressClock()
-	ttyWriter := newSynchronizedProgressWriter()
-	tty := newSessionProgressOutputWithClock(ttyWriter, false, true, ttyClock)
-	tty.Start()
-	tty.Update(session.ScanProgress{Processed: 1, Total: 2, Documents: 1})
-	ttyClock.fireTimer(t)
-	ttyWriter.waitForWrite(t)
-	tty.Update(session.ScanProgress{Processed: 2, Total: 2, Documents: 3})
-	tty.Stop()
-	if got, want := ttyWriter.String(), "\r\x1b[2Ksession scan: 1/2 source files, 1 documents, 0 skipped\r\x1b[2Ksession scan: 2/2 source files, 3 documents, 0 skipped\n"; got != want {
-		t.Fatalf("TTY progress=%q want=%q", got, want)
+	for _, tc := range []struct {
+		name                string
+		initial, final      session.ScanProgress
+		firstLine, lastLine string
+	}{
+		{
+			name:      "one source",
+			initial:   session.ScanProgress{Processed: 0, Total: 1, Documents: 0},
+			final:     session.ScanProgress{Processed: 1, Total: 1, Documents: 2},
+			firstLine: "session scan: 0/1 source file, 0 documents, 0 skipped",
+			lastLine:  "session scan: 1/1 source file, 2 documents, 0 skipped",
+		},
+		{
+			name:      "multiple sources",
+			initial:   session.ScanProgress{Processed: 1, Total: 2, Documents: 1},
+			final:     session.ScanProgress{Processed: 2, Total: 2, Documents: 3, Skipped: 1},
+			firstLine: "session scan: 1/2 source files, 1 document, 0 skipped",
+			lastLine:  "session scan: 2/2 source files, 3 documents, 1 skipped",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mode := range []struct {
+				name string
+				tty  bool
+				want string
+			}{
+				{"piped", false, tc.firstLine + "\n" + tc.lastLine + "\n" + tc.lastLine + "\n"},
+				{"TTY", true, "\r\x1b[2K" + tc.firstLine + "\r\x1b[2K" + tc.lastLine + "\n"},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					clock := newManualUsageProgressClock()
+					writer := newSynchronizedProgressWriter()
+					progress := newSessionProgressOutputWithClock(writer, false, mode.tty, clock)
+					progress.Start()
+					progress.Update(tc.initial)
+					clock.fireTimer(t)
+					writer.waitForWrite(t)
+					progress.Update(tc.final)
+					if !mode.tty {
+						clock.waitForTicker(t)
+						clock.fireTicker(t)
+						writer.waitForWrite(t)
+					}
+					progress.Stop()
+					if got := writer.String(); got != mode.want {
+						t.Fatalf("session progress=%q want=%q", got, mode.want)
+					}
+				})
+			}
+		})
 	}
 }
 

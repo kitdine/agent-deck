@@ -530,7 +530,7 @@ func TestSessionShowActivityReadsOnlySafeMetadataOnDemand(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"SUMMARY", "2 calls", "2 completed", "DURATION", "total 3s (3,000 ms)", "average 1.5s (1,500 ms)",
+		"SUMMARY", "2 calls · 2 completed", "DURATION", "total 3s (3,000 ms)", "average 1.5s (1,500 ms)",
 		"SHOWING", "1-1 of 2", "NEXT PAGE",
 	} {
 		if !strings.Contains(pagedText.String(), want) {
@@ -620,9 +620,25 @@ func TestPhase9TextAndJSONGoldenContracts(t *testing.T) {
 	if err := writeDoctorResult(&textOutput, "text", report); err != nil {
 		t.Fatal(err)
 	}
-	wantDoctor := "status: degraded\nmode: quick\nwarnings: 1\nerrors: 0\ncredential: warning (credential_missing)\n"
+	wantDoctor := "status: degraded\nmode: quick\nwarnings: 1\nerrors: 0\ncredential: warning (credential_missing)\n" +
+		"  next: Add a credential for each provider that lacks one, giving its endpoint and clients.\n"
 	if textOutput.String() != wantDoctor {
 		t.Fatalf("doctor text golden = %q, want %q", textOutput.String(), wantDoctor)
+	}
+
+	var doctorJSON bytes.Buffer
+	if err := writeDoctorResult(&doctorJSON, "json", report); err != nil {
+		t.Fatal(err)
+	}
+	var doctorEnvelope struct {
+		Data struct {
+			Checks []map[string]any `json:"checks"`
+		} `json:"data"`
+	}
+	wantCheck := map[string]any{"name": "credential", "status": "warning", "code": "credential_missing"}
+	if err := json.Unmarshal(doctorJSON.Bytes(), &doctorEnvelope); err != nil ||
+		!reflect.DeepEqual(doctorEnvelope.Data.Checks, []map[string]any{wantCheck}) {
+		t.Fatalf("doctor JSON check = %#v, err = %v", doctorEnvelope.Data.Checks, err)
 	}
 
 	var jsonOutput bytes.Buffer
@@ -992,6 +1008,7 @@ func TestUsageCommandsUseProgressForExplicitAndImplicitScans(t *testing.T) {
 }
 
 func TestUsageNoScanUsesStoredAggregateUntilDefaultScan(t *testing.T) {
+	useCommandClock(t, "2026-12-02T13:00:00Z")
 	initial := []byte(`{"type":"session_meta","payload":{"session_id":"no-scan"}}` + "\n" +
 		`{"type":"turn_context","payload":{"turn_id":"first","model":"gpt-5.4"}}` + "\n" +
 		`{"type":"event_msg","timestamp":"2026-07-20T00:00:00Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10}}}}` + "\n")
@@ -1328,17 +1345,38 @@ func TestUsageProgressOutputFastStopBeforeInitialTimerStaysSilent(t *testing.T) 
 }
 
 func TestUsageProgressOutputShowsParserVersionRereadReason(t *testing.T) {
-	clock := newManualUsageProgressClock()
-	writer := newSynchronizedProgressWriter()
-	progress := newUsageProgressOutputWithClock(writer, false, false, clock)
-	progress.Start()
-	progress.Update(usage.ScanProgress{Processed: 1, Total: 1, Reason: usage.ParserVersionRereadReason})
-	clock.fireTimer(t)
-	writer.waitForWrite(t)
-	progress.Stop()
-	want := "usage scan: 1/1 source files (re-reading after parser update)\nusage scan: 1/1 source files (re-reading after parser update)\n"
-	if got := writer.String(); got != want {
-		t.Fatalf("parser-version progress=%q want=%q", got, want)
+	for _, tc := range []struct {
+		name  string
+		total int
+		line  string
+	}{
+		{"one source", 1, "usage scan: 1/1 source file (re-reading after parser update)"},
+		{"multiple sources", 2, "usage scan: 1/2 source files (re-reading after parser update)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mode := range []struct {
+				name string
+				tty  bool
+				want string
+			}{
+				{"piped", false, tc.line + "\n" + tc.line + "\n"},
+				{"TTY", true, "\r\x1b[2K" + tc.line + "\r\x1b[2K" + tc.line + "\n"},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					clock := newManualUsageProgressClock()
+					writer := newSynchronizedProgressWriter()
+					progress := newUsageProgressOutputWithClock(writer, false, mode.tty, clock)
+					progress.Start()
+					progress.Update(usage.ScanProgress{Processed: 1, Total: tc.total, Reason: usage.ParserVersionRereadReason})
+					clock.fireTimer(t)
+					writer.waitForWrite(t)
+					progress.Stop()
+					if got := writer.String(); got != mode.want {
+						t.Fatalf("parser-version progress=%q want=%q", got, mode.want)
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -1624,6 +1662,12 @@ func TestDoctorCLIReportsExactSchemaMatrixWithoutSQLLeakage(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if test.version == 12 {
+					if _, err = database.Exec(ctx, "ALTER TABLE usage_source_files DROP COLUMN antigravity_proof"); err != nil {
+						database.Close()
+						t.Fatal(err)
+					}
+				}
 				if test.drop {
 					if _, err = database.Exec(ctx, "DROP TABLE usage_tool_calls"); err != nil {
 						database.Close()
@@ -1645,6 +1689,14 @@ func TestDoctorCLIReportsExactSchemaMatrixWithoutSQLLeakage(t *testing.T) {
 				} else {
 					args = append(args, "doctor")
 				}
+				recovery := test.recovery
+				if recovery != "" {
+					root, err := filepath.EvalSymlinks(state)
+					if err != nil {
+						t.Fatal(err)
+					}
+					recovery = "agentdeck --state-dir '" + root + "' " + strings.TrimPrefix(recovery, "agentdeck ")
+				}
 				var textOutput bytes.Buffer
 				if err = run(args, bytes.NewReader(nil), &textOutput); err != nil {
 					t.Fatal(err)
@@ -1655,7 +1707,7 @@ func TestDoctorCLIReportsExactSchemaMatrixWithoutSQLLeakage(t *testing.T) {
 						t.Fatalf("full=%t text leaked %q: %s", full, forbidden, textOutput.String())
 					}
 				}
-				if !strings.Contains(textOutput.String(), test.checkName+": "+test.status) || !strings.Contains(textOutput.String(), test.code) || (test.count != 0 && !strings.Contains(textOutput.String(), fmt.Sprintf("count=%d", test.count))) || (test.supportedCount != 0 && !strings.Contains(textOutput.String(), fmt.Sprintf("supported_count=%d", test.supportedCount))) || !strings.Contains(textOutput.String(), test.recovery) {
+				if !strings.Contains(textOutput.String(), test.checkName+": "+test.status) || !strings.Contains(textOutput.String(), test.code) || (test.count != 0 && !strings.Contains(textOutput.String(), fmt.Sprintf("count=%d", test.count))) || (test.supportedCount != 0 && !strings.Contains(textOutput.String(), fmt.Sprintf("supported_count=%d", test.supportedCount))) || !strings.Contains(textOutput.String(), recovery) {
 					t.Fatalf("full=%t text schema output = %s", full, textOutput.String())
 				}
 				if strings.Contains(textOutput.String(), "checks_skipped") != test.partial {
@@ -1693,7 +1745,7 @@ func TestDoctorCLIReportsExactSchemaMatrixWithoutSQLLeakage(t *testing.T) {
 						matched = check
 					}
 				}
-				if matched == nil || matched.Status != test.status || matched.Code != test.code || matched.Count != test.count || matched.SupportedCount != test.supportedCount || matched.Recovery != test.recovery {
+				if matched == nil || matched.Status != test.status || matched.Code != test.code || matched.Count != test.count || matched.SupportedCount != test.supportedCount || matched.Recovery != recovery {
 					t.Fatalf("full=%t JSON check=%#v", full, matched)
 				}
 				wantWarnings := []string{}
@@ -1716,6 +1768,7 @@ func TestStateMigrateTextAndJSONUpgradeSchema12(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err = database.Exec(ctx, `
+		ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
 		DROP TRIGGER quota_samples_on_session_delete;
 		DROP TRIGGER quota_samples_on_provider_selection;
 		DROP TRIGGER quota_samples_on_observed_provider;
@@ -2828,20 +2881,20 @@ func TestDeleteOnlyWatchTextAndNDJSONUseLogicalUnitsFromRealScans(t *testing.T) 
 				t.Fatal(err)
 			}
 		}
-		writeDocuments("one", "two", "three")
+		writeDocuments("one", "two", "three", "four")
 		database, err := store.OpenSessions(ctx, filepath.Join(root, "state"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer database.Close()
-		if result, scanErr := session.Scan(ctx, database.DB, home); scanErr != nil || result.Documents != 3 {
+		if result, scanErr := session.Scan(ctx, database.DB, home); scanErr != nil || result.Documents != 4 {
 			t.Fatalf("initial session scan = %#v, %v", result, scanErr)
 		}
 		initialFingerprint, err := sessionInventoryFingerprint(home)
 		if err != nil {
 			t.Fatal(err)
 		}
-		writeDocuments("one", "three")
+		writeDocuments("one", "three", "four")
 		var scanResult session.ScanResult
 		service := watch.Service{
 			InitialFingerprints: map[string]string{"session": initialFingerprint},
@@ -2864,7 +2917,17 @@ func TestDeleteOnlyWatchTextAndNDJSONUseLogicalUnitsFromRealScans(t *testing.T) 
 		if scanResult.Documents != 0 || scanResult.Removed != 1 {
 			t.Fatalf("middle deletion scan result = %#v", scanResult)
 		}
-		assertOutput(t, events[0], "session documents", 1)
+		assertOutput(t, events[0], "session document", 1)
+
+		writeDocuments("one")
+		events, err = service.Poll(ctx)
+		if err != nil || len(events) != 1 {
+			t.Fatalf("session watch Poll after two deletions = %#v, %v", events, err)
+		}
+		if scanResult.Documents != 0 || scanResult.Removed != 2 {
+			t.Fatalf("two deletions scan result = %#v", scanResult)
+		}
+		assertOutput(t, events[0], "session documents", 2)
 	})
 
 	t.Run("usage source deletion", func(t *testing.T) {
@@ -3178,6 +3241,7 @@ func waitForDetachedScanCleanup(t *testing.T, state string) {
 }
 
 func TestUsageStatsUsesFiveMinutePriceForMissingCacheTTL(t *testing.T) {
+	useCommandClock(t, "2026-12-02T13:00:00Z")
 	useUTCDisplayClock(t)
 	ctx := context.Background()
 	state := filepath.Join(t.TempDir(), "state")
@@ -3278,7 +3342,7 @@ func TestUsageStatsTopFlagOverridesTextCapsButNotJSON(t *testing.T) {
 		return text[start : start+end]
 	}
 	// omitted/default: no --top given, shared-topn's default cap (8) applies.
-	if text := runStats(); strings.Count(modelsSection(t, text), "model-") != 8 || !strings.Contains(modelsSection(t, text), "+1 more models in JSON") {
+	if text := runStats(); strings.Count(modelsSection(t, text), "model-") != 8 || !strings.Contains(modelsSection(t, text), "+1 more model in JSON") {
 		t.Fatalf("default --top text cap =\n%s", text)
 	}
 	// positive N: overrides the default cap to exactly N.
@@ -4365,4 +4429,156 @@ func TestDoctorTextExtensionsRow(t *testing.T) {
 	if strings.Contains(out, "recovery:") {
 		t.Fatalf("unexpected recovery: in doctor output:\n%s", out)
 	}
+}
+
+// A private opt-in directory lets the Swift adapter tests consume the actual
+// producer output. Ordinary Go tests never write outside their temporary home.
+func saveUsageRoundStream(t *testing.T, name string, data []byte) {
+	t.Helper()
+	dir := os.Getenv("AGENTDECK_USAGE_ROUND_TEST_DIR")
+	if dir == "" {
+		return
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		t.Fatal("expected a private stream directory")
+	}
+	f, err := os.OpenFile(filepath.Join(dir, name+".ndjson"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUsageRoundStreamsScan(t *testing.T) {
+	checkUsageRoundStream(t, "scan", 1, "result")
+}
+
+func usageRoundHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for path, malformed := range map[string]int{".codex/sessions/a.jsonl": 1, ".claude/projects/p/b.jsonl": 2} {
+		path = filepath.Join(home, path)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(strings.Repeat("{bad\n", malformed)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return home
+}
+
+// Inject an unsupported column in an isolated session index. This exercises
+// the real command and failure mapping, without assuming field incidence.
+func TestUsageRoundStreamsUnknownSessionSchema(t *testing.T) {
+	for _, name := range []string{"scan", "desktop.bootstrap"} {
+		t.Run(name, func(t *testing.T) {
+			root := filepath.Join(usageRoundHome(t), ".agentdeck")
+			index, err := store.OpenSessions(t.Context(), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = index.DB.Exec(`ALTER TABLE session_sources DROP COLUMN antigravity_proof;
+				ALTER TABLE session_sources ADD COLUMN antigravity_proof TEXT`)
+			if closeErr := index.Close(); err != nil || closeErr != nil {
+				t.Fatalf("prepare unsupported session column: %v, close: %v", err, closeErr)
+			}
+			var stdout, stderr bytes.Buffer
+			args := []string{"--state-dir", root, "--format", "ndjson"}
+			exit := execute(append(args, strings.Split(name, ".")...), bytes.NewReader(nil), &stdout, &stderr)
+			var failure output.Envelope
+			if err := json.Unmarshal(stderr.Bytes(), &failure); err != nil || exit != 1 ||
+				failure.SchemaVersion != 1 || failure.Command != name || failure.Error == nil || failure.Error.Code != "runtime_error" {
+				t.Fatalf("exit=%d stderr=%s error=%v", exit, stderr.String(), err)
+			}
+			lines := bytes.Split(bytes.TrimSpace(stdout.Bytes()), []byte("\n"))
+			var last struct {
+				Schema        int `json:"schema_version"`
+				Command, Type string
+				Partial       bool
+				Data          scanruntime.Result
+			}
+			if err := json.Unmarshal(lines[len(lines)-1], &last); err != nil || last.Command != name ||
+				(name == "scan" && (last.Schema != 1 || last.Type != "result" || !last.Partial)) ||
+				(name == "desktop.bootstrap" && (last.Schema != 2 || last.Type != "terminal" || last.Data.RoundID == "")) ||
+				last.Data.Usage.State != "completed" || last.Data.Usage.Changes["malformed"] != 3 || len(last.Data.Usage.Issues) != 0 ||
+				last.Data.Session.State != "failed" || last.Data.Session.ErrorCode != "unknown_schema" {
+				t.Fatalf("unexpected terminal: %+v (%v)", last, err)
+			}
+			saveUsageRoundStream(t, name+"-unknown-schema", stdout.Bytes())
+			saveUsageRoundStream(t, name+"-unknown-schema-stderr", stderr.Bytes())
+		})
+	}
+}
+
+func checkUsageRoundStream(t *testing.T, name string, version int, terminal string) {
+	t.Helper()
+	home := usageRoundHome(t)
+	var stdout, stderr bytes.Buffer
+	args := []string{"--state-dir", filepath.Join(home, ".agentdeck"), "--format", "ndjson"}
+	exit := execute(append(args, strings.Split(name, ".")...), bytes.NewReader(nil), &stdout, &stderr)
+	if exit != 0 || stderr.Len() != 0 {
+		t.Fatalf("exit=%d stderr=%s", exit, stderr.String())
+	}
+	lines := bytes.Split(bytes.TrimSpace(stdout.Bytes()), []byte("\n"))
+	terminals, publications := 0, 0
+	for i, line := range lines {
+		var event struct {
+			Schema               int `json:"schema_version"`
+			Command, Type, Scope string
+			Partial              bool
+			Data                 json.RawMessage
+		}
+		if err := json.Unmarshal(line, &event); err != nil || event.Schema != version || event.Command != name || event.Partial {
+			t.Fatalf("bad envelope %d: %v", i, err)
+		}
+		switch event.Type {
+		case "progress":
+			if terminals != 0 {
+				t.Fatal("progress after terminal")
+			}
+		case "publication":
+			if version != 2 || terminals != 0 {
+				t.Fatal("unexpected publication")
+			}
+			publications++
+		case "session_scope_batch":
+			if version != 2 || terminals != 1 {
+				t.Fatal("unexpected batch")
+			}
+		case terminal:
+			terminals++
+			var data struct {
+				RoundID        string `json:"round_id"`
+				Scope          string
+				Usage, Session map[string]json.RawMessage
+			}
+			if err := json.Unmarshal(event.Data, &data); err != nil {
+				t.Fatal(err)
+			}
+			var changes map[string]int
+			if err := json.Unmarshal(data.Usage["changes"], &changes); err != nil || changes["malformed"] != 3 ||
+				string(data.Usage["state"]) != `"completed"` || string(data.Session["state"]) != `"completed"` ||
+				data.Usage["source_issues"] != nil || data.Session["source_issues"] != nil {
+				t.Fatalf("terminal does not contain the clean 1+2 aggregate: %s", event.Data)
+			}
+			if version == 1 && (i != len(lines)-1 || data.Scope != "both" || event.Scope != "both" || data.RoundID != "") ||
+				version == 2 && data.RoundID == "" {
+				t.Fatalf("wrong invocation boundary: %s", event.Data)
+			}
+		default:
+			t.Fatalf("unexpected event %s", event.Type)
+		}
+	}
+	if terminals != 1 || (version == 2 && publications == 0) {
+		t.Fatalf("terminals=%d publications=%d", terminals, publications)
+	}
+	saveUsageRoundStream(t, name, stdout.Bytes())
 }

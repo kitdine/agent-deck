@@ -14,7 +14,7 @@ import (
 )
 
 func TestUsagePublicationSurvivesSessionFailure(t *testing.T) {
-	root := t.TempDir()
+	root := physicalTempDir(t)
 	index, err := store.OpenSessions(context.Background(), root)
 	if err != nil {
 		t.Fatal(err)

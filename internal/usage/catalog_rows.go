@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -68,6 +69,96 @@ func modelsDevUserFirst(activated, compiled time.Time) bool {
 	return !activated.Before(compiled)
 }
 
+// catalogLevel holds the catalog-level fields that decide which models.dev
+// user catalog is current, and nothing from model rows or rate JSON. Each time
+// is parsed on its own, so a reader that must tolerate a damaged field can tell
+// which field failed and whether the selection needed it.
+type catalogLevel struct {
+	version string
+	digest  string
+	active  bool
+	// activation is the parsed active_models_dev_activated_at setting; it is the
+	// zero time when the setting is missing, empty or parses to the zero time.
+	activation       time.Time
+	catalogEffective time.Time
+	importedAt       time.Time
+	activationErr    error
+	effectiveErr     error
+	importedErr      error
+}
+
+func (l catalogLevel) order() priceLayerOrder {
+	return priceLayerOrder{active: l.active, sourceKind: modelsDevKind, catalogEffective: l.catalogEffective,
+		importedAt: l.importedAt, version: l.version}
+}
+
+// modelsDevSelection is the outcome of the catalog-level selection: the user
+// catalog, if any, and whether it ranks above the compiled snapshot.
+type modelsDevSelection struct {
+	user      *catalogLevel
+	userFirst bool
+}
+
+// selectModelsDevCatalog is the only place that chooses the current models.dev
+// user catalog. levels holds every models.dev catalog that has at least one
+// joinable model row; a catalog without one never enters the baseline join, so
+// naming it in active_models_dev_catalog selects nothing. It follows the same
+// order as selectedModelsDevUser and modelsDevActivation and reports an error
+// only for a time field it actually had to read.
+func selectModelsDevCatalog(levels []catalogLevel, compiledRetrieved time.Time) (modelsDevSelection, error) {
+	var user *catalogLevel
+	for i := range levels {
+		if levels[i].active {
+			user = &levels[i]
+			break
+		}
+	}
+	if user == nil {
+		switch len(levels) {
+		case 0:
+			return modelsDevSelection{}, nil
+		case 1:
+			user = &levels[0]
+		default:
+			for i := range levels {
+				level := &levels[i]
+				if err := errors.Join(level.effectiveErr, level.importedErr); err != nil {
+					return modelsDevSelection{}, err
+				}
+				if user == nil || priceLayerBefore(level.order(), user.order()) {
+					user = level
+				}
+			}
+		}
+	}
+	if user.active && user.activationErr != nil {
+		return modelsDevSelection{}, user.activationErr
+	}
+	activation := user.activation
+	if !user.active || activation.IsZero() {
+		if user.importedErr != nil {
+			return modelsDevSelection{}, user.importedErr
+		}
+		activation = user.importedAt
+	}
+	return modelsDevSelection{user: user, userFirst: modelsDevUserFirst(activation, compiledRetrieved)}, nil
+}
+
+// catalogLevels reduces loaded rows to one level per models.dev user catalog.
+func catalogLevels(rows []readPriceRow) []catalogLevel {
+	var levels []catalogLevel
+	seen := map[string]bool{}
+	for _, row := range rows {
+		if row.order.sourceKind != modelsDevKind || seen[row.order.version] {
+			continue
+		}
+		seen[row.order.version] = true
+		levels = append(levels, catalogLevel{version: row.order.version, digest: row.digest, active: row.order.active,
+			activation: row.activation, catalogEffective: row.order.catalogEffective, importedAt: row.order.importedAt})
+	}
+	return levels
+}
+
 func selectedModelsDevUser(rows []readPriceRow) *readPriceRow {
 	var user *readPriceRow
 	for i := range rows {
@@ -95,12 +186,22 @@ func currentCatalogRows(rows []readPriceRow) ([]readPriceRow, PriceCatalog, mode
 	current := readPriceRow{catalogEffective: compiled.retrieved, sourceURL: compiled.origin.URL,
 		digest: compiled.origin.ContentSHA256, order: priceLayerOrder{
 			sourceKind: bundledModelsDevKind, version: compiled.Version, importedAt: compiled.retrieved}}
-	user := selectedModelsDevUser(rows)
+	selection, err := selectModelsDevCatalog(catalogLevels(rows), compiled.retrieved)
+	if err != nil {
+		return nil, PriceCatalog{}, modelsDevLayers{}, err
+	}
 	var layers modelsDevLayers
-	if user != nil {
-		layers = modelsDevLayers{userVersion: user.order.version, userFirst: modelsDevUserFirst(modelsDevActivation(*user), compiled.retrieved)}
+	if selection.user != nil {
+		layers = modelsDevLayers{userVersion: selection.user.version, userFirst: selection.userFirst}
 		if layers.userFirst {
-			current = *user
+			// The first loaded row of the chosen catalog stands for it, as
+			// selectedModelsDevUser's strict comparison always did.
+			for _, row := range rows {
+				if row.order.version == layers.userVersion {
+					current = row
+					break
+				}
+			}
 		}
 	}
 	var selected []readPriceRow
@@ -127,7 +228,7 @@ func currentCatalogRows(rows []readPriceRow) ([]readPriceRow, PriceCatalog, mode
 		appendUser()
 	}
 	appendCompiled(compiled.Models, bundledModelsDevKind, compiled.Version, compiled.retrieved)
-	if user != nil && !layers.userFirst {
+	if selection.user != nil && !layers.userFirst {
 		appendUser()
 	}
 	slices.SortStableFunc(rows, func(a, b readPriceRow) int {

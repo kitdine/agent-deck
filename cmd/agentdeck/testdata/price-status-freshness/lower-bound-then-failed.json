@@ -1,0 +1,18 @@
+{
+  "state": "unverified",
+  "basis": "content_lower_bound",
+  "basis_at": "2027-01-04T18:00:41Z",
+  "confirmed_online_at": null,
+  "confirmation_source": null,
+  "first_seen_at": "2027-01-04T18:00:41Z",
+  "stale_after_days": 30,
+  "age_days": 2,
+  "age_is_lower_bound": true,
+  "stale_at": "2027-02-03T18:00:41Z",
+  "last_update": {
+    "outcome": "failed",
+    "at": "2027-01-07T11:30:05Z",
+    "acquisition": "download",
+    "error_class": "network"
+  }
+}

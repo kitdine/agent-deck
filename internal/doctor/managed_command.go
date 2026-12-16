@@ -87,7 +87,7 @@ func managedCommandOwnerCheck(home string) (Check, bool) {
 }
 
 // ManagedCommandOwnerNext is the text-only explanation for a mismatch.
-func ManagedCommandOwnerNext(reason string) string {
+func ManagedCommandOwnerNext(reason string, includeCommand bool) string {
 	names := []string{}
 	antigravity := false
 	for _, client := range strings.Split(reason, ",") {
@@ -107,8 +107,11 @@ func ManagedCommandOwnerNext(reason string) string {
 	case len(names) == 0:
 		return agy
 	default:
-		return strings.Join(names, " and ") + " managed commands point to another AgentDeck program and are ignored. " +
-			agy + " For Antigravity, use " + antigravityStatusLineRecovery + "."
+		next := strings.Join(names, " and ") + " managed commands point to another AgentDeck program and are ignored. " + agy
+		if includeCommand {
+			next += " For Antigravity, use " + antigravityStatusLineRecovery + "."
+		}
+		return next
 	}
 }
 

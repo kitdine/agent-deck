@@ -12,6 +12,27 @@
 
 重置明细：`?tab=quota&quota=resetDetails&flyout=codex` 直接展开，覆盖未知标题、已用状态、临近到期（3 天内）与长列表；`anchor=left|right` 看两侧弹出，视口很窄时覆盖在面板上并与卡片左右对齐，会压到页脚时翻到触发行上方。
 
+## 菜单栏本轮用量汇总
+
+单文件打开 `preview.html?usageRound=partial&tab=usage&width=280&lang=zh&theme=dark`。
+舞台选择器切换合成结果，面板刷新或 ⌘R 开始下一轮，「返回合计 3 条」结束本轮。
+用「另一客户端触发更新」「上轮迟到」「仅 CLI 收到」检验撤下和忽略规则。
+不与 `case`、`scan`、`serving` 或其他独立 `surface` 混用。状态、双语文案与截图见
+[菜单栏框架](../docs/topics/antigravity-torn-proof/ux/menubar.md)。
+
+在本目录、依赖已就绪的离线环境下运行。使用系统 Chrome 或 `CHROME` 指定的浏览器，独立临时配置只读单文件页面。
+
+```sh
+npm run --offline build:single
+node --test src/usageRound.test.js
+node tools/menubar-specimens.mjs --usage-round --check
+(cd specimens/usage-round && shasum -a 256 -c SHA256SUMS)
+```
+
+`--check` 校验页面和交互，图片身份由清单另验。需要重新出图时使用
+`node tools/menubar-specimens.mjs --usage-round --out <新目录>`，
+核对后只更新 `specimens/usage-round/` 的图片及清单，不覆盖 `v080-menubar`。
+
 ## 数据准备与可选引擎标本（scan-performance）
 
 入口 `?serving=rebuilding`，可见舞台支持 memory、disk、rebuilding、partial、first、failed、
@@ -84,7 +105,7 @@ URL 参数：`lang=zh|en`、`theme=dark|light`、
 `sessions=readable|unavailable`、`signal=activity|workflow|tooling`、
 `quota=normal|unifiedReal|bothOfficial|codexPlus|prose|parseFailed|parseFailedMissingLine|parseFailedTimezone|stale|neverProbed|readingOff|identityUnconfirmed|identityConfirmed|identityUnknown|expiredMailbox|contextChanged|claudeApiKey|contextKeyReset|contextRecovered|signedOut|planConflict|longPlan|claudeLocalConfirmed|claudeLocalUnconfirmed|claudeLocalContextChanged|claudeLocalRawPlan|claudeLocalManyModels|claudeLocalUsageFailedRetained`、
 `refresh=idle|refreshing|failed|storageFailed|wake|recovered|firstFailure`、
-`health=baseline|stateLive|scanLive|legacy|ownerUnknown|extensionStale|discoveryFailed|syncIncomplete|combined`、
+`health=baseline|stateLive|scanLive|legacy|ownerUnknown|extensionStale|discoveryFailed|syncIncomplete|combined|priceStale|priceStaleFailed|priceStaleUnconfirmed|priceStaleCrossed|priceCurrentFailed|priceUnverifiedFailed|priceTimeMissing|priceTimeFuture|priceCurrent|priceTimeMissingFailed|priceTimeFutureFailed|priceFailedNoTime|priceCurrentOneDayFailed`、
 `widgetRefresh=fresh|aging|old|hostAbsent|unchanged|changed|missing|containerUnavailable|readFailed|unsupported|recovered`、
 `widgetClient=codex|claude`、`anchor=left|center|right`、`settings=1`、
 `client=all|codex|claude`、`period=today|7d|30d`、`bd=<构成与归因的条件>`（`src/breakdownCases.js`）、`bdExpanded=1`、
@@ -414,6 +435,12 @@ npm run check:menubar              # 构建，核对本节、条件、图片三�
 | 会话提示条一行，重试在条内右侧；时间写本地「M月D日 HH:mm」，不写 UTC | 按钮单占一行，UTC 要换算 | `src/AuxiliarySessions.jsx`、`src/auxiliaryMenuTime.js` | `SessionScopeController.swift`（SessionScopeNotice、acceptsChoices）、`MenuBarPanelViews.swift`（noticeLine） | `sessions-{loading,failed,failed-280,stale}` |
 | 会话页其余状态 | 空、不可用、旧版本都不猜数字 | `src/AuxiliarySessions.jsx` | `SessionScopeController.swift`（unavailableScopePanel）、`MenuBarPanelViews.swift`（emptyCard） | `sessions-{empty-work,empty-auxiliary,empty-all,unavailable,legacy,default-unknown,first-read,refreshing}` |
 | Provider 切换：顶部入口、原位确认和回到原面板 | 搜索 Provider 或凭据，固定当前路由，按目标资格显示选项和原因 | `src/Popover.jsx`、`src/ProviderSwitchPicker.jsx`、`src/providerSwitchPicker.js` | `MenuBarSurfaceView.swift`、`ProviderSwitchPickerView.swift`、`MenuBarViewModel.swift` | `provider-switch-{catalog,claude-targets,all,keys,no-match,no-routes,no-candidates,only-unavailable,schema,no-snapshot}` `provider-switch-confirm-{280,420}-{light,dark}-{zh,en}` `provider-switch-{progress,pending-readback,failed,indeterminate,indeterminate-read,accepted,readback-failed}` |
+| 候选，待评审（codex-auto-review-pricing 框架阶段）：按日期映射的模型在悬停里写计价模型、依据日期与适用渠道（渠道词表与次序、跨年写法、映射组按真实起点排列，见 `src/pricingBasis.js`）；同一映射组内按已计价、目标缺价、缺其他价格组件三分计数；单笔响应事实组写已证目标、依据为响应自身记录；实际模型未确认写原因，「其余调用」的原因只取没经映射的调用；身份已证实但目标没有价格与身份表、目录都不认得的标签分开写。映射行用夹具 F-PRICING-1 的合成标签 acme-route-alias、F-PRICING-3 的 relay-pool-alias、steady-alias 与架构夹具 A3-SPLIT 的 split-alias，生产条目 codex-auto-review 没有已证实区间；Widget 可信度的计价依据见 `?surface=widgets&widgetPricing=fixture|multi|complete|split|unproven`，大号便签折行放不下时按同一预算减行重排（属性 `[data-basis-rows]`） | 映射金额要能核对，未计价要说清为什么 | `src/Attribution.jsx`（ModelRows 悬停，原因码取 `hoverReasonCodes`）、`src/breakdownCases.js`（mapped、mappedNone、mappedMulti、mappedNoRate、mappedSplit、mappedFact）、`src/pricingBasis.js`（orderedMappings、groupCounts、hoverReasonCodes）、`src/i18n.js`（hintMappings、hintReasons） | `MenuBarViewModel.swift`（reasonCopies、attributionPanel） | `attribution-models-{mapped,unproven,mapped-multi}` `attribution-hover-{mapped,unproven,mapped-en,mapped-multi-en,mapped-full,mapped-no-rate,unknown-label,mapped-split,mapped-split-en,mapped-response-fact}` |
+| 候选，待评审（codex-auto-review-pricing 框架阶段；呈现位置已由用户 2026-12-08 选定：CLI 提示加健康页警告）：健康页「价目表时效」一行：时效决定状态（超过 30 天或时刻缺失、晚于本机为警告，页脚点小点，不出横条），依据决定天数措辞（确切或下限），最近一次更新失败单独成段、不改变状态（时刻缺失或晚于本机时照实追加；失败记录没有时刻时写明没有时刻）；已发布快照读取时按行内依据时刻重判，与同一时刻重建一致 | 更新只能在终端执行，横条留给必须处理的事 | `src/healthRecovery.js`（由 `src/priceFreshnessHealth.js` 统一生成的十三个 price* 状态、HEALTH_DOT_ONLY）、`src/Popover.jsx`（recoveryDetail、HealthCopyAction）、`src/i18n.js`（healthNamedDetails） | `DesktopCopy.swift`（healthCheckNameKeys 与原因文案）、`MenuBarViewModel.swift`（healthAttention） | `notice-price-stale` `health-price-{stale,stale-failed,stale-unconfirmed,stale-crossed,current-failed,unverified-failed,time-missing,time-future,current,stale-en-280,time-missing-failed,time-future-failed,failed-no-time,one-day-en}` |
+| 2026-12-13 裁定：健康页把正常检查收进一行「N 项检查正常」，默认收起（未通过的检查在前；价目表时效带失败段时留在外面；价格目录与价目表时效相邻）；原生健康页按原型补齐卡片、标题前警告图标、带边框的复制按钮与页脚长句 | 契约 cli-design.md 已要求折叠，原型补齐；原生向原型看齐 | `src/Popover.jsx`（HealthDetail、healthListSections、HealthCheckRow）、`src/styles.css`（.health-fold）、`src/i18n.js`（healthPassed） | `MenuBarSurfaceView.swift`（HealthDetailView、HealthCopyButton）、`DesktopCopy.swift`（healthSource） | `health-price-{time-missing,current,stale-en-280}` |
+| 2026-12-14 裁定：健康页标题的警告图标只在有检查未通过时显示（检查行与页脚小点同一规则，正在扫描两处都不算；原生的快照备注只点亮页脚小点，不显示标题图标） | 全部检查通过时，警告图标会让人以为还有没处理的事 | `src/Popover.jsx`（HealthDetail）、`src/probe.js` | `MenuBarSurfaceView.swift`（HealthDetailView）、`MenuBarViewModel.swift`（HealthDetailModel.hasProblem） | `health-price-{current,current-failed,unverified-failed}` |
+| 2026-12-14 裁定：原生健康页的外观改成原型的样子（状态字取色、无行首图标、无行尾展开箭头、返回按钮蓝、说明与页脚次级灰、行间与折叠行上方分隔线、字号与缩进） | 第三次原生验收评审列出六处与原型不一致 | 原型不改（`styles.css` 的 `.list-row`、`.detail-head`、`.detail-note`） | `MenuBarSurfaceView.swift`（HealthDetailView、HealthCheckListView、HealthCheckRowView） | 健康页各标本 |
+| 英文计数文案在数量为 1 时用单数，中文不变 | 原型与原生都出现过 `1 calls`、`1 checks passed` | `src/i18n.js` 及其调用处 | `DesktopCopy.swift`、`Localizable.xcstrings`（应用与小组件） | 数量为 1 的标本 |
 
 <!-- menubar-cases:end -->
 
@@ -478,6 +505,7 @@ Popover 与 CLI 共用 `src/healthRecovery.js` 中的一份 resource/reason/acti
 `recovery` 页签。`health=` 可为 baseline、stateLive、scanLive、legacy、
 ownerUnknown、extensionStale、discoveryFailed、syncIncomplete、combined。
 
+健康页在检查名旁显示受影响数量，在展开说明首行显示本地化原因，例如「扩展库存 1」和「陈旧的扩展库存」。过期天数、数据库版本和 Hook 丢弃数已经写入说明。
 菜单栏只复制同步命令、诊断命令或不含破坏命令的安全前置步骤，从不在原型中执行恢复。
 CLI text 仍是单一英文逐字符输出；JSON 面板只展示设计已冻结的必需字段，最终容器仍由
 architecture 决定。语言开关只改变原型舞台与菜单栏。两端由同一稳定 token
@@ -485,7 +513,7 @@ architecture 决定。语言开关只改变原型舞台与菜单栏。两端由�
 `extension_fingerprint_update_failed` 与 `action_kind` 不得各自翻译或重命名。
 
 加 `healthProbe=1` 运行健康恢复交互检查。Popover probe 逐态进入 Health、核对 reason、
-安全动作数量、复制反馈与返回路径；CLI probe 逐态核对 text、required JSON fields 与共享 reason。
+数量角标、本地化说明、安全动作数量、复制反馈与返回路径；CLI probe 逐态核对 text、required JSON fields 与共享 reason。
 结果写入 `window.healthRecoveryProbeResult`，失败列表必须为空。不要与 `probe=1` 或
 `scanProbe=1` 同时运行。
 

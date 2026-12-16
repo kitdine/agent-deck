@@ -1,0 +1,19 @@
+{
+  "state": "unknown",
+  "unknown_reason": "time_missing",
+  "basis": "none",
+  "basis_at": null,
+  "confirmed_online_at": null,
+  "confirmation_source": null,
+  "first_seen_at": null,
+  "stale_after_days": 30,
+  "age_days": null,
+  "age_is_lower_bound": false,
+  "stale_at": null,
+  "last_update": {
+    "outcome": "failed",
+    "at": "2026-12-31T23:30:00Z",
+    "acquisition": "download",
+    "error_class": "network"
+  }
+}

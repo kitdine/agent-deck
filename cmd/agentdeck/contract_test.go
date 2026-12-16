@@ -419,7 +419,7 @@ func TestPriceOverrideGoldenUsesSnakeCaseInput(t *testing.T) {
 }
 
 func TestPriceOverrideImportsCatalogRules(t *testing.T) {
-	state, home := filepath.Join(t.TempDir(), "state"), t.TempDir()
+	home := t.TempDir()
 	oldHome := userHomeDir
 	userHomeDir = func() (string, error) { return home, nil }
 	t.Cleanup(func() { userHomeDir = oldHome })
@@ -437,53 +437,85 @@ func TestPriceOverrideImportsCatalogRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const version = "cli-catalog-fixture"
-	const catalogSource = "https://developers.openai.com/api/docs/pricing"
-	contents, err := json.Marshal(map[string]any{
-		"schema_version":  1,
-		"catalog_version": version,
-		"currency":        "USD",
-		"sources":         []map[string]string{{"url": catalogSource}},
-		"models":          json.RawMessage(`{"gpt-example":{"provider":"openai","effective_from":"2026-01-01T00:00:00Z","prices_per_million":{"input":"1"}}}`),
-		"pricing_rules":   rules,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixture := filepath.Join(t.TempDir(), "catalog.json")
-	if err := os.WriteFile(fixture, contents, 0600); err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range []struct {
+		count int
+		label string
+	}{
+		{1, "1 tariff rule"},
+		{2, "2 tariff rules"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			state := filepath.Join(t.TempDir(), "state")
+			version := fmt.Sprintf("cli-catalog-fixture-%d", tc.count)
+			fixtureRules := usage.PriceRuleSet{SchemaVersion: rules.SchemaVersion, Rules: append([]usage.PriceRule(nil), rules.Rules...)}
+			if tc.count == 2 {
+				second := rules.Rules[0]
+				second.ID = "cli-fixture-second"
+				second.Selector.Models = []string{"gpt-second"}
+				fixtureRules.Rules = append(fixtureRules.Rules, second)
+			}
+			const catalogSource = "https://developers.openai.com/api/docs/pricing"
+			fixtureRules, err := usage.DecodePriceRules(mustJSON(t, fixtureRules))
+			if err != nil {
+				t.Fatal(err)
+			}
+			contents, err := json.Marshal(map[string]any{
+				"schema_version":  1,
+				"catalog_version": version,
+				"currency":        "USD",
+				"sources":         []map[string]string{{"url": catalogSource}},
+				"models":          json.RawMessage(`{"gpt-example":{"provider":"openai","effective_from":"2026-01-01T00:00:00Z","prices_per_million":{"input":"1"}}}`),
+				"pricing_rules":   fixtureRules,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixture := filepath.Join(t.TempDir(), "catalog.json")
+			if err := os.WriteFile(fixture, contents, 0600); err != nil {
+				t.Fatal(err)
+			}
 
-	var stdout bytes.Buffer
-	if err := run([]string{"--state-dir", state, "--format", "json", "price", "override", "--file", fixture}, bytes.NewReader(nil), &stdout); err != nil {
-		t.Fatal(err)
-	}
-	assertNonNullJSONEnvelope(t, stdout.Bytes(), "price.override")
-	var envelope struct {
-		Data struct {
-			Version string `json:"version"`
-			Models  int    `json:"models"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(stdout.Bytes(), &envelope); err != nil || envelope.Data.Version != version || envelope.Data.Models != 1 {
-		t.Fatalf("catalog response = %#v, %v", envelope, err)
-	}
+			var stdout bytes.Buffer
+			if err := run([]string{"--state-dir", state, "--format", "json", "price", "override", "--file", fixture}, bytes.NewReader(nil), &stdout); err != nil {
+				t.Fatal(err)
+			}
+			assertNonNullJSONEnvelope(t, stdout.Bytes(), "price.override")
+			var envelope struct {
+				Data struct {
+					Version string `json:"version"`
+					Models  int    `json:"models"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &envelope); err != nil || envelope.Data.Version != version || envelope.Data.Models != 1 {
+				t.Fatalf("catalog response = %#v, %v", envelope, err)
+			}
 
-	ctx := context.Background()
-	db, err := store.Open(ctx, state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	service := usage.New(db, home)
-	persisted, err := service.CatalogPriceRules(ctx, version)
-	if err != nil || persisted == nil || !reflect.DeepEqual(persisted.Rules, rules.Rules) {
-		t.Fatalf("persisted rules = %#v, %v", persisted, err)
-	}
-	history, err := service.PriceHistory(ctx)
-	if err != nil || len(history) != 1 || history[0].Version != version || history[0].SourceKind != "official" || history[0].SourceURL != catalogSource {
-		t.Fatalf("catalog history = %#v, %v", history, err)
+			ctx := context.Background()
+			db, err := store.Open(ctx, state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			service := usage.New(db, home)
+			persisted, err := service.CatalogPriceRules(ctx, version)
+			if err != nil || persisted == nil || !reflect.DeepEqual(persisted.Rules, fixtureRules.Rules) {
+				t.Fatalf("persisted rules = %#v, %v", persisted, err)
+			}
+			history, err := service.PriceHistory(ctx)
+			if err != nil || len(history) != 1 || history[0].Version != version || history[0].SourceKind != "official" || history[0].SourceURL != catalogSource || int(history[0].TariffRules) != tc.count || history[0].TariffDigest == "" {
+				t.Fatalf("catalog history = %#v, %v", history, err)
+			}
+			wantText := fmt.Sprintf("%s · %s · %s\n", version, tc.label, history[0].TariffDigest)
+			for _, action := range []string{"history", "status"} {
+				stdout.Reset()
+				if err := run([]string{"--state-dir", state, "price", action}, bytes.NewReader(nil), &stdout); err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(stdout.String(), wantText) {
+					t.Errorf("price %s missing %q in %s", action, wantText, stdout.String())
+				}
+			}
+		})
 	}
 }
 
@@ -672,6 +704,50 @@ func TestPriceUpdateGoldenUsesInjectedTransport(t *testing.T) {
 	}
 }
 
+func TestPriceUpdateCoverageTextAndMachineMessage(t *testing.T) {
+	const valid = `{"cost":{"input":2,"output":10}}`
+	for _, tc := range []struct {
+		name, models, textCounts, machineCounts string
+	}{
+		{"one of each", `"gpt-5":` + valid + `,"gpt-4.1":"malformed"`,
+			"1 model, 1 OpenAI, 0 Anthropic, 1 invalid row", "1 models, 1 OpenAI, 0 Anthropic, 1 invalid rows"},
+		{"one model and two invalid rows", `"gpt-5":` + valid + `,"gpt-4.1":"malformed","gpt-4.0":"malformed"`,
+			"1 model, 1 OpenAI, 0 Anthropic, 2 invalid rows", "1 models, 1 OpenAI, 0 Anthropic, 2 invalid rows"},
+		{"two models and one invalid row", `"gpt-5":` + valid + `,"gpt-4.0":` + valid + `,"gpt-4.1":"malformed"`,
+			"2 models, 2 OpenAI, 0 Anthropic, 1 invalid row", "2 models, 2 OpenAI, 0 Anthropic, 1 invalid rows"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "models.dev.json")
+			body := `{"openai":{"models":{` + tc.models + `}}}`
+			if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			const prefix = "price update: models.dev catalog has insufficient first-party coverage ("
+			for _, format := range []string{"text", "json"} {
+				var stdout, stderr bytes.Buffer
+				args := []string{"--state-dir", filepath.Join(root, format), "--format", format, "price", "update", "--file", path}
+				if code := execute(args, bytes.NewReader(nil), &stdout, &stderr); code != 1 || stdout.Len() != 0 {
+					t.Fatalf("%s exit=%d stdout=%q stderr=%q", format, code, stdout.String(), stderr.String())
+				}
+				if format == "text" {
+					if want := prefix + tc.textCounts + ")\n"; stderr.String() != want {
+						t.Errorf("text stderr = %q, want %q", stderr.String(), want)
+					}
+					continue
+				}
+				var envelope output.Envelope
+				if err := json.Unmarshal(stderr.Bytes(), &envelope); err != nil {
+					t.Fatal(err)
+				}
+				if want := prefix + tc.machineCounts + ")"; envelope.Command != "price.update" || envelope.Error == nil || envelope.Error.Message != want {
+					t.Errorf("JSON stderr = %s, want price.update error message %q", stderr.String(), want)
+				}
+			}
+		})
+	}
+}
+
 func TestModelsDevCLIUsesSingleFormattedCost(t *testing.T) {
 	for _, tc := range []struct{ status, amount, want string }{
 		{"complete", "7158.695571795", "USD 7158.70"},
@@ -702,9 +778,9 @@ func TestModelsDevCLIUsesSingleFormattedCost(t *testing.T) {
 	stats := usageStatsTextFixture()
 	amount := "12.134"
 	stats.Totals.Pricing = &usage.PricingReport{
-		APIEquivalent:  usage.PricingAmount{Currency: "USD", Status: "partial", KnownAmount: &amount},
-		UnpricedModels: []string{"fixture-alpha\x1b[31m", "fixture-beta"},
+		APIEquivalent: usage.PricingAmount{Currency: "USD", Status: "partial", KnownAmount: &amount},
 	}
+	stats.UnpricedModels = []usage.StatsUnpricedModel{{Model: "fixture-alpha\x1b[31m"}, {Model: "fixture-beta"}}
 	var rendered bytes.Buffer
 	if err := renderUsageStatsWithOptions(&rendered, stats, usageTextRenderOptions{width: 100}); err != nil {
 		t.Fatal(err)

@@ -12,9 +12,59 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/activity"
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 var errAntigravityEventConflict = errors.New("conflicting Antigravity step evidence")
+
+// A candidate belongs to one preparation only. It is retained for the
+// exclusive transaction only when this read actually needs the peer.
+type usageProof struct {
+	round       *store.AntigravityProofRound
+	prior, peer *ingest.AntigravityProofRecord
+	change      ingest.AntigravityProofChange
+	candidate   *store.AntigravityProofCandidate
+}
+
+func (s *Service) usageProofInput(p *preparedSource) *ingest.AntigravityProofInput {
+	c, src := p.checkpoint, p.entry.source()
+	if s.ProofRound == nil || c.proofType != "blob" || c.session != p.state.session ||
+		c.changed < 0 || c.parserVersion == replayParserVersion {
+		return nil
+	}
+	row, ok := s.ProofRound.Store(ingest.AntigravityProofUsage).Row(src, c.identity, c.size, c.cursor, c.hash)
+	if !ok {
+		return nil
+	}
+	local, err := ingest.DecodeAntigravityProofRecord([]byte(c.proofBytes), row)
+	if err != nil || local == nil {
+		return nil
+	}
+	p.proof.prior = local
+	return &ingest.AntigravityProofInput{Local: local, LookupPeer: func(ctx context.Context) *ingest.AntigravityProofRecord {
+		p.proof.candidate = s.ProofRound.Prepare(ctx, ingest.AntigravityProofUsage, src)
+		// A failed peer can still be superseded. Check lending eligibility
+		// separately before admitting a borrow, never by a second lookup.
+		return p.proof.candidate.Target()
+	}}
+}
+
+// Called only inside the admitted publication transaction, after checking
+// the original row and merging the independently verified steps.
+func (s *Service) usageProofValue(p *preparedSource) ([]byte, error) {
+	if s.ProofRound == nil || p.entry.native == nil || p.proof.change.Action == ingest.AntigravityProofClear || p.cursor == 0 {
+		return nil, nil
+	}
+	row, ok := s.ProofRound.Store(ingest.AntigravityProofUsage).Row(p.entry.source(), p.entry.Identity, p.entry.Size, p.cursor, p.anchorHash)
+	if !ok || row.SessionID != p.state.session {
+		return nil, store.ErrAntigravityProofUnavailable
+	}
+	record, err := p.proof.change.Apply(row, p.proof.prior, p.proof.peer)
+	if err != nil {
+		return nil, err
+	}
+	return record.MarshalBinary()
+}
 
 // A legacy class:sub checkpoint has no proof of physical source ownership.
 func decodeAntigravityCursor(turn string) (key, class, intent string) {
@@ -29,6 +79,7 @@ func decodeAntigravityCursor(turn string) (key, class, intent string) {
 func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource, coordinator *ingest.Coordinator) error {
 	entry := p.entry
 	src := entry.source()
+	p.proof.round = s.ProofRound
 	checkpoint, err := loadUsageCheckpoint(ctx, s.Store.DB, entry.Path)
 	if err != nil {
 		return err
@@ -44,11 +95,13 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource, coo
 	if reuse && checkpoint.identity == entry.Identity && checkpoint.size == entry.Size &&
 		checkpoint.modified == entry.ModifiedAt && checkpoint.changed == entry.ChangedAt {
 		p.unchanged = true
-		return ingest.SourceFailure(src, ingest.Validate(src))
+		p.validateCaptured = func() error { return ingest.SourceFailure(src, ingest.Validate(src)) }
+		return p.validate()
 	}
 	prior := ingest.AntigravityCheckpoint{Identity: checkpoint.identity, CursorKey: priorKey}
 	if checkpoint.found {
 		prior.CommittedCursor, prior.CommittedPrefix = checkpoint.cursor, checkpoint.hash
+		prior.Proof = s.usageProofInput(p)
 	}
 	if reuse {
 		prior.Cursor, prior.Prefix = checkpoint.cursor, checkpoint.hash
@@ -103,6 +156,12 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource, coo
 	})
 	if err != nil {
 		return ingest.SourceFailure(src, err)
+	}
+	p.proof.change, p.proof.peer = capture.ProofChange, capture.ProofPeer
+	if capture.ProofPeer == nil {
+		p.proof.candidate = nil
+	} else if capture.ProofChange.Action == ingest.AntigravityProofBorrow && p.proof.candidate.Lender() == nil {
+		return ingest.SourceFailure(src, store.ErrAntigravityProofUnavailable)
 	}
 	if capture.Conflict {
 		p.r["native_conflicts"]++

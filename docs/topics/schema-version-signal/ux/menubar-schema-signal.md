@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-09-06
-updated: 2026-09-07
+updated: 2026-12-14
 ---
 
 # Menu-Bar Schema Signal — Surface
@@ -367,7 +367,7 @@ proportional caption text and no copy button:
 - **line 3** — the recovery, in prose, with no monospace and no copy button (D5).
 
 Lines 2 and 3 use the existing disclosure indentation
-(`padding(.leading, rowMinimumHeight)`) in that new branch. Do not put prose in
+(12 pt, the prototype's `.row-detail`) in that new branch. Do not put prose in
 `row.recovery`: that field remains a shell command and retains the monospaced
 `recoveryRow` and its copy button for checks such as `schema_outdated`.
 
@@ -544,29 +544,32 @@ behavior and not a new one.
 ### S1 — Health detail, at 420 pt, both languages
 
 Indexes `?state=schema&width=420` with the primary notice clicked, in each
-language.
+language. Since the 2026-12-14 ruling health rows carry no icon and no
+disclosure chevron; the status word is toned as the prototype's `tone-text-*`.
 
 ```
 ┌────────────────────────────────────────────────────────┐
-│ ‹ 返回                              运行状况           │
+│ ‹ 返回                            ⚠ 运行状况           │
 ├────────────────────────────────────────────────────────┤
-│ ✓ state_permissions                          正常      │
-│ ✓ state_lock                                 正常      │
-│ ⛔ database                                  失败   ⌄  │
+│ state_permissions                            正常      │
+│ state_lock                                   正常      │
+│ database                                     失败      │
 │      数据库版本 999 · 此应用支持 23                    │
 │      升级 AgentDeck 后才能打开该数据库                 │
-│ 这些检查来自 agentdeck doctor。                        │
+│ 这些检查来自 agentdeck doctor，可在终端运行以          │
+│ 查看修复建议。                                         │
 └────────────────────────────────────────────────────────┘
 
 ┌────────────────────────────────────────────────────────┐
-│ ‹ Back                                 Health          │
+│ ‹ Back                               ⚠ Health          │
 ├────────────────────────────────────────────────────────┤
-│ ✓ state_permissions                            OK      │
-│ ✓ state_lock                                   OK      │
-│ ⛔ database                                Failed   ⌄  │
+│ state_permissions                              OK      │
+│ state_lock                                     OK      │
+│ database                                   Failed      │
 │      Database version 999 · this app supports 23       │
 │      Upgrade AgentDeck to open this database           │
-│ These checks come from agentdeck doctor.               │
+│ These checks come from agentdeck doctor; run it in a   │
+│ terminal for the recovery steps.                       │
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -663,7 +666,7 @@ not a preference.
 
 ```
 ┌────────────────────────────────────────────────────────┐
-│ ‹ 返回                              运行状况           │
+│ ‹ 返回                            ⚠ 运行状况           │
 ├────────────────────────────────────────────────────────┤
 │ ✓ state_permissions                          正常      │
 │ ✓ state_lock                                 正常      │
@@ -673,11 +676,12 @@ not a preference.
 │ ⛔ database                                  失败   ⌄  │
 │      数据库版本 999 · 此应用支持 23                    │
 │      升级 AgentDeck 后才能打开该数据库                 │
-│ 这些检查来自 agentdeck doctor。                        │
+│ 这些检查来自 agentdeck doctor，可在终端运行以          │
+│ 查看修复建议。                                         │
 └────────────────────────────────────────────────────────┘
 
 ┌────────────────────────────────────────────────────────┐
-│ ‹ Back                                 Health          │
+│ ‹ Back                               ⚠ Health          │
 ├────────────────────────────────────────────────────────┤
 │ ✓ state_permissions                            OK      │
 │ ✓ state_lock                                   OK      │
@@ -687,7 +691,8 @@ not a preference.
 │ ⛔ database                                Failed   ⌄  │
 │      Database version 999 · this app supports 23       │
 │      Upgrade AgentDeck to open this database           │
-│ These checks come from agentdeck doctor.               │
+│ These checks come from agentdeck doctor; run it in a   │
+│ terminal for the recovery steps.                       │
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -735,8 +740,13 @@ depends on data the contract does not carry.
   (`MenuBarSurfaceView.swift:552`), with disclosure content outside it. The
   intended expanded-row order is name, status, cause, recovery; D9's separate
   row reads name, status, cause. Preserve an operable disclosure control and
-  expanded/collapsed state without duplicate speech. This is an implementation
-  requirement, not a claim about today's VoiceOver behavior; verify it on device.
+  expanded/collapsed state without duplicate speech. The Health rows are native
+  `DisclosureGroup`s (one `AXDisclosureTriangle` with `AXPress` each; see
+  [pricing menu-bar design](../../codex-auto-review-pricing/ux/menubar.md)), not a button wrapped in an
+  accessibility representation. This is an implementation requirement, not a
+  claim about today's VoiceOver behavior; verify it on device.
+- The `⚠` beside the Health title in the drawings above stands because each shows
+  a check that does not pass; with every check passing the title has no icon.
 - The tab marks keep `panelUnavailableMark`, so an assistive reader is told a
   panel is unavailable and the notice above tells it why.
 - The menu-bar item's accessibility label becomes `badgedSchemaSignal`, ranked

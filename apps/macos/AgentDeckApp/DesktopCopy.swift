@@ -13,6 +13,7 @@ enum DesktopCopy {
 	static let schemaSignalSwitchUnavailable = "Switching is unavailable while AgentDeck is older than its database"
 	static let badgedSchemaSignal = "AgentDeck — older than its database"
 	static let schemaSignalHookDropped = "%1$lld Hook deliveries were dropped while this AgentDeck could not open its database"
+	static let schemaSignalHookDroppedOne = "%1$lld Hook delivery was dropped while this AgentDeck could not open its database"
 
 	// Surface and qualifier copy.
 	static let loading = "Loading…"
@@ -21,6 +22,30 @@ enum DesktopCopy {
 	static let scanImporting = "Importing"
 	static let scanStatistics = "Calculating statistics"
 	static let scanFinished = "Scan finished"
+
+	struct UsageRoundNotice: Equatable {
+		let scope: String
+		let result: String
+		let detail: String?
+
+		init?(malformed: Int64, hasSourceIssues: Bool) {
+			guard malformed > 0 else { return nil }
+			// Use the App's display language even when the regional format differs.
+			let language = DesktopLocale.override ?? Bundle.main.preferredLocalizations.first
+			let chinese = language?.hasPrefix("zh") == true
+			let count = malformed.formatted(.number.locale(Locale(identifier: chinese ? "zh-Hans" : "en-US")))
+			if chinese {
+				scope = "本轮用量扫描 · 所有客户端合计"
+				result = "跳过了 \(count) 条格式损坏的记录"
+				detail = hasSourceIssues ? "部分来源未能读取，仅统计本轮已返回的记录。" : nil
+			} else {
+				scope = "This usage scan · All clients combined"
+				result = malformed == 1 ? "Skipped \(count) malformed record" : "Skipped \(count) malformed records"
+				detail = hasSourceIssues ? "Some sources couldn’t be read. Only reported counts are included." : nil
+			}
+		}
+	}
+
 	static let offline = "Cannot reach the AgentDeck helper"
 	static let failing = "Data could not be read"
 	static let partial = "Some data unavailable"
@@ -54,9 +79,9 @@ enum DesktopCopy {
 	static let period30d = "30D"
 	static let pricingExecutionTiers = "Execution tiers"
 	static let pricingUnknownTier = "Unknown tier"
-	static let sourceCoveragePartial = "Collected usage · source coverage is partial"
-	static let sourceCoverageUnknown = "Stored usage · source coverage is unknown"
-	static let sourceUpdatePending = "Stored usage · source updates are pending"
+	static let sourceCoveragePartial = "Usage shows the data collected so far. No action is needed while collection continues."
+	static let sourceCoverageUnknown = "Usage shows stored data because source coverage could not be confirmed. Check AgentDeck diagnostics if you expected more data."
+	static let sourceUpdatePending = "Usage shows stored data while source updates are pending. No action is needed while the updates finish."
 
 	// Panels.
 	static let freshnessJustNow = "Updated just now"
@@ -73,19 +98,26 @@ enum DesktopCopy {
 	static let heroPeriod30d = "30 Days"
 	static let heroToken = "Token"
 	static let heroCalls = "calls"
+	static let heroCallOne = "call"
 	static let heroSessions = "sessions"
+	static let heroSessionOne = "session"
 	static let heroProjects = "projects"
+	static let heroProjectOne = "project"
 	static let heroUnavailable = "Open AgentDeck to refresh"
 	static let heroPreparing = "Preparing this date window"
 	static let panelPreparing = "Data for this date window will appear when ready"
 	static let moneyAbout = "About this amount"
 	static let moneyPartial = "%lld calls are not in this amount"
+	static let moneyPartialOne = "%lld call is not in this amount"
 	static let moneyNone = "No amount is available yet"
-	static let moneyModelWithoutPrice = "Model without a price"
-	static let moneyPartlyUnpriced = "Some calls have no price"
+	static let moneyModelWithoutPrice = DesktopPricingReason.unresolved.shortKey
+	static let moneyPartlyUnpriced = DesktopPricingReason.component.shortKey
+	static let moneyModelNotConfirmed = DesktopPricingReason.unconfirmed.shortKey
+	static let moneyExperimentalModel = DesktopPricingReason.experimental.shortKey
 	static let moneyModelNoPrice = "No price for this model"
 	static let trendTitle = "Trend"
 	static let trendCalls = "%lld calls"
+	static let trendCallOne = "%lld call"
 	static let chipAveragePerDay = "Avg / day"
 	static let chipPeak = "Peak"
 	static let chipCacheHit = "Cache hit"
@@ -93,6 +125,7 @@ enum DesktopCopy {
 	static let listHintAmount = "Amount %@"
 	static let listHintAmountShare = "Amount %1$@ · %2$@"
 	static let listHintCalls = "%@ calls in this row"
+	static let listHintCallOne = "%@ call in this row"
 	static let listHintCacheWrite = "Includes 1 h %@"
 	static let modelUnknown = "Unknown model"
 	static let breakdownUnavailable = "Unavailable for this period"
@@ -119,6 +152,7 @@ enum DesktopCopy {
 	static let rhythmLateNight = "Late night"
 	static let rhythmWeekend = "Weekend"
 	static let rhythmDays = "%lld days"
+	static let rhythmDayOne = "%lld day"
 	static let calendarTitle = "Last 90 days"
 	static let healthFailedOne = "%@ needs attention"
 	static let healthFailedMany = "%1$@ and %3$lld more need attention"
@@ -128,11 +162,13 @@ enum DesktopCopy {
 	static let sessionsRecent = "Recent"
 	static let sessionsDuration = "Duration"
 	static let sessionsMoreProjects = "%lld more projects"
+	static let sessionsMoreProjectOne = "%lld more project"
 	static let sessionsProjectCountOne = "%lld session"
 	static let sessionScopeAbout = "About session scope"
 	static let sessionScopeNote = "Filters sessions and work signals only. Usage and cost always include every session."
 	static let sessionScopeProjectsNote = "Projects are distinct within this scope"
 	static let sessionScopeUnknownIncluded = "%lld sessions with unconfirmed origin stay in Work"
+	static let sessionScopeUnknownIncludedOne = "%lld session with unconfirmed origin stays in Work"
 	static let sessionScopePartial = "Some origin metadata is missing; those sessions stay in Work"
 	static let sessionScopeOverride = "Includes manually classified sessions"
 	static let sessionScopeSourceUnavailable = "Origin metadata unavailable; unconfirmed sessions stay in Work"
@@ -144,6 +180,7 @@ enum DesktopCopy {
 	static let sessionScopeLegacy = "Update AgentDeck to show sessions by scope"
 	static let sessionScopeDefaultUnknown = "Open Settings (⌘,) to read the default session scope"
 	static let sessionScopeMissingDuration = "%lld sessions have no recorded duration and are not counted"
+	static let sessionScopeMissingDurationOne = "%lld session has no recorded duration and is not counted"
 	static let sessionScopeEmptyWork = "No work sessions"
 	static let sessionScopeEmptyAuxiliary = "No auxiliary sessions"
 	static let sessionScopeEmptyAll = "No sessions"
@@ -218,6 +255,7 @@ enum DesktopCopy {
 	static let sessionsMetricMedian = "median"
 	static let sessionsTopFile = "Most touched"
 	static let sessionsToolCalls = "Tool calls"
+	static let sessionsToolCall = "Tool call"
 	static let sessionsTopMCPServer = "Top MCP server"
 	static let sessionsToolBash = "Bash"
 	static let sessionsToolRead = "Read"
@@ -244,6 +282,7 @@ enum DesktopCopy {
 	// Aliases of keys already in the inventory: one catalog key, one entry.
 	static let sessionOriginUnavailable = quotaUnavailable
 	static let sessionScopeAnnouncement = "%1$@ · %2$lld sessions"
+	static let sessionScopeAnnouncementOne = "%1$@ · %2$lld session"
 	static let sessionOriginBack = "Back to sessions"
 	static let sessionOriginReason = "Reason"
 	static let sessionOriginRuleVersion = "Rule version"
@@ -271,9 +310,10 @@ enum DesktopCopy {
 	// Notice strip and health detail.
 	static let healthNotice = "%lld checks not passing"
 	static let healthPassed = "%lld checks passed"
+	static let healthPassedOne = "%lld check passed"
 	static let healthTitle = "Health"
 	static let healthBack = "Back"
-	static let healthSource = "These checks come from agentdeck doctor."
+	static let healthSource = "These checks come from agentdeck doctor; run it in a terminal for the recovery steps."
 	static let healthStatusOK = "OK"
 	static let healthStatusWarning = "Warning"
 	static let healthStatusFailed = "Failed"
@@ -315,6 +355,7 @@ enum DesktopCopy {
 		"usage": "Usage index",
 		"usage_sources": "Usage sources",
 		"prices": "Price catalog",
+		"price_freshness": "Price catalog age",
 		"price_provenance": "Price provenance",
 		"unpriced_models": "Unpriced models",
 		"model_not_recorded": "Usage without a model name",
@@ -322,11 +363,45 @@ enum DesktopCopy {
 		"launchservices": "App registration",
 	]
 	static let healthNoticeStale = "Extension inventory is out of date"
+	static let priceHealthConfirmed = "The price catalog was last confirmed online %1$lld days ago"
+	static let priceHealthConfirmedOne = "The price catalog was last confirmed online 1 day ago"
+	static let priceHealthConfirmedToday = "The price catalog was confirmed online within the last 24 hours"
+	static let priceHealthUnconfirmed = "This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and is at least %1$lld days old"
+	static let priceHealthUnconfirmedOne = "This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and is at least 1 day old"
+	static let priceHealthUnconfirmedToday = "This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and was first seen here less than a day ago"
+	static let priceHealthStale = "%1$@, which is over 30 days."
+	static let priceHealthCurrent = "%1$@, still within 30 days."
+	static let priceHealthMissing = "The price catalog has no usable recorded time, so its age cannot be computed."
+	static let priceHealthFutureConfirmed = "The price catalog's last online confirmation is later than this Mac's clock, so its age cannot be computed."
+	static let priceHealthFutureUnconfirmed = "The time this catalog was first seen on this Mac is later than this Mac's clock, so its age cannot be computed."
+	static let priceHealthFailure = "The last update failed on %1$@; the current catalog is unchanged."
+	static let priceHealthFailureNoTime = "The last update failed, and the record has no time for it; the current catalog is unchanged."
+	static let priceHealthFailureDate = "MMM d, HH:mm"
+	static let priceHealthFailureDateWithYear = "MMM d, yyyy, HH:mm"
+	static let priceHealthRetryCurrent = "Run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this failure note goes away after it succeeds."
+	static let priceHealthCheckClockAfterFailure = "Check the system clock, then run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this check clears after it succeeds."
+	static let priceHealthCheckClock = "Check the system clock, then run agentdeck price update in a terminal to confirm the catalog again; this check clears after it succeeds."
+	static let priceHealthUpdate = "Run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this check clears after it succeeds."
+	static let priceHealthEffect = "Only that command contacts the network; health checks and the menu bar read local records only."
+	static let priceHealthCopyUpdate = "Copy update command"
 	static let healthNoticeIncomplete = "Inventory updated, but its scan fingerprint did not"
 	static let healthCauseStateLive = "Another AgentDeck state operation is still running."
 	static let healthCauseScanLive = "Another AgentDeck scan is still running."
 	static let healthEffectStale = "Updates only AgentDeck's derived extension inventory and scan fingerprint; client configuration and installed extensions stay unchanged."
 	static let healthEffectIncomplete = "Client configuration did not change, and inventory was not rolled back."
+	// Guidance for a check that doctor could not give a runnable command. It is
+	// prose: the row shows no command and no copy button.
+	static let healthNextGateSwitch = "Run agentdeck provider use in a terminal for the provider you intend to use."
+	static let healthNextGateUnreadable = "Check the permissions of AgentDeck's state directory, then switch to the provider you intend to use again."
+	static let healthNextCredential = "Add a credential for each provider that lacks one, giving its endpoint and clients."
+	static let healthNextDrift = "Check the client configuration file, then switch to the provider you intend to use again."
+	static let healthCodeNextKeys: [String: String] = [
+		"project_attribution_gate_missing": healthNextGateSwitch,
+		"project_attribution_gate_stale": healthNextGateSwitch,
+		"project_attribution_gate_unreadable": healthNextGateUnreadable,
+		"credential_missing": healthNextCredential,
+		"provider_config_drift": healthNextDrift,
+	]
 	// Installation diagnostics put these classifications in code; reason holds
 	// the installation cause or affected client list, not a copy lookup key.
 	static let healthCodeCauseKeys: [String: String] = [
@@ -358,6 +433,7 @@ enum DesktopCopy {
 		"rollout_truncated_or_empty": "The file is incomplete or empty.",
 		"rollout_limit_exceeded": "The file exceeds the size limit.",
 		"source_permission_denied": "AgentDeck has no permission to read it.",
+		"source_proof_unverifiable": "AgentDeck couldn’t verify the database connection. Antigravity sources were skipped this scan and will be retried automatically.",
 		"source_changed": "The file changed during the scan.",
 		"source_disappeared": "The file disappeared during the scan.",
 	]
@@ -416,10 +492,12 @@ enum DesktopCopy {
 	static let warningProviderCandidatesUnavailable = "Provider switch options could not be read"
 	static let warningUsageUnavailable = "Usage data could not be read"
 	static let warningSessionsUnavailable = "Session data could not be read"
+	static let warningWorkSignalsUnavailable = "Some activity, workflow, and tool usage details could not be loaded. Refresh to try again."
+	static let warningSubscriptionUnavailable = "Subscription and quota details could not be loaded. Refresh to try again."
 	static let warningHealthUnavailable = "Health checks could not be run"
-	static let warningStateCloseFailed = "AgentDeck state did not close cleanly"
-	static let warningSessionsCloseFailed = "The session index did not close cleanly"
-	static let warningUnknown = "Unrecognized warning · %@"
+	static let warningStateCloseFailed = "AgentDeck state did not close cleanly. The data already loaded is still shown. If this persists, check AgentDeck diagnostics."
+	static let warningSessionsCloseFailed = "The session index did not close cleanly. The sessions already loaded are still shown. If this persists, check AgentDeck diagnostics."
+	static let warningUnknown = "Some snapshot details may be unavailable. If this persists after refreshing, check AgentDeck diagnostics."
 
 	// Footer and provider switching.
 	static let footerProviders = "Providers"
@@ -430,6 +508,7 @@ enum DesktopCopy {
 	static let switchNow = "NOW"
 	static let switchReady = "Available"
 	static let switchChooseTarget = "%lld targets"
+	static let switchChooseTargetOne = "%lld target"
 	static let switchDirect = "direct"
 	static let switchWrapper = "wrapper"
 	static let switchConfirmDirect = "Switch %1$@ to %2$@, directly?"
@@ -566,6 +645,7 @@ enum DesktopCopy {
 	static let originOverridesSummaryUnavailable = "Override list unavailable"
 	static let originOverridesSummaryNone = "Correct individual sessions that were detected wrongly"
 	static let originOverridesSummaryCount = "%lld sessions classified manually"
+	static let originOverridesSummaryCountOne = "%lld session classified manually"
 	static let originOverridesSummaryUnmatched = ", %lld not applied"
 	static let originManualSaving = "Setting %1$@ to %2$@…"
 	static let originManualClearing = "Removing the manual classification of %@…"
@@ -621,6 +701,7 @@ enum DesktopCopy {
 	static let originCodexName = "Codex background"
 	static let originCodexOwnership = "Inferred auxiliary: %1$lld · OTel-owned: %2$lld"
 	static let originCodexRecords = "%lld background session records"
+	static let originCodexRecord = "%lld background session record"
 	static let originCodexReceiverOff = "No records · OTel capture is off (see Live usage)"
 	static let originCodexNoRecords = "No records · capture is on, no background session yet"
 	static let originCodexReceiverUnknown = "No records · capture state unknown"
@@ -797,7 +878,7 @@ enum DesktopCopy {
 		sessionScopeEmptyAll,
 		sessionScopeEmptyAuxiliary,
 		sessionScopeEmptyWork,
-		sessionScopeMissingDuration,
+		sessionScopeMissingDuration, sessionScopeMissingDurationOne,
 		sessionScopeDefaultUnknown,
 		sessionScopeLegacy,
 		sessionScopeUnavailable,
@@ -808,12 +889,12 @@ enum DesktopCopy {
 		sessionScopeSourceUnavailable,
 		sessionScopeOverride,
 		sessionScopePartial,
-		sessionScopeUnknownIncluded,
+		sessionScopeUnknownIncluded, sessionScopeUnknownIncludedOne,
 		sessionScopeProjectsNote,
 		sessionScopeNote,
 		sessionScopeAbout,
 		sessionsProjectCountOne,
-		sessionsMoreProjects,
+		sessionsMoreProjects, sessionsMoreProjectOne,
 		sessionsDuration,
 		sessionsRecent,
 		sessionsCount,
@@ -822,7 +903,7 @@ enum DesktopCopy {
 		healthFailedMany,
 		healthFailedOne,
 		calendarTitle,
-		rhythmDays,
+		rhythmDays, rhythmDayOne,
 		rhythmWeekend,
 		rhythmLateNight,
 		rhythmStreak,
@@ -848,27 +929,27 @@ enum DesktopCopy {
 		breakdownUnavailable,
 		modelUnknown,
 		listHintCacheWrite,
-		listHintCalls,
+		listHintCalls, listHintCallOne,
 		listHintAmountShare,
 		listHintAmount,
 		listHintTokens,
 		chipCacheHit,
 		chipPeak,
 		chipAveragePerDay,
-		trendCalls,
+		trendCalls, trendCallOne,
 		trendTitle,
 		moneyModelNoPrice,
-		moneyPartlyUnpriced,
+		moneyPartlyUnpriced, moneyModelNotConfirmed, moneyExperimentalModel,
 		moneyModelWithoutPrice,
 		moneyNone,
-		moneyPartial,
+		moneyPartial, moneyPartialOne,
 		moneyAbout,
 		panelPreparing,
 		heroPreparing,
 		heroUnavailable,
-		heroProjects,
-		heroSessions,
-		heroCalls,
+		heroProjects, heroProjectOne,
+		heroSessions, heroSessionOne,
+		heroCalls, heroCallOne,
 		heroToken,
 		heroPeriod30d,
 		heroPeriod7d,
@@ -882,7 +963,7 @@ enum DesktopCopy {
 		hourRangeShort,
 		listLess,
 		freshnessJustNow,
-		schemaSignalNotice, schemaSignalCause, schemaSignalRecovery, schemaSignalSectionUnavailable, schemaSignalFooter, schemaSignalSwitchUnavailable, badgedSchemaSignal, schemaSignalHookDropped,
+		schemaSignalNotice, schemaSignalCause, schemaSignalRecovery, schemaSignalSectionUnavailable, schemaSignalFooter, schemaSignalSwitchUnavailable, badgedSchemaSignal, schemaSignalHookDropped, schemaSignalHookDroppedOne,
 		loading, scanWaiting, scanChecking, scanImporting, scanStatistics, scanFinished,
 		offline, failing, partial, emptyToday, emptySnapshot,
 		freshnessLastUpdated, retry, refreshNow, refreshTimedOut,
@@ -926,14 +1007,14 @@ enum DesktopCopy {
 		sessionsActivityConversation, sessionsActivityDelegation,
 		sessionsFirstEdit, sessionsFilesTouched, sessionsRetries,
 		sessionsRetriesNote, sessionsEditsPerSession, sessionsMetricMedian,
-		sessionsTopFile, sessionsToolCalls, sessionsTopMCPServer,
+		sessionsTopFile, sessionsToolCalls, sessionsToolCall, sessionsTopMCPServer,
 		sessionsToolBash, sessionsToolRead, sessionsToolEdit, sessionsToolMCP,
 		sessionsToolOther, sessionsSubFeature, sessionsSubRefactoring,
 		sessionsSubTesting, sessionsSubMaintenance, sessionsSubInvestigation,
 		sessionsSubRepair, sessionsSubExploration, sessionsSubBrainstorming,
 		sessionsSubPlanning, sessionsSubagent, sessionsSubWorkflow,
 		sessionScopeTitle, sessionScopeWork, sessionScopeAuxiliary, sessionClassUnknown,
-		sessionScopeAnnouncement, sessionOriginBack,
+		sessionScopeAnnouncement, sessionScopeAnnouncementOne, sessionOriginBack,
 		sessionReasonDefaultWork, originTUIInference, originExecDefault, sessionOriginReason,
 		sessionOriginRuleVersion, sessionOriginOverride, sessionOriginOverrideRevision,
 		sessionOriginOverrideUnmatched,
@@ -943,23 +1024,29 @@ enum DesktopCopy {
 		rhythmTitle,
 		rhythmHourOfWeek,
 		rhythmActiveValue, rhythmCell,
-		healthNotice, healthPassed, healthTitle, healthBack, healthSource, healthStatusOK,
+		healthNotice, healthPassed, healthPassedOne, healthTitle, healthBack, healthSource, healthStatusOK,
 		healthStatusWarning, healthStatusFailed, healthCopyRecovery, healthCopied,
 		healthCopySync, healthCopyDiagnostic, healthCopySafety,
 		healthUnknownCheck, healthAffectedCount,
 		healthNoticeStale, healthNoticeIncomplete, healthCauseStateLive, healthCauseScanLive,
+		priceHealthConfirmed, priceHealthConfirmedOne, priceHealthConfirmedToday,
+		priceHealthUnconfirmed, priceHealthUnconfirmedOne, priceHealthUnconfirmedToday,
+		priceHealthStale, priceHealthCurrent, priceHealthMissing, priceHealthFutureConfirmed, priceHealthFutureUnconfirmed,
+		priceHealthFailure, priceHealthFailureNoTime, priceHealthFailureDate, priceHealthFailureDateWithYear,
+		priceHealthRetryCurrent, priceHealthCheckClock, priceHealthCheckClockAfterFailure, priceHealthUpdate, priceHealthEffect, priceHealthCopyUpdate,
 		healthEffectStale, healthEffectIncomplete,
 		healthSourceLocation, healthSourceReason, healthAntigravityOwnerCause, healthMixedOwnerCause,
-	] + Array(healthSourceLocationKeys.values) + Array(healthSourceReasonKeys.values)
+		healthNextGateSwitch, healthNextGateUnreadable, healthNextCredential, healthNextDrift,
+	] + PricingMappingHoverCopy.keys + Array(healthSourceLocationKeys.values) + Array(healthSourceReasonKeys.values)
 		+ sessionProjectLabels + Array(healthCheckNameKeys.values) + Array(healthCodeCauseKeys.values) + Array(healthManagedClientKeys.values) + Array(healthReasonKeys.values) + Array(healthCauseKeys.values) + Array(healthNextKeys.values) + Array(healthPrerequisiteKeys.values) + [
 		noticeMore,
 		warningProviderUnavailable, warningProviderCandidatesUnavailable,
 		warningUsageUnavailable, warningSessionsUnavailable,
-		warningHealthUnavailable, warningStateCloseFailed,
+		warningHealthUnavailable, warningStateCloseFailed, warningWorkSignalsUnavailable, warningSubscriptionUnavailable,
 		warningSessionsCloseFailed, warningUnknown,
 		footerProviders, footerProviderUnavailable, switchingUnavailable,
 		switchNoOptions, switchMenuTitle, switchNow, switchReady,
-		switchChooseTarget, switchDirect, switchWrapper,
+		switchChooseTarget, switchChooseTargetOne, switchDirect, switchWrapper,
 		switchConfirmDirect, switchConfirmWrapper, switchConfirmCredentialDirect,
 		switchConfirmCredentialWrapper, switchConfirm, switchCancel,
 		switchDismiss, switchInFlight, switchOptionBlocked, switchFailed,
@@ -986,7 +1073,7 @@ enum DesktopCopy {
 		originStillUnknown, originConflict, originNoChange, originReplayed, originInvalidRequest, originPermissionWarning,
 		originLockedByManual, originLockedByDefault, originRequestLabel, originActionReadAgain, originActionCheckResult,
 		originActionCheckAgain, originActionRetryOriginal, originActionLoadLatest, originManualTitle, originManage,
-		originOverridesSummaryUnavailable, originOverridesSummaryNone, originOverridesSummaryCount,
+		originOverridesSummaryUnavailable, originOverridesSummaryNone, originOverridesSummaryCount, originOverridesSummaryCountOne,
 		originOverridesSummaryUnmatched, originManualSaving, originManualClearing, originManualNotSaved,
 		originManualReloaded, originManualSaved, originManualCleared, originManualPublicationPending,
 		originSheetDescription, originSheetCoreUnavailable, originFindTitle, originSessionID, originFind, originFindHelp,
@@ -997,7 +1084,7 @@ enum DesktopCopy {
 		originShowLabel, originPage, originPreviousPage, originNextPage, originDone, originDetectionTitle,
 		originDetectionNote, originSourceAvailableVersion, originSourceNotConfigured,
 		originSourceVersionUnsupported, originSourceDisabled,  originSourceConfigUnreadable,
-		originSourceCoreUnavailable, originSourceReasonUnknown, originCodexOwnership, originCodexRecords,
+		originSourceCoreUnavailable, originSourceReasonUnknown, originCodexOwnership, originCodexRecords, originCodexRecord,
 		originCodexReceiverOff, originCodexNoRecords, originCodexReceiverUnknown, originSourcesUnavailable,
 		 originSourceNoteCore,
 		settingsGroupQuota, settingsQuotaProbe, settingsQuotaProbeHint,
@@ -1066,6 +1153,132 @@ func t(_ key: String) -> String {
 
 func t(_ key: String, _ arguments: any CVarArg...) -> String {
 	String(format: t(key), locale: DesktopLocale.current, arguments: arguments)
+}
+
+enum PricingMappingHoverCopy {
+	static let unconfirmed = "No source confirms the model; these calls are unpriced"
+	static let unconfirmedRemainder = "No source confirms the model for the other calls"
+	static let experimental = "Experimental model, no published price"
+
+	static let keys = [
+		unconfirmed, unconfirmedRemainder, experimental,
+		"%lld call priced as %@", "%lld calls priced as %@",
+		"%lld call confirmed as %@, which has no catalog price", "%lld calls confirmed as %@, which has no catalog price",
+		"%lld call confirmed as %@: %@", "%lld calls confirmed as %@: %@",
+		"%lld priced", "%lld without a catalog price", "%lld missing other price components", ", ",
+		"Basis: vendor-confirmed model on the %@, %@", "Basis: the model each response reported, for those responses only",
+		"%lld more mapping", "%lld more mappings", "MMM d", "MMM d, yyyy", "%@ – %@",
+		DesktopPricingMappingScopeV1.channelSeparator, "official %@", "personal subscription", "route", "routes",
+	]
+
+	static func lines(_ groups: [DesktopPricingMappingV1], now: Date) -> [String] {
+		let ordered = DesktopPricingMappingV1.ordered(groups)
+		var lines = ordered.prefix(3).flatMap { group -> [String] in
+			let headline = head(group)
+			if group.isResponseFact {
+				return [headline, t("Basis: the model each response reported, for those responses only")]
+			}
+			guard let scope = group.scope, let range = dateRange(group, now: now) else { return [headline] }
+			return [headline, t("Basis: vendor-confirmed model on the %@, %@", scope.label(localized: t, route: true), range)]
+		}
+		let more = ordered.count - 3
+		if more > 0 {
+			lines.append(t(more == 1 ? "%lld more mapping" : "%lld more mappings", Int64(more)))
+		}
+		return lines
+	}
+
+	private static func head(_ group: DesktopPricingMappingV1) -> String {
+		let n = group.calls
+		if group.pricedCalls == n {
+			return t(n == 1 ? "%lld call priced as %@" : "%lld calls priced as %@", n, group.resolvedModel)
+		}
+		if group.rateMissingCalls == n {
+			return t(n == 1 ? "%lld call confirmed as %@, which has no catalog price" : "%lld calls confirmed as %@, which has no catalog price",
+				n, group.resolvedModel)
+		}
+		let counts = [
+			(group.pricedCalls, "%lld priced"), (group.rateMissingCalls, "%lld without a catalog price"),
+			(group.otherUnpricedCalls, "%lld missing other price components"),
+		].compactMap { count, key in count > 0 ? t(key, count) : nil }
+		return t(n == 1 ? "%lld call confirmed as %@: %@" : "%lld calls confirmed as %@: %@",
+			n, group.resolvedModel, counts.joined(separator: t(", ")))
+	}
+
+	private static func dateRange(_ group: DesktopPricingMappingV1, now: Date) -> String? {
+		guard let from = group.fromDate, let until = group.untilDate else { return nil }
+		var calendar = Calendar(identifier: .gregorian)
+		calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+		let formatter = DateFormatter()
+		formatter.locale = Locale(identifier: "en_US_POSIX")
+		formatter.calendar = calendar
+		formatter.timeZone = calendar.timeZone
+		formatter.dateFormat = "yyyy-MM-dd"
+		guard let start = formatter.date(from: from), let end = formatter.date(from: until) else { return nil }
+		let year = calendar.component(.year, from: now)
+		let withYear = calendar.component(.year, from: start) != year || calendar.component(.year, from: end) != year
+		formatter.dateFormat = t(withYear ? "MMM d, yyyy" : "MMM d")
+		let first = formatter.string(from: start)
+		return from == until ? first : t("%@ – %@", first, formatter.string(from: end))
+	}
+}
+
+struct PriceFreshnessHealthCopy {
+	let cause: String
+	let failure: String?
+	let next: String
+	let effect = t(DesktopCopy.priceHealthEffect)
+
+	init?(check: DesktopHealthCheckV1, now: Date, timeZone: TimeZone) {
+		guard check.name == "price_freshness", let reason = check.reason else { return nil }
+		let failed = reason == "price_update_failed"
+			|| (check.code == "price_catalog_age_unknown" && check.lastUpdateOutcome == "failed")
+		let lowerBound = check.ageBasis == "content_lower_bound"
+		switch reason {
+		case "price_catalog_time_missing":
+			cause = t(DesktopCopy.priceHealthMissing)
+		case "price_catalog_time_in_future":
+			cause = t(lowerBound ? DesktopCopy.priceHealthFutureUnconfirmed : DesktopCopy.priceHealthFutureConfirmed)
+		case "price_catalog_stale", "price_catalog_unconfirmed", "price_update_failed":
+			let days = check.count ?? 0
+			let age: String
+			switch (lowerBound, days) {
+			case (true, 0): age = t(DesktopCopy.priceHealthUnconfirmedToday)
+			case (true, 1): age = t(DesktopCopy.priceHealthUnconfirmedOne)
+			case (true, _): age = t(DesktopCopy.priceHealthUnconfirmed, Int64(days))
+			case (false, 0): age = t(DesktopCopy.priceHealthConfirmedToday)
+			case (false, 1): age = t(DesktopCopy.priceHealthConfirmedOne)
+			case (false, _): age = t(DesktopCopy.priceHealthConfirmed, Int64(days))
+			}
+			cause = t(check.status == "warning" ? DesktopCopy.priceHealthStale : DesktopCopy.priceHealthCurrent, age)
+		default:
+			return nil
+		}
+		failure = failed ? Self.failureText(check.lastUpdateAt, now: now, timeZone: timeZone) : nil
+		if check.status == "ok" {
+			next = t(DesktopCopy.priceHealthRetryCurrent)
+		} else if reason == "price_catalog_time_in_future" {
+			next = t(failed ? DesktopCopy.priceHealthCheckClockAfterFailure : DesktopCopy.priceHealthCheckClock)
+		} else {
+			next = t(DesktopCopy.priceHealthUpdate)
+		}
+	}
+
+	private static func failureText(_ timestamp: String?, now: Date, timeZone: TimeZone) -> String {
+		guard let timestamp, let at = DesktopTimestamp.date(from: timestamp) else {
+			return t(DesktopCopy.priceHealthFailureNoTime)
+		}
+		var calendar = Calendar(identifier: .gregorian)
+		calendar.timeZone = timeZone
+		let sameYear = calendar.isDate(at, equalTo: now, toGranularity: .year)
+		let formatter = DateFormatter()
+		formatter.locale = Locale(identifier: "en_US_POSIX")
+		formatter.calendar = calendar
+		formatter.timeZone = timeZone
+		formatter.dateFormat = t(sameYear ? DesktopCopy.priceHealthFailureDate : DesktopCopy.priceHealthFailureDateWithYear)
+		let zone = timeZone.identifier == "GMT" ? "UTC" : (timeZone.abbreviation(for: at) ?? timeZone.identifier)
+		return t(DesktopCopy.priceHealthFailure, "\(formatter.string(from: at)) \(zone)")
+	}
 }
 
 /// Locale-aware presentation of the decimal strings and counts the wire carries.
@@ -1224,7 +1437,10 @@ enum DesktopFormat {
 		calendar.locale = DesktopLocale.current
 		let start = calendar.date(from: DateComponents(year: 2000, month: 1, day: 1, hour: hour)) ?? Date()
 		let end = calendar.date(byAdding: .hour, value: 1, to: start) ?? start
-		let style = Date.FormatStyle.dateTime.hour().minute().locale(DesktopLocale.current)
+		var style = Date.FormatStyle.dateTime.hour().minute().locale(DesktopLocale.current)
+		// The zone that placed the instant also names it: the calendar follows the
+		// process default, a format style the system zone.
+		style.timeZone = calendar.timeZone
 		return "\(start.formatted(style))–\(end.formatted(style))"
 	}
 
@@ -1232,7 +1448,9 @@ enum DesktopFormat {
 		var calendar = Calendar(identifier: .gregorian)
 		calendar.locale = DesktopLocale.current
 		let start = calendar.date(from: DateComponents(year: 2000, month: 1, day: 1, hour: hour)) ?? Date()
-		return start.formatted(.dateTime.hour().locale(DesktopLocale.current))
+		var style = Date.FormatStyle.dateTime.hour().locale(DesktopLocale.current)
+		style.timeZone = calendar.timeZone
+		return start.formatted(style)
 	}
 
 	static func timestamp(_ value: String) -> Date? {

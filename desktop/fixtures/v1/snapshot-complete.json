@@ -1500,21 +1500,24 @@
                   "priced_events": 2,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 },
                 {
                   "period": "7d",
                   "priced_events": 4,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 },
                 {
                   "period": "30d",
                   "priced_events": 6,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 }
               ]
             },
@@ -3533,21 +3536,24 @@
                   "priced_events": 1,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 },
                 {
                   "period": "7d",
                   "priced_events": 2,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 },
                 {
                   "period": "30d",
                   "priced_events": 3,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 }
               ]
             },
@@ -5576,21 +5582,24 @@
                   "priced_events": 1,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 },
                 {
                   "period": "7d",
                   "priced_events": 2,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 },
                 {
                   "period": "30d",
                   "priced_events": 3,
                   "unpriced_events": 0,
                   "coverage": "100.00",
-                  "unpriced_identifiers": []
+                  "unpriced_identifiers": [],
+                  "mapped_identifiers": []
                 }
               ]
             },
@@ -7908,8 +7917,8 @@
       "available": true,
       "status": "degraded",
       "healthy": false,
-      "problems": 3,
-      "warnings": 3,
+      "problems": 4,
+      "warnings": 4,
       "errors": 0,
       "checks": [
         {
@@ -7938,7 +7947,7 @@
         {
           "name": "schema",
           "status": "ok",
-          "count": 40
+          "count": 41
         },
         {
           "name": "pending_operations",
@@ -7956,8 +7965,7 @@
           "name": "provider_configuration",
           "status": "warning",
           "code": "provider_config_drift",
-          "count": 2,
-          "recovery_command": "agentdeck provider use"
+          "count": 2
         },
         {
           "name": "project_attribution_gate",
@@ -7970,6 +7978,18 @@
         {
           "name": "prices",
           "status": "ok"
+        },
+        {
+          "name": "price_freshness",
+          "status": "warning",
+          "code": "price_catalog_age_unknown",
+          "recovery_command": "agentdeck price update",
+          "resource": "price_catalog",
+          "reason": "price_catalog_time_in_future",
+          "action_kind": "update_prices",
+          "basis_at": "2026-11-30T14:26:17Z",
+          "age_basis": "online_confirmation",
+          "last_update_outcome": "none"
         },
         {
           "name": "sessions",

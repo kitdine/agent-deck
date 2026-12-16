@@ -3,6 +3,67 @@ import XCTest
 @testable import AgentDeckShared
 
 final class DesktopWireTests: XCTestCase {
+	func testServingSchemaCompatibilityMatrix() {
+		// The same stored/current cells as TestServingCoreSchemaCompatibility.
+		let predecessors: [Int: Set<Int>] = [
+			32: [31], 33: [31, 32], 34: [31, 32, 33], 35: [31, 32, 33, 34],
+			36: [31, 32, 33, 34, 35], 38: [37], 39: [37, 38], 41: [40],
+		]
+		for current in 0...42 {
+			for stored in 0...42 {
+				let expected = (stored == current && (1...41).contains(current))
+					|| predecessors[current]?.contains(stored) == true
+				XCTAssertEqual(DesktopServingGenerationV2.compatibleCoreSchema(stored: stored, current: current),
+					expected, "stored \(stored), current \(current)")
+			}
+		}
+	}
+
+	func testServingSchemaRequiresValidatedHelperEnvelope() throws {
+		typealias Object = [String: Any]
+		let encoder = JSONEncoder()
+		for schema in [40, 41] {
+			let valid = try servingCoordinatorFixture(id: "full-\(schema)", full: true,
+				generationChanges: ["core_schema": schema])
+			let encoded = try encoder.encode(valid)
+			XCTAssertEqual(try decodeDesktopServingSnapshotV2(encoded), valid)
+			let body = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? Object)
+			let header = try XCTUnwrap(body["header"] as? Object)
+			var payload = try XCTUnwrap(body["payload"] as? Object)
+			let generation = try XCTUnwrap(header["generation"] as? Object)
+			let coverage = try XCTUnwrap(header["usage_coverage"] as? Object)
+			let invalid: Object = [
+				"format_version": 2, "wire_version": 1, "projection_version": 2,
+				"publication_id": "", "active_generation": "", "freshness": "unknown",
+				"window_end": header["window_start"] as? String ?? "",
+				"usage_coverage": coverage.merging(["committed": 3]) { _, new in new },
+				"session_coverage": coverage.merging(["state": "future"]) { _, new in new },
+			]
+			for (key, value) in invalid {
+				var changed = body
+				changed["header"] = header.merging([key: value]) { _, new in new }
+				let bytes = try JSONSerialization.data(withJSONObject: changed)
+				XCTAssertThrowsError(try decodeDesktopServingSnapshotV2(bytes), key)
+			}
+			for (key, value) in ["state_identity": "", "core_epoch": 0, "session_epoch": 0,
+				"core_schema": 42, "session_schema": 2, "usage_revision": -1, "session_revision": -1] as Object {
+				var changed = header
+				changed["generation"] = generation.merging([key: value]) { _, new in new }
+				let bytes = try JSONSerialization.data(withJSONObject: ["header": changed, "payload": payload])
+				XCTAssertThrowsError(try decodeDesktopServingSnapshotV2(bytes), key)
+			}
+			payload["generated_at"] = "2026-08-13T09:00:00Z"
+			let mismatched = try JSONSerialization.data(withJSONObject: ["header": header, "payload": payload])
+			XCTAssertThrowsError(try decodeDesktopServingSnapshotV2(mismatched))
+		}
+		let exported = try desktopFixtureData("snapshot-legacy.json")
+		let envelope = try decodeDesktopWireEnvelopeV1(exported)
+		let widget = try encoder.encode(AppGroupDesktopSnapshotV1(envelope: envelope))
+		_ = try JSONDecoder().decode(AppGroupDesktopSnapshotV1.self, from: widget)
+		XCTAssertThrowsError(try decodeDesktopServingSnapshotV2(exported))
+		XCTAssertThrowsError(try decodeDesktopServingSnapshotV2(widget))
+	}
+
 	func testAntigravitySubscriptionDecodesProducerWindowsAndLocalizesUnknownTokens() throws {
 		typealias Object = [String: Any]
 		let fixture = try desktopFixtureData("subscription-antigravity.json")
@@ -48,6 +109,9 @@ final class DesktopWireTests: XCTestCase {
 		XCTAssertNil(legacy.data.pricing)
 		XCTAssertEqual(updated.data.wireVersion, 1)
 		let all = try XCTUnwrap(updated.data.pricing?.scope("all"))
+		let legacyRows = all.periods.flatMap(\.models)
+		XCTAssertFalse(legacyRows.isEmpty)
+		XCTAssertTrue(legacyRows.allSatisfy { $0.mappings == nil && $0.unmappedUnpricedCalls == nil && $0.unmappedReasons == nil })
 		XCTAssertEqual(all.period("today")?.pricing.apiEquivalent.amount, "3.512016")
 		XCTAssertEqual(all.period("7d")?.pricing.apiEquivalent.knownAmount, "1.656")
 		XCTAssertEqual(all.period("7d")?.pricing.reference?.lower, "1.856")
@@ -353,7 +417,7 @@ final class DesktopWireTests: XCTestCase {
         XCTAssertTrue(envelope.warnings.contains("sessions_unavailable"))
         let schema = try XCTUnwrap(envelope.data.health.checks.first { $0.code == "schema_ahead" })
         XCTAssertEqual(schema.count, 99)
-        XCTAssertEqual(schema.supportedCount, 40)
+        XCTAssertEqual(schema.supportedCount, 41)
         XCTAssertNil(schema.recoveryCommand)
         let hook = try XCTUnwrap(envelope.data.health.checks.first { $0.code == "hook_deliveries_dropped" })
         XCTAssertEqual(hook.count, 2)
@@ -1046,6 +1110,31 @@ final class DesktopWireTests: XCTestCase {
         for sensitive in ["token", "nonce", "Users", ".lock", "pid", "flock"] {
             XCTAssertFalse(jsonStr.contains(sensitive), "Health check wire payload contains sensitive string '\(sensitive)'")
         }
+    }
+
+    func testPriceFreshnessInputsRoundTripAndFutureActionDisablesOnlyRecovery() throws {
+        let raw = Data(#"""
+        {"name":"price_freshness","status":"warning","code":"price_catalog_age_unknown",
+         "resource":"price_catalog","reason":"price_catalog_time_in_future","action_kind":"update_prices",
+         "recovery_command":"agentdeck price update","basis_at":"2027-02-01T00:00:00Z",
+         "age_basis":"content_lower_bound","last_update_outcome":"failed","last_update_at":"2027-01-07T11:30:05Z"}
+        """#.utf8)
+        let decoder = JSONDecoder()
+        let check = try decoder.decode(DesktopHealthCheckV1.self, from: raw)
+        XCTAssertEqual(check.actionKind, .updatePrices)
+        XCTAssertEqual(check.basisAt, "2027-02-01T00:00:00Z")
+        XCTAssertEqual(check.ageBasis, "content_lower_bound")
+        XCTAssertEqual(check.lastUpdateOutcome, "failed")
+        XCTAssertEqual(check.lastUpdateAt, "2027-01-07T11:30:05Z")
+        XCTAssertEqual(try decoder.decode(DesktopHealthCheckV1.self, from: JSONEncoder().encode(check)), check)
+
+        let future = Data(String(decoding: raw, as: UTF8.self).replacingOccurrences(of: "update_prices", with: "future_action").utf8)
+        let unknown = try decoder.decode(DesktopHealthCheckV1.self, from: future)
+        XCTAssertNil(unknown.actionKind)
+        XCTAssertNil(unknown.recoveryCommand)
+        XCTAssertEqual(unknown.status, check.status)
+        XCTAssertEqual(unknown.reason, check.reason)
+        XCTAssertEqual(unknown.lastUpdateAt, check.lastUpdateAt)
     }
 
 	func testPresentationModelDisplayAnnotatesClientOnlyInAllScope() throws {

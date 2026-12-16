@@ -170,7 +170,7 @@ export function AuxiliarySettings({lang,model,dispatch,hidden=false,agy=null}){
   const unmatched=entries.filter(([key])=>!sessions.some(x=>settingKey(x)===key)).length;
   const summary=unreadable?t('覆盖列表暂不可读','Override list unavailable')
     :entries.length===0?t('纠正自动识别有误的单个会话','Correct individual sessions that were detected wrongly')
-    :t(`已手动分类 ${entries.length} 个会话`,`${entries.length} sessions classified manually`)+(unmatched?t(`，${unmatched} 个未生效`,`, ${unmatched} not applied`):'');
+    :t(`已手动分类 ${entries.length} 个会话`,entries.length===1?'1 session classified manually':`${entries.length} sessions classified manually`)+(unmatched?t(`，${unmatched} 个未生效`,`, ${unmatched} not applied`):'');
 
   // ---- 识别来源：一行一个来源，圆点表态，文字说人话；reason code 只放在 title 里。
   const memSource=coreUnavailable?{tone:'bad',text:t('本机用量库不可读','Local usage database unreadable'),code:'core_unavailable'}

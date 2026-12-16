@@ -181,7 +181,7 @@ export function BreakdownPanel({ data, lang, state, width }) {
           idPrefix="bd"
           read={(item) => {
             const row = tokenRead(item.tokens);
-            return { ...row, hint: [...row.hint, dict.hintCalls(formatNumber(item.calls, lang))] };
+            return { ...row, hint: [...row.hint, dict.hintCalls(formatNumber(item.calls, lang), item.calls)] };
           }}
         />
       </Card>

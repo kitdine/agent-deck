@@ -40,7 +40,7 @@ func TestAntigravitySchemaUpgradePreservesSchema39Data(t *testing.T) {
 	}
 	defer core.Close()
 	for _, query := range []string{
-		`SELECT count(*) FROM schema_metadata WHERE version=40`,
+		fmt.Sprintf(`SELECT count(*) FROM schema_metadata WHERE version=%d`, CurrentSchemaVersion),
 		`SELECT count(*) FROM quota_windows_v2 WHERE client='claude' AND window_key='five_hour'
 			AND used_percent=25.0625 AND resets_at='2026-11-27T05:00:00Z' AND observed_reset_at='2026-11-26T23:00:00Z'
 			AND prior_used_percent=80 AND prior_observed_at='2026-11-26T22:00:00Z' AND context_generation=3 AND cycle_seq=7
@@ -100,8 +100,8 @@ func TestAntigravitySchemaMigrationRollsBackAndRetries(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", attempt, err)
 		}
-		if version, err := core.SchemaVersion(ctx); err != nil || version != 40 {
-			t.Errorf("%s schema = %d, want 40: %v", attempt, version, err)
+		if version, err := core.SchemaVersion(ctx); err != nil || version != CurrentSchemaVersion {
+			t.Errorf("%s schema = %d, want %d: %v", attempt, version, CurrentSchemaVersion, err)
 		}
 		if err := core.Close(); err != nil {
 			t.Fatal(err)
@@ -222,7 +222,7 @@ func TestAntigravitySchemaAheadRefusesBeforeWritingCore(t *testing.T) {
 		entries   []entryPoint
 	}{
 		{
-			name: "current", stored: 41, supported: 40,
+			name: "current", stored: CurrentSchemaVersion + 1, supported: CurrentSchemaVersion,
 			entries: []entryPoint{
 				{"Open", Open},
 				{"OpenExisting", OpenExisting},
@@ -292,10 +292,10 @@ func antigravitySchemaAheadFixture(t *testing.T, mode string, version int) strin
 		ownershipExec(t, db, "PRAGMA wal_autocheckpoint=0")
 	}
 	mainBefore := antigravityCoreFileStates(t, root)[""].digest
-	if err := migrate(ctx, db, migrations); err != nil {
+	if err := migrate(ctx, db, migrations[:min(version, CurrentSchemaVersion)]); err != nil {
 		t.Fatal(err)
 	}
-	if version > AntigravitySchemaVersion {
+	if version > CurrentSchemaVersion {
 		if _, err := db.ExecContext(ctx, "UPDATE schema_metadata SET version = ?", version); err != nil {
 			t.Fatal(err)
 		}

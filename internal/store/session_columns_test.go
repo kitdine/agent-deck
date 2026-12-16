@@ -17,6 +17,7 @@ func oldSessionIndex(t *testing.T, columns ...string) string {
 		t.Fatal(err)
 	}
 	defer index.Close()
+	ownershipExec(t, index.DB, "ALTER TABLE session_sources DROP COLUMN antigravity_proof")
 	for _, column := range columns {
 		if _, err := index.DB.Exec(`ALTER TABLE session_metadata DROP COLUMN ` + column); err != nil {
 			t.Fatal(err)
@@ -29,13 +30,16 @@ INSERT INTO session_metadata(source_path,client,session_id,parser_version,first_
 	return root
 }
 
-func sessionColumns(t *testing.T, root string) string {
+func sessionColumns(t *testing.T, root string, wantProof int) string {
 	t.Helper()
 	index, err := OpenSessionsReadOnly(context.Background(), root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer index.Close()
+	if got := ownershipCount(t, index.DB, "SELECT count(*) FROM pragma_table_info('session_sources') WHERE name='antigravity_proof' AND type='BLOB' AND [notnull]=0"); got != wantProof {
+		t.Fatalf("proof columns = %d, want %d", got, wantProof)
+	}
 	var out string
 	if err := index.DB.QueryRow(`SELECT group_concat(name) FROM pragma_table_info('session_metadata')`).Scan(&out); err != nil {
 		t.Fatal(err)
@@ -51,7 +55,7 @@ func TestConcurrentOpenersAddTheSessionColumnsOnce(t *testing.T) {
 	for _, missing := range [][]string{all, all[2:]} { // the second is an interrupted upgrade
 		for range 5 {
 			root := oldSessionIndex(t, missing...)
-			if columns := sessionColumns(t, root); strings.Contains(columns, missing[0]) {
+			if columns := sessionColumns(t, root, 0); strings.Contains(columns, missing[0]) {
 				t.Fatalf("a read-only open migrated: %s", columns)
 			}
 			start, failures := make(chan struct{}), make(chan error, 12)
@@ -76,7 +80,7 @@ func TestConcurrentOpenersAddTheSessionColumnsOnce(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			columns := sessionColumns(t, root)
+			columns := sessionColumns(t, root, 1)
 			for _, name := range all {
 				if strings.Count(","+columns+",", ","+name+",") != 1 {
 					t.Fatalf("%s in %s", name, columns)

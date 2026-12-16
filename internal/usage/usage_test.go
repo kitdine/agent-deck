@@ -1340,6 +1340,16 @@ func TestUpdateModelsDevCancellationStopsRetry(t *testing.T) {
 	requirePriceState(t, service, before)
 }
 
+func TestModelsDevShortCatalogKeepsTheWireErrorAndItsCounts(t *testing.T) {
+	const body = `{"openai":{"models":{"gpt-5":{"cost":{"input":2,"output":10}},"gpt-4.1":"malformed"}}}`
+	_, err := modelsDevCatalog([]byte(body), time.Unix(1, 0))
+	const want = "models.dev catalog has insufficient first-party coverage (1 models, 1 OpenAI, 0 Anthropic, 1 invalid rows)"
+	var coverage *ModelsDevCoverageError
+	if !errors.As(err, &coverage) || *coverage != (ModelsDevCoverageError{Models: 1, OpenAI: 1, InvalidRows: 1}) || err.Error() != want {
+		t.Fatalf("catalog error = %v (%+v), want %q", err, coverage, want)
+	}
+}
+
 func TestUpdateModelsDevDoesNotRetryValidCatalogWithoutDirectProviders(t *testing.T) {
 	ctx := context.Background()
 	service, before := seedPriceState(t)
@@ -2801,6 +2811,12 @@ func capturePriceState(t *testing.T, service *Service) priceStateSnapshot {
 	status, err := service.PriceStatus(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// A failed update records itself in last_update on purpose; everything else
+	// in the freshness (basis, confirmation, first seen) must stay as it was.
+	if freshness, ok := status["freshness"].(Freshness); ok {
+		freshness.LastUpdate = PriceUpdateAttempt{}
+		status["freshness"] = freshness
 	}
 	prices, err := service.PriceList(ctx, "openai", "gpt-existing")
 	if err != nil {

@@ -522,14 +522,14 @@ func TestSessionOriginSourceStatusStatesAndPrivacy(t *testing.T) {
 	if partial || sources[0]["available"] != true || sources[0]["reason_code"] != nil || sources[0]["supported_version"] != "15.2.1" || sources[0]["last_run_at"] != "2026-11-03T08:00:00Z" {
 		t.Fatalf("ok run = %#v", sources[0])
 	}
-	if sources[1]["available"] != true || sources[1]["reason_code"] != nil || sources[1]["background_sessions"] != float64(1) || sources[1]["receiver"] != "disabled" {
+	if sources[1]["available"] != true || sources[1]["reason_code"] != nil || sources[1]["background_sessions"] != float64(1) || sources[1]["otel_owned_sessions"] != float64(1) || sources[1]["receiver"] != "disabled" {
 		t.Fatalf("codex with records = %#v", sources[1])
 	}
 	if after := stateFileBytes(t, state); !reflect.DeepEqual(before, after) {
 		t.Fatal("status changed state bytes")
 	}
 	text := runOriginCLI(t, state, "--no-color", "session", "origin-source", "status")
-	if !strings.Contains(text.stdout, "claude-mem              adapter   configured  enabled  available  15.2.1  last read 2026-11-03T08:00:00Z") || !strings.Contains(text.stdout, "codex-otel-background   builtin   1 inferred auxiliary sessions  1 OTel-owned sessions  receiver disabled") {
+	if !strings.Contains(text.stdout, "claude-mem              adapter   configured  enabled  available  15.2.1  last read 2026-11-03T08:00:00Z") || !strings.Contains(text.stdout, "codex-otel-background   builtin   1 inferred auxiliary session  1 OTel-owned session  receiver disabled") {
 		t.Fatalf("status text = %q", text.stdout)
 	}
 	for _, output := range []string{statusRun.stdout, text.stdout} {
@@ -931,7 +931,7 @@ func TestOriginSourceCountsUseTheSameVersionTolerantRule(t *testing.T) {
 	if !strings.Contains(text, "Automatic classification enabled") || !strings.Contains(text, "Optional enhancement not enabled") {
 		t.Fatalf("status copy %s", text)
 	}
-	if !strings.Contains(text, "2 inferred auxiliary sessions") || !strings.Contains(text, "5 OTel-owned sessions") {
+	if !strings.Contains(text, "2 inferred auxiliary sessions  5 OTel-owned sessions  receiver ") {
 		t.Fatalf("status omitted ownership counts: %s", text)
 	}
 }

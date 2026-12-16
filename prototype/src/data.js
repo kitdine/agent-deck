@@ -473,7 +473,7 @@ export const HEALTH = {
   warnings: 1,
   checks: [
     { name: "state_root_permissions", status: "ok" },
-    { name: "credential_key", status: "ok" },
+    { name: "provider_credential_key", status: "ok" },
     { name: "usage_index", status: "ok" },
     { name: "price_catalog", status: "ok" },
     { name: "session_index", status: "ok" },

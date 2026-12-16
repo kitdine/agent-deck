@@ -1,5 +1,11 @@
 import Foundation
 
+/// In-memory main-refresh observation. Never included in a snapshot or Widget.
+@_spi(DesktopApp) public struct DesktopUsageRoundObservation: Equatable, Sendable {
+	public let malformed: Int64
+	public let hasSourceIssues: Bool
+}
+
 public enum DesktopWireError: Error, Equatable, Sendable, LocalizedError {
 	case invalidEnvelope
 	case invalidTimestamp
@@ -249,11 +255,134 @@ public struct DesktopPricingRowV1: Codable, Equatable, Sendable {
 	/// Absent from older helpers, as are the reasons.
 	public let calls: Int64?
 	public let unpricedReasons: [String]?
+	public let mappings: [DesktopPricingMappingV1]?
+	public let unmappedUnpricedCalls: Int64?
+	public let unmappedReasons: [String]?
 	public let pricing: DesktopPricingReportV1
 
 	enum CodingKeys: String, CodingKey {
 		case key, client, provider, tokens, share, calls, pricing
 		case unpricedReasons = "unpriced_reasons"
+		case mappings
+		case unmappedUnpricedCalls = "unmapped_unpriced_calls"
+		case unmappedReasons = "unmapped_reasons"
+	}
+}
+
+public struct DesktopPricingMappingV1: Codable, Equatable, Sendable {
+	public let evidenceClass: String
+	public let resolvedModel: String
+	public let ruleID: String?
+	public let effectiveFrom: String?
+	public let scope: DesktopPricingMappingScopeV1?
+	public let calls: Int64
+	public let pricedCalls: Int64
+	public let rateMissingCalls: Int64
+	/// Display days are supplied only on the menu-bar projection.
+	public let fromDate: String?
+	public let untilDate: String?
+
+	enum CodingKeys: String, CodingKey {
+		case evidenceClass = "evidence_class"
+		case resolvedModel = "resolved_model"
+		case ruleID = "rule_id"
+		case effectiveFrom = "effective_from"
+		case scope, calls
+		case pricedCalls = "priced_calls"
+		case rateMissingCalls = "rate_missing_calls"
+		case fromDate = "from_date"
+		case untilDate = "until_date"
+	}
+
+	public var isResponseFact: Bool { evidenceClass == "response_fact" }
+
+	public var otherUnpricedCalls: Int64 {
+		let total = max(0, calls)
+		let unpriced = total - min(total, max(0, pricedCalls))
+		return unpriced - min(unpriced, max(0, rateMissingCalls))
+	}
+
+	public static func ordered(_ groups: [Self]) -> [Self] {
+		let dated = groups.map { ($0, instantKey($0.effectiveFrom)) }
+		return dated.sorted { left, right in
+			if left.0.isResponseFact != right.0.isResponseFact { return !left.0.isResponseFact }
+			if !left.0.isResponseFact, left.1 != right.1 { return left.1 < right.1 }
+			if left.0.resolvedModel != right.0.resolvedModel { return left.0.resolvedModel < right.0.resolvedModel }
+			return (left.0.ruleID ?? "") < (right.0.ruleID ?? "")
+		}.map { $0.0 }
+	}
+
+	private static func instantKey(_ value: String?) -> (Date, String) {
+		guard let value else { return (.distantFuture, "") }
+		guard let dot = value.firstIndex(of: ".") else {
+			return (DesktopTimestamp.date(from: value) ?? .distantFuture, "000000000")
+		}
+		// Date can round two different nanosecond starts to the same value.
+		// Compare whole-second instants first, then the RFC 3339 fraction.
+		let digits = value[value.index(after: dot)...].prefix(while: \.isNumber)
+		let whole = String(value[..<dot]) + String(value[digits.endIndex...])
+		let fraction = String(digits.prefix(9)).padding(toLength: 9, withPad: "0", startingAt: 0)
+		return (DesktopTimestamp.date(from: whole) ?? .distantFuture, fraction)
+	}
+}
+
+public struct DesktopPricingMappingScopeV1: Codable, Equatable, Sendable {
+	public let endpoint: String
+	public let includeChannels: [String]
+
+	enum CodingKeys: String, CodingKey {
+		case endpoint
+		case includeChannels = "include_channels"
+	}
+
+	public static let channelSeparator = "Pricing channel separator"
+	private static let channelOrder = ["api_key", "personal_subscription", "enterprise_usd"]
+
+	public func label(localized: (String) -> String, route: Bool = false) -> String {
+		let channels = Set(includeChannels)
+		let order = Self.channelOrder.filter { channels.contains($0) } + channels.subtracting(Self.channelOrder).sorted()
+		let names = order.map { channel in
+			switch channel {
+			case "api_key": "API key"
+			case "personal_subscription": localized("personal subscription")
+			case "enterprise_usd": "Enterprise USD"
+			default: channel
+			}
+		}
+		let separator = localized(Self.channelSeparator)
+		let compact = String(format: localized("official %@"), names.joined(separator: separator))
+		guard route else { return compact }
+		let endsInLatin = names.last?.last.map { $0.isASCII && $0.isLetter } ?? false
+		let space = separator == "、" && !endsInLatin ? "" : " "
+		return compact + space + localized(names.count == 1 ? "route" : "routes")
+	}
+}
+
+/// Maps both surfaces' reason codes to the same short localized meaning.
+public enum DesktopPricingReason: CaseIterable, Equatable, Sendable {
+	case experimental, unconfirmed, unresolved, component
+
+	public init(code: String) {
+		switch code {
+		case "model_experimental": self = .experimental
+		case "model_mapping_unproven": self = .unconfirmed
+		case "model_unresolved": self = .unresolved
+		default: self = .component
+		}
+	}
+
+	public static func ordered(_ codes: [String]) -> [Self] {
+		let reasons = codes.map(Self.init(code:))
+		return allCases.filter { reasons.contains($0) }
+	}
+
+	public var shortKey: String {
+		switch self {
+		case .experimental: "Experimental model"
+		case .unconfirmed: "Model not confirmed"
+		case .unresolved: "Model without a price"
+		case .component: "Some calls have no price"
+		}
 	}
 }
 
@@ -872,6 +1001,8 @@ public struct DesktopUsagePricingItemV1: Codable, Equatable, Sendable, Identifia
 	public let unpricedEvents: Int64
 	public let coverage: String
 	public let unpricedIdentifiers: [String]
+	public let mappedIdentifiers: [DesktopMappedPricingIdentifierV1]?
+	public let unpricedReasons: [String: String]?
 
 	enum CodingKeys: String, CodingKey {
 		case period
@@ -879,6 +1010,21 @@ public struct DesktopUsagePricingItemV1: Codable, Equatable, Sendable, Identifia
 		case unpricedEvents = "unpriced_events"
 		case coverage
 		case unpricedIdentifiers = "unpriced_identifiers"
+		case mappedIdentifiers = "mapped_identifiers"
+		case unpricedReasons = "unpriced_reasons"
+	}
+}
+
+public struct DesktopMappedPricingIdentifierV1: Codable, Equatable, Sendable {
+	public let identifier: String
+	public let unmappedUnpricedCalls: Int64
+	public let unmappedReasons: [String]
+	public let groups: [DesktopPricingMappingV1]
+
+	enum CodingKeys: String, CodingKey {
+		case identifier, groups
+		case unmappedUnpricedCalls = "unmapped_unpriced_calls"
+		case unmappedReasons = "unmapped_reasons"
 	}
 }
 
@@ -1637,6 +1783,7 @@ public enum HealthActionKind: String, Codable, Equatable, Sendable {
     case retry
     case synchronizeInventory = "synchronize_inventory"
     case manualPrerequisite = "manual_prerequisite"
+    case updatePrices = "update_prices"
 }
 
 public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
@@ -1651,12 +1798,16 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
     public let actionKind: HealthActionKind?
     public let diagnosticCommand: String?
     public let manualPrerequisite: String?
+    public let basisAt: String?
+    public let ageBasis: String?
+    public let lastUpdateOutcome: String?
+    public let lastUpdateAt: String?
 
     /// Values doctor and the desktop projection emit; desktop/fixtures/v1/health-vocabulary.json is
     /// exported from Go and checked against these sets. An unknown value only disables actions.
     public static let validResources: Set<String> = [
         "claude_project", "codex_active", "codex_archive", "extension_inventory",
-        "launchservices_registration", "scan", "state", "transcript", "unknown"
+        "launchservices_registration", "price_catalog", "scan", "state", "transcript", "unknown"
     ]
 
     public static let validReasons: Set<String> = [
@@ -1668,9 +1819,10 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         "homebrew_cask", "homebrew_formula", "launchservices_conflict", "launchservices_consistent",
         "launchservices_not_applicable", "launchservices_stale", "launchservices_unknown", "local_app",
         "lock_legacy", "lock_live", "lock_owner_unknown", "lock_reclaimable", "make", "ownership_busy",
-        "path_resolved", "real_root_unresolved", "receipt_invalid", "receipt_missing",
+        "path_resolved", "price_catalog_stale", "price_catalog_unconfirmed", "price_catalog_time_missing",
+        "price_catalog_time_in_future", "price_update_failed", "real_root_unresolved", "receipt_invalid", "receipt_missing",
         "receipt_other_executable", "rollout_invalid", "rollout_limit_exceeded", "rollout_truncated_or_empty",
-        "source_changed", "source_disappeared", "source_permission_denied", "source_unreadable",
+        "source_changed", "source_disappeared", "source_permission_denied", "source_proof_unverifiable", "source_unreadable",
         "state_path_unresolved"
     ]
 
@@ -1696,6 +1848,10 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         case actionKind = "action_kind"
         case diagnosticCommand = "diagnostic_command"
         case manualPrerequisite = "manual_prerequisite"
+        case basisAt = "basis_at"
+        case ageBasis = "age_basis"
+        case lastUpdateOutcome = "last_update_outcome"
+        case lastUpdateAt = "last_update_at"
     }
 
     public init(
@@ -1709,7 +1865,11 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         reason: String? = nil,
         actionKind: HealthActionKind? = nil,
         diagnosticCommand: String? = nil,
-        manualPrerequisite: String? = nil
+        manualPrerequisite: String? = nil,
+        basisAt: String? = nil,
+        ageBasis: String? = nil,
+        lastUpdateOutcome: String? = nil,
+        lastUpdateAt: String? = nil
     ) {
         self.name = name
         self.status = status
@@ -1722,6 +1882,10 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         self.actionKind = actionKind
         self.diagnosticCommand = diagnosticCommand
         self.manualPrerequisite = manualPrerequisite
+        self.basisAt = basisAt
+        self.ageBasis = ageBasis
+        self.lastUpdateOutcome = lastUpdateOutcome
+        self.lastUpdateAt = lastUpdateAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -1737,6 +1901,10 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         let decodedActionKindRaw = try container.decodeIfPresent(String.self, forKey: .actionKind)
         self.diagnosticCommand = try container.decodeIfPresent(String.self, forKey: .diagnosticCommand)
         let decodedManualPrereq = try container.decodeIfPresent(String.self, forKey: .manualPrerequisite)
+        self.basisAt = try container.decodeIfPresent(String.self, forKey: .basisAt)
+        self.ageBasis = try container.decodeIfPresent(String.self, forKey: .ageBasis)
+        self.lastUpdateOutcome = try container.decodeIfPresent(String.self, forKey: .lastUpdateOutcome)
+        self.lastUpdateAt = try container.decodeIfPresent(String.self, forKey: .lastUpdateAt)
 
         if let prereq = decodedManualPrereq, Self.validManualPrerequisites.contains(prereq) {
             self.manualPrerequisite = prereq
@@ -1785,6 +1953,10 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         try container.encodeIfPresent(actionKind?.rawValue, forKey: .actionKind)
         try container.encodeIfPresent(diagnosticCommand, forKey: .diagnosticCommand)
         try container.encodeIfPresent(manualPrerequisite, forKey: .manualPrerequisite)
+        try container.encodeIfPresent(basisAt, forKey: .basisAt)
+        try container.encodeIfPresent(ageBasis, forKey: .ageBasis)
+        try container.encodeIfPresent(lastUpdateOutcome, forKey: .lastUpdateOutcome)
+        try container.encodeIfPresent(lastUpdateAt, forKey: .lastUpdateAt)
     }
 }
 
@@ -1806,7 +1978,7 @@ public struct DesktopSourceCoverageV2: Codable, Equatable, Sendable {
 }
 
 public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
-	public static let maximumSupportedCoreSchema = 40
+	public static let maximumSupportedCoreSchema = 41
 
 	// Schema 32 adds derived caches; 33 adds telemetry observations; 34 adds
 	// session-origin storage; 35 adds a source thread identity column and
@@ -1817,6 +1989,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 	// Schema 38 adds local quota samples and can retain a schema-37 publication.
 	// Schema 39 adds local quota attribution and scheduling and can retain schemas 37 and 38.
 	// Schema 40 adds a client scope and needs a same-version publication of both domains.
+	// Schema 41 only adds checkpoint proof, absent from the projection.
 	// Keep these exceptions aligned with Go.
 	public static func compatibleCoreSchema(stored: Int, current: Int) -> Bool {
 		guard stored > 0, current <= maximumSupportedCoreSchema else { return false }
@@ -1827,6 +2000,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 			|| ((31...35).contains(stored) && current == 36)
 			|| (stored == 37 && current == 38)
 			|| ((37...38).contains(stored) && current == 39)
+			|| (stored == 40 && current == 41)
 	}
 	public let stateIdentity: String
 	public let coreEpoch: Int64
@@ -1892,7 +2066,7 @@ public struct DesktopServingSnapshotV2: Codable, Equatable, Sendable {
 			(1...DesktopServingGenerationV2.maximumSupportedCoreSchema).contains(generation.coreSchema), generation.sessionSchema == 1,
 			generation.usageRevision >= 0, generation.sessionRevision >= 0,
 			!header.activeGeneration.isEmpty, header.pricingRevision >= 0, ["current", "stale"].contains(header.freshness),
-			header.generatedAt == payload.data.generatedAt,
+			header.generatedAt == payload.generatedAt, header.generatedAt == payload.data.generatedAt,
 			isRFC3339Timestamp(header.generatedAt), isRFC3339Timestamp(header.windowStart), isRFC3339Timestamp(header.windowEnd)
 		else { throw DesktopWireError.invalidEnvelope }
 		guard let start = DesktopTimestamp.date(from: header.windowStart), let end = DesktopTimestamp.date(from: header.windowEnd),
@@ -2478,4 +2652,134 @@ private func isRFC3339Timestamp(_ value: String) -> Bool {
 	let fractional = ISO8601DateFormatter()
 	fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
 	return fractional.date(from: value) != nil
+}
+
+// Kept only by the managed invocation until the original snapshot path settles.
+struct DesktopUsageRoundTerminal: Sendable {
+	let roundID: String?
+	let observation: DesktopUsageRoundObservation
+	let sessionFailure: SessionFailure?
+
+	// Only independent session failures from scanruntime.failureCode.
+	// Ownership, cancellation, deadlines and unrecognized failures stay hidden.
+	enum SessionFailure: String, Sendable {
+		case scanFailed = "scan_failed"
+		case sourceIdentityPending = "source_identity_pending"
+		case unknownSchema = "unknown_schema"
+		case stateBusy = "state_busy"
+		case schemaAhead = "schema_ahead"
+
+		func commandError(bootstrap: Bool) -> String {
+			// desktop.bootstrap reports a generic incomplete round. Only scan
+			// passes a DomainError to the CLI's errorCode mapping.
+			switch self {
+			case .stateBusy, .schemaAhead: return bootstrap ? "runtime_error" : rawValue
+			case .scanFailed, .sourceIdentityPending, .unknownSchema: return "runtime_error"
+			}
+		}
+	}
+
+	func matchesExit(_ status: Int32, stderr: Data) -> Bool {
+		guard let failure = sessionFailure else { return status == 0 && stderr.isEmpty }
+		guard status == 1 else { return false }
+		let expected = failure.commandError(bootstrap: roundID != nil)
+		guard let object = try? JSONSerialization.jsonObject(with: stderr) as? Object,
+			Self.unambiguous(stderr),
+			object["command"] as? String == (roundID == nil ? "scan" : "desktop.bootstrap"),
+			Self.integer(object["schema_version"]) == 1, let error = object["error"] as? Object,
+			error["code"] as? String == expected
+		else { return false }
+		return true
+	}
+
+	private typealias Object = [String: Any]
+
+	private static func integer(_ value: Any?) -> Int64? {
+		guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+		return Int64(number.stringValue)
+	}
+
+	private static func issues(_ domain: Object) -> Bool? {
+		guard let field = domain["source_issues"] else { return false } // paired omitempty
+		guard let entries = field as? [Object], entries.allSatisfy({
+			$0["path"] is String && $0["reason"] is String && $0["category"] is String
+		}) else { return nil }
+		return !entries.isEmpty
+	}
+
+	// Foundation accepts integral floats as Int64 and collapses duplicate
+	// object keys. The Go terminal producer emits only integer numbers and
+	// literal field names. Check those lexical constraints before decoding.
+	private static func unambiguous(_ line: Data) -> Bool {
+		let bytes = Array(line)
+		var keys = [Set<ArraySlice<UInt8>>]()
+		var i = 0
+		while i < bytes.count {
+			switch bytes[i] {
+			case 123: keys.append([])
+			case 125:
+				guard keys.popLast() != nil else { return false }
+			case 34:
+				i += 1
+				let start = i
+				var escaped = false
+				while i < bytes.count && bytes[i] != 34 {
+					if bytes[i] == 92 { escaped = true; i += 1 }
+					i += 1
+				}
+				guard i < bytes.count else { return false }
+				let key = bytes[start..<i]
+				i += 1
+				while i < bytes.count && (bytes[i] == 32 || bytes[i] == 9 || bytes[i] == 13) { i += 1 }
+				if i < bytes.count && bytes[i] == 58 {
+					guard !escaped, !keys.isEmpty, keys[keys.count - 1].insert(key).inserted else { return false }
+				}
+				continue
+			case 46, 69, 101:
+				if i > 0 && (48...57).contains(bytes[i - 1]) { return false }
+			default: break
+			}
+			i += 1
+		}
+		return keys.isEmpty
+	}
+
+	static func decode(_ line: Data, bootstrap: Bool) -> Self? {
+		guard let envelope = try? JSONSerialization.jsonObject(with: line) as? Object,
+			unambiguous(line), integer(envelope["schema_version"]) == (bootstrap ? 2 : 1),
+			envelope["command"] as? String == (bootstrap ? "desktop.bootstrap" : "scan"),
+			envelope["type"] as? String == (bootstrap ? "terminal" : "result"),
+			envelope["error"] == nil, let data = envelope["data"] as? Object,
+			let usage = data["usage"] as? Object, let session = data["session"] as? Object,
+			usage["state"] as? String == "completed", usage["error_code"] == nil,
+			usage["ownership_refusal"] == nil, session["ownership_refusal"] == nil,
+			let changes = usage["changes"] as? Object, let count = integer(changes["malformed"]), count > 0,
+			let usageIssues = issues(usage), let sessionIssues = issues(session)
+		else { return nil }
+		let failure: SessionFailure?
+		switch session["state"] as? String {
+		case "completed" where session["error_code"] == nil: failure = nil
+		case "failed":
+			guard let code = session["error_code"] as? String, let recognized = SessionFailure(rawValue: code)
+			else { return nil }
+			failure = recognized
+		default: return nil
+		}
+		let id: String?
+		if bootstrap {
+			guard let round = data["round_id"] as? String, !round.isEmpty, round.utf8.count <= 128,
+				round.utf8.allSatisfy({ (33...126).contains($0) }), envelope["partial"] == nil,
+				envelope["scope"] == nil, data["scope"] == nil
+			else { return nil }
+			id = round
+		} else {
+			guard envelope["scope"] as? String == "both", data["scope"] as? String == "both",
+				let generatedAt = envelope["generated_at"] as? String, isRFC3339Timestamp(generatedAt),
+				let partial = envelope["partial"] as? NSNumber, CFGetTypeID(partial) == CFBooleanGetTypeID(),
+				partial.boolValue == (usageIssues || sessionIssues || failure != nil)
+			else { return nil }
+			id = nil
+		}
+		return Self(roundID: id, observation: .init(malformed: count, hasSourceIssues: usageIssues), sessionFailure: failure)
+	}
 }

@@ -98,16 +98,16 @@ func (s *Service) signalsBatch(ctx context.Context, options []SignalOptions, pro
 					return nil, err
 				}
 				defer read.tx.Rollback()
-				pricing = func(event storedEvent) (eventAttribution, Result, *PricingReport, error) {
+				pricing = func(event storedEvent) (eventAttribution, Result, *PricingReport, *MappedModel, error) {
 					at, err := time.Parse(time.RFC3339Nano, event.EventAt)
 					if err != nil {
-						return eventAttribution{}, Result{}, nil, err
+						return eventAttribution{}, Result{}, nil, nil, err
 					}
 					a, priced, err := read.price(event, at)
 					if err != nil {
-						return a, Result{}, nil, err
+						return a, Result{}, nil, nil, err
 					}
-					return a, priced.Legacy, pricingContribution(priced), legacyPricingError(priced)
+					return a, priced.Legacy, pricingContribution(priced), nil, legacyPricingError(priced)
 				}
 			}
 			for _, event := range events {
@@ -138,7 +138,7 @@ func (s *Service) signalsBatch(ctx context.Context, options []SignalOptions, pro
 				if len(selected) == 0 {
 					continue
 				}
-				_, _, priced, err := pricing(event)
+				_, _, priced, _, err := pricing(event)
 				if err != nil {
 					return nil, err
 				}
