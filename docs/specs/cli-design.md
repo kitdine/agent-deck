@@ -1,6 +1,6 @@
 ---
 status: active
-version: 50
+version: 51
 updated: 2026-12-15
 created: 2026-07-14
 ---
@@ -1842,6 +1842,49 @@ They preserve committed values, exit successfully, and set JSON `partial: true`;
 text warnings go to stderr. These warnings combine with existing pricing and
 scan warnings. A legacy database without coverage is unknown, not complete.
 
+### Model identity and invocation pricing
+
+The usage index retains the model label reported by the client. Invocation
+pricing applies the eligible Codex Guardian free rule before model identity
+resolution, using the original label for tariff selection. A matching
+`free_activity` rule returns zero API-equivalent cost and excludes the call
+from quota samples.
+
+For other calls, a response-bound actual model supplies the lookup ID when
+present. Otherwise the logged label goes through normal catalog lookup,
+including existing aliases and dated-ID rules. The embedded identity table is
+a fallback for a non-Antigravity lookup miss with no actual model. It matches
+the exact client and label.
+
+A confirmed interval requires `scoped_vendor_identity` evidence and covers
+`[from, to)`. The call must separately establish both the interval's
+endpoint and an allowed credential channel. An official endpoint requires
+exact official attribution. The credential channel must come from per-response
+pricing facts. An inferred billing channel, public descriptions, a context
+window or the number of local calls supplies no interval proof.
+
+The production table contains one `display_name` entry, `codex-auto-review`,
+with no confirmed interval. A lookup miss on this entry outside the free
+path and without an actual model yields `model_mapping_unproven`.
+An experimental table entry yields `model_experimental` on its fallback
+path. A response model identical to the logged label skips the identity
+table and emits no `model_resolution`. A confirmed mapping or a response
+model different from the logged label retains its target in
+`model_resolution` even when the target has no catalog match. A lookup miss
+uses `model_unresolved` in the same-label, different-label and confirmed
+mapping cases.
+
+Invocation pricing in `session show <id> --tokens` can include
+`model_resolution`. Text shows `MODEL MAPPING` for a table resolution or a
+response fact that differs from the logged label. A confirmed interval
+also identifies its rule and evidence source in `PRICE RULE`. Summary and
+stats JSON include `mapped_models` and `unpriced_models`. Each unpriced
+entry includes `unmapped_unpriced_calls` and `unmapped_reasons`, which cover
+the remainder outside its mapping groups. The corresponding text uses
+`MAPPED` for present groups and `UNPRICED` for the report's unpriced entries.
+In the legacy layout without signals or pricing totals, `--top` caps the
+separate `UNPRICED MODELS` list. It never truncates the `UNPRICED` model line.
+
 ### Serving Publications and Optional Telemetry
 
 The macOS App restores a validated serving publication asynchronously before
@@ -1861,6 +1904,21 @@ at checkpoints without cancelling accepted finite CLI obligations. Closing the
 popover only detaches its display. Widget reads the bounded App Group projection
 and never starts a helper or scans sources. Wire v1 stays compatible; internal
 publication notifications do not extend the public v1 scan event stream.
+
+The compiled pricing version combines the bundled catalog version with the
+effective model identity table digest. Publication and derived pricing caches
+check this value before reuse. A change in that digest can invalidate a cache
+without rewriting stored events.
+
+When an existing publication can still be served, its available health data
+can be re-evaluated for the current clock. For an existing `price_freshness`
+row, this requires a parseable, nonzero `basis_at` and a nonempty
+`age_basis`. A verified change in usage revision also allows the reader
+to replace an existing price-age row
+from current catalog facts if it can open the core read-only and the facts
+are present and recognizable. Neither path creates a missing row or
+publishes new totals. An expired local-day window follows the existing
+bootstrap path.
 
 `telemetry status`, `config-preview`, `enable`, `disable`, and `import` expose
 the optional loopback-only OTel receiver. Collection is off by default and runs
@@ -2345,8 +2403,54 @@ An imported version records that URL, the retrieval time and a SHA-256 of the
 source JSON. The importer accepts at least 100 priced first-party models, including at
 least ten OpenAI and ten Anthropic models. Invalid model rows are counted
 and skipped. Valid imports activate the selected immutable version in one
-transaction, including replay of a previously stored version. It retries transient network failures at most three times.
+transaction, including replay of a previously stored version. The download
+path makes at most three attempts. It retries transport failures while
+the request context remains live, response read or close errors,
+HTTP 408, 429 or status 500 and above, and truncated JSON detected as unexpected
+end of input. The local file path makes one attempt.
 Normal scans and reports use local catalog data.
+
+### Catalog age and update attempts
+
+The current models.dev catalog's content digest selects its online
+confirmation. Use the recorded download time if it is usable. When the
+digest matches the bundled bytes, compare it with the bundled retrieval
+time and use the later time. Equal times use the bundled source. A successful
+download confirms bytes already stored. A successful local import records
+the attempt without establishing a new online confirmation.
+
+Without an online confirmation, use the earliest usable `effective_from`
+recorded for that digest as a lower bound. The bundled retrieval time is
+also a first-seen candidate for the bundled digest. Age counts elapsed
+24-hour periods. A usable basis becomes stale after more than 720 hours.
+Through 720 hours, an online-confirmed basis is `current` and a lower
+bound is `unverified`. A missing or future basis is `unknown` and carries
+its reason in place of an age.
+
+The existing `settings` table holds `price_catalog_confirmed_online:<digest>`
+and `price_update_last_attempt`. A successful update saves its attempt with
+catalog activation, and a download saves its confirmation in that same
+transaction. After an unsuccessful update the command returns its original
+error and attempts to save the failure separately. That write can fail.
+When the latest recorded attempt failed, a failure explanation applies
+if its time is missing or later than a usable age basis, or if the basis
+itself is missing or in the future. A later recorded success, including
+a file import, replaces the failed attempt.
+
+A successful `price status` shows the catalog age, confirmation and
+last-update rows when freshness is available. It shows `FIRST SEEN` when
+the first-seen time is recorded. JSON exposes `data.freshness` when the
+current content is recognizable and retains the existing `data.retrieved_at`
+field. A catalog read error still returns an error. Downloading the same
+version again can record a new confirmation while the catalog remains
+unreadable. Importing an already stored version preserves its existing
+catalog and model rows. Successful summary, stats and
+sessions responses carry `price_catalog` in the JSON envelope, which can
+report `unavailable` if the catalog facts cannot identify the content.
+Stale reports add `price_catalog_stale` to `warnings` and show a notice in the
+non-interactive text report. These reads and freshness checks use local
+state. Only an explicit online `price update` contacts models.dev.
+AgentDeck schedules no catalog checks or updates.
 
 ### Bundled catalog
 
@@ -2389,8 +2493,13 @@ also check the compiled catalog version before reuse.
 `price list [model] [--provider <vendor>]` displays local rates in USD per
 million tokens. `--at` selects the date for official tariffs and component
 overrides. Active exact overrides appear in the complete list, including
-overrides for dated IDs and aliases. `price status` and `price history`
-report catalog provenance. An existing official import can supply dated rules
+overrides for dated IDs and aliases. An exact label with an identity entry
+adds notes to text and optional `identities` to the JSON envelope. Notes
+include the entry's intervals and may accompany target rates at the query
+time, independent of whether a particular call would qualify for an
+interval. `price status` reports catalog provenance and
+`data.model_identities` with the table summary. `price history` continues
+to report catalog provenance. An existing official import can supply dated rules
 using `price override --file`. Imported rule sets use rule validity bases
 supported by both rc.1 and rc.2. The built-in policies are evaluated in memory.
 
@@ -2957,6 +3066,12 @@ removes only derived session state; core defaults and overrides survive.
 
 ### Desktop Snapshot Contract
 
+Model pricing rows can carry `mappings`, `unmapped_unpriced_calls`,
+`unmapped_reasons` and `unpriced_reasons`. The bounded Widget pricing items
+carry `mapped_identifiers` and may carry `unpriced_reasons`. A price-age
+health row can carry four optional fields for re-evaluation: `basis_at`,
+`age_basis`, `last_update_outcome` and `last_update_at`.
+
 `agentdeck --format json desktop snapshot --wire-version 1 --recent-limit N`
 is the v0.5.0 desktop refresh boundary. `N` defaults to `6` and must be from
 `1` through `20`. The command accepts no positional arguments and rejects text
@@ -3066,12 +3181,24 @@ stable release API was specified here and then withdrawn from v0.5.0 before it
 was built. Nothing replaced it: the desktop application issues no network
 request of any kind, which is a boundary property rather than only a dropped
 feature — the whole desktop surface reads local state through the CLI and
-nothing else. No menu item, preference, or string refers to an update, and the
-app never downloads, installs, replaces, relaunches, or requests privilege.
+nothing else. The app offers no menu item or preference to check for a new release.
+Compatibility messages can advise upgrading AgentDeck. The app never downloads, installs, replaces,
+relaunches, or requests privilege.
 Reintroducing a check needs its own requirement, surface contract, and privacy
 analysis.
 
 ### Desktop Application
+
+The menu-bar attribution view uses the model pricing rows in its By model
+hover. It shows mapping evidence and counts when present, with separate
+reasons for unpriced calls outside the mappings. The medium Trust layout
+adds mapped and, when nonzero, unpriced identifier counts to its coverage
+label when mappings exist. The large Trust layout can show a pricing-basis
+note with mapping groups and an unpriced remainder. The note follows its
+line budget and summarizes omitted entries. Without mappings, the large
+Trust layout can show reasons beside unpriced identifiers when supplied.
+Catalog age appears in the menu-bar Health view. The Widget shows no
+catalog-age warning.
 
 v0.5.0 ships `AgentDeck.app`, a macOS 26 menu-bar application with an embedded
 copy of this CLI as its only data source. It is a reading surface plus one
@@ -4359,6 +4486,19 @@ canonical URL, and SHA-256), distinct unpriced models, source readability,
 usage cursors, incomplete exact runs, session FTS availability, extension
 fingerprints, duplicate IDs, and missing paths.
 
+Quick and full `doctor` can report `price_freshness` when usable catalog
+facts identify the current catalog. An unknown or stale age makes that
+check a warning with code `price_catalog_age_unknown` or
+`price_catalog_stale`. A current or unverified age within the threshold can
+still carry a failed-update explanation without changing the check's
+`ok` status. A separate price read error can coexist with this row if the
+catalog facts remain recognizable. Unknown age uses the precise reason
+`price_catalog_time_missing` or `price_catalog_time_in_future`. Stale age
+uses `price_catalog_stale` or `price_catalog_unconfirmed` according to its
+basis, unless a visible failed attempt supplies `price_update_failed`.
+The last-attempt fields also let Health show a failure alongside an
+unknown-age reason.
+
 A check's `recovery_command` holds only a command line that runs as pasted.
 Doctor fills in the object it knows and quotes names for the shell. A lost
 credential value gives `agentdeck credential update <provider> --credential
@@ -4599,6 +4739,15 @@ No GUI layout or automatic recovery is introduced. Diagnosis does not certify
 WidgetTimeline operation, collision causality or actual system recovery.
 
 ### Health recovery and extension inventory
+
+The Health row **Price catalog age** uses the price-age reason and
+last-update fields. A recognized price-age reason with resource
+`price_catalog`, action `update_prices` and the exact recovery command
+`agentdeck price update` enables **Copy update command**. Copying puts the
+command on the clipboard. After a successful update, a subsequent health
+snapshot can reflect the new confirmation. An existing publication can
+still show its previous values if readable replacement facts or a
+successful refresh are unavailable.
 
 A lock refusal retains `error.code: state_busy` and exit `1`. Text names
 `resource: state` or `resource: scan` when known, gives a wait-and-retry
@@ -4927,6 +5076,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 51 | 2026-12-15 | Documents model identity evidence and how it appears in invocation details, usage reports, the menu bar and Trust Widgets. Defines catalog-age confirmation, update attempts, health and publication behavior. |
 | 50 | 2026-12-15 | Adds core schema 41 and the independent session proof column, allows a verified clean Antigravity rewrite to protect a later torn append across the two indexes, preserves local checkpoints through migration and portable backup, and documents proof refusal, read accounting, state-path stability, downgrade, directional serving recovery, and the menu bar's current-round skipped-record count. |
 | 49 | 2026-12-11 | Defines six macOS Widget kinds and 17 kind/size combinations: four Quota sizes with a three-client Extra Large, and an independent Extra Large Client comparison. Preserves readable quota windows and legacy settings, defines the missing-second-client Large fallback, and distinguishes zero, missing data, partial amounts and pricing coverage in a single v1 publication. Records the typography, progress tracks, age and per-kind reload rules; real WidgetKit host acceptance remains at RC. |
 | 48 | 2026-12-10 | Counts Codex rollout responses by verified execution, reconciles native and legacy representations and Guardian requester subtotals, and publishes typed session trees with additive CLI JSON and explicit coverage. Scope follows the verified root for linked Codex nodes. Usage statistics, desktop project and recent selections, and the Widget summary use verified root counts where specified. |

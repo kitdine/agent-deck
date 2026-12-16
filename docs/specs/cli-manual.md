@@ -813,6 +813,18 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
   timeline；run multiplier、session attribution、历史 provider snapshot 和有效价格
   在内存中一次聚合，不按 event 追加 SQL，也不读取 credential value。
 
+### 在用量报告中查看计价
+
+运行 `agentdeck usage summary daily --no-scan` 或
+`agentdeck usage stats --period all --no-scan`，查看已有记录。
+有映射时，`MAPPED` 显示目标模型和所用依据。有未计价项时，`UNPRICED` 列出
+这些模型，并在有相应文案时说明原因。`usage stats --top` 不会截断 `UNPRICED` 行。`--period all` 从当前状态库中最早的事件
+或信号开始，两者都没有时从本地当天开始。
+
+目录过期时，摘要、统计和会话报告会给出提醒。成功的 JSON 报告在外层
+`price_catalog` 字段记录目录时效和可用性。目录过期时，`warnings` 中包含
+`price_catalog_stale`。
+
 ### Usage Scan 性能契约
 
 - 每次成功的 standalone `usage scan` 都保存与扫描结果同一时点的 usage source
@@ -907,8 +919,31 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
 最后才使用旧目录。
 
 历史请求在确证的官方变价区间使用该费率，其余使用当前目录。导入的官方覆盖
-优先用于其生效日期内提供的组件。地区和接口不参与选价。
+优先用于其生效日期内提供的组件。地区不参与选价。若走到身份表的映射分支，端点和凭据渠道都要具备证据，并符合该区间的范围。
 `price status` 显示当前目录及模型、组件数。状态与历史的 JSON 保留完整来源和摘要。
+
+### 查看和更新价格目录
+
+1. 运行 `agentdeck price status`。目录时效可用时，查看 `CATALOG AGE`、
+   `CONFIRMED ONLINE` 和 `LAST UPDATE`。有首次出现时间时还会显示
+   `FIRST SEEN`。`model identities` 概括内置身份表。
+2. 要了解某个日志标签的身份依据，运行 `agentdeck price list codex-auto-review`。
+   有匹配的身份条目时会显示说明。如有费率，它们对应查询时点。
+3. 要在线确认目录，运行 `agentdeck price update`。成功表示本次下载内容的新确认
+   已记录。再运行 `agentdeck price status` 检查价格是否可读。
+4. 如果 `price status` 仍报错，运行 `agentdeck doctor`，查看 `usage` 错误。
+   重复下载同一版本不会修复已损坏的目录行。保留当前状态并报告读取错误。
+
+如果手上已有有效的 models.dev JSON 快照，将其保存为 `models-dev.json`，
+运行 `agentdeck price update --file models-dev.json` 导入。文件导入可以切换
+当前目录，但不会为导入的内容新增在线确认。
+
+年龄从当前内容的在线确认时刻算起。内容和内置快照相同，内置获取时间可作为
+确认依据。没有在线确认时，如有首次出现时间，年龄按该时间显示下限。经过
+超过 30 天时目录过期。
+
+各步使用同一个状态目录。要指定目录，把 `--state-dir` 放在子命令前。
+例如 `agentdeck --state-dir ./custom-state price status`。
 
 ## Session
 
@@ -1383,6 +1418,20 @@ Antigravity 的 usage 输出不带账号，不带邮箱的 StatusLine 帧同理�
 
 ## Desktop
 
+### 在菜单栏和小组件中查看计价
+
+打开菜单栏归因视图的 **By model**，将指针移到模型上，查看计价依据及已有的
+未计价原因。Trust 中号布局在有映射时显示已映射标识数，未计价标识数大于
+零时也会显示。大号布局可显示简短的计价依据。
+
+在 **Health** 中查看 **Price catalog age**。如果有 **Copy update command**，
+可以复制命令后到终端运行。使用自定义状态目录时，把同一个 `--state-dir`
+参数加到 `price update` 前。
+
+在线更新成功后，可刷新菜单栏查看新确认。用 `agentdeck price status` 检查
+价格目录是否可读。若仍报错，用 `agentdeck doctor` 查看 `usage` 错误，保留
+当前状态并报告读取错误。小组件不显示目录过期提醒。
+
 `desktop snapshot` 是 macOS host 可调用的稳定 JSON-only helper
 入口。它不扫描源日志、不创建或迁移数据库、不修改权限，也不联网：
 
@@ -1796,6 +1845,13 @@ SQLite 正常轮转侧文件与客户端替换外部日志仍受支持。
 也不写 Antigravity `settings.json`，目标机从自身原生来源和重新授权重建。
 
 ## Doctor、Watch、Run、Version、Help 与 Completion
+
+运行 `agentdeck doctor`。能识别当前目录时，查看 `price_freshness`，了解
+目录是否已过期或时效未知。最近一次尝试失败时，如果失败时刻缺失、晚于
+时效依据，或者依据缺失或在未来，该行可解释失败。
+
+如果 `price status` 仍报错，查看同一报告中的 `usage` 错误。时效恢复后
+这个读取错误仍可能存在。保留当前状态并报告读取错误。
 
 | 命令 | 含义与典型用例 | 参数与 Flags | 必填规则 | 示例 |
 | --- | --- | --- | --- | --- |
