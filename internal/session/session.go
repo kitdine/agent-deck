@@ -544,7 +544,7 @@ func sessionSourcesWithUnreadablePaths(home string, prepared []ingest.Source, un
 	}
 	paths := make([]source, 0, len(prepared))
 	for _, item := range prepared {
-		paths = append(paths, source{client: item.Client, path: item.Path, priority: item.Priority, identity: item.Identity, size: item.Size, modifiedAt: item.ModifiedAt, changedAt: item.ChangedAt, stable: item.Stable, readError: item.ReadError, native: item.Native, unreadablePaths: unreadable})
+		paths = append(paths, source{client: item.Client, path: item.Path, home: home, priority: item.Priority, identity: item.Identity, size: item.Size, modifiedAt: item.ModifiedAt, changedAt: item.ChangedAt, stable: item.Stable, readError: item.ReadError, native: item.Native, unreadablePaths: unreadable})
 	}
 	sort.Slice(paths, func(i, j int) bool {
 		if paths[i].priority != paths[j].priority {
@@ -615,7 +615,7 @@ func plannedReadRange(ctx context.Context, executor sessionExecutor, src source)
 		return ingest.ReadRange{}, false, err
 	}
 	if !found {
-		state, found, err = loadMovedSource(ctx, executor, src.client, path, src.identity, src.unreadablePaths)
+		state, found, err = loadMovedSource(ctx, executor, src.home, src.client, path, src.identity, src.unreadablePaths)
 		if err != nil {
 			return ingest.ReadRange{}, false, err
 		}
@@ -655,6 +655,7 @@ func plannedReadRange(ctx context.Context, executor sessionExecutor, src source)
 
 type source struct {
 	client, path      string
+	home              string
 	priority          int
 	noOrphanDocuments bool
 	identity          string
@@ -852,7 +853,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	}
 	if ingest.CompressedIdentity(src.identity) || (found && ingest.CompressedIdentity(state.identity)) {
 		if !found {
-			state, found, err = loadMovedSource(ctx, executor, src.client, path, src.identity, src.unreadablePaths)
+			state, found, err = loadMovedSource(ctx, executor, src.home, src.client, path, src.identity, src.unreadablePaths)
 			if err != nil {
 				return sourceUpdate{}, false, err
 			}
@@ -878,7 +879,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	update = sourceUpdate{path: path, precondition: sourcePrecondition{identity: identity, size: info.Size(), modifiedAt: info.ModTime().UnixNano(), changedAt: changedAt}}
 	if !found {
 		// A rename preserves source ownership and avoids a full index rebuild.
-		state, found, err = loadMovedSource(ctx, executor, src.client, path, identity, src.unreadablePaths)
+		state, found, err = loadMovedSource(ctx, executor, src.home, src.client, path, identity, src.unreadablePaths)
 		if err != nil {
 			return sourceUpdate{}, false, err
 		}
@@ -1302,7 +1303,7 @@ func loadCheckpoint(ctx context.Context, executor sessionExecutor, path string, 
 	}
 	return s, err == nil, err
 }
-func loadMovedSource(ctx context.Context, executor sessionExecutor, client, path, identity string, unreadable map[string]bool) (sourceState, bool, error) {
+func loadMovedSource(ctx context.Context, executor sessionExecutor, home, client, path, identity string, unreadable map[string]bool) (sourceState, bool, error) {
 	rows, err := executor.QueryContext(ctx, `SELECT source_path FROM session_sources WHERE identity=? AND source_path<>? ORDER BY source_path`, identity, path)
 	if err != nil {
 		return sourceState{}, false, err
@@ -1314,9 +1315,15 @@ func loadMovedSource(ctx context.Context, executor sessionExecutor, client, path
 		if err := rows.Scan(&old); err != nil {
 			return sourceState{}, false, err
 		}
+		// File identity can be reused across clients, but their checkpoints
+		// are only transferable within the same client.
+		oldClient := ingest.SourceClient(home, old)
+		if oldClient == "" || oldClient != client {
+			continue
+		}
 		// An inode match cannot transfer text from a source whose absence
 		// the current inventory could not establish.
-		if ingest.SourceGone(client, old, unreadable, os.Stat) {
+		if ingest.SourceGone(oldClient, old, unreadable, os.Stat) {
 			moved = old
 			break
 		}
