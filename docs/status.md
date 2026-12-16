@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-08-25
-updated: 2026-12-09
+updated: 2026-12-16
 ---
 
 # AgentDeck Project Status

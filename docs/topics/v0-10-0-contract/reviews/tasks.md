@@ -532,3 +532,18 @@ Completion gate: VERIFIED
 修复提交 `763a4ce3c1c9c22e01c3e71abe1f3a5191983ce1`，送审稿 `9db95d2ea2a6fb8605038d3cde060841e8502aa5`。复评由新的 Codex 6.3 Astra low 冷会话完成，结论 PASS，10/10，4 条全部关闭，无新增发现。联合验收一级编号连续为 1–13，最终 Core Schema 41 仍仅由 Antigravity 双库证明专题承担，相对链接与规约锚点存在，累计空白检查通过，未见本机绝对路径或临时产物引用。
 
 仅勾选文档 Review 后得到 `9fe1908143a7d3722f0e64522b349eb0b05a2c49`。状态 `a63929290653394b39b63cb9126fe86e79e44a762e20e96c08b8e4d9f773a1b8` 三项准则通过。两轮评审均未重算冻结语料的计数、金额与耗时，未运行专题文档检查器，未执行产品或版本组合验收。
+
+## Round 27 — 2026-12-16
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+本轮评审契约按装配现状的修订、稳定规范补充、发布说明草稿与归档。作者为 Codex 6.3 Astra medium，由 Codex 6.2 Sol high 冷会话独立评审，对象 `53f0caca633649dba42d45fe1bffa286e7742778`，结论 FAIL，7.5/10。成员合并点、用户决定、联合验收编号及归档内容均核对无误，共 6 条发现。
+
+- **V0100-CONTRACT-R27-F1 · P2**：旧版备份步骤未说明状态目录名含百分号转义时可能读到相邻目录的会话库。
+- **V0100-CONTRACT-R27-F2 · P2**：契约内容改变后仍保留旧候选的 Review 勾选。
+- **V0100-CONTRACT-R27-F3 · P3**：旧版对 Schema 41 归档的拒绝范围写得过宽，旧版仍可检查归档。
+- **V0100-CONTRACT-R27-F4 · P3**：发布说明未写旧大号额度小组件升级后可能只显示主端。
+- **V0100-CONTRACT-R27-F5 · P3**：发布说明误写 Antigravity 缺少模型的条件。
+- **V0100-CONTRACT-R27-F6 · P3**：项目状态页的更新日期未同步。
