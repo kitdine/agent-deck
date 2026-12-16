@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-08
-updated: 2026-12-11
+updated: 2026-12-16
 ---
 
 # Codex Auto-review 计价与价目表时效任务
@@ -75,10 +75,10 @@ UX 文档的 Draft 对应框架阶段，终版阶段在架构评审之后进行�
 | 2. `identity-resolution` | [x] | [x] |
 | 3. `identity-reporting` | [x] | [x] |
 | 4. `identity-desktop` | [x] | [x] |
-| 5. `identity-acceptance` | [ ] | [ ] |
+| 5. `identity-acceptance` | [x] | [x] |
 | 6. `catalog-freshness` | [x] | [x] |
 | 7. `freshness-reporting` | [x] | [x] |
-| 8. `freshness-acceptance` | [ ] | [ ] |
+| 8. `freshness-acceptance` | [x] | [x] |
 | 9. `freshness-health` | [x] | [x] |
 
 ### 1. `identity-table`（成员 A）
