@@ -3,7 +3,7 @@
 // AGENTDECK_PERF_OUT names a private (0700) directory owned by the current
 // user; when off, every entry point costs one nil check.
 //
-// A record carries only a fixed stage name, CLOCK_UPTIME_RAW nanoseconds,
+// A record carries only a fixed stage name, monotonic nanoseconds,
 // integer counts, the process role and fixed error codes. It never carries
 // paths, session identifiers, transcript text or credentials; Mark and Tx
 // reject names that are not declared identifiers.

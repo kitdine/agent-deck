@@ -336,16 +336,16 @@ func preparePublication(request RegisterRequest) (publication, error) {
 // swapped atomically so a failure before the receipt can swap it back.
 func (p publication) publish() error {
 	if p.replaced {
-		return unix.RenamexNp(p.source, p.root, unix.RENAME_SWAP)
+		return swapPublicationPaths(p.source, p.root)
 	}
-	return unix.RenamexNp(p.source, p.root, unix.RENAME_EXCL)
+	return renamePublicationExclusive(p.source, p.root)
 }
 
 func (p publication) unpublish() error {
 	if p.replaced {
-		return unix.RenamexNp(p.source, p.root, unix.RENAME_SWAP)
+		return swapPublicationPaths(p.source, p.root)
 	}
-	return unix.RenamexNp(p.root, p.source, unix.RENAME_EXCL)
+	return renamePublicationExclusive(p.root, p.source)
 }
 
 func (p publication) verify() error {

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -3636,6 +3637,13 @@ func TestHookRefusalLifecycleBothClients(t *testing.T) {
 	}
 }
 
+func expectedHeldLockReason() string {
+	if runtime.GOOS == "darwin" {
+		return string(store.LockReasonLive)
+	}
+	return string(store.LockReasonOwnerUnknown)
+}
+
 func TestLockContentionErrorTextAndJSON(t *testing.T) {
 	ctx := context.Background()
 	state := filepath.Join(t.TempDir(), "state")
@@ -3658,7 +3666,15 @@ func TestLockContentionErrorTextAndJSON(t *testing.T) {
 	if exit != 1 {
 		t.Fatalf("exit = %d, want 1; stderr = %s", exit, stderr.String())
 	}
-	wantText := "state_busy: AgentDeck state is busy.\n  resource: state\n  next: Wait for the current state operation to finish, then retry this command.\n  diagnose: agentdeck doctor\n"
+	wantReason := expectedHeldLockReason()
+	wantNext := "Do not remove state.lock. Stop the owning AgentDeck process through its normal lifecycle or wait and diagnose again."
+	var wantAction *string
+	if wantReason == string(store.LockReasonLive) {
+		wantNext = "Wait for the current state operation to finish, then retry this command."
+		action := "retry"
+		wantAction = &action
+	}
+	wantText := "state_busy: AgentDeck state is busy.\n  resource: state\n  next: " + wantNext + "\n  diagnose: agentdeck doctor\n"
 	if stderr.String() != wantText {
 		t.Fatalf("text stderr = %q, want %q", stderr.String(), wantText)
 	}
@@ -3694,11 +3710,11 @@ func TestLockContentionErrorTextAndJSON(t *testing.T) {
 	if env.Error.Details.Resource != "state" {
 		t.Fatalf("resource = %q, want 'state'", env.Error.Details.Resource)
 	}
-	if env.Error.Details.Reason != "lock_live" {
-		t.Fatalf("reason = %q, want 'lock_live'", env.Error.Details.Reason)
+	if env.Error.Details.Reason != wantReason {
+		t.Fatalf("reason = %q, want %q", env.Error.Details.Reason, wantReason)
 	}
-	if env.Error.Details.ActionKind == nil || *env.Error.Details.ActionKind != "retry" {
-		t.Fatalf("action_kind = %v, want 'retry'", env.Error.Details.ActionKind)
+	if !reflect.DeepEqual(env.Error.Details.ActionKind, wantAction) {
+		t.Fatalf("action_kind does not match the expected action for %s: %s", wantReason, stderr.String())
 	}
 	if env.Error.Details.RecoveryCommand != nil {
 		t.Fatalf("recovery_command = %v, want nil", env.Error.Details.RecoveryCommand)

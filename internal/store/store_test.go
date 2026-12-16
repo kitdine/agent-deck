@@ -2289,11 +2289,19 @@ func TestAcquireLockReturnsErrLockContention(t *testing.T) {
 	if contention.Resource != "state" {
 		t.Fatalf("contention.Resource = %q, want 'state'", contention.Resource)
 	}
-	if contention.Reason != string(LockReasonLive) {
-		t.Fatalf("contention.Reason = %q, want 'lock_live'", contention.Reason)
+	wantReason := LockReasonOwnerUnknown
+	if runtime.GOOS == "darwin" {
+		wantReason = LockReasonLive
 	}
-	if contention.ActionKind == nil || *contention.ActionKind != "retry" {
-		t.Fatalf("contention.ActionKind = %v, want 'retry'", contention.ActionKind)
+	if contention.Reason != string(wantReason) {
+		t.Fatalf("contention.Reason = %q, want %q", contention.Reason, wantReason)
+	}
+	if wantReason == LockReasonLive {
+		if contention.ActionKind == nil || *contention.ActionKind != "retry" {
+			t.Fatalf("contention.ActionKind = %v, want 'retry'", contention.ActionKind)
+		}
+	} else if contention.ActionKind != nil {
+		t.Fatalf("contention.ActionKind = %v, want nil for unknown owner", contention.ActionKind)
 	}
 	if contention.RecoveryCommand != nil {
 		t.Fatalf("contention.RecoveryCommand = %v, want nil", contention.RecoveryCommand)

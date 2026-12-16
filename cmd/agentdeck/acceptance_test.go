@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -96,9 +97,17 @@ func TestHealthRecoveryAcceptanceAcrossCLIAndDesktop(t *testing.T) {
 	}
 	const extensionScan = "agentdeck extension scan"
 	scopedExtensionScan := "agentdeck --state-dir '" + state + "' extension scan"
+	wantReason := expectedHeldLockReason()
+	var wantDoctorAction doctor.ActionKind
+	var wantWireAction *string
+	if wantReason == string(store.LockReasonLive) {
+		wantDoctorAction = "retry"
+		action := "retry"
+		wantWireAction = &action
+	}
 	for _, want := range []string{
-		"state_lock: warning (lock_live)",
-		"scan_lock: warning (lock_live)",
+		"state_lock: warning (" + wantReason + ")",
+		"scan_lock: warning (" + wantReason + ")",
 		"extensions: warning (extension_stale_inventory; count=1)",
 		"recovery: " + scopedExtensionScan,
 	} {
@@ -107,7 +116,12 @@ func TestHealthRecoveryAcceptanceAcrossCLIAndDesktop(t *testing.T) {
 		}
 	}
 	if strings.Contains(stdout.String(), "Remove state.lock") || strings.Contains(stdout.String(), "Remove scan.lock") {
-		t.Fatalf("live locks received removal guidance:\n%s", stdout.String())
+		t.Fatalf("contended locks received removal guidance:\n%s", stdout.String())
+	}
+	if wantReason == string(store.LockReasonOwnerUnknown) &&
+		(!strings.Contains(stdout.String(), "next: Do not remove state.lock.") ||
+			!strings.Contains(stdout.String(), "next: Do not remove scan.lock.")) {
+		t.Fatalf("locks with unknown owners lack removal warnings:\n%s", stdout.String())
 	}
 
 	stdout.Reset()
@@ -127,7 +141,7 @@ func TestHealthRecoveryAcceptanceAcrossCLIAndDesktop(t *testing.T) {
 	}
 	for name, resource := range map[string]string{"state_lock": "state", "scan_lock": "scan"} {
 		check := checks[name]
-		if check.Reason != "lock_live" || check.Resource != resource || check.ActionKind != "retry" || check.Recovery != "" {
+		if check.Reason != wantReason || check.Resource != resource || check.ActionKind != wantDoctorAction || check.Recovery != "" {
 			t.Fatalf("%s diagnosis = %#v", name, check)
 		}
 	}
@@ -156,8 +170,8 @@ func TestHealthRecoveryAcceptanceAcrossCLIAndDesktop(t *testing.T) {
 	}
 	for name, resource := range map[string]string{"state_lock": "state", "scan_lock": "scan"} {
 		check := wireChecks[name]
-		if check.Reason == nil || *check.Reason != "lock_live" || check.Resource == nil || *check.Resource != resource ||
-			check.ActionKind == nil || *check.ActionKind != "retry" || check.Recovery != "" {
+		if check.Reason == nil || *check.Reason != wantReason || check.Resource == nil || *check.Resource != resource ||
+			!reflect.DeepEqual(check.ActionKind, wantWireAction) || check.Recovery != "" {
 			t.Fatalf("%s wire diagnosis = %#v", name, check)
 		}
 	}

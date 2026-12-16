@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +37,11 @@ func TestDefaultPricingAcceptanceIgnoresFixture(t *testing.T) {
 		}
 		return
 	}
-	home, err := os.MkdirTemp("/private/tmp", "agentdeck-menubar-acceptance.")
+	tempRoot := os.TempDir()
+	if runtime.GOOS == "darwin" {
+		tempRoot = "/private/tmp"
+	}
+	home, err := os.MkdirTemp(tempRoot, "agentdeck-menubar-acceptance.")
 	if err != nil {
 		t.Fatal(err)
 	}

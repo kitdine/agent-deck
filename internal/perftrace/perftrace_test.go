@@ -169,8 +169,8 @@ func TestNowIsSharedAcrossProcesses(t *testing.T) {
 		os.Stdout.WriteString(strconv.FormatInt(Now(), 10))
 		os.Exit(0)
 	}
-	if runtime.GOOS != "darwin" {
-		t.Skip("cross-process uptime is defined on darwin only")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("cross-process uptime is defined on Darwin and Linux")
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestNowIsSharedAcrossProcesses$")
 	cmd.Env = append(os.Environ(), "PERFTRACE_CLOCK_CHILD=1")
