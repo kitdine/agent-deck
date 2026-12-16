@@ -294,3 +294,78 @@ extension DesktopCopyTests {
 		])
 	}
 }
+
+extension DesktopCopyTests {
+	/// Singular constant, plural constant, and the raw English singular.
+	private static var countCopy: [(name: String, one: String, other: String, english: String)] {
+		[
+			("heroCall", DesktopCopy.heroCallOne, DesktopCopy.heroCalls, "call"),
+			("heroSession", DesktopCopy.heroSessionOne, DesktopCopy.heroSessions, "session"),
+			("heroProject", DesktopCopy.heroProjectOne, DesktopCopy.heroProjects, "project"),
+			("listHintCall", DesktopCopy.listHintCallOne, DesktopCopy.listHintCalls, "%@ call"),
+			("trendCall", DesktopCopy.trendCallOne, DesktopCopy.trendCalls, "%lld call"),
+			("healthPassed", DesktopCopy.healthPassedOne, DesktopCopy.healthPassed, "%lld check passed"),
+			("rhythmDay", DesktopCopy.rhythmDayOne, DesktopCopy.rhythmDays, "%lld day"),
+			("sessionsMoreProject", DesktopCopy.sessionsMoreProjectOne, DesktopCopy.sessionsMoreProjects, "%lld more project"),
+			("moneyPartial", DesktopCopy.moneyPartialOne, DesktopCopy.moneyPartial, "%lld call is not in this amount"),
+			("originOverridesSummaryCount", DesktopCopy.originOverridesSummaryCountOne, DesktopCopy.originOverridesSummaryCount,
+				"%lld session classified manually"),
+			("sessionScopeMissingDuration", DesktopCopy.sessionScopeMissingDurationOne, DesktopCopy.sessionScopeMissingDuration,
+				"%lld session has no recorded duration and is not counted"),
+			("sessionScopeUnknownIncluded", DesktopCopy.sessionScopeUnknownIncludedOne, DesktopCopy.sessionScopeUnknownIncluded,
+				"%lld session with unconfirmed origin stays in Work"),
+			("originCodexRecord", DesktopCopy.originCodexRecord, DesktopCopy.originCodexRecords, "%lld background session record"),
+			("sessionScopeAnnouncement", DesktopCopy.sessionScopeAnnouncementOne, DesktopCopy.sessionScopeAnnouncement, "%1$@ · %2$lld session"),
+			("schemaSignalHookDropped", DesktopCopy.schemaSignalHookDroppedOne, DesktopCopy.schemaSignalHookDropped,
+				"%1$lld Hook delivery was dropped while this AgentDeck could not open its database"),
+			("switchChooseTarget", DesktopCopy.switchChooseTargetOne, DesktopCopy.switchChooseTarget, "%lld target"),
+			("sessionsToolCall", DesktopCopy.sessionsToolCall, DesktopCopy.sessionsToolCalls, "Tool call"),
+			("sessionsProjectCount", DesktopCopy.sessionsProjectCountOne, DesktopCopy.sessionsProjectCount, "%lld session"),
+		]
+	}
+
+	func testEnglishCountCopyHasASingularFormAndChineseReadsTheSame() throws {
+		let english = try bundle("en")
+		let chinese = try bundle("zh-Hans")
+		for copy in Self.countCopy {
+			XCTAssertEqual(english.localizedString(forKey: copy.one, value: nil, table: nil), copy.english, copy.name)
+			XCTAssertNotEqual(english.localizedString(forKey: copy.other, value: nil, table: nil), copy.english, copy.name)
+			XCTAssertEqual(chinese.localizedString(forKey: copy.one, value: nil, table: nil),
+				chinese.localizedString(forKey: copy.other, value: nil, table: nil), "\(copy.name): Chinese does not change")
+		}
+	}
+
+	/// Every place that shows one of these counts has to choose the singular. The
+	/// sites are read from the App's own sources so that a new or changed one
+	/// cannot pass with only the plural.
+	func testEveryCountSiteChoosesTheSingularForOne() throws {
+		let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+			.appendingPathComponent("AgentDeckApp")
+		let sources = try FileManager.default.contentsOfDirectory(at: app, includingPropertiesForKeys: nil)
+			.filter { $0.pathExtension == "swift" && $0.lastPathComponent != "DesktopCopy.swift" }
+		let lines = try sources.flatMap { file in
+			try String(contentsOf: file, encoding: .utf8).split(separator: "\n").map { (file.lastPathComponent, String($0)) }
+		}
+		// A column heading over a number, and a choice only offered between two or more.
+		let exempt = [
+			("MenuBarViewModel.swift", "label: t(DesktopCopy.heroCalls)"),
+			("MenuBarViewModel.swift", "t(DesktopCopy.switchChooseTarget, Int64(choices.count))"),
+		]
+		for copy in Self.countCopy {
+			let plural = try NSRegularExpression(pattern: "DesktopCopy\\.\(copy.name)s?(?![A-Za-z])")
+			let oneName = ["originCodexRecord", "sessionsToolCall"].contains(copy.name) ? copy.name : "\(copy.name)One"
+			var sites = 0
+			for (file, line) in lines {
+				// The plural constant's own name: the singular carries a suffix.
+				let range = NSRange(line.startIndex..., in: line)
+				let names = plural.matches(in: line, range: range).compactMap { Range($0.range, in: line).map { String(line[$0]) } }
+					.filter { $0 != "DesktopCopy.\(oneName)" }
+				guard !names.isEmpty, !exempt.contains(where: { $0.0 == file && line.contains($0.1) }) else { continue }
+				sites += 1
+				XCTAssertTrue(line.contains("DesktopCopy.\(oneName) : DesktopCopy.") || line.contains("(DesktopCopy.\(oneName), DesktopCopy."),
+					"\(file): \(line.trimmingCharacters(in: .whitespaces))")
+			}
+			XCTAssertGreaterThan(sites, 0, "\(copy.name): no site found, so this guard is not watching it")
+		}
+	}
+}

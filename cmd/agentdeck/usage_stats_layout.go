@@ -419,7 +419,7 @@ func (r statsTextRenderer) responsiveLegacyCoverageLines(width int) []string {
 		entry := fmt.Sprintf("%s/%s · %s", statsTitle(model.Client), shownModelName(model.Model), strings.Join(model.Components, ", "))
 		lines = append(lines, statsWrap(entry, width)...)
 	}
-	return append(lines, r.topNFooterLine(len(r.report.UnpricedModels), len(shown), "unpriced models")...)
+	return append(lines, r.topNFooterLine(len(r.report.UnpricedModels), len(shown), "unpriced model")...)
 }
 
 func (r statsTextRenderer) responsiveDetailCommandLines(width int) []string {
@@ -435,7 +435,7 @@ func (r statsTextRenderer) responsiveDetailCommandLines(width int) []string {
 		lines = append(lines, statsWrapCommand(fmt.Sprintf("[%d] %s", index+1, item.DetailCommand), width)...)
 	}
 	if len(lines) > 0 {
-		lines = append(lines, r.topNFooterLine(len(r.report.CacheSessions), len(shown), "cache sessions")...)
+		lines = append(lines, r.topNFooterLine(len(r.report.CacheSessions), len(shown), "cache session")...)
 	}
 	return lines
 }

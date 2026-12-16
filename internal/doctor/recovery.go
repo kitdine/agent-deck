@@ -1,0 +1,78 @@
+package doctor
+
+import (
+	"context"
+	"strings"
+	"unicode"
+
+	"github.com/kitdine/agent-deck/internal/provider"
+)
+
+// A check's recovery_command holds only a command that runs as pasted. Where
+// doctor cannot name what the command would act on, the check carries none and
+// NextStep says what to do in words.
+
+// NextStep is the guidance for a check code that has no command. It is empty
+// for every other code.
+func NextStep(code string) string {
+	switch code {
+	case "project_attribution_gate_missing", "project_attribution_gate_stale":
+		return "Run agentdeck provider use in a terminal for the provider you intend to use."
+	case "project_attribution_gate_unreadable":
+		return "Check the permissions of AgentDeck's state directory, then switch to the provider you intend to use again."
+	case "credential_missing":
+		return "Add a credential for each provider that lacks one, giving its endpoint and clients."
+	case "provider_config_drift":
+		return "Check the client configuration file, then switch to the provider you intend to use again."
+	default:
+		return ""
+	}
+}
+
+// commandLine renders agentdeck arguments as one shell line. ok is false for an
+// argument no quoting carries safely into every supported shell.
+func commandLine(args ...string) (string, bool) {
+	words := []string{"agentdeck"}
+	for _, arg := range args {
+		word, ok := commandWord(arg)
+		if !ok {
+			return "", false
+		}
+		words = append(words, word)
+	}
+	return strings.Join(words, " "), true
+}
+
+func commandWord(value string) (string, bool) {
+	if value == "" || strings.ContainsRune(value, '\\') || strings.ContainsFunc(value, unicode.IsControl) {
+		return "", false
+	}
+	plain := func(r rune) bool {
+		return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.'
+	}
+	if strings.IndexFunc(value, func(r rune) bool { return !plain(r) }) < 0 {
+		return value, true
+	}
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'", true
+}
+
+// rotateCommand asks for a new value of one named credential.
+func rotateCommand(providerName, credentialName string) string {
+	// A name starting with a dash would be read as a flag.
+	if strings.HasPrefix(providerName, "-") || strings.HasPrefix(credentialName, "-") {
+		return ""
+	}
+	command, ok := commandLine("credential", "update", providerName, "--credential", credentialName, "--rotate")
+	if !ok {
+		return ""
+	}
+	return command
+}
+
+func reapplyCommand(ctx context.Context, service provider.Service, client provider.Client) (string, bool) {
+	args, ok, err := service.ReapplySelection(ctx, client)
+	if err != nil || !ok || strings.HasPrefix(args[2], "-") {
+		return "", false
+	}
+	return commandLine(args...)
+}

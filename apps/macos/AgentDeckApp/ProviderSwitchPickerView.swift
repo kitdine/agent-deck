@@ -276,7 +276,7 @@ struct ProviderSwitchPickerView: View {
 		let selected = group.options.contains { $0.id == model.confirmingTarget?.id }
 		let reason = group.options.compactMap { reasonCopy($0.reasonCode) }.first
 		let detail = group.readyOptions.isEmpty ? reason ?? t(DesktopCopy.switchingUnavailable)
-			: t(DesktopCopy.switchChooseTarget, Int64(group.readyOptions.count))
+			: t(group.readyOptions.count == 1 ? DesktopCopy.switchChooseTargetOne : DesktopCopy.switchChooseTarget, Int64(group.readyOptions.count))
 		let disclosureLabel = group.directOption == nil ? "\(group.provider) · \(detail)"
 			: t(DesktopCopy.pickerInspectTargets, group.provider)
 		return VStack(spacing: 0) {

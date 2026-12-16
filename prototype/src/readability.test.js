@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  barReading, bodyHeight, columnHeight, planColumn, comparisonAmount, comparisonCoverage, comparisonPeak, comparisonRow, comparisonScale, contrastRatio,
+  barReading, bodyHeight, columnHeight, planColumn, comparisonAmount, comparisonCoverage, comparisonCoverageTitle, comparisonPeak, comparisonRow, comparisonScale, contrastRatio,
   editorOptions, groupWindows, pairable, planBlocks, planMedium, resolveExtraLargeClients, resolveLargeClients, resolveSingleClient,
   magnitudeTrend, rhythmCalendar, variantBelowTarget, variantsFor,
 } from "./readability.js";
@@ -175,6 +175,11 @@ test("the published Codex today fixture has no provider estimate and independent
   const row = comparisonRow({ periods, pricing });
   assert.deepEqual(row.amount, { kind: "none" });
   assert.deepEqual(row.coverage, { kind: "percent", value: 100, priced: 1, total: 1 });
+  const { priced, total } = row.coverage;
+  assert.equal(comparisonCoverageTitle(priced, total, "en"), "1 of 1 call priced");
+  assert.equal(comparisonCoverageTitle(0, total, "en"), "0 of 1 call priced");
+  assert.equal(comparisonCoverageTitle(priced, 2, "en"), "1 of 2 calls priced");
+  assert.equal(comparisonCoverageTitle(priced, total, "zh"), "1 次调用中 1 次已计价");
   assert.equal(comparisonRow({ periods, pricing: { ...pricing, item: { ...pricing.item, period: "7d" } } }).coverage.kind, "unavailable");
 });
 

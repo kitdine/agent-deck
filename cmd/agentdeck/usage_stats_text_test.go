@@ -143,7 +143,7 @@ func TestUsageStatsCacheSessionsAreCappedOnlyInText(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := output.String()
-	if strings.Count(text, "SESSION Codex/") != 10 || !strings.Contains(text, "+1 more cache sessions in JSON") || len(report.CacheSessions) != 11 {
+	if strings.Count(text, "SESSION Codex/") != 10 || !strings.Contains(text, "+1 more cache session in JSON") || len(report.CacheSessions) != 11 {
 		t.Fatalf("cache session text cap =\n%s", text)
 	}
 	assertUsageStatsWidth(t, text, 48)
@@ -165,7 +165,7 @@ func TestUsageStatsModelsAreCappedOnlyInText(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := output.String()
-	if strings.Count(text, "model-") != 8 || !strings.Contains(text, "+1 more models in JSON") || len(report.Models) != 9 {
+	if strings.Count(text, "model-") != 8 || !strings.Contains(text, "+1 more model in JSON") || len(report.Models) != 9 {
 		t.Fatalf("models text cap =\n%s", text)
 	}
 	for index := 0; index < 8; index++ {
@@ -195,7 +195,7 @@ func TestUsageStatsProvidersAreCappedOnlyInText(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := output.String()
-	if strings.Count(text, "prov-") != 8 || !strings.Contains(text, "+1 more providers in JSON") || len(report.Providers) != 9 {
+	if strings.Count(text, "prov-") != 8 || !strings.Contains(text, "+1 more provider in JSON") || len(report.Providers) != 9 {
 		t.Fatalf("providers text cap =\n%s", text)
 	}
 	for index := 0; index < 8; index++ {
@@ -224,7 +224,7 @@ func TestUsageStatsUnpricedModelsAreCappedOnlyInText(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := output.String()
-	if strings.Count(text, "Codex/unpriced-") != 12 || !strings.Contains(text, "+1 more unpriced models in JSON") || len(report.UnpricedModels) != 13 {
+	if strings.Count(text, "Codex/unpriced-") != 12 || !strings.Contains(text, "+1 more unpriced model in JSON") || len(report.UnpricedModels) != 13 {
 		t.Fatalf("unpriced models text cap =\n%s", text)
 	}
 	for index := 0; index < 12; index++ {
@@ -268,7 +268,7 @@ func TestUsageStatsModelCacheRowsAreCappedOnlyInText(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := output.String()
-	if strings.Count(text, "MODEL Codex/cache-") != 8 || !strings.Contains(text, "+1 more cache models in JSON") || len(report.Models) != 9 {
+	if strings.Count(text, "MODEL Codex/cache-") != 8 || !strings.Contains(text, "+1 more cache model in JSON") || len(report.Models) != 9 {
 		t.Fatalf("model cache text cap =\n%s", text)
 	}
 	for index := 0; index < 8; index++ {
@@ -466,7 +466,7 @@ func TestUsageStatsTopFlagOmittedKeepsSharedTopNDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	cacheText := cacheOutput.String()
-	if strings.Count(cacheText, "MODEL Codex/cache-") != 8 || !strings.Contains(cacheText, "+1 more cache models in JSON") {
+	if strings.Count(cacheText, "MODEL Codex/cache-") != 8 || !strings.Contains(cacheText, "+1 more cache model in JSON") {
 		t.Fatalf("unset --top did not keep per-model cache default:\n%s", cacheText)
 	}
 }

@@ -196,18 +196,24 @@ func storedWrapperKind(normalized string) string {
 // endpoint its snapshot recorded. It does not expose native configuration
 // values.
 func (s Service) ConfigDrift(ctx context.Context, home string) (int, error) {
-	drift := 0
+	drifted, err := s.DriftedClients(ctx, home)
+	return len(drifted), err
+}
+
+// DriftedClients is ConfigDrift naming the clients it counts.
+func (s Service) DriftedClients(ctx context.Context, home string) ([]Client, error) {
+	var drifted []Client
 	for _, client := range []Client{ClientCodex, ClientClaude} {
 		snapshot, err := s.Store.CurrentProviderSnapshot(ctx, string(client))
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		path, pathErr := defaultConfigPath(home, client)
 		if pathErr != nil {
-			drift++
+			drifted = append(drifted, client)
 			continue
 		}
 		var matches bool
@@ -223,10 +229,10 @@ func (s Service) ConfigDrift(ctx context.Context, home string) (int, error) {
 			matches, checkErr = ConfigMatchesEndpoint(client, path, snapshot.Endpoint)
 		}
 		if checkErr != nil || !matches {
-			drift++
+			drifted = append(drifted, client)
 		}
 	}
-	return drift, nil
+	return drifted, nil
 }
 
 func (s Service) Add(ctx context.Context, definition Definition, credential string) (store.Provider, error) {
@@ -1161,27 +1167,50 @@ func sealedRecord(secret store.CredentialSecret) credentialvault.Sealed {
 }
 
 func (s Service) sealCredential(ctx context.Context, reference, value string) (credentialvault.Sealed, error) {
-	storedKeys, err := s.Store.CredentialSecretKeys(ctx)
+	stored, err := s.storedKeysMatchVault(ctx)
 	if err != nil {
 		return credentialvault.Sealed{}, err
 	}
-	if len(storedKeys) == 0 {
+	if !stored {
 		return s.Vault.Seal(ctx, reference, value)
+	}
+	return s.Vault.SealExisting(ctx, reference, value)
+}
+
+// storedKeysMatchVault reports whether any credential ciphertext exists, and
+// fails when the live key cannot extend it.
+func (s Service) storedKeysMatchVault(ctx context.Context) (bool, error) {
+	storedKeys, err := s.Store.CredentialSecretKeys(ctx)
+	if err != nil {
+		return false, err
+	}
+	if len(storedKeys) == 0 {
+		return false, nil
 	}
 	liveKeyIDs, err := s.Vault.InspectKeyIDs(ctx)
 	if err != nil {
-		return credentialvault.Sealed{}, err
+		return false, err
 	}
 	for _, storedKey := range storedKeys {
 		if !credentialvault.IsSupportedKeyVersion(storedKey.KeyVersion) {
-			return credentialvault.Sealed{}, credentialvault.ErrKeyVersionUnsupported
+			return false, credentialvault.ErrKeyVersionUnsupported
 		}
 		expectedKeyID, supported := liveKeyIDs[storedKey.KeyVersion]
 		if !supported || storedKey.KeyID == "" || storedKey.KeyID != expectedKeyID {
-			return credentialvault.Sealed{}, credentialvault.ErrKeyMachineMismatch
+			return false, credentialvault.ErrKeyMachineMismatch
 		}
 	}
-	return s.Vault.SealExisting(ctx, reference, value)
+	return true, nil
+}
+
+// CanStoreCredential reports whether a new credential value could be saved
+// now, without writing anything or creating a key.
+func (s Service) CanStoreCredential(ctx context.Context) bool {
+	if s.Vault == nil {
+		return false
+	}
+	_, err := s.storedKeysMatchVault(ctx)
+	return err == nil
 }
 
 func mappings(definition Definition) []store.ClientMapping {

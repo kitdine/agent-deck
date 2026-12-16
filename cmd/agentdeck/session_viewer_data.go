@@ -180,8 +180,8 @@ func sessionViewerActivityPage(result activity.Page) sessionViewerPage {
 	return sessionViewerPage{
 		Rows: rows,
 		Summary: []string{fmt.Sprintf(
-			"%d calls · %d completed · %d failed · %d incomplete · average %s",
-			result.Summary.Total,
+			"%d %s · %d completed · %d failed · %d incomplete · average %s",
+			result.Summary.Total, countNoun(int64(result.Summary.Total), "call", "calls"),
 			result.Summary.Completed,
 			result.Summary.Failed,
 			result.Summary.Incomplete,

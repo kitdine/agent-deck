@@ -373,7 +373,7 @@ function TrendChart({ data, lang, state, status }) {
             <span>{money(data[active])}</span>
             <span>{formatTokens(data[active].totals.tokens)}</span>
             <span>
-              {formatNumber(data[active].totals.events, lang)} {dict.hero.events}
+              {formatNumber(data[active].totals.events, lang)} {(data[active].totals.events === 1 ? dict.heroOne : dict.hero).events}
             </span>
             {pinned != null && <i className="pin" aria-hidden="true" />}
           </>
@@ -1120,7 +1120,7 @@ function signalSummary(kind, lang, state) {
   if (kind === "workflow") {
     return `${dict.sessions.firstEdit} ${spanText(data.workflow.firstEditMinutes)}`;
   }
-  return `${formatNumber(data.tooling.calls, lang)} ${dict.sessions.toolCalls}`;
+  return `${formatNumber(data.tooling.calls, lang)} ${data.tooling.calls === 1 ? dict.sessions.toolCallOne : dict.sessions.toolCalls}`;
 }
 
 // 一个大类一行，点开露出它的子类。子类只在这一层出现：概览行始终是四个，
@@ -1239,7 +1239,7 @@ function SignalDetail({ kind, lang, state, money, onBack }) {
               <div className="list-row" key={item.key}>
                 <b>{dict.sessions.toolKinds[item.key]}</b>
                 <small>
-                  {formatNumber(item.calls, lang)} {dict.sessions.toolCalls}
+                  {formatNumber(item.calls, lang)} {item.calls === 1 ? dict.sessions.toolCallOne : dict.sessions.toolCalls}
                 </small>
                 <strong>{formatShare(item.share, lang)}</strong>
               </div>
@@ -1504,9 +1504,37 @@ function HealthCopyAction({ check, detail, dict }) {
   );
 }
 
+// 与原生 HealthDetailModel.listSections 同一规则（cli-design.md「Health lists issues first and folds
+// passed checks behind one "N checks passed" row」）：未通过的检查在前、各自保持 doctor 次序；
+// 价目表时效即使正常，带失败段时也留在外面；价格目录与价目表时效始终相邻。其余收进折叠行。
+function healthListSections(checks, dict) {
+  const problem = (check) => check.status !== "ok";
+  const ordered = [...checks.filter(problem), ...checks.filter((check) => !problem(check))];
+  const opens = (check) => problem(check) || (check.name === "price_freshness" && !!recoveryDetail(check, dict)?.failure);
+  const visible = ordered.filter(opens);
+  const folded = ordered.filter((check) => !opens(check));
+  const catalog = ordered.find((check) => check.name === "prices");
+  const age = ordered.find((check) => check.name === "price_freshness");
+  if (!catalog || !age) return { visible, folded };
+  const pair = [catalog, age];
+  const keepTogether = (group) => {
+    const first = group.findIndex((check) => pair.includes(check));
+    if (first < 0) return group;
+    const rest = group.filter((check) => !pair.includes(check));
+    return [...rest.slice(0, first), ...pair, ...rest.slice(first)];
+  };
+  return opens(catalog) || opens(age)
+    ? { visible: keepTogether(visible), folded: folded.filter((check) => !pair.includes(check)) }
+    : { visible, folded: keepTogether(folded) };
+}
+
 function HealthDetail({ lang, state, healthRecovery, onBack }) {
   const dict = useDict(lang);
   const health = healthOf(state, healthRecovery);
+  const [showsPassed, setShowsPassed] = useState(false);
+  const { visible, folded } = healthListSections(health.checks, dict);
+  // 2026-12-14 裁定：只在有检查未通过时显示标题前的警告图标（与页脚小点同一判定）。
+  const hasProblem = health.checks.some((check) => check.status !== "ok");
   return (
     <section className="panel">
       <div className="detail-head">
@@ -1515,51 +1543,79 @@ function HealthDetail({ lang, state, healthRecovery, onBack }) {
           {dict.sessions.back}
         </button>
         <span>
-          <Warning size={15} weight="fill" className="tone-text-warn" />
+          {hasProblem && <Warning size={15} weight="fill" className="tone-text-warn" />}
           {dict.status.healthTitle}
         </span>
       </div>
       <div className="card">
-        {health.checks.map((check) => {
-          const detail = recoveryDetail(check, dict);
-          const expanded = check.code === "schema_ahead" || check.code === "hook_deliveries_dropped" || !!detail;
-          return (
-          <div className={`list-row${expanded ? " expanded" : ""}`} data-health-code={check.code ?? "ok"} key={`${check.name}.${check.code ?? "ok"}`}>
-            <b>{dict.status.checks[check.name] ?? dict.status.checks.other}</b>
-            <small />
-            <strong className={check.status === "failed" ? "tone-text-bad" : check.status === "warning" ? "tone-text-warn" : "tone-text-good"}>
-              {dict.status.checkStatus[check.status]}
-            </strong>
-            {/* 两行都是散文：这一条没有可运行的命令，所以既不等宽也没有复制按钮。 */}
-            {check.code === "schema_ahead" && (
-              <div className="row-detail">
-                <p>{dict.status.schemaSignalCause(check.count, check.supported_count)}</p>
-                <p>{dict.status.schemaSignalRecovery}</p>
-              </div>
-            )}
-            {/* 丢弃计数是这一条唯一的信息量，不给它因由行就只剩一个没有解释的警告。
-                同样没有可运行的命令，所以只有一行、没有复制按钮。 */}
-            {check.code === "hook_deliveries_dropped" && (
-              <div className="row-detail">
-                <p>{dict.status.schemaSignalHookDropped(check.count)}</p>
-              </div>
-            )}
-            {detail && (
-              <div className="row-detail health-recovery-detail">
-                <p>{detail.cause}</p>
-                {detail.failure && <p data-health-failure>{detail.failure}</p>}
-                <p>{detail.next}</p>
-                {detail.effect && <p>{detail.effect}</p>}
-                {detail.manual && <p><strong>{dict.status.manualPrerequisite}</strong> {detail.manual}</p>}
-                <HealthCopyAction check={check} detail={detail} dict={dict} />
-              </div>
-            )}
-          </div>
-          );
-        })}
+        {visible.map((check) => <HealthCheckRow key={`${check.name}.${check.code ?? "ok"}`} check={check} dict={dict} />)}
+        {folded.length > 0 && (
+          <>
+            <button
+              type="button"
+              className="list-row health-fold"
+              aria-expanded={showsPassed}
+              aria-controls="health-folded-checks"
+              onClick={() => setShowsPassed((value) => !value)}
+            >
+              <span>{dict.status.healthPassed(folded.length)}</span>
+              <small />
+              <strong>{showsPassed ? <CaretDown size={11} /> : <CaretRight size={11} />}</strong>
+            </button>
+            <div id="health-folded-checks" className="health-folded" hidden={!showsPassed}>
+              {folded.map((check) => <HealthCheckRow key={`${check.name}.${check.code ?? "ok"}`} check={check} dict={dict} />)}
+            </div>
+          </>
+        )}
       </div>
       <p className="detail-note">{dict.status.healthNote}</p>
     </section>
+  );
+}
+
+function HealthCheckRow({ check, dict }) {
+  const detail = recoveryDetail(check, dict);
+  const reason = dict.status.healthReasonLabels[check.reason];
+  // Catalog age, schema version, and dropped Hook deliveries are already spelled out below.
+  const count = check.count > 0 && check.name !== "price_freshness"
+    && !["schema_ahead", "hook_deliveries_dropped"].includes(check.code) ? check.count : null;
+  const expanded = check.code === "schema_ahead" || check.code === "hook_deliveries_dropped" || !!detail;
+  return (
+    <div className={`list-row${expanded ? " expanded" : ""}`} data-health-code={check.code ?? "ok"}>
+      <span className="health-check-name">
+        <b>{dict.status.checks[check.name] ?? dict.status.checks.other}</b>
+        {count !== null && <span className="health-check-count">{count}</span>}
+      </span>
+      <small />
+      <strong className={check.status === "failed" ? "tone-text-bad" : check.status === "warning" ? "tone-text-warn" : "tone-text-good"}>
+        {dict.status.checkStatus[check.status]}
+      </strong>
+      {/* 两行都是散文：这一条没有可运行的命令，所以既不等宽也没有复制按钮。 */}
+      {check.code === "schema_ahead" && (
+        <div className="row-detail">
+          <p>{dict.status.schemaSignalCause(check.count, check.supported_count)}</p>
+          <p>{dict.status.schemaSignalRecovery}</p>
+        </div>
+      )}
+      {/* 丢弃计数是这一条唯一的信息量，不给它因由行就只剩一个没有解释的警告。
+          同样没有可运行的命令，所以只有一行、没有复制按钮。 */}
+      {check.code === "hook_deliveries_dropped" && (
+        <div className="row-detail">
+          <p>{dict.status.schemaSignalHookDropped(check.count)}</p>
+        </div>
+      )}
+      {detail && (
+        <div className="row-detail health-recovery-detail">
+          {reason && <p className="health-check-reason">{reason}</p>}
+          <p>{detail.cause}</p>
+          {detail.failure && <p data-health-failure>{detail.failure}</p>}
+          <p>{detail.next}</p>
+          {detail.effect && <p>{detail.effect}</p>}
+          {detail.manual && <p><strong>{dict.status.manualPrerequisite}</strong> {detail.manual}</p>}
+          <HealthCopyAction check={check} detail={detail} dict={dict} />
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1997,7 +2053,7 @@ function PopoverSurface({
                   ["projects", mixed ? null : caseTotals?.projects ?? view.sessions.projects],
                 ].map(([key, count], index) => (
                   <span key={key}>
-                    {count == null ? "—" : formatNumber(state === "empty" ? 0 : count, lang)} {dict.hero[key]}
+                    {count == null ? "—" : formatNumber(state === "empty" ? 0 : count, lang)} {(count === 1 && state !== "empty" ? dict.heroOne : dict.hero)[key]}
                     {index < 2 ? " · " : ""}
                   </span>
                 ))}

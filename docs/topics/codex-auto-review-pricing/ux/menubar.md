@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-08
-updated: 2026-12-09
+updated: 2026-12-14
 ---
 
 # 菜单栏：计价依据、未计价原因与价目表时效警告
@@ -315,23 +315,48 @@ updated: 2026-12-09
 | `attribution-models-mapped-multi.png` | `a044bf9a23d38a48c98f707a301060e3bb696aa90bc267141c66d3e86c43e257` |
 | `attribution-models-mapped.png` | `d4b0bf7acd85fd65567944a09ecb7d2016ad1de85abbec26bc8da389eaee7c1f` |
 | `attribution-models-unproven.png` | `6f2645e870aac0eefdfc7bd6c7a9450e5f0265cad835c632294825004cdb97c9` |
-| `health-price-current-failed.png` | `3ac9577d923aac184cfcc986f4c83f2fa4668a0fdf3097f1a1b9bdfb9b25e77d` |
-| `health-price-current.png` | `664b58452a7e8b869977d56f497cc6de94b1fcccedb34a9c190713bbd6a98c4d` |
-| `health-price-failed-no-time.png` | `f801684ed7fb52abc017352dd3278b564283d652b917c4c6121adaa38c7aa901` |
-| `health-price-one-day-en.png` | `e8c86801c16ab1ebd3256a30a2c7cb1463c60e42963f07454b43c4b65e8f6312` |
-| `health-price-stale-crossed.png` | `79e1ce64c109033b0477e9427b4ea0dd1bec87c7e42cf5a5cd6a64612a902827` |
-| `health-price-stale-en-280.png` | `b782acfd87995d56420e50ddfb77883fae1c143700fb90081d6faf827c5c7b28` |
-| `health-price-stale-failed.png` | `727c97e72800305ed9cee5e0ce80d63538c02851d4acf7ef728f5a028f496449` |
-| `health-price-stale-unconfirmed.png` | `416c7f8332ec80a8595704366f8be9284f1dad7f0b8762676cf268d24562042a` |
-| `health-price-stale.png` | `40988ec650e51156a544299e2a3fe52f35da8fad5461cca5eb4e9c5cc333d382` |
-| `health-price-time-future-failed.png` | `7fa370d079d669d8836bdc3fcf49270557d9a8f938fe669d49ca81ee6740783e` |
-| `health-price-time-future.png` | `7f00d3bd21f84dbfc3e9b69e3883dafea2647535cd48792ffcdbd1c51b12c0b2` |
-| `health-price-time-missing-failed.png` | `54cbc8ece4c6019b101865cb0584ff5f25264b922e7e7976c4f1416b46cd3188` |
-| `health-price-time-missing.png` | `053f8f3d8710c3d1172a2f123f14c5cb51c3d5304c4ad46a3bf893d0ce58987d` |
-| `health-price-unverified-failed.png` | `d1e1245c3d74b549a0f283a9ae9565e494e32e6b0722f4676c3efce62b8b7dae` |
+| `health-price-current-failed.png` | `b2b36bb6c4ae38967eada5f41788990fce95b6fd2d1fea38dc4c14e825da8712` |
+| `health-price-current.png` | `bf2dbd4551f22c50a15cc118009d643f52b09c6be731afcd93072ffb05a27721` |
+| `health-price-failed-no-time.png` | `cf079009d796eebc993f1322ccb2966ac28ebc1320f0f7dc82f841c07674d2fd` |
+| `health-price-one-day-en.png` | `d2bd0dd081f5d9f374f635077f360427971322e2a5161d74107cdaa31d18a31d` |
+| `health-price-stale-crossed.png` | `3ca19bf82ac5559f4489c077efd9b5a087990dbe79557a5618b95959e41f3dca` |
+| `health-price-stale-en-280.png` | `8f1b6efa87b1911e3e84db60c8baa1f38ae14df5057b8b2ca907c2097357a7d9` |
+| `health-price-stale-failed.png` | `43cc4d3b970ecae135a16706a5206ff3e0253e07991d5afbfe805b1eab0f34cd` |
+| `health-price-stale-unconfirmed.png` | `1a8c994b7367973faa81b0df1bb3617f4acfd3e74f225a416b43209b2dc8d987` |
+| `health-price-stale.png` | `5b96d564e61f705394624fa979ac069bc4c2a734bfcc91d57b1029e2ab206dce` |
+| `health-price-time-future-failed.png` | `e5b7cee0abeafd9d6aa61ba4c14fedebe176a5f6d672b71ec8d9519f96d5ca73` |
+| `health-price-time-future.png` | `924e630bde744c5cbc5e509429a6711f123b8091ecbea1b295c91855d97ebc50` |
+| `health-price-time-missing-failed.png` | `372994c2bfeaf8b23b69e1ea867d896135999d6933b42e0ff4f4833f72eed04a` |
+| `health-price-time-missing.png` | `f8b4ea33096b97f4a659baa5d1d76ee36d1375061648e2a71deb77a7f900a84a` |
+| `health-price-unverified-failed.png` | `c17d9114f166c0dca946f4f9d60f27ffd4cb1740615a0c081aa74f97d04b2470` |
 | `notice-price-stale.png` | `932254ce435a02e9622547b43b7956b8628d2f15ebff59399f97f89b75caa6ff` |
 
 原型源文件的改动与边界见 architecture.md「共享原型入口」。
 
-已知的原型局限：健康页标题旁的警告图标在原型中是固定的，所有健康状态都显示，包括 `health-price-current`。
-这是共享 `HealthDetail` 的既有写法，不属于本专题的设计；原生实现按真实汇总状态显示。
+健康页外框（用户 2026-12-13 裁定）：
+
+- 检查行与折叠行的外观以原型 `HealthDetail` 为准（用户 2026-12-14 裁定「原生全部改成原型的样子」）：状态字按
+  `tone-text-*` 取色（正常绿、警告橙、失败红），行首没有图标，带说明的行在状态字右侧没有展开箭头（整行仍是原生
+  折叠控件）；行间以 1 pt `--line-soft` 分隔；名称 12 pt medium、状态字 12 pt semibold、说明 11 pt `--dim` 且缩进
+  12 pt；「返回」为强调蓝 `--info`；页脚说明 11 pt `--dim`；折叠行是 `--muted` 文字加箭头，上方有分隔线。图标去掉后，
+  状态文字仍在每一行的辅助功能标签里。英文计数文案在数量为 1 时用单数（`1 check passed`、`1 call`），中文不变。
+- 原生展开行的 32 pt 标题区在分隔线下方垂直居中，第一段说明紧接标题区。原型补齐检查名旁的数量角标和说明首行的原因标签，文字与原生一致。时效天数、数据库版本和 Hook 丢弃数在说明中显示一次。
+- 正常检查收进一行「N 项检查正常」/「N checks passed」，默认收起。规则与 `docs/specs/cli-design.md`
+  「Health lists issues first and folds passed checks behind one "N checks passed" row」及原生一致：未通过的检查在前；
+  价目表时效带失败段时即使正常也留在外面；价格目录与价目表时效相邻。原型 `HealthDetail` 已按此改写，上列健康页标本随之重出。
+- 标题前的警告图标只在有检查未通过时显示（用户 2026-12-14 裁定）。检查行按与页脚小点相同的规则判定，正在进行的
+  扫描两处都不算。快照备注显示本地化说明并点亮页脚小点。标题图标仍由检查行状态决定。例如 `health-price-current` 与「正常但最近一次更新
+  失败」的几张标本没有图标。
+- 命令行只放可原样运行的命令（`docs/specs/cli-design.md`「Doctor」）。doctor 给不出命令的检查行只显示按 `code` 本地化的
+  说明文字，没有等宽命令，也没有复制按钮。
+- 页头从不截断数据龄。420 宽下应用名与完整数据龄放不下时（英文、刷新失败且数据龄为「Last updated N days ago」），
+  隐藏名称、保留图标（用户 2026-12-14 裁定），该图标在辅助功能树中以应用名命名。
+- 原生健康页与原型一致的另外几处：检查行放在一张卡片里；复制按钮带 1 pt 边框和抬升底色（没有分类动作的
+  恢复命令行同样如此），命令与按钮并排时共一条中线；页脚为「这些检查来自 agentdeck doctor，可在终端运行以查看
+  修复建议。」/「These checks come from agentdeck doctor; run it in a terminal for the recovery steps.」
+- 折叠区与可展开的检查行都是原生 `DisclosureGroup(isExpanded:)`，外观由 `HealthDisclosureStyle` 提供（整行为一个 plain 按钮、
+  只有折叠行画行尾 chevron、展开内容在下方），外观见上。辅助功能树因此是每处一个带 `AXPress` 的 `AXDisclosureTriangle`：
+  `AXValue` 为 0/1，按压后展开内容随之出现与消失；行级标签仍是 `accessibilityText(expanded:)`（名称、状态，展开时再加原因、
+  说明、影响）；展开区里的复制按钮是它自己的 `AXButton`。不要把 `DisclosureGroup` 放进 `.accessibilityRepresentation`
+  （会得到一个匿名 `AXGroup` 加一个没有 `AXPress` 的三角，VoiceOver 无法展开），也不要只给它补 `.accessibilityAction`
+  （三角本身仍然没有 `AXPress`）。`HealthDisclosureAccessibilityTests` 读取真实的辅助功能树来保护这一点；它不替代用 VoiceOver 的实机验收。

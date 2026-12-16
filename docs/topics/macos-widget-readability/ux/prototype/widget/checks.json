@@ -638,7 +638,8 @@
           "amountText": "$0.00",
           "coverageText": "— Nothing to price"
         }
-      ]
+      ],
+      "codexCoverageTitle": "1 of 1 call priced"
     },
     {
       "run": "compare-publishedAmounts-zh-light",
@@ -658,7 +659,8 @@
           "amountText": "$0.00",
           "coverageText": "— 无需计价的调用"
         }
-      ]
+      ],
+      "codexCoverageTitle": "1 次调用中 1 次已计价"
     },
     {
       "run": "compare-vs-large-legacy",

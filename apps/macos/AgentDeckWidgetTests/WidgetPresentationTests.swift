@@ -1419,6 +1419,9 @@ extension WidgetPresentationTests {
 	func testSessionRowTextKeepsScopeCountAndUnknownTogether() {
 		let english = Locale(identifier: "en_US")
 		XCTAssertEqual(WidgetSessionScopeText.visible(.value(scope: .work, count: 3, unknownCount: 1, retainedAt: nil), locale: english), "Work 3 sessions · Unknown 1")
+		XCTAssertEqual(WidgetSessionScopeText.visible(.value(scope: .work, count: 1, unknownCount: 0, retainedAt: nil), locale: english), "Work 1 session · Unknown 0")
+		let one = WidgetSessionScopeText.accessibility(.value(scope: .work, count: 1, unknownCount: 0, retainedAt: nil), period: .today, locale: english)
+		XCTAssertTrue(one.value.contains("1 session,"), one.value)
 		XCTAssertEqual(WidgetSessionScopeText.visible(.value(scope: .auxiliary, count: 0, unknownCount: 0, retainedAt: nil), locale: english), "Aux 0 sessions · Unknown 0")
 		XCTAssertEqual(WidgetSessionScopeText.visible(.value(scope: .all, count: 4, unknownCount: nil, retainedAt: nil), locale: english), "All 4 sessions · Unknown —")
 		// Large counts compact visibly but are read in full.

@@ -347,6 +347,10 @@ struct HealthDetailModel: Equatable, Sendable {
 	let notes: [String]
 	let source: String
 
+	/// Whether any check did not pass. Snapshot notes ask nothing of the user
+	/// and do not count.
+	var hasProblem: Bool { rows.contains { $0.severity != nil } }
+
 	/// The list uses these groups rather than changing a row's severity to keep
 	/// related pricing checks together.
 	var listSections: (visible: [HealthCheckRow], folded: [HealthCheckRow]) {
@@ -760,7 +764,11 @@ final class MenuBarViewModel {
 	]
 
 	private var healthNotes: [String] {
-		(presentation.snapshot?.warnings ?? []).filter { !Self.readFailures.contains($0) }.map(warningCopy)
+		var seen = Set<String>()
+		return (presentation.snapshot?.warnings ?? [])
+			.filter { !Self.readFailures.contains($0) }
+			.map(warningCopy)
+			.filter { seen.insert($0).inserted }
 	}
 
 	/// The dot on the health button.
@@ -770,7 +778,6 @@ final class MenuBarViewModel {
 		return severities.isEmpty && healthNotes.isEmpty ? nil : .warning
 	}
 
-	/// An unrecognized code is shown verbatim rather than dropped.
 	func warningCopy(_ code: String) -> String {
 		switch code {
 		case "source_coverage_partial": t(DesktopCopy.sourceCoveragePartial)
@@ -783,7 +790,9 @@ final class MenuBarViewModel {
 		case "health_unavailable": t(DesktopCopy.warningHealthUnavailable)
 		case "state_close_failed": t(DesktopCopy.warningStateCloseFailed)
 		case "sessions_close_failed": t(DesktopCopy.warningSessionsCloseFailed)
-		default: t(DesktopCopy.warningUnknown, code)
+		case "work_signals_unavailable": t(DesktopCopy.warningWorkSignalsUnavailable)
+		case "subscription_unavailable": t(DesktopCopy.warningSubscriptionUnavailable)
+		default: t(DesktopCopy.warningUnknown)
 		}
 	}
 
@@ -931,7 +940,7 @@ final class MenuBarViewModel {
 			if amount.status == .none {
 				hint = [t(DesktopCopy.moneyNone)] + reasons
 			} else {
-				hint = (unpriced > 0 ? [t(DesktopCopy.moneyPartial, unpriced)] : []) + reasons
+				hint = (unpriced > 0 ? [t(unpriced == 1 ? DesktopCopy.moneyPartialOne : DesktopCopy.moneyPartial, unpriced)] : []) + reasons
 				if hint.isEmpty { hint = [t(DesktopCopy.moneyPartlyUnpriced)] }
 			}
 		}
@@ -941,10 +950,10 @@ final class MenuBarViewModel {
 			hint: hint,
 			tokens: DesktopFormat.tokens(period.totals.tokens),
 			counts: [
-				(DesktopCopy.heroCalls, period.totals.events as Int64?),
-				(DesktopCopy.heroSessions, period.totals.sessions),
-				(DesktopCopy.heroProjects, sessionStatistics.map { Int64($0.distinctProjects) }),
-			].map { key, count in "\(count.map(DesktopFormat.count) ?? "—") \(t(key))" }
+				(DesktopCopy.heroCallOne, DesktopCopy.heroCalls, period.totals.events as Int64?),
+				(DesktopCopy.heroSessionOne, DesktopCopy.heroSessions, period.totals.sessions),
+				(DesktopCopy.heroProjectOne, DesktopCopy.heroProjects, sessionStatistics.map { Int64($0.distinctProjects) }),
+			].map { one, other, count in "\(count.map(DesktopFormat.count) ?? "—") \(t(count == 1 ? one : other))" }
 		)
 	}
 
@@ -1105,7 +1114,7 @@ final class MenuBarViewModel {
 			models: usage.enumerated().map { index, item in
 				let share = Self.fraction(item.tokens, of: total)
 				return modelRow(item, index: index, scope: scope.client, value: DesktopFormat.tokens(item.tokens), share: share ?? 0,
-					hint: [tokenHint(item.tokens, share: share ?? 0)] + (item.calls.map { [t(DesktopCopy.listHintCalls, DesktopFormat.count($0))] } ?? []))
+					hint: [tokenHint(item.tokens, share: share ?? 0)] + (item.calls.map { [t($0 == 1 ? DesktopCopy.listHintCallOne : DesktopCopy.listHintCalls, DesktopFormat.count($0))] } ?? []))
 			},
 			tokenMix: parts.map { id, label, tokens, tone in
 				PanelRowModel(id: id, name: t(label), tone: tone, value: DesktopFormat.tokens(tokens), share: Self.fraction(tokens, of: mix.total) ?? 0,
@@ -1351,7 +1360,7 @@ final class MenuBarViewModel {
 			WorkSignalToolRow(
 				id: row.kind,
 				label: workSignalToolLabel(row.kind),
-				callsText: "\(DesktopFormat.count(row.calls)) \(t(DesktopCopy.sessionsToolCalls))",
+				callsText: "\(DesktopFormat.count(row.calls)) \(t(row.calls == 1 ? DesktopCopy.sessionsToolCall : DesktopCopy.sessionsToolCalls))",
 				shareText: DesktopFormat.workSignalPercent(row.share)
 			)
 		}
@@ -1385,7 +1394,7 @@ final class MenuBarViewModel {
 					title: workSignalTitle(.tooling),
 					value: uncapturedSections.contains(.tooling)
 						? nil
-						: tooling.map { "\(DesktopFormat.count($0.calls)) \(t(DesktopCopy.sessionsToolCalls))" } ?? "—"
+						: tooling.map { "\(DesktopFormat.count($0.calls)) \(t($0.calls == 1 ? DesktopCopy.sessionsToolCall : DesktopCopy.sessionsToolCalls))" } ?? "—"
 				),
 			],
 			activityRows: activityRows,
@@ -1535,7 +1544,7 @@ final class MenuBarViewModel {
 			DesktopFormat.share(Self.fraction(cells.filter(include).reduce(0) { $0 + ($1.tokens ?? 0) }, of: total))
 		}
 		return [
-			StatChip(id: "streak", label: t(DesktopCopy.rhythmStreak), value: t(DesktopCopy.rhythmDays, Int64(longest))),
+			StatChip(id: "streak", label: t(DesktopCopy.rhythmStreak), value: t(longest == 1 ? DesktopCopy.rhythmDayOne : DesktopCopy.rhythmDays, Int64(longest))),
 			StatChip(id: "late-night", label: t(DesktopCopy.rhythmLateNight), value: share { $0.hour >= 22 || $0.hour <= 5 }),
 			StatChip(id: "weekend", label: t(DesktopCopy.rhythmWeekend), value: share { $0.weekday >= 5 }),
 		]
@@ -1677,9 +1686,12 @@ final class MenuBarViewModel {
 		_ = dateRevision
 		let checks = snapshot?.health.checks ?? []
 		let now = now()
+		// The process time zone, which an acceptance clock sets; the system
+		// zone (`TimeZone.current`) does not follow it.
+		let timeZone = NSTimeZone.default
 		let rows = checks.enumerated().map { index, check in
 			let action = healthAction(check)
-			let ageCopy = PriceFreshnessHealthCopy(check: check, now: now)
+			let ageCopy = PriceFreshnessHealthCopy(check: check, now: now, timeZone: timeZone)
 			let isPriceAge = check.name == "price_freshness"
 			return HealthCheckRow(
 				id: "check.\(index).\(check.name)",
@@ -1690,7 +1702,7 @@ final class MenuBarViewModel {
 				recovery: !isPriceAge && healthReasonCopy(check.reason) == nil ? check.recoveryCommand : nil,
 				code: check.code, count: isPriceAge ? nil : check.count, supportedCount: check.supportedCount,
 				cause: ageCopy?.cause ?? healthCause(check),
-				recoveryProse: ageCopy?.next ?? (check.code == "schema_ahead" ? t(DesktopCopy.schemaSignalRecovery) : healthNextCopy(check.reason)),
+				recoveryProse: ageCopy?.next ?? (check.code == "schema_ahead" ? t(DesktopCopy.schemaSignalRecovery) : healthNextCopy(check.reason) ?? healthCommandlessNext(check)),
 				reasonLabel: healthSourceLocation(check) ?? healthReasonCopy(check.reason)
 					?? check.reason.flatMap { DesktopCopy.healthManagedClientKeys[$0].map { t($0) } },
 				effect: ageCopy?.effect ?? healthEffectCopy(check.reason),
@@ -1722,7 +1734,7 @@ final class MenuBarViewModel {
 			return t(DesktopCopy.schemaSignalCause, Int64(stored), Int64(supported))
 		}
 		if check.code == "hook_deliveries_dropped", let count = check.count {
-			return t(DesktopCopy.schemaSignalHookDropped, Int64(count))
+			return t(count == 1 ? DesktopCopy.schemaSignalHookDroppedOne : DesktopCopy.schemaSignalHookDropped, Int64(count))
 		}
 		return nil
 	}
@@ -1767,6 +1779,12 @@ final class MenuBarViewModel {
 
 	private func healthNextCopy(_ reason: String?) -> String? {
 		guard let reason, let key = DesktopCopy.healthNextKeys[reason] else { return nil }
+		return t(key)
+	}
+
+	/// What to do when the producer named no command for this code.
+	private func healthCommandlessNext(_ check: DesktopHealthCheckV1) -> String? {
+		guard check.recoveryCommand == nil, let code = check.code, let key = DesktopCopy.healthCodeNextKeys[code] else { return nil }
 		return t(key)
 	}
 
@@ -2008,7 +2026,7 @@ final class MenuBarViewModel {
 			cost: cost.text,
 			magnitude: byTokens ? Double(tokens) : cost.number ?? 0,
 			inWindow: value != nil,
-			accessibilityValue: "\(cost.text), \(DesktopFormat.tokens(tokens)), \(t(DesktopCopy.trendCalls, events))"
+			accessibilityValue: "\(cost.text), \(DesktopFormat.tokens(tokens)), \(t(events == 1 ? DesktopCopy.trendCallOne : DesktopCopy.trendCalls, events))"
 		)
 	}
 }

@@ -1642,7 +1642,7 @@ enum WidgetSessionScopeText {
 			return WidgetCopy.text("Session scope unavailable", bundle: bundle)
 		}
 		let unknown = unknownCount.map { WidgetFormat.sessionCount($0, locale: locale) } ?? "—"
-		let figures = "\(scopeShort(scope, bundle: bundle)) \(WidgetFormat.sessionCount(count, locale: locale)) \(WidgetCopy.text("sessions", bundle: bundle)) · \(WidgetCopy.text("Unknown", bundle: bundle)) \(unknown)"
+		let figures = "\(scopeShort(scope, bundle: bundle)) \(WidgetFormat.sessionCount(count, locale: locale)) \(WidgetCopy.text(count == 1 ? "session" : "sessions", bundle: bundle)) · \(WidgetCopy.text("Unknown", bundle: bundle)) \(unknown)"
 		guard let age = retainedAge(retainedAt, now: now, locale: locale, bundle: bundle) else { return figures }
 		return "\(figures) · \(age)"
 	}
@@ -1657,7 +1657,7 @@ enum WidgetSessionScopeText {
 		let unknown = unknownCount.map { WidgetFormat.fullCount($0, locale: locale) } ?? WidgetCopy.text("Data unavailable", bundle: bundle)
 		return WidgetAccessibility.metric(label: label, values: [
 			scopeFull(scope, bundle: bundle),
-			"\(WidgetFormat.fullCount(count, locale: locale)) \(WidgetCopy.text("sessions", bundle: bundle))",
+			"\(WidgetFormat.fullCount(count, locale: locale)) \(WidgetCopy.text(count == 1 ? "session" : "sessions", bundle: bundle))",
 			"\(WidgetCopy.text("Unknown", bundle: bundle)) \(unknown)",
 			WidgetCopy.period(period, bundle: bundle),
 			retainedAge(retainedAt, now: now, locale: locale, bundle: bundle),

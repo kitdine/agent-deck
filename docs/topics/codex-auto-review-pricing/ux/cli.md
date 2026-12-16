@@ -727,7 +727,7 @@ INVOCATION #1
     `Totals.Pricing.UnpricedModels` 生成、同样不截断的 `UNPRICED`，没有 `UNPRICED MODELS` 列表；改动后区块是 `MAPPED` 行
     加新的 `UNPRICED` 行，新行取代主线那一行。
   - 没有 `Totals.Pricing`：目前只有测试中的合成报告走到。`COVERAGE` 标题、`PRICED`、`UNPRICED <N> events` 与
-    `UNPRICED MODELS` 列表照旧，列表仍按默认 12 条和 `--top` 截断，页脚 `+N more unpriced models in JSON` 只计列表。
+    `UNPRICED MODELS` 列表照旧，列表仍按默认 12 条和 `--top` 截断，页脚只计列表，例如省略一条时是 `+1 more unpriced model in JSON`，两条时是 `+2 more unpriced models in JSON`。
     `MAPPED` 行与新的 `UNPRICED` 行接在列表与页脚之后，位于区块末尾；被列表截掉的模型仍列在新的 `UNPRICED` 行里。
 - `usage stats` 的 `--top` 帮助文本随之改写（tasks.md 任务 #3）：只指 `UNPRICED MODELS` 列表，并写明 `UNPRICED` 行不受它影响；
   其余标志的说明不变。帮助文本不是原型标本，改后全文以任务 #3 为准。主线 `782fbcbd` 的 `cmd/agentdeck/main.go:4344`：

@@ -260,6 +260,12 @@ export function comparisonAmount(totals) {
 }
 
 // 覆盖的读法：分母 = 已计价 + 未计价事件数。分母为零写 —；大于零写百分比（可以是 0%）。
+export function comparisonCoverageTitle(priced, total, lang) {
+  return lang === "zh"
+    ? `${total} 次调用中 ${priced} 次已计价`
+    : `${priced} of ${total} ${total === 1 ? "call" : "calls"} priced`;
+}
+
 export function comparisonCoverage(pricing, period) {
   if (!pricing?.available || !pricing.item || (period !== undefined && pricing.item.period !== period)) return { kind: "unavailable" };
   const { priced_events: priced, unpriced_events: unpriced } = pricing.item;

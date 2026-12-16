@@ -365,14 +365,18 @@ func (p *usageProgressOutput) writeProgressLocked() {
 		if p.sessionProgress.Total == 0 {
 			return
 		}
-		message := fmt.Sprintf("session scan: %d/%d source files, %d documents, %d skipped", p.sessionProgress.Processed, p.sessionProgress.Total, p.sessionProgress.Documents, p.sessionProgress.Skipped)
+		progress := p.sessionProgress
+		files := countNoun(int64(progress.Total), "source file", "source files")
+		documents := countNoun(int64(progress.Documents), "document", "documents")
+		message := fmt.Sprintf("session scan: %d/%d %s, %d %s, %d skipped", progress.Processed, progress.Total, files, progress.Documents, documents, progress.Skipped)
 		p.writeProgressMessageLocked(message)
 		return
 	}
 	if p.progress.Total == 0 {
 		return
 	}
-	message := fmt.Sprintf("usage scan: %d/%d source files", p.progress.Processed, p.progress.Total)
+	files := countNoun(int64(p.progress.Total), "source file", "source files")
+	message := fmt.Sprintf("usage scan: %d/%d %s", p.progress.Processed, p.progress.Total, files)
 	if p.progress.Reason != "" {
 		message += " (" + p.progress.Reason + ")"
 	}
@@ -659,6 +663,16 @@ func renderCommandErrorText(w io.Writer, err error) {
 		fmt.Fprintln(w, "  next: Run read-only diagnostics before taking recovery action.")
 		fmt.Fprintln(w, "  diagnose: agentdeck doctor")
 		return
+	}
+	var coverage *usage.ModelsDevCoverageError
+	if errors.As(err, &coverage) {
+		if prefix, ok := strings.CutSuffix(err.Error(), coverage.Error()); ok {
+			models := countNoun(int64(coverage.Models), "model", "models")
+			rows := countNoun(int64(coverage.InvalidRows), "invalid row", "invalid rows")
+			fmt.Fprintf(w, "%smodels.dev catalog has insufficient first-party coverage (%d %s, %d OpenAI, %d Anthropic, %d %s)\n",
+				prefix, coverage.Models, models, coverage.OpenAI, coverage.Anthropic, coverage.InvalidRows, rows)
+			return
+		}
 	}
 	fmt.Fprintln(w, err)
 }
@@ -3714,7 +3728,12 @@ func renderWatchText(w io.Writer, event watch.Event) error {
 		_, err := fmt.Fprintf(w, "%s Watch scan skipped: %s.\n", at, strings.ReplaceAll(event.Reason, "_", " "))
 		return err
 	}
-	labels := map[string]string{"usage": "usage records", "session": "session documents", "extension": "extension inventory entries"}
+	count := int64(event.Changes)
+	labels := map[string]string{
+		"usage":     countNoun(count, "usage record", "usage records"),
+		"session":   countNoun(count, "session document", "session documents"),
+		"extension": countNoun(count, "extension inventory entry", "extension inventory entries"),
+	}
 	label := labels[event.Domain]
 	if label == "" {
 		label = event.Domain
@@ -5632,7 +5651,8 @@ func renderPriceHistoryWithIdentities(w io.Writer, values []usage.PriceCatalog, 
 		if value.TariffDigest == "" {
 			continue
 		}
-		if _, err := fmt.Fprintf(w, "%s · %d tariff rules · %s\n", value.Version, value.TariffRules, value.TariffDigest); err != nil {
+		label := countNoun(int64(value.TariffRules), "tariff rule", "tariff rules")
+		if _, err := fmt.Fprintf(w, "%s · %d %s · %s\n", value.Version, value.TariffRules, label, value.TariffDigest); err != nil {
 			return err
 		}
 	}
@@ -6102,6 +6122,10 @@ func renderDoctorText(w io.Writer, report doctor.Report) error {
 			}
 		} else if check.Recovery != "" {
 			if _, err := fmt.Fprintf(w, "  recovery: %s\n", check.Recovery); err != nil {
+				return err
+			}
+		} else if next := doctor.NextStep(check.Code); next != "" {
+			if _, err := fmt.Fprintf(w, "  next: %s\n", next); err != nil {
 				return err
 			}
 		}

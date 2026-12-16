@@ -140,7 +140,7 @@ struct TrendChart: View {
 					Group {
 						Text(active.cost)
 						Text(DesktopFormat.tokens(active.tokens))
-						Text(t(DesktopCopy.trendCalls, active.events))
+						Text(t(active.events == 1 ? DesktopCopy.trendCallOne : DesktopCopy.trendCalls, active.events))
 					}
 					.foregroundStyle(DesktopVisualTheme.muted)
 					Spacer(minLength: 0)
@@ -690,7 +690,7 @@ struct SessionsPanelView: View {
 			}
 			if showsAllProjects, scope.moreProjects > 0 {
 				SessionDivider()
-				Text(t(DesktopCopy.sessionsMoreProjects, Int64(scope.moreProjects)))
+				Text(t(scope.moreProjects == 1 ? DesktopCopy.sessionsMoreProjectOne : DesktopCopy.sessionsMoreProjects, Int64(scope.moreProjects)))
 					.font(.system(size: 11))
 					.foregroundStyle(DesktopVisualTheme.dim)
 					.padding(.top, 7)
@@ -1154,6 +1154,9 @@ private struct SessionDetailView: View {
 		if let copied, copied.target == .sessionID {
 			Image(systemName: copied.succeeded ? "checkmark" : "exclamationmark.triangle")
 				.foregroundStyle(copied.succeeded ? DesktopVisualTheme.good : DesktopVisualTheme.warning)
+				// SwiftUI gives a `checkmark…` symbol the selected trait, and
+				// the button would report itself selected.
+				.accessibilityRemoveTraits(.isSelected)
 		} else {
 			Image(systemName: "doc.on.doc").foregroundStyle(DesktopVisualTheme.muted)
 		}
@@ -1443,6 +1446,33 @@ struct RhythmHoverState: Equatable {
 	}
 }
 
+/// A rhythm card's folded row: the whole row is a plain button with a trailing
+/// chevron, the chart follows below. A style of the system `DisclosureGroup`
+/// (not a button wrapped in an accessibility representation) so VoiceOver gets
+/// one `AXDisclosureTriangle` that carries `AXPress`.
+private struct RhythmDisclosureStyle: DisclosureGroupStyle {
+	func makeBody(configuration: Configuration) -> some View {
+		VStack(alignment: .leading, spacing: 0) {
+			Button {
+				configuration.isExpanded.toggle()
+			} label: {
+				HStack(spacing: 8) {
+					configuration.label
+					Image(systemName: configuration.isExpanded ? "chevron.down" : "chevron.right")
+						.font(.system(size: 9, weight: .medium))
+						.foregroundStyle(DesktopVisualTheme.muted)
+						.accessibilityHidden(true)
+				}
+				.font(.system(size: 11))
+				.frame(maxWidth: .infinity, minHeight: 24)
+				.contentShape(Rectangle())
+			}
+			.buttonStyle(.plain)
+			if configuration.isExpanded { configuration.content }
+		}
+	}
+}
+
 /// Below the filtered panels, with its own fixed window that neither filter
 /// changes.
 struct RhythmBlockView: View {
@@ -1493,39 +1523,29 @@ struct RhythmBlockView: View {
 		.overlay(alignment: .top) { Rectangle().fill(DesktopVisualTheme.line).frame(height: 1) }
 	}
 
-	private func card(_ id: String, title: String, note: String?, @ViewBuilder chart: () -> some View) -> some View {
-		let isExpanded = expansion(id)
-		return VStack(alignment: .leading, spacing: 0) {
-			Button {
-				isExpanded.wrappedValue.toggle()
-			} label: {
-				HStack(spacing: 8) {
-					Text(title).foregroundStyle(DesktopVisualTheme.muted)
-					Text(note ?? "")
-						.font(.system(size: 10))
-						.monospacedDigit()
-						.foregroundStyle(DesktopVisualTheme.dim)
-						.lineLimit(1)
-						.minimumScaleFactor(0.75)
-						.frame(maxWidth: .infinity, alignment: .trailing)
-					Image(systemName: isExpanded.wrappedValue ? "chevron.down" : "chevron.right")
-						.font(.system(size: 9, weight: .medium))
-						.foregroundStyle(DesktopVisualTheme.muted)
-						.accessibilityHidden(true)
-				}
-				.font(.system(size: 11))
-				.frame(maxWidth: .infinity, minHeight: 24)
-				.contentShape(Rectangle())
-			}
-			.buttonStyle(.plain)
-			.accessibilityRepresentation {
-				DisclosureGroup(isExpanded: isExpanded) { EmptyView() } label: { Text(title) }
-			}
-			if isExpanded.wrappedValue {
+	private func card<Chart: View>(_ id: String, title: String, note: String?, @ViewBuilder chart: @escaping () -> Chart) -> some View {
+		// A native disclosure, not a button standing in for one: the system
+		// then exposes a single `AXDisclosureTriangle` that takes `AXPress`.
+		DisclosureGroup(isExpanded: expansion(id)) {
+			VStack(alignment: .leading, spacing: 0) {
 				chart()
 				legend
 			}
+		} label: {
+			HStack(spacing: 8) {
+				Text(title).foregroundStyle(DesktopVisualTheme.muted)
+				Text(note ?? "")
+					.font(.system(size: 10))
+					.monospacedDigit()
+					.foregroundStyle(DesktopVisualTheme.dim)
+					.lineLimit(1)
+					.minimumScaleFactor(0.75)
+					.frame(maxWidth: .infinity, alignment: .trailing)
+			}
+			.accessibilityElement(children: .combine)
+			.accessibilityLabel(title)
 		}
+		.disclosureGroupStyle(RhythmDisclosureStyle())
 		.panelCard()
 		.transaction { $0.animation = nil }
 	}

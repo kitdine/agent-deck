@@ -103,7 +103,10 @@ The menu-bar path remains two levels.
 
 For combined state-lock and stale-inventory conditions, the notice strip shows
 two cause rows in resource order: lock first, extension inventory second. Health
-shows both expanded checks in the same order. A generic “2 checks not passing”
+shows both expanded checks in the same order. The extension inventory title
+carries the affected count. Each row begins its detail with the localized
+reason, such as “Active lock” or “Stale extension inventory”, followed by the
+same explanatory copy as the native app. A generic “2 checks not passing”
 row adds no information and is suppressed for prototype recovery scenarios.
 
 ## Presentation states
@@ -268,6 +271,7 @@ The content-bound inventory and browser summary are in
 | Internal check names leak into UI | Popover probe renders state, scan and extension checks in both shipped languages, asserts the exact localized labels and rejects raw wire names |
 | Diagnostic is labeled as repair | Scenario tests assert action-specific button labels and zero action for retry/unknown |
 | Unsafe lock deletion becomes copyable | Legacy clipboard fixture contains prose and no shell command; unknown/live states have no button |
+| Count or reason is missing | Bilingual Popover probe checks the badge and first detail line against the stale inventory fixture and both active locks |
 | Stale inventory has no recovery | Stale fixture exposes exactly one sync command and names inventory + fingerprint effect |
 | Partial commit is presented as rollback | Incomplete fixture asserts `inventory_committed: true`, diagnose action and no rollback copy |
 | Copy claims recovery | Copy probe asserts only feedback changes; Health remains open and status unchanged |

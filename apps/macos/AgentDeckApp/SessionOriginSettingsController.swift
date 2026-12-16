@@ -836,7 +836,7 @@ final class SessionOriginSettingsController {
 			return t(DesktopCopy.originOverridesSummaryUnavailable)
 		case let .loaded(page):
 			guard page.total > 0 else { return t(DesktopCopy.originOverridesSummaryNone) }
-			let summary = t(DesktopCopy.originOverridesSummaryCount, Int64(page.total))
+			let summary = t(page.total == 1 ? DesktopCopy.originOverridesSummaryCountOne : DesktopCopy.originOverridesSummaryCount, Int64(page.total))
 			// The list carries no unmatched total, so the count is given only
 			// when the whole list is in view; a partial count would mislead.
 			guard page.pageCount <= 1 else { return summary }
@@ -966,7 +966,7 @@ enum OriginSettingsCopy {
 		let name = t(DesktopCopy.originCodexName)
 		switch (status.reasonCode, status.available, status.backgroundSessions) {
 		case let (nil, true, count?) where count > 0:
-			return OriginSourceRow(name: name, tone: .good, text: t(DesktopCopy.originCodexRecords, Int64(count)), code: "available")
+			return OriginSourceRow(name: name, tone: .good, text: t(count == 1 ? DesktopCopy.originCodexRecord : DesktopCopy.originCodexRecords, Int64(count)), code: "available")
 		case ("otel_receiver_disabled"?, true, 0?):
 			return OriginSourceRow(name: name, tone: .neutral, text: t(DesktopCopy.originCodexReceiverOff), code: "otel_receiver_disabled")
 		case ("no_background_sessions"?, true, 0?):

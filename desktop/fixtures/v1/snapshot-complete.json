@@ -7965,8 +7965,7 @@
           "name": "provider_configuration",
           "status": "warning",
           "code": "provider_config_drift",
-          "count": 2,
-          "recovery_command": "agentdeck provider use"
+          "count": 2
         },
         {
           "name": "project_attribution_gate",

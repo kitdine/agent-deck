@@ -3,7 +3,7 @@
   "files": [
     {
       "path": "prototype/src/Readability.jsx",
-      "sha256": "6a9c3e6a7f7c472d4f8dbac6c2c146d8394525f77d27f6896c652ec75b4febe7"
+      "sha256": "b2b4f01cdbcdffe11259f0d15132a3f894178ee1bb451c62fe34076293637925"
     },
     {
       "path": "prototype/src/ReadabilityTrack.jsx",
@@ -15,15 +15,15 @@
     },
     {
       "path": "prototype/src/readability.js",
-      "sha256": "0b207c89f26229fe4746da4f8d52bbb11dfcc76a992445dc9848c73957dabb73"
+      "sha256": "cf35940fac03e78b4b467ab86d79bb184b65b73990c784a68782b9d8aa5b52a3"
     },
     {
       "path": "prototype/src/readability.test.js",
-      "sha256": "ef7d7a79d4f48516a8863b152a8bddbe8a801d10939de5a75da72c0f215e0c18"
+      "sha256": "80971493f467292f65a3f8061e74532fc1630db80d73d59267233d5df53f1309"
     },
     {
       "path": "prototype/src/readabilityAudit.js",
-      "sha256": "26212f00f9471fe6ca04a61db9588e1f0a0d55194161a57fe0824c54987c9b62"
+      "sha256": "925c15019f9d1e59760581d2408997c9ddf91972290f7b8f21f3c1a0c1fab0d2"
     },
     {
       "path": "prototype/src/readabilityData.js",
@@ -31,7 +31,7 @@
     },
     {
       "path": "prototype/src/Widgets.jsx",
-      "sha256": "14ae16a05c064fe2d6840351d35f1dab7f0973ab405fbef9240a67f24beeba54"
+      "sha256": "50fe26076dccf24c77fcf2cb12117306d2198c7744c4180380b6abdbc4d17a1f"
     },
     {
       "path": "prototype/src/ModelLabel.jsx",
@@ -51,11 +51,11 @@
     },
     {
       "path": "prototype/tools/widget-readability.mjs",
-      "sha256": "aefc8001294b5f2d68be776f72652a95f7dec4aa87d9226923040c0939fef361"
+      "sha256": "3cdd9f0771172cbadaed71e9152429aeaf7a0bed5a1c5d201a5f7ddfac1affca"
     },
     {
       "path": "prototype/README.md",
-      "sha256": "f7d72aec2006d00489758c896a2b505b1c6cc7f58115efa0f2fecf51eb9fb7f2"
+      "sha256": "9c7cb9902715f5763a056b05c41fd8a640752dd3b4f04f173350cbcbbd83ecd6"
     },
     {
       "path": "prototype/package.json",
@@ -63,7 +63,7 @@
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/checks.json",
-      "sha256": "26158e8edaf337e5a99238e4a647422062cd9f8dc81f9f4a6b77db3704d42b3c"
+      "sha256": "ea87bcf388cd9419150ee9350546c3fec2b321570f5541fa6c25cf9703b5733d"
     },
     {
       "path": "docs/topics/macos-widget-readability/ux/prototype/widget/compare-full-zh-light.png",

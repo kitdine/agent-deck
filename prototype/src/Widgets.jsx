@@ -67,7 +67,7 @@ function ScopedSessionCount({period,lang}) {
   if(!mode)return null;
   const zh=lang==='zh';const p=auxiliaryWidgetProjection(period,mode.scope,mode.state);
   const label={work:zh?'工作':'Work',auxiliary:zh?'辅助':'Aux',all:zh?'全部':'All'}[p.scope];
-  const copy=!p.available?(zh?'会话范围不可用':'Session scope unavailable'):`${label} ${p.count} ${zh?'会话':'sessions'} · ${zh?'未知':'Unknown'} ${p.unknown===null?'—':p.unknown}`;
+  const copy=!p.available?(zh?'会话范围不可用':'Session scope unavailable'):`${label} ${p.count} ${zh?'会话':p.count===1?'session':'sessions'} · ${zh?'未知':'Unknown'} ${p.unknown===null?'—':p.unknown}`;
   return <span role="group" data-aw-count data-aw-scope={p.scope??'unavailable'} data-aw-period={period} aria-label={!p.available?copy:`${copy.replace('Aux ','Auxiliary ')} · ${period==='today'?(zh?'今天':'Today'):(zh?'近30天':'30 days')}`} style={{display:'block',fontSize:'9px',lineHeight:'12px',whiteSpace:'normal'}}><span aria-hidden="true">{copy}</span></span>;
 }
 
@@ -311,7 +311,7 @@ export function Magnitude({ size, lang, usageClient = "all", specimen }) {
           {today.hasCostEstimate === false ? "—" : `${incomplete ? "≈" : ""}${formatCost(today.totals.cost, lang)}`}
         </strong>
         <small className="w-support">
-          {formatTokens(today.totals.tokens)} · {auxiliary?(lang==='zh'?'全部消耗':'All usage'):`${today.totals.sessions} ${dict.hero.sessions}`}
+          {formatTokens(today.totals.tokens)} · {auxiliary?(lang==='zh'?'全部消耗':'All usage'):`${today.totals.sessions} ${(today.totals.sessions === 1 ? dict.heroOne : dict.hero).sessions}`}
           {auxiliary&&<ScopedSessionCount period="today" lang={lang} />}
         </small>
         {condition(today) && <small className="w-support rd-usage-condition">{condition(today)}</small>}
@@ -360,7 +360,7 @@ export function Magnitude({ size, lang, usageClient = "all", specimen }) {
         {(condition(month) || incomplete) && <em className="w-flag">{condition(month) ?? dict.status.costIncomplete(month.pricing.unpricedEvents)}</em>}
       </div>
       <small className="w-support">
-        {formatTokens(month.totals.tokens)} · {auxiliary?(lang==='zh'?'全部消耗':'All usage'):`${month.totals.sessions} ${dict.hero.sessions}`}
+        {formatTokens(month.totals.tokens)} · {auxiliary?(lang==='zh'?'全部消耗':'All usage'):`${month.totals.sessions} ${(month.totals.sessions === 1 ? dict.heroOne : dict.hero).sessions}`}
         {auxiliary&&<ScopedSessionCount period="30d" lang={lang} />}
       </small>
       <div className="w-periods tight">

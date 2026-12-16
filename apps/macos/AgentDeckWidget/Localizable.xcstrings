@@ -193,6 +193,7 @@
     "Aux": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Aux"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"辅助"}}}},
     "Auxiliary": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Auxiliary"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"辅助"}}}},
     "All": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"All"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"全部"}}}},
+    "session": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"session"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"会话"}}}},
     "sessions": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"sessions"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"会话"}}}},
     "Unknown": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Unknown"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"未知"}}}}
   },

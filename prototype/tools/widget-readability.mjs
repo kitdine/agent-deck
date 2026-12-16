@@ -561,6 +561,7 @@ function checkRun(run, audit) {
         publishedAmounts: () => rows.codex?.amount === "none" && rows.codex.amountText.includes("—")
           && /无估价|no estimate/.test(rows.codex.amountText) && !/≈|\$/.test(rows.codex.amountText)
           && rows.codex.coverageText.startsWith("100%")
+          && rows.codex.coverageTitle === (run.query.lang === "en" ? "1 of 1 call priced" : "1 次调用中 1 次已计价")
           && rows.claude?.amount === "partial" && rows.claude.amountText.includes("≈$3.25")
           && rows.antigravity?.amount === "complete" && rows.antigravity.amountText === "$0.00",
         pricingUnavailable: () => rows.codex?.amount === "partial" && /≈\$/.test(rows.codex.text) && rows.codex.coverage === "unavailable"
@@ -577,7 +578,11 @@ function checkRun(run, audit) {
       if (!want()) fail(`readings do not match the sample: ${JSON.stringify(card.compare.map(({ text, ...rest }) => rest))}`);
       if (card.compare.some((row) => /目录计价|匹配估价|Catalog rates|Rate match/.test(row.amountText))) fail("an amount claims an unsupported pricing source");
       if (key === "publishedAmounts") {
-        regressions.push({ run: run.id, publishedAmounts: card.compare.map(({client, amountText, coverageText}) => ({client, amountText, coverageText})) });
+        regressions.push({
+          run: run.id,
+          publishedAmounts: card.compare.map(({client, amountText, coverageText}) => ({client, amountText, coverageText})),
+          codexCoverageTitle: rows.codex?.coverageTitle,
+        });
       }
       const scaled = card.tracks.filter((track) => track.height >= 8 && track.value != null);
       if (scaled.length && Math.max(...scaled.map((track) => track.value)) !== 100) fail("token bars do not share a scale that reaches the largest client");

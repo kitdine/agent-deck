@@ -87,8 +87,9 @@ func statsTopN[T any](items []T, limit int) []T {
 
 // topNFooterLine reports how many rows were left out of a capped text list,
 // or nil if none were.
-func (r statsTextRenderer) topNFooterLine(total, shown int, label string) []string {
+func (r statsTextRenderer) topNFooterLine(total, shown int, singular string) []string {
 	if omitted := total - shown; omitted > 0 {
+		label := countNoun(int64(omitted), singular, singular+"s")
 		return []string{r.style(fmt.Sprintf("+%d more %s in JSON", omitted, label), "2")}
 	}
 	return nil
@@ -185,7 +186,7 @@ func (r statsTextRenderer) rangeLabel() string {
 
 func (r statsTextRenderer) metaLine() string {
 	from, to := compactStatsDisplayRange(r.report.Range)
-	metadata := fmt.Sprintf("%s - %s · %s · %s · %s · %s events", from, to, r.report.Timezone, r.report.GroupBy, r.report.Metric, groupedInt(r.report.Totals.Events))
+	metadata := fmt.Sprintf("%s - %s · %s · %s · %s · %s", from, to, r.report.Timezone, r.report.GroupBy, r.report.Metric, signalCount(r.report.Totals.Events, "event"))
 	return statsFit(metadata, r.width)
 }
 
@@ -253,7 +254,7 @@ func (r statsTextRenderer) trendLines(width int) []string {
 		lines = append(lines, r.style("No activity in this range.", "2"))
 	}
 	if omitted > 0 {
-		lines = append(lines, r.style(fmt.Sprintf("+%d earlier buckets in JSON", omitted), "2"))
+		lines = append(lines, r.style(fmt.Sprintf("+%d earlier %s in JSON", omitted, countNoun(int64(omitted), "bucket", "buckets")), "2"))
 	}
 	return lines
 }
@@ -309,7 +310,7 @@ func (r statsTextRenderer) rankingLines(width int) []string {
 			shareColor = usageColorWarning
 		}
 		lines = append(lines, line+" "+statsPadLeft(r.style(shareLabels[index], shareColor), shareWidth))
-		continuation := []string{groupedInt(modelToolCalls(model)) + " tools"}
+		continuation := []string{signalCount(modelToolCalls(model), "tool")}
 		if model.CacheHitRate != nil && (model.CachedReadTokens > 0 || model.CacheWriteTokens > 0) {
 			continuation = append(continuation, *model.CacheHitRate+"% hit")
 		}
@@ -318,7 +319,7 @@ func (r statsTextRenderer) rankingLines(width int) []string {
 	if limit == 0 {
 		lines = append(lines, r.style("No models in this range.", "2"))
 	}
-	lines = append(lines, r.topNFooterLine(len(r.report.Models), limit, "models")...)
+	lines = append(lines, r.topNFooterLine(len(r.report.Models), limit, "model")...)
 	clientLabel := "CLIENTS"
 	if r.report.Metric == "cost" {
 		switch {
@@ -415,7 +416,7 @@ func (r statsTextRenderer) rankingLines(width int) []string {
 	if len(r.report.Providers) == 0 {
 		lines = append(lines, r.style("No providers in this range.", "2"))
 	}
-	lines = append(lines, r.topNFooterLine(len(r.report.Providers), len(shownProviders), "providers")...)
+	lines = append(lines, r.topNFooterLine(len(r.report.Providers), len(shownProviders), "provider")...)
 	cacheLines := r.cachePresentationLines(width)
 	if len(cacheLines) > 0 {
 		lines = append(lines, "", r.sectionTitle("CACHE HIT RATE", width, usageColorWarning))
@@ -478,7 +479,7 @@ func (r statsTextRenderer) cachePresentationLines(width int) []string {
 			lines = append(lines, r.dimensionDetailLines(width, modelDetails[index], continuation...)...)
 		}
 	}
-	lines = append(lines, r.topNFooterLine(len(cacheModels), len(shownCacheModels), "cache models")...)
+	lines = append(lines, r.topNFooterLine(len(cacheModels), len(shownCacheModels), "cache model")...)
 
 	shownSessions := statsTopN(r.report.CacheSessions, r.capFor(statsCacheSessionsCap))
 	if len(shownSessions) > 0 {
@@ -504,7 +505,7 @@ func (r statsTextRenderer) cachePresentationLines(width int) []string {
 			}
 		}
 	}
-	lines = append(lines, r.topNFooterLine(len(r.report.CacheSessions), len(shownSessions), "cache sessions")...)
+	lines = append(lines, r.topNFooterLine(len(r.report.CacheSessions), len(shownSessions), "cache session")...)
 	return lines
 }
 
@@ -525,7 +526,7 @@ func (r statsTextRenderer) cacheLines(width int) []string {
 		}
 		lines = append(lines, statsWrap(detail, width)...)
 	}
-	lines = append(lines, r.topNFooterLine(len(cacheModels), len(shownCacheModels), "cache models")...)
+	lines = append(lines, r.topNFooterLine(len(cacheModels), len(shownCacheModels), "cache model")...)
 	shownSessions := statsTopN(r.report.CacheSessions, r.capFor(statsCacheSessionsCap))
 	for _, session := range shownSessions {
 		rate := "0.00"
@@ -539,7 +540,7 @@ func (r statsTextRenderer) cacheLines(width int) []string {
 			lines = append(lines, r.style(commandLine, "2"))
 		}
 	}
-	lines = append(lines, r.topNFooterLine(len(r.report.CacheSessions), len(shownSessions), "cache sessions")...)
+	lines = append(lines, r.topNFooterLine(len(r.report.CacheSessions), len(shownSessions), "cache session")...)
 	return lines
 }
 
@@ -549,7 +550,9 @@ func (r statsTextRenderer) modelActivityLines(model usage.StatsDimension) []stri
 		activity = *model.Activity
 	}
 	lines := []string{r.sectionTitle("MODEL ACTIVITY · "+shownModelName(model.Name), r.width, "1;33")}
-	summary := fmt.Sprintf("%s sessions · %s active days · %s tools · %s completed · %s failed", groupedInt(activity.ActiveSessions), groupedInt(activity.ActiveDays), groupedInt(activity.ToolCalls), groupedInt(activity.CompletedCalls), groupedInt(activity.FailedCalls))
+	summary := fmt.Sprintf("%s · %s · %s · %s completed · %s failed",
+		signalCount(activity.ActiveSessions, "session"), signalCount(activity.ActiveDays, "active day"), signalCount(activity.ToolCalls, "tool"),
+		groupedInt(activity.CompletedCalls), groupedInt(activity.FailedCalls))
 	lines = append(lines, statsWrap(summary, r.width)...)
 	if activity.FirstAt != "" {
 		lines = append(lines, statsWrap("range "+statsActivityRange(activity.FirstAt, activity.LastAt), r.width)...)
@@ -558,7 +561,7 @@ func (r statsTextRenderer) modelActivityLines(model usage.StatsDimension) []stri
 		lines = append(lines, fmt.Sprintf("timed duration %s ms total · %s ms average", groupedInt(activity.TotalDurationMS), groupedInt(*activity.AverageDuration)))
 	}
 	for _, tool := range activity.Tools {
-		lines = append(lines, statsWrap(fmt.Sprintf("%s  %s calls", tool.Name, groupedInt(tool.Calls)), r.width)...)
+		lines = append(lines, statsWrap(tool.Name+"  "+signalCount(tool.Calls, "call"), r.width)...)
 	}
 	if len(activity.Tools) == 0 {
 		lines = append(lines, r.style("No tool activity in this range.", "2"))

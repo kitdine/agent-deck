@@ -607,9 +607,10 @@ func TestProviderCheckAcceptsOfficialAfterBearer(t *testing.T) {
 func TestProjectAttributionGateDiagnostics(t *testing.T) {
 	ctx := context.Background()
 	for _, test := range []struct {
-		name  string
-		setup func(*testing.T, string, *store.Store)
-		code  string
+		name    string
+		setup   func(*testing.T, string, *store.Store)
+		code    string
+		command string
 	}{
 		{
 			name: "eligible route missing marker",
@@ -639,7 +640,10 @@ func TestProjectAttributionGateDiagnostics(t *testing.T) {
 				); err != nil {
 					t.Fatal(err)
 				}
-				config := filepath.Join(home, "config.toml")
+				config := filepath.Join(filepath.Dir(state), "home", ".codex", "config.toml")
+				if err := os.MkdirAll(filepath.Dir(config), 0o700); err != nil {
+					t.Fatal(err)
+				}
 				if err := os.WriteFile(config, []byte("model = 'keep'\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -658,7 +662,8 @@ func TestProjectAttributionGateDiagnostics(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			code: "project_attribution_gate_missing",
+			code:    "project_attribution_gate_missing",
+			command: "agentdeck provider use headroom --client codex --credential default --via",
 		},
 		{
 			name: "marker remains without eligible route",
@@ -695,10 +700,11 @@ func TestProjectAttributionGateDiagnostics(t *testing.T) {
 			test.setup(t, state, database)
 
 			report := Report{}
-			(Service{RegistrationProbe: deterministicRegistration, StateRoot: state}).checkProjectAttributionGate(ctx, database, &report)
+			(Service{RegistrationProbe: deterministicRegistration, StateRoot: state, Home: filepath.Join(filepath.Dir(state), "home"), Vault: doctorVault(state)}).checkProjectAttributionGate(ctx, database, &report)
 			check := findCheck(report, "project_attribution_gate", test.code)
-			if check == nil || check.Status != "warning" ||
-				check.Recovery != "rerun the intended agentdeck provider use command" {
+			// Only the missing gate has a selection here; a command doctor
+			// cannot name is left out rather than described.
+			if check == nil || check.Status != "warning" || check.Recovery != test.command {
 				t.Fatalf("project attribution gate diagnostic = %#v, want warning %q", report, test.code)
 			}
 		})
@@ -734,7 +740,7 @@ func TestProviderCheckValidatesEveryNamedCredential(t *testing.T) {
 	}
 	for _, check := range report.Checks {
 		if check.Name == "provider_credentials" {
-			if check.Code != "credential_missing" || check.Count != 1 {
+			if check.Code != "credential_missing" || check.Count != 1 || check.Recovery != "agentdeck credential update multi --credential missing --rotate" {
 				t.Fatalf("credential check = %#v", check)
 			}
 			return
@@ -765,7 +771,7 @@ func TestProviderCheckTreatsZeroNamedCredentialsAsMissing(t *testing.T) {
 	}
 	for _, check := range report.Checks {
 		if check.Name == "provider_credentials" {
-			if check.Code != "credential_missing" || check.Count != 1 {
+			if check.Code != "credential_missing" || check.Count != 1 || check.Recovery != "" {
 				t.Fatalf("credential check = %#v", check)
 			}
 			return

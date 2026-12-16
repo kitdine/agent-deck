@@ -161,8 +161,8 @@ func sessionShowActivitySummaryLines(summary *session.ActivitySummary, width int
 		average = sessionShowMilliseconds(*summary.AverageDurationMS)
 	}
 	lines := sessionShowFieldLines("SUMMARY", fmt.Sprintf(
-		"%s calls · %s completed · %s failed · %s incomplete",
-		groupedInt(int64(summary.Total)),
+		"%s · %s completed · %s failed · %s incomplete",
+		signalCount(int64(summary.Total), "call"),
 		groupedInt(int64(summary.Completed)),
 		groupedInt(int64(summary.Failed)),
 		groupedInt(int64(summary.Incomplete)),

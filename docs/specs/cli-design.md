@@ -4172,6 +4172,21 @@ canonical URL, and SHA-256), distinct unpriced models, source readability,
 usage cursors, incomplete exact runs, session FTS availability, extension
 fingerprints, duplicate IDs, and missing paths.
 
+A check's `recovery_command` holds only a command line that runs as pasted.
+Doctor fills in the object it knows and quotes names for the shell. A lost
+credential value gives `agentdeck credential update <provider> --credential
+<name> --rotate`. Configuration drift and a missing or stale project
+attribution gate give `agentdeck provider use <name> --client <client>`, with
+the recorded credential and `--via`, for the first client whose recorded
+selection can be written again; that needs a readable client configuration
+file, the provider, a usable credential and, for `--via`, its wrapper. Where
+doctor cannot name such a command, including a provider with no credential
+(its endpoint and clients are not known) and a gate that cannot be inspected,
+the check has no `recovery_command`: text output gives a `next:` sentence and
+desktop Health shows localized guidance chosen by `code`, without a command or
+a copy button. One command may clear only part of a counted check; the next
+diagnosis names the rest.
+
 `installation` is the first check, before `state`. An installed owner reports
 `ok` with its channel in `reason`; a non-owner reports `warning`,
 `code: not_installed` and the identity reason, with formula recovery

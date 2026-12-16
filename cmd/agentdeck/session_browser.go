@@ -622,13 +622,13 @@ func sessionBrowserScopeLabel(scope string) string {
 func sessionBrowserSummary(state *sessionBrowserState, p usageTextPrimitives, width int) string {
 	zone := " · times in " + displayZoneName()
 	if state.scope == "" {
-		return statsFit(p.style(fmt.Sprintf("%d INDEXED SESSIONS", len(state.items)), usageColorSession)+zone, width)
+		return statsFit(p.style(fmt.Sprintf("%d INDEXED %s", len(state.items), countNoun(int64(len(state.items)), "SESSION", "SESSIONS")), usageColorSession)+zone, width)
 	}
 	count := len(state.items)
 	if state.forest != nil {
 		count = state.rootCount
 	}
-	line := p.style(fmt.Sprintf("%d SESSIONS", count), usageColorSession) + " · Scope: " + state.scope
+	line := p.style(fmt.Sprintf("%d %s", count, countNoun(int64(count), "SESSION", "SESSIONS")), usageColorSession) + " · Scope: " + state.scope
 	if state.scope != sessionorigin.ScopeAuxiliary {
 		line += fmt.Sprintf(" · %d unknown", state.unknown)
 	}

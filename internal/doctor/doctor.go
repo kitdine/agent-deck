@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -266,33 +265,38 @@ func (s Service) checkProjectAttributionGate(
 	database *store.Store,
 	report *Report,
 ) {
-	status, err := (provider.Service{
-		Store:     database,
-		StateRoot: s.StateRoot,
-	}).ProjectAttributionGateStatus(ctx)
+	service := provider.Service{Store: database, Vault: s.Vault, Home: s.Home, StateRoot: s.StateRoot}
+	status, err := service.ProjectAttributionGateStatus(ctx)
 	if err != nil {
-		report.add(Check{
-			Name:     "project_attribution_gate",
-			Status:   "warning",
-			Code:     "project_attribution_gate_unreadable",
-			Recovery: "rerun the intended agentdeck provider use command",
-		})
+		// Switching again is not known to repair a gate that cannot be
+		// inspected, so this code carries no command.
+		report.add(Check{Name: "project_attribution_gate", Status: "warning", Code: "project_attribution_gate_unreadable"})
 		return
 	}
 	if status.Consistent {
 		report.add(Check{Name: "project_attribution_gate", Status: "ok"})
 		return
 	}
-	code := "project_attribution_gate_stale"
+	check := Check{Name: "project_attribution_gate", Status: "warning", Code: "project_attribution_gate_stale"}
 	if status.Required {
-		code = "project_attribution_gate_missing"
+		check.Code = "project_attribution_gate_missing"
 	}
-	report.add(Check{
-		Name:     "project_attribution_gate",
-		Status:   "warning",
-		Code:     code,
-		Recovery: "rerun the intended agentdeck provider use command",
-	})
+	// Every completed switch recomputes the gate from all recorded selections,
+	// so writing one of them again repairs it. For a missing gate, name the
+	// selection that requires it rather than rewriting an unrelated one.
+	for _, client := range []provider.Client{provider.ClientCodex, provider.ClientClaude} {
+		if status.Required {
+			eligibility, err := service.ProjectRouteEligibility(ctx, client)
+			if err != nil || eligibility != provider.ProjectRouteEligible {
+				continue
+			}
+		}
+		if command, ok := reapplyCommand(ctx, service, client); ok {
+			check.Recovery = command
+			break
+		}
+	}
+	report.add(check)
 }
 
 // lockRows are the doctor's lock checks in report order: check name, lock file
@@ -386,12 +390,16 @@ func (s Service) checkNamedLock(report *Report, checkName, fileName, resource st
 }
 
 func (s Service) checkProviders(ctx context.Context, database *store.Store, report *Report, full bool) error {
-	service := provider.Service{Store: database, Vault: s.Vault}
+	service := provider.Service{Store: database, Vault: s.Vault, Home: s.Home}
 	statuses, err := service.Status(ctx)
 	if err != nil {
 		return err
 	}
 	missing := 0
+	// A stored credential that lost its value can be given one again. A
+	// provider with no credential at all needs an endpoint and clients that
+	// only the user knows, so it gets no command.
+	rotate := ""
 	for _, status := range statuses {
 		if status.Definition.BuiltIn {
 			continue
@@ -403,11 +411,17 @@ func (s Service) checkProviders(ctx context.Context, database *store.Store, repo
 		for _, credential := range status.Credentials {
 			if !credential.Present {
 				missing++
+				if rotate == "" {
+					rotate = rotateCommand(status.Definition.Name, credential.Name)
+				}
 			}
 		}
 	}
 	if missing > 0 {
-		report.add(Check{Name: "provider_credentials", Status: "error", Code: "credential_missing", Count: missing, Recovery: "agentdeck credential add"})
+		if !service.CanStoreCredential(ctx) {
+			rotate = ""
+		}
+		report.add(Check{Name: "provider_credentials", Status: "error", Code: "credential_missing", Count: missing, Recovery: rotate})
 	} else {
 		report.add(Check{Name: "provider_credentials", Status: "ok"})
 	}
@@ -490,7 +504,7 @@ func (s Service) checkProviders(ctx context.Context, database *store.Store, repo
 		if item.problemCode != "" {
 			recovery := ""
 			if item.problemCode == credentialvault.ErrCiphertextInvalid.Error() && rotationReady {
-				recovery = fmt.Sprintf("agentdeck credential update %s --credential %s --rotate", item.providerName, item.credentialName)
+				recovery = rotateCommand(item.providerName, item.credentialName)
 			}
 			quickProblems.add(item.problemCode, recovery, 1)
 		}
@@ -517,19 +531,26 @@ func (s Service) checkProviders(ctx context.Context, database *store.Store, repo
 				code := credentialErrorCode(openErr)
 				recovery := ""
 				if code == credentialvault.ErrCiphertextInvalid.Error() && rotationReady {
-					recovery = fmt.Sprintf("agentdeck credential update %s --credential %s --rotate", item.providerName, item.credentialName)
+					recovery = rotateCommand(item.providerName, item.credentialName)
 				}
 				authProblems.add(code, recovery, 1)
 			}
 		}
 		addCredentialProblems(report, "provider_credential_authentication", authProblems)
 	}
-	drift, err := service.ConfigDrift(ctx, s.Home)
+	drifted, err := service.DriftedClients(ctx, s.Home)
 	if err != nil {
 		return err
 	}
-	if drift > 0 {
-		report.add(Check{Name: "provider_configuration", Status: "warning", Code: "provider_config_drift", Count: drift, Recovery: "agentdeck provider use"})
+	if len(drifted) > 0 {
+		recovery := ""
+		for _, client := range drifted {
+			if command, ok := reapplyCommand(ctx, service, client); ok {
+				recovery = command
+				break
+			}
+		}
+		report.add(Check{Name: "provider_configuration", Status: "warning", Code: "provider_config_drift", Count: len(drifted), Recovery: recovery})
 	} else {
 		report.add(Check{Name: "provider_configuration", Status: "ok"})
 	}

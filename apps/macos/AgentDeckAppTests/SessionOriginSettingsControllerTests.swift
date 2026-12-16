@@ -724,7 +724,7 @@ final class SessionOriginSettingsControllerTests: XCTestCase {
 		let controller = makeController(transport)
 		await controller.open()
 		XCTAssertEqual(controller.manualSummary,
-			t(DesktopCopy.originOverridesSummaryCount, Int64(1)) + t(DesktopCopy.originOverridesSummaryUnmatched, Int64(1)))
+			t(DesktopCopy.originOverridesSummaryCountOne, Int64(1)) + t(DesktopCopy.originOverridesSummaryUnmatched, Int64(1)))
 		await controller.openOverride(row)
 		var lookups = await transport.lookupCalls
 		XCTAssertEqual(lookups, [], "an unmatched row is not opened as a session")

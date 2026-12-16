@@ -41,7 +41,7 @@ enum WidgetCopy {
 		"Widget storage unavailable", "Open AgentDeck to retry",
 		"Widget data could not be read", "Will retry on the next refresh",
 		"Widget data is from a newer AgentDeck", "Upgrade AgentDeck to refresh",
-		"All usage", "Session scope", "Session scope unavailable", "Work", "Aux", "Auxiliary", "All", "sessions", "Unknown",
+		"All usage", "Session scope", "Session scope unavailable", "Work", "Aux", "Auxiliary", "All", "sessions", "session", "Unknown",
 		"Client comparison", "Compare usage across Codex, Claude, and Antigravity.",
 		"Tokens · same scale", "Amount", "Token trend", "All priced", "No trend data", "No token peak", "Peak %@",
 		"All three from one snapshot", "Update time unknown", "Choose the extra large widget size",

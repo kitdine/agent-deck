@@ -711,7 +711,8 @@ func renderUsageStatsViewer(w io.Writer, width, height int, s *usageViewerState,
 		}
 	}
 
-	status := fmt.Sprintf("page %d · %d rows", s.pages[s.section], len(s.sectionRowsCapped()))
+	rows := len(s.sectionRowsCapped())
+	status := fmt.Sprintf("page %d · %d %s", s.pages[s.section], rows, countNoun(int64(rows), "row", "rows"))
 	if len(s.rows) == 0 {
 		status += " · no selection"
 	} else {

@@ -1321,6 +1321,341 @@ final class MenuBarChromeTests: XCTestCase {
 		add(renderingAttachment(sessionsPNG, named: "AgentDeck sessions — light visual-contract candidate @2x"))
 	}
 
+	/// Health follows the prototype's `HealthDetail`: a warning glyph before the
+	/// title, the checks inside one card, a bordered copy button and the
+	/// prototype's footer sentence. Set AGENTDECK_HEALTH_RENDER_DIR to keep the
+	/// pictures for comparison with `prototype/specimens/v080-menubar/health-*`.
+	func testHealthDetailFollowsThePrototypeChrome() async throws {
+		let directory = ProcessInfo.processInfo.environment["AGENTDECK_HEALTH_RENDER_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+		if let directory { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+		let previousLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer { if let previousLocale { setenv("AGENTDECK_TEST_LOCALE", previousLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") } }
+
+		// The prototype's `priceTimeMissing` state: two passed checks and the catalog-time warning.
+		let health: [String: Any] = ["available": true, "status": "degraded", "healthy": false, "problems": 1, "warnings": 1, "errors": 0, "checks": [
+			["name": "state_permissions", "status": "ok"],
+			["name": "database", "status": "ok"],
+			["name": "price_freshness", "status": "warning", "code": "price_catalog_age_unknown", "reason": "price_catalog_time_missing",
+			 "resource": "price_catalog", "action_kind": "update_prices", "recovery_command": "agentdeck price update",
+			 "last_update_outcome": "none"],
+		]]
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope(health: health))))
+		await model.coordinator.refresh()
+		model.showsHealthDetail = true
+
+		// The footer is the prototype's own sentence in both languages.
+		let prototype = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+			.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("prototype/src/i18n.js")
+		let source = try String(contentsOf: prototype, encoding: .utf8)
+		let pattern = try NSRegularExpression(pattern: #"healthNote: "([^"]*)","#)
+		let notes = pattern.matches(in: source, range: NSRange(source.startIndex..., in: source)).compactMap {
+			Range($0.range(at: 1), in: source).map { String(source[$0]) }
+		}
+		XCTAssertEqual(notes.count, 2, "the prototype keeps one Chinese and one English footer")
+
+		for (language, width, note) in [("zh-Hans", CGFloat(420), notes.first), ("en", 280, notes.last)] {
+			for palette in [HealthPalette.dark, .light] {
+				setenv("AGENTDECK_TEST_LOCALE", language, 1)
+				let context = "\(language) \(palette.name)"
+				XCTAssertEqual(model.healthDetail.source, note, language)
+				let hosting = NSHostingView(rootView: HealthDetailView(model: model)
+					.frame(width: width, height: 460)
+					.background(DesktopVisualTheme.background)
+					.environment(\.colorScheme, palette.scheme))
+				hosting.appearance = NSAppearance(named: palette.appearance)
+				hosting.frame = NSRect(x: 0, y: 0, width: width, height: 460)
+				let png = try renderedViewPNG(hosting)
+				if let directory {
+					try png.write(to: directory.appendingPathComponent("health-detail-\(language)-\(palette.name)-\(Int(width)).png"), options: .atomic)
+				}
+				add(renderingAttachment(png, named: "Health detail \(context) \(Int(width)) @2x"))
+
+				let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png))
+				XCTAssertGreaterThan(headerPixels(of: bitmap, width: width, near: palette.warning), 10, "\(context): the title carries the warning glyph")
+				// The card's surface differs from the page behind it.
+				XCTAssertGreaterThan(pixels(of: bitmap, near: palette.surface, tolerance: 2), bitmap.pixelsWide * bitmap.pixelsHigh / 4 / 10,
+					"\(context): the checks sit in one card")
+
+				let button = try XCTUnwrap(healthCopyButtons(hosting).first, context)
+				XCTAssertEqual(button.title, language == "en" ? "Copy update command" : "复制更新命令")
+				XCTAssertEqual(button.layer?.borderWidth, 1, "\(context): the copy button has the prototype's 1 pt border")
+				XCTAssertEqual(button.layer?.cornerRadius, 6, context)
+				XCTAssertEqual(hex(button.layer?.backgroundColor), palette.raisedHex, "\(context): the copy button sits on the raised surface")
+				XCTAssertEqual(hex(button.layer?.borderColor), palette.lineHex, "\(context): the border is the line color")
+			}
+		}
+
+		// One mounted button follows the appearance it is in, both ways.
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		let hosting = NSHostingView(rootView: HealthDetailView(model: model).frame(width: 420, height: 460))
+		hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 460)
+		hosting.appearance = NSAppearance(named: .aqua)
+		hosting.layoutSubtreeIfNeeded()
+		hosting.displayIfNeeded()
+		let mounted = try XCTUnwrap(healthCopyButtons(hosting).first)
+		for palette in [HealthPalette.light, .dark, .light] {
+			hosting.appearance = NSAppearance(named: palette.appearance)
+			hosting.layoutSubtreeIfNeeded()
+			hosting.displayIfNeeded()
+			XCTAssertTrue(healthCopyButtons(hosting).first === mounted, "switching appearance keeps the control")
+			XCTAssertEqual(hex(mounted.layer?.backgroundColor), palette.raisedHex, "switched to \(palette.name)")
+			XCTAssertEqual(hex(mounted.layer?.borderColor), palette.lineHex, "switched to \(palette.name)")
+		}
+	}
+
+	/// Copying the session ID turns the button's symbol into a `checkmark`,
+	/// which SwiftUI marks selected; the button must not report itself selected.
+	func testSessionCopyButtonNeverReportsItselfSelected() async throws {
+		let oldLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer { if let oldLocale { setenv("AGENTDECK_TEST_LOCALE", oldLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") } }
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		model.selectPanel(.sessions)
+		let row = try XCTUnwrap(model.sessionsPanel.scope.rows.first)
+		let label = t(DesktopCopy.sessionCopyID)
+		for (name, copied) in [("idle", nil), ("succeeded", true), ("failed", false)] as [(String, Bool?)] {
+			var preset = PanelPreset()
+			preset.sessionDetail = row.id
+			preset.sessionCopy = copied.map { SessionCopyResult(target: .sessionID, succeeded: $0) }
+			let host = HostedWindow(rootView: AnyView(MenuBarSurfaceView(model: model, preset: preset)),
+				size: NSSize(width: 420, height: MenuBarGeometry.maximumHeight), title: "CopyID-\(name)")
+			defer { host.close() }
+			try await host.settle()
+			let button = try XCTUnwrap(host.nodes.first { $0.role == "AXButton" && $0.label == label }, name)
+			XCTAssertEqual(button.selected, false, name)
+		}
+	}
+
+	/// A failed refresh puts Retry in the header. The age of the data still on
+	/// screen must be read in full beside it, however old it has become.
+	func testHeaderKeepsTheWholeDataAgeWhenTheRefreshFails() async throws {
+		let oldWidth = ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"]
+		let oldLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let oldWidth { setenv("AGENTDECK_TEST_WIDTH", oldWidth, 1) } else { unsetenv("AGENTDECK_TEST_WIDTH") }
+			if let oldLocale { setenv("AGENTDECK_TEST_LOCALE", oldLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		setenv("AGENTDECK_TEST_WIDTH", "420", 1)
+		// The fixtures' `generated_at`, then two minutes, two hours and two days later.
+		let generated: TimeInterval = 1_786_615_200
+		for language in ["zh-Hans", "en"] {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			for (age, fails) in [(120.0, false), (2 * 86_400.0, false), (120.0, true), (2 * 3600.0, true), (2 * 86_400.0, true)] {
+				let context = "\(language) \(Int(age)) failed=\(fails)"
+				let stub = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
+				let model = await makeModel(host: stub, now: { Date(timeIntervalSince1970: generated + age) })
+				await model.coordinator.refresh()
+				if fails {
+					stub.behavior = .failure(HelperExecutionError.timedOut)
+					await model.coordinator.refresh()
+					XCTAssertEqual(model.refreshActionState, .failed, context)
+				}
+				let text = try XCTUnwrap(model.freshnessText)
+
+				let host = HostedWindow(rootView: AnyView(MenuBarSurfaceView(model: model, height: 760)),
+					size: NSSize(width: 420, height: 760), title: "HeaderAge-\(language)-\(Int(age))-\(fails)")
+				defer { host.close() }
+				try await host.settle()
+				// The header's own value overrides each child's, so the words are the label.
+				let node = try XCTUnwrap(host.nodes.first { $0.role == "AXStaticText" && $0.label == text }, "\(context): \(text)")
+				let ideal = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
+				XCTAssertGreaterThanOrEqual(node.frame.width, ideal - 1, "\(context): “\(text)” is cut off")
+
+				// The header says the name in every state, drawn or not.
+				let name = t(DesktopCopy.appName)
+				XCTAssertEqual(host.nodes.filter { $0.label == name }.count, 1, "\(context): one element names the app")
+				// Drawn whole, or not at all: only the English age of two days
+				// beside Retry leaves no room for it.
+				let brand = host.nodes.first { $0.role == "AXStaticText" && $0.label == name }
+				if language == "en", age == 2 * 86_400, fails {
+					XCTAssertNil(brand, "\(context): the mark stands alone")
+					XCTAssertEqual(host.nodes.first { $0.label == name }?.role, "AXImage", context)
+				} else {
+					let whole = (name as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 15, weight: .semibold)]).width
+					XCTAssertGreaterThanOrEqual(brand?.frame.width ?? 0, whole - 4, "\(context): the name is shown whole")
+				}
+			}
+		}
+	}
+
+	/// The title icon says some check did not pass; a running scan and a note of
+	/// the snapshot's own are not that.
+	func testHealthDetailTitleCarriesTheWarningIconOnlyWhileACheckFails() async throws {
+		let ok: [String: Any] = ["name": "database", "status": "ok"]
+		let failing: [String: Any] = ["name": "installation", "status": "warning", "code": "not_installed", "recovery_command": "agentdeck install"]
+		let scanning: [String: Any] = ["name": "scan_lock", "status": "warning", "resource": "scan", "reason": "lock_live"]
+		let cases: [(name: String, checks: [[String: Any]], warnings: [String], icon: Bool)] = [
+			("a failing check", [ok, failing], [], true),
+			("all checks pass", [ok], [], false),
+			("all pass with a snapshot note", [ok], ["unclassified_note"], false),
+			("a running scan", [ok, scanning], [], false),
+		]
+		for item in cases {
+			let status = item.icon ? "degraded" : "healthy"
+			let health: [String: Any] = ["available": true, "status": status, "healthy": !item.icon,
+				"problems": item.icon ? 1 : 0, "warnings": item.icon ? 1 : 0, "errors": 0, "checks": item.checks]
+			let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope(health: health, warnings: item.warnings))))
+			await model.coordinator.refresh()
+			model.showsHealthDetail = true
+			if !item.warnings.isEmpty { XCTAssertFalse(model.healthDetail.notes.isEmpty, "the note reaches the page") }
+			for palette in [HealthPalette.dark, .light] {
+				let hosting = NSHostingView(rootView: HealthDetailView(model: model)
+					.frame(width: 420, height: 460)
+					.background(DesktopVisualTheme.background)
+					.environment(\.colorScheme, palette.scheme))
+				hosting.appearance = NSAppearance(named: palette.appearance)
+				hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 460)
+				let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try renderedViewPNG(hosting)))
+				let warm = headerPixels(of: bitmap, width: 420, near: palette.warning)
+				if item.icon { XCTAssertGreaterThan(warm, 10, "\(item.name) \(palette.name)") }
+				else { XCTAssertEqual(warm, 0, "\(item.name) \(palette.name): no warning glyph beside the title") }
+			}
+		}
+	}
+
+	private struct HealthPalette {
+		let name: String
+		let appearance: NSAppearance.Name
+		let scheme: ColorScheme
+		let surface: (Double, Double, Double)
+		let warning: (Double, Double, Double)
+		let raisedHex: String
+		let lineHex: String
+
+		static let light = HealthPalette(name: "light", appearance: .aqua, scheme: .light, surface: (255, 255, 255),
+			warning: (116, 80, 14), raisedHex: "#F2F5F9", lineHex: "#DDE3EC")
+		static let dark = HealthPalette(name: "dark", appearance: .darkAqua, scheme: .dark, surface: (20, 25, 34),
+			warning: (217, 151, 26), raisedHex: "#1A202A", lineHex: "#262E3A")
+	}
+
+	private func pixels(of bitmap: NSBitmapImageRep, near target: (Double, Double, Double), tolerance: Double, below limit: Int? = nil) -> Int {
+		var count = 0
+		for y in stride(from: 0, to: min(limit ?? bitmap.pixelsHigh, bitmap.pixelsHigh), by: 2) {
+			for x in stride(from: 0, to: bitmap.pixelsWide, by: 2) {
+				guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+				if abs(Double(color.redComponent) * 255 - target.0) <= tolerance,
+					abs(Double(color.greenComponent) * 255 - target.1) <= tolerance,
+					abs(Double(color.blueComponent) * 255 - target.2) <= tolerance { count += 1 }
+			}
+		}
+		return count
+	}
+
+	/// One health row or list on white in the light appearance.
+	private func lightBitmap<Content: View>(_ view: Content, width: CGFloat = 300, height: CGFloat) throws -> NSBitmapImageRep {
+		let hosting = NSHostingView(rootView: view.frame(width: width, height: height, alignment: .top)
+			.background(Color.white).environment(\.colorScheme, .light))
+		hosting.appearance = NSAppearance(named: .aqua)
+		hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)
+		return try XCTUnwrap(NSBitmapImageRep(data: try renderedViewPNG(hosting)))
+	}
+
+	/// 0–255 sRGB of every pixel between two fractions of the width.
+	private func rgb(_ bitmap: NSBitmapImageRep, from: Double = 0, to: Double = 1) -> [(r: Double, g: Double, b: Double)] {
+		var result = [(r: Double, g: Double, b: Double)]()
+		for y in 0..<bitmap.pixelsHigh {
+			for x in Int(Double(bitmap.pixelsWide) * from)..<Int(Double(bitmap.pixelsWide) * to) {
+				guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+				result.append((Double(color.redComponent) * 255, Double(color.greenComponent) * 255, Double(color.blueComponent) * 255))
+			}
+		}
+		return result
+	}
+
+	private func inked(_ pixels: [(r: Double, g: Double, b: Double)]) -> Int {
+		pixels.filter { min($0.r, $0.g, $0.b) < 245 }.count
+	}
+
+	private func healthRow(name: String = "", status: String = "", severity: NoticeSeverity?, cause: String? = nil) -> HealthCheckRow {
+		HealthCheckRow(id: "row", name: name, status: status, severity: severity, recovery: nil, code: nil,
+			count: nil, supportedCount: nil, cause: cause, recoveryProse: nil)
+	}
+
+	/// The prototype's `.list-row`: no leading icon, the status word in its tone.
+	func testHealthStatusWordCarriesTheToneWithoutARowIcon() throws {
+		let tones: [(NoticeSeverity?, (Double, Double, Double))] = [
+			(nil, (35, 120, 67)), (.warning, (116, 80, 14)), (.error, (165, 57, 55)),
+		]
+		for (severity, tone) in tones {
+			let bitmap = try lightBitmap(HealthCheckRowView(row: healthRow(status: "MMMM", severity: severity)), height: 32)
+			XCTAssertGreaterThan(pixels(of: bitmap, near: tone, tolerance: 12), 5, "status tone for \(String(describing: severity))")
+			XCTAssertEqual(inked(rgb(bitmap, to: 0.5)), 0, "nothing leads an unnamed row")
+			XCTAssertGreaterThan(inked(rgb(bitmap, from: 0.5)), 0, "the status word is drawn")
+		}
+	}
+
+	/// The prototype badges no row whose own prose states the number. Other rows
+	/// keep the badge, the only place their count is shown.
+	func testHealthRowBadgesOnlyACountItsProseDoesNotState() throws {
+		for (code, badged) in [("schema_ahead", false), ("hook_deliveries_dropped", false), ("extension_stale_inventory", true)] {
+			let row = HealthCheckRow(id: "row", name: "", status: "", severity: .warning, recovery: nil, code: code,
+				count: 99, supportedCount: nil, cause: nil, recoveryProse: nil)
+			let bitmap = try lightBitmap(HealthCheckRowView(row: row), height: 32)
+			XCTAssertEqual(inked(rgb(bitmap, to: 0.5)) > 0, badged, code)
+		}
+	}
+
+	/// An expandable row draws no chevron beside its status word, and its prose is dim.
+	func testHealthExpandableRowHasNoChevronAndDimProse() throws {
+		let row = healthRow(severity: .warning, cause: "MMMM MMMM")
+		let closed = try lightBitmap(HealthCheckRowView(row: row, initiallyExpanded: false), height: 80)
+		XCTAssertEqual(inked(rgb(closed)), 0, "a closed row without a name or status draws nothing")
+		let open = try lightBitmap(HealthCheckRowView(row: row, initiallyExpanded: true), height: 80)
+		XCTAssertGreaterThan(pixels(of: open, near: (103, 111, 123), tolerance: 10), 5, "prose is --dim")
+		XCTAssertTrue(rgb(open).allSatisfy { max($0.r, $0.g, $0.b) > 90 }, "prose is not the primary text color")
+	}
+
+	/// The fold is muted text and a chevron, divided from the row above by a rule.
+	func testHealthFoldIsMutedTextUnderARule() async throws {
+		let passed: [[String: Any]] = [["name": "database", "status": "ok"], ["name": "state_permissions", "status": "ok"]]
+		func model(_ checks: [[String: Any]]) async -> MenuBarViewModel {
+			let failing = checks.filter { $0["status"] as? String != "ok" }.count
+			let health: [String: Any] = ["available": true, "status": failing == 0 ? "healthy" : "warning", "healthy": failing == 0,
+				"problems": failing, "warnings": failing, "errors": 0, "checks": checks]
+			let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope(health: health))))
+			await model.coordinator.refresh()
+			return model
+		}
+		let fold = try lightBitmap(HealthCheckListView(model: await model(passed)), height: 32)
+		// The darkest ink of the label itself: --muted is 93, --dim 103 and the
+		// primary text color far darker. The chevron beyond it is --dim.
+		let darkest = try XCTUnwrap(rgb(fold, to: 0.9).map(\.r).min())
+		XCTAssertEqual(darkest, 93, accuracy: 4, "fold text is --muted")
+		// A secondary-gray row icon is neutral; the muted text and dim chevron are not.
+		XCTAssertEqual(rgb(fold).filter { $0.r < 170 && abs($0.b - $0.r) < 6 }.count, 0, "no icon leads the fold")
+		XCTAssertGreaterThan(inked(rgb(fold, from: 0.9)), 0, "the fold keeps its chevron")
+		XCTAssertEqual(pixels(of: fold, near: (232, 237, 244), tolerance: 2), 0, "a closed fold that stands alone draws no rule")
+
+		let both = try lightBitmap(HealthCheckListView(model: await model([["name": "launchservices", "status": "warning"]] + passed)), height: 80)
+		XCTAssertGreaterThan(pixels(of: both, near: (232, 237, 244), tolerance: 2), both.pixelsWide / 3, "a rule divides the fold from the check above")
+	}
+
+	/// The prototype's `.detail-head button` is the accent blue.
+	func testHealthBackButtonIsTheAccentBlue() async throws {
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		model.showsHealthDetail = true
+		let bitmap = try lightBitmap(HealthDetailView(model: model), width: 420, height: 200)
+		XCTAssertGreaterThan(pixels(of: bitmap, near: (47, 103, 196), tolerance: 12, below: 44 * bitmap.pixelsWide / 420), 5)
+	}
+
+	/// Pixels of the warning color in the 44 pt header band, where the title is.
+	private func headerPixels(of bitmap: NSBitmapImageRep, width: CGFloat, near target: (Double, Double, Double)) -> Int {
+		pixels(of: bitmap, near: target, tolerance: 30, below: Int(44 * CGFloat(bitmap.pixelsWide) / width))
+	}
+
+	private func healthCopyButtons(_ view: NSView) -> [NSButton] {
+		((view as? NSButton).map { $0.identifier?.rawValue.hasPrefix("health.copy.") == true ? [$0] : [] } ?? [])
+			+ view.subviews.flatMap(healthCopyButtons)
+	}
+
+	private func hex(_ color: CGColor?) -> String? {
+		guard let color, let resolved = NSColor(cgColor: color)?.usingColorSpace(.sRGB) else { return nil }
+		return String(format: "#%02X%02X%02X", Int((resolved.redComponent * 255).rounded()),
+			Int((resolved.greenComponent * 255).rounded()), Int((resolved.blueComponent * 255).rounded()))
+	}
+
 	private func renderedViewPNG<Content: View>(_ content: Content, size: NSSize) throws -> Data {
 		let hosting = NSHostingView(rootView: content)
 		hosting.frame = NSRect(origin: .zero, size: size)
