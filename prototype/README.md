@@ -18,7 +18,7 @@
 舞台选择器切换合成结果，面板刷新或 ⌘R 开始下一轮，「返回合计 3 条」结束本轮。
 用「另一客户端触发更新」「上轮迟到」「仅 CLI 收到」检验撤下和忽略规则。
 不与 `case`、`scan`、`serving` 或其他独立 `surface` 混用。状态、双语文案与截图见
-[菜单栏框架](../docs/topics/antigravity-torn-proof/ux/menubar.md)。
+[菜单栏框架](../docs/archive/topics/antigravity-torn-proof/ux/menubar.md)。
 
 在本目录、依赖已就绪的离线环境下运行。使用系统 Chrome 或 `CHROME` 指定的浏览器，独立临时配置只读单文件页面。
 
