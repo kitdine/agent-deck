@@ -264,13 +264,13 @@ func TestMovedSourceNeedsBothOldNamesAbsent(t *testing.T) {
 	if err := os.WriteFile(old, []byte(promptRollout("s", "text")), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if state, found, err := loadMovedSource(ctx, index.DB, "codex", moved, identity); err != nil || found {
+	if state, found, err := loadMovedSource(ctx, index.DB, "codex", moved, identity, nil); err != nil || found {
 		t.Fatalf("took the text of an existing source: %+v err=%v", state, err)
 	}
 	if err := os.Remove(old); err != nil {
 		t.Fatal(err)
 	}
-	if state, found, err := loadMovedSource(ctx, index.DB, "codex", moved, identity); err != nil || !found || state.path != old {
+	if state, found, err := loadMovedSource(ctx, index.DB, "codex", moved, identity, nil); err != nil || !found || state.path != old {
 		t.Fatalf("moved source not found: %+v %t err=%v", state, found, err)
 	}
 }
@@ -403,7 +403,7 @@ func TestMovedClaudeSourceIgnoresForeignSibling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state, found, err := loadMovedSource(ctx, index.DB, "claude", moved, ingest.FileIdentity(info)); err != nil || !found || state.path != old {
+	if state, found, err := loadMovedSource(ctx, index.DB, "claude", moved, ingest.FileIdentity(info), nil); err != nil || !found || state.path != old {
 		t.Fatalf("moved source not found: %+v %t err=%v", state, found, err)
 	}
 }

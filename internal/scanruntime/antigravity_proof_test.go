@@ -288,7 +288,7 @@ func checkAppendScheduling(t *testing.T, truncated bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		current, err := planSessionScan(ctx, db.sessions, home, sources, c)
+		current, err := planSessionScan(ctx, db.sessions, home, sources, c, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

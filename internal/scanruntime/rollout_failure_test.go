@@ -489,6 +489,13 @@ func TestUnlistedDirectoryBesideSourceOfItsName(t *testing.T) {
 					}
 				}
 				check("seed", 1, false)
+				if name == "codex compressed" {
+					// Rewrite the same inode at the new name to model immediate
+					// reuse without relying on the filesystem's allocator.
+					if err := os.Link(child, beside); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if err := os.Remove(child); err != nil {
 					t.Fatal(err)
 				}
