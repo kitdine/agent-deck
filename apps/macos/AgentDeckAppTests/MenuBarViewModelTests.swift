@@ -1104,10 +1104,12 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertEqual(model.notices.last?.text, t(DesktopCopy.healthNotice, Int64(2)))
 	}
 
-	func testUnrecognizedWarningCodeIsShownVerbatimRatherThanDropped() async {
-		let model = await readyModel()
-		let copy = model.warningCopy("something_nobody_mapped")
-		XCTAssertTrue(copy.contains("something_nobody_mapped"))
+	func testUnrecognizedWarningShowsLocalizedGuidanceWithoutTheWireCode() async {
+		let code = "something_nobody_mapped"
+		let model = await readyModel(envelope: WireFixture.envelope(warnings: [code]))
+		let notes = model.healthDetail.notes
+		XCTAssertEqual(notes, [t(DesktopCopy.warningUnknown)])
+		XCTAssertFalse(notes.contains { $0.contains(code) })
 	}
 
 	// MARK: Panels

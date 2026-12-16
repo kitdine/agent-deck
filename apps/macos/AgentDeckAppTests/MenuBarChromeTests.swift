@@ -383,14 +383,8 @@ final class MenuBarChromeTests: XCTestCase {
 	/// AXSelected of every button whose label is a panel tab's, keyed by label.
 	/// A label that matches more than one button is reported as a failure.
 	private func panelTabAccessibilitySelection(_ view: NSView, labels: [String]) -> [String: Bool] {
-		let app = NSApplication.shared
-		let getter = Selector(("accessibilityEnhancedUserInterfaceAttribute"))
-		let setter = Selector(("accessibilitySetEnhancedUserInterfaceAttribute:"))
-		XCTAssertTrue(app.responds(to: setter), "AXEnhancedUserInterface setter is missing; the accessibility tree may not be built")
-		let enhanced = app.responds(to: getter)
-			&& (app.perform(getter)?.takeUnretainedValue() as? NSNumber)?.boolValue == true
-		if !enhanced, app.responds(to: setter) { app.perform(setter, with: NSNumber(value: true)) }
-		defer { if !enhanced, app.responds(to: setter) { app.perform(setter, with: NSNumber(value: false)) } }
+		TestAccessibilityTree.acquire()
+		defer { TestAccessibilityTree.release() }
 		var found: [String: [Bool]] = [:]
 		func walk(_ element: Any, depth: Int) {
 			guard depth < 40, let object = element as? NSObject else { return }
@@ -3128,25 +3122,8 @@ extension MenuBarChromeTests {
 	}
 
 	private func quotaAccessibilityLabels(_ element: Any) -> [String] {
-		// SwiftUI does not build an NSHostingView's accessibility tree until an
-		// accessibility query triggers it, and in some test hosts (observed on
-		// CI) a direct traversal returns no children. Enabling
-		// AXEnhancedUserInterface on NSApp forces the tree to be built.
-		let getter = Selector(("accessibilityEnhancedUserInterfaceAttribute"))
-		let setter = Selector(("accessibilitySetEnhancedUserInterfaceAttribute:"))
-		let app = NSApplication.shared
-		XCTAssertTrue(app.responds(to: setter), "AXEnhancedUserInterface setter is missing; the accessibility tree may not be built")
-		let wasEnhanced = (app.responds(to: getter)
-			? (app.perform(getter)?.takeUnretainedValue() as? NSNumber)?.boolValue
-			: nil) ?? false
-		if !wasEnhanced, app.responds(to: setter) {
-			app.perform(setter, with: NSNumber(value: true))
-		}
-		defer {
-			if !wasEnhanced, app.responds(to: setter) {
-				app.perform(setter, with: NSNumber(value: false))
-			}
-		}
+		TestAccessibilityTree.acquire()
+		defer { TestAccessibilityTree.release() }
 		return collectQuotaAccessibilityLabels(element, depth: 0)
 	}
 

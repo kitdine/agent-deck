@@ -49,8 +49,13 @@ final class HealthDisclosureAccessibilityTests: XCTestCase {
 	private func openHealth(_ model: MenuBarViewModel, title: String) async throws -> HostedWindow {
 		let host = HostedWindow(rootView: AnyView(HealthDetailView(model: model).frame(width: 420, height: 640)),
 			size: NSSize(width: 420, height: 640), title: title)
-		try await host.settle()
-		return host
+		do {
+			try await host.settle()
+			return host
+		} catch {
+			host.close()
+			throw error
+		}
 	}
 
 	private func row(_ model: MenuBarViewModel, _ check: String) throws -> HealthCheckRow {
@@ -364,6 +369,23 @@ final class HealthDisclosureAccessibilityTests: XCTestCase {
 
 	// MARK: The system accessibility API (what VoiceOver and other clients call)
 
+	func testHostedWindowsHoldTheProcessAccessibilitySettingUntilTheLastClose() {
+		let original = TestAccessibilityTree.isEnhanced
+		defer { TestAccessibilityTree.setEnhanced(original) }
+		let size = NSSize(width: 120, height: 40)
+		for initiallyEnhanced in [false, true] {
+			TestAccessibilityTree.setEnhanced(initiallyEnhanced)
+			let first = HostedWindow(rootView: AnyView(Text("First")), size: size, title: "HealthAX-first", orderFront: false)
+			let second = HostedWindow(rootView: AnyView(Text("Second")), size: size, title: "HealthAX-second", orderFront: false)
+			XCTAssertTrue(TestAccessibilityTree.isEnhanced)
+			first.close()
+			first.close()
+			XCTAssertTrue(TestAccessibilityTree.isEnhanced, "Closing the first window must leave the second enhanced")
+			second.close()
+			XCTAssertEqual(TestAccessibilityTree.isEnhanced, initiallyEnhanced)
+		}
+	}
+
 	/// The row draws no icon, so its spoken element has to carry the state in words.
 	func testRowWithoutDisclosureSpeaksItsStatusWord() async throws {
 		for language in Self.languages {
@@ -472,8 +494,13 @@ final class RhythmDisclosureAccessibilityTests: XCTestCase {
 			Binding(get: { model.sectionIsExpanded(id) }, set: { model.setSection(id, expanded: $0) })
 		}).frame(width: 420, height: 640, alignment: .top)
 		let host = HostedWindow(rootView: AnyView(view), size: NSSize(width: 420, height: 640), title: title)
-		try await host.settle()
-		return host
+		do {
+			try await host.settle()
+			return host
+		} catch {
+			host.close()
+			throw error
+		}
 	}
 
 	func testEachCardTriangleIsPressableAndMirrorsItsChart() async throws {
@@ -556,13 +583,55 @@ struct SystemAXNode {
 	let actions: [String]
 }
 
+/// SwiftUI can leave a hosting view's tree empty until an AX query triggers it.
+@MainActor
+enum TestAccessibilityTree {
+	private static let getter = Selector(("accessibilityEnhancedUserInterfaceAttribute"))
+	private static let setter = Selector(("accessibilitySetEnhancedUserInterfaceAttribute:"))
+	private static var users = 0
+	private static var originalValue = false
+
+	static var isEnhanced: Bool {
+		let app = NSApplication.shared
+		guard app.responds(to: getter) else {
+			XCTFail("NSApp does not expose AXEnhancedUserInterface")
+			return false
+		}
+		return (app.perform(getter)?.takeUnretainedValue() as? NSNumber)?.boolValue == true
+	}
+
+	static func setEnhanced(_ value: Bool) {
+		let app = NSApplication.shared
+		guard app.responds(to: setter) else {
+			XCTFail("NSApp does not accept AXEnhancedUserInterface")
+			return
+		}
+		app.perform(setter, with: NSNumber(value: value))
+	}
+
+	static func acquire() {
+		if users == 0 {
+			originalValue = isEnhanced
+			if !originalValue { setEnhanced(true) }
+		}
+		users += 1
+	}
+
+	static func release() {
+		users -= 1
+		if users == 0, isEnhanced != originalValue { setEnhanced(originalValue) }
+	}
+}
+
 @MainActor
 final class HostedWindow {
 	let window: NSWindow
 	let hosting: NSHostingView<AnyView>
 	let title: String
+	private var isClosed = false
 
 	init(rootView: AnyView, size: NSSize, title: String, orderFront: Bool = true) {
+		TestAccessibilityTree.acquire()
 		self.title = title
 		hosting = NSHostingView(rootView: rootView)
 		hosting.frame = NSRect(origin: .zero, size: size)
@@ -583,11 +652,17 @@ final class HostedWindow {
 	}
 
 	func close() {
+		guard !isClosed else { return }
+		isClosed = true
 		window.orderOut(nil)
 		window.close()
+		TestAccessibilityTree.release()
 	}
 
-	var nodes: [AXNode] { AXProbe.collect(from: hosting) }
+	var nodes: [AXNode] {
+		XCTAssertTrue(TestAccessibilityTree.isEnhanced, "Enable AXEnhancedUserInterface before traversing the hosting view")
+		return AXProbe.collect(from: hosting)
+	}
 
 	func node(role: String, label: String) -> AXNode? {
 		nodes.first { $0.role == role && $0.label == label }
