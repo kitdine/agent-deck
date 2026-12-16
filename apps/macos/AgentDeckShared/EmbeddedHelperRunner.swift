@@ -682,10 +682,12 @@ public struct EmbeddedHelperRunner: Sendable {
 			guard let match = bundleIdentifier.wholeMatch(of: /com\.kitdine\.agentdeck\.acceptance\.([a-z0-9]+)/),
 				appBundleURL.lastPathComponent == "AgentDeckAcceptance-\(match.1).app",
 				appGroupIdentifier == "N2FZ2FNRTU.group.com.kitdine.agentdeck.debug",
+				let runnerHome, runnerHome.hasPrefix("/"),
 				let testHome,
 				testHome.wholeMatch(of: #//private/tmp/agentdeck-menubar-acceptance\.[A-Za-z0-9]{6}/home/#) != nil
 			else { return false }
-			return runnerHome == URL(fileURLWithPath: testHome, isDirectory: true).standardizedFileURL.path
+			let expectedHome = URL(fileURLWithPath: testHome, isDirectory: true).standardizedFileURL.path
+			return URL(fileURLWithPath: runnerHome, isDirectory: true).standardizedFileURL.path == expectedHome
 		}
 	}
 

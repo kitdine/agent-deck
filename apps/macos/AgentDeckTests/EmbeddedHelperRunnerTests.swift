@@ -1101,8 +1101,21 @@ func usageRoundPublication(_ snapshot: DesktopServingSnapshotV2) throws -> Data 
 }
 
 extension EmbeddedHelperRunnerTests {
-	func testUsageRoundAcceptanceHelperPairing() {
-		let home = "/private/tmp/agentdeck-menubar-acceptance.Abc123/home"
+	func testUsageRoundAcceptanceHelperPairing() throws {
+		func makeHome() throws -> String {
+			var template = "/private/tmp/agentdeck-menubar-acceptance.XXXXXX".utf8CString
+			let root = try template.withUnsafeMutableBufferPointer { bytes in
+				try String(cString: XCTUnwrap(mkdtemp(XCTUnwrap(bytes.baseAddress))))
+			}
+			addTeardownBlock { try FileManager.default.removeItem(atPath: root) }
+			let home = root + "/home"
+			try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: false)
+			return home
+		}
+
+		let home = try makeHome()
+		let alias = String(home.dropFirst("/private".count))
+		let otherHome = try makeHome()
 		let hostedHome = "/private/tmp/agentdeck-macos-xctest.Abc123/home"
 		let debugGroup = "N2FZ2FNRTU.group.com.kitdine.agentdeck.debug"
 		func paired(_ suffix: String, name: String? = nil, group: String = debugGroup,
@@ -1116,6 +1129,10 @@ extension EmbeddedHelperRunnerTests {
 
 		XCTAssertTrue(paired("quotaalerts"))
 		XCTAssertTrue(paired("atp13"))
+		XCTAssertTrue(paired("atp13", runnerHome: alias))
+		XCTAssertFalse(paired("atp13", runnerHome: otherHome))
+		XCTAssertFalse(paired("atp13", runnerHome: String(otherHome.dropFirst("/private".count))))
+		XCTAssertFalse(paired("atp13", testHome: alias, runnerHome: alias))
 		XCTAssertFalse(paired("atp13", name: "quotaalerts"))
 		XCTAssertFalse(paired("atp13", group: "N2FZ2FNRTU.group.com.kitdine.agentdeck"))
 		XCTAssertFalse(paired("atp13", testHome: nil))
@@ -1136,6 +1153,7 @@ extension EmbeddedHelperRunnerTests {
 			XCTAssertTrue(paired(id))
 		}
 		XCTAssertFalse(paired("com.kitdine.agentdeck.shared"))
+		XCTAssertFalse(paired("com.kitdine.agentdeck", bundle: URL(fileURLWithPath: "/tmp/AgentDeck.app")))
 		XCTAssertFalse(paired("com.kitdine.agentdeck.debug", bundle: URL(fileURLWithPath: "/tmp/AgentDeck.app")))
 		XCTAssertFalse(paired("com.kitdine.agentdeck.debug", process: UsageRoundProcess([])))
 	}
