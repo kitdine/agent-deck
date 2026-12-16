@@ -52,6 +52,32 @@ jobs:
           python3 scripts/ci/doc_scope.py --event "$GITHUB_EVENT_PATH" \
             --event-name "$EVENT_NAME" --output "$GITHUB_OUTPUT"
 
+  reuse_pr_checks:
+    needs: classify
+    if: ${{ !cancelled() && github.run_attempt == 1 && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      reusable: ${{ job.status == 'success' && steps.check.outcome == 'success' && steps.check.outputs.reusable == 'true' && 'true' || 'false' }}
+    steps:
+      - name: Check out merge history
+        uses: actions/checkout@v4
+        timeout-minutes: 1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide whether to reuse PR macOS checks
+        id: check
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: python3 scripts/ci/reuse_pr_checks.py ci.yml
+
   documentation:
     needs: classify
     if: ${{ !cancelled() }}
@@ -94,8 +120,8 @@ jobs:
         run: make check-whitespace check-go-test-runner
 
   go_checks:
-    needs: classify
-    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true') }}
+    needs: [classify, reuse_pr_checks]
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true') && needs.reuse_pr_checks.outputs.reusable != 'true' }}
     runs-on: macos-15
     env:
       AGENTDECK_GO_TEST_REPORT_PACKAGES: "1"
@@ -175,7 +201,7 @@ jobs:
           printf 'shard_%s=success\n' "$SHARD" >> "$GITHUB_OUTPUT"
 
   verify:
-    needs: [classify, documentation, portable, go_checks, race]
+    needs: [classify, documentation, portable, reuse_pr_checks, go_checks, race]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -185,6 +211,7 @@ jobs:
           DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
           DOCUMENTATION_RESULT: ${{ needs.documentation.result }}
           PORTABLE_RESULT: ${{ needs.portable.result }}
+          REUSABLE: ${{ needs.reuse_pr_checks.outputs.reusable }}
           GO_CHECKS_RESULT: ${{ needs.go_checks.result }}
           RACE_RESULT: ${{ needs.race.result }}
           RACE_SHARD_0: ${{ needs.race.outputs.shard_0 }}
@@ -197,6 +224,11 @@ jobs:
             exit 0
           fi
           test "$PORTABLE_RESULT" = success
+          if [[ "$REUSABLE" == true &&
+                "$GO_CHECKS_RESULT" == skipped && "$RACE_RESULT" == skipped ]]; then
+            echo 'Go and both race shards passed in the verified pull request attempt.'
+            exit 0
+          fi
           test "$GO_CHECKS_RESULT" = success
           test "$RACE_RESULT" = success
           for shard in 0 1; do
@@ -208,12 +240,12 @@ jobs:
           done
 
   desktop:
-    needs: [classify, documentation]
+    needs: [classify, documentation, reuse_pr_checks]
     if: ${{ !cancelled() }}
     # The desktop surfaces need the macOS 26 SDK, so they get their own runner
     # and their own job: a Swift toolchain failure must not be reported as a Go
     # verification failure, and the Go gate must not wait on Xcode.
-    runs-on: ${{ needs.classify.result == 'success' && needs.classify.outputs.docs_only == 'true' && 'ubuntu-latest' || 'macos-26' }}
+    runs-on: ${{ ((needs.classify.result == 'success' && needs.classify.outputs.docs_only == 'true') || needs.reuse_pr_checks.outputs.reusable == 'true') && 'ubuntu-latest' || 'macos-26' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -225,7 +257,7 @@ jobs:
           test "$DOCUMENTATION_RESULT" = success
           echo 'Documents-only L0 checks passed; desktop product checks are not applicable.'
       - name: Select the pinned Xcode
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true' }}
+        if: ${{ runner.os == 'macOS' }}
         run: |
           xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
           if [[ -z $xcode ]]; then
@@ -236,27 +268,27 @@ jobs:
           sudo xcode-select --switch "$xcode/Contents/Developer"
           xcodebuild -version
       - name: Set up Go
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true' }}
+        if: ${{ runner.os == 'macOS' }}
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
       - name: Build Swift targets and run Swift unit tests
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true' }}
+        if: ${{ runner.os == 'macOS' }}
         # Also validates the Go/Swift wire fixtures: the standalone verifier and
         # the Swift test targets both decode the committed fixture set.
         run: make test-macos-app
       - name: Build the app without publishing it
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true' }}
+        if: ${{ runner.os == 'macOS' }}
         run: make build-macos-app
       - name: Check the widget sandbox boundary
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true' }}
+        if: ${{ runner.os == 'macOS' }}
         run: make check-widget-sandbox
       - name: Check the Widget acceptance host offline
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true' }}
+        if: ${{ runner.os == 'macOS' }}
         run: make check-macos-widget-acceptance
       - name: Check desktop refresh integration contract
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true' }}
+        if: ${{ runner.os == 'macOS' }}
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
@@ -265,8 +297,11 @@ jobs:
           fi
           make check-desktop-refresh-integration
       - name: Check desktop distribution in isolation
-        if: ${{ needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true' }}
+        if: ${{ runner.os == 'macOS' }}
         run: make check-macos-distribution
+      - name: Reuse pull request desktop checks
+        if: ${{ needs.reuse_pr_checks.outputs.reusable == 'true' }}
+        run: echo 'Desktop checks passed in the verified pull request attempt.'
       - name: Require documentation checks
         if: ${{ !cancelled() }}
         env:

@@ -260,6 +260,27 @@ with explicit documentation-only success paths after L0 succeeds. Push CI runs
 on `main` and `release/**` while feature and fix branches run via
 `pull_request`; push and PR concurrency groups remain separate, and stale runs
 on the same event/ref may be cancelled.
+
+A push to `main` can reuse successful PR macOS checks for a single merge
+commit. Its first parent must be the pre-push tip and an ancestor of the
+second parent, and the merge and second-parent trees must match. Both decisions
+check the latest same-repository PR runs of `ci.yml` and `cask-real-brew.yml`
+for the second parent. The latest available attempts and every required macOS
+job must have completed successfully, and their checkout records must resolve
+to the same tree. CI requires its own PR run and can reuse when the Cask
+lookup returns no PR run. The Cask decision requires both PR runs. Its PR and
+push path filters match, and a Cask push without a PR run exercises the real
+installer. The decision logs every referenced run link and attempt with the
+head SHA. An unsuccessful check or lookup error selects the full product
+path. A failed decision job permits the workflow to proceed, and only a
+successful decision step that explicitly emits `true` can authorize reuse.
+The trusted documentation-only path still applies. `documentation` and applicable
+`portable` checks run on the push. The `verify` job permits skipped Go and race
+jobs only on the documentation-only path or after a successful reuse decision.
+`desktop` and `cask-real-brew` report reuse on Ubuntu when eligible.
+Choose **Re-run all jobs** on a `main` push workflow run to bypass reuse and
+run the applicable macOS checks again.
+
 Document checks and the CI/parser regression suite also run for mixed changes
 and first deployment without a base classifier. A known range checks changed
 Markdown, both sides of rename/copy/delete/type changes, complete affected topic
@@ -270,7 +291,7 @@ product routing remains full. Missing identity/history or ambiguous ancestry
 reports “范围未知” and blocks the document gate. `--all` remains an explicit
 manual inventory audit, never the normal CI fallback. Both required jobs
 propagate document-check failures. The docs-only desktop success path uses a
-lightweight Ubuntu runner; product checks retain the pinned macOS runner.
+lightweight Ubuntu runner. Full product checks use the pinned macOS runner.
 
 The link checker supports simple inline/reference links, repo-root-relative
 paths, heading/HTML-id anchors and valid `Lx`/`Lx-Ly` source-line ranges. It

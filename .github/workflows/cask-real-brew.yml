@@ -39,20 +39,55 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  reuse_pr_checks:
+    if: ${{ !cancelled() && github.run_attempt == 1 && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      reusable: ${{ job.status == 'success' && steps.check.outcome == 'success' && steps.check.outputs.reusable == 'true' && 'true' || 'false' }}
+    steps:
+      - name: Check out merge history
+        uses: actions/checkout@v4
+        timeout-minutes: 1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide whether to reuse PR macOS checks
+        id: check
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: python3 scripts/ci/reuse_pr_checks.py cask-real-brew.yml
+
   cask-real-brew:
-    runs-on: macos-26
+    needs: reuse_pr_checks
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.reuse_pr_checks.outputs.reusable == 'true' && 'ubuntu-latest' || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        if: ${{ runner.os == 'macOS' }}
         with:
           persist-credentials: false
       - uses: actions/setup-go@v5
+        if: ${{ runner.os == 'macOS' }}
         with:
           go-version-file: go.mod
           cache: true
       - name: Check cask fixture preparation
+        if: ${{ runner.os == 'macOS' }}
         run: python3 -B scripts/test-cask-real-brew-fixture.py
       - name: Build the fixture App and widget
+        if: ${{ runner.os == 'macOS' }}
         run: bash scripts/build-macos-app.sh
       - name: Exercise the real Homebrew installer
+        if: ${{ runner.os == 'macOS' }}
         run: bash scripts/test-cask-real-brew.sh --ci apps/macos/build/DerivedData/Build/Products/Debug/AgentDeck.app
+      - name: Reuse pull request cask checks
+        if: ${{ needs.reuse_pr_checks.outputs.reusable == 'true' }}
+        run: echo 'Cask checks passed in the verified pull request attempt.'
