@@ -278,3 +278,122 @@ final class DesktopCopyTests: XCTestCase {
 		}
 	}
 }
+
+extension DesktopCopyTests {
+	func testPricingMappingHoverLocalizesInstantsCountsScopesAndTheGroupLimit() throws {
+		let previous = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let previous { setenv("AGENTDECK_TEST_LOCALE", previous, 1) }
+			else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		let rows: [[String: Any]] = [
+			["evidence_class": "scoped_vendor_identity", "resolved_model": "late-model", "rule_id": "later",
+			 "effective_from": "2027-01-02T09:00:00Z", "scope": ["endpoint": "official", "include_channels": ["personal_subscription", "api_key"]],
+			 "from_date": "2027-01-02", "until_date": "2027-01-08", "calls": 2, "priced_calls": 1, "rate_missing_calls": 1],
+			["evidence_class": "response_fact", "resolved_model": "z-other",
+			 "calls": 1, "priced_calls": 1, "rate_missing_calls": 0],
+			["evidence_class": "response_fact", "resolved_model": "missing-rate",
+			 "calls": 1, "priced_calls": 0, "rate_missing_calls": 1],
+			["evidence_class": "scoped_vendor_identity", "resolved_model": "gpt-5.4", "rule_id": "earlier",
+			 "effective_from": "2027-01-02T10:00:00+10:00", "scope": ["endpoint": "official", "include_channels": ["api_key"]],
+			 "from_date": "2026-12-28", "until_date": "2027-01-02", "calls": 1, "priced_calls": 1, "rate_missing_calls": 0],
+		]
+		let groups = try JSONDecoder().decode([DesktopPricingMappingV1].self, from: JSONSerialization.data(withJSONObject: rows))
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2027-01-02T12:00:00Z"))
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		XCTAssertEqual(PricingMappingHoverCopy.lines(groups, now: now), [
+			"1 call priced as gpt-5.4",
+			"Basis: vendor-confirmed model on the official API key route, Dec 28, 2026 – Jan 2, 2027",
+			"2 calls confirmed as late-model: 1 priced, 1 without a catalog price",
+			"Basis: vendor-confirmed model on the official API key, personal subscription routes, Jan 2 – Jan 8",
+			"1 call confirmed as missing-rate, which has no catalog price",
+			"Basis: the model each response reported, for those responses only",
+			"1 more mapping",
+		])
+		setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
+		XCTAssertEqual(PricingMappingHoverCopy.lines(groups, now: now), [
+			"1 次按 gpt-5.4 计价",
+			"依据：厂商确认 2026年12月28日–2027年1月2日 官方 API key 路由的实际模型",
+			"2 次确认为 late-model：1 次已计价，1 次目录中没有它的价格",
+			"依据：厂商确认 1月2日–1月8日 官方 API key、个人订阅路由的实际模型",
+			"1 次确认为 missing-rate，目录中没有它的价格",
+			"依据：响应自身记录的实际模型，只作用于这些响应",
+			"另有 1 段映射",
+		])
+	}
+}
+
+extension DesktopCopyTests {
+	/// Singular constant, plural constant, and the raw English singular.
+	private static var countCopy: [(name: String, one: String, other: String, english: String)] {
+		[
+			("heroCall", DesktopCopy.heroCallOne, DesktopCopy.heroCalls, "call"),
+			("heroSession", DesktopCopy.heroSessionOne, DesktopCopy.heroSessions, "session"),
+			("heroProject", DesktopCopy.heroProjectOne, DesktopCopy.heroProjects, "project"),
+			("listHintCall", DesktopCopy.listHintCallOne, DesktopCopy.listHintCalls, "%@ call"),
+			("trendCall", DesktopCopy.trendCallOne, DesktopCopy.trendCalls, "%lld call"),
+			("healthPassed", DesktopCopy.healthPassedOne, DesktopCopy.healthPassed, "%lld check passed"),
+			("rhythmDay", DesktopCopy.rhythmDayOne, DesktopCopy.rhythmDays, "%lld day"),
+			("sessionsMoreProject", DesktopCopy.sessionsMoreProjectOne, DesktopCopy.sessionsMoreProjects, "%lld more project"),
+			("moneyPartial", DesktopCopy.moneyPartialOne, DesktopCopy.moneyPartial, "%lld call is not in this amount"),
+			("originOverridesSummaryCount", DesktopCopy.originOverridesSummaryCountOne, DesktopCopy.originOverridesSummaryCount,
+				"%lld session classified manually"),
+			("sessionScopeMissingDuration", DesktopCopy.sessionScopeMissingDurationOne, DesktopCopy.sessionScopeMissingDuration,
+				"%lld session has no recorded duration and is not counted"),
+			("sessionScopeUnknownIncluded", DesktopCopy.sessionScopeUnknownIncludedOne, DesktopCopy.sessionScopeUnknownIncluded,
+				"%lld session with unconfirmed origin stays in Work"),
+			("originCodexRecord", DesktopCopy.originCodexRecord, DesktopCopy.originCodexRecords, "%lld background session record"),
+			("sessionScopeAnnouncement", DesktopCopy.sessionScopeAnnouncementOne, DesktopCopy.sessionScopeAnnouncement, "%1$@ · %2$lld session"),
+			("schemaSignalHookDropped", DesktopCopy.schemaSignalHookDroppedOne, DesktopCopy.schemaSignalHookDropped,
+				"%1$lld Hook delivery was dropped while this AgentDeck could not open its database"),
+			("switchChooseTarget", DesktopCopy.switchChooseTargetOne, DesktopCopy.switchChooseTarget, "%lld target"),
+			("sessionsToolCall", DesktopCopy.sessionsToolCall, DesktopCopy.sessionsToolCalls, "Tool call"),
+			("sessionsProjectCount", DesktopCopy.sessionsProjectCountOne, DesktopCopy.sessionsProjectCount, "%lld session"),
+		]
+	}
+
+	func testEnglishCountCopyHasASingularFormAndChineseReadsTheSame() throws {
+		let english = try bundle("en")
+		let chinese = try bundle("zh-Hans")
+		for copy in Self.countCopy {
+			XCTAssertEqual(english.localizedString(forKey: copy.one, value: nil, table: nil), copy.english, copy.name)
+			XCTAssertNotEqual(english.localizedString(forKey: copy.other, value: nil, table: nil), copy.english, copy.name)
+			XCTAssertEqual(chinese.localizedString(forKey: copy.one, value: nil, table: nil),
+				chinese.localizedString(forKey: copy.other, value: nil, table: nil), "\(copy.name): Chinese does not change")
+		}
+	}
+
+	/// Every place that shows one of these counts has to choose the singular. The
+	/// sites are read from the App's own sources so that a new or changed one
+	/// cannot pass with only the plural.
+	func testEveryCountSiteChoosesTheSingularForOne() throws {
+		let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+			.appendingPathComponent("AgentDeckApp")
+		let sources = try FileManager.default.contentsOfDirectory(at: app, includingPropertiesForKeys: nil)
+			.filter { $0.pathExtension == "swift" && $0.lastPathComponent != "DesktopCopy.swift" }
+		let lines = try sources.flatMap { file in
+			try String(contentsOf: file, encoding: .utf8).split(separator: "\n").map { (file.lastPathComponent, String($0)) }
+		}
+		// A column heading over a number, and a choice only offered between two or more.
+		let exempt = [
+			("MenuBarViewModel.swift", "label: t(DesktopCopy.heroCalls)"),
+			("MenuBarViewModel.swift", "t(DesktopCopy.switchChooseTarget, Int64(choices.count))"),
+		]
+		for copy in Self.countCopy {
+			let plural = try NSRegularExpression(pattern: "DesktopCopy\\.\(copy.name)s?(?![A-Za-z])")
+			let oneName = ["originCodexRecord", "sessionsToolCall"].contains(copy.name) ? copy.name : "\(copy.name)One"
+			var sites = 0
+			for (file, line) in lines {
+				// The plural constant's own name: the singular carries a suffix.
+				let range = NSRange(line.startIndex..., in: line)
+				let names = plural.matches(in: line, range: range).compactMap { Range($0.range, in: line).map { String(line[$0]) } }
+					.filter { $0 != "DesktopCopy.\(oneName)" }
+				guard !names.isEmpty, !exempt.contains(where: { $0.0 == file && line.contains($0.1) }) else { continue }
+				sites += 1
+				XCTAssertTrue(line.contains("DesktopCopy.\(oneName) : DesktopCopy.") || line.contains("(DesktopCopy.\(oneName), DesktopCopy."),
+					"\(file): \(line.trimmingCharacters(in: .whitespaces))")
+			}
+			XCTAssertGreaterThan(sites, 0, "\(copy.name): no site found, so this guard is not watching it")
+		}
+	}
+}

@@ -250,6 +250,40 @@ func TestTelemetryConfigPreviewRedactsTokenUnlessRevealed(t *testing.T) {
 
 const importFixture = `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"codex_exec"}},{"key":"service.version","value":{"stringValue":"0.165.0"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1793272990000000000","eventName":"event otel/src/events/session_telemetry.rs:1132","body":{"stringValue":"PRIVATE BODY"},"attributes":[{"key":"event.name","value":{"stringValue":"codex.sse_event"}},{"key":"event.kind","value":{"stringValue":"response.completed"}},{"key":"conversation.id","value":{"stringValue":"bg-cli-1"}},{"key":"originator","value":{"stringValue":"codex_exec"}},{"key":"model","value":{"stringValue":"gpt-5.6-terra"}},{"key":"input_token_count","value":{"intValue":"1021"}},{"key":"output_token_count","value":{"intValue":"13"}}]}]}]}]}`
 
+func TestTelemetryImportNamesObservationsByCount(t *testing.T) {
+	var export struct {
+		ResourceLogs []json.RawMessage `json:"resourceLogs"`
+	}
+	if err := json.Unmarshal([]byte(importFixture), &export); err != nil {
+		t.Fatal(err)
+	}
+	second := strings.NewReplacer("bg-cli-1", "bg-cli-2", "1793272990000000000", "1793272991000000000")
+	export.ResourceLogs = append(export.ResourceLogs, json.RawMessage(second.Replace(string(export.ResourceLogs[0]))))
+	for _, tc := range []struct {
+		name  string
+		count int
+		line  string
+	}{
+		{"single", 1, "Imported 1 observation (0 already present)."},
+		{"multiple", 2, "Imported 2 observations (0 already present)."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, _ := telemetryState(t)
+			file := filepath.Join(t.TempDir(), "otel.json")
+			sample := export
+			sample.ResourceLogs = sample.ResourceLogs[:tc.count]
+			if err := os.WriteFile(file, mustJSON(t, sample), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			stdout, stderr, code := runTelemetry(t, state, "telemetry", "import", file)
+			line, _, _ := strings.Cut(stdout, "\n")
+			if code != 0 || line != tc.line {
+				t.Fatalf("import = %d, line %q, stderr %q; want %q", code, line, stderr, tc.line)
+			}
+		})
+	}
+}
+
 func TestTelemetryImportIsPartialWhilePendingAndRepeatsAsNoOp(t *testing.T) {
 	state, _ := telemetryState(t)
 	file := filepath.Join(t.TempDir(), "otel.json")

@@ -255,11 +255,134 @@ public struct DesktopPricingRowV1: Codable, Equatable, Sendable {
 	/// Absent from older helpers, as are the reasons.
 	public let calls: Int64?
 	public let unpricedReasons: [String]?
+	public let mappings: [DesktopPricingMappingV1]?
+	public let unmappedUnpricedCalls: Int64?
+	public let unmappedReasons: [String]?
 	public let pricing: DesktopPricingReportV1
 
 	enum CodingKeys: String, CodingKey {
 		case key, client, provider, tokens, share, calls, pricing
 		case unpricedReasons = "unpriced_reasons"
+		case mappings
+		case unmappedUnpricedCalls = "unmapped_unpriced_calls"
+		case unmappedReasons = "unmapped_reasons"
+	}
+}
+
+public struct DesktopPricingMappingV1: Codable, Equatable, Sendable {
+	public let evidenceClass: String
+	public let resolvedModel: String
+	public let ruleID: String?
+	public let effectiveFrom: String?
+	public let scope: DesktopPricingMappingScopeV1?
+	public let calls: Int64
+	public let pricedCalls: Int64
+	public let rateMissingCalls: Int64
+	/// Display days are supplied only on the menu-bar projection.
+	public let fromDate: String?
+	public let untilDate: String?
+
+	enum CodingKeys: String, CodingKey {
+		case evidenceClass = "evidence_class"
+		case resolvedModel = "resolved_model"
+		case ruleID = "rule_id"
+		case effectiveFrom = "effective_from"
+		case scope, calls
+		case pricedCalls = "priced_calls"
+		case rateMissingCalls = "rate_missing_calls"
+		case fromDate = "from_date"
+		case untilDate = "until_date"
+	}
+
+	public var isResponseFact: Bool { evidenceClass == "response_fact" }
+
+	public var otherUnpricedCalls: Int64 {
+		let total = max(0, calls)
+		let unpriced = total - min(total, max(0, pricedCalls))
+		return unpriced - min(unpriced, max(0, rateMissingCalls))
+	}
+
+	public static func ordered(_ groups: [Self]) -> [Self] {
+		let dated = groups.map { ($0, instantKey($0.effectiveFrom)) }
+		return dated.sorted { left, right in
+			if left.0.isResponseFact != right.0.isResponseFact { return !left.0.isResponseFact }
+			if !left.0.isResponseFact, left.1 != right.1 { return left.1 < right.1 }
+			if left.0.resolvedModel != right.0.resolvedModel { return left.0.resolvedModel < right.0.resolvedModel }
+			return (left.0.ruleID ?? "") < (right.0.ruleID ?? "")
+		}.map { $0.0 }
+	}
+
+	private static func instantKey(_ value: String?) -> (Date, String) {
+		guard let value else { return (.distantFuture, "") }
+		guard let dot = value.firstIndex(of: ".") else {
+			return (DesktopTimestamp.date(from: value) ?? .distantFuture, "000000000")
+		}
+		// Date can round two different nanosecond starts to the same value.
+		// Compare whole-second instants first, then the RFC 3339 fraction.
+		let digits = value[value.index(after: dot)...].prefix(while: \.isNumber)
+		let whole = String(value[..<dot]) + String(value[digits.endIndex...])
+		let fraction = String(digits.prefix(9)).padding(toLength: 9, withPad: "0", startingAt: 0)
+		return (DesktopTimestamp.date(from: whole) ?? .distantFuture, fraction)
+	}
+}
+
+public struct DesktopPricingMappingScopeV1: Codable, Equatable, Sendable {
+	public let endpoint: String
+	public let includeChannels: [String]
+
+	enum CodingKeys: String, CodingKey {
+		case endpoint
+		case includeChannels = "include_channels"
+	}
+
+	public static let channelSeparator = "Pricing channel separator"
+	private static let channelOrder = ["api_key", "personal_subscription", "enterprise_usd"]
+
+	public func label(localized: (String) -> String, route: Bool = false) -> String {
+		let channels = Set(includeChannels)
+		let order = Self.channelOrder.filter { channels.contains($0) } + channels.subtracting(Self.channelOrder).sorted()
+		let names = order.map { channel in
+			switch channel {
+			case "api_key": "API key"
+			case "personal_subscription": localized("personal subscription")
+			case "enterprise_usd": "Enterprise USD"
+			default: channel
+			}
+		}
+		let separator = localized(Self.channelSeparator)
+		let compact = String(format: localized("official %@"), names.joined(separator: separator))
+		guard route else { return compact }
+		let endsInLatin = names.last?.last.map { $0.isASCII && $0.isLetter } ?? false
+		let space = separator == "、" && !endsInLatin ? "" : " "
+		return compact + space + localized(names.count == 1 ? "route" : "routes")
+	}
+}
+
+/// Maps both surfaces' reason codes to the same short localized meaning.
+public enum DesktopPricingReason: CaseIterable, Equatable, Sendable {
+	case experimental, unconfirmed, unresolved, component
+
+	public init(code: String) {
+		switch code {
+		case "model_experimental": self = .experimental
+		case "model_mapping_unproven": self = .unconfirmed
+		case "model_unresolved": self = .unresolved
+		default: self = .component
+		}
+	}
+
+	public static func ordered(_ codes: [String]) -> [Self] {
+		let reasons = codes.map(Self.init(code:))
+		return allCases.filter { reasons.contains($0) }
+	}
+
+	public var shortKey: String {
+		switch self {
+		case .experimental: "Experimental model"
+		case .unconfirmed: "Model not confirmed"
+		case .unresolved: "Model without a price"
+		case .component: "Some calls have no price"
+		}
 	}
 }
 
@@ -878,6 +1001,8 @@ public struct DesktopUsagePricingItemV1: Codable, Equatable, Sendable, Identifia
 	public let unpricedEvents: Int64
 	public let coverage: String
 	public let unpricedIdentifiers: [String]
+	public let mappedIdentifiers: [DesktopMappedPricingIdentifierV1]?
+	public let unpricedReasons: [String: String]?
 
 	enum CodingKeys: String, CodingKey {
 		case period
@@ -885,6 +1010,21 @@ public struct DesktopUsagePricingItemV1: Codable, Equatable, Sendable, Identifia
 		case unpricedEvents = "unpriced_events"
 		case coverage
 		case unpricedIdentifiers = "unpriced_identifiers"
+		case mappedIdentifiers = "mapped_identifiers"
+		case unpricedReasons = "unpriced_reasons"
+	}
+}
+
+public struct DesktopMappedPricingIdentifierV1: Codable, Equatable, Sendable {
+	public let identifier: String
+	public let unmappedUnpricedCalls: Int64
+	public let unmappedReasons: [String]
+	public let groups: [DesktopPricingMappingV1]
+
+	enum CodingKeys: String, CodingKey {
+		case identifier, groups
+		case unmappedUnpricedCalls = "unmapped_unpriced_calls"
+		case unmappedReasons = "unmapped_reasons"
 	}
 }
 
@@ -1643,6 +1783,7 @@ public enum HealthActionKind: String, Codable, Equatable, Sendable {
     case retry
     case synchronizeInventory = "synchronize_inventory"
     case manualPrerequisite = "manual_prerequisite"
+    case updatePrices = "update_prices"
 }
 
 public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
@@ -1657,12 +1798,16 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
     public let actionKind: HealthActionKind?
     public let diagnosticCommand: String?
     public let manualPrerequisite: String?
+    public let basisAt: String?
+    public let ageBasis: String?
+    public let lastUpdateOutcome: String?
+    public let lastUpdateAt: String?
 
     /// Values doctor and the desktop projection emit; desktop/fixtures/v1/health-vocabulary.json is
     /// exported from Go and checked against these sets. An unknown value only disables actions.
     public static let validResources: Set<String> = [
         "claude_project", "codex_active", "codex_archive", "extension_inventory",
-        "launchservices_registration", "scan", "state", "transcript", "unknown"
+        "launchservices_registration", "price_catalog", "scan", "state", "transcript", "unknown"
     ]
 
     public static let validReasons: Set<String> = [
@@ -1674,7 +1819,8 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         "homebrew_cask", "homebrew_formula", "launchservices_conflict", "launchservices_consistent",
         "launchservices_not_applicable", "launchservices_stale", "launchservices_unknown", "local_app",
         "lock_legacy", "lock_live", "lock_owner_unknown", "lock_reclaimable", "make", "ownership_busy",
-        "path_resolved", "real_root_unresolved", "receipt_invalid", "receipt_missing",
+        "path_resolved", "price_catalog_stale", "price_catalog_unconfirmed", "price_catalog_time_missing",
+        "price_catalog_time_in_future", "price_update_failed", "real_root_unresolved", "receipt_invalid", "receipt_missing",
         "receipt_other_executable", "rollout_invalid", "rollout_limit_exceeded", "rollout_truncated_or_empty",
         "source_changed", "source_disappeared", "source_permission_denied", "source_proof_unverifiable", "source_unreadable",
         "state_path_unresolved"
@@ -1702,6 +1848,10 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         case actionKind = "action_kind"
         case diagnosticCommand = "diagnostic_command"
         case manualPrerequisite = "manual_prerequisite"
+        case basisAt = "basis_at"
+        case ageBasis = "age_basis"
+        case lastUpdateOutcome = "last_update_outcome"
+        case lastUpdateAt = "last_update_at"
     }
 
     public init(
@@ -1715,7 +1865,11 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         reason: String? = nil,
         actionKind: HealthActionKind? = nil,
         diagnosticCommand: String? = nil,
-        manualPrerequisite: String? = nil
+        manualPrerequisite: String? = nil,
+        basisAt: String? = nil,
+        ageBasis: String? = nil,
+        lastUpdateOutcome: String? = nil,
+        lastUpdateAt: String? = nil
     ) {
         self.name = name
         self.status = status
@@ -1728,6 +1882,10 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         self.actionKind = actionKind
         self.diagnosticCommand = diagnosticCommand
         self.manualPrerequisite = manualPrerequisite
+        self.basisAt = basisAt
+        self.ageBasis = ageBasis
+        self.lastUpdateOutcome = lastUpdateOutcome
+        self.lastUpdateAt = lastUpdateAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -1743,6 +1901,10 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         let decodedActionKindRaw = try container.decodeIfPresent(String.self, forKey: .actionKind)
         self.diagnosticCommand = try container.decodeIfPresent(String.self, forKey: .diagnosticCommand)
         let decodedManualPrereq = try container.decodeIfPresent(String.self, forKey: .manualPrerequisite)
+        self.basisAt = try container.decodeIfPresent(String.self, forKey: .basisAt)
+        self.ageBasis = try container.decodeIfPresent(String.self, forKey: .ageBasis)
+        self.lastUpdateOutcome = try container.decodeIfPresent(String.self, forKey: .lastUpdateOutcome)
+        self.lastUpdateAt = try container.decodeIfPresent(String.self, forKey: .lastUpdateAt)
 
         if let prereq = decodedManualPrereq, Self.validManualPrerequisites.contains(prereq) {
             self.manualPrerequisite = prereq
@@ -1791,6 +1953,10 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         try container.encodeIfPresent(actionKind?.rawValue, forKey: .actionKind)
         try container.encodeIfPresent(diagnosticCommand, forKey: .diagnosticCommand)
         try container.encodeIfPresent(manualPrerequisite, forKey: .manualPrerequisite)
+        try container.encodeIfPresent(basisAt, forKey: .basisAt)
+        try container.encodeIfPresent(ageBasis, forKey: .ageBasis)
+        try container.encodeIfPresent(lastUpdateOutcome, forKey: .lastUpdateOutcome)
+        try container.encodeIfPresent(lastUpdateAt, forKey: .lastUpdateAt)
     }
 }
 

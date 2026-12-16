@@ -1,0 +1,19 @@
+{
+  "state": "unknown",
+  "unknown_reason": "time_in_future",
+  "basis": "content_lower_bound",
+  "basis_at": "2027-02-01T00:00:00Z",
+  "confirmed_online_at": null,
+  "confirmation_source": null,
+  "first_seen_at": "2027-02-01T00:00:00Z",
+  "stale_after_days": 30,
+  "age_days": null,
+  "age_is_lower_bound": true,
+  "stale_at": null,
+  "last_update": {
+    "outcome": "failed",
+    "at": "2027-01-07T11:30:05Z",
+    "acquisition": "download",
+    "error_class": "network"
+  }
+}

@@ -243,3 +243,55 @@ func TestPricingDisplayDistinguishesZeroScopesAndDiagnosticReferences(t *testing
 		}
 	}
 }
+
+func TestIdentityReportingMappingGroupsKeepTheUnmappedRemainder(t *testing.T) {
+	scope := &ModelIdentityScope{Endpoint: "official", IncludeChannels: []string{"api_key"}}
+	first := &ModelResolution{
+		State: resolutionConfirmedAlias, EvidenceClass: "scoped_vendor_identity", ResolvedModel: "first",
+		RuleID: "first-rule", EffectiveFrom: "2027-01-02T09:00:00+08:00", EffectiveUntil: "2027-01-02T02:00:00Z", Scope: scope,
+	}
+	second := &ModelResolution{
+		State: resolutionConfirmedAlias, EvidenceClass: "scoped_vendor_identity", ResolvedModel: "second",
+		RuleID: "second-rule", EffectiveFrom: "2027-01-02T02:00:00Z", EffectiveUntil: "2027-01-03T00:00:00Z", Scope: scope,
+		RateMissing: true,
+	}
+	response := &ModelResolution{State: resolutionResponseFact, EvidenceClass: "response_fact", ResolvedModel: "first"}
+
+	var fold identityReportFold
+	for _, call := range []struct {
+		mapping          *ModelResolution
+		status           string
+		missing, reasons []string
+	}{
+		{second, pricingUnavailable, []string{reasonModel}, []string{reasonModel}},
+		{response, pricingComplete, nil, nil},
+		{first, pricingComplete, nil, nil},
+		{first, pricingPartial, []string{"cache_write"}, []string{"component_unmetered"}},
+		{nil, pricingUnavailable, []string{reasonMappingUnproven}, []string{reasonMappingUnproven, reasonModel}},
+		{nil, pricingUnavailable, []string{reasonExperimental, reasonMappingUnproven}, []string{reasonExperimental, reasonMappingUnproven}},
+	} {
+		fold.add(InvocationPricing{
+			Client: "codex", ObservedModel: "fixture-alias", ModelResolution: call.mapping,
+			APIEquivalent: PricingAmount{Status: call.status}, Legacy: Result{Unpriced: call.missing}, Reasons: call.reasons,
+		})
+	}
+	gotGroups, gotUnpriced := fold.result()
+	wantGroups := []MappedModel{
+		{Client: "codex", Model: "fixture-alias", EvidenceClass: "scoped_vendor_identity", ResolvedModel: "first",
+			RuleID: &first.RuleID, EffectiveFrom: &first.EffectiveFrom, EffectiveUntil: &first.EffectiveUntil, Scope: scope,
+			Calls: 2, PricedCalls: 1},
+		{Client: "codex", Model: "fixture-alias", EvidenceClass: "scoped_vendor_identity", ResolvedModel: "second",
+			RuleID: &second.RuleID, EffectiveFrom: &second.EffectiveFrom, EffectiveUntil: &second.EffectiveUntil, Scope: scope,
+			Calls: 1, RateMissingCalls: 1},
+		{Client: "codex", Model: "fixture-alias", EvidenceClass: "response_fact", ResolvedModel: "first",
+			Calls: 1, PricedCalls: 1},
+	}
+	wantUnpriced := []StatsUnpricedModel{{
+		Client: "codex", Model: "fixture-alias",
+		Components:            []string{"cache_write", reasonExperimental, reasonMappingUnproven, reasonModel},
+		UnmappedUnpricedCalls: 2, UnmappedReasons: []string{reasonExperimental, reasonMappingUnproven, reasonModel},
+	}}
+	if !reflect.DeepEqual(gotGroups, wantGroups) || !reflect.DeepEqual(gotUnpriced, wantUnpriced) {
+		t.Fatalf("mapped and unpriced projections = %+v / %+v, want %+v / %+v", gotGroups, gotUnpriced, wantGroups, wantUnpriced)
+	}
+}

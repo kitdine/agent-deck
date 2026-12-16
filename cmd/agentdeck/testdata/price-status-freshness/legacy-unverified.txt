@@ -1,0 +1,5 @@
+CATALOG AGE       at least 7 days · NO ONLINE CONFIRMATION ON RECORD (file import, or recorded before AgentDeck kept confirmations)
+CONFIRMED ONLINE  none on record for this content
+FIRST SEEN        2026-12-30 16:00:00 UTC
+LAST UPDATE       none recorded
+No online confirmation is on record for this content. Run `agentdeck price update` to confirm it online.

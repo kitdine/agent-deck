@@ -47,6 +47,75 @@ const PARTIAL = { status: "partial", reasons: ["partly_unpriced"] };
 const unpriced = (model, client, tokens, calls) => row(model, client, tokens, 0, calls, NO_PRICE);
 const at = (rows, model, extra) => rows.map((item) => (item.model === model ? { ...item, ...extra } : item));
 const LONG = "acme-internal/claude-opus-5-5-long-context-2026-10-preview-eu-west";
+// 模型身份层（codex-auto-review-pricing 专题）的固定时钟合成夹具，与
+// docs/topics/codex-auto-review-pricing/requirements.md 同名夹具一致。行上的 mappings 即 PricingRow.mappings
+// （architecture §A3 的 MappingGroup）：evidence_class、resolved_model、rule_id、effective_from（排序用的真实起点）、
+// scope（endpoint + include_channels）、calls、priced_calls、rate_missing_calls，另加显示用的 from_date、until_date（UTC 日历日）。
+// 行上的 unmapped_unpriced_calls 与 unmapped_reasons 只统计没经任何映射组解释的调用，悬停的「其余调用」原因只取它们。
+// refYear 是夹具时钟所在年，原生用当前时刻所在年；日期范围跨年或不在这一年时写出年份。
+//
+// F-PRICING-1（时钟 2026-08-18T12:00Z）：acme-route-alias 是只存在于夹具身份表的合成标签，区间为
+// 2026-08-12T00:00Z 至 2026-08-18T06:00Z（不含），只适用于已证为官方端点的 API key 调用。02:00 与 05:59:59 两次
+// 按 gpt-5.4 计价；06:00 的 1 次端点与凭据同样已证，但不在区间内，未计价。codex-auto-review 没有任何已证实区间。
+// noRate 是单元级补充「已证身份但缺费率」：同一区间改为解析到目录中没有的 fixture-unlisted-model。
+const API_KEY = { endpoint: "official", include_channels: ["api_key"] };
+const VENDOR = "scoped_vendor_identity";
+const FIXTURE_MAPPING = {
+  evidence_class: VENDOR, resolved_model: "gpt-5.4", rule_id: "fixture.acme-route-alias.gpt-5.4", effective_from: "2026-08-12T00:00:00Z",
+  scope: API_KEY, calls: 2, priced_calls: 2, rate_missing_calls: 0, from_date: "2026-08-12", until_date: "2026-08-18",
+};
+const REST_UNPROVEN = { unmapped_unpriced_calls: 1, unmapped_reasons: ["model_mapping_unproven"] };
+const NO_REST = { unmapped_unpriced_calls: 0, unmapped_reasons: [] };
+const UNPROVEN = { cost: null, status: "none", reasons: ["model_mapping_unproven"], calls: 1, tokens: 10500 };
+export const FIXTURE_ROWS = {
+  alias: { ...row("acme-route-alias", "codex", 0.0315, 0.029, 3), status: "partial", reasons: ["model_mapping_unproven"], mappings: [FIXTURE_MAPPING], ...REST_UNPROVEN, refYear: 2026 },
+  noRate: {
+    ...row("acme-route-alias", "codex", 0.0105, 0, 1), cost: null, status: "none", reasons: ["model_unresolved"], ...NO_REST, refYear: 2026,
+    mappings: [{ ...FIXTURE_MAPPING, resolved_model: "fixture-unlisted-model", calls: 1, priced_calls: 0, rate_missing_calls: 1, rule_id: "fixture.acme-route-alias.fixture-unlisted-model" }],
+  },
+  // 单元级「单笔响应事实且目标缺价」（ux/cli.md 的 invocation-response-fact-no-rate）：没有区间，组只有目标与次数。
+  responseFactNoRate: {
+    ...row("acme-route-alias", "codex", 0.0105, 0, 1), cost: null, status: "none", reasons: ["model_unresolved"], ...NO_REST, refYear: 2026,
+    mappings: [{ evidence_class: "response_fact", resolved_model: "fixture-unlisted-model", rule_id: null, effective_from: null, scope: null, calls: 1, priced_calls: 0, rate_missing_calls: 1, from_date: null, until_date: null }],
+  },
+};
+const FIXTURE_ALIAS = FIXTURE_ROWS.alias;
+// F-PRICING-3（时钟 2027-01-02T12:00Z，当天 10 次调用）：relay-pool-alias 两段区间分别解析到 gpt-5.4（2 次）与
+// gpt-5.6-luna（1 次，个人订阅），另有 1 次 API key 调用路由未证、未计价；steady-alias 2 次全部经映射计价；
+// codex-auto-review 1 次没有区间；fixture-mystery-model 1 次身份表与目录都不认得；gpt-5.4 直接命名 2 次。
+// 每次输入 10,000（缓存 8,000）、输出 500：gpt-5.4 每次 0.0145，gpt-5.6-luna 每次 0.00116。
+export const F_PRICING_3_ROWS = {
+  relay: {
+    ...row("relay-pool-alias", "codex", 0.042, 0.03016, 4), status: "partial", reasons: ["model_mapping_unproven"], ...REST_UNPROVEN, refYear: 2027,
+    mappings: [
+      { evidence_class: VENDOR, resolved_model: "gpt-5.6-luna", rule_id: "fixture.relay-pool-alias.gpt-5.6-luna", effective_from: "2027-01-02T09:00:00Z", scope: { endpoint: "official", include_channels: ["personal_subscription", "api_key"] }, calls: 1, priced_calls: 1, rate_missing_calls: 0, from_date: "2027-01-02", until_date: "2027-01-08" },
+      { evidence_class: VENDOR, resolved_model: "gpt-5.4", rule_id: "fixture.relay-pool-alias.gpt-5.4", effective_from: "2026-12-28T00:00:00Z", scope: API_KEY, calls: 2, priced_calls: 2, rate_missing_calls: 0, from_date: "2026-12-28", until_date: "2027-01-02" },
+    ],
+  },
+  steady: {
+    ...row("steady-alias", "codex", 0.021, 0.029, 2), ...NO_REST, refYear: 2027,
+    mappings: [{ evidence_class: VENDOR, resolved_model: "gpt-5.4", rule_id: "fixture.steady-alias.gpt-5.4", effective_from: "2026-12-01T00:00:00Z", scope: API_KEY, calls: 2, priced_calls: 2, rate_missing_calls: 0, from_date: "2026-12-01", until_date: "2027-01-31" }],
+  },
+  autoReview: { ...row("codex-auto-review", "codex", 0.0105, 0, 1), ...UNPROVEN },
+  mystery: { ...row("fixture-mystery-model", "codex", 0.0105, 0, 1), cost: null, status: "none", reasons: ["model_unresolved"] },
+  named: row("gpt-5.4", "codex", 0.021, 0.029, 2),
+};
+// 架构夹具 A3-SPLIT（architecture §A3，时钟 2027-01-02T12:00Z）：同一标签同一天相接的两段区间，日期相同、真实起点不同，
+// 按目标名排序会把第二段排在前面；第二段的目标在 10:00 才有官方覆盖价，组内 1 次缺价、1 次有价；另有 1 次路由未证。
+//   S1 [00:00, 09:00) → gpt-5.4：02:00 一次，0.0145；
+//   S2 [09:00, 2027-01-09) → fixture-late-model：09:30 缺价，11:00 按覆盖价 0.0048；
+//   11:30 API key 路由未证：其余 1 次，model_mapping_unproven。
+// 数据里 S2 写在前面，显示按真实起点 S1 在前。
+export const F_PRICING_SPLIT_ROWS = {
+  split: {
+    ...row("split-alias", "codex", 0.042, 0.0193, 4), status: "partial", reasons: ["model_mapping_unproven", "model_unresolved"], ...REST_UNPROVEN, refYear: 2027,
+    mappings: [
+      { evidence_class: VENDOR, resolved_model: "fixture-late-model", rule_id: "fixture.split-alias.fixture-late-model", effective_from: "2027-01-02T09:00:00Z", scope: API_KEY, calls: 2, priced_calls: 1, rate_missing_calls: 1, from_date: "2027-01-02", until_date: "2027-01-08" },
+      { evidence_class: VENDOR, resolved_model: "gpt-5.4", rule_id: "fixture.split-alias.gpt-5.4", effective_from: "2027-01-02T00:00:00Z", scope: API_KEY, calls: 1, priced_calls: 1, rate_missing_calls: 0, from_date: "2027-01-02", until_date: "2027-01-02" },
+    ],
+  },
+};
+const MAPPED_ROWS = ["claude-opus-5-5", "gpt-6.2-sol", "codex-auto-review"];
 
 const CASES = {
   full: {},
@@ -68,6 +137,18 @@ const CASES = {
   long: { rows: (rows) => at(rows, "claude-opus-5-5", { model: LONG }).slice(0, 6) },
   same: { rows: (rows) => rows.filter((item) => ["gpt-6-luna", "claude-opus-5-5", "gpt-6.2-sol"].includes(item.model)) },
   unknown: { rows: (rows) => at(rows, "gpt-6.2-sol", { model: "", ...NO_PRICE }).slice(0, 4) },
+  // F-PRICING-1：合成标签部分按日期映射计价；codex-auto-review 没有已证实区间
+  mapped: { rows: (rows) => [...at(rows, "codex-auto-review", UNPROVEN).filter((item) => MAPPED_ROWS.includes(item.model)), FIXTURE_ALIAS] },
+  // 只有 codex-auto-review：实际模型未确认，整行没有金额
+  mappedNone: { rows: (rows) => at(rows, "codex-auto-review", UNPROVEN).filter((item) => MAPPED_ROWS.includes(item.model)) },
+  // F-PRICING-3：同一标签两段区间、全部经映射计价、身份表与目录都不认得的标签
+  mappedMulti: { rows: (rows) => [...rows.filter((item) => MAPPED_ROWS.slice(0, 2).includes(item.model)), ...Object.values(F_PRICING_3_ROWS)] },
+  // F-PRICING-1 单元级补充：身份已证实，但目标模型没有价格
+  mappedNoRate: { rows: (rows) => [...rows.filter((item) => MAPPED_ROWS.slice(0, 2).includes(item.model)), FIXTURE_ROWS.noRate] },
+  // A3-SPLIT：同日两段按真实起点排列，组内部分缺价，其余原因只来自没经映射的那 1 次
+  mappedSplit: { rows: (rows) => [...rows.filter((item) => MAPPED_ROWS.slice(0, 2).includes(item.model)), F_PRICING_SPLIT_ROWS.split] },
+  // 单元级「单笔响应事实且目标缺价」：没有区间的映射组，悬停写出已证目标与缺价，依据是响应自身的记录
+  mappedFact: { rows: (rows) => [...rows.filter((item) => MAPPED_ROWS.slice(0, 2).includes(item.model)), FIXTURE_ROWS.responseFactNoRate] },
   // 执行档
   tiersFast: { tiers: { standard: 0.92, fast: 0.08 } },
   tiersUltra: { tiers: { standard: 0.71, fast: 0.22, ultrafast: 0.07 } },

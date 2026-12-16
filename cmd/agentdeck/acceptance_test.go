@@ -94,11 +94,13 @@ func TestHealthRecoveryAcceptanceAcrossCLIAndDesktop(t *testing.T) {
 	if exit := execute([]string{"--state-dir", state, "doctor"}, bytes.NewReader(nil), &stdout, &stderr); exit != 0 {
 		t.Fatalf("doctor text exit=%d stderr=%s", exit, stderr.String())
 	}
+	const extensionScan = "agentdeck extension scan"
+	scopedExtensionScan := "agentdeck --state-dir '" + state + "' extension scan"
 	for _, want := range []string{
 		"state_lock: warning (lock_live)",
 		"scan_lock: warning (lock_live)",
 		"extensions: warning (extension_stale_inventory; count=1)",
-		"recovery: agentdeck extension scan",
+		"recovery: " + scopedExtensionScan,
 	} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("doctor text lacks %q:\n%s", want, stdout.String())
@@ -131,7 +133,7 @@ func TestHealthRecoveryAcceptanceAcrossCLIAndDesktop(t *testing.T) {
 	}
 	extensionCheck := checks["extensions"]
 	if extensionCheck.Reason != "extension_stale_inventory" || extensionCheck.ActionKind != "synchronize_inventory" ||
-		extensionCheck.Recovery != "agentdeck extension scan" || extensionCheck.DiagnosticCommand != "" {
+		extensionCheck.Recovery != scopedExtensionScan || extensionCheck.DiagnosticCommand != "" {
 		t.Fatalf("extension diagnosis = %#v", extensionCheck)
 	}
 
@@ -162,7 +164,7 @@ func TestHealthRecoveryAcceptanceAcrossCLIAndDesktop(t *testing.T) {
 	wireExtension := wireChecks["extensions"]
 	if wireExtension.Reason == nil || *wireExtension.Reason != extensionCheck.Reason ||
 		wireExtension.ActionKind == nil || *wireExtension.ActionKind != string(extensionCheck.ActionKind) ||
-		wireExtension.Recovery != extensionCheck.Recovery {
+		wireExtension.Recovery != extensionScan {
 		t.Fatalf("extension wire diagnosis = %#v; doctor = %#v", wireExtension, extensionCheck)
 	}
 	for path, before := range map[string][]byte{

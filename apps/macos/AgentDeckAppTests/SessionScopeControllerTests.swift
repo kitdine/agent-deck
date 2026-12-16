@@ -468,7 +468,7 @@ final class SessionScopeControllerTests: XCTestCase {
 			XCTAssertEqual(panel.summaries.map(\.id), [.activity, .workflow, .tooling], label)
 			// Report a hidden area as a failure rather than crash the test host.
 			guard panel.summaries.count == 3 else { continue }
-			XCTAssertEqual(panel.summaries[2].value, "\(DesktopFormat.count(1)) \(t(DesktopCopy.sessionsToolCalls))", label)
+			XCTAssertEqual(panel.summaries[2].value, "\(DesktopFormat.count(1)) \(t(DesktopCopy.sessionsToolCall))", label)
 			XCTAssertEqual(panel.toolingRows.map(\.id), ["edit"], label)
 			XCTAssertEqual(panel.workflowMetrics.first { $0.id == "files-touched" }?.value, DesktopFormat.workSignalCount(1), label)
 			XCTAssertEqual(panel.topFileText, "main.go ×\(DesktopFormat.count(1))", label)

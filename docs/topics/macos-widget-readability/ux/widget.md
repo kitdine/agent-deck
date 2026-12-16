@@ -312,7 +312,7 @@ v0.7.5 只存主端参数，旧大号可按发布显示两端。v0.9.0 收到空
 
 **时段。** 今天、7 天、30 天，由配置选择，与量级和构成的时段相同。今天用按时序列，7 天与 30 天用按日序列。该时段的序列不在快照里时按「没有序列」处理。
 
-金额与覆盖使用各自的共享字段。仓库完整夹具的 Codex today 带 `provider_cost=null`、`known_provider_cost="0.000000000"`、`pricing_complete=false`，金额显示「无估价」。同期间的计价计数为 1 和 0，覆盖仍可显示 100%。`publishedAmounts` 复用该端的相关字段，并用两端合成输入对照可信正额和完整零。现行分端字段能说明金额是否完整及事件覆盖，费用来源只有在发布字段明确提供后才显示。[仓库夹具](../../../../desktop/fixtures/v1/snapshot-complete.json) · [金额与覆盖规则](../architecture.md#3-同一份用量怎样读)
+金额与覆盖使用各自的共享字段。仓库完整夹具的 Codex today 带 `provider_cost=null`、`known_provider_cost="0.000000000"`、`pricing_complete=false`，金额显示「无估价」。同期间的计价计数为 1 和 0，覆盖仍可显示 100%。英文覆盖提示为 `1 of 1 call priced`。`publishedAmounts` 复用该端的相关字段，并用两端合成输入对照可信正额和完整零。现行分端字段能说明金额是否完整及事件覆盖，费用来源只有在发布字段明确提供后才显示。[仓库夹具](../../../../desktop/fixtures/v1/snapshot-complete.json) · [金额与覆盖规则](../architecture.md#3-同一份用量怎样读)
 
 `mixedToday` 同卡放入一端的 0.04%、一端有事件的真实 0%、一端无分母。Codex 缺少逐时序列，期间金额仍显示为部分金额。
 

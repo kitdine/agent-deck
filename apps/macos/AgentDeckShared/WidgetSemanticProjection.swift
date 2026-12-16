@@ -202,8 +202,16 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 					}
 					return quality
 				}
-				result["pricing"] = familyView(scope["pricing"], period: "today") {
-					selected($0, keys: ["period", "priced_events", "unpriced_events", "unpriced_identifiers"])
+				result["pricing"] = familyView(scope["pricing"], period: "today") { item in
+					var pricing = selected(item, keys: ["period", "priced_events", "unpriced_events", "unpriced_identifiers"])
+					// Missing and empty additions have the same old presentation.
+					if let mappings = item["mapped_identifiers"] as? [[String: Any]], !mappings.isEmpty {
+						pricing["mapped_identifiers"] = mappings
+					}
+					if let reasons = item["unpriced_reasons"] as? [String: String], !reasons.isEmpty {
+						pricing["unpriced_reasons"] = reasons
+					}
+					return pricing
 				}
 				return result
 			}

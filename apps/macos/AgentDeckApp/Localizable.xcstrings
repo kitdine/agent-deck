@@ -1,6 +1,161 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "%@ – %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%@ – %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$@–%2$@"}}}},
+    "%lld call confirmed as %@, which has no catalog price": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld call confirmed as %@, which has no catalog price"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$lld 次确认为 %2$@，目录中没有它的价格"}}}},
+    "%lld call confirmed as %@: %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld call confirmed as %@: %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$lld 次确认为 %2$@：%3$@"}}}},
+    "%lld call priced as %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld call priced as %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$lld 次按 %2$@ 计价"}}}},
+    "%lld calls confirmed as %@, which has no catalog price": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld calls confirmed as %@, which has no catalog price"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$lld 次确认为 %2$@，目录中没有它的价格"}}}},
+    "%lld calls confirmed as %@: %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld calls confirmed as %@: %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$lld 次确认为 %2$@：%3$@"}}}},
+    "%lld calls priced as %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld calls priced as %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$lld 次按 %2$@ 计价"}}}},
+    "%lld missing other price components": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld missing other price components"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 次缺少其他价格组件"}}}},
+    "%lld more mapping": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld more mapping"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"另有 %lld 段映射"}}}},
+    "%lld more mappings": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld more mappings"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"另有 %lld 段映射"}}}},
+    "%lld priced": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld priced"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 次已计价"}}}},
+    "%lld without a catalog price": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld without a catalog price"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 次目录中没有它的价格"}}}},
+    ", ": {"localizations":{"en":{"stringUnit":{"state":"translated","value":", "}},"zh-Hans":{"stringUnit":{"state":"translated","value":"，"}}}},
+    "AgentDeck state did not close cleanly. The data already loaded is still shown. If this persists, check AgentDeck diagnostics.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AgentDeck state did not close cleanly. The data already loaded is still shown. If this persists, check AgentDeck diagnostics."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AgentDeck 状态未能正常关闭。已加载的数据仍会显示。若反复出现，请查看 AgentDeck 诊断。"
+          }
+        }
+      }
+    },
+    "Basis: the model each response reported, for those responses only": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Basis: the model each response reported, for those responses only"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"依据：响应自身记录的实际模型，只作用于这些响应"}}}},
+    "Basis: vendor-confirmed model on the %@, %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Basis: vendor-confirmed model on the %@, %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"依据：厂商确认 %2$@ %1$@的实际模型"}}}},
+    "Experimental model": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Experimental model"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"实验模型"}}}},
+    "Experimental model, no published price": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Experimental model, no published price"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"实验模型，厂商未公布价格"}}}},
+    "MMM d": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"MMM d"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"M月d日"}}}},
+    "MMM d, yyyy": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"MMM d, yyyy"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"yyyy年M月d日"}}}},
+    "Model not confirmed": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Model not confirmed"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"实际模型未经确认"}}}},
+    "No source confirms the model for the other calls": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"No source confirms the model for the other calls"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"其余调用的实际模型没有来源确认"}}}},
+    "No source confirms the model; these calls are unpriced": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"No source confirms the model; these calls are unpriced"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"实际模型没有来源确认，这些调用没有计价"}}}},
+    "Pricing channel separator": {"localizations":{"en":{"stringUnit":{"state":"translated","value":", "}},"zh-Hans":{"stringUnit":{"state":"translated","value":"、"}}}},
+    "Some activity, workflow, and tool usage details could not be loaded. Refresh to try again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some activity, workflow, and tool usage details could not be loaded. Refresh to try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分活动、工作流程和工具用量详情无法加载。请刷新后重试。"
+          }
+        }
+      }
+    },
+    "Some snapshot details may be unavailable. If this persists after refreshing, check AgentDeck diagnostics.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some snapshot details may be unavailable. If this persists after refreshing, check AgentDeck diagnostics."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分快照详情可能暂不可用。若刷新后仍有此提示，请查看 AgentDeck 诊断。"
+          }
+        }
+      }
+    },
+    "Subscription and quota details could not be loaded. Refresh to try again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subscription and quota details could not be loaded. Refresh to try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "订阅和额度详情无法加载。请刷新后重试。"
+          }
+        }
+      }
+    },
+    "The session index did not close cleanly. The sessions already loaded are still shown. If this persists, check AgentDeck diagnostics.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The session index did not close cleanly. The sessions already loaded are still shown. If this persists, check AgentDeck diagnostics."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话索引未能正常关闭。已加载的会话仍会显示。若反复出现，请查看 AgentDeck 诊断。"
+          }
+        }
+      }
+    },
+    "Usage shows stored data because source coverage could not be confirmed. Check AgentDeck diagnostics if you expected more data.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usage shows stored data because source coverage could not be confirmed. Check AgentDeck diagnostics if you expected more data."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由于无法确认来源覆盖范围，用量显示已存储的数据。若预期有更多数据，请查看 AgentDeck 诊断。"
+          }
+        }
+      }
+    },
+    "Usage shows stored data while source updates are pending. No action is needed while the updates finish.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usage shows stored data while source updates are pending. No action is needed while the updates finish."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来源更新尚未完成，用量显示已存储的数据。等待更新完成即可。"
+          }
+        }
+      }
+    },
+    "Usage shows the data collected so far. No action is needed while collection continues.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usage shows the data collected so far. No action is needed while collection continues."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用量显示目前已收集的数据。收集期间无需操作。"
+          }
+        }
+      }
+    },
+    "official %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"official %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"官方 %@"}}}},
+    "personal subscription": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"personal subscription"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"个人订阅"}}}},
+    "route": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"route"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"路由"}}}},
+    "routes": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"routes"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"路由"}}}},
     "Manual Refresh": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Manual Refresh"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"手动刷新"}}}},
     "Manual Refresh. ⌘R reads Antigravity locally.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Manual Refresh. ⌘R reads Antigravity locally."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"手动刷新。⌘R 仅读取 Antigravity 本地状态。"}}}},
     "Antigravity status-line command": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Antigravity status-line command"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"Antigravity 状态栏命令"}}}},
@@ -406,6 +561,7 @@
         }
       }
     },
+    "%lld session has no recorded duration and is not counted": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld session has no recorded duration and is not counted"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 个会话没有时长记录，未计入"}}}},
     "%lld sessions have no recorded duration and are not counted": {
       "localizations": {
         "en": {
@@ -582,6 +738,7 @@
         }
       }
     },
+    "%lld session with unconfirmed origin stays in Work": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld session with unconfirmed origin stays in Work"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 个会话来源未确认，暂归工作"}}}},
     "%lld sessions with unconfirmed origin stay in Work": {
       "localizations": {
         "en": {
@@ -662,6 +819,7 @@
         }
       }
     },
+    "%lld more project": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld more project"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"还有 %lld 个项目"}}}},
     "%lld more projects": {
       "localizations": {
         "en": {
@@ -918,6 +1076,7 @@
         }
       }
     },
+    "%lld day": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld day"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 天"}}}},
     "%lld days": {
       "localizations": {
         "en": {
@@ -1334,6 +1493,7 @@
         }
       }
     },
+    "%@ call in this row": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%@ call"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%@ 次调用"}}}},
     "%@ calls in this row": {
       "localizations": {
         "en": {
@@ -1446,6 +1606,7 @@
         }
       }
     },
+    "%lld call": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld call"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 调用"}}}},
     "%lld calls": {
       "localizations": {
         "en": {
@@ -1542,6 +1703,7 @@
         }
       }
     },
+    "%lld call is not in this amount": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld call is not in this amount"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 次调用未计入金额"}}}},
     "%lld calls are not in this amount": {
       "localizations": {
         "en": {
@@ -1622,6 +1784,7 @@
         }
       }
     },
+    "project": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"project"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"项目"}}}},
     "projects": {
       "localizations": {
         "en": {
@@ -1638,6 +1801,7 @@
         }
       }
     },
+    "session": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"session"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"会话"}}}},
     "sessions": {
       "localizations": {
         "en": {
@@ -1654,6 +1818,7 @@
         }
       }
     },
+    "call": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"call"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"调用"}}}},
     "calls": {
       "localizations": {
         "en": {
@@ -2022,6 +2187,10 @@
         }
       }
     },
+    "Run agentdeck provider use in a terminal for the provider you intend to use.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Run agentdeck provider use in a terminal for the provider you intend to use."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"在终端对要使用的服务商运行 agentdeck provider use。"}}}},
+    "Check the permissions of AgentDeck's state directory, then switch to the provider you intend to use again.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Check the permissions of AgentDeck's state directory, then switch to the provider you intend to use again."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"检查 AgentDeck 状态目录的权限，然后重新切换到要使用的服务商。"}}}},
+    "Add a credential for each provider that lacks one, giving its endpoint and clients.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Add a credential for each provider that lacks one, giving its endpoint and clients."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"为缺少凭据的服务商添加凭据，并给出它的端点和客户端。"}}}},
+    "Check the client configuration file, then switch to the provider you intend to use again.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Check the client configuration file, then switch to the provider you intend to use again."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"检查客户端配置文件，然后重新切换到要使用的服务商。"}}}},
     "This copy is not installed; isolated state is in use.": {
       "localizations": {
         "en": {
@@ -2065,7 +2234,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Provider 凭据密钥"
+            "value": "服务商凭据密钥"
           }
         }
       }
@@ -2081,7 +2250,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Provider 凭据解密"
+            "value": "服务商凭据解密"
           }
         }
       }
@@ -2588,24 +2757,6 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "接收端已关闭 · 你自行添加的 Codex OTel 配置未改动" } }
       }
     },
-    "Collected usage · source coverage is partial": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Collected usage · source coverage is partial" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已采集用量 · 来源覆盖尚不完整" } }
-      }
-    },
-    "Stored usage · source coverage is unknown": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Stored usage · source coverage is unknown" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已存用量 · 来源覆盖未知" } }
-      }
-    },
-    "Stored usage · source updates are pending": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Stored usage · source updates are pending" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已存用量 · 来源更新待提交" } }
-      }
-    },
     "State": {
       "localizations": {
         "en": {
@@ -2862,6 +3013,28 @@
         }
       }
     },
+    "Price catalog age": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Price catalog age"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"价目表时效"}}}},
+    "The price catalog was last confirmed online %1$lld days ago": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"The price catalog was last confirmed online %1$lld days ago"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"价目表最近一次在线确认是 %1$lld 天前"}}}},
+    "The price catalog was last confirmed online 1 day ago": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"The price catalog was last confirmed online 1 day ago"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"价目表最近一次在线确认是 1 天前"}}}},
+    "The price catalog was confirmed online within the last 24 hours": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"The price catalog was confirmed online within the last 24 hours"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"价目表在 24 小时内做过在线确认"}}}},
+    "This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and is at least %1$lld days old": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and is at least %1$lld days old"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"这份价目表没有在线确认记录（来自文件导入，或是 AgentDeck 开始记录确认之前的数据），至少已有 %1$lld 天"}}}},
+    "This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and is at least 1 day old": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and is at least 1 day old"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"这份价目表没有在线确认记录（来自文件导入，或是 AgentDeck 开始记录确认之前的数据），至少已有 1 天"}}}},
+    "This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and was first seen here less than a day ago": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and was first seen here less than a day ago"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"这份价目表没有在线确认记录（来自文件导入，或是 AgentDeck 开始记录确认之前的数据），在本机出现不到 1 天"}}}},
+    "%1$@, which is over 30 days.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%1$@, which is over 30 days."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$@，已超过 30 天。"}}}},
+    "%1$@, still within 30 days.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%1$@, still within 30 days."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$@，仍在 30 天内。"}}}},
+    "The price catalog has no usable recorded time, so its age cannot be computed.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"The price catalog has no usable recorded time, so its age cannot be computed."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"价目表缺少可用的时刻记录，无法计算时效。"}}}},
+    "The price catalog's last online confirmation is later than this Mac's clock, so its age cannot be computed.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"The price catalog's last online confirmation is later than this Mac's clock, so its age cannot be computed."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"价目表最近一次在线确认的时刻晚于本机当前时间，无法计算时效。"}}}},
+    "The time this catalog was first seen on this Mac is later than this Mac's clock, so its age cannot be computed.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"The time this catalog was first seen on this Mac is later than this Mac's clock, so its age cannot be computed."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"这份价目表在本机首次出现的时刻晚于本机当前时间，无法计算时效。"}}}},
+    "The last update failed on %1$@; the current catalog is unchanged.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"The last update failed on %1$@; the current catalog is unchanged."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"最近一次更新于 %1$@ 失败，现有价目表没有改动。"}}}},
+    "The last update failed, and the record has no time for it; the current catalog is unchanged.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"The last update failed, and the record has no time for it; the current catalog is unchanged."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"最近一次更新失败，记录里没有失败时刻；现有价目表没有改动。"}}}},
+    "MMM d, HH:mm": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"MMM d, HH:mm"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"M月d日 HH:mm"}}}},
+    "MMM d, yyyy, HH:mm": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"MMM d, yyyy, HH:mm"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"yyyy年M月d日 HH:mm"}}}},
+    "Run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this failure note goes away after it succeeds.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this failure note goes away after it succeeds."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"在终端运行 agentdeck price update，下载并确认 models.dev 的当前目录；成功后不再显示这条失败说明。"}}}},
+    "Check the system clock, then run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this check clears after it succeeds.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Check the system clock, then run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this check clears after it succeeds."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"先核对系统时间，再在终端运行 agentdeck price update，下载并确认 models.dev 的当前目录；成功后此项恢复正常。"}}}},
+    "Check the system clock, then run agentdeck price update in a terminal to confirm the catalog again; this check clears after it succeeds.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Check the system clock, then run agentdeck price update in a terminal to confirm the catalog again; this check clears after it succeeds."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"先核对系统时间，再在终端运行 agentdeck price update 重新确认；成功后此项恢复正常。"}}}},
+    "Run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this check clears after it succeeds.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this check clears after it succeeds."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"在终端运行 agentdeck price update，下载并确认 models.dev 的当前目录；成功后此项恢复正常。"}}}},
+    "Only that command contacts the network; health checks and the menu bar read local records only.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Only that command contacts the network; health checks and the menu bar read local records only."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"只有运行这条命令时才联网；健康检查和菜单栏只读本地记录。"}}}},
+    "Copy update command": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Copy update command"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"复制更新命令"}}}},
     "Price provenance": {
       "localizations": {
         "en": {
@@ -3054,6 +3227,7 @@
       }
     }
   },
+  "%1$lld Hook delivery was dropped while this AgentDeck could not open its database": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%1$lld Hook delivery was dropped while this AgentDeck could not open its database"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"本 AgentDeck 无法打开数据库期间，%1$lld 次 Hook 投递被丢弃"}}}},
   "%1$lld Hook deliveries were dropped while this AgentDeck could not open its database": {
     "localizations": {
       "en": {
@@ -3134,6 +3308,7 @@
         }
       }
     },
+    "%lld check passed": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld check passed"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 项检查正常"}}}},
     "%lld checks passed": {
       "localizations": {
         "en": {
@@ -3210,22 +3385,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "AgentDeck 正在刷新，以确认当前的路由。"
-          }
-        }
-      }
-    },
-    "AgentDeck state did not close cleanly": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "AgentDeck state did not close cleanly"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "AgentDeck 状态未正常关闭"
           }
         }
       }
@@ -4030,6 +4189,7 @@
         }
       }
     },
+    "%lld target": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld target"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 个目标"}}}},
     "%lld targets": {
       "localizations": {
         "en": {
@@ -4350,6 +4510,7 @@
         }
       }
     },
+    "Tool call": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Tool call"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"工具调用"}}}},
     "Tool calls": {
       "localizations": {
         "en": {
@@ -5526,22 +5687,6 @@
         }
       }
     },
-    "The session index did not close cleanly": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The session index did not close cleanly"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "会话索引未正常关闭"
-          }
-        }
-      }
-    },
     "The switch did not complete. AgentDeck state is unchanged as far as the helper reported.": {
       "localizations": {
         "en": {
@@ -5574,18 +5719,18 @@
         }
       }
     },
-    "These checks come from agentdeck doctor.": {
+    "These checks come from agentdeck doctor; run it in a terminal for the recovery steps.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "These checks come from agentdeck doctor."
+            "value": "These checks come from agentdeck doctor; run it in a terminal for the recovery steps."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这些检查来自 agentdeck doctor。"
+            "value": "这些检查来自 agentdeck doctor，可在终端运行以查看修复建议。"
           }
         }
       }
@@ -5666,22 +5811,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "不可用 · %@"
-          }
-        }
-      }
-    },
-    "Unrecognized warning · %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unrecognized warning · %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未识别的警告 · %@"
           }
         }
       }
@@ -6392,6 +6521,7 @@
     "Work": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Work"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"工作"}}}},
     "Auxiliary": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Auxiliary"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"辅助"}}}},
     "Unknown": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Unknown"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"未知"}}}},
+    "%1$@ · %2$lld session": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%1$@ · %2$lld session"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$@ · %2$lld 个会话"}}}},
     "%1$@ · %2$lld sessions": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%1$@ · %2$lld sessions"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$@ · %2$lld 个会话"}}}},
     "Back to sessions": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Back to sessions"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"返回会话"}}}},
     "Reason": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Reason"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"原因"}}}},
@@ -6445,6 +6575,7 @@
     "Manual classification": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Manual classification"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"手动分类"}}}},
     "Manage…": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Manage…"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"管理…"}}}},
     "Correct individual sessions that were detected wrongly": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Correct individual sessions that were detected wrongly"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"纠正自动识别有误的单个会话"}}}},
+    "%lld session classified manually": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld session classified manually"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"已手动分类 %lld 个会话"}}}},
     "%lld sessions classified manually": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld sessions classified manually"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"已手动分类 %lld 个会话"}}}},
     ", %lld not applied": {"localizations":{"en":{"stringUnit":{"state":"translated","value":", %lld not applied"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"，%lld 个未生效"}}}},
     "Setting %1$@ to %2$@…": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Setting %1$@ to %2$@…"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"正在把 %1$@ 设为「%2$@」…"}}}},
@@ -6487,6 +6618,7 @@
     "Version not supported": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Version not supported"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"版本暂不支持"}}}},
     "Local usage database unreadable": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Local usage database unreadable"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"本机用量库不可读"}}}},
     "Codex background": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Codex background"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"Codex 后台"}}}},
+    "%lld background session record": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld background session record"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 条后台会话记录"}}}},
     "%lld background session records": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld background session records"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%lld 条后台会话记录"}}}},
     "No records · OTel capture is off (see Live usage)": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"No records · OTel capture is off (see Live usage)"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"无记录 · OTel 采集未开启（见「实时用量」）"}}}},
     "No records · capture is on, no background session yet": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"No records · capture is on, no background session yet"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"无记录 · 采集已开启，尚无后台会话"}}}},

@@ -16,6 +16,7 @@ type billingCatalog struct {
 	primary            map[string]billingModel
 	overrides          map[string][]readPriceRow
 	layers             modelsDevLayers
+	identities         ModelIdentityTable
 }
 
 type billingModel struct {
@@ -96,8 +97,13 @@ func billingWithCompiled(rows []readPriceRow) (billingCatalog, error) {
 	if err != nil {
 		return billingCatalog{}, err
 	}
+	identities, err := CurrentModelIdentities()
+	if err != nil {
+		return billingCatalog{}, err
+	}
 	catalog := selectBillingCatalog(ordered)
 	catalog.layers = layers
+	catalog.identities = identities
 	return catalog, nil
 }
 
@@ -332,6 +338,56 @@ func billingTokens(event storedEvent) (int64, [5]billingToken, bool) {
 
 const reasonMode = "mode_price_unavailable"
 
+const (
+	resolutionResponseFact   = "response_fact"
+	resolutionConfirmedAlias = "confirmed_alias"
+	resolutionNoInterval     = "no_interval"
+	resolutionOutside        = "outside_interval"
+	resolutionRouteUncovered = "route_not_covered"
+)
+
+func (c billingCatalog) identityEntry(client, label string) *ModelIdentityEntry {
+	for i := range c.identities.Entries {
+		entry := &c.identities.Entries[i]
+		if entry.Client == client && entry.Label == label {
+			return entry
+		}
+	}
+	return nil
+}
+
+func resolveCatalogIdentity(entry *ModelIdentityEntry, at time.Time, route ModelResolutionRoute) *ModelResolution {
+	resolution := &ModelResolution{State: entry.State, EvidenceClass: "unverifiable", ObservedModel: entry.Label,
+		Route: route, PublicStatements: slices.Clone(entry.PublicStatements)}
+	if entry.State == ModelIdentityStateExperimental {
+		return resolution
+	}
+	if len(entry.Intervals) == 0 {
+		resolution.UnprovenDetail = resolutionNoInterval
+		return resolution
+	}
+	resolution.UnprovenDetail = resolutionOutside
+	for _, interval := range entry.Intervals {
+		if !interval.Covers(at) {
+			continue
+		}
+		scope := *interval.Scope
+		scope.IncludeChannels = slices.Clone(scope.IncludeChannels)
+		resolution.RuleID, resolution.Scope = interval.ID, &scope
+		resolution.Sources = slices.Clone(interval.Sources)
+		if route.Endpoint != scope.Endpoint || !slices.Contains(scope.IncludeChannels, route.Channel) {
+			resolution.UnprovenDetail = resolutionRouteUncovered
+			return resolution
+		}
+		resolution.State, resolution.EvidenceClass = resolutionConfirmedAlias, interval.EvidenceClass
+		resolution.ResolvedModel = interval.ResolvesTo
+		resolution.EffectiveFrom, resolution.EffectiveUntil = interval.From, interval.To
+		resolution.UnprovenDetail = ""
+		return resolution
+	}
+	return resolution
+}
+
 type catalogEvaluation uint8
 
 const (
@@ -368,21 +424,17 @@ func (r invocationRules) evaluateCatalog(models billingCatalog, event storedEven
 	if evidence.ActualModel != "" {
 		modelID = evidence.ActualModel
 	}
-	var model billingModel
-	var overrides []readPriceRow
-	if event.Client == "antigravity" {
-		model, overrides = models.antigravityModel(modelID, at)
-	} else {
-		model, overrides = models.model(modelID, at)
-	}
-	out.PricedModel = model.id
 	out.Subscription = catalogSubscription(event.Client, evidence, route)
-	subscription := tariffSelection{provider: "openai", channel: "chatgpt_subscription", model: model.id,
+	subscription := tariffSelection{provider: "openai", channel: "chatgpt_subscription",
 		tier:        out.ExecutedTier,
 		eligibility: []string{"chatgpt_sign_in", "chatgpt_sign_in_included_usage"}}
-	if event.Client == "codex" && (evidence.Activity == "guardian_approval" || modelID == "codex-auto-review") &&
+	if event.Client == "codex" && (evidence.Activity == "guardian_approval" || event.Model == "codex-auto-review") &&
 		out.Subscription.Channel != "api_key" && out.Subscription.Channel != "third_party" {
 		guardian := subscription
+		// Preserve the tariff selector for model-specific free policies using
+		// only the original logged model, before resolving any identity.
+		loggedModel, _ := models.model(event.Model, at)
+		guardian.model = loggedModel.id
 		guardian.activity = "approve_for_me_guardian"
 		if out.Subscription.Channel == "enterprise_usd" && out.Subscription.Status == "metered" {
 			guardian.channel = "enterprise_usd"
@@ -400,8 +452,41 @@ func (r invocationRules) evaluateCatalog(models billingCatalog, event storedEven
 			return out
 		}
 	}
+
+	var model billingModel
+	var overrides []readPriceRow
+	if event.Client == "antigravity" {
+		model, overrides = models.antigravityModel(modelID, at)
+	} else {
+		model, overrides = models.model(modelID, at)
+	}
+	out.PricedModel = model.id
+	unpricedReason := reasonModel
+	if evidence.ActualModel != "" {
+		if evidence.ActualModel != event.Model {
+			out.ModelResolution = &ModelResolution{State: resolutionResponseFact, EvidenceClass: resolutionResponseFact,
+				ObservedModel: event.Model, ResolvedModel: evidence.ActualModel, RateMissing: model.id == "",
+				Route: provableRoute(route, evidence)}
+			out.PricedModel = evidence.ActualModel
+		}
+	} else if event.Client != "antigravity" && model.id == "" {
+		if entry := models.identityEntry(event.Client, modelID); entry != nil {
+			out.ModelResolution = resolveCatalogIdentity(entry, at, provableRoute(route, evidence))
+			switch out.ModelResolution.State {
+			case resolutionConfirmedAlias:
+				target := out.ModelResolution.ResolvedModel
+				model, overrides = models.model(target, at)
+				out.PricedModel = target
+				out.ModelResolution.RateMissing = model.id == ""
+			case ModelIdentityStateDisplayName:
+				unpricedReason = reasonMappingUnproven
+			case ModelIdentityStateExperimental:
+				unpricedReason = reasonExperimental
+			}
+		}
+	}
 	if model.id == "" {
-		out.Reasons = []string{reasonModel}
+		out.Reasons = []string{unpricedReason}
 		out.Legacy = billingLegacy(out.APIEquivalent, out.APIEquivalent, event, out.Reasons)
 		return out
 	}
@@ -412,6 +497,7 @@ func (r invocationRules) evaluateCatalog(models billingCatalog, event storedEven
 		return out
 	}
 	tier := out.ExecutedTier
+	subscription.model = model.id
 	selection := tariffSelection{provider: model.provider, channel: "public_api", model: model.id,
 		tier: tier, context: &context}
 	mode, rateContext := tier, context

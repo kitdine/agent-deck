@@ -160,9 +160,12 @@ func signalMoney(value float64) string {
 }
 
 func signalCount(value int64, singular string) string {
-	label := singular
-	if value != 1 {
-		label += "s"
+	return groupedInt(value) + " " + countNoun(value, singular, singular+"s")
+}
+
+func countNoun(count int64, singular, plural string) string {
+	if count == 1 {
+		return singular
 	}
-	return groupedInt(value) + " " + label
+	return plural
 }

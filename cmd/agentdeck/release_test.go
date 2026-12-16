@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"errors"
+	"go/build"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -38,6 +40,232 @@ func TestNetworkImportAuditSkipsUntrackedEditorState(t *testing.T) {
 	}
 }
 
+func TestNetworkImportAuditRequiresExclusiveBuildTagForAcceptanceFixture(t *testing.T) {
+	writeFixture := func(t *testing.T, content string) (string, string) {
+		t.Helper()
+		root := t.TempDir()
+		target := filepath.Join(root, "cmd", "agentdeck", "acceptance_freshness.go")
+		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return root, target
+	}
+
+	t.Run("accepts pricingacceptance tagged net/http", func(t *testing.T) {
+		root, target := writeFixture(t, "//go:build pricingacceptance\n\npackage main\n\nimport _ \"net/http\"\n")
+		if err := auditNetworkImports(root); err != nil {
+			t.Fatalf("expected tagged acceptance fixture to pass: %v", err)
+		}
+		if ok, err := matchFileRequiresBuildTag(target, "pricingacceptance"); err != nil || !ok {
+			t.Fatalf("matchFileRequiresBuildTag = (%v, %v), want (true, nil)", ok, err)
+		}
+		if ok, err := constraintRequiresBuildTag(target, "pricingacceptance"); err != nil || !ok {
+			t.Fatalf("constraintRequiresBuildTag = (%v, %v), want (true, nil)", ok, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name            string
+		content         string
+		checkMatchFile  bool
+		checkConstraint bool
+	}{
+		{
+			name:            "rejects missing build constraint",
+			content:         "package main\n\nimport _ \"net/http\"\n",
+			checkMatchFile:  true,
+			checkConstraint: true,
+		},
+		{
+			name:            "rejects disjunctive constraint admitting default build",
+			content:         "//go:build pricingacceptance || darwin\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkConstraint: true,
+		},
+		{
+			name:            "rejects cross-OS disjunctive constraint",
+			content:         "//go:build pricingacceptance || linux\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkConstraint: true,
+		},
+		{
+			name:            "rejects wrong tag",
+			content:         "//go:build othertag\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkMatchFile:  true,
+			checkConstraint: true,
+		},
+		{
+			name:            "rejects negated required tag",
+			content:         "//go:build !pricingacceptance\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkMatchFile:  true,
+			checkConstraint: true,
+		},
+		{
+			name:            "rejects multiple go:build lines",
+			content:         "//go:build pricingacceptance\n//go:build darwin\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkMatchFile:  true,
+			checkConstraint: true,
+		},
+		{
+			// Reverse order of the case above: a "last line wins" overwrite would
+			// leave the accepted tag as the surviving expression, so only an explicit
+			// duplicate check at the expression level rejects it.
+			name:            "rejects multiple go:build lines in reverse order",
+			content:         "//go:build darwin\n//go:build pricingacceptance\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkMatchFile:  true,
+			checkConstraint: true,
+		},
+		{
+			name:            "rejects invalid go:build expression",
+			content:         "//go:build pricingacceptance && (\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkMatchFile:  true,
+			checkConstraint: true,
+		},
+		{
+			name:            "rejects block-comment-wrapped go:build line",
+			content:         "/*\n//go:build pricingacceptance\n*/\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkMatchFile:  true,
+			checkConstraint: true,
+		},
+		{
+			name:           "rejects constraint no supported platform can satisfy",
+			content:        "//go:build pricingacceptance && linux && darwin\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkMatchFile: true,
+		},
+		{
+			name:           "rejects constraint that also requires the ignore tag",
+			content:        "//go:build pricingacceptance && ignore\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkMatchFile: true,
+		},
+		{
+			name:            "rejects disjunction with negated GOOS list",
+			content:         "//go:build pricingacceptance || !(darwin || linux || windows)\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkConstraint: true,
+		},
+		{
+			name:            "rejects disjunction with negated amd64",
+			content:         "//go:build pricingacceptance || !amd64\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkConstraint: true,
+		},
+		{
+			name:            "rejects disjunction with negated arm64",
+			content:         "//go:build pricingacceptance || !arm64\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkConstraint: true,
+		},
+		{
+			name:            "rejects disjunction with negated cgo",
+			content:         "//go:build pricingacceptance || !cgo\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkConstraint: true,
+		},
+		{
+			name:            "rejects parenthesized disjunctive conjunct",
+			content:         "//go:build (pricingacceptance || darwin) && linux\n\npackage main\n\nimport _ \"net/http\"\n",
+			checkConstraint: true,
+		},
+		{
+			name:    "rejects raw net import even with tag",
+			content: "//go:build pricingacceptance\n\npackage main\n\nimport _ \"net\"\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, target := writeFixture(t, tc.content)
+			if err := auditNetworkImports(root); err == nil {
+				t.Fatalf("expected audit failure for %s", tc.name)
+			}
+			if tc.checkMatchFile {
+				if ok, err := matchFileRequiresBuildTag(target, "pricingacceptance"); err == nil && ok {
+					t.Fatalf("expected matchFileRequiresBuildTag to reject %s", tc.name)
+				}
+			}
+			if tc.checkConstraint {
+				if ok, err := constraintRequiresBuildTag(target, "pricingacceptance"); err == nil && ok {
+					t.Fatalf("expected constraintRequiresBuildTag to reject %s", tc.name)
+				}
+			}
+		})
+	}
+}
+
+// The MatchFile stage is the only one that sees file names, so it is pinned
+// here independently of the //go:build expression check. Verdicts were
+// confirmed with `go list -tags pricingacceptance` under GOOS=darwin, linux and
+// windows: the tagged file is built only on its own GOOS, and a file whose name
+// starts with "_" is never built. Accepting any single supported GOOS keeps
+// these GOOS-only verdicts identical on macOS and Linux hosts; GOARCH and cgo
+// are left to the host here, and the syntactic expression check is what keeps
+// the default-exclusion verdict host-independent.
+func TestNetworkImportBuildTagMatchFileIsHostIndependent(t *testing.T) {
+	const header = "package main\n\nimport _ \"net/http\"\n"
+	for _, tc := range []struct {
+		name       string
+		fileName   string
+		constraint string
+		wantMatch  bool
+	}{
+		{"accepts single required tag", "acceptance_freshness.go", "//go:build pricingacceptance\n\n", true},
+		{"accepts tag with darwin on every host", "acceptance_freshness.go", "//go:build pricingacceptance && darwin\n\n", true},
+		{"accepts tag with linux on every host", "acceptance_freshness.go", "//go:build pricingacceptance && linux\n\n", true},
+		{"accepts windows-only file name on every host", "acceptance_freshness_windows.go", "//go:build pricingacceptance\n\n", true},
+		{"accepts linux-only file name on every host", "acceptance_freshness_linux.go", "//go:build pricingacceptance\n\n", true},
+		{"rejects leading underscore file name the toolchain never builds", "_acceptance_freshness.go", "//go:build pricingacceptance\n\n", false},
+		{"rejects leading dot file name the toolchain never builds", ".acceptance_freshness.go", "//go:build pricingacceptance\n\n", false},
+		{"rejects constraint no supported platform satisfies", "acceptance_freshness.go", "//go:build pricingacceptance && linux && darwin\n\n", false},
+		{"rejects file admitted by the default build on one platform", "acceptance_freshness.go", "//go:build pricingacceptance || windows\n\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.fileName)
+			if err := os.WriteFile(path, []byte(tc.constraint+header), 0600); err != nil {
+				t.Fatal(err)
+			}
+			ok, err := matchFileRequiresBuildTag(path, "pricingacceptance")
+			if err != nil || ok != tc.wantMatch {
+				t.Fatalf("matchFileRequiresBuildTag = (%v, %v), want (%v, nil)", ok, err, tc.wantMatch)
+			}
+			// The combined verdict follows MatchFile whenever the expression
+			// check alone would accept, so a MatchFile-only rejection still fails.
+			combined, err := fileRequiresBuildTag(path, "pricingacceptance")
+			if err != nil || combined != tc.wantMatch {
+				t.Fatalf("fileRequiresBuildTag = (%v, %v), want (%v, nil)", combined, err, tc.wantMatch)
+			}
+		})
+	}
+}
+
+// The expression check is pure syntax, so it is pinned on parsed expressions
+// alone: no file name, GOOS, GOARCH or cgo value of the host is consulted.
+func TestNetworkImportBuildConstraintRequiresTopLevelConjunction(t *testing.T) {
+	for _, tc := range []struct {
+		expr string
+		want bool
+	}{
+		{"pricingacceptance", true},
+		{"pricingacceptance && darwin", true},
+		{"pricingacceptance && !amd64", true},
+		{"darwin && (cgo && pricingacceptance)", true},
+		{"(pricingacceptance || darwin) && pricingacceptance", true},
+		{"pricingacceptance || !(darwin || linux || windows)", false},
+		{"pricingacceptance || !amd64", false},
+		{"pricingacceptance || !arm64", false},
+		{"pricingacceptance || !cgo", false},
+		{"pricingacceptance || darwin", false},
+		{"(pricingacceptance || darwin) && linux", false},
+		{"!pricingacceptance", false},
+		{"!(!pricingacceptance)", false},
+		{"pricingacceptance_other && darwin", false},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			expr, err := constraint.Parse("//go:build " + tc.expr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := conjunctionRequiresTag(expr, "pricingacceptance"); got != tc.want {
+				t.Fatalf("conjunctionRequiresTag(%q) = %v, want %v", tc.expr, got, tc.want)
+			}
+		})
+	}
+}
+
 func auditNetworkImports(root string) error {
 	// The telemetry receiver binds only 127.0.0.1 and sends nothing; the
 	// development-only mock producer posts only to that loopback receiver.
@@ -46,6 +274,17 @@ func auditNetworkImports(root string) error {
 		filepath.Clean(filepath.Join(root, "internal", "scanruntime", "scanruntime.go")): {"net": true},
 		filepath.Clean(filepath.Join(root, "internal", "telemetry", "receiver.go")):      {"net": true, "net/http": true},
 		filepath.Clean(filepath.Join(root, "cmd", "agentdeck-perf", "otel.go")):          {"net/http": true},
+	}
+	// Acceptance-only fixtures may construct in-memory net/http transports,
+	// but only while a //go:build constraint keeps them out of default builds.
+	buildConstrainedAllowed := map[string]struct {
+		imports     map[string]bool
+		requiredTag string
+	}{
+		filepath.Clean(filepath.Join(root, "cmd", "agentdeck", "acceptance_freshness.go")): {
+			imports:     map[string]bool{"net/http": true},
+			requiredTag: "pricingacceptance",
+		},
 	}
 	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -61,16 +300,132 @@ func auditNetworkImports(root string) error {
 		if err != nil {
 			return err
 		}
+		cleanPath := filepath.Clean(path)
 		for _, imported := range file.Imports {
 			name := strings.Trim(imported.Path.Value, "\"")
 			if name == "net" || name == "net/http" {
-				if !allowed[filepath.Clean(path)][name] {
-					return &networkImportError{path: path, name: name}
+				if allowed[cleanPath][name] {
+					continue
 				}
+				if rule, ok := buildConstrainedAllowed[cleanPath]; ok && rule.imports[name] {
+					okTag, err := fileRequiresBuildTag(cleanPath, rule.requiredTag)
+					if err != nil {
+						return err
+					}
+					if okTag {
+						continue
+					}
+				}
+				return &networkImportError{path: path, name: name}
 			}
 		}
 		return nil
 	})
+}
+
+// fileRequiresBuildTag combines two checks, both failing closed on errors.
+// MatchFile covers file names and buildability; the syntactic //go:build
+// check (conjunctionRequiresTag) is what guarantees, independently of the
+// host, that no default build on any GOOS, GOARCH or cgo setting includes the
+// file, which MatchFile alone cannot because it evaluates negated GOARCH/cgo
+// tags (e.g. "pricingacceptance || !arm64") only for the host's values.
+func fileRequiresBuildTag(path, requiredTag string) (bool, error) {
+	matched, err := matchFileRequiresBuildTag(path, requiredTag)
+	if err != nil || !matched {
+		return false, err
+	}
+	return constraintRequiresBuildTag(path, requiredTag)
+}
+
+// acceptanceGOOS lists the platforms the audit evaluates, so its verdict never
+// depends on which host (macOS developer machine or Linux CI) runs it.
+var acceptanceGOOS = []string{"darwin", "linux", "windows"}
+
+// matchFileRequiresBuildTag uses go/build's MatchFile (file-name suffixes,
+// leading-underscore/dot exclusion, //go:build and // +build) on every
+// platform in acceptanceGOOS. The file must be excluded from the default
+// build on all of them, and included once requiredTag is set on at least one,
+// so "pricingacceptance && darwin" is accepted on every host while a file no
+// platform can ever build is rejected. GOARCH and cgo still come from the
+// host's build.Default, so this stage alone is not host-independent; the
+// default-exclusion guarantee rests on conjunctionRequiresTag.
+func matchFileRequiresBuildTag(path, requiredTag string) (bool, error) {
+	dir, name := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	includedWithTag := false
+	for _, goos := range acceptanceGOOS {
+		defaultCtx := build.Default
+		defaultCtx.GOOS = goos
+		defaultCtx.BuildTags = nil
+		defaultMatch, err := defaultCtx.MatchFile(dir, name)
+		if err != nil || defaultMatch {
+			return false, nil
+		}
+		taggedCtx := defaultCtx
+		taggedCtx.BuildTags = []string{requiredTag}
+		taggedMatch, err := taggedCtx.MatchFile(dir, name)
+		if err != nil {
+			return false, nil
+		}
+		includedWithTag = includedWithTag || taggedMatch
+	}
+	return includedWithTag, nil
+}
+
+func constraintRequiresBuildTag(path, requiredTag string) (bool, error) {
+	fset := token.NewFileSet()
+	parsedFile, err := parser.ParseFile(fset, path, nil, parser.PackageClauseOnly|parser.ParseComments)
+	if err != nil {
+		return false, err
+	}
+	var expr constraint.Expr
+	for _, group := range parsedFile.Comments {
+		if group.Pos() >= parsedFile.Package {
+			break
+		}
+		for _, comment := range group.List {
+			if comment.Pos() >= parsedFile.Package {
+				break
+			}
+			// Go's lexer distinguishes /*...*/ block comments from //... line comments,
+			// so a //go:build line wrapped in a block comment never matches IsGoBuild.
+			if !constraint.IsGoBuild(comment.Text) {
+				continue
+			}
+			if expr != nil {
+				return false, nil
+			}
+			parsed, err := constraint.Parse(comment.Text)
+			if err != nil {
+				return false, nil
+			}
+			expr = parsed
+		}
+	}
+	if expr == nil {
+		return false, nil
+	}
+	return conjunctionRequiresTag(expr, requiredTag), nil
+}
+
+// conjunctionRequiresTag is a purely syntactic check: expr must be a top-level
+// && conjunction (a single tag counts) with requiredTag as a positive
+// conjunct. Such an expression is false whenever requiredTag is unset, for
+// every GOOS, GOARCH, cgo setting and other tag, so the default build always
+// excludes the file and the verdict cannot depend on the host. Every other
+// shape (top-level ||, a negated or parenthesized disjunctive conjunct,
+// !requiredTag) is rejected even when it might happen to be safe.
+func conjunctionRequiresTag(expr constraint.Expr, requiredTag string) bool {
+	switch e := expr.(type) {
+	case *constraint.TagExpr:
+		return e.Tag == requiredTag
+	case *constraint.AndExpr:
+		return conjunctionRequiresTag(e.X, requiredTag) || conjunctionRequiresTag(e.Y, requiredTag)
+	default:
+		return false
+	}
 }
 
 func TestPrivacyGateScansRepositoryAndGeneratedArtifacts(t *testing.T) {

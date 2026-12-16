@@ -404,7 +404,8 @@ func renderUnknownHint(w io.Writer, meta *sessionSelectionMeta) error {
 }
 
 func renderScopedSessionList(w io.Writer, page sessionScopedListPage) error {
-	if err := renderSessionScopeLine(w, page.hint.meta, "sessions", page.Pagination["sessions"].Total); err != nil {
+	total := page.Pagination["sessions"].Total
+	if err := renderSessionScopeLine(w, page.hint.meta, countNoun(int64(total), "session", "sessions"), total); err != nil {
 		return err
 	}
 	if len(page.Sessions) == 0 {
@@ -433,9 +434,11 @@ func renderScopedSessionList(w io.Writer, page sessionScopedListPage) error {
 
 func renderScopedSessionSearch(w io.Writer, page sessionScopedSearchPage) error {
 	if meta := page.hint.meta; meta != nil {
-		line := "Scope: " + meta.EffectiveScope + fmt.Sprintf(" · %d matching documents", page.Pagination["search"].Total)
+		total := page.Pagination["search"].Total
+		line := fmt.Sprintf("Scope: %s · %d matching %s", meta.EffectiveScope, total, countNoun(int64(total), "document", "documents"))
 		if meta.SelectedSessionCount != nil {
-			line += fmt.Sprintf(" in %d sessions", *meta.SelectedSessionCount)
+			count := *meta.SelectedSessionCount
+			line += fmt.Sprintf(" in %d %s", count, countNoun(int64(count), "session", "sessions"))
 		}
 		if meta.Availability != selectionAvailable {
 			line += " · classification unavailable"
@@ -1538,8 +1541,11 @@ func originSourceStatusLine(source originSourceStatus) string {
 			parts = append(parts, "last read "+safeCell(*source.LastRunAt))
 		}
 	} else if source.BackgroundSessions != nil && source.OTelOwnedSessions != nil {
-		parts = append(parts, fmt.Sprintf("%d inferred auxiliary sessions", *source.BackgroundSessions),
-			fmt.Sprintf("%d OTel-owned sessions", *source.OTelOwnedSessions), "receiver "+source.Receiver)
+		background, owned := *source.BackgroundSessions, *source.OTelOwnedSessions
+		parts = append(parts,
+			fmt.Sprintf("%d inferred auxiliary %s", background, countNoun(int64(background), "session", "sessions")),
+			fmt.Sprintf("%d OTel-owned %s", owned, countNoun(int64(owned), "session", "sessions")),
+			"receiver "+source.Receiver)
 	} else {
 		switch {
 		case source.BackgroundSessions == nil:

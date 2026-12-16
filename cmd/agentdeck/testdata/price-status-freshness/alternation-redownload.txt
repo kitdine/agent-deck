@@ -1,0 +1,4 @@
+CATALOG AGE       less than a day since last online confirmation · stale after 30 days
+CONFIRMED ONLINE  2027-01-07 09:00:00 UTC · price update download (content unchanged)
+FIRST SEEN        2026-12-20 09:10:02 UTC
+LAST UPDATE       succeeded 2027-01-07 09:00:00 UTC · download

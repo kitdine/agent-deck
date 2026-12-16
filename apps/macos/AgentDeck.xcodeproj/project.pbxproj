@@ -47,6 +47,7 @@
 		A1000000000000000000001D /* AgentDeckShared.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* AgentDeckShared.framework */; };
 		A1000000000000000000001E /* MenuBarChromeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000023 /* MenuBarChromeTests.swift */; };
 		A1000000000000000000004A /* PerfClockTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000043 /* PerfClockTests.swift */; };
+		A1000000000000000000F001 /* HealthDisclosureAccessibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000F001 /* HealthDisclosureAccessibilityTests.swift */; };
 		A10000000000000000000075 /* MenuBarCaseRendering.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000075 /* MenuBarCaseRendering.swift */; };
 		A10000000000000000000076 /* MenuBarPanelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000076 /* MenuBarPanelTests.swift */; };
 		A1000000000000000000001F /* AgentDeckMenuBarIcon.png in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000024 /* AgentDeckMenuBarIcon.png */; };
@@ -181,6 +182,7 @@
 		A20000000000000000000022 /* AgentDeckAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AgentDeckAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000000000000000000023 /* MenuBarChromeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarChromeTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000043 /* PerfClockTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerfClockTests.swift; sourceTree = "<group>"; };
+		A2000000000000000000F001 /* HealthDisclosureAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthDisclosureAccessibilityTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000075 /* MenuBarCaseRendering.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarCaseRendering.swift; sourceTree = "<group>"; };
 		A20000000000000000000076 /* MenuBarPanelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarPanelTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000024 /* AgentDeckMenuBarIcon.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; name = AgentDeckMenuBarIcon.png; path = Resources/AgentDeckMenuBarIcon.png; sourceTree = "<group>"; };
@@ -393,6 +395,7 @@
 				73D7A3A9F9B64758B4002003 /* ProviderSwitchRenderingTests.swift */,
 				73D7A3A9F9B64758B4002004 /* ProviderSwitchPopoverTests.swift */,
 				A20000000000000000000043 /* PerfClockTests.swift */,
+				A2000000000000000000F001 /* HealthDisclosureAccessibilityTests.swift */,
 				A20000000000000000000075 /* MenuBarCaseRendering.swift */,
 				A20000000000000000000076 /* MenuBarPanelTests.swift */,
 				A20000000000000000000038 /* QuotaSettingsControllerTests.swift */,
@@ -721,6 +724,7 @@
 				73D7A3A9F9B64758B4001003 /* ProviderSwitchRenderingTests.swift in Sources */,
 				73D7A3A9F9B64758B4001004 /* ProviderSwitchPopoverTests.swift in Sources */,
 				A1000000000000000000004A /* PerfClockTests.swift in Sources */,
+				A1000000000000000000F001 /* HealthDisclosureAccessibilityTests.swift in Sources */,
 				A10000000000000000000075 /* MenuBarCaseRendering.swift in Sources */,
 				A10000000000000000000076 /* MenuBarPanelTests.swift in Sources */,
 				A1000000000000000000003C /* QuotaSettingsControllerTests.swift in Sources */,

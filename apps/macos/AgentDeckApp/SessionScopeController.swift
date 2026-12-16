@@ -371,7 +371,7 @@ enum SessionOriginCopy {
 	}
 
 	static func missingDuration(_ count: Int) -> String? {
-		count > 0 ? t(DesktopCopy.sessionScopeMissingDuration, Int64(count)) : nil
+		count > 0 ? t(count == 1 ? DesktopCopy.sessionScopeMissingDurationOne : DesktopCopy.sessionScopeMissingDuration, Int64(count)) : nil
 	}
 }
 
@@ -486,7 +486,7 @@ extension MenuBarViewModel {
 		let announcement: String? = switch controller.request {
 		case .loading: nil
 		case .failed: notice?.text
-		case .idle: t(DesktopCopy.sessionScopeAnnouncement, scope, Int64(counts.sessions))
+		case .idle: t(counts.sessions == 1 ? DesktopCopy.sessionScopeAnnouncementOne : DesktopCopy.sessionScopeAnnouncement, scope, Int64(counts.sessions))
 		}
 		return SessionScopePanelModel(
 			state: .ready,
@@ -555,7 +555,7 @@ extension MenuBarViewModel {
 		} else if view.recent.contains(where: { $0.origin.override?.applied == true }) {
 			t(DesktopCopy.sessionScopeOverride)
 		} else if let unknown, unknown > 0, scope != .auxiliary {
-			t(DesktopCopy.sessionScopeUnknownIncluded, Int64(unknown))
+			t(unknown == 1 ? DesktopCopy.sessionScopeUnknownIncludedOne : DesktopCopy.sessionScopeUnknownIncluded, Int64(unknown))
 		} else {
 			nil
 		}

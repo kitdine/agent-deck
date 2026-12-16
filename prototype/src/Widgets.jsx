@@ -3,6 +3,7 @@ import { AUX_WIDGET_STATES, auxiliaryWidgetProjection } from "./auxiliaryWidget.
 import { ChartBar, ChartPieSlice, ClockCounterClockwise, Gauge, ShieldCheck, WarningCircle } from "@phosphor-icons/react";
 import { CLIENTS, quota, quotaMeta, rhythm, specimenQuota, vendorLabel, widgetScope } from "./data.js";
 import { catalogs, formatCost, formatDate, formatHourRangeShort, formatShare, formatTokens, spokenMaskedEmail } from "./i18n.js";
+import { LARGE_BASIS_ROWS, MIN_BASIS_ROWS, WIDGET_PRICING, pricingBasisLines, pricingBasisVisible, widgetCoverageLabel } from "./widgetPricing.js";
 import { layoutStyle, lendQuotaBlockHeight, solveQuotaBlocks, solveQuotaLayout } from "./quotaLayout.js";
 import { identityIsCurrent, identityPillPlan, quotaAssociationConfirmed, quotaSidePlan } from "./quotaPlan.js";
 import { quotaPercent } from "./quotaPercent.js";
@@ -29,6 +30,33 @@ const KINDS = [
   { key: "quota", Icon: Gauge },
 ];
 
+function widgetPricingScenario() {
+  return typeof window === "undefined" ? null : WIDGET_PRICING[new URLSearchParams(window.location.search).get("widgetPricing")] ?? null;
+}
+
+// 完整时用信息底色（依据是说明，不是警告）；不完整时沿用现有警告底色。
+const NOTE_TONE = { info: { background: "color-mix(in srgb, var(--info) 13%, transparent)" }, warn: undefined };
+
+// 高度回退（ux/widget.md 与 widgetPricing.js 规则 9）：折行后放不下时用同一预算函数减一行重排，直到放得下或到 MIN_BASIS_ROWS。
+// 换语言时由调用处的 key 重新挂载，从 LARGE_BASIS_ROWS 重新开始。
+function PricingBasisNote({ pricing, dict }) {
+  const ref = useRef(null);
+  const [rows, setRows] = useState(LARGE_BASIS_ROWS);
+  useLayoutEffect(() => {
+    const body = ref.current?.closest(".widget-body");
+    if (body && rows > MIN_BASIS_ROWS && body.scrollHeight > body.clientHeight + 1) setRows(rows - 1);
+  });
+  const basis = pricingBasisLines(pricing, dict, rows);
+  return (
+    <div ref={ref} className="w-note" data-widget-pricing-basis={basis.tone} data-basis-rows={rows} style={NOTE_TONE[basis.tone]}>
+      <span style={basis.tone === "info" ? { color: "var(--info)" } : undefined}>{basis.title}</span>
+      {basis.lines.map((line) => <strong key={line.key} data-basis-line={line.kind} data-basis-key={line.key} aria-label={line.full} style={line.text === line.full ? undefined : { paddingLeft: 10 }}>{line.text}</strong>)}
+      {basis.more && <small>{basis.more}</small>}
+      {basis.note && <small>{basis.note}</small>}
+    </div>
+  );
+}
+
 const WidgetRefreshContext = createContext("fresh");
 // 对照页用同一个用量标本绘制两侧；此上下文只选择候选画法。
 export const WidgetReadabilityContext = createContext(null);
@@ -39,7 +67,7 @@ function ScopedSessionCount({period,lang}) {
   if(!mode)return null;
   const zh=lang==='zh';const p=auxiliaryWidgetProjection(period,mode.scope,mode.state);
   const label={work:zh?'工作':'Work',auxiliary:zh?'辅助':'Aux',all:zh?'全部':'All'}[p.scope];
-  const copy=!p.available?(zh?'会话范围不可用':'Session scope unavailable'):`${label} ${p.count} ${zh?'会话':'sessions'} · ${zh?'未知':'Unknown'} ${p.unknown===null?'—':p.unknown}`;
+  const copy=!p.available?(zh?'会话范围不可用':'Session scope unavailable'):`${label} ${p.count} ${zh?'会话':p.count===1?'session':'sessions'} · ${zh?'未知':'Unknown'} ${p.unknown===null?'—':p.unknown}`;
   return <span role="group" data-aw-count data-aw-scope={p.scope??'unavailable'} data-aw-period={period} aria-label={!p.available?copy:`${copy.replace('Aux ','Auxiliary ')} · ${period==='today'?(zh?'今天':'Today'):(zh?'近30天':'30 days')}`} style={{display:'block',fontSize:'9px',lineHeight:'12px',whiteSpace:'normal'}}><span aria-hidden="true">{copy}</span></span>;
 }
 
@@ -283,7 +311,7 @@ export function Magnitude({ size, lang, usageClient = "all", specimen }) {
           {today.hasCostEstimate === false ? "—" : `${incomplete ? "≈" : ""}${formatCost(today.totals.cost, lang)}`}
         </strong>
         <small className="w-support">
-          {formatTokens(today.totals.tokens)} · {auxiliary?(lang==='zh'?'全部消耗':'All usage'):`${today.totals.sessions} ${dict.hero.sessions}`}
+          {formatTokens(today.totals.tokens)} · {auxiliary?(lang==='zh'?'全部消耗':'All usage'):`${today.totals.sessions} ${(today.totals.sessions === 1 ? dict.heroOne : dict.hero).sessions}`}
           {auxiliary&&<ScopedSessionCount period="today" lang={lang} />}
         </small>
         {condition(today) && <small className="w-support rd-usage-condition">{condition(today)}</small>}
@@ -332,7 +360,7 @@ export function Magnitude({ size, lang, usageClient = "all", specimen }) {
         {(condition(month) || incomplete) && <em className="w-flag">{condition(month) ?? dict.status.costIncomplete(month.pricing.unpricedEvents)}</em>}
       </div>
       <small className="w-support">
-        {formatTokens(month.totals.tokens)} · {auxiliary?(lang==='zh'?'全部消耗':'All usage'):`${month.totals.sessions} ${dict.hero.sessions}`}
+        {formatTokens(month.totals.tokens)} · {auxiliary?(lang==='zh'?'全部消耗':'All usage'):`${month.totals.sessions} ${(month.totals.sessions === 1 ? dict.heroOne : dict.hero).sessions}`}
         {auxiliary&&<ScopedSessionCount period="30d" lang={lang} />}
       </small>
       <div className="w-periods tight">
@@ -481,7 +509,9 @@ export function Composition({ size, lang, usageClient = "all", specimen }) {
 export function Trust({ size, lang, usageClient = "all", specimen }) {
   const useReadability = useContext(WidgetReadabilityContext)?.exactFill;
   const dict = catalogs[lang];
-  const view = specimen?.views.today ?? widgetScope(usageClient, "today");
+  const base = specimen?.views.today ?? widgetScope(usageClient, "today");
+  const scenario = specimen ? null : widgetPricingScenario();
+  const view = scenario ? { ...base, pricing: scenario, pricingComplete: scenario.complete } : base;
   const noDenominator = specimen && view.pricing.pricedEvents + view.pricing.unpricedEvents === 0;
   const coverageValue = useReadability && noDenominator ? null : view.pricing.coverage;
   const coverageUnknown = noDenominator ? (lang === "zh" ? "无需计价的调用" : "Nothing to price") : undefined;
@@ -525,7 +555,9 @@ export function Trust({ size, lang, usageClient = "all", specimen }) {
         </div>
         <div className="w-coverage">
           <div>
-            <span>{dict.attribution.coverage}</span>
+            <span data-widget-pricing-summary={view.pricing.mapped?.length > 0 ? "" : undefined}>
+              {widgetCoverageLabel(view.pricing, dict)}
+            </span>
             {coverageReading("strong", "tone-text-info") ?? <strong className="tone-text-info">{formatShare(view.pricing.coverage, lang)}</strong>}
           </div>
           {useReadability ? <ReadTrack value={coverageValue} tone="info" /> : <div className="w-track">
@@ -569,7 +601,8 @@ export function Trust({ size, lang, usageClient = "all", specimen }) {
           />
         ))}
       </div>}
-      {!view.pricingComplete && <div className="w-note">
+      {view.pricing.mapped && pricingBasisVisible(view.pricing) && <PricingBasisNote key={lang} pricing={view.pricing} dict={dict} />}
+      {!view.pricingComplete && !view.pricing.mapped && <div className="w-note">
         <span>{dict.attribution.unpriced}</span>
         <strong>{view.pricing.identifiers[0]}</strong>
         <small>{dict.attribution.incompleteNote}</small>
@@ -1190,7 +1223,7 @@ export function WidgetGallery() {
       <WidgetRefreshContext.Provider value={enabled&&['pending','stale'].includes(awState)&&!['missing','containerUnavailable','readFailed','unsupported'].includes(prefs.widgetRefresh)?'old':prefs.widgetRefresh}>
         <AuxiliaryWidgetContext.Provider value={enabled?{state:awState,scope:awScope}:null}>
         <div className="board-grid">
-          {(!agy&&enabled?KINDS.filter(x=>x.key==='magnitude'):KINDS).map(({ key, Icon }) => (
+          {(!agy&&enabled?KINDS.filter(x=>x.key==='magnitude'):params.has('widgetPricing')?KINDS.filter(x=>x.key==='trust'):KINDS).map(({ key, Icon }) => (
             <Group key={key} kind={key} Icon={Icon} lang={lang} quotaVariant={prefs.quota} widgetClient={prefs.widgetClient}
               widgetSecondClient={widgetSecondClient} agy={agy} usageClient={agy ? usageClient : undefined} />
           ))}

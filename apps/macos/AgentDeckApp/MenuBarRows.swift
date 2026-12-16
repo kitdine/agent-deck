@@ -291,6 +291,7 @@ struct PanelMessage: View {
 /// Tiles of one label over one value, two in a row when four do not fit.
 struct StatGrid: View {
 	let chips: [StatChip]
+	var fixedWidthChip: StatChip.ID? = nil
 
 	var body: some View {
 		let dense = chips.count > 3 && MenuBarGeometry.isNarrow
@@ -298,7 +299,9 @@ struct StatGrid: View {
 		VStack(spacing: 6) {
 			ForEach(rows, id: \.first?.id) { row in
 				HStack(spacing: 6) {
-					ForEach(row) { chip in tile(chip) }
+					ForEach(row) { chip in
+						tile(chip).fixedSize(horizontal: chip.id == fixedWidthChip, vertical: false)
+					}
 				}
 			}
 		}

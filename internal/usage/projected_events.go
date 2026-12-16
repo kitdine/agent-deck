@@ -18,12 +18,13 @@ import (
 // A partition retains pricing contributions, not transcript material. Reducers
 // still own their distinct sets, medians, peaks and top rankings; cached daily
 // averages or medians are never added together.
-// Version 9 retains tree warnings and unmeasured response occurrences, which
-// earlier payloads dropped, so those payloads are rebuilt.
-const projectedEventAlgorithmVersion = 9
+// Version 10 retains model mapping contributions so a cached partition can
+// rebuild desktop identity groups as well as the monetary projection.
+const projectedEventAlgorithmVersion = 10
 
 type projectedEvent struct {
 	Pricing       *PricingReport `json:"request_pricing"`
+	Mapping       *MappedModel   `json:"model_mapping,omitempty"`
 	Event         Event          `json:"event"`
 	Quality       string         `json:"quality"`
 	Reason        string         `json:"reason"`
@@ -43,7 +44,7 @@ type projectedEventPartition struct {
 	Checksum string           `json:"checksum"`
 }
 
-type projectedPricing func(storedEvent) (eventAttribution, Result, *PricingReport, error)
+type projectedPricing func(storedEvent) (eventAttribution, Result, *PricingReport, *MappedModel, error)
 
 type presentationPricingWindow struct {
 	RuleSet      string
@@ -99,16 +100,16 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 		if err != nil {
 			return nil, nil, window, err
 		}
-		fullPricing := func(event storedEvent) (eventAttribution, Result, *PricingReport, error) {
+		fullPricing := func(event storedEvent) (eventAttribution, Result, *PricingReport, *MappedModel, error) {
 			at, err := time.Parse(time.RFC3339Nano, event.EventAt)
 			if err != nil {
-				return eventAttribution{}, Result{}, nil, err
+				return eventAttribution{}, Result{}, nil, nil, err
 			}
 			a, p, err := read.price(event, at)
 			if err != nil {
-				return a, Result{}, nil, err
+				return a, Result{}, nil, nil, err
 			}
-			return a, p.Legacy, pricingContribution(p), legacyPricingError(p)
+			return a, p.Legacy, pricingContribution(p), mappedInvocation(p), legacyPricingError(p)
 		}
 		window.treeWarnings = treeReasons(treeWarnings)
 		return events, fullPricing, window, read.tx.Commit()
@@ -248,7 +249,7 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 			values = append(values, projectedEvent{
 				Event: contribution, Quality: a.quality, Reason: a.reason, Provider: a.provider,
 				SpendEligible: a.spendEligible, Result: legacy, PricingError: priced.LegacyError, Pricing: pricingContribution(priced),
-				TreeScope: scope, TreeWarning: warning,
+				Mapping: mappedInvocation(priced), TreeScope: scope, TreeWarning: warning,
 			})
 			return nil
 		})
@@ -300,17 +301,17 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 		}
 		return events[i].Key < events[j].Key
 	})
-	pricing := func(event storedEvent) (eventAttribution, Result, *PricingReport, error) {
+	pricing := func(event storedEvent) (eventAttribution, Result, *PricingReport, *MappedModel, error) {
 		v, ok := byKey[event.Key]
 		if !ok {
-			return eventAttribution{}, Result{}, nil, fmt.Errorf("missing projected event identity")
+			return eventAttribution{}, Result{}, nil, nil, fmt.Errorf("missing projected event identity")
 		}
 		// UTC partitions may extend past a local-day or caller filter boundary.
 		// Only a selected event may surface its deterministic pricing error.
 		if v.PricingError != "" {
-			return eventAttribution{}, Result{}, nil, errors.New(v.PricingError)
+			return eventAttribution{}, Result{}, nil, nil, errors.New(v.PricingError)
 		}
-		return eventAttribution{quality: v.Quality, reason: v.Reason, provider: v.Provider, spendEligible: v.SpendEligible}, v.Result, v.Pricing, nil
+		return eventAttribution{quality: v.Quality, reason: v.Reason, provider: v.Provider, spendEligible: v.SpendEligible}, v.Result, v.Pricing, v.Mapping, nil
 	}
 	window.treeWarnings = treeReasons(treeWarnings)
 	return events, pricing, window, read.tx.Commit()

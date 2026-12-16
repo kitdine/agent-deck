@@ -38,9 +38,11 @@ if (check && !round) {
   const images = new Set(existsSync(shelf) ? readdirSync(shelf).filter((name) => name.endsWith(".png")).map((name) => name.slice(0, -4)) : []);
   if (listed.size === 0) problems.push("README lists no case");
   for (const id of listed) if (!ids.has(id)) problems.push(`README lists unknown case ${id}`);
+  // Provider 切换标本按 README 用 `--out` 出到别处，标本架上不放图；仍逐个渲染。
+  const offShelf = (id) => id.startsWith("provider-switch-");
   for (const id of ids) {
     if (!listed.has(id)) problems.push(`README misses ${id}`);
-    if (!images.has(id)) problems.push(`no image for ${id}`);
+    if (!images.has(id) && !offShelf(id)) problems.push(`no image for ${id}`);
   }
   for (const id of images) if (!ids.has(id)) problems.push(`image without case: ${id}.png`);
 }

@@ -327,6 +327,7 @@ enum HealthActionKind: String, Codable, Sendable {
     case retry
     case synchronizeInventory = "synchronize_inventory"
     case manualPrerequisite = "manual_prerequisite"
+    case updatePrices = "update_prices"
 }
 
 struct DesktopHealthCheckV1: Codable, Sendable {

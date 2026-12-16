@@ -325,15 +325,18 @@ struct HealthCheckRow: Identifiable, Equatable, Sendable {
 	var effect: String? = nil
 	var actionLabel: String? = nil
 	var actionContent: String? = nil
+	var checkName: String? = nil
+	var failure: String? = nil
 
-	var hasDisclosure: Bool { cause != nil || recoveryProse != nil || effect != nil || actionContent != nil || !(recovery ?? "").isEmpty }
+	var hasDisclosure: Bool { cause != nil || failure != nil || recoveryProse != nil || effect != nil || actionContent != nil || !(recovery ?? "").isEmpty }
+	var opensInHealthList: Bool { severity != nil || (checkName == "price_freshness" && failure != nil) }
 	func accessibilityText(expanded: Bool) -> String {
 		var summary = [name]
 		if let count, count > 0, reasonLabel != nil {
 			summary.append(t(DesktopCopy.healthAffectedCount, Int64(count)))
 		}
 		summary.append(status)
-		return (summary + (expanded ? [reasonLabel, cause, recoveryProse, effect].compactMap { $0 } : [])).joined(separator: ", ")
+		return (summary + (expanded ? [reasonLabel, cause, failure, recoveryProse, effect].compactMap { $0 } : [])).joined(separator: ", ")
 	}
 }
 
@@ -343,6 +346,33 @@ struct HealthDetailModel: Equatable, Sendable {
 	/// Conditions of the snapshot itself that ask nothing of the user.
 	let notes: [String]
 	let source: String
+
+	/// Whether any check did not pass. Snapshot notes ask nothing of the user
+	/// and do not count.
+	var hasProblem: Bool { rows.contains { $0.severity != nil } }
+
+	/// The list uses these groups rather than changing a row's severity to keep
+	/// related pricing checks together.
+	var listSections: (visible: [HealthCheckRow], folded: [HealthCheckRow]) {
+		var visible = rows.filter(\.opensInHealthList)
+		var folded = rows.filter { !$0.opensInHealthList }
+		guard let catalog = rows.first(where: { $0.checkName == "prices" }),
+			let age = rows.first(where: { $0.checkName == "price_freshness" }) else { return (visible, folded) }
+		let pair = [catalog, age]
+		let ids = Set(pair.map(\.id))
+		func keepTogether(_ group: inout [HealthCheckRow]) {
+			guard let first = group.firstIndex(where: { ids.contains($0.id) }) else { return }
+			group.removeAll { ids.contains($0.id) }
+			group.insert(contentsOf: pair, at: first)
+		}
+		if catalog.opensInHealthList || age.opensInHealthList {
+			keepTogether(&visible)
+			folded.removeAll { ids.contains($0.id) }
+		} else {
+			keepTogether(&folded)
+		}
+		return (visible, folded)
+	}
 }
 
 /// One hold on the coordinator's publications, released exactly once by
@@ -730,7 +760,7 @@ final class MenuBarViewModel {
 		}
 		let health = envelope.data.health
 		if health.available {
-			let failing = health.checks.filter { healthSeverity($0) != nil }
+			let failing = health.checks.filter { $0.name != "price_freshness" && healthSeverity($0) != nil }
 			for (index, check) in failing.filter({ healthReasonCopy($0.reason) != nil && $0.reason != "lock_live" }).enumerated() {
 				result.append(MenuBarNotice(id: "health.recovery.\(index)", text: healthNoticeCopy(check),
 					severity: healthSeverity(check) ?? .warning, opensHealthDetail: true))
@@ -764,7 +794,11 @@ final class MenuBarViewModel {
 	]
 
 	private var healthNotes: [String] {
-		(presentation.snapshot?.warnings ?? []).filter { !Self.readFailures.contains($0) }.map(warningCopy)
+		var seen = Set<String>()
+		return (presentation.snapshot?.warnings ?? [])
+			.filter { !Self.readFailures.contains($0) }
+			.map(warningCopy)
+			.filter { seen.insert($0).inserted }
 	}
 
 	/// The dot on the health button.
@@ -774,7 +808,6 @@ final class MenuBarViewModel {
 		return severities.isEmpty && healthNotes.isEmpty ? nil : .warning
 	}
 
-	/// An unrecognized code is shown verbatim rather than dropped.
 	func warningCopy(_ code: String) -> String {
 		switch code {
 		case "source_coverage_partial": t(DesktopCopy.sourceCoveragePartial)
@@ -787,7 +820,9 @@ final class MenuBarViewModel {
 		case "health_unavailable": t(DesktopCopy.warningHealthUnavailable)
 		case "state_close_failed": t(DesktopCopy.warningStateCloseFailed)
 		case "sessions_close_failed": t(DesktopCopy.warningSessionsCloseFailed)
-		default: t(DesktopCopy.warningUnknown, code)
+		case "work_signals_unavailable": t(DesktopCopy.warningWorkSignalsUnavailable)
+		case "subscription_unavailable": t(DesktopCopy.warningSubscriptionUnavailable)
+		default: t(DesktopCopy.warningUnknown)
 		}
 	}
 
@@ -907,11 +942,18 @@ final class MenuBarViewModel {
 
 	private var periodMoney: PanelMoney { money(client: selectedClient, period: selectedPeriod) }
 
-	private func reasonCopies(_ reasons: [String], unresolved: String) -> [String] {
-		[
-			reasons.contains("model_unresolved") ? t(unresolved) : nil,
-			reasons.contains { $0 != "model_unresolved" } ? t(DesktopCopy.moneyPartlyUnpriced) : nil,
-		].compactMap { $0 }
+	private func reasonCopies(
+		_ reasons: [String], unresolved: String,
+		unconfirmed: String = DesktopCopy.moneyModelNotConfirmed, experimental: String = DesktopCopy.moneyExperimentalModel
+	) -> [String] {
+		DesktopPricingReason.ordered(reasons).map { reason in
+			switch reason {
+			case .experimental: t(experimental)
+			case .unconfirmed: t(unconfirmed)
+			case .unresolved: t(unresolved)
+			case .component: t(DesktopCopy.moneyPartlyUnpriced)
+			}
+		}
 	}
 
 	var hero: MenuBarHero {
@@ -928,7 +970,7 @@ final class MenuBarViewModel {
 			if amount.status == .none {
 				hint = [t(DesktopCopy.moneyNone)] + reasons
 			} else {
-				hint = (unpriced > 0 ? [t(DesktopCopy.moneyPartial, unpriced)] : []) + reasons
+				hint = (unpriced > 0 ? [t(unpriced == 1 ? DesktopCopy.moneyPartialOne : DesktopCopy.moneyPartial, unpriced)] : []) + reasons
 				if hint.isEmpty { hint = [t(DesktopCopy.moneyPartlyUnpriced)] }
 			}
 		}
@@ -938,10 +980,10 @@ final class MenuBarViewModel {
 			hint: hint,
 			tokens: DesktopFormat.tokens(period.totals.tokens),
 			counts: [
-				(DesktopCopy.heroCalls, period.totals.events as Int64?),
-				(DesktopCopy.heroSessions, period.totals.sessions),
-				(DesktopCopy.heroProjects, sessionStatistics.map { Int64($0.distinctProjects) }),
-			].map { key, count in "\(count.map(DesktopFormat.count) ?? "—") \(t(key))" }
+				(DesktopCopy.heroCallOne, DesktopCopy.heroCalls, period.totals.events as Int64?),
+				(DesktopCopy.heroSessionOne, DesktopCopy.heroSessions, period.totals.sessions),
+				(DesktopCopy.heroProjectOne, DesktopCopy.heroProjects, sessionStatistics.map { Int64($0.distinctProjects) }),
+			].map { one, other, count in "\(count.map(DesktopFormat.count) ?? "—") \(t(count == 1 ? one : other))" }
 		)
 	}
 
@@ -1031,13 +1073,26 @@ final class MenuBarViewModel {
 		let calls: Int64?
 		let money: PanelMoney
 		let reasons: [String]
+		let mappings: [DesktopPricingMappingV1]
+		let unmappedReasons: [String]
+	}
+
+	private func modelPricingHints(_ item: ModelUsage) -> [String] {
+		guard !item.mappings.isEmpty else {
+			return item.money.status == .exact ? [] : reasonCopies(item.reasons, unresolved: DesktopCopy.moneyModelNoPrice,
+				unconfirmed: PricingMappingHoverCopy.unconfirmed, experimental: PricingMappingHoverCopy.experimental)
+		}
+		return PricingMappingHoverCopy.lines(item.mappings, now: now()) + reasonCopies(item.unmappedReasons,
+			unresolved: DesktopCopy.moneyModelNoPrice, unconfirmed: PricingMappingHoverCopy.unconfirmedRemainder,
+			experimental: PricingMappingHoverCopy.experimental)
 	}
 
 	private func modelUsage(scope: DesktopUsageScopeV1, period: DesktopUsagePeriodV1) -> [ModelUsage] {
 		if let pricing = requestPricingPeriod {
 			return pricing.models.map { row in
 				ModelUsage(id: "\(row.client ?? "")/\(row.key)", model: row.key, client: row.client ?? scope.client, tokens: row.tokens,
-					calls: row.calls, money: PanelMoney(row.pricing.apiEquivalent), reasons: row.unpricedReasons ?? row.pricing.reasons)
+					calls: row.calls, money: PanelMoney(row.pricing.apiEquivalent), reasons: row.unpricedReasons ?? row.pricing.reasons,
+					mappings: row.mappings ?? [], unmappedReasons: row.unmappedReasons ?? [])
 			}
 		}
 		var seen = [String: Int]()
@@ -1046,7 +1101,8 @@ final class MenuBarViewModel {
 			let occurrence = seen[model.id, default: 0]
 			seen[model.id] = occurrence + 1
 			return ModelUsage(id: occurrence == 0 ? model.id : "\(model.id)#\(occurrence)", model: display.model, client: model.client ?? scope.client,
-				tokens: model.value.tokens, calls: model.value.events, money: PanelMoney(model.value), reasons: [])
+				tokens: model.value.tokens, calls: model.value.events, money: PanelMoney(model.value), reasons: [],
+				mappings: [], unmappedReasons: [])
 		}
 	}
 
@@ -1088,7 +1144,7 @@ final class MenuBarViewModel {
 			models: usage.enumerated().map { index, item in
 				let share = Self.fraction(item.tokens, of: total)
 				return modelRow(item, index: index, scope: scope.client, value: DesktopFormat.tokens(item.tokens), share: share ?? 0,
-					hint: [tokenHint(item.tokens, share: share ?? 0)] + (item.calls.map { [t(DesktopCopy.listHintCalls, DesktopFormat.count($0))] } ?? []))
+					hint: [tokenHint(item.tokens, share: share ?? 0)] + (item.calls.map { [t($0 == 1 ? DesktopCopy.listHintCallOne : DesktopCopy.listHintCalls, DesktopFormat.count($0))] } ?? []))
 			},
 			tokenMix: parts.map { id, label, tokens, tone in
 				PanelRowModel(id: id, name: t(label), tone: tone, value: DesktopFormat.tokens(tokens), share: Self.fraction(tokens, of: mix.total) ?? 0,
@@ -1170,7 +1226,7 @@ final class MenuBarViewModel {
 			let fraction = share(amount)
 			return modelRow(item, index: index, scope: scope.client, value: amount.text, share: fraction, hint: [
 				fraction.map { t(DesktopCopy.listHintAmountShare, amount.text, DesktopFormat.share($0)) } ?? t(DesktopCopy.listHintAmount, amount.text),
-			] + (amount.status == .exact ? [] : reasonCopies(item.reasons, unresolved: DesktopCopy.moneyModelNoPrice)))
+			] + modelPricingHints(item))
 		}
 		let executed = pricing?.tiers ?? []
 		let coverage = scope.pricing.available ? scope.pricing.items.first { $0.period == selectedPeriod } : nil
@@ -1334,7 +1390,7 @@ final class MenuBarViewModel {
 			WorkSignalToolRow(
 				id: row.kind,
 				label: workSignalToolLabel(row.kind),
-				callsText: "\(DesktopFormat.count(row.calls)) \(t(DesktopCopy.sessionsToolCalls))",
+				callsText: "\(DesktopFormat.count(row.calls)) \(t(row.calls == 1 ? DesktopCopy.sessionsToolCall : DesktopCopy.sessionsToolCalls))",
 				shareText: DesktopFormat.workSignalPercent(row.share)
 			)
 		}
@@ -1368,7 +1424,7 @@ final class MenuBarViewModel {
 					title: workSignalTitle(.tooling),
 					value: uncapturedSections.contains(.tooling)
 						? nil
-						: tooling.map { "\(DesktopFormat.count($0.calls)) \(t(DesktopCopy.sessionsToolCalls))" } ?? "—"
+						: tooling.map { "\(DesktopFormat.count($0.calls)) \(t($0.calls == 1 ? DesktopCopy.sessionsToolCall : DesktopCopy.sessionsToolCalls))" } ?? "—"
 				),
 			],
 			activityRows: activityRows,
@@ -1518,7 +1574,7 @@ final class MenuBarViewModel {
 			DesktopFormat.share(Self.fraction(cells.filter(include).reduce(0) { $0 + ($1.tokens ?? 0) }, of: total))
 		}
 		return [
-			StatChip(id: "streak", label: t(DesktopCopy.rhythmStreak), value: t(DesktopCopy.rhythmDays, Int64(longest))),
+			StatChip(id: "streak", label: t(DesktopCopy.rhythmStreak), value: t(longest == 1 ? DesktopCopy.rhythmDayOne : DesktopCopy.rhythmDays, Int64(longest))),
 			StatChip(id: "late-night", label: t(DesktopCopy.rhythmLateNight), value: share { $0.hour >= 22 || $0.hour <= 5 }),
 			StatChip(id: "weekend", label: t(DesktopCopy.rhythmWeekend), value: share { $0.weekday >= 5 }),
 		]
@@ -1657,24 +1713,33 @@ final class MenuBarViewModel {
 	// MARK: Health detail
 
 	var healthDetail: HealthDetailModel {
+		_ = dateRevision
 		let checks = snapshot?.health.checks ?? []
+		let now = now()
+		// The process time zone, which an acceptance clock sets; the system
+		// zone (`TimeZone.current`) does not follow it.
+		let timeZone = NSTimeZone.default
 		let rows = checks.enumerated().map { index, check in
 			let action = healthAction(check)
+			let ageCopy = PriceFreshnessHealthCopy(check: check, now: now, timeZone: timeZone)
+			let isPriceAge = check.name == "price_freshness"
 			return HealthCheckRow(
 				id: "check.\(index).\(check.name)",
 				name: healthName(check),
 				status: healthStatusLabel(isNotAProblem(check) ? "ok" : check.status),
 				severity: healthSeverity(check),
 				// A classified reason offers its own action instead.
-				recovery: healthReasonCopy(check.reason) == nil ? check.recoveryCommand : nil,
-				code: check.code, count: check.count, supportedCount: check.supportedCount,
-				cause: healthCause(check),
-				recoveryProse: check.code == "schema_ahead" ? t(DesktopCopy.schemaSignalRecovery) : healthNextCopy(check.reason),
+				recovery: !isPriceAge && healthReasonCopy(check.reason) == nil ? check.recoveryCommand : nil,
+				code: check.code, count: isPriceAge ? nil : check.count, supportedCount: check.supportedCount,
+				cause: ageCopy?.cause ?? healthCause(check),
+				recoveryProse: ageCopy?.next ?? (check.code == "schema_ahead" ? t(DesktopCopy.schemaSignalRecovery) : healthNextCopy(check.reason) ?? healthCommandlessNext(check)),
 				reasonLabel: healthSourceLocation(check) ?? healthReasonCopy(check.reason)
 					?? check.reason.flatMap { DesktopCopy.healthManagedClientKeys[$0].map { t($0) } },
-				effect: healthEffectCopy(check.reason),
+				effect: ageCopy?.effect ?? healthEffectCopy(check.reason),
 				actionLabel: action?.label,
-				actionContent: action?.content
+				actionContent: action?.content,
+				checkName: check.name,
+				failure: ageCopy?.failure
 			)
 		}
 		return HealthDetailModel(rows: rows.filter { $0.severity != nil } + rows.filter { $0.severity == nil }, notes: healthNotes, source: t(DesktopCopy.healthSource))
@@ -1699,7 +1764,7 @@ final class MenuBarViewModel {
 			return t(DesktopCopy.schemaSignalCause, Int64(stored), Int64(supported))
 		}
 		if check.code == "hook_deliveries_dropped", let count = check.count {
-			return t(DesktopCopy.schemaSignalHookDropped, Int64(count))
+			return t(count == 1 ? DesktopCopy.schemaSignalHookDroppedOne : DesktopCopy.schemaSignalHookDropped, Int64(count))
 		}
 		return nil
 	}
@@ -1747,6 +1812,12 @@ final class MenuBarViewModel {
 		return t(key)
 	}
 
+	/// What to do when the producer named no command for this code.
+	private func healthCommandlessNext(_ check: DesktopHealthCheckV1) -> String? {
+		guard check.recoveryCommand == nil, let code = check.code, let key = DesktopCopy.healthCodeNextKeys[code] else { return nil }
+		return t(key)
+	}
+
 	private func healthEffectCopy(_ reason: String?) -> String? {
 		switch reason {
 		case "extension_stale_inventory": t(DesktopCopy.healthEffectStale)
@@ -1756,6 +1827,13 @@ final class MenuBarViewModel {
 	}
 
 	private func healthAction(_ check: DesktopHealthCheckV1) -> (label: String, content: String)? {
+		if check.actionKind == .updatePrices {
+			guard check.name == "price_freshness", check.resource == "price_catalog",
+				let command = check.recoveryCommand, command == "agentdeck price update",
+				let reason = check.reason, DesktopHealthCheckV1.validReasons.contains(reason),
+				reason.hasPrefix("price_") else { return nil }
+			return (t(DesktopCopy.priceHealthCopyUpdate), command)
+		}
 		guard check.status != "ok", let reason = check.reason, DesktopCopy.healthReasonKeys[reason] != nil else { return nil }
 		if reason.hasPrefix("lock_") {
 			guard (check.name == "state_lock" && check.resource == "state")
@@ -1779,7 +1857,7 @@ final class MenuBarViewModel {
 				DesktopCopy.healthPrerequisiteReasons[prerequisite]?.contains(reason) == true,
 				let key = DesktopCopy.healthPrerequisiteKeys[prerequisite] else { return nil }
 			return (t(DesktopCopy.healthCopySafety), t(key))
-		case .retry, .none: return nil
+		case .retry, .updatePrices, .none: return nil
 		}
 	}
 
@@ -1987,7 +2065,7 @@ final class MenuBarViewModel {
 			cost: cost.text,
 			magnitude: byTokens ? Double(tokens) : cost.number ?? 0,
 			inWindow: value != nil,
-			accessibilityValue: "\(cost.text), \(DesktopFormat.tokens(tokens)), \(t(DesktopCopy.trendCalls, events))"
+			accessibilityValue: "\(cost.text), \(DesktopFormat.tokens(tokens)), \(t(events == 1 ? DesktopCopy.trendCallOne : DesktopCopy.trendCalls, events))"
 		)
 	}
 }

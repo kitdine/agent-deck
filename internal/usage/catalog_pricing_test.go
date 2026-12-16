@@ -17,6 +17,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -807,6 +808,506 @@ func TestModelsDevPolicyBoundariesAndChannels(t *testing.T) {
 		Tokens: map[string]int64{"input_tokens": input, "cache_creation_tokens": 1}}}
 	got := read.evaluate(event, pricingTime("2026-11-30T10:00:00Z"), eventAttribution{})
 	checkPriceAmount(t, got.APIEquivalent, pricingComplete, "0.050000625", "0.050000625")
+}
+
+const identityAcme = "acme-route-alias"
+const identityRelay = "relay-pool-alias"
+const identitySteady = "steady-alias"
+const identitySplit = "split-alias"
+
+func pricingIdentityInterval(label, model, from, until string, channels ...string) ModelIdentityInterval {
+	interval := identityFixtureInterval("fixture."+label+"."+model, from, until)
+	interval.ResolvesTo = model
+	interval.Scope.IncludeChannels = channels
+	return interval
+}
+
+func pricingIdentityEntry(label string, intervals ...ModelIdentityInterval) ModelIdentityEntry {
+	if intervals == nil {
+		intervals = []ModelIdentityInterval{}
+	}
+	return ModelIdentityEntry{ID: "fixture." + label, Client: "codex", Label: label, State: ModelIdentityStateDisplayName,
+		Sources: []ModelIdentitySource{}, PublicStatements: []ModelIdentityStatement{}, Intervals: intervals}
+}
+
+func pricingIdentityAcme(target string) ModelIdentityEntry {
+	return pricingIdentityEntry(identityAcme,
+		pricingIdentityInterval(identityAcme, target, "2026-08-12T00:00:00Z", "2026-08-18T06:00:00Z", "api_key"))
+}
+
+func injectPricingIdentities(t *testing.T, entries ...ModelIdentityEntry) {
+	t.Helper()
+	table, err := builtinModelIdentities()
+	if err != nil {
+		t.Fatal(err)
+	}
+	table.Digest = ""
+	table.Entries = append(slices.Clone(table.Entries), entries...)
+	InjectModelIdentitiesForTest(t, marshalIdentityTable(t, table))
+}
+
+func newIdentityPricingService(t *testing.T, now string) *Service {
+	t.Helper()
+	s := New(openPricingTestStore(t, t.TempDir()), "")
+	s.Now = func() time.Time { return pricingTime(now) }
+	return s
+}
+
+type identityInvocationCase struct {
+	name, session, at, label                    string
+	route                                       ModelResolutionRoute
+	activity, actual, tier                      string
+	chatGPT                                     bool
+	state, target, reason, detail, rule, amount string
+	rateMissing                                 bool
+}
+
+func (tc identityInvocationCase) event() storedEvent {
+	event := codexPricingEvent(tc.label, tc.at, 10_000, 8_000, 0, 500)
+	event.Facts.Pricing.Channel = tc.route.Channel
+	event.Facts.Pricing.Activity = tc.activity
+	event.Facts.Pricing.ActualModel = tc.actual
+	event.Facts.Pricing.ChatGPT = tc.chatGPT
+	if tc.tier != "" {
+		event.Facts.ExecutedTier = tc.tier
+	}
+	return event
+}
+
+func assertIdentityInvocation(t *testing.T, got InvocationPricing, tc identityInvocationCase) {
+	t.Helper()
+	if tc.amount == "" {
+		checkPriceAmount(t, got.APIEquivalent, pricingUnavailable, "", "")
+	} else {
+		checkPriceAmount(t, got.APIEquivalent, pricingComplete, tc.amount, tc.amount)
+	}
+	if tc.reason == "" && len(got.Reasons) != 0 || tc.reason != "" && !slices.Equal(got.Reasons, []string{tc.reason}) {
+		t.Fatalf("reasons = %v, want %q", got.Reasons, tc.reason)
+	}
+	if got.ObservedModel != tc.label || got.PricedModel != tc.target {
+		t.Fatalf("observed/priced model = %q/%q, want %q/%q", got.ObservedModel, got.PricedModel, tc.label, tc.target)
+	}
+	mapping := got.ModelResolution
+	if tc.state == "" {
+		if mapping != nil {
+			t.Fatalf("unexpected resolution: %+v", mapping)
+		}
+		return
+	}
+	wantEvidence, wantModel := "unverifiable", ""
+	switch tc.state {
+	case "confirmed_alias":
+		wantEvidence, wantModel = "scoped_vendor_identity", tc.target
+	case "response_fact":
+		wantEvidence, wantModel = "response_fact", tc.target
+	}
+	if mapping == nil || mapping.State != tc.state || mapping.EvidenceClass != wantEvidence ||
+		mapping.ObservedModel != tc.label || mapping.ResolvedModel != wantModel || mapping.RateMissing != tc.rateMissing ||
+		mapping.RuleID != tc.rule || mapping.UnprovenDetail != tc.detail || mapping.Route != tc.route {
+		t.Fatalf("resolution = %+v, want state=%q evidence=%q target=%q rateMissing=%t rule=%q detail=%q route=%+v",
+			mapping, tc.state, wantEvidence, wantModel, tc.rateMissing, tc.rule, tc.detail, tc.route)
+	}
+	if tc.rule != "" {
+		if mapping.Scope == nil || mapping.Scope.Endpoint != "official" || len(mapping.Scope.IncludeChannels) == 0 ||
+			len(mapping.Sources) != 1 || mapping.Sources[0].URL != "https://example.invalid/fixture-vendor-statement" {
+			t.Fatalf("missing interval evidence: %+v", mapping)
+		}
+	} else if mapping.Scope != nil || len(mapping.Sources) != 0 {
+		t.Fatalf("unexpected interval evidence: %+v", mapping)
+	}
+	if tc.state == "confirmed_alias" {
+		at := pricingTime(tc.at)
+		if at.Before(pricingTime(mapping.EffectiveFrom)) || !at.Before(pricingTime(mapping.EffectiveUntil)) {
+			t.Fatalf("call at %s is outside the reported interval: %+v", at, mapping)
+		}
+	} else if mapping.EffectiveFrom != "" || mapping.EffectiveUntil != "" {
+		t.Fatalf("unexpected confirmed interval boundaries: %+v", mapping)
+	}
+	if tc.label == "codex-auto-review" && tc.state == "display_name" && len(mapping.PublicStatements) != 2 {
+		t.Fatalf("public statements = %+v", mapping.PublicStatements)
+	}
+}
+
+func assertIdentityEvaluation(t *testing.T, read *pricingRead, tc identityInvocationCase, attribution eventAttribution) InvocationPricing {
+	t.Helper()
+	event := tc.event()
+	at := pricingTime(tc.at)
+	detail := read.evaluate(event, at, attribution)
+	assertIdentityInvocation(t, detail, tc)
+	aggregate := read.rules.evaluateCatalog(read.resolver.billing, event, at, attribution, catalogAggregate)
+	assertIdentityInvocation(t, aggregate, tc)
+	coverage := read.rules.evaluateCatalog(read.resolver.billing, event, at, attribution, catalogCoverage)
+	if coverage.APIEquivalent.Status != detail.APIEquivalent.Status ||
+		!slices.Equal(coverage.Reasons, detail.Reasons) ||
+		!reflect.DeepEqual(coverage.ModelResolution, detail.ModelResolution) ||
+		coverage.PricedModel != detail.PricedModel || !reflect.DeepEqual(coverage.Subscription, detail.Subscription) {
+		t.Fatalf("coverage/detail disagree: coverage=%+v, detail=%+v", coverage, detail)
+	}
+	return detail
+}
+
+var identityOfficialKey = ModelResolutionRoute{Endpoint: "official", Channel: "api_key", Attribution: "exact"}
+var identityOfficialSubscription = ModelResolutionRoute{Endpoint: "official", Channel: "personal_subscription", Attribution: "exact"}
+var identityUnknownRoute = ModelResolutionRoute{Attribution: "unattributed"}
+
+func TestIdentityResolutionPricingFixtures(t *testing.T) {
+	relayFirst := pricingIdentityInterval(identityRelay, "gpt-5.4", "2026-12-28T00:00:00Z", "2027-01-02T09:00:00Z", "api_key")
+	relaySecond := pricingIdentityInterval(identityRelay, "gpt-5.6-luna", "2027-01-02T09:00:00Z", "2027-01-09T00:00:00Z", "personal_subscription", "api_key")
+	steady := pricingIdentityInterval(identitySteady, "gpt-5.4", "2026-12-01T00:00:00Z", "2027-02-01T00:00:00Z", "api_key")
+	splitFirst := pricingIdentityInterval(identitySplit, "gpt-5.4", "2027-01-02T00:00:00Z", "2027-01-02T09:00:00Z", "api_key")
+	splitSecond := pricingIdentityInterval(identitySplit, "fixture-late-model", "2027-01-02T09:00:00Z", "2027-01-09T00:00:00Z", "api_key")
+	acme := pricingIdentityAcme("gpt-5.4")
+	const fullRate, lunaRate = "0.014500000", "0.001160000"
+	apiKeyUnattributed := ModelResolutionRoute{Channel: "api_key", Attribution: "unattributed"}
+	for _, fixture := range []struct {
+		name, now string
+		entries   []ModelIdentityEntry
+		cases     []identityInvocationCase
+	}{
+		{"F-PRICING-1", "2026-08-18T12:00:00Z", []ModelIdentityEntry{acme}, []identityInvocationCase{
+			{name: "E1", session: "019a0000-0000-7000-8000-00000000f001", at: "2026-08-18T02:00:00Z", label: identityAcme, route: identityOfficialKey, state: "confirmed_alias", target: "gpt-5.4", rule: acme.Intervals[0].ID, amount: fullRate},
+			{name: "E2", session: "019a0000-0000-7000-8000-00000000f001", at: "2026-08-18T05:59:59Z", label: identityAcme, route: identityOfficialKey, state: "confirmed_alias", target: "gpt-5.4", rule: acme.Intervals[0].ID, amount: fullRate},
+			{name: "E3", session: "019a0000-0000-7000-8000-00000000f001", at: "2026-08-18T06:00:00Z", label: identityAcme, route: identityOfficialKey, state: "display_name", reason: "model_mapping_unproven", detail: "outside_interval"},
+			{name: "E4", session: "019a0000-0000-7000-8000-00000000f002", at: "2026-08-18T08:00:00Z", label: "codex-auto-review", route: identityOfficialKey, activity: "guardian_approval", state: "display_name", reason: "model_mapping_unproven", detail: "no_interval"},
+			{name: "E5", session: "019a0000-0000-7000-8000-00000000f003", at: "2026-08-18T09:00:00Z", label: "gpt-5.4", route: identityUnknownRoute, target: "gpt-5.4", amount: fullRate},
+		}},
+		{"F-PRICING-3", "2027-01-02T12:00:00Z", []ModelIdentityEntry{
+			pricingIdentityEntry(identityRelay, relaySecond, relayFirst), pricingIdentityEntry(identitySteady, steady),
+		}, []identityInvocationCase{
+			{name: "P1", at: "2027-01-02T01:00:00Z", label: "gpt-5.4", route: identityUnknownRoute, target: "gpt-5.4", amount: fullRate},
+			{name: "P2", at: "2027-01-02T02:00:00Z", label: "gpt-5.4", route: identityUnknownRoute, target: "gpt-5.4", amount: fullRate},
+			{name: "P3", at: "2027-01-02T03:00:00Z", label: identityRelay, route: identityOfficialKey, state: "confirmed_alias", target: "gpt-5.4", rule: relayFirst.ID, amount: fullRate},
+			{name: "P4", at: "2027-01-02T08:59:59Z", label: identityRelay, route: identityOfficialKey, state: "confirmed_alias", target: "gpt-5.4", rule: relayFirst.ID, amount: fullRate},
+			{name: "P5", at: "2027-01-02T04:00:00Z", label: identitySteady, route: identityOfficialKey, state: "confirmed_alias", target: "gpt-5.4", rule: steady.ID, amount: fullRate},
+			{name: "P6", at: "2027-01-02T05:00:00Z", label: identitySteady, route: identityOfficialKey, state: "confirmed_alias", target: "gpt-5.4", rule: steady.ID, amount: fullRate},
+			{name: "P7", at: "2027-01-02T06:00:00Z", label: "codex-auto-review", route: identityOfficialKey, state: "display_name", reason: "model_mapping_unproven", detail: "no_interval"},
+			{name: "P8", at: "2027-01-02T07:00:00Z", label: "fixture-mystery-model", route: identityOfficialKey, reason: "model_unresolved"},
+			{name: "P9", at: "2027-01-02T09:00:00Z", label: identityRelay, route: identityOfficialSubscription, state: "confirmed_alias", target: "gpt-5.6-luna", rule: relaySecond.ID, amount: lunaRate},
+			{name: "P10", at: "2027-01-02T10:00:00Z", label: identityRelay, route: apiKeyUnattributed, state: "display_name", reason: "model_mapping_unproven", detail: "route_not_covered", rule: relaySecond.ID},
+		}},
+		{"A3-SPLIT", "2027-01-02T12:00:00Z", []ModelIdentityEntry{pricingIdentityEntry(identitySplit, splitSecond, splitFirst)}, []identityInvocationCase{
+			{name: "S1 priced", at: "2027-01-02T02:00:00Z", label: identitySplit, route: identityOfficialKey, state: "confirmed_alias", target: "gpt-5.4", rule: splitFirst.ID, amount: fullRate},
+			{name: "S2 missing rate", at: "2027-01-02T09:30:00Z", label: identitySplit, route: identityOfficialKey, state: "confirmed_alias", target: "fixture-late-model", rule: splitSecond.ID, reason: "model_unresolved", rateMissing: true},
+			{name: "S2 priced", at: "2027-01-02T11:00:00Z", label: identitySplit, route: identityOfficialKey, state: "confirmed_alias", target: "fixture-late-model", rule: splitSecond.ID, amount: "0.004800000"},
+			{name: "S2 endpoint unproven", at: "2027-01-02T11:30:00Z", label: identitySplit, route: apiKeyUnattributed, state: "display_name", reason: "model_mapping_unproven", detail: "route_not_covered", rule: splitSecond.ID},
+		}},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			injectPricingIdentities(t, fixture.entries...)
+			intervals := map[string]ModelIdentityInterval{}
+			for _, entry := range fixture.entries {
+				for _, interval := range entry.Intervals {
+					intervals[interval.ID] = interval
+				}
+			}
+			ctx := context.Background()
+			s := newIdentityPricingService(t, fixture.now)
+			if fixture.name == "A3-SPLIT" {
+				addIdentityPricingRates(t, s, "fixture-late-model", "2027-01-02T10:00:00Z", map[string]string{"input": "1", "cache_read": "0.1", "output": "4"})
+			}
+			execPricingSQL(t, s.Store, `INSERT INTO usage_runs(id,client,provider,multiplier,started_at,exact)
+VALUES(810,'codex','official','1','2026-08-12T00:00:00Z',1)`)
+			for _, tc := range fixture.cases {
+				session := tc.session
+				if session == "" {
+					session = "fixture-session"
+				}
+				seedReportEvent(t, s.Store, session, tc.event())
+				if tc.route.Endpoint == "official" {
+					if _, err := s.Store.Exec(ctx, `UPDATE usage_events SET run_id=810 WHERE session_id=? AND event_at=?`, session, tc.at); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			got, err := s.PriceInvocations(ctx, InvocationPricingFilter{Client: "codex", To: s.now()})
+			if err != nil || len(got.Invocations) != len(fixture.cases) {
+				t.Fatalf("read %d calls, want %d: %v", len(got.Invocations), len(fixture.cases), err)
+			}
+			byTime := make(map[string]InvocationPricing, len(got.Invocations))
+			for _, priced := range got.Invocations {
+				byTime[priced.EventAt] = priced
+			}
+			for _, tc := range fixture.cases {
+				t.Run(tc.name, func(t *testing.T) {
+					priced := byTime[tc.at]
+					assertIdentityInvocation(t, priced, tc)
+					if tc.session != "" && priced.SessionID != tc.session {
+						t.Fatalf("session = %q, want %q", priced.SessionID, tc.session)
+					}
+					if tc.state == "confirmed_alias" {
+						interval := intervals[tc.rule]
+						if priced.ModelResolution.EffectiveFrom != interval.From || priced.ModelResolution.EffectiveUntil != interval.To {
+							t.Fatalf("wrong confirmed interval: %+v, want [%s, %s)", priced.ModelResolution, interval.From, interval.To)
+						}
+					}
+					if tc.name == "P9" && !slices.Equal(priced.ModelResolution.Scope.IncludeChannels, []string{"api_key", "personal_subscription"}) {
+						t.Fatalf("scope channels = %v", priced.ModelResolution.Scope.IncludeChannels)
+					}
+				})
+			}
+		})
+	}
+}
+
+func addIdentityPricingRates(t *testing.T, s *Service, model, effective string, rates map[string]string) {
+	t.Helper()
+	raw := mustMarshal(t, catalog{Version: "fixture-price-" + model, SchemaVersion: 1, Currency: "USD", Models: map[string]modelPrice{
+		model: {Provider: "openai", EffectiveFrom: effective, Prices: rates},
+	}})
+	if err := s.ImportOfficialCatalog(context.Background(), raw, "https://developers.openai.com/api/docs/pricing"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIdentityResolutionRequiresPerResponseRouteEvidence(t *testing.T) {
+	const at = "2026-08-18T03:00:00Z"
+	acme := pricingIdentityAcme("gpt-5.4")
+	// Also allow personal subscriptions for this second entry, so the tests
+	// distinguish missing evidence from merely having the wrong channel.
+	either := pricingIdentityEntry("fixture-either",
+		pricingIdentityInterval("fixture-either", "gpt-5.4", acme.Intervals[0].From, acme.Intervals[0].To, "api_key", "personal_subscription"))
+	injectPricingIdentities(t, acme, either)
+	s := newIdentityPricingService(t, "2026-08-18T12:00:00Z")
+	read, err := s.openPricingRead(context.Background(), s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.tx.Rollback()
+	official := antigravityOfficialRoute()
+	unattributed := unattributedPricingRoute()
+	relay := eventAttribution{provider: "relay", quality: "exact", spendEligible: true, multiplier: "1"}
+	for _, test := range []struct {
+		name, label string
+		attr        eventAttribution
+		route       ModelResolutionRoute
+		chatGPT     bool
+		billing     PricingSubscription
+	}{
+		{"API key with endpoint unproven", identityAcme, unattributed, ModelResolutionRoute{Channel: "api_key", Attribution: "unattributed"}, false,
+			PricingSubscription{Channel: "api_key", Status: "metered", QuotaEligibility: "excluded", QuotaReason: "paid_channel", SubscriptionLongContext: "not_applicable"}},
+		{"third-party endpoint", identityAcme, relay, ModelResolutionRoute{Endpoint: "third_party", Channel: "api_key", Attribution: "exact"}, false,
+			PricingSubscription{Channel: "third_party", Status: "metered", QuotaEligibility: "excluded", QuotaReason: "paid_channel", SubscriptionLongContext: "not_applicable"}},
+		{"neither proven", identityAcme, unattributed, identityUnknownRoute, false,
+			PricingSubscription{Channel: "unknown", Status: "unknown", QuotaEligibility: "unknown", QuotaReason: "policy_unverified", SubscriptionLongContext: "unknown"}},
+		{"official subscription outside scope", identityAcme, official, identityOfficialSubscription, false,
+			PricingSubscription{Channel: "personal_subscription", Status: "included", QuotaEligibility: "eligible", QuotaReason: "included_observed", SubscriptionLongContext: "unknown"}},
+		{"official without credential", identityAcme, official, ModelResolutionRoute{Endpoint: "official", Attribution: "exact"}, false,
+			PricingSubscription{Channel: "personal_subscription", Status: "included", QuotaEligibility: "eligible", QuotaReason: "included_observed", SubscriptionLongContext: "unknown"}},
+		{"official inference does not match subscription scope", either.Label, official, ModelResolutionRoute{Endpoint: "official", Attribution: "exact"}, false,
+			PricingSubscription{Channel: "personal_subscription", Status: "included", QuotaEligibility: "eligible", QuotaReason: "included_observed", SubscriptionLongContext: "unknown"}},
+		{"ChatGPT marker does not match subscription scope", either.Label, official, ModelResolutionRoute{Endpoint: "official", Attribution: "exact"}, true,
+			PricingSubscription{Channel: "personal_subscription", Status: "included", QuotaEligibility: "eligible", QuotaReason: "included_observed", SubscriptionLongContext: "unknown"}},
+		{"ChatGPT marker alone still bills as subscription", either.Label, unattributed, identityUnknownRoute, true,
+			PricingSubscription{Channel: "personal_subscription", Status: "included", QuotaEligibility: "eligible", QuotaReason: "included_observed", SubscriptionLongContext: "unknown"}},
+		{"estimated official route", identityAcme, eventAttribution{provider: "official", quality: "estimated"}, ModelResolutionRoute{Channel: "api_key", Attribution: "estimated"}, false,
+			PricingSubscription{Channel: "api_key", Status: "metered", QuotaEligibility: "excluded", QuotaReason: "paid_channel", SubscriptionLongContext: "not_applicable"}},
+		{"untrusted relay", identityAcme, eventAttribution{provider: "relay", quality: "exact"}, ModelResolutionRoute{Channel: "api_key", Attribution: "exact"}, false,
+			PricingSubscription{Channel: "api_key", Status: "metered", QuotaEligibility: "excluded", QuotaReason: "paid_channel", SubscriptionLongContext: "not_applicable"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			channels := []string{"api_key"}
+			if test.label == either.Label {
+				channels = append(channels, "personal_subscription")
+			}
+			got := assertIdentityEvaluation(t, read, identityInvocationCase{at: at, label: test.label, route: test.route, chatGPT: test.chatGPT,
+				state: "display_name", reason: "model_mapping_unproven", detail: "route_not_covered", rule: "fixture." + test.label + ".gpt-5.4"}, test.attr)
+			if !slices.Equal(got.ModelResolution.Scope.IncludeChannels, channels) || !reflect.DeepEqual(got.Subscription, test.billing) {
+				t.Fatalf("scope=%+v subscription=%+v, want channels=%v subscription=%+v", got.ModelResolution.Scope, got.Subscription, channels, test.billing)
+			}
+		})
+	}
+}
+
+func TestIdentityResolutionPrecedenceAndMissingRates(t *testing.T) {
+	const unlisted = "fixture-unlisted-model"
+	for _, group := range []struct {
+		name, now string
+		entries   []ModelIdentityEntry
+		cases     []identityInvocationCase
+	}{
+		{"resolved target missing", "2026-08-18T12:00:00Z", []ModelIdentityEntry{pricingIdentityAcme(unlisted)}, []identityInvocationCase{
+			{name: "confirmed alias missing price", at: "2026-08-18T04:00:00Z", label: identityAcme, route: identityOfficialKey, state: "confirmed_alias",
+				target: unlisted, rule: "fixture.acme-route-alias.fixture-unlisted-model", reason: "model_unresolved", rateMissing: true},
+			{name: "unknown label", at: "2026-08-18T04:30:00Z", label: "fixture-mystery-model", route: identityOfficialKey, reason: "model_unresolved"},
+		}},
+		{"response facts", "2026-08-18T12:00:00Z", []ModelIdentityEntry{pricingIdentityAcme("gpt-5.4")}, []identityInvocationCase{
+			{name: "specific response", at: "2026-08-18T10:00:00Z", label: identityAcme, route: identityOfficialKey, actual: "gpt-5.4",
+				state: "response_fact", target: "gpt-5.4", amount: "0.014500000"},
+			{name: "next response does not inherit it", at: "2026-08-18T10:00:01Z", label: identityAcme, route: identityOfficialKey,
+				state: "display_name", reason: "model_mapping_unproven", detail: "outside_interval"},
+			{name: "specific response missing price", at: "2026-08-18T10:30:00Z", label: identityAcme, route: identityOfficialKey, actual: unlisted,
+				state: "response_fact", target: unlisted, reason: "model_unresolved", rateMissing: true},
+			{name: "specific response beats an applicable alias", at: "2026-08-18T04:00:01Z", label: identityAcme, route: identityOfficialKey, actual: unlisted,
+				state: "response_fact", target: unlisted, reason: "model_unresolved", rateMissing: true},
+			{name: "equal actual model is not mapped by label", at: "2026-08-18T04:00:02Z", label: identityAcme, route: identityOfficialKey, actual: identityAcme,
+				reason: "model_unresolved"},
+		}},
+		{"production table", "2026-10-07T00:00:00Z", nil, []identityInvocationCase{
+			{name: "production unproven", at: "2026-10-06T07:13:00Z", label: "codex-auto-review", route: identityOfficialKey,
+				state: "display_name", reason: "model_mapping_unproven", detail: "no_interval"},
+			{name: "free subscription", at: "2026-10-07T00:00:00Z", label: "codex-auto-review", activity: "guardian_approval", route: identityOfficialSubscription,
+				target: "codex-auto-review", amount: "0.000000000"},
+			{name: "free unknown route", at: "2026-10-07T00:00:00Z", label: "codex-auto-review", activity: "guardian_approval", route: identityUnknownRoute,
+				target: "codex-auto-review", amount: "0.000000000"},
+			{name: "free with response fact and no activity flag", at: "2026-10-07T00:00:00Z", label: "codex-auto-review", route: identityOfficialSubscription, actual: "gpt-5.4",
+				target: "gpt-5.4", amount: "0.000000000"},
+			{name: "response fact must not start free policy", at: "2026-10-07T00:00:00Z", label: "other-label", route: identityOfficialSubscription, actual: "codex-auto-review",
+				state: "response_fact", target: "codex-auto-review", reason: "model_unresolved", rateMissing: true},
+		}},
+	} {
+		t.Run(group.name, func(t *testing.T) {
+			if len(group.entries) != 0 {
+				injectPricingIdentities(t, group.entries...)
+			}
+			s := newIdentityPricingService(t, group.now)
+			read, err := s.openPricingRead(context.Background(), s.now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer read.tx.Rollback()
+			for _, tc := range group.cases {
+				t.Run(tc.name, func(t *testing.T) {
+					route := unattributedPricingRoute()
+					if tc.route.Endpoint == "official" {
+						route = antigravityOfficialRoute()
+					}
+					got := assertIdentityEvaluation(t, read, tc, route)
+					if tc.amount == "0.000000000" {
+						channel := tc.route.Channel
+						if channel == "" {
+							channel = "unknown"
+						}
+						want := PricingSubscription{Channel: channel, Status: "free_activity", Activity: "guardian_approval",
+							QuotaEligibility: "excluded", QuotaReason: "guardian_free", PolicyID: "openai.codex.guardian.free.2026-10-06", SubscriptionLongContext: "not_applicable"}
+						if !reflect.DeepEqual(got.Subscription, want) || len(got.Components) != 0 {
+							t.Fatalf("free pricing = %+v, want %+v without priced components", got, want)
+						}
+						call := quotaCall(got, pricingTime(tc.at), route)
+						if call.Eligibility != quota.EligibilityExcluded || !call.PriceComplete || call.Amount != tc.amount {
+							t.Fatalf("free pricing did not carry through to quota valuation: %+v", call)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestIdentityResolutionCatalogPrecedenceAndEntryValidation(t *testing.T) {
+	const at = "2026-08-18T03:00:00Z"
+	acme := pricingIdentityAcme("gpt-5.4")
+	experimental := pricingIdentityEntry("fixture-experimental")
+	experimental.State = ModelIdentityStateExperimental
+	injectPricingIdentities(t, acme, experimental)
+	s := newIdentityPricingService(t, "2026-08-18T12:00:00Z")
+	addIdentityPricingRates(t, s, identityAcme, "2026-08-18T02:00:00Z", map[string]string{"input": "2", "cache_read": "0.5", "output": "4"})
+	read, err := s.openPricingRead(context.Background(), s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.tx.Rollback()
+	official := antigravityOfficialRoute()
+	t.Run("direct price wins", func(t *testing.T) {
+		assertIdentityEvaluation(t, read, identityInvocationCase{at: at, label: identityAcme,
+			route: identityOfficialKey, amount: "0.010000000", target: identityAcme}, official)
+	})
+	t.Run("experimental", func(t *testing.T) {
+		assertIdentityEvaluation(t, read, identityInvocationCase{at: at, label: experimental.Label,
+			route: identityOfficialKey, state: "experimental", reason: "model_experimental"}, official)
+	})
+	t.Run("client must match", func(t *testing.T) {
+		event := claudePricingEvent(experimental.Label, at, 1000, 0, 0, 0, 0, 0)
+		got := read.evaluate(event, pricingTime(at), official)
+		assertIdentityInvocation(t, got, identityInvocationCase{at: at, label: experimental.Label, reason: "model_unresolved"})
+	})
+	t.Run("overlapping intervals", func(t *testing.T) {
+		acme.Intervals = append(acme.Intervals,
+			pricingIdentityInterval(identityAcme, "gpt-5.6-luna", "2026-08-18T05:00:00Z", "2026-08-18T07:00:00Z", "api_key"))
+		table := ModelIdentityTable{SchemaVersion: 1, Entries: []ModelIdentityEntry{acme}}
+		if _, err := DecodeModelIdentities(marshalIdentityTable(t, table)); err == nil || !strings.Contains(err.Error(), "overlap") {
+			t.Fatalf("overlapping identity intervals: %v", err)
+		}
+	})
+}
+
+func TestIdentityResolutionUsesTargetPricingPolicies(t *testing.T) {
+	const at = "2026-11-30T10:00:00Z"
+	const label = "fixture-policy-alias"
+	const target = "gpt-6.1-sol"
+	interval := pricingIdentityInterval(label, target, "2026-11-01T00:00:00Z", "2027-01-01T00:00:00Z", "personal_subscription", "api_key")
+	injectPricingIdentities(t, pricingIdentityEntry(label, interval))
+	s := newIdentityPricingService(t, "2026-11-30T20:00:00Z")
+	read, err := s.openPricingRead(context.Background(), s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.tx.Rollback()
+	for _, tc := range []struct {
+		channel, tier, context, amount string
+		relief                         bool
+	}{
+		{"personal_subscription", "standard", "standard", "0.600000000", true},
+		{"personal_subscription", "fast", "standard", "1.500000000", true},
+		{"api_key", "standard", "long", "1.200000000", false},
+	} {
+		t.Run(tc.channel+"/"+tc.tier, func(t *testing.T) {
+			event := codexPricingEvent(label, at, 300_000, 0, 0, 0)
+			event.Facts.ExecutedTier = tc.tier
+			event.Facts.Pricing.Channel = tc.channel
+			official := antigravityOfficialRoute()
+			got := read.evaluate(event, pricingTime(at), official)
+			assertIdentityInvocation(t, got, identityInvocationCase{at: at, label: label, state: "confirmed_alias", target: target,
+				route: ModelResolutionRoute{Endpoint: "official", Channel: tc.channel, Attribution: "exact"}, rule: interval.ID, amount: tc.amount})
+			if got.ContextTier != tc.context || (got.Subscription.SubscriptionLongContext == "exempt") != tc.relief ||
+				(got.Subscription.SpeedPolicy != nil) != (tc.tier == "fast") {
+				t.Fatalf("target policies: tier=%s context=%s subscription=%+v", tc.tier, got.ContextTier, got.Subscription)
+			}
+			if len(got.Components) != 1 || got.Components[0].SourceURL == "" || got.Components[0].RuleID == "" {
+				t.Fatalf("target component provenance = %+v", got.Components)
+			}
+		})
+	}
+}
+
+func TestIdentityResolutionDiagnosticsUsesTheSameReadRoute(t *testing.T) {
+	acme := pricingIdentityAcme("gpt-5.4")
+	injectPricingIdentities(t, acme)
+	for _, tier := range []struct{ name, amount string }{{"standard", "0.014500000"}, {"fast", "0.029000000"}} {
+		t.Run(tier.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := newIdentityPricingService(t, "2026-08-18T12:00:00Z")
+			tc := identityInvocationCase{at: "2026-08-18T02:00:00Z", label: identityAcme, tier: tier.name, route: identityOfficialKey,
+				state: "confirmed_alias", rule: acme.Intervals[0].ID, target: "gpt-5.4", amount: tier.amount}
+			seedReportEvent(t, s.Store, "alias", tc.event())
+			blank := codexPricingEvent("", "2026-08-18T03:00:00Z", 1000, 0, 0, 0)
+			blank.Facts.Pricing.ActualModel = "fixture-unlisted-model"
+			seedReportEvent(t, s.Store, "no-model", blank)
+			run := func(want identityInvocationCase, unpriced int) {
+				t.Helper()
+				detail, err := s.PriceInvocations(ctx, InvocationPricingFilter{SessionID: "alias"})
+				if err != nil || len(detail.Invocations) != 1 {
+					t.Fatalf("detail = %+v, %v", detail, err)
+				}
+				assertIdentityInvocation(t, detail.Invocations[0], want)
+				if detail.Invocations[0].ExecutedTier != tier.name {
+					t.Fatalf("executed tier = %q, want %q", detail.Invocations[0].ExecutedTier, tier.name)
+				}
+				bad, missing, notRecorded, err := s.PriceDiagnostics(ctx)
+				if err != nil || bad != 0 || missing != unpriced || notRecorded != 1 {
+					t.Fatalf("diagnostics provenance=%d unpriced=%d no-model=%d, want 0/%d/1: %v", bad, missing, notRecorded, unpriced, err)
+				}
+			}
+			unproven := tc
+			unproven.route = ModelResolutionRoute{Channel: "api_key", Attribution: "unattributed"}
+			unproven.state, unproven.reason, unproven.detail = "display_name", "model_mapping_unproven", "route_not_covered"
+			unproven.target, unproven.amount = "", ""
+			run(unproven, 1)
+			execPricingSQL(t, s.Store, `INSERT INTO usage_runs(id,client,provider,multiplier,started_at,exact)
+VALUES(811,'codex','official','1','2026-08-18T01:00:00Z',1);
+UPDATE usage_events SET run_id=811 WHERE session_id='alias'`)
+			run(tc, 0)
+		})
+	}
 }
 
 func TestModelsDevContextAndCursorUseRequestFacts(t *testing.T) {

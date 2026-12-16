@@ -3,6 +3,7 @@ import { WarningCircle } from "@phosphor-icons/react";
 import { Card, Line, MiddleText, ModelRows, More, Note } from "./Breakdown.jsx";
 import { breakdownParams, coverageText, percentText, shareOf } from "./breakdownCases.js";
 import { catalogs } from "./i18n.js";
+import { hoverReasonCodes } from "./pricingBasis.js";
 import { moneyText } from "./money.js";
 
 const QUALITY_TONE = { determinable: "good", inferred: "model-b", unattributed: "warn" };
@@ -95,6 +96,8 @@ function Coverage({ coverage, lang, dict }) {
 }
 
 // 归因：只讲金额。归得准不准、钱在哪个服务商、哪个模型、有多少算得出来。
+// 悬停的原因行：有映射的标签，其余未证实调用改用「其余调用」的句子；目标缺价已由映射行说明，不再重复「没有价格」。
+
 export function AttributionPanel({ data, lang, state, width }) {
   const dict = catalogs[lang];
   const panel = dict.breakdown.panel;
@@ -147,7 +150,11 @@ export function AttributionPanel({ data, lang, state, width }) {
               share,
               bar: shared,
               shareLabel: narrow || !shared ? null : percentText(share, lang),
-              hint: [share == null ? panel.hintMoney(value) : panel.hintMoney(value, percentText(share, lang)), ...item.reasons.map((reason) => panel.hintReasons[reason])],
+              hint: [
+                share == null ? panel.hintMoney(value) : panel.hintMoney(value, percentText(share, lang)),
+                ...(item.mappings ? panel.hintMappings(item.mappings, item.refYear) : []),
+                ...hoverReasonCodes(item).map((reason) => panel.hintReasons[reason]),
+              ],
             };
           }}
         />

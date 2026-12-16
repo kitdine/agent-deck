@@ -28,10 +28,11 @@ const (
 )
 
 type terminalDetailField struct {
-	label    string
-	value    string
-	role     terminalDetailRole
-	priority int
+	label        string
+	value        string
+	continuation string
+	role         terminalDetailRole
+	priority     int
 }
 
 type terminalDetailNote struct {
@@ -109,6 +110,7 @@ func normalizeTerminalDetail(detail terminalDetailModel) terminalDetailModel {
 	for _, field := range detail.fields {
 		field.label = strings.ToUpper(strings.TrimSpace(terminaloutput.SanitizeTerminalCell(field.label)))
 		field.value = strings.TrimSpace(terminaloutput.SanitizeTerminalCell(field.value))
+		field.continuation = strings.TrimSpace(terminaloutput.SanitizeTerminalCell(field.continuation))
 		if field.label == "" || field.value == "" {
 			continue
 		}
@@ -198,13 +200,13 @@ func renderTerminalDetailField(field terminalDetailField, width, labelWidth int,
 		for _, labelLine := range terminalDetailWrap(field.label, max(1, width-2)) {
 			lines = append(lines, statsFit("  "+p.style(labelLine, usageColorInfo), width))
 		}
-		for _, valueLine := range terminalDetailWrap(field.value, max(1, width-4)) {
+		for _, valueLine := range field.wrappedValue(max(1, width-4)) {
 			lines = append(lines, statsFit("    "+p.style(valueLine, terminalDetailRoleColor(field.role)), width))
 		}
 		return lines
 	}
 	valueWidth := max(1, width-labelWidth-4)
-	wrapped := terminalDetailWrap(field.value, valueWidth)
+	wrapped := field.wrappedValue(valueWidth)
 	if len(wrapped) == 0 {
 		return nil
 	}
@@ -213,6 +215,14 @@ func renderTerminalDetailField(field terminalDetailField, width, labelWidth int,
 	continuation := strings.Repeat(" ", labelWidth+4)
 	for _, line := range wrapped[1:] {
 		lines = append(lines, statsFit(continuation+p.style(line, terminalDetailRoleColor(field.role)), width))
+	}
+	return lines
+}
+
+func (field terminalDetailField) wrappedValue(width int) []string {
+	lines := terminalDetailWrap(field.value, width)
+	if field.continuation != "" {
+		lines = append(lines, terminalDetailWrap(field.continuation, width)...)
 	}
 	return lines
 }

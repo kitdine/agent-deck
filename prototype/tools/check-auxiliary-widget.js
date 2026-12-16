@@ -11,7 +11,7 @@
   test(`${state}/${scope} existing count surfaces only`,nodes.length===2&&!document.querySelector('.widget-medium [data-aw-count]'));
   for(const node of nodes){const today=node.dataset.awPeriod==='today';const unavailable=['legacy','defaultUnknown','malformed','selectionMismatch','unknownScope'].includes(state);
    if(unavailable)test(`${state}/${scope} unavailable`,node.dataset.awScope==='unavailable'&&!/\d/.test(node.textContent));
-   else{const expected=state==='empty'?0:state==='unknown'?(scope==='auxiliary'?0:today?4:6):({work:today?3:4,auxiliary:today?1:2,all:today?4:6})[scope];test(`${state}/${scope}/${node.dataset.awPeriod} count`,node.dataset.awScope===scope&&new RegExp(` ${expected} (会话|sessions) · `).test(node.textContent));test(`${state}/${scope} unknown`,state!=='partial'||scope==='auxiliary'||node.textContent.endsWith('—'));}
+   else{const expected=state==='empty'?0:state==='unknown'?(scope==='auxiliary'?0:today?4:6):({work:today?3:4,auxiliary:today?1:2,all:today?4:6})[scope];test(`${state}/${scope}/${node.dataset.awPeriod} count`,node.dataset.awScope===scope&&new RegExp(` ${expected} (会话|${expected===1?'session':'sessions'}) · `).test(node.textContent));test(`${state}/${scope} unknown`,state!=='partial'||scope==='auxiliary'||node.textContent.endsWith('—'));}
   }
   for(const card of document.querySelectorAll('.widget'))test(`${state}/${scope}/${card.className} bounds`,Array.from(card.querySelectorAll('*')).every(x=>!x.clientWidth||(x.scrollWidth<=x.clientWidth+1&&x.scrollHeight<=x.clientHeight+1)));
   const shown=countText();await select('[data-aw-default]',scope==='work'?'auxiliary':'work');test(`${state}/${scope} default cannot relabel snapshot`,JSON.stringify(countText())===JSON.stringify(shown));

@@ -76,7 +76,7 @@ function ProjectRow({row,index,lang}){
   const t=(a,b)=>lang==='zh'?a:b;
   const name=projectLabel(row.key,lang);
   const [text,clipped]=useClipped(name);
-  const lines=[clipped?name:null,row.missing>0?t(`${row.missing} 个会话没有时长记录，未计入`,`${row.missing} sessions have no recorded duration and are not counted`):null].filter(Boolean);
+  const lines=[clipped?name:null,row.missing>0?t(`${row.missing} 个会话没有时长记录，未计入`,row.missing===1?'1 session has no recorded duration and is not counted':`${row.missing} sessions have no recorded duration and are not counted`):null].filter(Boolean);
   return <Hint as="div" id={`project-${index}`} className="asc-project" role="group" label={name} lines={lines}>
     <b ref={text}>{name}</b>
     <span>{t(`${row.sessions} 会话`,`${row.sessions} ${row.sessions===1?'session':'sessions'}`)}</span>
@@ -93,7 +93,7 @@ function ProjectList({view,lang}){
   return <div className="card asc-projects" data-asc-projects>
     <div className="card-head"><span>{t('按项目','By project')}</span></div>
     {rows.map((row,index)=><ProjectRow key={row.key} row={row} index={index} lang={lang}/>)}
-    {open&&view.more_projects>0&&<p className="asc-rest">{t(`还有 ${view.more_projects} 个项目`,`${view.more_projects} more projects`)}</p>}
+    {open&&view.more_projects>0&&<p className="asc-rest">{t(`还有 ${view.more_projects} 个项目`,view.more_projects===1?'1 more project':`${view.more_projects} more projects`)}</p>}
     {view.projects.length>SHOWN&&<button type="button" className="bd-more" aria-expanded={open} onClick={()=>setOpen(!open)}>{open?t('收起','Show less'):t(`另有 ${rest} 项`,`and ${rest} more`)}{open?<CaretUp size={11}/>:<CaretDown size={11}/>}</button>}
   </div>;
 }
@@ -162,7 +162,7 @@ export function AuxiliarySessions({lang,client,period,scope,onScope,scenario,ret
   const notice={stale:t('上次的会话数据','Previous session data')+` · ${view?formatSnapshotTime(view.generated_at,lang):''}`,loading:t(`正在读取${labels.auxiliary}…`,`Loading ${labels.auxiliary}…`),failed:t(`${labels.auxiliary}读取失败，仍显示${labels[scope]}`,`${labels.auxiliary} could not load; still showing ${labels[scope]}`),unavailable:t('会话数据不可用','Session data unavailable')}[noticeState];
   const originNote={unknown:t('来源未确认的会话暂归工作','Sessions with unconfirmed origin stay in Work'),partial:t('部分会话缺少来源信息，暂归工作','Some origin metadata is missing; those sessions stay in Work'),override:t('含手动分类的会话','Includes manually classified sessions'),sourceUnavailable:t('来源信息不可用，未确认的会话暂归工作','Origin metadata unavailable; unconfirmed sessions stay in Work'),inputMismatch:t('来源与会话不同代，未用于隐藏会话','Origin does not match this generation; nothing is hidden by it')}[state];
   const scopeHint=[t('只筛选会话与工作信号，用量和费用始终含全部会话','Filters sessions and work signals only. Usage and cost always include every session.'),t('项目数按当前范围去重','Projects are distinct within this scope'),
-    originNote??(unknown>0?t(`${unknown} 个会话来源未确认，暂归工作`,`${unknown} sessions with unconfirmed origin stay in Work`):null)].filter(Boolean);
+    originNote??(unknown>0?t(`${unknown} 个会话来源未确认，暂归工作`,unknown===1?'1 session with unconfirmed origin stays in Work':`${unknown} sessions with unconfirmed origin stay in Work`):null)].filter(Boolean);
   // 与产品的原因词条逐字相同，键是 wire 的 reason_code。
   const reasonText={default_work:t('默认归为工作','Work by default'),maintenance_origin:t('已识别的后台维护来源','Recognized background maintenance origin'),origin_metadata_missing:t('等待自动分类','Waiting for automatic classification'),task_child_unconfirmed:t('任务用途尚未确认；会话保留在工作中','Task purpose unconfirmed; retained in Work'),origin_source_unavailable:t('增强来源暂不可读；会话保留在工作中','Enhancement unavailable; sessions remain in Work'),origin_input_mismatch:t('分类证据与来源代次不匹配','Origin evidence does not match source generation')};
   const open=(item)=>{origin.current={id:item.id,scrollTop:area()?.scrollTop??0};setDetail(item);};
@@ -172,7 +172,7 @@ export function AuxiliarySessions({lang,client,period,scope,onScope,scenario,ret
   const stats=[
     {id:'sessions',label:t('会话','Sessions'),value:String(view.counts.sessions)},
     {id:'projects',label:t('项目','Projects'),value:String(view.counts.projects)},
-    {id:'duration',label:t('时长','Duration'),value:minutes===null?'—':`${missing>0?'≈':''}${spanText(minutes)}`,hint:missing>0?[t(`${missing} 个会话没有时长记录，未计入`,`${missing} sessions have no recorded duration and are not counted`)]:null},
+    {id:'duration',label:t('时长','Duration'),value:minutes===null?'—':`${missing>0?'≈':''}${spanText(minutes)}`,hint:missing>0?[t(`${missing} 个会话没有时长记录，未计入`,missing===1?'1 session has no recorded duration and is not counted':`${missing} sessions have no recorded duration and are not counted`)]:null},
   ];
   return <section ref={root} className="panel asc-panel" data-asc-state={state} data-asc-scope={scope} data-asc-publication={view.publication_id} onKeyDown={e=>{if(e.key==='Escape'&&detail){e.stopPropagation();close();}}}>
     <div className="asc-bar">

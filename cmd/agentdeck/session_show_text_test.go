@@ -128,7 +128,7 @@ func TestRenderSessionShowTextExplainsActivityAndInvocationDetails(t *testing.T)
 	}
 	text := output.String()
 	for _, want := range []string{
-		"SUMMARY", "1 calls", "1 completed", "BY TOOL", "Read 1", "CALL 1", "1.25s (1,250 ms)",
+		"SUMMARY", "1 call · 1 completed", "BY TOOL", "Read 1", "CALL 1", "1.25s (1,250 ms)",
 		"TOKENS", "PRIMARY TOKENS", "input 1,200", "cached input 200", "CACHE TOKENS", "read 70", "write 5m 13", "write 1h 17",
 		"PROVIDER COST", "0.125000000 (partial)", "PRICING", "partial", "UNPRICED", "output_tokens", "WARNINGS", "historical attribution",
 		"INVOCATION #1", "Sequence numbers are chronological usage positions, not conversation turns.",

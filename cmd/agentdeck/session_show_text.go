@@ -161,8 +161,8 @@ func sessionShowActivitySummaryLines(summary *session.ActivitySummary, width int
 		average = sessionShowMilliseconds(*summary.AverageDurationMS)
 	}
 	lines := sessionShowFieldLines("SUMMARY", fmt.Sprintf(
-		"%s calls · %s completed · %s failed · %s incomplete",
-		groupedInt(int64(summary.Total)),
+		"%s · %s completed · %s failed · %s incomplete",
+		signalCount(int64(summary.Total), "call"),
 		groupedInt(int64(summary.Completed)),
 		groupedInt(int64(summary.Failed)),
 		groupedInt(int64(summary.Incomplete)),
@@ -502,12 +502,28 @@ func sessionShowPricingFieldLines(field priceTextField, width int) []string {
 }
 
 func sessionShowPricingFieldLinesWithCase(field priceTextField, width int, preserveCase bool) []string {
-	if width < 40 || statsVisibleWidth(field.label) <= min(16, max(10, width/5)) {
-		return sessionShowFieldLinesWithCase(field.label, field.value, width, preserveCase)
+	value, evidence := field.valueAndContinuation()
+	labelWidth := min(16, max(10, width/5))
+	indent := labelWidth + 4
+	var lines []string
+	switch {
+	case width < 40:
+		indent = min(2, max(0, width-1))
+		lines = sessionShowFieldLinesWithCase(field.label, value, width, preserveCase)
+	case statsVisibleWidth(field.label) <= labelWidth:
+		lines = sessionShowFieldLinesWithCase(field.label, value, width, preserveCase)
+	default:
+		indent = 4
+		lines = []string{"  " + sessionShowFit(sessionShowSafe(field.label), width-2)}
+		for _, line := range sessionShowWrap(value, width-indent) {
+			lines = append(lines, "    "+line)
+		}
 	}
-	lines := []string{"  " + sessionShowFit(sessionShowSafe(field.label), width-2)}
-	for _, line := range sessionShowWrap(field.value, width-4) {
-		lines = append(lines, "    "+line)
+	if evidence != "" {
+		prefix := strings.Repeat(" ", indent)
+		for _, line := range sessionShowWrap(evidence, width-indent) {
+			lines = append(lines, prefix+line)
+		}
 	}
 	return lines
 }

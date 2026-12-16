@@ -969,6 +969,10 @@ button.hint-icon {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.popover:not(.narrow) .stat-grid[data-fit-last] {
+  grid-template-columns: repeat(3, minmax(0, 1fr)) max-content;
+}
+
 .stat-grid > div {
   display: flex;
   flex-direction: column;
@@ -1353,6 +1357,20 @@ button.hint-icon {
   border-bottom: 0;
 }
 
+.health-check-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.health-check-count {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+
 /* 展开的检查行：因由与恢复各占一行，缩进对齐行首，散文而非等宽 */
 .list-row.expanded {
   grid-template-rows: auto auto;
@@ -1429,6 +1447,30 @@ button.hint-icon {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+/* 「N 项检查正常」折叠行：与检查行同一网格，收起时是卡片最后一行，不画底线 */
+.list-row.health-fold {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.list-row.health-fold[aria-expanded="false"] {
+  border-bottom: 0;
+}
+
+.list-row.health-fold strong {
+  display: flex;
+  justify-content: flex-end;
+  color: var(--dim);
 }
 
 .detail-head {

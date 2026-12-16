@@ -1,0 +1,5 @@
+CATALOG AGE       unknown · the last online confirmation (2027-02-01 00:00:00 UTC) is later than this Mac's clock
+CONFIRMED ONLINE  2027-02-01 00:00:00 UTC · price update download
+FIRST SEEN        2027-02-01 00:00:00 UTC
+LAST UPDATE       succeeded 2027-02-01 00:00:00 UTC · download
+Check the system clock, then run `agentdeck price update`.

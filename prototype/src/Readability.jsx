@@ -8,7 +8,7 @@ import { vendorLabel, quotaMeta } from "./data.js";
 import { catalogs, formatCost, formatDate, formatTokens, spokenMaskedEmail } from "./i18n.js";
 import { quotaPercent } from "./quotaPercent.js";
 import {
-  DEFAULT_QUOTA_CONFIG, METRICS, REAL_CLIENTS, barReading, comparisonRow, comparisonScale, editorOptions, groupWindows, pairable, planBlocks, planColumn, planMedium,
+  DEFAULT_QUOTA_CONFIG, METRICS, REAL_CLIENTS, barReading, comparisonCoverageTitle, comparisonRow, comparisonScale, editorOptions, groupWindows, pairable, planBlocks, planColumn, planMedium,
   resolveExtraLargeClients, resolveLargeClients, resolveSingleClient, variantBelowTarget,
 } from "./readability.js";
 import {
@@ -51,7 +51,7 @@ const COPY = {
     compare: {
       title: "客户端对比", question: "谁用得多、花得多？", client: "客户端", tokens: "Token", amount: "金额", coverage: "计价覆盖", trend: "走势与高峰",
       scale: "三端共用刻度", sameSnapshot: "三端取自同一份快照", incomplete: "不完整", noEstimate: "无估价", pricingUnavailable: "计价不可用",
-      noDenominator: "无需计价的调用", priced: (priced, total) => (priced === total ? "全部已计价" : `${total - priced} 次未计价`), pricedFull: (priced, total) => `${total} 次调用中 ${priced} 次已计价`, peak: (label) => `高峰 ${label}`,
+      noDenominator: "无需计价的调用", priced: (priced, total) => (priced === total ? "全部已计价" : `${total - priced} 次未计价`), peak: (label) => `高峰 ${label}`,
       noSeries: "无走势数据", noActivity: "无活动", unavailable: "该端用量数据不可用", stale: "已过期",
       reasons: { noScope: "快照未提供这一端", familyUnavailable: "数据未读到", periodMissing: "所选时段没有数据项" },
       hour: (hour) => `${hour}时`, updated: (minutes) => `${minutes} 分钟前更新`,
@@ -82,7 +82,7 @@ const COPY = {
     compare: {
       title: "Client comparison", question: "Who used and spent the most?", client: "Client", tokens: "Tokens", amount: "Amount", coverage: "Pricing coverage", trend: "Trend and peak",
       scale: "same scale", sameSnapshot: "All three from one snapshot", incomplete: "incomplete", noEstimate: "no estimate", pricingUnavailable: "no pricing data",
-      noDenominator: "Nothing to price", priced: (priced, total) => (priced === total ? "All priced" : `${total - priced} unpriced`), pricedFull: (priced, total) => `${priced} of ${total} calls priced`, peak: (label) => `Peak ${label}`,
+      noDenominator: "Nothing to price", priced: (priced, total) => (priced === total ? "All priced" : `${total - priced} unpriced`), peak: (label) => `Peak ${label}`,
       noSeries: "No trend data", noActivity: "No activity", unavailable: "Usage data unavailable for this client", stale: "Stale",
       reasons: { noScope: "Not in this snapshot", familyUnavailable: "Data not read", periodMissing: "No entry for this period" },
       hour: (hour) => `${String(hour).padStart(2, "0")}:00`, updated: (minutes) => `Updated ${minutes}m ago`,
@@ -500,7 +500,7 @@ export function CompareCard({ sampleKey, lang }) {
                     <>
                       <ReadPercent value={row.coverage.value} format={quotaPercent} lang={lang} as="b" />
                       <ReadTrack value={row.coverage.value} tone="good" />
-                      <small title={copy.pricedFull(row.coverage.priced, row.coverage.total)}>{copy.priced(row.coverage.priced, row.coverage.total)}</small>
+                      <small title={comparisonCoverageTitle(row.coverage.priced, row.coverage.total, lang)}>{copy.priced(row.coverage.priced, row.coverage.total)}</small>
                     </>
                   )}
                   {row.coverage.kind !== "percent" && <>

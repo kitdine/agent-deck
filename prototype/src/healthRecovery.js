@@ -1,6 +1,10 @@
 // health-recovery's prototype contract is shared by the menu-bar and CLI
 // surfaces. Keep stable resource/reason/action tokens here so the specimens
 // cannot drift while still looking individually plausible.
+import { PRICE_HEALTH_ROWS, priceDoctorJson, priceDoctorText } from "./priceFreshnessHealth.js";
+
+const PRICE_HEALTH_STATES = Object.keys(PRICE_HEALTH_ROWS);
+
 export const HEALTH_RECOVERY_STATES = [
   "baseline",
   "stateLive",
@@ -11,7 +15,12 @@ export const HEALTH_RECOVERY_STATES = [
   "discoveryFailed",
   "syncIncomplete",
   "combined",
+  // codex-auto-review-pricing（B1）：价目表时效。行由 priceFreshnessHealth.js 的同一规则生成；只点小点，不出横条。
+  ...PRICE_HEALTH_STATES,
 ];
+
+// 这些状态是警告或正常，但没有要用户立刻处理的事，所以不出横条，只在页脚健康图标上点小点。
+export const HEALTH_DOT_ONLY = ["stateLive", "scanLive", ...PRICE_HEALTH_STATES];
 
 const healthyChecks = [
   { name: "state_permissions", status: "ok" },
@@ -108,6 +117,8 @@ export const HEALTH_RECOVERY = {
     },
   ]),
   combined: health([stateLive, extensionStale]),
+  // 全部正常时 doctor 的汇总状态是 healthy；共享 health() 只为有问题的状态设计，这里按行的状态改正。
+  ...Object.fromEntries(Object.entries(PRICE_HEALTH_ROWS).map(([state, row]) => [state, row.status === "ok" ? { ...health([row]), status: "healthy" } : health([row])])),
 };
 
 const jsonEnvelope = (command, details, message) => JSON.stringify({
@@ -164,6 +175,7 @@ export const CLI_HEALTH_RECOVERY = {
       details: { resource: "extension_inventory", reason: "extension_fingerprint_update_failed", action_kind: "diagnose", recovery_command: null, inventory_committed: true },
     }, "AgentDeck extension inventory was updated, but its scan fingerprint was not."),
   },
+  ...Object.fromEntries(Object.entries(PRICE_HEALTH_ROWS).map(([state, row]) => [state, { command: "agentdeck doctor", text: priceDoctorText(row), json: JSON.stringify(priceDoctorJson(row), null, 2) }])),
   combined: {
     command: "agentdeck doctor --full",
     text: `status: warning\nmode: full\nwarnings: 2\nerrors: 0\nstate_lock: warning (lock_live)\n  next: Let the current state operation finish, then retry the failed command.\nextensions: warning (extension_stale_inventory; count=1)\n  recovery: agentdeck extension scan\n  effect: Updates AgentDeck's derived extension inventory and extension scan fingerprint only; does not modify native client configuration.`,
