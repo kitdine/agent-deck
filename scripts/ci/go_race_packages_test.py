@@ -56,6 +56,17 @@ class GoRacePackagesTest(unittest.TestCase):
                 self.assertFalse(store[0]["filtered"])
                 self.assertLess(max(weights) - min(weights), 800)
 
+    def test_measured_linux_weights_only_change_linux_batches(self):
+        usage = race.PACKAGE_PREFIX + "internal/usage"
+        tests = {usage: [f"Test{i}" for i in range(60)],
+                 **{f"other/package{i}": ["TestOnly"] for i in range(8)}}
+        for linux_ci, expected in ((True, 6), (False, 3)):
+            with self.subTest(linux_ci=linux_ci):
+                shards, _ = race.make_shards(tests, 8, linux_ci=linux_ci, workers=2)
+                batches = [b for shard in shards for b in shard if b["package"] == usage]
+                self.assertEqual(len(batches), expected)
+                self.assertCountEqual([name for b in batches for name in b["tests"]], tests[usage])
+
     def test_partitions_reject_missing_duplicate_and_empty_inventory(self):
         inventory = {"example.test/one": ["TestRed", "TestBlue"]}
         just_red = batch("example.test/one", "TestRed")
@@ -162,6 +173,7 @@ class GoRacePackagesTest(unittest.TestCase):
                   mock.patch.dict(os.environ, {"RACE_PLAN": json.dumps(manifest)}),
                   mock.patch.object(race, "context", return_value=build),
                   mock.patch.object(race, "output") as output,
+                  mock.patch.object(race, "report_linux_skips") as report_skips,
                   mock.patch.object(race, "execute", side_effect=execution_error) as execute):
                 if execution_error or selected != manifest["shard"]:
                     with self.assertRaises(SystemExit) as error:
@@ -174,6 +186,10 @@ class GoRacePackagesTest(unittest.TestCase):
                     race.main()
                     self.assertEqual(execute.call_args.args[1:], (manifest["batches"], 2))
                     output.assert_called_once_with("shard_1", "success")
+                if selected == manifest["shard"]:
+                    report_skips.assert_called_once_with(execute.call_args.args[0])
+                else:
+                    report_skips.assert_not_called()
 
     def test_parallel_batch_logs_are_independent_and_compile_failure_propagates(self):
         first, second = "example.test/one", "example.test/two"
@@ -235,6 +251,25 @@ class GoRacePackagesTest(unittest.TestCase):
             slowest = timing.split("Slowest 10 completed top-level race tests:\n", 1)[1].splitlines()
             self.assertEqual([int(line.split(".")[0]) for line in slowest], list(range(14, 4, -1)))
             self.assertIn("example.test/two.Test13", slowest[1])
+
+    def test_linux_skip_report_includes_passing_batches_and_subtest_reasons(self):
+        package = "example.test/shell"
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            records = [
+                dict(case(package, "TestShells/fish", "output"), Output="    shell_test.go:78: fish not installed\n"),
+                case(package, "TestShells/fish", "skip"),
+                dict(case(package, "TestShells/bash", "output"), Output="    shell_test.go:82: bash setup\n"),
+                case(package, "TestShells/bash", "pass"),
+                case(package, action="pass"),
+            ]
+            (directory / "batch-0.jsonl").write_text("".join(f"{json.dumps(record)}\n" for record in records))
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                race.report_linux_skips(directory)
+            summary = stderr.getvalue()
+            self.assertIn("Skipped Linux race tests: 1", summary)
+            self.assertIn("example.test/shell.TestShells/fish — shell_test.go:78: fish not installed", summary)
+            self.assertNotIn("bash setup", summary)
 
     def test_two_failed_batches_replay_in_order_after_all_batches_finish(self):
         first = subprocess.CalledProcessError(7, "go test")

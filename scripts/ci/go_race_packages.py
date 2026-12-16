@@ -37,6 +37,40 @@ PACKAGE_WEIGHTS = {
     "internal/platform": 14,
     "tools/genprices": 12,
 }
+# Runner seconds from Linux CI run 49866474351, rounded up after summing
+# completed batches for each package. Release preflight keeps the Mac weights.
+LINUX_PACKAGE_WEIGHTS = {
+    "internal/usage": 3178,
+    "cmd/agentdeck": 2874,
+    "internal/quota": 1605,
+    "internal/backup": 1205,
+    "internal/scanruntime": 962,
+    "internal/store": 728,
+    "internal/desktop": 504,
+    "cmd/agentdeck-perf": 385,
+    "internal/session": 220,
+    "internal/provider": 194,
+    "internal/sessionorigin": 186,
+    "internal/telemetry": 93,
+    "internal/doctor": 77,
+    "internal/extension": 69,
+    "internal/ingest": 37,
+    "internal/installation": 23,
+    "internal/platform": 14,
+    "tools/genprices": 11,
+    "internal/perftrace": 3,
+    "internal/sessionorigin/adapters/claudemem": 3,
+    "internal/activity": 3,
+    "internal/usagehook": 2,
+    "internal/watch": 2,
+    "internal/shellconfig": 2,
+    "internal/credentialvault": 2,
+    "internal/hookrefusal": 2,
+    "internal/providermeta": 2,
+    "internal/output": 2,
+    "internal/buildinfo": 2,
+    "internal/errdefs": 2,
+}
 SPLIT_PACKAGES = {
     "cmd/agentdeck", "internal/usage", "internal/quota", "internal/backup", "internal/scanruntime",
 }
@@ -206,6 +240,30 @@ def report_elapsed(directory, batches):
     sys.stdout.flush()
 
 
+def report_linux_skips(directory):
+    skipped = {}
+    for log in sorted(directory.glob("batch-*.jsonl")):
+        messages = {}
+        for record in events(log, allow_plain=True):
+            package, test = record.get("Package"), record.get("Test")
+            if not package or not test:
+                continue
+            key = package, test
+            action = record.get("Action")
+            if action == "output":
+                for line in (record.get("Output") or "").splitlines():
+                    if re.match(r"^\s+[^\s:]+\.go:\d+:", line):
+                        messages[key] = line.strip()
+            elif action in ("pass", "fail", "skip"):
+                message = messages.pop(key, "no reason recorded")
+                if action == "skip":
+                    skipped[key] = message
+    with pause_workflow_commands() as write:
+        write(f"Skipped Linux race tests: {len(skipped)}\n")
+        for (package, test), message in sorted(skipped.items()):
+            write(f"  {package}.{test} — {message}\n")
+
+
 def inventory(log, patterns):
     packages = go_output("list", "-mod=vendor", "-race", "-p", "1", *patterns).splitlines()
     require(packages and len(set(packages)) == len(packages), "empty or duplicate Go package list")
@@ -247,13 +305,16 @@ def make_shards(tests, shard_count, *, linux_ci=False, workers=1):
     if linux_ci and doctor in tests:
         tests = dict(tests)
         tests[doctor] = [name for name in tests[doctor] if name not in MAC_DOCTOR]
+    package_weights = LINUX_PACKAGE_WEIGHTS if linux_ci else PACKAGE_WEIGHTS
+    # Smaller Linux batches spread the slow CI samples across more shards.
+    batch_target = 600 if linux_ci else 750
     batches = []
     for package, names in tests.items():
         require(names, f"no race cases remain for {package}")
         suffix = package.removeprefix(PACKAGE_PREFIX)
-        weight = PACKAGE_WEIGHTS.get(suffix, 1)
+        weight = package_weights.get(suffix, 1)
         if suffix in SPLIT_PACKAGES and len(names) > 1:
-            count = min(math.ceil(weight / 750), len(names), shard_count)
+            count = min(math.ceil(weight / batch_target), len(names), shard_count)
             ordered = sorted(names, key=lambda name: hashlib.sha256(name.encode()).digest())
             for start in range(count):
                 group = sorted(ordered[start::count])
@@ -398,7 +459,11 @@ def main():
                 state = json.loads(os.environ["RACE_PLAN"])
                 require(state["shard"] == args.shard and state["build"] == build,
                         "race inventory belongs to another shard, platform, toolchain or commit")
-                execute(work, state["batches"], args.workers)
+                try:
+                    execute(work, state["batches"], args.workers)
+                finally:
+                    if build["GOOS"] == "linux":
+                        best_effort(report_linux_skips, work)
                 output(f"shard_{args.shard}", "success")
             else:
                 require(build["GOOS"] == "darwin", "Mac race requires the Darwin test inventory")

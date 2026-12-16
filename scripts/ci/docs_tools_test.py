@@ -1721,6 +1721,17 @@ class CIWorkflowPathTest(unittest.TestCase):
             )))
             self.assertEqual(named_step(item, 'Require an arm64 macOS runner')['run'], 'test "$(uname -m)" = arm64')
             self.assertEqual(named_step(item, 'Set up Go')['with'], {'go-version-file': 'go.mod', 'cache': 'true'})
+        install = named_step(tests, 'Install shells for Linux race tests')
+        self.assertEqual(install, {
+            'name': 'Install shells for Linux race tests',
+            'if': "${{ runner.os == 'Linux' }}",
+            'timeout-minutes': '5',
+            'run': 'sudo apt-get update\nsudo apt-get install -y --no-install-recommends fish zsh\n'
+                   'command -v fish\ncommand -v zsh\n',
+        })
+        self.assertLess(tests['steps'].index(install), tests['steps'].index(
+            named_step(tests, 'Run and reconcile race shard'),
+        ))
 
     def _run_verify_step(self, needs):
         settings = workflow_run_settings('verify', 'Require applicable verification', needs=needs)
