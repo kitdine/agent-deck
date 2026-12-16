@@ -1,5 +1,6 @@
 ---
-status: active
+status: historical
+retired: 2026-12-16
 created: 2026-12-08
 updated: 2026-12-11
 ---

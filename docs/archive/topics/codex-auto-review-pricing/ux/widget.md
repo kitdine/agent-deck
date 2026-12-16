@@ -1,5 +1,6 @@
 ---
-status: active
+status: historical
+retired: 2026-12-16
 created: 2026-12-08
 updated: 2026-12-11
 ---
@@ -290,7 +291,7 @@ S2 `[09:00, 01-09)` → `fixture-late-model` 2 次，目标 10:00 才有价格�
 修订前后的 `pricingBasisLines` 输出与中号标签逐项相同（48 组对照）。组件缺价的反例不在这些场景中，由
 `src/widgetPricing.test.js` 断言。
 
-![可信度视图的计价依据](../../../../prototype/specimens/codex-auto-review-pricing-widget-trust-multi-zh-dark.png)
+![可信度视图的计价依据](../../../../../prototype/specimens/codex-auto-review-pricing-widget-trust-multi-zh-dark.png)
 
 ## 数据需求
 

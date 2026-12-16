@@ -1,3 +1,10 @@
+---
+status: historical
+retired: 2026-12-16
+topic: codex-auto-review-pricing
+subject: identity-desktop
+---
+
 # 评审记录：identity-desktop
 
 ## Round 1 — 2026-12-11

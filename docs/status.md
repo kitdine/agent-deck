@@ -24,10 +24,12 @@ selected fixes, integration scope and joint acceptance requirements.
 v0.10.0 is not released.
 
 The [ACP source](archive/topics/antigravity-t3-acp-source/tasks.md),
-[session tree](archive/topics/codex-session-tree-attribution/tasks.md)
-and [Antigravity recovery](archive/topics/antigravity-torn-proof/tasks.md)
-topics retired on 2026-12-16. Pricing and Widget closure remain with
-their respective topic records.
+[session tree](archive/topics/codex-session-tree-attribution/tasks.md),
+[Antigravity recovery](archive/topics/antigravity-torn-proof/tasks.md)
+and [pricing](archive/topics/codex-auto-review-pricing/tasks.md) topics
+retired on 2026-12-16. The v0.10.0 contract retains the pending RC check
+of how WidgetKit displays pricing explanations. The [Widget readability
+topic](topics/macos-widget-readability/tasks.md) remains active.
 
 On 2026-12-14 the operator discontinued the separate Widget intent
 diagnostics proposal. PR #138 was also dropped by operator decision. The

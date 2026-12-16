@@ -1,5 +1,6 @@
 ---
-status: active
+status: historical
+retired: 2026-12-16
 topic: codex-auto-review-pricing
 subject: tasks.md
 ---

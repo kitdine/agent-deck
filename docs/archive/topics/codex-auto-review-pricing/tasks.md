@@ -1,5 +1,6 @@
 ---
-status: active
+status: historical
+retired: 2026-12-16
 created: 2026-12-08
 updated: 2026-12-16
 ---
@@ -10,6 +11,17 @@ updated: 2026-12-16
 主线已前进到 `782fbcbd`（合入 PR122），各任务的实现基线都含它、按「开始条件」分两类，接口兼容与需保持通过的测试见 architecture
 「主线 782fbcbd 的兼容」。版本成员由 v0.10.0 的 contract topic 承载。
 两个成员（A、B）可以分别开发、分别验收，互不依赖。
+
+## 归档说明
+
+计价依据与健康页交互见[菜单栏设计](ux/menubar.md)。
+
+2026-12-16，PR #148 合入 `main`（`bb438fd6`）。专题的任务和文档工单均已关闭。
+提交 `74a7ed71f09b885bb22c90ca5d04b871cbc908f5` 的专题完成证据门禁为 `VERIFIED`，
+覆盖 `tasks`、`contracts` 和 `suite`。GitHub Actions 运行 49797504435 第 5 次尝试的所有作业均通过。
+
+真实 WidgetKit 中计价说明的显示尚未验收，由 [v0.10.0 版本契约](../../../topics/v0-10-0-contract/tasks.md#联合验收)
+在 RC 候选上核对。以下保留专题执行时的设计、任务及验收范围。
 
 ## Documents
 
@@ -751,7 +763,7 @@ UX 文档的 Draft 对应框架阶段，终版阶段在架构评审之后进行�
 不创建标签，也不发布，条目进入实际发布说明是发版时的核对项。
 
 - 语言：英文，与已发布标签的发布说明相同。
-- 分组：按 [项目规则](../../../.agent-instructions/project-rules.md) 发布说明一节的规范分组；兼容、回退与局限沿用已发布的 v0.9.0
+- 分组：按 [项目规则](../../../../.agent-instructions/project-rules.md) 发布说明一节的规范分组；兼容、回退与局限沿用已发布的 v0.9.0
   所用的 `## Upgrade and Compatibility` 与 `## Known Limitations`。成员 A 的计价依据与原因写在 `## Improvements`，成员 B 的价目表
   时效写在 `## Features`；两者的升级影响与回退要求写在 `## Upgrade and Compatibility`，局限写在 `## Known Limitations`。
 - 内容：逐点覆盖下列要点，命令、字段与检查名用 ux 文档和实现中的写法；不写真实副本的金额、调用次数或模型名单；按项目规则附上
@@ -882,7 +894,7 @@ UX 文档的 Draft 对应框架阶段，终版阶段在架构评审之后进行�
 
 ## 主题收尾：稳定契约回写
 
-按 [Documentation Workflow](../../documentation-workflow.md) 的主题收尾规则，把稳定契约回写 `docs/specs/`。
+按 [Documentation Workflow](../../../documentation-workflow.md) 的主题收尾规则，把稳定契约回写 `docs/specs/`。
 
 - 负责人：主控。主控在触发时派发一个文档任务撰写回写，经独立评审通过后与主题归档一并交付；版本成员的选择与组装仍由 v0.10.0 的
   contract topic 承载。

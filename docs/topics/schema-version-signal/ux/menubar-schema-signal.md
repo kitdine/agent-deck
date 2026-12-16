@@ -742,7 +742,7 @@ depends on data the contract does not carry.
   row reads name, status, cause. Preserve an operable disclosure control and
   expanded/collapsed state without duplicate speech. The Health rows are native
   `DisclosureGroup`s (one `AXDisclosureTriangle` with `AXPress` each; see
-  [pricing menu-bar design](../../codex-auto-review-pricing/ux/menubar.md)), not a button wrapped in an
+  [pricing menu-bar design in the archived topic](../../../archive/topics/codex-auto-review-pricing/tasks.md#归档说明)), not a button wrapped in an
   accessibility representation. This is an implementation requirement, not a
   claim about today's VoiceOver behavior; verify it on device.
 - The `⚠` beside the Health title in the drawings above stands because each shows

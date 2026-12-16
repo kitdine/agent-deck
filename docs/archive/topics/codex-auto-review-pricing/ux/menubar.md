@@ -1,5 +1,6 @@
 ---
-status: active
+status: historical
+retired: 2026-12-16
 created: 2026-12-08
 updated: 2026-12-14
 ---
@@ -7,7 +8,7 @@ updated: 2026-12-14
 # 菜单栏：计价依据、未计价原因与价目表时效警告
 
 本文处于**终版阶段**，已与第 10 轮评审通过的定稿 [architecture.md](../architecture.md) 对齐；需求见
-[requirements.md](../requirements.md)。版式和金额写法以共享 [产品原型](../../../../prototype/README.md) 为准：
+[requirements.md](../requirements.md)。版式和金额写法以共享 [产品原型](../../../../../prototype/README.md) 为准：
 
 - 金额只有 `$`、`≈$`、`—` 三种写法；
 - 说明文字放在悬停里，计价覆盖放在归因页最后；
@@ -142,13 +143,13 @@ updated: 2026-12-14
 | `attribution-hover-mapped-split-en` | 英文、280 宽下同一悬停的折行 |
 | `attribution-hover-mapped-response-fact` | 中文：单笔响应事实组写已证目标与缺价，依据句是「响应自身记录的实际模型」，不写日期与渠道 |
 
-![部分映射的悬停说明](../../../../prototype/specimens/v080-menubar/attribution-hover-mapped.png)
+![部分映射的悬停说明](../../../../../prototype/specimens/v080-menubar/attribution-hover-mapped.png)
 
-![两段映射的英文悬停](../../../../prototype/specimens/v080-menubar/attribution-hover-mapped-multi-en.png)
+![两段映射的英文悬停](../../../../../prototype/specimens/v080-menubar/attribution-hover-mapped-multi-en.png)
 
-![目标缺价的悬停说明](../../../../prototype/specimens/v080-menubar/attribution-hover-mapped-no-rate.png)
+![目标缺价的悬停说明](../../../../../prototype/specimens/v080-menubar/attribution-hover-mapped-no-rate.png)
 
-![同一天两段、组内部分缺价的悬停说明](../../../../prototype/specimens/v080-menubar/attribution-hover-mapped-split.png)
+![同一天两段、组内部分缺价的悬停说明](../../../../../prototype/specimens/v080-menubar/attribution-hover-mapped-split.png)
 
 ### 数据需求（成员 A）
 
@@ -241,11 +242,11 @@ updated: 2026-12-14
 `notice-price-stale` 证明主面板在过期时只点小点、不出横条；上表每个条件 id 各有一张健康页标本；
 `health-price-stale-en-280` 证明英文在 280 宽下的折行。
 
-![价目表过期且上次更新失败的健康页](../../../../prototype/specimens/v080-menubar/health-price-stale-failed.png)
+![价目表过期且上次更新失败的健康页](../../../../../prototype/specimens/v080-menubar/health-price-stale-failed.png)
 
-![未过期但上次更新失败的健康页](../../../../prototype/specimens/v080-menubar/health-price-current-failed.png)
+![未过期但上次更新失败的健康页](../../../../../prototype/specimens/v080-menubar/health-price-current-failed.png)
 
-![时刻缺失且上次更新失败的健康页（原型参照：已有发布被恢复，随后刷新失败）](../../../../prototype/specimens/v080-menubar/health-price-time-missing-failed.png)
+![时刻缺失且上次更新失败的健康页（原型参照：已有发布被恢复，随后刷新失败）](../../../../../prototype/specimens/v080-menubar/health-price-time-missing-failed.png)
 
 两张时刻缺失标本是原型参照，不是原生截图：条件带 `refresh: "failed"`，用原型已有的刷新失败呈现表示规则 10 的第一种状态；
 主金额与其余检查行取原型基线数据。原生的真实截图在任务 #8 的原生验收中取得。
