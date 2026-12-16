@@ -42,6 +42,13 @@ import (
 var ownershipAcceptanceProcess func() (bool, int)
 
 func TestMain(m *testing.M) {
+	// Keep shell startup files and Fish's writable data and cache under the
+	// fixture home, including for the ownership helpers that run below.
+	for _, name := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "ZDOTDIR", "BASH_ENV"} {
+		if err := os.Unsetenv(name); err != nil {
+			panic(err)
+		}
+	}
 	if ownershipAcceptanceProcess != nil {
 		if handled, code := ownershipAcceptanceProcess(); handled {
 			os.Exit(code)
