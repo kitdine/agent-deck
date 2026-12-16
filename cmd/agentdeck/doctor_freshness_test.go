@@ -111,11 +111,11 @@ func TestDoctorPriceFreshnessSpecimens(t *testing.T) {
 				var next string
 				switch {
 				case tc.status == "ok":
-					next = "Run agentdeck price update again; this failure note goes away after it succeeds."
+					next = "Run agentdeck price update to download and confirm the current models.dev catalog; this failure note goes away after it succeeds."
+				case tc.reason == future && tc.failure != "":
+					next = "Check the system clock, then run agentdeck price update to download and confirm the current models.dev catalog; this check clears after it succeeds."
 				case tc.reason == future:
 					next = "Check the system clock, then run agentdeck price update to confirm the catalog again; this check clears after it succeeds."
-				case tc.failure != "":
-					next = "Run agentdeck price update again; this check clears after it succeeds."
 				default:
 					next = "Run agentdeck price update to download and confirm the current models.dev catalog; this check clears after it succeeds."
 				}
@@ -129,6 +129,16 @@ func TestDoctorPriceFreshnessSpecimens(t *testing.T) {
 			seedDoctorSpecimen(seed, tc.name)
 			report := priceHealthJSON[doctor.Report](t, seed, "doctor")
 			i := slices.IndexFunc(report.Checks, func(row doctor.Check) bool { return row.Name == "price_freshness" })
+			if want.Recovery != "" {
+				root, err := filepath.EvalSymlinks(seed.state)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want.Recovery = "agentdeck --state-dir '" + root + "' price update"
+				for i, line := range lines {
+					lines[i] = strings.ReplaceAll(line, "agentdeck price update", want.Recovery)
+				}
+			}
 			if i < 0 || report.Checks[i] != want {
 				t.Fatalf("doctor did not produce %+v from the isolated price records: %+v", want, report.Checks)
 			}
@@ -140,6 +150,38 @@ func TestDoctorPriceFreshnessSpecimens(t *testing.T) {
 	}
 	if *calls != 0 {
 		t.Fatalf("doctor specimens made %d HTTP calls", *calls)
+	}
+}
+
+func TestDoctorAndPriceStatusExplainOnlineUpdateAfterFailedImport(t *testing.T) {
+	useUTCDisplayClock(t)
+	isolatedPriceHealthHome(t)
+	seed := newPriceSeed(t)
+	seed.at("2027-01-07T01:00:00Z").download("alpha")
+	useCommandClock(t, "2027-01-07T12:00:00Z")
+	importCalls := refuseNetwork(t)
+	path := filepath.Join(t.TempDir(), "invalid.json")
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, exit := seed.runPrice("", "update", "--file", path); exit == 0 {
+		t.Fatal("invalid import succeeded")
+	}
+	calls := refusePriceHealthNetwork(t)
+	status, stderr, exit := seed.runPriceStatus("")
+	if exit != 0 || stderr != "" ||
+		!strings.Contains(status, "file import (does not confirm) · invalid catalog · catalog unchanged") ||
+		!strings.Contains(status, "Run `agentdeck price update` to download and confirm the current models.dev catalog.") {
+		t.Fatalf("price status exit=%d stderr=%q: %s", exit, stderr, status)
+	}
+	text, stderr, exit := executePriceHealth(t, seed, "", "doctor")
+	if exit != 0 || stderr != "" ||
+		!bytes.Contains(text, []byte("price_update_failed")) ||
+		!bytes.Contains(text, []byte("price update to download and confirm the current models.dev catalog; this failure note goes away after it succeeds.")) {
+		t.Fatalf("doctor exit=%d stderr=%q: %s", exit, stderr, text)
+	}
+	if *importCalls != 0 || *calls != 0 {
+		t.Fatalf("file import and read-only commands made %d HTTP requests", *importCalls+*calls)
 	}
 }
 

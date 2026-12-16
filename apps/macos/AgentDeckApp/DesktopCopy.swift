@@ -378,8 +378,8 @@ enum DesktopCopy {
 	static let priceHealthFailureNoTime = "The last update failed, and the record has no time for it; the current catalog is unchanged."
 	static let priceHealthFailureDate = "MMM d, HH:mm"
 	static let priceHealthFailureDateWithYear = "MMM d, yyyy, HH:mm"
-	static let priceHealthRetryCurrent = "Run agentdeck price update again in a terminal; this failure note goes away after it succeeds."
-	static let priceHealthRetryWarning = "Run agentdeck price update again in a terminal; this check clears after it succeeds."
+	static let priceHealthRetryCurrent = "Run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this failure note goes away after it succeeds."
+	static let priceHealthCheckClockAfterFailure = "Check the system clock, then run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this check clears after it succeeds."
 	static let priceHealthCheckClock = "Check the system clock, then run agentdeck price update in a terminal to confirm the catalog again; this check clears after it succeeds."
 	static let priceHealthUpdate = "Run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this check clears after it succeeds."
 	static let priceHealthEffect = "Only that command contacts the network; health checks and the menu bar read local records only."
@@ -1033,7 +1033,7 @@ enum DesktopCopy {
 		priceHealthUnconfirmed, priceHealthUnconfirmedOne, priceHealthUnconfirmedToday,
 		priceHealthStale, priceHealthCurrent, priceHealthMissing, priceHealthFutureConfirmed, priceHealthFutureUnconfirmed,
 		priceHealthFailure, priceHealthFailureNoTime, priceHealthFailureDate, priceHealthFailureDateWithYear,
-		priceHealthRetryCurrent, priceHealthRetryWarning, priceHealthCheckClock, priceHealthUpdate, priceHealthEffect, priceHealthCopyUpdate,
+		priceHealthRetryCurrent, priceHealthCheckClock, priceHealthCheckClockAfterFailure, priceHealthUpdate, priceHealthEffect, priceHealthCopyUpdate,
 		healthEffectStale, healthEffectIncomplete,
 		healthSourceLocation, healthSourceReason, healthAntigravityOwnerCause, healthMixedOwnerCause,
 		healthNextGateSwitch, healthNextGateUnreadable, healthNextCredential, healthNextDrift,
@@ -1258,9 +1258,9 @@ struct PriceFreshnessHealthCopy {
 		if check.status == "ok" {
 			next = t(DesktopCopy.priceHealthRetryCurrent)
 		} else if reason == "price_catalog_time_in_future" {
-			next = t(DesktopCopy.priceHealthCheckClock)
+			next = t(failed ? DesktopCopy.priceHealthCheckClockAfterFailure : DesktopCopy.priceHealthCheckClock)
 		} else {
-			next = t(failed ? DesktopCopy.priceHealthRetryWarning : DesktopCopy.priceHealthUpdate)
+			next = t(DesktopCopy.priceHealthUpdate)
 		}
 	}
 

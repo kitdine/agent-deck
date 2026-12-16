@@ -4001,7 +4001,11 @@ func newDoctorCommand(opts *commandOptions) *cobra.Command {
 		if err != nil {
 			var refused *platform.ErrStateOwnershipRefused
 			if errors.As(err, &refused) {
-				return writeDoctorResult(opts.stdout, opts.format, doctor.RefusedStateReport(full, refused.Reason))
+				report := doctor.RefusedStateReport(full, refused.Reason)
+				if command.Flags().Changed("state-dir") {
+					report.ScopeRecoveryCommands("")
+				}
+				return writeDoctorResult(opts.stdout, opts.format, report)
 			}
 			return err
 		}
@@ -4016,6 +4020,9 @@ func newDoctorCommand(opts *commandOptions) *cobra.Command {
 		report, err := (doctor.Service{StateRoot: stateDir, Home: home, Workdir: workdir, Vault: newCredentialVault(stateDir), RegistrationProbe: doctorRegistrationProbe, Now: commandNow}).Check(command.Context(), full)
 		if err != nil {
 			return err
+		}
+		if command.Flags().Changed("state-dir") {
+			report.ScopeRecoveryCommands(stateDir)
 		}
 		return writeDoctorResult(opts.stdout, opts.format, report)
 	}}
@@ -6033,37 +6040,32 @@ func priceLastUpdateText(u usage.PriceUpdateAttempt) string {
 }
 
 func priceFreshnessHint(f usage.Freshness) string {
-	const update = "Run `agentdeck price update`"
-	again := update + " again"
-	if f.LastUpdate.ErrorClass == "network" {
-		again += " when the network is available"
+	const update = "`agentdeck price update`"
+	confirmAll := update + " to download and confirm the current models.dev catalog"
+	if f.FailureShown && f.LastUpdate.ErrorClass == "network" {
+		confirmAll += " when the network is available"
 	}
-	again += "."
-	confirmAll := update + " to download and confirm the current models.dev catalog."
+	confirmAll += "."
 	switch f.State {
 	case usage.FreshnessUnknown:
-		switch {
-		case f.UnknownReason == usage.FreshnessUnknownTimeInFuture:
+		if f.UnknownReason == usage.FreshnessUnknownTimeInFuture {
+			if f.FailureShown {
+				return "Check the system clock, then run " + confirmAll
+			}
 			return "Check the system clock, then run `agentdeck price update`."
-		case f.FailureShown:
-			return again
 		}
-		return confirmAll
+		return "Run " + confirmAll
 	case usage.FreshnessStale:
-		const lead = "New models may be unpriced and recent price changes are not reflected. "
-		if f.FailureShown {
-			return lead + again
-		}
-		return lead + confirmAll
+		return "New models may be unpriced and recent price changes are not reflected. Run " + confirmAll
 	case usage.FreshnessUnverified:
 		const lead = "No online confirmation is on record for this content. "
 		if f.FailureShown {
-			return lead + strings.TrimSuffix(again, ".") + " to confirm it online."
+			return lead + "Run " + confirmAll
 		}
-		return lead + update + " to confirm it online."
+		return lead + "Run " + update + " to confirm it online."
 	case usage.FreshnessCurrent:
 		if f.FailureShown {
-			return "The catalog is still within 30 days. " + again
+			return "The catalog is still within 30 days. Run " + confirmAll
 		}
 	}
 	return ""
@@ -6227,11 +6229,11 @@ func renderDoctorText(w io.Writer, report doctor.Report) error {
 			return err
 		}
 		if check.RegistrationDetails != nil {
-			if err := doctor.WriteRegistrationText(w, check.RegistrationDetails, check.Code); err != nil {
+			if err := report.WriteRegistrationText(w, check.RegistrationDetails, check.Code); err != nil {
 				return err
 			}
 		}
-		if err := renderOwnershipCheck(w, check); err != nil {
+		if err := renderOwnershipCheck(w, check, report.ExplicitStateDir); err != nil {
 			return err
 		}
 		if check.Code == store.ErrSchemaAhead.Code {
@@ -6296,8 +6298,13 @@ func renderDoctorText(w io.Writer, report doctor.Report) error {
 			if _, err := fmt.Fprintf(w, "  recovery: %s\n", check.Recovery); err != nil {
 				return err
 			}
-		} else if next := doctor.NextStep(check.Code); next != "" {
+		} else if next := report.NextStep(check.Code); next != "" && check.RecoveryNote() == "" {
 			if _, err := fmt.Fprintf(w, "  next: %s\n", next); err != nil {
+				return err
+			}
+		}
+		if note := check.RecoveryNote(); note != "" && check.Name != "price_freshness" {
+			if _, err := fmt.Fprintf(w, "  manual prerequisite: %s\n", note); err != nil {
 				return err
 			}
 		}
@@ -6313,18 +6320,20 @@ func renderDoctorPriceFreshness(w io.Writer, check doctor.Check) error {
 	if check.Status == "ok" {
 		clear = "this failure note goes away after it succeeds."
 	}
-	next := "Run agentdeck price update to download and confirm the current models.dev catalog; "
+	download := check.Recovery + " to download and confirm the current models.dev catalog; "
+	next := "Run " + download
 	showFailure := check.Reason == "price_update_failed" ||
 		(check.Code == "price_catalog_age_unknown" && check.LastUpdateOutcome == usage.UpdateOutcomeFailed)
-	if showFailure {
-		next = "Run agentdeck price update again; "
-	}
 	var cause string
 	switch check.Reason {
 	case "price_catalog_time_missing":
 		cause = "The price catalog has no usable recorded time, so its age cannot be computed."
 	case "price_catalog_time_in_future":
-		next = "Check the system clock, then run agentdeck price update to confirm the catalog again; "
+		if showFailure {
+			next = "Check the system clock, then run " + download
+		} else {
+			next = "Check the system clock, then run " + check.Recovery + " to confirm the catalog again; "
+		}
 		cause = "The price catalog's last online confirmation is later than this Mac's clock, so its age cannot be computed."
 		if check.AgeBasis == usage.FreshnessBasisContentLowerBound {
 			cause = "The time this catalog was first seen on this Mac is later than this Mac's clock, so its age cannot be computed."
@@ -6349,6 +6358,15 @@ func renderDoctorPriceFreshness(w io.Writer, check doctor.Check) error {
 		if _, err := fmt.Fprintf(w, "  failure: %s\n", failure); err != nil {
 			return err
 		}
+	}
+	if check.Recovery == "" {
+		next = "Run an online price update to download and confirm the current models.dev catalog; "
+		if check.Reason == "price_catalog_time_in_future" {
+			next = "Check the system clock, then run an online price update to download and confirm the current models.dev catalog; "
+		}
+		_, err := fmt.Fprintf(w, "  next: %s%s\n  manual prerequisite: %s\n  effect: Only the online price update contacts the network; doctor and the menu bar read local records only.\n",
+			next, clear, check.RecoveryNote())
+		return err
 	}
 	_, err := fmt.Fprintf(w, "  next: %s%s\n  recovery: %s\n  effect: Only that command contacts the network; doctor and the menu bar read local records only.\n",
 		next, clear, check.Recovery)

@@ -44,7 +44,7 @@ test("time anomalies with a last failure keep the anomaly reason, warning status
   const zhMissing = priceFreshnessCopy(missing, "zh");
   assert.equal(zhMissing.cause, "价目表缺少可用的时刻记录，无法计算时效。");
   assert.equal(zhMissing.failure, "最近一次更新于 2026年12月31日 23:30 UTC 失败，现有价目表没有改动。");
-  assert.equal(zhMissing.next, "在终端重新运行 agentdeck price update；成功后此项恢复正常。");
+  assert.equal(zhMissing.next, "在终端运行 agentdeck price update，下载并确认 models.dev 的当前目录；成功后此项恢复正常。");
   const zhFuture = priceFreshnessCopy(future, "zh");
   assert.equal(zhFuture.cause, "这份价目表在本机首次出现的时刻晚于本机当前时间，无法计算时效。");
   assert.match(zhFuture.next, /^先核对系统时间/);
@@ -87,7 +87,7 @@ test("current-with-failure rows are already healthy: next names the failure note
   for (const state of ["priceCurrentFailed", "priceUnverifiedFailed", "priceFailedNoTime", "priceCurrentOneDayFailed"]) {
     const zh = priceFreshnessCopy(PRICE_HEALTH_ROWS[state], "zh");
     const en = priceFreshnessCopy(PRICE_HEALTH_ROWS[state], "en");
-    assert.equal(zh.next, "在终端重新运行 agentdeck price update；成功后不再显示这条失败说明。", state);
+    assert.equal(zh.next, "在终端运行 agentdeck price update，下载并确认 models.dev 的当前目录；成功后不再显示这条失败说明。", state);
     assert.doesNotMatch(zh.next, /恢复正常/);
     assert.doesNotMatch(en.next, /this check clears/);
     assert.equal(zh.effect, "只有运行这条命令时才联网；健康检查和菜单栏只读本地记录。");
@@ -165,7 +165,7 @@ test("doctor text is derived from the same row", () => {
   assert.equal(priceDoctorText(PRICE_HEALTH_ROWS.priceCurrent), "price_freshness: ok");
   assert.match(priceDoctorText(PRICE_HEALTH_ROWS.priceStaleFailed), /^price_freshness: warning \(price_catalog_stale; count=37\)\n  reason: price_update_failed\n  cause: [^\n]+\n  failure: The last update failed on Jan 7, 11:30 UTC/);
   assert.match(priceDoctorText(PRICE_HEALTH_ROWS.priceTimeMissingFailed), /^price_freshness: warning \(price_catalog_age_unknown\)\n  reason: price_catalog_time_missing\n  cause: [^\n]+\n  failure: The last update failed on Dec 31, 2026, 23:30 UTC/);
-  assert.match(priceDoctorText(PRICE_HEALTH_ROWS.priceCurrentFailed), /^price_freshness: ok \(count=18\)\n  reason: price_update_failed\n[\s\S]*\n  next: Run agentdeck price update again; this failure note goes away after it succeeds\.\n  recovery: agentdeck price update\n  effect: Only that command contacts the network; doctor and the menu bar read local records only\.$/);
+  assert.match(priceDoctorText(PRICE_HEALTH_ROWS.priceCurrentFailed), /^price_freshness: ok \(count=18\)\n  reason: price_update_failed\n[\s\S]*\n  next: Run agentdeck price update to download and confirm the current models\.dev catalog; this failure note goes away after it succeeds\.\n  recovery: agentdeck price update\n  effect: Only that command contacts the network; doctor and the menu bar read local records only\.$/);
 });
 
 // CARP-CLI-R4-F2：主线 renderDoctorText 只在 Count 非零时写 count=N，JSON 的 count 为 omitempty。

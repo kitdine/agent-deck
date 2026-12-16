@@ -935,7 +935,9 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
    重复下载同一版本不会修复已损坏的目录行。保留当前状态并报告读取错误。
 
 如果手上已有有效的 models.dev JSON 快照，将其保存为 `models-dev.json`，
-运行 `agentdeck price update --file models-dev.json` 导入。文件导入可以切换
+运行 `agentdeck price update --file models-dev.json` 导入。导入失败后，
+若要再导入该文件，仍需带上 `--file`。不带 `--file` 会下载并确认
+models.dev 的当前目录。文件导入可以切换
 当前目录，但不会为导入的内容新增在线确认。
 
 年龄从当前内容的在线确认时刻算起。内容和内置快照相同，内置获取时间可作为

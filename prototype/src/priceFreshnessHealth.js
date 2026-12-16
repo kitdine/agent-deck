@@ -172,12 +172,12 @@ export function priceFreshnessCopy(check, lang, { now = PRICE_HEALTH_NOW, timeZo
 
   let next;
   if (check.status === "ok") {
-    // 时效正常、只有失败说明：重试成功后消失的是失败说明，这一行本来就是正常。
-    next = zh ? "在终端重新运行 agentdeck price update；成功后不再显示这条失败说明。" : "Run agentdeck price update again in a terminal; this failure note goes away after it succeeds.";
+    // 时效正常、只有失败说明：在线更新成功后消失的是失败说明，这一行本来就是正常。
+    next = zh ? "在终端运行 agentdeck price update，下载并确认 models.dev 的当前目录；成功后不再显示这条失败说明。" : "Run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this failure note goes away after it succeeds.";
   } else if (check.reason === "price_catalog_time_in_future") {
-    next = zh ? "先核对系统时间，再在终端运行 agentdeck price update 重新确认；成功后此项恢复正常。" : "Check the system clock, then run agentdeck price update in a terminal to confirm the catalog again; this check clears after it succeeds.";
-  } else if (failed) {
-    next = zh ? "在终端重新运行 agentdeck price update；成功后此项恢复正常。" : "Run agentdeck price update again in a terminal; this check clears after it succeeds.";
+    next = failed
+      ? (zh ? "先核对系统时间，再在终端运行 agentdeck price update，下载并确认 models.dev 的当前目录；成功后此项恢复正常。" : "Check the system clock, then run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this check clears after it succeeds.")
+      : (zh ? "先核对系统时间，再在终端运行 agentdeck price update 重新确认；成功后此项恢复正常。" : "Check the system clock, then run agentdeck price update in a terminal to confirm the catalog again; this check clears after it succeeds.");
   } else {
     next = zh ? "在终端运行 agentdeck price update，下载并确认 models.dev 的当前目录；成功后此项恢复正常。" : "Run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this check clears after it succeeds.";
   }

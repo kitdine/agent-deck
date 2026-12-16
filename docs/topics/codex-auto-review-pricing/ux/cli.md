@@ -1188,11 +1188,11 @@ model identities · 1 entry · 0 confirmed intervals · 0 targets without a pric
 
 | 状态 | 没有计入的失败 | 有计入的失败 |
 | --- | --- | --- |
-| `stale` | `New models may be unpriced … Run \`agentdeck price update\` to download and confirm the current models.dev catalog.` | `New models may be unpriced … Run \`agentdeck price update\` again[ when the network is available].` |
-| `unverified` | `No online confirmation is on record for this content. Run \`agentdeck price update\` to confirm it online.` | 同左，`update` 后加 `again[ when the network is available]` |
-| `current` | 不输出 | `The catalog is still within 30 days. Run \`agentdeck price update\` again[ when the network is available].` |
-| `unknown`，时刻缺失（只在单元样板中） | `Run \`agentdeck price update\` to download and confirm the current models.dev catalog.` | `Run \`agentdeck price update\` again[ when the network is available].` |
-| `unknown`，晚于本机 | `Check the system clock, then run \`agentdeck price update\`.` | 同左 |
+| `stale` | `New models may be unpriced … Run \`agentdeck price update\` to download and confirm the current models.dev catalog.` | `New models may be unpriced … Run \`agentdeck price update\` to download and confirm the current models.dev catalog[ when the network is available].` |
+| `unverified` | `No online confirmation is on record for this content. Run \`agentdeck price update\` to confirm it online.` | 保留前句，接 `Run \`agentdeck price update\` to download and confirm the current models.dev catalog[ when the network is available].` |
+| `current` | 不输出 | `The catalog is still within 30 days. Run \`agentdeck price update\` to download and confirm the current models.dev catalog[ when the network is available].` |
+| `unknown`，时刻缺失（只在单元样板中） | `Run \`agentdeck price update\` to download and confirm the current models.dev catalog.` | `Run \`agentdeck price update\` to download and confirm the current models.dev catalog[ when the network is available].` |
+| `unknown`，晚于本机 | `Check the system clock, then run \`agentdeck price update\`.` | 先核对系统时间，再提示运行命令下载并确认当前 models.dev 目录；网络失败时追加 `when the network is available` |
 
 `[ when the network is available]` 只在 `error_class=network` 时出现。下限的提示只说没有在线确认记录，不猜内容来自文件导入、
 旧数据还是内置目录：一次之后的下载失败会覆盖最近一次尝试，最近一次尝试不能说明内容来源。
@@ -1255,7 +1255,7 @@ CATALOG AGE       at least 2 days · NO ONLINE CONFIRMATION ON RECORD (file impo
 CONFIRMED ONLINE  none on record for this content
 FIRST SEEN        2027-01-04 18:00:41 UTC
 LAST UPDATE       failed 2027-01-07 11:30:05 UTC · download · network unavailable · catalog unchanged
-No online confirmation is on record for this content. Run `agentdeck price update` again when the network is available to confirm it online.
+No online confirmation is on record for this content. Run `agentdeck price update` to download and confirm the current models.dev catalog when the network is available.
 ```
 
 文件导入了已在线确认过的相同字节：沿用那次确认，导入本身不刷新。
@@ -1295,7 +1295,7 @@ CATALOG AGE       37 days since last online confirmation · STALE (over 30 days)
 CONFIRMED ONLINE  2026-11-30 14:26:17 UTC · bundled snapshot
 FIRST SEEN        2026-11-30 14:26:17 UTC
 LAST UPDATE       failed 2027-01-07 11:30:05 UTC · download · network unavailable · catalog unchanged
-New models may be unpriced and recent price changes are not reflected. Run `agentdeck price update` again when the network is available.
+New models may be unpriced and recent price changes are not reflected. Run `agentdeck price update` to download and confirm the current models.dev catalog when the network is available.
 ```
 
 未过期但上次更新失败：
@@ -1305,7 +1305,7 @@ CATALOG AGE       18 days since last online confirmation · stale after 30 days
 CONFIRMED ONLINE  2026-12-20 09:10:02 UTC · price update download
 FIRST SEEN        2026-12-20 09:10:02 UTC
 LAST UPDATE       failed 2027-01-07 11:30:05 UTC · download · network unavailable · catalog unchanged
-The catalog is still within 30 days. Run `agentdeck price update` again when the network is available.
+The catalog is still within 30 days. Run `agentdeck price update` to download and confirm the current models.dev catalog when the network is available.
 ```
 
 未过期，失败记录没有可用时刻：
@@ -1315,7 +1315,7 @@ CATALOG AGE       less than a day since last online confirmation · stale after 
 CONFIRMED ONLINE  2027-01-07 02:00:00 UTC · price update download (content unchanged)
 FIRST SEEN        2026-12-20 09:10:02 UTC
 LAST UPDATE       failed (time not recorded) · download · server returned an error · catalog unchanged
-The catalog is still within 30 days. Run `agentdeck price update` again.
+The catalog is still within 30 days. Run `agentdeck price update` to download and confirm the current models.dev catalog.
 ```
 
 升级前的旧记录：缺少在线确认记录，不说成从未在线更新。
@@ -1376,7 +1376,7 @@ Run `agentdeck price update` to download and confirm the current models.dev cata
 CATALOG AGE       unknown · the catalog has no usable recorded time
 CONFIRMED ONLINE  none on record for this content
 LAST UPDATE       failed 2026-12-31 23:30:00 UTC · download · network unavailable · catalog unchanged
-Run `agentdeck price update` again when the network is available.
+Run `agentdeck price update` to download and confirm the current models.dev catalog when the network is available.
 ```
 
 ```json
@@ -1420,7 +1420,7 @@ CATALOG AGE       unknown · the first-seen time (2027-02-01 00:00:00 UTC) is la
 CONFIRMED ONLINE  none on record for this content
 FIRST SEEN        2027-02-01 00:00:00 UTC
 LAST UPDATE       failed 2027-01-07 11:30:05 UTC · download · network unavailable · catalog unchanged
-Check the system clock, then run `agentdeck price update`.
+Check the system clock, then run `agentdeck price update` to download and confirm the current models.dev catalog when the network is available.
 ```
 
 没有目录时（`unavailable`）不输出这几行，沿用现有 `STATUS unavailable` 与 `price_catalog_missing`。
@@ -1507,7 +1507,7 @@ price_freshness: warning (price_catalog_stale; count=37)
   reason: price_update_failed
   cause: The price catalog was last confirmed online 37 days ago, which is over 30 days.
   failure: The last update failed on Jan 7, 11:30 UTC; the current catalog is unchanged.
-  next: Run agentdeck price update again; this check clears after it succeeds.
+  next: Run agentdeck price update to download and confirm the current models.dev catalog; this check clears after it succeeds.
   recovery: agentdeck price update
   effect: Only that command contacts the network; doctor and the menu bar read local records only.
 ```
@@ -1530,7 +1530,7 @@ price_freshness: ok (count=18)
   reason: price_update_failed
   cause: The price catalog was last confirmed online 18 days ago, still within 30 days.
   failure: The last update failed on Jan 7, 11:30 UTC; the current catalog is unchanged.
-  next: Run agentdeck price update again; this failure note goes away after it succeeds.
+  next: Run agentdeck price update to download and confirm the current models.dev catalog; this failure note goes away after it succeeds.
   recovery: agentdeck price update
   effect: Only that command contacts the network; doctor and the menu bar read local records only.
 ```
@@ -1542,7 +1542,7 @@ price_freshness: ok (count=1)
   reason: price_update_failed
   cause: The price catalog was last confirmed online 1 day ago, still within 30 days.
   failure: The last update failed on Jan 7, 11:30 UTC; the current catalog is unchanged.
-  next: Run agentdeck price update again; this failure note goes away after it succeeds.
+  next: Run agentdeck price update to download and confirm the current models.dev catalog; this failure note goes away after it succeeds.
   recovery: agentdeck price update
   effect: Only that command contacts the network; doctor and the menu bar read local records only.
 ```
@@ -1554,7 +1554,7 @@ price_freshness: ok
   reason: price_update_failed
   cause: The price catalog was confirmed online within the last 24 hours, still within 30 days.
   failure: The last update failed, and the record has no time for it; the current catalog is unchanged.
-  next: Run agentdeck price update again; this failure note goes away after it succeeds.
+  next: Run agentdeck price update to download and confirm the current models.dev catalog; this failure note goes away after it succeeds.
   recovery: agentdeck price update
   effect: Only that command contacts the network; doctor and the menu bar read local records only.
 ```
@@ -1566,7 +1566,7 @@ price_freshness: ok (count=2)
   reason: price_update_failed
   cause: This catalog has no online confirmation on record (a file import, or data from before AgentDeck kept confirmations) and is at least 2 days old, still within 30 days.
   failure: The last update failed on Jan 7, 11:30 UTC; the current catalog is unchanged.
-  next: Run agentdeck price update again; this failure note goes away after it succeeds.
+  next: Run agentdeck price update to download and confirm the current models.dev catalog; this failure note goes away after it succeeds.
   recovery: agentdeck price update
   effect: Only that command contacts the network; doctor and the menu bar read local records only.
 ```
@@ -1590,7 +1590,7 @@ price_freshness: warning (price_catalog_age_unknown)
   reason: price_catalog_time_missing
   cause: The price catalog has no usable recorded time, so its age cannot be computed.
   failure: The last update failed on Dec 31, 2026, 23:30 UTC; the current catalog is unchanged.
-  next: Run agentdeck price update again; this check clears after it succeeds.
+  next: Run agentdeck price update to download and confirm the current models.dev catalog; this check clears after it succeeds.
   recovery: agentdeck price update
   effect: Only that command contacts the network; doctor and the menu bar read local records only.
 usage: error (schema_incompatible)
@@ -1620,7 +1620,7 @@ price_freshness: warning (price_catalog_age_unknown)
   reason: price_catalog_time_in_future
   cause: The time this catalog was first seen on this Mac is later than this Mac's clock, so its age cannot be computed.
   failure: The last update failed on Jan 7, 11:30 UTC; the current catalog is unchanged.
-  next: Check the system clock, then run agentdeck price update to confirm the catalog again; this check clears after it succeeds.
+  next: Check the system clock, then run agentdeck price update to download and confirm the current models.dev catalog; this check clears after it succeeds.
   recovery: agentdeck price update
   effect: Only that command contacts the network; doctor and the menu bar read local records only.
 ```
@@ -1633,7 +1633,7 @@ price_freshness: warning (price_catalog_stale; count=31)
   reason: price_update_failed
   cause: The price catalog was last confirmed online 31 days ago, which is over 30 days.
   failure: The last update failed on Jan 6, 09:00 UTC; the current catalog is unchanged.
-  next: Run agentdeck price update again; this check clears after it succeeds.
+  next: Run agentdeck price update to download and confirm the current models.dev catalog; this check clears after it succeeds.
   recovery: agentdeck price update
   effect: Only that command contacts the network; doctor and the menu bar read local records only.
 ```
@@ -1742,10 +1742,10 @@ price_freshness: ok (count=18)
 | `prototype/specimens/codex-auto-review-pricing-cli-pricing-2.png` | 第 2 段 | `3a1bc591d840ee522c295c91ff5f74e00043ecbf362c0689a5f27a2799126087` |
 | `prototype/specimens/codex-auto-review-pricing-cli-pricing-3.png` | 第 3 段 | `54b65199232aac1e2654c0a40b2d5418bbd5a00fa058733927cfd08e90d5d0d8` |
 | `prototype/specimens/codex-auto-review-pricing-cli-pricing-4.png` | 第 4 段 | `19256338fc19f98ac634c431ea3fac84a63cd03256893def53b7ba6638b3cf91` |
-| `prototype/src/pricingCli.js` | 映射与时效标本及其渲染函数的逐字符来源：成员 A 23 个标本、成员 B 18 个场景 | `dd90227595ce8922ea2e9ae560d503855fb857a46c288ed34d0ed78de38af5bb` |
-| `prototype/src/pricingCli.test.js` | 文本可由 JSON 复算、负例与原因短语、`unpriced_models` 为空时不输出 `UNPRICED` 行、A3-SPLIT 三端一致、CLI 与健康页同一规则、缺年龄依据时 STATUS 表照旧且只作单元样板、`usage summary` 用位置参数 | `b29fd1760a62fa999bac7a87da8aad88812e305ccb61bf9a037e051562b469ae` |
+| `prototype/src/pricingCli.js` | 映射与时效标本及其渲染函数的逐字符来源：成员 A 23 个标本、成员 B 18 个场景 | `a96bc2260f10a751dda6feea2b85c95fedfc8fe5263831418a6f6c4711f20531` |
+| `prototype/src/pricingCli.test.js` | 文本可由 JSON 复算、负例与原因短语、`unpriced_models` 为空时不输出 `UNPRICED` 行、A3-SPLIT 三端一致、CLI 与健康页同一规则、缺年龄依据时 STATUS 表照旧且只作单元样板、`usage summary` 用位置参数 | `cf57a2807899deb206cd15dbbc52a13e9b276dff95103c182f86b4d2b3c560e0` |
 | `prototype/src/PricingCli.jsx` | 「计价」页签组件 | `74a78167baf18ca02ebe58ca0544564558e2dd5ea6622844e6f7043486af27f7` |
-| `prototype/src/priceFreshnessHealth.js` | 健康行判定与 `doctor` 文本、JSON（`count` 为 0 时省略）的唯一来源 | `a00db039e032817eda3d3ef26e29e3cb29f9132341636b3a7d7ac90aac33bad8` |
+| `prototype/src/priceFreshnessHealth.js` | 健康行判定与 `doctor` 文本、JSON（`count` 为 0 时省略）的唯一来源 | `f91d02a901752c809ab5c0d05e18c9e9b102bcbeda993d3921f644cdf3ad14ec` |
 | `prototype/src/pricingBasis.js` | 适用范围的渠道词表与次序、映射组次序与三分计数（与菜单栏、Widget 共用） | `8b1ec7347f5f893b74605c748b06dc6076a7713ef13a0b9e41542a86602bf40c` |
 
 原型的 `health-recovery-probe` 在 CLI 面上逐状态核对检查行；`src/priceFreshnessHealth.test.js` 断言各场景的行与

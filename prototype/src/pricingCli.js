@@ -456,16 +456,20 @@ function lastUpdateLine(u) {
 
 function hintLine(f) {
   const failed = failureCounts(f);
-  const again = f.last_update.error_class === "network" ? "again when the network is available" : "again";
+  const update = "`agentdeck price update`";
+  const when = failed && f.last_update.error_class === "network" ? " when the network is available" : "";
+  const confirm = `${update} to download and confirm the current models.dev catalog${when}.`;
   if (f.state === "unknown") {
-    if (f.unknown_reason === "time_in_future") return "Check the system clock, then run `agentdeck price update`.";
-    return failed ? `Run \`agentdeck price update\` ${again}.` : "Run `agentdeck price update` to download and confirm the current models.dev catalog.";
+    if (f.unknown_reason === "time_in_future") return `Check the system clock, then run ${failed ? confirm : update + "."}`;
+    return `Run ${confirm}`;
   }
   if (f.state === "stale") {
-    return `New models may be unpriced and recent price changes are not reflected. ${failed ? `Run \`agentdeck price update\` ${again}.` : "Run `agentdeck price update` to download and confirm the current models.dev catalog."}`;
+    return `New models may be unpriced and recent price changes are not reflected. Run ${confirm}`;
   }
-  if (f.state === "unverified") return `No online confirmation is on record for this content. Run \`agentdeck price update\` ${failed ? `${again} ` : ""}to confirm it online.`;
-  return failed ? `The catalog is still within 30 days. Run \`agentdeck price update\` ${again}.` : null;
+  if (f.state === "unverified") {
+    return `No online confirmation is on record for this content. Run ${failed ? confirm : update + " to confirm it online."}`;
+  }
+  return failed ? `The catalog is still within 30 days. Run ${confirm}` : null;
 }
 
 // price status 的时效行，全部由 freshness JSON 生成。

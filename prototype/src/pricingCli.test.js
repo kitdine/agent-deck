@@ -277,10 +277,10 @@ test("0 and 1 day wording, failure without a time, and a future first-seen time"
   assert.match(statusOf(f["redownload-same"]), /^CATALOG AGE {7}less than a day since last online confirmation · stale after 30 days$/m);
   assert.match(statusOf(f["current-one-day"]), /^CATALOG AGE {7}1 day since last online confirmation · stale after 30 days$/m);
   assert.match(statusOf(f["failed-no-time"]), /^LAST UPDATE {7}failed \(time not recorded\) · download · server returned an error · catalog unchanged$/m);
-  assert.match(statusOf(f["failed-no-time"]), /\nThe catalog is still within 30 days\. Run `agentdeck price update` again\.$/);
+  assert.match(statusOf(f["failed-no-time"]), /\nThe catalog is still within 30 days\. Run `agentdeck price update` to download and confirm the current models\.dev catalog\.$/);
   assert.match(statusOf(f["future-first-seen-failed"]), /^CATALOG AGE {7}unknown · the first-seen time \(2027-02-01 00:00:00 UTC\) is later than this Mac's clock$/m);
   assert.match(statusOf(f["unknown"]), /^CATALOG AGE {7}unknown · the last online confirmation \(2027-02-01 00:00:00 UTC\) is later than this Mac's clock$/m);
-  assert.match(statusOf(f["time-missing-failed"]), /^LAST UPDATE {7}failed 2026-12-31 23:30:00 UTC · download · network unavailable · catalog unchanged\nRun `agentdeck price update` again when the network is available\.$/m);
+  assert.match(statusOf(f["time-missing-failed"]), /^LAST UPDATE {7}failed 2026-12-31 23:30:00 UTC · download · network unavailable · catalog unchanged\nRun `agentdeck price update` to download and confirm the current models\.dev catalog when the network is available\.$/m);
 });
 
 test("CLI and health page apply the same freshness and failure rule", () => {

@@ -343,9 +343,9 @@ func decodeRegistration(data []byte, target any) bool {
 	return d.Decode(new(any)) == io.EOF
 }
 
-// WriteRegistrationText renders only local diagnostic details, never a shell
-// command. Quoted entries preserve identities and escape terminal controls.
-func WriteRegistrationText(w io.Writer, d *RegistrationDetails, code string) error {
+// WriteRegistrationText renders local evidence and guidance for a read-only
+// recheck. Quoted entries preserve identities and escape terminal controls.
+func (r Report) WriteRegistrationText(w io.Writer, d *RegistrationDetails, code string) error {
 	var b strings.Builder
 	if !d.Applicable {
 		fmt.Fprintf(&b, "  applicability: %s\n", d.ApplicabilityReason)
@@ -373,7 +373,15 @@ func WriteRegistrationText(w io.Writer, d *RegistrationDetails, code string) err
 		case "launchservices_conflict", "launchservices_stale":
 			b.WriteString("  next: Verify which copy is obsolete and confirm the canonical app and Widget. Quit obsolete app copies normally. Only then manually unregister or remove the verified obsolete registration using its exact path; protect the canonical app and Widget.\n")
 		case "launchservices_unknown":
-			b.WriteString("  next: Inspect the canonical app and Widget and the incomplete source before choosing any obsolete copy. Run agentdeck doctor --full again.\n")
+			b.WriteString("  next: Inspect the canonical app and Widget and the incomplete source before choosing any obsolete copy. ")
+			switch {
+			case !r.ExplicitStateDir:
+				b.WriteString("Run agentdeck doctor --full again.\n")
+			case r.recoveryCommandPrefix != "":
+				fmt.Fprintf(&b, "Run %sdoctor --full again.\n", r.recoveryCommandPrefix)
+			default:
+				b.WriteString("Run a full doctor check again with the same --state-dir.\n")
+			}
 		default:
 			b.WriteString("  next: Matching copies are not a version conflict within the returned-source scope.\n")
 		}

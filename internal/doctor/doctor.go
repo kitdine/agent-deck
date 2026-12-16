@@ -40,6 +40,8 @@ type Check struct {
 	AgeBasis            usage.FreshnessBasis `json:"age_basis,omitempty"`
 	LastUpdateOutcome   string               `json:"last_update_outcome,omitempty"`
 	LastUpdateAt        string               `json:"last_update_at,omitempty"`
+
+	recoveryNote string
 }
 
 type ActionKind string
@@ -52,14 +54,17 @@ func (a ActionKind) MarshalJSON() ([]byte, error) {
 }
 
 type Report struct {
-	Mode     string  `json:"mode"`
-	Partial  bool    `json:"-"`
-	Status   string  `json:"status"`
-	Healthy  bool    `json:"healthy"`
-	Checks   []Check `json:"checks"`
-	Problems int     `json:"problems"`
-	Warnings int     `json:"warnings"`
-	Errors   int     `json:"errors"`
+	Mode             string  `json:"mode"`
+	Partial          bool    `json:"-"`
+	ExplicitStateDir bool    `json:"-"`
+	Status           string  `json:"status"`
+	Healthy          bool    `json:"healthy"`
+	Checks           []Check `json:"checks"`
+	Problems         int     `json:"problems"`
+	Warnings         int     `json:"warnings"`
+	Errors           int     `json:"errors"`
+
+	recoveryCommandPrefix string
 }
 
 type Service struct {

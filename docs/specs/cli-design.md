@@ -2435,7 +2435,10 @@ error and attempts to save the failure separately. That write can fail.
 When the latest recorded attempt failed, a failure explanation applies
 if its time is missing or later than a usable age basis, or if the basis
 itself is missing or in the future. A later recorded success, including
-a file import, replaces the failed attempt.
+a file import, replaces the failed attempt. The failure guidance in text
+`price status`, `doctor`, and desktop Health describes a new download and
+confirmation of the current models.dev catalog. This online command can
+select different content from the file that failed to import.
 
 A successful `price status` shows the catalog age, confirmation and
 last-update rows when freshness is available. It shows `FIRST SEEN` when
@@ -4586,7 +4589,18 @@ JSON `recovery_command` and text `recovery:` give only the first command:
 Hook setup for one, `agentdeck desktop quota-statusline enable --format json`
 for a Claude StatusLine, and otherwise the Antigravity command. Desktop Health
 accepts the reasons `antigravity`, `claude,antigravity`, `codex,antigravity`,
-and `claude,codex,antigravity`. Antigravity adds no check name of its own; its
+and `claude,codex,antigravity`. These command examples use the default state
+directory. With an explicit `--state-dir`, doctor puts the same resolved
+absolute directory in copyable recovery and diagnostic commands. It gives
+manual guidance for installation ownership, for repair that would rebind a
+managed client route, and when it cannot quote the directory safely. The
+project-attribution gate and provider-configuration drift checks also give
+manual switching guidance with an explicit directory. A provider switch
+changes the client configuration under the current HOME. Confirm that this
+is the intended client, then pass the same `--state-dir` when switching.
+Passing `--state-dir` does not authorize writes to a protected client
+configuration.
+Antigravity adds no check name of its own; its
 source coverage appears through the existing usage, session, and extension
 diagnostics, and doctor never probes quota or takes over client configuration.
 
@@ -4725,8 +4739,11 @@ which copy is obsolete, protecting the canonical app and Widget and quitting
 obsolete copies normally before manually unregistering or removing only the
 verified obsolete registration by its exact path. Unknown advice asks the user
 to inspect the canonical bundles and incomplete source and rerun
-`agentdeck doctor --full`. No generated unregister command, wildcard, reset,
-daemon restart, database rebuild or elevation is supplied. A later diagnosis
+`agentdeck doctor --full`. If the initial check used an explicit `--state-dir`,
+the command includes the same resolved absolute directory. If the directory
+cannot be safely quoted, the text asks the user to pass the same `--state-dir`
+when running the full check. No generated unregister command, wildcard,
+reset, daemon restart, database rebuild or elevation is supplied. A later diagnosis
 confirms observed registrations only; the Widget must be checked separately.
 
 The desktop wire-v1 health DTO retains its existing safe fields and counts and

@@ -73,7 +73,7 @@ func renderStateOwnershipRefusal(w io.Writer, refused *platform.ErrStateOwnershi
 	fmt.Fprintln(w, "  diagnose: agentdeck doctor")
 }
 
-func renderOwnershipCheck(w io.Writer, check doctor.Check) error {
+func renderOwnershipCheck(w io.Writer, check doctor.Check, explicitStateDir bool) error {
 	if check.Name == "installation" {
 		if check.Status == "ok" {
 			_, err := fmt.Fprintf(w, "  channel: %s\n", check.Reason)
@@ -84,11 +84,15 @@ func renderOwnershipCheck(w io.Writer, check doctor.Check) error {
 		}
 	}
 	if check.Name == "managed_command_owner" && check.Code == "managed_command_owner_mismatch" {
-		_, err := fmt.Fprintf(w, "  reason: %s\n  next: %s\n", check.Reason, doctor.ManagedCommandOwnerNext(check.Reason))
+		_, err := fmt.Fprintf(w, "  reason: %s\n  next: %s\n", check.Reason, doctor.ManagedCommandOwnerNext(check.Reason, !explicitStateDir))
 		return err
 	}
 	if check.Name == "state" && check.Code == "state_ownership_refused" {
-		_, err := fmt.Fprintf(w, "  reason: %s\n  next: %s\n", check.Reason, refusedStateNext)
+		next := refusedStateNext
+		if explicitStateDir {
+			next = "Run the installed agentdeck to diagnose this directory, passing the same --state-dir."
+		}
+		_, err := fmt.Fprintf(w, "  reason: %s\n  next: %s\n", check.Reason, next)
 		return err
 	}
 	return nil

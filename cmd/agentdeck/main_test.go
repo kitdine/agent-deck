@@ -1689,6 +1689,14 @@ func TestDoctorCLIReportsExactSchemaMatrixWithoutSQLLeakage(t *testing.T) {
 				} else {
 					args = append(args, "doctor")
 				}
+				recovery := test.recovery
+				if recovery != "" {
+					root, err := filepath.EvalSymlinks(state)
+					if err != nil {
+						t.Fatal(err)
+					}
+					recovery = "agentdeck --state-dir '" + root + "' " + strings.TrimPrefix(recovery, "agentdeck ")
+				}
 				var textOutput bytes.Buffer
 				if err = run(args, bytes.NewReader(nil), &textOutput); err != nil {
 					t.Fatal(err)
@@ -1699,7 +1707,7 @@ func TestDoctorCLIReportsExactSchemaMatrixWithoutSQLLeakage(t *testing.T) {
 						t.Fatalf("full=%t text leaked %q: %s", full, forbidden, textOutput.String())
 					}
 				}
-				if !strings.Contains(textOutput.String(), test.checkName+": "+test.status) || !strings.Contains(textOutput.String(), test.code) || (test.count != 0 && !strings.Contains(textOutput.String(), fmt.Sprintf("count=%d", test.count))) || (test.supportedCount != 0 && !strings.Contains(textOutput.String(), fmt.Sprintf("supported_count=%d", test.supportedCount))) || !strings.Contains(textOutput.String(), test.recovery) {
+				if !strings.Contains(textOutput.String(), test.checkName+": "+test.status) || !strings.Contains(textOutput.String(), test.code) || (test.count != 0 && !strings.Contains(textOutput.String(), fmt.Sprintf("count=%d", test.count))) || (test.supportedCount != 0 && !strings.Contains(textOutput.String(), fmt.Sprintf("supported_count=%d", test.supportedCount))) || !strings.Contains(textOutput.String(), recovery) {
 					t.Fatalf("full=%t text schema output = %s", full, textOutput.String())
 				}
 				if strings.Contains(textOutput.String(), "checks_skipped") != test.partial {
@@ -1737,7 +1745,7 @@ func TestDoctorCLIReportsExactSchemaMatrixWithoutSQLLeakage(t *testing.T) {
 						matched = check
 					}
 				}
-				if matched == nil || matched.Status != test.status || matched.Code != test.code || matched.Count != test.count || matched.SupportedCount != test.supportedCount || matched.Recovery != test.recovery {
+				if matched == nil || matched.Status != test.status || matched.Code != test.code || matched.Count != test.count || matched.SupportedCount != test.supportedCount || matched.Recovery != recovery {
 					t.Fatalf("full=%t JSON check=%#v", full, matched)
 				}
 				wantWarnings := []string{}

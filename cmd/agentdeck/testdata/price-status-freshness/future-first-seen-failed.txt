@@ -2,4 +2,4 @@ CATALOG AGE       unknown · the first-seen time (2027-02-01 00:00:00 UTC) is la
 CONFIRMED ONLINE  none on record for this content
 FIRST SEEN        2027-02-01 00:00:00 UTC
 LAST UPDATE       failed 2027-01-07 11:30:05 UTC · download · network unavailable · catalog unchanged
-Check the system clock, then run `agentdeck price update`.
+Check the system clock, then run `agentdeck price update` to download and confirm the current models.dev catalog when the network is available.

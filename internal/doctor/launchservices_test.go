@@ -276,7 +276,7 @@ func TestRegistrationTextEscapesAndPreservesEvidence(t *testing.T) {
 	sourceFailure(&d.Widget, "timeout")
 	c := registrationCheck(d)
 	var b bytes.Buffer
-	if err := WriteRegistrationText(&b, c.RegistrationDetails, c.Code); err != nil {
+	if err := (Report{}).WriteRegistrationText(&b, c.RegistrationDetails, c.Code); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(b.String(), "\x1b") || !strings.Contains(b.String(), `\n\x1b`) || !strings.Contains(b.String(), "旧版") {

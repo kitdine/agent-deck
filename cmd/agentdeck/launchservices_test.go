@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -43,6 +44,58 @@ func TestDoctorLaunchServicesTextAndSuccessEnvelope(t *testing.T) {
 	}
 	if err := writeDoctorResult(registrationFailWriter{}, "text", r); err == nil {
 		t.Fatal("lost writer failure")
+	}
+}
+
+func TestDoctorLaunchServicesRecheckUsesDiagnosedState(t *testing.T) {
+	for _, tc := range []struct {
+		name, directory, next string
+	}{
+		{"default", "", "Run agentdeck doctor --full again."},
+		{"quoted explicit", "customer's profile", "Run %s again."},
+		{"unsafe explicit", "state\\path", "Run a full doctor check again with the same --state-dir."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRecoveryFixture(t)
+			f.state = f.defaultState
+			if tc.directory != "" {
+				f.state = filepath.Join(filepath.Dir(f.home), tc.directory)
+			}
+			f.database(func(context.Context, *store.Store) error { return nil })
+
+			previousProbe := doctorRegistrationProbe
+			t.Cleanup(func() { doctorRegistrationProbe = previousProbe })
+			var fullProbe bool
+			doctorRegistrationProbe = func(_ context.Context, full bool) doctor.RegistrationDetails {
+				fullProbe = full
+				return doctor.RegistrationDetails{
+					Applicable: true,
+					Host:       doctor.RegistrationSource{Complete: true},
+					Widget:     doctor.RegistrationSource{Reason: "timeout"},
+				}
+			}
+
+			text := f.run("", "doctor")
+			const prefix = "  next: Inspect the canonical app and Widget and the incomplete source before choosing any obsolete copy. "
+			_, tail, found := strings.Cut(text, prefix)
+			got, _, _ := strings.Cut(tail, "\n")
+			want := tc.next
+			var command string
+			if tc.name == "quoted explicit" {
+				command = "agentdeck --state-dir '" + strings.ReplaceAll(f.state, "'", `'\''`) + "' doctor --full"
+				want = strings.ReplaceAll(want, "%s", command)
+			}
+			if !found || got != want {
+				t.Fatalf("LaunchServices recheck got %q, want %q", got, want)
+			}
+			if command != "" {
+				printed := strings.TrimSuffix(strings.TrimPrefix(got, "Run "), " again.")
+				f.paste(printed, "")
+				if !fullProbe {
+					t.Fatal("pasted recheck did not run the full probe")
+				}
+			}
+		})
 	}
 }
 

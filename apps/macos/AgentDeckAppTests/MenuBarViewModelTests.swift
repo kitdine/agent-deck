@@ -1862,17 +1862,20 @@ final class MenuBarViewModelTests: XCTestCase {
 		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
 		let oneEN = try XCTUnwrap(PriceFreshnessHealthCopy(check: oneDay, now: now, timeZone: utc))
 		XCTAssertEqual(oneEN.cause, "The price catalog was last confirmed online 1 day ago, still within 30 days.")
-		XCTAssertEqual(oneEN.next, "Run agentdeck price update again in a terminal; this failure note goes away after it succeeds.")
+		XCTAssertEqual(oneEN.next, "Run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this failure note goes away after it succeeds.")
 		let unknownEN = try XCTUnwrap(PriceFreshnessHealthCopy(check: unknown, now: now, timeZone: utc))
+		XCTAssertEqual(unknownEN.next, "Run agentdeck price update in a terminal to download and confirm the current models.dev catalog; this check clears after it succeeds.")
 		XCTAssertEqual(unknownEN.failure, "The last update failed on Dec 31, 2026, 23:30 UTC; the current catalog is unchanged.")
 
 		setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
 		let oneZH = try XCTUnwrap(PriceFreshnessHealthCopy(check: oneDay, now: now, timeZone: utc))
 		XCTAssertEqual(oneZH.cause, "价目表最近一次在线确认是 1 天前，仍在 30 天内。")
+		XCTAssertEqual(oneZH.next, "在终端运行 agentdeck price update，下载并确认 models.dev 的当前目录；成功后不再显示这条失败说明。")
 		XCTAssertEqual(oneZH.failure, "最近一次更新失败，记录里没有失败时刻；现有价目表没有改动。")
 		let offset = try XCTUnwrap(TimeZone(secondsFromGMT: 8 * 3600))
 		let unknownZH = try XCTUnwrap(PriceFreshnessHealthCopy(check: unknown, now: now, timeZone: offset))
 		XCTAssertEqual(unknownZH.cause, "价目表缺少可用的时刻记录，无法计算时效。")
+		XCTAssertEqual(unknownZH.next, "在终端运行 agentdeck price update，下载并确认 models.dev 的当前目录；成功后此项恢复正常。")
 		XCTAssertEqual(unknownZH.failure, "最近一次更新于 1月1日 07:30 GMT+8 失败，现有价目表没有改动。")
 	}
 
