@@ -57,9 +57,25 @@ type usagePublication struct {
 	unchanged bool
 }
 
-func (w *usageWriter) begin() error { return w.beginSource(nil) }
+func (w *usageWriter) begin() error { return w.start(nil) }
 
+// beginSource protects both the initial source write and any prefix reopens.
 func (w *usageWriter) beginSource(p *preparedSource) error {
+	fresh := w.tx == nil
+	if err := w.start(p); err != nil {
+		return err
+	}
+	if w.unverified() && p.touchesAntigravity() {
+		if fresh {
+			// No savepoint exists yet. A shared batch still belongs to its earlier sources.
+			w.abort()
+		}
+		return ingest.SourceProofFailure(p.entry.source(), store.ErrAntigravityProofUnavailable)
+	}
+	return nil
+}
+
+func (w *usageWriter) start(p *preparedSource) error {
 	if w.tx != nil {
 		return nil
 	}
@@ -344,9 +360,6 @@ func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed
 func (w *usageWriter) unverified() bool { return unverifiedBatch(w.guard) }
 
 func (w *usageWriter) publish(p *preparedSource) error {
-	if w.unverified() && p.touchesAntigravity() {
-		return ingest.SourceProofFailure(p.entry.source(), store.ErrAntigravityProofUnavailable)
-	}
 	if p.unchanged {
 		return w.s.commitUnchangedCoverageTx(w.ctx, w.tx, p.entry)
 	}
@@ -376,7 +389,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 	for len(p.events)+len(p.tools) > writeTxRows {
 		events := p.events[:min(len(p.events), writeTxRows)]
 		tools := p.tools[:min(len(p.tools), writeTxRows-len(events))]
-		if err := w.begin(); err != nil {
+		if err := w.beginSource(p); err != nil {
 			return err
 		}
 		if current, err := w.s.checkpointCurrent(w.ctx, w.tx, p); err != nil || !current {
@@ -400,7 +413,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 		}
 		p.events, p.tools = p.events[len(events):], p.tools[len(tools):]
 	}
-	if err := w.begin(); err != nil {
+	if err := w.beginSource(p); err != nil {
 		return err
 	}
 	if current, err := w.s.checkpointCurrent(w.ctx, w.tx, p); err != nil || !current {

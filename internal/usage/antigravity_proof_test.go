@@ -1218,31 +1218,152 @@ func TestAntigravityProofUsageUnverifiedRemovalFromOtherHome(t *testing.T) {
 }
 
 func TestAntigravityProofUsageUnverifiedReclassifiedSource(t *testing.T) {
-	home := physicalTempDir(t)
-	oldHome := filepath.Join(home, ".codex", "sessions", "previous-home")
-	if err := os.MkdirAll(oldHome, 0o700); err != nil {
-		t.Fatal(err)
+	for _, scenario := range []string{"initial reservation", "stale checkpoint", "shared batch"} {
+		t.Run(scenario, func(t *testing.T) {
+			home := physicalTempDir(t)
+			oldHome := filepath.Join(home, ".codex", "sessions", "previous-home")
+			if err := os.MkdirAll(oldHome, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			l := newUsageProofLogInHome(t, fixture.Planner(1, 11, ""), oldHome)
+			l.scan(t)
+			before, raw := l.checkpoint(t), l.raw(t)
+			if err := os.WriteFile(l.path, []byte(`{"type":"session_meta","payload":{"session_id":"plain"}}`+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			l.s.Home = home
+			ordinary := churnSources[1]
+			ordinaryPath := ordinary.path(home, 0)
+			wantSources := 1
+			if scenario == "shared batch" {
+				writeSource(t, ordinaryPath, ordinary.lines(0, 1)...)
+				wantSources++
+			}
+			sources, err := l.s.Inventory(t.Context())
+			if err != nil || len(sources.Entries) != wantSources || sources.Entries[wantSources-1].Client != "codex" ||
+				sources.Entries[wantSources-1].Path != l.path {
+				t.Fatalf("existing Antigravity path not rediscovered as Codex: %v", err)
+			}
+			original := unverifiedBatch
+			restore := func() {
+				unverifiedBatch = original
+				l.s.afterSourceReduced, l.s.Open = nil, nil
+			}
+			t.Cleanup(restore)
+			if scenario == "stale checkpoint" {
+				changed, preparingAgain := false, false
+				l.s.afterSourceReduced = func(path string) {
+					if path != l.path {
+						return
+					}
+					if _, err := l.s.Store.DB.Exec("UPDATE usage_source_files SET modified_at=modified_at+1 WHERE path=?", path); err != nil {
+						t.Errorf("change the prepared checkpoint: %v", err)
+						return
+					}
+					// The artificial checkpoint change is part of the committed baseline.
+					before.modified++
+					changed = true
+				}
+				l.s.Open = func(path string) (SourceFile, error) {
+					if path == l.path && changed {
+						preparingAgain = true
+					}
+					return os.Open(path)
+				}
+				unverifiedBatch = func(*store.AntigravityPublication) bool { return preparingAgain }
+			} else {
+				unverifiedBatch = func(*store.AntigravityPublication) bool { return true }
+			}
+			if scenario == "shared batch" {
+				if sources.Entries[0].Path != ordinaryPath {
+					t.Fatal("ordinary source must precede the reclassified source")
+				}
+				ctx := t.Context()
+				first, prepareErr := l.s.prepareSource(ctx, sources.Entries[0], false, nil)
+				if prepareErr != nil {
+					t.Fatal(prepareErr)
+				}
+				defer first.close()
+				second, prepareErr := l.s.prepareSource(ctx, sources.Entries[1], false, nil)
+				if prepareErr != nil {
+					t.Fatal(prepareErr)
+				}
+				defer second.close()
+				w := usageWriter{s: l.s, ctx: ctx, failures: l.s.Failures}
+				defer w.abort()
+				if err := w.begin(); err != nil {
+					t.Fatal(err)
+				}
+				batch := w.guard
+				unverifiedBatch = func(publication *store.AntigravityPublication) bool {
+					if publication == nil || publication != batch {
+						t.Error("sources did not use the same publication")
+					}
+					return true
+				}
+				// Keep the ordinary write inside the batching window.
+				w.started = w.started.Add(time.Hour)
+				if done, err := w.writeReduced(0, first, true); err != nil || done || len(w.pending) != 1 {
+					t.Fatalf("ordinary source was not staged: done=%t pending=%d err=%v", done, len(w.pending), err)
+				}
+				_, err = w.writeReduced(1, second, true)
+				if commitErr := w.commit(); commitErr != nil {
+					t.Fatal(commitErr)
+				}
+				var events int
+				if err := l.s.Store.DB.QueryRowContext(ctx, "SELECT count(*) FROM usage_events WHERE source_path=?", ordinaryPath).Scan(&events); err != nil || events != 1 {
+					t.Errorf("ordinary source in the rejected source's batch did not commit: %d events, err=%v", events, err)
+				}
+			} else {
+				_, err = l.s.Scan(t.Context())
+			}
+			if issues := ingest.SourceIssues(err, home); len(issues) != 1 || issues[0].Reason != ingest.ReasonSourceProofUnverifiable || !ingest.NeedsRetry(err) {
+				t.Errorf("unverified reclassified source was not refused: %v", err)
+			}
+			if l.checkpoint(t) != before || !bytes.Equal(l.raw(t), raw) {
+				t.Fatal("unverified reclassified source changed its usage checkpoint or proof")
+			}
+			var nativeEvents, turn int
+			if err := l.s.Store.DB.QueryRow("SELECT count(*), coalesce(max(turn_index),0) FROM usage_events WHERE source_path=?", l.path).
+				Scan(&nativeEvents, &turn); err != nil || nativeEvents != 1 || turn != 2 {
+				t.Errorf("unverified reclassified source changed its usage events: count=%d turn=%d err=%v", nativeEvents, turn, err)
+			}
+			restore()
+			l.scan(t)
+			if current := l.checkpoint(t); ingest.IsAntigravitySourceIdentity(current.identity) || l.raw(t) != nil {
+				t.Fatalf("verified retry did not replace the native checkpoint: %s", current.identity)
+			}
+		})
 	}
-	l := newUsageProofLogInHome(t, fixture.Planner(1, 11, ""), oldHome)
-	l.scan(t)
-	before, raw := l.checkpoint(t), l.raw(t)
-	if err := os.WriteFile(l.path, []byte(`{"type":"session_meta","payload":{"session_id":"plain"}}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
+}
+
+func TestAntigravityProofUsageLargeNativeFirstPublication(t *testing.T) {
+	var log bytes.Buffer
+	for i := range writeTxRows + 1 {
+		log.WriteString(fixture.Planner(i+1, i+10, ""))
 	}
-	l.s.Home = home
-	sources, err := l.s.Inventory(t.Context())
-	if err != nil || len(sources.Entries) != 1 || sources.Entries[0].Client != "codex" || sources.Entries[0].Path != l.path {
-		t.Fatalf("existing Antigravity path not rediscovered as Codex: %v", err)
+	l := newUsageProofLog(t, log.String())
+	inventory, err := l.s.Inventory(t.Context())
+	if err != nil || len(inventory.Entries) != 1 {
+		t.Fatalf("large native source not discovered: %v", err)
 	}
 	original := unverifiedBatch
 	t.Cleanup(func() { unverifiedBatch = original })
-	unverifiedBatch = func(*store.AntigravityPublication) bool { return true }
-	_, err = l.s.Scan(t.Context())
-	if issues := ingest.SourceIssues(err, home); len(issues) != 1 || issues[0].Reason != ingest.ReasonSourceProofUnverifiable {
-		t.Errorf("unverified reclassified source was not refused: %v", err)
+	var first *store.AntigravityPublication
+	unverifiedBatch = func(guard *store.AntigravityPublication) bool {
+		if first == nil {
+			first = guard
+		}
+		return guard != first
 	}
-	if l.checkpoint(t) != before || !bytes.Equal(l.raw(t), raw) {
-		t.Fatal("unverified reclassified source changed its usage checkpoint or proof")
+	stats, err := l.s.scanFileMode(t.Context(), inventory.Entries[0], false)
+	if err != nil || stats["imported"] != writeTxRows+1 || first == nil {
+		t.Fatalf("large native first publication: stats=%v err=%v", stats, err)
 	}
-	l.turns(t, "2")
+	if count := countUsageEvents(t, l.s.Store); count != writeTxRows+1 {
+		t.Fatalf("large native publication committed %d events", count)
+	}
+	if len(l.raw(t)) == 0 {
+		t.Fatal("large native publication did not commit its proof")
+	}
 }

@@ -1462,28 +1462,169 @@ func TestAntigravityProofSessionUnverifiedRemovalFromOtherHome(t *testing.T) {
 }
 
 func TestAntigravityProofSessionUnverifiedReclassifiedSource(t *testing.T) {
-	home := physicalTempDir(t)
-	oldHome := filepath.Join(home, ".codex", "sessions", "previous-home")
-	if err := os.MkdirAll(oldHome, 0o700); err != nil {
+	for _, scenario := range []string{"initial reservation", "range reproof", "stale checkpoint", "shared batch"} {
+		t.Run(scenario, func(t *testing.T) {
+			home := physicalTempDir(t)
+			oldHome := filepath.Join(home, ".codex", "sessions", "previous-home")
+			if err := os.MkdirAll(oldHome, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			f := newSessionProofFixtureInHome(t, platform.AntigravityPrimaryLog, oldHome)
+			f.proof(t)
+			writeSessionSource(t, f.path, `{"type":"session_meta","payload":{"session_id":"plain"}}`,
+				`{"type":"visible_user_prompt","timestamp":"2026-02-01T10:00:00Z","payload":{"text":"Replacement"}}`)
+			const ordinaryName = "ordinary-batch.jsonl"
+			ordinaryPath := filepath.Join(home, ".codex", "sessions", ordinaryName)
+			wantSources, where := 1, ""
+			if scenario == "shared batch" {
+				writeSessionSource(t, ordinaryPath, `{"type":"session_meta","payload":{"session_id":"ordinary"}}`,
+					`{"type":"visible_user_prompt","timestamp":"2026-02-01T10:00:00Z","payload":{"text":"Sharedbatchretained"}}`)
+				wantSources++
+				where = " WHERE source_path NOT LIKE '%/" + ordinaryName + "'"
+			}
+			sources, err := ingest.Discover(home)
+			if err != nil || len(sources) != wantSources || sources[wantSources-1].Client != "codex" || sources[wantSources-1].Path != f.path {
+				t.Fatalf("existing Antigravity path not rediscovered as Codex: %v", err)
+			}
+			if scenario == "shared batch" && sources[0].Path != ordinaryPath {
+				t.Fatal("ordinary source must precede the reclassified source")
+			}
+			snapshot := func() sessionIndexSnapshot {
+				return sessionIndexSnapshot{
+					sources:   snapshotSessionRows(t, f.index.DB, "SELECT * FROM session_sources"+where+" ORDER BY source_path"),
+					metadata:  snapshotSessionRows(t, f.index.DB, "SELECT * FROM session_metadata"+where+" ORDER BY source_path,client,session_id"),
+					documents: snapshotSessionRows(t, f.index.DB, "SELECT * FROM session_documents"+where+" ORDER BY rowid"),
+				}
+			}
+			before := snapshot()
+
+			begin, unverified, reprove := beginSessionPublication, unverifiedBatch, beforeRangeReprove
+			continueBatch := continueSessionBatch
+			restore := func() {
+				beginSessionPublication, unverifiedBatch, beforeRangeReprove = begin, unverified, reprove
+				continueSessionBatch = continueBatch
+			}
+			t.Cleanup(restore)
+			reservations, rangeReads := 0, 0
+			beginSessionPublication = func(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
+				reservations++
+				if reservations == 1 {
+					switch scenario {
+					case "range reproof":
+						fixture.Append(t, f.path, `{"type":"visible_user_prompt","timestamp":"2026-02-01T10:01:00Z","payload":{"text":"Lateappend"}}`+"\n")
+					case "stale checkpoint":
+						if _, err := db.ExecContext(ctx, "UPDATE session_sources SET priority=priority+1 WHERE source_path=?", f.path); err != nil {
+							t.Fatal(err)
+						}
+						before = snapshot()
+					}
+				}
+				return begin(ctx, db)
+			}
+			beforeRangeReprove = func() { rangeReads++ }
+			wantReservations, wantRangeReads := 2, 0
+			switch scenario {
+			case "initial reservation":
+				wantReservations = 1
+			case "range reproof":
+				wantRangeReads = 1
+			case "shared batch":
+				wantReservations = 1
+				continueSessionBatch = func(time.Time, bool) bool { return true }
+			}
+			unverifiedBatch = func(*store.AntigravityPublication) bool { return reservations == wantReservations }
+			const inventoryID = "reclassified"
+			var epoch int64
+			if err := f.index.DB.QueryRow("SELECT epoch FROM session_index_generation WHERE singleton=1").Scan(&epoch); err != nil {
+				t.Fatal(err)
+			}
+			inventory := make([]store.InventorySource, 0, len(sources))
+			for _, source := range sources {
+				inventory = append(inventory, store.InventorySource{Path: source.Path, Identity: source.Identity, End: source.Size})
+			}
+			if err := f.index.AcceptInventory(t.Context(), inventoryID, epoch, inventory, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			options := f.options
+			options.Batch, options.PreparedSources, options.CoverageInventoryID = true, sources, inventoryID
+			_, err = ScanWithOptions(t.Context(), f.index.DB, home, options)
+			if issues := ingest.SourceIssues(err, home); len(issues) != 1 || issues[0].Reason != ingest.ReasonSourceProofUnverifiable ||
+				!ingest.NeedsRetry(err) {
+				t.Errorf("unverified reclassified source did not report a retryable source_proof_unverifiable: %v", err)
+			}
+			if reservations != wantReservations || rangeReads != wantRangeReads {
+				t.Errorf("reservations=%d range reads=%d, want %d and %d", reservations, rangeReads, wantReservations, wantRangeReads)
+			}
+			if got := snapshot(); !reflect.DeepEqual(got, before) {
+				t.Error("unverified reclassified source changed documents, metadata or checkpoint/proof bytes")
+			}
+			var coverage string
+			if err := f.index.DB.QueryRow("SELECT state FROM source_domain_checkpoints WHERE inventory_id=? AND source_path=?", inventoryID, f.path).
+				Scan(&coverage); err != nil || coverage != "pending" {
+				t.Errorf("unverified reclassified source advanced coverage: state=%q err=%v", coverage, err)
+			}
+
+			if scenario == "shared batch" {
+				docs, err := Search(t.Context(), f.index.DB, "Sharedbatchretained")
+				if err != nil || len(docs) != 1 {
+					t.Errorf("ordinary source in the rejected source's batch did not commit: %d documents, err=%v", len(docs), err)
+				}
+			}
+
+			restore()
+			if _, err := ScanWithOptions(t.Context(), f.index.DB, home, f.options); err != nil {
+				t.Fatalf("verified retry did not converge: %v", err)
+			}
+			f.search(t, "Alpha", 0)
+			f.search(t, "Replacement", 1)
+			if scenario == "range reproof" {
+				f.search(t, "Lateappend", 1)
+			}
+			var identity string
+			var proof []byte
+			if err := f.index.DB.QueryRow("SELECT identity,antigravity_proof FROM session_sources WHERE source_path=?", f.path).Scan(&identity, &proof); err != nil || ingest.IsAntigravitySourceIdentity(identity) || proof != nil {
+				t.Fatalf("verified retry did not replace the native checkpoint: identity=%q proof=%x err=%v", identity, proof, err)
+			}
+		})
+	}
+}
+
+func TestAntigravityProofSessionLargeNativeFirstPublication(t *testing.T) {
+	f := newSessionProofFixture(t, platform.AntigravityPrimaryLog)
+	fixture.Row(t, f.summary, "large", f.root, "")
+	var log bytes.Buffer
+	for i := range writeTxRows + 1 {
+		log.WriteString(proofStep(i+1, "Large"))
+	}
+	path := fixture.Log(t, f.root, "large", platform.AntigravityPrimaryLog, log.String())
+	sources, err := ingest.Discover(f.home)
+	if err != nil {
 		t.Fatal(err)
 	}
-	f := newSessionProofFixtureInHome(t, platform.AntigravityPrimaryLog, oldHome)
-	before := f.proof(t)
-	writeSessionSource(t, f.path, `{"type":"session_meta","payload":{"session_id":"plain"}}`,
-		`{"type":"visible_user_prompt","timestamp":"2026-02-01T10:00:00Z","payload":{"text":"Replacement"}}`)
-	sources, err := ingest.Discover(home)
-	if err != nil || len(sources) != 1 || sources[0].Client != "codex" || sources[0].Path != f.path {
-		t.Fatalf("existing Antigravity path not rediscovered as Codex: %v", err)
+	options := f.options
+	options.Batch = true
+	for _, source := range sources {
+		if source.Path == path {
+			options.PreparedSources = []ingest.Source{source}
+			break
+		}
 	}
-	unverifiedBatches(t)
-	_, err = ScanWithOptions(t.Context(), f.index.DB, home, f.options)
-	if issues := ingest.SourceIssues(err, home); len(issues) != 1 || issues[0].Reason != ingest.ReasonSourceProofUnverifiable {
-		t.Errorf("unverified reclassified source was not refused: %v", err)
+	if len(options.PreparedSources) != 1 {
+		t.Fatal("large native source was not discovered")
 	}
-	var got []byte
-	if err := f.index.DB.QueryRow("SELECT antigravity_proof FROM session_sources WHERE source_path=?", f.path).Scan(&got); err != nil || !bytes.Equal(got, before) {
-		t.Fatalf("unverified reclassified source changed its session proof: %v", err)
+	begin, unverified := beginSessionPublication, unverifiedBatch
+	t.Cleanup(func() { beginSessionPublication, unverifiedBatch = begin, unverified })
+	reservations := 0
+	beginSessionPublication = func(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
+		reservations++
+		return begin(ctx, db)
 	}
-	f.search(t, "Alpha", 1)
-	f.search(t, "Replacement", 0)
+	unverifiedBatch = func(*store.AntigravityPublication) bool { return reservations > 1 }
+	if _, err = ScanWithOptions(t.Context(), f.index.DB, f.home, options); err != nil {
+		t.Fatal(err)
+	}
+	if reservations != 1 {
+		t.Fatalf("large native first publication opened %d writers", reservations)
+	}
+	f.search(t, "Large", writeTxRows+1)
 }

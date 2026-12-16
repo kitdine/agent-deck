@@ -173,11 +173,25 @@ func (w *sessionWriter) begin() error {
 	return w.start(nil)
 }
 
-func (w *sessionWriter) beginUpdate(update sourceUpdate) error {
-	if p := update.publication; p != nil && p.candidate != nil {
-		return w.start(p)
+// beginSource admits the prepared source on the current reservation. All
+// source reopens go through here before creating a savepoint or writing rows.
+func (w *sessionWriter) beginSource(p *preparedUpdate) error {
+	proof := p.update.publication
+	if proof != nil && proof.candidate == nil {
+		proof = nil
 	}
-	return w.begin()
+	fresh := w.tx == nil
+	if err := w.start(proof); err != nil {
+		return err
+	}
+	if err := w.refuseUnverified(p); err != nil {
+		if fresh {
+			// A rejected reservation has no source savepoint to roll back to.
+			w.abort()
+		}
+		return err
+	}
+	return nil
 }
 
 func (w *sessionWriter) start(proof *sessionProof) error {
@@ -449,7 +463,7 @@ func (w *sessionWriter) write(p *preparedUpdate, nextReady bool) (bool, error) {
 }
 
 func (w *sessionWriter) writeAttempt(p *preparedUpdate, nextReady bool) (bool, error) {
-	if err := w.beginUpdate(p.update); err != nil {
+	if err := w.beginSource(p); err != nil {
 		return false, err
 	}
 	if err := w.exec("SAVEPOINT session_source"); err != nil {
@@ -503,7 +517,7 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 			return prepareErr
 		}
 		p.update, p.changed = update, changed
-		if err = w.beginUpdate(p.update); err != nil {
+		if err = w.beginSource(p); err != nil {
 			return err
 		}
 		if err = w.exec("SAVEPOINT session_source"); err != nil {
@@ -515,9 +529,6 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 		if !current {
 			return ingest.ErrSourceChanged
 		}
-	}
-	if err = w.refuseUnverified(p); err != nil {
-		return err
 	}
 	if !p.changed && p.update.movedFrom == "" {
 		if p.update.precondition.bounded {
@@ -534,10 +545,6 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 		if err != nil {
 			return err
 		}
-	}
-	// The confirmations above may have released the writer and begun again.
-	if err = w.refuseUnverified(p); err != nil {
-		return err
 	}
 	if !p.changed && p.update.movedFrom == "" {
 		err = commitUnchangedSessionCoverageTx(w.ctx, w.tx, []source{p.src}, w.inventoryID)
@@ -635,7 +642,7 @@ func (w *sessionWriter) publishPrefix(p *preparedUpdate) (int, error) {
 		}
 		for !excluded && len(results[i].Documents) > 0 && pending > writeTxRows {
 			block := results[i].Documents[:min(len(results[i].Documents), writeTxRows)]
-			if err = w.begin(); err != nil {
+			if err = w.beginSource(p); err != nil {
 				return published, err
 			}
 			if err = insertDocuments(w.ctx, w.tx, update.path, block); err != nil {
@@ -652,7 +659,7 @@ func (w *sessionWriter) publishPrefix(p *preparedUpdate) (int, error) {
 		}
 	}
 	p.update.results = results
-	if err := w.begin(); err != nil {
+	if err := w.beginSource(p); err != nil {
 		return published, err
 	}
 	return published, w.exec("SAVEPOINT session_source")
@@ -699,7 +706,7 @@ func (w *sessionWriter) confirmUnchanged(p *preparedUpdate) error {
 	if err != nil {
 		return ingest.SourceFailure(p.src.observed(), err)
 	}
-	if err = w.begin(); err != nil {
+	if err = w.beginSource(p); err != nil {
 		return err
 	}
 	if err = w.exec("SAVEPOINT session_source"); err != nil {
@@ -741,7 +748,7 @@ func (w *sessionWriter) rebuildCaptured(p *preparedUpdate) error {
 		return ingest.SourceFailure(p.src.observed(), ingest.ErrSourceChanged)
 	}
 	p.update, p.changed = update, changed
-	if err = w.beginUpdate(p.update); err != nil {
+	if err = w.beginSource(p); err != nil {
 		return err
 	}
 	if err = w.exec("SAVEPOINT session_source"); err != nil {
@@ -787,7 +794,7 @@ func (w *sessionWriter) confirmRange(p *preparedUpdate) error {
 			return ingest.SourceFailure(p.src.observed(), err)
 		}
 		p.update.rangeProof = proof
-		if err = w.begin(); err != nil {
+		if err = w.beginSource(p); err != nil {
 			return err
 		}
 		if err = w.exec("SAVEPOINT session_source"); err != nil {
