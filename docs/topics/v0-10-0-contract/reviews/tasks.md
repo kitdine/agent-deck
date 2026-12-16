@@ -547,3 +547,13 @@ Completion gate: NOT_VERIFIED
 - **V0100-CONTRACT-R27-F4 · P3**：发布说明未写旧大号额度小组件升级后可能只显示主端。
 - **V0100-CONTRACT-R27-F5 · P3**：发布说明误写 Antigravity 缺少模型的条件。
 - **V0100-CONTRACT-R27-F6 · P3**：项目状态页的更新日期未同步。
+
+## Round 28 — 2026-12-16
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+由新的 Codex 6.1 Terra high 冷会话复评第 27 轮修复，对象 `93055af8473595fcfc6d4324c6885a6514351897`，结论 FAIL，8/10。第 27 轮六条全部关闭：V0100-CONTRACT-R27-F1 closed，V0100-CONTRACT-R27-F2 closed（已撤下勾选，待通过后更新），V0100-CONTRACT-R27-F3 closed，V0100-CONTRACT-R27-F4 closed，V0100-CONTRACT-R27-F5 closed，V0100-CONTRACT-R27-F6 closed。移出两张 Codex 账本工单后，成员表与联合验收第 11 项一致，没有误删仍有效的要求。
+
+- **V0100-CONTRACT-R28-F1 · P2**：修复 F1 时要求用户升级后原地执行 `session rebuild`，会丢失原始日志已不存在的索引内容。已改为说明原地升级保留索引、无需重建，重建只用于恢复仅含核心库的备份之后。

@@ -4157,10 +4157,10 @@ specify one. If the state path contains `%`, omit `--include-sessions` when
 backing up the core with v0.9.0. It can read sessions from `runA` instead
 of `run%41`, which the core schema check cannot detect.
 
-After upgrading, run `agentdeck session rebuild` against the same state
-directory to reindex the original logs. A core-only restore lacks the old
-session checkpoints and any indexed content no longer available in the logs.
-Reapply any `session exclude` rules before rebuilding a restored index.
+An in-place upgrade keeps the existing session index and needs no rebuild.
+After restoring a core-only archive, reapply any `session exclude` rules and
+run `agentdeck session rebuild` to index the original logs. Old session
+checkpoints and content no longer available in the logs cannot be recovered.
 
 Use compatible writers for the same state root. Prefer a build that still
 supports core schema 41. If an older build is required, restore the selected

@@ -1807,9 +1807,9 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
 
    **状态目录路径含 `%` 时，先用 v0.9.0 备份核心库，不要加 `--include-sessions`。**
    旧版可能把 `run%41` 当成 `runA`，误读相邻目录的会话库，检查核心 Schema 也发现不了。
-   升级后在同一状态目录执行 `agentdeck session rebuild`，从原始日志重建索引。
-   如果从仅含核心库的备份恢复，旧会话检查点和仅存于索引的内容无法从日志还原，
-   重建前还需重新设置原有的 `session exclude` 排除规则。
+   原地升级会保留现有会话索引，不需要重建。只有从仅含核心库的备份恢复时，才先重新设置
+   原有的 `session exclude` 排除规则，再用 `agentdeck session rebuild` 从原始日志建立索引。
+   旧会话检查点和日志中已不存在的内容无法还原。
 
    平时使用默认状态目录的，执行这一条。
 
