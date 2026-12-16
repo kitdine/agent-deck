@@ -649,10 +649,12 @@ final class MenuBarViewModelTests: XCTestCase {
 	}
 
 	func testUsageRoundTallFailureNoticeLeavesLastSessionReachableByScrolling() async throws {
-		let lastTitle = "Bottom Session Fixture"
+		let lastTitle = "Bottom Session"
+		let lastProject = "bottom-project"
 		let date = "2026-08-13T10:00:00Z"
 		let recent = (1...6).map { index -> [String: Any] in
-			var session = WireFixture.scopeRecent(id: "scroll-session-\(index)")
+			var session = WireFixture.scopeRecent(id: "scroll-session-\(index)",
+				project: index == 6 ? lastProject : "agent-deck")
 			session["title"] = index == 6 ? lastTitle : "Scroll session \(index)"
 			return session
 		}
@@ -663,58 +665,110 @@ final class MenuBarViewModelTests: XCTestCase {
 		for locale in ["en", "zh-Hans"] {
 			for width in [280, 420] {
 				try await withUsageRoundWindow(width: width, locale: locale) { model, sender, host, window in
+					let name = "\(locale) \(width)pt"
 					model.selectPanel(.sessions)
 					sender.yield(try roundReply("failed", count: .max, partial: true, sessionFailed: true,
 						generatedAt: date, envelope: envelope))
 					await model.coordinator.requestExplicitManualRefresh()
-					try await settleUsageRoundWindow(host)
-					let name = "\(locale) \(width)pt"
+
 					XCTAssertEqual(model.sessionsPanel.scope.rows.last?.title, lastTitle, name)
+					let subtitle = try XCTUnwrap(model.sessionsPanel.scope.rows.last?.session.subtitle, name)
 					XCTAssertEqual(host.bounds.width, CGFloat(width), name)
 					let notice = try XCTUnwrap(model.usageRoundNotice, name)
 					XCTAssertEqual(notice, DesktopCopy.UsageRoundNotice(malformed: .max, hasSourceIssues: true), name)
 					let detail = try XCTUnwrap(notice.detail, name)
 					let failure = try XCTUnwrap(model.pinnedRefreshFailure, name)
-					XCTAssertEqual(try usageRoundRefreshButton(in: host).accessibilityLabel(),
-						t(DesktopCopy.refreshFailedAction), name)
-					let status = try XCTUnwrap(usageRoundElement(in: host) {
-						$0.contains(notice.scope) && $0.contains(notice.result) && $0.contains(detail)
-					}, name)
-					_ = try XCTUnwrap(usageRoundElement(in: host) { $0.contains(failure) }, name)
-					let scroll = try XCTUnwrap(hostedSubview(in: host, matching: { $0 is NSScrollView }) as? NSScrollView, name)
+					let expectedStatus = [notice.scope, notice.result, detail, failure]
+					var rendered: [UsageRoundTextLine] = []
+					let diagnostics: () -> String = {
+						rendered.map { "\($0.text) @ \($0.frame)" }.joined(separator: " | ")
+					}
+					let frameEvidence = { "\(name)\nRendered: \(diagnostics())" }
+					let scroll: NSScrollView = try await waitForUsageRoundLayout(host, "failure and scroll viewport render at \(name)", diagnostics: diagnostics) {
+						rendered = try usageRoundRenderedText(in: host, locale: locale)
+						guard let scroll = hostedSubview(in: host, matching: { $0 is NSScrollView }) as? NSScrollView,
+							scroll.documentView != nil,
+							usageRoundRefreshButton(in: host)?.accessibilityLabel() == t(DesktopCopy.refreshFailedAction)
+						else { return nil }
+						guard expectedStatus.allSatisfy({ usageRoundFrame(of: $0, in: rendered) != nil }) else { return nil }
+						return scroll
+					}
 					let clip = scroll.contentView
 					let document = try XCTUnwrap(scroll.documentView, name)
+					let documentSize = document.frame.size
 					let bottom = document.frame.maxY - clip.bounds.height
-					XCTAssertGreaterThan(bottom, clip.bounds.minY + 20, name)
-					let viewport = window.convertToScreen(clip.convert(clip.bounds, to: nil))
-					let rowMatch: (String) -> Bool = { $0.hasPrefix(lastTitle + ",") }
-					if let before = usageRoundElement(in: host, matching: rowMatch) {
-						XCTAssertFalse(viewport.contains(before.frame), name)
+					let origin = clip.bounds.origin
+					let viewport = clip.convert(clip.bounds, to: nil)
+					// One point allows small OCR edge shifts in the 3x bitmap.
+					let tolerance: CGFloat = 1
+					let paddedViewport = viewport.insetBy(dx: -tolerance, dy: -tolerance)
+					XCTAssertGreaterThan(bottom, origin.y + 20, frameEvidence())
+					let status = try expectedStatus.map { text in
+						try XCTUnwrap(usageRoundFrame(of: text, in: rendered), frameEvidence())
 					}
-					XCTAssertGreaterThanOrEqual(status.frame.minY, viewport.maxY, name)
+					for frame in status {
+						XCTAssertGreaterThanOrEqual(frame.minY, viewport.maxY - tolerance,
+							"the failure notice stays above the viewport at \(frameEvidence())")
+					}
 
-					let origin = clip.bounds.minY
-					clip.scroll(to: CGPoint(x: clip.bounds.minX, y: bottom))
+					clip.scroll(to: CGPoint(x: origin.x, y: bottom))
 					scroll.reflectScrolledClipView(clip)
-					try await settleUsageRoundWindow(host)
-					XCTAssertGreaterThan(clip.bounds.minY, origin, name)
-					XCTAssertEqual(clip.bounds.minY, bottom, accuracy: 1, name)
-					let row = try XCTUnwrap(usageRoundElement(in: host, matching: rowMatch), name)
-					XCTAssertFalse(row.frame.isEmpty, name)
-					XCTAssertTrue(viewport.insetBy(dx: -1, dy: -1).contains(row.frame), name)
-					let pinned = try XCTUnwrap(usageRoundElement(in: host) { $0.contains(notice.result) }, name)
-					XCTAssertEqual(pinned.frame, status.frame, name)
+					let scrolled: (row: CGRect, project: CGRect, status: [CGRect]) = try await waitForUsageRoundLayout(
+						host, "the last session and the failure notice render together after scrolling at \(name)", diagnostics: diagnostics
+					) {
+						rendered = try usageRoundRenderedText(in: host, locale: locale)
+						let pinned = expectedStatus.compactMap { usageRoundFrame(of: $0, in: rendered) }
+						guard let row = usageRoundFrame(of: lastTitle, in: rendered),
+							let project = usageRoundFrame(of: lastProject, in: rendered),
+							pinned.count == expectedStatus.count
+						else { return nil }
+						return (row, project, pinned)
+					}
+					let scrolledOrigin = clip.bounds.origin
+					XCTAssertGreaterThan(scrolledOrigin.y, origin.y, frameEvidence())
+					XCTAssertEqual(scrolledOrigin.y, bottom, accuracy: tolerance, frameEvidence())
+					XCTAssertEqual(scrolledOrigin.x, origin.x, accuracy: tolerance, frameEvidence())
+					XCTAssertIdentical(scroll.documentView, document, frameEvidence())
+					XCTAssertEqual(document.frame.size, documentSize, frameEvidence())
+					XCTAssertEqual(clip.convert(clip.bounds, to: nil), viewport, frameEvidence())
+					XCTAssertFalse(scrolled.row.isEmpty, frameEvidence())
+					XCTAssertFalse(scrolled.project.isEmpty, frameEvidence())
+					XCTAssertLessThan(scrolled.project.midY, scrolled.row.midY, frameEvidence())
+					let rowText = scrolled.row.union(scrolled.project)
+					XCTAssertTrue(paddedViewport.contains(rowText), frameEvidence())
 
-					let center = window.convertPoint(fromScreen: CGPoint(x: row.frame.midX, y: row.frame.midY))
+					// Convert the observed offset back to window coordinates, including the clip view's orientation.
+					let shift = clip.convert(scrolledOrigin, to: nil).y - clip.convert(origin, to: nil).y
+					let initialRowText = rowText.offsetBy(dx: 0, dy: shift)
+					XCTAssertLessThanOrEqual(initialRowText.maxY, viewport.minY - tolerance,
+						"the last session's text starts below the viewport at \(frameEvidence())")
+					for (before, after) in zip(status, scrolled.status) {
+						XCTAssertTrue(before.insetBy(dx: -tolerance, dy: -tolerance).contains(after)
+							&& after.insetBy(dx: -tolerance, dy: -tolerance).contains(before),
+							"the failure notice stays in place at \(frameEvidence())\n\(before) -> \(after)")
+					}
+					XCTAssertNil(usageRoundFrame(of: subtitle, in: rendered),
+						"the detail subtitle is absent before clicking at \(frameEvidence())")
+
+					// Order the test window offscreen for local mouse event delivery.
+					window.setFrameOrigin(CGPoint(x: -10_000, y: -10_000))
+					window.orderFrontRegardless()
+					XCTAssertFalse(window.isKeyWindow, name)
+					let center = CGPoint(x: scrolled.row.midX, y: scrolled.row.midY)
 					for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
 						let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: center, modifierFlags: [],
 							timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
 							context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
-						NSApp.sendEvent(event)
+						NSApp.sendEvent(try XCTUnwrap(event.window === window ? event : nil, name))
 					}
-					try await settleUsageRoundWindow(host)
-					_ = try XCTUnwrap(usageRoundElement(in: host) { $0 == t(DesktopCopy.sessionOriginBack) },
-						"clicking the visible last session opens its detail at \(name)")
+					let _: CGRect = try await waitForUsageRoundLayout(host, "clicking the last session opens its detail at \(name)", diagnostics: diagnostics) {
+						rendered = try usageRoundRenderedText(in: host, locale: locale)
+						guard let heading = usageRoundFrame(of: lastTitle, in: rendered),
+							let detail = usageRoundFrame(of: subtitle, in: rendered),
+							paddedViewport.contains(heading.union(detail))
+						else { return nil }
+						return detail
+					}
 				}
 			}
 		}
@@ -737,27 +791,29 @@ final class MenuBarViewModelTests: XCTestCase {
 		let host = NSHostingView(rootView: MenuBarSurfaceView(model: model, height: height)
 			.environment(\.locale, DesktopLocale.current))
 		let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: CGFloat(width), height: height),
-			styleMask: [.titled], backing: .buffered, defer: false)
+			styleMask: [.borderless], backing: .buffered, defer: false)
 		window.isReleasedWhenClosed = false
-		window.title = "AgentDeck Round XCTest"
 		window.contentView = host
-		window.center()
-		let policy = NSApp.activationPolicy()
-		NSApp.setActivationPolicy(.regular)
-		defer { window.close(); NSApp.setActivationPolicy(policy) }
-		NSApp.activate(ignoringOtherApps: true)
-		window.makeKeyAndOrderFront(nil)
-		try await settleUsageRoundWindow(host)
-		XCTAssertTrue(window.isKeyWindow, "the test sends events only to its own keyboard window")
+		window.appearance = NSAppearance(named: .aqua)
+		defer { window.close() }
 		try await test(model, sender, host, window)
 	}
 
-	private func settleUsageRoundWindow(_ host: NSView) async throws {
-		for _ in 0..<6 {
+	private func waitForUsageRoundLayout<Value>(_ host: NSView, _ description: String,
+		diagnostics: () -> String, file: StaticString = #filePath, line: UInt = #line, _ probe: () throws -> Value?
+	) async throws -> Value {
+		let deadline = ContinuousClock.now + .seconds(5)
+		var attempts = 0
+		while true {
 			host.layoutSubtreeIfNeeded()
 			host.displayIfNeeded()
-			try await Task.sleep(for: .milliseconds(25))
+			if let value = try probe() { return value }
+			attempts += 1
+			// Allow three complete probes even if Vision consumes the retry budget.
+			if attempts >= 3, ContinuousClock.now >= deadline { break }
+			try await Task.sleep(for: .milliseconds(20))
 		}
+		return try XCTUnwrap(nil as Value?, "\(description)\nRendered: \(diagnostics())", file: file, line: line)
 	}
 
 	private func hostedSubview(in view: NSView, matching matches: (NSView) -> Bool) -> NSView? {
@@ -768,29 +824,66 @@ final class MenuBarViewModelTests: XCTestCase {
 		return nil
 	}
 
-	private func usageRoundRefreshButton(in host: NSView) throws -> NSButton {
-		try XCTUnwrap(hostedSubview(in: host) { $0.identifier?.rawValue.hasPrefix("menubar.refresh.") == true } as? NSButton)
+	private func usageRoundRefreshButton(in host: NSView) -> NSButton? {
+		hostedSubview(in: host) { $0.identifier?.rawValue.hasPrefix("menubar.refresh.") == true } as? NSButton
 	}
 
-	/// Read the local SwiftUI accessibility representation for identity and
-	/// geometry. This does not enable any system assistive technology.
-	private func usageRoundElement(in node: NSObject, matching matches: (String) -> Bool, depth: Int = 0)
-		-> (frame: CGRect, node: NSObject)? {
-		guard depth < 40 else { return nil }
-		func value(_ selector: Selector) -> Any? {
-			node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+	private struct UsageRoundTextLine {
+		let text: String
+		let frame: CGRect
+	}
+
+	/// Capture the test host's view in a bitmap with three pixels per point.
+	private func usageRoundRenderedText(in host: NSView, locale: String) throws -> [UsageRoundTextLine] {
+		let size = host.bounds.size
+		let scale = 3
+		let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil,
+			pixelsWide: Int(size.width) * scale, pixelsHigh: Int(size.height) * scale,
+			bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+			colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+		bitmap.size = size
+		host.cacheDisplay(in: host.bounds, to: bitmap)
+		let image = try XCTUnwrap(bitmap.cgImage)
+		let request = VNRecognizeTextRequest()
+		request.recognitionLevel = .accurate
+		request.recognitionLanguages = locale == "en" ? ["en-US"] : ["zh-Hans", "en-US"]
+		request.usesLanguageCorrection = false
+		try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+		let bounds = host.convert(host.bounds, to: nil)
+		return (request.results ?? []).compactMap { observation in
+			guard let text = observation.topCandidates(1).first?.string else { return nil }
+			let rect = observation.boundingBox
+			return UsageRoundTextLine(text: text, frame: CGRect(
+				x: bounds.minX + rect.minX * bounds.width, y: bounds.minY + rect.minY * bounds.height,
+				width: rect.width * bounds.width, height: rect.height * bounds.height))
 		}
-		let text = [#selector(NSAccessibilityProtocol.accessibilityLabel), #selector(NSAccessibilityProtocol.accessibilityValue),
-			#selector(NSAccessibilityProtocol.accessibilityValueDescription)].compactMap { selector -> String? in
-			let raw = value(selector)
-			return raw as? String ?? (raw as? NSAttributedString)?.string
-		}.filter { !$0.isEmpty }.joined(separator: " ")
-		if matches(text), let frame = (node.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue {
-			return (frame, node)
+	}
+
+	private func usageRoundFrame(of text: String, in lines: [UsageRoundTextLine]) -> CGRect? {
+		func normalize(_ string: String) -> String {
+			string.lowercased().filter { $0.isLetter || $0.isNumber }
 		}
-		let children = value(#selector(NSAccessibilityProtocol.accessibilityChildren)) as? [NSObject] ?? []
-		for child in children {
-			if let match = usageRoundElement(in: child, matching: matches, depth: depth + 1) { return match }
+		let expected = normalize(text)
+		for (index, first) in lines.enumerated() {
+			var recognized = normalize(first.text)
+			if recognized.contains(expected) { return first.frame }
+			guard !recognized.isEmpty, expected.hasPrefix(recognized) else { continue }
+			var frame = first.frame
+			var previous = first.frame
+			for line in lines.dropFirst(index + 1).prefix(3) {
+				let next = line.frame
+				let gap = previous.minY - next.maxY
+				// Wrapped lines in this panel share a leading edge and have at most a line of vertical space between them.
+				guard abs(next.minX - first.frame.minX) <= 4,
+					next.midY < previous.midY,
+					gap >= -2, gap <= max(previous.height, next.height)
+				else { break }
+				recognized += normalize(line.text)
+				frame = frame.union(next)
+				if recognized == expected { return frame }
+				if !expected.hasPrefix(recognized) { break }
+				previous = next
+			}
 		}
 		return nil
 	}

@@ -217,7 +217,9 @@ func TestUsageNativeFailureKeepsSharedCapture(t *testing.T) {
 	for _, rewrite := range []bool{false, true} {
 		t.Run(fmt.Sprintf("rewrite=%t", rewrite), func(t *testing.T) {
 			ctx := t.Context()
-			log := newUsageProofLog(t, fixture.Planner(1, 11, ""))
+			// Antigravity discovery resolves HOME. Give Codex the same spelling
+			// so path ordering still stages the ordinary source first.
+			log := newUsageProofLogInHome(t, fixture.Planner(1, 11, ""), physicalTempDir(t))
 			log.scan(t)
 			before := log.checkpoint(t)
 			fixture.Append(t, log.path, fixture.Planner(3, 13, ""))
