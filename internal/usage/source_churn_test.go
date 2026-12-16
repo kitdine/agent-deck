@@ -121,7 +121,7 @@ func TestSharedStreamSourceChurnBeforePublishFailsOnlyThatSource(t *testing.T) {
 				t.Cleanup(func() { database.Close() })
 				targetPath := src.path(home, target)
 				var wanted int
-				err = churnRound(t, database, home, nil, targetPath, func() {
+				err = churnRound(t, ctx, database, home, nil, targetPath, func() {
 					wanted = c.apply(t, src, home, targetPath)
 				})
 				requireSourceFailure(t, err, home, targetPath, "source_unreadable", true)
@@ -129,7 +129,7 @@ func TestSharedStreamSourceChurnBeforePublishFailsOnlyThatSource(t *testing.T) {
 					t.Fatalf("events after the churned round = %d, want %d from the unchanged sources", got, sources-1)
 				}
 
-				if err = churnRound(t, database, home, nil, "", nil); err != nil {
+				if err = churnRound(t, ctx, database, home, nil, "", nil); err != nil {
 					t.Fatalf("scan after the churn = %v, want convergence", err)
 				}
 				if got := countUsageEvents(t, database); got != sources-1+wanted {
@@ -173,12 +173,10 @@ func requireSourceFailure(t *testing.T, err error, home, path, reason string, ch
 	}
 }
 
-// churnRound runs one coordinated scan of a four-source home whose second
-// source is the target. The scan waits, deterministically, until the first
-// source is published and the target is reduced and queued for its own
-// publication, then runs before and returns when the target may be published.
+// churnRound stages the second source after reduction until the first source
+// commits. Churn then runs on the test goroutine before publication resumes.
 // A round without a target runs unhindered.
-func churnRound(t *testing.T, database *store.Store, home string, stat func(string) (os.FileInfo, error), target string, before func()) error {
+func churnRound(t *testing.T, ctx context.Context, database *store.Store, home string, stat func(string) (os.FileInfo, error), target string, before func()) error {
 	t.Helper()
 	service := New(database, home)
 	service.MachineIdentity = func(context.Context) (string, error) { return "machine-a", nil }
@@ -192,27 +190,94 @@ func churnRound(t *testing.T, database *store.Store, home string, stat func(stri
 	t.Cleanup(coordinator.Close)
 	coordinator.ConsumerDone(ingest.ConsumerSession)
 	service.Coordinator = coordinator
-	if before != nil {
-		reduced := make(chan struct{})
-		service.afterSourceReduced = func(path string) {
-			if path == target {
-				close(reduced)
-			}
+	if before == nil {
+		_, err = service.Scan(ctx)
+		return err
+	}
+	if len(discovered) < 2 || discovered[1].Path != target {
+		return fmt.Errorf("churn fixture requires the target to follow the first source")
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	reduced, release := make(chan struct{}), make(chan struct{})
+	service.afterSourceReduced = func(path string) {
+		if path != target {
+			return
 		}
-		service.Progress = churnProgress{update: func(progress ScanProgress) {
-			if progress.Processed != 1 {
+		close(reduced)
+		// Withhold the result from the writer's nextReady check.
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+	service.Progress = churnProgress{update: func(progress ScanProgress) {
+		if progress.Processed != 1 || progress.Skipped != 0 {
+			return
+		}
+		select {
+		case <-reduced:
+			before()
+			close(release)
+		case <-ctx.Done():
+		}
+	}}
+	_, err = service.Scan(ctx)
+	if ctx.Err() != nil {
+		return errors.Join(err, fmt.Errorf("churn fixture waiting for the first commit and target reduction: %w", ctx.Err()))
+	}
+	return err
+}
+
+func TestChurnRoundHandshakeBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sources int
+	}{
+		{"single source", 1},
+		{"first source unreadable", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			home := filepath.Join(root, "home")
+			src := churnSources[0]
+			for i := range tc.sources {
+				writeSource(t, src.path(home, i), src.lines(i, 1)...)
+			}
+			db, err := store.Open(t.Context(), filepath.Join(root, "state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if tc.sources == 1 {
+				if err := churnRound(t, t.Context(), db, home, nil, "", nil); err != nil {
+					t.Fatalf("single source without churn: %v", err)
+				}
+				if err := churnRound(t, t.Context(), db, home, nil, src.path(home, 0), func() {
+					t.Error("churn requires a predecessor")
+				}); err == nil {
+					t.Fatal("accepted a churn target without a predecessor")
+				}
 				return
 			}
-			select {
-			case <-reduced:
-				before()
-			case <-time.After(30 * time.Second):
-				t.Error("the target was not reduced while the first source was published")
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			stat := func(path string) (os.FileInfo, error) {
+				if path == src.path(home, 0) {
+					return nil, &os.PathError{Op: "stat", Path: path, Err: os.ErrPermission}
+				}
+				return os.Stat(path)
 			}
-		}}
+			err = churnRound(t, ctx, db, home, stat, src.path(home, 1), func() {
+				t.Error("churn ran without a committed predecessor")
+			})
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("missing commit should stop at the context deadline: %v", err)
+			}
+		})
 	}
-	_, err = service.Scan(context.Background())
-	return err
 }
 
 // The head of an appended Codex rollout whose checkpoint has no thread identity
@@ -233,7 +298,7 @@ func TestSharedStreamHeadChurnBeforePublishFailsOnlyThatSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { database.Close() })
-	if err = churnRound(t, database, home, nil, "", nil); err != nil {
+	if err = churnRound(t, ctx, database, home, nil, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = database.DB.ExecContext(ctx, `UPDATE usage_source_files SET thread_id=NULL`); err != nil {
@@ -243,7 +308,7 @@ func TestSharedStreamHeadChurnBeforePublishFailsOnlyThatSource(t *testing.T) {
 		writeSource(t, src.path(home, i), src.lines(i, 2)...)
 	}
 	targetPath := src.path(home, target)
-	err = churnRound(t, database, home, nil, targetPath, func() {
+	err = churnRound(t, ctx, database, home, nil, targetPath, func() {
 		file, openErr := os.OpenFile(targetPath, os.O_WRONLY, 0)
 		if openErr != nil {
 			t.Error(openErr)
@@ -288,13 +353,13 @@ func TestSharedStreamPrefixBlockChurnFailsOnlyThatSource(t *testing.T) {
 		}
 		return os.Stat(path)
 	}
-	err = churnRound(t, database, home, stat, targetPath, func() { gone.Store(true) })
+	err = churnRound(t, ctx, database, home, stat, targetPath, func() { gone.Store(true) })
 	requireSourceFailure(t, err, home, targetPath, "source_disappeared", false)
 	if got := countUsageEvents(t, database); got != sources-1 {
 		t.Fatalf("events after the churned round = %d, want %d from the unchanged sources", got, sources-1)
 	}
 	gone.Store(false)
-	if err = churnRound(t, database, home, stat, "", nil); err != nil {
+	if err = churnRound(t, ctx, database, home, stat, "", nil); err != nil {
 		t.Fatalf("scan after the churn = %v, want convergence", err)
 	}
 	if got := countUsageEvents(t, database); got != sources-1+writeTxRows+88 {

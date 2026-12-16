@@ -396,8 +396,14 @@ type Service struct {
 	Progress                ScanProgressReporter
 	PreparedSources         []ingest.Source
 	Coordinator             *ingest.Coordinator
-	CoverageInventoryID     string
-	CoverageBatch           bool
+	// The owner of scan.lock must supply the same ProofRound and, for
+	// dual rounds, the exact AntigravityProofAccess.UsageFailures pointer
+	// in Failures for every batch, retry and rebuild. The round keeps its
+	// cache private; a separately loaded snapshot cannot protect a loan.
+	// A standalone service never discovers or opens the session store.
+	ProofRound          *store.AntigravityProofRound
+	CoverageInventoryID string
+	CoverageBatch       bool
 	// ReduceWorkers overrides ingest.ReduceWorkers when positive.
 	ReduceWorkers        int
 	machineIdentityOnce  sync.Once
@@ -664,9 +670,16 @@ func (s *Service) ScanInventory(ctx context.Context, inventory Inventory) (map[s
 	return s.scanInventory(ctx, inventory, s.Progress)
 }
 
+func (s *Service) acceptsFailureCache(failures *ingest.FailureCache) bool {
+	return failures != nil && failures == s.Failures || s.ProofRound.Store(ingest.AntigravityProofSession) == nil
+}
+
 func (s *Service) failureCache(ctx context.Context) (*ingest.FailureCache, error) {
 	if s.Failures != nil {
 		return s.Failures, nil
+	}
+	if !s.acceptsFailureCache(nil) {
+		return nil, store.ErrAntigravityProofUnavailable
 	}
 	return s.Store.LoadSourceFailures(ctx, ingest.ConsumerUsage)
 }
@@ -687,7 +700,7 @@ func (s *Service) scanInventory(ctx context.Context, inventory Inventory, progre
 	if progress != nil {
 		progress.Update(ScanProgress{Total: len(inventory.Entries), Reason: reason})
 	}
-	retain := s.plannedRemovalWriter()
+	retain := s.plannedRemovalWriter(failures)
 	var removalIssues error
 	removed := make([]string, 0, len(inventory.Removed))
 	for _, path := range inventory.Removed {
@@ -714,32 +727,43 @@ func (s *Service) scanInventory(ctx context.Context, inventory Inventory, progre
 	forceRebuild := func(entry InventoryEntry) bool {
 		return recoveryCandidates[entry.Path] || failures.NeedsReplay(entry.Path)
 	}
-	unchanged := func(entry InventoryEntry) bool {
-		return !forceRebuild(entry) && !changed[entry.Path] && failures.Known(entry.source()) == nil
-	}
-	unchangedEntries := []InventoryEntry{}
+	// Partition once. A failed coverage observation belongs to this
+	// inventory's issues, and must not be read again as fresh work.
+	var unchanged []InventoryEntry
+	work := make([]InventoryEntry, 0, min(len(changed), len(inventory.Entries)))
 	for _, entry := range inventory.Entries {
-		if unchanged(entry) {
-			unchangedEntries = append(unchangedEntries, entry)
+		if !forceRebuild(entry) && !changed[entry.Path] && failures.Known(entry.source()) == nil {
+			unchanged = append(unchanged, entry)
+		} else {
+			work = append(work, entry)
 		}
 	}
-	if err := s.commitUnchangedSourcesCoverage(ctx, unchangedEntries); err != nil {
-		return nil, err
+	coverageIssues := s.commitUnchangedSourcesCoverage(ctx, unchanged, failures)
+	if coverageIssues != nil && !ingest.IsSourceReadError(coverageIssues) {
+		return nil, coverageIssues
+	}
+	var failedCoverage map[string]bool
+	if coverageIssues != nil {
+		failedCoverage = make(map[string]bool)
+		for _, failure := range ingest.SourceFailures(coverageIssues) {
+			failedCoverage[failure.Path] = true
+		}
 	}
 	skipped := 0
-	work := make([]InventoryEntry, 0, len(inventory.Entries)-len(unchangedEntries))
-	for _, entry := range inventory.Entries {
-		if unchanged(entry) {
+	for _, entry := range unchanged {
+		if failedCoverage[entry.Path] {
 			if s.Coordinator != nil {
-				s.Coordinator.Skip(entry.Path, ingest.ConsumerUsage)
-			}
-			skipped++
-			if progress != nil {
-				progress.Update(ScanProgress{Processed: skipped, Skipped: skipped, Total: len(inventory.Entries), Reason: reason})
+				s.Coordinator.Discard(entry.Path, ingest.ConsumerUsage)
 			}
 			continue
 		}
-		work = append(work, entry)
+		if s.Coordinator != nil {
+			s.Coordinator.Skip(entry.Path, ingest.ConsumerUsage)
+		}
+		skipped++
+		if progress != nil {
+			progress.Update(ScanProgress{Processed: skipped, Skipped: skipped, Total: len(inventory.Entries), Reason: reason})
+		}
 	}
 	processed := skipped
 	scanErr := s.scanSources(ctx, work, failures, forceRebuild, func(stats map[string]int) {
@@ -753,6 +777,10 @@ func (s *Service) scanInventory(ctx context.Context, inventory Inventory, progre
 	})
 	if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
 		return out, scanErr
+	}
+	scanErr = errors.Join(coverageIssues, scanErr)
+	if err := s.revokeHeldProofs(ctx, scanErr); err != nil {
+		return out, err
 	}
 	if removalIssues != nil {
 		scanErr = errors.Join(scanErr, removalIssues)
@@ -810,7 +838,7 @@ func (s *Service) Rebuild(ctx context.Context) (map[string]int, []string, error)
 		s.Progress.Update(ScanProgress{Total: len(inventory.Entries)})
 	}
 	warningSet := map[string]bool{}
-	retain := s.plannedRemovalWriter()
+	retain := s.plannedRemovalWriter(failures)
 	for _, path := range inventory.Removed {
 		if err = retain(ctx, path); err != nil {
 			warningSet["usage_source_rebuild_failed"] = true
@@ -822,11 +850,11 @@ func (s *Service) Rebuild(ctx context.Context) (map[string]int, []string, error)
 	processed := 0
 	for index := len(inventory.Entries) - 1; index >= 0; index-- {
 		entry := inventory.Entries[index]
-		stats, rebuildErr := s.scanFileMode(ctx, entry, true)
+		stats, rebuildErr := s.scanFileWithFailures(ctx, entry, true, failures)
 		if rebuildErr != nil {
-			// The checkpoint may still match the source, so only a pending replay
-			// makes the next scan read it.
-			failures.Remember(entry.source(), rebuildErr, s.Home, true)
+			if err := s.revokeHeldProofs(ctx, rebuildErr); err != nil {
+				return out, nil, err
+			}
 			warning := "usage_source_rebuild_failed"
 			if errors.Is(rebuildErr, errUsageSourceChanged) || errors.Is(rebuildErr, ingest.ErrSourceChanged) {
 				warning = "usage_source_unstable"
@@ -990,7 +1018,7 @@ func (s *Service) PlanForCoordinator(ctx context.Context, coordinator *ingest.Co
 		}
 		standalone := entry.readError != nil || entry.native != nil || ingest.CompressedIdentity(entry.Identity)
 		if !standalone && entry.Client == "codex" {
-			checkpoint, err := loadUsageCheckpoint(ctx, s.Store.DB, entry.Path)
+			checkpoint, err := readUsageCheckpoint(ctx, s.Store.DB, entry.Path, s.Store.AntigravityProofProjection())
 			if err != nil {
 				return Inventory{}, err
 			}
@@ -1118,9 +1146,43 @@ func (s *Service) scanFile(ctx context.Context, entry InventoryEntry) (map[strin
 }
 
 func (s *Service) scanFileMode(ctx context.Context, entry InventoryEntry, forceRebuild bool) (map[string]int, error) {
+	return s.scanFileWithFailures(ctx, entry, forceRebuild, s.Failures)
+}
+
+func (s *Service) scanFileWithFailures(ctx context.Context, entry InventoryEntry, forceRebuild bool, failures *ingest.FailureCache) (stats map[string]int, err error) {
 	defer perftrace.Span(perftrace.UsageSource)()
+	if !s.acceptsFailureCache(failures) {
+		return newSourceStats(), store.ErrAntigravityProofUnavailable
+	}
+	// Register only after rollback and connection release, unless the
+	// writer already settled its own failure.
+	var settledFailure bool
+	defer func() {
+		if !settledFailure && err != nil && (forceRebuild || entry.Client == ingest.Antigravity) {
+			s.ProofRound.RememberFailure(failures, entry.source(), err, s.Home, forceRebuild)
+		}
+	}()
 	prepared, err := s.prepareSource(ctx, entry, forceRebuild, s.Coordinator)
 	if err != nil {
+		return prepared.r, err
+	}
+	if prepared.touchesAntigravity() {
+		writer := usageWriter{s: s, ctx: ctx, failures: failures}
+		defer writer.abort()
+		settled, writeErr := writer.write(prepared, false)
+		settledFailure = settled && writeErr != nil
+		err = writeErr
+		if err == nil && prepared.r["native_conflicts"] > 0 {
+			err = ingest.SourceFailure(entry.source(), errAntigravityEventConflict)
+		}
+		if err != nil {
+			if prepared.proof.change.Action == ingest.AntigravityProofBorrow && errors.Is(err, store.ErrAntigravityProofUnavailable) {
+				return newSourceStats(), err
+			}
+			prepared.r["malformed"] = 0
+		} else if !prepared.unchanged {
+			failures.Clear(entry.Path)
+		}
 		return prepared.r, err
 	}
 	defer prepared.close()
@@ -1134,7 +1196,7 @@ func (s *Service) scanFileMode(ctx context.Context, entry InventoryEntry, forceR
 		return prepared.r, err
 	}
 	defer release()
-	if entry.Client == "codex" || entry.native.SummaryOnly() {
+	if entry.Client == "codex" {
 		current, err := s.checkpointCurrent(ctx, tx, prepared)
 		if err != nil {
 			return prepared.r, err
@@ -1154,9 +1216,6 @@ func (s *Service) scanFileMode(ctx context.Context, entry InventoryEntry, forceR
 	finishCommit := perftrace.Span(perftrace.UsageCommit)
 	err = tx.Commit()
 	finishCommit()
-	if err == nil && prepared.r["native_conflicts"] > 0 {
-		err = ingest.SourceFailure(entry.source(), errAntigravityEventConflict)
-	}
 	return prepared.r, err
 }
 
@@ -1185,6 +1244,7 @@ type preparedSource struct {
 	anchorHash       string
 	file             SourceFile
 	validateCaptured func() error
+	proof            usageProof
 	readBytes        int64
 	// thread is the source thread identity this publication stores: carried
 	// from the checkpoint on an append, read from the source when the parse
@@ -1210,6 +1270,14 @@ func (p *preparedSource) sourceThreads() []string {
 
 func newSourceStats() map[string]int {
 	return map[string]int{"imported": 0, "updated": 0, "ignored_non_usage": 0, "unsupported_usage": 0, "malformed": 0, "source_resets": 0, "replaced": 0, "unsupported": 0}
+}
+
+// Discovery can report a different client for a path from an earlier home.
+// Protect a native checkpoint even when the current source looks unrelated.
+func (p *preparedSource) touchesAntigravity() bool {
+	checkpoint := p.checkpoint
+	return p.entry.native != nil || ingest.IsAntigravitySourceIdentity(checkpoint.identity) ||
+		(checkpoint.found && checkpoint.proofType != "null")
 }
 
 func (p *preparedSource) validate() error {
@@ -1244,9 +1312,12 @@ type usageCheckpoint struct {
 	cursor, size, modified, changed               int64
 	identity, hash, session, turn, model, started string
 	cumulative                                    string
-	parserVersion                                 int
-	turnIndexRead                                 bool
-	turnIndex                                     sql.NullInt64
+	// Keep the SQLite storage class and original bytes comparable, including
+	// an absent proof or a record that cannot be decoded under today's rules.
+	proofType, proofBytes string
+	parserVersion         int
+	turnIndexRead         bool
+	turnIndex             sql.NullInt64
 	// thread is the stored source thread identity; invalid means unassessed.
 	thread sql.NullString
 }
@@ -1256,8 +1327,12 @@ type usageQueryer interface {
 }
 
 func loadUsageCheckpoint(ctx context.Context, q usageQueryer, path string) (usageCheckpoint, error) {
+	return readUsageCheckpoint(ctx, q, path, "antigravity_proof")
+}
+
+func readUsageCheckpoint(ctx context.Context, q usageQueryer, path, proof string) (usageCheckpoint, error) {
 	var c usageCheckpoint
-	err := q.QueryRowContext(ctx, "SELECT cursor,identity,size,modified_at,changed_at,prefix_hash,COALESCE(session_id,''),COALESCE(turn_id,''),COALESCE(model,''),COALESCE(session_started_at,''),parser_version,codex_cumulative_json,thread_id FROM usage_source_files WHERE path=?", path).Scan(&c.cursor, &c.identity, &c.size, &c.modified, &c.changed, &c.hash, &c.session, &c.turn, &c.model, &c.started, &c.parserVersion, &c.cumulative, &c.thread)
+	err := q.QueryRowContext(ctx, "SELECT cursor,identity,size,modified_at,changed_at,prefix_hash,COALESCE(session_id,''),COALESCE(turn_id,''),COALESCE(model,''),COALESCE(session_started_at,''),parser_version,codex_cumulative_json,thread_id,typeof("+proof+"),COALESCE("+proof+",'') FROM usage_source_files WHERE path=?", path).Scan(&c.cursor, &c.identity, &c.size, &c.modified, &c.changed, &c.hash, &c.session, &c.turn, &c.model, &c.started, &c.parserVersion, &c.cumulative, &c.thread, &c.proofType, &c.proofBytes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, nil
 	}
@@ -1842,7 +1917,7 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	reset, sourceMutated, found, cursor := p.reset, p.sourceMutated, p.found, p.cursor
 	coverage := ingest.CoverageOffset(entry.Identity, entry.Size, cursor)
 	if p.checkpointOnly {
-		if _, err := tx.ExecContext(ctx, `UPDATE usage_source_files SET identity=?,size=?,modified_at=?,changed_at=?,prefix_hash=? WHERE path=?`, entry.Identity, entry.Size, entry.ModifiedAt, entry.ChangedAt, p.anchorHash, path); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE usage_source_files SET identity=?,size=?,modified_at=?,changed_at=?,prefix_hash=?,antigravity_proof=NULL WHERE path=?`, entry.Identity, entry.Size, entry.ModifiedAt, entry.ChangedAt, p.anchorHash, path); err != nil {
 			return err
 		}
 		return store.CommitSourceCoverage(ctx, tx, s.CoverageInventoryID, path, entry.Identity, entry.Size, coverage)
@@ -1919,7 +1994,12 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	}
 	if entry.native != nil && r["native_conflicts"] > 0 {
 		// Publish independently verified steps as historical facts. The source
-		// remains due for retry, so its conflicting generation is not covered.
+		// remains due for retry. Preserve its local prefix but revoke any
+		// authority to lend the previous publication in the same transaction.
+		r["malformed"] = 0
+		if _, err = tx.ExecContext(ctx, "UPDATE usage_source_files SET antigravity_proof=NULL WHERE path=?", path); err != nil {
+			return err
+		}
 		return rebuildSessions(ctx, tx, affected)
 	}
 	cumulativeBytes, err := json.Marshal(state.codexCumulative)
@@ -1934,7 +2014,11 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	if client == "codex" {
 		storedTurn = storedCodexTurn(state)
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,turn_id,model,session_started_at,parser_version,codex_cumulative_json,imported,replaced,malformed,unsupported,modified_at,changed_at,thread_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET thread_id=excluded.thread_id, identity=excluded.identity,size=excluded.size,cursor=excluded.cursor,prefix_hash=excluded.prefix_hash,session_id=excluded.session_id,turn_id=excluded.turn_id,model=excluded.model,session_started_at=excluded.session_started_at,parser_version=excluded.parser_version,codex_cumulative_json=excluded.codex_cumulative_json,imported=usage_source_files.imported+excluded.imported,replaced=usage_source_files.replaced+excluded.replaced,malformed=usage_source_files.malformed+excluded.malformed,unsupported=usage_source_files.unsupported+excluded.unsupported,modified_at=excluded.modified_at,changed_at=excluded.changed_at`, path, entry.Identity, entry.Size, cursor, p.anchorHash, state.session, storedTurn, state.model, startedAt, ParserVersion, string(cumulativeBytes), r["imported"], r["replaced"], r["malformed"], r["unsupported"], entry.ModifiedAt, entry.ChangedAt, p.thread)
+	proof, err := s.usageProofValue(p)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,turn_id,model,session_started_at,parser_version,codex_cumulative_json,imported,replaced,malformed,unsupported,modified_at,changed_at,thread_id,antigravity_proof) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET antigravity_proof=excluded.antigravity_proof,thread_id=excluded.thread_id, identity=excluded.identity,size=excluded.size,cursor=excluded.cursor,prefix_hash=excluded.prefix_hash,session_id=excluded.session_id,turn_id=excluded.turn_id,model=excluded.model,session_started_at=excluded.session_started_at,parser_version=excluded.parser_version,codex_cumulative_json=excluded.codex_cumulative_json,imported=usage_source_files.imported+excluded.imported,replaced=usage_source_files.replaced+excluded.replaced,malformed=usage_source_files.malformed+excluded.malformed,unsupported=usage_source_files.unsupported+excluded.unsupported,modified_at=excluded.modified_at,changed_at=excluded.changed_at`, path, entry.Identity, entry.Size, cursor, p.anchorHash, state.session, storedTurn, state.model, startedAt, ParserVersion, string(cumulativeBytes), r["imported"], r["replaced"], r["malformed"], r["unsupported"], entry.ModifiedAt, entry.ChangedAt, p.thread, proof)
 	if err != nil {
 		return err
 	}
@@ -1948,37 +2032,104 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 }
 
 func (s *Service) commitUnchangedSourceCoverage(ctx context.Context, entry InventoryEntry) error {
-	return s.commitUnchangedSourcesCoverage(ctx, []InventoryEntry{entry})
+	return s.commitUnchangedSourcesCoverage(ctx, []InventoryEntry{entry}, nil)
 }
 
 // commitUnchangedSourcesCoverage commits in transactions of at most
 // writeTxRows sources. Each row is independent; the inventory stays pending
 // until every source has committed, so a split commit exposes nothing early.
-func (s *Service) commitUnchangedSourcesCoverage(ctx context.Context, entries []InventoryEntry) error {
+func (s *Service) commitUnchangedSourcesCoverage(ctx context.Context, entries []InventoryEntry, failures *ingest.FailureCache) error {
 	if s.CoverageInventoryID == "" {
-		return nil
+		return s.retryUnchangedFailures(ctx, entries, failures)
 	}
-	for len(entries) > writeTxRows {
-		if err := s.commitUnchangedCoverageBlock(ctx, entries[:writeTxRows]); err != nil {
+	var issues error
+	for {
+		count := min(len(entries), writeTxRows)
+		err := s.commitUnchangedCoverageBlock(ctx, entries[:count], failures)
+		if err != nil && !ingest.IsSourceReadError(err) {
 			return err
 		}
-		entries = entries[writeTxRows:]
+		issues = errors.Join(issues, err)
+		if count == len(entries) {
+			return issues
+		}
+		entries = entries[count:]
 	}
-	return s.commitUnchangedCoverageBlock(ctx, entries)
 }
 
-func (s *Service) commitUnchangedCoverageBlock(ctx context.Context, entries []InventoryEntry) error {
-	tx, release, err := beginSourcePublication(ctx, s.Store.DB)
-	if err != nil {
+func (s *Service) commitUnchangedCoverageBlock(ctx context.Context, entries []InventoryEntry, failures *ingest.FailureCache) error {
+	w := usageWriter{s: s, ctx: ctx, failures: failures}
+	if err := w.begin(); err != nil {
 		return err
 	}
-	defer release()
+	defer w.abort()
+	var issues error
+	confirmed := make([]InventoryEntry, 0, len(entries))
 	for _, entry := range entries {
-		if err = s.commitUnchangedCoverageTx(ctx, tx, entry); err != nil {
-			return err
+		if err := s.commitUnchangedCoverageTx(ctx, w.tx, entry); err == nil {
+			confirmed = append(confirmed, entry)
+		} else {
+			if !ingest.IsSourceReadError(err) {
+				return err
+			}
+			// Source validation happens before the coverage update. There
+			// is nothing to unwind for this entry. Record the failure after
+			// releasing the writer and leave its checkpoint for the next scan.
+			if failures != nil {
+				w.rememberFailure(entry, err, false)
+			}
+			issues = errors.Join(issues, err)
 		}
 	}
-	return tx.Commit()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := w.commit(); err != nil {
+		return err
+	}
+	// The commit released the writer. A confirmed entry was observed again
+	// and its coverage is published, so an earlier retryable failure of the
+	// same generation no longer holds.
+	for _, entry := range confirmed {
+		failures.ClearConfirmed(entry.source())
+	}
+	return issues
+}
+
+// retryUnchangedFailures serves a scan without a coverage inventory, which
+// otherwise skips an unchanged source unread. A source that still holds a
+// retryable failure of this generation is observed again outside any write
+// transaction: a clean observation clears the failure, and a failed one is
+// recorded again and reported with this scan.
+func (s *Service) retryUnchangedFailures(ctx context.Context, entries []InventoryEntry, failures *ingest.FailureCache) error {
+	if failures == nil || len(entries) == 0 || !failures.NeedsRetry() {
+		return nil
+	}
+	sources := make([]ingest.Source, len(entries))
+	for i, entry := range entries {
+		sources[i] = entry.source()
+	}
+	held := failures.Snapshot(sources)
+	var issues error
+	for i, entry := range entries {
+		if _, found := held[entry.Path]; !found {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := ingest.Validate(sources[i]); err != nil {
+			failure := ingest.SourceFailure(sources[i], err)
+			if !ingest.IsSourceReadError(failure) {
+				return failure
+			}
+			s.ProofRound.RememberFailure(failures, sources[i], failure, s.Home, false)
+			issues = errors.Join(issues, failure)
+			continue
+		}
+		failures.ClearConfirmed(sources[i])
+	}
+	return issues
 }
 
 func (s *Service) validateSnapshot(path string, file SourceFile, entry InventoryEntry, cursor int64, data []byte, previousAnchorStart int64, previousAnchor []byte) error {
@@ -2519,26 +2670,103 @@ FROM usage_events WHERE client=? AND session_id=? GROUP BY client,session_id`
 // negative values in the checkpoint to retain removed sources across scans
 // and remember whether their existing duplicate candidates have been visited.
 func (s *Service) retainMissingSource(ctx context.Context, path string) error {
-	_, err := s.Store.DB.ExecContext(ctx, retainMissingSQL, path)
+	_, err := s.retainMissing(ctx, path, nil)
 	return err
 }
 
-const retainMissingSQL = `UPDATE usage_source_files SET changed_at=-1 WHERE path=? AND changed_at>=0`
+const nativeUsageCheckpointSQL = "(identity GLOB 'agy:*' OR antigravity_proof IS NOT NULL)"
+
+const retainMissingSQL = `UPDATE usage_source_files SET changed_at=-1,antigravity_proof=NULL WHERE path=? AND changed_at>=0`
+
+// A native conversation held behind a root issue (including a deferred
+// summary rewrite) has a remembered failure at its logical log path. Keep
+// its local prefix. Ordinary retryable read failures are not revocations.
+func (s *Service) revokeHeldProofs(ctx context.Context, scanErr error) error {
+	w := usageWriter{s: s, ctx: ctx}
+	defer w.abort()
+	for _, failure := range ingest.SourceFailures(scanErr) {
+		if failure.Client != ingest.Antigravity || !failure.Remembered || filepath.Base(failure.Path) != platform.AntigravityPrimaryLog {
+			continue
+		}
+		if err := w.begin(); err != nil {
+			return err
+		}
+		if w.unverified() {
+			// The failure cache still keeps this source from lending.
+			continue
+		}
+		if err := w.mark(failure.Path); err != nil {
+			return err
+		}
+		if _, err := w.tx.ExecContext(ctx, "UPDATE usage_source_files SET antigravity_proof=NULL WHERE path=? AND antigravity_proof IS NOT NULL", failure.Path); err != nil {
+			return err
+		}
+		w.rows++
+		if w.rows >= writeTxRows || time.Since(w.started) >= writeTxTime {
+			if err := w.commit(); err != nil {
+				return err
+			}
+		}
+	}
+	return w.commit()
+}
+
+func (s *Service) retainMissing(ctx context.Context, path string, validate func() error) (bool, error) {
+	if validate != nil {
+		if err := validate(); err != nil {
+			return false, err
+		}
+	}
+	w := usageWriter{s: s, ctx: ctx}
+	if err := w.begin(); err != nil {
+		return false, err
+	}
+	defer w.abort()
+	if w.unverified() {
+		if ingest.SourceClient(s.Home, path) == ingest.Antigravity {
+			return false, nil
+		}
+		// The current inventory may not recognize a checkpoint from a previous home.
+		var native bool
+		err := w.tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM usage_source_files WHERE path=? AND "+nativeUsageCheckpointSQL+")", path).Scan(&native)
+		if err != nil || native {
+			return false, err
+		}
+	}
+	if err := w.mark(path); err != nil {
+		return false, err
+	}
+	if _, err := w.tx.ExecContext(ctx, retainMissingSQL, path); err != nil {
+		return false, err
+	}
+	if validate != nil {
+		if err := validate(); err != nil {
+			return false, err
+		}
+	}
+	err := w.commit()
+	return err == nil, err
+}
 
 // A standalone scan may consume an inventory well after discovery. Bind its
 // native removals to one summary snapshot and verify each staged tombstone.
-func (s *Service) plannedRemovalWriter() func(context.Context, string) error {
+func (s *Service) plannedRemovalWriter(failures *ingest.FailureCache) func(context.Context, string) error {
 	proof := sync.OnceValue(func() *ingest.AntigravityDeletionProof { return ingest.CaptureAntigravityDeletion(s.Home) })
 	return func(ctx context.Context, path string) error {
-		if ingest.SourceClient(s.Home, path) != ingest.Antigravity {
-			return s.retainMissingSource(ctx, path)
+		var validate func() error
+		if ingest.SourceClient(s.Home, path) == ingest.Antigravity {
+			validate = func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return proof().Validate([]string{path})
+			}
 		}
-		gone, err := proof().Commit(ctx, s.Store.DB, path, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, retainMissingSQL, path)
-			return err
-		})
-		if err == nil && !gone {
-			return ingest.SourceFailure(ingest.Source{Client: ingest.Antigravity, Path: path}, ingest.ErrSourceChanged)
+		confirmed, err := s.retainMissing(ctx, path, validate)
+		if confirmed {
+			failures.Clear(path)
+		} else {
+			failures.PreserveUnconfirmedRemoval(path)
 		}
 		return err
 	}
@@ -2566,27 +2794,59 @@ func (s *Service) finishMissingSources(ctx context.Context, inventory Inventory)
 		client := ingest.SourceClient(s.Home, path)
 		hidden[client] = append(hidden[client], path)
 	}
-	tx, err := s.Store.DB.BeginTx(ctx, nil)
-	if err != nil {
+	w := usageWriter{s: s, ctx: ctx}
+	if err := w.begin(); err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer w.abort()
+	tx := w.tx
+	// Rows that carry or could carry a proof stay pending on a connection that
+	// proves nothing.
+	retire := `UPDATE usage_source_files SET changed_at=-2,antigravity_proof=NULL WHERE changed_at=-1`
+	if w.unverified() {
+		retire += " AND NOT " + nativeUsageCheckpointSQL
+		delete(hidden, ingest.Antigravity)
+	} else if w.guard != nil {
+		rows, err := tx.QueryContext(ctx, "SELECT path FROM usage_source_files WHERE changed_at=-1 AND "+nativeUsageCheckpointSQL)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var path string
+			if err := rows.Scan(&path); err != nil {
+				rows.Close()
+				return err
+			}
+			if err := w.mark(path); err != nil {
+				rows.Close()
+				return err
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+	}
 	for client, paths := range hidden {
+		for _, path := range paths {
+			if err := w.mark(path); err != nil {
+				return err
+			}
+		}
 		encoded, err := json.Marshal(paths)
 		if err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE usage_source_files SET parser_version=? WHERE path IN (SELECT value FROM json_each(?)) AND session_id IN (SELECT session_id FROM (`+missingSessionsSQL+`) WHERE client=?)`, replayParserVersion, string(encoded), "[]", client); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE usage_source_files SET parser_version=?,antigravity_proof=NULL WHERE path IN (SELECT value FROM json_each(?)) AND session_id IN (SELECT session_id FROM (`+missingSessionsSQL+`) WHERE client=?)`, replayParserVersion, string(encoded), "[]", client); err != nil {
 			return err
 		}
 	}
-	if err = retireMissingCodexRepresentations(ctx, tx); err != nil {
+	if err := retireMissingCodexRepresentations(ctx, tx); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE usage_source_files SET changed_at=-2 WHERE changed_at=-1`); err != nil {
+	if _, err := tx.ExecContext(ctx, retire); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return w.commit()
 }
 
 func (s *Service) orphanRecoveryCandidates(ctx context.Context, entries []InventoryEntry, removed []string, pending bool) (bool, map[string]bool, error) {

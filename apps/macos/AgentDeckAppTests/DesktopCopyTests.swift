@@ -28,6 +28,34 @@ final class DesktopCopyTests: XCTestCase {
 		XCTAssertEqual(t(DesktopCopy.refreshAction), "Manual Refresh")
 	}
 
+	func testUsageRoundCopyGroupsExactIntegersInBothDisplayLanguages() throws {
+		let previous = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let previous { setenv("AGENTDECK_TEST_LOCALE", previous, 1) }
+			else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		for language in ["en", "zh-Hans"] {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			let chinese = language == "zh-Hans"
+			for (count, digits): (Int64, String) in [
+				(1, "1"), (3, "3"), (1_234_567_890, "1,234,567,890"), (.max, "9,223,372,036,854,775,807"),
+			] {
+				let complete = try XCTUnwrap(DesktopCopy.UsageRoundNotice(malformed: count, hasSourceIssues: false))
+				XCTAssertEqual(complete.scope, chinese ? "本轮用量扫描 · 所有客户端合计" : "This usage scan · All clients combined")
+				let english = count == 1 ? "Skipped 1 malformed record" : "Skipped \(digits) malformed records"
+				XCTAssertEqual(complete.result, chinese ? "跳过了 \(digits) 条格式损坏的记录" : english)
+				XCTAssertNil(complete.detail)
+				let partial = try XCTUnwrap(DesktopCopy.UsageRoundNotice(malformed: count, hasSourceIssues: true))
+				XCTAssertEqual(partial.scope, complete.scope)
+				XCTAssertEqual(partial.result, complete.result)
+				XCTAssertEqual(partial.detail, chinese ? "部分来源未能读取，仅统计本轮已返回的记录。"
+					: "Some sources couldn’t be read. Only reported counts are included.")
+			}
+			XCTAssertNil(DesktopCopy.UsageRoundNotice(malformed: 0, hasSourceIssues: true))
+			XCTAssertNil(DesktopCopy.UsageRoundNotice(malformed: -1, hasSourceIssues: false))
+		}
+	}
+
 	func testAntigravityManagedCommandReasonsKeepRecoveryAndBilingualNames() throws {
 		let recoveries = [
 			"antigravity": "agentdeck desktop quota-statusline enable --client antigravity --format json",

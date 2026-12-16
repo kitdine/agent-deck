@@ -970,6 +970,11 @@ type round struct {
 	// acceptance of the round (see roundInventoryID).
 	inventoryID string
 
+	// One scan-lock lifetime, including superseded inventories and every
+	// serving batch. The lenders must see the caches the writers update.
+	proofs                         *store.AntigravityProofRound
+	usageFailures, sessionFailures *ingest.FailureCache
+
 	done               chan struct{}
 	usageDone          chan struct{}
 	sessionDone        chan struct{}
@@ -1149,10 +1154,38 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 		defer sessions.Close()
 	}
 	sessionsErr = withStage("open_sessions", sessionsErr)
+	if coreErr == nil {
+		r.sessionFailures, coreErr = core.LoadSourceFailures(ctx, ingest.ConsumerSession)
+		coreErr = withStage("load_session_failures", coreErr)
+	}
+	if coreErr == nil {
+		r.usageFailures, coreErr = core.LoadSourceFailures(ctx, ingest.ConsumerUsage)
+		coreErr = withStage("load_usage_failures", coreErr)
+	}
+	access := store.AntigravityProofAccess{
+		UsageFailures: r.usageFailures, SessionFailures: r.sessionFailures, AllWriters: true,
+	}
+	if coreErr == nil {
+		access.Usage = core
+	}
+	if sessionsErr == nil {
+		access.Session = sessions
+	}
+	var usageBind, sessionBind error
+	r.proofs, usageBind, sessionBind = bindScanPublications(ctx, stateRoot, access)
+	defer r.proofs.Close()
+	if coreErr == nil && r.proofs.Store(ingest.AntigravityProofUsage) == nil {
+		coreErr = withStage("bind_usage", usageBind)
+	}
+	if sessionsErr == nil && r.proofs.Store(ingest.AntigravityProofSession) == nil {
+		sessionsErr = withStage("bind_session", sessionBind)
+	}
 	// Keep provisional native deletions separate from the frozen source list.
 	// A stale proof supersedes this acceptance before either consumer starts.
 	sources, missing := ingest.PlanHidden(r.home, sources, store.KnownSources(ctx, stateRoot))
-	cleanup := nativeCleanup{paths: missing}
+	cleanup := nativeCleanup{
+		paths: missing, usageFailures: r.usageFailures, sessionFailures: r.sessionFailures,
+	}
 	if coreErr != nil || sessionsErr != nil {
 		cleanup.withhold()
 		sources = ingest.WithPendingAntigravityRemovals(sources, cleanup.retry)
@@ -1196,21 +1229,14 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 	defer coordinator.Close()
 	var usageService *usage.Service
 	var usageInventory usage.Inventory
-	var sessionFailures *ingest.FailureCache
-	if coreErr == nil {
-		sessionFailures, coreErr = core.LoadSourceFailures(ctx, ingest.ConsumerSession)
-		coreErr = withStage("load_session_failures", coreErr)
-	}
 	usagePlanErr := coreErr
 	if coreErr == nil {
 		usageService = usage.New(core, r.home)
 		usageService.CoverageInventoryID = r.inventoryID
 		usageService.PreparedSources = sources
 		usageService.Coordinator = coordinator
-		usageService.Failures, usagePlanErr = core.LoadSourceFailures(ctx, ingest.ConsumerUsage)
-		if usagePlanErr == nil {
-			usageInventory, usagePlanErr = usageService.PlanForCoordinator(ctx, coordinator)
-		}
+		usageService.Failures, usageService.ProofRound = r.usageFailures, r.proofs
+		usageInventory, usagePlanErr = usageService.PlanForCoordinator(ctx, coordinator)
 		usagePlanErr = withStage("plan_usage", usagePlanErr)
 	} else {
 		usagePlanErr = withStage("seal_skipped_usage", sealSkippedSources(coordinator, sources, ingest.ConsumerUsage))
@@ -1219,8 +1245,10 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 		}
 	}
 	sessionPlanErr := sessionsErr
+	var sessionCurrent bool
 	if sessionsErr == nil {
-		sessionPlanErr = withStage("plan_session", session.PlanForCoordinator(ctx, sessions.DB, r.home, sources, coordinator))
+		sessionCurrent, sessionPlanErr = planSessionScan(ctx, sessions, r.home, sources, coordinator)
+		sessionPlanErr = withStage("plan_session", sessionPlanErr)
 	} else {
 		sessionPlanErr = withStage("seal_skipped_session", sealSkippedSources(coordinator, sources, ingest.ConsumerSession))
 		if sessionPlanErr == nil {
@@ -1259,7 +1287,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 	if r.beforeImport != nil && !cleanup.superseded {
 		r.beforeImport()
 	}
-	if err := cleanup.resolve(ctx, r.home, stateRoot, sessions, &usageInventory); err != nil {
+	if err := cleanup.resolve(ctx, r.home, core, sessions, r.proofs, &usageInventory); err != nil {
 		r.failUsage(withStage("native_cleanup", err), 0)
 		r.failSession(withStage("native_cleanup", err), 0)
 		return
@@ -1270,8 +1298,10 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 	coordinator.Start(ctx)
 	nativePaths := acceptedNativePaths(sources)
 	var usageNative, sessionNative chan error
+	var catchup nativeCatchup
 	if len(nativePaths) > 0 && usagePlanErr == nil && sessionPlanErr == nil {
 		usageNative, sessionNative = make(chan error, 1), make(chan error, 1)
+		catchup = r.planNativeCatchup(sources, usageInventory, sessionCurrent)
 	}
 	// A reducer must release its streams before waiting for its peer. Only
 	// native sources need this exchange; caches and public issues stay local.
@@ -1293,7 +1323,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 			defer wait.Done()
 			defer perftrace.Span(perftrace.ScanUsage)()
 			started := time.Now()
-			changes, scanErr := usageService.ScanInventory(ctx, usageInventory)
+			changes, scanErr := catchup.scanUsage(ctx, usageService, usageInventory)
 			duration := time.Since(started).Milliseconds()
 			coordinator.ConsumerDone(ingest.ConsumerUsage)
 			issues, nativePartial := coverageIssues(scanErr, usageNative, sessionNative)
@@ -1352,11 +1382,15 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 			// Ends when the scan returns, before the wait for usage below.
 			finishSession := perftrace.Span(perftrace.ScanSession)
 			started := time.Now()
-			scan, scanErr := session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{PreparedSources: sources, Coordinator: coordinator, Progress: sessionRoundProgress{round: r}, CoverageInventoryID: r.inventoryID, Failures: sessionFailures})
+			scan, scanErr := session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{
+				PreparedSources: sources, Coordinator: coordinator, Progress: sessionRoundProgress{round: r},
+				CoverageInventoryID: r.inventoryID, Failures: r.sessionFailures, ProofRound: r.proofs,
+			})
 			scan.Documents += cleanup.documents
 			scan.Removed += cleanup.removed
 			finishSession()
 			coordinator.ConsumerDone(ingest.ConsumerSession)
+			catchup.sessionFinished()
 			issues, nativePartial := coverageIssues(scanErr, sessionNative, usageNative)
 			if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
 				finishDomainInventory(sessions, r.inventoryID, scanErr)
@@ -1382,7 +1416,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				// concurrent checkpoint commit fails them with SQLITE_BUSY_SNAPSHOT
 				// instead of waiting.
 				<-r.usageDone
-				if err := core.SaveSourceFailures(ctx, ingest.ConsumerSession, sessionFailures, sources); err != nil {
+				if err := core.SaveSourceFailures(ctx, ingest.ConsumerSession, r.sessionFailures, sources); err != nil {
 					r.failSession(withStage("save_session_failures", err), time.Since(started).Milliseconds())
 					return
 				}
@@ -1407,6 +1441,142 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 		coordinator.Close()
 		finishIngest(r.metrics.Counts()...)
 	}
+}
+
+// A native reader skips the shared stream even when it has work. Preserve
+// the session planner's unchanged-set result for native inventories instead
+// of inferring it from a sealed skip. Mixed plans still use the shared reader.
+func planSessionScan(ctx context.Context, sessions *store.Store, home string, sources []ingest.Source, coordinator *ingest.Coordinator) (bool, error) {
+	for _, src := range sources {
+		if src.Native == nil {
+			return false, session.PlanForCoordinator(ctx, sessions.DB, home, sources, coordinator)
+		}
+	}
+	current, err := session.PreparedSourcesUnchanged(ctx, sessions.DB, home, sources)
+	if err != nil && !ingest.IsSourceReadError(err) {
+		return false, err
+	}
+	return current, sealSkippedSources(coordinator, sources, ingest.ConsumerSession)
+}
+
+// Schedule a lagging usage source after the session domain has finished its
+// work, so that its peer lookup and reservation meet no session writer. This
+// applies when the session checkpoint is already current, and to a previously
+// refused generation that can be retried once session has consumed its tail.
+// It only saves a wait or a refusal: a writer waits briefly for a holder, and
+// the reducer still has to prove the replacement.
+type nativeCatchup struct {
+	paths map[string]bool
+	done  chan struct{}
+}
+
+func (r *round) planNativeCatchup(sources []ingest.Source, inventory usage.Inventory, sessionCurrent bool) nativeCatchup {
+	var plan nativeCatchup
+	if len(inventory.Appended)+len(inventory.Mutated) == 0 {
+		return plan
+	}
+	var failed map[string]ingest.FailedGeneration
+	if r.usageFailures.NeedsRetry() {
+		failed = r.usageFailures.Snapshot(sources)
+	}
+	if !sessionCurrent && len(failed) == 0 {
+		return plan
+	}
+	changed := make(map[string]bool, len(inventory.Appended)+len(inventory.Mutated))
+	for _, paths := range [][]string{inventory.Appended, inventory.Mutated} {
+		for _, path := range paths {
+			changed[path] = true
+		}
+	}
+	for _, src := range sources {
+		if _, ok := src.AntigravityProofSource(); !ok || !changed[src.Path] || !r.sessionFailures.CanLendAntigravity(src.Path) {
+			continue
+		}
+		f := failed[src.Path]
+		retry := f.Retry && (f.Issue.Reason == "source_unreadable" || f.Issue.Reason == ingest.ReasonSourceProofUnverifiable)
+		if !sessionCurrent && !retry {
+			continue
+		}
+		if plan.done == nil {
+			plan = nativeCatchup{paths: make(map[string]bool), done: make(chan struct{})}
+		}
+		plan.paths[src.Path] = true
+	}
+	return plan
+}
+
+func (p nativeCatchup) sessionFinished() {
+	if p.done != nil {
+		close(p.done)
+	}
+}
+
+// Both portions report progress against one accepted inventory.
+type catchupProgress struct {
+	usage.ScanProgressReporter
+	total, offset, skipped     int
+	lastProcessed, lastSkipped int
+}
+
+func (p *catchupProgress) Update(v usage.ScanProgress) {
+	p.lastProcessed, p.lastSkipped = v.Processed, v.Skipped
+	v.Total = p.total
+	v.Processed += p.offset
+	v.Skipped += p.skipped
+	p.ScanProgressReporter.Update(v)
+}
+
+func (p nativeCatchup) scanUsage(ctx context.Context, service *usage.Service, inventory usage.Inventory) (map[string]int, error) {
+	if p.done == nil {
+		return service.ScanInventory(ctx, inventory)
+	}
+	if len(p.paths) == len(inventory.Entries) {
+		service.Coordinator.ConsumerDone(ingest.ConsumerUsage)
+		<-p.done
+		return service.ScanInventory(ctx, inventory)
+	}
+	// Only the selected native entries move to the end. Drain independent
+	// work (including any shared streams) concurrently with the session scan.
+	first, last := inventory, inventory
+	first.Entries, last.Entries = nil, nil
+	for _, entry := range inventory.Entries {
+		if p.paths[entry.Path] {
+			last.Entries = append(last.Entries, entry)
+		} else {
+			first.Entries = append(first.Entries, entry)
+		}
+	}
+	last.PendingMissing = last.PendingMissing || len(last.Removed) != 0
+	last.Removed = nil
+	batch, reporter := service.CoverageBatch, service.Progress
+	progress := catchupProgress{ScanProgressReporter: reporter, total: len(inventory.Entries)}
+	if reporter != nil {
+		service.Progress = &progress
+	}
+	service.CoverageBatch = true
+	defer func() { service.CoverageBatch, service.Progress = batch, reporter }()
+	changes, err := service.ScanInventory(ctx, first)
+	if changes == nil || err != nil && !ingest.IsSourceReadError(err) {
+		return changes, err
+	}
+	// A recoverable read failure counts toward Total but not Processed.
+	progress.offset, progress.skipped = progress.lastProcessed, progress.lastSkipped
+	service.Coordinator.ConsumerDone(ingest.ConsumerUsage)
+	<-p.done
+	more, lastErr := service.ScanInventory(ctx, last)
+	if lastErr != nil && !ingest.IsSourceReadError(lastErr) {
+		return changes, lastErr
+	}
+	for key, value := range more {
+		changes[key] += value
+	}
+	err = errors.Join(err, lastErr)
+	if !batch {
+		if finishErr := service.FinalizeInventory(ctx, inventory, err); finishErr != nil {
+			return changes, finishErr
+		}
+	}
+	return changes, err
 }
 
 func sealSkippedSources(coordinator *ingest.Coordinator, sources []ingest.Source, consumer string) error {
@@ -1719,6 +1889,45 @@ func failureCode(err error) string {
 	default:
 		return "scan_failed"
 	}
+}
+
+// BindScanPublications uses only stores already authorized by the caller.
+// Call under scan.lock, outside state.lock. A missing or unusable peer leaves
+// at most one local writer. Each caller must check its own domain before
+// scanning and close the round before releasing scan.lock.
+func BindScanPublications(ctx context.Context, root string, access store.AntigravityProofAccess) *store.AntigravityProofRound {
+	r, _, _ := bindScanPublications(ctx, root, access)
+	return r
+}
+
+func bindScanPublications(ctx context.Context, root string, access store.AntigravityProofAccess) (*store.AntigravityProofRound, error, error) {
+	proofs, usageErr, sessionErr := store.TryAntigravityProofRound(ctx, root, access)
+	if proofs != nil {
+		return proofs, nil, nil
+	}
+	if usageErr == nil {
+		usageErr = store.ErrAntigravityProofUnavailable
+	}
+	if sessionErr == nil {
+		sessionErr = store.ErrAntigravityProofUnavailable
+	}
+	for _, local := range []struct {
+		domain ingest.AntigravityProofDomain
+		db     *store.Store
+	}{{ingest.AntigravityProofUsage, access.Usage}, {ingest.AntigravityProofSession, access.Session}} {
+		if local.db == nil {
+			continue
+		}
+		proofs := store.ReserveLocalAntigravityProofRound(ctx, root, local.domain)
+		if proofs == nil {
+			return nil, usageErr, sessionErr
+		}
+		if proofs.BindLocal(ctx, local.db) {
+			return proofs, usageErr, sessionErr
+		}
+		proofs.Close()
+	}
+	return nil, usageErr, sessionErr
 }
 
 // WithMaintenance waits behind the same worker election lock before a rebuild

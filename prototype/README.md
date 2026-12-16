@@ -12,6 +12,27 @@
 
 重置明细：`?tab=quota&quota=resetDetails&flyout=codex` 直接展开，覆盖未知标题、已用状态、临近到期（3 天内）与长列表；`anchor=left|right` 看两侧弹出，视口很窄时覆盖在面板上并与卡片左右对齐，会压到页脚时翻到触发行上方。
 
+## 菜单栏本轮用量汇总
+
+单文件打开 `preview.html?usageRound=partial&tab=usage&width=280&lang=zh&theme=dark`。
+舞台选择器切换合成结果，面板刷新或 ⌘R 开始下一轮，「返回合计 3 条」结束本轮。
+用「另一客户端触发更新」「上轮迟到」「仅 CLI 收到」检验撤下和忽略规则。
+不与 `case`、`scan`、`serving` 或其他独立 `surface` 混用。状态、双语文案与截图见
+[菜单栏框架](../docs/topics/antigravity-torn-proof/ux/menubar.md)。
+
+在本目录、依赖已就绪的离线环境下运行。使用系统 Chrome 或 `CHROME` 指定的浏览器，独立临时配置只读单文件页面。
+
+```sh
+npm run --offline build:single
+node --test src/usageRound.test.js
+node tools/menubar-specimens.mjs --usage-round --check
+(cd specimens/usage-round && shasum -a 256 -c SHA256SUMS)
+```
+
+`--check` 校验页面和交互，图片身份由清单另验。需要重新出图时使用
+`node tools/menubar-specimens.mjs --usage-round --out <新目录>`，
+核对后只更新 `specimens/usage-round/` 的图片及清单，不覆盖 `v080-menubar`。
+
 ## 数据准备与可选引擎标本（scan-performance）
 
 入口 `?serving=rebuilding`，可见舞台支持 memory、disk、rebuilding、partial、first、failed、

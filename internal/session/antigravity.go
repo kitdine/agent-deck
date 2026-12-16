@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 // -1 records a scanned source with no indexable steps.
@@ -25,6 +27,70 @@ func antigravityContext(encoded string) (antigravityParserContext, bool) {
 	var state antigravityParserContext
 	valid := json.Unmarshal([]byte(encoded), &state) == nil && state.MaxStep != nil && *state.MaxStep >= noAntigravityStep && state.CursorKey != ""
 	return state, valid
+}
+
+// sessionProof belongs to one preparation. A candidate survives only if the
+// reader actually needed a loan or proved an independent clean replacement.
+type sessionProof struct {
+	observation ingest.Source
+	local       *store.AntigravityProofStore
+	prior       *ingest.AntigravityProofRecord
+	candidate   *store.AntigravityProofCandidate
+	change      ingest.AntigravityProofChange
+}
+
+func (p *sessionProof) input(round *store.AntigravityProofRound, previous sourceState) *ingest.AntigravityProofInput {
+	if previous.antigravityProof == nil || previous.proofOwner != p.observation.Native.Summary.ID {
+		return nil
+	}
+	row, ok := p.local.Row(p.observation, previous.identity, previous.size, previous.cursor, previous.prefixHash)
+	if !ok {
+		return nil
+	}
+	// Bad or obsolete proof bytes never weaken the committed local prefix.
+	p.prior, _ = ingest.DecodeAntigravityProofRecord(previous.antigravityProof, row)
+	if p.prior == nil {
+		return nil
+	}
+	return &ingest.AntigravityProofInput{Local: p.prior, LookupPeer: func(ctx context.Context) *ingest.AntigravityProofRecord {
+		p.candidate = round.Prepare(ctx, ingest.AntigravityProofSession, p.observation)
+		// A failed peer can still be the target of a clean rewrite. Check
+		// Lender separately before accepting a provisional borrow.
+		return p.candidate.Target()
+	}}
+}
+
+func (p *sessionProof) unavailable() error {
+	return ingest.SourceFailure(p.observation, store.ErrAntigravityProofUnavailable)
+}
+
+// bind runs only after local writer admission and (for a candidate) the
+// coordinator's second observation. It never opens a peer connection.
+func (p *sessionProof) bind(state *sourceState) error {
+	state.antigravityProof = nil
+	if p.change.Action == ingest.AntigravityProofClear || state.cursor == 0 {
+		return nil
+	}
+	row, ok := p.local.Row(p.observation, state.identity, state.size, state.cursor, state.prefixHash)
+	if !ok {
+		return p.unavailable()
+	}
+	peer := p.candidate.Target()
+	if p.change.Action == ingest.AntigravityProofBorrow {
+		peer = p.candidate.Lender()
+		if peer == nil {
+			return p.unavailable()
+		}
+	}
+	record, err := p.change.Apply(row, p.prior, peer)
+	if err != nil {
+		return err
+	}
+	raw, err := record.MarshalBinary()
+	if err == nil && raw != nil {
+		state.antigravityProof = raw
+	}
+	return err
 }
 
 func prepareAntigravity(ctx context.Context, executor sessionExecutor, src source, coordinator *ingest.Coordinator) (sourceUpdate, bool, error) {
@@ -55,6 +121,13 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 	} else {
 		checkpoint.CommittedCursor, checkpoint.CommittedPrefix = previous.cursor, previous.prefixHash
 	}
+	if _, ok := observation.AntigravityProofSource(); ok && src.proofRound != nil {
+		p := &sessionProof{observation: observation, local: src.proofRound.Store(ingest.AntigravityProofSession)}
+		update.publication = p
+		if !src.rebuild {
+			checkpoint.Proof = p.input(src.proofRound, previous)
+		}
+	}
 	priorMax := noAntigravityStep
 	// The metadata upsert retains the latest time. Replay when summary
 	// progress retreats so a superseded summary time cannot survive.
@@ -67,6 +140,18 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 	if err != nil {
 		return sourceUpdate{}, false, ingest.SourceFailure(observation, err)
 	}
+	if p := update.publication; p != nil {
+		p.change = capture.ProofChange
+		if capture.ProofPeer == nil {
+			p.candidate = nil
+		}
+		if p.change.Action == ingest.AntigravityProofBorrow && p.candidate.Lender() == nil {
+			return sourceUpdate{}, false, p.unavailable()
+		}
+		if src.rebuild && p.change.Action == ingest.AntigravityProofPublish {
+			p.change.Action = ingest.AntigravityProofSessionRebuild
+		}
+	}
 	if capture.Append && prior.TitleMatched {
 		// A preview matched by the suffix cannot displace the title proved by the prefix.
 		result.aiTitle = cleanTitle(summary.Title)
@@ -74,6 +159,10 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 	current.MaxStep = &maxStep
 	current.TitleMatched = result.aiTitle != "" && result.aiTitle == cleanTitle(summary.Title)
 	update.sameGeneration = capture.Append || sameIdentity && (prior.CursorKey == "" || prior.CursorKey == current.CursorKey)
+	if capture.ProofChange.Action == ingest.AntigravityProofBorrow {
+		// The replacement cannot inherit even the old birth aliases.
+		update.sameGeneration = false
+	}
 	current.CursorKey = capture.CursorKey
 	if (capture.RetryGenerations || capture.MissingGenerations) && !capture.Conflict &&
 		!capture.Append && capture.PreservedPrefix &&
@@ -93,7 +182,8 @@ WHERE source_path=? AND client=? AND session_id=?`, src.path, ingest.Antigravity
 		return sourceUpdate{}, false, err
 	}
 	update.appendOnly = capture.Append
-	update.validateRollout = func() error { return ingest.SourceFailure(observation, capture.Validate()) }
+	validate := capture.Validate
+	update.validateRollout = func() error { return ingest.SourceFailure(observation, validate()) }
 	update.writeState = true
 	update.state = sourceState{
 		path: src.path, identity: src.identity, cursor: capture.Cursor, prefixHash: capture.Prefix,
@@ -185,6 +275,45 @@ func pickAntigravityTime(a, b string, prefer func(time.Time, time.Time) bool) st
 		return b
 	}
 	return a
+}
+
+// DeleteAntigravitySourceWithRound retires one confirmed removal under the
+// same guard as publication. The usage domain owns its separate transaction.
+func DeleteAntigravitySourceWithRound(ctx context.Context, db *sql.DB, path string, proof *ingest.AntigravityDeletionProof, round *store.AntigravityProofRound) (documents, removed int, gone bool, err error) {
+	w := sessionWriter{ctx: ctx, db: db, round: round}
+	defer w.abort()
+	for attempt := 0; ; attempt++ {
+		if !proof.Gone(path) {
+			return 0, 0, false, ctx.Err()
+		}
+		if err = w.begin(); err != nil {
+			return 0, 0, false, err
+		}
+		if w.unverified() {
+			// Left for a round that can prove its connection.
+			return 0, 0, false, nil
+		}
+		err = w.mark(path)
+		if attempt == 0 && errors.Is(err, store.ErrAntigravityProofBusy) {
+			w.abort()
+			awaitProof(round, ctx, path)
+			continue
+		}
+		if err != nil {
+			return 0, 0, false, err
+		}
+		documents, removed, err = DeleteAntigravitySource(ctx, w.tx, path)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		if !proof.Gone(path) {
+			return 0, 0, false, ctx.Err()
+		}
+		if err = w.commit(); err != nil {
+			return 0, 0, false, err
+		}
+		return documents, removed, true, nil
+	}
 }
 
 // DeleteAntigravitySource stages a previously indexed logical source's removal

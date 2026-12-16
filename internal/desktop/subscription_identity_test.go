@@ -310,6 +310,7 @@ func TestSubscriptionLegacyProjection(t *testing.T) {
 			s, core, _ := newServingFixture(t)
 			at := s.now()
 			projectionSeed(t, core, at)
+			projectionSQL(t, core, `ALTER TABLE usage_source_files DROP COLUMN antigravity_proof`)
 			projectionSQL(t, core, `ALTER TABLE quota_envelopes_v2 RENAME TO quota_envelopes;
 				ALTER TABLE quota_windows_v2 RENAME TO quota_windows;
 				INSERT INTO quota_envelopes(client,failure,failure_at) VALUES('claude','parse_failed','2026-10-12T10:00:00Z')`)

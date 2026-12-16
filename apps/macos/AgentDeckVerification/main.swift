@@ -123,8 +123,8 @@ enum AgentDeckFoundationVerifier {
         let hook = ahead.data.health.checks.first { $0.code == "hook_deliveries_dropped" }
         try require(ahead.data.wireVersion == 1 && ahead.partial && !ahead.data.provider.available && !ahead.data.usage.available && !ahead.data.sessions.available && ahead.data.health.available, "schema-ahead section availability")
         try require(ahead.warnings.contains("sessions_unavailable"), "independent session warning survives")
-		try require(schema?.count == 99 && schema?.supportedCount == 40 && schema?.recoveryCommand == nil, "schema version pair")
-		try require(DesktopServingGenerationV2.maximumSupportedCoreSchema == 40
+		try require(schema?.count == 99 && schema?.supportedCount == 41 && schema?.recoveryCommand == nil, "schema version pair")
+		try require(DesktopServingGenerationV2.maximumSupportedCoreSchema == 41
 			&& DesktopServingGenerationV2.compatibleCoreSchema(stored: 31, current: 32)
 			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 32, current: 31)
 			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 30, current: 32)
@@ -152,7 +152,12 @@ enum AgentDeckFoundationVerifier {
 			&& (31...39).allSatisfy { !DesktopServingGenerationV2.compatibleCoreSchema(stored: $0, current: 40) }
 			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 40, current: 39)
 			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 41, current: 40)
-			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 41, current: 41), "serving schema transition")
+			&& DesktopServingGenerationV2.compatibleCoreSchema(stored: 40, current: 41)
+			&& DesktopServingGenerationV2.compatibleCoreSchema(stored: 41, current: 41)
+			&& (31...39).allSatisfy { !DesktopServingGenerationV2.compatibleCoreSchema(stored: $0, current: 41) }
+			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 42, current: 41)
+			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 41, current: 42)
+			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 42, current: 42), "serving schema transition")
         try require(hook?.count == 2 && hook?.supportedCount == nil && hook?.recoveryCommand == nil, "Hook refusal count")
 
         try require(legacy.data.wireVersion == 1, "the legacy fixture stays at wire version 1")

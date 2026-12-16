@@ -4,7 +4,7 @@ import SwiftUI
 import Observation
 import Vision
 @testable import AgentDeck
-@testable import AgentDeckShared
+@_spi(DesktopApp) @testable import AgentDeckShared
 
 private final class DateSurfacePixelView: NSView {
 	var value = ""
@@ -20,6 +20,27 @@ private final class DateSurfacePixelView: NSView {
 // Each image owns a completed immutable bitmap; recognition does not access
 // AppKit objects or mutable view state off the main actor.
 private struct DateSurfaceFrame: @unchecked Sendable { let image: CGImage }
+
+/// Drive the hosted App through its actual coordinator and paired bootstrap decoder.
+private struct MenuBarRoundProcess: EmbeddedHelperProcess {
+	let replies: AsyncStream<HelperProcessLinesOutput>
+
+	func run(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration) async throws -> HelperProcessOutput {
+		guard arguments == ["desktop", "state-location", "--format", "json"], let home = environment["HOME"]
+		else { throw HelperExecutionError.launchFailed }
+		let location: [String: Any] = ["installed": false, "state_root": home + "/.agentdeck-dev"]
+		return HelperProcessOutput(exitStatus: 0, stdout: try JSONSerialization.data(withJSONObject: [
+			"schema_version": 1, "command": "desktop.state-location", "partial": false, "data": location, "warnings": [],
+		]))
+	}
+
+	func runLines(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration,
+		maximumLineBytes: Int, maximumLines: Int) async throws -> HelperProcessLinesOutput {
+		guard arguments == ["--format", "ndjson", "desktop", "bootstrap"] else { throw HelperExecutionError.launchFailed }
+		for await reply in replies { return reply }
+		throw HelperExecutionError.launchFailed
+	}
+}
 
 private enum DateSurfaceCaptureError: Error { case captureUnavailable, imageUnavailable }
 
@@ -538,6 +559,380 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertEqual(firstFailure.refreshActionState, .failed)
 		XCTAssertEqual(firstFailure.errorCopy, t(DesktopCopy.firstRefreshFailed))
 		XCTAssertEqual(firstFailure.errorBodyCopy, t(DesktopCopy.firstRefreshEmpty))
+	}
+
+	private func roundModel() throws -> (MenuBarViewModel, AsyncStream<HelperProcessLinesOutput>.Continuation) {
+		let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+		addTeardownBlock { try? FileManager.default.removeItem(at: home) }
+		let (replies, sender) = AsyncStream<HelperProcessLinesOutput>.makeStream()
+		let runner = EmbeddedHelperRunner(appBundleURL: Bundle.main.bundleURL, process: MenuBarRoundProcess(replies: replies),
+			environment: ["HOME": home.path], ownershipSession: NativeOwnershipSession(accountHome: { home }),
+			pairedUsageHelper: true)
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:05:00Z"))
+		let coordinator = DesktopRefreshCoordinator(host: DesktopHost(runner: runner), snapshotStore: nil, wallNow: { now })
+		let model = MenuBarViewModel(coordinator: coordinator,
+			switchController: SwitchController(transport: StubSwitchTransport(), refreshCoordinator: coordinator),
+			preferences: DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar()), now: { now })
+		return (model, sender)
+	}
+
+	private func roundReply(_ id: String, count: Int64 = 3, partial: Bool = false, sessionFailed: Bool = false,
+		generatedAt: String? = nil, envelope: DesktopWireEnvelopeV1? = nil) throws -> HelperProcessLinesOutput {
+		func event(_ type: String, _ data: [String: Any]) throws -> Data {
+			try JSONSerialization.data(withJSONObject: ["schema_version": 2, "command": "desktop.bootstrap",
+				"type": type, "data": data])
+		}
+		var lines = [Data]()
+		if let generatedAt {
+			let snapshot = envelope ?? WireFixture.envelope(generatedAt: generatedAt)
+			let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot))
+			let coverage: [String: Any] = ["state": "complete", "inventory_id": "fixture", "observed_at": generatedAt,
+				"sources": 2, "committed": 2]
+			let header: [String: Any] = [
+				"format_version": 1, "wire_version": 2, "publication_id": id, "projection_version": 1,
+				"usage_parser_version": 1, "session_prepared": true, "timezone": "UTC",
+				"window_start": "2026-08-13T00:00:00Z", "window_end": "2026-08-14T00:00:00Z",
+				"generated_at": generatedAt, "active_generation": "1:3/2:4", "pricing_revision": 3,
+				"data_observed_through": generatedAt, "freshness": "current",
+				"usage_coverage": coverage, "session_coverage": coverage,
+				"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
+					"core_schema": 41, "session_schema": 1, "usage_revision": 3, "session_revision": 4],
+			]
+			lines.append(try event("publication", ["payload": payload, "header": header]))
+		}
+		var usage: [String: Any] = ["state": "completed", "changes": ["malformed": count]]
+		if partial {
+			usage["source_issues"] = [["path": "synthetic-source", "category": "transcript", "reason": "unreadable"]]
+		}
+		let session = sessionFailed ? ["state": "failed", "error_code": "scan_failed"] : ["state": "completed"]
+		lines.append(try event("terminal", ["round_id": id, "usage": usage, "session": session]))
+		let error = Data(#"{"schema_version":1,"command":"desktop.bootstrap","error":{"code":"runtime_error"}}"#.utf8)
+		return HelperProcessLinesOutput(exitStatus: sessionFailed ? 1 : 0, stdoutLines: lines,
+			stdoutBytes: lines.reduce(0) { $0 + $1.count + 1 }, stderr: sessionFailed ? error : Data())
+	}
+
+	func testUsageRoundSurvivesFiltersAndReopenAndAnnouncesOncePerCompletion() async throws {
+		let (model, sender) = try roundModel()
+		defer { sender.finish() }
+		let date = "2026-08-13T10:00:00Z"
+		model.beginProviderPickerPresentation()
+		XCTAssertNil(model.usageRoundNotice)
+		for id in ["first", "reread"] {
+			sender.yield(try roundReply(id, generatedAt: date))
+			await model.coordinator.requestExplicitManualRefresh()
+			let notice = try XCTUnwrap(model.usageRoundNotice)
+			XCTAssertEqual(notice, DesktopCopy.UsageRoundNotice(malformed: 3, hasSourceIssues: false))
+			XCTAssertNil(model.pinnedRefreshFailure)
+			XCTAssertEqual(model.takeRefreshAnnouncement(), [t(DesktopCopy.updatedAction), notice.scope, notice.result].joined(separator: "\n"))
+			model.selectClient("codex")
+			model.selectPeriod("7d")
+			model.selectPanel(.sessions)
+			model.invalidateDate()
+			XCTAssertNil(model.takeRefreshAnnouncement())
+			model.endProviderPickerPresentation()
+			model.beginProviderPickerPresentation()
+			XCTAssertEqual(model.usageRoundNotice, notice)
+			XCTAssertNil(model.takeRefreshAnnouncement())
+		}
+		model.endProviderPickerPresentation()
+		sender.yield(try roundReply("closed", count: 1, generatedAt: date))
+		await model.coordinator.requestExplicitManualRefresh()
+		model.beginProviderPickerPresentation()
+		XCTAssertEqual(model.usageRoundNotice, DesktopCopy.UsageRoundNotice(malformed: 1, hasSourceIssues: false))
+		XCTAssertNil(model.takeRefreshAnnouncement())
+
+		sender.yield(try roundReply("zero", count: 0, partial: true, generatedAt: date))
+		await model.coordinator.requestExplicitManualRefresh()
+		XCTAssertNil(model.usageRoundNotice)
+		XCTAssertEqual(model.takeRefreshAnnouncement(), t(DesktopCopy.updatedAction))
+	}
+
+	func testUsageRoundTallFailureNoticeLeavesLastSessionReachableByScrolling() async throws {
+		let lastTitle = "Bottom Session"
+		let lastProject = "bottom-project"
+		let date = "2026-08-13T10:00:00Z"
+		let recent = (1...6).map { index -> [String: Any] in
+			var session = WireFixture.scopeRecent(id: "scroll-session-\(index)",
+				project: index == 6 ? lastProject : "agent-deck")
+			session["title"] = index == 6 ? lastTitle : "Scroll session \(index)"
+			return session
+		}
+		let scope = WireFixture.sessionScopeView(sessions: recent.count, recent: recent, publicationID: "failed")
+		let envelope = WireFixture.envelope(sessionScope: .custom(scope),
+			scopes: ["all", "codex", "claude"].map { WireFixture.scope(client: $0, rhythmAvailable: false) },
+			generatedAt: date)
+		for locale in ["en", "zh-Hans"] {
+			for width in [280, 420] {
+				try await withUsageRoundWindow(width: width, locale: locale) { model, sender, host, window in
+					let name = "\(locale) \(width)pt"
+					model.selectPanel(.sessions)
+					sender.yield(try roundReply("failed", count: .max, partial: true, sessionFailed: true,
+						generatedAt: date, envelope: envelope))
+					await model.coordinator.requestExplicitManualRefresh()
+
+					XCTAssertEqual(model.sessionsPanel.scope.rows.last?.title, lastTitle, name)
+					let subtitle = try XCTUnwrap(model.sessionsPanel.scope.rows.last?.session.subtitle, name)
+					XCTAssertEqual(host.bounds.width, CGFloat(width), name)
+					let notice = try XCTUnwrap(model.usageRoundNotice, name)
+					XCTAssertEqual(notice, DesktopCopy.UsageRoundNotice(malformed: .max, hasSourceIssues: true), name)
+					let detail = try XCTUnwrap(notice.detail, name)
+					let failure = try XCTUnwrap(model.pinnedRefreshFailure, name)
+					let expectedStatus = [notice.scope, notice.result, detail, failure]
+					var rendered: [UsageRoundTextLine] = []
+					let diagnostics: () -> String = {
+						rendered.map { "\($0.text) @ \($0.frame)" }.joined(separator: " | ")
+					}
+					let frameEvidence = { "\(name)\nRendered: \(diagnostics())" }
+					let scroll: NSScrollView = try await waitForUsageRoundLayout(host, "failure and scroll viewport render at \(name)", diagnostics: diagnostics) {
+						rendered = try usageRoundRenderedText(in: host, locale: locale)
+						guard let scroll = hostedSubview(in: host, matching: { $0 is NSScrollView }) as? NSScrollView,
+							scroll.documentView != nil,
+							usageRoundRefreshButton(in: host)?.accessibilityLabel() == t(DesktopCopy.refreshFailedAction)
+						else { return nil }
+						guard expectedStatus.allSatisfy({ usageRoundFrame(of: $0, in: rendered) != nil }) else { return nil }
+						return scroll
+					}
+					let clip = scroll.contentView
+					let document = try XCTUnwrap(scroll.documentView, name)
+					let documentSize = document.frame.size
+					let bottom = document.frame.maxY - clip.bounds.height
+					let origin = clip.bounds.origin
+					let viewport = clip.convert(clip.bounds, to: nil)
+					// One point allows small OCR edge shifts in the 3x bitmap.
+					let tolerance: CGFloat = 1
+					let paddedViewport = viewport.insetBy(dx: -tolerance, dy: -tolerance)
+					XCTAssertGreaterThan(bottom, origin.y + 20, frameEvidence())
+					let status = try expectedStatus.map { text in
+						try XCTUnwrap(usageRoundFrame(of: text, in: rendered), frameEvidence())
+					}
+					for frame in status {
+						XCTAssertGreaterThanOrEqual(frame.minY, viewport.maxY - tolerance,
+							"the failure notice stays above the viewport at \(frameEvidence())")
+					}
+
+					clip.scroll(to: CGPoint(x: origin.x, y: bottom))
+					scroll.reflectScrolledClipView(clip)
+					let scrolled: (row: CGRect, project: CGRect, status: [CGRect]) = try await waitForUsageRoundLayout(
+						host, "the last session and the failure notice render together after scrolling at \(name)", diagnostics: diagnostics
+					) {
+						rendered = try usageRoundRenderedText(in: host, locale: locale)
+						let pinned = expectedStatus.compactMap { usageRoundFrame(of: $0, in: rendered) }
+						guard let row = usageRoundFrame(of: lastTitle, in: rendered),
+							let project = usageRoundFrame(of: lastProject, in: rendered),
+							pinned.count == expectedStatus.count
+						else { return nil }
+						return (row, project, pinned)
+					}
+					let scrolledOrigin = clip.bounds.origin
+					XCTAssertGreaterThan(scrolledOrigin.y, origin.y, frameEvidence())
+					XCTAssertEqual(scrolledOrigin.y, bottom, accuracy: tolerance, frameEvidence())
+					XCTAssertEqual(scrolledOrigin.x, origin.x, accuracy: tolerance, frameEvidence())
+					XCTAssertIdentical(scroll.documentView, document, frameEvidence())
+					XCTAssertEqual(document.frame.size, documentSize, frameEvidence())
+					XCTAssertEqual(clip.convert(clip.bounds, to: nil), viewport, frameEvidence())
+					XCTAssertFalse(scrolled.row.isEmpty, frameEvidence())
+					XCTAssertFalse(scrolled.project.isEmpty, frameEvidence())
+					XCTAssertLessThan(scrolled.project.midY, scrolled.row.midY, frameEvidence())
+					let rowText = scrolled.row.union(scrolled.project)
+					XCTAssertTrue(paddedViewport.contains(rowText), frameEvidence())
+
+					// Convert the observed offset back to window coordinates, including the clip view's orientation.
+					let shift = clip.convert(scrolledOrigin, to: nil).y - clip.convert(origin, to: nil).y
+					let initialRowText = rowText.offsetBy(dx: 0, dy: shift)
+					XCTAssertLessThanOrEqual(initialRowText.maxY, viewport.minY - tolerance,
+						"the last session's text starts below the viewport at \(frameEvidence())")
+					for (before, after) in zip(status, scrolled.status) {
+						XCTAssertTrue(before.insetBy(dx: -tolerance, dy: -tolerance).contains(after)
+							&& after.insetBy(dx: -tolerance, dy: -tolerance).contains(before),
+							"the failure notice stays in place at \(frameEvidence())\n\(before) -> \(after)")
+					}
+					XCTAssertNil(usageRoundFrame(of: subtitle, in: rendered),
+						"the detail subtitle is absent before clicking at \(frameEvidence())")
+
+					// Order the test window offscreen for local mouse event delivery.
+					window.setFrameOrigin(CGPoint(x: -10_000, y: -10_000))
+					window.orderFrontRegardless()
+					XCTAssertFalse(window.isKeyWindow, name)
+					let center = CGPoint(x: scrolled.row.midX, y: scrolled.row.midY)
+					for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+						let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: center, modifierFlags: [],
+							timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+							context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+						NSApp.sendEvent(try XCTUnwrap(event.window === window ? event : nil, name))
+					}
+					let _: CGRect = try await waitForUsageRoundLayout(host, "clicking the last session opens its detail at \(name)", diagnostics: diagnostics) {
+						rendered = try usageRoundRenderedText(in: host, locale: locale)
+						guard let heading = usageRoundFrame(of: lastTitle, in: rendered),
+							let detail = usageRoundFrame(of: subtitle, in: rendered),
+							paddedViewport.contains(heading.union(detail))
+						else { return nil }
+						return detail
+					}
+				}
+			}
+		}
+	}
+
+	private func withUsageRoundWindow(width: Int, locale: String,
+		test: (MenuBarViewModel, AsyncStream<HelperProcessLinesOutput>.Continuation, NSView, NSWindow) async throws -> Void
+	) async throws {
+		let env = ["AGENTDECK_TEST_WIDTH": String(width), "AGENTDECK_TEST_LOCALE": locale]
+		let original = ProcessInfo.processInfo.environment
+		for (key, value) in env { setenv(key, value, 1) }
+		defer {
+			for key in env.keys {
+				if let value = original[key] { setenv(key, value, 1) } else { unsetenv(key) }
+			}
+		}
+		let (model, sender) = try roundModel()
+		defer { sender.finish(); model.coordinator.stopAppWork() }
+		let height: CGFloat = 560
+		let host = NSHostingView(rootView: MenuBarSurfaceView(model: model, height: height)
+			.environment(\.locale, DesktopLocale.current))
+		let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: CGFloat(width), height: height),
+			styleMask: [.borderless], backing: .buffered, defer: false)
+		window.isReleasedWhenClosed = false
+		window.contentView = host
+		window.appearance = NSAppearance(named: .aqua)
+		defer { window.close() }
+		try await test(model, sender, host, window)
+	}
+
+	private func waitForUsageRoundLayout<Value>(_ host: NSView, _ description: String,
+		diagnostics: () -> String, file: StaticString = #filePath, line: UInt = #line, _ probe: () throws -> Value?
+	) async throws -> Value {
+		let deadline = ContinuousClock.now + .seconds(5)
+		var attempts = 0
+		while true {
+			host.layoutSubtreeIfNeeded()
+			host.displayIfNeeded()
+			if let value = try probe() { return value }
+			attempts += 1
+			// Allow three complete probes even if Vision consumes the retry budget.
+			if attempts >= 3, ContinuousClock.now >= deadline { break }
+			try await Task.sleep(for: .milliseconds(20))
+		}
+		return try XCTUnwrap(nil as Value?, "\(description)\nRendered: \(diagnostics())", file: file, line: line)
+	}
+
+	private func hostedSubview(in view: NSView, matching matches: (NSView) -> Bool) -> NSView? {
+		if matches(view) { return view }
+		for child in view.subviews {
+			if let match = hostedSubview(in: child, matching: matches) { return match }
+		}
+		return nil
+	}
+
+	private func usageRoundRefreshButton(in host: NSView) -> NSButton? {
+		hostedSubview(in: host) { $0.identifier?.rawValue.hasPrefix("menubar.refresh.") == true } as? NSButton
+	}
+
+	private struct UsageRoundTextLine {
+		let text: String
+		let frame: CGRect
+	}
+
+	/// Capture the test host's view in a bitmap with three pixels per point.
+	private func usageRoundRenderedText(in host: NSView, locale: String) throws -> [UsageRoundTextLine] {
+		let size = host.bounds.size
+		let scale = 3
+		let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil,
+			pixelsWide: Int(size.width) * scale, pixelsHigh: Int(size.height) * scale,
+			bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+			colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+		bitmap.size = size
+		host.cacheDisplay(in: host.bounds, to: bitmap)
+		let image = try XCTUnwrap(bitmap.cgImage)
+		let request = VNRecognizeTextRequest()
+		request.recognitionLevel = .accurate
+		request.recognitionLanguages = locale == "en" ? ["en-US"] : ["zh-Hans", "en-US"]
+		request.usesLanguageCorrection = false
+		try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+		let bounds = host.convert(host.bounds, to: nil)
+		return (request.results ?? []).compactMap { observation in
+			guard let text = observation.topCandidates(1).first?.string else { return nil }
+			let rect = observation.boundingBox
+			return UsageRoundTextLine(text: text, frame: CGRect(
+				x: bounds.minX + rect.minX * bounds.width, y: bounds.minY + rect.minY * bounds.height,
+				width: rect.width * bounds.width, height: rect.height * bounds.height))
+		}
+	}
+
+	private func usageRoundFrame(of text: String, in lines: [UsageRoundTextLine]) -> CGRect? {
+		func normalize(_ string: String) -> String {
+			string.lowercased().filter { $0.isLetter || $0.isNumber }
+		}
+		let expected = normalize(text)
+		for (index, first) in lines.enumerated() {
+			var recognized = normalize(first.text)
+			if recognized.contains(expected) { return first.frame }
+			guard !recognized.isEmpty, expected.hasPrefix(recognized) else { continue }
+			var frame = first.frame
+			var previous = first.frame
+			for line in lines.dropFirst(index + 1).prefix(3) {
+				let next = line.frame
+				let gap = previous.minY - next.maxY
+				// Wrapped lines in this panel share a leading edge and have at most a line of vertical space between them.
+				guard abs(next.minX - first.frame.minX) <= 4,
+					next.midY < previous.midY,
+					gap >= -2, gap <= max(previous.height, next.height)
+				else { break }
+				recognized += normalize(line.text)
+				frame = frame.union(next)
+				if recognized == expected { return frame }
+				if !expected.hasPrefix(recognized) { break }
+				previous = next
+			}
+		}
+		return nil
+	}
+
+	func testUsageRoundSessionFailureKeepsIndependentDatesRetryAndOneQualifiedAnnouncement() async throws {
+		let old = "2026-08-13T09:00:00Z", fresh = "2026-08-13T10:00:00Z"
+		for expectedDate in [nil, old, fresh] {
+			let (model, sender) = try roundModel()
+			defer { sender.finish() }
+			model.beginProviderPickerPresentation()
+			if expectedDate == old {
+				sender.yield(try roundReply("saved", count: 0, generatedAt: old))
+				await model.coordinator.requestExplicitManualRefresh()
+				XCTAssertNil(model.usageRoundNotice)
+			}
+			sender.yield(try roundReply("failed", count: .max, partial: true, sessionFailed: true,
+				generatedAt: expectedDate == fresh ? fresh : nil))
+			await model.coordinator.requestExplicitManualRefresh()
+			let deadline = ContinuousClock.now + .seconds(3)
+			while model.snapshot?.generatedAt != expectedDate, ContinuousClock.now < deadline { await Task.yield() }
+			XCTAssertEqual(model.snapshot?.generatedAt, expectedDate)
+			XCTAssertEqual(model.freshnessText, expectedDate.map { DesktopFormat.age($0, now: model.currentDate) })
+			XCTAssertEqual(model.surface, expectedDate == nil ? .errorSurface : .dataSurface)
+			XCTAssertEqual(model.coordinator.servingHeader?.usageCoverage.state, expectedDate == nil ? nil : "complete")
+			XCTAssertEqual(model.refreshActionState, .failed)
+			XCTAssertEqual(model.refreshActionText, t(DesktopCopy.retry))
+			XCTAssertEqual(model.refreshActionAccessibilityLabel, t(DesktopCopy.refreshFailedAction))
+			let failure = t(expectedDate == nil ? DesktopCopy.firstRefreshFailed : DesktopCopy.refreshFailedShowingPrevious)
+			XCTAssertEqual(model.pinnedRefreshFailure, failure)
+			XCTAssertFalse(model.notices.contains { $0.id.hasPrefix("refresh.") })
+			let notice = try XCTUnwrap(model.usageRoundNotice)
+			XCTAssertEqual(notice, DesktopCopy.UsageRoundNotice(malformed: .max, hasSourceIssues: true))
+			let announcement = try XCTUnwrap(model.takeRefreshAnnouncement())
+			XCTAssertEqual(announcement, [failure, notice.scope, notice.result, try XCTUnwrap(notice.detail)].joined(separator: "\n"))
+			XCTAssertFalse(announcement.contains(t(DesktopCopy.retry)))
+			XCTAssertNil(model.takeRefreshAnnouncement())
+
+			model.refreshFromButton()
+			let retryDeadline = ContinuousClock.now + .seconds(3)
+			while !model.isRefreshing, ContinuousClock.now < retryDeadline { await Task.yield() }
+			XCTAssertTrue(model.isRefreshing)
+			XCTAssertNil(model.usageRoundNotice)
+			XCTAssertNil(model.pinnedRefreshFailure)
+			XCTAssertNil(model.takeRefreshAnnouncement())
+			sender.yield(try roundReply("retry", count: 1, generatedAt: fresh))
+			while model.isRefreshing, ContinuousClock.now < retryDeadline { await Task.yield() }
+			XCTAssertEqual(model.refreshActionState, .succeeded)
+			XCTAssertEqual(model.usageRoundNotice, DesktopCopy.UsageRoundNotice(malformed: 1, hasSourceIssues: false))
+		}
 	}
 
 	func testUnavailableContainerUsesExistingWidgetNoticeForFreshMenuData() async {
@@ -1120,8 +1515,10 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertNil(rows[3].recovery)
 		XCTAssertEqual(model.notices.filter(\.opensHealthDetail).count, 3)
 		let original = model.healthDetail
-		model.copyHealthAction(rows[1])
-		XCTAssertEqual(NSPasteboard.general.string(forType: .string), "agentdeck extension scan")
+		let pasteboard = NSPasteboard.withUniqueName()
+		defer { pasteboard.releaseGlobally() }
+		model.copyHealthAction(rows[1], to: pasteboard)
+		XCTAssertEqual(pasteboard.string(forType: .string), "agentdeck extension scan")
 		XCTAssertEqual(model.copiedHealthRowID, rows[1].id)
 		XCTAssertEqual(model.healthDetail, original)
 		// The copied state clears 1.6s after the copy. Poll with a bounded
@@ -1208,6 +1605,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		let checks: [[String: Any]] = [
 			["name": "source", "status": "warning", "code": "source_unreadable", "resource": "codex_archive", "reason": "rollout_truncated_or_empty", "count": 3],
 			["name": "source", "status": "warning", "code": "source_unreadable", "resource": "claude_project", "reason": "source_permission_denied", "count": 1],
+			["name": "source", "status": "warning", "code": "source_unreadable", "resource": "transcript", "reason": "source_proof_unverifiable", "count": 1],
 			["name": "source", "status": "warning", "code": "source_unreadable", "resource": "future_location", "reason": "future_reason", "count": 1],
 		]
 		let health: [String: Any] = [
@@ -1223,11 +1621,13 @@ final class MenuBarViewModelTests: XCTestCase {
 			("en", "Unreadable session files", [
 				("Codex archived sessions folder", "The file is incomplete or empty."),
 				("Claude projects folder", "AgentDeck has no permission to read it."),
+				("Other session folder", "AgentDeck couldn’t verify the database connection. Antigravity sources were skipped this scan and will be retried automatically."),
 				("Other session folder", "The file could not be read."),
 			]),
 			("zh-Hans", "无法读取的会话文件", [
 				("Codex 归档会话目录", "文件不完整或为空。"),
 				("Claude 项目目录", "AgentDeck 没有读取权限。"),
+				("其他会话目录", "AgentDeck 无法核验数据库连接。本轮未导入这些 Antigravity 来源，后续将自动重试。"),
 				("其他会话目录", "文件无法读取。"),
 			]),
 		] {

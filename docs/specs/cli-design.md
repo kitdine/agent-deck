@@ -1,7 +1,7 @@
 ---
 status: active
-version: 49
-updated: 2026-12-11
+version: 50
+updated: 2026-12-15
 created: 2026-07-14
 ---
 
@@ -1390,7 +1390,12 @@ cannot be listed, and so is a root below such a link. A source that is itself
 such a link is unreadable, and so is a known source below a directory link of
 that kind. Such a directory link above no known source is not reported. The
 usage and session indexes name the known sources; when one of them cannot be
-opened, the other one still does.
+opened, the other one still does. When two successive runs use different path
+spellings for the same physical HOME, the new spelling can cause previously
+counted malformed lines to be counted again and leave duplicate source and
+session registrations that routine scanning does not clean up. In the tested
+Codex and Claude samples, usage events, tokens, cost, and session-list counts
+did not double.
 
 The stored source path omits the Codex `.zst` suffix. When both files exist
 at that logical path, the plain JSONL wins. A directory, a link that leads
@@ -1471,19 +1476,41 @@ recovered from it is not restored by a later full read of the log once the
 window has moved on, while the usage event already stored for it is kept.
 When the sibling supplies a recovered record, its file observation becomes
 part of the cursor key for usage and session. A change to that sibling alone
-makes both re-read the primary. An unused sibling does not affect either cursor. A
 makes both re-read the primary. An unused sibling does not affect either cursor.
 A read that resumes after torn lines counts only the lines of its own range, so
 it can recover fewer steps than a full read would. A recovered step that the
 primary log later holds with a different time, model or token count is
-conflicting step evidence under the rule above. A full read of a log with such
-a line and no recognized record
-makes the log unreadable. When a log file no longer begins with the content
-already published from that same file, such a line also makes it unreadable, so
-a log rewritten in place cannot replace published records with a damaged copy.
-A different file selected since then is read as a first observation, and so is
-every log during `session rebuild`, which discards the stored record of what was
-published. A line over the per-record bound still makes the log unreadable.
+conflicting step evidence under the rule above. A full read with torn lines
+and no recognized record, or a record over the per-record bound, remains
+unreadable. A different physical log selected at the same path or during a
+main/fallback handover is read as a first observation. A rename of the same
+file does not remove its published-prefix protection under the same logical
+source key. File identity checks
+cannot detect every reuse of an inode.
+
+A same-file rewrite containing torn lines and no longer matching this index's
+published prefix is unreadable unless the other index has committed proof of a
+clean rewrite that replaced this index's exact current publication. To issue
+that proof, the publishing index needs eligible prior publications from both
+indexes and must independently read a recognized, tear-free rewrite of both
+prefixes. The proof binds the two authorized databases under one state root, the
+logical source, the conversation, and the selected physical log. A first read,
+an explicit session rebuild, or a read accepted by borrowing cannot establish
+a replacement proof. Appends can carry an existing proof forward while it
+remains valid.
+
+The receiving index reads from the start under its own parser and verifies both
+the clean rewrite boundary and the lender's current published boundary against
+the log. Both cursors must fall on complete line boundaries with matching byte digests.
+It rechecks the applicable proof and source stability before committing its own
+events or documents and checkpoint independently. Missing, invalid, revoked,
+unavailable, or superseded proof cannot relax the local rule. Without valid
+proof, the scan preserves the old result and reports `source_unreadable`;
+usage rebuild reports `usage_source_rebuild_failed`. Repeating the same scan or
+merely adding valid lines cannot establish proof. Restore the protected prefix,
+perform a complete clean rewrite, or retry after an existing eligible proof
+becomes usable. Proof does not reconstruct missing calls or costs. See
+[Session Search](#session-search) for the explicit session rebuild exception.
 
 Each valid `PLANNER_RESPONSE` step is one call keyed by
 `antigravity\x00<conversation_id>\x00<step_index>`, independent of root, log
@@ -1606,8 +1633,8 @@ Models without a trusted rate keep their usage and appear in
 
 The scanner remembers a compressed source whose content is invalid, truncated,
 empty or over a decoder limit, and skips that physical generation until the
-file, the decoder or its limits change. Open, read and permission failures are
-not remembered, and each scan retries them. `usage rebuild` and
+file, the decoder or its limits change. Open, read and permission failures
+remain available for diagnostics and do not suppress retries. `usage rebuild` and
 `session rebuild` read every source again. A source it could not read keeps its
 indexed data, and the next scan reads it in full even when its metadata still
 matches the checkpoint. Damaged failure records are discarded and rebuilt.
@@ -1766,6 +1793,38 @@ state plus committed/total/skipped counts. Exactly one final `type: "result"`
 line carries `data.scope`, `data.usage`, and `data.session`. Unknown, malformed,
 out-of-order, truncated, or over-limit events are failures; a slow or detached
 subscriber cannot block ingestion or receive later console output.
+
+Each domain reports every source failure encountered in that round in its own
+`source_issues`, including failures discovered during commit validation and
+failures already collected earlier in the scan. A recoverable change to one
+source before commit does not prevent other valid sources from committing in
+the same round. Only actual source failures are reported. Usage commits each
+native Antigravity source that publishes usage data in its own transaction and
+may batch coverage updates that reuse committed checkpoints, skipping entries
+whose source observations fail recoverably. If an unchanged-set confirmation
+fails source validation, session scanning falls back to the normal per-source
+scan, which may batch writes. If source validation rolls back a regular
+publication batch, the scanner retries the other prepared sources one at a time.
+The public list keeps its existing filename labels and deduplicates identical
+reported path, category, and reason combinations. The usage domain's terminal
+`changes.malformed` totals skipped malformed records across clients from usage
+results committed in that round.
+The session domain's `scan.skipped` includes unchanged sources. A domain
+can complete with source issues.
+The envelope's `partial` can also reflect session problems, and the two
+domains can complete independently. Desktop presentation uses the verified
+usage terminal and its own source issues, subject to the
+[application's refresh rules](#desktop-application).
+
+When scan performance tracing is enabled, `scan.end` records round totals for
+`read_bytes`, `read_calls`, and `read_ns`. They include measured log reads by
+both Antigravity consumers and have no per-consumer or per-client breakdown.
+Antigravity streams include full reads, resumed suffixes, replica and evidence
+reads, fallback recovery, rereads and the bytes already read on failure or
+cancellation. Unchanged sources that skip parsing contribute no stream bytes.
+Prefix validation, anchor lookback, source discovery and SQLite copies are
+outside these counters. The reader checks proof boundaries during the full
+read it already needs.
 
 `usage stats`, `usage summary`, and `usage signals` scan synchronously before
 reporting so a report reflects current sources. Stats and summary provide
@@ -2030,7 +2089,11 @@ inventory entry, while remaining bounded to the cursor anchor and the snapshot
 suffix instead of rereading the complete historical prefix.
 A content reset replaces the affected source's events, exact-run source
 metadata and session aggregation in one transaction. A missing source keeps
-its committed usage facts through routine scan and explicit rebuild. `watch --domains usage` does not create or open the session store.
+its committed usage facts through routine scan and explicit rebuild.
+`watch --domains usage` never opens or creates the session database or its
+sidecars, including when a session proof might help. It uses only local
+protection. A clean rewrite missed during usage-only watch may be impossible
+to verify later.
 
 `usage rebuild` also operates one source transaction at a time instead of
 deleting all rebuildable usage tables before scanning. A failed source keeps
@@ -2047,6 +2110,8 @@ does not increment `source_resets` and preserves valid event-to-run bindings and
 exact-run source ranges, while a detected mutation continues to invalidate
 bindings whose byte ranges can no longer be trusted. Text `--quiet` still emits
 partial rebuild warnings and suppresses only a complete warning-free success.
+For Antigravity, forcing a usage rebuild reads the log again and retains the
+local protected-prefix check.
 
 The JSON counts of `usage scan` and `usage rebuild` also include `replaced`,
 `removed`, `unsupported`, and, when it is not zero, `native_conflicts`. Text
@@ -2079,6 +2144,18 @@ an unreadable `transcript` source with `source_unreadable`, and is read again
 from its start on every scan, so `watch` keeps retrying it on the next poll.
 `usage rebuild` reports such a source as `usage_source_rebuild_failed` and adds
 none of its counts.
+
+If connection verification identifies a different database, the writer rolls
+back that attempt and releases the connection. An ordinary batch can retry
+on a fresh connection. If it exhausts those attempts and still identifies a
+different database, the batch fails. An exclusive transaction does not
+take this retry path. If the ordinary batch exhausts connection verification
+attempts and the final connection's identity is unknown, the affected
+Antigravity sources are skipped and retried automatically on a later scan.
+Usage and session scan results report these as `transcript` source issues
+with reason `source_proof_unverifiable`. Scan warnings and the existing
+doctor source check distinguish this reason from `source_unreadable`,
+including for logs with the same display name.
 
 `usage summary` without an argument covers all history. The `daily`, `weekly`,
 and `monthly` shortcuts cover today, the current Monday-based week, and the
@@ -2338,6 +2415,20 @@ admitted log text or the existing title fallback is used. The logical session
 key is `(antigravity, conversation_id)`, and `session list|search|show|exclude`
 and `session exclude --kind client --value antigravity` treat it like any other
 client.
+
+Routine session scans use the same independent
+[Antigravity proof rules](#usage-collection-and-attribution) as usage scans.
+Explicit `session rebuild` reads the selected log as a first observation. It
+can rebuild from a torn rewrite with recognizable records and leaves the
+prior documents and cursor for a source it cannot read. Restoring such a
+failed source clears its exchangeable proof. If the rebuild transaction cannot
+verify its connection, any discovered Antigravity source or stored Antigravity
+checkpoint, proof, or projection blocks the entire rebuild before deletion.
+The command retains the previous index and failure records and reports
+`source_proof_unverifiable`. An index with no such sources or rows can still
+rebuild. Neither the rebuild nor recovery of a sibling log's missing steps
+can establish a clean rewrite for the usage
+index. Session scanning contributes no lines to the usage count.
 
 Codex session identity accepts canonical `session_meta.payload.id` before legacy
 `payload.session_id`, top-level `session_id`, and `sessionId`. Other payload IDs
@@ -2948,6 +3039,28 @@ and full project paths. Canonical complete and partial v1 envelopes live under
 must reuse those same files for Swift `Codable` decoding rather than copying
 fixture values.
 
+The host's private two-domain serving publication has a directional cache
+compatibility rule. Current core schema 41 can recover a stored publication
+from schema 40 or 41. Current 40 accepts only 40. A stored schema of 39 or
+earlier cannot be reused by 41. Compatibility still requires the same state
+identity, database epochs and session schema, a matching local date and time
+zone, and the supported format, wire, projection and compiled-pricing
+fingerprints. A valid schema 40 publication recovered under 41 is stale and
+keeps its original schema, coverage and generation date.
+
+A build without a prepared session section leaves a verified, compatible
+same-day cache with a prepared session section on disk in two cases. The
+build covers only today's data, or core schema 41 is building a replacement
+for a stored schema 40 publication. The caller still receives the new result
+with its limited coverage. On a later launch, the helper can recover the
+preserved cache if it still passes validation. During an ordinary full build
+at the same schema, a new partial publication can replace the file. This disk
+policy is separate from the app's ability to keep a displayable snapshot in
+memory. If the cache cannot be reused, startup can display a read-only
+projection of today's committed state when available, and normal publishing
+can regenerate the cache. A future core schema is rejected. Valid v1 exports
+and App Group snapshots continue to decode under their own protocols.
+
 **There is no update discovery.** An opt-in check against the GitHub latest
 stable release API was specified here and then withdrawn from v0.5.0 before it
 was built. Nothing replaced it: the desktop application issues no network
@@ -2964,18 +3077,44 @@ v0.5.0 ships `AgentDeck.app`, a macOS 26 menu-bar application with an embedded
 copy of this CLI as its only data source. It is a reading surface plus one
 write action; it holds no state of its own that matters.
 
-- **Boundary.** The app runs the embedded helper and decodes
-  the versioned `scan` NDJSON stream before decoding `desktop snapshot`'s
-  wire-v1 envelope. Waiting, source checking, committed import counts, and
-  statistics are shown while the helper is still running. The previous snapshot
-  remains visible until a complete new envelope is validated and atomically
-  published; scan/event/snapshot failure keeps the previous snapshot and retry
-  state. Closing the popover detaches only its presentation while the helper and
+- **Boundary.** The app runs the embedded helper. The serving host uses the
+  private v2 bootstrap stream. The v1 host decodes the versioned `scan` NDJSON
+  stream before decoding `desktop snapshot`'s wire-v1 envelope. Waiting,
+  source checking, committed import counts, and statistics are shown while the
+  helper is still running. Valid serving publications may be delivered during
+  a refresh. A refresh failure retains the latest displayable publication and
+  the retry state. Closing the popover detaches only its presentation while the helper and
   worker continue; reopening observes current coordinator state without replaying
   every event. The app parses no text output, reads no
   database directly, opens no port, and makes no network request. The Go helper
   and the existing AgentDeck state stay authoritative; everything the app holds
   is a disposable projection of them.
+- **Current usage scan.** Above the client filters, the app shows the positive
+  `changes.malformed` count across all clients from a trustworthy terminal
+  with usage `completed`. The paired helper and current app-owned invocation
+  supply that terminal. The v2 bootstrap terminal uses its round ID to prevent
+  repeat delivery. The v1 path uses the unique final both-domain result and
+  the current invocation. A nonempty verified usage `source_issues` array
+  adds the limited-coverage explanation. Empty or legitimately omitted usage
+  issues mean no usage source issues were reported. Unknown coverage,
+  untrusted or missing terminal, failed or incomplete usage, or a missing,
+  invalid or zero count hides the notice. A recognized independent session
+  failure can coexist with it when the terminal and exit agree. Retry remains
+  a separate control. Any displayed date comes from the latest validated
+  snapshot that the app can show, and a first failure without data has no
+  snapshot date. The count does not affect the refresh verdict or the
+  snapshot's facts, time or coverage.
+- **Notice lifetime and copy.** A new full refresh observed by the app clears
+  the old notice when work actually starts. An unobserved CLI-only round,
+  quota-only activity, filters, queued requests and reopening the panel
+  leave the current notice alone. Repeated or late results cannot replace it
+  with an obsolete count. When the popover is presented, the completion
+  announcement can include the status, scope, count and coverage once for
+  that refresh, with a separate retry control. The app keeps this count in
+  memory for the current round. Snapshots, preferences, Widget and system
+  notifications do not carry the notice, and restart does not replay it.
+  See the [menu-bar specimen](../../prototype/README.md#菜单栏本轮用量汇总) for
+  the Chinese and English presentation.
 - **Ownership and state path.** Each refresh obtains the guarded state directory
   from the embedded helper instead of deriving `$HOME/.agentdeck` or forcing that
   path through `--state-dir`. Failure is helper-unavailable, not a fallback to
@@ -3793,9 +3932,17 @@ sessions.sqlite3        # only with --include-sessions
 ```
 
 SQLite snapshots are created through the online backup API, never by copying a
-live database or WAL files. The manifest records backup schema, AgentDeck
-version, creation time, source platform, database schema versions, included
-components, and SHA-256 for every entry. Credential plaintext exists only in
+live database or WAL files. The private copies clear local Antigravity proof
+values in both stores where present, checkpoint the WAL and compact the
+database before packaging. Restore sanitizes both included databases in
+private staging before exposing them to scanning. Proof cleanup during export
+affects only the private copies. The CLI opens the source core database for
+writing before taking the snapshot, so a newer CLI can migrate it before
+backup. The included databases keep portable indexed facts and protected-prefix
+checkpoints. Exchanging proof at the destination
+requires new eligible publications. The manifest records backup schema,
+AgentDeck version, creation time, source platform, database schema versions,
+included components, and SHA-256 for each listed component. Credential plaintext exists only in
 the encrypted stream and memory, not in a temporary plaintext file.
 `credentials.json` is derived exclusively from current `provider_credentials`
 rows joined to their `credential_secrets` rows. A provider with zero
@@ -3833,6 +3980,27 @@ and commits database and key files with owner-only permissions.
 An existing empty root is committed at mode `0700`; a failed restore restores
 its original mode and reports a failed permission rollback. A failed restore
 removes only state and key material created by that restore.
+
+A build that supports only core schema 40 refuses a core schema 41 database
+or backup. The separate session database retains its own schema version 1,
+which cannot protect a schema 41 state root from an older session writer.
+Before any new-version App, CLI, or background process first opens the state
+database, run `agentdeck backup create ./pre-upgrade.adb` with the current
+older CLI. Check the archive with
+`agentdeck --format json backup inspect ./pre-upgrade.adb`. For a 40-to-41
+upgrade, confirm that `data.database_schemas["agentdeck.sqlite3"]` is 40.
+Follow the [manual's backup steps](cli-manual.md#升级前备份与退回) with the
+older CLI that normally opens the data and the same `--state-dir` if you
+specify one, choosing any `--include-sessions` before creating the archive
+because the schema check confirms the database format alone.
+
+Use compatible writers for the same state root. Prefer a build that still
+supports core schema 41. If an older build is required, restore the selected
+pre-upgrade backup into a separate empty state directory with the matching
+older build. Compare what it restored with the current state before switching.
+Check additions, changes, and deletions made while the backup was running and
+afterward. The manifest creation time alone is insufficient. Editing the
+stored schema number cannot perform a downgrade.
 
 Restore does not modify Codex or Claude configuration. The user explicitly
 runs `agentdeck provider use` after checking the restored providers.
@@ -3881,8 +4049,11 @@ because native client configuration is still external filesystem state.
 
 The database uses WAL. One state root permits only one migration, provider
 switch, extension mutation, restore, or rebuild at a time. Reads may run while
-short scan transactions commit. Locks time out with `state_busy`; processes are
-never killed to acquire a lock. After a core open fails to acquire its state
+short scan transactions commit. `session exclude` and `session purge-index`
+wait for the scan lock before taking the state lock, so exclusion cannot
+revoke a proof while a concurrent scan borrows it. Each lock wait is bounded
+to five seconds and is cancellable. Locks time out with `state_busy`; processes
+are never killed to acquire a lock. After a core open fails to acquire its state
 lock, a bounded, source-read-only schema probe may establish a committed future
 version. That definite condition takes precedence as `schema_ahead`; a supported,
 missing, malformed, changing or otherwise inconclusive source preserves the
@@ -3908,7 +4079,7 @@ read-only and never migrates. The v0.7.0 core schema is 35 (released v0.6.5
 supported 30). The separately rebuildable session index has its own
 column-based migration checks; 35 is not its schema version. Schemas newer than this binary supports are rejected as
 `schema_ahead`, with their stored and supported versions and an upgrade hint.
-Core schema 40 (`AntigravitySchemaVersion`, the current version) adds to
+Core schema 40 (`AntigravitySchemaVersion`) adds to
 `quota_windows_v2` the `used_percent_known`, `remaining_amount`, `pool_key`,
 `precision_pp`, and `disabled` columns, and to `quota_envelopes_v2`
 `credits_observed_at` and `credits_account_evidence`, all non-default values
@@ -3919,12 +4090,28 @@ unknown reset is stored as `''` and read as no reset. The migration is one
 transaction under the state-root lock, rolls back on failure, and is skipped
 once version 40 is recorded; readers of schema 39 and earlier substitute
 constants or `NULL` in the same snapshot. Version 40 and later binaries refuse
-a newer core through a read-only probe before any write or sidecar creation,
-while a released schema 39 binary opening schema 40 may first set WAL mode
-before returning `schema_ahead`. A current schema 40 accepts only a stored
-schema 40 two-domain serving publication; Go and Swift (maximum supported core
-schema 40) agree, and older valid v1 exports and App Group snapshots are
-decoded by their own local rules.
+a newer core through a read-only probe before opening that database for writes
+or creating its sidecars, while a released schema 39 binary opening schema 40 may first set WAL mode
+before returning `schema_ahead`.
+
+Core schema 41 (`AntigravityProofSchemaVersion`, the current version) adds a
+nullable `antigravity_proof` BLOB to `usage_source_files` in the same
+state-locked transaction as the version update. Existing rows stay NULL and
+retain their local prefix protection. The migration does not backfill proof,
+scan old logs, rewrite indexed facts, or rotate the core epoch. The session
+index adds the same nullable column to `session_sources` through its own
+column migration and remains session schema 1. On read-only legacy access,
+absent proof columns are projected as NULL. Core 41 requires the valid column;
+a proof column in a core schema below 41 is not accepted. Go and Swift support
+core 41 with the directional [serving compatibility](#desktop-snapshot-contract)
+described above.
+
+Keep the state root, its parent directories and its database files stable
+from the first path lookup until all physical connections, including idle
+pooled connections, have closed and cleanup has finished. Close the app,
+workers and other readers and writers before moving, replacing or redirecting
+these paths. A path change reversed between checks can escape detection.
+Normal SQLite side-file rotation and external-log replacement remain supported.
 Migration or rebuild failure preserves the last usable database. The v6-to-v7 provider selection
 backfill associates a selection only with a completed `provider.use` whose
 started/updated time window contains `selected_at`. A selection inside any
@@ -4725,6 +4912,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 50 | 2026-12-15 | Adds core schema 41 and the independent session proof column, allows a verified clean Antigravity rewrite to protect a later torn append across the two indexes, preserves local checkpoints through migration and portable backup, and documents proof refusal, read accounting, state-path stability, downgrade, directional serving recovery, and the menu bar's current-round skipped-record count. |
 | 49 | 2026-12-11 | Defines six macOS Widget kinds and 17 kind/size combinations: four Quota sizes with a three-client Extra Large, and an independent Extra Large Client comparison. Preserves readable quota windows and legacy settings, defines the missing-second-client Large fallback, and distinguishes zero, missing data, partial amounts and pricing coverage in a single v1 publication. Records the typography, progress tracks, age and per-kind reload rules; real WidgetKit host acceptance remains at RC. |
 | 48 | 2026-12-10 | Counts Codex rollout responses by verified execution, reconciles native and legacy representations and Guardian requester subtotals, and publishes typed session trees with additive CLI JSON and explicit coverage. Scope follows the verified root for linked Codex nodes. Usage statistics, desktop project and recent selections, and the Widget summary use verified root counts where specified. |
 | 47 | 2026-12-09 | Admits T3 ACP Antigravity instance roots (`.t3/userdata/providers/antigravity/<instance>/antigravity-acp`) as usage and session sources under bounded enumeration (256 entries, 64 roots), the transcript/summary/completion allowlist, root-family `app_data_dir` and failure isolation, complete-enumeration deletion invariants, fixed container-level and irreversible instance-level root record keys that keep instance directory names out of derived storage and outputs, and bounded `watch` retries for stable root-level problems. ACP calls use the same `official` / `personal_subscription` pricing without reading T3 auth config; ACP FSEvents request source refreshes only and never direct local quota re-checks; extension inventory, quota probing, StatusLine, executable discovery, and portable backups remain unchanged. The `usage scan` and `usage rebuild` counts `replaced`, `removed`, `unsupported`, and `native_conflicts` are defined as the scan already counts them, including that a source with an Antigravity conflict keeps the call stored first, writes no usage checkpoint, and is read again on every scan; `unsupported` is no longer described as the sum of the usage categories. |

@@ -11,6 +11,12 @@ import (
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
+// awaitProof waits for the other domain to release a source.
+var awaitProof = (*store.AntigravityProofRound).Await
+
+// unverifiedBatch reports a batch that may not touch Antigravity sources.
+var unverifiedBatch = (*store.AntigravityPublication).Unverified
+
 // writeTxRows and writeTxTime bound the work grouped into one write
 // transaction: a group commits once it holds writeTxRows rows or has been open
 // writeTxTime, since a source's fixed publication cost is not proportional to
@@ -26,29 +32,153 @@ const (
 // source runs under its own savepoint so a failing source rolls back alone and
 // everything before it stays committed, as in the serial loop.
 type usageWriter struct {
-	s       *Service
-	ctx     context.Context
-	tx      *sql.Tx
-	release func()
-	rows    int
-	started time.Time
-	finish  func(...perftrace.Count)
+	s        *Service
+	ctx      context.Context
+	tx       *sql.Tx
+	release  func()
+	guard    *store.AntigravityPublication
+	rows     int
+	started  time.Time
+	finish   func(...perftrace.Count)
+	pending  []usagePublication
+	applied  func(usagePublication)
+	failures *ingest.FailureCache
+	// A failed savepoint may leave earlier successful writes open. Failure
+	// registration can wait for a loan, so drain it only after releasing SQL.
+	deferred []func()
 }
 
-func (w *usageWriter) begin() error {
+// Keep only the observations and counters until the real commit, not the
+// reducer's events or tools. Releasing a savepoint does not publish a source.
+type usagePublication struct {
+	entry     InventoryEntry
+	validate  func() error
+	stats     map[string]int
+	unchanged bool
+}
+
+func (w *usageWriter) begin() error { return w.start(nil) }
+
+// beginSource protects both the initial source write and any prefix reopens.
+func (w *usageWriter) beginSource(p *preparedSource) error {
+	fresh := w.tx == nil
+	if err := w.start(p); err != nil {
+		return err
+	}
+	if w.unverified() && p.touchesAntigravity() {
+		if fresh {
+			// No savepoint exists yet. A shared batch still belongs to its earlier sources.
+			w.abort()
+		}
+		return ingest.SourceProofFailure(p.entry.source(), store.ErrAntigravityProofUnavailable)
+	}
+	return nil
+}
+
+func (w *usageWriter) start(p *preparedSource) error {
 	if w.tx != nil {
 		return nil
 	}
 	finishWait := perftrace.Span(perftrace.UsagePublicationWait)
-	tx, release, err := beginSourcePublication(w.ctx, w.s.Store.DB)
-	finishWait()
-	if err != nil {
-		return err
+	defer finishWait()
+	var err error
+	if round := w.s.ProofRound; round != nil {
+		if p != nil && p.proof.candidate != nil {
+			// A missing second observation may drop a prospective E, never
+			// a dependency on a loan. A rejected local connection must not
+			// be retried as an unguarded or independently admitted write.
+			begin := p.proof.candidate.Begin
+			if p.proof.change.Action == ingest.AntigravityProofBorrow {
+				begin = p.proof.candidate.BeginBorrow
+			}
+			admitted := false
+			w.guard, err = begin(w.ctx, w.s.Store.DB, func(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
+				admitted = true
+				return beginSourcePublication(ctx, db)
+			})
+			if !admitted && errors.Is(err, store.ErrAntigravityProofUnavailable) {
+				if p.proof.change.Action == ingest.AntigravityProofBorrow {
+					return ingest.SourceFailure(p.entry.source(), err)
+				}
+				p.proof.peer, p.proof.candidate = nil, nil
+				err = nil
+			}
+		}
+		if err == nil && w.guard == nil {
+			w.guard, err = round.Begin(w.ctx, ingest.AntigravityProofUsage, w.s.Store.DB, beginSourcePublication)
+		}
+		if err != nil {
+			return err
+		}
+		w.tx = w.guard.Tx
+	} else {
+		if p != nil && p.proof.candidate != nil {
+			return store.ErrAntigravityProofUnavailable
+		}
+		w.tx, w.release, err = beginSourcePublication(w.ctx, w.s.Store.DB)
+		if err != nil {
+			return err
+		}
 	}
-	w.tx, w.release, w.rows = tx, release, 0
+	w.rows = 0
 	w.finish = perftrace.Span(perftrace.IngestWrite)
 	w.started = time.Now()
 	return nil
+}
+
+func (w *usageWriter) mark(path string) error {
+	if w.guard != nil {
+		return w.guard.Mark(path)
+	}
+	return nil
+}
+
+func (w *usageWriter) rememberFailure(entry InventoryEntry, cause error, replay bool) {
+	failures := w.failures
+	if failures == nil {
+		failures = w.s.Failures
+	}
+	register := func() {
+		w.s.ProofRound.RememberFailure(failures, entry.source(), cause, w.s.Home, replay)
+	}
+	if w.tx != nil {
+		w.deferred = append(w.deferred, register)
+		return
+	}
+	register()
+}
+
+// Every rolled-back native source must replay before it can lend again.
+// Only the source whose observation failed owns the specific read error.
+func (w *usageWriter) failedPublication(entry InventoryEntry, cause error) {
+	if entry.native == nil {
+		return
+	}
+	src := entry.source()
+	var failure *ingest.SourceReadError
+	if !errors.As(cause, &failure) || failure.Path != entry.Path {
+		cause = ingest.SourceFailure(src, store.ErrAntigravityProofUnavailable)
+	}
+	w.rememberFailure(entry, cause, true)
+}
+
+func (w *usageWriter) end(rows int, cause error) {
+	if w.release != nil {
+		w.release()
+	}
+	w.finish(perftrace.Count{Key: "rows", Value: int64(rows)})
+	pending, deferred := w.pending, w.deferred
+	w.tx, w.guard, w.release, w.finish, w.pending, w.deferred = nil, nil, nil, nil, nil, nil
+	for _, result := range pending {
+		if cause != nil {
+			w.failedPublication(result.entry, cause)
+		} else if w.applied != nil {
+			w.applied(result)
+		}
+	}
+	for _, register := range deferred {
+		register()
+	}
 }
 
 // commit ends the open transaction, if any.
@@ -56,24 +186,44 @@ func (w *usageWriter) commit() error {
 	if w.tx == nil {
 		return nil
 	}
+	for _, result := range w.pending {
+		if result.validate != nil {
+			if err := result.validate(); err != nil {
+				w.rollback(err)
+				if canceled := w.ctx.Err(); canceled != nil {
+					return canceled
+				}
+				return err
+			}
+		}
+	}
 	finishCommit := perftrace.Span(perftrace.UsageCommit)
-	err := w.tx.Commit()
+	var err error
+	if w.guard != nil {
+		err = w.guard.Commit()
+	} else {
+		err = w.tx.Commit()
+	}
 	finishCommit()
-	w.release()
-	w.finish(perftrace.Count{Key: "rows", Value: int64(w.rows)})
-	w.tx, w.release, w.finish = nil, nil, nil
+	w.end(w.rows, err)
 	return err
 }
 
-// abort rolls back the open transaction, if any.
-func (w *usageWriter) abort() {
+func (w *usageWriter) abort() { w.rollback(nil) }
+
+func (w *usageWriter) rollback(cause error) {
 	if w.tx == nil {
 		return
 	}
-	_ = w.tx.Rollback()
-	w.release()
-	w.finish(perftrace.Count{Key: "rows", Value: 0})
-	w.tx, w.release, w.finish = nil, nil, nil
+	if w.guard != nil {
+		_ = w.guard.Rollback()
+	} else {
+		_ = w.tx.Rollback()
+	}
+	if cause == nil {
+		cause = store.ErrAntigravityProofUnavailable
+	}
+	w.end(0, cause)
 }
 
 func (w *usageWriter) savepoint(statement string) error {
@@ -81,17 +231,103 @@ func (w *usageWriter) savepoint(statement string) error {
 	return err
 }
 
-// write publishes p and closes it. It reports whether everything written so
-// far is committed.
+// write publishes p and closes it. A candidate must be checked outside all
+// local transactions. Reprepare at most once, as for a stale local checkpoint.
 func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 	defer p.close()
-	if err := w.begin(); err != nil {
-		return false, err
+	if p.entry.native != nil && p.proof.round != w.s.ProofRound {
+		w.failedPublication(p.entry, store.ErrAntigravityProofUnavailable)
+		return false, store.ErrAntigravityProofUnavailable
 	}
+	for attempt := 0; ; attempt++ {
+		exclusive := p.proof.candidate != nil
+		if !exclusive && p.proof.change.Action == ingest.AntigravityProofBorrow {
+			return false, ingest.SourceFailure(p.entry.source(), store.ErrAntigravityProofUnavailable)
+		}
+		// Native sources revalidate at commit. Keep that rollback scoped
+		// to a single source, including when no peer proof is involved.
+		isolate := exclusive || p.entry.native != nil
+		if isolate {
+			if err := w.commit(); err != nil {
+				return false, err
+			}
+		}
+		err := w.beginSource(p)
+		if err == nil && p.touchesAntigravity() {
+			err = w.mark(p.entry.Path)
+		}
+		current := true
+		if err == nil {
+			current, err = w.s.checkpointCurrent(w.ctx, w.tx, p)
+		}
+		if err == nil && current {
+			committed, writeErr := w.writeCurrent(p, nextReady && !isolate && attempt == 0)
+			if writeErr == nil || !exclusive {
+				return committed, writeErr
+			}
+			w.abort()
+			// The peer can disappear even after its second observation. Only
+			// an independent read may retry after that rollback. Prepare it
+			// anew so rolled-back fact merges and counters cannot escape.
+			if !errors.Is(writeErr, store.ErrAntigravityProofUnavailable) {
+				return committed, writeErr
+			}
+			if p.proof.change.Action == ingest.AntigravityProofBorrow {
+				// A newly failed lender can still have a valid target P.
+				return committed, ingest.SourceFailure(p.entry.source(), writeErr)
+			}
+			if p.proof.candidate == nil || p.proof.candidate.Target() != nil {
+				return false, writeErr
+			}
+		} else {
+			if exclusive {
+				w.abort()
+			}
+			if err != nil && !errors.Is(err, store.ErrAntigravityProofBusy) {
+				if !ingest.IsSourceReadError(err) {
+					w.failedPublication(p.entry, err)
+				}
+				return false, err
+			}
+		}
+		busy := errors.Is(err, store.ErrAntigravityProofBusy)
+		if err := w.commit(); err != nil {
+			return false, err
+		}
+		if attempt != 0 {
+			if p.entry.native != nil {
+				return false, ingest.SourceFailure(p.entry.source(), ingest.ErrSourceChanged)
+			}
+			return false, errUsageSourceChanged
+		}
+		p.close()
+		if busy {
+			awaitProof(w.s.ProofRound, w.ctx, p.entry.Path)
+		}
+		var coordinator *ingest.Coordinator
+		if p.entry.native != nil {
+			coordinator = w.s.Coordinator // native metrics only, never a shared stream
+		}
+		retry, err := w.s.prepareSource(w.ctx, p.entry, p.forceRebuild, coordinator)
+		if err != nil {
+			return false, err
+		}
+		*p = *retry
+	}
+}
+
+func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed bool, err error) {
+	// A failure settling a prior batch must not affect a source whose
+	// publication has not started. Account for this write only here.
+	defer func() {
+		if !committed && err != nil && !ingest.IsSourceReadError(err) {
+			w.failedPublication(p.entry, err)
+		}
+	}()
 	if err := w.savepoint("SAVEPOINT usage_source"); err != nil {
 		return false, err
 	}
-	err := w.publish(p)
+	err = w.publish(p)
 	if err != nil && w.tx != nil {
 		if rollbackErr := w.savepoint("ROLLBACK TO usage_source"); rollbackErr != nil {
 			w.abort()
@@ -107,6 +343,11 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	result := usagePublication{entry: p.entry, stats: p.r, unchanged: p.unchanged}
+	if p.entry.native != nil {
+		result.validate = p.validateCaptured
+	}
+	w.pending = append(w.pending, result)
 	w.rows += p.rows()
 	if w.rows < writeTxRows && nextReady && time.Since(w.started) < writeTxTime {
 		return false, nil
@@ -114,46 +355,18 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 	return true, w.commit()
 }
 
+// unverified reports a batch whose connection proves nothing about which
+// database it writes. It may carry only what has no part in proofs.
+func (w *usageWriter) unverified() bool { return unverifiedBatch(w.guard) }
+
 func (w *usageWriter) publish(p *preparedSource) error {
-	current, err := w.s.checkpointCurrent(w.ctx, w.tx, p)
-	if err != nil {
-		return err
-	}
-	if !current {
-		// An earlier source in this round published state this reduce read.
-		// Recompute from the committed state; the shared stream is consumed,
-		// so the source is read directly, once.
-		if err = w.commit(); err != nil {
-			return err
-		}
-		p.close()
-		retry, prepareErr := w.s.prepareSource(w.ctx, p.entry, p.forceRebuild, nil)
-		if prepareErr != nil {
-			return prepareErr
-		}
-		defer retry.close()
-		if err = w.begin(); err != nil {
-			return err
-		}
-		if err = w.savepoint("SAVEPOINT usage_source"); err != nil {
-			return err
-		}
-		*p = *retry
-		retry.file = nil
-		if current, err = w.s.checkpointCurrent(w.ctx, w.tx, p); err != nil {
-			return err
-		}
-		if !current {
-			return errUsageSourceChanged
-		}
-	}
 	if p.unchanged {
 		return w.s.commitUnchangedCoverageTx(w.ctx, w.tx, p.entry)
 	}
-	if err = p.validate(); err != nil {
+	if err := p.validate(); err != nil {
 		return err
 	}
-	if err = w.publishPrefix(p); err != nil {
+	if err := w.publishPrefix(p); err != nil {
 		return err
 	}
 	return w.s.publishPrepared(w.ctx, w.tx, p)
@@ -176,7 +389,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 	for len(p.events)+len(p.tools) > writeTxRows {
 		events := p.events[:min(len(p.events), writeTxRows)]
 		tools := p.tools[:min(len(p.tools), writeTxRows-len(events))]
-		if err := w.begin(); err != nil {
+		if err := w.beginSource(p); err != nil {
 			return err
 		}
 		if current, err := w.s.checkpointCurrent(w.ctx, w.tx, p); err != nil || !current {
@@ -200,7 +413,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 		}
 		p.events, p.tools = p.events[len(events):], p.tools[len(tools):]
 	}
-	if err := w.begin(); err != nil {
+	if err := w.beginSource(p); err != nil {
 		return err
 	}
 	if current, err := w.s.checkpointCurrent(w.ctx, w.tx, p); err != nil || !current {
@@ -232,11 +445,25 @@ func (w *usageWriter) validatePrefix(p *preparedSource) error {
 	return p.validate()
 }
 
+func (w *usageWriter) writeReduced(_ int, p *preparedSource, nextReady bool) (bool, error) {
+	committed, err := w.write(p, nextReady)
+	// write may have flushed a different source's pending transaction.
+	var failure *ingest.SourceReadError
+	// A settled publication already registered its rollback.
+	if !committed && errors.As(err, &failure) && failure.Path == p.entry.Path {
+		w.rememberFailure(p.entry, failure, p.forceRebuild)
+	}
+	return committed, err
+}
+
 // scanSources reduces entries in parallel and publishes them in order. stats
 // receives each source's counts after its publication.
 func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, failures *ingest.FailureCache, forceRebuild func(InventoryEntry) bool, stats func(map[string]int)) error {
 	if len(entries) == 0 {
 		return nil
+	}
+	if !s.acceptsFailureCache(failures) {
+		return store.ErrAntigravityProofUnavailable
 	}
 	options := ingest.OrderedOptions{Workers: ingest.ReduceWorkers()}
 	if s.ReduceWorkers > 0 {
@@ -249,8 +476,20 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 		// would block on it while later reductions wait for that reader.
 		options.Abort = func() { s.Coordinator.ConsumerDone(ingest.ConsumerUsage) }
 	}
-	writer := &usageWriter{s: s, ctx: ctx}
+	writer := &usageWriter{s: s, ctx: ctx, failures: failures}
 	var sourceErrors error
+	writer.applied = func(result usagePublication) {
+		stats(result.stats)
+		if result.stats["native_conflicts"] > 0 {
+			conflict := ingest.SourceFailure(result.entry.source(), errAntigravityEventConflict)
+			s.ProofRound.RememberFailure(failures, result.entry.source(), conflict, s.Home, true)
+			sourceErrors = errors.Join(sourceErrors, conflict)
+		} else if !result.unchanged {
+			failures.Clear(result.entry.Path)
+		} else if result.validate != nil {
+			failures.ClearConfirmed(result.entry.source())
+		}
+	}
 	options.Recover = func(err error) bool {
 		if ctx.Err() != nil || !ingest.IsSourceReadError(err) {
 			return false
@@ -271,7 +510,7 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 			p, err := s.prepareSource(ctx, entry, forceRebuild(entry), s.Coordinator)
 			finish()
 			if err != nil {
-				failures.Remember(entry.source(), err, s.Home, forceRebuild(entry))
+				s.ProofRound.RememberFailure(failures, entry.source(), err, s.Home, forceRebuild(entry))
 				return ingest.Reduced[*preparedSource]{Err: err}
 			}
 			p.forceRebuild = forceRebuild(entry)
@@ -280,19 +519,7 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 			}
 			return ingest.Reduced[*preparedSource]{Value: p, Weight: p.weight(), Discard: p.close}
 		},
-		func(_ int, p *preparedSource, nextReady bool) (bool, error) {
-			committed, err := writer.write(p, nextReady)
-			if err == nil {
-				failures.Clear(p.entry.Path)
-				stats(p.r)
-				if p.r["native_conflicts"] > 0 {
-					sourceErrors = errors.Join(sourceErrors, ingest.SourceFailure(p.entry.source(), errAntigravityEventConflict))
-				}
-			} else {
-				failures.Remember(p.entry.source(), err, s.Home, p.forceRebuild)
-			}
-			return committed, err
-		},
+		writer.writeReduced,
 		writer.commit,
 	)
 	if err != nil {

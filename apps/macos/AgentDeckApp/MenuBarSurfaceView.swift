@@ -325,6 +325,10 @@ struct MenuBarSurfaceView: View {
 
 	private var dataSurface: some View {
 		VStack(spacing: 0) {
+			if let notice = model.usageRoundNotice {
+				usageRoundStatus(notice)
+					.transition(.identity)
+			}
 			Group {
 				clientTabs.padding(.top, 8)
 				hero
@@ -346,6 +350,48 @@ struct MenuBarSurfaceView: View {
 		}
 		.background(DesktopVisualTheme.background)
 		.perfDataFrame(model.perfDataFrame)
+	}
+
+	private func usageRoundStatus(_ notice: DesktopCopy.UsageRoundNotice) -> some View {
+		VStack(alignment: .leading, spacing: 8) {
+			if MenuBarGeometry.isNarrow, let freshness = model.freshnessText {
+				Text(verbatim: freshness)
+					.font(.system(size: 11))
+					.foregroundStyle(DesktopVisualTheme.dim)
+			}
+			if let failure = model.pinnedRefreshFailure {
+				NoticeRow(text: failure, severity: .error)
+			}
+			HStack(alignment: .top, spacing: 7) {
+				Image(systemName: "info.circle")
+					.font(.system(size: 16, weight: .semibold))
+					.frame(width: 16, height: 16)
+					.padding(.top, 1)
+					.accessibilityHidden(true)
+				VStack(alignment: .leading, spacing: 0) {
+					Text(verbatim: notice.scope)
+					Text(verbatim: notice.result)
+						.font(.system(size: 12, weight: .semibold))
+						.monospacedDigit()
+						.foregroundStyle(DesktopVisualTheme.text)
+						.padding(.top, 2)
+					if let detail = notice.detail {
+						Text(verbatim: detail).padding(.top, 3)
+					}
+				}
+				.frame(maxWidth: .infinity, alignment: .leading)
+			}
+			.font(.system(size: 11))
+			.foregroundStyle(DesktopVisualTheme.muted)
+			.lineSpacing(3)
+			.padding(.horizontal, 10)
+			.padding(.vertical, 8)
+			.background(DesktopVisualTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+			.accessibilityElement(children: .combine)
+		}
+		.fixedSize(horizontal: false, vertical: true)
+		.padding(.horizontal, MenuBarGeometry.padding)
+		.padding(.top, 8)
 	}
 
 	private var header: some View {
@@ -375,13 +421,10 @@ struct MenuBarSurfaceView: View {
 		.padding(.horizontal, narrow ? 9 : 12)
 		.frame(height: 46)
 		.accessibilityValue(model.qualifierSummary ?? "")
-		.overlay(alignment: .topLeading) {
-			if let announcement = model.refreshAnnouncement {
-				Text(announcement)
-					.frame(width: 1, height: 1)
-					.opacity(0.001)
-					.accessibilityAddTraits(.updatesFrequently)
-			}
+		.onChange(of: model.completedRefreshGeneration) {
+			guard let announcement = model.takeRefreshAnnouncement() else { return }
+			NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+				userInfo: [.announcement: announcement, .priority: NSAccessibilityPriorityLevel.low.rawValue])
 		}
 		.overlay(alignment: .bottom) {
 			if model.surface == .dataSurface, model.showsScanLine {

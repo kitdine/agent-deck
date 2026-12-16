@@ -12,11 +12,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"modernc.org/sqlite"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -260,6 +262,7 @@ func TestDiagnosticEntryLocatesLikelyFieldFailures(t *testing.T) {
 		{"unreadable source", withStage("discovery", denied), diagnosticEntry{Stage: "discovery", ErrorCode: "scan_failed", ErrorTypes: []string{"*scanruntime.stageError", "*fs.PathError", "syscall.Errno"}, Sentinels: []string{"fs.ErrPermission"}, SystemErrors: []diagnosticSyscall{{Type: "*fs.PathError", Op: "open", Errno: "EACCES"}}}},
 		{"cancelled", withStage("batch 2 of 5 start", cancelled.Err()), diagnosticEntry{Stage: "batch 2 of 5 start", ErrorCode: "cancelled", ErrorTypes: []string{"*scanruntime.stageError", "*errors.errorString"}, Sentinels: []string{"context.Canceled"}}},
 		{"deadline", withStage("settle_and_classify", expired.Err()), diagnosticEntry{Stage: "settle_and_classify", ErrorCode: "deadline_exceeded", ErrorTypes: []string{"*scanruntime.stageError", "context.deadlineExceededError"}, Sentinels: []string{"context.DeadlineExceeded"}}},
+		{"proof unavailable", withStage("bind_usage", store.ErrAntigravityProofUnavailable), diagnosticEntry{Stage: "bind_usage", ErrorCode: "scan_failed", ErrorTypes: []string{"*scanruntime.stageError", "*errors.errorString"}, Sentinels: []string{"store.ErrAntigravityProofUnavailable"}}},
 	}
 	log := newDiagnosticLog(root)
 	log.now = func() time.Time { return diagnosticTestClock }
@@ -433,8 +436,27 @@ func diagnosticRefresh(t *testing.T, worker *server, journal *receiptJournal, ho
 	return receipt
 }
 
+// holdScanLock takes scan.lock as Serve does for its worker's whole life: a
+// worker's rounds run with lockHeld and bind proof stores only while the lock
+// is really held. The caller may release early; cleanup releases otherwise.
+func holdScanLock(t *testing.T, root string) func() {
+	t.Helper()
+	lock, err := store.AcquireScanLock(context.Background(), root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := sync.OnceFunc(func() {
+		if err := lock.Release(); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(release)
+	return release
+}
+
 func newDiagnosticWorker(t *testing.T, root string) (*server, *receiptJournal) {
 	t.Helper()
+	holdScanLock(t, root)
 	journal, err := openReceiptJournal(root)
 	if err != nil {
 		t.Fatal(err)
@@ -612,6 +634,7 @@ func TestRecoveredReceiptWithForeignRoundIDLogsPlaceholder(t *testing.T) {
 		diagnostics: newDiagnosticLog(root),
 		rounds:      map[string]*round{},
 	}
+	holdScanLock(t, root)
 	if err = worker.recoverReceipts(); err != nil {
 		t.Fatal(err)
 	}
@@ -647,4 +670,90 @@ func TestRecoveredReceiptWithForeignRoundIDLogsPlaceholder(t *testing.T) {
 		t.Fatalf("entry:\n got %+v\nwant %+v", entries[0], want)
 	}
 	assertNoSourceText(t, raw, home, root, "R3JournalPrivate", "fixture", "jsonl")
+}
+
+func TestScanProofBindingRejectsUnexpectedLinks(t *testing.T) {
+	for _, tc := range []struct{ domain, file string }{
+		{"usage", "agentdeck.sqlite3"},
+		{"session", "sessions.sqlite3"},
+	} {
+		t.Run(tc.domain, func(t *testing.T) {
+			home, root := preparedDiagnosticRoot(t)
+			r := newRound(home)
+			r.diagnostics = newDiagnosticLog(root)
+			r.openSessions = func(ctx context.Context, root string) (*store.Store, error) {
+				sessions, err := store.OpenSessions(ctx, root)
+				if err != nil {
+					return nil, err
+				}
+				if err := os.Link(filepath.Join(root, tc.file), filepath.Join(home, "private-alias")); err != nil {
+					sessions.Close()
+					return nil, err
+				}
+				return sessions, nil
+			}
+			r.execute(t.Context(), root, false)
+			result := r.snapshot()
+			rejected, peer := result.Usage.State, result.Session.State
+			if tc.domain == "session" {
+				rejected, peer = peer, rejected
+			}
+			if rejected != "failed" || peer != "completed" {
+				t.Fatalf("linked %s: usage=%s session=%s", tc.domain, result.Usage.State, result.Session.State)
+			}
+			entries := readDiagnosticEntries(t, r.diagnostics.path)
+			if len(entries) != 1 || entries[0].Domain != tc.domain || entries[0].Stage != "bind_"+tc.domain ||
+				entries[0].ProofCheck != "file_link_count" || !reflect.DeepEqual(entries[0].Sentinels, []string{"store.ErrAntigravityProofUnavailable"}) {
+				t.Fatalf("binding diagnostics = %+v", entries)
+			}
+			data, err := os.ReadFile(r.diagnostics.path)
+			if err != nil || bytes.Contains(data, []byte(home)) || bytes.Contains(data, []byte(tc.file)) || bytes.Contains(data, []byte("private-alias")) {
+				t.Fatalf("unexpected path in diagnostics or read error: %v", err)
+			}
+		})
+	}
+}
+
+func TestScanProofBindingKeepsPublicCode(t *testing.T) {
+	_, root := preparedDiagnosticRoot(t)
+	core, err := store.Open(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	sessions, err := store.OpenSessions(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessions.Close()
+	access := store.AntigravityProofAccess{Usage: core, Session: sessions, UsageFailures: ingest.NewFailureCache(nil), SessionFailures: ingest.NewFailureCache(nil), AllWriters: true}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Unix(1, 0))
+	defer stop()
+	for _, tc := range []struct {
+		ctx            context.Context
+		code, sentinel string
+	}{
+		{cancelled, "cancelled", "context.Canceled"},
+		{expired, "deadline_exceeded", "context.DeadlineExceeded"},
+	} {
+		r, u, s := bindScanPublications(tc.ctx, root, access)
+		if r != nil {
+			r.Close()
+			t.Fatal("cancelled binding succeeded")
+		}
+		for _, problem := range []error{withStage("bind_usage", u), withStage("bind_session", s)} {
+			entry := describeFailure(problem)
+			if !errors.Is(problem, store.ErrAntigravityProofUnavailable) || entry.ProofCheck != "scan_lock" || !strings.Contains(strings.Join(entry.Sentinels, ","), tc.sentinel) {
+				t.Fatalf("missing private binding cause: %+v", entry)
+			}
+			if failedUsage(problem, 0).ErrorCode != "scan_failed" || failedSession(problem, 0).ErrorCode != "scan_failed" || ownershipFailure(problem) != nil {
+				t.Fatalf("binding changed public code: %s", failureCode(problem))
+			}
+		}
+		if failureCode(withStage("open_core", tc.ctx.Err())) != tc.code {
+			t.Fatal("non-binding failure lost its original code")
+		}
+	}
 }

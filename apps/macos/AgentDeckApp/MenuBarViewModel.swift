@@ -540,16 +540,45 @@ final class MenuBarViewModel {
 		}
 	}
 
+	var usageRoundNotice: DesktopCopy.UsageRoundNotice? {
+		guard let round = coordinator.usageRoundObservation else { return nil }
+		return DesktopCopy.UsageRoundNotice(malformed: round.malformed, hasSourceIssues: round.hasSourceIssues)
+	}
+
+	/// A failed refresh moves ahead of the count, out of the scrolling strip.
+	var pinnedRefreshFailure: String? {
+		guard refreshActionState == .failed, usageRoundNotice != nil else { return nil }
+		return errorCopy
+	}
+
 	var refreshAnnouncement: String? {
 		guard !showsScanProgressStatus else { return nil }
-		return switch refreshActionState {
-		case .idle: nil
-		case .running: t(DesktopCopy.refreshingAction)
-		case .succeeded: t(DesktopCopy.updatedAction)
-		case .failed: presentation.snapshot == nil
-			? t(DesktopCopy.firstRefreshFailed)
-			: t(DesktopCopy.refreshFailedShowingPrevious)
+		let status: String
+		switch refreshActionState {
+		case .idle: return nil
+		case .running: return t(DesktopCopy.refreshingAction)
+		case .succeeded: status = t(DesktopCopy.updatedAction)
+		case .failed: status = errorCopy
 		}
+		guard let notice = usageRoundNotice else { return status }
+		return [status, notice.scope, notice.result, notice.detail].compactMap { $0 }.joined(separator: "\n")
+	}
+
+	var completedRefreshGeneration: Int? {
+		switch coordinator.fullAttempt {
+		case let .succeeded(generation, _), let .failed(generation, _, _): generation
+		case .idle, .running: nil
+		}
+	}
+
+	@ObservationIgnored private var popoverPresented = false
+	@ObservationIgnored private var announcedRefreshGeneration: Int?
+
+	func takeRefreshAnnouncement() -> String? {
+		guard popoverPresented, let generation = completedRefreshGeneration,
+			generation != announcedRefreshGeneration else { return nil }
+		announcedRefreshGeneration = generation
+		return providerPickerClient == nil ? refreshAnnouncement : nil
 	}
 
 	/// A refresh over data already on screen is only a line under the title bar.
@@ -676,13 +705,14 @@ final class MenuBarViewModel {
 	/// recovery. The rest is behind the health button, which carries a dot.
 	var notices: [MenuBarNotice] {
 		guard let envelope = presentation.snapshot else {
-			guard surface == .errorSurface else { return [] }
+			guard surface == .errorSurface, pinnedRefreshFailure == nil else { return [] }
 			return [MenuBarNotice(id: "refresh.first", text: errorCopy, severity: .error, opensHealthDetail: false)]
 		}
 		var result = [MenuBarNotice]()
 		if case .failed = coordinator.fullAttempt {
-			result.append(MenuBarNotice(id: "refresh.failed", text: t(DesktopCopy.refreshFailedShowingPrevious),
-				severity: .error, opensHealthDetail: false))
+			if pinnedRefreshFailure == nil {
+				result.append(MenuBarNotice(id: "refresh.failed", text: errorCopy, severity: .error, opensHealthDetail: false))
+			}
 		} else {
 			switch coordinator.widgetPublication {
 			case .failedBeforeCommit, .indeterminateAfterCommit:
@@ -1753,10 +1783,10 @@ final class MenuBarViewModel {
 		}
 	}
 
-	func copyHealthAction(_ row: HealthCheckRow) {
+	func copyHealthAction(_ row: HealthCheckRow, to pasteboard: NSPasteboard = .general) {
 		guard let content = row.actionContent, row.actionLabel != nil else { return }
-		NSPasteboard.general.clearContents()
-		guard NSPasteboard.general.setString(content, forType: .string) else { return }
+		pasteboard.clearContents()
+		guard pasteboard.setString(content, forType: .string) else { return }
 		let generation = UUID()
 		healthCopyGeneration = generation
 		copiedHealthRowID = row.id
@@ -1844,11 +1874,20 @@ final class MenuBarViewModel {
 	}
 
 	func beginProviderPickerPresentation() {
+		// The controller reuses its hosting view, including after offscreen preparation.
+		// Only completions after this user open should be announced.
+		popoverPresented = true
+		announcedRefreshGeneration = completedRefreshGeneration
 		pendingConfirmation = nil
 		providerPickerClient = switchController.state.target.flatMap { ProviderSwitchPickerModel.Client(rawValue: $0.client) }
 	}
 
 	func endProviderPickerPresentation() {
+		popoverPresented = false
+		resetProviderPicker()
+	}
+
+	private func resetProviderPicker() {
 		pendingConfirmation = nil
 		providerPickerClient = nil
 	}
@@ -1861,7 +1900,7 @@ final class MenuBarViewModel {
 
 	func hideProviderPicker() {
 		guard providerPicker?.allowsBrowsing == true else { return }
-		endProviderPickerPresentation()
+		resetProviderPicker()
 	}
 
 	func selectProviderPickerClient(_ client: ProviderSwitchPickerModel.Client) {

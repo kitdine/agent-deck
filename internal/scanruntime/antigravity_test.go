@@ -585,6 +585,10 @@ func TestAntigravityServingLastSummaryRemoved(t *testing.T) {
 				}
 			}
 			check("complete", 2, 2, len(target), 12, "OriginalTarget", false)
+			priorSources, err := ingest.Discover(home)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if mode == "fresh" {
 				now = now.AddDate(0, 0, 1)
 			}
@@ -595,6 +599,43 @@ func TestAntigravityServingLastSummaryRemoved(t *testing.T) {
 				t.Fatal(err)
 			}
 			check("partial", 1, 2, len(target), 12, "OriginalTarget", false)
+			core, err := store.Open(ctx, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = core.Close() })
+			priorFailures := make(map[string]ingest.FailedGeneration)
+			for _, consumer := range []string{ingest.ConsumerUsage, ingest.ConsumerSession} {
+				cache := ingest.NewFailureCache(nil)
+				for _, src := range priorSources {
+					if src.Path == logical {
+						cache.Remember(src, ingest.SourceFailure(src, ingest.ErrSourceChanged), home, consumer == ingest.ConsumerUsage)
+					}
+				}
+				priorFailures[consumer] = cache.Snapshot(priorSources)[logical]
+				if !priorFailures[consumer].Retry {
+					t.Fatalf("%s has no failure before removal", consumer)
+				}
+				if err := core.SaveSourceFailures(ctx, consumer, cache, priorSources); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkRemovalFailures := func(confirmed bool) {
+				t.Helper()
+				for consumer, prior := range priorFailures {
+					cache, err := core.LoadSourceFailures(ctx, consumer)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if confirmed {
+						if !cache.CanLendAntigravity(logical) {
+							t.Errorf("%s kept a failure after confirmed deletion", consumer)
+						}
+					} else if saved := cache.Snapshot(priorSources)[logical]; saved != prior || cache.CanLendAntigravity(logical) {
+						t.Errorf("%s changed failed generation during reacceptance: %+v, want %+v", consumer, saved, prior)
+					}
+				}
+			}
 			advance := fixture.Planner(2, 7, `,"text":"PeerAdvanced"`)
 			fixture.Append(t, peerLog, advance)
 			holding := filepath.Join(t.TempDir(), "held-log")
@@ -615,6 +656,7 @@ func TestAntigravityServingLastSummaryRemoved(t *testing.T) {
 			if !restored {
 				t.Fatal("log was not restored between planning and cleanup")
 			}
+			checkRemovalFailures(false)
 			restore = nil
 			fixture.Append(t, targetLog, fixture.Planner(9, 99, `,"text":"HiddenAppend"`))
 			check("partial", 1, 2, len(target), 12, "OriginalTarget", true)
@@ -623,6 +665,7 @@ func TestAntigravityServingLastSummaryRemoved(t *testing.T) {
 			}
 			fixture.Log(t, roots[1], "peer", platform.AntigravityPrimaryLog, "broken\n")
 			check("partial", 0, 1, -1, 12, "", true)
+			checkRemovalFailures(true)
 
 			// Retained historical usage alone must not readmit a deleted source.
 			fixture.Log(t, roots[1], "target", platform.AntigravityPrimaryLog, fixture.Planner(9, 99, `,"text":"HiddenAppend"`))

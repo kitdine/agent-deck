@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/kitdine/agent-deck/internal/desktop"
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/output"
 	"github.com/kitdine/agent-deck/internal/scanruntime"
 	"github.com/kitdine/agent-deck/internal/session"
@@ -345,5 +346,90 @@ func TestDesktopSessionScopeCommand(t *testing.T) {
 		if exit, _, stderr := run("json", args...); exit != 2 || !bytes.Contains(stderr, []byte(`"command":"desktop.session-scope"`)) {
 			t.Fatalf("%v: exit %d stderr %s", args, exit, stderr)
 		}
+	}
+}
+
+func TestUsageRoundStreamsBootstrap(t *testing.T) {
+	checkUsageRoundStream(t, "desktop.bootstrap", 2, "terminal")
+}
+
+// Use the exact CLI domain types, v1 result writer and v2 bootstrap encoder.
+// These bounded results exercise independent failures without damaging a DB.
+func TestUsageRoundStreamsDomainBoundaries(t *testing.T) {
+	issue := []ingest.SourceIssue{{Path: "fixture", Category: "transcript", Reason: "unreadable"}}
+	for _, tc := range []struct {
+		name                       string
+		usageIssues, sessionIssues []ingest.SourceIssue
+		usageFailed, sessionFailed bool
+	}{
+		{"partial", issue, nil, false, false},
+		{"session-issue", nil, issue, false, false},
+		{"session-failed", nil, nil, false, true},
+		{"partial-session-failed", issue, nil, false, true},
+		{"usage-failed", nil, nil, true, false},
+		{"both-failed", nil, nil, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := scanruntime.Result{RoundID: "controlled-round",
+				Usage:   scanruntime.UsageResult{State: "completed", Changes: map[string]int{"malformed": 3}, Issues: tc.usageIssues},
+				Session: scanruntime.SessionResult{State: "completed", Issues: tc.sessionIssues}}
+			if tc.usageFailed {
+				result.Usage.State, result.Usage.ErrorCode = "failed", "scan_failed"
+			}
+			if tc.sessionFailed {
+				result.Session.State, result.Session.ErrorCode = "failed", "scan_failed"
+			}
+			progress := scanruntime.Progress{Sequence: 2, Stage: "completed",
+				Usage: scanruntime.DomainProgress{State: result.Usage.State}, Session: scanruntime.DomainProgress{State: result.Session.State}}
+			domainErr := result.ErrorFor(scanruntime.ScopeBoth)
+			failed := tc.usageFailed || tc.sessionFailed
+			if (domainErr != nil) != failed || (failed && errorExitCode(domainErr) != 1) {
+				t.Fatal("domain exit changed")
+			}
+			warnings := sourceIssueWarnings(result.Usage.Issues, result.Session.Issues)
+			if (len(warnings) > 0) != (tc.usageIssues != nil || tc.sessionIssues != nil) {
+				t.Fatal("domain warnings changed")
+			}
+			var scan, bootstrap bytes.Buffer
+			if err := writeScanEvent(&scan, "progress", scanruntime.ScopeBoth, progress, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeScanResult(&scan, "ndjson", scanruntime.ScopeBoth, result, failed, warnings); err != nil {
+				t.Fatal(err)
+			}
+			encoder := json.NewEncoder(&bootstrap)
+			for _, event := range []desktopBootstrapEvent{
+				{SchemaVersion: 2, Command: "desktop.bootstrap", Type: "progress", Data: progress},
+				{SchemaVersion: 2, Command: "desktop.bootstrap", Type: "terminal", Data: result},
+			} {
+				if err := encoder.Encode(event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, stream := range map[string]*bytes.Buffer{"scan": &scan, "desktop.bootstrap": &bootstrap} {
+				lines := bytes.Split(bytes.TrimSpace(stream.Bytes()), []byte("\n"))
+				if len(lines) != 2 {
+					t.Fatal("expected progress and one terminal")
+				}
+				var last struct {
+					Partial *bool
+					Data    struct {
+						Usage, Session map[string]json.RawMessage
+						RoundID        string `json:"round_id"`
+					}
+				}
+				if err := json.Unmarshal(lines[1], &last); err != nil {
+					t.Fatal(err)
+				}
+				if name == "scan" && (last.Partial == nil || *last.Partial != (failed || len(warnings) > 0) || last.Data.RoundID != "") ||
+					name == "desktop.bootstrap" && (last.Partial != nil || last.Data.RoundID != result.RoundID) ||
+					(last.Data.Usage["source_issues"] != nil) != (tc.usageIssues != nil) ||
+					(last.Data.Session["source_issues"] != nil) != (tc.sessionIssues != nil) ||
+					string(last.Data.Usage["changes"]) != `{"malformed":3}` {
+					t.Fatalf("unexpected %s terminal", name)
+				}
+				saveUsageRoundStream(t, name+"-"+tc.name, stream.Bytes())
+			}
+		})
 	}
 }

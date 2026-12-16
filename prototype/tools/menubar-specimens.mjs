@@ -3,6 +3,7 @@
 //   node tools/menubar-specimens.mjs --only '^reset' 只出匹配的
 //   node tools/menubar-specimens.mjs --out <dir>     出到别处
 //   node tools/menubar-specimens.mjs --check         不写图：README、条件、图片三者一致，且每个条件都能渲染
+//   node tools/menubar-specimens.mjs --usage-round   本轮用量提示，独立目录和检查
 // 先 npm run build:single。用系统 Chrome（CHROME 可改路径），没有其他依赖。
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -16,8 +17,9 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
 const check = args.includes("--check");
+const round = args.includes("--usage-round") ? await import("./usage-round-specimens.mjs") : null;
 const only = option("--only") && new RegExp(option("--only"));
-const shelf = join(root, "specimens", "v080-menubar");
+const shelf = join(root, "specimens", round ? "usage-round" : "v080-menubar");
 const out = resolve(option("--out") ?? shelf);
 const preview = join(root, "preview.html");
 const problems = [];
@@ -27,7 +29,7 @@ if (!existsSync(preview)) {
   process.exit(1);
 }
 
-if (check) {
+if (check && !round) {
   const ids = new Set(MENUBAR_CASES.map((item) => item.id));
   if (ids.size !== MENUBAR_CASES.length) problems.push("duplicate case id");
   const readme = readFileSync(join(root, "README.md"), "utf8").match(/<!-- menubar-cases:start -->([\s\S]*?)<!-- menubar-cases:end -->/)?.[1] ?? "";
@@ -58,7 +60,8 @@ const FRAME = {
 };
 
 const profile = mkdtempSync(join(tmpdir(), "menubar-specimens-"));
-const chrome = spawn(process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--hide-scrollbars", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+const offline = round ? ["--disable-background-networking", "--disable-component-update", "--disable-sync", "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND"] : [];
+const chrome = spawn(process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", ...offline, "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--hide-scrollbars", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 const endpoint = await new Promise((done, fail) => {
   let text = "";
   chrome.on("error", fail);
@@ -103,9 +106,15 @@ async function shoot(item) {
     await call("Page.addScriptToEvaluateOnNewDocument", {
       source: `addEventListener("DOMContentLoaded",()=>{const s=document.createElement("style");s.textContent=${JSON.stringify(HIDE + frame.css)};document.head.append(s)})`,
     });
-    await call("Page.navigate", { url: pathToFileURL(preview).href + caseQuery(item) });
-    const state = await run(`new Promise((done)=>{const t=Date.now();const poll=()=>{const s=document.documentElement?.dataset.case;if(s||Date.now()-t>20000)done(s??"timeout");else setTimeout(poll,50)};poll()})`);
-    if (state !== "ready") throw new Error(state);
+    const query = round ? "?" + new URLSearchParams(item.q) : caseQuery(item);
+    await call("Page.navigate", { url: pathToFileURL(preview).href + query });
+    if (round) {
+      await round.verify(run, item, check);
+      if (check && !existsSync(join(shelf, `${item.id}.png`))) throw new Error("missing specimen");
+    } else {
+      const state = await run(`new Promise((done)=>{const t=Date.now();const poll=()=>{const s=document.documentElement?.dataset.case;if(s||Date.now()-t>20000)done(s??"timeout");else setTimeout(poll,50)};poll()})`);
+      if (state !== "ready") throw new Error(state);
+    }
     await run("new Promise((done)=>setTimeout(done,500))");
     const clip = await run(`(()=>{const b=[...document.querySelectorAll(${JSON.stringify(frame.select)})].map((n)=>n.getBoundingClientRect()).filter((r)=>r.width);if(!b.length)return null;const x=Math.min(...b.map((r)=>r.left))-14,y=Math.min(...b.map((r)=>r.top))-14;return{x:Math.max(0,x+scrollX),y:Math.max(0,y+scrollY),width:Math.max(...b.map((r)=>r.right))+14-Math.max(0,x),height:Math.max(...b.map((r)=>r.bottom))+14-Math.max(0,y)}})()`);
     if (!clip) throw new Error("nothing rendered");
@@ -141,7 +150,7 @@ async function shoot(item) {
 }
 
 if (!check) mkdirSync(out, { recursive: true });
-const queue = MENUBAR_CASES.filter((item) => !only || only.test(item.id));
+const queue = (round?.cases ?? MENUBAR_CASES).filter((item) => !only || only.test(item.id));
 const total = queue.length;
 await Promise.all(
   Array.from({ length: 4 }, async () => {

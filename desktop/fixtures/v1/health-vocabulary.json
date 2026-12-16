@@ -77,6 +77,7 @@
     "source_changed",
     "source_disappeared",
     "source_permission_denied",
+    "source_proof_unverifiable",
     "source_unreadable",
     "state_path_unresolved"
   ],

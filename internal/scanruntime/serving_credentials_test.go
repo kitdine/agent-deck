@@ -16,7 +16,7 @@ func TestServingPublicationsUseTheCredentialVault(t *testing.T) {
 	for _, serving := range []bool{false, true} {
 		t.Run(map[bool]string{false: "ordinary", true: "serving"}[serving], func(t *testing.T) {
 			ctx := context.Background()
-			home := t.TempDir()
+			home := physicalTempDir(t)
 			root := filepath.Join(home, ".agentdeck")
 			database, err := store.Open(ctx, root)
 			if err != nil {

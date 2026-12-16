@@ -31,8 +31,13 @@ func TestUnreadableSourcesAreGroupedByLocationAndReason(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	record(ingest.ConsumerUsage, map[string]string{".codex/sessions/a.jsonl": "rollout_invalid", ".codex/sessions/b.jsonl": "rollout_invalid", ".codex/archived_sessions/c.jsonl": "rollout_invalid"})
 	record(ingest.ConsumerSession, map[string]string{".codex/sessions/a.jsonl": "rollout_invalid", ".codex/sessions/d.jsonl": "source_unreadable"})
+	record(ingest.ConsumerUsage, map[string]string{
+		".codex/sessions/a.jsonl": "rollout_invalid", ".codex/sessions/b.jsonl": "rollout_invalid",
+		".codex/archived_sessions/c.jsonl":   "rollout_invalid",
+		"native/ordinary/transcript.jsonl":   "source_unreadable",
+		"native/unverified/transcript.jsonl": "source_proof_unverifiable",
+	})
 	report, err := (Service{StateRoot: root, Home: home}).Check(ctx, true)
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +52,10 @@ func TestUnreadableSourcesAreGroupedByLocationAndReason(t *testing.T) {
 			got[key] = check.Count
 		}
 	}
-	want := map[[2]string]int{{"codex_active", "rollout_invalid"}: 2, {"codex_archive", "rollout_invalid"}: 1, {"codex_active", "source_unreadable"}: 1}
+	want := map[[2]string]int{
+		{"codex_active", "rollout_invalid"}: 2, {"codex_archive", "rollout_invalid"}: 1, {"codex_active", "source_unreadable"}: 1,
+		{"transcript", "source_unreadable"}: 1, {"transcript", "source_proof_unverifiable"}: 1,
+	}
 	if len(got) != len(want) {
 		t.Fatalf("checks=%v", got)
 	}

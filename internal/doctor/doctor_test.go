@@ -366,7 +366,7 @@ func TestCheckOlderAndFutureSchemasAreSafeAndReadable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = database.Exec(ctx, "DROP TABLE usage_tool_calls; DROP INDEX usage_events_client_session; UPDATE schema_metadata SET version=12"); err != nil {
+	if _, err = database.Exec(ctx, "ALTER TABLE usage_source_files DROP COLUMN antigravity_proof; DROP TABLE usage_tool_calls; DROP INDEX usage_events_client_session; UPDATE schema_metadata SET version=12"); err != nil {
 		database.Close()
 		t.Fatal(err)
 	}
@@ -415,6 +415,12 @@ func TestCheckUsageSchemaMatrixNeverLeaksSQL(t *testing.T) {
 				database, err := store.Open(ctx, state)
 				if err != nil {
 					t.Fatal(err)
+				}
+				if test.version == 12 {
+					if _, err = database.Exec(ctx, "ALTER TABLE usage_source_files DROP COLUMN antigravity_proof"); err != nil {
+						database.Close()
+						t.Fatal(err)
+					}
 				}
 				if test.drop {
 					if _, err = database.Exec(ctx, "DROP TABLE usage_tool_calls"); err != nil {

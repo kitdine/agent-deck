@@ -2324,6 +2324,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "其他会话目录" } }
       }
     },
+    "AgentDeck couldn’t verify the database connection. Antigravity sources were skipped this scan and will be retried automatically.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "AgentDeck couldn’t verify the database connection. Antigravity sources were skipped this scan and will be retried automatically." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "AgentDeck 无法核验数据库连接。本轮未导入这些 Antigravity 来源，后续将自动重试。" } }
+      }
+    },
     "The file is damaged.": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "The file is damaged." } },
