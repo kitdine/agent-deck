@@ -26,6 +26,12 @@ LaunchServices race 测试。全量发版 race 在 arm64 macOS 26 上跑三片�
 候选和原格式的证据清单。本地 `make test-race`、`make verify`、
 `make release-verify` 继续运行全量 race。所有依赖保留 race 插桩。
 
+Linux 分片要求整个 Go 模块能在 Linux 编译并通过测试。为此补齐独占改名、
+扩展属性、文件变更时间和性能计量的 Linux 实现，把依赖 Darwin 系统行为的
+测试移到 Darwin 专用文件。锁归属判断和项目挂载判断在 Linux 上保持原有的
+保守行为，macOS 生产行为不变。Linux 命令行程序的发行另由
+`ad-linux-cli-support` 跟踪。
+
 公共清单作业用目标平台的 `go test -list` 枚举顶层用例。大包按测试名
 哈希排序、轮转拆组，再按已测包权重将较重的组优先分配给负载最低的分片。
 小包整包调度。发版预检不扣除 PTY 或 LaunchServices 用例。CI 单独核验
@@ -58,8 +64,8 @@ Mac 保留项，Linux 清单只扣除也能在 Linux 编译的两项保留用例
 互斥校验。两路并行加串行批次的模型估算分别为 31.9、34.0 和 32.8 分钟；
 用 Darwin 测试名近似 Linux 清单时，八片约 11.4–15.3 分钟。Mac 专用
 清单选出 28 项 PTY 和 2 项
-LaunchServices 测试。Linux 的测试名清单与实际运行耗时仍待平台补丁
-合入后在 Linux runner 核验。
+LaunchServices 测试。平台改动合入后，Linux 有 3,045 个顶层用例，扣除
+两项 Mac 保留用例后为 3,043 个，线上清单作业的八片数量与本地计划逐片一致。
 
 `make check-ci-docs-tools` 通过 138 项 CI 工具测试和 93 项 Hook 测试。
 发版预检工作流与清单契约检查及 Go 测试包装器检查通过。以机内并发 2 实跑
@@ -105,3 +111,117 @@ LaunchServices 测试。Linux 的测试名清单与实际运行耗时仍待平�
 和写入中途抛异常。恢复令牌始终独占一行，且在关闭折叠组前输出。
 本轮九项变异均触发断言失败，覆盖暂停命令、随机令牌、恢复前换行、
 异常恢复、原文回放、摘要隔离，以及三种新增真实失败路径。
+
+## Review — Round 1 — 2026-12-16
+
+- Verdict: FAIL
+- Score: 8 / 10
+- Completion gate: NOT_VERIFIED
+- Reviewer: 独立冷会话，Codex gpt-6.3-astra，与作者模型不同
+- Scope: 分片规划、对账、失败诊断、发版预检门禁
+
+### 发现与处置
+
+- **B1-F1 · P2**：race 报告的访问栈会在日志中丢失。B1-F1 closed: 失败批次
+  改为回放完整输出。
+- **B1-F2 · P3**：跳过技术预检时契约测试仍通过。B1-F2 closed: 契约检查已拒绝该变异。
+- **B1-F3 · P3**：步骤 ID 与作业名的衔接没有断言。B1-F3 closed: 已补断言。
+
+## Review — Round 2 — 2026-12-16
+
+- Verdict: FAIL
+- Score: 7.5 / 10
+- Completion gate: NOT_VERIFIED
+- Reviewer: 独立冷会话，Claude Sonnet 5.5，与作者使用不同 harness
+- Scope: 首轮发现的修复与回归
+
+### 发现与处置
+
+首轮三项均已关闭。
+
+- **B2-F1 · P2**：普通断言失败时日志看不到失败用例。B2-F1 closed: 失败批次完整回放。
+- **B2-F2 · P3**：每台两个进程的设定没有测试锁定。B2-F2 closed: 契约检查锁定为 2。
+- **B2-F3 · P3**：测试仍使用四个发版分片。B2-F3 closed: 已改为三片。
+- **B2-F4 · P3**：旧记录仍写两个 race 分片。B2-F4 closed: 已更正。
+
+## Review — Round 3 — 2026-12-16
+
+- Verdict: FAIL
+- Score: 8 / 10
+- Completion gate: NOT_VERIFIED
+- Reviewer: 独立冷会话，Codex gpt-6.3-astra
+- Scope: 第二轮修复差异
+
+### 发现与处置
+
+第二轮四项均已关闭。
+
+- **B3-F1 · P2**：同包先有断言失败再异常退出时，退出原因丢失。B3-F1 closed:
+  取消筛选与截断，全部批次结束后统一打印失败批次的完整输出。
+- **B3-F2 · P2**：夹在大量输出中间的断言被截断。B3-F2 closed: 同上。
+
+## Review — Round 4 — 2026-12-16
+
+- Verdict: FAIL
+- Score: 9 / 10
+- Completion gate: NOT_VERIFIED
+- Reviewer: 独立冷会话，Codex gpt-6.3-astra
+- Scope: 失败输出统一回放
+
+### 发现与处置
+
+第三轮两项均已关闭，各失败方式的回放与原始日志逐行一致。
+
+- **B4-F1 · P2**：测试输出中的旧式 `##[...]` 命令仍会被 Actions 解析。
+  B4-F1 closed: 回放期间用随机令牌暂停命令解析。
+
+## Review — Round 5 — 2026-12-16
+
+- Verdict: FAIL
+- Score: 7 / 10
+- Completion gate: NOT_VERIFIED
+- Reviewer: 独立冷会话，Codex gpt-6.3-astra，与作者模型不同
+- Scope: Go 模块的 Linux 平台代码与测试拆分
+
+### 发现与处置
+
+macOS 生产行为不变，改动前后的 Darwin 用例名一致。
+
+- **B5-F1 · P1**：Linux 项目挂载判断漏掉部分网络挂载。B5-F1 closed: 撤回该实现，
+  恢复基线的保守行为。
+- **B5-F2 · P1**：Linux 锁回收跨 PID 命名空间时可能误判持有者已退出。B5-F2 closed:
+  撤回该实现，争用时返回 `lock_owner_unknown`，不回收锁。
+- **B5-F3 · P2**：一个用量信号测试在 macOS 上被削弱。B5-F3 closed: 预填夹具仅在
+  Linux 使用，macOS 恢复原调用链；强制机器标识不可用时该测试会失败。
+
+## Review — Round 6 — 2026-12-16
+
+- Verdict: FAIL
+- Score: 8 / 10
+- Completion gate: NOT_VERIFIED
+- Reviewer: 独立冷会话，Codex gpt-6.3-astra，未参与前五轮
+- Reviewed state: `167afd26706a4ebfc018645d3e65f20a94c44ee1`，基线 `bb438fd6`
+- Scope: CI 复用判断、race 分片与 Linux 平台代码的组合，以及第四、五轮修复
+- Method: 对照 runner 源码核对命令隔离，用目标平台源文件重建分片清单并与线上
+  清单作业比对，运行定向测试，只读核对线上作业名
+
+### 发现与处置
+
+第四、五轮发现均已关闭。命令隔离、Darwin 行为、分片清单、必需作业名与复用判断
+均通过，没有新的代码发现。
+
+- **B6-F1 · P2**：本记录缺少评审结论，文档检查失败。B6-F1 closed: 已补齐各轮记录。
+
+## Review — Round 7 — 2026-12-16
+
+- Verdict: PASS
+- Score: 9 / 10
+- Completion gate: NOT_VERIFIED（提交后按该提交记录证据）
+- Reviewer: 主控，只核对 B6-F1 的关闭
+- Scope: 本记录的评审轮次；代码与第六轮评审提交一致
+- Method: 以 `bb438fd6` 为基线运行文档范围检查
+
+### 结论
+
+B6-F1 已关闭，各轮发现均有处置。Linux 分片的线上耗时与首次全部通过，由合并前的
+PR 检查核实。
