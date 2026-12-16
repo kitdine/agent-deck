@@ -70,7 +70,7 @@ func OpenSessions(ctx context.Context, stateRoot string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	proof := newProofLease(ctx, db, path, db)
+	proof, proofErr := acquireProofLease(ctx, db, path, db)
 	if _, err = db.ExecContext(ctx, "PRAGMA journal_mode=WAL"); err != nil {
 		db.Close()
 		return nil, err
@@ -109,7 +109,7 @@ func OpenSessions(ctx context.Context, stateRoot string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	s := &Store{DB: db, path: path, proof: proof}
+	s := &Store{DB: db, path: path, proof: proof, proofErr: proofErr}
 	if err = s.secureFiles(); err != nil {
 		db.Close()
 		return nil, err
@@ -419,6 +419,7 @@ type Store struct {
 	closeErr           error
 	existingFile       fs.FileInfo
 	proof              *proofLease
+	proofErr           error
 }
 
 // AntigravityProofProjection returns a SELECT expression for source reads.
@@ -711,7 +712,7 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 	if err != nil {
 		return nil, err
 	}
-	proof := newProofLease(ctx, db, path, db)
+	proof, proofErr := acquireProofLease(ctx, db, path, db)
 	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL"); err != nil {
 		db.Close()
 		return nil, err
@@ -720,7 +721,7 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 		db.Close()
 		return nil, err
 	}
-	store = &Store{DB: db, path: path, proof: proof}
+	store = &Store{DB: db, path: path, proof: proof, proofErr: proofErr}
 	if err := store.secureFiles(); err != nil {
 		db.Close()
 		return nil, err

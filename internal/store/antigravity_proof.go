@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,6 +23,20 @@ var (
 	// readable source may still publish locally without issuing a replacement.
 	ErrAntigravityProofUnavailable = errors.New("Antigravity proof unavailable")
 )
+
+// ProofBindError exposes a fixed check name and retains the cause for the
+// private diagnostic classifier. Never include driver text or paths in Error.
+type ProofBindError struct {
+	check string
+	cause error
+}
+
+// Public error classification must see only the original sentinel. In
+// particular a cancelled identity check is not a cancelled scan.
+func (e *ProofBindError) Error() string          { return ErrAntigravityProofUnavailable.Error() }
+func (e *ProofBindError) Unwrap() error          { return ErrAntigravityProofUnavailable }
+func (e *ProofBindError) Check() string          { return e.check }
+func (e *ProofBindError) DiagnosticCause() error { return e.cause }
 
 // Each Store, including each lease of a pooled reader, owns its own revocation
 // state. Stamp the opened target at admission, never infer it later from a DB.
@@ -50,16 +65,19 @@ func (l *proofLease) verifyMain(ctx context.Context, q sqliteRowQueryer, path st
 		if errors.Is(err, errProofUnverifiable) {
 			return errProofUnverifiable
 		}
-		return ErrAntigravityProofUnavailable
+		if errors.Is(err, ErrAntigravityProofUnavailable) {
+			return &ProofBindError{"connection_identity", err}
+		}
+		return &ProofBindError{"database_list", err}
 	}
 	if seq != 0 || schema != "main" || actual != path || !l.same(observeSQLiteMain(actual)) || l.closed.Load() {
-		return ErrAntigravityProofUnavailable
+		return &ProofBindError{"main_identity", nil}
 	}
 	return nil
 }
 
-// proofAttempts bounds the connections tried when one does not prove the
-// leased database. A failed connection is retired, so each try is a new one.
+// proofAttempts bounds identity checks. A displaced connection is retired
+// before retrying. A busy database may keep its connection.
 const proofAttempts = 3
 
 // Only the authorized opener records a lease. Read-only opens check main
@@ -67,17 +85,22 @@ const proofAttempts = 3
 // A connection nothing can be said about does not deny the lease: every use
 // of it checks its own connection again, so it grants nothing there either.
 func newProofLease(ctx context.Context, db *sql.DB, path string, q sqliteRowQueryer) *proofLease {
+	l, _ := acquireProofLease(ctx, db, path, q)
+	return l
+}
+
+func acquireProofLease(ctx context.Context, db *sql.DB, path string, q sqliteRowQueryer) (*proofLease, error) {
 	l := &proofLease{db: db, sqliteMain: observeSQLiteMain(path)}
 	if l.path == "" {
-		return nil
+		return nil, &ProofBindError{"observe_main", nil}
 	}
 	for attempt := 1; ; attempt++ {
 		err := l.verifyMain(ctx, q, path)
 		if err == nil || errors.Is(err, errProofUnverifiable) {
-			return l
+			return l, nil
 		}
 		if attempt >= proofAttempts || ctx.Err() != nil {
-			return nil
+			return nil, err
 		}
 	}
 }
@@ -101,9 +124,22 @@ type AntigravityProofStore struct {
 }
 
 func (s *Store) BindAntigravityProof(ctx context.Context, root string, domain ingest.AntigravityProofDomain) *AntigravityProofStore {
-	if s == nil || s.DB == nil || s.proof == nil || s.proof.db != s.DB || s.proof.closed.Load() ||
-		s.missingProofColumn || ctx.Err() != nil || !filepath.IsAbs(root) {
-		return nil
+	b, _ := s.bindAntigravityProof(ctx, root, domain)
+	return b
+}
+
+func (s *Store) bindAntigravityProof(ctx context.Context, root string, domain ingest.AntigravityProofDomain) (*AntigravityProofStore, error) {
+	if ctx.Err() != nil {
+		return nil, &ProofBindError{"context", ctx.Err()}
+	}
+	if s != nil && s.proofErr != nil {
+		return nil, s.proofErr
+	}
+	if s == nil || s.DB == nil || s.proof == nil || s.proof.db != s.DB || s.proof.closed.Load() {
+		return nil, &ProofBindError{"lease", nil}
+	}
+	if s.missingProofColumn {
+		return nil, &ProofBindError{"schema", nil}
 	}
 	b := &AntigravityProofStore{domain: domain, store: s, db: s.DB, root: root}
 	var name string
@@ -119,53 +155,138 @@ func (s *Store) BindAntigravityProof(ctx context.Context, root string, domain in
 			return conn.QueryRowContext(ctx, sessionProofLookup+proofBounds, key.Path, key.SessionID, ingest.Antigravity)
 		}
 	default:
-		return nil
+		return nil, &ProofBindError{"domain", nil}
 	}
-	if s.path != filepath.Join(root, name) {
-		return nil
+	if !filepath.IsAbs(root) || s.path != filepath.Join(root, name) {
+		return nil, &ProofBindError{"store_path", nil}
 	}
 	physical, err := platform.GuardStateRoot(root)
 	if err != nil || physical != root {
-		return nil
+		return nil, &ProofBindError{"ownership", err}
 	}
 	b.dir, b.file = s.proof.dir, s.proof.file
-	if !b.current() {
-		return nil
+	if err := b.checkCurrent(); err != nil {
+		return nil, err
 	}
-	return b
+	return b, nil
 }
 
-func (b *AntigravityProofStore) current() bool {
+func (b *AntigravityProofStore) current() bool { return b.checkCurrent() == nil }
+
+func (b *AntigravityProofStore) checkCurrent() error {
 	if b == nil || b.store == nil || b.store.proof.closed.Load() || b.store.DB != b.db {
-		return false
+		return &ProofBindError{"lease", nil}
 	}
 	// Retiring connections can empty a live pool; only a closed one cannot
 	// open another.
-	if b.db.Stats().OpenConnections == 0 && b.db.Ping() != nil {
-		return false
+	if b.db.Stats().OpenConnections == 0 {
+		if err := b.db.Ping(); err != nil {
+			return &ProofBindError{"pool_ping", err}
+		}
 	}
 	root, err := filepath.EvalSymlinks(b.root)
 	if err != nil || root != b.root {
-		return false
+		return &ProofBindError{"root_path", err}
 	}
 	dir, err := os.Lstat(root)
 	if err != nil || !os.SameFile(b.dir, dir) || dir.Mode().Perm() != platform.DirectoryMode {
-		return false
+		return &ProofBindError{"root_identity", err}
 	}
 	file, err := os.Lstat(b.store.path)
-	if err != nil || !os.SameFile(b.file, file) || file.Mode().Perm() != platform.FileMode || lockLinkCount(file) != 1 {
-		return false
+	if err != nil || !os.SameFile(b.file, file) || file.Mode().Perm() != platform.FileMode {
+		return &ProofBindError{"file_identity", err}
+	}
+	if !b.validLinks(file, countSchemaProbeLinks) {
+		return &ProofBindError{"file_link_count", nil}
 	}
 	if b.store.readOnly {
 		// Check the pool's original file, independently of this Store's lifetime.
 		if !processReadPools.mu.TryLock() {
-			return false
+			return &ProofBindError{"read_pool_busy", nil}
 		}
 		defer processReadPools.mu.Unlock()
 		entry := processReadPools.entries[readPoolKey{b.store.path, "read-only"}]
-		return entry != nil && entry.db == b.db && os.SameFile(entry.file, file)
+		if entry == nil || entry.db != b.db || !os.SameFile(entry.file, file) {
+			return &ProofBindError{"read_pool_identity", nil}
+		}
 	}
-	return true
+	return nil
+}
+
+// Probes can appear and disappear between the two stats, including an
+// instant with nlink == 0 on APFS. Reobserve without waiting in a transaction.
+// A changed identity, unlike a changing link count, is never retried.
+const proofLinkAttempts = 5
+
+func (b *AntigravityProofStore) validLinks(file os.FileInfo, count func(string, os.FileInfo) (uint64, error)) bool {
+	for attempt := 0; attempt < proofLinkAttempts; attempt++ {
+		links := lockLinkCount(file)
+		if links == 1 {
+			return true
+		}
+		if b.domain != ingest.AntigravityProofUsage {
+			return false
+		}
+		var probes uint64
+		if links > 1 {
+			var err error
+			probes, err = count(b.root, file)
+			if err != nil {
+				return false
+			}
+		}
+		dir, err := os.Lstat(b.root)
+		if err != nil || !os.SameFile(dir, b.dir) || dir.Mode().Perm() != platform.DirectoryMode {
+			return false
+		}
+		after, err := os.Lstat(b.store.path)
+		if err != nil || !os.SameFile(after, b.file) || after.Mode().Perm() != platform.FileMode {
+			return false
+		}
+		if links == lockLinkCount(after) && links == 1+probes {
+			return true
+		}
+		file = after
+	}
+	return false
+}
+
+// A locked WAL probe reads the core through a private hard link. Never
+// open a DB descriptor here: closing one could drop SQLite's POSIX locks.
+func countSchemaProbeLinks(root string, main os.FileInfo) (uint64, error) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return 0, err
+	}
+	var count uint64
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), schemaProbeDirPrefix) {
+			continue
+		}
+		path := filepath.Join(root, entry.Name())
+		dir, err := os.Lstat(path)
+		if err != nil || dir.Mode() != os.ModeDir|platform.DirectoryMode || !ownedByCurrentUser(dir) {
+			continue
+		}
+		// Check the literal spelling even on a case-insensitive volume.
+		children, err := os.ReadDir(path)
+		if err != nil {
+			continue
+		}
+		for _, child := range children {
+			if child.Name() != "agentdeck.sqlite3" {
+				continue
+			}
+			linked, err := os.Lstat(filepath.Join(path, child.Name()))
+			if err != nil || !linked.Mode().IsRegular() || !os.SameFile(main, linked) {
+				continue
+			}
+			if now, err := os.Lstat(path); err == nil && os.SameFile(dir, now) && now.Mode() == dir.Mode() && ownedByCurrentUser(now) {
+				count++
+			}
+		}
+	}
+	return count, nil
 }
 
 func openProofReader(path string) (*sql.DB, error) {
@@ -360,23 +481,40 @@ func (r *AntigravityProofRound) BindLocal(ctx context.Context, s *Store) bool {
 // NewAntigravityProofRound never acquires a lock. Bind after scan.lock and
 // before taking state.lock. Close after all writers and before releasing scan.lock.
 func NewAntigravityProofRound(ctx context.Context, root string, a AntigravityProofAccess) *AntigravityProofRound {
+	r, _, _ := TryAntigravityProofRound(ctx, root, a)
+	return r
+}
+
+// TryAntigravityProofRound preserves each failed binding for scan diagnostics
+// even when the caller can still reserve the other domain locally.
+func TryAntigravityProofRound(ctx context.Context, root string, a AntigravityProofAccess) (round *AntigravityProofRound, usageErr, sessionErr error) {
 	if !a.AllWriters || a.Usage == nil || a.Session == nil ||
 		a.UsageFailures == nil || a.SessionFailures == nil || a.UsageFailures == a.SessionFailures ||
 		filepath.Dir(a.Usage.path) != root || filepath.Dir(a.Session.path) != root {
-		return nil
+		err := &ProofBindError{"access", nil}
+		return nil, err, err
 	}
 	r := reserveProofRound(ctx, root, 0)
 	if r == nil {
-		return nil
+		err := &ProofBindError{"scan_lock", ctx.Err()}
+		return nil, err, err
 	}
 	r.access = a
-	r.usage = a.Usage.BindAntigravityProof(ctx, root, ingest.AntigravityProofUsage)
-	r.session = a.Session.BindAntigravityProof(ctx, root, ingest.AntigravityProofSession)
-	if !r.canExchange() {
-		r.Close()
-		return nil
+	r.usage, usageErr = a.Usage.bindAntigravityProof(ctx, root, ingest.AntigravityProofUsage)
+	r.session, sessionErr = a.Session.bindAntigravityProof(ctx, root, ingest.AntigravityProofSession)
+	if usageErr == nil && sessionErr == nil {
+		usageErr = r.usage.checkCurrent()
+		sessionErr = r.session.checkCurrent()
+		if usageErr == nil && sessionErr == nil && r.held() {
+			return r, nil, nil
+		}
 	}
-	return r
+	r.Close()
+	if usageErr == nil && sessionErr == nil {
+		err := &ProofBindError{"scan_lock", ctx.Err()}
+		return nil, err, err
+	}
+	return nil, usageErr, sessionErr
 }
 
 func (r *AntigravityProofRound) Close() {

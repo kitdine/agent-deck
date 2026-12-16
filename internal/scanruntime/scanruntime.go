@@ -1171,13 +1171,14 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 	if sessionsErr == nil {
 		access.Session = sessions
 	}
-	r.proofs = BindScanPublications(ctx, stateRoot, access)
+	var usageBind, sessionBind error
+	r.proofs, usageBind, sessionBind = bindScanPublications(ctx, stateRoot, access)
 	defer r.proofs.Close()
 	if coreErr == nil && r.proofs.Store(ingest.AntigravityProofUsage) == nil {
-		coreErr = withStage("bind_usage", store.ErrAntigravityProofUnavailable)
+		coreErr = withStage("bind_usage", usageBind)
 	}
 	if sessionsErr == nil && r.proofs.Store(ingest.AntigravityProofSession) == nil {
-		sessionsErr = withStage("bind_session", store.ErrAntigravityProofUnavailable)
+		sessionsErr = withStage("bind_session", sessionBind)
 	}
 	// Keep provisional native deletions separate from the frozen source list.
 	// A stale proof supersedes this acceptance before either consumer starts.
@@ -1895,8 +1896,20 @@ func failureCode(err error) string {
 // at most one local writer. Each caller must check its own domain before
 // scanning and close the round before releasing scan.lock.
 func BindScanPublications(ctx context.Context, root string, access store.AntigravityProofAccess) *store.AntigravityProofRound {
-	if proofs := store.NewAntigravityProofRound(ctx, root, access); proofs != nil {
-		return proofs
+	r, _, _ := bindScanPublications(ctx, root, access)
+	return r
+}
+
+func bindScanPublications(ctx context.Context, root string, access store.AntigravityProofAccess) (*store.AntigravityProofRound, error, error) {
+	proofs, usageErr, sessionErr := store.TryAntigravityProofRound(ctx, root, access)
+	if proofs != nil {
+		return proofs, nil, nil
+	}
+	if usageErr == nil {
+		usageErr = store.ErrAntigravityProofUnavailable
+	}
+	if sessionErr == nil {
+		sessionErr = store.ErrAntigravityProofUnavailable
 	}
 	for _, local := range []struct {
 		domain ingest.AntigravityProofDomain
@@ -1907,14 +1920,14 @@ func BindScanPublications(ctx context.Context, root string, access store.Antigra
 		}
 		proofs := store.ReserveLocalAntigravityProofRound(ctx, root, local.domain)
 		if proofs == nil {
-			return nil
+			return nil, usageErr, sessionErr
 		}
 		if proofs.BindLocal(ctx, local.db) {
-			return proofs
+			return proofs, usageErr, sessionErr
 		}
 		proofs.Close()
 	}
-	return nil
+	return nil, usageErr, sessionErr
 }
 
 // WithMaintenance waits behind the same worker election lock before a rebuild
