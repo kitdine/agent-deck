@@ -78,15 +78,7 @@ func (r *Report) ScopeRecoveryCommands(stateRoot string) {
 				continue
 			}
 			*field = ""
-			if check.recoveryNote == note {
-				continue
-			}
 			check.recoveryNote = note
-			if check.ManualPrerequisite == "" {
-				check.ManualPrerequisite = note
-			} else {
-				check.ManualPrerequisite += " " + note
-			}
 		}
 	}
 }

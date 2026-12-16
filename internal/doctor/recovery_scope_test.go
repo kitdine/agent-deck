@@ -37,10 +37,17 @@ func TestScopeRecoveryCommandsUsesResolvedRoot(t *testing.T) {
 }
 
 func TestScopeRecoveryCommandsRejectsPathThatJSONCannotRoundTrip(t *testing.T) {
-	report := Report{Checks: []Check{{Recovery: "agentdeck state migrate"}}}
-	report.ScopeRecoveryCommands("/tmp/\xff")
-	if got := report.Checks[0]; got.Recovery != "" || !strings.Contains(got.ManualPrerequisite, "same --state-dir") {
-		t.Fatalf("unsafe root produced %+v", got)
+	for _, check := range []Check{
+		{Code: "schema_outdated", Recovery: "agentdeck state migrate"},
+		{Code: "extension_native_unavailable", DiagnosticCommand: "agentdeck extension doctor", ManualPrerequisite: "prereq_extension_native_unavailable"},
+	} {
+		report := Report{Checks: []Check{check}}
+		report.ScopeRecoveryCommands("/tmp/\xff")
+		got := report.Checks[0]
+		if got.Recovery != "" || got.DiagnosticCommand != "" || got.Code != check.Code ||
+			got.ManualPrerequisite != check.ManualPrerequisite || !strings.Contains(got.RecoveryNote(), "same --state-dir") {
+			t.Fatalf("unsafe root changed the diagnostic or omitted the text guidance: %+v", got)
+		}
 	}
 }
 
@@ -59,9 +66,10 @@ func TestScopeRecoveryCommandsWithholdsClientAndAccountWideActions(t *testing.T)
 			report := Report{Checks: []Check{{Recovery: command}}}
 			report.ScopeRecoveryCommands("/tmp/profile")
 			wire, err := json.Marshal(report.Checks[0])
-			if err != nil || strings.Contains(string(wire), "recovery_command") || !strings.Contains(string(wire), "same --state-dir") ||
+			if err != nil || strings.Contains(string(wire), "recovery_command") ||
+				strings.Contains(string(wire), "manual_prerequisite") || strings.Contains(string(wire), "same --state-dir") ||
 				!strings.Contains(report.Checks[0].RecoveryNote(), "same --state-dir") {
-				t.Fatalf("scope left a command or omitted the guidance: %s (%v)", wire, err)
+				t.Fatalf("expected no command or prose in JSON and guidance in text, got %s (%v)", wire, err)
 			}
 		})
 	}

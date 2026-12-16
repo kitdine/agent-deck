@@ -4599,7 +4599,9 @@ manual switching guidance with an explicit directory. A provider switch
 changes the client configuration under the current HOME. Confirm that this
 is the intended client, then pass the same `--state-dir` when switching.
 Passing `--state-dir` does not authorize writes to a protected client
-configuration.
+configuration. When doctor withholds a command, the explanation appears in
+text output. JSON retains the diagnostic code and any existing `prereq_…`
+value in `manual_prerequisite`.
 Antigravity adds no check name of its own; its
 source coverage appears through the existing usage, session, and extension
 diagnostics, and doctor never probes quota or takes over client configuration.

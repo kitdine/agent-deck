@@ -238,8 +238,8 @@ func TestDoctorExplicitStateWithholdsProviderSwitch(t *testing.T) {
 				{"provider_configuration", "provider_config_drift"},
 			} {
 				check := f.readCheck(raw, want.name)
-				if check.Code != want.code || check.Recovery != "" || check.ManualPrerequisite != guidance {
-					t.Errorf("%s: expected manual provider switch guidance and no command, got %+v", want.name, check)
+				if check.Code != want.code || check.Recovery != "" || check.ManualPrerequisite != "" {
+					t.Errorf("%s: expected the diagnostic code without a command or prerequisite key, got %+v", want.name, check)
 				}
 				row := want.name + ": warning (" + want.code
 				start := strings.Index(text, row)
@@ -351,12 +351,12 @@ func TestDoctorUnsafeStatePathHasManualGuidance(t *testing.T) {
 	f.state = filepath.Join(filepath.Dir(f.state), "state\\path")
 	f.run("secret\n", "provider", "add", f.provider, "--endpoint", "https://relay.example", "--clients", "codex")
 	check := f.readCheck(f.run("", "--format", "json", "doctor"), "sessions")
-	if check.Recovery != "" || !strings.Contains(check.ManualPrerequisite, "same --state-dir") {
+	if check.Code != "session_index_missing" || check.Recovery != "" || check.ManualPrerequisite != "" {
 		t.Fatalf("unsafe state directory produced %+v", check)
 	}
 	text := f.run("", "doctor")
 	if strings.Contains(text, "  recovery: agentdeck") || strings.Contains(text, "  diagnose: agentdeck") ||
-		!strings.Contains(text, "manual prerequisite: "+check.ManualPrerequisite+"\n") {
+		!strings.Contains(text, "  manual prerequisite: The state directory cannot be included in a copyable command. Enter the recovery manually with the same --state-dir.\n") {
 		t.Fatalf("unsafe state directory produced %s", text)
 	}
 }
