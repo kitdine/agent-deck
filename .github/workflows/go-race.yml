@@ -1,0 +1,142 @@
+name: Sharded Go race
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+      target_sha:
+        type: string
+        required: true
+      shards:
+        type: number
+        required: true
+      workers:
+        type: number
+        default: 1
+    outputs:
+      shard_0:
+        value: ${{ jobs.tests.outputs.shard_0 }}
+      shard_1:
+        value: ${{ jobs.tests.outputs.shard_1 }}
+      shard_2:
+        value: ${{ jobs.tests.outputs.shard_2 }}
+      shard_3:
+        value: ${{ jobs.tests.outputs.shard_3 }}
+      shard_4:
+        value: ${{ jobs.tests.outputs.shard_4 }}
+      shard_5:
+        value: ${{ jobs.tests.outputs.shard_5 }}
+      shard_6:
+        value: ${{ jobs.tests.outputs.shard_6 }}
+      shard_7:
+        value: ${{ jobs.tests.outputs.shard_7 }}
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    name: Inventory
+    runs-on: ${{ inputs.runner }}
+    outputs:
+      indices: ${{ steps.plan.outputs.indices }}
+      shard_0: ${{ steps.plan.outputs.shard_0 }}
+      shard_1: ${{ steps.plan.outputs.shard_1 }}
+      shard_2: ${{ steps.plan.outputs.shard_2 }}
+      shard_3: ${{ steps.plan.outputs.shard_3 }}
+      shard_4: ${{ steps.plan.outputs.shard_4 }}
+      shard_5: ${{ steps.plan.outputs.shard_5 }}
+      shard_6: ${{ steps.plan.outputs.shard_6 }}
+      shard_7: ${{ steps.plan.outputs.shard_7 }}
+    steps:
+      - name: Check out exact target
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require exact target SHA
+        env:
+          EVENT_SHA: ${{ github.sha }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EVENT_SHA" = "$TARGET_SHA"
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          test "$(git cat-file -t "$TARGET_SHA")" = commit
+      - name: Require an arm64 macOS runner
+        if: ${{ runner.os == 'macOS' }}
+        run: test "$(uname -m)" = arm64
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: List and partition race tests
+        id: plan
+        env:
+          SHARDS: ${{ inputs.shards }}
+          WORKERS: ${{ inputs.workers }}
+        run: |
+          export GOCACHE="$(go env GOCACHE)"
+          args=(--shards "$SHARDS" --workers "$WORKERS")
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            args+=(--linux-ci)
+          fi
+          python3 scripts/ci/go_race_packages.py plan "${args[@]}"
+
+  tests:
+    name: Shard ${{ matrix.shard }}
+    needs: inventory
+    runs-on: ${{ inputs.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.inventory.outputs.indices) }}
+    # Each shard owns a distinct output so the caller can detect missing jobs.
+    outputs:
+      shard_0: ${{ steps.tests.outputs.shard_0 }}
+      shard_1: ${{ steps.tests.outputs.shard_1 }}
+      shard_2: ${{ steps.tests.outputs.shard_2 }}
+      shard_3: ${{ steps.tests.outputs.shard_3 }}
+      shard_4: ${{ steps.tests.outputs.shard_4 }}
+      shard_5: ${{ steps.tests.outputs.shard_5 }}
+      shard_6: ${{ steps.tests.outputs.shard_6 }}
+      shard_7: ${{ steps.tests.outputs.shard_7 }}
+    steps:
+      - name: Check out exact target
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require exact target SHA
+        env:
+          EVENT_SHA: ${{ github.sha }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EVENT_SHA" = "$TARGET_SHA"
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          test "$(git cat-file -t "$TARGET_SHA")" = commit
+      - name: Require an arm64 macOS runner
+        if: ${{ runner.os == 'macOS' }}
+        run: test "$(uname -m)" = arm64
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install fish for macOS acceptance tests
+        if: ${{ runner.os == 'macOS' }}
+        run: brew install fish
+      - name: Run and reconcile race shard
+        id: tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          WORKERS: ${{ inputs.workers }}
+          RACE_PLAN: ${{ needs.inventory.outputs[format('shard_{0}', matrix.shard)] }}
+        run: |
+          GOCACHE="$(go env GOCACHE)" python3 scripts/ci/go_race_packages.py run "$SHARD" --workers "$WORKERS"

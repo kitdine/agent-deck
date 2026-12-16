@@ -121,7 +121,10 @@ prices-regen:
 check-prices-reproducible:
 	env GOCACHE=$(GOCACHE) GOMODCACHE=$(GOMODCACHE) $(GO) run -mod=vendor ./tools/genprices -check
 
-verify: check-whitespace check-go-test-runner test test-race vet
+.PHONY: verify-without-race release-verify-without-race
+verify-without-race: check-whitespace check-go-test-runner test vet
+
+verify: verify-without-race test-race
 
 install: build
 	@PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" DATADIR="$(DATADIR)" FORCE="$(FORCE)" TAKEOVER="$(TAKEOVER)" COMPLETION_SHELL="$(COMPLETION_SHELL)" COMPLETION_RC="$(COMPLETION_RC)" bash scripts/manage-install.sh install "$(DIST_DIR)/agentdeck"
@@ -200,7 +203,9 @@ check-macos-distribution:
 	bash scripts/test-macos-distribution.sh
 	bash scripts/test-cask-migration.sh
 
-release-verify: verify build-all check-arm64-size check-install check-privacy check-widget-sandbox check-macos-widget-acceptance check-release-distribution check-macos-distribution
+release-verify-without-race: verify-without-race build-all check-arm64-size check-install check-privacy check-widget-sandbox check-macos-widget-acceptance check-release-distribution check-macos-distribution
+
+release-verify: release-verify-without-race test-race
 
 clean:
 	rm -rf $(DIST_DIR)

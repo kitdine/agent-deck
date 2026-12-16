@@ -549,9 +549,12 @@ performs no network access and no uploads.
 
 A manual GitHub Actions preflight (`.github/workflows/release-preflight.yml`)
 accepts an exact pushed commit SHA and an isolated-real-state evidence ID. It
-runs aggregate `make release-verify`, builds and verifies commit-bound candidate
-artifacts, and uploads evidence without publishing a tag or release. A
-successful preflight does not select RC or stable publication.
+runs the checks from `make release-verify`, with the full race suite split into
+three parallel arm64 macOS shards and the other checks in
+`make release-verify-without-race`. Once those checks and the desktop
+preflight pass, it builds and verifies commit-bound candidate artifacts and
+uploads evidence without publishing a tag or release. A successful preflight
+does not select RC or stable publication.
 
 A GitHub Actions release workflow (`.github/workflows/release.yml`) triggers on
 pushed `v*` tags and rejects a tag unless that exact commit SHA has successful
@@ -568,8 +571,8 @@ it resolves to `GITHUB_SHA`, and supplies the extracted message through
 `gh release create --notes-file`. It does not use `--notes-from-tag`, because
 tag-event checkout may leave the public local tag ref pointing at the peeled
 commit and make GitHub CLI fall back to that commit message. The release job
-needs only `contents: write` permission. A separate minimal CI workflow runs
-`make verify` on pushes and pull requests. Pushing tags and publishing releases
+needs only `contents: write` permission. A separate CI workflow verifies pull
+requests and integration-branch pushes. Pushing tags and publishing releases
 remain explicitly authorized manual decisions; the workflow only automates the
 mechanics after a tag is pushed.
 

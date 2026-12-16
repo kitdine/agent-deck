@@ -17,13 +17,7 @@ permissions:
 
 jobs:
   preflight:
-    # macos-26, matching MACOSX_DEPLOYMENT_TARGET. `make release-verify` is the
-    # release aggregate, not the Go gate: since a190186 it reaches
-    # check-widget-sandbox and check-macos-distribution, which audit the macOS 26
-    # desktop surfaces, and scripts/test-macos-distribution.sh asserts it still
-    # reaches them. The macos-15 pin predates the desktop app — it came from
-    # fea8da4, when this job validated the CLI alone. ci.yml keeps the Go-only
-    # `verify` gate on macos-15, which is the separation that file documents.
+    # The release aggregate audits desktop distribution on the macOS 26 SDK.
     runs-on: macos-26
     steps:
       - name: Check out exact target
@@ -56,7 +50,67 @@ jobs:
         run: brew install fish
 
       - name: Run technical preflight
-        run: make release-verify
+        run: make release-verify-without-race
+
+  race:
+    name: Release race
+    uses: ./.github/workflows/go-race.yml
+    with:
+      runner: macos-26
+      target_sha: ${{ inputs.target_sha }}
+      shards: 3
+      workers: 2
+
+  evidence:
+    needs: [preflight, desktop, race]
+    if: ${{ !cancelled() }}
+    runs-on: macos-26
+    steps:
+      - name: Require complete preflight results
+        env:
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          DESKTOP_RESULT: ${{ needs.desktop.result }}
+          RACE_RESULT: ${{ needs.race.result }}
+          RACE_SHARD_0: ${{ needs.race.outputs.shard_0 }}
+          RACE_SHARD_1: ${{ needs.race.outputs.shard_1 }}
+          RACE_SHARD_2: ${{ needs.race.outputs.shard_2 }}
+        run: |
+          test "$PREFLIGHT_RESULT" = success
+          test "$DESKTOP_RESULT" = success
+          test "$RACE_RESULT" = success
+          for shard in 0 1 2; do
+            result="RACE_SHARD_$shard"
+            if [[ "${!result}" != success ]]; then
+              echo "Release race shard $shard did not report success." >&2
+              exit 1
+            fi
+          done
+
+      - name: Check out exact target
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require exact target SHA
+        env:
+          EVENT_SHA: ${{ github.sha }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EVENT_SHA" = "$TARGET_SHA"
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          test "$(git cat-file -t "$TARGET_SHA")" = commit
+
+      - name: Require an arm64 runner
+        run: test "$(uname -m)" = arm64
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
 
       - name: Build and verify candidate artifacts
         env:

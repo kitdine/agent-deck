@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 
 
 REQUIRED_JOBS = {
-    "ci.yml": ("go_checks", "Go race (0)", "Go race (1)", "desktop"),
+    "ci.yml": ("go_checks", *(f"Linux race / Shard {i}" for i in range(8)), "desktop"),
     "cask-real-brew.yml": ("cask-real-brew",),
 }
 SHA = re.compile(r"[0-9a-f]{40}")

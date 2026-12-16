@@ -35,7 +35,7 @@ class ReusePRChecksTest(unittest.TestCase):
         self.jobs = [
             {"id": i, "name": job, "status": "completed", "conclusion": "success",
              "run_attempt": 1, "run_id": 21, "head_sha": self.head}
-            for i, job in enumerate(("go_checks", "Go race (0)", "Go race (1)", "desktop"), 100)
+            for i, job in enumerate(("go_checks", *(f"Linux race / Shard {n}" for n in range(8)), "desktop"), 100)
         ]
         self.cask = dict(self.latest, id=31, path=".github/workflows/cask-real-brew.yml")
         self.cask_job = dict(self.jobs[0], id=200, name="cask-real-brew", run_id=31)
@@ -81,7 +81,7 @@ class ReusePRChecksTest(unittest.TestCase):
                     self.api.records.assert_any_call(f"/actions/workflows/{source}/runs", "workflow_runs",
                                                      event="pull_request", head_sha=self.head)
                 self.assertEqual(message.count("attempt 1"), 2)
-                self.assertEqual(self.api.checkout_sha.call_count, 5)
+                self.assertEqual(self.api.checkout_sha.call_count, 11)
 
     def test_independent_event_and_git_requirements(self):
         for field, value, reason in (
@@ -142,6 +142,18 @@ class ReusePRChecksTest(unittest.TestCase):
     def test_rerun_started_during_lookup_falls_back(self):
         self.details["/actions/runs/21"] = dict(self.latest, run_attempt=2, status="queued")
         self.assert_full_run("attempt changed during lookup")
+
+    def test_old_workflow_jobs_do_not_prove_the_linux_race_matrix(self):
+        self.jobs[:] = [
+            self.jobs[0],
+            dict(self.jobs[1], name="Go race (0)"),
+            dict(self.jobs[2], name="Go race (1)"),
+            self.jobs[-1],
+        ]
+        for workflow in ("ci.yml", "cask-real-brew.yml"):
+            with self.subTest(workflow=workflow):
+                self.workflow = workflow
+                self.assert_full_run("Linux race / Shard 0 is missing")
 
     def test_each_required_job_must_be_present_and_successful(self):
         key = ("/actions/runs/21/attempts/1/jobs", "jobs")
