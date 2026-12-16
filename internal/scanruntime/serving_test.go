@@ -47,8 +47,13 @@ func TestServingFirstBatchPublishesBeforeHistoryAndRetainsFullInventory(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
-	writeServingSource(t, home, now.UTC().Format("2006/01/02"), now.Add(-time.Minute), 27)
+	// Keep the priority event and file mtime on the sampled local day.
+	priorityAt := time.Date(2026, time.October, 20, 12, 0, 0, 0, time.Local)
+	now := priorityAt.Add(30 * time.Second)
+	priority := writeServingSource(t, home, priorityAt.UTC().Format("2006/01/02"), priorityAt, 27)
+	if err := os.Chtimes(priority, priorityAt, priorityAt); err != nil {
+		t.Fatal(err)
+	}
 	history := writeServingSource(t, home, "2000/01/01", now.AddDate(0, 0, -20), 99)
 	old := now.AddDate(-1, 0, 0)
 	if err := os.Chtimes(history, old, old); err != nil {
@@ -100,7 +105,19 @@ func TestServingFirstBatchPublishesBeforeHistoryAndRetainsFullInventory(t *testi
 		close(release)
 		t.Fatalf("priority hints dropped or completed history: %+v", prepared.Header.UsageCoverage)
 	}
-	today := prepared.Payload.Data.Usage.Presentation.Scopes[0].Periods.Items[0]
+	usage := prepared.Payload.Data.Usage
+	scopes := usage.Presentation.Scopes
+	if !usage.Available || len(scopes) == 0 {
+		close(release)
+		t.Fatalf("first batch usage: available=%t scopes=%d, want available usage with scopes; coverage=%+v warnings=%v",
+			usage.Available, len(scopes), prepared.Header.UsageCoverage, prepared.Payload.Warnings)
+	}
+	items := scopes[0].Periods.Items
+	if len(items) == 0 {
+		close(release)
+		t.Fatalf("first batch usage scope %q has no period items; warnings=%v", scopes[0].Client, prepared.Payload.Warnings)
+	}
+	today := items[0]
 	if today.Totals.Tokens != 28 || prepared.Payload.Data.Sessions.Available {
 		close(release)
 		t.Fatalf("wrong first batch: %+v", today.Totals)
@@ -135,7 +152,7 @@ func TestServingSourcePriorityHintsNeverDropUnknownArchivedOrOldActiveSources(t 
 }
 
 func TestServingMetadataOnlyNoopProvesTodayZeroBeforeGlobalDerivation(t *testing.T) {
-	home := t.TempDir()
+	home := physicalTempDir(t)
 	root := filepath.Join(home, ".agentdeck")
 	now := time.Now()
 	oldSource := writeServingSource(t, home, "2000/01/01", now.AddDate(0, 0, -20), 99)
@@ -920,5 +937,46 @@ func TestServingMetadataOnlyReconcilesOriginsAndRestoredOverrides(t *testing.T) 
 	})
 	if err != nil || !auxView.Available || auxView.Counts == nil || auxView.Counts.Sessions != 2 {
 		t.Fatalf("auxiliary view = %+v (err=%v), want 2 auxiliary sessions", auxView, err)
+	}
+}
+
+func TestUsageRoundCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		codex, claude int
+		withIssue     bool
+	}{
+		{"codex", 1, 0, false}, {"claude", 0, 2, false},
+		{"both", 1, 2, false}, {"unreadable", 1, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			write := func(path, data string) {
+				t.Helper()
+				path = filepath.Join(home, path)
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.codex > 0 {
+				write(".codex/sessions/c.jsonl", strings.Repeat("{bad\n", tc.codex))
+			}
+			if tc.claude > 0 {
+				write(".claude/projects/p/a.jsonl", strings.Repeat("{bad\n", tc.claude))
+			}
+			if tc.withIssue {
+				write(".codex/archived_sessions/unreadable.jsonl.zst", "invalid zstd")
+			}
+			client := Client{Home: home, StateRoot: filepath.Join(home, ".agentdeck"), ForceLocal: true, AppOwned: true,
+				OnPublication: func(desktop.ServingSnapshot) {}}
+			result, err := client.Request(t.Context(), ScopeBoth)
+			if err != nil || result.RoundID == "" || result.Usage.State != "completed" ||
+				result.Usage.Changes["malformed"] != tc.codex+tc.claude || (len(result.Usage.Issues) > 0) != tc.withIssue {
+				t.Fatalf("terminal usage=%+v session=%s err=%v", result.Usage, result.Session.State, err)
+			}
+		})
 	}
 }

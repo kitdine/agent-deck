@@ -117,14 +117,9 @@ func (s Service) Create(ctx context.Context, destination, passphrase string, inc
 		s.AfterCoreSnapshot()
 	}
 	// Only the private snapshot is cleaned; the live core is never written.
-	compactSnapshot := filepath.Join(staging, "core.compact.sqlite3")
-	if err = preparePortableCore(ctx, coreSnapshot, compactSnapshot); err != nil {
-		return Manifest{}, fmt.Errorf("prepare core snapshot: %w", err)
-	}
-
 	entries := make(map[string][]byte)
-	if entries[coreName], err = os.ReadFile(compactSnapshot); err != nil {
-		return Manifest{}, err
+	if entries[coreName], err = portableSnapshot(ctx, coreSnapshot, dropLocalCoreFacts); err != nil {
+		return Manifest{}, fmt.Errorf("prepare core snapshot: %w", err)
 	}
 	snapshot, err := store.OpenReadOnly(ctx, staging)
 	if err != nil {
@@ -150,13 +145,10 @@ func (s Service) Create(ctx context.Context, destination, passphrase string, inc
 			if err = store.BackupSQLiteFile(ctx, source, snapshot); err != nil {
 				return Manifest{}, fmt.Errorf("snapshot session database: %w", err)
 			}
-			if err = dropLocalSessionFacts(ctx, snapshot); err != nil {
+			if err = validateSessionSnapshot(ctx, staging, sessionSnapshotSchemaVersion); err != nil {
 				return Manifest{}, fmt.Errorf("snapshot session database: %w", err)
 			}
-			if entries[sessionsName], err = os.ReadFile(snapshot); err != nil {
-				return Manifest{}, err
-			}
-			if err = validateSessionSnapshot(ctx, entries[sessionsName], sessionSnapshotSchemaVersion); err != nil {
+			if entries[sessionsName], err = portableSnapshot(ctx, snapshot, session.DropLocalFacts); err != nil {
 				return Manifest{}, fmt.Errorf("snapshot session database: %w", err)
 			}
 		} else if !errors.Is(statErr, fs.ErrNotExist) {
@@ -267,18 +259,92 @@ func clearLocalQuotaState(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
-// preparePortableCore scrubs a private snapshot and archives a rebuilt copy
-// so rows previously removed from the source cannot survive in unused bytes.
-func preparePortableCore(ctx context.Context, snapshotPath, compactPath string) (err error) {
-	database, err := sql.Open("sqlite", "file:"+snapshotPath+"?mode=rw")
+// portableSnapshot runs only on private copies. Restore must do its own scrub:
+// an authenticated archive can still carry live proofs or obsolete page bytes.
+func portableSnapshot(ctx context.Context, path string, exportCleanup func(context.Context, *sql.DB) error) (data []byte, err error) {
+	database, err := sql.Open("sqlite", "file:"+path+"?mode=rw")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		if closeErr := database.Close(); err == nil {
 			err = closeErr
 		}
 	}()
+	database.SetMaxOpenConns(1)
+	// Check before rewriting any pages. SQLite's read-only integrity_check
+	// can miss CHECK violations that the writable private copy reports.
+	var integrity string
+	if err = database.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+		return nil, fmt.Errorf("%w: database integrity", ErrInvalidArchive)
+	}
+	if _, err = database.ExecContext(ctx, "PRAGMA secure_delete=ON"); err != nil {
+		return nil, err
+	}
+	if exportCleanup != nil {
+		if err = exportCleanup(ctx, database); err != nil {
+			return nil, err
+		}
+	}
+	table := "usage_source_files"
+	if filepath.Base(path) == sessionsName {
+		table = "session_sources"
+	}
+	if err = clearSnapshotProofs(ctx, database, table); err != nil {
+		return nil, err
+	}
+	var busy, logFrames, checkpointed int
+	if err = database.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return nil, err
+	}
+	if busy != 0 {
+		return nil, errors.New("snapshot checkpoint did not complete")
+	}
+	compactPath := path + ".compact"
+	if _, err = database.ExecContext(ctx, "VACUUM INTO ?", compactPath); err != nil {
+		return nil, err
+	}
+	if err = validateCompactedSnapshot(ctx, compactPath); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(compactPath)
+}
+
+func clearSnapshotProofs(ctx context.Context, database *sql.DB, table string) error {
+	// The store's read-only openers check the actual column contract. Legacy
+	// snapshots have no column, including some session indexes at version 1.
+	var present bool
+	if err := database.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?)
+		WHERE name='antigravity_proof' COLLATE NOCASE)`, table).Scan(&present); err != nil || !present {
+		return err
+	}
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Clearing a machine-local proof does not change any captured file facts.
+	restoreCoverage, err := store.PreserveSourceCoverage(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE "+table+" SET antigravity_proof=NULL WHERE antigravity_proof IS NOT NULL"); err != nil {
+		return err
+	}
+	if err = restoreCoverage(); err != nil {
+		return err
+	}
+	var remains bool
+	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+table+" WHERE antigravity_proof IS NOT NULL)").Scan(&remains); err != nil {
+		return err
+	}
+	if remains {
+		return errors.New("incomplete Antigravity proof cleanup")
+	}
+	return tx.Commit()
+}
+
+func dropLocalCoreFacts(ctx context.Context, database *sql.DB) (err error) {
 	conn, err := database.Conn(ctx)
 	if err != nil {
 		return err
@@ -288,9 +354,6 @@ func preparePortableCore(ctx context.Context, snapshotPath, compactPath string) 
 			err = closeErr
 		}
 	}()
-	if _, err = conn.ExecContext(ctx, "PRAGMA secure_delete=ON"); err != nil {
-		return err
-	}
 	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
 	}
@@ -310,23 +373,12 @@ func preparePortableCore(ctx context.Context, snapshotPath, compactPath string) 
 		return err
 	}
 	committed = true
-	// Fold the write-ahead log into the main file that becomes the archive entry.
-	var busy, logFrames, checkpointed int
-	if err = conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
-		return err
-	}
-	if busy != 0 {
-		return errors.New("core snapshot checkpoint did not complete")
-	}
-	if _, err = conn.ExecContext(ctx, "VACUUM INTO ?", compactPath); err != nil {
-		return err
-	}
-	return validateCompactedCore(ctx, compactPath)
+	return nil
 }
 
-func validateCompactedCore(ctx context.Context, path string) error {
+func validateCompactedSnapshot(ctx context.Context, path string) error {
 	if _, err := os.Lstat(path + "-wal"); !errors.Is(err, fs.ErrNotExist) {
-		return errors.New("unexpected portable core WAL")
+		return errors.New("unexpected portable database WAL")
 	}
 	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
 	if err != nil {
@@ -342,7 +394,7 @@ func validateCompactedCore(ctx context.Context, path string) error {
 		return err
 	}
 	if integrity != "ok" || free != 0 {
-		return errors.New("portable core did not pass compaction checks")
+		return errors.New("portable database did not pass compaction checks")
 	}
 	return nil
 }
@@ -549,7 +601,7 @@ func Restore(ctx context.Context, archivePath, targetRoot, passphrase string, ma
 	if err = json.Unmarshal(entries[credentialsName], &credentials); err != nil {
 		return Manifest{}, fmt.Errorf("%w: credentials", ErrInvalidArchive)
 	}
-	referenceOwners, portableSchema, err := validateCoreSnapshot(ctx, entries[coreName], manifest.DatabaseSchemas[coreName])
+	referenceOwners, portableSchema, err := prepareRestoredCore(ctx, entries, manifest.DatabaseSchemas[coreName])
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -557,7 +609,7 @@ func Restore(ctx context.Context, archivePath, targetRoot, passphrase string, ma
 		return Manifest{}, err
 	}
 	if sessionData, included := entries[sessionsName]; included {
-		if err = validateSessionSnapshot(ctx, sessionData, manifest.DatabaseSchemas[sessionsName]); err != nil {
+		if entries[sessionsName], err = prepareRestoredSessions(ctx, sessionData, manifest.DatabaseSchemas[sessionsName]); err != nil {
 			return Manifest{}, err
 		}
 	}
@@ -944,7 +996,7 @@ func dropPrematureQuotaIdentityTable(ctx context.Context, path string) error {
 	return err
 }
 
-func validateCoreSnapshot(ctx context.Context, data []byte, expected int) (map[string]int64, portableCoreSchema, error) {
+func prepareRestoredCore(ctx context.Context, entries map[string][]byte, expected int) (map[string]int64, portableCoreSchema, error) {
 	root, err := os.MkdirTemp("", "agentdeck-restore-validate-")
 	if err != nil {
 		return nil, portableCoreSchema{}, err
@@ -953,7 +1005,8 @@ func validateCoreSnapshot(ctx context.Context, data []byte, expected int) (map[s
 	if err = os.Chmod(root, platform.DirectoryMode); err != nil {
 		return nil, portableCoreSchema{}, err
 	}
-	if err = os.WriteFile(filepath.Join(root, coreName), data, platform.FileMode); err != nil {
+	path := filepath.Join(root, coreName)
+	if err = os.WriteFile(path, entries[coreName], platform.FileMode); err != nil {
 		return nil, portableCoreSchema{}, err
 	}
 	database, err := store.OpenReadOnly(ctx, root)
@@ -980,6 +1033,11 @@ func validateCoreSnapshot(ctx context.Context, data []byte, expected int) (map[s
 	}
 	if err = database.Close(); err != nil {
 		return nil, portableCoreSchema{}, err
+	}
+	// Keep the original schema for the target's ordered migration. Never
+	// expose the unsanitized archive, even briefly, in the new state root.
+	if entries[coreName], err = portableSnapshot(ctx, path, nil); err != nil {
+		return nil, portableCoreSchema{}, fmt.Errorf("%w: core snapshot cleanup: %w", ErrInvalidArchive, err)
 	}
 	if schema.prematureIdentityTable {
 		if err := dropPrematureQuotaIdentityTable(ctx, filepath.Join(root, coreName)); err != nil {
@@ -1018,45 +1076,41 @@ func sortedReferenceOwners(values map[string]int64) []string {
 	return references
 }
 
-// dropLocalSessionFacts keeps titles and resolved paths on this machine.
-func dropLocalSessionFacts(ctx context.Context, path string) error {
-	database, err := sql.Open("sqlite", "file:"+path+"?mode=rw")
-	if err != nil {
-		return err
-	}
-	return errors.Join(session.DropLocalFacts(ctx, database), database.Close())
-}
-
-func validateSessionSnapshot(ctx context.Context, data []byte, expected int) error {
-	if expected != sessionSnapshotSchemaVersion {
-		return fmt.Errorf("%w: session database schema", ErrInvalidArchive)
-	}
+func prepareRestoredSessions(ctx context.Context, data []byte, expected int) ([]byte, error) {
 	root, err := os.MkdirTemp("", "agentdeck-restore-session-validate-")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer os.RemoveAll(root)
 	if err = os.Chmod(root, platform.DirectoryMode); err != nil {
-		return err
+		return nil, err
 	}
 	path := filepath.Join(root, sessionsName)
 	if err = os.WriteFile(path, data, platform.FileMode); err != nil {
-		return err
+		return nil, err
 	}
-	database, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err = validateSessionSnapshot(ctx, root, expected); err != nil {
+		return nil, err
+	}
+	clean, err := portableSnapshot(ctx, path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: session snapshot cleanup: %w", ErrInvalidArchive, err)
+	}
+	return clean, nil
+}
+
+func validateSessionSnapshot(ctx context.Context, root string, expected int) error {
+	if expected != sessionSnapshotSchemaVersion {
+		return fmt.Errorf("%w: session database schema", ErrInvalidArchive)
+	}
+	database, err := store.OpenSessionsReadOnly(ctx, root)
 	if err != nil {
 		return fmt.Errorf("%w: session database", ErrInvalidArchive)
 	}
 	defer database.Close()
-	var integrity string
-	if err = database.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
-		return fmt.Errorf("%w: session database integrity", ErrInvalidArchive)
-	}
-	for _, table := range []string{"session_sources", "session_metadata", "session_documents"} {
-		var count int
-		if err = database.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE name=?", table).Scan(&count); err != nil || count != 1 {
-			return fmt.Errorf("%w: session database schema", ErrInvalidArchive)
-		}
+	var count int
+	if err = database.DB.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='session_documents'").Scan(&count); err != nil || count != 1 {
+		return fmt.Errorf("%w: session database schema", ErrInvalidArchive)
 	}
 	return nil
 }

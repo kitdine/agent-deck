@@ -351,6 +351,85 @@ final class MenuBarChromeTests: XCTestCase {
 		XCTAssertTrue(window.firstResponder === button, "focus must remain on Retry after failure")
 	}
 
+	/// The panel tab bar is a tab list: at any moment exactly the presented tab
+	/// reports AXSelected, whatever its symbol or position. Read from the
+	/// accessibility elements the hosting view actually exposes, not from model
+	/// state, because the defect lived in how SwiftUI bridged the button.
+	func testPanelTabsReportExactlyThePresentedTabAsAccessibilitySelected() async throws {
+		let oldWidth = ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"]
+		defer { if let oldWidth { setenv("AGENTDECK_TEST_WIDTH", oldWidth, 1) } else { unsetenv("AGENTDECK_TEST_WIDTH") } }
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
+		await model.coordinator.refresh()
+		let tabs = model.panelTabs
+		XCTAssertTrue(tabs.map(\.id).contains(.attribution), "the fixture must offer the attribution tab")
+		XCTAssertGreaterThanOrEqual(tabs.count, 4)
+		for width in [420, 280] {
+			setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
+			for presented in tabs.map(\.id) {
+				model.selectPanel(presented)
+				XCTAssertEqual(model.presentedPanel, presented)
+				let hosting = NSHostingView(rootView: MenuBarSurfaceView(model: model, height: MenuBarGeometry.maximumHeight))
+				hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: MenuBarGeometry.maximumHeight)
+				hosting.layoutSubtreeIfNeeded()
+				hosting.displayIfNeeded()
+				let selected = panelTabAccessibilitySelection(hosting, labels: model.panelTabs.map(\.accessibilityLabel))
+				let expected = Dictionary(uniqueKeysWithValues: model.panelTabs.map { ($0.accessibilityLabel, $0.id == presented) })
+				XCTAssertEqual(selected, expected, "width \(width), presented \(presented)")
+				XCTAssertEqual(selected.values.filter { $0 }.count, 1, "width \(width), presented \(presented)")
+			}
+		}
+	}
+
+	/// AXSelected of every button whose label is a panel tab's, keyed by label.
+	/// A label that matches more than one button is reported as a failure.
+	private func panelTabAccessibilitySelection(_ view: NSView, labels: [String]) -> [String: Bool] {
+		let app = NSApplication.shared
+		let getter = Selector(("accessibilityEnhancedUserInterfaceAttribute"))
+		let setter = Selector(("accessibilitySetEnhancedUserInterfaceAttribute:"))
+		XCTAssertTrue(app.responds(to: setter), "AXEnhancedUserInterface setter is missing; the accessibility tree may not be built")
+		let enhanced = app.responds(to: getter)
+			&& (app.perform(getter)?.takeUnretainedValue() as? NSNumber)?.boolValue == true
+		if !enhanced, app.responds(to: setter) { app.perform(setter, with: NSNumber(value: true)) }
+		defer { if !enhanced, app.responds(to: setter) { app.perform(setter, with: NSNumber(value: false)) } }
+		var found: [String: [Bool]] = [:]
+		func walk(_ element: Any, depth: Int) {
+			guard depth < 40, let object = element as? NSObject else { return }
+			let role = object.responds(to: #selector(NSAccessibilityProtocol.accessibilityRole))
+				? object.perform(#selector(NSAccessibilityProtocol.accessibilityRole))?.takeUnretainedValue() as? String : nil
+			let label = object.responds(to: #selector(NSAccessibilityProtocol.accessibilityLabel))
+				? object.perform(#selector(NSAccessibilityProtocol.accessibilityLabel))?.takeUnretainedValue() as? String : nil
+			if role == NSAccessibility.Role.button.rawValue, let label, labels.contains(label) {
+				// SwiftUI's elements answer AXSelected through `isAccessibilitySelected`
+				// alone (not `accessibilityAttributeValue`), and are not visible to
+				// Swift as `NSAccessibilityProtocol`, so read the getter by key.
+				// The ObjC getter selector is `isAccessibilitySelected` (the property
+				// is declared `getter=isAccessibilitySelected`); KVC key
+				// `accessibilitySelected` resolves to it through the `is<Key>` pattern.
+				// Check the selector first so a bridge change fails this test with a
+				// targeted message instead of an undefined-key exception from KVC.
+				if object.responds(to: Selector(("isAccessibilitySelected"))) {
+					if let value = object.value(forKey: "accessibilitySelected") as? NSNumber {
+						found[label, default: []].append(value.boolValue)
+					} else {
+						XCTFail("the accessibility button labelled \(label) returned a non-NSNumber isAccessibilitySelected value")
+					}
+				} else {
+					XCTFail("the accessibility button labelled \(label) does not respond to isAccessibilitySelected")
+				}
+			}
+			if object.responds(to: #selector(NSAccessibilityProtocol.accessibilityChildren)),
+				let children = object.perform(#selector(NSAccessibilityProtocol.accessibilityChildren))?.takeUnretainedValue() as? [Any] {
+				for child in children { walk(child, depth: depth + 1) }
+			}
+		}
+		walk(view, depth: 0)
+		XCTAssertEqual(Set(found.keys), Set(labels), "every panel tab must be exposed as an accessibility button")
+		for (label, values) in found where values.count != 1 {
+			XCTFail("\(values.count) accessibility buttons are labelled \(label)")
+		}
+		return found.compactMapValues(\.first)
+	}
+
 	private func findRefreshButton(in view: NSView) -> NSButton? {
 		if let button = view as? NSButton,
 			button.identifier?.rawValue.hasPrefix("menubar.refresh.") == true

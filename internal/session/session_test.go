@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1157,9 +1158,11 @@ func TestScanWithCoordinatorReducesBeforeBeginningPublicationTransaction(t *test
 	t.Cleanup(release)
 
 	transactionStarted := make(chan struct{})
+	// Final cleanup also reserves the writer. Observe the first reservation.
+	notifyStart := sync.OnceFunc(func() { close(transactionStarted) })
 	oldBegin := beginSessionPublication
 	beginSessionPublication = func(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
-		close(transactionStarted)
+		notifyStart()
 		return oldBegin(ctx, db)
 	}
 	t.Cleanup(func() { beginSessionPublication = oldBegin })

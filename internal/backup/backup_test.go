@@ -447,6 +447,74 @@ func TestBackupIncludesSessionsOnlyWhenRequested(t *testing.T) {
 	}
 }
 
+func TestBackupSessionSnapshotUsesLiteralStateRoot(t *testing.T) {
+	const selected, neighbor = "selected-session-marker", "neighbor-session-marker"
+	for _, tc := range []struct {
+		name                              string
+		hasSelected, hasNeighbor, include bool
+	}{
+		{"two-roots", true, true, true},
+		{"single-root", true, false, true},
+		{"sessions-excluded", true, true, false},
+		{"sessions-absent", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			parent := t.TempDir()
+			root := filepath.Join(parent, "run%41")
+			core, err := store.Open(ctx, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer core.Close()
+			seed := func(dir, marker string) {
+				t.Helper()
+				sessions, err := store.OpenSessions(ctx, dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer sessions.Close()
+				if err := session.ReplaceDocuments(ctx, sessions.DB, "claude", marker, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.hasSelected {
+				seed(root, selected)
+			}
+			if tc.hasNeighbor {
+				seed(filepath.Join(parent, "runA"), neighbor)
+			}
+
+			service := Service{Core: core, StateRoot: root, Vault: testBackupVault(t, "source-machine")}
+			archive := filepath.Join(t.TempDir(), "backup.adb")
+			if _, err := service.Create(ctx, archive, "passphrase", tc.include); err != nil {
+				t.Fatal(err)
+			}
+			manifest, entries, err := readEncrypted(archive, "passphrase")
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, included := entries[sessionsName]
+			want := tc.hasSelected && tc.include
+			if included != want || contains(manifest.Included, sessionsName) != want {
+				t.Fatalf("session entry = %v, manifest = %v, want included = %v", included, manifest.Included, want)
+			}
+			if !tc.hasSelected {
+				if _, err := os.Stat(filepath.Join(root, sessionsName)); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("missing session database was created: %v", err)
+				}
+			}
+			if want {
+				gotSelected := bytes.Contains(data, []byte(selected))
+				gotNeighbor := bytes.Contains(data, []byte(neighbor))
+				if !gotSelected || gotNeighbor {
+					t.Fatalf("decrypted session markers: run%%41 = %v, runA = %v", gotSelected, gotNeighbor)
+				}
+			}
+		})
+	}
+}
+
 func TestBackupDoesNotChangeExistingDestinationParentMode(t *testing.T) {
 	ctx := context.Background()
 	stateRoot := filepath.Join(t.TempDir(), "state")
@@ -1303,7 +1371,7 @@ func TestAntigravityBackupRoundTripPreservesPortableOriginsAndHistory(t *testing
 	before := captureSource(t, source.core.DB)
 	archive := source.archive(t, true)
 	manifest, entries, err := readEncrypted(archive, "passphrase")
-	if err != nil || manifest.DatabaseSchemas[coreName] != 40 || manifest.DatabaseSchemas[sessionsName] != 1 {
+	if err != nil || manifest.DatabaseSchemas[coreName] != store.CurrentSchemaVersion || manifest.DatabaseSchemas[sessionsName] != 1 {
 		t.Fatalf("backup schema manifest = %v: %v", manifest.DatabaseSchemas, err)
 	}
 	exported := openCoreBytes(t, entries[coreName])
@@ -1356,7 +1424,7 @@ func TestAntigravityBackupRoundTripPreservesPortableOriginsAndHistory(t *testing
 		ahead        bool
 	}{
 		{"unknown_client", `UPDATE origin_overrides SET client='unsupported' WHERE client='antigravity'`, false},
-		{"schema_ahead", `UPDATE schema_metadata SET version=41`, true},
+		{"schema_ahead", fmt.Sprintf(`UPDATE schema_metadata SET version=%d`, store.CurrentSchemaVersion+1), true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			invalid := tamperCore(t, archive, func(db *sql.DB) { execAll(t, db, test.update) })
@@ -1365,8 +1433,8 @@ func TestAntigravityBackupRoundTripPreservesPortableOriginsAndHistory(t *testing
 				t.Fatalf("restore returned %v, want invalid archive", err)
 			} else if test.ahead {
 				var ahead *store.SchemaAhead
-				if !errors.As(err, &ahead) || ahead.Stored != 41 || ahead.Supported != 40 {
-					t.Fatalf("restore returned %v, want schema_ahead (41 > 40)", err)
+				if !errors.As(err, &ahead) || ahead.Stored != store.CurrentSchemaVersion+1 || ahead.Supported != store.CurrentSchemaVersion {
+					t.Fatalf("restore returned %v, want schema_ahead (%d > %d)", err, store.CurrentSchemaVersion+1, store.CurrentSchemaVersion)
 				}
 			}
 			if _, err := os.Stat(target); !errors.Is(err, fs.ErrNotExist) {
@@ -1378,7 +1446,8 @@ func TestAntigravityBackupRoundTripPreservesPortableOriginsAndHistory(t *testing
 
 func makeBackupSchema39Fixture(t *testing.T, db *sql.DB) {
 	t.Helper()
-	execAll(t, db, `DROP TRIGGER quota_antigravity_samples_on_session_delete;
+	execAll(t, db, `ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
+		DROP TRIGGER quota_antigravity_samples_on_session_delete;
 		DROP TABLE quota_antigravity_samples;
 		ALTER TABLE quota_windows_v2 DROP COLUMN used_percent_known;
 		ALTER TABLE quota_windows_v2 DROP COLUMN remaining_amount;
@@ -1425,8 +1494,8 @@ func TestAntigravityBackupScrubsAndRestoresSchema39(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restored.Close()
-	if version, err := restored.SchemaVersion(ctx); err != nil || version != 40 {
-		t.Fatalf("restored schema %d, want 40: %v", version, err)
+	if version, err := restored.SchemaVersion(ctx); err != nil || version != store.CurrentSchemaVersion {
+		t.Fatalf("restored schema %d, want %d: %v", version, store.CurrentSchemaVersion, err)
 	}
 	if rowCount(t, restored.DB, "quota_windows_v2") != 0 || rowCount(t, restored.DB, "quota_antigravity_samples") != 0 || rowCount(t, restored.DB, "settings") != 0 {
 		t.Fatal("schema 39 restore retained local quota data")

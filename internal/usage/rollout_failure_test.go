@@ -846,7 +846,7 @@ func TestUnchangedCoverageAcceptsOnlyTheCurrentParserVersion(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.CoverageInventoryID = "coverage"
-		if err := s.commitUnchangedSourcesCoverage(ctx, inventory.Entries); (err == nil) != row.current || err != nil && !errors.Is(err, errUsageSourceChanged) {
+		if err := s.commitUnchangedSourcesCoverage(ctx, inventory.Entries, nil); (err == nil) != row.current || err != nil && !errors.Is(err, errUsageSourceChanged) {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if err := s.commitUnchangedSourceCoverage(ctx, entry); (err == nil) != row.current || err != nil && !errors.Is(err, errUsageSourceChanged) {

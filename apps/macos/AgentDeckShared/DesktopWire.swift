@@ -1,5 +1,11 @@
 import Foundation
 
+/// In-memory main-refresh observation. Never included in a snapshot or Widget.
+@_spi(DesktopApp) public struct DesktopUsageRoundObservation: Equatable, Sendable {
+	public let malformed: Int64
+	public let hasSourceIssues: Bool
+}
+
 public enum DesktopWireError: Error, Equatable, Sendable, LocalizedError {
 	case invalidEnvelope
 	case invalidTimestamp
@@ -1816,7 +1822,7 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         "path_resolved", "price_catalog_stale", "price_catalog_unconfirmed", "price_catalog_time_missing",
         "price_catalog_time_in_future", "price_update_failed", "real_root_unresolved", "receipt_invalid", "receipt_missing",
         "receipt_other_executable", "rollout_invalid", "rollout_limit_exceeded", "rollout_truncated_or_empty",
-        "source_changed", "source_disappeared", "source_permission_denied", "source_unreadable",
+        "source_changed", "source_disappeared", "source_permission_denied", "source_proof_unverifiable", "source_unreadable",
         "state_path_unresolved"
     ]
 
@@ -1972,7 +1978,7 @@ public struct DesktopSourceCoverageV2: Codable, Equatable, Sendable {
 }
 
 public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
-	public static let maximumSupportedCoreSchema = 40
+	public static let maximumSupportedCoreSchema = 41
 
 	// Schema 32 adds derived caches; 33 adds telemetry observations; 34 adds
 	// session-origin storage; 35 adds a source thread identity column and
@@ -1983,6 +1989,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 	// Schema 38 adds local quota samples and can retain a schema-37 publication.
 	// Schema 39 adds local quota attribution and scheduling and can retain schemas 37 and 38.
 	// Schema 40 adds a client scope and needs a same-version publication of both domains.
+	// Schema 41 only adds checkpoint proof, absent from the projection.
 	// Keep these exceptions aligned with Go.
 	public static func compatibleCoreSchema(stored: Int, current: Int) -> Bool {
 		guard stored > 0, current <= maximumSupportedCoreSchema else { return false }
@@ -1993,6 +2000,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 			|| ((31...35).contains(stored) && current == 36)
 			|| (stored == 37 && current == 38)
 			|| ((37...38).contains(stored) && current == 39)
+			|| (stored == 40 && current == 41)
 	}
 	public let stateIdentity: String
 	public let coreEpoch: Int64
@@ -2058,7 +2066,7 @@ public struct DesktopServingSnapshotV2: Codable, Equatable, Sendable {
 			(1...DesktopServingGenerationV2.maximumSupportedCoreSchema).contains(generation.coreSchema), generation.sessionSchema == 1,
 			generation.usageRevision >= 0, generation.sessionRevision >= 0,
 			!header.activeGeneration.isEmpty, header.pricingRevision >= 0, ["current", "stale"].contains(header.freshness),
-			header.generatedAt == payload.data.generatedAt,
+			header.generatedAt == payload.generatedAt, header.generatedAt == payload.data.generatedAt,
 			isRFC3339Timestamp(header.generatedAt), isRFC3339Timestamp(header.windowStart), isRFC3339Timestamp(header.windowEnd)
 		else { throw DesktopWireError.invalidEnvelope }
 		guard let start = DesktopTimestamp.date(from: header.windowStart), let end = DesktopTimestamp.date(from: header.windowEnd),
@@ -2644,4 +2652,134 @@ private func isRFC3339Timestamp(_ value: String) -> Bool {
 	let fractional = ISO8601DateFormatter()
 	fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
 	return fractional.date(from: value) != nil
+}
+
+// Kept only by the managed invocation until the original snapshot path settles.
+struct DesktopUsageRoundTerminal: Sendable {
+	let roundID: String?
+	let observation: DesktopUsageRoundObservation
+	let sessionFailure: SessionFailure?
+
+	// Only independent session failures from scanruntime.failureCode.
+	// Ownership, cancellation, deadlines and unrecognized failures stay hidden.
+	enum SessionFailure: String, Sendable {
+		case scanFailed = "scan_failed"
+		case sourceIdentityPending = "source_identity_pending"
+		case unknownSchema = "unknown_schema"
+		case stateBusy = "state_busy"
+		case schemaAhead = "schema_ahead"
+
+		func commandError(bootstrap: Bool) -> String {
+			// desktop.bootstrap reports a generic incomplete round. Only scan
+			// passes a DomainError to the CLI's errorCode mapping.
+			switch self {
+			case .stateBusy, .schemaAhead: return bootstrap ? "runtime_error" : rawValue
+			case .scanFailed, .sourceIdentityPending, .unknownSchema: return "runtime_error"
+			}
+		}
+	}
+
+	func matchesExit(_ status: Int32, stderr: Data) -> Bool {
+		guard let failure = sessionFailure else { return status == 0 && stderr.isEmpty }
+		guard status == 1 else { return false }
+		let expected = failure.commandError(bootstrap: roundID != nil)
+		guard let object = try? JSONSerialization.jsonObject(with: stderr) as? Object,
+			Self.unambiguous(stderr),
+			object["command"] as? String == (roundID == nil ? "scan" : "desktop.bootstrap"),
+			Self.integer(object["schema_version"]) == 1, let error = object["error"] as? Object,
+			error["code"] as? String == expected
+		else { return false }
+		return true
+	}
+
+	private typealias Object = [String: Any]
+
+	private static func integer(_ value: Any?) -> Int64? {
+		guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+		return Int64(number.stringValue)
+	}
+
+	private static func issues(_ domain: Object) -> Bool? {
+		guard let field = domain["source_issues"] else { return false } // paired omitempty
+		guard let entries = field as? [Object], entries.allSatisfy({
+			$0["path"] is String && $0["reason"] is String && $0["category"] is String
+		}) else { return nil }
+		return !entries.isEmpty
+	}
+
+	// Foundation accepts integral floats as Int64 and collapses duplicate
+	// object keys. The Go terminal producer emits only integer numbers and
+	// literal field names. Check those lexical constraints before decoding.
+	private static func unambiguous(_ line: Data) -> Bool {
+		let bytes = Array(line)
+		var keys = [Set<ArraySlice<UInt8>>]()
+		var i = 0
+		while i < bytes.count {
+			switch bytes[i] {
+			case 123: keys.append([])
+			case 125:
+				guard keys.popLast() != nil else { return false }
+			case 34:
+				i += 1
+				let start = i
+				var escaped = false
+				while i < bytes.count && bytes[i] != 34 {
+					if bytes[i] == 92 { escaped = true; i += 1 }
+					i += 1
+				}
+				guard i < bytes.count else { return false }
+				let key = bytes[start..<i]
+				i += 1
+				while i < bytes.count && (bytes[i] == 32 || bytes[i] == 9 || bytes[i] == 13) { i += 1 }
+				if i < bytes.count && bytes[i] == 58 {
+					guard !escaped, !keys.isEmpty, keys[keys.count - 1].insert(key).inserted else { return false }
+				}
+				continue
+			case 46, 69, 101:
+				if i > 0 && (48...57).contains(bytes[i - 1]) { return false }
+			default: break
+			}
+			i += 1
+		}
+		return keys.isEmpty
+	}
+
+	static func decode(_ line: Data, bootstrap: Bool) -> Self? {
+		guard let envelope = try? JSONSerialization.jsonObject(with: line) as? Object,
+			unambiguous(line), integer(envelope["schema_version"]) == (bootstrap ? 2 : 1),
+			envelope["command"] as? String == (bootstrap ? "desktop.bootstrap" : "scan"),
+			envelope["type"] as? String == (bootstrap ? "terminal" : "result"),
+			envelope["error"] == nil, let data = envelope["data"] as? Object,
+			let usage = data["usage"] as? Object, let session = data["session"] as? Object,
+			usage["state"] as? String == "completed", usage["error_code"] == nil,
+			usage["ownership_refusal"] == nil, session["ownership_refusal"] == nil,
+			let changes = usage["changes"] as? Object, let count = integer(changes["malformed"]), count > 0,
+			let usageIssues = issues(usage), let sessionIssues = issues(session)
+		else { return nil }
+		let failure: SessionFailure?
+		switch session["state"] as? String {
+		case "completed" where session["error_code"] == nil: failure = nil
+		case "failed":
+			guard let code = session["error_code"] as? String, let recognized = SessionFailure(rawValue: code)
+			else { return nil }
+			failure = recognized
+		default: return nil
+		}
+		let id: String?
+		if bootstrap {
+			guard let round = data["round_id"] as? String, !round.isEmpty, round.utf8.count <= 128,
+				round.utf8.allSatisfy({ (33...126).contains($0) }), envelope["partial"] == nil,
+				envelope["scope"] == nil, data["scope"] == nil
+			else { return nil }
+			id = round
+		} else {
+			guard envelope["scope"] as? String == "both", data["scope"] as? String == "both",
+				let generatedAt = envelope["generated_at"] as? String, isRFC3339Timestamp(generatedAt),
+				let partial = envelope["partial"] as? NSNumber, CFGetTypeID(partial) == CFBooleanGetTypeID(),
+				partial.boolValue == (usageIssues || sessionIssues || failure != nil)
+			else { return nil }
+			id = nil
+		}
+		return Self(roundID: id, observation: .init(malformed: count, hasSourceIssues: usageIssues), sessionFailure: failure)
+	}
 }

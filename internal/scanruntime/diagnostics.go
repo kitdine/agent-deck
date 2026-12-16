@@ -79,6 +79,7 @@ type diagnosticEntry struct {
 	Stage             string              `json:"stage"`
 	ErrorCode         string              `json:"error_code"`
 	ErrorTypes        []string            `json:"error_types"`
+	ProofCheck        string              `json:"proof_check,omitempty"`
 	Sentinels         []string            `json:"sentinels,omitempty"`
 	SQLiteCode        int                 `json:"sqlite_code,omitempty"`
 	SQLiteCodeName    string              `json:"sqlite_code_name,omitempty"`
@@ -208,12 +209,19 @@ func restrictMode(path string) error {
 
 func describeFailure(err error) diagnosticEntry {
 	entry := diagnosticEntry{ErrorCode: failureCode(err)}
+	// Only the private log may classify the underlying binding failure.
+	var binding *store.ProofBindError
+	if errors.As(err, &binding) && binding.DiagnosticCause() != nil {
+		err = errors.Join(err, binding.DiagnosticCause())
+	}
 	var stages []string
 	walkErrors(err, func(node error) {
 		if len(entry.ErrorTypes) < diagnosticTypeLimit {
 			entry.ErrorTypes = append(entry.ErrorTypes, fmt.Sprintf("%T", node))
 		}
 		switch typed := node.(type) {
+		case *store.ProofBindError:
+			entry.ProofCheck = typed.Check()
 		case *stageError:
 			stages = append(stages, typed.stage)
 		case *fs.PathError:
@@ -310,6 +318,7 @@ var diagnosticSentinels = []struct {
 	{"store.ErrTelemetrySourceIdentityPending", store.ErrTelemetrySourceIdentityPending},
 	{"store.ErrCoverageIncomplete", store.ErrCoverageIncomplete},
 	{"store.ErrUsagePartitionChanged", store.ErrUsagePartitionChanged},
+	{"store.ErrAntigravityProofUnavailable", store.ErrAntigravityProofUnavailable},
 	{"desktop.ErrServingChanged", desktop.ErrServingChanged},
 	{"desktop.ErrDerivedSnapshotCacheChanged", desktop.ErrDerivedSnapshotCacheChanged},
 }

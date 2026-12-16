@@ -1,0 +1,40 @@
+.usage-round-status {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.usage-round-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 8px 12px 0;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-round-note svg {
+  color: var(--muted);
+  flex: none;
+  margin-top: 1px;
+}
+
+.usage-round-scope,
+.usage-round-detail {
+  color: var(--muted);
+  font-size: 11px;
+  text-wrap: pretty;
+}
+
+.usage-round-note strong {
+  display: block;
+  font-weight: 600;
+  margin-top: 2px;
+}
+
+.usage-round-detail { margin-top: 3px; }

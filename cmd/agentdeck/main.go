@@ -95,6 +95,8 @@ var newScanProgress = func(stderr io.Writer, quiet bool, scope scanruntime.Scope
 	return &scanProgressOutput{stderr: stderr, quiet: quiet, terminal: usageProgressIsTerminal(stderr), scope: scope, now: time.Now}
 }
 
+var rebuildSessionIndex = session.RebuildWithOptions
+
 var scanRuntimeExecutable = func() string { return "" }
 var scanRuntimeForceLocal = scanRuntimeLocalTestMode
 
@@ -2094,13 +2096,13 @@ func writeScanResult(w io.Writer, format string, scope scanruntime.Scope, result
 			if _, err := fmt.Fprintf(w, "Scan incomplete: %s failed.\n", label); err != nil {
 				return err
 			}
-			return renderSourceWarnings(w, warnings)
+			return renderSourceWarnings(w, "scan", warnings)
 		}
 		if partial {
 			if _, err := fmt.Fprintf(w, "Scan partial: %s. Some sources could not be read.\n", label); err != nil {
 				return err
 			}
-			return renderSourceWarnings(w, warnings)
+			return renderSourceWarnings(w, "scan", warnings)
 		}
 		_, err := fmt.Fprintf(w, "Scan complete: %s.\n", label)
 		return err
@@ -2109,12 +2111,24 @@ func writeScanResult(w io.Writer, format string, scope scanruntime.Scope, result
 	}
 }
 
-func renderSourceWarnings(w io.Writer, warnings []string) error {
+func renderSourceWarnings(w io.Writer, command string, warnings []string) error {
 	if len(warnings) == 0 {
 		return nil
 	}
-	_, err := fmt.Fprintf(w, "warnings: %s\n", textList(warnings))
-	return err
+	if _, err := fmt.Fprintf(w, "warnings: %s\n", textList(warnings)); err != nil {
+		return err
+	}
+	if slices.ContainsFunc(warnings, func(warning string) bool {
+		return strings.HasSuffix(warning, ": "+ingest.ReasonSourceProofUnverifiable)
+	}) {
+		if command == "session.rebuild" {
+			_, err := fmt.Fprintln(w, "AgentDeck could not verify the database connection. The session index was preserved. Retry session rebuild.")
+			return err
+		}
+		_, err := fmt.Fprintln(w, "AgentDeck could not verify the database connection. Affected Antigravity sources were skipped this scan and will be retried automatically.")
+		return err
+	}
+	return nil
 }
 
 func newScanWorkerCommand(opts *commandOptions) *cobra.Command {
@@ -3183,10 +3197,20 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 	show.MarkFlagsMutuallyExclusive("interactive", "all")
 	show.MarkFlagsMutuallyExclusive("interactive", "activity")
 	show.MarkFlagsMutuallyExclusive("interactive", "tokens")
-	exclude := &cobra.Command{Use: "exclude", Args: cobra.NoArgs, RunE: withSessions(func(ctx context.Context, s *store.Store, _ string, _ []string) (any, error) {
+	excludeSessions := withSessions(func(ctx context.Context, s *store.Store, _ string, _ []string) (any, error) {
 		err := session.Exclude(ctx, s.DB, excludeKind, excludeValue)
 		return withTextResource(map[string]any{"excluded": err == nil}, excludeKind+":"+excludeValue), err
-	})}
+	})
+	exclude := &cobra.Command{Use: "exclude", Args: cobra.NoArgs, RunE: func(command *cobra.Command, args []string) error {
+		stateRoot, err := opts.stateRoot()
+		if err != nil {
+			return err
+		}
+		// Exclusion can revoke a proof in use by a scan in another process.
+		return scanruntime.WithMaintenance(command.Context(), stateRoot, 5*time.Second, func(context.Context) error {
+			return excludeSessions(command, args)
+		})
+	}}
 	exclude.Flags().StringVar(&excludeKind, "kind", "", "Exclusion kind")
 	exclude.Flags().StringVar(&excludeValue, "value", "", "Exact exclusion value")
 	_ = exclude.MarkFlagRequired("kind")
@@ -3213,6 +3237,11 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 			var data session.ScanResult
 			var issues []ingest.SourceIssue
 			err = scanruntime.WithMaintenance(command.Context(), stateRoot, 5*time.Second, func(ctx context.Context) error {
+				proofs := store.ReserveLocalAntigravityProofRound(ctx, stateRoot, ingest.AntigravityProofSession)
+				if proofs == nil {
+					return store.ErrAntigravityProofUnavailable
+				}
+				defer proofs.Close()
 				lock, err := store.AcquireLock(ctx, stateRoot, 5*time.Second)
 				if err != nil {
 					return err
@@ -3223,28 +3252,39 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 					return err
 				}
 				defer sessions.Close()
+				if !proofs.BindLocal(ctx, sessions) {
+					return store.ErrAntigravityProofUnavailable
+				}
 				sources, err := discoverSessionInventory(home)
 				if err != nil {
 					return err
 				}
 				sources = ingest.WithHidden(home, sources, store.KnownSources(ctx, stateRoot))
 				inventory := session.InventoryFingerprint(home, sources)
-				failures := ingest.NewFailureCache(nil)
-				var scanErr error
-				data, scanErr = session.RebuildWithOptions(ctx, sessions.DB, home, session.ScanOptions{PreparedSources: sources, Failures: failures, Progress: newSessionProgress(opts.stderr, opts.quiet)})
-				if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
-					return scanErr
-				}
-				issues = ingest.SourceIssues(scanErr, home)
-				fingerprint, err := sessionCheckpointFingerprintFromRaw(ctx, sessions, inventory)
-				if err != nil {
-					return err
-				}
 				core, err := store.OpenWithLockHeld(ctx, stateRoot)
 				if err != nil {
 					return err
 				}
 				defer core.Close()
+				failures, err := core.LoadSourceFailures(ctx, ingest.ConsumerSession)
+				if err != nil {
+					return err
+				}
+				var scanErr error
+				data, scanErr = rebuildSessionIndex(ctx, sessions.DB, home, session.ScanOptions{
+					PreparedSources: sources, Failures: failures, ProofRound: proofs, Progress: newSessionProgress(opts.stderr, opts.quiet),
+				})
+				if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
+					return scanErr
+				}
+				issues = ingest.SourceIssues(scanErr, home)
+				if errors.Is(scanErr, session.ErrRebuildUnverified) {
+					return nil
+				}
+				fingerprint, err := sessionCheckpointFingerprintFromRaw(ctx, sessions, inventory)
+				if err != nil {
+					return err
+				}
 				// The rebuild cleared the index; regenerate the OTel projection.
 				if err := telemetry.ProjectSessionIndex(ctx, core, sessions); err != nil {
 					return err
@@ -3495,6 +3535,55 @@ func newExtensionCommand(opts *commandOptions) *cobra.Command {
 	return cmd
 }
 
+// The ordinary discovery fallback merges the known paths from both indexes.
+// An isolated usage watcher may consult only the live usage checkpoints.
+func usageWatchSources(ctx context.Context, database *store.Store, home string, includeSessions bool) ([]ingest.Source, error) {
+	sources, err := ingest.Discover(home)
+	if err != nil {
+		return nil, err
+	}
+	var known []string
+	if includeSessions {
+		known = database.KnownSources(ctx)
+	} else {
+		rows, err := database.DB.QueryContext(ctx, "SELECT path FROM usage_source_files WHERE changed_at>=0")
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var path string
+			if err := rows.Scan(&path); err != nil {
+				return nil, err
+			}
+			known = append(known, path)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	// A nil PreparedSources asks Service.Inventory to discover again.
+	if sources == nil {
+		sources = []ingest.Source{}
+	}
+	return ingest.WithHidden(home, sources, known), nil
+}
+
+// Only a dual round needs both caches in advance. With a single usage
+// writer the service continues to load and persist its own failure cache.
+func maintenanceAccess(ctx context.Context, core, sessions *store.Store) (store.AntigravityProofAccess, error) {
+	access := store.AntigravityProofAccess{Usage: core, Session: sessions, AllWriters: true}
+	if sessions == nil {
+		return access, nil
+	}
+	var err error
+	access.UsageFailures, err = core.LoadSourceFailures(ctx, ingest.ConsumerUsage)
+	if err == nil {
+		access.SessionFailures, err = core.LoadSourceFailures(ctx, ingest.ConsumerSession)
+	}
+	return access, err
+}
+
 func newWatchCommand(opts *commandOptions) *cobra.Command {
 	var interval time.Duration
 	var domainsValue string
@@ -3522,7 +3611,7 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		var database, sessions *store.Store
+		var database *store.Store
 		openCore := func(ctx context.Context) error {
 			if database != nil {
 				return nil
@@ -3530,17 +3619,7 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 			database, err = store.Open(ctx, stateDir)
 			return err
 		}
-		openSessions := func(ctx context.Context) error {
-			if sessions != nil {
-				return nil
-			}
-			sessions, err = store.OpenSessions(ctx, stateDir)
-			return err
-		}
 		defer func() {
-			if sessions != nil {
-				_ = sessions.Close()
-			}
 			if database != nil {
 				_ = database.Close()
 			}
@@ -3554,7 +3633,43 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 			requested[domain] = true
 		}
 		filtered := watch.SourceSet{}
+		// Snapshots precede the lock. Only a changed session fingerprint
+		// authorizes opening a new writable index for this poll.
+		sessionCheckpoint := initial["session"]
+		var sessionChanged bool
+		var proofs *store.AntigravityProofRound
+		var access store.AntigravityProofAccess
+		var sessions *store.Store
+		var sessionOpenErr error
+		bind := func(ctx context.Context, domain ingest.AntigravityProofDomain) error {
+			if proofs == nil {
+				if err := openCore(ctx); err != nil {
+					return err
+				}
+				if sessionChanged {
+					sessions, sessionOpenErr = store.OpenSessions(ctx, stateDir)
+				} else if requested["session"] {
+					// The session snapshot already permits this read. Never
+					// create or migrate a peer just to catch usage up.
+					sessions, _ = store.OpenSessionsReadOnly(ctx, stateDir)
+				}
+				var err error
+				access, err = maintenanceAccess(ctx, database, sessions)
+				if err != nil {
+					return err
+				}
+				proofs = scanruntime.BindScanPublications(ctx, stateDir, access)
+			}
+			if domain == ingest.AntigravityProofSession && sessionOpenErr != nil {
+				return sessionOpenErr
+			}
+			if proofs.Store(domain) == nil {
+				return store.ErrAntigravityProofUnavailable
+			}
+			return nil
+		}
 		var usageInventory usage.Inventory
+		var usageSources []ingest.Source
 		if requested["usage"] {
 			filtered = append(filtered, watch.Source{Domain: "usage", Snapshot: func(ctx context.Context) (string, error) {
 				if err := openCore(ctx); err != nil {
@@ -3562,11 +3677,27 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				}
 				return observeStableInventory(ctx, home, func() (string, error) {
 					var inventoryErr error
-					usageInventory, inventoryErr = usage.New(database, home).Inventory(ctx)
+					usageSources, inventoryErr = usageWatchSources(ctx, database, home, requested["session"])
+					if inventoryErr != nil {
+						return "", inventoryErr
+					}
+					service := usage.New(database, home)
+					service.PreparedSources = usageSources
+					usageInventory, inventoryErr = service.Inventory(ctx)
 					return usageInventory.Fingerprint, inventoryErr
 				})
 			}, Scan: func(ctx context.Context) (int, error) {
-				result, scanErr := usage.New(database, home).ScanInventory(ctx, usageInventory)
+				if err := bind(ctx, ingest.AntigravityProofUsage); err != nil {
+					return 0, err
+				}
+				service := usage.New(database, home)
+				service.PreparedSources, service.Failures, service.ProofRound = usageSources, access.UsageFailures, proofs
+				result, scanErr := service.ScanInventory(ctx, usageInventory)
+				if service.Failures != nil && (scanErr == nil || ingest.IsSourceReadError(scanErr)) {
+					if err := database.SaveSourceFailures(ctx, ingest.ConsumerUsage, service.Failures, usageSources); err != nil {
+						return 0, err
+					}
+				}
 				return result["imported"] + result["updated"] + result["removed"], scanErr
 			}})
 		}
@@ -3587,19 +3718,20 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				if observeErr != nil {
 					return "", observeErr
 				}
-				return sessionWatchFingerprintFromRaw(ctx, stateDir, inventoryFingerprint)
+				current, err := sessionWatchFingerprintFromRaw(ctx, stateDir, inventoryFingerprint)
+				sessionChanged = current != sessionCheckpoint
+				return current, err
 			}, Scan: func(ctx context.Context) (int, error) {
-				if err := openSessions(ctx); err != nil {
+				// Pending work is never acknowledged, even if the next
+				// observation returns to an earlier fingerprint.
+				sessionCheckpoint = ""
+				if err := bind(ctx, ingest.AntigravityProofSession); err != nil {
 					return 0, err
 				}
-				if err := openCore(ctx); err != nil {
-					return 0, err
-				}
-				failures, err := database.LoadSourceFailures(ctx, ingest.ConsumerSession)
-				if err != nil {
-					return 0, err
-				}
-				result, scanErr := session.ScanWithOptions(ctx, sessions.DB, home, session.ScanOptions{PreparedSources: sessionInventory, Failures: failures})
+				failures := access.SessionFailures
+				result, scanErr := session.ScanWithOptions(ctx, sessions.DB, home, session.ScanOptions{
+					PreparedSources: sessionInventory, Failures: failures, ProofRound: proofs,
+				})
 				if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
 					return 0, scanErr
 				}
@@ -3631,7 +3763,9 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				}
 				return result.Documents + result.Removed, scanErr
 			}, PostScanFingerprint: func(ctx context.Context, _ string) (string, error) {
-				return persistedSessionWatchFingerprint(ctx, stateDir)
+				checkpoint, err := persistedSessionWatchFingerprint(ctx, stateDir)
+				sessionCheckpoint = checkpoint
+				return checkpoint, err
 			}})
 		}
 		if requested["extension"] {
@@ -3648,7 +3782,21 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 			InitialFingerprints: initial,
 			Sources:             filtered,
 			Lock: func(ctx context.Context) (func() error, error) {
-				return scanruntime.AcquireMaintenance(ctx, stateDir, 0)
+				release, err := scanruntime.AcquireMaintenance(ctx, stateDir, 0)
+				if err != nil {
+					return nil, err
+				}
+				return func() error {
+					proofs.Close()
+					proofs = nil
+					access = store.AntigravityProofAccess{}
+					if sessions != nil {
+						_ = sessions.Close()
+						sessions = nil
+					}
+					sessionOpenErr = nil
+					return release()
+				}, nil
 			},
 			PersistFingerprint: func(ctx context.Context, domain, value string) error {
 				if err := openCore(ctx); err != nil {
@@ -4511,6 +4659,20 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 				}
 				defer core.Close()
 				service := usage.New(core, home)
+				sessions, _ := store.OpenSessionsReadOnly(ctx, stateRoot)
+				if sessions != nil {
+					defer sessions.Close()
+				}
+				access, err := maintenanceAccess(ctx, core, sessions)
+				if err != nil {
+					return err
+				}
+				service.ProofRound = scanruntime.BindScanPublications(ctx, stateRoot, access)
+				defer service.ProofRound.Close()
+				if service.ProofRound.Store(ingest.AntigravityProofUsage) == nil {
+					return store.ErrAntigravityProofUnavailable
+				}
+				service.Failures = access.UsageFailures
 				service.Progress = newUsageProgress(opts.stderr, opts.quiet)
 				data, warnings, err = service.Rebuild(ctx)
 				return err
@@ -4823,7 +4985,7 @@ func newRunCommand(opts *commandOptions) *cobra.Command {
 		if args[0] != "codex" && args[0] != "claude" {
 			return &inputError{err: fmt.Errorf("usage: agentdeck run <codex|claude> -- <client arguments>")}
 		}
-		database, _, err := opts.openStore(cmd.Context())
+		database, stateRoot, err := opts.openStore(cmd.Context())
 		if err != nil {
 			return err
 		}
@@ -4867,7 +5029,17 @@ func newRunCommand(opts *commandOptions) *cobra.Command {
 			return errors.Join(homeErr, waitErr, finishErr)
 		}
 		service.Home = home
-		if _, err = service.Scan(cleanupCtx); err == nil || ingest.IsSourceReadError(err) {
+		err = scanruntime.WithMaintenance(cleanupCtx, stateRoot, 5*time.Second, func(ctx context.Context) error {
+			proofs := store.ReserveLocalAntigravityProofRound(ctx, stateRoot, ingest.AntigravityProofUsage)
+			defer proofs.Close()
+			if !proofs.BindLocal(ctx, database) {
+				return store.ErrAntigravityProofUnavailable
+			}
+			service.ProofRound = proofs
+			_, scanErr := service.Scan(ctx)
+			return scanErr
+		})
+		if err == nil || ingest.IsSourceReadError(err) {
 			err = ingest.UnprovenFailures(err, args[0], before)
 		}
 		if err != nil {
@@ -5026,7 +5198,7 @@ func writeUsageEnvelope(w io.Writer, format, command string, data any, partial b
 		return err
 	}
 	if partial && isMutationCommand(command) {
-		return renderSourceWarnings(w, warnings)
+		return renderSourceWarnings(w, command, warnings)
 	}
 	return nil
 }

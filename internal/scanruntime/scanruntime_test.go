@@ -187,7 +187,7 @@ func TestRoundKeepsHealthyDomainWhenOtherStoreCannotOpen(t *testing.T) {
 					return nil, errors.New("synthetic session open failure")
 				}
 			}
-			round.executeProduction(context.Background(), t.TempDir(), false)
+			round.executeProduction(context.Background(), physicalTempDir(t), false)
 			if round.result.Usage.State != test.wantUsage || round.result.Session.State != test.wantSession {
 				t.Fatalf("result usage=%#v session=%#v", round.result.Usage, round.result.Session)
 			}
@@ -195,9 +195,21 @@ func TestRoundKeepsHealthyDomainWhenOtherStoreCannotOpen(t *testing.T) {
 	}
 }
 
+// physicalTempDir is t.TempDir without symlinked ancestors, such as macOS
+// /var. A proof lease accepts only the physical state root that production
+// callers pass.
+func physicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestSessionCompletionPersistsDiscoveredInventoryCheckpoint(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
+	root := physicalTempDir(t)
 	state, home := filepath.Join(root, "state"), filepath.Join(root, "home")
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		t.Fatal(err)
@@ -263,7 +275,7 @@ func TestSessionCompletionPersistsDiscoveredInventoryCheckpoint(t *testing.T) {
 
 func TestSessionWatchCheckpointFailurePreservesRowsAndFailsSessionDomain(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
+	root := physicalTempDir(t)
 	state, home := filepath.Join(root, "state"), filepath.Join(root, "home")
 	if err := os.MkdirAll(filepath.Join(home, ".codex", "sessions"), 0o700); err != nil {
 		t.Fatal(err)
@@ -312,7 +324,7 @@ func TestSessionWatchCheckpointFailurePreservesRowsAndFailsSessionDomain(t *test
 
 func TestSessionCheckpointWaitsForUsageCoreWrites(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
+	root := physicalTempDir(t)
 	state, home := filepath.Join(root, "state"), filepath.Join(root, "home")
 	directory := filepath.Join(home, ".codex", "sessions")
 	if err := os.MkdirAll(directory, 0o700); err != nil {

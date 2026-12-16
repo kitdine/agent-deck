@@ -140,12 +140,16 @@ func claudeLoginRequired(output string) bool {
 //
 //	Current session: 22% used · resets Sep 9 at 1:50am (America/Los_Angeles)
 //	Current week (all models): 3% used · resets Sep 15 at 8pm (America/Los_Angeles)
+//	Current session: 32% used · 1h 3m of 5h · resets Dec 9 at 11:40am (America/Los_Angeles)
+//	Current week (all models): 44% used · day 4 of 7 · resets Dec 12 at 7pm (America/Los_Angeles)
 //
 // The parser is strict (C4): a shape change is a reported parse failure,
 // never degraded to a looser pattern that would match future copy by
 // accident with no signal that the source changed.
 var claudeProseLinePattern = regexp.MustCompile(
-	`^(Current session|Current week \((.*)\)): (\d+(?:\.\d+)?)% used · resets ([A-Za-z]+ \d{1,2}) at (\d{1,2}(?::\d{2})?(?:am|pm)) \(([^)]+)\)$`,
+	`^(Current session|Current week \((.*)\)): (\d+(?:\.\d+)?)% used · ` +
+		`(?:(?:((?:[0-4]h [1-5]?[0-9]m|5h 0m) of 5h)|(day [1-7] of 7)) · )?` +
+		`resets ([A-Za-z]+ \d{1,2}) at (\d{1,2}(?::\d{2})?(?:am|pm)) \(([^)]+)\)$`,
 )
 
 const claudeProseModelPrefix = "Current week ("
@@ -233,7 +237,8 @@ func parseClaudeProseLine(line string, now time.Time) (claudeProseLine, error) {
 		return claudeProseLine{}, &ProseParseError{Detail: DetailShapeInvalid}
 	}
 	label, model := matches[1], strings.TrimSpace(matches[2])
-	percentText, dateText, timeText, zoneName := matches[3], matches[4], matches[5], matches[6]
+	percentText, sessionProgress, weekProgress := matches[3], matches[4], matches[5]
+	dateText, timeText, zoneName := matches[6], matches[7], matches[8]
 
 	var windowKey string
 	switch label {
@@ -244,6 +249,11 @@ func parseClaudeProseLine(line string, now time.Time) (claudeProseLine, error) {
 		model = ""
 	default:
 		windowKey = claudeModelWindowKey(model)
+	}
+	// Only the two shared windows report progress, each in its own units.
+	if (sessionProgress != "" && windowKey != ClaudeWindowFiveHour) ||
+		(weekProgress != "" && windowKey != ClaudeWindowSevenDay) {
+		return claudeProseLine{}, &ProseParseError{Detail: DetailShapeInvalid}
 	}
 
 	percent, err := strconv.ParseFloat(percentText, 64)

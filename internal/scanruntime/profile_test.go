@@ -70,6 +70,19 @@ func stageRecords(records []traceRecord, stage string) []traceRecord {
 	return out
 }
 
+// writesByRows splits ingest.write markers into writes that published rows and
+// writes that published none.
+func writesByRows(records []traceRecord) (published, empty int) {
+	for _, write := range stageRecords(records, string(perftrace.IngestWrite)) {
+		if write.N["rows"] > 0 {
+			published++
+		} else {
+			empty++
+		}
+	}
+	return published, empty
+}
+
 func scanEnd(t *testing.T, records []traceRecord) map[string]int64 {
 	t.Helper()
 	ends := stageRecords(records, string(perftrace.ScanEnd))
@@ -138,16 +151,24 @@ func TestIngestionCountersMeasureActualRereads(t *testing.T) {
 	if updated.Usage.Changes["imported"] != 1 || counts["usage_imported"] != 1 {
 		t.Fatalf("append did not import exactly one usage event: %#v %v", updated.Usage.Changes, counts)
 	}
-	for _, stage := range []perftrace.Stage{perftrace.UsagePrepare, perftrace.UsagePublication, perftrace.UsagePublicationWait, perftrace.UsageSessionRebuild, perftrace.UsageCommit, perftrace.JobStart, perftrace.IngestRead,
+	for _, stage := range []perftrace.Stage{perftrace.UsagePrepare, perftrace.UsagePublication, perftrace.UsageSessionRebuild, perftrace.JobStart, perftrace.IngestRead,
 		perftrace.ScanUsage, perftrace.ScanSession, perftrace.ScanDerive, perftrace.PublicationCommit} {
 		if got := len(stageRecords(records, string(stage))); got != 1 {
 			t.Fatalf("%s markers = %d, want 1 for a single-source append", stage, got)
 		}
 	}
-	// One reduce and one write transaction per domain.
-	for _, stage := range []perftrace.Stage{perftrace.IngestReduce, perftrace.IngestWrite} {
+	// One reduce and one publishing write per domain. Coverage and removal
+	// reconciliation also go through the guarded writers, which trace them as
+	// writes with no rows: here one for usage and one for sessions.
+	if got := len(stageRecords(records, string(perftrace.IngestReduce))); got != 2 {
+		t.Fatalf("%s markers = %d, want one per domain", perftrace.IngestReduce, got)
+	}
+	if published, empty := writesByRows(records); published != 2 || empty != 2 {
+		t.Fatalf("ingest.write markers: %d with rows and %d without, want one of each per domain", published, empty)
+	}
+	for _, stage := range []perftrace.Stage{perftrace.UsagePublicationWait, perftrace.UsageCommit} {
 		if got := len(stageRecords(records, string(stage))); got != 2 {
-			t.Fatalf("%s markers = %d, want one per domain", stage, got)
+			t.Fatalf("%s markers = %d, want one for the source and one for coverage", stage, got)
 		}
 	}
 	if got := len(stageRecords(records, string(perftrace.UsageOrphanScan))); got != 0 {
@@ -161,11 +182,12 @@ func TestIngestionCountersMeasureActualRereads(t *testing.T) {
 		t.Fatal("derive span does not enclose the serving publication")
 	}
 	publication := stageRecords(records, string(perftrace.UsagePublication))[0]
-	commit := stageRecords(records, string(perftrace.UsageCommit))[0]
 	enclosed := false
 	for _, write := range stageRecords(records, string(perftrace.IngestWrite)) {
 		end := write.T + write.Dur
-		enclosed = enclosed || (write.T <= publication.T && publication.T+publication.Dur <= end && write.T <= commit.T && commit.T+commit.Dur <= end)
+		for _, commit := range stageRecords(records, string(perftrace.UsageCommit)) {
+			enclosed = enclosed || (write.T <= publication.T && publication.T+publication.Dur <= end && write.T <= commit.T && commit.T+commit.Dur <= end)
+		}
 	}
 	if !enclosed {
 		t.Fatal("no ingest.write transaction encloses the usage publication and its commit")
@@ -247,8 +269,11 @@ func TestServingRoundRecordsEveryBatch(t *testing.T) {
 			t.Fatalf("traced serving round failed: %+v %v", result, err)
 		}
 	})
-	if got := len(stageRecords(records, string(perftrace.UsageCommit))); got != 2 {
-		t.Fatalf("usage.commit markers = %d, want one per batch", got)
+	if got := len(stageRecords(records, string(perftrace.UsageCommit))); got != 4 {
+		t.Fatalf("usage.commit markers = %d, want one for the source and one for coverage per batch", got)
+	}
+	if published, _ := writesByRows(records); published != 4 {
+		t.Fatalf("publishing ingest.write markers = %d, want one per domain per batch", published)
 	}
 	if got := len(stageRecords(records, string(perftrace.UsageOrphanCleanup))); got != 0 {
 		t.Fatalf("usage.orphan_cleanup markers = %d without a removal", got)
