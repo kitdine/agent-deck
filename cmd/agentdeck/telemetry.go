@@ -582,7 +582,11 @@ func newTelemetryServeCommand(opts *commandOptions) *cobra.Command {
 					return err
 				},
 				Inventory: func(ctx context.Context) error {
-					result, err := (scanruntime.Client{StateRoot: stateRoot, Home: home, AppOwned: owner == "app", Background: true}).Request(ctx, scanruntime.ScopeBoth)
+					client := scanruntime.Client{
+						StateRoot: stateRoot, Home: home, Executable: scanRuntimeExecutable(), Now: commandNow,
+						AppOwned: owner == "app", Background: true,
+					}
+					result, err := client.Request(ctx, scanruntime.ScopeBoth)
 					if err == nil && (result.Usage.State != "completed" || result.Session.State != "completed") {
 						err = errors.New("telemetry inventory reconciliation incomplete")
 					}

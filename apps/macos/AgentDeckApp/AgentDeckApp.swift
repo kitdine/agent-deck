@@ -3,24 +3,51 @@ import AppKit
 import Observation
 import SwiftUI
 import WidgetKit
+#if DEBUG
+import Darwin
+#endif
 
 #if DEBUG || AGENTDECK_PERF
 enum DebugTestIsolationError: Error, Equatable {
 	case unsafeHome
 }
 
+/// Requires a non-empty suffix that does not start with `/`, matching Go's
+/// `openAcceptanceHome` and `scripts/run-macos-acceptance-app.sh` (rejecting
+/// both bare `<prefix>` and `<prefix>/...`).
+private func hasValidScopedPrefix(_ path: String, prefix: String) -> Bool {
+	guard path.hasPrefix(prefix) else { return false }
+	let suffix = path.dropFirst(prefix.count)
+	guard let first = suffix.first, first != "/" else { return false }
+	return true
+}
+
+/// `standardizedFileURL` rewrites an *existing* `/private/tmp/...` path to
+/// `/tmp/...` (a missing leaf keeps `/private/tmp`, which is why fixtures that
+/// never touch disk cannot reveal it). A menu-bar acceptance HOME is validated
+/// and handed to the helper by its physical spelling: the acceptance clock
+/// reader here and the Go helper both require `/private/tmp/agentdeck-menubar-acceptance.*`
+/// to equal its own realpath. Restore only that spelling. Nothing is trusted
+/// from it -- `debugAcceptanceClock` still demands `realpath == path`, so a
+/// symlink behind either spelling fails there.
+private func physicalAcceptanceSpelling(_ url: URL) -> URL {
+	guard hasValidScopedPrefix(url.path, prefix: "/tmp/agentdeck-menubar-acceptance.") else { return url }
+	return URL(fileURLWithPath: "/private" + url.path, isDirectory: true)
+}
+
 func debugTestHome(environment: [String: String]) throws -> URL? {
 	if let rawTestHome = environment["AGENTDECK_TEST_HOME"] {
-		let testHome = URL(fileURLWithPath: rawTestHome, isDirectory: true).standardizedFileURL
+		let testHome = physicalAcceptanceSpelling(
+			URL(fileURLWithPath: rawTestHome, isDirectory: true).standardizedFileURL
+		)
 		let acceptedPrefixes = [
-			"/tmp/agentdeck-menubar-acceptance.",
 			"/private/tmp/agentdeck-menubar-acceptance.",
 			"/tmp/agentdeck-macos-xctest.",
 			"/private/tmp/agentdeck-macos-xctest.",
 			"/tmp/agentdeck-perf.",
 			"/private/tmp/agentdeck-perf.",
 		]
-		guard acceptedPrefixes.contains(where: testHome.path.hasPrefix) else {
+		guard acceptedPrefixes.contains(where: { hasValidScopedPrefix(testHome.path, prefix: $0) }) else {
 			throw DebugTestIsolationError.unsafeHome
 		}
 		return testHome
@@ -56,6 +83,80 @@ func resolveDebugHome(environment: [String: String]) -> DebugHomeResolution {
 		return .unsafeHome
 	}
 	return debugAutomaticRefreshEnabled(environment: environment) ? .real : .missingForHostedTest
+}
+#endif
+
+#if DEBUG
+private struct AcceptanceClockPayload: Decodable {
+	let schemaVersion: Int
+	let now: String
+	let timeZone: String?
+
+	enum CodingKeys: String, CodingKey {
+		case schemaVersion = "schema_version"
+		case now
+		case timeZone = "time_zone"
+	}
+}
+
+private enum AcceptanceClockError: Error {
+	case invalidFile
+	case invalidInstantOrTimeZone
+}
+
+private func acceptanceAttributes(_ url: URL) throws -> [FileAttributeKey: Any]? {
+	do {
+		return try FileManager.default.attributesOfItem(atPath: url.path)
+	} catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+		return nil
+	}
+}
+
+/// Internal (DEBUG only) so the acceptance-home contract is directly testable.
+/// Returns nil (wall clock) when `home` has no `.agentdeck-acceptance/clock.json`;
+/// otherwise `home` must be the physical, owner-private
+/// `/private/tmp/agentdeck-menubar-acceptance.*` directory -- any other spelling
+/// (including `/tmp/...`) or symlink on the way is rejected, never normalized here.
+func debugAcceptanceClock(home: URL) throws -> (instant: Date, timeZone: TimeZone?)? {
+	let directory = home.appendingPathComponent(".agentdeck-acceptance", isDirectory: true)
+	guard let directoryAttributes = try acceptanceAttributes(directory) else { return nil }
+	guard directoryAttributes[.type] as? FileAttributeType == .typeDirectory else {
+		throw AcceptanceClockError.invalidFile
+	}
+	let file = directory.appendingPathComponent("clock.json")
+	guard let attributes = try acceptanceAttributes(file) else { return nil }
+	let prefix = "/private/tmp/agentdeck-menubar-acceptance."
+	guard hasValidScopedPrefix(home.path, prefix: prefix),
+	      let physicalHome = home.path.withCString({ realpath($0, nil) }) else {
+		throw AcceptanceClockError.invalidFile
+	}
+	defer { free(physicalHome) }
+	let homeAttributes = try acceptanceAttributes(home)
+	guard String(cString: physicalHome) == home.path,
+	      (homeAttributes?[.ownerAccountID] as? NSNumber)?.uint32Value == geteuid(),
+	      (homeAttributes?[.posixPermissions] as? NSNumber)?.intValue == 0o700,
+	      attributes[.type] as? FileAttributeType == .typeRegular,
+	      (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == geteuid(),
+	      (attributes[.referenceCount] as? NSNumber)?.intValue == 1,
+	      let size = (attributes[.size] as? NSNumber)?.intValue, size <= 4096 else {
+		throw AcceptanceClockError.invalidFile
+	}
+	let payload = try JSONDecoder().decode(AcceptanceClockPayload.self, from: Data(contentsOf: file))
+	let formatter = ISO8601DateFormatter()
+	formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+	let fractional = formatter.date(from: payload.now)
+	formatter.formatOptions = [.withInternetDateTime]
+	guard payload.schemaVersion == 1, let instant = fractional ?? formatter.date(from: payload.now) else {
+		throw AcceptanceClockError.invalidInstantOrTimeZone
+	}
+	var timeZone: TimeZone?
+	if let identifier = payload.timeZone {
+		guard identifier != "Local", let zone = TimeZone(identifier: identifier) else {
+			throw AcceptanceClockError.invalidInstantOrTimeZone
+		}
+		timeZone = zone
+	}
+	return (instant, timeZone)
 }
 #endif
 
@@ -120,6 +221,7 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		var defaults: UserDefaults = .standard
 		var automaticRefreshEnabled = true
 		var sourceHome = FileManager.default.homeDirectoryForCurrentUser
+		var acceptanceInstant: Date?
 		#if DEBUG || AGENTDECK_PERF
 		// AgentDeckAppTests is a hosted XCTest target: starting the test bundle
 		// starts this application delegate, including its initial helper refresh.
@@ -143,6 +245,18 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			#endif
 		case .isolated(let testHome):
 			sourceHome = testHome
+			#if DEBUG
+			do {
+				if let clock = try debugAcceptanceClock(home: testHome) {
+					acceptanceInstant = clock.instant
+					if let timeZone = clock.timeZone {
+						NSTimeZone.default = timeZone
+					}
+				}
+			} catch {
+				preconditionFailure("Invalid AgentDeck acceptance clock: \(error)")
+			}
+			#endif
 			var isolatedEnvironment = [
 				"HOME": testHome.path, "LANG": "en_US_POSIX", "LC_ALL": "en_US_POSIX", "PATH": "/usr/bin:/bin",
 			]
@@ -170,13 +284,15 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		#endif
 		let preferences = DesktopPreferences(defaults: defaults)
 		let notifications = SystemUserNotifications()
+		let now: @Sendable () -> Date = { [acceptanceInstant] in acceptanceInstant ?? Date() }
 		let coordinator = DesktopRefreshCoordinator(
 			host: DesktopHost(runner: runner),
 			quotaRefresher: runner,
 			alertDeliverer: QuotaAlertNotifier(permission: notifications, poster: notifications,
 			                                  stateRoot: { [runner] in try await runner.resolveStateRoot() }),
 			snapshotStore: snapshotStore,
-			widgetSessionScopeCollector: WidgetSessionScopeBatchCollector(reader: runner)
+			widgetSessionScopeCollector: WidgetSessionScopeBatchCollector(reader: runner),
+			wallNow: now
 		)
 		let periodicDriver = DesktopRefreshPeriodicDriver { [weak coordinator] in
 			await coordinator?.requestQuotaRefresh(manual: false)
@@ -217,7 +333,8 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			coordinator: coordinator,
 			switchController: switchController,
 			preferences: preferences,
-			sessionScopeReader: runner
+			sessionScopeReader: runner,
+			now: now
 		)
 		let sessionOrigin = SessionOriginSettingsController(
 			transport: runner,

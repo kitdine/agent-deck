@@ -396,8 +396,17 @@ func (e *inputError) Unwrap() error {
 	return e.err
 }
 
+var processInstallationResolver = func() (platform.InstallationResolver, error) {
+	return installation.DefaultResolver(), nil
+}
+
 func main() {
-	platform.SetInstallationResolver(installation.DefaultResolver())
+	resolver, err := processInstallationResolver()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	platform.SetInstallationResolver(resolver)
 	stdout, stderr := io.Writer(os.Stdout), io.Writer(os.Stderr)
 	if os.Getenv(perftrace.EnvOut) != "" && !slices.Contains(os.Args[1:], "watch") {
 		traceReady := make(chan struct{})
@@ -472,7 +481,7 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if jsonOutputRequested(args) {
-		envelope := output.NewErrorWithDetails(automationCommandName(command), errorCode(err), errorMessage(err), errorDetails(err), time.Now())
+		envelope := output.NewErrorWithDetails(automationCommandName(command), errorCode(err), errorMessage(err), errorDetails(err), commandNow())
 		_ = json.NewEncoder(stderr).Encode(envelope)
 	} else {
 		renderCommandErrorText(stderr, err)
@@ -852,6 +861,8 @@ func newRootCommand(stdin io.Reader, stdout io.Writer) *cobra.Command {
 	return newRootCommandWithError(stdin, stdout, io.Discard)
 }
 
+var registerAcceptanceCommands func(*cobra.Command, *commandOptions)
+
 func newRootCommandWithError(stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 	opts := &commandOptions{format: "text", stdin: stdin, stdout: stdout, stderr: stderr}
 	showVersion := false
@@ -890,6 +901,9 @@ func newRootCommandWithError(stdin io.Reader, stdout, stderr io.Writer) *cobra.C
 	root.Flags().BoolVar(&showVersion, "version", false, "Print build identity")
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.AddCommand(newProviderCommand(opts), newCredentialCommand(opts), newUsageCommand(opts), newQuotaCommand(opts), newPriceCommand(opts), newSessionCommand(opts), newExtensionCommand(opts), newWatchCommand(opts), newBackupCommand(opts), newDoctorCommand(opts), newDesktopCommand(opts), newScanCommand(opts), newScanWorkerCommand(opts), newStateCommand(opts), newRunCommand(opts), newVersionCommand(opts), newCompletionCommand(opts), newShellCommand(opts), newShellInitCommand(opts), newTelemetryCommand(opts), newInstallCommand(opts))
+	if registerAcceptanceCommands != nil {
+		registerAcceptanceCommands(root, opts)
+	}
 	applyHelpCatalog(root)
 	wrapArgumentValidators(root)
 	return root
@@ -1801,6 +1815,7 @@ func requestScanRoundWithProgress(ctx context.Context, opts *commandOptions, sco
 		Home:       home,
 		Executable: scanRuntimeExecutable(),
 		ForceLocal: scanRuntimeForceLocal(),
+		Now:        commandNow,
 	}
 	var result scanruntime.Result
 	if onProgress != nil {
@@ -4863,7 +4878,7 @@ func writeResult(w io.Writer, format, command string, data any, quiet ...bool) e
 	data, selection := unwrapSessionSelection(data)
 	data, resource := unwrapTextResource(data)
 	if format == "json" {
-		envelope := output.New(command, data, time.Now())
+		envelope := output.New(command, data, commandNow())
 		coverage.apply(&envelope)
 		if selection != nil {
 			envelope.SessionSelection = selection
@@ -4893,7 +4908,7 @@ func writeResult(w io.Writer, format, command string, data any, quiet ...bool) e
 }
 func writeDoctorResult(w io.Writer, format string, report doctor.Report) error {
 	if format == "json" {
-		envelope := output.New("doctor", report, time.Now())
+		envelope := output.New("doctor", report, commandNow())
 		envelope.Partial = report.Partial
 		if report.Partial {
 			envelope.Warnings = []string{"checks_skipped"}

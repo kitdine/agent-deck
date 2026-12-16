@@ -18,7 +18,9 @@ set -euo pipefail
 #   - run against a temporary AGENTDECK_TEST_HOME, so it never reads or writes
 #     real AgentDeck, Codex, or Claude state.
 #
-# Usage: scripts/run-macos-acceptance-app.sh [--seed-quota-alert] [suffix]
+# Usage: scripts/run-macos-acceptance-app.sh [--test-home <directory>] [--seed-quota-alert] [suffix]
+#   --test-home        use an existing private acceptance HOME, such as one
+#                      prepared with agentdeck acceptance seed-freshness.
 #   --seed-quota-alert  turn quota reading on and record a Claude five-hour
 #                       window at 80 % with thresholds 75, leaving alerts off so
 #                       turning them on in Settings is the permission request.
@@ -33,17 +35,41 @@ lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchSe
 seed=0
 cleanup=0
 suffix=quotaalerts
-for argument in "$@"; do
-  case "$argument" in
+test_home=
+while (( $# )); do
+  case "$1" in
+  --test-home)
+    if [[ -n $test_home || -z ${2:-} ]]; then
+      echo "--test-home requires one directory" >&2
+      exit 2
+    fi
+    test_home=$2
+    shift
+    ;;
   --seed-quota-alert) seed=1 ;;
   --cleanup) cleanup=1 ;;
-  -*) echo "unknown option: $argument" >&2; exit 2 ;;
-  *) suffix=$argument ;;
+  -*) echo "unknown option: $1" >&2; exit 2 ;;
+  *) suffix=$1 ;;
   esac
+  shift
 done
 if [[ ! $suffix =~ ^[a-z0-9]+$ ]]; then
   echo "suffix must be lowercase letters and digits: $suffix" >&2
   exit 2
+fi
+if [[ -n $test_home ]]; then
+  home_suffix=${test_home#/private/tmp/agentdeck-menubar-acceptance.}
+  if [[ $test_home != /private/tmp/agentdeck-menubar-acceptance.?* || $home_suffix == /* || ! -d $test_home ]] ||
+    ! physical_home=$(cd -P -- "$test_home" && pwd -P) ||
+    [[ $physical_home != "$test_home" ]] ||
+    [[ $(/usr/bin/stat -f '%u:%Mp%Lp' "$test_home") != "$EUID:0700" ]]; then
+    echo "refusing unsafe --test-home: use a physical /private/tmp/agentdeck-menubar-acceptance.* directory owned by the current user with mode 0700" >&2
+    exit 2
+  fi
+  if ! aliases=$(/usr/bin/find "$test_home" \( -type l -o \( -type f -links +1 \) \) -print -quit) || [[ -n $aliases ]]; then
+    echo "refusing unsafe --test-home: linked paths in the acceptance directory" >&2
+    exit 2
+  fi
 fi
 
 bundle_id="com.kitdine.agentdeck.acceptance.$suffix"
@@ -74,7 +100,7 @@ if [[ -z $identity ]]; then
   exit 1
 fi
 
-AGENTDECK_APP_CONFIGURATION=Debug bash "$repo_root/scripts/build-macos-app.sh"
+AGENTDECK_APP_CONFIGURATION=Debug AGENTDECK_GO_TAGS=pricingacceptance bash "$repo_root/scripts/build-macos-app.sh"
 built="$repo_root/apps/macos/build/DerivedData/Build/Products/Debug/AgentDeck.app"
 
 mkdir -p "$acceptance_dir"
@@ -103,14 +129,13 @@ if [[ -z $team || $team == "not set" ]]; then
 fi
 "$lsregister" -f "$app"
 
-test_root=$(mktemp -d /private/tmp/agentdeck-menubar-acceptance.XXXXXX)
-case "$test_root" in
-/private/tmp/agentdeck-menubar-acceptance.*) ;;
-*) echo "refusing unsafe acceptance root: $test_root" >&2; exit 1 ;;
-esac
-test_home="$test_root/home"
-mkdir -p "$test_home"
-chmod 700 "$test_root" "$test_home"
+cleanup_command="scripts/run-macos-acceptance-app.sh --cleanup $suffix"
+if [[ -z $test_home ]]; then
+  test_root=$(mktemp -d /private/tmp/agentdeck-menubar-acceptance.XXXXXX)
+  test_home="$test_root/home"
+  mkdir -m 700 "$test_home"
+  cleanup_command+="; rm -rf $test_root"
+fi
 
 if (( seed )); then
   helper="$app/Contents/Helpers/agentdeck"
@@ -127,5 +152,5 @@ bundle identifier: $bundle_id
 signed by:         $identity (team $team)
 application:       $app
 isolated home:     $test_home
-cleanup:           scripts/run-macos-acceptance-app.sh --cleanup $suffix; rm -rf $test_root
+cleanup:           $cleanup_command
 EOF
