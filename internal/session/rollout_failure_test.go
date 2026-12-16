@@ -264,14 +264,82 @@ func TestMovedSourceNeedsBothOldNamesAbsent(t *testing.T) {
 	if err := os.WriteFile(old, []byte(promptRollout("s", "text")), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if state, found, err := loadMovedSource(ctx, index.DB, "codex", moved, identity); err != nil || found {
+	if state, found, err := loadMovedSource(ctx, index.DB, home, "codex", moved, identity, nil); err != nil || found {
 		t.Fatalf("took the text of an existing source: %+v err=%v", state, err)
 	}
 	if err := os.Remove(old); err != nil {
 		t.Fatal(err)
 	}
-	if state, found, err := loadMovedSource(ctx, index.DB, "codex", moved, identity); err != nil || !found || state.path != old {
+	if state, found, err := loadMovedSource(ctx, index.DB, home, "codex", moved, identity, nil); err != nil || !found || state.path != old {
 		t.Fatalf("moved source not found: %+v %t err=%v", state, found, err)
+	}
+}
+
+func TestCrossClientInodeReuseRetainsUnlistedSource(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can enumerate the unlisted fixture directory")
+	}
+	type transcript struct{ client, root, prompt, body string }
+	codex := transcript{"codex", ".codex/sessions", "codexprompt", promptRollout("codex", "codexprompt")}
+	claude := transcript{"claude", ".claude/projects", "claudeprompt",
+		`{"type":"user","timestamp":"2026-10-01T00:00:00Z","sessionId":"claude","message":{"role":"user","content":"claudeprompt"}}` + "\n"}
+	for _, pair := range [][2]transcript{{codex, claude}, {claude, codex}} {
+		old, next := pair[0], pair[1]
+		t.Run(old.client+"_to_"+next.client, func(t *testing.T) {
+			ctx := t.Context()
+			home := t.TempDir()
+			index := openRolloutIndex(t)
+			directory := filepath.Join(home, old.root, "unlisted.jsonl.zst")
+			oldPath := filepath.Join(directory, "known.jsonl")
+			nextPath := filepath.Join(home, next.root, "new.jsonl")
+			for _, parent := range []string{directory, filepath.Dir(nextPath)} {
+				if err := os.MkdirAll(parent, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(oldPath, []byte(old.body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Scan(ctx, index.DB, home); err != nil {
+				t.Fatal(err)
+			}
+			assertDocument := func(path string, src transcript) {
+				t.Helper()
+				var count int
+				if err := index.DB.QueryRowContext(ctx, `SELECT count(*) FROM session_documents WHERE source_path=? AND client=? AND text=?`, path, src.client, src.prompt).Scan(&count); err != nil || count != 1 {
+					t.Fatalf("%s documents at %s = %d, %v; want 1", src.client, filepath.Base(path), count, err)
+				}
+			}
+			assertDocument(oldPath, old)
+			before, found, err := loadSource(ctx, index.DB, oldPath)
+			if err != nil || !found {
+				t.Fatalf("seed checkpoint: found=%t, err=%v", found, err)
+			}
+			// Rewrite the same inode under the other client's root to model
+			// reuse independently of the filesystem allocator.
+			if err := os.Link(oldPath, nextPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(oldPath); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(directory, 0700) })
+			if err := os.Chmod(directory, 0100); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(nextPath, []byte(next.body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err = Scan(ctx, index.DB, home)
+			if issues := ingest.SourceIssues(err, home); len(issues) != 1 || issues[0].Reason != "source_permission_denied" {
+				t.Fatalf("scan issues = %+v, err=%v; want one unlisted directory", issues, err)
+			}
+			assertDocument(oldPath, old)
+			assertDocument(nextPath, next)
+			if after, found, err := loadSource(ctx, index.DB, oldPath); err != nil || !found || !reflect.DeepEqual(after, before) {
+				t.Fatalf("unlisted checkpoint changed: found=%t, err=%v", found, err)
+			}
+		})
 	}
 }
 
@@ -403,7 +471,7 @@ func TestMovedClaudeSourceIgnoresForeignSibling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state, found, err := loadMovedSource(ctx, index.DB, "claude", moved, ingest.FileIdentity(info)); err != nil || !found || state.path != old {
+	if state, found, err := loadMovedSource(ctx, index.DB, home, "claude", moved, ingest.FileIdentity(info), nil); err != nil || !found || state.path != old {
 		t.Fatalf("moved source not found: %+v %t err=%v", state, found, err)
 	}
 }

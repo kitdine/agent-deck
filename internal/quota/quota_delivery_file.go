@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -46,10 +45,7 @@ func deliveryBinding(dir int) (id deliveryInode, present bool, err error) {
 
 func (names deliveryLayout) binding(dir int) (id deliveryInode, present bool, err error) {
 	n, err := unix.Fgetxattr(dir, names.attr, id[:])
-	// Darwin returns ENOATTR and Linux returns ENODATA. Other xattr errors
-	// (including unsupported filesystems and oversized values) fail closed.
-	var errno syscall.Errno
-	if errors.Is(err, unix.ENODATA) || (errors.As(err, &errno) && unix.ErrnoName(errno) == "ENOATTR") {
+	if deliveryAttributeMissingOnRead(err) {
 		return id, false, nil
 	}
 	if err != nil || n != len(id) {
@@ -366,7 +362,7 @@ func resetDeliveryGuard(dir int, client Client) error {
 			return ErrQuotaDeliveryUnavailable
 		}
 	}
-	if err := unix.Fremovexattr(dir, names.attr); err != nil && !errors.Is(err, unix.ENOATTR) {
+	if err := unix.Fremovexattr(dir, names.attr); err != nil && !errors.Is(err, deliveryAttributeMissing) {
 		return ErrQuotaDeliveryUnavailable
 	}
 	if unix.Fsync(dir) != nil {

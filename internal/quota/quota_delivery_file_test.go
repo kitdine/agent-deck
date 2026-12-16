@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -483,6 +485,19 @@ func TestQuotaDeliveryProcessDeathDuringSetup(t *testing.T) {
 			// the manual rebuild may remove.
 			if present, usable := DeliveryGuardUsable(root, ClientClaude); !present || !usable {
 				t.Fatalf("an interrupted setup is reported as %v, %v", present, usable)
+			}
+			if runtime.GOOS != "darwin" {
+				// CombinedOutput has reaped this fixture's only child. Simulate
+				// manual recovery of its refresh lease without touching the delivery files.
+				owner := fmt.Sprintf("v1:%d:", cmd.Process.Pid)
+				path := filepath.Join(root, "quota-refresh.lock")
+				token, err := os.ReadFile(path)
+				if err != nil || !strings.HasPrefix(string(token), owner) {
+					t.Fatalf("quota-refresh.lock is not the reaped child's lease: %v", err)
+				}
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
 			}
 			s, c := open(t, root)
 			if idx == 2 {

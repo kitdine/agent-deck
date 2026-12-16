@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-08-25
-updated: 2026-12-09
+updated: 2026-12-16
 ---
 
 # AgentDeck Project Status
@@ -14,6 +14,30 @@ column below is its current execution-status projection. Later version direction
 is recorded on the Beads version-planning issues; the retired roadmap is
 provenance only.
 ## Current State
+
+The v0.10.0 assembly includes T3 Code Antigravity sources (PR #133),
+Codex session trees (PR #134), macOS Widget readability and Client
+comparison (PR #135), Antigravity log recovery and core schema 41
+(PR #147), and pricing identity and catalog freshness (PR #148).
+The [version contract](topics/v0-10-0-contract/tasks.md) records the
+selected fixes, integration scope and joint acceptance requirements.
+v0.10.0 is not released.
+
+The [ACP source](archive/topics/antigravity-t3-acp-source/tasks.md),
+[session tree](archive/topics/codex-session-tree-attribution/tasks.md),
+[Antigravity recovery](archive/topics/antigravity-torn-proof/tasks.md)
+and [pricing](archive/topics/codex-auto-review-pricing/tasks.md) topics
+retired on 2026-12-16. The v0.10.0 contract retains the pending RC check
+of how WidgetKit displays pricing explanations. The [Widget readability
+topic](topics/macos-widget-readability/tasks.md) remains active.
+
+On 2026-12-14 the operator discontinued the separate Widget intent
+diagnostics proposal. PR #138 was also dropped by operator decision. The
+clean-upgrade Client menu check remains part of the Widget RC acceptance
+task.
+
+PR #130 also carries CI check reuse, Go race sharding and Linux build
+and test compatibility. AgentDeck releases continue to target macOS.
 
 `v0.9.0` was published as stable on 2026-12-09 from
 `72bf95eaf228271392bf61d181b409753831aeee`, the commit released as `v0.9.0-rc.4`.
@@ -556,3 +580,10 @@ unaffected in both topics.
 - Plaintext credential values and derived key bytes are not reliably zeroed
   after use. Go's copying garbage collector and immutable `string` values make a
   complete wipe guarantee unavailable; this remains an accepted residual risk.
+- The first upgraded Codex scan can correct proven duplicate usage
+  in sources still readable at their original paths. Frozen amounts
+  from sources deleted or moved beforehand may remain.
+- Different paths to the same home directory can duplicate source
+  registrations and repeat malformed-line counts.
+- Core schema 41 requires a compatible writer. A downgrade to a
+  schema 40 build requires the matching pre-upgrade backup.

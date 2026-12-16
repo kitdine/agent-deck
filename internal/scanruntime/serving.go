@@ -297,6 +297,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	var usageIssues, sessionIssues error
 	r.setProgressStage("importing")
 	finishIngest := perftrace.Span(perftrace.IngestRead)
+	unreadable := session.UnreadableSourcePaths(sources)
 	for index, batch := range batches {
 		batchStage := func(step string) string { return fmt.Sprintf("batch %d of %d %s", index+1, len(batches), step) }
 		if err = withStage(batchStage("start"), ctx.Err()); err != nil {
@@ -321,7 +322,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		err = withStage(batchStage("plan_usage"), planErr)
 		var sessionCurrent bool
 		if err == nil {
-			sessionCurrent, err = planSessionScan(ctx, sessions, r.home, batch, coordinator)
+			sessionCurrent, err = planSessionScan(ctx, sessions, r.home, batch, coordinator, unreadable)
 			err = withStage(batchStage("plan_session"), err)
 		}
 		if err != nil {
@@ -356,7 +357,8 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			defer perftrace.Span(perftrace.ScanSession)()
 			batchScan, sessionErr = session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{
 				PreparedSources: batch, Coordinator: coordinator, CoverageInventoryID: r.inventoryID,
-				Batch: true, Failures: r.sessionFailures, ProofRound: r.proofs,
+				UnreadablePaths: unreadable,
+				Batch:           true, Failures: r.sessionFailures, ProofRound: r.proofs,
 			})
 			catchup.sessionFinished()
 		}()

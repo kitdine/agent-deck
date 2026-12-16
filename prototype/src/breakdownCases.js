@@ -48,7 +48,7 @@ const unpriced = (model, client, tokens, calls) => row(model, client, tokens, 0,
 const at = (rows, model, extra) => rows.map((item) => (item.model === model ? { ...item, ...extra } : item));
 const LONG = "acme-internal/claude-opus-5-5-long-context-2026-10-preview-eu-west";
 // 模型身份层（codex-auto-review-pricing 专题）的固定时钟合成夹具，与
-// docs/topics/codex-auto-review-pricing/requirements.md 同名夹具一致。行上的 mappings 即 PricingRow.mappings
+// docs/archive/topics/codex-auto-review-pricing/requirements.md 同名夹具一致。行上的 mappings 即 PricingRow.mappings
 // （architecture §A3 的 MappingGroup）：evidence_class、resolved_model、rule_id、effective_from（排序用的真实起点）、
 // scope（endpoint + include_channels）、calls、priced_calls、rate_missing_calls，另加显示用的 from_date、until_date（UTC 日历日）。
 // 行上的 unmapped_unpriced_calls 与 unmapped_reasons 只统计没经任何映射组解释的调用，悬停的「其余调用」原因只取它们。

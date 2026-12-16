@@ -2,11 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/usage"
 )
 
 func withUsageSignalsHome(t *testing.T) string {
@@ -58,6 +63,22 @@ func TestUsageSignalsAndSessionShowReadTheSameSafeDerivation(t *testing.T) {
 	}, "\n") + "\n"
 	if err := os.WriteFile(source, []byte(content), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if runtime.GOOS == "linux" {
+		// Linux has no production machine identity for the file-touch digest.
+		database, err := store.Open(t.Context(), state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		service := usage.New(database, home)
+		service.MachineIdentity = func(context.Context) (string, error) { return "fixture-machine", nil }
+		_, scanErr := service.Scan(t.Context())
+		if err := database.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if scanErr != nil {
+			t.Fatal(scanErr)
+		}
 	}
 	if err := run([]string{"--state-dir", state, "session", "scan"}, bytes.NewReader(nil), &bytes.Buffer{}); err != nil {
 		t.Fatal(err)

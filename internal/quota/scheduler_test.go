@@ -45,7 +45,7 @@ exit 1
 func countingFakeClaude(t *testing.T, counterPath string) {
 	t.Helper()
 	withFakeClaude(t, `echo x >> `+shellQuotePath(counterPath)+`
-printf 'Current session: 22%% used \xc2\xb7 resets Sep 9 at 1:50am (America/Los_Angeles)\n'
+printf 'Current session: 22%% used · resets Sep 9 at 1:50am (America/Los_Angeles)\n'
 `)
 }
 

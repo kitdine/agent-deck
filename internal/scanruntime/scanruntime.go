@@ -1247,7 +1247,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 	sessionPlanErr := sessionsErr
 	var sessionCurrent bool
 	if sessionsErr == nil {
-		sessionCurrent, sessionPlanErr = planSessionScan(ctx, sessions, r.home, sources, coordinator)
+		sessionCurrent, sessionPlanErr = planSessionScan(ctx, sessions, r.home, sources, coordinator, nil)
 		sessionPlanErr = withStage("plan_session", sessionPlanErr)
 	} else {
 		sessionPlanErr = withStage("seal_skipped_session", sealSkippedSources(coordinator, sources, ingest.ConsumerSession))
@@ -1446,10 +1446,10 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 // A native reader skips the shared stream even when it has work. Preserve
 // the session planner's unchanged-set result for native inventories instead
 // of inferring it from a sealed skip. Mixed plans still use the shared reader.
-func planSessionScan(ctx context.Context, sessions *store.Store, home string, sources []ingest.Source, coordinator *ingest.Coordinator) (bool, error) {
+func planSessionScan(ctx context.Context, sessions *store.Store, home string, sources []ingest.Source, coordinator *ingest.Coordinator, unreadable map[string]bool) (bool, error) {
 	for _, src := range sources {
 		if src.Native == nil {
-			return false, session.PlanForCoordinator(ctx, sessions.DB, home, sources, coordinator)
+			return false, session.PlanForCoordinatorWithUnreadablePaths(ctx, sessions.DB, home, sources, coordinator, unreadable)
 		}
 	}
 	current, err := session.PreparedSourcesUnchanged(ctx, sessions.DB, home, sources)

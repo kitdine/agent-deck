@@ -260,6 +260,52 @@ with explicit documentation-only success paths after L0 succeeds. Push CI runs
 on `main` and `release/**` while feature and fix branches run via
 `pull_request`; push and PR concurrency groups remain separate, and stale runs
 on the same event/ref may be cancelled.
+
+A push to `main` can reuse successful PR product checks for a single merge
+commit. Its first parent must be the pre-push tip and an ancestor of the
+second parent, and the merge and second-parent trees must match. Both decisions
+check the latest same-repository PR runs of `ci.yml` and `cask-real-brew.yml`
+for the second parent. The latest available attempts and every required product
+job must have completed successfully, and their checkout records must resolve
+to the same tree. CI requires its own PR run and can reuse when the Cask
+lookup returns no PR run. The Cask decision requires both PR runs. Its PR and
+push path filters match, and a Cask push without a PR run exercises the real
+installer. The decision logs every referenced run link and attempt with the
+head SHA. An unsuccessful check or lookup error selects the full product
+path. A failed decision job permits the workflow to proceed, and only a
+successful decision step that explicitly emits `true` can authorize reuse.
+The trusted documentation-only path still applies. `documentation` and applicable
+`portable` checks run on the push. The `verify` job permits skipped Go and race
+jobs only on the documentation-only path or after a successful reuse decision.
+`desktop` and `cask-real-brew` report reuse on Ubuntu when eligible.
+Choose **Re-run all jobs** on a `main` push workflow run to bypass reuse and
+run the applicable product checks again.
+
+The Go job runs the full ordinary suite and a small native race selection on
+`macos-15`. The remaining CI race inventory runs in eight Linux shards. A
+Linux inventory job lists the tests with race instrumentation, then assigns
+whole small packages and groups of named tests from large packages. Each
+shard compares its Go JSON results with that inventory before reporting
+success. The final Go verification requires all eight shard markers and
+the macOS race marker. Linux race starts independently of the macOS Go job.
+Linux CI and the release preflight run two test processes per shard. The
+telemetry and doctor packages run alone after the parallel batches to protect
+their timing and system-call tests. Shards report package durations and the
+ten slowest completed top-level tests, including on failure.
+The native selection includes the two LaunchServices tests listed in
+`scripts/ci/go_race_packages.py` and the PTY tests in
+`cmd/agentdeck/*_pty_darwin_test.go`. Put new non-PTY tests in other test
+files. The two existing non-PTY cases in those files are explicit exceptions.
+
+The release preflight uses the same inventory and result checks to run the
+full arm64 macOS race suite in three shards. Each shard checks out the exact
+target commit. The other L4 checks run through
+`make release-verify-without-race` alongside the desktop preflight. The
+evidence job builds the candidate artifacts and uploads the manifest only
+after both preflight jobs and all three race shards pass. Local
+`make verify`, `make release-verify`, and `make test-race` still run the
+full race suite.
+
 Document checks and the CI/parser regression suite also run for mixed changes
 and first deployment without a base classifier. A known range checks changed
 Markdown, both sides of rename/copy/delete/type changes, complete affected topic
@@ -270,7 +316,7 @@ product routing remains full. Missing identity/history or ambiguous ancestry
 reports “范围未知” and blocks the document gate. `--all` remains an explicit
 manual inventory audit, never the normal CI fallback. Both required jobs
 propagate document-check failures. The docs-only desktop success path uses a
-lightweight Ubuntu runner; product checks retain the pinned macOS runner.
+lightweight Ubuntu runner. Desktop product checks use the pinned macOS runner.
 
 The link checker supports simple inline/reference links, repo-root-relative
 paths, heading/HTML-id anchors and valid `Lx`/`Lx-Ly` source-line ranges. It

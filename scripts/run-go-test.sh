@@ -50,6 +50,9 @@ fi
 
 printf 'go test failed with status %d; full log: %s\n' \
   "$test_status" "$log_file" >&2
+if [ "${AGENTDECK_GO_TEST_FAILURE_SUMMARY:-1}" = 0 ]; then
+  exit "$test_status"
+fi
 printf '\nFailure summary:\n' >&2
 
 failure_pattern='--- FAIL:|^FAIL([[:space:]]|$)|panic:|fatal error:|test timed out after|\[build failed\]'

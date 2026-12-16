@@ -115,7 +115,10 @@ func TestCodexIdentityDeadlinesAndFatalEvents(t *testing.T) {
 ` + fakeLimits, IdentityProbeFailed, ""},
 		{"silent", fakeInitialize + fakeAccountRequest + fakeUsageRequest + fakeLimits, IdentityProbeFailed, ""},
 		{"before handshake", "exit 0", IdentityProbeFailed, ReasonProbeFailed},
-		{"malformed handshake", "echo 'private !'", IdentityParseFailed, ReasonParseFailed},
+		{"malformed handshake", `IFS= read -r line || exit 1
+echo 'private !'
+IFS= read -r line
+exit 0`, IdentityParseFailed, ReasonParseFailed},
 		{"malformed identity", fakeInitialize + fakeAccountRequest + `echo '{"id":3,"result":[]}'
 ` + fakeUsageRequest + fakeLimits, IdentityParseFailed, ""},
 		{"RPC refusal", fakeInitialize + fakeAccountRequest + `echo '{"id":3,"error":{"message":"private!"}}'

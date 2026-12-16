@@ -220,6 +220,9 @@ type ScanOptions struct {
 	PreparedSources     []ingest.Source
 	Coordinator         *ingest.Coordinator
 	CoverageInventoryID string
+	// UnreadablePaths carries observations from the whole inventory when
+	// PreparedSources is only one batch.
+	UnreadablePaths map[string]bool
 	// Batch retains the global source set; a priority batch cannot delete history.
 	Batch bool
 	// ReduceWorkers overrides ingest.ReduceWorkers when positive.
@@ -268,7 +271,7 @@ func ScanWithOptions(ctx context.Context, db *sql.DB, home string, options ScanO
 	if options.missingFailureCache() {
 		return ScanResult{}, store.ErrAntigravityProofUnavailable
 	}
-	paths, err := sessionSources(home, options.PreparedSources)
+	paths, err := sessionSourcesWithUnreadablePaths(home, options.PreparedSources, options.UnreadablePaths)
 	if err != nil {
 		return ScanResult{}, err
 	}
@@ -510,6 +513,25 @@ func scanMode(ctx context.Context, executor sessionExecutor, paths []source, pro
 }
 
 func sessionSources(home string, prepared []ingest.Source) ([]source, error) {
+	return sessionSourcesWithUnreadablePaths(home, prepared, nil)
+}
+
+// UnreadableSourcePaths collects the observations that protect checkpoints
+// below directories the inventory could not list.
+func UnreadableSourcePaths(sources []ingest.Source) map[string]bool {
+	var unreadable map[string]bool
+	for _, source := range sources {
+		if source.ReadError != nil {
+			if unreadable == nil {
+				unreadable = make(map[string]bool)
+			}
+			unreadable[source.Path] = true
+		}
+	}
+	return unreadable
+}
+
+func sessionSourcesWithUnreadablePaths(home string, prepared []ingest.Source, unreadable map[string]bool) ([]source, error) {
 	if prepared == nil {
 		var err error
 		prepared, err = ingest.Discover(home)
@@ -517,9 +539,12 @@ func sessionSources(home string, prepared []ingest.Source) ([]source, error) {
 			return nil, err
 		}
 	}
+	if unreadable == nil {
+		unreadable = UnreadableSourcePaths(prepared)
+	}
 	paths := make([]source, 0, len(prepared))
 	for _, item := range prepared {
-		paths = append(paths, source{client: item.Client, path: item.Path, priority: item.Priority, identity: item.Identity, size: item.Size, modifiedAt: item.ModifiedAt, changedAt: item.ChangedAt, stable: item.Stable, readError: item.ReadError, native: item.Native})
+		paths = append(paths, source{client: item.Client, path: item.Path, home: home, priority: item.Priority, identity: item.Identity, size: item.Size, modifiedAt: item.ModifiedAt, changedAt: item.ChangedAt, stable: item.Stable, readError: item.ReadError, native: item.Native, unreadablePaths: unreadable})
 	}
 	sort.Slice(paths, func(i, j int) bool {
 		if paths[i].priority != paths[j].priority {
@@ -535,10 +560,16 @@ func sessionSources(home string, prepared []ingest.Source) ([]source, error) {
 // checks again at publication time; a source mutation between those phases is
 // rejected as a plan mismatch instead of falling back to an unplanned read.
 func PlanForCoordinator(ctx context.Context, db *sql.DB, home string, prepared []ingest.Source, coordinator *ingest.Coordinator) error {
+	return PlanForCoordinatorWithUnreadablePaths(ctx, db, home, prepared, coordinator, nil)
+}
+
+// PlanForCoordinatorWithUnreadablePaths keeps the full discovery's removal
+// protection when planning reads for only one batch.
+func PlanForCoordinatorWithUnreadablePaths(ctx context.Context, db *sql.DB, home string, prepared []ingest.Source, coordinator *ingest.Coordinator, unreadable map[string]bool) error {
 	if coordinator == nil {
 		return errors.New("shared ingestion coordinator is required")
 	}
-	paths, err := sessionSources(home, prepared)
+	paths, err := sessionSourcesWithUnreadablePaths(home, prepared, unreadable)
 	if err != nil {
 		return err
 	}
@@ -584,7 +615,7 @@ func plannedReadRange(ctx context.Context, executor sessionExecutor, src source)
 		return ingest.ReadRange{}, false, err
 	}
 	if !found {
-		state, found, err = loadMovedSource(ctx, executor, src.client, path, src.identity)
+		state, found, err = loadMovedSource(ctx, executor, src.home, src.client, path, src.identity, src.unreadablePaths)
 		if err != nil {
 			return ingest.ReadRange{}, false, err
 		}
@@ -624,6 +655,7 @@ func plannedReadRange(ctx context.Context, executor sessionExecutor, src source)
 
 type source struct {
 	client, path      string
+	home              string
 	priority          int
 	noOrphanDocuments bool
 	identity          string
@@ -632,6 +664,7 @@ type source struct {
 	stable            bool
 	readError         error
 	native            *ingest.AntigravitySource
+	unreadablePaths   map[string]bool
 	// Rebuild removes the checkpoint in its transaction before reading the source.
 	rebuildPriorIdentity string
 	proofRound           *store.AntigravityProofRound
@@ -820,7 +853,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	}
 	if ingest.CompressedIdentity(src.identity) || (found && ingest.CompressedIdentity(state.identity)) {
 		if !found {
-			state, found, err = loadMovedSource(ctx, executor, src.client, path, src.identity)
+			state, found, err = loadMovedSource(ctx, executor, src.home, src.client, path, src.identity, src.unreadablePaths)
 			if err != nil {
 				return sourceUpdate{}, false, err
 			}
@@ -846,7 +879,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	update = sourceUpdate{path: path, precondition: sourcePrecondition{identity: identity, size: info.Size(), modifiedAt: info.ModTime().UnixNano(), changedAt: changedAt}}
 	if !found {
 		// A rename preserves source ownership and avoids a full index rebuild.
-		state, found, err = loadMovedSource(ctx, executor, src.client, path, identity)
+		state, found, err = loadMovedSource(ctx, executor, src.home, src.client, path, identity, src.unreadablePaths)
 		if err != nil {
 			return sourceUpdate{}, false, err
 		}
@@ -1270,7 +1303,7 @@ func loadCheckpoint(ctx context.Context, executor sessionExecutor, path string, 
 	}
 	return s, err == nil, err
 }
-func loadMovedSource(ctx context.Context, executor sessionExecutor, client, path, identity string) (sourceState, bool, error) {
+func loadMovedSource(ctx context.Context, executor sessionExecutor, home, client, path, identity string, unreadable map[string]bool) (sourceState, bool, error) {
 	rows, err := executor.QueryContext(ctx, `SELECT source_path FROM session_sources WHERE identity=? AND source_path<>? ORDER BY source_path`, identity, path)
 	if err != nil {
 		return sourceState{}, false, err
@@ -1282,8 +1315,15 @@ func loadMovedSource(ctx context.Context, executor sessionExecutor, client, path
 		if err := rows.Scan(&old); err != nil {
 			return sourceState{}, false, err
 		}
-		// Either representation at the old path still owns its text.
-		if ingest.SourceGone(client, old, nil, os.Stat) {
+		// File identity can be reused across clients, but their checkpoints
+		// are only transferable within the same client.
+		oldClient := ingest.SourceClient(home, old)
+		if oldClient == "" || oldClient != client {
+			continue
+		}
+		// An inode match cannot transfer text from a source whose absence
+		// the current inventory could not establish.
+		if ingest.SourceGone(oldClient, old, unreadable, os.Stat) {
 			moved = old
 			break
 		}

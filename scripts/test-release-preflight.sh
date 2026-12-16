@@ -25,6 +25,37 @@ if ruby "$checker" "$without_l4" "$release" >/dev/null 2>&1; then
   exit 1
 fi
 
+# Required native jobs and their steps must preserve ordinary failure propagation.
+mutations=(
+  '      - name: Run technical preflight|        if: false'
+  '  preflight:|    continue-on-error: true'
+  '  desktop:|    continue-on-error: true'
+  '      - name: Run Swift tests and the widget sandbox gate|        if: false'
+  '      - name: Run technical preflight|        continue-on-error: true'
+  '      - name: Run technical preflight|        shell: bash {0}'
+)
+for mutation in "${mutations[@]}"; do
+  target=${mutation%|*}
+  addition=${mutation#*|}
+  malformed="$temporary/relaxed-preflight.yml"
+  awk -v target="$target" -v addition="$addition" '
+    {print; if ($0 == target) {print addition; replaced++}}
+    END {if (replaced != 1) exit 1}
+  ' \
+    "$preflight" >"$malformed"
+  if ruby "$checker" "$malformed" "$release" >/dev/null 2>&1; then
+    echo "preflight checker accepted $addition after $target" >&2
+    exit 1
+  fi
+done
+
+without_swift="$temporary/without-swift.yml"
+sed 's/make test-macos-app/echo skipped/' "$preflight" >"$without_swift"
+if ruby "$checker" "$without_swift" "$release" >/dev/null 2>&1; then
+  echo "preflight checker accepted a missing Swift test command" >&2
+  exit 1
+fi
+
 without_artifacts="$temporary/without-artifacts.yml"
 sed 's/actions\/upload-artifact@v4/actions\/upload-artifact@v3/' "$preflight" >"$without_artifacts"
 if ruby "$checker" "$without_artifacts" "$release" >/dev/null 2>&1; then

@@ -450,7 +450,7 @@ func TestProbeClaudeProseSpawnFailureIsProbeFailed(t *testing.T) {
 }
 
 func TestProbeClaudeProseSuccess(t *testing.T) {
-	withFakeClaude(t, `printf 'Current session: 22%% used \xc2\xb7 resets Sep 9 at 1:50am (America/Los_Angeles)\nCurrent week (all models): 3%% used \xc2\xb7 resets Sep 15 at 8pm (America/Los_Angeles)\n'`)
+	withFakeClaude(t, `printf 'Current session: 22%% used · resets Sep 9 at 1:50am (America/Los_Angeles)\nCurrent week (all models): 3%% used · resets Sep 15 at 8pm (America/Los_Angeles)\n'`)
 	result, err := ProbeClaudeProse(context.Background(), time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC), 5*time.Second)
 	if err != nil {
 		t.Fatalf("ProbeClaudeProse: %v", err)
@@ -469,7 +469,7 @@ func TestProbeClaudeProseSuccess(t *testing.T) {
 // binary, real home directory, or manual symlink is consulted.
 
 const fakeClaudeUsageScript = "#!/bin/sh\n" +
-	`printf 'Current session: 22%% used \xc2\xb7 resets Sep 9 at 1:50am (America/Los_Angeles)\nCurrent week (all models): 3%% used \xc2\xb7 resets Sep 15 at 8pm (America/Los_Angeles)\n'` + "\n"
+	`printf 'Current session: 22%% used · resets Sep 9 at 1:50am (America/Los_Angeles)\nCurrent week (all models): 3%% used · resets Sep 15 at 8pm (America/Los_Angeles)\n'` + "\n"
 
 // isolateClaudeDiscovery points HOME at an empty temp home, PATH at an empty
 // directory (the restricted-helper shape), and the probe at the bare name

@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import classify_diff as DIFF
 import review_record as REVIEW
 import doc_scope as SCOPE
+import reuse_pr_checks as REUSE
 
 
 def load(name, filename):
@@ -332,7 +333,7 @@ _SUPPORTED_EXPR_FUNCTIONS = {
     'endswith': 2,
 }
 _STATUS_CHECK_FUNCTIONS = frozenset({'always', 'cancelled', 'success', 'failure'})
-_SUPPORTED_EXPR_CONTEXTS = frozenset({'needs', 'github', 'matrix', 'steps', 'env', 'inputs', 'secrets', 'runner'})
+_SUPPORTED_EXPR_CONTEXTS = frozenset({'needs', 'github', 'matrix', 'steps', 'env', 'inputs', 'secrets', 'runner', 'job'})
 _SUPPORTED_EXPR_RUNNER_FIELDS = frozenset({'temp'})
 _GITHUB_KNOWN_RUNNER_FIELDS = frozenset({'name', 'os', 'arch', 'temp', 'tool_cache', 'debug', 'environment'})
 _GITHUB_KNOWN_CONTEXTS = frozenset({
@@ -1252,6 +1253,8 @@ def evaluate_github_expression(
                 raise ValueError(
                     f"unsupported GitHub secrets expression: '{'.'.join(node[1])}'"
                 )
+            if root_lower == 'job' and tuple(part.lower() for part in node[1]) != ('job', 'status'):
+                raise ValueError(f"unsupported GitHub job expression field: '{'.'.join(node[1])}'")
             if policy is not None and root_lower not in policy.allowed_contexts:
                 raise ValueError(
                     f'GitHub expression context {root!r} is not available in {workflow_key!r}'
@@ -1670,17 +1673,65 @@ class CIWorkflowPathTest(unittest.TestCase):
                 self.assertTrue(expression(condition, 'failure', 'true'))
                 self.assertFalse(expression(condition, cancelled=True))
 
-    def test_race_depends_on_go_checks_and_caps_parallelism_to_two_shards(self):
-        job = workflow_job('race')
-        self.assertIn('    needs: [classify, go_checks]\n', job)
-        self.assertIn('      max-parallel: 2\n', job)
-        self.assertIn('        shard: [0, 1]\n', job)
-        self.assertNotIn('shard_2:', job)
-        condition = re.search(r'^    if: (.+)$', job, re.M).group(1)
-        for status in ('failure', 'skipped', 'cancelled'):
+    def test_linux_race_runs_independently_through_the_shared_workflow(self):
+        job = parsed_workflow()['jobs']['race']
+        self.assertEqual(job['name'], 'Linux race')
+        self.assertEqual(job['needs'], ['classify', 'reuse_pr_checks'])
+        self.assertEqual(job['uses'], './.github/workflows/go-race.yml')
+        self.assertEqual(job['with'], {
+            'runner': 'ubuntu-latest', 'target_sha': '${{ github.sha }}', 'shards': '8', 'workers': '2',
+        })
+        for status in ('failure', 'skipped', 'cancelled', 'success'):
             with self.subTest(go_checks_result=status):
-                self.assertFalse(expression(condition, 'success', 'false', go_checks_result=status))
-                self.assertFalse(expression(condition, 'failure', 'true', go_checks_result=status))
+                self.assertTrue(expression(job['if'], 'success', 'false', go_checks_result=status))
+                self.assertTrue(expression(job['if'], 'failure', 'true', go_checks_result=status))
+
+        shared = parsed_workflow('go-race.yml')['jobs']
+        inventory, tests = shared['inventory'], shared['tests']
+        caller_name = job['name']
+        shard_names = tuple(
+            f"{caller_name} / {resolve_github_expression(tests['name'], {'matrix': {'shard': index}})}"
+            for index in range(int(job['with']['shards']))
+        )
+        ci_jobs = parsed_workflow()['jobs']
+        self.assertEqual(REUSE.REQUIRED_JOBS['ci.yml'], (
+            ci_jobs['go_checks'].get('name', 'go_checks'),
+            *shard_names,
+            ci_jobs['desktop'].get('name', 'desktop'),
+        ))
+        self.assertEqual(tests['needs'], 'inventory')
+        self.assertEqual(inventory['runs-on'], '${{ inputs.runner }}')
+        self.assertEqual(tests['runs-on'], '${{ inputs.runner }}')
+        self.assertEqual(tests['strategy'], {
+            'fail-fast': 'false', 'matrix': {'shard': '${{ fromJSON(needs.inventory.outputs.indices) }}'},
+        })
+        for item in (inventory, tests):
+            checkout = named_step(item, 'Check out exact target')
+            self.assertEqual(checkout['uses'], 'actions/checkout@v4')
+            self.assertEqual(checkout['with'], {
+                'ref': '${{ inputs.target_sha }}', 'fetch-depth': '0', 'persist-credentials': 'false',
+            })
+            identity = named_step(item, 'Require exact target SHA')
+            self.assertEqual(identity['env'], {'EVENT_SHA': '${{ github.sha }}', 'TARGET_SHA': '${{ inputs.target_sha }}'})
+            self.assertEqual(identity['run'].rstrip(), '\n'.join((
+                '[[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]',
+                'test "$EVENT_SHA" = "$TARGET_SHA"',
+                'test "$(git rev-parse HEAD)" = "$TARGET_SHA"',
+                'test "$(git cat-file -t "$TARGET_SHA")" = commit',
+            )))
+            self.assertEqual(named_step(item, 'Require an arm64 macOS runner')['run'], 'test "$(uname -m)" = arm64')
+            self.assertEqual(named_step(item, 'Set up Go')['with'], {'go-version-file': 'go.mod', 'cache': 'true'})
+        install = named_step(tests, 'Install shells for Linux race tests')
+        self.assertEqual(install, {
+            'name': 'Install shells for Linux race tests',
+            'if': "${{ runner.os == 'Linux' }}",
+            'timeout-minutes': '5',
+            'run': 'sudo apt-get update\nsudo apt-get install -y --no-install-recommends fish zsh\n'
+                   'command -v fish\ncommand -v zsh\n',
+        })
+        self.assertLess(tests['steps'].index(install), tests['steps'].index(
+            named_step(tests, 'Run and reconcile race shard'),
+        ))
 
     def _run_verify_step(self, needs):
         settings = workflow_run_settings('verify', 'Require applicable verification', needs=needs)
@@ -1742,136 +1793,139 @@ class CIWorkflowPathTest(unittest.TestCase):
         return True, conclusion, code
 
     def test_race_shard_outputs_map_one_to_one_from_step_to_job_to_verify(self):
-        race_job = workflow_job('race')
-        shard_match = re.search(r'^        shard:\s*\[([^\]]+)\]\s*$', race_job, re.M)
-        self.assertIsNotNone(shard_match)
-        shards = [item.strip().strip("'\"") for item in shard_match.group(1).split(',') if item.strip()]
-        self.assertEqual(shards, ['0', '1'])
+        shared = parsed_workflow('go-race.yml')
+        shard_ids = [f'shard_{i}' for i in range(8)]
+        inventory, tests = shared['jobs']['inventory'], shared['jobs']['tests']
+        plan_step = named_step(inventory, 'List and partition race tests')
+        self.assertEqual(plan_step.get('id'), 'plan')
+        self.assertEqual(plan_step['env'], {'SHARDS': '${{ inputs.shards }}', 'WORKERS': '${{ inputs.workers }}'})
+        self.assertEqual(inventory['outputs'], {
+            'indices': '${{ steps.plan.outputs.indices }}',
+            **{key: f'${{{{ steps.plan.outputs.{key} }}}}' for key in shard_ids},
+        })
+        race_step = named_step(tests, 'Run and reconcile race shard')
+        self.assertEqual(race_step['id'], 'tests')
+        self.assertEqual(race_step['env'], {
+            'SHARD': '${{ matrix.shard }}', 'WORKERS': '${{ inputs.workers }}',
+            'RACE_PLAN': "${{ needs.inventory.outputs[format('shard_{0}', matrix.shard)] }}",
+        })
+        self.assertEqual(tests['outputs'], {key: f'${{{{ steps.tests.outputs.{key} }}}}' for key in shard_ids})
+        self.assertEqual(shared['on']['workflow_call']['outputs'], {
+            key: {'value': f'${{{{ jobs.tests.outputs.{key} }}}}'} for key in shard_ids
+        })
+        ci = parsed_workflow()['jobs']
+        self.assertEqual(ci['go_checks']['outputs'], {'mac_race': '${{ steps.mac_race.outputs.mac_race }}'})
 
-        race_step = workflow_step('race', 'Race test package shard')
-        step_id = re.search(r'^        id:\s*(\S+)\s*$', race_step, re.M).group(1)
-        race_step_env = workflow_mapping(race_step, 'env', indent=8)
-        self.assertEqual(race_step_env.get('SHARD'), '${{ matrix.shard }}')
-
-        race_outputs = workflow_mapping(race_job, 'outputs', indent=4)
-        self.assertEqual(
-            race_outputs,
-            {f'shard_{s}': f'${{{{ steps.{step_id}.outputs.shard_{s} }}}}' for s in shards},
-        )
-
-        verify_env = named_step(parsed_workflow()['jobs']['verify'], 'Require applicable verification')['env']
-        expected_verify_env = {
-            'CLASSIFY_RESULT': '${{ needs.classify.result }}',
-            'DOCS_ONLY': '${{ needs.classify.outputs.docs_only }}',
-            'DOCUMENTATION_RESULT': '${{ needs.documentation.result }}',
-            'PORTABLE_RESULT': '${{ needs.portable.result }}',
-            'GO_CHECKS_RESULT': '${{ needs.go_checks.result }}',
-            'RACE_RESULT': '${{ needs.race.result }}',
-            'RACE_SHARD_0': '${{ needs.race.outputs.shard_0 }}',
-            'RACE_SHARD_1': '${{ needs.race.outputs.shard_1 }}',
-        }
-        self.assertEqual(verify_env, expected_verify_env)
-
-        # Exercise the workflow, Makefile and test runner together, without running Go tests.
-        module = 'github.com/kitdine/agent-deck'
-        cli = f'{module}/cmd/agentdeck'
-        backup = f'{module}/internal/backup'
-        store = f'{module}/internal/store'
-        usage = f'{module}/internal/usage'
-        race_args = 'test -mod=vendor -count=1 -v -race -p 1'
-        expected_calls = {
-            '0': [f'{race_args} -timeout=75m {cli} {store}'],
-            '1': [f'{race_args} -timeout=30m {backup}', f'{race_args} -timeout=45m {usage}'],
-        }
-        step_outputs_by_shard = {}
-        with tempfile.TemporaryDirectory() as temp, interfering_host_bash_env(temp):
-            bin_dir = Path(temp) / 'bin'
-            bin_dir.mkdir()
-            go_stub = bin_dir / 'go'
-            go_stub.write_text(
-                '#!/usr/bin/env bash\n'
-                'if [[ "$1" == "env" && "$2" == "GOCACHE" ]]; then\n'
-                '  echo "/tmp/stub-gocache"\n'
-                '  exit 0\n'
-                'fi\n'
-                'if [[ "$1" == "list" ]]; then\n'
-                f'  printf "%s\\n" {cli} {backup} {store} {usage}\n'
-                '  exit 0\n'
-                'fi\n'
-                'if [[ "$1" == "test" ]]; then\n'
-                '  printf "%s\\n" "$*" >> "$GO_CALLS"\n'
-                '  for arg in "$@"; do\n'
-                '    if [[ "$arg" == "$FAIL_PACKAGE" ]]; then exit 7; fi\n'
-                '  done\n'
-                '  exit 0\n'
-                'fi\n'
-                'exit 1\n'
-            )
-            go_stub.chmod(0o755)
-            calls_file = Path(temp) / 'go_calls'
-            out_file = Path(temp) / 'github_output'
-
-            def run_shard(shard, fail_package=''):
-                calls_file.write_text('')
-                out_file.write_text('')
-                settings = workflow_run_settings(
-                    'race', 'Race test package shard', contexts={'matrix': {'shard': shard}},
-                )
-                runner_env = {
-                    'PATH': str(bin_dir) + os.pathsep + os.environ.get('PATH', os.defpath),
-                    'GITHUB_OUTPUT': str(out_file),
-                    'GO_CALLS': str(calls_file),
-                    'FAIL_PACKAGE': fail_package,
-                }
-                completed = run_workflow_script(settings, workspace=ROOT, runner_env=runner_env)
-                self.assertEqual(calls_file.read_text().splitlines(), expected_calls[shard])
-                return completed
-
-            for shard in shards:
-                completed = run_shard(shard)
-                self.assertEqual(completed.returncode, 0, completed.stderr)
-                parsed = dict(line.split('=', 1) for line in out_file.read_text().splitlines() if '=' in line)
-                self.assertEqual(parsed, {f'shard_{shard}': 'success'})
-                step_outputs_by_shard[shard] = parsed
-
-            for failed_package in (backup, usage):
-                with self.subTest(failed_package=failed_package):
-                    completed = run_shard('1', failed_package)
-                    self.assertNotEqual(completed.returncode, 0)
-                    self.assertEqual(out_file.read_text(), '')
-
-        def evaluate_with_completed_shards(completed_shards):
-            merged_step_outputs = {}
-            for shard in completed_shards:
-                merged_step_outputs.update(step_outputs_by_shard[shard])
-            step_ctx = {'steps': {step_id: {'outputs': merged_step_outputs}}}
-            evaluated_race_outputs = {
-                key: resolve_github_expression(
-                    expr,
-                    step_ctx,
-                    workflow_key='jobs.<job_id>.outputs.<output_id>',
-                )
-                for key, expr in race_outputs.items()
+        def evaluate_completed(completed_shards, mac_race):
+            step_context = {'steps': {'tests': {'outputs': {key: 'success' for key in completed_shards}}}}
+            race_outputs = {
+                key: resolve_github_expression(expr, step_context, workflow_key='jobs.<job_id>.outputs.<output_id>')
+                for key, expr in tests['outputs'].items()
             }
             needs = {
                 'classify': {'result': 'success', 'outputs': {'docs_only': 'false'}},
                 'documentation': {'result': 'success'},
                 'portable': {'result': 'success'},
-                'go_checks': {'result': 'success'},
-                'race': {'result': 'success', 'outputs': evaluated_race_outputs},
+                'go_checks': {'result': 'success', 'outputs': {'mac_race': mac_race}},
+                'race': {'result': 'success', 'outputs': race_outputs},
             }
             return self._run_verify_via_workflow(needs)
 
-        will_run, conclusion, code = evaluate_with_completed_shards(['0', '1'])
-        self.assertTrue(will_run)
-        self.assertEqual(conclusion, 'success')
-        self.assertEqual(code, 0)
-        for subset in (['0'], ['1'], []):
-            with self.subTest(completed_shards=subset):
-                will_run, conclusion, code = evaluate_with_completed_shards(subset)
-                self.assertTrue(will_run)
+        self.assertEqual(evaluate_completed(shard_ids, 'success'), (True, 'success', 0))
+        for missing in shard_ids:
+            with self.subTest(missing=missing):
+                launched, conclusion, code = evaluate_completed([key for key in shard_ids if key != missing], 'success')
+                self.assertTrue(launched)
                 self.assertEqual(conclusion, 'failure')
                 self.assertNotEqual(code, 0)
+        for missing_mac in ('', 'skipped', 'failure'):
+            with self.subTest(mac_race=missing_mac):
+                launched, conclusion, code = evaluate_completed(shard_ids, missing_mac)
+                self.assertTrue(launched)
+                self.assertEqual(conclusion, 'failure')
+                self.assertNotEqual(code, 0)
+
+    def test_release_native_steps_keep_failure_propagation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            preflight = Path(temporary) / 'release-preflight.yml'
+            preflight.write_text((ROOT / '.github/workflows/release-preflight.yml').read_text())
+            checked = subprocess.run(
+                ['ruby', str(ROOT / 'scripts/check-release-preflight-workflows.rb'), str(preflight),
+                 str(ROOT / '.github/workflows/release.yml')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_release_evidence_requires_all_three_race_shards_and_both_preflight_jobs(self):
+        filename = 'release-preflight.yml'
+        jobs = parsed_workflow(filename)['jobs']
+        self.assertEqual(jobs['race'], {
+            'name': 'Release race', 'uses': './.github/workflows/go-race.yml',
+            'with': {'runner': 'macos-26', 'target_sha': '${{ inputs.target_sha }}', 'shards': '3', 'workers': '2'},
+        })
+        self.assertEqual(named_step(jobs['preflight'], 'Run technical preflight')['run'],
+                         'make release-verify-without-race')
+        evidence = jobs['evidence']
+        self.assertEqual(evidence['needs'], ['preflight', 'desktop', 'race'])
+        self.assertEqual(_normalize_github_expression(evidence['if']), '!cancelled()')
+        self.assertNotIn('continue-on-error', evidence)
+        self.assertEqual([step['name'] for step in evidence['steps']], [
+            'Require complete preflight results', 'Check out exact target', 'Require exact target SHA',
+            'Require an arm64 runner', 'Set up Go', 'Build and verify candidate artifacts',
+            'Write preflight evidence manifest', 'Upload preflight evidence',
+        ])
+        for name, job in jobs.items():
+            for step in job.get('steps', []):
+                self.assertNotIn('continue-on-error', step)
+                if name != 'evidence':
+                    self.assertNotIn('actions/upload-artifact', step.get('uses', ''))
+                    self.assertNotIn('release-preflight-manifest.rb create', step.get('run', ''))
+        for step in evidence['steps']:
+            self.assertNotIn('if', step)
+        required = evidence['steps'][0]
+        self.assertEqual(required['env'], {
+            'PREFLIGHT_RESULT': '${{ needs.preflight.result }}',
+            'DESKTOP_RESULT': '${{ needs.desktop.result }}',
+            'RACE_RESULT': '${{ needs.race.result }}',
+            **{f'RACE_SHARD_{i}': f'${{{{ needs.race.outputs.shard_{i} }}}}' for i in range(3)},
+        })
+        markers = {f'shard_{i}': 'success' for i in range(3)}
+        needs = {'preflight': {'result': 'success'}, 'desktop': {'result': 'success'},
+                 'race': {'result': 'success', 'outputs': markers}}
+
+        def gate():
+            return run_workflow_script(workflow_run_settings(
+                'evidence', required['name'], needs=needs, filename=filename,
+            )).returncode
+
+        self.assertTrue(evaluate_workflow_if(evidence['if'], needs))
+        self.assertFalse(evaluate_workflow_if(evidence['if'], needs, cancelled=True))
+        self.assertEqual(gate(), 0)
+        for job in needs.values():
+            for status in ('failure', 'cancelled', 'skipped'):
+                with mock.patch.dict(job, {'result': status}):
+                    self.assertNotEqual(gate(), 0)
+        for marker in markers:
+            with self.subTest(missing=marker), mock.patch.dict(markers, {marker: ''}):
+                self.assertNotEqual(gate(), 0)
+
+    def test_local_release_and_verify_aggregates_differ_from_ci_only_by_race(self):
+        def commands(target):
+            return subprocess.check_output(
+                ['make', '-n', 'BUILD_TIME=2000-01-01 00:00:00', target], cwd=ROOT, text=True,
+            ).splitlines()
+
+        for target in ('verify', 'release-verify'):
+            with self.subTest(target=target):
+                full = commands(target)
+                races = [line for line in full if 'scripts/run-go-test.sh -race -p 1' in line]
+                self.assertEqual(len(races), 1)
+                self.assertTrue(races[0].endswith(' ./...'))
+                self.assertEqual([line for line in full if line != races[0]], commands(f'{target}-without-race'))
+        release = commands('release-verify-without-race')
+        for script in ('check-widget-sandbox.sh', 'test-macos-widget-registration.sh',
+                       'test-macos-widget-acceptance.py', 'test-macos-distribution.sh', 'test-cask-migration.sh'):
+            self.assertTrue(any(f'scripts/{script}' in line for line in release), script)
 
     def test_verify_gate_structure_is_locked(self):
         lock_notice = '修改最终门禁结构、工作流顶层继承面、运行器、步骤或表达式需要同步更新本测试与评审'
@@ -1914,7 +1968,7 @@ class CIWorkflowPathTest(unittest.TestCase):
             len(set(verify_needs)),
             f'verify job needs 存在重复项 {verify_needs!r}；{lock_notice}',
         )
-        expected_needs = {'classify', 'documentation', 'portable', 'go_checks', 'race'}
+        expected_needs = {'classify', 'documentation', 'portable', 'reuse_pr_checks', 'go_checks', 'race'}
         self.assertEqual(
             set(verify_needs),
             expected_needs,
@@ -1950,10 +2004,11 @@ class CIWorkflowPathTest(unittest.TestCase):
             'DOCS_ONLY': '${{ needs.classify.outputs.docs_only }}',
             'DOCUMENTATION_RESULT': '${{ needs.documentation.result }}',
             'PORTABLE_RESULT': '${{ needs.portable.result }}',
+            'REUSABLE': '${{ needs.reuse_pr_checks.outputs.reusable }}',
             'GO_CHECKS_RESULT': '${{ needs.go_checks.result }}',
             'RACE_RESULT': '${{ needs.race.result }}',
-            'RACE_SHARD_0': '${{ needs.race.outputs.shard_0 }}',
-            'RACE_SHARD_1': '${{ needs.race.outputs.shard_1 }}',
+            'MAC_RACE_RESULT': '${{ needs.go_checks.outputs.mac_race }}',
+            **{f'RACE_SHARD_{i}': f'${{{{ needs.race.outputs.shard_{i} }}}}' for i in range(8)},
         }
         self.assertEqual(
             verify_env,
@@ -1962,15 +2017,16 @@ class CIWorkflowPathTest(unittest.TestCase):
         )
 
     def test_verify_requires_every_product_job_on_mixed_or_unknown_scope(self):
-        self.assertIn('    needs: [classify, documentation, portable, go_checks, race]\n', workflow_job('verify'))
+        self.assertIn('    needs: [classify, documentation, portable, reuse_pr_checks, go_checks, race]\n',
+                      workflow_job('verify'))
 
         def base_needs():
             return {
                 'classify': {'result': 'success', 'outputs': {'docs_only': 'false'}},
                 'documentation': {'result': 'success'},
                 'portable': {'result': 'success'},
-                'go_checks': {'result': 'success'},
-                'race': {'result': 'success', 'outputs': {'shard_0': 'success', 'shard_1': 'success'}},
+                'go_checks': {'result': 'success', 'outputs': {'mac_race': 'success'}},
+                'race': {'result': 'success', 'outputs': {f'shard_{i}': 'success' for i in range(8)}},
             }
 
         will_run, conclusion, code = self._run_verify_via_workflow(base_needs())
@@ -2168,6 +2224,230 @@ class CIWorkflowPathTest(unittest.TestCase):
         self.assertEqual(expression(runner, 'success', 'true'), 'ubuntu-latest')
         self.assertEqual(expression(runner, 'success', 'false'), 'macos-26')
         self.assertEqual(expression(runner, 'failure', 'true'), 'macos-26')
+
+    def test_pr_reuse_scope_permissions_and_inputs_are_locked(self):
+        for filename in ('ci.yml', 'cask-real-brew.yml'):
+            with self.subTest(workflow=filename):
+                workflow = parsed_workflow(filename)
+                jobs = workflow['jobs']
+                reuse = jobs['reuse_pr_checks']
+                self.assertEqual(workflow['permissions'], {'contents': 'read'})
+                self.assertEqual({name: job['permissions'] for name, job in jobs.items() if 'permissions' in job},
+                                 {'reuse_pr_checks': {'actions': 'read', 'contents': 'read'}})
+                self.assertEqual(runner_labels(reuse), ['ubuntu-latest'])
+                self.assertEqual(reuse.get('needs'), 'classify' if filename == 'ci.yml' else None)
+                self.assertEqual(reuse.get('timeout-minutes'), '5')
+                self.assertEqual(set(reuse['outputs']), {'reusable'})
+                self.assertIn('continue-on-error', reuse)
+                self.assertIs(_resolve_workflow_value(reuse.get('continue-on-error'),
+                                                      'jobs.<job_id>.continue-on-error'), True)
+                self.assertEqual(reuse['steps'], [
+                    {'name': 'Check out merge history', 'uses': 'actions/checkout@v4',
+                     'timeout-minutes': '1',
+                     'with': {'fetch-depth': '0', 'persist-credentials': 'false'}},
+                    {'name': 'Decide whether to reuse PR macOS checks', 'id': 'check',
+                     'timeout-minutes': '2',
+                     'env': {'GH_TOKEN': '${{ github.token }}', 'PUSH_BEFORE': '${{ github.event.before }}'},
+                     'run': f'python3 scripts/ci/reuse_pr_checks.py {filename}'},
+                ])
+                for event, ref, classify, docs, cancelled, eligible in (
+                    ('push', 'refs/heads/main', 'success', 'false', False, True),
+                    ('push', 'refs/heads/main', 'failure', 'true', False, True),
+                    ('push', 'refs/heads/main', 'success', 'true', False, filename != 'ci.yml'),
+                    ('push', 'refs/heads/main', 'success', 'false', True, False),
+                    ('push', 'refs/heads/release/v1', 'success', 'false', False, False),
+                    ('pull_request', 'refs/heads/main', 'success', 'false', False, False),
+                    ('workflow_dispatch', 'refs/heads/main', 'success', 'false', False, False),
+                ):
+                    with self.subTest(event=event, ref=ref, classify=classify, docs=docs, cancelled=cancelled):
+                        needs = {'classify': {'result': classify, 'outputs': {'docs_only': docs}}}
+                        contexts = {'github': {'event_name': event, 'ref': ref, 'run_attempt': '1'}}
+                        self.assertEqual(evaluate_workflow_if(reuse['if'], needs, cancelled=cancelled,
+                                                              contexts=contexts), eligible)
+
+    def test_full_main_rerun_skips_reuse_and_routes_to_macos(self):
+        ci = parsed_workflow()['jobs']
+        brew = parsed_workflow('cask-real-brew.yml')['jobs']
+        needs = {'classify': {'result': 'success', 'outputs': {'docs_only': 'false'}}}
+        github = {'event_name': 'push', 'ref': 'refs/heads/main', 'run_attempt': '2'}
+        for jobs, product in ((ci, 'desktop'), (brew, 'cask-real-brew')):
+            with self.subTest(product=product):
+                self.assertFalse(evaluate_workflow_if(jobs['reuse_pr_checks']['if'], needs,
+                                                      contexts={'github': github}))
+                upstream = dict(needs, reuse_pr_checks={'result': 'skipped', 'outputs': {}})
+                job = jobs[product]
+                self.assertTrue(evaluate_workflow_if(job['if'], upstream))
+                self.assertEqual(evaluate_github_expression(job['runs-on'], needs=upstream,
+                                                            workflow_key='jobs.<job_id>.runs-on'), 'macos-26')
+                if jobs is ci:
+                    self.assertTrue(evaluate_workflow_if(ci['go_checks']['if'], upstream))
+                    self.assertTrue(evaluate_workflow_if(ci['race']['if'], upstream))
+
+    def test_macos_routes_only_with_a_successful_affirmative_reuse_output(self):
+        ci = parsed_workflow()['jobs']
+        brew = parsed_workflow('cask-real-brew.yml')['jobs']
+        cask = brew['cask-real-brew']
+        self.assertEqual(ci['go_checks']['needs'], ['classify', 'reuse_pr_checks'])
+        self.assertEqual(ci['desktop']['needs'], ['classify', 'documentation', 'reuse_pr_checks'])
+        self.assertEqual(cask['needs'], 'reuse_pr_checks')
+        self.assertEqual(ci['portable']['needs'], 'classify')
+        self.assertEqual(ci['documentation']['needs'], 'classify')
+        self.assertEqual(_normalize_github_expression(ci['desktop']['if']), '!cancelled()')
+        self.assertEqual(_normalize_github_expression(cask['if']), '!cancelled()')
+        self.assertNotIn('needs.reuse_pr_checks.result', ci['go_checks']['if'])
+        for job, step in ((ci['desktop'], 'Reuse pull request desktop checks'),
+                          (cask, 'Reuse pull request cask checks')):
+            self.assertNotIn('needs.reuse_pr_checks.result', job['runs-on'])
+            self.assertNotIn('needs.reuse_pr_checks.result', named_step(job, step)['if'])
+        on_macos = _normalize_github_expression("runner.os == 'macOS'")
+        self.assertEqual([step['name'] for step in ci['desktop']['steps']
+                          if _normalize_github_expression(step.get('if') or '') == on_macos],
+                         ['Select the pinned Xcode', 'Set up Go', 'Build Swift targets and run Swift unit tests',
+                          'Build the app without publishing it', 'Check the widget sandbox boundary',
+                          'Check the Widget acceptance host offline', 'Check desktop refresh integration contract',
+                          'Check desktop distribution in isolation'])
+        self.assertEqual([_normalize_github_expression(step['if']) for step in cask['steps'][:-1]],
+                         [on_macos] * 5)
+        for scenario, job_status, outcome, conclusion, raw, eligible in (
+            ('completed', 'success', 'success', 'success', {'reusable': 'true'}, True),
+            ('declined', 'success', 'success', 'success', {'reusable': 'false'}, False),
+            ('empty output', 'success', 'success', 'success', {'reusable': ''}, False),
+            ('missing output', 'success', 'success', 'success', {}, False),
+            ('checkout failed', 'failure', 'skipped', 'skipped', {}, False),
+            ('step wrote then failed', 'failure', 'failure', 'failure', {'reusable': 'true'}, False),
+            ('failure with a softened conclusion', 'success', 'failure', 'success', {'reusable': 'true'}, False),
+            ('job timed out after the step', 'cancelled', 'success', 'success', {'reusable': 'true'}, False),
+            ('step skipped', 'success', 'skipped', 'skipped', {'reusable': 'true'}, False),
+        ):
+            for jobs, job in ((ci, ci['desktop']), (brew, cask)):
+                with self.subTest(scenario=scenario, workflow='ci' if jobs is ci else 'cask'):
+                    output = resolve_github_expression(
+                        jobs['reuse_pr_checks']['outputs']['reusable'],
+                        {'job': {'status': job_status}, 'steps': {
+                            'check': {'outcome': outcome, 'conclusion': conclusion, 'outputs': raw},
+                        }},
+                        workflow_key='jobs.<job_id>.outputs.<output_id>',
+                    )
+                    self.assertEqual(output, 'true' if eligible else 'false')
+                    needs = {
+                        'classify': {'result': 'success', 'outputs': {'docs_only': 'false'}},
+                        'reuse_pr_checks': {'result': 'success', 'outputs': {'reusable': output}},
+                    }
+                    if jobs is ci:
+                        self.assertEqual(evaluate_workflow_if(ci['go_checks']['if'], needs), not eligible)
+                        self.assertEqual(evaluate_workflow_if(ci['race']['if'], needs), not eligible)
+                        self.assertTrue(evaluate_workflow_if(ci['portable']['if'], needs))
+                        self.assertTrue(evaluate_workflow_if(ci['documentation']['if'], needs))
+                    self.assertTrue(evaluate_workflow_if(job['if'], needs))
+                    self.assertFalse(evaluate_workflow_if(job['if'], needs, cancelled=True))
+                    labels = evaluate_github_expression(job['runs-on'], needs=needs,
+                                                        workflow_key='jobs.<job_id>.runs-on')
+                    self.assertEqual(labels, 'ubuntu-latest' if eligible else 'macos-26')
+                    reuse_step = next(step for step in job['steps'] if step.get('name', '').startswith('Reuse '))
+                    self.assertEqual(evaluate_workflow_if(reuse_step['if'], needs, step_status='success'), eligible)
+
+    def test_product_jobs_and_steps_cannot_mask_failures(self):
+        ci = parsed_workflow()['jobs']
+        brew = parsed_workflow('cask-real-brew.yml')
+        self.assertNotIn('defaults', brew)
+        cask = brew['jobs']['cask-real-brew']
+        shared = parsed_workflow('go-race.yml')['jobs']
+        self.assertNotIn('continue-on-error', ci['race'])
+        for name, job in [('go_checks', ci['go_checks']), ('desktop', ci['desktop']),
+                          ('race inventory', shared['inventory']), ('race tests', shared['tests']),
+                          ('cask-real-brew', cask)]:
+            with self.subTest(job=name):
+                self.assertNotIn('continue-on-error', job)
+                self.assertNotIn('defaults', job)
+                for step in job['steps']:
+                    with self.subTest(step=step.get('name', step.get('uses'))):
+                        self.assertNotIn('continue-on-error', step)
+                        self.assertNotIn('shell', step)
+
+        expected_commands = (
+            (ci['go_checks'], {
+                'Go tests': 'GOCACHE="$(go env GOCACHE)" make test',
+                'Go vet': 'GOCACHE="$(go env GOCACHE)" make vet',
+                'Run native macOS race tests': 'GOCACHE="$(go env GOCACHE)" python3 scripts/ci/go_race_packages.py mac',
+            }),
+            (ci['desktop'], {
+                'Select the pinned Xcode': '\n'.join((
+                    'xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)',
+                    'if [[ -z $xcode ]]; then',
+                    '  echo "no Xcode 26 installation is available on this runner" >&2',
+                    '  ls -d /Applications/Xcode* >&2 || true',
+                    '  exit 1',
+                    'fi',
+                    'sudo xcode-select --switch "$xcode/Contents/Developer"',
+                    'xcodebuild -version',
+                )),
+                'Build Swift targets and run Swift unit tests': 'make test-macos-app',
+                'Build the app without publishing it': 'make build-macos-app',
+                'Check the widget sandbox boundary': 'make check-widget-sandbox',
+                'Check the Widget acceptance host offline': 'make check-macos-widget-acceptance',
+                'Check desktop refresh integration contract': '\n'.join((
+                    'if ! command -v rg >/dev/null 2>&1; then',
+                    '  brew install ripgrep',
+                    'fi',
+                    'make check-desktop-refresh-integration',
+                )),
+                'Check desktop distribution in isolation': 'make check-macos-distribution',
+            }),
+            (shared['inventory'], {
+                'List and partition race tests': '\n'.join((
+                    'export GOCACHE="$(go env GOCACHE)"',
+                    'args=(--shards "$SHARDS" --workers "$WORKERS")',
+                    'if [[ "$RUNNER_OS" == Linux ]]; then',
+                    '  args+=(--linux-ci)',
+                    'fi',
+                    'python3 scripts/ci/go_race_packages.py plan "${args[@]}"',
+                )),
+            }),
+            (shared['tests'], {
+                'Run and reconcile race shard':
+                    'GOCACHE="$(go env GOCACHE)" python3 scripts/ci/go_race_packages.py run "$SHARD" --workers "$WORKERS"',
+            }),
+            (cask, {
+                'Check cask fixture preparation': 'python3 -B scripts/test-cask-real-brew-fixture.py',
+                'Build the fixture App and widget': 'bash scripts/build-macos-app.sh',
+                'Exercise the real Homebrew installer':
+                    'bash scripts/test-cask-real-brew.sh --ci apps/macos/build/DerivedData/Build/Products/Debug/AgentDeck.app',
+            }),
+        )
+        for job, commands in expected_commands:
+            for step, expected in commands.items():
+                with self.subTest(command_step=step):
+                    self.assertEqual(named_step(job, step)['run'].rstrip('\n'), expected)
+        for step in ('Go tests', 'Go vet', 'Run native macOS race tests'):
+            self.assertNotIn('if', named_step(ci['go_checks'], step))
+        self.assertNotIn('if', named_step(shared['inventory'], 'List and partition race tests'))
+        self.assertNotIn('if', named_step(shared['tests'], 'Run and reconcile race shard'))
+
+    def test_verify_accepts_both_skipped_product_jobs_only_after_successful_reuse(self):
+        needs = {
+            'classify': {'result': 'success', 'outputs': {'docs_only': 'false'}},
+            'documentation': {'result': 'success'},
+            'portable': {'result': 'success'},
+            'reuse_pr_checks': {'result': 'success', 'outputs': {'reusable': 'true'}},
+            'go_checks': {'result': 'skipped'},
+            'race': {'result': 'skipped', 'outputs': {}},
+        }
+        self.assertEqual(self._run_verify_via_workflow(needs), (True, 'success', 0))
+        for name, bad in (
+            ('reuse_pr_checks', {'result': 'success', 'outputs': {}}),
+            ('reuse_pr_checks', {'result': 'success', 'outputs': {'reusable': 'false'}}),
+            ('go_checks', {'result': 'success'}),
+            ('race', {'result': 'success'}),
+            *((name, {'result': status, 'outputs': {'reusable': 'false'}})
+              for name in ('reuse_pr_checks', 'documentation', 'portable', 'go_checks', 'race')
+              for status in ('failure', 'cancelled')),
+            ('reuse_pr_checks', {'result': 'skipped', 'outputs': {}}),
+        ):
+            with self.subTest(name=name, bad=bad), mock.patch.dict(needs, {name: bad}):
+                will_run, conclusion, code = self._run_verify_via_workflow(needs)
+                self.assertTrue(will_run)
+                self.assertEqual(conclusion, 'failure')
+                self.assertNotEqual(code, 0)
 
     def test_inventory_reports_archived_findings_and_blocks_live_findings(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -3316,6 +3596,7 @@ class GitHubExpressionEvaluatorTest(unittest.TestCase):
 
         full_contexts = {
             'github': {'event_name': 'push'},
+            'job': {'status': 'success'},
             'matrix': {'val': 'mat'},
             'steps': {'s1': {'outputs': {'val': 'stp'}}},
             'env': {'VAL': 'envval'},
@@ -3326,6 +3607,7 @@ class GitHubExpressionEvaluatorTest(unittest.TestCase):
         full_needs = {'prep': {'result': 'success', 'outputs': {'val': 'needval'}}}
         context_probe_expr = {
             'github': 'github.event_name',
+            'job': 'job.status',
             'needs': 'needs.prep.outputs.val',
             'matrix': 'matrix.val',
             'steps': 'steps.s1.outputs.val',
@@ -3334,7 +3616,7 @@ class GitHubExpressionEvaluatorTest(unittest.TestCase):
             'secrets': 'secrets.TOKEN',
             'runner': 'runner.temp',
         }
-        always_rejected_context_probes = ('runner.os', 'runner', 'strategy.fail-fast', 'vars.FOO', 'job.status')
+        always_rejected_context_probes = ('runner.os', 'runner', 'strategy.fail-fast', 'vars.FOO', 'job.unknown')
 
         # Behaviorally verify every row driven strictly by expected_policies (not _WORKFLOW_KEY_EVAL_POLICIES).
         for key, (exp_ctxs, exp_fns, exp_result_type, exp_allow_expr) in expected_policies.items():
@@ -3362,7 +3644,7 @@ class GitHubExpressionEvaluatorTest(unittest.TestCase):
                             step_status=step_st,
                         )
                         self.assertIsNotNone(res)
-                        if ctx_name in ('secrets', 'runner'):
+                        if ctx_name in ('job', 'secrets', 'runner'):
                             omitted = {k: v for k, v in full_contexts.items() if k != ctx_name}
                             with self.assertRaises(ValueError):
                                 _resolve_workflow_value(
@@ -3820,7 +4102,7 @@ class GitHubExpressionEvaluatorTest(unittest.TestCase):
         for unmodeled_expr, ctx in (
             ('vars.FLAG', {'vars': {'FLAG': '1'}}),
             ('strategy.fail-fast', {'strategy': {'fail-fast': True}}),
-            ('job.status', {'job': {'status': 'success'}}),
+            ('job.unknown', {'job': {'unknown': 'success'}}),
             ('jobs.a.result', {'jobs': {'a': {'result': 'success'}}}),
             ('runner_os.x', {'runner_os': 'Windows'}),
         ):

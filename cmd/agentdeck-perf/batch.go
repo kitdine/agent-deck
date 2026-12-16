@@ -148,7 +148,7 @@ func sourceBinding(home string) (string, error) {
 			}
 			rel, _ := filepath.Rel(home, path)
 			lines = append(lines, fmt.Sprintf("%s:%d:%d:%d:%d:%d", filepath.ToSlash(rel), stat.Dev, stat.Ino, info.Size(),
-				info.ModTime().UnixNano(), stat.Ctimespec.Sec*1_000_000_000+stat.Ctimespec.Nsec))
+				info.ModTime().UnixNano(), sourceChangeTime(stat)))
 			return nil
 		})
 		if err != nil {

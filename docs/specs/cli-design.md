@@ -1,7 +1,7 @@
 ---
 status: active
-version: 51
-updated: 2026-12-15
+version: 52
+updated: 2026-12-16
 created: 2026-07-14
 ---
 
@@ -28,9 +28,9 @@ subscription quota. Provider and credential management, `run`, `shell`, and
 the attribution Hooks remain Codex and Claude only; see Provider and
 Credential Management.
 
-The first release targets macOS users. Core packages must remain portable so
-that Windows and Linux adapters can be added later without changing domain
-contracts.
+AgentDeck releases target macOS. The Go module builds for Linux amd64 and
+arm64, and portable Go tests run on Linux amd64. Keep platform adapters
+separate from domain contracts.
 
 ## Goals
 
@@ -549,9 +549,12 @@ performs no network access and no uploads.
 
 A manual GitHub Actions preflight (`.github/workflows/release-preflight.yml`)
 accepts an exact pushed commit SHA and an isolated-real-state evidence ID. It
-runs aggregate `make release-verify`, builds and verifies commit-bound candidate
-artifacts, and uploads evidence without publishing a tag or release. A
-successful preflight does not select RC or stable publication.
+runs the checks from `make release-verify`, with the full race suite split into
+three parallel arm64 macOS shards and the other checks in
+`make release-verify-without-race`. Once those checks and the desktop
+preflight pass, it builds and verifies commit-bound candidate artifacts and
+uploads evidence without publishing a tag or release. A successful preflight
+does not select RC or stable publication.
 
 A GitHub Actions release workflow (`.github/workflows/release.yml`) triggers on
 pushed `v*` tags and rejects a tag unless that exact commit SHA has successful
@@ -568,8 +571,8 @@ it resolves to `GITHUB_SHA`, and supplies the extracted message through
 `gh release create --notes-file`. It does not use `--notes-from-tag`, because
 tag-event checkout may leave the public local tag ref pointing at the peeled
 commit and make GitHub CLI fall back to that commit message. The release job
-needs only `contents: write` permission. A separate minimal CI workflow runs
-`make verify` on pushes and pull requests. Pushing tags and publishing releases
+needs only `contents: write` permission. A separate CI workflow verifies pull
+requests and integration-branch pushes. Pushing tags and publishing releases
 remain explicitly authorized manual decisions; the workflow only automates the
 mechanics after a tag is pushed.
 
@@ -2134,6 +2137,11 @@ Retention does not cause unchanged files to be opened in later routine scans.
 The session search index continues to remove text and metadata when the last
 physical representation of its source disappears.
 
+Using two spellings for the same home directory, such as a symlink and its
+target, can register the same source and session twice. The first scan under
+the second path can count previously skipped malformed lines again. Routine
+scans do not consolidate these registrations.
+
 Each inventory classifies paths as added, appended, mutated, or removed. Normal
 scan and watch pass only classified paths to the content scanner; an unchanged
 historical file is not opened. Processing and checkpointing use the same stable
@@ -2777,12 +2785,22 @@ The `usage.sessions` envelope preserves applicable coverage even when
 `data` is `[]`. Non-Codex rows omit `session_tree`; envelope, pagination and
 desktop wire versions retain their existing formats.
 
-The rollout and session parser versions trigger re-reads in the existing
-database layout. An older binary can read the same database with its former
-per-session semantics, including parent-anchored Guardian amounts in the
-requester's own usage. Older writes can republish that attribution. The
-current scanner replaces the affected projections when it re-reads the
-sources, with partial coverage for temporarily unreadable sources.
+On upgrade from v0.9.0, the first usage and session scans reread present
+Codex rollouts in full, including compressed files. The usage parser advances
+from 10 to 16 and the Codex session parser from 6 to 7. Accepted native
+`token_usage_record` rows do not increment `ignored_non_usage`. A legacy
+delta is redundant when native responses provably cover its entire cumulative
+interval. Partial overlap alone cannot establish a remainder. Reprocessing
+corrects proven duplicates in place. Frozen deltas from sources deleted or
+moved before the first upgraded scan can remain in totals.
+
+A build limited to core schema 40 cannot open the migrated core. Where
+database formats permit access, older readers can count a Guardian subtotal
+as the requester's own usage. Older writers can restore inherited copies,
+mix parent and child usage or omit parent-only Guardian calls. Alternating
+writers can alternate the published attribution. After switching back to
+the current build, rescan both indexes. Temporarily unreadable sources keep
+their previous results with partial coverage.
 
 ### Session Origin Classification
 
@@ -3572,6 +3590,13 @@ account is void. Files larger than 8 MiB, unreadable or malformed files, files w
 neither object, and an environment that sets `CLAUDE_CONFIG_DIR` make the local
 source unavailable.
 
+Claude's shared session and all-model weekly lines accept an optional
+progress segment between usage and reset time, respectively `1h 3m of 5h`
+and `day 4 of 7` for example. Session progress requires hours and minutes
+within five hours. Weekly progress accepts days 1 through 7. Either line
+can omit progress. Progress affects neither the percentage nor the reset
+time. An unrecognized shared line shape still yields `shape_invalid`.
+
 - **Schedule.** The desktop checks the local file every 30 seconds; a change event
   for that file, debounced by one second, refreshes from the file only. Background
   `/usage` also requires a confirmed identity and no failure backoff, and runs when
@@ -4111,8 +4136,15 @@ An existing empty root is committed at mode `0700`; a failed restore restores
 its original mode and reports a failed permission rollback. A failed restore
 removes only state and key material created by that restore.
 
-A build that supports only core schema 40 refuses a core schema 41 database
-or backup. The separate session database retains its own schema version 1,
+With `--include-sessions`, the source session database is opened read-only
+at the literal path under the selected state directory. A name containing
+`%41` cannot redirect that read to a directory containing `A` instead.
+An absent session database is left absent.
+
+A build limited to core schema 40 cannot open a schema 41 core database
+or restore an archive containing one. `backup inspect` can still succeed.
+Check `data.database_schemas` before restoring.
+The separate session database retains its own schema version 1,
 which cannot protect a schema 41 state root from an older session writer.
 Before any new-version App, CLI, or background process first opens the state
 database, run `agentdeck backup create ./pre-upgrade.adb` with the current
@@ -4121,8 +4153,14 @@ older CLI. Check the archive with
 upgrade, confirm that `data.database_schemas["agentdeck.sqlite3"]` is 40.
 Follow the [manual's backup steps](cli-manual.md#升级前备份与退回) with the
 older CLI that normally opens the data and the same `--state-dir` if you
-specify one, choosing any `--include-sessions` before creating the archive
-because the schema check confirms the database format alone.
+specify one. If the state path contains `%`, omit `--include-sessions` when
+backing up the core with v0.9.0. It can read sessions from `runA` instead
+of `run%41`, which the core schema check cannot detect.
+
+An in-place upgrade keeps the existing session index and needs no rebuild.
+After restoring a core-only archive, reapply any `session exclude` rules and
+run `agentdeck session rebuild` to index the original logs. Old session
+checkpoints and content no longer available in the logs cannot be recovered.
 
 Use compatible writers for the same state root. Prefer a build that still
 supports core schema 41. If an older build is required, restore the selected
@@ -4780,6 +4818,12 @@ held, the foreground scan reports that lock's classified `state_busy` details
 instead of an unclassified worker-startup timeout. This fallback inspects the
 lock read-only after the socket wait; it does not acquire or remove it.
 
+A new lock is published atomically from the same directory only after its
+owner record is complete. An interruption before publication leaves no new
+lock at the final name. Empty or incomplete locks left by older writers or
+power loss stay in place until an operator confirms no owner remains and
+performs manual recovery.
+
 `agentdeck doctor` reports `state_lock` and `scan_lock` independently and
 in that order. `lock_live` is a retry warning; `lock_legacy` is a warning
 with manual prerequisite `prereq_legacy_lock_removal` only after ownership
@@ -5095,6 +5139,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 52 | 2026-12-16 | Clarifies Codex replay, interval deduplication and downgrade limits, repeated home paths, atomic lock publication, Claude quota progress, literal session backup paths and Linux build scope. |
 | 51 | 2026-12-15 | Documents model identity evidence and how it appears in invocation details, usage reports, the menu bar and Trust Widgets. Defines catalog-age confirmation, update attempts, health and publication behavior. |
 | 50 | 2026-12-15 | Adds core schema 41 and the independent session proof column, allows a verified clean Antigravity rewrite to protect a later torn append across the two indexes, preserves local checkpoints through migration and portable backup, and documents proof refusal, read accounting, state-path stability, downgrade, directional serving recovery, and the menu bar's current-round skipped-record count. |
 | 49 | 2026-12-11 | Defines six macOS Widget kinds and 17 kind/size combinations: four Quota sizes with a three-client Extra Large, and an independent Extra Large Client comparison. Preserves readable quota windows and legacy settings, defines the missing-second-client Large fallback, and distinguishes zero, missing data, partial amounts and pricing coverage in a single v1 publication. Records the typography, progress tracks, age and per-kind reload rules; real WidgetKit host acceptance remains at RC. |

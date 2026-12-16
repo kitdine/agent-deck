@@ -315,7 +315,7 @@ func TestAntigravityProofExcludeWaitsForBorrow(t *testing.T) {
 		start := time.Now()
 		err := run(excludeArgs(state), nil, &bytes.Buffer{})
 		var busy *store.ErrLockContention
-		if !errors.Is(err, store.ErrStateBusy) || !errors.As(err, &busy) || busy.Resource != "scan" || busy.Reason != string(store.LockReasonLive) {
+		if !errors.Is(err, store.ErrStateBusy) || !errors.As(err, &busy) || busy.Resource != "scan" || busy.Reason != expectedHeldLockReason() {
 			t.Fatalf("exclude must time out on the borrower's scan lock, got %v", err)
 		}
 		if time.Since(start) < 5*time.Second {

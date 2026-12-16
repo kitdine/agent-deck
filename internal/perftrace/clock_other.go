@@ -1,4 +1,4 @@
-//go:build !darwin
+//go:build !darwin && !linux
 
 package perftrace
 
@@ -9,8 +9,7 @@ const ClockName = "process_monotonic"
 
 var processStart = time.Now()
 
-// Now returns a process-local monotonic time; only darwin traces are comparable
-// across processes.
+// Now returns a process-local monotonic time.
 func Now() int64 { return int64(time.Since(processStart)) }
 
 type resources struct{ maxRSSBytes, userNS, sysNS int64 }

@@ -25,6 +25,30 @@ def reject_text(text, rejected, context)
   raise("#{context} must not contain #{rejected.inspect}") if text.include?(rejected)
 end
 
+def require_native_checks(job, name, required_steps)
+  raise "#{name} must run on macos-26" unless job.fetch("runs-on") == "macos-26"
+  %w[if continue-on-error defaults].each do |key|
+    raise "#{name} must not override #{key}" if job.key?(key)
+  end
+  raise "#{name} required steps changed" unless job.fetch("steps").map { |entry| entry["name"] } == required_steps
+  job.fetch("steps").each do |entry|
+    %w[if continue-on-error shell].each do |key|
+      raise "#{name} step #{entry['name']} must not override #{key}" if entry.key?(key)
+    end
+  end
+  checkout = step(job, "Check out exact target")
+  raise "#{name} checkout must use target_sha and discard credentials" unless
+    checkout["uses"] == "actions/checkout@v4" &&
+    checkout["with"] == {"ref" => "${{ inputs.target_sha }}", "fetch-depth" => 0, "persist-credentials" => false}
+  setup = step(job, "Set up Go")
+  raise "#{name} must use the pinned Go toolchain and cache" unless
+    setup["uses"] == "actions/setup-go@v5" && setup["with"] == {"go-version-file" => "go.mod", "cache" => true}
+end
+
+def require_run(job, name, command)
+  raise "#{name} must run the approved command" unless step(job, name).fetch("run").strip == command.strip
+end
+
 trigger = workflow_trigger(preflight)
 raise "preflight must be manual workflow_dispatch only" unless trigger.is_a?(Hash) && trigger.keys == ["workflow_dispatch"]
 
@@ -37,32 +61,64 @@ end
 
 raise "preflight default permissions must be contents: read" unless preflight.dig("permissions", "contents") == "read"
 raise "preflight must not receive write permissions" if File.read(preflight_path).match?(/\bwrite\b/)
+raise "preflight must not override workflow shell defaults" if preflight.key?("defaults")
 
 desktop = preflight.fetch("jobs").fetch("desktop")
-raise "the desktop preflight needs the macOS 26 runner" unless desktop.fetch("runs-on") == "macos-26"
-desktop_run = step(desktop, "Build and package the desktop candidate").fetch("run")
-%w[make\ build-macos-release make\ package-macos-app AGENTDECK_SKIP_NOTARIZATION=1 APP_BUILD_NUMBER="$GITHUB_RUN_NUMBER"].each do |expected|
-  raise "desktop preflight must contain #{expected.inspect}" unless desktop_run.include?(expected)
-end
-raise "the desktop preflight must not sign with a release identity" if desktop_run.include?("MACOS_SIGN_IDENTITY")
-
 job = preflight.fetch("jobs").fetch("preflight")
-# The aggregate this job runs audits the macOS 26 desktop surfaces, so it needs
-# that SDK. The pin was macos-15 while the job validated the CLI alone.
-raise "preflight must run on macos-26" unless job.fetch("runs-on") == "macos-26"
+require_native_checks(job, "preflight", [
+  "Check out exact target", "Require exact target SHA", "Require an arm64 runner", "Set up Go",
+  "Install fish", "Run technical preflight"
+])
+require_native_checks(desktop, "desktop", [
+  "Check out exact target", "Require exact target SHA", "Select the pinned Xcode", "Set up Go",
+  "Run Swift tests and the widget sandbox gate", "Build and package the desktop candidate"
+])
+identity = <<~'SH'
+  [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+  test "$EVENT_SHA" = "$TARGET_SHA"
+  test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+SH
+require_run(desktop, "Require exact target SHA", identity)
+require_run(job, "Require exact target SHA", identity + 'test "$(git cat-file -t "$TARGET_SHA")" = commit')
+require_run(job, "Require an arm64 runner", 'test "$(uname -m)" = arm64')
+require_run(job, "Install fish", "brew install fish")
+require_run(job, "Run technical preflight", "make release-verify-without-race")
+require_run(desktop, "Select the pinned Xcode", <<~'SH')
+  xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+  if [[ -z $xcode ]]; then
+    echo "no Xcode 26 installation is available on this runner" >&2
+    exit 1
+  fi
+  sudo xcode-select --switch "$xcode/Contents/Developer"
+  xcodebuild -version
+SH
+require_run(desktop, "Run Swift tests and the widget sandbox gate", <<~'SH')
+  make test-macos-app
+  make check-widget-sandbox
+SH
+require_run(desktop, "Build and package the desktop candidate", <<~'SH')
+  app_version=$(awk -F'=' '/^AGENTDECK_MARKETING_VERSION/ { gsub(/ /, "", $2); print $2 }' \
+    apps/macos/Config/AgentDeck.xcconfig)
+  test -n "$app_version"
+  make build-macos-release \
+    VERSION="v$app_version" \
+    COMMIT="$TARGET_SHA" \
+    BRANCH=preflight \
+    APP_VERSION="$app_version" \
+    APP_BUILD_NUMBER="$GITHUB_RUN_NUMBER"
+  AGENTDECK_SKIP_NOTARIZATION=1 make package-macos-app VERSION="v$app_version"
+SH
 
-checkout = step(job, "Check out exact target")
-raise "preflight checkout must use target_sha" unless checkout.dig("with", "ref") == "${{ inputs.target_sha }}"
-raise "preflight checkout must not persist credentials" unless checkout.dig("with", "persist-credentials") == false
+race = preflight.fetch("jobs").fetch("race")
+raise "release race must use the shared race workflow" unless race["uses"] == "./.github/workflows/go-race.yml"
+raise "release race must cover the same target in three macOS shards" unless
+  race.dig("with", "target_sha") == "${{ inputs.target_sha }}" &&
+  race.dig("with", "runner") == "macos-26" && race.dig("with", "shards") == 3
 
-identity_run = step(job, "Require exact target SHA").fetch("run")
-%w[EVENT_SHA TARGET_SHA git\ rev-parse\ HEAD].each do |expected|
-  require_text(identity_run, expected.gsub("\\ ", " "), "preflight target identity")
-end
-
-l4_run = step(job, "Run technical preflight").fetch("run")
-require_text(l4_run, "make release-verify", "technical preflight")
-
+job = preflight.fetch("jobs").fetch("evidence")
+raise "preflight evidence must wait for all checks" unless job["needs"] == %w[preflight desktop race]
+raise "preflight evidence must check all results before building" unless
+  job.fetch("steps").first == step(job, "Require complete preflight results")
 artifact_run = step(job, "Build and verify candidate artifacts").fetch("run")
 require_text(artifact_run, "make release-artifact-verify", "candidate artifact verification")
 require_text(artifact_run, "preflight-$TARGET_SHA", "candidate artifact verification")

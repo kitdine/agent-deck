@@ -8,7 +8,7 @@
 // 生产身份表的 codex-auto-review 没有任何已证实区间。每笔调用输入 10,000（缓存 8,000）、输出 500，
 // 按 gpt-5.4 的标准费率为 0.014500000。
 // F-PRICING-2（价目表时效）：时钟 2027-01-07T12:00:00Z，各场景只改价目表来源记录。
-// 两份夹具与 docs/topics/codex-auto-review-pricing/requirements.md 的同名夹具逐项一致。
+// 两份夹具与 docs/archive/topics/codex-auto-review-pricing/requirements.md 的同名夹具逐项一致。
 import { scopeRoute } from "./pricingBasis.js";
 import { PRICE_HEALTH_NOW, judgePriceFreshness } from "./priceFreshnessHealth.js";
 

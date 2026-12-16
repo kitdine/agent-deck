@@ -2289,11 +2289,19 @@ func TestAcquireLockReturnsErrLockContention(t *testing.T) {
 	if contention.Resource != "state" {
 		t.Fatalf("contention.Resource = %q, want 'state'", contention.Resource)
 	}
-	if contention.Reason != string(LockReasonLive) {
-		t.Fatalf("contention.Reason = %q, want 'lock_live'", contention.Reason)
+	wantReason := LockReasonOwnerUnknown
+	if runtime.GOOS == "darwin" {
+		wantReason = LockReasonLive
 	}
-	if contention.ActionKind == nil || *contention.ActionKind != "retry" {
-		t.Fatalf("contention.ActionKind = %v, want 'retry'", contention.ActionKind)
+	if contention.Reason != string(wantReason) {
+		t.Fatalf("contention.Reason = %q, want %q", contention.Reason, wantReason)
+	}
+	if wantReason == LockReasonLive {
+		if contention.ActionKind == nil || *contention.ActionKind != "retry" {
+			t.Fatalf("contention.ActionKind = %v, want 'retry'", contention.ActionKind)
+		}
+	} else if contention.ActionKind != nil {
+		t.Fatalf("contention.ActionKind = %v, want nil for unknown owner", contention.ActionKind)
 	}
 	if contention.RecoveryCommand != nil {
 		t.Fatalf("contention.RecoveryCommand = %v, want nil", contention.RecoveryCommand)
@@ -2445,17 +2453,26 @@ func TestLockOwnedByCurrentProcessTracksRealAcquisitionAndIdentity(t *testing.T)
 		t.Fatal("stale Release removed or unregistered replacement lock")
 	}
 
-	// Recreating the file at the same path with the exact same registered token
-	// produces a different file identity (inode) and must not be treated as owned.
+	// Allocate the replacement while the original still exists. Unlinking
+	// first would allow the filesystem to give the replacement the same inode.
 	nextToken, err := os.ReadFile(scanPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(scanPath); err != nil {
+	before, err := os.Stat(scanPath)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(scanPath, nextToken, 0o600); err != nil {
+	replacement := filepath.Join(root, "replacement.lock")
+	if err := os.WriteFile(replacement, nextToken, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, scanPath); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(scanPath)
+	if err != nil || os.SameFile(before, after) {
+		t.Fatalf("fixture did not replace the lock inode: %v", err)
 	}
 	if LockOwnedByCurrentProcess(scanPath) {
 		t.Fatal("replaced inode with copied token reported as owned")

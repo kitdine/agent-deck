@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-07-16
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # AgentDeck CLI 目标命令手册
@@ -1101,9 +1101,21 @@ JSON 中树位于 `data.session_tree` 或 `usage sessions` 的 Codex 会话行
 补全可读来源。同键用量冲突会报告 `session_tree_response_conflict`，分页只数可计量调用，
 空页或空数组仍可带命令级 `partial` 与 `warnings`。
 
-新旧版本可打开同一库。旧版本按旧归属读取，可能把 Guardian 金额显示在发起会话自身。
+从 v0.9.0 升级后，用量解析版本从 10 升到 16，Codex 会话解析版本从 6 升到 7。
+两个索引首次扫描时会从头重读仍可读的 Codex 日志，包括压缩文件，可能比平时耗时。
+已接纳的原生 `token_usage_record` 不计入 `ignored_non_usage`。原生响应能证明完整覆盖
+旧记录的累计区间时，保留各原生响应，不再加上旧增量。部分重叠时不推算差额。原位重读可纠正已证实的
+重复计量，首次升级扫描前已删除或迁走的来源，其冻结差额可能仍留在总量中。
+
+只支持核心 Schema 40 的旧版无法打开升级后的核心库。即使库格式兼容，也应避免交替
+使用新旧写入程序。旧版可能把 Guardian 金额显示在发起会话自身，重新混计父子用量、
+重复计入继承记录，或漏掉仅在父侧记录的 Guardian 调用。
 切回新版后，`agentdeck session scan` 和 `agentdeck usage scan` 会重读需要更新且可读的
 来源，以当前归属替换旧投影。暂不可读的来源保留已提交结果和覆盖提示。
+
+请尽量使用同一种主目录路径启动 AgentDeck。若在符号链接与实际路径之间切换，
+首次使用另一种路径扫描时，可能再次统计先前跳过的损坏行。常规扫描不会合并重复登记的
+来源和会话。仅凭跳过行数增加，无法判断用量是否重复。
 
 ### 会话分类与范围
 
@@ -1254,6 +1266,10 @@ Text/JSON 的 progress 使用英文 stderr，最多每秒五次：等待当前�
 桌面刷新在本地取不到可比对的账号时可用 `claude auth status`；`agentdeck quota` 此时沿用
 已存身份。StatusLine 捕获会核对
 捕获时的账号：与订阅基线明确不符的丢弃，无法比对的保留但不作为同账号证据。
+
+Claude CLI 的会话和全模型周额度行可分别带有 `1h 3m of 5h` 和 `day 4 of 7` 这样的进度段，
+也可沿用旧格式或混排。进度不改变已用百分比和重置时间。五小时进度须同时写出小时和分钟，
+周进度须为第 1 至 7 天。共享行格式不符时仍报告 `shape_invalid`。
 
 后台 `claude -p /usage` 按缓存年龄调度，配额设置中的读取间隔是它的基础间隔：连续两次没有
 实质变化后加倍，最多 60 分钟。窗口已过重置时间、距上次尝试至少两分钟，且重置晚于该次尝试
@@ -1787,8 +1803,13 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
 每次输入后按回车。终端没有口令提示，输入也不回显。请妥善保管口令。
 
 1. **创建备份。** 用平时打开待升级数据的旧版 CLI。平时指定状态目录的，创建时带同一个
-   `--state-dir`。先决定是否需要已有的会话索引及其检查点，需要就加
-   `--include-sessions`。创建命令不会覆盖同名归档，重做时另选文件名。
+   `--state-dir`。创建命令不会覆盖同名归档，重做时另选文件名。
+
+   **状态目录路径含 `%` 时，先用 v0.9.0 备份核心库，不要加 `--include-sessions`。**
+   旧版可能把 `run%41` 当成 `runA`，误读相邻目录的会话库，检查核心 Schema 也发现不了。
+   原地升级会保留现有会话索引，不需要重建。只有从仅含核心库的备份恢复时，才先重新设置
+   原有的 `session exclude` 排除规则，再用 `agentdeck session rebuild` 从原始日志建立索引。
+   旧会话检查点和日志中已不存在的内容无法还原。
 
    平时使用默认状态目录的，执行这一条。
 
@@ -1797,10 +1818,10 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
    ```
 
    平时指定状态目录的，改用下面的命令。将 `./daily-state` 换成你平时指定的目录。
-   此例同时备份已有的会话索引。
+   仅当路径不含 `%` 且需要备份会话索引和检查点时，才在创建命令末尾加 `--include-sessions`。
 
    ```bash
-   agentdeck --state-dir ./daily-state backup create ./pre-upgrade.adb --include-sessions
+   agentdeck --state-dir ./daily-state backup create ./pre-upgrade.adb
    ```
 
 2. **检查归档。**
@@ -1810,7 +1831,7 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
    ```
 
    从核心 Schema 40 升到 41 时，确认 `data.database_schemas["agentdeck.sqlite3"]`
-   为 `40`。该字段只确认数据库格式。备份源由创建命令的状态目录决定。若要保留会话索引，
+   为 `40`。该字段只确认数据库格式。备份源由创建命令的状态目录决定。若创建时指定了 `--include-sessions`，
    确认 `data.database_schemas` 中也有 `sessions.sqlite3`。
 
 3. **确需退回时，先恢复到空目录。** 优先使用仍支持核心 Schema 41 的构建。需要旧版时，
@@ -1826,7 +1847,11 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
 备份保留所含数据库的便携索引事实和检查点。清除 Antigravity 本机发布证明只作用于
 私有副本。恢复时也会在目标可供扫描前去除证明，目标机须有新的合格发布才能借证。
 
-只支持核心 Schema 40 的旧版会拒绝 41 库和 41 归档。独立会话库仍显示 Schema 1，
+本版使用 `--include-sessions` 时，只读打开所选状态目录下的会话库，目录名中的 `%41`
+按原文处理，不会改读名字中对应位置为 `A` 的目录。会话库不存在时不会创建它。
+
+只支持核心 Schema 40 的旧版无法打开 Schema 41 核心库，也无法恢复含该库的归档。
+`backup inspect` 仍可能成功，恢复前请核对 `data.database_schemas`。独立会话库仍显示 Schema 1，
 因此这个版本号无法防止旧写者破坏新证明。避免在同一个状态根混用新旧 App 或 CLI。
 手工改低 schema 数字不能完成降级。
 
@@ -1865,6 +1890,10 @@ SQLite 正常轮转侧文件与客户端替换外部日志仍受支持。
 | `version` | 输出 release、commit、branch、Go version 和 UTC build time | 无 | 无 | `agentdeck version --format json` |
 | `help [command-path]` | 显示 root 或指定命令帮助 | command path 可选 | 无 | `agentdeck help credential update` |
 | `completion <bash\|fish\|zsh>` | 只输出指定 shell completion script | shell | shell 必填；PowerShell 不支持且不出现在 help/completion 中 | `agentdeck completion zsh` |
+
+新版在持有者信息写完整后才原子发布锁。旧版或断电留下的空锁、残缺锁会阻止继续扫描，
+程序保留原文件。用 `agentdeck doctor` 核对 `state_lock` 和 `scan_lock`。若显示
+`lock_legacy`，先确认没有进程持有该锁，再按提示手动处理并重试。不能仅凭文件年龄判断。
 
 `version` 的 `UTC Build Time` 是例外：它是构建时注入、用于跨机器比较的 immutable
 release/support identity，不是运行时领域 instant，因此保持固定 UTC 格式，并在字段名中
