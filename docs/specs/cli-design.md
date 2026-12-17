@@ -2762,8 +2762,9 @@ is `complete`, `partial` or `unavailable`. A known child with an unresolved
 root reports `session_tree_unresolved`. A row with an unproven role reports
 `role: "unknown"` and uses `session_tree_reindex_required` only while a readable
 legacy source remains uncovered by a current role read. It otherwise reports
-`session_tree_unresolved`, including when its legacy sources are gone or its
-parsed rollouts lack role evidence. Known unreadable sources also report
+`session_tree_unresolved`, including when its legacy sources are gone, its
+parsed rollouts lack role evidence, or a portable restore leaves only usage
+history without a tree node. Known unreadable sources also report
 `source_unreadable`. CLI node queries and independently proven usage remain
 available, while browser and desktop root sets use verified roots only. The
 reindex notice directs the user to `agentdeck session scan`.

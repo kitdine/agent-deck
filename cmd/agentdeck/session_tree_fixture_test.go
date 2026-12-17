@@ -266,25 +266,6 @@ func treeBasic() []treeNode {
 	}
 }
 
-// seedLegacyUsage adds a ledger row the way a pre-attribution writer left it:
-// events with no source cursor, so no role or parent is proven for it.
-func (l *treeLab) seedLegacyUsage(t *testing.T, id string, input int64) {
-	t.Helper()
-	ctx := context.Background()
-	core, err := store.Open(ctx, l.state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer core.Close()
-	if _, err := core.Exec(ctx, `INSERT INTO usage_sessions(client,session_id,first_at,last_at) VALUES('codex',?,'2026-11-12T01:00:00Z','2026-11-12T01:00:00Z')`, id); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := core.Exec(ctx, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,source_path,source_offset)
-VALUES('legacy-'||?,'codex',?,'event','2026-11-12T01:00:00Z','gpt-5.4',?,'fixture',0)`, id, id, input); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // A chain below the root deep enough to need the depth label, with long IDs.
 const (
 	treeD = "8199b283-4635-4e6a-acb0-be35e3af2606"

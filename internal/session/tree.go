@@ -55,7 +55,7 @@ func (t Tree) Node(key TreeKey) TreeNode {
 	if node, found := t.nodes[key]; found {
 		return node
 	}
-	return TreeNode{Role: "unknown", Warnings: []string{TreeReindexRequired}}
+	return TreeNode{Role: "unknown", Warnings: []string{TreeUnresolved}}
 }
 
 // Postorder visits connected nodes after their children. Unconnected nodes

@@ -1097,6 +1097,7 @@ JSON 中树位于 `data.session_tree` 或 `usage sessions` 的 Codex 会话行
 
 父关系缺失、冲突，旧来源已消失，或当前解析器已读过但日志缺少可用角色证据时，读数可以带
 `session_tree_unresolved` 和 `root_session_id: null`。
+便携恢复后仅有历史用量、没有会话树节点的记录也报告 `session_tree_unresolved`。
 节点仍可按 ID 查看，`usage sessions` 文本把这些行列在 `UNLINKED SESSIONS` 中。
 角色缺证时，只有仍可读且尚未被当前角色解析结果覆盖的旧来源才提示
 `session_tree_reindex_required`，可用 `agentdeck session scan` 补证。已知不可读的来源
