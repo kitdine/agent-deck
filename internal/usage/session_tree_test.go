@@ -327,7 +327,8 @@ func TestCodexSessionTreeOpeningGapAndPriorUnreadableGeneration(t *testing.T) {
 	if err := session.ReplaceDocuments(ctx, f.index.DB, "codex", "old", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.index.DB.Exec(`UPDATE session_metadata SET parent_id=? WHERE client='codex' AND session_id='old'`, treeParent); err != nil {
+	if _, err := f.index.DB.Exec(`UPDATE session_metadata SET parent_id=?, parser_version=? WHERE client='codex' AND session_id='old'`,
+		treeParent, session.CodexTreeParserVersion-1); err != nil {
 		t.Fatal(err)
 	}
 	identityExec(t, s, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,source_path,source_offset)

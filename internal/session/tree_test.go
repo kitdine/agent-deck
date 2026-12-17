@@ -163,10 +163,87 @@ func TestCodexSessionTreeRoleRewriteClearsSourceEvidence(t *testing.T) {
 	}
 	write(child, `{"type":"visible_user_prompt","session_id":"C","timestamp":"2026-11-12T03:00:00Z","payload":{"text":"searchable old source"}}`)
 	if n := tree().Node(key); n.Role != "unknown" || n.Parent != "" || n.Root != "" ||
-		!slices.Equal(n.Warnings, []string{TreeReindexRequired}) {
+		!slices.Equal(n.Warnings, []string{TreeUnresolved}) {
 		t.Fatalf("retained role after losing the source witness: %+v", n)
 	}
 	if docs, err := Search(ctx, index.DB, "searchable"); err != nil || len(docs) != 1 || docs[0].SessionID != "C" {
 		t.Fatalf("rewrite made legacy content unsearchable: %+v %v", docs, err)
+	}
+}
+
+func TestCodexSessionTreeLegacyIndexEvidenceIsRecoveredByScan(t *testing.T) {
+	ctx := context.Background()
+	home, state := t.TempDir(), t.TempDir()
+	index, err := store.OpenSessions(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	dir := filepath.Join(home, ".codex", "sessions")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "root.jsonl"),
+		[]byte(`{"type":"session_meta","payload":{"id":"P","source":"cli"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	scan := func() {
+		t.Helper()
+		if _, err := Scan(ctx, index.DB, home); err != nil {
+			t.Fatal(err)
+		}
+	}
+	node := func() TreeNode {
+		t.Helper()
+		view, err := ReadIndexSnapshot(ctx, index.DB, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return BuildTree(view, CoreTreeSnapshot{}).Node(TreeKey{"codex", "P"})
+	}
+	scan()
+	if _, err := index.DB.Exec(`UPDATE session_metadata SET parser_version=?, record_facts=0;
+UPDATE session_sources SET parser_version=?`, CodexTreeParserVersion-1, CodexTreeParserVersion-1); err != nil {
+		t.Fatal(err)
+	}
+	if n := node(); n.Role != "unknown" || n.Root != "" || !slices.Equal(n.Warnings, []string{TreeReindexRequired}) {
+		t.Fatalf("legacy index: %+v", n)
+	}
+	scan()
+	if n := node(); n.Role != "root" || n.Root != "P" || len(n.Warnings) != 0 {
+		t.Fatalf("rescanned index: %+v", n)
+	}
+}
+
+func TestCodexSessionTreeUnknownRoleEvidenceAcrossCopies(t *testing.T) {
+	key, child := TreeKey{"codex", "P"}, TreeKey{"codex", "C"}
+	old := treeEvidence{key: key, path: "old", identity: "old"}
+	read := treeEvidence{key: key, path: "read", identity: "read", roleRead: true}
+	known := treeEvidence{key: key, path: "known", identity: "known", role: "root"}
+	linked := treeEvidence{key: child, path: "child", identity: "child", role: "spawn", parent: "P"}
+	index := IndexSnapshot{treeSources: []treeEvidence{old, linked}}
+	core := CoreTreeSnapshot{sources: []treeEvidence{read}, unreadable: map[string]bool{"read": true}}
+	tree := BuildTree(index, core)
+	if n := tree.Node(key); n.Role != "unknown" || n.Root != "" || !n.UnprovenRole() ||
+		!slices.Equal(n.Warnings, []string{TreeUnresolved, TreeSourceUnreadable}) {
+		t.Fatalf("mixed copies with an unreadable current generation: %+v", n)
+	}
+	if n := tree.Node(child); n.Parent != "P" || n.Root != "" || !slices.Equal(n.Warnings, []string{TreeUnresolved}) {
+		t.Fatalf("a verified parent edge was lost: %+v", n)
+	}
+	index.treeSources = append(index.treeSources, known)
+	tree = BuildTree(index, core)
+	if n := tree.Node(child); n.Parent != "P" || n.Root != "P" || len(n.Warnings) != 0 {
+		t.Fatalf("a copy with verified role did not connect the tree: %+v", n)
+	}
+	known.role, known.parent = "spawn", "other"
+	core.sources = append(core.sources, known)
+	tree = BuildTree(index, core)
+	if n := tree.Node(key); n.UnprovenRole() || n.Root != "" || n.Parent != "" ||
+		!slices.Equal(n.Warnings, []string{TreeUnresolved, TreeSourceUnreadable}) {
+		t.Fatalf("conflicting roles supplied a usable proof: %+v", n)
+	}
+	if n := tree.Node(child); n.Parent != "" || n.Root != "" {
+		t.Fatalf("a conflicting parent remained traversable: %+v", n)
 	}
 }

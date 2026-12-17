@@ -137,6 +137,16 @@ INSERT INTO session_documents(source_path,client,session_id,event_at,kind,text) 
 		old.TreeScope("codex", "legacy") != ClassUnknown {
 		t.Fatal("an indexed file copy changed the active telemetry owner's scope")
 	}
+	if _, err := s.sessions.DB.Exec(`UPDATE session_metadata SET parser_version=? WHERE source_path='/codex/mixed.jsonl'`,
+		session.CodexTreeParserVersion); err != nil {
+		t.Fatal(err)
+	}
+	read := s.selectScope(t, Selection{Scope: ScopeAll})
+	if n := read.Tree.Node(session.TreeKey{Client: "codex", ID: "mixed"}); n.Root != "" ||
+		!reflect.DeepEqual(n.Warnings, []string{session.TreeUnresolved}) ||
+		read.TreeScope("codex", "mixed") != read.Sessions[indexOf(t, read.Sessions, "codex/mixed")].Origin.Effective {
+		t.Fatalf("reading the archive changed the active telemetry scope or invented a root: %+v", n)
+	}
 	if _, err := s.sessions.DB.Exec(`UPDATE session_metadata SET record_facts=? WHERE source_path='/codex/mixed.jsonl'`,
 		session.FactCodexTreeSpawn|session.FactCodexTreeParent); err != nil {
 		t.Fatal(err)

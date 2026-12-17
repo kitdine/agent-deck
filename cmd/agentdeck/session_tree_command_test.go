@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -570,6 +571,77 @@ func TestCodexSessionTreeLegacyRowAsksForARescanAndKeepsItsStoredNumbers(t *test
 	// Only the proven root is a root.
 	if stats := statsAtTreeFixtureTime(t, lab); jsonAt(t, stats, "data", "totals", "sessions") != float64(1) {
 		t.Fatalf("legacy row was counted as a root: %v", jsonAt(t, stats, "data", "totals"))
+	}
+}
+
+func TestCodexSessionTreeReadButUnknownDoesNotAskForRescan(t *testing.T) {
+	lab := newTreeLab(t)
+	for id, meta := range map[string]map[string]any{
+		treeC: {"source": "vscode", "thread_source": "subagent"},
+		treeG: {"source": map[string]any{"subagent": map[string]any{"other": "guardian"}},
+			"thread_source": "subagent", "parent_thread_id": treeP},
+	} {
+		lab.write(t, treeNode{id: id, started: "2026-11-12T03:02:00Z", private: meta,
+			calls: []treeCall{{response: "resp-" + id, at: "2026-11-12T03:02:10Z", input: 30, output: 3}}})
+	}
+	want := []any{"session_tree_unresolved"}
+	checkRows := func() {
+		t.Helper()
+		envelope := lab.json(t, "usage", "sessions")
+		rows, _ := usageRows(t, envelope)
+		for _, id := range []string{treeC, treeG} {
+			tree := jsonAt(t, rows[id], "session_tree").(map[string]any)
+			if tree["role"] != "unknown" || tree["parent_session_id"] != nil || tree["root_session_id"] != nil ||
+				tree["coverage"] != "unavailable" || !reflect.DeepEqual(tree["warnings"], want) ||
+				treeInput(t, tree["self"]) != 30 || jsonAt(t, rows[id], "tokens", "input_tokens") != float64(30) {
+				t.Errorf("row %s = %v", id, rows[id])
+			}
+		}
+		if envelope["partial"] != true || !reflect.DeepEqual(envelope["warnings"], want) {
+			t.Errorf("usage sessions coverage = %v/%v", envelope["partial"], envelope["warnings"])
+		}
+	}
+	lab.json(t, "usage", "scan")
+	lab.drain(t)
+	checkRows() // Usage cursors supply coverage before the search index exists.
+	lab.json(t, "session", "scan")
+	lab.drain(t)
+	checkRows()
+
+	for _, id := range []string{treeC, treeG} {
+		show := lab.json(t, "session", "show", id, "--client", "codex", "--tokens")
+		if show["partial"] != true || !reflect.DeepEqual(show["warnings"], want) ||
+			treeInput(t, jsonAt(t, show, "data", "session_tree", "self")) != 30 {
+			t.Errorf("session show coverage = %v/%v", show["partial"], show["warnings"])
+		}
+	}
+	text := lab.text(t, "--no-color", "usage", "sessions")
+	if !strings.Contains(text, "UNLINKED SESSIONS · 2") || !strings.Contains(text, sessionTreeLinksCopy) ||
+		strings.Contains(text, sessionTreeReindexCopy) || strings.Contains(text, sessionTreeRescanCopy) {
+		t.Errorf("usage sessions notices:\n%s", text)
+	}
+	stats := statsAtTreeFixtureTime(t, lab)
+	if jsonAt(t, stats, "data", "totals", "sessions") != float64(0) ||
+		jsonAt(t, stats, "data", "totals", "input_tokens") != float64(60) ||
+		!reflect.DeepEqual(stats["warnings"], want) {
+		t.Errorf("stats totals = %v, warnings = %v", jsonAt(t, stats, "data", "totals"), stats["warnings"])
+	}
+	for _, scope := range []string{"work", "auxiliary", "all"} {
+		page := lab.browserPage(t, scope)
+		frame := strings.Join(renderBrowserLines(t, newScopedSessionBrowserState(page), 80, 24), "\n")
+		if page.rootCount != 0 || !page.treeGap || page.rescan || strings.Contains(frame, sessionTreeRescanCopy) {
+			t.Errorf("%s browser frame:\n%s", scope, frame)
+		}
+		desktop := lab.json(t, "desktop", "session-scope", "--scope", scope, "--client", "codex",
+			"--period", "30d", "--as-of", "2026-11-12T23:00:00Z")
+		if jsonAt(t, desktop, "data", "counts", "sessions") != float64(0) ||
+			jsonAt(t, desktop, "data", "origin_coverage", "complete") != false {
+			t.Errorf("%s desktop coverage = %v", scope, jsonAt(t, desktop, "data", "origin_coverage"))
+		}
+		reasons := jsonAt(t, desktop, "data", "origin_coverage", "reasons").([]any)
+		if !slices.Contains(reasons, want[0]) || slices.Contains(reasons, any("session_tree_reindex_required")) {
+			t.Errorf("%s desktop reasons = %v", scope, reasons)
+		}
 	}
 }
 

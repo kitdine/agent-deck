@@ -98,7 +98,7 @@ func ReadIndexSnapshot(ctx context.Context, db *sql.DB, query string) (IndexSnap
 			return snapshot, err
 		}
 		if client == "codex" {
-			snapshot.treeSources = append(snapshot.treeSources, indexTreeEvidence(client, id, path, copy.Identity, copy.PrefixHash, facts, parent))
+			snapshot.treeSources = append(snapshot.treeSources, indexTreeEvidence(client, id, path, copy.Identity, copy.PrefixHash, copy.ParserVersion, facts, parent))
 		}
 		copy.Identity, copy.PrefixHash = ingest.SessionOriginGeneration(copy.Identity, copy.PrefixHash)
 		if position, ok := index[[2]string{client, id}]; ok {

@@ -1095,7 +1095,8 @@ JSON 中树位于 `data.session_tree` 或 `usage sessions` 的 Codex 会话行
 仅有缺口时为 `null`。已知小计可在部分覆盖时保留，未知用量块用 `null`，已证为空用零。
 `usage sessions` 的平面顺序和行内自身字段沿用，非 Codex 行省略树对象。
 
-父关系缺失或冲突时，读数可以带 `session_tree_unresolved` 和 `root_session_id: null`。
+父关系缺失、冲突，或当前解析器已读过但日志缺少可用角色证据时，读数可以带
+`session_tree_unresolved` 和 `root_session_id: null`。
 节点仍可按 ID 查看，`usage sessions` 文本把这些行列在 `UNLINKED SESSIONS` 中。
 旧索引缺角色证据时显示 `session_tree_reindex_required`，可用 `agentdeck session scan`
 补全可读来源。同键用量冲突会报告 `session_tree_response_conflict`，分页只数可计量调用，

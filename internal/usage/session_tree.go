@@ -233,7 +233,7 @@ func (v usageTreeRead) countRoot(event *storedEvent, warnings map[string]bool) {
 		warnings[warning] = true
 	}
 	if v.indexError {
-		warnings[session.TreeReindexRequired] = true
+		warnings[session.TreeSourceUnreadable] = true
 	}
 }
 
@@ -447,7 +447,7 @@ func (l *treeLedgerRead) projection(key session.TreeKey, rules, scope string) *S
 		}
 	}
 	if l.view.indexError {
-		b.descendants.gap(session.TreeReindexRequired)
+		b.descendants.gap(session.TreeSourceUnreadable)
 	}
 	if n.Parent != "" {
 		out.ParentSessionID = &n.Parent

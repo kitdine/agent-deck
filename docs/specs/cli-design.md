@@ -2759,7 +2759,8 @@ The `session_tree` object carries `role`, `parent_session_id`,
 `root_session_id`, `depth`, `child_count`, `descendant_count`, `scope`,
 `coverage` and `warnings`. Unknown IDs, depths and counts use `null`. Coverage
 is `complete`, `partial` or `unavailable`. A known child with an unresolved
-root reports `session_tree_unresolved`. A row missing current role evidence
+root or a parsed rollout without usable role evidence reports
+`session_tree_unresolved`. A row missing current role evidence
 from an old index reports `role: "unknown"` and
 `session_tree_reindex_required`. CLI node queries and independently proven
 usage remain available, while browser and desktop root sets use verified

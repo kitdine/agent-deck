@@ -366,7 +366,7 @@ func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.Origin
 		effective := ClassUnknown
 		if hasRoot {
 			effective = classes[rootIndex].Effective
-		} else if core.TelemetryOwns(treeKey) && slices.Contains(node.Warnings, session.TreeReindexRequired) {
+		} else if core.TelemetryOwns(treeKey) && node.UnprovenRole() {
 			// An archive copy can be indexed before it takes usage ownership.
 			// Keep the current telemetry classification for selection. The
 			// unproved file still supplies neither a root nor a tree edge.

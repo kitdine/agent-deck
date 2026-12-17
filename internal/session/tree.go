@@ -25,12 +25,20 @@ type TreeKey struct {
 }
 
 type TreeNode struct {
-	Role         string
-	Parent, Root string
-	Depth        int
-	Children     []TreeKey
-	Descendants  int
-	Warnings     []string
+	Role              string
+	Parent, Root      string
+	Depth             int
+	Children          []TreeKey
+	Descendants       int
+	Warnings          []string
+	blocksParentChain bool
+}
+
+// UnprovenRole allows independent telemetry ownership to keep its classification
+// while a rollout supplies neither a root nor an edge. Conflicting proofs and
+// withdrawn projections cannot do so.
+func (n TreeNode) UnprovenRole() bool {
+	return n.Role == "unknown" && !n.blocksParentChain
 }
 
 type Tree struct {
@@ -68,10 +76,12 @@ type treeEvidence struct {
 	key                    TreeKey
 	path, identity, prefix string
 	role, parent           string
+	roleRead               bool
 }
 
-func indexTreeEvidence(client, id, path, identity, prefix string, facts RecordFacts, parent string) treeEvidence {
-	e := treeEvidence{key: TreeKey{client, id}, path: path, identity: identity, prefix: prefix}
+func indexTreeEvidence(client, id, path, identity, prefix string, version int64, facts RecordFacts, parent string) treeEvidence {
+	e := treeEvidence{key: TreeKey{client, id}, path: path, identity: identity, prefix: prefix,
+		roleRead: version >= CodexTreeParserVersion}
 	switch facts & codexTreeRoles {
 	case FactCodexTreeRoot:
 		e.role = "root"
@@ -196,6 +206,10 @@ FROM telemetry_sessions WHERE client='codex' AND source_kind=?`
 			switch proof.Rollout.Meta.Role {
 			case "root", "spawn", "guardian", "review":
 				e.role, e.parent = proof.Rollout.Meta.Role, ingest.CodexThreadID(proof.Rollout.Meta.Parent)
+			case "unknown":
+				// A compatible owner cursor can explicitly say that the
+				// rollout did not identify its role.
+				e.roleRead = true
 			}
 			if proof.Rollout.Opening || proof.Rollout.Gap.Records > 0 {
 				out.OpeningGaps[e.key] = true
@@ -220,7 +234,7 @@ FROM telemetry_sessions WHERE client='codex' AND source_kind=?`
 func BuildTree(index IndexSnapshot, core CoreTreeSnapshot) Tree {
 	type candidate struct {
 		role, parent                string
-		conflict, failure           bool
+		conflict, failure, roleRead bool
 		rollout, projectedTelemetry bool
 	}
 	proofs := map[TreeKey]candidate{}
@@ -258,6 +272,7 @@ func BuildTree(index IndexSnapshot, core CoreTreeSnapshot) Tree {
 			}
 			p.rollout = true
 			p.failure = p.failure || core.unreadable[e.path]
+			p.roleRead = p.roleRead || e.roleRead
 			if e.role != "" && e.role != "unknown" {
 				if p.role != "" && p.role != e.role ||
 					p.parent != "" && e.parent != "" && p.parent != e.parent {
@@ -284,11 +299,11 @@ func BuildTree(index IndexSnapshot, core CoreTreeSnapshot) Tree {
 	for key, proof := range proofs {
 		n := TreeNode{Role: proof.role, Parent: proof.parent}
 		switch {
-		case proof.conflict:
-			n.Role, n.Parent = "unknown", ""
+		case proof.conflict || proof.role == "" && proof.projectedTelemetry && !proof.rollout:
+			n.Role, n.Parent, n.blocksParentChain = "unknown", "", true
 			n.Warnings = append(n.Warnings, TreeUnresolved)
-		case proof.role == "" && proof.projectedTelemetry && !proof.rollout:
-			n.Role = "unknown"
+		case proof.role == "" && proof.roleRead:
+			n.Role, n.Parent = "unknown", ""
 			n.Warnings = append(n.Warnings, TreeUnresolved)
 		case proof.role == "":
 			n.Role, n.Parent = "unknown", ""
@@ -339,11 +354,11 @@ func (t *Tree) connect() {
 			key = TreeKey{key.Client, node.Parent}
 		}
 		parent := t.nodes[key]
-		broken := visiting[key] || brokenChain[key] ||
-			parent.Role == "unknown" && slices.Contains(parent.Warnings, TreeUnresolved)
+		broken := visiting[key] || brokenChain[key]
 		for i := len(path) - 1; i >= 0; i-- {
 			key := path[i]
 			node := t.nodes[key]
+			broken = broken || node.blocksParentChain
 			if parent.Root != "" {
 				node.Root, node.Depth = parent.Root, parent.Depth+1
 				p := TreeKey{key.Client, node.Parent}
