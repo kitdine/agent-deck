@@ -127,9 +127,11 @@ async function shoot(item) {
       const english = `Organizing history in the background · ${count}. You can keep using AgentDeck.`;
       const expected = {
         zh: chinese, "zh-30": chinese, independent: chinese, en: english, picker: english, "narrow-client-empty": chinese,
+        "withheld-today": chinese,
         unknown: "正在后台整理历史记录，可以继续使用",
       }[sample] ?? null;
-      const preparingDate = ["zh-30", "en", "unknown", "independent", "narrow-client-empty"].includes(sample);
+      const withheldToday = sample === "withheld-today";
+      const preparingDate = withheldToday || ["zh-30", "en", "unknown", "independent", "narrow-client-empty"].includes(sample);
       const title = sample === "unknown" ? "7 天" : sample === "en" ? "30 Days" : "30 天";
       const issue = await run(`(async () => {
         const row = document.querySelector("[data-history-preparation]");
@@ -138,7 +140,13 @@ async function shoot(item) {
         const preparing = hero?.textContent.includes(${JSON.stringify(item.q.lang === "en" ? "Preparing this date window" : "正在准备所选日期")});
         if (preparing !== ${preparingDate}) return "wrong history date status";
         const periodTitle = document.querySelector(".hero > div:first-child > span")?.textContent.trim();
-        if (${preparingDate} && periodTitle !== ${JSON.stringify(title)}) return "unpublished history title has a date range";
+        if (${preparingDate && !withheldToday} && periodTitle !== ${JSON.stringify(title)}) return "unpublished history title has a date range";
+        if (${withheldToday} && (!periodTitle?.startsWith("今日 · ")
+          || document.querySelector(".menubar-item strong")?.textContent !== "—"
+          || document.querySelector(".hero-amount strong")?.textContent !== "—"
+          || Array.from(document.querySelectorAll(".clients b")).some((item) => item.textContent !== "—"))) {
+          return "withheld today lost its date or showed a measured amount";
+        }
         if (${sample.startsWith("ready")} && !periodTitle?.includes(" – ")) return "published history title lost its date range";
         if (${preparingDate || sample === "failed"}) {
           const initial = document.querySelector(".tabs [aria-selected=true]");

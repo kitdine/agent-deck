@@ -134,7 +134,8 @@ export function App() {
   // schema 态下没有可显示的数值，因此标题为空——与「仅图标」偏好逐字节相同。
   // 一个永久条件不能和一个偏好长得一样，所以角标是这一态唯一还看得见的信号。
   const value =
-    (state === "unavailable" || (scan.enabled && !scan.hasSnapshot) || (serving.enabled && !serving.hasSnapshot && !schema))
+    (state === "unavailable" || (scan.enabled && !scan.hasSnapshot)
+      || (serving.enabled && (!serving.hasSnapshot || serving.usagePreparing) && !schema))
       ? "—"
       : schema
         ? ""

@@ -3262,7 +3262,12 @@ write action; it holds no state of its own that matters.
   historical windows. The All scope's daily and quality availability and the
   publication's client subtotals still govern their respective panels.
   The Sessions scope controls remain visible. Independent failures keep their
-  existing warnings. Today retains its own availability state.
+  existing warnings. When the serving publication withholds a zero before
+  usage source coverage completes, the active scan shows the same preparation
+  state for Today and both historical windows. Amounts remain unavailable,
+  Today retains its date, and the status is announced as preparation. This
+  state requires the serving coverage header and no explicit usage-read
+  failure. It ends when the scan stops or usable data is published.
   Quota follows its own availability rules. The count
   stays on one line within the status, including at 280 points. The English
   status ends with “You can keep using AgentDeck.”

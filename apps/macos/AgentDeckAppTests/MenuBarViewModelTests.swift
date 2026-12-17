@@ -499,24 +499,57 @@ final class MenuBarViewModelTests: XCTestCase {
 	}
 
 	private func historyPublication(complete: Bool, unavailablePanel: MenuBarPanel? = nil,
-		codexHasUsage: Bool = true, presentationAvailable: Bool = true
+		codexHasUsage: Bool = true, presentationAvailable: Bool = true,
+		withheldUsageCoverage: String? = nil, schemaAhead: Bool = false
 	) throws -> DesktopServingSnapshotV2 {
-		let id = !presentationAvailable ? "history-unavailable" :
+		let id = if schemaAhead {
+			"history-schema"
+		} else if let withheldUsageCoverage {
+			"history-withheld-\(withheldUsageCoverage)-\(unavailablePanel?.rawValue ?? "usage")"
+		} else if !presentationAvailable {
+			"history-unavailable"
+		} else {
 			unavailablePanel.map { "history-issue-\($0.rawValue)" } ?? (complete ? "history-complete" : "history-today")
-		let envelope = historyFixture(periods: complete ? ["today", "7d", "30d"] : ["today"],
-			unavailablePanel: unavailablePanel, codexHasUsage: codexHasUsage, presentationAvailable: presentationAvailable)
-		let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(envelope))
+		}
+		let envelope = schemaAhead ? WireFixture.schemaSignal() : historyFixture(periods: complete ? ["today", "7d", "30d"] : ["today"],
+			unavailablePanel: unavailablePanel, codexHasUsage: codexHasUsage, presentationAvailable: presentationAvailable && withheldUsageCoverage == nil)
+		var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(envelope)) as? [String: Any])
+		if let withheldUsageCoverage {
+			var data = try XCTUnwrap(payload["data"] as? [String: Any])
+			var usage = try XCTUnwrap(data["usage"] as? [String: Any])
+			usage["available"] = false
+			usage["presentation"] = [
+				"available": false, "scopes": [[String: Any]](),
+				"client_subtotals": ["available": false, "items": [[String: Any]]()] as [String: Any],
+			] as [String: Any]
+			data["usage"] = usage
+			payload["data"] = data
+			let warning: String? = switch withheldUsageCoverage {
+			case "partial": "source_coverage_partial"
+			case "update_pending": "source_update_pending"
+			default: nil
+			}
+			payload["warnings"] = warning.map { [$0] } ?? []
+		} else if !presentationAvailable {
+			payload["warnings"] = ["usage_unavailable"]
+		}
 		let coverage: [String: Any] = [
 			"state": complete ? "complete" : "partial", "inventory_id": "history", "observed_at": envelope.generatedAt,
 			"sources": codexHasUsage ? 7_547 : 0, "committed": codexHasUsage ? (complete ? 7_547 : 5_210) : 0,
 		]
+		var usageCoverage = coverage
+		if let withheldUsageCoverage {
+			usageCoverage["state"] = withheldUsageCoverage
+			if withheldUsageCoverage == "complete" { usageCoverage["committed"] = usageCoverage["sources"] }
+			if withheldUsageCoverage == "update_pending" { usageCoverage["committed"] = 0 }
+		}
 		let header: [String: Any] = [
 			"format_version": 1, "wire_version": 2, "publication_id": id,
 			"projection_version": 1, "usage_parser_version": 1, "session_prepared": complete, "timezone": "UTC",
 			"window_start": "2026-08-13T00:00:00Z", "window_end": "2026-08-14T00:00:00Z",
 			"generated_at": envelope.generatedAt, "active_generation": "1:3/2:4", "pricing_revision": 3,
 			"data_observed_through": envelope.generatedAt, "freshness": "current",
-			"usage_coverage": coverage, "session_coverage": coverage,
+			"usage_coverage": usageCoverage, "session_coverage": coverage,
 			"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
 				"core_schema": 31, "session_schema": 1, "usage_revision": 3, "session_revision": 4],
 		]
@@ -772,6 +805,201 @@ final class MenuBarViewModelTests: XCTestCase {
 		}
 	}
 
+	private func assertUsageIsUnavailable(_ model: MenuBarViewModel, schemaAhead: Bool = false) {
+		for client in DesktopSessionScopeSelectionV1.clients {
+			model.selectedClient = client
+			for period in DesktopSessionScopeSelectionV1.periods {
+				model.selectedPeriod = period
+				let selection = "\(client)/\(period)"
+				XCTAssertNil(model.historyPreparationText, selection)
+				XCTAssertEqual(model.hero.counts, [t(schemaAhead ? DesktopCopy.schemaSignalSectionUnavailable : DesktopCopy.heroUnavailable)], selection)
+				XCTAssertEqual(model.hero.amount, .none, selection)
+				for panel in [MenuBarPanel.usage, .breakdown, .attribution, .sessions] {
+					XCTAssertFalse(model.panelIsPreparingHistory(panel), "\(selection)/\(panel)")
+				}
+			}
+		}
+		let notice = schemaAhead ? "schema" : "usage"
+		XCTAssertTrue(model.notices.contains { $0.id == notice && $0.severity == .error })
+	}
+
+	func testEmptyServingUsageIsPreparingUntilTheFullPublicationArrives() async throws {
+		let stream = AsyncThrowingStream<DesktopServingSnapshotV2, Error>.makeStream()
+		let host = HistoryServingHost(initialProgress: historyProgress(1), publications: stream.stream)
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:01:00Z"))
+		let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: healthySnapshotStore(), wallNow: { now })
+		let preferences = DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar())
+		let model = MenuBarViewModel(coordinator: coordinator,
+			switchController: SwitchController(transport: StubSwitchTransport(), refreshCoordinator: coordinator),
+			preferences: preferences, now: { now })
+		let refresh = Task { await coordinator.refresh() }
+		defer { stream.continuation.finish() }
+		for coverage in ["partial", "update_pending"] {
+			let snapshot = try historyPublication(complete: false, withheldUsageCoverage: coverage)
+			stream.continuation.yield(snapshot)
+			try await waitForDateSurface {
+				coordinator.servingHeader?.publicationID == snapshot.header.publicationID && coordinator.scanProgress?.sequence == 1
+			}
+			let quota = try XCTUnwrap(model.panelTabs.first { $0.id == .quota })
+			XCTAssertTrue(quota.marked)
+			XCTAssertFalse(model.panelIsPreparingHistory(.quota))
+			for client in DesktopSessionScopeSelectionV1.clients {
+				model.selectedClient = client
+				for period in DesktopSessionScopeSelectionV1.periods {
+					model.selectedPeriod = period
+					let selection = "\(coverage)/\(client)/\(period)"
+					XCTAssertNotNil(model.historyPreparationText, selection)
+					XCTAssertEqual(model.hero.counts, [t(DesktopCopy.heroPreparing)], selection)
+					XCTAssertEqual(model.hero.amount, .none, selection)
+					XCTAssertEqual(model.hero.tokens, "—", selection)
+					if period == "today" {
+						XCTAssertTrue(model.hero.scopeLine.contains(" · "), selection)
+					} else {
+						XCTAssertEqual(model.hero.scopeLine, t(period == "7d" ? DesktopCopy.heroPeriod7d : DesktopCopy.heroPeriod30d), selection)
+					}
+					for panel in [MenuBarPanel.usage, .breakdown, .attribution, .sessions] {
+						XCTAssertTrue(model.panelIsPreparingHistory(panel), "\(selection)/\(panel)")
+						XCTAssertEqual(model.panelTabs.first { $0.id == panel }?.marked, false, "\(selection)/\(panel)")
+					}
+					XCTAssertEqual(model.sessionsPanel.scope.state, .preparingDate, selection)
+					XCTAssertTrue(model.clientTabs.allSatisfy { $0.value == "—" }, selection)
+				}
+			}
+			for value in [MenuBarValueMode.cost, .tokens] {
+				preferences.menuBarValue = value
+				XCTAssertEqual(model.menuBarText, "—")
+			}
+			XCTAssertEqual(model.menuBarAccessibilityLabel, t(DesktopCopy.appName))
+			XCTAssertFalse(model.menuBarBadged)
+			XCTAssertTrue(model.qualifierSummary?.contains(t(DesktopCopy.heroPreparing)) == true)
+			XCTAssertNil(model.refreshAnnouncement)
+			XCTAssertFalse(model.usageUnreadable)
+			XCTAssertFalse(model.notices.contains { ["usage", "warning.usage_unavailable", "refresh.failed"].contains($0.id) })
+		}
+
+		if let output = ProcessInfo.processInfo.environment["AGENTDECK_WITHHELD_USAGE_RENDER_DIR"] {
+			let environment = ProcessInfo.processInfo.environment
+			let overrides = ["AGENTDECK_TEST_WIDTH": "420", "AGENTDECK_TEST_LOCALE": "zh-Hans", "AGENTDECK_TEST_APPEARANCE": "light"]
+			for (key, value) in overrides { setenv(key, value, 1) }
+			defer {
+				for key in overrides.keys {
+					if let old = environment[key] { setenv(key, old, 1) } else { unsetenv(key) }
+				}
+			}
+			model.selectedClient = "all"
+			model.selectPanel(.usage)
+			for period in ["today", "30d"] {
+				model.selectedPeriod = period
+				let bitmap = try historyPanelBitmap(model, width: 420, theme: "light")
+				try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to:
+					URL(fileURLWithPath: output).appendingPathComponent("native-history-no-events-420-zh-light-\(period).png"))
+			}
+		}
+
+		let failedSessions = try historyPublication(complete: false, unavailablePanel: .sessions, withheldUsageCoverage: "partial")
+		stream.continuation.yield(failedSessions)
+		try await waitForDateSurface { coordinator.servingHeader?.publicationID == failedSessions.header.publicationID }
+		XCTAssertTrue(model.panelIsPreparingHistory(.usage))
+		XCTAssertFalse(model.panelIsPreparingHistory(.sessions))
+		XCTAssertEqual(model.panelTabs.first { $0.id == .sessions }?.marked, true)
+		XCTAssertEqual(model.sessionsPanel.scope.state, .unavailable)
+		XCTAssertNotNil(model.sessionsPanel.scope.notice)
+
+		let full = try historyPublication(complete: true, codexHasUsage: false)
+		stream.continuation.yield(full)
+		try await waitForDateSurface { coordinator.servingHeader?.publicationID == full.header.publicationID }
+		XCTAssertTrue(model.showsScanProgressStatus)
+		model.selectedClient = "all"
+		for period in DesktopSessionScopeSelectionV1.periods {
+			model.selectedPeriod = period
+			XCTAssertNil(model.historyPreparationText)
+			XCTAssertFalse(model.panelIsPreparingHistory(.usage))
+			XCTAssertEqual(model.hero.amount, .zero)
+			XCTAssertEqual(model.activePeriod?.totals.events, 0)
+		}
+		stream.continuation.finish()
+		await refresh.value
+	}
+
+	func testOnlyWithheldServingUsageIsPreparation() async throws {
+		let stream = AsyncThrowingStream<DesktopServingSnapshotV2, Error>.makeStream()
+		let host = HistoryServingHost(initialProgress: historyProgress(1), publications: stream.stream)
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:01:00Z"))
+		let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: healthySnapshotStore(), wallNow: { now })
+		let model = MenuBarViewModel(coordinator: coordinator,
+			switchController: SwitchController(transport: StubSwitchTransport(), refreshCoordinator: coordinator),
+			preferences: DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar()), now: { now })
+		let refresh = Task { await coordinator.refresh() }
+		defer { stream.continuation.finish() }
+		let covered = try historyPublication(complete: false, withheldUsageCoverage: "complete")
+		let schema = try historyPublication(complete: false, withheldUsageCoverage: "partial", schemaAhead: true)
+		let readFailure = try historyPublication(complete: false, presentationAvailable: false)
+		for snapshot in [covered, schema, readFailure] {
+			stream.continuation.yield(snapshot)
+			try await waitForDateSurface {
+				coordinator.servingHeader?.publicationID == snapshot.header.publicationID && coordinator.scanProgress?.sequence == 1
+			}
+			XCTAssertTrue(model.showsScanProgressStatus)
+			assertUsageIsUnavailable(model, schemaAhead: snapshot == schema)
+		}
+		stream.continuation.finish()
+		await refresh.value
+
+		let legacy = historyFixture(presentationAvailable: false)
+		let legacyHost = StubDesktopHost(behavior: .envelope(legacy))
+		let legacyModel = await makeModel(host: legacyHost)
+		await legacyModel.coordinator.refresh()
+		legacyHost.behavior = .suspendedEnvelope(legacy)
+		legacyHost.importingProgress = historyProgress(1)
+		let legacyRefresh = Task { await legacyModel.coordinator.refresh() }
+		try await waitForDateSurface { legacyModel.coordinator.scanProgress?.sequence == 1 }
+		XCTAssertNil(legacyModel.coordinator.servingHeader)
+		XCTAssertTrue(legacyModel.showsScanProgressStatus)
+		assertUsageIsUnavailable(legacyModel)
+		legacyHost.resume()
+		await legacyRefresh.value
+	}
+
+	func testWithheldUsageRegainsItsWarningWhenTheScanStops() async throws {
+		let pending = try historyPublication(complete: false, withheldUsageCoverage: "update_pending")
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:01:00Z"))
+		for failed in [false, true] {
+			let stream = AsyncThrowingStream<DesktopServingSnapshotV2, Error>.makeStream()
+			let host = HistoryServingHost(initialProgress: historyProgress(1), publications: stream.stream)
+			let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: healthySnapshotStore(), wallNow: { now })
+			let model = MenuBarViewModel(coordinator: coordinator,
+				switchController: SwitchController(transport: StubSwitchTransport(), refreshCoordinator: coordinator),
+				preferences: DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar()), now: { now })
+			let refresh = Task { await coordinator.refresh() }
+			defer { stream.continuation.finish() }
+			stream.continuation.yield(pending)
+			try await waitForDateSurface {
+				coordinator.servingHeader?.publicationID == pending.header.publicationID && model.showsScanProgressStatus
+			}
+			XCTAssertEqual(model.hero.counts, [t(DesktopCopy.heroPreparing)])
+			stream.continuation.finish(throwing: failed ? HelperExecutionError.timedOut : nil)
+			await refresh.value
+			XCTAssertFalse(model.showsScanProgressStatus)
+			assertUsageIsUnavailable(model)
+			XCTAssertEqual(model.notices.contains { $0.id == "refresh.failed" }, failed)
+		}
+	}
+
+	private func historyPanelBitmap(_ model: MenuBarViewModel, width: Int, theme: String) throws -> NSBitmapImageRep {
+		let hosting = NSHostingView(rootView: MenuBarSurfaceView(model: model, height: 640)
+			.environment(\.colorScheme, theme == "light" ? .light : .dark))
+		hosting.frame = NSRect(x: 0, y: 0, width: width, height: 640)
+		hosting.appearance = NSAppearance(named: theme == "light" ? .aqua : .darkAqua)
+		hosting.layoutSubtreeIfNeeded()
+		hosting.displayIfNeeded()
+		let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width * 2, pixelsHigh: 1280,
+			bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+			colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+		bitmap.size = hosting.bounds.size
+		hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+		return bitmap
+	}
+
 	func testHistoryPreparationRendersWholeCountInBothLanguages() async throws {
 		let environmentNames = ["AGENTDECK_TEST_WIDTH", "AGENTDECK_TEST_LOCALE", "AGENTDECK_TEST_APPEARANCE"]
 		let oldEnvironment = ProcessInfo.processInfo.environment
@@ -814,17 +1042,7 @@ final class MenuBarViewModelTests: XCTestCase {
 				for picker in specimen ? [false, true] : [false] {
 					if picker { model.showProviderPicker() } else { model.hideProviderPicker() }
 					XCTAssertEqual(model.providerPicker != nil, picker)
-					let hosting = NSHostingView(rootView: MenuBarSurfaceView(model: model, height: 640)
-						.environment(\.colorScheme, theme == "light" ? .light : .dark))
-					hosting.frame = NSRect(x: 0, y: 0, width: width, height: 640)
-					hosting.appearance = NSAppearance(named: theme == "light" ? .aqua : .darkAqua)
-					hosting.layoutSubtreeIfNeeded()
-					hosting.displayIfNeeded()
-					let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width * 2, pixelsHigh: 1280,
-						bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-						colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
-					bitmap.size = hosting.bounds.size
-					hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+					let bitmap = try historyPanelBitmap(model, width: width, theme: theme)
 					let image = try XCTUnwrap(bitmap.cgImage)
 					let strip = try XCTUnwrap(image.cropping(to: CGRect(x: 0, y: 90, width: width * 2, height: 88)))
 					let request = VNRecognizeTextRequest()

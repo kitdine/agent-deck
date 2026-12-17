@@ -50,6 +50,7 @@ export const MENUBAR_PAGES = [
       one("history-preparation-ready", "历史窗口已就绪", { serving: "rebuilding", period: "7d" }),
       one("history-preparation-ready-all-empty", "历史已就绪 · 全部为零", { serving: "rebuilding", state: "empty", period: "30d" }),
       one("history-preparation-narrow-client-empty", "历史准备中 · 客户端今日无数据", { serving: "history", client: "claude", period: "30d", tab: "breakdown", emptyUsageClient: "claude" }),
+      one("history-preparation-withheld-today", "历史准备中 · 今日零值待确认", { serving: "history-withheld", theme: "light" }, { frame: "menubar" }),
     ]],
     ["悬停", [one("header-hover-money", "悬停 ⓘ", { hint: "money" }, { frame: "menubar" })]],
     ["外观", [looks("header").map((item) => ({ ...item, frame: "menubar" }))]],

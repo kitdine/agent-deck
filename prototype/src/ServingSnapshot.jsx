@@ -5,7 +5,7 @@ import { UsageRoundControls, UsageRoundNotice, useUsageRound } from "./UsageRoun
 import { ScanStatus } from "./ScanProgress.jsx";
 
 // Design-only synthetic data. No real engine, telemetry, cache or native timings.
-export const SERVING_STATES = ["memory", "disk", "rebuilding", "partial", "mixed", "first", "failed", "midnight", "invalid", "history", "history-checking", "history-failed"];
+export const SERVING_STATES = ["memory", "disk", "rebuilding", "partial", "mixed", "first", "failed", "midnight", "invalid", "history", "history-checking", "history-withheld", "history-failed"];
 const copy = {
   zh: {
     memory: ["数据已准备好", "当前显示已保存的数据"],
@@ -15,6 +15,7 @@ const copy = {
     mixed: ["今天用量已准备，其他数据仍在补齐", "今天可读；会话和项目未知，7天未准备，30天仅含已采集部分"],
     history: ["正在后台整理历史记录"],
     "history-checking": ["检查源文件"],
+    "history-withheld": ["来源覆盖未完成，今日尚无事件"],
     "history-failed": ["更新未完成", "仍可查看上次数据，可以重试"],
     first: ["正在准备数据", "尚无可用数据，准备好后会自动显示"],
     failed: ["更新未完成", "当前显示上次数据，可继续查看或重试"],
@@ -30,6 +31,7 @@ const copy = {
     mixed: ["Today usage is ready; other data is still preparing", "Today is readable; sessions and projects are unknown, 7 days unavailable, 30 days partially collected"],
     history: ["Organizing history in the background"],
     "history-checking": ["Checking source files"],
+    "history-withheld": ["Source coverage is still incomplete and today has no events"],
     "history-failed": ["Update incomplete", "Previous data remains available. You can retry"],
     first: ["Preparing your data", "No data is available yet. It will appear when ready"],
     failed: ["Update incomplete", "Previous data remains available. You can retry"],
@@ -48,14 +50,18 @@ export function useServingScenario() {
   const phase = round?.phase ?? selected;
   const [publication, setPublication] = useState(1);
   const hasSnapshot = !["first", "invalid"].includes(phase);
-  const active = ["disk", "rebuilding", "partial", "mixed", "first", "midnight", "invalid", "history", "history-checking"].includes(phase);
+  const usagePreparing = phase === "history-withheld";
+  const active = usagePreparing || ["disk", "rebuilding", "partial", "mixed", "first", "midnight", "invalid", "history", "history-checking"].includes(phase);
   const missingHistory = phase.startsWith("history") ? ["7d", "30d"] : phase === "mixed" ? ["7d"] : [];
   const historyScan = active && missingHistory.length > 0
     ? { phase: phase === "history-checking" ? "checking" : "importing", hasSnapshot, active, history: true } : null;
-  return { enabled, phase, hasSnapshot, active, publication, round, missingHistory, historyScan,
+  return { enabled, phase, hasSnapshot, active, publication, round, missingHistory, historyScan, usagePreparing,
     emptyUsageClient: params.get("emptyUsageClient"),
     ageMinutes: ["disk", "rebuilding", "failed", "midnight"].includes(phase) ? 15 : 0,
-    select: setPhase, requestRefresh: round?.start ?? (() => setPhase(missingHistory.length ? "history-checking" : hasSnapshot ? "rebuilding" : "first")),
+    select: setPhase,
+    requestRefresh: round?.start ?? (() => {
+      if (!usagePreparing) setPhase(missingHistory.length ? "history-checking" : hasSnapshot ? "rebuilding" : "first");
+    }),
     publish: () => { setPublication((n) => n + 1); setPhase("memory"); },
   };
 }

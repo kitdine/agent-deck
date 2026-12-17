@@ -697,7 +697,7 @@ final class MenuBarViewModel {
 	/// Normally only the age of the snapshot's own `generated_at`; past six
 	/// hours it spells out that this is the last one.
 	var freshnessText: String? {
-		guard !usageUnreadable, let generatedAt = presentation.snapshot?.data.generatedAt else { return nil }
+		guard !usageUnreadable, !isPreparingUsage, let generatedAt = presentation.snapshot?.data.generatedAt else { return nil }
 		return DesktopFormat.timestamp(generatedAt).map { now().timeIntervalSince($0) > 6 * 3600 } == true
 			? t(DesktopCopy.freshnessLastUpdated, DesktopFormat.ago(generatedAt, now: now()))
 			: DesktopFormat.age(generatedAt, now: now())
@@ -712,7 +712,11 @@ final class MenuBarViewModel {
 		}
 		if qualifiers.contains(.offline) { parts.append(t(DesktopCopy.offline)) }
 		if qualifiers.contains(.failing) { parts.append(t(DesktopCopy.failing)) }
-		if qualifiers.contains(.partial) { parts.append(t(DesktopCopy.partial)) }
+		if isPreparingUsage {
+			parts.append(t(DesktopCopy.heroPreparing))
+		} else if qualifiers.contains(.partial) {
+			parts.append(t(DesktopCopy.partial))
+		}
 		if qualifiers.contains(.empty) { parts.append(emptyCopy) }
 		guard !parts.isEmpty else { return nil }
 		return t(DesktopCopy.qualifierList, parts.joined(separator: " · "))
@@ -736,8 +740,8 @@ final class MenuBarViewModel {
 	}
 
 	var hasSchemaSignal: Bool { snapshot?.health.checks.contains { $0.code == "schema_ahead" } ?? false }
-	/// No usage at all: nothing on the panels that read it can be shown.
-	var usageUnreadable: Bool { !hasSchemaSignal && snapshot?.usage.presentation.available == false }
+	/// A missing usage projection can also be a zero withheld during collection.
+	var usageUnreadable: Bool { !hasSchemaSignal && snapshot?.usage.presentation.available == false && !isPreparingUsage }
 	var sectionUnavailableText: String { t(hasSchemaSignal ? DesktopCopy.schemaSignalSectionUnavailable : DesktopCopy.sectionUnavailable) }
 	var switchingUnavailableText: String { t(hasSchemaSignal ? DesktopCopy.schemaSignalSwitchUnavailable : DesktopCopy.switchingUnavailable) }
 
@@ -928,10 +932,26 @@ final class MenuBarViewModel {
 
 	var activePeriod: DesktopUsagePeriodV1? { selectedUsage?.1 }
 
-	private var preparingHistoryPeriods: [String] {
-		guard surface == .dataSurface, !hasSchemaSignal, showsScanProgressStatus,
+	private var scanIsInProgress: Bool {
+		guard showsScanProgressStatus,
 			let progress = coordinator.scanProgress, progress.stage != .completed,
-			progress.usage.state != "failed", progress.session.state != "failed" else { return [] }
+			progress.usage.state != "failed", progress.session.state != "failed" else { return false }
+		return true
+	}
+
+	private var isPreparingUsage: Bool {
+		guard scanIsInProgress, !hasSchemaSignal, let publication = presentation.snapshot,
+			!publication.data.usage.presentation.available,
+			let coverage = coordinator.servingHeader?.usageCoverage, coverage.state != "complete"
+		else { return false }
+		// Build may leave usage unavailable after a Core open failure. That
+		// failure is explicit even if the subsequent coverage read succeeds.
+		return !publication.warnings.contains("usage_unavailable")
+	}
+
+	private var preparingHistoryPeriods: [String] {
+		guard surface == .dataSurface, !hasSchemaSignal, scanIsInProgress,
+			snapshot?.usage.presentation.available == true || isPreparingUsage else { return [] }
 		// The publication supplies All windows even when the inventory is
 		// empty. Individual clients may remain unavailable after publication.
 		return ["7d", "30d"].filter { usage(client: "all", period: $0) == nil }
@@ -942,7 +962,9 @@ final class MenuBarViewModel {
 	}
 
 	func panelIsPreparingHistory(_ panel: MenuBarPanel) -> Bool {
-		guard panel != .quota, isPreparingSelectedHistoryPeriod, selectedUsage == nil,
+		guard panel != .quota, selectedUsage == nil else { return false }
+		if isPreparingUsage { return panel != .sessions || sessionsArePreparingHistory }
+		guard isPreparingSelectedHistoryPeriod,
 			let presentation = snapshot?.usage.presentation, presentation.available,
 			let allScope = presentation.scopes.first(where: { $0.client == "all" }), allScope.periods.available,
 			let scope = activeScope else { return false }
@@ -950,25 +972,27 @@ final class MenuBarViewModel {
 		// events. The shared projection can still be preparing its history.
 		guard scope.periods.available || (scope.periods.items.isEmpty && allScope.periods.items.map(\.period) == ["today"])
 		else { return false }
-		if panel == .sessions {
-			// Only the narrow publication's expected session gap is provisional.
-			// Keep already readable views and independent selection failures.
-			let unavailable = DesktopSessionScopeSummaryReasonV1.sessionsUnavailable.rawValue
-			guard coordinator.servingHeader?.sessionPrepared == false, sessionScopeField.view?.reason == unavailable,
-				!sessionScopePanelIsReady else { return false }
-			if case let .failed(selection) = sessionScope.request,
-				selection.client == selectedClient, selection.period == selectedPeriod {
-				return sessionScope.failureReason == unavailable
-			}
-			return true
-		}
 		let availabilityScope = scope.periods.available ? scope : allScope
 		switch panel {
 		case .usage: return allScope.daily.available && availabilityScope.daily.available
 		case .breakdown: return presentation.clientSubtotals.available
 		case .attribution: return allScope.quality.available && availabilityScope.quality.available
-		case .quota, .sessions: return false
+		case .sessions: return sessionsArePreparingHistory
+		case .quota: return false
 		}
+	}
+
+	private var sessionsArePreparingHistory: Bool {
+		// Only the narrow publication's expected session gap is provisional.
+		// Keep already readable views and independent selection failures.
+		let unavailable = DesktopSessionScopeSummaryReasonV1.sessionsUnavailable.rawValue
+		guard coordinator.servingHeader?.sessionPrepared == false, sessionScopeField.view?.reason == unavailable,
+			!sessionScopePanelIsReady else { return false }
+		if case let .failed(selection) = sessionScope.request,
+			selection.client == selectedClient, selection.period == selectedPeriod {
+			return sessionScope.failureReason == unavailable
+		}
+		return true
 	}
 
 	var historyPreparationText: String? {
@@ -1023,7 +1047,7 @@ final class MenuBarViewModel {
 	var hero: MenuBarHero {
 		guard !hasSchemaSignal, let (scope, period) = selectedUsage else {
 			let reason = hasSchemaSignal ? t(DesktopCopy.schemaSignalSectionUnavailable)
-				: !isPeriodAvailable(selectedPeriod) || isPreparingSelectedHistoryPeriod
+				: !isPeriodAvailable(selectedPeriod) || isPreparingSelectedHistoryPeriod || isPreparingUsage
 					? t(DesktopCopy.heroPreparing) : t(DesktopCopy.heroUnavailable)
 			return MenuBarHero(scopeLine: heroScopeLine, amount: .none, hint: [], tokens: "—", counts: [reason])
 		}

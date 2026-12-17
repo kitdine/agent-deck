@@ -1800,13 +1800,15 @@ function PopoverSurface({
   const missingPeriod = (serving?.phase === "midnight" && period === "today") || missingHistory;
   const historyScan = !schema && !unavailable ? serving?.historyScan : null;
   const preparingHistoryDate = missingHistory && historyScan;
+  const preparingUsage = historyScan && serving.usagePreparing;
+  const preparingDate = preparingHistoryDate || preparingUsage;
   const effectiveState = unavailable ? "unavailable" : state;
   const emptyUsageClient = serving?.emptyUsageClient === client;
   const missingUsageDomain = view.breakdown.missing || emptyUsageClient;
   const unreadableUsage = unavailable && new URLSearchParams(window.location.search).get("usageUnreadable") === "1";
-  const noData = unavailable || schema || missingPeriod || missingUsageDomain;
+  const noData = unavailable || schema || missingPeriod || missingUsageDomain || preparingUsage;
   const sessionScopeUnavailable = auxDefaultUnavailable || auxScope === null;
-  const historyPanelPreparing = (key) => preparingHistoryDate && key !== "quota"
+  const historyPanelPreparing = (key) => preparingDate && key !== "quota"
     && (!emptyUsageClient || serving.missingHistory.length === 2)
     && (key === "sessions" ? !sessionScopeUnavailable : !view.breakdown.missing);
 
@@ -1952,7 +1954,7 @@ function PopoverSurface({
           <strong>{dict.app}</strong>
         </div>
         <div className="header-right">
-          {!unavailable && (
+          {!unavailable && !preparingUsage && (
             <span className="freshness">
               {visibleRefreshStatus === "success" ? dict.status.justNow : freshnessText(serving?.ageMinutes ?? ageMinutes, lang)}
             </span>
@@ -2060,7 +2062,7 @@ function PopoverSurface({
             {noData
               ? schema
                 ? dict.status.schemaSignalSectionUnavailable
-                : preparingHistoryDate || (missingPeriod && !missingHistory) ? dict.historyPreparation.period : dict.status.unavailable
+                : preparingDate || (missingPeriod && !missingHistory) ? dict.historyPreparation.period : dict.status.unavailable
               : [
                   ["events", view.totals.events],
                   ["sessions", mixed ? null : caseTotals?.sessions ?? view.totals.sessions],
