@@ -129,7 +129,7 @@ function SessionDetail({item,lang,labels,reason,rule,copied,onCopy}){
     <span className="visually-hidden" role="status">{copied&&result(copied.kind)}</span>
   </div>;
 }
-export function AuxiliarySessions({lang,client,period,scope,onScope,scenario,retaining,onRetry,signals,StatGrid}) {
+export function AuxiliarySessions({lang,client,period,scope,onScope,scenario,retaining,onRetry,signals,StatGrid,preparingDateCopy}) {
   const zh=lang==='zh';const t=(a,b)=>zh?a:b;
   const labels={work:t('工作','Work'),auxiliary:t('辅助','Auxiliary'),all:t('全部','All'),unknown:t('未知','Unknown')};
   const [detail,setDetail]=useState(null);const [copied,setCopied]=useState(null);const [menu,setMenu]=useState(null);
@@ -181,12 +181,13 @@ export function AuxiliarySessions({lang,client,period,scope,onScope,scenario,ret
       </div>
       <Hint id="sessions" as="span" className="hint-icon" label={t('会话范围说明','About session scope')} lines={scopeHint} role="note"><Info size={14}/></Hint>
     </div>
-    <div className={notice?'asc-notice':'visually-hidden'}>
+    {!preparingDateCopy && <div className={notice?'asc-notice':'visually-hidden'}>
       {notice&&(state==='loading'?<SpinnerGap size={13} className="spin" aria-hidden="true"/>:<Warning size={13} weight="fill" aria-hidden="true"/>)}
       <span role="status" aria-live="polite" aria-atomic="true">{notice}</span>
       {state==='failed'&&<button type="button" className="asc-link" onClick={onRetry}>{t('重试','Retry')}</button>}
-    </div>
-    {state==='unavailable'?null:data.length===0?<>
+    </div>}
+    {preparingDateCopy ? <div className="unavailable" data-history-panel-preparing data-domain-unavailable={period}><p>{preparingDateCopy}</p></div>
+      :state==='unavailable'?null:data.length===0?<>
       <div className="card asc-empty"><ChatCircleDots size={22}/><span>{scope==='auxiliary'?t('没有辅助会话','No auxiliary sessions'):scope==='work'?t('没有工作会话','No work sessions'):t('没有会话','No sessions')}</span></div>
     </>:<>
       <div className="asc-stats" data-asc-stats><StatGrid items={stats}/></div>

@@ -120,6 +120,90 @@ async function shoot(item) {
     await run("new Promise((done)=>setTimeout(done,500))");
     const clip = await run(`(()=>{const b=[...document.querySelectorAll(${JSON.stringify(frame.select)})].map((n)=>n.getBoundingClientRect()).filter((r)=>r.width);if(!b.length)return null;const x=Math.min(...b.map((r)=>r.left))-14,y=Math.min(...b.map((r)=>r.top))-14;return{x:Math.max(0,x+scrollX),y:Math.max(0,y+scrollY),width:Math.max(...b.map((r)=>r.right))+14-Math.max(0,x),height:Math.max(...b.map((r)=>r.bottom))+14-Math.max(0,y)}})()`);
     if (!clip) throw new Error("nothing rendered");
+    if (item.id.startsWith("history-preparation-")) {
+      const sample = item.id.slice("history-preparation-".length);
+      const count = "5,210\u00a0/\u00a07,547";
+      const chinese = `正在后台整理历史记录 · ${count}，可以继续使用`;
+      const english = `Organizing history in the background · ${count}. You can keep using AgentDeck.`;
+      const expected = {
+        zh: chinese, "zh-30": chinese, independent: chinese, en: english, picker: english, "narrow-client-empty": chinese,
+        "withheld-today": chinese,
+        unknown: "正在后台整理历史记录，可以继续使用",
+      }[sample] ?? null;
+      const withheldToday = sample === "withheld-today";
+      const preparingDate = withheldToday || ["zh-30", "en", "unknown", "independent", "narrow-client-empty"].includes(sample);
+      const title = sample === "unknown" ? "7 天" : sample === "en" ? "30 Days" : "30 天";
+      const issue = await run(`(async () => {
+        const row = document.querySelector("[data-history-preparation]");
+        if ((row?.textContent.trim() ?? null) !== ${JSON.stringify(expected)}) return "wrong history preparation copy";
+        const hero = document.querySelector(".hero-counts");
+        const preparing = hero?.textContent.includes(${JSON.stringify(item.q.lang === "en" ? "Preparing this date window" : "正在准备所选日期")});
+        if (preparing !== ${preparingDate}) return "wrong history date status";
+        const periodTitle = document.querySelector(".hero > div:first-child > span")?.textContent.trim();
+        if (${preparingDate && !withheldToday} && periodTitle !== ${JSON.stringify(title)}) return "unpublished history title has a date range";
+        if (${withheldToday} && (!periodTitle?.startsWith("今日 · ")
+          || document.querySelector(".menubar-item strong")?.textContent !== "—"
+          || document.querySelector(".hero-amount strong")?.textContent !== "—"
+          || Array.from(document.querySelectorAll(".clients b")).some((item) => item.textContent !== "—"))) {
+          return "withheld today lost its date or showed a measured amount";
+        }
+        if (${sample.startsWith("ready")} && !periodTitle?.includes(" – ")) return "published history title lost its date range";
+        if (${preparingDate || sample === "failed"}) {
+          const initial = document.querySelector(".tabs [aria-selected=true]");
+          const quota = document.querySelector('[data-tab="quota"] .tab-warn');
+          for (const id of ["usage", "breakdown", "attribution", "sessions"]) {
+            const independent = ${sample === "independent"} && id === "sessions";
+            const waiting = ${preparingDate} && !independent;
+            const tab = document.querySelector('[data-tab="' + id + '"]');
+            tab.click();
+            await new Promise(requestAnimationFrame);
+            if (!!tab.querySelector(".tab-warn") === waiting) return "wrong history warning mark for " + id;
+            if (waiting) {
+              const panel = document.querySelector(".scroll [data-history-panel-preparing]");
+              if (panel?.textContent !== ${JSON.stringify(item.q.lang === "en" ? "Data for this date window will appear when ready" : "所选日期的数据准备好后会自动显示")}) return "wrong history wait panel for " + id;
+              if (id === "sessions" && !document.querySelector(".scroll .asc-scope button")) return "missing session scope controls";
+            } else if (!document.querySelector(independent ? ".scroll [data-aux-default-unavailable]" : ".scroll .domain-missing")) {
+              return "missing failure card for " + id;
+            }
+          }
+          if (document.querySelector('[data-tab="quota"] .tab-warn') !== quota) return "history changed the quota mark";
+          initial.click();
+          await new Promise(requestAnimationFrame);
+        }
+        if (${sample === "narrow-client-empty"}) {
+          const initialPeriod = document.querySelector(".periods [aria-selected=true]");
+          document.querySelector(".periods button").click();
+          await new Promise(requestAnimationFrame);
+          if (!document.querySelector('[data-tab="breakdown"] .tab-warn')
+            || document.querySelector(".scroll [data-history-panel-preparing]")) return "today lost its unavailable status";
+          initialPeriod.click();
+          await new Promise(requestAnimationFrame);
+        }
+        if (!row) {
+          if (${sample === "failed"} && !document.querySelector("[data-serving-retry]")) return "missing retry";
+          return "";
+        }
+        const rect = row.getBoundingClientRect();
+        const header = document.querySelector(".popover header").getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(row);
+        if (rect.top < header.bottom || [...range.getClientRects()].some(
+          text => text.left < rect.left - 1 || text.right > rect.right + 1 || text.bottom > rect.bottom + 1
+        )) return "history copy overflows its row";
+        const text = row.firstChild;
+        const count = ${JSON.stringify(count)};
+        const start = text.textContent.indexOf(count);
+        if (start >= 0) {
+          range.setStart(text, start);
+          range.setEnd(text, start + count.length);
+          if (range.getClientRects().length !== 1) return "history count wraps";
+        }
+        const track = document.querySelector(".scan-line-track i");
+        if (!track || Math.abs(parseFloat(track.style.width) - ${sample === "unknown" ? 14 : 14 + 70 * 5210 / 7547}) > 0.001) return "wrong scan progress";
+        return "";
+      })()`);
+      if (issue) throw new Error(issue);
+    }
     const wantsHint = item.q.hint ?? item.act?.find(([kind]) => kind === "hover")?.[1];
     if (wantsHint && !(await run(`!!document.querySelector(".hint-bubble")`))) throw new Error(`hint ${wantsHint} not shown`);
     const scrollTarget = {

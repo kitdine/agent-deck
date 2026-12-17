@@ -896,11 +896,12 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, scan ScanOptio
 		options.Abort = func() { coordinator.ConsumerDone(ingest.ConsumerSession) }
 	}
 	writer := &sessionWriter{ctx: ctx, db: db, coordinator: coordinator, inventoryID: scan.CoverageInventoryID, round: scan.ProofRound, failures: failures, home: home}
-	defer func() { writer.rereads.close() }()
-	defer writer.abort()
-	if len(paths) >= 3 && len(paths) <= maxRereadPaths && db.Stats().MaxOpenConnections != 1 {
+	writer.rereads = scan.RereadRound.writerPlan(db)
+	if writer.rereads == nil && len(paths) >= 3 && len(paths) <= maxRereadPaths && db.Stats().MaxOpenConnections != 1 {
 		writer.rereads = &sessionRereadPlan{rowLimit: maxRereadRowIDs}
+		defer writer.rereads.close()
 	}
+	defer writer.abort()
 	var sourceErrors, deferredFailure error
 	writer.report = func(changed bool, documents int, err error) {
 		if err != nil {

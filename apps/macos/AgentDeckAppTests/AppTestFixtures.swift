@@ -665,6 +665,7 @@ final class StubDesktopHost: DesktopSnapshotRefreshing {
 	)
 	private(set) var refreshCount = 0
 	private var continuation: CheckedContinuation<Void, Never>?
+	var reportProgress: (@Sendable (DesktopScanProgress) -> Void)?
 
 	init(behavior: Behavior) {
 		self.behavior = behavior
@@ -687,6 +688,8 @@ final class StubDesktopHost: DesktopSnapshotRefreshing {
 	}
 
 	func refresh(recentLimit: Int, progress: @escaping @Sendable (DesktopScanProgress) -> Void) async throws -> DesktopWireEnvelopeV1 {
+		reportProgress = progress
+		defer { reportProgress = nil }
 		progress(.waiting)
 		if case .suspendedEnvelope = behavior {
 			progress(importingProgress)

@@ -2798,6 +2798,10 @@ interval. Partial overlap alone cannot establish a remainder. Reprocessing
 corrects proven duplicates in place. Frozen deltas from sources deleted or
 moved before the first upgraded scan can remain in totals.
 
+Desktop bootstrap can reuse the session document deletion plan across source
+batches. Each batch keeps its existing commit and publication boundaries.
+A commit on another session database connection invalidates the cached rowids.
+
 A build limited to core schema 40 cannot open the migrated core. Where
 database formats permit access, older readers can count a Guardian subtotal
 as the requester's own usage. Older writers can restore inherited copies,
@@ -3232,7 +3236,7 @@ write action; it holds no state of its own that matters.
 - **Boundary.** The app runs the embedded helper. The serving host uses the
   private v2 bootstrap stream. The v1 host decodes the versioned `scan` NDJSON
   stream before decoding `desktop snapshot`'s wire-v1 envelope. Waiting,
-  source checking, committed import counts, and statistics are shown while the
+  source checking, processed import counts, and statistics are shown while the
   helper is still running. Valid serving publications may be delivered during
   a refresh. A refresh failure retains the latest displayable publication and
   the retry state. Closing the popover detaches only its presentation while the helper and
@@ -3241,6 +3245,47 @@ write action; it holds no state of its own that matters.
   database directly, opens no port, and makes no network request. The Go helper
   and the existing AgentDeck state stay authoritative; everything the app holds
   is a disposable projection of them.
+- **Historical import.** During an active scan with a displayable publication,
+  the menu bar shows background history status below the header while the
+  publication's All scope is missing a 7-day or 30-day window. A complete
+  publication includes both All windows even when their totals are zero.
+  A client with no usage can still have unavailable periods after that
+  publication and keeps its normal unavailable state. The status says AgentDeck can
+  still be used and shows one file count when both domain totals are known.
+  It stays visible while Today is selected. Selecting an unpublished
+  historical window during that scan shows “Preparing this date window”
+  and the period name alone. Published windows retain their date ranges.
+  Usage, Breakdown, Attribution, and Sessions show “Data for this date window
+  will appear when ready” without a tab warning when the pending window is the
+  sole cause of the panel's missing data. In a today-only publication, a
+  client without events today gets the same neutral state for the unpublished
+  historical windows. The All scope's daily and quality availability and the
+  publication's client subtotals still govern their respective panels.
+  The Sessions scope controls remain visible. Independent failures keep their
+  existing warnings. When the serving publication withholds a zero before
+  usage source coverage completes, the active scan shows the same preparation
+  state for Today and both historical windows. Amounts remain unavailable,
+  Today retains its date, and the status is announced as preparation. This
+  state requires the serving coverage header and no explicit usage-read
+  failure. It ends when the scan stops or usable data is published.
+  Quota follows its own availability rules. The count
+  stays on one line within the status, including at 280 points. The English
+  status ends with “You can keep using AgentDeck.”
+  The status disappears when those historical windows are available or the
+  scan completes or fails. Existing refresh failure and retry controls still
+  apply. A refresh over an available set of historical windows uses the
+  header progress line.
+- **File progress.** Loading counts and hover details show each domain's
+  `committed + skipped`, capped at `total`. The background history status
+  and the import portion of the header line use the domain with the lower
+  completion ratio because both domains must finish. The private bootstrap
+  stream reports the whole accepted inventory per domain from the start of
+  import. A recoverable unreadable source adds to handled work without adding
+  a commit. Source issues still describe coverage failures. Batch offsets
+  accumulate across the inventory, and closing session reconciliation adds
+  no file count. A successfully completed domain with a known total displays
+  the full total, including with the v1 stream. If totals are unknown, the
+  history status shows only the explanation.
 - **Current usage scan.** Above the client filters, the app shows the positive
   `changes.malformed` count across all clients from a trustworthy terminal
   with usage `completed`. The paired helper and current app-owned invocation

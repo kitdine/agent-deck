@@ -89,8 +89,8 @@ enum DesktopCopy {
 	static let hourRangeShort = "%1$lld–%2$lldh"
 	static let scanFileCounts = "%1$@ / %2$@"
 	static let scanComplete = "Complete"
-	static let scanCommittedFiles = "Committed files"
-	static let scanCommittedFilesSkipped = "Committed files · %lld skipped"
+	static let historyPreparing = "Organizing history in the background. You can keep using AgentDeck."
+	static let historyPreparingCount = "Organizing history in the background · %@. You can keep using AgentDeck."
 	static let scanCountUnknown = "File count is not known yet"
 	static let scanInitial = "Your data will appear when the snapshot is ready"
 	static let scanRefreshProgress = "Refresh progress"
@@ -956,8 +956,8 @@ enum DesktopCopy {
 		scanRefreshProgress,
 		scanInitial,
 		scanCountUnknown,
-		scanCommittedFilesSkipped,
-		scanCommittedFiles,
+		historyPreparingCount,
+		historyPreparing,
 		scanComplete,
 		scanFileCounts,
 		hourRangeShort,

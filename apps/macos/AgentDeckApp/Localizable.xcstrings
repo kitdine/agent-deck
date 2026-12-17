@@ -1931,34 +1931,34 @@
         }
       }
     },
-    "Committed files · %lld skipped": {
+    "Organizing history in the background · %@. You can keep using AgentDeck.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Committed files · %lld skipped"
+            "value": "Organizing history in the background · %@. You can keep using AgentDeck."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "按已提交文件计数 · 已跳过 %lld"
+            "value": "正在后台整理历史记录 · %@，可以继续使用"
           }
         }
       }
     },
-    "Committed files": {
+    "Organizing history in the background. You can keep using AgentDeck.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Committed files"
+            "value": "Organizing history in the background. You can keep using AgentDeck."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "按已提交文件计数"
+            "value": "正在后台整理历史记录，可以继续使用"
           }
         }
       }

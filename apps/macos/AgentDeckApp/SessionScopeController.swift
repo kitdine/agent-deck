@@ -218,6 +218,8 @@ enum SessionScopeSurfaceState: Equatable, Sendable {
 	case defaultUnknown
 	/// No complete view exists: nothing is counted.
 	case unavailable
+	/// The selected historical window is still being prepared.
+	case preparingDate
 	/// A complete view is shown, possibly while a newer request is pending
 	/// or after one failed.
 	case ready
@@ -563,6 +565,7 @@ extension MenuBarViewModel {
 	}
 
 	private func unavailableScopePanel(_ controller: SessionScopeController, requested: DesktopSessionScopeV1, signals: WorkSignalPanelModel) -> SessionScopePanelModel {
+		let preparing = panelIsPreparingHistory(.sessions)
 		let unavailable = t(DesktopCopy.sessionScopeUnavailable)
 		let notice: SessionScopeNotice = switch controller.request {
 		case let .loading(pending): .init(text: t(DesktopCopy.sessionScopeLoading, SessionOriginCopy.scope(pending.scope)), isLoading: true)
@@ -570,9 +573,9 @@ extension MenuBarViewModel {
 		case .idle: .init(text: unavailable)
 		}
 		return SessionScopePanelModel(
-			state: .unavailable, choices: scopeChoices(selected: requested), choicesEnabled: controller.acceptsChoices,
+			state: preparing ? .preparingDate : .unavailable, choices: scopeChoices(selected: requested), choicesEnabled: controller.acceptsChoices,
 			selectionKey: "unavailable", scopeHint: [t(DesktopCopy.sessionScopeNote), t(DesktopCopy.sessionScopeProjectsNote)],
-			notice: notice, workSignals: signals, announcement: notice.isLoading ? nil : notice.text
+			notice: preparing ? nil : notice, workSignals: signals, announcement: preparing || notice.isLoading ? nil : notice.text
 		)
 	}
 

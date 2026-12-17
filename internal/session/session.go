@@ -226,6 +226,8 @@ type ScanOptions struct {
 	UnreadablePaths map[string]bool
 	// Batch retains the global source set; a priority batch cannot delete history.
 	Batch bool
+	// RereadRound optionally shares the document deletion plan across batches.
+	RereadRound *RereadRound
 	// ReduceWorkers overrides ingest.ReduceWorkers when positive.
 	ReduceWorkers int
 	Failures      *ingest.FailureCache
@@ -286,7 +288,7 @@ func ScanWithOptions(ctx context.Context, db *sql.DB, home string, options ScanO
 		return ScanResult{}, err
 	}
 	if unchanged {
-		err = commitUnchangedCoverage(ctx, db, paths, options.CoverageInventoryID, options.ProofRound)
+		err = commitUnchangedCoverage(ctx, db, paths, options.CoverageInventoryID, options.ProofRound, options.RereadRound.writerPlan(db))
 		if err != nil {
 			if !errors.Is(err, errUnchangedSetChanged) && !ingest.IsSourceReadError(err) {
 				return ScanResult{}, err
@@ -733,14 +735,16 @@ type sourcePrecondition struct {
 // writeTxRows sources. Each row is independent; the inventory stays pending
 // until every source has committed, so a split commit exposes nothing early.
 func commitUnchangedSessionCoverageBatch(ctx context.Context, db *sql.DB, sources []source, inventoryID string) error {
-	return commitUnchangedCoverage(ctx, db, sources, inventoryID, nil)
+	return commitUnchangedCoverage(ctx, db, sources, inventoryID, nil, nil)
 }
 
-func commitUnchangedCoverage(ctx context.Context, db *sql.DB, sources []source, inventoryID string, round *store.AntigravityProofRound) error {
+func commitUnchangedCoverage(ctx context.Context, db *sql.DB, sources []source, inventoryID string, round *store.AntigravityProofRound, rereads *sessionRereadPlan) error {
 	if inventoryID == "" {
 		return nil
 	}
-	w := sessionWriter{ctx: ctx, db: db, round: round}
+	// This writes only coverage. Using the same connection preserves the
+	// document plan, with the usual validation after reserving the writer.
+	w := sessionWriter{ctx: ctx, db: db, round: round, rereads: rereads}
 	defer w.abort()
 	for start := 0; start < len(sources); start += writeTxRows {
 		if err := w.begin(); err != nil {

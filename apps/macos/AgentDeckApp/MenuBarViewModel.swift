@@ -611,7 +611,7 @@ final class MenuBarViewModel {
 		return providerPickerClient == nil ? refreshAnnouncement : nil
 	}
 
-	/// A refresh over data already on screen is only a line under the title bar.
+	/// A refresh can publish progress while retaining readable data.
 	var showsScanProgressStatus: Bool {
 		guard coordinator.scanProgress != nil else { return false }
 		if case .refreshing = coordinator.state { return true }
@@ -637,14 +637,37 @@ final class MenuBarViewModel {
 		let value: String
 	}
 
+	private struct ScanFileProgress {
+		let processed: Int
+		let total: Int
+
+		init?(_ domain: DesktopScanDomainProgress) {
+			guard let total = domain.total, total >= 0 else { return nil }
+			self.total = total
+			// Clamp before adding so even an oversized report cannot overflow.
+			let committed = min(total, max(0, domain.committed))
+			processed = domain.state == "completed" ? total
+				: committed + min(total - committed, max(0, domain.skipped))
+		}
+
+		var fraction: Double { total == 0 ? 1 : Double(processed) / Double(total) }
+		var text: String { t(DesktopCopy.scanFileCounts, DesktopFormat.count(Int64(processed)), DesktopFormat.count(Int64(total))) }
+	}
+
+	/// Both consumers must finish. The one with the lower completion ratio
+	/// determines the visible import progress, even if their inventories differ.
+	private var scanImportProgress: ScanFileProgress? {
+		guard let progress = coordinator.scanProgress, let usage = ScanFileProgress(progress.usage),
+			let session = ScanFileProgress(progress.session) else { return nil }
+		return usage.fraction <= session.fraction ? usage : session
+	}
+
 	/// Usage and session files, or nil while their number is not known yet.
 	var scanProgressCounts: [ScanCount]? {
 		guard let progress = coordinator.scanProgress else { return nil }
 		func value(_ domain: DesktopScanDomainProgress) -> String? {
 			if domain.state == "failed" { return t(DesktopCopy.failing) }
-			if domain.state == "completed" { return t(DesktopCopy.scanComplete) }
-			guard let total = domain.total, total > 0 else { return nil }
-			return t(DesktopCopy.scanFileCounts, DesktopFormat.count(Int64(domain.committed)), DesktopFormat.count(Int64(total)))
+			return ScanFileProgress(domain)?.text ?? (domain.state == "completed" ? t(DesktopCopy.scanComplete) : nil)
 		}
 		let counts = [(DesktopCopy.panelUsage, progress.usage), (DesktopCopy.panelSessions, progress.session)].compactMap { key, domain in
 			value(domain).map { ScanCount(label: t(key), value: $0) }
@@ -652,29 +675,18 @@ final class MenuBarViewModel {
 		return counts.isEmpty ? nil : counts
 	}
 
-	var scanProgressNote: String? {
-		guard let progress = coordinator.scanProgress, scanProgressCounts != nil, progress.usage.state != "completed" else { return nil }
-		let skipped = progress.usage.skipped + progress.session.skipped
-		return skipped > 0 ? t(DesktopCopy.scanCommittedFilesSkipped, Int64(skipped)) : t(DesktopCopy.scanCommittedFiles)
-	}
-
 	var scanProgressHint: [String] {
 		let counts = scanProgressCounts.map { $0.map { "\($0.label) \($0.value)" }.joined(separator: " · ") }
 		return [scanProgressStageText, counts].compactMap { $0 }
 	}
 
-	/// The length of the line: the fixed ends of the stages, and the committed
-	/// part of the files between them.
+	/// The stages reserve space for checking sources and preparing statistics.
 	var scanProgressFraction: Double {
 		guard let progress = coordinator.scanProgress else { return 0 }
 		switch progress.stage {
 		case .waiting: return 0.06
 		case .checking: return 0.14
-		case .importing:
-			let domains = [progress.usage, progress.session]
-			let total = domains.reduce(0) { $0 + ($1.total ?? 0) }
-			let committed = domains.reduce(0) { $0 + min($1.committed, $1.total ?? 0) }
-			return 0.14 + 0.7 * (total > 0 ? Double(committed) / Double(total) : 0)
+		case .importing: return 0.14 + 0.7 * (scanImportProgress?.fraction ?? 0)
 		case .statistics: return 0.92
 		case .completed: return 1
 		}
@@ -685,7 +697,7 @@ final class MenuBarViewModel {
 	/// Normally only the age of the snapshot's own `generated_at`; past six
 	/// hours it spells out that this is the last one.
 	var freshnessText: String? {
-		guard !usageUnreadable, let generatedAt = presentation.snapshot?.data.generatedAt else { return nil }
+		guard !usageUnreadable, !isPreparingUsage, let generatedAt = presentation.snapshot?.data.generatedAt else { return nil }
 		return DesktopFormat.timestamp(generatedAt).map { now().timeIntervalSince($0) > 6 * 3600 } == true
 			? t(DesktopCopy.freshnessLastUpdated, DesktopFormat.ago(generatedAt, now: now()))
 			: DesktopFormat.age(generatedAt, now: now())
@@ -700,7 +712,11 @@ final class MenuBarViewModel {
 		}
 		if qualifiers.contains(.offline) { parts.append(t(DesktopCopy.offline)) }
 		if qualifiers.contains(.failing) { parts.append(t(DesktopCopy.failing)) }
-		if qualifiers.contains(.partial) { parts.append(t(DesktopCopy.partial)) }
+		if isPreparingUsage {
+			parts.append(t(DesktopCopy.heroPreparing))
+		} else if qualifiers.contains(.partial) {
+			parts.append(t(DesktopCopy.partial))
+		}
 		if qualifiers.contains(.empty) { parts.append(emptyCopy) }
 		guard !parts.isEmpty else { return nil }
 		return t(DesktopCopy.qualifierList, parts.joined(separator: " · "))
@@ -724,8 +740,8 @@ final class MenuBarViewModel {
 	}
 
 	var hasSchemaSignal: Bool { snapshot?.health.checks.contains { $0.code == "schema_ahead" } ?? false }
-	/// No usage at all: nothing on the panels that read it can be shown.
-	var usageUnreadable: Bool { !hasSchemaSignal && snapshot?.usage.presentation.available == false }
+	/// A missing usage projection can also be a zero withheld during collection.
+	var usageUnreadable: Bool { !hasSchemaSignal && snapshot?.usage.presentation.available == false && !isPreparingUsage }
 	var sectionUnavailableText: String { t(hasSchemaSignal ? DesktopCopy.schemaSignalSectionUnavailable : DesktopCopy.sectionUnavailable) }
 	var switchingUnavailableText: String { t(hasSchemaSignal ? DesktopCopy.schemaSignalSwitchUnavailable : DesktopCopy.switchingUnavailable) }
 
@@ -864,6 +880,7 @@ final class MenuBarViewModel {
 		guard let snapshot else { return false }
 		if hasSchemaSignal { return true }
 		if panel == .quota { return !snapshot.subscription.available }
+		if panelIsPreparingHistory(panel) { return false }
 		if panel == .sessions { return !sessionScopePanelIsReady }
 		if usageUnreadable { return false }
 		guard let (scope, _) = selectedUsage else { return true }
@@ -915,6 +932,77 @@ final class MenuBarViewModel {
 
 	var activePeriod: DesktopUsagePeriodV1? { selectedUsage?.1 }
 
+	private var scanIsInProgress: Bool {
+		guard showsScanProgressStatus,
+			let progress = coordinator.scanProgress, progress.stage != .completed,
+			progress.usage.state != "failed", progress.session.state != "failed" else { return false }
+		return true
+	}
+
+	private var isPreparingUsage: Bool {
+		guard scanIsInProgress, !hasSchemaSignal, let publication = presentation.snapshot,
+			!publication.data.usage.presentation.available,
+			let coverage = coordinator.servingHeader?.usageCoverage, coverage.state != "complete"
+		else { return false }
+		// Build may leave usage unavailable after a Core open failure. That
+		// failure is explicit even if the subsequent coverage read succeeds.
+		return !publication.warnings.contains("usage_unavailable")
+	}
+
+	private var preparingHistoryPeriods: [String] {
+		guard surface == .dataSurface, !hasSchemaSignal, scanIsInProgress,
+			snapshot?.usage.presentation.available == true || isPreparingUsage else { return [] }
+		// The publication supplies All windows even when the inventory is
+		// empty. Individual clients may remain unavailable after publication.
+		return ["7d", "30d"].filter { usage(client: "all", period: $0) == nil }
+	}
+
+	private var isPreparingSelectedHistoryPeriod: Bool {
+		selectedPeriod != "today" && preparingHistoryPeriods.contains(selectedPeriod)
+	}
+
+	func panelIsPreparingHistory(_ panel: MenuBarPanel) -> Bool {
+		guard panel != .quota, selectedUsage == nil else { return false }
+		if isPreparingUsage { return panel != .sessions || sessionsArePreparingHistory }
+		guard isPreparingSelectedHistoryPeriod,
+			let presentation = snapshot?.usage.presentation, presentation.available,
+			let allScope = presentation.scopes.first(where: { $0.client == "all" }), allScope.periods.available,
+			let scope = activeScope else { return false }
+		// An empty client in a today-only publication has no current-day
+		// events. The shared projection can still be preparing its history.
+		guard scope.periods.available || (scope.periods.items.isEmpty && allScope.periods.items.map(\.period) == ["today"])
+		else { return false }
+		let availabilityScope = scope.periods.available ? scope : allScope
+		switch panel {
+		case .usage: return allScope.daily.available && availabilityScope.daily.available
+		case .breakdown: return presentation.clientSubtotals.available
+		case .attribution: return allScope.quality.available && availabilityScope.quality.available
+		case .sessions: return sessionsArePreparingHistory
+		case .quota: return false
+		}
+	}
+
+	private var sessionsArePreparingHistory: Bool {
+		// Only the narrow publication's expected session gap is provisional.
+		// Keep already readable views and independent selection failures.
+		let unavailable = DesktopSessionScopeSummaryReasonV1.sessionsUnavailable.rawValue
+		guard coordinator.servingHeader?.sessionPrepared == false, sessionScopeField.view?.reason == unavailable,
+			!sessionScopePanelIsReady else { return false }
+		if case let .failed(selection) = sessionScope.request,
+			selection.client == selectedClient, selection.period == selectedPeriod {
+			return sessionScope.failureReason == unavailable
+		}
+		return true
+	}
+
+	var historyPreparationText: String? {
+		guard !preparingHistoryPeriods.isEmpty else { return nil }
+		if let count = scanImportProgress {
+			return t(DesktopCopy.historyPreparingCount, count.text.replacingOccurrences(of: " ", with: "\u{00A0}"))
+		}
+		return t(DesktopCopy.historyPreparing)
+	}
+
 	private var requestPricingScope: DesktopPricingScopeV1? {
 		guard selectedUsage != nil, let projection = snapshot?.pricing, projection.version == 1 else { return nil }
 		return projection.scope(selectedClient)
@@ -959,7 +1047,8 @@ final class MenuBarViewModel {
 	var hero: MenuBarHero {
 		guard !hasSchemaSignal, let (scope, period) = selectedUsage else {
 			let reason = hasSchemaSignal ? t(DesktopCopy.schemaSignalSectionUnavailable)
-				: !isPeriodAvailable(selectedPeriod) ? t(DesktopCopy.heroPreparing) : t(DesktopCopy.heroUnavailable)
+				: !isPeriodAvailable(selectedPeriod) || isPreparingSelectedHistoryPeriod || isPreparingUsage
+					? t(DesktopCopy.heroPreparing) : t(DesktopCopy.heroUnavailable)
 			return MenuBarHero(scopeLine: heroScopeLine, amount: .none, hint: [], tokens: "—", counts: [reason])
 		}
 		let amount = periodMoney
@@ -993,7 +1082,7 @@ final class MenuBarViewModel {
 		case "30d": t(DesktopCopy.heroPeriod30d)
 		default: periodLabel(selectedPeriod)
 		}
-		guard let generatedAt = snapshot?.generatedAt else { return label }
+		guard !isPreparingSelectedHistoryPeriod, let generatedAt = snapshot?.generatedAt else { return label }
 		guard selectedPeriod != "today", let scope = activeScope, let first = periodWindow(scope: scope).min() else {
 			return "\(label) · \(DesktopFormat.day(generatedAt))"
 		}

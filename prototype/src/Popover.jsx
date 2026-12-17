@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { agyCopy, agyQuotaPayload, QUOTA_CLIENT_ORDER } from "./antigravity.js";
-import { ScanStatus, ScanEmptyPopover } from "./ScanProgress.jsx";
+import { ScanStatus, ScanEmptyPopover, HistoryPreparationStatus } from "./ScanProgress.jsx";
 import { AuxiliarySessions, sessionCaseTotals } from "./AuxiliarySessions.jsx";
 import { ServingStatus, ServingEmptyPopover } from "./ServingSnapshot.jsx";
 import { Hint, HintProvider, useHintLayer } from "./Hint.jsx";
@@ -1796,11 +1796,21 @@ function PopoverSurface({
   const caseTotals = sessionCaseTotals(client, period, auxSelection.scenario);
   const unavailable = state === "unavailable" || refreshIssue === "firstFailure";
   const mixed = serving?.phase === "mixed";
-  const missingPeriod = (serving?.phase === "midnight" && period === "today") || (mixed && period === "7d");
+  const missingHistory = serving?.missingHistory.includes(period);
+  const missingPeriod = (serving?.phase === "midnight" && period === "today") || missingHistory;
+  const historyScan = !schema && !unavailable ? serving?.historyScan : null;
+  const preparingHistoryDate = missingHistory && historyScan;
+  const preparingUsage = historyScan && serving.usagePreparing;
+  const preparingDate = preparingHistoryDate || preparingUsage;
   const effectiveState = unavailable ? "unavailable" : state;
-  const missingUsageDomain = view.breakdown.missing;
+  const emptyUsageClient = serving?.emptyUsageClient === client;
+  const missingUsageDomain = view.breakdown.missing || emptyUsageClient;
   const unreadableUsage = unavailable && new URLSearchParams(window.location.search).get("usageUnreadable") === "1";
-  const noData = unavailable || schema || missingPeriod || missingUsageDomain;
+  const noData = unavailable || schema || missingPeriod || missingUsageDomain || preparingUsage;
+  const sessionScopeUnavailable = auxDefaultUnavailable || auxScope === null;
+  const historyPanelPreparing = (key) => preparingDate && key !== "quota"
+    && (!emptyUsageClient || serving.missingHistory.length === 2)
+    && (key === "sessions" ? !sessionScopeUnavailable : !view.breakdown.missing);
 
   const refresh = useCallback((manualAgy = false) => {
     if (providerWriting || providerReading) return;
@@ -1944,7 +1954,7 @@ function PopoverSurface({
           <strong>{dict.app}</strong>
         </div>
         <div className="header-right">
-          {!unavailable && (
+          {!unavailable && !preparingUsage && (
             <span className="freshness">
               {visibleRefreshStatus === "success" ? dict.status.justNow : freshnessText(serving?.ageMinutes ?? ageMinutes, lang)}
             </span>
@@ -1978,6 +1988,10 @@ function PopoverSurface({
         )}
       </header>
 
+      {historyScan && <>
+        <ServingStatus serving={serving} lang={lang} period={period} quiet />
+        <HistoryPreparationStatus scan={historyScan} lang={lang} />
+      </>}
       {pickerClient !== null && (
         <ProviderSwitchPicker lang={lang} client={pickerClient} routes={providerRoutes} options={providerOptions}
           pending={pending} operation={providerOperation} schema={schema}
@@ -1992,7 +2006,7 @@ function PopoverSurface({
       )}
       <div className="provider-usage" hidden={pickerClient !== null} inert={pickerClient !== null || providerWriting}>
       {scan && <ScanStatus scan={scan} lang={lang} quiet />}
-      {serving && !schema && <ServingStatus serving={serving} lang={lang} period={period} quiet />}
+      {serving && !schema && !historyScan && <ServingStatus serving={serving} lang={lang} period={period} quiet />}
       <div className={`segmented clients${agy ? " is-agy" : ""}`} role="tablist" aria-label={dict.clients.all}>
         {clients.map((key) => (
           <button
@@ -2012,10 +2026,10 @@ function PopoverSurface({
       <div className="hero">
         <div>
           <span>
-            {dict.periods[period]} ·{" "}
-            {period === "today"
+            {dict.periods[period]}
+            {!preparingHistoryDate && ` · ${period === "today"
               ? formatWeekdayDate(meta.today, lang)
-              : `${formatDate(view.window[0].date, lang)} – ${formatDate(meta.today, lang)}`}
+              : `${formatDate(view.window[0].date, lang)} – ${formatDate(meta.today, lang)}`}`}
           </span>
           <div className="hero-amount">
             <strong>{heroCost == null ? "—" : moneyText(heroCost, heroStatus, lang)}</strong>
@@ -2048,7 +2062,7 @@ function PopoverSurface({
             {noData
               ? schema
                 ? dict.status.schemaSignalSectionUnavailable
-                : missingPeriod ? (lang === "zh" ? "正在准备所选日期" : "Preparing this date window") : dict.status.unavailable
+                : preparingDate || (missingPeriod && !missingHistory) ? dict.historyPreparation.period : dict.status.unavailable
               : [
                   ["events", view.totals.events],
                   ["sessions", mixed ? null : caseTotals?.sessions ?? view.totals.sessions],
@@ -2097,7 +2111,11 @@ function PopoverSurface({
           >
             <Icon size={14} weight={presentedTab === key ? "fill" : "regular"} />
             <span className="tab-label">{dict.tabs[key]}</span>
-            {((state === "partial" && key === "attribution") || schema || (missingUsageDomain && ["usage", "breakdown", "attribution"].includes(key))) && (
+            {(schema || (!historyPanelPreparing(key) && (
+              (state === "partial" && key === "attribution")
+              || (missingHistory && key !== "quota")
+              || (missingUsageDomain && ["usage", "breakdown", "attribution"].includes(key))
+            ))) && (
               <i className="tab-warn" aria-label={schema ? dict.status.schemaSignalSectionUnavailable : dict.status.partial} />
             )}
           </button>
@@ -2118,10 +2136,21 @@ function PopoverSurface({
             <Notices lang={lang} state={effectiveState} healthRecovery={healthRecovery} refreshIssue={refreshIssue} onOpenHealth={() => setHealthOpen(true)} />
             <SchemaPanel lang={lang} label={dict.tabs[presentedTab]} />
           </>
-        ) : mixed && (missingPeriod || ["sessions", "quota"].includes(presentedTab)) ? (
+        ) : historyPanelPreparing(presentedTab) && presentedTab !== "sessions" ? (
+          <div className="unavailable" data-history-panel-preparing data-domain-unavailable={period}><p>{dict.historyPreparation.panel}</p></div>
+        ) : (missingHistory || (emptyUsageClient && ["usage", "breakdown", "attribution"].includes(presentedTab)))
+          && !unavailable && !historyPanelPreparing(presentedTab) && presentedTab !== "quota"
+          && (presentedTab !== "sessions" || !sessionScopeUnavailable) ? (
+          <div className="card domain-missing">
+            <WarningCircle size={26} />
+            <strong>{dict.status.partial}</strong>
+            <small>{dict.tabs[presentedTab]}</small>
+          </div>
+        ) : mixed && (presentedTab === "quota"
+          || (presentedTab === "sessions" && !sessionScopeUnavailable && !historyPanelPreparing(presentedTab))) ? (
           <div className="unavailable" data-domain-unavailable={missingPeriod ? period : presentedTab}><p>{lang === "zh" ? "该窗口或数据域尚未准备好，完成后会自动显示" : "This window or data domain is not ready; it will appear when prepared"}</p></div>
-        ) : missingPeriod && presentedTab !== "quota" ? (
-          <div className="unavailable"><p>{lang === "zh" ? "所选日期的数据准备好后会自动显示" : "Data for this date window will appear when ready"}</p></div>
+        ) : missingPeriod && !missingHistory && presentedTab !== "quota" ? (
+          <div className="unavailable"><p>{dict.historyPreparation.panel}</p></div>
         ) : unavailable ? (
           <>
             <Notices lang={lang} state={effectiveState} healthRecovery={healthRecovery} refreshIssue={refreshIssue} onOpenHealth={() => setHealthOpen(true)} />
@@ -2149,7 +2178,7 @@ function PopoverSurface({
             {presentedTab === "sessions" && (
               signal ? (
                 <SignalDetail kind={signal} lang={lang} state={state} money={money} onBack={() => setSignal(null)} />
-              ) : auxDefaultUnavailable || auxScope === null ? (
+              ) : sessionScopeUnavailable ? (
                 <section className="panel" data-aux-default-unavailable role="status">
                   <div className="card asc-empty">
                     <WarningCircle size={20} />
@@ -2166,6 +2195,7 @@ function PopoverSurface({
                   scenario={state === "empty" ? "empty" : auxSelection.scenario ?? "everyday"}
                   retaining={visibleRefreshStatus === "refreshing"}
                   onRetry={() => setAuxSelection({ scope: "auxiliary", scenario: "normal" })}
+                  preparingDateCopy={historyPanelPreparing(presentedTab) ? dict.historyPreparation.panel : null}
                   signals={<SignalCards lang={lang} state={state} onSignal={setSignal} />}
                   StatGrid={StatGrid}
                 />
