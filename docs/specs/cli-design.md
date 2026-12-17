@@ -2798,6 +2798,10 @@ interval. Partial overlap alone cannot establish a remainder. Reprocessing
 corrects proven duplicates in place. Frozen deltas from sources deleted or
 moved before the first upgraded scan can remain in totals.
 
+Desktop bootstrap can reuse the session document deletion plan across source
+batches. Each batch keeps its existing commit and publication boundaries.
+A commit on another session database connection invalidates the cached rowids.
+
 A build limited to core schema 40 cannot open the migrated core. Where
 database formats permit access, older readers can count a Guardian subtotal
 as the requester's own usage. Older writers can restore inherited copies,

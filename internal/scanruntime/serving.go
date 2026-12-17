@@ -336,6 +336,11 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	usageProgress, sessionProgress := r.startServingProgress(len(sources))
 	finishIngest := perftrace.Span(perftrace.IngestRead)
 	unreadable := session.UnreadableSourcePaths(sources)
+	var rereads *session.RereadRound
+	if len(batches) > 1 {
+		rereads = session.NewRereadRound(sessions.DB, sources)
+		defer rereads.Close()
+	}
 	for index, batch := range batches {
 		batchStage := func(step string) string { return fmt.Sprintf("batch %d of %d %s", index+1, len(batches), step) }
 		if err = withStage(batchStage("start"), ctx.Err()); err != nil {
@@ -397,7 +402,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			batchScan, sessionErr = session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{
 				PreparedSources: batch, Coordinator: coordinator, CoverageInventoryID: r.inventoryID,
 				UnreadablePaths: unreadable,
-				Batch:           true, Failures: r.sessionFailures, ProofRound: r.proofs,
+				Batch:           true, Failures: r.sessionFailures, ProofRound: r.proofs, RereadRound: rereads,
 				Progress: sessionRoundProgress{round: r, serving: &sessionProgress},
 			})
 			catchup.sessionFinished()
@@ -453,6 +458,9 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			r.setServingPublication(publication)
 		}
 	}
+	// Only the batch writers share the plan. Final session maintenance may
+	// commit from other connections and needs no reservation from the plan.
+	rereads.Close()
 	if r.metrics != nil {
 		finishIngest(r.metrics.Counts()...)
 	}

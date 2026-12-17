@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/perftrace"
 )
 
@@ -16,19 +17,51 @@ const (
 	maxRereadSourceRows = 16_384
 )
 
-// sessionRereadPlan belongs to the ordered writer for one scan. SQLite's
+// RereadRound shares a plan across sequential session batches on one database.
+// The caller closes it before running any end-of-round maintenance.
+type RereadRound struct {
+	db   *sql.DB
+	plan sessionRereadPlan
+}
+
+func NewRereadRound(db *sql.DB, sources []ingest.Source) *RereadRound {
+	r := &RereadRound{db: db}
+	if len(sources) < 3 || len(sources) > maxRereadPaths || db.Stats().MaxOpenConnections == 1 {
+		r.plan.disabled = true
+		return r
+	}
+	r.plan.roundSources, r.plan.rowLimit = sources, maxRereadRowIDs
+	return r
+}
+
+func (r *RereadRound) Close() {
+	if r != nil {
+		r.plan.close()
+		r.plan.roundSources, r.db = nil, nil
+	}
+}
+
+func (r *RereadRound) writerPlan(db *sql.DB) *sessionRereadPlan {
+	if r == nil || r.db != db {
+		return nil
+	}
+	return &r.plan
+}
+
+// sessionRereadPlan belongs to the ordered writer for one scan round. SQLite's
 // data_version compares observations on the same physical connection and
 // ignores that connection's own commits. The writer discards every path it
 // touches before making changes, including both ends of a move.
 type sessionRereadPlan struct {
-	conn       *sql.Conn
-	pending    []source
-	version    int64
-	rows       map[string][]int64
-	fallbacks  [2]string
-	rowLimit   int
-	disabled   bool
-	committing bool
+	roundSources []ingest.Source
+	conn         *sql.Conn
+	pending      []source
+	version      int64
+	rows         map[string][]int64
+	fallbacks    [2]string
+	rowLimit     int
+	disabled     bool
+	committing   bool
 }
 
 func (update sourceUpdate) rereadsDocuments() bool {
@@ -86,19 +119,29 @@ func (p *sessionRereadPlan) sample(ctx context.Context, executor sessionExecutor
 	}
 	paths := p.pending
 	p.pending = nil
-	p.rows = make(map[string][]int64, len(paths))
+	pathCount := len(paths)
+	if p.roundSources != nil {
+		pathCount = len(p.roundSources)
+	}
+	p.rows = make(map[string][]int64, pathCount)
 	var pathBytes int
-	for _, src := range paths {
-		if _, found := p.rows[src.path]; found {
+	for i := range pathCount {
+		var path string
+		if p.roundSources != nil {
+			path = p.roundSources[i].Path
+		} else {
+			path = paths[i].path
+		}
+		if _, found := p.rows[path]; found {
 			continue
 		}
-		pathBytes += len(src.path)
+		pathBytes += len(path)
 		if len(p.rows) == maxRereadPaths || pathBytes > maxRereadPathBytes {
 			p.rows, p.disabled = nil, true
 			return
 		}
 		// A known empty source can also avoid the full-table delete.
-		p.rows[src.path] = []int64{}
+		p.rows[path] = []int64{}
 	}
 	finish := perftrace.Tx("session", "reread_plan")
 	valid, err := p.collect(ctx, executor)
