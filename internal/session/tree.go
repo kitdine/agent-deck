@@ -242,6 +242,7 @@ func BuildTree(index IndexSnapshot, core CoreTreeSnapshot, home string) Tree {
 	proofs := map[TreeKey]candidate{}
 	readGenerations := map[treeSourceGeneration]bool{}
 	readContents := map[string]bool{}
+	observations := map[string]treeSourceObservation{}
 	paths := map[string][]treeEvidence{}
 	for _, e := range index.treeSources {
 		if e.key.ID != "" {
@@ -330,7 +331,7 @@ func BuildTree(index IndexSnapshot, core CoreTreeSnapshot, home string) Tree {
 			n.Role, n.Parent = "unknown", ""
 			reason := TreeUnresolved
 			for _, e := range proof.legacy {
-				pending, unreadable := e.needsRoleRead(home, core.unreadable, readGenerations, readContents)
+				pending, unreadable := e.needsRoleRead(home, core.unreadable, readGenerations, readContents, observations)
 				proof.failure = proof.failure || unreadable
 				if pending {
 					reason = TreeReindexRequired
@@ -355,6 +356,11 @@ type treeSourceGeneration struct {
 	size, modified, changed int64
 }
 
+type treeSourceObservation struct {
+	generation treeSourceGeneration
+	gone       bool
+}
+
 func (e treeEvidence) generation() treeSourceGeneration {
 	return treeSourceGeneration{e.path, e.identity, e.size, e.modified, e.changed}
 }
@@ -372,7 +378,7 @@ func (e treeEvidence) completeDigest() string {
 // with the scanner's plain/compressed alias and absence rules. Current
 // evidence on a different path applies only to identical complete bytes
 // whose saved generation still matches the legacy file.
-func (e treeEvidence) needsRoleRead(home string, failures map[string]bool, readGenerations map[treeSourceGeneration]bool, readContents map[string]bool) (pending, unreadable bool) {
+func (e treeEvidence) needsRoleRead(home string, failures map[string]bool, readGenerations map[treeSourceGeneration]bool, readContents map[string]bool, observations map[string]treeSourceObservation) (pending, unreadable bool) {
 	if failures[e.path] || readGenerations[e.generation()] {
 		return false, failures[e.path]
 	}
@@ -382,18 +388,24 @@ func (e treeEvidence) needsRoleRead(home string, failures map[string]bool, readG
 	if !filepath.IsAbs(e.path) || ingest.SourceClient(home, e.path) != "codex" {
 		return false, false
 	}
-	var observed treeSourceGeneration
-	gone := ingest.SourceGone("codex", e.path, failures, func(path string) (os.FileInfo, error) {
-		info, err := os.Stat(path)
-		if err == nil && info.Mode().IsRegular() {
-			src := ingest.ObserveSource("codex", path, 0, info)
-			observed = treeSourceGeneration{src.Path, src.Identity, src.Size, src.ModifiedAt, src.ChangedAt}
-		}
-		return info, err
-	})
-	if gone {
+	observation, found := observations[e.path]
+	if !found {
+		observation.gone = ingest.SourceGone("codex", e.path, failures, func(path string) (os.FileInfo, error) {
+			info, err := os.Stat(path)
+			if err == nil && info.Mode().IsRegular() {
+				src := ingest.ObserveSource("codex", path, 0, info)
+				observation.generation = treeSourceGeneration{src.Path, src.Identity, src.Size, src.ModifiedAt, src.ChangedAt}
+			}
+			return info, err
+		})
+		// Both databases can refer to this path with different generations.
+		// Reuse the observation and compare each checkpoint independently.
+		observations[e.path] = observation
+	}
+	if observation.gone {
 		return false, false
 	}
+	observed := observation.generation
 	if observed.path == "" {
 		return false, true
 	}

@@ -2759,12 +2759,14 @@ The `session_tree` object carries `role`, `parent_session_id`,
 `root_session_id`, `depth`, `child_count`, `descendant_count`, `scope`,
 `coverage` and `warnings`. Unknown IDs, depths and counts use `null`. Coverage
 is `complete`, `partial` or `unavailable`. A known child with an unresolved
-root or a parsed rollout without usable role evidence reports
-`session_tree_unresolved`. A row missing current role evidence
-from an old index reports `role: "unknown"` and
-`session_tree_reindex_required`. CLI node queries and independently proven
-usage remain available, while browser and desktop root sets use verified
-roots only. The reindex notice directs the user to `agentdeck session scan`.
+root reports `session_tree_unresolved`. A row with an unproven role reports
+`role: "unknown"` and uses `session_tree_reindex_required` only while a readable
+legacy source remains uncovered by a current role read. It otherwise reports
+`session_tree_unresolved`, including when its legacy sources are gone or its
+parsed rollouts lack role evidence. Known unreadable sources also report
+`source_unreadable`. CLI node queries and independently proven usage remain
+available, while browser and desktop root sets use verified roots only. The
+reindex notice directs the user to `agentdeck session scan`.
 
 Tree usage has three disjoint parts. `self` is the selected node's measured
 executions, `descendants` is the own usage of its connected descendants, and
