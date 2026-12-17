@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kitdine/agent-deck/internal/session"
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 func codexKey(id string) session.TreeKey { return session.TreeKey{Client: "codex", ID: id} }
@@ -359,8 +360,8 @@ func TestCodexSessionTreeBrowserCellNeverExceedsItsColumn(t *testing.T) {
 const treeMissingParent = "8199b283-4635-4e6a-acb0-be35e3affff0"
 
 // partialTreeLab holds a connected tree (P > C), an independent root F, an
-// unconnected Guardian G whose parent never appeared, and the index row that
-// parent left behind: its role was never proven, so the row is legacy.
+// unconnected Guardian G whose parent never appeared, and an index row
+// without a verified role for that parent.
 func partialTreeLab(t *testing.T) *treeLab {
 	t.Helper()
 	lab := newTreeLab(t)
@@ -377,10 +378,10 @@ func partialTreeLab(t *testing.T) *treeLab {
 	return lab
 }
 
-// A committed snapshot with an unconnected node and a legacy row lists only
+// A committed snapshot with unconnected nodes lists only
 // the connected forest. Neither is a root, a child or a row of the list; both
 // only make the tree partial.
-func TestCodexSessionTreeBrowserLeavesUnconnectedNodesAndLegacyRowsOutOfTheList(t *testing.T) {
+func TestCodexSessionTreeBrowserLeavesUnconnectedNodesOutOfTheList(t *testing.T) {
 	lab := partialTreeLab(t)
 
 	for _, scope := range []string{"work", "all"} {
@@ -389,7 +390,7 @@ func TestCodexSessionTreeBrowserLeavesUnconnectedNodesAndLegacyRowsOutOfTheList(
 			t.Fatalf("%s: the fixture lost its unconnected Guardian: %+v", scope, node)
 		}
 		if node := snapshot.Tree.Node(codexKey(treeMissingParent)); node.Root != "" || node.Role != "unknown" {
-			t.Fatalf("%s: the fixture lost its legacy row: %+v", scope, node)
+			t.Fatalf("%s: the fixture lost its unproven parent row: %+v", scope, node)
 		}
 		page := newSessionBrowserPage(scope, snapshot)
 		state := newScopedSessionBrowserState(page)
@@ -422,50 +423,77 @@ func TestCodexSessionTreeBrowserLeavesUnconnectedNodesAndLegacyRowsOutOfTheList(
 // be read again. Children whose parent never appeared are unavailable links:
 // a rescan does not help, so none is offered in any scope.
 func TestCodexSessionTreeBrowserAsksForARescanOnlyWhenARoleNeedsRereading(t *testing.T) {
-	const (
-		linksOnly = "unresolved links only"
-		legacy    = "a row needs rereading"
-	)
-	labs := map[string]*treeLab{}
-	for name, node := range map[string]treeNode{
-		// The parent is named, but the session itself is its own thread: no row
-		// of the index lacks a proven role.
-		linksOnly: {id: treeG, role: "guardian", parent: treeMissingParent, started: "2026-11-12T03:02:00Z",
-			texts: []string{"unconnected"}, calls: []treeCall{{response: "resp-g1", at: "2026-11-12T03:02:10Z", input: 30, output: 3}}},
-		// The rollout names a thread with no rollout of its own; that index row
-		// has no proven role.
-		legacy: {id: treeG, role: "guardian", parent: treeMissingParent, root: treeMissingParent, started: "2026-11-12T03:02:00Z",
-			texts: []string{"unconnected"}, calls: []treeCall{{response: "resp-g1", at: "2026-11-12T03:02:10Z", input: 30, output: 3}}},
-	} {
-		lab := newTreeLab(t)
-		lab.write(t, node)
-		lab.scan(t)
-		labs[name] = lab
-	}
 	for _, tc := range []struct {
 		name   string
+		node   treeNode
 		rescan bool
-	}{{linksOnly, false}, {legacy, true}} {
-		for _, scope := range []string{"work", "all"} {
-			page := newSessionBrowserPage(scope, labs[tc.name].browserSnapshot(t, scope))
-			if len(page.forest.top) != 0 || page.rootCount != 0 || !page.treeGap || page.rescan != tc.rescan {
-				t.Fatalf("%s/%s: roots=%d count=%d treeGap=%v rescan=%v, want no roots, a gap and rescan=%v",
-					tc.name, scope, len(page.forest.top), page.rootCount, page.treeGap, page.rescan, tc.rescan)
+	}{
+		{
+			// The child has a proven role, but its parent never appeared.
+			name: "unresolved links only",
+			node: treeNode{id: treeG, role: "guardian", parent: treeMissingParent, started: "2026-11-12T03:02:00Z",
+				texts: []string{"unconnected"}, calls: []treeCall{{response: "resp-g1", at: "2026-11-12T03:02:10Z", input: 30, output: 3}}},
+		},
+		{
+			name:   "a row needs rereading",
+			node:   treeNode{id: treeMissingParent, role: "root", started: "2026-11-12T03:02:00Z", texts: []string{"an old source"}},
+			rescan: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lab := newTreeLab(t)
+			lab.write(t, tc.node)
+			if tc.rescan {
+				// Publish only the old index. A usage cursor can otherwise supply
+				// the role for the same generation.
+				ctx := context.Background()
+				index, err := store.OpenSessions(ctx, lab.state)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { index.Close() })
+				if _, err := session.Scan(ctx, index.DB, lab.home); err != nil {
+					t.Fatal(err)
+				}
+				_, err = index.DB.Exec(`UPDATE session_metadata SET parser_version=?,record_facts=0;
+UPDATE session_sources SET parser_version=?`, session.CodexTreeParserVersion-1, session.CodexTreeParserVersion-1)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				lab.scan(t)
 			}
-			for _, size := range [][2]int{{48, 10}, {80, 24}} {
-				text := strings.Join(renderBrowserLines(t, newScopedSessionBrowserState(page), size[0], size[1]), "\n")
-				if !strings.Contains(text, "0 SESSIONS · Scope: "+scope) || !strings.Contains(text, "s scope · q/esc quit") {
-					t.Fatalf("%s/%s %dx%d lost the scope summary or the keys:\n%s", tc.name, scope, size[0], size[1], text)
+			for _, scope := range []string{"work", "all"} {
+				page := newSessionBrowserPage(scope, lab.browserSnapshot(t, scope))
+				if len(page.forest.top) != 0 || page.rootCount != 0 || !page.treeGap || page.rescan != tc.rescan {
+					t.Fatalf("%s/%s: roots=%d count=%d treeGap=%v rescan=%v, want no roots, a gap and rescan=%v",
+						tc.name, scope, len(page.forest.top), page.rootCount, page.treeGap, page.rescan, tc.rescan)
 				}
-				asked := strings.Contains(text, sessionTreeRescanCopy)
-				if asked != tc.rescan || strings.Contains(text, sessionTreeReindexCopy) != tc.rescan || strings.Contains(text, sessionTreeLinksCopy) == tc.rescan {
-					t.Fatalf("%s/%s %dx%d rescan copy shown=%v, want %v:\n%s", tc.name, scope, size[0], size[1], asked, tc.rescan, text)
-				}
-				if strings.Contains(text, "No indexed sessions.") {
-					t.Fatalf("%s/%s %dx%d called an indexed selection empty:\n%s", tc.name, scope, size[0], size[1], text)
+				for _, size := range [][2]int{{48, 10}, {80, 24}} {
+					text := strings.Join(renderBrowserLines(t, newScopedSessionBrowserState(page), size[0], size[1]), "\n")
+					if !strings.Contains(text, "0 SESSIONS · Scope: "+scope) || !strings.Contains(text, "s scope · q/esc quit") {
+						t.Fatalf("%s/%s %dx%d lost the scope summary or the keys:\n%s", tc.name, scope, size[0], size[1], text)
+					}
+					asked := strings.Contains(text, sessionTreeRescanCopy)
+					notice := sessionTreeLinksCopy
+					if tc.rescan {
+						notice = sessionTreeReindexCopy
+					}
+					if len(page.coverageGaps) > 0 {
+						notice = "PARTIAL: classification and tree coverage"
+					}
+					if asked != tc.rescan || !strings.Contains(text, notice) {
+						t.Fatalf("%s/%s %dx%d rescan copy shown=%v, want %v:\n%s", tc.name, scope, size[0], size[1], asked, tc.rescan, text)
+					}
+					if strings.Contains(text, "No indexed sessions.") {
+						t.Fatalf("%s/%s %dx%d called an indexed selection empty:\n%s", tc.name, scope, size[0], size[1], text)
+					}
+					if !tc.rescan && scope == "all" && !strings.Contains(text, "No session roots in this selection.") {
+						t.Fatalf("%s/%s: missing rootless empty state:\n%s", tc.name, scope, text)
+					}
 				}
 			}
-		}
+		})
 	}
 }
 

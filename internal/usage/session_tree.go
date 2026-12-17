@@ -98,7 +98,7 @@ func (s *Service) readTree(ctx context.Context, pricing *pricingRead) (usageTree
 			view.indexError = !errors.Is(statErr, os.ErrNotExist)
 		}
 	}
-	view.tree = session.BuildTree(index, core)
+	view.tree = session.BuildTree(index, core, s.Home)
 	return view, nil
 }
 
@@ -233,7 +233,7 @@ func (v usageTreeRead) countRoot(event *storedEvent, warnings map[string]bool) {
 		warnings[warning] = true
 	}
 	if v.indexError {
-		warnings[session.TreeReindexRequired] = true
+		warnings[session.TreeSourceUnreadable] = true
 	}
 }
 
@@ -447,7 +447,7 @@ func (l *treeLedgerRead) projection(key session.TreeKey, rules, scope string) *S
 		}
 	}
 	if l.view.indexError {
-		b.descendants.gap(session.TreeReindexRequired)
+		b.descendants.gap(session.TreeSourceUnreadable)
 	}
 	if n.Parent != "" {
 		out.ParentSessionID = &n.Parent

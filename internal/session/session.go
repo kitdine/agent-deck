@@ -23,6 +23,7 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/activity"
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/perftrace"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -697,6 +698,9 @@ type sessionExecutor interface {
 type sourceUpdate struct {
 	publication *sessionProof
 	newSource   bool
+	// A non-nil slice is the verified set of old documents, including an
+	// empty set. It is supplied only for the current write transaction.
+	deleteRowIDs []int64
 	// proof is the file observation, taken before reduce validated it, that
 	// vouches for an unchanged source's accepted bytes. Publication checks
 	// it again under the reserved writer before confirming coverage.
@@ -1226,7 +1230,7 @@ func applySourceUpdate(ctx context.Context, executor sessionExecutor, update sou
 		}
 	}
 	if !update.appendOnly && !update.newSource {
-		if err := deleteSource(ctx, executor, update.path); err != nil {
+		if err := deleteSourceWithRows(ctx, executor, update.path, update.deleteRowIDs); err != nil {
 			return 0, err
 		}
 	}
@@ -1352,13 +1356,35 @@ func moveSource(ctx context.Context, executor sessionExecutor, old, new string) 
 	return err
 }
 func deleteSource(ctx context.Context, executor sessionExecutor, path string) error {
-	if _, err := executor.ExecContext(ctx, searchTextChanged+"DELETE FROM session_documents WHERE source_path=?", path); err != nil {
+	return deleteSourceWithRows(ctx, executor, path, nil)
+}
+
+func deleteSourceWithRows(ctx context.Context, executor sessionExecutor, path string, rowids []int64) error {
+	if err := deleteSourceDocuments(ctx, executor, path, rowids); err != nil {
 		return err
 	}
 	if _, err := executor.ExecContext(ctx, "DELETE FROM session_metadata WHERE source_path=?", path); err != nil {
 		return err
 	}
 	return nil
+}
+
+func deleteSourceDocuments(ctx context.Context, executor sessionExecutor, path string, rowids []int64) error {
+	if rowids == nil {
+		finish := perftrace.Tx("session", "reread_path_delete")
+		_, err := executor.ExecContext(ctx, searchTextChanged+"DELETE FROM session_documents WHERE source_path=?", path)
+		finish(err)
+		return err
+	}
+	rowidSet, err := json.Marshal(rowids)
+	if err != nil {
+		return err
+	}
+	finish := perftrace.Tx("session", "reread_rowid_delete")
+	_, err = executor.ExecContext(ctx, searchTextChanged+
+		"DELETE FROM session_documents WHERE rowid IN (SELECT value FROM json_each(?)) AND source_path=?", string(rowidSet), path)
+	finish(err)
+	return err
 }
 func saveSource(ctx context.Context, executor sessionExecutor, s sourceState) error {
 	if !ingest.IsAntigravitySourceIdentity(s.identity) {

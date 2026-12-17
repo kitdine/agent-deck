@@ -1095,10 +1095,13 @@ JSON 中树位于 `data.session_tree` 或 `usage sessions` 的 Codex 会话行
 仅有缺口时为 `null`。已知小计可在部分覆盖时保留，未知用量块用 `null`，已证为空用零。
 `usage sessions` 的平面顺序和行内自身字段沿用，非 Codex 行省略树对象。
 
-父关系缺失或冲突时，读数可以带 `session_tree_unresolved` 和 `root_session_id: null`。
+父关系缺失、冲突，旧来源已消失，或当前解析器已读过但日志缺少可用角色证据时，读数可以带
+`session_tree_unresolved` 和 `root_session_id: null`。
+便携恢复后仅有历史用量、没有会话树节点的记录也报告 `session_tree_unresolved`。
 节点仍可按 ID 查看，`usage sessions` 文本把这些行列在 `UNLINKED SESSIONS` 中。
-旧索引缺角色证据时显示 `session_tree_reindex_required`，可用 `agentdeck session scan`
-补全可读来源。同键用量冲突会报告 `session_tree_response_conflict`，分页只数可计量调用，
+角色缺证时，只有仍可读且尚未被当前角色解析结果覆盖的旧来源才提示
+`session_tree_reindex_required`，可用 `agentdeck session scan` 补证。已知不可读的来源
+另报告 `source_unreadable`。同键用量冲突会报告 `session_tree_response_conflict`，分页只数可计量调用，
 空页或空数组仍可带命令级 `partial` 与 `warnings`。
 
 从 v0.9.0 升级后，用量解析版本从 10 升到 16，Codex 会话解析版本从 6 升到 7。

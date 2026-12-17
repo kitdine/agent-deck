@@ -3710,7 +3710,8 @@ extension MenuBarChromeTests {
 
 						let lines = try renderedQuotaText(hosting, language: language)
 						let joined = lines.joined(separator: "\n")
-						XCTAssertTrue(joined.contains("Codex") && joined.contains("Claude"), "\(label): \(lines)")
+						// Next to the long all-W plan, Vision can read "Codex" in lowercase.
+						XCTAssertTrue(joined.localizedCaseInsensitiveContains("Codex") && joined.contains("Claude"), "\(label): \(lines)")
 						if panel.name == "pro100-and-recovered" {
 							XCTAssertTrue(joined.contains("example.test"), "\(label): \(lines)")
 							XCTAssertTrue(lines.contains { $0.contains("Pro 100") }, "\(label): `Pro 100` must render on one line: \(lines)")

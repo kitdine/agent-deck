@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -25,12 +27,20 @@ type TreeKey struct {
 }
 
 type TreeNode struct {
-	Role         string
-	Parent, Root string
-	Depth        int
-	Children     []TreeKey
-	Descendants  int
-	Warnings     []string
+	Role              string
+	Parent, Root      string
+	Depth             int
+	Children          []TreeKey
+	Descendants       int
+	Warnings          []string
+	blocksParentChain bool
+}
+
+// UnprovenRole allows independent telemetry ownership to keep its classification
+// while a rollout supplies neither a root nor an edge. Conflicting proofs and
+// withdrawn projections cannot do so.
+func (n TreeNode) UnprovenRole() bool {
+	return n.Role == "unknown" && !n.blocksParentChain
 }
 
 type Tree struct {
@@ -45,7 +55,7 @@ func (t Tree) Node(key TreeKey) TreeNode {
 	if node, found := t.nodes[key]; found {
 		return node
 	}
-	return TreeNode{Role: "unknown", Warnings: []string{TreeReindexRequired}}
+	return TreeNode{Role: "unknown", Warnings: []string{TreeUnresolved}}
 }
 
 // Postorder visits connected nodes after their children. Unconnected nodes
@@ -65,13 +75,15 @@ func (t Tree) Subtree(key TreeKey) []TreeKey {
 }
 
 type treeEvidence struct {
-	key                    TreeKey
-	path, identity, prefix string
-	role, parent           string
+	key                     TreeKey
+	path, identity, prefix  string
+	role, parent            string
+	roleRead                bool
+	size, modified, changed int64
 }
 
-func indexTreeEvidence(client, id, path, identity, prefix string, facts RecordFacts, parent string) treeEvidence {
-	e := treeEvidence{key: TreeKey{client, id}, path: path, identity: identity, prefix: prefix}
+func (e *treeEvidence) indexRole(version int64, facts RecordFacts, parent string) {
+	e.roleRead = version >= CodexTreeParserVersion
 	switch facts & codexTreeRoles {
 	case FactCodexTreeRoot:
 		e.role = "root"
@@ -85,7 +97,6 @@ func indexTreeEvidence(client, id, path, identity, prefix string, facts RecordFa
 	if facts&FactCodexTreeParent != 0 {
 		e.parent = ingest.CodexThreadID(parent)
 	}
-	return e
 }
 
 // CoreTreeSnapshot is the minimum projection from the already committed usage
@@ -149,7 +160,7 @@ EXISTS(SELECT 1 FROM sqlite_schema WHERE name='telemetry_sessions') FROM pragma_
 	if err = failures.Close(); err != nil {
 		return out, err
 	}
-	query := `SELECT path,identity,prefix_hash,COALESCE(session_id,''),COALESCE(turn_id,''),parser_version,0
+	query := `SELECT path,identity,prefix_hash,size,modified_at,changed_at,COALESCE(session_id,''),COALESCE(turn_id,''),parser_version,0
 FROM usage_source_files`
 	var args []any
 	if hasTelemetry {
@@ -157,7 +168,7 @@ FROM usage_source_files`
 		// projection. JSONL admission withdraws it with the contributions.
 		// Read it in the same transaction and batch as the file checkpoints.
 		query += `
-UNION ALL SELECT '', '', '', session_id, '', 0, 1
+UNION ALL SELECT '', '', '', 0, 0, 0, session_id, '', 0, 1
 FROM telemetry_sessions WHERE client='codex' AND source_kind=?`
 		args = append(args, store.TelemetrySessionSourceKind)
 	}
@@ -170,10 +181,11 @@ FROM telemetry_sessions WHERE client='codex' AND source_kind=?`
 	out.UsageGaps = map[TreeKey]string{}
 	out.telemetryRoots = map[TreeKey]bool{}
 	for rows.Next() {
-		var path, identity, prefix, id, cursor string
+		var e treeEvidence
+		var id, cursor string
 		var version int
 		var telemetry bool
-		if err := rows.Scan(&path, &identity, &prefix, &id, &cursor, &version, &telemetry); err != nil {
+		if err := rows.Scan(&e.path, &e.identity, &e.prefix, &e.size, &e.modified, &e.changed, &id, &cursor, &version, &telemetry); err != nil {
 			return out, err
 		}
 		if telemetry {
@@ -182,7 +194,10 @@ FROM telemetry_sessions WHERE client='codex' AND source_kind=?`
 			}
 			continue
 		}
-		e := treeEvidence{key: TreeKey{"codex", id}, path: path, identity: identity, prefix: prefix}
+		e.key = TreeKey{"codex", id}
+		// Version 11 first read rollout attribution. The source checkpoint is
+		// evidence of that read even when it carries no usable owner meta.
+		e.roleRead = version >= 11
 		var proof struct {
 			Rollout struct {
 				Meta    ingest.CodexRolloutMeta
@@ -191,7 +206,7 @@ FROM telemetry_sessions WHERE client='codex' AND source_kind=?`
 			}
 		}
 		raw, encoded := strings.CutPrefix(cursor, "codex-signal-cursor:")
-		if version >= 11 && encoded && json.Unmarshal([]byte(raw), &proof) == nil &&
+		if e.roleRead && encoded && json.Unmarshal([]byte(raw), &proof) == nil &&
 			proof.Rollout.Meta.Owner != "" && proof.Rollout.Meta.Owner == id {
 			switch proof.Rollout.Meta.Role {
 			case "root", "spawn", "guardian", "review":
@@ -201,12 +216,12 @@ FROM telemetry_sessions WHERE client='codex' AND source_kind=?`
 				out.OpeningGaps[e.key] = true
 			}
 		}
-		if e.role == "" && ingest.SourceClient(home, path) != "codex" {
+		if e.role == "" && ingest.SourceClient(home, e.path) != "codex" {
 			continue
 		}
-		if id != "" {
+		if id != "" || e.roleRead {
 			out.sources = append(out.sources, e)
-			if usageFailures[path] {
+			if id != "" && usageFailures[e.path] {
 				out.UsageGaps[e.key] = TreeSourceUnreadable
 			}
 		}
@@ -217,16 +232,22 @@ FROM telemetry_sessions WHERE client='codex' AND source_kind=?`
 // BuildTree resolves verified links in client-qualified space. Conflicting
 // copies supply no traversable link. Pending or unreadable sources can still
 // contribute their last published compatible proof.
-func BuildTree(index IndexSnapshot, core CoreTreeSnapshot) Tree {
+func BuildTree(index IndexSnapshot, core CoreTreeSnapshot, home string) Tree {
 	type candidate struct {
 		role, parent                string
 		conflict, failure           bool
 		rollout, projectedTelemetry bool
+		legacy                      []treeEvidence
 	}
 	proofs := map[TreeKey]candidate{}
+	readGenerations := map[treeSourceGeneration]bool{}
+	readContents := map[string]bool{}
+	observations := map[string]treeSourceObservation{}
 	paths := map[string][]treeEvidence{}
 	for _, e := range index.treeSources {
-		paths[e.path] = append(paths[e.path], e)
+		if e.key.ID != "" {
+			paths[e.path] = append(paths[e.path], e)
+		}
 	}
 	for _, e := range core.sources {
 		if e.role == "" {
@@ -249,6 +270,22 @@ func BuildTree(index IndexSnapshot, core CoreTreeSnapshot) Tree {
 	}
 	for _, sources := range [][]treeEvidence{index.treeSources, core.sources} {
 		for _, e := range sources {
+			if e.key.ID == "" && ingest.SourceClient(home, e.path) != "codex" {
+				continue
+			}
+			if e.roleRead {
+				if e.changed != 0 && e.identity != "" {
+					readGenerations[e.generation()] = true
+				}
+				if digest := e.completeDigest(); digest != "" {
+					readContents[digest] = true
+				}
+			}
+			// A source can have been read without producing a metadata row
+			// or an owner cursor. It covers the read but creates no node.
+			if e.key.ID == "" {
+				continue
+			}
 			p := proofs[e.key]
 			if IsTelemetrySource(e.path) {
 				p.projectedTelemetry = p.projectedTelemetry ||
@@ -258,6 +295,9 @@ func BuildTree(index IndexSnapshot, core CoreTreeSnapshot) Tree {
 			}
 			p.rollout = true
 			p.failure = p.failure || core.unreadable[e.path]
+			if !e.roleRead && e.role == "" {
+				p.legacy = append(p.legacy, e)
+			}
 			if e.role != "" && e.role != "unknown" {
 				if p.role != "" && p.role != e.role ||
 					p.parent != "" && e.parent != "" && p.parent != e.parent {
@@ -284,15 +324,20 @@ func BuildTree(index IndexSnapshot, core CoreTreeSnapshot) Tree {
 	for key, proof := range proofs {
 		n := TreeNode{Role: proof.role, Parent: proof.parent}
 		switch {
-		case proof.conflict:
-			n.Role, n.Parent = "unknown", ""
-			n.Warnings = append(n.Warnings, TreeUnresolved)
-		case proof.role == "" && proof.projectedTelemetry && !proof.rollout:
-			n.Role = "unknown"
+		case proof.conflict || proof.role == "" && proof.projectedTelemetry && !proof.rollout:
+			n.Role, n.Parent, n.blocksParentChain = "unknown", "", true
 			n.Warnings = append(n.Warnings, TreeUnresolved)
 		case proof.role == "":
 			n.Role, n.Parent = "unknown", ""
-			n.Warnings = append(n.Warnings, TreeReindexRequired)
+			reason := TreeUnresolved
+			for _, e := range proof.legacy {
+				pending, unreadable := e.needsRoleRead(home, core.unreadable, readGenerations, readContents, observations)
+				proof.failure = proof.failure || unreadable
+				if pending {
+					reason = TreeReindexRequired
+				}
+			}
+			n.Warnings = append(n.Warnings, reason)
 		case proof.role == "root":
 			n.Parent, n.Root = "", key.ID
 		}
@@ -304,6 +349,70 @@ func BuildTree(index IndexSnapshot, core CoreTreeSnapshot) Tree {
 	tree := Tree{nodes: nodes}
 	tree.connect()
 	return tree
+}
+
+type treeSourceGeneration struct {
+	path, identity          string
+	size, modified, changed int64
+}
+
+type treeSourceObservation struct {
+	generation treeSourceGeneration
+	gone       bool
+}
+
+func (e treeEvidence) generation() treeSourceGeneration {
+	return treeSourceGeneration{e.path, e.identity, e.size, e.modified, e.changed}
+}
+
+func (e treeEvidence) completeDigest() string {
+	_, digest, partial := ingest.UnpackPrefix(e.prefix)
+	if partial {
+		return ""
+	}
+	digest, _, _ = strings.Cut(digest, ".")
+	return digest
+}
+
+// Only a legacy source can make a reindex actionable. Probe its metadata
+// with the scanner's plain/compressed alias and absence rules. Current
+// evidence on a different path applies only to identical complete bytes
+// whose saved generation still matches the legacy file.
+func (e treeEvidence) needsRoleRead(home string, failures map[string]bool, readGenerations map[treeSourceGeneration]bool, readContents map[string]bool, observations map[string]treeSourceObservation) (pending, unreadable bool) {
+	if failures[e.path] || readGenerations[e.generation()] {
+		return false, failures[e.path]
+	}
+	if home == "" {
+		return true, false
+	}
+	if !filepath.IsAbs(e.path) || ingest.SourceClient(home, e.path) != "codex" {
+		return false, false
+	}
+	observation, found := observations[e.path]
+	if !found {
+		observation.gone = ingest.SourceGone("codex", e.path, failures, func(path string) (os.FileInfo, error) {
+			info, err := os.Stat(path)
+			if err == nil && info.Mode().IsRegular() {
+				src := ingest.ObserveSource("codex", path, 0, info)
+				observation.generation = treeSourceGeneration{src.Path, src.Identity, src.Size, src.ModifiedAt, src.ChangedAt}
+			}
+			return info, err
+		})
+		// Both databases can refer to this path with different generations.
+		// Reuse the observation and compare each checkpoint independently.
+		observations[e.path] = observation
+	}
+	if observation.gone {
+		return false, false
+	}
+	observed := observation.generation
+	if observed.path == "" {
+		return false, true
+	}
+	if readGenerations[observed] || observed.changed != 0 && observed == e.generation() && readContents[e.completeDigest()] {
+		return false, false
+	}
+	return true, false
 }
 
 func sameTreePrefix(a, b string) bool {
@@ -339,11 +448,11 @@ func (t *Tree) connect() {
 			key = TreeKey{key.Client, node.Parent}
 		}
 		parent := t.nodes[key]
-		broken := visiting[key] || brokenChain[key] ||
-			parent.Role == "unknown" && slices.Contains(parent.Warnings, TreeUnresolved)
+		broken := visiting[key] || brokenChain[key]
 		for i := len(path) - 1; i >= 0; i-- {
 			key := path[i]
 			node := t.nodes[key]
+			broken = broken || node.blocksParentChain
 			if parent.Root != "" {
 				node.Root, node.Depth = parent.Root, parent.Depth+1
 				p := TreeKey{key.Client, node.Parent}

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -544,32 +545,131 @@ func TestCodexSessionTreeUnlinkedChildStaysQueryableAndOutOfTheRoots(t *testing.
 	}
 }
 
-func TestCodexSessionTreeLegacyRowAsksForARescanAndKeepsItsStoredNumbers(t *testing.T) {
+func TestCodexSessionTreeRestoredUsageWithoutSourcesStaysUnresolved(t *testing.T) {
 	lab := newTreeLab(t)
-	lab.write(t, treeNode{id: treeF, role: "root", started: "2026-11-12T03:05:00Z",
-		calls: []treeCall{{response: "resp-f1", at: "2026-11-12T03:05:10Z", input: 60, cached: 20, output: 6}}})
+	lab.write(t, treeNode{id: treeR, started: "2026-11-12T03:05:00Z",
+		private: map[string]any{"source": "vscode", "thread_source": "subagent"},
+		calls:   []treeCall{{response: "resp-r1", at: "2026-11-12T03:05:10Z", input: 1000, cached: 190, output: 55}}})
 	lab.scan(t)
-	lab.seedLegacyUsage(t, treeR, 30)
-
-	envelope := lab.json(t, "usage", "sessions")
-	rows, _ := usageRows(t, envelope)
-	tree := jsonAt(t, rows[treeR], "session_tree").(map[string]any)
-	if tree["role"] != "unknown" || tree["root_session_id"] != nil || tree["coverage"] != "unavailable" || tree["total"] != nil ||
-		!reflect.DeepEqual(tree["warnings"], []any{"session_tree_reindex_required"}) || envelope["partial"] != true {
-		t.Fatalf("legacy tree = %v partial=%v", tree, envelope["partial"])
+	before, _ := usageRows(t, lab.json(t, "usage", "sessions"))
+	wantTokens := jsonAt(t, before[treeR], "tokens")
+	wantPrice := jsonAt(t, before[treeR], "pricing", "api_equivalent")
+	amount, _ := jsonAt(t, wantPrice, "known_amount").(string)
+	if jsonAt(t, wantTokens, "input_tokens") != float64(1000) ||
+		jsonAt(t, wantPrice, "status") != "complete" || amount == "" || amount == "0.000000000" {
+		t.Fatalf("the source scan must have measured and priced usage: %v, %v", wantTokens, wantPrice)
 	}
-	if jsonAt(t, rows[treeR], "tokens", "input_tokens") != float64(30) || jsonAt(t, rows[treeR], "first_at") != "2026-11-12T01:00:00Z" {
-		t.Fatalf("the stored numbers changed: %v", rows[treeR])
+
+	archive := filepath.Join(t.TempDir(), "portable.adb")
+	if result := runOriginCLIInput(t, lab.state, "passphrase\n", "backup", "create", archive); result.exit != 0 {
+		t.Fatalf("backup create: %v", result)
+	}
+	t.Run("restored into an empty home", func(t *testing.T) {
+		restored := newTreeLab(t)
+		if result := runOriginCLIInput(t, restored.state, "passphrase\n", "backup", "restore", archive); result.exit != 0 {
+			t.Fatalf("backup restore: %v", result)
+		}
+		check := func() {
+			t.Helper()
+			envelope := restored.json(t, "usage", "sessions")
+			rows, _ := usageRows(t, envelope)
+			row := rows[treeR]
+			tree := jsonAt(t, row, "session_tree").(map[string]any)
+			want := []any{"session_tree_unresolved"}
+			if tree["role"] != "unknown" || tree["root_session_id"] != nil || tree["coverage"] != "unavailable" || tree["total"] != nil ||
+				!reflect.DeepEqual(tree["warnings"], want) || !reflect.DeepEqual(envelope["warnings"], want) || envelope["partial"] != true {
+				t.Fatalf("restored tree = %v, partial = %v, warnings = %v", tree, envelope["partial"], envelope["warnings"])
+			}
+			if !reflect.DeepEqual(row["tokens"], wantTokens) || !reflect.DeepEqual(jsonAt(t, row, "pricing", "api_equivalent"), wantPrice) {
+				t.Fatalf("restored usage changed: %v", row)
+			}
+			text := restored.text(t, "--no-color", "usage", "sessions")
+			_, unlinked, found := strings.Cut(text, "UNLINKED SESSIONS · 1\n")
+			if !found || !strings.Contains(text, sessionTreeLinksCopy) || strings.Contains(text, sessionTreeReindexCopy) ||
+				strings.Contains(text, sessionTreeRescanCopy) || !strings.Contains(unlinked, "SESSION "+treeR) ||
+				!strings.Contains(unlinked, "INPUT 1000") || !strings.Contains(unlinked, "COST "+costText("USD", amount, false)) {
+				t.Fatalf("restored text:\n%s", text)
+			}
+		}
+		check()
+		scanned := restored.json(t, "scan")
+		if jsonAt(t, scanned, "data", "usage", "changes", "files") != float64(0) ||
+			jsonAt(t, scanned, "data", "session", "scan", "sources") != float64(0) {
+			t.Fatalf("restored scan found sources: %v", scanned)
+		}
+		restored.drain(t)
+		check()
+	})
+}
+
+func TestCodexSessionTreeReadButUnknownDoesNotAskForRescan(t *testing.T) {
+	lab := newTreeLab(t)
+	for id, meta := range map[string]map[string]any{
+		treeC: {"source": "vscode", "thread_source": "subagent"},
+		treeG: {"source": map[string]any{"subagent": map[string]any{"other": "guardian"}},
+			"thread_source": "subagent", "parent_thread_id": treeP},
+	} {
+		lab.write(t, treeNode{id: id, started: "2026-11-12T03:02:00Z", private: meta,
+			calls: []treeCall{{response: "resp-" + id, at: "2026-11-12T03:02:10Z", input: 30, output: 3}}})
+	}
+	want := []any{"session_tree_unresolved"}
+	checkRows := func() {
+		t.Helper()
+		envelope := lab.json(t, "usage", "sessions")
+		rows, _ := usageRows(t, envelope)
+		for _, id := range []string{treeC, treeG} {
+			tree := jsonAt(t, rows[id], "session_tree").(map[string]any)
+			if tree["role"] != "unknown" || tree["parent_session_id"] != nil || tree["root_session_id"] != nil ||
+				tree["coverage"] != "unavailable" || !reflect.DeepEqual(tree["warnings"], want) ||
+				treeInput(t, tree["self"]) != 30 || jsonAt(t, rows[id], "tokens", "input_tokens") != float64(30) {
+				t.Errorf("row %s = %v", id, rows[id])
+			}
+		}
+		if envelope["partial"] != true || !reflect.DeepEqual(envelope["warnings"], want) {
+			t.Errorf("usage sessions coverage = %v/%v", envelope["partial"], envelope["warnings"])
+		}
+	}
+	lab.json(t, "usage", "scan")
+	lab.drain(t)
+	checkRows() // Usage cursors supply coverage before the search index exists.
+	lab.json(t, "session", "scan")
+	lab.drain(t)
+	checkRows()
+
+	for _, id := range []string{treeC, treeG} {
+		show := lab.json(t, "session", "show", id, "--client", "codex", "--tokens")
+		if show["partial"] != true || !reflect.DeepEqual(show["warnings"], want) ||
+			treeInput(t, jsonAt(t, show, "data", "session_tree", "self")) != 30 {
+			t.Errorf("session show coverage = %v/%v", show["partial"], show["warnings"])
+		}
 	}
 	text := lab.text(t, "--no-color", "usage", "sessions")
-	linked, unlinked, found := strings.Cut(text, "UNLINKED SESSIONS · 1\n")
-	if !found || !strings.Contains(text, sessionTreeReindexCopy+"\n"+sessionTreeRescanCopy) || strings.Contains(linked, "SESSION "+treeR) ||
-		!strings.Contains(unlinked, "SESSION "+treeR) || !strings.Contains(unlinked, "INPUT 30") || !strings.Contains(unlinked, "COST Unavailable") {
-		t.Fatalf("legacy text:\n%s", text)
+	if !strings.Contains(text, "UNLINKED SESSIONS · 2") || !strings.Contains(text, sessionTreeLinksCopy) ||
+		strings.Contains(text, sessionTreeReindexCopy) || strings.Contains(text, sessionTreeRescanCopy) {
+		t.Errorf("usage sessions notices:\n%s", text)
 	}
-	// Only the proven root is a root.
-	if stats := statsAtTreeFixtureTime(t, lab); jsonAt(t, stats, "data", "totals", "sessions") != float64(1) {
-		t.Fatalf("legacy row was counted as a root: %v", jsonAt(t, stats, "data", "totals"))
+	stats := statsAtTreeFixtureTime(t, lab)
+	if jsonAt(t, stats, "data", "totals", "sessions") != float64(0) ||
+		jsonAt(t, stats, "data", "totals", "input_tokens") != float64(60) ||
+		!reflect.DeepEqual(stats["warnings"], want) {
+		t.Errorf("stats totals = %v, warnings = %v", jsonAt(t, stats, "data", "totals"), stats["warnings"])
+	}
+	for _, scope := range []string{"work", "auxiliary", "all"} {
+		page := lab.browserPage(t, scope)
+		frame := strings.Join(renderBrowserLines(t, newScopedSessionBrowserState(page), 80, 24), "\n")
+		if page.rootCount != 0 || !page.treeGap || page.rescan || strings.Contains(frame, sessionTreeRescanCopy) {
+			t.Errorf("%s browser frame:\n%s", scope, frame)
+		}
+		desktop := lab.json(t, "desktop", "session-scope", "--scope", scope, "--client", "codex",
+			"--period", "30d", "--as-of", "2026-11-12T23:00:00Z")
+		if jsonAt(t, desktop, "data", "counts", "sessions") != float64(0) ||
+			jsonAt(t, desktop, "data", "origin_coverage", "complete") != false {
+			t.Errorf("%s desktop coverage = %v", scope, jsonAt(t, desktop, "data", "origin_coverage"))
+		}
+		reasons := jsonAt(t, desktop, "data", "origin_coverage", "reasons").([]any)
+		if !slices.Contains(reasons, want[0]) || slices.Contains(reasons, any("session_tree_reindex_required")) {
+			t.Errorf("%s desktop reasons = %v", scope, reasons)
+		}
 	}
 }
 
