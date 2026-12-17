@@ -928,17 +928,28 @@ final class MenuBarViewModel {
 
 	var activePeriod: DesktopUsagePeriodV1? { selectedUsage?.1 }
 
-	private var isPreparingHistory: Bool {
+	private var preparingHistoryPeriods: [String] {
 		guard surface == .dataSurface, !hasSchemaSignal, showsScanProgressStatus,
 			let progress = coordinator.scanProgress, progress.stage != .completed,
-			progress.usage.state != "failed", progress.session.state != "failed" else { return false }
-		return ["7d", "30d"].contains { usage(client: selectedClient, period: $0) == nil }
+			progress.usage.state != "failed", progress.session.state != "failed" else { return [] }
+		// The publication supplies All windows even when the inventory is
+		// empty. Individual clients may remain unavailable after publication.
+		return ["7d", "30d"].filter { usage(client: "all", period: $0) == nil }
+	}
+
+	private var isPreparingSelectedHistoryPeriod: Bool {
+		selectedPeriod != "today" && preparingHistoryPeriods.contains(selectedPeriod)
 	}
 
 	func panelIsPreparingHistory(_ panel: MenuBarPanel) -> Bool {
-		guard panel != .quota, selectedPeriod != "today", selectedUsage == nil, isPreparingHistory,
+		guard panel != .quota, isPreparingSelectedHistoryPeriod, selectedUsage == nil,
 			let presentation = snapshot?.usage.presentation, presentation.available,
-			let scope = activeScope, scope.periods.available else { return false }
+			let allScope = presentation.scopes.first(where: { $0.client == "all" }), allScope.periods.available,
+			let scope = activeScope else { return false }
+		// An empty client in a today-only publication has no current-day
+		// events. The shared projection can still be preparing its history.
+		guard scope.periods.available || (scope.periods.items.isEmpty && allScope.periods.items.map(\.period) == ["today"])
+		else { return false }
 		if panel == .sessions {
 			// Only the narrow publication's expected session gap is provisional.
 			// Keep already readable views and independent selection failures.
@@ -951,16 +962,17 @@ final class MenuBarViewModel {
 			}
 			return true
 		}
+		let availabilityScope = scope.periods.available ? scope : allScope
 		switch panel {
-		case .usage: return scope.daily.available
+		case .usage: return allScope.daily.available && availabilityScope.daily.available
 		case .breakdown: return presentation.clientSubtotals.available
-		case .attribution: return scope.quality.available
+		case .attribution: return allScope.quality.available && availabilityScope.quality.available
 		case .quota, .sessions: return false
 		}
 	}
 
 	var historyPreparationText: String? {
-		guard isPreparingHistory else { return nil }
+		guard !preparingHistoryPeriods.isEmpty else { return nil }
 		if let count = scanImportProgress {
 			return t(DesktopCopy.historyPreparingCount, count.text.replacingOccurrences(of: " ", with: "\u{00A0}"))
 		}
@@ -1011,7 +1023,7 @@ final class MenuBarViewModel {
 	var hero: MenuBarHero {
 		guard !hasSchemaSignal, let (scope, period) = selectedUsage else {
 			let reason = hasSchemaSignal ? t(DesktopCopy.schemaSignalSectionUnavailable)
-				: !isPeriodAvailable(selectedPeriod) || (selectedPeriod != "today" && isPreparingHistory)
+				: !isPeriodAvailable(selectedPeriod) || isPreparingSelectedHistoryPeriod
 					? t(DesktopCopy.heroPreparing) : t(DesktopCopy.heroUnavailable)
 			return MenuBarHero(scopeLine: heroScopeLine, amount: .none, hint: [], tokens: "—", counts: [reason])
 		}
@@ -1046,7 +1058,7 @@ final class MenuBarViewModel {
 		case "30d": t(DesktopCopy.heroPeriod30d)
 		default: periodLabel(selectedPeriod)
 		}
-		guard let generatedAt = snapshot?.generatedAt else { return label }
+		guard !isPreparingSelectedHistoryPeriod, let generatedAt = snapshot?.generatedAt else { return label }
 		guard selectedPeriod != "today", let scope = activeScope, let first = periodWindow(scope: scope).min() else {
 			return "\(label) · \(DesktopFormat.day(generatedAt))"
 		}

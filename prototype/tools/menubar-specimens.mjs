@@ -126,16 +126,25 @@ async function shoot(item) {
       const chinese = `正在后台整理历史记录 · ${count}，可以继续使用`;
       const english = `Organizing history in the background · ${count}. You can keep using AgentDeck.`;
       const expected = {
-        zh: chinese, "zh-30": chinese, independent: chinese, en: english, picker: english,
+        zh: chinese, "zh-30": chinese, independent: chinese, en: english, picker: english, "narrow-client-empty": chinese,
         unknown: "正在后台整理历史记录，可以继续使用",
       }[sample] ?? null;
-      const preparingDate = ["zh-30", "en", "unknown", "independent"].includes(sample);
+      const preparingDate = ["zh-30", "en", "unknown", "independent", "narrow-client-empty"].includes(sample);
+      const title = sample === "unknown" ? "7 天" : sample === "en" ? "30 Days" : "30 天";
       const issue = await run(`(async () => {
         const row = document.querySelector("[data-history-preparation]");
         if ((row?.textContent.trim() ?? null) !== ${JSON.stringify(expected)}) return "wrong history preparation copy";
         const hero = document.querySelector(".hero-counts");
         const preparing = hero?.textContent.includes(${JSON.stringify(item.q.lang === "en" ? "Preparing this date window" : "正在准备所选日期")});
         if (preparing !== ${preparingDate}) return "wrong history date status";
+        const periodTitle = document.querySelector(".hero > div:first-child > span")?.textContent.trim();
+        if (${preparingDate} && periodTitle !== ${JSON.stringify(title)}) return "unpublished history title has a date range";
+        if (${sample.startsWith("ready")} && !periodTitle?.includes(" – ")) return "published history title lost its date range";
+        if (${sample === "ready-client-empty"}) {
+          if (!document.querySelector('[data-tab="breakdown"] .tab-warn')
+            || document.querySelector(".scroll [data-history-panel-preparing]")) return "missing client warning";
+          if (!hero?.textContent.includes("打开 AgentDeck 以刷新")) return "wrong unavailable client copy";
+        }
         if (${preparingDate || sample === "failed"}) {
           const initial = document.querySelector(".tabs [aria-selected=true]");
           const quota = document.querySelector('[data-tab="quota"] .tab-warn');
@@ -156,6 +165,15 @@ async function shoot(item) {
           }
           if (document.querySelector('[data-tab="quota"] .tab-warn') !== quota) return "history changed the quota mark";
           initial.click();
+          await new Promise(requestAnimationFrame);
+        }
+        if (${sample === "narrow-client-empty"}) {
+          const initialPeriod = document.querySelector(".periods [aria-selected=true]");
+          document.querySelector(".periods button").click();
+          await new Promise(requestAnimationFrame);
+          if (!document.querySelector('[data-tab="breakdown"] .tab-warn')
+            || document.querySelector(".scroll [data-history-panel-preparing]")) return "today lost its unavailable status";
+          initialPeriod.click();
           await new Promise(requestAnimationFrame);
         }
         if (!row) {

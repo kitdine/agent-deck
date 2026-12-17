@@ -53,6 +53,7 @@ export function useServingScenario() {
   const historyScan = active && missingHistory.length > 0
     ? { phase: phase === "history-checking" ? "checking" : "importing", hasSnapshot, active, history: true } : null;
   return { enabled, phase, hasSnapshot, active, publication, round, missingHistory, historyScan,
+    emptyUsageClient: params.get("emptyUsageClient"),
     ageMinutes: ["disk", "rebuilding", "failed", "midnight"].includes(phase) ? 15 : 0,
     select: setPhase, requestRefresh: round?.start ?? (() => setPhase(missingHistory.length ? "history-checking" : hasSnapshot ? "rebuilding" : "first")),
     publish: () => { setPublication((n) => n + 1); setPhase("memory"); },

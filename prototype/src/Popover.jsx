@@ -1799,13 +1799,16 @@ function PopoverSurface({
   const missingHistory = serving?.missingHistory.includes(period);
   const missingPeriod = (serving?.phase === "midnight" && period === "today") || missingHistory;
   const historyScan = !schema && !unavailable ? serving?.historyScan : null;
+  const preparingHistoryDate = missingHistory && historyScan;
   const effectiveState = unavailable ? "unavailable" : state;
-  const missingUsageDomain = view.breakdown.missing;
+  const emptyUsageClient = serving?.emptyUsageClient === client;
+  const missingUsageDomain = view.breakdown.missing || emptyUsageClient;
   const unreadableUsage = unavailable && new URLSearchParams(window.location.search).get("usageUnreadable") === "1";
   const noData = unavailable || schema || missingPeriod || missingUsageDomain;
   const sessionScopeUnavailable = auxDefaultUnavailable || auxScope === null;
-  const historyPanelPreparing = (key) => missingHistory && historyScan && key !== "quota"
-    && (key === "sessions" ? !sessionScopeUnavailable : !missingUsageDomain);
+  const historyPanelPreparing = (key) => preparingHistoryDate && key !== "quota"
+    && (!emptyUsageClient || serving.missingHistory.length === 2)
+    && (key === "sessions" ? !sessionScopeUnavailable : !view.breakdown.missing);
 
   const refresh = useCallback((manualAgy = false) => {
     if (providerWriting || providerReading) return;
@@ -2021,10 +2024,10 @@ function PopoverSurface({
       <div className="hero">
         <div>
           <span>
-            {dict.periods[period]} ·{" "}
-            {period === "today"
+            {dict.periods[period]}
+            {!preparingHistoryDate && ` · ${period === "today"
               ? formatWeekdayDate(meta.today, lang)
-              : `${formatDate(view.window[0].date, lang)} – ${formatDate(meta.today, lang)}`}
+              : `${formatDate(view.window[0].date, lang)} – ${formatDate(meta.today, lang)}`}`}
           </span>
           <div className="hero-amount">
             <strong>{heroCost == null ? "—" : moneyText(heroCost, heroStatus, lang)}</strong>
@@ -2057,7 +2060,7 @@ function PopoverSurface({
             {noData
               ? schema
                 ? dict.status.schemaSignalSectionUnavailable
-                : missingPeriod && (!missingHistory || historyScan) ? dict.historyPreparation.period : dict.status.unavailable
+                : preparingHistoryDate || (missingPeriod && !missingHistory) ? dict.historyPreparation.period : dict.status.unavailable
               : [
                   ["events", view.totals.events],
                   ["sessions", mixed ? null : caseTotals?.sessions ?? view.totals.sessions],
@@ -2133,7 +2136,8 @@ function PopoverSurface({
           </>
         ) : historyPanelPreparing(presentedTab) && presentedTab !== "sessions" ? (
           <div className="unavailable" data-history-panel-preparing data-domain-unavailable={period}><p>{dict.historyPreparation.panel}</p></div>
-        ) : missingHistory && !unavailable && !historyPanelPreparing(presentedTab) && presentedTab !== "quota"
+        ) : (missingHistory || (emptyUsageClient && ["usage", "breakdown", "attribution"].includes(presentedTab)))
+          && !unavailable && !historyPanelPreparing(presentedTab) && presentedTab !== "quota"
           && (presentedTab !== "sessions" || !sessionScopeUnavailable) ? (
           <div className="card domain-missing">
             <WarningCircle size={26} />

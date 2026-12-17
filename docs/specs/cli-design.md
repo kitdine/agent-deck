@@ -3241,16 +3241,24 @@ write action; it holds no state of its own that matters.
   database directly, opens no port, and makes no network request. The Go helper
   and the existing AgentDeck state stay authoritative; everything the app holds
   is a disposable projection of them.
-- **Historical import.** During an active scan, if the menu bar can show data
-  but the selected client's 7-day or 30-day window is absent, it keeps a
-  background history status below the header. The status says AgentDeck can
+- **Historical import.** During an active scan with a displayable publication,
+  the menu bar shows background history status below the header while the
+  publication's All scope is missing a 7-day or 30-day window. A complete
+  publication includes both All windows even when their totals are zero.
+  A client with no usage can still have unavailable periods after that
+  publication and keeps its normal unavailable state. The status says AgentDeck can
   still be used and shows one file count when both domain totals are known.
-  It stays visible while Today is selected. Selecting a missing historical
-  window during that scan shows “Preparing this date window” in the summary.
+  It stays visible while Today is selected. Selecting an unpublished
+  historical window during that scan shows “Preparing this date window”
+  and the period name alone. Published windows retain their date ranges.
   Usage, Breakdown, Attribution, and Sessions show “Data for this date window
   will appear when ready” without a tab warning when the pending window is the
-  sole cause of the panel's missing data. The Sessions scope controls remain
-  visible. Independently unavailable data keeps its existing warning.
+  sole cause of the panel's missing data. In a today-only publication, a
+  client without events today gets the same neutral state for the unpublished
+  historical windows. The All scope's daily and quality availability and the
+  publication's client subtotals still govern their respective panels.
+  The Sessions scope controls remain visible. Independent failures keep their
+  existing warnings. Today retains its own availability state.
   Quota follows its own availability rules. The count
   stays on one line within the status, including at 280 points. The English
   status ends with “You can keep using AgentDeck.”
