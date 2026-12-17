@@ -94,6 +94,7 @@ type sessionWriter struct {
 	rows        int
 	started     time.Time
 	finish      func(...perftrace.Count)
+	rereads     *sessionRereadPlan
 }
 
 var beginSessionPublication = beginSessionPublicationTx
@@ -112,12 +113,19 @@ func beginSessionPublicationTx(ctx context.Context, db *sql.DB) (tx *sql.Tx, rel
 	if err != nil {
 		return nil, nil, err
 	}
-	var timeoutMS int
-	if err = conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&timeoutMS); err != nil {
+	tx, err = beginSessionPublicationOnConn(ctx, conn)
+	if err != nil {
 		_ = conn.Close()
 		return nil, nil, err
 	}
-	release = func() { _ = conn.Close() }
+	return tx, func() { _ = conn.Close() }, nil
+}
+
+func beginSessionPublicationOnConn(ctx context.Context, conn *sql.Conn) (tx *sql.Tx, err error) {
+	var timeoutMS int
+	if err = conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&timeoutMS); err != nil {
+		return nil, err
+	}
 	defer func() {
 		_, restoreErr := conn.ExecContext(context.Background(), fmt.Sprintf("PRAGMA busy_timeout=%d", timeoutMS))
 		if err == nil && restoreErr == nil {
@@ -131,8 +139,7 @@ func beginSessionPublicationTx(ctx context.Context, db *sql.DB) (tx *sql.Tx, rel
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 			err = errors.Join(err, restoreErr)
 		}
-		release()
-		tx, release = nil, nil
+		tx = nil
 	}()
 	if _, err = conn.ExecContext(ctx, "PRAGMA busy_timeout=0"); err != nil {
 		return
@@ -202,15 +209,19 @@ func (w *sessionWriter) start(proof *sessionProof) error {
 		return nil
 	}
 	var err error
+	begin := beginSessionPublication
+	if w.rereads != nil && w.rereads.conn != nil {
+		begin = w.rereads.begin
+	}
 	switch {
 	case proof != nil && proof.change.Action == ingest.AntigravityProofBorrow:
-		w.publication, err = proof.candidate.BeginBorrow(w.ctx, w.db, beginSessionPublication)
+		w.publication, err = proof.candidate.BeginBorrow(w.ctx, w.db, begin)
 	case proof != nil:
-		w.publication, err = proof.candidate.Begin(w.ctx, w.db, beginSessionPublication)
+		w.publication, err = proof.candidate.Begin(w.ctx, w.db, begin)
 	case w.round != nil:
-		w.publication, err = w.round.Begin(w.ctx, ingest.AntigravityProofSession, w.db, beginSessionPublication)
+		w.publication, err = w.round.Begin(w.ctx, ingest.AntigravityProofSession, w.db, begin)
 	default:
-		w.tx, w.release, err = beginSessionPublication(w.ctx, w.db)
+		w.tx, w.release, err = begin(w.ctx, w.db)
 	}
 	if err != nil {
 		return err
@@ -218,6 +229,7 @@ func (w *sessionWriter) start(proof *sessionProof) error {
 	if w.publication != nil {
 		w.tx = w.publication.Tx
 	}
+	w.rereads.verify(w.ctx, w.tx)
 	w.rows = 0
 	w.finish = perftrace.Span(perftrace.IngestWrite)
 	w.started = time.Now()
@@ -258,6 +270,9 @@ func (w *sessionWriter) commit() error {
 		return batchCommitError{err}
 	}
 	var err error
+	if w.rereads != nil {
+		w.rereads.committing = true
+	}
 	if w.publication != nil {
 		err = w.publication.Commit()
 	} else if err = w.tx.Commit(); err != nil {
@@ -265,6 +280,12 @@ func (w *sessionWriter) commit() error {
 	}
 	batch := w.report != nil && len(w.pending) != 0
 	w.finishTransaction(w.rows, err == nil)
+	if w.rereads != nil {
+		w.rereads.committing = false
+		if err != nil {
+			w.rereads.close()
+		}
+	}
 	if err != nil && batch {
 		return batchCommitError{err}
 	}
@@ -569,11 +590,14 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 			}
 		}
 	}
+	rowids := w.rereads.take(p.update)
 	prefix, err := w.publishPrefix(p)
 	if err != nil {
 		return err
 	}
-	docs, err := applySourceUpdate(w.ctx, w.tx, p.update)
+	update := p.update
+	update.deleteRowIDs = rowids
+	docs, err := applySourceUpdate(w.ctx, w.tx, update)
 	if err != nil {
 		return err
 	}
@@ -863,7 +887,10 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, scan ScanOptio
 		options.Abort = func() { coordinator.ConsumerDone(ingest.ConsumerSession) }
 	}
 	writer := &sessionWriter{ctx: ctx, db: db, coordinator: coordinator, inventoryID: scan.CoverageInventoryID, round: scan.ProofRound, failures: failures, home: home}
+	defer func() { writer.rereads.close() }()
 	defer writer.abort()
+	var firstRewrites [2]string
+	plannedRereads := len(paths) < 3 || len(paths) > maxRereadPaths || db.Stats().MaxOpenConnections == 1
 	var sourceErrors, deferredFailure error
 	writer.report = func(changed bool, documents int, err error) {
 		if err != nil {
@@ -927,6 +954,22 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, scan ScanOptio
 			// entered the writer, so cancellation is not its failure.
 			if err := ctx.Err(); err != nil {
 				return false, err
+			}
+			if !plannedRereads && p.update.writeState && !p.update.newSource && !p.update.appendOnly && p.update.movedFrom == "" {
+				path := p.update.path
+				switch {
+				case path == firstRewrites[0] || path == firstRewrites[1]:
+				case firstRewrites[0] == "":
+					firstRewrites[0] = path
+				case firstRewrites[1] == "":
+					firstRewrites[1] = path
+				default:
+					plannedRereads = true
+					if err := writer.commit(); err != nil {
+						return false, err
+					}
+					writer.rereads = captureSessionRereads(ctx, db, paths, maxRereadRowIDs)
+				}
 			}
 			committed, err := writer.write(p, nextReady)
 			if err != nil {
