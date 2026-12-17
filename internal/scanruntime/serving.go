@@ -217,6 +217,44 @@ func (r *round) failSession(err error, duration int64) {
 	r.setSession(failedSession(err, duration))
 }
 
+// Each consumer reports local counts against disjoint batches of one accepted
+// inventory. One writer updates each domain until both batch goroutines join.
+type servingDomainProgress struct {
+	publish func(DomainProgress)
+	base    DomainProgress
+	current DomainProgress
+}
+
+func (p *servingDomainProgress) update(processed, skipped int) {
+	p.current = p.base
+	p.current.Committed += processed - skipped
+	p.current.Skipped += skipped
+	p.publish(p.current)
+}
+
+func (p *servingDomainProgress) finishBatch(size int) {
+	// Recoverable reads settle a source without claiming a commit. Session
+	// progress already reports those as skips. Usage may leave them uncounted.
+	handled := (p.current.Committed - p.base.Committed) + (p.current.Skipped - p.base.Skipped)
+	if handled < size {
+		p.current.Skipped += size - handled
+		p.publish(p.current)
+	}
+	p.base = p.current
+}
+
+func (r *round) startServingProgress(total int) (usageProgress, sessionProgress servingDomainProgress) {
+	domain := DomainProgress{State: "processing", Total: &total}
+	r.mu.Lock()
+	r.progress.Stage = "importing"
+	r.progress.Usage, r.progress.Session = domain, domain
+	r.progressSeq++
+	r.progress.Sequence = r.progressSeq
+	r.mu.Unlock()
+	return servingDomainProgress{base: domain, current: domain, publish: func(p DomainProgress) { r.setDomainProgress(true, p) }},
+		servingDomainProgress{base: domain, current: domain, publish: func(p DomainProgress) { r.setDomainProgress(false, p) }}
+}
+
 // The caller owns the scan lock and both stores, and has sealed the accepted
 // inventory.
 func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, started time.Time, sources []ingest.Source, core, sessions *store.Store, cleanup *nativeCleanup) {
@@ -295,7 +333,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	}
 	scan := session.ScanResult{Documents: cleanup.documents, Removed: cleanup.removed}
 	var usageIssues, sessionIssues error
-	r.setProgressStage("importing")
+	usageProgress, sessionProgress := r.startServingProgress(len(sources))
 	finishIngest := perftrace.Span(perftrace.IngestRead)
 	unreadable := session.UnreadableSourcePaths(sources)
 	for index, batch := range batches {
@@ -316,6 +354,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		batchService.Failures, batchService.ProofRound = r.usageFailures, r.proofs
 		batchService.CoverageInventoryID = r.inventoryID
 		batchService.CoverageBatch = true
+		batchService.Progress = usageRoundProgress{round: r, serving: &usageProgress}
 		// Planning discovers differences using the full accepted set. Only this
 		// batch's plans must be sealed before its shared reader can start.
 		batchPlan, planErr := batchService.PlanForCoordinator(ctx, coordinator, fullInventory.Removed...)
@@ -359,6 +398,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 				PreparedSources: batch, Coordinator: coordinator, CoverageInventoryID: r.inventoryID,
 				UnreadablePaths: unreadable,
 				Batch:           true, Failures: r.sessionFailures, ProofRound: r.proofs,
+				Progress: sessionRoundProgress{round: r, serving: &sessionProgress},
 			})
 			catchup.sessionFinished()
 		}()
@@ -385,6 +425,8 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			err = withStage(batchStage("scan_session"), sessionErr)
 			break
 		}
+		usageProgress.finishBatch(len(batch))
+		sessionProgress.finishBatch(len(batch))
 		for key, value := range batchChanges {
 			if key != "files" {
 				changes[key] += value
@@ -476,6 +518,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	}
 	r.setUsage(UsageResult{State: "completed", Changes: changes, Issues: ingest.SourceIssues(usageIssues, r.home), DurationMS: time.Since(started).Milliseconds()})
 	r.setSession(SessionResult{State: "completed", Scan: scan, Issues: ingest.SourceIssues(sessionIssues, r.home), DurationMS: time.Since(started).Milliseconds()})
+	r.setProgressStage("statistics")
 	finishDerive := perftrace.Span(perftrace.ScanDerive)
 	_ = r.desktopService(stateRoot).PublishDerivedSnapshotCache(ctx, desktop.WireVersion)
 	r.publishFinalServing(ctx, stateRoot)

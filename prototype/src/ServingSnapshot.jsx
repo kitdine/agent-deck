@@ -2,9 +2,10 @@ import { useState } from "react";
 import { CheckCircle, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
 import { Hint } from "./Hint.jsx";
 import { UsageRoundControls, UsageRoundNotice, useUsageRound } from "./UsageRound.jsx";
+import { ScanStatus } from "./ScanProgress.jsx";
 
 // Design-only synthetic data. No real engine, telemetry, cache or native timings.
-export const SERVING_STATES = ["memory", "disk", "rebuilding", "partial", "mixed", "first", "failed", "midnight", "invalid"];
+export const SERVING_STATES = ["memory", "disk", "rebuilding", "partial", "mixed", "first", "failed", "midnight", "invalid", "history", "history-checking", "history-failed"];
 const copy = {
   zh: {
     memory: ["数据已准备好", "当前显示已保存的数据"],
@@ -12,6 +13,9 @@ const copy = {
     rebuilding: ["后台正在更新", "当前显示上次数据，日期和范围保持不变"],
     partial: ["正在补齐数据", "数值仅包含已采集部分，尚不完整"],
     mixed: ["今天用量已准备，其他数据仍在补齐", "今天可读；会话和项目未知，7天未准备，30天仅含已采集部分"],
+    history: ["正在后台整理历史记录"],
+    "history-checking": ["检查源文件"],
+    "history-failed": ["更新未完成", "仍可查看上次数据，可以重试"],
     first: ["正在准备数据", "尚无可用数据，准备好后会自动显示"],
     failed: ["更新未完成", "当前显示上次数据，可继续查看或重试"],
     midnight: ["今天的数据尚未准备好", "今天显示 —；其他时段仍可查看已保存数据"],
@@ -24,6 +28,9 @@ const copy = {
     rebuilding: ["Updating in the background", "Previous data keeps its original date and range"],
     partial: ["Preparing more data", "Values contain collected data only and are incomplete"],
     mixed: ["Today usage is ready; other data is still preparing", "Today is readable; sessions and projects are unknown, 7 days unavailable, 30 days partially collected"],
+    history: ["Organizing history in the background"],
+    "history-checking": ["Checking source files"],
+    "history-failed": ["Update incomplete", "Previous data remains available. You can retry"],
     first: ["Preparing your data", "No data is available yet. It will appear when ready"],
     failed: ["Update incomplete", "Previous data remains available. You can retry"],
     midnight: ["Today's data is not ready", "Today shows —. Saved data for other periods remains available"],
@@ -41,10 +48,13 @@ export function useServingScenario() {
   const phase = round?.phase ?? selected;
   const [publication, setPublication] = useState(1);
   const hasSnapshot = !["first", "invalid"].includes(phase);
-  const active = ["disk", "rebuilding", "partial", "mixed", "first", "midnight", "invalid"].includes(phase);
-  return { enabled, phase, hasSnapshot, active, publication, round,
+  const active = ["disk", "rebuilding", "partial", "mixed", "first", "midnight", "invalid", "history", "history-checking"].includes(phase);
+  const missingHistory = phase.startsWith("history") ? ["7d", "30d"] : phase === "mixed" ? ["7d"] : [];
+  const historyScan = active && missingHistory.length > 0
+    ? { phase: phase === "history-checking" ? "checking" : "importing", hasSnapshot, active, history: true } : null;
+  return { enabled, phase, hasSnapshot, active, publication, round, missingHistory, historyScan,
     ageMinutes: ["disk", "rebuilding", "failed", "midnight"].includes(phase) ? 15 : 0,
-    select: setPhase, requestRefresh: round?.start ?? (() => setPhase(hasSnapshot ? "rebuilding" : "first")),
+    select: setPhase, requestRefresh: round?.start ?? (() => setPhase(missingHistory.length ? "history-checking" : hasSnapshot ? "rebuilding" : "first")),
     publish: () => { setPublication((n) => n + 1); setPhase("memory"); },
   };
 }
@@ -63,7 +73,12 @@ export function ServingStageControls({ serving, lang }) {
 
 export function ServingStatus({ serving, lang, period = "today", quiet = false }) {
   const t = copy[lang];
-  const failed = ["failed", "invalid"].includes(serving.phase);
+  const failed = ["failed", "invalid", "history-failed"].includes(serving.phase);
+  if (serving.historyScan) {
+    return <div className="history-scan" data-serving-status data-phase={serving.phase} data-publication={serving.publication}>
+      <ScanStatus scan={serving.historyScan} lang={lang} quiet />
+    </div>;
+  }
   if (serving.round) {
     const lines = t[serving.phase];
     return <section className="usage-round-status" data-serving-status data-phase={serving.phase}>

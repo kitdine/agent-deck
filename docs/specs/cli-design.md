@@ -3232,7 +3232,7 @@ write action; it holds no state of its own that matters.
 - **Boundary.** The app runs the embedded helper. The serving host uses the
   private v2 bootstrap stream. The v1 host decodes the versioned `scan` NDJSON
   stream before decoding `desktop snapshot`'s wire-v1 envelope. Waiting,
-  source checking, committed import counts, and statistics are shown while the
+  source checking, processed import counts, and statistics are shown while the
   helper is still running. Valid serving publications may be delivered during
   a refresh. A refresh failure retains the latest displayable publication and
   the retry state. Closing the popover detaches only its presentation while the helper and
@@ -3241,6 +3241,34 @@ write action; it holds no state of its own that matters.
   database directly, opens no port, and makes no network request. The Go helper
   and the existing AgentDeck state stay authoritative; everything the app holds
   is a disposable projection of them.
+- **Historical import.** During an active scan, if the menu bar can show data
+  but the selected client's 7-day or 30-day window is absent, it keeps a
+  background history status below the header. The status says AgentDeck can
+  still be used and shows one file count when both domain totals are known.
+  It stays visible while Today is selected. Selecting a missing historical
+  window during that scan shows “Preparing this date window” in the summary.
+  Usage, Breakdown, Attribution, and Sessions show “Data for this date window
+  will appear when ready” without a tab warning when the pending window is the
+  sole cause of the panel's missing data. The Sessions scope controls remain
+  visible. Independently unavailable data keeps its existing warning.
+  Quota follows its own availability rules. The count
+  stays on one line within the status, including at 280 points. The English
+  status ends with “You can keep using AgentDeck.”
+  The status disappears when those historical windows are available or the
+  scan completes or fails. Existing refresh failure and retry controls still
+  apply. A refresh over an available set of historical windows uses the
+  header progress line.
+- **File progress.** Loading counts and hover details show each domain's
+  `committed + skipped`, capped at `total`. The background history status
+  and the import portion of the header line use the domain with the lower
+  completion ratio because both domains must finish. The private bootstrap
+  stream reports the whole accepted inventory per domain from the start of
+  import. A recoverable unreadable source adds to handled work without adding
+  a commit. Source issues still describe coverage failures. Batch offsets
+  accumulate across the inventory, and closing session reconciliation adds
+  no file count. A successfully completed domain with a known total displays
+  the full total, including with the v1 stream. If totals are unknown, the
+  history status shows only the explanation.
 - **Current usage scan.** Above the client filters, the app shows the positive
   `changes.malformed` count across all clients from a trustworthy terminal
   with usage `completed`. The paired helper and current app-owned invocation

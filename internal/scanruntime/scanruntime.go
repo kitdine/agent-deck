@@ -105,8 +105,9 @@ type processResources struct {
 	peakRSS int64
 }
 
-// DomainProgress contains only aggregate committed work. It is safe to expose
-// to CLI and App subscribers because it never contains source paths or content.
+// DomainProgress reports aggregate source outcomes without paths or content.
+// Committed excludes Skipped. Serving rounds include recoverable read failures
+// among the skipped outcomes, with their details reported in the result.
 // Total is nil until discovery/planning establishes the domain's inventory
 // size, so an unknown total is never encoded as a guessed zero.
 type DomainProgress struct {
@@ -1592,20 +1593,34 @@ func (r *round) setResult(result Result) {
 	r.mu.Unlock()
 }
 
-type usageRoundProgress struct{ round *round }
+type usageRoundProgress struct {
+	round   *round
+	serving *servingDomainProgress
+}
 
 func (p usageRoundProgress) Start() {}
 func (p usageRoundProgress) Stop()  {}
 func (p usageRoundProgress) Update(value usage.ScanProgress) {
+	if p.serving != nil {
+		p.serving.update(value.Processed, value.Skipped)
+		return
+	}
 	total := value.Total
 	p.round.setDomainProgress(true, DomainProgress{State: "processing", Committed: value.Processed - value.Skipped, Total: &total, Skipped: value.Skipped})
 }
 
-type sessionRoundProgress struct{ round *round }
+type sessionRoundProgress struct {
+	round   *round
+	serving *servingDomainProgress
+}
 
 func (p sessionRoundProgress) Start() {}
 func (p sessionRoundProgress) Stop()  {}
 func (p sessionRoundProgress) Update(value session.ScanProgress) {
+	if p.serving != nil {
+		p.serving.update(value.Processed, value.Skipped)
+		return
+	}
 	total := value.Total
 	p.round.setDomainProgress(false, DomainProgress{State: "processing", Committed: value.Processed - value.Skipped, Total: &total, Skipped: value.Skipped})
 }

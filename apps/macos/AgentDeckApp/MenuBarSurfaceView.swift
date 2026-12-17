@@ -217,6 +217,19 @@ struct MenuBarSurfaceView: View {
 		let picker = model.providerPicker
 		VStack(spacing: 0) {
 			header
+			if let history = model.historyPreparationText {
+				Text(verbatim: history)
+					.font(.system(size: 11))
+					.monospacedDigit()
+					.foregroundStyle(DesktopVisualTheme.muted)
+					.lineSpacing(3)
+					.fixedSize(horizontal: false, vertical: true)
+					.frame(maxWidth: .infinity, alignment: .leading)
+					.padding(.horizontal, MenuBarGeometry.padding)
+					.padding(.top, 8)
+					.accessibilityAddTraits(.updatesFrequently)
+					.transition(.identity)
+			}
 			ZStack(alignment: .topLeading) {
 				Group {
 					if model.surface == .loadingSurface { loadingSurface }
@@ -299,10 +312,6 @@ struct MenuBarSurfaceView: View {
 						}
 						.frame(minHeight: MenuBarGeometry.line(13))
 						.accessibilityElement(children: .combine)
-					}
-					if let note = model.scanProgressNote {
-						Text(note).font(.system(size: 10)).foregroundStyle(DesktopVisualTheme.muted)
-							.frame(minHeight: MenuBarGeometry.line(12))
 					}
 				}
 				.padding(.top, 9)
@@ -674,7 +683,8 @@ struct MenuBarSurfaceView: View {
 					DomainMissingCard(title: t(DesktopCopy.schemaSignalSectionUnavailable), label: model.presentedPanel.title)
 				} else if model.usageUnreadable, ![.quota, .sessions].contains(model.presentedPanel) {
 					PanelMessage(text: t(DesktopCopy.heroUnavailable), symbol: "exclamationmark.circle")
-				} else if model.presentedPanel != .quota, !model.isPeriodAvailable(model.selectedPeriod) {
+				} else if (model.presentedPanel != .sessions && model.panelIsPreparingHistory(model.presentedPanel))
+					|| (model.presentedPanel != .quota && !model.isPeriodAvailable(model.selectedPeriod)) {
 					PanelMessage(text: t(DesktopCopy.panelPreparing))
 				} else {
 					panel

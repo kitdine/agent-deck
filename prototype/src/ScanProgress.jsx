@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { CheckCircle, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
 import { Hint } from "./Hint.jsx";
+import { catalogs } from "./i18n.js";
 
 export const SCAN_PHASES = ["waiting", "checking", "importing", "usage-complete", "statistics", "completed", "partial", "failed"];
 const sequence = SCAN_PHASES.slice(0, 6);
@@ -50,15 +51,17 @@ export function ScanStageControls({ scan, lang, attached = true }) {
 export function ScanStatus({ scan, lang, empty = false, quiet = false }) {
   const t = copy[lang];
   const failure = ["failed", "partial"].includes(scan.phase);
-  const known = !["waiting", "checking"].includes(scan.phase);
-  const usageDone = ["usage-complete", "statistics", "completed", "partial", "failed"].includes(scan.phase);
-  const sessionDone = ["statistics", "completed"].includes(scan.phase);
-  // 已有快照时，进行中的扫描只是标题栏下的一条细线；数字在悬停里。失败才展开成卡片。
+  const domains = scanDomains(scan.phase, scan.history);
+  const progress = slowerDomain(domains);
+  const counts = domains?.map((domain) => fileCount(domain, lang));
+  if (failure) counts[1] = t.sessionFailed;
   if (quiet && !failure) {
-    const lines = [t[scan.phase], known ? `${t.usage} ${usageDone ? t.complete : "640 / 1,720"} · ${t.session} ${sessionDone ? t.complete : usageDone ? "1,280 / 1,720" : "512 / 1,720"}` : null].filter(Boolean);
+    const lines = [t[scan.phase], counts ? `${t.usage} ${counts[0]} · ${t.session} ${counts[1]}` : null].filter(Boolean);
+    const fraction = { waiting: 0.06, checking: 0.14, statistics: 0.92, completed: 1 }[scan.phase]
+      ?? (0.14 + 0.7 * (progress ? progress.processed / progress.total : 0));
     return <section className="scan-line" data-scan-status data-phase={scan.phase}>
       <span className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">{t[scan.phase]}</span>
-      {scan.active && <Hint id="scan" lines={lines} className="scan-line-track"><i style={{ width: { waiting: "6%", checking: "14%", importing: "38%", "usage-complete": "72%", statistics: "92%" }[scan.phase] }} /></Hint>}
+      {scan.active && <Hint id="scan" lines={lines} className="scan-line-track"><i style={{ width: `${100 * fraction}%` }} /></Hint>}
     </section>;
   }
   const Icon = failure ? WarningCircle : scan.phase === "completed" ? CheckCircle : SpinnerGap;
@@ -66,14 +69,46 @@ export function ScanStatus({ scan, lang, empty = false, quiet = false }) {
     <div className="scan-status-title" role="status" aria-live="polite" aria-atomic="true">
       <Icon size={17} aria-hidden="true" className={scan.active ? "spin" : ""} /><strong>{t[scan.phase]}</strong>
     </div>
-    {known ? <div className="scan-domain-counts" aria-live="off">
-      <span>{t.usage}<b>{usageDone ? t.complete : "640 / 1,720"}</b></span>
-      <span>{t.session}<b>{failure ? t.sessionFailed : sessionDone ? t.complete : usageDone ? "1,280 / 1,720" : "512 / 1,720"}</b></span>
-      {!usageDone && <small>{lang === "zh" ? "按已提交文件计数 · 已跳过 240" : "Committed files · 240 skipped"}</small>}
+    {counts ? <div className="scan-domain-counts" aria-live="off">
+      <span>{t.usage}<b>{counts[0]}</b></span>
+      <span>{t.session}<b>{counts[1]}</b></span>
     </div> : <p>{t.unknown}</p>}
     {scan.phase !== "completed" && <p>{scan.hasSnapshot ? t.retained : failure ? t.unavailable : t.initial}</p>}
     {failure && <button type="button" data-scan-retry onClick={scan.restart}>{t.retry}</button>}
   </section>;
+}
+
+function scanDomains(phase, history) {
+  if (["waiting", "checking"].includes(phase)) return null;
+  const total = history ? 7547 : 1720;
+  const usageDone = phase !== "importing";
+  const sessionDone = ["statistics", "completed"].includes(phase);
+  const skipped = history ? 5038 : 240;
+  const usageCommitted = history ? 2509 : 640;
+  const sessionCommitted = history ? 172 : phase === "usage-complete" ? 1280 : 512;
+  return [
+    { processed: usageDone ? total : Math.min(total, usageCommitted + skipped), total },
+    { processed: sessionDone ? total : Math.min(total, sessionCommitted + (history ? skipped : 0)), total },
+  ];
+}
+
+function slowerDomain(domains) {
+  if (!domains) return null;
+  const [usage, session] = domains;
+  return usage.processed / usage.total <= session.processed / session.total ? usage : session;
+}
+
+function fileCount({ processed, total }, lang) {
+  const number = new Intl.NumberFormat(catalogs[lang].locale);
+  return `${number.format(processed)} / ${number.format(total)}`;
+}
+
+export function HistoryPreparationStatus({ scan, lang }) {
+  const progress = slowerDomain(scanDomains(scan.phase, true));
+  const copy = catalogs[lang].historyPreparation;
+  return <p className="history-preparation" data-history-preparation>
+    {progress ? copy.count(fileCount(progress, lang).replace(/ /g, "\u00a0")) : copy.unknown}
+  </p>;
 }
 
 export function ScanEmptyPopover({ scan, lang, width, headerAction }) {

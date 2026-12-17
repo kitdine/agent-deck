@@ -763,6 +763,16 @@ button.hint-icon {
   height: 0;
 }
 
+.history-scan { display: contents; }
+.history-preparation {
+  flex: 0 0 auto;
+  margin: 8px 12px 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
 .scan-line-track {
   position: absolute;
   z-index: 2;
@@ -3984,7 +3994,6 @@ button.notice:hover {
 .scan-domain-counts { display:grid; gap:5px; margin-top:9px; font-size:11px; }
 .scan-domain-counts span { display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px 8px; color:var(--muted); }
 .scan-domain-counts b { color:var(--text); font-weight:500; }
-.scan-domain-counts small { color:var(--muted); font-size:10px; }
 .scan-error .scan-status-title { color:var(--bad); }
 .scan-status button { margin-top:10px; padding:5px 12px; color:var(--text); background:var(--surface-2); border:1px solid var(--line); border-radius:6px; font:inherit; font-size:12px; }
 .scan-loading-body { display:flex; flex:1; align-items:center; justify-content:center; padding:16px; }

@@ -563,6 +563,7 @@ struct SessionsPanelView: View {
 	private var overview: some View {
 		let scope = panel.scope
 		if !scope.choices.isEmpty { scopeBar }
+		if scope.state == .preparingDate { PanelMessage(text: t(DesktopCopy.panelPreparing)) }
 		if let notice = scope.notice { noticeLine(notice) }
 		if let message = scope.message {
 			emptyCard(message, symbol: scope.state == .legacy ? "exclamationmark.triangle" : "exclamationmark.circle")

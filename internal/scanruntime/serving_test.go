@@ -40,6 +40,150 @@ func writeServingSource(t *testing.T, home, name string, at time.Time, tokens in
 	return path
 }
 
+func TestDesktopServingProgressUsesWholeInventoryAcrossBatches(t *testing.T) {
+	home := t.TempDir()
+	root, _, err := prepareStateRoot(filepath.Join(home, ".agentdeck"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The pure-Go SQLite driver runs with race instrumentation, including the
+	// three publications and the terminal cache build.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	now := time.Date(2026, time.October, 20, 12, 0, 0, 0, time.Local)
+	const total = 130
+	writeServingSource(t, home, "seed", now, 1)
+	client := Client{StateRoot: root, Home: home, ForceLocal: true, Now: func() time.Time { return now.AddDate(0, 0, -1) }}
+	if _, err := client.Request(ctx, ScopeBoth); err != nil {
+		t.Fatal(err)
+	}
+	for index := 1; index < total; index++ {
+		writeServingSource(t, home, fmt.Sprintf("history-%03d", index), now, index)
+	}
+	r := newRound(home)
+	r.cacheNow = func() time.Time { return now }
+	r.cancelWork = cancel
+	gates, advance := make(chan Progress), make(chan struct{})
+	var removeErr error
+	r.afterDiscovery = func(sources []ingest.Source) {
+		// Remove a source in the final two-file batch so earlier batches
+		// exercise the normal commit path before the recoverable read error.
+		batches := servingSourceBatches(sources, now)
+		if len(batches) == 3 {
+			removeErr = os.Remove(batches[2][0].Path)
+		}
+	}
+	r.beforeServingBatch = func(index int) {
+		select {
+		case gates <- r.progressSnapshot():
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-advance:
+		case <-ctx.Done():
+		}
+	}
+	localRounds.Lock()
+	localRounds.byState[root] = r
+	localRounds.Unlock()
+	defer func() {
+		localRounds.Lock()
+		delete(localRounds.byState, root)
+		localRounds.Unlock()
+	}()
+	client.Now = r.cacheNow
+	client.AppOwned = true
+	client.OnPublication = func(desktop.ServingSnapshot) {}
+	events := make(chan Progress, 32)
+	done := make(chan error, 1)
+	go func() {
+		result, err := client.RequestWithProgress(ctx, ScopeBoth, func(progress Progress) {
+			select {
+			case events <- progress:
+			case <-ctx.Done():
+			}
+		})
+		if err == nil && (result.Usage.State != "completed" || result.Session.State != "completed" || len(result.Usage.Issues) == 0) {
+			err = fmt.Errorf("expected completed domains and a recoverable usage source issue: %+v", result)
+		}
+		done <- err
+	}()
+	select {
+	case <-events:
+	case <-ctx.Done():
+		t.Fatal("App did not attach to the round")
+	}
+	go r.execute(ctx, root, false)
+	defer func() {
+		cancel()
+		<-r.done
+	}()
+
+	previous := [2]int{}
+	check := func(event Progress) [2]int {
+		t.Helper()
+		for index, domain := range []DomainProgress{event.Usage, event.Session} {
+			if event.Stage != "checking" && event.Stage != "waiting" {
+				if domain.Total == nil || *domain.Total != total {
+					t.Fatalf("%s domain %d total is not the accepted %d sources: %+v", event.Stage, index, total, domain)
+				}
+			}
+			processed := domain.Committed + domain.Skipped
+			if processed < previous[index] || processed > total {
+				t.Fatalf("domain %d regressed or overcounted: %d to %d", index, previous[index], processed)
+			}
+			previous[index] = processed
+		}
+		return previous
+	}
+	for _, expected := range []int{0, 64, 128} {
+		var boundary Progress
+		select {
+		case boundary = <-gates:
+		case err := <-done:
+			t.Fatalf("round ended before batch boundary %d: %v", expected, err)
+		case <-ctx.Done():
+			t.Fatalf("batch boundary %d did not arrive: %+v", expected, r.progressSnapshot())
+		}
+		for {
+			select {
+			case event := <-events:
+				got := check(event)
+				if event.Sequence < boundary.Sequence {
+					continue
+				}
+				if got != [2]int{expected, expected} {
+					t.Fatalf("batch boundary processed = %v, want %d in both domains", got, expected)
+				}
+			case <-ctx.Done():
+				t.Fatalf("no progress event at batch boundary %d", expected)
+			}
+			break
+		}
+		advance <- struct{}{}
+	}
+	for {
+		select {
+		case event := <-events:
+			if got := check(event); event.Stage == "completed" {
+				if got != [2]int{total, total} || event.Usage.Skipped == 0 || event.Usage.Committed == total {
+					t.Fatalf("terminal must include the failed read among handled sources: %+v", event)
+				}
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if removeErr != nil {
+					t.Fatalf("could not remove the captured source: %v", removeErr)
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("no terminal progress event")
+		}
+	}
+}
+
 func TestServingFirstBatchPublishesBeforeHistoryAndRetainsFullInventory(t *testing.T) {
 	home := t.TempDir()
 	root := filepath.Join(home, ".agentdeck")

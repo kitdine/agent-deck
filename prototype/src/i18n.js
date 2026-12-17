@@ -22,6 +22,12 @@ const zh = {
   locale: "zh-Hans",
   currency: "USD",
   app: "AgentDeck",
+  historyPreparation: {
+    unknown: "正在后台整理历史记录，可以继续使用",
+    count: (files) => `正在后台整理历史记录 · ${files}，可以继续使用`,
+    period: "正在准备所选日期",
+    panel: "所选日期的数据准备好后会自动显示",
+  },
   refresh: "刷新",
   refreshing: "刷新中…",
   updated: "已更新",
@@ -588,6 +594,12 @@ const zh = {
 
 const en = {
   ...zh,
+  historyPreparation: {
+    unknown: "Organizing history in the background. You can keep using AgentDeck.",
+    count: (files) => `Organizing history in the background · ${files}. You can keep using AgentDeck.`,
+    period: "Preparing this date window",
+    panel: "Data for this date window will appear when ready",
+  },
   picker: {
     entry: "Provider", reading: "Reading the active provider…",
     title: "Switch provider", back: "Usage", client: "Client", current: "Current provider", lastRead: "Last read",
