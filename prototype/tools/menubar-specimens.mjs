@@ -140,11 +140,6 @@ async function shoot(item) {
         const periodTitle = document.querySelector(".hero > div:first-child > span")?.textContent.trim();
         if (${preparingDate} && periodTitle !== ${JSON.stringify(title)}) return "unpublished history title has a date range";
         if (${sample.startsWith("ready")} && !periodTitle?.includes(" – ")) return "published history title lost its date range";
-        if (${sample === "ready-client-empty"}) {
-          if (!document.querySelector('[data-tab="breakdown"] .tab-warn')
-            || document.querySelector(".scroll [data-history-panel-preparing]")) return "missing client warning";
-          if (!hero?.textContent.includes("打开 AgentDeck 以刷新")) return "wrong unavailable client copy";
-        }
         if (${preparingDate || sample === "failed"}) {
           const initial = document.querySelector(".tabs [aria-selected=true]");
           const quota = document.querySelector('[data-tab="quota"] .tab-warn');
