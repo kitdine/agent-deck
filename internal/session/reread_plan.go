@@ -22,45 +22,97 @@ const (
 // touches before making changes, including both ends of a move.
 type sessionRereadPlan struct {
 	conn       *sql.Conn
+	pending    []source
 	version    int64
 	rows       map[string][]int64
+	fallbacks  [2]string
+	rowLimit   int
+	disabled   bool
 	committing bool
 }
 
-func captureSessionRereads(ctx context.Context, db *sql.DB, paths []source, rowLimit int) *sessionRereadPlan {
-	plan := &sessionRereadPlan{rows: make(map[string][]int64, len(paths))}
+func (update sourceUpdate) rereadsDocuments() bool {
+	return update.writeState && !update.newSource && !update.appendOnly && update.movedFrom == ""
+}
+
+func (p *sessionRereadPlan) ready(update sourceUpdate) bool {
+	return p != nil && !p.disabled && p.rows == nil && p.pending == nil && update.rereadsDocuments() &&
+		p.fallbacks[1] != "" && update.path != p.fallbacks[0] && update.path != p.fallbacks[1]
+}
+
+// Count distinct ordinary path deletes only while waiting for a new plan.
+// The source that discovered an invalid plan can itself be the first.
+func (p *sessionRereadPlan) recordFallback(update sourceUpdate) {
+	if p == nil || p.disabled || p.rows != nil || p.pending != nil || !update.rereadsDocuments() ||
+		update.path == p.fallbacks[0] || update.path == p.fallbacks[1] {
+		return
+	}
+	if p.fallbacks[0] == "" {
+		p.fallbacks[0] = update.path
+	} else if p.fallbacks[1] == "" {
+		p.fallbacks[1] = update.path
+	}
+}
+
+func (p *sessionRereadPlan) arm(ctx context.Context, db *sql.DB, paths []source) {
+	p.close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		p.fallbacks = [2]string{}
+		return
+	}
+	p.conn, p.pending = conn, paths
+}
+
+func (w *sessionWriter) armRereads(update sourceUpdate, remaining []source) error {
+	if !w.rereads.ready(update) {
+		return nil
+	}
+	if err := w.commit(); err != nil {
+		return err
+	}
+	if w.rereads.ready(update) {
+		w.rereads.arm(w.ctx, w.db, remaining)
+	}
+	return nil
+}
+
+// Sample at the first replacement with the writer already reserved. This
+// traversal pays for that source's path delete: a competing commit cannot
+// invalidate the result between collection and its first use.
+func (p *sessionRereadPlan) sample(ctx context.Context, executor sessionExecutor, update sourceUpdate) {
+	if p == nil || p.pending == nil || !update.rereadsDocuments() {
+		return
+	}
+	paths := p.pending
+	p.pending = nil
+	p.rows = make(map[string][]int64, len(paths))
 	var pathBytes int
 	for _, src := range paths {
-		if _, found := plan.rows[src.path]; found {
+		if _, found := p.rows[src.path]; found {
 			continue
 		}
 		pathBytes += len(src.path)
-		if len(plan.rows) == maxRereadPaths || pathBytes > maxRereadPathBytes {
-			return nil
+		if len(p.rows) == maxRereadPaths || pathBytes > maxRereadPathBytes {
+			p.rows, p.disabled = nil, true
+			return
 		}
 		// A known empty source can also avoid the full-table delete.
-		plan.rows[src.path] = []int64{}
+		p.rows[src.path] = []int64{}
 	}
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return nil
-	}
-	plan.conn = conn
 	finish := perftrace.Tx("session", "reread_plan")
-	valid, err := plan.collect(ctx, rowLimit)
+	valid, err := p.collect(ctx, executor)
 	finish(err)
-	if err != nil || !valid {
-		plan.close()
-		return nil
+	if err != nil || !valid || p.rows[update.path] == nil {
+		p.rows, p.disabled = nil, true
 	}
-	return plan
 }
 
-func (p *sessionRereadPlan) collect(ctx context.Context, limit int) (bool, error) {
-	if err := p.conn.QueryRowContext(ctx, "PRAGMA main.data_version").Scan(&p.version); err != nil {
+func (p *sessionRereadPlan) collect(ctx context.Context, executor sessionExecutor) (bool, error) {
+	if err := executor.QueryRowContext(ctx, "PRAGMA main.data_version").Scan(&p.version); err != nil {
 		return false, err
 	}
-	rows, err := p.conn.QueryContext(ctx, "SELECT rowid,source_path FROM session_documents")
+	rows, err := executor.QueryContext(ctx, "SELECT rowid,source_path FROM session_documents")
 	if err != nil {
 		return false, err
 	}
@@ -80,7 +132,7 @@ func (p *sessionRereadPlan) collect(ctx context.Context, limit int) (bool, error
 			delete(p.rows, path)
 			continue
 		}
-		if count == limit {
+		if count == p.rowLimit {
 			return false, nil
 		}
 		p.rows[path] = append(ids, id)
@@ -93,7 +145,7 @@ func (p *sessionRereadPlan) collect(ctx context.Context, limit int) (bool, error
 		return false, err
 	}
 	var version int64
-	err = p.conn.QueryRowContext(ctx, "PRAGMA main.data_version").Scan(&version)
+	err = executor.QueryRowContext(ctx, "PRAGMA main.data_version").Scan(&version)
 	return version == p.version, err
 }
 
@@ -113,7 +165,7 @@ func (p *sessionRereadPlan) begin(ctx context.Context, db *sql.DB) (*sql.Tx, fun
 	// Keep the scan's private connection only across healthy commits. A
 	// rejection, rollback, cancellation or invalidated plan releases it.
 	return tx, func() {
-		if !p.committing || ctx.Err() != nil || p.rows == nil {
+		if !p.committing || ctx.Err() != nil || p.rows == nil && p.pending == nil {
 			p.close()
 		}
 	}, nil
@@ -128,6 +180,7 @@ func (p *sessionRereadPlan) verify(ctx context.Context, tx *sql.Tx) {
 	var version int64
 	if err := tx.QueryRowContext(ctx, "PRAGMA main.data_version").Scan(&version); err != nil || version != p.version {
 		p.rows = nil
+		p.fallbacks = [2]string{}
 	}
 }
 
@@ -147,6 +200,9 @@ func (p *sessionRereadPlan) take(update sourceUpdate) []int64 {
 func (p *sessionRereadPlan) close() {
 	if p != nil && p.conn != nil {
 		_ = p.conn.Close()
-		p.conn, p.rows = nil, nil
+		if p.rows != nil || p.pending != nil {
+			p.fallbacks = [2]string{}
+		}
+		p.conn, p.rows, p.pending = nil, nil, nil
 	}
 }

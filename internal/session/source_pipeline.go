@@ -491,6 +491,11 @@ func (w *sessionWriter) writeAttempt(p *preparedUpdate, nextReady bool) (bool, e
 		return false, err
 	}
 	err := w.publish(p)
+	if w.rereads != nil {
+		// A reprepare can leave the triggering source unchanged. Only
+		// that source may start the reserved sample.
+		w.rereads.pending = nil
+	}
 	if err != nil && w.tx != nil {
 		if rollbackErr := w.exec("ROLLBACK TO session_source"); rollbackErr != nil {
 			w.abort()
@@ -590,6 +595,7 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 			}
 		}
 	}
+	w.rereads.sample(w.ctx, w.tx, p.update)
 	rowids := w.rereads.take(p.update)
 	prefix, err := w.publishPrefix(p)
 	if err != nil {
@@ -600,6 +606,9 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 	docs, err := applySourceUpdate(w.ctx, w.tx, update)
 	if err != nil {
 		return err
+	}
+	if rowids == nil {
+		w.rereads.recordFallback(update)
 	}
 	p.documents = prefix + docs
 	partial := int64(len(p.update.state.partial))
@@ -889,8 +898,9 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, scan ScanOptio
 	writer := &sessionWriter{ctx: ctx, db: db, coordinator: coordinator, inventoryID: scan.CoverageInventoryID, round: scan.ProofRound, failures: failures, home: home}
 	defer func() { writer.rereads.close() }()
 	defer writer.abort()
-	var firstRewrites [2]string
-	plannedRereads := len(paths) < 3 || len(paths) > maxRereadPaths || db.Stats().MaxOpenConnections == 1
+	if len(paths) >= 3 && len(paths) <= maxRereadPaths && db.Stats().MaxOpenConnections != 1 {
+		writer.rereads = &sessionRereadPlan{rowLimit: maxRereadRowIDs}
+	}
 	var sourceErrors, deferredFailure error
 	writer.report = func(changed bool, documents int, err error) {
 		if err != nil {
@@ -945,7 +955,7 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, scan ScanOptio
 			p := &preparedUpdate{src: src, update: update, changed: changed}
 			return ingest.Reduced[*preparedUpdate]{Value: p, Weight: p.weight()}
 		},
-		func(_ int, p *preparedUpdate, nextReady bool) (bool, error) {
+		func(index int, p *preparedUpdate, nextReady bool) (bool, error) {
 			if p.prepareErr != nil {
 				writer.rememberAfterWrite(p.src.observed(), p.prepareErr)
 				return false, p.prepareErr
@@ -955,21 +965,8 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, scan ScanOptio
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
-			if !plannedRereads && p.update.writeState && !p.update.newSource && !p.update.appendOnly && p.update.movedFrom == "" {
-				path := p.update.path
-				switch {
-				case path == firstRewrites[0] || path == firstRewrites[1]:
-				case firstRewrites[0] == "":
-					firstRewrites[0] = path
-				case firstRewrites[1] == "":
-					firstRewrites[1] = path
-				default:
-					plannedRereads = true
-					if err := writer.commit(); err != nil {
-						return false, err
-					}
-					writer.rereads = captureSessionRereads(ctx, db, paths, maxRereadRowIDs)
-				}
+			if err := writer.armRereads(p.update, paths[index:]); err != nil {
+				return false, err
 			}
 			committed, err := writer.write(p, nextReady)
 			if err != nil {

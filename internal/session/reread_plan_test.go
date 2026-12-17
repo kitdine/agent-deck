@@ -92,6 +92,20 @@ func (c rereadStatementConn) ExecContext(ctx context.Context, query string, args
 	return c.sessionBusyConn.ExecContext(ctx, query, args)
 }
 
+func openRereadStatementProbe(t *testing.T, db *sql.DB, state string, statements *rereadStatements) *sql.DB {
+	t.Helper()
+	probe := sql.OpenDB(rereadStatementConnector{
+		sessionBusyConnector: sessionBusyConnector{
+			driver: db.Driver(),
+			dsn:    filepath.Join(state, "sessions.sqlite3") + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
+			onBusy: func() {},
+		},
+		statements: statements,
+	})
+	t.Cleanup(func() { probe.Close() })
+	return probe
+}
+
 func assertRereadParity(t *testing.T, got, want *sql.DB) {
 	t.Helper()
 	for _, query := range []string{
@@ -119,15 +133,7 @@ func TestSessionRereadBoundsFullTableScans(t *testing.T) {
 			slow := openRereadFixture(t, home, filepath.Join(root, "slow"), count)
 			slow.DB.SetMaxOpenConns(1)
 			var statements rereadStatements
-			probe := sql.OpenDB(rereadStatementConnector{
-				sessionBusyConnector: sessionBusyConnector{
-					driver: fast.DB.Driver(),
-					dsn:    filepath.Join(fastState, "sessions.sqlite3") + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
-					onBusy: func() {},
-				},
-				statements: &statements,
-			})
-			defer probe.Close()
+			probe := openRereadStatementProbe(t, fast.DB, fastState, &statements)
 			if _, err := Scan(t.Context(), probe, home); err != nil {
 				t.Fatal(err)
 			}
@@ -141,6 +147,65 @@ func TestSessionRereadBoundsFullTableScans(t *testing.T) {
 			}
 			if _, err := Scan(t.Context(), slow.DB, home); err != nil {
 				t.Fatal(err)
+			}
+			assertRereadParity(t, fast.DB, slow.DB)
+		})
+	}
+}
+
+type rereadProgress func(ScanProgress)
+
+func (rereadProgress) Start()                  {}
+func (rereadProgress) Stop()                   {}
+func (p rereadProgress) Update(s ScanProgress) { p(s) }
+
+func TestSessionRereadResamplesAfterTelemetryWrites(t *testing.T) {
+	batch := continueSessionBatch
+	continueSessionBatch = func(time.Time, bool) bool { return false }
+	t.Cleanup(func() { continueSessionBatch = batch })
+	const count = 48
+	for _, tc := range []struct {
+		name          string
+		commit        func(int) bool
+		plans, byPath int
+	}{
+		{"once", func(n int) bool { return n == 4 }, 2, 4},
+		{"every_four", func(n int) bool { return n%4 == 0 }, 12, 24},
+		{"every_source", func(int) bool { return true }, 16, 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			home, fastState := filepath.Join(root, "home"), filepath.Join(root, "fast")
+			fast := openRereadFixture(t, home, fastState, count)
+			slow := openRereadFixture(t, home, filepath.Join(root, "slow"), count)
+			slow.DB.SetMaxOpenConns(1)
+			var statements rereadStatements
+			probe := openRereadStatementProbe(t, fast.DB, fastState, &statements)
+			for _, pair := range [][2]*sql.DB{{probe, fast.DB}, {slow.DB, slow.DB}} {
+				var last int
+				progress := rereadProgress(func(p ScanProgress) {
+					n := p.Processed
+					if n == 0 || n == last || n == count || !tc.commit(n) {
+						return
+					}
+					last = n
+					err := ProjectTelemetrySessions(t.Context(), pair[1], []TelemetrySession{
+						{Client: "codex", SessionID: "telemetry", Model: fmt.Sprint(n)},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				})
+				if _, err := ScanWithOptions(t.Context(), pair[0], home, ScanOptions{Progress: progress}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if traversals := statements.plans + statements.byPath; traversals > count {
+				t.Fatalf("%d traversals for %d rewritten sources", traversals, count)
+			}
+			if statements.plans != tc.plans || statements.byPath != tc.byPath || statements.byID != count-tc.byPath {
+				t.Fatalf("%d samples, %d path deletes and %d rowid deletes; want %d, %d and %d",
+					statements.plans, statements.byPath, statements.byID, tc.plans, tc.byPath, count-tc.byPath)
 			}
 			assertRereadParity(t, fast.DB, slow.DB)
 		})
@@ -179,12 +244,23 @@ func newRereadWriter(t *testing.T, rowLimit int, additionalPaths ...string) (*se
 		paths = append(paths, source{path: filepath.Join(home, path)})
 	}
 	w := &sessionWriter{ctx: t.Context(), db: index.DB, home: home}
-	w.rereads = captureSessionRereads(w.ctx, w.db, paths, rowLimit)
+	w.rereads = capturedRereadFixture(w.ctx, w.db, paths, rowLimit)
 	t.Cleanup(func() {
 		w.abort()
 		w.rereads.close()
 	})
 	return w, old, other
+}
+
+// Seed a plan before the writer starts so a test can invalidate it at a
+// deterministic point, without depending on the ordered scan's thresholds.
+func capturedRereadFixture(ctx context.Context, db *sql.DB, paths []source, limit int) *sessionRereadPlan {
+	p := &sessionRereadPlan{rowLimit: limit}
+	p.arm(ctx, db, paths)
+	if p.conn != nil {
+		p.sample(ctx, p.conn, sourceUpdate{path: paths[0].path, writeState: true})
+	}
+	return p
 }
 
 func (w *sessionWriter) testReread(t *testing.T, path string) {
@@ -284,6 +360,15 @@ func TestSessionRereadMoveAndRepeatedSource(t *testing.T) {
 	if _, err := w.write(p, false); err != nil {
 		t.Fatal(err)
 	}
+	if _, found := w.rereads.rows[path]; found {
+		t.Fatal("move left the old path in the plan")
+	}
+	if _, found := w.rereads.rows[moved]; found {
+		t.Fatal("move left the new path in the plan")
+	}
+	if _, found := w.rereads.rows[other]; !found {
+		t.Fatal("move invalidated an unrelated path")
+	}
 	assertRereadDocuments(t, w.db, path)
 	assertRereadDocuments(t, w.db, moved, "before session-00")
 
@@ -293,6 +378,20 @@ func TestSessionRereadMoveAndRepeatedSource(t *testing.T) {
 	writeRereadFixture(t, moved, "session-00", "final replacement")
 	w.testReread(t, moved)
 	assertRereadDocuments(t, w.db, moved, "final replacement")
+	assertRereadDocuments(t, w.db, other, "before session-01")
+}
+
+func TestSessionRereadRepeatConsumesOrdinarySourceRows(t *testing.T) {
+	w, path, other := newRereadWriter(t, 100)
+	if len(w.rereads.rows[path]) != 1 {
+		t.Fatal("fixture needs one planned document")
+	}
+	writeRereadFixture(t, path, "session-00", "replacement has one", "replacement has two")
+	w.testReread(t, path)
+	assertRereadDocuments(t, w.db, path, "replacement has one", "replacement has two")
+	writeRereadFixture(t, path, "session-00", "final replacement")
+	w.testReread(t, path)
+	assertRereadDocuments(t, w.db, path, "final replacement")
 	assertRereadDocuments(t, w.db, other, "before session-01")
 }
 
@@ -307,8 +406,8 @@ func TestSessionRereadRollbackAndRetry(t *testing.T) {
 WHEN NEW.session_id='rejected' BEGIN SELECT RAISE(ABORT,'fixture rejects metadata'); END`); err != nil {
 				t.Fatal(err)
 			}
-			w.rereads = captureSessionRereads(t.Context(), w.db, []source{{path: path}, {path: other}}, 100)
-			if w.rereads == nil {
+			w.rereads = capturedRereadFixture(t.Context(), w.db, []source{{path: path}, {path: other}}, 100)
+			if w.rereads.rows == nil {
 				t.Fatal("expected a live plan")
 			}
 			writeRereadFixture(t, path, "rejected", "failed replacement")
@@ -330,14 +429,34 @@ WHEN NEW.session_id='rejected' BEGIN SELECT RAISE(ABORT,'fixture rejects metadat
 }
 
 func TestSessionRereadMemoryLimitFallsBack(t *testing.T) {
-	w, path, other := newRereadWriter(t, 1)
-	if w.rereads != nil {
-		t.Fatal("plan exceeded its rowid limit")
+	const count = 8
+	root := t.TempDir()
+	home, state := filepath.Join(root, "home"), filepath.Join(root, "state")
+	index := openRereadFixture(t, home, state, count)
+	var statements rereadStatements
+	probe := openRereadStatementProbe(t, index.DB, state, &statements)
+	w := &sessionWriter{ctx: t.Context(), db: probe, home: home, rereads: &sessionRereadPlan{rowLimit: 1}}
+	defer w.rereads.close()
+	defer w.abort()
+	paths, err := sessionSources(home, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	writeRereadFixture(t, path, "session-00", "fallback replacement")
-	w.testReread(t, path)
-	assertRereadDocuments(t, w.db, path, "fallback replacement")
-	assertRereadDocuments(t, w.db, other, "before session-01")
+	for i, src := range paths {
+		p := prepareReread(t, w, src.path)
+		if err := w.armRereads(p.update, paths[i:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.write(p, false); err != nil {
+			t.Fatal(err)
+		}
+		id := strings.TrimSuffix(filepath.Base(src.path), ".jsonl")
+		assertRereadDocuments(t, probe, src.path, "before "+id)
+	}
+	if !w.rereads.disabled || statements.plans != 1 || statements.byPath != count || statements.byID != 0 {
+		t.Fatalf("capacity fallback: disabled=%t, %d samples, %d path deletes, %d rowid deletes",
+			w.rereads.disabled, statements.plans, statements.byPath, statements.byID)
+	}
 }
 
 func TestSessionRereadLostConnectionFallsBack(t *testing.T) {
