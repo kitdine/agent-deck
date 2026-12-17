@@ -137,8 +137,9 @@ INSERT INTO session_documents(source_path,client,session_id,event_at,kind,text) 
 		old.TreeScope("codex", "legacy") != ClassUnknown {
 		t.Fatal("an indexed file copy changed the active telemetry owner's scope")
 	}
-	if _, err := s.sessions.DB.Exec(`UPDATE session_metadata SET parser_version=? WHERE source_path='/codex/mixed.jsonl'`,
-		session.CodexTreeParserVersion); err != nil {
+	if _, err := s.sessions.DB.Exec(`UPDATE session_metadata SET parser_version=? WHERE source_path='/codex/mixed.jsonl';
+UPDATE session_sources SET parser_version=? WHERE source_path='/codex/mixed.jsonl'`,
+		session.CodexTreeParserVersion, session.CodexTreeParserVersion); err != nil {
 		t.Fatal(err)
 	}
 	read := s.selectScope(t, Selection{Scope: ScopeAll})

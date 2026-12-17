@@ -433,25 +433,29 @@ func TestCodexSessionTreeBrowserAsksForARescanOnlyWhenARoleNeedsRereading(t *tes
 		// of the index lacks a proven role.
 		linksOnly: {id: treeG, role: "guardian", parent: treeMissingParent, started: "2026-11-12T03:02:00Z",
 			texts: []string{"unconnected"}, calls: []treeCall{{response: "resp-g1", at: "2026-11-12T03:02:10Z", input: 30, output: 3}}},
-		// The rollout names a thread with no rollout of its own; that index row
-		// has no proven role.
-		legacy: {id: treeG, role: "guardian", parent: treeMissingParent, root: treeMissingParent, started: "2026-11-12T03:02:00Z",
-			texts: []string{"unconnected"}, calls: []treeCall{{response: "resp-g1", at: "2026-11-12T03:02:10Z", input: 30, output: 3}}},
+		legacy: {id: treeMissingParent, role: "root", started: "2026-11-12T03:02:00Z", texts: []string{"an old source"}},
 	} {
 		lab := newTreeLab(t)
 		lab.write(t, node)
-		lab.scan(t)
 		if name == legacy {
-			index, err := store.OpenSessions(context.Background(), lab.state)
+			// Publish only the old index. A usage cursor can otherwise supply
+			// the role for the same generation.
+			ctx := context.Background()
+			index, err := store.OpenSessions(ctx, lab.state)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = index.DB.Exec(`UPDATE session_metadata SET parser_version=? WHERE session_id=?`,
-				session.CodexTreeParserVersion-1, treeMissingParent)
-			index.Close()
+			t.Cleanup(func() { index.Close() })
+			if _, err := session.Scan(ctx, index.DB, lab.home); err != nil {
+				t.Fatal(err)
+			}
+			_, err = index.DB.Exec(`UPDATE session_metadata SET parser_version=?,record_facts=0;
+UPDATE session_sources SET parser_version=?`, session.CodexTreeParserVersion-1, session.CodexTreeParserVersion-1)
 			if err != nil {
 				t.Fatal(err)
 			}
+		} else {
+			lab.scan(t)
 		}
 		labs[name] = lab
 	}

@@ -98,7 +98,7 @@ func (s *Service) readTree(ctx context.Context, pricing *pricingRead) (usageTree
 			view.indexError = !errors.Is(statErr, os.ErrNotExist)
 		}
 	}
-	view.tree = session.BuildTree(index, core)
+	view.tree = session.BuildTree(index, core, s.Home)
 	return view, nil
 }
 

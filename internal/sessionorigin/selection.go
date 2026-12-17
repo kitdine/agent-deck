@@ -346,7 +346,7 @@ func assemble(snapshot Snapshot, index session.IndexSnapshot, state store.Origin
 		index.Sessions[i].SetBackground(classes[i].Effective == ClassAuxiliary)
 	}
 	index.ResolveProjects(home, observerDir)
-	snapshot.Tree = session.BuildTree(index, core)
+	snapshot.Tree = session.BuildTree(index, core, home)
 	indexedPositions := make(map[session.TreeKey]int, len(index.Sessions))
 	for position, row := range index.Sessions {
 		indexedPositions[session.TreeKey{Client: row.Client, ID: row.SessionID}] = position

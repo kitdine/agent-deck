@@ -324,15 +324,21 @@ func TestCodexSessionTreeOpeningGapAndPriorUnreadableGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Inject an older index row whose legacy parent hint carries no role.
-	if err := session.ReplaceDocuments(ctx, f.index.DB, "codex", "old", nil); err != nil {
+	oldPath := treePath(s, "unread-old")
+	writeSource(t, oldPath, treeMeta(t, "old", "old", nil))
+	if _, err := session.Scan(ctx, f.index.DB, s.Home); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.index.DB.Exec(`UPDATE session_metadata SET parent_id=?, parser_version=? WHERE client='codex' AND session_id='old'`,
+	if _, err := f.index.DB.Exec(`UPDATE session_metadata SET parent_id=?, parser_version=?, record_facts=0 WHERE client='codex' AND session_id='old'`,
 		treeParent, session.CodexTreeParserVersion-1); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.index.DB.Exec(`UPDATE session_sources SET parser_version=? WHERE source_path=?`,
+		session.CodexTreeParserVersion-1, oldPath); err != nil {
+		t.Fatal(err)
+	}
 	identityExec(t, s, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,source_path,source_offset)
-VALUES('older','codex','old','old','2026-11-12T03:00:00Z','gpt-5.4',30,?,0)`, treePath(s, "unread-old"))
+VALUES('older','codex','old','old','2026-11-12T03:00:00Z','gpt-5.4',30,?,0)`, oldPath)
 	root, err = s.SessionUsageSummary(ctx, "codex", treeParent)
 	if err != nil || root.SessionTree.Coverage != "partial" || !slices.Contains(root.SessionTree.Warnings, session.TreeSourceUnreadable) ||
 		slices.Contains(root.SessionTree.Warnings, session.TreeOpeningUnresolved) {
@@ -355,5 +361,32 @@ VALUES('older','codex','old','old','2026-11-12T03:00:00Z','gpt-5.4',30,?,0)`, tr
 	}
 	if _, err = s.ReadSessionRows(ctx, SessionRowsOptions{Generation: &rows.Generation}); !errors.Is(err, store.ErrUsagePartitionChanged) {
 		t.Fatalf("the ledger accepted a moved index generation: %v", err)
+	}
+}
+
+func TestCodexSessionTreeUnreadableIndexKeepsCoreEvidence(t *testing.T) {
+	ctx := context.Background()
+	f := newTreeFixture(t, false)
+	s := f.service
+	writeTreeUsageOwner(t, s, "parent", treeParent, "", "p", 100)
+	f.scan(t)
+	index := filepath.Join(filepath.Dir(s.Home), "state", "sessions.sqlite3")
+	if err := os.WriteFile(index, []byte("an unreadable SQLite index"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{session.TreeSourceUnreadable}
+	summary, err := s.SessionUsageSummary(ctx, "codex", treeParent)
+	if err != nil || summary.SessionTree == nil {
+		t.Fatalf("read summary from the published core: %+v %v", summary, err)
+	}
+	tree := summary.SessionTree
+	if !slices.Equal(tree.Warnings, want) || tree.Coverage != "partial" || tree.RootSessionID == nil || *tree.RootSessionID != treeParent {
+		t.Fatalf("index failure changed the core root or its coverage: %+v", tree)
+	}
+	assertTreeTokens(t, tree.Self, 100, 1, pricingComplete)
+	at := pricingTime(treeAt)
+	stats, err := s.Stats(ctx, StatsOptions{Client: "codex", Metric: "sessions", GroupBy: "day", From: at, To: at.Add(time.Hour)})
+	if err != nil || stats.Totals.Sessions != 1 || stats.Totals.InputTokens != 100 || !slices.Equal(stats.Warnings, want) {
+		t.Fatalf("index failure changed the stats root or its coverage: %+v %v", stats, err)
 	}
 }

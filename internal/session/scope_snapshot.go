@@ -85,21 +85,32 @@ func ReadIndexSnapshot(ctx context.Context, db *sql.DB, query string) (IndexSnap
 	if err != nil {
 		return snapshot, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT m.client,m.session_id,m.source_path,s.identity,s.prefix_hash,m.parser_version,m.first_at,`+previous+` FROM session_metadata m JOIN session_sources s ON s.source_path=m.source_path ORDER BY m.client,m.session_id,s.identity,s.prefix_hash,m.parser_version,m.first_at`)
+	rows, err := tx.QueryContext(ctx, `SELECT COALESCE(m.client,''),COALESCE(m.session_id,''),s.source_path,s.identity,s.prefix_hash,
+COALESCE(m.parser_version,0),COALESCE(m.first_at,''),s.parser_version,s.size,s.modified_at,s.changed_at,`+previous+`
+FROM session_sources s LEFT JOIN session_metadata m ON s.source_path=m.source_path
+ORDER BY m.client,m.session_id,s.identity,s.prefix_hash,m.parser_version,m.first_at`)
 	if err != nil {
 		return snapshot, err
 	}
 	for rows.Next() {
-		var client, id, path, parent string
-		var facts RecordFacts
+		var client, id, path string
+		var aliases, parent sql.NullString
+		var facts sql.NullInt64
 		var copy SourceCopy
-		if err = rows.Scan(&client, &id, &path, &copy.Identity, &copy.PrefixHash, &copy.ParserVersion, &copy.FirstAt, &copy.BirthAliases, &facts, &parent); err != nil {
+		var evidence treeEvidence
+		var sourceVersion int64
+		if err = rows.Scan(&client, &id, &path, &copy.Identity, &copy.PrefixHash, &copy.ParserVersion, &copy.FirstAt,
+			&sourceVersion, &evidence.size, &evidence.modified, &evidence.changed, &aliases, &facts, &parent); err != nil {
 			rows.Close()
 			return snapshot, err
 		}
-		if client == "codex" {
-			snapshot.treeSources = append(snapshot.treeSources, indexTreeEvidence(client, id, path, copy.Identity, copy.PrefixHash, copy.ParserVersion, facts, parent))
+		if client == "codex" || client == "" && sourceVersion >= CodexTreeParserVersion {
+			evidence.key = TreeKey{client, id}
+			evidence.path, evidence.identity, evidence.prefix = path, copy.Identity, copy.PrefixHash
+			evidence.indexRole(sourceVersion, RecordFacts(facts.Int64), parent.String)
+			snapshot.treeSources = append(snapshot.treeSources, evidence)
 		}
+		copy.BirthAliases = aliases.String
 		copy.Identity, copy.PrefixHash = ingest.SessionOriginGeneration(copy.Identity, copy.PrefixHash)
 		if position, ok := index[[2]string{client, id}]; ok {
 			snapshot.Sessions[position].Copies = append(snapshot.Sessions[position].Copies, copy)
