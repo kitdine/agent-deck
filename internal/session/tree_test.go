@@ -331,6 +331,26 @@ func TestCodexSessionTreeLegacyCopyAlreadyReadOrGone(t *testing.T) {
 	current.path = filepath.Join(home, ".codex", "sessions", "copy.jsonl")
 	current.prefix = old.prefix
 	check(old, current, TreeUnresolved) // The captured bytes match across paths.
+	stale := old
+	stale.changed++
+	stale.prefix = ingest.PackPrefix("anchor", "changed-digest", false)
+	for _, tc := range []struct {
+		name           string
+		indexed, usage treeEvidence
+	}{
+		{"covered generation first", old, stale},
+		{"pending generation first", stale, old},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The source observation is shared, but only the generation
+			// that matches it is covered by the current copy's digest.
+			tree := BuildTree(IndexSnapshot{treeSources: []treeEvidence{tc.indexed, current}},
+				CoreTreeSnapshot{sources: []treeEvidence{tc.usage}}, home)
+			if n := tree.Node(key); !slices.Equal(n.Warnings, []string{TreeReindexRequired}) {
+				t.Fatalf("warnings = %v, want %s", n.Warnings, TreeReindexRequired)
+			}
+		})
+	}
 	current.prefix = ingest.PackPrefix("anchor", "same-complete-digest", true)
 	check(old, current, TreeReindexRequired) // A partial capture cannot cover a copy.
 	if err := os.WriteFile(path, []byte("{\"changed\":true}\n"), 0600); err != nil {
