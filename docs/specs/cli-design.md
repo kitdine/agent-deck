@@ -1,7 +1,7 @@
 ---
 status: active
-version: 52
-updated: 2026-12-16
+version: 53
+updated: 2026-12-17
 created: 2026-07-14
 ---
 
@@ -3621,12 +3621,12 @@ Without `selected_clients`, quota access is based on the same client's actual
 record. Missing files, unavailable containers, unreadable files and unsupported
 schemas remain distinct read failures.
 
-Pre-RC automation covers the projection, configuration inputs and rendering in
-isolation. Installed registration and container access, actual desktop and
-Notification Center cards, callback timing, system editor choices and writes,
-in-place upgrades, same-generation real readings, rendering in both languages
-and in monochrome and tinted appearances, native type and contrast
-measurements, and VoiceOver remain part of RC host acceptance.
+Automation covers the projection, configuration inputs and rendering in
+isolation. After upgrading from v0.9.0-rc.4 to v0.10.0-rc.1, the operator
+confirmed that the Quota Client menu included Antigravity, checked the
+Medium and Large Trust explanations and both Extra Large layouts, and saw
+no private content. This check did not establish how every saved selection
+survives an upgrade or when WidgetKit will refresh a card.
 
 ## Subscription Quota
 
@@ -5188,6 +5188,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 53 | 2026-12-17 | Records the observed WidgetKit behavior and the limits of the in-place upgrade check. |
 | 52 | 2026-12-16 | Clarifies Codex replay, interval deduplication and downgrade limits, repeated home paths, atomic lock publication, Claude quota progress, literal session backup paths and Linux build scope. |
 | 51 | 2026-12-15 | Documents model identity evidence and how it appears in invocation details, usage reports, the menu bar and Trust Widgets. Defines catalog-age confirmation, update attempts, health and publication behavior. |
 | 50 | 2026-12-15 | Adds core schema 41 and the independent session proof column, allows a verified clean Antigravity rewrite to protect a later torn append across the two indexes, preserves local checkpoints through migration and portable backup, and documents proof refusal, read accounting, state-path stability, downgrade, directional serving recovery, and the menu bar's current-round skipped-record count. |

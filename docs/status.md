@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-08-25
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # AgentDeck Project Status
@@ -13,28 +13,32 @@ membership is decided by the applicable `vX-Y-Z-contract` topic; the Version
 column below is its current execution-status projection. Later version direction
 is recorded on the Beads version-planning issues; the retired roadmap is
 provenance only.
+
 ## Current State
 
-The v0.10.0 assembly includes T3 Code Antigravity sources (PR #133),
+Stable [v0.10.0](https://github.com/kitdine/agent-deck/releases/tag/v0.10.0)
+and v0.10.0-rc.1 shipped from the same main commit,
+`c7a310e4636169c55389940b7aa070daa67fdb96`.
+The release includes T3 Code Antigravity sources (PR #133),
 Codex session trees (PR #134), macOS Widget readability and Client
 comparison (PR #135), Antigravity log recovery and core schema 41
 (PR #147), and pricing identity and catalog freshness (PR #148).
-The [version contract](topics/v0-10-0-contract/tasks.md) records the
-selected fixes, integration scope and joint acceptance requirements.
-v0.10.0 is not released.
+The [version contract](topics/v0-10-0-contract/tasks.md#联合验收结果)
+records the checks, substitutions, exclusions and remaining evidence gaps.
 
 The [ACP source](archive/topics/antigravity-t3-acp-source/tasks.md),
 [session tree](archive/topics/codex-session-tree-attribution/tasks.md),
 [Antigravity recovery](archive/topics/antigravity-torn-proof/tasks.md)
 and [pricing](archive/topics/codex-auto-review-pricing/tasks.md) topics
-retired on 2026-12-16. The v0.10.0 contract retains the pending RC check
-of how WidgetKit displays pricing explanations. The [Widget readability
-topic](topics/macos-widget-readability/tasks.md) remains active.
+retired on 2026-12-16. On 2026-12-17 the operator confirmed the Quota
+Client menu included Antigravity after upgrading from v0.9.0-rc.4 to
+v0.10.0-rc.1, checked Medium and Large Trust explanations and both
+Extra Large layouts, and saw no private content. The [Widget readability
+topic](topics/macos-widget-readability/tasks.md) and version contract
+remain active pending review and evidence reconciliation.
 
 On 2026-12-14 the operator discontinued the separate Widget intent
-diagnostics proposal. PR #138 was also dropped by operator decision. The
-clean-upgrade Client menu check remains part of the Widget RC acceptance
-task.
+diagnostics proposal. PR #138 was also dropped by operator decision.
 
 PR #130 also carries CI check reuse, Go race sharding and Linux build
 and test compatibility. AgentDeck releases continue to target macOS.
@@ -577,6 +581,9 @@ unaffected in both topics.
 
 ## Known Residual Risk
 
+- The first app scan after upgrading took 929 seconds on the operator's
+  Mac. Scan performance and parser redesign are tracked in
+  `ad-ingest-redesign` with no target release.
 - Plaintext credential values and derived key bytes are not reliably zeroed
   after use. Go's copying garbage collector and immutable `string` values make a
   complete wipe guarantee unavailable; this remains an accepted residual risk.

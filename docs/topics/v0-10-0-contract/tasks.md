@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-08
-updated: 2026-12-16
+updated: 2026-12-19
 ---
 
 # v0.10.0 版本契约
@@ -24,7 +24,14 @@ updated: 2026-12-16
 | Task | Dev | Review |
 | --- | --- | --- |
 | 1. `assemble` | [x] | [x] |
-| 2. `v0-10-0-contract` | [ ] | [ ] |
+| 2. `v0-10-0-contract` | [x] | [ ] |
+
+任务 2 已整理发布结果与适用验收记录。[独立评审](reviews/v0-10-0-contract.md)
+只覆盖本次发布记录与修复归档，完整任务的 Review 仍未勾选。任务 1 的
+[装配评审第 23 轮](reviews/assemble.md)为 PASS，
+完成门禁为 `NOT_VERIFIED`。契约文档评审也未记录已核验的完成门禁。
+未取得本专题 Topic 门禁结果，保留活动目录。下文的验收要求按制定时的范围保留，
+实际执行范围见[联合验收结果](#联合验收结果)。
 
 ## 版本成员
 
@@ -43,7 +50,7 @@ updated: 2026-12-16
 | `ad-bug-statusline-capture-identity-refresh-race-flake` | Lane A，[statusline-capture-identity-refresh-race-flake](../../archive/fixes/statusline-capture-identity-refresh-race-flake.md)，PR #129（`67c9b93d`）。仅修改测试。 | 仅修改 `internal/quota/claude_local_commit_test.go` 与其修复记录，不修改生产代码及 `200ms` 生产期限。在虚拟时钟气泡内隔离竞态等待并按气泡边界回收全局读池，保留首次争用 `WriteUnresolved`、刷新提交后旧身份 `WriteDropped` 与空 `capture.Windows` 断言，通过竞态重复及变异核对。 |
 | `ad-iw8e` | Lane A，[scan-runtime-stale-round](../../archive/fixes/scan-runtime-stale-round.md)，PR #126（`dbf253e1`）。2026-12-09 用户决定纳入两个扫描缺陷。 | 两个缺陷各自的复现、修复与验收标准以该修复记录为准，本契约不复述缺陷内容。在组合候选上按联合验收第 6 项复核。 |
 | `ad-eu0w` | Lane A，[watch-stale-inventory-scan](../../archive/fixes/watch-stale-inventory-scan.md)，PR #127（`1453e3eb`）。2026-12-09 用户决定「纳入本版修」。 | 复现、修复与验收标准以该修复记录为准，本契约不复述缺陷内容。在组合候选上按联合验收第 7 项复核。 |
-| `ad-0zhl` | Lane A，按 2026-12-09 用户决定纳入（原话「都纳入本版」）。Antigravity 读取计量修复 `fc0eb426` 已随 ACP [PR #133](https://github.com/kitdine/agent-deck/pull/133) 合入 `1d5eb399`。 | [归档修复记录](../../archive/fixes/antigravity-read-bytes-untraced.md) 第 3 轮评审通过，修复证据已核验。四个 usage-scan 计数器的定义随 ACP 任务 4 提交 `c0ffcb2c` 写入稳定 specs。组合验收仍须执行第 8 项。 |
+| `ad-0zhl` | Lane A，按 2026-12-09 用户决定纳入（原话「都纳入本版」）。Antigravity 读取计量修复 `fc0eb426` 已随 ACP [PR #133](https://github.com/kitdine/agent-deck/pull/133) 合入 `1d5eb399`。 | [归档修复记录](../../archive/fixes/antigravity-read-bytes-untraced.md) 第 3 轮评审通过，修复证据已核验。四个 usage-scan 计数器的定义随 ACP 任务 4 提交 `c0ffcb2c` 写入稳定 specs。组合验收见第 8 项。 |
 | `ad-bug-claude-usage-progress-segment-parse` | Lane A，Claude CLI 2.1.340 共享窗口进度段，PR #136（`2419a2dc`）。 | 对照新旧及混合格式，核对会话、全模型周窗及按模型周窗的百分比和重置时间。陌生格式仍按原有错误分类处理。 |
 | `ad-bug-widget-intent-options-stale-after-upgrade` | 2026-12-14 用户决定停止 `widget-intent-diagnostics`，转入 `macos-widget-readability / isolated-widget-acceptance`。 | 在 RC 干净升级路径验证 Client 下拉列表包含 Antigravity，见第 10、12 项。 |
 | `ad-antigravity-torn-line-residual-cases` | Lane B，[antigravity-torn-proof](../../archive/topics/antigravity-torn-proof/tasks.md)，PR #147（`8ade95c9`）。 | 保留两个索引独立解析和提交，禁止用短前缀或互相背书放宽保护。由本专题引入 Core Schema 41。 |
@@ -86,7 +93,7 @@ updated: 2026-12-16
 
 ## 联合验收
 
-小组件联合验收覆盖普通超大号在桌面和通知中心的实际呈现。用同一份数据核对五种卡片原有尺寸的窗口名、数值和轨道，包括中号四个额度窗口连同状态提示均可读；用一端缺数据而另两端正常的样例核对超大号额度卡。系统额度编辑器中不能出现「无」，已有配置应能正常打开，并在超大号补齐三端。非额度超大号须能在相同时段直接比较客户端或完成专题已评审的其他新增信息任务；核对缺数和部分计价，不把缺失值当零。验证中英文、长标签、明暗或单色呈现、辅助功能可读性及会话树和计价原有口径。专题收口时将最终种类、支持尺寸、配置迁移及显示语义同步到稳定产品契约与使用说明。
+小组件联合验收覆盖普通超大号在桌面和通知中心的实际呈现。用同一份数据核对五种卡片原有尺寸的窗口名、数值和轨道，包括中号四个额度窗口连同状态提示均可读；用一端缺数据而另两端正常的样例核对超大号额度卡。系统额度编辑器中不能出现「无」，已有配置应能正常打开，并在超大号补齐三端。非额度超大号须能在相同时段直接比较客户端或完成专题已评审的其他新增信息任务；核对缺数和部分计价，不把缺失值当零。验证中英文、长标签、明暗或单色呈现及会话树和计价原有口径。历史计划中的系统辅助功能验收均按用户决定和项目永久规则不执行，不列为待办。专题收口时将最终种类、支持尺寸、配置迁移及显示语义同步到稳定产品契约与使用说明。
 
 额度卡以来源实际报告过或有供应方依据的窗口组合验收，保留窗口、重置时间及状态。人为增加模型数量的压力样本只用于检查布局极限。旧大号原位升级时，副端为空且公开配置不能区分历史来源的，保留主端单列；用户主动选择不同副端并保存后再显示第二列。验收另覆盖明确保存的双端、重复端和旧版「无」，并用未编辑对照卡检查打开、退出及重启是否改变显示。
 
@@ -94,7 +101,7 @@ updated: 2026-12-16
 
 1. 两个进程竞争同一把锁时，只有一个能取得它。让持有者保持活跃并在持有期间再次发起竞争，确认锁未被替换、竞争者始终无法取锁或开始扫描；持有者正常释放后，确认下一位持有者能取锁并完成扫描。新版进程在发布前中断后，后续扫描应能完成。分别预置旧版空锁和残缺锁，确认系统提示人工处理且保留原文件，再在隔离夹具中完成人工确认与恢复，验证扫描恢复。
 2. 同一组合夹具包含用量可区分且非零的父自有请求、子与更深层后代的自有请求、独立普通 fork 的自有请求，以及发起者和响应 ID 均已确认的 Guardian 请求，并同时包含有价与未计价调用。逐请求预先列出归属、用量、按已确认计价依据算出的金额及未知金额项；未知金额保持未计价，不按零元处理。分别核对父自身、全部后代、Guardian 小计、树合计、独立 fork 和全局合计。仅有父侧记录时，Guardian 请求只进发起会话所在树的 Guardian 小计，父自身与会话数不变；匹配子记录到达后，该请求从小计移至真实子会话，不再单计。重复输入、重扫及子记录先到时，每个请求在其所属树和全局各计一次，最终归属一致；同一计价依据下，迁移前后的树与全局计价总额稳定，未知金额仍可见。
-3. 真实 WidgetKit 中计价说明的显示尚未验收，由本契约在 RC 候选上核对。针对同一数据和相同汇总口径查看 CLI、菜单栏、Widget 实际输出；金额、计价依据及部分未计价状态在相应投影中一致：在默认构建下核对生产身份表（无 `response_fact` 且非免费的 `codex-auto-review` 呈现 `model_mapping_unproven`）；注入夹具身份表下的已证实区间、`response_fact` 与部分缺价状态核对走计价成员带验收标签的构建与验收宿主，该路径的证据不构成对发布构建的证明。单独用过期和未过期的本地价目表核对 CLI `price status`、费用报告、`doctor` 时效提示及菜单栏健康页价目表时效警告与同日重判（具体字段名与检查名以成员文档为准）。交叉核对 `usage sessions` 输出：同一结果中同时携带会话树字段与信封顶层的价目表时效字段（具体字段名以两成员文档为准），原有数组形状不变，既有警告码与 `partial` 语义保持，两个成员新增的警告并存。
+3. 真实 WidgetKit 中的计价说明由本契约在 RC 候选上核对。针对同一数据和相同汇总口径查看 CLI、菜单栏、Widget 实际输出；金额、计价依据及部分未计价状态在相应投影中一致：在默认构建下核对生产身份表（无 `response_fact` 且非免费的 `codex-auto-review` 呈现 `model_mapping_unproven`）；注入夹具身份表下的已证实区间、`response_fact` 与部分缺价状态核对走计价成员带验收标签的构建与验收宿主，该路径的证据不构成对发布构建的证明。单独用过期和未过期的本地价目表核对 CLI `price status`、费用报告、`doctor` 时效提示及菜单栏健康页价目表时效警告与同日重判（具体字段名与检查名以成员文档为准）。交叉核对 `usage sessions` 输出：同一结果中同时携带会话树字段与信封顶层的价目表时效字段（具体字段名以两成员文档为准），原有数组形状不变，既有警告码与 `partial` 语义保持，两个成员新增的警告并存。
 4. 在隔离临时 home 中预置原生 Antigravity 根与多个合成 ACP 实例根（含跨根同 `conversation_id` 副本、主备日志、缺模型名需补全会话库、`app_data_dir` 合法与非法样本、白名单外 `settings.json`/`cache/`/`log/` 标记、零值时间摘要行及虚构实例目录名）。核对首次扫描、`usage`/`session`/`doctor`/`backup`/`watch` 与 Desktop 监视路由：同一次响应只计一次、按优先级去重并归入 `official`、`exact`、`effective_route`、`personal_subscription`；任一 ACP 根不可读或超上限时，原生会话与其他正常 ACP 实例不重读、不标部分覆盖且不误删或误改写为只有摘要；删除实例且完整重枚举后索引移除而历史用量保留；ACP 事件只请求来源刷新而不触发直接本地额度重检，`watch` 对稳定根级问题不反复重扫；两个数据库字节、扫描警告、JSON/NDJSON、`doctor`、Desktop 健康与便携备份归档均不含白名单外标记或实例目录名。另在隔离冻结副本上按执行守卫完成真实副本对账，并核对 `antigravity-t3-acp-source` 英文发布说明条目。
 5. 核对 `statusline-capture-race-flake-fix` 在组合候选上的范围与稳定性：除 `internal/quota/claude_local_commit_test.go`（及其修复记录）外无该成员引入的生产代码差异，`200ms` 生产期限保持不变，并在组合候选上重复运行对应竞态用例全部通过。
 6. 核对 `ad-iw8e` 在组合候选上的范围与稳定性：以其修复记录登记的验收标准与改动文件为准，在组合候选上重跑该记录指定的回归并全部通过，确认实际改动文件与记录一致、无记录之外的生产代码差异，且修复记录中的交集核对结果在组合候选上仍成立。本条不复述缺陷内容。
@@ -112,3 +119,152 @@ updated: 2026-12-16
 - 本地候选：逐项核对成员自己的评审与验收输入，记录实际候选的基线、成员内容标识和联合验收结果。结果只覆盖该本地候选。
 - `assemble`：依 [版本装配](../../../.agent-instructions/branching.md#merging-is-a-contract-topic-action) 核对合并时的 `main` 与上述已装配成员提交，分类装配操作，在 `reviews/assemble.md` 记录源、目标与结果标识、独立集成评审和适用证据。评估与本地候选的差异，复核受影响的联合验收条件。
 - `v0-10-0-contract`：以实际装配结果为准，核对各项入选成员验收与版本联合验收，统筹 `docs/specs/cli-design.md`、`docs/specs/cli-manual.md` 与版本发布说明的收口，按[文档工作流](../../documentation-workflow.md#status-ownership-across-worktrees)完成版本契约与集成状态的收口。其中，除 `antigravity-t3-acp-source` 与 `codex-auto-review-pricing` 各自的发布说明载体外，`codex-session-tree-attribution`（Codex 用量与会话解析版本升级导致的首次整体重读及旧版回退/混用影响）与 `empty-state-lock-triage`（新版原子发布锁及旧版或断电遗留空锁、残缺锁保留原文件并经人工确认后恢复的用户可见行为）两项的升级、回退与已知局限条目，由本任务在统筹发布说明时依据各成员架构文档与修复记录产出。发布以另行授权的确切候选和[发布门禁](../../../.agent-instructions/branching.md#releasing)为准。
+
+## 联合验收结果
+
+[装配评审第 23 轮](reviews/assemble.md)记录的组合候选为
+`167afd26706a4ebfc018645d3e65f20a94c44ee1`，包含 `bb438fd6` 的全部产品成员。
+下表中「组合」指该候选。后续 PR #130（`b0576478`）修复文件身份复用时的会话
+索引保护，PR #149（`8328a308`）修复会话树重扫提示和全文索引重读，PR #150
+（`c7a310e4`）更新扫描进度与历史准备提示，并跨批复用重读计划。下表分别标明
+组合、成员和 RC 的依据，未将整张表记作在发布提交上逐项重跑。
+
+| 项 | 状态 | 结果与适用范围 |
+| --- | --- | --- |
+| 1 | 已验证 | 组合的锁竞争、释放交接、发布前中断和旧空锁、残缺锁恢复通过。旧锁保留原文件，确认无持有者后人工处理。 |
+| 2 | 已验证 | 组合核对树内自身、后代、Guardian 小计、独立 fork 与全局用量及计价。匹配子记录到达后归属迁移，树和全局不重复计费，未知金额保持未计价。 |
+| 3 | 已验证部分范围 | 组合核对计价身份、缺价、价目表时效和会话树输出，含隔离 App 与 Swift 投影。默认表缺证时保留 `model_mapping_unproven`，注入区间只证明夹具行为。RC 实机由用户查看 Trust 中号和大号的计价说明，显示正常。未见用同一数据对 CLI、菜单栏和真实 Widget 的金额、计价依据及部分未计价状态逐项对账的记录。发布提交定向补证及边界见下文。 |
+| 4 | 已验证，执行守卫有保留 | 组合的 ACP 与原生来源去重、隔离、刷新和隐私检查通过。冻结副本 15,559 笔调用和三项 token 合计相符，两次用量扫描各有一条不可读来源。[成员验收](../../archive/topics/antigravity-t3-acp-source/reviews/acp-acceptance.md)保留执行守卫偏差及 NOT_VERIFIED 门禁。英文发布说明已列 ACP。 |
+| 5 | 已验证 | 组合的 StatusLine 竞态检查通过。该成员只改测试及记录，生产期限仍为 200 ms。 |
+| 6 | 已验证 | 组合通过 [ad-iw8e](../../archive/fixes/scan-runtime-stale-round.md) 的扫描轮次回归与范围检查。 |
+| 7 | 已验证 | 组合通过 [ad-eu0w](../../archive/fixes/watch-stale-inventory-scan.md) 的清单变化和监视回归，ACP 由共享原生指纹覆盖。 |
+| 8 | 发布提交定向合成回归通过 | 第 23 轮记录组合读取计量回归通过，但组合复跑完整命令未留存。[原修复](../../archive/fixes/antigravity-read-bytes-untraced.md)命令不能替代组合记录。发布提交上的定向补证及覆盖边界见下文。 |
+| 9 | 已验证 | 组合通过 Claude CLI 2.1.340 进度段、新旧混排及异常解析检查。未取得当时 App 探测原文，[历史菜单栏提示的成因](../../archive/fixes/claude-usage-progress-segment-parse.md)仍未证实。 |
+| 10 | 替代观察，整项未证明 | 2026-12-17 用户确认以真机 v0.9.0-rc.4 → v0.10.0-rc.1 观察替代，系统额度编辑器 Client 下拉含 Antigravity。v0.7.5 直升、经 v0.9.0 不编辑、经 v0.9.0 只改主端三条隔离路径未执行，第四条隔离新卡升级路径未证明。编辑器没有「无」选项，以及保存、退出写回、双语、重载和重启后的对照回读均未证明。详见[小组件任务 4](../macos-widget-readability/tasks.md#isolated-widget-acceptance)。 |
+| 11 | 已验证部分范围 | 组合通过完整累计区间去重，但组合记录未单列各切分的 2U 结果或行计数。[成员回归](../../archive/fixes/codex-rollout-chunk-parity.md)及发布提交定向仓库用例的 600 对照、原生行忽略计数通过；额外合成顺序探针出现反例，生产可达性未证实，不能据此认定真实缺陷或记整项通过。详见下文。矛盾的 Guardian 证据不在本版。 |
+| 12 | 不适用 | 2026-12-14 用户停止 `widget-intent-diagnostics`，无单独诊断验收。系统编辑器检查归第 10 项。 |
+| 13 | 已验证，旧版拒绝采用替代验证 | 组合通过残片收敛、两库独立性、快照兼容、扫描提示及迁移恢复检查。隔离备份可恢复仅在 WAL 中的记录，源库及 WAL 摘要不变，缺库时未新建库或侧文件。旧版拒绝新库由 v0.9.0 库测试验证，未启动旧 CLI 或遍历其他历史构建的证明。RC 真机完成 40 → 41。 |
+
+### 第 3 项与小组件发布提交定向补证
+
+2026-12-18 在发布提交 `c7a310e4636169c55389940b7aa070daa67fdb96` 的隔离归档（tree `bbba6c8a79306f9f7583a16d81edfb72afa79fe1`）中，隔离 HOME、缓存和状态，设置 `GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local`，运行已有定向测试。第一条命令的十项测试使用 Go 1.27.4，后两条命令的七项测试未单独记录 Go 版本。
+
+```sh
+scripts/run-go-test.sh -p=1 -run '^(TestWidgetBatchMatchesTheSelectionOracleForEveryClientAndPeriod|TestSessionScopeGenerationIsSharedAcrossSelectionsAndMatchesTheReader|TestSessionScopeBatchEqualsTheTwelvePinnedReads|TestSessionScopeBatchNeverSplicesGenerations|TestPinnedGenerationIsUnavailableOnceTheGenerationMoves|TestPricingIdentitySwitchInvalidatesDerivedAndServingWithoutScan|TestUsageSnapshotPublishesPricingCompleteness|TestUsageReportCatalogFollowsItsPricingSnapshot|TestIdentityResolutionPricingFixtures|TestIdentityReportingSharedCoverage)$' ./internal/desktop ./internal/usage ./cmd/agentdeck
+scripts/run-go-test.sh -p=1 ./internal/usage -run '^TestModelIdentityProductionTable$'
+scripts/run-go-test.sh -p=1 ./cmd/agentdeck -run '^(TestPriceStatusFreshnessSpecimensFromRealUpdates|TestDoctorPriceFreshnessSpecimens|TestUsageReportFreshnessStatesAndOfflinePaths|TestUsageReportFreshnessPreservesAmountsPartialAndWarnings|TestCodexSessionTreeUsageSessionsJSONKeepsFlatRowsAndAddsTheTree|TestCodexSessionTreeUnlinkedChildStaysQueryableAndOutOfTheRoots)$'
+```
+
+三条命令均退出 0，17 个顶层测试通过。前十项覆盖 12 个客户端与期间选择的固定代际、批次不拼接、计价身份变更后的缓存失效、价目表快照及注入身份夹具；后七项覆盖生产身份表内容和完整性、价目表时效、报告及会话树。生产表测试本身未断言 CLI 对缺少 `response_fact` 的非免费调用输出 `model_mapping_unproven`。价目表下载样本使用内存 HTTP 替身，报告读取拒绝网络。会话树与时效测试使用不同夹具，未证明同一 `usage sessions` 结果同时包含树字段、顶层时效字段、两种新增警告及正确的 `partial` 语义；也未覆盖带验收标签的身份夹具路径或真实用户语料。
+
+同一提交的 [Actions 发布预检 macOS job](https://github.com/kitdine/agent-deck/actions/runs/50096725033/job/154591366601) 在 macOS 26、Xcode 26.6 运行 `make test-macos-app` 与 `make check-widget-sandbox`：Shared 286 项、App 485 项（4 项跳过）、Widget 118 项，均零失败，静态沙盒检查 PASS。App 的两个 `SettingsRestartAcceptanceTests` 阶段随后在独立 test-host 调用通过；`MenuBarPanelTests.testPrototypeCaseRenderings` 因未设置输出环境变量跳过，`SchemaSignalAcceptanceTests.testSchemaSignalNativeMatrix` 为 opt-in 而跳过。自动化包括同一 v1 发布的文件写读、计价和时效投影，以及 12 个客户端与期间的预制 Go 结果夹具；后者使用模拟 reader，其同代断言是会话数。原生视图渲染使用测试画布，extra-large 尺寸为合成尺寸；静态沙盒检查不证明运行时沙盒。上述自动化不证明真实系统 WidgetKit 卡面或三端计价对账。
+
+用户已确认的四项真机观察及其边界见[小组件任务记录](../macos-widget-readability/tasks.md#2026-12-17-实机结果与收口边界)。未留存同一次 envelope、发布器输入、Group 摘要与系统卡面之间的关联及 CLI、菜单栏和 Widget 的同屏逐项读数；这些补证不改变第 3 项或小组件任务 4、5 的验收状态。
+
+### 第 8、11 项发布提交定向补证
+
+2026-12-18 离线使用合成数据和隔离状态，测试正式发布提交
+`c7a310e4636169c55389940b7aa070daa67fdb96`，tree
+`bbba6c8a79306f9f7583a16d81edfb72afa79fe1`；原修复
+`fc0eb4267fc58fbcd6fd4c39738a7f1a341f5c89` 是其祖先。原修复的 12 个 Go 文件中
+三个测试文件在发布提交未变，其余九个生产文件有后续变更：
+`internal/ingest/{antigravity.go,antigravity_generations.go,ingest.go}`、
+`internal/scanruntime/serving.go`、
+`internal/session/{antigravity.go,session.go,source_pipeline.go}`、
+`internal/usage/{antigravity.go,usage.go}`，合计新增 2,022 行、删除 522 行。
+此补证不补写第 23 轮组合候选缺失的命令记录。
+
+第 8 项指定夹具通过：两域全读、不变、追加分别计 668、0、334 字节，追加排除
+前缀校验读取；冲突副本三轮为 3,128、562、562 字节，一致副本追加为 1,336 字节；
+证据与备用日志恢复为 5,364 字节、24 次读取、导入 3 条。协调器计量隔离和并发
+构造通过；服务收尾批次为 272 字节／4 次，含重试的 `scan.end` 为 408 字节／6 次，
+未启用跟踪时不分配计量器；发布重试为 303 字节／4 次，共享来源收尾不计入跟踪。
+普通定向运行及相关三包 race 通过。该证据仅覆盖这些合成夹具及断言，未测量真实
+语料、数据库副本字节或发现阶段读取。
+
+第 11 项仓库 `TestCodexChunkCoveredInterval` 的全读、每个记录边界切分、逐行追加及
+各自重建均保留 `[100, 200, 300]`，合计 600；原生行追加为 `imported=1`、
+`ignored_non_usage=0`，重建不额外增加忽略数。Guardian、普通 raw 诊断及 17 个未证明
+区间反例的仓库用例通过。归档记录引用上游采样及复议循环支持该 600 对照的写入
+顺序，数字为合成数据；此次未重新访问上游。
+
+额外临时探针超出原工单范围，使用相同树与 turn 的两条旧记录 `U/U`、`U/2U`，
+令 `U=100`，再追加原生记录。全读、各边界切分、逐行追加和重建结果分别为：
+
+- 追加一条 `U/2U`：200，符合预期 200。
+- 追加一条 `U/U`：300，预期 200。
+- 依次追加 `U/U`、`U/2U`：400，预期 200。
+
+这些是指定合成顺序下的观察，连续两次等量旧记录先到的生产路径尚未确认；不能据此
+认定真实历史发生错计。探针属于额外探索，不是正式通过依据，也不新增人为验收限制。
+
+使用 `go1.27.4 darwin/amd64`，关闭网络依赖解析并使用隔离 HOME、临时目录和 Go 缓存，
+执行命令及退出码如下。`TestEvidence*` 为当次额外临时探针，非仓库持久测试；混合
+命令的失败必须与其中通过的仓库用例区分。
+
+```sh
+scripts/run-go-test.sh ./internal/scanruntime -run '^(TestAntigravityReadBytes.*|TestServingClosingScanKeepsSharedReadsOutsideTrace)$' -p=1 # 0
+scripts/run-go-test.sh ./internal/usage -run '^(TestAntigravityReadBytesStayWithCoordinator|TestCodexChunk.*|TestEvidenceEqualOldFirst)$' -p=1 # 1，仅双原生记录探针失败，选中仓库用例通过
+scripts/run-go-test.sh ./internal/session -run '^TestAntigravityReadBytesMeasureNativePublicationRetry$' -p=1 # 0
+scripts/run-go-test.sh ./internal/usage -run '^TestEvidenceEqualOldFirstSingleNative$' -p=1 # 0，第二端点为 200
+scripts/run-go-test.sh ./internal/usage -run '^TestEvidenceEqualOldFirstNativeFirst$' -p=1 # 1，第一端点为 300
+scripts/run-go-test.sh ./internal/scanruntime -run '^(TestAntigravityReadBytes.*|TestServingClosingScanKeepsSharedReadsOutsideTrace)$' -race -p=1 # 0
+scripts/run-go-test.sh ./internal/usage -run '^TestAntigravityReadBytesStayWithCoordinator$' -race -p=1 # 0
+scripts/run-go-test.sh ./internal/session -run '^TestAntigravityReadBytesMeasureNativePublicationRetry$' -race -p=1 # 0
+```
+
+原第 14 项已按用户决定摘除，含特殊字符路径的备份由 [PR #142 的成员回归](../../archive/fixes/backup-sqlite-uri-root.md)
+覆盖。PR #138 整条线放弃。系统辅助功能与键盘导航永久排除，动态字体未执行，
+弹出面板在副显示器上的表现未实测。用户另确认小组件卡面未显示隐私内容，
+扫描动态及持久化隐私检查未证明；Client comparison 与超大号额度卡排版正常。
+
+### 小组件联合验收的共同要求
+
+本节开头的小组件共同要求没有在 RC 上逐类执行，各类依据如下。
+
+- **有成员依据**：窗口名、数值、轨道、缺数、部分计价、中英文、长标签和明暗
+  外观由[小组件专题](../macos-widget-readability/tasks.md)前三项任务的自动化与
+  已有评审覆盖，依据是隔离投影与渲染，不是真实桌面卡面。
+- **RC 真机由用户确认**：额度编辑器 Client 下拉含 Antigravity，Trust 中号和
+  大号的计价说明，两种超大号卡片的排版，卡面没有隐私内容。
+- **未执行**：桌面与通知中心的逐尺寸量测，同一份数据下各卡片的逐项核对，
+  一端缺数的超大号额度卡实机样例，旧配置与未编辑对照卡的回读，单色与淡化
+  外观的实机呈现。
+- **不验收**：辅助功能可读性按用户决定永久排除。
+
+稳定规格的同步见小组件任务 5，其完整收口的评审与门禁仍缺。
+
+## 升级与发布结果
+
+- 冻结语料 `20261210T042849` 从 v0.9.0 的状态副本原位升级。CLI 在
+  `8328a308` 上逐日对账 6,501 个值无差异，文档 95,922 条、事件 205,961 条，
+  搜索及备份恢复通过。App 在 `7abf3ca3` 上首扫 1,002 秒，逐日对账
+  6,240 个值无差异。该提交到发布提交没有 Go 差异，App 的实际计时仍归原候选。
+- 2026-12-17 真机从 v0.9.0-rc.4 升级到 v0.10.0-rc.1，核心库从 40 升至 41。
+  App 首扫 929 秒，无扫描失败，今天、7 天、30 天均有三端数据，`doctor` 报告
+  0 个错误。用户决定首扫性能优化和解析方案重设计交由 `ad-ingest-redesign`
+  承接，尚未安排版本。
+- [v0.10.0-rc.1](https://github.com/kitdine/agent-deck/releases/tag/v0.10.0-rc.1)
+  和 [v0.10.0](https://github.com/kitdine/agent-deck/releases/tag/v0.10.0)
+  均已发布，标签同指 main 的 `c7a310e4636169c55389940b7aa070daa67fdb96`。
+  发布预检 50096725033 通过，含桌面测试及三个 macOS 竞态分片。RC 发布
+  50135421401 和正式发布 50217428096 成功，安装包校验值、公证和 CLI 提交号
+  均核对一致。PR #150 的真实 Homebrew 检查三次因无 macOS runner 未运行，
+  合并时按用户决定跳过。随后在同一发布提交的 main 运行 50096607499 通过。
+- 已对照[稳定设计](../../specs/cli-design.md)、[手册](../../specs/cli-manual.md)
+  和正式标签的英文说明。覆盖 ACP 历史补入、计价依据与价目表时效、小组件、
+  Codex 用量解析 10 → 16 与会话解析 6 → 7 的首次整体重读、原子发布锁及旧锁
+  人工恢复、核心库升级前备份与回退。旧写入器不可混用，回退至仅支持 40 的
+  版本须恢复匹配的升级前备份。已删除或提前迁走的来源可能保留冻结的重复差额。
+  同一主目录使用不同路径拼写可能重复登记来源和会话，并重复统计损坏行。
+
+### 记录归档边界
+
+会话树、ACP 来源、Antigravity 残片和计价四个专题已于 2026-12-16 归档。
+小组件任务 4 与任务 5 的完整收口仍缺评审和门禁依据。下列修复已随本版发布，
+各自末轮均为 PASS，交付状态上的门禁依据齐全，已于 2026-12-17 完成证据收尾并
+按[修复记录规则](../../documentation-workflow.md#fix-records)归档。
+
+- PR #130 的 [main 检查复用](../../archive/fixes/main-push-ci-reuse.md)和 [Go 竞态分片](../../archive/fixes/go-race-linux-shards.md)。
+- PR #149 的[会话树重扫提示](../../archive/fixes/session-tree-false-reindex-notice.md)。
+- PR #149、#150 的[会话索引重读](../../archive/fixes/session-reread-full-index-scan.md)和 PR #150 的[升级扫描进度](../../archive/fixes/desktop-upgrade-scan-progress.md)。
