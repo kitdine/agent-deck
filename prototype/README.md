@@ -687,13 +687,15 @@ CLI 页新增 `ownership` 页签，入口为 `?surface=cli&ownership=<state>`。
 ```sh
 npm run specimens:widget-readability   # 构建、出图、写 checks.json 与 manifest.json
 npm run check:widget-readability       # 构建、跑纯逻辑测试、只检查不写文件
-node tools/widget-readability.mjs --only '^xl-' --out /tmp/shots   # 只跑一部分，全部截图出到别处
+node tools/widget-readability.mjs --only '^xl-' --out /tmp/shots   # 只跑匹配条目并保存其全部截图
 ```
+
+默认生成文件写入仓库根目录下的 `output/widget-readability/`。使用 `--out <目录>` 可指定输出位置并保存所选条目的全部截图。
 
 版式的数字在 `src/readability.js` 的 `METRICS`，CSS 用同一组数，检查工具会核对端块的
 计划高度与实际渲染高度。设计、量测结论与样本索引见
-[`ux/widget.md`](../docs/topics/macos-widget-readability/ux/widget.md) 和
-[`widget/manifest.json`](../docs/topics/macos-widget-readability/ux/prototype/widget/manifest.json)。
+[`ux/widget.md`](../docs/archive/topics/macos-widget-readability/ux/widget.md) 和
+[`widget/manifest.json`](../docs/archive/topics/macos-widget-readability/ux/prototype/widget/manifest.json)。
 
 这是 Chrome 对网页原型的渲染。它不证明 macOS 原生字体度量、WidgetKit 画布与系统边距、
 真实系统编辑器、已放置小组件的升级、VoiceOver 或系统的单色与淡化呈现；超大号画布

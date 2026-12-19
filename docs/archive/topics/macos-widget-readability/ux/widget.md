@@ -1,5 +1,6 @@
 ---
-status: active
+status: historical
+retired: 2026-12-19
 created: 2026-12-10
 updated: 2026-12-10
 ---
@@ -10,14 +11,14 @@ updated: 2026-12-10
 
 本文定下五类小组件在小、中、大号上的排版规则、额度卡的超大号，以及新增的超大号「客户端对比」卡。需求与数据供给见 [需求](../requirements.md) 和 [架构](../architecture.md)。
 
-设计的实物在共享原型的「小组件对照」页，入口与参数见 [原型 README](../../../../prototype/README.md) 的同名一节。本文与原型冲突时以原型为准。
+设计的实物在共享原型的「小组件对照」页，入口与参数见 [原型 README](../../../../../prototype/README.md) 的同名一节。本文与原型冲突时以原型为准。
 
-本文定案后，取代 [Claude 本地额度的 Widget UX](../../claude-local-quota/ux/widget.md) 中的版式数值与窗口取舍规则。该文的归属判定、套餐取值、失效与登录行的语义不变。
+本文定案后，取代 [Claude 本地额度的 Widget UX](../../../../topics/claude-local-quota/ux/widget.md) 中的版式数值与窗口取舍规则。该文的归属判定、套餐取值、失效与登录行的语义不变。
 
 ## 沿用的约定
 
 - 五类小组件（量级、构成、可信度、节奏、额度）在小、中、大号上显示的数据不变。数字的单位、精度与取整不变，额度仍是已用比例，75% 与 90% 的变色保留。
-- 小组件只读 App Group 的共享快照。页脚的更新时间、读取失败时整卡替换的规则沿用 [Widget 刷新可信性](../../desktop-refresh/ux/widget-refresh.md)。
+- 小组件只读 App Group 的共享快照。页脚的更新时间、读取失败时整卡替换的规则沿用 [Widget 刷新可信性](../../../../topics/desktop-refresh/ux/widget-refresh.md)。
 - 归属按客户端判定一次，不随尺寸改变。失效、不适用、未选择等原因文案沿用现行字典。
 - 卡面不出现完整邮箱、项目名、路径或会话标题。
 
@@ -129,7 +130,7 @@ updated: 2026-12-10
 
 额度归属跟客户端名，登录行保留已遮蔽的登录名与关联提示。页脚取实际显示窗口中最旧的已知时刻，按小号的规则逐窗回退。仍有时间缺失时，另显示「读取时间未知」，并列出过期和部分可用状态。Antigravity 四窗口标本同屏显示四个百分比、各自重置、登录、两种未确认和过期。有可辨来源时用配对画法，缺来源时用独立行，两个标本的文字均为 11 或以上。
 
-Codex 以主限额的一窗及一次实报中命名限额的 5 小时、7 天窗核对完整性，合成双窗也用于量测。Claude 已见的共享窗口是 `five_hour` 与 `seven_day`，报告 `weekly_scoped` Fable 时再显示该模型周窗。Antigravity 已见两个已知组各有两窗。样本只描述这些形状；卡片窗口由当次发布决定。[Codex 来源](../../subscription-quota/requirements.md#codex--an-answering-interface) · [Claude 已测事实](../../claude-local-quota/requirements.md#已测事实) · [Antigravity 现场记录](../../../archive/fixes/rc3-field-defects.md)
+Codex 以主限额的一窗及一次实报中命名限额的 5 小时、7 天窗核对完整性，合成双窗也用于量测。Claude 已见的共享窗口是 `five_hour` 与 `seven_day`，报告 `weekly_scoped` Fable 时再显示该模型周窗。Antigravity 已见两个已知组各有两窗。样本只描述这些形状；卡片窗口由当次发布决定。[Codex 来源](../../../../topics/subscription-quota/requirements.md#codex--an-answering-interface) · [Claude 已测事实](../../../../topics/claude-local-quota/requirements.md#已测事实) · [Antigravity 现场记录](../../../../archive/fixes/rc3-field-defects.md)
 
 ### 3.4 大号
 
@@ -271,11 +272,11 @@ v0.7.5 只存主端参数，旧大号可按发布显示两端。v0.9.0 收到空
 | 无估价 | 量级保留 token 与可用统计，金额与金额统计显示 `—`，标明「无估价」。有日桶时按现行原生规则画走势 |
 | 数据不可用 | 量级、构成大号和节律各尺寸显示 30 天，量级、构成小中号及可信度各尺寸显示今天 |
 
-量级的小、中、大号取同一发布的最近 7、20、90 个日桶。只要所显示的日桶中有一条计价不完整，两侧整张走势图都用 token。中、大号日期轴取实际首尾日桶；各尺寸的无障碍名称包含范围和图上峰值。大号的期间峰值统计继续按所选 30 天读，金额缺失时日期仍可读。规则来自 [WidgetDomain.swift](../../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L839) 和 [MagnitudeWidgetView](../../../../apps/macos/AgentDeckWidget/WidgetViews.swift#L1039)。
+量级的小、中、大号取同一发布的最近 7、20、90 个日桶。只要所显示的日桶中有一条计价不完整，两侧整张走势图都用 token。中、大号日期轴取实际首尾日桶；各尺寸的无障碍名称包含范围和图上峰值。大号的期间峰值统计继续按所选 30 天读，金额缺失时日期仍可读。规则来自 [WidgetDomain.swift](../../../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L839) 和 [MagnitudeWidgetView](../../../../../apps/macos/AgentDeckWidget/WidgetViews.swift#L1039)。
 
-节律大号按逐日 token 给 90 天日历着色，并用同一批原始数确定峰值。相邻数值可以同色，描边只落在达到真实最大 token 数的格上。日历下方按先后列峰值日期。两个并列值都显示日期；更多并列值时显示最近一个日期和并列天数，日历无障碍名称列出所有峰值日期。最忙、最闲星期使用周节律统计。规则参照 [RhythmWidgetView](../../../../apps/macos/AgentDeckWidget/WidgetViews.swift#L1502)。
+节律大号按逐日 token 给 90 天日历着色，并用同一批原始数确定峰值。相邻数值可以同色，描边只落在达到真实最大 token 数的格上。日历下方按先后列峰值日期。两个并列值都显示日期；更多并列值时显示最近一个日期和并列天数，日历无障碍名称列出所有峰值日期。最忙、最闲星期使用周节律统计。规则参照 [RhythmWidgetView](../../../../../apps/macos/AgentDeckWidget/WidgetViews.swift#L1502)。
 
-现有四种用量卡的过期与读取失败可复用 [Widget 刷新可信性标本](../../desktop-refresh/ux/widget-refresh.md#shared-prototype-specimens)。客户端对比的相应标本在下一节。
+现有四种用量卡的过期与读取失败可复用 [Widget 刷新可信性标本](../../../../topics/desktop-refresh/ux/widget-refresh.md#shared-prototype-specimens)。客户端对比的相应标本在下一节。
 
 ## 5. 客户端对比（新种类，超大号）
 
@@ -312,7 +313,7 @@ v0.7.5 只存主端参数，旧大号可按发布显示两端。v0.9.0 收到空
 
 **时段。** 今天、7 天、30 天，由配置选择，与量级和构成的时段相同。今天用按时序列，7 天与 30 天用按日序列。该时段的序列不在快照里时按「没有序列」处理。
 
-金额与覆盖使用各自的共享字段。仓库完整夹具的 Codex today 带 `provider_cost=null`、`known_provider_cost="0.000000000"`、`pricing_complete=false`，金额显示「无估价」。同期间的计价计数为 1 和 0，覆盖仍可显示 100%。英文覆盖提示为 `1 of 1 call priced`。`publishedAmounts` 复用该端的相关字段，并用两端合成输入对照可信正额和完整零。现行分端字段能说明金额是否完整及事件覆盖，费用来源只有在发布字段明确提供后才显示。[仓库夹具](../../../../desktop/fixtures/v1/snapshot-complete.json) · [金额与覆盖规则](../architecture.md#3-同一份用量怎样读)
+金额与覆盖使用各自的共享字段。仓库完整夹具的 Codex today 带 `provider_cost=null`、`known_provider_cost="0.000000000"`、`pricing_complete=false`，金额显示「无估价」。同期间的计价计数为 1 和 0，覆盖仍可显示 100%。英文覆盖提示为 `1 of 1 call priced`。`publishedAmounts` 复用该端的相关字段，并用两端合成输入对照可信正额和完整零。现行分端字段能说明金额是否完整及事件覆盖，费用来源只有在发布字段明确提供后才显示。[仓库夹具](../../../../../desktop/fixtures/v1/snapshot-complete.json) · [金额与覆盖规则](../architecture.md#3-同一份用量怎样读)
 
 `mixedToday` 同卡放入一端的 0.04%、一端有事件的真实 0%、一端无分母。Codex 缺少逐时序列，期间金额仍显示为部分金额。
 

@@ -1,5 +1,6 @@
 ---
-status: active
+status: historical
+retired: 2026-12-19
 topic: macos-widget-readability
 subject: quota-cards
 ---

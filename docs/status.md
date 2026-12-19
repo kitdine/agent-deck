@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-08-25
-updated: 2026-12-17
+updated: 2026-12-19
 ---
 
 # AgentDeck Project Status
@@ -34,8 +34,8 @@ retired on 2026-12-16. On 2026-12-17 the operator confirmed the Quota
 Client menu included Antigravity after upgrading from v0.9.0-rc.4 to
 v0.10.0-rc.1, checked Medium and Large Trust explanations and both
 Extra Large layouts, and saw no private content. The [Widget readability
-topic](topics/macos-widget-readability/tasks.md) and version contract
-remain active pending review and evidence reconciliation.
+topic](archive/topics/macos-widget-readability/tasks.md) closed on 2026-12-19 at the operator's request. The version contract and its separate checks
+remain active.
 
 On 2026-12-14 the operator discontinued the separate Widget intent
 diagnostics proposal. PR #138 was also dropped by operator decision.

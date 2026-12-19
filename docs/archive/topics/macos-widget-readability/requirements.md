@@ -1,5 +1,6 @@
 ---
-status: active
+status: historical
+retired: 2026-12-19
 created: 2026-12-10
 ---
 
@@ -34,23 +35,23 @@ created: 2026-12-10
 
 | 事实 | 依据 |
 | --- | --- |
-| 五种小组件（Magnitude、Composition、Trust、Rhythm、Quota）都只声明小、中、大三个尺寸 | [`AgentDeckWidgets.swift`](../../../apps/macos/AgentDeckWidget/AgentDeckWidgets.swift#L14-L68) |
-| 额度卡的配置是「客户端」与「第二客户端（Large）」。后者的可选项含「无」，默认 Claude；只有大号读它，最多两端；两者相同时只显示一端 | [`WidgetIntents.swift`](../../../apps/macos/AgentDeckWidget/WidgetIntents.swift#L83-L121)、[`WidgetDomain.swift`](../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L105-L121) |
-| 可选的额度客户端为 Codex、Claude、Antigravity 三个 | [`WidgetIntents.swift`](../../../apps/macos/AgentDeckWidget/WidgetIntents.swift#L55-L81) |
-| 额度窗口行的名称与百分比在 8.5 pt 至 12 pt 之间，大号的行百分比至多再大 2 pt；归属句与登录行 8.5 pt 至 10 pt；进度条粗 2.5 pt 至 7.5 pt，行数越多越细 | [`WidgetDomain.swift`](../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L514-L515)、[同文件](../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L620-L635) |
-| 大号双块按高度等分，两块用同一套字号与条粗；大号读数画法只在整张卡仅一个端块且该端只有一个窗口时启用 | [`WidgetDomain.swift`](../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L558-L581)、[`WidgetViews.swift`](../../../apps/macos/AgentDeckWidget/WidgetViews.swift#L527) |
-| 额度轨道颜色是正文色的 11% 不透明度；填充在 75% 以下为蓝色，75% 起紫色，90% 起告警色 | [`WidgetViews.swift`](../../../apps/macos/AgentDeckWidget/WidgetViews.swift#L17-L27)、[同文件](../../../apps/macos/AgentDeckWidget/WidgetViews.swift#L752-L768) |
-| 用量类卡片的占比条把填充宽度至少画成 1.5%，占比为零时也有一段填充 | [`WidgetViews.swift`](../../../apps/macos/AgentDeckWidget/WidgetViews.swift#L1776-L1782) |
+| 五种小组件（Magnitude、Composition、Trust、Rhythm、Quota）都只声明小、中、大三个尺寸 | [`AgentDeckWidgets.swift`](../../../../apps/macos/AgentDeckWidget/AgentDeckWidgets.swift#L14-L68) |
+| 额度卡的配置是「客户端」与「第二客户端（Large）」。后者的可选项含「无」，默认 Claude；只有大号读它，最多两端；两者相同时只显示一端 | [`WidgetIntents.swift`](../../../../apps/macos/AgentDeckWidget/WidgetIntents.swift#L83-L121)、[`WidgetDomain.swift`](../../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L105-L121) |
+| 可选的额度客户端为 Codex、Claude、Antigravity 三个 | [`WidgetIntents.swift`](../../../../apps/macos/AgentDeckWidget/WidgetIntents.swift#L55-L81) |
+| 额度窗口行的名称与百分比在 8.5 pt 至 12 pt 之间，大号的行百分比至多再大 2 pt；归属句与登录行 8.5 pt 至 10 pt；进度条粗 2.5 pt 至 7.5 pt，行数越多越细 | [`WidgetDomain.swift`](../../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L514-L515)、[同文件](../../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L620-L635) |
+| 大号双块按高度等分，两块用同一套字号与条粗；大号读数画法只在整张卡仅一个端块且该端只有一个窗口时启用 | [`WidgetDomain.swift`](../../../../apps/macos/AgentDeckWidget/WidgetDomain.swift#L558-L581)、[`WidgetViews.swift`](../../../../apps/macos/AgentDeckWidget/WidgetViews.swift#L527) |
+| 额度轨道颜色是正文色的 11% 不透明度；填充在 75% 以下为蓝色，75% 起紫色，90% 起告警色 | [`WidgetViews.swift`](../../../../apps/macos/AgentDeckWidget/WidgetViews.swift#L17-L27)、[同文件](../../../../apps/macos/AgentDeckWidget/WidgetViews.swift#L752-L768) |
+| 用量类卡片的占比条把填充宽度至少画成 1.5%，占比为零时也有一段填充 | [`WidgetViews.swift`](../../../../apps/macos/AgentDeckWidget/WidgetViews.swift#L1776-L1782) |
 | `WidgetViews.swift` 中写死的 46 处字号里，32 处小于 11 pt，其中 27 处不超过 9.5 pt | 对该文件 `size:` 取值的计数 |
-| 小组件只读 App Group 中的 `desktop-snapshot-v1.json`，schema 版本为 1，内容为用量、订阅额度与会话范围摘要 | [`WidgetSnapshot.swift`](../../../apps/macos/AgentDeckWidget/WidgetSnapshot.swift#L3-L24)、[Desktop Snapshot Contract](../../specs/cli-design.md#desktop-snapshot-contract) |
-| 没有数据的客户端仍有一个作用域，其各数据族的 `available` 为 false、内容为空；这是占位，不是零 | [`presentation.go`](../../../internal/usage/presentation.go#L476-L499) |
-| `client_subtotals` 对每个时段、每个客户端都发出一项，没有数据的客户端得到的是全零的一项 | [`presentation.go`](../../../internal/usage/presentation.go#L417-L423) |
-| 计价覆盖率在已计价与未计价事件都为零时写作 `0.00`，与真实的 0% 同形 | [`usage.go`](../../../internal/usage/usage.go#L3220-L3226) |
-| 额度百分比是已用比例；未知时保留空轨道并显示 `—`，不显示 0%，也不显示原始 `remaining_amount` | [Desktop Application](../../specs/cli-design.md#desktop-application)「Quota presentation」 |
+| 小组件只读 App Group 中的 `desktop-snapshot-v1.json`，schema 版本为 1，内容为用量、订阅额度与会话范围摘要 | [`WidgetSnapshot.swift`](../../../../apps/macos/AgentDeckWidget/WidgetSnapshot.swift#L3-L24)、[Desktop Snapshot Contract](../../../specs/cli-design.md#desktop-snapshot-contract) |
+| 没有数据的客户端仍有一个作用域，其各数据族的 `available` 为 false、内容为空；这是占位，不是零 | [`presentation.go`](../../../../internal/usage/presentation.go#L476-L499) |
+| `client_subtotals` 对每个时段、每个客户端都发出一项，没有数据的客户端得到的是全零的一项 | [`presentation.go`](../../../../internal/usage/presentation.go#L417-L423) |
+| 计价覆盖率在已计价与未计价事件都为零时写作 `0.00`，与真实的 0% 同形 | [`usage.go`](../../../../internal/usage/usage.go#L3220-L3226) |
+| 额度百分比是已用比例；未知时保留空轨道并显示 `—`，不显示 0%，也不显示原始 `remaining_amount` | [Desktop Application](../../../specs/cli-design.md#desktop-application)「Quota presentation」 |
 
 **按不透明白底折算的对比度**（由上表颜色值按 WCAG 相对亮度公式算出，不是渲染实测）：额度轨道对底色约 1.28:1，蓝色填充对轨道约 2.49:1，紫色填充对轨道约 2.42:1。真实底色与系统呈现方式会改变这些数字，以渲染结果为准。
 
-**现行版式的来历。** 上表的字号区间、条粗与双块同字号，出自用户 2026-11-28、29 对 [Claude 本地额度的 Widget UX](../claude-local-quota/ux/widget.md) 的决定，当时的目标是放下全部窗口、居中、少留白。
+**现行版式的来历。** 上表的字号区间、条粗与双块同字号，出自用户 2026-11-28、29 对 [Claude 本地额度的 Widget UX](../../../topics/claude-local-quota/ux/widget.md) 的决定，当时的目标是放下全部窗口、居中、少留白。
 
 **用户提供的对照截图。** 截图并排放着 AgentDeck 的大号与中号额度卡，以及另外两款应用的额度卡。它只作为设计讨论的私下依据；图片、路径与其中的账号信息不进入仓库、原型或任何外发内容。截图像素不换算成 pt。
 
@@ -114,7 +115,7 @@ created: 2026-12-10
 | 大号 | 一端或两端的全部窗口与全部状态 | 现实组合达到目标；其余支持的输入允许低于目标 |
 | 超大号 | 三端的全部窗口与全部状态 | 现实组合达到目标 |
 
-- **现实组合的依据。** Codex 的脱敏实测中，主 `codex` 限额报一个周窗，同一响应的命名限额另报 5 小时、7 天两窗。Claude Code 2.1.332 已见 `five_hour`、`seven_day`，2026-11-28 的真实缓存结构另见一个 `weekly_scoped` 模型 Fable。Antigravity 已见 Gemini、Claude and GPT 两组，各有 5 小时和 7 天，共四窗。样本说明来源能报告什么，各端总数以本次发布为准。[Codex 实测](../subscription-quota/requirements.md#codex--an-answering-interface) · [Claude 已测事实](../claude-local-quota/requirements.md#已测事实) · [Antigravity 现场记录](../../archive/fixes/rc3-field-defects.md)
+- **现实组合的依据。** Codex 的脱敏实测中，主 `codex` 限额报一个周窗，同一响应的命名限额另报 5 小时、7 天两窗。Claude Code 2.1.332 已见 `five_hour`、`seven_day`，2026-11-28 的真实缓存结构另见一个 `weekly_scoped` 模型 Fable。Antigravity 已见 Gemini、Claude and GPT 两组，各有 5 小时和 7 天，共四窗。样本说明来源能报告什么，各端总数以本次发布为准。[Codex 实测](../../../topics/subscription-quota/requirements.md#codex--an-answering-interface) · [Claude 已测事实](../../../topics/claude-local-quota/requirements.md#已测事实) · [Antigravity 现场记录](../../../archive/fixes/rc3-field-defects.md)
 - **支持的输入。** 中、大、超大号显示各自端块收到的全部窗口及状态。中号四窗、各窗读数与重置、额度归属、登录关联及过期提示同屏是必验组合。先调整分组、间距和状态行，必要时按第 1 条缩字。生产者可接受的可变长度数组和合成模型数量都不能证明供应方实报数或上限。
 - **实际溢出。** 只有来源合同明确支持或有脱敏实报依据的具体组合，在对应画布重排后仍可复现放不下，才记下来源、窗口与状态、尺寸、语言、字号和首处溢出，回本节处理。卡面不得静默减行。任意数量的合成压力样本只检验布局健壮性，不决定产品支持范围或发布门槛。
 
@@ -235,7 +236,7 @@ Magnitude 的超大号价值在于三端并排，由客户端用量对比承担�
 | 窗口多到放不下时按优先次序显示能放下的部分 | 不再作为通过条件，由第 4 条取代 |
 | 第二客户端可选「无」 | 由第 7 条取代 |
 
-重开项在 `ux/widget.md` 定案后，由该文取代 [Claude 本地额度的 Widget UX](../claude-local-quota/ux/widget.md) 中对应的版式规则。原型与文档冲突时以原型为准的约定不变。
+重开项在 `ux/widget.md` 定案后，由该文取代 [Claude 本地额度的 Widget UX](../../../topics/claude-local-quota/ux/widget.md) 中对应的版式规则。原型与文档冲突时以原型为准的约定不变。
 
 ## 验收范围
 
@@ -289,8 +290,8 @@ Magnitude 的超大号价值在于三端并排，由客户端用量对比承担�
 - **快照。** 小组件只读 App Group 快照，不读 CLI 或 SQLite。本主题不预设要改动快照；`ux/widget.md` 提出的每个数据需求，由 `architecture.md` 答复提供或拒绝。确需新增时以增量方式加在 wire v1 与 App Group schema v1 之内，旧版小组件读新快照、新版小组件读旧快照都有确定的降级。新增的会话聚合受第 9 条的隐私边界约束。
 - **已发布版本。** 当前稳定版为 v0.9.0。小组件的种类标识、配置 Intent 的类型与参数、参数取值的原始值，是系统保存用户配置的依据。改动其中任何一项，或从可选项中移除一个取值之前，`architecture.md` 须说明已放置小组件的还原行为。
 - **同版本的其他专题。** v0.10.0 中的会话树与计价计划专题也会改动小组件显示的内容。它们新增的行、标签与数值同样受第 1 条约束；本主题不改它们的数据口径。客户端用量对比的金额口径跟随计价计划专题定下的结果。各专题合入时在快照、Intent 与小组件种类标识这一层须相容，冲突交由版本集成处理。
-- **原型。** 界面设计使用共享的[产品原型](../../../prototype/README.md)，不另建原型。并排对照在 `ux/widget.md` 的框架设计阶段进行，本轮不改原型。
-- **稳定契约。** 主题收尾时，把超大号、三端同屏、新增种类、客户端选择的变化与版式规则并入 [CLI 设计](../../specs/cli-design.md)的 Desktop Application 一节。
+- **原型。** 界面设计使用共享的[产品原型](../../../../prototype/README.md)，不另建原型。并排对照在 `ux/widget.md` 的框架设计阶段进行，本轮不改原型。
+- **稳定契约。** 主题收尾时，把超大号、三端同屏、新增种类、客户端选择的变化与版式规则并入 [CLI 设计](../../../specs/cli-design.md)的 Desktop Application 一节。
 
 ## 界面范围
 

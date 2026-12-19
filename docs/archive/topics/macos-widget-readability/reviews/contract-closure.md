@@ -1,5 +1,6 @@
 ---
-status: active
+status: historical
+retired: 2026-12-19
 topic: macos-widget-readability
 subject: contract-closure
 ---
@@ -55,3 +56,40 @@ Claude Code Opus 5.5 high 独立冷复评；预 RC 已验证行为的规格增�
 上轮关闭的五项继续适用，增量未产生新发现。独立复评实跑 `bash scripts/check-topic-docs.sh macos-widget-readability`、`PYTHONDONTWRITEBYTECODE=1 python3 scripts/check-docs.py`、`make check-whitespace`、`git diff --check`，全部退出 0，前后候选身份一致。任务 4 实机验收、最终合成 PR 的 CI 和任务 5 完整收口保留在原门禁。CLI 设计暂列 v49，整合时检查历史顺序及主线 ACP 和会话树契约。
 
 CEv1 工作单 `macos-widget-readability:contract-closure:pre-rc-20261211` 的精确预 RC 文档范围通过 3/3：规格与实现一致、RC 范围保留、四项 L0 校验。
+
+## Round 4 — 2026-12-19
+
+### 📋 稳定规格复评
+
+📊 评分：10/10
+
+✅ 结论：PASS
+
+#### 🔴 必须修复
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 已核实的内容
+
+对照 CLI 设计第 3490 行起及使用手册第 1626 行起，六类小组件的 17 种组合、
+旧卡配置迁移、三端额度窗口、零值与缺数、部分估价及数据时效口径一致。
+历史配置以 WidgetKit 实际返回值为准。MWR-CLOSURE-R1-F1 至 F5、
+MWR-CLOSURE-R2-F1 至 F2 均保持关闭，无新增发现。
+
+#### 📝 总结
+
+Codex GPT-6.2 Sol high 独立冷评审。核对提交 `83bd8c7a1e66d9ad7429c5f43349af8f4b1698e6`，
+发布代码为 `c7a310e4`。复用预 RC 第 3 轮及发布记录的六项 L0 检查，
+按任务 4 的观察核对规格，未将额外的配置与刷新行为记作实测。
+用户于 2026-12-19 明确要求按已有真机结果关闭专题。未执行项保留原记录，不追加实机测试。
+
+完成门禁：VERIFIED
+
+#### 任务检查点
+
+本任务三项证据均已核验。提交建议为随专题归档保留本轮结果。
+推送建议为沿用发布记录分支及 PR #151。

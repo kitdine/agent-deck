@@ -41,7 +41,7 @@ updated: 2026-12-19
 
 | 来源 | 所属专题或处置 | 独立验收边界 |
 | --- | --- | --- |
-| `ad-macos-widget-readability` | [macos-widget-readability](../macos-widget-readability/tasks.md)，PR #135（`159f1bda`）。改善五种既有卡片，增加超大号额度和独立的超大号「客户端用量对比」。 | 超大号额度卡始终保留 Codex、Claude、Antigravity 三端，主副选择只决定顺序。只展示已报告的窗口、已用百分比和重置时间，缺数、归属未确认、过期或失效均在该端原位说明。额度编辑选项只列实际客户端，旧配置中的 `none` 只作为迁移输入。中号重排后仍拥挤时允许缩字，保留全部窗口和状态提示。客户端用量对比按同一时段展示三端的用量、费用及计价覆盖。原位升级见第 10 项。 |
+| `ad-macos-widget-readability` | [macos-widget-readability](../../archive/topics/macos-widget-readability/tasks.md)，PR #135（`159f1bda`）。改善五种既有卡片，增加超大号额度和独立的超大号「客户端用量对比」。 | 超大号额度卡始终保留 Codex、Claude、Antigravity 三端，主副选择只决定顺序。只展示已报告的窗口、已用百分比和重置时间，缺数、归属未确认、过期或失效均在该端原位说明。额度编辑选项只列实际客户端，旧配置中的 `none` 只作为迁移输入。中号重排后仍拥挤时允许缩字，保留全部窗口和状态提示。客户端用量对比按同一时段展示三端的用量、费用及计价覆盖。原位升级见第 10 项。 |
 | `ad-bug-codex-subagent-rollout-attribution` | Lane B，[codex-session-tree-attribution](../../archive/topics/codex-session-tree-attribution/tasks.md)，PR #134（`6355a28b`）。 | 分别核对节点自身、通过引用聚合的全部后代和 Guardian 单独小计的用量及花费；树合计包含这三部分。发起者和响应 ID 均已确认、且仅在父侧观察到的 Guardian 请求，暂归发起会话所在树的 Guardian 小计，树和全局各计一次；不计入父自身，不创建虚构子会话，也不增加会话数。找到匹配子记录后，从 Guardian 小计移到子会话自身。普通 fork 独立归属，不计入父会话的后代。逐请求优先采用新格式 `token_usage_record`，仅该请求缺少新格式记录时回退旧格式；排除继承段，覆盖 19 个跨 turn 压缩对的去重，保持既有 schema 不变。 |
 | `ad-codex-auto-review-pricing` | [codex-auto-review-pricing](../../archive/topics/codex-auto-review-pricing/tasks.md) 成员 A（任务 #1–#5），PR #148（`bb438fd6`）。 | 建立分层模型身份判定（免费政策 → 身份 → 费率），依据可核验证据区分 `response_fact`、`client_named_model`、`scoped_vendor_identity`（须同时命中时刻、端点 `official/exact` 及逐响应明写的凭据渠道证据）、`display_name`、`experimental` 与未知。生产身份表当前仅收 `codex-auto-review` 为 `display_name`、不含已证实区间，无 `response_fact` 且免费政策不适用的调用记为 `model_mapping_unproven`；区间映射、切分与 `response_fact` 路径经注入夹具身份表核对，保持缺证部分可见且不把推断或推定渠道呈现为计价依据。CLI、菜单栏与 Widget 一致呈现映射依据、部分计价与未计价原因；编译期计价版本纳入身份表摘要触发缓存失效；在隔离原生宿主与 2,226 个历史来源文件副本上完成对账，不改核心 schema、请求计价版本与桌面计价呈现版本，以计价架构评审通过的内容为准。 |
 | `ad-price-catalog-staleness-hint` | [codex-auto-review-pricing](../../archive/topics/codex-auto-review-pricing/tasks.md) 成员 B（任务 #6–#9），PR #148（`bb438fd6`）。 | 在 `settings` 按 `content_sha256` 记录最近一次成功在线确认与最近一次更新尝试（文件导入永不算确认，内置快照沿用其 `retrieved_at`）。按 30 天（720 小时）界定 `current`、`stale`、`unverified`、`unknown`（区分 `time_missing` 与 `time_in_future`）、`unavailable`；`price status`、`usage summary|stats|sessions`（信封顶层价目表时效对象与 `stale` 时的 `price_catalog_stale` 警告）、`doctor` 与菜单栏健康页价目表时效检查项按统一时效规则判定（具体字段名与检查名以成员文档为准；`stale`/`unknown` 告警并点亮页脚点，正常带失败行仅展开不提示条）。目录损坏时 `price status` 与费用报告保留基线报错与退出码，桌面沿用现有恢复并在同日读取已有发布时按条件重投影；不自动联网，Widget 不显示时效，不改核心 schema，以计价架构评审通过的内容为准。 |
@@ -140,7 +140,7 @@ updated: 2026-12-19
 | 7 | 已验证 | 组合通过 [ad-eu0w](../../archive/fixes/watch-stale-inventory-scan.md) 的清单变化和监视回归，ACP 由共享原生指纹覆盖。 |
 | 8 | 发布提交定向合成回归通过 | 第 23 轮记录组合读取计量回归通过，但组合复跑完整命令未留存。[原修复](../../archive/fixes/antigravity-read-bytes-untraced.md)命令不能替代组合记录。发布提交上的定向补证及覆盖边界见下文。 |
 | 9 | 已验证 | 组合通过 Claude CLI 2.1.340 进度段、新旧混排及异常解析检查。未取得当时 App 探测原文，[历史菜单栏提示的成因](../../archive/fixes/claude-usage-progress-segment-parse.md)仍未证实。 |
-| 10 | 替代观察，整项未证明 | 2026-12-17 用户确认以真机 v0.9.0-rc.4 → v0.10.0-rc.1 观察替代，系统额度编辑器 Client 下拉含 Antigravity。v0.7.5 直升、经 v0.9.0 不编辑、经 v0.9.0 只改主端三条隔离路径未执行，第四条隔离新卡升级路径未证明。编辑器没有「无」选项，以及保存、退出写回、双语、重载和重启后的对照回读均未证明。详见[小组件任务 4](../macos-widget-readability/tasks.md#isolated-widget-acceptance)。 |
+| 10 | 按用户决定以真机结果关闭，隔离矩阵未执行 | 2026-12-17 用户确认以真机 v0.9.0-rc.4 → v0.10.0-rc.1 观察替代，系统额度编辑器 Client 下拉含 Antigravity。v0.7.5 直升、经 v0.9.0 不编辑、经 v0.9.0 只改主端三条隔离路径未执行，第四条隔离新卡升级路径未证明。编辑器没有「无」选项，以及保存、退出写回、双语、重载和重启后的对照回读均未证明。详见[小组件任务 4](../../archive/topics/macos-widget-readability/tasks.md#isolated-widget-acceptance)。 |
 | 11 | 已验证部分范围 | 组合通过完整累计区间去重，但组合记录未单列各切分的 2U 结果或行计数。[成员回归](../../archive/fixes/codex-rollout-chunk-parity.md)及发布提交定向仓库用例的 600 对照、原生行忽略计数通过；额外合成顺序探针出现反例，生产可达性未证实，不能据此认定真实缺陷或记整项通过。详见下文。矛盾的 Guardian 证据不在本版。 |
 | 12 | 不适用 | 2026-12-14 用户停止 `widget-intent-diagnostics`，无单独诊断验收。系统编辑器检查归第 10 项。 |
 | 13 | 已验证，旧版拒绝采用替代验证 | 组合通过残片收敛、两库独立性、快照兼容、扫描提示及迁移恢复检查。隔离备份可恢复仅在 WAL 中的记录，源库及 WAL 摘要不变，缺库时未新建库或侧文件。旧版拒绝新库由 v0.9.0 库测试验证，未启动旧 CLI 或遍历其他历史构建的证明。RC 真机完成 40 → 41。 |
@@ -159,7 +159,7 @@ scripts/run-go-test.sh -p=1 ./cmd/agentdeck -run '^(TestPriceStatusFreshnessSpec
 
 同一提交的 [Actions 发布预检 macOS job](https://github.com/kitdine/agent-deck/actions/runs/50096725033/job/154591366601) 在 macOS 26、Xcode 26.6 运行 `make test-macos-app` 与 `make check-widget-sandbox`：Shared 286 项、App 485 项（4 项跳过）、Widget 118 项，均零失败，静态沙盒检查 PASS。App 的两个 `SettingsRestartAcceptanceTests` 阶段随后在独立 test-host 调用通过；`MenuBarPanelTests.testPrototypeCaseRenderings` 因未设置输出环境变量跳过，`SchemaSignalAcceptanceTests.testSchemaSignalNativeMatrix` 为 opt-in 而跳过。自动化包括同一 v1 发布的文件写读、计价和时效投影，以及 12 个客户端与期间的预制 Go 结果夹具；后者使用模拟 reader，其同代断言是会话数。原生视图渲染使用测试画布，extra-large 尺寸为合成尺寸；静态沙盒检查不证明运行时沙盒。上述自动化不证明真实系统 WidgetKit 卡面或三端计价对账。
 
-用户已确认的四项真机观察及其边界见[小组件任务记录](../macos-widget-readability/tasks.md#2026-12-17-实机结果与收口边界)。未留存同一次 envelope、发布器输入、Group 摘要与系统卡面之间的关联及 CLI、菜单栏和 Widget 的同屏逐项读数；这些补证不改变第 3 项或小组件任务 4、5 的验收状态。
+用户已确认的四项真机观察及其边界见[小组件任务记录](../../archive/topics/macos-widget-readability/tasks.md#2026-12-17-实机结果与收口边界)。未留存同一次 envelope、发布器输入、Group 摘要与系统卡面之间的关联及 CLI、菜单栏和 Widget 的同屏逐项读数；第 3 项保留部分验证结论。小组件专题按用户确认的实机范围关闭。
 
 ### 第 8、11 项发布提交定向补证
 
@@ -223,7 +223,7 @@ scripts/run-go-test.sh ./internal/session -run '^TestAntigravityReadBytesMeasure
 本节开头的小组件共同要求没有在 RC 上逐类执行，各类依据如下。
 
 - **有成员依据**：窗口名、数值、轨道、缺数、部分计价、中英文、长标签和明暗
-  外观由[小组件专题](../macos-widget-readability/tasks.md)前三项任务的自动化与
+  外观由[小组件专题](../../archive/topics/macos-widget-readability/tasks.md)前三项任务的自动化与
   已有评审覆盖，依据是隔离投影与渲染，不是真实桌面卡面。
 - **RC 真机由用户确认**：额度编辑器 Client 下拉含 Antigravity，Trust 中号和
   大号的计价说明，两种超大号卡片的排版，卡面没有隐私内容。
@@ -232,7 +232,7 @@ scripts/run-go-test.sh ./internal/session -run '^TestAntigravityReadBytesMeasure
   外观的实机呈现。
 - **不验收**：辅助功能可读性按用户决定永久排除。
 
-稳定规格的同步见小组件任务 5，其完整收口的评审与门禁仍缺。
+小组件任务 5 已完成稳定规格复核。未执行的实机细项按原状保留。
 
 ## 升级与发布结果
 
@@ -261,7 +261,7 @@ scripts/run-go-test.sh ./internal/session -run '^TestAntigravityReadBytesMeasure
 ### 记录归档边界
 
 会话树、ACP 来源、Antigravity 残片和计价四个专题已于 2026-12-16 归档。
-小组件任务 4 与任务 5 的完整收口仍缺评审和门禁依据。下列修复已随本版发布，
+小组件专题按用户确认的真机验收范围于 2026-12-19 关闭并归档。下列修复已随本版发布，
 各自末轮均为 PASS，交付状态上的门禁依据齐全，已于 2026-12-17 完成证据收尾并
 按[修复记录规则](../../documentation-workflow.md#fix-records)归档。
 
