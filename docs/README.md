@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-07-14
-updated: 2026-12-17
+updated: 2026-12-19
 ---
 
 # AgentDeck Documentation
@@ -15,7 +15,6 @@ the source of truth when they disagree with documentation.
 | Need | Authority |
 | --- | --- |
 | Integrated project and release state | [Project Status](status.md) |
-| Published v0.10.0 and its RC | [Joint acceptance and release record](topics/v0-10-0-contract/tasks.md#联合验收结果) |
 | Unmerged topic progress and cross-worktree handoff | The selected worktree's `docs/topics/<topic>/tasks.md` and [Beads](../.agent-instructions/beads.md) |
 | Issues, actionable candidates, deferred work, and version-planning direction | [Beads](../.agent-instructions/beads.md#lane-b-and-lane-c-in-beads) |
 | Withdrawn directions and standing product principles | [CLI Design](specs/cli-design.md#withdrawn-directions-and-standing-principles) |

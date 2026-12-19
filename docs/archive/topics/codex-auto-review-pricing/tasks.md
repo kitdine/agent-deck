@@ -20,8 +20,10 @@ updated: 2026-12-16
 提交 `74a7ed71f09b885bb22c90ca5d04b871cbc908f5` 的专题完成证据门禁为 `VERIFIED`，
 覆盖 `tasks`、`contracts` 和 `suite`。GitHub Actions 运行 49797504435 第 5 次尝试的所有作业均通过。
 
-真实 WidgetKit 中计价说明的显示尚未验收，由 [v0.10.0 版本契约](../../../topics/v0-10-0-contract/tasks.md#联合验收)
-在 RC 候选上核对。以下保留专题执行时的设计、任务及验收范围。
+本专题归档时，真实 WidgetKit 计价说明留给 RC 核对。2026-12-17 用户确认
+中号和大号 Trust 卡的计价说明正常。三端同数据对账的范围见
+[v0.10.0 联合验收结果](../v0-10-0-contract/tasks.md#联合验收结果)。
+以下保留专题执行时的设计、任务及验收范围。
 
 ## Documents
 
