@@ -31,8 +31,10 @@ rg -Fq 'AppGroupSnapshotBytes.readBounded' "$widget/WidgetSnapshot.swift"
 rg -Fq 'one-minute refresh interval' "$design"
 rg -Uq '^The sandboxed WidgetKit extension registers six kinds and 17 kind/size\ncombinations\.' "$design"
 rg -Fq '扩展声明六种小组件、17 种卡片与尺寸组合' "$manual"
-rg -Fq 'VoiceOver remain part of RC host acceptance.' "$design"
-rg -Fq 'VoiceOver 仍留到 RC 实机验收。' "$manual"
+rg -Uq 'the\s+operator\s+confirmed\s+that\s+the\s+Quota\s+Client\s+menu\s+included\s+Antigravity' "$design"
+rg -Uq 'did\s+not\s+establish\s+how\s+every\s+saved\s+selection\s+survives\s+an\s+upgrade\s+or\s+when\s+WidgetKit\s+will\s+refresh\s+a\s+card' "$design"
+rg -Uq '实机确认额度卡的\s+Client\s+下拉列表\s*包含\s+Antigravity' "$manual"
+rg -Uq '其他旧版升级路径没有实测，\s*旧卡的选择以系统实际返回的配置为准' "$manual"
 if rg -Fq 'macOS approves both host and Widget container access' "$design"; then
   echo "stable design overclaims installed Widget acceptance" >&2
   exit 1

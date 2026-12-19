@@ -1,8 +1,8 @@
 // macos-widget-readability：对照板的出图与检查。
-//   node tools/widget-readability.mjs            出图，并写 checks.json 与 manifest.json
+//   node tools/widget-readability.mjs            出图到仓库的 output/widget-readability/，并写 checks.json 与 manifest.json
 //   node tools/widget-readability.mjs --check    只检查，不写文件
 //   node tools/widget-readability.mjs --only '^quota'   只跑匹配的条目
-//   node tools/widget-readability.mjs --out <dir>      全部截图出到别处（入库目录只留 KEEP 里的那些）
+//   node tools/widget-readability.mjs --out <dir>      将所选条目的全部截图写到指定目录
 // 先 npm run build:single。用系统 Chrome（CHROME 可改路径），没有其他依赖。
 // 量到的是 Chrome 对网页原型的渲染结果：不是 macOS 原生画布，也不是真实宿主或系统编辑器。
 import { spawn } from "node:child_process";
@@ -21,7 +21,7 @@ const args = process.argv.slice(2);
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
 const checkOnly = args.includes("--check");
 const only = option("--only") && new RegExp(option("--only"));
-const out = resolve(option("--out") ?? join(repo, "docs/topics/macos-widget-readability/ux/prototype/widget"));
+const out = resolve(option("--out") ?? join(repo, "output", "widget-readability"));
 const preview = join(root, "preview.html");
 if (!existsSync(preview)) {
   console.error("missing preview.html — run npm run build:single first");
@@ -29,7 +29,7 @@ if (!existsSync(preview)) {
 }
 
 const REAL = ["codex", "claude", "antigravity"];
-// 入库的截图。其余条目照样载入并检查，量到的数字都在 checks.json 里；要看图用 --out 出到别处。
+// 默认只保存归档标本选用的截图。其余条目照样载入并检查，使用 --out 可保存全部截图。
 const KEEP = new Set([
   "quota-daily-zh-light", "quota-counts-zh-light", "quota-states-en-light", "quota-tiny-zh-light-mono",
   "quota-identity-en-light", "quota-identity-zh-dark", "quota-config-nonePrimary-zh-light",

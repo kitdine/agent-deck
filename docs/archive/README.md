@@ -5,14 +5,18 @@ created: 2026-07-22
 
 # Archived Documents
 
-Last updated: 2026-12-16
+Last updated: 2026-12-19
+
+## 2026-12-19 widget acceptance
+
+- [macos-widget-readability](topics/macos-widget-readability/tasks.md) shipped in v0.10.0 through PR #135. The operator accepted the four on-device checks and closed the topic. The record lists the unexecuted checks.
 
 ## 2026-12-16 retirement of integrated v0.10.0 topics
 
 - [antigravity-t3-acp-source](topics/antigravity-t3-acp-source/tasks.md) added T3 Code Antigravity sources in PR #133 at `1d5eb399`.
 - [codex-session-tree-attribution](topics/codex-session-tree-attribution/tasks.md) integrated Codex request attribution and session trees in PR #134 at `6355a28b`.
 - [antigravity-torn-proof](topics/antigravity-torn-proof/tasks.md) integrated Antigravity log recovery, core schema 41 and the current scan notice in PR #147 at `8ade95c9`.
-- [codex-auto-review-pricing](topics/codex-auto-review-pricing/tasks.md) integrated model identity and price catalog freshness in PR #148 at `bb438fd6`. The v0.10.0 contract retains the pending RC check of pricing explanations in WidgetKit.
+- [codex-auto-review-pricing](topics/codex-auto-review-pricing/tasks.md) integrated model identity and price catalog freshness in PR #148 at `bb438fd6`. The operator confirmed the Medium and Large Trust pricing notes on the RC.
 
 ## 2026-12-09 retirement: v0.9.0 delivered topics and fix records
 

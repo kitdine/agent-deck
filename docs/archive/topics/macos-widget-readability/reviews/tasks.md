@@ -1,3 +1,10 @@
+---
+status: historical
+retired: 2026-12-19
+topic: macos-widget-readability
+subject: tasks
+---
+
 # macOS 小组件可读性与超大号布局 · 任务拆分评审
 
 ## Round 1 — 2026-12-10

@@ -1,5 +1,5 @@
 // macos-widget-readability：候选版式的纯逻辑。没有 DOM 依赖，`node --test src/readability.test.js` 可直接验证。
-// 规则出处：docs/topics/macos-widget-readability/requirements.md 第 2、4、6、7、9 条。
+// 规则出处：docs/archive/topics/macos-widget-readability/requirements.md 第 2、4、6、7、9 条。
 
 export const REAL_CLIENTS = ["codex", "claude", "antigravity"];
 export const isRealClient = (value) => REAL_CLIENTS.includes(value);

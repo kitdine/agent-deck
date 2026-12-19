@@ -1,3 +1,10 @@
+---
+status: historical
+retired: 2026-12-19
+topic: macos-widget-readability
+subject: usage-readability
+---
+
 # 四种既有用量卡的原生实现评审
 
 ## Round 1 — 2026-12-10
