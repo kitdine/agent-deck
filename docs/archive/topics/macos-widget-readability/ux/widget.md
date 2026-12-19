@@ -42,7 +42,16 @@ updated: 2026-12-10
 | `usage`、`usage-partial`、`usage-unavailable` | 四类用量卡三个尺寸、覆盖无分母与真实 0%、极小覆盖、数据不可用 | 用量卡的字号、条与时段 |
 | `usage-edge` | 无活动、仅一天活跃、token 并列与金额并列、极小模型与分项占比、无估价 | 走势图取值、峰值日期和微量提示 |
 
-合成截图与校验摘要见 [标本清单](prototype/widget/manifest.json) 和 [检查结果](prototype/widget/checks.json)。
+合成截图与[检查结果](prototype/widget/checks.json)的归档路径见[归档校验清单](prototype/widget.sha256)。
+在仓库根目录运行以下命令可核对 32 张截图和一份检查结果。
+
+```sh
+shasum -a 256 -c docs/archive/topics/macos-widget-readability/ux/prototype/widget.sha256
+```
+
+[原始标本清单](prototype/widget/manifest.json)保留生成时的路径与摘要。
+全部 48 项（含 15 项原型输入）均按[提交 `5cc9a67d`](https://github.com/kitdine/agent-deck/tree/5cc9a67d42442e6abfc4de8d15ca383028a0759e)
+的仓库根目录解析。当前分支的原型源码已有后续修改。
 
 ## 2. 通用规则
 
