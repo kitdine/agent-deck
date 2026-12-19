@@ -23,7 +23,7 @@ The release includes T3 Code Antigravity sources (PR #133),
 Codex session trees (PR #134), macOS Widget readability and Client
 comparison (PR #135), Antigravity log recovery and core schema 41
 (PR #147), and pricing identity and catalog freshness (PR #148).
-The [version contract](topics/v0-10-0-contract/tasks.md#联合验收结果)
+The [version contract](archive/topics/v0-10-0-contract/tasks.md#联合验收结果)
 records the checks, substitutions, exclusions and remaining evidence gaps.
 
 The [ACP source](archive/topics/antigravity-t3-acp-source/tasks.md),
@@ -34,8 +34,11 @@ retired on 2026-12-16. On 2026-12-17 the operator confirmed the Quota
 Client menu included Antigravity after upgrading from v0.9.0-rc.4 to
 v0.10.0-rc.1, checked Medium and Large Trust explanations and both
 Extra Large layouts, and saw no private content. The [Widget readability
-topic](archive/topics/macos-widget-readability/tasks.md) closed on 2026-12-19 at the operator's request. The version contract and its separate checks
-remain active.
+topic](archive/topics/macos-widget-readability/tasks.md) closed on 2026-12-19
+at the operator's request. The version contract was archived the same day.
+The cross-surface pricing check had partial coverage. Two synthetic Codex
+record sequences exceeded the expected total, and it remains unknown
+whether production logs contain those sequences.
 
 On 2026-12-14 the operator discontinued the separate Widget intent
 diagnostics proposal. PR #138 was also dropped by operator decision.

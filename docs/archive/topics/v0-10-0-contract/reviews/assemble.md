@@ -1,5 +1,6 @@
 ---
-status: active
+status: historical
+retired: 2026-12-19
 topic: v0-10-0-contract
 subject: assemble
 ---
@@ -564,4 +565,4 @@ Codex gpt-6.3-astra medium 先对 `5885ea5e2697b89ff02876f822bceea1518e466a` 相
 装配任务至此完成。RC 上的小组件验收、发布说明定稿与发布由 `v0-10-0-contract` 任务承接，RC 与正式发布须另行授权。
 
 2026-12-17 路径更正：上文所引 `docs/fixes/go-race-linux-shards.md` 已归档为
-[Go 竞态分片修复记录](../../../archive/fixes/go-race-linux-shards.md)，第 8、9 轮内容未改。
+[Go 竞态分片修复记录](../../../fixes/go-race-linux-shards.md)，第 8、9 轮内容未改。

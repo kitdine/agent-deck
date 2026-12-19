@@ -1,5 +1,6 @@
 ---
-status: active
+status: historical
+retired: 2026-12-19
 topic: v0-10-0-contract
 subject: tasks.md
 ---

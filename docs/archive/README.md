@@ -7,7 +7,9 @@ created: 2026-07-22
 
 Last updated: 2026-12-19
 
-## 2026-12-19 widget acceptance
+## 2026-12-19 v0.10.0 contract and widget acceptance
+
+- [v0.10.0 contract](topics/v0-10-0-contract/tasks.md) records the release, integrated members and outcomes of the 13 joint checks, including the unmet synthetic counting criterion.
 
 - [macos-widget-readability](topics/macos-widget-readability/tasks.md) shipped in v0.10.0 through PR #135. The operator accepted the four on-device checks and closed the topic. The record lists the unexecuted checks.
 
