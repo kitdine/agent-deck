@@ -90,7 +90,7 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource, coo
 	p.state.session = src.Native.Summary.ID
 	priorKey, priorClass, priorIntent := decodeAntigravityCursor(checkpoint.turn)
 	cursorKey := src.Native.SessionCursorKey(priorKey)
-	reuse := !p.forceRebuild && priorKey == cursorKey && checkpoint.parserVersion == ParserVersion &&
+	reuse := !p.forceRebuild && priorKey == cursorKey && checkpoint.parserVersion == currentUsageRevision(entry.Client) &&
 		checkpoint.changed >= 0 && entry.Size >= checkpoint.size
 	if reuse && checkpoint.identity == entry.Identity && checkpoint.size == entry.Size &&
 		checkpoint.modified == entry.ModifiedAt && checkpoint.changed == entry.ChangedAt {
