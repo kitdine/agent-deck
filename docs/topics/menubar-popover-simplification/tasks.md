@@ -22,7 +22,7 @@ updated: 2026-12-19
 | Task | Dev | Review |
 | --- | --- | --- |
 | 1. `prototype-catalog-cleanup` | [x] | [x] |
-| 2. `fixed-native-width` | [ ] | [ ] |
+| 2. `fixed-native-width` | [x] | [x] |
 | 3. `health-only-footer` | [ ] | [ ] |
 | 4. `refresh-entry-regression` | [ ] | [ ] |
 | 5. `native-acceptance` | [ ] | [ ] |
