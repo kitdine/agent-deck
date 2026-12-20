@@ -267,11 +267,26 @@ labeled as examples.
   `~/.agentdeck/credential.key`, `~/.codex/config.toml`, and
   `~/.claude/settings.json`. The optional watcher is foreground-only.
 - Allowed connectivity / 允许的连接方式: Normal AgentDeck product commands and
-  automated product tests require no network. Only an explicit `agentdeck usage price update` downloads the
-  configured public price catalog, and the desktop app may check for a newer
-  stable release when that check is explicitly enabled; it defaults off, sends
-  no local state, and only opens the official release page. Provider hosts are
-  consumed by Codex or Claude, not probed by AgentDeck.
+  automated product tests require no network. Only an explicit
+  `agentdeck usage price update` downloads the configured public price catalog,
+  and official release builds of the desktop app may use Sparkle 2 to check for,
+  download, and install stable releases. Update requests require user consent
+  from one of three sources: Sparkle's standard prompt on the second launch, the
+  automatic-check toggle in Settings, or the user explicitly clicking "Check for
+  Updates…". The first two consent to scheduled automatic checks; the third
+  consents only to that single check (and downloading the referenced ZIP if the
+  user then chooses to install in Sparkle's standard window), does not change
+  the automatic-check setting, does not authorize future automatic checks, and
+  leaves an unanswered second-launch prompt to appear as usual. Without such
+  consent, no update request is sent. Production builds request only
+  `appcast.xml` from this repository's GitHub Releases and the final ZIP
+  referenced for that tag (release notes are embedded, with no external
+  release-notes request); system profiling is disabled, no AgentDeck state is
+  sent, and automatic download-and-install defaults off. Debug builds, local
+  builds, and ordinary automated tests include no updater; isolated
+  acceptance-only builds may target only the local loopback feed and test
+  archive started by the acceptance script. Provider hosts are consumed by Codex
+  or Claude, not probed by AgentDeck.
 - Prohibited exposure / 禁止的暴露方式: Normal product operations must not add
   listening ports or alter host network configuration. Explicitly authorized
   local development/test servers must stay scoped and loopback-bound; they do
