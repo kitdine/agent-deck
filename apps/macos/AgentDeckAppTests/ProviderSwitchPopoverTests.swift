@@ -287,6 +287,30 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 		XCTAssertNil(model.pendingConfirmation)
 	}
 
+	func testOpenBrowseAndReturnDoNotRequestDataOrQuota() async throws {
+		let host = StubDesktopHost(behavior: .envelope(snapshot()))
+		let process = RefreshEntryProcess()
+		let model = await makeModel(host: host, quotaRefresher: try process.runner())
+		await model.coordinator.refresh(manualQuota: false)
+		let popover = try Fixture(model: model)
+		defer { popover.close() }
+		try popover.show()
+		try await popover.press(id: "health.entry")
+		try await popover.waitForText(t(DesktopCopy.healthBack))
+		try await popover.press(id: "provider-picker.entry")
+		try await popover.press(label: "Claude")
+		try await popover.waitForText("trusted-claude")
+		try await popover.press(label: t(DesktopCopy.panelUsage))
+		try await popover.waitForText(t(DesktopCopy.healthBack))
+		try await popover.press(label: t(DesktopCopy.healthBack))
+		try await wait { !model.showsHealthDetail && popover.has(id: "provider-picker.entry") }
+		popover.controller.closePopover()
+		try popover.show()
+		try await wait { popover.has(id: "health.entry") }
+		try await process.check([.periodic])
+		XCTAssertEqual(host.refreshCount, 1)
+	}
+
 	func testWarningHealthAndMultipleTargetsSurvivePickerReturn() async throws {
 		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope(
 			health: WireFixture.warningHealth, candidates: [WireFixture.multiTargetCandidate])))

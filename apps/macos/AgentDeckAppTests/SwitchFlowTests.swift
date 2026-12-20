@@ -36,13 +36,21 @@ final class SwitchFlowTests: XCTestCase {
 	}
 
 	func testConfirmationUsesExactlyTheResolvedOption() async throws {
-		let (model, transport, host) = await makeReadyModel(outcome: .succeeded)
+		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
+		let transport = StubSwitchTransport(outcome: .succeeded)
+		let process = RefreshEntryProcess()
+		let model = await makeModel(host: host, transport: transport, quotaRefresher: try process.runner())
+		await model.coordinator.refresh(manualQuota: false)
 		try selectReadyTarget(model)
 		host.behavior = .envelope(WireFixture.envelope(routes: [ProviderPickerFixture.route("aigocode", client: "codex", via: true)]))
 		let refreshesBefore = host.refreshCount
 		model.confirmSwitch()
-		await Task.yield()
-		try? await Task.sleep(for: .milliseconds(200))
+		let deadline = ContinuousClock.now + .seconds(10)
+		while model.switchController.state != .idle {
+			guard ContinuousClock.now < deadline else { throw HelperExecutionError.timedOut }
+			await Task.yield()
+		}
+		try await process.check([.periodic, .legacy])
 
 		let recorded = await transport.recordedTargets()
 		XCTAssertEqual(recorded.count, 1)

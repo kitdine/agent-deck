@@ -3,7 +3,134 @@ import SwiftUI
 import Vision
 import XCTest
 @testable import AgentDeck
-@testable import AgentDeckShared
+@_spi(DesktopApp) @testable import AgentDeckShared
+
+/// Keep the production flag encoder. Only the transport is replaced, so a
+/// manual/legacy mix-up cannot hide behind a Boolean mock.
+actor RefreshEntryProcess: EmbeddedHelperProcess {
+	private(set) var commands: [[String]] = []
+
+	func run(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration) async throws -> HelperProcessOutput {
+		if arguments == ["desktop", "state-location", "--format", "json"] {
+			let location: [String: Any] = ["installed": false, "state_root": try XCTUnwrap(environment["HOME"]) + "/state"]
+			return HelperProcessOutput(exitStatus: 0, stdout: try JSONSerialization.data(withJSONObject: [
+				"schema_version": 1, "command": "desktop.state-location", "partial": false, "data": location,
+			]))
+		}
+		commands.append(arguments)
+		return HelperProcessOutput(exitStatus: 0, stdout: Data(#"{"data":{"gate_reasons":{},"alerts":[]}}"#.utf8))
+	}
+
+	nonisolated func runner() throws -> EmbeddedHelperRunner {
+		let home = try XCTUnwrap(ProcessInfo.processInfo.environment["AGENTDECK_TEST_HOME"])
+		return EmbeddedHelperRunner(appBundleURL: Bundle.main.bundleURL, process: self, environment: ["HOME": home],
+			ownershipSession: NativeOwnershipSession(accountHome: { URL(fileURLWithPath: home) }))
+	}
+
+	enum Request: String, Sendable {
+		case periodic = ""
+		case legacy = "--legacy-manual"
+		case explicit = "--manual"
+	}
+
+	func check(_ expected: [Request], file: StaticString = #filePath, line: UInt = #line) async throws {
+		let observed = commands
+		let refresh = ["--format", "json", "desktop", "quota-refresh"]
+		let read = ["--format", "json", "quota"]
+		let expectedCommands = expected.flatMap { [refresh + ($0 == .periodic ? [] : [$0.rawValue]), read] }
+		// A UI action may have enqueued its refresh on the main actor just
+		// before this check. Include commands arriving during peer replay.
+		defer { XCTAssertEqual(commands, expectedCommands, file: file, line: line) }
+		guard observed == expectedCommands, !observed.isEmpty else { return }
+
+		// The native harness supplies a separately built agentdeck_acceptance
+		// peer. Never launch the app's product helper against an account home.
+		let root = try XCTUnwrap(ProcessInfo.processInfo.environment["AGENTDECK_NATIVE_FIXTURE_ROOT"],
+			"Supply the isolated acceptance helper built by scripts/test-macos-app.sh")
+		let base = URL(fileURLWithPath: root, isDirectory: true)
+		guard root.wholeMatch(of: #//private/tmp/agentdeck-macos-xctest\.[A-Za-z0-9]{6}/#) != nil,
+			try base.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false
+		else { throw HelperExecutionError.launchFailed }
+		let helper = base.appendingPathComponent("AgentDeck.app/Contents/Helpers/agentdeck")
+		let home = base.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		let fm = FileManager.default
+		try fm.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+		defer { try? fm.removeItem(at: home) }
+		for path in ["bin", "account", ".claude", ".gemini/antigravity-cli"] {
+			try fm.createDirectory(at: home.appendingPathComponent(path), withIntermediateDirectories: true)
+		}
+		for path in [".claude/settings.json", ".gemini/antigravity-cli/settings.json"] {
+			try Data("{}".utf8).write(to: home.appendingPathComponent(path))
+		}
+		let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+			.deletingLastPathComponent().deletingLastPathComponent()
+		try fm.copyItem(at: repo.appendingPathComponent("internal/quota/testdata/antigravity/usage-1.5.26.json"),
+			to: home.appendingPathComponent("usage.json"))
+		let scripts = [
+			"claude": #"""
+			#!/bin/sh
+			printf '%s\n' "$*" >> "$HOME/claude.log"
+			case "$*" in
+			'auth status --json') echo '{"loggedIn":false}' ;;
+			'-p /usage') echo 'Current session: 80% used · resets Sep 9 at 1:50am (America/Los_Angeles)' ;;
+			*) exit 19 ;;
+			esac
+			"""#,
+			"agy": #"""
+			#!/bin/sh
+			printf '%s\n' "$*" >> "$HOME/agy.log"
+			case "$*" in
+			--version) echo '1.5.26' ;;
+			'usage --json') /bin/cat "$HOME/usage.json" ;;
+			*) exit 19 ;;
+			esac
+			"""#,
+		]
+		for (name, script) in scripts {
+			let path = home.appendingPathComponent("bin/" + name)
+			try Data(script.utf8).write(to: path)
+			try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
+		}
+		let environment = ["HOME": home.path, "PATH": home.appendingPathComponent("bin").path,
+			"AGENTDECK_ACCEPTANCE_ACCOUNT_HOME": home.appendingPathComponent("account").path]
+		func execute(_ args: [String]) async throws {
+			let output = try await FoundationEmbeddedHelperProcess().run(executableURL: helper,
+				arguments: ["--state-dir", home.appendingPathComponent("state").path] + args,
+				environment: environment, timeout: .seconds(15))
+			XCTAssertEqual(output.exitStatus, 0, "\(args)", file: file, line: line)
+		}
+		try await execute(["--format", "json", "provider", "use", "official", "--client", "claude", "--no-shell-setup"])
+		let settings = ["--format", "json", "desktop", "quota-settings", "--clients", "claude,antigravity", "--reading"]
+		try await execute(settings + ["on"])
+		for name in scripts.keys { try Data().write(to: home.appendingPathComponent(name + ".log")) }
+		func checkCalls(_ claude: [String], _ agy: [String]) throws {
+			for (client, wanted) in [("claude", claude), ("agy", agy)] {
+				let log = home.appendingPathComponent(client + ".log")
+				let calls = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map(String.init)
+				print("Refresh entry client \(client) calls \(calls)")
+				XCTAssertEqual(calls, wanted, client, file: file, line: line)
+				try Data().write(to: log)
+			}
+		}
+		var agyDue = true
+		for (index, request) in expected.enumerated() {
+			try await execute(observed[index * 2])
+			try await execute(observed[index * 2 + 1])
+			let claude = request != .periodic || index == 0 ? ["auth status --json", "-p /usage"] : []
+			var agy: [String] = []
+			if request == .explicit || (request == .periodic && agyDue) {
+				if agyDue { agy.append("--version") }
+				agy.append("usage --json")
+				agyDue = false
+			}
+			try checkCalls(claude, agy)
+		}
+		try await execute(settings + ["off"])
+		try await execute(refresh + ["--manual"])
+		try checkCalls([], [])
+		print("Refresh entry replay \(file):\(line) \(expected.map(\.rawValue))")
+	}
+}
 
 private actor ChromeQuotaModeRecorder: DesktopQuotaRefreshing {
 	private(set) var modes: [String] = []
@@ -418,6 +545,116 @@ final class MenuBarChromeTests: XCTestCase {
 			if let result = findRefreshButton(in: child) { return result }
 		}
 		return nil
+	}
+
+	func testPeriodicChecksShareCadenceAndOrdinaryRequestsCannotCreateButtonAuthority() async throws {
+		let process = RefreshEntryProcess()
+		let host = StubDesktopHost(behavior: .suspendedEnvelope(WireFixture.envelope()))
+		let suite = "AgentDeck.RefreshEntry.\(UUID().uuidString)"
+		let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+		defer { defaults.removePersistentDomain(forName: suite) }
+		let preferences = DesktopPreferences(defaults: defaults, registrar: StubLoginItemRegistrar())
+		preferences.quotaProbeEnabled = false
+		let model = await makeModel(host: host, preferences: preferences, quotaRefresher: try process.runner())
+		let coordinator = model.coordinator
+		let driver = DesktopRefreshPeriodicDriver(coordinator: coordinator)
+		let startup = Task { await coordinator.requestFullRefresh(trigger: .startup) }
+		let deadline = ContinuousClock.now + .seconds(10)
+		while host.refreshCount == 0 {
+			guard ContinuousClock.now < deadline else { throw HelperExecutionError.timedOut }
+			await Task.yield()
+		}
+		host.behavior = .envelope(WireFixture.envelope())
+		// The snapshot is suspended after its quota phase. Enqueue all joiners
+		// before releasing it, including repeated requests from the same source.
+		let triggers: [DesktopFullRefreshTrigger] = [.wake, .sourceChange, .manual, .keyboardRefresh, .providerSwitch, .manual]
+		let entered = expectation(description: "all ordinary callers entered the main-actor coordinator")
+		entered.expectedFulfillmentCount = triggers.count
+		let requests = triggers.map { trigger in
+			Task {
+				entered.fulfill()
+				await coordinator.requestFullRefresh(trigger: trigger)
+			}
+		}
+		await fulfillment(of: [entered], timeout: 10)
+		host.resume()
+		await startup.value
+		for request in requests { await request.value }
+		XCTAssertEqual(host.refreshCount, 2)
+		let beforeTicks = await process.commands
+		var elapsed = Duration.zero
+		var checks: [Duration] = []
+		await driver.runQuotaSchedule(sleep: { interval in
+			guard checks.count < 2 else { throw CancellationError() }
+			if checks.count == 1 {
+				// Observe the disabled tick before a second tick could join its work.
+				XCTAssertFalse(driver.hasActiveQuotaRequest)
+				await driver.waitForQuotaIdle()
+				let afterDisabled = await process.commands
+				XCTAssertEqual(afterDisabled, beforeTicks)
+				preferences.quotaProbeEnabled = true
+			}
+			elapsed += interval
+		}, preferences: {
+			checks.append(elapsed)
+			return preferences
+		})
+		XCTAssertEqual(checks, [.seconds(30), .seconds(60)])
+		await driver.waitForQuotaIdle()
+		XCTAssertEqual(host.refreshCount, 2, "the 30-second quota check must not scan")
+		try await process.check([.periodic, .legacy, .periodic])
+	}
+
+	func testKeyboardAndNativeRefreshActionsKeepTheirQuotaAuthorityOnRetry() async throws {
+		let process = RefreshEntryProcess()
+		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
+		let model = await makeModel(host: host, quotaRefresher: try process.runner())
+		await model.coordinator.requestFullRefresh(trigger: .startup)
+		let popover = try ProviderSwitchPopoverTests.Fixture(model: model)
+		defer { popover.close() }
+		try popover.show()
+		let button = try XCTUnwrap(findRefreshButton(in: popover.hosting))
+		let window = try XCTUnwrap(button.window)
+		func clickPointer() throws {
+			let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+			func event(_ type: NSEvent.EventType) throws -> NSEvent {
+				try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+					timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+					context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+			}
+			let down = try event(.leftMouseDown)
+			NSApp.postEvent(try event(.leftMouseUp), atStart: true)
+			button.mouseDown(with: down)
+		}
+		func activate(failing: Bool, _ action: () throws -> Void) async throws {
+			let before = host.refreshCount
+			host.behavior = failing ? .failure(HelperExecutionError.timedOut) : .envelope(WireFixture.envelope())
+			try action()
+			let deadline = ContinuousClock.now + .seconds(10)
+			while host.refreshCount == before || model.isRefreshing || !button.isEnabled {
+				guard ContinuousClock.now < deadline else { throw HelperExecutionError.timedOut }
+				await Task.yield()
+			}
+			popover.hosting.layoutSubtreeIfNeeded()
+			XCTAssertEqual(host.refreshCount, before + 1)
+			XCTAssertTrue(findRefreshButton(in: popover.hosting) === button)
+			XCTAssertEqual(button.title.trimmingCharacters(in: .whitespaces), failing ? t(DesktopCopy.retry) : "")
+		}
+
+		let menu = try XCTUnwrap(NSApp.mainMenu?.items.first?.submenu)
+		let shortcut = try XCTUnwrap(menu.items.first { $0.keyEquivalent == "r" })
+		XCTAssertEqual(shortcut.keyEquivalentModifierMask, .command)
+		let action = try XCTUnwrap(shortcut.action)
+		XCTAssertEqual(action, NSSelectorFromString("keyboardRefresh"))
+		XCTAssertTrue(shortcut.target is MenuBarViewModel)
+		try await activate(failing: false) {
+			XCTAssertTrue(NSApp.sendAction(action, to: model, from: shortcut))
+		}
+		try await activate(failing: true) { button.performClick(nil) }
+		try await activate(failing: false) { button.performClick(nil) }
+		try await activate(failing: true, clickPointer)
+		try await activate(failing: false, clickPointer)
+		try await process.check([.periodic, .legacy, .legacy, .legacy, .explicit, .explicit])
 	}
 
 	func testNativeRefreshButtonSeparatesGenericActionFromAccessibilityPress() async throws {
