@@ -22,7 +22,8 @@ jobs:
       actions: read
       contents: write
     outputs:
-      macos_build_number: ${{ steps.preflight.outputs.macos_build_number }}
+      macos_build_number: ${{ steps.build-number.outputs.macos_build_number }}
+      latest: ${{ steps.publish.outputs.latest }}
     runs-on: macos-15
     steps:
       - name: Check out repository
@@ -43,7 +44,6 @@ jobs:
         # macos-15 runner image does not ship fish by default.
         run: brew install fish
       - name: Require successful release preflight
-        id: preflight
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -60,12 +60,24 @@ jobs:
           gh run download "$preflight_run_id" \
             --name "release-preflight-$GITHUB_SHA" \
             --dir "$evidence_dir"
-          macos_build_number=$(ruby scripts/release-preflight-manifest.rb verify \
+          ruby scripts/release-preflight-manifest.rb verify \
             "$evidence_dir" \
             "$GITHUB_REPOSITORY" \
             "$GITHUB_SHA" \
-            "$preflight_run_id" \
-            --build-number-only)
+            "$preflight_run_id"
+      - name: Resolve the desktop build number and require the production public key
+        id: build-number
+        run: |
+          set -euo pipefail
+          macos_build_number=$(bash scripts/macos-build-number.sh "$GITHUB_REF_NAME")
+          if [[ $GITHUB_REPOSITORY != kitdine/agent-deck ]]; then
+            echo "Publishing requires kitdine/agent-deck, the repository named by the production Sparkle feed." >&2
+            exit 1
+          fi
+          if [[ ! -s packaging/sparkle/public-ed-key.txt ]]; then
+            echo "M1a requires the production Sparkle public key before release." >&2
+            exit 1
+          fi
           echo "macos_build_number=$macos_build_number" >>"$GITHUB_OUTPUT"
       - name: Verify version-specific release artifacts
         # Pin archive names to the tag so they always match the files uploaded
@@ -83,15 +95,29 @@ jobs:
           bash scripts/release-notes-from-tag.sh \
             origin "$GITHUB_REF_NAME" "$GITHUB_SHA" "$RUNNER_TEMP/release-notes.md"
       - name: Publish GitHub Release
-        # A tag with a semver prerelease identifier (e.g. v0.1.0-rc.1) is
-        # published as a GitHub prerelease so it never displays as the
-        # repository's "Latest release" ahead of the stable tag it validates.
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          latest=false
           prerelease_flag=()
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
             prerelease_flag=(--prerelease)
+          else
+            latest=$(gh api --paginate --slurp "/repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              ruby -rjson -e '
+                stable = /\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z/
+                version = ->(tag) { stable.match(tag)&.captures&.map { |part| Integer(part, 10) } }
+                candidate = version.call(ARGV.fetch(0)) || abort("expected a stable release tag")
+                published = JSON.parse(STDIN.read).flatten(1).select do |release|
+                  !release.fetch("draft") && !release.fetch("prerelease") && release.fetch("published_at")
+                end
+                puts published.none? { |release|
+                  prior = version.call(release.fetch("tag_name"))
+                  prior && (prior <=> candidate) >= 0
+                }
+              ' "$GITHUB_REF_NAME")
           fi
           gh release create "$GITHUB_REF_NAME" \
             "dist/agentdeck_${GITHUB_REF_NAME}_darwin_arm64.tar.gz" \
@@ -100,7 +126,8 @@ jobs:
             --verify-tag \
             --title "AgentDeck $GITHUB_REF_NAME" \
             --notes-file "$RUNNER_TEMP/release-notes.md" \
-            "${prerelease_flag[@]}"
+            --latest="$latest" ${prerelease_flag[@]+"${prerelease_flag[@]}"}
+          echo "latest=$latest" >>"$GITHUB_OUTPUT"
 
   homebrew:
     if: >-
@@ -200,7 +227,56 @@ jobs:
           persist-credentials: false
       - name: Require an arm64 runner
         run: test "$(uname -m)" = arm64
+      - name: Classify desktop release assets
+        id: inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          appcast=true
+          if [[ "$RELEASE_TAG" == *-rc.* ]]; then
+            appcast=false
+          fi
+          echo "appcast=$appcast" >>"$GITHUB_OUTPUT"
+          release_id=$(gh api "/repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .id)
+          listing=$(gh api --paginate "/repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
+            --jq '.[].name')
+          expected=(
+            "AgentDeck_${RELEASE_TAG}_universal.dmg"
+            "AgentDeck_${RELEASE_TAG}_universal.zip"
+            "AgentDeck_${RELEASE_TAG}_desktop_checksums.txt"
+          )
+          if [[ $appcast == true ]]; then
+            expected+=(appcast.xml)
+          fi
+          existing=()
+          missing=()
+          for asset in "${expected[@]}"; do
+            if grep -Fxq -- "$asset" <<<"$listing"; then
+              existing+=("$asset")
+            else
+              missing+=("$asset")
+            fi
+          done
+          existing_names=${existing[*]:-}
+          missing_names=${missing[*]:-}
+          echo "existing=$existing_names" >>"$GITHUB_OUTPUT"
+          echo "missing=$missing_names" >>"$GITHUB_OUTPUT"
+          if [[ $appcast == false ]] && grep -Fixq appcast.xml <<<"$listing"; then
+            echo "RC contains an unexpected appcast. Existing: ${existing_names:-none} appcast.xml; missing: ${missing_names:-none}." >&2
+            exit 1
+          fi
+          if [[ -z $existing_names ]]; then
+            echo "mode=upload" >>"$GITHUB_OUTPUT"
+          elif [[ -z $missing_names ]]; then
+            echo "mode=reuse" >>"$GITHUB_OUTPUT"
+          else
+            echo "Partial desktop release. Existing: $existing_names; missing: $missing_names." >&2
+            echo "Delete all desktop assets for this tag, then rerun only the desktop job." >&2
+            exit 1
+          fi
       - name: Select the pinned Xcode
+        if: steps.inventory.outputs.mode == 'upload'
         run: |
           xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
           if [[ -z $xcode ]]; then
@@ -210,14 +286,17 @@ jobs:
           sudo xcode-select --switch "$xcode/Contents/Developer"
           xcodebuild -version
       - name: Set up Go
+        if: steps.inventory.outputs.mode == 'upload'
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
       - name: Build the universal desktop candidate
+        if: steps.inventory.outputs.mode == 'upload'
         # The helper inside the App is the same build the CLI archives ship, so
         # the App, the embedded helper, and the archives carry one identity.
         run: |
+          set -euo pipefail
           make build-macos-release \
             VERSION="$RELEASE_TAG" \
             COMMIT="$GITHUB_SHA" \
@@ -225,11 +304,13 @@ jobs:
             APP_VERSION="${RELEASE_TAG#v}" \
             APP_BUILD_NUMBER="${{ needs.release.outputs.macos_build_number }}"
       - name: Import the Developer ID certificate
+        if: steps.inventory.outputs.mode == 'upload'
         env:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
         run: |
+          set -euo pipefail
           # The certificate lives in a run-scoped keychain that the final step
           # deletes, so it never joins the runner's login keychain.
           keychain="$RUNNER_TEMP/agentdeck-signing.keychain-db"
@@ -245,12 +326,14 @@ jobs:
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
           rm -f "$certificate"
       - name: Store the notarization credential
+        if: steps.inventory.outputs.mode == 'upload'
         env:
           MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
           MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
           MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
           MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
         run: |
+          set -euo pipefail
           # notarytool has no --keychain-password; it writes into an already
           # unlocked keychain. The import step unlocked this one, but that
           # keychain carries `-lut 900`, so unlock it here too rather than
@@ -263,6 +346,7 @@ jobs:
             --password "$MACOS_NOTARY_PASSWORD" \
             --keychain "$RUNNER_TEMP/agentdeck-signing.keychain-db"
       - name: Sign, notarize, staple, and assess the desktop artifacts
+        if: steps.inventory.outputs.mode == 'upload'
         env:
           AGENTDECK_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           AGENTDECK_NOTARY_PROFILE: agentdeck-release
@@ -272,29 +356,150 @@ jobs:
           AGENTDECK_NOTARY_KEYCHAIN: ${{ runner.temp }}/agentdeck-signing.keychain-db
           AGENTDECK_REQUIRE_GATEKEEPER: "1"
         run: |
-          make package-macos-app VERSION="$RELEASE_TAG"
-      - name: Upload desktop assets
+          set -euo pipefail
+          expected_build=$(bash scripts/macos-build-number.sh "$RELEASE_TAG")
+          app=apps/macos/build/DerivedData/Build/Products/Release/AgentDeck.app
+          for plist in "$app/Contents/Info.plist" "$app/Contents/PlugIns/AgentDeckWidget.appex/Contents/Info.plist"; do
+            if [[ $(plutil -extract CFBundleVersion raw -o - "$plist") != "$expected_build" ]]; then
+              echo "Refusing to package $plist without CFBundleVersion $expected_build from $RELEASE_TAG." >&2
+              exit 1
+            fi
+          done
+          make package-macos-app VERSION="$RELEASE_TAG" MACOS_APP="$app"
+      - name: Verify existing desktop checksums
+        if: steps.inventory.outputs.mode == 'reuse'
         env:
           GH_TOKEN: ${{ github.token }}
+          PUBLISH_APPCAST: ${{ steps.inventory.outputs.appcast }}
+          EXISTING: ${{ steps.inventory.outputs.existing }}
         run: |
-          # A release asset name is the basename of the uploaded file, and
-          # GitHub compares those names case-insensitively. The release job
-          # already published agentdeck_<tag>_checksums.txt, so uploading
-          # AgentDeck_<tag>_checksums.txt collides with it and returns
-          # "ReleaseAsset.name already exists". --clobber cannot help: it
-          # deletes an asset of the same name, and under that comparison the two
-          # are the same name while to gh they are different files. Rename on
-          # the way out. The dist/ layout docs/specs/cli-design.md documents is
-          # the local build output and stays as it is.
+          set -euo pipefail
+          fail_reuse() {
+            echo "Cannot reuse desktop assets. Existing: $EXISTING; missing: none." >&2
+            echo "Delete all desktop assets for this tag, then rerun only the desktop job." >&2
+          }
+          trap fail_reuse ERR
+          mkdir -p "$RUNNER_TEMP/published-desktop"
+          cd "$RUNNER_TEMP/published-desktop"
+          dmg="AgentDeck_${RELEASE_TAG}_universal.dmg"
+          zip="AgentDeck_${RELEASE_TAG}_universal.zip"
+          checksums="AgentDeck_${RELEASE_TAG}_desktop_checksums.txt"
+          patterns=(--pattern "$dmg" --pattern "$zip" --pattern "$checksums")
+          if [[ $PUBLISH_APPCAST == true ]]; then
+            patterns+=(--pattern appcast.xml)
+          fi
+          gh release download "$RELEASE_TAG" "${patterns[@]}"
+          shasum -a 256 "$dmg" "$zip" > expected-checksums.txt
+          cmp -s "$checksums" expected-checksums.txt
+      - name: Verify production Sparkle values
+        env:
+          DESKTOP_MODE: ${{ steps.inventory.outputs.mode }}
+          EXISTING: ${{ steps.inventory.outputs.existing }}
+          MISSING: ${{ steps.inventory.outputs.missing }}
+        run: |
+          set -euo pipefail
+          if [[ -n ${AGENTDECK_SPARKLE_ALLOW_TEST_OVERRIDE+set}${AGENTDECK_SPARKLE_PUBLIC_KEY_FILE+set}${AGENTDECK_SPARKLE_FEED_URL+set}${AGENTDECK_SPARKLE_DOWNLOAD_URL_PREFIX+set} ]]; then
+            echo "Release desktop artifacts require production Sparkle mode." >&2
+            exit 1
+          fi
+          production_feed=https://github.com/kitdine/agent-deck/releases/latest/download/appcast.xml
+          production_key=$(cat packaging/sparkle/public-ed-key.txt)
+          [[ -n $production_key ]]
+          expected_build=$(bash scripts/macos-build-number.sh "$RELEASE_TAG")
+          verify_production_plist() {
+            [[ $(plutil -extract SUFeedURL raw -o - "$1") == "$production_feed" &&
+               $(plutil -extract SUPublicEDKey raw -o - "$1") == "$production_key" ]]
+          }
+          verify_release_build() {
+            [[ $(plutil -extract CFBundleVersion raw -o - "$1") == "$expected_build" ]]
+          }
+          refuse_zip() {
+            echo "$1 Existing: ${EXISTING:-none}; missing: ${MISSING:-none}." >&2
+            if [[ $DESKTOP_MODE == reuse ]]; then
+              echo "Delete all desktop assets for this tag, then rerun only the desktop job." >&2
+            fi
+            exit 1
+          }
+
+          asset_dir=dist
+          if [[ $DESKTOP_MODE == reuse ]]; then
+            asset_dir="$RUNNER_TEMP/published-desktop"
+          else
+            app_plist=apps/macos/build/DerivedData/Build/Products/Release/AgentDeck.app/Contents/Info.plist
+            if ! verify_production_plist "$app_plist"; then
+              echo "Packaged App does not carry the production Sparkle feed and public key." >&2
+              exit 1
+            fi
+            widget_plist="${app_plist%/Info.plist}/PlugIns/AgentDeckWidget.appex/Contents/Info.plist"
+            if ! verify_release_build "$app_plist" || ! verify_release_build "$widget_plist"; then
+              echo "Packaged App and Widget must carry CFBundleVersion $expected_build from $RELEASE_TAG." >&2
+              exit 1
+            fi
+          fi
+          zip_plist=$(mktemp "$RUNNER_TEMP/agentdeck-zip-plist.XXXXXX")
+          trap 'rm -f "$zip_plist"' EXIT
+          archive="$asset_dir/AgentDeck_${RELEASE_TAG}_universal.zip"
+          if ! unzip -p "$archive" AgentDeck.app/Contents/Info.plist >"$zip_plist" ||
+             ! verify_production_plist "$zip_plist"; then
+            refuse_zip "Desktop ZIP does not carry the production Sparkle values."
+          fi
+          if ! verify_release_build "$zip_plist" ||
+             ! unzip -p "$archive" AgentDeck.app/Contents/PlugIns/AgentDeckWidget.appex/Contents/Info.plist >"$zip_plist" ||
+             ! verify_release_build "$zip_plist"; then
+            refuse_zip "Desktop ZIP App and Widget must carry CFBundleVersion $expected_build from $RELEASE_TAG."
+          fi
+      - name: Generate or verify the stable appcast
+        if: steps.inventory.outputs.appcast == 'true'
+        env:
+          DESKTOP_MODE: ${{ steps.inventory.outputs.mode }}
+          EXISTING: ${{ steps.inventory.outputs.existing }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+          if [[ -z ${SPARKLE_ED_PRIVATE_KEY:-} ]]; then
+            echo "M1b requires SPARKLE_ED_PRIVATE_KEY for a stable release." >&2
+            exit 1
+          fi
+          sparkle_key=$SPARKLE_ED_PRIVATE_KEY
+          unset SPARKLE_ED_PRIVATE_KEY
+          if [[ $DESKTOP_MODE == reuse ]]; then
+            existing_dir="$RUNNER_TEMP/published-desktop"
+            if ! printf '%s\n' "$sparkle_key" | bash scripts/render-appcast.sh --verify "$RELEASE_TAG" \
+                "$existing_dir/AgentDeck_${RELEASE_TAG}_universal.zip" "$existing_dir/appcast.xml"; then
+              echo "Cannot reuse desktop assets. Existing: $EXISTING; missing: none." >&2
+              echo "Delete all desktop assets for this tag, then rerun only the desktop job." >&2
+              exit 1
+            fi
+          else
+            bash scripts/release-notes-from-tag.sh \
+              origin "$RELEASE_TAG" "$GITHUB_SHA" "$RUNNER_TEMP/release-notes.md"
+            printf '%s\n' "$sparkle_key" | bash scripts/render-appcast.sh "$RELEASE_TAG" \
+              "dist/AgentDeck_${RELEASE_TAG}_universal.zip" "$RUNNER_TEMP/release-notes.md" dist
+          fi
+          unset sparkle_key
+      - name: Reuse verified desktop assets
+        if: steps.inventory.outputs.mode == 'reuse'
+        run: echo "Reusing existing desktop assets after verification."
+      - name: Upload desktop assets
+        if: steps.inventory.outputs.mode == 'upload'
+        env:
+          PUBLISH_APPCAST: ${{ steps.inventory.outputs.appcast }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The CLI checksum asset already uses the case-insensitive release name.
           mv "dist/AgentDeck_${RELEASE_TAG}_checksums.txt" \
              "dist/AgentDeck_${RELEASE_TAG}_desktop_checksums.txt"
           gh release upload "$RELEASE_TAG" \
             "dist/AgentDeck_${RELEASE_TAG}_universal.dmg" \
             "dist/AgentDeck_${RELEASE_TAG}_universal.zip" \
-            "dist/AgentDeck_${RELEASE_TAG}_desktop_checksums.txt" \
-            --clobber
+            "dist/AgentDeck_${RELEASE_TAG}_desktop_checksums.txt"
+          if [[ $PUBLISH_APPCAST == true ]]; then
+            gh release upload "$RELEASE_TAG" dist/appcast.xml
+          fi
       - name: Remove the signing keychain
-        if: always()
+        if: always() && steps.inventory.outputs.mode == 'upload'
         run: |
           security delete-keychain "$RUNNER_TEMP/agentdeck-signing.keychain-db" || true
 

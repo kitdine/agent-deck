@@ -3,6 +3,8 @@ set -euo pipefail
 # Do not trace fixture key handling, even if a caller runs this with bash -x.
 set +x
 
+# Keep mise shims out of the temporary HOME used by this test and Sparkle.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 root=$(cd "$(dirname "$0")/.." && pwd)
 temporary=$(mktemp -d "${TMPDIR:-/tmp}/agentdeck-test-appcast.XXXXXX")
 trap 'rm -rf "$temporary"' EXIT
@@ -37,8 +39,10 @@ assert_rejected() {
 
 build_number="$root/scripts/macos-build-number.sh"
 renderer="$root/scripts/render-appcast.sh"
-tags=(v0.11.0-rc.1 v0.11.0 v0.11.2 v0.12.0-rc.1)
-numbers=(110001 110099 110299 120001)
+tags=(v0.11.0-rc.1 v0.11.0 v0.11.2 v0.12.0-rc.1 v0.99.99
+      v1.0.0-rc.1 v1.0.0 v1.0.2 v1.2.3 v10.0.5-rc.8)
+numbers=(110001 110099 110299 120001 999999
+         1000001 1000099 1000299 1020399 10000508)
 previous=0
 for i in "${!tags[@]}"; do
   build=$(bash "$build_number" "${tags[i]}")
@@ -153,6 +157,10 @@ signature=$(xpath "string($item/enclosure/$(sparkle_attribute edSignature))")
 [[ -n $signature ]] || test_fail "missing appcast signature"
 "$temporary/tools/bin/sign_update" --verify --ed-key-file - "$zip" "$signature" \
   <"$temporary/fixture-private" >/dev/null 2>&1 || test_fail "signature does not verify against the ZIP"
+bash "$renderer" --verify "$tag" "$zip" "$xml" <"$temporary/fixture-private" ||
+  test_fail "the workflow verifier did not accept the signed ZIP"
+assert_rejected "existing appcast with the wrong verification key" "could not verify the appcast signature" \
+  bash "$renderer" --verify "$tag" "$zip" "$xml" <"$temporary/other-private"
 echo "ok - Sparkle generated and signed the expected single-item production appcast"
 
 export AGENTDECK_SPARKLE_DOWNLOAD_URL_PREFIX=http://127.0.0.1:9/updates/
@@ -162,12 +170,47 @@ assert_equal "loopback enclosure URL" "$AGENTDECK_SPARKLE_DOWNLOAD_URL_PREFIX$zi
   "$(xpath "string($item/enclosure/@url)" "$temporary/loopback/appcast.xml")"
 
 reject_out="$temporary/rejected"
-assert_rejected "RC appcast" "stable release tag" \
+unset AGENTDECK_SPARKLE_DOWNLOAD_URL_PREFIX
+assert_rejected "public RC appcast" "stable release tag" \
   bash "$renderer" v0.11.0-rc.1 "$zip" "$notes" "$reject_out" <"$temporary/fixture-private"
 AGENTDECK_SPARKLE_DOWNLOAD_URL_PREFIX=https://example.invalid/ \
   assert_rejected "non-loopback override" "loopback prefix" \
   bash "$renderer" "$tag" "$zip" "$notes" "$reject_out" <"$temporary/fixture-private"
 unset AGENTDECK_SPARKLE_DOWNLOAD_URL_PREFIX
+
+# Preflight also exercises RC bundles, but only with a loopback enclosure.
+(
+  rc_tag=v0.11.0-rc.1
+  zip_name="AgentDeck_${rc_tag}_universal.zip"
+  make_zip "$temporary/rc" "${rc_tag#v}" 110001
+  rc_zip="$temporary/rc/$zip_name"
+  export AGENTDECK_SPARKLE_DOWNLOAD_URL_PREFIX=http://127.0.0.1:9/
+  bash "$renderer" "$rc_tag" "$rc_zip" "$notes" "$temporary/rc" <"$temporary/fixture-private" ||
+    test_fail "RC preflight ZIP did not render on loopback"
+  bash "$renderer" --verify "$rc_tag" "$rc_zip" "$temporary/rc/appcast.xml" <"$temporary/fixture-private" ||
+    test_fail "RC preflight ZIP did not verify on loopback"
+)
+
+# A nonempty file may still normalize to an empty Markdown body.
+empty_notes="$temporary/empty.md"
+blank_notes="$temporary/blank.md"
+: >"$empty_notes"
+printf ' \t\n\n' >"$blank_notes"
+cp "$xml" "$temporary/original-appcast.xml"
+for invalid_notes in "$empty_notes" "$blank_notes"; do
+  note_case=${invalid_notes##*/}
+  expected="embedded Markdown does not contain the release notes"
+  if [[ ! -s $invalid_notes ]]; then
+    expected="release notes must be a nonempty Markdown file"
+  fi
+  assert_rejected "$note_case release notes for a fresh appcast" "$expected" \
+    bash "$renderer" "$tag" "$zip" "$invalid_notes" "$reject_out" <"$temporary/fixture-private"
+  [[ ! -e $reject_out/appcast.xml ]] || test_fail "$note_case release notes created an appcast"
+  assert_rejected "$note_case release notes for an existing appcast" "$expected" \
+    bash "$renderer" "$tag" "$zip" "$invalid_notes" "$temporary/production" <"$temporary/fixture-private"
+  cmp -s "$xml" "$temporary/original-appcast.xml" || test_fail "$note_case release notes changed the existing appcast"
+done
+
 assert_rejected "mismatched ZIP public key" "missing enclosure sparkle:edSignature" \
   bash "$renderer" "$tag" "$zip" "$notes" "$reject_out" <"$temporary/other-private"
 assert_rejected "missing private key" "Sparkle generation failed" \
@@ -233,4 +276,6 @@ reject_xml "release notes body" "does not contain the release notes" 's|SQLite|o
 reject_xml "unrelated enclosure URL" "unexpected enclosure url" "s|url=\"$production_url\"|url=\"https://example.invalid/other.zip\"|"
 reject_xml "incorrect ZIP byte count" "unexpected enclosure length" "s|length=\"$bytes\"|length=\"$((bytes + 1))\"|"
 reject_xml "extra enclosure" "exactly one enclosure" 's|</item>|<enclosure/></item>|'
+reject_xml "whitespace-only enclosure signature" "missing enclosure sparkle:edSignature" \
+  's|sparkle:edSignature="[^"]*"|sparkle:edSignature="   "|'
 echo "render-appcast tests passed"
