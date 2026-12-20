@@ -24,7 +24,7 @@ updated: 2026-12-19
 | 1. `prototype-catalog-cleanup` | [x] | [x] |
 | 2. `fixed-native-width` | [x] | [x] |
 | 3. `health-only-footer` | [x] | [x] |
-| 4. `refresh-entry-regression` | [ ] | [ ] |
+| 4. `refresh-entry-regression` | [x] | [x] |
 | 5. `native-acceptance` | [ ] | [ ] |
 
 ## 顺序与文件交接
@@ -73,8 +73,14 @@ T5_SCHEMA_MATRIX=1 t5_xctest AgentDeckAppTests/SchemaSignalAcceptanceTests/testS
 
 ### 4. `refresh-entry-regression`
 
-- **依赖与范围。** 任务 3。测试写入范围为 `apps/macos/AgentDeckAppTests/{MenuBarChromeTests,ProviderSwitchPopoverTests,SwitchFlowTests}.swift` 和 `apps/macos/AgentDeckTests/{DesktopRefreshCoordinatorTests,DesktopRefreshSchedulerTests}.swift` 的入口覆盖。以注入 transport、命令记录、虚拟时间和隔离快照检验独立 ⌘R、成功切换、普通 AppKit action（`performClick`）、指针按钮及两类重试、周期和在途交错。仅打开或返回不产生新增请求。复用已有合并及客户端模拟，补齐 T5 入口无人发出显式授权的反例。合并语义或账号策略问题交 T4 或 T7。
-- **完成条件。** L2。分别断言两端实际请求类型和命令计数；按钮无显式动作时不能以合并取得显式刷新权限；相同请求的合并不会重复探测。测试仅记录合成客户端调用。运行 `t5_xctest AgentDeckAppTests/MenuBarChromeTests AgentDeckAppTests/ProviderSwitchPopoverTests AgentDeckAppTests/SwitchFlowTests AgentDeckSharedTests/DesktopRefreshSchedulerTests AgentDeckSharedTests/DesktopRefreshCoordinatorTests`。检查 xcresult 的选择器下均有实际用例和成功断言，跳过与 0 项执行均不计证据。装配后再依 [架构](architecture.md) 以相同发布周期的数据核对 A7–A9；合成覆盖如实标明。
+- **依赖与范围。** 任务 3。测试写入范围为 `apps/macos/AgentDeckAppTests/{MenuBarChromeTests,ProviderSwitchPopoverTests,SwitchFlowTests}.swift` 和 `apps/macos/AgentDeckTests/{DesktopRefreshCoordinatorTests,DesktopRefreshSchedulerTests}.swift` 的入口覆盖。生产改动限于 `AgentDeckApp.swift` 内 App 与测试共用的周期检查构造、可注入等待的循环和 ⌘R 转发，保留原请求、节拍及准入条件。以注入 transport、命令记录、虚拟时间和隔离快照检验独立 ⌘R、成功切换、普通 AppKit action（`performClick`）、指针按钮及两类重试、周期和在途交错。仅打开或返回不产生新增请求。复用已有合并及客户端模拟，补齐 T5 入口无人发出显式授权的反例。合并语义或账号策略问题交 T4 或 T7。
+- **完成条件。** L2。分别断言两端实际请求类型和命令计数；按钮无显式动作时不能以合并取得显式刷新权限；相同请求的合并不会重复探测。测试仅记录合成客户端调用。先在仓库根目录的 Bash 会话中加载下方[定向 XCTest](#定向-xctest) 的函数定义。函数构建独立的 `agentdeck_acceptance` helper，并在宿主启动前经 `TEST_RUNNER_AGENTDECK_NATIVE_FIXTURE_ROOT` 传入夹具根。缺少 helper 或变量时测试必须失败。检查 xcresult 的选择器下均有实际用例和成功断言，跳过与 0 项执行均不计证据。装配后再依 [架构](architecture.md) 以相同发布周期的数据核对 A7–A9；合成覆盖如实标明。
+
+```bash
+t5_xctest AgentDeckAppTests/MenuBarChromeTests AgentDeckAppTests/ProviderSwitchPopoverTests \
+  AgentDeckAppTests/SwitchFlowTests AgentDeckSharedTests/DesktopRefreshSchedulerTests \
+  AgentDeckSharedTests/DesktopRefreshCoordinatorTests
+```
 
 ### 5. `native-acceptance`
 
@@ -109,26 +115,40 @@ bash scripts/run-macos-acceptance-app.sh --cleanup t5popover
 
 ### 定向 XCTest
 
-从仓库根目录运行一次前置 Debug 构建，生成 Xcode 复制阶段所需的仓库本地 helper。后续按本任务的选择器定向运行；构建和 XCTest 使用本轮隔离派生数据和宿主根。
+在仓库根目录用 Bash 定义以下函数，再执行对应任务的选择器。构建阶段沿用调用者的 HOME 和 PATH，以便 mise 解析工具链。仅通过测试运行器变量向宿主传入隔离 HOME。每次调用先构建 Debug 应用所需的仓库本地 helper，再按 `scripts/test-macos-app.sh` 的约定另建验收 helper。后者限定在本轮普通 XCTest 根目录下，供任务 4 的合成客户端回放使用，不能用产品或已安装的 helper 替代。schema 矩阵仍以独立验收 HOME 启动。默认退出时注销构建产物并清理临时目录；如需提取结果，设置 `T5_KEEP_RESULTS=1` 并在取证后清理打印的目录。
 
 ```bash
-AGENTDECK_APP_CONFIGURATION=Debug bash scripts/build-macos-app.sh
-
 t5_xctest() (
   set -e
+  t5_test_root=$(mktemp -d /private/tmp/agentdeck-macos-xctest.XXXXXX)
+  t5_home_root=$t5_test_root
+  trap '
+    bash scripts/unregister-macos-bundles.sh "$t5_test_root"
+    if [[ ${T5_KEEP_RESULTS:-0} == 1 ]]; then
+      echo "XCTest root $t5_test_root, HOME root $t5_home_root"
+    else
+      rm -rf -- "$t5_test_root" "$t5_home_root"
+    fi
+  ' EXIT
   if [[ ${T5_SCHEMA_MATRIX:-0} == 1 ]]; then
-    t5_test_root=$(mktemp -d /private/tmp/agentdeck-menubar-acceptance.XXXXXX)
-  else
-    t5_test_root=$(mktemp -d /private/tmp/agentdeck-macos-xctest.XXXXXX)
+    t5_home_root=$(mktemp -d /private/tmp/agentdeck-menubar-acceptance.XXXXXX)
   fi
-  trap 'rm -rf -- "$t5_test_root"' EXIT
-  mkdir -m 700 "$t5_test_root/home"
+  mkdir -m 700 "$t5_home_root/home" "$t5_test_root/account"
+  mkdir -p "$t5_test_root/AgentDeck.app/Contents/Helpers"
+  export GOCACHE=/private/tmp/agent-deck-go-build GOMODCACHE=/private/tmp/agent-deck-go-mod
+  unset AGENTDECK_ALLOW_DEBUG_REAL_STATE
+  AGENTDECK_MACOS_BUILD_DIR="$t5_test_root" AGENTDECK_APP_CONFIGURATION=Debug \
+    bash scripts/build-macos-app.sh
+  go build -mod=vendor -tags agentdeck_acceptance \
+    -o "$t5_test_root/AgentDeck.app/Contents/Helpers/agentdeck" ./cmd/agentdeck
   t5_selectors=()
   for t5_target in "$@"; do
     t5_selectors+=("-only-testing:$t5_target")
   done
   env -u AGENTDECK_ALLOW_DEBUG_REAL_STATE \
-    TEST_RUNNER_AGENTDECK_TEST_HOME="$t5_test_root/home" \
+    TEST_RUNNER_HOME="$t5_home_root/home" TEST_RUNNER_CFFIXED_USER_HOME="$t5_home_root/home" \
+    TEST_RUNNER_AGENTDECK_NATIVE_FIXTURE_ROOT="$t5_test_root" \
+    TEST_RUNNER_AGENTDECK_TEST_HOME="$t5_home_root/home" \
     TEST_RUNNER_AGENTDECK_TEST_SCHEMA_ACCEPTANCE="${T5_SCHEMA_MATRIX:-0}" \
     xcodebuild -project apps/macos/AgentDeck.xcodeproj -scheme AgentDeck \
       -configuration Debug -destination 'platform=macOS' \
