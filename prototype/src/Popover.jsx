@@ -5,6 +5,7 @@ import { AuxiliarySessions, sessionCaseTotals } from "./AuxiliarySessions.jsx";
 import { ServingStatus, ServingEmptyPopover } from "./ServingSnapshot.jsx";
 import { Hint, HintProvider, useHintLayer } from "./Hint.jsx";
 import { ProviderSwitchPicker, useProviderSwitchSession } from "./ProviderSwitchPicker.jsx";
+import { quotaUnavailable, quotaWindowStatus } from "./quotaStability.js";
 import { pickerClients, providerReadRoutes, providerSwitchTargetID } from "./providerSwitchPicker.js";
 import { AttributionPanel } from "./Attribution.jsx";
 import { BreakdownPanel } from "./Breakdown.jsx";
@@ -918,12 +919,13 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
           const winAge =
             window.observed_at == null ? null : winAgo == null ? dict.quota.justRead : dict.quota.observedAt(winAgo);
           // 规则 3：进度条下只在窗口读取时间文字与标题不同时显示自己的读取时间，来源名在悬停。
-          const showWinAge = !!winAge && winAge !== age;
+          const status = quotaWindowStatus(window, lang);
+          const showWinAge = !!winAge && (winAge !== age || status != null);
           const winSourceKey = window.source ?? entry.source;
           const winSource = winSourceKey ? dict.quota.sources[winSourceKey] ?? null : null;
           const winHelp = showWinAge ? [winSource, winAge].filter(Boolean).join(" · ") : undefined;
           return (
-            <div className="data-row" key={window.key}>
+            <div className="data-row" key={window.key} data-quota-window={window.displayState !== undefined ? window.key : undefined}>
               <div className="quota-window-line">
                 <WindowLabel window={window} windows={entry.windows} dict={dict} />
                 <span className="quota-window-values">
@@ -933,10 +935,11 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
               </div>
               {window.used_percent == null
                 ? <div className="bar-track" />
-                : <Bar share={window.used_percent} tone={quotaTone(window.used_percent)} />}
-              {showWinAge && (
-                <small className="quota-window-meta" title={winHelp} aria-label={winHelp}>
-                  {winAge}
+                : <Bar share={window.used_percent} tone={status?.key === "expired" ? "info" : quotaTone(window.used_percent)} />}
+              {(status || showWinAge) && (
+                <small className="quota-window-meta" data-window-status={status?.key} title={winHelp}
+                  aria-label={status ? [status.text, winHelp].filter(Boolean).join(" · ") : winHelp}>
+                  {[status?.text, showWinAge ? winAge : null].filter(Boolean).join(" · ")}
                 </small>
               )}
             </div>
@@ -1059,10 +1062,13 @@ function CreditsFlyout({ entry, lang, now, top, above, arrow, side, onClose, nod
   );
 }
 
-function QuotaPanel({ lang, variant, openCredits, closeCredits, creditsOpenFor, agy }) {
+function QuotaPanel({ lang, variant, openCredits, closeCredits, creditsOpenFor, agy, presentation }) {
   const dict = useDict(lang);
   const now = quotaMeta.now;
-  const payload = agy ? agyQuotaPayload(quota("unifiedReal"), agy, now) : quota(variant);
+  const payload = presentation ?? (agy ? agyQuotaPayload(quota("unifiedReal"), agy, now) : quota(variant));
+  if (payload.available === false && presentation) {
+    return <section className="panel" role="status"><p className="card" data-quota-unavailable>{quotaUnavailable(lang)}</p></section>;
+  }
   // 提示只出现一次。两张卡各挂一句「去设置里开」，读者会以为是两个开关。
   const readingOff = payload.clients.every((entry) => entry.failure === "probe_disabled");
   return (
@@ -1079,7 +1085,7 @@ function QuotaPanel({ lang, variant, openCredits, closeCredits, creditsOpenFor, 
         />
       ))}
       {readingOff && <p className="quota-alerts-note">{dict.quota.readingOffHint}</p>}
-      {agy && !readingOff && <p className="quota-alerts-note" data-agy-manual-policy>{agyCopy[lang].policy}</p>}
+      {agy && !presentation && !readingOff && <p className="quota-alerts-note" data-agy-manual-policy>{agyCopy[lang].policy}</p>}
     </section>
   );
 }
@@ -1639,7 +1645,7 @@ function PopoverSurface({
   lang, state = "normal", quotaState = "normal", money = "normal", initialTab = null,
   refreshScenario = "idle", healthRecovery = "baseline", embedded = false, width = "420",
   scan = null, serving = null, onClientChange, auxScenario = null, auxDefaultPreference = null,
-  agy = null, providerSwitch,
+  agy = null, providerSwitch, quotaPresentation = null,
 }) {
   const dict = useDict(lang);
   const schema = SCHEMA_STATES.includes(state);
@@ -2173,6 +2179,7 @@ function PopoverSurface({
                 closeCredits={closeCreditsSoon}
                 creditsOpenFor={creditsFlyout?.client ?? null}
                 agy={agyQuota}
+                presentation={quotaPresentation}
               />
             )}
             {presentedTab === "sessions" && (
@@ -2208,10 +2215,10 @@ function PopoverSurface({
 
       <footer>
         <div className="footer-main">
-          <div className="provider-summary" data-provider-summary title={providerText}>
+          {!quotaPresentation && <div className="provider-summary" data-provider-summary title={providerText}>
             <span>{dict.footer.providers}</span>
             <strong>{providerText}</strong>
-          </div>
+          </div>}
           <button
             type="button"
             className={`health-entry${healthTone ? ` has-${healthTone}` : ""}`}

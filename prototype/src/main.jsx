@@ -7,6 +7,7 @@ import { StateBoard } from "./States.jsx";
 import { CliSurface } from "./Cli.jsx";
 import { AntigravityCli } from "./AntigravityCli.jsx";
 import { PricingSpecimens } from "./PricingSpecimens.jsx";
+import { QuotaStabilitySpecimens } from "./QuotaStabilitySpecimens.jsx";
 import { Cases } from "./Cases.jsx";
 import { runCase } from "./menubarCases.js";
 import "./styles.css";
@@ -19,6 +20,7 @@ import { runHealthRecoveryProbe } from "./health-recovery-probe.js";
 const params = new URLSearchParams(window.location.search);
 const surface = params.get("surface");
 const Surface =
+  surface === "quota-stability" ? QuotaStabilitySpecimens :
   surface === "widget-readability" ? ReadabilityBoard :
   surface === "cases" ? Cases :
   surface === "pricing-menubar" ? PricingSpecimens :

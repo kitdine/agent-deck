@@ -22,6 +22,7 @@ import {
 } from "./Widgets.jsx";
 import { runReadabilityAudit } from "./readabilityAudit.js";
 import "./readability.css";
+import { quotaWindowStatus } from "./quotaStability.js";
 
 const NOW = quotaMeta.now;
 
@@ -127,8 +128,9 @@ function ago(observedAt) {
 }
 
 function readingAge(shown, lang, shared = false) {
-  const oldest = oldestDisplayedAt(shown);
-  const missing = shown.some(({ entry, windows }) => windows.some((window) => (window.observed_at ?? entry.observed_at) == null));
+  const numericOrUnreported = shown.map(({ entry, windows }) => ({ entry, windows: windows.filter((window) => !withdrawnWindow(window)) }));
+  const oldest = oldestDisplayedAt(numericOrUnreported);
+  const missing = numericOrUnreported.some(({ entry, windows }) => windows.some((window) => (window.observed_at ?? entry.observed_at) == null));
   const format = shared ? COPY[lang].oldest : catalogs[lang].quota.observedAt;
   return { age: oldest == null ? "" : format(ago(oldest)), unknownAge: missing ? COPY[lang].timeUnknown : "" };
 }
@@ -169,17 +171,39 @@ const resetShort = (window, copy) => {
   return window.resets_at <= NOW ? copy.dueShort : quotaEta(window.resets_at, NOW);
 };
 const percentOf = (window, lang, className = "") => (
-  <ReadPercent value={window.used_percent} format={quotaPercent} lang={lang} className={`quota-digits ${quotaWidgetTone(window.used_percent)} ${className}`} />
+  <ReadPercent value={window.used_percent} format={quotaPercent} lang={lang} className={`quota-digits ${window.displayState === "expired" ? "info" : quotaWidgetTone(window.used_percent)} ${className}`} />
 );
-const trackOf = (window) => <ReadTrack value={window.used_percent} tone={quotaWidgetTone(window.used_percent)} />;
+const withdrawnWindow = (window) => window.displayState === "expired" && window.used_percent == null;
+const trackOf = (window) => withdrawnWindow(window) ? null : <ReadTrack value={window.used_percent}
+  tone={window.displayState === "expired" ? "info" : quotaWidgetTone(window.used_percent)} />;
 const spoken = (window, dict, lang) => {
   const reading = barReading(window.used_percent, quotaPercent);
   const above = reading.roundsToZero ? `（${COPY[lang].above}）` : "";
-  return `${widgetWindowLabel(window, dict)} · ${reading.known ? reading.text : COPY[lang].unknown}${above} · ${quotaWindowReset(window, dict, NOW)}`;
+  return [widgetWindowLabel(window, dict), `${reading.known ? reading.text : COPY[lang].unknown}${above}`,
+    quotaWindowStatus(window, lang)?.text, withdrawnWindow(window) ? null : quotaWindowReset(window, dict, NOW)].filter(Boolean).join(" · ");
 };
 
+function QuotaWindowMark({ window, lang }) {
+  const status = quotaWindowStatus(window, lang, true);
+  if (!status) return null;
+  return <small className="rd-q-mark" data-window-status={status.key} title={quotaWindowStatus(window, lang).text}>
+    {status.text}
+  </small>;
+}
+
+function QuotaColumnLabel({ window, dict, span }) {
+  const label = widgetWindowLabel(window, dict);
+  if (!Number.isFinite(window.window_minutes) || window.window_minutes <= 0) {
+    return <span className="rd-q-name" title={label}>{label}</span>;
+  }
+  return <>
+    <span className="rd-q-span" data-quota-span>{span(window.window_minutes)}</span>
+    {window.label && <span className="rd-q-name" title={label}>{vendorLabel(window, dict)}</span>}
+  </>;
+}
+
 // variant：headline / rows / cozy / compact / pairs / dense / dense10 / stack（超大号的窄列）
-function QuotaWindows({ windows, variant, lang, width = BLOCK_TEXT_WIDTH }) {
+function QuotaWindows({ windows, variant, lang, width = BLOCK_TEXT_WIDTH, preserveSpan = false }) {
   const dict = catalogs[lang];
   const copy = COPY[lang];
   if (variant === "headline") {
@@ -187,7 +211,9 @@ function QuotaWindows({ windows, variant, lang, width = BLOCK_TEXT_WIDTH }) {
     return (
       <div className="rd-q-headline" role="group" aria-label={spoken(window, dict, lang)} data-window-key={window.key}>
         <div className="rd-q-hl-text">
-          <span className="rd-q-name">{widgetWindowLabel(window, dict)}</span>
+          {preserveSpan ? <QuotaColumnLabel window={window} dict={dict} span={copy.span} />
+            : <span className="rd-q-name">{widgetWindowLabel(window, dict)}</span>}
+          <QuotaWindowMark window={window} lang={lang} />
           <span className="rd-q-reset">{quotaWindowReset(window, dict, NOW)}</span>
         </div>
         {percentOf(window, lang, "rd-q-hl-pct")}
@@ -205,7 +231,8 @@ function QuotaWindows({ windows, variant, lang, width = BLOCK_TEXT_WIDTH }) {
               {group.windows.map((window) => (
                 <div className="rd-q-row" key={window.key} role="group" aria-label={spoken(window, dict, lang)} data-window-key={window.key}>
                   <div className="rd-q-line">
-                    <span className="rd-q-name">{copy.span(window.window_minutes)}</span>
+                    <span className={preserveSpan ? "rd-q-span" : "rd-q-name"} data-quota-span={preserveSpan ? "" : undefined}>{copy.span(window.window_minutes)}</span>
+                    <QuotaWindowMark window={window} lang={lang} />
                     {variant !== "stack" && <span className="rd-q-reset">{resetShort(window, copy)}</span>}
                     {percentOf(window, lang)}
                   </div>
@@ -232,6 +259,7 @@ function QuotaWindows({ windows, variant, lang, width = BLOCK_TEXT_WIDTH }) {
           return (
             <div className="rd-q-row rd-q-oneline" key={window.key} role="group" aria-label={spoken(window, dict, lang)} data-window-key={window.key}>
               <span className="rd-q-name" title={label}>{label}</span>
+              <QuotaWindowMark window={window} lang={lang} />
               {trackOf(window)}
               <span className="rd-q-reset">{resetShort(window, copy)}</span>
               {percentOf(window, lang)}
@@ -241,7 +269,9 @@ function QuotaWindows({ windows, variant, lang, width = BLOCK_TEXT_WIDTH }) {
         return (
           <div className="rd-q-row" key={window.key} role="group" aria-label={spoken(window, dict, lang)} data-window-key={window.key}>
             <div className="rd-q-line">
-              <span className="rd-q-name" title={label}>{label}</span>
+              {preserveSpan ? <QuotaColumnLabel window={window} dict={dict} span={copy.span} />
+                : <span className="rd-q-name" title={label}>{label}</span>}
+              <QuotaWindowMark window={window} lang={lang} />
               {variant !== "stack" && <span className="rd-q-reset">{sentence ? quotaWindowReset(window, dict, NOW) : resetShort(window, copy)}</span>}
               {percentOf(window, lang)}
             </div>
@@ -323,7 +353,7 @@ function QuotaStatus({ status }) {
   );
 }
 
-function QuotaBlock({ view, variant, lang, height, textWidthAvailable = BLOCK_TEXT_WIDTH }) {
+function QuotaBlock({ view, variant, lang, height, textWidthAvailable = BLOCK_TEXT_WIDTH, preserveSpan = false }) {
   const marks = blockMarks(view, textWidthAvailable);
   const login = loginLayout(view, lang, textWidthAvailable);
   return (
@@ -340,13 +370,13 @@ function QuotaBlock({ view, variant, lang, height, textWidthAvailable = BLOCK_TE
           {marks.line.map((marker) => <em key={marker.key} data-marker={marker.key} title={marker.full ?? marker.text}>{marker.text}</em>)}
         </div>
       )}
-      {view.status ? <QuotaStatus status={view.status} /> : <QuotaWindows windows={view.windows} variant={variant} lang={lang} width={textWidthAvailable} />}
+      {view.status ? <QuotaStatus status={view.status} /> : <QuotaWindows windows={view.windows} variant={variant} lang={lang} width={textWidthAvailable} preserveSpan={preserveSpan} />}
       <QuotaLoginLine login={view.login} lang={lang} stacked={login.lines === 2} bare={login.bare} />
     </section>
   );
 }
 
-export function QuotaCandidate({ size, lang, payload, reading = REAL_CLIENTS, primary, secondary }) {
+export function QuotaCandidate({ size, lang, payload, reading = REAL_CLIENTS, primary, secondary, preserveXLSpan = false }) {
   const dict = catalogs[lang];
   const copy = COPY[lang];
   const title = dict.widgets.kinds.quota.title;
@@ -369,10 +399,15 @@ export function QuotaCandidate({ size, lang, payload, reading = REAL_CLIENTS, pr
     const stateNotes = item.markers.filter((marker) => marker.key !== "attribution").map((marker) => marker.text);
     const attributionMarker = item.markers.find((marker) => marker.key === "attribution");
     if (size === "small") {
+      const candidates = item.windows.filter((window) => !withdrawnWindow(window));
+      if (candidates.length === 0) {
+        const status = { reason: "expired", label: quotaWindowStatus(item.windows[0], lang, true).text };
+        return <RdFrame {...frame} footer="" label={status.label}><QuotaStatus status={status} /></RdFrame>;
+      }
       const window = item.client === "antigravity"
-        ? item.windows.reduce((best, each) => ((each.used_percent ?? -1) > (best.used_percent ?? -1) ? each : best))
-        : item.windows.reduce((best, each) => (each.used_percent > best.used_percent ? each : best));
-      const compact = !!(attributionMarker || login);
+        ? candidates.reduce((best, each) => ((each.used_percent ?? -1) > (best.used_percent ?? -1) ? each : best))
+        : candidates.reduce((best, each) => (each.used_percent > best.used_percent ? each : best));
+      const compact = !!(attributionMarker || login || window.displayState);
       const age = readingTime(readingAge([{ entry: item.entry, windows: [window] }], lang));
       const smallFooter = [age, ...item.markers.filter((marker) => marker.key !== "attribution").map((marker) => marker.key === "partial" ? copy.partialShort : marker.text)].join(lang === "zh" ? "·" : " · ");
       const spokenFooter = [age, ...stateNotes].join(" · ");
@@ -385,6 +420,7 @@ export function QuotaCandidate({ size, lang, payload, reading = REAL_CLIENTS, pr
               {compact && <span className="rd-q-reset" title={quotaWindowReset(window, dict, NOW)}>{resetShort(window, copy)}</span>}
             </div>
             {trackOf(window)}
+            <QuotaWindowMark window={window} lang={lang} />
             {!compact && <span className="rd-q-reset">{quotaWindowReset(window, dict, NOW)}</span>}
             {attributionMarker && <span className="rd-q-note" data-marker="attribution" title={attributionMarker.full}>{attributionMarker.text}</span>}
             <QuotaLoginLine login={login} lang={lang} layout="small" stacked={login?.unconfirmed} />
@@ -441,7 +477,8 @@ export function QuotaCandidate({ size, lang, payload, reading = REAL_CLIENTS, pr
       label={[title, ...views.map((item) => item.name), footer].filter(Boolean).join(" · ")}>
       <div className="rd-q-columns" data-rd-xl-order={resolved.order.join(",")} data-rd-ignored={resolved.ignored.map((item) => item.slot).join(",")} data-conflict={columnConflict ? "true" : undefined}>
         {views.map((item, index) => (
-          <QuotaBlock key={item.client} view={item} lang={lang} variant={item.status ? "status" : columns[index].variant} textWidthAvailable={COLUMN_TEXT_WIDTH} />
+          <QuotaBlock key={item.client} view={item} lang={lang} variant={item.status ? "status" : columns[index].variant}
+            textWidthAvailable={COLUMN_TEXT_WIDTH} preserveSpan={preserveXLSpan} />
         ))}
       </div>
     </RdFrame>

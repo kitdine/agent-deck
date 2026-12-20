@@ -1,0 +1,52 @@
+.quota-stability-stage {
+  display: grid;
+  justify-items: start;
+  padding: 16px;
+}
+
+.quota-stability-stage .popover {
+  position: relative;
+}
+
+.quota-stability-stage .footer-main {
+  justify-content: flex-end;
+  min-height: 38px;
+}
+
+.quota-stability-stage .health-entry {
+  border-left: 0;
+}
+
+.quota-stability-stage * {
+  animation: none !important;
+  transition: none !important;
+}
+
+.quota-stability-stage .quota-window-meta[data-window-status] {
+  display: block;
+  color: var(--muted);
+}
+
+.rd .rd-q-mark {
+  flex: 0 0 auto;
+  color: var(--rd-note);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 12px;
+  white-space: nowrap;
+}
+
+.quota-stability-stage .rd-q-span {
+  flex: 0 0 auto;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.rd .rd-q-small .rd-q-mark {
+  margin-top: 2px;
+}
+
+.rd .rd-q-oneline:has(.rd-q-mark) {
+  grid-template-columns: minmax(0, max-content) max-content minmax(28px, 1fr) max-content max-content;
+  gap: 6px;
+}

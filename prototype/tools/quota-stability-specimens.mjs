@@ -1,0 +1,273 @@
+// Exercise only T7's synthetic states against the shared offline prototype.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const mode = process.argv[2];
+assert(["--generate", "--check"].includes(mode), "Choose --generate or --check");
+const check = mode === "--check";
+const selected = process.argv[3];
+assert(process.argv.length <= 4, "Pass at most one specimen name");
+const preview = new URL("../preview.html", import.meta.url);
+const output = fileURLToPath(new URL("../../docs/topics/quota-stability/ux/prototype/", import.meta.url));
+const cases = [];
+for (const scenario of ["unavailable", "menubar"]) {
+  for (const lang of ["zh", "en"]) for (const theme of ["light", "dark"]) {
+    cases.push({ scenario, lang, theme, name: `menubar-${scenario === "menubar" ? "mixed" : scenario}-${lang}-${theme}-420`,
+      width: 420, statuses: scenario === "menubar" ? ["retained", "retained"] : [] });
+  }
+}
+for (const [size, lang, theme, width, height, statuses] of [
+  ["small", "en", "dark", 148, 148, ["retained"]],
+  ["medium", "zh", "light", 286, 148, ["retained", "expired", "missing"]],
+  ["large", "en", "light", 286, 330, ["retained", "expired", "missing", "retained"]],
+  ["xl", "zh", "dark", 584, 330, ["retained", "expired", "missing", "retained"]],
+]) {
+  cases.push({ scenario: "widget", size, lang, theme, name: `widget-${size}-${lang}-${theme}`, width, height, statuses });
+}
+cases.push({ scenario: "withdrawn", size: "small", lang: "zh", theme: "dark", name: "widget-small-withdrawn-zh-dark",
+  width: 148, height: 148, statuses: [] });
+const selectedCases = selected ? cases.filter((item) => item.name === selected) : cases;
+assert(selectedCases.length > 0, "Unknown T7 specimen name");
+
+const profile = mkdtempSync(join(tmpdir(), "quota-stability-chrome."));
+const chrome = spawn(process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [
+  "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
+  "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling",
+  "--disable-background-networking", "--disable-sync", "--hide-scrollbars", "--disable-gpu",
+  "--disable-lcd-text", "--force-color-profile=srgb", "about:blank",
+], { stdio: ["ignore", "ignore", "pipe"] });
+const exited = once(chrome, "exit");
+let socket;
+const pending = new Map();
+let sequence = 0;
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const assets = {};
+
+async function bounded(work, label, ms = 8000) {
+  const timer = new AbortController();
+  try {
+    return await Promise.race([work, delay(ms, null, { signal: timer.signal }).then(() => { throw new Error(`${label} timed out`); })]);
+  } finally {
+    timer.abort();
+  }
+}
+
+async function send(method, params = {}, sessionId) {
+  const id = ++sequence;
+  try {
+    return await bounded(new Promise((resolve, reject) => {
+      pending.set(id, (message) => message.error ? reject(new Error(message.error.message)) : resolve(message.result));
+      socket.send(JSON.stringify({ id, method, params, sessionId }));
+    }), method);
+  } finally {
+    pending.delete(id);
+  }
+}
+
+function inspect(item) {
+  const root = document.querySelector(item.size ? ".rd-card" : ".popover");
+  const bounds = root.getBoundingClientRect();
+  const errors = [];
+  const status = [...root.querySelectorAll("[data-window-status]")];
+  if (JSON.stringify(status.map((node) => node.dataset.windowStatus).sort()) !== JSON.stringify([...item.statuses].sort()))
+    errors.push(`unexpected status markers: ${status.map((node) => node.dataset.windowStatus).join(", ")}`);
+  if (bounds.width !== item.width || item.height && bounds.height !== item.height)
+    errors.push(`unexpected dimensions: ${bounds.width}×${bounds.height}`);
+  const health = root.querySelector(".health-entry")?.getBoundingClientRect();
+  if (!item.size && (root.querySelector("[data-provider-summary]") || !root.querySelector("[data-provider-switch-entry]") ||
+      !health || bounds.right - health.right > 2 || health.height < 38 || !root.querySelector(".refresh")))
+    errors.push("420 pt chrome lacks a required control or has a retired summary");
+  if (item.scenario === "unavailable" && (
+    root.querySelectorAll("[data-quota-unavailable]").length !== 1 || root.querySelector(".quota-client")))
+    errors.push("whole-section failure rendered as a client card");
+  if (item.scenario === "menubar") {
+    const expected = [["five_hour", null], ["seven_day", "retained"], ["seven_day_model:long", "retained"]];
+    for (const [key, mark] of expected) {
+      const row = root.querySelector(`[data-quota-window="${key}"]`);
+      if (!row || (row.querySelector("[data-window-status]")?.dataset.windowStatus ?? null) !== mark)
+        errors.push(`incorrect status on ${key}`);
+    }
+    const model = root.querySelector('[data-quota-window="seven_day_model:long"] .quota-window-label');
+    if (!model?.title || model.title.length < (item.lang === "en" ? 55 : 28))
+      errors.push("long model name lost its full title");
+  }
+  const windows = [...root.querySelectorAll("[data-window-key]")].map((node) => node.dataset.windowKey);
+  const expected = { small: ["gemini-weekly"], medium: ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"] };
+  if (item.scenario === "widget" && expected[item.size] && windows.sort().join() !== expected[item.size].sort().join())
+    errors.push(`wrong ${item.size} window selection`);
+  const expectedClients = { large: "antigravity,claude", xl: "antigravity,claude,codex" };
+  if (expectedClients[item.size] && [...root.querySelectorAll("[data-client]")].map((node) => node.dataset.client).join() !== expectedClients[item.size])
+    errors.push(`wrong ${item.size} client slots`);
+  if (item.size === "xl") {
+    const agy = root.querySelector('[data-client="antigravity"]');
+    for (const [key, expectedSpan, expectedState] of [
+      ["gemini-5h", "5 小时", null],
+      ["gemini-weekly", "7 天", "retained"],
+      ["3p-5h", "5 小时", "expired"],
+      ["3p-weekly", "7 天", "missing"],
+    ]) {
+      const row = agy?.querySelector(`[data-window-key="${key}"]`);
+      const span = row?.querySelector("[data-quota-span]");
+      const mark = row?.querySelector("[data-window-status]");
+      if (!span || span.textContent !== expectedSpan || (mark?.dataset.windowStatus ?? null) !== expectedState) {
+        errors.push(`XL ${key}: missing visible span or incorrect state`);
+        continue;
+      }
+      const range = document.createRange();
+      range.selectNodeContents(span);
+      const text = range.getBoundingClientRect();
+      const slot = row.getBoundingClientRect();
+      const markBox = mark?.getBoundingClientRect();
+      if (text.width <= 0 || text.left < slot.left || text.right > slot.right || text.bottom > slot.bottom ||
+          text.right > (markBox?.left ?? slot.right)) {
+        errors.push(`XL ${key}: clipped window span`);
+      }
+    }
+  }
+  if (item.scenario === "withdrawn" && (windows.length || root.querySelector("[data-quota-status]")?.dataset.quotaStatus !== "identity_key_reset"))
+    errors.push("withdrawn entry exposed old windows or lost reason");
+  if (item.scenario === "widget") {
+    const withdrawn = root.querySelector('[data-window-key="3p-5h"]');
+    if (withdrawn && (withdrawn.querySelector(".rd-track") || withdrawn.textContent.includes("%")))
+      errors.push("expired window exposed an ineligible number or track");
+  }
+  if (root.querySelector('[data-conflict="true"]')) errors.push("quota layout reports a fit conflict");
+  if (item.size) {
+    const box = root.querySelector(".widget-body").getBoundingClientRect();
+    const scored = [...root.querySelectorAll("[data-window-status], [data-window-key], [data-quota-status]")];
+    for (const node of scored) {
+      const r = node.getBoundingClientRect();
+      if (r.left < box.left - 1 || r.right > box.right + 1 || r.top < box.top - 1 || r.bottom > box.bottom + 1 ||
+          node.scrollWidth > node.clientWidth + 1)
+        errors.push(`clipped item: ${node.dataset.windowKey ?? node.textContent.trim()}`);
+    }
+  }
+  return { errors, x: Math.floor(bounds.left), y: Math.floor(bounds.top),
+    width: Math.ceil(bounds.width), height: Math.ceil(bounds.height) };
+}
+
+async function pixelDifference(a, b) {
+  async function pixels(source) {
+    const image = new Image();
+    image.src = "data:image/png;base64," + source;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const context = canvas.getContext("2d");
+    context.drawImage(image, 0, 0);
+    return context.getImageData(0, 0, canvas.width, canvas.height);
+  }
+  const [first, second] = await Promise.all([pixels(a), pixels(b)]);
+  const { width, height } = first;
+  if (width !== second.width || height !== second.height) return null;
+  let count = 0;
+  let peak = 0;
+  let x0 = width, y0 = height, x1 = 0, y1 = 0;
+  for (let i = 0; i < width * height; i++) {
+    const delta = Math.max(...[0, 1, 2, 3].map((offset) => Math.abs(first.data[i * 4 + offset] - second.data[i * 4 + offset])));
+    if (!delta) continue;
+    count++;
+    peak = Math.max(peak, delta);
+    const x = i % width;
+    const y = Math.floor(i / width);
+    x0 = Math.min(x0, x);
+    y0 = Math.min(y0, y);
+    x1 = Math.max(x1, x);
+    y1 = Math.max(y1, y);
+  }
+  return { count, peak, bounds: [x0, y0, x1, y1] };
+}
+
+try {
+  const endpoint = await bounded(new Promise((resolve, reject) => {
+    let log = "";
+    chrome.once("error", reject);
+    chrome.stderr.on("data", (chunk) => {
+      log = (log + chunk).slice(-2048);
+      const endpoint = log.match(/DevTools listening on (ws:\S+)/);
+      if (endpoint) resolve(endpoint[1]);
+    });
+  }), "Chrome startup");
+  socket = new WebSocket(endpoint);
+  await bounded(once(socket, "open"), "DevTools connection");
+  socket.addEventListener("message", ({ data }) => {
+    const event = JSON.parse(data);
+    pending.get(event.id)?.(event);
+  });
+
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  const call = (method, params) => send(method, params, sessionId);
+  const evaluate = async (expression) => {
+    const { result, exceptionDetails } = await call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value;
+  };
+  await call("Emulation.setDeviceMetricsOverride", { width: 1000, height: 1040, deviceScaleFactor: 1, mobile: false });
+  if (!check) mkdirSync(output, { recursive: true });
+
+  const recorded = check || selected ? JSON.parse(readFileSync(join(output, "manifest.json"), "utf8")) : null;
+  if (recorded) {
+    assert.equal(recorded.surface, "quota-stability");
+    assert.deepEqual(Object.keys(recorded.files).sort(), cases.map((item) => `${item.name}.png`).sort());
+  }
+  for (const item of selectedCases) {
+    const url = new URL(preview);
+    url.search = new URLSearchParams({ surface: "quota-stability", scenario: item.scenario, lang: item.lang,
+      theme: item.theme, tab: "quota", ...(item.size ? { size: item.size } : {}) }).toString();
+    const navigation = await call("Page.navigate", { url: url.href });
+    assert(!navigation.errorText, navigation.errorText);
+    const ready = `document.querySelector(".quota-stability-stage ${item.size ? ".rd-card" : ".popover"}") && document.readyState === "complete"`;
+    let loaded = false;
+    for (let i = 0; i < 45 && !loaded; i++) {
+      loaded = !!await evaluate(`String(location.href) === ${JSON.stringify(url.href)} && !!(${ready})`);
+      if (!loaded) await delay(50);
+    }
+    assert(loaded, `${item.name}: prototype never rendered (run npm run build:single)`);
+    await evaluate(`document.fonts.ready.then(() => new Promise(resolve => setTimeout(resolve, 120, true)))`);
+    const { errors, ...clip } = await evaluate(`(${inspect.toString()})(${JSON.stringify(item)})`);
+    assert.equal(errors.length, 0, `${item.name}: ${errors.join("; ")}`);
+    const { data } = await call("Page.captureScreenshot", { format: "png", clip: { ...clip, scale: 1 } });
+    const bytes = Buffer.from(data, "base64");
+    const name = `${item.name}.png`;
+    const path = join(output, name);
+    assets[name] = { width: clip.width, height: clip.height, sha256: sha256(bytes) };
+    if (check) {
+      const saved = readFileSync(path);
+      assert.deepEqual({ width: clip.width, height: clip.height, sha256: sha256(saved) }, recorded.files[name]);
+      if (sha256(saved) !== assets[name].sha256) {
+        const difference = await evaluate(`(${pixelDifference.toString()})(${JSON.stringify(saved.toString("base64"))},${JSON.stringify(bytes.toString("base64"))})`);
+        // The artifacts themselves are hashed exactly. Chromium may rasterize a
+        // few antialiased edge pixels differently between headless sessions.
+        assert(difference && difference.count <= clip.width * clip.height * 0.001 && difference.peak <= 16,
+          `${name}: raster difference ${JSON.stringify(difference)}`);
+        if (difference.count) console.log(`${name}: edge drift ${difference.count} px, max channel delta ${difference.peak}`);
+      }
+    } else writeFileSync(path, bytes);
+    console.log(`${item.name} ${clip.width}×${clip.height} OK`);
+  }
+  if (!check) {
+    const manifest = { surface: "quota-stability", files: { ...recorded?.files, ...assets } };
+    writeFileSync(join(output, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+  }
+  console.log(`T7 specimens ${check ? "verified" : "rendered"}: ${selectedCases.length}`);
+} finally {
+  socket?.close();
+  if (chrome.pid && chrome.exitCode == null && chrome.signalCode == null) {
+    chrome.kill();
+    try { await bounded(exited, "Chrome exit", 3000); }
+    catch {
+      chrome.kill("SIGKILL");
+      await bounded(exited, "Chrome cleanup", 3000);
+    }
+  }
+  rmSync(profile, { recursive: true, force: true });
+}
