@@ -343,7 +343,7 @@ struct MenuBarSurfaceView: View {
 				content
 			}
 
-			FooterView(model: model)
+			HealthFooterView(model: model)
 		}
 		.background(DesktopVisualTheme.background)
 		.perfDataFrame(model.perfDataFrame)
@@ -1450,34 +1450,15 @@ private struct HealthCopyButton: NSViewRepresentable {
 	}
 }
 
-struct FooterView: View {
+struct HealthFooterView: View {
 	@Bindable var model: MenuBarViewModel
 
 	var body: some View {
-		let routesText = model.providerRoutesText
-		HStack(spacing: 0) {
-			HStack(spacing: 8) {
-				Text(t(DesktopCopy.footerProviders))
-					.font(.system(size: 11))
-					.foregroundStyle(DesktopVisualTheme.dim)
-				Text(routesText)
-					.font(.system(size: 11, weight: .medium))
-					.lineLimit(1)
-					.frame(maxWidth: .infinity, alignment: .leading)
-			}
-			.padding(.horizontal, 12)
-			.frame(maxWidth: .infinity, minHeight: MenuBarGeometry.footerHeight)
-			.accessibilityElement(children: .ignore)
-			.accessibilityLabel(t(DesktopCopy.footerProviders))
-			.accessibilityValue(routesText)
-			.accessibilityIdentifier("provider-picker.summary")
-			.help(routesText)
-			Rectangle().fill(DesktopVisualTheme.lineSoft).frame(width: 1)
-			healthButton
-		}
-		.fixedSize(horizontal: false, vertical: true)
-		.background(DesktopVisualTheme.surface)
-		.overlay(alignment: .top) { Rectangle().fill(DesktopVisualTheme.lineSoft).frame(height: 1) }
+		healthButton
+			.frame(maxWidth: .infinity, alignment: .trailing)
+			.frame(height: MenuBarGeometry.footerHeight)
+			.background(DesktopVisualTheme.surface)
+			.overlay(alignment: .top) { Rectangle().fill(DesktopVisualTheme.lineSoft).frame(height: 1) }
 	}
 
 	private var healthButton: some View {
@@ -1501,6 +1482,7 @@ struct FooterView: View {
 				.contentShape(Rectangle())
 		}
 		.buttonStyle(.plain)
+		.accessibilityIdentifier("health.entry")
 		.accessibilityLabel(attention == nil ? t(DesktopCopy.healthTitle) : "\(t(DesktopCopy.healthTitle)) · \(t(DesktopCopy.healthAttention))")
 	}
 }

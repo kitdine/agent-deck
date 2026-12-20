@@ -2936,7 +2936,7 @@ final class SchemaSignalAcceptanceTests: XCTestCase {
 	}
 
 	func testSchemaSignalNativeMatrix() async throws {
-		_ = try Self.fixtureHome(in: ProcessInfo.processInfo.environment)
+		let home = try Self.fixtureHome(in: ProcessInfo.processInfo.environment)
 		let oldLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
 		defer {
 			if let oldLocale { setenv("AGENTDECK_TEST_LOCALE", oldLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") }
@@ -2944,18 +2944,36 @@ final class SchemaSignalAcceptanceTests: XCTestCase {
 		let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 		let fixture = try Data(contentsOf: repository.appendingPathComponent("desktop/fixtures/v1/snapshot-schema-ahead.json"))
 		let envelope = try decodeDesktopWireEnvelopeV1(fixture)
-		let directory = URL(fileURLWithPath: "/private/tmp/agentdeck-schema-acceptance-native")
+		let directory = URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("schema-acceptance")
 		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 		for language in ["en", "zh-Hans"] {
 			setenv("AGENTDECK_TEST_LOCALE", language, 1)
 			let width = 420
 			XCTAssertEqual(MenuBarGeometry.width, CGFloat(width))
 			let host = StubDesktopHost(behavior: .envelope(envelope))
-			let model = await makeModel(host: host)
+			let transport = StubSwitchTransport(outcome: .failed(code: "state_busy"))
+			let model = await makeModel(host: host, transport: transport)
 			await model.coordinator.refresh()
 			XCTAssertTrue(model.hasSchemaSignal)
 			XCTAssertTrue(model.notices.contains { $0.id == "schema" && $0.opensHealthDetail })
-			XCTAssertEqual(model.footer.routesText, t(DesktopCopy.schemaSignalFooter))
+			let popover = try ProviderSwitchPopoverTests.Fixture(model: model)
+			defer { popover.close() }
+			try popover.show()
+			let notice = t(DesktopCopy.schemaSignalNotice)
+			try await popover.waitForText(notice)
+			popover.assertNoSummary()
+			try popover.assertHealthEntry(attention: true)
+			try await popover.press(label: notice)
+			try await popover.waitForText(t(DesktopCopy.schemaSignalCause, Int64(99), Int64(41)))
+			try await popover.waitForText(t(DesktopCopy.schemaSignalRecovery))
+			XCTAssertTrue(model.showsHealthDetail)
+			try await popover.press(label: t(DesktopCopy.healthBack))
+			try await popover.waitForText(notice)
+			try await popover.press(id: "provider-picker.entry")
+			try await popover.waitForText(t(DesktopCopy.schemaSignalSwitchUnavailable))
+			XCTAssertTrue(popover.has(id: "provider-picker.current", containing: t(DesktopCopy.pickerProviderUnavailable)))
+			try await popover.press(label: t(DesktopCopy.panelUsage))
+			try await popover.waitForText(notice)
 			for mode in MenuBarValueMode.allCases {
 				model.preferences.menuBarValue = mode
 				XCTAssertTrue(model.menuBarBadged, "schema badge must survive \(mode)")
@@ -2982,14 +3000,44 @@ final class SchemaSignalAcceptanceTests: XCTestCase {
 					add(attachment)
 				}
 			}
+			model.showsHealthDetail = false
 			host.behavior = .envelope(WireFixture.envelope())
 			await model.coordinator.refresh()
 			XCTAssertFalse(model.hasSchemaSignal)
 			XCTAssertFalse(model.menuBarBadged)
 			XCTAssertFalse(model.notices.contains { $0.id == "schema" })
+
+			// Carry a live confirmation, then a retryable failure, across a schema change.
+			try await popover.press(id: "provider-picker.entry")
+			try await popover.press(label: "aigocode · work · \(t(DesktopCopy.switchWrapper))")
+			let confirm = t(DesktopCopy.pickerConfirm)
+			try await popover.waitForText(confirm)
+			XCTAssertTrue(try popover.buttonEnabled(confirm))
+			let target = try XCTUnwrap(model.pendingConfirmation)
+			host.behavior = .envelope(envelope)
+			await model.coordinator.refresh()
+			try await popover.waitForText(t(DesktopCopy.schemaSignalSwitchUnavailable))
+			XCTAssertFalse(try popover.buttonEnabled(confirm))
+			model.confirmSwitch()
+			XCTAssertEqual(model.pendingConfirmation, target)
+			let before = await transport.recordedTargets()
+			XCTAssertTrue(before.isEmpty)
+
+			host.behavior = .envelope(WireFixture.envelope())
+			await model.coordinator.refresh()
+			try await popover.press(label: confirm)
+			let retry = t(DesktopCopy.retry)
+			try await popover.waitForText(retry)
+			XCTAssertTrue(try popover.buttonEnabled(retry))
+			host.behavior = .envelope(envelope)
+			await model.coordinator.refresh()
+			try await popover.waitForText(t(DesktopCopy.schemaSignalSwitchUnavailable))
+			XCTAssertFalse(try popover.buttonEnabled(retry))
+			model.retrySwitch()
+			XCTAssertEqual(model.providerPicker?.operation, .failed(target, code: "state_busy"))
+			let after = await transport.recordedTargets()
+			XCTAssertEqual(after, [target])
 		}
-		// Rendering and model-driven navigation do not assert real VoiceOver
-		// speech order or disclosure operation; those remain manual acceptance.
 	}
 }
 

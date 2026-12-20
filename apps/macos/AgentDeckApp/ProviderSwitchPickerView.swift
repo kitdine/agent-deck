@@ -498,7 +498,7 @@ struct ProviderSwitchPickerView: View {
 			.font(.caption).foregroundStyle(DesktopVisualTheme.muted).fixedSize(horizontal: false, vertical: true)
 	}
 
-	private var currentProvider: String { model.currentRoute?.provider ?? t(DesktopCopy.footerProviderUnavailable) }
+	private var currentProvider: String { model.currentRoute?.provider ?? t(DesktopCopy.pickerProviderUnavailable) }
 	private var isComposing: Bool { (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true }
 
 	private func mode(_ viaWrapper: Bool) -> String { t(viaWrapper ? DesktopCopy.switchWrapper : DesktopCopy.switchDirect) }

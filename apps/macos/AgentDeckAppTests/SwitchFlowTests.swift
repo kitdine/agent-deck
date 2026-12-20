@@ -12,12 +12,20 @@ final class SwitchFlowTests: XCTestCase {
 		return (model, transport, host)
 	}
 
-	func testSelectingAnOptionOnlyOpensConfirmation() async {
-		let (model, transport, _) = await makeReadyModel(outcome: .succeeded)
-		let row = model.footer.sections.first(where: { $0.id == "codex" })?.rows.first { $0.enabled }
-		XCTAssertNotNil(row?.target)
+	private func selectReadyTarget(_ model: MenuBarViewModel) throws {
+		model.showProviderPicker()
+		let picker = try XCTUnwrap(model.providerPicker)
+		XCTAssertEqual(picker.client, .codex)
+		XCTAssertEqual(picker.currentRoute?.provider, "official")
+		let option = try XCTUnwrap(picker.groups.compactMap(\.directOption).first)
+		let target = ProviderSwitchTarget(option)
+		model.selectProviderTarget(target)
+		XCTAssertEqual(model.providerPicker?.confirmingTarget, target)
+	}
 
-		model.pendingConfirmation = row?.target
+	func testSelectingAnOptionOnlyOpensConfirmation() async throws {
+		let (model, transport, _) = await makeReadyModel(outcome: .succeeded)
+		try selectReadyTarget(model)
 		guard case let .confirming(target, message) = model.switchPresentation else {
 			return XCTFail("selecting an option must open a confirmation")
 		}
@@ -27,10 +35,10 @@ final class SwitchFlowTests: XCTestCase {
 		XCTAssertTrue(recorded.isEmpty, "no switch runs before confirmation")
 	}
 
-	func testConfirmationUsesExactlyTheResolvedOption() async {
+	func testConfirmationUsesExactlyTheResolvedOption() async throws {
 		let (model, transport, host) = await makeReadyModel(outcome: .succeeded)
-		let row = model.footer.sections.first(where: { $0.id == "codex" })?.rows.first { $0.enabled }
-		model.pendingConfirmation = row?.target
+		try selectReadyTarget(model)
+		host.behavior = .envelope(WireFixture.envelope(routes: [ProviderPickerFixture.route("aigocode", client: "codex", via: true)]))
 		let refreshesBefore = host.refreshCount
 		model.confirmSwitch()
 		await Task.yield()
@@ -42,14 +50,13 @@ final class SwitchFlowTests: XCTestCase {
 		XCTAssertEqual(recorded.first?.provider, "aigocode")
 		XCTAssertEqual(recorded.first?.credential, "work")
 		XCTAssertEqual(recorded.first?.viaWrapper, true)
-		XCTAssertGreaterThan(host.refreshCount, refreshesBefore, "a successful switch triggers one replacement refresh")
+		XCTAssertEqual(model.providerPicker?.currentRoute?.provider, "aigocode")
+		XCTAssertEqual(host.refreshCount, refreshesBefore + 1, "a successful switch triggers one replacement refresh")
 	}
 
-	func testTypedFailureLeavesPresentedStateUnchangedAndShowsTheCodeOnly() async {
+	func testTypedFailureLeavesPresentedStateUnchangedAndShowsTheCodeOnly() async throws {
 		let (model, _, _) = await makeReadyModel(outcome: .failed(code: "state_busy"))
-		let routesBefore = model.footer.routesText
-		let row = model.footer.sections.first(where: { $0.id == "codex" })?.rows.first { $0.enabled }
-		model.pendingConfirmation = row?.target
+		try selectReadyTarget(model)
 		model.confirmSwitch()
 		try? await Task.sleep(for: .milliseconds(200))
 
@@ -57,13 +64,12 @@ final class SwitchFlowTests: XCTestCase {
 			return XCTFail("a typed failure must be presented as a failure")
 		}
 		XCTAssertEqual(message, t(DesktopCopy.switchFailed, "state_busy"))
-		XCTAssertEqual(model.footer.routesText, routesBefore, "the previous provider is still current")
+		XCTAssertEqual(model.providerPicker?.currentRoute?.provider, "official", "the previous provider is still current")
 	}
 
-	func testIndeterminateOutcomeClaimsNeitherSuccessNorFailure() async {
+	func testIndeterminateOutcomeClaimsNeitherSuccessNorFailure() async throws {
 		let (model, _, _) = await makeReadyModel(outcome: .indeterminate)
-		let row = model.footer.sections.first(where: { $0.id == "codex" })?.rows.first { $0.enabled }
-		model.pendingConfirmation = row?.target
+		try selectReadyTarget(model)
 		model.confirmSwitch()
 		try? await Task.sleep(for: .milliseconds(200))
 
@@ -73,23 +79,26 @@ final class SwitchFlowTests: XCTestCase {
 		XCTAssertEqual(message, t(DesktopCopy.switchIndeterminate))
 	}
 
-	func testEveryOtherOptionIsBlockedWhileASwitchIsInFlight() async {
+	func testEveryOtherOptionIsBlockedWhileASwitchIsInFlight() async throws {
 		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
 		let transport = SuspendingSwitchTransport()
 		let model = await makeModel(host: host, transport: transport)
 		await model.coordinator.refresh()
 
-		let row = model.footer.sections.first(where: { $0.id == "codex" })?.rows.first { $0.enabled }
-		model.pendingConfirmation = row?.target
+		try selectReadyTarget(model)
 		model.confirmSwitch()
 		try? await Task.sleep(for: .milliseconds(100))
 
 		XCTAssertTrue(model.switchPresentation.blocksSurface)
-		for section in model.footer.sections {
-			for candidate in section.rows {
-				XCTAssertFalse(candidate.enabled)
-				XCTAssertEqual(candidate.detail, t(DesktopCopy.switchOptionBlocked), "the overlay replaces each option's own reason")
-			}
+		let picker = try XCTUnwrap(model.providerPicker)
+		XCTAssertFalse(picker.allowsChoosing)
+		XCTAssertFalse(picker.allowsBrowsing)
+		XCTAssertEqual(model.switchPresentation, .inFlight(message: t(DesktopCopy.switchInFlight)))
+		model.selectProviderPickerClient(.claude)
+		XCTAssertEqual(model.providerPickerClient, .codex)
+		for option in picker.groups.flatMap(\.readyOptions) {
+			model.selectProviderTarget(ProviderSwitchTarget(option))
+			XCTAssertNil(model.pendingConfirmation)
 		}
 		await transport.release()
 	}
@@ -102,16 +111,16 @@ final class SwitchFlowTests: XCTestCase {
 		XCTAssertNil(model.reasonCopy(nil))
 	}
 
-	func testCurrentRoutesRemainVisibleWhenNoCandidatesAreOffered() async {
+	func testCurrentRoutesRemainVisibleWhenNoCandidatesAreOffered() async throws {
 		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope(candidates: [])))
 		let model = await makeModel(host: host)
 		await model.coordinator.refresh()
 
-		XCTAssertTrue(model.footer.switchingAvailable)
-		XCTAssertFalse(model.footer.routesText.isEmpty, "current routes stay readable")
-		let codex = model.footer.sections.first(where: { $0.id == "codex" })
-		XCTAssertEqual(codex?.rows.map(\.label), ["official"])
-		XCTAssertTrue(codex?.rows.first?.isCurrent ?? false)
+		XCTAssertTrue(model.canToggleProviderPicker)
+		model.showProviderPicker()
+		let picker = try XCTUnwrap(model.providerPicker)
+		XCTAssertEqual(picker.currentRoute?.provider, "official")
+		XCTAssertTrue(picker.groups.isEmpty)
 	}
 }
 

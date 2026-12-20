@@ -80,7 +80,14 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 		try await wait { model.providerPicker?.operation == .idle }
 		XCTAssertNil(model.providerPicker?.confirmingTarget)
 		try await popover.press(label: t(DesktopCopy.panelUsage))
-		try await wait { popover.has(id: "provider-picker.summary", containing: self.claudeTarget.provider) }
+		try await wait { popover.has(id: "health.entry") && model.providerPicker == nil }
+		XCTAssertTrue(popover.labels.contains(t(DesktopCopy.healthBack)))
+		popover.assertNoSummary()
+		try await popover.press(id: "provider-picker.entry")
+		try await popover.press(label: "Claude")
+		try await wait { popover.has(id: "provider-picker.current", containing: self.claudeTarget.provider) }
+		try await popover.press(label: t(DesktopCopy.panelUsage))
+		try await wait { model.providerPicker == nil }
 		XCTAssertEqual(model.selectedClient, "codex")
 		XCTAssertEqual(model.selectedPanel, .breakdown)
 		XCTAssertEqual(model.selectedPeriod, "7d")
@@ -126,6 +133,11 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 		XCTAssertTrue(popover.has(id: "provider-picker.current", containing: t(DesktopCopy.pickerLastRead)))
 		XCTAssertEqual(model.providerPicker?.currentRoute?.provider, "trusted-codex")
 		XCTAssertEqual(model.providerPicker?.operation, .idle)
+		try await popover.press(label: t(DesktopCopy.panelUsage))
+		try await wait { popover.has(id: "health.entry") }
+		popover.assertNoSummary()
+		XCTAssertTrue(popover.has(id: "provider-picker.entry"))
+		XCTAssertFalse(popover.labels.contains { $0.contains("trusted-codex") })
 	}
 
 	func testIndeterminateResultSurvivesMatchingReadbackAndReopen() async throws {
@@ -222,18 +234,83 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 					try popover.show()
 					try await wait { popover.has(id: "provider-picker.entry") }
 					XCTAssertEqual(popover.hosting.bounds.width, CGFloat(width), accuracy: 1)
-					XCTAssertTrue(popover.has(id: "provider-picker.summary", containing: "trusted-codex"))
+					popover.assertNoSummary()
+					XCTAssertFalse(popover.labels.contains { $0.contains("trusted-codex") })
+					XCTAssertNil(model.healthAttention)
+					try popover.assertHealthEntry(attention: false)
+					let window = try XCTUnwrap(popover.hosting.window)
+					try await popover.press(id: "health.entry")
+					try await wait { popover.labels.contains(t(DesktopCopy.healthBack)) }
+					XCTAssertTrue(popover.hosting.window === window)
+					try popover.assertHealthEntry(attention: false)
+					try await popover.press(label: t(DesktopCopy.healthBack))
+					try await wait { !model.showsHealthDetail }
 					try popover.attach("Provider toolbar — \(width)pt \(language) \(appearance)")
 					try await popover.press(id: "provider-picker.entry")
 					try await select(codexTarget, in: popover)
 					XCTAssertTrue(popover.has(id: "provider-picker.current", containing: "trusted-codex"))
 					XCTAssertTrue(popover.labels.contains { $0.contains("staff") && $0.contains(t(DesktopCopy.switchWrapper)) })
-					XCTAssertFalse(popover.has(id: "provider-picker.summary"))
+					popover.assertNoSummary()
+					XCTAssertFalse(popover.has(id: "health.entry"))
 					try popover.attach("Provider confirmation — \(width)pt \(language) \(appearance)")
 					print("Provider layout: width=\(popover.hosting.bounds.width), lang=\(language), appearance=\(appearance)")
 				}
 			}
 		}
+	}
+
+	func testLongProviderAndCredentialRemainReadableWithoutFooterSummary() async throws {
+		let provider = String(repeating: "alpha-target-", count: 7) + "provider-detail"
+		let credential = String(repeating: "TeamCredential", count: 7) + "Suffix"
+		let target = ProviderSwitchTarget(client: "codex", provider: provider, credential: credential, viaWrapper: true)
+		let candidate = ProviderPickerFixture.candidate(provider, [
+			ProviderPickerFixture.option(provider, credential: credential, via: true),
+		])
+		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope(candidates: [candidate])))
+		let model = await makeModel(host: host, transport: StubSwitchTransport(outcome: .failed(code: "state_busy")))
+		await model.coordinator.refresh()
+		let popover = try Fixture(model: model)
+		defer { popover.close() }
+		try popover.show()
+		try await popover.press(id: "provider-picker.entry")
+		try await select(target, in: popover)
+		XCTAssertTrue(popover.labels.contains { $0.contains(provider) && $0.contains(t(DesktopCopy.pickerSwitchTo)) })
+		XCTAssertTrue(popover.labels.contains { $0.contains(credential) && $0.contains("Codex") })
+		try popover.assertWrappedTarget(target, heading: t(DesktopCopy.pickerSwitchTo), action: t(DesktopCopy.pickerConfirm))
+		try await popover.press(label: t(DesktopCopy.pickerConfirm))
+		try await popover.waitForText(t(DesktopCopy.switchFailed, "state_busy"))
+		try popover.assertWrappedTarget(target, heading: t(DesktopCopy.pickerRequested), action: t(DesktopCopy.retry))
+		try await popover.press(label: t(DesktopCopy.pickerClose))
+		try await popover.press(label: t(DesktopCopy.panelUsage))
+		try await wait { popover.has(id: "health.entry") }
+		popover.assertNoSummary()
+		XCTAssertNil(model.pendingConfirmation)
+	}
+
+	func testWarningHealthAndMultipleTargetsSurvivePickerReturn() async throws {
+		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope(
+			health: WireFixture.warningHealth, candidates: [WireFixture.multiTargetCandidate])))
+		let model = await makeModel(host: host)
+		await model.coordinator.refresh()
+		let popover = try Fixture(model: model)
+		defer { popover.close() }
+		try popover.show()
+		try await wait { popover.has(id: "health.entry") }
+		try popover.assertHealthEntry(attention: true)
+		popover.assertNoSummary()
+		try await popover.press(id: "health.entry")
+		try await wait { popover.labels.contains(t(DesktopCopy.healthBack)) }
+		try await popover.press(id: "provider-picker.entry")
+		try await popover.press(label: "aigocode · \(t(DesktopCopy.switchChooseTarget, Int64(2)))")
+		for mode in [DesktopCopy.switchWrapper, DesktopCopy.switchDirect] {
+			try await wait { popover.labels.contains("aigocode · work · \(t(mode))") }
+		}
+		try await popover.press(label: t(DesktopCopy.panelUsage))
+		try await wait { popover.labels.contains(t(DesktopCopy.healthBack)) }
+		try popover.assertHealthEntry(attention: true)
+		popover.assertNoSummary()
+		try await popover.press(id: "health.entry")
+		try await wait { !model.showsHealthDetail }
 	}
 
 	func testSchemaSignalDisablesConfirmationForAnAlreadySelectedTarget() async throws {
@@ -354,7 +431,7 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 	}
 
 	@MainActor
-	private final class Fixture {
+	final class Fixture {
 		let model: MenuBarViewModel
 		let controller: MenuBarItemController
 		let hosting: NSView
@@ -435,6 +512,109 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 
 		func has(id: String, containing text: String = "") -> Bool {
 			elements.contains { $0.id == id && (text.isEmpty || $0.text.contains(text)) }
+		}
+
+		func assertNoSummary(file: StaticString = #filePath, line: UInt = #line) {
+			XCTAssertFalse(has(id: "provider-picker.summary"), file: file, line: line)
+			XCTAssertFalse(labels.contains { $0.contains("Unavailable · app is older") || $0.contains("不可用 · 应用版本过旧") },
+				file: file, line: line)
+		}
+
+		func assertHealthEntry(attention: Bool) throws {
+			let entry = try XCTUnwrap(elements.first { $0.id == "health.entry" })
+			let title = t(DesktopCopy.healthTitle)
+			XCTAssertEqual(entry.label, attention ? "\(title) · \(t(DesktopCopy.healthAttention))" : title)
+			let frame = try screenFrame(entry.object)
+			let window = try XCTUnwrap(hosting.window)
+			let panel = window.convertToScreen(hosting.convert(hosting.bounds, to: nil))
+			XCTAssertEqual(frame.width, 33, accuracy: 1)
+			XCTAssertEqual(frame.height, MenuBarGeometry.footerHeight, accuracy: 1)
+			XCTAssertEqual(frame.maxX, panel.maxX, accuracy: 1)
+			XCTAssertEqual(frame.minY, panel.minY, accuracy: 1)
+
+			// Sample the 6 pt dot inside the button, away from the heart and its selected background.
+			let dot = CGRect(x: frame.maxX - 14, y: frame.maxY - 14, width: 6, height: 6)
+			let bitmap = try renderedRegion(dot)
+			var colored = 0
+			for y in 0 ..< bitmap.pixelsHigh {
+				for x in 0 ..< bitmap.pixelsWide {
+					let color = try XCTUnwrap(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+					if color.redComponent - color.blueComponent > 0.2 && color.redComponent > color.greenComponent {
+						colored += 1
+					}
+				}
+			}
+			let coverage = Double(colored) / Double(bitmap.pixelsWide * bitmap.pixelsHigh)
+			if attention { XCTAssertGreaterThan(coverage, 0.4, "Missing Health attention dot") }
+			else { XCTAssertEqual(coverage, 0, "Unexpected Health attention dot") }
+		}
+
+		private func renderedRegion(_ screen: CGRect) throws -> NSBitmapImageRep {
+			let window = try XCTUnwrap(hosting.window)
+			let rect = hosting.convert(window.convertFromScreen(screen), from: nil).integral
+			XCTAssertTrue(hosting.bounds.insetBy(dx: -1, dy: -1).contains(rect), "Offscreen content \(rect)")
+			let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: rect))
+			hosting.cacheDisplay(in: rect, to: bitmap)
+			return bitmap
+		}
+
+		func assertWrappedTarget(_ target: ProviderSwitchTarget, heading: String, action: String) throws {
+			let credential = try XCTUnwrap(target.credential)
+			let nodes = elements
+			// The catalog may elide a row. Measure only the confirmation or failure details.
+			let provider = try XCTUnwrap(nodes.first { $0.text.contains(heading) && $0.text.contains(target.provider) })
+			let details = try XCTUnwrap(nodes.first { $0.text.contains("Codex") && $0.text.contains(credential) })
+			for (node, minimum, field) in [(provider, 3, "heading and provider"), (details, 2, "credential")] {
+				let frame = try screenFrame(node.object)
+				let image = try renderedRegion(frame)
+				// A label can still expose its entire value when SwiftUI draws a single line.
+				// Count separate horizontal bands of text ink in the actual rendered bounds.
+				var bands = 0
+				var inText = false
+				for y in 0 ..< image.pixelsHigh {
+					var low: CGFloat = 1
+					var high: CGFloat = 0
+					for x in 0 ..< image.pixelsWide {
+						let pixel = try XCTUnwrap(image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+						low = min(low, pixel.greenComponent)
+						high = max(high, pixel.greenComponent)
+						if high - low > 0.15 { break }
+					}
+					let ink = high - low > 0.15
+					if ink && !inText { bands += 1 }
+					inText = ink
+				}
+				XCTAssertGreaterThanOrEqual(bands, minimum, "\(field) does not wrap in \(frame)")
+			}
+			let button = try XCTUnwrap(nodes.first { $0.label == action })
+			let bounds = try screenFrame(button.object)
+			XCTAssertFalse(bounds.isEmpty)
+			_ = try renderedRegion(bounds)
+			XCTAssertTrue(try buttonEnabled(action))
+		}
+
+		private func screenFrame(_ object: NSObject) throws -> CGRect {
+			try XCTUnwrap(object.value(forKey: "accessibilityFrame") as? NSValue).rectValue
+		}
+
+		func buttonEnabled(_ label: String) throws -> Bool {
+			let button = try XCTUnwrap(elements.first { $0.label == label && $0.object.responds(to: #selector(NSAccessibilityProtocol.accessibilityPerformPress)) })
+			return try XCTUnwrap(button.object.value(forKey: "accessibilityEnabled") as? NSNumber).boolValue
+		}
+
+		func waitForText(_ text: String, file: StaticString = #filePath, line: UInt = #line) async throws {
+			let deadline = ContinuousClock.now + .seconds(3)
+			repeat {
+				if let window = hosting.window {
+					let panel = window.convertToScreen(hosting.convert(hosting.bounds, to: nil))
+					for element in elements where element.text.contains(text) {
+						let frame = try screenFrame(element.object)
+						if !frame.isEmpty && panel.intersects(frame) { return }
+					}
+				}
+				try await Task.sleep(for: .milliseconds(20))
+			} while ContinuousClock.now < deadline
+			_ = try XCTUnwrap(nil as Bool?, "Missing \(text) in \(labels)", file: file, line: line)
 		}
 
 		func press(id: String? = nil, label: String? = nil) async throws {

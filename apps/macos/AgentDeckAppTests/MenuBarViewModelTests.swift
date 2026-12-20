@@ -371,7 +371,12 @@ final class MenuBarViewModelTests: XCTestCase {
 				XCTAssertTrue(model.menuBarBadged)
 				XCTAssertFalse(model.presentation.isBadged)
 				XCTAssertEqual(model.menuBarAccessibilityLabel, t(DesktopCopy.badgedSchemaSignal))
-				XCTAssertEqual(model.footer.routesText, t(DesktopCopy.schemaSignalFooter))
+				XCTAssertEqual(model.notices.first?.text, t(DesktopCopy.schemaSignalNotice))
+				model.showProviderPicker()
+				let picker = try XCTUnwrap(model.providerPicker)
+				XCTAssertTrue(picker.hasSchemaSignal)
+				XCTAssertFalse(picker.allowsChoosing)
+				XCTAssertNil(picker.currentRoute)
 				XCTAssertEqual(model.sectionUnavailableText, t(DesktopCopy.schemaSignalSectionUnavailable))
 				XCTAssertEqual(model.switchingUnavailableText, t(DesktopCopy.schemaSignalSwitchUnavailable))
 				let row = try XCTUnwrap(model.healthDetail.rows.first)
@@ -2020,31 +2025,38 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertEqual(model.usagePanel.buckets.count, 3, "the host never invents absent daily buckets")
 	}
 
-	func testProviderSelectorIsGroupedAndCarriesOneStatusPerRow() async {
+	func testProviderSelectorIsGroupedAndCarriesOneStatusPerRow() async throws {
 		let model = await readyModel()
-		let footer = model.footer
-
-		XCTAssertEqual(footer.sections.map(\.id), ["codex", "claude"])
-		XCTAssertEqual(footer.sections.map(\.title), ["Codex", "Claude"])
-		XCTAssertEqual(footer.sections[0].rows.map(\.label), ["official", "aigocode"])
-		XCTAssertTrue(footer.sections[0].rows[0].isCurrent)
-		XCTAssertEqual(footer.sections[0].rows[1].target?.provider, "aigocode")
-		XCTAssertTrue(footer.sections[1].rows.isEmpty, "an empty client group stays visible instead of borrowing another client's options")
-		for row in footer.sections.flatMap(\.rows) {
-			XCTAssertFalse(row.isCurrent && row.enabled, "a current route is status, not another mutation target")
-			XCTAssertEqual(row.enabled, row.target != nil || !row.choices.isEmpty)
-			XCTAssertTrue(row.isCurrent || row.enabled || row.detail != nil)
-		}
+		let clients = ProviderSwitchPickerModel.Client.allCases
+		XCTAssertEqual(clients.map(\.rawValue), ["codex", "claude"])
+		XCTAssertEqual(clients.map(\.label), ["Codex", "Claude"])
+		model.showProviderPicker()
+		let picker = try XCTUnwrap(model.providerPicker)
+		XCTAssertEqual(picker.currentRoute?.provider, "official")
+		XCTAssertEqual(picker.groups.map(\.provider), ["aigocode"])
+		let group = try XCTUnwrap(picker.groups.first)
+		XCTAssertEqual(group.directOption?.provider, "aigocode")
+		XCTAssertEqual(group.disclosedOptions.map(\.reasonCode), ["wrapper_not_configured"])
+		XCTAssertFalse(group.disclosedOptions.contains(where: \.ready))
+		XCTAssertTrue(picker.allowsChoosing)
+		model.selectProviderPickerClient(.claude)
+		let claude = try XCTUnwrap(model.providerPicker)
+		XCTAssertEqual(claude.client, .claude)
+		XCTAssertNil(claude.currentRoute)
+		XCTAssertTrue(claude.groups.isEmpty)
 	}
 
-	func testProviderWithMultipleReadyTargetsUsesOneRowAndASecondLevel() async {
+	func testProviderWithMultipleReadyTargetsUsesOneRowAndASecondLevel() async throws {
 		let model = await readyModel(envelope: WireFixture.envelope(candidates: [WireFixture.multiTargetCandidate]))
-		let rows = model.footer.sections.first(where: { $0.id == "codex" })?.rows ?? []
-		let provider = try! XCTUnwrap(rows.first(where: { $0.label == "aigocode" }))
-
-		XCTAssertNil(provider.target)
-		XCTAssertEqual(provider.choices.map(\.label), ["work · \(t(DesktopCopy.switchWrapper))", "work · \(t(DesktopCopy.switchDirect))"])
-		XCTAssertEqual(provider.detail, t(DesktopCopy.switchChooseTarget, Int64(2)))
+		model.showProviderPicker()
+		let picker = try XCTUnwrap(model.providerPicker)
+		XCTAssertEqual(picker.groups.map(\.provider), ["aigocode"])
+		let group = try XCTUnwrap(picker.groups.first)
+		XCTAssertNil(group.directOption)
+		XCTAssertEqual(group.readyOptions.count, 2)
+		XCTAssertEqual(group.disclosedOptions.map(ProviderSwitchTarget.init), [true, false].map {
+			ProviderSwitchTarget(client: "codex", provider: "aigocode", credential: "work", viaWrapper: $0)
+		})
 	}
 
 	// MARK: Accessibility and privacy
