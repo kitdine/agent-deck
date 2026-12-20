@@ -532,7 +532,7 @@ struct ProviderSwitchPickerView: View {
 		let sectionHeight: CGFloat = filter == .all && !results.unavailable.isEmpty ? 24 : 0
 		let contentHeight = CGFloat(groups.count) * Self.groupRowHeight
 			+ CGFloat(nestedCount) * Self.targetRowHeight + sectionHeight
-		let limit: CGFloat = width <= MenuBarGeometry.narrowWidth ? 175 : 204
+		let limit: CGFloat = 204
 		return min(limit, max(Self.minimumListHeight, contentHeight))
 	}
 

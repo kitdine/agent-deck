@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import AgentDeck
 import AgentDeckShared
@@ -157,29 +158,79 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 		XCTAssertTrue(model.canToggleProviderPicker)
 	}
 
-	func testProductionLayoutAndRouteLabelsAcrossWidthsLanguagesAndAppearances() async throws {
-		for width in [280, 420] {
-			for language in ["en", "zh-Hans"] {
-				for appearance in ["light", "dark"] {
-					try await withLayoutEnvironment(width: String(width), language: language, appearance: appearance) {
-						let host = StubDesktopHost(behavior: .envelope(snapshot()))
-						let model = await makeModel(host: host)
-						await model.coordinator.refresh()
-						let popover = try Fixture(model: model)
-						defer { popover.close() }
-						try popover.show()
-						try await wait { popover.has(id: "provider-picker.entry") }
-						XCTAssertEqual(popover.hosting.bounds.width, CGFloat(width), accuracy: 1)
-						XCTAssertTrue(popover.has(id: "provider-picker.summary", containing: "trusted-codex"))
-						try popover.attach("Provider toolbar — \(width)pt \(language) \(appearance)")
-						try await popover.press(id: "provider-picker.entry")
-						try await select(codexTarget, in: popover)
-						XCTAssertTrue(popover.has(id: "provider-picker.current", containing: "trusted-codex"))
-						XCTAssertTrue(popover.labels.contains { $0.contains("staff") && $0.contains(t(DesktopCopy.switchWrapper)) })
-						XCTAssertFalse(popover.has(id: "provider-picker.summary"))
-						try popover.attach("Provider confirmation — \(width)pt \(language) \(appearance)")
-						print("Provider layout: width=\(popover.hosting.bounds.width), lang=\(language), appearance=\(appearance)")
-					}
+	func testFixedWidthOnOpenAndReopenPreservesPreferencesWithAndWithoutLegacy280() async throws {
+		let key = "AGENTDECK_TEST_WIDTH"
+		let previous = ProcessInfo.processInfo.environment[key]
+		defer {
+			if let previous { setenv(key, previous, 1) } else { unsetenv(key) }
+		}
+		for legacy in [false, true] {
+			if legacy { setenv(key, "280", 1) } else { unsetenv(key) }
+			let suite = "AgentDeck.FixedWidth.\(UUID().uuidString)"
+			let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+			defer { defaults.removePersistentDomain(forName: suite) }
+			let values: [String: Any] = [
+				"desktop.menuBarValue": "tokens", "desktop.menuBarScope": "followPanel",
+				"desktop.periodicRefresh": false, "quota.probeEnabled": true,
+				"quota.probeIntervalMinutes": 15, "quota.alertsEnabled": true,
+			]
+			defaults.setPersistentDomain(values, forName: suite)
+			let preferences = DesktopPreferences(defaults: defaults, registrar: StubLoginItemRegistrar())
+			let model = await makeModel(host: StubDesktopHost(behavior: .envelope(snapshot())), preferences: preferences)
+			await model.coordinator.refresh()
+			let popover = try Fixture(model: model)
+			defer { popover.close() }
+			for _ in 0 ..< 2 {
+				try popover.show()
+				let window = try XCTUnwrap(popover.hosting.window)
+				let hosting = try XCTUnwrap(popover.hosting.nextResponder as? NSHostingController<MenuBarSurfaceView>)
+				func checkWidth() {
+					popover.hosting.layoutSubtreeIfNeeded()
+					XCTAssertTrue(popover.hosting.window === window)
+					XCTAssertEqual(popover.hosting.bounds.width, 420, accuracy: 0.5)
+					XCTAssertEqual(hosting.sizeThatFits(in: CGSize(width: 600, height: popover.hosting.bounds.height)).width, 420, accuracy: 0.5)
+					XCTAssertEqual(defaults.persistentDomain(forName: suite) as NSDictionary?, values as NSDictionary)
+				}
+				try await wait { popover.has(id: "provider-picker.entry") }
+				checkWidth()
+				model.showsHealthDetail = true
+				try await wait { popover.labels.contains(t(DesktopCopy.healthBack)) }
+				checkWidth()
+				try await popover.press(label: t(DesktopCopy.healthBack))
+				try await wait { !model.showsHealthDetail }
+				try await popover.press(id: "provider-picker.entry")
+				try await wait { popover.has(id: "provider-picker.current") }
+				checkWidth()
+				model.hideProviderPicker()
+				try await wait { popover.has(id: "provider-picker.entry") }
+				checkWidth()
+				popover.controller.closePopover()
+			}
+		}
+	}
+
+	func testProductionLayoutAndRouteLabelsAt420AcrossLanguagesAndAppearances() async throws {
+		let width = 420
+		for language in ["en", "zh-Hans"] {
+			for appearance in ["light", "dark"] {
+				try await withLayoutEnvironment(language: language, appearance: appearance) {
+					let host = StubDesktopHost(behavior: .envelope(snapshot()))
+					let model = await makeModel(host: host)
+					await model.coordinator.refresh()
+					let popover = try Fixture(model: model)
+					defer { popover.close() }
+					try popover.show()
+					try await wait { popover.has(id: "provider-picker.entry") }
+					XCTAssertEqual(popover.hosting.bounds.width, CGFloat(width), accuracy: 1)
+					XCTAssertTrue(popover.has(id: "provider-picker.summary", containing: "trusted-codex"))
+					try popover.attach("Provider toolbar — \(width)pt \(language) \(appearance)")
+					try await popover.press(id: "provider-picker.entry")
+					try await select(codexTarget, in: popover)
+					XCTAssertTrue(popover.has(id: "provider-picker.current", containing: "trusted-codex"))
+					XCTAssertTrue(popover.labels.contains { $0.contains("staff") && $0.contains(t(DesktopCopy.switchWrapper)) })
+					XCTAssertFalse(popover.has(id: "provider-picker.summary"))
+					try popover.attach("Provider confirmation — \(width)pt \(language) \(appearance)")
+					print("Provider layout: width=\(popover.hosting.bounds.width), lang=\(language), appearance=\(appearance)")
 				}
 			}
 		}
@@ -268,9 +319,9 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 		XCTAssertTrue(writes.isEmpty)
 	}
 
-	private func withLayoutEnvironment(width: String, language: String, appearance: String,
+	private func withLayoutEnvironment(language: String, appearance: String,
 		_ body: () async throws -> Void) async rethrows {
-		let values = ["AGENTDECK_TEST_WIDTH": width, "AGENTDECK_TEST_LOCALE": language, "AGENTDECK_TEST_APPEARANCE": appearance]
+		let values = ["AGENTDECK_TEST_LOCALE": language, "AGENTDECK_TEST_APPEARANCE": appearance]
 		let previous = ProcessInfo.processInfo.environment
 		for (key, value) in values { setenv(key, value, 1) }
 		defer {

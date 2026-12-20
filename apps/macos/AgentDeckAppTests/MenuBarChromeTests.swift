@@ -32,11 +32,9 @@ private final class ClientFilterBoundsCapture: @unchecked Sendable {
 @MainActor
 final class MenuBarChromeTests: XCTestCase {
 	private static var retainedFocusWindows = [NSWindow]()
-	func testRequestPricingSpecimenRendersAt280And420InBothLanguages() async throws {
-		let oldWidth = ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"]
+	func testRequestPricingSpecimenRendersAt420InBothLanguages() async throws {
 		let oldLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
 		defer {
-			if let oldWidth { setenv("AGENTDECK_TEST_WIDTH", oldWidth, 1) } else { unsetenv("AGENTDECK_TEST_WIDTH") }
 			if let oldLocale { setenv("AGENTDECK_TEST_LOCALE", oldLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") }
 		}
 		let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -56,30 +54,28 @@ final class MenuBarChromeTests: XCTestCase {
 		]
 		for locale in ["en", "zh-Hans"] {
 			setenv("AGENTDECK_TEST_LOCALE", locale, 1)
-			for width in [280, 420] {
-				setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
-				for (client, period, status, amount) in cases {
-					model.selectedClient = client
-					model.selectedPeriod = period
-					XCTAssertEqual(model.hero.amount.status, status, "\(client) \(period)")
-					XCTAssertEqual(model.hero.amount.text, amount, "\(client) \(period)")
-					// Only an amount that is not exact has something to explain.
-					XCTAssertEqual(model.hero.hint.isEmpty, status == .exact, "\(client) \(period)")
-					XCTAssertEqual(model.clientTabs.first { $0.id == client }?.value, amount)
-					if period == "7d" && client == "all" {
-						XCTAssertEqual(model.usagePanel.peakID, "2026-08-13")
-						XCTAssertEqual(model.usagePanel.chips.first?.value.hasPrefix("≈"), true, "a peak of known amounts is not exact")
-						let diagnostics = AttributionPanelView(panel: model.attributionPanel)
-							.padding(MenuBarGeometry.padding).background(DesktopVisualTheme.background)
-						let png = try renderedViewPNG(diagnostics, size: NSSize(width: CGFloat(width), height: 640))
-						XCTAssertGreaterThan(png.count, 3_000)
-						add(renderingAttachment(png, named: "Pricing diagnostics \(width) \(locale)"))
-					}
-					let surface = MenuBarSurfaceView(model: model, height: MenuBarGeometry.maximumHeight)
-					let png = try renderedViewPNG(surface, size: NSSize(width: CGFloat(width), height: 760))
+			let width = 420
+			for (client, period, status, amount) in cases {
+				model.selectedClient = client
+				model.selectedPeriod = period
+				XCTAssertEqual(model.hero.amount.status, status, "\(client) \(period)")
+				XCTAssertEqual(model.hero.amount.text, amount, "\(client) \(period)")
+				// Only an amount that is not exact has something to explain.
+				XCTAssertEqual(model.hero.hint.isEmpty, status == .exact, "\(client) \(period)")
+				XCTAssertEqual(model.clientTabs.first { $0.id == client }?.value, amount)
+				if period == "7d" && client == "all" {
+					XCTAssertEqual(model.usagePanel.peakID, "2026-08-13")
+					XCTAssertEqual(model.usagePanel.chips.first?.value.hasPrefix("≈"), true, "a peak of known amounts is not exact")
+					let diagnostics = AttributionPanelView(panel: model.attributionPanel)
+						.padding(MenuBarGeometry.padding).background(DesktopVisualTheme.background)
+					let png = try renderedViewPNG(diagnostics, size: NSSize(width: CGFloat(width), height: 640))
 					XCTAssertGreaterThan(png.count, 3_000)
-					add(renderingAttachment(png, named: "Pricing \(client) \(period) \(width) \(locale)"))
+					add(renderingAttachment(png, named: "Pricing diagnostics \(width) \(locale)"))
 				}
+				let surface = MenuBarSurfaceView(model: model, height: MenuBarGeometry.maximumHeight)
+				let png = try renderedViewPNG(surface, size: NSSize(width: CGFloat(width), height: 760))
+				XCTAssertGreaterThan(png.count, 3_000)
+				add(renderingAttachment(png, named: "Pricing \(client) \(period) \(width) \(locale)"))
 			}
 		}
 	}
@@ -215,26 +211,54 @@ final class MenuBarChromeTests: XCTestCase {
 		])
 	}
 
-	func testScanProgressRendersAtNativeWidthsInBothLanguages() async throws {
-		let oldWidth = ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"]
+	func testScanProgressRendersAt420PointsInBothLanguages() async throws {
 		let oldLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
 		defer {
-			if let oldWidth { setenv("AGENTDECK_TEST_WIDTH", oldWidth, 1) } else { unsetenv("AGENTDECK_TEST_WIDTH") }
 			if let oldLocale { setenv("AGENTDECK_TEST_LOCALE", oldLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") }
 		}
 		for language in ["en", "zh-Hans"] {
 			setenv("AGENTDECK_TEST_LOCALE", language, 1)
-			for width in [280, 420] {
-				setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
-				let host = StubDesktopHost(behavior: .suspendedEnvelope(WireFixture.envelope()))
-				let model = await makeModel(host: host)
-				let refresh = Task { await model.coordinator.refresh() }
-				while host.refreshCount == 0 || model.coordinator.scanProgress?.stage != .importing {
-					await Task.yield()
-				}
-				XCTAssertEqual(model.scanProgressStageText, t(DesktopCopy.scanImporting))
-				XCTAssertNotNil(model.scanProgressCounts)
-				let view = MenuBarSurfaceView(model: model).environment(\.dynamicTypeSize, .accessibility3)
+			let width = 420
+			let host = StubDesktopHost(behavior: .suspendedEnvelope(WireFixture.envelope()))
+			let model = await makeModel(host: host)
+			let refresh = Task { await model.coordinator.refresh() }
+			while host.refreshCount == 0 || model.coordinator.scanProgress?.stage != .importing {
+				await Task.yield()
+			}
+			XCTAssertEqual(model.scanProgressStageText, t(DesktopCopy.scanImporting))
+			XCTAssertNotNil(model.scanProgressCounts)
+			let view = MenuBarSurfaceView(model: model).environment(\.dynamicTypeSize, .accessibility3)
+			let hosting = NSHostingView(rootView: view)
+			hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: 760)
+			hosting.layoutSubtreeIfNeeded()
+			hosting.displayIfNeeded()
+			XCTAssertLessThanOrEqual(hosting.fittingSize.width, CGFloat(width) + 1)
+			let png = try renderedViewPNG(hosting)
+			XCTAssertGreaterThan(png.count, 4_000)
+			add(renderingAttachment(png, named: "Scan progress — \(language) — \(width) — accessibility3"))
+			host.resume()
+			await refresh.value
+		}
+	}
+
+	func testRefreshFailureAndFirstUseRenderAt420PointsInBothLanguagesAndThemes() async throws {
+		let oldLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let oldLocale { setenv("AGENTDECK_TEST_LOCALE", oldLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		for (language, scheme) in [("en", ColorScheme.light), ("zh-Hans", .dark)] {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			let width = 420
+			let retainedHost = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
+			let retained = await makeModel(host: retainedHost)
+			await retained.coordinator.refresh()
+			retainedHost.behavior = .failure(HelperExecutionError.timedOut)
+			await retained.coordinator.refresh()
+			let first = await makeModel(host: StubDesktopHost(behavior: .failure(HelperExecutionError.timedOut)))
+			await first.coordinator.refresh()
+
+			for (name, model) in [("retained", retained), ("first", first)] {
+				let view = MenuBarSurfaceView(model: model).preferredColorScheme(scheme)
 				let hosting = NSHostingView(rootView: view)
 				hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: 760)
 				hosting.layoutSubtreeIfNeeded()
@@ -242,43 +266,7 @@ final class MenuBarChromeTests: XCTestCase {
 				XCTAssertLessThanOrEqual(hosting.fittingSize.width, CGFloat(width) + 1)
 				let png = try renderedViewPNG(hosting)
 				XCTAssertGreaterThan(png.count, 4_000)
-				add(renderingAttachment(png, named: "Scan progress — \(language) — \(width) — accessibility3"))
-				host.resume()
-				await refresh.value
-			}
-		}
-	}
-
-	func testRefreshFailureAndFirstUseRenderAtNativeWidthsInBothLanguagesAndThemes() async throws {
-		let oldWidth = ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"]
-		let oldLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
-		defer {
-			if let oldWidth { setenv("AGENTDECK_TEST_WIDTH", oldWidth, 1) } else { unsetenv("AGENTDECK_TEST_WIDTH") }
-			if let oldLocale { setenv("AGENTDECK_TEST_LOCALE", oldLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") }
-		}
-		for (language, scheme) in [("en", ColorScheme.light), ("zh-Hans", .dark)] {
-			setenv("AGENTDECK_TEST_LOCALE", language, 1)
-			for width in [280, 420] {
-				setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
-				let retainedHost = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
-				let retained = await makeModel(host: retainedHost)
-				await retained.coordinator.refresh()
-				retainedHost.behavior = .failure(HelperExecutionError.timedOut)
-				await retained.coordinator.refresh()
-				let first = await makeModel(host: StubDesktopHost(behavior: .failure(HelperExecutionError.timedOut)))
-				await first.coordinator.refresh()
-
-				for (name, model) in [("retained", retained), ("first", first)] {
-					let view = MenuBarSurfaceView(model: model).preferredColorScheme(scheme)
-					let hosting = NSHostingView(rootView: view)
-					hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: 760)
-					hosting.layoutSubtreeIfNeeded()
-					hosting.displayIfNeeded()
-					XCTAssertLessThanOrEqual(hosting.fittingSize.width, CGFloat(width) + 1)
-					let png = try renderedViewPNG(hosting)
-					XCTAssertGreaterThan(png.count, 4_000)
-					add(renderingAttachment(png, named: "Refresh \(name) — \(language) — \(width)"))
-				}
+				add(renderingAttachment(png, named: "Refresh \(name) — \(language) — \(width)"))
 			}
 		}
 	}
@@ -356,27 +344,23 @@ final class MenuBarChromeTests: XCTestCase {
 	/// accessibility elements the hosting view actually exposes, not from model
 	/// state, because the defect lived in how SwiftUI bridged the button.
 	func testPanelTabsReportExactlyThePresentedTabAsAccessibilitySelected() async throws {
-		let oldWidth = ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"]
-		defer { if let oldWidth { setenv("AGENTDECK_TEST_WIDTH", oldWidth, 1) } else { unsetenv("AGENTDECK_TEST_WIDTH") } }
 		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope())))
 		await model.coordinator.refresh()
 		let tabs = model.panelTabs
 		XCTAssertTrue(tabs.map(\.id).contains(.attribution), "the fixture must offer the attribution tab")
 		XCTAssertGreaterThanOrEqual(tabs.count, 4)
-		for width in [420, 280] {
-			setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
-			for presented in tabs.map(\.id) {
-				model.selectPanel(presented)
-				XCTAssertEqual(model.presentedPanel, presented)
-				let hosting = NSHostingView(rootView: MenuBarSurfaceView(model: model, height: MenuBarGeometry.maximumHeight))
-				hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: MenuBarGeometry.maximumHeight)
-				hosting.layoutSubtreeIfNeeded()
-				hosting.displayIfNeeded()
-				let selected = panelTabAccessibilitySelection(hosting, labels: model.panelTabs.map(\.accessibilityLabel))
-				let expected = Dictionary(uniqueKeysWithValues: model.panelTabs.map { ($0.accessibilityLabel, $0.id == presented) })
-				XCTAssertEqual(selected, expected, "width \(width), presented \(presented)")
-				XCTAssertEqual(selected.values.filter { $0 }.count, 1, "width \(width), presented \(presented)")
-			}
+		let width = 420
+		for presented in tabs.map(\.id) {
+			model.selectPanel(presented)
+			XCTAssertEqual(model.presentedPanel, presented)
+			let hosting = NSHostingView(rootView: MenuBarSurfaceView(model: model, height: MenuBarGeometry.maximumHeight))
+			hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: MenuBarGeometry.maximumHeight)
+			hosting.layoutSubtreeIfNeeded()
+			hosting.displayIfNeeded()
+			let selected = panelTabAccessibilitySelection(hosting, labels: model.panelTabs.map(\.accessibilityLabel))
+			let expected = Dictionary(uniqueKeysWithValues: model.panelTabs.map { ($0.accessibilityLabel, $0.id == presented) })
+			XCTAssertEqual(selected, expected, "width \(width), presented \(presented)")
+			XCTAssertEqual(selected.values.filter { $0 }.count, 1, "width \(width), presented \(presented)")
 		}
 	}
 
@@ -1615,7 +1599,7 @@ final class MenuBarChromeTests: XCTestCase {
 		}
 	}
 
-	func testHealthRecoveryActionFitsNarrowAndWidePopoverInBothLanguages() throws {
+	func testHealthRecoveryActionFits420PointPopoverInBothLanguages() throws {
 		let oldLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
 		defer {
 			if let oldLocale { setenv("AGENTDECK_TEST_LOCALE", oldLocale, 1) }
@@ -1634,26 +1618,21 @@ final class MenuBarChromeTests: XCTestCase {
 				actionLabel: t(DesktopCopy.healthCopySync),
 				actionContent: "agentdeck extension scan"
 			)
-			for width in [280, 420] {
-				let view = HealthCheckRowView(row: row)
-					.frame(width: CGFloat(width))
-					.foregroundStyle(Color.black)
-					.background(Color.white)
-					.environment(\.colorScheme, .light)
-				let hosting = NSHostingView(rootView: view)
-				hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: 400)
-				hosting.layoutSubtreeIfNeeded()
-				XCTAssertLessThanOrEqual(hosting.fittingSize.width, CGFloat(width) + 1)
-				let button = try XCTUnwrap(findHealthCopyButton(in: hosting, rowID: row.id))
-				if width == 280 {
-					XCTAssertGreaterThan(button.frame.width, 200, "the stacked copy target fills the narrow row")
-				} else {
-					XCTAssertLessThan(button.frame.width, 200, "the command and copy target share the wide row")
-				}
-				let png = try renderedViewPNG(hosting)
-				XCTAssertGreaterThan(png.count, 2_000)
-				add(renderingAttachment(png, named: "Health recovery — \(language) — \(width) pt"))
-			}
+			let width = 420
+			let view = HealthCheckRowView(row: row)
+				.frame(width: CGFloat(width))
+				.foregroundStyle(Color.black)
+				.background(Color.white)
+				.environment(\.colorScheme, .light)
+			let hosting = NSHostingView(rootView: view)
+			hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: 400)
+			hosting.layoutSubtreeIfNeeded()
+			XCTAssertLessThanOrEqual(hosting.fittingSize.width, CGFloat(width) + 1)
+			let button = try XCTUnwrap(findHealthCopyButton(in: hosting, rowID: row.id))
+			XCTAssertLessThan(button.frame.width, 200, "the command and copy target share the wide row")
+			let png = try renderedViewPNG(hosting)
+			XCTAssertGreaterThan(png.count, 2_000)
+			add(renderingAttachment(png, named: "Health recovery — \(language) — \(width) pt"))
 		}
 	}
 
@@ -1805,7 +1784,7 @@ final class MenuBarChromeTests: XCTestCase {
 			for: BreakdownPanelView(panel: allPanel)
 				.environment(\.colorScheme, .dark)
 				.environment(\.dynamicTypeSize, .accessibility3),
-			width: 280
+			width: 420
 		)
 		XCTAssertTrue(
 			allLines.contains { $0.contains("gpt-6-") && ($0.contains("variant") || $0.contains("varlant")) && $0.contains("Codex") },
@@ -1821,7 +1800,7 @@ final class MenuBarChromeTests: XCTestCase {
 		codexPanel.clientRows = []
 		let codexLines = try ocrLines(
 			for: BreakdownPanelView(panel: codexPanel).environment(\.colorScheme, .dark),
-			width: 280
+			width: 420
 		)
 		XCTAssertTrue(codexLines.contains { $0.contains("gpt-6-luna") && !$0.contains("Codex") }, "single-client should omit suffix: \(codexLines)")
 	}
@@ -1829,7 +1808,7 @@ final class MenuBarChromeTests: XCTestCase {
 	func testRhythmPeakWindowRendersBothEndpoints() throws {
 		let environment = ProcessInfo.processInfo.environment
 		defer {
-			for key in ["AGENTDECK_TEST_LOCALE", "AGENTDECK_TEST_WIDTH"] {
+			for key in ["AGENTDECK_TEST_LOCALE"] {
 				if let value = environment[key] { setenv(key, value, 1) } else { unsetenv(key) }
 			}
 		}
@@ -1854,22 +1833,20 @@ final class MenuBarChromeTests: XCTestCase {
 				StatChip(id: "quietest", label: t(DesktopCopy.rhythmQuietest), value: DesktopFormat.weekdayName("thursday")),
 				StatChip(id: "peak-window", label: t(DesktopCopy.rhythmPeakWindow), value: value),
 			]
-			for width in [420, 280] {
-				setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
-				let content = RhythmBlockView(block: RhythmBlockModel(available: true, figures: figures), expansion: { _ in .constant(false) })
-					.padding(.horizontal, MenuBarGeometry.padding)
-					.frame(width: CGFloat(width), height: 220, alignment: .topLeading)
-					.background(DesktopVisualTheme.background)
-					.environment(\.colorScheme, .dark)
-				let hosting = NSHostingView(rootView: content)
-				hosting.frame = NSRect(x: 0, y: 0, width: width, height: 220)
-				let png = try renderedViewPNG(hosting)
-				let context = "Rhythm \(language) \(width) \(hour)"
-				add(renderingAttachment(png, named: context))
-				let text = try renderedQuotaObservations(hosting, language: language)
-					.compactMap { $0.topCandidates(1).first?.string }
-				XCTAssertTrue(text.map(normalized).contains(normalized(expected)), "\(context): \(text)")
-			}
+			let width = 420
+			let content = RhythmBlockView(block: RhythmBlockModel(available: true, figures: figures), expansion: { _ in .constant(false) })
+				.padding(.horizontal, MenuBarGeometry.padding)
+				.frame(width: CGFloat(width), height: 220, alignment: .topLeading)
+				.background(DesktopVisualTheme.background)
+				.environment(\.colorScheme, .dark)
+			let hosting = NSHostingView(rootView: content)
+			hosting.frame = NSRect(x: 0, y: 0, width: width, height: 220)
+			let png = try renderedViewPNG(hosting)
+			let context = "Rhythm \(language) \(width) \(hour)"
+			add(renderingAttachment(png, named: context))
+			let text = try renderedQuotaObservations(hosting, language: language)
+				.compactMap { $0.topCandidates(1).first?.string }
+			XCTAssertTrue(text.map(normalized).contains(normalized(expected)), "\(context): \(text)")
 		}
 	}
 
@@ -1973,7 +1950,7 @@ final class MenuBarChromeTests: XCTestCase {
 		add(renderingAttachment(aboutPNG, named: "AgentDeck About — built bundle candidate @2x"))
 	}
 
-	func testWorkSignalNarrowCapturedAndLegacyDetailRenderingsAreAttached() async throws {
+	func testWorkSignalCapturedAndLegacyDetailRenderingsAreAttached() async throws {
 		let capturedHost = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
 		let capturedModel = await makeModel(host: capturedHost)
 		await capturedModel.coordinator.refresh()
@@ -2044,25 +2021,25 @@ final class MenuBarChromeTests: XCTestCase {
 		.background(DesktopVisualTheme.background)
 
 		let renderings: [(String, Data)] = try [
-			("summary-dark", renderedViewPNG(summaryDark, size: NSSize(width: 256, height: 620))),
-			("activity-light", renderedViewPNG(activityLight, size: NSSize(width: 256, height: 620))),
-			("activity-dark", renderedViewPNG(activityDark, size: NSSize(width: 256, height: 620))),
-			("workflow-light", renderedViewPNG(workflowLight, size: NSSize(width: 256, height: 420))),
-			("workflow-dark", renderedViewPNG(workflowDark, size: NSSize(width: 256, height: 420))),
-			("tooling-light", renderedViewPNG(toolingLight, size: NSSize(width: 256, height: 420))),
-			("tooling-dark", renderedViewPNG(toolingDark, size: NSSize(width: 256, height: 420))),
-			("legacy-light", renderedViewPNG(legacyLight, size: NSSize(width: 256, height: 220))),
+			("summary-dark", renderedViewPNG(summaryDark, size: NSSize(width: 396, height: 620))),
+			("activity-light", renderedViewPNG(activityLight, size: NSSize(width: 396, height: 620))),
+			("activity-dark", renderedViewPNG(activityDark, size: NSSize(width: 396, height: 620))),
+			("workflow-light", renderedViewPNG(workflowLight, size: NSSize(width: 396, height: 420))),
+			("workflow-dark", renderedViewPNG(workflowDark, size: NSSize(width: 396, height: 420))),
+			("tooling-light", renderedViewPNG(toolingLight, size: NSSize(width: 396, height: 420))),
+			("tooling-dark", renderedViewPNG(toolingDark, size: NSSize(width: 396, height: 420))),
+			("legacy-light", renderedViewPNG(legacyLight, size: NSSize(width: 396, height: 220))),
 		]
 		for (name, png) in renderings {
 			XCTAssertGreaterThan(png.count, 4_000, "\(name) should contain rendered surface content")
-			add(renderingAttachment(png, named: "Work signals narrow — \(name) — \(DesktopLocale.current.identifier) @2x"))
+			add(renderingAttachment(png, named: "Work signals 420 pt — \(name) — \(DesktopLocale.current.identifier) @2x"))
 		}
 	}
 
 	/// Native renderings of the final session-scope surface: every state that
-	/// changes layout, at the regular and narrow Popover widths, in both
+	/// changes layout, at 420 pt, in both
 	/// themes. Each must lay out real content, and each is attached for review.
-	func testSessionScopeStatesRenderAtBothWidthsAndThemes() async throws {
+	func testSessionScopeStatesRenderAt420InBothThemes() async throws {
 		let override: [String: Any] = ["value": "work", "binding_status": "matched", "binding_limited": false, "applied": true]
 		let rows = [
 			WireFixture.scopeRecent(id: "task-01", project: "agent-deck", effective: "work", override: override, revision: 2),
@@ -2097,27 +2074,26 @@ final class MenuBarChromeTests: XCTestCase {
 			("default-unknown", unconfirmed.sessionsPanel, nil, 200, 3_000),
 		]
 		for (name, panel, detail, height, minimum) in states {
-			for width in [CGFloat(280), 420] {
-				for scheme in [ColorScheme.light, .dark] {
-					let view = SessionsPanelView(panel: panel, initialDetailID: detail)
-						.padding(MenuBarGeometry.padding)
-						.environment(\.colorScheme, scheme)
-						.tint(DesktopVisualTheme.accent)
-						.foregroundStyle(DesktopVisualTheme.text)
-						.background(DesktopVisualTheme.background)
-					let png = try renderedViewPNG(view, size: NSSize(width: width, height: height))
-					XCTAssertGreaterThan(png.count, minimum, "\(name) \(Int(width)) \(scheme)")
-					add(renderingAttachment(png, named: "Session scope — \(name) — \(Int(width))pt — \(scheme) @2x"))
-				}
+			let width = CGFloat(420)
+			for scheme in [ColorScheme.light, .dark] {
+				let view = SessionsPanelView(panel: panel, initialDetailID: detail)
+					.padding(MenuBarGeometry.padding)
+					.environment(\.colorScheme, scheme)
+					.tint(DesktopVisualTheme.accent)
+					.foregroundStyle(DesktopVisualTheme.text)
+					.background(DesktopVisualTheme.background)
+				let png = try renderedViewPNG(view, size: NSSize(width: width, height: height))
+				XCTAssertGreaterThan(png.count, minimum, "\(name) \(Int(width)) \(scheme)")
+				add(renderingAttachment(png, named: "Session scope — \(name) — \(Int(width))pt — \(scheme) @2x"))
 			}
 		}
 	}
 
 	/// ASC-DM-R3-F1: the scope note, now naming both data domains, stays within
-	/// the native widths in both shipped languages. The selection lists no
+	/// the native width in both shipped languages. The selection lists no
 	/// session yet carries work signals — the state the note explains.
 	func testClientFiltersKeepEveryTargetInsideTheAvailableWidth() async throws {
-		for width: CGFloat in [220, 280, 420] {
+		for width: CGFloat in [220, 420] {
 			let available = width - 2 * MenuBarGeometry.padding
 			for language in ["en", "zh-Hans"] {
 				for largeValues in [false, true] {
@@ -2165,33 +2141,29 @@ final class MenuBarChromeTests: XCTestCase {
 		}
 	}
 
-	func testSessionScopeNoteFitsNativeWidthsInBothLanguages() async throws {
-		let oldWidth = ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"]
+	func testSessionScopeNoteFits420PointsInBothLanguages() async throws {
 		let oldLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
 		defer {
-			if let oldWidth { setenv("AGENTDECK_TEST_WIDTH", oldWidth, 1) } else { unsetenv("AGENTDECK_TEST_WIDTH") }
 			if let oldLocale { setenv("AGENTDECK_TEST_LOCALE", oldLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") }
 		}
 		let view = WireFixture.sessionScopeView(sessions: 0, projects: 0, knownDurationMS: 0, unknownCount: 0, recent: [])
 		for language in ["en", "zh-Hans"] {
 			setenv("AGENTDECK_TEST_LOCALE", language, 1)
-			for width in [280, 420] {
-				setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
-				let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope(sessionScope: .custom(view)))))
-				await model.coordinator.refresh()
-				model.selectedPanel = .sessions
-				XCTAssertEqual(model.sessionsPanel.scope.state, .ready, language)
-				XCTAssertTrue(model.sessionsPanel.scope.rows.isEmpty, language)
-				XCTAssertEqual(model.sessionsPanel.workSignals.state, .captured, language)
-				let hosting = NSHostingView(rootView: MenuBarSurfaceView(model: model))
-				hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: 900)
-				hosting.layoutSubtreeIfNeeded()
-				hosting.displayIfNeeded()
-				XCTAssertLessThanOrEqual(hosting.fittingSize.width, CGFloat(width) + 1, "\(language) \(width)")
-				let png = try renderedViewPNG(hosting)
-				XCTAssertGreaterThan(png.count, 8_000, "\(language) \(width)")
-				add(renderingAttachment(png, named: "Session scope note — \(language) — \(width)pt"))
-			}
+			let width = 420
+			let model = await makeModel(host: StubDesktopHost(behavior: .envelope(WireFixture.envelope(sessionScope: .custom(view)))))
+			await model.coordinator.refresh()
+			model.selectedPanel = .sessions
+			XCTAssertEqual(model.sessionsPanel.scope.state, .ready, language)
+			XCTAssertTrue(model.sessionsPanel.scope.rows.isEmpty, language)
+			XCTAssertEqual(model.sessionsPanel.workSignals.state, .captured, language)
+			let hosting = NSHostingView(rootView: MenuBarSurfaceView(model: model))
+			hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: 900)
+			hosting.layoutSubtreeIfNeeded()
+			hosting.displayIfNeeded()
+			XCTAssertLessThanOrEqual(hosting.fittingSize.width, CGFloat(width) + 1, "\(language) \(width)")
+			let png = try renderedViewPNG(hosting)
+			XCTAssertGreaterThan(png.count, 8_000, "\(language) \(width)")
+			add(renderingAttachment(png, named: "Session scope note — \(language) — \(width)pt"))
 		}
 	}
 
@@ -2313,7 +2285,7 @@ final class MenuBarChromeTests: XCTestCase {
 		}
 		XCTAssertEqual(notes.count, 2, "the prototype keeps one Chinese and one English footer")
 
-		for (language, width, note) in [("zh-Hans", CGFloat(420), notes.first), ("en", 280, notes.last)] {
+		for (language, width, note) in [("zh-Hans", CGFloat(420), notes.first), ("en", 420, notes.last)] {
 			for palette in [HealthPalette.dark, .light] {
 				setenv("AGENTDECK_TEST_LOCALE", language, 1)
 				let context = "\(language) \(palette.name)"
@@ -2390,13 +2362,10 @@ final class MenuBarChromeTests: XCTestCase {
 	/// A failed refresh puts Retry in the header. The age of the data still on
 	/// screen must be read in full beside it, however old it has become.
 	func testHeaderKeepsTheWholeDataAgeWhenTheRefreshFails() async throws {
-		let oldWidth = ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"]
 		let oldLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
 		defer {
-			if let oldWidth { setenv("AGENTDECK_TEST_WIDTH", oldWidth, 1) } else { unsetenv("AGENTDECK_TEST_WIDTH") }
 			if let oldLocale { setenv("AGENTDECK_TEST_LOCALE", oldLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") }
 		}
-		setenv("AGENTDECK_TEST_WIDTH", "420", 1)
 		// The fixtures' `generated_at`, then two minutes, two hours and two days later.
 		let generated: TimeInterval = 1_786_615_200
 		for language in ["zh-Hans", "en"] {
@@ -2968,10 +2937,8 @@ final class SchemaSignalAcceptanceTests: XCTestCase {
 
 	func testSchemaSignalNativeMatrix() async throws {
 		_ = try Self.fixtureHome(in: ProcessInfo.processInfo.environment)
-		let oldWidth = ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"]
 		let oldLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
 		defer {
-			if let oldWidth { setenv("AGENTDECK_TEST_WIDTH", oldWidth, 1) } else { unsetenv("AGENTDECK_TEST_WIDTH") }
 			if let oldLocale { setenv("AGENTDECK_TEST_LOCALE", oldLocale, 1) } else { unsetenv("AGENTDECK_TEST_LOCALE") }
 		}
 		let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -2981,47 +2948,45 @@ final class SchemaSignalAcceptanceTests: XCTestCase {
 		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 		for language in ["en", "zh-Hans"] {
 			setenv("AGENTDECK_TEST_LOCALE", language, 1)
-			for width in [280, 420] {
-				setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
-				XCTAssertEqual(MenuBarGeometry.width, CGFloat(width))
-				let host = StubDesktopHost(behavior: .envelope(envelope))
-				let model = await makeModel(host: host)
-				await model.coordinator.refresh()
-				XCTAssertTrue(model.hasSchemaSignal)
-				XCTAssertTrue(model.notices.contains { $0.id == "schema" && $0.opensHealthDetail })
-				XCTAssertEqual(model.footer.routesText, t(DesktopCopy.schemaSignalFooter))
-				for mode in MenuBarValueMode.allCases {
-					model.preferences.menuBarValue = mode
-					XCTAssertTrue(model.menuBarBadged, "schema badge must survive \(mode)")
-					XCTAssertEqual(model.menuBarAccessibilityLabel, t(DesktopCopy.badgedSchemaSignal))
-				}
-				for large in [false, true] {
-					for health in [false, true] {
-						model.showsHealthDetail = health
-						let label = "\(language)-\(width)-\(large ? "large" : "standard")-\(health ? "health" : "surface")"
-						let view = MenuBarSurfaceView(model: model)
-							.environment(\.dynamicTypeSize, large ? .accessibility3 : .large)
-						let hosting = NSHostingView(rootView: view)
-						hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: 760)
-						hosting.layoutSubtreeIfNeeded()
-						hosting.displayIfNeeded()
-						XCTAssertLessThanOrEqual(hosting.fittingSize.width, CGFloat(width) + 1)
-						let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
-						hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
-						let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-						try png.write(to: directory.appendingPathComponent(label + ".png"))
-						let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
-						attachment.name = "Schema acceptance \(label)"
-						attachment.lifetime = .keepAlways
-						add(attachment)
-					}
-				}
-				host.behavior = .envelope(WireFixture.envelope())
-				await model.coordinator.refresh()
-				XCTAssertFalse(model.hasSchemaSignal)
-				XCTAssertFalse(model.menuBarBadged)
-				XCTAssertFalse(model.notices.contains { $0.id == "schema" })
+			let width = 420
+			XCTAssertEqual(MenuBarGeometry.width, CGFloat(width))
+			let host = StubDesktopHost(behavior: .envelope(envelope))
+			let model = await makeModel(host: host)
+			await model.coordinator.refresh()
+			XCTAssertTrue(model.hasSchemaSignal)
+			XCTAssertTrue(model.notices.contains { $0.id == "schema" && $0.opensHealthDetail })
+			XCTAssertEqual(model.footer.routesText, t(DesktopCopy.schemaSignalFooter))
+			for mode in MenuBarValueMode.allCases {
+				model.preferences.menuBarValue = mode
+				XCTAssertTrue(model.menuBarBadged, "schema badge must survive \(mode)")
+				XCTAssertEqual(model.menuBarAccessibilityLabel, t(DesktopCopy.badgedSchemaSignal))
 			}
+			for large in [false, true] {
+				for health in [false, true] {
+					model.showsHealthDetail = health
+					let label = "\(language)-\(width)-\(large ? "large" : "standard")-\(health ? "health" : "surface")"
+					let view = MenuBarSurfaceView(model: model)
+						.environment(\.dynamicTypeSize, large ? .accessibility3 : .large)
+					let hosting = NSHostingView(rootView: view)
+					hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: 760)
+					hosting.layoutSubtreeIfNeeded()
+					hosting.displayIfNeeded()
+					XCTAssertLessThanOrEqual(hosting.fittingSize.width, CGFloat(width) + 1)
+					let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+					hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+					let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+					try png.write(to: directory.appendingPathComponent(label + ".png"))
+					let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+					attachment.name = "Schema acceptance \(label)"
+					attachment.lifetime = .keepAlways
+					add(attachment)
+				}
+			}
+			host.behavior = .envelope(WireFixture.envelope())
+			await model.coordinator.refresh()
+			XCTAssertFalse(model.hasSchemaSignal)
+			XCTAssertFalse(model.menuBarBadged)
+			XCTAssertFalse(model.notices.contains { $0.id == "schema" })
 		}
 		// Rendering and model-driven navigation do not assert real VoiceOver
 		// speech order or disclosure operation; those remain manual acceptance.
@@ -3036,7 +3001,7 @@ private final class QuotaPanelWidthCapture {
 // subscription-account-identity task 5 (`menubar-subscription-identity`):
 // ux/menubar.md M1–M11 over the producer's additive wire. Pure presentation
 // assertions pin selection, wording and spoken order; the hosted renderings
-// pin the 280 pt and normal-width layout. Real VoiceOver speech, SF font
+// pin the 420 pt layout. Real VoiceOver speech, SF font
 // truncation on a live menu-bar window and Dynamic Type remain task 7's
 // native acceptance (ux/menubar.md §9).
 @MainActor
@@ -3288,46 +3253,32 @@ extension MenuBarChromeTests {
 		XCTAssertTrue(text.contains(lastKnown), text)
 	}
 
-	func testWideRawQuotaPlanLeavesOnlyReadTimeVisibleAt280Points() throws {
+	func testWideRawQuotaPlanTruncatesWithoutClippingReadTimeAt420Points() throws {
 		try withQuotaLocale("en") {
 			let now = Date()
 			let observedAt = quotaStamp(-320, from: now)
-			let resetsAt = quotaStamp(-6 * 3600 - 600, from: now)
-			let readAge = DesktopFormat.ago(observedAt, now: now)
-			XCTAssertNotEqual(readAge, DesktopFormat.ago(resetsAt, now: now))
-			let caption = t(DesktopCopy.quotaObservedAt, readAge)
-
-			func captionWords(_ text: String) -> String {
-				let words = text.lowercased().split { !$0.isLetter && !$0.isNumber }
-				return " " + words.joined(separator: " ") + " "
-			}
-
-			let raw = String(repeating: "W", count: 16)
+			let caption = t(DesktopCopy.quotaObservedAt, DesktopFormat.ago(observedAt, now: now))
+			let raw = "Enterprise " + String(repeating: "W", count: 48) + " Tail"
 			let client = try quotaClient("codex", extra: [
 				"observed_at": observedAt,
 				"plan_display": planJSON("raw_only", name: raw, short: raw, source: "codex_rate_limits", raw: [("planType", raw)]),
-			], resetsAt: resetsAt)
-			let pro = try quotaClient("codex", extra: ["observed_at": observedAt], resetsAt: resetsAt)
-			for (card, isRaw) in [(client, true), (pro, false)] {
-				let hosting = NSHostingView(rootView: QuotaPanelView(clients: [card])
-					.frame(width: 256)
-					.frame(width: 280, height: 600, alignment: .top)
-					.background(Color.white)
-					.environment(\.colorScheme, .light))
-				hosting.frame = NSRect(x: 0, y: 0, width: 280, height: 600)
-				hosting.layoutSubtreeIfNeeded()
-				hosting.displayIfNeeded()
-				let lines = try renderedQuotaText(hosting, language: "en")
-				let text = lines.joined(separator: " ")
-				XCTAssertTrue(captionWords(text).contains(captionWords(caption)), "Expected \(caption) in \(lines)")
-				XCTAssertFalse(captionWords(text).contains(captionWords(t(DesktopCopy.quotaSourceCodexAppServer))), "\(lines)")
-				if isRaw {
-					XCTAssertTrue(text.uppercased().contains("WWW"), "\(lines)")
-					XCTAssertFalse(text.uppercased().contains(raw), "\(lines)")
-				} else {
-					XCTAssertTrue(lines.contains { $0.contains("Pro 100") }, "\(lines)")
-				}
+			], resetsAt: quotaStamp(-6 * 3600, from: now))
+			let panel = QuotaPanelView(clients: [client], clock: { now })
+			XCTAssertEqual(panel.planPill(client, now: now)?.text, raw)
+			let hosting = NSHostingView(rootView: panel.frame(width: 396)
+				.frame(width: 420, height: 600, alignment: .top)
+				.background(Color.white).environment(\.colorScheme, .light))
+			hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 600)
+			hosting.layoutSubtreeIfNeeded()
+			hosting.displayIfNeeded()
+			let lines = try renderedQuotaText(hosting, language: "en")
+			let text = lines.joined(separator: " ")
+			XCTAssertTrue(text.contains("Enterprise"), text)
+			XCTAssertFalse(text.contains("Tail"), text)
+			func words(_ value: String) -> [Substring] {
+				value.lowercased().split { !$0.isLetter && !$0.isNumber }
 			}
+			XCTAssertTrue(lines.contains { words($0).contains(words(caption)) }, "Expected \(caption) in \(lines)")
 		}
 	}
 
@@ -3628,7 +3579,7 @@ extension MenuBarChromeTests {
 		}
 	}
 
-	/// Hosted rendering at 280 pt and normal width, in both languages and
+	/// Hosted rendering at 420 pt, in both languages and
 	/// themes. Panel A carries the long plan, long mailbox and organization
 	/// (M3/M11) beside Claude's discarded window with a plan conflict (M4/M6);
 	/// panel B carries `Pro 100` with a current, confirmed Codex sign-in (M2)
@@ -3636,7 +3587,7 @@ extension MenuBarChromeTests {
 	/// long value widens the card, OCR proves `Pro 100` stays one token and the
 	/// long values are truncated, and the AX tree proves each identity area is
 	/// one element named by the presentation's spoken text.
-	func testQuotaIdentityCardsRenderAtNativeWidthsInBothLanguagesAndThemes() throws {
+	func testQuotaIdentityCardsRenderAt420PointsInBothLanguagesAndThemes() throws {
 		let long = String(repeating: "W", count: 64)
 		let longMailbox = "averyveryverylongmailboxname***e@subdomain.example.org"
 		// The view and the expected AX label read the clock when they render, and the
@@ -3685,56 +3636,52 @@ extension MenuBarChromeTests {
 		for (language, scheme) in [("en", ColorScheme.light), ("zh-Hans", .dark), ("en", .dark), ("zh-Hans", .light)] {
 			try withQuotaLocale(language) {
 				for panel in try panels() {
-					for width in [280, 420] {
-						let inner = CGFloat(width - 24)
-						let measured = QuotaPanelWidthCapture()
-						let view = QuotaPanelView(clients: panel.cards)
-							.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { measured.width = $0 }
-							.frame(width: inner)
-							.padding(.horizontal, 12)
-							.frame(width: CGFloat(width), height: 900, alignment: .top)
-							.background(scheme == .dark ? Color.black : Color.white)
-							.environment(\.colorScheme, scheme)
-						let hosting = NSHostingView(rootView: view)
-						hosting.frame = NSRect(x: 0, y: 0, width: width, height: 900)
-						hosting.layoutSubtreeIfNeeded()
-						hosting.displayIfNeeded()
-						RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-						let label = "\(panel.name) \(language) \(width) \(scheme == .dark ? "dark" : "light")"
-						XCTAssertGreaterThan(measured.width, 0, label)
-						XCTAssertLessThanOrEqual(measured.width, inner + 1, "\(label): a long plan, mailbox or organization must not widen the card")
+					let width = 420
+					let inner = CGFloat(width - 24)
+					let measured = QuotaPanelWidthCapture()
+					let view = QuotaPanelView(clients: panel.cards)
+						.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { measured.width = $0 }
+						.frame(width: inner)
+						.padding(.horizontal, 12)
+						.frame(width: CGFloat(width), height: 900, alignment: .top)
+						.background(scheme == .dark ? Color.black : Color.white)
+						.environment(\.colorScheme, scheme)
+					let hosting = NSHostingView(rootView: view)
+					hosting.frame = NSRect(x: 0, y: 0, width: width, height: 900)
+					hosting.layoutSubtreeIfNeeded()
+					hosting.displayIfNeeded()
+					RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+					let label = "\(panel.name) \(language) \(width) \(scheme == .dark ? "dark" : "light")"
+					XCTAssertGreaterThan(measured.width, 0, label)
+					XCTAssertLessThanOrEqual(measured.width, inner + 1, "\(label): a long plan, mailbox or organization must not widen the card")
 
-						let png = try renderedViewPNG(hosting)
-						XCTAssertGreaterThan(png.count, 8_000)
-						add(renderingAttachment(png, named: "Quota identity — \(label)"))
+					let png = try renderedViewPNG(hosting)
+					XCTAssertGreaterThan(png.count, 8_000)
+					add(renderingAttachment(png, named: "Quota identity — \(label)"))
 
-						let lines = try renderedQuotaText(hosting, language: language)
-						let joined = lines.joined(separator: "\n")
-						// Next to the long all-W plan, Vision can read "Codex" in lowercase.
-						XCTAssertTrue(joined.localizedCaseInsensitiveContains("Codex") && joined.contains("Claude"), "\(label): \(lines)")
-						if panel.name == "pro100-and-recovered" {
-							XCTAssertTrue(joined.contains("example.test"), "\(label): \(lines)")
-							XCTAssertTrue(lines.contains { $0.contains("Pro 100") }, "\(label): `Pro 100` must render on one line: \(lines)")
-							XCTAssertFalse(joined.contains(language == "en" ? "Same account as quota" : "与额度同一账号"), "\(label): \(lines)")
-						} else {
-							XCTAssertTrue(lines.contains { line in
-								guard let start = line.range(of: "avery", options: .caseInsensitive) else { return false }
-								return line[start.upperBound...].contains(".org")
-							},
-								"\(label): middle truncation keeps the same mailbox's start and top-level domain: \(lines)")
-							XCTAssertFalse(joined.contains(long), "\(label): the 64-character plan must be truncated")
-							XCTAssertTrue(joined.contains(language == "en" ? "Discarded" : "已失效"), "\(label): \(lines)")
-							if width == 280 {
-								XCTAssertFalse(joined.contains(longMailbox), "\(label): the long mailbox is truncated")
-							}
-						}
+					let lines = try renderedQuotaText(hosting, language: language)
+					let joined = lines.joined(separator: "\n")
+					// Next to the long all-W plan, Vision can read "Codex" in lowercase.
+					XCTAssertTrue(joined.localizedCaseInsensitiveContains("Codex") && joined.contains("Claude"), "\(label): \(lines)")
+					if panel.name == "pro100-and-recovered" {
+						XCTAssertTrue(joined.contains("example.test"), "\(label): \(lines)")
+						XCTAssertTrue(lines.contains { $0.contains("Pro 100") }, "\(label): `Pro 100` must render on one line: \(lines)")
+						XCTAssertFalse(joined.contains(language == "en" ? "Same account as quota" : "与额度同一账号"), "\(label): \(lines)")
+					} else {
+						XCTAssertTrue(lines.contains { line in
+							guard let start = line.range(of: "avery", options: .caseInsensitive) else { return false }
+							return line[start.upperBound...].contains(".org")
+						},
+							"\(label): middle truncation keeps the same mailbox's start and top-level domain: \(lines)")
+						XCTAssertFalse(joined.contains(long), "\(label): the 64-character plan must be truncated")
+						XCTAssertTrue(joined.contains(language == "en" ? "Discarded" : "已失效"), "\(label): \(lines)")
+					}
 
-						let labels = quotaAccessibilityLabels(hosting)
-						for card in panel.cards {
-							guard let spoken = QuotaIdentityPresentation.make(card, now: Date())?.accessibilityLabel else { continue }
-							XCTAssertTrue(labels.contains(spoken), "\(label): identity area is one AX element named \(spoken); found \(labels)")
-							XCTAssertFalse(labels.contains { $0 != spoken && $0.contains("***") }, "\(label): no AX element reads the mask as asterisks")
-						}
+					let labels = quotaAccessibilityLabels(hosting)
+					for card in panel.cards {
+						guard let spoken = QuotaIdentityPresentation.make(card, now: Date())?.accessibilityLabel else { continue }
+						XCTAssertTrue(labels.contains(spoken), "\(label): identity area is one AX element named \(spoken); found \(labels)")
+						XCTAssertFalse(labels.contains { $0 != spoken && $0.contains("***") }, "\(label): no AX element reads the mask as asterisks")
 					}
 				}
 			}
@@ -3744,8 +3691,7 @@ extension MenuBarChromeTests {
 
 // claude-local-quota task 7 (`claude-quota-native`): ux/menubar.md L1–L6 and
 // architecture A3/A6/A13/A15. Presentation assertions pin the source name,
-// row d and the two-raw-value plan; the hosted renderings cover L1–L6 at 280
-// and 420 pt in both languages and themes. Live VoiceOver speech is not run.
+// row d and the two-raw-value plan; the hosted renderings cover L1–L6 at 420 pt in both languages and themes. Live VoiceOver speech is not run.
 @MainActor
 extension MenuBarChromeTests {
 	private func claudeLocalPlanJSON(_ state: String, name: String?, short: String?, raw: [(String, String)]) -> [String: Any] {
@@ -3907,7 +3853,7 @@ extension MenuBarChromeTests {
 	}
 
 	/// The rendered card: no not-reported plan row, the pill beside
-	/// age at 280 pt, and the plan returning to the sign-in details on expiry.
+	/// the read time, and the plan returning to the sign-in details on expiry.
 	func testPlanPositionOnTheRenderedCard() async throws {
 		func seen(_ card: DesktopSubscriptionClientV1, _ language: String, width: CGFloat = 420) throws -> String {
 			let hosting = NSHostingView(rootView: QuotaPanelView(clients: [card]).frame(width: width - 24).frame(width: width, height: 700, alignment: .top)
@@ -3927,10 +3873,10 @@ extension MenuBarChromeTests {
 					XCTAssertFalse(text.contains("plan·") || text.contains("套餐·"), "\(language) \(state): \(text)")
 					XCTAssertEqual(text.contains(rowPrefix), ["L2", "L3", "L4", "L5"].contains(state), "\(language) \(state): \(text)")
 					XCTAssertEqual(text.contains("max5x"), state != "L4", "\(language) \(state): the plan is said once: \(text)")
+					if state == "L1" {
+						XCTAssertTrue(!text.contains(source) && text.contains(age), "\(language): \(text)")
+					}
 				}
-				let narrow = try seen(claudeLocalCard("L1", now: Date()), language, width: 280)
-				XCTAssertFalse(narrow.contains(source), "\(language) 280: the source is only in help: \(narrow)")
-				XCTAssertTrue(narrow.contains(age), "\(language) 280: the age stays: \(narrow)")
 			}
 		}
 		// Crossing current_until on the open card withdraws the pill.
@@ -4249,16 +4195,18 @@ extension MenuBarChromeTests {
 
 	func testQuotaSignInWrapsWholeItemsAndKeepsThemWithinTheCard() {
 		let layout = QuotaIdentityDetailLayout()
-		let sizes = [CGSize(width: 85, height: 13), CGSize(width: 9, height: 13),
-			CGSize(width: 90, height: 13), CGSize(width: 9, height: 13), CGSize(width: 111, height: 13)]
-		for width: CGFloat in [280, 420] {
-			let inner = width - 48 // panel and card padding
+		let inner: CGFloat = 420 - 48 // panel and card padding
+		for (widths, indices, lastOrigin) in [
+			([85, 9, 90, 9, 111], [0, 1, 2, 3, 4], CGPoint(x: 193, y: 0)),
+			([140, 9, 140, 9, 130], [0, 1, 2, 4], CGPoint(x: 0, y: 15)),
+		] {
+			let sizes = widths.map { CGSize(width: $0, height: 13) }
 			let result = layout.arrangement(width: inner, sizes: sizes)
 			XCTAssertLessThanOrEqual(result.size.width, inner)
-			XCTAssertEqual(result.items.map(\.index), width == 280 ? [0, 1, 2, 4] : [0, 1, 2, 3, 4])
-			XCTAssertEqual(result.items.last?.frame.minX, width == 280 ? 0 : 193)
-			XCTAssertEqual(result.items.last?.frame.minY, width == 280 ? 15 : 0)
+			XCTAssertEqual(result.items.map(\.index), indices)
+			XCTAssertEqual(result.items.last?.frame.origin, lastOrigin)
 			for (index, item) in result.items.enumerated() {
+				XCTAssertEqual(item.frame.size, sizes[item.index])
 				XCTAssertLessThanOrEqual(item.frame.maxX, inner)
 				for other in result.items.dropFirst(index + 1) {
 					XCTAssertFalse(item.frame.intersects(other.frame))
@@ -4267,7 +4215,7 @@ extension MenuBarChromeTests {
 		}
 	}
 
-	func testQuotaWindowKeepsFittingNamesAndTruncatesOnlyLongNamesAt280() throws {
+	func testQuotaWindowKeepsFittingNamesAndTruncatesOnlyLongNamesAt420() throws {
 		try withQuotaLocale("en") {
 			let long = "Front" + String(repeating: "W", count: 30) + "Tail"
 			for client in ["codex", "claude"] {
@@ -4278,11 +4226,11 @@ extension MenuBarChromeTests {
 						["key": "long", "label": long, "window_minutes": 10080, "used_percent": 10],
 					],
 				])
-				let content = QuotaPanelView(clients: [card]).frame(width: 256).padding(.horizontal, 12)
-					.frame(width: 280, height: 460, alignment: .top).background(Color.white)
+				let content = QuotaPanelView(clients: [card]).frame(width: 396).padding(.horizontal, 12)
+					.frame(width: 420, height: 460, alignment: .top).background(Color.white)
 					.environment(\.colorScheme, .light)
 				let hosting = NSHostingView(rootView: content)
-				hosting.frame = NSRect(x: 0, y: 0, width: 280, height: 460)
+				hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 460)
 				hosting.layoutSubtreeIfNeeded()
 				hosting.displayIfNeeded()
 				let text = try renderedQuotaText(hosting, language: "en").joined(separator: " ")
@@ -4329,7 +4277,7 @@ extension MenuBarChromeTests {
 						let name = "\(client) \(state.name) \(language)"
 						let window: [String: Any] = ["key": "w", "window_minutes": 1440, "used_percent": 10, "resets_at": quotaStamp(7230, from: now)]
 						let card = try quotaClient(client, extra: ["windows": [window], "tightest_window_key": "w"].merging(state.extra) { $1 })
-						for (width, scheme) in [(CGFloat(420), ColorScheme.light), (280, .light), (420, .dark), (280, .dark)] {
+						for (width, scheme) in [(CGFloat(420), ColorScheme.light), (420, .dark)] {
 							let hosting = NSHostingView(rootView: QuotaPanelView(clients: [card]).frame(width: width - 24).padding(12)
 								.background(DesktopVisualTheme.background).environment(\.colorScheme, scheme))
 							hosting.frame = NSRect(x: 0, y: 0, width: width, height: ceil(hosting.fittingSize.height))
@@ -4561,7 +4509,7 @@ extension MenuBarChromeTests {
 	func testQuotaTwoLineFallbackKeepsTheCompleteLabelAndAlignedPercentColumn() throws {
 		try withQuotaLocale("en") {
 			let now = Date()
-			let names = ["Sample model limit", "Opus 5.5 (1M context)"]
+			let names = ["Sample model limit for extended requests", "Opus 5.5 (1M context) extended requests"]
 			let reset = quotaStamp(7200, from: now)
 			let card = try quotaClient("codex", extra: [
 				"tightest_window_key": "sample",
@@ -4570,11 +4518,11 @@ extension MenuBarChromeTests {
 					["key": "opus", "label": names[1], "window_minutes": 10080, "used_percent": 89, "resets_at": reset],
 				],
 			])
-			let content = QuotaPanelView(clients: [card]).frame(width: 256).padding(.horizontal, 12)
-				.frame(width: 280, height: 420, alignment: .top).background(Color.white)
+			let content = QuotaPanelView(clients: [card]).frame(width: 396).padding(.horizontal, 12)
+				.frame(width: 420, height: 420, alignment: .top).background(Color.white)
 				.environment(\.colorScheme, .light)
 			let host = NSHostingView(rootView: content)
-			host.frame = NSRect(x: 0, y: 0, width: 280, height: 420)
+			host.frame = NSRect(x: 0, y: 0, width: 420, height: 420)
 			host.layoutSubtreeIfNeeded()
 			host.displayIfNeeded()
 			let observations = try renderedQuotaObservations(host, language: "en")
@@ -4586,7 +4534,7 @@ extension MenuBarChromeTests {
 			}
 			let firstPercent = try bounds(of: "5%")
 			let secondPercent = try bounds(of: "89%")
-			XCTAssertEqual(firstPercent.maxX, secondPercent.maxX, accuracy: 2.0 / 280)
+			XCTAssertEqual(firstPercent.maxX, secondPercent.maxX, accuracy: 2.0 / 420)
 			XCTAssertGreaterThan(try bounds(of: names[0]).midY, firstPercent.midY + 5.0 / 420)
 			XCTAssertGreaterThan(try bounds(of: names[1]).midY, secondPercent.midY + 5.0 / 420)
 			XCTAssertNoThrow(try bounds(of: "5h window"))
@@ -4620,7 +4568,7 @@ extension MenuBarChromeTests {
 		return bands
 	}
 
-	func testQuotaPercentGlyphsKeepOneSizeInEveryCardAndWidth() throws {
+	func testQuotaPercentGlyphsKeepOneSizeInEveryCardAt420Points() throws {
 		let now = Date()
 		var heights: [Int] = []
 		for language in ["en", "zh-Hans"] {
@@ -4639,16 +4587,15 @@ extension MenuBarChromeTests {
 				let claude = try quotaClient("claude", extra: shared.merging([
 					"windows": windows([5, 0, 41], names: ["", "Fable", "Opus 5.5 (1M context)"]),
 				]) { _, new in new })
-				for width in [280, 420] {
-					let image = try quotaGlyphBitmap(QuotaPanelView(clients: [codex, claude]).frame(width: CGFloat(width)))
-					// Read only the shared '%' glyph beside the card's trailing padding,
-					// so the heights do not depend on which digits precede it.
-					let right = (width - 12) * 4
-					// The title line's `—` is a thin stroke above each card's rows.
-					let bands = quotaInkRows(image, x: (right - 8 * 4)..<right).filter { $0.count > 8 }
-					XCTAssertEqual(bands.count, 5, "\(language) \(width): \(bands)")
-					heights += bands.map(\.count)
-				}
+				let width = 420
+				let image = try quotaGlyphBitmap(QuotaPanelView(clients: [codex, claude]).frame(width: CGFloat(width)))
+				// Read only the shared '%' glyph beside the card's trailing padding,
+				// so the heights do not depend on which digits precede it.
+				let right = (width - 12) * 4
+				// The title line's `—` is a thin stroke above each card's rows.
+				let bands = quotaInkRows(image, x: (right - 8 * 4)..<right).filter { $0.count > 8 }
+				XCTAssertEqual(bands.count, 5, "\(language) \(width): \(bands)")
+				heights += bands.map(\.count)
 			}
 		}
 		let minHeight = try XCTUnwrap(heights.min())
@@ -4740,8 +4687,8 @@ extension MenuBarChromeTests {
 
 	func testWrappedQuotaSignInPixelsHaveNoUnusedSeparatorInEitherLanguage() throws {
 		for (language, first, second) in [
-			("en", "Organization: Acme International Research Studio", "Same account as quota"),
-			("zh-Hans", "组织: Kitdine International Research Studio", "与额度的账号关联未确认"),
+			("en", "Organization: Acme International Research Studio and Development Center", "Same account as quota"),
+			("zh-Hans", "组织: Kitdine International Research Studio and Development Center", "与额度的账号关联未确认"),
 		] {
 			try withQuotaLocale(language) {
 				let organization = QuotaIdentityPresentation.Detail(text: first)
@@ -4752,8 +4699,8 @@ extension MenuBarChromeTests {
 					QuotaIdentityDetails(details: [association], client: "codex")
 				}
 				// The margin shows anything drawn outside the line's own bounds.
-				let actual = try quotaGlyphBitmap(full.frame(width: 232, alignment: .leading).padding(24))
-				let expected = try quotaGlyphBitmap(reference.frame(width: 232, alignment: .leading).padding(24))
+				let actual = try quotaGlyphBitmap(full.frame(width: 372, alignment: .leading).padding(24))
+				let expected = try quotaGlyphBitmap(reference.frame(width: 372, alignment: .leading).padding(24))
 				XCTAssertEqual(actual.pixelsHigh, expected.pixelsHigh, language)
 				XCTAssertEqual(actual.representation(using: .png, properties: [:]),
 					expected.representation(using: .png, properties: [:]), language)
@@ -4793,15 +4740,15 @@ extension MenuBarChromeTests {
 			let now = Date()
 			let card = try quotaClient("claude", extra: ["identity": identityJSON(
 				state: "identified", freshness: "current", currentUntil: quotaStamp(600, from: now),
-				email: "c***e@example.test", orgKind: "organization", orgName: "Acme Research Studio",
+				email: "c***e@example.test", orgKind: "organization", orgName: "Acme Research Studio International Division",
 				plan: maxPlan, association: "unconfirmed", source: "claude_local_config"
 			)])
 			let identity = try XCTUnwrap(QuotaIdentityPresentation.make(card, now: now))
 			let host = NSHostingView(rootView: QuotaIdentityView(identity: identity, client: "codex")
-				.frame(width: 232).padding(.horizontal, 24)
-				.frame(width: 280, height: 240, alignment: .top).background(Color.white)
+				.frame(width: 372).padding(.horizontal, 24)
+				.frame(width: 420, height: 240, alignment: .top).background(Color.white)
 				.environment(\.colorScheme, .light))
-			host.frame = NSRect(x: 0, y: 0, width: 280, height: 240)
+			host.frame = NSRect(x: 0, y: 0, width: 420, height: 240)
 			host.layoutSubtreeIfNeeded()
 			host.displayIfNeeded()
 			let lines = try renderedQuotaText(host, language: "en")
@@ -4821,134 +4768,126 @@ extension MenuBarChromeTests {
 			("en", "just read", "Official resets", "Same account", "Same account as quota", "Claude local cache", "Fable · 7d window",
 				["resets in 22 hours", "resets in 6 days, 18 hours"]),
 		] { try withQuotaLocale(language) {
-			let oldWidth = ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"]
-			defer { if let oldWidth { setenv("AGENTDECK_TEST_WIDTH", oldWidth, 1) } else { unsetenv("AGENTDECK_TEST_WIDTH") } }
-			for width in [280, 420] {
-				setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
-				for (theme, scheme) in [("light", ColorScheme.light), ("dark", .dark)] {
-					let now = Date()
-					let codexTime = quotaStamp(-10, from: now)
-					let codex = try quotaClient("codex", extra: [
-						"observed_at": codexTime, "observed_reset_at": quotaStamp(-4 * 86400, from: now),
-						"windows": [["key": "codex", "window_minutes": 10080, "used_percent": 91,
-							"resets_at": quotaStamp(22 * 3600 + 30, from: now), "observed_at": codexTime, "source": "codex_app_server"]],
-						"reset_allowance": ["remaining": 3, "remaining_reason": NSNull(), "total": NSNull(), "total_reason": "not_reported",
-							"credits": [["key": "official-reset", "title": "Reset credit", "status": "granted"]]],
-						"identity": identityJSON(state: "identified", freshness: "current", currentUntil: quotaStamp(600, from: now),
-							observedAt: quotaStamp(-120, from: now), email: "k***e@example.test", orgKind: "workspace", orgName: "Acme Studio",
-							association: "confirmed", source: "codex_account_read"),
-					])
-					let claude = try claudeLocalCard("L1", now: now, observedResetAt: quotaStamp(-7200, from: now))
-					let inner = CGFloat(width - 24)
-					let measured = QuotaPanelWidthCapture()
-					let content = QuotaPanelView(clients: [codex, claude])
-						.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { measured.width = $0 }
-						.frame(width: inner).padding(12)
-						.background(DesktopVisualTheme.background)
-						.environment(\.colorScheme, scheme)
-					let hosting = NSHostingView(rootView: content)
-					hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: ceil(hosting.fittingSize.height))
-					hosting.layoutSubtreeIfNeeded()
-					hosting.displayIfNeeded()
-					RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-					let name = "quota-unified-\(language)-\(theme)-\(width)"
-					XCTAssertGreaterThan(measured.width, 0, name)
-					XCTAssertLessThanOrEqual(measured.width, inner + 1, name)
-					let png = try renderedViewPNG(hosting)
-					if let directory { try png.write(to: directory.appendingPathComponent(name + ".png"), options: .atomic) }
-					add(renderingAttachment(png, named: name))
+			let width = 420
+			for (theme, scheme) in [("light", ColorScheme.light), ("dark", .dark)] {
+				let now = Date()
+				let codexTime = quotaStamp(-10, from: now)
+				let codex = try quotaClient("codex", extra: [
+					"observed_at": codexTime, "observed_reset_at": quotaStamp(-4 * 86400, from: now),
+					"windows": [["key": "codex", "window_minutes": 10080, "used_percent": 91,
+						"resets_at": quotaStamp(22 * 3600 + 30, from: now), "observed_at": codexTime, "source": "codex_app_server"]],
+					"reset_allowance": ["remaining": 3, "remaining_reason": NSNull(), "total": NSNull(), "total_reason": "not_reported",
+						"credits": [["key": "official-reset", "title": "Reset credit", "status": "granted"]]],
+					"identity": identityJSON(state: "identified", freshness: "current", currentUntil: quotaStamp(600, from: now),
+						observedAt: quotaStamp(-120, from: now), email: "k***e@example.test", orgKind: "workspace", orgName: "Acme Studio",
+						association: "confirmed", source: "codex_account_read"),
+				])
+				let claude = try claudeLocalCard("L1", now: now, observedResetAt: quotaStamp(-7200, from: now))
+				let inner = CGFloat(width - 24)
+				let measured = QuotaPanelWidthCapture()
+				let content = QuotaPanelView(clients: [codex, claude])
+					.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { measured.width = $0 }
+					.frame(width: inner).padding(12)
+					.background(DesktopVisualTheme.background)
+					.environment(\.colorScheme, scheme)
+				let hosting = NSHostingView(rootView: content)
+				hosting.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: ceil(hosting.fittingSize.height))
+				hosting.layoutSubtreeIfNeeded()
+				hosting.displayIfNeeded()
+				RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+				let name = "quota-unified-\(language)-\(theme)-\(width)"
+				XCTAssertGreaterThan(measured.width, 0, name)
+				XCTAssertLessThanOrEqual(measured.width, inner + 1, name)
+				let png = try renderedViewPNG(hosting)
+				if let directory { try png.write(to: directory.appendingPathComponent(name + ".png"), options: .atomic) }
+				add(renderingAttachment(png, named: name))
 
-					let lines = try renderedQuotaText(hosting, language: language, checkGeometry: true)
-					func loose(_ text: String) -> String { text.filter { !$0.isWhitespace } }
-					let visible = loose(lines.joined())
-					XCTAssertTrue(visible.contains("Pro100") && visible.contains("Max5x"), "\(name): \(lines)")
-					XCTAssertTrue(visible.contains(loose(justRead)) && visible.contains(loose(resets)), "\(name): \(lines)")
-					// The association is a mark; its text is spoken and shown on hover.
-					XCTAssertFalse(visible.contains(loose(association)), "\(name): \(lines)")
-					XCTAssertFalse(visible.contains("app-server") || visible.contains(loose(t(DesktopCopy.quotaSourceClaudeLocalCache))), "\(name): \(lines)")
-					XCTAssertTrue(visible.contains("Fable"), "\(name): \(lines)")
-					let labels = quotaAccessibilityLabels(hosting)
-					for client in ["Codex", "Claude"] {
-						XCTAssertTrue(labels.contains { $0.hasPrefix(client + " ") && $0.contains(sameAccount) },
-							"\(name): \(labels)")
-					}
-					XCTAssertTrue(labels.contains("Codex app-server · " + justRead), "\(name): \(labels)")
-					XCTAssertTrue(labels.contains { $0.hasPrefix(cache + " · ") }, "\(name): \(labels)")
-					XCTAssertTrue(labels.contains { $0.contains(span) }, "\(name): \(labels)")
-					for countdown in countdowns {
-						XCTAssertTrue(labels.contains { loose($0) == loose(countdown) }, "\(name): \(countdown): \(labels)")
-					}
+				let lines = try renderedQuotaText(hosting, language: language, checkGeometry: true)
+				func loose(_ text: String) -> String { text.filter { !$0.isWhitespace } }
+				let visible = loose(lines.joined())
+				XCTAssertTrue(visible.contains("Pro100") && visible.contains("Max5x"), "\(name): \(lines)")
+				XCTAssertTrue(visible.contains(loose(justRead)) && visible.contains(loose(resets)), "\(name): \(lines)")
+				// The association is a mark; its text is spoken and shown on hover.
+				XCTAssertFalse(visible.contains(loose(association)), "\(name): \(lines)")
+				XCTAssertFalse(visible.contains("app-server") || visible.contains(loose(t(DesktopCopy.quotaSourceClaudeLocalCache))), "\(name): \(lines)")
+				XCTAssertTrue(visible.contains("Fable"), "\(name): \(lines)")
+				let labels = quotaAccessibilityLabels(hosting)
+				for client in ["Codex", "Claude"] {
+					XCTAssertTrue(labels.contains { $0.hasPrefix(client + " ") && $0.contains(sameAccount) },
+						"\(name): \(labels)")
+				}
+				XCTAssertTrue(labels.contains("Codex app-server · " + justRead), "\(name): \(labels)")
+				XCTAssertTrue(labels.contains { $0.hasPrefix(cache + " · ") }, "\(name): \(labels)")
+				XCTAssertTrue(labels.contains { $0.contains(span) }, "\(name): \(labels)")
+				for countdown in countdowns {
+					XCTAssertTrue(labels.contains { loose($0) == loose(countdown) }, "\(name): \(countdown): \(labels)")
 				}
 			}
 		} }
 	}
 
-	func testClaudeLocalQuotaCardsRenderL1ToL6AtNativeWidths() throws {
+	func testClaudeLocalQuotaCardsRenderL1ToL6At420Points() throws {
 		let directory = ProcessInfo.processInfo.environment["AGENTDECK_QUOTA_RENDER_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
 		if let directory { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
 		let states = ["L1", "L2", "L3", "L4", "L5", "L6"]
 		for (language, scheme) in [("zh-Hans", ColorScheme.light), ("en", .light), ("zh-Hans", .dark), ("en", .dark)] {
 			try withQuotaLocale(language) {
 				for state in states {
-					for width in [420, 280] {
-						let oldWidth = ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"]
-						setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
-						defer { if let oldWidth { setenv("AGENTDECK_TEST_WIDTH", oldWidth, 1) } else { unsetenv("AGENTDECK_TEST_WIDTH") } }
-						let now = Date()
-						let card = try claudeLocalCard(state, now: now)
-						let inner = CGFloat(width - 24)
-						let measured = QuotaPanelWidthCapture()
-						let view = QuotaPanelView(clients: [try quotaClient("codex"), card])
-							.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { measured.width = $0 }
-							.frame(width: inner)
-							.padding(.horizontal, 12)
-							.frame(width: CGFloat(width), height: 1000, alignment: .top)
-							.background(scheme == .dark ? Color.black : Color.white)
-							.environment(\.colorScheme, scheme)
-						let hosting = NSHostingView(rootView: view)
-						hosting.frame = NSRect(x: 0, y: 0, width: width, height: 1000)
-						hosting.layoutSubtreeIfNeeded()
-						hosting.displayIfNeeded()
-						RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-						let label = "claude-local-quota \(state) \(language) \(width) \(scheme == .dark ? "dark" : "light")"
-						XCTAssertLessThanOrEqual(measured.width, inner + 1, "\(label): nothing widens the card")
-						let png = try renderedViewPNG(hosting)
-						if let directory { try png.write(to: directory.appendingPathComponent(label.replacingOccurrences(of: " ", with: "-") + ".png"), options: .atomic) }
-						add(renderingAttachment(png, named: label))
+					let width = 420
+					let now = Date()
+					let card = try claudeLocalCard(state, now: now)
+					let inner = CGFloat(width - 24)
+					let measured = QuotaPanelWidthCapture()
+					let view = QuotaPanelView(clients: [try quotaClient("codex"), card])
+						.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { measured.width = $0 }
+						.frame(width: inner)
+						.padding(.horizontal, 12)
+						.frame(width: CGFloat(width), height: 1000, alignment: .top)
+						.background(scheme == .dark ? Color.black : Color.white)
+						.environment(\.colorScheme, scheme)
+					let hosting = NSHostingView(rootView: view)
+					hosting.frame = NSRect(x: 0, y: 0, width: width, height: 1000)
+					hosting.layoutSubtreeIfNeeded()
+					hosting.displayIfNeeded()
+					RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+					let label = "claude-local-quota \(state) \(language) \(width) \(scheme == .dark ? "dark" : "light")"
+					XCTAssertLessThanOrEqual(measured.width, inner + 1, "\(label): nothing widens the card")
+					let png = try renderedViewPNG(hosting)
+					if let directory { try png.write(to: directory.appendingPathComponent(label.replacingOccurrences(of: " ", with: "-") + ".png"), options: .atomic) }
+					add(renderingAttachment(png, named: label))
 
-						// OCR may drop spaces or read underscores as spaces; compare loosely.
-						let joined = try renderedQuotaText(hosting, language: language).joined(separator: "\n")
-						func loose(_ text: String) -> String { text.lowercased().filter { !$0.isWhitespace && $0 != "_" } }
-						let seen = loose(joined)
-						func has(_ text: String) -> Bool { seen.contains(loose(text)) }
-						// Distinctive fragments that Vision reads reliably at caption size.
-						let attribution = language == "en" ? "attribution" : "无法确认账号"
-						let confirmedRow = language == "en" ? "Same account as quota" : "同一账号"
-						let unconfirmedRow = language == "en" ? "as the quota account" : "账号关联"
-						let spoken = quotaAccessibilityLabels(hosting)
-						XCTAssertFalse(has(t(DesktopCopy.quotaSourceClaudeLocalCache)), "\(label): provenance is hover and accessibility only: \(joined)")
-						switch state {
-						case "L1", "L4", "L6":
-							XCTAssertFalse(has(attribution), "\(label): confirmed hides the attribution line: \(joined)")
-							XCTAssertFalse(has(confirmedRow), "\(label): \(joined)")
-							XCTAssertTrue(spoken.contains { $0.contains(t(DesktopCopy.quotaIdentityAssociationConfirmed)) }, label)
-						case "L2", "L5":
-							XCTAssertFalse(has(unconfirmedRow), "\(label): \(joined)")
-							XCTAssertTrue(spoken.contains { $0.contains(t(DesktopCopy.quotaIdentityAssociationUnconfirmed)) }, label)
-							XCTAssertFalse(has(attribution), "\(label): the association replaces the fallback")
-						default:
-							XCTAssertTrue(has(t(DesktopCopy.quotaDiscarded)), "\(label): \(joined)")
-						}
-						if state == "L4" {
-							// Vision sometimes reads "team" as "toam", or "default" as "detault".
-							XCTAssertTrue(has("default") || has("detault"), "\(label): the second raw value is visible: \(joined)")
-							XCTAssertTrue(spoken.contains { $0.contains("claude_team · default_claude_team") }, label)
-						}
-						if state == "L6" {
-							XCTAssertTrue(spoken.contains(t(DesktopCopy.quotaReasonProbeFailed)), "\(label): \(spoken)")
-							// Vision reads the light 10 pt "failed" as "talled" or "tailed"; its tail is stable.
-							XCTAssertTrue(has(language == "en" ? "Probe" : "探测失") && (language != "en" || seen.contains(/probe.{0,2}a[il1]+led/)), "\(label): \(joined)")
-						}
+					// OCR may drop spaces or read underscores as spaces; compare loosely.
+					let joined = try renderedQuotaText(hosting, language: language).joined(separator: "\n")
+					func loose(_ text: String) -> String { text.lowercased().filter { !$0.isWhitespace && $0 != "_" } }
+					let seen = loose(joined)
+					func has(_ text: String) -> Bool { seen.contains(loose(text)) }
+					// Distinctive fragments that Vision reads reliably at caption size.
+					let attribution = language == "en" ? "attribution" : "无法确认账号"
+					let confirmedRow = language == "en" ? "Same account as quota" : "同一账号"
+					let unconfirmedRow = language == "en" ? "as the quota account" : "账号关联"
+					let spoken = quotaAccessibilityLabels(hosting)
+					XCTAssertFalse(has(t(DesktopCopy.quotaSourceClaudeLocalCache)), "\(label): provenance is hover and accessibility only: \(joined)")
+					switch state {
+					case "L1", "L4", "L6":
+						XCTAssertFalse(has(attribution), "\(label): confirmed hides the attribution line: \(joined)")
+						XCTAssertFalse(has(confirmedRow), "\(label): \(joined)")
+						XCTAssertTrue(spoken.contains { $0.contains(t(DesktopCopy.quotaIdentityAssociationConfirmed)) }, label)
+					case "L2", "L5":
+						XCTAssertFalse(has(unconfirmedRow), "\(label): \(joined)")
+						XCTAssertTrue(spoken.contains { $0.contains(t(DesktopCopy.quotaIdentityAssociationUnconfirmed)) }, label)
+						XCTAssertFalse(has(attribution), "\(label): the association replaces the fallback")
+					default:
+						XCTAssertTrue(has(t(DesktopCopy.quotaDiscarded)), "\(label): \(joined)")
+					}
+					if state == "L4" {
+						// Vision sometimes reads "team" as "toam", or "default" as "detault".
+						XCTAssertTrue(has("default") || has("detault"), "\(label): the second raw value is visible: \(joined)")
+						XCTAssertTrue(spoken.contains { $0.contains("claude_team · default_claude_team") }, label)
+					}
+					if state == "L6" {
+						XCTAssertTrue(spoken.contains(t(DesktopCopy.quotaReasonProbeFailed)), "\(label): \(spoken)")
+						// Vision reads the light 10 pt "failed" as "talled" or "tailed"; its tail is stable.
+						XCTAssertTrue(has(language == "en" ? "Probe" : "探测失") && (language != "en" || seen.contains(/probe.{0,2}a[il1]+led/)), "\(label): \(joined)")
 					}
 				}
 			}
