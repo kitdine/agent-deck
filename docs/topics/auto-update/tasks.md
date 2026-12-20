@@ -41,7 +41,7 @@ CLI 不提供更新命令，也没有新的终端输出（[需求](requirements.
 | 4. `update-settings-group` | [ ] | [ ] |
 | 5. `release-packaging` | [ ] | [ ] |
 | 6. `appcast-publishing` | [ ] | [ ] |
-| 7. `cask-auto-updates` | [ ] | [ ] |
+| 7. `cask-auto-updates` | [x] | [x] |
 | 8. `update-acceptance` | [ ] | [ ] |
 
 ## 顺序与文件交接
