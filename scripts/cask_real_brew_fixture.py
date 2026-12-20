@@ -37,6 +37,12 @@ def prepare_fixture_app(fixture_app, bundle, helper, version, run, *, env=None):
     run(['/usr/bin/ditto', fixture_app, bundle])
     shutil.copy2(helper, bundle / 'Contents/Helpers/agentdeck')
     (bundle / 'Contents/Resources/version').write_text(version + '\n')
+    # Homebrew checks the installed App's plist for auto-updating casks.
+    # Give each fixture the same version as its rendered cask before signing.
+    info = bundle / 'Contents/Info.plist'
+    metadata = plistlib.loads(info.read_bytes())
+    metadata['CFBundleShortVersionString'] = version
+    info.write_bytes(plistlib.dumps(metadata))
     # Debug builds have not passed through package-macos-app.sh. Populate the
     # same cask resources using the replacement helper before signing.
     completions = bundle / 'Contents/Resources/completions'

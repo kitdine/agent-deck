@@ -137,6 +137,7 @@ grep -F 'version "1.2.3"' "$stable_cask" >/dev/null
 grep -F "sha256 \"$dmg_sha\"" "$stable_cask" >/dev/null
 grep -F 'releases/download/v1.2.3/' "$stable_cask" >/dev/null
 grep -F 'AgentDeck_v1.2.3_universal.dmg' "$stable_cask" >/dev/null
+grep -Fx '  auto_updates true' "$stable_cask" >/dev/null
 grep -F 'depends_on macos: :tahoe' "$stable_cask" >/dev/null
 grep -F 'conflicts_with cask: ["agentdeck-app-rc"]' "$stable_cask" >/dev/null
 # Homebrew accepts only casks in conflicts_with, so the formula exclusion is a
@@ -181,6 +182,7 @@ bash "$root/scripts/render-homebrew-cask.sh" "$cask_template" v1.2.3-rc.1 "$rc_c
 ruby -c "$rc_cask" >/dev/null
 grep -F 'cask "agentdeck-app-rc" do' "$rc_cask" >/dev/null
 grep -F 'version "1.2.3-rc.1"' "$rc_cask" >/dev/null
+grep -Fx '  auto_updates true' "$rc_cask" >/dev/null
 grep -F 'conflicts_with cask: ["agentdeck-app"]' "$rc_cask" >/dev/null
 grep -F 'brew install --cask agentdeck-app-rc' "$rc_cask" >/dev/null
 
