@@ -455,11 +455,21 @@ function compareLabel(item, kind, lang) {
   return kind === "hour" ? copy.hour(item.hour) : formatDate(item.date, lang);
 }
 
-export function CompareCard({ sampleKey, lang }) {
+export function CompareCard({ sampleKey, lang, specimen, clientOrder = REAL_CLIENTS }) {
   const dict = catalogs[lang];
-  const copy = COPY[lang].compare;
-  const sample = compareSample(sampleKey);
-  const rows = REAL_CLIENTS.map((client) => ({ client, row: comparisonRow(sample.clients[client]) }));
+  const ordinary = COPY[lang].compare;
+  const copy = specimen ? {
+    ...ordinary,
+    ...(lang === "zh" ? {
+      scale: "共用刻度", sameSnapshot: "取自同一份快照", unavailable: "该端用量数据不可用",
+      reasons: { ...ordinary.reasons, noScope: "快照缺少该客户端" },
+    } : {
+      scale: "Same scale", sameSnapshot: "From the same snapshot", unavailable: "Usage unavailable for this client",
+      reasons: { ...ordinary.reasons, noScope: "Snapshot has no entry for this client" },
+    }),
+  } : ordinary;
+  const sample = specimen ?? compareSample(sampleKey);
+  const rows = clientOrder.map((client) => ({ client, row: comparisonRow(sample.clients[client]) }));
   const scale = comparisonScale(rows.map((item) => item.row));
   const period = sample.period === "today" ? dict.widgets.periodToday : dict.periods[sample.period];
   const refresh = refreshPresentation(sample.refresh, dict);
@@ -468,7 +478,8 @@ export function CompareCard({ sampleKey, lang }) {
     <RdFrame size="xl" Icon={Scales} title={copy.title} kind="compare" scope={period}
       footer={refresh.failure?.footer ?? `${footer} · ${copy.sameSnapshot}`}
       label={`${copy.title} · ${period} · ${refresh.failure?.title ?? footer}`}>
-      {refresh.failure ? <WidgetLoadFailure copy={refresh.failure} /> : <div className="rd-c" data-rd-compare={sampleKey} role="table">
+      {refresh.failure ? <WidgetLoadFailure copy={refresh.failure} /> : <div className="rd-c" data-rd-compare={sampleKey} role="table"
+        style={specimen ? { gridTemplateRows: `16px repeat(${rows.length}, minmax(0, 1fr))` } : undefined}>
         <div className="rd-c-head" role="row">
           <span role="columnheader">{copy.client}</span>
           <span role="columnheader">{copy.tokens}<em>{copy.scale}</em></span>

@@ -1,0 +1,17 @@
+.stage.oc-stage { display: grid; justify-content: start; align-content: start; padding: 16px; color: var(--text); }
+.oc-capture { width: max-content; align-self: start; }
+.oc-terminal-pair { display: grid; gap: 10px; width: 760px; }
+.oc-terminal-pair pre { max-height: none; font-variant-ligatures: none; }
+.oc-widget-picker { display: block; margin-bottom: 12px; }
+.oc-widget-grid { display: grid; grid-template-columns: repeat(3, max-content); gap: 10px; align-items: start; }
+.oc-widget-item { min-width: 0; }
+.oc-capture .rd-c-row[data-client="opencode"] { --client-color: var(--model-d); }
+.oc-capture .rd-c-row .rd-c-client { overflow: visible; }
+.oc-capture .rd-c-row .rd-c-bars { height: 14px; }
+.oc-capture .popover.embedded { margin: 0; }
+.oc-capture .segmented.clients { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.oc-capture .provider-usage .health-entry { min-height: 38px; border-left: 0; }
+.oc-capture .popover .tabs button { gap: 3px; padding-inline: 3px; }
+.oc-capture .rd-calendar-peaks { display: flex; gap: 4px; }
+.oc-capture .oc-project { display: block; margin-top: 10px; overflow-wrap: anywhere; }
+.oc-capture .oc-session-note { color: var(--text); line-height: 1.5; }

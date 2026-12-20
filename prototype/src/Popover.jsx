@@ -388,12 +388,13 @@ function TrendChart({ data, lang, state, status }) {
 
 function UsagePanel({ view, lang, state, money }) {
   const dict = useDict(lang);
-  const status = moneyStatus(money, view.client);
-  const data = buckets(view.client, view.period).map((item) => ({ ...item, cost: item.cost * view.factor }));
+  const status = view.chart ? view.status : moneyStatus(money, view.client);
+  const data = view.chart ?? buckets(view.client, view.period).map((item) => ({ ...item, cost: item.cost * view.factor }));
   // 今日只有一天，"日均"和"峰值日"都等于当日总额，说了等于没说；
   // 这一档换成当天最贵的那个小时与事件数。
   const today = view.period === "today";
-  const busiest = today && state !== "empty" ? data.reduce((best, item) => (item.cost > best.cost ? item : best), data[0]) : null;
+  const peakValue = (item) => status === "none" ? item.totals.tokens : item.cost;
+  const busiest = today && state !== "empty" ? data.reduce((best, item) => (peakValue(item) > peakValue(best) ? item : best), data[0]) : null;
   return (
     <section className="panel">
       <div className="card">
@@ -1639,11 +1640,11 @@ function PopoverSurface({
   lang, state = "normal", quotaState = "normal", money = "normal", initialTab = null,
   refreshScenario = "idle", healthRecovery = "baseline", embedded = false, width = "420",
   scan = null, serving = null, onClientChange, auxScenario = null, auxDefaultPreference = null,
-  agy = null, providerSwitch,
+  agy = null, providerSwitch, usageSpecimen = null,
 }) {
   const dict = useDict(lang);
   const schema = SCHEMA_STATES.includes(state);
-  const clients = agy ? ["all", ...QUOTA_CLIENT_ORDER] : ["all", "codex", "claude"];
+  const clients = usageSpecimen?.clients ?? (agy ? ["all", ...QUOTA_CLIENT_ORDER] : ["all", "codex", "claude"]);
   const [client, setClientState] = useState(() => initialParam("client", clients, "all"));
   const [agyQuota, setAgyQuota] = useState(agy);
   const setClient = (value) => {
@@ -1792,8 +1793,9 @@ function PopoverSurface({
     };
   }, [creditsFlyout, cancelCreditsClose, closeCreditsSoon]);
 
-  const view = useMemo(() => caseView(money, client, period), [money, client, period]);
-  const caseTotals = sessionCaseTotals(client, period, auxSelection.scenario);
+  const viewFor = (key) => usageSpecimen?.view(key, period) ?? caseView(money, key, period);
+  const view = viewFor(client);
+  const caseTotals = usageSpecimen ? null : sessionCaseTotals(client, period, auxSelection.scenario);
   const unavailable = state === "unavailable" || refreshIssue === "firstFailure";
   const mixed = serving?.phase === "mixed";
   const missingHistory = serving?.missingHistory.includes(period);
@@ -1802,7 +1804,7 @@ function PopoverSurface({
   const preparingHistoryDate = missingHistory && historyScan;
   const preparingUsage = historyScan && serving.usagePreparing;
   const preparingDate = preparingHistoryDate || preparingUsage;
-  const effectiveState = unavailable ? "unavailable" : state;
+  const effectiveState = unavailable ? "unavailable" : view.chart && view.totals.tokens === 0 ? "empty" : state;
   const emptyUsageClient = serving?.emptyUsageClient === client;
   const missingUsageDomain = view.breakdown.missing || emptyUsageClient;
   const unreadableUsage = unavailable && new URLSearchParams(window.location.search).get("usageUnreadable") === "1";
@@ -2008,19 +2010,22 @@ function PopoverSurface({
       {scan && <ScanStatus scan={scan} lang={lang} quiet />}
       {serving && !schema && !historyScan && <ServingStatus serving={serving} lang={lang} period={period} quiet />}
       <div className={`segmented clients${agy ? " is-agy" : ""}`} role="tablist" aria-label={dict.clients.all}>
-        {clients.map((key) => (
-          <button
-            type="button"
-            key={key}
-            role="tab"
-            aria-selected={client === key}
-            className={client === key ? "active" : ""}
-            onClick={() => setClient(key)}
-          >
-            {dict.clients[key]}
-            <b>{noData ? "—" : state === "empty" ? moneyText(0, "exact", lang) : moneyText(caseView(money, key, period).totals.cost, caseView(money, key, period).status, lang, { compact: true })}</b>
-          </button>
-        ))}
+        {clients.map((key) => {
+          const item = viewFor(key);
+          return (
+            <button
+              type="button"
+              key={key}
+              role="tab"
+              aria-selected={client === key}
+              className={client === key ? "active" : ""}
+              onClick={() => setClient(key)}
+            >
+              {dict.clients[key]}
+              <b>{(usageSpecimen ? item.breakdown.missing : noData) ? "—" : state === "empty" ? moneyText(0, "exact", lang) : moneyText(item.totals.cost, item.status, lang, { compact: true })}</b>
+            </button>
+          );
+        })}
       </div>
 
       <div className="hero">
@@ -2044,6 +2049,8 @@ function PopoverSurface({
                 lines={[
                   heroStatus === "none" ? dict.money.none : dict.money.partial(view.pricing.unpricedEvents || 1),
                   ...view.pricing.reasons.map((reason) => dict.attribution.reasons[reason]),
+                  ...(usageSpecimen && ["all", "opencode"].includes(client)
+                    ? [lang === "zh" ? "按可计价调用估算，实付金额未确认" : "Estimate for priced calls. Actual spend unconfirmed."] : []),
                 ]}
                 onClick={() => {
                   setTab("attribution");
@@ -2138,7 +2145,7 @@ function PopoverSurface({
           </>
         ) : historyPanelPreparing(presentedTab) && presentedTab !== "sessions" ? (
           <div className="unavailable" data-history-panel-preparing data-domain-unavailable={period}><p>{dict.historyPreparation.panel}</p></div>
-        ) : (missingHistory || (emptyUsageClient && ["usage", "breakdown", "attribution"].includes(presentedTab)))
+        ) : (missingHistory || ((emptyUsageClient || (usageSpecimen && missingUsageDomain)) && ["usage", "breakdown", "attribution"].includes(presentedTab)))
           && !unavailable && !historyPanelPreparing(presentedTab) && presentedTab !== "quota"
           && (presentedTab !== "sessions" || !sessionScopeUnavailable) ? (
           <div className="card domain-missing">
@@ -2162,8 +2169,8 @@ function PopoverSurface({
         ) : (
           <>
             <Notices lang={lang} state={effectiveState} healthRecovery={healthRecovery} refreshIssue={refreshIssue} onOpenHealth={() => setHealthOpen(true)} />
-            {presentedTab === "usage" && <UsagePanel view={view} lang={lang} state={state} money={money} />}
-            {presentedTab === "breakdown" && <BreakdownPanel data={view.breakdown} lang={lang} state={state} width={width} />}
+            {presentedTab === "usage" && <UsagePanel view={view} lang={lang} state={effectiveState} money={money} />}
+            {presentedTab === "breakdown" && <BreakdownPanel data={view.breakdown} lang={lang} state={effectiveState} width={width} />}
             {presentedTab === "attribution" && <AttributionPanel data={view.breakdown} lang={lang} state={state} width={width} />}
             {presentedTab === "quota" && (
               <QuotaPanel
@@ -2176,7 +2183,24 @@ function PopoverSurface({
               />
             )}
             {presentedTab === "sessions" && (
-              signal ? (
+              usageSpecimen && client === "opencode" ? (
+                view.unavailable ? (
+                  <div className="card domain-missing"><strong>{dict.status.partial}</strong><small>{dict.tabs.sessions}</small></div>
+                ) : (
+                  <section className="panel" data-oc-sessions>
+                    <div className="card">
+                      <StatGrid items={[
+                        { label: dict.hero.sessions, value: formatNumber(view.totals.sessions, lang) },
+                        { label: dict.hero.projects, value: view.sessions.projects == null ? "—" : formatNumber(view.sessions.projects, lang) },
+                      ]} />
+                      {view.sessions.project && <strong className="oc-project">{view.sessions.project}</strong>}
+                    </div>
+                    <div className="card oc-session-note">
+                      {lang === "zh" ? "会话来源、正文和工作信号不可用" : "Session origin, text and work signals unavailable"}
+                    </div>
+                  </section>
+                )
+              ) : signal ? (
                 <SignalDetail kind={signal} lang={lang} state={state} money={money} onBack={() => setSignal(null)} />
               ) : sessionScopeUnavailable ? (
                 <section className="panel" data-aux-default-unavailable role="status">
@@ -2201,17 +2225,17 @@ function PopoverSurface({
                 />
               )
             )}
-            {!mixed && <RhythmBlock lang={lang} state={state} money={money} />}
+            {!mixed && !usageSpecimen && <RhythmBlock lang={lang} state={state} money={money} />}
           </>
         )}
       </div>
 
       <footer>
-        <div className="footer-main">
-          <div className="provider-summary" data-provider-summary title={providerText}>
+        <div className="footer-main" style={usageSpecimen ? { justifyContent: "flex-end" } : undefined}>
+          {!usageSpecimen && <div className="provider-summary" data-provider-summary title={providerText}>
             <span>{dict.footer.providers}</span>
             <strong>{providerText}</strong>
-          </div>
+          </div>}
           <button
             type="button"
             className={`health-entry${healthTone ? ` has-${healthTone}` : ""}`}

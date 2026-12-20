@@ -6,6 +6,7 @@ import { ReadabilityBoard } from "./Readability.jsx";
 import { StateBoard } from "./States.jsx";
 import { CliSurface } from "./Cli.jsx";
 import { AntigravityCli } from "./AntigravityCli.jsx";
+import { OpenCodeSpecimens } from "./OpenCodeSpecimens.jsx";
 import { PricingSpecimens } from "./PricingSpecimens.jsx";
 import { Cases } from "./Cases.jsx";
 import { runCase } from "./menubarCases.js";
@@ -18,7 +19,7 @@ import { runHealthRecoveryProbe } from "./health-recovery-probe.js";
 
 const params = new URLSearchParams(window.location.search);
 const surface = params.get("surface");
-const Surface =
+const Surface = params.has("oc") ? OpenCodeSpecimens :
   surface === "widget-readability" ? ReadabilityBoard :
   surface === "cases" ? Cases :
   surface === "pricing-menubar" ? PricingSpecimens :

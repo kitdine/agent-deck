@@ -451,12 +451,14 @@ export function Composition({ size, lang, usageClient = "all", specimen }) {
   );
 
   if (size === "small") {
+    const qualifiers = [smallClient, top.client === "opencode" ? top.provider : null].filter(Boolean);
     return (
       <Frame kind="composition" size={size} lang={lang} {...header} Icon={ChartPieSlice}>
         {/* 候选：客户端挪到标签行，模型名独占一行，少截断。 */}
-        <span className="w-eyebrow">{dict.widgets.topModel}{useReadability && smallClient ? ` · ${smallClient}` : ""}</span>
+        <span className="w-eyebrow">{dict.widgets.topModel}{useReadability && qualifiers.length ? ` · ${qualifiers.join(" · ")}` : ""}</span>
         <strong className="w-model">
-          {useReadability ? <span className="model-name" title={top.model}>{top.model}</span> : <ModelLabel model={top} scopeClient={view.client} lang={lang} />}
+          {useReadability ? <span className="model-name" title={top.model}>{top.model}</span> :
+            <ModelLabel model={top} scopeClient={view.client} lang={lang} />}
         </strong>
         <WidgetShare value={top.share} lang={lang} className="w-headline model-b" />
         {useReadability ? <ReadTrack value={top.share} tone="model-b" /> : <div className="w-track">

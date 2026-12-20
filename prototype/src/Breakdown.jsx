@@ -76,18 +76,20 @@ export function ModelRows({ data, lang, rows, read, idPrefix }) {
       {(expanded ? rows : rows.slice(0, SHOWN)).map((item, index) => {
         const name = item.model || dict.unknownModel;
         const client = catalogs[lang].clients[item.client];
+        const provider = item.client === "opencode" ? item.provider : null;
+        const suffix = [data.client === "all" ? client : null, provider].filter(Boolean).join(" · ");
         return (
           <Line
-            key={`${item.client}/${item.model}`}
+            key={provider ? `${item.client}/${item.model}/${provider}` : `${item.client}/${item.model}`}
             id={`${idPrefix}-${index}`}
             tone={TONES[index % TONES.length]}
             label={
               <>
                 <MiddleText text={name} />
-                {data.client === "all" && <span className="bd-client">· {client}</span>}
+                {suffix && <span className="bd-client">· {suffix}</span>}
               </>
             }
-            hintTitle={`${name} · ${client}`}
+            hintTitle={[name, client, provider].filter(Boolean).join(" · ")}
             {...read(item)}
           />
         );
