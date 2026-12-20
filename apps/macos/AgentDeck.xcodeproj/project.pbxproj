@@ -111,6 +111,10 @@
 		A10000000000000000000042 /* WidgetSnapshotPublisher.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000003C /* WidgetSnapshotPublisher.swift */; };
 		A10000000000000000000043 /* DesktopRefreshScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000003D /* DesktopRefreshScheduler.swift */; };
 		A10000000000000000000044 /* DesktopRefreshSchedulerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000003E /* DesktopRefreshSchedulerTests.swift */; };
+		A10000000000000000000080 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = AB0000000000000000000001 /* Sparkle */; };
+		A10000000000000000000081 /* AppUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000081 /* AppUpdater.swift */; };
+		A10000000000000000000082 /* ThirdPartyNotices.txt in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000082 /* ThirdPartyNotices.txt */; };
+		A10000000000000000000083 /* AppUpdaterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000083 /* AppUpdaterTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -206,6 +210,9 @@
 		A2000000000000000000005A /* session-scope-batch.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = "session-scope-batch.json"; path = "../../desktop/fixtures/v1/session-scope-batch.json"; sourceTree = SOURCE_ROOT; };
 		A20000000000000000000035 /* snapshot-partial.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = "snapshot-partial.json"; path = "../../desktop/fixtures/v1/snapshot-partial.json"; sourceTree = SOURCE_ROOT; };
 		A20000000000000000000036 /* WidgetSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetSnapshot.swift; sourceTree = "<group>"; };
+		A20000000000000000000081 /* AppUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdater.swift; sourceTree = "<group>"; };
+		A20000000000000000000082 /* ThirdPartyNotices.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = ThirdPartyNotices.txt; path = Resources/ThirdPartyNotices.txt; sourceTree = "<group>"; };
+		A20000000000000000000083 /* AppUpdaterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdaterTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -239,6 +246,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000002 /* AgentDeckShared.framework in Frameworks */,
+				A10000000000000000000080 /* Sparkle in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -293,6 +301,7 @@
 			isa = PBXGroup;
 			children = (
 				A20000000000000000000001 /* AgentDeckApp.swift */,
+				A20000000000000000000081 /* AppUpdater.swift */,
 				A20000000000000000000016 /* DesktopCopy.swift */,
 				A20000000000000000000017 /* DesktopPreferences.swift */,
 				A20000000000000000000018 /* MenuBarViewModel.swift */,
@@ -317,6 +326,7 @@
 				A20000000000000000000024 /* AgentDeckMenuBarIcon.png */,
 				A20000000000000000000025 /* AgentDeckAppIcon.png */,
 				A20000000000000000000074 /* AgentDeckMark.png */,
+				A20000000000000000000082 /* ThirdPartyNotices.txt */,
 				A20000000000000000000014 /* Localizable.xcstrings */,
 				A20000000000000000000002 /* Info.plist */,
 				A20000000000000000000007 /* AgentDeck.entitlements */,
@@ -403,6 +413,7 @@
 				A20000000000000000000053 /* SessionScopeControllerTests.swift */,
 				A20000000000000000000056 /* SessionOriginSettingsControllerTests.swift */,
 				A20000000000000000000060 /* SettingsWindowLifecycleTests.swift */,
+				A20000000000000000000083 /* AppUpdaterTests.swift */,
 			);
 			path = AgentDeckAppTests;
 			sourceTree = "<group>";
@@ -458,6 +469,9 @@
 				A50000000000000000000005 /* PBXTargetDependency */,
 			);
 			name = AgentDeck;
+			packageProductDependencies = (
+				AB0000000000000000000001 /* Sparkle */,
+			);
 			productName = AgentDeck;
 			productReference = A2000000000000000000000F /* AgentDeck.app */;
 			productType = "com.apple.product-type.application";
@@ -574,6 +588,9 @@
 				Base,
 			);
 			mainGroup = A30000000000000000000001;
+			packageReferences = (
+				AA0000000000000000000001 /* XCRemoteSwiftPackageReference "Sparkle" */,
+			);
 			productRefGroup = A30000000000000000000006 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -620,6 +637,7 @@
 				A1000000000000000000001F /* AgentDeckMenuBarIcon.png in Resources */,
 				A10000000000000000000020 /* AgentDeckAppIcon.png in Resources */,
 				A10000000000000000000074 /* AgentDeckMark.png in Resources */,
+				A10000000000000000000082 /* ThirdPartyNotices.txt in Resources */,
 				A1000000000000000000000F /* Localizable.xcstrings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -651,6 +669,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000001 /* AgentDeckApp.swift in Sources */,
+				A10000000000000000000081 /* AppUpdater.swift in Sources */,
 				A10000000000000000000011 /* DesktopCopy.swift in Sources */,
 				A10000000000000000000012 /* DesktopPreferences.swift in Sources */,
 				A10000000000000000000013 /* MenuBarViewModel.swift in Sources */,
@@ -732,6 +751,7 @@
 				A10000000000000000000053 /* SessionScopeControllerTests.swift in Sources */,
 				A10000000000000000000056 /* SessionOriginSettingsControllerTests.swift in Sources */,
 				A10000000000000000000060 /* SettingsWindowLifecycleTests.swift in Sources */,
+				A10000000000000000000083 /* AppUpdaterTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1193,6 +1213,25 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		AA0000000000000000000001 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = exactVersion;
+				version = 2.11.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AB0000000000000000000001 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA0000000000000000000001 /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = A90000000000000000000001 /* Project object */;
 }
