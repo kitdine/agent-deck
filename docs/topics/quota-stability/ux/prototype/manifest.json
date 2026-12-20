@@ -1,0 +1,70 @@
+{
+  "surface": "quota-stability",
+  "files": {
+    "menubar-unavailable-zh-light-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "a13f46068db192939eae35c6b50dc0a3522a3e3a0f8415b374eff8e8ce40b8c1"
+    },
+    "menubar-unavailable-zh-dark-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "df64d0ce4e6b17de7f0e5cd5b887cc8c0a18cd1a0c06ca20cb161665645e95df"
+    },
+    "menubar-unavailable-en-light-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "e9b49c4676f3433ad0195daf38420e84eeb0eddc821a8e7afb372afc3b11b2f0"
+    },
+    "menubar-unavailable-en-dark-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "6f2588793122c0e75b016752c83a86a707b3595a8faf06b12f64639d271a4724"
+    },
+    "menubar-mixed-zh-light-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "03f92bcdd442f8d38f24ce86c1105266d5aed46e6a5834bc8b99684e80889f29"
+    },
+    "menubar-mixed-zh-dark-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "bf126bff71883d48e444d9409858e70f3a15165878885475e8f240c4499b6398"
+    },
+    "menubar-mixed-en-light-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "0d4bef998d854cad7950ea8791beec69c043ede160356260894ac3acc81f1fc0"
+    },
+    "menubar-mixed-en-dark-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "b070c957a8aaf69d27ebd02085e07c0f0ded77534085502b7a48a40b718ef522"
+    },
+    "widget-small-en-dark.png": {
+      "width": 148,
+      "height": 148,
+      "sha256": "927901d88fe5d92f1bafdb17a0932dc6cfa0baa4957f73ce2a68c64c024cb91d"
+    },
+    "widget-medium-zh-light.png": {
+      "width": 286,
+      "height": 148,
+      "sha256": "0b94125283de89d0a64fd0f2c0b4a1670555a8e585424ea0cac3c879ef2d61cd"
+    },
+    "widget-large-en-light.png": {
+      "width": 286,
+      "height": 330,
+      "sha256": "bb738b71a8917bb85850015973d12e9480681b1299c7878dfeafbdfbf7ad7255"
+    },
+    "widget-xl-zh-dark.png": {
+      "width": 584,
+      "height": 330,
+      "sha256": "b65a142eaf4cfa4e2aa352706cf8fd19aede90c08b01673f5c361d597990bb6a"
+    },
+    "widget-small-withdrawn-zh-dark.png": {
+      "width": 148,
+      "height": 148,
+      "sha256": "508d79cd5e6204f722a583443ab3fd3580f2042950101427ec1f856d8009ba66"
+    }
+  }
+}
