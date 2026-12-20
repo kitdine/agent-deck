@@ -1,0 +1,270 @@
+---
+status: active
+created: 2026-12-19
+updated: 2026-12-19
+---
+
+# 增量入库任务分解
+
+## Documents
+
+| Document | Draft | Review |
+| --- | --- | --- |
+| requirements.md | [x] | [x] |
+| architecture.md | [x] | [x] |
+| `ux/` | n/a | n/a |
+| tasks.md | [x] | [x] |
+
+[需求](requirements.md)与[架构](architecture.md)为设计候选。无新增字段、展示状态或文案。2026-12-19 用户已批准 A5 实际提速目标及全端用量保留规则。分解已就绪，依次复核边界、接口与架构、分解，评审与开发派发另行记录。
+
+## Tasks
+
+| Task | Dev | Review |
+| --- | --- | --- |
+| 1. `scan-metrics` | [ ] | [ ] |
+| 2. `checkpoint-upgrade` | [ ] | [ ] |
+| 3. `usage-plan` | [ ] | [ ] |
+| 4. `session-plan` | [ ] | [ ] |
+| 5. `change-set` | [ ] | [ ] |
+| 6. `usage-coverage` | [ ] | [ ] |
+| 7. `session-coverage` | [ ] | [ ] |
+| 8. `serving-batches` | [ ] | [ ] |
+| 9. `serving-publication` | [ ] | [ ] |
+| 10. `round-recovery` | [ ] | [ ] |
+| 11. `settlement-integration` | [ ] | [ ] |
+| 12. `upgrade-parity` | [ ] | [ ] |
+| 13. `scan-acceptance` | [ ] | [ ] |
+
+## 执行约束
+
+全部依赖专题设计获批。采用需求中的 A5 门槛，依赖 T1 的实施等接口通过评审。除明示仓库根相对路径外，路径相对 `internal/`，每项含对应包同主题测试，未列文件均排除，尤其客户端格式、计量规则、I3 查询实现和 T4 托管。共享文件串行。命令从仓库根执行，修改的小包整包运行，核对日志中列明用例实际执行，新用例在该项补齐，不能只靠旧测试或空匹配。L2、L3 的广覆盖由主控在相关评审通过后按项目规则一次安排，可复用同提交 CI。
+
+### 1. `scan-metrics` · L2
+
+仅交付 ingest/metrics.go、ingest/rollout.go 和 perftrace/perftrace.go 的可选计量接口、分类计数器及单测。校准已知大小普通和压缩流、失败、取消与空计量，避免重复包裹。接线分别归 6、7、8、9，正式回调校验归 13。
+
+`scripts/run-go-test.sh ./internal/ingest ./internal/perftrace`
+
+### 2. `checkpoint-upgrade` · L3
+
+依赖 T1 任务 3–5。范围 store/store.go、store/migrations.go、store/serving_generation.go、store/source_coverage.go、store/source_failures.go、store/logical_source_registry.go、backup/backup.go。实现 serving 存储 1→2、bytes/logical 令牌覆盖、独立 `session_logical_cursors` 与会话域待办、只读版本检查及备份验证。核心库复用 T1 映射和用量待办，按状态根、客户端和槽保存 T3 谱系历史、空库登记及最近已提交可用性。登记和覆盖接入 T1 容器证明、域清单、登记版本和捕获代。为冷读提供有界只读的单槽查询，区分未登记、有效覆盖、登记后缺库或不可读、证据不可确认。验证旧行、键冲突、错代令牌、零成员缺证明或缺空摘要时不得读为 complete。查询单独验证跨进程和受控读失败，不访问来源。交 T8 两表，再交 I3 核对等价索引。
+
+**首次迁移入口与夹具。** 本项另含 `internal/platform/{state_ownership,ownership_lock}.go`、`internal/installation/state.go`、`internal/scanruntime/scanruntime.go`、`cmd/agentdeck/{main,desktop_state_location}.go` 和对应测试。CLI 与 worker 复用 `state migrate` 的迁移函数，Go 根选择和短只读探测在持久共享会话前完成，Swift 使用下列联动文件在长驻共享会话前经配对 helper 续迁。验证归属独占 → scan.lock → state.lock、嵌套守卫复用租约、同进程共享租约冲突返回忙及只读从不升级。
+
+迁移夹具使用临时受保护账号和两个子进程，仅操作隔离 App 路径与数据库。以 `scripts/test-cask-real-brew.sh` 的同路径场景为参照，直接调用登记入口，无需本机 brew。旧 watch 打开并缓存 v1 core、持有共享归属，但在轮间放开扫描锁。原子替换夹具路径的可执行文件后，核对同渠道登记成功、`Unchanged=true`、收据原样且旧 watch 仍存活。新版 `state migrate`、普通写入口及 worker 分别报忙。以无输入变化的夹具比对数据库含 WAL 的内容、版本、修订和覆盖头均未变，没有新版发布。另用进程内已持共享锁及保护根 App 启动替身验证无自锁，覆盖共享锁下重查仍待迁时先释放再重试，忙时不会使用开发根。
+
+只停本夹具的旧 PID 并确认退出。新版取得独占后让另一进程尝试共享准入，确认其不能访问半迁移状态。注入第一库提交即退出，保留 2/1 断点。下一新版复验 core 并只补会话库，双库一致前无正常扫描或派生发布，续迁后核对历史与覆盖。反向混版、另存未登记旧 CLI、自定义根和旧版向空目标恢复配套备份分别验收。含会话导出/恢复验证实版匹配、伪报与半迁移拒绝，不含会话保持缺席，另验非空目标不变与暂存失败只清理本次文件。
+
+**任务 2、11 的 schema 联动范围（仓库根相对）**。依据 e385e969、bff3569f，仅调整因版本变化受影响的断言、兼容分支及金标，不批量抬高旧版样例。
+
+- `internal/desktop/{serving_schema,serving_cache}.go` 及对应测试、`internal/desktop/{antigravity_proof_serving,subscription_identity}_test.go`，`apps/macos/AgentDeckShared/{DesktopWire,EmbeddedHelperRunner}.swift`。同步 Go/Swift 的 core_schema 与 session_schema 上限及逐版本兼容表。移除会话版 1 固定准入，严格核对当前版 2 和组合代际，覆盖同版、允许前驱、拒绝前驱、超前及升级前完整快照重建。
+- `apps/macos/AgentDeckVerification/main.swift`、`apps/macos/AgentDeckTests/{DesktopWireTests,DesktopRefreshCoordinatorTests,EmbeddedHelperRunnerTests}.swift`、`apps/macos/AgentDeckAppTests/MenuBarViewModelTests.swift`、`apps/macos/AgentDeckWidgetTests/WidgetTimelineTests.swift`、`cmd/agentdeck/serving_schema_contract_test.go`（增加 Go ServingStorageVersion 对 Swift 会话上限和实际校验分支的独立守卫，单独改变 session_schema 验证 1、2、3，不与其他坏字段混测）、`cmd/agentdeck/testdata/snapshot-performance/synthetic-snapshot.json`、`desktop/fixtures/v1/verify.swift` 及同目录 `snapshot-{complete,empty-client,schema-ahead}.json`，保留 partial、legacy 对照。
+- `internal/store/{serving_generation,antigravity_proof_schema,session_columns}_test.go`、`internal/store/*migration_test.go`、`internal/backup/backup_test.go`、`internal/doctor/doctor_test.go`、`cmd/agentdeck/{main,quota_session_reporting,source_coverage}_test.go`、`internal/quota/identity_storage_test.go`、`internal/sessionorigin/selection_test.go`、`internal/usage/{request_facts,request_pricing}_test.go`。
+
+任务 2 和 11 的组合头共用下列命令。日志逐项核对 AntigravityProofServing、ConcurrentOpenersAddTheSessionColumnsOnce、RequestFacts、RequestPricing、StoredOnlyCoverage、DesktopBootstrapUsesSeparateVersionedStream 及 NativeServingReaderSupportsCurrentCoreSchema。Swift 在子 shell 使用本轮独占的临时目录。
+
+```bash
+set -eu
+scripts/run-go-test.sh ./internal/platform ./internal/installation ./internal/scanruntime ./internal/store ./internal/desktop ./internal/doctor ./internal/backup ./internal/quota ./internal/sessionorigin ./internal/usage ./cmd/agentdeck
+(
+  umask 077
+  root=$(mktemp -d /private/tmp/agentdeck-t2-swift.XXXXXX)
+  trap 'rm -rf "$root"' EXIT
+  export HOME="$root/home" TMPDIR="$root/tmp" AGENTDECK_ACCEPTANCE_ACCOUNT_HOME="$root/account"
+  export CLANG_MODULE_CACHE_PATH="$root/modules" SWIFTPM_MODULECACHE_OVERRIDE="$root/modules"
+  export SWIFTPM_CONFIG_DIR="$root/config" SWIFTPM_SECURITY_DIR="$root/security" SWIFTPM_CACHE_DIR="$root/cache"
+  mkdir -p "$HOME" "$TMPDIR" "$AGENTDECK_ACCEPTANCE_ACCOUNT_HOME" "$root"/{modules,config,security,cache}
+  set -- "$PWD"/desktop/fixtures/v1/snapshot-{complete,partial,empty-client,legacy,schema-ahead}.json
+  swift desktop/fixtures/v1/verify.swift "$@"
+  swift run --disable-sandbox --package-path "$PWD/apps/macos" --scratch-path "$root/build" AgentDeckFoundationVerifier "$@"
+)
+```
+
+两个任务共用下面的原生验收命令，或取精确提交 CI 的同等证据。新增方法为 `testRestoreRejectsMixedServingStorageVersion`、`testProtectedMigrationPrecedesSharedOwnershipSession`、`testMixedServingStorageKeepsLastValidWidgetBatch` 和 `testPublicV1BatchesFromBothServingStorageVersions`，均用私有目录与模拟 helper 或公开批次金标。Shared 检查恢复根、私有版本拒收和先迁移后建共享会话，App 检查混版和半迁移不替换公开批次，Widget 以私有临时目录读回两代宿主写出的公开 v1，另验缺批、超前和混代。保留已有根重查、稀疏快照和读取失败用例。逐项核对结果包中的具名方法均执行且通过，三个目标各有实测结果。无 Xcode 时继续单记 Foundation，原生门槛留待执行。
+
+```bash
+(
+  set -eu
+  umask 077
+  xcodebuild -version
+  t2_native=$(mktemp -d /private/tmp/agentdeck-macos-xctest.XXXXXX)
+  mkdir -p "$t2_native/home" "$t2_native/tmp"
+  export AGENTDECK_MACOS_BUILD_DIR="$t2_native/build"
+  export AGENTDECK_APP_CONFIGURATION=Debug
+  unset AGENTDECK_ALLOW_DEBUG_REAL_STATE TEST_RUNNER_AGENTDECK_ALLOW_DEBUG_REAL_STATE
+  source scripts/macos-build-lock.sh
+  lock_macos_build "$PWD" "$AGENTDECK_MACOS_BUILD_DIR"
+  # Keep DerivedData and the result bundle for inspection and subsequent cleanup.
+  env HOME="$t2_native/home" CFFIXED_USER_HOME="$t2_native/home" TMPDIR="$t2_native/tmp" \
+    AGENTDECK_MACOS_LOCKED_HELPER_ROOT="$macos_locked_helper" \
+    AGENTDECK_MACOS_LOCKED_PRODUCT_ROOT="$macos_locked_products" \
+    bash scripts/build-macos-app.sh
+  macos_child env HOME="$t2_native/home" CFFIXED_USER_HOME="$t2_native/home" TMPDIR="$t2_native/tmp" \
+    AGENTDECK_TEST_HOME="$t2_native/home" TEST_RUNNER_AGENTDECK_TEST_HOME="$t2_native/home" \
+    TEST_RUNNER_CFFIXED_USER_HOME="$t2_native/home" TEST_RUNNER_HOME="$t2_native/home" \
+    TEST_RUNNER_TMPDIR="$t2_native/tmp" \
+    xcodebuild -project apps/macos/AgentDeck.xcodeproj -scheme AgentDeck -configuration Debug \
+      -destination 'platform=macOS' -derivedDataPath "$t2_native/build/DerivedData" \
+      -resultBundlePath "$t2_native/serving.xcresult" \
+      -only-testing:AgentDeckSharedTests/DesktopWireTests/testServingSchemaCompatibilityMatrix \
+      -only-testing:AgentDeckSharedTests/EmbeddedHelperRunnerTests/testRestoreUsesEachQueriedRootInsteadOfHomeOrCachedPath \
+      -only-testing:AgentDeckSharedTests/EmbeddedHelperRunnerTests/testRestoreKeepsSparseHealthServedWithEmptyChecksAndRejectsNullChecks \
+      -only-testing:AgentDeckSharedTests/EmbeddedHelperRunnerTests/testRestoreRejectsMixedServingStorageVersion \
+      -only-testing:AgentDeckSharedTests/EmbeddedHelperRunnerTests/testProtectedMigrationPrecedesSharedOwnershipSession \
+      -only-testing:AgentDeckSharedTests/DesktopRefreshCoordinatorTests/testServingSchemaUpgradeRetainsOldFullUntilSuccessfulRetry \
+      -only-testing:AgentDeckAppTests/MenuBarViewModelTests/testMixedServingStorageKeepsLastValidWidgetBatch \
+      -only-testing:AgentDeckWidgetTests/WidgetTimelineTests/testTypedReaderOutcomesCoverContainerMissingUnsafeOversizedDecodeAndVersion \
+      -only-testing:AgentDeckWidgetTests/WidgetTimelineTests/testPublicV1BatchesFromBothServingStorageVersions \
+      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= test
+)
+```
+
+### 3. `usage-plan` · L2
+
+依赖 1、2。范围 usage/usage.go、usage/source_plan.go。把完整 Inventory 和分批 PlanForCoordinator 分开，保留隐藏、待移除、强制重建、原生游标及追加退回。复用 T1 分域重放与经过验证的发现，测迁移不取 HOME、空身份不作 Codex 证据、未变文件只补身份元数据、稳定空明文完整覆盖。
+
+`scripts/run-go-test.sh ./internal/usage`
+
+### 4. `session-plan` · L2
+
+依赖 1、2。范围 session/session.go、session/unchanged.go、session/fact_repair.go。提供分源可复用证明与修复集合，保留全局不可读路径；只需事实修复不强制重读正文。验证单域失效、零 ctime 和迟到改写。
+
+`scripts/run-go-test.sh ./internal/session`
+
+### 5. `change-set` · L2
+
+依赖 3、4。范围 scanruntime/change_set.go、ingest/ingest.go。组装 T1 分域存活清单、完整差集和依赖闭包。核心只写用量待办，会话表启用后才在会话事务按域登记，验空集合、中断重启和按代清标。用 T8 替身覆盖首次发现、历史和已移走但仍未决的伴随来源。普通来源归属未知先等解析，并保留双域共享读取。
+
+`scripts/run-go-test.sh ./internal/scanruntime ./internal/ingest`
+
+### 6. `usage-coverage` · L3
+
+依赖 1、3。范围 usage/usage.go、usage/source_pipeline.go、usage/cold_publish.go、usage/ingestion_statements.go、usage/codex_response_ledger.go、store/source_coverage.go、store/logical_source_registry.go。接入读取和覆盖计量。接续 T1 逐笔写路、记录族和证明钩子，复用更正证据表、原生账本与用量诊断。测无 ID 的独立、等价和重叠待核。证据不足只隔离受影响区间，独立项和续读上界同事务提交。按 T1 待核主键、规范执行线程、区间读回各候选、关联旧键集合与证据版本。条件替换和清除须核对单项版本。冷写与逐批都先检查 T8 放行，接管原子。
+
+用替身分别核对 `ObservedEmpty`、已知同库删至零的 `KnownLineage` 和 `FirstAdmission`。零成员仍执行 `RevalidateContainer`，成员复验零次，不造占位。首次按无前态插入，其余按客户端、槽、登记版本、轮次、epoch 与捕获代恰好更新一项。已知空集原子提交缺席差集、证明与覆盖。首批原子提交登记、事实、游标及覆盖，未齐保持未完成。验证空库登记后另启进程接纳获证首批，重放净增零，已有历史的空替换不能重新领谱系。确认登记后缺库、不可读或欠证时，该槽失效、覆盖终态和修订一次提交，成功观测仍为原值。
+
+`scripts/run-go-test.sh ./internal/usage ./internal/store`
+
+### 7. `session-coverage` · L3
+
+依赖 1、4、6。范围 session/session.go、session/source_pipeline.go、session/reread_plan.go、session/rollout.go。接入会话 ReadRollout 压缩、验证与覆盖批计数，复用会话库独立逻辑游标和待办，与投影和覆盖同事务。用双域假适配器测试持久层，用仅用量假适配器验证会话域零占位。接入分段复验与普通逐源回退，复用同连接删除计划，外部提交后失效。验证批中变化、回滚、下轮续读。
+
+`scripts/run-go-test.sh ./internal/session ./internal/scanruntime`
+
+### 8. `serving-batches` · L3
+
+依赖 1、5、7。范围 scanruntime/serving.go、scanruntime/scanruntime.go、scanruntime/serving_batches_test.go、scanruntime/profile_test.go、ingest/antigravity.go、ingest/antigravity_generations.go。接入正文批、普通读取、原生快照及验证字节、驱动回滚统计和 ScanEnd；T3 在捕获点消费计量接口。验证捕获、枚举、读取及成员和容器复验均可取消。夹具在零成员完整枚举后、提交前替换容器或使原视图失效，必须拒绝该候选的缺席和完整空覆盖。另注入登记版本失配以及首批提交后收尾冲突，保留已计历史和旧发布。同谱系后续 WAL 未破坏原视图时按已捕获上界提交并排下轮。完整枚举才处理缺席，双域共享流只计一次。普通与分批路径消费同一计划及逐项放行状态，日期优先只能挑已放行项，必要历史前置先处理，未齐不推进受阻检查点。用替身验证历史依赖不可读、取消和仅剩未决状态，恢复沿待办。分离正文与确认，全清单计进度。固定 516 来源双状态四格，校验正文准入、删除一次、零变化和晚变。保持原生晚变场景的历史处理与 partial 证据。
+
+`scripts/run-go-test.sh ./internal/scanruntime ./internal/ingest`
+
+### 9. `serving-publication` · L3
+
+依赖 8。范围 scanruntime/serving.go、desktop/serving_cache.go、scanruntime/profile_test.go。分别记录尝试和 PublicationCommit，覆盖 T3 仅用量的同代发布和 T8 冷写、逐批 compact。发布前复验容器，按该轮已接受登记版本及捕获代收尾，错代、半完成、无证明的替换库或有效零成员证明失效时不能发布完整空覆盖，不提高该槽时效。用替身验证首次发现今日伴随、历史前置失败时今日及最终均不发布伪完整结果，生产对口在 T8 装配复验。首个有效今日结果及时发布，合并无新增结果的中间派生，验证失败重试、完整历史保护、最终发布和订阅合并。原单必须同时核对 8、9 和 13。
+
+为 T3 冷读接上任务 2 的只读查询。用子进程发布一次有效真零，另一进程提交缺库或不可读终态后在写新 serving 文件之前退出。新进程在来源仍缺席、无后继轮的条件下查询四态，核对失效、覆盖与修订同代，并保留最后成功观测、旧发布文件和已计历史。证据读失败和已登记但替换未证单列欠证夹具。推进全局修订或刷新其他客户端，断言本槽仍失效。该槽成功复证后才可解除失效并推进观测。
+
+`scripts/run-go-test.sh ./internal/scanruntime ./internal/desktop`
+
+### 10. `round-recovery` · L3
+
+依赖 9。范围 scanruntime/scanruntime.go、scanruntime/receipts.go、scanruntime/serving.go、store/store.go、store/source_coverage.go、store/source_failures.go、store/perf_tx.go、ingest/rollout.go、ingest/pipeline.go、usage/source_pipeline.go、session/source_pipeline.go。按架构 T4 五项约定完成有限 worker 交接，常驻托管仍归 T4。
+
+1. 实测空闲释放、连续后继与维护意向、维护超时及持有者崩溃，无第二写者。
+2. 覆盖回执参数冲突、重复、容量和过期，重启仅恢复 CLI 义务、纯 App 取消。
+3. 批间、单源、压缩、通道阻塞及每类 SQLite 写入分别取消。双库持续占锁，分别打开和关闭 trace，核对暂存、切头、废弃、回收、失败保存和暂停均分片等待。两库共用取消后 2 秒，1.5 秒后不再写 paused，检查未完成项下轮回收、连接设置恢复及至释放锁的总时长。
+4. 逐事件核对三种 Scope 的覆盖、结算、发布、终态回执、回复和释放顺序，含写回执失败。
+5. 验证协议与回执版本拒绝、快照格式与内容版本、解析修订及核心版本双向矩阵。复用任务 2 跨端证据，变化由 11 收口。
+
+`scripts/run-go-test.sh ./internal/scanruntime ./internal/store ./internal/ingest ./internal/usage ./internal/session`
+
+### 11. `settlement-integration` · L3
+
+依赖 10。先在 T2 头验证结算，随后在隔离组合候选上依次接入 T8 两表迁移与 I3 索引判定结果，复核组合头；只依赖下游迁移候选，不要求整个下游专题先合入主线。范围 scanruntime/scanruntime.go、scanruntime/serving.go、telemetry/projection.go、scanruntime/serving_telemetry_coverage_test.go、scanruntime/source_identity_test.go、store/checkpoint_upgrade_test.go、telemetry/projection_test.go 和任务 2 的 schema 联动集合。接入轮内唯一结算与独立投影，普通轮 ScopeUsage 返回前已结算，会话失败仍结算，正常双域与分批均只结算一次。覆盖用量失败、投影失败、迟到重试和独立遥测入口。注入普通轮 finishUsageInventory 身份待定，断言唯一结算提交已证 OTel 更正、保留未证贡献、会话投影及分类仍执行、两域均传播待定且 watch.fingerprint.session 不前进。逐项确认 TestUsagePublicationSurvivesSessionFailure、TestIdentityPendingStillClassifiesReadableSessions、TestIdentityIncompleteInventoryCannotReportCompleted 执行。核对 I3 同规模首次与重复竞争、迁移空间及增删改报告，重复零新增。T2 核定组合头，按任务 2 命令验证最终 Go/Swift 核心与会话双上限、混版拒绝、旧库、备份和金标，整轮基线交 T4。I3 查询实现不在本项。
+
+`scripts/run-go-test.sh ./internal/scanruntime ./internal/store ./internal/telemetry`
+
+### 12. `upgrade-parity` · L2
+
+依赖 10、11。范围 scanruntime/upgrade_parity_test.go、usage/upgrade_parity_test.go、session/upgrade_parity_test.go。按 A1 矩阵建立独立预期，升级、新建、追加、重复重建逐列比对，覆盖同名、旧和未知格式、迁移、删除恢复与中断。逐端验证来源删除或移走不减已计量，恢复和副本按原键只计一次；单条 Codex 10 删行后仍为 10，截短和库内删消息同验。区分搜索移除与历史保留。删行或截短后同轮或下轮追加 K3、K4，验证旧量保留且独立新增逐笔一次，累计不得跨缺口再加旧量。核对换键有证据更正、无证据只隔离受影响区间且同代再扫与重启零正文读、独立新增和续读上界提交、证明变化后定向消歧。用共享旧键的多候选夹具验证解一留一。迟到证明改变关联集合并递增版本，旧版本的条件删除须零命中、回滚并按新版本重试。再用完整复证确认一个未计候选因截短消失，只清该项，不增用量也不减旧量。其余项继续 partial，最后一项解决且覆盖复验后才完成。读取失败、取消、不完整清单均不得清除。保留非法映射回滚、改写与修订并发及脱离后复扫验收。未解差异仍阻断 A1。对 A→B 接管注入 source_changed、不可读、取消、提交前后崩溃，断言不清零、不双计。T3、T8 装配后重核新增交互。
+
+`scripts/run-go-test.sh ./internal/scanruntime ./internal/usage ./internal/session`
+
+### 13. `scan-acceptance` · L3
+
+依赖 11、12。范围 scanruntime/profile_test.go、scanruntime/serving_batches_test.go 和隔离测量记录。增加有效回调判定测试，拒绝旧代、不可用、错列、非完整零值和多批小计；无匹配即失败，缓存等待另记。运行结构回归后按[基线与批准方案](requirements.md)做五场景实测，保存输入摘要、候选、命令、逐轮时间与覆盖。单列原单条件、工作量和处置，独立核对 A1、A5、A6 交集。合成回归不能替代完整语料或版本验收。交主控按交付结果更新原单，专题收口再同步稳定契约。
+
+`scripts/run-go-test.sh ./internal/scanruntime`
+
+
+#### 正式 A5 对照入口
+
+对照编译自 `v0.10.0^{commit}`，记录 SHA，候选编译自实际装配 SHA。两侧使用同一份私有 `a5-probe.go`，只接 `scanruntime.Client{ForceLocal: true, AppOwned: true}` 的 `ScopeBoth` 和发布回调。用 acceptance 标签挂现有受限账号解析器。探针、复现和计数文件放 `$HOME/.local/state/agentdeck-controller/v0.11.0/incremental-ingest/r3/`。由本任务先在小夹具校准两侧相同的采样定义。trace 使用同一只读计量口径，现行码缺少分项计数的部分用任务 1 的相同观测点构建专用对照，仅加计量接线并留存补丁与二进制摘要。不得把现行缺失的字节数当零或把候选采样开销算作收益。
+
+**复制与种子检查。** 完整语料复用预制 v0.9.0 配对的 `stable`、`c`、旧二进制和原沙箱。下面从两个已就位的精确候选工作区构建，不操作预制原件。使用其原临时根是为了保留绝对路径，目录已占用即退出。APFS 副本 inode 仍可能改变，须在副本恢复检查点配对，不能把拷贝扰动计进升级。小样本用首轮 516 来源选择和哨兵，另从封存快照 `scripts/real-corpus.sh clone 20261210T042849 "$slice_clone"` 创建隔离输入，命令非零或存在 PARTIAL 则不计。`slice_clone` 为本轮独占临时根下不存在的目标。两个语料规模分别报结果。
+
+```bash
+set -euo pipefail
+umask 077
+t2_a5="$HOME/.local/state/agentdeck-controller/v0.11.0/incremental-ingest/r3"
+t2_prepared="$HOME/.local/state/agentdeck-controller/corpus-prepared/20261210T042849-v0.9.0"
+t2_trial=/private/tmp/adrc.v91YRa
+test ! -e "$t2_trial"
+mkdir -m 700 "$t2_trial" "$t2_trial/a" "$t2_trial/t" "$t2_trial/diag"
+for item in stable c old profile run; do
+  /bin/cp -cRp "$t2_prepared/$item" "$t2_trial/$item"
+done
+test ! -e "$t2_trial/c/PARTIAL"
+test -s "$t2_trial/stable/agentdeck.sqlite3"
+test -s "$t2_trial/stable/sessions.sqlite3"
+/bin/cp -cRp "$t2_trial/stable" "$t2_trial/o"
+bash "$t2_a5/build-a5-probe.sh" "$reference_repo" "$t2_trial/reference" "$t2_trial/diag/reference"
+bash "$t2_a5/build-a5-probe.sh" "$candidate_repo" "$t2_trial/candidate" "$t2_trial/diag/candidate"
+"$t2_trial/run" old "$t2_trial/c/home" "$t2_trial/o" "" ndjson scan > "$t2_trial/diag/old.ndjson"
+jq -es 'last | .type=="result" and .partial==false and .data.usage.state=="completed" and .data.session.state=="completed"' "$t2_trial/diag/old.ndjson"
+```
+
+`reference_repo` 和 `candidate_repo` 是调用前绑定并核实内容状态的两个工作区。`run` 在内核沙箱中设置隔离 HOME、备用账号、短 TMPDIR 和 UTC，限制真实用户目录与网络。只操作独占临时根，采样后只保留聚合记录，再清理本轮副本。若旧 worker 启动，等本轮扫描锁释放且进程退出再复制状态，不按名称停止进程。
+
+比较副本两库实际 schema、旧清单计数与端点、实际源路径和源证明。用同一 `o` 路径和同一份输入原地复扫旧版预热，验证两域、逐源归属和用量与配对基准一致。复制导致旧 checkpoint 需要重新认证时，先在复制的已计库上让旧版离线稳定并复验收敛，复用现有已计状态，成本另记。无法证明源路径都指向副本、检查点确与副本匹配或两域完整，则该轮无资格。不得清库、改写预制原件或把 PARTIAL 当作直升起点。已稳定后只按试次复制状态库，固定输入文件的路径与 inode，不在配对内重克隆输入。
+
+- **跨级首扫**。等旧 worker 退出，将旧版稳定的 `o` 复制为只读种子 `seed9`，两侧从它分别恢复到 `o`。按同样操作移走副本的 serving 文件，计时从旧账首次进入参考版或候选版，保留迁移，按同一快照和旧检查点配对。
+- **v0.10.0 直升**。从 `seed9` 启动参考版预热，待两域完整并实际读回 `SessionPrepared` 后复制状态作为 `seed10`。对照与候选分别从 `seed10` 恢复并以同样方式移走副本快照，直接运行首轮。验明两侧起点均为 v0.10.0 库，旧账匹配且未提前运行目标版迁移。冷显示以读回判据确认，避免把就绪分流差异混入升级成本。
+- **四格稳态**。每侧每试次在同一个 `o` 的新副本上用该侧探针 `warm` 模式预热到实际 SessionPrepared，预热不计时。保留文件为 ready，按相同动作移走本轮副本 serving 文件为 cold。不从另一状态根搬快照。零变化直接请求，单源先对两侧同路径哨兵追加相同的定稿字节。两次试验之间在原 inode 上恢复哨兵内容，再从状态种子恢复和预热，不简单沿用上一试次的检查点。启动前核验实际就绪状态和两侧可比较内容，否则本试次作废。
+
+稳定后保存种子并生成直升起点的命令如下。先确认上一试次进程已退出，两库完整且无活动写者。`day_utc` 固定为夹具业务日。试次恢复先把本轮旧 `o` 移出，然后恢复所选种子。稳态试次为各侧通过 warm 模式构建符合自身版本的快照后，才按条件移走。
+
+```bash
+/bin/cp -cRp "$t2_trial/o" "$t2_trial/seed9"
+t2_a5_restore_seed() {
+  case "$1" in seed9|seed10) ;; *) return 2;; esac
+  test -s "$t2_trial/$1/agentdeck.sqlite3"
+  test -s "$t2_trial/$1/sessions.sqlite3"
+  test ! -e "$t2_trial/o/scan.lock"
+  if test -d "$t2_trial/o"; then
+    old_state=$(mktemp -d "$t2_trial/retired.XXXXXX")
+    /bin/mv "$t2_trial/o" "$old_state/o"
+    /bin/rm -rf "$old_state"
+  fi
+  /bin/cp -cRp "$t2_trial/$1" "$t2_trial/o"
+}
+t2_a5_restore_seed seed9
+"$t2_trial/run" reference "$t2_trial/c/home" "$t2_trial/o" "" json warm "$day_utc" -
+/bin/cp -cRp "$t2_trial/o" "$t2_trial/seed10"
+# Before each measured run restore seed9 or seed10 as described above.
+# For a matching cold start remove only the private copy of the snapshot:
+if test -f "$t2_trial/o/desktop-serving-snapshot.json"; then
+  /bin/rm "$t2_trial/o/desktop-serving-snapshot.json"
+fi
+```
+
+每一试次在本轮已有 `o`、独立预期 `expect.json` 与空私有 trace 目录后，用以下相同入口。`side` 只取 reference 或 candidate，`scenario` 只取 ready、cold、upgrade，`day_utc` 是两侧共同的 UTC 业务日。warm 调用也走此入口，trace 参数为空且预期参数为 `-`。
+
+```bash
+mkdir -m 700 "$t2_trial/trace-$trial_id"
+"$t2_trial/run" "$side" "$t2_trial/c/home" "$t2_trial/o" "$t2_trial/trace-$trial_id" json \
+  "$scenario" "$day_utc" "$t2_trial/expect.json" > "$t2_trial/diag/$trial_id.ndjson"
+jq -es 'any(.[]; .kind=="callback" and .first_valid==true) and (last | .kind=="done" and .final_ready)' \
+  "$t2_trial/diag/$trial_id.ndjson"
+```
+
+同一参考表独立列出各 Token 列和业务日，验证回调由该请求生成、发布标识区别于计时前缓存且代际可用。检查两侧均记录本轮终态、清单与结算完成后的时长，成功发布取 trace 的 `publication.commit`，CPU 取探针进程资源，按任务 1 的分类核对正文、验证和数据库读取量及事务。按需求先预热、再至少五组交替配对，固定场景和输入，记录拒绝轮与原因、命令、版本、资源负载和聚合结果。完整语料和定量夹具均按已批准门槛独立报告。原始回调和完整源信息留在本轮临时根。
