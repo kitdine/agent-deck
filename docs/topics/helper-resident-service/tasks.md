@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-19
-updated: 2026-12-19
+updated: 2026-12-20
 ---
 
 # 常驻进程与运行架构任务
@@ -31,7 +31,7 @@ updated: 2026-12-19
 | 10. `load-comparison` | [ ] | [ ] |
 | 11. `resident-default` | [ ] | [ ] |
 
-[需求](requirements.md)与[架构](architecture.md)依据用户已决范围修订，无新增交互表面。按需求、架构、分解顺序复评通过后派工。D4 数值在实施期间确定。共享文件按以下顺序排他写入，其他独立工作可并行。T5、T7 共用入口和 T6 安装守卫在装配前约定唯一写入者。
+[需求](requirements.md)与[架构](architecture.md)依据用户已决范围修订，无新增交互表面。按需求、架构、分解顺序复评通过后派工。D4 数值在实施期间确定。共享文件按以下顺序排他写入，其他独立工作可并行。T5、T7 共用入口在装配前约定唯一写入者。
 
 - EmbeddedHelperRunner.swift 按 5 → 6 → 7 → 8 → 11。
 - scripts/test-resident.sh 按 1 → 8 → 9 → 10。
@@ -107,11 +107,11 @@ shasum -a 256 -c "$sandbox/helper.sha256"
 
 ### 8. `app-handoff`
 
-依赖 1、6、7。L3。运行 `bash scripts/test-resident-xcode.sh AgentDeckAppTests/ResidentAppDrainTests`。含工程注册。AgentDeckApp/AgentDeckApp.swift、Shared/{DesktopRefreshScheduler,EmbeddedHelperRunner,WidgetSnapshotPublisher}.swift 及 scripts/test-resident.sh lifecycle。运行 `bash scripts/test-resident.sh lifecycle`。验证 applicationShouldTerminate 异步排空、SIGTERM、发布结束后释放共享锁、睡眠和唤醒。用可控连续时钟验证 stop 后 2/5 秒升级、t0 起 25 秒排空上限，独立读端核对单帧身份、elapsed_ms 与 drained、refused、timed_out，未清池不得报成功，迟到不得改写。隔离实机逐一在未启动、运行、退出中及退出后、崩溃、睡眠唤醒和模拟升级时执行 CLI 读取、扫描、维护。记录 PID 树、锁持有区间、终态、退出时长和实际双端显示，验证关面板、自动开关、保留 CLI、无重放与单写者。模拟电源事件与真实睡眠分列。
+依赖 1、6、7。L3。运行 `bash scripts/test-resident-xcode.sh AgentDeckAppTests/ResidentAppDrainTests`。含工程注册。AgentDeckApp/AgentDeckApp.swift、Shared/{DesktopRefreshScheduler,EmbeddedHelperRunner,WidgetSnapshotPublisher}.swift 及 scripts/test-resident.sh lifecycle。运行 `bash scripts/test-resident.sh lifecycle`。验证用户普通退出、模拟 NSRunningApplication.terminate() 和 SIGTERM 均进入 H1 幂等异步排空。核对只读子进程清池先于解锁，App 回收子进程、完成原子发布后才关闭所有权会话并退出。用可控连续时钟验证 stop 后 2 秒请求终止、5 秒仅强杀并回收本次仍存活的只读子进程，H1 起算 25 秒排空预算包含睡眠，超时不提前解锁或退出。隔离实机逐一在未启动、运行、退出中及退出后、崩溃、睡眠唤醒和模拟升级时执行 CLI 读取、扫描、维护。记录 PID 树、锁持有区间、终态、退出时长和实际双端显示，验证关面板、自动开关、保留 CLI、无重放与单写者。模拟电源事件与真实睡眠分列。
 
 ### 9. `update-boundary`
 
-依赖 8 和 T6 确认[进程交接协议](architecture.md#进程交接协议)。L3。运行 `bash scripts/test-resident-xcode.sh AgentDeckAppTests/ResidentHandoffTests`。含工程注册。scripts/test-resident.sh handoff 与 AgentDeckAppTests/ResidentHandoffTests.swift 提供隔离交接对端。与 T6 串行落实 internal/installation/state.go、internal/platform/ownership_lock.go 的保持检测与选根前守卫，T6 负责保持写入和安装替换。运行 `scripts/run-go-test.sh -race ./internal/installation ./internal/platform -run TestResidentHandoff`，覆盖 H1–H10，特别是登录重入、回执断档、隔离根、排他失败与时钟跳变。运行 `bash scripts/test-resident.sh handoff`，覆盖拒绝、旧 App 卡死、旧 CLI、重入、断电模拟、锁失败、错代 ready、替换失败及恢复。独立更新进程夹具断言 t0 起 30 秒内须同时见匹配 id、安装、构建和时限的 drained 与旧进程退出，退出先到须读缓冲。缺帧、重复、错代、拒绝、超时、睡眠跨界均中止，旧进程未退禁止重拉。双条件满足后取锁最多 5 秒且不越 t0 + 35 秒，验证保持转交和后续确认独立计时。实际渠道、签名、公证、断网、重启与兼容/不兼容数据恢复由获批 T6 联验，模拟不计 A10 通过。
+依赖 8。L3。含工程注册。AgentDeckAppTests/ResidentHandoffTests.swift 与 scripts/test-resident.sh handoff 验证[进程交接协议](architecture.md#进程交接协议)。运行 `bash scripts/test-resident-xcode.sh AgentDeckAppTests/ResidentHandoffTests` 和 `bash scripts/test-resident.sh handoff`。在隔离安装中从外部请求普通退出，观察宿主实际退出，核对进程树无孤儿、App 与子进程无残留锁。用隔离副本分别模拟原子交换和非原子移包，控制启动、默认选根与重验时点，逐项断言 H4 的结果，确认无双写者。模拟不替代 T6 在装配候选上的 Sparkle 联验。
 
 ### 10. `load-comparison`
 
@@ -119,4 +119,4 @@ shasum -a 256 -c "$sandbox/helper.sha256"
 
 ### 11. `resident-default`
 
-依赖 9、10，D4 数值已由用户确定且对照达标、T2/I3 条件与 A7 达标，T6 交接接口稳定。L3。含工程注册。仅 Shared/EmbeddedHelperRunner.swift 切换默认，保留配对失败关闭和隔离对照入口。运行 `bash scripts/test-resident-xcode.sh AgentDeckSharedTests/ResidentReadRoutingTests` 与 `bash scripts/test-resident.sh lifecycle` 核实默认构建。未达标保持原路径并交版本决策。专题收口由主控按批准提案同步稳定契约，装配候选复核 A5–A7、A10 及 A7–A9 权限对照。
+依赖 9、10，D4 数值已由用户确定且对照达标、T2/I3 条件与 A7 达标，H1 普通退出交接稳定。L3。含工程注册。仅 Shared/EmbeddedHelperRunner.swift 切换默认，保留配对失败关闭和隔离对照入口。运行 `bash scripts/test-resident-xcode.sh AgentDeckSharedTests/ResidentReadRoutingTests` 与 `bash scripts/test-resident.sh lifecycle` 核实默认构建。未达标保持原路径并交版本决策。专题收口由主控按批准提案同步稳定契约，装配候选复核 A5–A7、A10 及 A7–A9 权限对照。

@@ -138,3 +138,46 @@ Completion gate: VERIFIED
 #### 上轮发现处置
 
 无归属 `docs/topics/helper-resident-service/requirements.md` 的第 2 轮发现（`HRS-R2-F1`、`HRS-R2-F2` 归属 `architecture.md` 与 `tasks.md`，`HRS-R2-F3` 归属 `tasks.md`；第 1 轮 `HRS-R1-F1` 已于第 2 轮 CLOSED 且无回退）。
+
+## Round 4 — 2026-12-20
+
+### 📋 设计文档复评
+
+📊 综合评分：9/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无
+
+#### 🟡 建议改进
+
+无。本轮新发现 `HRS-R4-F1`、`HRS-R4-F2` 均归属 `docs/topics/helper-resident-service/architecture.md`，不要求修改 `requirements.md` 条文（`requirements.md:29` 仅按条款引用 H1 与 H4）。
+
+#### 🟢 优点
+
+- **A10 修订完整且无旧更新器残留**：`docs/topics/helper-resident-service/requirements.md:29` 将 A10 更新为隔离装配候选上的 Sparkle 联验——Sparkle 安装代理请求退出时，宿主经 H1 统一排空并完全退出后 Sparkle 才替换应用包，并按 H4 验证原子交换与非原子移包窗口内的 CLI 行为。全文无对已撤销条款（H3、H9、结果管道、30/35 秒截止、维护保持、共用选根前守卫）的引用。
+- **既有保证与 D1–D4 边界未被削弱**：`requirements.md:11–23` 完整保留 App 托管私有只读常驻子进程、随 App 退出与按需重建、空闲不轮询、不安装系统服务或 LaunchAgent、无新增监听/权限/数据库模式/公共命令/交互表面、CLI 独立可用、维护取锁、双端分别核对与 D4 先测基线再定数值的两步流程。
+- **与 T6 新设计一致**：`requirements.md:23, 29` 与 T6（`docs/topics/auto-update/requirements.md`、`docs/topics/auto-update/architecture.md`）对 T4 的实际依赖范围（H1 统一退出排空、H6–H8 性质、H10 重载及 H4 窗口边界）一致，未把系统辅助功能或 Tab 键盘导航列入验收。
+
+#### 📝 总结
+
+- **评审者与方法**：独立冷上下文只读复评 Worker（Antigravity harness，Gemini Neon，High 档位），未参与起草与修复。逐行核对 `git diff HEAD -- docs/topics/helper-resident-service`、三份历史评审记录（Round 1–3）、T6 Sparkle 2 新设计文档及版本契约相关条款，并运行结构检查脚本。
+- **Reviewed state**：
+  - 分支：`t3/helper-resident-service-design`，基线 HEAD `c55b80c3`
+  - `docs/topics/helper-resident-service/requirements.md`：`8e48e58f1b1eeb0a6797705a59d8673dfadd683a`
+  - `docs/topics/helper-resident-service/architecture.md`：`558a38bbed695e119c9b0fb27337b32708c0033f`
+  - `docs/topics/helper-resident-service/tasks.md`：`1d347dd27792b942e713fc6d5a9b81b1f546557d`
+- **证据命令与结果**：
+  - `git rev-parse`、`git hash-object`、`git status -s`、`git diff HEAD -- docs/topics/helper-resident-service`、`git diff --check -- docs/topics/helper-resident-service`：退出码 0，三份文档 blob 与派发期望一致，无空白问题。
+  - `python3.14 scripts/check-docs.py`：退出码 0（`Document structural checks passed; no semantic PASS or CE gate is certified.`）。
+  - `bash scripts/check-topic-docs.sh helper-resident-service`：退出码 0，文档集合完整无缺失链接。
+  - 全文关键字检索（`H3`、`H9`、结果管道、30/35 秒、维护保持、选根前守卫等）：`requirements.md` 零残留命中。
+- **未覆盖范围**：只读复评未运行 Go/Xcode 测试套件、未构建或启动 App、未触碰真实状态目录或 App Group、未写 Beads 或 CEv1；不重新评审 Round 3 已通过且未改动的设计决定；不验收系统辅助功能与 Tab 键盘导航。
+
+#### 上轮发现处置
+
+Round 3 已 `PASS` 且无遗留开放发现；本次针对引入 Sparkle 2 后的 A10 修订未引入回退或新缺陷。

@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-19
-updated: 2026-12-19
+updated: 2026-12-20
 ---
 
 # 桌面运行架构提案
@@ -71,33 +71,25 @@ App 按会话、请求、视图及原 serving 代际/修订检查结果，旧进
 
 ## 进程交接协议
 
-T6 在授权及渠道、签名、公证、安装身份、兼容与恢复前提通过后发起，绑定一次性交接 id、安装身份和新旧构建。以下为双方实现约定，不开放公共 IPC 或联网入口。
+Sparkle 2 安装代理通过 NSRunningApplication.terminate() 请求 App 普通退出；退出时安装由用户普通退出触发。Sparkle 等宿主进程实际退出后才替换应用包，不管理其子进程。T4 与 T6 之间不设私有交接 id 或外部管道。沿用原条款编号，撤销 H3、H9。
 
-- **H1 收敛并退出。** AgentDeckApp.swift:541–546 当前 applicationWillTerminate 先 closeOwnershipSession 再 stopAppWork 和 telemetrySettings.stop。改在 applicationShouldTerminate 返回 .terminateLater，将正常退出、T6 请求和 SIGTERM（信号源转投主执行器）汇入同一幂等异步任务。进入 draining，封闭准入和发布、推进代次，停监听、定时器与接收端，处理已接收数据，撤销 App 兴趣和额度探测。发 stop、关管道，等待子进程按上节清池退出，等待有限调用、回调和已进入的原子写收尾，最后 closeOwnershipSession。主线程不阻塞，完成后先按下述协议报告，再回复 AppKit。AppKit 回复仅用于系统退出。applicationWillTerminate 只作幂等兜底。已接受 CLI 义务继续，丢失完成信号不得推定成功。
-- **H2 排他判据。** 真实安装 App 和经 GuardStateRoot 的 Go 子进程分别持 ownership.lock 的 LOCK_SH 到各自退场，隔离根不占真实会话。T6 观察旧 App 退出后必须取得并持续持有同一锁的 LOCK_EX，才证明受保护真实状态无其他会话或写者（internal/platform/ownership_lock.go:44–87）。进程列表、ack 或 PID 消失均不足。涉及数据维护时再依次取得 T2 意向与扫描屏障，不能持这些锁等 App 退出。
-- **H3 维护保持。** T6 先在安装管理目录独占独立交接锁，原子登记绑定 id、安装身份、启动代和单调截止的保持记录。App（含 SMAppService 登录启动）、CLI 和子进程在启动、选根前及取得共享锁后重检，命中即停止新准入，不重拉。已有工作只排空。与 T2 单轮意向锁分离。仅持有者可按 id 解除。过期、更新器死亡或重启时，恢复方先取得交接锁，核实安装和回执一致再清理；不一致进入恢复，禁止凭超时越过仍有效的排他锁。
-- **H4 CLI。** internal/installation/state.go:24–43 先判身份，installation.go:75–83 在回执路径消失时可判缺失。T6 与 T4 共用选根前守卫，替换中从受保护安装身份、原路径或真实根发起的 CLI 立即返回 ownership_busy，排他申请冲突为 owner_running，禁止落到 ~/.agentdeck-dev。无法判明身份时拒绝回退。明确隔离且物理不别名的 CLI 仍独立运行。旧版缺守卫时须保证路径和回执连续可判，否则阻断该更新路径。
-- **H5 配对。** 新启动和回滚均新建匿名管道并重验构建、协议、安装与根，不复用旧连接、授权或回调。
-- **H6 崩溃。** 禁止继承锁和管道写端。最后一个描述符关闭时内核释放 flock，锁文件存在不代表持有，绝不删文件抢锁。旧子进程收到 EOF 自停，未排空由排他失败阻止替换。
-- **H7 托管。** 只有 App 托管，独立服务发现不适用。T6 通过所属 App 的退出请求及退出观察交接，不能按名称杀进程。失联则中止本次替换并重核。
+- **H1 收敛并退出。** AgentDeckApp.swift:541–546 当前 applicationWillTerminate 先 closeOwnershipSession 再 stopAppWork 和 telemetrySettings.stop。改在 applicationShouldTerminate 返回 .terminateLater，将用户和 Sparkle 发起的普通退出和 SIGTERM（信号源转投主执行器）汇入同一幂等异步任务。进入 draining，封闭准入和发布、推进代次，停监听、定时器与接收端，处理已接收数据，撤销 App 兴趣和额度探测。发 stop、关管道，等待子进程按上节清池退出，等待有限调用、回调和已进入的原子写收尾，最后 closeOwnershipSession。主线程不阻塞，仅在排空完成后对普通退出请求回复 AppKit，SIGTERM 路径同样等排空完成才退出。applicationWillTerminate 只作幂等兜底。已接受 CLI 义务继续。
+- **H2 排他判据。** 真实安装 App 和经 GuardStateRoot 的 Go 子进程分别持 ownership.lock 的 LOCK_SH 到各自退场，隔离根不占真实会话。AgentDeck 自有安装器执行安装独占操作时，须在 App 退出后取得并持续持有同一锁的 LOCK_EX（internal/platform/ownership_lock.go:44–87），进程列表或 PID 消失均不足以证明独占。涉及数据维护时再依次取得 T2 意向与扫描屏障，不能持这些锁等 App 退出。普通维护沿用上文 T2 顺序。Sparkle 安装器不取 AgentDeck 的锁，也不参与 T2 屏障。
+- **H4 CLI。** 沿用现行 brew upgrade --cask 的行为边界，不增设选根前守卫。原子交换时安装路径连续。非原子移包时，旧包移开至新包移入之间存在极短的路径缺失窗口。此时从该路径新启动 CLI 无法执行。对已从旧包启动的 CLI，Resolver.Resolve() 先调用 r.self()。若原路径此时已缺失，filepath.EvalSymlinks 失败，返回 executable_unresolved；若 r.self() 已成功，随后移包使 os.Lstat(receipt.Executable) 命中缺失，则返回 receipt_missing（internal/installation/installation.go:48–81）。两种情况下均为 Installed == false。尚未按默认规则选根的 CLI 因此选入 ~/.agentdeck-dev（internal/installation/state.go:24–42）；已选真实根的 CLI 若在重验时命中上述任一情形，则返回 state_ownership_refused 并保留对应原因（internal/platform/state_ownership.go:100–137）。显式隔离且物理不别名的 CLI 仍独立运行。
+- **H5 配对。** App 每次启动只读子进程时新建匿名管道并重验构建、协议、安装与根，不复用旧连接、授权或回调。
+- **H6 崩溃。** 禁止继承锁和管道写端。最后一个描述符关闭时内核释放 flock，锁文件存在不代表持有，绝不删文件抢锁。旧子进程收到 EOF 自停，按上文顺序清池、释放共享归属并退出。
+- **H7 托管。** 只读子进程仅由 App 托管，不提供独立服务发现，不按名称杀进程。故障后废弃旧会话，按需重建。
 - **H8 持久项。** T4 不安装 LaunchAgent、服务或引用旧 helper 路径的外部持久项，卸载沿用同一停机顺序。
-- **H9 时限与恢复。** 采用下表的单调截止。超时、锁失败或身份漂移立即中止，不杀共享写者。替换前保留旧安装，替换后失败由 T6 在独占下恢复已核验安装，数据不兼容走批准的备份恢复。逆序释锁，最后解除保持。仅在旧 App 已实际退出且安装一致时允许重启，仍存活时禁止重拉第二份。崩溃后重验实际状态，旧 ready 失效。
-- **H10 Widget。** 扩展只读 App Group，不持 ownership.lock。新 App 在有效发布后请求重载。T4 不能保证系统维持同路径注册，T6 须隔离核验注册及时间线，失败按其恢复规则处理，未证实不得判 A10 通过。
+- **H10 Widget。** 扩展只读 App Group，不持 ownership.lock。新 App 在有效发布后请求重载。T4 不能保证系统维持同路径注册，T6 须隔离核验注册及时间线，未证实不得判 A10 通过。
 
-### H1 与 H9 的跨进程判据
+### H1 排空预算
 
-由旧 App 启动独立更新进程时专门映射一对匿名单向管道，仅该次父子持有对应端，遵守前述关闭与继承规则，不复用常驻管道。T6 完成校验并建立 H3 保持后发出 drain 请求，携带协议版本、一次性 id、安装身份摘要、旧新构建及同机连续时钟起点 t0。App 校验后进入 H1。正常独立退出无需更新管道。
-
-App 是结果管道唯一写者，T6 为唯一读者。单条有界 JSON 行（最多 4 KiB，非阻塞读写），回显请求身份字段，加 status 和相对 t0 的 elapsed_ms。仅在全部排空且关闭共享归属后可发 drained；拒绝交接发 refused，到期仍未完成发 timed_out。失败不得提前释放仍在使用的资源，迟到完成不能改写结果。写后关端。T6 把类别与 id 写入其更新日志，独立检查收件时间、完整帧、身份和旧进程退出。退出事件先到时读尽已缓冲结果；缺失、截断、重复、错代、超时、拒绝或 EOF 无帧均按未排空中止，不得因进程消失或可取独占锁放行。无可读结果时由 T6 记录 missing 或 timeout。
+App 首次进入 draining 时以 mach_continuous_time 起算，包含睡眠，唤醒先检查截止。重复退出请求共用原任务和截止时间。
 
 | 阶段 | 截止与理由 |
 | --- | --- |
 | 只读子进程 | stop 后 2 秒请求终止，5 秒仍未退仅限父端确认的本次只读子进程强制回收并 wait，计入 App 排空预算。 |
-| App 排空 | 从 T6 发出请求的 t0 起 25 秒内完成并发送结果，包含投递和子进程回收。给有限调用取消、已进入的原子写和回调留出收尾时间；不等完整额度预算。到期立即尝试报告超时，不能确认的调用继续安全收尾。 |
-| T6 等待退出 | t0 起 30 秒内同时取得有效 drained 和旧 App 实际退出，预留 5 秒供传输、AppKit 收尾和退出观察。 |
-| T6 取锁 | 上两条件满足后最多 5 秒取 LOCK_EX，最迟 t0 + 35 秒，冲突按 update_owner_running 中止。此处结束 T4 停机交接计时。 |
-
-统一使用 macOS 同一启动代的 mach_continuous_time 换算持续时间，包含睡眠，唤醒先检查截止，不传进程私有时钟值，不逐阶段重置 t0。H3 保持在取锁成功后转交 T6 受锁替换阶段，不能在 35 秒时自动放行。快照、安装、恢复与换入后 60 秒新 App 确认属于 T6 的后续阶段，不计入旧 App 退出窗口。
+| App 排空 | 25 秒内完成，包含子进程回收、有限调用取消、已进入的原子写和回调收尾，不等完整额度预算。超时记为排空未达标，继续安全收尾，不提前解锁或回复退出，不强杀共享写者。 |
 
 ## T2 与 I3 前提和测量
 
@@ -117,5 +109,5 @@ App 是结果管道唯一写者，T6 为唯一读者。单条有界 JSON 行（�
 专题收口同步以下条文，D3 已决定，本稿不直接修改稳定文档。
 
 - [CLI 设计](../../specs/cli-design.md) Non-Goals、Standing principles、Foreground Watch 及第 16 条无 daemon 约束保留 CLI 禁止守护化、watch 前台、无 LaunchAgent 或新增监听，仅允许 App 通过继承管道托管从属只读进程，既有接收端不扩权。
-- Serving Publications and Optional Telemetry 的有限引擎限定于默认写引擎与 CLI 有限工作，读取进程存活不延长扫描锁。Desktop Application 的 Boundary 保留扫描流和终态，补充只读复用、故障重建与退出。Ownership and state path 写明双方共享归属、逐请求重验、排空顺序及替换期禁止回退。刷新条文明确普通 action 与显式请求分流和冲突不补探。
+- Serving Publications and Optional Telemetry 的有限引擎限定于默认写引擎与 CLI 有限工作，读取进程存活不延长扫描锁。Desktop Application 的 Boundary 保留扫描流和终态，补充只读复用、故障重建与退出。Ownership and state path 写明双方共享归属、逐请求重验、排空顺序及H4 所列替换窗口内 CLI 的启动、重验与默认选根行为。刷新条文明确普通 action 与显式请求分流和冲突不补探。
 - [手册](../../specs/cli-manual.md)「安装身份与状态目录」补充隔离根、安装独占和忙错误。「桌面应用」的边界、刷新调度与退出说明关面板、退出、崩溃、维护和按钮权限。同步额度共享周期门禁与遥测章节的有限运行边界。

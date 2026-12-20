@@ -220,3 +220,92 @@ Completion gate: VERIFIED
 
 - `HRS-R2-F1`：CLOSED。`docs/topics/helper-resident-service/architecture.md:59-66` 已明确区分真实在途外部查询与非探测持锁者：App 按钮不向本地任务转交权限、不递归重跑、不启动第二个 manual，立即发起一次有限准入；新增按物理根和客户端划分的私有 `flock` 查询标记（查询方在通过门禁、发起外部查询前取独占，子进程回收后释放；检查方在等待根锁前及等待轮询中非阻塞试取共享锁并立即释放），非探测路径（本地重验、statusline 控制、未到期、采样重放、Antigravity 采样）不取标记，崩溃由内核释放；仅确认的同端在途查询固化排除该端，其余端独立继续，非探测持锁则按原 `AcquireQuotaRefreshLockBefore` 截止预算等待并在获锁后重核状态，超时走原资源超时路径且不误报查询在途。与源码 `cmd/agentdeck/quota.go:568-601`、`cmd/agentdeck/quota_statusline_control.go:71`、`internal/quota/sample.go:131-181`、`apps/macos/AgentDeckApp/AgentDeckApp.swift:603-606`、`apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift:3397-3428` 核对一致。
 - `HRS-R2-F2`：CLOSED。`docs/topics/helper-resident-service/architecture.md:76, 84, 87-99` 已定义旧 App 与独立更新进程间的专属匿名单向管道对及单条有界 JSON 结果帧（最多 4 KiB，回显身份字段、`status` 取 `drained`/`refused`/`timed_out` 及相对 `t0` 的 `elapsed_ms`），明确写后关端、退出先到读尽缓冲，以及崩溃/强杀/截断/重复/错代/无帧 EOF/超时均按未排空中止并记录类别；统一使用同机同启动代 `mach_continuous_time` 起点 `t0`（含睡眠、唤醒先检截止、不重置），给出闭合时限（子进程 2/5 秒、App 25 秒、T6 等待有效结果与实际退出 30 秒、随后最多 5 秒且不越 `t0 + 35` 秒取 `LOCK_EX`、H3 保持转交受锁替换阶段、新版 60 秒确认另计），与 T6 交接时限对齐。
+
+## Round 4 — 2026-12-20
+
+### 📋 设计文档复评
+
+📊 综合评分：8/10
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+- **`HRS-R4-F1` [P2] — 撤销交接结果管道后，H1 与 H2 仍残留旧交接完成信号与 `ack` 表述**
+  - **所属文档与位置**：`docs/topics/helper-resident-service/architecture.md:76–77`
+  - **事实**：`docs/topics/helper-resident-service/architecture.md:74` 已明确「T4 与 T6 之间不设私有交接 id 或外部管道。沿用原条款编号，撤销 H3、H9」，并删除了原「完成后先按下述协议报告」及整节 4 KiB 结果管道。但同节第 76 行（H1 末尾）仍保留「已接受 CLI 义务继续，**丢失完成信号不得推定成功**。」；同时第 77 行（H2）仍保留「进程列表、**ack** 或 PID 消失均不足以证明独占」。
+  - **为什么是问题**：第 76 行的「丢失完成信号不得推定成功」原为第 2–3 轮旧更新器结果管道（`drained`/`refused`/`timed_out` 完成信号）的约束（见 `docs/topics/helper-resident-service/reviews/architecture.md` Round 2 `HRS-R2-F2`）。撤销外部结果管道后，H1 不再向外部发送任何完成信号（对 AppKit 是进程内 `reply(toApplicationShouldTerminate:)`，Sparkle 2.11.0 仅由 `Sparkle/InstallerProgress/InstallerProgressAppController.m:319–355` 通过 KVO 监听宿主进程 `isTerminated`），保留该句与第 74 行「不设私有交接 id 或外部管道」自相矛盾，易误导实现者以为 H1 仍需维护某种跨进程完成信号（扫描终态在全文统一称为「成功终态」/`RoundTerminal`，并非 H1 的完成信号）。第 77 行 H2 的「`ack`」同理属于原交接协议残留，本文其余位置仅在第 28 行将 `ack` 定义为常驻读通道的 `hello/ack`，AgentDeck 自有安装器并不存在退出 `ack` 协议。
+  - **修法方向**：删除 `architecture.md:76` 末尾的「，丢失完成信号不得推定成功」（保留「已接受 CLI 义务继续。」；若确需强调扫描终态语义，改按 `RoundTerminal`/成功终态表述），并将 `architecture.md:77` 的「进程列表、ack 或 PID 消失均不足以证明独占」收紧为「进程列表或 PID 消失均不足以证明独占」。
+  - **处置**：OPEN
+
+- **`HRS-R4-F2` [P2] — H4 对非原子移包缺失窗口中「已启动、未选根 CLI」的源码路径与原因陈述不完整，与现行源码执行顺序不符**
+  - **所属文档与位置**：`docs/topics/helper-resident-service/architecture.md:78`
+  - **事实**：`docs/topics/helper-resident-service/architecture.md:78`（H4）写：「已启动、尚未按默认规则选根的 CLI 若在窗口内检查到回执所指可执行文件缺失，会得到 `receipt_missing` 并选入 `~/.agentdeck-dev`（`internal/installation/installation.go:78–81`、`internal/installation/state.go:24–42`）。」
+  - **为什么是问题**：逐行核对现行源码 `internal/installation/installation.go:48–88`，`Resolver.Resolve()` 在检查回执与 `os.Lstat(receipt.Executable)`（第 78–81 行返回 `receipt_missing`）**之前**，先在第 61–64 行调用 `r.self()`（第 48–58 行：`os.Executable()` 后执行 `filepath.EvalSymlinks(path)`），失败即直接返回 `Identity{Reason: "executable_unresolved"}`。在 macOS 上，Go 标准库 `os/executable_darwin.go` 的 `os.Executable()` 返回进程启动时记录的原始可执行路径（移包前的 `.../AgentDeck.app/Contents/Helpers/agentdeck` 或指向它的符号链接）。因此，由旧包内 helper 已启动、尚未按默认规则选根、随后在非原子移包缺失窗口内进入 `StateRootWithHome()` 的 CLI，执行 `filepath.EvalSymlinks(path)` 时会先因原路径已移开返回 `ENOENT`，主路径实际得到的是 **`executable_unresolved`（`internal/installation/installation.go:48–64`）**，而非 `receipt_missing`；仅当移包恰好落在 `r.self()` 完成之后与第 78 行 `os.Lstat(receipt.Executable)` 之间的极窄竞态窗口内（或 CLI 本身来自包外其他可执行文件，但后者移包前已是 `receipt_other_executable`，原本就选入 `~/.agentdeck-dev`），才会命中 `receipt_missing`（`installation.go:78–81`）。两种原因均因 `Installed == false` 经 `internal/installation/state.go:24–42` 选入 `~/.agentdeck-dev`（同理，已选真实根的 CLI 在窗口内经 `internal/platform/state_ownership.go:100–120, 128–137` 重验返回 `state_ownership_refused` 时，其底层原因也以 `executable_unresolved` 为主、竞态下为 `receipt_missing`）。下游 `docs/topics/helper-resident-service/tasks.md:114` 任务 9 要求「用隔离副本分别模拟原子交换和非原子移包，控制启动、默认选根与重验时点，逐项断言 H4 的结果」，若按当前 H4 字面只断言 `receipt_missing`，真实进程测试将因实际返回 `executable_unresolved` 而失败或被迫绕开 `r.self()` 构造失真夹具。
+  - **修法方向**：修订 `architecture.md:78`（H4），写明在非原子移包缺失窗口内，已启动且尚未按默认规则选根的已安装 CLI 在 `Resolver.Resolve()` 中优先因自身路径 `EvalSymlinks` 失败得到 `executable_unresolved`（`internal/installation/installation.go:48–64`），若 `self()` 早于移包完成而在 `os.Lstat(receipt.Executable)` 命中缺失则得到 `receipt_missing`（`internal/installation/installation.go:78–81`）；两者均因 `Installed == false` 经 `internal/installation/state.go:24–42` 选入 `~/.agentdeck-dev`（并可同步注明已选真实根 CLI 重验返回 `state_ownership_refused` 时的对应底层原因）。
+  - **处置**：OPEN
+
+#### 🟡 建议改进
+
+无
+
+#### 🟢 优点
+
+- **T4 自身运行保证完整未削弱**：H1 统一排空顺序（封闭准入与发布、推进代次、停监听/定时器/接收端、撤销 App 兴趣与额度探测、发 `stop` 并关管道、等待只读子进程清池退出、有限调用/回调/原子写收尾、最后 `closeOwnershipSession`）、只读子进程 2 秒终止/5 秒强杀回收、H6 不继承锁与管道及 EOF 自停清池释锁、H7 仅 App 托管与按需重建、H8 不装 LaunchAgent 或外部持久项、H10 有效发布后 Widget 重载，以及 H2 对 AgentDeck 自有安装器的 `LOCK_EX` 独占锁与 T2 维护屏障顺序均完整保留。
+- **25 秒排空预算与 AppKit / Sparkle 2.11.0 语义相容**：`architecture.md:86–93` 将 25 秒排空预算改为从 App 首次进入 `draining` 起以 `mach_continuous_time` 计（含睡眠、唤醒先检截止）、重复退出请求共用原任务与截止、超时记为排空未达标但继续安全收尾而不提前解锁或回复退出、不强杀共享写者。经核对 Sparkle 2.11.0 源码（`Sparkle/InstallerProgress/InstallerProgressAppController.m:319–355, 375–385` 与 `Autoupdate/AppInstaller.m:405–414, 697–704, 788, 792–857`），Sparkle 通过 `[runningApplication terminate]` 发送普通 Apple quit 事件并允许应用延迟或取消退出，重入 Stage 2 时可能再次发送 `sendTerminationSignal`，且通过 KVO 监听 `isTerminated` 等待宿主实际退出、无宿主退出超时、不会强杀宿主；该设计与 AppKit `.terminateLater`（等待异步 `reply(toApplicationShouldTerminate:)` 且不得重复回复）及 Sparkle 2.11.0 行为完全相容。
+- **条款编号清晰且与 T6 依赖对齐**：第 74 行明示「沿用原条款编号，撤销 H3、H9」，全文对 H1、H2、H4–H8、H10 的交叉引用自洽，且完整覆盖 T6 新设计（`docs/topics/auto-update/architecture.md`）声称依赖的 H1、H6–H8、H10，未删去 T6 所需约定。
+
+#### 📝 总结
+
+- **评审者与方法**：独立冷上下文只读复评 Worker（Antigravity harness，Gemini Neon，High 档位），未参与起草与修复。逐行核对 `git diff HEAD -- docs/topics/helper-resident-service`、历史评审 Round 1–3、`internal/installation/{installation,state}.go`、`internal/platform/{ownership_lock,state_ownership}.go`、`apps/macos/AgentDeckApp/AgentDeckApp.swift`、Go 标准库 `os/executable_darwin.go`、Sparkle 2.11.0 源码（`Autoupdate/AppInstaller.m`、`Sparkle/InstallerProgress/InstallerProgressAppController.m`、`Sparkle/Autoupdate/TerminationListener.m`）及 T6 新设计文档，并运行仓库文档检查脚本。
+- **Reviewed state**：
+  - 分支：`t3/helper-resident-service-design`，基线 HEAD `c55b80c3`
+  - `docs/topics/helper-resident-service/requirements.md`：`8e48e58f1b1eeb0a6797705a59d8673dfadd683a`
+  - `docs/topics/helper-resident-service/architecture.md`：`558a38bbed695e119c9b0fb27337b32708c0033f`
+  - `docs/topics/helper-resident-service/tasks.md`：`1d347dd27792b942e713fc6d5a9b81b1f546557d`
+- **证据命令与结果**：
+  - `git rev-parse`、`git hash-object`、`git status -s`、`git diff HEAD -- docs/topics/helper-resident-service`、`git diff --check -- docs/topics/helper-resident-service`：退出码 0，blob 一致。
+  - `python3.14 scripts/check-docs.py` 与 `bash scripts/check-topic-docs.sh helper-resident-service`：退出码 0（仅结构检查）。
+  - 源码只读核对：`internal/installation/installation.go:48–88`、`internal/installation/state.go:1–43`、`internal/platform/ownership_lock.go:1–122`、`internal/platform/state_ownership.go:1–150`、`apps/macos/AgentDeckApp/AgentDeckApp.swift:510–570`、`$(go env GOROOT)/src/os/executable_darwin.go`：退出码 0。
+  - 联网只读核对 Sparkle 2.11.0 源码（GitHub tag `2.11.0`）：`Autoupdate/AppInstaller.m`、`Sparkle/InstallerProgress/InstallerProgressAppController.m`、`Sparkle/Autoupdate/TerminationListener.m`：退出码 0。
+  - 关键字残留检索与 T6 新设计核对（`docs/topics/auto-update/{requirements,architecture,tasks,ux/desktop-update}.md`）：退出码 0。
+- **未覆盖范围**：只读复评未运行 Go/Xcode 测试套件、未构建或启动 App、未触碰真实状态目录或 App Group、未写 Beads 或 CEv1；不重新评审 Round 3 已通过且未改动的设计决定；不验收系统辅助功能与 Tab 键盘导航。
+
+#### 上轮发现处置
+
+Round 3 已 `PASS` 且无遗留开放发现；本轮因改接 Sparkle 2 引入的修订暴露两项 P2 新发现（`HRS-R4-F1`、`HRS-R4-F2`），须修复后复评。
+
+## Round 5 — 2026-12-20
+
+### 📋 设计文档确认复评
+
+📊 综合评分：10/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 上轮发现处置
+
+- **`HRS-R4-F1`：CLOSED。** `docs/topics/helper-resident-service/architecture.md:76–77` 的 H1 删去「丢失完成信号不得推定成功」，H2 删去 `ack`；第 28 行的 `hello/ack` 属于 App 与只读子进程配对。H1 仍将用户普通退出、Sparkle 请求退出和 SIGTERM 汇入同一个异步幂等排空任务；先封闭准入和发布，等子进程清池退出及有限调用、回调和已进入的原子写收尾，再关闭所有权会话，最后回复普通退出请求或结束 SIGTERM 路径。保留已接受 CLI 义务；第 85–92 行的排空超时也不允许提前解锁或退出。H2 仍要求 App 和受保护 Go 子进程在各自退场前持同一 `ownership.lock` 的 `LOCK_SH`，AgentDeck 自有安装器在 App 退出后取得并持续持有 `LOCK_EX`；进程列表或 PID 消失不足以证明独占。涉及数据维护时再按序取得 T2 意向与扫描屏障，不持这些锁等 App 退出。Sparkle 不参与这套锁约定，与已通过的边界一致。
+- **`HRS-R4-F2`：CLOSED。** `docs/topics/helper-resident-service/architecture.md:78` 的 H4 与源码中的三个结果一致：
+
+  | 非原子移包时点 | CLI 结果 |
+  | --- | --- |
+  | 旧包已移走、新包尚未就位，从缺失路径新启动 | 进程无法启动，未进入 `Resolver.Resolve()`。 |
+  | 从旧包启动，尚未默认选根 | `r.self()` 先经 `filepath.EvalSymlinks`；路径已经缺失时得到 `executable_unresolved`，只有在 `r.self()` 成功后、回执目标的 `os.Lstat` 前移包并被该检查命中时，才由该分支得到 `receipt_missing`。两者均为 `Installed == false`，此 Cask 场景不触发 Formula 回执续领，因此选择并守卫默认隔离根 `~/.agentdeck-dev`。 |
+  | 已选真实根，随后重验命中任一缺失情形 | 重新解析身份并拒绝真实根，返回 `state_ownership_refused`，结构化错误保留相应 `Reason`；`RevalidateOwnership` 另标记 `Revoked: true`。 |
+
+  源码依据：`internal/installation/installation.go:48–88,112–135`、`internal/installation/state.go:24–42`、`internal/platform/state.go:52–59`、`internal/platform/state_ownership.go:36–63,100–138` 和 `cmd/agentdeck/main.go:521–524,716–720`。`docs/topics/helper-resident-service/tasks.md:114` 的任务 9 通过 H4 引用这些预期值，按字面即可逐项断言：原子交换核对路径连续；非原子移包控制启动、选根与重验时点，分别检查启动失败、默认隔离、拒绝真实根及相应原因。窄竞态可在隔离夹具中将移包同步到 `r.self()` 成功之后、目标 `Lstat` 之前，保留真实的自身路径解析。`docs/topics/helper-resident-service/requirements.md:31` 的 A10 仍指向装配候选上的联验；任务 9 的模拟范围与之相容。
+
+#### 本轮新发现
+
+无。通读 `git diff HEAD -- docs/topics/helper-resident-service/architecture.md`，按 Round 4 记录的原句和修复范围核对本次修订；稳定契约同步提案也引用 H4 的实际启动、重验与默认选根行为。产品已接受的非原子移包窗口不计为发现。
+
+#### 评审方法与证据
+
+- **评审者与方法：** 独立冷上下文只读 Worker；T3 Code / OpenCode，`openai/gpt-6.2-sol`，`high` 档位。核对 Round 4 发现原文、候选差异、未改的需求与任务引用，并沿 macOS 可执行路径、安装身份、状态选根、所有权重验和 CLI 错误映射做静态检查。
+- **被评审状态：** `t3/helper-resident-service-design`，HEAD `c55b80c3`；未提交的 `docs/topics/helper-resident-service/architecture.md` 经 `git hash-object` 确认为 `db1f76b624962308d8375a639934bccbe9d64704`。参照文件 `requirements.md`、`tasks.md` 的 blob 分别为 `8e48e58f1b1eeb0a6797705a59d8673dfadd683a`、`1d347dd27792b942e713fc6d5a9b81b1f546557d`，均与 Round 4 一致。
+- **检查结果：** `git diff --check HEAD -- docs/topics/helper-resident-service/architecture.md`、`/usr/local/bin/python3.14 -B scripts/check-docs.py` 和 `bash scripts/check-topic-docs.sh helper-resident-service` 均退出 0，未报告缺失的本地链接。文档检查只提供结构证据；本轮未运行任务 9 的进程夹具或 A10 的 Sparkle 联验。

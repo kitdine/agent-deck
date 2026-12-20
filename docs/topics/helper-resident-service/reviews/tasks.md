@@ -177,3 +177,49 @@ Completion gate: VERIFIED
 - `HRS-R2-F1`：CLOSED。`docs/topics/helper-resident-service/tasks.md:102`（任务 6 `refresh-intent`）已同步更新 Go/Swift 文件范围（补入 `internal/quota/sample.go` 及同包实际探测入口）与按端查询标记验证用例，完整覆盖 App 内与独立进程真实查询阻塞、`.claude.json` 本地重验 / `--local-only` / Antigravity `quota sample` / statusline 控制四类非探测持锁后再按按钮，以及采样实际探测、等待中转为探测、同时试取、身份变更、取消和超时反例。
 - `HRS-R2-F2`：CLOSED。`docs/topics/helper-resident-service/tasks.md:110, 114`（任务 8 `app-handoff`、任务 9 `update-boundary`）已补齐可控连续时钟下的 2/5 秒子进程回收、25 秒 App 排空上限、独立读端对 `drained`/`refused`/`timed_out` 单帧身份与 `elapsed_ms` 核对，以及独立更新进程夹具对 30 秒双条件、退出先到读缓冲、缺帧/重复/错代/拒绝/超时/睡眠跨界中止、5 秒且不越 `t0 + 35` 秒取锁、H3 保持转交和后续确认独立计时的断言。
 - `HRS-R2-F3`：CLOSED。`docs/topics/helper-resident-service/tasks.md:44-74`（验证约定与 `scripts/test-resident-xcode.sh`）已补齐先锁工作树与产物根、直接调用 `scripts/build-macos-app.sh` 继承 FD 8/9 重建当前 Debug helper、隔离准备验收 helper 与夹具、构建前后源码指纹、`test -x`、`cmp` 逐字节校验、测试前后 `shasum -a 256 -c` 及任务 4 协议握手验证，并禁止以时间戳或旧文件存在代替。
+
+## Round 4 — 2026-12-20
+
+### 📋 设计文档复评
+
+📊 综合评分：9/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无
+
+#### 🟡 建议改进
+
+无。本轮新发现 `HRS-R4-F1`、`HRS-R4-F2` 均归属 `docs/topics/helper-resident-service/architecture.md`。任务 9（`docs/topics/helper-resident-service/tasks.md:114`）以条款引用「逐项断言 H4 的结果」，未硬编码 `receipt_missing`，待 `architecture.md` 修正 H4 原因路径后 `tasks.md` 无需改字即可对齐（若修复时变动了任务边界或测试文件范围，再按影响复核 `tasks.md`）。
+
+#### 🟢 优点
+
+- **旧更新器义务清理彻底**：`docs/topics/helper-resident-service/tasks.md:10–16` 已将三份文档的 `Review` 列复置为 `[ ]`；第 34 行移除「和 T6 安装守卫」；任务 8（第 110 行）移除了 `t0` 与独立读端对 `drained`/`refused`/`timed_out` 单帧的断言；任务 9（第 114 行）移除了对 T6 确认协议的阻塞依赖、`internal/installation/state.go` 与 `internal/platform/ownership_lock.go` 的保持检测/选根前守卫改造、以及 30/35 秒双条件和保持转交夹具；任务 11（第 122 行）将前提收紧为「H1 普通退出交接稳定」。全文无已撤销条款（H3、H9、结果管道、30/35 秒、维护保持、选根前守卫）的残留引用。
+- **任务 8、9、11 与修订后架构一致，任务 9 仍有清晰实质内容与可执行边界**：
+  - 任务 8（`app-handoff`，第 110 行）明确验证用户普通退出、模拟 `NSRunningApplication.terminate()` 与 `SIGTERM` 均进入 H1 幂等异步排空，覆盖只读子进程 2/5 秒回收、清池先于解锁、原子发布后 `closeOwnershipSession`、H1 起算 25 秒预算含睡眠及超时不提前解锁或退出，以及六种生命周期并发 CLI 操作。
+  - 任务 9（`update-boundary`，第 114 行）保留了独立且必要的外部更新边界验证：在隔离安装中从外部请求普通退出、观察宿主实际退出、核对进程树无孤儿且 App 与子进程无残留锁；并用隔离副本分别模拟原子交换与非原子移包，控制 CLI 启动、默认选根与重验时点，逐项断言 H4 结果并确认无双写者；同时明确模拟不替代 T6 在装配候选上的 Sparkle 联验。
+  - 任务 9 范围文件（`AgentDeckAppTests/ResidentHandoffTests.swift` 含 `project.pbxproj` 工程注册、`scripts/test-resident.sh handoff`）与执行命令（`bash scripts/test-resident-xcode.sh AgentDeckAppTests/ResidentHandoffTests`、`bash scripts/test-resident.sh handoff`）具体可执行，与第 36–38 行共享文件串行顺序（`scripts/test-resident.sh` 按 `1 → 8 → 9 → 10`、`project.pbxproj` 按 `4 → 5 → 6 → 7 → 8 → 9 → 11`）及现有测试目标目录完全一致，任务依赖图保持严格无环。
+
+#### 📝 总结
+
+- **评审者与方法**：独立冷上下文只读复评 Worker（Antigravity harness，Gemini Neon，High 档位），未参与起草与修复。逐行核对 `git diff HEAD -- docs/topics/helper-resident-service`、历史评审 Round 1–3、修订后的 `requirements.md` 与 `architecture.md`、测试目录布局及共享文件串行顺序，并运行仓库文档结构与专题检查脚本。
+- **Reviewed state**：
+  - 分支：`t3/helper-resident-service-design`，基线 HEAD `c55b80c3`
+  - `docs/topics/helper-resident-service/requirements.md`：`8e48e58f1b1eeb0a6797705a59d8673dfadd683a`
+  - `docs/topics/helper-resident-service/architecture.md`：`558a38bbed695e119c9b0fb27337b32708c0033f`
+  - `docs/topics/helper-resident-service/tasks.md`：`1d347dd27792b942e713fc6d5a9b81b1f546557d`
+- **证据命令与结果**：
+  - `git rev-parse`、`git hash-object`、`git status -s`、`git diff HEAD -- docs/topics/helper-resident-service`、`git diff --check -- docs/topics/helper-resident-service`：退出码 0，blob 一致，无空白问题。
+  - `python3.14 scripts/check-docs.py`：退出码 0（仅文档结构检查，不代表语义通过或完成门禁）。
+  - `bash scripts/check-topic-docs.sh helper-resident-service`：退出码 0。
+  - 测试目标目录核对（`apps/macos/AgentDeckAppTests`、`apps/macos/AgentDeckTests`、`apps/macos/AgentDeckWidgetTests`）：退出码 0，全部存在。
+  - 全文残留关键字检索：`tasks.md` 零残留命中。
+- **未覆盖范围**：只读复评未运行 `scripts/test-resident-xcode.sh`、`scripts/test-resident.sh` 或任何 Go/Xcode 测试套件，未构建或启动 App，未触碰真实状态目录或 App Group，未写 Beads 或 CEv1；不重新评审 Round 3 已通过且未改动的内容；不验收系统辅助功能与 Tab 键盘导航。
+
+#### 上轮发现处置
+
+Round 3 已 `PASS` 且无遗留开放发现；本次针对引入 Sparkle 2 的修订（文档矩阵、共享文件说明及任务 8、9、11）完整自洽，无新发现。
