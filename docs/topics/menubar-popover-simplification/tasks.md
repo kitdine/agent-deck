@@ -21,7 +21,7 @@ updated: 2026-12-19
 
 | Task | Dev | Review |
 | --- | --- | --- |
-| 1. `prototype-catalog-cleanup` | [ ] | [ ] |
+| 1. `prototype-catalog-cleanup` | [x] | [x] |
 | 2. `fixed-native-width` | [ ] | [ ] |
 | 3. `health-only-footer` | [ ] | [ ] |
 | 4. `refresh-entry-regression` | [ ] | [ ] |
@@ -42,6 +42,7 @@ npm --prefix prototype run --offline build:single
 node --test prototype/src/i18n.test.js prototype/src/quotaLayout.test.js
 node prototype/tools/menubar-specimens.mjs --t5 --check --only '^t5-(?!health-en-light$)'
 node prototype/tools/menubar-specimens.mjs --t5 --check --only '^t5-health-en-light$'
+node prototype/tools/menubar-specimens.mjs --catalog --check --only '^reset-overlay$'
 ```
 
 ### 2. `fixed-native-width`
