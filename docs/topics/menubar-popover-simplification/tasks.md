@@ -1,0 +1,139 @@
+---
+status: active
+created: 2026-12-19
+updated: 2026-12-19
+---
+
+# 菜单栏 Popover 简化任务
+
+本表是待评审的实施分解。[最终 UX 与共享原型标本](ux/menubar.md#420-pt-标本)已作为前置设计产物。下列原生命令供实施及验收 Worker 使用，本轮未运行。
+
+## Documents
+
+| Document | Draft | Review |
+| --- | --- | --- |
+| requirements.md | [x] | [x] |
+| ux/menubar.md | [x] | [x] |
+| architecture.md | [x] | [x] |
+| tasks.md | [x] | [x] |
+
+## Tasks
+
+| Task | Dev | Review |
+| --- | --- | --- |
+| 1. `prototype-catalog-cleanup` | [ ] | [ ] |
+| 2. `fixed-native-width` | [ ] | [ ] |
+| 3. `health-only-footer` | [ ] | [ ] |
+| 4. `refresh-entry-regression` | [ ] | [ ] |
+| 5. `native-acceptance` | [ ] | [ ] |
+
+## 顺序与文件交接
+
+边界、架构和带标本的最终 UX 先于分解评审。任务 1–5 在分解获准后启动。任务 1 与任务 2 可并行；任务 3 接收任务 2 写过的 Swift 文件和测试，串行交接。任务 4、5 接续验证。T4、T7 可同时准备各自范围；共用文件采用单一写入者，最终候选共同覆盖 A7–A9。
+
+### 1. `prototype-catalog-cleanup`
+
+- **范围。** 复用已出图的 T5 原型，在 `prototype/src/{menubarCases.js,Cases.jsx,probe.js,scan-probe.js,measure.js,contract.js,quotaLayout.test.js}`、菜单栏专用样式和 `prototype/README.md` 清理可见的 280 条件、失效断言和旧摘要选择器。保留历史场景 ID 的链接兼容，280 宽度输入归一为 420。将仍有效的长名、重试、Health、额度和滚动用例迁到现行 420 目录。小视口飞出层仍用 420 面板与可用视口验证。照原有本地化检查核对 Antigravity 并保留 Widget、CLI 自有条件。
+- **标本边界。** 当前 T5 标本在 `docs/topics/menubar-popover-simplification/ux/prototype/`，继续用 `--t5` 定向检查。若复核发现当前目录检查要更新目录清单，实施任务维护该清单及定向入口，使其和冻结目录分开。保留历史候选下的 `prototype/specimens/v080-menubar`、`usage-round`、其他已被归档专题钉住的图片及所有归档引用。尤其是 [计价专题记录](../../archive/topics/codex-auto-review-pricing/ux/menubar.md) 钉住的共享 Health 图片。归档版 `prototype/tools/antigravity-specimens.mjs --check` 将全量原型源码、工具及用例与归档清单比对，新候选即使正确渲染也会出现源哈希不符。若实施需保留该检查入口，按清单原候选检验历史；现行 T5 用下列 Antigravity 定向浏览器检查，留存原归档字节与清单。轮次图片如要更新，只写现行独立输出目录及相应清单。
+- **完成条件。** L1。现行目录无窄屏入口，普通及旧宽度链接显示同一面板，Antigravity 现行确认与失败保留场景均显示额度且无服务商摘要。验收后续布局差量时在本专题目录更新相关图片和 UX 内容标识，并按影响重新评审现行 UX。原型依赖与 Chrome 已就绪时执行：
+
+```sh
+npm --prefix prototype run --offline build:single
+node --test prototype/src/i18n.test.js prototype/src/quotaLayout.test.js
+node prototype/tools/menubar-specimens.mjs --t5 --check --only '^t5-(?!health-en-light$)'
+node prototype/tools/menubar-specimens.mjs --t5 --check --only '^t5-health-en-light$'
+```
+
+### 2. `fixed-native-width`
+
+- **范围。** `apps/macos/AgentDeckApp/{MenuBarItemController,MenuBarSurfaceView,MenuBarPanelViews,MenuBarRows,ProviderSwitchPickerView}.swift` 的几何和 280 专用分支；`apps/macos/AgentDeckAppTests/{MenuBarCaseRendering,MenuBarChromeTests,MenuBarPanelTests,MenuBarViewModelTests,ProviderSwitchRenderingTests,ProviderSwitchPopoverTests,HealthDisclosureAccessibilityTests,DesktopPreferencesTests}.swift` 的宽度夹具。保持 420 渲染、标题优先级、列表高度上限、长行、悬停和飞出层边界。
+- **测试迁移。** 将 `testRequestPricingSpecimenRendersAt280And420InBothLanguages`、`testHealthRecoveryActionFitsNarrowAndWidePopoverInBothLanguages`、`testConfirmationRendersFullRouteAndTargetAtBothWidths`、`testConfirmationWrapsProviderAndCredentialIndependentlyAtBothWidths` 等改为 420 下仍有用的双语断言。将 `testAdjacentExpandedRowsLeaveSpaceOnBothSidesOfSecondTitleAt280Points` 迁为同文件的 `testAdjacentExpandedRowsLeaveSpaceOnBothSidesOfSecondTitleAt420Points` 几何用例，删除只断言 280 特有折叠的冗余分支。更新 280 专用额度名称与刷新截图用例，保留长名裁切和数字空间保护。随用例移除临时环境变量和重复截图，保留一条旧 `AGENTDECK_TEST_WIDTH=280` 兼容测试。现有 `MenuBarCases/*.json` 五份已为 420，保留其内容语义。
+- **完成条件。** L2。普通和传入旧 280 的真实宿主及同窗子页均测为 420，设置域的已知合法偏好不因打开而被重写。用[定向 XCTest](#定向-xctest) 运行下列选择器。
+
+```bash
+t5_xctest AgentDeckAppTests/MenuBarChromeTests AgentDeckAppTests/MenuBarPanelTests \
+  AgentDeckAppTests/MenuBarViewModelTests AgentDeckAppTests/ProviderSwitchRenderingTests \
+  AgentDeckAppTests/ProviderSwitchPopoverTests AgentDeckAppTests/DesktopPreferencesTests \
+  AgentDeckAppTests/HealthDisclosureAccessibilityTests/testAdjacentExpandedRowsLeaveSpaceOnBothSidesOfSecondTitleAt420Points
+```
+
+### 3. `health-only-footer`
+
+- **依赖与范围。** 任务 2。拥有 `apps/macos/AgentDeckApp/{MenuBarSurfaceView,MenuBarViewModel,ProviderSwitchPickerView,DesktopCopy}.swift`、`Localizable.xcstrings` 的相关条目；`apps/macos/AgentDeckAppTests/{ProviderSwitchPopoverTests,SwitchFlowTests,MenuBarViewModelTests,MenuBarChromeTests,DesktopCopyTests}.swift` 的旧摘要依赖及新增回归。保留 Health 入口与样式，删除摘要节点、孤立样式和文案。
+- **测试迁移。** `ProviderSwitchPopoverTests` 的 `provider-picker.summary` 断言改查切换页当前路由及返回上下文，另断言普通/旧版本及失败主面板都没有摘要。`SwitchFlowTests` 以真实 picker 投影取得目标和核对读回；`MenuBarViewModelTests`、`MenuBarChromeTests` 把 `model.footer` 检查改为剩余 schema 提示、picker 禁用和当前路由语义。删除旧投影后检查对应字符串无孤立消费者。
+- **完成条件。** L2。健康/有警示、正常/降级、成功/失败、双语浅深色状态都保留具有原语义的 Health、顶部选择和返回；长名仍然可读。运行下列三个定向选择。schema 夹具使用 `desktop/fixtures/v1/snapshot-schema-ahead.json`，迁移 `SchemaSignalAcceptanceTests/testSchemaSignalNativeMatrix` 中的 `model.footer` 断言为真实 popover 内可见且可打开 Health 的 schema 提示、可读原因、Provider 确认和重试禁用、摘要缺席；保留已有菜单栏图标标记及本地化断言。该方法处于独立测试类，规定的验收 HOME 与 opt-in 必须在宿主启动前传入。迁移其固定报告目录为隔离测试 HOME 下的子目录。结果日志及 xcresult 必须显示该方法通过，出现 skip、零项执行或缺少名称均不作为证据。
+
+```bash
+t5_xctest AgentDeckAppTests/ProviderSwitchPopoverTests AgentDeckAppTests/SwitchFlowTests \
+  AgentDeckAppTests/MenuBarViewModelTests AgentDeckAppTests/MenuBarChromeTests AgentDeckAppTests/DesktopCopyTests
+t5_xctest AgentDeckAppTests/SchemaSignalAcceptanceTests/testSchemaSignalMatrixEntryIsExplicitAndIsolated
+T5_SCHEMA_MATRIX=1 t5_xctest AgentDeckAppTests/SchemaSignalAcceptanceTests/testSchemaSignalNativeMatrix
+```
+
+### 4. `refresh-entry-regression`
+
+- **依赖与范围。** 任务 3。测试写入范围为 `apps/macos/AgentDeckAppTests/{MenuBarChromeTests,ProviderSwitchPopoverTests,SwitchFlowTests}.swift` 和 `apps/macos/AgentDeckTests/{DesktopRefreshCoordinatorTests,DesktopRefreshSchedulerTests}.swift` 的入口覆盖。以注入 transport、命令记录、虚拟时间和隔离快照检验独立 ⌘R、成功切换、普通 AppKit action（`performClick`）、指针按钮及两类重试、周期和在途交错。仅打开或返回不产生新增请求。复用已有合并及客户端模拟，补齐 T5 入口无人发出显式授权的反例。合并语义或账号策略问题交 T4 或 T7。
+- **完成条件。** L2。分别断言两端实际请求类型和命令计数；按钮无显式动作时不能以合并取得显式刷新权限；相同请求的合并不会重复探测。测试仅记录合成客户端调用。运行 `t5_xctest AgentDeckAppTests/MenuBarChromeTests AgentDeckAppTests/ProviderSwitchPopoverTests AgentDeckAppTests/SwitchFlowTests AgentDeckSharedTests/DesktopRefreshSchedulerTests AgentDeckSharedTests/DesktopRefreshCoordinatorTests`。检查 xcresult 的选择器下均有实际用例和成功断言，跳过与 0 项执行均不计证据。装配后再依 [架构](architecture.md) 以相同发布周期的数据核对 A7–A9；合成覆盖如实标明。
+
+### 5. `native-acceptance`
+
+- **依赖与范围。** 任务 1–4 及适用独立评审。证据归本专题任务评审记录，依据 [UX](ux/menubar.md) 与 [需求](requirements.md) 的矩阵。验收用私有物理临时 HOME、合成快照、独立测试偏好套件及独立签名验收 bundle。记录候选标识、隔离输入、状态与结果。只操作本轮启动的应用。
+- **A9 可复现输入与测点。** 任务 2、3 在以下原生选择器中落地真实 `NSPopover` 注入宿主的两项测试。每次分别读取 `NSPopover.contentSize.width` 与承载的 SwiftUI 根/同窗子页布局宽度，以 420 pt 为准，允许仅边框装饰造成的外窗差异；每个矩阵单元记录两个读数及截图。
+
+| 隔离入口 | 输入与动作 | 应留证据 |
+| --- | --- | --- |
+| `ProviderSwitchPopoverTests/testFreshAndLegacyInputsKeep420PointPopover` | A 组唯一路径且空偏好套件，清除旧宽度环境输入，注入合成正常快照。B 组独立套件，提前写入 `desktop.menuBarValue=tokens`、`desktop.menuBarScope=followPanel`、`desktop.periodicRefresh=false`，在创建首个原生宿主前设 `AGENTDECK_TEST_WIDTH=280`。每组打开 popover、进入 Provider 页和 Health 并返回、关闭后重开。 | 首开、重开、各子页均 420；无旧摘要或模式；B 组首开前与重开后的三个键和值完全匹配。退出测试恢复原环境变量。 |
+| `ProviderSwitchPopoverTests/test420PointPopoverLanguageAppearanceAndFailureMatrix` | 使用 `AGENTDECK_TEST_LOCALE` 的 `en`、`zh-Hans` 与 `AGENTDECK_TEST_APPEARANCE` 的 `light`、`dark` 四组。逐组用 `makeModel` 注入独立 host、switch transport 和窗口，复用长 Provider 与长凭据的切换夹具，再分别注入刷新失败（已有读数保留）、首次读取失败、额度缺失、以及有 Health 提醒的快照。以指针进入、确认展示、取消、返回、查看 Health、重试。 | 每组确认长名可读、动作可达，返回恢复原面板/筛选/滚动，时间、重试、额度提示及 Health 可见，失败态无摘要。依据触发路径记录合成调用。 |
+| 独立签名验收 App | `run-macos-acceptance-app.sh` 使用唯一后缀创建独立签名 Debug App 与新的空 HOME。以空域运行，点击真实状态栏图标并重开，核对窗口宽度、启动及可用入口空态、无宽度选项和无摘要。正常退出后，在四个独立私有 HOME 上用下列 `open -n --env` 明确传入语言、外观及需要的旧宽度输入。验证原生呈现与启动边界。 | 记录签名 bundle 后缀、当次 HOME 标识、语言与模式、首开/重开宽度及空态画面。有长名称、操作失败或额度快照的可复现场景由注入宿主覆盖。空态结果单独记录。 |
+
+```bash
+t5_xctest AgentDeckAppTests/ProviderSwitchPopoverTests/testFreshAndLegacyInputsKeep420PointPopover \
+  AgentDeckAppTests/ProviderSwitchPopoverTests/test420PointPopoverLanguageAppearanceAndFailureMatrix
+
+# 一次性启动验收副本，完成空域首开后退出该进程。
+bash scripts/run-macos-acceptance-app.sh t5popover
+# 每个组合退出上次副本后，使用一份新的物理 HOME。
+t5_native_home=$(mktemp -d /private/tmp/agentdeck-menubar-acceptance.XXXXXX)
+open -n --env AGENTDECK_TEST_HOME="$t5_native_home" \
+  --env AGENTDECK_TEST_WIDTH=280 --env AGENTDECK_TEST_LOCALE=zh-Hans \
+  --env AGENTDECK_TEST_APPEARANCE=light \
+  apps/macos/build/acceptance/AgentDeckAcceptance-t5popover.app
+# 复用上面的启动命令，另取 HOME，分别替换为 zh-Hans/dark、en/light、en/dark。
+# 仅在本轮副本已退出后清理。
+bash scripts/run-macos-acceptance-app.sh --cleanup t5popover
+```
+
+- **完成条件。** L3。核对原生定向用例实际通过，与已有证据一起按 A9 逐格登记。Widget 各支持尺寸及 CLI 窄终端采用各自的已有独立证据；装配后的同轮额度与刷新实测进入 A8、A9 记录。系统辅助功能和 Tab 导航按项目规则记为未执行。
+- **稳定规格收口。** 到已授权的专题收口边界更新产品规格。[`cli-design.md`](../../specs/cli-design.md) 逐项处理 Desktop Application 的历史准备计数换行（第 3272 行）、客户端筛选全名（第 3330 行）、Menu-bar surface 宽度及摘要（第 3353–3359 行）、schema 不可用原因所在表面（第 3426 行），并调整 Antigravity 说明中的双端 Provider footer/switcher（第 852 行）。[`cli-manual.md`](../../specs/cli-manual.md) 处理两端 Provider 边界（第 142 行）和菜单栏表面、两端页脚的说明（第 1585–1590 行）。继续保留两端切换、独立 Health 和原刷新权限，核对手册第 1603–1605 行及规格 Quota refresh triggers 的触发规则。Widget 及 CLI 窄终端仅做边界回归。
+
+### 定向 XCTest
+
+从仓库根目录运行一次前置 Debug 构建，生成 Xcode 复制阶段所需的仓库本地 helper。后续按本任务的选择器定向运行；构建和 XCTest 使用本轮隔离派生数据和宿主根。
+
+```bash
+AGENTDECK_APP_CONFIGURATION=Debug bash scripts/build-macos-app.sh
+
+t5_xctest() (
+  set -e
+  if [[ ${T5_SCHEMA_MATRIX:-0} == 1 ]]; then
+    t5_test_root=$(mktemp -d /private/tmp/agentdeck-menubar-acceptance.XXXXXX)
+  else
+    t5_test_root=$(mktemp -d /private/tmp/agentdeck-macos-xctest.XXXXXX)
+  fi
+  trap 'rm -rf -- "$t5_test_root"' EXIT
+  mkdir -m 700 "$t5_test_root/home"
+  t5_selectors=()
+  for t5_target in "$@"; do
+    t5_selectors+=("-only-testing:$t5_target")
+  done
+  env -u AGENTDECK_ALLOW_DEBUG_REAL_STATE \
+    TEST_RUNNER_AGENTDECK_TEST_HOME="$t5_test_root/home" \
+    TEST_RUNNER_AGENTDECK_TEST_SCHEMA_ACCEPTANCE="${T5_SCHEMA_MATRIX:-0}" \
+    xcodebuild -project apps/macos/AgentDeck.xcodeproj -scheme AgentDeck \
+      -configuration Debug -destination 'platform=macOS' \
+      -derivedDataPath "$t5_test_root/DerivedData" -parallel-testing-enabled NO \
+      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+      -resultBundlePath "$t5_test_root/results.xcresult" "${t5_selectors[@]}" test
+  xcrun xcresulttool get test-results tests --path "$t5_test_root/results.xcresult"
+)
+```
