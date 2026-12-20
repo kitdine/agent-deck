@@ -325,10 +325,16 @@ a:focus-visible {
   text-align: left;
 }
 
-.menubar-menu button:hover,
-.submenu button:hover {
+.menubar-menu button:hover:not(:disabled),
+.submenu button:hover:not(:disabled) {
   background: var(--info);
   color: #fff;
+}
+
+.menubar-menu button:disabled,
+.submenu button:disabled {
+  color: var(--dim);
+  cursor: default;
 }
 
 .menubar-menu small {

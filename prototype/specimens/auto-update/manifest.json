@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "source_blobs": {
+    "src/App.jsx": "421f1a4444ce6b408bbc76f43c8d2ad22d1abd59",
+    "src/Settings.jsx": "e23feda020b30196668e4d3dca5c91db0d03614d",
+    "src/appUpdate.js": "df5f6a71fd09051d4a9e986debd76a79d8d4530c",
+    "src/appUpdate.test.js": "f2ababf952293fa448d774698057266daa2a663b",
+    "src/styles.css": "2b58d4f00d036b22dab0677b77e5ae30d2d2e4b9",
+    "tools/auto-update-specimens.mjs": "7a21da9ef04877e203b8bf9ce650a8c919ae4894"
+  },
+  "specimens": {
+    "menu-check-en-light.png": {
+      "query": "appUpdate=on&lang=en&theme=light",
+      "git_blob": "4c741d0170d0c2c5e65db92f6ad35a88bb1677e8"
+    },
+    "menu-check-zh-dark.png": {
+      "query": "appUpdate=on&lang=zh&theme=dark",
+      "git_blob": "8820f9c7cd29d448965e7b0261c3659f0d6679f5"
+    },
+    "menu-available-en-dark.png": {
+      "query": "appUpdate=available&lang=en&theme=dark",
+      "git_blob": "766840751265ff3f8c013d393835f8c851574462"
+    },
+    "menu-available-zh-light.png": {
+      "query": "appUpdate=available&lang=zh&theme=light",
+      "git_blob": "d3010d0ad08fb637d87ddd6a161019dda097fe9f"
+    },
+    "menu-checking-en-light.png": {
+      "query": "appUpdate=checking&lang=en&theme=light",
+      "git_blob": "12651b158ac535cd2ba46baf519a54e8ce6ed6f0"
+    },
+    "menu-checking-zh-dark.png": {
+      "query": "appUpdate=checking&lang=zh&theme=dark",
+      "git_blob": "66123df17052fa5fe7c698f8f79a3ce86bd5f796"
+    },
+    "settings-on-en-light.png": {
+      "query": "settings=1&appUpdate=on&serving=disk&lang=en&theme=light",
+      "git_blob": "3d2c9ad76e5bfe78ada62e0f8ba579f756f5a7a2"
+    },
+    "settings-on-zh-dark.png": {
+      "query": "settings=1&appUpdate=on&serving=disk&lang=zh&theme=dark",
+      "git_blob": "017618ccb4055bbc7fec9f23f4ad1b7e11b2a26d"
+    },
+    "settings-off-en-dark.png": {
+      "query": "settings=1&appUpdate=off&serving=disk&lang=en&theme=dark",
+      "git_blob": "556f60cd363d561850da5f479e136fe2d92643a1"
+    },
+    "settings-off-zh-light.png": {
+      "query": "settings=1&appUpdate=off&serving=disk&lang=zh&theme=light",
+      "git_blob": "f8e7fc8ae33fc52037e8730401c86eb72bc5ab8e"
+    },
+    "settings-auto-en-light.png": {
+      "query": "settings=1&appUpdate=auto&serving=disk&lang=en&theme=light",
+      "git_blob": "331c1f24d0158ff5c948a6db05e4da056259ce43"
+    },
+    "settings-checking-en-light.png": {
+      "query": "settings=1&appUpdate=checking&serving=disk&lang=en&theme=light",
+      "git_blob": "a8f12eb315e74bb9727f7596618c0640ed6031a3"
+    },
+    "settings-checking-zh-dark.png": {
+      "query": "settings=1&appUpdate=checking&serving=disk&lang=zh&theme=dark",
+      "git_blob": "bb2f7f89f6d54b8c334a1110d55c5aa1ce741971"
+    }
+  }
+}
