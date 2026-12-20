@@ -24,7 +24,7 @@ created: 2026-12-19
 | Task | Dev | Review |
 | --- | --- | --- |
 | 1. `source-identity` | [x] | [x] |
-| 2. `format-registry` | [ ] | [ ] |
+| 2. `format-registry` | [x] | [x] |
 | 3. `source-row-identity` | [ ] | [ ] |
 | 4. `client-scoped-ownership` | [ ] | [ ] |
 | 5. `no-withdrawal-replay` | [ ] | [ ] |
