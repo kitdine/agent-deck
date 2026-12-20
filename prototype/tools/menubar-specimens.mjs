@@ -4,22 +4,28 @@
 //   node tools/menubar-specimens.mjs --out <dir>     出到别处
 //   node tools/menubar-specimens.mjs --check         不写图：README、条件、图片三者一致，且每个条件都能渲染
 //   node tools/menubar-specimens.mjs --usage-round   本轮用量提示，独立目录和检查
+//   node tools/menubar-specimens.mjs --t5 [--check]   T5 专题标本与定向检查
 // 先 npm run build:single。用系统 Chrome（CHROME 可改路径），没有其他依赖。
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { MENUBAR_CASES, caseQuery } from "../src/menubarCases.js";
+import { MENUBAR_CASES, T5_MENUBAR_CASES, caseQuery } from "../src/menubarCases.js";
 import { paletted } from "./paletted-png.mjs";
+import { verifyT5 } from "./t5-menubar-checks.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
 const check = args.includes("--check");
 const round = args.includes("--usage-round") ? await import("./usage-round-specimens.mjs") : null;
+const t5 = args.includes("--t5");
+if (t5 && round) throw new Error("--t5 and --usage-round select different specimen sets");
 const only = option("--only") && new RegExp(option("--only"));
-const shelf = join(root, "specimens", round ? "usage-round" : "v080-menubar");
+const shelf = t5
+  ? resolve(root, "../docs/topics/menubar-popover-simplification/ux/prototype")
+  : join(root, "specimens", round ? "usage-round" : "v080-menubar");
 const out = resolve(option("--out") ?? shelf);
 const preview = join(root, "preview.html");
 const problems = [];
@@ -29,7 +35,7 @@ if (!existsSync(preview)) {
   process.exit(1);
 }
 
-if (check && !round) {
+if (check && !round && !t5) {
   const ids = new Set(MENUBAR_CASES.map((item) => item.id));
   if (ids.size !== MENUBAR_CASES.length) problems.push("duplicate case id");
   const readme = readFileSync(join(root, "README.md"), "utf8").match(/<!-- menubar-cases:start -->([\s\S]*?)<!-- menubar-cases:end -->/)?.[1] ?? "";
@@ -62,19 +68,45 @@ const FRAME = {
 };
 
 const profile = mkdtempSync(join(tmpdir(), "menubar-specimens-"));
-const offline = round ? ["--disable-background-networking", "--disable-component-update", "--disable-sync", "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND"] : [];
+const offline = round || t5 ? ["--disable-background-networking", "--disable-component-update", "--disable-sync", "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND"] : [];
 const chrome = spawn(process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", ...offline, "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--hide-scrollbars", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 const endpoint = await new Promise((done, fail) => {
   let text = "";
-  chrome.on("error", fail);
+  const timer = setTimeout(() => {
+    chrome.kill();
+    fail(new Error("Chrome did not expose its debugging endpoint"));
+  }, 10000);
+  const stop = (error) => {
+    clearTimeout(timer);
+    fail(error);
+  };
+  chrome.once("error", stop);
+  chrome.once("exit", () => stop(new Error("Chrome exited before exposing its debugging endpoint")));
   chrome.stderr.on("data", (chunk) => {
     text += chunk;
     const found = text.match(/DevTools listening on (ws:\S+)/);
-    if (found) done(found[1]);
+    if (found) {
+      clearTimeout(timer);
+      done(found[1]);
+    }
   });
 });
 const socket = new WebSocket(endpoint);
-await new Promise((done) => socket.addEventListener("open", done));
+await new Promise((done, fail) => {
+  const timer = setTimeout(() => {
+    chrome.kill();
+    fail(new Error("Chrome debugging socket did not open"));
+  }, 10000);
+  socket.addEventListener("open", () => {
+    clearTimeout(timer);
+    done();
+  }, { once: true });
+  socket.addEventListener("error", () => {
+    clearTimeout(timer);
+    chrome.kill();
+    fail(new Error("Chrome debugging socket failed"));
+  }, { once: true });
+});
 const pending = new Map();
 let serial = 0;
 socket.addEventListener("message", ({ data }) => {
@@ -82,12 +114,17 @@ socket.addEventListener("message", ({ data }) => {
   const entry = pending.get(message.id);
   if (!entry) return;
   pending.delete(message.id);
+  clearTimeout(entry.timer);
   message.error ? entry.fail(new Error(message.error.message)) : entry.done(message.result);
 });
 const send = (method, params = {}, sessionId) =>
   new Promise((done, fail) => {
     const id = ++serial;
-    pending.set(id, { done, fail });
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      fail(new Error(`${method} timed out`));
+    }, 25000);
+    pending.set(id, { done, fail, timer });
     socket.send(JSON.stringify({ id, method, params, sessionId }));
   });
 
@@ -104,11 +141,13 @@ async function shoot(item) {
     const size = (height) => call("Emulation.setDeviceMetricsOverride", { width: item.viewportWidth ?? (item.frame === "board" ? 1880 : 1200), height, deviceScaleFactor: 2, mobile: false });
     await size(1700);
     await call("Page.enable");
+    if (t5) await call("Page.bringToFront");
     const frame = FRAME[item.frame];
     await call("Page.addScriptToEvaluateOnNewDocument", {
       source: `addEventListener("DOMContentLoaded",()=>{const s=document.createElement("style");s.textContent=${JSON.stringify(HIDE + frame.css)};document.head.append(s)})`,
     });
-    const query = round ? "?" + new URLSearchParams(item.q) : caseQuery(item);
+    const query = t5 ? "?" + new URLSearchParams({ case: item.id, ...item.q })
+      : round ? "?" + new URLSearchParams(item.q) : caseQuery(item);
     await call("Page.navigate", { url: pathToFileURL(preview).href + query });
     if (round) {
       await round.verify(run, item, check);
@@ -118,6 +157,7 @@ async function shoot(item) {
       if (state !== "ready") throw new Error(state);
     }
     await run("new Promise((done)=>setTimeout(done,500))");
+    if (t5) await verifyT5(run, item);
     const clip = await run(`(()=>{const b=[...document.querySelectorAll(${JSON.stringify(frame.select)})].map((n)=>n.getBoundingClientRect()).filter((r)=>r.width);if(!b.length)return null;const x=Math.min(...b.map((r)=>r.left))-14,y=Math.min(...b.map((r)=>r.top))-14;return{x:Math.max(0,x+scrollX),y:Math.max(0,y+scrollY),width:Math.max(...b.map((r)=>r.right))+14-Math.max(0,x),height:Math.max(...b.map((r)=>r.bottom))+14-Math.max(0,y)}})()`);
     if (!clip) throw new Error("nothing rendered");
     if (item.id.startsWith("history-preparation-")) {
@@ -216,14 +256,17 @@ async function shoot(item) {
     if (item.id === "attribution-hover-none" && !(await run(`document.querySelector(".hint-bubble").textContent.includes("—")`))) {
       throw new Error("hovered model has a price");
     }
-    if (check) return;
+    if (check && !t5) return;
     if (clip.y + clip.height > 1700) await size(Math.ceil(clip.y + clip.height));
     // 合成器偶尔交出没画完的一帧：连拍到两张相同才算数。
     let last = null;
     for (let tries = 0; tries < 20; tries += 1) {
       const { data } = await call("Page.captureScreenshot", { format: "png", clip: { ...clip, scale: 1 } });
       if (data === last) {
-        writeFileSync(join(out, `${item.id}.png`), paletted(Buffer.from(data, "base64")));
+        const png = paletted(Buffer.from(data, "base64"));
+        const filename = join(out, `${item.id}.png`);
+        if (check && !png.equals(readFileSync(filename))) throw new Error("rendered PNG differs from the recorded specimen");
+        if (!check) writeFileSync(filename, png);
         return;
       }
       last = data;
@@ -236,10 +279,11 @@ async function shoot(item) {
 }
 
 if (!check) mkdirSync(out, { recursive: true });
-const queue = (round?.cases ?? MENUBAR_CASES).filter((item) => !only || only.test(item.id));
+const queue = (t5 ? T5_MENUBAR_CASES : round?.cases ?? MENUBAR_CASES).filter((item) => !only || only.test(item.id));
 const total = queue.length;
+if (t5 && !total) problems.push("no matching T5 cases");
 await Promise.all(
-  Array.from({ length: 4 }, async () => {
+  Array.from({ length: t5 ? 1 : 4 }, async () => {
     for (let item = queue.shift(); item; item = queue.shift()) await shoot(item).catch((error) => problems.push(`${item.id}: ${error.message}`));
   }),
 );

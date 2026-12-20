@@ -26,6 +26,17 @@ test("Provider credential health checks use the localized provider term", () => 
   assert.equal(catalogs.en.status.checks.provider_credential_authentication, "Provider credential decryption");
 });
 
+test("Provider picker owns the list and confirmation labels in both languages", () => {
+  for (const [lang, expected] of [
+    ["zh", ["服务商", "当前", "切换到"]],
+    ["en", ["Providers", "Current", "Switch to"]],
+  ]) {
+    const { providers, confirmCurrent, switchTo } = catalogs[lang].picker;
+    assert.deepEqual([providers, confirmCurrent, switchTo], expected);
+    assert.equal(catalogs[lang].footer, undefined);
+  }
+});
+
 // English takes a singular for one; Chinese reads the same at one and two.
 const countCopy = [
   [(d) => d.money.partial, "1 call is not in this amount", "2 calls are not in this amount"],

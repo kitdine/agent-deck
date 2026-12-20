@@ -322,7 +322,29 @@ export const MENUBAR_PAGES = [
 ];
 
 export const MENUBAR_CASES = MENUBAR_PAGES.flatMap((item) => item.groups.flatMap((group) => group.cases.map((entry) => ({ frame: "panel", page: item.id, group: group.title, ...entry }))));
-export const menubarCase = (id) => MENUBAR_CASES.find((item) => item.id === id);
+
+const healthEntry = ["click", ".health-entry"];
+const healthBack = ["click", ".detail-head button"];
+const agyCard = ".quota-client[data-client='antigravity']";
+const t5Case = (id, q, act = []) => ({ id: `t5-${id}`, q, act, frame: "window" });
+export const T5_MENUBAR_CASES = [
+  t5Case("main-zh-dark", { tab: "usage", health: "combined" }, [
+    healthEntry, ["expect", ".detail-head"], healthBack,
+    pickerEntry, ["expect", ".provider-switch-picker"], ["click", ".psp-back"],
+    ["expect", ".popover:not(:has(.provider-switch-picker)) .health-entry"], ["click", ".menubar-item"], ["click", ".menubar-item"],
+  ]),
+  t5Case("health-en-light", { lang: "en", theme: "light", health: "combined", tab: "usage" }, [healthEntry]),
+  t5Case("refresh-en-dark", { lang: "en", refresh: "failed", tab: "usage" }),
+  t5Case("agy-en-light", { lang: "en", theme: "light", agy: "confirmed", client: "antigravity", tab: "quota" }, [["scroll", agyCard]]),
+  t5Case("agy-zh-light", { theme: "light", agy: "retained", client: "antigravity", tab: "quota", width: "280" }, [["scroll", agyCard]]),
+  ...[["en", "dark"], ["zh", "light"]].map(([lang, theme]) =>
+    t5Case(`picker-${lang}-${theme}`, { lang, theme, tab: "usage" }, [
+      pickerEntry, ["input", pickerSearch, "sharedworkspace"], ["click", '[data-picker-row="option"]'],
+      ["expect", "[data-picker-confirmation]"],
+    ])),
+];
+
+export const menubarCase = (id) => T5_MENUBAR_CASES.find((item) => item.id === id) ?? MENUBAR_CASES.find((item) => item.id === id);
 export const caseQuery = (item) => `?${new URLSearchParams({ case: item.id, lang: "zh", theme: "dark", width: "420", ...item.q })}`;
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

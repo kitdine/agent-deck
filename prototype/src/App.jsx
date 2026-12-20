@@ -89,7 +89,7 @@ export function App() {
   const stage = useStagePrefs();
   const scan = useScanScenario();
   const serving = useServingScenario();
-  const { lang, theme, state, width, quota, money, refresh, health, anchor } = stage;
+  const { lang, theme, state, quota, money, refresh, health, anchor } = stage;
   const dict = catalogs[lang];
   const params = new URLSearchParams(window.location.search);
   const agy = agyScenario();
@@ -195,7 +195,6 @@ export function App() {
             money={money}
             refreshScenario={refresh}
             healthRecovery={health}
-            width={width}
             scan={scan.enabled && !serving.enabled ? scan : null}
             serving={serving.enabled ? serving : null}
             onClientChange={setClient}

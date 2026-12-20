@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
-import { Popover, moneyView } from "./Popover.jsx";
+import { POPOVER_WIDTH, Popover, moneyView } from "./Popover.jsx";
 import { moneyStatus, moneyText } from "./money.js";
 import "./pricingSpecimens.css";
 
@@ -20,7 +20,6 @@ export function PricingSpecimens() {
   const query = new URLSearchParams(window.location.search);
   const lang = query.get("lang") === "en" ? "en" : "zh";
   const theme = query.get("theme") === "light" ? "light" : "dark";
-  const width = query.get("width") === "280" ? "280" : "420";
   const board = useRef(null);
   useLayoutEffect(() => {
     const root = board.current;
@@ -32,9 +31,9 @@ export function PricingSpecimens() {
   return (
     <main className="pricing-specimens" data-theme={theme} ref={board} lang={lang === "zh" ? "zh-Hans" : "en"}>
       {COLUMNS.map((money) => (
-        <section key={money} data-money={money} style={{ width: `${width}px` }}>
+        <section key={money} data-money={money} style={{ width: `${POPOVER_WIDTH}px` }}>
           <MenuBarItem money={money} lang={lang} theme={theme} />
-          <Popover lang={lang} width={width} money={money} initialTab="breakdown" embedded />
+          <Popover lang={lang} money={money} initialTab="breakdown" embedded />
         </section>
       ))}
     </main>

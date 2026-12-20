@@ -367,7 +367,7 @@ a:focus-visible {
   position: relative;
   display: flex;
   flex-direction: column;
-  /* 420 是常规宽度；280 是实现里 AGENTDECK_TEST_WIDTH 的窄边界，由舞台的宽度开关切换 */
+  /* Popover 和独立载入占位共享固定宽度。 */
   width: var(--popover-w, 420px);
   height: 760px;
   margin-top: 10px;
@@ -1684,9 +1684,12 @@ button.hint-icon {
 
 /* ------------------------------------------------------------ 提示条 / 底栏 */
 
-.provider-usage > footer {
+.health-footer {
   position: relative;
+  display: flex;
+  justify-content: flex-end;
   flex: 0 0 auto;
+  min-height: 38px;
   border-top: 1px solid var(--line-soft);
   border-radius: 0 0 var(--radius-lg) var(--radius-lg);
   background: var(--surface);
@@ -1700,7 +1703,6 @@ button.hint-icon {
   justify-content: center;
   width: 34px;
   border: 0;
-  border-left: 1px solid var(--line-soft);
   border-radius: 0 0 var(--radius-lg) 0;
   background: transparent;
   color: var(--dim);
@@ -1726,34 +1728,8 @@ button.hint-icon {
   background: var(--bad);
 }
 
-.footer-main {
-  position: relative;
-  display: flex;
-}
-
 .provider-usage { display: contents; }
 .provider-usage[hidden] { display: none; }
-
-.provider-summary {
-  display: flex;
-  flex: 1 1 auto;
-  gap: 8px;
-  align-items: center;
-  min-width: 0;
-  min-height: 38px;
-  padding: 0 12px;
-}
-
-.popover.narrow .provider-summary > span { display: none; }
-.provider-summary > span { color: var(--dim); font-size: 11px; }
-.provider-summary > strong {
-  min-width: 0;
-  font-size: 11px;
-  font-weight: 560;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 
 .unavailable {
   display: flex;
