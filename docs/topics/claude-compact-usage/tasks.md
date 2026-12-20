@@ -23,7 +23,7 @@ updated: 2026-12-19
 
 | Task | Dev | Review |
 | --- | --- | --- |
-| 1. `model-call-parser` | [ ] | [ ] |
+| 1. `model-call-parser` | [x] | [x] |
 | 2. `model-call-discovery` | [ ] | [ ] |
 | 3. `claude-request-index` | [ ] | [ ] |
 | 4. `compact-admission` | [ ] | [ ] |
