@@ -54,7 +54,7 @@ protocol UpdaterControlling: AnyObject {
 
 @MainActor
 protocol UpdaterControllerFactory {
-	func makeController() -> any UpdaterControlling
+	func makeController(userDriverDelegate: AnyObject?) -> any UpdaterControlling
 }
 
 /// Bridges KVO notifications for the five observed `SPUUpdater` properties onto
@@ -125,15 +125,83 @@ enum UpdaterKVOBridge {
 	}
 }
 
+/// Bridges Sparkle's `SPUStandardUserDriverDelegate` gentle-reminder callbacks
+/// into `AppUpdater` without creating a retain cycle (`SPUStandardUpdaterController`
+/// holds `userDriverDelegate` weakly, while `AppUpdater` retains this bridge).
+private final class AppUpdaterUserDriverDelegate: NSObject, SPUStandardUserDriverDelegate, @unchecked Sendable {
+	@MainActor weak var owner: AppUpdater?
+
+	var supportsGentleScheduledUpdateReminders: Bool {
+		MainActor.assumeIsolated {
+			owner?.supportsGentleScheduledUpdateReminders ?? true
+		}
+	}
+
+	func standardUserDriverShouldHandleShowingScheduledUpdate(
+		_ update: SUAppcastItem,
+		andInImmediateFocus immediateFocus: Bool
+	) -> Bool {
+		MainActor.assumeIsolated {
+			owner?.shouldHandleShowingScheduledUpdate(inImmediateFocus: immediateFocus) ?? immediateFocus
+		}
+	}
+
+	func standardUserDriverWillHandleShowingUpdate(
+		_ handleShowingUpdate: Bool,
+		forUpdate update: SUAppcastItem,
+		state: SPUUserUpdateState
+	) {
+		if Thread.isMainThread {
+			MainActor.assumeIsolated {
+				owner?.willHandleShowingUpdate(handleShowingUpdate: handleShowingUpdate)
+			}
+		} else {
+			DispatchQueue.main.async {
+				MainActor.assumeIsolated {
+					self.owner?.willHandleShowingUpdate(handleShowingUpdate: handleShowingUpdate)
+				}
+			}
+		}
+	}
+
+	func standardUserDriverDidReceiveUserAttention(forUpdate update: SUAppcastItem) {
+		if Thread.isMainThread {
+			MainActor.assumeIsolated {
+				owner?.didReceiveUserAttentionForUpdate()
+			}
+		} else {
+			DispatchQueue.main.async {
+				MainActor.assumeIsolated {
+					self.owner?.didReceiveUserAttentionForUpdate()
+				}
+			}
+		}
+	}
+
+	func standardUserDriverWillFinishUpdateSession() {
+		if Thread.isMainThread {
+			MainActor.assumeIsolated {
+				owner?.willFinishUpdateSession()
+			}
+		} else {
+			DispatchQueue.main.async {
+				MainActor.assumeIsolated {
+					self.owner?.willFinishUpdateSession()
+				}
+			}
+		}
+	}
+}
+
 @MainActor
 private final class SparkleUpdaterController: UpdaterControlling {
 	private let controller: SPUStandardUpdaterController
 
-	init() {
+	init(userDriverDelegate: (any SPUStandardUserDriverDelegate)?) {
 		controller = SPUStandardUpdaterController(
 			startingUpdater: true,
 			updaterDelegate: nil,
-			userDriverDelegate: nil
+			userDriverDelegate: userDriverDelegate
 		)
 	}
 
@@ -180,8 +248,13 @@ private final class SparkleUpdaterController: UpdaterControlling {
 
 @MainActor
 struct SparkleUpdaterControllerFactory: UpdaterControllerFactory {
-	func makeController() -> any UpdaterControlling {
-		SparkleUpdaterController()
+	func makeController(userDriverDelegate: AnyObject?) -> any UpdaterControlling {
+		let typedDelegate = userDriverDelegate as? any SPUStandardUserDriverDelegate
+		precondition(
+			userDriverDelegate == nil || typedDelegate != nil,
+			"SparkleUpdaterControllerFactory requires an SPUStandardUserDriverDelegate"
+		)
+		return SparkleUpdaterController(userDriverDelegate: typedDelegate)
 	}
 }
 
@@ -224,6 +297,12 @@ final class AppUpdater {
 
 	@ObservationIgnored private let controller: (any UpdaterControlling)?
 	@ObservationIgnored private var observationToken: UpdaterObservationToken?
+	@ObservationIgnored private var userDriverDelegate: AppUpdaterUserDriverDelegate?
+
+	/// True when a scheduled background check found an update that Sparkle did
+	/// not immediately focus (gentle reminder). Reset once the user sees the
+	/// update window or the update session finishes.
+	private(set) var hasPendingUpdate = false
 
 	var isAvailable: Bool {
 		controller != nil
@@ -291,10 +370,14 @@ final class AppUpdater {
 		) else {
 			controller = nil
 			observationToken = nil
+			userDriverDelegate = nil
 			return
 		}
-		let created = factory.makeController()
+		let driverDelegate = AppUpdaterUserDriverDelegate()
+		let created = factory.makeController(userDriverDelegate: driverDelegate)
 		controller = created
+		userDriverDelegate = driverDelegate
+		driverDelegate.owner = self
 		observationToken = created.observeChanges { [weak self] property in
 			self?.notifyChange(for: property)
 		}
@@ -302,6 +385,28 @@ final class AppUpdater {
 
 	func checkForUpdates() {
 		controller?.checkForUpdates()
+	}
+
+	var supportsGentleScheduledUpdateReminders: Bool {
+		true
+	}
+
+	func shouldHandleShowingScheduledUpdate(inImmediateFocus immediateFocus: Bool) -> Bool {
+		immediateFocus
+	}
+
+	func willHandleShowingUpdate(handleShowingUpdate: Bool) {
+		if !handleShowingUpdate {
+			hasPendingUpdate = true
+		}
+	}
+
+	func didReceiveUserAttentionForUpdate() {
+		hasPendingUpdate = false
+	}
+
+	func willFinishUpdateSession() {
+		hasPendingUpdate = false
 	}
 
 	private func notifyChange(for property: UpdaterObservedProperty) {

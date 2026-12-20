@@ -258,10 +258,35 @@ final class DesktopCopyTests: XCTestCase {
 		}
 	}
 
-	/// The version withdrew the update check entirely, so no shipped string may
-	/// offer one. "Updated <relative>" is freshness, not an update check, which
-	/// is why the assertion names phrases rather than the word.
+	func testAppUpdateMenuCopyMatchesReviewedEnglishAndChinese() throws {
+		let expected: [String: [String: String]] = [
+			"en": [
+				DesktopCopy.menuCheckForUpdates: "Check for Updates…",
+				DesktopCopy.menuUpdateAvailable: "Update Available…",
+			],
+			"zh-Hans": [
+				DesktopCopy.menuCheckForUpdates: "检查更新…",
+				DesktopCopy.menuUpdateAvailable: "有可用更新…",
+			],
+		]
+		for (language, values) in expected {
+			let localized = try bundle(language)
+			for (key, value) in values {
+				XCTAssertEqual(localized.localizedString(forKey: key, value: nil, table: nil), value)
+			}
+		}
+	}
+
+	/// Only the approved T6 app-update keys may offer an update check; every
+	/// other shipped string remains forbidden from advertising one.
+	/// "Updated <relative>" is freshness, not an update check, which is why the
+	/// assertion names phrases rather than the word.
 	func testNoStringOffersAnUpdateCheck() throws {
+		let allowedUpdateKeys: Set<String> = [
+			DesktopCopy.menuCheckForUpdates,
+			DesktopCopy.menuUpdateAvailable,
+		]
+		XCTAssertTrue(allowedUpdateKeys.isSubset(of: Set(DesktopCopy.allKeys)))
 		let forbidden = [
 			"check for update", "checking for update", "latest version",
 			"new version", "release page", "download page",
@@ -269,7 +294,7 @@ final class DesktopCopyTests: XCTestCase {
 		]
 		for identifier in ["en", "zh-Hans"] {
 			let localized = try bundle(identifier)
-			for key in DesktopCopy.allKeys {
+			for key in DesktopCopy.allKeys where !allowedUpdateKeys.contains(key) {
 				let value = localized.localizedString(forKey: key, value: key, table: nil).lowercased()
 				for phrase in forbidden {
 					XCTAssertFalse(value.contains(phrase), "\(key) offers an update check in \(identifier)")

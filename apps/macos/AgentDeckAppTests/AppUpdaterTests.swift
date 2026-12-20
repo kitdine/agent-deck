@@ -68,7 +68,7 @@ private final class SpyUpdaterControllerFactory: UpdaterControllerFactory {
 	private(set) var creationCount = 0
 	private(set) var lastCreated: StubUpdaterController?
 
-	func makeController() -> any UpdaterControlling {
+	func makeController(userDriverDelegate: AnyObject?) -> any UpdaterControlling {
 		creationCount += 1
 		let controller = StubUpdaterController()
 		lastCreated = controller

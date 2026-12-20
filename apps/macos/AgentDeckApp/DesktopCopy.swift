@@ -554,6 +554,8 @@ enum DesktopCopy {
 	// Menu-bar item menu.
 	static let menuShows = "Menu bar shows"
 	static let menuSettings = "Settings…"
+	static let menuCheckForUpdates = "Check for Updates…"
+	static let menuUpdateAvailable = "Update Available…"
 	static let menuAbout = "About AgentDeck"
 	static let menuQuit = "Quit AgentDeck"
 
@@ -1058,7 +1060,7 @@ enum DesktopCopy {
 		pickerConfirm, pickerClose, pickerRequested, pickerNoMatches,
 		pickerOnlyUnavailable, pickerUnconfirmedDetail, pickerSwitchingTo, pickerReadingRoute,
 		reasonWrapperNotConfigured, reasonAlreadySelected, reasonUnknown,
-		menuShows, menuSettings, menuAbout, menuQuit,
+		menuShows, menuSettings, menuCheckForUpdates, menuUpdateAvailable, menuAbout, menuQuit,
 		settingsTitle, settingsGroupGeneral, settingsGroupMenuBar,
 		settingsLoginItem, settingsLoginItemNote, settingsLoginItemRefused,
 		settingsLoginItemApproval, settingsAutomaticUpdate,
