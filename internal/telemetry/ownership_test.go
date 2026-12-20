@@ -2,6 +2,9 @@ package telemetry
 
 import (
 	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -78,20 +81,28 @@ func insertJSONLEvent(t *testing.T, database *store.Store, thread, key string) {
 }
 
 func TestBackgroundConversationSettlesOnceAndSurvivesRepeatedPasses(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	database, _ := openStore(t)
 	importRecords(t, database, exportBody(codexResource, completed("bg-1", "1000", "10"), completed("bg-1", "2000", "20")))
 	if o := ownershipOf(t, database, "bg-1"); o.states["pending"] != 2 || o.otelEvents != 0 {
 		t.Fatalf("supported observations not pending: %+v", o)
 	}
-	// Too young, and no inventory after receipt: nothing is counted.
-	settle(t, database, receivedAt.Add(time.Minute))
-	recordInventory(t, database, "before", receivedAt.Add(-time.Minute))
-	settle(t, database, receivedAt.Add(time.Hour))
-	if o := ownershipOf(t, database, "bg-1"); o.otelEvents != 0 || o.markers != 0 {
-		t.Fatalf("counted before settle conditions held: %+v", o)
+	checkPending := func(now time.Time) {
+		t.Helper()
+		if got := settle(t, database, now); got != (store.TelemetrySettleResult{}) {
+			t.Fatalf("premature settlement: %+v", got)
+		}
+		assertOwnership(t, database, "bg-1", ownership{states: map[string]int{"pending": 2}})
 	}
-	recordInventory(t, database, "after", receivedAt.Add(5*time.Minute))
-	if result := settle(t, database, receivedAt.Add(SettleAfter)); !result.Changed || result.Owned != 2 {
+	eligible := receivedAt.Add(SettleAfter)
+	checkPending(eligible)
+	recordInventory(t, database, "before", receivedAt.Add(-time.Second))
+	checkPending(eligible)
+	recordInventory(t, database, "same", receivedAt)
+	checkPending(eligible)
+	recordInventory(t, database, "after", receivedAt.Add(time.Second))
+	checkPending(eligible.Add(-time.Second))
+	if result := settle(t, database, eligible); result != (store.TelemetrySettleResult{Changed: true, Owned: 2, Restored: 2}) {
 		t.Fatalf("settle result %+v", result)
 	}
 	want := ownership{otelEvents: 2, otelTokens: 3030, usageSessions: 1, markers: 1, states: map[string]int{"otel_owned": 2}}
@@ -276,5 +287,165 @@ func TestMeteringFollowsTheLastMeteredEventNotStreamEvents(t *testing.T) {
 	summary, _ := database.TelemetrySummary(context.Background())
 	if capability, _ := MeteringCapability(true, summary.LastSupportEntry, summary.LastReceivedAt != ""); capability != CapabilityReconciled {
 		t.Fatalf("a later unmetered startup event hid a supported producer: %s (%+v)", capability, summary)
+	}
+}
+
+const i3Conversation = "019a1234-abcd-7000-8000-000000000001"
+
+type i3Tokens struct {
+	input, cached, output, read, creation, write, write5m, write1h int
+}
+
+var i3Meter = i3Tokens{input: 13, cached: 3, output: 7, write: 2}
+
+type i3LedgerReader interface {
+	QueryRow(string, ...any) *sql.Row
+}
+
+func checkI3Ledger(t *testing.T, db i3LedgerReader, key, state, reason, event string, want i3Tokens) {
+	t.Helper()
+	var observations, events, links, markers int
+	if err := db.QueryRow(`SELECT
+ (SELECT count(*) FROM telemetry_observations WHERE observation_key=? AND thread_id=? AND state=? AND reason=?),
+ (SELECT count(*) FROM usage_events),(SELECT count(*) FROM telemetry_contributions),(SELECT count(*) FROM telemetry_sessions)`, key, i3Conversation, state, reason).Scan(&observations, &events, &links, &markers); err != nil {
+		t.Fatal(err)
+	}
+	var got i3Tokens
+	wantEvents, wantLinks := 0, 0
+	if event != "" {
+		wantEvents = 1
+		if err := db.QueryRow(`SELECT input_tokens,cached_input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,cache_write_tokens,cache_write_5m_tokens,cache_write_1h_tokens
+ FROM usage_events WHERE event_key=? AND client='codex' AND session_id=? AND model='gpt-5.6-terra' AND substr(event_at,1,10)='2026-10-29'`, event, i3Conversation).Scan(&got.input, &got.cached, &got.output, &got.read, &got.creation, &got.write, &got.write5m, &got.write1h); err != nil {
+			t.Fatalf("event %q: %v", event, err)
+		}
+	}
+	if state == "otel_owned" {
+		wantLinks = 1
+		var matched int
+		if err := db.QueryRow(`SELECT count(*) FROM telemetry_contributions WHERE observation_key=? AND event_key=? AND EXISTS (SELECT 1 FROM telemetry_sessions WHERE client='codex' AND session_id=? AND source_kind='codex-otel-background')`, key, event, i3Conversation).Scan(&matched); err != nil || matched != 1 {
+			t.Fatalf("link/marker match=%d err=%v", matched, err)
+		}
+	}
+	if observations != 1 || events != wantEvents || links != wantLinks || markers != wantLinks || got != want {
+		t.Fatalf("want %s/%s event=%q tokens=%+v; observations=%d events=%d links=%d markers=%d tokens=%+v", state, reason, event, want, observations, events, links, markers, got)
+	}
+	t.Logf("ledger: observation=%s %s/%s links=%d event=%q rows=%d net=%+v", key, state, reason, links, event, events, got)
+}
+
+func i3Counted(t *testing.T) (*store.Store, string, string) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	db, root := openStore(t)
+	attrs := completed(i3Conversation, "13", "7")
+	for j, a := range attrs {
+		if a.key == "cached_token_count" {
+			attrs[j] = i("cached_token_count", "3")
+		}
+	}
+	attrs = append(attrs, s("response.id", "resp-i3"), i("cache_write_token_count", "2"))
+	records, err := Decode([]byte(exportBody(codexResource, attrs)))
+	if err != nil || len(records) != 1 {
+		t.Fatalf("records=%d err=%v", len(records), err)
+	}
+	key := records[0].Key()
+	if _, err := Import(context.Background(), db, records, receivedAt); err != nil {
+		t.Fatal(err)
+	}
+	// Equality does not establish a post-reception inventory. Keep the
+	// observation unlinked until the next completed inventory.
+	recordInventory(t, db, "same", receivedAt)
+	if got := settle(t, db, receivedAt.Add(SettleAfter)); got != (store.TelemetrySettleResult{}) {
+		t.Fatalf("same instant: %+v", got)
+	}
+	checkI3Ledger(t, db.DB, key, "pending", "ownership_not_settled", "", i3Tokens{})
+	recordInventory(t, db, "inv", receivedAt.Add(time.Minute))
+	for _, want := range []store.TelemetrySettleResult{{Owned: 1, Restored: 1, Changed: true}, {}} {
+		if got := settle(t, db, receivedAt.Add(SettleAfter)); got != want {
+			t.Fatalf("settle=%+v want %+v", got, want)
+		}
+		checkI3Ledger(t, db.DB, key, "otel_owned", "no_jsonl_evidence", "otel:"+key, i3Meter)
+	}
+	return db, key, filepath.Join(root, "rollout-2026-10-29T11-23-10-"+i3Conversation+".jsonl")
+}
+
+func TestI3OwnershipCheckpointOnly(t *testing.T) {
+	db, key, _ := i3Counted(t)
+	// No canonical filename, saved thread or replacement event. Isolate the
+	// legacy client-blind session_id fallback. Remove the loss branch in task 3.
+	if _, err := db.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,thread_id) VALUES('claude.jsonl','i',0,0,'',?,'')`, i3Conversation); err != nil {
+		t.Fatal(err)
+	}
+	got := settle(t, db, receivedAt.Add(2*time.Hour))
+	if got == (store.TelemetrySettleResult{Retracted: 1, Changed: true}) {
+		t.Log("legacy counterexample: checkpoint alone lost counted usage without replacement")
+		checkI3Ledger(t, db.DB, key, "jsonl_owned", "jsonl_evidence", "", i3Tokens{})
+		return
+	}
+	if got != (store.TelemetrySettleResult{}) {
+		t.Fatalf("unexpected checkpoint result %+v", got)
+	}
+	checkI3Ledger(t, db.DB, key, "otel_owned", "no_jsonl_evidence", "otel:"+key, i3Meter)
+}
+
+func i3Takeover(t *testing.T) (*store.Store, string, string) {
+	t.Helper()
+	db, key, path := i3Counted(t)
+	if err := os.WriteFile(path, []byte(`{"response_id":"resp-i3"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.DB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id) VALUES(?,'i',0,0,'',?)`, path, i3Conversation); err != nil {
+		t.Fatal(err)
+	}
+	// Same response, execution, model, timestamp and all eight token columns.
+	if _, err = tx.Exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,cached_input_tokens,output_tokens,cache_write_tokens,source_path,source_offset)
+ VALUES('jsonl:resp-i3','codex',?,'resp-i3','2026-10-29T11:23:10Z','gpt-5.6-terra',13,3,7,2,?,0)`, i3Conversation, path); err != nil {
+		t.Fatal(err)
+	}
+	checkI3Ledger(t, tx, key, "jsonl_owned", "jsonl_evidence", "jsonl:resp-i3", i3Meter)
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return db, key, path
+}
+func TestI3OwnershipEqualTakeover(t *testing.T) {
+	db, key, _ := i3Takeover(t)
+	checkI3Ledger(t, db.DB, key, "jsonl_owned", "jsonl_evidence", "jsonl:resp-i3", i3Meter)
+	if got := settle(t, db, receivedAt.Add(2*time.Hour)); got != (store.TelemetrySettleResult{}) {
+		t.Fatal(got)
+	}
+	checkI3Ledger(t, db.DB, key, "jsonl_owned", "jsonl_evidence", "jsonl:resp-i3", i3Meter)
+}
+
+func TestI3OwnershipIncompleteCountsCorrection(t *testing.T) {
+	db, key, _ := i3Counted(t)
+	// Simulate a legacy contribution whose underlying observation lacks output.
+	if _, err := db.DB.Exec("UPDATE telemetry_observations SET output_tokens=NULL WHERE observation_key=?", key); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []store.TelemetrySettleResult{{Retracted: 1, Changed: true}, {}} {
+		if got := settle(t, db, receivedAt.Add(2*time.Hour)); got != want {
+			t.Fatalf("correction=%+v want %+v", got, want)
+		}
+		checkI3Ledger(t, db.DB, key, "capture_only", "token_components_missing", "", i3Tokens{})
+	}
+}
+
+func TestI3OwnershipMissingSourceRetainsUsage(t *testing.T) {
+	db, key, path := i3Takeover(t)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	// Settlement sees the retained fact after the file disappears. The scan
+	// that discovers missing sources is covered separately in internal/usage.
+	for range 2 {
+		if got := settle(t, db, receivedAt.Add(2*time.Hour)); got != (store.TelemetrySettleResult{}) {
+			t.Fatal(got)
+		}
+		checkI3Ledger(t, db.DB, key, "jsonl_owned", "jsonl_evidence", "jsonl:resp-i3", i3Meter)
 	}
 }
