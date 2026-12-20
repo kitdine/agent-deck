@@ -40,7 +40,7 @@ CLI 不提供更新命令，也没有新的终端输出（[需求](requirements.
 | 3. `update-menu-entry` | [x] | [x] |
 | 4. `update-settings-group` | [ ] | [ ] |
 | 5. `release-packaging` | [ ] | [ ] |
-| 6. `appcast-publishing` | [ ] | [ ] |
+| 6. `appcast-publishing` | [x] | [x] |
 | 7. `cask-auto-updates` | [x] | [x] |
 | 8. `update-acceptance` | [ ] | [ ] |
 
