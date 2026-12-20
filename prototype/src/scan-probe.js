@@ -53,6 +53,7 @@ export function runScanProbe() {
       await phase("waiting");
       check("unknown totals do not display fictitious count", !q(".scan-domain-counts") && !q("[data-scan-status]").textContent.includes("%"));
       if (q("[data-scan-prior]").checked) { click("[data-scan-prior]"); await settle(); }
+      check("loading panel is 420 pt", q(".popover").getBoundingClientRect().width === 420);
       check("first use shows loading without fabricated data cards", !q(".hero") && q(".popover").dataset.scanSnapshot === "none");
       await phase("importing");
       check("source counts represent committed work", /640/.test(q("[data-scan-status]").textContent));
@@ -76,7 +77,7 @@ export function runScanProbe() {
       q("[data-scan-phase]").focus(); const focus = document.activeElement;
       await phase("failed");
       check("stage updates do not move focus", document.activeElement === focus);
-      check("progress text fits narrow card", [...q("[data-scan-status]").querySelectorAll("p,strong,b,small")].every((e) => e.scrollWidth <= e.clientWidth + 1));
+      check("progress text fits available card width", [...q("[data-scan-status]").querySelectorAll("p,strong,b,small")].every((e) => e.scrollWidth <= e.clientWidth + 1));
     }
     window.scanProbeResult = { results, passed: results.filter((r) => r.pass).length, failed: results.filter((r) => !r.pass) };
   };

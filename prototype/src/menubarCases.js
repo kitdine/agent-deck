@@ -1,4 +1,4 @@
-// 菜单栏面板的条件总览（?surface=cases）。每个条件一个稳定 id，同时是 specimens/v080-menubar 里的文件名。
+// 菜单栏面板的条件总览（?surface=cases）。每个条件一个稳定 id，旧链接由下方别名表解析。
 // q 是页面参数，缺省为中文、深色、420；act 是打开后自动做的几步（见 runSteps）；frame 说明截哪一块：
 // panel 为整个面板（收起节律、不滚动），window 为真实高度的面板，menubar 连同菜单栏图标，board 为四列金额标本。
 const one = (id, title, q = {}, extra = {}) => ({ id, title, q, ...extra });
@@ -9,8 +9,8 @@ const matrix = (page, base = {}) =>
 const looks = (page, base = {}) => [
   one(`${page}-light`, "浅色", { ...base, theme: "light" }),
   one(`${page}-en`, "英文", { ...base, lang: "en" }),
-  one(`${page}-280`, "280", { ...base, width: "280" }),
-  one(`${page}-280-light-en`, "280 · 浅色英文", { ...base, width: "280", theme: "light", lang: "en" }),
+  ...(["header", "usage", "sessions"].includes(page) ? [one(`${page}-default`, "默认", base)] : []),
+  one(`${page}-light-en`, "浅色英文", { ...base, theme: "light", lang: "en" }),
 ];
 const reads = (page, base = {}) => [
   one(`${page}-first-read`, "首次读取中", { ...base, scan: "importing", prior: "0" }),
@@ -42,10 +42,10 @@ export const MENUBAR_PAGES = [
       one("header-hover-scan", "悬停细线", { scan: "importing", hint: "scan" }, { frame: "menubar" }),
       one("history-preparation-zh", "后台整理历史记录", { serving: "history", theme: "light" }),
       one("history-preparation-zh-30", "后台整理 · 30 天等待", { serving: "history", period: "30d", theme: "light" }),
-      one("history-preparation-en", "后台整理 · 英文窄面板", { serving: "history", period: "30d", lang: "en", width: "280" }),
+      one("history-preparation-en", "后台整理 · 英文", { serving: "history", period: "30d", lang: "en" }),
       one("history-preparation-unknown", "尚未确定文件总数", { serving: "history-checking", period: "7d" }),
       one("history-preparation-independent", "保留独立会话告警", { serving: "history", period: "30d", auxMenu: "defaultUnknown" }),
-      one("history-preparation-picker", "后台整理时查看 Provider", { serving: "history", lang: "en", width: "280" }, { act: [pickerEntry] }),
+      one("history-preparation-picker", "后台整理时查看 Provider", { serving: "history", lang: "en" }, { act: [pickerEntry] }),
       one("history-preparation-failed", "后台整理失败", { serving: "history-failed", period: "7d" }),
       one("history-preparation-ready", "历史窗口已就绪", { serving: "rebuilding", period: "7d" }),
       one("history-preparation-ready-all-empty", "历史已就绪 · 全部为零", { serving: "rebuilding", state: "empty", period: "30d" }),
@@ -73,10 +73,10 @@ export const MENUBAR_PAGES = [
       one("provider-switch-only-unavailable", "只有不可用项", { providerSwitch: "only-unavailable" }, { act: [pickerEntry] }),
       one("provider-switch-schema", "数据库版本过新", { state: "schema" }, { act: [pickerEntry] }),
       one("provider-switch-no-snapshot", "尚无可用快照", { state: "unavailable" }),
-      ["280", "420"].flatMap((width) => ["light", "dark"].flatMap((theme) => ["zh", "en"].map((lang) =>
-        one(`provider-switch-confirm-${width}-${theme}-${lang}`, `长目标确认 · ${width} · ${theme} · ${lang}`, { width, theme, lang }, { act: [
+      ["light", "dark"].flatMap((theme) => ["zh", "en"].map((lang) =>
+        one(`provider-switch-confirm-420-${theme}-${lang}`, `长目标确认 · 420 · ${theme} · ${lang}`, { theme, lang }, { act: [
           pickerEntry, ["input", pickerSearch, "sharedworkspace"], ["click", '[data-picker-row="option"]'],
-        ] })))),
+        ] }))),
     ]],
     ["操作与读回", [
       ["progress", "pending-readback", "failed", "indeterminate", "indeterminate-read"].map((scenario) =>
@@ -100,7 +100,6 @@ export const MENUBAR_PAGES = [
         one(`notice-${health.toLowerCase()}`, ["旧版锁", "占用者未知", "扩展清单过期", "发现失败", "同步未完成", "多项"][index], { quota: "unifiedReal", health })),
       one("notice-schema", "数据库版本过新", { quota: "unifiedReal", state: "schema" }),
       one("notice-refresh-failed", "刷新失败", { quota: "unifiedReal", refresh: "failed" }),
-      one("notice-280", "280", { quota: "unifiedReal", health: "combined", width: "280" }),
     ]],
     ["价目表时效（codex-auto-review-pricing 候选）", [
       one("notice-price-stale", "过期 · 只点小点，不出横条", { quota: "unifiedReal", health: "priceStale" }),
@@ -113,7 +112,7 @@ export const MENUBAR_PAGES = [
       one("health-price-time-missing", "健康页 · 时刻缺失（原型参照：恢复已有发布，随后刷新失败）", { quota: "unifiedReal", health: "priceTimeMissing", refresh: "failed" }, { act: [["click", ".health-entry", 0], ["blur"]] }),
       one("health-price-time-future", "健康页 · 时刻晚于本机", { quota: "unifiedReal", health: "priceTimeFuture" }, { act: [["click", ".health-entry", 0], ["blur"]] }),
       one("health-price-current", "健康页 · 更新成功后恢复正常", { quota: "unifiedReal", health: "priceCurrent" }, { act: [["click", ".health-entry", 0], ["blur"]] }),
-      one("health-price-stale-en-280", "健康页 · 过期 · English · 280", { quota: "unifiedReal", health: "priceStale", lang: "en", width: "280" }, { act: [["click", ".health-entry", 0], ["blur"]] }),
+      one("health-price-stale-en", "健康页 · 过期 · English", { quota: "unifiedReal", health: "priceStale", lang: "en" }, { act: [["click", ".health-entry", 0], ["blur"]] }),
       one("health-price-time-missing-failed", "健康页 · 时刻缺失且上次更新失败（失败在上一年；原型参照：恢复已有发布，随后刷新失败）", { quota: "unifiedReal", health: "priceTimeMissingFailed", refresh: "failed" }, { act: [["click", ".health-entry", 0], ["blur"]] }),
       one("health-price-time-future-failed", "健康页 · 首次出现时刻晚于本机且上次更新失败", { quota: "unifiedReal", health: "priceTimeFutureFailed" }, { act: [["click", ".health-entry", 0], ["blur"]] }),
       one("health-price-failed-no-time", "健康页 · 不满 1 天 · 失败记录没有时刻", { quota: "unifiedReal", health: "priceFailedNoTime" }, { act: [["click", ".health-entry", 0], ["blur"]] }),
@@ -136,8 +135,7 @@ export const MENUBAR_PAGES = [
     ["位置", [
       one("reset-right", "向左弹出", { quota: "resetDetails", flyout: "codex", anchor: "right" }, { frame: "window" }),
       one("reset-left", "向右弹出", { quota: "resetDetails", flyout: "codex", anchor: "left" }, { frame: "window" }),
-      one("reset-280-side", "280 · 侧面", { quota: "resetDetails", flyout: "codex", anchor: "right", width: "280" }, { frame: "window" }),
-      one("reset-280-over", "280 · 盖在面板上", { quota: "resetDetails", flyout: "codex", width: "280" }, { frame: "window", viewportWidth: 320 }),
+      one("reset-overlay", "盖在面板上", { quota: "resetDetails", flyout: "codex" }, { frame: "window", viewportWidth: 460 }),
     ]],
     ["外观", [
       one("reset-light", "浅色", { quota: "resetDetails", flyout: "codex", anchor: "right", theme: "light" }, { frame: "window" }),
@@ -149,7 +147,6 @@ export const MENUBAR_PAGES = [
     ["金额", [["partial", "split", "none"].map((money, index) => one(`usage-money-${money}`, ["≈ 部分", "一端没有", "都没有"][index], { money }))]],
     ["节律", [
       one("usage-rhythm", "整块", {}, END),
-      one("usage-rhythm-280", "280", { width: "280" }, END),
       one("usage-rhythm-light", "浅色", { theme: "light" }, END),
       one("usage-rhythm-collapsed", "两张图都收起", {}, { act: [["click", ".rhythm-toggle", 0], ["click", ".rhythm-toggle", 1], ["blur"], ["scroll", "end"]], frame: "window" }),
       [["active", "活跃"], ["busiest", "最忙"], ["quietest", "最闲"], ["peak-window", "高峰"], ["rhythm", "近 30 天"]].map(([hint, title]) =>
@@ -185,11 +182,10 @@ export const MENUBAR_PAGES = [
     ["悬停与焦点", [
       one("breakdown-hover-model", "悬停模型", { bd: "full", hint: "bd-0" }),
       one("breakdown-hover-client", "悬停客户端小计", { bd: "full", hint: "bd-client-claude" }),
-      one("breakdown-hover-280", "280 · 悬停模型", { bd: "full", hint: "bd-0", width: "280" }),
       one("breakdown-focus-model", "键盘聚焦", { bd: "full" }, focus('[data-hint="bd-0"]')),
     ]],
     ["状态", [one("breakdown-empty", "没有用量", { state: "empty" }), one("breakdown-missing", "数据不可用", { bd: "domainMissing" }), reads("breakdown", { bd: "full" })]],
-    ["外观", [looks("breakdown", { bd: "full" }), one("breakdown-280-open", "280 · 展开", { bd: "full", period: "30d", bdExpanded: "1", width: "280" }), one("breakdown-280-long", "280 · 超长名", { bd: "long", width: "280" }), one("breakdown-scroll-end", "滚到客户端小计", { bd: "full", period: "30d", bdExpanded: "1" }, { act: [["scroll", '[data-bd-card="clients"]']], frame: "window" })]],
+    ["外观", [looks("breakdown", { bd: "full" }), one("breakdown-scroll-end", "滚到客户端小计", { bd: "full", period: "30d", bdExpanded: "1" }, { act: [["scroll", '[data-bd-card="clients"]']], frame: "window" })]],
   ]),
   page("attribution", "归因", "attribution", [
     ["客户端 × 时段", [matrix("attribution", { bd: "full" })]],
@@ -201,7 +197,6 @@ export const MENUBAR_PAGES = [
       one("attribution-providers-tiers", "每个多档", { bd: "pTiers" }),
       one("attribution-providers-unknown", "未知最多，仍在最后", { bd: "pUnknown", client: "codex" }),
       one("attribution-providers-none", "一个没有价格", { bd: "pNone" }),
-      one("attribution-providers-280", "280 · 4 个", { bd: "p4", width: "280" }),
     ]],
     ["按模型", [
       one("attribution-models-1", "1 个", { bd: "m1" }),
@@ -238,18 +233,18 @@ export const MENUBAR_PAGES = [
       one("attribution-hover-none", "悬停没有价格的模型", { bd: "statuses", hint: "at-3" }),
       one("attribution-hover-mapped", "悬停按日期映射的模型", { bd: "mapped", period: "30d", hint: "at-2" }),
       one("attribution-hover-unproven", "悬停实际模型未确认的模型", { bd: "mappedNone", period: "30d", hint: "at-2" }),
-      one("attribution-hover-mapped-en", "悬停映射 · English · 280", { bd: "mapped", period: "30d", hint: "at-2", lang: "en", width: "280" }),
-      one("attribution-hover-mapped-multi-en", "悬停两段映射 · 1 call · 跨年 · English · 280", { bd: "mappedMulti", period: "30d", hint: "at-2", lang: "en", width: "280" }),
+      one("attribution-hover-mapped-en", "悬停映射 · English", { bd: "mapped", period: "30d", hint: "at-2", lang: "en" }),
+      one("attribution-hover-mapped-multi-en", "悬停两段映射 · 1 call · 跨年 · English", { bd: "mappedMulti", period: "30d", hint: "at-2", lang: "en" }),
       one("attribution-hover-mapped-full", "悬停全部经映射计价 · 跨年", { bd: "mappedMulti", period: "30d", hint: "at-3" }),
       one("attribution-hover-mapped-no-rate", "悬停身份已证实但目标没有价格", { bd: "mappedNoRate", period: "30d", hint: "at-2" }),
       one("attribution-hover-unknown-label", "悬停身份表与目录都不认得的标签", { bd: "mappedMulti", period: "30d", bdExpanded: "1", hint: "at-6" }),
       one("attribution-hover-mapped-split", "悬停同日两段映射 · 组内部分缺价 · 其余原因", { bd: "mappedSplit", period: "30d", hint: "at-2" }),
-      one("attribution-hover-mapped-split-en", "悬停同日两段映射 · 组内部分缺价 · English · 280", { bd: "mappedSplit", period: "30d", hint: "at-2", lang: "en", width: "280" }),
+      one("attribution-hover-mapped-split-en", "悬停同日两段映射 · 组内部分缺价 · English", { bd: "mappedSplit", period: "30d", hint: "at-2", lang: "en" }),
       one("attribution-hover-mapped-response-fact", "悬停单笔响应事实 · 目标没有价格", { bd: "mappedFact", period: "30d", hint: "at-2" }),
       one("attribution-focus-model", "键盘聚焦", { bd: "full" }, focus('[data-hint="at-0"]')),
     ]],
     ["状态", [one("attribution-empty", "没有用量", { state: "empty" }), one("attribution-missing", "数据不可用", { bd: "domainMissing" }), reads("attribution", { bd: "full" })]],
-    ["外观", [looks("attribution", { bd: "full" }), one("attribution-280-partial", "280 · ≈", { bd: "partial", width: "280" }), one("attribution-scroll-end", "滚到计价覆盖", { bd: "full", period: "30d", bdExpanded: "1" }, { act: [["scroll", '[data-bd-card="coverage"]']], frame: "window" })]],
+    ["外观", [looks("attribution", { bd: "full" }), one("attribution-scroll-end", "滚到计价覆盖", { bd: "full", period: "30d", bdExpanded: "1" }, { act: [["scroll", '[data-bd-card="coverage"]']], frame: "window" })]],
   ]),
   page("sessions", "会话", "sessions", [
     ["范围 × 时段", [["work", "auxiliary", "all"].flatMap((auxDefault, index) => PERIODS.map(([period, p]) => one(`sessions-${auxDefault}-${period}`, `${["工作", "辅助", "全部"][index]} · ${p}`, { auxDefault, period })))]],
@@ -272,8 +267,6 @@ export const MENUBAR_PAGES = [
       one("sessions-detail-list", "点开前的列表", { auxMenu: "details" }),
       one("sessions-detail-scroll-before", "有滚动 · 点开前", { auxMenu: "details" }, { act: [["scroll", ".asc-row", 1]], frame: "window" }),
       one("sessions-detail-scroll-after", "有滚动 · 点开后", { auxMenu: "details" }, { act: [["scroll", ".asc-row", 1], ["click", ".asc-row", 1], ["blur"]], frame: "window" }),
-      one("sessions-detail-scroll-280-before", "280 · 有滚动 · 点开前", { auxMenu: "details", width: "280" }, { act: [["scroll", ".asc-row", 1]], frame: "window" }),
-      one("sessions-detail-scroll-280-after", "280 · 有滚动 · 点开后", { auxMenu: "details", width: "280" }, { act: [["scroll", ".asc-row", 1], ["click", ".asc-row", 1], ["blur"]], frame: "window" }),
       one("sessions-detail-work", "工作 · 有标题", { auxMenu: "details" }, open(0)),
       one("sessions-detail-hover", "悬停「分类」", { auxMenu: "details", hint: "origin" }, open(0)),
       one("sessions-detail-auxiliary", "辅助", { auxMenu: "details", auxDefault: "auxiliary" }, open(0)),
@@ -283,9 +276,6 @@ export const MENUBAR_PAGES = [
       one("sessions-detail-long", "没有时长、超长标题", { auxMenu: "details" }, open(2)),
       one("sessions-detail-copied-id", "复制了会话 ID", { auxMenu: "details" }, copy("id")),
       one("sessions-detail-copied-command", "复制了修正命令", { auxMenu: "details" }, copy("command")),
-      one("sessions-detail-280", "280", { auxMenu: "details", width: "280" }, open(0)),
-      one("sessions-detail-280-hover", "280 · 悬停", { auxMenu: "details", width: "280", hint: "origin" }, open(0)),
-      one("sessions-detail-280-long", "280 · 超长标题", { auxMenu: "details", width: "280" }, open(2)),
       one("sessions-detail-light", "浅色", { auxMenu: "details", theme: "light" }, open(0)),
       one("sessions-detail-en", "英文 · 已修正 · 悬停", { auxMenu: "details", lang: "en", hint: "origin" }, open(1)),
     ]],
@@ -307,15 +297,12 @@ export const MENUBAR_PAGES = [
       one("sessions-default-unknown", "默认范围未知", { auxMenu: "defaultUnknown" }),
       one("sessions-loading", "正在读取辅助", { auxMenu: "loading", auxData: "everyday" }),
       one("sessions-failed", "辅助读取失败，保留旧数据", { auxMenu: "failed", auxData: "everyday" }),
-      one("sessions-failed-280", "280 · 读取失败", { auxMenu: "failed", auxData: "everyday", width: "280" }),
       one("sessions-stale", "上次的数据", { auxMenu: "stale", auxData: "everyday" }),
       reads("sessions"),
     ]],
     ["外观", [
       looks("sessions"),
-      one("sessions-280-all", "280 · 全部", { auxMenu: "auxKinds", auxDefault: "all", width: "280" }),
-      one("sessions-280-titles", "280 · 标题", { auxMenu: "titles", width: "280" }),
-      one("sessions-280-en-all", "280 · 浅色英文 · 全部", { auxMenu: "auxKinds", auxDefault: "all", width: "280", theme: "light", lang: "en" }),
+      one("sessions-en-all", "浅色英文 · 全部", { auxMenu: "auxKinds", auxDefault: "all", theme: "light", lang: "en" }),
       one("sessions-scroll-end", "滚到会话末尾", {}, { act: [["scroll", ".asc-list"]], frame: "window" }),
     ]],
   ]),
@@ -344,8 +331,41 @@ export const T5_MENUBAR_CASES = [
     ])),
 ];
 
-export const menubarCase = (id) => T5_MENUBAR_CASES.find((item) => item.id === id) ?? MENUBAR_CASES.find((item) => item.id === id);
-export const caseQuery = (item) => `?${new URLSearchParams({ case: item.id, lang: "zh", theme: "dark", width: "420", ...item.q })}`;
+// 历史链接沿用原场景的参数与操作，目录只列现行条件。
+const legacyIds = new Map([
+  ["header-280", "header-default"],
+  ["usage-280", "usage-default"],
+  ["sessions-280", "sessions-default"],
+  ["quota-280", "quota-unifiedreal"],
+  ["notice-280", "notice-combined"],
+  ["health-price-stale-en-280", "health-price-stale-en"],
+  ["reset-280-side", "reset-right"],
+  ["reset-280-over", "reset-overlay"],
+  ["usage-rhythm-280", "usage-rhythm"],
+  ["breakdown-280", "breakdown-clients-both"],
+  ["breakdown-hover-280", "breakdown-hover-model"],
+  ["breakdown-280-open", "breakdown-models-14-open"],
+  ["breakdown-280-long", "breakdown-models-long"],
+  ["attribution-280", "attribution-providers-2"],
+  ["attribution-280-partial", "attribution-models-partial"],
+  ["attribution-providers-280", "attribution-providers-4"],
+  ["sessions-detail-scroll-280-before", "sessions-detail-scroll-before"],
+  ["sessions-detail-scroll-280-after", "sessions-detail-scroll-after"],
+  ["sessions-detail-280", "sessions-detail-work"],
+  ["sessions-detail-280-hover", "sessions-detail-hover"],
+  ["sessions-detail-280-long", "sessions-detail-long"],
+  ["sessions-failed-280", "sessions-failed"],
+  ["sessions-280-all", "sessions-all-tags"],
+  ["sessions-280-titles", "sessions-titles"],
+  ["sessions-280-en-all", "sessions-en-all"],
+]);
+
+export function menubarCase(id) {
+  const current = legacyIds.get(id) ?? id.replace(/^provider-switch-confirm-280-/, "provider-switch-confirm-420-")
+    .replace(/-280-light-en$/, "-light-en");
+  return T5_MENUBAR_CASES.find((item) => item.id === current) ?? MENUBAR_CASES.find((item) => item.id === current);
+}
+export const caseQuery = (item) => `?${new URLSearchParams({ case: item.id, lang: "zh", theme: "dark", ...item.q, width: "420" })}`;
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function step([kind, selector, index = 0]) {
@@ -390,6 +410,12 @@ export async function runCase() {
     if (!item) throw new Error("unknown case");
     await wait(300);
     for (const entry of item.act ?? []) await step(entry);
+    if (item.viewportWidth && window.innerWidth <= item.viewportWidth) {
+      await step(["expect", ".quota-flyout-overlay"]);
+      const panel = document.querySelector(".popover").getBoundingClientRect();
+      const flyout = document.querySelector(".quota-flyout-overlay").getBoundingClientRect();
+      if (panel.width !== 420 || flyout.left < panel.left || flyout.right > panel.right) throw new Error("invalid overlay bounds");
+    }
     document.documentElement.dataset.case = "ready";
   } catch (error) {
     document.documentElement.dataset.case = `failed: ${error.message}`;

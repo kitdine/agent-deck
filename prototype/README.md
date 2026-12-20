@@ -2,7 +2,7 @@
 
 产品全部界面的唯一设计真相：菜单栏面板、小组件、设置窗口，以及 CLI 的逐字符输出。
 
-菜单栏金额标本由 `?surface=pricing-menubar` 进入，一行四列：完整、一端部分、一端没有、没有；`width=280|420`、`theme`、`lang` 照常。普通 Popover 页用 `money=normal|complete|partial|split|none`（舞台「金额」轴）选同一组场景。
+菜单栏金额标本由 `?surface=pricing-menubar` 进入，一行四列：完整、一端部分、一端没有、没有；固定 420 pt，`theme`、`lang` 照常。普通 Popover 页用 `money=normal|complete|partial|split|none`（舞台「金额」轴）选同一组场景。
 
 金额只有三种写法（`src/money.js`）：完整 `$19.58`、部分 `≈$19.58`、没有 `—`。菜单栏图标旁、客户端切换、主金额、排行、节律与趋势都只写金额，不带「已知 API 金额」「等价」「参考」「金额不可用」之类的名词；选中的客户端没有金额时，不拿另一端的数字代替。构成页按 Token 排列与占比，归因页按金额。
 
@@ -14,7 +14,7 @@
 
 ## 菜单栏本轮用量汇总
 
-单文件打开 `preview.html?usageRound=partial&tab=usage&width=280&lang=zh&theme=dark`。
+单文件打开 `preview.html?usageRound=partial&tab=usage&lang=zh&theme=dark`。
 舞台选择器切换合成结果，面板刷新或 ⌘R 开始下一轮，「返回合计 3 条」结束本轮。
 用「另一客户端触发更新」「上轮迟到」「仅 CLI 收到」检验撤下和忽略规则。
 不与 `case`、`scan`、`serving` 或其他独立 `surface` 混用。状态、双语文案与截图见
@@ -31,13 +31,13 @@ node tools/menubar-specimens.mjs --usage-round --check
 
 `--check` 校验页面和交互，图片身份由清单另验。需要重新出图时使用
 `node tools/menubar-specimens.mjs --usage-round --out <新目录>`，
-核对后只更新 `specimens/usage-round/` 的图片及清单，不覆盖 `v080-menubar`。
+保留归档的 `specimens/usage-round/` 和 `specimens/v080-menubar/` 原图与清单。
 
 ## 数据准备与可选引擎标本（scan-performance）
 
 入口 `?serving=rebuilding`，可见舞台支持 memory、disk、rebuilding、partial、first、failed、
 midnight、invalid；发布按钮只模拟准备好的 publication。已有数据在后台更新时保持可读，
-首次/无效状态不制造数字，midnight 的 today 不复用昨日值。沿用双语、主题与 420/280 宽度。
+首次/无效状态不制造数字，midnight 的 today 不复用昨日值。沿用双语、主题与 420 pt 宽度。
 `?surface=cli&engine=app` 提供拟新增 engine/telemetry 命令的逐字符标本；旧 scan 标本不变。
 额外常驻引擎是有条件的扩展，不是默认快开方案或已经证明的性能收益；第一阶段复用现有常驻 App 与有限 helper。
 serving 与 scan 同时指定时 serving 优先。默认额度页和全部现有面板仍是原产品界面。
@@ -101,7 +101,7 @@ CLI 那一页渲染的是逐字符的真实输出，不是示意图。终端里�
 
 URL 参数：`lang=zh|en`、`theme=dark|light`、
 `state=normal|empty|aged|partial|pending|unavailable|schema|schemaStacked`、
-`width=420|280`、`tab=usage|breakdown|attribution|sessions|quota`、
+`tab=usage|breakdown|attribution|sessions|quota`、
 `sessions=readable|unavailable`、`signal=activity|workflow|tooling`、
 `quota=normal|unifiedReal|bothOfficial|codexPlus|prose|parseFailed|parseFailedMissingLine|parseFailedTimezone|stale|neverProbed|readingOff|identityUnconfirmed|identityConfirmed|identityUnknown|expiredMailbox|contextChanged|claudeApiKey|contextKeyReset|contextRecovered|signedOut|planConflict|longPlan|claudeLocalConfirmed|claudeLocalUnconfirmed|claudeLocalContextChanged|claudeLocalRawPlan|claudeLocalManyModels|claudeLocalUsageFailedRetained`、
 `refresh=idle|refreshing|failed|storageFailed|wake|recovered|firstFailure`、
@@ -119,7 +119,7 @@ claude-local-quota 的六支额度标本：
   小组件的 `账号未确认`、large 的套餐与登录行后缀。
 - `claudeLocalContextChanged`：Claude 卡按 `contextChanged` 的样子失效，身份区域是新识别的登录且与额度未关联；
   小组件三个尺寸与 `contextChanged` 的渲染相同，large 不生成 Claude 块。`contextChanged` 的窗口、失效文案与小组件状态不变（卡片按统一规则呈现）。
-- `claudeLocalRawPlan`：确认态加未收录的套餐组合；登录套餐行写出两个原值（窄宽度可换行），悬停说明与朗读同样列出。
+- `claudeLocalRawPlan`：确认态加未收录的套餐组合；登录套餐行写出两个原值（长值可换行），悬停说明与朗读同样列出。
 - `claudeLocalManyModels`：未确认态再加一个长名字的按模型周窗口，用来检验多行时的版式。
 - `claudeLocalUsageFailedRetained`：`/usage` 普通探测失败而此前的缓存窗口保留；归属仍按保留窗口计算，
   菜单栏在窗口行之前多一行失败原因。小组件沿用原型既有规则，不为带失败的端生成块。
@@ -193,7 +193,7 @@ app-server`、`Claude local cache`、`Claude /usage`、`Claude status line`）�
 
 `unifiedReal` 标本覆盖菜单栏 420 pt 的[浅色中文](specimens/claude-local-quota-real-popover-zh-light-420.png)、
 [深色中文](specimens/claude-local-quota-real-popover-zh-dark-420.png)、
-[浅色英文](specimens/claude-local-quota-real-popover-en-light-420.png)，280 pt 的
+[浅色英文](specimens/claude-local-quota-real-popover-en-light-420.png)，历史 280 pt 的
 [浅色中文](specimens/claude-local-quota-real-popover-zh-light-280.png)，以及
 [浅色中文大型小组件](specimens/claude-local-quota-real-widget-large-zh-light-286.png)。
 
@@ -217,7 +217,7 @@ subscription-quota 新增两个**可见**的舞台开关，不要求评审者手
 
 URL 参数只保留作自动化和稳定深链。默认额度状态（`normal`）里 Codex 走 `aigocode`，
 所以它**不被探测**——不是数据缺失，是「非 official 不探测」这条门禁在默认标本上就
-能看见。切到“两侧 official”时页脚的服务商跟着同一个数据对象改变，两者无法各说各话。
+能看见。当前服务商与连接方式从顶部 Provider 入口查看。
 
 `codexPlus` 是 Plus 套餐的形状：主限额同时有 5 小时窗与 7 天窗，加上每模型限额
 共四个窗口。采样账号是 prolite，主限额只回了 7 天窗，照着它写死会得到一个「主限额
@@ -233,8 +233,7 @@ URL 参数只保留作自动化和稳定深链。默认额度状态（`normal`�
 `sessions=readable`（省略参数时的默认值）不加该警告。它与选择会话面板的
 `tab=sessions` 是不同参数。
 
-`width` 的 280 对应实现里的 `AGENTDECK_TEST_WIDTH=280` 窄边界。有了它，
-「这一行在窄边界会不会被截断」才是标本阶段能判定的问题，而不是留给真机观察。
+菜单栏固定 420 pt。旧链接中的 `width=280` 和无效宽度均按 420 pt 打开，其余参数照常生效。
 
 菜单栏图标：左键开关面板，**右键或双击**弹出菜单（菜单栏显示内容 / 设置… / 关于 / 退出），
 `⌘,` 也能直接打开设置。设置是**独立窗口**，不是面板里的一页。
@@ -257,7 +256,7 @@ URL 参数只保留作自动化和稳定深链。默认额度状态（`normal`�
 **状态信息各归其位。** 更新时间挪到右上角与刷新按钮成一组；`≈` 的原因在主金额旁的悬停说明里。
 内容区顶部的提示条只在有失败项、可执行的恢复动作、数据库版本问题、刷新或读取失败时出现；警告与进行中的检查
 只在页脚的健康图标上点一个小点，点图标进入二级页面看全部检查项。扫描与快照准备是标题栏下的一条细线，
-文字在悬停说明里，失败才展开成卡片。**footer 是服务商一行加健康图标**，弹出方向朝上，箭头也就朝上。
+文字在悬停说明里，失败才展开成卡片。**页脚仅保留右侧健康入口。**
 
 **tab 选择器去掉数值。** 那行数值与 hero 重复，去掉后这一条从 61px 收到 40px，内容区多出的高度还给面板。
 
@@ -306,7 +305,7 @@ popover 内字号下限 10px、小组件内 9px；分段控件改成 macOS 的�
 ```bash
 # 布局：列出所有被裁切的容器，以及所有被 ellipsis 吃掉的一行文字（正常输出 NO OVERFLOW）
 open 'http://127.0.0.1:4175/?surface=widgets&measure=1'
-open 'http://127.0.0.1:4175/?state=schema&width=280&measure=1'
+open 'http://127.0.0.1:4175/?state=schema&measure=1'
 
 # 交互：模拟真实事件走一遍关键路径并断言（正常输出 ALL PASS）
 open 'http://127.0.0.1:4175/?probe=1'
@@ -353,7 +352,7 @@ agent-browser a11y --tags wcag2a,wcag2aa --selector .popover --json
 完整一轮是 `theme`（dark/light）× `lang`（zh/en）× `state`（normal/empty/aged/
 partial/unavailable）× `tab`（usage/breakdown/attribution/sessions）共 80 组，
 `color-contrast` 应为 0 个节点。面板扫不到的子界面另跑：健康详情（点提示条）、
-服务商菜单（点 `.provider-entry`）、信号详情（`tab=sessions&signal=workflow`）、
+服务商菜单（点 `[data-provider-switch-entry]`）、信号详情（`tab=sessions&signal=workflow`）、
 设置窗口（`settings=1`，scope 用 `.settings-window`）、`surface=widgets` 与
 `surface=states`（scope 用 `.stage-body`）。确认层 `.dialog` 渲染在 `.popover`
 之外，scoped 运行覆盖不到它，靠 `probe` 与手算覆盖。
@@ -370,14 +369,13 @@ Widget 使用 `?surface=widgets&agy=confirmed&widgetClient=antigravity&agyUsage=
 Small、Medium 使用主槽，Large 过滤 `none` 后按槽位顺序去重。`agySelected` 模拟 Settings 的额度读取名单，默认三端均可读。
 已配置槽位保留各自的读取状态。双块先等分，紧凑行放不下时可借用另一块的余量，裁减次窗时以 `+N` 标示省略窗口数。CLI 用
 `?surface=cli&agyCli=pending-start` 进入，可选择各逐字符终端标本。
-两个语言、外观及菜单栏宽度沿用舞台轴。CLI 界面可切换语言，终端内容保持英文。
+舞台可切换语言与外观，菜单栏固定 420 pt。CLI 界面可切换语言，终端内容保持英文。
 
-从 `prototype/` 运行，使用现有依赖和本机 Chrome：
+以下检查仅在归档清单对应的候选运行。现行菜单栏用下节 T5 检查覆盖 Antigravity 确认态和失败保留态。
 
 ```bash
 npm run build:single
 node --test src/*.test.js
-node tools/antigravity-specimens.mjs --generate
 node tools/antigravity-specimens.mjs --check
 ```
 
@@ -389,13 +387,18 @@ node tools/antigravity-specimens.mjs --check
 
 ## 菜单栏条件总览（v0.8.0 菜单栏改版）
 
-入口 `?surface=cases`：左侧按页列出全部条件，右侧是可以直接操作的那一页；`#<id>` 直达某个条件，`?case=<id>` 加上对应参数单独打开。
-条件定义在 `src/menubarCases.js`，数据全部合成。图在 `specimens/v080-menubar/`，文件名就是条件 id。
+菜单栏面板固定 420 pt。入口 `?surface=cases`：左侧按页列出全部条件，右侧是可以直接操作的那一页；`#<id>` 直达某个条件，`?case=<id>` 加上对应参数单独打开。
+条件定义在 `src/menubarCases.js`，数据全部合成。旧条件 id 仍可打开。`reset-overlay` 在 460 px 视口检查 420 px 面板内的重置明细。
+
+从本目录运行。`--catalog --check` 核对本表和现行目录的全部 ID，按 `--only` 选择浏览器场景，不读取冻结图片目录。
+下列命令另核对[本专题七张标本](../docs/topics/menubar-popover-simplification/ux/menubar.md)。Health 详情单独启动浏览器比对。
 
 ```bash
-npm run specimens:menubar          # 构建并重出全部图
-node tools/menubar-specimens.mjs --only '^sessions-detail'
-npm run check:menubar              # 构建，核对本节、条件、图片三者一致，并逐个渲染
+npm run --offline build:single
+node --test src/i18n.test.js src/quotaLayout.test.js
+node tools/menubar-specimens.mjs --catalog --check --only '^reset-overlay$'
+node tools/menubar-specimens.mjs --t5 --check --only '^t5-(?!health-en-light$)'
+node tools/menubar-specimens.mjs --t5 --check --only '^t5-health-en-light$'
 ```
 
 只用系统 Chrome（`CHROME` 可改路径），没有其他依赖。`panel` 图为了看全整页，收起节律、不滚动；`window` 图是真实高度。
@@ -405,40 +408,40 @@ npm run check:menubar              # 构建，核对本节、条件、图片三�
 
 ### 裁决对应表
 
-用户裁决日期均为 2026-11-30。`{a,b}` 表示展开成多个 id，图为 `specimens/v080-menubar/<id>.png`。
+用户裁决日期均为 2026-11-30。`{a,b}` 表示展开成多个 id，下表列出现行条件。旧图保存在 `specimens/v080-menubar/`，仅在原候选使用旧版全量检查。
 
 <!-- menubar-cases:start -->
 
 | 裁决 | 理由 | 源码 | Swift | 条件 |
 | --- | --- | --- | --- | --- |
 | 菜单栏文字与全部金额只写 `$`、`≈$`、`—` 三种 | 菜单栏不放解释文字；原来的约等号已经够用 | `src/money.js`、`src/App.jsx` | `MenuBarMoney.swift`（PanelMoney）、`MenuBarViewModel.swift`（money、hero、menuBarText） | `header-money-{complete,partial,split,none,board}` |
-| 顶栏按原型：两行客户端切换、只有图标的刷新、标题栏分隔线、主金额加 ⓘ、右侧 Token 与三个数 | 标签与金额固定两行，三格等高；刷新不需要写字 | `src/Popover.jsx` | `MenuBarSurfaceView.swift`（header、clientTabs、hero、PanelTabLayout） | `header-refresh-{refreshing,failed,storagefailed,recovered}` `header-{light,en,280,280-light-en}` |
+| 顶栏按原型：两行客户端切换、只有图标的刷新、标题栏分隔线、主金额加 ⓘ、右侧 Token 与三个数 | 标签与金额固定两行，三格等高；刷新不需要写字 | `src/Popover.jsx` | `MenuBarSurfaceView.swift`（header、clientTabs、hero、PanelTabLayout） | `header-refresh-{refreshing,failed,storagefailed,recovered}` `header-{light,en,default,light-en}` |
 | 说明文字一律悬停，停 1 秒出现（取代 0.8 秒） | 太快会在鼠标划过时乱跳 | `src/Hint.jsx` | `MenuBarHint.swift`（HintController、HintPlacement） | `header-hover-{money,scan}` |
-| 失败才出警示横条；警告只在页脚健康图标上一个小点；扫描有标题栏下的细线，正常扫描与免告警的 LaunchServices 检查算通过 | 警示横条只留给要处理的事 | `src/Popover.jsx`、`src/ScanProgress.jsx` | `MenuBarViewModel.swift`（notices、healthAttention、showsScanLine）、`MenuBarSurfaceView.swift`（scanLine、footer） | `header-scan-line` `notice-{warning,scan-live,state-live,legacy,ownerunknown,extensionstale,discoveryfailed,syncincomplete,combined,schema,refresh-failed,280}` |
+| 失败才出警示横条；警告只在页脚健康图标上一个小点；扫描有标题栏下的细线，正常扫描与免告警的 LaunchServices 检查算通过 | 警示横条只留给要处理的事 | `src/Popover.jsx`、`src/ScanProgress.jsx` | `MenuBarViewModel.swift`（notices、healthAttention、showsScanLine）、`MenuBarSurfaceView.swift`（scanLine、footer） | `header-scan-line` `notice-{warning,scan-live,state-live,legacy,ownerunknown,extensionstale,discoveryfailed,syncincomplete,combined,schema,refresh-failed}` |
 | 后台扫描且「全部」范围尚未发布 7 天或 30 天窗口时，细线下显示整理说明，计数同一行。待发布的历史窗口只显示周期。覆盖未完成而暂缓发布零值时，今日也显示中性等待提示与「—」金额，并保留日期 | 完整发布后，无数据的客户端沿用自身的不可用提示。两域都必须结束，计数取完成比例较低的一域 | `src/Popover.jsx`、`src/ScanProgress.jsx`、`src/ServingSnapshot.jsx`、`src/i18n.js` | `MenuBarViewModel.swift`（historyPreparationText、panelIsPreparingHistory、scanProgressFraction）、`MenuBarSurfaceView.swift` | `history-preparation-{zh,zh-30,en,unknown,independent,picker,failed,ready,ready-all-empty,narrow-client-empty,withheld-today}` |
-| 额度页去掉与页签同名的标题，账号关联改图标加悬停 | 同一句话不说两遍 | `src/Popover.jsx` | `MenuBarPanelViews.swift`（QuotaPanelView、QuotaIdentityView、AssociationMark） | `quota-{unifiedreal,bothofficial,codexplus,claudelocalconfirmed,claudelocalunconfirmed,claudelocalmanymodels,longplan}` `quota-{stale,parsefailed,claudelocalusagefailedretained,contextchanged,contextkeyreset,signedout,claudeapikey,neverprobed,readingoff}` `quota-hover-{assoc-codex,assoc-claude}` `quota-{light,en,280,280-light-en,first-read,refreshing}` |
-| 重置弹框用面板底色与卡片，一条一卡，到期倒计时为主，3 天内警示色 | 系统灰弹框与面板不协调 | `src/Popover.jsx`、`src/styles.css` | `QuotaCredits.swift`（CreditsPlacement、CreditsFlyoutController、CreditsFlyoutView） | `reset-{right,left,280-side,280-over,light,en}` |
-| 用量页：峰值合成一格；「调用」统一指模型调用，工具调用写全称 | 同一个数不画两处；「事件」说不清是什么 | `src/Popover.jsx`、`src/i18n.js` | `MenuBarViewModel.swift`（usagePanel）、`MenuBarPanelViews.swift`（TrendChart、UsagePanelView）、`MenuBarRows.swift`（StatGrid） | `usage-{all,codex,claude}-{today,7d,30d}` `usage-money-{partial,split,none}` `usage-{empty,unavailable,aged,schema,first-read,refreshing}` `usage-{light,en,280,280-light-en}` |
-| 节律改名「节律」「一周作息」「近 90 天活跃」，两张图各一层可折叠外框和自己的图例，四格小字移到悬停 | 旧名要读说明才懂；外框把两张不同时间范围的图分开 | `src/Popover.jsx`（RhythmCard） | `MenuBarPanelViews.swift`（RhythmBlockView）、`MenuBarViewModel.swift`（buildRhythmBlock、rhythmTotals） | `usage-rhythm` `usage-rhythm-{280,light,collapsed}` `usage-hover-{active,busiest,quietest,peak-window,rhythm}` |
-| 构成只有 Token，任何地方不出现金额；没有执行档卡 | 同一列金额在两页各画一遍，占比含义还不同 | `src/Breakdown.jsx`、`src/breakdownCases.js` | `MenuBarViewModel.swift`（breakdownPanel）、`MenuBarPanelViews.swift`（BreakdownPanelView、PanelRows） | `breakdown-{all,codex,claude}-{today,7d,30d}` `breakdown-models-{1,3,4,14,14-open,long,same,unknown}` `breakdown-{hover-model,hover-280,focus-model,empty,missing,first-read,refreshing}` `breakdown-{light,en,280,280-light-en,280-open,280-long,scroll-end}` |
+| 额度页去掉与页签同名的标题，账号关联改图标加悬停 | 同一句话不说两遍 | `src/Popover.jsx` | `MenuBarPanelViews.swift`（QuotaPanelView、QuotaIdentityView、AssociationMark） | `quota-{unifiedreal,bothofficial,codexplus,claudelocalconfirmed,claudelocalunconfirmed,claudelocalmanymodels,longplan}` `quota-{stale,parsefailed,claudelocalusagefailedretained,contextchanged,contextkeyreset,signedout,claudeapikey,neverprobed,readingoff}` `quota-hover-{assoc-codex,assoc-claude}` `quota-{light,en,light-en,first-read,refreshing}` |
+| 重置弹框用面板底色与卡片，一条一卡，到期倒计时为主，3 天内警示色 | 系统灰弹框与面板不协调 | `src/Popover.jsx`、`src/styles.css` | `QuotaCredits.swift`（CreditsPlacement、CreditsFlyoutController、CreditsFlyoutView） | `reset-{right,left,overlay,light,en}` |
+| 用量页：峰值合成一格；「调用」统一指模型调用，工具调用写全称 | 同一个数不画两处；「事件」说不清是什么 | `src/Popover.jsx`、`src/i18n.js` | `MenuBarViewModel.swift`（usagePanel）、`MenuBarPanelViews.swift`（TrendChart、UsagePanelView）、`MenuBarRows.swift`（StatGrid） | `usage-{all,codex,claude}-{today,7d,30d}` `usage-money-{partial,split,none}` `usage-{empty,unavailable,aged,schema,first-read,refreshing}` `usage-{light,en,default,light-en}` |
+| 节律改名「节律」「一周作息」「近 90 天活跃」，两张图各一层可折叠外框和自己的图例，四格小字移到悬停 | 旧名要读说明才懂；外框把两张不同时间范围的图分开 | `src/Popover.jsx`（RhythmCard） | `MenuBarPanelViews.swift`（RhythmBlockView）、`MenuBarViewModel.swift`（buildRhythmBlock、rhythmTotals） | `usage-rhythm` `usage-rhythm-{light,collapsed}` `usage-hover-{active,busiest,quietest,peak-window,rhythm}` |
+| 构成只有 Token，任何地方不出现金额；没有执行档卡 | 同一列金额在两页各画一遍，占比含义还不同 | `src/Breakdown.jsx`、`src/breakdownCases.js` | `MenuBarViewModel.swift`（breakdownPanel）、`MenuBarPanelViews.swift`（BreakdownPanelView、PanelRows） | `breakdown-{all,codex,claude}-{today,7d,30d}` `breakdown-models-{1,3,4,14,14-open,long,same,unknown}` `breakdown-{hover-model,focus-model,empty,missing,first-read,refreshing}` `breakdown-{light,en,light-en,scroll-end}` |
 | Token 构成不再写「缓存写入计费」；悬停只说明已知的 1 小时部分；非零类别至少 5pt | 那句话不随数据变，没有信息；缓存读占 98% 时其余颜色会看不见 | `src/Breakdown.jsx`（TokenMix） | `MenuBarPanelViews.swift`（tokenMix）、`MenuBarRows.swift`（StackedBar） | `breakdown-mix-{even,no-write,io,tiny}` `breakdown-hover-write` |
 | 客户端小计与模型卡同款进度条，固定 Codex、Claude，只在「全部」出现 | 一行文字看不出比例；只选一端时没有可比的 | `src/Breakdown.jsx` | `MenuBarViewModel.swift`（breakdownPanel.clientRows）、`MenuBarRows.swift`（PanelRow） | `breakdown-clients-{both,zero,hidden}` `breakdown-hover-client` |
 | 模型颜色只按当前列表名次循环 | 固定色与循环色混用会让相邻两行同色 | `src/Breakdown.jsx`（ModelRows） | `MenuBarViewModel.swift`（modelRow 的 series 名次） | `breakdown-models-14-open` `attribution-models-14-open` |
-| 归因只有金额：质量、按服务商、按模型、执行档、计价覆盖 | 归因回答「钱归到谁、归得准不准」 | `src/Attribution.jsx` | `MenuBarViewModel.swift`（attributionPanel）、`MenuBarPanelViews.swift`（AttributionPanelView） | `attribution-{all,codex,claude}-{today,7d,30d}` `attribution-quality-{all,mixed,none}` `attribution-models-{1,4,14,statuses,zero,partial,unknown}` `attribution-{hover-model,hover-partial,hover-none,focus-model,empty,missing,first-read,refreshing}` `attribution-{light,en,280,280-light-en,280-partial,scroll-end}` |
-| 按服务商：真实服务商，金额与占总金额的比例，条长按金额、条内按质量分段，明细在悬停；未知服务商最后 | 原来写可确定占比，与按模型的占比含义不同；小行让一家占三行 | `src/Attribution.jsx`（Provider） | `MenuBarViewModel.swift`（attributionPanel.providers）、`MenuBarRows.swift`（RowBarView） | `attribution-providers-{1,2,4,tiers,unknown,none,280}` `attribution-hover-{provider,unknown}` |
+| 归因只有金额：质量、按服务商、按模型、执行档、计价覆盖 | 归因回答「钱归到谁、归得准不准」 | `src/Attribution.jsx` | `MenuBarViewModel.swift`（attributionPanel）、`MenuBarPanelViews.swift`（AttributionPanelView） | `attribution-{all,codex,claude}-{today,7d,30d}` `attribution-quality-{all,mixed,none}` `attribution-models-{1,4,14,statuses,zero,partial,unknown}` `attribution-{hover-model,hover-partial,hover-none,focus-model,empty,missing,first-read,refreshing}` `attribution-{light,en,light-en,scroll-end}` |
+| 按服务商：真实服务商，金额与占总金额的比例，条长按金额、条内按质量分段，明细在悬停；未知服务商最后 | 原来写可确定占比，与按模型的占比含义不同；小行让一家占三行 | `src/Attribution.jsx`（Provider） | `MenuBarViewModel.swift`（attributionPanel.providers）、`MenuBarRows.swift`（RowBarView） | `attribution-providers-{1,2,4,tiers,unknown,none}` `attribution-hover-{provider,unknown}` |
 | 执行档多于一种才出现，放在按模型之后 | 几乎总是 100% 标准，没有信息 | `src/Attribution.jsx`（Tiers） | `MenuBarViewModel.swift`（executionTiers） | `attribution-tiers-{standard,fast,ultra,unknown}` |
 | 计价覆盖移到最后，只在缺价时列模型名，最多 6 个可展开 | 完整是常态，不占版面 | `src/Attribution.jsx`（Coverage） | `MenuBarPanelViews.swift`（coverageCard、ChipFlow）、`MenuBarMoney.swift`（coverage） | `attribution-coverage-{100,one,many,many-open,none,zero}` |
-| 会话页：统计三格、三张信号卡、按项目、最近；默认「工作」；五段说明收进一个图标 | 原来一眼都是文字 | `src/AuxiliarySessions.jsx` | `MenuBarPanelViews.swift`（SessionsPanelView、scopeBar、signalCards）、`SessionScopeController.swift`（sessionScopePanel、scopeHint） | `sessions-{work,auxiliary,all}-{today,7d,30d}` `sessions-{codex,claude}` `sessions-{hover-scope,hover-duration,durations,durations-none}` `sessions-{light,en,280,280-light-en,280-all,280-titles,280-en-all,scroll-end}` |
+| 会话页：统计三格、三张信号卡、按项目、最近；默认「工作」；五段说明收进一个图标 | 原来一眼都是文字 | `src/AuxiliarySessions.jsx` | `MenuBarPanelViews.swift`（SessionsPanelView、scopeBar、signalCards）、`SessionScopeController.swift`（sessionScopePanel、scopeHint） | `sessions-{work,auxiliary,all}-{today,7d,30d}` `sessions-{codex,claude}` `sessions-{hover-scope,hover-duration,durations,durations-none}` `sessions-{light,en,default,light-en,en-all,scroll-end}` |
 | 没有「无项目」：归入 ChatGPT Work、后台、临时目录、主目录或「客户端 对话」 | 按用途归拢才看得懂 | `src/sessionProjects.js` | `DesktopCopy.swift`（projectLabel）、`MenuBarPanelViews.swift`（projectsCard、SessionProjectLine） | `sessions-projects-{1,6,9,9-open,15-open}` `sessions-{auxiliary-kinds,all-tags,hover-project,hover-project-long}` |
 | 有标题时标题在前，项目移到第二行；超长标题悬停看全文；右键复制会话 ID | 标题比项目名更能认出会话 | `src/AuxiliarySessions.jsx`（SessionRow） | `SessionScopeController.swift`（sessionScopeRow）、`MenuBarPanelViews.swift`（SessionLine、ClippedHint） | `sessions-{titles,hover-title,copy-menu,focus-row}` |
-| 详情只留分类、时长、最近活动、会话 ID 和复制修正命令；自动分类、原因、规则版本、覆盖版本改为「分类」行悬停；人工改过写「已修正」 | 版本号与原因是内部信息，平时不看 | `src/AuxiliarySessions.jsx`（SessionDetail） | `MenuBarPanelViews.swift`（SessionDetailView）、`SessionScopeController.swift`（SessionDetailModel） | `sessions-detail-{work,hover,auxiliary,untitled,corrected,corrected-hover,long,copied-id,copied-command,280,280-hover,280-long,light,en}` |
-| 点开会话只换「最近」卡的内容，卡头「‹ 最近」返回；只补滚到整张卡可见，返回恢复滚动位置与焦点 | 整页隐去会丢上下文 | `src/AuxiliarySessions.jsx` | `MenuBarPanelViews.swift`（recentCard、openDetail、closeDetail、PanelScroll） | `sessions-detail-{list,scroll-before,scroll-after,scroll-280-before,scroll-280-after}` |
-| 会话提示条一行，重试在条内右侧；时间写本地「M月D日 HH:mm」，不写 UTC | 按钮单占一行，UTC 要换算 | `src/AuxiliarySessions.jsx`、`src/auxiliaryMenuTime.js` | `SessionScopeController.swift`（SessionScopeNotice、acceptsChoices）、`MenuBarPanelViews.swift`（noticeLine） | `sessions-{loading,failed,failed-280,stale}` |
+| 详情只留分类、时长、最近活动、会话 ID 和复制修正命令；自动分类、原因、规则版本、覆盖版本改为「分类」行悬停；人工改过写「已修正」 | 版本号与原因是内部信息，平时不看 | `src/AuxiliarySessions.jsx`（SessionDetail） | `MenuBarPanelViews.swift`（SessionDetailView）、`SessionScopeController.swift`（SessionDetailModel） | `sessions-detail-{work,hover,auxiliary,untitled,corrected,corrected-hover,long,copied-id,copied-command,light,en}` |
+| 点开会话只换「最近」卡的内容，卡头「‹ 最近」返回；只补滚到整张卡可见，返回恢复滚动位置与焦点 | 整页隐去会丢上下文 | `src/AuxiliarySessions.jsx` | `MenuBarPanelViews.swift`（recentCard、openDetail、closeDetail、PanelScroll） | `sessions-detail-{list,scroll-before,scroll-after}` |
+| 会话提示条一行，重试在条内右侧；时间写本地「M月D日 HH:mm」，不写 UTC | 按钮单占一行，UTC 要换算 | `src/AuxiliarySessions.jsx`、`src/auxiliaryMenuTime.js` | `SessionScopeController.swift`（SessionScopeNotice、acceptsChoices）、`MenuBarPanelViews.swift`（noticeLine） | `sessions-{loading,failed,stale}` |
 | 会话页其余状态 | 空、不可用、旧版本都不猜数字 | `src/AuxiliarySessions.jsx` | `SessionScopeController.swift`（unavailableScopePanel）、`MenuBarPanelViews.swift`（emptyCard） | `sessions-{empty-work,empty-auxiliary,empty-all,unavailable,legacy,default-unknown,first-read,refreshing}` |
-| Provider 切换：顶部入口、原位确认和回到原面板 | 搜索 Provider 或凭据，固定当前路由，按目标资格显示选项和原因 | `src/Popover.jsx`、`src/ProviderSwitchPicker.jsx`、`src/providerSwitchPicker.js` | `MenuBarSurfaceView.swift`、`ProviderSwitchPickerView.swift`、`MenuBarViewModel.swift` | `provider-switch-{catalog,claude-targets,all,keys,no-match,no-routes,no-candidates,only-unavailable,schema,no-snapshot}` `provider-switch-confirm-{280,420}-{light,dark}-{zh,en}` `provider-switch-{progress,pending-readback,failed,indeterminate,indeterminate-read,accepted,readback-failed}` |
+| Provider 切换：顶部入口、原位确认和回到原面板 | 搜索 Provider 或凭据，固定当前路由，按目标资格显示选项和原因 | `src/Popover.jsx`、`src/ProviderSwitchPicker.jsx`、`src/providerSwitchPicker.js` | `MenuBarSurfaceView.swift`、`ProviderSwitchPickerView.swift`、`MenuBarViewModel.swift` | `provider-switch-{catalog,claude-targets,all,keys,no-match,no-routes,no-candidates,only-unavailable,schema,no-snapshot}` `provider-switch-confirm-420-{light,dark}-{zh,en}` `provider-switch-{progress,pending-readback,failed,indeterminate,indeterminate-read,accepted,readback-failed}` |
 | [计价依据](../docs/archive/topics/codex-auto-review-pricing/ux/menubar.md)已随 PR #148 合入。真实 WidgetKit 中计价说明的显示待 RC 验收。按日期映射的模型在悬停里写计价模型、依据日期与适用渠道（渠道词表与次序、跨年写法、映射组按真实起点排列，见 `src/pricingBasis.js`）；同一映射组内按已计价、目标缺价、缺其他价格组件三分计数；单笔响应事实组写已证目标、依据为响应自身记录；实际模型未确认写原因，「其余调用」的原因只取没经映射的调用；身份已证实但目标没有价格与身份表、目录都不认得的标签分开写。映射行用夹具 F-PRICING-1 的合成标签 acme-route-alias、F-PRICING-3 的 relay-pool-alias、steady-alias 与架构夹具 A3-SPLIT 的 split-alias，生产条目 codex-auto-review 没有已证实区间；Widget 可信度的计价依据见 `?surface=widgets&widgetPricing=fixture|multi|complete|split|unproven`，大号便签折行放不下时按同一预算减行重排（属性 `[data-basis-rows]`） | 映射金额要能核对，未计价要说清为什么 | `src/Attribution.jsx`（ModelRows 悬停，原因码取 `hoverReasonCodes`）、`src/breakdownCases.js`（mapped、mappedNone、mappedMulti、mappedNoRate、mappedSplit、mappedFact）、`src/pricingBasis.js`（orderedMappings、groupCounts、hoverReasonCodes）、`src/i18n.js`（hintMappings、hintReasons） | `MenuBarViewModel.swift`（reasonCopies、attributionPanel） | `attribution-models-{mapped,unproven,mapped-multi}` `attribution-hover-{mapped,unproven,mapped-en,mapped-multi-en,mapped-full,mapped-no-rate,unknown-label,mapped-split,mapped-split-en,mapped-response-fact}` |
-| [价目表时效](../docs/archive/topics/codex-auto-review-pricing/ux/menubar.md)已随 PR #148 合入。按用户 2026-12-08 的选择，在 CLI 显示提示并在健康页显示警告。健康页「价目表时效」一行：时效决定状态（超过 30 天或时刻缺失、晚于本机为警告，页脚点小点，不出横条），依据决定天数措辞（确切或下限），最近一次更新失败单独成段、不改变状态（时刻缺失或晚于本机时照实追加；失败记录没有时刻时写明没有时刻）；已发布快照读取时按行内依据时刻重判，与同一时刻重建一致 | 更新只能在终端执行，横条留给必须处理的事 | `src/healthRecovery.js`（由 `src/priceFreshnessHealth.js` 统一生成的十三个 price* 状态、HEALTH_DOT_ONLY）、`src/Popover.jsx`（recoveryDetail、HealthCopyAction）、`src/i18n.js`（healthNamedDetails） | `DesktopCopy.swift`（healthCheckNameKeys 与原因文案）、`MenuBarViewModel.swift`（healthAttention） | `notice-price-stale` `health-price-{stale,stale-failed,stale-unconfirmed,stale-crossed,current-failed,unverified-failed,time-missing,time-future,current,stale-en-280,time-missing-failed,time-future-failed,failed-no-time,one-day-en}` |
-| 2026-12-13 裁定：健康页把正常检查收进一行「N 项检查正常」，默认收起（未通过的检查在前；价目表时效带失败段时留在外面；价格目录与价目表时效相邻）；原生健康页按原型补齐卡片、标题前警告图标、带边框的复制按钮与页脚长句 | 契约 cli-design.md 已要求折叠，原型补齐；原生向原型看齐 | `src/Popover.jsx`（HealthDetail、healthListSections、HealthCheckRow）、`src/styles.css`（.health-fold）、`src/i18n.js`（healthPassed） | `MenuBarSurfaceView.swift`（HealthDetailView、HealthCopyButton）、`DesktopCopy.swift`（healthSource） | `health-price-{time-missing,current,stale-en-280}` |
+| [价目表时效](../docs/archive/topics/codex-auto-review-pricing/ux/menubar.md)已随 PR #148 合入。按用户 2026-12-08 的选择，在 CLI 显示提示并在健康页显示警告。健康页「价目表时效」一行：时效决定状态（超过 30 天或时刻缺失、晚于本机为警告，页脚点小点，不出横条），依据决定天数措辞（确切或下限），最近一次更新失败单独成段、不改变状态（时刻缺失或晚于本机时照实追加；失败记录没有时刻时写明没有时刻）；已发布快照读取时按行内依据时刻重判，与同一时刻重建一致 | 更新只能在终端执行，横条留给必须处理的事 | `src/healthRecovery.js`（由 `src/priceFreshnessHealth.js` 统一生成的十三个 price* 状态、HEALTH_DOT_ONLY）、`src/Popover.jsx`（recoveryDetail、HealthCopyAction）、`src/i18n.js`（healthNamedDetails） | `DesktopCopy.swift`（healthCheckNameKeys 与原因文案）、`MenuBarViewModel.swift`（healthAttention） | `notice-price-stale` `health-price-{stale,stale-failed,stale-unconfirmed,stale-crossed,current-failed,unverified-failed,time-missing,time-future,current,stale-en,time-missing-failed,time-future-failed,failed-no-time,one-day-en}` |
+| 2026-12-13 裁定：健康页把正常检查收进一行「N 项检查正常」，默认收起（未通过的检查在前；价目表时效带失败段时留在外面；价格目录与价目表时效相邻）；原生健康页按原型补齐卡片、标题前警告图标、带边框的复制按钮与页脚长句 | 契约 cli-design.md 已要求折叠，原型补齐；原生向原型看齐 | `src/Popover.jsx`（HealthDetail、healthListSections、HealthCheckRow）、`src/styles.css`（.health-fold）、`src/i18n.js`（healthPassed） | `MenuBarSurfaceView.swift`（HealthDetailView、HealthCopyButton）、`DesktopCopy.swift`（healthSource） | `health-price-{time-missing,current,stale-en}` |
 | 2026-12-14 裁定：健康页标题的警告图标只在有检查未通过时显示（检查行与页脚小点同一规则，正在扫描两处都不算；原生的快照备注只点亮页脚小点，不显示标题图标） | 全部检查通过时，警告图标会让人以为还有没处理的事 | `src/Popover.jsx`（HealthDetail）、`src/probe.js` | `MenuBarSurfaceView.swift`（HealthDetailView）、`MenuBarViewModel.swift`（HealthDetailModel.hasProblem） | `health-price-{current,current-failed,unverified-failed}` |
 | 2026-12-14 裁定：原生健康页的外观改成原型的样子（状态字取色、无行首图标、无行尾展开箭头、返回按钮蓝、说明与页脚次级灰、行间与折叠行上方分隔线、字号与缩进） | 第三次原生验收评审列出六处与原型不一致 | 原型不改（`styles.css` 的 `.list-row`、`.detail-head`、`.detail-note`） | `MenuBarSurfaceView.swift`（HealthDetailView、HealthCheckListView、HealthCheckRowView） | 健康页各标本 |
 | 英文计数文案在数量为 1 时用单数，中文不变 | 原型与原生都出现过 `1 calls`、`1 checks passed` | `src/i18n.js` 及其调用处 | `DesktopCopy.swift`、`Localizable.xcstrings`（应用与小组件） | 数量为 1 的标本 |
@@ -461,7 +464,7 @@ Provider 切换标本使用共享菜单栏的顶部入口、合成选项和分�
 CLI 入口 `?surface=cli&scan=waiting`。`scan` 可为 waiting、checking、importing、
 usage-complete、statistics、completed、partial、failed；`prior=0` 为无旧快照。
 菜单栏在有旧快照时只画标题栏下的细线，阶段与计数在悬停说明（`hint=scan`）里；没有旧快照或失败时仍画卡片。
-语言、主题、420/280 宽度沿用原舞台。CLI 另有 `scope=usage|session`（省略为 all）、
+语言、主题、420 pt 宽度沿用原舞台。CLI 另有 `scope=usage|session`（省略为 all）、
 `mode=tty|pipe|quiet|json`、`cols=40|80`，均有对应舞台控件。
 
 状态选择/下一阶段/播放是原型舞台控制，非产品功能。菜单栏按钮关闭前台后，
@@ -470,7 +473,7 @@ scoped receipt 在选定域完成后冻结，后台后续阶段不会追加已�
 这里是模拟数据与 UI 标本，不运行真实扫描或 IPC。
 
 加 `scanProbe=1` 运行可复现的扫描交互检查；结果在 `window.scanProbeResult`，
-失败列表必须为空。不要与原有 `probe=1` 同时运行。当前菜单栏中英各 14 项，
+失败列表必须为空。不要与原有 `probe=1` 同时运行。当前菜单栏中英各 15 项，
 CLI 中英各 11 项；另有 128 组布局/状态组合、浏览器 AX 和 scoped axe 证据。
 
 设计与图像证据见
@@ -488,7 +491,7 @@ UI，URL 参数用于稳定深链与自动化。
 
 这组标本保留成功数据年龄，不用刷新尝试时间替换它；失败后继续显示旧数据并给出
 Retry，首次失败不制造零值，App Group 写失败明确说明菜单栏已更新但 Widget 可能仍旧。
-280 pt 下刷新按钮沿用图标化规则，但完整无障碍名称保留。普通刷新使用一个 polite、
+刷新按钮沿用图标化规则，但完整无障碍名称保留。普通刷新使用一个 polite、
 atomic live region；已有 scan live region 出现时不重复播报。
 
 设计、六张截图、浏览器检查与内容哈希见
@@ -568,7 +571,7 @@ usage 扫描标本保留 stderr progress、signals scan_incomplete 和 stats --n
 条件标本在 `src/sessionCases.js`，`auxMenu=<条件>`；`auxData=everyday` 让 loading、failed、stale 用日常那批会话。
 
 契约标本入口 `?tab=sessions&auxMenu=normal`，舞台选择 normal、empty、unknown、
-partial、stale、loading、failed、unavailable、override；沿用中英、深浅、420/280、client/period。
+partial、stale、loading、failed、unavailable、override；沿用中英、深浅、420 pt、client/period。
 `auxDefault=work|auxiliary|all` 模拟已保存默认；窗口内三范围为临时选择，重开恢复默认。
 来源详情只读，复制修正命令不执行命令。failed 的重试仅模拟成功发布；全部数据为合成。
 设计和标本证据见 [ux/menubar.md](../docs/archive/topics/auxiliary-session-classification/ux/menubar.md)。

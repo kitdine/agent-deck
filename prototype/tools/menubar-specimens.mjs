@@ -21,6 +21,8 @@ const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : n
 const check = args.includes("--check");
 const round = args.includes("--usage-round") ? await import("./usage-round-specimens.mjs") : null;
 const t5 = args.includes("--t5");
+const catalog = args.includes("--catalog");
+if (catalog && (!check || t5 || round)) throw new Error("--catalog requires --check and selects the current menu bar cases only");
 if (t5 && round) throw new Error("--t5 and --usage-round select different specimen sets");
 const only = option("--only") && new RegExp(option("--only"));
 const shelf = t5
@@ -41,16 +43,16 @@ if (check && !round && !t5) {
   const readme = readFileSync(join(root, "README.md"), "utf8").match(/<!-- menubar-cases:start -->([\s\S]*?)<!-- menubar-cases:end -->/)?.[1] ?? "";
   // 一格里可以写 `a-{b,c}`，展开后逐个核对。
   const listed = new Set([...readme.matchAll(/`([a-z]+-[a-z0-9{},-]+)`/g)].flatMap(([, text]) => expand(text)));
-  const images = new Set(existsSync(shelf) ? readdirSync(shelf).filter((name) => name.endsWith(".png")).map((name) => name.slice(0, -4)) : []);
+  const images = catalog ? null : new Set(existsSync(shelf) ? readdirSync(shelf).filter((name) => name.endsWith(".png")).map((name) => name.slice(0, -4)) : []);
   if (listed.size === 0) problems.push("README lists no case");
   for (const id of listed) if (!ids.has(id)) problems.push(`README lists unknown case ${id}`);
   // Provider 切换标本按 README 用 `--out` 出到别处，标本架上不放图；仍逐个渲染。
   const offShelf = (id) => id.startsWith("provider-switch-");
   for (const id of ids) {
     if (!listed.has(id)) problems.push(`README misses ${id}`);
-    if (!images.has(id) && !offShelf(id)) problems.push(`no image for ${id}`);
+    if (images && !images.has(id) && !offShelf(id)) problems.push(`no image for ${id}`);
   }
-  for (const id of images) if (!ids.has(id)) problems.push(`image without case: ${id}.png`);
+  for (const id of images ?? []) if (!ids.has(id)) problems.push(`image without case: ${id}.png`);
 }
 
 function expand(text) {
@@ -281,6 +283,7 @@ async function shoot(item) {
 if (!check) mkdirSync(out, { recursive: true });
 const queue = (t5 ? T5_MENUBAR_CASES : round?.cases ?? MENUBAR_CASES).filter((item) => !only || only.test(item.id));
 const total = queue.length;
+if (catalog && !total) problems.push("no matching catalog cases");
 if (t5 && !total) problems.push("no matching T5 cases");
 await Promise.all(
   Array.from({ length: t5 ? 1 : 4 }, async () => {
