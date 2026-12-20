@@ -28,7 +28,7 @@ created: 2026-12-19
 | 3. `source-row-identity` | [ ] | [ ] |
 | 4. `client-scoped-ownership` | [ ] | [ ] |
 | 5. `no-withdrawal-replay` | [ ] | [ ] |
-| 6. `quota-descriptors` | [ ] | [ ] |
+| 6. `quota-descriptors` | [x] | [x] |
 | 7. `format-recognition` | [ ] | [ ] |
 | 8. `health-unrecognized-copy` | [ ] | [ ] |
 | 9. `adapter-conformance` | [ ] | [ ] |
