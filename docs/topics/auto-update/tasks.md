@@ -36,7 +36,7 @@ CLI 不提供更新命令，也没有新的终端输出（[需求](requirements.
 | Task | Dev | Review |
 | --- | --- | --- |
 | 1. `rules-and-contract-change` | [x] | [x] |
-| 2. `sparkle-integration` | [ ] | [ ] |
+| 2. `sparkle-integration` | [x] | [x] |
 | 3. `update-menu-entry` | [ ] | [ ] |
 | 4. `update-settings-group` | [ ] | [ ] |
 | 5. `release-packaging` | [ ] | [ ] |
