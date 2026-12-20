@@ -21,7 +21,7 @@ updated: 2026-12-19
 
 | Task | Dev | Review |
 | --- | --- | --- |
-| 1. `lock-and-ownership-oracle` | [ ] | [ ] |
+| 1. `lock-and-ownership-oracle` | [x] | [x] |
 | 2. `indexed-source-evidence` | [ ] | [ ] |
 | 3. `t2-writer-compatibility` | [ ] | [ ] |
 | 4. `a6-independent-acceptance` | [ ] | [ ] |
