@@ -29,6 +29,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/perftrace"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/quota"
+	"github.com/kitdine/agent-deck/internal/sourceid"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -338,15 +339,16 @@ type SourceFile interface {
 }
 
 type InventoryEntry struct {
-	Path       string `json:"path"`
-	Client     string `json:"client"`
-	Identity   string `json:"identity"`
-	Size       int64  `json:"size"`
-	ModifiedAt int64  `json:"modified_at"`
-	ChangedAt  int64  `json:"changed_at"`
-	Stable     bool   `json:"stable"`
-	readError  error
-	native     *ingest.AntigravitySource
+	Path                string `json:"path"`
+	Client              string `json:"client"`
+	Identity            string `json:"identity"`
+	Size                int64  `json:"size"`
+	ModifiedAt          int64  `json:"modified_at"`
+	ChangedAt           int64  `json:"changed_at"`
+	Stable              bool   `json:"stable"`
+	readError           error
+	native              *ingest.AntigravitySource
+	needsSourceIdentity bool
 }
 
 type Inventory struct {
@@ -930,7 +932,14 @@ func (s *Service) Inventory(ctx context.Context) (Inventory, error) {
 	}
 	inventory := Inventory{Entries: entries, Fingerprint: inventoryFingerprint(entries)}
 	rows, err := s.Store.DB.QueryContext(ctx, `SELECT path,identity,size,cursor,modified_at,changed_at,parser_version,
-		CASE WHEN identity GLOB 'agy:*' THEN COALESCE(turn_id,'') ELSE '' END FROM usage_source_files`)
+		CASE WHEN identity GLOB 'agy:*' THEN COALESCE(turn_id,'') ELSE '' END,
+		NULLIF(client,'') IS NULL OR source_kind='',
+		(SELECT json_group_array(DISTINCT p.client) FROM usage_replay_pending p WHERE p.domain='usage'
+		  AND (NULLIF(usage_source_files.client,'') IS NULL OR p.client=usage_source_files.client)
+		  AND ((p.target_kind='source' AND p.target_key=usage_source_files.path)
+		    OR (p.target_kind='session' AND p.target_key=usage_source_files.session_id
+		      AND NOT EXISTS(SELECT 1 FROM json_each(p.completed_sources) WHERE value=usage_source_files.path))))
+		FROM usage_source_files`)
 	if err != nil {
 		return Inventory{}, err
 	}
@@ -939,14 +948,21 @@ func (s *Service) Inventory(ctx context.Context) (Inventory, error) {
 		identity, nativeCursorKey         string
 		size, cursor, modified, changedAt int64
 		parserVersion                     int
+		needsIdentity                     bool
+		replayClients                     []string
 	}
 	stored := map[string]storedEntry{}
 	for rows.Next() {
 		var path string
 		var item storedEntry
-		var nativeTurn string
-		if err = rows.Scan(&path, &item.identity, &item.size, &item.cursor, &item.modified, &item.changedAt, &item.parserVersion, &nativeTurn); err != nil {
+		var nativeTurn, replayClients string
+		if err = rows.Scan(&path, &item.identity, &item.size, &item.cursor, &item.modified, &item.changedAt, &item.parserVersion, &nativeTurn, &item.needsIdentity, &replayClients); err != nil {
 			return Inventory{}, err
+		}
+		if replayClients != "[]" {
+			if err := json.Unmarshal([]byte(replayClients), &item.replayClients); err != nil {
+				return Inventory{}, err
+			}
 		}
 		if nativeTurn != "" {
 			item.nativeCursorKey, _, _ = decodeAntigravityCursor(nativeTurn)
@@ -958,16 +974,19 @@ func (s *Service) Inventory(ctx context.Context) (Inventory, error) {
 	}
 	parserVersionRereads := 0
 	unreadable := map[string]bool{}
-	for _, entry := range entries {
+	for i, entry := range inventory.Entries {
 		unreadable[entry.Path] = entry.readError != nil
 		previous, found := stored[entry.Path]
 		delete(stored, entry.Path)
+		inventory.Entries[i].needsSourceIdentity = previous.needsIdentity
 		switch {
 		case !found:
 			inventory.Added = append(inventory.Added, entry.Path)
 		case entry.readError != nil:
 			inventory.Mutated = append(inventory.Mutated, entry.Path)
 			inventory.hidden = append(inventory.hidden, entry.Path)
+		case slices.Contains(previous.replayClients, entry.Client):
+			inventory.Mutated = append(inventory.Mutated, entry.Path)
 		case usageParserOutdated(entry.Client, previous.parserVersion):
 			inventory.Mutated = append(inventory.Mutated, entry.Path)
 			if previous.parserVersion != replayParserVersion && entry.Stable && previous.identity == entry.Identity && previous.size == entry.Size && previous.modified == entry.ModifiedAt && previous.changedAt == entry.ChangedAt {
@@ -1137,6 +1156,14 @@ func inventoryEntry(src ingest.Source) InventoryEntry {
 		Size: src.Size, ModifiedAt: src.ModifiedAt, ChangedAt: src.ChangedAt, Stable: src.Stable, readError: src.ReadError, native: src.Native}
 }
 
+func (entry InventoryEntry) sourceKey() sourceid.Key {
+	kind := sourceid.Transcript
+	if entry.Client == ingest.Antigravity {
+		kind = sourceid.Conversation
+	}
+	return sourceid.PathKey(sourceid.Client(entry.Client), kind, entry.Path)
+}
+
 func (entry InventoryEntry) source() ingest.Source {
 	return ingest.Source{Path: entry.Path, Client: entry.Client, Identity: entry.Identity,
 		Size: entry.Size, ModifiedAt: entry.ModifiedAt, ChangedAt: entry.ChangedAt, Stable: entry.Stable, Native: entry.native, ReadError: entry.readError}
@@ -1244,6 +1271,12 @@ type preparedSource struct {
 	// unchanged sources only commit coverage; nothing was read.
 	unchanged, checkpointOnly   bool
 	checkpoint                  usageCheckpoint
+	pendingReplay               ingest.UsageReplayCapture
+	localExecutionSource        bool
+	telemetrySettlement         *store.RolloutSettlement
+	publicationAt               time.Time
+	legacyExecutionStarts       map[string]int64
+	recognizedUsagePrefix       bool
 	found, reset, sourceMutated bool
 	state                       parseState
 	priorStarted                string
@@ -1265,22 +1298,6 @@ type preparedSource struct {
 	// from the checkpoint on an append, read from the source when the parse
 	// started at its beginning, and invalid while it is not yet assessed.
 	thread sql.NullString
-}
-
-// sourceThreads lists the threads this Codex source positively identifies:
-// its own first session_meta ID and its canonical rollout name.
-func (p *preparedSource) sourceThreads() []string {
-	if p.entry.Client != "codex" {
-		return nil
-	}
-	var threads []string
-	if p.thread.Valid && p.thread.String != "" {
-		threads = append(threads, p.thread.String)
-	}
-	if id, ok := store.CodexRolloutThreadID(p.entry.Path); ok {
-		threads = append(threads, id)
-	}
-	return threads
 }
 
 func newSourceStats() map[string]int {
@@ -1355,6 +1372,13 @@ func readUsageCheckpoint(ctx context.Context, q usageQueryer, path, proof string
 	return c, err
 }
 
+func (p *preparedSource) captureReplay(ctx context.Context, q usageQueryer, session string) error {
+	var err error
+	p.pendingReplay, err = ingest.CaptureUsageReplay(ctx, q, p.entry.sourceKey(), session)
+	p.forceRebuild = p.forceRebuild || p.pendingReplay.Pending()
+	return err
+}
+
 // Only a classified row counts as a committed turn index. A pending row
 // carries the index its turn *will* commit to, so treating it as the high
 // water mark makes the next assistant entry advance past it and strands the
@@ -1421,6 +1445,10 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 	if err != nil {
 		return p, err
 	}
+	if err := p.captureReplay(ctx, s.Store.DB, checkpoint.session); err != nil {
+		return p, err
+	}
+	forceRebuild = p.forceRebuild
 	cursor := checkpoint.cursor
 	state := parseState{codexCumulative: map[string]map[string]int64{}, session: checkpoint.session, turn: checkpoint.turn, model: checkpoint.model}
 	// priorStarted survives the reset below on purpose. A rewritten transcript
@@ -1547,6 +1575,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			return err
 		}
 		events, p.codexResponses = codex.reduce()
+		p.legacyExecutionStarts = codex.legacyExecutionStarts
 		return nil
 	}
 	if standaloneRollout(entry, checkpoint) {
@@ -1822,17 +1851,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 // publishFacts writes events and tool calls of one source, through the cold
 // bulk path when cold allows it, and adds their logical changes to r. It
 // returns the rejected native record offsets for the remaining signal writes.
-//
-// threads is the thread identity of the source. Before any fact is written,
-// OTel ownership of those threads is retracted in the same transaction, so a
-// child thread whose facts are accounted under its parent's session ID is
-// never counted from both JSONL and OTel, in any block of any publication.
-func publishFacts(ctx context.Context, tx *sql.Tx, path string, threads []string, cold bool, events []Event, tools []activity.Record, r map[string]int) (map[int64]bool, error) {
-	if len(threads) > 0 {
-		if _, err := store.RetractTelemetryForJSONLThreads(ctx, tx, threads, time.Now()); err != nil {
-			return nil, err
-		}
-	}
+func publishFacts(ctx context.Context, tx *sql.Tx, path string, cold bool, events []Event, tools []activity.Record, r map[string]int) (map[int64]bool, error) {
 	if cold {
 		handled, imported, updated, err := publishColdSource(ctx, tx, path, events, tools)
 		if err != nil {
@@ -1929,9 +1948,15 @@ func publishRequestFacts(ctx context.Context, tx *sql.Tx, path string, events []
 func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSource) error {
 	defer perftrace.Span(perftrace.UsagePublication)()
 	r, path, client, entry, state := p.r, p.entry.Path, p.entry.Client, p.entry, p.state
+	p.publicationAt = s.now()
+	p.telemetrySettlement = nil
+	p.localExecutionSource = s.localCodexExecutionSource(p)
 	reset, sourceMutated, found, cursor := p.reset, p.sourceMutated, p.found, p.cursor
 	coverage := ingest.CoverageOffset(entry.Identity, entry.Size, cursor)
 	if p.checkpointOnly {
+		if err := store.FillUsageSourceIdentity(ctx, tx, entry.sourceKey()); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE usage_source_files SET identity=?,size=?,modified_at=?,changed_at=?,prefix_hash=?,antigravity_proof=NULL WHERE path=?`, entry.Identity, entry.Size, entry.ModifiedAt, entry.ChangedAt, p.anchorHash, path); err != nil {
 			return err
 		}
@@ -1951,9 +1976,23 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 			return codexResponseDigest(binding.eventKey) != ""
 		})
 	}
-	if reset {
-		if _, err = tx.ExecContext(ctx, "DELETE FROM usage_events WHERE source_path=? AND event_key NOT GLOB 'codex:response:*'", path); err != nil {
+	var bookedLegacy map[string]bool
+	preserveCodexUsage := false
+	var rebindLegacyPending map[string]bool
+	if reset && client == "codex" {
+		bookedLegacy, preserveCodexUsage, err = prepareCodexReset(ctx, tx, p)
+		if err != nil {
 			return err
+		}
+		if sourceMutated {
+			rebindLegacyPending = uniqueRolloutCandidateKeys(p.events)
+		}
+	}
+	if reset {
+		if !p.pendingReplay.Pending() && !preserveCodexUsage {
+			if _, err = tx.ExecContext(ctx, "DELETE FROM usage_events WHERE source_path=? AND event_key NOT GLOB 'codex:response:*'", path); err != nil {
+				return err
+			}
 		}
 		if _, err = tx.ExecContext(ctx, "DELETE FROM usage_tool_calls WHERE source_path=?", path); err != nil {
 			return err
@@ -1976,10 +2015,27 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	if err = publishRequestFacts(ctx, tx, path, p.facts, r); err != nil {
 		return err
 	}
+	admitted := make([]Event, 0, len(p.events))
 	for _, event := range p.events {
+		if bookedLegacy[event.Key] {
+			if preserveCodexUsage {
+				// The prior fact still owns this key. Keep its charged
+				// vector, even when the rewritten source lost its proof.
+				continue
+			}
+		} else {
+			admit, err := reconcilePreparedRollout(ctx, tx, p, event, "", "codex_legacy", p.legacyExecutionStarts[event.Key], rebindLegacyPending[event.Key], affected)
+			if err != nil {
+				return err
+			}
+			if !admit {
+				continue
+			}
+		}
+		admitted = append(admitted, event)
 		affected[event.Client+"\x00"+event.SessionID] = [2]string{event.Client, event.SessionID}
 	}
-	rejectedOffsets, err := publishFacts(ctx, tx, path, p.sourceThreads(), !found && entry.native == nil, p.events, p.tools, r)
+	rejectedOffsets, err := publishFacts(ctx, tx, path, !found && entry.native == nil, admitted, p.tools, r)
 	if err != nil {
 		return err
 	}
@@ -2033,9 +2089,46 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,turn_id,model,session_started_at,parser_version,codex_cumulative_json,imported,replaced,malformed,unsupported,modified_at,changed_at,thread_id,antigravity_proof) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET antigravity_proof=excluded.antigravity_proof,thread_id=excluded.thread_id, identity=excluded.identity,size=excluded.size,cursor=excluded.cursor,prefix_hash=excluded.prefix_hash,session_id=excluded.session_id,turn_id=excluded.turn_id,model=excluded.model,session_started_at=excluded.session_started_at,parser_version=excluded.parser_version,codex_cumulative_json=excluded.codex_cumulative_json,imported=usage_source_files.imported+excluded.imported,replaced=usage_source_files.replaced+excluded.replaced,malformed=usage_source_files.malformed+excluded.malformed,unsupported=usage_source_files.unsupported+excluded.unsupported,modified_at=excluded.modified_at,changed_at=excluded.changed_at`, path, entry.Identity, entry.Size, cursor, p.anchorHash, state.session, storedTurn, state.model, startedAt, currentUsageRevision(client), string(cumulativeBytes), r["imported"], r["replaced"], r["malformed"], r["unsupported"], entry.ModifiedAt, entry.ChangedAt, p.thread, proof)
+	var formatID string
+	if p.recognizedUsagePrefix || len(p.events) != 0 || len(p.codexResponses) != 0 {
+		if format, ok := ingest.DefaultRegistry().DefaultFormat(sourceid.Client(client)); ok {
+			formatID = format.ID
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO usage_source_files(
+	  path,identity,size,cursor,prefix_hash,session_id,turn_id,model,session_started_at,parser_version,
+	  codex_cumulative_json,imported,replaced,malformed,unsupported,modified_at,changed_at,thread_id,antigravity_proof,format_id)
+	VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	ON CONFLICT(path) DO UPDATE SET antigravity_proof=excluded.antigravity_proof,thread_id=excluded.thread_id,
+	  identity=excluded.identity,size=excluded.size,cursor=excluded.cursor,prefix_hash=excluded.prefix_hash,
+	  session_id=excluded.session_id,turn_id=excluded.turn_id,model=excluded.model,session_started_at=excluded.session_started_at,
+	  parser_version=excluded.parser_version,codex_cumulative_json=excluded.codex_cumulative_json,
+	  imported=usage_source_files.imported+excluded.imported,replaced=usage_source_files.replaced+excluded.replaced,
+	  malformed=usage_source_files.malformed+excluded.malformed,unsupported=usage_source_files.unsupported+excluded.unsupported,
+	  modified_at=excluded.modified_at,changed_at=excluded.changed_at,
+	  format_id=COALESCE(NULLIF(excluded.format_id,''),usage_source_files.format_id)`,
+		path, entry.Identity, entry.Size, cursor, p.anchorHash, state.session, storedTurn, state.model, startedAt,
+		currentUsageRevision(client), string(cumulativeBytes), r["imported"], r["replaced"], r["malformed"], r["unsupported"],
+		entry.ModifiedAt, entry.ChangedAt, p.thread, proof, formatID)
 	if err != nil {
 		return err
+	}
+	if err := store.FillUsageSourceIdentity(ctx, tx, entry.sourceKey()); err != nil {
+		return err
+	}
+	if p.telemetrySettlement != nil {
+		if err := p.telemetrySettlement.Finalize(ctx, tx, p.publicationAt); err != nil {
+			return err
+		}
+	}
+	if coverage >= entry.Size {
+		capture := p.pendingReplay
+		if capture.Session != state.session {
+			capture.SessionGeneration = 0
+		}
+		if err := ingest.CompleteUsageReplay(ctx, tx, entry.sourceKey(), capture); err != nil {
+			return err
+		}
 	}
 	finishSessions := perftrace.Span(perftrace.UsageSessionRebuild)
 	err = rebuildSessions(ctx, tx, affected)
@@ -2055,7 +2148,26 @@ func (s *Service) commitUnchangedSourceCoverage(ctx context.Context, entry Inven
 // until every source has committed, so a split commit exposes nothing early.
 func (s *Service) commitUnchangedSourcesCoverage(ctx context.Context, entries []InventoryEntry, failures *ingest.FailureCache) error {
 	if s.CoverageInventoryID == "" {
-		return s.retryUnchangedFailures(ctx, entries, failures)
+		issues := s.retryUnchangedFailures(ctx, entries, failures)
+		var upgrades []InventoryEntry
+		for _, entry := range entries {
+			if entry.needsSourceIdentity && failures.Known(entry.source()) == nil {
+				upgrades = append(upgrades, entry)
+			}
+		}
+		if len(upgrades) == 0 || issues != nil && !ingest.IsSourceReadError(issues) {
+			return issues
+		}
+		// These writes only label checkpoints. Keep the previous coverage
+		// authority when there is no replacement inventory.
+		for block := range slices.Chunk(upgrades, writeTxRows) {
+			err := s.commitUnchangedCoverageBlock(ctx, block, failures)
+			if err != nil && !ingest.IsSourceReadError(err) {
+				return errors.Join(issues, err)
+			}
+			issues = errors.Join(issues, err)
+		}
+		return issues
 	}
 	var issues error
 	for {
@@ -2078,6 +2190,14 @@ func (s *Service) commitUnchangedCoverageBlock(ctx context.Context, entries []In
 		return err
 	}
 	defer w.abort()
+	restoreCoverage := func() error { return nil }
+	if s.CoverageInventoryID == "" {
+		var err error
+		restoreCoverage, err = store.PreserveSourceCoverage(ctx, w.tx)
+		if err != nil {
+			return err
+		}
+	}
 	var issues error
 	confirmed := make([]InventoryEntry, 0, len(entries))
 	for _, entry := range entries {
@@ -2097,6 +2217,9 @@ func (s *Service) commitUnchangedCoverageBlock(ctx context.Context, entries []In
 		}
 	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := restoreCoverage(); err != nil {
 		return err
 	}
 	if err := w.commit(); err != nil {
@@ -2644,13 +2767,13 @@ WHERE (usage_sessions.first_at,usage_sessions.last_at,usage_sessions.started_at)
 		// The span follows the executing session, including when a stored
 		// requester anchor holds an independent Guardian subtotal.
 		own := ` FROM usage_events e WHERE e.client=? AND e.session_id=?`
-		query := `INSERT INTO usage_sessions(client,session_id,first_at,last_at,started_at) SELECT client,session_id,MIN(event_at),MAX(event_at),COALESCE((SELECT MIN(f.session_started_at) FROM usage_source_files f WHERE f.session_id=? AND f.session_started_at<>''),'') FROM usage_events WHERE client=? AND session_id=? GROUP BY client,session_id`
+		query := `INSERT INTO usage_sessions(client,session_id,first_at,last_at,started_at) SELECT client,session_id,MIN(event_at),MAX(event_at),COALESCE((SELECT MIN(f.session_started_at) FROM usage_source_files f WHERE f.session_id=? AND f.client=usage_events.client AND f.session_started_at<>''),'') FROM usage_events WHERE client=? AND session_id=? GROUP BY client,session_id`
 		if pair[0] == "codex" {
 			own = ` FROM usage_events e LEFT JOIN usage_request_facts f USING(event_key)
 WHERE e.client=? AND e.session_id=? AND ` + codexMeasuredSQL + ` AND ` + codexExecutionSQL
 			query = `INSERT INTO usage_sessions(client,session_id,first_at,last_at,started_at)
 SELECT e.client,e.session_id,MIN(e.event_at),MAX(e.event_at),
-COALESCE((SELECT MIN(s.session_started_at) FROM usage_source_files s WHERE s.session_id=? AND s.session_started_at<>''),'')` +
+COALESCE((SELECT MIN(s.session_started_at) FROM usage_source_files s WHERE s.session_id=? AND s.client='codex' AND s.session_started_at<>''),'')` +
 				own + ` GROUP BY e.client,e.session_id`
 		}
 		if pair[0] == ingest.Antigravity {
@@ -2659,7 +2782,7 @@ COALESCE((SELECT MIN(s.session_started_at) FROM usage_source_files s WHERE s.ses
 			query = `INSERT INTO usage_sessions(client,session_id,first_at,last_at,started_at)
 SELECT client,session_id,MIN(rtrim(event_at,'Z'))||'Z',MAX(rtrim(event_at,'Z'))||'Z',
 COALESCE((SELECT MIN(rtrim(f.session_started_at,'Z'))||'Z' FROM usage_source_files f
-WHERE f.session_id=? AND f.identity LIKE 'agy:%' AND f.session_started_at<>''),'')
+WHERE f.session_id=? AND f.client='antigravity' AND f.source_kind='conversation' AND f.session_started_at<>''),'')
 FROM usage_events WHERE client=? AND session_id=? GROUP BY client,session_id`
 		}
 		result, err := tx.ExecContext(ctx, query+update, pair[1], pair[0], pair[1])

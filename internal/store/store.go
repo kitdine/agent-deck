@@ -33,7 +33,8 @@ const (
 	ClaudeLocalQuotaSchemaVersion    = QuotaSessionSamplesSchemaVersion + 1
 	AntigravitySchemaVersion         = ClaudeLocalQuotaSchemaVersion + 1
 	AntigravityProofSchemaVersion    = AntigravitySchemaVersion + 1
-	CurrentSchemaVersion             = AntigravityProofSchemaVersion
+	SourceRowIdentitySchemaVersion   = AntigravityProofSchemaVersion + 1
+	CurrentSchemaVersion             = SourceRowIdentitySchemaVersion
 	CodeProviderNotFound             = "provider_not_found"
 	CodeCredentialNotFound           = "credential_not_found"
 )
@@ -180,7 +181,13 @@ func sessionProofColumn(ctx context.Context, db sqliteRowQueryer) (bool, error) 
 func coreProofSchema(ctx context.Context, db sqliteRowQueryer) (int, error) {
 	var version, count int
 	var valid sql.NullBool
-	err := db.QueryRowContext(ctx, "SELECT version, (SELECT count(*) FROM schema_metadata), ("+proofColumnSQL+") FROM schema_metadata", "usage_source_files").Scan(&version, &count, &valid)
+	var sourceIdentityReady bool
+	err := db.QueryRowContext(ctx, `SELECT version, (SELECT count(*) FROM schema_metadata), (`+proofColumnSQL+`),
+	  (SELECT count(*)=4 FROM pragma_table_xinfo('usage_source_files')
+	    WHERE hidden=0 AND type='TEXT' COLLATE NOCASE AND name IN ('client','source_kind','format_id','adapter_cursor'))
+	  AND (SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('usage_correction_evidence','usage_replay_pending'))
+	  AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='telemetry_jsonl_retracts_otel')
+	  FROM schema_metadata`, "usage_source_files").Scan(&version, &count, &valid, &sourceIdentityReady)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && count != 1) {
 		return 0, ErrUnknownSchema
 	}
@@ -191,6 +198,9 @@ func coreProofSchema(ctx context.Context, db sqliteRowQueryer) (int, error) {
 		return 0, err
 	}
 	if valid.Valid != (version >= AntigravityProofSchemaVersion) || (valid.Valid && !valid.Bool) {
+		return 0, ErrUnknownSchema
+	}
+	if version >= SourceRowIdentitySchemaVersion && !sourceIdentityReady {
 		return 0, ErrUnknownSchema
 	}
 	return version, nil

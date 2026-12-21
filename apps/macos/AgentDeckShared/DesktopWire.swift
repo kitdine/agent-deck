@@ -1978,7 +1978,7 @@ public struct DesktopSourceCoverageV2: Codable, Equatable, Sendable {
 }
 
 public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
-	public static let maximumSupportedCoreSchema = 41
+	public static let maximumSupportedCoreSchema = 42
 
 	// Schema 32 adds derived caches; 33 adds telemetry observations; 34 adds
 	// session-origin storage; 35 adds a source thread identity column and
@@ -1990,6 +1990,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 	// Schema 39 adds local quota attribution and scheduling and can retain schemas 37 and 38.
 	// Schema 40 adds a client scope and needs a same-version publication of both domains.
 	// Schema 41 only adds checkpoint proof, absent from the projection.
+	// Schema 42 changes usage ownership and needs a same-version publication.
 	// Keep these exceptions aligned with Go.
 	public static func compatibleCoreSchema(stored: Int, current: Int) -> Bool {
 		guard stored > 0, current <= maximumSupportedCoreSchema else { return false }

@@ -16,6 +16,7 @@ import "github.com/kitdine/agent-deck/internal/store"
 // be retained with live subscription reprojection. Migration 40 adds a
 // client scope, so it requires a same-version publication of both domains.
 // Migration 41 only adds checkpoint proof, absent from the projection.
+// Migration 42 changes usage ownership and needs a same-version publication.
 func compatibleServingCoreSchema(stored, current int) bool {
 	if stored <= 0 || current > store.CurrentSchemaVersion {
 		return false

@@ -293,6 +293,11 @@ func portableSnapshot(ctx context.Context, path string, exportCleanup func(conte
 	if err = clearSnapshotProofs(ctx, database, table); err != nil {
 		return nil, err
 	}
+	if table == "usage_source_files" {
+		if err = validatePortableUsageEvidence(ctx, database); err != nil {
+			return nil, err
+		}
+	}
 	var busy, logFrames, checkpointed int
 	if err = database.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
 		return nil, err
@@ -308,6 +313,70 @@ func portableSnapshot(ctx context.Context, path string, exportCleanup func(conte
 		return nil, err
 	}
 	return os.ReadFile(compactPath)
+}
+
+// Portable snapshots keep usage facts and confirmed mappings. A local
+// capture generation cannot certify a pending candidate on another machine.
+func validatePortableUsageEvidence(ctx context.Context, database *sql.DB) error {
+	var present bool
+	if err := database.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master
+	  WHERE type='table' AND name='usage_correction_evidence')`).Scan(&present); err != nil || !present {
+		return err
+	}
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var invalid bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+	  SELECT 1 FROM usage_correction_evidence p WHERE
+	    p.client NOT IN ('codex','claude','antigravity','opencode')
+	    OR (p.kind='alias' AND (p.evidence_key='' OR p.canonical_key='' OR p.evidence_key=p.canonical_key
+	      OR NOT EXISTS(SELECT 1 FROM usage_events e WHERE e.event_key=p.canonical_key AND e.client=p.client)
+	      OR EXISTS(SELECT 1 FROM usage_correction_evidence a
+	        WHERE a.client=p.client AND a.kind='alias' AND a.evidence_key=p.canonical_key)))
+	    OR (p.kind='detached' AND NOT EXISTS(
+	      SELECT 1 FROM usage_events e WHERE e.event_key=p.evidence_key AND e.client=p.client))
+	    OR (p.kind='pending' AND (json_type(p.old_keys) IS NOT 'array' OR json_type(p.candidate_json) IS NOT 'object'
+	      OR EXISTS(SELECT 1 FROM json_each(p.old_keys) k WHERE k.type<>'text' OR k.value='' OR NOT EXISTS(
+	        SELECT 1 FROM usage_events e WHERE e.event_key=k.value AND e.client=p.client
+	        UNION ALL SELECT 1 FROM usage_correction_evidence a
+	          WHERE a.client=p.client AND a.kind='alias' AND a.evidence_key=k.value))))
+	)`).Scan(&invalid); err != nil {
+		return fmt.Errorf("%w: invalid usage evidence: %v", ErrInvalidArchive, err)
+	}
+	if invalid {
+		return fmt.Errorf("%w: usage evidence references", ErrInvalidArchive)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+	  SELECT 1 FROM usage_replay_pending p WHERE
+	    typeof(p.client)<>'text' OR p.client NOT IN ('codex','claude','antigravity','opencode')
+	    OR p.domain<>'usage' OR p.target_kind NOT IN ('source','session')
+	    OR typeof(p.target_key)<>'text' OR p.target_key=''
+	    OR json_type(p.reasons) IS NOT 'array' OR json_array_length(p.reasons)=0
+	    OR json_type(p.completed_sources) IS NOT 'array'
+	    OR EXISTS(SELECT 1 FROM json_each(p.reasons) r
+	        WHERE r.type<>'text' OR r.value NOT IN ('forced','recovery','mutation','revision','evidence','takeover'))
+	    OR EXISTS(SELECT 1 FROM json_each(p.completed_sources) s WHERE s.type<>'text' OR s.value='')
+	)`).Scan(&invalid); err != nil || invalid {
+		return fmt.Errorf("%w: usage replay state", ErrInvalidArchive)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+	  SELECT 1 FROM usage_source_files s WHERE
+	    (s.client IS NOT NULL AND (typeof(s.client)<>'text' OR s.client NOT IN ('','codex','claude','antigravity','opencode')))
+	    OR typeof(s.source_kind)<>'text' OR s.source_kind NOT IN ('','transcript','conversation','telemetry','db-session','sidecar')
+	    OR (NULLIF(s.client,'') IS NOT NULL AND
+	      ((s.identity GLOB 'agy:?*' AND (s.client<>'antigravity' OR s.source_kind NOT IN ('','conversation')))
+	        OR EXISTS(SELECT 1 FROM usage_events e WHERE e.source_path=s.path AND e.client<>s.client)))
+	)`).Scan(&invalid); err != nil || invalid {
+		return fmt.Errorf("%w: usage source identity", ErrInvalidArchive)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE usage_correction_evidence SET read_generation='',
+	  evidence_version=evidence_version+1 WHERE kind='pending' AND read_generation<>''`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func clearSnapshotProofs(ctx context.Context, database *sql.DB, table string) error {

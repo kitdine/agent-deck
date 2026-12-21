@@ -88,6 +88,9 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource, coo
 	p.thread = sql.NullString{Valid: true}
 	p.priorStarted = checkpoint.started
 	p.state.session = src.Native.Summary.ID
+	if err := p.captureReplay(ctx, s.Store.DB, p.state.session); err != nil {
+		return err
+	}
 	priorKey, priorClass, priorIntent := decodeAntigravityCursor(checkpoint.turn)
 	cursorKey := src.Native.SessionCursorKey(priorKey)
 	reuse := !p.forceRebuild && priorKey == cursorKey && checkpoint.parserVersion == currentUsageRevision(entry.Client) &&

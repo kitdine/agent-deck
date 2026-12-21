@@ -167,7 +167,35 @@ func TestReplayMarkersPersistOnlyTheUsageClosureInTheCoreTransaction(t *testing.
 	if got := sourceVersions(t, database); !reflect.DeepEqual(got, before) {
 		t.Fatalf("rejected markers changed versions: %v", got)
 	}
-	// A rolled-back marker leaves no trace.
+	type pendingTarget struct {
+		client, domain, kind, key string
+		generation                int64
+	}
+	pending := func() []pendingTarget {
+		t.Helper()
+		rows, err := database.DB.QueryContext(ctx, `SELECT client,domain,target_kind,target_key,generation
+		  FROM usage_replay_pending ORDER BY target_kind,target_key`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []pendingTarget
+		for rows.Next() {
+			var item pendingTarget
+			if err := rows.Scan(&item.client, &item.domain, &item.kind, &item.key, &item.generation); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, item)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if got := pending(); len(got) != 0 {
+		t.Fatalf("rejected markers left pending targets: %+v", got)
+	}
+	// A rolled-back marker leaves neither the session nor its source target.
 	tx, err := database.DB.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -175,27 +203,42 @@ func TestReplayMarkersPersistOnlyTheUsageClosureInTheCoreTransaction(t *testing.
 	if err := ingest.MarkSessionReplay(ctx, tx, sourceid.Claude, "A", ingest.DomainUsage, ingest.ReasonEvidence); err != nil {
 		t.Fatal(err)
 	}
-	_ = tx.Rollback()
+	var dirty int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM usage_replay_pending`).Scan(&dirty); err != nil || dirty != 2 {
+		t.Fatalf("transaction contains %d targets, want session and source: %v", dirty, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if got := pending(); len(got) != 0 {
+		t.Fatalf("rolled-back marker left pending targets: %+v", got)
+	}
 	if got := sourceVersions(t, database); !reflect.DeepEqual(got, before) {
 		t.Fatalf("rolled-back marker changed versions: %v", got)
 	}
-	for range 2 {
+	register := func() {
+		t.Helper()
 		if err := mark(func(tx *sql.Tx) error {
 			return ingest.MarkSessionReplay(ctx, tx, sourceid.Claude, "A", ingest.DomainUsage, ingest.ReasonEvidence)
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	after := sourceVersions(t, database)
-	for path, version := range after {
-		want := before[path]
-		if path == paths["claudeA"] {
-			want = replayParserVersion
-		}
-		if version != want {
-			t.Errorf("%s version = %d, want %d", filepath.Base(path), version, want)
-		}
+	register()
+	targets := pending()
+	if len(targets) != 2 || targets[0].generation <= 0 || targets[1].generation <= targets[0].generation ||
+		targets[0] != (pendingTarget{"claude", "usage", "session", "A", targets[0].generation}) ||
+		targets[1] != (pendingTarget{"claude", "usage", "source", paths["claudeA"], targets[1].generation}) {
+		t.Fatalf("committed targets = %+v, want only Claude A session and source", targets)
 	}
+	register()
+	if got := pending(); !slices.Equal(got, targets) {
+		t.Fatalf("repeat changed pending targets or generations: %+v -> %+v", targets, got)
+	}
+	if got := sourceVersions(t, database); !reflect.DeepEqual(got, before) {
+		t.Fatalf("markers changed parser versions: %v, want %v", got, before)
+	}
+
 	inventory, err := service.Inventory(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -217,6 +260,10 @@ func TestReplayMarkersPersistOnlyTheUsageClosureInTheCoreTransaction(t *testing.
 	if got := sourceVersions(t, database); !reflect.DeepEqual(got, before) {
 		t.Fatalf("replay left versions %v, want %v", got, before)
 	}
+	if got := pending(); len(got) != 0 {
+		t.Fatalf("successful replay left pending targets: %+v", got)
+	}
+
 	if inventory, err = service.Inventory(ctx); err != nil || len(inventory.Mutated) != 0 {
 		t.Fatalf("second inventory mutated=%v err=%v", inventory.Mutated, err)
 	}
@@ -343,6 +390,14 @@ func TestFormatRegistryCommittedCodexUsageKeepsExecutionEvidence(t *testing.T) {
 			t.Fatalf("unplaced %s facts = %+v, err = %v", family, facts, err)
 		}
 	}
+	// An upgraded mixed-client checkpoint can retain an assessed thread
+	// while its source identity remains unknown.
+	identityExec(t, s, `UPDATE usage_source_files SET client=NULL WHERE path=?`, legacy)
+	checkUnplaced("billing-session", "codex-legacy", legacyFact)
+	identityExec(t, s, `UPDATE usage_source_files SET client='codex',source_kind='sidecar' WHERE path=?`, legacy)
+	checkUnplaced("billing-session", "codex-legacy", legacyFact)
+	identityExec(t, s, `UPDATE usage_source_files SET source_kind='transcript' WHERE path=?`, legacy)
+
 	identityExec(t, s, "UPDATE usage_events SET source_offset=source_offset+1 WHERE event_key=?", execution.EventKey)
 	checkUnplaced(treeChild, "codex-response", execution)
 	identityExec(t, s, "UPDATE usage_events SET source_offset=source_offset-1,source_path=? WHERE event_key=?", parent, execution.EventKey)

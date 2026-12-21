@@ -219,7 +219,7 @@ func (r *Registry) FindCommittedUsage(ctx context.Context, q Queryer, scope Usag
 	e.source_path,e.source_offset,e.event_id,COALESCE(s.thread_id,''),COALESCE(f.facts_json,'')
 	FROM usage_events e
 	LEFT JOIN usage_source_files s ON e.client='codex' AND e.event_key NOT GLOB 'codex:response:*'
-		AND s.path=e.source_path AND e.source_offset>=0 AND e.source_offset<s.cursor
+		AND s.path=e.source_path AND s.client='codex' AND s.source_kind='transcript' AND e.source_offset>=0 AND e.source_offset<s.cursor
 	LEFT JOIN usage_request_facts f ON e.client='codex' AND e.event_key GLOB 'codex:response:*' AND f.event_key=e.event_key
 	WHERE e.client=? AND e.session_id=? AND (e.event_key IN (SELECT value FROM json_each(?)) OR (? AND e.event_at>=? AND e.event_at<?))
 	ORDER BY e.event_at,e.event_key`, string(scope.Client), scope.Session, string(anchors), hasRange, scope.From, scope.To)

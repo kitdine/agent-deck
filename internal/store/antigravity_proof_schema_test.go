@@ -15,8 +15,8 @@ func TestAntigravityProofSchemaFresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer core.Close()
-	if version, err := core.SchemaVersion(ctx); err != nil || version != 41 {
-		t.Errorf("fresh core schema = %d, want 41: %v", version, err)
+	if version, err := core.SchemaVersion(ctx); err != nil || version != 42 {
+		t.Errorf("fresh core schema = %d, want 42: %v", version, err)
 	}
 	sessions, err := OpenSessions(ctx, root)
 	if err != nil {
@@ -192,24 +192,25 @@ func TestAntigravityProofSchemaUpgradeRollsBackAndRetries(t *testing.T) {
 		t.Fatal("partial migration persisted")
 	}
 	ownershipExec(t, raw, "DROP TRIGGER interrupt_upgrade")
-	for _, open := range []func(context.Context, string) (*Store, error){Open, OpenReadOnly} {
-		core, err := open(ctx, root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		checkProofProjection(t, core, "usage_source_files", false)
-		if version, err := core.SchemaVersion(ctx); err != nil || version != 41 {
-			t.Fatalf("upgraded schema=%d: %v", version, err)
-		}
-		if got, err := core.DerivedSnapshotGeneration(ctx); err != nil || got != want {
-			t.Fatalf("core generation=%+v, want %+v: %v", got, want, err)
-		}
-		if ownershipCount(t, core.DB, `SELECT count(*) FROM usage_source_files JOIN usage_events ON source_path=path
-			WHERE path='p' AND cursor=17 AND prefix_hash='hash' AND turn_id='turn' AND event_key='k' AND input_tokens=37`) != 1 {
-			t.Fatal("usage checkpoint or event changed")
-		}
-		if err := core.Close(); err != nil {
-			t.Fatal(err)
-		}
+	if err := migrate(ctx, raw, migrations[:AntigravityProofSchemaVersion]); err != nil {
+		t.Fatal(err)
+	}
+	core, err := OpenReadOnly(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkProofProjection(t, core, "usage_source_files", false)
+	if version, err := core.SchemaVersion(ctx); err != nil || version != 41 {
+		t.Fatalf("upgraded schema=%d: %v", version, err)
+	}
+	if got, err := core.DerivedSnapshotGeneration(ctx); err != nil || got != want {
+		t.Fatalf("core generation=%+v, want %+v: %v", got, want, err)
+	}
+	if ownershipCount(t, core.DB, `SELECT count(*) FROM usage_source_files JOIN usage_events ON source_path=path
+		WHERE path='p' AND cursor=17 AND prefix_hash='hash' AND turn_id='turn' AND event_key='k' AND input_tokens=37`) != 1 {
+		t.Fatal("usage checkpoint or event changed")
+	}
+	if err := core.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

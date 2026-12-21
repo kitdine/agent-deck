@@ -1,8 +1,6 @@
 package ingest
 
 import (
-	"context"
-	"database/sql"
 	"errors"
 	"sort"
 
@@ -274,84 +272,3 @@ func (r *Registry) Dependencies(client sourceid.Client, session string, domain D
 // ErrReplayDomainUnsupported rejects a persistent replay marker for a domain
 // whose pending table does not exist in this database.
 var ErrReplayDomainUnsupported = errors.New("replay marker domain is not supported in the core database")
-
-// MarkReplay persists a replay request for one usage source in the core
-// database transaction. Until the replay pending table exists it uses the
-// compatible ReplayMarker, so repeated requests are idempotent and a source
-// that has no row yet is read in full when first seen anyway.
-func MarkReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, domain Domain, reason ReplayReason) error {
-	if err := markableReplay(tx, domain, reason); err != nil {
-		return err
-	}
-	if _, ok := sourceid.LookupClient(string(key.Client)); !ok || key.Stored == "" {
-		return errors.New("replay marker requires a source key with a known client")
-	}
-	_, err := tx.ExecContext(ctx, `UPDATE usage_source_files SET parser_version=? WHERE path=?`, ReplayMarker, key.Stored)
-	return err
-}
-
-// MarkSessionReplay marks the usage closure of (client, session) in the core
-// database transaction, one MarkReplay per member. A row joins only when its
-// stored key and event clients prove the client.
-func MarkSessionReplay(ctx context.Context, tx *sql.Tx, client sourceid.Client, sessionID string, domain Domain, reason ReplayReason) error {
-	return defaultRegistry.MarkSessionReplay(ctx, tx, client, sessionID, domain, reason)
-}
-
-// MarkSessionReplay marks a session's usage closure in this registry.
-func (r *Registry) MarkSessionReplay(ctx context.Context, tx *sql.Tx, client sourceid.Client, sessionID string, domain Domain, reason ReplayReason) error {
-	if err := markableReplay(tx, domain, reason); err != nil {
-		return err
-	}
-	if _, ok := sourceid.LookupClient(string(client)); !ok || sessionID == "" {
-		return errors.New("session replay marker requires a known client and session")
-	}
-	rows, err := committedSessionRows(ctx, tx, sessionID)
-	if err != nil {
-		return err
-	}
-	for _, key := range r.Dependencies(client, sessionID, domain, rows).Members {
-		if err := MarkReplay(ctx, tx, key, domain, reason); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func markableReplay(tx *sql.Tx, domain Domain, reason ReplayReason) error {
-	if domain != DomainUsage {
-		return ErrReplayDomainUnsupported
-	}
-	if tx == nil {
-		return errors.New("replay marker requires a core database transaction")
-	}
-	if !reason.valid() {
-		return errors.New("invalid replay reason")
-	}
-	return nil
-}
-
-func committedSessionRows(ctx context.Context, tx *sql.Tx, sessionID string) ([]SourceRow, error) {
-	result, err := tx.QueryContext(ctx, `SELECT s.path,s.identity,s.parser_version,
-	COALESCE((SELECT json_group_array(client) FROM (SELECT DISTINCT e.client FROM usage_events e WHERE e.source_path=s.path)),'[]')
-	FROM usage_source_files s WHERE s.session_id=? ORDER BY s.path`, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	defer result.Close()
-	var rows []SourceRow
-	for result.Next() {
-		var path, identity, clients string
-		var revision int
-		if err := result.Scan(&path, &identity, &revision, &clients); err != nil {
-			return nil, err
-		}
-		row := SourceRow{Session: sessionID, Revision: revision}
-		if key, ok := sourceid.ParseStored(path, sourceid.RowIdentity{Identity: identity, EventClients: decodeClients(clients)}); ok {
-			row.Key = key
-		} else {
-			row.Key = sourceid.Key{Stored: path}
-		}
-		rows = append(rows, row)
-	}
-	return rows, result.Err()
-}

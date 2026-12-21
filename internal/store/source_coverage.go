@@ -359,5 +359,20 @@ func (s *Store) ReadSourceCoverage(ctx context.Context) (SourceCoverage, error) 
 	} else if runState == "update_pending" || (runState == "pending" && coverage.Committed == 0) {
 		coverage.State = "update_pending"
 	}
+	if coverage.State == "complete" && epochTable == "derived_snapshot_generation" {
+		var present, pending bool
+		if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master
+		  WHERE type='table' AND name='usage_correction_evidence')`).Scan(&present); err != nil {
+			return SourceCoverage{}, err
+		}
+		if present {
+			if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_correction_evidence WHERE kind='pending')`).Scan(&pending); err != nil {
+				return SourceCoverage{}, err
+			}
+			if pending {
+				coverage.State = "partial"
+			}
+		}
+	}
 	return coverage, nil
 }

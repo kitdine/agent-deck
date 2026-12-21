@@ -43,17 +43,18 @@ func TestIncompleteTokenComponentsRemainUnknownAndUncounted(t *testing.T) {
 	}
 }
 
-func TestSettlementRetractsLegacyIncompleteContributions(t *testing.T) {
+func TestSettlementPreservesAlreadyCountedLegacyIncompleteContributions(t *testing.T) {
 	database, _ := openStore(t)
 	ownedConversation(t, database, "legacy-partial")
 	if _, err := database.DB.Exec(`UPDATE telemetry_observations SET input_tokens=NULL WHERE thread_id='legacy-partial'`); err != nil {
 		t.Fatal(err)
 	}
 	result := settle(t, database, receivedAt.Add(time.Hour))
-	if !result.Changed || result.Retracted != 1 {
-		t.Fatalf("legacy contribution not retracted: %+v", result)
+	if result.Changed || result.Retracted != 0 {
+		t.Fatalf("legacy contribution changed: %+v", result)
 	}
-	assertOwnership(t, database, "legacy-partial", ownership{states: map[string]int{"capture_only": 1}})
+	assertOwnership(t, database, "legacy-partial", ownership{otelEvents: 1, otelTokens: 1010,
+		usageSessions: 1, markers: 1, states: map[string]int{"otel_owned": 1}})
 	if result := settle(t, database, receivedAt.Add(2*time.Hour)); result.Changed {
 		t.Fatalf("repeated demotion changed counted data: %+v", result)
 	}
