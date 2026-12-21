@@ -25,8 +25,8 @@ created: 2026-12-19
 | --- | --- | --- |
 | 1. `source-identity` | [x] | [x] |
 | 2. `format-registry` | [x] | [x] |
-| 3. `source-row-identity` | [ ] | [ ] |
-| 4. `client-scoped-ownership` | [ ] | [ ] |
+| 3. `source-row-identity` | [x] | [x] |
+| 4. `client-scoped-ownership` | [x] | [x] |
 | 5. `no-withdrawal-replay` | [ ] | [ ] |
 | 6. `quota-descriptors` | [x] | [x] |
 | 7. `format-recognition` | [ ] | [ ] |
