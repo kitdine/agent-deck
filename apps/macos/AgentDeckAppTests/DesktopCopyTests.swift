@@ -263,10 +263,26 @@ final class DesktopCopyTests: XCTestCase {
 			"en": [
 				DesktopCopy.menuCheckForUpdates: "Check for Updates…",
 				DesktopCopy.menuUpdateAvailable: "Update Available…",
+				DesktopCopy.settingsAppUpdates: "App Updates",
+				DesktopCopy.settingsCheckAutomatically: "Automatically check for updates",
+				DesktopCopy.settingsCheckAutomaticallyNote: "Checks GitHub for a new release once a day. Requests contain no usage or account data.",
+				DesktopCopy.settingsInstallAutomatically: "Automatically download and install",
+				DesktopCopy.settingsInstallAutomaticallyNote: "Downloads new versions and installs them when AgentDeck quits.",
+				DesktopCopy.settingsAppVersion: "Version %@",
+				DesktopCopy.settingsLastChecked: "Last checked: %@",
+				DesktopCopy.settingsNotChecked: "Not checked yet",
 			],
 			"zh-Hans": [
 				DesktopCopy.menuCheckForUpdates: "检查更新…",
 				DesktopCopy.menuUpdateAvailable: "有可用更新…",
+				DesktopCopy.settingsAppUpdates: "应用更新",
+				DesktopCopy.settingsCheckAutomatically: "自动检查更新",
+				DesktopCopy.settingsCheckAutomaticallyNote: "每天向 GitHub 检查一次新的正式版。请求不含本机用量或账号数据。",
+				DesktopCopy.settingsInstallAutomatically: "自动下载并安装",
+				DesktopCopy.settingsInstallAutomaticallyNote: "下载新版本，在退出 AgentDeck 时安装。",
+				DesktopCopy.settingsAppVersion: "当前版本 %@",
+				DesktopCopy.settingsLastChecked: "上次检查：%@",
+				DesktopCopy.settingsNotChecked: "尚未检查",
 			],
 		]
 		for (language, values) in expected {
@@ -285,6 +301,14 @@ final class DesktopCopyTests: XCTestCase {
 		let allowedUpdateKeys: Set<String> = [
 			DesktopCopy.menuCheckForUpdates,
 			DesktopCopy.menuUpdateAvailable,
+			DesktopCopy.settingsAppUpdates,
+			DesktopCopy.settingsCheckAutomatically,
+			DesktopCopy.settingsCheckAutomaticallyNote,
+			DesktopCopy.settingsInstallAutomatically,
+			DesktopCopy.settingsInstallAutomaticallyNote,
+			DesktopCopy.settingsAppVersion,
+			DesktopCopy.settingsLastChecked,
+			DesktopCopy.settingsNotChecked,
 		]
 		XCTAssertTrue(allowedUpdateKeys.isSubset(of: Set(DesktopCopy.allKeys)))
 		let forbidden = [

@@ -116,6 +116,7 @@
 		A10000000000000000000082 /* ThirdPartyNotices.txt in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000082 /* ThirdPartyNotices.txt */; };
 		A10000000000000000000083 /* AppUpdaterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000083 /* AppUpdaterTests.swift */; };
 		A10000000000000000000084 /* UpdateMenuTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000084 /* UpdateMenuTests.swift */; };
+		A10000000000000000000085 /* UpdateSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000085 /* UpdateSettingsTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -215,6 +216,7 @@
 		A20000000000000000000082 /* ThirdPartyNotices.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = ThirdPartyNotices.txt; path = Resources/ThirdPartyNotices.txt; sourceTree = "<group>"; };
 		A20000000000000000000083 /* AppUpdaterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdaterTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000084 /* UpdateMenuTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateMenuTests.swift; sourceTree = "<group>"; };
+		A20000000000000000000085 /* UpdateSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateSettingsTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -417,6 +419,7 @@
 				A20000000000000000000060 /* SettingsWindowLifecycleTests.swift */,
 				A20000000000000000000083 /* AppUpdaterTests.swift */,
 				A20000000000000000000084 /* UpdateMenuTests.swift */,
+				A20000000000000000000085 /* UpdateSettingsTests.swift */,
 			);
 			path = AgentDeckAppTests;
 			sourceTree = "<group>";
@@ -756,6 +759,7 @@
 				A10000000000000000000060 /* SettingsWindowLifecycleTests.swift in Sources */,
 				A10000000000000000000083 /* AppUpdaterTests.swift in Sources */,
 				A10000000000000000000084 /* UpdateMenuTests.swift in Sources */,
+				A10000000000000000000085 /* UpdateSettingsTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
