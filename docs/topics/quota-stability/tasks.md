@@ -24,7 +24,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 
 | Task | Dev | Review |
 | --- | --- | --- |
-| 1. `quota-retention-projection` | [ ] | [ ] |
+| 1. `quota-retention-projection` | [x] | [x] |
 | 2. `claude-quota-replay` | [ ] | [ ] |
 | 3. `antigravity-quota-replay` | [ ] | [ ] |
 | 4. `quota-wire-compatibility` | [ ] | [ ] |
@@ -64,7 +64,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 - **重写** 逐窗投影、整卡聚合与兼容输出。普通失败与身份失效不清数，绕开桌面解析失败直接返回空卡的路径。先做 QS-T1-R4-F1 换钥全端撤回，再逐窗判断；QS-T1-R4-F2 用 15 改 5 分钟、过期后同号复核验证数字未消失、读时未变。按实际计划提供 E 和 D，验证原计划在重试、跨 helper 和重启后不顺延，覆盖等于 D、到 D + E 前后、休眠、时钟调整、重置和部分恢复。
 - **Codex 与升级。** 区分匹配、不可比及明确矛盾；只成功一侧或复核中断不因缺证据清数。同轮矛盾否决旧序号，但本轮成功数字无署名显示，后续同轮匹配才署名。按[升级绑定](architecture.md#升级与旧版本拒绝)覆盖同根同代、错根、已否决、暂缺及更换密钥、Codex 账号摘要、空摘要和失败后原序号；旧写者迟到不得覆盖新值。
 - **计划与路线。** `internal/quota/settings.go` 与受保护的额度写者同事务写入 D、E。回放 10:00 读取、10:40 重置后 60 改 5 分钟、周窗最早 10:45 过期，另验设置主动调短、重试不延期。Claude 和 Codex 分别覆盖 Provider 读不出、暂停主动读取、切第三方、切回原读时、切回前已证异号。Codex 验原账号摘要和成功序号仍可比较，Claude 非订阅清理由 2 衔接。
-- L2。重写 `retention_rules_test.go`、`retention_test.go`、`subscription_retention_test.go` 的期限用例，保留原顺序反例。执行 `bash scripts/run-go-test.sh ./internal/desktop ./internal/quota -run '^(TestQuotaRetentionProjection|TestQuotaObservationDeadlines|TestQuotaSectionUnavailable|TestCodexQuotaStabilityReplay|TestQuotaDisplaySchedule|TestQuotaLegacyBinding|TestQuotaRouteResume|TestQuotaRejectedVersion|TestAntigravityProofServingReprojectsSubscription|TestCanonicalFixturesAreReproducibleProducerOutput)$'`，迁移与兼容执行 `bash scripts/run-go-test.sh ./internal/store ./internal/backup ./cmd/agentdeck -run 'QuotaRetention|ServingSchema|ServingGeneration|SourceRowIdentity|AntigravityProofSchema'`。
+- L2。重写 `retention_rules_test.go`、`retention_test.go`、`subscription_retention_test.go` 的期限用例，保留原顺序反例。执行 `bash scripts/run-go-test.sh ./internal/desktop ./internal/quota -run '^(TestQuotaRetentionProjection|TestQuotaObservationDeadlines|TestQuotaSectionUnavailable|TestCodexQuotaStabilityReplay|TestQuotaDisplaySchedule|TestQuotaLegacyBinding|TestQuotaRouteResume|TestQuotaRejectedVersion|TestAntigravityProofServingReprojectsSubscription|TestCanonicalFixturesAreReproducibleProducerOutput)$'`，迁移与兼容执行 `bash scripts/run-go-test.sh ./internal/store ./internal/backup ./cmd/agentdeck -run 'QuotaRetention|ServingSchema|ServingGeneration|SourceRowIdentity|AntigravityProofSchema|PortableQuotaIdentityScrubsCoreBytes|BackupRestoreUpgradesSchema41SourceIdentity|NativeServingReaderSupportsCurrentCoreSchema|StateMigrateTextAndJSONUpgradeSchema12'`。
 
 ### 2. `claude-quota-replay`
 
