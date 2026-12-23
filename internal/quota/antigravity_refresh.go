@@ -66,6 +66,10 @@ func localAntigravityKeyID(dir int) string {
 	return antigravityKeyID(key)
 }
 
+func (v antigravityRefreshInput) keyReplaced() bool {
+	return v.keyID != "" && v.state.baseline.keyID != "" && v.keyID != v.state.baseline.keyID
+}
+
 func (v antigravityRefreshInput) comparableIdentity(now time.Time) bool {
 	return v.state.identity == IdentityIdentified && v.keyID != "" && v.state.baseline.keyID == v.keyID &&
 		v.state.baseline.correlation != "" && !now.Before(v.state.identityAt) &&
@@ -90,13 +94,19 @@ func (s Scheduler) revalidateAntigravityLocal(ctx context.Context, g *QuotaDeliv
 			next := v.state.Generation
 			var changed bool
 			at := s.now().UTC()
-			if reason != "" {
+			if v.keyReplaced() {
+				// A replaced key withdraws the account whatever the route says,
+				// including readings kept while that route is paused.
+				next++
+				err = invalidateAntigravity(ctx, conn, next, at, InvalidatedIdentityKeyReset, !v.state.framesAt.IsZero() || v.state.Invalidation != "")
+				changed = err == nil
+			} else if reason != "" {
 				changed, next, err = applyAntigravityBlockedRoute(ctx, conn, v.state, reason, at)
 			} else {
 				changed, next, err = revalidateAntigravityPersonalRoute(ctx, conn, v, at)
-				if v.state.signedOut() {
-					reason = ReasonSignedOut
-				}
+			}
+			if reason == "" && v.state.signedOut() {
+				reason = ReasonSignedOut
 			}
 			if err != nil || !changed {
 				return false, err
@@ -119,10 +129,9 @@ func (s Scheduler) revalidateAntigravityLocal(ctx context.Context, g *QuotaDeliv
 func revalidateAntigravityPersonalRoute(ctx context.Context, conn quotaSQL, v antigravityRefreshInput, at time.Time) (bool, Generation, error) {
 	state := v.state
 	next := state.Generation
-	if v.keyID != "" && state.baseline.keyID != "" && v.keyID != state.baseline.keyID {
-		next++
-		err := invalidateAntigravity(ctx, conn, next, at, InvalidatedIdentityKeyReset, !state.framesAt.IsZero() || state.Invalidation != "")
-		return err == nil, next, err
+	replanned, err := replanSuspended(ctx, conn, state, v.settings.ProbeInterval, at)
+	if err != nil {
+		return false, next, err
 	}
 	result, err := conn.ExecContext(ctx, `INSERT INTO quota_envelopes_v2(client,applicable,capture_gate) VALUES('antigravity',1,'blocked')
 		ON CONFLICT(client) DO UPDATE SET applicable=1,applicable_reason=''
@@ -130,14 +139,15 @@ func revalidateAntigravityPersonalRoute(ctx context.Context, conn quotaSQL, v an
 	if err != nil {
 		return false, next, err
 	}
-	changed, err := result.RowsAffected()
+	updated, err := result.RowsAffected()
 	if err != nil {
 		return false, next, err
 	}
+	changed := replanned || updated > 0
 	stamp, stamped := refreshBootStamp()
 	open := antigravityCaptureSelected(v.settings) && !v.state.signedOut()
 	if open && state.Gate == CaptureOpen && stamped && state.OpenedAt.Boot == stamp.Boot && state.ConfirmedGeneration == next {
-		return changed > 0, next, nil
+		return changed, next, nil
 	}
 	if open && stamped && v.comparableIdentity(at) {
 		return true, next, setAntigravityCaptureGate(ctx, conn, true, stamp)
@@ -145,7 +155,7 @@ func revalidateAntigravityPersonalRoute(ctx context.Context, conn quotaSQL, v an
 	if state.Gate != CaptureBlocked {
 		return true, next, setAntigravityCaptureGate(ctx, conn, false, BootStamp{})
 	}
-	return changed > 0, next, nil
+	return changed, next, nil
 }
 
 type antigravityRefreshResult struct {
@@ -154,6 +164,7 @@ type antigravityRefreshResult struct {
 	reason        Reason
 	creditsReason Reason
 	startedAt, at time.Time
+	stamp         BootStamp // pairs with at for a quota reading or failure
 	creditsAt     time.Time
 	sample        *antigravitySampleBinding
 }
@@ -272,7 +283,8 @@ func (s Scheduler) runAntigravityProbe(ctx context.Context, g *QuotaDeliveryGuar
 	if probeCtx.Err() != nil && result.reason != ReasonSignedOut {
 		result.reason = ReasonProbeFailed
 	}
-	result.at = s.now().UTC()
+	observed := s.observeClaudeFailure()
+	result.at, result.stamp = observed.Wall.UTC(), observed.Stamp
 	if result.at.Before(result.startedAt) {
 		return ReasonProbeFailed, false, nil
 	}
@@ -321,6 +333,11 @@ func (v antigravityRefreshInput) probeDenial(trigger Trigger) Reason {
 	}
 	if trigger == TriggerBackground && v.state.signedOut() {
 		return ReasonSignedOut
+	}
+	if v.state.resuming && v.keyID == "" {
+		// The key that saved readings are compared under is known and cannot be
+		// read now. A client without any earlier key is not held back.
+		return ReasonProbeFailed
 	}
 	if guarded, err := platform.GuardClientWrite(v.route.path); err != nil || guarded != v.route.path {
 		return ReasonProbeFailed
@@ -474,6 +491,7 @@ func applyAntigravityProbe(ctx context.Context, conn quotaSQL, dir int, input an
 	state := input.state
 	next, keyID := state.Generation, input.keyID
 	at := result.at
+	receipt := ObservationClock{at, result.stamp}
 	priorQuota := !state.framesAt.IsZero() || state.Invalidation != ""
 	if result.reason == ReasonSignedOut {
 		if state.signedOut() {
@@ -494,7 +512,7 @@ func applyAntigravityProbe(ctx context.Context, conn quotaSQL, dir int, input an
 		if state.signedOut() {
 			return false, false, next, keyID, nil
 		}
-		changed, _, err := writeAntigravityReading(ctx, conn, state, at, SourceAntigravityQuota, nil, result.reason, 0, nil)
+		changed, _, err := writeAntigravityReading(ctx, conn, state, receipt, SourceAntigravityQuota, nil, result.reason, anonymousEvidence, nil)
 		return changed, false, next, keyID, err
 	}
 
@@ -576,9 +594,11 @@ func applyAntigravityProbe(ctx context.Context, conn quotaSQL, dir int, input an
 	// starts a new generation and discards these windows. The windows therefore
 	// keep that account, so that attribution and the plan do not vanish after
 	// every read. Samples and Credits still need evidence of their own.
-	windowEvidence := evidence
-	if correlation == "" && invalidation == "" && state.carriesProvenAccount(keyID, input.state.signedOut()) {
-		windowEvidence = 1
+	kind := anonymousEvidence
+	if evidence == 1 {
+		kind = directEvidence
+	} else if correlation == "" && invalidation == "" && state.carriesProvenAccount(keyID, input.state.signedOut()) {
+		kind = inheritedEvidence
 	}
 	if antigravityCaptureSelected(input.settings) && identityChanged && (invalidation != "" || input.state.signedOut() || state.Gate != CaptureOpen) {
 		if stamp, ok := refreshBootStamp(); ok {
@@ -601,7 +621,7 @@ func applyAntigravityProbe(ctx context.Context, conn quotaSQL, dir int, input an
 			sample.accountDigest, sample.keyID = correlation, keyID
 		}
 	}
-	changed, windowPublished, err = writeAntigravityReading(ctx, conn, state, at, SourceAntigravityQuota, result.reading.Windows, ReasonNotReported, windowEvidence, sample)
+	changed, windowPublished, err = writeAntigravityReading(ctx, conn, state, receipt, SourceAntigravityQuota, result.reading.Windows, ReasonNotReported, kind, sample)
 	if err != nil {
 		return false, false, next, keyID, err
 	}

@@ -157,6 +157,7 @@ func (s Service) BuildSubscription(ctx context.Context, core *store.Store, now t
 // BuildQuotaCommandSubscription uses the stored projection with a gated,
 // read-only Claude local overlay for the quota command.
 func (s Service) BuildQuotaCommandSubscription(ctx context.Context, core *store.Store, readLocal func(context.Context, *quota.SnapshotReader, []quota.Window) (*quota.ClaudeLocalProjection, error)) (SubscriptionSnapshot, error) {
+	s.QuotaCommand = true
 	return s.buildSubscription(ctx, core, time.Time{}, readLocal, false)
 }
 

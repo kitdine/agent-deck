@@ -220,4 +220,26 @@ func TestQuotaAntigravityPauseBeforeInvalidation(t *testing.T) {
 			t.Fatalf("route %s: card=%+v presentation=%+v", tc.config, card, card.Presentation)
 		}
 	}
+	// A key replaced during the pause is reported as the replaced key.
+	var database string
+	if err := core.DB.QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&database); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Dir(database)
+	if err := os.WriteFile(filepath.Join(root, "quota-identity-antigravity.key"), append([]byte("AGENTDECK-QUOTA-IDENTITY-KEY\n\x01"), bytes.Repeat([]byte{2}, 32)...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, []byte(`{"modelProvider":"gemini"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	projectionSQL(t, core, `INSERT INTO quota_identities(client,success_state,baseline_kind,baseline_key_id,baseline_correlation) VALUES('antigravity','identified','subscription','0123456789abcdef','A')`)
+	view, err := (Service{Home: home, StateRoot: root}).BuildSubscription(t.Context(), core, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := subscriptionFor(t, view, "antigravity")
+	if p := card.Presentation; p == nil || !p.Withdrawn || p.Paused || p.KeyState != quota.KeyReplaced || len(p.Windows) != 0 || len(card.Windows) != 0 ||
+		!card.Applicable || card.ApplicableReason != nil || card.QuotaContext == nil || card.QuotaContext.Reason != string(quota.InvalidatedIdentityKeyReset) {
+		t.Fatalf("key replaced while paused: card=%+v presentation=%+v", card, p)
+	}
 }

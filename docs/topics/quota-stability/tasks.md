@@ -26,7 +26,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 | --- | --- | --- |
 | 1. `quota-retention-projection` | [x] | [x] |
 | 2. `claude-quota-replay` | [x] | [x] |
-| 3. `antigravity-quota-replay` | [ ] | [ ] |
+| 3. `antigravity-quota-replay` | [x] | [x] |
 | 4. `quota-wire-compatibility` | [ ] | [ ] |
 | 5. `quota-publication-order` | [ ] | [ ] |
 | 6. `quota-widget-storage` | [ ] | [ ] |
