@@ -36,7 +36,7 @@ R1 按 UX 框架评审，本轮按 R2 修订最终 UX 候选及内容标识。�
 
 | Task | Dev | Review |
 | --- | --- | --- |
-| 1. `source-snapshot` | [ ] | [ ] |
+| 1. `source-snapshot` | [x] | [x] |
 | 2. `native-token-records` | [ ] | [ ] |
 | 3. `retained-scan-and-replay` | [ ] | [ ] |
 | 4. `reconcile-projection` | [ ] | [ ] |
