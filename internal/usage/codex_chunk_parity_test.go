@@ -227,8 +227,11 @@ SELECT 'old-duplicate',client,session_id,event_id,event_at,model,source_path,sou
 	if changes := scanFacts(t, s); changes["replaced"] == 0 || changes["source_resets"] != 0 {
 		t.Fatalf("upgrade scan: %v", changes)
 	}
-	if got := treeInputs(treeLedger(t, s)); !slices.Equal(got, []int64{100, 200, 300}) {
-		t.Fatalf("after upgrade: %v", got)
+	if got := treeInputs(treeLedger(t, s)); !slices.Equal(got, []int64{100, 200, 300, 500}) {
+		t.Fatalf("unmapped historical usage after upgrade: %v", got)
+	}
+	if n := identityCount(t, s, `SELECT count(*) FROM usage_events WHERE event_key='old-duplicate' AND source_path GLOB 'detached:codex:*'`); n != 1 {
+		t.Fatalf("upgrade did not detach the unproved old key: %d", n)
 	}
 	assertStableUsageScan(t, s)
 }

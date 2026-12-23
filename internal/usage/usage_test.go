@@ -560,10 +560,8 @@ func TestUsageParserVersionRebuildsUnchangedSource(t *testing.T) {
 	if _, err = service.Scan(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = database.Exec(ctx, `DELETE FROM usage_events WHERE client='codex' AND session_id='session'`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = database.Exec(ctx, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,source_path,source_offset) VALUES('codex:session:turn','codex','session','turn','2026-07-20T00:00:02Z','gpt-5.4',999,?,0)`, source); err != nil {
+	if _, err = database.Exec(ctx, `UPDATE usage_events SET input_tokens=999 WHERE event_key=(
+		SELECT event_key FROM usage_events WHERE client='codex' AND session_id='session' ORDER BY source_offset LIMIT 1)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = database.Exec(ctx, `UPDATE usage_source_files SET parser_version=0 WHERE path=?`, source); err != nil {
@@ -575,7 +573,8 @@ func TestUsageParserVersionRebuildsUnchangedSource(t *testing.T) {
 	if _, err = database.Exec(ctx, `INSERT INTO usage_run_sources(run_id,path,start_offset,end_offset,start_hash,end_hash) VALUES(200,?,0,?,'','')`, source, len(contents)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = database.Exec(ctx, `INSERT INTO usage_run_bindings(event_key,run_id) VALUES('codex:session:turn',200)`); err != nil {
+	if _, err = database.Exec(ctx, `INSERT INTO usage_run_bindings(event_key,run_id)
+		SELECT event_key,200 FROM usage_events WHERE client='codex' AND session_id='session' ORDER BY source_offset LIMIT 1`); err != nil {
 		t.Fatal(err)
 	}
 	progress := &scanProgressRecorder{}
@@ -3006,9 +3005,9 @@ func TestScanSourceMutationScenarios(t *testing.T) {
 	if _, err := New(s, home).Scan(ctx); err != nil {
 		t.Fatal(err)
 	} // archive move
-	var n int
-	if err := s.DB.QueryRowContext(ctx, "SELECT count(*) FROM usage_events").Scan(&n); err != nil || n != 1 {
-		t.Fatalf("events=%d err=%v", n, err)
+	var n, tokens int
+	if err := s.DB.QueryRowContext(ctx, "SELECT count(*),sum(input_tokens) FROM usage_events").Scan(&n, &tokens); err != nil || n != 2 || tokens != 8 {
+		t.Fatalf("historical events=%d input=%d err=%v", n, tokens, err)
 	}
 }
 
@@ -3471,11 +3470,15 @@ func TestRebuildPreservesFailedSourceAndReturnsPartialWarning(t *testing.T) {
 		t.Fatal(err)
 	}
 	for session, path := range paths {
-		if err = os.WriteFile(path, makeContents(session, 2), 0o600); err != nil {
+		body := makeContents(session, 2)
+		if session == "good" {
+			body = bytes.Replace(body, []byte(`"turn_id":"turn"`), []byte(`"turn_id":"another-turn"`), 1)
+		}
+		if err = os.WriteFile(path, body, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err = database.Exec(ctx, `CREATE TRIGGER fail_bad_usage_rebuild BEFORE INSERT ON usage_events WHEN NEW.source_path LIKE '%/bad.jsonl' BEGIN SELECT RAISE(FAIL,'injected usage rebuild failure'); END`); err != nil {
+	if _, err = database.Exec(ctx, `CREATE TRIGGER fail_bad_usage_rebuild BEFORE UPDATE OF cursor ON usage_source_files WHEN NEW.path LIKE '%/bad.jsonl' BEGIN SELECT RAISE(FAIL,'injected usage rebuild failure'); END`); err != nil {
 		t.Fatal(err)
 	}
 	if err = database.SetSetting(ctx, "watch.fingerprint.usage", "preserved-checkpoint"); err != nil {
@@ -3485,9 +3488,9 @@ func TestRebuildPreservesFailedSourceAndReturnsPartialWarning(t *testing.T) {
 	if err != nil || result["source_resets"] != 1 || len(warnings) != 1 || warnings[0] != "usage_source_rebuild_failed" {
 		t.Fatalf("rebuild = %#v warnings=%v err=%v", result, warnings, err)
 	}
-	for session, want := range map[string]int64{"good": 2, "bad": 1} {
+	for session, want := range map[string]int64{"good": 3, "bad": 1} {
 		var tokens int64
-		if err = database.DB.QueryRowContext(ctx, "SELECT input_tokens FROM usage_events WHERE client='codex' AND session_id=?", session).Scan(&tokens); err != nil || tokens != want {
+		if err = database.DB.QueryRowContext(ctx, "SELECT sum(input_tokens) FROM usage_events WHERE client='codex' AND session_id=?", session).Scan(&tokens); err != nil || tokens != want {
 			t.Fatalf("%s tokens = %d, %v want %d", session, tokens, err, want)
 		}
 	}
@@ -3496,8 +3499,9 @@ func TestRebuildPreservesFailedSourceAndReturnsPartialWarning(t *testing.T) {
 		t.Fatalf("bad cursor = %d, %v want %d", cursor, err, badCursor)
 	}
 	for name, query := range map[string]string{
-		"run binding": "SELECT COUNT(*) FROM usage_run_sources WHERE run_id=100",
-		"session":     "SELECT COUNT(*) FROM usage_sessions WHERE client='codex' AND session_id='bad'",
+		"no partial evidence": "SELECT COUNT(*)=0 FROM usage_correction_evidence WHERE source_path LIKE '%/bad.jsonl'",
+		"run binding":         "SELECT COUNT(*) FROM usage_run_sources WHERE run_id=100",
+		"session":             "SELECT COUNT(*) FROM usage_sessions WHERE client='codex' AND session_id='bad'",
 	} {
 		var count int
 		if err = database.DB.QueryRowContext(ctx, query).Scan(&count); err != nil || count != 1 {
@@ -3664,7 +3668,7 @@ func TestSourceResetFailureRollsBackEntireSourceRebuild(t *testing.T) {
 	if err = os.WriteFile(path, []byte(makeContents(999)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = database.Exec(ctx, `CREATE TRIGGER fail_usage_rebuild BEFORE INSERT ON usage_events BEGIN SELECT RAISE(FAIL,'injected usage rebuild failure'); END`); err != nil {
+	if _, err = database.Exec(ctx, `CREATE TRIGGER fail_usage_rebuild BEFORE UPDATE OF cursor ON usage_source_files BEGIN SELECT RAISE(FAIL,'injected usage rebuild failure'); END`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = service.Scan(ctx); err == nil {

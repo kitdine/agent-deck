@@ -145,9 +145,9 @@ type codexLegacyTail struct {
 }
 
 type codexTailPair struct {
-	Digest, Model string
-	Offset        int64
-	Corroborated  bool
+	Digest, Model, LegacyKey string
+	Offset, LegacyOffset     int64
+	Corroborated             bool
 }
 
 type codexInputRecord struct {
@@ -905,7 +905,7 @@ func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandid
 		r := &o.candidate
 		if readPriorNative && i == 0 {
 			if r.Pair == "dual" {
-				c.tailPair = &codexTailPair{o.digest, r.Model, r.Offset, r.Corroborated}
+				c.tailPair = &codexTailPair{o.digest, r.Model, r.LegacyKey, r.Offset, r.LegacyOffset, r.Corroborated}
 				priorNative.AwaitingOld = false
 				responses[o.digest] = nil
 			}
@@ -1015,6 +1015,7 @@ func (c *codexSourceReducer) pairLateOpeningProofs(used []bool) {
 		if match >= 0 {
 			used[match] = true
 			r.Pair, r.Corroborated = "dual", true
+			r.LegacyKey, r.LegacyOffset = c.legacy[match].event.Key, c.legacy[match].event.SourceOffset
 			if r.Model == "" {
 				r.Model = c.legacy[match].event.Model
 			}
@@ -1051,7 +1052,7 @@ func (c *codexSourceReducer) pairTurnRequests(used []bool, start func(int64) int
 			if match >= 0 {
 				old := c.legacy[match]
 				used[match] = true
-				r.Pair = "dual"
+				r.Pair, r.LegacyKey, r.LegacyOffset = "dual", old.event.Key, old.event.SourceOffset
 				// The thread counter and the legacy counter can start from
 				// different baselines. An equal endpoint is an independent vote
 				// for the pair. An unequal one does not refute it.
@@ -1080,6 +1081,7 @@ func (c *codexSourceReducer) pairTurnRequests(used []bool, start func(int64) int
 					old.matches && old.usage == *r.Usage && old.total != nil && *old.total == *o.cumulative {
 					used[j] = true
 					r.Pair, r.Corroborated = "dual", true
+					r.LegacyKey, r.LegacyOffset = old.event.Key, old.event.SourceOffset
 					if r.Model == "" {
 						r.Model = old.event.Model
 					}
@@ -1127,7 +1129,7 @@ func (c *codexSourceReducer) pairCompaction(o *codexExactObservation, anchor, ex
 	}
 	switch len(matches) {
 	case 1:
-		r.Pair = "compaction"
+		r.Pair, r.LegacyKey, r.LegacyOffset = "compaction", c.legacy[matches[0]].event.Key, c.legacy[matches[0]].event.SourceOffset
 	case 0:
 	default:
 		c.state.codexRollout.Counts.AmbiguousCompaction++

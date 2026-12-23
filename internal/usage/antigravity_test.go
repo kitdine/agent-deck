@@ -252,8 +252,11 @@ func TestAntigravityToolFactsKeptOnStepConflict(t *testing.T) {
 			} else {
 				fixture.Log(t, root, "tool-conflict", platform.AntigravityPrimaryLog, accepted+rejected)
 			}
-			if _, err := service.Scan(ctx); !ingest.NeedsRetry(err) {
-				t.Fatalf("scan should report partial coverage for conflicting step: %v", err)
+			if _, err := service.Scan(ctx); err != nil {
+				t.Fatalf("semantic conflict should commit its read watermark: %v", err)
+			}
+			if n := identityCount(t, service, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending' AND client='antigravity'`); n != 1 {
+				t.Fatalf("conflicting step recorded %d pending candidates", n)
 			}
 			var events, input, tools, offset int
 			var toolName string
@@ -274,10 +277,7 @@ func TestAntigravityToolFactsKeptOnStepConflict(t *testing.T) {
 				t.Errorf("accepted signal = (%q, %q), want (%q, fault): %v", started, class, fixture.At, err)
 			}
 			var cursor int
-			wantCursor := 0
-			if incremental {
-				wantCursor = len(accepted)
-			}
+			wantCursor := len(accepted) + len(rejected)
 			err = db.DB.QueryRowContext(ctx, `SELECT COALESCE(max(cursor),0) FROM usage_source_files`).Scan(&cursor)
 			if err != nil || cursor != wantCursor {
 				t.Errorf("cursor after conflict = %d, want %d: %v", cursor, wantCursor, err)
@@ -300,13 +300,16 @@ func TestAntigravityUsageReplayConflictAndPrivacy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	scan := func(expectPartial bool) {
+	scan := func(pending int) {
 		t.Helper()
 		service := New(db, home)
 		service.MachineIdentity = func(context.Context) (string, error) { return "fixture-machine-salt", nil }
 		stats, err := service.Scan(ctx)
-		if expectPartial && !ingest.NeedsRetry(err) || !expectPartial && err != nil {
-			t.Fatalf("partial %v: %+v %v", expectPartial, stats, err)
+		if err != nil {
+			t.Fatalf("scan: %+v %v", stats, err)
+		}
+		if n := identityCount(t, service, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending' AND client='antigravity'`); n != pending {
+			t.Fatalf("pending candidates = %d, want %d", n, pending)
 		}
 	}
 	count := func(query string) int {
@@ -317,7 +320,7 @@ func TestAntigravityUsageReplayConflictAndPrivacy(t *testing.T) {
 		}
 		return n
 	}
-	scan(false)
+	scan(0)
 	if n := count("SELECT count(*) FROM usage_events"); n != 1 {
 		t.Fatalf("got %d calls including checkpoint", n)
 	}
@@ -340,12 +343,12 @@ func TestAntigravityUsageReplayConflictAndPrivacy(t *testing.T) {
 	}
 	partial := fixture.Planner(3, 4, "")
 	fixture.Append(t, path, strings.TrimSuffix(partial, "\n"))
-	scan(false)
+	scan(0)
 	if n := count("SELECT count(*) FROM usage_events"); n != 1 {
 		t.Fatalf("committed a partial line: %d", n)
 	}
 	fixture.Append(t, path, "\n")
-	scan(false)
+	scan(0)
 	if n := count("SELECT count(*) FROM usage_events"); n != 2 {
 		t.Fatalf("append did not converge: %d", n)
 	}
@@ -353,14 +356,22 @@ func TestAntigravityUsageReplayConflictAndPrivacy(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture.Log(t, roots[0], "scan", platform.AntigravityPrimaryLog, fixture.Planner(1, 91, "")+partial)
-	scan(true)
+	scan(1)
 	if n := count("SELECT input_tokens FROM usage_events WHERE event_id='1'"); n != 12 {
 		t.Fatalf("conflicting replacement overwrote historical input: %d", n)
 	}
 	fixture.Log(t, roots[0], "scan", platform.AntigravityPrimaryLog, partial)
-	scan(false)
+	scan(0)
 	if n := count("SELECT count(*) FROM usage_events"); n != 2 {
 		t.Fatalf("compact dropped or duplicated history: %d", n)
+	}
+	if n := count("SELECT count(*) FROM usage_events WHERE source_path GLOB 'detached:antigravity:*' AND event_id='1' AND input_tokens=12"); n != 1 {
+		t.Fatalf("compaction did not detach the historical first step: %d", n)
+	}
+	fixture.Log(t, roots[0], "scan", platform.AntigravityPrimaryLog, response+partial)
+	scan(0)
+	if n := count("SELECT count(*) FROM usage_events WHERE source_path NOT GLOB 'detached:*'"); n != 2 {
+		t.Fatalf("restored steps did not reuse the active rows: %d", n)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -368,7 +379,7 @@ func TestAntigravityUsageReplayConflictAndPrivacy(t *testing.T) {
 	if _, err := summary.Exec("DELETE FROM conversation_summaries"); err != nil {
 		t.Fatal(err)
 	}
-	scan(false)
+	scan(0)
 	if n := count("SELECT count(*) FROM usage_events"); n != 2 {
 		t.Fatalf("confirmed cleanup erased %d historical calls", 2-n)
 	}

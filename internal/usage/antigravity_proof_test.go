@@ -115,13 +115,16 @@ func TestAntigravityProofUsageConflict(t *testing.T) {
 	}
 	fixture.Log(t, l.root, "cursor", platform.AntigravityPrimaryLog, fixture.Planner(1, 22, "")+fixture.Planner(3, 33, ""))
 	stats, err := l.s.Scan(t.Context())
-	if !ingest.NeedsRetry(err) || stats["native_conflicts"] == 0 {
-		t.Fatalf("conflict %v: %v", stats, err)
+	if err != nil || stats["imported"] != 1 {
+		t.Fatalf("conflict did not commit the independent step: %v: %v", stats, err)
 	}
 	l.turns(t, "2,4")
 	after := l.checkpoint(t)
-	if after.cursor != before.cursor || after.hash != before.hash || l.raw(t) != nil {
-		t.Fatal("conflict must retain local prefix and revoke the old proof")
+	if after.cursor <= before.cursor || after.hash == before.hash || l.raw(t) != nil {
+		t.Fatal("conflict must advance the read watermark and revoke the old proof")
+	}
+	if n := identityCount(t, l.s, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending' AND client='antigravity'`); n != 1 {
+		t.Fatalf("conflict recorded %d pending candidates", n)
 	}
 }
 

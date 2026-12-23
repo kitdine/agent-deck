@@ -3,7 +3,6 @@ package usage
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"path/filepath"
 	"strings"
 	"time"
@@ -55,60 +54,15 @@ func reconcilePreparedRollout(ctx context.Context, tx *sql.Tx, p *preparedSource
 		}
 		p.telemetrySettlement = &batch
 	}
-	tokens := event.Tokens
 	admit, previousSession, err := p.telemetrySettlement.Admit(ctx, tx, store.RolloutExecution{
 		Thread: p.thread.String, ResponseDigest: digest, Source: event.SourcePath,
 		EventKey: event.Key, Offset: event.SourceOffset, Family: family, LocalStart: start, ReadGeneration: p.anchorHash,
-		RebindPending: rebindPending,
-		UsageEvidenceVector: store.UsageEvidenceVector{
-			Session: event.SessionID, Model: event.Model, EventAt: event.EventAt,
-			Input: tokens["input_tokens"], CachedInput: tokens["cached_input_tokens"], Output: tokens["output_tokens"],
-			Read: tokens["cache_read_tokens"], Creation: tokens["cache_creation_tokens"], Write5m: tokens["cache_write_5m_tokens"],
-			Write1h: tokens["cache_write_1h_tokens"], Write: tokens["cache_write_tokens"],
-		},
+		RebindPending: rebindPending, UsageEvidenceVector: replayUsageVector(event),
 	})
 	if previousSession != "" {
 		affected["codex\x00"+previousSession] = [2]string{"codex", previousSession}
 	}
 	return admit, err
-}
-
-// prepareCodexReset snapshots existing keys before the old reset delete.
-// While OTel still holds a contribution for this rollout, the replacement
-// admission rules cannot invalidate its already counted legacy usage.
-func prepareCodexReset(ctx context.Context, tx *sql.Tx, p *preparedSource) (map[string]bool, bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT event_key FROM usage_events
-	  WHERE client='codex' AND source_path=? AND event_key NOT GLOB 'codex:response:*'`, p.entry.Path)
-	if err != nil {
-		return nil, false, err
-	}
-	booked := make(map[string]bool)
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			rows.Close()
-			return nil, false, err
-		}
-		booked[key] = true
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return nil, false, err
-	}
-	// Bind the writer's reconciliation to the same snapshot as the reset.
-	batch, err := store.BeginRolloutSettlement(ctx, tx, p.thread.String)
-	if err != nil {
-		return nil, false, err
-	}
-	p.telemetrySettlement = &batch
-	preserve := p.pendingReplay.Pending() || batch.HasCountedObservations()
-	if !preserve && p.checkpoint.thread.Valid && p.checkpoint.thread.String != p.thread.String {
-		prior, err := store.BeginRolloutSettlement(ctx, tx, p.checkpoint.thread.String)
-		if err != nil {
-			return nil, false, err
-		}
-		preserve = prior.HasCountedObservations()
-	}
-	return booked, preserve, nil
 }
 
 func uniqueRolloutCandidateKeys(events []Event) map[string]bool {
