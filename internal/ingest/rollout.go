@@ -166,11 +166,17 @@ func MatchPrefix(checkpoint string, proof PrefixProof, head bool) bool {
 // never contains transcript text. Legacy checkpoints can upgrade when first
 // read in full, or when their committed prefix fits inside the existing anchor.
 func ExtendPrefix(ctx context.Context, src io.ReaderAt, previous, end int64, checkpoint string) (string, error) {
+	return ExtendPrefixWithMetrics(ctx, src, previous, end, checkpoint, nil)
+}
+
+// ExtendPrefixWithMetrics counts the separate prefix read as verification I/O.
+func ExtendPrefixWithMetrics(ctx context.Context, src io.ReaderAt, previous, end int64, checkpoint string, metrics *Metrics) (string, error) {
 	h, start, err := resumePrefix(previous, checkpoint)
 	if err != nil || h == nil {
 		return "", err
 	}
-	_, err = io.CopyN(h, &rolloutInput{ctx: ctx, src: io.NewSectionReader(src, start, end-start), left: end - start}, end-start)
+	input := metrics.MeasureRead(io.NewSectionReader(src, start, end-start), ReadVerification)
+	_, err = io.CopyN(h, &rolloutInput{ctx: ctx, src: input, left: end - start}, end-start)
 	return h.proof().Digest, err
 }
 
@@ -322,11 +328,20 @@ func (r *rolloutInput) failure(src Source, err error) error {
 // scans pass a nil verifier. Reducers must publish only after a successful EOF.
 func ReadRollout(ctx context.Context, src Source, open func(string) (io.ReadCloser, error), prior int64,
 	partial []byte, verify func(PrefixProof) bool, consume func(Record)) (RolloutCapture, error) {
-	return readRollout(ctx, src, open, prior, partial, verify, consume, rolloutLimit)
+	return ReadRolloutWithMetrics(ctx, src, open, prior, partial, verify, consume, nil)
+}
+
+// ReadRolloutWithMetrics measures a plain stream once, or the physical and
+// decoded sides of a compressed stream separately. Prefix checks served by
+// that same stream add no I/O. A separate validation read is counted when
+// performed, including on subsequent calls to the returned Validate.
+func ReadRolloutWithMetrics(ctx context.Context, src Source, open func(string) (io.ReadCloser, error), prior int64,
+	partial []byte, verify func(PrefixProof) bool, consume func(Record), metrics *Metrics) (RolloutCapture, error) {
+	return readRollout(ctx, src, open, prior, partial, verify, consume, rolloutLimit, metrics)
 }
 
 func readRollout(ctx context.Context, src Source, open func(string) (io.ReadCloser, error), prior int64,
-	partial []byte, verify func(PrefixProof) bool, consume func(Record), decodedLimit int64) (RolloutCapture, error) {
+	partial []byte, verify func(PrefixProof) bool, consume func(Record), decodedLimit int64, metrics *Metrics) (RolloutCapture, error) {
 	if err := validateRolloutObservation(src); err != nil {
 		return RolloutCapture{}, err
 	}
@@ -347,22 +362,23 @@ func readRollout(ctx context.Context, src Source, open func(string) (io.ReadClos
 		}
 	}
 	var input io.Reader = file
-	limit := src.Size
+	kind, limit := ReadPlain, src.Size
 	physical := &rolloutInput{ctx: ctx, src: file, left: src.Size}
 	if src.Compressed() {
 		if src.Size == 0 {
 			return RolloutCapture{}, physical.failure(src, io.ErrUnexpectedEOF)
 		}
+		physical.src = metrics.MeasureRead(file, ReadCompressed)
 		decoder, err := newRolloutDecoder(physical)
 		if err != nil {
 			return RolloutCapture{}, physical.failure(src, err)
 		}
 		defer decoder.Close()
-		input, limit = decoder, decodedLimit
+		input, kind, limit = decoder, ReadDecompressed, decodedLimit
 	} else if readerAt, ok := file.(io.ReaderAt); ok {
 		input = io.NewSectionReader(readerAt, 0, src.Size)
 	}
-	reader := bufio.NewReaderSize(&rolloutInput{ctx: ctx, src: input, left: limit}, 64<<10)
+	reader := bufio.NewReaderSize(&rolloutInput{ctx: ctx, src: metrics.MeasureRead(input, kind), left: limit}, 64<<10)
 	digest := newPrefixDigest()
 	if verify != nil {
 		if _, err := io.CopyN(digest, reader, prior); err != nil {
@@ -406,7 +422,7 @@ func readRollout(ctx context.Context, src Source, open func(string) (io.ReadClos
 			if !src.Compressed() && end != src.Size {
 				return RolloutCapture{}, ErrSourceChanged
 			}
-			validate := func() error { return validateRolloutCapture(ctx, src, whole.Digest) }
+			validate := func() error { return validateRolloutCapture(ctx, src, whole.Digest, metrics) }
 			if err = validate(); err != nil {
 				return RolloutCapture{}, err
 			}
@@ -440,7 +456,7 @@ func validateRolloutObservation(src Source) error {
 	return nil
 }
 
-func validateRolloutCapture(ctx context.Context, src Source, digest string) error {
+func validateRolloutCapture(ctx context.Context, src Source, digest string, metrics *Metrics) error {
 	if src.Compressed() {
 		return Validate(src)
 	}
@@ -461,7 +477,7 @@ func validateRolloutCapture(ctx context.Context, src Source, digest string) erro
 	}
 	// A restored active rollout may grow after discovery. Publish only the
 	// frozen prefix if its decoded bytes remained unchanged.
-	current, err := ExtendPrefix(ctx, file, 0, src.Size, "")
+	current, err := ExtendPrefixWithMetrics(ctx, file, 0, src.Size, "", metrics)
 	if err != nil {
 		return err
 	}
