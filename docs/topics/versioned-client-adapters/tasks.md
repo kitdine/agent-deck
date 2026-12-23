@@ -30,7 +30,7 @@ created: 2026-12-19
 | 5. `no-withdrawal-replay` | [x] | [x] |
 | 6. `quota-descriptors` | [x] | [x] |
 | 7. `format-recognition` | [x] | [x] |
-| 8. `health-unrecognized-copy` | [ ] | [ ] |
+| 8. `health-unrecognized-copy` | [x] | [x] |
 | 9. `adapter-conformance` | [ ] | [ ] |
 | 10. `corpus-reconciliation` | [ ] | [ ] |
 | 11. `contract-reconciliation` | [ ] | [ ] |
