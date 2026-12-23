@@ -1225,7 +1225,7 @@ func (s *Service) scanFileWithFailures(ctx context.Context, entry InventoryEntry
 		settled, writeErr := writer.write(prepared, false)
 		settledFailure = settled && writeErr != nil
 		err = writeErr
-		if err == nil && prepared.r["native_conflicts"] > 0 {
+		if err == nil && prepared.captureConflict {
 			err = ingest.SourceFailure(entry.source(), errAntigravityEventConflict)
 		}
 		if err != nil {
@@ -1284,9 +1284,10 @@ func (s *Service) scanFileWithFailures(ctx context.Context, entry InventoryEntry
 // its captured range and the checkpoint snapshot the parse started from. It
 // holds no transaction; the writer publishes it in inventory order.
 type preparedSource struct {
-	entry        InventoryEntry
-	forceRebuild bool
-	r            map[string]int
+	captureConflict bool
+	entry           InventoryEntry
+	forceRebuild    bool
+	r               map[string]int
 	// unchanged sources only commit coverage; nothing was read.
 	unchanged, checkpointOnly   bool
 	checkpoint                  usageCheckpoint
@@ -1949,6 +1950,7 @@ func publishFacts(ctx context.Context, tx *sql.Tx, path string, cold bool, event
 	}
 	defer prepared.Close()
 	var rejectedOffsets map[int64]bool
+	var conflictingSteps map[string]bool
 	for _, event := range events {
 		inserted, changed, upsertErr := upsertReplayEvent(ctx, prepared, event, replay)
 		if errors.Is(upsertErr, errAntigravityEventConflict) || errors.Is(upsertErr, errConflictingReplay) {
@@ -1967,6 +1969,14 @@ func publishFacts(ctx context.Context, tx *sql.Tx, path string, cold bool, event
 				return nil, err
 			}
 			if event.Client == ingest.Antigravity {
+				// The native step key is stable across repeated log offsets.
+				if conflictingSteps == nil {
+					conflictingSteps = make(map[string]bool)
+				}
+				if !conflictingSteps[event.Key] {
+					conflictingSteps[event.Key] = true
+					r["native_conflicts"]++
+				}
 				if replay.proof.change.Action == ingest.AntigravityProofBorrow {
 					return nil, ingest.SourceFailure(replay.entry.source(), errAntigravityEventConflict)
 				}
@@ -2141,6 +2151,9 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 		admitted = append(admitted, event)
 		affected[event.Client+"\x00"+event.SessionID] = [2]string{event.Client, event.SessionID}
 	}
+	// A replica conflict invalidates the capture. Conflicts found later against
+	// stored steps are pending corrections and still advance the read cursor.
+	p.captureConflict = entry.native != nil && r["native_conflicts"] > 0
 	rejectedOffsets, err := publishFacts(ctx, tx, path, !found && entry.native == nil, admitted, p.tools, r, p)
 	if err != nil {
 		return err
@@ -2172,7 +2185,7 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 			return err
 		}
 	}
-	if entry.native != nil && r["native_conflicts"] > 0 {
+	if p.captureConflict {
 		// Publish independently verified steps as historical facts. The source
 		// remains due for retry. Preserve its local prefix but revoke any
 		// authority to lend the previous publication in the same transaction.

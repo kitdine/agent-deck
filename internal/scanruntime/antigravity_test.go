@@ -83,8 +83,9 @@ func TestAntigravityServingKeepsVerifiedOwnerDuringAdmissionFailure(t *testing.T
 }
 
 func TestAntigravitySettledServingSharesNativeFailures(t *testing.T) {
-	for _, failingDomain := range []string{"usage", "session"} {
-		t.Run(failingDomain, func(t *testing.T) {
+	for _, name := range []string{"usage", "session", "pending", "ordinary-usage", "ordinary-session", "ordinary-pending"} {
+		t.Run(name, func(t *testing.T) {
+			failingDomain, ordinary := strings.CutPrefix(name, "ordinary-")
 			ctx := t.Context()
 			home := t.TempDir()
 			root, _, err := prepareStateRoot(filepath.Join(t.TempDir(), "state"))
@@ -97,10 +98,10 @@ func TestAntigravitySettledServingSharesNativeFailures(t *testing.T) {
 			accepted := user + fixture.Planner(4, 12, `,"text":"AcceptedAnswer","tool_calls":[{"name":"run_command","id":"first-call"}]`)
 			log := fixture.Log(t, native, "joint", platform.AntigravityPrimaryLog, accepted)
 			clock := func() time.Time { return time.Date(2026, 11, 20, 12, 0, 0, 0, time.Local) }
-			check := func(state, issueDomain string) {
+			check := func(state, issueDomain string, conflicts int) {
 				t.Helper()
 				r := newRound(home)
-				r.serving, r.cacheNow = true, clock
+				r.serving, r.cacheNow = !ordinary, clock
 				r.execute(ctx, root, false)
 				result, err := r.wait(ctx, ScopeBoth)
 				if err != nil || result.Usage.State != "completed" || result.Session.State != "completed" {
@@ -109,13 +110,24 @@ func TestAntigravitySettledServingSharesNativeFailures(t *testing.T) {
 				if (len(result.Usage.Issues) > 0) != (issueDomain == "usage") || (len(result.Session.Issues) > 0) != (issueDomain == "session") {
 					t.Fatalf("want %q source issue, got usage=%+v session=%+v", issueDomain, result.Usage.Issues, result.Session.Issues)
 				}
+				if got := result.Usage.Changes["native_conflicts"]; got != conflicts {
+					t.Fatalf("native conflicts=%d, want %d", got, conflicts)
+				}
 				publication, err := (desktop.Service{StateRoot: root, Home: home, Now: clock}).ReadServingSnapshot(ctx)
 				if err != nil || !publication.Header.SessionPrepared {
 					t.Fatalf("expected a readable session-prepared snapshot: %+v, %v", publication.Header, err)
 				}
-				for _, coverage := range []store.SourceCoverage{publication.Header.UsageCoverage, publication.Header.SessionCoverage} {
-					if coverage.InventoryID != r.inventoryID || coverage.State != state {
-						t.Errorf("want both receipts %s for inventory %s, got usage=%+v session=%+v", state, r.inventoryID, publication.Header.UsageCoverage, publication.Header.SessionCoverage)
+				sessionState := state
+				if failingDomain == "pending" {
+					sessionState = "complete"
+				}
+				for domain, coverage := range []store.SourceCoverage{publication.Header.UsageCoverage, publication.Header.SessionCoverage} {
+					want := state
+					if domain == 1 {
+						want = sessionState
+					}
+					if coverage.InventoryID != r.inventoryID || coverage.State != want {
+						t.Errorf("want receipt %s for inventory %s, got usage=%+v session=%+v", want, r.inventoryID, publication.Header.UsageCoverage, publication.Header.SessionCoverage)
 						break
 					}
 				}
@@ -129,11 +141,22 @@ func TestAntigravitySettledServingSharesNativeFailures(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer index.Close()
-				for _, db := range []*store.Store{core, index} {
+				cache, err := core.LoadSourceFailures(ctx, ingest.ConsumerUsage)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cache.NeedsReplay(log) != (issueDomain == "usage") {
+					t.Fatalf("replay=%t for %s", cache.NeedsReplay(log), issueDomain)
+				}
+				for domain, db := range []*store.Store{core, index} {
+					want := state
+					if domain == 1 {
+						want = sessionState
+					}
 					var receipt string
 					err := db.DB.QueryRowContext(ctx, "SELECT state FROM inventory_runs WHERE inventory_id=?", r.inventoryID).Scan(&receipt)
-					if err != nil || receipt != state {
-						t.Errorf("inventory %s: stored state=%q, want %q: %v", r.inventoryID, receipt, state, err)
+					if err != nil || receipt != want {
+						t.Errorf("inventory %s: stored state=%q, want %q: %v", r.inventoryID, receipt, want, err)
 					}
 				}
 				var events, tokens, tools, signals int
@@ -154,10 +177,18 @@ func TestAntigravitySettledServingSharesNativeFailures(t *testing.T) {
 					t.Fatalf("conflicting session text: %d matches, %v", len(docs), err)
 				}
 			}
-			check("complete", "")
+			check("complete", "", 0)
 			if failingDomain == "usage" {
+				replica := fixture.ACPRoot(t, home, "fixtureinstancealpha")
+				fixture.Row(t, fixture.Summary(t, replica, false), "joint", "", "")
+				fixture.Log(t, replica, "joint", platform.AntigravityPrimaryLog, fixture.Planner(4, 91, ""))
+				check("partial", "usage", 1)
+				fixture.Log(t, replica, "joint", platform.AntigravityPrimaryLog, accepted)
+			} else if failingDomain == "pending" {
 				conflict := fixture.Planner(4, 91, `,"text":"RejectedAnswer","tool_calls":[{"name":"manage_task","id":"conflicting-call"}]`)
 				fixture.Append(t, log, strings.Replace(conflict, fixture.At, "2026-11-21T08:00:00Z", 1))
+				check("partial", "", 1)
+				check("partial", "", 0)
 			} else {
 				// Only the session reducer has a remembered failure for this generation.
 				fixture.Append(t, log, `{"type":"CHECKPOINT"}`+"\n")
@@ -176,10 +207,10 @@ func TestAntigravitySettledServingSharesNativeFailures(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				check("partial", failingDomain, 0)
 			}
-			check("partial", failingDomain)
 			fixture.Log(t, native, "joint", platform.AntigravityPrimaryLog, accepted)
-			check("complete", "")
+			check("complete", "", 0)
 		})
 	}
 }
