@@ -2253,6 +2253,145 @@ final class MenuBarViewModelTests: XCTestCase {
 		}
 	}
 
+	private func sourceWarning(resource: String, reason: String = "source_format_unrecognized", count: Int) -> [String: Any] {
+		["name": "source", "status": "warning", "code": "source_unreadable",
+		 "resource": resource, "reason": reason, "count": count]
+	}
+
+	private func sourceHealthEnvelope(_ warnings: [[String: Any]]) -> DesktopWireEnvelopeV1 {
+		let passed = ["state_permissions", "database"].map { ["name": $0, "status": "ok"] }
+		return WireFixture.envelope(health: [
+			"available": true, "status": warnings.isEmpty ? "healthy" : "warning", "healthy": warnings.isEmpty,
+			"problems": warnings.count, "warnings": warnings.count, "errors": 0, "checks": passed + warnings,
+		])
+	}
+
+	func testUnrecognizedSourceHealthSpecimensAt420Points() async throws {
+		let previousLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let previousLocale { setenv("AGENTDECK_TEST_LOCALE", previousLocale, 1) }
+			else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		typealias Group = (check: [String: Any], count: Int, location: (en: String, zh: String), cause: (en: String, zh: String))
+		let unrecognized = ("AgentDeck doesn’t recognize this file’s format yet. Usage already counted is kept.",
+			"AgentDeck 还不认识这个文件的格式。已计入的用量保留不变。")
+		let archive = ("Codex archived sessions folder", "Codex 归档会话目录")
+		let specimens: [(String, [Group])] = [
+			("sourceFormat", [
+				(sourceWarning(resource: "codex_active", count: 3), 3, ("Codex sessions folder", "Codex 会话目录"), unrecognized),
+			]),
+			("sourceMixed", [
+				(sourceWarning(resource: "codex_archive", count: 2), 2, archive, unrecognized),
+				(sourceWarning(resource: "codex_archive", reason: "rollout_invalid", count: 1), 1, archive, ("The file is damaged.", "文件已损坏。")),
+			]),
+			("sourceFallback", [
+				(sourceWarning(resource: "transcript", count: 1), 1, ("Other session folder", "其他会话目录"), unrecognized),
+				(sourceWarning(resource: "claude_project", reason: "source_unreadable", count: 2), 2,
+				 ("Claude projects folder", "Claude 项目目录"), ("The file could not be read.", "文件无法读取。")),
+			]),
+		]
+		for (language, english) in [("en", true), ("zh-Hans", false)] {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			for (specimen, groups) in specimens {
+				let model = await readyModel(envelope: sourceHealthEnvelope(groups.map(\.check)))
+				let (visible, folded) = model.healthDetail.listSections
+				XCTAssertEqual(visible.count, groups.count, specimen)
+				XCTAssertEqual(Set(visible.map(\.id)).count, groups.count, specimen)
+				XCTAssertEqual(folded.map(\.checkName), ["state_permissions", "database"], specimen)
+				for (row, group) in zip(visible, groups) {
+					XCTAssertEqual(row.name, english ? "Unreadable session files" : "无法读取的会话文件")
+					XCTAssertEqual(row.status, english ? "Warning" : "警告")
+					XCTAssertEqual(row.count, group.count)
+					XCTAssertEqual(row.reasonLabel, english ? group.location.en : group.location.zh)
+					XCTAssertEqual(row.cause, english ? group.cause.en : group.cause.zh)
+					XCTAssertNil(row.actionContent)
+					XCTAssertNil(row.actionLabel)
+					XCTAssertNil(row.recovery)
+					XCTAssertNil(row.recoveryProse)
+				}
+				XCTAssertEqual(model.healthAttention, .warning, specimen)
+				XCTAssertTrue(model.notices.isEmpty, "\(specimen): warning dot only")
+				for scheme in [ColorScheme.light, .dark] {
+					let label = "\(specimen)-\(english ? "en" : "zh")-\(scheme == .light ? "light" : "dark")"
+					try await verifySourceHealthSurface(model, scheme: scheme, label: label)
+				}
+			}
+		}
+	}
+
+	private func verifySourceHealthSurface(_ model: MenuBarViewModel, scheme: ColorScheme, label: String) async throws {
+		let size = NSSize(width: 420, height: MenuBarGeometry.maximumHeight)
+		let host = HostedWindow(rootView: AnyView(MenuBarSurfaceView(model: model)
+			.environment(\.colorScheme, scheme)), size: size, title: label, orderFront: false)
+		defer { host.close() }
+		host.window.appearance = NSAppearance(named: scheme == .light ? .aqua : .darkAqua)
+
+		func press(_ role: String, _ title: String) async throws {
+			let node = try XCTUnwrap(host.node(role: role, label: title), "\(label): \(title)")
+			XCTAssertEqual(AXProbe.press(node.object), true, "\(label): \(title)")
+			try await host.settle()
+		}
+
+		try await host.settle()
+		try await press("AXButton", "\(t(DesktopCopy.healthTitle)) · \(t(DesktopCopy.healthAttention))")
+		XCTAssertTrue(model.showsHealthDetail, label)
+		let sections = model.healthDetail.listSections
+		for row in sections.visible {
+			XCTAssertEqual(host.node(role: "AXDisclosureTriangle", label: row.accessibilityText(expanded: true))?.value, "1", label)
+		}
+		let fold = t(DesktopCopy.healthPassed, Int64(sections.folded.count))
+		XCTAssertEqual(host.node(role: "AXDisclosureTriangle", label: fold)?.value, "0", label)
+		XCTAssertFalse(host.nodes.contains { $0.role == "AXButton" && $0.label == t(DesktopCopy.healthCopyRecovery) }, label)
+
+		let view = host.hosting
+		XCTAssertEqual(view.bounds.width, 420, label)
+		let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds), label)
+		view.cacheDisplay(in: view.bounds, to: bitmap)
+		let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]), label)
+		let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+		attachment.name = label
+		attachment.lifetime = .keepAlways
+		add(attachment)
+
+		let row = try XCTUnwrap(sections.visible.first, label)
+		try await press("AXDisclosureTriangle", row.accessibilityText(expanded: true))
+		XCTAssertEqual(host.node(role: "AXDisclosureTriangle", label: row.accessibilityText(expanded: false))?.value, "0", label)
+		try await press("AXDisclosureTriangle", row.accessibilityText(expanded: false))
+		XCTAssertEqual(host.node(role: "AXDisclosureTriangle", label: row.accessibilityText(expanded: true))?.value, "1", label)
+		try await press("AXDisclosureTriangle", fold)
+		XCTAssertEqual(host.node(role: "AXDisclosureTriangle", label: fold)?.value, "1", label)
+		XCTAssertTrue(sections.folded.allSatisfy { host.shows($0.name) }, label)
+		try await press("AXDisclosureTriangle", fold)
+		XCTAssertEqual(host.node(role: "AXDisclosureTriangle", label: fold)?.value, "0", label)
+		try await press("AXButton", t(DesktopCopy.healthBack))
+		XCTAssertFalse(model.showsHealthDetail, label)
+	}
+
+	func testUnrecognizedSourceRecoveryRemovesOnlyTheRecoveredGroup() async {
+		let format = sourceWarning(resource: "codex_archive", count: 2)
+		let damaged = sourceWarning(resource: "codex_archive", reason: "rollout_invalid", count: 1)
+		let host = StubDesktopHost(behavior: .envelope(sourceHealthEnvelope([format, damaged])))
+		let model = await makeModel(host: host, snapshotStore: healthySnapshotStore())
+		await model.coordinator.refresh()
+		model.showsHealthDetail = true
+		XCTAssertEqual(model.healthDetail.listSections.visible.map(\.count), [2, 1])
+		XCTAssertEqual(model.healthAttention, .warning)
+
+		host.behavior = .envelope(sourceHealthEnvelope([damaged]))
+		await model.coordinator.refresh()
+		XCTAssertEqual(model.healthDetail.listSections.visible.map(\.count), [1])
+		XCTAssertEqual(model.healthDetail.listSections.visible.first?.cause, t("The file is damaged."))
+		XCTAssertEqual(model.healthAttention, .warning)
+
+		host.behavior = .envelope(sourceHealthEnvelope([]))
+		await model.coordinator.refresh()
+		XCTAssertTrue(model.showsHealthDetail)
+		XCTAssertTrue(model.healthDetail.listSections.visible.isEmpty)
+		XCTAssertEqual(model.healthDetail.listSections.folded.map(\.checkName), ["state_permissions", "database"])
+		XCTAssertNil(model.healthAttention)
+		XCTAssertTrue(model.notices.isEmpty)
+	}
+
 	func testUnknownAndMismatchedHealthActionsFailClosed() async {
 		let checks: [[String: Any]] = [
 			["name": "extensions", "status": "warning", "resource": "extension_inventory", "reason": "extension_stale_inventory", "action_kind": "synchronize_inventory", "recovery_command": "dangerous command"],
