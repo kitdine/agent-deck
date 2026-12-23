@@ -27,7 +27,7 @@ created: 2026-12-19
 | 2. `format-registry` | [x] | [x] |
 | 3. `source-row-identity` | [x] | [x] |
 | 4. `client-scoped-ownership` | [x] | [x] |
-| 5. `no-withdrawal-replay` | [ ] | [ ] |
+| 5. `no-withdrawal-replay` | [x] | [x] |
 | 6. `quota-descriptors` | [x] | [x] |
 | 7. `format-recognition` | [ ] | [ ] |
 | 8. `health-unrecognized-copy` | [ ] | [ ] |
