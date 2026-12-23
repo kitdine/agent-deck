@@ -507,8 +507,9 @@ class Capture:
 
     def stop(self):
         if self.process and self.process.poll() is None:
-            # sudo relays the signal to the tcpdump it started.
-            self.run(["sudo", "-n", "kill", "-INT", str(self.process.pid)], check=False)
+            # Non-pty sudo can discard SIGINT on macOS. It relays SIGTERM
+            # to tcpdump, which uses the same cleanup handler for both.
+            self.run(["sudo", "-n", "kill", "-TERM", str(self.process.pid)], check=False)
             try:
                 self.process.wait(20)
             except subprocess.TimeoutExpired:

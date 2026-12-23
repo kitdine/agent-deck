@@ -765,16 +765,33 @@ class CaptureTests(unittest.TestCase):
 
         def run(command, **_):
             if "kill" in command:
-                with path.with_suffix(".log").open("ab") as log:
-                    log.write(end.encode())
-                state.returncode = status
+                # Model non-pty sudo ignoring SIGINT on macOS. SIGKILL only
+                # kills sudo, so tcpdump never reports a clean shutdown.
+                if command[-2] == "-TERM":
+                    with path.with_suffix(".log").open("ab") as log:
+                        log.write(end.encode())
+                    state.returncode = status
+                elif command[-2] == "-KILL":
+                    state.returncode = -signal.SIGKILL
                 return subprocess.CompletedProcess(command, 0)
             code, out, err = reads() if callable(reads) else reads.pop(0) if len(reads) > 1 else reads[0]
             return subprocess.CompletedProcess(command, code, out, err)
 
+        def wait(timeout=None):
+            if state.returncode is None:
+                raise subprocess.TimeoutExpired("sudo", timeout)
+            return state.returncode
+
         state.poll = lambda: state.returncode
-        state.wait = lambda timeout=None: state.returncode
+        state.wait = wait
         return acceptance.Capture(path, run, popen, lambda _: None)
+
+    def test_capture_stops_through_sudo_without_forced_kill(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.capture(directory) as capture:
+                capture.stop()
+                self.assertEqual(capture.process.returncode, 0)
+                self.assertIn(self.END.format(0), capture.path.with_suffix(".log").read_text())
 
     def test_an_incomplete_or_unreadable_capture_is_never_empty(self):
         line = ObservationTests.CAPTURE.splitlines()[0]

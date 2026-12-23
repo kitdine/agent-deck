@@ -117,6 +117,7 @@ MUTATIONS = [
     ("E05", "读取失败当作没有出站", 'check(result.returncode == 0, f"读取抓包失败', 'check(True, f"读取抓包失败', CAPTURE),
     ("E06", "跳过无法解读的 IP 记录", "check(not re.match(r\"\\d+\\.\\d+ .*\\bIP6? \", line)", "check(True", FLOWS),
     ("E07", "没有请求也给出零出站结论", 'check(requests, "本场景没有观察到', 'check(True, "本场景没有观察到', "ScenarioTests.test_a_scenario_without_any_request_has_no_control"),
+    ("E08", "改回经 sudo 发送 SIGINT 结束抓包", '"kill", "-TERM"', '"kill", "-INT"', "CaptureTests.test_capture_stops_through_sudo_without_forced_kill"),
 
     # Zero requests and preferences.
     ("F01", "观察窗口之后的请求不再追查", 'check(actual == expected, f"{step}：观察之后', 'check(True, f"{step}：观察之后', FAULTS),
