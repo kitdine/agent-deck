@@ -29,9 +29,8 @@ node tools/menubar-specimens.mjs --usage-round --check
 (cd specimens/usage-round && shasum -a 256 -c SHA256SUMS)
 ```
 
-`--check` 校验页面和交互，图片身份由清单另验。需要重新出图时使用
-`node tools/menubar-specimens.mjs --usage-round --out <新目录>`，
-保留归档的 `specimens/usage-round/` 和 `specimens/v080-menubar/` 原图与清单。
+`--check` 在 420 px 面板上校验页面和交互，含旧宽度链接。归档图片继续用清单核对。
+重新出图可用 `node tools/menubar-specimens.mjs --usage-round --out "$output_dir"`，其中 `output_dir` 指向新目录。
 
 ## 数据准备与可选引擎标本（scan-performance）
 
@@ -390,7 +389,8 @@ node tools/antigravity-specimens.mjs --check
 菜单栏面板固定 420 pt。入口 `?surface=cases`：左侧按页列出全部条件，右侧是可以直接操作的那一页；`#<id>` 直达某个条件，`?case=<id>` 加上对应参数单独打开。
 条件定义在 `src/menubarCases.js`，数据全部合成。旧条件 id 仍可打开。`reset-overlay` 在 460 px 视口检查 420 px 面板内的重置明细。
 
-从本目录运行。`--catalog --check` 核对本表和现行目录的全部 ID，按 `--only` 选择浏览器场景，不读取冻结图片目录。
+从本目录运行 `npm run check:menubar`，构建单文件并用 `--catalog --check` 核对本表、现行目录的全部 ID 和浏览器场景。
+直接运行脚本时，旧的 `--check` 等同于 `--catalog --check`，可用 `--only` 筛选浏览器场景。
 下列命令另核对[本专题七张标本](../docs/topics/menubar-popover-simplification/ux/menubar.md)。Health 详情单独启动浏览器比对。
 
 ```bash
@@ -403,6 +403,7 @@ node tools/menubar-specimens.mjs --t5 --check --only '^t5-health-en-light$'
 
 只用系统 Chrome（`CHROME` 可改路径），没有其他依赖。`panel` 图为了看全整页，收起节律、不滚动；`window` 图是真实高度。
 图是 256 色 PNG，动画静止。会话与项目的统计时长只计所选周期内的部分，最近会话行与详情显示该会话的完整时长。
+运行 `npm run specimens:menubar` 出图。所有出图模式默认创建新的临时目录并打印路径，可用 `--out` 指定新目录。
 
 原生实现在 `apps/macos/AgentDeckApp/`，下表「Swift」列写出文件与类型。`header-money-board` 是四个金额条件的拼图，没有单独的原生画面。
 

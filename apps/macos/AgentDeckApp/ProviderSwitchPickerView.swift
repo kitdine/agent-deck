@@ -37,7 +37,9 @@ struct ProviderSwitchPickerView: View {
 			if panelSize.height > 0 {
 				ScrollView {
 					page(results, listHeight: listHeight)
+						.frame(width: width, alignment: .leading)
 				}
+				.frame(width: width)
 			} else {
 				page(results, listHeight: listHeight).fixedSize(horizontal: false, vertical: true)
 			}
