@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"github.com/kitdine/agent-deck/internal/sourceid"
 	"path/filepath"
 	"strings"
 	"time"
@@ -203,6 +204,37 @@ func CommitSourceCoverage(ctx context.Context, tx *sql.Tx, inventoryID, path, id
 	return commitSourceCoverage(inventoryID, path, identity, capturedEnd, committedEnd, func(args ...any) (sql.Result, error) {
 		return tx.ExecContext(ctx, commitSourceCoverageSQL, args...)
 	})
+}
+
+// CommitUsageSourceCoverage records the read watermark even when the source
+// has unresolved accounting evidence. Its inventory can finish partially
+// and telemetry may still settle unrelated executions.
+func CommitUsageSourceCoverage(ctx context.Context, tx *sql.Tx, inventoryID, path, identity, client string, capturedEnd, committedEnd int64) error {
+	return commitSourceCoverage(inventoryID, path, identity, capturedEnd, committedEnd, func(args ...any) (sql.Result, error) {
+		return tx.ExecContext(ctx, `UPDATE source_domain_checkpoints
+SET committed_end=?1,state=CASE
+ WHEN captured_end<>?2 THEN 'pending'
+ WHEN EXISTS(SELECT 1 FROM usage_correction_evidence
+   WHERE client=?7 AND kind='pending' AND source_path=?4) THEN 'failed'
+ ELSE 'complete' END
+WHERE inventory_id=?3 AND source_path=?4 AND identity=?5 AND captured_end=?6`, append(args, client)...)
+	})
+}
+
+// RefreshUsageEvidenceCoverage updates a fully read source when a later
+// source resolves or introduces one of its accounting conflicts in the same
+// inventory. It leaves an unfinished read and every terminal inventory alone.
+func RefreshUsageEvidenceCoverage(ctx context.Context, tx *sql.Tx, inventoryID string, client sourceid.Client, path string) error {
+	if inventoryID == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE source_domain_checkpoints
+	  SET state=CASE WHEN EXISTS (SELECT 1 FROM usage_correction_evidence WHERE client=? AND kind='pending' AND source_path=?)
+	    THEN 'failed' ELSE 'complete' END
+	  WHERE inventory_id=? AND source_path=? AND committed_end=captured_end AND state IN ('complete','failed')
+	    AND EXISTS (SELECT 1 FROM inventory_runs i WHERE i.inventory_id=? AND i.state='pending')`,
+		client, path, inventoryID, path, inventoryID)
+	return err
 }
 
 const commitSourceCoverageSQL = `UPDATE source_domain_checkpoints SET committed_end=?,state=CASE WHEN captured_end=? THEN 'complete' ELSE 'pending' END WHERE inventory_id=? AND source_path=? AND identity=? AND captured_end=?`

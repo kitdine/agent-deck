@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/store"
@@ -183,8 +184,10 @@ func TestAntigravityACPUsageCountsEachStepOnce(t *testing.T) {
 	}
 	// A replica that disagrees on a step is reported and does not rewrite it.
 	fixture.Log(t, roots[1], "pair", platform.AntigravityPrimaryLog, fixture.Planner(1, 99, ""))
-	changes, err := s.Scan(t.Context())
-	if changes["native_conflicts"] == 0 || totals() != "shared=2/30 pair=1/30" {
-		t.Errorf("conflicting replica: changes %v totals %s err %v", changes, totals(), err)
+	for range 2 {
+		changes, err := s.Scan(t.Context())
+		if !ingest.IsSourceReadError(err) || !ingest.NeedsRetry(err) || changes["native_conflicts"] != 1 || totals() != "shared=2/30 pair=1/30" {
+			t.Errorf("conflicting replica: changes %v totals %s err %v", changes, totals(), err)
+		}
 	}
 }

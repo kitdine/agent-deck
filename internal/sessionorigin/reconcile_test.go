@@ -14,6 +14,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/sessionorigin/adapters/claudemem/claudememtest"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/telemetry"
+	"github.com/kitdine/agent-deck/internal/usage"
 )
 
 // All databases below are isolated fixtures under t.TempDir().
@@ -82,7 +83,7 @@ func otelExport(service, originator, conversation string) string {
 	resource := "[" + otelAttr("service.name", service) + "," + otelAttr("service.version", "0.165.0") + "]"
 	record := "[" + strings.Join([]string{
 		otelAttr("event.name", "codex.sse_event"), otelAttr("event.kind", "response.completed"), otelAttr("model", "gpt-5.6-terra"),
-		otelAttr("originator", originator), otelAttr("conversation.id", conversation),
+		otelAttr("originator", originator), otelAttr("conversation.id", conversation), otelAttr("response.id", "resp-"+conversation),
 		otelInt("input_token_count", "1000"), otelInt("output_token_count", "10"), otelInt("cached_token_count", "0"),
 	}, ",") + "]"
 	return fmt.Sprintf(`{"resourceLogs":[{"resource":{"attributes":%s},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1793272990000000000","body":{"stringValue":"x"},"attributes":%s}]}]}]}`, resource, record)
@@ -197,25 +198,46 @@ func TestCodexOTelBackgroundSessionsAreMaintenance(t *testing.T) {
 	s.wantOrigin(t, "codex", "memories-exec", ClassWork, ReasonDefaultWork, RuleCodexOTelExecWorkV1)
 }
 
-func TestLateRolloutRevokesCodexMaintenance(t *testing.T) {
-	s := openStores(t)
-	s.settleBackground(t, "codex-app-server", "codex-tui", "late-1")
-	s.reconcile(t, ReconcileOptions{})
-	s.wantOrigin(t, "codex", "late-1", ClassAuxiliary, ReasonMaintenanceOrigin, RuleCodexOTelTUIBackgroundV1)
-
-	// A late rollout JSONL event retracts the marker in the same transaction.
-	if _, err := s.core.DB.Exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset) VALUES('jsonl-late','codex','late-1','jsonl-late','2026-10-29T12:30:00Z','gpt-5.6-terra',100,5,'/home/.codex/sessions/rollout-late-1.jsonl',0)`); err != nil {
+// Publish the same execution through the usage transaction, leaving the
+// session index untouched until the next projection.
+func (s stores) publishEquivalentRollout(t *testing.T, id string) {
+	t.Helper()
+	dir := filepath.Join(s.home, ".codex", "sessions")
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	data := fmt.Sprintf(`{"timestamp":"2026-10-29T11:23:00Z","type":"session_meta","payload":{"id":%[1]q,"session_id":%[1]q}}
+{"timestamp":"2026-10-29T11:23:10Z","type":"token_usage_record","payload":{"thread_id":%[1]q,"session_id":%[1]q,"turn_id":"turn-1","root_turn_id":"turn-1","response_id":%[2]q,"model":"gpt-5.6-terra","usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":10,"total_tokens":1010}}}
+`, id, "resp-"+id)
+	if err := os.WriteFile(filepath.Join(dir, "rollout-"+id+".jsonl"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := usage.New(s.core, s.home).Scan(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var count, total, otel int
+	if err := s.core.DB.QueryRow(`SELECT count(*),sum(input_tokens+output_tokens),sum(source_path GLOB 'otel:*') FROM usage_events WHERE client='codex' AND session_id=?`, id).Scan(&count, &total, &otel); err != nil || count != 1 || total != 1010 || otel != 0 {
+		t.Fatalf("takeover %s: count=%d total=%d otel=%d err=%v", id, count, total, otel, err)
+	}
+}
+
+func TestLateRolloutRevokesCodexMaintenance(t *testing.T) {
+	const id = "019a1234-abcd-7000-8000-000000000010"
+	s := openStores(t)
+	s.settleBackground(t, "codex-app-server", "codex-tui", id)
+	s.reconcile(t, ReconcileOptions{})
+	s.wantOrigin(t, "codex", id, ClassAuxiliary, ReasonMaintenanceOrigin, RuleCodexOTelTUIBackgroundV1)
+
+	s.publishEquivalentRollout(t, id)
 	var markers int
-	if err := s.core.DB.QueryRow(`SELECT count(*) FROM telemetry_sessions WHERE session_id='late-1'`).Scan(&markers); err != nil || markers != 0 {
+	if err := s.core.DB.QueryRow(`SELECT count(*) FROM telemetry_sessions WHERE session_id=?`, id).Scan(&markers); err != nil || markers != 0 {
 		t.Fatalf("marker not retracted: %d %v", markers, err)
 	}
 	s.settle(t)
-	s.indexSession(t, "codex", "late-1", "/home/.codex/sessions/rollout-late-1.jsonl", "rollout-late-1", "r", "2026-10-29T12:30:00Z")
+	s.indexSession(t, "codex", id, filepath.Join(s.home, ".codex", "sessions", "rollout-"+id+".jsonl"), "rollout-"+id, "r", "2026-10-29T12:30:00Z")
 	s.reconcile(t, ReconcileOptions{})
-	s.wantOrigin(t, "codex", "late-1", ClassWork, ReasonDefaultWork, RuleDefaultWorkV1)
-	if evidence, _ := s.core.OriginEvidenceFor(context.Background(), "codex", []string{"late-1"}); len(evidence["late-1"]) != 0 {
+	s.wantOrigin(t, "codex", id, ClassWork, ReasonDefaultWork, RuleDefaultWorkV1)
+	if evidence, _ := s.core.OriginEvidenceFor(context.Background(), "codex", []string{id}); len(evidence[id]) != 0 {
 		t.Fatalf("stale evidence kept: %+v", evidence)
 	}
 }

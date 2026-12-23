@@ -60,13 +60,14 @@ type Document struct {
 	Text      string `json:"text"`
 }
 type Metadata struct {
-	Client     string `json:"client"`
-	SessionID  string `json:"session_id"`
-	Project    string `json:"project"`
-	SourcePath string `json:"source_path"`
-	Model      string `json:"model"`
-	FirstAt    string `json:"first_at"`
-	LastAt     string `json:"last_at"`
+	recognition ingest.Recognition
+	Client      string `json:"client"`
+	SessionID   string `json:"session_id"`
+	Project     string `json:"project"`
+	SourcePath  string `json:"source_path"`
+	Model       string `json:"model"`
+	FirstAt     string `json:"first_at"`
+	LastAt      string `json:"last_at"`
 	// Title is shown on this machine only: it is never encoded with the rest.
 	Title string `json:"-"`
 	// ProjectID and ProjectLabel are set by ResolveProjects.
@@ -767,11 +768,18 @@ func commitUnchangedCoverage(ctx context.Context, db *sql.DB, sources []source, 
 	return nil
 }
 
+func sessionCoverageOffset(identity string, size, cursor int64, partial []byte) int64 {
+	if len(bytes.Trim(partial, " \t\r\n")) != 0 {
+		cursor -= int64(len(partial))
+	}
+	return ingest.CoverageOffset(identity, size, cursor)
+}
+
 func commitUnchangedSessionCoverageTx(ctx context.Context, tx *sql.Tx, sources []source, inventoryID string) error {
 	if inventoryID == "" {
 		return nil
 	}
-	lookup, err := tx.PrepareContext(ctx, `SELECT cursor-length(partial_line) FROM session_sources WHERE source_path=? AND identity=? AND size=? AND parser_version=? AND modified_at=? AND changed_at=?`)
+	lookup, err := tx.PrepareContext(ctx, `SELECT cursor,partial_line FROM session_sources WHERE source_path=? AND identity=? AND size=? AND parser_version=? AND modified_at=? AND changed_at=?`)
 	if err != nil {
 		return err
 	}
@@ -788,13 +796,14 @@ func commitUnchangedSessionCoverageTx(ctx context.Context, tx *sql.Tx, sources [
 			}
 		}
 		var cursor int64
-		if err = lookup.QueryRowContext(ctx, src.path, src.identity, src.size, sourceParserVersion(src.client), src.modifiedAt, src.changedAt).Scan(&cursor); errors.Is(err, sql.ErrNoRows) {
+		var partial []byte
+		if err = lookup.QueryRowContext(ctx, src.path, src.identity, src.size, sourceParserVersion(src.client), src.modifiedAt, src.changedAt).Scan(&cursor, &partial); errors.Is(err, sql.ErrNoRows) {
 			// The checkpoint no longer matches the observation it covers.
 			return errUnchangedSetChanged
 		} else if err != nil {
 			return err
 		}
-		if err = coverage.Commit(ctx, inventoryID, src.path, src.identity, src.size, ingest.CoverageOffset(src.identity, src.size, cursor)); err != nil {
+		if err = coverage.Commit(ctx, inventoryID, src.path, src.identity, src.size, sessionCoverageOffset(src.identity, src.size, cursor, partial)); err != nil {
 			return err
 		}
 	}
@@ -1061,6 +1070,19 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
+	var priorFormat string
+	var prior int64
+	if update.appendOnly {
+		prior = state.cursor - int64(len(state.partial))
+		priorFormat = sessionFormat(state.parserContext)
+	}
+	formatID, err := previousMeta.recognition.FinishAppend(ctx, src.observed(), prior, priorFormat, partial)
+	if formatID == "" {
+		formatID = priorFormat
+	}
+	if err != nil {
+		return sourceUpdate{}, false, err
+	}
 	seedID := decodeParserContext(state.parserContext).SessionID
 	multi := len(update.results) > 1
 	if update.appendOnly {
@@ -1145,7 +1167,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		current := ingest.PackPrefix(prefix, digest, len(partial) > 0)
 		update.state.prefixHash = ingest.PackSessionPrefix(current, update.state.identity, state.prefixHash, state.identity, update.appendOnly)
 	}
-	encoded, err := json.Marshal(parserContext{Metadata: previousMeta, ProjectPriority: previousMeta.projectPriority, Multi: multi, CodexTreeOwner: previousMeta.codexTreeOwner})
+	encoded, err := json.Marshal(parserContext{FormatID: formatID, Metadata: previousMeta, ProjectPriority: previousMeta.projectPriority, Multi: multi, CodexTreeOwner: previousMeta.codexTreeOwner})
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
@@ -1752,6 +1774,7 @@ func fileIdentity(info fs.FileInfo) (string, error) {
 // Context belongs to the source cursor, including excluded sessions. Deriving
 // it from the visible index loses both the last ID and cwd provenance.
 type parserContext struct {
+	FormatID string `json:"format_id,omitempty"`
 	Metadata
 	ProjectPriority int `json:"project_priority"`
 	// Multi records that the source holds more than one session. Its context
@@ -1764,6 +1787,12 @@ type parserContext struct {
 func parserContextMulti(encoded string) bool {
 	var value parserContext
 	return json.Unmarshal([]byte(encoded), &value) == nil && value.Multi
+}
+
+func sessionFormat(encoded string) string {
+	var value parserContext
+	_ = json.Unmarshal([]byte(encoded), &value)
+	return value.FormatID
 }
 
 func decodeParserContext(encoded string) Metadata {
@@ -1814,6 +1843,7 @@ func parsePreparedStream(ctx context.Context, client, path string, stream ingest
 }
 
 type sourceReducer struct {
+	recognition  ingest.Recognition
 	client, path string
 	byID         map[string]*Result
 	seed         Metadata
@@ -1822,13 +1852,14 @@ type sourceReducer struct {
 }
 
 func newSourceReducer(client, path string, seed Metadata) *sourceReducer {
-	return &sourceReducer{client: client, path: path, seed: seed, currentID: seed.SessionID, treeOwner: seed.codexTreeOwner, byID: map[string]*Result{}}
+	return &sourceReducer{recognition: ingest.NewRecognition(client, ingest.DomainSession), client: client, path: path, seed: seed, currentID: seed.SessionID, treeOwner: seed.codexTreeOwner, byID: map[string]*Result{}}
 }
 
 func (r *sourceReducer) consume(record ingest.Record) {
 	if record.Malformed {
 		return
 	}
+	r.recognition.Observe(record.Value)
 	id, doc, meta := extract(r.client, record.Value, r.currentID)
 	if id != "" {
 		r.currentID = id
@@ -1865,6 +1896,7 @@ func (r *sourceReducer) results(contextMeta *Metadata) []Result {
 		*contextMeta = last.Metadata
 		contextMeta.codexTreeOwner = r.treeOwner
 	}
+	contextMeta.recognition = r.recognition
 	fillProjects(r.client, r.path, r.byID)
 	out := make([]Result, 0, len(r.byID))
 	for _, result := range r.byID {
@@ -2557,7 +2589,12 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 				}
 				src.rebuildPriorIdentity = prior.identity
 			}
-			changed, documents, err := scanSourceExecWithCoordinator(ctx, tx, src, options.Coordinator, &w)
+			var changed bool
+			var documents int
+			err := options.Failures.KnownFormatFailure(src.observed(), ingest.DomainSession)
+			if err == nil {
+				changed, documents, err = scanSourceExecWithCoordinator(ctx, tx, src, options.Coordinator, &w)
+			}
 			if err != nil {
 				w.rememberAfterWrite(src.observed(), err)
 			}

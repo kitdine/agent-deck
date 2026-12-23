@@ -4646,7 +4646,13 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		})},
 		&cobra.Command{Use: "diagnose", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
 			data, err := s.Diagnose(ctx)
-			return data, false, nil, err
+			if err != nil {
+				return nil, false, nil, err
+			}
+			if _, pending := data["usage_evidence_conflict"]; pending {
+				return data, true, []string{"source_coverage_partial"}, nil
+			}
+			return data, false, nil, nil
 		})},
 		&cobra.Command{Use: "rebuild", Args: cobra.NoArgs, RunE: func(command *cobra.Command, _ []string) error {
 			stateRoot, err := opts.stateRoot()

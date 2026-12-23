@@ -65,3 +65,45 @@ func TestUnreadableSourcesAreGroupedByLocationAndReason(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceIssueUnrecognizedFormat(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	root := t.TempDir()
+	db, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, domain := range []ingest.Domain{ingest.DomainSession, ingest.DomainUsage} {
+		cache := ingest.NewFailureCache(nil)
+		var sources []ingest.Source
+		for _, name := range []string{"a", "b", "c"} {
+			src := ingest.Source{Client: "codex", Path: filepath.Join(home, ".codex/sessions", name+".jsonl")}
+			r := ingest.NewRecognition(src.Client, domain)
+			r.Observe(map[string]any{})
+			_, err := r.Finish(src, false, nil)
+			cache.Remember(src, err, home, false)
+			sources = append(sources, src)
+		}
+		if err := db.SaveSourceFailures(ctx, string(domain), cache, sources); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report, err := (Service{StateRoot: root, Home: home}).Check(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, c := range report.Checks {
+		if c.Name == "source" {
+			count++
+			if c.Reason != "source_format_unrecognized" || c.Resource != "codex_active" || c.Count != 3 || c.Code != "source_unreadable" || c.Status != "warning" {
+				t.Fatal(c)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatal(count)
+	}
+}

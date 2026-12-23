@@ -787,10 +787,11 @@ func AntigravityEventKey(id, step string) string {
 }
 
 type AntigravityCapture struct {
-	Cursor   int64
-	Prefix   string
-	Append   bool
-	Conflict bool
+	unknownRecord, pendingRecord bool
+	Cursor                       int64
+	Prefix                       string
+	Append                       bool
+	Conflict                     bool
 	// A failed generation snapshot keeps a checkpoint tied to that observation.
 	RetryGenerations   bool
 	MissingGenerations bool
@@ -1114,6 +1115,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	// is read again on the next observation without storing raw fragments.
 	reader := bufio.NewReaderSize(measuredAntigravity(io.NewSectionReader(f, cursor, src.Size-cursor), metrics), 64<<10)
 	recognized := appendOnly
+	var unknownRecord, pendingRecord bool
 	torn := 0
 	// Steps are numbered in order. When the lines torn between two numbered
 	// records are exactly the steps missing between them, each torn line held
@@ -1169,6 +1171,9 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 			return AntigravityCapture{}, err
 		}
 		line, err := readAntigravityLine(reader)
+		if errors.Is(err, io.EOF) && len(bytes.Trim(line, " \t\r\n")) != 0 {
+			pendingRecord = true
+		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			return AntigravityCapture{}, err
 		}
@@ -1177,6 +1182,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 			step := r.Step
 			if r.Kind == "" && len(bytes.TrimSpace(line)) != 0 {
 				if json.Valid(line) {
+					unknownRecord = true
 					step = antigravityLineStep(line)
 				} else {
 					// Antigravity can leave a record without its head. Drop
@@ -1262,7 +1268,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	if finalPrefix == "" {
 		finalPrefix = digest.proof().Digest
 	}
-	return AntigravityCapture{Cursor: cursor, Prefix: finalPrefix, Append: appendOnly, Torn: torn,
+	return AntigravityCapture{unknownRecord: unknownRecord, pendingRecord: pendingRecord, Cursor: cursor, Prefix: finalPrefix, Append: appendOnly, Torn: torn,
 		Recovered: recovered, PreservedPrefix: committed && extends, ProofChange: change, ProofPeer: peer}, nil
 }
 

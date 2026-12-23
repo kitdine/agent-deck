@@ -82,6 +82,7 @@ func TestCodexSessionTreePrivacy(t *testing.T) {
 		lab.write(t, node)
 	}
 	lab.scan(t)
+	// Replacing the grandchild file retains resp-g1. Input is 100 + 50 + 7 + 30 + 100.
 	writeGuardianExecution(t, lab, executor)
 	lab.scan(t)
 
@@ -134,7 +135,7 @@ func TestCodexSessionTreePrivacy(t *testing.T) {
 		narrow func(string) string
 		safe   []string
 	}{
-		{"usage sessions text", []string{"--no-color", "usage", "sessions"}, nil, []string{treeP, treeC, treeG, "Spawn", "Guardian", "DESCENDANTS", "TOTAL", "INPUT 257"}},
+		{"usage sessions text", []string{"--no-color", "usage", "sessions"}, nil, []string{treeP, treeC, treeG, "Spawn", "Guardian", "DESCENDANTS", "TOTAL", "INPUT 287"}},
 		{"usage sessions json", []string{"--format", "json", "usage", "sessions"}, nil, []string{`"session_id":"` + treeP + `"`, `"role":"spawn"`, `"role":"guardian"`, `"root_session_id":"` + treeP + `"`, `"session_tree"`, `"input_tokens":57`}},
 		{"session show text", []string{"--no-color", "session", "show", treeP, "--client", "codex", "--tokens"}, tokensText, []string{"SELF", "DESCENDANTS", "TOTAL", "input 100"}},
 		{"session show json", []string{"--format", "json", "session", "show", treeP, "--client", "codex", "--tokens"}, tokensJSON, []string{`"root_session_id":"` + treeP + `"`, `"descendants"`, `"input_tokens":100`}},

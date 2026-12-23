@@ -27,11 +27,11 @@ created: 2026-12-19
 | 2. `format-registry` | [x] | [x] |
 | 3. `source-row-identity` | [x] | [x] |
 | 4. `client-scoped-ownership` | [x] | [x] |
-| 5. `no-withdrawal-replay` | [ ] | [ ] |
+| 5. `no-withdrawal-replay` | [x] | [x] |
 | 6. `quota-descriptors` | [x] | [x] |
-| 7. `format-recognition` | [ ] | [ ] |
-| 8. `health-unrecognized-copy` | [ ] | [ ] |
-| 9. `adapter-conformance` | [ ] | [ ] |
+| 7. `format-recognition` | [x] | [x] |
+| 8. `health-unrecognized-copy` | [x] | [x] |
+| 9. `adapter-conformance` | [x] | [x] |
 | 10. `corpus-reconciliation` | [ ] | [ ] |
 | 11. `contract-reconciliation` | [ ] | [ ] |
 

@@ -367,7 +367,7 @@ func TestServingSettledUpdatePlansOnceAndMatchesOrdinaryOracle(t *testing.T) {
 		}, 28},
 		{"rewrite", func(t *testing.T, home string, now time.Time, _, _ string) {
 			writeServingSource(t, home, now.UTC().Format("2006/01/02"), now.Add(-time.Minute), 5)
-		}, 6},
+		}, 28}, // An unproven smaller replacement leaves the seed counted.
 		{"remove", func(t *testing.T, _ string, _ time.Time, _, history string) {
 			if err := os.Remove(history); err != nil {
 				t.Fatal(err)
@@ -409,8 +409,8 @@ func TestServingSettledUpdatePlansOnceAndMatchesOrdinaryOracle(t *testing.T) {
 				t.Fatal(err)
 			}
 			oracle := Client{StateRoot: oracleRoot, Home: home, ForceLocal: true, Now: clock}
-			if change.name == "remove" {
-				// A removal can be verified only by an oracle that previously
+			if change.name == "remove" || change.name == "rewrite" {
+				// A removal or disputed rewrite can be verified only by an oracle that previously
 				// observed the same durable usage facts.
 				oracleSeedCtx, stopOracleSeed := context.WithTimeout(context.Background(), 15*time.Second)
 				result, err := oracle.Request(oracleSeedCtx, ScopeBoth)
@@ -443,8 +443,12 @@ func TestServingSettledUpdatePlansOnceAndMatchesOrdinaryOracle(t *testing.T) {
 			if prepared.Header.PublicationID == previous.Header.PublicationID || r.publication == nil || r.publication.Header.PublicationID != prepared.Header.PublicationID {
 				t.Fatalf("round did not deliver a new persisted publication: %+v", r.publication)
 			}
-			if !prepared.Header.SessionPrepared || prepared.Header.Freshness != "current" || prepared.Header.UsageCoverage.State != "complete" || prepared.Header.SessionCoverage.State != "complete" {
-				t.Fatalf("settled update did not publish a complete full snapshot: %+v", prepared.Header)
+			coverage := "complete"
+			if change.name == "rewrite" {
+				coverage = "partial"
+			}
+			if !prepared.Header.SessionPrepared || prepared.Header.Freshness != "current" || prepared.Header.UsageCoverage.State != coverage || prepared.Header.SessionCoverage.State != "complete" {
+				t.Fatalf("unexpected settled update coverage: %+v", prepared.Header)
 			}
 
 			oracleCtx, stopOracle := context.WithTimeout(context.Background(), 15*time.Second)
@@ -455,6 +459,9 @@ func TestServingSettledUpdatePlansOnceAndMatchesOrdinaryOracle(t *testing.T) {
 			expected, err := (desktop.Service{StateRoot: oracleRoot, Home: home, Now: clock}).ReadServingSnapshot(oracleCtx)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if expected.Header.UsageCoverage.State != coverage {
+				t.Fatalf("ordinary coverage = %+v, want %s", expected.Header.UsageCoverage, coverage)
 			}
 			for name, pair := range map[string][2]any{
 				"usage":    {prepared.Payload.Data.Usage, expected.Payload.Data.Usage},

@@ -17,6 +17,7 @@ import (
 var ErrDecodedRolloutLimit = errors.New("decoded rollout exceeds size limit")
 
 const ReasonSourceProofUnverifiable = "source_proof_unverifiable"
+const ReasonSourceFormatUnrecognized = "source_format_unrecognized"
 
 type SourceIssue struct {
 	Path     string `json:"path"`
@@ -171,6 +172,7 @@ func UnprovenFailures(err error, client string, before []Source) error {
 // or replaces a committed source checkpoint. Retry marks a failure to read the
 // generation, which is reported but never stands in for reading it.
 type FailedGeneration struct {
+	Domain     Domain      `json:"domain,omitempty"`
 	Generation string      `json:"generation"`
 	Issue      SourceIssue `json:"issue"`
 	Replay     bool        `json:"replay,omitempty"`
@@ -196,17 +198,34 @@ func failureGeneration(src Source) string {
 	return rolloutDecoder + "\x00" + FingerprintSources([]Source{src})
 }
 
-func (c *FailureCache) Known(src Source) error {
+func (f FailedGeneration) matches(src Source) bool {
+	generation := failureGeneration(src)
+	if f.Issue.Reason == ReasonSourceFormatUnrecognized {
+		if f.Domain != DomainUsage && f.Domain != DomainSession {
+			return false
+		}
+		generation += "\x00" + DefaultRegistry().recognitionKey(src.Client, f.Domain)
+	}
+	return f.Generation == generation
+}
+
+func (c *FailureCache) Known(src Source) error { return c.KnownFor(src, "") }
+
+func (c *FailureCache) KnownFor(src Source, domain Domain) error {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
 	failure, ok := c.byPath[src.Path]
 	c.mu.Unlock()
-	if !ok || failure.Retry || failure.Generation != failureGeneration(src) {
+	if !ok || failure.Retry || !failure.matches(src) || domain != "" && failure.Domain != "" && domain != failure.Domain {
 		return nil
 	}
-	return &SourceReadError{Client: src.Client, Path: src.Path, Reason: failure.Issue.Reason, Remembered: true}
+	e := &SourceReadError{Client: src.Client, Path: src.Path, Reason: failure.Issue.Reason, Remembered: true}
+	if e.Reason == ReasonSourceFormatUnrecognized {
+		e.Err = formatFailure{failure.Domain}
+	}
+	return e
 }
 
 func (c *FailureCache) Remember(src Source, err error, home string, replay bool) {
@@ -224,7 +243,12 @@ func (c *FailureCache) Remember(src Source, err error, home string, replay bool)
 	// recovers, so its entry must not short-circuit the next attempt.
 	retry := !failure.Remembered || errors.Is(failure.Err, errAntigravityRewriteDeferred)
 	c.mu.Lock()
-	c.byPath[src.Path] = FailedGeneration{Generation: failureGeneration(src), Issue: failure.Issue(home), Replay: replay || c.byPath[src.Path].Replay, Retry: retry}
+	generation := failureGeneration(src)
+	var format formatFailure
+	if errors.As(failure.Err, &format) {
+		generation += "\x00" + DefaultRegistry().recognitionKey(src.Client, format.domain)
+	}
+	c.byPath[src.Path] = FailedGeneration{Generation: generation, Domain: format.domain, Issue: failure.Issue(home), Replay: replay || c.byPath[src.Path].Replay, Retry: retry}
 	delete(c.unconfirmedRemovals, src.Path)
 	c.mu.Unlock()
 }
@@ -236,6 +260,15 @@ func (c *FailureCache) NeedsReplay(path string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.byPath[path].Replay
+}
+
+// Forced rebuilds still retry other remembered failures, including invalid zstd.
+func (c *FailureCache) KnownFormatFailure(src Source, domain Domain) error {
+	var failure *SourceReadError
+	if errors.As(c.KnownFor(src, domain), &failure) && failure.Reason == ReasonSourceFormatUnrecognized {
+		return failure
+	}
+	return nil
 }
 
 // NeedsRetry reports whether some failure was not one of content.
@@ -319,7 +352,7 @@ func (c *FailureCache) SourceFailuresSaved() {
 func (c *FailureCache) snapshot(sources []Source) map[string]FailedGeneration {
 	out := make(map[string]FailedGeneration)
 	for _, src := range sources {
-		if entry, ok := c.byPath[src.Path]; ok && entry.Generation == failureGeneration(src) {
+		if entry, ok := c.byPath[src.Path]; ok && entry.matches(src) {
 			out[src.Path] = entry
 		}
 	}
