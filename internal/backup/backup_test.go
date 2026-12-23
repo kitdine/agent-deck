@@ -1444,8 +1444,19 @@ func TestAntigravityBackupRoundTripPreservesPortableOriginsAndHistory(t *testing
 	}
 }
 
+func removeSourceRowIdentityFixture(t *testing.T, db *sql.DB) {
+	t.Helper()
+	execAll(t, db, `DROP TABLE usage_correction_evidence;
+		DROP TABLE usage_replay_pending;
+		ALTER TABLE usage_source_files DROP COLUMN client;
+		ALTER TABLE usage_source_files DROP COLUMN source_kind;
+		ALTER TABLE usage_source_files DROP COLUMN format_id;
+		ALTER TABLE usage_source_files DROP COLUMN adapter_cursor`)
+}
+
 func makeBackupSchema39Fixture(t *testing.T, db *sql.DB) {
 	t.Helper()
+	removeSourceRowIdentityFixture(t, db)
 	execAll(t, db, `ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
 		DROP TRIGGER quota_antigravity_samples_on_session_delete;
 		DROP TABLE quota_antigravity_samples;

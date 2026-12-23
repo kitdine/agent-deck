@@ -90,11 +90,14 @@ type codexRolloutCursor struct {
 	// OrdinalPending marks a fork whose opening closed on a startup of its
 	// own second while the declared ordinal still lies ahead and nothing
 	// before it has shown the ordinal to be a later stamp.
-	OrdinalPending bool               `json:"ordinal_pending,omitempty"`
-	CompactTail    *codexTokenVector  `json:"compact_tail,omitempty"`
-	RawProofs      []string           `json:"raw_proof_digests,omitempty"`
-	ProofOverflow  bool               `json:"raw_proof_overflow,omitempty"`
-	Counts         codexRolloutCounts `json:"counts"`
+	OrdinalPending     bool               `json:"ordinal_pending,omitempty"`
+	CompactTail        *codexTokenVector  `json:"compact_tail,omitempty"`
+	RawProofs          []string           `json:"raw_proof_digests,omitempty"`
+	ProofOverflow      bool               `json:"raw_proof_overflow,omitempty"`
+	Counts             codexRolloutCounts `json:"counts"`
+	LocalStartFloor    int64              `json:"local_start_floor,omitempty"`
+	LocalClockConflict bool               `json:"local_clock_conflict,omitempty"`
+	LocalTurn          *codexLocalTurn    `json:"local_turn,omitempty"`
 }
 
 // This source evidence keeps unverified legacy candidates recoverable without
@@ -155,6 +158,24 @@ type codexInputRecord struct {
 // codexSourceReducer runs in the captured range, before tools and work
 // signals can be emitted. It holds the possible local startup in memory;
 // the checkpoint contains only its unresolved status.
+type codexLocalStart struct {
+	At      int64 `json:"started_at"`
+	Offset  int64 `json:"start_offset"`
+	Context int64 `json:"context_offset"`
+}
+
+type codexLocalTurn struct {
+	Turn string `json:"turn"`
+	codexLocalStart
+}
+
+func (p codexLocalStart) bound(offset int64) int64 {
+	if p.At == 0 || p.Context <= p.Offset || p.Context >= offset {
+		return 0
+	}
+	return p.At
+}
+
 type codexSourceReducer struct {
 	state       *parseState
 	path        string
@@ -180,9 +201,11 @@ type codexSourceReducer struct {
 	tailPair    *codexTailPair
 
 	// These proofs are local to a capture, never an unbounded cursor tail.
-	seenExecutions map[string]bool
-	intervalBase   *codexTokenVector
-	intervalStart  int
+	seenExecutions        map[string]bool
+	intervalBase          *codexTokenVector
+	intervalStart         int
+	localStarts           map[string]codexLocalStart
+	legacyExecutionStarts map[string]int64
 }
 
 // A reread of the whole source starts from what the abandoned pass learned.
@@ -215,10 +238,11 @@ type codexExactObservation struct {
 }
 
 type codexLegacyObservation struct {
-	event   Event
-	usage   codexTokenVector
-	matches bool
-	total   *codexTokenVector
+	event      Event
+	usage      codexTokenVector
+	matches    bool
+	total      *codexTokenVector
+	localStart int64
 }
 
 type codexCompaction struct {
@@ -549,11 +573,37 @@ func codexDigest(raw any) string {
 func (c *codexSourceReducer) observe(v map[string]any, offset int64, e Event) bool {
 	p := codexPayload(v)
 	cursor := &c.state.codexRollout
+	if c.localStarts == nil && c.fromCursor && cursor.LocalTurn != nil {
+		c.localStarts = map[string]codexLocalStart{cursor.LocalTurn.Turn: cursor.LocalTurn.codexLocalStart}
+	}
 	switch {
+	case codexEventType(v, "task_started"):
+		turn := ingest.CodexRecordID(p["turn_id"])
+		if started := requestCount(p, "started_at"); turn != "" && started != nil && *started > 0 {
+			if c.localStarts == nil {
+				c.localStarts = make(map[string]codexLocalStart)
+			}
+			if old := c.localStarts[turn]; *started < cursor.LocalStartFloor || old.At != 0 && old.At != *started {
+				cursor.LocalClockConflict = true
+			}
+			opening := codexLocalStart{At: *started, Offset: offset}
+			c.localStarts[turn] = opening
+			cursor.LocalTurn = &codexLocalTurn{Turn: turn, codexLocalStart: opening}
+			cursor.LocalStartFloor = max(cursor.LocalStartFloor, *started)
+		}
 	case v["type"] == "turn_context":
 		c.lastContext = offset
 		turn := c.state.turn
 		if turn != "" {
+			if opening, ok := c.localStarts[turn]; ok {
+				if opening.Context == 0 {
+					opening.Context = offset
+				}
+				c.localStarts[turn] = opening
+				cursor.LocalTurn = &codexLocalTurn{Turn: turn, codexLocalStart: opening}
+			} else {
+				cursor.LocalTurn = nil
+			}
 			if c.contexts == nil {
 				c.contexts = make(map[string]codexTurnEvidence)
 			}
@@ -600,6 +650,9 @@ func (c *codexSourceReducer) observe(v map[string]any, offset int64, e Event) bo
 		}
 		vec, valid := readCodexVector(last, false)
 		o := codexLegacyObservation{event: e, usage: vec, matches: valid && vec.matchesAdmitted(e.Tokens)}
+		if o.matches && last["input_tokens"] != nil && last["output_tokens"] != nil && c.state.codexRollout.Meta.Owner != "" {
+			o.localStart = c.localStarts[e.EventID].bound(offset)
+		}
 		if hasTotal {
 			o.total = &counts
 		}
@@ -880,6 +933,9 @@ func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandid
 			ctx = observed
 		}
 		ctx.link(r)
+		if !cursor.LocalClockConflict {
+			r.LocalStart = c.localStarts[r.Turn].bound(r.Offset)
+		}
 		if r.Offset == firstNewRequest && r.Pair == "" && !r.Compaction && o.cumulative != nil {
 			// The earlier fallback is already published. Replay only if this
 			// response proves that specific earlier candidate is another form
@@ -903,6 +959,12 @@ func (c *codexSourceReducer) reduce() ([]Event, map[string][]codexResponseCandid
 	for i, o := range c.legacy {
 		if !used[i] {
 			events = append(events, o.event)
+			if o.localStart > 0 && !cursor.LocalClockConflict {
+				if c.legacyExecutionStarts == nil {
+					c.legacyExecutionStarts = make(map[string]int64)
+				}
+				c.legacyExecutionStarts[o.event.Key] = o.localStart
+			}
 		}
 	}
 	if len(c.legacy) > 0 {

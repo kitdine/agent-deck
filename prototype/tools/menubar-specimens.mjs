@@ -17,9 +17,10 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
 const check = args.includes("--check");
-const round = args.includes("--usage-round") ? await import("./usage-round-specimens.mjs") : null;
+const round = args.includes("--source-health") ? await import("./source-health-specimens.mjs")
+  : args.includes("--usage-round") ? await import("./usage-round-specimens.mjs") : null;
 const only = option("--only") && new RegExp(option("--only"));
-const shelf = join(root, "specimens", round ? "usage-round" : "v080-menubar");
+const shelf = join(root, "specimens", round?.shelf ?? (round ? "usage-round" : "v080-menubar"));
 const out = resolve(option("--out") ?? shelf);
 const preview = join(root, "preview.html");
 const problems = [];

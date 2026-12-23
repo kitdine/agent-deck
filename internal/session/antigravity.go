@@ -111,7 +111,9 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 		StepCount: summary.StepCount,
 	}
 	known = known && prior.CursorKey == current.CursorKey
-	sameIdentity := found && previous.identity == src.identity && previous.parserVersion == ParserVersion
+	revision := sourceParserVersion(ingest.Antigravity)
+	sameRevision := previous.parserVersion == revision
+	sameIdentity := found && previous.identity == src.identity && sameRevision
 	if sameIdentity && known && previous.size == src.size && previous.modifiedAt == src.modifiedAt && previous.changedAt == src.changedAt {
 		return update, false, ingest.SourceFailure(observation, ingest.Validate(observation))
 	}
@@ -131,7 +133,7 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 	priorMax := noAntigravityStep
 	// The metadata upsert retains the latest time. Replay when summary
 	// progress retreats so a superseded summary time cannot survive.
-	if known && previous.parserVersion == ParserVersion && src.size >= previous.size &&
+	if known && sameRevision && src.size >= previous.size &&
 		(prior.StepCount == nil || current.StepCount != nil && *current.StepCount >= *prior.StepCount) &&
 		laterAntigravityTime(current.SummaryAt, prior.SummaryAt) == current.SummaryAt {
 		checkpoint.Cursor, checkpoint.Prefix, priorMax = previous.cursor, previous.prefixHash, *prior.MaxStep
@@ -188,7 +190,7 @@ WHERE source_path=? AND client=? AND session_id=?`, src.path, ingest.Antigravity
 	update.state = sourceState{
 		path: src.path, identity: src.identity, cursor: capture.Cursor, prefixHash: capture.Prefix,
 		size: src.size, modifiedAt: src.modifiedAt, changedAt: src.changedAt, priority: int64(src.priority),
-		parserVersion: ParserVersion, partial: []byte{}, parserContext: string(encoded),
+		parserVersion: revision, partial: []byte{}, parserContext: string(encoded),
 	}
 	update.results = []Result{result}
 	return update, true, nil

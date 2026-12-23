@@ -403,7 +403,19 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 			w.abort()
 			return err
 		}
-		if _, err := publishFacts(w.ctx, w.tx, p.entry.Path, p.sourceThreads(), true, events, tools, p.r); err != nil {
+		if p.entry.Client == "codex" && p.thread.Valid {
+			batch, err := store.BeginRolloutSettlement(w.ctx, w.tx, p.thread.String)
+			if err != nil {
+				w.abort()
+				return err
+			}
+			if batch.HasObservations() {
+				// A takeover publishes its verified source row and new owner
+				// together. Unrelated imports can still commit prefix blocks.
+				return w.savepoint("SAVEPOINT usage_source")
+			}
+		}
+		if _, err := publishFacts(w.ctx, w.tx, p.entry.Path, true, events, tools, p.r); err != nil {
 			w.abort()
 			return err
 		}
@@ -411,6 +423,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 		if err := w.commit(); err != nil {
 			return err
 		}
+		p.recognizedUsagePrefix = p.recognizedUsagePrefix || len(events) > 0
 		p.events, p.tools = p.events[len(events):], p.tools[len(tools):]
 	}
 	if err := w.beginSource(p); err != nil {
@@ -532,7 +545,7 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 // inside the caller's transaction. It accepts the checkpoints the inventory
 // reuses.
 func (s *Service) commitUnchangedCoverageTx(ctx context.Context, tx *sql.Tx, entry InventoryEntry) error {
-	if s.CoverageInventoryID == "" {
+	if s.CoverageInventoryID == "" && !entry.needsSourceIdentity {
 		return nil
 	}
 	if entry.native != nil {
@@ -547,6 +560,9 @@ func (s *Service) commitUnchangedCoverageTx(ctx context.Context, tx *sql.Tx, ent
 		return errUsageSourceChanged
 	}
 	if err != nil {
+		return err
+	}
+	if err := store.FillUsageSourceIdentity(ctx, tx, entry.sourceKey()); err != nil {
 		return err
 	}
 	return store.CommitSourceCoverage(ctx, tx, s.CoverageInventoryID, entry.Path, entry.Identity, entry.Size, ingest.CoverageOffset(entry.Identity, entry.Size, cursor))

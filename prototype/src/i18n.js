@@ -302,7 +302,16 @@ const zh = {
       syncIncomplete: "库存已更新，但扫描指纹未更新",
     },
     // codex-auto-review-pricing（B1）：价目表时效行的文案由 priceFreshnessHealth.js 按行内数据统一生成。
-    healthNamedDetails: { price_freshness: (check) => priceFreshnessCopy(check, "zh") },
+    healthNamedDetails: {
+      source: (check) => ({
+        location: ({ codex_active: "Codex 会话目录", codex_archive: "Codex 归档会话目录", claude_project: "Claude 项目目录" })[check.resource] ?? "其他会话目录",
+        cause: ({
+          source_format_unrecognized: "AgentDeck 还不认识这个文件的格式。已计入的用量保留不变。",
+          rollout_invalid: "文件已损坏。",
+        })[check.reason] ?? "文件无法读取。",
+      }),
+      price_freshness: (check) => priceFreshnessCopy(check, "zh"),
+    },
     healthReasonLabels: {
       lock_live: "活动锁",
       lock_legacy: "旧式锁",
@@ -323,6 +332,7 @@ const zh = {
     expand: "展开",
     collapse: "收起",
     checks: {
+      source: "无法读取的会话文件",
       state_root_permissions: "状态目录权限",
       usage_index: "用量索引",
       price_catalog: "价格目录",
@@ -508,6 +518,9 @@ const zh = {
     healthRecovery: "健康恢复",
     healthRecoveryCliNote: "Text 是已交付 CLI 契约的逐字符标本；JSON 面板只冻结必需字段，最终容器由 architecture 决定。语言开关不改变 CLI 英文输出。",
     healthRecoveryVariants: {
+      sourceFormat: "格式无法识别",
+      sourceMixed: "同目录多种原因",
+      sourceFallback: "目录与原因回退",
       baseline: "原有健康状态",
       stateLive: "状态锁 · 活跃",
       scanLive: "扫描锁 · 活跃",
@@ -895,7 +908,16 @@ const en = {
       discoveryFailed: "Extension discovery failed",
       syncIncomplete: "Inventory updated, but its scan fingerprint did not",
     },
-    healthNamedDetails: { price_freshness: (check) => priceFreshnessCopy(check, "en") },
+    healthNamedDetails: {
+      source: (check) => ({
+        location: ({ codex_active: "Codex sessions folder", codex_archive: "Codex archived sessions folder", claude_project: "Claude projects folder" })[check.resource] ?? "Other session folder",
+        cause: ({
+          source_format_unrecognized: "AgentDeck doesn’t recognize this file’s format yet. Usage already counted is kept.",
+          rollout_invalid: "The file is damaged.",
+        })[check.reason] ?? "The file could not be read.",
+      }),
+      price_freshness: (check) => priceFreshnessCopy(check, "en"),
+    },
     healthReasonLabels: {
       lock_live: "Active lock",
       lock_legacy: "Legacy lock",
@@ -916,6 +938,7 @@ const en = {
     expand: "Show",
     collapse: "Hide",
     checks: {
+      source: "Unreadable session files",
       state_root_permissions: "State directory permissions",
       usage_index: "Usage index",
       price_catalog: "Price catalog",
@@ -1096,6 +1119,9 @@ const en = {
     healthRecovery: "Health recovery",
     healthRecoveryCliNote: "Text is byte-exact from the delivered CLI contract; the JSON panel freezes required fields while architecture owns the final container. The language switch does not localize CLI output.",
     healthRecoveryVariants: {
+      sourceFormat: "Unrecognized format",
+      sourceMixed: "Mixed source issues",
+      sourceFallback: "Folder and reason fallbacks",
       baseline: "Existing health state",
       stateLive: "State lock · live",
       scanLive: "Scan lock · live",

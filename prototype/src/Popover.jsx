@@ -1551,7 +1551,7 @@ function HealthDetail({ lang, state, healthRecovery, onBack }) {
         </span>
       </div>
       <div className="card">
-        {visible.map((check) => <HealthCheckRow key={`${check.name}.${check.code ?? "ok"}`} check={check} dict={dict} />)}
+        {visible.map((check) => <HealthCheckRow key={JSON.stringify([check.name, check.code, check.resource, check.reason])} check={check} dict={dict} />)}
         {folded.length > 0 && (
           <>
             <button
@@ -1566,7 +1566,7 @@ function HealthDetail({ lang, state, healthRecovery, onBack }) {
               <strong>{showsPassed ? <CaretDown size={11} /> : <CaretRight size={11} />}</strong>
             </button>
             <div id="health-folded-checks" className="health-folded" hidden={!showsPassed}>
-              {folded.map((check) => <HealthCheckRow key={`${check.name}.${check.code ?? "ok"}`} check={check} dict={dict} />)}
+              {folded.map((check) => <HealthCheckRow key={JSON.stringify([check.name, check.code, check.resource, check.reason])} check={check} dict={dict} />)}
             </div>
           </>
         )}
@@ -1578,7 +1578,7 @@ function HealthDetail({ lang, state, healthRecovery, onBack }) {
 
 function HealthCheckRow({ check, dict }) {
   const detail = recoveryDetail(check, dict);
-  const reason = dict.status.healthReasonLabels[check.reason];
+  const reason = detail?.location ?? dict.status.healthReasonLabels[check.reason];
   // Catalog age, schema version, and dropped Hook deliveries are already spelled out below.
   const count = check.count > 0 && check.name !== "price_freshness"
     && !["schema_ahead", "hook_deliveries_dropped"].includes(check.code) ? check.count : null;
@@ -1612,7 +1612,7 @@ function HealthCheckRow({ check, dict }) {
           {reason && <p className="health-check-reason">{reason}</p>}
           <p>{detail.cause}</p>
           {detail.failure && <p data-health-failure>{detail.failure}</p>}
-          <p>{detail.next}</p>
+          {detail.next && <p>{detail.next}</p>}
           {detail.effect && <p>{detail.effect}</p>}
           {detail.manual && <p><strong>{dict.status.manualPrerequisite}</strong> {detail.manual}</p>}
           <HealthCopyAction check={check} detail={detail} dict={dict} />

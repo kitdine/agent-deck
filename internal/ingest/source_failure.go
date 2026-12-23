@@ -26,28 +26,37 @@ type SourceIssue struct {
 
 func (i SourceIssue) String() string { return strconv.Quote(i.Path) + ": " + i.Reason }
 
-func (e *SourceReadError) Issue(home string) SourceIssue {
-	category := "transcript"
-	for _, root := range []struct{ root, category string }{
-		{".codex/sessions", "codex_active"}, {".codex/archived_sessions", "codex_archive"}, {".claude/projects", "claude_project"},
-	} {
-		if rel, err := filepath.Rel(filepath.Join(home, root.root), e.Path); err == nil && filepath.IsLocal(rel) {
-			category = root.category
-			break
+var transcriptIssueRoots = [...]struct{ root, category string }{
+	{".codex/sessions", "codex_active"}, {".codex/archived_sessions", "codex_archive"}, {".claude/projects", "claude_project"},
+}
+
+func transcriptIssueCategory(home, path string) string {
+	for _, root := range transcriptIssueRoots {
+		if rel, err := filepath.Rel(filepath.Join(home, root.root), path); err == nil && filepath.IsLocal(rel) {
+			return root.category
 		}
 	}
-	path := filepath.Base(e.Path)
-	if relative, err := filepath.Rel(home, e.Path); err == nil && category != "transcript" {
+	return "transcript"
+}
+
+func transcriptIssuePath(home, client, source, category string) string {
+	path := filepath.Base(source)
+	if relative, err := filepath.Rel(home, source); err == nil && category != "transcript" {
 		path = relative
 	}
-	if strings.HasSuffix(displayPath(e.Client, e.Path), string(filepath.Separator)) {
-		path = filepath.Dir(path) + string(filepath.Separator)
+	if strings.HasSuffix(displayPath(client, source), string(filepath.Separator)) {
+		return filepath.Dir(path) + string(filepath.Separator)
 	}
+	return path
+}
+
+func (e *SourceReadError) Issue(home string) SourceIssue {
+	category := transcriptIssueCategory(home, e.Path)
 	reason := e.Reason
 	if reason == "" {
 		reason = readFailureReason(e.Err)
 	}
-	return SourceIssue{Path: path, Category: category, Reason: reason}
+	return SourceIssue{Path: transcriptIssuePath(home, e.Client, e.Path, category), Category: category, Reason: reason}
 }
 
 func SourceFailures(err error) []*SourceReadError {
