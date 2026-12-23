@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-19
-updated: 2026-12-20
+updated: 2026-12-23
 ---
 
 # 自动更新 — 任务
@@ -28,8 +28,11 @@ CLI 不提供更新命令，也没有新的终端输出（[需求](requirements.
 | G1 | G0，且需求 C1–C6 经主控与产品负责人授权、任务 1 通过评审并生效；C7（A10 改写）经主控与产品负责人批准并在版本契约中生效 | 任务 2–8（其中任务 8 的 A10 验收必须按批准生效的 C7 执行） |
 | M1a | 维护者生成生产 EdDSA 密钥对、离线备份私钥，并确认将要写入 `packaging/sparkle/public-ed-key.txt` 的生产公钥 | 任务 5 提交生产公钥及任何可分发构建（含 RC）；不阻塞测试夹具先行开发，严禁用测试公钥占位进入分发包 |
 | M1b | 维护者将与 M1a 配对的生产私钥存入 GitHub Actions secret `SPARKLE_ED_PRIVATE_KEY` | 任务 6 合入后的首次正式发布；不阻塞开发、测试与预检 |
-| GT4-contract | T4 修订稿（H1 统一排空适用于 Sparkle 发起的退出，撤销 H3、H9 与结果管道，H4 采用 `brew upgrade --cask` 的窗口行为）通过评审，并与版本契约一致 | 替换路径装配集成与任务 8 联合验收（不阻塞专题内独立开发、单测与单专题 Sparkle 隔离预演） |
-| GT4-impl | GT4-contract，且 T4 的 H1 统一退出路径已在装配候选中实现 | 任务 8 中的 A7 联合实测 |
+| GT4-contract | T4 修订稿（H1 统一排空适用于 Sparkle 发起的退出，撤销 H3、H9 与结果管道，H4 采用 `brew upgrade --cask` 的窗口行为）通过评审，并与版本契约一致 | 替换路径装配集成与任务 8 联合验收（不阻塞专题内独立开发、单测与单专题在 CI 上的 Sparkle 预演） |
+| GT4-impl | GT4-contract，且 T4 的 H1 统一退出路径已在装配候选中实现 | 任务 8 中的 A7 联合实测（在 CI 上执行） |
+| G2 | 2026-12-23 的验收方式修订通过评审，契约 A10、A7 的对应措辞已同步 | 任务 8 开始开发 |
+| M2 | 仓库所有者建好 `update-acceptance` environment，部署分支只留 `main`，设好其余保护规则并存入两个 secret（[架构 · 验收证书的 environment](architecture.md#验收证书的-environment)） | 任务 8 的首次真实运行（不阻塞开发、本机检查与演练） |
+| M3 | 只含 `sparkle-update-acceptance.yml` 的 PR 通过评审并合入 `main`；合并授权与契约 `assemble` 任务中的拆分登记由主控处理 | 任务 8 的演练与首次真实运行（不阻塞开发与本机检查） |
 
 ## Tasks
 
@@ -48,7 +51,7 @@ CLI 不提供更新命令，也没有新的终端输出（[需求](requirements.
 
 所有命令从仓库根目录运行。共享文件（`apps/macos/AgentDeck.xcodeproj/project.pbxproj`、`Localizable.xcstrings`、`DesktopCopy.swift`、`DesktopCopyTests.swift`）按 **2 → 3 → 4** 串行写入，避免并行冲突；任务 5 需在 M1a 就绪后提交生产公钥并交付隔离测试输入接口；任务 6 的本地工具与脚本测试（节点 A）可与任务 2–5 并行，工作流接入（节点 B）依赖任务 5；任务 7 独立可并行；任务 8 依赖 2–7，其装配集成与 A7 联合实测另受 GT4-contract / GT4-impl 约束。
 
-修复与复评只跑本任务的定向命令；全量 macOS 与发布检查在最终候选评审 PASS 后由 PR CI（`ci.yml` 的 `make test-macos-app`、`make check-macos-distribution`）和发布预检承担。不在本机运行会改变 Homebrew 状态的命令（含 `make check-macos-distribution`、`scripts/test-macos-distribution.sh`、`scripts/test-cask-real-brew.sh`），这些只在 CI 运行。测试不读写真实 `~/.agentdeck` 或真实 App Group；只停止本任务自己启动的进程，不按名称结束进程。系统辅助功能与 Tab 导航不列入验收。
+修复与复评只跑本任务的定向命令；全量 macOS 与发布检查在最终候选评审 PASS 后由 PR CI（`ci.yml` 的 `make test-macos-app`、`make check-macos-distribution`）和发布预检承担。不在本机运行会改变 Homebrew 状态的命令（含 `make check-macos-distribution`、`scripts/test-macos-distribution.sh`、`scripts/test-cask-real-brew.sh`），这些只在 CI 运行。任务 8 的真实替换验收同样只在 GitHub 托管的 macOS runner 上运行。测试不读写真实 `~/.agentdeck` 或真实 App Group；只停止本任务自己启动的进程，不按名称结束进程。系统辅助功能与 Tab 导航不列入验收。
 
 ### 1. `rules-and-contract-change`
 
@@ -119,15 +122,76 @@ python3 -B scripts/test-cask-real-brew-fixture.py
 
 ### 8. `update-acceptance`
 
-G1，依赖 2–7；替换路径装配集成与联合验收须先满足 GT4-contract，A7 联合实测须另满足 GT4-impl。范围：新增 `scripts/test-sparkle-update-acceptance.sh` 及验收记录模板。
-- **直装替换与隐私验收（`bash scripts/test-sparkle-update-acceptance.sh --work-dir <tmp> --sign-identity <dev-id>`，由维护者在独立测试 macOS 账号中运行，不触碰 Homebrew）：** 调用任务 5（开启 `AGENTDECK_SPARKLE_ALLOW_TEST_OVERRIDE=1`）产出 `0.11.0`、`0.11.2` 两个 Developer ID 签名候选（构建号按标签推导），不公证，凭据按[架构 · 凭据边界](architecture.md#发布侧)，签名前注入同一测试公钥与脚本托管的回环 `SUFeedURL`，用任务 6 的 `render-appcast.sh` 生成验收 feed（自动起停回环服务）。若 Sparkle 或 ATS（如 macOS 14+ `NSAllowsLocalNetworking`）拒绝该回环 feed，停止并回到设计，不自行变通。按经批准生效的 C7（A10）逐项核对：
-  1. **隐私与默认值：** 按[架构 · 真实替换](architecture.md#测试与验收方法)双重取证：回环服务记录全部 HTTP 请求，并以进程为单位记录 App 及其子进程的出站连接，出现任何非回环目标即失败。零请求结论均在删除 `SULastCheckTime` 的到期条件下得出，并先在相同条件下开启自动检查做正向对照、确实观察到请求。依次核对：干净偏好下首启零请求；第二次启动询问前零请求；拒绝询问后零自动请求；同意后在设置中再次关闭仍零自动请求，切换后重启、只统计重启后的新请求。首启询问尚未弹出时与拒绝后各点一次「检查更新…」，各只产生一次 appcast 请求，自动检查开关不变，之后仍零自动请求；首启点过的，第二次启动照常询问；询问窗口已显示时点击只把它带到前台、零新增请求。手动触发与同意后的定时检查只请求验收 `appcast.xml` 与对应 ZIP，无外链发布说明请求，请求头与参数不含系统画像、用量、账号或状态数据。默认发现更新后不自动下载包。进程级取证若无法完整归因，停止并回到设计；
-  2. **校验拒绝与标准流程：** 公钥不变而 ZIP 的 EdDSA 签名无效被拒绝、ZIP 签名有效但内部代码签名损坏被拒绝；跳过与稍后、断网、正常替换与重启、开启自动下载后的退出时安装（实测退出安装后首次重启前新扩展读旧快照与重启后时间线重载）、需要授权与用户取消；
-  3. **可控安装失败与恢复：** 注入一次可控安装失败，验证旧版仍可用或按原渠道恢复，随后再次更新成功；
-  4. **数据兼容：** 核心 schema 提升时旧版返回 `schema_ahead`，按手册备份路径恢复；不把安装成功等同于数据可降级。
-- **A7 联合验收（GT4-impl，装配候选）：** 验证 Sparkle 发起退出走 H1 统一排空路径、宿主完全退出后才替换，以及替换窗口内 CLI 行为符合 GT4-contract 确认的边界。
+G1、G2，依赖 2–7。A7 场景另须满足 GT4-contract 与 GT4-impl；演练须满足 M3，首次真实运行须满足 M2 与 M3。真实替换只在 GitHub 托管的 macOS runner 上执行，维护者本机永远不执行。方法与依据见[架构 · 测试与验收方法](architecture.md#测试与验收方法)。
 
-L3，并按批准生效的 A10 与 A7 逐项登记结果。区分真实替换与替身覆盖，未执行项如实标注。
+**范围：**
+
+- 新增 `.github/workflows/sparkle-update-acceptance.yml`。
+  - 触发：只有 `workflow_dispatch`，输入为 `mode`（`rehearsal` 默认、`acceptance`）、`target_sha`（仅 `acceptance` 必填）与可选的场景名。不设 PR 或标签触发。
+  - 先行合入：该文件用单独的 PR 先合入 `main`（M3），脚本与测试留在候选里。
+  - `rehearsal`：可从任意分支触发，检出该次运行的提交，用 ad-hoc 签名演练，不声明 environment，不引用任何 secret，不启动 App、不做替换。
+  - `acceptance`：只能从 `main` 触发，分两个作业。身份作业在 Linux runner 上核对运行引用、工作流引用与候选提交，拒绝不能从本仓库分支到达的提交，并把核对项写入运行页面。验收作业依赖它，用一个 `macos-26` runner，声明 `environment: update-acceptance`；检出 `target_sha` 后先断言 `git rev-parse HEAD` 与它相等，再读取证书。具体断言见[架构 · 验收证书的 environment](architecture.md#验收证书的-environment)。
+  - 运行名称写明 `mode` 与完整候选提交。所有作业的权限只有 `contents: read`。
+  - secret：只引用 `UPDATE_ACCEPTANCE_CERTIFICATE` 与 `UPDATE_ACCEPTANCE_CERTIFICATE_PASSWORD`，且只在验收作业导入证书的步骤以 `env` 注入；任一为空即失败。导入后立即删除 `.p12`。`build` 结束就删除证书钥匙串，再执行 `run`；结束时用 `always()` 再清理一次钥匙串与 `.p12`。
+  - 超时：`timeout-minutes` 先设 120；这是没有实测依据的上限，首跑后按实测收紧。
+  - 并发：同一时间只运行一次验收，不取消正在运行的那次。
+- 新增 `scripts/test-sparkle-update-acceptance.sh`。验收分 `build` 与 `run` 两步，让证书在运行场景前就能删除；演练用单独的一步。
+  - `build --work-dir <tmp> --sign-identity <dev-id>`：在临时钥匙串生成一次性测试密钥对，用法与预检相同；以 Developer ID 签出两个候选（不公证），再造反例 ZIP。工作流从证书钥匙串取唯一的 Developer ID Application 身份传入，不是恰好一个就失败。
+  - `run --work-dir <tmp> [--scenario <name>]`：起停回环服务与进程级记录，依次运行各场景并写出结果摘要。
+  - `rehearse --work-dir <tmp>`：以 ad-hoc 签名产出两个候选与反例 ZIP，检查 appcast、回环服务、`pktap` 对照，以及两个授权项的改写、读回与恢复，并编译 UI 测试。不启动 App，不做替换，结果不算验收证据。
+  - 三步都一样：不在 GitHub 托管 runner 上（`GITHUB_ACTIONS` 不为 `true` 或 `RUNNER_ENVIRONMENT` 不为 `github-hosted`）时，在构建、写文件或启动任何进程之前就拒绝并退出非零。没有绕过开关。
+- 新增 UI 测试目标 `AgentDeckUpdateAcceptanceTests`（目录同名）与单独的 scheme，并注册到 `project.pbxproj`。它不加入 `AgentDeck` scheme，`make test-macos-app` 不会运行它。测试自身也核对上述两个环境变量（由脚本以 `TEST_RUNNER_` 前缀传入），缺失即失败。
+- 新增 Widget 旧快照测试：在 `apps/macos/AgentDeckWidgetTests/WidgetTestFixtures.swift` 加入由 `v0.10.0` 的快照编码代码对合成数据产出的固定夹具，在 `WidgetTimelineTests.swift` 断言新版读取后数值与显示状态正确。`scripts/package-macos-app.sh` 不改。
+- 新增 `scripts/check-sparkle-update-acceptance.sh`：只做静态与拒绝路径检查，可在本机安全运行。
+
+**场景（按批准生效的 A10 与 A7 逐项核对）：**
+
+候选为 `0.11.0` 与 `0.11.2`，feed 用任务 6 的 `render-appcast.sh` 生成，地址为 `http://localhost:<port>/`。反例 feed 由脚本从合格 appcast 改写签名与长度得到。每个场景从干净偏好和重新安装的旧版开始。
+
+1. **`privacy`，隐私与默认值。** 双重取证：回环服务记录全部 HTTP 请求，进程级记录覆盖 App 及其子进程，出现任何非回环目标即失败。零请求结论均在删除 `SULastCheckTime` 的到期条件下得出，并先在相同条件下开启自动检查做正向对照、确实观察到请求。
+   - 依次核对：干净偏好下首启零请求；第二次启动询问前零请求；拒绝询问后零自动请求；同意后在设置中再次关闭仍零自动请求，切换后重启、只统计重启后的新请求。
+   - 首启询问尚未弹出时与拒绝后各点一次「检查更新…」，各只产生一次 appcast 请求，自动检查开关不变，之后仍零自动请求；首启点过的，第二次启动照常询问；询问窗口已显示时点击只把它带到前台、零新增请求。
+   - 手动触发与同意后的定时检查只请求验收 `appcast.xml` 与对应 ZIP，无外链发布说明请求，请求头与参数不含系统画像、用量、账号或状态数据。默认发现更新后不自动下载包。
+2. **`flow`，标准流程。** 跳过与稍后；更新服务不可达；正常替换与重启；开启自动下载后的退出时安装。退出安装后、首次重启前核对扩展注册，重启后核对注册，以及 App 确实发出了 Widget 刷新请求。后台发现更新时菜单项变为「有可用更新…」，看到更新窗口后复原。保存菜单、设置组与 Sparkle 窗口的截图，供原生外观核对。
+3. **`reject`，校验拒绝。** 公钥与签名身份都不变而 ZIP 的 EdDSA 签名无效时拒绝；ZIP 签名有效但内部代码签名损坏时拒绝。两种情况下旧版的版本号与代码签名都不变。
+4. **`failure`，可控安装失败与恢复。** 注入一次可控安装失败，验证旧版仍可用，随后再次更新成功。
+5. **`authorization`，需要授权。** App 归属改为 root 后，依次验证两条路径：
+   - 不允许弹框时不安装，旧版不变。这一步在改写授权策略之前做。
+   - 预先放行 `com.kitdine.agentdeck.sparkle2-auth` 与 `com.apple.ServiceManagement.daemons.modify` 两项后完成替换。只有系统域安装实际完成并替换为 `0.11.2` 才算通过；自定义授权项检查成功不算。判据与失败分类见[架构 · 验收环境与取证](architecture.md#验收环境与取证)。场景结束后恢复两项的原定义。
+6. **`schema`，数据兼容。** 在一次性状态目录中先用旧版创建备份，再把核心 schema 版本改为高于旧版支持的值，旧版返回 `schema_ahead`；按手册备份路径恢复到空目录后旧版可读。这是模拟提升，记录中须写明；不把安装成功等同于数据可降级。
+7. **`a7`，联合验收（GT4-impl，装配候选）。** Sparkle 发起的退出走 H1 统一排空路径，宿主完全退出后 bundle 才更换，且无残留子进程。替换期间循环调用 CLI，每次结果都在 GT4-contract 确认的范围内，不出现两个写入所有者。
+
+任一「有条件」的步骤在首跑中被证明做不到，就停止该场景并记为未通过，回到设计，由主控请产品负责人决定；不自行变通、降级，也不以替身结果代替。
+
+**证据：**
+
+- 作业把结果摘要写入运行页面，并作为 artifact 保留 30 天，仅用于誊录。
+- 正式结论写入 `reviews/update-acceptance.md`，不依赖运行页面或 artifact 也能读懂。至少写明：
+  - 运行身份：事件类型；运行编号、次数与日期；运行引用与提交（`github.ref`、`github.sha`）；工作流路径与引用、工作流提交（`github.workflow_ref`、`github.workflow_sha`）；
+  - 候选身份：输入的 `target_sha`；检出后 `git rev-parse HEAD` 的完整提交；所在分支；关联的 PR 编号，没有写「无」；
+  - 批准：environment 批准人与批准时间，以及批准前核对的结论；
+  - 环境与候选：runner 的 macOS、镜像与 Xcode 版本；Sparkle 版本；两个候选的版本、构建号、ZIP 的 SHA-256 与签名身份的 Team ID；
+  - 结果：每个场景的输入、操作、实测值（请求数、观察时长、出站目标、替换前后版本、退出状态）与结论；`authorization` 场景另写各阶段结果与失败分类；四处未实测的部分及其替代依据；未执行项及原因。
+- 截图只写核对结论；确有必要保留的原图按[持久引用规则](../../../.agent-instructions/evidence.md#durable-artifact-references)存入 Git。
+- 作业未分到 runner 而被取消（没有执行任何步骤）记为未执行，重新触发即可，不算失败，也不算通过。
+
+**验证：** L3。
+
+- 本机可安全运行，不做真实替换：`t6_xctest AgentDeckWidgetTests/WidgetTimelineTests` 与 `bash scripts/check-sparkle-update-acceptance.sh`。后者断言：本机环境下验收脚本拒绝且不留文件；工作流只有 `workflow_dispatch` 触发；只有验收作业声明 `update-acceptance` environment，且限定 `mode` 为 `acceptance` 并依赖身份作业；身份作业含全部断言；只有导入证书的步骤引用那两个 secret，导入后删除 `.p12`，检出后的提交断言排在它之前；没有引用 `MACOS_*` 与 `SPARKLE_ED_PRIVATE_KEY`；没有上传 App 或 ZIP；超时符合约定；UI 测试目标不在 `AgentDeck` scheme 中，并能通过 `xcodebuild build-for-testing`（只编译，不运行）。
+- 演练：M3 之后从候选所在分支以 `rehearsal` 触发，通过后再申请真实运行。
+- 真实验收：从 `main` 以 `acceptance` 触发，`target_sha` 为装配候选的精确提交，经仓库所有者批准后运行。区分真实替换与替身覆盖，未执行项如实标注。
+
+#### 以替代方式覆盖的验收项
+
+以下做法由产品负责人于 2026-12-23 决定，N4 由主控于同日裁定。替代检查按场景执行并登记结果；「未实测」一栏须原样写入验收记录，不得写成已验证。
+
+| 编号 | 原要求 | 已定做法 | 未实测的部分 |
+| --- | --- | --- | --- |
+| N1 | 用 Developer ID 签名的候选做真实替换 | 按原要求执行，证书经只接受 `main` 的 environment 提供 | 无；候选未公证，公证由发布工作流核对 |
+| N2 | 退出安装后、首次重启前新扩展读取旧快照；重启后 Widget 显示已刷新 | 自动测试覆盖新版读取旧快照；`flow` 场景核对扩展已注册、更新后发出了刷新请求 | Widget 的实际画面，以及系统收到请求后是否及时重绘 |
+| N3 | 需要授权与用户取消 | `authorization` 场景核对「不允许弹框时不安装」和「已授权后能替换」，后者须实际完成系统域安装并替换为新版；用户取消以 Sparkle 源码为依据：返回「已取消」，不提交安装任务 | 系统授权弹框的显示、输入密码与点取消 |
+| N4 | 断网时的更新行为 | `flow` 场景以回环更新服务不可达代替。Sparkle 2.11.0 没有针对整机断网的单独处理，两者都是请求失败，属等价替换 | 整机断网 |
+| N5 | 替换瞬间路径缺失时的 CLI 行为（A7） | T4 的交接模拟（`scripts/test-resident.sh handoff`）覆盖原子交换与非原子移包；`a7` 场景在真实替换期间反复调用 CLI | 真实更新中命中路径缺失窗口 |
 
 ### 定向 XCTest
 
