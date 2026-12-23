@@ -142,6 +142,9 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 	if err != nil {
 		return sourceUpdate{}, false, ingest.SourceFailure(observation, err)
 	}
+	if _, err = capture.Recognize(observation, ingest.DomainSession); err != nil {
+		return sourceUpdate{}, false, err
+	}
 	if p := update.publication; p != nil {
 		p.change = capture.ProofChange
 		if capture.ProofPeer == nil {

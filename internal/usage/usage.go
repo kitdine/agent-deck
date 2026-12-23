@@ -749,7 +749,7 @@ func (s *Service) scanInventory(ctx context.Context, inventory Inventory, progre
 	var unchanged []InventoryEntry
 	work := make([]InventoryEntry, 0, min(len(changed), len(inventory.Entries)))
 	for _, entry := range inventory.Entries {
-		if !forceRebuild(entry) && !changed[entry.Path] && failures.Known(entry.source()) == nil {
+		if !forceRebuild(entry) && !changed[entry.Path] && failures.KnownFor(entry.source(), ingest.DomainUsage) == nil {
 			unchanged = append(unchanged, entry)
 		} else {
 			work = append(work, entry)
@@ -867,7 +867,13 @@ func (s *Service) Rebuild(ctx context.Context) (map[string]int, []string, error)
 	processed := 0
 	for index := len(inventory.Entries) - 1; index >= 0; index-- {
 		entry := inventory.Entries[index]
-		stats, rebuildErr := s.scanFileWithFailures(ctx, entry, true, failures)
+		var stats map[string]int
+		rebuildErr := failures.KnownFormatFailure(entry.source(), ingest.DomainUsage)
+		if rebuildErr == nil {
+			stats, rebuildErr = s.scanFileWithFailures(ctx, entry, true, failures)
+		} else {
+			s.ProofRound.RememberFailure(failures, entry.source(), rebuildErr, s.Home, true)
+		}
 		if rebuildErr != nil {
 			if err := s.revokeHeldProofs(ctx, rebuildErr); err != nil {
 				return out, nil, err
@@ -877,6 +883,11 @@ func (s *Service) Rebuild(ctx context.Context) (map[string]int, []string, error)
 				warning = "usage_source_unstable"
 			}
 			warningSet[warning] = true
+			for _, issue := range ingest.SourceIssues(rebuildErr, s.Home) {
+				if issue.Reason == ingest.ReasonSourceFormatUnrecognized {
+					warningSet[issue.Category+" "+issue.String()] = true
+				}
+			}
 			continue
 		}
 		failures.Clear(entry.Path)
@@ -1287,6 +1298,7 @@ type preparedSource struct {
 	legacyExecutionStarts       map[string]int64
 	legacyReplayOldKeys         map[[2]string][]string
 	recognizedUsagePrefix       bool
+	formatID                    string
 	found, reset, sourceMutated bool
 	fullNativeReplay            bool
 	state                       parseState
@@ -1353,6 +1365,7 @@ func (p *preparedSource) weight() int64 {
 // writer re-reads it inside its transaction; a difference means another source
 // published first, and the result is recomputed from the committed state.
 type usageCheckpoint struct {
+	formatID                                      string
 	found                                         bool
 	cursor, size, modified, changed               int64
 	identity, hash, session, turn, model, started string
@@ -1377,7 +1390,7 @@ func loadUsageCheckpoint(ctx context.Context, q usageQueryer, path string) (usag
 
 func readUsageCheckpoint(ctx context.Context, q usageQueryer, path, proof string) (usageCheckpoint, error) {
 	var c usageCheckpoint
-	err := q.QueryRowContext(ctx, "SELECT cursor,identity,size,modified_at,changed_at,prefix_hash,COALESCE(session_id,''),COALESCE(turn_id,''),COALESCE(model,''),COALESCE(session_started_at,''),parser_version,codex_cumulative_json,thread_id,typeof("+proof+"),COALESCE("+proof+",'') FROM usage_source_files WHERE path=?", path).Scan(&c.cursor, &c.identity, &c.size, &c.modified, &c.changed, &c.hash, &c.session, &c.turn, &c.model, &c.started, &c.parserVersion, &c.cumulative, &c.thread, &c.proofType, &c.proofBytes)
+	err := q.QueryRowContext(ctx, "SELECT cursor,identity,size,modified_at,changed_at,prefix_hash,format_id,COALESCE(session_id,''),COALESCE(turn_id,''),COALESCE(model,''),COALESCE(session_started_at,''),parser_version,codex_cumulative_json,thread_id,typeof("+proof+"),COALESCE("+proof+",'') FROM usage_source_files WHERE path=?", path).Scan(&c.cursor, &c.identity, &c.size, &c.modified, &c.changed, &c.hash, &c.formatID, &c.session, &c.turn, &c.model, &c.started, &c.parserVersion, &c.cumulative, &c.thread, &c.proofType, &c.proofBytes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, nil
 	}
@@ -1554,7 +1567,11 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			events = append(events, ev)
 		}
 	}
+	recognition := ingest.NewRecognition(client, ingest.DomainUsage)
 	consume := func(value map[string]any, malformed bool, recordOffset int64) {
+		if !malformed {
+			recognition.Observe(value)
+		}
 		if recordOffset < factsEnd {
 			if !malformed {
 				if ev, ok := parse(client, value, &factsState, path, recordOffset); ok && ev.Key != "" {
@@ -1653,6 +1670,14 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		}
 		if err != nil {
 			return p, ingest.SourceFailure(entry.source(), err)
+		}
+		var prior int64
+		if tryPrefix && !sourceMutated && !fullReplay && !backfill {
+			prior = cursor
+		}
+		p.formatID, err = recognition.FinishAppend(ctx, entry.source(), prior, checkpoint.formatID, capture.Partial)
+		if err != nil {
+			return p, err
 		}
 		if err = reduceCodex(); err != nil {
 			return p, err
@@ -1759,6 +1784,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		}
 		p.readBytes = int64(len(data))
 	}
+	var tail []byte
 	offset := cursor
 	if sharedStream != nil {
 		for batch := range sharedStream.Batches {
@@ -1770,7 +1796,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 				offset = record.End
 			}
 		}
-		if _, err = sharedStream.Wait(ctx); err != nil {
+		if tail, err = sharedStream.Wait(ctx); err != nil {
 			return p, err
 		}
 	} else {
@@ -1786,6 +1812,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			offset += next
 			line = line[idx+1:]
 		}
+		tail = line
 	}
 	capturedCursor := cursor
 	p.validateCaptured = func() error {
@@ -1802,6 +1829,10 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 	if err = p.validateCaptured(); err != nil {
 		return p, err
 	}
+	p.formatID, err = recognition.FinishAppend(ctx, entry.source(), cursor, checkpoint.formatID, tail)
+	if err != nil {
+		return p, err
+	}
 	if client == "codex" {
 		if err = reduceCodex(); err != nil {
 			return p, err
@@ -1813,6 +1844,11 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 	}
 	// A cursor is always the end of a complete record.  The unfinished suffix is
 	// deliberately re-read next time, so an interrupted write cannot be skipped.
+	// An all-whitespace generation has no partial JSON token. Its entire
+	// verified range can be covered. A later append still needs recognition.
+	if p.formatID == "" && checkpoint.formatID == "" && len(bytes.Trim(tail, " \t\r\n")) == 0 && !recognition.HasRecord() {
+		offset = entry.Size
+	}
 	cursor = offset
 	anchorStart := max(int64(0), cursor-4096)
 	anchor := make([]byte, cursor-anchorStart)
@@ -2168,7 +2204,9 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 		return err
 	}
 	var formatID string
-	if p.recognizedUsagePrefix || len(p.events) != 0 || len(p.codexResponses) != 0 {
+	if p.formatID != "" {
+		formatID = p.formatID
+	} else if p.recognizedUsagePrefix || len(p.events) != 0 || len(p.codexResponses) != 0 {
 		if format, ok := ingest.DefaultRegistry().DefaultFormat(sourceid.Client(client)); ok {
 			formatID = format.ID
 		}
@@ -2229,7 +2267,7 @@ func (s *Service) commitUnchangedSourcesCoverage(ctx context.Context, entries []
 		issues := s.retryUnchangedFailures(ctx, entries, failures)
 		var upgrades []InventoryEntry
 		for _, entry := range entries {
-			if entry.needsSourceIdentity && failures.Known(entry.source()) == nil {
+			if entry.needsSourceIdentity && failures.KnownFor(entry.source(), ingest.DomainUsage) == nil {
 				upgrades = append(upgrades, entry)
 			}
 		}

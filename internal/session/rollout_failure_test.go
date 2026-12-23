@@ -412,7 +412,7 @@ func TestRemovedSourceIgnoresForeignSiblingAndParentFile(t *testing.T) {
 		for _, path := range []string{claude, filepath.Join(filepath.Dir(claude), "empty.jsonl")} {
 			body := `{"type":"user","timestamp":"2026-10-01T00:00:00Z","sessionId":"claude","message":{"role":"user","content":"claudeprompt"}}` + "\n"
 			if path != claude {
-				body = "{}\n" // Registered without metadata that names its client.
+				body = `{"type":"custom-title","customTitle":"Fixture"}` + "\n" // Registered without metadata that names its client.
 			}
 			if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 				t.Fatal(err)
@@ -455,7 +455,7 @@ func TestMovedClaudeSourceIgnoresForeignSibling(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(old), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(old, []byte("{}\n"), 0600); err != nil {
+	if err := os.WriteFile(old, []byte(`{"type":"custom-title","customTitle":"Fixture"}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Scan(ctx, index.DB, home); err != nil {

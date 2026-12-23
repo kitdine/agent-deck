@@ -84,6 +84,19 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 	if err != nil {
 		return sourceUpdate{}, false, ingest.SourceFailure(observation, err)
 	}
+	var priorFormat string
+	var prior int64
+	if update.appendOnly {
+		prior = state.cursor - int64(len(state.partial))
+		priorFormat = sessionFormat(state.parserContext)
+	}
+	formatID, err := meta.recognition.FinishAppend(ctx, observation, prior, priorFormat, capture.Partial)
+	if formatID == "" {
+		formatID = priorFormat
+	}
+	if err != nil {
+		return sourceUpdate{}, false, err
+	}
 	multi := len(update.results) > 1
 	if update.appendOnly {
 		multi = parserContextMulti(state.parserContext)
@@ -92,7 +105,7 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 			multi = multi || result.SessionID != priorID
 		}
 	}
-	encoded, err := json.Marshal(parserContext{Metadata: meta, ProjectPriority: meta.projectPriority, Multi: multi, CodexTreeOwner: meta.codexTreeOwner})
+	encoded, err := json.Marshal(parserContext{FormatID: formatID, Metadata: meta, ProjectPriority: meta.projectPriority, Multi: multi, CodexTreeOwner: meta.codexTreeOwner})
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}

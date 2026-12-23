@@ -22,10 +22,12 @@ const (
 // first registered format is the default that legacy rows without a stored
 // format ID keep using. Structural recognition is registered separately.
 type Format struct {
-	ID      string
-	Client  sourceid.Client
-	Kind    sourceid.Kind
-	Domains []Domain
+	Recognize         func(StructuralEvidence) Verdict
+	RecognizerVersion int
+	ID                string
+	Client            sourceid.Client
+	Kind              sourceid.Kind
+	Domains           []Domain
 	// FullOnChange makes any content change, including an append, a full read.
 	FullOnChange bool
 	// UsageFamily classifies one committed usage record. Nil leaves the family
@@ -279,6 +281,7 @@ func builtinFormats() []Format {
 	return []Format{
 		{
 			ID: FormatCodexRollout, Client: sourceid.Codex, Kind: sourceid.Transcript,
+			Recognize: recognizeCodex, RecognizerVersion: 2,
 			Domains: []Domain{DomainUsage, DomainSession}, UsageFamily: codexUsageFamily,
 			Revisions: map[Domain]Revision{
 				DomainUsage:   {Current: 16, CompatibleSince: 16},
@@ -289,6 +292,7 @@ func builtinFormats() []Format {
 		},
 		{
 			ID: FormatClaudeProjectJSONL, Client: sourceid.Claude, Kind: sourceid.Transcript,
+			Recognize: recognizeClaude, RecognizerVersion: 2,
 			Domains: []Domain{DomainUsage, DomainSession}, UsageFamily: claudeUsageFamily,
 			Revisions: map[Domain]Revision{
 				DomainUsage: {Current: 16, CompatibleSince: 9, Steps: []ReplayStep{
@@ -301,6 +305,7 @@ func builtinFormats() []Format {
 		},
 		{
 			ID: FormatAntigravityTranscript, Client: sourceid.Antigravity, Kind: sourceid.Conversation,
+			Recognize: recognizeAntigravity, RecognizerVersion: 1,
 			Domains: []Domain{DomainUsage, DomainSession}, UsageFamily: antigravityUsageFamily,
 			Revisions: map[Domain]Revision{
 				DomainUsage: {Current: 16, CompatibleSince: 9, Steps: []ReplayStep{

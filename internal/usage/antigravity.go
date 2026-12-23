@@ -160,6 +160,10 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource, coo
 	if err != nil {
 		return ingest.SourceFailure(src, err)
 	}
+	p.formatID, err = capture.Recognize(src, ingest.DomainUsage)
+	if err != nil {
+		return err
+	}
 	p.proof.change, p.proof.peer = capture.ProofChange, capture.ProofPeer
 	if capture.ProofPeer == nil {
 		p.proof.candidate = nil

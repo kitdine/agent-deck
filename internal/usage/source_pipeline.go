@@ -541,7 +541,7 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 	err := ingest.Ordered(ctx, len(entries), options,
 		func(index int) ingest.Reduced[*preparedSource] {
 			entry := entries[index]
-			if err := failures.Known(entry.source()); err != nil {
+			if err := failures.KnownFor(entry.source(), ingest.DomainUsage); err != nil {
 				if s.Coordinator != nil {
 					s.Coordinator.Discard(entry.Path, ingest.ConsumerUsage)
 				}
