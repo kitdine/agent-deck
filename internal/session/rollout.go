@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/readset"
 )
 
 func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src source, state sourceState, found bool) (sourceUpdate, bool, error) {
@@ -35,7 +36,11 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 			consume = reducer.consume
 		}
 		var err error
-		capture, err = ingest.ReadRollout(ctx, observation, func(path string) (io.ReadCloser, error) {
+		readCtx := ctx
+		if readset.Enabled {
+			readCtx = readset.With(ctx, "session", src.path, readset.SessionReason(src.rebuild, found, state.parserVersion != sourceParserVersion(src.client), prior))
+		}
+		capture, err = ingest.ReadRollout(readCtx, observation, func(path string) (io.ReadCloser, error) {
 			return os.Open(path)
 		}, prior, partial, verify, consume)
 		if err == nil {

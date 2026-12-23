@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -138,7 +139,11 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 		laterAntigravityTime(current.SummaryAt, prior.SummaryAt) == current.SummaryAt {
 		checkpoint.Cursor, checkpoint.Prefix, priorMax = previous.cursor, previous.prefixHash, *prior.MaxStep
 	}
-	result, capture, maxStep, modelInSuffix, err := readAntigravitySession(ctx, observation, checkpoint, priorMax, coordinator)
+	readCtx := ctx
+	if readset.Enabled {
+		readCtx = readset.With(ctx, "session", observation.Path, readset.SessionReason(src.rebuild, found, previous.parserVersion != sourceParserVersion(src.client), checkpoint.Cursor))
+	}
+	result, capture, maxStep, modelInSuffix, err := readAntigravitySession(readCtx, observation, checkpoint, priorMax, coordinator)
 	if err != nil {
 		return sourceUpdate{}, false, ingest.SourceFailure(observation, err)
 	}

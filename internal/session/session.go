@@ -24,6 +24,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/activity"
 	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/perftrace"
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -654,7 +655,11 @@ func plannedReadRange(ctx context.Context, executor sessionExecutor, src source)
 			return ingest.ReadRange{}, false, ingest.ErrSourceChanged
 		}
 	}
-	return ingest.ReadRange{Start: start, End: src.size}, true, nil
+	plan := ingest.ReadRange{Start: start, End: src.size}
+	if readset.Enabled {
+		plan.Trace = readset.SessionReason(src.rebuild, found, state.parserVersion != sourceParserVersion(src.client), start)
+	}
+	return plan, true, nil
 }
 
 type source struct {
@@ -1028,12 +1033,16 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	// Shadow parseRange so that every read below, including a full reparse,
 	// stays within a bounded source's captured size.
 	parseRange := func(client, path string, offset int64, previous []byte, meta *Metadata) ([]Result, []byte, error) {
-		if !captured {
-			return parseRange(client, path, offset, previous, meta)
-		}
 		var results []Result
 		var rest []byte
-		results, rest, update.rangeProof, err = parseCapturedRange(ctx, client, generation, offset, limit, previous, meta)
+		readCtx := ctx
+		if readset.Enabled {
+			readCtx = readset.With(ctx, "session", generation.Path, readset.SessionReason(src.rebuild, found, state.parserVersion != sourceParserVersion(client), offset))
+		}
+		if !captured {
+			return parseRange(readCtx, client, path, offset, previous, meta)
+		}
+		results, rest, update.rangeProof, err = parseCapturedRange(readCtx, client, generation, offset, limit, previous, meta)
 		return results, rest, err
 	}
 	if coordinator != nil && !rebuildCaptured {
@@ -1159,7 +1168,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		if update.appendOnly {
 			start, previous = state.cursor-int64(len(state.partial)), state.prefixHash
 		}
-		digest, err := ingest.ExtendPrefix(ctx, f, start, update.state.cursor-int64(len(partial)), previous)
+		digest, err := ingest.ExtendPrefix(ctx, readset.At(f, "session", path, "checkpoint_digest"), start, update.state.cursor-int64(len(partial)), previous)
 		_ = f.Close()
 		if err != nil {
 			return sourceUpdate{}, false, err
@@ -1756,7 +1765,7 @@ func prefixHash(path string, limit int64) (string, error) {
 		limit = 4096
 	}
 	buf := make([]byte, limit)
-	n, err := f.Read(buf)
+	n, err := readset.Reader(f, "session", path, "prefix_verify", "head_anchor").Read(buf)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
@@ -1907,7 +1916,7 @@ func (r *sourceReducer) results(contextMeta *Metadata) []Result {
 
 // parseRange consumes only complete JSONL records. The unterminated suffix is
 // returned byte-for-byte so a later append resumes without indexing partial text.
-func parseRange(client, path string, offset int64, previous []byte, initial ...*Metadata) ([]Result, []byte, error) {
+func parseRange(ctx context.Context, client, path string, offset int64, previous []byte, initial ...*Metadata) ([]Result, []byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, nil, err
@@ -1916,7 +1925,7 @@ func parseRange(client, path string, offset int64, previous []byte, initial ...*
 	if _, err = f.Seek(offset, io.SeekStart); err != nil {
 		return nil, nil, err
 	}
-	contents, err := io.ReadAll(f)
+	contents, err := io.ReadAll(readset.Body(ctx, f, path, offset, false, false, ""))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1932,7 +1941,7 @@ func parseCapturedRange(ctx context.Context, client string, generation ingest.So
 	}
 	defer f.Close()
 	contents := make([]byte, end-offset)
-	if _, err = io.ReadFull(io.NewSectionReader(f, offset, end-offset), contents); err != nil {
+	if _, err = io.ReadFull(readset.Body(ctx, io.NewSectionReader(f, offset, end-offset), generation.Path, offset, false, false, ""), contents); err != nil {
 		return nil, nil, ingest.RangeProof{}, ingest.ErrSourceChanged
 	}
 	if err = ctx.Err(); err != nil {
@@ -1974,7 +1983,7 @@ func parseFile(client, path string) ([]Result, error) {
 	}
 	defer f.Close()
 	byID := map[string]*Result{}
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(readset.Reader(f, "session", path, "parse", "parse_file"))
 	scanner.Buffer(make([]byte, 4096), 8<<20)
 	currentID := ""
 	for scanner.Scan() {

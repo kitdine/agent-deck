@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/kitdine/agent-deck/internal/sourceid"
 )
 
@@ -192,7 +193,7 @@ func (r Recognition) FinishAppend(ctx context.Context, src Source, prior int64, 
 		return id, err
 	}
 	full := NewRecognition(src.Client, r.domain)
-	_, readErr := ReadRollout(ctx, src, func(path string) (io.ReadCloser, error) { return os.Open(path) }, 0, nil, nil, func(record Record) {
+	_, readErr := ReadRollout(readset.With(ctx, string(r.domain), src.Path, readset.Why(true, false, false, true, 0)), src, func(path string) (io.ReadCloser, error) { return os.Open(path) }, 0, nil, nil, func(record Record) {
 		if !record.Malformed {
 			full.Observe(record.Value)
 		}

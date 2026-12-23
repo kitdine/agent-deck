@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/readset"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -467,7 +468,7 @@ func copyAntigravityConversationSnapshot(ctx context.Context, paths platform.Ant
 			return err
 		}
 		if before[i] != nil {
-			if err := copyAntigravityConversation(paths, file+suffix, private+suffix, before[i]); err != nil {
+			if err := copyAntigravityConversation(ctx, paths, file+suffix, private+suffix, before[i]); err != nil {
 				return err
 			}
 		}
@@ -493,7 +494,7 @@ func (before antigravityConversationFiles) validate(paths platform.AntigravityPa
 	return nil
 }
 
-func copyAntigravityConversation(paths platform.AntigravityPaths, path, target string, expected os.FileInfo) error {
+func copyAntigravityConversation(ctx context.Context, paths platform.AntigravityPaths, path, target string, expected os.FileInfo) error {
 	f, err := paths.OpenConversationDB(path)
 	if err != nil {
 		return err
@@ -507,7 +508,7 @@ func copyAntigravityConversation(paths platform.AntigravityPaths, path, target s
 	if err != nil {
 		return errors.Join(errAntigravityPrivateCopy, err)
 	}
-	_, err = io.CopyN(out, f, before.Size())
+	_, err = io.CopyN(out, readset.Reader(f, readset.Domain(ctx), path, "discovery", "generation_snapshot"), before.Size())
 	if closeErr := out.Close(); err == nil {
 		err = closeErr
 	}
@@ -681,7 +682,7 @@ func (c *antigravityCompletion) checkEvidence() error {
 
 func (c *antigravityCompletion) readEvidence(source Source, fallback bool, recovery *antigravityRecovery, consume func(AntigravityRecord)) (AntigravityCapture, error) {
 	paths := c.source.paths
-	capture, err := readAntigravityLog(c.ctx, paths, source, AntigravityCheckpoint{}, fallback, nil, consume, recovery, c.metrics)
+	capture, err := readAntigravityLog(readset.Replica(c.ctx, source.Path), paths, source, AntigravityCheckpoint{}, fallback, nil, consume, recovery, c.metrics)
 	if err != nil {
 		return capture, err
 	}

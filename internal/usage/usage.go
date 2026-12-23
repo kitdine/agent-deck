@@ -29,6 +29,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/perftrace"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/quota"
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/kitdine/agent-deck/internal/sourceid"
 	"github.com/kitdine/agent-deck/internal/store"
 )
@@ -339,6 +340,7 @@ type SourceFile interface {
 }
 
 type InventoryEntry struct {
+	trace               readset.Reason
 	Path                string `json:"path"`
 	Client              string `json:"client"`
 	Identity            string `json:"identity"`
@@ -988,6 +990,9 @@ func (s *Service) Inventory(ctx context.Context) (Inventory, error) {
 	for i, entry := range inventory.Entries {
 		unreadable[entry.Path] = entry.readError != nil
 		previous, found := stored[entry.Path]
+		if readset.Enabled {
+			inventory.Entries[i].trace = readset.Why(found, usageParserOutdated(entry.Client, previous.parserVersion), previous.parserVersion == replayParserVersion && found || slices.Contains(previous.replayClients, entry.Client), false, 0)
+		}
 		delete(stored, entry.Path)
 		inventory.Entries[i].needsSourceIdentity = previous.needsIdentity
 		switch {
@@ -1080,7 +1085,14 @@ func (s *Service) PlanForCoordinator(ctx context.Context, coordinator *ingest.Co
 				return Inventory{}, err
 			}
 		}
-		if err = coordinator.Plan(entry.Path, ingest.ConsumerUsage, ingest.ReadRange{Start: start, End: entry.Size}); err != nil {
+		plan := ingest.ReadRange{Start: start, End: entry.Size}
+		if readset.Enabled {
+			plan.Trace = entry.trace
+			if replay || start > 0 {
+				plan.Trace = readset.Why(true, false, replay, false, start)
+			}
+		}
+		if err = coordinator.Plan(entry.Path, ingest.ConsumerUsage, plan); err != nil {
 			return Inventory{}, err
 		}
 	}
@@ -1111,7 +1123,7 @@ func (s *Service) plannedAppendStart(ctx context.Context, entry InventoryEntry) 
 	defer file.Close()
 	anchorStart := max(int64(0), cursor-4096)
 	anchor := make([]byte, cursor-anchorStart)
-	if _, err = io.ReadFull(io.NewSectionReader(file, anchorStart, int64(len(anchor))), anchor); err != nil {
+	if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(file, anchorStart, int64(len(anchor))), "usage", entry.Path, "prefix_verify", "cursor_anchor"), anchor); err != nil {
 		return 0, nil
 	}
 	if oldAnchor, _, _ := ingest.UnpackPrefix(prefix); hash(anchor) != oldAnchor {
@@ -1632,7 +1644,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 					consume(record.Value, record.Malformed, record.Offset)
 				}
 			}
-			return ingest.ReadRollout(ctx, entry.source(), func(path string) (io.ReadCloser, error) {
+			return ingest.ReadRollout(readset.With(ctx, "usage", path, readset.Why(found, parserOutdated, forceRebuild, replay.reread, prior)), entry.source(), func(path string) (io.ReadCloser, error) {
 				return s.open(path)
 			}, prior, nil, verify, consumeRecord)
 		}
@@ -1727,7 +1739,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 	if appendOnly && cursor > 0 {
 		previousAnchorStart = max(int64(0), cursor-4096)
 		previousAnchor = make([]byte, cursor-previousAnchorStart)
-		if _, err = io.ReadFull(io.NewSectionReader(file, previousAnchorStart, int64(len(previousAnchor))), previousAnchor); err != nil {
+		if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(file, previousAnchorStart, int64(len(previousAnchor))), "usage", path, "prefix_verify", "snapshot_anchor"), previousAnchor); err != nil {
 			return p, err
 		}
 		oldAnchor, _, _ := ingest.UnpackPrefix(oldHash)
@@ -1738,7 +1750,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 	// the previous generation's run bindings during an upgrade.
 	checkFullPrefix := backfill || client == "codex" && (reparse || forceRebuild)
 	if _, digest, _ := ingest.UnpackPrefix(oldHash); appendOnly && checkFullPrefix && digest != "" {
-		observed, digestErr := ingest.ExtendPrefix(ctx, file, 0, cursor, "")
+		observed, digestErr := ingest.ExtendPrefix(ctx, readset.At(file, "usage", path, "checkpoint_digest"), 0, cursor, "")
 		if digestErr != nil {
 			return p, digestErr
 		}
@@ -1779,7 +1791,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		}
 	}
 	if sharedStream == nil {
-		data, err = io.ReadAll(io.NewSectionReader(file, cursor, entry.Size-cursor))
+		data, err = io.ReadAll(readset.Body(readset.With(ctx, "usage", path, readset.Why(found, parserOutdated, forceRebuild, replay.reread, cursor)), io.NewSectionReader(file, cursor, entry.Size-cursor), path, cursor, false, false, ""))
 		if err != nil {
 			return p, err
 		}
@@ -1854,7 +1866,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 	anchorStart := max(int64(0), cursor-4096)
 	anchor := make([]byte, cursor-anchorStart)
 	if len(anchor) > 0 {
-		if _, err = io.ReadFull(io.NewSectionReader(file, anchorStart, int64(len(anchor))), anchor); err != nil {
+		if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(file, anchorStart, int64(len(anchor))), "usage", entry.Path, "prefix_verify", "cursor_anchor"), anchor); err != nil {
 			return p, err
 		}
 	}
@@ -1882,7 +1894,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		if sharedStream == nil {
 			digest, err = ingest.ExtendPrefixFromSuffix(capturedCursor, oldHash, previousAnchor, data[:cursor-capturedCursor])
 		} else {
-			digest, err = ingest.ExtendPrefix(ctx, file, capturedCursor, cursor, oldHash)
+			digest, err = ingest.ExtendPrefix(ctx, readset.At(file, "usage", path, "checkpoint_digest"), capturedCursor, cursor, oldHash)
 		}
 		if err != nil {
 			return p, err
@@ -1900,7 +1912,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		// original head before publishing an append, never inherited metadata
 		// encountered only in that append.
 		if !p.thread.Valid || (p.thread.String == "" && state.threadSeen) {
-			head, readErr := io.ReadAll(io.NewSectionReader(file, 0, min(entry.Size, int64(sourceIdentityHeadBytes))))
+			head, readErr := io.ReadAll(readset.Reader(io.NewSectionReader(file, 0, min(entry.Size, int64(sourceIdentityHeadBytes))), "usage", path, "discovery", "identity_head"))
 			if readErr != nil {
 				return p, readErr
 			}
@@ -2409,7 +2421,7 @@ func (s *Service) validateSnapshot(path string, file SourceFile, entry Inventory
 	}
 	current := make([]byte, len(data))
 	if len(current) > 0 {
-		if _, err = io.ReadFull(io.NewSectionReader(file, cursor, int64(len(current))), current); err != nil {
+		if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(file, cursor, int64(len(current))), "usage", path, "prefix_verify", "snapshot_anchor"), current); err != nil {
 			return err
 		}
 		if !bytes.Equal(current, data) {
@@ -2418,7 +2430,7 @@ func (s *Service) validateSnapshot(path string, file SourceFile, entry Inventory
 	}
 	if len(previousAnchor) > 0 {
 		currentAnchor := make([]byte, len(previousAnchor))
-		if _, err = io.ReadFull(io.NewSectionReader(file, previousAnchorStart, int64(len(currentAnchor))), currentAnchor); err != nil {
+		if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(file, previousAnchorStart, int64(len(currentAnchor))), "usage", path, "prefix_verify", "snapshot_anchor"), currentAnchor); err != nil {
 			return err
 		}
 		if !bytes.Equal(currentAnchor, previousAnchor) {
