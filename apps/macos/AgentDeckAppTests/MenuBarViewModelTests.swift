@@ -1202,7 +1202,7 @@ final class MenuBarViewModelTests: XCTestCase {
 				"data_observed_through": generatedAt, "freshness": "current",
 				"usage_coverage": coverage, "session_coverage": coverage,
 				"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
-					"core_schema": 41, "session_schema": 1, "usage_revision": 3, "session_revision": 4],
+					"core_schema": 42, "session_schema": 1, "usage_revision": 3, "session_revision": 4],
 			]
 			lines.append(try event("publication", ["payload": payload, "header": header]))
 		}

@@ -55,7 +55,7 @@ func oldIdentitySource(t *testing.T, s *Service, path, id string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	identityExec(t, s, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash) VALUES(?,?,?,0,'')`, path, ingest.FileIdentity(info), info.Size())
+	identityExec(t, s, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,client,source_kind) VALUES(?,?,?,0,'','codex','transcript')`, path, ingest.FileIdentity(info), info.Size())
 	identityExec(t, s, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset) VALUES(?,'codex','parent',?,'2026-10-01T00:00:00Z','gpt-5',10,1,?,0)`, path, path, path)
 }
 func identityObservation(t *testing.T, s *Service, key, thread string) {
@@ -104,8 +104,11 @@ func TestIdentitySweep65OwnedSourcesAndFailedSourceRecovery(t *testing.T) {
 			if failure {
 				want = 64
 			}
-			if n := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE state='jsonl_owned'`); n != want {
-				t.Fatalf("retracted %d want %d", n, want)
+			if n := identityCount(t, s, `SELECT count(*) FROM usage_source_files WHERE thread_id IS NOT NULL`); n != want {
+				t.Fatalf("assessed %d want %d", n, want)
+			}
+			if n := identityCount(t, s, `SELECT count(*) FROM telemetry_contributions`); n != 65 {
+				t.Fatalf("metadata assessment changed contribution count to %d", n)
 			}
 			if failure {
 				// An already-owned contribution removed externally must not be restored
@@ -125,10 +128,10 @@ func TestIdentitySweep65OwnedSourcesAndFailedSourceRecovery(t *testing.T) {
 			if _, err := identitySettle(s); err != nil {
 				t.Fatal(err)
 			}
-			if n := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE state='jsonl_owned'`); n != 65 {
+			if n := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE state='otel_owned'`); n != 65 {
 				t.Fatalf("owned %d", n)
 			}
-			if n := identityCount(t, s, `SELECT count(*) FROM telemetry_contributions`); n != 0 {
+			if n := identityCount(t, s, `SELECT count(*) FROM telemetry_contributions`); n != 65 {
 				t.Fatalf("contributions %d", n)
 			}
 		})
@@ -219,7 +222,11 @@ func TestIdentityMetadataAppendRewriteAndAtomicPublications(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s := identityService(t)
 			identityInventory(t, s)
-			identityObservation(t, s, "first", childThread)
+			initial := childThread
+			if mode == "prefix" {
+				initial = otherThread
+			}
+			identityObservation(t, s, "first", initial)
 			if _, err := identitySettle(s); err != nil {
 				t.Fatal(err)
 			}
@@ -240,8 +247,12 @@ func TestIdentityMetadataAppendRewriteAndAtomicPublications(t *testing.T) {
 				lines = append(lines, fmt.Sprintf(`{"timestamp":"2026-10-01T%02d:%02d:%02dZ","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":1}}}}`, i/3600, i/60%60, i%60))
 			}
 			writeSource(t, path, lines...)
-			// A trigger observes the same transaction as every JSONL insertion.
-			identityExec(t, s, `CREATE TRIGGER no_duplicate BEFORE INSERT ON usage_events WHEN NEW.source_path NOT LIKE 'otel:%' AND EXISTS(SELECT 1 FROM telemetry_observations WHERE thread_id='`+childThread+`' AND state IN ('pending','otel_owned')) BEGIN SELECT RAISE(ABORT,'OTel not retracted atomically'); END`)
+			// An unproved overlap must never insert a second counted fact.
+			if mode != "prefix" {
+				identityExec(t, s, `CREATE TRIGGER no_duplicate BEFORE INSERT ON usage_events
+				  WHEN NEW.source_path NOT LIKE 'otel:%'
+				  BEGIN SELECT RAISE(ABORT,'ambiguous usage was inserted'); END`)
+			}
 			if mode == "prefix" {
 				identityExec(t, s, `CREATE TRIGGER reject_identity BEFORE INSERT ON usage_source_files BEGIN SELECT RAISE(ABORT,'crash before checkpoint'); END`)
 			}
@@ -258,8 +269,8 @@ func TestIdentityMetadataAppendRewriteAndAtomicPublications(t *testing.T) {
 				if _, err := identitySettle(s); !errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
 					t.Fatalf("prefix settle %v", err)
 				}
-				if got := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE thread_id=? AND state='jsonl_owned'`, childThread); got != 2 {
-					t.Fatalf("sticky %d", got)
+				if got := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE thread_id=? AND state='jsonl_owned'`, childThread); got != 0 {
+					t.Fatalf("unproved orphan suppressed %d observations", got)
 				}
 				identityExec(t, s, `DROP TRIGGER reject_identity`)
 				if _, err = s.Scan(context.Background()); err != nil {
@@ -267,6 +278,14 @@ func TestIdentityMetadataAppendRewriteAndAtomicPublications(t *testing.T) {
 				}
 			} else if err != nil {
 				t.Fatal(err)
+			} else {
+				if got := identityCount(t, s, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending'`); got != 1 {
+					t.Fatalf("unresolved executions: %d", got)
+				}
+				if got := identityCount(t, s, `SELECT count(*) FROM telemetry_contributions WHERE observation_key='first'`); got != 1 {
+					t.Fatalf("existing contribution count: %d", got)
+				}
+				identityExec(t, s, "DROP TRIGGER no_duplicate")
 			}
 			var id sql.NullString
 			if err := s.Store.DB.QueryRow(`SELECT thread_id FROM usage_source_files WHERE path=?`, path).Scan(&id); err != nil || id.String != childThread {
@@ -314,25 +333,25 @@ func TestIdentityMissingCanonicalClaudeAndRetainedFacts(t *testing.T) {
 	if _, err := s.PrepareSourceIdentities(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n := identityCount(t, s, `SELECT count(*) FROM usage_source_files WHERE path=? AND thread_id=''`, claude); n != 1 {
-		t.Fatal("Claude blocked readiness")
+	if n := identityCount(t, s, `SELECT count(*) FROM usage_source_files WHERE path=? AND thread_id IS NULL`, claude); n != 1 {
+		t.Fatal("an unknown Claude checkpoint was assigned a Codex thread")
 	}
-	if n := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE state='jsonl_owned'`); n != 1 {
-		t.Fatal("missing canonical not protected")
+	if n := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE state='jsonl_owned'`); n != 0 {
+		t.Fatal("the missing filename suppressed a measured observation")
 	}
-	// The canonical path of an unregistered retained fact is still sufficient
-	// to protect that thread without preventing unrelated OTel ownership.
+	// The vanished legacy orphan reserves admission for the named thread.
+	// Existing usage and unrelated settlement remain independent.
 	identityExec(t, s, `DELETE FROM usage_source_files WHERE path=?`, canonical)
 	identityObservation(t, s, "unrelated", otherThread)
-	if r, err := identitySettle(s); err != nil || r.Owned != 1 {
+	if r, err := identitySettle(s); err != nil || r.Owned != 1 || r.Retracted != 0 {
 		t.Fatalf("retained facts %+v %v", r, err)
 	}
 	identityObservation(t, s, "sticky", childThread)
 	if _, err := identitySettle(s); err != nil {
 		t.Fatal(err)
 	}
-	if n := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE thread_id=? AND state='jsonl_owned'`, childThread); n != 2 {
-		t.Fatal("lost sticky ownership")
+	if n := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE thread_id=? AND state='jsonl_owned' AND reason='jsonl_retained_legacy_suppressed'`, childThread); n != 2 {
+		t.Fatal("the vanished orphan did not block subsequent new telemetry")
 	}
 }
 
@@ -364,7 +383,7 @@ func TestIdentityConcurrentCheckpointWinsAndOldAppendReadsOriginalHead(t *testin
 		t.Fatal(err)
 	}
 	if n := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE state='jsonl_owned'`); n != 1 {
-		t.Fatal("append did not retract old source identity")
+		t.Fatal("append did not suppress the uncounted observation")
 	}
 	if _, err := s.Store.SaveSourceThreadIdentities(ctx, []store.SourceThreadIdentity{{Path: path, Identity: identity, ThreadID: otherThread}}, time.Now()); err != nil {
 		t.Fatal(err)

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/sourceid"
 )
 
 const (
@@ -229,19 +230,25 @@ func sourceRoot(home, path string) discoveryRoot {
 	return discoveryRoot{}
 }
 
-// SourceClient names the client whose discovery root holds path, or "".
+// SourceClient names the client whose discovery root holds path, or "" when
+// no root holds it or its client has no registered format.
 func SourceClient(home, path string) string {
+	client := sourceRoot(home, path).client
 	if AntigravitySourceClient(home, path) {
-		return Antigravity
+		client = Antigravity
 	}
-	return sourceRoot(home, path).client
+	if _, ok := defaultRegistry.DefaultFormat(sourceid.Client(client)); !ok {
+		return ""
+	}
+	return client
 }
 
-// DiscoveredSourceGone rechecks absence using the admission policy of the client.
+// DiscoveredSourceGone rechecks absence with the Gone hook of the client's
+// default format. A path no root holds keeps the generic file policy.
 func DiscoveredSourceGone(home, path string, observed map[string]bool, stat func(string) (os.FileInfo, error)) bool {
 	client := SourceClient(home, path)
-	if client == Antigravity {
-		return AntigravityGone(home, path, observed)
+	if format, ok := defaultRegistry.DefaultFormat(sourceid.Client(client)); ok && format.Gone != nil {
+		return format.Gone(Probe{Home: home, Observed: observed, Stat: stat}, sourceid.Key{Client: format.Client, Kind: format.Kind, Stored: path})
 	}
 	return SourceGone(client, path, observed, stat)
 }

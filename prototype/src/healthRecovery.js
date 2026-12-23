@@ -5,8 +5,19 @@ import { PRICE_HEALTH_ROWS, priceDoctorJson, priceDoctorText } from "./priceFres
 
 const PRICE_HEALTH_STATES = Object.keys(PRICE_HEALTH_ROWS);
 
+const source = (resource, reason, count) => ({
+  name: "source", code: "source_unreadable", status: "warning", resource, reason, count,
+});
+const format = "source_format_unrecognized";
+const sourceCases = {
+  sourceFormat: [source("codex_active", format, 3)],
+  sourceMixed: [source("codex_archive", format, 2), source("codex_archive", "rollout_invalid", 1)],
+  sourceFallback: [source("transcript", format, 1), source("claude_project", "source_unreadable", 2)],
+};
+
 export const HEALTH_RECOVERY_STATES = [
   "baseline",
+  ...Object.keys(sourceCases),
   "stateLive",
   "scanLive",
   "legacy",
@@ -20,7 +31,7 @@ export const HEALTH_RECOVERY_STATES = [
 ];
 
 // 这些状态是警告或正常，但没有要用户立刻处理的事，所以不出横条，只在页脚健康图标上点小点。
-export const HEALTH_DOT_ONLY = ["stateLive", "scanLive", ...PRICE_HEALTH_STATES];
+export const HEALTH_DOT_ONLY = ["stateLive", "scanLive", ...Object.keys(sourceCases), ...PRICE_HEALTH_STATES];
 
 const healthyChecks = [
   { name: "state_permissions", status: "ok" },
@@ -61,6 +72,7 @@ function health(checks) {
 }
 
 export const HEALTH_RECOVERY = {
+  ...Object.fromEntries(Object.entries(sourceCases).map(([id, rows]) => [id, health(rows)])),
   stateLive: health([stateLive]),
   scanLive: health([
     {
@@ -131,6 +143,11 @@ const jsonEnvelope = (command, details, message) => JSON.stringify({
 }, null, 2);
 
 export const CLI_HEALTH_RECOVERY = {
+  ...Object.fromEntries(Object.entries(sourceCases).map(([id, checks]) => [id, {
+    command: "agentdeck doctor",
+    text: checks.map(c => `source: warning (${c.code}; count=${c.count}; ${c.resource}; ${c.reason})`).join("\n"),
+    json: JSON.stringify({ checks }, null, 2),
+  }])),
   stateLive: {
     command: "agentdeck session rebuild",
     text: `state_busy: AgentDeck state is busy.\n  resource: state\n  next: Wait for the current state operation to finish, then retry this command.\n  diagnose: agentdeck doctor`,

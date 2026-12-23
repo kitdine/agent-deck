@@ -362,6 +362,8 @@ var migrations = []migration{
 	{version: AntigravityProofSchemaVersion, statements: []string{
 		`ALTER TABLE usage_source_files ADD COLUMN antigravity_proof BLOB`,
 	}},
+	{version: SourceRowIdentitySchemaVersion, statements: append(sourceRowIdentityStatements,
+		`DROP TRIGGER IF EXISTS telemetry_jsonl_retracts_otel`), apply: backfillSourceRowIdentity},
 }
 
 const createQuotaAlertNotices = `CREATE TABLE quota_alert_notices (

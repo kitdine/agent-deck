@@ -11,8 +11,8 @@ import (
 	"github.com/kitdine/agent-deck/internal/ingest"
 )
 
-// ErrTelemetrySourceIdentityPending reports a settle pass that could retract
-// but not promote: a Codex source with JSONL facts has no assessed thread
+// ErrTelemetrySourceIdentityPending reports a settle pass that could not
+// promote observations because a Codex source has no assessed thread
 // identity yet, or a committed source prefix has no checkpoint. Promoting then
 // could count a child thread from both JSONL and OTel. The pass is not a
 // successful settlement; the next normal scan or settle retries.
@@ -88,51 +88,6 @@ func CodexRolloutThreadID(path string) (string, bool) {
 	return NormalizeThreadID(thread)
 }
 
-// RetractTelemetryForJSONLThreads gives the named threads to JSONL inside the
-// caller's transaction: every pending or otel_owned observation of a thread
-// becomes jsonl_owned, its contribution, usage row and session marker go, and
-// nothing else is touched. Callers pass the thread identity of the source
-// whose facts the same transaction writes, so no committed state counts a
-// thread from both JSONL and OTel. It reports how many threads changed.
-func RetractTelemetryForJSONLThreads(ctx context.Context, tx *sql.Tx, threads []string, now time.Time) (int, error) {
-	retracted := 0
-	seen := map[string]bool{}
-	for _, raw := range threads {
-		normalized, ok := NormalizeThreadID(raw)
-		if !ok || seen[normalized] {
-			continue
-		}
-		seen[normalized] = true
-		stored, err := queryStrings(ctx, tx, `SELECT DISTINCT thread_id FROM telemetry_observations WHERE lower(thread_id) = ? AND state IN ('pending','otel_owned')`, normalized)
-		if err != nil {
-			return retracted, err
-		}
-		for _, thread := range stored {
-			if err := retractTelemetryThread(ctx, tx, thread, now); err != nil {
-				return retracted, err
-			}
-			retracted++
-		}
-	}
-	return retracted, nil
-}
-
-func retractTelemetryThread(ctx context.Context, tx *sql.Tx, thread string, now time.Time) error {
-	keys, err := queryStrings(ctx, tx, `SELECT observation_key FROM telemetry_observations WHERE thread_id = ? AND state IN ('pending','otel_owned')`, thread)
-	if err != nil {
-		return err
-	}
-	for _, key := range keys {
-		if err := deleteContribution(ctx, tx, key); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE telemetry_observations SET state = 'jsonl_owned', reason = 'jsonl_evidence' WHERE thread_id = ? AND state IN ('pending','otel_owned')`, thread); err != nil {
-		return err
-	}
-	return syncTelemetrySession(ctx, tx, thread, now)
-}
-
 // orphanCodexFactPathsSQL lists Codex JSONL fact paths that have no source
 // checkpoint, such as a first import committed in prefix blocks and not finished. The recursive walk steps from one distinct
 // source_path to the next through the source_path index, so its cost follows
@@ -141,7 +96,10 @@ const orphanCodexFactPathsSQL = `WITH RECURSIVE source(path) AS (
  SELECT min(source_path) FROM usage_events
  UNION ALL
  SELECT (SELECT min(source_path) FROM usage_events WHERE source_path > source.path) FROM source WHERE source.path IS NOT NULL)
-SELECT path FROM source WHERE path IS NOT NULL AND substr(path,1,5)<>'otel:'
+SELECT path, EXISTS(SELECT 1 FROM usage_events e WHERE e.source_path=source.path AND e.client='codex'
+  AND e.event_key NOT GLOB 'codex:response:*'
+  AND (e.input_tokens>0 OR e.cached_input_tokens>0 OR e.output_tokens>0 OR e.cache_write_tokens>0))
+FROM source WHERE path IS NOT NULL AND substr(path,1,5)<>'otel:'
  AND NOT EXISTS (SELECT 1 FROM usage_source_files f WHERE f.path=source.path)
  AND EXISTS (SELECT 1 FROM usage_events c WHERE c.source_path=source.path AND c.client='codex')`
 
@@ -152,14 +110,13 @@ type telemetryQueryer interface {
 // telemetrySourceThreads is what local Codex JSONL sources say about thread
 // identity in one snapshot.
 type telemetrySourceThreads struct {
-	// evidence holds the threads a source positively identifies: its saved
-	// thread_id, its canonical rollout name, and the canonical name of a fact
-	// path without a checkpoint.
-	evidence map[string]bool
 	// unpublished holds the threads that sources of the accepted inventory name
 	// and have not published, whether their round is running, stopped or could
 	// not read them. They only block new OTel ownership and retract nothing.
 	unpublished map[string]bool
+	// Retained legacy usage can reserve the thread of a canonical rollout
+	// whose source checkpoint is missing. This is a compatibility guard on new OTel ownership only.
+	retainedLegacy map[string]bool
 	// ready is false while promotion could double count: a source with Codex
 	// JSONL facts was never assessed and its name is not a canonical rollout
 	// name, or an existing Codex fact path without a checkpoint has no such
@@ -169,32 +126,16 @@ type telemetrySourceThreads struct {
 }
 
 func readTelemetrySourceThreads(ctx context.Context, q telemetryQueryer) (telemetrySourceThreads, error) {
-	state := telemetrySourceThreads{evidence: map[string]bool{}, unpublished: map[string]bool{}, ready: true}
-	rows, err := q.QueryContext(ctx, `SELECT f.path, f.thread_id,
- CASE WHEN f.thread_id IS NULL THEN EXISTS (SELECT 1 FROM usage_events e WHERE e.source_path=f.path AND e.client='codex') ELSE 0 END
- FROM usage_source_files f WHERE substr(f.path,1,5)<>'otel:'`)
+	state := telemetrySourceThreads{unpublished: map[string]bool{}, retainedLegacy: map[string]bool{}, ready: true}
+	rows, err := q.QueryContext(ctx, `SELECT 1 FROM usage_source_files f
+	  WHERE f.client='codex' AND f.source_kind='transcript' AND f.thread_id IS NULL
+	    AND EXISTS(SELECT 1 FROM usage_events e WHERE e.source_path=f.path AND e.client='codex') LIMIT 1`)
 	if err != nil {
 		return state, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var path string
-		var thread sql.NullString
-		var unassessedCodex bool
-		if err := rows.Scan(&path, &thread, &unassessedCodex); err != nil {
-			return state, err
-		}
-		if id, ok := NormalizeThreadID(thread.String); ok {
-			state.evidence[id] = true
-		}
-		id, canonical := CodexRolloutThreadID(path)
-		if canonical {
-			state.evidence[id] = true
-		} else if unassessedCodex {
-			state.ready = false
-		}
-	}
+	state.ready = !rows.Next()
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return state, err
 	}
 	if err := rows.Close(); err != nil {
@@ -216,13 +157,15 @@ func readTelemetrySourceThreads(ctx context.Context, q telemetryQueryer) (teleme
 	defer orphans.Close()
 	for orphans.Next() {
 		var path string
-		if err := orphans.Scan(&path); err != nil {
+		var countedLegacy bool
+		if err := orphans.Scan(&path, &countedLegacy); err != nil {
 			return state, err
 		}
-		if id, ok := CodexRolloutThreadID(path); ok {
-			state.evidence[id] = true
-		} else if !ingest.SourceGone("codex", path, nil, os.Stat) {
-			// A retained fact whose source is gone is never assessed again.
+		if id, canonical := CodexRolloutThreadID(path); canonical && countedLegacy {
+			state.retainedLegacy[id] = true
+			continue
+		}
+		if !ingest.SourceGone("codex", path, nil, os.Stat) {
 			state.ready = false
 		}
 	}
@@ -300,7 +243,7 @@ type UnassessedSource struct {
 // through, in path order; through is the sweep's captured upper bound.
 func (s *Store) UnassessedSources(ctx context.Context, after, through string, limit int) ([]UnassessedSource, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT f.path, f.identity, EXISTS (SELECT 1 FROM usage_events e WHERE e.source_path=f.path AND e.client='codex')
- FROM usage_source_files f WHERE f.thread_id IS NULL AND f.path > ? AND f.path <= ? ORDER BY f.path LIMIT ?`, after, through, limit)
+ FROM usage_source_files f WHERE f.client='codex' AND f.source_kind='transcript' AND f.thread_id IS NULL AND f.path > ? AND f.path <= ? ORDER BY f.path LIMIT ?`, after, through, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -319,7 +262,7 @@ func (s *Store) UnassessedSources(ctx context.Context, after, through string, li
 // LastUnassessedSourcePath is the upper bound of one finite identity sweep.
 func (s *Store) LastUnassessedSourcePath(ctx context.Context) (string, error) {
 	var path sql.NullString
-	err := s.DB.QueryRowContext(ctx, `SELECT max(path) FROM usage_source_files WHERE thread_id IS NULL`).Scan(&path)
+	err := s.DB.QueryRowContext(ctx, `SELECT max(path) FROM usage_source_files WHERE client='codex' AND source_kind='transcript' AND thread_id IS NULL`).Scan(&path)
 	return path.String, err
 }
 
@@ -331,10 +274,8 @@ type SourceThreadIdentity struct {
 	ThreadID string
 }
 
-// SaveSourceThreadIdentities stores one batch of assessed identities and, in
-// the same transaction, gives each identified thread to JSONL. A source whose
-// identity changed since it was read, or that was assessed meanwhile, is
-// skipped. It reports the threads whose OTel ownership was retracted.
+// SaveSourceThreadIdentities stores assessed metadata without changing
+// ownership. Settlement separately requires a measured execution.
 func (s *Store) SaveSourceThreadIdentities(ctx context.Context, items []SourceThreadIdentity, now time.Time) (int, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -350,26 +291,21 @@ func (s *Store) SaveSourceThreadIdentities(ctx context.Context, items []SourceTh
 	if err != nil {
 		return 0, err
 	}
-	var threads []string
+	var saved int
 	for _, item := range items {
-		result, err := tx.ExecContext(ctx, `UPDATE usage_source_files SET thread_id = ? WHERE path = ? AND identity = ? AND thread_id IS NULL`, item.ThreadID, item.Path, item.Identity)
+		result, err := tx.ExecContext(ctx, `UPDATE usage_source_files SET thread_id=? WHERE path=? AND identity=?
+		  AND client='codex' AND source_kind='transcript' AND thread_id IS NULL`, item.ThreadID, item.Path, item.Identity)
 		if err != nil {
 			return 0, err
 		}
-		if n, _ := result.RowsAffected(); n == 0 {
-			continue
+		n, err := result.RowsAffected()
+		if err != nil {
+			return 0, err
 		}
-		threads = append(threads, item.ThreadID)
-		if id, ok := CodexRolloutThreadID(item.Path); ok {
-			threads = append(threads, id)
-		}
-	}
-	retracted, err := RetractTelemetryForJSONLThreads(ctx, tx, threads, now)
-	if err != nil {
-		return 0, err
+		saved += int(n)
 	}
 	if err := restoreCoverage(); err != nil {
 		return 0, err
 	}
-	return retracted, tx.Commit()
+	return saved, tx.Commit()
 }

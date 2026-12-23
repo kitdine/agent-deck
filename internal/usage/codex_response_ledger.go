@@ -37,6 +37,7 @@ type codexResponseCandidate struct {
 	Source, Thread, Turn, At, Role, Kind string
 	Requester, RootTurn, Model, Pair     string
 	Offset                               int64
+	LocalStart                           int64 `json:",omitempty"`
 	Index                                int
 	Usage                                *codexTokenVector
 	Facts                                *RequestFacts
@@ -409,6 +410,38 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 			return ingest.SourceFailure(p.entry.source(), errUsageSourceChanged)
 		}
 		settled := settleCodexResponse(digest, pending)
+		var rebindPending map[string]bool
+		if p.sourceMutated {
+			rebindPending = uniqueRolloutCandidateKeys(settled)
+		}
+		admitted := settled[:0]
+		for _, event := range settled {
+			if event.Facts.codexResponse.Measured &&
+				!slices.ContainsFunc(existing, func(row codexLedgerRow) bool { return row.key == event.Key && row.evidence.Measured }) {
+				var start int64
+				for _, proof := range event.Facts.codexResponse.Representations {
+					if proof.Kind == codexExecution && proof.Source == event.SourcePath && proof.Offset == event.SourceOffset {
+						start = proof.LocalStart
+						break
+					}
+				}
+				executionDigest := digest
+				if event.Facts.codexResponse.Scope != codexExecution {
+					// A Guardian or an unplaced measurement can overlap a
+					// counted observation without proving execution identity.
+					executionDigest, start = "", 0
+				}
+				admit, err := reconcilePreparedRollout(ctx, tx, p, event, executionDigest, "codex_response", start, rebindPending[event.Key], affected)
+				if err != nil {
+					return err
+				}
+				if !admit {
+					continue
+				}
+			}
+			admitted = append(admitted, event)
+		}
+		settled = admitted
 		if !p.found && len(existing) == 0 {
 			fresh = append(fresh, settled...)
 			continue
