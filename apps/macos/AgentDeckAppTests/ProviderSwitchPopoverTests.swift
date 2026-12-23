@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 @testable import AgentDeck
-import AgentDeckShared
+@testable import AgentDeckShared
 
 @MainActor
 final class ProviderSwitchPopoverTests: XCTestCase {
@@ -190,70 +190,67 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 			let preferences = DesktopPreferences(defaults: defaults, registrar: StubLoginItemRegistrar())
 			let model = await makeModel(host: StubDesktopHost(behavior: .envelope(snapshot())), preferences: preferences)
 			await model.coordinator.refresh()
-			let popover = try Fixture(model: model)
+			let popover = try Fixture(model: model, measuresContentSize: true)
 			defer { popover.close() }
-			for _ in 0 ..< 2 {
+			for opening in ["first open", "reopen"] {
 				try popover.show()
 				let window = try XCTUnwrap(popover.hosting.window)
-				let hosting = try XCTUnwrap(popover.hosting.nextResponder as? NSHostingController<MenuBarSurfaceView>)
-				func checkWidth() {
-					popover.hosting.layoutSubtreeIfNeeded()
-					XCTAssertTrue(popover.hosting.window === window)
-					XCTAssertEqual(popover.hosting.bounds.width, 420, accuracy: 0.5)
-					XCTAssertEqual(hosting.sizeThatFits(in: CGSize(width: 600, height: popover.hosting.bounds.height)).width, 420, accuracy: 0.5)
-					XCTAssertEqual(defaults.persistentDomain(forName: suite) as NSDictionary?, values as NSDictionary)
-				}
+				let name = "A9 \(legacy ? "legacy 280" : "no override") \(opening)"
 				try await wait { popover.has(id: "provider-picker.entry") }
-				checkWidth()
+				let main = try popover.pageScroll()
+				try popover.recordCell("\(name) main", in: window, page: main)
 				model.showsHealthDetail = true
-				try await wait { popover.labels.contains(t(DesktopCopy.healthBack)) }
-				checkWidth()
+				try await popover.waitForText(t(DesktopCopy.healthBack))
+				try popover.recordCell("\(name) Health", in: window, page: popover.pageScroll())
 				try await popover.press(label: t(DesktopCopy.healthBack))
 				try await wait { !model.showsHealthDetail }
+				let restoredMain = try popover.pageScroll()
 				try await popover.press(id: "provider-picker.entry")
 				try await wait { popover.has(id: "provider-picker.current") }
-				checkWidth()
+				try popover.recordCell("\(name) Provider", in: window, page: popover.pageScroll(excluding: restoredMain))
 				model.hideProviderPicker()
 				try await wait { popover.has(id: "provider-picker.entry") }
-				checkWidth()
+				try popover.recordCell("\(name) returned", in: window, page: popover.pageScroll())
+				XCTAssertEqual(defaults.persistentDomain(forName: suite) as NSDictionary?, values as NSDictionary)
 				popover.controller.closePopover()
 			}
 		}
 	}
 
 	func testProductionLayoutAndRouteLabelsAt420AcrossLanguagesAndAppearances() async throws {
-		let width = 420
 		for language in ["en", "zh-Hans"] {
 			for appearance in ["light", "dark"] {
 				try await withLayoutEnvironment(language: language, appearance: appearance) {
 					let host = StubDesktopHost(behavior: .envelope(snapshot()))
 					let model = await makeModel(host: host)
 					await model.coordinator.refresh()
-					let popover = try Fixture(model: model)
+					let popover = try Fixture(model: model, measuresContentSize: true)
 					defer { popover.close() }
 					try popover.show()
 					try await wait { popover.has(id: "provider-picker.entry") }
-					XCTAssertEqual(popover.hosting.bounds.width, CGFloat(width), accuracy: 1)
+					let main = try popover.pageScroll()
 					popover.assertNoSummary()
 					XCTAssertFalse(popover.labels.contains { $0.contains("trusted-codex") })
 					XCTAssertNil(model.healthAttention)
 					try popover.assertHealthEntry(attention: false)
 					let window = try XCTUnwrap(popover.hosting.window)
+					try popover.recordCell("A9 \(language) \(appearance) normal main", in: window, page: main)
 					try await popover.press(id: "health.entry")
 					try await wait { popover.labels.contains(t(DesktopCopy.healthBack)) }
 					XCTAssertTrue(popover.hosting.window === window)
 					try popover.assertHealthEntry(attention: false)
+					try popover.recordCell("A9 \(language) \(appearance) normal Health", in: window, page: popover.pageScroll())
 					try await popover.press(label: t(DesktopCopy.healthBack))
 					try await wait { !model.showsHealthDetail }
-					try popover.attach("Provider toolbar — \(width)pt \(language) \(appearance)")
+					let restoredMain = try popover.pageScroll()
 					try await popover.press(id: "provider-picker.entry")
 					try await select(codexTarget, in: popover)
 					XCTAssertTrue(popover.has(id: "provider-picker.current", containing: "trusted-codex"))
 					XCTAssertTrue(popover.labels.contains { $0.contains("staff") && $0.contains(t(DesktopCopy.switchWrapper)) })
 					popover.assertNoSummary()
 					XCTAssertFalse(popover.has(id: "health.entry"))
-					try popover.attach("Provider confirmation — \(width)pt \(language) \(appearance)")
-					print("Provider layout: width=\(popover.hosting.bounds.width), lang=\(language), appearance=\(appearance)")
+					try popover.recordCell("A9 \(language) \(appearance) normal confirmation", in: window,
+						page: popover.pageScroll(excluding: restoredMain))
 				}
 			}
 		}
@@ -285,6 +282,184 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 		try await wait { popover.has(id: "health.entry") }
 		popover.assertNoSummary()
 		XCTAssertNil(model.pendingConfirmation)
+	}
+
+	func testEmptyPreferencesFirstOpenMeasuresMainProviderAndHealth() async throws {
+		let suite = "AgentDeck.EmptyPopover.\(UUID().uuidString)"
+		let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+		defer { defaults.removePersistentDomain(forName: suite) }
+		XCTAssertTrue(defaults.persistentDomain(forName: suite)?.isEmpty ?? true)
+		let preferences = DesktopPreferences(defaults: defaults, registrar: StubLoginItemRegistrar())
+		let model = await makeModel(host: StubDesktopHost(behavior: .envelope(snapshot())), preferences: preferences)
+		await model.coordinator.refresh()
+		let popover = try Fixture(model: model, measuresContentSize: true)
+		defer { popover.close() }
+		try popover.show()
+		let window = try XCTUnwrap(popover.hosting.window)
+		let main = try popover.pageScroll()
+		try popover.recordCell("A9 empty preferences first open main", in: window, page: main)
+		try await popover.press(id: "provider-picker.entry")
+		try await popover.waitForText("trusted-codex")
+		try popover.recordCell("A9 empty preferences first open Provider", in: window, page: try popover.pageScroll(excluding: main))
+		try await popover.press(label: t(DesktopCopy.panelUsage))
+		try await popover.press(id: "health.entry")
+		try await popover.waitForText(t(DesktopCopy.healthBack))
+		try popover.recordCell("A9 empty preferences first open Health", in: window, page: try popover.pageScroll())
+		XCTAssertTrue(defaults.persistentDomain(forName: suite)?.isEmpty ?? true)
+	}
+
+	func testFailureQuotaHealthAndLongNamesAcrossLanguagesAndAppearances() async throws {
+		let languages = ["en", "zh-Hans"]
+		let appearances = ["light", "dark"]
+		let cells = ["long confirmation", "long failure", "first failure", "retained failure", "missing quota", "Health alert", "Health details"]
+		var recorded: [String] = []
+		for language in languages {
+			for appearance in appearances {
+				try await withLayoutEnvironment(language: language, appearance: appearance) {
+					@MainActor func capture(_ cell: String, _ popover: Fixture, _ window: NSWindow, page: NSScrollView) throws {
+						let name = "\(language) \(appearance) \(cell)"
+						try popover.recordCell("A9 \(name)", in: window, page: page)
+						recorded.append(name)
+					}
+
+					let provider = String(repeating: "alpha-target-", count: 7) + "provider-detail"
+					let credential = String(repeating: "TeamCredential", count: 7) + "Suffix"
+					let target = ProviderSwitchTarget(client: "codex", provider: provider, credential: credential, viaWrapper: true)
+					let candidate = ProviderPickerFixture.candidate(provider, [
+						ProviderPickerFixture.option(provider, credential: credential, via: true),
+					])
+					let longHost = StubDesktopHost(behavior: .envelope(WireFixture.envelope(candidates: [candidate])))
+					let longModel = await makeModel(host: longHost, transport: StubSwitchTransport(outcome: .failed(code: "state_busy")))
+					await longModel.coordinator.refresh()
+					do {
+						let popup = try Fixture(model: longModel, measuresContentSize: true)
+						defer { popup.close() }
+						try popup.show()
+						let window = try XCTUnwrap(popup.hosting.window)
+						let main = try popup.pageScroll()
+						try await popup.press(id: "provider-picker.entry")
+						try await select(target, in: popup)
+						try popup.assertWrappedTarget(target, heading: t(DesktopCopy.pickerSwitchTo), action: t(DesktopCopy.pickerConfirm))
+						try capture("long confirmation", popup, window, page: popup.pageScroll(excluding: main))
+						try await popup.press(label: t(DesktopCopy.pickerConfirm))
+						try await popup.waitForText(t(DesktopCopy.switchFailed, "state_busy"))
+						try popup.assertWrappedTarget(target, heading: t(DesktopCopy.pickerRequested), action: t(DesktopCopy.retry))
+						try capture("long failure", popup, window, page: popup.pageScroll(excluding: main))
+					}
+
+					for retained in [false, true] {
+						let host = StubDesktopHost(behavior: .envelope(snapshot()))
+						let model = await makeModel(host: host)
+						if retained { await model.coordinator.refresh() }
+						let lastGood = model.snapshot
+						let age = model.freshnessText
+						let counts = model.hero.counts
+						host.behavior = .failure(HelperExecutionError.timedOut)
+						await model.coordinator.refresh()
+						XCTAssertEqual(model.snapshot, lastGood)
+						let popup = try Fixture(model: model, measuresContentSize: true)
+						defer { popup.close() }
+						try popup.show()
+						let window = try XCTUnwrap(popup.hosting.window)
+						try await popup.waitForText(t(retained ? DesktopCopy.refreshFailedShowingPrevious : DesktopCopy.firstRefreshFailed))
+						try popup.assertRetryVisible()
+						try popup.assertHealthEntry(attention: false)
+						if retained {
+							try popup.assertWholeAge(try XCTUnwrap(age))
+							XCTAssertEqual(model.hero.counts, counts)
+							try await popup.waitForText(model.hero.tokens)
+						} else {
+							XCTAssertNil(model.freshnessText)
+							try await popup.waitForText(t(DesktopCopy.firstRefreshEmpty))
+						}
+						let publishedRoutes = snapshot().data.provider.routes.map(\.provider)
+						popup.assertNoSummary(forbiddenNames: publishedRoutes + [try XCTUnwrap(codexTarget.credential), try XCTUnwrap(claudeTarget.credential)])
+						try capture(retained ? "retained failure" : "first failure", popup, window, page: popup.pageScroll())
+					}
+
+					let missing = try JSONDecoder().decode(DesktopSubscriptionClientV1.self, from:
+						Data(#"{"client":"codex","applicable":true,"stale":false,"attribution_confirmed":false,"windows":[],"failure":"never_probed"}"#.utf8))
+					let degraded = WireFixture.envelope(health: WireFixture.warningHealth).replacingSubscription(
+						DesktopSubscriptionSnapshotV1(available: true, reading: true, clients: [missing]))
+					let model = await makeModel(host: StubDesktopHost(behavior: .envelope(degraded)))
+					await model.coordinator.refresh()
+					model.selectPanel(.quota)
+					let popup = try Fixture(model: model, measuresContentSize: true)
+					defer { popup.close() }
+					try popup.show()
+					let window = try XCTUnwrap(popup.hosting.window)
+					try await popup.waitForText(t(DesktopCopy.quotaNoWindows))
+					try await popup.waitForText(t(DesktopCopy.quotaReasonNeverProbed))
+					try popup.assertWholeAge(try XCTUnwrap(model.freshnessText))
+					try capture("missing quota", popup, window, page: popup.pageScroll())
+					try popup.assertHealthEntry(attention: true)
+					try capture("Health alert", popup, window, page: popup.pageScroll())
+					try await popup.press(id: "health.entry")
+					try await popup.waitForText(t(DesktopCopy.healthBack))
+					try popup.assertHealthEntry(attention: true)
+					try capture("Health details", popup, window, page: popup.pageScroll())
+					try await popup.press(label: t(DesktopCopy.healthBack))
+					try await wait { !model.showsHealthDetail && model.presentedPanel == .quota }
+				}
+			}
+		}
+		XCTAssertEqual(recorded, ["en light", "en dark", "zh-Hans light", "zh-Hans dark"].flatMap { cell in
+			cells.map { "\(cell) \($0)" }
+		})
+	}
+
+	func testPointerCancelReturnRestoresFiltersAndScrollThenOpensHealthAndRetries() async throws {
+		let host = StubDesktopHost(behavior: .envelope(snapshot()))
+		let transport = StubSwitchTransport()
+		let model = await makeModel(host: host, transport: transport)
+		await model.coordinator.refresh()
+		model.selectedClient = "codex"
+		model.selectedPeriod = "7d"
+		model.selectPanel(.usage)
+		let popover = try Fixture(model: model, keylessAnchor: true, measuresContentSize: true)
+		defer { popover.close() }
+		try popover.show()
+		let window = try XCTUnwrap(popover.hosting.window)
+		let scroll = try popover.pageScroll()
+		let clip = scroll.contentView
+		let initial = clip.bounds.origin
+		clip.scroll(to: CGPoint(x: initial.x, y: initial.y + 120))
+		scroll.reflectScrolledClipView(clip)
+		let scrolled = clip.bounds.origin
+		XCTAssertGreaterThan(scrolled.y, initial.y + 20, "The fixture must actually scroll")
+		try popover.recordCell("A9 pointer before Provider", in: window, page: scroll)
+		try await popover.click(id: "provider-picker.entry")
+		try await popover.click(label: "\(codexTarget.provider) · staff · \(t(DesktopCopy.switchWrapper))")
+		try await popover.waitForText(t(DesktopCopy.pickerConfirm))
+		try popover.recordCell("A9 pointer confirmation", in: window, page: popover.pageScroll(excluding: scroll))
+		try await popover.click(label: t(DesktopCopy.switchCancel))
+		try await wait { model.pendingConfirmation == nil && !popover.has(id: "provider-picker.confirmation") }
+		try await popover.click(label: t(DesktopCopy.panelUsage))
+		try await wait { model.providerPicker == nil && popover.has(id: "health.entry") }
+		XCTAssertEqual(model.presentedPanel, .usage)
+		XCTAssertEqual(model.selectedClient, "codex")
+		XCTAssertEqual(model.selectedPeriod, "7d")
+		let restored = try popover.pageScroll()
+		XCTAssertEqual(restored.contentView.bounds.origin.y, scrolled.y, accuracy: 1)
+		XCTAssertEqual(restored.contentView.bounds.origin.x, scrolled.x, accuracy: 1)
+		print("A9 pointer scroll: \(initial.y) -> \(scrolled.y) -> \(restored.contentView.bounds.origin.y)")
+		try popover.recordCell("A9 pointer after Provider", in: window, page: restored)
+		try await popover.click(id: "health.entry")
+		try await popover.waitForText(t(DesktopCopy.healthBack))
+		try popover.recordCell("A9 pointer Health", in: window, page: popover.pageScroll())
+		try await popover.click(id: "health.entry")
+		try await wait { !model.showsHealthDetail }
+		host.behavior = .failure(HelperExecutionError.timedOut)
+		await model.coordinator.refresh()
+		try await wait { popover.retryReady }
+		try popover.assertRetryVisible()
+		try popover.recordCell("A9 pointer Retry", in: window, page: popover.pageScroll())
+		host.behavior = .envelope(snapshot())
+		try popover.clickRefreshButton()
+		try await wait { host.refreshCount == 3 && model.refreshActionState == .succeeded }
+		let writes = await transport.recordedTargets()
+		XCTAssertTrue(writes.isEmpty)
+		XCTAssertEqual(host.refreshCount, 3)
 	}
 
 	func testOpenBrowseAndReturnDoNotRequestDataOrQuota() async throws {
@@ -459,14 +634,23 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 		let model: MenuBarViewModel
 		let controller: MenuBarItemController
 		let hosting: NSView
+		private let measuredPopover: NSPopover?
 		private let anchorItem: NSStatusItem
 		private let anchor: NSWindow
 
-		init(model: MenuBarViewModel, keylessAnchor: Bool = false) throws {
+		init(model: MenuBarViewModel, keylessAnchor: Bool = false, measuresContentSize: Bool = false) throws {
 			self.model = model
-			let controller = MenuBarItemController(model: model, openSettings: {})
-			self.controller = controller
-			hosting = try XCTUnwrap(controller.presentationPreparationWindow?.contentView?.subviews.first)
+			if measuresContentSize {
+				let popover = NSPopover()
+				measuredPopover = popover
+				controller = MenuBarItemController(model: model, openSettings: {}, popover: popover,
+					events: MenuBarItemController.PopoverEvents(), itemScreens: { [] })
+				hosting = try XCTUnwrap(popover.contentViewController).view
+			} else {
+				measuredPopover = nil
+				controller = MenuBarItemController(model: model, openSettings: {})
+				hosting = try XCTUnwrap(controller.presentationPreparationWindow?.contentView?.subviews.first)
+			}
 			anchorItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 			let button = try XCTUnwrap(anchorItem.button)
 			button.title = "Provider picker XCTest"
@@ -500,7 +684,9 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 			let object: NSObject
 			let id: String
 			let label: String
+			let role: String
 			let text: String
+			let scrollViewport: CGRect?
 		}
 
 		private var elements: [Element] {
@@ -514,7 +700,7 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 			return descendants(hosting)
 		}
 
-		private func descendants(_ node: Any, depth: Int = 0) -> [Element] {
+		private func descendants(_ node: Any, depth: Int = 0, scrollViewport: CGRect? = nil) -> [Element] {
 			guard depth < 40, let object = node as? NSObject else { return [] }
 			func get(_ selector: Selector) -> Any? {
 				object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil
@@ -524,12 +710,27 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 				return value as? String ?? (value as? NSAttributedString)?.string ?? ""
 			}
 			let label = string(#selector(NSAccessibilityProtocol.accessibilityLabel))
+			let role = string(#selector(NSAccessibilityProtocol.accessibilityRole))
 			let value = [#selector(NSAccessibilityProtocol.accessibilityValue), #selector(NSAccessibilityProtocol.accessibilityValueDescription)]
 				.map(string).first { !$0.isEmpty } ?? ""
 			let id = string(#selector(NSAccessibilityProtocol.accessibilityIdentifier))
 			let text = [label, value].filter { !$0.isEmpty }.joined(separator: " ")
 			let children = get(#selector(NSAccessibilityProtocol.accessibilityChildren)) as? [Any] ?? []
-			return [Element(object: object, id: id, label: label, text: text)] + children.flatMap { descendants($0, depth: depth + 1) }
+			let viewport: CGRect?
+			if role == "AXScrollArea", let view = object as? NSScrollView, let window = view.window {
+				let clip = view.contentView
+				let frame = window.convertToScreen(clip.convert(clip.bounds, to: nil))
+				viewport = scrollViewport?.intersection(frame) ?? frame
+			} else if role == "AXScrollArea",
+				object.responds(to: NSSelectorFromString("accessibilityFrame")),
+				let frame = (object.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue
+			{
+				viewport = scrollViewport?.intersection(frame) ?? frame
+			} else {
+				viewport = scrollViewport
+			}
+			return [Element(object: object, id: id, label: label, role: role, text: text, scrollViewport: scrollViewport)] +
+				children.flatMap { descendants($0, depth: depth + 1, scrollViewport: viewport) }
 		}
 
 		var labels: [String] { elements.map(\.text).filter { !$0.isEmpty } }
@@ -538,10 +739,33 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 			elements.contains { $0.id == id && (text.isEmpty || $0.text.contains(text)) }
 		}
 
-		func assertNoSummary(file: StaticString = #filePath, line: UInt = #line) {
-			XCTAssertFalse(has(id: "provider-picker.summary"), file: file, line: line)
-			XCTAssertFalse(labels.contains { $0.contains("Unavailable · app is older") || $0.contains("不可用 · 应用版本过旧") },
-				file: file, line: line)
+		func assertNoSummary(forbiddenNames: [String] = [], file: StaticString = #filePath, line: UInt = #line) {
+			let nodes = elements
+			let obsolete = ["Unavailable · app is older", "不可用 · 应用版本过旧", "Providers:", "Providers ·", "服务商：", "服务商:"]
+			let summary = nodes.filter { node in
+				node.id == "provider-picker.summary" ||
+					(obsolete + forbiddenNames).contains { node.text.localizedCaseInsensitiveContains($0) }
+			}
+			XCTAssertTrue(summary.isEmpty, "Unexpected Provider summary: \(summary.map(\.text))", file: file, line: line)
+			// The picker covers the data surface, including its footer.
+			guard model.providerPicker == nil else { return }
+			guard let window = hosting.window else {
+				return XCTFail("Expected the popover footer in a live window", file: file, line: line)
+			}
+			let panel = window.convertToScreen(hosting.convert(hosting.bounds, to: nil))
+			let footer = CGRect(x: panel.minX, y: panel.minY, width: panel.width, height: MenuBarGeometry.footerHeight)
+			let controls = Set(["AXButton", "AXCheckBox", "AXRadioButton", "AXSwitch", "AXLink", "AXMenuButton",
+				"AXPopUpButton", "AXTextField", "AXSlider", "AXDisclosureTriangle"])
+			let entries = nodes.filter { node in
+				guard node.id == "health.entry" || !node.text.isEmpty || controls.contains(node.role),
+					node.object.responds(to: NSSelectorFromString("accessibilityFrame")),
+					let frame = try? screenFrame(node.object), !frame.isEmpty
+				else { return false }
+				let visible = node.scrollViewport?.intersection(frame) ?? frame
+				return !visible.isEmpty && footer.contains(CGPoint(x: visible.midX, y: visible.midY))
+			}
+			XCTAssertEqual(entries.map(\.id), ["health.entry"],
+				"Footer entries: \(entries.map(\.text))", file: file, line: line)
 		}
 
 		func assertHealthEntry(attention: Bool) throws {
@@ -666,6 +890,115 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 				timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
 				characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code))
 			NSApp.postEvent(event, atStart: false)
+		}
+
+		private func descendants<T: NSView>(of type: T.Type, in view: NSView) -> [T] {
+			((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { descendants(of: type, in: $0) }
+		}
+
+		func pageScroll(excluding previous: NSScrollView? = nil) throws -> NSScrollView {
+			hosting.layoutSubtreeIfNeeded()
+			return try XCTUnwrap(descendants(of: NSScrollView.self, in: hosting)
+				.filter { $0 !== previous && !$0.isHiddenOrHasHiddenAncestor }
+				.max { $0.bounds.width < $1.bounds.width })
+		}
+
+		func recordCell(_ name: String, in window: NSWindow, page: NSScrollView,
+			file: StaticString = #filePath, line: UInt = #line) throws {
+			hosting.layoutSubtreeIfNeeded()
+			let popover = try XCTUnwrap(measuredPopover, file: file, line: line)
+			let controller = try XCTUnwrap(popover.contentViewController as? NSHostingController<MenuBarSurfaceView>)
+			XCTAssertTrue(popover.isShown && hosting.window === window && page.window === window, name, file: file, line: line)
+			let root = controller.sizeThatFits(in: CGSize(width: 600, height: hosting.bounds.height)).width
+			let viewport = page.bounds.width
+			XCTAssertEqual(popover.contentSize.width, 420, accuracy: 0.01, name, file: file, line: line)
+			XCTAssertEqual(hosting.bounds.width, 420, accuracy: 0.5, name, file: file, line: line)
+			XCTAssertEqual(root, 420, accuracy: 0.5, name, file: file, line: line)
+			XCTAssertEqual(viewport, 420, accuracy: 0.5, name, file: file, line: line)
+			assertNoSummary(file: file, line: line)
+			print("A9 width | \(name) | content=\(popover.contentSize.width) root=\(root) page=\(viewport) host=\(hosting.bounds.width)")
+			try attach(name)
+		}
+
+		func assertWholeAge(_ text: String) throws {
+			let node = try XCTUnwrap(elements.first { $0.label == text })
+			let frame = try screenFrame(node.object)
+			let required = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
+			XCTAssertGreaterThanOrEqual(frame.width, required - 1, "Truncated data age \(text)")
+			_ = try renderedRegion(frame)
+		}
+
+		private func refreshButton() throws -> NSButton {
+			try XCTUnwrap(descendants(of: NSButton.self, in: hosting)
+				.first { $0.identifier?.rawValue.hasPrefix("menubar.refresh.") == true })
+		}
+
+		var retryReady: Bool {
+			hosting.layoutSubtreeIfNeeded()
+			guard let button = try? refreshButton() else { return false }
+			return button.isEnabled && button.title.trimmingCharacters(in: .whitespaces) == t(DesktopCopy.retry)
+		}
+
+		func assertRetryVisible() throws {
+			let retry = try refreshButton()
+			XCTAssertEqual(retry.title.trimmingCharacters(in: .whitespaces), t(DesktopCopy.retry))
+			XCTAssertTrue(retry.isEnabled && !retry.isHiddenOrHasHiddenAncestor && !retry.bounds.isEmpty)
+			let window = try XCTUnwrap(hosting.window)
+			_ = try renderedRegion(window.convertToScreen(retry.convert(retry.bounds, to: nil)))
+		}
+
+		func click(id: String? = nil, label: String? = nil) async throws {
+			let deadline = ContinuousClock.now + .seconds(10)
+			repeat {
+				if let node = elements.first(where: {
+					(id == nil || $0.id == id) && (label == nil || $0.label == label)
+				}), let frame = try? screenFrame(node.object), !frame.isEmpty {
+					try click(screen: frame, trackingButton: nil)
+					return
+				}
+				try await Task.sleep(for: .milliseconds(20))
+			} while ContinuousClock.now < deadline
+			_ = try XCTUnwrap(nil as Bool?, "Missing pointer target \(id ?? label ?? "") in \(labels)")
+		}
+
+		func clickRefreshButton() throws {
+			let retry = try refreshButton()
+			let window = try XCTUnwrap(hosting.window)
+			try click(screen: window.convertToScreen(retry.convert(retry.bounds, to: nil)), trackingButton: retry)
+		}
+
+		private func click(screen: CGRect, trackingButton: NSButton?) throws {
+			let window = try XCTUnwrap(controller.shownPopoverWindow)
+			XCTAssertTrue(window === hosting.window)
+			let point = window.convertPoint(fromScreen: CGPoint(x: screen.midX, y: screen.midY))
+			XCTAssertTrue(hosting.bounds.contains(hosting.convert(point, from: nil)))
+			func makeEvent(_ type: NSEvent.EventType) throws -> NSEvent {
+				let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+					timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+					context: nil, eventNumber: 1, clickCount: type == .mouseMoved ? 0 : 1, pressure: type == .leftMouseDown ? 1 : 0))
+				return try XCTUnwrap(event.window === window ? event : nil)
+			}
+			// Native buttons may consume mouse-up inside their own tracking loop.
+			let isFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+			print("A9 pointer delivery: active=\(NSApp.isActive) frontmost=\(isFrontmost) key=\(window.isKeyWindow)")
+			if ProcessInfo.processInfo.environment["AGENTDECK_TEST_REQUIRE_BACKGROUND_POINTER"] == "1" {
+				XCTAssertFalse(NSApp.isActive || isFrontmost, "Pointer evidence must run in the background")
+			}
+			window.sendEvent(try makeEvent(.mouseMoved))
+			let down = try makeEvent(.leftMouseDown)
+			let up = try makeEvent(.leftMouseUp)
+			if let button = trackingButton {
+				// NSWindow can withhold a first click from a native control in
+				// an inactive app. Deliver it to the control hit in this window.
+				let hit = hosting.hitTest(hosting.superview?.convert(point, from: nil) ?? point)
+				_ = try XCTUnwrap(button.window === window && (hit === button || hit?.isDescendant(of: button) == true) ? hit : nil,
+					"The retry point must hit the native button in the test window")
+				NSApp.postEvent(up, atStart: true)
+				button.mouseDown(with: down)
+			} else {
+				window.sendEvent(down)
+				window.sendEvent(up)
+			}
 		}
 
 		func attach(_ name: String) throws {
