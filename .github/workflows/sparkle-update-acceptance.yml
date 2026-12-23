@@ -1,0 +1,380 @@
+name: Sparkle update acceptance
+
+# The only place a real Sparkle replacement of AgentDeck.app is exercised.
+#
+# rehearsal   runs from any branch on that branch's own commit. It signs ad-hoc,
+#             names no environment, reads no secret, starts no App, and replaces
+#             nothing, so it is not acceptance evidence.
+# acceptance  runs only from main. The workflow definition comes from main; the
+#             candidate is the target_sha input. The identity job proves which
+#             run, which workflow, and which candidate the owner is approving
+#             before the certificate job can start.
+#
+# scripts/check-sparkle-update-acceptance.sh pins this structure and runs the
+# deciding shell steps against stand-ins, so keep each decision in its own step.
+
+run-name: "Sparkle ${{ inputs.mode }} ${{ inputs.mode == 'acceptance' && inputs.target_sha || github.sha }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: rehearsal signs ad-hoc and replaces nothing; acceptance performs the real replacement
+        required: true
+        default: rehearsal
+        type: choice
+        options:
+          - rehearsal
+          - acceptance
+      target_sha:
+        description: Full 40-character candidate commit (acceptance only)
+        required: false
+        default: ""
+        type: string
+      scenario:
+        description: Run one acceptance scenario instead of all of them
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - privacy
+          - flow
+          - reject
+          - failure
+          - authorization
+          - schema
+          - a7
+
+permissions:
+  contents: read
+
+# One run per mode at a time, and none is ever displaced. cancel-in-progress
+# protects only a run in progress: by default a new run still replaces the one
+# that is pending in its group. queue: max keeps the pending ones, so an
+# acceptance that waits for approval survives a later dispatch either way.
+concurrency:
+  group: sparkle-update-acceptance-${{ inputs.mode }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  rehearsal:
+    if: ${{ inputs.mode == 'rehearsal' }}
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Check out the dispatched commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the dispatched commit
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          if [[ ! -f scripts/test-sparkle-update-acceptance.sh ]]; then
+            echo "This branch does not contain the acceptance scripts; dispatch from the candidate branch." >&2
+            exit 1
+          fi
+
+      - name: Require an arm64 runner
+        run: test "$(uname -m)" = arm64
+
+      - name: Select the pinned Xcode
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [[ -z $xcode ]]; then
+            echo "no Xcode 26 installation is available on this runner" >&2
+            exit 1
+          fi
+          sudo xcode-select --switch "$xcode/Contents/Developer"
+          xcodebuild -version
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Rehearse without replacing anything
+        # exec: a cancellation signals this process, which must be the one that
+        # restores the authorization rights.
+        run: exec bash scripts/test-sparkle-update-acceptance.sh rehearse --work-dir "$RUNNER_TEMP/sparkle-update-acceptance"
+
+      - name: Restore authorization rights a stopped run left open
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sparkle-update-acceptance"
+          if [[ -e $work/authorization/originals.json ]]; then
+            bash scripts/test-sparkle-update-acceptance.sh restore --work-dir "$work"
+          fi
+
+      - name: Write the rehearsal summary
+        if: ${{ always() }}
+        run: |
+          summary="$RUNNER_TEMP/sparkle-update-acceptance/evidence/summary.md"
+          if [[ -f $summary ]]; then
+            cat "$summary" >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "The rehearsal stopped before it wrote a summary." >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+  identity:
+    # Runs on Linux without a certificate, an environment, or candidate code.
+    if: ${{ inputs.mode == 'acceptance' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      branches: ${{ steps.candidate.outputs.branches }}
+      pulls: ${{ steps.candidate.outputs.pulls }}
+    steps:
+      - name: Require the main workflow definition and a full candidate commit
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_REF: ${{ github.ref }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -euo pipefail
+          require() {
+            if [[ $2 != "$3" ]]; then
+              echo "$1 must be $3" >&2
+              exit 1
+            fi
+          }
+          require "event" "$EVENT_NAME" workflow_dispatch
+          require "run ref" "$RUN_REF" refs/heads/main
+          require "workflow ref" "$WORKFLOW_REF" \
+            kitdine/agent-deck/.github/workflows/sparkle-update-acceptance.yml@refs/heads/main
+          if [[ ! $TARGET_SHA =~ ^[0-9a-f]{40}$ ]]; then
+            echo "target_sha must be a full 40-character lowercase commit" >&2
+            exit 1
+          fi
+
+      - name: Check out main with every branch of this repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require a candidate reachable from a branch of this repository
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -euo pipefail
+          # A fork shares the upstream object store, so fetching a commit by its
+          # SHA proves nothing. Only refs/heads/* of this repository counts:
+          # refs/pull/* is never fetched and the candidate is never requested by
+          # SHA here.
+          # An annotated tag peels to a commit but is not the approved commit.
+          type=$(git cat-file -t "$TARGET_SHA" 2>/dev/null || echo missing)
+          if [[ $type != commit ]]; then
+            echo "target_sha must name a commit reachable here, not: $type" >&2
+            exit 1
+          fi
+          branches=$(git for-each-ref --contains "$TARGET_SHA" \
+            --format='%(refname:lstrip=3)' refs/remotes/origin/ | paste -sd ' ' -)
+          if [[ -z $branches ]]; then
+            echo "target_sha is not reachable from any branch of $GITHUB_REPOSITORY" >&2
+            exit 1
+          fi
+          # contents: read is enough for a public repository. A failed query
+          # stops the run: an unknown pull request must not be shown as none.
+          if ! pulls=$(gh api "/repos/$GITHUB_REPOSITORY/commits/$TARGET_SHA/pulls?per_page=100" \
+            --jq '[.[].number | "#\(.)"] | join(" ")'); then
+            echo "could not query the pull requests of the candidate; rerun this job." >&2
+            echo "If the token was refused, only this job may gain pull-requests: read." >&2
+            exit 1
+          fi
+          echo "branches=$branches" >>"$GITHUB_OUTPUT"
+          echo "pulls=${pulls:-无}" >>"$GITHUB_OUTPUT"
+
+      - name: Write what the owner checks before approving
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_REF: ${{ github.ref }}
+          RUN_SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+          SCENARIO: ${{ inputs.scenario }}
+          BRANCHES: ${{ steps.candidate.outputs.branches }}
+          PULLS: ${{ steps.candidate.outputs.pulls }}
+        run: |
+          set -euo pipefail
+          {
+            echo '## 批准前核对'
+            echo
+            echo '任一项不符或缺失就拒绝。批准的含义是：这份候选代码可以在持有证书的作业里运行。'
+            echo
+            echo '| 核对项 | 本次运行 |'
+            echo '| --- | --- |'
+            printf '| 事件类型 | `%s` |\n' "$EVENT_NAME"
+            printf '| 运行引用与提交 | `%s` `%s` |\n' "$RUN_REF" "$RUN_SHA"
+            printf '| 工作流路径与引用 | `%s` |\n' "$WORKFLOW_REF"
+            printf '| 工作流提交 | `%s` |\n' "$WORKFLOW_SHA"
+            printf '| 候选提交 | `%s` |\n' "$TARGET_SHA"
+            printf '| 候选所在分支 | `%s` |\n' "$BRANCHES"
+            printf '| 候选关联的 PR | %s |\n' "$PULLS"
+            printf '| 场景 | `%s` |\n' "$SCENARIO"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  acceptance:
+    if: ${{ inputs.mode == 'acceptance' }}
+    needs: identity
+    runs-on: macos-26
+    # No measurement backs this bound yet; tighten it after the first run.
+    timeout-minutes: 120
+    environment: update-acceptance
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the approved candidate commit
+        # Before any candidate code runs and before the certificate is read.
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+
+      - name: Require an arm64 runner
+        run: test "$(uname -m)" = arm64
+
+      - name: Select the pinned Xcode
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [[ -z $xcode ]]; then
+            echo "no Xcode 26 installation is available on this runner" >&2
+            exit 1
+          fi
+          sudo xcode-select --switch "$xcode/Contents/Developer"
+          xcodebuild -version
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Import the acceptance certificate
+        id: certificate
+        env:
+          UPDATE_ACCEPTANCE_CERTIFICATE: ${{ secrets.UPDATE_ACCEPTANCE_CERTIFICATE }}
+          UPDATE_ACCEPTANCE_CERTIFICATE_PASSWORD: ${{ secrets.UPDATE_ACCEPTANCE_CERTIFICATE_PASSWORD }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          if [[ -z $UPDATE_ACCEPTANCE_CERTIFICATE || -z $UPDATE_ACCEPTANCE_CERTIFICATE_PASSWORD ]]; then
+            echo "the update-acceptance environment does not provide both certificate secrets" >&2
+            exit 1
+          fi
+          keychain="$RUNNER_TEMP/update-acceptance.keychain-db"
+          certificate="$RUNNER_TEMP/update-acceptance.p12"
+          trap 'rm -f "$certificate"' EXIT
+          printf '%s' "$UPDATE_ACCEPTANCE_CERTIFICATE" | base64 --decode >"$certificate"
+          # The keychain password exists only in this step; candidate scripts
+          # never receive it. The keychain stays unlocked for the build, which
+          # cannot unlock it again.
+          keychain_password=$(openssl rand -hex 32)
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$certificate" -k "$keychain" \
+            -P "$UPDATE_ACCEPTANCE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign >/dev/null
+          rm -f "$certificate"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identities=$(security find-identity -v -p codesigning "$keychain" |
+            sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) "Developer ID Application: .*"$/\1/p')
+          if [[ ! $identities =~ ^[0-9A-F]{40}$ ]]; then
+            echo "the certificate must hold exactly one Developer ID Application identity" >&2
+            exit 1
+          fi
+          echo "identity=$identities" >>"$GITHUB_OUTPUT"
+
+      - name: Build and sign both candidates
+        env:
+          SIGN_IDENTITY: ${{ steps.certificate.outputs.identity }}
+        run: |
+          bash scripts/test-sparkle-update-acceptance.sh build \
+            --work-dir "$RUNNER_TEMP/sparkle-update-acceptance" \
+            --sign-identity "$SIGN_IDENTITY"
+
+      - name: Delete the certificate keychain before any scenario
+        run: |
+          set -euo pipefail
+          security delete-keychain "$RUNNER_TEMP/update-acceptance.keychain-db"
+          test ! -e "$RUNNER_TEMP/update-acceptance.keychain-db"
+          test ! -e "$RUNNER_TEMP/update-acceptance.p12"
+
+      - name: Run the acceptance scenarios
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+          CANDIDATE_BRANCHES: ${{ needs.identity.outputs.branches }}
+          CANDIDATE_PULLS: ${{ needs.identity.outputs.pulls }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+          RUN_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          arguments=(run --work-dir "$RUNNER_TEMP/sparkle-update-acceptance")
+          if [[ $SCENARIO != all ]]; then
+            arguments+=(--scenario "$SCENARIO")
+          fi
+          # exec: a cancellation signals this process, which must be the one that
+          # restores the authorization rights.
+          exec bash scripts/test-sparkle-update-acceptance.sh "${arguments[@]}"
+
+      - name: Remove certificate material
+        if: ${{ always() }}
+        # Before the restore: that step runs a candidate script, and after a failed
+        # build the certificate could still be here.
+        run: |
+          rm -f "$RUNNER_TEMP/update-acceptance.p12"
+          keychain="$RUNNER_TEMP/update-acceptance.keychain-db"
+          if [[ -e $keychain ]]; then
+            security delete-keychain "$keychain"
+          fi
+
+      - name: Restore authorization rights a stopped run left open
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sparkle-update-acceptance"
+          if [[ -e $work/authorization/originals.json ]]; then
+            bash scripts/test-sparkle-update-acceptance.sh restore --work-dir "$work"
+          fi
+
+      - name: Write the acceptance summary
+        if: ${{ always() }}
+        run: |
+          summary="$RUNNER_TEMP/sparkle-update-acceptance/evidence/summary.md"
+          if [[ -f $summary ]]; then
+            cat "$summary" >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "No scenario ran; there is no acceptance result." >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Keep the acceptance evidence for transcription
+        # Only the evidence directory: signed candidates never leave the runner.
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sparkle-update-acceptance-${{ inputs.target_sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sparkle-update-acceptance/evidence/
+          if-no-files-found: warn
+          retention-days: 30
