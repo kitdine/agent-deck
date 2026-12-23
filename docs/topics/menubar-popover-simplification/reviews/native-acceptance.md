@@ -258,3 +258,50 @@ Completion gate: NOT_VERIFIED
 
 Verdict: PASS
 Completion gate: VERIFIED
+
+## Round 3 — 2026-12-23
+
+### 评审信息
+
+- **结论：PASS，综合评分 9/10。** 本轮评审的是 PR 153 上的评审评论与 CI 失败对应的修复，没有 P0 至 P2，也没有新的 P3。
+- **评审者：** 独立冷评审者，新会话；Claude `claude-opus-5-6`，派发档位 `medium`。修复者为 Codex `gpt-6.2-sol`（high）。
+- **候选：** `t3/menubar-popover-simplification`，HEAD `249d5ed3da4ab4de3e2f72bcdd2c513ee9dce6f3`，工作区 5 个文件未提交（+35/−33）。
+- **开始指纹：** `1234cc10794c7b4f25408513ceaa1ccabb30f306`；**结束指纹：** 相同（`git diff HEAD | git hash-object --stdin`）。
+- **方法：** 冷读全部差量；在临时克隆里套用同一差量后运行各入口；旧版脚本对照、宽度变异、独立的 SwiftUI 布局实验和限定的 XCTest；只读核对 CI 日志与历史。工作树未修改。
+- **未覆盖：** CI 所用 arm64、macOS 26.7.3、Xcode 26.6 上的实际结果；完整的 Swift 与 Go 套件；`internal/quota` 的 race 版本；归档版标本工具的检查。
+- **合并前提：** `PR153-CI1` 须由新提交上的 desktop 作业通过来确认，本机无法证明。
+
+### 处理的事项
+
+| 事项 | 来源 | 判断 |
+| --- | --- | --- |
+| `PR153-F1`（P2）：usage-round 检查仍按 280 pt 断言面板宽度 | PR 评审评论 | 关闭。`--usage-round --check` 12 个场景、0 问题；旧脚本对同一页面报 5 个问题，全部是 `width=280` 的场景；把预期宽度改成 400 后 12 个场景全部失败。12 个 ID 与旧 `width` 查询参数都保留，交互步骤未改；宽度断言前移到提示判空之前，没有提示的场景现在也检查宽度。并发由 4 改为 1 只影响稳定性。 |
+| `PR153-F2`（P2）：`check:menubar` 对冻结的 v0.8.0 图片目录核对，默认出图会覆盖冻结图 | PR 评审评论 | 关闭。`npm run check:menubar` 290 个场景、0 问题；脚本不再读取冻结目录；三种模式不带 `--out` 出图时都写到新建的系统临时目录并打印路径；`--out` 缺目录、`--catalog` 不带 `--check` 时拒绝执行。未发现其它会必然失败或改写冻结目录的菜单栏标本入口。 |
+| `PR153-CI1`：desktop 作业中 `ProviderSwitchPopoverTests` 的长名称用例失败 | CI | 代码修复成立，待 CI 确认。四处失败都是滚动视口 421 pt 而内容、根视图与承载视图为 420 pt。独立布局实验：420 pt 容器里放入宽出 1 pt 的内容，不加约束或只加外层宽度约束时视口为 421，加内层约束或两层都加时为 420。多出的 1 pt 落在 12 pt 的右侧内边距里，不裁文字；更大的溢出仍由换行断言（名称、凭据与按钮区域不得超出面板 1 pt 以上，并按渲染像素核对换行）保护。高度未约束，纵向滚动不变。本机 64 条宽度记录全部为 420，但本机修复前也是 420，只说明没有回归；CI 上 1 pt 的具体来源未查明。 |
+| `PR153-CI2`：Linux race 分片中 `internal/quota` 的 `TestAntigravityRefreshSharedDeadlineCreditsEvidenceAndWindowAge` 失败 | CI | 与本分支无关，未改代码。本分支相对 main 在 `internal`、`cmd`、`vendor`、`go.mod`、`go.sum`、`scripts`、`.github` 和 `Makefile` 上零差异。报错为 `quota delivery guard unavailable` 加 `context deadline exceeded`，用例 7.17 秒即失败而总时限为 50 秒，同一分片整包耗时 465 秒。最近 60 次 CI 运行的失败日志中该用例只在本次失败；其中 17 次被取消、另有一些跳过 race，实际跑过该用例的次数少于 60。 |
+
+改动只涉及这四项，没有跳过用例，Swift 测试没有改动。
+
+### 观察
+
+- 本专题标本 `t5-agy-zh-light` 在批量检查与单独复跑时都报字节差异，用修复前的脚本检查则通过，新旧脚本出的图与登记图哈希一致；专题记录里早有同样的漂移，本次修复没有改到它的渲染。不计为发现。
+- 同时启动三个检查时 Chrome 未能在 10 秒内连上，错开启动后正常；该时限不在本次差量内。
+
+### 命令与结果
+
+| 范围 | 结果 |
+| --- | --- |
+| `npm run check:menubar` | 290 项，0 问题 |
+| `node tools/menubar-specimens.mjs --catalog --check` | 290 项，0 问题 |
+| `node tools/menubar-specimens.mjs --usage-round --check` | 12 项，0 问题 |
+| 本专题标本检查，非 Health 组 | 6 项，1 项为上述漂移 |
+| 本专题标本检查，Health 详情 | 1 项，0 问题 |
+| README 所列原型单测 | 通过 |
+| `ProviderSwitchRenderingTests` | 4/4 通过 |
+| `ProviderSwitchPopoverTests` | 首跑 12/13；失败项因评审者未提供隔离验收 helper，补齐后单独通过 |
+| `check-docs.py`、`git diff --check` | 通过 |
+
+冻结目录未变：`usage-round` 的 `SHA256SUMS` 前后都是 12/12；`prototype/specimens` 与本专题标本目录的合并 SHA-256 前后一致；工作树的 `git status --short` 前后只有 5 个待评审文件。
+
+Verdict: PASS
+Completion gate: VERIFIED
