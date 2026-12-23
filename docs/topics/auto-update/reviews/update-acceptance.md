@@ -1,0 +1,222 @@
+---
+status: active
+topic: auto-update
+subject: update-acceptance
+---
+
+# 任务 8 `update-acceptance` 评审
+
+Beads `ad-auto-update-update-acceptance`。任务 8 交付只在 GitHub macOS runner 上执行的真实替换验收：工作流、验收脚本、静态检查、UI 测试目标、Widget 旧快照测试与验收记录模板。
+
+## Round 1 — 2026-12-23
+
+### 评审信息
+
+- 结论：FAIL，综合评分 5.5/10。一项 P1、七项 P2、一项 P3。
+- 评审者：独立冷评审，只读；Codex `gpt-6.2-sol` high。实现者为 Claude `claude-opus-5-6` high。
+- 候选：`t3/auto-update-design`，HEAD `37ede1453f6828620c58cffa63b260b8877e40c9`，12 个未提交文件，+3166。指纹开始与结束均为 `ef9a825fa7d0d2d7aab3121848e92fb280f2f8a9`。
+- 方法：读工作流与脚本；隔离替身复现判定路径；15 项独立工作流变异；从 `v0.10.0` 重建 Widget 旧夹具并比对。
+- 未覆盖：未触发 GitHub 工作流，未核验 environment 与工作流在 main 上的线上状态，未执行签名、真实替换与 A7 联合验收。Widget 实际画面、系统授权框的输入与取消、整机断网、命中路径缺失窗口按任务既定范围不实测。
+
+### 发现
+
+- `AU-T8-R1-F1` · P1 · 抓包读取失败被判为零出站。`scripts/sparkle_update_acceptance.py` 的抓包读取丢弃读取命令的退出码，解码为空即返回空列表，场景收尾把它记为非回环目标 0。替身让读取命令失败后场景仍通过。单跑非 `privacy` 场景时也没有 App 进程的正向归因对照。要求：采集、读取与归因失败都阻止通过，每次独立运行取得适用的正向对照。
+- `AU-T8-R1-F2` · P2 · 授权规则恢复没有中断兜底。原规则只在进程内存里，收到终止信号后直接退出，不恢复也不回读；放行失败且恢复也失败时恢复错误被压掉。取消或超时落在放行窗口内即触发。要求：为已改写的规则保留可供兜底清理读取的原定义，逐项恢复并回读，同时报告原始错误与恢复错误。
+- `AU-T8-R1-F3` · P2 · `privacy` 的静默窗口与前台判据偏弱。负向窗口从发起启动前计时，被启动与界面等待侵占；两次手动检查后只确认 5 秒；询问框只检查点击后的可点击状态。要求：从已观察到的启动或操作完成点对齐窗口，覆盖手动检查后到退出前的请求，验证询问框确有前台状态变化。
+- `AU-T8-R1-F4` · P2 · `flow` 可用旧注册、旧日志或缺失截图通过。注册检查只比较扩展路径，原地替换前后路径相同；刷新日志从开始安装查起，不能绑定到新版启动；截图导出的退出码被忽略。要求：核对新版扩展的注册身份，把刷新证据绑定到新版进程与启动后的时间，规定附件导出失败或缺失时判未通过。
+- `AU-T8-R1-F5` · P2 · `reject` 与 `failure` 未证明预期的拒绝或失败原因。`reject` 只要求通用错误、收到下载请求与旧包未变，下载或解包失败也满足；`failure` 未记录这一轮到达实际替换并因注入而失败。要求：分别取得下载完成、对应校验阶段拒绝、受控标志阻止实际替换的证据，保留旧包签名与重试检查。
+- `AU-T8-R1-F6` · P2 · `schema` 能用空状态证明数据已恢复。场景只迁移空库就备份，恢复后比较的列表始终含内建项。要求：备份前写入至少一项可恢复的合成记录并在恢复后核对，按 JSON 错误字段断言 `schema_ahead`。
+- `AU-T8-R1-F7` · P2 · 装配后的 `a7` 可能在未观察到交接时报告成功。首次采样在重启调用返回之后；未观察到替换时点可被写成零秒；宿主数量与子进程样本不能证明排空或单一写入所有者。此项在联合前提成立后才触发，当前按约定记未执行。要求：先启动观测再触发重启，取得排空、退出、替换与写入所有权的可归因证据，按交接窗口判断 CLI 结果。
+- `AU-T8-R1-F8` · P2 · 静态检查放过无效的关键步骤。触发器、权限与作业结构用 YAML 解析，shell 步骤却按去注释后的字符串判断。断言不可达、身份步骤提前成功退出、清理允许失败、场景无条件运行等变异通过。要求：结构化校验关键步骤的条件、失败传播、检出参数与并发组，并用替身检查关键 shell 步骤的失败路径。
+- `AU-T8-R1-F9` · P3 · 身份作业的 Git 断言接受带注释标签对象。传入标签对象的完整哈希时可达性断言通过；持证作业仍会在读取证书前因检出 SHA 不等而拦下。要求：身份作业直接要求输入对象类型为 `commit`。
+
+### 逐项结论
+
+| 项目 | 结论 |
+| --- | --- |
+| 工作流安全 | 只有 `workflow_dispatch`，三个作业仅 `contents: read`；演练与身份作业不声明 environment、不引用证书；持证作业在检出与 HEAD 断言之后才首次引用证书；输入经环境变量进入 shell；`.p12` 与钥匙串有失败路径清理；上传限于证据目录。同组尚在等待的运行可能被后续派发替换，未实测 |
+| 场景判定 | 七个场景均有入口；正常替换与授权成功路径判据有效；阻断项见 F1–F7 |
+| 静态检查 | 见 F8。15 项独立变异中 3 项被拒绝、12 项被接受，其中 2 项为对照 |
+| Widget 旧快照 | 通过。夹具可从 `v0.10.0` 源与合成输入重建，摘要一致；`WidgetTimelineTests` 35 项通过 |
+| 首跑前可见缺陷 | F1、F2、F4 所述；菜单栏右键与元素查询、未公证候选启动、抓包格式与归因、刷新日志可见性、规则改写与系统域提交、证书导入签名、120 分钟时限仍需首跑确认 |
+| 未接入通用 CI | 不构成缺口，任务节只要求本机静态检查与独立工作流 |
+
+### 主控处置
+
+九项全部修。F7 的场景当前不可执行，仍在本任务内修正脚本判据，避免联合前提成立后带着已知误判首跑。
+
+Verdict: FAIL
+Completion gate: NOT_VERIFIED
+
+## Round 2 — 2026-12-23
+
+### 评审信息
+
+- 结论：FAIL，综合评分 7.2/10。Round 1 九项中五项关闭、四项部分关闭；新增一项 P1、四项 P2。
+- 评审者：独立冷复评，新会话，只读；Codex `gpt-6.3-astra` high。实现与修复者为 Claude `claude-opus-5-6` high。
+- 候选：`t3/auto-update-design`，HEAD `37ede1453f6828620c58cffa63b260b8877e40c9`，14 个未提交文件，+4767。指纹开始与结束均为 `c3fbebaecc2acec1dccd7bce544b08d196e3383d`。
+- 方法：核对 Round 1 九项、任务契约、常驻服务专题已评审的架构、GitHub Actions 官方文档与 Sparkle 2.11.0 源码；隔离替身、信号注入、24 项独立工作流变异与 17 项独立判据变异。
+- 未覆盖：未触发 GitHub 工作流，未执行真实替换、证书导入、授权数据库变更与 A7 联合验收。Widget 旧快照部分沿用 Round 1 对未变化内容的通过结论。四处既定不实测项不变。
+
+### Round 1 发现的关闭判断
+
+| 发现 | 判断 | 依据 |
+| --- | --- | --- |
+| `AU-T8-R1-F1` | 部分关闭 | 读取失败、丢包与普通无归属 SYN 已拦截；正向对照与部分新连接归因仍可漏判，见 R2-F1、F2 |
+| `AU-T8-R1-F2` | 关闭 | 原定义以受限权限落在证据目录之外；两次写之间、放行中、恢复途中收到终止信号均恢复并回读；两个作业的兜底步骤在替身子进程被强制结束后凭记录恢复；两条错误同时报告 |
+| `AU-T8-R1-F3` | 关闭 | 慢启动、手动检查后的迟到请求、退出时新增请求与前台变化对照均有有效拒绝路径 |
+| `AU-T8-R1-F4` | 部分关闭 | 重启后的注册身份、扩展代码摘要、刷新进程与时间、规定附件均有检查；首次重启前仍接受旧登记，见 R2-F3 |
+| `AU-T8-R1-F5` | 关闭 | 下载完成、对应签名拒绝、受控替换失败与恢复均有判据；关键日志文字与 Sparkle 2.11.0 源码一致 |
+| `AU-T8-R1-F6` | 关闭 | 完整合成记录参与比较；空恢复、单字段改变与错误的 JSON 错误码均被拒绝 |
+| `AU-T8-R1-F7` | 部分关闭 | 先观测后触发、交接窗口外的 CLI 例外拒绝已生效；子进程身份与严格排空顺序未证实，见 R2-F4 |
+| `AU-T8-R1-F8` | 部分关闭 | 步骤结构化校验与按工作流原文的替身执行已落地；变量绑定、证书引用与上传动作仍可失效而不被发现，见 R2-F5 |
+| `AU-T8-R1-F9` | 关闭 | 身份作业直接要求对象类型为 `commit` |
+
+### 新发现
+
+- `AU-T8-R2-F1` · P1 · 新连接识别只接受精确的 `Flags [S]`。在正常 `flow` 替身中加入无归属的 `Flags [SEW]` 非回环连接，或缺失方向的 AgentDeck 非回环包，场景仍通过；端口 67、547 的豁免未核对协议。带 ECN 协商的 SYN 是真实网络行为。要求：解析 TCP 标志集合，区分入站、出站与未知方向，无法排除属于被测进程的新连接阻止通过，收窄 DHCP 豁免。
+- `AU-T8-R2-F2` · P2 · 正向对照可由空请求或错误归因满足。两个对照 `curl` 的退出码未检查，回环请求为空、仅有一条外部 DNS 包时对照仍成立；回环包保留客户端端口而归给不同 PID 的同名进程时场景仍通过。要求：对照命令成功、回环请求实际完成、最终抓包中有相符记录；外部对照验证真实目标连接；归因绑定方向、端点、时间与进程身份。
+- `AU-T8-R2-F3` · P2 · 退出安装后、首次重启前只要求注册存在。该时点登记旧版本而磁盘扩展与重启后登记均为新版时仍通过。
+- `AU-T8-R2-F4` · P2 · A7 在未观察到「子进程已退出而旧宿主仍在」时仍记提前退出 0 秒并通过；宿主的全部后代都被当作只读服务，打开锁文件被当作持锁证据。常驻服务专题的只读子进程按需启动、按需重建。要求：先建立并识别目标服务，取得可归因的排空先后与所有权证据，未观察到时不得通过。
+- `AU-T8-R2-F5` · P2 · 工作流检查器放过：上传动作换成空操作、关键步骤 ID 改坏、分支输出误接、环境变量表达式改成裸字符串、导入步骤之外以大小写变体或动态索引引用证书。要求：验证关键表达式类型、ID 与输出连接、证书引用位置、上传动作数量与参数，并增加回归变异。
+
+### 其他核对
+
+- GitHub 官方文档确认 `concurrency` 的 `queue: max` 合法：同组最多 100 项等待，队满时取消新增运行，不得与取消进行中运行同用。当前配置下等待批准的验收不会被同组后续派发顶掉。
+- 持证作业与身份、演练作业保持分离；证书在候选检出与 HEAD 断言之后注入；上传限于证据目录，授权规则原定义在其外。兜底恢复未新增正常持证路径。评审建议把证书清理排在兜底恢复之前，缩短失败路径上的暴露时间。
+- 未发现读代码即可断定在干净 runner 上必然失败的错误。抓包输出与归因、界面元素、未公证候选启动、授权规则改写与系统域提交、Widget 登记时点与刷新日志可见性、120 分钟时限仍待首跑确认。
+
+### 验证与变异
+
+本机静态检查通过，含 35 项判据测试、仓库内 50 项工作流变异（48 拒绝、2 对照接受）与 UI 测试编译；本机验收入口按合同以 3 退出；空白、diff、隐私与文档结构检查通过。独立工作流变异 24 项：12 拒绝、12 存活，存活中含无害改动。独立判据变异 17 项：14 被阻止、3 存活，存活的是场景级无归属连接拒绝、前置回环对照归因、扩展完整身份相等。
+
+### 主控处置
+
+- F1、F2、F5 全修；采纳把证书清理排在兜底恢复之前的建议；把评审证明有效的「仅代码摘要不同」探针收进仓库测试。
+- F3 不改判据：任务节与 N2 要求的是该时点「扩展已注册」，没有要求登记版本已是新版；系统是否在首次启动前刷新登记要等首跑才知道，现在强制会在系统行为正常时误判失败。保留现有做法——该时点记录登记版本、核对磁盘扩展的代码摘要为新版，重启后要求登记为新版——并在验收记录模板里把该时点的登记版本列为观察值。首跑若显示系统在重启前已刷新，再收紧。
+- F4 分两部分：与机制无关的部分现在修，即同一次采样里宿主与子进程同时消失视为未观察到顺序、判未通过，不得写成 0 秒；目标只读服务的识别、主动触发其启动与持锁证据依赖常驻服务专题的实际实现，留到该专题实现落地、A7 可执行时完成，载体为该专题任务的 Beads 评论。A7 在此之前保持「未执行」，不计入通过。
+
+Verdict: FAIL
+Completion gate: NOT_VERIFIED
+
+## Round 3 — 2026-12-23
+
+- Reviewer: Codex gpt-6.2-sol, high effort, fresh cold session (request `v0110-t6-task8-rereview-r3-01`). Author: Claude claude-opus-5-6.
+- Candidate: HEAD `37ede1453f6828620c58cffa63b260b8877e40c9`, fingerprint `e1526f62a54f8220807b0338da87be5a1373af49` (15 files, +5387), unchanged from start to end. Reviewer mutations ran in a temporary copy.
+- Score: 8.0/10.
+
+### Round 2 findings
+
+| Finding | Status |
+| --- | --- |
+| AU-T8-R2-F1 | Partly closed. SYN without ACK, unknown direction, ordinary unattributed new flows and the DHCP exemption are checked. Proxy DNS attribution remains, see R3-F1. |
+| AU-T8-R2-F2 | Partly closed. Both control requests check their exit code and are matched by direction, PID and time window. Remaining gaps in R3-F3. |
+| AU-T8-R2-F3 | Matches the controller disposition: the pre-relaunch registered version is an observation only. |
+| AU-T8-R2-F4 | Matches the controller disposition: A7 is reported as not executed while `A7_UNFINISHED` is non-empty; selecting only A7 exits 1. |
+| AU-T8-R2-F5 | Partly closed. The reported ID, output, literal, action and secret-scope mutations are rejected. Four further configuration mutations pass, see R3-F2. |
+
+### New findings
+
+| ID | Level | Finding |
+| --- | --- | --- |
+| AU-T8-R3-F1 | P1 | A packet carrying only a proxy process name (`mDNSResponder`) and no effective process is treated as attributed, so a proxied DNS query counts as zero outbound. In the `flow` scenario stand-in, the same DNS record fails with no process field, passes with only the proxy process, and fails again with the App as effective process. |
+| AU-T8-R3-F2 | P2 | The workflow checker accepts a duplicated step ID, a run title that always shows the workflow commit, an artifact name containing a slash, and a misspelled scenario option. |
+| AU-T8-R3-F3 | unrated | Control matching gaps: the loopback control accepts a destination that differs from the feed listener, the external control does not require a TCP SYN or the local address, the unattributed-flow merge key omits the protocol, and removing the server-port comparison is not detected by a test. |
+
+### Verification by the reviewer
+
+- `scripts/check-sparkle-update-acceptance.sh`: local entry refuses with exit 3, 39 criteria tests pass, UI test target compiles unsigned.
+- Workflow mutations: 65 rejected, 7 controls accepted. Criteria mutations: 78 of 78 detected.
+- `make check-whitespace`, `git diff --check`, `scripts/check-privacy.sh`: exit 0.
+- Ten independent mutations: five workflow (four survived, see R3-F2), five criteria (one survived, see R3-F3).
+- Not run: any GitHub workflow, real replacement, certificate import, the Widget snapshot XCTest.
+
+### Controller disposition
+
+All three findings are to be repaired. R3-F1 must fail rather than pass when the originator is unknown, with the boundary chosen so system-originated resolver traffic does not make every run fail; what only the first CI run can settle is recorded as an observation. Repair goes back to the author thread (request `v0110-t6-task8-repair-r3-01`).
+
+Verdict: FAIL
+Completion gate: NOT_VERIFIED
+
+## Round 4 — 2026-12-23
+
+- Reviewer: Codex gpt-6.3-astra, high effort, fresh cold session (request `v0110-t6-task8-rereview-r4-01`). Author: Claude claude-opus-5-6.
+- Candidate: HEAD `37ede1453f6828620c58cffa63b260b8877e40c9`, fingerprint `489dea78e202b3349d73d2ab814f88ccd34f2bd6` (15 files, +5603), unchanged from start to end. Reviewer mutations ran in a temporary copy.
+- Scope set by the controller: closure of the Round 3 findings and regressions from their repair; other findings only when the code proves a false pass or a certain first-run failure.
+- Score: 8.6/10.
+
+### Round 3 findings
+
+| Finding | Status |
+| --- | --- |
+| AU-T8-R3-F1 | Partly closed. Proxy traffic without an originator, an empty UUID-only field, a proxy named as its own originator and unknown direction are handled. An empty name with the proxy's own PID is still accepted, see R4-F1. |
+| AU-T8-R3-F2 | Partly closed. The four Round 3 mutations are rejected. A whitespace-only artifact name passes, see R4-F3. |
+| AU-T8-R3-F3 | The listed requirements are met. A separate protocol gap in loopback attribution is R4-F2. |
+
+The two exemptions for proxy traffic hold: packets before the first App launch use a strict comparison against the earliest launch time, and the mDNS multicast exemption is limited to the resolver, UDP, source port 5353 and the two multicast groups with destination port 5353.
+
+### New findings
+
+| ID | Level | Finding |
+| --- | --- | --- |
+| AU-T8-R4-F1 | P1 | An effective process with an empty name and the proxy's own PID counts as an originator, so the scenario passes with the lookup attributed. |
+| AU-T8-R4-F2 | P2 | Loopback request attribution does not compare the transport protocol; UDP records at the same endpoints and times prove the HTTP requests. |
+| AU-T8-R4-F3 | P2 | The workflow checker accepts an artifact name made only of whitespace, which the upload action trims and rejects. |
+
+### Verification by the reviewer
+
+- `scripts/check-sparkle-update-acceptance.sh` exits 0: 41 criteria tests pass, 73 workflow mutations rejected with 10 controls accepted, 101 of 101 criteria mutations detected, UI test target compiles unsigned. The local acceptance entry refuses with exit 3.
+- `make check-whitespace`, `git diff --check`, `scripts/check-privacy.sh`: exit 0.
+- Sixteen independent mutations: ten detected, six survived. One survivor is R4-F3; five are coverage gaps for limits the candidate already enforces (UDP limit and destination port of the multicast exemption, first-launch time shifted later, `<` to `<=`, PID 0 as originator).
+- No certain first-run failure was found. Not run: any GitHub workflow, real replacement, certificate or authorization operations.
+
+### Controller disposition
+
+All three findings are repaired and the five surviving mutations join the regression list. The repair is limited to these four items and goes back to the author thread (request `v0110-t6-task8-repair-r4-01`). The next re-review checks these four items and their regressions only.
+
+Verdict: FAIL
+Completion gate: NOT_VERIFIED
+
+## Round 5 — 2026-12-23
+
+- Reviewer: Codex gpt-6.2-sol, high effort, fresh cold session (request `v0110-t6-task8-rereview-r5-01`). Author: Claude claude-opus-5-6.
+- Candidate: HEAD `37ede1453f6828620c58cffa63b260b8877e40c9`, fingerprint `df7c68b22a9d65b4b38d0718d92aa63ebc8cc953` (15 files, +5627), unchanged from start to end. Reviewer probes and mutations ran in a temporary copy.
+- Scope: closure of the four Round 4 items and regressions from their repair.
+- Reviewer score: 9.1/10. Reviewer verdict: FAIL on one remaining finding, R5-F1.
+
+### Round 4 items
+
+| Item | Status | Reviewer reproduction |
+| --- | --- | --- |
+| AU-T8-R4-F1 | Closed | With a proxy PID of 300, an empty-named effective process with PID 300 or 0 is undetermined and fails the scenario; the App PID is attributed to the App; another PID is attributed to that process. |
+| AU-T8-R4-F2 | Closed | UDP-only stand-ins are rejected by the global loopback control and by the `flow` scenario; TCP without a SYN is accepted by both. |
+| AU-T8-R4-F3 | Closed for ASCII whitespace | A whitespace-only name is rejected, a legal name with surrounding whitespace is accepted, a name with a slash is rejected. See R5-F1. |
+| Five surviving mutations | Closed | Each of the five variants compiles and fails the targeted tests by assertion. |
+
+### Finding
+
+| ID | Level | Finding |
+| --- | --- | --- |
+| AU-T8-R5-F1 | P2 (reviewer) | An artifact name consisting only of U+00A0 passes the checker, because Ruby `strip` keeps that character while the upload action trims it. |
+
+### Verification by the reviewer
+
+- `scripts/check-sparkle-update-acceptance.sh` exits 0: 41 criteria tests pass, 74 workflow mutations rejected with 10 controls accepted, 109 of 109 criteria mutations detected, UI test target compiles unsigned, the local entry refuses with exit 3.
+- `make check-whitespace`, `git diff --check`, `scripts/check-privacy.sh`: exit 0.
+- No certain first-run failure was found in the candidate.
+
+### Controller disposition
+
+R5-F1 is closed without a change. The workflow in the candidate builds its artifact name from a fixed prefix, the target commit and the run attempt, so the name is never blank. The finding needs a later edit that replaces the whole name with non-breaking spaces; such an edit would make the upload step fail visibly and cannot turn a failed acceptance into a pass. The checker already rejects the realistic mistakes found in Rounds 3 and 4.
+
+With the four Round 4 items closed and no finding that proves a false pass or a certain first-run failure, the candidate passes review.
+
+### Open after this review
+
+- No GitHub workflow has run. The real replacement scenarios, certificate import, authorization rules, Widget registration and the packet capture format are confirmed only by the first CI runs.
+- The workflow file must reach `main` before any run (M3). The first real run also needs the acceptance certificate secrets (M2).
+- A7 stays not executed until the resident service lands; service identification and lock ownership proof are part of that work.
+- The completion gate stays open until the acceptance runs are recorded.
+
+Verdict: PASS
+Completion gate: NOT_VERIFIED
