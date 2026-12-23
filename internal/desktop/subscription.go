@@ -214,6 +214,18 @@ func (s Service) buildSubscription(ctx context.Context, core *store.Store, now t
 		if err != nil {
 			return err
 		}
+		if client == quota.ClientClaude && entry.Applicable {
+			home := s.Home
+			if unknown {
+				home = ""
+			}
+			if err := reader.ProjectClaudeDisplay(ctx, home, s.StateRoot, reading, settings.ProbeInterval, &facts); err != nil {
+				return err
+			}
+			if len(facts.Windows) > 0 && !facts.Withdrawn && !facts.Paused {
+				entry.QuotaContext = nil
+			}
+		}
 		if unknown {
 			entry.Applicable = true
 			entry.Identity, entry.Plan, entry.PlanDisplay, entry.ResetAllowance = nil, nil, nil, nil

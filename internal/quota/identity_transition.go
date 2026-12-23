@@ -1,11 +1,16 @@
 package quota
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"slices"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 type identityBaseline struct {
@@ -112,6 +117,12 @@ func (s *Store) ApplyClaudeIdentity(ctx context.Context, cycle RefreshCycle, obs
 		if err != nil {
 			return false, err
 		}
+		next, reason := nextClaudeBaseline(prior, obs)
+		if reason != "" {
+			if err := transitionClaudeDisplay(ctx, conn, state.Generation, prior, next, reason); err != nil {
+				return false, err
+			}
+		}
 		if err := writeIdentity(ctx, conn, ClientClaude, cycle, obs, backoffBaseAt, backoffUntil); err != nil {
 			return false, err
 		}
@@ -119,7 +130,6 @@ func (s *Store) ApplyClaudeIdentity(ctx context.Context, cycle RefreshCycle, obs
 		if obs.Failure != "" {
 			return true, nil
 		}
-		next, reason := nextClaudeBaseline(prior, obs)
 		if reason != "" && reason != InvalidatedNonSubscription {
 			if err := rejectClaudeCaches(ctx, conn, state.Generation, prior); err != nil {
 				return false, err
@@ -220,4 +230,166 @@ func invalidateClaude(ctx context.Context, q quotaSQL, gen Generation, at time.T
 		usage_attempted_at='',usage_unchanged_runs=0,usage_interval_seconds=0`,
 		gen, timeValue(at), reason)
 	return err
+}
+
+// Route changes never put old readings back into the alert or sample tables.
+// Carry their private binding across the two generation changes instead.
+func transitionClaudeDisplay(ctx context.Context, q quotaSQL, g Generation, prior, next identityBaseline, reason ContextInvalidation) error {
+	v, err := readQuotaSchemaVersion(ctx, q)
+	if err != nil || v < store.QuotaRetentionSchemaVersion {
+		return err
+	}
+	saved, err := loadSuspendedDisplay(ctx, q, ClientClaude, g)
+	if err != nil {
+		return err
+	}
+	if reason == InvalidatedNonSubscription {
+		if err = suspendDisplay(ctx, q, ClientClaude, g, g+1, prior); err != nil {
+			return err
+		}
+		if len(saved.windows) == 0 {
+			return nil
+		}
+		// A second pause can happen before all the old windows were replaced.
+		current, err := loadSuspendedDisplay(ctx, q, ClientClaude, g+1)
+		if err != nil {
+			return err
+		}
+		saved.windows = append(saved.windows, current.windows...)
+	}
+	if len(saved.windows) == 0 {
+		return nil
+	}
+	matches := next.kind == "subscription" &&
+		(saved.baseline.keyID == "" || saved.baseline.keyID == next.keyID) &&
+		(saved.baseline.correlation == "" || saved.baseline.correlation == next.correlation)
+	if reason == InvalidatedNonSubscription || matches {
+		data, err := json.Marshal(saved.windows)
+		if err != nil {
+			return err
+		}
+		_, err = q.ExecContext(ctx, `UPDATE quota_display_state SET successor_generation=?,suspended_windows=? WHERE client='claude' AND epoch=(SELECT epoch FROM derived_snapshot_generation WHERE singleton=1)`, g+1, string(data))
+		return err
+	}
+	// The paused account was invalidated while its ordinary rows were absent.
+	for _, sw := range saved.windows {
+		if sw.Window.Source != SourceClaudeLocalCache || saved.baseline.correlation == "" {
+			continue
+		}
+		ref := saved.baseline.keyID + ":" + saved.baseline.correlation
+		if _, err := q.ExecContext(ctx, `UPDATE quota_display_state SET rejected_caches=json_insert(rejected_caches,'$[#]',json_object('ref',?,'at',?,'source',?)) WHERE client='claude' AND successor_generation=?`, ref, timeValue(sw.Window.ObservedAt), sw.Window.Source, g); err != nil {
+			return err
+		}
+	}
+	return clearSuspendedDisplay(ctx, q, ClientClaude, g)
+}
+
+// ProjectClaudeDisplay completes the stored projection without publishing
+// file previews. A missing comparison affects attribution, never generation.
+func (r *SnapshotReader) ProjectClaudeDisplay(ctx context.Context, home, root string, now ObservationClock, interval time.Duration, out *RetentionProjection) error {
+	if r.version.Schema < store.QuotaRetentionSchemaVersion || out.KeyState == KeyReplaced {
+		return nil
+	}
+	state, _, err := readClaudeContext(ctx, r.tx)
+	if err != nil {
+		return err
+	}
+	if state.Generation != out.Generation || out.Withdrawn && state.Invalidation != InvalidatedContextChanged {
+		return nil
+	}
+	saved, err := loadSuspendedDisplay(ctx, r.tx, ClientClaude, state.Generation)
+	if err != nil {
+		return err
+	}
+	if out.Paused {
+		// Probe and parse failures tell us nothing about a route change.
+		// Only a newer incomparable result permits an unnamed preview.
+		id, ok, err := r.Identity(ctx, ClientClaude)
+		if err != nil {
+			return err
+		}
+		if !ok || id.Failure != IdentityIncomparable || id.FailureSeq <= id.SuccessSeq || len(saved.windows) == 0 {
+			return nil
+		}
+		out.Paused = false
+	}
+	if out.Withdrawn && len(saved.windows) == 0 {
+		return nil
+	}
+	comparable := out.KeyState == KeyMatched
+	if home != "" {
+		comparison := ReadStatusLineAccountEvidence(home, root).comparison
+		match, changed, err := claudeBaselineEvidence(ctx, r.tx, comparison)
+		if err != nil {
+			return err
+		}
+		if comparison != nil && len(saved.windows) > 0 && saved.baseline.correlation != "" {
+			changed = changed || saved.baseline.correlation != hex.EncodeToString(comparison.correlation[:]) || saved.baseline.keyID != hex.EncodeToString(comparison.keyID[:])
+		}
+		if changed {
+			out.Withdrawn = true
+			out.Confirmed = false
+			out.Windows = nil
+			return nil
+		}
+		comparable = comparable && match == 1
+	}
+	if len(saved.windows) > 0 {
+		if err := r.mergeClaudeSuspended(ctx, now, interval, saved, out); err != nil {
+			return err
+		}
+	}
+	out.Confirmed = len(out.Windows) > 0
+	for i := range out.Windows {
+		w := &out.Windows[i]
+		w.Confirmed = w.Confirmed && comparable
+		out.Confirmed = out.Confirmed && w.Confirmed
+	}
+	return nil
+}
+
+func (r *SnapshotReader) mergeClaudeSuspended(ctx context.Context, now ObservationClock, interval time.Duration, saved suspendedDisplay, out *RetentionProjection) error {
+	out.Withdrawn = false
+	proof, err := readRetentionProof(ctx, r.tx, ClientClaude, interval)
+	if err != nil {
+		return err
+	}
+	entries, err := retentionEntries(ctx, r.tx, ClientClaude, saved.successor)
+	if err != nil {
+		return err
+	}
+	for i := range saved.windows {
+		sw := &saved.windows[i]
+		e := sw.Evidence
+		confirmed := e.Kind == directEvidence && proof.current(now.Wall) && e.Proof.Ref == proof.Ref
+		out.Windows = append(out.Windows, WindowPresentation{Key: sw.Window.WindowKey, Reading: &sw.Window, Receipt: e.Receipt, displayPlan: sw.Plan, Confirmed: confirmed})
+		entries[sw.Window.WindowKey] = e
+	}
+	slices.SortFunc(out.Windows, func(a, b WindowPresentation) int {
+		if n := cmp.Compare(a.Reading.VendorOrder, b.Reading.VendorOrder); n != 0 {
+			return n
+		}
+		return cmp.Compare(a.Key, b.Key)
+	})
+	boundary, pending := failureBoundary(entries, r.version.CoreEpoch, ClientClaude)
+	if out.FailureAt.After(boundary.Wall) {
+		boundary = ObservationClock{Wall: out.FailureAt}
+		pending = true
+	}
+	out.Failed = pending
+	out.Partial = false
+	out.FailureAt = time.Time{}
+	if pending {
+		out.FailureAt = boundary.Wall
+		for _, e := range entries {
+			if e.Kind != "" && e.laterThan(boundary) {
+				out.Partial = true
+			}
+		}
+	}
+	for i := range out.Windows {
+		w := &out.Windows[i]
+		w.classify(now, pending, out.Partial, entries[w.Key].laterThan(boundary))
+	}
+	return nil
 }

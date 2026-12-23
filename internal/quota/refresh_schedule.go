@@ -418,7 +418,7 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 			if !hasRefreshBudget(ctx, refreshWriteAndCleanup) {
 				return false, nil
 			}
-			out, err := s.Store.CommitClaudeLocal(ctx, c, current.Generation, windows, ClaudeLocalPassive, identity, ClaudeUsageSchedule{crossedReset: crossedReset})
+			out, err := s.Store.commitClaudeLocal(ctx, c, current.Generation, &windows, ClaudeLocalPassive, identity, ClaudeUsageSchedule{crossedReset: crossedReset})
 			if err != nil || out != WriteCommitted {
 				return false, nil
 			}
@@ -518,7 +518,11 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 			advanced = fetchedAt.After(windows.windows[0].ObservedAt)
 		}
 		if advanced {
-			updated = after.localWindows(after.identity(g.root, s.now()).claude)
+			// A file without an account comparison cannot supersede valid
+			// prose. Keep the ordinary parse and success/backoff path.
+			if comparison := after.identity(g.root, s.now()).claude; comparison != nil {
+				updated = after.localWindows(comparison)
+			}
 		}
 	}
 	if ranUsage && len(updated.windows) == 0 && s.ProbeClaudeProse == nil {

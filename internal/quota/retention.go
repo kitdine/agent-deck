@@ -174,6 +174,20 @@ func (e *observationEvidence) orderAfterFailure(ctx context.Context, q quotaSQL,
 		}
 		laterCycle = wall.Equal(boundary.Wall) && e.Cycle > cycle
 	}
+	if e.Client == ClientClaude && e.Generation > 0 && !boundary.valid() {
+		// Before the first replacement, only suspended rows may know the
+		// monotonic stamp. Record the verdict against that same boundary.
+		saved, err := loadSuspendedDisplay(ctx, q, e.Client, e.Generation)
+		if err != nil {
+			return err
+		}
+		for _, sw := range saved.windows {
+			b := sw.Evidence.Boundary
+			if b.valid() && !b.Wall.Before(boundary.Wall) {
+				boundary = b
+			}
+		}
+	}
 	if boundary.Wall.IsZero() {
 		return nil
 	}
@@ -250,7 +264,7 @@ func failureBoundary(entries map[string]observationEvidence, epoch int64, client
 			if b.after(boundary) {
 				boundary = b
 			}
-		} else if b.Wall.After(boundary.Wall) {
+		} else if b.Wall.After(boundary.Wall) || b.Wall.Equal(boundary.Wall) && b.valid() && !boundary.valid() {
 			boundary = b
 		}
 	}

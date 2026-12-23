@@ -30,12 +30,20 @@ func (s *Store) commitClaudeUsage(ctx context.Context, cycle RefreshCycle, expec
 				return false, err
 			}
 		}
+		stamp, _ := refreshBootStamp()
+		frame, err := newClaudeFrame(ctx, conn, expected, ObservationClock{cycle.at, stamp}, 0)
+		if err != nil {
+			return false, err
+		}
 		for _, window := range usage.Windows {
 			window.Client, window.Source, window.ObservedAt = ClientClaude, SourceClaudeProse, cycle.at
 			window.AccountEvidence = 0
-			if _, _, _, err := writeQuotaWindow(ctx, conn, window, expected, cycle.seq); err != nil {
+			if _, _, _, err := frame.write(ctx, conn, window, cycle.seq); err != nil {
 				return false, err
 			}
+		}
+		if err := frame.finish(ctx, conn, cycle.at, usage.reportedWindowKeys()); err != nil {
+			return false, err
 		}
 		if err := pruneClaudeModelWindows(ctx, conn, cycle.at, usage.reportedWindowKeys()); err != nil {
 			return false, err
@@ -112,6 +120,9 @@ func (s *Store) CommitClaudeUsageFailure(ctx context.Context, cycle RefreshCycle
 	return s.cycleWrite(ctx, cycle, func(ctx context.Context, conn *sql.Conn) (bool, error) {
 		state, seq, err := readClaudeContext(ctx, conn)
 		if err != nil || expected != state.Generation || cycle.seq < seq {
+			return false, err
+		}
+		if err = bindSuspendedClaudeFailure(ctx, conn, expected, boundary); err != nil {
 			return false, err
 		}
 		err = bindRetentionFailure(ctx, conn, ClientClaude, expected, boundary)
@@ -192,6 +203,18 @@ func (s *Store) RecordStatusLineCapture(ctx context.Context, entryAt time.Time, 
 		if err != nil {
 			return false, err
 		}
+		// The command checks eligibility after chaining. Consent can still
+		// be revoked while the capture waits for this writer.
+		var consent string
+		err = conn.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", settingStatusLineConsent).Scan(&consent)
+		if err == nil {
+			enabled, err := ParseSwitch(consent)
+			if err != nil || !enabled {
+				return false, err
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
 		switch state.Gate {
 		case CaptureOpenInitial:
 		case CaptureOpen:
@@ -210,18 +233,36 @@ func (s *Store) RecordStatusLineCapture(ctx context.Context, entryAt time.Time, 
 		if err != nil {
 			return false, err
 		}
+		clock := ObservationClock{Wall: entryAt}
+		if stamp != nil {
+			clock.Stamp = *stamp
+		}
+		frame, err := newClaudeFrame(ctx, conn, state.Generation, clock, evidence)
+		if err != nil {
+			return false, err
+		}
+		// The captured comparison proves this frame's binding even when
+		// the login is stale. Display still requires a current matching login.
+		if frame.modern && evidence == 1 && !frame.evidence.Proof.current(entryAt) {
+			frame.deferredBinding = hex.EncodeToString(comparison.keyID[:]) + ":" + hex.EncodeToString(comparison.correlation[:])
+		}
 		changed := false
 		for _, window := range windows {
 			window.Client, window.Source, window.ObservedAt = ClientClaude, SourceClaudeStatusLine, entryAt
 			window.AccountEvidence = evidence
-			accepted, _, _, err := writeQuotaWindow(ctx, conn, window, state.Generation, 0)
+			accepted, _, _, err := frame.write(ctx, conn, window, 0)
 			if err != nil {
 				return false, err
 			}
 			changed = changed || accepted
 		}
 		if changed {
-			err = resetClaudeIdleSchedule(ctx, conn, before, false)
+			if err = frame.finish(ctx, conn, entryAt, nil); err == nil {
+				err = resetClaudeIdleSchedule(ctx, conn, before, false)
+			}
+			if err == nil {
+				err = replanClaude(ctx, conn, entryAt)
+			}
 		}
 		return changed, err
 	})

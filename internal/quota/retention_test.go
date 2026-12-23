@@ -323,16 +323,16 @@ func TestQuotaCodexLegacyZeroRejection(t *testing.T) {
  VALUES('codex',?,'primary','codex_app_server',?,0,300,'','',82,'','',0)`, digest, timeValue(r.base)); err != nil {
 				t.Fatal(err)
 			}
-			read := func(count int, rejected bool) {
+			read := func(count int, rejected bool, through CycleSeq) {
 				t.Helper()
 				got, err := readQuota(r.s.db, r.ctx, func(q *SnapshotReader) (RetentionProjection, error) {
 					return q.DesktopRetention(r.ctx, "", ClientCodex, r.on("A", 2*time.Minute), 5*time.Minute)
 				})
-				if err != nil || len(got.Windows) != count || got.HasRejection != rejected || got.RejectedThrough != 0 {
+				if err != nil || len(got.Windows) != count || got.HasRejection != rejected || got.RejectedThrough != through {
 					t.Fatal(got, err)
 				}
 			}
-			read(1, false)
+			read(1, false, 0)
 			r.start(time.Minute)
 			result := CodexCycleResult{Identity: &IdentityObservation{State: IdentityIdentified, Display: IdentityDisplay{EmailMasked: "b***b@example.test"}}, proof: codexAssociationProof{identityDigest: accountDigest(ClientCodex, "B")}}
 			if failed {
@@ -340,7 +340,25 @@ func TestQuotaCodexLegacyZeroRejection(t *testing.T) {
 			}
 			out, err := r.s.CommitCodexCycle(r.ctx, r.cycle, result, time.Time{}, time.Time{})
 			requireQuotaOutcome(t, out, err, WriteCommitted)
-			read(0, true)
+			read(0, true, 0)
+			r.start(2 * time.Minute)
+			result.Failure = nil
+			result.Usage = &CodexResult{AccountID: "B", Windows: []Observation{{WindowKey: "primary", WindowMinutes: 300, UsedPercent: 9}}}
+			result.proof.matched = true
+			out, err = r.s.CommitCodexCycle(r.ctx, r.cycle, result, time.Time{}, time.Time{})
+			requireQuotaOutcome(t, out, err, WriteCommitted)
+			var prior CycleSeq
+			if failed {
+				prior = r.cycle.seq - 1
+			}
+			read(1, true, prior)
+			success := r.cycle.seq
+			r.start(3 * time.Minute)
+			result.Usage = nil
+			result.proof = codexAssociationProof{identityDigest: accountDigest(ClientCodex, "C")}
+			out, err = r.s.CommitCodexCycle(r.ctx, r.cycle, result, time.Time{}, time.Time{})
+			requireQuotaOutcome(t, out, err, WriteCommitted)
+			read(0, true, success)
 		})
 	}
 }

@@ -316,21 +316,21 @@ func TestQuotaCommandLocalProjectionPrunesLikeRefresh(t *testing.T) {
 	seedQuotaCLIBaseline(t, home, state, login)
 	core := openQuotaCLIRepairFixture(t, state)
 	recordQuotaCLIStoredWindow(t, core, "14:27:30")
-	for _, model := range []struct {
-		key, observed string
-		order, proof  int
-	}{
-		{"removed", "14:28:30", 3, 0},
-		{"newer", "14:29:00", 8, 1},
-	} {
-		accepted, _, _, err := quota.NewStore(core.DB).Record(t.Context(), quota.Observation{
-			Client: quota.ClientClaude, WindowKey: "seven_day_model:" + model.key,
-			Source: quota.SourceClaudeStatusLine, ObservedAt: quotaFixtureTime(t, model.observed),
-			VendorOrder: model.order, WindowMinutes: 10080, UsedPercent: 10, AccountEvidence: model.proof,
-		})
-		if err != nil || !accepted {
-			t.Fatalf("seed model %s: accepted=%v err=%v", model.key, accepted, err)
-		}
+	accepted, _, _, err := quota.NewStore(core.DB).Record(t.Context(), quota.Observation{
+		Client: quota.ClientClaude, WindowKey: "seven_day_model:removed", Source: quota.SourceClaudeStatusLine,
+		ObservedAt: quotaFixtureTime(t, "14:28:30"), VendorOrder: 3, WindowMinutes: 10080, UsedPercent: 10,
+	})
+	if err != nil || !accepted {
+		t.Fatalf("seed unclassified model: accepted=%v err=%v", accepted, err)
+	}
+	// A newer sibling must have its own direct proof. Admit it through the
+	// protected file writer, keeping the other listed model unclassified.
+	writeQuotaCLIRawConfig(t, home, fmt.Sprintf(`{"oauthAccount":{"accountUuid":%q,"emailAddress":"%s@example.test","organizationUuid":"fixture-%s"},
+ "cachedUsageUtilization":{"accountUuid":%q,"fetchedAtMs":%d,"utilization":{"limits":[
+ {"kind":"weekly_scoped","scope":{"model":{"display_name":"Removed"}}},
+ {"kind":"weekly_scoped","scope":{"model":{"display_name":"Newer"}},"percent":10}]}}}`, login, login, login, login, quotaFixtureTime(t, "14:29:00").UnixMilli()))
+	if _, stderr, exit := runRouteCommand(t, "--state-dir", state, "--format", "json", "desktop", "quota-refresh", "--local-only"); exit != 0 || stderr != "" {
+		t.Fatal(exit, stderr)
 	}
 	if _, err := core.DB.Exec(`UPDATE quota_windows_v2 SET observed_reset_at='2026-08-18T14:27:00Z'
 		WHERE client='claude' AND window_key='five_hour'`); err != nil {
@@ -342,7 +342,7 @@ func TestQuotaCommandLocalProjectionPrunesLikeRefresh(t *testing.T) {
 			login, login, login, login, quotaFixtureTime(t, "14:28:30").UnixMilli(), limits)
 		writeQuotaCLIRawConfig(t, home, payload)
 		got := readQuotaClaudeClient(t, state)
-		assertQuotaCLIWindowKeys(t, got, "five_hour", "seven_day_model:removed", "seven_day_model:newer")
+		assertQuotaCLIWindowKeys(t, got, "five_hour", "seven_day_model:newer", "seven_day_model:removed")
 		if got.AttributionConfirmed {
 			t.Fatal("an omitted or null limits listing removed the unconfirmed model evidence")
 		}
@@ -368,19 +368,26 @@ func TestQuotaCommandLocalProjectionPrunesLikeRefresh(t *testing.T) {
 	if exit != 0 || stderr != "" {
 		t.Fatalf("local refresh: exit=%d stderr=%q", exit, stderr)
 	}
-	refreshed, err := (desktop.Service{}).BuildSubscription(t.Context(), core, time.Time{})
+	var observed string
+	if err := core.DB.QueryRow("SELECT success_observed_at FROM quota_identities WHERE client='claude'").Scan(&observed); err != nil {
+		t.Fatal(err)
+	}
+	now, err := time.Parse(time.RFC3339Nano, observed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshed, err := (desktop.Service{Home: home, StateRoot: state}).BuildSubscription(t.Context(), core, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := refreshed.Clients[0]
-	// The desktop cannot name a card with an unclassified sibling. The
-	// public command still uses its original account_evidence contract.
+	// All remaining windows now have independent direct evidence.
 	stored, err := (desktop.Service{}).BuildQuotaCommandSubscription(t.Context(), core, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(got.Windows, want.Windows) || !reflect.DeepEqual(got.ObservedResetAt, want.ObservedResetAt) ||
-		want.AttributionConfirmed || want.Identity != nil || got.AttributionConfirmed != stored.Clients[0].AttributionConfirmed {
+		!want.AttributionConfirmed || want.Identity == nil || want.Presentation == nil || !want.Presentation.Confirmed || got.AttributionConfirmed != stored.Clients[0].AttributionConfirmed {
 		t.Fatalf("read-only windows, reset and attribution differ from local refresh: got %+v, want %+v", got, want)
 	}
 }
