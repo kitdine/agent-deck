@@ -39,7 +39,7 @@ CLI 不提供更新命令，也没有新的终端输出（[需求](requirements.
 | 2. `sparkle-integration` | [x] | [x] |
 | 3. `update-menu-entry` | [x] | [x] |
 | 4. `update-settings-group` | [x] | [x] |
-| 5. `release-packaging` | [ ] | [ ] |
+| 5. `release-packaging` | [x] | [x] |
 | 6. `appcast-publishing` | [x] | [x] |
 | 7. `cask-auto-updates` | [x] | [x] |
 | 8. `update-acceptance` | [ ] | [ ] |
