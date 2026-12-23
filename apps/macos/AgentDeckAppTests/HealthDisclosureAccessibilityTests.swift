@@ -99,7 +99,7 @@ final class HealthDisclosureAccessibilityTests: XCTestCase {
 		}
 	}
 
-	func testAdjacentExpandedRowsLeaveSpaceOnBothSidesOfSecondTitleAt280Points() throws {
+	func testAdjacentExpandedRowsLeaveSpaceOnBothSidesOfSecondTitleAt420Points() throws {
 		for language in Self.languages {
 			setenv("AGENTDECK_TEST_LOCALE", language, 1)
 			let lock = HealthCheckRow(id: "lock", name: t(DesktopCopy.healthCheckNameKeys["state_lock"]!),
@@ -114,7 +114,7 @@ final class HealthDisclosureAccessibilityTests: XCTestCase {
 				HealthCheckRowView(row: lock).healthRowSeparator()
 				HealthCheckRowView(row: extensionRow)
 			}
-			.frame(width: 280)
+			.frame(width: 420)
 			.foregroundStyle(.black)
 			.background(.white)
 			.environment(\.colorScheme, .light)

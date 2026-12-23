@@ -272,6 +272,31 @@ enum AgentDeckMain {
 	}
 }
 
+extension DesktopRefreshPeriodicDriver {
+	convenience init(coordinator: DesktopRefreshCoordinator) {
+		self.init { [weak coordinator] in
+			await coordinator?.requestQuotaRefresh(manual: false)
+		}
+	}
+
+	func runQuotaSchedule(sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+		preferences: () -> DesktopPreferences?) async {
+		while !Task.isCancelled {
+			do { try await sleep(Self.evaluatorInterval) }
+			catch { return }
+			guard let preferences = preferences() else { return }
+			let enabled = preferences.quotaProbeEnabled
+			await tick(quotaEnabled: enabled)
+		}
+	}
+}
+
+extension MenuBarViewModel {
+	@objc func keyboardRefresh() {
+		refreshFromKeyboard()
+	}
+}
+
 @MainActor
 final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 	private let preferences: DesktopPreferences
@@ -397,9 +422,6 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			widgetSessionScopeCollector: WidgetSessionScopeBatchCollector(reader: runner),
 			wallNow: now
 		)
-		let periodicDriver = DesktopRefreshPeriodicDriver { [weak coordinator] in
-			await coordinator?.requestQuotaRefresh(manual: false)
-		}
 		let switchController = SwitchController(transport: runner, refreshCoordinator: coordinator)
 		let quotaSettings = QuotaSettingsController(
 			preferences: preferences,
@@ -410,7 +432,7 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			}
 		)
 		self.preferences = preferences
-		self.periodicDriver = periodicDriver
+		self.periodicDriver = DesktopRefreshPeriodicDriver(coordinator: coordinator)
 		self.automaticRefreshEnabled = automaticRefreshEnabled
 		self.sourceHome = sourceHome
 		self.helperRunner = runner
@@ -565,8 +587,8 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		let settings = NSMenuItem(title: t(DesktopCopy.menuSettings), action: #selector(openSettings), keyEquivalent: ",")
 		settings.target = self
 		appMenu.addItem(settings)
-		let refresh = NSMenuItem(title: t(DesktopCopy.keyboardRefreshAction), action: #selector(keyboardRefresh), keyEquivalent: "r")
-		refresh.target = self
+		let refresh = NSMenuItem(title: t(DesktopCopy.keyboardRefreshAction), action: #selector(MenuBarViewModel.keyboardRefresh), keyEquivalent: "r")
+		refresh.target = model
 		appMenu.addItem(refresh)
 		appMenu.addItem(.separator())
 		appMenu.addItem(withTitle: t(DesktopCopy.menuQuit), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -577,10 +599,6 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 
 	@objc private func openSettings() {
 		settingsController.show()
-	}
-
-	@objc private func keyboardRefresh() {
-		model.refreshFromKeyboard()
 	}
 
 	/// Wake asks automatic updates for one finite reconciliation (a no-op
@@ -606,20 +624,9 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		}
 		claudeQuotaWatcher = watcher
 		updateClaudeQuotaWatcher()
-		quotaSchedule = Task { [weak self] in
-			while !Task.isCancelled {
-				do { try await Task.sleep(for: DesktopRefreshPeriodicDriver.evaluatorInterval) }
-				catch { return }
-				guard let self else { return }
-				// Codex PR #5 twelfth review, P1: this tick is this app's only
-				// recurring caller into the quota probe itself, not merely alert
-				// evaluation -- gating it on alerts too meant a user with reading
-				// on but alerts off (both defaults: alerts starts off) never got a
-				// single background probe after startup. The helper already no-ops
-				// alert delivery on its own when alerts are disabled; gate this
-				// call on reading alone.
-				await self.periodicDriver.tick(quotaEnabled: self.preferences.quotaProbeEnabled)
-			}
+		quotaSchedule = Task { [weak self, periodicDriver] in
+			// Reading alone gates the probe, even when alert delivery is disabled.
+			await periodicDriver.runQuotaSchedule { self?.preferences }
 		}
 	}
 

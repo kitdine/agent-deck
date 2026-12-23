@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { MENUBAR_CASES, menubarCase, caseQuery } from "./menubarCases.js";
 import { LARGE, MAX_FONT, MIN_FONT, edgeGap, groupHeight, lendQuotaBlockHeight, solveQuotaBlocks, solveQuotaLayout } from "./quotaLayout.js";
 
 // 量字宽用一个与字号成正比的假量具：这些测试只管版式规则，不管某个字体的实际字宽。
@@ -276,4 +278,41 @@ test("Codex and Claude follow the same rule", () => {
       assert.equal(codex.percentFont, claude.percentFont);
     }
   }
+});
+
+test("菜单栏现行目录与说明一致，只提供 420 pt", () => {
+  const ids = new Set(MENUBAR_CASES.map(({ id }) => id));
+  assert.equal(ids.size, MENUBAR_CASES.length);
+  for (const item of MENUBAR_CASES) {
+    assert.doesNotMatch(item.id + item.title, /280|窄面板/);
+    assert.equal(item.q.width, undefined, item.id);
+  }
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const table = readme.split("<!-- menubar-cases:start -->")[1].split("<!-- menubar-cases:end -->")[0];
+  const expand = (id) => {
+    const group = id.match(/\{([^}]*)\}/);
+    return group ? group[1].split(",").flatMap((part) => expand(id.replace(group[0], part))) : [id];
+  };
+  const listed = [...table.matchAll(/\x60([a-z]+-[a-z0-9{},-]+)\x60/g)].flatMap(([, id]) => expand(id));
+  assert.deepEqual(new Set(listed), ids);
+});
+
+test("旧菜单栏链接保留长名、确认、重试、健康和滚动操作", () => {
+  for (const [old, current] of [
+    ["breakdown-280-long", "breakdown-models-long"],
+    ["provider-switch-confirm-280-light-en", "provider-switch-confirm-420-light-en"],
+    ["sessions-failed-280", "sessions-failed"],
+    ["health-price-stale-en-280", "health-price-stale-en"],
+    ["sessions-detail-scroll-280-after", "sessions-detail-scroll-after"],
+    ["quota-280-light-en", "quota-light-en"],
+  ]) {
+    assert.equal(menubarCase(old)?.id, current);
+  }
+  const legacy = { id: "history-preparation-picker", q: { width: "280", lang: "en" } };
+  assert.equal(new URLSearchParams(caseQuery(legacy)).get("width"), "420");
+  const overlay = menubarCase("reset-280-over");
+  assert.equal(overlay.id, "reset-overlay");
+  assert.equal(overlay.viewportWidth, 460);
+  assert.equal(overlay.q.flyout, "codex");
+  assert.equal(new URLSearchParams(caseQuery(overlay)).get("width"), "420");
 });

@@ -49,17 +49,12 @@ const widgetClientsFor = (params) => params.has("agy") ? [...WIDGET_CLIENTS, "an
 // 的规则等于没有被评审过。这个轴让三种锚点都能看见。
 const ANCHORS = ["left", "center", "right"];
 
-// 面板的两个宽度：420 是常规宽度，280 是实现里 AGENTDECK_TEST_WIDTH 的窄边界。
-// 有了它，「这一行在窄边界会不会被截断」才是标本阶段能判定的问题，而不是留给真机。
-const WIDTHS = ["420", "280"];
-
 // 原型舞台自己的控制条，不属于产品界面：切语言、切外观、切数据状态。
 export function useStagePrefs() {
   const params = new URLSearchParams(window.location.search);
   const [lang, setLang] = useState(params.get("lang") === "en" ? "en" : "zh");
   const [theme, setTheme] = useState(params.get("theme") === "light" ? "light" : "dark");
   const [state, setState] = useState(STATES.includes(params.get("state")) ? params.get("state") : "normal");
-  const [width, setWidth] = useState(WIDTHS.includes(params.get("width")) ? params.get("width") : "420");
   const [quota, setQuota] = useState(QUOTAS.includes(params.get("quota")) ? params.get("quota") : "normal");
   const [money, setMoney] = useState(MONEY_SCENARIOS.includes(params.get("money")) ? params.get("money") : "normal");
   const [refresh, setRefresh] = useState(REFRESHES.includes(params.get("refresh")) ? params.get("refresh") : "idle");
@@ -75,7 +70,7 @@ export function useStagePrefs() {
     document.documentElement.setAttribute("lang", lang === "zh" ? "zh-Hans" : "en");
   }, [theme, lang]);
 
-  return { lang, setLang, theme, setTheme, state, setState, width, setWidth, quota, setQuota, money, setMoney, refresh, setRefresh, health, setHealth, widgetRefresh, setWidgetRefresh, widgetClient, setWidgetClient, anchor, setAnchor };
+  return { lang, setLang, theme, setTheme, state, setState, quota, setQuota, money, setMoney, refresh, setRefresh, health, setHealth, widgetRefresh, setWidgetRefresh, widgetClient, setWidgetClient, anchor, setAnchor };
 }
 
 function Group({ label, value, options, onChange, axis }) {
@@ -99,8 +94,8 @@ function Group({ label, value, options, onChange, axis }) {
   );
 }
 
-export function StageControls({ prefs, showState = true, showWidth = true, showQuota = true, showMoney = false, showRefresh = false, showHealth = false, showWidgetRefresh = false, showWidgetClient = false, showAnchor = false }) {
-  const { lang, setLang, theme, setTheme, state, setState, width, setWidth, quota, setQuota, money, setMoney, refresh, setRefresh, health, setHealth, widgetRefresh, setWidgetRefresh, widgetClient, setWidgetClient, anchor, setAnchor } = prefs;
+export function StageControls({ prefs, showState = true, showQuota = true, showMoney = false, showRefresh = false, showHealth = false, showWidgetRefresh = false, showWidgetClient = false, showAnchor = false }) {
+  const { lang, setLang, theme, setTheme, state, setState, quota, setQuota, money, setMoney, refresh, setRefresh, health, setHealth, widgetRefresh, setWidgetRefresh, widgetClient, setWidgetClient, anchor, setAnchor } = prefs;
   const dict = catalogs[lang];
   const surface = new URLSearchParams(window.location.search).get("surface");
   const link = (target, text) => {
@@ -196,14 +191,6 @@ export function StageControls({ prefs, showState = true, showWidth = true, showQ
             onChange={setAnchor}
           />
         )}
-        {showWidth && (
-          <Group
-            label={dict.states.width}
-            value={width}
-            options={WIDTHS.map((key) => [key, `${key} pt`])}
-            onChange={setWidth}
-          />
-        )}
         <Group
           label={dict.states.theme}
           value={theme}
@@ -228,4 +215,4 @@ export function StageControls({ prefs, showState = true, showWidth = true, showQ
   );
 }
 
-export { HEALTH_RECOVERY_STATES, STATES, WIDTHS };
+export { HEALTH_RECOVERY_STATES, STATES };
