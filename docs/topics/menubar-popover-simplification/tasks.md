@@ -25,7 +25,7 @@ updated: 2026-12-19
 | 2. `fixed-native-width` | [x] | [x] |
 | 3. `health-only-footer` | [x] | [x] |
 | 4. `refresh-entry-regression` | [x] | [x] |
-| 5. `native-acceptance` | [ ] | [ ] |
+| 5. `native-acceptance` | [x] | [x] |
 
 ## 顺序与文件交接
 
@@ -85,17 +85,42 @@ t5_xctest AgentDeckAppTests/MenuBarChromeTests AgentDeckAppTests/ProviderSwitchP
 ### 5. `native-acceptance`
 
 - **依赖与范围。** 任务 1–4 及适用独立评审。证据归本专题任务评审记录，依据 [UX](ux/menubar.md) 与 [需求](requirements.md) 的矩阵。验收用私有物理临时 HOME、合成快照、独立测试偏好套件及独立签名验收 bundle。记录候选标识、隔离输入、状态与结果。只操作本轮启动的应用。
-- **A9 可复现输入与测点。** 任务 2、3 在以下原生选择器中落地真实 `NSPopover` 注入宿主的两项测试。每次分别读取 `NSPopover.contentSize.width` 与承载的 SwiftUI 根/同窗子页布局宽度，以 420 pt 为准，允许仅边框装饰造成的外窗差异；每个矩阵单元记录两个读数及截图。
+- **A9 可复现输入与测点。** 以下选择器分别覆盖真实 `NSPopover`、单独渲染的视图及视图模型。A9 仍按中英文 × 浅深色四组逐格验收长名称、刷新失败且保留读数、首次读取失败、额度缺失及 Health 提醒；以指针进入、展示确认、取消、返回、查看 Health 和重试，核对原面板、客户端、期间及滚动位置恢复，时间、重试、额度提示、Health 可见，失败态没有摘要。每格分别读取 `NSPopover.contentSize.width` 与承载的 SwiftUI 根/同窗子页布局宽度，以 420 pt 为准，允许仅边框装饰造成的外窗差异，并记录两个读数及截图。独立用例的局部断言按下表记录。
 
 | 隔离入口 | 输入与动作 | 应留证据 |
 | --- | --- | --- |
-| `ProviderSwitchPopoverTests/testFreshAndLegacyInputsKeep420PointPopover` | A 组唯一路径且空偏好套件，清除旧宽度环境输入，注入合成正常快照。B 组独立套件，提前写入 `desktop.menuBarValue=tokens`、`desktop.menuBarScope=followPanel`、`desktop.periodicRefresh=false`，在创建首个原生宿主前设 `AGENTDECK_TEST_WIDTH=280`。每组打开 popover、进入 Provider 页和 Health 并返回、关闭后重开。 | 首开、重开、各子页均 420；无旧摘要或模式；B 组首开前与重开后的三个键和值完全匹配。退出测试恢复原环境变量。 |
-| `ProviderSwitchPopoverTests/test420PointPopoverLanguageAppearanceAndFailureMatrix` | 使用 `AGENTDECK_TEST_LOCALE` 的 `en`、`zh-Hans` 与 `AGENTDECK_TEST_APPEARANCE` 的 `light`、`dark` 四组。逐组用 `makeModel` 注入独立 host、switch transport 和窗口，复用长 Provider 与长凭据的切换夹具，再分别注入刷新失败（已有读数保留）、首次读取失败、额度缺失、以及有 Health 提醒的快照。以指针进入、确认展示、取消、返回、查看 Health、重试。 | 每组确认长名可读、动作可达，返回恢复原面板/筛选/滚动，时间、重试、额度提示及 Health 可见，失败态无摘要。依据触发路径记录合成调用。 |
+| `ProviderSwitchPopoverTests/testFixedWidthOnOpenAndReopenPreservesPreferencesWithAndWithoutLegacy280` | 两个独立偏好套件分别清除或设置 `AGENTDECK_TEST_WIDTH=280`，均预置 `desktop.menuBarValue=tokens`、`desktop.menuBarScope=followPanel`、`desktop.periodicRefresh=false` 及三项额度偏好，注入合成正常快照。每组首开和重开均进入 Health 与 Provider 页再返回。 | 同格核对 NSPopover 内容宽度、承载视图、SwiftUI 根及当前页视口均为 420，首开、切页、返回及重开都留图并直接断言无摘要。预置偏好域保持相符，退出恢复环境变量。 |
+| `ProviderSwitchPopoverTests/testProductionLayoutAndRouteLabelsAt420AcrossLanguagesAndAppearances` | 用 `AGENTDECK_TEST_LOCALE` 的 `en`、`zh-Hans` 与 `AGENTDECK_TEST_APPEARANCE` 的 `light`、`dark` 四组注入正常快照。打开 Health 并返回，再打开 Provider 页、选中 Codex 候选并显示确认。 | 四组的主面板、Health 与 Provider 确认页同窗，内容、根及页宽均为 420，逐格留图。检查无摘要、健康态无告警点，以及当前路由、凭据及连接方式。 |
+| `ProviderSwitchPopoverTests/testLongProviderAndCredentialRemainReadableWithoutFooterSummary` | 选择长 Provider 与长凭据，确认后注入切换失败，关闭失败提示并返回。 | 核对完整名称在确认与失败详情换行、相应操作可达、返回后没有摘要。 |
+| `ProviderSwitchPopoverTests/testKeyboardInActiveProductionPopover` | 在测试弹窗内以 Escape 取消待确认切换，再以 Escape 返回主面板。 | 取消清除待确认目标，返回仍保留 popover，未发出切换写入。 |
+| `ProviderSwitchPopoverTests/testPendingReopenAndAcceptedReadbackKeepExactClaudeTarget` | 在 Codex、Breakdown、7 天及 Health 上下文里切换 Claude，等待读回后从 Picker 返回。 | 核对恢复的客户端、面板、期间和 Health 状态，以及实际记录的切换目标和刷新次数。 |
+| `ProviderSwitchPopoverTests/testWarningHealthAndMultipleTargetsSurvivePickerReturn` | 注入 Health 告警与多目标候选，打开详情、进入 Provider 页浏览目标后返回。 | 主面板和返回后的 Health 详情均保留告警点，详情仍可关闭，页脚无摘要。 |
+| `MenuBarChromeTests/testRefreshFailureAndFirstUseRenderAt420PointsInBothLanguagesAndThemes`、`MenuBarViewModelTests/testRetainedSnapshotIsShownWhenRefreshTimesOut`、`MenuBarViewModelTests/testRefreshPresentationMatrixKeepsAgeAttemptAndPublicationIndependent` | 分别注入已有读数时的刷新失败和首次读取失败。渲染测试使用英文浅色、简中深色两组，视图模型另验失败状态。 | 保留两组 420 pt 视图截图；断言有旧读数时保留读数和时间、有重试提示，首次失败显示独立错误态且没有成功数据时间。 |
+| `ProviderSwitchPopoverTests/testTypedFailureRetryAndFailedReadbackKeepTrustedRoute` | Provider 切换失败后重试，再注入读回失败。 | 仍显示已确认路由、上次读取和刷新失败提示；返回后没有摘要。记录重试目标及读回次数断言。 |
+| `MenuBarChromeTests/testMissingFailureAndAttributionRowsAreQuietInBothClients` | 单独渲染 420 pt 额度区域，覆盖 Codex、Claude 的额度缺失及读失败等状态，遍历中英文、浅深色。 | 核对额度卡缺失及失败提示。 |
+| `ProviderSwitchPopoverTests/testOpenBrowseAndReturnDoNotRequestDataOrQuota`、`MenuBarChromeTests/testKeyboardAndNativeRefreshActionsKeepTheirQuotaAuthorityOnRetry` | 浏览双端 Provider、进入及离开 Health 并重开；另用独立键盘入口、刷新控件的程序化动作和指针动作触发失败与重试。 | 核对浏览及重开不追加数据或额度请求；按触发路径记录实际合成调用及重试按钮状态。 |
+| `ProviderSwitchPopoverTests/testEmptyPreferencesFirstOpenMeasuresMainProviderAndHealth` | UUID 空偏好套件首开，访问 Provider 与 Health。 | 同格核对主面板与两个同窗子页的内容和布局宽度，直接断言无摘要并留图。 |
+| `ProviderSwitchPopoverTests/testFailureQuotaHealthAndLongNamesAcrossLanguagesAndAppearances` | 在真实弹窗分别注入长名称、首次失败、保留读数的刷新失败、额度缺失及 Health 告警，遍历中英文与浅深色。 | 确认及失败详情的长名称换行和操作可达，刷新失败保留读数和时间，首次失败显示独立提示，额度缺失与告警可见，失败格无摘要。逐格记录宽度与截图。 |
+| `ProviderSwitchPopoverTests/testPointerCancelReturnRestoresFiltersAndScrollThenOpensHealthAndRetries` | 向测试弹窗投递进程内左键事件，进入 Provider、选择候选、取消、返回、查看 Health 并重试刷新。 | 核对取消无切换写入、原面板及筛选与实际滚动位置保持、Health 与刷新可达。关键页面同窗、同格测宽并留图。 |
 | 独立签名验收 App | `run-macos-acceptance-app.sh` 使用唯一后缀创建独立签名 Debug App 与新的空 HOME。以空域运行，点击真实状态栏图标并重开，核对窗口宽度、启动及可用入口空态、无宽度选项和无摘要。正常退出后，在四个独立私有 HOME 上用下列 `open -n --env` 明确传入语言、外观及需要的旧宽度输入。验证原生呈现与启动边界。 | 记录签名 bundle 后缀、当次 HOME 标识、语言与模式、首开/重开宽度及空态画面。有长名称、操作失败或额度快照的可复现场景由注入宿主覆盖。空态结果单独记录。 |
 
 ```bash
-t5_xctest AgentDeckAppTests/ProviderSwitchPopoverTests/testFreshAndLegacyInputsKeep420PointPopover \
-  AgentDeckAppTests/ProviderSwitchPopoverTests/test420PointPopoverLanguageAppearanceAndFailureMatrix
+t5_xctest AgentDeckAppTests/ProviderSwitchPopoverTests/testFixedWidthOnOpenAndReopenPreservesPreferencesWithAndWithoutLegacy280 \
+  AgentDeckAppTests/ProviderSwitchPopoverTests/testProductionLayoutAndRouteLabelsAt420AcrossLanguagesAndAppearances \
+  AgentDeckAppTests/ProviderSwitchPopoverTests/testLongProviderAndCredentialRemainReadableWithoutFooterSummary \
+  AgentDeckAppTests/ProviderSwitchPopoverTests/testKeyboardInActiveProductionPopover \
+  AgentDeckAppTests/ProviderSwitchPopoverTests/testPendingReopenAndAcceptedReadbackKeepExactClaudeTarget \
+  AgentDeckAppTests/ProviderSwitchPopoverTests/testWarningHealthAndMultipleTargetsSurvivePickerReturn \
+  AgentDeckAppTests/MenuBarChromeTests/testRefreshFailureAndFirstUseRenderAt420PointsInBothLanguagesAndThemes \
+  AgentDeckAppTests/MenuBarViewModelTests/testRetainedSnapshotIsShownWhenRefreshTimesOut \
+  AgentDeckAppTests/MenuBarViewModelTests/testRefreshPresentationMatrixKeepsAgeAttemptAndPublicationIndependent \
+  AgentDeckAppTests/ProviderSwitchPopoverTests/testTypedFailureRetryAndFailedReadbackKeepTrustedRoute \
+  AgentDeckAppTests/MenuBarChromeTests/testMissingFailureAndAttributionRowsAreQuietInBothClients \
+  AgentDeckAppTests/ProviderSwitchPopoverTests/testOpenBrowseAndReturnDoNotRequestDataOrQuota \
+  AgentDeckAppTests/MenuBarChromeTests/testKeyboardAndNativeRefreshActionsKeepTheirQuotaAuthorityOnRetry \
+  AgentDeckAppTests/ProviderSwitchPopoverTests/testEmptyPreferencesFirstOpenMeasuresMainProviderAndHealth \
+  AgentDeckAppTests/ProviderSwitchPopoverTests/testFailureQuotaHealthAndLongNamesAcrossLanguagesAndAppearances \
+  AgentDeckAppTests/ProviderSwitchPopoverTests/testPointerCancelReturnRestoresFiltersAndScrollThenOpensHealthAndRetries
 
 # 一次性启动验收副本，完成空域首开后退出该进程。
 bash scripts/run-macos-acceptance-app.sh t5popover

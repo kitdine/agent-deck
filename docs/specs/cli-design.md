@@ -849,7 +849,7 @@ exit `2` and the existing per-entry message, refused before any configuration,
 credential, or process side effect. AgentDeck creates no provider selection or
 run binding for Antigravity and stores no provider row for it; its usage is
 attributed to the built-in `official` provider (see Antigravity pricing). The
-menu-bar provider footer and switcher stay two-client.
+Provider switcher in the menu-bar header is for Codex and Claude only.
 
 Authentication is decided by which provider is selected, not by a separate
 setting. A custom provider always writes its selected credential into client
@@ -3268,9 +3268,8 @@ write action; it holds no state of its own that matters.
   Today retains its date, and the status is announced as preparation. This
   state requires the serving coverage header and no explicit usage-read
   failure. It ends when the scan stops or usable data is published.
-  Quota follows its own availability rules. The count
-  stays on one line within the status, including at 280 points. The English
-  status ends with “You can keep using AgentDeck.”
+  Quota follows its own availability rules. The file count stays together if
+  the status wraps. The English status ends with “You can keep using AgentDeck.”
   The status disappears when those historical windows are available or the
   scan completes or fails. Existing refresh failure and retry controls still
   apply. A refresh over an available set of historical windows uses the
@@ -3326,8 +3325,8 @@ write action; it holds no state of its own that matters.
   identity rules across the menu bar and Widget. See [Subscription Quota](#subscription-quota)
   and [macOS Widgets](#macos-widgets) for the size-specific Widget layouts.
   An unknown percentage keeps an empty track and `—`, and the raw
-  `remaining_amount` is never shown. Client filters list All,
-  Codex, Claude, Antigravity with full names at 280 and 420 points.
+  `remaining_amount` is never shown. The menu-bar client filter shows the full
+  names All, Codex, Claude, and Antigravity.
 - **Quota refresh triggers.** The helper's `desktop quota-refresh` has four
   priorities, lowest first: `--local-only`; no flag (periodic); hidden
   `--legacy-manual`; `--manual`, and the explicit flags are mutually exclusive.
@@ -3350,16 +3349,17 @@ write action; it holds no state of its own that matters.
   and any queued source-change full refresh follows the shared periodic quota
   gate.
 - **Menu-bar surface.** Quota, usage, breakdown, attribution, and sessions share
-  one header, a notice strip, and a footer with the published Codex and Claude
-  Provider summary and Health. The header's Provider button opens a search-first
-  page in the same popover. The page pins the selected client's current Provider and
+  one header, a notice strip, and a footer with only the Health control at the
+  right. The header's Provider button opens a search-first page in the same
+  popover. The page pins the selected client's current Provider and
   connection method, searches Provider and credential names, and separates
   available groups from unavailable options and their reasons. Returning
   restores the prior panel, client, period, Health state, and scroll position.
-  Widths are 280 and 420 points. Client and period filters govern the applicable
-  panels. Successful-data age, full-refresh attempt, and Widget publication state
-  remain independent: prior data stays visible while running or failed, and a
-  Widget publication failure never marks current menu-bar data stale or badged.
+  The popover is fixed at 420 points wide. Client and period filters govern
+  the applicable panels. Successful-data age, full-refresh attempt, and Widget
+  publication state remain independent: prior data stays visible while running
+  or failed, and a Widget publication failure never marks current menu-bar data
+  stale or badged.
   The header carries the age of the snapshot alone; past six hours it says it is
   the last one. A refresh over data already shown is a thin line under the title
   bar, drawn only once the helper has reported progress.
@@ -3422,8 +3422,8 @@ write action; it holds no state of its own that matters.
   one error notice opening Health, after offline/failing notices. It suppresses
   only `provider_unavailable` / `usage_unavailable`;
   independent warnings, including `sessions_unavailable`, remain. The
-  health-count notice remains when another check did not pass. Unavailable panel bodies,
-  Provider summary and read-only switching page name the cause. Selection,
+  health-count notice remains when another check did not pass. The bodies of
+  unavailable panels and the read-only Provider page name the cause. Selection,
   confirmation, and retry cannot write while the signal is present. Health discloses localized
   upgrade prose and, when both numbers are present, the version pair, without a
   copy button;
