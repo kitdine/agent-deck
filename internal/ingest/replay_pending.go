@@ -193,6 +193,12 @@ func CaptureUsageReplay(ctx context.Context, q replayQueryer, key sourceid.Key, 
 // CompleteUsageReplay clears only the captured generation. A session
 // request remains pending until all its known dependencies have completed.
 func CompleteUsageReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture UsageReplayCapture) error {
+	return defaultRegistry.CompleteUsageReplay(ctx, tx, key, capture)
+}
+
+// CompleteUsageReplay uses the registry that scheduled the replay to resolve
+// session dependencies before clearing the captured generation.
+func (r *Registry) CompleteUsageReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture UsageReplayCapture) error {
 	if capture.SourceGeneration != 0 {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM usage_replay_pending
 		  WHERE client=? AND domain='usage' AND target_kind='source' AND target_key=? AND generation=?`,
@@ -224,7 +230,7 @@ func CompleteUsageReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capt
 	if err != nil {
 		return err
 	}
-	deps := defaultRegistry.Dependencies(key.Client, capture.Session, DomainUsage, rows)
+	deps := r.Dependencies(key.Client, capture.Session, DomainUsage, rows)
 	if !deps.Complete || len(deps.Members) == 0 {
 		return nil
 	}
