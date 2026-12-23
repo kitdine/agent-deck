@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-23
+retired: 2026-12-23
 ---
 
 # 缺陷：Antigravity Serving 测试在高负载下出现代际校验超时
