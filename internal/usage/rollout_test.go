@@ -229,8 +229,11 @@ func TestCompressedRolloutDifferentPrefixResetsFactsAndDocuments(t *testing.T) {
 	if err != nil || changes["source_resets"] != 1 {
 		t.Fatalf("interior rewrite passed prefix validation: %v %v", changes, err)
 	}
-	if n := identityCount(t, s, `SELECT COALESCE(sum(input_tokens),0) FROM usage_events`); n != 25 {
-		t.Fatalf("replacement has %d tokens", n)
+	if n := identityCount(t, s, `SELECT COALESCE(sum(input_tokens),0) FROM usage_events`); n != 10 {
+		t.Fatalf("replacement changed confirmed usage to %d tokens", n)
+	}
+	if n := identityCount(t, s, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending'`); n != 1 {
+		t.Fatalf("replacement recorded %d unresolved candidates", n)
 	}
 	if _, err := session.Scan(ctx, index.DB, s.Home); err != nil {
 		t.Fatal(err)

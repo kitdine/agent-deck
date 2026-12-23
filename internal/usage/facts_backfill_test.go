@@ -265,7 +265,7 @@ func TestUpgradeBackfillKeepsUnprovenRequests(t *testing.T) {
 DELETE FROM usage_request_facts WHERE event_key IN (SELECT event_key FROM usage_events WHERE source_path=?)`, path)
 		identityExec(t, s, `UPDATE usage_source_files SET parser_version=8 WHERE path=?`, path)
 		changes := scanFacts(t, s)
-		if changes["replaced"] != 1 || changes["source_resets"] != 0 {
+		if changes["replaced"] != 3 || changes["updated"] != 2 || changes["source_resets"] != 0 {
 			t.Fatalf("expected one parser replay of the same generation: %v", changes)
 		}
 		if after := tableRows(t, s, duplicateRow); !reflect.DeepEqual(after, beforeCopy) {
@@ -346,11 +346,11 @@ func TestUpgradeBackfillReadsChangedSources(t *testing.T) {
 VALUES(80,'codex','official','1','2026-10-01T00:00:00Z','2026-10-01T00:09:00Z',1,'');
 INSERT INTO usage_run_bindings(event_key,run_id) SELECT event_key,80 FROM usage_events`)
 				forgetFacts(t, s, 8)
-				resets, bindings := 0, 1
+				resets, events := 0, 2
 				if change == "grown" {
 					write(first + rolloutUsage(childThread, 2, 20, "y"))
 				} else {
-					resets, bindings = 1, 0
+					resets, events = 1, 3
 					write(factsMeta(childThread, childThread) + rolloutUsage(childThread, 3, 1000, "other") + rolloutUsage(childThread, 4, 2000, "other"))
 				}
 				if changes := scanFacts(t, s); changes["source_resets"] != resets {
@@ -362,9 +362,9 @@ INSERT INTO usage_run_bindings(event_key,run_id) SELECT event_key,80 FROM usage_
 					}
 				}
 				for query, want := range map[string]int{
-					`SELECT count(*) FROM usage_events`:                                             2,
+					`SELECT count(*) FROM usage_events`:                                             events,
 					`SELECT count(*) FROM usage_request_facts`:                                      2,
-					`SELECT count(*) FROM usage_run_bindings`:                                       bindings,
+					`SELECT count(*) FROM usage_run_bindings`:                                       1,
 					fmt.Sprint(`SELECT parser_version=`, ParserVersion, ` FROM usage_source_files`): 1,
 				} {
 					if got := identityCount(t, s, query); got != want {
@@ -392,9 +392,9 @@ VALUES(80,'codex','official','1','2026-10-01T00:00:00Z','2026-10-01T00:09:00Z',1
 INSERT INTO usage_run_bindings(event_key,run_id) SELECT event_key,80 FROM usage_events;
 INSERT INTO usage_run_sources(run_id,path,start_offset,end_offset,start_hash,end_hash)
 SELECT 80,path,0,cursor,'',prefix_hash FROM usage_source_files`)
-			resets, bindings, version := 0, 1, "0.169.0"
+			resets, sourceBindings, version := 0, 1, "0.169.0"
 			if rewritten {
-				resets, bindings, version = 1, 0, "0.170.0"
+				resets, sourceBindings, version = 1, 0, "0.170.0"
 				body = strings.Replace(body, "0.169.0", "0.170.0", 1)
 			}
 			writeRolloutBytes(t, path, []byte(body+rolloutUsage(childThread, 2, 20, "y")))
@@ -405,9 +405,9 @@ SELECT 80,path,0,cursor,'',prefix_hash FROM usage_source_files`)
 				identityCount(t, s, `SELECT COUNT(*) FROM usage_request_facts WHERE json_extract(facts_json,'$.producer_version')=?`, version) != 2 {
 				t.Fatalf("facts=%v", facts)
 			}
-			if got := identityCount(t, s, `SELECT count(*) FROM usage_run_bindings WHERE run_id=80`); got != bindings ||
-				identityCount(t, s, `SELECT count(*) FROM usage_run_sources WHERE run_id=80`) != bindings {
-				t.Fatalf("run proof count=%d, want %d", got, bindings)
+			if got := identityCount(t, s, `SELECT count(*) FROM usage_run_bindings WHERE run_id=80`); got != 1 ||
+				identityCount(t, s, `SELECT count(*) FROM usage_run_sources WHERE run_id=80`) != sourceBindings {
+				t.Fatalf("historical binding count=%d, want 1, source binding count should be %d", got, sourceBindings)
 			}
 			assertStableUsageScan(t, s)
 		})

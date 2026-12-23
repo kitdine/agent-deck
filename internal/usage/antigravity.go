@@ -170,6 +170,7 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource, coo
 		p.r["native_conflicts"]++
 	}
 	p.r["malformed"] += capture.Torn - capture.Recovered
+	p.fullNativeReplay = checkpoint.found && !capture.Append
 	p.cursor, p.anchorHash = capture.Cursor, capture.Prefix
 	p.state.turn = capture.CursorKey + ":" + messageClass + ":" + intent
 	p.readBytes = capture.Cursor
