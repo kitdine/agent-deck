@@ -24,47 +24,67 @@
     "menubar-mixed-zh-light-420.png": {
       "width": 420,
       "height": 760,
-      "sha256": "03f92bcdd442f8d38f24ce86c1105266d5aed46e6a5834bc8b99684e80889f29"
+      "sha256": "d2153e65cbd4820da2f850563762755952f15d4000df7f0736cf7eabf8b6880c"
     },
     "menubar-mixed-zh-dark-420.png": {
       "width": 420,
       "height": 760,
-      "sha256": "bf126bff71883d48e444d9409858e70f3a15165878885475e8f240c4499b6398"
+      "sha256": "dff7ea38c9cb0f6f7ca372e1fe73e6e9c681a07fabb10d6751f353c995ce9605"
     },
     "menubar-mixed-en-light-420.png": {
       "width": 420,
       "height": 760,
-      "sha256": "0d4bef998d854cad7950ea8791beec69c043ede160356260894ac3acc81f1fc0"
+      "sha256": "3cec40c34460e459c6001275183766185c8d09d24ef67ceec39ec28e2d08ea31"
     },
     "menubar-mixed-en-dark-420.png": {
       "width": 420,
       "height": 760,
-      "sha256": "b070c957a8aaf69d27ebd02085e07c0f0ded77534085502b7a48a40b718ef522"
+      "sha256": "0de8518eb7627ae95b001174ab22d189d650e326916b52be14945987b3a92f27"
     },
     "widget-small-en-dark.png": {
       "width": 148,
       "height": 148,
-      "sha256": "927901d88fe5d92f1bafdb17a0932dc6cfa0baa4957f73ce2a68c64c024cb91d"
+      "sha256": "0135e19eaeff1e39f7b9bc146a377df77964cadb532182b2ef3dcb6da038d3e1"
     },
     "widget-medium-zh-light.png": {
       "width": 286,
       "height": 148,
-      "sha256": "0b94125283de89d0a64fd0f2c0b4a1670555a8e585424ea0cac3c879ef2d61cd"
+      "sha256": "abaf701226b0b31b907c99de7f4a997b80aac2dff78986aa02f484ea1d337c76"
     },
     "widget-large-en-light.png": {
       "width": 286,
       "height": 330,
-      "sha256": "bb738b71a8917bb85850015973d12e9480681b1299c7878dfeafbdfbf7ad7255"
+      "sha256": "ad46ab0273a37e3ccbb0e43338d058d03315defb54e42435e547d1356de444fa"
     },
     "widget-xl-zh-dark.png": {
       "width": 584,
       "height": 330,
-      "sha256": "b65a142eaf4cfa4e2aa352706cf8fd19aede90c08b01673f5c361d597990bb6a"
+      "sha256": "d855fa1ca545190df84d7f6a0cf28f9ce31c99c2f03d4434dea2f6026efc4730"
     },
     "widget-small-withdrawn-zh-dark.png": {
       "width": 148,
       "height": 148,
       "sha256": "508d79cd5e6204f722a583443ab3fd3580f2042950101427ec1f856d8009ba66"
+    },
+    "widget-small-history-zh-light.png": {
+      "width": 148,
+      "height": 148,
+      "sha256": "a84ffffde796102c8fb8ec3752c5f78d462b3bc41d68bff93dadeef933b85c29"
+    },
+    "widget-large-offline-zh-light.png": {
+      "width": 286,
+      "height": 330,
+      "sha256": "7e94bf85ccbd8adf87287262223e24118f1b8e3e45a2fa243b6185b155a57c87"
+    },
+    "widget-large-offline-reset-en-dark.png": {
+      "width": 286,
+      "height": 330,
+      "sha256": "3bbad8ffdbae169380150037d2f8ae983d67867cef2e9986ba4637e423f98dce"
+    },
+    "widget-small-offline-reset-zh-dark.png": {
+      "width": 148,
+      "height": 148,
+      "sha256": "bd04de0394c7cdde3c043c538e3c1b39f12694d9dfac6f6af4a50a07d19ece43"
     }
   }
 }

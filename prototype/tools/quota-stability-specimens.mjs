@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -15,24 +15,35 @@ const check = mode === "--check";
 const selected = process.argv[3];
 assert(process.argv.length <= 4, "Pass at most one specimen name");
 const preview = new URL("../preview.html", import.meta.url);
-const output = fileURLToPath(new URL("../../docs/topics/quota-stability/ux/prototype/", import.meta.url));
+const frozen = fileURLToPath(new URL("../../docs/topics/quota-stability/ux/prototype/", import.meta.url));
+// Generation is staged outside the registered artifacts. Publish reviewed files explicitly.
+const output = check ? frozen : process.env.T7_OUTPUT;
+assert(output && (check || resolve(output) !== resolve(frozen)), "Set T7_OUTPUT to a staging directory");
 const cases = [];
 for (const scenario of ["unavailable", "menubar"]) {
   for (const lang of ["zh", "en"]) for (const theme of ["light", "dark"]) {
     cases.push({ scenario, lang, theme, name: `menubar-${scenario === "menubar" ? "mixed" : scenario}-${lang}-${theme}-420`,
-      width: 420, statuses: scenario === "menubar" ? ["retained", "retained"] : [] });
+      width: 420, statuses: scenario === "menubar" ? ["retained", "retained", "expired", "history"] : [] });
   }
 }
 for (const [size, lang, theme, width, height, statuses] of [
-  ["small", "en", "dark", 148, 148, ["retained"]],
-  ["medium", "zh", "light", 286, 148, ["retained", "expired", "missing"]],
-  ["large", "en", "light", 286, 330, ["retained", "expired", "missing", "retained"]],
-  ["xl", "zh", "dark", 584, 330, ["retained", "expired", "missing", "retained"]],
+  ["small", "en", "dark", 148, 148, []],
+  ["medium", "zh", "light", 286, 148, ["expired", "missing"]],
+  ["large", "en", "light", 286, 330, ["expired", "missing", "retained"]],
+  ["xl", "zh", "dark", 584, 330, ["expired", "missing", "retained", "history"]],
 ]) {
   cases.push({ scenario: "widget", size, lang, theme, name: `widget-${size}-${lang}-${theme}`, width, height, statuses });
 }
 cases.push({ scenario: "withdrawn", size: "small", lang: "zh", theme: "dark", name: "widget-small-withdrawn-zh-dark",
   width: 148, height: 148, statuses: [] });
+cases.push({ scenario: "history", size: "small", lang: "zh", theme: "light", name: "widget-small-history-zh-light",
+  width: 148, height: 148, statuses: ["history"] });
+cases.push({ scenario: "offline", size: "large", lang: "zh", theme: "light", name: "widget-large-offline-zh-light",
+  width: 286, height: 330, statuses: [] });
+cases.push({ scenario: "offline-reset", size: "large", lang: "en", theme: "dark", name: "widget-large-offline-reset-en-dark",
+  width: 286, height: 330, statuses: ["history"] });
+cases.push({ scenario: "offline-reset", size: "small", lang: "zh", theme: "dark", name: "widget-small-offline-reset-zh-dark",
+  width: 148, height: 148, statuses: ["history"] });
 const selectedCases = selected ? cases.filter((item) => item.name === selected) : cases;
 assert(selectedCases.length > 0, "Unknown T7 specimen name");
 
@@ -103,13 +114,13 @@ function inspect(item) {
   if (item.scenario === "widget" && expected[item.size] && windows.sort().join() !== expected[item.size].sort().join())
     errors.push(`wrong ${item.size} window selection`);
   const expectedClients = { large: "antigravity,claude", xl: "antigravity,claude,codex" };
-  if (expectedClients[item.size] && [...root.querySelectorAll("[data-client]")].map((node) => node.dataset.client).join() !== expectedClients[item.size])
+  if (item.scenario === "widget" && expectedClients[item.size] && [...root.querySelectorAll("[data-client]")].map((node) => node.dataset.client).join() !== expectedClients[item.size])
     errors.push(`wrong ${item.size} client slots`);
   if (item.size === "xl") {
     const agy = root.querySelector('[data-client="antigravity"]');
     for (const [key, expectedSpan, expectedState] of [
       ["gemini-5h", "5 小时", null],
-      ["gemini-weekly", "7 天", "retained"],
+      ["gemini-weekly", "7 天", null],
       ["3p-5h", "5 小时", "expired"],
       ["3p-weekly", "7 天", "missing"],
     ]) {
@@ -133,15 +144,97 @@ function inspect(item) {
   }
   if (item.scenario === "withdrawn" && (windows.length || root.querySelector("[data-quota-status]")?.dataset.quotaStatus !== "identity_key_reset"))
     errors.push("withdrawn entry exposed old windows or lost reason");
-  if (item.scenario === "widget") {
-    const withdrawn = root.querySelector('[data-window-key="3p-5h"]');
-    if (withdrawn && (withdrawn.querySelector(".rd-track") || withdrawn.textContent.includes("%")))
-      errors.push("expired window exposed an ineligible number or track");
+  const zh = item.lang === "zh";
+  const expectedAge = (n) => zh ? `${n} 分钟前` : `${n} min ago`;
+  function exact(node, expected) {
+    if (node?.textContent.trim() !== expected)
+      errors.push(`expected "${expected}", got "${node?.textContent.trim()}"`);
+  }
+  if (item.scenario.startsWith("offline")) {
+    const login = root.querySelector("[data-rd-login] span");
+    exact(login, item.size === "small" ? "a•••@example.com" : zh ? "当前登录 a•••@example.com" : "Signed in a•••@example.com");
+    exact(root.querySelector(".rd-q-plan"), "Plus");
+    if (root.querySelector("[data-marker]")) errors.push("absence changed attribution");
+    if (item.scenario === "offline") exact(root.querySelector(".rd-percent"), "57%");
+    if (item.scenario === "offline-reset" && item.size === "large") {
+      const current = root.querySelector('[data-window-key="codex_secondary"]');
+      exact(current?.querySelector(".rd-percent"), "57%");
+      if (!current?.querySelector(".rd-track") || !current.querySelector(".rd-q-reset"))
+        errors.push("current window lost progress or reset");
+    }
+    if (item.size === "small" && windows.join() !== "codex") errors.push("wrong last period");
+  }
+  if (item.size && item.scenario !== "withdrawn") {
+    const minutes = item.scenario === "offline-reset" && item.size === "large" ? 22 :
+      item.scenario.startsWith("offline") ? 18 : item.scenario === "history" ? 12 : item.size === "small" ? 6 : 42;
+    const prefix = (item.size === "xl" || item.size === "large" && item.scenario === "widget") ? zh ? "最早 " : "Oldest " : "";
+    exact(root.querySelector("footer > span"), prefix + expectedAge(minutes));
+    if (item.scenario === "widget" || item.scenario === "history")
+      exact(root.querySelector('[data-marker="attribution"]'), zh ? "账号未确认" : "Unconfirmed");
+    if (item.scenario === "widget" && ["large", "xl"].includes(item.size))
+      exact(root.querySelector('[data-marker="partial"]'), zh ? "更新失败" : "Update failed");
+    for (const row of root.querySelectorAll(".qs-row")) {
+      const key = row.dataset.windowKey;
+      const age = { "gemini-5h": 1, "gemini-weekly": 6, "3p-5h": 42, "3p-weekly": 1,
+        five_hour: 1, seven_day: 5, codex: item.scenario === "offline-reset" ? 18 : 12, codex_secondary: 22 }[key];
+      const weekly = key.includes("weekly") || key === "seven_day" || key === "codex_secondary";
+      exact(row.querySelector("[data-quota-span]"), weekly ? zh ? "7 天" : "7-day" : zh ? "5 小时" : "5-hour");
+      if (item.size !== "medium") exact(row.querySelector("[data-read-age]"), expectedAge(age));
+      if (row.dataset.period === "current") {
+        exact(row.querySelector(".rd-q-reset"), weekly ? "↻ 2d" : "↻ 1h");
+        if (!row.querySelector(".rd-track")) errors.push("current track missing: " + key);
+      }
+      if (row.querySelector('[data-window-status="expired"]')) {
+        const fill = row.querySelector(".rd-track-clip > i");
+        const muted = getComputedStyle(row).getPropertyValue("--rd-track-edge").trim();
+        if (!fill || !/^#[a-f0-9]{6}$/i.test(muted) ||
+            getComputedStyle(fill).backgroundColor !== `rgb(${muted.slice(1).match(/../g).map((v) => parseInt(v, 16)).join(", ")})`)
+          errors.push("expired track not muted");
+      }
+    }
+  }
+  if (item.scenario === "menubar") {
+    for (const [key, n, text] of [["five_hour", 1, ""], ["seven_day", 5, zh ? "上次读数" : "Last reading"],
+      ["seven_day_model:long", 8, zh ? "上次读数" : "Last reading"], ["3p-5h", 42, zh ? "读数已过期" : "Reading expired"],
+      ["codex", 12, zh ? "本期待更新" : "Pending"]]) {
+      exact(root.querySelector(`[data-quota-window="${key}"] .quota-window-meta`), [text, expectedAge(n)].filter(Boolean).join(" · "));
+    }
+    exact(root.querySelector('[data-client="claude"] .quota-failure'), zh ? "更新失败" : "Update failed");
+    exact(root.querySelector('[data-marker="attribution"]'), zh ? "账号未确认" : "Account unconfirmed");
+  }
+  if (item.scenario === "history" && (windows.join() !== "gemini-5h" || !root.textContent.includes("82%")))
+    errors.push("expected latest previous period only");
+  for (const marker of status) {
+    const row = marker.closest("[data-window-key], [data-quota-window]");
+    if (item.size) exact(marker, {
+      expired: zh ? "已过期" : "Expired", history: zh ? "本期待更新" : "Pending",
+      retained: zh ? "上次" : "Last", missing: zh ? "无百分比" : "No %",
+    }[marker.dataset.windowStatus]);
+    if (marker.dataset.windowStatus === "history") {
+      exact(row.querySelector(".quota-previous"), zh ? "上期 82%" : "Last period 82%");
+      if (row.querySelector(".rd-q-reset")) errors.push("previous period shows countdown");
+    }
+    if (marker.dataset.windowStatus === "expired" && !row.textContent.includes("43%"))
+      errors.push("missing expired reading");
+    if (marker.dataset.windowStatus === "history" && (!row.textContent.includes("82%") ||
+        row.querySelector(".rd-track, .bar-track") || !row.textContent.includes(item.lang === "en" ? "Last period" : "上期")))
+      errors.push("invalid previous period");
+  }
+  if (["widget", "menubar", "history"].includes(item.scenario) &&
+      (!root.querySelector('[data-marker="attribution"]') || root.textContent.includes("@")))
+    errors.push("unconfirmed attribution missing or named");
+  if (item.scenario === "menubar") {
+    const body = root.querySelector(".panel").getBoundingClientRect();
+    for (const node of root.querySelectorAll(".quota-window-values, .quota-window-meta, .quota-failure")) {
+      const rect = node.getBoundingClientRect();
+      if (rect.left < body.left || rect.right > body.right || rect.bottom > Math.min(body.bottom, health.top) + 1 ||
+          node.scrollWidth > node.clientWidth + 1) errors.push("clipped menu item: " + node.textContent);
+    }
   }
   if (root.querySelector('[data-conflict="true"]')) errors.push("quota layout reports a fit conflict");
   if (item.size) {
     const box = root.querySelector(".widget-body").getBoundingClientRect();
-    const scored = [...root.querySelectorAll("[data-window-status], [data-window-key], [data-quota-status]")];
+    const scored = [...root.querySelectorAll("[data-window-status], [data-window-key], [data-quota-status], [data-quota-span], [data-read-age], .quota-previous, [data-rd-login] span, .rd-q-plan")];
     for (const node of scored) {
       const r = node.getBoundingClientRect();
       if (r.left < box.left - 1 || r.right > box.right + 1 || r.top < box.top - 1 || r.bottom > box.bottom + 1 ||
@@ -195,7 +288,7 @@ try {
       const endpoint = log.match(/DevTools listening on (ws:\S+)/);
       if (endpoint) resolve(endpoint[1]);
     });
-  }), "Chrome startup");
+  }), "Chrome startup", 35000);
   socket = new WebSocket(endpoint);
   await bounded(once(socket, "open"), "DevTools connection");
   socket.addEventListener("message", ({ data }) => {
@@ -214,7 +307,7 @@ try {
   await call("Emulation.setDeviceMetricsOverride", { width: 1000, height: 1040, deviceScaleFactor: 1, mobile: false });
   if (!check) mkdirSync(output, { recursive: true });
 
-  const recorded = check || selected ? JSON.parse(readFileSync(join(output, "manifest.json"), "utf8")) : null;
+  const recorded = check ? JSON.parse(readFileSync(join(output, "manifest.json"), "utf8")) : null;
   if (recorded) {
     assert.equal(recorded.surface, "quota-stability");
     assert.deepEqual(Object.keys(recorded.files).sort(), cases.map((item) => `${item.name}.png`).sort());
@@ -256,7 +349,7 @@ try {
   }
   if (!check) {
     const manifest = { surface: "quota-stability", files: { ...recorded?.files, ...assets } };
-    writeFileSync(join(output, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+    if (!selected) writeFileSync(join(output, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
   }
   console.log(`T7 specimens ${check ? "verified" : "rendered"}: ${selectedCases.length}`);
 } finally {

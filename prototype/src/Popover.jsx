@@ -5,7 +5,7 @@ import { AuxiliarySessions, sessionCaseTotals } from "./AuxiliarySessions.jsx";
 import { ServingStatus, ServingEmptyPopover } from "./ServingSnapshot.jsx";
 import { Hint, HintProvider, useHintLayer } from "./Hint.jsx";
 import { ProviderSwitchPicker, useProviderSwitchSession } from "./ProviderSwitchPicker.jsx";
-import { quotaUnavailable, quotaWindowStatus } from "./quotaStability.js";
+import { quotaReadAge, quotaStabilityCopy, quotaUnavailable, quotaWindowStatus } from "./quotaStability.js";
 import { pickerClients, providerReadRoutes, providerSwitchTargetID } from "./providerSwitchPicker.js";
 import { AttributionPanel } from "./Attribution.jsx";
 import { BreakdownPanel } from "./Breakdown.jsx";
@@ -848,7 +848,7 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
   // 所以无窗口的卡片不出现它。只对带标记的定稿状态启用，既有状态的呈现不变。
   const nativeEmptyCard = entry.native_empty_card === true && entry.windows.length === 0;
   const ago = entry.observed_at == null ? null : plainAgo(now - entry.observed_at, lang);
-  const age = entry.observed_at == null ? null : ago == null ? dict.quota.justRead : dict.quota.observedAt(ago);
+  const age = entry.stability ? quotaReadAge(entry.observed_at, lang) : entry.observed_at == null ? null : ago == null ? dict.quota.justRead : dict.quota.observedAt(ago);
   // 规则 1：标题右侧只写读取时间（过期时加 · 已过期，失效或无读取时间时为 —），
   // 来源名置于悬停提示与无障碍名称；未识别的来源只有时间。
   const headSource = entry.source ? dict.quota.sources[entry.source] ?? null : null;
@@ -893,9 +893,12 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
 
       {/* 最近一次探测失败而此前的窗口仍保留：位于窗口之前。没有窗口的失败仍走下面的缺失行。 */}
       {!notApplicable && !invalidatedReason && entry.failure && entry.windows.length > 0 && (
-        <p className="quota-failure">{dict.quota.reasons[entry.failure] ?? entry.failure}</p>
+        <p className="quota-failure">{entry.stability ? quotaStabilityCopy(lang).failed : dict.quota.reasons[entry.failure] ?? entry.failure}</p>
       )}
 
+      {entry.stability && !entry.attribution_confirmed && (
+        <p className="quota-failure" data-marker="attribution">{lang === "zh" ? "账号未确认" : "Account unconfirmed"}</p>
+      )}
       {notApplicable ? (
         <QuotaMissing label={dict.quota.noWindows} reason={entry.applicable_reason ?? "not_official"} dict={dict} />
       ) : invalidatedReason ? (
@@ -916,11 +919,11 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
       ) : (
         entry.windows.map((window) => {
           const winAgo = window.observed_at == null ? null : plainAgo(now - window.observed_at, lang);
-          const winAge =
+          const winAge = entry.stability ? quotaReadAge(window.observed_at, lang) :
             window.observed_at == null ? null : winAgo == null ? dict.quota.justRead : dict.quota.observedAt(winAgo);
           // 规则 3：进度条下只在窗口读取时间文字与标题不同时显示自己的读取时间，来源名在悬停。
           const status = quotaWindowStatus(window, lang);
-          const showWinAge = !!winAge && (winAge !== age || status != null);
+          const showWinAge = !!winAge && (entry.stability || winAge !== age || status != null);
           const winSourceKey = window.source ?? entry.source;
           const winSource = winSourceKey ? dict.quota.sources[winSourceKey] ?? null : null;
           const winHelp = showWinAge ? [winSource, winAge].filter(Boolean).join(" · ") : undefined;
@@ -929,11 +932,15 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
               <div className="quota-window-line">
                 <WindowLabel window={window} windows={entry.windows} dict={dict} />
                 <span className="quota-window-values">
-                  <b>{resetEta(window.resets_at, now, dict, window.resets_at_reason)}</b>
-                  <strong>{window.used_percent == null ? "—" : quotaPercent(window.used_percent)}</strong>
+                  {status?.key === "history" ? (
+                    <b className="quota-previous">{quotaStabilityCopy(lang).previous} {window.used_percent == null ? "—" : quotaPercent(window.used_percent)}</b>
+                  ) : <>
+                    <b>{resetEta(window.resets_at, now, dict, window.resets_at_reason)}</b>
+                    <strong>{window.used_percent == null ? "—" : quotaPercent(window.used_percent)}</strong>
+                  </>}
                 </span>
               </div>
-              {window.used_percent == null
+              {status?.key === "history" ? null : window.used_percent == null
                 ? <div className="bar-track" />
                 : <Bar share={window.used_percent} tone={status?.key === "expired" ? "info" : quotaTone(window.used_percent)} />}
               {(status || showWinAge) && (
@@ -988,7 +995,7 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
 
       {planNotice && !nativeEmptyCard && <QuotaMissing label={dict.quota.plan} reason={planNotice} dict={dict} />}
 
-      {!notApplicable && <QuotaIdentity entry={entry} lang={lang} now={now} />}
+      {!notApplicable && !entry.stability && <QuotaIdentity entry={entry} lang={lang} now={now} />}
     </div>
   );
 }
