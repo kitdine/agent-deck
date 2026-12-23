@@ -62,7 +62,7 @@ func TestSourceRowIdentityMigrationPreservesFactsAndRollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer core.Close()
-	if v, err := core.SchemaVersion(ctx); err != nil || v != 42 {
+	if v, err := core.SchemaVersion(ctx); err != nil || v != CurrentSchemaVersion {
 		t.Fatalf("upgraded version %d: %v", v, err)
 	}
 	for _, want := range []struct{ path, client, kind string }{
@@ -92,7 +92,7 @@ func TestSourceRowIdentityMigrationPreservesFactsAndRollsBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, err := reopened.SchemaVersion(ctx); err != nil || v != 42 ||
+	if v, err := reopened.SchemaVersion(ctx); err != nil || v != CurrentSchemaVersion ||
 		ownershipCount(t, reopened.DB, `SELECT sum(input_tokens) FROM usage_events`) != 30 {
 		t.Fatalf("second Open changed the migration result: schema=%d err=%v", v, err)
 	}

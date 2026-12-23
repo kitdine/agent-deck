@@ -47,7 +47,7 @@ func TestSubscriptionIdentityProjectsStoredSource(t *testing.T) {
 	seedClaudeProjectionIdentity(t, core, at)
 	read := func() *SubscriptionIdentity {
 		t.Helper()
-		projection, err := (Service{}).BuildSubscription(t.Context(), core, at)
+		projection, err := (Service{Now: func() time.Time { return at }}).BuildQuotaCommandSubscription(t.Context(), core, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -91,7 +91,7 @@ func TestSubscriptionIdentityReadsPre39Schema(t *testing.T) {
 	projectionSQL(t, core, `ALTER TABLE quota_windows_v2 DROP COLUMN account_evidence`)
 	projectionSQL(t, core, `UPDATE schema_metadata SET version=?`, store.QuotaSessionSamplesSchemaVersion)
 
-	projection, err := (Service{}).BuildSubscription(t.Context(), core, at)
+	projection, err := (Service{Now: func() time.Time { return at }}).BuildQuotaCommandSubscription(t.Context(), core, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestSubscriptionProjectionPinnedBeforeClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, x := subscriptionFor(t, before, "claude"), subscriptionFor(t, before, "codex")
-	if !before.Reading || before.Projection == nil || c.QuotaContext != nil || len(c.Windows) != 1 || c.Identity == nil || c.Identity.State != "identified" {
+	if !before.Reading || before.Projection == nil || c.QuotaContext != nil || len(c.Windows) != 1 || c.Identity != nil || c.AttributionConfirmed {
 		t.Fatal("mixed snapshots", before)
 	}
 	if x.Identity == nil || x.Identity.QuotaAssociation == nil || *x.Identity.QuotaAssociation != "confirmed" {
@@ -152,6 +152,19 @@ func TestSubscriptionProjectionPinnedBeforeClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var legacy SubscriptionSnapshot
+	if err := json.Unmarshal(want, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	for i := range legacy.Clients {
+		if legacy.Clients[i].Client == "claude" {
+			legacy.Clients[i].Identity = nil
+		}
+	}
+	want, err = json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.TrimSpace(string(want)) != string(got) {
 		t.Fatalf("fixture differs:\n%s", got)
 	}
@@ -169,7 +182,7 @@ func TestSubscriptionProjectionExpiryAndFailure(t *testing.T) {
 	seedClaudeProjectionIdentity(t, core, at)
 	read := func(now time.Time) SubscriptionClient {
 		t.Helper()
-		sub, err := (Service{}).BuildSubscription(context.Background(), core, now)
+		sub, err := (Service{Now: func() time.Time { return now }}).BuildQuotaCommandSubscription(context.Background(), core, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

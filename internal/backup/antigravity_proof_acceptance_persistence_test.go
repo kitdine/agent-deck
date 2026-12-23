@@ -99,8 +99,8 @@ func newPersistenceFixture(t *testing.T, oldCLI string) *persistenceFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.index.Close() })
-	if v, err := f.core.SchemaVersion(ctx); err != nil || v != 42 {
-		t.Fatalf("core schema %d, want 42: %v", v, err)
+	if v, err := f.core.SchemaVersion(ctx); err != nil || v != store.CurrentSchemaVersion {
+		t.Fatalf("core schema %d, want current: %v", v, err)
 	}
 	if oldCLI != "" {
 		if prior[0] != f.row(t, persistUsage) || prior[1] != f.row(t, persistSession) {
@@ -613,7 +613,7 @@ func TestAntigravityProofAcceptancePersistenceBackup(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if manifest.DatabaseSchemas[coreName] != 42 || tc.both && manifest.DatabaseSchemas[sessionsName] != 1 {
+			if manifest.DatabaseSchemas[coreName] != store.CurrentSchemaVersion || tc.both && manifest.DatabaseSchemas[sessionsName] != 1 {
 				t.Fatalf("unexpected schemas: %v", manifest.DatabaseSchemas)
 			}
 			export := t.TempDir()
@@ -648,7 +648,7 @@ func TestAntigravityProofAcceptancePersistenceBackup(t *testing.T) {
 					t.Fatalf("missing scanned proof in independent %s input", name)
 				}
 			}
-			f.checkPortable(t, restoreInto(t, proofArchive(t, unscrubbed, 42)), tc.both, true)
+			f.checkPortable(t, restoreInto(t, proofArchive(t, unscrubbed, store.CurrentSchemaVersion)), tc.both, true)
 			for path, original := range before {
 				if !bytes.Equal(original, proofFile(t, path)) {
 					t.Fatalf("changed live %s", filepath.Base(path))

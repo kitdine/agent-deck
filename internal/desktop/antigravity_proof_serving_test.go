@@ -27,7 +27,12 @@ func servingSchema40Fixture(t *testing.T) (Service, *store.Store, *store.Store) 
 	if _, err := session.Scan(t.Context(), sessions.DB, s.Home); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := core.DB.Exec(`DROP TABLE usage_correction_evidence;
+	if _, err := core.DB.Exec(`ALTER TABLE quota_windows_v2 DROP COLUMN presentation_evidence;
+		ALTER TABLE quota_windows_v2 DROP COLUMN effective_interval_seconds;
+        ALTER TABLE quota_windows_v2 DROP COLUMN expected_update_at;
+        ALTER TABLE quota_envelopes_v2 DROP COLUMN rejected_through_seq;
+        DROP TABLE quota_display_state;
+		DROP TABLE usage_correction_evidence;
 		DROP TABLE usage_replay_pending;
 		ALTER TABLE usage_source_files DROP COLUMN client;
 		ALTER TABLE usage_source_files DROP COLUMN source_kind;
@@ -388,11 +393,11 @@ func TestAntigravityProofServingRevisionAndPricing(t *testing.T) {
 			s.Location = time.FixedZone("fixture", -4*60*60)
 			s.Now = func() time.Time { return now }
 			full, err := s.PublishServingSnapshot(t.Context(), Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}, false)
-			if err != nil || full.Header.Freshness != "current" || full.Header.Generation.CoreSchema != 42 || full.Payload.Data.Pricing == nil {
+			if err != nil || full.Header.Freshness != "current" || full.Header.Generation.CoreSchema != store.CurrentSchemaVersion || full.Payload.Data.Pricing == nil {
 				t.Fatalf("initial publication: %+v, %v", full.Header, err)
 			}
 			if got, err := s.ReadServingSnapshot(t.Context()); err != nil || got.Header != full.Header {
-				t.Fatalf("expected fresh 42 control before %s change: %+v, %v", reason, got.Header, err)
+				t.Fatalf("expected fresh current control before %s change: %+v, %v", reason, got.Header, err)
 			}
 			switch reason {
 			case "usage":
@@ -433,7 +438,7 @@ func TestAntigravityProofServingDoesNotRelaxDerivedCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc, err := readDerivedSnapshotCache(s.derivedSnapshotCachePath())
-	if err != nil || doc.Header.SchemaVersion != 42 {
+	if err != nil || doc.Header.SchemaVersion != store.CurrentSchemaVersion {
 		t.Fatalf("current derived cache: %v", err)
 	}
 	core, err := store.OpenReadOnly(ctx, root)
@@ -547,7 +552,7 @@ INSERT INTO usage_request_facts(event_key,facts_json) VALUES('codex:response:fix
 		{"session epoch", func(p *ServingSnapshot) { p.Header.Generation.SessionEpoch++ }},
 		{"session schema", func(p *ServingSnapshot) { p.Header.Generation.SessionSchema++ }},
 		{"skipped client scope", func(p *ServingSnapshot) { p.Header.Generation.CoreSchema = 39 }},
-		{"future", func(p *ServingSnapshot) { p.Header.Generation.CoreSchema = 43 }},
+		{"future", func(p *ServingSnapshot) { p.Header.Generation.CoreSchema = store.CurrentSchemaVersion + 1 }},
 		{"envelope schema", func(p *ServingSnapshot) { p.Payload.SchemaVersion++ }},
 		{"command", func(p *ServingSnapshot) { p.Payload.Command = "desktop.bootstrap" }},
 		{"payload wire", func(p *ServingSnapshot) { p.Payload.Data.WireVersion++ }},

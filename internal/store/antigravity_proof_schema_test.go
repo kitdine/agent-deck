@@ -15,8 +15,8 @@ func TestAntigravityProofSchemaFresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer core.Close()
-	if version, err := core.SchemaVersion(ctx); err != nil || version != 42 {
-		t.Errorf("fresh core schema = %d, want 42: %v", version, err)
+	if version, err := core.SchemaVersion(ctx); err != nil || version != CurrentSchemaVersion {
+		t.Errorf("fresh core schema = %d, want current: %v", version, err)
 	}
 	sessions, err := OpenSessions(ctx, root)
 	if err != nil {

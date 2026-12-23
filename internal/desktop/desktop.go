@@ -256,6 +256,8 @@ type Service struct {
 	Vault     provider.CredentialVault
 	Now       func() time.Time
 	Location  *time.Location
+	// QuotaBootStamp supplies the read and refresh monotonic time source.
+	QuotaBootStamp func() *quota.BootStamp
 	// QuotaProbeCodex and QuotaProbeClaudeProse are test seams for
 	// RefreshQuota: nil in production, where RefreshQuota's quota.Scheduler
 	// uses that package's own real probes. A test injects a fake here so it
@@ -371,7 +373,7 @@ func (s Service) RefreshQuotaCycle(ctx context.Context, root *quota.RefreshCore,
 		gates[quota.ClientAntigravity] = quota.ReasonProbeDisabled
 	}
 	scheduler := quota.Scheduler{
-		Store: root.Store(), Interval: settings.ProbeInterval, MaxBackoff: maxBackoff, Now: s.now,
+		Store: root.Store(), Interval: settings.ProbeInterval, MaxBackoff: maxBackoff, Now: s.now, QuotaBootStamp: s.QuotaBootStamp,
 		ClaudeHome: home, AntigravityHome: home, NewAntigravityProbe: s.NewAntigravityProbe,
 		SampleUsagePending: usage.QuotaSampleUsagePending,
 		ProbeCodex:         s.QuotaProbeCodex, ProbeCodexCycle: s.QuotaProbeCodexCycle,

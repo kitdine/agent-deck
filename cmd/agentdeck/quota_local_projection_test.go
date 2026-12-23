@@ -373,8 +373,14 @@ func TestQuotaCommandLocalProjectionPrunesLikeRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := refreshed.Clients[0]
+	// The desktop cannot name a card with an unclassified sibling. The
+	// public command still uses its original account_evidence contract.
+	stored, err := (desktop.Service{}).BuildQuotaCommandSubscription(t.Context(), core, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !reflect.DeepEqual(got.Windows, want.Windows) || !reflect.DeepEqual(got.ObservedResetAt, want.ObservedResetAt) ||
-		got.AttributionConfirmed != want.AttributionConfirmed {
+		want.AttributionConfirmed || want.Identity != nil || got.AttributionConfirmed != stored.Clients[0].AttributionConfirmed {
 		t.Fatalf("read-only windows, reset and attribution differ from local refresh: got %+v, want %+v", got, want)
 	}
 }

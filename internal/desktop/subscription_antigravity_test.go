@@ -52,7 +52,7 @@ func TestAntigravitySubscriptionSelectedClientsAndNullableWindows(t *testing.T) 
 		recordQuotaWindow(t, core, w)
 	}
 	agy := subscriptionFor(t, read(), "antigravity")
-	if len(agy.Windows) != 2 || !agy.Stale || agy.ObservedAt == nil || *agy.ObservedAt != now.Add(-time.Minute).Format(time.RFC3339Nano) ||
+	if len(agy.Windows) != 2 || agy.Stale || agy.ObservedAt == nil || *agy.ObservedAt != now.Add(-time.Minute).Format(time.RFC3339Nano) ||
 		agy.TightestWindowKey == nil || *agy.TightestWindowKey != "known-zero" || agy.AttributionConfirmed ||
 		agy.Source == nil || *agy.Source != string(quota.SourceAntigravityStatusLine) {
 		t.Fatalf("window summary = %+v", agy)

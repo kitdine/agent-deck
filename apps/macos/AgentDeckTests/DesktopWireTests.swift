@@ -7,11 +7,11 @@ final class DesktopWireTests: XCTestCase {
 		// The same stored/current cells as TestServingCoreSchemaCompatibility.
 		let predecessors: [Int: Set<Int>] = [
 			32: [31], 33: [31, 32], 34: [31, 32, 33], 35: [31, 32, 33, 34],
-			36: [31, 32, 33, 34, 35], 38: [37], 39: [37, 38], 41: [40],
+			36: [31, 32, 33, 34, 35], 38: [37], 39: [37, 38], 41: [40], 43: [42],
 		]
-		for current in 0...43 {
-			for stored in 0...43 {
-				let expected = (stored == current && (1...42).contains(current))
+		for current in 0...(DesktopServingGenerationV2.maximumSupportedCoreSchema + 1) {
+			for stored in 0...(DesktopServingGenerationV2.maximumSupportedCoreSchema + 1) {
+				let expected = (stored == current && (1...DesktopServingGenerationV2.maximumSupportedCoreSchema).contains(current))
 					|| predecessors[current]?.contains(stored) == true
 				XCTAssertEqual(DesktopServingGenerationV2.compatibleCoreSchema(stored: stored, current: current),
 					expected, "stored \(stored), current \(current)")
@@ -22,7 +22,7 @@ final class DesktopWireTests: XCTestCase {
 	func testServingSchemaRequiresValidatedHelperEnvelope() throws {
 		typealias Object = [String: Any]
 		let encoder = JSONEncoder()
-		for schema in [40, 41, 42] {
+		for schema in [40, 41, 42, DesktopServingGenerationV2.maximumSupportedCoreSchema] {
 			let valid = try servingCoordinatorFixture(id: "full-\(schema)", full: true,
 				generationChanges: ["core_schema": schema])
 			let encoded = try encoder.encode(valid)
@@ -46,7 +46,7 @@ final class DesktopWireTests: XCTestCase {
 				XCTAssertThrowsError(try decodeDesktopServingSnapshotV2(bytes), key)
 			}
 			for (key, value) in ["state_identity": "", "core_epoch": 0, "session_epoch": 0,
-				"core_schema": 43, "session_schema": 2, "usage_revision": -1, "session_revision": -1] as Object {
+				"core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema + 1, "session_schema": 2, "usage_revision": -1, "session_revision": -1] as Object {
 				var changed = header
 				changed["generation"] = generation.merging([key: value]) { _, new in new }
 				let bytes = try JSONSerialization.data(withJSONObject: ["header": changed, "payload": payload])
@@ -417,7 +417,7 @@ final class DesktopWireTests: XCTestCase {
         XCTAssertTrue(envelope.warnings.contains("sessions_unavailable"))
         let schema = try XCTUnwrap(envelope.data.health.checks.first { $0.code == "schema_ahead" })
         XCTAssertEqual(schema.count, 99)
-        XCTAssertEqual(schema.supportedCount, 42)
+        XCTAssertEqual(schema.supportedCount, DesktopServingGenerationV2.maximumSupportedCoreSchema)
         XCTAssertNil(schema.recoveryCommand)
         let hook = try XCTUnwrap(envelope.data.health.checks.first { $0.code == "hook_deliveries_dropped" })
         XCTAssertEqual(hook.count, 2)
@@ -782,11 +782,10 @@ final class DesktopWireTests: XCTestCase {
 		XCTAssertEqual(codex.windows.map(\.key), ["codex", "codex_bengalfox"])
 		XCTAssertEqual(codex.tightestWindowKey, "codex")
 		XCTAssertEqual(codex.windows[1].label, "GPT-5.3-Codex-Spark")
-		XCTAssertEqual(codex.plan, "prolite")
-		XCTAssertTrue(codex.attributionConfirmed)
-		XCTAssertEqual(codex.resetAllowance?.remaining, 3)
-		XCTAssertNil(codex.resetAllowance?.total)
-		XCTAssertEqual(codex.resetAllowance?.totalReason, .notReported)
+		XCTAssertNil(codex.plan)
+		XCTAssertEqual(codex.planDisplay, .null)
+		XCTAssertFalse(codex.attributionConfirmed)
+		XCTAssertNil(codex.resetAllowance)
 
 		let claude = try XCTUnwrap(subscription.clients.first { $0.client == "claude" })
 		XCTAssertEqual(claude.source, .claudeStatusLine)

@@ -24,6 +24,12 @@ func TestClaudeLocalWindowProjectionAttribution(t *testing.T) {
 			t.Fatal(err)
 		}
 		claude := subscriptionFor(t, snap, "claude")
+		if len(claude.Windows) > 0 || association == nil {
+			if claude.Identity != nil || claude.AttributionConfirmed || claude.PlanDisplay != nil {
+				t.Fatal("unproven attribution", claude)
+			}
+			return claude
+		}
 		if claude.Identity == nil || claude.AttributionConfirmed != confirmed {
 			t.Fatalf("incorrect identity or attribution: %+v", claude)
 		}
@@ -43,7 +49,11 @@ func TestClaudeLocalWindowProjectionAttribution(t *testing.T) {
 		t.Fatalf("incorrect mixed-source presentation: %+v", mixed)
 	}
 	projectionSQL(t, core, `UPDATE quota_windows_v2 SET account_evidence=1 WHERE client='claude' AND window_key='five_hour'`)
-	read(now, true, optional("confirmed"))
+	read(now, false, unconfirmed)
+	cli, err := (Service{Now: func() time.Time { return now }}).BuildQuotaCommandSubscription(t.Context(), core, nil)
+	if err != nil || !subscriptionFor(t, cli, "claude").AttributionConfirmed {
+		t.Fatalf("legacy quota attribution changed: %v", err)
+	}
 	read(at.Add(11*time.Minute), false, unconfirmed)
 	projectionSQL(t, core, `UPDATE quota_identities SET success_state='signed_out' WHERE client='claude'`)
 	read(now, false, nil)
@@ -110,14 +120,16 @@ func TestClaudeLocalWindowSupersedesFailureInProjectionAndAlerts(t *testing.T) {
 		if err != nil || (len(alerts) == 1) != wantSuperseded {
 			t.Fatalf("incorrect alerts: %+v, %v, want one=%v", alerts, err, wantSuperseded)
 		}
-		if wantSuperseded {
-			if claude.Failure != nil || len(claude.Windows) != 1 || !claude.AttributionConfirmed ||
-				!reasonIs(claude.Source, "claude_local_cache") || claude.ObservedAt == nil || *claude.ObservedAt != observed.Format(time.RFC3339Nano) {
-				t.Fatalf("newer window did not supersede failure: %+v", claude)
-			}
-		} else if !reasonIs(claude.Failure, quota.ReasonParseFailed) || len(claude.Windows) != 0 || claude.AttributionConfirmed ||
-			!reasonIs(claude.Identity.QuotaAssociation, "unconfirmed") {
-			t.Fatalf("equal or older cache superseded failure: %+v", claude)
+		if len(claude.Windows) != 1 || claude.Identity != nil || claude.AttributionConfirmed || claude.Presentation == nil || !claude.Presentation.Failed || !reasonIs(claude.Source, "claude_local_cache") || claude.ObservedAt == nil || *claude.ObservedAt != observed.Format(time.RFC3339Nano) {
+			t.Fatalf("unclassified cache must keep the number and failure: %+v", claude)
+		}
+		cli, err := (Service{Now: func() time.Time { return now }}).BuildQuotaCommandSubscription(t.Context(), core, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy := subscriptionFor(t, cli, "claude")
+		if (legacy.Failure == nil) != wantSuperseded || (len(legacy.Windows) == 1) != wantSuperseded {
+			t.Fatal("CLI recovery changed", legacy)
 		}
 	}
 	assertAt(at.Add(-time.Second), false)

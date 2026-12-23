@@ -181,6 +181,10 @@ func LoadSettings(ctx context.Context, r SettingReader) (Settings, error) {
 // reader can never observe only part of the validated group -- map iteration
 // order made that partial state nondeterministic before this was atomic.
 func SaveSettings(ctx context.Context, w SettingStore, s Settings) error {
+	return saveSettingsWithClock(ctx, w, s, time.Now)
+}
+
+func saveSettingsWithClock(ctx context.Context, w SettingStore, s Settings, now func() time.Time) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
@@ -194,12 +198,19 @@ func SaveSettings(ctx context.Context, w SettingStore, s Settings) error {
 			delete(values, settingAntigravityStatusLineConsent)
 		}
 	}
+	if core, ok := w.(*store.Store); ok {
+		return core.SetSettingsAnd(ctx, values, func(tx *sql.Tx) error { return applyDisplayInterval(ctx, tx, s.ProbeInterval, now().UTC()) })
+	}
 	return w.SetSettings(ctx, values)
 }
 
 // SaveManagedSettings changes only the requested settings. The passive
 // capture watermark and consent change together under the refresh lock.
 func SaveManagedSettings(ctx context.Context, core *store.Store, lock *store.Lock, prior, next Settings, rebindAntigravity bool) error {
+	return saveManagedWithClock(ctx, core, lock, prior, next, rebindAntigravity, time.Now)
+}
+
+func saveManagedWithClock(ctx context.Context, core *store.Store, lock *store.Lock, prior, next Settings, rebindAntigravity bool, now func() time.Time) error {
 	if err := next.Validate(); err != nil {
 		return err
 	}
@@ -216,13 +227,21 @@ func SaveManagedSettings(ctx context.Context, core *store.Store, lock *store.Loc
 	wasSelected := prior.ClientEnabled(ClientAntigravity)
 	gateChanged := rebindAntigravity || prior.AntigravityStatusLineConsent != next.AntigravityStatusLineConsent ||
 		wasSelected != selected || selected && prior.ProbeEnabled != next.ProbeEnabled
-	if !gateChanged {
+	if !gateChanged && prior.ProbeInterval == next.ProbeInterval {
 		if len(after) == 0 {
 			return nil
 		}
 		return core.SetSettings(ctx, after)
 	}
 	return core.SetSettingsAnd(ctx, after, func(tx *sql.Tx) error {
+		if prior.ProbeInterval != next.ProbeInterval {
+			if err := applyDisplayInterval(ctx, tx, next.ProbeInterval, now().UTC()); err != nil {
+				return err
+			}
+		}
+		if !gateChanged {
+			return nil
+		}
 		stamp, stamped := refreshBootStamp()
 		return setAntigravityCaptureGate(ctx, tx, stamped && antigravityCaptureSelected(next), stamp)
 	})
@@ -321,4 +340,13 @@ func FormatAlertThresholds(thresholds []float64) string {
 		parts = append(parts, strconv.FormatFloat(threshold, 'f', -1, 64))
 	}
 	return strings.Join(parts, ",")
+}
+
+func applyDisplayInterval(ctx context.Context, tx *sql.Tx, base time.Duration, at time.Time) error {
+	for _, c := range []Client{ClientClaude, ClientCodex, ClientAntigravity} {
+		if err := replanWindows(ctx, tx, c, base, at); err != nil {
+			return err
+		}
+	}
+	return nil
 }

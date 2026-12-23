@@ -34,7 +34,8 @@ const (
 	AntigravitySchemaVersion         = ClaudeLocalQuotaSchemaVersion + 1
 	AntigravityProofSchemaVersion    = AntigravitySchemaVersion + 1
 	SourceRowIdentitySchemaVersion   = AntigravityProofSchemaVersion + 1
-	CurrentSchemaVersion             = SourceRowIdentitySchemaVersion
+	QuotaRetentionSchemaVersion      = SourceRowIdentitySchemaVersion + 1
+	CurrentSchemaVersion             = QuotaRetentionSchemaVersion
 	CodeProviderNotFound             = "provider_not_found"
 	CodeCredentialNotFound           = "credential_not_found"
 )

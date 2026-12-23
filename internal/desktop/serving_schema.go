@@ -39,6 +39,9 @@ func compatibleServingCoreSchema(stored, current int) bool {
 		return stored == store.PricingFactsSchemaVersion
 	case store.ClaudeLocalQuotaSchemaVersion:
 		return stored == store.PricingFactsSchemaVersion || stored == store.QuotaSessionSamplesSchemaVersion
+	case store.QuotaRetentionSchemaVersion:
+		// Subscription facts are reprojected from the live core.
+		return stored == store.SourceRowIdentitySchemaVersion
 	case store.AntigravityProofSchemaVersion:
 		return stored == store.AntigravitySchemaVersion
 	}

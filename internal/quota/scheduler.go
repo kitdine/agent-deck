@@ -48,6 +48,8 @@ type Scheduler struct {
 	MaxBackoff time.Duration
 	// Now defaults to time.Now when nil; tests inject a controlled clock.
 	Now func() time.Time
+	// QuotaBootStamp pairs with Now at the point a Claude failure is observed.
+	QuotaBootStamp func() *BootStamp
 	// ClaudeHome is the caller's home for local identity. An empty value
 	// disables the file source without consulting the process's home.
 	ClaudeHome          string

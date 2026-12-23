@@ -305,6 +305,26 @@ func (s Scheduler) scheduleState(ctx context.Context, client Client) (clientSche
 	})
 }
 
+func (s Scheduler) observeClaudeFailure() ObservationClock {
+	if s.QuotaBootStamp != nil {
+		stamp := s.QuotaBootStamp()
+		clock := ObservationClock{Wall: s.now()}
+		if stamp != nil {
+			clock.Stamp = *stamp
+		}
+		return clock
+	}
+	entry := BeginStatusLineCapture()
+	clock := ObservationClock{Wall: entry.ObservedAt}
+	if s.Now != nil {
+		clock.Wall = s.Now()
+	}
+	if stamp := entry.BootStamp(); stamp != nil {
+		clock.Stamp = *stamp
+	}
+	return clock
+}
+
 func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *QuotaDeliveryGuard, trigger Trigger) (bool, error) {
 	state, err := s.scheduleState(ctx, ClientClaude)
 	if err != nil {
@@ -481,6 +501,12 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 	default:
 		err = &ClaudeFailureError{Kind: ClaudeFailureSpawn}
 	}
+	// Pair the failure clocks before a local reread, schedule update or
+	// blocked writer can let a later StatusLine result enter the baseline.
+	var failureClock ObservationClock
+	if err != nil || s.ProbeClaudeProse != nil && len(usage.Windows) == 0 {
+		failureClock = s.observeClaudeFailure()
+	}
 	after, readErr := rereadClaudeLocalConfig(s.ClaudeHome)
 	var updated claudeLocalWindows
 	var parseFailure *ClaudeFailureError
@@ -497,6 +523,9 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 	}
 	if ranUsage && len(updated.windows) == 0 && s.ProbeClaudeProse == nil {
 		usage, err = parseClaudeUsage(output, now)
+		if failureClock.Wall.IsZero() && (err != nil || len(usage.Windows) == 0) {
+			failureClock = s.observeClaudeFailure()
+		}
 	}
 	if !hasRefreshBudget(ctx, refreshWriteAndCleanup) {
 		return false, nil
@@ -512,9 +541,9 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 		},
 	}
 	if !success {
-		at := s.now()
+		at := failureClock.Wall
 		f := UsageFailure{
-			Trigger: trigger, Reason: claudeFailureReason(err), FailureObservedAt: at,
+			Trigger: trigger, Reason: claudeFailureReason(err), FailureObservedAt: at, FailureStamp: failureClock.Stamp,
 			authenticationFailed: probeAuthenticationFailed(err),
 			claudeSchedule:       schedule,
 		}

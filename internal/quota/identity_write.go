@@ -280,6 +280,19 @@ func currentQuotaCycle(ctx context.Context, q quotaSQL, cycle RefreshCycle) (boo
 // Legacy producers still operate on fresh state during the staged rollout.
 // Once guarded state exists an unguarded Claude writer cannot replace it.
 func legacyQuotaWriteAllowed(ctx context.Context, tx quotaSQL, client Client) (bool, error) {
+	if client == ClientCodex {
+		v, err := readQuotaSchemaVersion(ctx, tx)
+		if err != nil || v < store.QuotaRetentionSchemaVersion {
+			return true, err
+		}
+		// Sample-only and plan-only envelopes also carry cycle numbers. A
+		// protected observation or a rejection, not the number alone, fences
+		// legacy writers.
+		var guarded bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM quota_envelopes_v2 WHERE client='codex' AND rejected_through_seq<>0)
+ OR EXISTS(SELECT 1 FROM quota_windows_v2 WHERE client='codex' AND presentation_evidence IS NOT NULL AND cycle_seq>0)`).Scan(&guarded)
+		return !guarded, err
+	}
 	if client == ClientAntigravity {
 		var guarded bool
 		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM quota_envelopes_v2

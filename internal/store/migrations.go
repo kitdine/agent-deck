@@ -364,6 +364,20 @@ var migrations = []migration{
 	}},
 	{version: SourceRowIdentitySchemaVersion, statements: append(sourceRowIdentityStatements,
 		`DROP TRIGGER IF EXISTS telemetry_jsonl_retracts_otel`), apply: backfillSourceRowIdentity},
+	{version: QuotaRetentionSchemaVersion, statements: []string{
+		`ALTER TABLE quota_windows_v2 ADD COLUMN presentation_evidence TEXT`,
+		`ALTER TABLE quota_windows_v2 ADD COLUMN expected_update_at TEXT`,
+		`ALTER TABLE quota_windows_v2 ADD COLUMN effective_interval_seconds INTEGER CHECK (
+            (expected_update_at IS NULL AND effective_interval_seconds IS NULL) OR
+            (expected_update_at IS NOT NULL AND effective_interval_seconds IS NOT NULL AND effective_interval_seconds > 0))`,
+		`ALTER TABLE quota_envelopes_v2 ADD COLUMN rejected_through_seq INTEGER NOT NULL DEFAULT 0`,
+		`CREATE TABLE quota_display_state (
+            client TEXT PRIMARY KEY, epoch INTEGER NOT NULL,
+            generation INTEGER NOT NULL, successor_generation INTEGER NOT NULL,
+            baseline_correlation TEXT NOT NULL, baseline_key_id TEXT NOT NULL,
+            suspended_windows TEXT, rejected_caches TEXT NOT NULL DEFAULT '[]'
+        )`,
+	}},
 }
 
 const createQuotaAlertNotices = `CREATE TABLE quota_alert_notices (

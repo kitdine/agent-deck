@@ -109,8 +109,28 @@ func (s *Store) Record(ctx context.Context, obs Observation) (accepted, resetObs
 }
 
 func writeQuotaWindow(ctx context.Context, tx quotaSQL, obs Observation, generation Generation, seq CycleSeq) (bool, bool, time.Time, error) {
+	return writeQuotaWindowWithEvidence(ctx, tx, obs, generation, seq, nil)
+}
+
+func writeQuotaWindowWithEvidence(ctx context.Context, tx quotaSQL, obs Observation, generation Generation, seq CycleSeq, evidence *windowEvidence) (bool, bool, time.Time, error) {
 	if obs.Client == ClientClaude {
 		obs.AccountID = ""
+	}
+	if obs.Source == SourceClaudeLocalCache && obs.Client == ClientClaude {
+		v, err := readQuotaSchemaVersion(ctx, tx)
+		if err != nil {
+			return false, false, time.Time{}, err
+		}
+		if v >= store.QuotaRetentionSchemaVersion {
+			var ref string
+			err = tx.QueryRowContext(ctx, "SELECT baseline_key_id||':'||baseline_correlation FROM quota_identities WHERE client='claude'").Scan(&ref)
+			if err != nil && err != sql.ErrNoRows {
+				return false, false, time.Time{}, err
+			}
+			if rejected, err := rejectedClaudeCache(ctx, tx, ref, obs.ObservedAt); err != nil || rejected {
+				return false, false, time.Time{}, err
+			}
+		}
 	}
 	digest := accountDigest(obs.Client, obs.AccountID)
 	if err := discardOnAccountChange(ctx, tx, obs.Client, digest); err != nil {
@@ -149,6 +169,10 @@ func writeQuotaWindow(ctx context.Context, tx quotaSQL, obs Observation, generat
 		usedPercent = 0
 	}
 
+	encoded, err := encodeWindowEvidence(ctx, tx, obs, generation, seq, evidence)
+	if err != nil {
+		return false, false, time.Time{}, err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO quota_windows_v2(
 			client, account_id, window_key, source, observed_at, vendor_order,
 			window_minutes, window_minutes_reason, label, used_percent, resets_at,
@@ -174,6 +198,9 @@ func writeQuotaWindow(ctx context.Context, tx quotaSQL, obs Observation, generat
 		return false, false, time.Time{}, err
 	}
 
+	if err := persistWindowEvidence(ctx, tx, obs, digest, encoded); err != nil {
+		return false, false, time.Time{}, err
+	}
 	return true, reset, newSticky, nil
 }
 

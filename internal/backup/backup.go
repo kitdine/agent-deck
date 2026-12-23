@@ -194,7 +194,7 @@ const quotaSampleTable = "quota_session_samples"
 
 var localQuotaTables = []string{
 	"quota_windows_v2", "quota_envelopes_v2", "quota_identities", "quota_alert_notices_v2",
-	quotaSampleTable, "quota_antigravity_samples",
+	quotaSampleTable, "quota_antigravity_samples", "quota_display_state",
 	"quota_windows", "quota_envelopes", "quota_alert_notices",
 }
 

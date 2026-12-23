@@ -1978,7 +1978,7 @@ public struct DesktopSourceCoverageV2: Codable, Equatable, Sendable {
 }
 
 public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
-	public static let maximumSupportedCoreSchema = 42
+	public static let maximumSupportedCoreSchema = 43
 
 	// Schema 32 adds derived caches; 33 adds telemetry observations; 34 adds
 	// session-origin storage; 35 adds a source thread identity column and
@@ -2002,6 +2002,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 			|| (stored == 37 && current == 38)
 			|| ((37...38).contains(stored) && current == 39)
 			|| (stored == 40 && current == 41)
+			|| (stored == 42 && current == 43)
 	}
 	public let stateIdentity: String
 	public let coreEpoch: Int64

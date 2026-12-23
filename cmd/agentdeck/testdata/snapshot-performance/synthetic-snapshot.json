@@ -7546,7 +7546,7 @@
         {
           "name": "schema",
           "status": "ok",
-          "count": 42
+          "count": 43
         },
         {
           "name": "pending_operations",

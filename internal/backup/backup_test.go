@@ -1242,6 +1242,7 @@ func TestPortableQuotaIdentityScrubsCoreBytes(t *testing.T) {
 	const source = "portable-identity-source-sentinel"
 	const attempted = "portable-usage-attempted-at-sentinel"
 	const window = "portable-quota-window-sentinel"
+	const display = "portable-private-display-sentinel"
 	const notice = "portable-quota-notice-sentinel"
 	const sample = "portable-legacy-sample-sentinel"
 	const agySample = "portable-antigravity-sample-sentinel"
@@ -1251,13 +1252,15 @@ func TestPortableQuotaIdentityScrubsCoreBytes(t *testing.T) {
 	const agySampleChangeDigest = "915f676435214a3308c8d0719fed9ff6c5d8cb1caf25c7cd21358f98c8408840"
 	const agySampleIDDigest = "4760311b993dc4790a82feabd6f3ed7655e43c5ad664eb7bcc7b2b3a74728eff"
 	const agySampleChange = `{"generation":7,"samples":[{"session_digest":"` + agySampleChangeDigest + `","sample_digest":"` + agySampleIDDigest + `"}]}`
-	markers := []string{old, current, source, attempted, window, notice, sample, agySample, claudeConsent, agyConsent, agySampleChangeKey, agySampleChangeDigest, agySampleIDDigest}
-	tables := []string{"quota_windows_v2", "quota_envelopes_v2", "quota_identities", "quota_alert_notices_v2", "quota_session_samples", "quota_antigravity_samples"}
+	markers := []string{old, current, source, attempted, display, window, notice, sample, agySample, claudeConsent, agyConsent, agySampleChangeKey, agySampleChangeDigest, agySampleIDDigest}
+	tables := []string{"quota_windows_v2", "quota_envelopes_v2", "quota_identities", "quota_alert_notices_v2", "quota_session_samples", "quota_antigravity_samples", "quota_display_state"}
 	seed := func(db *sql.DB) {
 		t.Helper()
 		execAll(t, db, "PRAGMA secure_delete=OFF")
 		if _, err := db.Exec(`
-			INSERT INTO quota_identities(client,email_masked,org_name,baseline_correlation,identity_source)
+			INSERT OR REPLACE INTO quota_display_state(client,epoch,generation,successor_generation,baseline_correlation,baseline_key_id,suspended_windows,rejected_caches)
+ VALUES('claude',1,7,8,:display,:display,'[{"observed_at":"2034-03-02T10:00:00Z"}]','[{"at":"2034-03-01T10:00:00Z"}]');
+ INSERT INTO quota_identities(client,email_masked,org_name,baseline_correlation,identity_source)
 				VALUES('claude',:old,:old,:old,:source);
 			UPDATE quota_identities SET email_masked=:current,org_name=:current,baseline_correlation=:current;
 			INSERT INTO quota_envelopes_v2(client,plan_unsafe,usage_attempted_at,usage_unchanged_runs,usage_interval_seconds)
@@ -1274,7 +1277,7 @@ func TestPortableQuotaIdentityScrubsCoreBytes(t *testing.T) {
 				(:agy_change_key,:agy_change);
 			UPDATE quota_cycle SET seq=7,revalidate_seq=4;`,
 			sql.Named("old", old), sql.Named("current", current), sql.Named("source", source), sql.Named("attempted", attempted),
-			sql.Named("window", window), sql.Named("notice", notice), sql.Named("sample", sample), sql.Named("agy_sample", agySample),
+			sql.Named("display", display), sql.Named("window", window), sql.Named("notice", notice), sql.Named("sample", sample), sql.Named("agy_sample", agySample),
 			sql.Named("claude_consent", claudeConsent), sql.Named("agy_consent", agyConsent),
 			sql.Named("agy_change_key", agySampleChangeKey), sql.Named("agy_change", agySampleChange)); err != nil {
 			t.Fatal(err)
@@ -1446,7 +1449,12 @@ func TestAntigravityBackupRoundTripPreservesPortableOriginsAndHistory(t *testing
 
 func removeSourceRowIdentityFixture(t *testing.T, db *sql.DB) {
 	t.Helper()
-	execAll(t, db, `DROP TABLE usage_correction_evidence;
+	execAll(t, db, `ALTER TABLE quota_windows_v2 DROP COLUMN presentation_evidence;
+		ALTER TABLE quota_windows_v2 DROP COLUMN effective_interval_seconds;
+        ALTER TABLE quota_windows_v2 DROP COLUMN expected_update_at;
+        ALTER TABLE quota_envelopes_v2 DROP COLUMN rejected_through_seq;
+        DROP TABLE quota_display_state;
+		DROP TABLE usage_correction_evidence;
 		DROP TABLE usage_replay_pending;
 		ALTER TABLE usage_source_files DROP COLUMN client;
 		ALTER TABLE usage_source_files DROP COLUMN source_kind;

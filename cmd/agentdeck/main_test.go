@@ -1776,6 +1776,7 @@ func TestStateMigrateTextAndJSONUpgradeSchema12(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err = database.Exec(ctx, `
+		DROP TABLE quota_display_state;
 		DROP TABLE usage_correction_evidence;
 		DROP TABLE usage_replay_pending;
 		ALTER TABLE usage_source_files DROP COLUMN client;

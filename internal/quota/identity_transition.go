@@ -120,6 +120,11 @@ func (s *Store) ApplyClaudeIdentity(ctx context.Context, cycle RefreshCycle, obs
 			return true, nil
 		}
 		next, reason := nextClaudeBaseline(prior, obs)
+		if reason != "" && reason != InvalidatedNonSubscription {
+			if err := rejectClaudeCaches(ctx, conn, state.Generation, prior); err != nil {
+				return false, err
+			}
+		}
 		if _, err := conn.ExecContext(ctx, `UPDATE quota_identities SET baseline_kind=?,baseline_correlation=?,
 			baseline_key_id=?,baseline_observed_at=? WHERE client='claude'`, next.kind, next.correlation, next.keyID, timeValue(identityObservedAt(cycle, obs))); err != nil {
 			return false, err

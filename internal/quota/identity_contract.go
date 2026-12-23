@@ -121,6 +121,8 @@ const (
 )
 
 type UsageFailure struct {
+	// Captured at observation, before waiting for the writer.
+	FailureStamp                               BootStamp
 	Trigger                                    Trigger
 	Reason                                     Reason
 	Detail                                     FailureDetail
@@ -202,7 +204,8 @@ type claudeReconfirmProof struct {
 }
 
 type codexAssociationProof struct {
-	matched bool
+	matched        bool
+	identityDigest string
 }
 
 type CodexCycleResult struct {
