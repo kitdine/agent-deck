@@ -252,8 +252,8 @@ func TestAntigravityToolFactsKeptOnStepConflict(t *testing.T) {
 			} else {
 				fixture.Log(t, root, "tool-conflict", platform.AntigravityPrimaryLog, accepted+rejected)
 			}
-			if _, err := service.Scan(ctx); err != nil {
-				t.Fatalf("semantic conflict should commit its read watermark: %v", err)
+			if stats, err := service.Scan(ctx); err != nil || stats["native_conflicts"] != 1 {
+				t.Fatalf("expected one pending step conflict: %v %v", stats, err)
 			}
 			if n := identityCount(t, service, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending' AND client='antigravity'`); n != 1 {
 				t.Fatalf("conflicting step recorded %d pending candidates", n)
@@ -305,7 +305,7 @@ func TestAntigravityUsageReplayConflictAndPrivacy(t *testing.T) {
 		service := New(db, home)
 		service.MachineIdentity = func(context.Context) (string, error) { return "fixture-machine-salt", nil }
 		stats, err := service.Scan(ctx)
-		if err != nil {
+		if err != nil || stats["native_conflicts"] != pending {
 			t.Fatalf("scan: %+v %v", stats, err)
 		}
 		if n := identityCount(t, service, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending' AND client='antigravity'`); n != pending {
