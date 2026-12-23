@@ -4,20 +4,29 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/kitdine/agent-deck/internal/ingest"
 )
 
 const codexSignalCursorPrefix = "codex-signal-cursor:"
 
 // replayParserVersion marks a checkpoint whose source is read in full when it
 // is next seen.
-const replayParserVersion = -1
+const replayParserVersion = ingest.ReplayMarker
 
+// usageParserOutdated consults the usage revision the format registry holds
+// for the client's default format.
 func usageParserOutdated(client string, version int) bool {
-	return version != ParserVersion && (client == "codex" || version < 9 || version >= ParserVersion)
+	return ingest.ClientRevision(client, ingest.DomainUsage).Outdated(version)
 }
 
 func factsOnlyUpgrade(client string, version int) bool {
-	return client != "codex" && (version == 8 || client == "claude" && version == 7)
+	return ingest.ClientRevision(client, ingest.DomainUsage).FactsOnly(version)
+}
+
+// currentUsageRevision is the usage revision a publication records.
+func currentUsageRevision(client string) int {
+	return ingest.ClientRevision(client, ingest.DomainUsage).Current
 }
 
 // Like the Claude pending marker, this is private source-cursor metadata, not

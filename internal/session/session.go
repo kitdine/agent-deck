@@ -35,11 +35,11 @@ const (
 	replaceDocumentsSourceIdentity = "synthetic:replace-documents"
 )
 
+// sourceParserVersion is the session revision the format registry holds for
+// the client's default format: CodexTreeParserVersion for Codex rollouts and
+// ParserVersion otherwise.
 func sourceParserVersion(client string) int64 {
-	if client == "codex" {
-		return CodexTreeParserVersion
-	}
-	return ParserVersion
+	return int64(ingest.ClientRevision(client, ingest.DomainSession).Current)
 }
 
 const MaxPageLimit = 1000

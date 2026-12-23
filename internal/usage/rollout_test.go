@@ -408,7 +408,7 @@ func BenchmarkCompressedHistoryImport(b *testing.B) {
 	}
 }
 
-func TestT3TelemetryOnlyOwnsRolloutLessThreads(t *testing.T) {
+func TestT3TelemetryIgnoresRolloutFilenameAsOwnershipEvidence(t *testing.T) {
 	ctx := context.Background()
 	s := identityService(t)
 	identityInventory(t, s)
@@ -421,16 +421,16 @@ support_entry='',state='capture_only',reason='producer_unsupported'`)
 	}
 	path := filepath.Join(s.Home, ".codex", "archived_sessions", "rollout-2026-10-01T00-00-00-"+childThread+".jsonl")
 	encoder := rolloutEncoder(t)
-	// The metadata accounts under a different logical session. The rollout
-	// name identifies the OTel child whose contribution must be retracted.
+	// The name looks like the OTel child, but the metadata has no matching
+	// execution identity. Both already counted contributions survive.
 	writeRolloutBytes(t, path+".zst", encoder.EncodeAll([]byte(rolloutMeta("synthetic-parent")+rolloutUsage("synthetic-parent", 1, 25, "restored")), nil))
 	if _, err := s.Scan(ctx); err != nil {
 		t.Fatal(err)
 	}
 	for query, want := range map[string]int{
-		`SELECT count(*) FROM telemetry_observations WHERE state='otel_owned'`:  1,
-		`SELECT count(*) FROM telemetry_observations WHERE state='jsonl_owned'`: 1,
-		`SELECT COALESCE(sum(input_tokens),0) FROM usage_events`:                125,
+		`SELECT count(*) FROM telemetry_observations WHERE state='otel_owned'`:  2,
+		`SELECT count(*) FROM telemetry_observations WHERE state='jsonl_owned'`: 0,
+		`SELECT COALESCE(sum(input_tokens),0) FROM usage_events`:                225,
 	} {
 		if got := identityCount(t, s, query); got != want {
 			t.Fatalf("%s = %d, want %d", query, got, want)
@@ -443,7 +443,7 @@ support_entry='',state='capture_only',reason='producer_unsupported'`)
 	if _, err := identitySettle(s); err != nil {
 		t.Fatal(err)
 	}
-	if n := identityCount(t, s, `SELECT COALESCE(sum(input_tokens),0) FROM usage_events`); n != 125 {
+	if n := identityCount(t, s, `SELECT COALESCE(sum(input_tokens),0) FROM usage_events`); n != 225 {
 		t.Fatalf("source disappearance changed total to %d", n)
 	}
 }

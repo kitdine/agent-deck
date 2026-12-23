@@ -34,7 +34,7 @@ func TestPreparedRetractionProjectsAndRetries(t *testing.T) {
 			return false, err
 		}
 		defer tx.Rollback()
-		n, err := store.RetractTelemetryForJSONLThreads(ctx, tx, []string{thread}, receivedAt.Add(time.Hour))
+		n, err := replaceOwnedFixture(ctx, tx, thread, receivedAt.Add(time.Hour))
 		if err != nil {
 			return false, err
 		}
@@ -102,7 +102,7 @@ func TestCommittedPreparationCancellationRecoversProjection(t *testing.T) {
 					return false, err
 				}
 				defer tx.Rollback()
-				n, err := store.RetractTelemetryForJSONLThreads(ctx, tx, []string{thread}, receivedAt.Add(time.Hour))
+				n, err := replaceOwnedFixture(ctx, tx, thread, receivedAt.Add(time.Hour))
 				if err != nil {
 					return false, err
 				}
@@ -255,7 +255,7 @@ func TestReceiverPublishesCommittedRetractionAfterPreparationError(t *testing.T)
 								return false, err
 							}
 							defer tx.Rollback()
-							n, err := store.RetractTelemetryForJSONLThreads(ctx, tx, []string{thread}, receivedAt.Add(time.Hour))
+							n, err := replaceOwnedFixture(ctx, tx, thread, receivedAt.Add(time.Hour))
 							if err != nil {
 								return false, err
 							}
