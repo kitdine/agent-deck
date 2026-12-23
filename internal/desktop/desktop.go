@@ -258,6 +258,9 @@ type Service struct {
 	Location  *time.Location
 	// QuotaBootStamp supplies the read and refresh monotonic time source.
 	QuotaBootStamp func() *quota.BootStamp
+	// QuotaCommand builds the subscription section for the public quota
+	// command, which reports a paused route until a new reading replaces it.
+	QuotaCommand bool
 	// QuotaProbeCodex and QuotaProbeClaudeProse are test seams for
 	// RefreshQuota: nil in production, where RefreshQuota's quota.Scheduler
 	// uses that package's own real probes. A test injects a fake here so it

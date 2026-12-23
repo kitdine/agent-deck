@@ -93,7 +93,7 @@ func loadQuotaSubscription(ctx context.Context, opts *commandOptions) (desktop.S
 		return desktop.SubscriptionSnapshot{}, err
 	}
 	defer core.Close()
-	service := desktop.Service{Home: home, StateRoot: stateRoot, Now: quotaCommandNow}
+	service := desktop.Service{Home: home, StateRoot: stateRoot, Now: quotaCommandNow, QuotaCommand: true}
 	return service.BuildQuotaCommandSubscription(ctx, core, func(ctx context.Context, reader *quota.SnapshotReader, windows []quota.Window) (*quota.ClaudeLocalProjection, error) {
 		return readQuotaClaudeLocal(reader, ctx, home, stateRoot, windows, quotaCommandNow)
 	})

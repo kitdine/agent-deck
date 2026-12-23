@@ -327,16 +327,25 @@ func bindRetentionFailure(ctx context.Context, q quotaSQL, client Client, g Gene
 		return err
 	}
 	for _, e := range entries {
-		if e.Boundary.valid() && (e.Boundary.after(boundary) || e.Boundary.Stamp == boundary.Stamp) || e.Boundary.Stamp.Boot != boundary.Stamp.Boot && e.Boundary.Wall.After(boundary.Wall) {
+		if !e.bindFailure(boundary) {
 			continue
 		}
-		e.Boundary, e.Later = boundary, false
-		e.Later = e.laterThan(boundary)
 		if err = storeEvidence(ctx, q, e); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// bindFailure records a failure unless this evidence already carries it or a
+// later one.
+func (e *observationEvidence) bindFailure(boundary ObservationClock) bool {
+	if e.Boundary.valid() && (e.Boundary.after(boundary) || e.Boundary.Stamp == boundary.Stamp) || e.Boundary.Stamp.Boot != boundary.Stamp.Boot && e.Boundary.Wall.After(boundary.Wall) {
+		return false
+	}
+	e.Boundary, e.Later = boundary, false
+	e.Later = e.laterThan(boundary)
+	return true
 }
 
 // A row without evidence can still carry the failure, so that its stamp
@@ -644,7 +653,8 @@ func (r *SnapshotReader) DesktopRetention(ctx context.Context, root string, c Cl
 	modern := r.version.Schema >= store.QuotaRetentionSchemaVersion
 	var proof retentionProof
 	var digest string
-	var codexConfirmed bool
+	var codexConfirmed, resumed bool
+	var saved suspendedDisplay
 	if c != ClientCodex {
 		var id string
 		err = r.tx.QueryRowContext(ctx, "SELECT baseline_key_id FROM quota_identities WHERE client=?", c).Scan(&id)
@@ -676,11 +686,16 @@ func (r *SnapshotReader) DesktopRetention(ctx context.Context, root string, c Cl
 				return out, nil
 			}
 		}
-		if state.Invalidation == InvalidatedNonSubscription && out.KeyState != KeyReplaced {
+		if c == ClientAntigravity {
+			if saved, resumed, err = r.resumedAntigravity(ctx, u); err != nil {
+				return out, err
+			}
+		}
+		if state.Invalidation == InvalidatedNonSubscription && out.KeyState != KeyReplaced && !resumed {
 			out.Paused = true
 			return out, nil
 		}
-		if out.KeyState == KeyReplaced || state.Invalidation != "" || !state.InvalidatedAt.IsZero() {
+		if out.KeyState == KeyReplaced || !resumed && (state.Invalidation != "" || !state.InvalidatedAt.IsZero()) {
 			out.Withdrawn = true
 			return out, nil
 		}
@@ -736,6 +751,9 @@ func (r *SnapshotReader) DesktopRetention(ctx context.Context, root string, c Cl
 	windows, err := r.Windows(ctx, c)
 	if err != nil {
 		return out, err
+	}
+	if resumed {
+		windows = overlaySuspended(saved.windows, windows, bindings, entries)
 	}
 	boundary, pending := failureBoundary(entries, r.version.CoreEpoch, c)
 	if u.Envelope.Failure != "" && u.Envelope.FailureObservedAt.After(boundary.Wall) {
