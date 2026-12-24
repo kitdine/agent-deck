@@ -63,6 +63,17 @@ for environment in "" "GITHUB_ACTIONS=true" "RUNNER_ENVIRONMENT=github-hosted" "
 done
 echo "ok - refuses outside a GitHub-hosted runner and leaves nothing behind"
 
+python3 -B - "$root" <<'PY_CHECK'
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "scripts"))
+from sparkle_update_acceptance import background_session_sources
+if sources := background_session_sources(root):
+    sys.exit("background URLSession invalidates pktap attribution: " + ", ".join(sources))
+print("ok - App and Widget sources do not use background URLSession")
+PY_CHECK
+
 if grep -nE 'MACOS_(CERTIFICATE|SIGN|NOTARY|KEYCHAIN)|SPARKLE_ED_PRIVATE_KEY|UPDATE_ACCEPTANCE_CERTIFICATE' \
   "$entry" "$root/scripts/sparkle_update_acceptance.py" "$root/scripts/sparkle_rehearsal_probes.py" \
   "$root/scripts/sparkle-rehearsal-authorization.m" "$root/scripts/sparkle-acceptance-log-boundary.c" \
@@ -97,6 +108,9 @@ authorization=$!
 xcrun clang -Wall -Wextra -Werror "$root/scripts/sparkle-acceptance-log-boundary.c" \
   -o "$temporary/log-boundary" >"$temporary/log-boundary.log" 2>&1 &
 log_boundary=$!
+xcrun swiftc -warnings-as-errors "$root/scripts/sparkle-acceptance-resolver.swift" \
+  -o "$temporary/resolver-control" >"$temporary/resolver-control.log" 2>&1 &
+resolver_control=$!
 xcodebuild build-for-testing -project "$project" -scheme AgentDeckUpdateAcceptance -destination platform=macOS \
   -derivedDataPath "$temporary/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
   >"$temporary/xcodebuild.log" 2>&1 &
@@ -121,6 +135,12 @@ if wait "$log_boundary"; then
 else
   status=1
   cat "$temporary/log-boundary.log" >&2
+fi
+if wait "$resolver_control"; then
+  echo "ok - foreground URLSession resolver control compiles"
+else
+  status=1
+  cat "$temporary/resolver-control.log" >&2
 fi
 if wait "$compile" && [[ -d $(find "$temporary/DerivedData/Build/Products" -name 'AgentDeckUpdateAcceptanceTests.xctest' -print -quit) ]]; then
   echo "ok - the UI tests compile"

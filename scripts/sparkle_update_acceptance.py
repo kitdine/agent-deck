@@ -30,12 +30,14 @@ import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections import Counter
 from datetime import datetime, timezone
 from functools import partial
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import TCPServer
+from uuid import uuid4
 
 from sparkle_acceptance_log import log_command, mark_log_boundary, parse_log
 from sparkle_rehearsal_probes import (
@@ -104,8 +106,12 @@ APP_PROCESS_NAMES = {"AgentDeck", "agentdeck", "AgentDeckWidget"}
 # characters of a name (networkserviceproxy, com.apple.WebKit.Networking).
 # Services that decide for themselves what to fetch, such as trustd, are not here.
 RESOLVER = "mDNSResponder"
-PROXY_NAMES = {RESOLVER, "nsurlsessiond", "networkservicepr", "com.apple.WebKit"}
-MDNS_GROUPS = {("224.0.0.251", 5353), ("ff02::fb", 5353)}
+BACKGROUND_SESSION_PROXY = "nsurlsessiond"
+PROXY_IDLE_LIMIT = 300
+PROXY_NAMES = {RESOLVER, BACKGROUND_SESSION_PROXY, "networkservicepr", "com.apple.WebKit"}
+# Address ownership is only a label for human review, never a pass condition.
+APPLE_NETWORK = ipaddress.ip_network("17.0.0.0/8")
+SYSTEM_EXECUTABLE_ROOTS = tuple(Path(path) for path in ("/System/Library", "/usr/bin", "/usr/sbin", "/usr/libexec"))
 
 # What Sparkle 2.11.0 logs. SULogError writes the whole error chain, and these
 # descriptions are not localized (SUUpdateValidator.m 355 and 366, AppInstaller.m
@@ -324,10 +330,19 @@ def request_violations(requests, archive_name, private_values):
 PACKET = re.compile(r"^(?P<time>\d+\.\d+)\s+(?:\((?P<meta>[^)]*)\)\s+)?(?P<rest>(?:IP6?|ARP|ethertype).*)$")
 ENDPOINTS = re.compile(r"^IP6?\s+(?P<source>\S+)\s+>\s+(?P<target>\S+?):\s+(?P<detail>.*)$")
 TCP_FLAGS = re.compile(r"^Flags \[([^\]]*)\]")
-QUERY = re.compile(r"(?:^|\s)[A-Z][A-Za-z0-9]*(?: \(Q[UM]\))?\? (\S+)")
+QUERY = re.compile(r"(?:^|\s)([A-Z][A-Za-z0-9]*)(?: \(Q[UM]\))?\? (\S+)")
 # A packet and the event it proves are this close; both use the wall clock.
 ATTRIBUTION_SECONDS = 5
 FLOW_SECONDS = 60
+
+
+def background_session_sources(root):
+    """Look for Swift and Objective-C background URLSession constructors."""
+    constructor = re.compile(r"\bbackground\s*\(\s*withIdentifier\s*:|\bbackgroundSessionConfiguration(?:WithIdentifier)?\b")
+    paths = (path for name in ("AgentDeckApp", "AgentDeckShared", "AgentDeckWidget")
+             for path in (Path(root) / "apps/macos" / name).rglob("*")
+             if path.suffix in {".swift", ".m", ".mm", ".h"})
+    return sorted(str(path.relative_to(root)) for path in paths if constructor.search(path.read_text(encoding="utf-8")))
 
 
 def endpoint(value):
@@ -379,16 +394,22 @@ def parse_packets(text):
         # "eproc :" when only a UUID is known, which names nobody.
         named = [(role, name, int(pid)) for role, name, pid in re.findall(r"\b(e?proc) ([^:,()]*):(\d+)", meta)]
         proxies = {pid: name for role, name, pid in named if role == "proc" and name in PROXY_NAMES}
-        acts_for = [pid for role, name, pid in named
-                    if role == "eproc" and pid and pid not in proxies and name not in PROXY_NAMES]
+        effective_owners = [(name, pid) for role, name, pid in named if role == "eproc" and pid]
+        effective_count = len(re.findall(r"(?:^|[ ,])eproc(?=[: ,]|$)", meta))
+        proxy_pid = (next(iter(proxies)) if len(proxies) == 1
+                     and len(re.findall(r"(?:^|[ ,])proc(?=[: ,]|$)", meta)) == 1 else None)
+        other_origin = any(pid != proxy_pid for _, pid in effective_owners)
         source, target = endpoint(ends["source"]), endpoint(ends["target"])
         directions = set(re.findall(r"(?:^|[ ,])(in|out)(?=$|[ ,])", meta))
         tcp = TCP_FLAGS.match(ends["detail"])
         flags = set(tcp[1]) if tcp else set()
+        questions = QUERY.findall(ends["detail"])
         packets.append({
-            "time": float(match["time"]), "owners": {(name, pid) for _, name, pid in named},
-            "proxy": next(iter(proxies.values())) if proxies and not acts_for else None, "proxied": bool(proxies),
-            "queries": QUERY.findall(ends["detail"]),
+            "raw_line": line, "time": float(match["time"]), "owners": {(name, pid) for _, name, pid in named},
+            "proxy": next(iter(proxies.values())) if proxies and not other_origin else None, "proxied": bool(proxies),
+            "proxy_sender": next(iter(proxies.values())) if proxies else None, "proxy_pid": proxy_pid,
+            "effective_owners": effective_owners, "effective_count": effective_count,
+            "queries": [name for _, name in questions],
             "protocol": "tcp" if tcp else "udp" if source[1] is not None and target[1] is not None else None,
             "direction": directions.pop() if len(directions) == 1 else None,
             "source": source, "target": target,
@@ -441,32 +462,107 @@ def ownerless_flows(packets, pids, names=APP_PROCESS_NAMES):
                    and not any(abs(seen - packet["time"]) <= FLOW_SECONDS for seen in others.get(key(packet), []))})
 
 
-def is_multicast_dns(packet):
-    """The resolver's own link-local multicast. One socket serves every client,
-    so these packets can never name one, and they never leave the link."""
-    return (packet["proxy"] == RESOLVER and packet["protocol"] == "udp" and packet["source"][1] == 5353
-            and any(same_endpoint(packet["target"], group) for group in MDNS_GROUPS))
+def system_proxy_path(packet, history):
+    """Use the pktap sender PID and path observations bracketing this packet."""
+    matches = [record for record in history.get(packet.get("proxy_pid"), ())
+               if record["first_seen"] <= packet["time"] <= record["last_seen"]
+               and Path(record["path"]).name[:16] == packet["proxy_sender"]]
+    if len(matches) != 1:
+        return None
+    path = Path(matches[0]["path"])
+    return str(path) if any(path.is_relative_to(root) for root in SYSTEM_EXECUTABLE_ROOTS) else None
 
 
-def proxied_traffic(packets, since):
-    """What system proxies sent to other hosts, by whether they said for whom.
+def apple_address(host):
+    with contextlib.suppress(ValueError):
+        return ipaddress.ip_address(host) in APPLE_NETWORK
+    return False
 
-    `since` is the first start of the App. Before it the App cannot have asked
-    for anything; after it, its installer can outlive it, so the time between two
-    runs counts too. A query name never excuses a packet: the App can look up any
-    name. It is listed, with the process, time, and target, for a person to judge.
-    """
-    listed, sent = {}, [packet for packet in packets if packet["proxied"] and leaves(packet)]
-    for packet in sent:
-        if not packet["proxy"]:
+
+def safe_proxy_text(value, private):
+    """Keep tcpdump's header wording while masking identifiers and opaque tokens."""
+    for item in sorted(set(private.values()) - {""}, key=len, reverse=True):
+        value = re.sub(rf"(?<![A-Za-z0-9]){re.escape(item)}(?![A-Za-z0-9])", "<redacted>", value, flags=re.I)
+    return re.sub(r"(?i)gh[pousr]_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16}|[A-Za-z0-9_+=-]{32,}",
+                  "<redacted>", value)
+
+
+def proxy_observation(packet, since, system_proxies, app_pids, attribution_proven):
+    path = system_proxy_path(packet, system_proxies)
+    if owned(packet, app_pids, APP_PROCESS_NAMES):
+        verdict, basis = "App 出站", "发送者或 eproc 属于 App"
+    elif not path:
+        verdict, basis = "归属未决", "未核实系统发送路径"
+    elif packet["effective_count"] != len(packet["effective_owners"]):
+        verdict, basis = "归属未决", "有 eproc 但无法识别有效 PID"
+    elif any(pid != packet["proxy_pid"] for _, pid in packet["effective_owners"]):
+        verdict, basis = "已标注其他发起者", "eproc 未归到 App"
+    elif not attribution_proven:
+        verdict, basis = "归属未决", "系统代理归属对照未成立"
+    elif packet["direction"] != "out":
+        verdict, basis = "归属未决", "无法核实发送方向"
+    elif apple_address(packet["target"][0]):
+        verdict, basis = "系统自身流量", "已核实系统发送者，eproc 缺失或指向自身"
+    else:
+        verdict, basis = "系统自身流量（须人工判读）", "已核实系统发送者，eproc 缺失或指向自身，目标未确认为 Apple"
+    if packet["time"] < since:
+        basis += "（App 首次启动前）"
+    return path, verdict, basis
+
+
+def eproc_shape(packet):
+    count, valid = packet["effective_count"], len(packet["effective_owners"])
+    if not count:
+        return "无字段"
+    if count == valid:
+        return "有 PID"
+    if valid:
+        return "有 PID 及未识别字段"
+    if re.search(r"\beproc :(?=[ ,)]|$)", packet.get("raw_line", "")):
+        return "只有 UUID"
+    return "无有效 PID"
+
+
+def proxied_traffic(packets, since, system_proxies, app_pids=(), *, attribution_proven=False, private=None):
+    """Classify and group every potentially outbound proxy packet."""
+    listed = {}
+    private = private if private is not None else private_values()
+    for packet in packets:
+        if not packet["proxied"] or not leaves(packet):
             continue
-        verdict = "App 启动前，不判定" if packet["time"] < since else "mDNS 组播，不判定" if is_multicast_dns(packet) else "归属未决"
-        key = verdict, packet["proxy"], show(packet), " ".join(packet["queries"])
-        listed.setdefault(key, []).append(packet["time"])
-    return {"attributed": sum(not packet["proxy"] for packet in sent),
-            "unattributed": [{"verdict": verdict, "process": process, "target": target, "queries": queries,
-                              "time": min(times), "count": len(times)}
-                             for (verdict, process, target, queries), times in listed.items()]}
+        path, verdict, basis = proxy_observation(packet, since, system_proxies, app_pids, attribution_proven)
+        queries = safe_proxy_text(" ".join(packet["queries"]), private)
+        origin = ", ".join(f"{safe_proxy_text(name, private)}:{pid}" for name, pid in packet["effective_owners"])
+        if packet["effective_count"] != len(packet["effective_owners"]):
+            origin = f"{origin}, 无有效 PID" if origin else "有 eproc，无有效 PID"
+        key = verdict, packet["proxy_sender"], show(packet), queries, packet["proxy_pid"], path, origin, eproc_shape(packet), basis
+        if key not in listed:
+            listed[key] = [packet["time"], 0]
+        listed[key][0] = min(listed[key][0], packet["time"])
+        listed[key][1] += 1
+    return [{"verdict": verdict, "process": process, "target": target, "queries": queries,
+             "pid": pid, "path": path, "eproc": origin, "eproc_shape": shape, "basis": basis, "time": when, "count": count}
+            for (verdict, process, target, queries, pid, path, origin, shape, basis), (when, count) in listed.items()]
+
+
+def proxy_packet_evidence(work, name, packets, since, system_proxies, app_pids=(), *, attribution_proven=False):
+    evidence = work / "evidence"
+    private = private_values()
+    (evidence / f"{name}-proxy-executables.json").write_text(
+        json.dumps({pid: [dict(item, path=safe_proxy_text(item["path"], private)) for item in records]
+                    for pid, records in system_proxies.items()}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with (evidence / f"{name}-proxy-packets.jsonl").open("w", encoding="utf-8") as output:
+        for packet in packets:
+            if not packet["proxied"] or not leaves(packet):
+                continue
+            path, verdict, basis = proxy_observation(packet, since, system_proxies, app_pids, attribution_proven)
+            row = {"raw": safe_proxy_text(packet["raw_line"], private), "pid": packet["proxy_pid"], "path": path,
+                   "effective_pids": [pid for _, pid in packet["effective_owners"]],
+                   "eproc_field_count": packet["effective_count"], "eproc_shape": eproc_shape(packet),
+                   "verdict": verdict, "basis": basis}
+            output.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return proxied_traffic(packets, since, system_proxies, app_pids,
+                           attribution_proven=attribution_proven, private=private)
 
 
 def sent_by(packet, processes):
@@ -511,9 +607,10 @@ class Capture:
     connection made during it; the final record must still hold it.
     """
 
-    def __init__(self, path, run=subprocess.run, popen=subprocess.Popen, pause=time.sleep):
+    def __init__(self, path, run=subprocess.run, popen=subprocess.Popen, pause=time.sleep, timeout=None):
         self.path, self.process, self.run, self.popen, self.pause = Path(path), None, run, popen, pause
         self.control = None
+        self.timeout = timeout
 
     def __enter__(self):
         # Headers are enough, and a larger buffer keeps a ZIP download from
@@ -524,7 +621,7 @@ class Capture:
                 stdout=log, stderr=log, start_new_session=True)
         try:
             wait_for(lambda: self.path.exists() and b"listening on" in self.path.with_suffix(".log").read_bytes(),
-                     20, "tcpdump 没有开始记录")
+                     self.timeout or 20, "tcpdump 没有开始记录")
         except Failure:
             self.stop()
             raise
@@ -534,13 +631,14 @@ class Capture:
         if self.process and self.process.poll() is None:
             # Non-pty sudo can discard SIGINT on macOS. It relays SIGTERM
             # to tcpdump, which uses the same cleanup handler for both.
-            self.run(["sudo", "-n", "kill", "-TERM", str(self.process.pid)], check=False)
+            options = {"timeout": self.timeout} if self.timeout else {}
+            self.run(["sudo", "-n", "kill", "-TERM", str(self.process.pid)], check=False, **options)
             try:
-                self.process.wait(20)
+                self.process.wait(self.timeout or 20)
             except subprocess.TimeoutExpired:
-                self.run(["sudo", "-n", "kill", "-KILL", str(self.process.pid)], check=False)
+                self.run(["sudo", "-n", "kill", "-KILL", str(self.process.pid)], check=False, **options)
                 with contextlib.suppress(subprocess.TimeoutExpired):
-                    self.process.wait(20)
+                    self.process.wait(self.timeout or 20)
 
     def __exit__(self, *_):
         self.stop()
@@ -550,6 +648,10 @@ class Capture:
         started = time.monotonic()
         try:
             check(self.process.poll() is None, "抓包在场景结束前已经退出，之后的出站没有记录")
+            # SIGTERM breaks the libpcap loop before the last buffered batch
+            # is read. The default read interval is one second.
+            self.pause(2)
+            check(self.process.poll() is None, "抓包在收尾等待期间退出，无法确认已读取尾部报文")
             self.stop()
         finally:
             elapsed = time.monotonic() - started
@@ -575,7 +677,7 @@ class Capture:
         for _ in range(5):
             result = self.run(
                 ["sudo", "-n", "tcpdump", "-r", str(self.path), "-n", "-tt", "-k", "NPD"],
-                capture_output=True, text=True, errors="replace")
+                capture_output=True, text=True, errors="replace", **({"timeout": self.timeout} if self.timeout else {}))
             # Only a running capture can end in a half-written block.
             if result.returncode == 0 or self.process.poll() is not None or "truncated" not in result.stderr:
                 break
@@ -804,6 +906,20 @@ class Host:
                 rows.append({"pid": int(fields[0]), "ppid": int(fields[1]), "uid": int(fields[2]), "path": fields[3]})
         return rows
 
+    def proxy_executables(self):
+        rows = self.run("ps", "-axo", "pid=,lstart=,comm=", env={**os.environ, "LC_ALL": "C"}, timeout=3).stdout
+        found = []
+        for line in rows.splitlines():
+            fields = line.split(None, 6)
+            if len(fields) != 7 or Path(fields[6]).name[:16] not in PROXY_NAMES:
+                continue
+            with contextlib.suppress(OSError, ValueError):
+                path = Path(fields[6])
+                if path.is_absolute():
+                    start = datetime.strptime(" ".join(fields[1:6]), "%a %b %d %H:%M:%S %Y").timestamp()
+                    found.append((int(fields[0]), start, str(path.resolve(strict=True))))
+        return found
+
     def app_processes(self):
         return [p for p in self.processes() if p["path"] == str(self.installed / "Contents/MacOS/AgentDeck")]
 
@@ -933,14 +1049,24 @@ class Host:
                     "cdhash": dict(line.split("=", 1) for line in shown.splitlines() if "=" in line).get("CDHash")}
         return None
 
-    def widget_registration(self):
+    def widget_registration_text(self, artifact=None):
+        result = self.run("/usr/bin/pluginkit", "-m", "-A", "-D", "-vv", "-i", WIDGET_ID, check_status=False)
+        if artifact:
+            path = self.work / "evidence" / artifact
+            path.write_text(result.stdout, encoding="utf-8")
+            if result.stderr:
+                path.with_suffix(".stderr.txt").write_text(result.stderr, encoding="utf-8")
+        check(result.returncode == 0, f"读取 Widget 扩展登记失败（退出码 {result.returncode}）：{result.stderr.strip()}")
+        return result.stdout
+
+    def widget_registration(self, artifact=None):
         """The one registration at the installed path, with the version it was made for."""
         expected = str(self.installed / "Contents/PlugIns/AgentDeckWidget.appex")
         snapshot = ""
 
         def read_paths():
             nonlocal snapshot
-            snapshot = self.run("/usr/bin/pluginkit", "-m", "-A", "-D", "-vv", "-i", WIDGET_ID).stdout
+            snapshot = self.widget_registration_text(artifact)
             return widget_registration_paths(snapshot)
 
         def unregister(path):
@@ -1066,6 +1192,8 @@ class Context:
         self.relaunch_requested = None
         # What system proxies sent during the capture; None without one.
         self.proxied = None
+        self.proxy_history = None
+        self.proxy_attribution_proven = False
         self.sampler_stop = threading.Event()
 
     # Recording
@@ -1074,13 +1202,46 @@ class Context:
         self.steps.append({"step": step, "measured": measured})
         print(f"  ok  {step} {json.dumps(measured, ensure_ascii=False)}", flush=True)
 
+    def start_process_sampler(self, *, capture_proxies):
+        if capture_proxies:
+            self.proxy_history = {}
+            self.sample_proxy_paths()
+        sampler = threading.Thread(target=self.sample_processes, daemon=True)
+        sampler.start()
+        return sampler
+
     def sample_processes(self):
         """Observe the installed App and its installers independently of cleanup ownership."""
         while not self.sampler_stop.is_set():
             with contextlib.suppress(Failure, OSError):
                 roots = {p["pid"] for p in self.host.app_processes()} | {p["pid"] for p in self.host.updaters()}
                 self.pids |= self.host.tree(roots)
+            if self.proxy_history is not None:
+                self.sample_proxy_paths()
             self.sampler_stop.wait(0.5)
+
+    def sample_proxy_paths(self):
+        before = self.clock.time()
+        with contextlib.suppress(Failure, OSError, subprocess.TimeoutExpired):
+            observations = self.host.proxy_executables()
+            after = self.clock.time()
+            for pid, start, path in observations:
+                records = self.proxy_history.setdefault(pid, {})
+                record = records.setdefault((start, path), {"start": start, "path": path, "first_seen": after})
+                record["last_seen"] = before
+
+    def finish_proxy_paths(self, sampler):
+        self.sampler_stop.set()
+        sampler.join(5)
+        if sampler.is_alive():
+            return {}
+        self.sample_proxy_paths()
+        return self.proxy_path_history()
+
+    def proxy_path_history(self):
+        # Copy the mappings before taking a live view of the sampler's records.
+        return {pid: [record.copy() for record in records.copy().values()]
+                for pid, records in self.proxy_history.copy().items()}
 
     def identify(self, pid, expected=None):
         process = {"pid": pid, "start": self.host.started(pid), "end": None}
@@ -1472,48 +1633,60 @@ def flow(ctx):
              UPDATE_TIMEOUT, "安装器没有启动", clock=ctx.clock)
     ctx.clock.sleep(STAGE_SECONDS)
     ctx.expect_unchanged(before, "退出之前")
+    observe_widget_registration(ctx, "退出安装替换前", "widget-registration-before-replacement.txt")
     ctx.quit()
     after = ctx.wait_replaced(before, "退出时安装")
     ctx.clock.sleep(15)
     check(not ctx.host.app_processes(), "退出时安装不应主动重启 App")
-    # The system may keep the entry it made for the old version until the new
-    # App registers itself, so the entry's version is recorded, not judged.
-    # It gets the same time to change as after a launch before it is noted.
-    begin = ctx.clock.time()
-    registration = wait_widget_registration(ctx, "退出安装后、首次重启前扩展没有保持注册",
-                                            interval=2, allow_existing=True)
+    # Release App registers its own extension at launch. Absence before
+    # launch is an observation, but a different registered path is a failure.
+    registration = observe_widget_registration(ctx, "退出安装后、首次重启前", "widget-registration-before-first-launch.txt",
+                                              require_installed_path=True)
     check_extension(ctx, "退出安装后、首次重启前")
     ctx.record("开启自动下载后的退出时安装", 替换前=before["version"], 替换后=after["version"], 自动重启=False,
-               首次重启前扩展已注册=True, **{REGISTERED_BEFORE: registration["version"]}, 登记观察秒数=round(ctx.clock.time() - begin))
+               **{REGISTERED_BEFORE: registration})
     widget_boundary = widget_diagnostic_boundary(ctx.host)
     _, process = ctx.launch()
-    expect_widget_registration(ctx, process["pid"], "退出安装后首次启动", widget_boundary)
+    expect_widget_registration(ctx, process["pid"], "退出安装后首次启动", widget_boundary,
+                               artifact="widget-registration-after-first-launch.txt")
 
 
 def is_new(registration):
     return bool(registration) and registration["version"] in (NEW_VERSION, NEW_BUILD)
 
 
-def wait_widget_registration(ctx, message, *, interval=0.5, allow_existing=False):
+def observe_widget_registration(ctx, step, artifact, *, require_installed_path=False):
+    try:
+        snapshot = ctx.host.widget_registration_text(artifact)
+        paths = widget_registration_paths(snapshot)
+    except (Failure, ProbeError, OSError) as error:
+        ctx.record(f"{step}：扩展登记观察", 原文=artifact, 错误=str(error))
+        return "查询失败"
+    ctx.record(f"{step}：扩展登记观察", 原文=artifact, 路径=paths)
+    if require_installed_path:
+        expected = str(ctx.host.installed / "Contents/PlugIns/AgentDeckWidget.appex")
+        other = [path for path in paths if path != expected]
+        check(not other, f"{step}：Widget 已登记到其它路径：{other}")
+    registration = parse_registration(snapshot)
+    return registration["version"] if registration else "无登记" if not paths else "登记版本未唯一取得"
+
+
+def wait_widget_registration(ctx, message, artifact=None):
     """Allow the registry to settle, retaining the final observation for diagnostics."""
-    registration = last = None
+    last = None
 
     def registered():
-        nonlocal registration, last
+        nonlocal last
         try:
-            registration = last = ctx.host.widget_registration()
+            registration = last = ctx.host.widget_registration(artifact)
         except Failure as error:
-            registration = None
             last = str(error)
+            return None
         return registration if is_new(registration) else None
 
     try:
-        return wait_for(registered, REGISTRATION_SECONDS, message, interval, ctx.clock)
+        return wait_for(registered, REGISTRATION_SECONDS, message, clock=ctx.clock)
     except Failure as error:
-        # Before first launch only, a still-valid registration for the old
-        # extension is evidence that registration survived the replacement.
-        if allow_existing and registration:
-            return registration
         raise Failure(f"{error}，最后一次为 {last}") from None
 
 
@@ -1533,9 +1706,9 @@ def widget_diagnostic_boundary(host):
         return error
 
 
-def expect_widget_registration(ctx, pid, step, boundary):
+def expect_widget_registration(ctx, pid, step, boundary, artifact=None):
     installed = check_extension(ctx, step)
-    registration = wait_widget_registration(ctx, f"{step}：系统登记的扩展不是新版")
+    registration = wait_widget_registration(ctx, f"{step}：系统登记的扩展不是新版", artifact)
     ctx.record(f"{step}：新版扩展已注册", 登记的版本=registration["version"],
                扩展代码摘要=installed["cdhash"], 新版进程=pid)
     record_widget_reload_diagnostic(ctx, pid, step, boundary)
@@ -2004,19 +2177,20 @@ def private_values():
     return {"用户名": os.environ.get("USER", ""), "主目录": str(Path.home()), "主机名": socket.gethostname().split(".")[0]}
 
 
-def run_scenario(name, ctx, scenario=None):
+def run_scenario(name, ctx, scenario=None, *, sampler=None):
     """Runs one scenario and always returns a result, never a bare exception."""
     result = {"scenario": name, "status": "passed", "reason": None}
-    sampler = threading.Thread(target=ctx.sample_processes, daemon=True)
-    sampler.start()
+    sampler = sampler or ctx.start_process_sampler(capture_proxies=ctx.capture is not None)
     try:
         (scenario or RUNNERS[name])(ctx)
         if ctx.capture is not None:
             # The record runs until the App has quit, not until the last step.
             ctx.quit_if_running()
             packets, requests = ctx.capture.finish(), ctx.feed.since(ctx.started)
-            # Listed before anything is judged, so a failed scenario keeps it too.
-            ctx.proxied = proxied_traffic(packets, min([p["start"] for p in ctx.processes], default=ctx.started))
+            system_proxies = ctx.finish_proxy_paths(sampler)
+            since = min([p["start"] for p in ctx.processes], default=ctx.started)
+            ctx.proxied = proxy_packet_evidence(ctx.work, name, packets, since, system_proxies, ctx.pids,
+                                               attribution_proven=ctx.proxy_attribution_proven)
             check(requests, "本场景没有观察到 App 的请求，抓包缺少正向对照，零出站结论不成立")
             missed = unattributed_requests(packets, requests, ctx.processes)
             check(not missed, f"抓包没有把 {len(missed)} 个回环请求归到 App，零出站结论不成立")
@@ -2024,12 +2198,13 @@ def run_scenario(name, ctx, scenario=None):
             check(not ownerless, f"有新连接无法排除来自 App：{ownerless[:5]}")
             outside = outside_targets(packets, ctx.pids)
             check(not outside, f"App 或其子进程连接了非回环目标：{outside}")
-            undecided = [entry for entry in ctx.proxied["unattributed"] if entry["verdict"] == "归属未决"]
-            check(not undecided, "系统代理发出的非回环报文没有发起进程，归属未决：" + "；".join(
-                f"{entry['process']} → {entry['target']}（{entry['queries'] or '无查询名'}，{entry['count']} 条）" for entry in undecided[:5]))
-            aside = sum(entry["count"] for entry in ctx.proxied["unattributed"])
+            undecided = [entry for entry in ctx.proxied if entry["verdict"] == "归属未决"]
+            check(not undecided, "系统代理报文归属未决：" + "；".join(
+                f"{entry['process']} → {entry['target']}（{entry['basis']}，{entry['count']} 条）" for entry in undecided[:5]))
+            aside = sum(entry["count"] for entry in ctx.proxied if entry["verdict"].startswith("系统自身流量"))
+            manual = sum(entry["count"] for entry in ctx.proxied if entry["verdict"] == "系统自身流量（须人工判读）")
             ctx.record("进程级出站记录", 正向对照=f"{len(requests)} 个回环请求全部归到 App", 非回环目标=0, 记录包数=len(packets),
-                       结论不含=f"{aside} 条没有发起进程的系统代理报文，见「系统代理报文」")
+                       结论不含=f"{aside} 条系统自身流量，见「系统代理报文」", 其中须人工判读=f"{manual} 条")
         violations = request_violations(ctx.feed.since(ctx.started), ctx.archive, private_values())
         check(not violations, "请求超出允许范围：" + "；".join(sorted(set(violations))[:5]))
     except NotExecuted as reason:
@@ -2081,18 +2256,19 @@ def render_results(results):
 
 
 def render_proxied(results):
-    """Every packet of a system proxy that did not say for whom it was sent."""
-    seen = [(result["scenario"], result["proxied"]) for result in results if result.get("proxied")]
-    if not seen:
+    rows = []
+    for result in results:
+        for entry in sorted(result.get("proxied") or (), key=lambda item: item["time"]):
+            stamp = datetime.fromtimestamp(entry["time"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            fields = (f"`{result['scenario']}`", entry["verdict"], entry["process"], stamp, entry["target"],
+                      entry["queries"] or "—", entry["count"], entry["pid"] or "—", entry["path"] or "—",
+                      entry["eproc"] or "无", entry["basis"])
+            rows.append("| " + " | ".join(cell(value) for value in fields) + " |")
+    if not rows:
         return "本次未取得"
-    lines = [f"- `{name}`：{proxied['attributed']} 条有发起进程，{sum(e['count'] for e in proxied['unattributed'])} 条没有。"
-             for name, proxied in seen]
-    rows = [f"| `{name}` | {entry['verdict']} | {cell(entry['process'])} | "
-            f"{datetime.fromtimestamp(entry['time'], timezone.utc).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} | "
-            f"{cell(entry['target'])} | {cell(entry['queries'] or '—')} | {entry['count']} |"
-            for name, proxied in seen for entry in sorted(proxied["unattributed"], key=lambda e: e["time"])]
-    head = ["", "| 场景 | 处理 | 进程 | 首次时间（UTC） | 目标 | 查询名 | 条数 |", "| --- | --- | --- | --- | --- | --- | --- |"]
-    return "\n".join(lines + (head + rows if rows else []))
+    columns = ("场景", "处理", "进程", "首次时间（UTC）", "目标", "查询名", "条数", "PID", "路径", "eproc", "依据")
+    header = ["| " + " | ".join(columns) + " |", "| " + " | ".join("---" for _ in columns) + " |"]
+    return "\n".join(header + rows)
 
 
 def fill_template(template, values):
@@ -2105,6 +2281,7 @@ def summary_values(work, results, environment):
     observed = [step["measured"][REGISTERED_BEFORE] for result in results for step in result["steps"]
                 if REGISTERED_BEFORE in step["measured"]]
     values = {
+        "proxy_control": rendered_proxy_control(work),
         "registered_before": observed[-1] if observed else "本次未取得",
         "event": environment.get("GITHUB_EVENT_NAME"), "run_id": environment.get("GITHUB_RUN_ID"),
         "run_attempt": environment.get("GITHUB_RUN_ATTEMPT"),
@@ -2128,6 +2305,144 @@ def free_port():
         return probe.getsockname()[1]
 
 
+def resolver_control_matches(packet, control, history):
+    """The actual system resolver named the known foreground client's PID."""
+    return (packet["proxy_sender"] == RESOLVER and packet["direction"] == "out" and packet["target"][1] == 53
+            and packet["effective_count"] == 1 and len(packet["effective_owners"]) == 1
+            and packet["effective_owners"][0][1] == control["pid"]
+            and control["start"] <= packet["time"] <= control["end"]
+            and control["name"] in [name.rstrip(",").rstrip(".").lower() for name in packet["queries"]]
+            and system_proxy_path(packet, history) is not None)
+
+
+def prove_proxy_attribution(work, host, *, capture_factory=Capture, popen=subprocess.Popen, clock=time):
+    """Both run modes use the same foreground control without an idle wait."""
+    work = Path(work)
+    ctx = Context(work, None, None, host, clock=clock)
+    sampler = None
+    control = {"name": f"ad-resolver-{uuid4().hex[:16]}.example.com"}
+    outcome = {"status": "not_completed", "control": control, "proxied": []}
+    try:
+        check(not host.app_processes(), "归属对照要求没有已启动的 App")
+        sampler = ctx.start_process_sampler(capture_proxies=True)
+        with capture_factory(work / "proxy-control.pcapng", timeout=4) as capture:
+            control["start"] = clock.time()
+            with popen([str(work / "resolver-control"), control["name"]],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as client:
+                control["pid"] = client.pid
+                try:
+                    _, stderr = client.communicate(timeout=10)
+                except BaseException:
+                    if client.poll() is None:
+                        client.kill()
+                        client.wait(timeout=5)
+                    raise
+            control["end"] = clock.time()
+            check(client.returncode == 0, f"前台 DNS 对照助手失败：{stderr.strip()}")
+            packets = capture.finish()
+        history = ctx.finish_proxy_paths(sampler)
+        demonstrated = any(resolver_control_matches(packet, control, history) for packet in packets if packet["proxied"])
+        outcome["proxied"] = proxy_packet_evidence(work, "resolver-control", packets, 0, history, attribution_proven=demonstrated)
+        check(demonstrated, "未观察到系统 mDNSResponder 代发该查询且 eproc 指向对照 PID")
+        outcome["status"] = "passed"
+    except (Failure, OSError, subprocess.SubprocessError) as error:
+        outcome["reason"] = str(error)
+    finally:
+        ctx.sampler_stop.set()
+        if sampler is not None:
+            sampler.join(5)
+        (work / "evidence/proxy-control.json").write_text(json.dumps(outcome, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    check(outcome["status"] == "passed", outcome.get("reason", "归属对照未完成"))
+    return outcome
+
+
+def rendered_proxy_control(work):
+    saved = work / "evidence/proxy-control.json"
+    if not saved.is_file():
+        return "本次未取得"
+    outcome = json.loads(saved.read_text(encoding="utf-8"))
+    control = outcome["control"]
+    state = "通过" if outcome["status"] == "passed" else f"未完成：{outcome.get('reason', '—')}"
+    return (f"{state}。前台 URLSession 对照 PID：{control.get('pid', '—')}。\n\n"
+            + render_proxied([{"scenario": "proxy-control", "proxied": outcome["proxied"]}]))
+
+
+def classified_background_session(packet, history, app_pids):
+    if packet["proxy_sender"] != BACKGROUND_SESSION_PROXY or not leaves(packet):
+        return False
+    _, verdict, _ = proxy_observation(packet, 0, history, app_pids, attribution_proven=True)
+    return verdict in ("系统自身流量", "系统自身流量（须人工判读）", "已标注其他发起者")
+
+
+def proxy_counts(rows):
+    counts = Counter()
+    for row in rows:
+        counts[row["process"], row["eproc_shape"], row["verdict"]] += row["count"]
+    for process in PROXY_NAMES - {process for process, _, _ in counts}:
+        counts[process, "—", "—"] = 0
+    return [{"process": process, "eproc_shape": shape, "verdict": verdict, "count": count}
+            for (process, shape, verdict), count in sorted(counts.items())]
+
+
+def observe_idle_proxies(work, host, *, capture_factory=Capture, clock=time):
+    """After the common control passed, look for classified nsurlsessiond traffic."""
+    ctx = Context(work, None, None, host, clock=clock)
+    sampler = None
+    outcome = {"status": "not_completed", "observation": "未完成", "idle_seconds": 0, "proxied": []}
+    try:
+        check(not host.app_processes(), "演练静置要求没有已启动的 App")
+        sampler = ctx.start_process_sampler(capture_proxies=True)
+        with capture_factory(work / "proxy-idle.pcapng", timeout=4) as capture:
+            start = clock.monotonic()
+            deadline = start + PROXY_IDLE_LIMIT
+            cutoff = clock.time() + PROXY_IDLE_LIMIT
+            while clock.monotonic() < deadline:
+                check(capture.process.poll() is None, "静置抓包提前退出")
+                packets = capture.packets()
+                history = ctx.proxy_path_history()
+                if any(packet["time"] <= cutoff and classified_background_session(packet, history, ctx.pids)
+                       for packet in packets):
+                    break
+                clock.sleep(max(0, min(5, deadline - clock.monotonic())))
+            outcome["idle_seconds"] = round(min(PROXY_IDLE_LIMIT, clock.monotonic() - start), 2)
+            packets = capture.finish()
+        history = ctx.finish_proxy_paths(sampler)
+        outcome["proxied"] = proxy_packet_evidence(work, "proxy-idle", packets, 0, history, ctx.pids, attribution_proven=True)
+        observed = any(packet["time"] <= cutoff and classified_background_session(packet, history, ctx.pids)
+                       for packet in packets)
+        outcome["observation"] = "已观察到" if observed else "未观察到"
+        check(not any(row["verdict"] in ("归属未决", "App 出站") for row in outcome["proxied"]),
+              "演练静置观察到归属未决或属于 App 的代理报文")
+        outcome["status"] = "passed"
+    except (Failure, OSError, subprocess.SubprocessError) as error:
+        outcome["reason"] = str(error)
+    finally:
+        ctx.sampler_stop.set()
+        if sampler is not None:
+            sampler.join(5)
+        outcome["counts"] = proxy_counts(outcome["proxied"])
+        (work / "evidence/proxy-idle.json").write_text(json.dumps(outcome, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    check(outcome["status"] == "passed", outcome.get("reason", "静置取证未完成"))
+    return outcome
+
+
+def rendered_idle_proxies(work):
+    saved = work / "evidence/proxy-idle.json"
+    if not saved.is_file():
+        return "本次未取得"
+    outcome = json.loads(saved.read_text(encoding="utf-8"))
+    totals = Counter()
+    for row in outcome["counts"]:
+        totals[row["process"]] += row["count"]
+    counts = "、".join(f"{process} {count} 条" for process, count in sorted(totals.items()))
+    lines = [f"静置 {outcome['idle_seconds']} 秒。nsurlsessiond 已归类报文：{outcome['observation']}。",
+             "", f"代理出站条数：{counts}。", "",
+             "| 进程 | eproc 形态 | 归类结果 | 条数 |", "| --- | --- | --- | --- |"]
+    lines.extend(f"| {row['process']} | {row['eproc_shape']} | {row['verdict']} | {row['count']} |" for row in outcome["counts"])
+    lines += ["", render_proxied([{"scenario": "proxy-idle", "proxied": outcome["proxied"]}])]
+    return "\n".join(lines)
+
+
 def command_run(options):
     work = Path(options.work_dir).resolve()
     evidence = work / "evidence"
@@ -2140,6 +2455,9 @@ def command_run(options):
     try:
         try:
             prove_capture(work, feed)
+            if any(name not in ("schema", "a7") or (name == "a7" and not a7_blocked()) for name in selected):
+                prove_proxy_attribution(work, host)
+                host.proxy_attribution_proven = True
         except Failure as error:
             # Without attribution no zero-request conclusion is possible, so no
             # scenario starts.
@@ -2226,12 +2544,13 @@ def run_with_ui(name, work, feed, host):
     bridge = Bridge()
     result_bundle = work / f"{name}.xcresult"
     ctx = Context(work, feed, bridge, host)
+    ctx.proxy_attribution_proven = getattr(host, "proxy_attribution_proven", False)
     result = {"scenario": name, "status": "passed", "reason": None, "steps": ctx.steps}
     environment = {**os.environ,
                    "TEST_RUNNER_GITHUB_ACTIONS": os.environ["GITHUB_ACTIONS"],
                    "TEST_RUNNER_RUNNER_ENVIRONMENT": os.environ["RUNNER_ENVIRONMENT"],
                    "TEST_RUNNER_AGENTDECK_ACCEPTANCE_BRIDGE": f"http://127.0.0.1:{bridge.port}/"}
-    tests = None
+    tests = sampler = None
     cleanup_attempted = False
     try:
         with (evidence / f"{name}-ui.log").open("wb") as log:
@@ -2241,6 +2560,7 @@ def run_with_ui(name, work, feed, host):
                  "-derivedDataPath", str(work / "ui-derived-data"), "-resultBundlePath", str(result_bundle)],
                 env=environment, stdout=log, stderr=log)
             print(f"  launched xcodebuild PID {tests.pid}", flush=True)
+            sampler = ctx.start_process_sampler(capture_proxies=True)
             with Capture(work / f"{name}.pcapng") as capture:
                 ctx.capture = capture
                 try:
@@ -2248,7 +2568,7 @@ def run_with_ui(name, work, feed, host):
                     # hosts, and the App's own feed requests in run_scenario.
                     prove_outside(capture)
                     bridge.call("ready", timeout=240)
-                    result = run_scenario(name, ctx)
+                    result = run_scenario(name, ctx, sampler=sampler)
                 except Failure as error:
                     result = {"scenario": name, "status": "failed", "reason": str(error), "steps": ctx.steps}
                 except Interrupted:
@@ -2278,6 +2598,9 @@ def run_with_ui(name, work, feed, host):
         else:
             finish_scenario(name, ctx, evidence, result, ui=False)
     finally:
+        if sampler is not None:
+            ctx.sampler_stop.set()
+            sampler.join(5)
         try:
             if tests is not None and tests.poll() is None:
                 tests.kill()
@@ -2428,10 +2751,18 @@ def command_rehearse(options):
             raise Failure(f"兜底清理未完成：{error}") from error
         check(restored.returncode == 0, "兜底清理没有恢复授权项")
 
+    def proxy_controls():
+        host = Host(work)
+        outcome = prove_proxy_attribution(work, host)
+        observe_idle_proxies(work, host)
+        check(not any(row["verdict"] in ("归属未决", "App 出站") for row in outcome["proxied"]),
+              "演练对照观察到归属未决或属于 App 的代理报文")
+
     try:
         feed.start()
         for title, action in (("回环服务提供三组 feed，停止后不可达", served),
                               ("pktap 归因回环与非回环对照", lambda: prove_capture(work, feed)),
+                              ("系统代理归属对照与无 App 静置", proxy_controls),
                               ("两个授权项改写、读回、恢复，以及中断后的兜底恢复", rights)):
             try:
                 action()
@@ -2450,6 +2781,9 @@ def command_rehearse(options):
              f"候选提交 `{build['commit']}`", "", "| 检查 | 结果 |", "| --- | --- |",
              "| 两个候选、appcast 与反例 ZIP | 通过 |", "| UI 测试编译 | 通过 |"]
     lines += [f"| {title} | {cell(outcome)} |" for title, outcome in steps]
+    lines += ["", "### 系统代理归属对照", "", rendered_proxy_control(work),
+              "", "### 系统代理静置观察", "", rendered_idle_proxies(work)]
+
     labels = {"positive": "观察到", "negative": "阴性", "not_completed": "未完成", "manual_review": "需人工判读"}
     lines += ["", "### 诊断探测（独立记录）", "", "| 探测 | 结论 | 原因 | 清理 |", "| --- | --- | --- | --- |"]
     for name, result in diagnostics.items():
