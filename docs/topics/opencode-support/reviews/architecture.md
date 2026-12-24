@@ -650,3 +650,36 @@ Completion gate: VERIFIED
 - **Reviewed state** 分支 `t3/opencode-usage-design`，HEAD `66e5294c680e0ad37beab2cc68db603e9bcb1e17` 上的未提交文档修订。六份文档的 Git blob：`requirements.md` `b2074c6c8602f4e9ff45d87f020739e5e09a1475`、`architecture.md` `29c98a2606090664bbb53f503646f7f9ae418205`、`ux/cli.md` `2a0bcad5903f24e74879db292edbd59d448b9612`、`ux/menubar.md` `4a0785435594af5c299892060569972895b7cf59`、`ux/widget.md` `366ad541de8f0151d11465648f66793049489ba9`、`tasks.md` `faac8c71860baac7e81a411bf0337062c3236e30`。六份合并的补丁指纹（`git diff HEAD -- docs/topics/opencode-support` 的 `git hash-object`）为 `a8db42652d368514c9846c9c7f72fb8052e12016`。`retained-scan-and-replay` 的未提交代码候选指纹 `14959afb26bd1c0adc5ac3b1ab3c96ad9476d719` 在八次评审期间没有变化，不在本评审范围内。
 - **证据命令与退出码** `python3 scripts/check-docs.py`、`scripts/check-topic-docs.sh opencode-support`、`git diff --check` 退出 0。第四至第七次的合同模型探针合计 23 项通过，3 项故障变异被捕获；评审自写的合成库探针 13 项通过。
 - **未覆盖范围** 没有运行产品测试，没有渲染界面，没有打开真实的 OpenCode 数据库，没有复审未提交的代码。
+
+## Round 13 — 2026-12-24
+
+### 📋 文档复评
+
+📊 综合评分：9.5/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题
+
+无。
+
+#### 🟡 建议改进
+
+- 第 595 行的「整成员入口」宜写成「整成员写入口」，与任务文档一致；第 530 行仍允许缺席时调用现行 `MarkAbsent`。不影响结论，下次修改本文档时一并收紧。
+
+#### 📝 总结
+
+- Reviewed state：HEAD `1b9d50dbc05912d65e3e617d72475d10bf2fe1d8`，`docs/topics/opencode-support/architecture.md` blob `3ae63eefc483e51fa26966bcbc25af55b7fa3ab8`。
+- 起因。任务 3 实现候选的第六轮冷评审报告 OCS-T3-R6-F1：任务节与本文档的接口表要求使用 `incremental-ingest` 任务 6 的整成员写入口，候选的事实账本只有测试替身。该入口在另一分支评审中，尚未并入本分支；任务 3a 之后历史改走 6a 的分页入口，当前改走 6b 的定稿入口。
+- 裁定。执笔者选定：任务 3 以事实账本和历史归属替身，加真实登记、库存和覆盖事务验收，不等任务 6 的生产整成员写入口。真实持久记账首次由 3a 经 6a、6b 接入并验收。主控事先的倾向相同。这是任务边界的调整，不是产品决定。
+- 评审者与方法。执笔为 Codex `gpt-6.2-sol`，`high`。评审为 Claude `claude-opus-5-6`，`high`，与执笔不同 harness，评过本专题此前的设计修订。只读，未运行产品测试。
+- 判断。3a 之后没有 OpenCode 路径再使用整成员写桥；`incremental-ingest` 的任务 8、9 以替身验收，依赖里没有本专题任务 3；原属任务 3 的验收没有在 3 与 3a 之间落空。另一种做法要等另一分支合入，再写一座随后要拆的桥，验证的也不是产品最终使用的写入路径。
+- 任务 3 通过的含义。任务 3 的 PASS 不证明真实持久记账。3a 通过前，不得据任务 3 宣称 OpenCode 用量可用或可以发布。
+- 一处更正。任务 3「任何路径不出现 `unproven`」改为只禁止谱系未证的隔离终态。首批提交后、覆盖完成前的登记占位本来就存在，这是更正，不是放宽。
+- 未受影响。Round 12 的十条残余限制、设计裁定 A 至 D 继续有效。其中第 8 条的合同同步已完成，迁移排号和版本装配仍待主控。
+- 新增残余限制。替身与真实写入口的行为差异要到 3a 才能发现，届时可能返工。
+- 对其他专题。执笔者提出的两处澄清经评审判断都不必改：`versioned-client-adapters` 那句讲的是读取接口，任务 3 确实在用；`incremental-ingest` 那句的「两项」指 6a、6b，仍然正确。两个专题的已交付文档不重开。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh opencode-support`、`git diff --check` 均退出 0。
+- 范围限制。未评审任务 3 的代码候选。6a、6b、3a 尚未实现，3a 门槛的可执行性只按文字和命令选择器判断。

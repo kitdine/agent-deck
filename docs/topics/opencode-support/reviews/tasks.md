@@ -560,3 +560,33 @@ Completion gate: VERIFIED
 - **评审者与方法** 末轮评审者为 T3 Code 中的 Claude Opus 5.6（high）冷会话，与执笔的 Codex gpt-6.2-sol 分属不同 harness，只读。
 - **Reviewed state** 分支 `t3/opencode-usage-design`，HEAD `66e5294c680e0ad37beab2cc68db603e9bcb1e17` 上的未提交文档修订。六份文档的 Git blob：`requirements.md` `b2074c6c8602f4e9ff45d87f020739e5e09a1475`、`architecture.md` `29c98a2606090664bbb53f503646f7f9ae418205`、`ux/cli.md` `2a0bcad5903f24e74879db292edbd59d448b9612`、`ux/menubar.md` `4a0785435594af5c299892060569972895b7cf59`、`ux/widget.md` `366ad541de8f0151d11465648f66793049489ba9`、`tasks.md` `faac8c71860baac7e81a411bf0337062c3236e30`。六份合并的补丁指纹（`git diff HEAD -- docs/topics/opencode-support` 的 `git hash-object`）为 `a8db42652d368514c9846c9c7f72fb8052e12016`。
 - **未覆盖范围** 没有运行产品测试，没有渲染界面，没有打开真实的 OpenCode 数据库。
+
+## Round 13 — 2026-12-24
+
+### 📋 文档复评
+
+📊 综合评分：9.5/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+- Reviewed state：HEAD `1b9d50dbc05912d65e3e617d72475d10bf2fe1d8`，`docs/topics/opencode-support/tasks.md` blob `2a76e21f66760c329eb975e65b8803e1d765588d`。
+- 两层改动。第一层是同步 `versioned-client-adapters` 与 `incremental-ingest` 的已评审补丁，给任务 3、3a 增加跨专题验收句，单独应用后的 blob 为 `1b45d8b7b079d7609c4c2e0a33e6326e55a2f006`。第二层是任务 3 的验收边界裁定，见同轮架构记录。补丁的新增行在当前文件里逐行都在。
+- 评审者与方法。执笔为 Codex `gpt-6.2-sol`，`high`。评审为 Claude `claude-opus-5-6`，`high`，与执笔不同 harness。只读，未运行产品测试。
+- 任务 3。以事实账本和历史归属替身，加真实登记、库存和覆盖事务验收。任务 3 的 PASS 不证明真实持久记账；任务表只有勾选、不带边界，所以这句写在这里：3a 通过前，不得据任务 3 宣称 OpenCode 用量可用或可以发布。
+- 任务 3a 的新门槛。`TestOpenCodeScanProductionLedger` 用合成库和生产写入口核对首计、重放、替换、更正、缺席和失败回滚，逐键验证五列贡献，不接受替身或总量代替。`TestOpenCodeScanChangesBetweenPages` 承接历史归属、日期和聚合。任务 3 的准入和定序用例在新链路复验。任务节的现有命令能选中这些用例。
+- OCS-T3-R6-F1 的处置。在原合同下成立，因验收边界修改而关闭，不是代码修复关闭；所列项目转到 `TestOpenCodeScanProductionLedger`。同一评审的 OCS-T3-R6-F2 与两项 P3 不受影响，仍须修复并复评。
+- 未受影响。任务 1、2、4 至 10 没有改动。接口表、依赖说明、任务 3 与 3a 相互一致，没有任务只凭任务 3 就去读真实账本。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh opencode-support`、`git diff --check` 均退出 0。
+- 范围限制。未评审任务 3 的代码候选。未核对 Beads 里任务 3 与 `incremental-ingest` 任务 6 的依赖。
