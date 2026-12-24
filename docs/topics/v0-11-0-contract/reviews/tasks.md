@@ -94,3 +94,16 @@ Completion gate: VERIFIED
 - 核验：最终文档仅还原第 17 行的勾选即与复评候选 blob 相同，R1 前缀 blob 仍为 `5c72324f330f37cf67c363ee331ac7d213fa262f`。独立核验 Worker 执行评审记录检查、文档结构与空白检查及 `git diff --check`，均退出 0。
 - CEv1：在 `github.com/kitdine/agent-deck` 按上述最终内容摘要查询，`scope`、`document_set`、`l0` 三项均有适用通过证据，无缺失、失效或未决影响。仅覆盖本契约文档。
 - 提交建议：待用户授权后仅提交契约文档和本评审记录。推送建议：待提交核验及单独授权。尚未启动版本装配。
+
+## Round 3 — 2026-12-24
+
+- 范围：只同步核心库迁移排号与次序的表述，不改其它要求、依赖、验收条件或任务范围。起因是一次跨专题的只读核对，发现各专题文档在 T2 新增任务 6a 之后没有同步。
+- 现行排号（主控裁定，装配时以主控核定为准）：T1 42 → T2 基础步 43 → T8 两表 44 → T2 6a 45 → I3 仅在需要新增 DDL 时取实际前驱加一，现行排 46，否则不占号 → T7 取最后一个号。T2 6b、T3、T4、T6 不占号。各分支的号是具名常量的暂号。
+- 执笔：OpenCode `openai/gpt-6.2-sol`（high）。评审：Antigravity `gemini-4-neon`（high），独立冷会话，不同 harness。
+- 候选：HEAD `074dabeabaa51bfcb73f9081a690c9243dd905af`，文档 blob `76aafe87115f3c07c1d8f552fb0c4252fb4bf274`。
+- 评审结论：PASS，评分 96/100。排号与算术逐条一致，三个专题之间互不矛盾；逐个 hunk 对照改前原文，没有改变含义的句子；与各分支的 schema 常量和迁移注册相符；引用的任务锚点都存在；没有把暂号写成不可变事实，也没有让人误以为 I3 一定占号。
+- 发现：两条 P3 措辞建议，评审后由主控按建议原文改入，评审所见 blob 为 `7b9619f951c0971ca50c3e52d4dbf17d4f451708`。排号表里 6a 的分支暂号标为「计划暂占，待实现」，与已写进代码的常量区分；任务 3a 所依赖的任务 8、9 写明是 T2 的。
+- 检查：`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh v0-11-0-contract`、`git diff --check` 均退出 0。未运行产品测试，本轮只覆盖文档表述。
+
+Verdict: PASS
+Completion gate: VERIFIED
