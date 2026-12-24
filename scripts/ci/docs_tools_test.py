@@ -2368,6 +2368,8 @@ class CIWorkflowPathTest(unittest.TestCase):
             (ci['go_checks'], {
                 'Go tests': 'GOCACHE="$(go env GOCACHE)" make test',
                 'Go vet': 'GOCACHE="$(go env GOCACHE)" make vet',
+                'Check ownership package entrypoint inventory':
+                    "GOCACHE=\"$(go env GOCACHE)\" scripts/run-go-test.sh -tags agentdeck_acceptance -run '^TestOwnershipPackageEntrypointInventory$' ./cmd/agentdeck",
                 'Run native macOS race tests': 'GOCACHE="$(go env GOCACHE)" python3 scripts/ci/go_race_packages.py mac',
             }),
             (ci['desktop'], {
@@ -2418,7 +2420,18 @@ class CIWorkflowPathTest(unittest.TestCase):
             for step, expected in commands.items():
                 with self.subTest(command_step=step):
                     self.assertEqual(named_step(job, step)['run'].rstrip('\n'), expected)
-        for step in ('Go tests', 'Go vet', 'Run native macOS race tests'):
+        self.assertEqual(runner_labels(ci['go_checks']), ['macos-15'])
+        go_check_steps = ci['go_checks']['steps']
+        self.assertLess(
+            go_check_steps.index(named_step(ci['go_checks'], 'Set up Go')),
+            go_check_steps.index(named_step(ci['go_checks'], 'Check ownership package entrypoint inventory')),
+        )
+        for step in (
+            'Go tests',
+            'Go vet',
+            'Check ownership package entrypoint inventory',
+            'Run native macOS race tests',
+        ):
             self.assertNotIn('if', named_step(ci['go_checks'], step))
         self.assertNotIn('if', named_step(shared['inventory'], 'List and partition race tests'))
         self.assertNotIn('if', named_step(shared['tests'], 'Run and reconcile race shard'))

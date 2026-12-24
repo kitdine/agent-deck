@@ -141,6 +141,8 @@ jobs:
         run: GOCACHE="$(go env GOCACHE)" make test
       - name: Go vet
         run: GOCACHE="$(go env GOCACHE)" make vet
+      - name: Check ownership package entrypoint inventory
+        run: GOCACHE="$(go env GOCACHE)" scripts/run-go-test.sh -tags agentdeck_acceptance -run '^TestOwnershipPackageEntrypointInventory$' ./cmd/agentdeck
       - name: Run native macOS race tests
         id: mac_race
         run: GOCACHE="$(go env GOCACHE)" python3 scripts/ci/go_race_packages.py mac
