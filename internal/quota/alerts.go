@@ -9,6 +9,8 @@ import (
 	"math"
 	"strings"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 // AlertKind distinguishes C10's two notifications.
@@ -427,6 +429,43 @@ func (r *RefreshCore) AcknowledgeAlerts(ctx context.Context, home string, ids []
 		}
 	}
 	return total, nil
+}
+
+// SettledAcknowledgements answers an acknowledgement from a core that is open
+// for reading. settled reports that recording ids would change nothing: each
+// one was recorded before or belongs to a superseded generation. Whether a
+// current Claude or Antigravity notice counts takes the delivery guard, so
+// those are never settled here.
+func SettledAcknowledgements(ctx context.Context, core *store.Store, ids []string) (accepted int, settled bool, err error) {
+	keys := make(map[alertKey]struct{}, len(ids))
+	for _, id := range ids {
+		key, err := parseAlertID(id)
+		if err != nil {
+			return 0, false, err
+		}
+		keys[key] = struct{}{}
+	}
+	for key := range keys {
+		if key.Client == ClientCodex {
+			var recorded bool
+			err := core.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM quota_alert_notices_v2 WHERE client=? AND window_key=? AND kind=? AND threshold=? AND instance_unix=? AND context_generation=?)`,
+				key.Client, key.WindowKey, key.Kind, key.Threshold, key.Instance, key.Generation).Scan(&recorded)
+			if err != nil || !recorded {
+				return 0, false, err
+			}
+			accepted++
+			continue
+		}
+		conn, err := core.DB.Conn(ctx)
+		if err != nil {
+			return 0, false, err
+		}
+		state, _, err := readClientQuotaContext(ctx, conn, key.Client)
+		if err := errors.Join(err, conn.Close()); err != nil || key.Generation == state.Generation {
+			return 0, false, err
+		}
+	}
+	return accepted, true, nil
 }
 
 func (r *RefreshCore) acknowledgeClientAlerts(ctx context.Context, guard *QuotaDeliveryGuard, held heldDeliveryGuard, home string, keys map[alertKey]struct{}, now time.Time, providerRevision *int64) (int, error) {

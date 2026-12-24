@@ -705,7 +705,7 @@ WHERE event_key IN (SELECT event_key FROM usage_events WHERE session_id='plain')
 	if err != nil || !slices.Equal(inventory.Mutated, []string{plain}) || !inventory.ParserVersionReread {
 		t.Fatalf("stable v9 source needs exactly one upgrade replay: %+v, %v", inventory, err)
 	}
-	if got := scanUsageWithSharedPlan(t, service); got["replaced"] != 1 || got["source_resets"] != 0 {
+	if got := scanUsageWithSharedPlan(t, service); got["replaced"] != 2 || got["updated"] != 1 || got["source_resets"] != 0 {
 		t.Fatalf("shared v9 upgrade should replay the same generation once: %v", got)
 	}
 	assertPlainPricing := func(wants ...string) {

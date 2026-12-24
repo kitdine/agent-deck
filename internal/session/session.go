@@ -24,6 +24,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/activity"
 	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/perftrace"
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -60,13 +61,14 @@ type Document struct {
 	Text      string `json:"text"`
 }
 type Metadata struct {
-	Client     string `json:"client"`
-	SessionID  string `json:"session_id"`
-	Project    string `json:"project"`
-	SourcePath string `json:"source_path"`
-	Model      string `json:"model"`
-	FirstAt    string `json:"first_at"`
-	LastAt     string `json:"last_at"`
+	recognition ingest.Recognition
+	Client      string `json:"client"`
+	SessionID   string `json:"session_id"`
+	Project     string `json:"project"`
+	SourcePath  string `json:"source_path"`
+	Model       string `json:"model"`
+	FirstAt     string `json:"first_at"`
+	LastAt      string `json:"last_at"`
 	// Title is shown on this machine only: it is never encoded with the rest.
 	Title string `json:"-"`
 	// ProjectID and ProjectLabel are set by ResolveProjects.
@@ -653,7 +655,11 @@ func plannedReadRange(ctx context.Context, executor sessionExecutor, src source)
 			return ingest.ReadRange{}, false, ingest.ErrSourceChanged
 		}
 	}
-	return ingest.ReadRange{Start: start, End: src.size}, true, nil
+	plan := ingest.ReadRange{Start: start, End: src.size}
+	if readset.Enabled {
+		plan.Trace = readset.SessionReason(src.rebuild, found, state.parserVersion != sourceParserVersion(src.client), start)
+	}
+	return plan, true, nil
 }
 
 type source struct {
@@ -767,11 +773,18 @@ func commitUnchangedCoverage(ctx context.Context, db *sql.DB, sources []source, 
 	return nil
 }
 
+func sessionCoverageOffset(identity string, size, cursor int64, partial []byte) int64 {
+	if len(bytes.Trim(partial, " \t\r\n")) != 0 {
+		cursor -= int64(len(partial))
+	}
+	return ingest.CoverageOffset(identity, size, cursor)
+}
+
 func commitUnchangedSessionCoverageTx(ctx context.Context, tx *sql.Tx, sources []source, inventoryID string) error {
 	if inventoryID == "" {
 		return nil
 	}
-	lookup, err := tx.PrepareContext(ctx, `SELECT cursor-length(partial_line) FROM session_sources WHERE source_path=? AND identity=? AND size=? AND parser_version=? AND modified_at=? AND changed_at=?`)
+	lookup, err := tx.PrepareContext(ctx, `SELECT cursor,partial_line FROM session_sources WHERE source_path=? AND identity=? AND size=? AND parser_version=? AND modified_at=? AND changed_at=?`)
 	if err != nil {
 		return err
 	}
@@ -788,13 +801,14 @@ func commitUnchangedSessionCoverageTx(ctx context.Context, tx *sql.Tx, sources [
 			}
 		}
 		var cursor int64
-		if err = lookup.QueryRowContext(ctx, src.path, src.identity, src.size, sourceParserVersion(src.client), src.modifiedAt, src.changedAt).Scan(&cursor); errors.Is(err, sql.ErrNoRows) {
+		var partial []byte
+		if err = lookup.QueryRowContext(ctx, src.path, src.identity, src.size, sourceParserVersion(src.client), src.modifiedAt, src.changedAt).Scan(&cursor, &partial); errors.Is(err, sql.ErrNoRows) {
 			// The checkpoint no longer matches the observation it covers.
 			return errUnchangedSetChanged
 		} else if err != nil {
 			return err
 		}
-		if err = coverage.Commit(ctx, inventoryID, src.path, src.identity, src.size, ingest.CoverageOffset(src.identity, src.size, cursor)); err != nil {
+		if err = coverage.Commit(ctx, inventoryID, src.path, src.identity, src.size, sessionCoverageOffset(src.identity, src.size, cursor, partial)); err != nil {
 			return err
 		}
 	}
@@ -1019,12 +1033,16 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	// Shadow parseRange so that every read below, including a full reparse,
 	// stays within a bounded source's captured size.
 	parseRange := func(client, path string, offset int64, previous []byte, meta *Metadata) ([]Result, []byte, error) {
-		if !captured {
-			return parseRange(client, path, offset, previous, meta)
-		}
 		var results []Result
 		var rest []byte
-		results, rest, update.rangeProof, err = parseCapturedRange(ctx, client, generation, offset, limit, previous, meta)
+		readCtx := ctx
+		if readset.Enabled {
+			readCtx = readset.With(ctx, "session", generation.Path, readset.SessionReason(src.rebuild, found, state.parserVersion != sourceParserVersion(client), offset))
+		}
+		if !captured {
+			return parseRange(readCtx, client, path, offset, previous, meta)
+		}
+		results, rest, update.rangeProof, err = parseCapturedRange(readCtx, client, generation, offset, limit, previous, meta)
 		return results, rest, err
 	}
 	if coordinator != nil && !rebuildCaptured {
@@ -1057,6 +1075,19 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		update.results, partial, err = parseRange(src.client, path, state.cursor, state.partial, &previousMeta)
 	} else {
 		update.results, partial, err = parseRange(src.client, path, 0, nil, &previousMeta)
+	}
+	if err != nil {
+		return sourceUpdate{}, false, err
+	}
+	var priorFormat string
+	var prior int64
+	if update.appendOnly {
+		prior = state.cursor - int64(len(state.partial))
+		priorFormat = sessionFormat(state.parserContext)
+	}
+	formatID, err := previousMeta.recognition.FinishAppend(ctx, src.observed(), prior, priorFormat, partial)
+	if formatID == "" {
+		formatID = priorFormat
 	}
 	if err != nil {
 		return sourceUpdate{}, false, err
@@ -1137,7 +1168,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		if update.appendOnly {
 			start, previous = state.cursor-int64(len(state.partial)), state.prefixHash
 		}
-		digest, err := ingest.ExtendPrefix(ctx, f, start, update.state.cursor-int64(len(partial)), previous)
+		digest, err := ingest.ExtendPrefix(ctx, readset.At(f, "session", path, "checkpoint_digest"), start, update.state.cursor-int64(len(partial)), previous)
 		_ = f.Close()
 		if err != nil {
 			return sourceUpdate{}, false, err
@@ -1145,7 +1176,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		current := ingest.PackPrefix(prefix, digest, len(partial) > 0)
 		update.state.prefixHash = ingest.PackSessionPrefix(current, update.state.identity, state.prefixHash, state.identity, update.appendOnly)
 	}
-	encoded, err := json.Marshal(parserContext{Metadata: previousMeta, ProjectPriority: previousMeta.projectPriority, Multi: multi, CodexTreeOwner: previousMeta.codexTreeOwner})
+	encoded, err := json.Marshal(parserContext{FormatID: formatID, Metadata: previousMeta, ProjectPriority: previousMeta.projectPriority, Multi: multi, CodexTreeOwner: previousMeta.codexTreeOwner})
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
@@ -1734,7 +1765,7 @@ func prefixHash(path string, limit int64) (string, error) {
 		limit = 4096
 	}
 	buf := make([]byte, limit)
-	n, err := f.Read(buf)
+	n, err := readset.Reader(f, "session", path, "prefix_verify", "head_anchor").Read(buf)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
@@ -1752,6 +1783,7 @@ func fileIdentity(info fs.FileInfo) (string, error) {
 // Context belongs to the source cursor, including excluded sessions. Deriving
 // it from the visible index loses both the last ID and cwd provenance.
 type parserContext struct {
+	FormatID string `json:"format_id,omitempty"`
 	Metadata
 	ProjectPriority int `json:"project_priority"`
 	// Multi records that the source holds more than one session. Its context
@@ -1764,6 +1796,12 @@ type parserContext struct {
 func parserContextMulti(encoded string) bool {
 	var value parserContext
 	return json.Unmarshal([]byte(encoded), &value) == nil && value.Multi
+}
+
+func sessionFormat(encoded string) string {
+	var value parserContext
+	_ = json.Unmarshal([]byte(encoded), &value)
+	return value.FormatID
 }
 
 func decodeParserContext(encoded string) Metadata {
@@ -1814,6 +1852,7 @@ func parsePreparedStream(ctx context.Context, client, path string, stream ingest
 }
 
 type sourceReducer struct {
+	recognition  ingest.Recognition
 	client, path string
 	byID         map[string]*Result
 	seed         Metadata
@@ -1822,13 +1861,14 @@ type sourceReducer struct {
 }
 
 func newSourceReducer(client, path string, seed Metadata) *sourceReducer {
-	return &sourceReducer{client: client, path: path, seed: seed, currentID: seed.SessionID, treeOwner: seed.codexTreeOwner, byID: map[string]*Result{}}
+	return &sourceReducer{recognition: ingest.NewRecognition(client, ingest.DomainSession), client: client, path: path, seed: seed, currentID: seed.SessionID, treeOwner: seed.codexTreeOwner, byID: map[string]*Result{}}
 }
 
 func (r *sourceReducer) consume(record ingest.Record) {
 	if record.Malformed {
 		return
 	}
+	r.recognition.Observe(record.Value)
 	id, doc, meta := extract(r.client, record.Value, r.currentID)
 	if id != "" {
 		r.currentID = id
@@ -1865,6 +1905,7 @@ func (r *sourceReducer) results(contextMeta *Metadata) []Result {
 		*contextMeta = last.Metadata
 		contextMeta.codexTreeOwner = r.treeOwner
 	}
+	contextMeta.recognition = r.recognition
 	fillProjects(r.client, r.path, r.byID)
 	out := make([]Result, 0, len(r.byID))
 	for _, result := range r.byID {
@@ -1875,7 +1916,7 @@ func (r *sourceReducer) results(contextMeta *Metadata) []Result {
 
 // parseRange consumes only complete JSONL records. The unterminated suffix is
 // returned byte-for-byte so a later append resumes without indexing partial text.
-func parseRange(client, path string, offset int64, previous []byte, initial ...*Metadata) ([]Result, []byte, error) {
+func parseRange(ctx context.Context, client, path string, offset int64, previous []byte, initial ...*Metadata) ([]Result, []byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, nil, err
@@ -1884,7 +1925,7 @@ func parseRange(client, path string, offset int64, previous []byte, initial ...*
 	if _, err = f.Seek(offset, io.SeekStart); err != nil {
 		return nil, nil, err
 	}
-	contents, err := io.ReadAll(f)
+	contents, err := io.ReadAll(readset.Body(ctx, f, path, offset, false, false, ""))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1900,7 +1941,7 @@ func parseCapturedRange(ctx context.Context, client string, generation ingest.So
 	}
 	defer f.Close()
 	contents := make([]byte, end-offset)
-	if _, err = io.ReadFull(io.NewSectionReader(f, offset, end-offset), contents); err != nil {
+	if _, err = io.ReadFull(readset.Body(ctx, io.NewSectionReader(f, offset, end-offset), generation.Path, offset, false, false, ""), contents); err != nil {
 		return nil, nil, ingest.RangeProof{}, ingest.ErrSourceChanged
 	}
 	if err = ctx.Err(); err != nil {
@@ -1942,7 +1983,7 @@ func parseFile(client, path string) ([]Result, error) {
 	}
 	defer f.Close()
 	byID := map[string]*Result{}
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(readset.Reader(f, "session", path, "parse", "parse_file"))
 	scanner.Buffer(make([]byte, 4096), 8<<20)
 	currentID := ""
 	for scanner.Scan() {
@@ -2470,6 +2511,26 @@ func Exclude(ctx context.Context, db *sql.DB, kind, value string) error {
 	}
 	return tx.Commit()
 }
+
+// ExclusionSettled reports, without writing, that Exclude would change nothing.
+func ExclusionSettled(ctx context.Context, db *sql.DB, kind, value string) (settled bool, err error) {
+	column := map[string]string{"project": "project", "path": "source_path", "session": "session_id", "client": "client"}[kind]
+	if column == "" {
+		return false, nil
+	}
+	if kind == "project" || kind == "path" {
+		value = filepath.Clean(value)
+	}
+	query := `SELECT EXISTS(SELECT 1 FROM session_exclusions WHERE kind=? AND value=?) AND NOT EXISTS(SELECT 1 FROM session_metadata WHERE ` + column + `=?)`
+	args := []any{kind, value, value}
+	if kind != "project" { // Documents name no project of their own.
+		query += ` AND NOT EXISTS(SELECT 1 FROM session_documents WHERE ` + column + `=?)`
+		args = append(args, value)
+	}
+	err = db.QueryRowContext(ctx, query, args...).Scan(&settled)
+	return settled, err
+}
+
 func excluded(ctx context.Context, executor sessionExecutor, m Metadata) (bool, error) {
 	rows, err := executor.QueryContext(ctx, "SELECT kind,value FROM session_exclusions")
 	if err != nil {
@@ -2557,7 +2618,12 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 				}
 				src.rebuildPriorIdentity = prior.identity
 			}
-			changed, documents, err := scanSourceExecWithCoordinator(ctx, tx, src, options.Coordinator, &w)
+			var changed bool
+			var documents int
+			err := options.Failures.KnownFormatFailure(src.observed(), ingest.DomainSession)
+			if err == nil {
+				changed, documents, err = scanSourceExecWithCoordinator(ctx, tx, src, options.Coordinator, &w)
+			}
 			if err != nil {
 				w.rememberAfterWrite(src.observed(), err)
 			}

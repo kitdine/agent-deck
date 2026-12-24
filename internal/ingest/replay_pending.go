@@ -14,13 +14,33 @@ func MarkReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, domain Domain
 	return MarkReplayWithEvidence(ctx, tx, key, domain, reason, "")
 }
 
-// MarkReplayWithEvidence schedules a usage replay for a known source, even
-// if discovery has not yet committed its first checkpoint.
+// replayStore is where one domain keeps its requests. The usage domain lives
+// in the core database and the session domain in the session database, so a
+// request is written in a transaction of its own domain's database.
+type replayStore struct {
+	domain Domain
+	table  string
+	rows   func(context.Context, *sql.Tx, string) ([]SourceRow, error)
+}
+
+func replayStoreFor(domain Domain) (replayStore, bool) {
+	switch domain {
+	case DomainUsage:
+		return replayStore{domain, "usage_replay_pending", committedSessionRows}, true
+	case DomainSession:
+		return replayStore{domain, "session_replay_pending", committedIndexRows}, true
+	}
+	return replayStore{}, false
+}
+
+// MarkReplayWithEvidence schedules a replay for a known source, even if
+// discovery has not yet committed its first checkpoint.
 func MarkReplayWithEvidence(ctx context.Context, tx *sql.Tx, key sourceid.Key, domain Domain, reason ReplayReason, evidenceDigest string) error {
-	if err := markableReplay(tx, key.Client, key.Stored, domain, reason); err != nil {
+	target, err := markableReplay(ctx, tx, key.Client, key.Stored, domain, reason)
+	if err != nil {
 		return err
 	}
-	_, err := markReplayTarget(ctx, tx, key.Client, "source", key.Stored, reason, evidenceDigest)
+	_, err = target.mark(ctx, tx, key.Client, "source", key.Stored, reason, evidenceDigest)
 	return err
 }
 
@@ -34,23 +54,24 @@ func (r *Registry) MarkSessionReplay(ctx context.Context, tx *sql.Tx, client sou
 
 // MarkSessionReplayWithEvidence records the closure even if it is still empty.
 func (r *Registry) MarkSessionReplayWithEvidence(ctx context.Context, tx *sql.Tx, client sourceid.Client, sessionID string, domain Domain, reason ReplayReason, evidenceDigest string) error {
-	if err := markableReplay(tx, client, sessionID, domain, reason); err != nil {
-		return err
-	}
-	rows, err := committedSessionRows(ctx, tx, sessionID)
+	target, err := markableReplay(ctx, tx, client, sessionID, domain, reason)
 	if err != nil {
 		return err
 	}
-	changed, err := markReplayTarget(ctx, tx, client, "session", sessionID, reason, evidenceDigest)
+	rows, err := target.rows(ctx, tx, sessionID)
+	if err != nil {
+		return err
+	}
+	changed, err := target.mark(ctx, tx, client, "session", sessionID, reason, evidenceDigest)
 	if err != nil {
 		return err
 	}
 	for _, key := range r.Dependencies(client, sessionID, domain, rows).Members {
 		// A retry of the same session mark must leave completed sources done.
 		var done bool
-		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_replay_pending, json_each(completed_sources)
-		  WHERE client=? AND domain='usage' AND target_kind='session' AND target_key=? AND value=?)`,
-			client, sessionID, key.Stored).Scan(&done)
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+target.table+`, json_each(completed_sources)
+		  WHERE client=? AND domain=? AND target_kind='session' AND target_key=? AND value=?)`,
+			client, domain, sessionID, key.Stored).Scan(&done)
 		if err != nil {
 			return err
 		}
@@ -64,41 +85,49 @@ func (r *Registry) MarkSessionReplayWithEvidence(ctx context.Context, tx *sql.Tx
 			if err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO usage_replay_pending(client,domain,target_kind,target_key,reasons,evidence_digest)
-			  SELECT ?,'usage','source',?,?,? WHERE NOT EXISTS(
-			    SELECT 1 FROM usage_replay_pending WHERE client=? AND domain='usage' AND target_kind='source' AND target_key=?)`,
-				client, key.Stored, string(reasons), evidenceDigest, client, key.Stored); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO `+target.table+`(client,domain,target_kind,target_key,reasons,evidence_digest)
+			  SELECT ?1,?2,'source',?3,?4,?5 WHERE NOT EXISTS(
+			    SELECT 1 FROM `+target.table+` WHERE client=?1 AND domain=?2 AND target_kind='source' AND target_key=?3)`,
+				client, domain, key.Stored, string(reasons), evidenceDigest); err != nil {
 				return err
 			}
 			continue
 		}
-		if _, err := markReplayTarget(ctx, tx, client, "source", key.Stored, reason, evidenceDigest); err != nil {
+		if _, err := target.mark(ctx, tx, client, "source", key.Stored, reason, evidenceDigest); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func markableReplay(tx *sql.Tx, client sourceid.Client, key string, domain Domain, reason ReplayReason) error {
-	if domain != DomainUsage {
-		return ErrReplayDomainUnsupported
+func markableReplay(ctx context.Context, tx *sql.Tx, client sourceid.Client, key string, domain Domain, reason ReplayReason) (replayStore, error) {
+	target, known := replayStoreFor(domain)
+	if !known {
+		return target, ErrReplayDomainUnsupported
 	}
 	if tx == nil {
-		return errors.New("replay marker requires a core database transaction")
+		return target, errors.New("replay marker requires a transaction of the domain's database")
 	}
 	if _, known := sourceid.LookupClient(string(client)); !known || key == "" {
-		return errors.New("replay marker requires a known client and target")
+		return target, errors.New("replay marker requires a known client and target")
 	}
 	if !reason.valid() {
-		return errors.New("invalid replay reason")
+		return target, errors.New("invalid replay reason")
 	}
-	return nil
+	var present bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)`, target.table).Scan(&present); err != nil {
+		return target, err
+	}
+	if !present {
+		return target, ErrReplayDomainUnsupported
+	}
+	return target, nil
 }
 
-func markReplayTarget(ctx context.Context, tx *sql.Tx, client sourceid.Client, kind, key string, reason ReplayReason, digest string) (bool, error) {
+func (s replayStore) mark(ctx context.Context, tx *sql.Tx, client sourceid.Client, kind, key string, reason ReplayReason, digest string) (bool, error) {
 	var encoded, previousDigest string
-	err := tx.QueryRowContext(ctx, `SELECT reasons,evidence_digest FROM usage_replay_pending
-	  WHERE client=? AND domain='usage' AND target_kind=? AND target_key=?`, client, kind, key).Scan(&encoded, &previousDigest)
+	err := tx.QueryRowContext(ctx, `SELECT reasons,evidence_digest FROM `+s.table+`
+	  WHERE client=? AND domain=? AND target_kind=? AND target_key=?`, client, s.domain, kind, key).Scan(&encoded, &previousDigest)
 	var reasons []ReplayReason
 	switch {
 	case err == nil:
@@ -126,12 +155,38 @@ func markReplayTarget(ctx context.Context, tx *sql.Tx, client sourceid.Client, k
 	}
 	// A newly allocated generation cannot equal an older capture, even if
 	// another successful scan deleted that target in the meantime.
-	_, err = tx.ExecContext(ctx, `INSERT INTO usage_replay_pending(client,domain,target_kind,target_key,reasons,evidence_digest)
-	  VALUES(?,'usage',?,?,?,?)
+	_, err = tx.ExecContext(ctx, `INSERT INTO `+s.table+`(client,domain,target_kind,target_key,reasons,evidence_digest)
+	  VALUES(?,?,?,?,?,?)
 	  ON CONFLICT(client,domain,target_kind,target_key) DO UPDATE SET
 	  generation=excluded.generation,reasons=excluded.reasons,evidence_digest=excluded.evidence_digest,completed_sources='[]'`,
-		client, kind, key, string(merged), digest)
+		client, s.domain, kind, key, string(merged), digest)
 	return err == nil, err
+}
+
+// committedIndexRows is committedSessionRows for the session index, whose
+// rows carry the client but no format: they keep the client's default.
+func committedIndexRows(ctx context.Context, tx *sql.Tx, sessionID string) ([]SourceRow, error) {
+	result, err := tx.QueryContext(ctx, `SELECT s.source_path,s.identity,s.parser_version,m.client
+	  FROM session_metadata m JOIN session_sources s USING(source_path) WHERE m.session_id=? ORDER BY s.source_path,m.client`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer result.Close()
+	var rows []SourceRow
+	for result.Next() {
+		var path, identity string
+		var client sourceid.Client
+		row := SourceRow{Session: sessionID}
+		if err := result.Scan(&path, &identity, &row.Revision, &client); err != nil {
+			return nil, err
+		}
+		row.Key = sourceid.Key{Stored: path}
+		if key, ok := sourceid.ParseStored(path, sourceid.RowIdentity{Client: client, Identity: identity}); ok {
+			row.Key = key
+		}
+		rows = append(rows, row)
+	}
+	return rows, result.Err()
 }
 
 func committedSessionRows(ctx context.Context, tx *sql.Tx, sessionID string) ([]SourceRow, error) {
@@ -162,15 +217,18 @@ func committedSessionRows(ctx context.Context, tx *sql.Tx, sessionID string) ([]
 	return rows, result.Err()
 }
 
-// UsageReplayCapture binds completion to the requests known before opening
+// ReplayCapture binds completion to the requests known before opening
 // a source. A session discovered only by reading its body is eligible next
 // time if its newly identified closure already has a pending request.
-type UsageReplayCapture struct {
+type ReplayCapture struct {
 	SourceGeneration, SessionGeneration uint64
 	Session                             string
 }
 
-func (c UsageReplayCapture) Pending() bool {
+// UsageReplayCapture is a capture of the usage domain.
+type UsageReplayCapture = ReplayCapture
+
+func (c ReplayCapture) Pending() bool {
 	return c.SourceGeneration != 0 || c.SessionGeneration != 0
 }
 
@@ -179,40 +237,68 @@ type replayQueryer interface {
 }
 
 func CaptureUsageReplay(ctx context.Context, q replayQueryer, key sourceid.Key, session string) (UsageReplayCapture, error) {
-	capture := UsageReplayCapture{Session: session}
+	return CaptureReplay(ctx, q, key, session, DomainUsage)
+}
+
+// CaptureReplay reads the requests of one domain from that domain's database.
+func CaptureReplay(ctx context.Context, q replayQueryer, key sourceid.Key, session string, domain Domain) (ReplayCapture, error) {
+	capture := ReplayCapture{Session: session}
+	target, known := replayStoreFor(domain)
+	if !known {
+		return capture, ErrReplayDomainUnsupported
+	}
 	err := q.QueryRowContext(ctx, `SELECT
-	  COALESCE((SELECT generation FROM usage_replay_pending
-	    WHERE client=? AND domain='usage' AND target_kind='source' AND target_key=?),0),
-	  COALESCE((SELECT generation FROM usage_replay_pending
-	    WHERE client=? AND domain='usage' AND target_kind='session' AND target_key=?
-	      AND NOT EXISTS(SELECT 1 FROM json_each(completed_sources) WHERE value=?)),0)`,
-		key.Client, key.Stored, key.Client, session, key.Stored).Scan(&capture.SourceGeneration, &capture.SessionGeneration)
+	  COALESCE((SELECT generation FROM `+target.table+`
+	    WHERE client=?1 AND domain=?2 AND target_kind='source' AND target_key=?3),0),
+	  COALESCE((SELECT generation FROM `+target.table+`
+	    WHERE client=?1 AND domain=?2 AND target_kind='session' AND target_key=?4
+	      AND NOT EXISTS(SELECT 1 FROM json_each(completed_sources) WHERE value=?3)),0)`,
+		key.Client, domain, key.Stored, session).Scan(&capture.SourceGeneration, &capture.SessionGeneration)
 	return capture, err
 }
 
-// CompleteUsageReplay clears only the captured generation. A session
-// request remains pending until all its known dependencies have completed.
 func CompleteUsageReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture UsageReplayCapture) error {
+	return defaultRegistry.CompleteUsageReplay(ctx, tx, key, capture)
+}
+
+// CompleteUsageReplay is CompleteReplay for the usage domain.
+func (r *Registry) CompleteUsageReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture UsageReplayCapture) error {
+	return r.CompleteReplay(ctx, tx, key, capture, DomainUsage)
+}
+
+func CompleteReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture ReplayCapture, domain Domain) error {
+	return defaultRegistry.CompleteReplay(ctx, tx, key, capture, domain)
+}
+
+// CompleteReplay clears only the captured generation. A session request
+// remains pending until all its known dependencies in the domain have
+// completed, and as long as none is known. It must be called on the registry
+// that scheduled the replay, which resolves those dependencies.
+func (r *Registry) CompleteReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture ReplayCapture, domain Domain) error {
+	target, known := replayStoreFor(domain)
+	if !known {
+		return ErrReplayDomainUnsupported
+	}
 	if capture.SourceGeneration != 0 {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM usage_replay_pending
-		  WHERE client=? AND domain='usage' AND target_kind='source' AND target_key=? AND generation=?`,
-			key.Client, key.Stored, capture.SourceGeneration); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+target.table+`
+		  WHERE client=? AND domain=? AND target_kind='source' AND target_key=? AND generation=?`,
+			key.Client, domain, key.Stored, capture.SourceGeneration); err != nil {
 			return err
 		}
 	}
 	if capture.SessionGeneration == 0 {
 		return nil
 	}
-	row := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_replay_pending
-	  WHERE client=? AND domain='usage' AND target_kind='source' AND target_key=?)`, key.Client, key.Stored)
+	row := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+target.table+`
+	  WHERE client=? AND domain=? AND target_kind='source' AND target_key=?)`, key.Client, domain, key.Stored)
 	var newer bool
 	if err := row.Scan(&newer); err != nil || newer {
 		return err
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE usage_replay_pending SET completed_sources=json_insert(completed_sources,'$[#]',?)
-	  WHERE client=? AND domain='usage' AND target_kind='session' AND target_key=? AND generation=?
-	    AND NOT EXISTS(SELECT 1 FROM json_each(completed_sources) WHERE value=?)`,
-		key.Stored, key.Client, capture.Session, capture.SessionGeneration, key.Stored)
+	result, err := tx.ExecContext(ctx, `UPDATE `+target.table+` SET completed_sources=json_insert(completed_sources,'$[#]',?1)
+	  WHERE client=?2 AND domain=?3 AND target_kind='session' AND target_key=?4 AND generation=?5
+	    AND NOT EXISTS(SELECT 1 FROM json_each(completed_sources) WHERE value=?1)`,
+		key.Stored, key.Client, domain, capture.Session, capture.SessionGeneration)
 	if err != nil {
 		return err
 	}
@@ -220,16 +306,16 @@ func CompleteUsageReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capt
 	if err != nil || changed == 0 {
 		return err
 	}
-	rows, err := committedSessionRows(ctx, tx, capture.Session)
+	rows, err := target.rows(ctx, tx, capture.Session)
 	if err != nil {
 		return err
 	}
-	deps := defaultRegistry.Dependencies(key.Client, capture.Session, DomainUsage, rows)
+	deps := r.Dependencies(key.Client, capture.Session, domain, rows)
 	if !deps.Complete || len(deps.Members) == 0 {
 		return nil
 	}
 	var completedJSON string
-	if err := tx.QueryRowContext(ctx, `SELECT completed_sources FROM usage_replay_pending WHERE generation=?`,
+	if err := tx.QueryRowContext(ctx, `SELECT completed_sources FROM `+target.table+` WHERE generation=?`,
 		capture.SessionGeneration).Scan(&completedJSON); err != nil {
 		return err
 	}
@@ -242,6 +328,6 @@ func CompleteUsageReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capt
 			return nil
 		}
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM usage_replay_pending WHERE generation=?`, capture.SessionGeneration)
+	_, err = tx.ExecContext(ctx, `DELETE FROM `+target.table+` WHERE generation=?`, capture.SessionGeneration)
 	return err
 }

@@ -282,7 +282,7 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 
 	func testServingAcceptsKnownSchemasAndRejectsUnknownFutureSchema() throws {
 		let supportedSchema = DesktopServingGenerationV2.maximumSupportedCoreSchema
-		XCTAssertEqual(supportedSchema, 42)
+		XCTAssertEqual(supportedSchema, 43)
 		for schema in 35 ... supportedSchema {
 			let snapshot = try servingCoordinatorFixture(id: "schema-\(schema)", full: true,
 				generationChanges: ["core_schema": schema])
@@ -333,7 +333,12 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		XCTAssertTrue(DesktopServingGenerationV2.compatibleCoreSchema(stored: 42, current: 42))
 		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 40, current: 42))
 		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 43, current: 42))
-		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 43, current: 43))
+		XCTAssertTrue(DesktopServingGenerationV2.compatibleCoreSchema(stored: 43, current: 43))
+		for oldSchema in 31...42 {
+			XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: oldSchema, current: 43))
+		}
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 44, current: 43))
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 44, current: 44))
 	}
 
 	func testServingSchemaUpgradeRetainsOldFullUntilSuccessfulRetry() async throws {
@@ -1973,7 +1978,7 @@ func servingCoordinatorFixture(id: String, full: Bool, generationChanges: [Strin
 		payload["data"] = data
 	}
 	let coverage: [String: Any] = ["state": full ? "complete" : "partial", "inventory_id": "fixture", "observed_at": generatedAt, "sources": 2, "committed": full ? 2 : 1]
-	var generation: [String: Any] = ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2, "core_schema": 31, "session_schema": 1, "usage_revision": 3, "session_revision": 4]
+	var generation: [String: Any] = ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2, "core_schema": 31, "session_schema": 2, "usage_revision": 3, "session_revision": 4]
 	generation.merge(generationChanges) { _, new in new }
 	// A valid serving fixture carries the generation of its actual header.
 	if var data = payload["data"] as? [String: Any], var sub = data["subscription"] as? [String: Any], var p = sub["projection"] as? [String: Any] {

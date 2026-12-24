@@ -62,7 +62,7 @@ func TestSourceRowIdentityMigrationPreservesFactsAndRollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer core.Close()
-	if v, err := core.SchemaVersion(ctx); err != nil || v != 42 {
+	if v, err := core.SchemaVersion(ctx); err != nil || v != CurrentSchemaVersion {
 		t.Fatalf("upgraded version %d: %v", v, err)
 	}
 	for _, want := range []struct{ path, client, kind string }{
@@ -92,7 +92,7 @@ func TestSourceRowIdentityMigrationPreservesFactsAndRollsBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, err := reopened.SchemaVersion(ctx); err != nil || v != 42 ||
+	if v, err := reopened.SchemaVersion(ctx); err != nil || v != CurrentSchemaVersion ||
 		ownershipCount(t, reopened.DB, `SELECT sum(input_tokens) FROM usage_events`) != 30 {
 		t.Fatalf("second Open changed the migration result: schema=%d err=%v", v, err)
 	}
@@ -269,6 +269,126 @@ func TestSourceRowReplayClosurePersistsAndClearsOnlyCapturedGeneration(t *testin
 	if n := ownershipCount(t, core.DB, "SELECT count(*) FROM usage_source_files WHERE parser_version=16"); n != 3 {
 		t.Fatal("replay requests rewrote existing parser revisions")
 	}
+}
+
+// The session database keeps the requests of its own domain, with the same
+// rules as the core: they survive a restart, an empty closure stays pending,
+// and only the captured generation is cleared.
+func TestSessionReplayMarksLiveInTheSessionDatabase(t *testing.T) {
+	ctx := t.Context()
+	root, core, sessions := servingTestStores(t)
+	inTransaction := func(db *Store, commit bool, action func(*sql.Tx) error) {
+		t.Helper()
+		tx, err := db.DB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if err := action(tx); err != nil {
+			t.Fatal(err)
+		}
+		if commit {
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	mark := func(digest string) func(*sql.Tx) error {
+		return func(tx *sql.Tx) error {
+			return ingest.DefaultRegistry().MarkSessionReplayWithEvidence(ctx, tx, sourceid.Claude, "same", ingest.DomainSession, ingest.ReasonEvidence, digest)
+		}
+	}
+	main := sourceid.PathKey(sourceid.Claude, sourceid.Transcript, "/main")
+	late := sourceid.PathKey(sourceid.Claude, sourceid.Transcript, "/late")
+	other := sourceid.PathKey(sourceid.Codex, sourceid.Transcript, "/other")
+	capture := func(key sourceid.Key) ingest.ReplayCapture {
+		t.Helper()
+		got, err := ingest.CaptureReplay(ctx, sessions.DB, key, "same", ingest.DomainSession)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	complete := func(key sourceid.Key, captured ingest.ReplayCapture) func(*sql.Tx) error {
+		return func(tx *sql.Tx) error { return ingest.CompleteReplay(ctx, tx, key, captured, ingest.DomainSession) }
+	}
+	pending := func(want int) {
+		t.Helper()
+		if n := ownershipCount(t, sessions.DB, `SELECT count(*) FROM session_replay_pending`); n != want {
+			t.Fatalf("%d pending session requests, want %d", n, want)
+		}
+	}
+	source := func(key, client string) {
+		t.Helper()
+		ownershipExec(t, sessions.DB, `INSERT INTO session_sources(source_path,identity,cursor,size,modified_at,prefix_hash,priority,parser_version,scanned_at)
+		  VALUES('`+key+`','i',1,1,0,'h',0,1,'2026-12-23T00:00:00Z');
+		  INSERT INTO session_metadata(source_path,client,session_id,parser_version,first_at,last_at) VALUES('`+key+`','`+client+`','same',1,'','')`)
+	}
+
+	// Each domain is refused in the other domain's database.
+	inTransaction(core, true, func(tx *sql.Tx) error {
+		if err := ingest.MarkReplay(ctx, tx, main, ingest.DomainSession, ingest.ReasonEvidence); !errors.Is(err, ingest.ErrReplayDomainUnsupported) {
+			t.Fatalf("session mark in the core: %v", err)
+		}
+		return nil
+	})
+	inTransaction(sessions, true, func(tx *sql.Tx) error {
+		if err := ingest.MarkReplay(ctx, tx, main, ingest.DomainUsage, ingest.ReasonEvidence); !errors.Is(err, ingest.ErrReplayDomainUnsupported) {
+			t.Fatalf("usage mark in the session index: %v", err)
+		}
+		if err := ingest.MarkSessionReplay(ctx, tx, sourceid.Claude, "same", ingest.DomainUsage, ingest.ReasonEvidence); !errors.Is(err, ingest.ErrReplayDomainUnsupported) {
+			t.Fatalf("usage session mark in the session index: %v", err)
+		}
+		return nil
+	})
+	pending(0)
+
+	// Nothing is indexed for the session yet: the request waits for it.
+	inTransaction(sessions, true, mark("first"))
+	pending(1)
+	empty := capture(main)
+	inTransaction(sessions, true, complete(main, empty))
+	pending(1)
+	if ownershipCount(t, core.DB, `SELECT count(*) FROM usage_replay_pending`) != 0 {
+		t.Fatal("a session request reached the core")
+	}
+
+	source("/main", "claude")
+	source("/late", "claude")
+	source("/other", "codex")
+	inTransaction(sessions, true, mark("second"))
+	pending(3) // The session and its two Claude sources, not the Codex one.
+	first := capture(main)
+	if first.SourceGeneration == 0 || first.SessionGeneration == 0 || first.SessionGeneration == empty.SessionGeneration || capture(other).Pending() {
+		t.Fatalf("captures %+v after %+v, other client %+v", first, empty, capture(other))
+	}
+	inTransaction(sessions, true, mark("second"))
+	if got := capture(main); got != first {
+		t.Fatalf("the same evidence changed the generation: %+v, want %+v", got, first)
+	}
+	// A rolled back completion and a restart keep it.
+	inTransaction(sessions, false, complete(main, first))
+	core.Close()
+	sessions.Close()
+	var err error
+	if sessions, err = OpenSessions(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	defer sessions.Close()
+	if got := capture(main); got != first {
+		t.Fatalf("a restart changed the generation: %+v, want %+v", got, first)
+	}
+	// Newer evidence survives the completion of an older capture.
+	inTransaction(sessions, true, mark("third"))
+	newer := capture(main)
+	inTransaction(sessions, true, complete(main, first))
+	if got := capture(main); newer == first || got != newer {
+		t.Fatalf("a stale completion cleared newer evidence: %+v, want %+v", got, newer)
+	}
+	inTransaction(sessions, true, complete(main, newer))
+	pending(2)
+	inTransaction(sessions, true, complete(late, capture(late)))
+	pending(0)
 }
 
 func TestSourceRowSessionReplayRetryPreservesNewerSourceEvidence(t *testing.T) {

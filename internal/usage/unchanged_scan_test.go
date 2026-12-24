@@ -51,7 +51,10 @@ func TestScanRereadsPreservedMtimeRewriteBeforeSuffixAnchor(t *testing.T) {
 	if err := db.DB.QueryRow("SELECT count(*),sum(input_tokens) FROM usage_events").Scan(&count, &tokens); err != nil {
 		t.Fatal(err)
 	}
-	if count != 1 || tokens != 20 {
-		t.Fatalf("rewrite left stale events: count=%d tokens=%d", count, tokens)
+	if count != 1 || tokens != 10 {
+		t.Fatalf("rewrite changed confirmed usage: count=%d tokens=%d", count, tokens)
+	}
+	if n := identityCount(t, service, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending'`); n != 1 {
+		t.Fatalf("preserved-mtime rewrite recorded %d pending candidates", n)
 	}
 }

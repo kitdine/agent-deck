@@ -25,8 +25,28 @@ func (s Service) SampleQuota(ctx context.Context, core *store.Store, lockTimeout
 		defer root.Close()
 		core, stateRoot = root.Core(), root.Root()
 	}
-	sampler := quota.Sampler{
-		StateRoot: stateRoot, AntigravityRoot: root, LockTimeout: lockTimeout,
+	sampler := s.quotaSampler(core, stateRoot)
+	sampler.AntigravityRoot, sampler.LockTimeout = root, lockTimeout
+	result, err := sampler.Run(ctx, action, client, sessionID)
+	if err != nil {
+		return result, err
+	}
+	return result, s.valueCompletedSample(ctx, core, client, sessionID, &result)
+}
+
+// CheckQuotaSample answers a request from a core that is open for reading; see
+// quota.Sampler.Check.
+func (s Service) CheckQuotaSample(ctx context.Context, core *store.Store, action quota.SampleAction, client quota.Client, sessionID string) (quota.SampleResult, bool, error) {
+	result, done, err := s.quotaSampler(core, s.StateRoot).Check(ctx, action, client, sessionID)
+	if err != nil || !done {
+		return result, false, err
+	}
+	return result, true, s.valueCompletedSample(ctx, core, client, sessionID, &result)
+}
+
+func (s Service) quotaSampler(core *store.Store, stateRoot string) quota.Sampler {
+	return quota.Sampler{
+		StateRoot: stateRoot,
 		Scheduler: quota.Scheduler{
 			Store: quota.NewWritableStore(core), Now: s.now, ClaudeHome: s.Home, AntigravityHome: s.Home,
 			ProbeCodex: s.QuotaProbeCodex, ProbeClaudeProse: s.QuotaProbeClaudeProse,
@@ -34,13 +54,15 @@ func (s Service) SampleQuota(ctx context.Context, core *store.Store, lockTimeout
 		Gate:         quotaSampleGate,
 		UsagePending: usage.QuotaSampleUsagePending,
 	}
-	result, err := sampler.Run(ctx, action, client, sessionID)
-	if err == nil && result.Completion() != nil {
+}
+
+func (s Service) valueCompletedSample(ctx context.Context, core *store.Store, client quota.Client, sessionID string, result *quota.SampleResult) (err error) {
+	if result.Completion() != nil {
 		report := usage.New(core, s.Home)
 		report.Now = s.Now
 		result.Valuation, err = report.CompletedSampleValuation(ctx, client, sessionID, result.Completion())
 	}
-	return result, err
+	return err
 }
 
 func quotaSampleGate(ctx context.Context, tx *sql.Tx, client quota.Client, probeStartedAt time.Time) (quota.SampleGate, error) {

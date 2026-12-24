@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -166,11 +167,17 @@ func MatchPrefix(checkpoint string, proof PrefixProof, head bool) bool {
 // never contains transcript text. Legacy checkpoints can upgrade when first
 // read in full, or when their committed prefix fits inside the existing anchor.
 func ExtendPrefix(ctx context.Context, src io.ReaderAt, previous, end int64, checkpoint string) (string, error) {
+	return ExtendPrefixWithMetrics(ctx, src, previous, end, checkpoint, nil)
+}
+
+// ExtendPrefixWithMetrics counts the separate prefix read as verification I/O.
+func ExtendPrefixWithMetrics(ctx context.Context, src io.ReaderAt, previous, end int64, checkpoint string, metrics *Metrics) (string, error) {
 	h, start, err := resumePrefix(previous, checkpoint)
 	if err != nil || h == nil {
 		return "", err
 	}
-	_, err = io.CopyN(h, &rolloutInput{ctx: ctx, src: io.NewSectionReader(src, start, end-start), left: end - start}, end-start)
+	input := metrics.MeasureRead(io.NewSectionReader(src, start, end-start), ReadVerification)
+	_, err = io.CopyN(h, &rolloutInput{ctx: ctx, src: input, left: end - start}, end-start)
 	return h.proof().Digest, err
 }
 
@@ -322,11 +329,20 @@ func (r *rolloutInput) failure(src Source, err error) error {
 // scans pass a nil verifier. Reducers must publish only after a successful EOF.
 func ReadRollout(ctx context.Context, src Source, open func(string) (io.ReadCloser, error), prior int64,
 	partial []byte, verify func(PrefixProof) bool, consume func(Record)) (RolloutCapture, error) {
-	return readRollout(ctx, src, open, prior, partial, verify, consume, rolloutLimit)
+	return ReadRolloutWithMetrics(ctx, src, open, prior, partial, verify, consume, nil)
+}
+
+// ReadRolloutWithMetrics measures a plain stream once, or the physical and
+// decoded sides of a compressed stream separately. Prefix checks served by
+// that same stream add no I/O. A separate validation read is counted when
+// performed, including on subsequent calls to the returned Validate.
+func ReadRolloutWithMetrics(ctx context.Context, src Source, open func(string) (io.ReadCloser, error), prior int64,
+	partial []byte, verify func(PrefixProof) bool, consume func(Record), metrics *Metrics) (RolloutCapture, error) {
+	return readRollout(ctx, src, open, prior, partial, verify, consume, rolloutLimit, metrics)
 }
 
 func readRollout(ctx context.Context, src Source, open func(string) (io.ReadCloser, error), prior int64,
-	partial []byte, verify func(PrefixProof) bool, consume func(Record), decodedLimit int64) (RolloutCapture, error) {
+	partial []byte, verify func(PrefixProof) bool, consume func(Record), decodedLimit int64, metrics *Metrics) (RolloutCapture, error) {
 	if err := validateRolloutObservation(src); err != nil {
 		return RolloutCapture{}, err
 	}
@@ -347,31 +363,49 @@ func readRollout(ctx context.Context, src Source, open func(string) (io.ReadClos
 		}
 	}
 	var input io.Reader = file
-	limit := src.Size
+	kind, limit := ReadPlain, src.Size
 	physical := &rolloutInput{ctx: ctx, src: file, left: src.Size}
 	if src.Compressed() {
 		if src.Size == 0 {
 			return RolloutCapture{}, physical.failure(src, io.ErrUnexpectedEOF)
 		}
+		var compressed io.Reader = file
+		if readset.Enabled {
+			compressed = readset.Reader(file, readset.Domain(ctx), src.Path, "compressed_input", "zstd_frame")
+		}
+		physical.src = metrics.MeasureRead(compressed, ReadCompressed)
 		decoder, err := newRolloutDecoder(physical)
 		if err != nil {
 			return RolloutCapture{}, physical.failure(src, err)
 		}
 		defer decoder.Close()
-		input, limit = decoder, decodedLimit
+		input, kind, limit = decoder, ReadDecompressed, decodedLimit
 	} else if readerAt, ok := file.(io.ReaderAt); ok {
 		input = io.NewSectionReader(readerAt, 0, src.Size)
 	}
-	reader := bufio.NewReaderSize(&rolloutInput{ctx: ctx, src: input, left: limit}, 64<<10)
+	if readset.Enabled {
+		// The trace mirrors read_bytes and read_calls, which leave out decoder
+		// output.
+		measured := metrics != nil && kind == ReadPlain
+		if consume == nil {
+			input = readset.Proof(ctx, input, src.Path, measured, "rollout_probe")
+		} else {
+			input = readset.Body(ctx, input, src.Path, prior, verify != nil, measured, "")
+		}
+	}
+	reader := bufio.NewReaderSize(&rolloutInput{ctx: ctx, src: metrics.MeasureRead(input, kind), left: limit}, 64<<10)
 	digest := newPrefixDigest()
 	if verify != nil {
 		if _, err := io.CopyN(digest, reader, prior); err != nil {
+			readset.ResolvePrefix(input, false)
 			if errors.Is(err, io.EOF) {
 				return RolloutCapture{}, ErrRolloutPrefix
 			}
 			return RolloutCapture{}, physical.failure(src, err)
 		}
-		if !verify(digest.proof()) {
+		accepted := verify(digest.proof())
+		readset.ResolvePrefix(input, accepted)
+		if !accepted {
 			return RolloutCapture{}, ErrRolloutPrefix
 		}
 	}
@@ -406,7 +440,7 @@ func readRollout(ctx context.Context, src Source, open func(string) (io.ReadClos
 			if !src.Compressed() && end != src.Size {
 				return RolloutCapture{}, ErrSourceChanged
 			}
-			validate := func() error { return validateRolloutCapture(ctx, src, whole.Digest) }
+			validate := func() error { return validateRolloutCapture(ctx, src, whole.Digest, metrics) }
 			if err = validate(); err != nil {
 				return RolloutCapture{}, err
 			}
@@ -440,7 +474,7 @@ func validateRolloutObservation(src Source) error {
 	return nil
 }
 
-func validateRolloutCapture(ctx context.Context, src Source, digest string) error {
+func validateRolloutCapture(ctx context.Context, src Source, digest string, metrics *Metrics) error {
 	if src.Compressed() {
 		return Validate(src)
 	}
@@ -461,7 +495,7 @@ func validateRolloutCapture(ctx context.Context, src Source, digest string) erro
 	}
 	// A restored active rollout may grow after discovery. Publish only the
 	// frozen prefix if its decoded bytes remained unchanged.
-	current, err := ExtendPrefix(ctx, file, 0, src.Size, "")
+	current, err := ExtendPrefixWithMetrics(ctx, readset.At(file, readset.Domain(ctx), src.Path, "rollout_growth"), 0, src.Size, "", metrics)
 	if err != nil {
 		return err
 	}
@@ -640,13 +674,17 @@ func newRolloutDecoder(file io.Reader) (*zstd.Decoder, error) {
 // OpenRolloutContent allows read-only inspectors to read the physical
 // representation while retaining the logical path in their output.
 func OpenRolloutContent(client, path string) (io.Reader, func(), error) {
-	input, _, closeInput, err := OpenRolloutContentFile(client, RolloutPath(client, path))
+	input, _, closeInput, err := openRolloutContentFile(client, RolloutPath(client, path), ConsumerUsage)
 	return input, closeInput, err
 }
 
 // OpenRolloutContentFile exposes the descriptor holding the decoded input's
 // physical generation. The caller chooses the representation before opening.
 func OpenRolloutContentFile(client, physical string) (io.Reader, *os.File, func(), error) {
+	return openRolloutContentFile(client, physical, ConsumerSession)
+}
+
+func openRolloutContentFile(client, physical, domain string) (io.Reader, *os.File, func(), error) {
 	if client == Antigravity {
 		return nil, nil, nil, errors.New("Antigravity source requires native path admission")
 	}
@@ -657,7 +695,11 @@ func OpenRolloutContentFile(client, physical string) (io.Reader, *os.File, func(
 	if client != "codex" || !strings.HasSuffix(physical, ".jsonl.zst") {
 		return file, file, func() { _ = file.Close() }, nil
 	}
-	decoder, err := newRolloutDecoder(file)
+	var input io.Reader = file
+	if readset.Enabled {
+		input = readset.Reader(file, domain, strings.TrimSuffix(physical, ".zst"), "compressed_input", "zstd_frame")
+	}
+	decoder, err := newRolloutDecoder(input)
 	if err != nil {
 		_ = file.Close()
 		return nil, nil, nil, err

@@ -25,9 +25,8 @@ func TestPresentationTreeWarningsAgreeAcrossFullIncrementalAndCachedReads(t *tes
 		sessions       int64
 	}{
 		{
-			// Two native records of one response with different vectors and
-			// no independent proof keep only the occurrence.
-			name: "unmeasured conflict",
+			// A conflicting append preserves the already measured vector.
+			name: "measured conflict",
 			write: func(t *testing.T, f treeFixture) {
 				path := treePath(f.service, "conflict")
 				use := func(n int64) string {
@@ -37,7 +36,7 @@ func TestPresentationTreeWarningsAgreeAcrossFullIncrementalAndCachedReads(t *tes
 				f.scan(t)
 				appendSource(t, path, use(120))
 			},
-			events: 1, input: 80, tokens: 80, sessions: 1,
+			events: 2, input: 180, tokens: 181, sessions: 2,
 		},
 		{
 			// One Guardian request matched by two executors counts once
@@ -50,7 +49,7 @@ func TestPresentationTreeWarningsAgreeAcrossFullIncrementalAndCachedReads(t *tes
 				writeSource(t, treePath(s, "possible-a"), guardianChildLines(t, treeChild, treeParent, "contested", "origin-turn", 100)...)
 				writeSource(t, treePath(s, "possible-b"), guardianChildLines(t, testTreeGrandchild, treeParent, "contested", "origin-turn", 100)...)
 			},
-			events: 2, input: 180, tokens: 190, sessions: 1,
+			events: 2, input: 180, tokens: 190, sessions: 2,
 		},
 		{
 			// Two legacy records carry the vector of one compacted response,

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -340,11 +341,11 @@ func (s *repairSource) indexed(file *os.File, info fs.FileInfo, plain bool) (boo
 		return false, nil
 	}
 	anchor, _, _ := ingest.UnpackPrefix(s.prefixHash)
-	head, err := anchorHash(io.NewSectionReader(file, 0, s.cursor), min(s.cursor, 4096))
+	head, err := anchorHash(readset.Reader(io.NewSectionReader(file, 0, s.cursor), "session", s.path, "prefix_verify", "repair_head"), min(s.cursor, 4096))
 	if err != nil || head != anchor {
 		return false, err
 	}
-	tail, err := tailHash(file, s.cursor)
+	tail, err := tailHash(readset.At(file, "session", s.path, "repair_tail"), s.cursor)
 	if err != nil {
 		return false, err
 	}
@@ -376,7 +377,9 @@ func (s *repairSource) read(ctx context.Context, deadline time.Time, input io.Re
 		if _, err := input.(io.Seeker).Seek(s.offset, io.SeekStart); err != nil {
 			return false, err
 		}
+		input = readset.Reader(input, "session", s.path, "parse", "fact_repair")
 	} else {
+		input = readset.Reader(input, "session", s.path, "parse", "fact_repair")
 		replay, cancel := context.WithDeadline(ctx, deadline)
 		err := discard(replay, input, s.offset)
 		cancel()
@@ -430,7 +433,7 @@ func (s *repairSource) read(ctx context.Context, deadline time.Time, input io.Re
 		if err == nil && s.offset >= repairHead && (s.tailInput == nil || s.tailInput.offset >= s.cursor) && s.decided() {
 			s.finish()
 			if s.client == "claude" {
-				readTailTitles(file, size, s.rows)
+				readTailTitles(readset.At(file, "session", s.path, "title_tail"), size, s.rows)
 			}
 			return false, nil
 		}

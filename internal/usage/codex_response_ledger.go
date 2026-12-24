@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/sourceid"
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 const codexResponsePrefix = "codex:response:"
@@ -36,6 +38,8 @@ func invocationReadClauses(supported, own bool) []string {
 type codexResponseCandidate struct {
 	Source, Thread, Turn, At, Role, Kind string
 	Requester, RootTurn, Model, Pair     string
+	LegacyKey                            string `json:",omitempty"`
+	LegacyOffset                         int64  `json:",omitempty"`
 	Offset                               int64
 	LocalStart                           int64 `json:",omitempty"`
 	Index                                int
@@ -49,12 +53,29 @@ type codexResponseEvidence struct {
 	Measured        bool                     `json:"measured"`
 	Warning         string                   `json:"warning,omitempty"`
 	Representations []codexResponseCandidate `json:"representations"`
+	// When the charged row survives a conflict, its original evidence stays
+	// intact. Votes from the latest verified capture are kept separately.
+	Active *[]codexResponseCandidate `json:"active_representations,omitempty"`
 }
 
 type codexLedgerRow struct {
 	key, session, turn, path, at string
 	offset                       int64
+	run                          sql.NullInt64
 	evidence                     codexResponseEvidence
+	facts                        RequestFacts
+	model                        string
+	vector                       store.UsageEvidenceVector
+}
+
+func (r codexLedgerRow) activeRepresentations() []codexResponseCandidate {
+	if r.evidence.Active != nil {
+		return *r.evidence.Active
+	}
+	if strings.HasPrefix(r.path, "detached:") {
+		return nil
+	}
+	return r.evidence.Representations
 }
 
 func codexResponseDigest(key string) string {
@@ -268,10 +289,12 @@ func codexLedgerGroups(ctx context.Context, tx *sql.Tx, digests []string) (map[s
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT e.event_key,e.session_id,e.event_id,e.source_path,e.event_at,e.source_offset,p.facts_json
+	rows, err := tx.QueryContext(ctx, `SELECT e.event_key,e.session_id,e.event_id,e.source_path,e.event_at,e.source_offset,p.facts_json,b.run_id,
+e.model,e.input_tokens,e.cached_input_tokens,e.output_tokens,e.cache_read_tokens,e.cache_creation_tokens,e.cache_write_5m_tokens,e.cache_write_1h_tokens,e.cache_write_tokens
 FROM json_each(?) d
 CROSS JOIN usage_events e ON e.event_key >= 'codex:response:'||d.value||':' AND e.event_key < 'codex:response:'||d.value||':~'
 JOIN usage_request_facts p ON p.event_key=e.event_key
+LEFT JOIN usage_run_bindings b ON b.event_key=e.event_key
 ORDER BY e.event_key`, string(encoded))
 	if err != nil {
 		return nil, err
@@ -281,7 +304,8 @@ ORDER BY e.event_key`, string(encoded))
 	for rows.Next() {
 		var r codexLedgerRow
 		var raw string
-		if err = rows.Scan(&r.key, &r.session, &r.turn, &r.path, &r.at, &r.offset, &raw); err != nil {
+		if err = rows.Scan(&r.key, &r.session, &r.turn, &r.path, &r.at, &r.offset, &raw, &r.run, &r.model, &r.vector.Input, &r.vector.CachedInput, &r.vector.Output,
+			&r.vector.Read, &r.vector.Creation, &r.vector.Write5m, &r.vector.Write1h, &r.vector.Write); err != nil {
 			return nil, err
 		}
 		var facts RequestFacts
@@ -291,7 +315,7 @@ ORDER BY e.event_key`, string(encoded))
 		if facts.codexResponse == nil {
 			continue
 		}
-		r.evidence = *facts.codexResponse
+		r.evidence, r.facts = *facts.codexResponse, facts
 		digest := codexResponseDigest(r.key)
 		existing[digest] = append(existing[digest], r)
 	}
@@ -301,15 +325,17 @@ ORDER BY e.event_key`, string(encoded))
 func codexDigestsForSource(ctx context.Context, tx *sql.Tx, path string, alternatives bool) ([]string, error) {
 	// The usual ownership lookup uses the source index. In a replacement a
 	// losing representation can live in the surviving winner's facts.
-	query := `SELECT event_key FROM usage_events WHERE source_path=? AND event_key GLOB 'codex:response:*'`
-	args := []any{path}
+	query := `SELECT event_key FROM usage_events WHERE source_path IN (?,?) AND event_key GLOB 'codex:response:*'`
+	args := []any{path, sourceid.Detached(sourceid.Key{Client: sourceid.Codex, Stored: path}).Stored}
 	if alternatives {
 		query += `
 UNION SELECT p.event_key FROM usage_request_facts p
 WHERE p.event_key GLOB 'codex:response:*'
-AND EXISTS(SELECT 1 FROM json_each(p.facts_json,'$.codex_rollout.representations')
-		WHERE json_extract(value,'$.Source')=?)`
-		args = append(args, path)
+AND (EXISTS(SELECT 1 FROM json_each(p.facts_json,'$.codex_rollout.representations')
+		WHERE json_extract(value,'$.Source')=?)
+  OR EXISTS(SELECT 1 FROM json_each(p.facts_json,'$.codex_rollout.active_representations')
+		WHERE json_extract(value,'$.Source')=?))`
+		args = append(args, path, path)
 	}
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -363,10 +389,11 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 		// rebuild) as much as for a rewritten source. The rows this source
 		// owns are found by its path. A representation it lost to another
 		// source's row takes a scan of every response, done only where one
-		// source changes what it yields: a rewrite, or a reread its own
-		// records called for. A rebuild or a parser upgrade rereads every
-		// source and would pay that scan once per source.
-		digests, err := codexDigestsForSource(ctx, tx, p.entry.Path, p.sourceMutated || p.codexReread)
+		// source changes what it yields: a rewrite, a parser upgrade, or
+		// a replay with newly captured evidence.
+		recheckCopies := p.sourceMutated || p.codexReread || p.pendingReplay.Pending() ||
+			p.checkpoint.parserVersion != currentUsageRevision(p.entry.Client)
+		digests, err := codexDigestsForSource(ctx, tx, p.entry.Path, recheckCopies)
 		if err != nil {
 			return err
 		}
@@ -384,17 +411,36 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 	if err != nil {
 		return err
 	}
+	legacyClaims := make(map[string]int)
+	for _, candidates := range responses {
+		for _, candidate := range candidates {
+			if candidate.LegacyKey != "" {
+				legacyClaims[candidate.LegacyKey]++
+			}
+		}
+	}
 	var fresh []Event
+	peers := make(codexPeerSources)
 	for _, digest := range digests {
 		existing, pending := groups[digest], responses[digest]
 		tailPair := p.codexTailPair
 		tailApplied := false
 		for _, row := range existing {
-			for _, prior := range row.evidence.Representations {
+			for _, prior := range row.activeRepresentations() {
+				if prior.Source != p.entry.Path {
+					verified, err := peers.add(ctx, tx, prior.Source)
+					if err != nil {
+						return err
+					}
+					if !verified {
+						continue
+					}
+				}
 				if !p.reset || prior.Source != p.entry.Path {
 					if tailPair != nil && tailPair.Digest == digest && prior.Source == p.entry.Path &&
 						prior.Offset == tailPair.Offset && prior.Kind == codexExecution {
 						prior.Pair, prior.Corroborated = "dual", tailPair.Corroborated
+						prior.LegacyKey, prior.LegacyOffset = tailPair.LegacyKey, tailPair.LegacyOffset
 						if prior.Model == "" {
 							prior.Model = tailPair.Model
 						}
@@ -409,15 +455,45 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 			// disappeared since that source checkpoint was published.
 			return ingest.SourceFailure(p.entry.source(), errUsageSourceChanged)
 		}
-		settled := settleCodexResponse(digest, pending)
+		plan, err := mergeCodexHistory(ctx, tx, digest, existing, pending,
+			func(old codexLedgerRow) bool {
+				return p.replayComplete() && p.reset && old.path == p.entry.Path
+			}, p.entry.Path, p.anchorHash)
+		if err != nil {
+			return err
+		}
+		settled := plan.events
+		existing = plan.existing
 		var rebindPending map[string]bool
 		if p.sourceMutated {
 			rebindPending = uniqueRolloutCandidateKeys(settled)
 		}
 		admitted := settled[:0]
+		var dualWrites []codexLedgerAlias
 		for _, event := range settled {
-			if event.Facts.codexResponse.Measured &&
-				!slices.ContainsFunc(existing, func(row codexLedgerRow) bool { return row.key == event.Key && row.evidence.Measured }) {
+			alias, hold, err := p.matchCommittedDualWrite(ctx, tx, event, legacyClaims)
+			if err != nil {
+				return err
+			}
+			if hold {
+				plan.held[replayPosition(event, "codex_response")] = true
+				if !plan.booked[event.Key] {
+					continue
+				}
+			}
+			if alias.old.key != "" {
+				dualWrites = append(dualWrites, alias)
+				if alias.recorded {
+					plan.booked[event.Key] = true
+				}
+			}
+			if event.Facts.codexResponse.Measured && !plan.booked[event.Key] {
+				if prior := p.legacyReplayOldKeys[[2]string{event.SessionID, event.EventID}]; len(prior) > 0 && event.SourcePath == p.entry.Path {
+					if err := plan.hold(ctx, tx, digest, event, prior); err != nil {
+						return err
+					}
+					continue
+				}
 				var start int64
 				for _, proof := range event.Facts.codexResponse.Representations {
 					if proof.Kind == codexExecution && proof.Source == event.SourcePath && proof.Offset == event.SourceOffset {
@@ -436,20 +512,41 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 					return err
 				}
 				if !admit {
+					plan.held[replayPosition(event, "codex_response")] = true
 					continue
 				}
 			}
 			admitted = append(admitted, event)
 		}
 		settled = admitted
-		if !p.found && len(existing) == 0 {
+		completeSource := ""
+		if p.reset && p.replayComplete() {
+			completeSource = p.entry.Path
+		}
+		if err := plan.clearResolved(ctx, tx, digest, completeSource, p.coverageInventoryID, settled); err != nil {
+			return err
+		}
+		if !p.found && len(groups[digest]) == 0 && len(dualWrites) == 0 {
 			fresh = append(fresh, settled...)
 			continue
+		}
+		if err := plan.keepHistory(ctx, tx, affected); err != nil {
+			return err
 		}
 		if err = publishCodexLedger(ctx, tx, existing, settled, affected, p.r); err != nil {
 			return err
 		}
+		for _, alias := range dualWrites {
+			if err := alias.finishDualWrite(ctx, tx, affected, p.entry.Path); err != nil {
+				return err
+			}
+		}
+		plan.aliases = append(plan.aliases, dualWrites...)
+		if err := plan.publishAliases(ctx, tx, settled); err != nil {
+			return err
+		}
 	}
+	p.codexPeers = peers
 	if len(fresh) > 0 {
 		handled, imported, updated, err := publishColdSource(ctx, tx, p.entry.Path, fresh, nil)
 		if err != nil {
@@ -471,12 +568,13 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 // Once discovery confirms a missing source, use a surviving representation
 // if it can independently carry the same response. Keep already collected
 // history when no alternative exists, as for other rollout records.
-func retireMissingCodexRepresentations(ctx context.Context, tx *sql.Tx) error {
+func retireMissingCodexRepresentations(ctx context.Context, tx *sql.Tx, inventoryID string) error {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT substr(p.event_key,?,64)
 FROM usage_source_files s CROSS JOIN usage_request_facts p
 WHERE s.changed_at=-1 AND p.event_key GLOB 'codex:response:*'
-AND json_array_length(p.facts_json,'$.codex_rollout.representations')>1
-AND EXISTS (SELECT 1 FROM json_each(p.facts_json,'$.codex_rollout.representations')
+AND EXISTS (SELECT 1 FROM json_each(COALESCE(
+	json_extract(p.facts_json,'$.codex_rollout.active_representations'),
+	json_extract(p.facts_json,'$.codex_rollout.representations')))
 	WHERE json_extract(value,'$.Source')=s.path)`, len(codexResponsePrefix)+1)
 	if err != nil {
 		return err
@@ -503,41 +601,67 @@ AND EXISTS (SELECT 1 FROM json_each(p.facts_json,'$.codex_rollout.representation
 		return err
 	}
 	affected := map[string][2]string{}
-	sourceLive := map[string]bool{}
+	removed, err := queryRemovedResponseSources(ctx, tx)
+	if err != nil {
+		return err
+	}
+	peers := make(codexPeerSources)
 	for _, digest := range digests {
 		existing := groups[digest]
-		var candidates []codexResponseCandidate
-		for _, old := range existing {
-			candidates = append(candidates, old.evidence.Representations...)
-		}
-		candidates = compactCodexCandidates(candidates)
-		for _, r := range candidates {
-			if _, known := sourceLive[r.Source]; !known {
-				var live bool
-				if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_source_files WHERE path=? AND changed_at>=0)`, r.Source).Scan(&live); err != nil {
+		var active []codexResponseCandidate
+		for _, row := range existing {
+			for _, candidate := range row.activeRepresentations() {
+				if removed[candidate.Source] {
+					continue
+				}
+				verified, err := peers.add(ctx, tx, candidate.Source)
+				if err != nil {
 					return err
 				}
-				sourceLive[r.Source] = live
+				if verified {
+					active = append(active, candidate)
+				}
 			}
 		}
-		keep := make([]codexResponseCandidate, 0, len(candidates))
-		for _, r := range candidates {
-			if sourceLive[r.Source] || !slices.ContainsFunc(candidates, func(other codexResponseCandidate) bool {
-				return sourceLive[other.Source] && other.Usage != nil &&
-					(other.Kind == r.Kind && other.Thread == r.Thread ||
-						other.Kind == codexGuardian && r.Kind == codexExecution && codexMatchingRequester(r, other) ||
-						r.Kind == codexGuardian && other.Kind == codexExecution && codexMatchingRequester(other, r))
-			}) {
-				keep = append(keep, r)
-			}
+		plan, err := mergeCodexHistory(ctx, tx, digest, existing, active,
+			func(old codexLedgerRow) bool { return removed[old.path] }, "", "")
+		if err != nil {
+			return err
 		}
-		if len(keep) < len(candidates) {
-			if err = publishCodexLedger(ctx, tx, existing, settleCodexResponse(digest, keep), affected, map[string]int{}); err != nil {
-				return err
-			}
+		if err := plan.clearResolved(ctx, tx, digest, "", inventoryID, plan.events); err != nil {
+			return err
+		}
+		if err := plan.keepHistory(ctx, tx, affected); err != nil {
+			return err
+		}
+		if err := publishCodexLedger(ctx, tx, plan.existing, plan.events, affected, map[string]int{}); err != nil {
+			return err
+		}
+		if err := plan.publishAliases(ctx, tx, plan.events); err != nil {
+			return err
 		}
 	}
+	if err := peers.validate(); err != nil {
+		return err
+	}
 	return rebuildSessions(ctx, tx, affected)
+}
+
+func queryRemovedResponseSources(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT path FROM usage_source_files WHERE changed_at<0 AND client='codex'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	removed := make(map[string]bool)
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		removed[path] = true
+	}
+	return removed, rows.Err()
 }
 
 func publishCodexLedger(ctx context.Context, tx *sql.Tx, existing []codexLedgerRow, events []Event, affected map[string][2]string, stats map[string]int) error {
@@ -546,6 +670,10 @@ func publishCodexLedger(ctx context.Context, tx *sql.Tx, existing []codexLedgerR
 		old[row.key] = row
 		affected["codex\x00"+row.session] = [2]string{"codex", row.session}
 		if !slices.ContainsFunc(events, func(e Event) bool { return e.Key == row.key }) {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM usage_correction_evidence
+			  WHERE client='codex' AND kind='detached' AND evidence_key=?`, row.key); err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, "DELETE FROM usage_events WHERE event_key=?", row.key); err != nil {
 				return err
 			}
@@ -556,8 +684,10 @@ func publishCodexLedger(ctx context.Context, tx *sql.Tx, existing []codexLedgerR
 		move := exists && (prior.path != e.SourcePath || prior.session != e.SessionID || prior.turn != e.EventID ||
 			prior.at != e.EventAt || prior.offset != e.SourceOffset || prior.evidence.Scope != e.Facts.codexResponse.Scope ||
 			prior.evidence.Measured != e.Facts.codexResponse.Measured)
-		if move {
-			// A source/owner move must not carry the old run's channel.
+		ownerChanged := exists && (prior.session != e.SessionID || prior.turn != e.EventID ||
+			prior.evidence.Scope != e.Facts.codexResponse.Scope || prior.evidence.Measured != e.Facts.codexResponse.Measured)
+		if ownerChanged {
+			// Only an unchanged executor keeps its established run.
 			if _, err := tx.ExecContext(ctx, "DELETE FROM usage_run_bindings WHERE event_key=?", e.Key); err != nil {
 				return err
 			}

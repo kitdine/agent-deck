@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/kitdine/agent-deck/internal/sourceid"
 )
 
@@ -159,7 +160,7 @@ func (p RangeProof) Reprove(ctx context.Context) (RangeProof, error) {
 		return next, nil
 	}
 	hash := sha256.New()
-	if _, err = io.Copy(hash, contextReader{ctx: ctx, reader: io.NewSectionReader(file, p.Start, p.End-p.Start)}); err != nil {
+	if _, err = io.Copy(hash, contextReader{ctx: ctx, reader: readset.Reader(io.NewSectionReader(file, p.Start, p.End-p.Start), "session", p.Generation.Path, "prefix_verify", "range_reproof")}); err != nil {
 		return RangeProof{}, err
 	}
 	if !bytes.Equal(hash.Sum(nil), p.Digest[:]) {
@@ -201,6 +202,7 @@ type Options struct {
 // ReadRange is a validated byte interval needed by one domain. The coordinator
 // reads the union only after both domains seal their finite source plans.
 type ReadRange struct {
+	Trace       readset.Reason `json:"-"`
 	Start       int64
 	End         int64
 	AnchorStart int64
@@ -659,7 +661,7 @@ func (c *Coordinator) Plan(path, consumer string, read ReadRange) error {
 			return ErrPlanMismatch
 		}
 		anchor := make([]byte, read.Start-read.AnchorStart)
-		_, err = io.ReadFull(io.NewSectionReader(readerAt, read.AnchorStart, int64(len(anchor))), anchor)
+		_, err = io.ReadFull(readset.Reader(io.NewSectionReader(readerAt, read.AnchorStart, int64(len(anchor))), consumer, entry.source.Path, "prefix_verify", "plan_anchor"), anchor)
 		closeErr := file.Close()
 		if err != nil {
 			return anchorFailure(err)
@@ -922,6 +924,9 @@ func (c *Coordinator) read(ctx context.Context, source Source, readRange ReadRan
 		defer func() { c.metrics.sourceNS.Add(time.Since(start).Nanoseconds()); c.metrics.active.Add(-1) }()
 		input = measuredInput{Reader: input, metrics: c.metrics}
 	}
+	if readset.Enabled {
+		input = c.traceInput(input, source.Path, readRange)
+	}
 	// Large transcripts otherwise issue tens of thousands of small reads.
 	// Bound each active reader to 1 MiB; small files use only their own size.
 	reader := bufio.NewReaderSize(input, int(min(int64(1<<20), max(int64(4096), readRange.End-readRange.Start))))
@@ -1037,16 +1042,16 @@ func (c *Coordinator) read(ctx context.Context, source Source, readRange ReadRan
 	// with a new change time needs the captured range hashed a second time.
 	if !unchanged {
 		observed := sha256.New()
-		if _, err = io.Copy(observed, io.NewSectionReader(readerAt, readRange.Start, readRange.End-readRange.Start)); err != nil || !bytes.Equal(observed.Sum(nil), captured.Sum(nil)) {
+		if _, err = io.Copy(observed, readset.Reader(io.NewSectionReader(readerAt, readRange.Start, readRange.End-readRange.Start), c.growthDomain(source.Path), source.Path, "prefix_verify", "shared_growth")); err != nil || !bytes.Equal(observed.Sum(nil), captured.Sum(nil)) {
 			return nil, ErrSourceChanged
 		}
 	}
-	for _, planned := range c.entries[filepath.Clean(source.Path)].planned {
+	for consumer, planned := range c.entries[filepath.Clean(source.Path)].planned {
 		if planned.AnchorHash == "" {
 			continue
 		}
 		anchor := make([]byte, planned.Start-planned.AnchorStart)
-		if _, err = io.ReadFull(io.NewSectionReader(readerAt, planned.AnchorStart, int64(len(anchor))), anchor); err != nil {
+		if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(readerAt, planned.AnchorStart, int64(len(anchor))), consumer, source.Path, "prefix_verify", "commit_anchor"), anchor); err != nil {
 			return nil, ErrSourceChanged
 		}
 		digest := sha256.Sum256(anchor)

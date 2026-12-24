@@ -82,6 +82,7 @@
     "rollout_truncated_or_empty",
     "source_changed",
     "source_disappeared",
+    "source_format_unrecognized",
     "source_permission_denied",
     "source_proof_unverifiable",
     "source_unreadable",

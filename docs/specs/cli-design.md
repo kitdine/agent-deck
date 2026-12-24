@@ -2031,8 +2031,16 @@ The handler `agentdeck usage hook event <codex|claude>` is hidden and accepts
 only known, bounded lifecycle payloads. It writes nothing to standard output
 and fails open at every step: oversized, malformed, or unrecognized input,
 unavailable state, and any recording failure all end in success without output,
-because no attribution outcome may delay or prevent a client from starting,
-resuming, reloading settings, or exiting. A store-open refusal identified as
+because no attribution outcome may prevent a client from starting, resuming,
+reloading settings, or exiting. An event that is about to be recorded upgrades
+older state first, as described under
+[Transactions, Recovery, and Concurrency](#transactions-recovery-and-concurrency),
+because no later scan can restore the provider in effect at that moment. The
+handler waits for other programs' ownership, scan and state locks for at most
+two minutes in total, and for `SessionEnd` one second. An upgrade that has
+started is not cut short, and the client waits for it. The event is recorded
+only if both databases are then usable, including when another program finished
+the upgrade; otherwise it is dropped. A store-open refusal identified as
 `schema_ahead` additionally attempts to write the bounded, private
 `hook-refusals.json` diagnostic described under [Doctor](#doctor); this is not a
 session route or a client payload. A diagnostic write failure is also swallowed,
@@ -2156,10 +2164,18 @@ suffix instead of rereading the complete historical prefix.
 A content reset replaces the affected source's events, exact-run source
 metadata and session aggregation in one transaction. A missing source keeps
 its committed usage facts through routine scan and explicit rebuild.
-`watch --domains usage` never opens or creates the session database or its
-sidecars, including when a session proof might help. It uses only local
+No round of `watch --domains usage` opens or creates the session database or
+its sidecars, including when a session proof might help. It uses only local
 protection. A clean rewrite missed during usage-only watch may be impossible
-to verify later.
+to verify later. Before its first round this watch upgrades older state like a
+command that writes, as described under
+[Transactions, Recovery, and Concurrency](#transactions-recovery-and-concurrency);
+this is the only time it may touch the session database. If an earlier upgrade
+may be unfinished, it first reads the version that database has committed.
+Without a core database it checks whether a session database exists, reads the
+version of one that does, and never creates one. An index that it has to read
+but cannot, or that is damaged, ends the watch with an error before the first
+round.
 
 `usage rebuild` also operates one source transaction at a time instead of
 deleting all rebuildable usage tables before scanning. A failed source keeps
@@ -3808,8 +3824,9 @@ or 30 minutes. AgentDeck provider selections play no part.
   `statusline_restore` for Claude. The hidden `quota capture --client
   antigravity` takes the entry wall time and boot-monotonic stamp, forwards the
   prior command's stdin and stdout byte for byte before opening SQLite, then
-  within one 200 ms deadline opens only an existing core
-  (`store.OpenExisting`), rechecks schema, consent, selection, ownership, route,
+  within one 200 ms deadline opens only an existing core of the current schema
+  (`store.OpenExistingCurrent`) and never upgrades an older one, rechecks
+  schema, consent, selection, ownership, route,
   and generation, and commits with `BEGIN IMMEDIATE`; any race, lock, budget,
   or validation failure discards the capture and exits 0 with the forwarded
   bytes unchanged.
@@ -4095,8 +4112,10 @@ root-level problems so `watch` reports `source_unreadable` without rescanning
 until the problem state changes.
 
 Watch persists only source metadata fingerprints. On process restart it reads
-those fingerprints through the core database's read-only path and opens write
-databases only after a source changed. When no source changed, watch does not
+those fingerprints through the core database's read-only path. Apart from the
+[upgrade of older state](#transactions-recovery-and-concurrency) before the
+first round, it opens write databases only after a source changed. When no
+source changed, watch does not
 write SQLite or refresh extension inventory timestamps. If another process owns
 a scan write lock, it skips that interval instead of blocking provider or query
 commands.
@@ -4289,8 +4308,16 @@ earlier that only extend the log do not fail the open. A
 rollback journal with content, a missing system SQLite shell, or any answer
 other than one version row is decided on a private copy of the files.
 
-Migrations are defined explicitly and applied in order. A normal writable
-core open automatically migrates known older schemas transactionally;
+Migrations are defined explicitly and applied in order. A command upgrades
+known older state once it is certain to write, and before it writes. The core
+and the session database are upgraded together, the core first, each in its own
+transaction; an interrupted upgrade is finished by the next command that writes
+or the next start of `watch`. If the session database is damaged or too new,
+an older core is not upgraded either. A request that is refused, repeated or
+already satisfied, a shell preference that does not change, and a query leave
+older state as it is, and `backup create` archives it in the version it has.
+Creating a missing core is a write, also for a query or `backup create`, so an
+older session database that is there without a core is upgraded with it.
 `state migrate` is also available to request migration directly. Doctor remains
 read-only and never migrates. The v0.7.0 core schema is 35 (released v0.6.5
 supported 30). The separately rebuildable session index has its own

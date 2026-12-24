@@ -359,7 +359,7 @@ func TestBackgroundSessionIsVisibleThroughSessionCommands(t *testing.T) {
 	}
 }
 
-func TestTelemetryImportRetractionReachesTheSessionIndex(t *testing.T) {
+func TestTelemetryImportConflictRetainsUsageAndRestoresSessionIndex(t *testing.T) {
 	state, _ := telemetryState(t)
 	ctx := context.Background()
 	core, err := store.Open(ctx, state)
@@ -388,8 +388,24 @@ func TestTelemetryImportRetractionReachesTheSessionIndex(t *testing.T) {
 	if listed, _, _ := runTelemetry(t, state, "--format", "json", "session", "list"); !strings.Contains(listed, `"session_id":"bg-cli-1"`) {
 		t.Fatalf("background session not projected: %s", listed)
 	}
-	// The same record with other counts conflicts: only the import retracts
-	// the contribution, and settlement afterwards finds nothing left to change.
+	// Simulate interruption between the durable contribution and projection.
+	const path = "otel:codex/bg-cli-1"
+	index, err = store.OpenSessions(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	for _, table := range []string{"session_metadata", "session_sources"} {
+		res, err := index.DB.Exec("DELETE FROM "+table+" WHERE source_path=?", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			t.Fatalf("remove %s: %d %v", table, n, err)
+		}
+	}
+	// A conflicting delivery alone cannot displace the counted observation
+	// or remove its projection.
 	file := filepath.Join(t.TempDir(), "conflict.json")
 	if err := os.WriteFile(file, []byte(strings.Replace(importFixture, `"intValue":"13"`, `"intValue":"14"`, 1)), 0o600); err != nil {
 		t.Fatal(err)
@@ -397,8 +413,21 @@ func TestTelemetryImportRetractionReachesTheSessionIndex(t *testing.T) {
 	if stdout, _, code := runTelemetry(t, state, "--format", "json", "telemetry", "import", file); code != 0 || decodeEnvelope(t, stdout)["data"].(map[string]any)["conflict"] == float64(0) {
 		t.Fatalf("conflicting import = %d %s", code, stdout)
 	}
-	if listed, _, code := runTelemetry(t, state, "--format", "json", "session", "list"); code != 0 || strings.Contains(listed, `"session_id":"bg-cli-1"`) {
-		t.Fatalf("retracted session still listed: %d %s", code, listed)
+	var count int
+	if err := index.DB.QueryRow(`SELECT count(*) FROM session_metadata JOIN session_sources USING(source_path)
+	WHERE source_path=? AND client='codex' AND session_id='bg-cli-1'`, path).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("restored OTel projection = %d: %v", count, err)
+	}
+	core, err = store.OpenReadOnly(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	if err := core.DB.QueryRow(`SELECT count(*) FROM usage_events WHERE client='codex' AND session_id='bg-cli-1' AND source_path GLOB 'otel:*' AND input_tokens=1021 AND output_tokens=13`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("retained OTel contribution = %d: %v", count, err)
+	}
+	if listed, _, code := runTelemetry(t, state, "--format", "json", "session", "list"); code != 0 || strings.Count(listed, `"session_id":"bg-cli-1"`) != 1 {
+		t.Fatalf("expected one retained session: %d %s", code, listed)
 	}
 }
 
@@ -419,7 +448,7 @@ func TestTelemetryListenerWaitsOutAHeldStateLock(t *testing.T) {
 		time.Sleep(time.Until(released))
 		_ = lock.Release()
 	}()
-	database, err := openTelemetryStore(ctx, state)
+	database, err := openTelemetryStore(ctx, (&commandOptions{stateDir: state, format: "text"}).openStore)
 	if err != nil {
 		t.Fatalf("listener gave up while the state lock was held: %v", err)
 	}
@@ -439,7 +468,7 @@ func TestTelemetryImportReportsIncompleteSourceIdentityAndRecovers(t *testing.T)
 	path := filepath.Join(home, ".codex", "sessions", "unreadable-copy.jsonl")
 	writeCohortFile(t, path, "{}\n")
 	for _, q := range []string{
-		`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash) VALUES('` + path + `','missing',0,0,'')`,
+		`INSERT INTO usage_source_files(client,source_kind,path,identity,size,cursor,prefix_hash) VALUES('codex','transcript','` + path + `','missing',0,0,'')`,
 		`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset) VALUES('e','codex','parent','e','2026-10-01T00:00:00Z','gpt-5',10,1,'` + path + `',0)`,
 	} {
 		if _, err = core.DB.Exec(q); err != nil {
