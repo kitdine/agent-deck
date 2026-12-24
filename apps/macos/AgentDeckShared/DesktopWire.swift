@@ -1822,7 +1822,7 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         "path_resolved", "price_catalog_stale", "price_catalog_unconfirmed", "price_catalog_time_missing",
         "price_catalog_time_in_future", "price_update_failed", "real_root_unresolved", "receipt_invalid", "receipt_missing",
         "receipt_other_executable", "rollout_invalid", "rollout_limit_exceeded", "rollout_truncated_or_empty",
-        "source_changed", "source_disappeared", "source_permission_denied", "source_proof_unverifiable", "source_unreadable",
+        "source_changed", "source_disappeared", "source_format_unrecognized", "source_permission_denied", "source_proof_unverifiable", "source_unreadable",
         "state_path_unresolved"
     ]
 

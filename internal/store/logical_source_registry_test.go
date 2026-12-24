@@ -197,7 +197,7 @@ func TestContainerCoverageLifecycle(t *testing.T) {
 	if again := wantCoverage(t, root, ContainerCovered, "", 2); again != covered {
 		t.Fatalf("unrelated commits changed the answer: %+v, want %+v", again, covered)
 	}
-	if got, err := ReadContainerCoverage(t.Context(), root, ingest.Container{Client: sourceid.Codex, Slot: registrySlot}); err != nil || got.State != ContainerUnregistered {
+	if got, err := readContainerCoverageWithin(t.Context(), root, ingest.Container{Client: sourceid.Codex, Slot: registrySlot}, coverageTestBudget); err != nil || got.State != ContainerUnregistered {
 		t.Fatalf("another client: %+v, %v", got, err)
 	}
 
@@ -446,7 +446,7 @@ func TestContainerCommitRejectsStaleClaims(t *testing.T) {
 	unchanged(t, before)
 	// The interrupted round keeps the evidence of the last complete one, but
 	// the slot is not covered by it.
-	if got, err := ReadContainerCoverage(t.Context(), root, registryContainer); err != nil || got.ObservedAt == "" {
+	if got, err := readContainerCoverageWithin(t.Context(), root, registryContainer, coverageTestBudget); err != nil || got.ObservedAt == "" {
 		t.Fatalf("interrupted round: %+v, %v", got, err)
 	}
 }

@@ -284,6 +284,11 @@ func putReplayPending(ctx context.Context, tx *sql.Tx, next store.PendingUsageEv
 	var previous *store.PendingUsageEvidence
 	for i := range items {
 		item := &items[i]
+		// Repeated native steps share a key, but each disputed offset
+		// carries its own evidence until resolved or absent on full replay.
+		if next.Client == "antigravity" && item.RangeStart != next.RangeStart {
+			continue
+		}
 		if item.SourcePath != next.SourcePath || item.RecordFamily != next.RecordFamily || item.CandidateKey != next.CandidateKey {
 			continue
 		}

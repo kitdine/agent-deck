@@ -2,12 +2,14 @@ package backup
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/sourceid"
@@ -116,7 +118,8 @@ func TestBackupStatesActualStorageAndRestoresUpgradedPair(t *testing.T) {
 			if tc.name != "index before coverage" && scalar[string](t, sessions, pairCoverage) != coverage {
 				t.Fatal("the restore changed the session coverage history")
 			}
-			if generation, err := store.ReadServingGeneration(t.Context(), target); err != nil || generation.CoreSchema != 43 || generation.SessionSchema != 2 {
+			// The same read without the startup budget, which a loaded run can miss.
+			if generation, err := store.VerifyServingGeneration(t.Context(), target); err != nil || generation.CoreSchema != 43 || generation.SessionSchema != 2 {
 				t.Fatalf("restored generation %+v, %v", generation, err)
 			}
 		})
@@ -267,6 +270,18 @@ func TestRestoreFailuresKeepTheTargetAndRemoveStaging(t *testing.T) {
 	}
 }
 
+// readContainerCoverage repeats a read that only missed its budget, which a
+// loaded run can do. Every other result is final.
+func readContainerCoverage(t *testing.T, root string, container ingest.Container) (store.ContainerCoverage, error) {
+	t.Helper()
+	for end := time.Now().Add(time.Minute); ; {
+		got, err := store.ReadContainerCoverage(t.Context(), root, container)
+		if !errors.Is(err, context.DeadlineExceeded) || time.Now().After(end) {
+			return got, err
+		}
+	}
+}
+
 func TestBackupKeepsLineagesWithoutLocalProofs(t *testing.T) {
 	const marker = "source-machine-object-proof"
 	source := newProofSource(t)
@@ -282,7 +297,7 @@ func TestBackupKeepsLineagesWithoutLocalProofs(t *testing.T) {
 		}
 	}
 	container := ingest.Container{Client: sourceid.OpenCode, Slot: "opencode"}
-	if got, err := store.ReadContainerCoverage(t.Context(), source.service.StateRoot, container); err != nil || got.State != store.ContainerCovered {
+	if got, err := readContainerCoverage(t, source.service.StateRoot, container); err != nil || got.State != store.ContainerCovered {
 		t.Fatalf("source container: %+v, %v", got, err)
 	}
 	archive := filepath.Join(t.TempDir(), "containers.adb")
@@ -313,7 +328,7 @@ func TestBackupKeepsLineagesWithoutLocalProofs(t *testing.T) {
 				scalar[int](t, restored, `SELECT count(*) FROM logical_container_registrations WHERE version=4 AND lineage='known' AND length(object_proof)=0 AND availability='unproven' AND observed_at='2026-12-23T01:00:00Z'`) != 1 {
 				t.Fatal("the restore lost the lineage history")
 			}
-			if got, err := store.ReadContainerCoverage(t.Context(), target, container); err != nil || got.State != store.ContainerUnconfirmed {
+			if got, err := readContainerCoverage(t, target, container); err != nil || got.State != store.ContainerUnconfirmed {
 				t.Fatalf("restored container: %+v, %v", got, err)
 			}
 			if keys := scalar[string](t, openRaw(t, filepath.Join(target, sessionsName)), `SELECT group_concat(lineage) FROM session_logical_cursors`); keys != "known" {

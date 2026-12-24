@@ -866,7 +866,7 @@ func TestRebuildDoesNotLabelUnchangedOldParserSource(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(source), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(source, []byte("{}\n"), 0o600); err != nil {
+	if err := os.WriteFile(source, []byte(`{"type":"session_meta","payload":{"id":"fixture"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	database, err := store.Open(ctx, filepath.Join(root, "state"))
@@ -911,7 +911,7 @@ func TestInventoryWithNewDataDoesNotClaimParserVersionReread(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(source), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(source, []byte("{}\n"), 0o600); err != nil {
+	if err := os.WriteFile(source, []byte(`{"type":"session_meta","payload":{"id":"fixture"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	database, err := store.Open(ctx, filepath.Join(root, "state"))
@@ -2913,7 +2913,7 @@ func TestScanAndRebuildReportProcessedAndTotalSourceFiles(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+		if err := os.WriteFile(path, []byte(rolloutMeta(name)), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -3039,7 +3039,14 @@ func TestScanCostScalesLinearlyNotQuadraticallyWithLineCount(t *testing.T) {
 		}
 		var data []byte
 		for i := 0; i < lineCount; i++ {
-			b, _ := json.Marshal(map[string]any{"type": "irrelevant", "index": i, "pad": strings.Repeat("x", padLen)})
+			record := map[string]any{"type": "irrelevant", "index": i, "pad": strings.Repeat("x", padLen)}
+			// Keep the same line count and padding. One known non-usage event
+			// identifies the rollout without adding per-line publication work.
+			if i == 0 {
+				record["type"] = "event_msg"
+				record["payload"] = map[string]any{"type": "task_started"}
+			}
+			b, _ := json.Marshal(record)
 			data = append(data, append(b, '\n')...)
 		}
 		if err := os.WriteFile(path, data, 0600); err != nil {

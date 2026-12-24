@@ -56,7 +56,7 @@ func TestIdentityPendingStillClassifiesReadableSessions(t *testing.T) {
 	defer index.Close()
 	missing := filepath.Join(home, ".codex", "sessions", "unreadable-copy.jsonl")
 	writeUnassessedSource(t, missing)
-	if _, err := core.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash) VALUES(?,'old',0,0,'')`, missing); err != nil {
+	if _, err := core.DB.Exec(`INSERT INTO usage_source_files(client,source_kind,path,identity,size,cursor,prefix_hash) VALUES('codex','transcript',?,'old',0,0,'')`, missing); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := core.DB.Exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset)
@@ -92,7 +92,7 @@ func TestIdentityIncompleteInventoryCannotReportCompleted(t *testing.T) {
 	path := filepath.Join(home, ".codex", "sessions", "unreadable-copy.jsonl")
 	writeUnassessedSource(t, path)
 	for _, q := range []string{
-		`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash) VALUES('` + path + `','missing',0,0,'')`,
+		`INSERT INTO usage_source_files(client,source_kind,path,identity,size,cursor,prefix_hash) VALUES('codex','transcript','` + path + `','missing',0,0,'')`,
 		`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset) VALUES('e','codex','parent','e','2026-10-01T00:00:00Z','gpt-5',10,1,'` + path + `',0)`,
 	} {
 		if _, err = db.DB.Exec(q); err != nil {

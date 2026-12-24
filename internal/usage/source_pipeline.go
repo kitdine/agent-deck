@@ -51,10 +51,11 @@ type usageWriter struct {
 // Keep only the observations and counters until the real commit, not the
 // reducer's events or tools. Releasing a savepoint does not publish a source.
 type usagePublication struct {
-	entry     InventoryEntry
-	validate  func() error
-	stats     map[string]int
-	unchanged bool
+	captureConflict bool
+	entry           InventoryEntry
+	validate        func() error
+	stats           map[string]int
+	unchanged       bool
 }
 
 func (w *usageWriter) begin() error { return w.start(nil) }
@@ -345,6 +346,7 @@ func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed
 	}
 	result := usagePublication{entry: p.entry, stats: p.r, unchanged: p.unchanged}
 	if p.entry.native != nil {
+		result.captureConflict = p.captureConflict
 		result.validate = p.validateCaptured
 	} else if len(p.codexPeers) > 0 {
 		source, peers := p.entry.source(), p.codexPeers
@@ -521,7 +523,7 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 	var sourceErrors error
 	writer.applied = func(result usagePublication) {
 		stats(result.stats)
-		if result.stats["native_conflicts"] > 0 {
+		if result.captureConflict {
 			conflict := ingest.SourceFailure(result.entry.source(), errAntigravityEventConflict)
 			s.ProofRound.RememberFailure(failures, result.entry.source(), conflict, s.Home, true)
 			sourceErrors = errors.Join(sourceErrors, conflict)
@@ -541,7 +543,7 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 	err := ingest.Ordered(ctx, len(entries), options,
 		func(index int) ingest.Reduced[*preparedSource] {
 			entry := entries[index]
-			if err := failures.Known(entry.source()); err != nil {
+			if err := failures.KnownFor(entry.source(), ingest.DomainUsage); err != nil {
 				if s.Coordinator != nil {
 					s.Coordinator.Discard(entry.Path, ingest.ConsumerUsage)
 				}

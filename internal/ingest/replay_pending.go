@@ -258,13 +258,23 @@ func CaptureReplay(ctx context.Context, q replayQueryer, key sourceid.Key, sessi
 }
 
 func CompleteUsageReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture UsageReplayCapture) error {
-	return CompleteReplay(ctx, tx, key, capture, DomainUsage)
+	return defaultRegistry.CompleteUsageReplay(ctx, tx, key, capture)
+}
+
+// CompleteUsageReplay is CompleteReplay for the usage domain.
+func (r *Registry) CompleteUsageReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture UsageReplayCapture) error {
+	return r.CompleteReplay(ctx, tx, key, capture, DomainUsage)
+}
+
+func CompleteReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture ReplayCapture, domain Domain) error {
+	return defaultRegistry.CompleteReplay(ctx, tx, key, capture, domain)
 }
 
 // CompleteReplay clears only the captured generation. A session request
 // remains pending until all its known dependencies in the domain have
-// completed, and as long as none is known.
-func CompleteReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture ReplayCapture, domain Domain) error {
+// completed, and as long as none is known. It must be called on the registry
+// that scheduled the replay, which resolves those dependencies.
+func (r *Registry) CompleteReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture ReplayCapture, domain Domain) error {
 	target, known := replayStoreFor(domain)
 	if !known {
 		return ErrReplayDomainUnsupported
@@ -300,7 +310,7 @@ func CompleteReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture R
 	if err != nil {
 		return err
 	}
-	deps := defaultRegistry.Dependencies(key.Client, capture.Session, domain, rows)
+	deps := r.Dependencies(key.Client, capture.Session, domain, rows)
 	if !deps.Complete || len(deps.Members) == 0 {
 		return nil
 	}

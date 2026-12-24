@@ -555,7 +555,9 @@ silent and writes no ownership-refusal log.
 - Purging the session index does not delete client source logs; it clears only
   the session watch checkpoint so the next session watch bootstraps the index.
 - Usage/watch inventory processes only added, appended, mutated, or removed
-  sources. `watch --domains usage` does not open the session store.
+  sources. No round of `watch --domains usage` opens or creates the session
+  store. Before its first round it upgrades older state, the only time it may
+  touch the session store.
 - Default text uses explicit human renderers; `--quiet` suppresses only
   successful non-essential text output and never suppresses JSON or errors.
 - Normal commands do not probe provider hosts or access the network.

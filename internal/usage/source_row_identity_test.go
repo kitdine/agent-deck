@@ -22,7 +22,7 @@ func TestSourceRowDiscoveryLabelsUnchangedCheckpointWithoutOpeningBody(t *testin
 	}
 	s := openIdentityService(t, filepath.Join(root, "nested", "test"))
 	path := filepath.Join(s.Home, ".claude", "projects", "fixture", "empty.jsonl")
-	writeSource(t, path, "{}")
+	writeSource(t, path, "")
 	if _, err := s.Scan(t.Context()); err != nil {
 		t.Fatal(err)
 	}

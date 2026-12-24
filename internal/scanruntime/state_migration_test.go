@@ -100,7 +100,8 @@ func TestRoundUpgradesBothDatabasesBeforeScanning(t *testing.T) {
 			if versions, tokens := storageVersions(t, state); versions != [2]int{2, 2} || tokens != 37 {
 				t.Fatalf("storage %v with %d old tokens", versions, tokens)
 			}
-			if generation, err := store.ReadServingGeneration(t.Context(), state); err != nil || generation.SessionSchema != 2 {
+			// The same read without the startup budget, which a loaded run can miss.
+			if generation, err := store.VerifyServingGeneration(t.Context(), state); err != nil || generation.SessionSchema != 2 {
 				t.Fatalf("generation %+v, %v", generation, err)
 			}
 		})

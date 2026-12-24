@@ -349,11 +349,14 @@ func TestRoundsBackfillRequestFactsOnce(t *testing.T) {
 							outdated++
 						}
 					}
-					imported := 1 - pass
+					imported := 1 - pass // Only the appended row is new.
+					// Each missing fact updates one existing event. Only Codex also
+					// replays attribution; Claude performs a facts-only backfill.
+					replaced := outdated
 					if pass == 0 && versions[1] != usage.ParserVersion {
-						imported++ // The attribution replay reinserts the committed Codex row.
+						replaced++
 					}
-					if changes["replaced"] != outdated || changes["imported"] != imported || changes["source_resets"] != 0 || documents != 0 {
+					if changes["replaced"] != replaced || changes["updated"] != outdated || changes["imported"] != imported || changes["source_resets"] != 0 || documents != 0 {
 						t.Fatalf("pass=%d changes=%v documents=%d, want %d sources read and %d rows imported", pass, changes, documents, outdated, imported)
 					}
 					var current, facts, events int

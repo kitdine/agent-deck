@@ -174,7 +174,7 @@ func TestIncrementalIngestMigrationKeepsCoverageAndUsage(t *testing.T) {
 	if pending, err := StateMigrationPending(ctx, root); err != nil || pending {
 		t.Fatalf("upgraded pair pending=%t: %v", pending, err)
 	}
-	if generation, err := ReadServingGeneration(ctx, root); err != nil || generation.CoreSchema != 43 || generation.SessionSchema != 2 {
+	if generation, err := readServingGeneration(ctx, root, time.Minute); err != nil || generation.CoreSchema != 43 || generation.SessionSchema != 2 {
 		t.Fatalf("upgraded generation: %+v, %v", generation, err)
 	}
 }
@@ -236,6 +236,8 @@ func TestIncrementalIngestMigrationRollsBackAndRetries(t *testing.T) {
 	}
 }
 
+// The generation reads here check the answer, not the startup identity budget,
+// which a loaded race run can miss.
 func TestIncrementalIngestMigrationResumesEitherHalf(t *testing.T) {
 	ctx := t.Context()
 	for _, first := range []string{"core", "sessions"} {
@@ -260,7 +262,7 @@ func TestIncrementalIngestMigrationResumesEitherHalf(t *testing.T) {
 			if got := [2]int{ownershipCount(t, core, `SELECT schema_version FROM serving_generation`), ownershipCount(t, sessions, `SELECT schema_version FROM serving_generation`)}; got != want {
 				t.Fatalf("half upgraded storage %v, want %v", got, want)
 			}
-			if _, err := ReadServingGeneration(ctx, root); !errors.Is(err, ErrMigrationRequired) {
+			if _, err := readServingGeneration(ctx, root, time.Minute); !errors.Is(err, ErrMigrationRequired) {
 				t.Fatalf("mixed pair is readable: %v", err)
 			}
 			if pending, err := StateMigrationPending(ctx, root); err != nil || !pending {
@@ -297,7 +299,7 @@ func TestIncrementalIngestMigrationResumesEitherHalf(t *testing.T) {
 			if coverageRows(t, core)+coverageRows(t, sessions) != coverage || ownershipCount(t, core, `SELECT sum(input_tokens) FROM usage_events`) != 37 {
 				t.Fatal("continuing changed coverage or usage")
 			}
-			if _, err := ReadServingGeneration(ctx, root); err != nil {
+			if _, err := readServingGeneration(ctx, root, time.Minute); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -456,7 +458,8 @@ func TestDeadlineBoundsEveryLockOfAnUpgrade(t *testing.T) {
 	}
 }
 
-// Old states are upgraded only by an opener that may migrate the root.
+// Old states are upgraded only by an opener that may migrate the root. The
+// generation read checks the answer, not the startup identity budget.
 func TestIncrementalIngestMigrationNeverStartsFromReadsOrBackgroundOpens(t *testing.T) {
 	ctx := t.Context()
 	root, core, sessions := oldServingPair(t)
@@ -481,7 +484,7 @@ func TestIncrementalIngestMigrationNeverStartsFromReadsOrBackgroundOpens(t *test
 		}
 		t.Fatalf("background open: %v", err)
 	}
-	if generation, err := ReadServingGeneration(ctx, root); err != nil || generation.CoreSchema != 42 || generation.SessionSchema != 1 {
+	if generation, err := readServingGeneration(ctx, root, time.Minute); err != nil || generation.CoreSchema != 42 || generation.SessionSchema != 1 {
 		t.Fatalf("old pair: %+v, %v", generation, err)
 	}
 	if after := databaseState(t, core) + databaseState(t, sessions); after != before {

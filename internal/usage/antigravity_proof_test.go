@@ -115,7 +115,7 @@ func TestAntigravityProofUsageConflict(t *testing.T) {
 	}
 	fixture.Log(t, l.root, "cursor", platform.AntigravityPrimaryLog, fixture.Planner(1, 22, "")+fixture.Planner(3, 33, ""))
 	stats, err := l.s.Scan(t.Context())
-	if err != nil || stats["imported"] != 1 {
+	if err != nil || l.s.Failures.NeedsReplay(l.path) || stats["native_conflicts"] != 1 || stats["imported"] != 1 {
 		t.Fatalf("conflict did not commit the independent step: %v: %v", stats, err)
 	}
 	l.turns(t, "2,4")
@@ -125,6 +125,32 @@ func TestAntigravityProofUsageConflict(t *testing.T) {
 	}
 	if n := identityCount(t, l.s, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending' AND client='antigravity'`); n != 1 {
 		t.Fatalf("conflict recorded %d pending candidates", n)
+	}
+	l.prepare(t, 0)
+	stats, err = l.s.Scan(t.Context())
+	if err != nil || stats["native_conflicts"] != 0 || stats["imported"] != 0 || l.s.Failures.NeedsReplay(l.path) {
+		t.Fatalf("unchanged conflict was retried: %v %v", stats, err)
+	}
+	if n := identityCount(t, l.s, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending' AND client='antigravity'`); n != 1 {
+		t.Fatalf("unchanged pending=%d", n)
+	}
+}
+
+func TestAntigravityRepeatedConflictCountsOneStep(t *testing.T) {
+	l := newUsageProofLog(t, fixture.Planner(1, 11, ""))
+	l.scan(t)
+	conflict := fixture.Planner(1, 22, "")
+	l.rewrite(t, conflict+conflict+fixture.Planner(3, 33, ""))
+	stats, err := l.s.Scan(t.Context())
+	if err != nil || stats["native_conflicts"] != 1 || stats["imported"] != 1 {
+		t.Fatalf("one disputed and one independent step: %v %v", stats, err)
+	}
+	l.turns(t, "2,4")
+	if n := identityCount(t, l.s, `SELECT count(DISTINCT range_start) FROM usage_correction_evidence WHERE kind='pending' AND client='antigravity'`); n != 2 {
+		t.Fatalf("pending offsets=%d", n)
+	}
+	if n := identityCount(t, l.s, `SELECT sum(input_tokens) FROM usage_events`); n != 44 {
+		t.Fatalf("input=%d, want 11+33", n)
 	}
 }
 
