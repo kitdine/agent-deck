@@ -48,7 +48,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 | --- | --- |
 | `internal/desktop/subscription.go` | 任务 1（三端共用与 Codex）→ 2 → 12。2 完成 Claude 接点后交给 12 统一接入只读传输。 |
 | `internal/desktop/subscription_antigravity.go` | 任务 3 → 11。 |
-| `internal/store/{migrations,store}.go`、`internal/quota/{store,settings,claude_schedule,antigravity_schedule}.go` | 1 与迁移所有者串行登记逐窗计划与拒绝字段，交付同事务写接口和设置更新。2、3 各接入本端写者，12 验生产调度接线。迁移号按装配基线串行分配，不预占当前候选编号。 |
+| `internal/store/{migrations,store}.go`、`internal/quota/{store,settings,claude_schedule,antigravity_schedule}.go` | 1 与迁移所有者串行登记逐窗计划与拒绝字段，交付同事务写接口和设置更新。2、3 各接入本端写者，12 验生产调度接线。本分支的 `QuotaRetentionSchemaVersion` 暂用 43，与 T2 基础步撞号。现行排号中 T7 最后装配，I3 有 DDL 时取 47，否则取 46；装配时以主控核定为准，统一改号。 |
 | `cmd/agentdeck/quota.go` 和 `internal/quota/refresh_schedule.go` | 1 保留已有失败观测接点。T4 任务 6 先落实权限和共享锁，再由 12 交付三端传输、计划变更和受保护的明确异号处理。 |
 | `internal/quota/sample.go` | T4 任务 6 交接后由 12 核验采样普通回写无法绕过账号及旧观察边界。 |
 | `WidgetSnapshotPublisher.swift`、`EmbeddedHelperRunner.swift` 和 `DesktopRefreshCoordinatorTests.swift` | 任务 4 → 6 → 5 → 11 → 9。6 独占发布器，交故障槽与撤回接口。T4 稳定动作 ID、按端标记和准入后，5 独占协调器接线，11 才接密钥更换，9 只续写测试和计数。 |
