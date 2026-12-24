@@ -46,15 +46,19 @@ type usageWriter struct {
 	// A failed savepoint may leave earlier successful writes open. Failure
 	// registration can wait for a loan, so drain it only after releasing SQL.
 	deferred []func()
+	// unread holds the failures of transcripts that were read only to check
+	// the requests of other sources.
+	unread error
 }
 
 // Keep only the observations and counters until the real commit, not the
 // reducer's events or tools. Releasing a savepoint does not publish a source.
 type usagePublication struct {
-	entry     InventoryEntry
-	validate  func() error
-	stats     map[string]int
-	unchanged bool
+	captureConflict bool
+	entry           InventoryEntry
+	validate        func() error
+	stats           map[string]int
+	unchanged       bool
 }
 
 func (w *usageWriter) begin() error { return w.start(nil) }
@@ -252,6 +256,9 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 				return false, err
 			}
 		}
+		if err := w.checkClaudeRequests(p); err != nil {
+			return false, err
+		}
 		err := w.beginSource(p)
 		if err == nil && p.touchesAntigravity() {
 			err = w.mark(p.entry.Path)
@@ -316,6 +323,32 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 	}
 }
 
+// checkClaudeRequests runs before p's transaction. Earlier sources are
+// committed first when a transcript must be read, and what they recorded
+// counts, so that each transcript is read once however many sources need it.
+func (w *usageWriter) checkClaudeRequests(p *preparedSource) error {
+	if len(p.claudeCaptured) == 0 {
+		return nil
+	}
+	var paths []string
+	var err error
+	if w.tx != nil {
+		paths, err = uncheckedClaudeSources(w.ctx, w.tx, p)
+	} else {
+		paths, err = uncheckedClaudeSources(w.ctx, w.s.Store.DB, p)
+	}
+	if err != nil || len(paths) == 0 {
+		return err
+	}
+	if err := w.commit(); err != nil {
+		return err
+	}
+	return w.s.checkClaudeRequests(w.ctx, p, paths, func(entry InventoryEntry, failure error) {
+		w.rememberFailure(entry, failure, false)
+		w.unread = errors.Join(w.unread, failure)
+	})
+}
+
 func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed bool, err error) {
 	// A failure settling a prior batch must not affect a source whose
 	// publication has not started. Account for this write only here.
@@ -345,7 +378,16 @@ func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed
 	}
 	result := usagePublication{entry: p.entry, stats: p.r, unchanged: p.unchanged}
 	if p.entry.native != nil {
+		result.captureConflict = p.captureConflict
 		result.validate = p.validateCaptured
+	} else if len(p.codexPeers) > 0 {
+		source, peers := p.entry.source(), p.codexPeers
+		result.validate = func() error {
+			if err := ingest.Validate(source); err != nil {
+				return ingest.SourceFailure(source, err)
+			}
+			return peers.validate()
+		}
 	}
 	w.pending = append(w.pending, result)
 	w.rows += p.rows()
@@ -386,6 +428,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 	if err := w.commit(); err != nil {
 		return err
 	}
+	checked := false
 	for len(p.events)+len(p.tools) > writeTxRows {
 		events := p.events[:min(len(p.events), writeTxRows)]
 		tools := p.tools[:min(len(p.tools), writeTxRows-len(events))]
@@ -403,7 +446,62 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 			w.abort()
 			return err
 		}
-		if _, err := publishFacts(w.ctx, w.tx, p.entry.Path, p.sourceThreads(), true, events, tools, p.r); err != nil {
+		if !checked {
+			// What this finds about older events is undone here. It commits
+			// with p's checkpoint only, never with a prefix.
+			if err := w.savepoint("SAVEPOINT usage_source"); err != nil {
+				return err
+			}
+			whole, err := p.mayRepeatClaudeRequest(w.ctx, w.tx)
+			if err == nil {
+				err = w.savepoint("ROLLBACK TO usage_source")
+			}
+			if err != nil {
+				w.abort()
+				return err
+			}
+			if whole {
+				return nil // The caller ends the savepoint.
+			}
+			if err := w.savepoint("RELEASE usage_source"); err != nil {
+				w.abort()
+				return err
+			}
+			checked = true
+		}
+		if p.entry.Client == "codex" && p.thread.Valid {
+			batch, err := store.BeginRolloutSettlement(w.ctx, w.tx, p.thread.String)
+			if err != nil {
+				w.abort()
+				return err
+			}
+			if batch.HasObservations() {
+				// A takeover publishes its verified source row and new owner
+				// together. Unrelated imports can still commit prefix blocks.
+				return w.savepoint("SAVEPOINT usage_source")
+			}
+		}
+		if p.entry.Client == "codex" {
+			var missing map[[2]string][]string
+			if err := p.includeMissingLegacyCopies(w.ctx, w.tx, &missing); err != nil {
+				w.abort()
+				return err
+			}
+			booked, err := p.findReplayKeys(w.ctx, w.tx)
+			if err != nil {
+				w.abort()
+				return err
+			}
+			for _, state := range booked {
+				if state == replayAlias {
+					return w.savepoint("SAVEPOINT usage_source")
+				}
+			}
+			if len(missing) != 0 {
+				return w.savepoint("SAVEPOINT usage_source")
+			}
+		}
+		if _, err := publishFacts(w.ctx, w.tx, p.entry.Path, true, events, tools, p.r, p); err != nil {
 			w.abort()
 			return err
 		}
@@ -411,6 +509,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 		if err := w.commit(); err != nil {
 			return err
 		}
+		p.recognizedUsagePrefix = p.recognizedUsagePrefix || len(events) > 0
 		p.events, p.tools = p.events[len(events):], p.tools[len(tools):]
 	}
 	if err := w.beginSource(p); err != nil {
@@ -480,7 +579,7 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 	var sourceErrors error
 	writer.applied = func(result usagePublication) {
 		stats(result.stats)
-		if result.stats["native_conflicts"] > 0 {
+		if result.captureConflict {
 			conflict := ingest.SourceFailure(result.entry.source(), errAntigravityEventConflict)
 			s.ProofRound.RememberFailure(failures, result.entry.source(), conflict, s.Home, true)
 			sourceErrors = errors.Join(sourceErrors, conflict)
@@ -500,7 +599,7 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 	err := ingest.Ordered(ctx, len(entries), options,
 		func(index int) ingest.Reduced[*preparedSource] {
 			entry := entries[index]
-			if err := failures.Known(entry.source()); err != nil {
+			if err := failures.KnownFor(entry.source(), ingest.DomainUsage); err != nil {
 				if s.Coordinator != nil {
 					s.Coordinator.Discard(entry.Path, ingest.ConsumerUsage)
 				}
@@ -525,14 +624,14 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 	if err != nil {
 		return err
 	}
-	return sourceErrors
+	return errors.Join(sourceErrors, writer.unread)
 }
 
 // commitUnchangedCoverageTx is commitUnchangedSourcesCoverage for one entry
 // inside the caller's transaction. It accepts the checkpoints the inventory
 // reuses.
 func (s *Service) commitUnchangedCoverageTx(ctx context.Context, tx *sql.Tx, entry InventoryEntry) error {
-	if s.CoverageInventoryID == "" {
+	if s.CoverageInventoryID == "" && !entry.needsSourceIdentity {
 		return nil
 	}
 	if entry.native != nil {
@@ -549,5 +648,8 @@ func (s *Service) commitUnchangedCoverageTx(ctx context.Context, tx *sql.Tx, ent
 	if err != nil {
 		return err
 	}
-	return store.CommitSourceCoverage(ctx, tx, s.CoverageInventoryID, entry.Path, entry.Identity, entry.Size, ingest.CoverageOffset(entry.Identity, entry.Size, cursor))
+	if err := store.FillUsageSourceIdentity(ctx, tx, entry.sourceKey()); err != nil {
+		return err
+	}
+	return store.CommitUsageSourceCoverage(ctx, tx, s.CoverageInventoryID, entry.Path, entry.Identity, entry.Client, entry.Size, ingest.CoverageOffset(entry.Identity, entry.Size, cursor))
 }

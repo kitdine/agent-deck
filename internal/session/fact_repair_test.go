@@ -720,7 +720,7 @@ func TestFactRepairRestartsAfterUnindexedSuffixChanges(t *testing.T) {
 	repairLimits(t, 64<<10, 8<<20, -time.Second)
 	ctx, home := context.Background(), t.TempDir()
 	path, db := claudeSource(home), openProjectIndex(t)
-	head := untimed(32)
+	head := `{"type":"user","sessionId":"s","message":{"role":"user"}}`
 	writeProjectSource(t, path, head)
 	if _, err := Scan(ctx, db.DB, home); err != nil {
 		t.Fatal(err)

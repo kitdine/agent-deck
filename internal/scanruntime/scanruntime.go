@@ -29,6 +29,7 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/desktop"
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/installation"
 	"github.com/kitdine/agent-deck/internal/perftrace"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/provider"
@@ -254,7 +255,7 @@ func (c Client) request(ctx context.Context, scope Scope, onProgress func(Progre
 	if !scope.valid() {
 		return Result{}, ErrInvalidScope
 	}
-	stateRoot, stateID, err := prepareStateRoot(c.StateRoot)
+	stateRoot, stateID, err := admitStateRoot(ctx, c.StateRoot)
 	if err != nil {
 		return Result{}, err
 	}
@@ -483,7 +484,7 @@ func Serve(ctx context.Context, stateRoot string) error {
 	if os.Getenv(workerBackgroundEnv) == "1" {
 		lowerProcessPriority()
 	}
-	stateRoot, stateID, err := prepareStateRoot(stateRoot)
+	stateRoot, stateID, err := admitStateRoot(ctx, stateRoot)
 	if err != nil {
 		return err
 	}
@@ -1144,6 +1145,14 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 	openSessions := r.openSessions
 	if openSessions == nil {
 		openSessions = store.OpenSessions
+	}
+	// Checked again under the scan lock. Neither domain may start on a pair
+	// with only one upgraded database, not even a round for the other domain.
+	if err := finishPendingMigration(ctx, stateRoot); err != nil {
+		r.recordFailure("usage,session", withStage("migrate_state", err))
+		r.setUsage(failedUsage(err, 0))
+		r.setSession(failedSession(err, 0))
+		return
 	}
 	core, coreErr := openCore(ctx, stateRoot)
 	if coreErr == nil {
@@ -1963,6 +1972,21 @@ func WithMaintenance(ctx context.Context, stateRoot string, timeout time.Duratio
 // scan.lock can finish rather than deadlocking behind a waiting maintenance
 // command that already owns state.lock.
 func AcquireMaintenance(ctx context.Context, stateRoot string, timeout time.Duration) (func() error, error) {
+	stateRoot, _, err := admitStateRoot(ctx, stateRoot)
+	if err != nil {
+		return nil, err
+	}
+	lock, err := store.AcquireScanLock(ctx, stateRoot, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return lock.Release, nil
+}
+
+// AcquireCoreMaintenance is AcquireMaintenance for a watcher without the
+// session domain. It has upgraded older state before its first round, and none
+// of its rounds opens the session database, not even to look at its version.
+func AcquireCoreMaintenance(ctx context.Context, stateRoot string, timeout time.Duration) (func() error, error) {
 	stateRoot, _, err := prepareStateRoot(stateRoot)
 	if err != nil {
 		return nil, err
@@ -2087,6 +2111,25 @@ func localRequest(ctx context.Context, stateRoot, home string, scope Scope, now 
 		})
 	}
 	return r.wait(ctx, scope)
+}
+
+func finishPendingMigration(ctx context.Context, stateRoot string) error {
+	pending, err := store.StateMigrationPending(ctx, stateRoot)
+	if err != nil || !pending {
+		return err
+	}
+	return store.MigrateStateLocked(ctx, stateRoot)
+}
+
+// admitStateRoot is where every scan and maintenance writer upgrades an older
+// state root, before it opens a handle or takes the scan lock.
+func admitStateRoot(ctx context.Context, stateRoot string) (string, string, error) {
+	if stateRoot != "" {
+		if err := installation.EnsureStateMigrated(ctx, stateRoot); err != nil {
+			return "", "", err
+		}
+	}
+	return prepareStateRoot(stateRoot)
 }
 
 func prepareStateRoot(stateRoot string) (string, string, error) {

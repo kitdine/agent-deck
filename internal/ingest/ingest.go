@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +23,8 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/readset"
+	"github.com/kitdine/agent-deck/internal/sourceid"
 )
 
 const (
@@ -49,6 +52,30 @@ type Source struct {
 	// Link is the generation of the symbolic links that keep an unreadable
 	// source from being resolved.
 	Link string `json:"-"`
+	// Format is the registered format discovery chose, or "" for the client's
+	// default format. A directory that could not be listed has none.
+	Format string `json:",omitempty"`
+}
+
+// Serves reports whether the source's format derives facts in domain.
+func (s Source) Serves(domain Domain) bool {
+	format, ok := defaultRegistry.Format(s.Format)
+	return !ok || format.Serves(domain)
+}
+
+// SourcesFor keeps the sources whose format serves domain. The result is nil
+// only for a nil inventory, which asks a scan to discover its own.
+func SourcesFor(domain Domain, sources []Source) []Source {
+	if !slices.ContainsFunc(sources, func(s Source) bool { return !s.Serves(domain) }) {
+		return sources
+	}
+	served := make([]Source, 0, len(sources))
+	for _, source := range sources {
+		if source.Serves(domain) {
+			served = append(served, source)
+		}
+	}
+	return served
 }
 
 type EventKind string
@@ -158,7 +185,7 @@ func (p RangeProof) Reprove(ctx context.Context) (RangeProof, error) {
 		return next, nil
 	}
 	hash := sha256.New()
-	if _, err = io.Copy(hash, contextReader{ctx: ctx, reader: io.NewSectionReader(file, p.Start, p.End-p.Start)}); err != nil {
+	if _, err = io.Copy(hash, contextReader{ctx: ctx, reader: readset.Reader(io.NewSectionReader(file, p.Start, p.End-p.Start), "session", p.Generation.Path, "prefix_verify", "range_reproof")}); err != nil {
 		return RangeProof{}, err
 	}
 	if !bytes.Equal(hash.Sum(nil), p.Digest[:]) {
@@ -200,6 +227,7 @@ type Options struct {
 // ReadRange is a validated byte interval needed by one domain. The coordinator
 // reads the union only after both domains seal their finite source plans.
 type ReadRange struct {
+	Trace       readset.Reason `json:"-"`
 	Start       int64
 	End         int64
 	AnchorStart int64
@@ -220,6 +248,28 @@ func discoveryRoots(home string) []discoveryRoot {
 	}
 }
 
+// fileFormat reports whether the root lists a file of this name, and the
+// format of its source. Claude keeps a session's model call records at
+// <project>/<session>/subagents/model-calls/<name>.jsonl.record; a record
+// anywhere else is not a source.
+func (r discoveryRoot) fileFormat(path string) (format string, ok bool) {
+	if strings.HasSuffix(path, ".jsonl") || r.client == "codex" && strings.HasSuffix(path, ".jsonl.zst") {
+		return "", true
+	}
+	if r.client != "claude" || !strings.HasSuffix(path, ".jsonl.record") {
+		return "", false
+	}
+	relative, err := filepath.Rel(r.path, path)
+	if err != nil {
+		return "", false
+	}
+	parts := strings.Split(relative, string(filepath.Separator))
+	if len(parts) != 5 || parts[2] != "subagents" || parts[3] != "model-calls" {
+		return "", false
+	}
+	return FormatClaudeModelCalls, true
+}
+
 func sourceRoot(home, path string) discoveryRoot {
 	for _, root := range discoveryRoots(home) {
 		if strings.HasPrefix(filepath.Clean(path), root.path+string(filepath.Separator)) {
@@ -229,19 +279,25 @@ func sourceRoot(home, path string) discoveryRoot {
 	return discoveryRoot{}
 }
 
-// SourceClient names the client whose discovery root holds path, or "".
+// SourceClient names the client whose discovery root holds path, or "" when
+// no root holds it or its client has no registered format.
 func SourceClient(home, path string) string {
+	client := sourceRoot(home, path).client
 	if AntigravitySourceClient(home, path) {
-		return Antigravity
+		client = Antigravity
 	}
-	return sourceRoot(home, path).client
+	if _, ok := defaultRegistry.DefaultFormat(sourceid.Client(client)); !ok {
+		return ""
+	}
+	return client
 }
 
-// DiscoveredSourceGone rechecks absence using the admission policy of the client.
+// DiscoveredSourceGone rechecks absence with the Gone hook of the client's
+// default format. A path no root holds keeps the generic file policy.
 func DiscoveredSourceGone(home, path string, observed map[string]bool, stat func(string) (os.FileInfo, error)) bool {
 	client := SourceClient(home, path)
-	if client == Antigravity {
-		return AntigravityGone(home, path, observed)
+	if format, ok := defaultRegistry.DefaultFormat(sourceid.Client(client)); ok && format.Gone != nil {
+		return format.Gone(Probe{Home: home, Observed: observed, Stat: stat}, sourceid.Key{Client: format.Client, Kind: format.Kind, Stored: path})
 	}
 	return SourceGone(client, path, observed, stat)
 }
@@ -290,7 +346,8 @@ func PlanHidden(home string, sources []Source, known []string) ([]Source, []stri
 			continue
 		}
 		if link := linkGeneration(root.client, path); link != "" {
-			sources = append(sources, Source{Client: root.client, Path: path, Priority: root.priority, Identity: "unreadable", ReadError: errLeadsNowhere, Link: link})
+			format, _ := root.fileFormat(filepath.Clean(path))
+			sources = append(sources, Source{Client: root.client, Path: path, Priority: root.priority, Identity: "unreadable", ReadError: errLeadsNowhere, Link: link, Format: format})
 			observed[path] = true
 		}
 	}
@@ -329,8 +386,8 @@ func Discover(home string) ([]Source, error) {
 						results <- Source{Client: root.client, Path: unlistedPath(root.client, path), Priority: root.priority, Identity: "unreadable", ReadError: walkErr}
 						return nil
 					}
-					if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".jsonl") &&
-						(root.client != "codex" || !strings.HasSuffix(entry.Name(), ".jsonl.zst"))) {
+					format, listed := root.fileFormat(path)
+					if entry.IsDir() || !listed {
 						return nil
 					}
 					path, info, err := statSource(sourceNames(root.client, path), os.Stat)
@@ -350,6 +407,7 @@ func Discover(home string) ([]Source, error) {
 						}
 						source.ReadError = err
 					}
+					source.Format = format
 					results <- source
 					return nil
 				})
@@ -521,7 +579,7 @@ func NewCoordinator(sources []Source, options Options) *Coordinator {
 	if antigravityMetrics == nil {
 		antigravityMetrics = options.Metrics
 	}
-	return &Coordinator{
+	c := &Coordinator{
 		metrics: options.Metrics, antigravityMetrics: antigravityMetrics,
 		sources: ordered, entries: entries,
 		active: map[string]bool{ConsumerUsage: true, ConsumerSession: true},
@@ -529,6 +587,16 @@ func NewCoordinator(sources []Source, options Options) *Coordinator {
 		budget: budget, workers: workers, open: open, wake: make(chan struct{}, 1), done: make(chan struct{}),
 		planning: options.RequirePlans, sealed: map[string]bool{}, planReady: make(chan struct{}), released: make(chan struct{}),
 	}
+	// A domain plans only the sources it is served, so the others must not
+	// hold its seal or their own reads.
+	for _, source := range ordered {
+		for _, domain := range []Domain{DomainUsage, DomainSession} {
+			if !source.Serves(domain) {
+				c.Skip(source.Path, string(domain))
+			}
+		}
+	}
+	return c
 }
 
 func (c *Coordinator) Start(parent context.Context) {
@@ -652,7 +720,7 @@ func (c *Coordinator) Plan(path, consumer string, read ReadRange) error {
 			return ErrPlanMismatch
 		}
 		anchor := make([]byte, read.Start-read.AnchorStart)
-		_, err = io.ReadFull(io.NewSectionReader(readerAt, read.AnchorStart, int64(len(anchor))), anchor)
+		_, err = io.ReadFull(readset.Reader(io.NewSectionReader(readerAt, read.AnchorStart, int64(len(anchor))), consumer, entry.source.Path, "prefix_verify", "plan_anchor"), anchor)
 		closeErr := file.Close()
 		if err != nil {
 			return anchorFailure(err)
@@ -915,6 +983,9 @@ func (c *Coordinator) read(ctx context.Context, source Source, readRange ReadRan
 		defer func() { c.metrics.sourceNS.Add(time.Since(start).Nanoseconds()); c.metrics.active.Add(-1) }()
 		input = measuredInput{Reader: input, metrics: c.metrics}
 	}
+	if readset.Enabled {
+		input = c.traceInput(input, source.Path, readRange)
+	}
 	// Large transcripts otherwise issue tens of thousands of small reads.
 	// Bound each active reader to 1 MiB; small files use only their own size.
 	reader := bufio.NewReaderSize(input, int(min(int64(1<<20), max(int64(4096), readRange.End-readRange.Start))))
@@ -1030,16 +1101,16 @@ func (c *Coordinator) read(ctx context.Context, source Source, readRange ReadRan
 	// with a new change time needs the captured range hashed a second time.
 	if !unchanged {
 		observed := sha256.New()
-		if _, err = io.Copy(observed, io.NewSectionReader(readerAt, readRange.Start, readRange.End-readRange.Start)); err != nil || !bytes.Equal(observed.Sum(nil), captured.Sum(nil)) {
+		if _, err = io.Copy(observed, readset.Reader(io.NewSectionReader(readerAt, readRange.Start, readRange.End-readRange.Start), c.growthDomain(source.Path), source.Path, "prefix_verify", "shared_growth")); err != nil || !bytes.Equal(observed.Sum(nil), captured.Sum(nil)) {
 			return nil, ErrSourceChanged
 		}
 	}
-	for _, planned := range c.entries[filepath.Clean(source.Path)].planned {
+	for consumer, planned := range c.entries[filepath.Clean(source.Path)].planned {
 		if planned.AnchorHash == "" {
 			continue
 		}
 		anchor := make([]byte, planned.Start-planned.AnchorStart)
-		if _, err = io.ReadFull(io.NewSectionReader(readerAt, planned.AnchorStart, int64(len(anchor))), anchor); err != nil {
+		if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(readerAt, planned.AnchorStart, int64(len(anchor))), consumer, source.Path, "prefix_verify", "commit_anchor"), anchor); err != nil {
 			return nil, ErrSourceChanged
 		}
 		digest := sha256.Sum256(anchor)

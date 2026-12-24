@@ -12,6 +12,7 @@ import (
 	"strconv"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -73,7 +74,7 @@ func codexTitles(home string) map[string]string {
 		}
 		skip = true
 	}
-	content, err := io.ReadAll(io.LimitReader(file, titleIndexBytes))
+	content, err := io.ReadAll(readset.Reader(io.LimitReader(file, titleIndexBytes), "session", ".codex/session_index.jsonl", "discovery", "title_index"))
 	if err != nil {
 		return map[string]string{}
 	}
@@ -97,7 +98,7 @@ func codexTitles(home string) map[string]string {
 // InventoryFingerprint is the fingerprint of everything a session pass reads:
 // the sources and the Codex title index, which changes on its own.
 func InventoryFingerprint(home string, sources []ingest.Source) string {
-	fingerprint := ingest.FingerprintSources(sources)
+	fingerprint := ingest.FingerprintSources(ingest.SourcesFor(ingest.DomainSession, sources))
 	if info, err := os.Stat(filepath.Join(home, ".codex", "session_index.jsonl")); err == nil && info.Mode().IsRegular() {
 		fingerprint += ":" + fileSignature(info)
 	}

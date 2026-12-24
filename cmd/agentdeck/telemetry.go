@@ -569,7 +569,13 @@ func newTelemetryServeCommand(opts *commandOptions) *cobra.Command {
 					_ = events.Flush()
 				}
 			}
-			database, err := openTelemetryStore(ctx, stateRoot)
+			open := opts.openStore
+			if config, err := telemetry.LoadConfig(stateRoot); err != nil {
+				return err
+			} else if !config.Enabled || telemetry.ReadCodexFacts(home, config.Port).CollectionBlocked() {
+				open = opts.openQueryStore // Serve refuses below and writes nothing.
+			}
+			database, err := openTelemetryStore(ctx, open)
 			if err != nil {
 				return err
 			}
@@ -612,10 +618,10 @@ func newTelemetryServeCommand(opts *commandOptions) *cobra.Command {
 // and migrates the database for longer than one lock wait; the listener keeps
 // retrying instead of exiting, for at most two minutes or until its owner
 // goes away.
-func openTelemetryStore(ctx context.Context, stateRoot string) (*store.Store, error) {
+func openTelemetryStore(ctx context.Context, open storeOpener) (*store.Store, error) {
 	deadline := time.Now().Add(2 * time.Minute)
 	for {
-		database, err := store.Open(ctx, stateRoot)
+		database, _, err := open(ctx)
 		var contention *store.ErrLockContention
 		if err == nil || !(errors.As(err, &contention) || errors.Is(err, store.ErrStateBusy)) || time.Now().After(deadline) {
 			return database, err

@@ -138,6 +138,7 @@ func (s Service) Create(ctx context.Context, destination, passphrase string, inc
 		return Manifest{}, closeErr
 	}
 	entries[credentialsName] = credentials
+	var sessionVersion int
 	if includeSessions {
 		source := filepath.Join(s.StateRoot, sessionsName)
 		if _, statErr := os.Stat(source); statErr == nil {
@@ -145,7 +146,7 @@ func (s Service) Create(ctx context.Context, destination, passphrase string, inc
 			if err = store.BackupSQLiteFile(ctx, source, snapshot); err != nil {
 				return Manifest{}, fmt.Errorf("snapshot session database: %w", err)
 			}
-			if err = validateSessionSnapshot(ctx, staging, sessionSnapshotSchemaVersion); err != nil {
+			if sessionVersion, err = validateDatabasePair(ctx, staging); err != nil {
 				return Manifest{}, fmt.Errorf("snapshot session database: %w", err)
 			}
 			if entries[sessionsName], err = portableSnapshot(ctx, snapshot, session.DropLocalFacts); err != nil {
@@ -165,7 +166,7 @@ func (s Service) Create(ctx context.Context, destination, passphrase string, inc
 		Included:         sortedKeys(entries),
 	}
 	if _, included := entries[sessionsName]; included {
-		manifest.DatabaseSchemas[sessionsName] = sessionSnapshotSchemaVersion
+		manifest.DatabaseSchemas[sessionsName] = sessionVersion
 	}
 	for _, name := range manifest.Included {
 		digest := sha256.Sum256(entries[name])
@@ -259,12 +260,18 @@ func clearLocalQuotaState(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
-// portableSnapshot runs only on private copies. Restore must do its own scrub:
-// an authenticated archive can still carry live proofs or obsolete page bytes.
-func portableSnapshot(ctx context.Context, path string, exportCleanup func(context.Context, *sql.DB) error) (data []byte, err error) {
+// portableSnapshot runs only on private copies.
+func portableSnapshot(ctx context.Context, path string, exportCleanup func(context.Context, *sql.DB) error) ([]byte, error) {
+	if err := cleanSnapshot(ctx, path, exportCleanup); err != nil {
+		return nil, err
+	}
+	return compactSnapshot(ctx, path)
+}
+
+func withSnapshot(path string, use func(*sql.DB) error) (err error) {
 	database, err := sql.Open("sqlite", "file:"+path+"?mode=rw")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() {
 		if closeErr := database.Close(); err == nil {
@@ -272,42 +279,160 @@ func portableSnapshot(ctx context.Context, path string, exportCleanup func(conte
 		}
 	}()
 	database.SetMaxOpenConns(1)
-	// Check before rewriting any pages. SQLite's read-only integrity_check
-	// can miss CHECK violations that the writable private copy reports.
-	var integrity string
-	if err = database.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
-		return nil, fmt.Errorf("%w: database integrity", ErrInvalidArchive)
-	}
-	if _, err = database.ExecContext(ctx, "PRAGMA secure_delete=ON"); err != nil {
-		return nil, err
-	}
-	if exportCleanup != nil {
-		if err = exportCleanup(ctx, database); err != nil {
-			return nil, err
+	return use(database)
+}
+
+// cleanSnapshot removes machine-local evidence from a private copy. Restore
+// must do its own scrub: an authenticated archive can still carry live proofs.
+func cleanSnapshot(ctx context.Context, path string, exportCleanup func(context.Context, *sql.DB) error) error {
+	return withSnapshot(path, func(database *sql.DB) error {
+		// Check before rewriting any pages. SQLite's read-only integrity_check
+		// can miss CHECK violations that the writable private copy reports.
+		var integrity string
+		if err := database.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+			return fmt.Errorf("%w: database integrity", ErrInvalidArchive)
 		}
-	}
-	table := "usage_source_files"
-	if filepath.Base(path) == sessionsName {
-		table = "session_sources"
-	}
-	if err = clearSnapshotProofs(ctx, database, table); err != nil {
-		return nil, err
-	}
-	var busy, logFrames, checkpointed int
-	if err = database.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
-		return nil, err
-	}
-	if busy != 0 {
-		return nil, errors.New("snapshot checkpoint did not complete")
-	}
+		if _, err := database.ExecContext(ctx, "PRAGMA secure_delete=ON"); err != nil {
+			return err
+		}
+		if exportCleanup != nil {
+			if err := exportCleanup(ctx, database); err != nil {
+				return err
+			}
+		}
+		if filepath.Base(path) == sessionsName {
+			return clearSnapshotProofs(ctx, database, "session_sources")
+		}
+		if err := clearSnapshotProofs(ctx, database, "usage_source_files"); err != nil {
+			return err
+		}
+		if err := clearContainerProofs(ctx, database); err != nil {
+			return err
+		}
+		return validatePortableUsageEvidence(ctx, database)
+	})
+}
+
+// compactSnapshot returns the live pages of a private copy, so an archive or
+// a new state root never carries obsolete page bytes.
+func compactSnapshot(ctx context.Context, path string) ([]byte, error) {
 	compactPath := path + ".compact"
-	if _, err = database.ExecContext(ctx, "VACUUM INTO ?", compactPath); err != nil {
+	defer os.Remove(compactPath)
+	if err := withSnapshot(path, func(database *sql.DB) error {
+		var busy, logFrames, checkpointed int
+		if err := database.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
+			return err
+		}
+		if busy != 0 {
+			return errors.New("snapshot checkpoint did not complete")
+		}
+		_, err := database.ExecContext(ctx, "VACUUM INTO ?", compactPath)
+		return err
+	}); err != nil {
 		return nil, err
 	}
-	if err = validateCompactedSnapshot(ctx, compactPath); err != nil {
+	if err := validateCompactedSnapshot(ctx, compactPath); err != nil {
 		return nil, err
 	}
 	return os.ReadFile(compactPath)
+}
+
+// clearContainerProofs drops the file identities that proved logical
+// containers on the source machine. The registrations, the lineage history,
+// the adapters' own evidence and the last observation stay, so a restored
+// container is recognized once it has been proven again.
+func clearContainerProofs(ctx context.Context, database *sql.DB) error {
+	var present bool
+	if err := database.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='logical_container_registrations')`).Scan(&present); err != nil || !present {
+		return err
+	}
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, statement := range []string{
+		`UPDATE logical_container_registrations SET object_proof=X'',availability='unproven'`,
+		`UPDATE logical_container_lineages SET object_proof=X''`,
+	} {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	// Both rows are written by one transaction, so a difference is damage.
+	var unknown bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM logical_container_registrations r WHERE r.lineage<>''
+	  AND NOT EXISTS(SELECT 1 FROM logical_container_lineages l WHERE l.client=r.client AND l.lineage=r.lineage))`).Scan(&unknown); err != nil {
+		return err
+	}
+	if unknown {
+		return fmt.Errorf("%w: container lineage", ErrInvalidArchive)
+	}
+	return tx.Commit()
+}
+
+// Portable snapshots keep usage facts and confirmed mappings. A local
+// capture generation cannot certify a pending candidate on another machine.
+func validatePortableUsageEvidence(ctx context.Context, database *sql.DB) error {
+	var present bool
+	if err := database.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master
+	  WHERE type='table' AND name='usage_correction_evidence')`).Scan(&present); err != nil || !present {
+		return err
+	}
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var invalid bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+	  SELECT 1 FROM usage_correction_evidence p WHERE
+	    p.client NOT IN ('codex','claude','antigravity','opencode')
+	    OR (p.kind='alias' AND (p.evidence_key='' OR p.canonical_key='' OR p.evidence_key=p.canonical_key
+	      OR NOT EXISTS(SELECT 1 FROM usage_events e WHERE e.event_key=p.canonical_key AND e.client=p.client)
+	      OR EXISTS(SELECT 1 FROM usage_correction_evidence a
+	        WHERE a.client=p.client AND a.kind='alias' AND a.evidence_key=p.canonical_key)))
+	    OR (p.kind='detached' AND NOT EXISTS(
+	      SELECT 1 FROM usage_events e WHERE e.event_key=p.evidence_key AND e.client=p.client))
+	    OR (p.kind='pending' AND (json_type(p.old_keys) IS NOT 'array' OR json_type(p.candidate_json) IS NOT 'object'
+	      OR EXISTS(SELECT 1 FROM json_each(p.old_keys) k WHERE k.type<>'text' OR k.value='' OR NOT EXISTS(
+	        SELECT 1 FROM usage_events e WHERE e.event_key=k.value AND e.client=p.client
+	        UNION ALL SELECT 1 FROM usage_correction_evidence a
+	          WHERE a.client=p.client AND a.kind='alias' AND a.evidence_key=k.value))))
+	)`).Scan(&invalid); err != nil {
+		return fmt.Errorf("%w: invalid usage evidence: %v", ErrInvalidArchive, err)
+	}
+	if invalid {
+		return fmt.Errorf("%w: usage evidence references", ErrInvalidArchive)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+	  SELECT 1 FROM usage_replay_pending p WHERE
+	    typeof(p.client)<>'text' OR p.client NOT IN ('codex','claude','antigravity','opencode')
+	    OR p.domain<>'usage' OR p.target_kind NOT IN ('source','session')
+	    OR typeof(p.target_key)<>'text' OR p.target_key=''
+	    OR json_type(p.reasons) IS NOT 'array' OR json_array_length(p.reasons)=0
+	    OR json_type(p.completed_sources) IS NOT 'array'
+	    OR EXISTS(SELECT 1 FROM json_each(p.reasons) r
+	        WHERE r.type<>'text' OR r.value NOT IN ('forced','recovery','mutation','revision','evidence','takeover'))
+	    OR EXISTS(SELECT 1 FROM json_each(p.completed_sources) s WHERE s.type<>'text' OR s.value='')
+	)`).Scan(&invalid); err != nil || invalid {
+		return fmt.Errorf("%w: usage replay state", ErrInvalidArchive)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+	  SELECT 1 FROM usage_source_files s WHERE
+	    (s.client IS NOT NULL AND (typeof(s.client)<>'text' OR s.client NOT IN ('','codex','claude','antigravity','opencode')))
+	    OR typeof(s.source_kind)<>'text' OR s.source_kind NOT IN ('','transcript','conversation','telemetry','db-session','sidecar')
+	    OR (NULLIF(s.client,'') IS NOT NULL AND
+	      ((s.identity GLOB 'agy:?*' AND (s.client<>'antigravity' OR s.source_kind NOT IN ('','conversation')))
+	        OR EXISTS(SELECT 1 FROM usage_events e WHERE e.source_path=s.path AND e.client<>s.client)))
+	)`).Scan(&invalid); err != nil || invalid {
+		return fmt.Errorf("%w: usage source identity", ErrInvalidArchive)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE usage_correction_evidence SET read_generation='',
+	  evidence_version=evidence_version+1 WHERE kind='pending' AND read_generation<>''`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func clearSnapshotProofs(ctx context.Context, database *sql.DB, table string) error {
@@ -587,8 +712,6 @@ func List(directory string) ([]FileInfo, error) {
 	return result, nil
 }
 
-const sessionSnapshotSchemaVersion = 1
-
 func Restore(ctx context.Context, archivePath, targetRoot, passphrase string, machineIdentity credentialvault.MachineIdentity) (manifest Manifest, err error) {
 	if machineIdentity == nil || passphrase == "" {
 		return Manifest{}, fmt.Errorf("%w: missing restore input", ErrInvalidArchive)
@@ -597,27 +720,26 @@ func Restore(ctx context.Context, archivePath, targetRoot, passphrase string, ma
 	if err != nil {
 		return Manifest{}, err
 	}
+	// Refuse an occupied target before the archive is staged and upgraded.
+	targetRoot, err = platform.GuardStateRoot(targetRoot)
+	if err != nil {
+		return Manifest{}, err
+	}
+	if _, err = checkEmptyTarget(targetRoot); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return Manifest{}, err
+	}
 	var credentials []Credential
 	if err = json.Unmarshal(entries[credentialsName], &credentials); err != nil {
 		return Manifest{}, fmt.Errorf("%w: credentials", ErrInvalidArchive)
 	}
-	referenceOwners, portableSchema, err := prepareRestoredCore(ctx, entries, manifest.DatabaseSchemas[coreName])
+	referenceOwners, compact, err := prepareRestoredDatabases(ctx, entries, manifest.DatabaseSchemas)
 	if err != nil {
 		return Manifest{}, err
 	}
 	if err = validateCredentials(credentials, sortedReferenceOwners(referenceOwners)); err != nil {
 		return Manifest{}, err
 	}
-	if sessionData, included := entries[sessionsName]; included {
-		if entries[sessionsName], err = prepareRestoredSessions(ctx, sessionData, manifest.DatabaseSchemas[sessionsName]); err != nil {
-			return Manifest{}, err
-		}
-	}
 
-	targetRoot, err = platform.GuardStateRoot(targetRoot)
-	if err != nil {
-		return Manifest{}, err
-	}
 	createdRoot, originalMode, err := reserveEmptyTarget(targetRoot)
 	if err != nil {
 		return Manifest{}, err
@@ -698,11 +820,6 @@ func Restore(ctx context.Context, archivePath, targetRoot, passphrase string, ma
 			}
 		}
 	}
-	if portableSchema.prematureIdentityTable {
-		if err := dropPrematureQuotaIdentityTable(ctx, corePath); err != nil {
-			return Manifest{}, err
-		}
-	}
 	database, openErr := store.OpenWithLockHeld(ctx, targetRoot)
 	if openErr != nil {
 		err = openErr
@@ -765,7 +882,7 @@ func Restore(ctx context.Context, archivePath, targetRoot, passphrase string, ma
 		return Manifest{}, err
 	}
 	// The target rediscovers local quota and asks for capture consent itself.
-	if err = clearRestoredQuotaState(ctx, database.DB, portableSchema.compact); err != nil {
+	if err = clearRestoredQuotaState(ctx, database.DB, compact); err != nil {
 		_ = database.Close()
 		return Manifest{}, err
 	}
@@ -979,11 +1096,6 @@ func clearRestoredQuotaState(ctx context.Context, db *sql.DB, compact bool) erro
 	return nil
 }
 
-type portableCoreSchema struct {
-	compact                bool
-	prematureIdentityTable bool
-}
-
 // Some external archives carry the identity table before advertising its
 // schema. Recreate it through the ordered migration and compact afterward.
 func dropPrematureQuotaIdentityTable(ctx context.Context, path string) error {
@@ -996,65 +1108,108 @@ func dropPrematureQuotaIdentityTable(ctx context.Context, path string) error {
 	return err
 }
 
-func prepareRestoredCore(ctx context.Context, entries map[string][]byte, expected int) (map[string]int64, portableCoreSchema, error) {
+// prepareRestoredDatabases validates the archived databases as one pair and
+// upgrades both in private staging, so the target never holds an upgraded core
+// beside an older session index. It replaces the entries with the upgraded
+// databases and returns the owners of the stored credentials, and whether the
+// target must rewrite the core after it clears the local quota state.
+func prepareRestoredDatabases(ctx context.Context, entries map[string][]byte, expected map[string]int) (map[string]int64, bool, error) {
 	root, err := os.MkdirTemp("", "agentdeck-restore-validate-")
 	if err != nil {
-		return nil, portableCoreSchema{}, err
+		return nil, false, err
 	}
 	defer os.RemoveAll(root)
 	if err = os.Chmod(root, platform.DirectoryMode); err != nil {
-		return nil, portableCoreSchema{}, err
+		return nil, false, err
 	}
-	path := filepath.Join(root, coreName)
-	if err = os.WriteFile(path, entries[coreName], platform.FileMode); err != nil {
-		return nil, portableCoreSchema{}, err
+	names := []string{coreName}
+	if _, included := entries[sessionsName]; included {
+		names = append(names, sessionsName)
 	}
+	for _, name := range names {
+		if err = os.WriteFile(filepath.Join(root, name), entries[name], platform.FileMode); err != nil {
+			return nil, false, err
+		}
+	}
+	corePath := filepath.Join(root, coreName)
+	compact, premature, err := validateRestoredCore(ctx, root, expected[coreName])
+	if err != nil {
+		return nil, false, err
+	}
+	if len(names) > 1 {
+		version, err := validateDatabasePair(ctx, root)
+		if err != nil {
+			return nil, false, err
+		}
+		if version != expected[sessionsName] {
+			return nil, false, fmt.Errorf("%w: session database schema", ErrInvalidArchive)
+		}
+	}
+	// Remove the source machine's evidence before the ordered migrations read
+	// the databases.
+	for _, name := range names {
+		if err = cleanSnapshot(ctx, filepath.Join(root, name), nil); err != nil {
+			return nil, false, fmt.Errorf("%w: %s cleanup: %w", ErrInvalidArchive, name, err)
+		}
+	}
+	if premature {
+		if err = dropPrematureQuotaIdentityTable(ctx, corePath); err != nil {
+			return nil, false, err
+		}
+	}
+	references, err := upgradeRestoredCore(ctx, root)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(names) > 1 {
+		if err = upgradeRestoredSessions(ctx, root); err != nil {
+			return nil, false, err
+		}
+	}
+	for _, name := range names {
+		if entries[name], err = compactSnapshot(ctx, filepath.Join(root, name)); err != nil {
+			return nil, false, fmt.Errorf("%w: %s compaction: %w", ErrInvalidArchive, name, err)
+		}
+	}
+	return references, compact, nil
+}
+
+func validateRestoredCore(ctx context.Context, root string, expected int) (compact, premature bool, err error) {
 	database, err := store.OpenReadOnly(ctx, root)
 	if err != nil {
 		if errors.Is(err, store.ErrSchemaAhead) {
-			return nil, portableCoreSchema{}, fmt.Errorf("%w: %w", ErrInvalidArchive, err)
+			return false, false, fmt.Errorf("%w: %w", ErrInvalidArchive, err)
 		}
-		return nil, portableCoreSchema{}, fmt.Errorf("%w: core database", ErrInvalidArchive)
+		return false, false, fmt.Errorf("%w: core database", ErrInvalidArchive)
 	}
+	defer database.Close()
 	version, err := database.SchemaVersion(ctx)
 	if err != nil || version != expected || version > store.CurrentSchemaVersion {
-		_ = database.Close()
-		return nil, portableCoreSchema{}, fmt.Errorf("%w: database schema", ErrInvalidArchive)
+		return false, false, fmt.Errorf("%w: database schema", ErrInvalidArchive)
+	}
+	if _, err = database.StorageVersion(ctx); err != nil {
+		return false, false, fmt.Errorf("%w: core coverage storage: %w", ErrInvalidArchive, err)
 	}
 	var hasIdentityTable bool
-	if err := database.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master
+	if err = database.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master
         WHERE type='table' AND name='quota_identities')`).Scan(&hasIdentityTable); err != nil {
-		_ = database.Close()
-		return nil, portableCoreSchema{}, err
+		return false, false, err
 	}
-	schema := portableCoreSchema{
-		compact:                version >= quota.MinSchemaVersion || hasIdentityTable,
-		prematureIdentityTable: version < store.QuotaIdentitySchemaVersion && hasIdentityTable,
-	}
-	if err = database.Close(); err != nil {
-		return nil, portableCoreSchema{}, err
-	}
-	// Keep the original schema for the target's ordered migration. Never
-	// expose the unsanitized archive, even briefly, in the new state root.
-	if entries[coreName], err = portableSnapshot(ctx, path, nil); err != nil {
-		return nil, portableCoreSchema{}, fmt.Errorf("%w: core snapshot cleanup: %w", ErrInvalidArchive, err)
-	}
-	if schema.prematureIdentityTable {
-		if err := dropPrematureQuotaIdentityTable(ctx, filepath.Join(root, coreName)); err != nil {
-			return nil, portableCoreSchema{}, err
-		}
-	}
-	database, err = store.Open(ctx, root)
+	return version >= quota.MinSchemaVersion || hasIdentityTable, version < store.QuotaIdentitySchemaVersion && hasIdentityTable, nil
+}
+
+func upgradeRestoredCore(ctx context.Context, root string) (map[string]int64, error) {
+	database, err := store.Open(ctx, root)
 	if err != nil {
-		return nil, portableCoreSchema{}, fmt.Errorf("%w: core database migration", ErrInvalidArchive)
+		return nil, fmt.Errorf("%w: core database migration", ErrInvalidArchive)
 	}
 	defer database.Close()
 	if err = validateOriginState(ctx, database); err != nil {
-		return nil, portableCoreSchema{}, err
+		return nil, err
 	}
 	providers, err := database.ListProviders(ctx)
 	if err != nil {
-		return nil, portableCoreSchema{}, fmt.Errorf("%w: provider records", ErrInvalidArchive)
+		return nil, fmt.Errorf("%w: provider records", ErrInvalidArchive)
 	}
 	referenceSet := make(map[string]int64, len(providers))
 	for _, provider := range providers {
@@ -1064,7 +1219,62 @@ func prepareRestoredCore(ctx context.Context, entries map[string][]byte, expecte
 			}
 		}
 	}
-	return referenceSet, schema, nil
+	return referenceSet, nil
+}
+
+// upgradeRestoredSessions upgrades the staged session index and checks the
+// resulting pair.
+func upgradeRestoredSessions(ctx context.Context, root string) error {
+	database, err := store.OpenSessions(ctx, root)
+	if err != nil {
+		return fmt.Errorf("%w: session database migration", ErrInvalidArchive)
+	}
+	dropErr := dropForeignSessionCursors(ctx, database.DB, filepath.Join(root, coreName))
+	if err = errors.Join(dropErr, database.Close()); err != nil {
+		return err
+	}
+	if version, err := validateDatabasePair(ctx, root); err != nil || version != store.ServingStorageVersion {
+		return errors.Join(fmt.Errorf("%w: session database migration", ErrInvalidArchive), err)
+	}
+	return store.ClearSessionUpgrade(ctx, root)
+}
+
+// dropForeignSessionCursors removes the read positions of logical sources
+// whose lineage the archived core does not know. The core snapshot is taken
+// first, so a scan during the backup can leave such a position; without it
+// the source is read again.
+func dropForeignSessionCursors(ctx context.Context, sessions *sql.DB, corePath string) error {
+	rows, err := sessions.QueryContext(ctx, `SELECT DISTINCT client,lineage FROM session_logical_cursors`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var cursors [][2]string
+	for rows.Next() {
+		var item [2]string
+		if err := rows.Scan(&item[0], &item[1]); err != nil {
+			return err
+		}
+		cursors = append(cursors, item)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil || len(cursors) == 0 {
+		return err
+	}
+	return withSnapshot(corePath, func(core *sql.DB) error {
+		for _, item := range cursors {
+			var known bool
+			if err := core.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM logical_container_lineages WHERE client=? AND lineage=?)`, item[0], item[1]).Scan(&known); err != nil {
+				return err
+			}
+			if known {
+				continue
+			}
+			if _, err := sessions.ExecContext(ctx, `DELETE FROM session_logical_cursors WHERE client=? AND lineage=?`, item[0], item[1]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func sortedReferenceOwners(values map[string]int64) []string {
@@ -1076,43 +1286,41 @@ func sortedReferenceOwners(values map[string]int64) []string {
 	return references
 }
 
-func prepareRestoredSessions(ctx context.Context, data []byte, expected int) ([]byte, error) {
-	root, err := os.MkdirTemp("", "agentdeck-restore-session-validate-")
+// validateDatabasePair requires that the core and the session index in root
+// have the same recognized coverage storage and returns the version a manifest
+// states for the session index. A half-upgraded pair is refused. An index that
+// predates coverage counts as version 1, as every release before storage
+// version 2 stated it.
+func validateDatabasePair(ctx context.Context, root string) (int, error) {
+	core, err := store.OpenReadOnly(ctx, root)
 	if err != nil {
-		return nil, err
+		return 0, fmt.Errorf("%w: core database", ErrInvalidArchive)
 	}
-	defer os.RemoveAll(root)
-	if err = os.Chmod(root, platform.DirectoryMode); err != nil {
-		return nil, err
-	}
-	path := filepath.Join(root, sessionsName)
-	if err = os.WriteFile(path, data, platform.FileMode); err != nil {
-		return nil, err
-	}
-	if err = validateSessionSnapshot(ctx, root, expected); err != nil {
-		return nil, err
-	}
-	clean, err := portableSnapshot(ctx, path, nil)
+	defer core.Close()
+	coreStorage, err := core.StorageVersion(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w: session snapshot cleanup: %w", ErrInvalidArchive, err)
+		return 0, fmt.Errorf("%w: core coverage storage: %w", ErrInvalidArchive, err)
 	}
-	return clean, nil
-}
-
-func validateSessionSnapshot(ctx context.Context, root string, expected int) error {
-	if expected != sessionSnapshotSchemaVersion {
-		return fmt.Errorf("%w: session database schema", ErrInvalidArchive)
-	}
-	database, err := store.OpenSessionsReadOnly(ctx, root)
+	sessions, err := store.OpenSessionsReadOnly(ctx, root)
 	if err != nil {
-		return fmt.Errorf("%w: session database", ErrInvalidArchive)
+		if errors.Is(err, store.ErrSchemaAhead) {
+			return 0, fmt.Errorf("%w: %w", ErrInvalidArchive, err)
+		}
+		return 0, fmt.Errorf("%w: session database", ErrInvalidArchive)
 	}
-	defer database.Close()
+	defer sessions.Close()
+	sessionStorage, err := sessions.StorageVersion(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("%w: session coverage storage: %w", ErrInvalidArchive, err)
+	}
 	var count int
-	if err = database.DB.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='session_documents'").Scan(&count); err != nil || count != 1 {
-		return fmt.Errorf("%w: session database schema", ErrInvalidArchive)
+	if err = sessions.DB.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='session_documents'").Scan(&count); err != nil || count != 1 {
+		return 0, fmt.Errorf("%w: session database schema", ErrInvalidArchive)
 	}
-	return nil
+	if (coreStorage == store.ServingStorageVersion) != (sessionStorage == store.ServingStorageVersion) {
+		return 0, fmt.Errorf("%w: only one database is upgraded: %w", ErrInvalidArchive, store.ErrMigrationRequired)
+	}
+	return max(sessionStorage, 1), nil
 }
 
 func validateCredentials(credentials []Credential, references []string) error {
@@ -1143,21 +1351,26 @@ func reserveEmptyTarget(path string) (bool, os.FileMode, error) {
 	} else if !errors.Is(err, fs.ErrExist) {
 		return false, 0, err
 	}
+	mode, err := checkEmptyTarget(path)
+	return false, mode, err
+}
+
+func checkEmptyTarget(path string) (os.FileMode, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
-		return false, 0, err
+		return 0, err
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return false, 0, ErrTargetNotEmpty
+		return 0, ErrTargetNotEmpty
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
-		return false, 0, err
+		return 0, err
 	}
 	if len(entries) != 0 {
-		return false, 0, ErrTargetNotEmpty
+		return 0, ErrTargetNotEmpty
 	}
-	return false, info.Mode(), nil
+	return info.Mode(), nil
 }
 
 func validateReservedTarget(path string) error {

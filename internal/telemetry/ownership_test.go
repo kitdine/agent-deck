@@ -2,7 +2,9 @@ package telemetry
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -70,14 +72,57 @@ func ownershipOf(t *testing.T, database *store.Store, thread string) ownership {
 
 func insertJSONLEvent(t *testing.T, database *store.Store, thread, key string) {
 	t.Helper()
-	// A committed source has a checkpoint; facts without one are an unfinished
-	// import, which settlement waits for.
-	if _, err := database.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id) VALUES('/home/.codex/sessions/rollout.jsonl','i',0,0,'','') ON CONFLICT(path) DO NOTHING`); err != nil {
+	path := "/fixture/sessions/" + thread + ".jsonl"
+	if _, err := database.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id,client,source_kind)
+	  VALUES(?,'i',1,1,'',?,'codex','transcript')`, path, thread); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.DB.Exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset) VALUES(?,'codex',?,?,'2026-10-29T12:30:00Z','gpt-6-astra',100,5,'/home/.codex/sessions/rollout.jsonl',0)`, key, thread, key); err != nil {
+	if _, err := database.DB.Exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset)
+	  VALUES(?,'codex',?,?,'2026-10-29T12:30:00Z','gpt-6-astra',100,5,?,0)`, key, thread, key, path); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// replaceOwnedFixture publishes a proven equivalent raw response in a
+// test transaction, so projection tests can check the same commit boundary.
+func replaceOwnedFixture(ctx context.Context, tx *sql.Tx, thread string, now time.Time) (int, error) {
+	const response = "resp-fixture-execution"
+	if _, err := tx.ExecContext(ctx, `UPDATE telemetry_observations SET response_id=? WHERE thread_id=?`, response, thread); err != nil {
+		return 0, err
+	}
+	var v store.UsageEvidenceVector
+	if err := tx.QueryRowContext(ctx, `SELECT session_id,event_at,model,input_tokens,output_tokens,cached_input_tokens,cache_write_tokens
+	  FROM usage_events WHERE session_id=? AND source_path GLOB 'otel:*'`, thread).
+		Scan(&v.Session, &v.EventAt, &v.Model, &v.Input, &v.Output, &v.CachedInput, &v.Write); err != nil {
+		return 0, err
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(response)))
+	path, key := "/fixture/sessions/"+thread+".jsonl", "codex:response:"+digest+":execution:"+thread
+	batch, err := store.BeginRolloutSettlement(ctx, tx, thread)
+	if err != nil {
+		return 0, err
+	}
+	admit, previous, err := batch.Admit(ctx, tx, store.RolloutExecution{
+		Thread: thread, ResponseDigest: digest,
+		Source: path, EventKey: key, Family: "codex_response", UsageEvidenceVector: v,
+	})
+	if err != nil || !admit || previous != thread {
+		return 0, fmt.Errorf("equivalent response: admitted=%t previous=%q: %v", admit, previous, err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id,session_id,client,source_kind)
+	  VALUES(?,'i',1,1,'',?,?,'codex','transcript')`, path, thread, thread); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,cached_input_tokens,output_tokens,cache_write_tokens,source_path,source_offset)
+	  VALUES(?,'codex',?,?,?,?,?,?,?,?,?,0)`, key, thread, key, v.EventAt, v.Model, v.Input, v.CachedInput, v.Output, v.Write, path); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO usage_request_facts(event_key,facts_json)
+	  VALUES(?,'{"source":"codex_jsonl","association":"rollout_response","codex_rollout":{"scope":"execution","measured":true}}')`, key); err != nil {
+		return 0, err
+	}
+	err = batch.Finalize(ctx, tx, now)
+	return 1, err
 }
 
 func TestBackgroundConversationSettlesOnceAndSurvivesRepeatedPasses(t *testing.T) {
@@ -145,60 +190,63 @@ func ownedConversation(t *testing.T, database *store.Store, thread string) {
 	}
 }
 
-func TestJSONLConversationIsNeverCountedFromOTel(t *testing.T) {
+func TestJSONLExecutionSuppressesUncountedOTel(t *testing.T) {
 	database, _ := openStore(t)
-	insertJSONLEvent(t, database, "main-1", "jsonl-1")
-	importRecords(t, database, exportBody(codexResource, completed("main-1", "100", "5")))
+	thread := "019a1234-abcd-7000-8000-000000000011"
+	insertJSONLEvent(t, database, thread, "jsonl-1")
+	importRecords(t, database, exportBody(codexResource, completed(thread, "100", "5")))
 	recordInventory(t, database, "inv", receivedAt.Add(time.Minute))
 	settle(t, database, receivedAt.Add(SettleAfter))
-	assertOwnership(t, database, "main-1", ownership{jsonlEvents: 1, states: map[string]int{"jsonl_owned": 1}})
-	// A committed rollout file alone, with no usage events yet, is evidence too.
-	if _, err := database.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id) VALUES('/home/.codex/sessions/rollout-main-2.jsonl','i',0,0,'','main-2')`); err != nil {
-		t.Fatal(err)
+	assertOwnership(t, database, thread, ownership{jsonlEvents: 1, states: map[string]int{"jsonl_owned": 1}})
+	var reason string
+	if err := database.DB.QueryRow(`SELECT reason FROM telemetry_observations WHERE thread_id=?`, thread).Scan(&reason); err != nil || reason != "jsonl_overlap_suppressed" {
+		t.Fatalf("no-ID suppression = %q: %v", reason, err)
 	}
-	importRecords(t, database, exportBody(codexResource, completed("main-2", "100", "5")))
-	settle(t, database, receivedAt.Add(SettleAfter))
-	assertOwnership(t, database, "main-2", ownership{states: map[string]int{"jsonl_owned": 1}})
 }
 
-func TestLateJSONLRetractsOTelInTheSameTransaction(t *testing.T) {
+func TestLateEquivalentJSONLTakesOverInTheSameTransaction(t *testing.T) {
 	database, _ := openStore(t)
-	ownedConversation(t, database, "late-1")
+	thread := "019a1234-abcd-7000-8000-000000000012"
+	ownedConversation(t, database, thread)
 	tx, err := database.DB.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset) VALUES('jsonl-late','codex','late-1','jsonl-late','2026-10-29T12:30:00Z','gpt-6-astra',100,5,'/home/.codex/sessions/rollout-late.jsonl',0)`); err != nil {
+	defer tx.Rollback()
+	if _, err := replaceOwnedFixture(t.Context(), tx, thread, receivedAt.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	var otel, markers int
-	_ = tx.QueryRow(`SELECT count(*) FROM usage_events WHERE session_id='late-1' AND source_path LIKE 'otel:%'`).Scan(&otel)
-	_ = tx.QueryRow(`SELECT count(*) FROM telemetry_sessions WHERE session_id='late-1'`).Scan(&markers)
-	if otel != 0 || markers != 0 {
-		t.Fatalf("JSONL write left OTel contribution inside its transaction: events=%d markers=%d", otel, markers)
+	var otel, markers, amount int
+	_ = tx.QueryRow(`SELECT count(*) FROM usage_events WHERE session_id=? AND source_path LIKE 'otel:%'`, thread).Scan(&otel)
+	_ = tx.QueryRow(`SELECT count(*) FROM telemetry_sessions WHERE session_id=?`, thread).Scan(&markers)
+	_ = tx.QueryRow(`SELECT sum(input_tokens+output_tokens) FROM usage_events WHERE session_id=?`, thread).Scan(&amount)
+	if otel != 0 || markers != 0 || amount != 1010 {
+		t.Fatalf("takeover events=%d markers=%d total=%d", otel, markers, amount)
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
 	settle(t, database, receivedAt.Add(2*time.Hour))
-	assertOwnership(t, database, "late-1", ownership{jsonlEvents: 1, usageSessions: 1, states: map[string]int{"jsonl_owned": 1}})
+	assertOwnership(t, database, thread, ownership{jsonlEvents: 1, usageSessions: 1, states: map[string]int{"jsonl_owned": 1}})
 	var first, last string
-	_ = database.DB.QueryRow(`SELECT first_at, last_at FROM usage_sessions WHERE session_id='late-1'`).Scan(&first, &last)
-	if first != "2026-10-29T12:30:00Z" || last != first {
-		t.Fatalf("session kept OTel-derived times: %s..%s", first, last)
+	_ = database.DB.QueryRow(`SELECT first_at, last_at FROM usage_sessions WHERE session_id=?`, thread).Scan(&first, &last)
+	if first == "" || last != first {
+		t.Fatalf("invalid session span after takeover: %s..%s", first, last)
 	}
 }
 
-func TestLateRolloutFileRetractsOnTheNextSettle(t *testing.T) {
+func TestLateRolloutMetadataKeepsOTelContribution(t *testing.T) {
 	database, _ := openStore(t)
-	ownedConversation(t, database, "late-2")
-	if _, err := database.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id) VALUES('/home/.codex/sessions/rollout-late-2.jsonl','i',0,0,'','late-2')`); err != nil {
+	thread := "019a1234-abcd-7000-8000-000000000013"
+	ownedConversation(t, database, thread)
+	if _, err := database.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,thread_id,client,source_kind)
+	  VALUES('/fixture/sessions/metadata.jsonl','i',0,0,'',?,?,'codex','transcript')`, thread, thread); err != nil {
 		t.Fatal(err)
 	}
-	if result := settle(t, database, receivedAt.Add(2*time.Hour)); result.Retracted != 1 {
+	if result := settle(t, database, receivedAt.Add(2*time.Hour)); result.Retracted != 0 {
 		t.Fatalf("settle result %+v", result)
 	}
-	assertOwnership(t, database, "late-2", ownership{states: map[string]int{"jsonl_owned": 1}})
+	assertOwnership(t, database, thread, ownership{otelEvents: 1, otelTokens: 1010, usageSessions: 1, markers: 1, states: map[string]int{"otel_owned": 1}})
 }
 
 func TestRebuildLossIsRestoredExactlyOnce(t *testing.T) {
@@ -215,13 +263,13 @@ func TestRebuildLossIsRestoredExactlyOnce(t *testing.T) {
 	assertOwnership(t, database, "rb-1", ownership{otelEvents: 1, otelTokens: 1010, usageSessions: 1, markers: 1, states: map[string]int{"otel_owned": 1}})
 }
 
-func TestConflictingCountsAreNeverCounted(t *testing.T) {
+func TestConflictingDeliveryKeepsAlreadyCountedObservation(t *testing.T) {
 	database, _ := openStore(t)
 	ownedConversation(t, database, "cf-1")
 	// The same conversation and record time with different counts.
 	importRecords(t, database, exportBody(codexResource, completed("cf-1", "1000", "11")))
 	settle(t, database, receivedAt.Add(time.Hour))
-	assertOwnership(t, database, "cf-1", ownership{states: map[string]int{"conflict": 2}})
+	assertOwnership(t, database, "cf-1", ownership{otelEvents: 1, otelTokens: 1010, usageSessions: 1, markers: 1, states: map[string]int{"conflict": 1, "otel_owned": 1}})
 }
 
 func TestUnsupportedProducerStaysCaptureOnly(t *testing.T) {

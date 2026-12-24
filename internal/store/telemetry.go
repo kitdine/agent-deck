@@ -20,10 +20,8 @@ const TelemetrySourcePrefix = "otel:"
 const TelemetrySessionSourceKind = "codex-otel-background"
 
 // Telemetry storage keeps sanitized OTel observations beside the canonical
-// usage facts. Source ownership is decided per conversation: a conversation
-// with JSONL evidence is jsonl_owned and OTel never counts it; a supported
-// conversation without JSONL evidence becomes otel_owned once settled, and
-// each of its metered observations contributes one usage_events row.
+// usage facts. The historical trigger is removed by the source identity
+// migration when per-execution settlement becomes available.
 func initializeTelemetryStorage(ctx context.Context, tx *sql.Tx) error {
 	_, err := tx.ExecContext(ctx, `CREATE TABLE telemetry_observations (
  observation_key TEXT PRIMARY KEY,
@@ -133,7 +131,7 @@ type TelemetryApplyResult struct {
 	Conflict    int
 	Invalid     int
 	Unmetered   int
-	// Changed includes contributions retracted while normalizing conflicts.
+	// Changed reports a counted change made while normalizing observations.
 	Changed bool
 }
 
@@ -200,14 +198,9 @@ func (s *Store) ApplyTelemetryObservations(ctx context.Context, batch []Telemetr
 			}
 			if conflict {
 				observation.State, observation.Reason = "conflict", "token_counts_disagree"
-				var counted bool
-				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telemetry_contributions c JOIN telemetry_observations o USING(observation_key) WHERE o.thread_id=? AND o.record_at=?)`, observation.ThreadID, observation.RecordAt).Scan(&counted); err != nil {
+				if err := markUncountedTelemetryConflicts(ctx, tx, observation); err != nil {
 					return result, err
 				}
-				if err := retractConflicting(ctx, tx, observation); err != nil {
-					return result, err
-				}
-				result.Changed = result.Changed || counted
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO telemetry_observations(
@@ -226,6 +219,9 @@ func (s *Store) ApplyTelemetryObservations(ctx context.Context, batch []Telemetr
 		result.Inserted++
 		switch observation.State {
 		case "pending":
+			if err := suppressCoveredTelemetry(ctx, tx, observation.Key); err != nil {
+				return result, err
+			}
 			result.Pending++
 		case "capture_only":
 			result.CaptureOnly++
@@ -282,15 +278,18 @@ func (s *Store) TelemetryNeedsInventory(ctx context.Context) (bool, error) {
 
 func telemetryConflicts(ctx context.Context, tx *sql.Tx, observation TelemetryObservation) (bool, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT input_tokens, output_tokens, cached_tokens, cache_write_tokens, reasoning_tokens, total_tokens
- FROM telemetry_observations WHERE thread_id = ? AND record_at = ? AND metered = 1 AND state NOT IN ('invalid','unmetered')`, observation.ThreadID, observation.RecordAt)
+ FROM telemetry_observations WHERE lower(thread_id) = lower(?) AND record_at = ? AND response_id=? AND request_id=? AND attempt_id=?
+   AND metered = 1 AND state NOT IN ('invalid','unmetered','jsonl_owned')`,
+		observation.ThreadID, observation.RecordAt, observation.ResponseID, observation.RequestID, observation.AttemptID)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
-	mine := []*int64{observation.InputTokens, observation.OutputTokens, observation.CachedTokens, observation.CacheWriteTokens, observation.ReasoningTokens, observation.TotalTokens}
+	mine := []*int64{observation.InputTokens, observation.OutputTokens, observation.CachedTokens, observation.CacheWriteTokens, observation.ReasoningTokens}
 	for rows.Next() {
-		values := make([]sql.NullInt64, 6)
-		if err := rows.Scan(&values[0], &values[1], &values[2], &values[3], &values[4], &values[5]); err != nil {
+		var values [5]sql.NullInt64
+		var total sql.NullInt64
+		if err := rows.Scan(&values[0], &values[1], &values[2], &values[3], &values[4], &total); err != nil {
 			return false, err
 		}
 		for i, value := range values {
@@ -298,29 +297,24 @@ func telemetryConflicts(ctx context.Context, tx *sql.Tx, observation TelemetryOb
 				return true, nil
 			}
 		}
+		// The total is redundant when the components are known. Older
+		// journal rows can lack it even though the producer supplied it.
+		if total.Valid && observation.TotalTokens != nil && total.Int64 != *observation.TotalTokens {
+			return true, nil
+		}
 	}
 	return false, rows.Err()
 }
 
-// retractConflicting marks the disagreeing observations conflict and removes
-// any contribution one of them already made.
-func retractConflicting(ctx context.Context, tx *sql.Tx, observation TelemetryObservation) error {
-	keys, err := queryStrings(ctx, tx, `SELECT observation_key FROM telemetry_observations WHERE thread_id = ? AND record_at = ? AND metered = 1 AND state NOT IN ('invalid','unmetered')`, observation.ThreadID, observation.RecordAt)
-	if err != nil {
-		return err
-	}
-	for _, key := range keys {
-		if err := deleteContribution(ctx, tx, key); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE telemetry_observations SET state = 'conflict', reason = 'token_counts_disagree' WHERE observation_key = ?`, key); err != nil {
-			return err
-		}
-	}
-	if len(keys) > 0 {
-		return syncTelemetrySession(ctx, tx, observation.ThreadID, time.Now())
-	}
-	return nil
+// A conflicting delivery is not proof that an already counted execution
+// was wrong. Keep its contribution until an independently proved correction.
+func markUncountedTelemetryConflicts(ctx context.Context, tx *sql.Tx, observation TelemetryObservation) error {
+	_, err := tx.ExecContext(ctx, `UPDATE telemetry_observations SET state='conflict',reason='token_counts_disagree'
+	  WHERE lower(thread_id)=lower(?) AND record_at=? AND response_id=? AND request_id=? AND attempt_id=? AND metered=1
+	  AND state IN ('pending','capture_only','conflict')
+	  AND NOT EXISTS(SELECT 1 FROM telemetry_contributions c WHERE c.observation_key=telemetry_observations.observation_key)`,
+		observation.ThreadID, observation.RecordAt, observation.ResponseID, observation.RequestID, observation.AttemptID)
+	return err
 }
 
 func deleteContribution(ctx context.Context, tx *sql.Tx, observationKey string) error {
@@ -416,25 +410,10 @@ func beginReservedWrite(ctx context.Context, db *sql.DB, reserve string) (*sql.T
 	return tx, release, nil
 }
 
-// SettleTelemetry re-evaluates conversation ownership. It only accepts JSONL
-// evidence from local logs themselves: a non-otel usage_events row of the
-// conversation, or a committed Codex source file with that session id. Rows
-// this reconciler wrote are never evidence, so the result is the same after
-// any number of passes, restarts or rebuilds. A pending observation settles
-// once it is at least settleAfter old and a complete inventory was captured
-// after it was received. Missing contributions of otel_owned observations,
-// such as after a rebuild, are restored.
-//
-// JSONL evidence is also a source whose saved thread_id or canonical rollout
-// name is the conversation, which covers a child thread whose facts are
-// accounted under its parent's session ID, and an earlier jsonl_owned
-// observation of the same conversation. Before ownership is decided, up to
-// TelemetryReadmissionLimit capture_only observations the current admission
-// definition admits return to pending. While source thread identity is
-// incomplete the pass retracts but neither readmits, promotes nor restores,
-// and returns ErrTelemetrySourceIdentityPending after committing. A rollout of
-// the accepted inventory that is not published yet blocks promotion of the
-// conversation it names.
+// SettleTelemetry reconciles pending observations against reduced rollout
+// executions. Promotion still requires the waiting period and complete
+// inventory. Existing counted contributions are restored after rebuild only
+// while the observation still owns them.
 func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter time.Duration) (TelemetrySettleResult, error) {
 	var result TelemetrySettleResult
 	tx, release, err := beginTelemetrySettlement(ctx, s.DB)
@@ -446,18 +425,13 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 	if err != nil {
 		return result, err
 	}
-	result.Retracted, err = retractIncompleteTelemetry(ctx, tx, now)
-	if err != nil {
+	if err := quarantineUncountedIncompleteTelemetry(ctx, tx); err != nil {
 		return result, err
 	}
-	result.Changed = result.Retracted > 0
 	var inventoryAt sql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT max(i.captured_at) FROM inventory_runs i WHERE `+telemetryInventoryBoundary).Scan(&inventoryAt); err != nil {
 		return result, err
 	}
-	// Readmission, promotion and contribution restore all rest on complete
-	// source thread identity. Without it this pass still retracts every thread
-	// local JSONL evidence names, and reports that it did not settle.
 	sources := telemetrySourceThreads{ready: true}
 	needed, err := telemetrySettleNeedsSources(ctx, tx)
 	if err != nil {
@@ -480,29 +454,43 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 	}
 	cutoff := formatTelemetryTime(now.Add(-settleAfter))
 	for _, thread := range threads {
-		var evidence int
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_events WHERE client = 'codex' AND session_id = ? AND substr(source_path, 1, 5) <> 'otel:')
- OR EXISTS(SELECT 1 FROM usage_source_files WHERE session_id = ? AND substr(path, 1, 5) <> 'otel:')
- OR EXISTS(SELECT 1 FROM telemetry_observations WHERE thread_id = ? AND state = 'jsonl_owned')`, thread, thread, thread).Scan(&evidence); err != nil {
-			return result, err
-		}
-		if evidence == 0 && sources.evidence[strings.ToLower(thread)] {
-			evidence = 1
-		}
-		if evidence != 0 {
-			if err := retractTelemetryThread(ctx, tx, thread, now); err != nil {
-				return result, err
-			}
-			result.Retracted++
-			result.Changed = true
-			continue
-		}
 		if !ready {
 			continue
 		}
-		if inventoryAt.Valid && !sources.unpublished[strings.ToLower(thread)] {
-			settled, err := tx.ExecContext(ctx, `UPDATE telemetry_observations SET state = 'otel_owned', reason = 'no_jsonl_evidence'
- WHERE thread_id = ? AND state = 'pending' AND received_at <= ? AND received_at < ?`, thread, cutoff, inventoryAt.String)
+		pending, err := telemetryExecutions(ctx, tx, ` WHERE o.thread_id=? AND o.state='pending' ORDER BY o.observation_key`, thread)
+		if err != nil {
+			return result, err
+		}
+		var facts []RolloutExecution
+		if len(pending) > 0 {
+			facts, err = rolloutExecutions(ctx, tx, thread)
+			if err != nil {
+				return result, err
+			}
+		}
+		for _, observation := range pending {
+			_, blocked, err := reconcilePendingTelemetry(ctx, tx, observation, facts)
+			if err != nil {
+				return result, err
+			}
+			if blocked {
+				continue
+			}
+			if sources.retainedLegacy[strings.ToLower(thread)] {
+				// The old path reserves admission without supplying execution
+				// proof to comparison or touching an owned contribution.
+				if observation.response == "" {
+					if err := suppressPendingTelemetry(ctx, tx, observation, "jsonl_retained_legacy_suppressed"); err != nil {
+						return result, err
+					}
+				}
+				continue
+			}
+			if !inventoryAt.Valid || sources.unpublished[strings.ToLower(thread)] {
+				continue
+			}
+			settled, err := tx.ExecContext(ctx, `UPDATE telemetry_observations SET state='otel_owned',reason='no_jsonl_evidence'
+			  WHERE observation_key=? AND state='pending' AND received_at<=? AND received_at<?`, observation.key, cutoff, inventoryAt.String)
 			if err != nil {
 				return result, err
 			}
@@ -535,41 +523,14 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 	return result, nil
 }
 
-// Older receivers could store or count incomplete observations. Reclassify
-// those persisted records before ownership/restoration so no replay restores a
-// fabricated zero. Only actual removed contributions report a counted change.
-func retractIncompleteTelemetry(ctx context.Context, tx *sql.Tx, now time.Time) (int, error) {
-	const incomplete = `state IN ('pending','otel_owned') AND (input_tokens IS NULL OR output_tokens IS NULL)`
-	threads, err := queryStrings(ctx, tx, `SELECT DISTINCT thread_id FROM telemetry_observations WHERE `+incomplete)
-	if err != nil {
-		return 0, err
-	}
-	retracted := 0
-	for _, thread := range threads {
-		keys, err := queryStrings(ctx, tx, `SELECT observation_key FROM telemetry_observations WHERE thread_id=? AND `+incomplete, thread)
-		if err != nil {
-			return 0, err
-		}
-		var counted bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telemetry_observations o JOIN telemetry_contributions c USING(observation_key) JOIN usage_events e ON e.event_key=c.event_key WHERE o.thread_id=? AND o.state IN ('pending','otel_owned') AND (o.input_tokens IS NULL OR o.output_tokens IS NULL))`, thread).Scan(&counted); err != nil {
-			return 0, err
-		}
-		for _, key := range keys {
-			if err := deleteContribution(ctx, tx, key); err != nil {
-				return 0, err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE telemetry_observations SET state='capture_only',reason=?,metered=0,support_entry='' WHERE thread_id=? AND `+incomplete, TelemetryIncompleteCountsReason, thread); err != nil {
-			return 0, err
-		}
-		if err := syncTelemetrySession(ctx, tx, thread, now); err != nil {
-			return 0, err
-		}
-		if counted {
-			retracted++
-		}
-	}
-	return retracted, nil
+// An older receiver could mark an incomplete candidate ready. Quarantine
+// candidates without a contribution and leave already counted facts in place.
+func quarantineUncountedIncompleteTelemetry(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `UPDATE telemetry_observations SET state='capture_only',reason=?,metered=0,support_entry=''
+	  WHERE state IN ('pending','otel_owned') AND (input_tokens IS NULL OR output_tokens IS NULL)
+	  AND NOT EXISTS(SELECT 1 FROM telemetry_contributions c WHERE c.observation_key=telemetry_observations.observation_key)`,
+		TelemetryIncompleteCountsReason)
+	return err
 }
 
 // ensureContributions writes the usage_events row of every otel_owned
@@ -615,10 +576,8 @@ func ensureContributions(ctx context.Context, tx *sql.Tx, thread string) (int, e
 	return len(missing), nil
 }
 
-// syncTelemetrySession makes usage_sessions and telemetry_sessions describe
-// exactly the conversation's current OTel contributions: present with their
-// first/last times while any exist, absent otherwise. A usage_sessions row
-// that JSONL events also feed is left to the JSONL path.
+// syncTelemetrySession updates the OTel marker and the billing session span
+// after an individual contribution changes.
 func syncTelemetrySession(ctx context.Context, tx *sql.Tx, thread string, now time.Time) error {
 	var count int
 	var first, last, model sql.NullString
@@ -627,37 +586,39 @@ func syncTelemetrySession(ctx context.Context, tx *sql.Tx, thread string, now ti
  FROM usage_events WHERE client = 'codex' AND session_id = ? AND substr(source_path, 1, 5) = 'otel:'`, thread, thread).Scan(&count, &first, &last, &model); err != nil {
 		return err
 	}
-	var jsonl int
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_events WHERE client = 'codex' AND session_id = ? AND substr(source_path, 1, 5) <> 'otel:')`, thread).Scan(&jsonl); err != nil {
-		return err
-	}
 	if count == 0 {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM telemetry_sessions WHERE client = 'codex' AND session_id = ?`, thread); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM telemetry_sessions WHERE client='codex' AND session_id=?`, thread); err != nil {
 			return err
 		}
-		if jsonl == 0 {
-			_, err := tx.ExecContext(ctx, `DELETE FROM usage_sessions WHERE client = 'codex' AND session_id = ?`, thread)
+	} else {
+		var support string
+		if err := tx.QueryRowContext(ctx, `SELECT support_entry FROM telemetry_observations WHERE thread_id = ? AND state = 'otel_owned' ORDER BY record_at DESC LIMIT 1`, thread).Scan(&support); err != nil {
 			return err
 		}
-		return nil
-	}
-	var support string
-	if err := tx.QueryRowContext(ctx, `SELECT support_entry FROM telemetry_observations WHERE thread_id = ? AND state = 'otel_owned' ORDER BY record_at DESC LIMIT 1`, thread).Scan(&support); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO telemetry_sessions(client, session_id, source_kind, model, first_at, last_at, support_entry, settled_at)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO telemetry_sessions(client, session_id, source_kind, model, first_at, last_at, support_entry, settled_at)
  VALUES('codex', ?, ?, ?, ?, ?, ?, ?)
- ON CONFLICT(client, session_id) DO UPDATE SET model = excluded.model, first_at = excluded.first_at, last_at = excluded.last_at, support_entry = excluded.support_entry
- WHERE (telemetry_sessions.model, telemetry_sessions.first_at, telemetry_sessions.last_at, telemetry_sessions.support_entry) IS NOT (excluded.model, excluded.first_at, excluded.last_at, excluded.support_entry)`,
-		thread, TelemetrySessionSourceKind, model.String, first.String, last.String, support, formatTelemetryTime(now)); err != nil {
+ ON CONFLICT(client, session_id) DO UPDATE SET model=excluded.model,first_at=excluded.first_at,last_at=excluded.last_at,support_entry=excluded.support_entry
+ WHERE (telemetry_sessions.model,telemetry_sessions.first_at,telemetry_sessions.last_at,telemetry_sessions.support_entry)
+ IS NOT (excluded.model,excluded.first_at,excluded.last_at,excluded.support_entry)`,
+			thread, TelemetrySessionSourceKind, model.String, first.String, last.String, support, formatTelemetryTime(now)); err != nil {
+			return err
+		}
+	}
+	const countedScope = ` FROM usage_events e LEFT JOIN usage_request_facts f USING(event_key)
+	  WHERE e.client='codex' AND e.session_id=? AND (e.event_key NOT GLOB 'codex:response:*' OR (` + measuredNativeExecution + `))`
+	result, err := tx.ExecContext(ctx, `INSERT INTO usage_sessions(client,session_id,first_at,last_at)
+	  SELECT 'codex', e.session_id, min(e.event_at), max(e.event_at)`+countedScope+` GROUP BY e.session_id
+	  ON CONFLICT(client,session_id) DO UPDATE SET first_at=excluded.first_at,last_at=excluded.last_at
+	  WHERE (usage_sessions.first_at,usage_sessions.last_at) IS NOT (excluded.first_at,excluded.last_at)`, thread)
+	if err != nil {
 		return err
 	}
-	if jsonl != 0 {
-		return nil
+	changed, err := result.RowsAffected()
+	if err != nil || changed != 0 {
+		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO usage_sessions(client, session_id, first_at, last_at) VALUES('codex', ?, ?, ?)
- ON CONFLICT(client, session_id) DO UPDATE SET first_at = excluded.first_at, last_at = excluded.last_at
- WHERE (usage_sessions.first_at, usage_sessions.last_at) IS NOT (excluded.first_at, excluded.last_at)`, thread, first.String, last.String)
+	_, err = tx.ExecContext(ctx, `DELETE FROM usage_sessions WHERE client='codex' AND session_id=?
+	  AND NOT EXISTS(SELECT 1`+countedScope+`)`, thread, thread)
 	return err
 }
 

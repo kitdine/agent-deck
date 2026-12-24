@@ -270,7 +270,8 @@ func TestSourcePathChangesAgreeAcrossScans(t *testing.T) {
 // usage coverage without indexing the sessions again. An older Codex source
 // is reclassified, while v7/v8 Claude only backfills facts on its stored row.
 func TestRoundsBackfillRequestFactsOnce(t *testing.T) {
-	for name, versions := range map[string][2]int{"both": {7, 8}, "codex": {usage.ParserVersion, 8}, "claude": {8, usage.ParserVersion}} {
+	latest := [2]int{ingest.ClientRevision("claude", ingest.DomainUsage).Current, usage.ParserVersion}
+	for name, versions := range map[string][2]int{"both": {7, 8}, "codex": {latest[0], 8}, "claude": {8, latest[1]}} {
 		for _, mode := range []string{"scan", "round", "serving"} {
 			t.Run(name+" "+mode, func(t *testing.T) {
 				ctx := context.Background()
@@ -323,8 +324,9 @@ func TestRoundsBackfillRequestFactsOnce(t *testing.T) {
 				if err := core.DB.QueryRow(`SELECT event_key FROM usage_events WHERE source_path=?`, claude).Scan(&claudeKey); err != nil {
 					t.Fatal(err)
 				}
-				for path, version := range map[string]int{claude: versions[0], codex: versions[1]} {
-					if _, err := core.Exec(ctx, `DELETE FROM usage_request_facts WHERE ?<>? AND event_key IN (SELECT event_key FROM usage_events WHERE source_path=?)`, version, usage.ParserVersion, path); err != nil {
+				for i, path := range []string{claude, codex} {
+					version := versions[i]
+					if _, err := core.Exec(ctx, `DELETE FROM usage_request_facts WHERE ?<>? AND event_key IN (SELECT event_key FROM usage_events WHERE source_path=?)`, version, latest[i], path); err != nil {
 						t.Fatal(err)
 					}
 					if _, err := core.Exec(ctx, `UPDATE usage_source_files SET parser_version=? WHERE path=?`, version, path); err != nil {
@@ -344,20 +346,23 @@ func TestRoundsBackfillRequestFactsOnce(t *testing.T) {
 				for pass := range 2 {
 					changes, documents := observe(mode == "serving")
 					outdated := 0
-					for _, version := range versions {
-						if version != usage.ParserVersion && pass == 0 {
+					for i, version := range versions {
+						if version != latest[i] && pass == 0 {
 							outdated++
 						}
 					}
-					imported := 1 - pass
+					imported := 1 - pass // Only the appended row is new.
+					// Each missing fact updates one existing event. Only Codex also
+					// replays attribution; Claude performs a facts-only backfill.
+					replaced := outdated
 					if pass == 0 && versions[1] != usage.ParserVersion {
-						imported++ // The attribution replay reinserts the committed Codex row.
+						replaced++
 					}
-					if changes["replaced"] != outdated || changes["imported"] != imported || changes["source_resets"] != 0 || documents != 0 {
+					if changes["replaced"] != replaced || changes["updated"] != outdated || changes["imported"] != imported || changes["source_resets"] != 0 || documents != 0 {
 						t.Fatalf("pass=%d changes=%v documents=%d, want %d sources read and %d rows imported", pass, changes, documents, outdated, imported)
 					}
 					var current, facts, events int
-					if err := core.DB.QueryRow(`SELECT (SELECT count(*) FROM usage_source_files WHERE parser_version=?),(SELECT count(*) FROM usage_request_facts),(SELECT count(*) FROM usage_events)`, usage.ParserVersion).Scan(&current, &facts, &events); err != nil || current != 2 || facts != 3 || events != 3 {
+					if err := core.DB.QueryRow(`SELECT (SELECT count(*) FROM usage_source_files WHERE parser_version=CASE path WHEN ? THEN ? ELSE ? END),(SELECT count(*) FROM usage_request_facts),(SELECT count(*) FROM usage_events)`, claude, latest[0], latest[1]).Scan(&current, &facts, &events); err != nil || current != 2 || facts != 3 || events != 3 {
 						t.Fatalf("current=%d facts=%d events=%d err=%v", current, facts, events, err)
 					}
 					var proved int

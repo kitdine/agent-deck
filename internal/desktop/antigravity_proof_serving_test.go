@@ -18,55 +18,58 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Start with scanned facts, then restore the pre-proof table shapes in the
-// disposable fixture. The producer must read a real 40, not a relabelled 41.
-func servingSchema40Fixture(t *testing.T) (Service, *store.Store, *store.Store) {
+// predecessorSchema stands for a core schema whose publications the current
+// one may retain. Schemas 43 and 44 themselves retain none.
+const predecessorSchema = store.CurrentSchemaVersion - 1
+
+func servingPredecessorFixture(t *testing.T) (Service, *store.Store, *store.Store) {
 	t.Helper()
 	s, core, sessions := newServingFixture(t)
 	seedServingUsage(t, s, core)
 	if _, err := session.Scan(t.Context(), sessions.DB, s.Home); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := core.DB.Exec(`ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
-		UPDATE schema_metadata SET version=40`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sessions.DB.Exec(`ALTER TABLE session_sources DROP COLUMN antigravity_proof`); err != nil {
-		t.Fatal(err)
-	}
 	return s, core, sessions
 }
 
-func publish40AndUpgrade(t *testing.T, s Service) (ServingSnapshot, *store.Store) {
+// publishPredecessor stores a real full publication as if an additive
+// migration had followed it.
+func publishPredecessor(t *testing.T, s Service) ServingSnapshot {
 	t.Helper()
 	ctx := t.Context()
 	req := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
 	full, err := s.PublishServingSnapshot(ctx, req, false)
-	if err != nil || full.Header.Generation.CoreSchema != 40 || !full.Header.SessionPrepared ||
+	if err != nil || full.Header.Generation.CoreSchema != store.CurrentSchemaVersion || !full.Header.SessionPrepared ||
 		!full.Payload.Data.Usage.Available || !full.Payload.Data.Sessions.Available {
-		t.Fatalf("full schema 40 publication: %+v, %v", full.Header, err)
+		t.Fatalf("full publication: %+v, %v", full.Header, err)
 	}
 	read, err := s.ReadServingSnapshot(ctx)
 	if err != nil || read.Header != full.Header || read.Header.Freshness != "current" {
-		t.Fatalf("schema 40 read: %+v, %v", read.Header, err)
+		t.Fatalf("full publication read: %+v, %v", read.Header, err)
 	}
-	before := servingFileDigest(t, s.StateRoot)
-	core, err := store.Open(ctx, s.StateRoot)
+	read.Header.Generation.CoreSchema = predecessorSchema
+	data, err := encodeServingSnapshot(read)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { core.Close() })
-	want := full.Header.Generation
-	want.CoreSchema = 41
-	if got, err := store.ReadServingGeneration(ctx, s.StateRoot); err != nil || got != want || servingFileDigest(t, s.StateRoot) != before {
-		t.Fatalf("upgrade changed more than the schema: got %+v, want %+v, %v", got, want, err)
+	if err := writeServingSnapshot(s.StateRoot, data); err != nil {
+		t.Fatal(err)
 	}
-	wantHeader := full.Header
+	if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
+		t.Fatalf("the current schema retains no predecessor: %v", err)
+	}
+	original := retainedCoreSchema
+	retainedCoreSchema = func(stored, current int) bool {
+		return stored == current || stored == predecessorSchema && current == store.CurrentSchemaVersion
+	}
+	t.Cleanup(func() { retainedCoreSchema = original })
+	before := servingFileDigest(t, s.StateRoot)
+	wantHeader := read.Header
 	wantHeader.Freshness = "stale"
 	if got, err := s.ReadServingSnapshot(ctx); err != nil || got.Header != wantHeader || servingFileDigest(t, s.StateRoot) != before {
-		t.Fatalf("schema 41 did not retain the schema 40 publication unchanged on disk: %+v, %v", got.Header, err)
+		t.Fatalf("did not retain the predecessor unchanged on disk: %+v, %v", got.Header, err)
 	}
-	return read, core
+	return read
 }
 
 // Leave a second billable source on disk. It must not become a fact until
@@ -86,8 +89,8 @@ func leaveUnscannedSource(t *testing.T, s Service) {
 
 func TestAntigravityProofServingRetainsFullPublication(t *testing.T) {
 	ctx := t.Context()
-	s, _, _ := servingSchema40Fixture(t)
-	full, _ := publish40AndUpgrade(t, s)
+	s, _, _ := servingPredecessorFixture(t)
+	full := publishPredecessor(t, s)
 	req := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
 	want := full.Header
 	want.Freshness = "stale"
@@ -98,22 +101,22 @@ func TestAntigravityProofServingRetainsFullPublication(t *testing.T) {
 	retained, err := s.ReadOrBootstrapServingSnapshot(ctx, req)
 	if err != nil || retained.Header != want || retained.Payload.GeneratedAt != full.Payload.GeneratedAt ||
 		!reflect.DeepEqual(retained.Payload.Data.Usage, full.Payload.Data.Usage) || !reflect.DeepEqual(retained.Payload.Data.Sessions, full.Payload.Data.Sessions) {
-		t.Fatalf("lost or redated 40 on 41: got %+v, want %+v, %v", retained.Header, want, err)
+		t.Fatalf("lost or redated the predecessor: got %+v, want %+v, %v", retained.Header, want, err)
 	}
 	partial, err := s.PublishServingSnapshot(ctx, req, true)
-	if err != nil || partial.Header.SessionPrepared || partial.Header.Generation.CoreSchema != 41 ||
+	if err != nil || partial.Header.SessionPrepared || partial.Header.Generation.CoreSchema != store.CurrentSchemaVersion ||
 		partial.Header.PublicationID == full.Header.PublicationID || servingFileDigest(t, s.StateRoot) != before {
-		t.Fatalf("narrow publication displaced full 40: %+v, %v", partial.Header, err)
+		t.Fatalf("narrow publication displaced the full predecessor: %+v, %v", partial.Header, err)
 	}
 	next, err := s.PublishServingSnapshot(ctx, req, false)
 	if err != nil || next.Header.Generation != partial.Header.Generation || !next.Header.SessionPrepared ||
 		next.Header.GeneratedAt == want.GeneratedAt || next.Header.PublicationID == want.PublicationID || next.Header.Freshness != "current" {
-		t.Fatalf("expected new full schema 41: %+v, %v", next.Header, err)
+		t.Fatalf("expected a new full publication: %+v, %v", next.Header, err)
 	}
 	generation := want.Generation
-	generation.CoreSchema = 41
+	generation.CoreSchema = store.CurrentSchemaVersion
 	if read, err := s.ReadServingSnapshot(ctx); err != nil || read.Header != next.Header || read.Header.Generation != generation {
-		t.Fatalf("41 did not serve the same committed facts: %+v, %v", read.Header, err)
+		t.Fatalf("the current publication did not serve the same committed facts: %+v, %v", read.Header, err)
 	}
 }
 
@@ -150,11 +153,11 @@ func withSessionProjectionFailure(t *testing.T, ctx context.Context, root string
 }
 
 func TestAntigravityProofServingSessionProjectionFailure(t *testing.T) {
-	for _, prior := range []string{"full 40", "missing", "invalid 40", "full 41"} {
+	for _, prior := range []string{"full predecessor", "missing", "invalid predecessor", "full current"} {
 		t.Run(prior, func(t *testing.T) {
 			ctx := t.Context()
-			s, _, _ := servingSchema40Fixture(t)
-			full, _ := publish40AndUpgrade(t, s)
+			s, _, _ := servingPredecessorFixture(t)
+			full := publishPredecessor(t, s)
 			req := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
 			path := filepath.Join(s.StateRoot, servingFilename)
 			digest := servingFileDigest(t, s.StateRoot)
@@ -163,12 +166,12 @@ func TestAntigravityProofServingSessionProjectionFailure(t *testing.T) {
 				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
 				}
-			case "invalid 40":
+			case "invalid predecessor":
 				treeWarninglessServing(t, path, treeWarninglessServingContent)
-			case "full 41":
+			case "full current":
 				current, err := s.PublishServingSnapshot(ctx, req, false)
-				if err != nil || !current.Header.SessionPrepared || current.Header.Generation.CoreSchema != 41 {
-					t.Fatalf("expected full 41 control: %+v, %v", current.Header, err)
+				if err != nil || !current.Header.SessionPrepared || current.Header.Generation.CoreSchema != store.CurrentSchemaVersion {
+					t.Fatalf("expected full current control: %+v, %v", current.Header, err)
 				}
 				full = current
 			}
@@ -181,16 +184,16 @@ func TestAntigravityProofServingSessionProjectionFailure(t *testing.T) {
 				partial, err = s.PublishServingSnapshot(ctx, req, false)
 				if err != nil || partial.Header.SessionPrepared || partial.Payload.Data.Sessions.Available ||
 					!partial.Payload.Partial || !slices.Contains(partial.Payload.Warnings, "sessions_unavailable") ||
-					partial.Header.Generation.CoreSchema != 41 || partial.Header.PublicationID == full.Header.PublicationID {
+					partial.Header.Generation.CoreSchema != store.CurrentSchemaVersion || partial.Header.PublicationID == full.Header.PublicationID {
 					t.Fatalf("expected honest partial result: %+v, %v, %v", partial.Header, partial.Payload.Warnings, err)
 				}
 				got, err := s.ReadOrBootstrapServingSnapshot(ctx, req)
-				if prior == "full 40" {
+				if prior == "full predecessor" {
 					want := full.Header
 					want.Freshness = "stale"
 					if err != nil || got.Header != want || servingFileDigest(t, s.StateRoot) != digest ||
 						!reflect.DeepEqual(got.Payload.Data.Sessions, full.Payload.Data.Sessions) {
-						t.Fatalf("failed projection displaced full 40: schema=%d prepared=%t freshness=%s, %v",
+						t.Fatalf("failed projection displaced the full predecessor: schema=%d prepared=%t freshness=%s, %v",
 							got.Header.Generation.CoreSchema, got.Header.SessionPrepared, got.Header.Freshness, err)
 					}
 				} else if err != nil || got.Header != partial.Header {
@@ -199,7 +202,7 @@ func TestAntigravityProofServingSessionProjectionFailure(t *testing.T) {
 			})
 			retry, err := s.PublishServingSnapshot(ctx, req, false)
 			if err != nil || !retry.Header.SessionPrepared || !retry.Payload.Data.Sessions.Available ||
-				retry.Header.Generation.CoreSchema != 41 || retry.Header.Freshness != "current" ||
+				retry.Header.Generation.CoreSchema != store.CurrentSchemaVersion || retry.Header.Freshness != "current" ||
 				retry.Header.PublicationID == full.Header.PublicationID || retry.Header.PublicationID == partial.Header.PublicationID {
 				t.Fatalf("successful retry failed to replace the publication: %+v, %v", retry.Header, err)
 			}
@@ -220,8 +223,8 @@ func TestAntigravityProofServingUncertainPredecessor(t *testing.T) {
 		{"caller canceled", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, _, _ := servingSchema40Fixture(t)
-			full, _ := publish40AndUpgrade(t, s)
+			s, _, _ := servingPredecessorFixture(t)
+			full := publishPredecessor(t, s)
 			digest := servingFileDigest(t, s.StateRoot)
 			req := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
 			ctx, cancel := context.WithCancel(t.Context())
@@ -262,11 +265,11 @@ func TestAntigravityProofServingUncertainPredecessor(t *testing.T) {
 					}
 					return
 				}
-				if err != nil || ctx.Err() != nil || partial.Header.Generation.CoreSchema != 41 ||
+				if err != nil || ctx.Err() != nil || partial.Header.Generation.CoreSchema != store.CurrentSchemaVersion ||
 					partial.Header.PublicationID == "" || partial.Header.PublicationID == full.Header.PublicationID ||
 					partial.Header.SessionPrepared || !partial.Payload.Partial || partial.Payload.Data.Sessions.Available ||
 					!slices.Contains(partial.Payload.Warnings, "sessions_unavailable") {
-					t.Fatalf("expected the real partial 41: %+v, %v", partial.Header, err)
+					t.Fatalf("expected the real partial publication: %+v, %v", partial.Header, err)
 				}
 			}
 			if tc.todayOnly {
@@ -284,7 +287,7 @@ func TestAntigravityProofServingUncertainPredecessor(t *testing.T) {
 					got.Header.Generation.CoreSchema, got.Header.SessionPrepared, got.Header.Freshness, got.Payload.Data.Sessions.Total, err)
 			}
 			retry, err := s.PublishServingSnapshot(t.Context(), req, false)
-			if err != nil || !retry.Header.SessionPrepared || retry.Header.Generation.CoreSchema != 41 ||
+			if err != nil || !retry.Header.SessionPrepared || retry.Header.Generation.CoreSchema != store.CurrentSchemaVersion ||
 				retry.Header.Freshness != "current" || retry.Header.PublicationID == partial.Header.PublicationID {
 				t.Fatalf("full retry: %+v, %v", retry.Header, err)
 			}
@@ -334,8 +337,8 @@ func TestAntigravityProofServingReadDisposition(t *testing.T) {
 }
 
 func TestAntigravityProofServingRechecksGeneration(t *testing.T) {
-	s, _, _ := servingSchema40Fixture(t)
-	_, core := publish40AndUpgrade(t, s)
+	s, core, _ := servingPredecessorFixture(t)
+	publishPredecessor(t, s)
 	reader := s
 	reader.Now = func() time.Time {
 		if err := core.MintDerivedSnapshotEpoch(t.Context()); err != nil {
@@ -349,13 +352,13 @@ func TestAntigravityProofServingRechecksGeneration(t *testing.T) {
 }
 
 func TestAntigravityProofServingReprojectsSubscription(t *testing.T) {
-	s, core, _ := servingSchema40Fixture(t)
+	s, core, _ := servingPredecessorFixture(t)
 	projectionSeed(t, core, s.now())
-	full, current := publish40AndUpgrade(t, s)
+	full := publishPredecessor(t, s)
 	if len(subscriptionFor(t, full.Payload.Data.Subscription, "claude").Windows) == 0 {
 		t.Fatal("no cached observation to invalidate")
 	}
-	projectionSQL(t, current, "DELETE FROM quota_windows_v2 WHERE client='claude'")
+	projectionSQL(t, core, "DELETE FROM quota_windows_v2 WHERE client='claude'")
 	want := full.Header
 	want.Freshness = "stale"
 	read, err := s.ReadServingSnapshot(t.Context())
@@ -363,7 +366,7 @@ func TestAntigravityProofServingReprojectsSubscription(t *testing.T) {
 		len(subscriptionFor(t, read.Payload.Data.Subscription, "claude").Windows) != 0 {
 		t.Fatalf("retained old subscription: %+v, %v", read.Header, err)
 	}
-	projectionSQL(t, current, "UPDATE settings SET value='broken' WHERE key='quota.probe'")
+	projectionSQL(t, core, "UPDATE settings SET value='broken' WHERE key='quota.probe'")
 	failed, err := s.ReadServingSnapshot(t.Context())
 	if err != nil || failed.Header != want || !reflect.DeepEqual(failed.Payload.Data.Subscription, unavailableSubscription()) {
 		t.Fatalf("failed projection did not isolate subscription: %+v, %v", failed.Header, err)
@@ -383,11 +386,11 @@ func TestAntigravityProofServingRevisionAndPricing(t *testing.T) {
 			s.Location = time.FixedZone("fixture", -4*60*60)
 			s.Now = func() time.Time { return now }
 			full, err := s.PublishServingSnapshot(t.Context(), Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}, false)
-			if err != nil || full.Header.Freshness != "current" || full.Header.Generation.CoreSchema != 41 || full.Payload.Data.Pricing == nil {
+			if err != nil || full.Header.Freshness != "current" || full.Header.Generation.CoreSchema != store.CurrentSchemaVersion || full.Payload.Data.Pricing == nil {
 				t.Fatalf("initial publication: %+v, %v", full.Header, err)
 			}
 			if got, err := s.ReadServingSnapshot(t.Context()); err != nil || got.Header != full.Header {
-				t.Fatalf("expected fresh 41 control before %s change: %+v, %v", reason, got.Header, err)
+				t.Fatalf("expected fresh control before %s change: %+v, %v", reason, got.Header, err)
 			}
 			switch reason {
 			case "usage":
@@ -428,7 +431,7 @@ func TestAntigravityProofServingDoesNotRelaxDerivedCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc, err := readDerivedSnapshotCache(s.derivedSnapshotCachePath())
-	if err != nil || doc.Header.SchemaVersion != 41 {
+	if err != nil || doc.Header.SchemaVersion != store.CurrentSchemaVersion {
 		t.Fatalf("current derived cache: %v", err)
 	}
 	core, err := store.OpenReadOnly(ctx, root)
@@ -468,15 +471,15 @@ func TestAntigravityProofServingDoesNotRelaxDerivedCache(t *testing.T) {
 
 func TestAntigravityProofServingRejectsInvalidPredecessors(t *testing.T) {
 	ctx := t.Context()
-	s, core, _ := servingSchema40Fixture(t)
+	s, core, _ := servingPredecessorFixture(t)
 	// A committed but unmeasured occurrence exercises the v0.9.0 omission.
 	projectionSQL(t, core, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,source_path,source_offset)
 VALUES('codex:response:fixture','codex','conflict','turn','2026-10-12T09:00:00Z','','fixture',10);
 INSERT INTO usage_request_facts(event_key,facts_json) VALUES('codex:response:fixture',
 '{"source":"codex_jsonl","association":"rollout_response","codex_rollout":{"scope":"execution","measured":false,"warning":"session_tree_response_conflict"}}');`)
-	full, _ := publish40AndUpgrade(t, s)
+	full := publishPredecessor(t, s)
 	if !slices.Contains(full.Payload.Data.Usage.Warnings, treeConflictWarning) {
-		t.Fatal("missing schema 40 warning control")
+		t.Fatal("missing warning control")
 	}
 	leaveUnscannedSource(t, s)
 	path := filepath.Join(s.StateRoot, servingFilename)
@@ -489,7 +492,7 @@ INSERT INTO usage_request_facts(event_key,facts_json) VALUES('codex:response:fix
 		t.Fatalf("expected content 3: %v", err)
 	}
 	want := full.Header.Generation
-	want.CoreSchema = 41
+	want.CoreSchema = store.CurrentSchemaVersion
 	checkFallback := func(t *testing.T) {
 		t.Helper()
 		info, statErr := os.Lstat(path)
@@ -500,7 +503,7 @@ INSERT INTO usage_request_facts(event_key,facts_json) VALUES('codex:response:fix
 			t.Fatal(statErr)
 		}
 		if _, err := s.ReadServingSnapshot(ctx); err == nil {
-			t.Fatal("accepted invalid schema 40 publication")
+			t.Fatal("accepted an invalid predecessor")
 		}
 		got, err := s.ReadOrBootstrapServingSnapshot(ctx, Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit})
 		if err != nil || got.Header.PublicationID == "" || got.Header.PublicationID == full.Header.PublicationID ||
@@ -541,8 +544,8 @@ INSERT INTO usage_request_facts(event_key,facts_json) VALUES('codex:response:fix
 		{"core epoch", func(p *ServingSnapshot) { p.Header.Generation.CoreEpoch++ }},
 		{"session epoch", func(p *ServingSnapshot) { p.Header.Generation.SessionEpoch++ }},
 		{"session schema", func(p *ServingSnapshot) { p.Header.Generation.SessionSchema++ }},
-		{"skipped client scope", func(p *ServingSnapshot) { p.Header.Generation.CoreSchema = 39 }},
-		{"future", func(p *ServingSnapshot) { p.Header.Generation.CoreSchema = 42 }},
+		{"skipped predecessor", func(p *ServingSnapshot) { p.Header.Generation.CoreSchema = predecessorSchema - 1 }},
+		{"future", func(p *ServingSnapshot) { p.Header.Generation.CoreSchema = store.CurrentSchemaVersion + 1 }},
 		{"envelope schema", func(p *ServingSnapshot) { p.Payload.SchemaVersion++ }},
 		{"command", func(p *ServingSnapshot) { p.Payload.Command = "desktop.bootstrap" }},
 		{"payload wire", func(p *ServingSnapshot) { p.Payload.Data.WireVersion++ }},

@@ -28,26 +28,27 @@ var ErrMalformed = errors.New("malformed OTLP JSON logs request")
 // Record is one allowlisted log record. It is the journal line format and
 // holds nothing outside the allowlist. Token counts are nil when absent.
 type Record struct {
-	Producer         string `json:"producer"`
-	ProducerVersion  string `json:"producer_version"`
-	Originator       string `json:"originator"`
-	EventName        string `json:"event_name"`
-	EventKind        string `json:"event_kind"`
-	Transport        string `json:"transport"`
-	RecordAt         string `json:"record_at"`
-	ObservedAt       string `json:"observed_at"`
-	Model            string `json:"model"`
-	ResponseID       string `json:"response_id"`
-	RequestID        string `json:"request_id"`
-	AttemptID        string `json:"attempt_id"`
-	ThreadID         string `json:"thread_id"`
-	SourceClass      string `json:"source_class"`
-	InputTokens      *int64 `json:"input_tokens"`
-	OutputTokens     *int64 `json:"output_tokens"`
-	CachedTokens     *int64 `json:"cached_tokens"`
-	CacheWriteTokens *int64 `json:"cache_write_tokens"`
-	ReasoningTokens  *int64 `json:"reasoning_tokens"`
-	TotalTokens      *int64 `json:"total_tokens"`
+	Producer           string `json:"producer"`
+	ProducerVersion    string `json:"producer_version"`
+	Originator         string `json:"originator"`
+	EventName          string `json:"event_name"`
+	EventKind          string `json:"event_kind"`
+	Transport          string `json:"transport"`
+	RecordAt           string `json:"record_at"`
+	ObservedAt         string `json:"observed_at"`
+	Model              string `json:"model"`
+	ResponseID         string `json:"response_id"`
+	RequestID          string `json:"request_id"`
+	AttemptID          string `json:"attempt_id"`
+	ThreadID           string `json:"thread_id"`
+	SourceClass        string `json:"source_class"`
+	InputTokens        *int64 `json:"input_tokens"`
+	OutputTokens       *int64 `json:"output_tokens"`
+	CachedTokens       *int64 `json:"cached_tokens"`
+	CacheWriteTokens   *int64 `json:"cache_write_tokens"`
+	ReasoningTokens    *int64 `json:"reasoning_tokens"`
+	TotalTokens        *int64 `json:"total_tokens"`
+	TotalFromToolField bool   `json:"total_from_tool_field,omitempty"`
 	// Invalid names the first reason the record cannot be metered, such as
 	// a negative or overflowing count. Invalid records are kept as evidence
 	// of delivery but never metered.
@@ -57,6 +58,12 @@ type Record struct {
 // Key is the delivery identity: identical allowlisted content replays to the
 // same key, so a repeated HTTP delivery or import is a no-op.
 func (r Record) Key() string {
+	// Before the Codex alias was recognized this field was absent from the
+	// delivery key. Keep replays of already journaled events idempotent.
+	if r.TotalFromToolField {
+		r.TotalTokens = nil
+		r.TotalFromToolField = false
+	}
 	data, _ := json.Marshal(r)
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
@@ -187,6 +194,16 @@ func Decode(body []byte) ([]Record, error) {
 						*field.target = &v
 					}
 				}
+				// Codex used this alternate name for the service's total in
+				// completion events. Prefer the conventional field if supplied.
+				if record.EventKind == "response.completed" && record.TotalTokens == nil && record.Invalid == "" {
+					if value, present, reason := attributes.count("tool_token_count"); reason != "" {
+						record.Invalid = reason
+					} else if present {
+						record.TotalTokens = &value
+						record.TotalFromToolField = true
+					}
+				}
 				if reason := attributes.overlong; reason != "" && record.Invalid == "" {
 					record.Invalid = reason
 				}
@@ -264,7 +281,7 @@ var allowedKeys = map[string]bool{
 	"model": true, "response.id": true, "response_id": true, "request.id": true, "request_id": true,
 	"attempt": true, "attempt.id": true, "conversation.id": true, "thread.id": true, "source.kind": true,
 	"input_token_count": true, "output_token_count": true, "cached_token_count": true,
-	"cache_write_token_count": true, "reasoning_token_count": true, "total_token_count": true,
+	"cache_write_token_count": true, "reasoning_token_count": true, "total_token_count": true, "tool_token_count": true,
 }
 
 func attributeMap(list []otlpAttribute) attributes {

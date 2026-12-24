@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -167,7 +168,7 @@ func fileTailHash(path string, cursor int64) (string, error) {
 		return "", err
 	}
 	defer file.Close()
-	return tailHash(file, cursor)
+	return tailHash(readset.At(file, "session", path, "tail_anchor"), cursor)
 }
 
 func tailHash(file io.ReaderAt, cursor int64) (string, error) {
@@ -202,6 +203,7 @@ func compressedAnchorsMatch(ctx context.Context, path string, old sourceState) b
 		return false
 	}
 	defer closeInput()
+	input = readset.Reader(input, "session", path, "prefix_verify", "compressed_anchor")
 	length := min(old.cursor, 4096)
 	var head [4096]byte
 	if _, err := io.ReadFull(input, head[:length]); err != nil {

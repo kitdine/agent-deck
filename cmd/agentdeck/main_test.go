@@ -3,23 +3,30 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/spf13/cobra"
+	"modernc.org/sqlite"
 
 	"github.com/kitdine/agent-deck/internal/buildinfo"
 	"github.com/kitdine/agent-deck/internal/credentialvault"
@@ -35,6 +42,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/sessionorigin"
 	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/store/storetest"
 	"github.com/kitdine/agent-deck/internal/usage"
 	"github.com/kitdine/agent-deck/internal/watch"
 )
@@ -1775,7 +1783,13 @@ func TestStateMigrateTextAndJSONUpgradeSchema12(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = database.Exec(ctx, `
+	if _, err = database.Exec(ctx, storetest.CoreSchema42+`
+		DROP TABLE usage_correction_evidence;
+		DROP TABLE usage_replay_pending;
+		ALTER TABLE usage_source_files DROP COLUMN client;
+		ALTER TABLE usage_source_files DROP COLUMN source_kind;
+		ALTER TABLE usage_source_files DROP COLUMN format_id;
+		ALTER TABLE usage_source_files DROP COLUMN adapter_cursor;
 		ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
 		DROP TRIGGER quota_samples_on_session_delete;
 		DROP TRIGGER quota_samples_on_provider_selection;
@@ -1786,7 +1800,7 @@ func TestStateMigrateTextAndJSONUpgradeSchema12(t *testing.T) {
 		database.Close()
 		t.Fatal(err)
 	}
-	rows, err := database.DB.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE 'derived_snapshot_generation_%' OR name LIKE 'usage_partition_%')`)
+	rows, err := database.DB.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE 'derived_snapshot_generation_%' OR name LIKE 'usage_partition_%' OR name LIKE 'serving_revision_%' OR name LIKE 'source_coverage_pending_%')`)
 	if err != nil {
 		database.Close()
 		t.Fatal(err)
@@ -1811,7 +1825,7 @@ func TestStateMigrateTextAndJSONUpgradeSchema12(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err = database.Exec(ctx, "ALTER TABLE usage_source_files DROP COLUMN thread_id; DROP TABLE origin_preferences; DROP TABLE origin_overrides; DROP TABLE origin_mutations; DROP TABLE session_origins; DROP TABLE origin_evidence; DROP TABLE origin_adapter_runs; DROP TRIGGER telemetry_jsonl_retracts_otel; DROP TABLE telemetry_contributions; DROP TABLE telemetry_sessions; DROP TABLE telemetry_observations; DROP TABLE telemetry_journal_cursor; DROP TABLE telemetry_coverage; DROP TABLE usage_derived_invalidations; DROP TABLE usage_derived_partitions; DROP TABLE usage_derived_metadata; DROP TABLE derived_snapshot_generation; DROP TABLE usage_work_signals; DROP TABLE usage_tool_files; DROP TABLE usage_tool_calls; DROP INDEX usage_events_client_session; ALTER TABLE providers DROP COLUMN wrapper_url; ALTER TABLE providers DROP COLUMN wrapper_kind; ALTER TABLE provider_selections DROP COLUMN via_wrapper; ALTER TABLE usage_events DROP COLUMN cache_write_tokens; ALTER TABLE usage_events DROP COLUMN turn_index; ALTER TABLE usage_source_files DROP COLUMN session_started_at; ALTER TABLE usage_source_files DROP COLUMN changed_at; ALTER TABLE usage_sessions DROP COLUMN started_at; ALTER TABLE provider_selections DROP COLUMN prior_keyed; DROP TRIGGER quota_antigravity_samples_on_session_delete; DROP TABLE quota_antigravity_samples; DROP TABLE quota_windows_v2; DROP TABLE quota_envelopes_v2; DROP TABLE quota_alert_notices_v2; DROP TABLE quota_identities; DROP TABLE quota_cycle; DROP TABLE quota_projection_revision; DROP TRIGGER quota_revalidate_selection_insert; DROP TRIGGER quota_revalidate_selection_update; DROP TRIGGER quota_revision_provider_selections_INSERT; DROP TRIGGER quota_revision_provider_selections_UPDATE; DROP TRIGGER quota_revision_provider_selections_DELETE; DROP TRIGGER quota_revalidate_setting_insert; DROP TRIGGER quota_revalidate_setting_update; DROP TRIGGER quota_revision_settings_INSERT; DROP TRIGGER quota_revision_settings_UPDATE; DROP TRIGGER quota_revision_settings_DELETE; DROP TRIGGER quota_revision_usage_session_observations_INSERT; DROP TRIGGER quota_revision_usage_session_observations_UPDATE; DROP TRIGGER quota_revision_usage_session_observations_DELETE; UPDATE schema_metadata SET version=12"); err != nil {
+	if _, err = database.Exec(ctx, "ALTER TABLE usage_source_files DROP COLUMN thread_id; DROP TABLE origin_preferences; DROP TABLE origin_overrides; DROP TABLE origin_mutations; DROP TABLE session_origins; DROP TABLE origin_evidence; DROP TABLE origin_adapter_runs; DROP TABLE telemetry_contributions; DROP TABLE telemetry_sessions; DROP TABLE telemetry_observations; DROP TABLE telemetry_journal_cursor; DROP TABLE telemetry_coverage; DROP TABLE usage_derived_invalidations; DROP TABLE usage_derived_partitions; DROP TABLE usage_derived_metadata; DROP TABLE derived_snapshot_generation; DROP TABLE usage_work_signals; DROP TABLE usage_tool_files; DROP TABLE usage_tool_calls; DROP INDEX usage_events_client_session; ALTER TABLE providers DROP COLUMN wrapper_url; ALTER TABLE providers DROP COLUMN wrapper_kind; ALTER TABLE provider_selections DROP COLUMN via_wrapper; ALTER TABLE usage_events DROP COLUMN cache_write_tokens; ALTER TABLE usage_events DROP COLUMN turn_index; ALTER TABLE usage_source_files DROP COLUMN session_started_at; ALTER TABLE usage_source_files DROP COLUMN changed_at; ALTER TABLE usage_sessions DROP COLUMN started_at; ALTER TABLE provider_selections DROP COLUMN prior_keyed; DROP TRIGGER quota_antigravity_samples_on_session_delete; DROP TABLE quota_antigravity_samples; DROP TABLE quota_windows_v2; DROP TABLE quota_envelopes_v2; DROP TABLE quota_alert_notices_v2; DROP TABLE quota_identities; DROP TABLE quota_cycle; DROP TABLE quota_projection_revision; DROP TRIGGER quota_revalidate_selection_insert; DROP TRIGGER quota_revalidate_selection_update; DROP TRIGGER quota_revision_provider_selections_INSERT; DROP TRIGGER quota_revision_provider_selections_UPDATE; DROP TRIGGER quota_revision_provider_selections_DELETE; DROP TRIGGER quota_revalidate_setting_insert; DROP TRIGGER quota_revalidate_setting_update; DROP TRIGGER quota_revision_settings_INSERT; DROP TRIGGER quota_revision_settings_UPDATE; DROP TRIGGER quota_revision_settings_DELETE; DROP TRIGGER quota_revision_usage_session_observations_INSERT; DROP TRIGGER quota_revision_usage_session_observations_UPDATE; DROP TRIGGER quota_revision_usage_session_observations_DELETE; DROP TABLE source_domain_checkpoints; DROP TABLE domain_coverage_heads; DROP TABLE inventory_runs; DROP TABLE serving_generation; UPDATE schema_metadata SET version=12"); err != nil {
 		database.Close()
 		t.Fatal(err)
 	}
@@ -4604,4 +4618,1283 @@ func checkUsageRoundStream(t *testing.T, name string, version int, terminal stri
 		t.Fatalf("terminals=%d publications=%d", terminals, publications)
 	}
 	saveUsageRoundStream(t, name, stdout.Bytes())
+}
+
+// oldState leaves the databases of the previous release in a new state root,
+// with one provider, one extension and one indexed session.
+func oldState(t *testing.T) string {
+	t.Helper()
+	ctx := t.Context()
+	state := filepath.Join(t.TempDir(), "state")
+	core, err := store.Open(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := store.OpenSessions(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := provider.Service{Store: core, Vault: credentialvault.New(state, machineIdentity)}
+	if _, err := service.Add(ctx, provider.Definition{Name: "p", Endpoint: "https://example.invalid", Multiplier: "1", Clients: []provider.Client{provider.ClientClaude}}, "synthetic-secret"); err != nil {
+		t.Fatal(err)
+	}
+	for db, statement := range map[*store.Store]string{
+		core: `INSERT INTO extensions(id,client,kind,scope,native_id,source_path,capabilities_json,diagnostics_json,fingerprint,updated_at)
+			VALUES('codex:skill:x','codex','skill','user','x','/x','[]','[]','f','2026-12-20T12:00:00Z');
+			INSERT INTO provider_selections(provider_id,client,provider_name_snapshot,endpoint_snapshot,multiplier_snapshot,selected_at)
+			SELECT id,'codex',name,endpoint,'1','2026-12-20T12:00:00Z' FROM providers;` + storetest.CoreSchema42,
+		sessions: `INSERT INTO session_sources(source_path,identity,cursor,size,modified_at,prefix_hash,priority,parser_version,scanned_at)
+			VALUES('/s1','i',1,1,0,'h',0,1,'2026-12-20T12:00:00Z');
+			INSERT INTO session_metadata(source_path,client,session_id,parser_version,first_at,last_at)
+			VALUES('/s1','codex','s1',1,'2026-12-20T12:00:00Z','2026-12-20T12:00:00Z');` + storetest.SessionStorage1,
+	} {
+		if _, err := db.DB.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return state
+}
+
+func copyState(t *testing.T, from string) string {
+	t.Helper()
+	if err := store.CloseReadPools(); err != nil {
+		t.Fatal(err)
+	}
+	to := filepath.Join(t.TempDir(), "state")
+	if err := os.CopyFS(to, os.DirFS(from)); err != nil {
+		t.Fatal(err)
+	}
+	err := filepath.WalkDir(to, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		mode := os.FileMode(0o600)
+		if entry.IsDir() {
+			mode = 0o700
+		}
+		return os.Chmod(path, mode)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return to
+}
+
+// currentState is a copy of an older state after its upgrade.
+func currentState(t *testing.T, from string) string {
+	t.Helper()
+	state := copyState(t, from)
+	if err := store.MigrateState(t.Context(), state); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+// indexWithoutCore is what older versions leave when a session command is the
+// first one to run: their session index and no core.
+func indexWithoutCore(t *testing.T) string {
+	t.Helper()
+	state := filepath.Join(t.TempDir(), "state")
+	if err := run([]string{"--state-dir", state, "session", "list"}, bytes.NewReader(nil), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	execState(t, state, "sessions.sqlite3", storetest.SessionStorage1)
+	if got := stateVersions(t, state); got != [3]int{-1, -1, 1} {
+		t.Fatalf("state versions %v", got)
+	}
+	return state
+}
+
+// stateVersions is core schema, core storage and session storage; -1 stands
+// for an absent database.
+func stateVersions(t *testing.T, state string) (versions [3]int) {
+	t.Helper()
+	if err := store.CloseReadPools(); err != nil {
+		t.Fatal(err)
+	}
+	for i, query := range [][2]string{{"agentdeck.sqlite3", "SELECT version FROM schema_metadata"},
+		{"agentdeck.sqlite3", "SELECT schema_version FROM serving_generation"}, {"sessions.sqlite3", "SELECT schema_version FROM serving_generation"}} {
+		path := filepath.Join(state, query[0])
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			versions[i] = -1
+			continue
+		}
+		db, err := sql.Open("sqlite", "file:"+path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(db.QueryRow(query[1]).Scan(&versions[i]), db.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return versions
+}
+
+// stateContents is a digest of the rows of every table in both databases. A
+// command that writes without an upgrade leaves the versions as they were.
+func stateContents(t *testing.T, state string) map[string]string {
+	t.Helper()
+	if err := store.CloseReadPools(); err != nil {
+		t.Fatal(err)
+	}
+	contents := map[string]string{}
+	for _, name := range []string{"agentdeck.sqlite3", "sessions.sqlite3"} {
+		path := filepath.Join(state, name)
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		db, err := sql.Open("sqlite", "file:"+path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		query := func(statement string, args ...any) (values []string) {
+			rows, err := db.Query(statement, args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var value string
+				if err := rows.Scan(&value); err != nil {
+					t.Fatal(err)
+				}
+				values = append(values, value)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			return values
+		}
+		contents[name] = strings.Join(query(`SELECT coalesce(sql,name) FROM sqlite_master ORDER BY 1`), "\n")
+		for _, table := range query(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`) {
+			columns := query(`SELECT 'quote("'||name||'")' FROM pragma_table_info(?)`, table)
+			rows := query(`SELECT ` + strings.Join(columns, "||','||") + ` FROM "` + table + `" ORDER BY 1`)
+			contents[name+" "+table] = strings.Join(rows, "\n")
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return contents
+}
+
+// changedTables names what differs between two results of stateContents.
+func changedTables(before, after map[string]string) (names []string) {
+	for name, rows := range before {
+		if got, ok := after[name]; !ok || got != rows {
+			names = append(names, name)
+		}
+	}
+	for name := range after {
+		if _, ok := before[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func execState(t *testing.T, state, name, statement string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(state, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(statement); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Every command either leaves an older pair of databases alone or upgrades
+// both, and it upgrades only once its input is accepted and it is about to
+// write. The table covers the whole command tree.
+func TestOnlyWritingCommandsUpgradeOldState(t *testing.T) {
+	home := t.TempDir()
+	withTestHome(t, home)
+	t.Setenv("SHELL", "/bin/zsh")
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.Mkdir(filepath.Join(home, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file := func(name, contents string) string {
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	badJSON := file("bad.json", "{")
+	incomplete := file("incomplete.json", `[{"model":"m"}]`)
+	override := file("override.json", `[{"model":"m","provider":"openai","source_url":"https://example.com/p","effective_from":"2026-12-01T00:00:00Z","prices":{"input":"1"}}]`)
+	otel := file("otel.json", `{"resourceLogs":[]}`)
+	archive := filepath.Join(t.TempDir(), "restored")
+	const keep, upgrade, ok, fails = false, true, false, true
+	const add = " --endpoint https://api.example.com --clients codex"
+	// What oldState has stored for "p", and the same with other metadata.
+	const same, other = " --endpoint https://example.invalid --clients claude", " --endpoint https://other.invalid --clients claude"
+	cases := []struct {
+		upgrades, fails bool
+		args, stdin     string
+	}{
+		{keep, ok, "", ""}, {keep, ok, "--version", ""}, {keep, ok, "version", ""}, {keep, ok, "help", ""}, {keep, ok, "--help", ""},
+		{keep, ok, "usage stats --help", ""}, {keep, ok, "completion zsh", ""}, {keep, fails, "completion tcsh", ""}, {keep, ok, "shell-init zsh", ""},
+		{keep, fails, "nonsense", ""}, {keep, fails, "provider remove", ""}, {keep, fails, "usage scan --nonsense", ""},
+
+		{keep, ok, "provider list", ""}, {keep, ok, "provider current", ""}, {keep, ok, "provider status", ""}, {keep, ok, "provider show p", ""},
+		{keep, fails, "provider add q" + add + " --multiplier many", "secret\n"}, {keep, fails, "provider add official" + add, "secret\n"},
+		{keep, fails, "provider add q --endpoint https://api.example.com --clients other", "secret\n"}, {keep, fails, "provider add q --clients codex", "secret\n"},
+		{upgrade, ok, "provider add q" + add, "secret\n"}, {keep, fails, "provider add q" + add, ""}, {keep, fails, "provider add q" + add, "  \n"},
+		{keep, ok, "provider add p" + same, ""}, {keep, fails, "provider add p" + other, "secret\n"}, {upgrade, ok, "provider add p --credential w" + other, "secret\n"},
+		{keep, fails, "provider update p", ""}, {keep, fails, "provider update p --endpoint nonsense", ""}, {keep, fails, "provider update q --multiplier 2", ""},
+		{keep, fails, "provider update p --credential w --multiplier 2", ""}, {upgrade, ok, "provider update p --multiplier 2", ""},
+		{keep, fails, "provider set-wrapper p", ""}, {keep, fails, "provider set-wrapper p --url nonsense", ""}, {keep, fails, "provider set-wrapper q --clear", ""},
+		{upgrade, ok, "provider set-wrapper p --url https://127.0.0.1:8788", ""}, {keep, ok, "provider set-wrapper official --clear", ""},
+		{upgrade, ok, "provider set-wrapper official --url https://127.0.0.1:8788", ""},
+		{keep, fails, "provider use official --credential c", ""}, {keep, fails, "provider use p --client other", ""}, {keep, fails, "provider use q", ""},
+		{keep, fails, "provider use p --client codex", ""}, {keep, fails, "provider use p --client claude --via", ""}, {keep, fails, "provider use p --client claude --credential w", ""},
+		{upgrade, ok, "provider use p --client claude --no-shell-setup", ""},
+		{keep, fails, "provider remove official", ""}, {keep, fails, "provider remove q", ""}, {upgrade, ok, "provider remove p", ""}, {keep, ok, "provider recover", ""},
+
+		{keep, ok, "credential list", ""}, {keep, fails, "credential list --client other", ""}, {keep, ok, "credential show p", ""},
+		{keep, fails, "credential add p --credential w --endpoint nonsense --clients codex", "secret\n"}, {upgrade, ok, "credential add p --credential w" + add, "secret\n"},
+		{keep, fails, "credential add q" + add, "secret\n"}, {keep, fails, "credential add p --credential w" + add, ""}, {keep, ok, "credential add p" + same, ""},
+		{keep, fails, "credential add p" + other, "secret\n"},
+		{keep, fails, "credential update p", ""}, {keep, fails, "credential update p --credential w --multiplier 2", ""}, {upgrade, ok, "credential update p --multiplier 2", ""},
+		{keep, fails, "credential update p --rotate", ""}, {upgrade, ok, "credential update p --rotate", "other\n"},
+		{keep, fails, "credential remove p --credential w", ""}, {upgrade, ok, "credential remove p", ""},
+
+		{keep, ok, "usage hook status", ""}, {keep, ok, "usage hook setup", ""}, {keep, ok, "usage hook remove", ""},
+		{keep, ok, "usage hook event codex", ""}, {keep, ok, "usage hook event codex", "{"}, {keep, fails, "usage hook event other", ""},
+		{keep, ok, "usage hook event codex", `{"session_id":"s1","hook_event_name":"SessionStart","source":"compact","transcript_path":"/s1"}`},
+		{keep, ok, "usage hook event claude", `{"session_id":"s1","hook_event_name":"ConfigChange","source":"user_settings","file_path":"/elsewhere"}`},
+		{keep, ok, "usage hook event claude", `{"session_id":"s1","hook_event_name":"Stop"}`},
+		{upgrade, ok, "usage hook event claude", `{"session_id":"s1","hook_event_name":"SessionEnd"}`},
+		{keep, ok, "usage summary --no-scan", ""}, {keep, fails, "usage summary yearly", ""}, {upgrade, ok, "usage summary", ""},
+		{keep, ok, "usage stats --no-scan", ""}, {keep, fails, "usage stats --interactive --format json", ""}, {keep, fails, "usage stats --interactive", ""},
+		{keep, fails, "usage stats --client other", ""}, {keep, fails, "usage stats --period never", ""}, {keep, fails, "usage stats --from 2026-12-01", ""},
+		{keep, fails, "usage stats --group-by never", ""}, {upgrade, ok, "usage stats", ""},
+		{keep, fails, "usage signals --kind other", ""}, {keep, fails, "usage signals --activity other", ""}, {upgrade, ok, "usage signals", ""},
+		{keep, ok, "usage sessions", ""}, {keep, ok, "usage diagnose", ""}, {upgrade, ok, "usage scan", ""}, {upgrade, ok, "usage rebuild", ""},
+		{keep, fails, "scan --scope other", ""}, {upgrade, ok, "scan", ""}, {upgrade, ok, "scan --format ndjson", ""},
+
+		{keep, ok, "price list", ""}, {keep, fails, "price list --at never", ""}, {keep, ok, "price history", ""}, {keep, ok, "price status", ""},
+		{keep, fails, "price override --file " + badJSON, ""}, {keep, fails, "price override --file " + incomplete, ""}, {upgrade, ok, "price override --file " + override, ""},
+		// The failed update itself is recorded for "price status".
+		{upgrade, fails, "price update --file " + badJSON, ""},
+
+		{keep, ok, "session", ""}, {keep, fails, "session --interactive", ""}, {keep, ok, "session list", ""}, {keep, fails, "session list --client other", ""},
+		{keep, ok, "session search s1", ""}, {keep, ok, "session show s1", ""}, {keep, ok, "session show s1 --activity", ""}, {keep, ok, "session show s1 --tokens", ""},
+		{keep, fails, "session show s1 --interactive", ""}, {keep, fails, "session show s2", ""},
+		{keep, ok, "session classify s1", ""}, {keep, ok, "session classify list", ""}, {keep, fails, "session classify s1 --set other", ""}, {keep, fails, "session classify s2 --set work", ""},
+		{upgrade, ok, "session classify s1 --set work", ""}, {keep, fails, "session classify s1 --clear", ""}, {upgrade, ok, "session classify s1 --client codex --clear", ""},
+		{keep, fails, "session classify s1 --set work --expected-revision 7", ""}, {keep, fails, "session classify s1 --client codex --clear --expected-revision 7", ""},
+		{keep, ok, "session scope get", ""}, {keep, fails, "session scope set other", ""}, {upgrade, ok, "session scope set all", ""}, {keep, fails, "session scope set all --expected-revision 7", ""},
+		{keep, ok, "session origin-source status", ""}, {keep, ok, "session origin-source set claude-mem --data-dir /tmp/none", ""},
+		{keep, fails, "session origin-source disable other", ""}, {upgrade, ok, "session origin-source disable claude-mem", ""},
+		{keep, fails, "session exclude --kind other --value x", ""}, {upgrade, ok, "session exclude --kind session --value s1", ""},
+		{upgrade, ok, "session scan", ""}, {upgrade, ok, "session rebuild", ""}, {upgrade, ok, "session purge-index", ""},
+
+		{keep, ok, "extension list", ""}, {keep, fails, "extension list --kind other", ""}, {keep, ok, "extension show codex:skill:x", ""}, {keep, ok, "extension doctor", ""},
+		{keep, fails, "extension enable codex:skill:x", ""}, {keep, fails, "extension disable codex:skill:x", ""},
+		{keep, fails, "extension adopt nothing", ""}, {upgrade, ok, "extension adopt codex:skill:x", ""}, {keep, fails, "extension release nothing", ""},
+		{keep, fails, "extension release codex:skill:x", ""}, {upgrade, ok, "extension scan", ""},
+
+		{keep, fails, "backup create", ""}, {keep, ok, "backup create " + filepath.Join(t.TempDir(), "core.adb"), "pass\n"},
+		{keep, ok, "backup create --include-sessions " + filepath.Join(t.TempDir(), "all.adb"), "pass\n"}, {keep, ok, "backup list", ""},
+		{keep, fails, "backup inspect " + badJSON, "pass\n"}, {keep, fails, "backup restore " + archive, "pass\n"},
+
+		{keep, ok, "doctor", ""}, {keep, ok, "shell status zsh", ""}, {keep, ok, "shell setup zsh", ""}, {upgrade, ok, "shell remove zsh", ""}, {keep, ok, "shell env claude", ""},
+		{keep, ok, "telemetry status", ""}, {keep, ok, "telemetry config-preview", ""}, {keep, ok, "telemetry enable", ""}, {keep, fails, "telemetry enable --port 0", ""},
+		{keep, ok, "telemetry disable", ""}, {keep, fails, "telemetry serve", ""}, {keep, fails, "telemetry import " + badJSON, ""}, {upgrade, ok, "telemetry import " + otel, ""},
+		{keep, ok, "quota", ""}, {keep, ok, "quota capture --client claude", "{}"},
+		{keep, fails, "quota sample start --client other --session s1", ""}, {keep, fails, "quota sample start --client codex --session s1", ""},
+		{keep, fails, "quota sample finish --client codex --session s1", ""}, {keep, fails, "quota sample cancel --client codex --session s1", ""},
+
+		{keep, ok, "desktop state-location --format json", ""}, {keep, ok, "desktop snapshot --wire-version 1 --format json", ""}, {keep, fails, "desktop snapshot", ""},
+		{keep, ok, "desktop session-scope --scope all --format json", ""}, {keep, ok, "desktop quota-settings --format json", ""},
+		{keep, fails, "desktop quota-settings --interval never --format json", ""}, {keep, ok, "desktop quota-settings --reading off --format json", ""},
+		{upgrade, ok, "desktop quota-settings --alerts on --format json", ""}, {keep, fails, "desktop quota-statusline enable --format json", ""},
+		{keep, ok, "desktop quota-statusline disable --format json", ""}, {keep, ok, "desktop quota-refresh --format json", ""},
+		{keep, fails, "desktop quota-alerts ack --id nonsense --format json", ""},
+		// A notice of a superseded Claude account, and a current one of Codex.
+		{keep, ok, "desktop quota-alerts ack --id qa2.eyJjIjoiY2xhdWRlIiwidyI6ImZpdmVfaG91ciIsImsiOiJ0aHJlc2hvbGQiLCJ0Ijo4MCwiaSI6MTcwMDAwMDAwMCwiZyI6NX0 --format json", ""},
+		{upgrade, ok, "desktop quota-alerts ack --id qa2.eyJjIjoiY29kZXgiLCJ3IjoiY29kZXgiLCJrIjoidGhyZXNob2xkIiwidCI6ODAsImkiOjE3MDAwMDAwMDAsImciOjB9 --format json", ""},
+		{upgrade, ok, "desktop refresh-indexes --format json", ""},
+		{keep, fails, "desktop bootstrap --format json", ""}, {upgrade, ok, "desktop bootstrap --format ndjson", ""},
+
+		{upgrade, ok, "state migrate", ""}, {keep, fails, "run other -- x", ""}, {keep, fails, "run claude -- x", ""}, {upgrade, ok, "run codex -- x", ""},
+		{keep, fails, "watch --domains other", ""}, {keep, fails, "watch --format json", ""},
+	}
+	uncovered := map[string]string{
+		"agentdeck install register":   "it touches only the receipt and the ownership lock",
+		"agentdeck install claim":      "it touches only the receipt and the ownership lock",
+		"agentdeck install unregister": "it touches only the receipt and the ownership lock",
+		"agentdeck scan-worker":        "it serves until its last client leaves; see TestScanWorkerUpgradesOldState",
+		// The build tag pricingacceptance adds these.
+		"agentdeck acceptance seed-freshness": "it seeds a new state in its isolated home",
+		"agentdeck acceptance seed-pricing":   "it seeds a new state in its isolated home",
+		"agentdeck acceptance price-update":   "it runs in the isolated home that its seed filled",
+		"agentdeck acceptance set-clock":      "it writes a clock file and opens no state",
+	}
+	covered := map[string]bool{}
+	for _, tc := range cases {
+		if command, _, err := newRootCommand(bytes.NewReader(nil), io.Discard).Find(strings.Fields(tc.args)); err == nil {
+			covered[command.CommandPath()] = true
+		}
+	}
+	t.Run("command tree", func(t *testing.T) {
+		var walk func(*cobra.Command)
+		walk = func(command *cobra.Command) {
+			path := command.CommandPath()
+			if command.Runnable() && covered[path] == (uncovered[path] != "") {
+				t.Errorf("%s belongs either in the table or, with a reason, beside it", path)
+			}
+			for _, child := range command.Commands() {
+				walk(child)
+			}
+		}
+		walk(newRootCommand(bytes.NewReader(nil), io.Discard))
+	})
+	template := oldState(t)
+	old := stateContents(t, copyState(t, template))
+	upgraded := stateContents(t, currentState(t, template))
+	for i, tc := range cases {
+		t.Run(fmt.Sprintf("%d %s", i, tc.args), func(t *testing.T) {
+			state := copyState(t, template)
+			var out bytes.Buffer
+			runErr := run(append([]string{"--state-dir", state}, strings.Fields(tc.args)...), strings.NewReader(tc.stdin), &out)
+			if tc.upgrades {
+				waitForDetachedScanCleanup(t, state)
+			}
+			if (runErr != nil) != tc.fails {
+				t.Errorf("error %v, want one: %t\n%s", runErr, tc.fails, out.String())
+			}
+			want := [3]int{42, 1, 1}
+			if tc.upgrades {
+				want = [3]int{44, 2, 2}
+				if strings.HasPrefix(tc.args, "session purge-index") {
+					want[2] = -1
+				}
+			}
+			if got := stateVersions(t, state); got != want {
+				t.Errorf("state versions %v, want %v: %v\n%s", got, want, runErr, out.String())
+			}
+			if tc.upgrades {
+				// Upgrading is all that "state migrate" is for.
+				if tc.args != "state migrate" && changedTables(upgraded, stateContents(t, state)) == nil {
+					t.Error("the command upgraded the state and then wrote nothing")
+				}
+			} else if changed := changedTables(old, stateContents(t, state)); changed != nil {
+				t.Errorf("the command wrote older state without upgrading it: %v", changed)
+			}
+		})
+	}
+	// No command creates a current core beside an older index.
+	alone := indexWithoutCore(t)
+	for i, tc := range cases {
+		t.Run(fmt.Sprintf("index without a core %d %s", i, tc.args), func(t *testing.T) {
+			state := copyState(t, alone)
+			var out bytes.Buffer
+			err := run(append([]string{"--state-dir", state}, strings.Fields(tc.args)...), strings.NewReader(tc.stdin), &out)
+			if tc.upgrades {
+				waitForDetachedScanCleanup(t, state)
+			}
+			got := stateVersions(t, state)
+			if purged := strings.HasPrefix(tc.args, "session purge-index") && got == [3]int{44, 2, -1}; !purged && got != [3]int{44, 2, 2} && got != [3]int{-1, -1, 1} {
+				t.Errorf("state versions %v: %v\n%s", got, err, out.String())
+			}
+		})
+	}
+}
+
+// A request that finds its result in place answers from the older state, and
+// it answers what it would answer after an upgrade.
+func TestRepeatedRequestsLeaveOldStateAlone(t *testing.T) {
+	home := t.TempDir()
+	withTestHome(t, home)
+	withFakeQuotaRefresh(t, 40)
+	t.Setenv("SHELL", "/bin/zsh")
+	if err := os.Mkdir(filepath.Join(home, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const codexNotice = "qa2.eyJjIjoiY29kZXgiLCJ3IjoiY29kZXgiLCJrIjoidGhyZXNob2xkIiwidCI6ODAsImkiOjE3MDAwMDAwMDAsImciOjB9"
+	repeated := []string{
+		"provider set-wrapper official --url https://127.0.0.1:8788 --kind headroom",
+		"shell remove zsh",
+		"session exclude --kind session --value s9",
+		"session exclude --kind path --value /elsewhere",
+		"session scope set all --request-id r1",
+		"session classify s1 --set work --request-id r2",
+		"session classify s1 --client codex --clear --request-id r3",
+		"desktop quota-alerts ack --id " + codexNotice + " --format json",
+		"desktop quota-settings --reading on --format json",
+		"desktop quota-statusline enable --format json",
+		"quota sample start --client codex --session s1",
+	}
+	done := currentState(t, oldState(t))
+	execState(t, done, "agentdeck.sqlite3", `INSERT INTO usage_sessions(client,session_id,first_at,last_at) VALUES('codex','s1','2026-12-20T12:00:00Z','2026-12-20T12:00:00Z');
+		INSERT INTO provider_selections(client,provider_name_snapshot,endpoint_snapshot,multiplier_snapshot,selected_at) VALUES('codex','official','','1','2026-12-20T13:00:00Z')`)
+	answer := func(t *testing.T, state, args string) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := run(append([]string{"--state-dir", state}, strings.Fields(args)...), bytes.NewReader(nil), &out); err != nil {
+			t.Fatalf("%s: %v\n%s", args, err, out.String())
+		}
+		return regexp.MustCompile(`"generated_at":"[^"]*"`).ReplaceAllString(out.String(), "")
+	}
+	for _, args := range repeated {
+		answer(t, done, args)
+	}
+	want := map[string]string{}
+	for _, args := range repeated {
+		want[args] = answer(t, done, args)
+	}
+	// The status line names this very root, so it is turned back in place.
+	if err := store.CloseReadPools(); err != nil {
+		t.Fatal(err)
+	}
+	execState(t, done, "agentdeck.sqlite3", storetest.CoreSchema42)
+	execState(t, done, "sessions.sqlite3", storetest.SessionStorage1)
+	before := stateContents(t, done)
+	for _, args := range repeated {
+		t.Run(args, func(t *testing.T) {
+			got := answer(t, done, args)
+			if versions, changed := stateVersions(t, done), changedTables(before, stateContents(t, done)); versions != [3]int{42, 1, 1} || changed != nil {
+				t.Fatalf("a repeated request wrote older state: %v, %v", versions, changed)
+			}
+			if got != want[args] {
+				t.Fatalf("older state answers\n%s\ncurrent state answers\n%s", got, want[args])
+			}
+		})
+	}
+	// A route of a replaced executable is not in place: it is installed anew.
+	executable := quotaExecutable
+	t.Cleanup(func() { quotaExecutable = executable })
+	quotaExecutable = func() (string, error) { return "/new/agentdeck", nil }
+	answer(t, done, "desktop quota-statusline enable --format json")
+	if versions := stateVersions(t, done); versions != [3]int{44, 2, 2} || !strings.Contains(claudeStatusLineCommand(t, home), "/new/agentdeck") {
+		t.Fatalf("state versions %v, status line %q", versions, claudeStatusLineCommand(t, home))
+	}
+}
+
+// What a command found on older state is checked again after the upgrade.
+func TestAcceptedRequestIsCheckedAgainAfterTheUpgrade(t *testing.T) {
+	withTestHome(t, t.TempDir())
+	state := copyState(t, oldState(t))
+	add := func(endpoint string, stdin io.Reader) error {
+		return run([]string{"--state-dir", state, "provider", "add", "q", "--endpoint", endpoint, "--clients", "codex"}, stdin, io.Discard)
+	}
+	// Another program adds the same provider while this one asks for the value.
+	asked := 0
+	err := add("https://late.invalid", readerFunc(func(data []byte) (int, error) {
+		if asked++; asked == 1 {
+			if err := add("https://early.invalid", strings.NewReader("early\n")); err != nil {
+				t.Error(err)
+			}
+		}
+		return copy(data, "late\n"), io.EOF
+	}))
+	if !errors.Is(err, provider.ErrInvalidProvider) || asked != 1 {
+		t.Fatalf("asked %d times: %v", asked, err)
+	}
+	var out bytes.Buffer
+	if err := run([]string{"--state-dir", state, "--format", "json", "credential", "show", "q"}, bytes.NewReader(nil), &out); err != nil || !strings.Contains(out.String(), "https://early.invalid") {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(data []byte) (int, error) { return f(data) }
+
+// A command without a write creates no database either.
+func TestCommandsWithoutAWriteOpenNoDatabase(t *testing.T) {
+	withTestHome(t, t.TempDir())
+	for _, args := range []string{"", "--version", "version", "help", "--help", "completion zsh", "usage hook event codex", "usage hook setup", "usage hook status",
+		"usage hook remove", "telemetry enable", "telemetry disable", "session origin-source set claude-mem --data-dir /tmp/none", "usage stats --client other",
+		"provider set-wrapper p", "backup create"} {
+		state := filepath.Join(t.TempDir(), "state")
+		_ = run(append([]string{"--state-dir", state}, strings.Fields(args)...), bytes.NewReader(nil), io.Discard)
+		if got := stateVersions(t, state); got != [3]int{-1, -1, -1} {
+			t.Errorf("%q created databases: %v", args, got)
+		}
+	}
+}
+
+// What the older layout holds is still what a query answers.
+func TestQueriesReadOldStateAsItIs(t *testing.T) {
+	withTestHome(t, t.TempDir())
+	template := oldState(t)
+	for args, want := range map[string]string{
+		"provider list": "custom", "credential list": "https://example.invalid", "extension list": "codex:skill:x", "session list --session-scope all": "s1", "session show s1": "s1",
+		"session list --session-scope all --format json": `"session_id":"s1"`, "session classify s1": "s1",
+	} {
+		var out bytes.Buffer
+		if err := run(append([]string{"--state-dir", template}, strings.Fields(args)...), bytes.NewReader(nil), &out); err != nil || !strings.Contains(out.String(), want) {
+			t.Errorf("%s: %v\n%s", args, err, out.String())
+		}
+	}
+	// An index that was never created is an empty one, and stays absent.
+	state := copyState(t, template)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(filepath.Join(state, "sessions.sqlite3"+suffix)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	for args, want := range map[string]string{"session list --format json": `"data":[]`, "session search x --format json": `"data":[]`} {
+		var out bytes.Buffer
+		if err := run(append([]string{"--state-dir", state}, strings.Fields(args)...), bytes.NewReader(nil), &out); err != nil || !strings.Contains(out.String(), want) {
+			t.Errorf("%s without an index: %v\n%s", args, err, out.String())
+		}
+	}
+	if got := stateVersions(t, state); got != [3]int{42, 1, -1} {
+		t.Fatalf("state versions %v", got)
+	}
+}
+
+// A pair with a damaged or newer database is refused as a whole. The way out
+// for the session index is to purge it.
+func TestWritersRefuseAPairThatCannotBeUpgraded(t *testing.T) {
+	withTestHome(t, t.TempDir())
+	template := oldState(t)
+	for name, tc := range map[string]struct {
+		database, statement string
+		purge               bool
+	}{
+		"newer sessions":               {"sessions.sqlite3", `UPDATE serving_generation SET schema_version=3`, true},
+		"sessions without the version": {"sessions.sqlite3", `DELETE FROM serving_generation`, true},
+		"newer core":                   {"agentdeck.sqlite3", `UPDATE schema_metadata SET version=99`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := copyState(t, template)
+			execState(t, state, tc.database, tc.statement)
+			contents := func() (all string) {
+				if err := store.CloseReadPools(); err != nil {
+					t.Fatal(err)
+				}
+				for _, name := range []string{"agentdeck.sqlite3", "sessions.sqlite3"} {
+					data, err := os.ReadFile(filepath.Join(state, name))
+					if err != nil {
+						t.Fatal(err)
+					}
+					all += fmt.Sprintf("%x ", sha256.Sum256(data))
+				}
+				return all
+			}
+			before := contents()
+			for _, args := range []string{"state migrate", "provider update p --multiplier 2", "usage scan", "session scan", "session rebuild", "session exclude --kind session --value s1",
+				"usage summary", "watch --domains usage", "watch", "desktop refresh-indexes --format json"} {
+				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+				var out bytes.Buffer
+				command := newRootCommand(bytes.NewReader(nil), &out)
+				command.SetContext(ctx)
+				command.SetArgs(append([]string{"--state-dir", state}, strings.Fields(args)...))
+				err := command.Execute()
+				if err == nil || ctx.Err() != nil || errorExitCode(err) != 1 || out.Len() != 0 {
+					t.Errorf("%s: %v, %v\n%s", args, err, ctx.Err(), out.String())
+				}
+				cancel()
+				if contents() != before {
+					t.Fatalf("%s changed a refused pair", args)
+				}
+			}
+			err := run([]string{"--state-dir", state, "session", "purge-index"}, bytes.NewReader(nil), io.Discard)
+			if (err == nil) != tc.purge {
+				t.Fatalf("purge: %v", err)
+			}
+			if tc.purge && stateVersions(t, state) != [3]int{44, 2, -1} {
+				t.Fatalf("state versions after the purge: %v", stateVersions(t, state))
+			}
+			if !tc.purge && contents() != before {
+				t.Fatal("the purge changed a refused pair")
+			}
+		})
+	}
+	t.Run("current core", func(t *testing.T) {
+		state := copyState(t, template)
+		if err := run([]string{"--state-dir", state, "state", "migrate"}, bytes.NewReader(nil), io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		execState(t, state, "sessions.sqlite3", `UPDATE serving_generation SET schema_version=3`)
+		if err := run([]string{"--state-dir", state, "state", "migrate"}, bytes.NewReader(nil), io.Discard); !errors.Is(err, store.ErrSchemaAhead) {
+			t.Fatalf("reported success beside a newer index: %v", err)
+		}
+	})
+}
+
+// "watch --domains usage" upgrades older state once, before its first round.
+// It touches the session database at no other time.
+func TestUsageOnlyWatchUpgradesOnceAndThenLeavesTheSessionsAlone(t *testing.T) {
+	if runsInterruptedHook(t) {
+		return
+	}
+	home := t.TempDir()
+	withTestHome(t, home)
+	watchRounds := func(t *testing.T, state string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		rounds := 0
+		command := newRootCommand(bytes.NewReader(nil), writerFunc(func(data []byte) (int, error) {
+			// Another transcript makes the next round scan again.
+			rounds++
+			if rounds == 3 {
+				cancel()
+			}
+			path := filepath.Join(home, ".codex", "sessions", "2026", "12", "20", fmt.Sprintf("rollout-%d-%d.jsonl", time.Now().UnixNano(), rounds))
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				return 0, err
+			}
+			return len(data), os.WriteFile(path, []byte(fmt.Sprintf(`{"timestamp":"2026-12-20T12:00:00Z","type":"session_meta","payload":{"id":"w%d"}}`+"\n", rounds)), 0o600)
+		}))
+		command.SetContext(ctx)
+		command.SetArgs([]string{"--state-dir", state, "--format", "ndjson", "watch", "--domains", "usage", "--interval", "10ms"})
+		if err := command.Execute(); err != nil || rounds < 3 {
+			t.Fatalf("%d rounds: %v", rounds, err)
+		}
+	}
+	type file struct {
+		inode   uint64
+		size    int64
+		changed time.Time
+		read    string
+	}
+	index := func(t *testing.T, state string) map[string]file {
+		t.Helper()
+		if err := store.CloseReadPools(); err != nil {
+			t.Fatal(err)
+		}
+		files := map[string]file{}
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			path := filepath.Join(state, "sessions.sqlite3"+suffix)
+			if info, err := os.Lstat(path); err == nil {
+				read := ""
+				if runtime.GOOS == "darwin" {
+					out, err := exec.Command("/usr/bin/stat", "-f", "%Fa", path).Output()
+					if err != nil {
+						t.Fatal(err)
+					}
+					read = string(out)
+				}
+				files[suffix] = file{info.Sys().(*syscall.Stat_t).Ino, info.Size(), info.ModTime(), read}
+			}
+		}
+		return files
+	}
+	template := oldState(t)
+	current := copyState(t, template)
+	watchRounds(t, current)
+	if got := stateVersions(t, current); got != [3]int{44, 2, 2} {
+		t.Fatalf("state versions after the first watch: %v", got)
+	}
+	contents := func(t *testing.T, state string) (all string) {
+		t.Helper()
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			data, err := os.ReadFile(filepath.Join(state, "sessions.sqlite3"+suffix))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			all += fmt.Sprintf("%x ", sha256.Sum256(data))
+		}
+		return all
+	}
+	untouched := func(t *testing.T, state string) {
+		t.Helper()
+		data := contents(t, state)
+		// A read moves the access time only when it is older than the content.
+		for suffix, file := range index(t, state) {
+			if err := os.Chtimes(filepath.Join(state, "sessions.sqlite3"+suffix), file.changed.Add(-time.Hour), file.changed); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := index(t, state)
+		watchRounds(t, state)
+		if after := index(t, state); len(before) == 0 || !reflect.DeepEqual(after, before) {
+			t.Fatalf("the watch touched the session database: %+v, want %+v", after, before)
+		}
+		if contents(t, state) != data {
+			t.Fatal("the watch changed the session database")
+		}
+	}
+	t.Run("current pair", func(t *testing.T) { untouched(t, copyState(t, current)) })
+	// The upgrade was finished, but its note is still there. The first watch
+	// looks once and removes the note.
+	const leaveNote = `INSERT INTO settings(key,value) VALUES('state.session_storage_upgrade','pending')`
+	for name, change := range map[string]string{"left note": "", "left note beside a newer index": `UPDATE serving_generation SET schema_version=3`} {
+		t.Run(name, func(t *testing.T) {
+			state := copyState(t, current)
+			execState(t, state, "agentdeck.sqlite3", leaveNote)
+			execState(t, state, "sessions.sqlite3", change)
+			watchRounds(t, state)
+			untouched(t, state)
+		})
+	}
+	t.Run("note beside a damaged index", func(t *testing.T) {
+		state := copyState(t, current)
+		execState(t, state, "agentdeck.sqlite3", leaveNote)
+		execState(t, state, "sessions.sqlite3", `DELETE FROM serving_generation`)
+		before := databaseDigests(t, state)
+		var out bytes.Buffer
+		if err := run([]string{"--state-dir", state, "--format", "ndjson", "watch", "--domains", "usage"}, bytes.NewReader(nil), &out); !errors.Is(err, store.ErrSessionStorageRefused) || out.Len() != 0 {
+			t.Fatalf("watched beside an upgrade nobody can confirm: %v\n%s", err, out.String())
+		}
+		if databaseDigests(t, state) != before {
+			t.Fatal("the refused watch changed the state")
+		}
+	})
+	t.Run("half upgrade", func(t *testing.T) {
+		state := copyState(t, template)
+		execState(t, state, "sessions.sqlite3", `CREATE TRIGGER stop BEFORE UPDATE OF schema_version ON serving_generation BEGIN SELECT RAISE(ABORT,'stop'); END`)
+		if err := run([]string{"--state-dir", state, "watch", "--domains", "usage"}, bytes.NewReader(nil), io.Discard); err == nil {
+			t.Fatal("watched half an upgrade")
+		}
+		if got := stateVersions(t, state); got != [3]int{44, 2, 1} {
+			t.Fatalf("state versions %v", got)
+		}
+		if older, err := store.CoreMigrationPending(t.Context(), state); err != nil || !older {
+			t.Fatalf("the core does not tell that half is missing: %t, %v", older, err)
+		}
+	})
+	// There may be no core yet. The watch creates it, and an older index is
+	// upgraded with it, also after another program was ended halfway.
+	t.Run("index without a core", func(t *testing.T) {
+		state := indexWithoutCore(t)
+		watchRounds(t, state)
+		if got := stateVersions(t, state); got != [3]int{44, 2, 2} {
+			t.Fatalf("state versions after the first watch: %v", got)
+		}
+		untouched(t, state)
+	})
+	t.Run("index without a core, interrupted", func(t *testing.T) {
+		state := indexWithoutCore(t)
+		execState(t, state, "sessions.sqlite3", stopHookProcess)
+		interruptHook(t, state, home, `{"session_id":"s1","hook_event_name":"SessionEnd"}`, "claude")
+		watchRounds(t, state)
+		if got := stateVersions(t, state); got != [3]int{44, 2, 2} {
+			t.Fatalf("state versions after the watch: %v", got)
+		}
+		untouched(t, state)
+	})
+	t.Run("empty root", func(t *testing.T) {
+		state := filepath.Join(t.TempDir(), "state")
+		for range 2 {
+			watchRounds(t, state)
+			if got := stateVersions(t, state); got != [3]int{44, 2, -1} {
+				t.Fatalf("state versions %v", got)
+			}
+		}
+	})
+	// The program that upgrades ends inside the session transaction, after
+	// that transaction outgrew the page cache: the log holds its uncommitted
+	// pages, and the files of the index are not the ones they were.
+	for name, checkpoints := range map[string]int{"interrupted small upgrade": 6_000, "interrupted large upgrade": 45_000} {
+		t.Run(name, func(t *testing.T) {
+			state := copyState(t, template)
+			execState(t, state, "sessions.sqlite3", fmt.Sprintf(`INSERT INTO inventory_runs SELECT 'big',epoch,'2026-12-20T12:00:00Z',2,'complete' FROM session_index_generation;
+				INSERT INTO domain_coverage_heads VALUES(1,'big');
+				WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<%d)
+				INSERT INTO source_domain_checkpoints SELECT 'big','/synthetic/'||hex(randomblob(150))||i,'i',10,10,'complete' FROM n;`+stopHookProcess, checkpoints))
+			interruptHook(t, state, home, `{"session_id":"s1","hook_event_name":"SessionEnd"}`, "claude")
+			if info, err := os.Stat(filepath.Join(state, "sessions.sqlite3-wal")); err != nil || info.Size() == 0 {
+				t.Fatalf("the interrupted upgrade left no log: %v", err)
+			}
+			// Reading the version would settle the log, so the watch comes first.
+			watchRounds(t, state)
+			if got := stateVersions(t, state); got != [3]int{44, 2, 2} {
+				t.Fatalf("state versions after the watch: %v", got)
+			}
+			untouched(t, state)
+		})
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(data []byte) (int, error) { return f(data) }
+
+// The archive holds what the state is, the source stays as it is, and a
+// refused restore leaves its target as it was.
+func TestBackupCommandsNeverUpgradeTheirSourceOrTarget(t *testing.T) {
+	withTestHome(t, t.TempDir())
+	template := oldState(t)
+	backupRun := func(state string, args ...string) (string, error) {
+		var out bytes.Buffer
+		err := run(append([]string{"--state-dir", state, "--format", "json", "backup"}, args...), strings.NewReader("pass\n"), &out)
+		return out.String(), err
+	}
+	archive := filepath.Join(t.TempDir(), "old.adb")
+	out, err := backupRun(template, "create", "--include-sessions", archive)
+	if err != nil || !strings.Contains(out, `"agentdeck.sqlite3":42`) || !strings.Contains(out, `"sessions.sqlite3":1`) {
+		t.Fatalf("backup of an old pair: %v\n%s", err, out)
+	}
+	if got := stateVersions(t, template); got != [3]int{42, 1, 1} {
+		t.Fatalf("the backup changed its source: %v", got)
+	}
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := backupRun(target, "restore", archive); err != nil {
+		t.Fatal(err)
+	}
+	if got := stateVersions(t, target); got != [3]int{44, 2, 2} {
+		t.Fatalf("restored state versions %v", got)
+	}
+
+	mixed := copyState(t, target)
+	execState(t, mixed, "sessions.sqlite3", storetest.SessionStorage1)
+	refused := filepath.Join(t.TempDir(), "mixed.adb")
+	if _, err := backupRun(mixed, "create", "--include-sessions", refused); !errors.Is(err, store.ErrMigrationRequired) {
+		t.Fatalf("backup of half an upgrade: %v", err)
+	}
+	if _, err := os.Stat(refused); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused backup left an archive: %v", err)
+	}
+	if got := stateVersions(t, mixed); got != [3]int{44, 2, 1} {
+		t.Fatalf("the refused backup changed its source: %v", got)
+	}
+
+	occupied := copyState(t, template)
+	contents := func() map[string]string {
+		if err := store.CloseReadPools(); err != nil {
+			t.Fatal(err)
+		}
+		files := map[string]string{}
+		err := filepath.WalkDir(occupied, func(path string, entry os.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			files[path] = string(data)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+	before := contents()
+	if _, err := backupRun(occupied, "restore", archive); err == nil {
+		t.Fatal("restored over existing state")
+	}
+	if after := contents(); !reflect.DeepEqual(after, before) {
+		t.Fatal("a refused restore changed its target")
+	}
+}
+
+const hookSession = "hook-session"
+
+// hookFixture is a home with the transcript of one Codex session, and the
+// event Codex sends when that session starts.
+func hookFixture(t *testing.T) (event string) {
+	t.Helper()
+	home := t.TempDir()
+	withTestHome(t, home)
+	transcript := filepath.Join(home, ".codex", "sessions", "2026", "12", "20", "rollout-"+hookSession+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf(`{"session_id":%q,"hook_event_name":"SessionStart","source":"startup","transcript_path":%q}`, hookSession, transcript)
+}
+
+func sendHook(t *testing.T, state, client, event string) {
+	t.Helper()
+	var out, stderr bytes.Buffer
+	command := newRootCommandWithError(strings.NewReader(event), &out, &stderr)
+	command.SetArgs([]string{"--state-dir", state, "usage", "hook", "event", client})
+	if err := command.Execute(); err != nil || out.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("hook: %v, %q, %q", err, out.String(), stderr.String())
+	}
+}
+
+// hookRows is the number of observations and routes of the Hook's session.
+func hookRows(t *testing.T, state string) (rows [2]int) {
+	t.Helper()
+	core, err := store.OpenReadOnly(t.Context(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	if err := core.DB.QueryRow(`SELECT (SELECT count(*) FROM usage_session_observations WHERE session_id=?1),
+		(SELECT count(*) FROM usage_session_routes WHERE session_id=?1 AND provider='p')`, hookSession).Scan(&rows[0], &rows[1]); err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+func databaseDigests(t *testing.T, state string) (all string) {
+	t.Helper()
+	if err := store.CloseReadPools(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"agentdeck.sqlite3", "sessions.sqlite3"} {
+		data, err := os.ReadFile(filepath.Join(state, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		all += fmt.Sprintf("%x ", sha256.Sum256(data))
+	}
+	return all
+}
+
+// leftLocks lists the lock entries below state, including unpublished ones.
+func leftLocks(t *testing.T, state string) (names []string) {
+	t.Helper()
+	for _, pattern := range []string{"*.lock", ".agentdeck-lock-*"} {
+		found, err := filepath.Glob(filepath.Join(state, pattern))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range found {
+			names = append(names, filepath.Base(path))
+		}
+	}
+	return names
+}
+
+// failOnce sends a Hook whose upgrade fails in the session database.
+func failOnce(t *testing.T, state, event string) {
+	t.Helper()
+	execState(t, state, "sessions.sqlite3", stopSessionUpgrade)
+	sendHook(t, state, "codex", event)
+	if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{44, 2, 1} || rows != [2]int{} {
+		t.Fatalf("after the failure: state versions %v, observations and routes %v", got, rows)
+	}
+	if left := leftLocks(t, state); left != nil {
+		t.Fatalf("locks were left: %v", left)
+	}
+	execState(t, state, "sessions.sqlite3", `DROP TRIGGER stop`)
+}
+
+const stopSessionUpgrade = `CREATE TRIGGER stop BEFORE UPDATE OF schema_version ON serving_generation BEGIN SELECT RAISE(ABORT,'stop'); END`
+
+// A Hook that is about to record an event upgrades older state first, because
+// no later scan could restore the provider it observed.
+func TestHookEventUpgradesOldStateFirst(t *testing.T) {
+	event := hookFixture(t)
+	template := oldState(t)
+	halfUpgraded := func(t *testing.T, state string) {
+		if err := run([]string{"--state-dir", state, "state", "migrate"}, bytes.NewReader(nil), io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		execState(t, state, "sessions.sqlite3", storetest.SessionStorage1)
+	}
+	for name, prepare := range map[string]func(*testing.T, string){
+		"old pair":     func(*testing.T, string) {},
+		"old sessions": halfUpgraded,
+		// The upgrade fails after the core was committed. The event is lost,
+		// and the next one finds an upgrade that it can finish.
+		"old pair after a failure":     func(t *testing.T, state string) { failOnce(t, state, event) },
+		"old sessions after a failure": func(t *testing.T, state string) { halfUpgraded(t, state); failOnce(t, state, event) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := copyState(t, template)
+			prepare(t, state)
+			sendHook(t, state, "codex", event)
+			if got := stateVersions(t, state); got != [3]int{44, 2, 2} {
+				t.Fatalf("state versions %v", got)
+			}
+			if got := hookRows(t, state); got != [2]int{1, 1} {
+				t.Fatalf("observations and routes %v", got)
+			}
+			if left := leftLocks(t, state); left != nil {
+				t.Fatalf("locks were left: %v", left)
+			}
+		})
+	}
+	t.Run("index without a core", func(t *testing.T) {
+		state := indexWithoutCore(t)
+		sendHook(t, state, "codex", event)
+		if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{44, 2, 2} || rows[0] != 1 {
+			t.Fatalf("state versions %v, observations and routes %v", got, rows)
+		}
+	})
+}
+
+// The client never learns that its event was not recorded, and neither
+// database changes.
+func TestHookEventLeavesStateItCannotUpgrade(t *testing.T) {
+	event := hookFixture(t)
+	template := oldState(t)
+	for name, tc := range map[string]struct{ database, statement string }{
+		"newer sessions":               {"sessions.sqlite3", `UPDATE serving_generation SET schema_version=3`},
+		"sessions without the version": {"sessions.sqlite3", `DELETE FROM serving_generation`},
+		"sessions without coverage":    {"sessions.sqlite3", `DROP TABLE serving_generation; CREATE TABLE serving_generation(x)`},
+		"newer core":                   {"agentdeck.sqlite3", `UPDATE schema_metadata SET version=99`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := copyState(t, template)
+			execState(t, state, tc.database, tc.statement)
+			before := databaseDigests(t, state)
+			sendHook(t, state, "codex", event)
+			if databaseDigests(t, state) != before {
+				t.Fatal("the hook changed a refused pair")
+			}
+			if left := leftLocks(t, state); left != nil {
+				t.Fatalf("locks were left: %v", left)
+			}
+		})
+	}
+}
+
+// While another program holds the scan lock, a Hook waits for it, but not
+// longer than its limit.
+func TestHookEventWaitsForOtherProgramsWithinItsLimit(t *testing.T) {
+	event := hookFixture(t)
+	template := oldState(t)
+	limits := [2]time.Duration{hookUpgradeWait, hookSessionEndWait}
+	t.Cleanup(func() { hookUpgradeWait, hookSessionEndWait = limits[0], limits[1] })
+	// Codex and Claude end a Hook after 600 seconds, SessionEnd after 1.5.
+	if limits[0] > 5*time.Minute || limits[1] > time.Second {
+		t.Fatalf("limits %v are too close to those of the clients", limits)
+	}
+	hold := func(t *testing.T) (string, func()) {
+		t.Helper()
+		state := copyState(t, template)
+		lock, err := store.AcquireScanLock(t.Context(), state, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release := sync.OnceFunc(func() { _ = lock.Release() })
+		t.Cleanup(release)
+		return state, release
+	}
+	send := func(t *testing.T, state, client, event string) <-chan struct{} {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			command := newRootCommandWithError(strings.NewReader(event), io.Discard, io.Discard)
+			command.SetArgs([]string{"--state-dir", state, "usage", "hook", "event", client})
+			if err := command.Execute(); err != nil {
+				t.Errorf("hook: %v", err)
+			}
+		}()
+		return done
+	}
+	for name, tc := range map[string]struct {
+		limits        [2]time.Duration
+		client, event string
+	}{
+		"session start": {[2]time.Duration{100 * time.Millisecond, time.Hour}, "codex", event},
+		"session end":   {[2]time.Duration{time.Hour, 100 * time.Millisecond}, "claude", `{"session_id":"s1","hook_event_name":"SessionEnd"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hookUpgradeWait, hookSessionEndWait = tc.limits[0], tc.limits[1]
+			state, release := hold(t)
+			before := databaseDigests(t, state)
+			done := send(t, state, tc.client, tc.event)
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				release()
+				<-done
+				t.Fatal("the hook waited beyond its limit")
+			}
+			if databaseDigests(t, state) != before {
+				t.Fatal("the hook wrote without the lock")
+			}
+			if left := leftLocks(t, state); !reflect.DeepEqual(left, []string{"scan.lock"}) {
+				t.Fatalf("locks beside the held one: %v", left)
+			}
+		})
+	}
+	// The state lock is waited for twice: by the upgrade and by the write. A
+	// wait that ignores the limit takes at least the five seconds that every
+	// other command waits, so one fast attempt is proof, however busy the
+	// machine is.
+	for name, from := range map[string]string{"state lock of an old pair": template, "state lock of a current pair": currentState(t, template)} {
+		t.Run(name, func(t *testing.T) {
+			hookUpgradeWait, hookSessionEndWait = time.Hour, 100*time.Millisecond
+			fastest := time.Hour
+			for range 3 {
+				state := copyState(t, from)
+				lock, err := store.AcquireLock(t.Context(), state, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before := databaseDigests(t, state)
+				started := time.Now()
+				<-send(t, state, "claude", `{"session_id":"s1","hook_event_name":"SessionEnd"}`)
+				fastest = min(fastest, time.Since(started))
+				if databaseDigests(t, state) != before {
+					t.Fatal("the hook wrote without the lock")
+				}
+				if left := leftLocks(t, state); !reflect.DeepEqual(left, []string{"state.lock"}) {
+					t.Fatalf("locks beside the held one: %v", left)
+				}
+				if err := lock.Release(); err != nil {
+					t.Fatal(err)
+				}
+				if fastest < 5*time.Second {
+					return
+				}
+			}
+			t.Fatalf("the hook waited %v for the state lock", fastest)
+		})
+	}
+	// The upgrade of this Hook runs out of time, but only because another
+	// program has completed it: the event is stored.
+	t.Run("completed by another program", func(t *testing.T) {
+		hookUpgradeWait = 3 * time.Second
+		state, release := hold(t)
+		done := send(t, state, "codex", event)
+		select {
+		case <-done:
+			t.Fatal("the hook did not wait")
+		case <-time.After(300 * time.Millisecond):
+		}
+		if err := store.MigrateStateLocked(t.Context(), state); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{44, 2, 2} || rows != [2]int{1, 1} {
+			t.Fatalf("state versions %v, observations and routes %v", got, rows)
+		}
+		release()
+	})
+	t.Run("released in time", func(t *testing.T) {
+		hookUpgradeWait = time.Minute
+		state, release := hold(t)
+		done := send(t, state, "codex", event)
+		select {
+		case <-done:
+			t.Fatal("the hook did not wait")
+		case <-time.After(300 * time.Millisecond):
+		}
+		release()
+		<-done
+		if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{44, 2, 2} || rows != [2]int{1, 1} {
+			t.Fatalf("state versions %v, observations and routes %v", got, rows)
+		}
+	})
+}
+
+var registerHookStop = sync.OnceValue(func() error {
+	return sqlite.RegisterScalarFunction("hook_stop", 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+		if os.Getenv("AGENTDECK_TEST_HOOK_STATE") != "" {
+			os.Exit(7)
+		}
+		return int64(0), nil
+	})
+})
+
+// stopHookProcess makes the process of interruptHook end itself inside the
+// transaction that upgrades a database.
+const stopHookProcess = `CREATE TRIGGER stop AFTER UPDATE OF schema_version ON serving_generation BEGIN SELECT hook_stop(); END`
+
+// runsInterruptedHook is the part of a test that runs in that process.
+func runsInterruptedHook(t *testing.T) bool {
+	t.Helper()
+	if err := registerHookStop(); err != nil {
+		t.Fatal(err)
+	}
+	state := os.Getenv("AGENTDECK_TEST_HOOK_STATE")
+	if state != "" {
+		withTestHome(t, os.Getenv("AGENTDECK_TEST_HOOK_HOME"))
+		sendHook(t, state, os.Getenv("AGENTDECK_TEST_HOOK_CLIENT"), os.Getenv("AGENTDECK_TEST_HOOK_EVENT"))
+	}
+	return state != ""
+}
+
+// interruptHook sends a Hook from a process of its own that ends in the
+// middle of the upgrade.
+func interruptHook(t *testing.T, state, home, event, client string) {
+	t.Helper()
+	name, _, _ := strings.Cut(t.Name(), "/")
+	command := exec.Command(os.Args[0], "-test.run=^"+name+"$")
+	command.Env = append(os.Environ(), "AGENTDECK_TEST_HOOK_STATE="+state, "AGENTDECK_TEST_HOOK_HOME="+home, "AGENTDECK_TEST_HOOK_EVENT="+event,
+		"AGENTDECK_TEST_HOOK_CLIENT="+client, "TMPDIR="+t.TempDir())
+	if out, err := command.CombinedOutput(); command.ProcessState == nil || command.ProcessState.ExitCode() != 7 {
+		t.Fatalf("the hook was not interrupted: %v\n%s", err, out)
+	}
+}
+
+// A client that loses patience ends the Hook in the middle of the upgrade.
+// The process here ends itself inside the transaction of either database. The
+// next Hook finishes the upgrade.
+func TestHookEventResumesAnUpgradeTheClientEnded(t *testing.T) {
+	if runsInterruptedHook(t) {
+		return
+	}
+	event := hookFixture(t)
+	home, err := userHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := oldState(t)
+	for database, want := range map[string][3]int{"agentdeck.sqlite3": {42, 1, 1}, "sessions.sqlite3": {44, 2, 1}} {
+		t.Run(database, func(t *testing.T) {
+			state := copyState(t, template)
+			execState(t, state, database, stopHookProcess)
+			interruptHook(t, state, home, event, "codex")
+			// It had no chance to give up its locks. Each names its dead owner.
+			left := leftLocks(t, state)
+			if len(left) == 0 {
+				t.Fatal("the hook held no lock when it was interrupted")
+			}
+			for _, name := range left {
+				if reason, err := store.ClassifyLock(filepath.Join(state, name), nil); err != nil || reason != store.LockReasonReclaimable {
+					t.Fatalf("%s is %q: %v", name, reason, err)
+				}
+			}
+			if got := stateVersions(t, state); got != want {
+				t.Fatalf("state versions after the interruption %v, want %v", got, want)
+			}
+			sendHook(t, state, "codex", event)
+			if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{44, 2, 2} || rows != [2]int{1, 1} {
+				t.Fatalf("state versions %v, observations and routes %v", got, rows)
+			}
+			if left := leftLocks(t, state); left != nil {
+				t.Fatalf("locks were left: %v", left)
+			}
+		})
+	}
+}
+
+func TestScanWorkerUpgradesOldState(t *testing.T) {
+	withTestHome(t, t.TempDir())
+	for name, state := range map[string]string{"old pair": copyState(t, oldState(t)), "index without a core": indexWithoutCore(t)} {
+		t.Run(name, func(t *testing.T) { scanWorkerUpgrades(t, state) })
+	}
+}
+
+func scanWorkerUpgrades(t *testing.T, state string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	command := newRootCommand(bytes.NewReader(nil), io.Discard)
+	command.SetContext(ctx)
+	command.SetArgs([]string{"--state-dir", state, "scan-worker"})
+	go func() { done <- command.Execute() }()
+	deadline := time.Now().Add(time.Minute)
+	for {
+		if pending, err := store.StateMigrationPending(t.Context(), state); err == nil && !pending || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if got := stateVersions(t, state); got != [3]int{44, 2, 2} {
+		t.Fatalf("state versions %v", got)
+	}
 }

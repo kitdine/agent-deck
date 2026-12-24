@@ -131,7 +131,7 @@ func newDesktopCommand(opts *commandOptions) *cobra.Command {
 			if opts.format != "json" {
 				return &inputError{err: errors.New("desktop refresh-indexes requires --format json")}
 			}
-			stateRoot, err := opts.stateRoot()
+			stateRoot, err := opts.upgradedStateRoot(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -249,7 +249,7 @@ func newDesktopBootstrapCommand(opts *commandOptions) *cobra.Command {
 		if opts.format != "ndjson" {
 			return &inputError{err: errors.New("desktop bootstrap requires --format ndjson")}
 		}
-		root, err := opts.stateRoot()
+		root, err := opts.upgradedStateRoot(cmd.Context())
 		if err != nil {
 			return err
 		}

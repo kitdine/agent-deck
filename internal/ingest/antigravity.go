@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/readset"
 	_ "modernc.org/sqlite"
 )
 
@@ -394,7 +395,7 @@ func checkAntigravityFallback(paths platform.AntigravityPaths, source Source) (b
 	if err != nil || !SameGeneration(source, stat) {
 		return false, ErrSourceChanged
 	}
-	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, min(source.Size, 4<<20)), 64<<10)
+	reader := bufio.NewReaderSize(readset.Reader(io.NewSectionReader(f, 0, min(source.Size, 4<<20)), "usage", source.Path, "discovery", "fallback_probe"), 64<<10)
 	for range 32 {
 		line, err := readAntigravityLine(reader)
 		if errors.Is(err, io.EOF) {
@@ -640,7 +641,7 @@ func copyAntigravitySnapshot(paths platform.AntigravityPaths, src Source, target
 	if err != nil {
 		return errAntigravitySummary
 	}
-	_, err = io.CopyN(out, f, src.Size)
+	_, err = io.CopyN(out, readset.Reader(f, "usage", src.Path, "discovery", "summary_snapshot"), src.Size)
 	if errors.Join(err, out.Close()) != nil {
 		return errAntigravitySummary
 	}
@@ -787,10 +788,11 @@ func AntigravityEventKey(id, step string) string {
 }
 
 type AntigravityCapture struct {
-	Cursor   int64
-	Prefix   string
-	Append   bool
-	Conflict bool
+	unknownRecord, pendingRecord bool
+	Cursor                       int64
+	Prefix                       string
+	Append                       bool
+	Conflict                     bool
 	// A failed generation snapshot keeps a checkpoint tied to that observation.
 	RetryGenerations   bool
 	MissingGenerations bool
@@ -1088,7 +1090,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	digest := newPrefixDigest()
 	appendOnly := false
 	if cursor > 0 && cursor <= src.Size && prefix != "" {
-		if _, err = io.CopyN(digest, f, cursor); err != nil {
+		if _, err = io.CopyN(digest, readset.Proof(ctx, f, src.Path, false, "native_prefix"), cursor); err != nil {
 			return AntigravityCapture{}, err
 		}
 		appendOnly = digest.proof().Digest == prefix
@@ -1112,8 +1114,9 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	}
 	// Bound individual native records before decoding; the unresolved suffix
 	// is read again on the next observation without storing raw fragments.
-	reader := bufio.NewReaderSize(measuredAntigravity(io.NewSectionReader(f, cursor, src.Size-cursor), metrics), 64<<10)
+	reader := bufio.NewReaderSize(readset.Body(ctx, measuredAntigravity(io.NewSectionReader(f, cursor, src.Size-cursor), metrics), src.Path, cursor, false, metrics != nil, ""), 64<<10)
 	recognized := appendOnly
+	var unknownRecord, pendingRecord bool
 	torn := 0
 	// Steps are numbered in order. When the lines torn between two numbered
 	// records are exactly the steps missing between them, each torn line held
@@ -1169,6 +1172,9 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 			return AntigravityCapture{}, err
 		}
 		line, err := readAntigravityLine(reader)
+		if errors.Is(err, io.EOF) && len(bytes.Trim(line, " \t\r\n")) != 0 {
+			pendingRecord = true
+		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			return AntigravityCapture{}, err
 		}
@@ -1177,6 +1183,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 			step := r.Step
 			if r.Kind == "" && len(bytes.TrimSpace(line)) != 0 {
 				if json.Valid(line) {
+					unknownRecord = true
 					step = antigravityLineStep(line)
 				} else {
 					// Antigravity can leave a record without its head. Drop
@@ -1191,7 +1198,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 					lastKnown = true
 					if full != nil {
 						var earlier []int64
-						last, earlier = antigravityPrefixTail(f, start)
+						last, earlier = antigravityPrefixTail(readset.At(f, readset.Domain(ctx), src.Path, "torn_lookback"), start)
 						carried = int64(len(earlier))
 						pending += carried
 						pendingAt = append(earlier, pendingAt...)
@@ -1262,7 +1269,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	if finalPrefix == "" {
 		finalPrefix = digest.proof().Digest
 	}
-	return AntigravityCapture{Cursor: cursor, Prefix: finalPrefix, Append: appendOnly, Torn: torn,
+	return AntigravityCapture{unknownRecord: unknownRecord, pendingRecord: pendingRecord, Cursor: cursor, Prefix: finalPrefix, Append: appendOnly, Torn: torn,
 		Recovered: recovered, PreservedPrefix: committed && extends, ProofChange: change, ProofPeer: peer}, nil
 }
 
@@ -1336,7 +1343,7 @@ func antigravityFullSteps(ctx context.Context, paths platform.AntigravityPaths, 
 	if err != nil || !SameGeneration(source, before) || source.Size > antigravityFullLogLimit {
 		return steps
 	}
-	reader := bufio.NewReaderSize(measuredAntigravity(io.NewSectionReader(f, 0, before.Size()), metrics), 64<<10)
+	reader := bufio.NewReaderSize(readset.Body(ctx, measuredAntigravity(io.NewSectionReader(f, 0, before.Size()), metrics), source.Path, 0, false, metrics != nil, "recovery_log"), 64<<10)
 	for {
 		if ctx.Err() != nil {
 			return map[int64]AntigravityRecord{}

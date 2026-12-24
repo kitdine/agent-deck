@@ -257,8 +257,8 @@ func TestSourceIdentityWaitsForSwitchedRepresentation(t *testing.T) {
 		t.Fatalf("a source that switched names was assessed by its name: %q", thread)
 	}
 	removeRollout(t, path+".zst")
-	if thread, assessed := s.assessSourceIdentity(store.UnassessedSource{Path: path, Identity: "1:1"}); !assessed || thread != childThread {
-		t.Fatalf("a removed source kept waiting: %q %t", thread, assessed)
+	if thread, assessed := s.assessSourceIdentity(store.UnassessedSource{Path: path, Identity: "1:1"}); !assessed || thread != "" {
+		t.Fatalf("missing source borrowed an identity from its name: %q %t", thread, assessed)
 	}
 }
 
@@ -357,16 +357,21 @@ func TestUnreadableRolloutBlocksOnlyNewOTelOwnership(t *testing.T) {
 			t.Fatalf("otel events=%d", n)
 		}
 	}
-	// Its facts take the thread in the transaction that publishes them.
+	// A late unproven execution cannot replace an already counted contribution.
 	writeRolloutBytes(t, failed, []byte(rolloutMeta(childThread)+rolloutUsage(childThread, 1, 10, "x")))
 	if _, err := s.Scan(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE state='jsonl_owned'`); n != 2 {
-		t.Fatal("published facts did not take the thread")
-	}
-	if n := identityCount(t, s, `SELECT count(*) FROM usage_events WHERE substr(source_path,1,5)='otel:'`); n != 0 {
-		t.Fatal("thread counted from both")
+	for query, want := range map[string]int{
+		`SELECT count(*) FROM telemetry_observations WHERE state='otel_owned'`:     1,
+		`SELECT count(*) FROM telemetry_observations WHERE state='pending'`:        1,
+		`SELECT count(*) FROM usage_events WHERE substr(source_path,1,5)='otel:'`:  1,
+		`SELECT count(*) FROM usage_events WHERE substr(source_path,1,5)<>'otel:'`: 0,
+		`SELECT count(*) FROM usage_correction_evidence WHERE kind='pending'`:      1,
+	} {
+		if got := identityCount(t, s, query); got != want {
+			t.Fatalf("%s = %d, want %d", query, got, want)
+		}
 	}
 }
 
@@ -822,7 +827,7 @@ func TestUnchangedCoverageAcceptsOnlyTheCurrentParserVersion(t *testing.T) {
 		version int
 		current bool
 	}{
-		"current codex": {"codex", ParserVersion, true}, "current claude": {"claude", ParserVersion, true},
+		"current codex": {"codex", ParserVersion, true}, "current claude": {"claude", currentUsageRevision("claude"), true},
 		"codex without facts": {"codex", 8, false}, "claude without facts": {"claude", 8, false}, "old codex": {"codex", 7, false}, "old claude": {"claude", 7, false},
 		"replayed codex": {"codex", replayParserVersion, false}, "replayed claude": {"claude", replayParserVersion, false},
 	} {
@@ -956,7 +961,7 @@ func TestDanglingLinkKeepsOwnershipUnready(t *testing.T) {
 			if ready, err := s.Store.TelemetrySourceIdentityReady(ctx); err != nil || ready {
 				t.Fatalf("ready=%t err=%v", ready, err)
 			}
-			identityExec(t, s, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash) VALUES(?,'1:1',1,0,'')`, path)
+			identityExec(t, s, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,client,source_kind) VALUES(?,'1:1',1,0,'','codex','transcript')`, path)
 			if _, err := s.PrepareSourceIdentities(ctx); !errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
 				t.Fatalf("prepare err=%v", err)
 			}
