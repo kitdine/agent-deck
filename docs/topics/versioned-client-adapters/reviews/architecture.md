@@ -258,3 +258,34 @@ Completion gate: VERIFIED
 - **VCA-R2-F2、VCA-R2-F3、VCA-R2-F4：维持 CLOSED**。原生执行历史、旧式改写范围、稳定空明文与半行边界仍分别受第 399–403、391–394、221–226 行约束。
 - **VCA-R2-F5、VCA-R2-F6、VCA-R2-F7：维持 CLOSED**。仅存活键枚举与同库 WAL 放行、分库待办、迁移与受信发现分离均保留。
 - **VCA-R1-F1 至 VCA-R1-F9：维持 CLOSED**。本轮无决定回退、跨端串账、删除历史、跳过必要重放或前导记录抢占身份的新增路径。
+
+## Round 5 — 2026-12-24
+
+### 📋 文档评审
+
+📊 综合评分：9/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+- Reviewed state：HEAD `ca21ddf8b1e5038febd121524aec3de21dfc3f14`，`docs/topics/versioned-client-adapters/architecture.md` blob `d214aad44bfb17968d809c0cf5a44dc05a970180`。
+- 起因。`opencode-support` 的设计修订定稿后，本文档需要同步三处：逻辑容器的历史与当前可见性分离、确认缺席后的留存表述、以及由新任务 9a 承接的 OpenCode 一致性交付。Round 4 通过的其余内容未改。
+- 评审者与方法。执笔为 Codex `gpt-6.2-sol`，`high`。评审为 Claude `claude-opus-5-6`，`high`，与执笔不同 harness；该评审者此前评过 `opencode-support` 的设计修订，本轮分两次核对同步差异，第一次 FAIL 8/10，第二次本文档通过。只读，未运行产品测试。
+- 第一次发现及处置。
+  - **SYNC-R1-F3（P3）：CLOSED**。原文仍写事件「脱离并保留」，与已通过的设计冲突。现第 420、504 行写明保留原键和来源，确认缺席只改当前可见性并进入留存。
+  - **SYNC-R1-F2（P2）：CLOSED**，见同轮任务记录。
+  - **SYNC-R1-F1（P2）** 属于 `incremental-ingest` 的回执义务，不在本文档范围。
+- 一致性。本文档与 `incremental-ingest` 的 OpenCode 段和任务 6a、6b 对留存的表述一致；架构里的任务号、依赖图与任务文档一致。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh versioned-client-adapters`、`git diff --check` 均退出 0。
+- 范围限制。未核对 `claude-compact-usage`、I3、`quota-stability` 的文档是否需要同步；未评审任何实现候选。

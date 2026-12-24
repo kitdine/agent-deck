@@ -228,3 +228,33 @@ Completion gate: VERIFIED
 - **VCA-R2-F2、VCA-R2-F3、VCA-R2-F4：维持 CLOSED**。任务 5、7 保留合法剩余表示、旧式改写冲突、空文件与半行的验算。
 - **VCA-R2-F5、VCA-R2-F6、VCA-R2-F7、VCA-R2-F8：维持 CLOSED**。任务 2、3、8、9 保留存活差集、分库事务、嵌套根补列和原生装配顺序。
 - **VCA-R1-F1、VCA-R1-F4 至 VCA-R1-F13：维持 CLOSED**。原决定、身份及去重、重放与识别、两端验证、核心版本联动和同起点语料对照未回退。
+
+## Round 5 — 2026-12-24
+
+### 📋 文档评审
+
+📊 综合评分：9/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+- Reviewed state：HEAD `ca21ddf8b1e5038febd121524aec3de21dfc3f14`，`docs/topics/versioned-client-adapters/tasks.md` blob `01bf5299e922aaf488515e8c355987578e878517`。
+- 起因。同步 `opencode-support` 的设计修订：新增未勾选任务 `9a opencode-conformance`（L2，依赖 9，与 10 并行，11 前完成），任务 11 的依赖与覆盖表随之更新。
+- 评审者与方法。执笔为 Codex `gpt-6.2-sol`，`high`。评审为 Claude `claude-opus-5-6`，`high`，与执笔不同 harness。两次核对，第一次 FAIL 8/10，第二次本文档通过。只读，未运行产品测试。
+- 第一次发现及处置。
+  - **SYNC-R1-F2（P2）：CLOSED**。第一稿把新交付写进已完成并勾选的任务 9。现任务 9 正文与 HEAD 逐字相同，两个勾选保留，新交付全部移入 9a。
+- 9a 的可执行性。范围、依赖、命令可执行；命令里的 `LogicalKey`、`DBSessionInterfaceConformance` 能匹配现有测试。新用例名须含 `OpenCodeContract`，否则命令选不中，实施时照此命名。
+- 证据口径，主控裁定。9a 会改两个生产文件的注释，与任务 10 并行时任务 10 记录的构建不含 9a。交付 9a 时由评审确认这两个生产文件的差异只有注释；确认后任务 10 的对账证据继续有效，否则任务 10 在含 9a 的候选上重跑。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh versioned-client-adapters`、`git diff --check` 均退出 0。
+- 范围限制。未评审任务 9a 的实现，它尚未开始；未核对 `claude-compact-usage`、I3、`quota-stability` 的文档。
