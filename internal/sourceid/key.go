@@ -69,6 +69,9 @@ func PathKey(client Client, kind Kind, logicalPath string) Key {
 // LogicalKey builds a key from opaque locator segments such as a proven
 // database lineage ID and an encoded native session ID. The caller supplies
 // those IDs, keeping user names and directory names out of the locator.
+// OpenCode uses the persistent slot ID L and native session ID. L also
+// qualifies session and message identities across replacements and restores.
+// Physical object evidence never enters these keys.
 func LogicalKey(client Client, kind Kind, segments ...string) (Key, error) {
 	if _, ok := LookupClient(string(client)); !ok {
 		return Key{}, errors.New("unknown client in logical source key")

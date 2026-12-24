@@ -70,6 +70,8 @@ func TestDBSessionInterfaceConformance(t *testing.T) {
 			t.Fatalf("domain manifests lost their member identities: %+v / %+v / %+v", both, sessionOnly, usageOnly)
 		}
 	})
+	// This checks generic segment encoding only. OpenCode keeps the same
+	// locator across replacements (see TestOpenCodeContractSlot).
 	t.Run("SameNativeIDWithDistinctVerifiedLineages", func(t *testing.T) {
 		replacement := logicalKey(t, "beta", "S")
 		if first.Key.Stored != "opencode:db-session:alpha:S" || replacement.Stored != "opencode:db-session:beta:S" ||
