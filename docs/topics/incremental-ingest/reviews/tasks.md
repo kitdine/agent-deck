@@ -412,3 +412,31 @@ Completion gate: VERIFIED
 - 未受影响。任务 6、6a、6b、8 相对上一次核对逐字未变。给 `opencode-support` 任务文档的补丁可原样应用。
 - 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh incremental-ingest`、`git diff --check` 均退出 0。
 - 范围限制。未评审任务 6 的实现候选。未核对 `claude-compact-usage`、I3、`quota-stability` 的文档。
+
+## Round 8 — 2026-12-24
+
+### 📋 文档评审
+
+📊 综合评分：10/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+- Reviewed state：分支 `t3/incremental-ingest-design`，HEAD `5c333d60c873956cc53fb1c7e2e3e9f0ac4ec6ab`，`docs/topics/incremental-ingest/tasks.md` blob `60d1c6c6f1a4185773ea7e9f6d7f29120f79bf59`。
+- 起因。同步核心迁移的装配次序。主控裁定为 `versioned-client-adapters` 42、本专题 `checkpoint-upgrade` 43、`claude-compact-usage` 44、`logical-record-pages` 45，I3 仅在需要新增 DDL 时占 46，`quota-stability` 最后装配，取 47 或 46。Round 7 通过的其余内容未改。
+- 评审者与方法。执笔为 Claude `claude-opus-5-6`，`low`，发现后的措辞由主控按评审给出的替换原文改入。评审为 OpenCode `openai/gpt-6.2-sol`，`low`，独立会话，与执笔不同 harness。只读，未运行产品测试。首次核对 88/100 未通过，修订后复核 100/100。
+- 发现及处置。
+  - **ORDER-R1-F1（P2）：CLOSED**。任务 6a 仍写「I3 原暂列 45」，任务 11 未写明 `quota-stability` 最后装配。两处现与裁定一致。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh incremental-ingest`、`git diff --check` 均退出 0。
+- 范围限制。排号以最终装配时主控核定为准。

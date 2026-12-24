@@ -118,7 +118,7 @@ T2 冷写、普通和分批入口共用 T1 的 `UsageFamily`、`CompareUsage`、
 
 ### 串行迁移
 
-设计基线 core 为 41。主控裁定的当前串行顺序为：`versioned-client-adapters` 四列回填 41→42，`incremental-ingest` 来源写入和覆盖迁移 43，`claude-compact-usage` 请求和来源两表合用 44，`logical-record-pages` 45。`logical-record-pages` 持有唯一的新核心迁移，45 是暂占号，代码用具名常量，版本装配时统一改号。`logical-current-projection` 复用这次迁移的模式，没有额外迁移号。两个任务都不提高会话库版本或 `ServingStorageVersion`。I3 原暂列 45，索引若需要 DDL 则取装配时的下一个号；无 DDL 不占号，I3 先核索引列序、谓词和排序规则，等价则复用。`quota-stability` 的 `QuotaRetentionSchemaVersion` 与 T2 同为 43 的撞号由版本装配统一排定，以实际装配次序为准。每步一个写者，前一步兼容验证后再交接。两库迁移各自幂等，任一中断可重进，未齐不得发布新代。备份恢复核对脱离事实与游标，失效证明重取，拒绝超前库，降级须恢复配套备份。
+设计基线 core 为 41。主控裁定的当前串行顺序为：`versioned-client-adapters` 四列回填 41→42，`incremental-ingest` 来源写入和覆盖迁移 43，`claude-compact-usage` 请求和来源两表合用 44，`logical-record-pages` 45。`logical-record-pages` 持有唯一的新核心迁移，45 是暂占号，代码用具名常量，版本装配时统一改号。`logical-current-projection` 复用这次迁移的模式，没有额外迁移号。两个任务都不提高会话库版本或 `ServingStorageVersion`。I3 先核对索引等价性（列序、谓词和排序规则），仅在需要新增 DDL 时占 46，否则不占号。T7 最后装配：I3 有新增 DDL 时取 47，否则取 46。装配时以主控核定为准。`quota-stability` 分支上的 `QuotaRetentionSchemaVersion` 暂与 T2 同为 43，装配时按此改号。每步一个写者，前一步兼容验证后再交接。两库迁移各自幂等，任一中断可重进，未齐不得发布新代。备份恢复核对脱离事实与游标，失效证明重取，拒绝超前库，降级须恢复配套备份。
 
 依据 e385e969、bff3569f，每个推进版本的成员同步 Go 上限、serving_schema.go、Swift DesktopWire.swift 上限和兼容表、跨端契约、v1 金标、旧库测试及原生验证。T2 任务 2 承担 43 这一步，`logical-record-pages` 承担自己的一步及其版本联动，任务 11 在 T8、`logical-record-pages` 和 I3 后核定组合头，并分别核对 core 与会话库的版本。详见[任务](tasks.md)。
 
@@ -247,7 +247,7 @@ ScopeBoth 等双域终态 → 可派生时最终发布尝试完成 → 写整轮
 
 | 边界及现值 | 允许复用 | 不兼容时 |
 | --- | --- | --- |
-| Go core_schema 与 Swift maximumSupportedCoreSchema 41 | 同版本或两端明确列出的快照前驱，现行含 40→41 | 新写者先迁移旧库；旧 CLI/helper 拒绝超前库，旧 App 拒绝超上限快照。新版本默认拒绝未列前驱，事实或客户范围变化重建，纯索引也须双端明确放行 |
+| Go core_schema 与 Swift maximumSupportedCoreSchema：设计基线 41，T2 `checkpoint-upgrade` 后为 43，`logical-record-pages` 及最终装配的上限随各步核定 | 同版本或 Go 与 Swift 均明确列出的快照前驱。40→41 为保留的历史兼容对；当前 43 不复用旧核心版本快照 | 新写者先迁移旧库；旧 CLI/helper 拒绝超前库，旧 App 拒绝超上限快照。新版本默认拒绝未列前驱，事实或客户范围变化重建，纯索引也须双端明确放行 |
 | ServingStorageVersion / session_schema 1→2 | 旧 App 与旧 helper 仅读旧代 1，新 App 与新 helper 仅使用双库均为 2 的新代；Go、Swift 上限同为 2 | 新读旧先迁移重建，旧读新拒绝；混配 App/helper 不发布。新旧 Widget 只消费自身支持且宿主验证过的同一代公开格式，不支持或缺代时保持既有可用缓存或不可用态，禁止混批和用零覆盖 |
 | CLI/helper 与 worker ProtocolVersion 3 | 同协议且具备相同锁和请求语义 | 变更准入语义时同步升版，旧新双向拒绝接单，排空旧进程后重连，不并行写 |
 | receiptJournalVersion 1（现行基线） | 同布局且状态根匹配，按上述规则恢复。携带 OpenCode 代绑定的布局须经现有版本检查，旧读者不能静默忽略该义务 | 不识别则保留原件拒绝覆盖；先用兼容进程排空旧义务或验证迁移，不得丢掉 CLI 义务 |

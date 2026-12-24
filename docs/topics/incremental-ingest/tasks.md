@@ -51,7 +51,7 @@ updated: 2026-12-24
 
 ### 2. `checkpoint-upgrade` · L3
 
-依赖 T1 任务 3–5。范围 store/store.go、store/migrations.go、store/serving_generation.go、store/source_coverage.go、store/source_failures.go、store/logical_source_registry.go、backup/backup.go。实现 serving 存储 1→2、bytes/logical 令牌覆盖、独立 `session_logical_cursors` 与会话域待办、只读版本检查及备份验证。核心库复用 T1 映射和用量待办，按状态根、客户端和槽保存 T3 谱系历史、空库登记及最近已提交可用性。登记和覆盖接入 T1 容器证明、域清单、登记版本和捕获代。为冷读提供有界只读的单槽查询，区分未登记、有效覆盖、登记后缺库或不可读、证据不可确认。验证旧行、键冲突、错代令牌、零成员缺证明或缺空摘要时不得读为 complete。查询单独验证跨进程和受控读失败，不访问来源。四态与 `TestContainerCoverageLifecycle` 保持不变，OpenCode 跨轮可读替换的准入和首页、恢复当轮的冷读由任务 6a 在其上加层。交 T8 两表，再交 I3 核对等价索引。
+依赖 T1 任务 3–5。范围 store/store.go、store/migrations.go、store/serving_generation.go、store/source_coverage.go、store/source_failures.go、store/logical_source_registry.go、backup/backup.go。实现 serving 存储 1→2、bytes/logical 令牌覆盖、独立 `session_logical_cursors` 与会话域待办、只读版本检查及备份验证。核心库复用 T1 映射和用量待办，按状态根、客户端和槽保存 T3 谱系历史、空库登记及最近已提交可用性。登记和覆盖接入 T1 容器证明、域清单、登记版本和捕获代。为冷读提供有界只读的单槽查询，区分未登记、有效覆盖、登记后缺库或不可读、证据不可确认。验证旧行、键冲突、错代令牌、零成员缺证明或缺空摘要时不得读为 complete。查询单独验证跨进程和受控读失败，不访问来源。四态与 `TestContainerCoverageLifecycle` 保持不变，OpenCode 跨轮可读替换的准入和首页、恢复当轮的冷读由任务 6a 在其上加层。迁移头先交 T8 两表（44），再交任务 6a（45），最后交 I3 核对等价索引，I3 仅在需要新增 DDL 时占 46。
 
 **首次迁移入口与夹具。** 本项另含 `internal/platform/{state_ownership,ownership_lock}.go`、`internal/installation/state.go`、`internal/scanruntime/scanruntime.go`、`cmd/agentdeck/{main,desktop_state_location}.go` 和对应测试。CLI 与 worker 复用 `state migrate` 的迁移函数，Go 根选择和短只读探测在持久共享会话前完成，Swift 使用下列联动文件在长驻共享会话前经配对 helper 续迁。验证归属独占 → scan.lock → state.lock、嵌套守卫复用租约、同进程共享租约冲突返回忙及只读从不升级。
 
@@ -155,7 +155,7 @@ OpenCode 跨轮可读库准入的持久单槽检查由 6a 承接，当前定稿�
 
 **依赖。** 任务 6 的整成员写入口和逻辑登记。以单用量域替身验收，不依赖任务 6b、8、9 或 T3 任务 3a；组合接口验收使用 T1 任务 9a（`opencode-conformance`）的替身契约。
 
-**迁移号。** 本任务持有唯一的新核心迁移，暂占 45，代码用具名常量，版本装配时统一改号。当前串行顺序为 `versioned-client-adapters` 41→42、`incremental-ingest` 43、`claude-compact-usage` 44、本任务 45。I3 原暂列 45，若要 DDL 取实际装配的下一个号；`QuotaRetentionSchemaVersion` 与 T2 的 43 撞号由装配统一排。本任务不额外推进会话库模式或 serving 存储版。
+**迁移号。** 本任务持有唯一的新核心迁移，暂占 45，代码用具名常量，版本装配时统一改号。当前串行顺序为 `versioned-client-adapters` 41→42、`incremental-ingest` 43、`claude-compact-usage` 44、本任务 45。I3 先核对索引等价性（列序、谓词和排序规则），仅在需要新增 DDL 时占 46，否则不占号。T7 最后装配：I3 有新增 DDL 时取 47，否则取 46。装配时以主控核定为准。`QuotaRetentionSchemaVersion` 在 T7 分支上暂为 43，装配时按此改号。本任务不额外推进会话库模式或 serving 存储版。
 
 **范围。** `internal/usage/logical_source.go` 及同包历史页、按键事实和冷读适配器及测试，`internal/store/{store,migrations,logical_source_registry,source_coverage,serving_generation}.go` 及测试，`internal/backup/backup.go` 及测试，以及下表的版本联动。交付两个新表、槽内扫描字段和历史入口，当前任务复用现有模式。
 
@@ -310,7 +310,7 @@ scripts/run-go-test.sh ./internal/usage ./internal/store
 
 ### 11. `settlement-integration` · L3
 
-依赖 10。先在 T2 头验证结算，随后在隔离组合候选上依次接入 T8 两表迁移、任务 6a 的迁移与 I3 索引判定结果，复核组合头；任务 6b 无额外迁移号；`QuotaRetentionSchemaVersion` 与 T2 的 43 撞号在组合头统一排，I3 有 DDL 时使用实际下一个号。只依赖下游迁移候选，不要求整个下游专题先合入主线。范围 scanruntime/scanruntime.go、scanruntime/serving.go、telemetry/projection.go、scanruntime/serving_telemetry_coverage_test.go、scanruntime/source_identity_test.go、store/checkpoint_upgrade_test.go、telemetry/projection_test.go 和任务 2 的 schema 联动集合。接入轮内唯一结算与独立投影，普通轮 ScopeUsage 返回前已结算，会话失败仍结算，正常双域与分批均只结算一次。覆盖用量失败、投影失败、迟到重试和独立遥测入口。注入普通轮 finishUsageInventory 身份待定，断言唯一结算提交已证 OTel 更正、保留未证贡献、会话投影及分类仍执行、两域均传播待定且 watch.fingerprint.session 不前进。逐项确认 TestUsagePublicationSurvivesSessionFailure、TestIdentityPendingStillClassifiesReadableSessions、TestIdentityIncompleteInventoryCannotReportCompleted 执行。核对 I3 同规模首次与重复竞争、迁移空间及增删改报告，重复零新增。T2 核定组合头，分别核对核心库与会话库的版本，暂占号在此按实际装配顺序统一。按任务 2 命令验证最终 Go/Swift 核心与会话双上限、混版拒绝、旧库、升级后重建、备份、金标及原生接受与拒绝，并复跑任务 6a 的定向命令，整轮基线交 T4。I3 查询实现不在本项。
+依赖 10。先在 T2 头验证结算，随后在隔离组合候选上依次接入 T8 两表迁移、任务 6a 的迁移与 I3 索引判定结果，复核组合头；任务 6b 无额外迁移号；I3 仅在需要新增 DDL 时占 46。T7 最后装配，`QuotaRetentionSchemaVersion` 在 I3 有新增 DDL 时取 47，否则取 46，以主控核定为准。只依赖下游迁移候选，不要求整个下游专题先合入主线。范围 scanruntime/scanruntime.go、scanruntime/serving.go、telemetry/projection.go、scanruntime/serving_telemetry_coverage_test.go、scanruntime/source_identity_test.go、store/checkpoint_upgrade_test.go、telemetry/projection_test.go 和任务 2 的 schema 联动集合。接入轮内唯一结算与独立投影，普通轮 ScopeUsage 返回前已结算，会话失败仍结算，正常双域与分批均只结算一次。覆盖用量失败、投影失败、迟到重试和独立遥测入口。注入普通轮 finishUsageInventory 身份待定，断言唯一结算提交已证 OTel 更正、保留未证贡献、会话投影及分类仍执行、两域均传播待定且 watch.fingerprint.session 不前进。逐项确认 TestUsagePublicationSurvivesSessionFailure、TestIdentityPendingStillClassifiesReadableSessions、TestIdentityIncompleteInventoryCannotReportCompleted 执行。核对 I3 同规模首次与重复竞争、迁移空间及增删改报告，重复零新增。T2 核定组合头，分别核对核心库与会话库的版本，暂占号在此按实际装配顺序统一。按任务 2 命令验证最终 Go/Swift 核心与会话双上限、混版拒绝、旧库、升级后重建、备份、金标及原生接受与拒绝，并复跑任务 6a 的定向命令，整轮基线交 T4。I3 查询实现不在本项。
 
 `scripts/run-go-test.sh ./internal/scanruntime ./internal/store ./internal/telemetry`
 

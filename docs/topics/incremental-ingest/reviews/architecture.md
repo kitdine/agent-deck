@@ -460,3 +460,32 @@ Completion gate: VERIFIED
 - 给任务 9、10 的提示。「没有剩余 CLI 义务」沿用现行口径：单域结果已落盘而整轮未结束的 CLI 回执仍算未完成义务，现有 `TestScopedTerminalReceiptRetainsGlobalRecoveryObligation` 不得为此改动。
 - 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh incremental-ingest`、`git diff --check` 均退出 0。
 - 范围限制。两次写入与跨轮进度由源码推演确认，没有可执行复现。未核对 `claude-compact-usage`、I3、`quota-stability` 的文档是否需要同步新的迁移次序。
+
+## Round 8 — 2026-12-24
+
+### 📋 文档评审
+
+📊 综合评分：10/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+- Reviewed state：分支 `t3/incremental-ingest-design`，HEAD `5c333d60c873956cc53fb1c7e2e3e9f0ac4ec6ab`，`docs/topics/incremental-ingest/architecture.md` blob `fab2f356b4508391c780d72f59be06614f0cb571`。
+- 起因。同步核心迁移的装配次序。主控裁定为 `versioned-client-adapters` 42、本专题 `checkpoint-upgrade` 43、`claude-compact-usage` 44、`logical-record-pages` 45，I3 仅在需要新增 DDL 时占 46，`quota-stability` 最后装配，取 47 或 46。Round 7 通过的其余内容未改。
+- 评审者与方法。执笔为 Claude `claude-opus-5-6`，`low`，发现后的措辞由主控按评审给出的替换原文改入。评审为 OpenCode `openai/gpt-6.2-sol`，`low`，独立会话，与执笔不同 harness。只读，未运行产品测试。首次核对 88/100 未通过，修订后复核 100/100。
+- 发现及处置。
+  - **ORDER-R1-F1（P2）：CLOSED**。迁移次序一段仍写「I3 原暂列 45」，`quota-stability` 只写统一排号。现写明 I3 仅在需要新增 DDL 时占 46，`quota-stability` 最后装配，取 47 或 46，它分支上的 43 是暂号。
+  - **ORDER-R1-F2（P3）：CLOSED**。兼容表的「现行含 40→41」与当前上限 43 同行，易读作 43 可以复用旧快照。现写明 40→41 是保留的历史兼容对，43 不复用旧核心版本快照。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh incremental-ingest`、`git diff --check` 均退出 0。
+- 范围限制。排号以最终装配时主控核定为准。
