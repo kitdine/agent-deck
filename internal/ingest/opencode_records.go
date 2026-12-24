@@ -50,13 +50,12 @@ const (
 // OpenCodeMessage is an observed row, not a persistence action. Only
 // OpenCodeAttributed rows qualify for current attributed detail.
 type OpenCodeMessage struct {
-	ID, Kind      string
-	Model         OpenCodeModel
-	Tokens        OpenCodeTokens
-	State         OpenCodeMessageState
-	Failed        bool
-	CreatedMillis *int64    // storage creation for the T1 anchor, never an event date
-	At            time.Time // UTC; zero if no reliable event date
+	ID, Kind string
+	Model    OpenCodeModel
+	Tokens   OpenCodeTokens
+	State    OpenCodeMessageState
+	Failed   bool
+	At       time.Time // UTC; zero if no reliable event date
 }
 
 type OpenCodeCombinedTokens struct {
@@ -194,9 +193,6 @@ func decodeOpenCodeMessage(row map[string]any, fork openCodeForkProof) (OpenCode
 		ID: openCodeText(row, "id"), Kind: openCodeText(row, "type"),
 		Model:  OpenCodeModel{ProviderID: openCodeText(row, "provider_id"), ModelID: openCodeText(row, "model_id")},
 		Tokens: decodeOpenCodeTokens(row),
-	}
-	if created := openCodeCount(row, "time_created"); created.State == OpenCodeCountKnown {
-		m.CreatedMillis = &created.Value
 	}
 	hasKnown := false
 	for _, count := range m.Tokens.counts() {

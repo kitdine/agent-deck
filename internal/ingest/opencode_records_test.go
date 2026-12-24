@@ -21,8 +21,6 @@ func openCodeRecordsFixture(t *testing.T) (string, *sql.DB) {
 	t.Helper()
 	home := openCodeTestHome(t)
 	db := openCodeTestDB(t, openCodeTestPath(home), openCodeFixtureSchema+`
-		ALTER TABLE session_v2 ADD COLUMN time_updated INTEGER;
-		ALTER TABLE session_message ADD COLUMN time_updated INTEGER;
 		CREATE TABLE session_part (message_id TEXT, data TEXT);`, false)
 	openCodePutSession(t, db, "s", 1, 91)
 	return home, db
@@ -236,7 +234,6 @@ func TestOpenCodeRecordsLateCompletionAndInPlaceRevision(t *testing.T) {
 			originalIdentity = key
 		}
 		if key != originalIdentity || raw.Mark.Revision == lastRevision || len(got.Messages) != 1 ||
-			m.CreatedMillis == nil || *m.CreatedMillis != 13 ||
 			m.State != tc.state || m.At.Format(time.RFC3339Nano) != tc.at || m.Tokens.Input.Value != tc.tokens {
 			t.Fatalf("capture %d lost identity, completion or correction: %+v", i, m)
 		}
@@ -244,9 +241,7 @@ func TestOpenCodeRecordsLateCompletionAndInPlaceRevision(t *testing.T) {
 			t.Fatalf("capture %d has incorrect combined admission", i)
 		}
 		lastRevision = raw.Mark.Revision
-		history = openCodeTestRegistration(t, uint64(i+1), capture.Lineage, OpenCodeHistory{
-			Complete: true, Lineages: []OpenCodeLineageHistory{openCodeTestHistory(t, capture)},
-		})
+		history = CommittedRegistration{Version: uint64(i + 1), Lineage: capture.Lineage}
 		if err := view.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -269,9 +264,7 @@ func TestOpenCodeRecordsLateCompletionFromMissingFields(t *testing.T) {
 	if folded, ok := pending.CombinedTokens(); ok {
 		t.Fatalf("pending assistant entered combined usage: %+v", folded)
 	}
-	history := openCodeTestRegistration(t, 1, capture.Lineage, OpenCodeHistory{
-		Complete: true, Lineages: []OpenCodeLineageHistory{openCodeTestHistory(t, capture)},
-	})
+	history := CommittedRegistration{Version: 1, Lineage: capture.Lineage}
 	if err := view.Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -34,11 +35,11 @@ CREATE TABLE session_v2 (
 	id TEXT PRIMARY KEY, project_id TEXT REFERENCES project(id) ON DELETE CASCADE,
 	time_created INTEGER, fork_session_id TEXT, fork_boundary TEXT,
 	tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
-	tokens_cache_read INTEGER, tokens_cache_write INTEGER, title TEXT
+	tokens_cache_read INTEGER, tokens_cache_write INTEGER, title TEXT, time_updated INTEGER
 );
 CREATE TABLE session_message (
 	id TEXT PRIMARY KEY, session_id TEXT REFERENCES session_v2(id) ON DELETE CASCADE,
-	time_created INTEGER, seq INTEGER, type TEXT, data TEXT, UNIQUE(session_id,seq)
+	time_created INTEGER, seq INTEGER, type TEXT, data TEXT, time_updated INTEGER, UNIQUE(session_id,seq)
 );`
 
 const openCodeEmptyManifestDigest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -125,8 +126,8 @@ func openCodePutSession(t *testing.T, db *sql.DB, id string, created int, token 
 	t.Helper()
 	openCodeExec(t, db, "INSERT OR IGNORE INTO project VALUES ('p', 'Project', '/private/source')")
 	openCodeExec(t, db, `INSERT INTO session_v2
-		(id,project_id,time_created,tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write,title)
-		VALUES (?,'p',?,?,0,0,0,0,'private session title')`, id, created, token)
+		(id,project_id,time_created,tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write,title,time_updated)
+		VALUES (?,'p',?,?,0,0,0,0,'private session title',?)`, id, created, token, created)
 }
 
 func openCodePutMessage(t *testing.T, db *sql.DB, session, id string, seq, created, token int) {
@@ -134,7 +135,7 @@ func openCodePutMessage(t *testing.T, db *sql.DB, session, id string, seq, creat
 	data := fmt.Sprintf(`{"content":["private prompt"],"credentialID":"private value","time":{"created":%d,"completed":%d},
 		"model":{"providerID":"provider","id":"model"},"finish":"stop","tokens":{"input":%d,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}}`,
 		created, created+1, token)
-	openCodeExec(t, db, "INSERT INTO session_message VALUES (?,?,?,?,'assistant',?)", id, session, created, seq, data)
+	openCodeExec(t, db, "INSERT INTO session_message(id,session_id,time_created,time_updated,seq,type,data) VALUES (?,?,?,?,?,'assistant',?)", id, session, created, created, seq, data)
 }
 
 func openCodeTestAdapter(t *testing.T, home string, found bool) (*OpenCodeAdapter, Container) {
@@ -150,18 +151,10 @@ func openCodeTestAdapter(t *testing.T, home string, found bool) (*OpenCodeAdapte
 	return adapter, container
 }
 
-func openCodeTestRegistration(t *testing.T, version uint64, lineage string, history OpenCodeHistory) CommittedRegistration {
-	t.Helper()
-	reg, err := OpenCodeRegistration(version, lineage, history)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return reg
-}
-
+// openCodeNoHistory is a slot that was never registered.
 func openCodeNoHistory(t *testing.T) CommittedRegistration {
 	t.Helper()
-	return openCodeTestRegistration(t, 0, "", OpenCodeHistory{Complete: true})
+	return CommittedRegistration{}
 }
 
 func openCodeTestCapture(t *testing.T, ctx context.Context, adapter *OpenCodeAdapter, slot Container, reg CommittedRegistration) (LogicalSnapshot, ContainerCapture) {
@@ -188,26 +181,6 @@ func openCodeTestEnumerate(t *testing.T, s LogicalSnapshot, count int) ([]Logica
 		t.Fatalf("zero-member manifest: %+v", manifest)
 	}
 	return marks, manifest
-}
-
-func openCodeTestProof(t *testing.T, c ContainerCapture) (OpenCodeObjectProof, OpenCodeCaptureProof) {
-	t.Helper()
-	var object OpenCodeObjectProof
-	var proof OpenCodeCaptureProof
-	if err := json.Unmarshal(c.ObjectProof, &object); err != nil || !object.valid() {
-		t.Fatalf("invalid object proof: %+v %v", object, err)
-	}
-	if err := json.Unmarshal(c.AdapterProof, &proof); err != nil {
-		t.Fatal(err)
-	}
-	return object, proof
-}
-
-func openCodeTestHistory(t *testing.T, capture ContainerCapture) OpenCodeLineageHistory {
-	t.Helper()
-	object, proof := openCodeTestProof(t, capture)
-	return OpenCodeLineageHistory{Lineage: capture.Lineage, Objects: []OpenCodeObjectProof{object},
-		LatestDigest: capture.ProjectionDigest, ExecutionAnchors: proof.ExecutionCandidates, SessionAnchors: proof.SessionAnchors}
 }
 
 func TestOpenCodeSnapshotDiscoveryAndRegistration(t *testing.T) {
@@ -302,6 +275,8 @@ func TestOpenCodeSnapshotUnsupportedAndUnavailable(t *testing.T) {
 		{"wrongAffinity", strings.Replace(openCodeFixtureSchema, "tokens_input INTEGER", "tokens_input TEXT", 1), ErrOpenCodeUnsupportedSchema},
 		{"unknownJoin", strings.Replace(openCodeFixtureSchema, "REFERENCES project(id) ON DELETE CASCADE", "", 1), ErrOpenCodeUnsupportedSchema},
 		{"noSequenceProof", strings.Replace(openCodeFixtureSchema, ", UNIQUE(session_id,seq)", "", 1), ErrOpenCodeUnsupportedSchema},
+		{"noSessionTime", strings.Replace(openCodeFixtureSchema, "title TEXT, time_updated INTEGER", "title TEXT", 1), ErrOpenCodeUnsupportedSchema},
+		{"noMessageTime", strings.Replace(openCodeFixtureSchema, "data TEXT, time_updated INTEGER", "data TEXT", 1), ErrOpenCodeUnsupportedSchema},
 		{"missing", "", ErrOpenCodeMissing},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -328,9 +303,8 @@ func TestOpenCodeSnapshotPinnedWAL(t *testing.T) {
 			a, slot := openCodeTestAdapter(t, home, true)
 			ctx := context.Background()
 			s, capture := openCodeTestCapture(t, ctx, a, slot, openCodeNoHistory(t))
-			wal := s.(*openCodeSnapshot).view.wal
-			if wal.frames == 0 {
-				t.Fatal("fixture had no uncheckpointed commit")
+			if wal, err := os.Stat(openCodeTestPath(home) + "-wal"); err != nil || wal.Size() == 0 {
+				t.Fatalf("fixture had no uncheckpointed commit: %v", err)
 			}
 			marks, inventory := openCodeTestEnumerate(t, s, 1)
 			mark := marks[0]
@@ -371,8 +345,7 @@ func TestOpenCodeSnapshotPinnedWAL(t *testing.T) {
 			if pending, err := OpenCodePending(ctx, s); !pending || err != nil {
 				t.Fatalf("later WAL commit not pending: %v %v", pending, err)
 			}
-			history := OpenCodeHistory{Complete: true, Lineages: []OpenCodeLineageHistory{openCodeTestHistory(t, capture)}}
-			next, nextCapture := openCodeTestCapture(t, ctx, a, slot, openCodeTestRegistration(t, 1, capture.Lineage, history))
+			next, nextCapture := openCodeTestCapture(t, ctx, a, slot, CommittedRegistration{Version: 1, Lineage: capture.Lineage})
 			nextMarks, _ := openCodeTestEnumerate(t, next, 1)
 			nextRows, err := next.Read(ctx, nextMarks[0], prepared.Next)
 			if nextCapture.State != KnownLineage || nextCapture.Lineage != capture.Lineage ||
@@ -477,16 +450,15 @@ func TestOpenCodeSnapshotEmptyAdmission(t *testing.T) {
 	db := openCodeTestDB(t, openCodeTestPath(home), openCodeFixtureSchema, true)
 	a, slot := openCodeTestAdapter(t, home, true)
 	s, c := openCodeTestCapture(t, ctx, a, slot, openCodeNoHistory(t))
-	object, evidence := openCodeTestProof(t, c)
-	if c.State != ObservedEmpty || c.Lineage != "" || evidence.Method != "empty" {
-		t.Fatalf("first empty state: %+v %+v", c, evidence)
+	if c.State != ObservedEmpty || c.Lineage != "" || len(c.AdapterProof) != 0 {
+		t.Fatalf("first empty state: %+v", c)
 	}
 	_, manifest := openCodeTestEnumerate(t, s, 0)
 	if err := s.RevalidateContainer(ctx, c, manifest); err != nil {
 		t.Fatal(err)
 	}
-	reobserved, observedAgain := openCodeTestCapture(t, ctx, a, slot,
-		openCodeTestRegistration(t, 1, "", OpenCodeHistory{Complete: true, EmptyObservation: &object}))
+	observed := CommittedRegistration{Version: 1}
+	reobserved, observedAgain := openCodeTestCapture(t, ctx, a, slot, observed)
 	if _, manifest := openCodeTestEnumerate(t, reobserved, 0); observedAgain.State != ObservedEmpty ||
 		reobserved.RevalidateContainer(ctx, observedAgain, manifest) != nil {
 		t.Fatalf("empty observation did not reopen: %+v", observedAgain)
@@ -498,52 +470,36 @@ func TestOpenCodeSnapshotEmptyAdmission(t *testing.T) {
 	}
 	s.Close()
 
-	// Rediscover with fresh adapter instances; only the committed proof
-	// carries across the reopen. A history-free registered baseline is
-	// also sufficient when no empty observation was ever committed.
-	for _, tc := range []struct {
-		name   string
-		prior  *OpenCodeObjectProof
-		method string
-	}{
-		{"emptyObserved", &object, "first-after-empty"},
-		{"completeNoHistory", nil, "first"},
+	// A session without usage is enough to propose the slot's lineage.
+	reopened, slot := openCodeTestAdapter(t, home, true)
+	first, admitted := openCodeTestCapture(t, ctx, reopened, slot, observed)
+	if admitted.State != FirstAdmission || !openCodeHex(admitted.Lineage, 16) || admitted.RegistrationVersion != 1 {
+		t.Fatalf("admission after an empty observation: %+v", admitted)
+	}
+	_, manifest = openCodeTestEnumerate(t, first, 1)
+	if err := first.RevalidateContainer(ctx, admitted, manifest); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	// Nothing was committed, so the next capture proposes another one.
+	second, again := openCodeTestCapture(t, ctx, a, slot, observed)
+	second.Close()
+	if again.State != FirstAdmission || again.Lineage == admitted.Lineage {
+		t.Fatalf("an uncommitted lineage was reused: %+v", again)
+	}
+	for name, reg := range map[string]CommittedRegistration{
+		"lineage without a registration": {Lineage: admitted.Lineage},
+		"malformed lineage":              {Version: 1, Lineage: "lineage"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			reopened, slot := openCodeTestAdapter(t, home, true)
-			reg := openCodeTestRegistration(t, 1, "", OpenCodeHistory{Complete: true, EmptyObservation: tc.prior})
-			current, captured := openCodeTestCapture(t, ctx, reopened, slot, reg)
-			_, proof := openCodeTestProof(t, captured)
-			if captured.State != FirstAdmission || captured.Lineage == "" ||
-				captured.RegistrationVersion != 1 || proof.Method != tc.method || len(proof.ExecutionCandidates) != 0 {
-				t.Fatalf("admission from baseline: %+v %+v", captured, proof)
-			}
-			_, manifest := openCodeTestEnumerate(t, current, 1)
-			if err := current.RevalidateContainer(ctx, captured, manifest); err != nil {
-				t.Fatal(err)
-			}
-			current.Close()
-		})
-	}
-	current, admitted := openCodeTestCapture(t, ctx, a, slot, openCodeNoHistory(t))
-	current.Close()
-	openCodePutMessage(t, db, "s", "m", 1, 1, 9)
-	prior := OpenCodeHistory{Complete: true, Lineages: []OpenCodeLineageHistory{openCodeTestHistory(t, admitted)}}
-	_, completed := openCodeTestCapture(t, ctx, a, slot, openCodeTestRegistration(t, 2, admitted.Lineage, prior))
-	_, completionProof := openCodeTestProof(t, completed)
-	if completed.State != KnownLineage || completed.Lineage != admitted.Lineage ||
-		completionProof.Method != "unsettled-session-anchor" || len(completionProof.ExecutionCandidates) != 1 {
-		t.Fatalf("pending session did not continue across reopen: %+v %+v", completed, completionProof)
-	}
-	for _, reg := range []CommittedRegistration{{}, {Version: 2, Proof: []byte(`{"Complete":true,"PendingRecovery":true}`)},
-		{Version: 2, Proof: []byte(`{"Complete":true,"Conflict":true}`)}} {
 		if s, _, err := a.Capture(ctx, slot, reg); s != nil || !errors.Is(err, ErrOpenCodeRegistration) {
-			t.Fatalf("incomplete/conflicting history admitted: %v", err)
+			t.Fatalf("%s admitted: %v", name, err)
 		}
 	}
 }
 
-func TestOpenCodeSnapshotLineageRestoresAndHistorical(t *testing.T) {
+// The registered lineage qualifies the keys of whatever readable database is
+// at the location: moved, restored, unrelated or empty.
+func TestOpenCodeSnapshotAdmitsEveryReadableDatabase(t *testing.T) {
 	home := openCodeTestHome(t)
 	ctx := context.Background()
 	path := openCodeTestPath(home)
@@ -552,171 +508,109 @@ func TestOpenCodeSnapshotLineageRestoresAndHistorical(t *testing.T) {
 	openCodePutMessage(t, db, "same", "same-message", 1, 2, 8)
 	a, slot := openCodeTestAdapter(t, home, true)
 	s, first := openCodeTestCapture(t, ctx, a, slot, openCodeNoHistory(t))
-	oldMarks, _ := openCodeTestEnumerate(t, s, 1)
+	marks, _ := openCodeTestEnumerate(t, s, 1)
 	s.Close()
-	oldBackup := filepath.Join(t.TempDir(), "old.db")
-	oldBytes, err := os.ReadFile(path)
+	old, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(oldBackup, oldBytes, 0600); err != nil {
-		t.Fatal(err)
+	reg := CommittedRegistration{Version: 1, Lineage: first.Lineage}
+	saved := filepath.Join(t.TempDir(), "saved.db")
+	aside := func(t *testing.T) {
+		t.Helper()
+		if err := os.Rename(path, saved); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
 	}
-	openCodeExec(t, db, `UPDATE session_message SET data=json_set(data,'$.tokens.input',9)`)
-	h := openCodeTestHistory(t, first)
-	updated, latest := openCodeTestCapture(t, ctx, a, slot, openCodeTestRegistration(t, 1, h.Lineage, OpenCodeHistory{Complete: true, Lineages: []OpenCodeLineageHistory{h}}))
-	updated.Close()
-	h.AcceptedDigests, h.LatestDigest = []string{h.LatestDigest}, latest.ProjectionDigest
-	reg := openCodeTestRegistration(t, 2, h.Lineage, OpenCodeHistory{Complete: true, Lineages: []OpenCodeLineageHistory{h}})
-	db.Close()
-
-	moved := filepath.Join(t.TempDir(), "moved.db")
-	if err := os.Rename(path, moved); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(moved, path); err != nil {
-		t.Fatal(err)
-	}
-	movedSnapshot, movedCapture := openCodeTestCapture(t, ctx, a, slot, reg)
-	movedMarks, _ := openCodeTestEnumerate(t, movedSnapshot, 1)
-	if movedCapture.State != KnownLineage || movedMarks[0].Key != oldMarks[0].Key {
-		t.Fatal("moving the same file changed the logical key")
-	}
-	movedSnapshot.Close()
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(oldBackup, path); err != nil {
-		t.Fatal(err)
-	}
-	restored, restoredCapture := openCodeTestCapture(t, ctx, a, slot, reg)
-	restoredMarks, manifest := openCodeTestEnumerate(t, restored, 1)
-	_, proof := openCodeTestProof(t, restoredCapture)
-	if restoredCapture.State != KnownLineage || restoredMarks[0].Key != oldMarks[0].Key ||
-		!proof.Historical || proof.PreviousDigest != latest.ProjectionDigest {
-		t.Fatalf("old copy would authorize rolling back a correction: %+v %+v", restoredCapture, proof)
-	}
-	if err := restored.RevalidateContainer(ctx, restoredCapture, manifest); err != nil {
-		t.Fatal(err)
-	}
-	restored.Close()
-
-	// Same physical object, but logically rolled back to a previously
-	// accepted version: it also cannot authorize a reverse correction.
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(moved, path); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, oldBytes, 0600); err != nil {
-		t.Fatal(err)
-	}
-	_, sameObjectRollback := openCodeTestCapture(t, ctx, a, slot, reg)
-	object, rollbackProof := openCodeTestProof(t, sameObjectRollback)
-	if !rollbackProof.Historical || object != h.Objects[0] || sameObjectRollback.Lineage != first.Lineage {
-		t.Fatalf("in-place historical rollback: %+v %+v", sameObjectRollback, rollbackProof)
-	}
-}
-
-func TestOpenCodeSnapshotIndependentReplacementAndReturn(t *testing.T) {
-	home := openCodeTestHome(t)
-	ctx := context.Background()
-	path := openCodeTestPath(home)
-	dbA := openCodeTestDB(t, path, openCodeFixtureSchema, false)
-	openCodePutSession(t, dbA, "same", 1, 2)
-	openCodePutMessage(t, dbA, "same", "same-message", 1, 2, 2)
-	a, slot := openCodeTestAdapter(t, home, true)
-	sA, captureA := openCodeTestCapture(t, ctx, a, slot, openCodeNoHistory(t))
-	marksA, _ := openCodeTestEnumerate(t, sA, 1)
-	sA.Close()
-	hA := openCodeTestHistory(t, captureA)
-	regA := openCodeTestRegistration(t, 1, hA.Lineage, OpenCodeHistory{Complete: true, Lineages: []OpenCodeLineageHistory{hA}})
-	dbA.Close()
-	saved := filepath.Join(t.TempDir(), "a.db")
-	if err := os.Rename(path, saved); err != nil {
-		t.Fatal(err)
-	}
-	dbB := openCodeTestDB(t, path, openCodeFixtureSchema, true)
-	if s, _, err := a.Capture(ctx, slot, regA); s != nil || !errors.Is(err, ErrOpenCodeUnprovenLineage) {
-		t.Fatalf("historical empty replacement was admitted: %v", err)
-	}
-	witness, err := a.ObserveNewDatabase(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { witness.Close() })
-	openCodePutSession(t, dbB, "same", 21, 22)
-	openCodePutMessage(t, dbB, "same", "same-message", 1, 22, 22)
-	if s, _, err := a.Capture(ctx, slot, regA); s != nil || !errors.Is(err, ErrOpenCodeUnprovenLineage) {
-		t.Fatalf("unproven nonempty replacement was admitted: %v", err)
-	}
-	sB, captureB := openCodeTestCapture(t, ctx, a.WithContinuity(witness), slot, regA)
-	_, proof := openCodeTestProof(t, captureB)
-	marksB, manifestB := openCodeTestEnumerate(t, sB, 1)
-	if captureB.State != FirstAdmission || proof.Method != "independent-wal" ||
-		!openCodeHex(proof.PreviousWALEnd, 32) || !openCodeHex(proof.CapturedWALEnd, 32) ||
-		captureB.Lineage == captureA.Lineage || marksB[0].Key == marksA[0].Key {
-		t.Fatalf("independent same-ID replacement did not get a new key: %+v %+v", captureB, proof)
-	}
-	if err := sB.RevalidateContainer(ctx, captureB, manifestB); err != nil {
-		t.Fatal(err)
-	}
-	hB := openCodeTestHistory(t, captureB)
-	regB := openCodeTestRegistration(t, 2, hB.Lineage, OpenCodeHistory{Complete: true, Lineages: []OpenCodeLineageHistory{hA, hB}})
-	sB.Close()
-	witness.Close()
-	dbB.Close()
-	if err := os.Rename(path, filepath.Join(t.TempDir(), "b.db")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(saved, path); err != nil {
-		t.Fatal(err)
-	}
-	again, returned := openCodeTestCapture(t, ctx, a, slot, regB)
-	returnedMarks, _ := openCodeTestEnumerate(t, again, 1)
-	if returned.State != KnownLineage || returned.Lineage != captureA.Lineage || returnedMarks[0].Key != marksA[0].Key {
-		t.Fatalf("A -> B -> A did not recover the first key: %+v", returned)
+	for _, tc := range []struct {
+		name    string
+		change  func(t *testing.T)
+		members int
+		same    bool // the session keeps its key
+	}{
+		{"unchanged", func(*testing.T) {}, 1, true},
+		{"written since", func(t *testing.T) {
+			openCodePutMessage(t, db, "same", "later", 2, 3, 4)
+			db.Close()
+		}, 1, true},
+		{"behind a link", func(t *testing.T) {
+			aside(t)
+			if err := os.Symlink(saved, path); err != nil {
+				t.Fatal(err)
+			}
+		}, 1, true},
+		{"older copy in a new file", func(t *testing.T) {
+			if err := errors.Join(os.Remove(path), os.WriteFile(path, old, 0600)); err != nil {
+				t.Fatal(err)
+			}
+		}, 1, true},
+		{"unrelated with the same IDs", func(t *testing.T) {
+			aside(t)
+			other := openCodeTestDB(t, path, openCodeFixtureSchema, true)
+			openCodePutSession(t, other, "same", 21, 22)
+			openCodePutMessage(t, other, "same", "same-message", 1, 22, 22)
+			other.Close()
+		}, 1, true},
+		{"unrelated", func(t *testing.T) {
+			aside(t)
+			other := openCodeTestDB(t, path, openCodeFixtureSchema, false)
+			openCodePutSession(t, other, "x", 31, 32)
+			openCodePutSession(t, other, "y", 33, 34)
+			other.Close()
+		}, 2, false},
+		{"empty", func(t *testing.T) {
+			aside(t)
+			openCodeTestDB(t, path, openCodeFixtureSchema, false).Close()
+		}, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.change(t)
+			s, c := openCodeTestCapture(t, ctx, a, slot, reg)
+			defer s.Close()
+			got, manifest := openCodeTestEnumerate(t, s, tc.members)
+			if c.State != KnownLineage || c.Lineage != first.Lineage || tc.same && got[0].Key != marks[0].Key {
+				t.Fatalf("captured as %+v", c)
+			}
+			if err := s.RevalidateContainer(ctx, c, manifest); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
-func TestOpenCodeSnapshotPartialReplacementAndReproof(t *testing.T) {
+// The times order versions of a row. What is no time orders nothing.
+func TestOpenCodeSnapshotUpdateTimes(t *testing.T) {
 	home := openCodeTestHome(t)
 	ctx := context.Background()
-	path := openCodeTestPath(home)
-	db := openCodeTestDB(t, path, openCodeFixtureSchema, false)
+	db := openCodeTestDB(t, openCodeTestPath(home), openCodeFixtureSchema, false)
 	openCodePutSession(t, db, "s", 1, 1)
-	openCodePutMessage(t, db, "s", "known-message", 1, 3, 5)
-	openCodePutMessage(t, db, "s", "other-message", 2, 4, 6)
+	want := map[string]int64{"known": 7001, "null": 0, "text": 0, "negative": 0}
+	for i, id := range []string{"known", "null", "text", "negative"} {
+		openCodePutMessage(t, db, "s", id, i+1, 2, 3)
+		openCodeExec(t, db, "UPDATE session_message SET time_updated=? WHERE id=?", []any{7001, nil, "yesterday", -5}[i], id)
+	}
+	openCodeExec(t, db, "UPDATE session_v2 SET time_updated=9002")
 	a, slot := openCodeTestAdapter(t, home, true)
-	s, capture := openCodeTestCapture(t, ctx, a, slot, openCodeNoHistory(t))
-	s.Close()
-	db.Close()
-	h := openCodeTestHistory(t, capture)
-	reg := openCodeTestRegistration(t, 1, h.Lineage, OpenCodeHistory{Complete: true, Lineages: []OpenCodeLineageHistory{h}})
-	saved := filepath.Join(t.TempDir(), "original.db")
-	if err := os.Rename(path, saved); err != nil {
-		t.Fatal(err)
+	read := func() (LogicalMark, int64, map[string]int64) {
+		s, _ := openCodeTestCapture(t, ctx, a, slot, openCodeNoHistory(t))
+		defer s.Close()
+		marks, _ := openCodeTestEnumerate(t, s, 1)
+		_, prepared := openCodeTestInput(t, s, marks[0])
+		session, messages := OpenCodeUpdated(prepared)
+		return marks[0], session, messages
 	}
-	partial := openCodeTestDB(t, path, openCodeFixtureSchema, true)
-	openCodePutSession(t, partial, "s", 1, 1)
-	openCodePutMessage(t, partial, "s", "known-message", 1, 3, 5)
-	if s, _, err := a.Capture(ctx, slot, reg); s != nil || !errors.Is(err, ErrOpenCodeUnprovenLineage) {
-		t.Fatalf("partial copy accepted with only an anchor: %v", err)
+	mark, session, messages := read()
+	if session != 9002 || !maps.Equal(messages, want) {
+		t.Fatalf("session %d, messages %v", session, messages)
 	}
-	openCodeExec(t, partial, "DELETE FROM project")
-	if witness, err := a.ObserveNewDatabase(ctx); witness != nil || !errors.Is(err, ErrOpenCodeUnprovenLineage) {
-		t.Fatalf("an emptied in-use database passed the creation witness: %v", err)
-	}
-	partial.Close()
-	if err := os.Rename(saved, path); err != nil {
-		t.Fatal(err)
-	}
-	restored, same := openCodeTestCapture(t, ctx, a, slot, reg)
-	_, manifest := openCodeTestEnumerate(t, restored, 1)
-	if same.Lineage != capture.Lineage || same.ProjectionDigest != capture.ProjectionDigest ||
-		restored.RevalidateContainer(ctx, same, manifest) != nil {
-		t.Fatalf("reproof of original after unknown replacement failed: %+v", same)
+	// Either time alone makes the session one that changed.
+	for _, table := range []string{"session_v2", "session_message"} {
+		openCodeExec(t, db, "UPDATE "+table+" SET time_updated=time_updated+1 WHERE id IN ('s','known')")
+		next, _, _ := read()
+		if next.Revision == mark.Revision {
+			t.Fatalf("a later %s has the same revision", table)
+		}
+		mark = next
 	}
 }
 
@@ -730,8 +624,8 @@ func TestOpenCodeSnapshotKnownEmptyAndNoAbsentKeys(t *testing.T) {
 	openCodePutMessage(t, db, "delete", "deletetime", 1, 4, 5)
 	a, slot := openCodeTestAdapter(t, home, true)
 	old, c := openCodeTestCapture(t, ctx, a, slot, openCodeNoHistory(t))
-	h := openCodeTestHistory(t, c)
-	reg := openCodeTestRegistration(t, 1, h.Lineage, OpenCodeHistory{Complete: true, Lineages: []OpenCodeLineageHistory{h}})
+	old.Close()
+	reg := CommittedRegistration{Version: 1, Lineage: c.Lineage}
 	openCodeExec(t, db, "DELETE FROM session_v2 WHERE id='delete'")
 	partial, next := openCodeTestCapture(t, ctx, a, slot, reg)
 	marks, _ := openCodeTestEnumerate(t, partial, 1)
@@ -741,15 +635,11 @@ func TestOpenCodeSnapshotKnownEmptyAndNoAbsentKeys(t *testing.T) {
 	}
 	partial.Close()
 	openCodeExec(t, db, "DELETE FROM session_v2")
-	if s, _, err := a.Capture(ctx, slot, reg); s != nil || !errors.Is(err, ErrOpenCodeUnprovenLineage) {
-		t.Fatalf("bare object matched without anchors or continuity: %v", err)
-	}
-	empty, final := openCodeTestCapture(t, ctx, a.WithContinuity(OpenCodeContinuation(old)), slot, reg)
-	_, proof := openCodeTestProof(t, final)
+	empty, final := openCodeTestCapture(t, ctx, a, slot, reg)
 	_, manifest := openCodeTestEnumerate(t, empty, 0) // No member calls can be made.
-	if final.State != KnownLineage || final.Lineage != c.Lineage || proof.Method != "wal" ||
+	if final.State != KnownLineage || final.Lineage != c.Lineage ||
 		!openCodeHex(next.ProjectionDigest, 32) || final.ProjectionDigest == next.ProjectionDigest {
-		t.Fatalf("known lineage lost at zero members: %+v %+v", final, proof)
+		t.Fatalf("known lineage lost at zero members: %+v", final)
 	}
 	if err := empty.RevalidateContainer(ctx, final, manifest); err != nil {
 		t.Fatal(err)
@@ -826,7 +716,7 @@ func TestOpenCodeSnapshotRevalidationRejectsAndReleases(t *testing.T) {
 				case "manifest":
 					manifest.MembersDigest = strings.Repeat("0", 64)
 				case "proof":
-					c.AdapterProof[0] = 'X'
+					c.ObjectProof[0] = 'X'
 				case "registration":
 					c.RegistrationVersion++
 				}
@@ -955,7 +845,7 @@ func TestOpenCodeSnapshotWriterCrossesQuietOpen(t *testing.T) {
 				}
 			}
 			beforeOpen := openCodeFixtureFiles(t, path)
-			if err := view.openAndPin(nil); !errors.Is(err, ErrSourceChanged) {
+			if err := view.openAndPin(); !errors.Is(err, ErrSourceChanged) {
 				t.Fatalf("quiet read survived a writer crossing the preflight: %v", err)
 			}
 			view.Close()
@@ -1016,8 +906,7 @@ func TestOpenCodeSnapshotCheckpointWithPinnedReader(t *testing.T) {
 			if pending, err := OpenCodePending(ctx, s); err != nil || !pending {
 				t.Fatalf("post-checkpoint commit not pending: %v %v", pending, err)
 			}
-			fresh, next := openCodeTestCapture(t, ctx, a, slot, openCodeTestRegistration(t, 1, c.Lineage,
-				OpenCodeHistory{Complete: true, Lineages: []OpenCodeLineageHistory{openCodeTestHistory(t, c)}}))
+			fresh, next := openCodeTestCapture(t, ctx, a, slot, CommittedRegistration{Version: 1, Lineage: c.Lineage})
 			newMarks, _ := openCodeTestEnumerate(t, fresh, 1)
 			newPrepared, err := fresh.Read(ctx, newMarks[0], Cursor{})
 			if err != nil || next.Lineage != c.Lineage || newPrepared.Records[1].Value["input"] != int64(9) ||
@@ -1033,8 +922,7 @@ func TestOpenCodeSnapshotCheckpointWithPinnedReader(t *testing.T) {
 			if mode == "TRUNCATE" {
 				// The writer is still open and both sidecars exist, but
 				// the main file now holds all the committed data.
-				truncated, capture := openCodeTestCapture(t, ctx, a, slot, openCodeTestRegistration(t, 1, c.Lineage,
-					OpenCodeHistory{Complete: true, Lineages: []OpenCodeLineageHistory{openCodeTestHistory(t, c)}}))
+				truncated, capture := openCodeTestCapture(t, ctx, a, slot, CommittedRegistration{Version: 1, Lineage: c.Lineage})
 				marks, manifest := openCodeTestEnumerate(t, truncated, 1)
 				got, err := truncated.Read(ctx, marks[0], Cursor{})
 				if err != nil || got.Records[1].Value["input"] != int64(9) {
@@ -1089,7 +977,7 @@ func TestOpenCodeSnapshotRejectsDiscontinuousRestore(t *testing.T) {
 }
 
 func TestOpenCodeSnapshotKnownLineageEmptyRejection(t *testing.T) {
-	for _, fault := range []string{"object", "view", "canceled", "manifest", "registration", "lineageProof"} {
+	for _, fault := range []string{"object", "view", "canceled", "manifest", "registration", "objectProof"} {
 		t.Run(fault, func(t *testing.T) {
 			home := openCodeTestHome(t)
 			path := openCodeTestPath(home)
@@ -1099,14 +987,11 @@ func TestOpenCodeSnapshotKnownLineageEmptyRejection(t *testing.T) {
 			ctx := context.Background()
 			a, slot := openCodeTestAdapter(t, home, true)
 			old, first := openCodeTestCapture(t, ctx, a, slot, openCodeNoHistory(t))
-			reg := openCodeTestRegistration(t, 1, first.Lineage, OpenCodeHistory{
-				Complete: true, Lineages: []OpenCodeLineageHistory{openCodeTestHistory(t, first)},
-			})
+			old.Close()
 			openCodeExec(t, db, `DELETE FROM session_v2`)
-			s, c := openCodeTestCapture(t, ctx, a.WithContinuity(OpenCodeContinuation(old)), slot, reg)
-			_, proof := openCodeTestProof(t, c)
-			if c.State != KnownLineage || c.Lineage != first.Lineage || proof.Method != "wal" {
-				t.Fatalf("fixture did not prove same-lineage deletion: %+v %+v", c, proof)
+			s, c := openCodeTestCapture(t, ctx, a, slot, CommittedRegistration{Version: 1, Lineage: first.Lineage})
+			if c.State != KnownLineage || c.Lineage != first.Lineage {
+				t.Fatalf("the emptied database lost its lineage: %+v", c)
 			}
 			marks, manifest := openCodeTestEnumerate(t, s, 0)
 			memberCalls := 0
@@ -1139,9 +1024,8 @@ func TestOpenCodeSnapshotKnownLineageEmptyRejection(t *testing.T) {
 				manifest.MembersDigest = strings.Repeat("a", 64)
 			case "registration":
 				c.RegistrationVersion++
-			case "lineageProof":
-				proof.PreviousWALEnd = strings.Repeat("a", 64)
-				c.AdapterProof, _ = json.Marshal(proof)
+			case "objectProof":
+				c.ObjectProof[0] = 'X'
 			}
 			if err := s.RevalidateContainer(ctx, c, manifest); !errors.Is(err, want) {
 				t.Fatalf("known zero-member container accepted %s: got %v, want %v", fault, err, want)
@@ -1297,7 +1181,7 @@ func openCodeProcessFixture(t *testing.T) (string, string, *openCodeTestWriter) 
 }
 
 func openCodeGrow(id string, seq int) string {
-	return fmt.Sprintf(`INSERT INTO session_message VALUES ('%s','s',3,%d,'user',json_object('text',hex(zeroblob(9000))))`, id, seq)
+	return fmt.Sprintf(`INSERT INTO session_message(id,session_id,time_created,seq,type,data) VALUES ('%s','s',3,%d,'user',json_object('text',hex(zeroblob(9000))))`, id, seq)
 }
 
 func openCodeTestInput(t *testing.T, s LogicalSnapshot, mark LogicalMark) (int64, Prepared) {
@@ -1455,9 +1339,6 @@ func TestOpenCodeSnapshotPendingSeesUnpublishedCommit(t *testing.T) {
 	if got, _ := openCodeTestInput(t, s, marks[0]); got != 7 {
 		t.Fatalf("captured an unpublished commit: %d", got)
 	}
-	if s.(*openCodeSnapshot).view.exactWAL {
-		t.Fatal("claimed a log end the view does not include as lineage evidence")
-	}
 	files := openCodeFixtureFiles(t, path)[:1]
 	log, err := os.Stat(path + "-wal")
 	if err != nil {
@@ -1510,7 +1391,7 @@ func TestOpenCodeSnapshotWriterExitsBeforeWALOpen(t *testing.T) {
 			t.Fatalf("the writer left its sidecars: %+v", before)
 		}
 	}
-	if err := view.openAndPin(nil); !errors.Is(err, ErrOpenCodeUnavailable) {
+	if err := view.openAndPin(); !errors.Is(err, ErrOpenCodeUnavailable) {
 		t.Fatalf("read a database whose log vanished: %v", err)
 	}
 	view.Close()
@@ -1637,7 +1518,7 @@ func TestOpenCodeSnapshotVFSRefusesWrites(t *testing.T) {
 	if vfs == 0 || sqlite3.Xsqlite3_vfs_find(tls, 0) == vfs {
 		t.Fatal("the read VFS is missing or became the process default")
 	}
-	remove := (*sqlite3.Tsqlite3_vfs)(unsafe.Pointer(vfs)).FxDelete
+	remove := openCodeCMemory[sqlite3.Tsqlite3_vfs](vfs).FxDelete
 	call := *(*func(*libc.TLS, uintptr, uintptr, int32) int32)(unsafe.Pointer(&struct{ p uintptr }{remove}))
 	if rc := call(tls, vfs, target, 0); rc == sqlite3.SQLITE_OK {
 		t.Error("the read VFS deleted a file")
@@ -1838,7 +1719,7 @@ func TestOpenCodeSnapshotWriterCrossesUnattendedOpen(t *testing.T) {
 			} else {
 				view.beforePin = cross
 			}
-			err = view.openAndPin(nil)
+			err = view.openAndPin()
 			if err == nil {
 				err = view.validate(ctx)
 			}
@@ -1852,7 +1733,7 @@ func TestOpenCodeSnapshotWriterCrossesUnattendedOpen(t *testing.T) {
 			if err := view.tx.QueryRow(`SELECT tokens_input FROM session_v2`).Scan(&input); err != nil || input != tc.input {
 				t.Fatalf("read %d %v, want %d", input, err, tc.input)
 			}
-			if projected := view.projection.sessions[0].get(ocForkBoundaryID + 1); projected != fmt.Sprint(input) {
+			if projected := view.projection.sessions[0].get(ocForkSessionID + 3); projected != fmt.Sprint(input) {
 				t.Fatalf("projected %s from a view holding %d", projected, input)
 			}
 		})

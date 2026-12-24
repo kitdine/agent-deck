@@ -42,16 +42,13 @@ const (
 	openCodeRevision     = 1
 	openCodeViewTimeout  = 15 * time.Second
 	openCodeMaxRows      = 200_000
-	openCodeMaxProof     = 4 << 20
 	openCodeMaxProjected = 64 << 20
-	openCodeMaxWALFrames = 250_000
 )
 
 var (
 	ErrOpenCodeMissing           = errors.New("OpenCode database not found")
 	ErrOpenCodeUnavailable       = errors.New("OpenCode database unavailable")
 	ErrOpenCodeUnsupportedSchema = errors.New("opencode_unsupported_schema")
-	ErrOpenCodeUnprovenLineage   = errors.New("OpenCode database lineage unproven")
 	ErrOpenCodeRegistration      = errors.New("OpenCode registration is incomplete or conflicting")
 )
 
@@ -96,78 +93,12 @@ func DiscoverOpenCode(home string, registry *Registry) (*OpenCodeAdapter, Contai
 	return adapter, slot, true, nil
 }
 
-// OpenCodeObjectProof is the file identity, independent of the slot's path.
+// OpenCodeObjectProof is the file identity, independent of the slot's path. It
+// ties one round to one file. Rounds never compare it with an earlier one.
 type OpenCodeObjectProof struct {
 	Volume, Object uint64
 	BirthSeconds   int64
 	BirthNanos     int64
-}
-
-// OpenCodeLineageHistory carries accepted evidence, including detached facts.
-// ExecutionAnchors must come from independently confirmed executions only.
-type OpenCodeLineageHistory struct {
-	Lineage          string
-	Objects          []OpenCodeObjectProof
-	LatestDigest     string
-	AcceptedDigests  []string
-	ExecutionAnchors []string
-	SessionAnchors   []string
-}
-
-// OpenCodeHistory is the slot's full history, not just its current lineage.
-// Complete must be set even for an authoritative no-history baseline.
-type OpenCodeHistory struct {
-	Complete, PendingRecovery, Conflict bool
-	EmptyObservation                    *OpenCodeObjectProof
-	Lineages                            []OpenCodeLineageHistory
-}
-
-// OpenCodeRegistration encodes the typed history into T1's opaque proof.
-// The caller still owns the conditional commit and registration version.
-func OpenCodeRegistration(version uint64, active string, history OpenCodeHistory) (CommittedRegistration, error) {
-	data, err := json.Marshal(history)
-	if err != nil || len(data) > openCodeMaxProof {
-		return CommittedRegistration{}, ErrOpenCodeRegistration
-	}
-	registration := CommittedRegistration{Version: version, Lineage: active, Proof: data}
-	_, err = openCodeHistory(registration)
-	return registration, err
-}
-
-func openCodeHistory(reg CommittedRegistration) (OpenCodeHistory, error) {
-	var history OpenCodeHistory
-	if len(reg.Proof) > openCodeMaxProof || json.Unmarshal(reg.Proof, &history) != nil ||
-		!history.Complete || history.PendingRecovery || history.Conflict {
-		return history, ErrOpenCodeRegistration
-	}
-	if (len(history.Lineages) != 0 || history.EmptyObservation != nil) && reg.Version == 0 ||
-		history.EmptyObservation != nil && (len(history.Lineages) != 0 || !history.EmptyObservation.valid()) {
-		return history, ErrOpenCodeRegistration
-	}
-	seen := make(map[string]bool, len(history.Lineages))
-	for _, item := range history.Lineages {
-		if !openCodeHex(item.Lineage, 16) || seen[item.Lineage] || len(item.Objects) == 0 ||
-			!openCodeHex(item.LatestDigest, sha256.Size) {
-			return history, ErrOpenCodeRegistration
-		}
-		seen[item.Lineage] = true
-		for _, object := range item.Objects {
-			if !object.valid() {
-				return history, ErrOpenCodeRegistration
-			}
-		}
-		for _, group := range [][]string{item.AcceptedDigests, item.ExecutionAnchors, item.SessionAnchors} {
-			for _, digest := range group {
-				if !openCodeHex(digest, sha256.Size) {
-					return history, ErrOpenCodeRegistration
-				}
-			}
-		}
-	}
-	if reg.Lineage == "" && len(seen) != 0 || reg.Lineage != "" && !seen[reg.Lineage] {
-		return history, ErrOpenCodeRegistration
-	}
-	return history, nil
 }
 
 func (p OpenCodeObjectProof) valid() bool {
@@ -202,67 +133,13 @@ func openCodeHex(value string, size int) bool {
 	return err == nil
 }
 
-// OpenCodeCaptureProof distinguishes a historical restoration from evidence
-// that can authorize changes to existing facts. Candidates are not accepted
-// execution anchors until the record layer proves them and the caller commits.
-type OpenCodeCaptureProof struct {
-	Method                              string
-	Historical                          bool
-	PreviousDigest                      string
-	PreviousWALEnd, CapturedWALEnd      string
-	SessionAnchors, ExecutionCandidates []string
-}
-
-type OpenCodeAdapter struct {
-	path     string
-	previous *OpenCodeContinuity
-}
+type OpenCodeAdapter struct{ path string }
 
 var _ DatabaseAdapter = (*OpenCodeAdapter)(nil)
 
-// OpenCodeContinuity owns a still-open read view used to prove a subsequent
-// capture. It is ephemeral, time-limited, and must never be persisted.
-type OpenCodeContinuity struct {
-	view    *openCodeView
-	capture ContainerCapture
-	fresh   bool
-}
-
-func (p *OpenCodeContinuity) Close() error { return p.view.Close() }
-
-// OpenCodeContinuation obtains a live witness from a prior capture. Its
-// lifetime is shared with that snapshot.
-func OpenCodeContinuation(snapshot LogicalSnapshot) *OpenCodeContinuity {
-	if s, ok := snapshot.(*openCodeSnapshot); ok {
-		return &OpenCodeContinuity{view: s.view, capture: s.capture}
-	}
-	return nil
-}
-
-func (a *OpenCodeAdapter) WithContinuity(previous *OpenCodeContinuity) *OpenCodeAdapter {
-	return &OpenCodeAdapter{path: a.path, previous: previous}
-}
-
-// ObserveNewDatabase observes an empty initialized WAL database without
-// issuing a registration or manifest. This can witness a replacement's
-// creation even when a historical lineage prevents ObservedEmpty.
-func (a *OpenCodeAdapter) ObserveNewDatabase(ctx context.Context) (*OpenCodeContinuity, error) {
-	view, err := a.open(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if !view.exactWAL || len(view.projection.projects) != 0 || len(view.projection.sessions) != 0 ||
-		len(view.projection.messages) != 0 || view.wal.frames == 0 || view.info.Size() != view.wal.pageSize {
-		view.Close()
-		return nil, ErrOpenCodeUnprovenLineage
-	}
-	if err := view.proveEmptyCreation(ctx); err != nil {
-		view.Close()
-		return nil, err
-	}
-	return &OpenCodeContinuity{view: view, fresh: true}, nil
-}
-
+// Capture admits any readable database of a supported layout. The registered
+// lineage only qualifies keys, so that a record counts once in whichever file
+// it appears. It says nothing about which file this is.
 func (a *OpenCodeAdapter) Capture(ctx context.Context, slot Container, registration CommittedRegistration) (LogicalSnapshot, ContainerCapture, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, ContainerCapture{}, err
@@ -270,9 +147,8 @@ func (a *OpenCodeAdapter) Capture(ctx context.Context, slot Container, registrat
 	if slot != (Container{Client: sourceid.OpenCode, Slot: OpenCodeDatabaseSlot}) {
 		return nil, ContainerCapture{}, ErrPlanMismatch
 	}
-	history, err := openCodeHistory(registration)
-	if err != nil {
-		return nil, ContainerCapture{}, err
+	if registration.Lineage != "" && (registration.Version == 0 || !openCodeHex(registration.Lineage, 16)) {
+		return nil, ContainerCapture{}, ErrOpenCodeRegistration
 	}
 	view, err := a.open(ctx)
 	if err != nil {
@@ -284,23 +160,22 @@ func (a *OpenCodeAdapter) Capture(ctx context.Context, slot Container, registrat
 			view.Close()
 		}
 	}()
-	lineage, state, proof, err := a.prove(view, history)
-	if err != nil {
-		return nil, ContainerCapture{}, err
+	lineage, state := registration.Lineage, KnownLineage
+	if lineage == "" {
+		state = ObservedEmpty
+		if len(view.projection.sessions) != 0 {
+			lineage, state = openCodeNonce(), FirstAdmission
+		}
 	}
 	if err := view.validate(ctx); err != nil {
 		return nil, ContainerCapture{}, err
 	}
 	objectProof, _ := json.Marshal(view.object)
-	adapterProof, err := json.Marshal(proof)
-	if err != nil || len(adapterProof) > openCodeMaxProof {
-		return nil, ContainerCapture{}, ErrOpenCodeUnavailable
-	}
 	generation := openCodeDigest(openCodeNonce(), view.projection.digest)
 	capture := ContainerCapture{
 		Client: slot.Client, ContainerKey: slot.Slot, FormatID: FormatOpenCodeSQLite, FormatRevision: openCodeRevision,
 		Generation: generation, ProjectionDigest: view.projection.digest, State: state, Lineage: lineage,
-		RegistrationVersion: registration.Version, ObjectProof: objectProof, AdapterProof: adapterProof,
+		RegistrationVersion: registration.Version, ObjectProof: objectProof,
 	}
 	snapshot, err := newOpenCodeSnapshot(view, capture)
 	if err != nil {
@@ -308,97 +183,6 @@ func (a *OpenCodeAdapter) Capture(ctx context.Context, slot Container, registrat
 	}
 	keep = true
 	return snapshot, cloneOpenCodeCapture(capture), nil
-}
-
-func (a *OpenCodeAdapter) prove(view *openCodeView, history OpenCodeHistory) (string, LineageState, OpenCodeCaptureProof, error) {
-	p := view.projection
-	proof := OpenCodeCaptureProof{SessionAnchors: p.sessionAnchors, ExecutionCandidates: p.executionAnchors}
-	if len(history.Lineages) == 0 {
-		if len(p.sessions) == 0 {
-			proof.Method = "empty"
-			return "", ObservedEmpty, proof, nil
-		}
-		proof.Method = "first"
-		if history.EmptyObservation != nil && *history.EmptyObservation == view.object {
-			proof.Method = "first-after-empty"
-		}
-		return openCodeNonce(), FirstAdmission, proof, nil
-	}
-
-	// Track contradictions across ALL known lineages before accepting a
-	// match. An object association alone is not continuity evidence.
-	var matched *OpenCodeLineageHistory
-	contested := false
-	sessionOverlap := false
-	continuous := a.continues(view)
-	for i := range history.Lineages {
-		h := &history.Lineages[i]
-		objectMatch := slices.Contains(h.Objects, view.object)
-		digestMatch := p.digest == h.LatestDigest || slices.Contains(h.AcceptedDigests, p.digest)
-		executionMatch := openCodeOverlap(h.ExecutionAnchors, p.executionSet)
-		sameSession := openCodeOverlap(h.SessionAnchors, p.sessionSet)
-		sessionOverlap = sessionOverlap || sameSession
-		sessionMatch := len(history.Lineages) == 1 && len(h.ExecutionAnchors) == 0 && sameSession
-		witness := objectMatch && continuous && !a.previous.fresh &&
-			a.previous.capture.Lineage == h.Lineage && a.previous.capture.ProjectionDigest == h.LatestDigest
-		matches := executionMatch && (objectMatch || digestMatch) || objectMatch && sessionMatch || witness
-		switch {
-		case matches && matched != nil:
-			return "", 0, proof, ErrOpenCodeUnprovenLineage
-		case matches:
-			matched = h
-			switch {
-			case digestMatch && p.digest != h.LatestDigest:
-				proof.Method, proof.Historical = "historical", true
-			case !objectMatch:
-				proof.Method = "restored"
-			case witness:
-				proof.Method = "wal"
-			case executionMatch:
-				proof.Method = "execution-anchor"
-			default:
-				proof.Method = "unsettled-session-anchor"
-			}
-		case objectMatch || executionMatch || digestMatch && len(p.sessions) != 0:
-			contested = true
-		}
-	}
-	if matched != nil && !contested {
-		proof.PreviousDigest = matched.LatestDigest
-		if proof.Method == "wal" {
-			proof.PreviousWALEnd, proof.CapturedWALEnd = a.previous.view.wal.digest, view.wal.digest
-		}
-		return matched.Lineage, KnownLineage, proof, nil
-	}
-	if matched == nil && !contested && !sessionOverlap && p.independent && len(p.executionAnchors) != 0 &&
-		continuous && a.previous.fresh {
-		proof.Method = "independent-wal"
-		proof.PreviousDigest = a.previous.view.projection.digest
-		proof.PreviousWALEnd, proof.CapturedWALEnd = a.previous.view.wal.digest, view.wal.digest
-		return openCodeNonce(), FirstAdmission, proof, nil
-	}
-	return "", 0, proof, ErrOpenCodeUnprovenLineage
-}
-
-func (a *OpenCodeAdapter) continues(view *openCodeView) bool {
-	prior := a.previous
-	if prior == nil || prior.view.object != view.object ||
-		!prior.view.exactWAL || !view.exactWAL ||
-		prior.view.wal.frames == 0 || view.wal.frames < prior.view.wal.frames ||
-		prior.fresh && view.wal.frames == prior.view.wal.frames {
-		return false
-	}
-	return view.wal.identity == prior.view.wal.identity && view.priorWALDigest == prior.view.wal.digest &&
-		prior.view.validate(view.ctx) == nil
-}
-
-func openCodeOverlap(anchors []string, current map[string]bool) bool {
-	for _, anchor := range anchors {
-		if current[anchor] {
-			return true
-		}
-	}
-	return false
 }
 
 func openCodeNonce() string {
@@ -425,9 +209,6 @@ type openCodeView struct {
 	beforePin      func() // test seam: after the index sample, before the pin
 	index          openCodeIndex
 	unattended     bool // pinned with sidecars left behind, but no writer
-	wal            openCodeWAL
-	priorWALDigest string
-	exactWAL       bool
 	projection     openCodeProjection
 }
 
@@ -461,7 +242,7 @@ func (a *OpenCodeAdapter) open(ctx context.Context) (*openCodeView, error) {
 	if err := view.chooseReadMode(); err != nil {
 		return nil, err
 	}
-	if err := view.openAndPin(a.previous); err != nil {
+	if err := view.openAndPin(); err != nil {
 		if view.ctx.Err() != nil {
 			return nil, view.ctx.Err()
 		}
@@ -495,7 +276,7 @@ func (v *openCodeView) chooseReadMode() error {
 	return nil
 }
 
-func (v *openCodeView) openAndPin(previous *OpenCodeContinuity) error {
+func (v *openCodeView) openAndPin() error {
 	if err := registerOpenCodeReadVFS(); err != nil {
 		return err
 	}
@@ -534,9 +315,8 @@ func (v *openCodeView) openAndPin(previous *OpenCodeContinuity) error {
 	if v.beforeRead != nil {
 		v.beforeRead()
 	}
-	var scan openCodeWALScan
 	if !v.quiet {
-		if scan, err = v.scanActive(); err != nil {
+		if err := v.attach(); err != nil {
 			return err
 		}
 	}
@@ -556,9 +336,13 @@ func (v *openCodeView) openAndPin(previous *OpenCodeContinuity) error {
 		if mode != "wal" {
 			return ErrSourceChanged
 		}
-		if err := v.pinWAL(scan, previous); err != nil {
-			return err
+		// Still unattended after the pin: the view was read from the main file
+		// alone. A writer that came and crashed in between left a log to recover.
+		index, err := v.sampleIndex(v.ctx, v.tx)
+		if err != nil || index.needsRecovery() {
+			return ErrOpenCodeUnavailable
 		}
+		v.unattended = !index.attached
 	}
 	if err := validateOpenCodeSchema(v.ctx, v.tx); err != nil {
 		return err
@@ -573,61 +357,24 @@ func (v *openCodeView) openAndPin(previous *OpenCodeContinuity) error {
 	return v.checkSidecars()
 }
 
-// openCodeWALScan is what the WAL file held shortly before the view was
-// pinned. known is false when a writer restarted the log during the scan.
-type openCodeWALScan struct {
-	wal   openCodeWAL
-	known bool
-}
-
-// scanActive runs one read before the pinned transaction. From that read on,
+// attach runs one read before the pinned transaction. From that read on,
 // this connection holds SQLite's shared lock on the database file, so no
 // writer can remove the sidecars. The index is sampled last, and before the
 // pin: every commit it covers is in the view, and every commit missing from
 // the view changes it.
-func (v *openCodeView) scanActive() (openCodeWALScan, error) {
-	var scan openCodeWALScan
+func (v *openCodeView) attach() error {
 	var schema int
 	if err := v.conn.QueryRowContext(v.ctx, "PRAGMA main.schema_version").Scan(&schema); err != nil {
-		return scan, ErrOpenCodeUnavailable
-	}
-	if err := v.checkSidecars(); err != nil {
-		return scan, err
-	}
-	var err error
-	scan.wal, _, err = readOpenCodeWAL(v.ctx, v.resolved+"-wal", 0, nil)
-	if err != nil && !errors.Is(err, ErrSourceChanged) {
-		return scan, err
-	}
-	scan.known = err == nil
-	v.index, err = v.sampleIndex(v.ctx, v.conn)
-	if err != nil || v.index.needsRecovery() {
-		return scan, ErrOpenCodeUnavailable
-	}
-	return scan, nil
-}
-
-// pinWAL records where the pinned view ends, for lineage evidence only. If a
-// writer crossed the pin, or a commit was in the file but not yet published,
-// the view stays readable but cannot bridge lineage across captures.
-func (v *openCodeView) pinWAL(scan openCodeWALScan, previous *OpenCodeContinuity) error {
-	priorFrames := 0
-	if previous != nil && previous.view.object == v.object {
-		priorFrames = previous.view.wal.frames
-	}
-	pinned, prior, err := readOpenCodeWAL(v.ctx, v.resolved+"-wal", priorFrames, nil)
-	if err != nil && !errors.Is(err, ErrSourceChanged) {
-		return err
-	}
-	// Still unattended after the pin: the view was read from the main file
-	// alone. A writer that came and crashed in between left a log to recover.
-	index, err2 := v.sampleIndex(v.ctx, v.tx)
-	if err2 != nil || index.needsRecovery() {
 		return ErrOpenCodeUnavailable
 	}
-	v.unattended = !index.attached
-	v.wal, v.priorWALDigest = scan.wal, prior
-	v.exactWAL = scan.known && err == nil && scan.wal == pinned && v.index.endsAt(scan.wal)
+	if err := v.checkSidecars(); err != nil {
+		return err
+	}
+	var err error
+	v.index, err = v.sampleIndex(v.ctx, v.conn)
+	if err != nil || v.index.needsRecovery() {
+		return ErrOpenCodeUnavailable
+	}
 	return nil
 }
 
@@ -790,43 +537,6 @@ func (v *openCodeView) sampleIndex(ctx context.Context, db interface {
 	return index, nil
 }
 
-// endsAt reports whether the published log ends at the last commit in the
-// file. mxFrame is native-endian; the salt keeps the WAL file's byte order.
-func (i openCodeIndex) endsAt(wal openCodeWAL) bool {
-	return i.attached && int(binary.NativeEndian.Uint32(i.header[16:20])) == wal.frames &&
-		(wal.frames == 0 || hex.EncodeToString(i.header[32:40]) == wal.salt)
-}
-
-func (v *openCodeView) proveEmptyCreation(ctx context.Context) error {
-	// The main file is still the one-page SQLite bootstrap. Each source
-	// table must have an allocated root in the captured WAL and that root
-	// must have been written exactly once. A table already used and then
-	// emptied writes its initial root again. Reject migrated/rebuilt roots
-	// we cannot prove by this conservative witness.
-	pageWrites := make(map[uint32]int, len(openCodeTables))
-	for _, table := range openCodeTables {
-		var root uint32
-		err := v.tx.QueryRowContext(ctx, `SELECT rootpage FROM main.sqlite_schema WHERE type='table' AND name=?`, table.name).Scan(&root)
-		if err != nil || root <= 1 {
-			return errors.Join(ErrOpenCodeUnprovenLineage, ctx.Err())
-		}
-		pageWrites[root] = 0
-	}
-	wal, prior, err := readOpenCodeWAL(ctx, v.resolved+"-wal", v.wal.frames, pageWrites)
-	if err != nil {
-		return err
-	}
-	if wal.identity != v.wal.identity || prior != v.wal.digest {
-		return ErrSourceChanged
-	}
-	for _, count := range pageWrites {
-		if count != 1 {
-			return ErrOpenCodeUnprovenLineage
-		}
-	}
-	return v.validate(ctx)
-}
-
 func (v *openCodeView) Close() error {
 	v.closeOnce.Do(func() {
 		if v.tx != nil {
@@ -847,13 +557,6 @@ func (v *openCodeView) Close() error {
 	return v.closeErr
 }
 
-type openCodeWAL struct {
-	identity, digest string
-	salt             string
-	pageSize         int64
-	frames           int
-}
-
 func statOpenCodeWAL(path string) (os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if Absent(err) {
@@ -863,91 +566,6 @@ func statOpenCodeWAL(path string) (os.FileInfo, error) {
 		return nil, ErrOpenCodeUnavailable
 	}
 	return info, nil
-}
-
-// SQLite owns WAL locking and page validation. This observer only reads the
-// header and frame headers (page number, commit boundary, salt, checksum).
-// A rolling digest proves the old committed prefix was not reset/reused.
-func readOpenCodeWAL(ctx context.Context, path string, prefix int, pageWrites map[uint32]int) (openCodeWAL, string, error) {
-	var wal openCodeWAL
-	var prior string
-	info, err := statOpenCodeWAL(path)
-	if err != nil || info == nil {
-		return wal, prior, err
-	}
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return wal, prior, ErrOpenCodeUnavailable
-	}
-	defer file.Close()
-	opened, err := file.Stat()
-	if err != nil || !os.SameFile(info, opened) {
-		return wal, prior, ErrSourceChanged
-	}
-	object, err := openCodeObject(opened)
-	if err != nil {
-		return wal, prior, err
-	}
-	identity, _ := json.Marshal(object)
-	wal.identity = string(identity)
-	if opened.Size() == 0 {
-		return wal, prior, nil
-	}
-	var header [32]byte
-	if _, err := file.ReadAt(header[:], 0); err != nil {
-		return wal, prior, ErrSourceChanged
-	}
-	magic := binary.BigEndian.Uint32(header[:4])
-	wal.pageSize = int64(binary.BigEndian.Uint32(header[8:12]))
-	if magic != 0x377f0682 && magic != 0x377f0683 || binary.BigEndian.Uint32(header[4:8]) != 3007000 ||
-		wal.pageSize < 512 || wal.pageSize > 65536 || wal.pageSize&(wal.pageSize-1) != 0 {
-		return wal, prior, ErrOpenCodeUnavailable
-	}
-	wal.salt = hex.EncodeToString(header[16:24])
-	count := (opened.Size() - int64(len(header))) / (wal.pageSize + 24)
-	if count > openCodeMaxWALFrames {
-		return wal, prior, ErrOpenCodeUnavailable
-	}
-	sum := sha256.New()
-	sum.Write(header[:])
-	var frame [24]byte
-	var committed [sha256.Size]byte
-	for i := 1; i <= int(count); i++ {
-		if err := ctx.Err(); err != nil {
-			return wal, prior, err
-		}
-		pos := int64(len(header)) + int64(i-1)*(wal.pageSize+24)
-		if _, err := file.ReadAt(frame[:], pos); err != nil {
-			return wal, prior, ErrSourceChanged
-		}
-		page := binary.BigEndian.Uint32(frame[:4])
-		if !bytes.Equal(frame[8:16], header[16:24]) || page == 0 {
-			break // stale bytes beyond the current WAL generation
-		}
-		if count, tracked := pageWrites[page]; tracked && i <= prefix {
-			pageWrites[page] = count + 1
-		}
-		sum.Write(frame[:])
-		if binary.BigEndian.Uint32(frame[4:8]) != 0 {
-			wal.frames = i
-			sum.Sum(committed[:0])
-			if i == prefix {
-				prior = hex.EncodeToString(committed[:])
-			}
-		}
-	}
-	if wal.frames > 0 {
-		wal.digest = hex.EncodeToString(committed[:])
-	}
-	var check [32]byte
-	if _, err := file.ReadAt(check[:], 0); err != nil || check != header {
-		return wal, prior, ErrSourceChanged
-	}
-	current, err := os.Lstat(path)
-	if err != nil || !os.SameFile(opened, current) {
-		return wal, prior, ErrSourceChanged
-	}
-	return wal, prior, nil
 }
 
 const (
@@ -1014,8 +632,8 @@ func registerOpenCodeReadVFS() error {
 		if raw == 0 {
 			return
 		}
-		vfs := (*sqlite3.Tsqlite3_vfs)(unsafe.Pointer(raw))
-		*vfs = *(*sqlite3.Tsqlite3_vfs)(unsafe.Pointer(openCodeUnixVFS))
+		vfs := openCodeCMemory[sqlite3.Tsqlite3_vfs](raw)
+		*vfs = *openCodeCMemory[sqlite3.Tsqlite3_vfs](openCodeUnixVFS)
 		vfs.FzName, vfs.FpNext = name, 0
 		// Reserve one word after the ordinary Unix sqlite3_file for the
 		// original VFS methods. The underlying opener still sees its own size.
@@ -1037,13 +655,21 @@ func openCodeCFunction[T any](f T) uintptr {
 	return *(*uintptr)(unsafe.Pointer(&struct{ f T }{f}))
 }
 
+// openCodeCMemory views C memory: SQLite's allocations, its callback arguments
+// and the mapped WAL index. The Go heap never holds any of it, so no Go pointer
+// exists to derive these addresses from and the collector has nothing to track.
+// Never pass the address of a Go value; race builds reject one from the heap.
+func openCodeCMemory[T any](address uintptr) *T {
+	return (*T)(unsafe.Add(unsafe.Pointer(nil), address))
+}
+
 func openCodeOriginalMethodsSlot(file uintptr) *uintptr {
-	unix := (*sqlite3.Tsqlite3_vfs)(unsafe.Pointer(openCodeUnixVFS))
-	return (*uintptr)(unsafe.Add(unsafe.Pointer(file), unix.FszOsFile))
+	unix := openCodeCMemory[sqlite3.Tsqlite3_vfs](openCodeUnixVFS)
+	return (*uintptr)(unsafe.Add(unsafe.Pointer(openCodeCMemory[byte](file)), unix.FszOsFile))
 }
 
 func openCodeOriginalMethods(file uintptr) *sqlite3.Tsqlite3_io_methods {
-	return (*sqlite3.Tsqlite3_io_methods)(unsafe.Pointer(*openCodeOriginalMethodsSlot(file)))
+	return openCodeCMemory[sqlite3.Tsqlite3_io_methods](*openCodeOriginalMethodsSlot(file))
 }
 
 func openCodeVFSOpen(tls *libc.TLS, _, name, file uintptr, flags int32, out uintptr) int32 {
@@ -1055,13 +681,13 @@ func openCodeVFSOpen(tls *libc.TLS, _, name, file uintptr, flags int32, out uint
 	}
 	flags &^= sqlite3.SQLITE_OPEN_READWRITE | sqlite3.SQLITE_OPEN_CREATE | sqlite3.SQLITE_OPEN_DELETEONCLOSE | sqlite3.SQLITE_OPEN_AUTOPROXY
 	flags |= sqlite3.SQLITE_OPEN_READONLY | sqlite3.SQLITE_OPEN_NOFOLLOW
-	unix := (*sqlite3.Tsqlite3_vfs)(unsafe.Pointer(openCodeUnixVFS))
+	unix := openCodeCMemory[sqlite3.Tsqlite3_vfs](openCodeUnixVFS)
 	open := *(*func(*libc.TLS, uintptr, uintptr, uintptr, int32, uintptr) int32)(unsafe.Pointer(&struct{ p uintptr }{unix.FxOpen}))
 	rc := open(tls, openCodeUnixVFS, name, file, flags, out)
 	if rc != sqlite3.SQLITE_OK || flags&sqlite3.SQLITE_OPEN_MAIN_DB == 0 {
 		return rc
 	}
-	db := (*sqlite3.Tsqlite3_file)(unsafe.Pointer(file))
+	db := openCodeCMemory[sqlite3.Tsqlite3_file](file)
 	original := db.FpMethods
 	*openCodeOriginalMethodsSlot(file) = original
 	wrapped, ok := openCodeVFSMethods.Load(original)
@@ -1072,7 +698,7 @@ func openCodeVFSOpen(tls *libc.TLS, _, name, file uintptr, flags int32, out uint
 			close(tls, file)
 			return sqlite3.SQLITE_NOMEM
 		}
-		methods := (*sqlite3.Tsqlite3_io_methods)(unsafe.Pointer(raw))
+		methods := openCodeCMemory[sqlite3.Tsqlite3_io_methods](raw)
 		*methods = *openCodeOriginalMethods(file)
 		methods.FxFileControl = openCodeCFunction(openCodeVFSFileControl)
 		if methods.FxShmMap != 0 {
@@ -1104,7 +730,7 @@ func openCodeVFSShmMap(tls *libc.TLS, file uintptr, region, size, _ int32, out u
 
 func openCodeVFSFileControl(tls *libc.TLS, file uintptr, op int32, arg uintptr) int32 {
 	if op == sqlite3.SQLITE_FCNTL_PRAGMA && arg != 0 {
-		args := (*[3]uintptr)(unsafe.Pointer(arg))
+		args := openCodeCMemory[[3]uintptr](arg)
 		if libc.GoString(args[1]) == openCodeIndexPragma {
 			return openCodeVFSIndexHeader(tls, file, &args[0])
 		}
@@ -1123,9 +749,9 @@ func openCodeVFSIndexHeader(tls *libc.TLS, file uintptr, out *uintptr) int32 {
 	}
 	mapped := tls.Alloc(8)
 	defer tls.Free(8)
-	*(*uintptr)(unsafe.Pointer(mapped)) = 0
+	*openCodeCMemory[uintptr](mapped) = 0
 	rc := openCodeVFSShmMap(tls, file, 0, openCodeWALIndexRegion, 0, mapped)
-	shm := *(*uintptr)(unsafe.Pointer(mapped))
+	shm := *openCodeCMemory[uintptr](mapped)
 	var value string
 	switch {
 	case rc == sqlite3.SQLITE_READONLY_CANTINIT:
@@ -1136,7 +762,7 @@ func openCodeVFSIndexHeader(tls *libc.TLS, file uintptr, out *uintptr) int32 {
 		return sqlite3.SQLITE_IOERR
 	default:
 		var header [openCodeIndexHeaderSize]byte
-		words := (*[openCodeIndexHeaderSize / 4]uint32)(unsafe.Pointer(shm))
+		words := openCodeCMemory[[openCodeIndexHeaderSize / 4]uint32](shm)
 		for i := range words {
 			binary.NativeEndian.PutUint32(header[4*i:], atomic.LoadUint32(&words[i]))
 		}
@@ -1146,7 +772,7 @@ func openCodeVFSIndexHeader(tls *libc.TLS, file uintptr, out *uintptr) int32 {
 	if buf == 0 {
 		return sqlite3.SQLITE_NOMEM
 	}
-	result := unsafe.Slice((*byte)(unsafe.Pointer(buf)), len(value)+1)
+	result := unsafe.Slice(openCodeCMemory[byte](buf), len(value)+1)
 	copy(result, value)
 	result[len(value)] = 0
 	*out = buf
@@ -1164,9 +790,9 @@ var openCodeTables = []struct {
 	{"project", []openCodeColumn{{"id", "TEXT"}, {"name", "TEXT"}}},
 	{"session_v2", []openCodeColumn{{"id", "TEXT"}, {"project_id", "TEXT"}, {"time_created", "INTEGER"},
 		{"fork_session_id", "TEXT"}, {"fork_boundary", "TEXT"}, {"tokens_input", "INTEGER"}, {"tokens_output", "INTEGER"},
-		{"tokens_reasoning", "INTEGER"}, {"tokens_cache_read", "INTEGER"}, {"tokens_cache_write", "INTEGER"}}},
+		{"tokens_reasoning", "INTEGER"}, {"tokens_cache_read", "INTEGER"}, {"tokens_cache_write", "INTEGER"}, {"time_updated", "INTEGER"}}},
 	{"session_message", []openCodeColumn{{"id", "TEXT"}, {"session_id", "TEXT"}, {"time_created", "INTEGER"},
-		{"seq", "INTEGER"}, {"type", "TEXT"}, {"data", "TEXT"}}},
+		{"seq", "INTEGER"}, {"type", "TEXT"}, {"data", "TEXT"}, {"time_updated", "INTEGER"}}},
 }
 
 func validateOpenCodeSchema(ctx context.Context, tx *sql.Tx) error {
@@ -1248,10 +874,6 @@ func (r openCodeRow) get(index int) string { return r.fields[index].value }
 type openCodeProjection struct {
 	digest                       string
 	projects, sessions, messages []openCodeRow
-	sessionAnchors               []string
-	executionAnchors             []string
-	sessionSet, executionSet     map[string]bool
-	independent                  bool
 }
 
 const (
@@ -1259,24 +881,11 @@ const (
 	ocProjectID
 	ocSessionCreated
 	ocForkSessionID
-	ocForkBoundaryType
-	ocForkBoundaryID
 )
 
 const (
 	ocMessageID = iota
 	ocMessageSessionID
-	ocMessageCreated
-	ocMessageSequence
-	ocMessageType
-	ocMessageNativeCreated
-	ocMessageCompleted
-	ocMessageStatus
-	ocMessageFinish
-	ocMessageError
-	ocMessageProvider
-	ocMessageModel
-	ocMessageFirstToken
 )
 
 func openCodeJSON(column, path, kind string) string {
@@ -1304,7 +913,7 @@ func openCodeColumnSQL(name string) string {
 }
 
 func readOpenCodeProjection(ctx context.Context, tx *sql.Tx) (openCodeProjection, error) {
-	p := openCodeProjection{sessionSet: map[string]bool{}, executionSet: map[string]bool{}, independent: true}
+	var p openCodeProjection
 	project := []string{openCodeColumnSQL("id"), openCodeColumnSQL("name")}
 	session := []string{openCodeColumnSQL("id"), openCodeColumnSQL("project_id"), openCodeColumnSQL("time_created"), openCodeColumnSQL("fork_session_id"),
 		openCodeJSON("fork_boundary", "$.type", "text"), openCodeJSON("fork_boundary", "$.messageID", "text")}
@@ -1318,6 +927,7 @@ func readOpenCodeProjection(ctx context.Context, tx *sql.Tx) (openCodeProjection
 	for _, path := range []string{"input", "output", "reasoning", "cache.read", "cache.write"} {
 		message = append(message, openCodeJSON("data", "$.tokens."+path, "integer"))
 	}
+	message = append(message, openCodeColumnSQL("time_updated"))
 	budget := openCodeMaxProjected
 	for i, selectList := range [][]string{project, session, message} {
 		rows, err := readOpenCodeRows(ctx, tx, openCodeTables[i].name, selectList, &budget)
@@ -1356,7 +966,6 @@ func readOpenCodeProjection(ctx context.Context, tx *sql.Tx) (openCodeProjection
 			return p, ErrOpenCodeUnavailable
 		}
 	}
-	p.anchors()
 	return p, nil
 }
 
@@ -1414,51 +1023,6 @@ func openCodeScalar(kind string, value any) openCodeField {
 		}
 	}
 	return openCodeField{kind: "invalid"}
-}
-
-func (p *openCodeProjection) anchors() {
-	unforked := make(map[string]bool, len(p.sessions))
-	for _, row := range p.sessions {
-		isUnforked := row.fields[ocForkSessionID].kind == "null" &&
-			row.fields[ocForkBoundaryID].kind == "missing" && row.fields[ocForkBoundaryType].kind == "missing"
-		unforked[row.get(ocSessionID)] = isUnforked
-		p.independent = p.independent && isUnforked && row.fields[ocSessionCreated].kind == "integer"
-		if row.fields[ocSessionCreated].kind == "integer" {
-			digest := openCodeDigest("session-anchor", row.get(ocSessionID), row.get(ocSessionCreated))
-			p.sessionAnchors = append(p.sessionAnchors, digest)
-			p.sessionSet[digest] = true
-		}
-	}
-	for _, row := range p.messages {
-		// The unpublished candidate set is intentionally conservative for
-		// forks. A committed anchor may be matched by an unfinished or
-		// corrected row, since usage values do not define its identity.
-		isUnforked, found := unforked[row.get(ocMessageSessionID)]
-		p.independent = p.independent && found
-		if !found || row.fields[ocMessageCreated].kind != "integer" {
-			continue
-		}
-		timeCreated, _ := strconv.ParseInt(row.get(ocMessageCreated), 10, 64)
-		digest := OpenCodeExecutionAnchor(row.get(ocMessageSessionID), row.get(ocMessageID), timeCreated)
-		p.executionSet[digest] = true
-		if !isUnforked || row.get(ocMessageType) != "assistant" || row.fields[ocMessageCompleted].kind != "integer" ||
-			row.get(ocMessageProvider) == "" || row.get(ocMessageModel) == "" {
-			continue
-		}
-		complete := true
-		for _, field := range row.fields[ocMessageFirstToken:] {
-			complete = complete && field.kind == "integer"
-		}
-		if complete {
-			p.executionAnchors = append(p.executionAnchors, digest)
-		}
-	}
-}
-
-// OpenCodeExecutionAnchor encodes identity only. Callers must independently
-// prove execution before persisting the digest as accepted lineage history.
-func OpenCodeExecutionAnchor(sessionID, messageID string, timeCreated int64) string {
-	return openCodeDigest("execution-anchor", sessionID, messageID, strconv.FormatInt(timeCreated, 10))
 }
 
 func writeOpenCodeTable(h hash.Hash, table string, rows []openCodeRow) {
@@ -1558,7 +1122,25 @@ func newOpenCodeSnapshot(view *openCodeView, capture ContainerCapture) (*openCod
 	return s, nil
 }
 
-// OpenCodeSessionKey qualifies a native session with its proven lineage.
+// OpenCodeUpdated returns when OpenCode last changed the session of a member
+// read, and each of its messages by native ID. These times order two versions
+// of the same row. They never date usage. A time that is not a positive number
+// orders nothing and reads as zero.
+func OpenCodeUpdated(prepared Prepared) (session int64, messages map[string]int64) {
+	messages = make(map[string]int64, len(prepared.Records))
+	for _, record := range prepared.Records {
+		at := openCodeCount(record.Value, "time_updated").Value
+		switch openCodeText(record.Value, "row") {
+		case "session":
+			session = at
+		case "message":
+			messages[openCodeText(record.Value, "id")] = at
+		}
+	}
+	return session, messages
+}
+
+// OpenCodeSessionKey qualifies a native session with its lineage.
 func OpenCodeSessionKey(lineage, id string) (sourceid.Key, error) {
 	if id == "" || !utf8.ValidString(id) || !openCodeHex(lineage, 16) {
 		return sourceid.Key{}, ErrPlanMismatch
@@ -1638,14 +1220,14 @@ func (s *openCodeSnapshot) Read(ctx context.Context, mark LogicalMark, _ Cursor)
 	}
 	prepared.Records = append(prepared.Records, openCodeRecord("session", member.session,
 		[]string{"id", "project_id", "time_created", "fork_session_id", "fork_boundary_type", "fork_boundary_id",
-			"input", "output", "reasoning", "cache_read", "cache_write"}))
+			"input", "output", "reasoning", "cache_read", "cache_write", "time_updated"}))
 	for _, row := range member.data {
 		if err := s.active(ctx); err != nil {
 			return Prepared{}, err
 		}
 		prepared.Records = append(prepared.Records, openCodeRecord("message", row,
 			[]string{"id", "session_id", "time_created", "seq", "type", "native_time_created", "time_completed", "status", "finish", "error_type",
-				"provider_id", "model_id", "input", "output", "reasoning", "cache_read", "cache_write"}))
+				"provider_id", "model_id", "input", "output", "reasoning", "cache_read", "cache_write", "time_updated"}))
 	}
 	if err := s.active(ctx); err != nil {
 		return Prepared{}, err
