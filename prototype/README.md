@@ -706,3 +706,15 @@ node tools/widget-readability.mjs --only '^xl-' --out /tmp/shots   # 只跑匹�
 这是 Chrome 对网页原型的渲染。它不证明 macOS 原生字体度量、WidgetKit 画布与系统边距、
 真实系统编辑器、已放置小组件的升级、VoiceOver 或系统的单色与淡化呈现；超大号画布
 （584 × 330）是按两个中号加间距估出的近似值。
+
+## 应用更新标本
+
+自动更新（v0.11.0 T6）采用 Sparkle 的标准窗口，原型只画 AgentDeck 自己的两处：菜单栏右键菜单的更新项（右键菜单栏图标，`?appUpdate=on|available|checking`），以及设置「通用」页的「应用更新」组（`?settings=1&appUpdate=on|off|auto|checking&serving=disk`）。不带 `appUpdate` 参数时两处都不出现，对应没有更新器的本地构建。
+
+```sh
+npm --prefix prototype run --offline build:single
+node --test prototype/src/appUpdate.test.js
+node prototype/tools/auto-update-specimens.mjs --check
+```
+
+省略 `--check` 只更新 `specimens/auto-update/`。查询参数及每张 PNG 的 Git blob 见 [manifest.json](specimens/auto-update/manifest.json)。

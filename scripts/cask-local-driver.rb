@@ -7,6 +7,7 @@
 # against a stub instead.
 #
 # usage: ruby cask-local-driver.rb <cask> <appdir> <prefix> <action>
+#   auto-updates         print the auto_updates declaration (true, false or nil)
 #   apps                 print every app artifact
 #   binaries             print "<source>\t<target>" for every binary artifact
 #   formulae             print the formulae the preflight step refuses
@@ -54,6 +55,11 @@ class LocalCask
   def version(value = nil)
     @version = value unless value.nil?
     @version
+  end
+
+  def auto_updates(value = nil)
+    @auto_updates = value unless value.nil?
+    @auto_updates
   end
 
   def app(source)
@@ -113,6 +119,8 @@ def substitute(cask, value)
 end
 
 case action
+when "auto-updates"
+  puts loaded.auto_updates.inspect
 when "apps"
   loaded.apps.each { |source| puts source }
 when "binaries"

@@ -169,6 +169,44 @@ class FixtureScenarioTests(unittest.TestCase):
 
 
 class FixtureTests(unittest.TestCase):
+    def test_auto_updating_cask_fixture_uses_its_own_version_at_signing(self):
+        repository = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / 'Debug.app'
+            (fixture / 'Contents/Helpers').mkdir(parents=True)
+            (fixture / 'Contents/Resources').mkdir()
+            write_fixture_metadata(fixture)
+            helper = root / 'helper'
+            helper.write_text('replacement helper')
+
+            for version in ('1.2.3', '1.2.4'):
+                with self.subTest(version=version):
+                    bundle = root / version / 'AgentDeck.app'
+                    signed_versions = []
+
+                    def run(argv, *, env=None):
+                        if argv[0] == '/usr/bin/ditto':
+                            shutil.copytree(argv[1], argv[2])
+                        elif argv[0] == '/usr/bin/codesign':
+                            if '--sign' in argv and argv[-1] == bundle:
+                                info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
+                                signed_versions.append(info.get('CFBundleShortVersionString'))
+                        else:
+                            return 'generated completion\n'
+
+                    prepare_fixture_app(fixture, bundle, helper, version, run)
+                    checksums = root / 'checksums.txt'
+                    checksums.write_text(f'{"c" * 64}  AgentDeck_v{version}_universal.dmg\n')
+                    rendered = root / 'agentdeck-app.rb'
+                    subprocess.run(['bash', repository / 'scripts/render-homebrew-cask.sh',
+                                    repository / 'packaging/homebrew/agentdeck-app.rb.tmpl',
+                                    f'v{version}', checksums, rendered], check=True)
+                    auto_updates = subprocess.check_output(
+                        ['ruby', repository / 'scripts/cask-local-driver.rb', rendered,
+                         root / 'Applications', root / 'prefix', 'auto-updates'], text=True).strip()
+                    self.assertEqual((auto_updates, signed_versions), ('true', [version]))
+
     def test_fixture_signing_resolves_entitlements_and_seals_inside_out(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

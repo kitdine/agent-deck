@@ -190,6 +190,12 @@ check-release-distribution:
 	bash scripts/test-release-distribution.sh
 	bash scripts/test-release-preflight.sh
 
+# The appcast toolchain test fetches only the pinned Sparkle release archive.
+# Keep that setup separate from ordinary product and offline fixture tests.
+.PHONY: check-macos-appcast
+check-macos-appcast:
+	bash scripts/test-render-appcast.sh
+
 # Desktop distribution, in isolation: cask rendering, Homebrew's acceptance of
 # the rendered cask, signing order, the notarization and stapling invocations,
 # artifact assembly, Formula-to-Cask migration, and mutual exclusion. Reaches no
@@ -198,7 +204,7 @@ check-release-distribution:
 # local prefix, while the migration check runs `brew install --cask` inside a
 # fully temporary prefix and verifies that a preflight refusal rolls back. Both
 # fail when `brew` is absent rather than skipping Homebrew's own verdict.
-check-macos-distribution:
+check-macos-distribution: check-macos-appcast
 	python3 -B scripts/test-macos-distribution-cleanup.py
 	bash scripts/test-macos-distribution.sh
 	bash scripts/test-cask-migration.sh

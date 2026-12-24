@@ -551,6 +551,8 @@ enum DesktopCopy {
 	// Menu-bar item menu.
 	static let menuShows = "Menu bar shows"
 	static let menuSettings = "Settings…"
+	static let menuCheckForUpdates = "Check for Updates…"
+	static let menuUpdateAvailable = "Update Available…"
 	static let menuAbout = "About AgentDeck"
 	static let menuQuit = "Quit AgentDeck"
 
@@ -562,6 +564,14 @@ enum DesktopCopy {
 	static let settingsLoginItemNote = "Registered as a system login item; no background daemon is installed"
 	static let settingsLoginItemRefused = "Could not change the login item"
 	static let settingsLoginItemApproval = "Waiting for approval in System Settings"
+	static let settingsAppUpdates = "App Updates"
+	static let settingsCheckAutomatically = "Automatically check for updates"
+	static let settingsCheckAutomaticallyNote = "Checks GitHub for a new release once a day. Requests contain no usage or account data."
+	static let settingsInstallAutomatically = "Automatically download and install"
+	static let settingsInstallAutomaticallyNote = "Downloads new versions and installs them when AgentDeck quits."
+	static let settingsAppVersion = "Version %@"
+	static let settingsLastChecked = "Last checked: %@"
+	static let settingsNotChecked = "Not checked yet"
 	static let settingsAutomaticUpdate = "Automatically update local data"
 	static let settingsAutomaticUpdateNote =
 		"Update when logs change, without an interval. Manual updates remain available when off; OTel is controlled separately."
@@ -1055,10 +1065,14 @@ enum DesktopCopy {
 		pickerConfirm, pickerClose, pickerRequested, pickerNoMatches,
 		pickerOnlyUnavailable, pickerUnconfirmedDetail, pickerSwitchingTo, pickerReadingRoute,
 		reasonWrapperNotConfigured, reasonAlreadySelected, reasonUnknown,
-		menuShows, menuSettings, menuAbout, menuQuit,
+		menuShows, menuSettings, menuCheckForUpdates, menuUpdateAvailable, menuAbout, menuQuit,
 		settingsTitle, settingsGroupGeneral, settingsGroupMenuBar,
 		settingsLoginItem, settingsLoginItemNote, settingsLoginItemRefused,
 		settingsLoginItemApproval, settingsAutomaticUpdate,
+		settingsAppUpdates, settingsCheckAutomatically,
+		settingsCheckAutomaticallyNote, settingsInstallAutomatically,
+		settingsInstallAutomaticallyNote, settingsAppVersion,
+		settingsLastChecked, settingsNotChecked,
 		settingsAutomaticUpdateNote, settingsGroupLiveUsage, settingsOTel, settingsOTelHint, settingsOTelPrivacy, settingsOTelViewConfiguration, settingsOTelHideConfiguration, settingsOTelPreviewNote, settingsOTelOff, settingsOTelUnknown, settingsOTelUnknownHint, settingsOTelUnconfigured, settingsOTelSetup, settingsOTelReady, settingsOTelCaptureOnly, settingsOTelCaptureHint, settingsOTelDisconnected, settingsOTelMemoriesOff, settingsOTelMemoriesOffHint, settingsOTelMemoriesStopped, settingsOTelMemoriesStoppedHint, settingsOTelNotCounted, settingsOTelNotCountedHint, settingsOTelConsentTitle, settingsOTelConsentFile, settingsOTelConsentBody, settingsOTelWriteAndOn, settingsOTelSelfConfigure, settingsOTelConflict, settingsOTelReceiverOnly, settingsOTelWritten, settingsOTelRefused, settingsOTelSelfConfigured, settingsOTelRemoved, settingsOTelRestoreIncomplete, settingsOTelUserConfigKept,
 		settingsMenuBarValue,
 		settingsMenuBarValueNote, settingsMenuBarValueCost,

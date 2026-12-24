@@ -316,6 +316,60 @@ final class WidgetTimelineTests: XCTestCase {
 		}
 	}
 
+	/// After an update installs on quit, the new extension reads what the old
+	/// version last published until the App is opened again.
+	func testReadsTheSnapshotPublishedByV0100WithItsValuesAndState() throws {
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+		try v0100PublishedSnapshotFile().write(to: directory.appendingPathComponent(WidgetSnapshotReader.fileName))
+		let loader = WidgetSnapshotLoader(reader: WidgetSnapshotReader(directoryURL: directory))
+		let published = try XCTUnwrap(WidgetTimelinePolicy.date("2026-08-13T10:00:05Z"))
+		func model(
+			_ kind: AgentDeckWidgetKind, _ client: WidgetClient, _ period: WidgetPeriod, after seconds: TimeInterval = 0
+		) -> WidgetSurfaceModel {
+			loader.entry(kind: kind, client: client, period: period, now: published.addingTimeInterval(seconds)).surfaceModel
+		}
+
+		for kind in [AgentDeckWidgetKind.magnitude, .composition, .trust, .rhythm, .quota, .clientComparison] {
+			let surface = model(kind, .codex, .today)
+			XCTAssertNil(surface.loadFailure, "\(kind)")
+			XCTAssertEqual(surface.surface, .data, "\(kind)")
+		}
+
+		let today = try XCTUnwrap(model(.magnitude, .codex, .today).period?.totals)
+		XCTAssertEqual([today.tokens, today.inputTokens, today.outputTokens, today.sessions], [1440, 1200, 240, 1])
+		XCTAssertEqual(WidgetMagnitudePrice(today).qualifier, .noEstimate)
+		let week = try XCTUnwrap(model(.composition, .all, .sevenDays).period)
+		XCTAssertEqual(week.totals.tokens, 2940)
+		XCTAssertEqual(week.models.first?.model, "gpt-5")
+		XCTAssertEqual(week.models.first?.share, "81.63")
+		XCTAssertEqual(model(.rhythm, .codex, .thirtyDays).scope?.rhythm.activeDays, 3)
+
+		XCTAssertEqual(
+			model(.magnitude, .all, .today).sessionScopeRow,
+			.value(scope: .work, count: 4, unknownCount: 1, retainedAt: nil)
+		)
+		XCTAssertEqual(
+			model(.magnitude, .codex, .sevenDays).sessionScopeRow,
+			.value(scope: .work, count: 3, unknownCount: nil, retainedAt: nil)
+		)
+		XCTAssertEqual(model(.magnitude, .claude, .today).sessionScopeRow, .unavailable)
+
+		let quota = model(.quota, .codex, .today)
+		let slot = try XCTUnwrap(quota.presentedQuotaClients(family: .systemLarge).first)
+		XCTAssertEqual(slot.windows.map(\.key), ["codex", "codex_bengalfox"])
+		XCTAssertEqual(slot.windows.map(\.usedPercent), [79, 12])
+		XCTAssertEqual(quota.quotaPlan(slot, family: .systemLarge)?.name, "Pro 100")
+		XCTAssertFalse(quota.quotaNeedsAttribution(slot))
+		XCTAssertEqual(quota.qualifiers(family: .systemLarge), [])
+
+		// The old data keeps ageing by its own publication time.
+		XCTAssertFalse(model(.magnitude, .codex, .today).qualifiers.contains { $0 == .aging || $0 == .old })
+		XCTAssertTrue(model(.magnitude, .codex, .today, after: 60 * 60).qualifiers.contains(.aging))
+		XCTAssertTrue(model(.magnitude, .codex, .today, after: 24 * 60 * 60).qualifiers.contains(.old))
+	}
+
 	func testAllProviderFamiliesUseInjectedInvocationTime() {
 		let invocation = Date(timeIntervalSince1970: 42_000)
 		let loader = WidgetSnapshotLoader(loadOutcome: { .failed(.missing) })

@@ -309,6 +309,9 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 	/// observe the controllers this delegate's real startup built.
 	let sessionOrigin: SessionOriginSettingsController
 	let settingsController: SettingsWindowController
+	/// Internal read-only so tests can inspect the host's updater state without
+	/// constructing a second controller.
+	private(set) var appUpdater: AppUpdater?
 	private let periodicDriver: DesktopRefreshPeriodicDriver
 	private let automaticRefreshEnabled: Bool
 	private var itemController: MenuBarItemController?
@@ -511,6 +514,7 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			}
 		}
 		#endif
+		appUpdater = AppUpdater()
 		installMainMenu()
 		itemController = MenuBarItemController(model: model) { [weak self] in
 			self?.settingsController.show()
