@@ -419,6 +419,21 @@ func (s *Store) ApplyOriginMutation(ctx context.Context, m OriginMutation) (Orig
 	return receipt, nil
 }
 
+// TryOriginMutation answers a mutation from a core that is open for reading: a
+// conflict, a mismatch or the receipt of an earlier request. A mutation that
+// has to write ends in an SQLite error.
+func (s *Store) TryOriginMutation(ctx context.Context, m OriginMutation) (OriginReceipt, error) {
+	if err := validateOriginMutation(m); err != nil {
+		return OriginReceipt{}, err
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return OriginReceipt{}, err
+	}
+	defer tx.Rollback()
+	return applyOriginMutation(ctx, tx, m)
+}
+
 func validateOriginMutation(m OriginMutation) error {
 	if m.RequestID == "" || m.PayloadHash == "" || m.ExpectedRevision < 0 {
 		return errOriginInvalidMutation

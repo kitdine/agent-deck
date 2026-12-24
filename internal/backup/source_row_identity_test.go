@@ -25,7 +25,7 @@ func TestBackupRestoreUsageEvidenceKeepsFactsAndScrubsLocalGeneration(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if manifest.DatabaseSchemas[coreName] != 42 {
+	if manifest.DatabaseSchemas[coreName] != store.CurrentSchemaVersion {
 		t.Fatalf("archive schema: %+v", manifest)
 	}
 	assertPortable := func(core *store.Store) {
@@ -42,7 +42,7 @@ func TestBackupRestoreUsageEvidenceKeepsFactsAndScrubsLocalGeneration(t *testing
 	}
 	assertPortable(openCoreBytes(t, entries[coreName]))
 	execAll(t, source.service.Core.DB, "PRAGMA wal_checkpoint(TRUNCATE)")
-	restored := restoreInto(t, proofArchive(t, source.entries(t, false), 42))
+	restored := restoreInto(t, proofArchive(t, source.entries(t, false), store.CurrentSchemaVersion))
 	core, err := store.OpenReadOnly(t.Context(), restored)
 	if err != nil {
 		t.Fatal(err)
@@ -79,7 +79,7 @@ func TestBackupRestoreUpgradesSchema41SourceIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restored.Close()
-	if v, err := restored.SchemaVersion(t.Context()); err != nil || v != 42 {
+	if v, err := restored.SchemaVersion(t.Context()); err != nil || v != store.CurrentSchemaVersion {
 		t.Fatalf("schema=%d: %v", v, err)
 	}
 	if n := scalar[int](t, restored.DB, `SELECT count(*) FROM usage_source_files
@@ -124,7 +124,7 @@ func TestBackupRestoreRejectsInvalidSourceRowEvidence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			source := newProofSource(t)
 			execAll(t, source.service.Core.DB, tc.statement, "PRAGMA wal_checkpoint(TRUNCATE)")
-			path := proofArchive(t, source.entries(t, false), 42)
+			path := proofArchive(t, source.entries(t, false), store.CurrentSchemaVersion)
 			target := filepath.Join(t.TempDir(), "target")
 			if _, err := Restore(t.Context(), path, target, "passphrase", syntheticMachineIdentity("target")); !errors.Is(err, ErrInvalidArchive) {
 				t.Fatalf("restored malformed portable usage evidence: %v", err)

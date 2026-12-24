@@ -15,8 +15,8 @@ func TestAntigravityProofSchemaFresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer core.Close()
-	if version, err := core.SchemaVersion(ctx); err != nil || version != 42 {
-		t.Errorf("fresh core schema = %d, want 42: %v", version, err)
+	if version, err := core.SchemaVersion(ctx); err != nil || version != CurrentSchemaVersion {
+		t.Errorf("fresh core schema = %d, want %d: %v", version, CurrentSchemaVersion, err)
 	}
 	sessions, err := OpenSessions(ctx, root)
 	if err != nil {
@@ -144,8 +144,8 @@ func TestAntigravityProofSchemaSessionUpgrade(t *testing.T) {
 		}
 		if ownershipCount(t, index.DB, `SELECT count(*) FROM session_sources JOIN session_metadata USING(source_path)
 			WHERE source_path='/p' AND identity='i' AND cursor=0 AND session_id='s'`) != 1 ||
-			ownershipCount(t, index.DB, "SELECT count(*) FROM serving_generation WHERE schema_version=1") != 1 {
-			t.Fatal("session checkpoint, metadata or serving schema changed")
+			ownershipCount(t, index.DB, "SELECT schema_version FROM serving_generation") != ServingStorageVersion {
+			t.Fatal("session checkpoint, metadata or serving schema is not the expected one")
 		}
 		if err := index.Close(); err != nil {
 			t.Fatal(err)

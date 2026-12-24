@@ -34,19 +34,28 @@ func TestAntigravityProofServingGenerationBoundaries(t *testing.T) {
 	ctx := t.Context()
 	root, core, sessions := servingTestStores(t)
 	initial, err := ReadServingGeneration(ctx, root)
-	if err != nil || initial.CoreSchema != 42 || initial.SessionSchema != 1 {
+	if err != nil || initial.CoreSchema != 43 || initial.SessionSchema != 2 {
 		t.Fatalf("current generation: %+v, %v", initial, err)
 	}
-	ownershipExec(t, sessions.DB, "UPDATE serving_generation SET schema_version=2")
-	if _, err := ReadServingGeneration(ctx, root); err == nil {
-		t.Fatal("accepted unsupported session schema")
+	for _, db := range []*Store{core, sessions} {
+		var ahead *SchemaAhead
+		ownershipExec(t, db.DB, "UPDATE serving_generation SET schema_version=3")
+		if _, err := ReadServingGeneration(ctx, root); !errors.As(err, &ahead) || ahead.Stored != 3 || ahead.Supported != 2 {
+			t.Fatalf("expected storage 3 ahead of 2, got %v", err)
+		}
+		ownershipExec(t, db.DB, "UPDATE serving_generation SET schema_version=1")
+		if _, err := ReadServingGeneration(ctx, root); err == nil {
+			t.Fatal("accepted a mixed pair")
+		} else if db == sessions && !errors.Is(err, ErrMigrationRequired) {
+			t.Fatalf("mixed pair: %v", err)
+		}
+		ownershipExec(t, db.DB, "UPDATE serving_generation SET schema_version=2")
 	}
-	ownershipExec(t, sessions.DB, "UPDATE serving_generation SET schema_version=1")
-	ownershipExec(t, core.DB, "UPDATE schema_metadata SET version=43")
+	ownershipExec(t, core.DB, "UPDATE schema_metadata SET version=44")
 	for _, read := range []func(context.Context, string) (ServingGeneration, error){ReadServingGeneration, VerifyServingGeneration} {
 		var ahead *SchemaAhead
-		if _, err := read(ctx, root); !errors.As(err, &ahead) || ahead.Stored != 43 || ahead.Supported != 42 {
-			t.Fatalf("expected schema_ahead 43/42, got %v", err)
+		if _, err := read(ctx, root); !errors.As(err, &ahead) || ahead.Stored != 44 || ahead.Supported != 43 {
+			t.Fatalf("expected schema_ahead 44/43, got %v", err)
 		}
 	}
 }
@@ -452,8 +461,8 @@ func TestServingGenerationVerifyKeepsGenuineFailures(t *testing.T) {
 	if _, err := sessionStore.DB.Exec(`UPDATE serving_generation SET schema_version=schema_version+1`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyServingGeneration(ctx, root); err == nil || err.Error() != "invalid serving generation" {
-		t.Fatalf("invalid generation verified: %v", err)
+	if _, err := VerifyServingGeneration(ctx, root); !errors.As(err, &ahead) || ahead.Stored != ServingStorageVersion+1 {
+		t.Fatalf("newer session storage verified: %v", err)
 	}
 
 	// Move the WAL with the database: it still holds the old pages.

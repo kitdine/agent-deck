@@ -419,7 +419,7 @@ func TestTelemetryListenerWaitsOutAHeldStateLock(t *testing.T) {
 		time.Sleep(time.Until(released))
 		_ = lock.Release()
 	}()
-	database, err := openTelemetryStore(ctx, state)
+	database, err := openTelemetryStore(ctx, (&commandOptions{stateDir: state, format: "text"}).openStore)
 	if err != nil {
 		t.Fatalf("listener gave up while the state lock was held: %v", err)
 	}

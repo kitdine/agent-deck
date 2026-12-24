@@ -1978,7 +1978,10 @@ public struct DesktopSourceCoverageV2: Codable, Equatable, Sendable {
 }
 
 public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
-	public static let maximumSupportedCoreSchema = 42
+	public static let maximumSupportedCoreSchema = 43
+	/// Both state databases must use this coverage storage. Snapshots of an
+	/// older pair are rebuilt after the upgrade, never reused.
+	public static let supportedSessionSchema = 2
 
 	// Schema 32 adds derived caches; 33 adds telemetry observations; 34 adds
 	// session-origin storage; 35 adds a source thread identity column and
@@ -1991,6 +1994,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 	// Schema 40 adds a client scope and needs a same-version publication of both domains.
 	// Schema 41 only adds checkpoint proof, absent from the projection.
 	// Schema 42 changes usage ownership and needs a same-version publication.
+	// Schema 43 moves both databases to coverage storage 2; nothing older is retained.
 	// Keep these exceptions aligned with Go.
 	public static func compatibleCoreSchema(stored: Int, current: Int) -> Bool {
 		guard stored > 0, current <= maximumSupportedCoreSchema else { return false }
@@ -2064,7 +2068,7 @@ public struct DesktopServingSnapshotV2: Codable, Equatable, Sendable {
 		guard header.formatVersion == 1, header.wireVersion == 2, header.projectionVersion == 1,
 			!header.publicationID.isEmpty, !generation.stateIdentity.isEmpty,
 			generation.coreEpoch > 0, generation.sessionEpoch > 0,
-			(1...DesktopServingGenerationV2.maximumSupportedCoreSchema).contains(generation.coreSchema), generation.sessionSchema == 1,
+			(1...DesktopServingGenerationV2.maximumSupportedCoreSchema).contains(generation.coreSchema), generation.sessionSchema == DesktopServingGenerationV2.supportedSessionSchema,
 			generation.usageRevision >= 0, generation.sessionRevision >= 0,
 			!header.activeGeneration.isEmpty, header.pricingRevision >= 0, ["current", "stale"].contains(header.freshness),
 			header.generatedAt == payload.generatedAt, header.generatedAt == payload.data.generatedAt,

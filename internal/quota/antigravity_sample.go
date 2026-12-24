@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"os"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/store"
@@ -69,33 +70,9 @@ func (s Sampler) runAntigravitySample(ctx context.Context, lock *store.Lock, res
 			}
 			route := readAntigravityRoute(s.Scheduler.AntigravityHome)
 			keyID := localAntigravityKeyID(held.dir)
-			initial, next := state.Generation, state.Generation
-			var changed bool
-			switch {
-			case route.reason != "":
-				refusal = antigravitySampleNotOfficial()
-				if route.reason == ReasonNonSubscription || route.reason == ReasonRouteConflict {
-					changed, next, err = applyAntigravityBlockedRoute(ctx, conn, state, route.reason, s.Scheduler.now().UTC())
-				}
-			case state.signedOut():
-				refusal = antigravitySampleNotOfficial()
-			case state.baseline.keyID != "" && keyID == "":
-				// The previous comparison key is temporarily unavailable.
-				refusal = &SampleError{Code: SampleProbeFailed}
-			default:
-				if state.baseline.keyID != "" && keyID != "" && keyID != state.baseline.keyID {
-					next++
-					err = invalidateAntigravity(ctx, conn, next, s.Scheduler.now().UTC(), InvalidatedIdentityKeyReset, !state.framesAt.IsZero())
-					state.Generation = next
-					state.Invalidation = InvalidatedIdentityKeyReset
-					changed = true
-				}
-				if err == nil {
-					var sampleChanged bool
-					sampleChanged, refusal, err = s.updateAntigravitySample(ctx, conn, &result, sessionID, last, state)
-					changed = changed || sampleChanged
-				}
-			}
+			initial := state.Generation
+			changed, next, refused, err := s.applyAntigravitySample(ctx, conn, &result, sessionID, last, state, route.reason, keyID)
+			refusal = refused
 			if err != nil {
 				return false, err
 			}
@@ -120,6 +97,77 @@ func (s Sampler) runAntigravitySample(ctx context.Context, lock *store.Lock, res
 		err = refusal
 	}
 	return result, err
+}
+
+// applyAntigravitySample decides one request against the state read so far.
+func (s Sampler) applyAntigravitySample(ctx context.Context, conn *sql.Conn, result *SampleResult, sessionID string, last time.Time, state antigravityCaptureState, route Reason, keyID string) (changed bool, next Generation, refusal *SampleError, err error) {
+	next = state.Generation
+	switch {
+	case route != "":
+		refusal = antigravitySampleNotOfficial()
+		if route == ReasonNonSubscription || route == ReasonRouteConflict {
+			changed, next, err = applyAntigravityBlockedRoute(ctx, conn, state, route, s.Scheduler.now().UTC())
+		}
+	case state.signedOut():
+		refusal = antigravitySampleNotOfficial()
+	case state.baseline.keyID != "" && keyID == "":
+		// The previous comparison key is temporarily unavailable.
+		refusal = &SampleError{Code: SampleProbeFailed}
+	default:
+		if state.baseline.keyID != "" && keyID != "" && keyID != state.baseline.keyID {
+			next++
+			err = invalidateAntigravity(ctx, conn, next, s.Scheduler.now().UTC(), InvalidatedIdentityKeyReset, !state.framesAt.IsZero())
+			state.Generation = next
+			state.Invalidation = InvalidatedIdentityKeyReset
+			changed = true
+		}
+		if err == nil {
+			var sampleChanged bool
+			sampleChanged, refusal, err = s.updateAntigravitySample(ctx, conn, result, sessionID, last, state)
+			changed = changed || sampleChanged
+		}
+	}
+	return changed, next, refusal, err
+}
+
+// checkAntigravitySample is runAntigravitySample without the delivery guard,
+// which only a write needs.
+func (s Sampler) checkAntigravitySample(ctx context.Context, result SampleResult, sessionID string) (SampleResult, bool, error) {
+	conn, err := s.Scheduler.Store.db.Conn(ctx)
+	if err != nil {
+		return result, false, err
+	}
+	defer conn.Close()
+	last, err := selectedSession(ctx, conn, ClientAntigravity, sessionID)
+	if err != nil {
+		return result, false, err
+	}
+	if result.Action == SampleCancel {
+		active, err := readAntigravitySample(ctx, conn, sampleActive)
+		return result, err == nil && (active == nil || active.sessionID != sessionID), err
+	}
+	settings, err := LoadSettings(ctx, antigravityCaptureSettings{conn})
+	if err != nil {
+		return result, false, err
+	}
+	if refusal := antigravitySampleSelection(settings); refusal != nil {
+		return result, false, refusal
+	}
+	state, err := readAntigravityCaptureState(ctx, conn)
+	if err != nil {
+		return result, false, err
+	}
+	dir, err := os.Open(s.StateRoot)
+	if err != nil {
+		return result, false, err
+	}
+	defer dir.Close()
+	route := readAntigravityRoute(s.Scheduler.AntigravityHome)
+	_, _, refusal, err := s.applyAntigravitySample(ctx, conn, &result, sessionID, last, state, route.reason, localAntigravityKeyID(int(dir.Fd())))
+	if err == nil && refusal != nil {
+		err = refusal
+	}
+	return result, err == nil, err
 }
 
 func antigravitySampleSelection(settings Settings) *SampleError {
