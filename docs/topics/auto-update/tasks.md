@@ -129,7 +129,7 @@ G1、G2，依赖 2–7。A7 场景另须满足 GT4-contract 与 GT4-impl；演�
 - 新增 `.github/workflows/sparkle-update-acceptance.yml`。
   - 触发：只有 `workflow_dispatch`，输入为 `mode`（`rehearsal` 默认、`acceptance`）、`target_sha`（仅 `acceptance` 必填）与可选的场景名。不设 PR 或标签触发。
   - 先行合入：该文件用单独的 PR 先合入 `main`（M3），脚本与测试留在候选里。
-  - `rehearsal`：可从任意分支触发，检出该次运行的提交，用 ad-hoc 签名演练，不声明 environment，不引用任何 secret，不启动 App、不做替换。
+  - `rehearsal`：可从任意分支触发，检出该次运行的提交，用 ad-hoc 签名演练，不声明 environment，不引用任何 secret，不做真实替换。只为 Widget 诊断执行复制包的重载命令。
   - `acceptance`：只能从 `main` 触发，分两个作业。身份作业在 Linux runner 上核对运行引用、工作流引用与候选提交，拒绝不能从本仓库分支到达的提交，并把核对项写入运行页面。验收作业依赖它，用一个 `macos-26` runner，声明 `environment: update-acceptance`；检出 `target_sha` 后先断言 `git rev-parse HEAD` 与它相等，再读取证书。具体断言见[架构 · 验收证书的 environment](architecture.md#验收证书的-environment)。
   - 运行名称写明 `mode` 与完整候选提交。所有作业的权限只有 `contents: read`。
   - secret：只引用 `UPDATE_ACCEPTANCE_CERTIFICATE` 与 `UPDATE_ACCEPTANCE_CERTIFICATE_PASSWORD`，且只在验收作业导入证书的步骤以 `env` 注入；任一为空即失败。导入后立即删除 `.p12`。`build` 结束就删除证书钥匙串，再执行 `run`；结束时用 `always()` 再清理一次钥匙串与 `.p12`。
@@ -138,8 +138,9 @@ G1、G2，依赖 2–7。A7 场景另须满足 GT4-contract 与 GT4-impl；演�
 - 新增 `scripts/test-sparkle-update-acceptance.sh`。验收分 `build` 与 `run` 两步，让证书在运行场景前就能删除；演练用单独的一步。
   - `build --work-dir <tmp> --sign-identity <dev-id>`：在临时钥匙串生成一次性测试密钥对，用法与预检相同；以 Developer ID 签出两个候选（不公证），再造反例 ZIP。工作流从证书钥匙串取唯一的 Developer ID Application 身份传入，不是恰好一个就失败。
   - `run --work-dir <tmp> [--scenario <name>]`：起停回环服务与进程级记录，依次运行各场景并写出结果摘要。
-  - `rehearse --work-dir <tmp>`：以 ad-hoc 签名产出两个候选与反例 ZIP，检查 appcast、回环服务、`pktap` 对照，以及两个授权项的改写、读回与恢复，并编译 UI 测试。不启动 App，不做替换，结果不算验收证据。
-  - 三步都一样：不在 GitHub 托管 runner 上（`GITHUB_ACTIONS` 不为 `true` 或 `RUNNER_ENVIRONMENT` 不为 `github-hosted`）时，在构建、写文件或启动任何进程之前就拒绝并退出非零。没有绕过开关。
+  - `rehearse --work-dir <tmp>`：以 ad-hoc 签名产出两个候选与反例 ZIP，检查 appcast、回环服务、`pktap` 对照和两个授权项的改写、读回与恢复，并编译 UI 测试。另独立记录普通用户发起系统域任务与零 Widget 实例的重载日志。探测分为观察到、阴性、未完成，均不计入验收结果。
+  - `restore-rehearsal --work-dir <tmp>`：作业在中断后重试注销并移除探测复制包和系统域任务。两个授权项仍由独立的恢复步骤读回验证。只上传证据目录，保留 30 天。
+  - 这些命令共用托管 runner 限制：不在 GitHub 托管 runner 上（`GITHUB_ACTIONS` 不为 `true` 或 `RUNNER_ENVIRONMENT` 不为 `github-hosted`）时，在构建、写文件或启动任何进程之前就拒绝并退出非零。没有绕过开关。
 - 新增 UI 测试目标 `AgentDeckUpdateAcceptanceTests`（目录同名）与单独的 scheme，并注册到 `project.pbxproj`。它不加入 `AgentDeck` scheme，`make test-macos-app` 不会运行它。测试自身也核对上述两个环境变量（由脚本以 `TEST_RUNNER_` 前缀传入），缺失即失败。
 - 新增 Widget 旧快照测试：在 `apps/macos/AgentDeckWidgetTests/WidgetTestFixtures.swift` 加入由 `v0.10.0` 的快照编码代码对合成数据产出的固定夹具，在 `WidgetTimelineTests.swift` 断言新版读取后数值与显示状态正确。`scripts/package-macos-app.sh` 不改。
 - 新增 `scripts/check-sparkle-update-acceptance.sh`：只做静态与拒绝路径检查，可在本机安全运行。

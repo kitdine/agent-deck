@@ -250,7 +250,41 @@ H2 保留给 AgentDeck 自己的安装器；Sparkle 安装器不取 `ownership.l
   | `acceptance` | 只能是 `main` | 输入的 `target_sha` | 经 environment 批准后取得 |
 
 - **工作流文件先合入 `main`。** `workflow_dispatch` 只在默认分支已有该文件时可用（[GitHub 文档](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch)）。因此用一个只含工作流文件的 PR 先行合入，不带产品代码。验收脚本与测试仍留在候选里，日常迭代不需要再改 `main`。
-- **如何调试。** 文件合入后，从分支触发会使用该分支上的工作流版本（[GitHub 文档](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows)），所以工作流与脚本的改动都能先在分支上演练。演练用 ad-hoc 签名，检查打包、appcast 与反例生成、回环服务、`pktap` 对照、授权策略的改写与恢复，并编译 UI 测试。ad-hoc 签名加 Hardened Runtime 加载不了 `Sparkle.framework`，所以演练不启动 App、不做替换，结果不算验收证据。工作流改动经 PR 合入 `main` 后才对 `acceptance` 生效。
+- **如何调试。** 文件合入后，从分支触发会使用该分支上的工作流版本（[GitHub 文档](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows)），所以工作流与脚本的改动都能先在分支上演练。演练用 ad-hoc 签名，检查打包、appcast 与反例生成、回环服务、`pktap` 对照、授权策略的改写与恢复，并编译 UI 测试。演练不做真实替换，诊断和既有对照分开记录，均不算验收证据。诊断证据包含步骤错误、清理结果和 Widget 原始日志。
+
+  - **系统域提交。** 在两项规则读回放行后，用普通用户进程按 Sparkle 2.11.0 的顺序申请自定义授权，并给一次性 label 提交 `/usr/bin/id -u`。记录授权与提交结果、新出现的 SecurityAgent 和任务实际 UID。结束时移除专用任务并读回确认，再恢复授权规则。能否无交互提交是可用的诊断信号。它不覆盖 root 执行包内 `Autoupdate` 的签名、公证和隔离检查，也不覆盖 Sparkle XPC、真实替换和属主恢复。
+  - **零 Widget 实例的重载日志。** 在空白 runner 上先核对既有 AgentDeck 扩展登记。本作业工作区或临时目录下的构建副本可按精确路径注销并读回确认，其他路径使探测停止并记录。ad-hoc 加 Hardened Runtime 加载不了 `Sparkle.framework`，所以把候选复制到 `/Applications` 下的独立路径，仅对复制包去掉 Hardened Runtime 并由内向外重签，保留 entitlements。登记并读回扩展后，只执行现有的 `--reload-widget-timelines`，按验收的同一谓词查客户端和 `chronod`，保存原始日志。该参数在常规 App 初始化之前退出。结束时先注销扩展再删除复制包。此探测不覆盖带 Team ID 的扩展登记、`chronod` 对 Developer ID 候选的接纳、App Group 访问和 Hardened Runtime 加载。
+
+  `acceptance` 的 `flow` 也按同一范围注销构建副本。磁盘上的实际安装与其扩展登记不会被注销，旧版与新版阶段仍须分别核实登记唯一且位于安装路径。
+
+  **判读顺序。** 先查探测清理。若任一探测清理失败且兜底也失败，先解决清理，再申请真实运行。作业摘要显示每个探测的结论取值和关键原始行。以下信号仅用于决定后续动作。
+
+  | 授权观测 | 含义 |
+  | --- | --- |
+  | `SMJobSubmit 0`、UID 0，且未见 SecurityAgent | 系统域提交和 root 执行均已观察到。短命任务退出后可以已经不在登记中 |
+  | `SMJobSubmit 0`，无 UID | 系统接受提交，尚未证实以 root 执行，结论未完成 |
+  | `SMJobSubmit 0`，UID 非 0 | 系统任务未以 root 执行，结论阴性 |
+  | `AuthorizationCopyRights` 非 0 | 自定义项授权未取得。常见值 `-60005` 为拒绝，`-60006` 为取消，`-60007` 为不允许交互 |
+  | `SMJobSubmit` 非 0 | 系统域提交被拒绝。值 `4` 为授权失败 |
+  | 出现 SecurityAgent | 仍需交互，结论阴性 |
+  | 某步仅有 `begin`，无 `result` | 该调用超时，结论未完成 |
+  | `SMJobRemove 6` | 未找到上一次任务，属正常。最终清理单独读回 |
+
+  Widget 的 `positive` 仍需打开 `widget-reload-matches.ndjson`，确认 `chronod` 原始行实际处理了重载请求。若正文只是扩展登记引发的刷新，按 Widget 阴性处置。客户端有记录而 `chronod` 无匹配时为阴性。客户端缺失、运行失败或主查询无法完成时为未完成。
+
+  | 授权 | Widget | 主控后续动作 |
+  | --- | --- | --- |
+  | 阳性 | 阳性且原文确认为重载处理 | 申请真实运行 |
+  | 阳性 | 阴性（含只有扩展登记刷新） | 先由用户裁决 Widget 判据，再申请真实运行 |
+  | 阳性 | 未完成 | 修复探测后重跑。有外部登记时先解决登记来源 |
+  | 阴性 | 阳性 | 先查授权途径，暂缓完整真实运行 |
+  | 阴性 | 阴性 | 查授权途径，同时由用户裁决 Widget 判据 |
+  | 阴性 | 未完成 | 先查授权，修复探测后一起重跑 |
+  | 未完成 | 任意 | 从 `authorization-steps.txt` 查停止点，修复后重跑。Widget 若为阴性，可同时由用户裁决判据 |
+
+  Widget 判据的选择为保留双信号并另找可以放置小组件的环境，或在零实例时接受新版扩展登记和客户端重载，系统记录仅在出现时保存。后者会降低现行通过要求，须由用户决定。
+
+  工作流改动经 PR 合入 `main` 后才对 `acceptance` 生效。
 - **与装配门禁相容。** A7 的装配候选只要已推送到本仓库分支，就能作为 `target_sha` 传入，不必先合入 `main`。
 - 全部场景放在一个 macOS 作业内串行执行，只占一个 macOS 名额（身份作业用 Linux runner），也不需要用公开 artifact 传递已签名的候选。运行时避开预检。
 
