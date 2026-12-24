@@ -149,6 +149,9 @@ func TestSessionPlanNativeTornTail(t *testing.T) {
 		return plan
 	}
 	plan := planFor(src)
+	if unchanged, err := PreparedSourcesUnchanged(t.Context(), f.index.DB, f.home, []ingest.Source{src}); err != nil || unchanged {
+		t.Fatalf("torn tail certified as complete: unchanged=%v err=%v", unchanged, err)
+	}
 	if !plan.Reusable[src.Path] || plan.NeedsScan[src.Path] {
 		t.Errorf("unchanged tail %+v", plan)
 	}
@@ -164,6 +167,9 @@ func TestSessionPlanNativeTornTail(t *testing.T) {
 		t.Errorf("repeat scan %+v document queries=%d err=%v", result, counter.reads, err)
 	}
 	fixture.Append(t, f.path, line[split:])
+	if stale := planFor(src); stale.Deferred[src.Path] == nil {
+		t.Fatalf("old capture after append not deferred: %+v", stale)
+	}
 	fresh := f.source(t)
 	plan = planFor(fresh)
 	if !plan.NeedsScan[fresh.Path] || plan.Reusable[fresh.Path] {

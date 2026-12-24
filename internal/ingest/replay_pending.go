@@ -126,11 +126,19 @@ func markableReplay(ctx context.Context, tx *sql.Tx, client sourceid.Client, key
 
 func (s replayStore) mark(ctx context.Context, tx *sql.Tx, client sourceid.Client, kind, key string, reason ReplayReason, digest string) (bool, error) {
 	var encoded, previousDigest string
-	err := tx.QueryRowContext(ctx, `SELECT reasons,evidence_digest FROM `+s.table+`
-	  WHERE client=? AND domain=? AND target_kind=? AND target_key=?`, client, s.domain, kind, key).Scan(&encoded, &previousDigest)
+	var previousGeneration uint64
+	err := tx.QueryRowContext(ctx, `SELECT reasons,evidence_digest,generation FROM `+s.table+`
+	  WHERE client=? AND domain=? AND target_kind=? AND target_key=?`, client, s.domain, kind, key).Scan(&encoded, &previousDigest, &previousGeneration)
 	var reasons []ReplayReason
 	switch {
 	case err == nil:
+		if kind == "session" && s.domain == DomainSession {
+			evidence, err := readSessionReplayEvidence(previousDigest)
+			if err != nil {
+				return false, err
+			}
+			previousDigest = evidence.Digest
+		}
 		if err := json.Unmarshal([]byte(encoded), &reasons); err != nil {
 			return false, err
 		}
@@ -160,6 +168,9 @@ func (s replayStore) mark(ctx context.Context, tx *sql.Tx, client sourceid.Clien
 	  ON CONFLICT(client,domain,target_kind,target_key) DO UPDATE SET
 	  generation=excluded.generation,reasons=excluded.reasons,evidence_digest=excluded.evidence_digest,completed_sources='[]'`,
 		client, s.domain, kind, key, string(merged), digest)
+	if err == nil && previousGeneration != 0 && s.domain == DomainUsage && kind == "session" {
+		err = clearUsageReplayMembers(ctx, tx, previousGeneration)
+	}
 	return err == nil, err
 }
 
@@ -237,7 +248,11 @@ type replayQueryer interface {
 }
 
 func CaptureUsageReplay(ctx context.Context, q replayQueryer, key sourceid.Key, session string) (UsageReplayCapture, error) {
-	return CaptureReplay(ctx, q, key, session, DomainUsage)
+	capture, err := CaptureReplay(ctx, q, key, session, DomainUsage)
+	if err == nil && session == "" && capture.SourceGeneration != 0 {
+		err = bindFirstUsageSession(ctx, q, key, &capture)
+	}
+	return capture, err
 }
 
 // CaptureReplay reads the requests of one domain from that domain's database.
@@ -275,6 +290,16 @@ func CompleteReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture R
 // completed, and as long as none is known. It must be called on the registry
 // that scheduled the replay, which resolves those dependencies.
 func (r *Registry) CompleteReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture ReplayCapture, domain Domain) error {
+	return r.completeReplay(ctx, tx, key, capture, domain, nil)
+}
+
+// CompleteUsageReplayWithMembers records completion with the group writer's
+// explicit dependencies in the same transaction as the published source.
+func CompleteUsageReplayWithMembers(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture UsageReplayCapture, members []sourceid.Key) error {
+	return defaultRegistry.completeReplay(ctx, tx, key, capture, DomainUsage, members)
+}
+
+func (r *Registry) completeReplay(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture ReplayCapture, domain Domain, members []sourceid.Key) error {
 	target, known := replayStoreFor(domain)
 	if !known {
 		return ErrReplayDomainUnsupported
@@ -306,17 +331,12 @@ func (r *Registry) CompleteReplay(ctx context.Context, tx *sql.Tx, key sourceid.
 	if err != nil || changed == 0 {
 		return err
 	}
-	rows, err := target.rows(ctx, tx, capture.Session)
-	if err != nil {
+	deps, err := r.ReplayCompletionDependencies(ctx, tx, key, capture, domain, members)
+	if err != nil || !deps.Complete || len(deps.Members) == 0 {
 		return err
 	}
-	deps := r.Dependencies(key.Client, capture.Session, domain, rows)
-	if !deps.Complete || len(deps.Members) == 0 {
-		return nil
-	}
 	var completedJSON string
-	if err := tx.QueryRowContext(ctx, `SELECT completed_sources FROM `+target.table+` WHERE generation=?`,
-		capture.SessionGeneration).Scan(&completedJSON); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT completed_sources FROM "+target.table+" WHERE generation=?", capture.SessionGeneration).Scan(&completedJSON); err != nil {
 		return err
 	}
 	var completed []string
@@ -329,5 +349,8 @@ func (r *Registry) CompleteReplay(ctx context.Context, tx *sql.Tx, key sourceid.
 		}
 	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM `+target.table+` WHERE generation=?`, capture.SessionGeneration)
+	if err == nil && domain == DomainUsage {
+		err = clearUsageReplayMembers(ctx, tx, capture.SessionGeneration)
+	}
 	return err
 }
